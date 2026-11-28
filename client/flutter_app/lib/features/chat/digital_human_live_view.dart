@@ -1,13 +1,13 @@
 import "dart:async";
 import "dart:convert";
-import "dart:io"
-    show HttpClient, HttpClientRequest, HttpClientResponse, WebSocket;
+import "dart:io" show HttpClient, HttpClientRequest, HttpClientResponse, WebSocket;
 import "dart:typed_data";
 import "dart:ui" as ui;
 
 import "package:flutter/material.dart";
 
 import "../../core/config/api_config.dart";
+import "../../core/services/digital_human_avatar_api.dart";
 
 /// 数字人实时画面：直连本地 avatar-talk-service 的 WebSocket 逐帧推流。
 ///
@@ -160,6 +160,13 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
         _maybeFetchMask(msg["mask_rev"]);
       } else if (type == "ready") {
         _maybeFetchMask(msg["mask_rev"]);
+      } else if (type == "error") {
+        // 服务空载（后端重启后引擎/头像只在内存里，进程一换就没了）：
+        // 交给统一的头像同步器把本地保存的头像补传回去。
+        final String message = (msg["message"] ?? "").toString();
+        if (message.contains("引擎未就绪")) {
+          unawaited(DigitalHumanAvatarSync.ensure());
+        }
       }
     } catch (_) {
       /* 非 JSON 控制消息，忽略 */

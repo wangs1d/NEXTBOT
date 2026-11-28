@@ -20,6 +20,12 @@ class DigitalHumanAvatarStore {
 
   final ValueNotifier<String?> _path = ValueNotifier<String?>(null);
 
+  /// 首次扫描本地头像完成：冷启动同步头像时必须先等它，否则
+  /// [currentPath] 还是 null，会误判为「没换过头像」而跳过上传。
+  final Completer<void> _ready = Completer<void>();
+
+  Future<void> get ready => _ready.future;
+
   ValueListenable<String?> get path => _path;
 
   String? get currentPath => _path.value;
@@ -35,6 +41,8 @@ class DigitalHumanAvatarStore {
       if (await file.exists()) _path.value = file.path;
     } catch (_) {
       // 测试环境/无目录权限：保持内置形象即可。
+    } finally {
+      if (!_ready.isCompleted) _ready.complete();
     }
   }
 

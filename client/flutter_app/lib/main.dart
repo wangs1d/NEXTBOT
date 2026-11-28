@@ -44,6 +44,7 @@ import "core/services/desk_pet_session.dart";
 import "package:package_info_plus/package_info_plus.dart";
 import "core/services/local_runtime_config.dart";
 import "core/services/local_runtime_manager.dart";
+import "core/services/digital_human_avatar_api.dart";
 import "core/services/client_telemetry.dart";
 import "core/services/analytics.dart";
 import "core/services/install_identity.dart";
@@ -1442,6 +1443,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     if (!kIsWeb && Platform.isWindows) {
       final RuntimeBootResult boot = await LocalRuntimeManager.ensureRunning();
       unawaited(ClientTelemetry.reportBoot(boot));
+      // 数字人服务端头像只存内存：本地文件才是事实源。每次启动都把本地
+      // 已保存的头像同步过去（服务空载时才真正上传），避免冷启动后只剩静态图。
+      unawaited(DigitalHumanAvatarSync.ensure());
     }
     // 统一使用习惯埋点：开启会话 + 定时心跳/批量上报（幂等，fail-open）。
     unawaited(Analytics.instance.start());

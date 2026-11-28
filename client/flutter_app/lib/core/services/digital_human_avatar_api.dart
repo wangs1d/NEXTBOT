@@ -1,8 +1,25 @@
 import "dart:convert";
+import "dart:io" show File;
 
 import "package:http/http.dart" as http;
 
 import "../config/api_config.dart";
+import "digital_human_avatar_store.dart";
+
+/// 数字人服务引擎状态（/api/health）。
+///
+/// 服务端头像只存在内存里（隐私要求：磁盘不落任何头像图片），进程一换就
+/// 回到空载；客户端本地保存的头像才是持久事实源。
+enum DigitalHumanEngineState {
+  /// 服务未起 / 网络不可达（可能随后端仍在启动）
+  unreachable,
+
+  /// 服务已起但引擎为空（engine=null）：需要客户端把本地头像同步过去
+  empty,
+
+  /// 引擎就绪（头像已加载）
+  ready,
+}
 
 class DigitalHumanAvatarJob {
   const DigitalHumanAvatarJob({
@@ -66,6 +83,25 @@ class DigitalHumanAvatarApi {
     );
   }
 
+  /// 服务引擎状态：空载时需要重新同步头像。
+  Future<DigitalHumanEngineState> engineState() async {
+    try {
+      final http.Response response = await _client
+          .get(Uri.parse("$_baseUrl/api/health"))
+          .timeout(const Duration(seconds: 3));
+      if (response.statusCode != 200) return DigitalHumanEngineState.unreachable;
+      final Object? data =
+          jsonDecode(utf8.decode(response.bodyBytes));
+      final Object? engine = data is Map ? data["engine"] : null;
+      if (engine is Map && engine["ready"] == true) {
+        return DigitalHumanEngineState.ready;
+      }
+      return DigitalHumanEngineState.empty;
+    } catch (_) {
+      return DigitalHumanEngineState.unreachable;
+    }
+  }
+
   void close() => _client.close();
 
   static String? _message(Map<String, dynamic> data) {
@@ -73,5 +109,77 @@ class DigitalHumanAvatarApi {
     if (message is String && message.isNotEmpty) return message;
     final Object? detail = data["detail"];
     return detail?.toString();
+  }
+}
+
+/// 把「客户端本地保存的头像」同步到数字人服务。
+///
+/// 这是头像落地的唯一主动路径：服务端不持久化头像（反过来，客户端本地文件
+/// 才是事实源）。应用启动、后端/数字人进程重启后都必须调用一次，否则新起的
+/// 服务永远是空载、画面只剩静态图（此前只有「换头像」按钮才上传，冷启动
+/// 后没人补这一步 → 数字人不动）。
+class DigitalHumanAvatarSync {
+  DigitalHumanAvatarSync._();
+
+  static const Duration _retryCooldown = Duration(seconds: 30);
+  static const Duration _serviceWait = Duration(seconds: 30);
+
+  static Future<void>? _inFlight;
+  static DateTime? _lastAttempt;
+
+  /// 确保服务当前使用本地保存的头像。
+  ///
+  /// - 引擎已就绪 / 没有本地头像 / 服务长期不可达 → 直接返回；
+  /// - 服务空载 → 上传本地头像并等重建完成（静默，不阻塞调用方）。
+  /// 同一时刻只跑一份，失败后 30s 内不重复尝试。
+  static Future<void> ensure() {
+    final Future<void>? running = _inFlight;
+    if (running != null) return running;
+    final DateTime now = DateTime.now();
+    final DateTime? last = _lastAttempt;
+    if (last != null && now.difference(last) < _retryCooldown) {
+      return Future<void>.value();
+    }
+    _lastAttempt = now;
+    final Future<void> future = _run();
+    _inFlight = future;
+    return future.whenComplete(() => _inFlight = null);
+  }
+
+  static Future<void> _run() async {
+    // 冷启动时本地头像扫描是异步的：先等它，避免误判「没换过头像」。
+    await DigitalHumanAvatarStore.instance.ready;
+    final String? path = DigitalHumanAvatarStore.instance.currentPath;
+    if (path == null) return; // 没换过头像：保持内置静态形象
+    final File file = File(path);
+    if (!await file.exists()) return;
+
+    final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
+    try {
+      // 服务可能还在随后端启动：先等它至少能回 health（最多 30s）。
+      DigitalHumanEngineState state = DigitalHumanEngineState.unreachable;
+      final DateTime deadline = DateTime.now().add(_serviceWait);
+      while (DateTime.now().isBefore(deadline)) {
+        state = await api.engineState();
+        if (state != DigitalHumanEngineState.unreachable) break;
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+      if (state != DigitalHumanEngineState.empty) return; // 已就绪或服务没起
+
+      final String job = await api.upload(
+        await file.readAsBytes(),
+        file.uri.pathSegments.isEmpty ? "avatar.png" : file.uri.pathSegments.last,
+      );
+      // 引擎重建约 15-25s；就绪后 WS 重连自动拿到帧，这里只等任务结束。
+      for (int attempt = 0; attempt < 300; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        final DigitalHumanAvatarJob status = await api.status(job);
+        if (status.isReady || status.isError) return;
+      }
+    } catch (_) {
+      // 服务未就绪 / 网络抖动：冷却结束后下一次触发再试
+    } finally {
+      api.close();
+    }
   }
 }
