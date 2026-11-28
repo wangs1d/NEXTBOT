@@ -109,6 +109,11 @@ foreach ($base in @($HttpBase, $DigitalHumanBase) | Where-Object { $_ }) {
   }
 }
 
+# 每次构建前从桌面图标重新生成 Android 图标：mipmap PNG 是独立文件，桌面
+# 图标更新后如果没同步生成，APK 会一直打旧图标（右上角带白点的旧 N）。
+& (Join-Path $PSScriptRoot "generate_android_icons.ps1")
+if ($LASTEXITCODE -ne 0) { throw "生成 Android 图标失败" }
+
 # Release 构建前清掉插件注册器与插件清单：
 # `flutter test`（尤其 integration_test）会把 **dev 依赖插件** 写进
 # `.flutter-plugins-dependencies`，随后 release 构建沿用这份清单生成
