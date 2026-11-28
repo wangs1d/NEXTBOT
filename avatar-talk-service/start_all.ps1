@@ -36,9 +36,10 @@ if ($Lan) {
 }
 
 Write-Host "启动 Ditto 实时数字人服务（首次加载模型并捕获 CUDA Graph，约 10-20 秒）..."
+# 隐藏窗口：后端（桌面端）拉起时同样走隐藏启动器，手动起也不留可见控制台。
 $svc = Start-Process -PassThru -FilePath $py `
   -ArgumentList "-m uvicorn main:app --host $bindHost --port $Port" `
-  -WorkingDirectory "E:\ws-project\NextBot\avatar-talk-service" -WindowStyle Minimized
+  -WorkingDirectory "E:\ws-project\NextBot\avatar-talk-service" -WindowStyle Hidden
 
 Start-Sleep -Seconds 6
 Write-Host ""

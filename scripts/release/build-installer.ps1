@@ -289,6 +289,25 @@ Get-ChildItem (Join-Path $StageRuntime 'web') -Recurse -File -Include '*.map' -E
 New-Item -ItemType Directory -Force -Path (Join-Path $StageRuntime 'agent') | Out-Null
 Copy-Item (Join-Path $Repo 'agent\SOUL.md') (Join-Path $StageRuntime 'agent\SOUL.md') -Force
 
+# 3.5.3 数字人服务（avatar-talk-service）：后端进程随后端一起拉起 8765（uvicorn）
+# 的 Python 侧车，服务目录按 runtime 根解析（见 server/src/services/
+# digital-human-autostart.ts 的 resolveServiceDir）。只带运行时代码 + 模型；
+# .venv（本机 GPU 环境，不随包）、data（TTS 产物/埋点）、__pycache__ 不带。
+# 解释器由后端按 NEXTBOT_DIGITAL_HUMAN_PYTHON → D:\Ditto\venv → 服务目录 .venv
+# 顺序探测，找不到就静默跳过，绝不影响主服务。
+$avatarSvcSrc = Join-Path $Repo 'avatar-talk-service'
+if (Test-Path $avatarSvcSrc) {
+  $avatarSvcDst = Join-Path $StageRuntime 'avatar-talk-service'
+  New-Item -ItemType Directory -Force -Path $avatarSvcDst | Out-Null
+  foreach ($file in 'main.py', 'tts.py', 'requirements.txt') {
+    Copy-Item (Join-Path $avatarSvcSrc $file) $avatarSvcDst -Force
+  }
+  foreach ($sub in 'engine', 'models', 'static', 'workflows', 'assets') {
+    $src = Join-Path $avatarSvcSrc $sub
+    if (Test-Path $src) { Copy-Item $src (Join-Path $avatarSvcDst $sub) -Recurse -Force }
+  }
+}
+
 # 3.6 server 私有依赖：npm 工作区不会把全部依赖提升到根 node_modules
 # （如 mem0ai、groq-sdk、@anthropic-ai/sdk 等只落在 server\node_modules），
 # 漏拷会让 dist/bundle/index.js 启动即 ERR_MODULE_NOT_FOUND。拷到 dist\node_modules

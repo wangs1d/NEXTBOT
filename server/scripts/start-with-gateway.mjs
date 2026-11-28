@@ -3,7 +3,6 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as dotenvConfig } from "dotenv";
 import net from "node:net";
-import { ensureDigitalHuman } from "../../scripts/ensure-digital-human.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverDir = resolve(__dirname, "..");
@@ -67,9 +66,9 @@ function killAll() {
 }
 
 async function main() {
-  // 0. 数字人服务随后端一起拉起（await 端口检测+spawn ~1s，引擎加载后台化）。
-  //    GPU 环境缺失 / 8765 已占用时模块自行跳过 / 复用，不影响主服务启动。
-  await ensureDigitalHuman();
+  // 0. 数字人服务随后端一起拉起由主服务进程自身负责
+  //    （server/src/services/digital-human-autostart.ts，隐藏窗口 + 单实例锁）。
+  //    这里不再单独 spawn，避免与后端守护重复拉起两套引擎。
 
   // 1. 如果启用了微信 Claw，启动 OpenClaw Gateway
   if (isGatewayEnabled()) {

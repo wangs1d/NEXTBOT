@@ -14,12 +14,18 @@
 import { loadServerEnv } from "./config/load-server-env.js";
 import { setupGlobalHttpAgent } from "./config/http-agent.js";
 import { getRuntimeTopologyConfig } from "./config/env.js";
+import { startDigitalHumanAutostart } from "./services/digital-human-autostart.js";
 
 // tsc 会消除"只导入不引用"的 side-effect import：dist 产物里 .env / .env.local
 // 不会被加载。显式调用一次保证构建产物与 dev 一致（重复加载幂等）。
 loadServerEnv();
 
 setupGlobalHttpAgent();
+
+// 数字人服务随后端一起拉起：remote 拓扑（runtime + gateway）下 runtime 才是
+// 常驻后端，不能只靠 index.ts（那份入口在 remote 模式下直接退出）。
+// 端口占用复用 / 无 GPU Python 时静默跳过 / 单实例锁防重复，不阻断 runtime。
+startDigitalHumanAutostart();
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createExternalChatProviderFromEnv } from "./external-model/index.js";
