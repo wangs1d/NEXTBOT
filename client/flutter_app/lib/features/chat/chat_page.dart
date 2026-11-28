@@ -1853,7 +1853,6 @@ class _ChatPageState extends State<ChatPage>
                     right: 0,
                     child: Center(
                       child: DesktopDigitalHumanHeader(
-                        agentName: widget.agentName,
                         onTap: widget.onOpenDigitalHuman,
                       ),
                     ),

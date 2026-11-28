@@ -18,13 +18,15 @@ class ApiConfig {
   static String get digitalHumanBase {
     final String configured = _normalizeBase(_digitalHumanBaseFromEnv) ?? "";
     if (configured.isNotEmpty) return configured;
-    if (!kIsWeb && Platform.isAndroid && kReleaseMode) {
-      throw StateError(
-        "APK 未烤入 DIGITAL_HUMAN_BASE_URL。"
-        "请用 client/flutter_app/build_apk.ps1 -Lan 打包，"
-        "或显式传 --dart-define=DIGITAL_HUMAN_BASE_URL=http://<数字人地址>:8765。",
-      );
-    }
+    // 数字人暂时只在电脑端上线（2026-11-28）：手机 APK 不再要求烤入
+    // DIGITAL_HUMAN_BASE_URL，也不再因此 fail-fast。
+    // if (!kIsWeb && Platform.isAndroid && kReleaseMode) {
+    //   throw StateError(
+    //     "APK 未烤入 DIGITAL_HUMAN_BASE_URL。"
+    //     "请用 client/flutter_app/build_apk.ps1 -Lan 打包，"
+    //     "或显式传 --dart-define=DIGITAL_HUMAN_BASE_URL=http://<数字人地址>:8765。",
+    //   );
+    // }
     if (!kIsWeb && Platform.isAndroid) return "http://10.0.2.2:8765";
     return "http://127.0.0.1:8765";
   }

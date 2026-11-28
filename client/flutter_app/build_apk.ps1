@@ -61,16 +61,19 @@ if ([string]::IsNullOrWhiteSpace($ControlPlaneUrl)) {
     $ControlPlaneUrl = $HttpBase
   }
 }
-if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
-  if ($Lan) {
-    $ip = Get-LanIPv4
-    if (-not $ip) { throw "未能探测到局域网 IPv4，请显式传 -DigitalHumanBase http://<电脑IP>:8765" }
-    $DigitalHumanBase = "http://${ip}:$DigitalHumanPort"
-    Write-Host "本机联调（-Lan）：烤入数字人地址 $DigitalHumanBase" -ForegroundColor Cyan
-  } else {
-    throw "生产 APK 必须显式传 -DigitalHumanBase（数字人需独立 GPU 服务）；局域网联调请传 -Lan"
-  }
-}
+# 数字人服务暂时只在电脑端上线（2026-11-28）：手机 APK 不接数字人服务，
+# 不再强制要求 / 自动烤入 DIGITAL_HUMAN_BASE_URL，也不会因此中断构建。
+# 需要恢复手机端数字人时，把下面整段取消注释即可。
+# if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
+#   if ($Lan) {
+#     $ip = Get-LanIPv4
+#     if (-not $ip) { throw "未能探测到局域网 IPv4，请显式传 -DigitalHumanBase http://<电脑IP>:8765" }
+#     $DigitalHumanBase = "http://${ip}:$DigitalHumanPort"
+#     Write-Host "本机联调（-Lan）：烤入数字人地址 $DigitalHumanBase" -ForegroundColor Cyan
+#   } else {
+#     throw "生产 APK 必须显式传 -DigitalHumanBase（数字人需独立 GPU 服务）；局域网联调请传 -Lan"
+#   }
+# }
 
 # --no-version-check：跳过 flutter 启动时的 `git log` 版本新鲜度检查。
 # 该检查纯属提示用途；在管道资源紧张的机器上它会直接让 flutter 崩掉
@@ -80,17 +83,20 @@ $dartDefines = @(
   "--suppress-analytics",
   "--dart-define", "HTTP_BASE=$HttpBase",
   "--dart-define", "CONTROL_PLANE_URL=$ControlPlaneUrl",
-  "--dart-define", "DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase",
   "--dart-define", "PAI_EDITION=$Edition"
 )
+# 显式传了数字人地址才烤入（手机端暂不上线，默认不带该 define）
+if (-not [string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
+  $dartDefines += @("--dart-define", "DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase")
+}
 
-Write-Host "烤入：HTTP_BASE=$HttpBase | CONTROL_PLANE_URL=$ControlPlaneUrl | DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase | PAI_EDITION=$Edition" -ForegroundColor Yellow
+Write-Host "烤入：HTTP_BASE=$HttpBase | CONTROL_PLANE_URL=$ControlPlaneUrl$(if ($DigitalHumanBase) { " | DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase" }) | PAI_EDITION=$Edition" -ForegroundColor Yellow
 
 # 明文 HTTP 白名单提醒：Android 9+ 默认禁明文，局域网 http:// 地址必须在
 # android/app/src/main/res/xml/network_security_config.xml 的白名单里，
 # 否则请求被系统直接掐掉（表现同样是「网络错误」）。
 $nsConfig = Join-Path $PSScriptRoot "android\app\src\main\res\xml\network_security_config.xml"
-foreach ($base in @($HttpBase, $DigitalHumanBase)) {
+foreach ($base in @($HttpBase, $DigitalHumanBase) | Where-Object { $_ }) {
   $uri = [Uri]$base
   if ((Test-Path $nsConfig) -and $uri.Scheme -eq "http" -and $uri.Host -match '^\d+\.\d+\.\d+\.\d+$') {
     $xmlText = Get-Content $nsConfig -Raw

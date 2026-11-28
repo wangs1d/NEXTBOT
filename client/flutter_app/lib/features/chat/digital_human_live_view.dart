@@ -1,6 +1,7 @@
 import "dart:async";
 import "dart:convert";
-import "dart:io" show HttpClient, HttpClientRequest, HttpClientResponse, WebSocket;
+import "dart:io"
+    show HttpClient, HttpClientRequest, HttpClientResponse, Platform, WebSocket;
 import "dart:typed_data";
 import "dart:ui" as ui;
 
@@ -28,7 +29,10 @@ class DigitalHumanLiveView extends StatefulWidget {
   });
 
   /// 测试 / 无服务场景开关：false 时视觉组件直接只用静态兜底图。
-  static bool globallyEnabled = true;
+  ///
+  /// 数字人实时服务暂时只在电脑端上线（2026-11-28）：手机端不连 8765，
+  /// 也就不会因为没烤入 DIGITAL_HUMAN_BASE_URL 而在运行期报错。
+  static bool globallyEnabled = Platform.isWindows;
 
   final BoxFit fit;
   final Alignment alignment;
