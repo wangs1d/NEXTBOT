@@ -651,6 +651,18 @@ class DittoEngine:
         扩展一张长眨眼波形（~26 帧，闭眼更久、幅度略柔）并重排节奏表，
         平均每 6-12 次眨眼掺一次长眨眼。说话/空闲共用同一套表。"""
         arr = np.asarray(self.stitch.delta_eye_arr, dtype=np.float32)   # (15, 63)
+        # 官方眨眼表从真人视频挖帧而来，带着眼轮匝肌的连带动作：嘴角
+        # kp19/kp20 位移 ~0.005、眉/下颌 kp0/kp2 ~0.005-0.007（闭眼峰值，
+        # 量级为眼睑位移的 1/3，肉眼可辨）。官方 stitch 只把这些增量用在
+        # 眼部 5 个关键点上，唇部分量本来是死权重；本引擎渲染链把眨眼
+        # 增量按全维叠加进 exp，它们就真的驱动嘴角 → 每次眨眼嘴角微微
+        # 上扬（曾误判为情绪基微笑淡入，修 IDLE_LIP_MASK_RATIO 无效）。
+        # 这里清零全部非眼维度——眨眼只动眼睑，与官方语义对齐。
+        eye_kps = (11, 13, 15, 16, 18)
+        non_eye = [k * 3 + j for k in range(arr.shape[1] // 3)
+                   if k not in eye_kps for j in range(3)]
+        arr = arr.copy()
+        arr[:, non_eye] = np.float32(0.0)
         n_long = 26
         # np.interp 产出 float64——必须 cast 回 float32，否则眨眼增量把
         # stitch 的关键点矩阵污染成 Double，官方 Float 权重直接报 dtype 错
