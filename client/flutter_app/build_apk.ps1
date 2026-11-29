@@ -1,4 +1,4 @@
-﻿# NEXTBOT 手机 APK 构建脚本
+﻿﻿# NEXTBOT 手机 APK 构建脚本
 # 用法：在 client/flutter_app 目录下执行 .\build_apk.ps1
 # 效果：flutter build apk --release 后，把产物统一命名为 NEXTBOT.apk（不带版本号）放到桌面
 #
