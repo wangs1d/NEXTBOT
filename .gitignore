@@ -142,3 +142,7 @@ sphere-overlay-py/*shot*.png
 # 下线资源的可恢复隔离区（本地 TTS 模型 / AAR / 实验样本等）
 .quarantine/
 
+# 本地构建缓存与临时探针（2026-12-02 补）
+.tmp-build/
+scripts/tmp-*.ts
+
