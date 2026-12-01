@@ -1,8 +1,9 @@
 import "dart:async";
+import "dart:io" show File;
 
 import "package:flutter/painting.dart";
 
-import "../../core/config/media_url.dart";
+import "media_disk_cache.dart";
 
 /// 行程图预热器：行程数据到手即并发预取（封面优先、条目实拍跟随），
 /// 卡片海报/画廊/面板打开时全部命中内存缓存——打开即见，不闪渐变占位。
@@ -47,12 +48,15 @@ abstract final class TravelImageWarmer {
   }
 
   /// 单图预取：首帧解码完成/失败都安静收场。
-  static Future<void> _warmOne(ImageConfiguration config, String url) {
+  ///
+  /// 2026-12-01：改走 [MediaDiskCache.fileFor]（内部归档优先）——行程封面也
+  /// 属于资料库媒体，落本地归档后服务端 7 天清理不影响展示；同时避免裸
+  /// [NetworkImage] 绕过归档层（那种路径在服务端删图后只能裂图）。
+  static Future<void> _warmOne(ImageConfiguration config, String url) async {
+    final File? file = await MediaDiskCache.instance.fileFor(url);
+    if (file == null) return;
     final Completer<void> done = Completer<void>();
-    final ImageStream stream = NetworkImage(
-      url,
-      headers: MediaUrl.headersFor(url),
-    ).resolve(config);
+    final ImageStream stream = FileImage(file).resolve(config);
     late final ImageStreamListener listener;
     listener = ImageStreamListener(
       (ImageInfo _, bool __) {

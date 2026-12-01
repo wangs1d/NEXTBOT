@@ -33,7 +33,8 @@ export interface IngestSchedulePort {
   findTaskBySourceRefId(refId: string): { taskId: string; status?: string } | undefined;
   createTask(input: IngestScheduleCreateInput): Promise<{ taskId: string }>;
   updateTask(taskId: string, input: IngestScheduleUpdateInput): Promise<{ taskId: string }>;
-  deleteTask(taskId: string): Promise<void>;
+  // 返回被删记录（调用方据此级联取消设备闹钟）；只看副作用、不关心返回值的实现同样兼容
+  deleteTask(taskId: string): Promise<unknown>;
 }
 
 /** 与 `CreateScheduleTaskInput` 的必填面一致（多余字段由日程服务自己兜）。 */

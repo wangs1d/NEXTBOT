@@ -5,6 +5,7 @@ import "dart:typed_data";
 import "package:flutter/material.dart";
 
 import "../../core/config/api_config.dart";
+import "../../core/services/gallery_saver.dart";
 // import "../../core/services/image_preview_launcher.dart";
 // （图库入口暂时隐藏：恢复「在照片墙中查看」按钮时需一并恢复本 import）
 import "media_disk_cache.dart";
@@ -689,6 +690,26 @@ class _PagedPreviewFullScreenPageState
     }
   }
 
+  /// 保存当前这张到系统相册（`Pictures/NextBot` 独立专辑）。
+  Future<void> _saveCurrentToGallery() async {
+    final List<String>? urls = widget.urls;
+    if (urls == null || urls.isEmpty || _index < 0 || _index >= urls.length) {
+      return;
+    }
+    final bool ok = await GallerySaver.saveUrl(urls[_index]);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok ? "已保存到相册 · ${GallerySaver.album}" : "保存失败，请检查相册权限",
+          style: const TextStyle(fontSize: 12),
+        ),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _transform.dispose();
@@ -717,6 +738,16 @@ class _PagedPreviewFullScreenPageState
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
         ),
+        actions: <Widget>[
+          // 另存到相册（Pictures/NextBot）：主流 App 的标配——平时归档在应用
+          // 目录，用户想留才进相册。字节取自归档层，离线/服务端已删也能存。
+          if (widget.urls != null && widget.urls!.isNotEmpty)
+            IconButton(
+              tooltip: "保存到相册",
+              icon: const Icon(Icons.save_alt, size: 22),
+              onPressed: () => unawaited(_saveCurrentToGallery()),
+            ),
+        ],
       ),
       body: GestureDetector(
         // 点击任意处退出全屏；缩放/拖拽由更深层持有，不会误触退出。

@@ -23,6 +23,17 @@ import type { FinanceDeepService, FinanceCategory } from "./finance-deep-service
 /** 订阅状态：candidate 疑似（待确认）/ confirmed 已确认 / cancelled 已退订 / ignored 非订阅 */
 export type SubscriptionStatus = "candidate" | "confirmed" | "cancelled" | "ignored";
 
+/**
+ * 记录来源（2026-12-01 动态页订阅卡）：
+ * audit=账本规律检测 / manual=用户手动添加 / csv=账单文件导入 / email=邮件扫描识别。
+ * 旧记录无此字段时按 audit 展示。
+ */
+export type SubscriptionSource = "audit" | "manual" | "csv" | "email";
+
+function isSource(v: unknown): v is SubscriptionSource {
+  return v === "audit" || v === "manual" || v === "csv" || v === "email";
+}
+
 /** 取消方式：agent=自动执行通道代办完成 / guide=生成取消路径指引由用户手动完成 */
 export type SubscriptionCancelMethod = "agent" | "guide";
 
@@ -61,6 +72,14 @@ export interface SubscriptionRecord {
   /** 最近使用日期 YYYY-MM-DD（用户口头反馈；从未记录则缺省） */
   lastUsedAt?: string;
   note?: string;
+  /** 来源（手动/CSV/邮件/检测）；缺省按 audit。 */
+  source?: SubscriptionSource;
+  /**
+   * 导入批次 id（manual / csv / email 批量登记时打上）。
+   * 动态页「撤销批次」按它整批撤——撤的是**误导入**，所以直接删除记录，
+   * 不走 cancelled（cancelled 是真退订，要进省钱统计）。
+   */
+  batchId?: string;
   /** 退订元数据（status=cancelled 时有值） */
   cancellation?: SubscriptionCancellation;
   /** 检测证据：命中的交易 ID 与连续期数 */
@@ -69,7 +88,7 @@ export interface SubscriptionRecord {
   updatedAt: string;
 }
 
-/** 订阅记录归一化输入（confirm / 手动登记） */
+/** 订阅记录归一化输入（confirm / 手动登记 / 批量导入共用） */
 export interface SubscriptionConfirmInput {
   subscriptionId?: string;
   merchant: string;
@@ -78,6 +97,12 @@ export interface SubscriptionConfirmInput {
   nextRenewalDate?: string;
   category?: FinanceCategory;
   note?: string;
+  /** 来源标记（manual/csv/email；不传按 audit） */
+  source?: SubscriptionSource;
+  /** 导入批次 id（同一批共用一个，供整批撤销） */
+  batchId?: string;
+  /** 最近一次扣款日 YYYY-MM-DD（可选；导入/邮件来源常带） */
+  lastChargedAt?: string;
 }
 
 /** 更新操作 */
@@ -271,6 +296,8 @@ export class SubscriptionAuditService {
           ...(typeof r.lastChargedAt === "string" ? { lastChargedAt: r.lastChargedAt } : {}),
           ...(typeof r.lastUsedAt === "string" ? { lastUsedAt: r.lastUsedAt } : {}),
           ...(typeof r.note === "string" ? { note: r.note } : {}),
+          ...(isSource(r.source) ? { source: r.source } : {}),
+          ...(typeof r.batchId === "string" && r.batchId ? { batchId: r.batchId } : {}),
           ...(r.cancellation && typeof r.cancellation === "object"
             ? { cancellation: this.normalizeCancellation(r.cancellation) }
             : {}),
@@ -444,9 +471,53 @@ export class SubscriptionAuditService {
     if (input.nextRenewalDate) record.nextRenewalDate = input.nextRenewalDate;
     if (input.category) record.category = input.category;
     if (input.note) record.note = input.note;
+    if (isSource(input.source)) record.source = input.source;
+    if (input.batchId) record.batchId = input.batchId;
+    if (input.lastChargedAt) record.lastChargedAt = input.lastChargedAt;
     record.updatedAt = nowIso;
     await this.saveRecords(actorId, records);
     return record;
+  }
+
+  /**
+   * 批量导入订阅（CSV 账单解析结果 / 邮箱扫描确认结果）。
+   *
+   * 同批共用一个 batchId（调用方生成），逐条按商户归一化 upsert：
+   * 已存在的记录被同一批的新值覆盖（确认弹窗里用户改过的字段以确认值为准）。
+   * 每条独立校验，坏条目跳过并计数——一批里一条脏数据不该让整批失败。
+   */
+  async importSubscriptions(
+    actorId: string,
+    items: SubscriptionConfirmInput[],
+    opts: { source: SubscriptionSource; batchId: string },
+  ): Promise<{ batchId: string; records: SubscriptionRecord[]; skipped: number }> {
+    const records: SubscriptionRecord[] = [];
+    let skipped = 0;
+    for (const item of items) {
+      const confirmed = await this.confirmSubscription(actorId, {
+        ...item,
+        source: opts.source,
+        batchId: opts.batchId,
+      });
+      if (confirmed) records.push(confirmed);
+      else skipped += 1;
+    }
+    return { batchId: opts.batchId, records, skipped };
+  }
+
+  /**
+   * 整批撤销导入：按 batchId 删除记录（物理删除，不进省钱统计——
+   * cancelled 只留给真退订，误导入不该污染「帮你省了多少」的口径）。
+   * @returns 删除的条数（0 = 批次不存在或已撤销）
+   */
+  async removeBatch(actorId: string, batchId: string): Promise<number> {
+    const key = String(batchId ?? "").trim();
+    if (!key) return 0;
+    const records = await this.loadRecords(actorId);
+    const kept = records.filter((r) => r.batchId !== key);
+    const removed = records.length - kept.length;
+    if (removed > 0) await this.saveRecords(actorId, kept);
+    return removed;
   }
 
   /** 更新状态 / 使用记录。 */

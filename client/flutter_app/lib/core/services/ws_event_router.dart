@@ -166,6 +166,9 @@ class WsEventRouter {
 
     // ── 其余手机端专属单次动作 ──
     "evening.digest": WsEventRoute.chatOnly,
+    // 早安简报（2026-11-29 落聊天流定稿）：手机端由聊天控制器落卡 + 发提醒
+    // 通知；桌面端回落根分发器（悬浮窗提醒面 + 桌面对话流落卡）。
+    "morning.briefing": WsEventRoute.chatOnly,
     "agent.transfer_reminder": WsEventRoute.chatOnly,
     "identity_renamed": WsEventRoute.chatOnly,
     "onboarding.name_choices": WsEventRoute.chatOnly,

@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { AgentMemorySyncService } from "../src/services/agent-memory-sync-service.js";
-import { sliceMemoryEntriesToPromptContext } from "../src/agent/prompt-builder.js";
+import { DEFAULT_AGENT_PROMPT_MEMORY_KEYS } from "../src/agent/prompt-builder.js";
 import { reconcileProfileFactsFromStores } from "../src/services/user-personalization/profile-fact-authority.js";
 import {
   MEMORY_AUTHORITY,
@@ -141,26 +141,26 @@ test("画像：只投影到 USER_PROFILE.md，不再写 KV user_profile 副本",
   assert.equal(report.legacyProfileKvCleared, true, "存量 KV 副本应被作废");
 });
 
-test("注入：prompt 不再从 KV user_profile 拉取画像", () => {
-  const ctx = sliceMemoryEntriesToPromptContext(
-    {
-      user_profile: "# 用户画像\n- 称呼：王哥\n- 城市：兴义",
-      memory_facts: "[2026-10-20T00:00:00.000Z] [topic:profile] 用户已婚",
-    },
-    "我是谁",
-  );
-  assert.equal(ctx.userProfile, undefined, "画像应由 USER_PROFILE.md 投影，不得走 KV 副本");
-});
-
-test("注入：memory_summary 不再进入 prompt 上下文", () => {
-  const ctx = sliceMemoryEntriesToPromptContext(
-    {
-      memory_summary:
-        "[2026-11-05T10:00:00.000Z] [topic:phone] 用户在为小米 18 Pro 比价，纠结性价比",
-    },
-    "小米那个怎么样了",
-  );
-  assert.equal(ctx.memorySummary, undefined);
+test("注入：KV 档案/摘要/待办槽位不在默认注入键表（读路径整体下线）", () => {
+  // 2026-11-30 收口：KV 槽位 → prompt 的转译层（sliceMemoryEntriesToPromptContext）
+  // 已删除。画像/摘要/待办的权威源各自独立（USER_PROFILE.md / structured_facts /
+  // commitments 表），KV 停写槽位不再被任何 prompt 读路径复活——尤其
+  // memory_open_loops：无时间戳的冻结行曾把已弹窗送达的提醒当「未完成」复活。
+  for (const key of [
+    "user_profile",
+    "memory_summary",
+    "memory_preferences",
+    "memory_facts",
+    "memory_commitments",
+    "memory_open_loops",
+    "session_recap",
+  ] as const) {
+    assert.equal(
+      (DEFAULT_AGENT_PROMPT_MEMORY_KEYS as readonly string[]).includes(key),
+      false,
+      `${key} 不应再出现在默认注入键表`,
+    );
+  }
 });
 
 test("待办块：逾期优先、带截止日、最多 3 条", async () => {

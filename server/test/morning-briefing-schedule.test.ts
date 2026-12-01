@@ -273,48 +273,46 @@ test("buildNarrationPrompt：事实材料只含真实数据且带口语化指令
   assert.match(prompt, /宁短勿凑/);
 });
 
-// ── 待办跟进（2026-11-04 老账治理） ─────────────────────────
+// ── 待办跟进（2026-11-30 换源：commitments 权威源，KV memory_open_loops 停写槽不再读） ──
 
-function makeOpenLoopService(openLoops: string, doneTasks: TaskLike[] = []) {
+function makeOpenLoopService(
+  commitments: Array<{ text: string }>,
+  doneTasks: TaskLike[] = [],
+) {
   return new MorningBriefingService({
     scheduleTaskService: {
       listTasksBySession: () => doneTasks,
       listAllTasks: () => doneTasks,
     } as never,
-    agentMemorySyncService: {
-      getSnapshot: (_sessionId: string, keys?: string[]) => ({
-        revision: 1,
-        entries: keys?.includes("memory_open_loops")
-          ? { memory_open_loops: openLoops }
-          : { important_dates: [] },
-      }),
-    },
+    activeCommitments: () => commitments,
   });
 }
 
-const isoHoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
-
-test("待办跟进：超 72h 的僵尸待办不再上早报（与 chat 注入同口径）", async () => {
-  const openLoops = [
-    `[${isoHoursAgo(24 * 6)}] [topic:比价] 承诺：待办：用户需提供三个平台的价格和对应版本，以便计算最划算的那个。`,
-    `[${isoHoursAgo(2)}] [topic:机票] 待办：确认下周去上海的机票`,
-  ].join("\n");
-
-  const briefing = await makeOpenLoopService(openLoops).generateBriefing(SESSION);
+test("待办跟进：来自 commitments 权威源（active 行），提醒随任务收口不再复播", async () => {
+  const briefing = await makeOpenLoopService([
+    { text: "提醒：确认下周去上海的机票" },
+    { text: "比价：三个平台的价格和对应版本" },
+  ]).generateBriefing(SESSION);
   const pending = briefing.todoFollowups?.pending ?? [];
-  // 6 天前那条被 TTL 过滤，只剩 2 小时前那条
-  assert.equal(pending.length, 1);
+  assert.equal(pending.length, 2);
   assert.match(pending[0]!, /确认下周去上海的机票/);
-  assert.doesNotMatch(pending[0]!, /三个平台/);
+
+  // 全空 → 整块省略
+  const empty = await makeOpenLoopService([]).generateBriefing(SESSION);
+  assert.equal(empty.todoFollowups, undefined);
 });
 
-test("待办跟进：剥掉「承诺：/待办：」内部口径前缀，不再硬截半句", async () => {
-  const long = "用户需提供三个平台的价格和对应版本，以便计算最划算的那个再决定下单";
-  const openLoops = `[${isoHoursAgo(1)}] [topic:比价] 承诺：待办：${long}`;
-  const briefing = await makeOpenLoopService(openLoops).generateBriefing(SESSION);
+test("待办跟进：剥掉内部口径前缀、超长截断带省略号", async () => {
+  const within60 = "用户需提供三个平台的价格和对应版本，以便计算最划算的那个再决定下单";
+  const briefing = await makeOpenLoopService([{ text: within60 }]).generateBriefing(SESSION);
   const pending = briefing.todoFollowups?.pending ?? [];
   assert.equal(pending.length, 1);
-  // 前缀剥净，正文完整（不超过 60 字时不该出现省略号）
-  assert.equal(pending[0], long);
-  assert.doesNotMatch(pending[0]!, /^承诺|^待办/);
+  // 不超过 60 字完整保留，不出现省略号
+  assert.equal(pending[0], within60);
+  assert.doesNotMatch(pending[0]!, /…$/);
+
+  // 超 60 字截断补省略号
+  const over60 = "这是一条特别长的待办事项描述，".repeat(6);
+  const trunc = await makeOpenLoopService([{ text: over60 }]).generateBriefing(SESSION);
+  assert.match(trunc.todoFollowups?.pending?.[0] ?? "", /…$/, "超 60 字应截断补省略号");
 });

@@ -118,6 +118,13 @@ abstract final class MobileTheme {
           ? MobilePalette.dark
           : MobilePalette.light;
 
+  /// Agent 专属页（及档案编辑页）的页面底：
+  /// - 深色与主壳 `MobileHomePage` 的 `ColoredBox(#171717)` 同色，跨页无色差；
+  /// - 浅色比纯白低一档的中性浅灰——白玻璃卡必须压在「比它暗一点」的底上
+  ///   才有轮廓，纯白底 + 白卡边界会整个消失。
+  static const Color agentHomeDarkBase = Color(0xFF171717);
+  static const Color agentHomeLightBase = Color(0xFFEFEFF2);
+
   /// 输入框圆角(现代极简,大圆角)。
   static const double inputRadius = 24;
 

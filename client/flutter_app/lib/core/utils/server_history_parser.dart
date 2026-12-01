@@ -68,6 +68,15 @@ ParsedServerHistory parseServerHistoryMessages({
             : null;
     final bool hasEveningDigest =
         eveningDigest != null && eveningDigest.isNotEmpty;
+    // 早安简报卡回填（2026-11-29 落聊天流定稿）：服务端 WAL 透传结构化
+    // briefing，重装/换设备后历史里的简报仍以卡片形态还原（同 eveningDigest）。
+    final Object? rawMorningBriefing = item["morningBriefing"];
+    final Map<String, dynamic>? morningBriefing =
+        role == "assistant" && rawMorningBriefing is Map
+            ? Map<String, dynamic>.from(rawMorningBriefing)
+            : null;
+    final bool hasMorningBriefing =
+        morningBriefing != null && morningBriefing.isNotEmpty;
     // 媒体卡回填（2026-11-09）：服务端 WAL 透传本轮 mediaCards，重装/
     // 换设备后历史里的照片气泡才能重建（URL 指向服务端转存资产，可直接加载）。
     final List<Map<String, dynamic>>? mediaCards =
@@ -122,8 +131,13 @@ ParsedServerHistory parseServerHistoryMessages({
       userImageUrls: userImageUrls,
       mediaCards:
           (mediaCards != null && mediaCards.isNotEmpty) ? mediaCards : null,
-      contentType: hasEveningDigest ? "evening_digest" : "text",
+      contentType: hasMorningBriefing
+          ? "morning_briefing"
+          : hasEveningDigest
+              ? "evening_digest"
+              : "text",
       eveningDigest: eveningDigest,
+      morningBriefing: morningBriefing,
     ));
     fromBubbles.add(false);
   }

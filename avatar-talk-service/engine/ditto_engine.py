@@ -9,11 +9,16 @@
 依赖 D:\\Ditto\\repo 的 core 代码与 D:\\Ditto\\checkpoints 权重。
 """
 
+import hashlib
+import json
 import math
 import os
+import pickle
 import random
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 REPO_DIR = r"D:\Ditto\repo"
 CKPT_DIR = r"D:\Ditto\checkpoints"
@@ -26,31 +31,65 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils.spectral_norm import remove_spectral_norm
 
+# 权重合计 2.16GB（NVMe）。默认 torch.load 会整块读入 + 反序列化，冷启动要
+# 十几秒；mmap=True 让权重按需映射，省掉这部分拷贝（引擎里所有 load 都是
+# 只读权重，没有就地修改）。非 zipfile 格式或调用方显式传参时自动回退。
+# 权重加载：mmap=True 避免整块读入 + 反序列化。实测（212MB decoder.pth）
+# torch.load(mmap=True) 只要 0.2s，瓶颈根本不在磁盘或 pickle 解析，而在
+# 随后的 .to(cuda) 显存传输 —— 换 safetensors 零拷贝格式也只省 0.17s/文件，
+# 不值得多存一份 570MB 副本（2026-12-01 实测，别再折腾这个方向）。
+_TORCH_LOAD_ORIG = torch.load
+
+
+def _torch_load_mmap(f, *args, **kwargs):  # noqa: ANN001
+    kwargs.setdefault("mmap", True)
+    try:
+        return _TORCH_LOAD_ORIG(f, *args, **kwargs)
+    except (RuntimeError, ValueError, TypeError):
+        kwargs.pop("mmap", None)
+        return _TORCH_LOAD_ORIG(f, *args, **kwargs)
+
+
+torch.load = _torch_load_mmap
+
 from core.atomic_components.audio2motion import Audio2Motion
-from core.atomic_components.avatar_registrar import AvatarRegistrar
 from core.atomic_components.cfg import parse_cfg
 from core.atomic_components.condition_handler import ConditionHandler
 from core.atomic_components.motion_stitch import MotionStitch, bin66_to_degree
-from core.atomic_components.wav2feat import Wav2Feat
 
 # 上传照片的抠像只在内存里做（用户要求：磁盘不保存任何处理后的 PNG）。
 # 注册器读图后、人脸检测/特征提取前，把背景替换为中性色——decoder 会
 # 忠实重建源图背景，源头替换后所有渲染帧的背景都是中性色，歪头也不露
 # 照片背景。原图按用户上传原样落盘，重启/热切换加载时现抠现建。
-from core.atomic_components import avatar_registrar as _avatar_registrar_mod
-
-_orig_load_source_frames = _avatar_registrar_mod.load_source_frames
-
-
-def _load_source_frames_matted(source_path, max_dim=-1, n_frames=-1):
-    rgb_list, is_image_flag = _orig_load_source_frames(
-        source_path, max_dim=max_dim, n_frames=n_frames)
-    for i, rgb in enumerate(rgb_list):
-        rgb_list[i] = matte_avatar_photo(rgb)
-    return rgb_list, is_image_flag
+#
+# 注意：avatar_registrar / wav2feat 都在函数里延迟导入。它们会连带拉起
+# insightface、mediapipe、onnxruntime（合计 2~4s），而这些只有「注册头像」
+# 和「音频→运动」才用得到 —— 放在模块顶层等于每次启动都白付。
+AvatarRegistrar = None      # 首次注册时才导入并赋值
+Wav2Feat = None
+_REGISTRAR_PATCHED = False
 
 
-_avatar_registrar_mod.load_source_frames = _load_source_frames_matted
+def _ensure_registrar_module():
+    """首次注册头像时导入注册器并打上抠像补丁（幂等）。"""
+    global AvatarRegistrar, _REGISTRAR_PATCHED
+    if _REGISTRAR_PATCHED:
+        return AvatarRegistrar
+    from core.atomic_components import avatar_registrar as _mod
+
+    orig = _mod.load_source_frames
+
+    def _matted(source_path, max_dim=-1, n_frames=-1):
+        rgb_list, is_image_flag = orig(
+            source_path, max_dim=max_dim, n_frames=n_frames)
+        for i, rgb in enumerate(rgb_list):
+            rgb_list[i] = matte_avatar_photo(rgb)
+        return rgb_list, is_image_flag
+
+    _mod.load_source_frames = _matted
+    AvatarRegistrar = _mod.AvatarRegistrar
+    _REGISTRAR_PATCHED = True
+    return AvatarRegistrar
 from core.models.decoder import Decoder
 from core.models.warp_network import WarpNetwork
 
@@ -75,9 +114,22 @@ IDLE_EXPR_MAX_DELTA = 0.006              # 限制空闲表情在关键点空间�
 # 能量在产出端挂在 x_d_info 私有键 "_ges"=(energy, motion_time)，私有键
 # 必须在进 stitch 前弹出（_mix_s_d_info 按 d0 逐键相对运算会 KeyError）。
 # ctrl_motion 里 delta 先加后乘 alpha，base delta_pitch 按 /alpha 预除。
-GESTURE_ALPHA_GAIN = 0.35    # 音量对 LMDM 运动的放大：mult = 1 + gain * e
-GESTURE_ALPHA_MAX = 1.35     # 放大倍数上限
+# 2026-11-30 收敛默认并 env 化：Ditto 是 2D 单图驱动，大倍数放大 LMDM 运动
+# 会放大 2D 伪影（侧脸五官形变、嘴部"往一边歪"），用户要求整体幅度收敛。
+GESTURE_ALPHA_GAIN = float(os.getenv("AVATAR_GESTURE_ALPHA_GAIN", "0.22") or 0.22)
+GESTURE_ALPHA_MAX = float(os.getenv("AVATAR_GESTURE_ALPHA_MAX", "1.15") or 1.15)
 GESTURE_TAIL_SEC = 0.35      # 句尾收零时长（收势帧回中性不跳变）
+
+# 流式路径首窗提前量：音频 ≥ 这么多运动帧就 pad 开首窗（不必等满 3.2s 窗口）。
+# 交付上限会 clamp 到真实帧数，pad 条件不会变成可见帧；窗口太小时口型预测
+# 上下文不足，12 帧（0.48s）是"够 HuBERT 出特征 + LMDM 有据可依"的下限。
+STREAM_FIRST_WINDOW_MIN_FRAMES = 12
+_raw_swf = (os.getenv("AVATAR_STREAM_FIRST_WINDOW_FRAMES") or "").strip()
+if _raw_swf:
+    try:
+        STREAM_FIRST_WINDOW_MIN_FRAMES = max(4, int(_raw_swf))
+    except ValueError:
+        pass
 
 # ── 空闲/倾听微动增强 ──
 # 情绪基的嘴部分量比例：0 = 情绪表情（眉眼颊）不动嘴。旧值 0.15 会让
@@ -91,6 +143,22 @@ IDLE_SACC_MAX_DEG = 13.0        # 注视转移扫视幅度（°）
 IDLE_SACC_GAIN = 1.0            # 扫视 exp 注入总增益
 IDLE_BREATH_SCALE = 0.004       # 呼吸的 scale 起伏（胸廓/整体轻微起伏）
 IDLE_BLINK_LONG_EVERY = (6, 12) # 平均每 6-12 次眨眼掺一次长眨眼（闭眼 ~1s）
+
+# ── 眨眼唇稳（2026-11-30）──
+# 挖帧眨眼表的闭眼关键点几何会经 warp 网络/解码器在整张中脸生成「挤眼笑」：
+# 嘴角上扬、脸颊抬高（实测闭眼峰值帧中脸形变 8.5，比眼部变化 5.4 还大；
+# exp 层唇分量已清零仍无解——缩幅/合成 y 位移/单 kp 驱动均等比缩小闭眼与
+# 笑，闭眼与笑容在解码器里绑死，无关键点级分离解）。空闲 9fps 交付下一次
+# 眨眼只采样 ~3 帧，深闭眼帧一停 110~330ms，被感知为「眨眼带嘴角跳动」。
+# 修法：深闭眼帧保留眼部，下半脸（鼻翼以下至下巴）合成自上一睁眼帧（羽化），
+# 头部移动量在 111ms 内 <1px，接缝不可见。AVATAR_BLINK_LIP_FIX=0 关闭。
+BLINK_LIP_FIX_Y0 = 0.56        # 合成区上缘（闭眼睑线 ~0.53 之下、嘴角 ~0.60 之上）
+BLINK_LIP_FIX_Y1 = 0.96        # 下缘（含下巴）
+BLINK_LIP_FIX_X0 = 0.12
+BLINK_LIP_FIX_X1 = 0.88
+BLINK_LIP_FIX_FEATHER = 0.015  # 羽化 sigma（占短边比例；带窄防越睑线）
+BLINK_LIP_FIX_ROW_THR = 0.004  # 眨眼行幅度阈值（超过视为深闭眼帧；睁眼行 0 恒为 0）
+
 
 
 def _log(msg):
@@ -193,7 +261,6 @@ class _GraphLMDM:
                 self._x.copy_(x)
             i += 1
         return x.float().cpu().numpy()
-
 
 # ── 人物抠像与蒙版（MODNet 真 alpha matting）──
 # 二值分割只给硬边界（发丝间隙的原图背景像素无法清理，白边反复复发），
@@ -321,6 +388,93 @@ def _mask_png_bytes(mask: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+class _BehaviorSched:
+    """单通道拟人行为调度器（2026-11-29 设计原则落地）。
+
+    状态机只负责「现在是什么状态」的软监测；状态内的动作由这里按状态
+    权重从行为曲目里轮换播放——同类行为不连播、时长随机、允许静默，
+    基础层（呼吸/眨眼/微扫视/头姿游走）恒在。目的：无限逼近真人在该
+    状态下会做出的动作组合，而不是固定节拍的硬编码模式。
+
+    单通道：同一时刻只有一个主动行为在演，输出经平滑包络后由
+    _listening/_thinking 的 pose/expr 层消费。
+    """
+
+    # 行为曲目权重（按状态配比；聆听者点头但也会歪头/瞥开/挑眉/微笑/静听；
+    # 思考者不点头——以视线漂移、侧倾和静默为主）
+    WEIGHTS = {
+        "listening": {"nod": .26, "tilt": .16, "gaze_away": .12,
+                      "brow": .18, "smile": .10, "still": .18},
+        "thinking": {"nod": .00, "tilt": .18, "gaze_away": .32,
+                     "brow": .12, "smile": .00, "still": .38},
+    }
+
+    def __init__(self):
+        self.state = "idle"
+        self.name = "still"
+        self.t0 = 0.0
+        self.dur = 0.0
+        self.params = {}
+        self._last = None
+
+    def _pick(self, t: float, state: str):
+        weights = self.WEIGHTS.get(state)
+        if not weights:
+            self.name = "still"
+            self.params = {}
+            self.dur = random.uniform(1.0, 2.0)
+            self.t0 = t
+            return
+        names = [n for n, w in weights.items() if w > 0 and n != self._last]
+        picks = [weights[n] for n in names]
+        name = random.choices(names, weights=picks, k=1)[0]
+        self._last = name
+        self.name = name
+        self.t0 = t
+        p = self.params = {}
+        if name == "nod":
+            p["amp"] = random.uniform(0.9, 2.6)
+            p["waves"] = 2 if random.random() < 0.3 else 1
+            self.dur = p["waves"] * random.uniform(0.5, 0.8)
+        elif name == "tilt":
+            p["side"] = random.choice((-1.0, 1.0)) * random.uniform(0.8, 2.2)
+            self.dur = random.uniform(2.0, 5.0)
+        elif name == "gaze_away":
+            p["yaw"] = random.choice((-1.0, 1.0)) * random.uniform(1.2, 2.6)
+            p["pitch"] = (random.uniform(-1.6, -0.6)   # 思考者视线偏上
+                          if state == "thinking" else random.uniform(-0.5, 0.5))
+            self.dur = random.uniform(1.5, 3.5)
+        elif name == "brow":
+            p["w"] = random.uniform(0.22, 0.42)
+            self.dur = random.uniform(1.6, 2.8)
+        elif name == "smile":
+            p["w"] = random.uniform(0.20, 0.38)
+            self.dur = random.uniform(2.0, 3.5)
+        else:   # still
+            self.dur = random.uniform(1.5, 4.0)
+
+    def gaze_target(self):
+        """gaze_away 行为进行中时返回 (yaw°, pitch°) 注视目标，否则 None。"""
+        if self.name == "gaze_away":
+            return (self.params["yaw"], self.params["pitch"])
+        return None
+
+    def update(self, t: float, state: str) -> None:
+        if state != self.state:
+            self.state = state
+            self._last = None
+            self._pick(t, state)
+        elif t >= self.t0 + self.dur:
+            self._pick(t, state)
+
+    def envelope(self) -> float:
+        """行为包络：首尾 0.4s 平滑起落，中段 1。"""
+        u_in = min(1.0, max(0.0, (time.monotonic() - self.t0) / 0.4))
+        u_out = min(1.0, max(0.0, (self.t0 + self.dur - time.monotonic()) / 0.4))
+        a = min(u_in, u_out)
+        return a * a * (3 - 2 * a)
+
+
 def _frame_energy(audio_16k: np.ndarray, total: int, apply_tail: bool = True) -> np.ndarray:
     """25fps 运动帧的音频能量（说话手势层输入）：逐帧 RMS → 快攻慢释包络
     → 按句内 90 分位归一化到 [0,1]。
@@ -358,10 +512,85 @@ def _frame_energy(audio_16k: np.ndarray, total: int, apply_tail: bool = True) ->
     return e
 
 
+# ── 头像注册产物缓存 ────────────────────────────────────────────────────
+# 抠像（MODNet）+ 人脸检测/特征（insightface + motion/appearance extractor）
+# 与空闲表情基、人物蒙版，只取决于「原图字节 + 引擎参数」，跟进程生命周期
+# 无关。服务每次重启后客户端上传的还是同一张图，整段重跑（实测 ~8.4s）
+# 没有意义。这里按原图内容哈希落盘，命中即跳过整段注册。
+#
+# 隐私边界：缓存是头像的衍生物（含抠像后的 RGB 与蒙版），仅存在本机
+#   avatar-talk-service/data/avatar-cache/；换头像时自动清理旧文件；
+#   AVATAR_CACHE=0 可彻底关闭（回到每次现算）。
+AVATAR_CACHE_ENABLED = (os.environ.get("AVATAR_CACHE") or "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+AVATAR_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "avatar-cache")
+# 注册算法 / 表情基 / 蒙版逻辑一改就 +1，旧缓存自动作废，避免读到过期产物。
+AVATAR_CACHE_VERSION = 1
+
+
+def _avatar_cache_key(avatar_path: str, params: dict) -> str | None:
+    """原图内容 + 引擎参数的哈希。同一张图无论上传多少次都命中同一个 key。"""
+    if not AVATAR_CACHE_ENABLED:
+        return None
+    try:
+        h = hashlib.sha256()
+        with open(avatar_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(json.dumps(params, sort_keys=True, default=str).encode("utf-8"))
+        h.update(f"v{AVATAR_CACHE_VERSION}".encode("ascii"))
+        return h.hexdigest()[:32]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _avatar_cache_load(key: str | None) -> dict | None:
+    if not key:
+        return None
+    path = os.path.join(AVATAR_CACHE_DIR, f"{key}.pkl")
+    try:
+        if not os.path.exists(path):
+            return None
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        if not isinstance(data, dict) or data.get("version") != AVATAR_CACHE_VERSION:
+            return None
+        return data
+    except Exception as exc:  # noqa: BLE001
+        # 缓存损坏/版本不符/依赖变更：静默回退到完整注册，绝不影响可用性
+        _log(f"头像缓存不可用，改走完整注册: {exc}")
+        return None
+
+
+def _avatar_cache_save(key: str | None, payload: dict) -> None:
+    if not key:
+        return
+    try:
+        os.makedirs(AVATAR_CACHE_DIR, exist_ok=True)
+        path = os.path.join(AVATAR_CACHE_DIR, f"{key}.pkl")
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump({**payload, "version": AVATAR_CACHE_VERSION},
+                        f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+        # 单头像场景：只留最新一份，换头像后旧缓存立即作废（隐私 + 省空间）
+        for name in os.listdir(AVATAR_CACHE_DIR):
+            if name.endswith(".pkl") and name != os.path.basename(path):
+                try:
+                    os.remove(os.path.join(AVATAR_CACHE_DIR, name))
+                except OSError:
+                    pass
+        _log(f"头像注册缓存已保存 {os.path.basename(path)} "
+             f"({os.path.getsize(path) / 1e6:.1f}MB)")
+    except Exception as exc:  # noqa: BLE001
+        _log(f"头像缓存写入失败（不影响本次加载）: {exc}")
+
+
 class DittoEngine:
     def __init__(
         self,
-        avatar_path: str,
+        avatar_path: str | None = None,
         max_dim: int = 1920,
         steps: int = 50,
         pose_alpha: float = 1.0,
@@ -386,15 +615,36 @@ class DittoEngine:
             default_kwargs,
         ) = parse_cfg(CFG_PKL, DATA_ROOT)
         self.default_kwargs = default_kwargs
+        _t_cfg = time.time()
+        _log(f"[骨架] 配置解析 {_t_cfg - t0:.1f}s")
 
-        self.registrar = AvatarRegistrar(**avatar_registrar_cfg)
+        # 关键：registrar(检测+特征，9s) 只有「首次注册/换头像」才用得到，
+        # 头像缓存命中时完全不需要 —— 启动时压根不装它（懒加载）。
+        # 也不做多线程并行构造：torch.load 反序列化持 GIL，实测 11.8s 比
+        # 串行 6.5s 还慢。启动关键路径 = 渲染链 + HuBERT，约 6.5s。
+        # 显式初始化 CUDA 上下文，避免首次渲染时才付这笔钱。
+        t_par = time.time()
+        t_cuda = time.time()
+        torch.zeros(1, device=DEV)
+        _log(f"[骨架] CUDA 上下文 {time.time() - t_cuda:.1f}s")
+        self._registrar_cfg = avatar_registrar_cfg
+        self.registrar = None
+        self._registrar_future = None
         self.cond_handler = ConditionHandler(**condition_handler_cfg)
         self.a2m = Audio2Motion(lmdm_cfg)
         self.stitch = MotionStitch(stitch_network_cfg)
         self.warp = WarpNetwork(**warp_network_cfg)
         self.decoder = Decoder(**decoder_cfg)
+        # HuBERT（1.4GB ONNX）按需加载：空闲/倾听/思考渲染完全不需要它，
+        # 只有「音频→运动」才用。启动关键路径因此再省 4~6s。
+        self._wav2feat = None
+        self._wav2feat_cfg = wav2feat_cfg
+        self._wav2feat_lock = threading.Lock()
         self.decoder.model.to(memory_format=torch.channels_last)
-        self.wav2feat = Wav2Feat(**wav2feat_cfg)
+        _log(f"[骨架] 关键网络就绪 {time.time() - t_par:.1f}s"
+             f"（registrar / HuBERT 均懒加载）")
+        _t_net = time.time()
+        _log(f"[骨架] 六个网络构造 {_t_net - _t_cfg:.1f}s（累计 {_t_net - t0:.1f}s）")
 
         self.jpeg_quality = jpeg_quality
         self.dec_size = dec_size
@@ -462,6 +712,11 @@ class DittoEngine:
         self._sacc_dur = 0.1
         self._sacc_next = 0.0
         self._force_blink_at = None      # 扫视后强排一次眨眼的时间点
+        # 眨眼唇稳状态（见 BLINK_LIP_FIX_* 常量注释）
+        self._blink_lip_fix = (os.getenv("AVATAR_BLINK_LIP_FIX") or "1") != "0"
+        self._idle_prev_open = None      # 上一睁眼空闲帧（合成源，uint8 RGB）
+        self._lip_fix_mask_cache = None  # 羽化掩码缓存（按帧尺寸）
+        self._blink_lip_fix_logged = False
         # 中性唇姿微漂移：微张/抿嘴（不含微笑方向，微笑由说话负责）
         self._lip_part_vec = None        # 唇部"张合方向"单位向量（来自 surprise 唇部差）
         self._lip_p = 0.0
@@ -517,6 +772,36 @@ class DittoEngine:
         self._lis_expr_dur = 1.0
         self._lis_expr_next = 0.0
 
+        # 思考态：由 FSM 控制（set_thinking）。眼神上飘（远眺斟酌）+ 缓慢侧倾，
+        # 不点头（点头是倾听的语义）；微动幅度比倾听更收敛——思考态持续较久。
+        # delta_pitch 正方向 = 低头（与倾听点头同号），上飘取负。
+        self.thinking = False
+        self._think_pitch_now = 0.0
+        self._think_pitch_from = 0.0
+        self._think_pitch_to = 0.0
+        self._think_pitch_t0 = 0.0
+        self._think_pitch_dur = 2.0
+        self._think_pitch_next = 0.0
+        self._think_tilt_now = 0.0
+        self._think_tilt_from = 0.0
+        self._think_tilt_to = 0.0
+        self._think_tilt_t0 = 0.0
+        self._think_tilt_dur = 2.5
+        self._think_tilt_next = 0.0
+        # 思考表情：接近中性为主 + 偶发轻挑眉，节奏比倾听更慢
+        self._think_expr_w = {}
+        self._think_expr_from = {}
+        self._think_expr_to = {}
+        self._think_expr_t0 = 0.0
+        self._think_expr_dur = 2.0
+        self._think_expr_next = 0.0
+
+        # 拟人行为调度器（状态机软监测 → 行为曲目动态轮换）：2026-11-29
+        # 设计原则——状态内动作必须动态拟人，不允许固定节拍的硬编码模式。
+        # 程序化行为调度器：非语音三态的姿态/表情/扫视/呼吸由它主导。
+        self._beh = _BehaviorSched()
+
+
         # 官方眨眼序列定义在 25fps 运动轴上；渲染也必须按运动时间取样，
         # 不能按 render 调用次数推进，否则眨眼会被拉长甚至看不出来。
         self._eye_anchor_idx = 0
@@ -542,8 +827,51 @@ class DittoEngine:
                 remove_spectral_norm(module)
                 module.weight.data.copy_(weight)
         self.decoder.model.half()
-        self.load_avatar(avatar_path)
-        _log(f"引擎就绪 {time.time() - t0:.1f}s，头像 {self.avatar_size[0]}x{self.avatar_size[1]}")
+        _log(f"[骨架] decoder 半精度+谱归一化折叠完成（累计 {time.time() - t0:.1f}s）")
+        self.avatar_ready = False
+        if avatar_path:
+            self.load_avatar(avatar_path)
+            _log(f"引擎就绪 {time.time() - t0:.1f}s，头像 {self.avatar_size[0]}x{self.avatar_size[1]}")
+        else:
+            # 骨架模式：只加载权重/建模，不碰头像。服务启动时后台跑这段，
+            # 与客户端「发现服务 + 上传头像」并行，冷启动关键路径只留注册。
+            _log(f"引擎骨架就绪 {time.time() - t0:.1f}s（未加载头像，等上传）")
+
+    @property
+    def wav2feat(self):
+        """HuBERT 特征提取器（1.4GB ONNX），按需加载、线程安全。
+
+        它是「音频 → 运动」的唯一入口：说话、表情基生成、手势能量才会用到；
+        空闲微动/眨眼/倾听/思考全是程序化 + 渲染链，完全不需要它。因此不
+        放在启动关键路径上——首次真正需要时（或 ready 后台预热）再装。
+        """
+        obj = self._wav2feat
+        if obj is not None:
+            return obj
+        with self._wav2feat_lock:
+            if self._wav2feat is None:
+                _t = time.time()
+                from core.atomic_components.wav2feat import Wav2Feat as _Wav2Feat
+                self._wav2feat = _Wav2Feat(**self._wav2feat_cfg)
+                _log(f"HuBERT 加载完成 {time.time() - _t:.1f}s（懒加载）")
+            return self._wav2feat
+
+    def _ensure_registrar(self):
+        """按需拿人脸注册器（检测 + 3 landmark + 2 extractor，约 9s）。
+
+        头像缓存命中时永远不会走到这里——这正是启动关键路径能砍掉 9s 的原因。
+        只有首次注册（新装/换头像）才付这笔钱，且会写缓存，下次不再付。
+        """
+        if self.registrar is not None:
+            return self.registrar
+        fut = self._registrar_future
+        if fut is None:
+            cls = _ensure_registrar_module()
+            fut = ThreadPoolExecutor(max_workers=1).submit(
+                cls, **self._registrar_cfg)
+            self._registrar_future = fut
+        self.registrar = fut.result()
+        return self.registrar
 
     def load_avatar(self, avatar_path: str) -> dict:
         """加载 / 热切换头像：重新注册人脸并重建 CUDA Graph，模型权重复用。
@@ -558,13 +886,34 @@ class DittoEngine:
         self._st_xs = self._st_xd = self._st_out = None
         self.xs_t = None
 
-        source_info = self.registrar(
-            avatar_path, max_dim=self.max_dim, n_frames=-1,
-            crop_scale=self.default_kwargs.get("crop_scale", 2.3),
-            crop_vx_ratio=self.default_kwargs.get("crop_vx_ratio", 0),
-            crop_vy_ratio=self.default_kwargs.get("crop_vy_ratio", -0.125),
-            crop_flag_do_rot=self.default_kwargs.get("crop_flag_do_rot", True),
-        )
+        crop_args = {
+            "max_dim": self.max_dim,
+            "crop_scale": self.default_kwargs.get("crop_scale", 2.3),
+            "crop_vx_ratio": self.default_kwargs.get("crop_vx_ratio", 0),
+            "crop_vy_ratio": self.default_kwargs.get("crop_vy_ratio", -0.125),
+            "crop_flag_do_rot": self.default_kwargs.get("crop_flag_do_rot", True),
+        }
+        # 缓存 key 覆盖所有影响注册/表情基/蒙版结果的参数
+        cache_key = _avatar_cache_key(avatar_path, {
+            **crop_args,
+            "steps": self.steps,
+            "pose_alpha": self.pose_alpha,
+            "emo": self.emo,
+            "emos": [list(x) for x in IDLE_EXPR_EMOS],
+            "dec_size": self.dec_size,
+        })
+        cached = _avatar_cache_load(cache_key)
+
+        if cached and cached.get("source_info") is not None:
+            source_info = cached["source_info"]
+            _log(f"头像注册缓存命中，跳过抠像/人脸检测/特征 "
+                 f"({time.time() - t0:.2f}s)")
+        else:
+            t_reg = time.time()
+            source_info = self._ensure_registrar()(
+                avatar_path, n_frames=-1, **crop_args,
+            )
+            _log(f"头像注册完成（抠像+检测+特征）{time.time() - t_reg:.1f}s")
         frame0 = source_info["img_rgb_lst"][0]
         h0, w0 = frame0.shape[:2]
         f_s = torch.from_numpy(source_info["f_s_lst"][0]).to(DEV).to(self.dtype)
@@ -578,13 +927,14 @@ class DittoEngine:
         # 中性表情基底 + 头姿幅度
         self.cond_handler.setup(source_info, emo=self.emo, ch_info=self.ch_info)
         self._setup_a2m()
-        # 官方只加一个常量 delta_pitch=2，没有额外的周期性头姿。
-        # 注意：idle 每帧会显式传 delta_*，会覆盖 overall 里的同名项，
-        # 所以这个基准量必须两边一致（见 render_idle 的 base_ctrl），
-        # 否则一开口头会整体下俯 2°、收句又抬回去。
+        # 说话/空闲共用的常量头姿基准（两边必须一致，见 render_idle 的
+        # base_ctrl 叠加）。2026-11-29 回归官方默认：官方仓库 ctrl_info 默认
+        # 为空、demo 裸跑 LMDM 姿态，此前的 +2° 低头基准是我们自己加的——
+        # 实测说话时 LMDM 俯仰摆幅本就 -5°~+7° 且略偏低头，再叠 +2° 就是
+        # 「头只会往下低」。基准归 0，摆幅另在说话 ctrl 里单独收敛。
         _ctrl = self.default_kwargs.get("overall_ctrl_info") or {}
         self.base_ctrl = {
-            "delta_pitch": float(_ctrl.get("delta_pitch", 2)),
+            "delta_pitch": float(_ctrl.get("delta_pitch", 0)),
             "delta_yaw": float(_ctrl.get("delta_yaw", 0)),
             "delta_roll": float(_ctrl.get("delta_roll", 0)),
         }
@@ -620,36 +970,63 @@ class DittoEngine:
 
         # 静音跑一遍扩散，取其中的微表情作为空闲运动库；失败则退回纯程序化微动
         self._build_idle_bank()
-        # 表情基：只用静音 + 不同情绪条件，提取眉眼颊方向的差向量
-        self._build_expr_basis()
+        # 表情基：只用静音 + 不同情绪条件，提取眉眼颊方向的差向量。
+        # 纯头像属性（~2.7s 的扩散），随注册产物一起缓存。
+        if cached and cached.get("expr_basis") is not None:
+            self._expr_basis = cached["expr_basis"]
+            self._lip_part_vec = cached.get("lip_part_vec")
+            _log(f"空闲表情基复用缓存 {list(self._expr_basis)}")
+        else:
+            self._build_expr_basis()
 
         # 人物分割蒙版（背景透明化）：渲染管线就绪后渲一帧中性帧做分割。
         # 关键：渲染输出是 decoder 的固定方形裁剪区（512×512），不是整张源图，
         # 所以蒙版必须对「渲染出的中性帧」分割——天然与所有帧同坐标系。
         # 失败时置 None → /api/avatar/mask 404 → 客户端保持不透明（同旧行为）。
-        try:
-            probe = self.render_frame(self._neutral_motion())
-            self.person_mask = _compute_person_mask(probe)
-            self.mask_png = _mask_png_bytes(self.person_mask)
+        if cached and cached.get("person_mask") is not None:
+            self.person_mask = cached["person_mask"]
+            self.mask_png = cached.get("mask_png")
             self.mask_rev += 1
-            _log(f"人物蒙版已更新 rev={self.mask_rev} "
+            _log(f"人物蒙版复用缓存 rev={self.mask_rev} "
                  f"person%={100 * float((self.person_mask > 127).mean()):.1f}")
-        except Exception as exc:  # noqa: BLE001
-            self.person_mask = None
-            self.mask_png = None
-            _log(f"人物蒙版计算失败，背景保持不透明: {exc}")
+        else:
+            try:
+                probe = self.render_frame(self._neutral_motion())
+                self.person_mask = _compute_person_mask(probe)
+                self.mask_png = _mask_png_bytes(self.person_mask)
+                self.mask_rev += 1
+                _log(f"人物蒙版已更新 rev={self.mask_rev} "
+                     f"person%={100 * float((self.person_mask > 127).mean()):.1f}")
+            except Exception as exc:  # noqa: BLE001
+                self.person_mask = None
+                self.mask_png = None
+                _log(f"人物蒙版计算失败，背景保持不透明: {exc}")
+
+        if not cached:
+            # 首次注册：把整包产物落盘，下次服务重启直接命中
+            _avatar_cache_save(cache_key, {
+                "source_info": source_info,
+                "expr_basis": self._expr_basis,
+                "lip_part_vec": self._lip_part_vec,
+                "person_mask": self.person_mask,
+                "mask_png": self.mask_png,
+            })
 
         self._last_motion = None
         self.reset_stream(keep_pose=False)
+        self.avatar_ready = True
         elapsed = time.time() - t0
         _log(f"头像已加载 {avatar_path} ({w0}x{h0}) {elapsed:.1f}s")
         return {"elapsed_s": round(elapsed, 2), "size": [w0, h0]}
 
     # ── 图捕获 ──
     def _install_blink_tables(self):
-        """眨眼多样化：官方只有固定 15 帧（0.6s）眨眼 + 60-100 帧随机睁眼；
-        扩展一张长眨眼波形（~26 帧，闭眼更久、幅度略柔）并重排节奏表，
-        平均每 6-12 次眨眼掺一次长眨眼。说话/空闲共用同一套表。"""
+        """眨眼多样化 + 提速：官方波形 15 帧（0.6s）本身就是慢镜头——真人
+        一次眨眼全程 ~0.25-0.35s；扩展的长眨眼 26 帧（1.04s）更是拖沓，
+        用户实测反馈「眨眼感觉有点慢」。这里把两条波形按 AVATAR_BLINK_SPEED
+        （默认 0.53）重采样提速：普通眨眼 ~0.32s、长眨眼 ~0.55s，幅度不变。
+        说话/空闲共用同一套表；抽帧档输出下眨眼相位帧由渲染层强制渲染
+        （见 blink_active），不会因欠采样而拖长半闭状态。"""
         arr = np.asarray(self.stitch.delta_eye_arr, dtype=np.float32)   # (15, 63)
         # 官方眨眼表从真人视频挖帧而来，带着眼轮匝肌的连带动作：嘴角
         # kp19/kp20 位移 ~0.005、眉/下颌 kp0/kp2 ~0.005-0.007（闭眼峰值，
@@ -664,14 +1041,26 @@ class DittoEngine:
         arr = arr.copy()
         arr[:, non_eye] = np.float32(0.0)
         n_long = 26
+        # 提速重采样：普通 15→8 帧（0.32s）、长眨眼 26→14 帧（0.56s）。
+        # AVATAR_BLINK_SPEED 是相对官方波形的时长倍率（1.0=官方慢镜头）。
+        speed_raw = (os.getenv("AVATAR_BLINK_SPEED") or "").strip()
+        try:
+            blink_speed = max(0.25, min(1.0, float(speed_raw))) if speed_raw else 0.53
+        except ValueError:
+            blink_speed = 0.53
+        n_fast = max(6, int(round(15 * blink_speed)))
+        n_long = max(10, int(round(n_long * blink_speed)))
         # np.interp 产出 float64——必须 cast 回 float32，否则眨眼增量把
         # stitch 的关键点矩阵污染成 Double，官方 Float 权重直接报 dtype 错
+        fast_wave = np.stack(
+            [np.interp(np.linspace(0, 14, n_fast), np.arange(15), arr[:, d])
+             for d in range(arr.shape[1])], axis=1).astype(np.float32)
         long_wave = np.stack(
             [np.interp(np.linspace(0, 14, n_long), np.arange(15), arr[:, d])
              for d in range(arr.shape[1])], axis=1).astype(np.float32) * np.float32(0.9)
-        ext = np.concatenate([arr, long_wave], axis=0).astype(np.float32)
-        normal = list(range(0, 15))
-        long_run = list(range(15, 15 + n_long))
+        ext = np.concatenate([fast_wave, long_wave], axis=0).astype(np.float32)
+        normal = list(range(0, n_fast))
+        long_run = list(range(n_fast, n_fast + n_long))
         n = 3000
         lst: list[int] = []
         long_every = random.randint(*IDLE_BLINK_LONG_EVERY)
@@ -820,6 +1209,26 @@ class DittoEngine:
         src = self.source_info["x_s_info_lst"][0]
         neutral = self._neutral_motion()
         d0 = self.stitch.d0
+
+        # 说话平移漂移抑制（2026-11-29 用户反馈「说话时整个头只会向下低」）：
+        # 实测长句 LMDM 的 t 相对句首单向缓漂（233 帧句 t1 累计 -0.093，短句
+        # 几乎为 0），慢到不像动作、像整个人往下沉。对 t 做逐帧直流滤除：
+        # 维护 τ=2s 的慢速 EMA 基线并从相对量里减掉——慢漂移被持续抵消，
+        # 口型/前伸相关的快动态基本不受影响。d0 为 None（句首）时重置基线。
+        if d0 is not None and "t" in x_d_info and "t" in d0:
+            rel_t = (np.asarray(x_d_info["t"], dtype=np.float32)
+                     - np.asarray(d0["t"], dtype=np.float32))
+            now = time.monotonic()
+            dt = now - getattr(self, "_t_ema_at", now)
+            alpha = 1.0 - math.exp(-max(dt, 0.0) / 2.0)
+            ema = getattr(self, "_t_ema", None)
+            ema = rel_t.copy() if ema is None else ema + (rel_t - ema) * alpha
+            self._t_ema = ema
+            self._t_ema_at = now
+            x_d_info["t"] = np.asarray(d0["t"], dtype=np.float32) + rel_t - ema
+        else:
+            self._t_ema = None
+
         last = {}
         for k in ("exp", "pitch", "yaw", "roll", "t"):
             if k not in x_d_info or k not in src:
@@ -832,6 +1241,36 @@ class DittoEngine:
         self._last_motion = last
         self._last_motion_at = time.monotonic()
 
+        # ── TEMP DEBUG（低头问题定位 v4）：ctrl 前的原始姿态轨迹（bin66→度）──
+        # 注意 stitch 的 ctrl 不回写调用方 dict，post-ctrl 读到的还是 bin——
+        # 实际显示值 = 这里的 raw 相对量 × alpha_pitch（ctrl 数学确定），
+        # v3 的 post-ctrl 统计因此作废。
+        if motion_idx is not None:
+            st = getattr(self, "_pose_stats", None)
+            if st is None:
+                st = self._pose_stats = {
+                    "pitch": [], "yaw": [], "roll": [],
+                    "t0": [], "t1": [], "t2": [], "n": 0,
+                }
+            try:
+                st["n"] += 1
+                for k in ("pitch", "yaw", "roll"):
+                    arr = np.asarray(x_d_info[k])
+                    base = np.asarray(d0[k])
+                    deg = (float(bin66_to_degree(arr).reshape(-1)[0])
+                           if arr.ndim > 1 and arr.shape[-1] == 66
+                           else float(arr.reshape(-1)[0]))
+                    deg0 = (float(bin66_to_degree(base).reshape(-1)[0])
+                            if base.ndim > 1 and base.shape[-1] == 66
+                            else float(base.reshape(-1)[0]))
+                    st[k].append(deg - deg0)
+                tv = np.asarray(x_d_info["t"], dtype=np.float32).reshape(-1)
+                dv = np.asarray(d0["t"], dtype=np.float32).reshape(-1)
+                for i in range(min(3, len(tv))):
+                    st[f"t{i}"].append(float(tv[i] - dv[i]))
+            except Exception:
+                pass
+
         if motion_idx is not None:
             self._eye_current_idx = self._speech_eye_anchor + int(motion_idx)
         else:
@@ -842,6 +1281,20 @@ class DittoEngine:
         return self._eye_anchor_idx + int(
             max(0.0, time.monotonic() - self._eye_anchor_at) * MOTION_FPS
         )
+
+    def blink_active(self, motion_idx: int) -> bool:
+        """给定说话运动帧号，判断该帧是否落在眨眼相位（眼睑增量 > 0）。
+
+        渲染层抽帧（every>1）会跳过 ~2/3 的运动帧，眨眼波形只有 8 帧
+        （0.32s），被跳帧打断后眼睑会在半闭状态停留 120-160ms——用户
+        感知为「眨眼慢/怪」。渲染循环用它强制渲染眨眼相位帧，其余帧照常
+        按档抽帧（眨眼只占 ~19% 运动帧，GPU 增量可承受）。
+        """
+        lst = getattr(self.stitch, "delta_eye_idx_list", None)
+        if not lst:
+            return False
+        eye_idx = self._speech_eye_anchor + int(motion_idx)
+        return lst[eye_idx % len(lst)] > 0
 
     def _sync_eye_clock(self):
         eye_idx_list = getattr(self.stitch, "delta_eye_idx_list", None)
@@ -865,19 +1318,48 @@ class DittoEngine:
             return 0.0
         return min(1.0 + GESTURE_ALPHA_GAIN * e, GESTURE_ALPHA_MAX) * self.gesture_gain
 
+    def begin_speech_graft(self):
+        """说话起始姿态接力：把空闲层当前头姿作为 ctrl 增量衰减嫁接进
+        说话前几帧（~0.5s 线性收零），消除「开口瞬间头跳回源图姿态」。
+
+        姿态接力此前只有 speech→idle 方向（end_speech 的 _idle_carry），
+        idle→speech 是断的——首帧 d0 锚到自己、显示回源图姿态。
+        """
+        pose = getattr(self, "_idle_pose_now", None)
+        if pose:
+            self._graft = (float(pose[0]), float(pose[1]), float(pose[2]))
+            self._graft_total = 12          # ~0.5s @25fps
+            self._graft_left = self._graft_total
+        else:
+            self._graft = None
+
     def _speech_gesture_ctrl(self, e: float, tm: float) -> dict:
         """说话运动增强（走官方 ctrl_motion 通路）：只放大 LMDM 自身的头动。
 
         e ∈ [0,1] 是本帧音频能量。不再注入任何手搓轨迹——此前逐轴叠加
         的游走/弹簧波形与模型自身节奏打架（观感硬编码、晃动不自然），
         已整体移除；现在音量越大，模型自己的运动放大越多。
+
+        2026-11-29 用户反馈「说话时头只会往下低」：实测 LMDM 俯仰摆幅
+        -5°~+10° 且偏低头方向，俯仰通道单独收敛到 0.45×（±4° 左右），
+        yaw/roll 保持完整放大——点头幅度降下来，转头和口型不受影响。
+        起始嫁接增量叠加在 delta 上（ctrl 数学：shown = (bin+delta)×alpha）。
         """
         actl = max(1e-3, self.pose_alpha * self._gesture_mult(e))
+        p_alpha = max(1e-3, actl * 0.45)
+        gp = gy = gr = 0.0
+        graft = getattr(self, "_graft", None)
+        if graft and self._graft_left > 0:
+            k = self._graft_left / max(self._graft_total, 1)
+            gp, gy, gr = graft[0] * k, graft[1] * k, graft[2] * k
+            self._graft_left -= 1
+            if self._graft_left <= 0:
+                self._graft = None
         return {
-            "delta_pitch": self.base_ctrl.get("delta_pitch", 2.0) / actl,
-            "delta_yaw": 0.0,
-            "delta_roll": 0.0,
-            "alpha_pitch": actl,
+            "delta_pitch": (self.base_ctrl.get("delta_pitch", 0.0) + gp) / p_alpha,
+            "delta_yaw": gy / actl,
+            "delta_roll": gr / actl,
+            "alpha_pitch": p_alpha,
             "alpha_yaw": actl,
             "alpha_roll": actl,
         }
@@ -1008,27 +1490,46 @@ class DittoEngine:
         # 视线目标一直保持到下一次转移。
         if t >= self._sacc_next:
             micro = random.uniform(IDLE_SACC_MIN_DEG,
-                                   IDLE_SACC_MIN_DEG * 1.8) * (0.6 if self.listening else 1.0)
+                                   IDLE_SACC_MIN_DEG * 1.8) \
+                * (0.6 if self.listening else (1.2 if self.thinking else 1.0))
             if random.random() < 0.5:
                 to = [random.uniform(-micro, micro),
                       random.uniform(-micro * 0.6, micro * 0.6)]
             else:
                 to = [0.0, 0.0]
             self._start_saccade(to, t, random.uniform(0.05, 0.10))
-            self._sacc_next = t + random.uniform(1.2, 3.5)
+            # 2026-11-29 用户反馈眼球动得太频繁：间隔拉长
+            self._sacc_next = t + random.uniform(2.5, 6.0)
 
         # 随机注视转移只体现在头部。
         # 刚说完话的几秒更倾向看回镜头，空闲越久越容易看向别处。
-        # 倾听态不发生随机转移：听的人要看着对方，look 层滑回镜头方向并保持。
-        if self.listening and t >= self._look_next:
+        # 倾听/思考态的注视由行为调度器驱动：gaze_away 行为时瞥向侧方
+        # （思考偏上），行为结束滑回镜头方向——真人听/想时的视线节奏。
+        gaze = self._beh.gaze_target() if (self.listening or self.thinking) else None
+        if gaze is not None:
+            if getattr(self, "_beh_gaze_applied", None) != self._beh.t0:
+                self._beh_gaze_applied = self._beh.t0
+                self._look_head_from = list(self._look_head_now)
+                self._look_head_to = [gaze[0] * 0.6, gaze[1] * 0.6, 0.0]
+                self._look_head_t0 = t + 0.05
+                self._look_head_dur = 0.5
+                self._look_next = self._look_head_t0 + self._look_head_dur + 1.0
+                self._start_saccade(
+                    [max(-IDLE_SACC_MAX_DEG, min(IDLE_SACC_MAX_DEG, gaze[0] * 6.0)),
+                     max(-IDLE_SACC_MAX_DEG * 0.7,
+                         min(IDLE_SACC_MAX_DEG * 0.7, gaze[1] * 6.0))],
+                    t, random.uniform(0.06, 0.12))
+        elif self.listening and t >= self._look_next:
             self._look_head_from = list(self._look_head_now)
             self._look_head_to = [0.0, 0.0, 0.0]
             self._look_head_t0 = t
             self._look_head_dur = 0.6
             self._look_next = t + self._look_head_dur + random.uniform(2.0, 4.0)
-        elif t >= self._look_next:
+        elif (not self.listening) and t >= self._look_next:
             idle_secs = max(0.0, time.monotonic() - self._last_motion_at)
             p_camera = 0.30 + 0.35 * math.exp(-idle_secs / 6.0)
+            if self.thinking and not self.listening:
+                p_camera *= 0.4   # 思考时更少看镜头：目光偏向侧方远眺
             self._look_head_from = list(self._look_head_now)
             if random.random() > p_camera:
                 side = self._look_side_bias if random.random() < 0.65 else -self._look_side_bias
@@ -1102,23 +1603,39 @@ class DittoEngine:
                           for f, n in zip(self._sacc_from, self._sacc_to)]
 
     def _lip_posture(self, t: float) -> np.ndarray | None:
-        """中性唇姿微漂移：微张/抿嘴的慢随机游走（不产生微笑方向）。"""
+        """中性唇姿微漂移：微张/抿嘴的慢随机游走（不产生微笑方向）。
+
+        2026-11-29 用户反馈「收尾习惯性抿嘴」：抿嘴深度从 -0.6 收到 -0.3、
+        游走放慢——说话收口接上空闲时不再明显地压唇。
+        """
         vec = self._lip_part_vec
         if vec is None:
             return None
         if t >= self._lip_p_next:
             self._lip_p_from = self._lip_p
             if random.random() < 0.5:
-                self._lip_p_to = random.uniform(0.0, 1.0)      # 微张
+                self._lip_p_to = random.uniform(0.0, 0.8)      # 微张
             else:
-                self._lip_p_to = random.uniform(-0.6, 0.0)     # 轻抿
+                self._lip_p_to = random.uniform(-0.3, 0.0)     # 轻抿（减浅）
             self._lip_p_t0 = t
-            self._lip_p_dur = random.uniform(1.0, 2.5)
-            self._lip_p_next = t + self._lip_p_dur + random.uniform(1.5, 5.0)
+            self._lip_p_dur = random.uniform(1.6, 3.2)
+            self._lip_p_next = t + self._lip_p_dur + random.uniform(2.0, 6.0)
         u = min(1.0, max(0.0, (t - self._lip_p_t0) / max(self._lip_p_dur, 1e-3)))
         a = u * u * (3 - 2 * u)
         self._lip_p = self._lip_p_from + (self._lip_p_to - self._lip_p_from) * a
         return vec.reshape(1, 63) * (self._lip_p * IDLE_LIP_POSTURE_MAX)
+
+    def relax_lips_after_speech(self):
+        """说话结束：唇姿回到中性并放慢游走（收口不接抿嘴）。
+
+        LMDM 句尾自身的收口帧改不了（模型行为），但空闲层不再雪上加霜。
+        """
+        t = time.monotonic()
+        self._lip_p_from = self._lip_p
+        self._lip_p_to = 0.0
+        self._lip_p_t0 = t
+        self._lip_p_dur = 1.4
+        self._lip_p_next = t + self._lip_p_dur + random.uniform(2.5, 6.0)
 
     def _jump_to_next_blink(self):
         """把眨眼时钟跳到下一次眨眼起点前 ~120ms（扫视后常伴随眨眼）。"""
@@ -1215,7 +1732,7 @@ class DittoEngine:
             self._expr_to = dict(self._expr_w)
             self._expr_t0 = t
             self._expr_dur = 1.0
-            self._expr_next = t + random.uniform(2.0, 5.0)
+            self._expr_next = t + random.uniform(3.0, 7.0)
 
         if t >= self._expr_next:
             self._expr_from = dict(self._expr_w)
@@ -1230,8 +1747,9 @@ class DittoEngine:
                     to[name] = random.uniform(0.45, 1.0)
             self._expr_to = to
             self._expr_t0 = t
-            self._expr_dur = random.uniform(0.6, 1.4)
-            self._expr_next = t + self._expr_dur + random.uniform(1.2, 4.2)
+            # 2026-11-29 用户反馈表情切换太快：过渡放缓、间隔拉长
+            self._expr_dur = random.uniform(1.0, 2.2)
+            self._expr_next = t + self._expr_dur + random.uniform(2.5, 7.0)
 
         a = min(1.0, max(0.0, (t - self._expr_t0) / self._expr_dur))
         a = a * a * (3 - 2 * a)
@@ -1249,77 +1767,46 @@ class DittoEngine:
         return delta[None]
 
     def _listening_pose(self, t: float) -> dict:
-        """倾听态头姿：复用空闲的双尺度游走与呼吸（切换连续），叠随机小幅点头/侧倾。
+        """倾听态头姿：复用空闲的双尺度游走与呼吸（切换连续），叠加行为
+        调度器当前的主动行为（点头/侧倾——由 _BehaviorSched 按曲目轮换，
+        不再是固定节拍的点头生成器）。
 
-        注视转移已在 _idle_pose 的 listening 分支里被抑制（看向镜头并保持），
-        这里只补「在听」的动作信号。幅度刻意保守——单图 2D warp 大角度会变形。
+        注视转移由调度器的 gaze_away 行为驱动（瞥开再回来看镜头），
+        见 _idle_pose 的 listening 分支。幅度刻意保守——单图 2D warp
+        大角度会变形。
         """
         pose = self._idle_pose(t)
+        beh = self._beh
 
-        if self._nod_next <= 0.0 or t >= self._nod_next:
-            # 节拍概率可由用户侧语音能量调制（set_listening_energy；未下发时
-            # 纯随机）——"你说到重点我才点头"。20~35% 空节拍避免规律感。
-            lvl = self._listen_energy
-            p_nod = 0.80 if lvl is None else min(0.95, 0.35 + 0.6 * lvl)
-            if random.random() < p_nod:
-                self._nod_to = random.uniform(1.2, 2.4)
-                self._nod_half = 2 if random.random() < 0.25 else 1   # 偶发双点头
-            else:
-                self._nod_to = 0.0
-                self._nod_half = 1
-            self._nod_t0 = t
-            self._nod_dur = random.uniform(0.5, 0.8) * (1.6 if self._nod_half == 2 else 1.0)
-            self._nod_next = t + self._nod_dur + random.uniform(1.8, 5.0)
-        u = min(1.0, max(0.0, (t - self._nod_t0) / self._nod_dur))
-        # 单点头 = sin 半波（下去再回来，首尾归零）；双点头 = 两个半波连发
-        self._nod_now = self._nod_to * abs(math.sin(u * math.pi * self._nod_half))
+        if beh.name == "nod":
+            u = min(1.0, max(0.0, (t - beh.t0) / max(beh.dur, 1e-3)))
+            pose["delta_pitch"] = pose.get("delta_pitch", 0.0) + \
+                beh.params["amp"] * abs(math.sin(u * math.pi * beh.params["waves"])) * beh.envelope()
+        elif beh.name == "tilt":
+            u = min(1.0, max(0.0, (t - beh.t0) / max(beh.dur, 1e-3)))
+            a = u * u * (3 - 2 * u)
+            pose["delta_roll"] = pose.get("delta_roll", 0.0) + \
+                beh.params["side"] * a * beh.envelope()
 
-        if self._tilt_next <= 0.0 or t >= self._tilt_next:
-            side = self._look_side_bias if random.random() < 0.65 else -self._look_side_bias
-            self._tilt_from = self._tilt_now
-            self._tilt_to = side * random.uniform(1.0, 2.0) if random.random() < 0.45 else 0.0
-            self._tilt_t0 = t
-            self._tilt_dur = random.uniform(0.8, 1.6)
-            self._tilt_next = t + self._tilt_dur + random.uniform(3.0, 8.0)
-        u = min(1.0, max(0.0, (t - self._tilt_t0) / self._tilt_dur))
-        a = u * u * (3 - 2 * u)
-        self._tilt_now = self._tilt_from + (self._tilt_to - self._tilt_from) * a
-
-        pose["delta_pitch"] = pose.get("delta_pitch", 0.0) + self._nod_now
-        pose["delta_roll"] = pose.get("delta_roll", 0.0) + self._tilt_now
         return pose
 
     def _listening_expr(self, t: float):
-        """倾听态表情：轻微挑眉（关注）为底，偶尔叠淡笑，缓慢波动。
-
-        与空闲表情共用 _expr_basis 与 IDLE_EXPR_MAX_DELTA 上限；目标分布偏向
-        attention（surprise/happy），不会像空闲那样完全回中性。
-        """
+        """倾听态表情：由行为调度器驱动（挑眉=关注、淡笑），非固定节拍。"""
         basis = self._expr_basis
         if not basis:
             return None
-        if self._lis_expr_next <= 0.0 or t >= self._lis_expr_next:
-            self._lis_expr_from = dict(self._lis_expr_w) if self._lis_expr_w \
-                else {k: 0.0 for k in basis}
-            to = {k: 0.0 for k in basis}
-            if "surprise" in basis and random.random() < 0.85:
-                to["surprise"] = random.uniform(0.25, 0.55)
-            if "happy" in basis and random.random() < 0.6:
-                to["happy"] = random.uniform(0.20, 0.45)
-            self._lis_expr_to = to
-            self._lis_expr_t0 = t
-            self._lis_expr_dur = random.uniform(1.2, 2.4)
-            self._lis_expr_next = t + self._lis_expr_dur + random.uniform(2.0, 5.0)
-        a = min(1.0, max(0.0, (t - self._lis_expr_t0) / self._lis_expr_dur))
-        a = a * a * (3 - 2 * a)
-        self._lis_expr_w = {
-            k: self._lis_expr_from.get(k, 0.0) * (1 - a) + self._lis_expr_to.get(k, 0.0) * a
-            for k in basis
-        }
-        delta = np.zeros(63, dtype=np.float32)
-        for name, w in self._lis_expr_w.items():
-            if w > 0.0:
-                delta += basis[name] * w
+        beh = self._beh
+        target_w = 0.0
+        name = "surprise"
+        if beh.name == "brow" and "surprise" in basis:
+            target_w = beh.params["w"] * beh.envelope()
+        elif beh.name == "smile" and "happy" in basis:
+            target_w = beh.params["w"] * beh.envelope()
+            name = "happy"
+        cur = self._lis_expr_w.get(name, 0.0)
+        new = cur + (target_w - cur) * 0.15   # 一阶平滑，避免表情跳变
+        self._lis_expr_w = {name: new}
+        delta = basis[name] * new if new > 0.0 else np.zeros(63, dtype=np.float32)
         peak = float(np.abs(delta).max())
         if peak > IDLE_EXPR_MAX_DELTA:
             delta *= IDLE_EXPR_MAX_DELTA / peak
@@ -1329,16 +1816,65 @@ class DittoEngine:
         """切换倾听态。非 GPU 操作，可随时调用。
 
         说话期间空闲循环停摆，倾听状态自然挂起；speak_end 后若仍是 listening
-        则回到注视镜头的倾听微动。切换时重置点头/侧倾/表情节拍，
-        下一次渲染按新状态重新抽目标。
+        则回到注视镜头的倾听微动。行为曲目由调度器在状态变化时重新抽选。
         """
         active = bool(active)
-        if self.listening == active:
-            return
         self.listening = active
-        self._nod_next = 0.0
-        self._tilt_next = 0.0
-        self._lis_expr_next = 0.0
+
+    def set_thinking(self, active: bool) -> None:
+        """切换思考态。非 GPU 操作，可随时调用。
+
+        与倾听并存时倾听优先（render_idle 分支顺序：用户开口打断思考时
+        关注表情立即接管）。行为曲目由调度器在状态变化时重新抽选。
+        """
+        active = bool(active)
+        self.thinking = active
+
+    def speech_energy(self, audio_16k: np.ndarray, n_frames: int) -> np.ndarray:
+        """说话手势层能量序列 [n_frames]（0~1）。
+
+        classic 路径（整段音频已知）挂 _ges 用：与流式路径共用同一包络
+        定义（快攻慢释 + 90 分位归一），句尾收零走 apply_tail=True 直接
+        烧进数组，与 offline 口径一致。
+        """
+        return _frame_energy(audio_16k.astype(np.float32), n_frames,
+                             apply_tail=True)
+
+    def _thinking_pose(self, t: float) -> dict:
+        """思考态头姿：复用空闲的双尺度游走与呼吸（切换连续），行为由
+        调度器驱动（视线漂移走 look 层、侧倾走 tilt 行为、大量静默）——
+        思考的人不点头，动作是间歇性的慢漂移，不是固定节拍。
+
+        幅度刻意保守——单图 2D warp 大角度会变形，且思考态持续较久。
+        """
+        pose = self._idle_pose(t)
+        beh = self._beh
+
+        if beh.name == "tilt":
+            u = min(1.0, max(0.0, (t - beh.t0) / max(beh.dur, 1e-3)))
+            a = u * u * (3 - 2 * u)
+            pose["delta_roll"] = pose.get("delta_roll", 0.0) + \
+                beh.params["side"] * a * beh.envelope()
+
+        return pose
+
+    def _thinking_expr(self, t: float):
+        """思考态表情：由行为调度器驱动（低频轻挑眉=斟酌），其余时间中性。"""
+        basis = self._expr_basis
+        if not basis:
+            return None
+        beh = self._beh
+        target_w = 0.0
+        if beh.name == "brow" and "surprise" in basis:
+            target_w = beh.params["w"] * beh.envelope() * 0.8
+        cur = self._lis_expr_w.get("surprise", 0.0)
+        new = cur + (target_w - cur) * 0.15
+        self._lis_expr_w = {"surprise": new}
+        delta = basis["surprise"] * new if new > 0.0 else np.zeros(63, dtype=np.float32)
+        peak = float(np.abs(delta).max())
+        if peak > IDLE_EXPR_MAX_DELTA:
+            delta *= IDLE_EXPR_MAX_DELTA / peak
+        return delta[None]
 
     def _build_idle_bank(self):
         """用静音跑一遍官方 LMDM，把其中的微表情收进空闲运动库。
@@ -1443,23 +1979,82 @@ class DittoEngine:
                     exp_old * (1 - a) + exp_new * a)
         return pose_new, exp_new
 
+    def _lip_fix_mask(self, shape) -> np.ndarray:
+        """下半脸羽化掩码（0~1, (H,W,1)），按帧尺寸缓存。"""
+        if self._lip_fix_mask_cache is not None and \
+                self._lip_fix_mask_cache.shape[:2] == tuple(shape):
+            return self._lip_fix_mask_cache
+        h, w = int(shape[0]), int(shape[1])
+        m = np.zeros((h, w), dtype=np.float32)
+        m[int(BLINK_LIP_FIX_Y0 * h):int(BLINK_LIP_FIX_Y1 * h),
+          int(BLINK_LIP_FIX_X0 * w):int(BLINK_LIP_FIX_X1 * w)] = 1.0
+        m = cv2.GaussianBlur(m, (0, 0), min(h, w) * BLINK_LIP_FIX_FEATHER)
+        self._lip_fix_mask_cache = m[:, :, None]
+        return self._lip_fix_mask_cache
+
+    def _blink_lip_stabilize(self, frame: np.ndarray, blink_deep: bool) -> np.ndarray:
+        """深闭眼帧：下半脸合成自上一睁眼帧（羽化），消除解码器「挤眼笑」。
+
+        眼部（合成区上缘之上）保留当前帧的闭眼；非眨眼帧原样返回并更新
+        合成源。合成源只取睁眼帧，眨眼连续帧不会互相污染。
+        """
+        if not self._blink_lip_fix:
+            return frame
+        if not blink_deep or self._idle_prev_open is None or \
+                self._idle_prev_open.shape != frame.shape:
+            if not blink_deep:
+                self._idle_prev_open = frame
+            return frame
+        m = self._lip_fix_mask(frame.shape[:2])
+        out = frame.astype(np.float32) * (1.0 - m) + \
+            self._idle_prev_open.astype(np.float32) * m
+        if not self._blink_lip_fix_logged:
+            self._blink_lip_fix_logged = True
+            _log("眨眼唇稳已启用：深闭眼帧下半脸合成自上一睁眼帧"
+                 "（AVATAR_BLINK_LIP_FIX=0 可关）")
+        return np.clip(out, 0, 255).astype(np.uint8)
+
     def render_idle(self, t: float) -> np.ndarray:
         """空闲态自然微动：双尺度头姿 + 模型原生表情，与说话共用渲染管线。
 
-        listening 时切到倾听微动（注视镜头 + 点头/侧倾 + 关注表情），
-        底层的双尺度游走与呼吸共用，切换不跳变。
+        listening 时切到倾听微动（注视镜头 + 点头/侧倾 + 关注表情）；
+        thinking 时切到思考微动（眼神上飘 + 缓慢侧倾 + 近中性表情）。
+        底层的双尺度游走与呼吸共用，状态切换只叠加各自的增量层，不跳变。
         """
         self._idle_ensure(t)
 
-        pose = self._listening_pose(t) if self.listening else self._idle_pose(t)
+        # 行为调度器：状态机软监测 → 行为曲目轮换（每帧推进一次）
+        self._beh.update(t, "listening" if self.listening
+                         else ("thinking" if self.thinking else "idle"))
+
+        if self.listening:
+            pose = self._listening_pose(t)
+        elif self.thinking:
+            pose = self._thinking_pose(t)
+        else:
+            pose = self._idle_pose(t)
         # 补齐与说话相同的常量头姿。stitch 里显式 kwargs 会覆盖 overall_ctrl_info，
         # 不补的话空闲是 0°、说话是 +2°，一切换整张脸就会上下错开。
         for _k, _v in self.base_ctrl.items():
             pose[_k] = pose.get(_k, 0.0) + _v
 
+        # 记录空闲层当前头姿（ctrl 度数口径）：说话起始嫁接用
+        # （begin_speech_graft → _speech_gesture_ctrl 衰减注入），
+        # 消除「开口瞬间头跳回源图姿态」的断点。
+        self._idle_pose_now = (
+            pose.get("delta_pitch", 0.0),
+            pose.get("delta_yaw", 0.0),
+            pose.get("delta_roll", 0.0),
+        )
+
         # delta_exp 三层叠加：情绪基（眉眼颊，不动嘴）+ 中性唇姿漂移 + 眼球扫视
         delta_exp = np.zeros((1, 63), dtype=np.float32)
-        expr = self._listening_expr(t) if self.listening else self._idle_expr(t)
+        if self.listening:
+            expr = self._listening_expr(t)
+        elif self.thinking:
+            expr = self._thinking_expr(t)
+        else:
+            expr = self._idle_expr(t)
         if expr is not None:
             delta_exp = delta_exp + expr
         extra = self._lip_posture(t)
@@ -1487,9 +2082,17 @@ class DittoEngine:
         x_s_info = self.source_info["x_s_info_lst"][0]
         self._eye_current_idx = self._idle_eye_idx()
         self._sync_eye_clock()
+        # 深闭眼检测：当前眨眼表行幅度超阈值（睁眼行 0 恒为 0，天然分离）
+        blink_deep = False
+        lst = getattr(self.stitch, "delta_eye_idx_list", None)
+        darr = getattr(self.stitch, "delta_eye_arr", None)
+        if lst is not None and darr is not None and len(lst):
+            row = darr[int(lst[int(self._eye_current_idx) % len(lst)])]
+            blink_deep = bool(np.abs(row).max() > BLINK_LIP_FIX_ROW_THR)
         xs, xd = self.stitch(x_s_info, neutral,
                              delta_exp=delta_exp, **pose)
-        return self._render_hi(xs, xd)
+        frame = self._render_hi(xs, xd)
+        return self._blink_lip_stabilize(frame, blink_deep)
 
     def _render_hi(self, xs, xd) -> np.ndarray:
         """模型输出直通（CUDA Graph），不合成任何原图像素。"""
@@ -1521,6 +2124,25 @@ class DittoEngine:
         self.stitch.d0 = None
         self.stitch.fade_dst = None
         self._speech_continuation_pending = False
+        self.relax_lips_after_speech()
+        # TEMP DEBUG：打印本句姿态轨迹统计（低头问题定位）
+        st = getattr(self, "_pose_stats", None)
+        if st is not None and st.get("n"):
+            import statistics as _stat
+
+            def _s(key):
+                v = st[key]
+                if not v:
+                    return "n/a"
+                return (f"mean { _stat.fmean(v):+.3f} min {min(v):+.3f} "
+                        f"max {max(v):+.3f}")
+            print(f"[pose] n={st['n']} pitch相对句首: {_s('pitch')} | "
+                  f"yaw: {_s('yaw')} | roll: {_s('roll')} | "
+                  f"显示俯仰=raw×{self.pose_alpha * 0.45:.2f}~×{(self.pose_alpha * 0.45 * 1.35):.2f}",
+                  flush=True)
+            print(f"[pose] t平移相对句首: t0 {_s('t0')} | t1 {_s('t1')} | "
+                  f"t2 {_s('t2')}", flush=True)
+            self._pose_stats = None
         # 姿态接力：把本句实际显示的头姿（bin66→度 + base 偏移）作为空闲层
         # 的出发点，空闲/收势帧按 IDLE_CARRY_TAU 指数衰减回中性——消除句界
         # "头被一帧拽回中性"的跳变。能量在句尾已收零，alpha≈pose_alpha，
@@ -1653,9 +2275,21 @@ class DittoEngine:
         return MotionStream(self)
 
     # ── 预热 ──
+    def prewarm_asr(self) -> None:
+        """预热 HuBERT（与头像无关）：ONNX 会话初始化 + 跑 1s 静音。
+
+        冷启动时首次 `wav2feat` 要建会话并 warm GPU（数秒级），但这一步
+        不需要头像 → 服务启动的骨架阶段就能做掉，不必等上传后再串行付。
+        幂等：已热过再调基本零成本。
+        """
+        t0 = time.time()
+        self.wav2feat.wav2feat(np.zeros(SAMPLE_RATE, dtype=np.float32))
+        torch.cuda.synchronize()
+        _log(f"HuBERT 预热完成 {time.time() - t0:.1f}s")
+
     def warmup(self):
         # 1) HuBERT 特征提取：首次调用要初始化 ONNX 会话并预热 GPU，不预热会多花 2-3 秒
-        self.wav2feat.wav2feat(np.zeros(SAMPLE_RATE, dtype=np.float32))
+        self.prewarm_asr()
         # 2) 渲染链
         self.render_frame(self._neutral_motion())
         # 3) 空闲路径
@@ -1688,9 +2322,11 @@ class MotionStream:
         self._res = None
         self._n_windows = 0
         self._emitted = 0
-        self._finished = False
+        self._window_end = 0      # 当前窗定稿上限（固定，不随开窗时刻 total clamp）
         self._closed = False
+        self._finished = False
         self._emo_pos = engine._emo_cursor
+        self.gen_ms = 0.0        # 最近一窗 LMDM 耗时（服务层遥测用）
 
     def append(self, pcm_16k: np.ndarray) -> None:
         """追加 16kHz int16 音频块。"""
@@ -1720,6 +2356,14 @@ class MotionStream:
         """产出已定稿的运动帧 [(idx, x_d_info)]；无可产出时返回 []。
 
         必须在 GPU 串行的线程里调用（与 offline 的 render worker 同约束）。
+
+        交付模型（与 offline audio_to_motions 对齐）：第 k 窗的定稿上限
+        `_window_end`（首窗 = seq-overlap，后续窗 = res 末尾 - valid）是
+        **固定值**，不随开窗时刻的音频量 clamp——首窗提前 pad 开窗后，
+        音频是陆续到达的，每次 pop 先把 [emitted : min(window_end, total)]
+        的定稿帧补交付，凑够条件再开下一窗。曾经把 final_end clamp 在
+        开窗时刻的 total 上，导致首窗只交付 12 帧、剩余定稿帧永远不出，
+        全部挤到 finish 后的尾窗无抽帧全量输出。
         """
         eng = self._eng
         seq = eng.a2m.seq_frames
@@ -1735,14 +2379,33 @@ class MotionStream:
         tail_frames = int(GESTURE_TAIL_SEC * MOTION_FPS)
         while True:
             total = self._total_frames()
+
+            # ① 补交付：当前窗已定稿（<_window_end）且音频已覆盖（<total）的帧
+            if self._res is not None:
+                cap = min(self._window_end, total)
+                if self._emitted < cap:
+                    for x_d_info in eng.a2m.cvt_fmt(
+                            self._res[:, self._emitted:cap]):
+                        self._attach_ges(x_d_info, energy, total, tail_frames)
+                        out.append((self._emitted, x_d_info))
+                        self._emitted += 1
+
+            # ② 开下一窗的判断
             idx = self._n_windows * valid
             if self._finished:
                 if self._emitted >= total or idx >= total:
                     break        # 全部交付完毕；或窗口起点已越过音频末尾 → 走循环外交付
             elif total < idx + seq:
-                break        # 真实音频不足以支撑下一个完整窗口（不做提前 pad）
+                # 真实音频不足以支撑下一个完整窗口。唯一例外：**首窗提前
+                # pad 开窗**（STREAM_FIRST_WINDOW_MIN_FRAMES，默认 12 帧
+                # = 0.48s 音频）。pad 段只落进窗口尾部条件里，交付上限
+                # clamp 到真实帧数——没有这个提前量，短句（<3.2s 音频）
+                # 必须等 finish() 才能出第一帧，Breeze 实时流反而更慢。
+                if not (self._n_windows == 0
+                        and total >= STREAM_FIRST_WINDOW_MIN_FRAMES):
+                    break
 
-            # 特征整段重算 + 补齐到运动帧数
+            # ③ 特征整段重算 + 补齐到运动帧数，开窗
             feat = eng.wav2feat.wav2feat(self._audio.astype(np.float32))
             if len(feat) == 0:
                 break
@@ -1758,29 +2421,28 @@ class MotionStream:
                 n_emo = len(emo_base)
                 pos = self._emo_pos % n_emo
                 emo_seq = emo_base[(np.arange(total) + pos) % n_emo].astype(np.float32)
+                cond_all = eng.cond_handler(feat, 0, emo=emo_seq)
             else:
                 emo_seq = np.zeros((total, 8), dtype=np.float32)
                 emo_seq[:, 4] = 1.0
-            cond_all = eng.cond_handler(feat, 0, emo=emo_seq)
+                cond_all = eng.cond_handler(feat, 0, emo=emo_seq)
 
             aud = cond_all[idx:idx + seq]
             if len(aud) < seq:
                 aud = np.concatenate(
                     [aud, np.stack([aud[-1]] * (seq - len(aud)), 0)], 0)
+            _t_gen = time.monotonic()
             self._res = eng.a2m(aud[None], self._res)
+            self.gen_ms = (time.monotonic() - _t_gen) * 1000
             self._n_windows += 1
-
-            final_end = (seq - overlap) if self._n_windows == 1 \
+            self._window_end = (seq - overlap) if self._n_windows == 1 \
                 else (self._res.shape[1] - valid)
-            final_end = min(final_end, total)
-            if final_end > self._emitted:
-                for x_d_info in eng.a2m.cvt_fmt(self._res[:, self._emitted:final_end]):
-                    self._attach_ges(x_d_info, energy, total, tail_frames)
-                    out.append((self._emitted, x_d_info))
-                    self._emitted += 1
 
+            # ④ 下一个窗口条件不够，且当前窗再无可交付帧 → 本轮结束
+            # （首窗提前时 window_end > total，等更多音频由 ① 补交付）
             if not self._finished and total < self._n_windows * valid + seq:
-                break        # 下一个窗口的条件帧还不够，等更多音频
+                if self._emitted >= min(self._window_end, total):
+                    break
 
         # finished 后的余帧：最后一个窗口（起点 < total）的 cond 已 pad 到
         # seq，res 覆盖范围 ≥ total，直接交付 [emitted:total]，不再多开窗口

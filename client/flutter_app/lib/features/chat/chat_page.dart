@@ -1,4 +1,4 @@
-﻿import "../../core/ui/card_metrics.dart";
+import "../../core/ui/card_metrics.dart";
 import "package:flutter/material.dart";
 import "package:flutter/rendering.dart" show ScrollCacheExtent;
 import "package:flutter/services.dart";
@@ -25,6 +25,7 @@ import "message_body_renderer.dart";
 import "followup_bubbles.dart";
 import "agent_result_card.dart";
 import "evening_digest_card.dart";
+import "morning_briefing_card.dart";
 import "plan_steps_card.dart";
 import "mood_driven_emotion_ball.dart";
 import "chat_suggestions.dart";
@@ -127,7 +128,8 @@ class ChatPage extends StatefulWidget {
     /// 挂在输入框上的技能（引导 chip 选中后由父级注入）；非 null 时
     /// 输入框上方渲染可移除的技能胶囊，占位提示改为该技能要补的参数。
     this.composerSkill,
-    this.onClearComposerSkill,  });
+    this.onClearComposerSkill,
+  });
 
   final List<ChatMessage> messages;
   final TextEditingController controller;
@@ -141,7 +143,6 @@ class ChatPage extends StatefulWidget {
   /// 本地历史存储：「为你推荐」出现时机治理（频控/已知能力集合）的
   /// 持久化通道；null 时横滑条退化为纯内存治理。
   final LocalHistoryStore? localStore;
-
 
   /// 用户在「选择型卡片」底部按钮上点击某个 action 的回调。
   /// 父级负责把 action 转成 user message 并发送到后端。
@@ -496,6 +497,13 @@ class _ChatPageState extends State<ChatPage>
 
   static const EdgeInsets _listPadding =
       EdgeInsets.symmetric(horizontal: 12, vertical: 4);
+
+  /// 输入区上方「状态带」的恒定高度（2026-12-01 定稿）。
+  ///
+  /// 状态条 / 「为你推荐」/ 语音识别提示三者互斥地占同一条槽，槽高恒定。
+  /// 取值 44 = 最高那条（状态条 22 球 + 上下 6 padding + 1 描边 ≈ 36，
+  /// 推荐条胶囊 28 + 下间距 8 = 36）再留 8px 余量，扛得住字体放大。
+  static const double _statusBandHeight = 44;
   static const EdgeInsets _cardPadding = EdgeInsets.all(7);
   static const EdgeInsets _inputHorizontalPadding =
       EdgeInsets.symmetric(horizontal: 12, vertical: 6);
@@ -617,6 +625,24 @@ class _ChatPageState extends State<ChatPage>
     }
     _userTookOverViewport = notification.metrics.pixels > _stickToBottomEpsilon;
     return false;
+  }
+
+  /// 顶部常驻渐隐带的遮罩渐变：顶边 alpha 0 → 110px 处恢复实色
+  /// （110 ≈ 数字人浮层 84px 高 + 一点余量）。dstIn 只乘 alpha，
+  /// 深/浅色主题行为一致；纯静态，无任何滚动状态参与。
+  Shader _listTopFadeMaskShader(Rect bounds) {
+    final double h = bounds.height;
+    final double fadePx = h < 180 ? h * 0.6 : 110.0;
+    return LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: const <Color>[Colors.transparent, Colors.white, Colors.white],
+      stops: <double>[
+        0.0,
+        h > 0 ? (fadePx / h).clamp(0.0, 1.0) : 0.0,
+        1.0,
+      ],
+    ).createShader(bounds);
   }
 
   /// 按滚动条自身的绘制公式复算滑块几何：轨迹 = 视口高减去滚动条 padding，
@@ -1270,12 +1296,20 @@ class _ChatPageState extends State<ChatPage>
   Widget _buildStopButton(ColorScheme cs) {
     return Container(
       key: const ValueKey('input-stop-btn'),
+      // 尺寸必须与「发送」按钮逐像素一致（2026-12-01）：描边不能用
+      // Border（会计入 Container 尺寸，让停止态比发送态高 2px），改用
+      // 零扩散的 BoxShadow 画同一条 1px 圈——不参与布局，Agent 开工/
+      // 收工切换按钮时输入区高度不再 ±2px。
       decoration: BoxDecoration(
         color: cs.errorContainer.withValues(alpha: 0.4),
         shape: BoxShape.circle,
-        border: Border.all(
-          color: cs.error.withValues(alpha: 0.5),
-        ),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: cs.error.withValues(alpha: 0.5),
+            blurRadius: 0,
+            spreadRadius: 1,
+          ),
+        ],
       ),
       child: IconButton(
         icon: Icon(
@@ -1419,6 +1453,78 @@ class _ChatPageState extends State<ChatPage>
   /// - 工具调用中且工具已入表：显示该工具族的进行时文案（[friendlyToolLabel]）
   /// - 其余情况（含未入表工具）：显示口语化进度（`agent_status` > interim ack >
   ///   默认，复用 [_processingStatusText] 的优先级）
+  /// 恒定高度状态带的内容（槽高见 [_statusBandHeight]）。
+  ///
+  /// 三态互斥：语音识别 > Agent 状态条（前台处理中 / 工具调用 / 后台任务）
+  /// > 「为你推荐」> 空。互斥是硬要求——三者若各自占位叠加，槽高就不再恒定，
+  /// 这层防护也随之外泄。状态文案变化不换 key（只按工具名/后台数区分），
+  /// 避免每次进度刷新都触发一次交叉淡入淡出。
+  Widget _buildStatusBandChild(ColorScheme cs) {
+    if (_isListening) {
+      return Container(
+        key: const ValueKey<String>("band-listening"),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: cs.errorContainer.withValues(alpha: 0.2),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: cs.error.withValues(alpha: 0.5), width: 1),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                valueColor: AlwaysStoppedAnimation<Color>(cs.error),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                _recognizedText.isNotEmpty
+                    ? "正在识别: $_recognizedText"
+                    : "正在聆听...",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context)
+                    .textTheme
+                    .labelMedium
+                    ?.copyWith(color: cs.error),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final String tool = widget.currentToolName?.trim() ?? "";
+    final bool foregroundBusy = widget.isAgentProcessing || tool.isNotEmpty;
+    if (foregroundBusy || widget.backgroundTaskCount > 0) {
+      return KeyedSubtree(
+        key: ValueKey<String>(
+            "band-status-$tool-${widget.backgroundTaskCount > 0}"),
+        child: _buildAgentStatusStrip(cs),
+      );
+    }
+
+    if (widget.messages.isNotEmpty) {
+      return KeyedSubtree(
+        key: const ValueKey<String>("band-suggest"),
+        child: ChatSuggestionBar(
+          agentIdle: widget.agentIdle,
+          messageCount: widget.messages.length,
+          onSuggestionTap: _sendSuggestion,
+          onSuggestionInsert: _insertSuggestion,
+          localStore: widget.localStore,
+        ),
+      );
+    }
+
+    return const SizedBox.shrink(key: ValueKey<String>("band-idle"));
+  }
+
   Widget _buildAgentStatusStrip(ColorScheme cs) {
     final String tool = widget.currentToolName?.trim() ?? "";
     // 前台轮次（流式回复/工具调用）与后台任务面（回执聚合）都会点亮状态条；
@@ -1433,8 +1539,9 @@ class _ChatPageState extends State<ChatPage>
 
     // 服务端下发的这一句最具体（确定性模板会带上工具入参里的名词，如
     // 「我在查「明天天气」」）；没有才退回工具族文案，最后才是默认口径。
-    final String? live =
-        foregroundActive ? sanitizeAgentStatusLine(widget.agentStatusLine) : null;
+    final String? live = foregroundActive
+        ? sanitizeAgentStatusLine(widget.agentStatusLine)
+        : null;
     final String? toolLabel = tool.isNotEmpty ? friendlyToolLabel(tool) : null;
     final String text = live ??
         toolLabel ??
@@ -1587,8 +1694,7 @@ class _ChatPageState extends State<ChatPage>
       // chat.user_action（与手机端同协议）。
       onUserAction: widget.onUserAction == null
           ? null
-          : (AgentResultAction action,
-                  {required AgentResultData cardData}) =>
+          : (AgentResultAction action, {required AgentResultData cardData}) =>
               widget.onUserAction!(
                 action,
                 cardData: cardData,
@@ -1703,64 +1809,73 @@ class _ChatPageState extends State<ChatPage>
                       child: ConstrainedBox(
                         constraints:
                             BoxConstraints(maxWidth: _contentMaxWidth(context)),
-                        child: NotificationListener<ScrollNotification>(
-                          onNotification: _handleScrollNotification,
-                          child: ListView.custom(
-                            controller: _scrollController,
-                            reverse: true,
-                            padding: _listPadding,
-                            scrollCacheExtent:
-                                const ScrollCacheExtent.pixels(500),
-                            semanticChildCount: itemCount,
-                            childrenDelegate: _StableExtentChildDelegate(
-                              childCount: itemCount,
-                              estimator: _extentEstimator,
-                              builder: (BuildContext context, int index) {
-                                // reverse 模式下 index 0 = 视觉底部（最新消息）
-                                final Map<String, dynamic> messageGroup =
-                                    renderItems[index];
-                                final bool isUser =
-                                    messageGroup['isUser'] as bool;
-                                final ChatMessage mainMessage =
-                                    messageGroup['main'] as ChatMessage;
-                                final ContentSummaryParseResult?
-                                    contentSummary = isUser
-                                        ? null
-                                        : ContentSummaryParser.parse(
-                                            mainMessage.text);
+                        // 顶部常驻渐隐带（2026-11-29 定稿）：静态遮罩、与
+                        // 滚动状态无关——内容只要升入数字人浮层所在区域就
+                        // 自动溶解淡出（对齐豆包参考稿）；浮层头像恒常驻
+                        // 全清晰，不参与任何滚动逻辑。
+                        child: ShaderMask(
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: _listTopFadeMaskShader,
+                          child: NotificationListener<ScrollNotification>(
+                            onNotification: _handleScrollNotification,
+                            child: ListView.custom(
+                              controller: _scrollController,
+                              reverse: true,
+                              padding: _listPadding,
+                              scrollCacheExtent:
+                                  const ScrollCacheExtent.pixels(500),
+                              semanticChildCount: itemCount,
+                              childrenDelegate: _StableExtentChildDelegate(
+                                childCount: itemCount,
+                                estimator: _extentEstimator,
+                                builder: (BuildContext context, int index) {
+                                  // reverse 模式下 index 0 = 视觉底部（最新消息）
+                                  final Map<String, dynamic> messageGroup =
+                                      renderItems[index];
+                                  final bool isUser =
+                                      messageGroup['isUser'] as bool;
+                                  final ChatMessage mainMessage =
+                                      messageGroup['main'] as ChatMessage;
+                                  final ContentSummaryParseResult?
+                                      contentSummary = isUser
+                                          ? null
+                                          : ContentSummaryParser.parse(
+                                              mainMessage.text);
 
-                                // 发言归组（2026-10-09 重复回复根源修复）：reverse 列表
-                                // 里 index+1 = 视觉上的上一条（更早）。同一条发言的后续
-                                // 分段渲染为「续泡」（不重复头像/名字/时间头），避免把
-                                // 「一条发言的两段」读成两条独立回复。
-                                final ChatMessage? aboveMessage =
-                                    index + 1 < itemCount
-                                        ? renderItems[index + 1]['main']
-                                            as ChatMessage
-                                        : null;
-                                final bool isUtteranceContinuation = !isUser &&
-                                    aboveMessage != null &&
-                                    UtteranceGrouping.isContinuationOf(
-                                      aboveMessage.messageId,
-                                      mainMessage.messageId,
-                                    );
+                                  // 发言归组（2026-10-09 重复回复根源修复）：reverse 列表
+                                  // 里 index+1 = 视觉上的上一条（更早）。同一条发言的后续
+                                  // 分段渲染为「续泡」（不重复头像/名字/时间头），避免把
+                                  // 「一条发言的两段」读成两条独立回复。
+                                  final ChatMessage? aboveMessage =
+                                      index + 1 < itemCount
+                                          ? renderItems[index + 1]['main']
+                                              as ChatMessage
+                                          : null;
+                                  final bool isUtteranceContinuation =
+                                      !isUser &&
+                                          aboveMessage != null &&
+                                          UtteranceGrouping.isContinuationOf(
+                                            aboveMessage.messageId,
+                                            mainMessage.messageId,
+                                          );
 
-                                // 稳定 Key：以 messageId 定位，保证 reverse ListView 中新增消息
-                                // 使其他条目 index 下移时，Flutter 仍按 messageId 复用 Element，
-                                // 打字机的 _revealedRaw 逐字进度不会因重建而重置（否则会反复重打）。
-                                return KeyedSubtree(
-                                  key: ValueKey<String>(
-                                      'msg-${mainMessage.messageId}'),
-                                  child: _buildHoverableMessage(
-                                    cs: cs,
-                                    mainMessage: mainMessage,
-                                    isUser: isUser,
-                                    contentSummary: contentSummary,
-                                    isUtteranceContinuation:
-                                        isUtteranceContinuation,
-                                  ),
-                                );
-                              },
+                                  // 稳定 Key：以 messageId 定位，保证 reverse ListView 中新增消息
+                                  // 使其他条目 index 下移时，Flutter 仍按 messageId 复用 Element，
+                                  // 打字机的 _revealedRaw 逐字进度不会因重建而重置（否则会反复重打）。
+                                  return KeyedSubtree(
+                                    key: ValueKey<String>(
+                                        'msg-${mainMessage.messageId}'),
+                                    child: _buildHoverableMessage(
+                                      cs: cs,
+                                      mainMessage: mainMessage,
+                                      isUser: isUser,
+                                      contentSummary: contentSummary,
+                                      isUtteranceContinuation:
+                                          isUtteranceContinuation,
+                                    ),
+                                  );
+                                },
+                              ),
                             ),
                           ),
                         ),
@@ -1846,6 +1961,8 @@ class _ChatPageState extends State<ChatPage>
                 // 占一整行的头部容器），圆形头像 + 名字悬于聊天历史上方，
                 // 消息从其背后正常滚动投射；点击头像外的区域不受遮挡。
                 // 仅桌面宽屏调用方传 onOpenDigitalHuman 时渲染；手机端无此回调。
+                // 2026-11-29 定稿：浮层恒常驻全清晰，不随滚动隐藏——
+                // 渐隐只属于列表顶部的静态渐变带（见 _listTopFadeMask）。
                 if (widget.onOpenDigitalHuman != null)
                   Positioned(
                     top: 0,
@@ -1868,64 +1985,13 @@ class _ChatPageState extends State<ChatPage>
               child: Align(
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: _contentMaxWidth(context)),
+                  constraints:
+                      BoxConstraints(maxWidth: _contentMaxWidth(context)),
                   child: Padding(
                     padding: _inputHorizontalPadding,
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        // 语音识别状态提示
-                        if (_isListening)
-                          Container(
-                            margin: const EdgeInsets.only(bottom: 6),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 8),
-                            decoration: BoxDecoration(
-                              color: cs.errorContainer.withValues(alpha: 0.2),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: cs.error.withValues(alpha: 0.5),
-                                width: 1,
-                              ),
-                            ),
-                            child: Row(
-                              children: <Widget>[
-                                SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    valueColor:
-                                        AlwaysStoppedAnimation<Color>(cs.error),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    _recognizedText.isNotEmpty
-                                        ? "正在识别: $_recognizedText"
-                                        : "正在聆听...",
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelMedium
-                                        ?.copyWith(
-                                          color: cs.error,
-                                        ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        // 「为你推荐」横滑条：Agent 空闲时偶现的能力引导
-                        // （忙碌时整体隐藏，位置让给状态条；出现时机由组件内治理）
-                        if (widget.messages.isNotEmpty)
-                          ChatSuggestionBar(
-                            agentIdle: widget.agentIdle,
-                            messageCount: widget.messages.length,
-                            onSuggestionTap: _sendSuggestion,
-                            onSuggestionInsert: _insertSuggestion,
-                            localStore: widget.localStore,
-                          ),
                         // 任务步骤条（2026-10-19 handoff）：有未完成计划时常驻在输入框
                         // 上方显示步骤与进度；等待步摊开 handoff 说明并给「我已完成」按钮
                         // （点击＝发一句话，服务端据此收回执行权并继续）。
@@ -1938,39 +2004,33 @@ class _ChatPageState extends State<ChatPage>
                             onConfirm: () => _sendSuggestion("我已完成，继续下一步"),
                             onCancel: widget.onCancelPlan,
                           ),
-                        // Agent 状态条：处理状态统一收拢在这一条（工具名 / 口语化进度 /
-                        // 百分比 + 进度条），固定在输入框上方，淡入淡出避免闪现/抖动
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 250),
-                            reverseDuration: const Duration(milliseconds: 200),
-                            transitionBuilder:
-                                (Widget child, Animation<double> animation) {
-                              return FadeTransition(
-                                opacity: animation,
-                                child: SlideTransition(
-                                  position: Tween<Offset>(
-                                    begin: const Offset(0, -0.15),
-                                    end: Offset.zero,
-                                  ).animate(animation),
+                        // ── 恒定高度状态带（2026-12-01 定稿，根治「对话内容上下浮动」）
+                        //
+                        // 根因（实测）：消息列表是 reverse 列表，内容锚在**视口底边**；
+                        // 输入区又是 Column 的固有高度成员，于是输入区任何一个元素
+                        // 0↔N 的高度跳变都会改变视口高度，并把整屏历史 1:1 平移
+                        // （状态条出现一次：视口 712→673、历史文本同步 -39px，
+                        // 滚动 pixels 纹丝不动——是布局位移，不是滚动）。
+                        //
+                        // 因此把三条 0↔N 的高频状态（语音/状态条/为你推荐）收进同一条
+                        // 恒定高度的槽里互斥显示：出现与消失只发生在槽内，输入区总高
+                        // 不变 → 视口恒定 → 历史内容不再随状态上下浮动。
+                        SizedBox(
+                          key: const ValueKey<String>("status-band"),
+                          height: _statusBandHeight,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 220),
+                              reverseDuration: const Duration(milliseconds: 160),
+                              transitionBuilder:
+                                  (Widget child, Animation<double> animation) {
+                                return FadeTransition(
+                                  opacity: animation,
                                   child: child,
-                                ),
-                              );
-                            },
-                            child: KeyedSubtree(
-                              key: ValueKey<String>(
-                                (widget.isAgentProcessing ||
-                                        (widget.currentToolName
-                                                ?.trim()
-                                                .isNotEmpty ??
-                                            false))
-                                    ? "status-${widget.currentToolName?.trim() ?? ""}"
-                                    : widget.backgroundTaskCount > 0
-                                        ? "status-bg"
-                                        : "__idle__",
-                              ),
-                              child: _buildAgentStatusStrip(cs),
+                                );
+                              },
+                              child: _buildStatusBandChild(cs),
                             ),
                           ),
                         ),
@@ -1981,6 +2041,7 @@ class _ChatPageState extends State<ChatPage>
                         // 工具徽标（真 3D 球形机器人）通过 Stack 浮在输入框外左上角，
                         // 不计入内部布局，不挤压输入框高度。
                         Stack(
+                          key: const ValueKey<String>("composer-box"),
                           clipBehavior: Clip.none,
                           alignment: Alignment.topLeft,
                           children: <Widget>[
@@ -2014,10 +2075,17 @@ class _ChatPageState extends State<ChatPage>
                                     color: cs.surface,
                                     borderRadius: BorderRadius.circular(20),
                                     // 外层描边：busy 强光，idle 弱光，随呼吸脉动
+                                    //
+                                    // 宽度必须恒定（2026-12-01）：Border 会参与
+                                    // Container 的尺寸计算，之前宽随呼吸在
+                                    // 0.8~1.4 连续变化，等于每帧把输入区高度
+                                    // 改 ±0.6px——reverse 列表锚在视口底边，
+                                    // 历史内容就跟着每帧微抖。呼吸感只留给颜色
+                                    // 与光晕（boxShadow 不参与布局）。
                                     border: Border.all(
                                       color:
                                           rimColor.withValues(alpha: rimAlpha),
-                                      width: 0.8 + 0.6 * pulse,
+                                      width: 1,
                                     ),
                                     boxShadow: <BoxShadow>[
                                       if (busy) ...<BoxShadow>[
@@ -2663,6 +2731,9 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
     final bool isEveningDigest =
         widget.mainMessage.contentType == "evening_digest" &&
             widget.mainMessage.eveningDigest != null;
+    final bool isMorningBriefing =
+        widget.mainMessage.contentType == "morning_briefing" &&
+            widget.mainMessage.morningBriefing != null;
     final bool isVoiceMessage = widget.mainMessage.contentType == "audio" &&
         widget.mainMessage.attachments.any(
             (MessageAttachment a) => a.type == MessageAttachmentType.audio);
@@ -2680,6 +2751,13 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
       bubble = ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 440),
         child: EveningDigestCard(digest: widget.mainMessage.eveningDigest!),
+      );
+    } else if (isMorningBriefing) {
+      // 早安简报卡（2026-11-29 落聊天流定稿）：晨报不再只走桌面悬浮窗/
+      // 通知弹窗，对话流里有一张同款卡作为内容真相源；弹窗只是提醒面。
+      bubble = ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: MorningBriefingCard(briefing: widget.mainMessage.morningBriefing!),
       );
     } else if (isVoiceMessage) {
       final MessageAttachment audio = widget.mainMessage.attachments.firstWhere(
@@ -2806,9 +2884,10 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
         !widget.deleteSelectionMode &&
         widget.onDeleteMessage != null;
     // 主动推送等无轮次归属的气泡只删自己，文案与整轮删除区分开
-    final int relatedCount =
-        widget.onGetRelatedMessageIds?.call(widget.mainMessage.messageId).length ??
-            1;
+    final int relatedCount = widget.onGetRelatedMessageIds
+            ?.call(widget.mainMessage.messageId)
+            .length ??
+        1;
     final String tooltip = relatedCount <= 1 ? "删除这条" : "删除这一轮";
     return AnimatedOpacity(
       opacity: visible ? 1.0 : 0.0,
@@ -2845,10 +2924,9 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
         (!widget.isUser && _agentResult?.cardType == "travel_itinerary")
             ? _agentResult
             : null;
-    final List<String> followUps =
-        widget.isUser || widget.onFollowupTap == null
-            ? const <String>[]
-            : (widget.mainMessage.followUpPrompts ?? const <String>[]);
+    final List<String> followUps = widget.isUser || widget.onFollowupTap == null
+        ? const <String>[]
+        : (widget.mainMessage.followUpPrompts ?? const <String>[]);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment:
@@ -3251,8 +3329,8 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
             context, _buildSentGalleryThumbnails(bytes, cs));
       }
       if (widget.mainMessage.userImageUrls.isNotEmpty) {
-        return _buildUserPhotoBubbles(
-            context, _buildHistoryUserThumbnails(widget.mainMessage.userImageUrls));
+        return _buildUserPhotoBubbles(context,
+            _buildHistoryUserThumbnails(widget.mainMessage.userImageUrls));
       }
     }
 

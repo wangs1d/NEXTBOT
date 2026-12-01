@@ -76,6 +76,156 @@ function renderDisposition(entries: DispositionEntry[]): string {
   return entries.map((e) => `- ${e.key}: ${e.value}`).join("\n");
 }
 
+/**
+ * 读取处事层条目（Agent 专属页「人设」卡用）。
+ *
+ * 与 buildPersonaPrompt 用同一份文件、同一套解析——**不新增第二个人格源**，
+ * 这里只是把演化层原文露出来给人看。
+ */
+export function readDispositionEntries(): DispositionEntry[] {
+  try {
+    ensureSeed();
+    return parseDisposition(readFileSync(join(soulDir(), DISPOSITION_FILE), "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 人工改写一条处事层默契（App 端人设编辑的唯一写口）。
+ *
+ * 仍然只写 disposition.md，人格出口仍是 buildPersonaPrompt——人工编辑只是
+ * 这条文件的另一个写者（另一个是周级反思），不引入新的人格来源。
+ * 写盘后 mtime 变化，personaCache 自动失效。
+ *
+ * 返回改写后的全量条目；入参不合法返回 null。
+ */
+export function upsertDispositionEntry(
+  key: string,
+  value: string,
+): DispositionEntry[] | null {
+  const k = key.trim();
+  const v = value.trim().replace(/\s+/g, " ");
+  if (!k || k.length > MAX_KEY_LEN) return null;
+  if (!v || v.length > MAX_VALUE_LEN) return null;
+  ensureSeed();
+  const entries = readDispositionEntries();
+  const idx = entries.findIndex((e) => e.key === k);
+  if (idx >= 0) {
+    entries[idx] = { key: k, value: v };
+  } else {
+    if (entries.length >= MAX_ENTRIES) return null;
+    entries.push({ key: k, value: v });
+  }
+  writeFileSync(
+    join(soulDir(), DISPOSITION_FILE),
+    `${DISPOSITION_HEADER}\n\n${renderDisposition(entries)}\n`,
+    "utf8",
+  );
+  return entries;
+}
+
+// ── 冻结层（SOUL.md）：给 App 看的分层结构 + 按行改写 ────────────────
+//
+// 这里**不新增人格源**：读的就是 buildPersonaPrompt 用的同一份文件，只是把
+// 它按 `## 段落 / 句子` 摊开给人看。改写也只改正文行、不动标题结构，写完
+// mtime 变化，personaCache 自动失效。
+//
+// 边界：SOUL.md 是随仓库部署的文档。首次改写前留一份 `.bak`，避免手滑之后
+// 连原文都找不回来。
+
+export type SoulDocSection = { heading: string; lines: string[] };
+export type SoulDoc = { title: string; sections: SoulDocSection[] };
+
+const SOUL_LINE_MAX = 200;
+
+/** SOUL.md → `{title, sections:[{heading, lines}]}`；文件不存在返回 null。 */
+export function readSoulDoc(): SoulDoc | null {
+  const path = resolveSoulDocPath();
+  if (!path) return null;
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+  const doc: SoulDoc = { title: "SOUL", sections: [{ heading: "", lines: [] }] };
+  for (const line of raw.split("\n")) {
+    const t = line.trim();
+    if (!t || t === "---") continue;
+    const h1 = /^#\s+(.+)$/.exec(t);
+    if (h1) {
+      doc.title = h1[1]!.trim();
+      continue;
+    }
+    const h2 = /^##\s+(.+)$/.exec(t);
+    if (h2) {
+      doc.sections.push({ heading: h2[1]!.trim(), lines: [] });
+      continue;
+    }
+    if (/^#/.test(t)) continue; // ### 及更深：不进 UI
+    doc.sections[doc.sections.length - 1]!.lines.push(t);
+  }
+  doc.sections = doc.sections.filter((s) => s.lines.length > 0);
+  return doc;
+}
+
+/**
+ * 改写冻结层的一句（按 readSoulDoc 的段落序 / 行序定位）。
+ *
+ * 只在原文对应行上做替换，标题、空行、其余段落一律原样不动；首次写入前
+ * 备份 `<SOUL.md>.bak`（已存在则不覆盖，留住最开始那一版）。
+ */
+export function updateSoulDocLine(
+  sectionIndex: number,
+  lineIndex: number,
+  text: string,
+): boolean {
+  const path = resolveSoulDocPath();
+  if (!path) return false;
+  const v = text.trim().replace(/\s+/g, " ");
+  if (!v || v.length > SOUL_LINE_MAX) return false;
+  if (sectionIndex < 0 || lineIndex < 0) return false;
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return false;
+  }
+  const lines = raw.split("\n");
+  // 与 readSoulDoc 同一套计数：`## ` 进下一段，其余非空行是本段的一句。
+  let si = -1;
+  let li = 0;
+  let hit = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i]!.trim();
+    if (!t || t === "---") continue;
+    if (/^#{1}\s+/.test(t)) continue;
+    if (/^##\s+/.test(t)) {
+      si += 1;
+      li = 0;
+      continue;
+    }
+    if (/^#/.test(t)) continue;
+    if (si < 0) si = 0;
+    if (si === sectionIndex && li === lineIndex) {
+      hit = i;
+      break;
+    }
+    li += 1;
+  }
+  if (hit < 0) return false;
+  const indent = /^\s*/.exec(lines[hit]!)?.[0] ?? "";
+  lines[hit] = `${indent}${v}`;
+  try {
+    if (!existsSync(`${path}.bak`)) writeFileSync(`${path}.bak`, raw, "utf8");
+    writeFileSync(path, lines.join("\n"), "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 文档正文即人格措辞：剥掉 markdown 标题标记，只留句子。 */
 function soulProse(raw: string): string {
   return raw

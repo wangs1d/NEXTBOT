@@ -33,6 +33,11 @@ class TempPathProviderPlatform extends PathProviderPlatform {
   @override
   Future<String?> getTemporaryPath() async => _join("tmp");
 
+  /// 外部应用目录（Android 上对应 `Android/data/<pkg>/files`）。
+  /// 媒体归档优先落这里：文件管理器可见、且不需要存储权限。
+  @override
+  Future<String?> getExternalStoragePath() async => _join("external");
+
   @override
   Future<String?> getDownloadsPath() async => _join("downloads");
 }

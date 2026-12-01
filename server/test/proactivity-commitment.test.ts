@@ -437,8 +437,12 @@ test("抑制真的写进既有抑制表：落盘可查，重启仍在", async ()
   const svc = new FollowUpService({
     submit: () => true,
     suppression: store,
-    dbPath: join(tmp("-commitments"), "agentic_memory.db"),
+    dbPath: join(tmp("-commitments"), "agentic-memory.db"),
     log: () => {},
+    // 锚在 fixture 事件之前（「明天面试」写死为 2026-11-26T14:00）：真实时钟
+    // 越过锚点后 STALE_EVENT_MS 会把事件判成过期、ingest 拿不到 id，抑制持久化
+    // 断言就会假死（2026-11-30 实证）。本用例只关心抑制落盘，时钟锚死即可。
+    nowFn: () => WED_1300,
   });
   const res = svc.ingestFromExtraction({ actorId: "u1", sourceRef: "s", followUps: [interviewTomorrow] });
   const out = svc.decline("u1", res[0]!.id);

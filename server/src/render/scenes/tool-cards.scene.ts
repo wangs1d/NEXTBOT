@@ -107,11 +107,20 @@ export function decideToolCards(
   // 同轮允许多张同类卡：指纹去重只拦「完全同一张」（同工具多波重复回执），
   // 不再按 cardType 一刀切——那样同轮两张不同的选择卡只会剩一张。
   const seenTopics = new Set<string>();
+  // 删除/改期轮不回流「日程安排」列表卡：模型为了拿 taskId 必先 list_tasks，
+  // 那张卡只是查找副产物；用户这轮要的是「删掉」，弹一屏列表等于答非所问，
+  // 卡里的时刻还会被当成"又新建了两条"。改动结果由正文 + 提醒确认卡原地刷新承担。
+  const mutatedScheduleThisTurn = effects.some((effect) => {
+    if (effect.tool !== "calendar" || effect.status !== "ok") return false;
+    const action = (effect.result as Record<string, unknown> | undefined)?.action;
+    return action === "delete_task" || action === "update_task";
+  });
   for (const effect of effects) {
     if (!isRegistryBusinessTool(effect.tool)) continue;
     if (effect.status === "ok" && effect.result) {
       const payload = buildToolCard(effect.tool, effect.result);
       if (!payload || payload.items.length === 0) continue;
+      if (payload.cardType === "schedule" && mutatedScheduleThisTurn) continue;
       const fingerprint = `${payload.cardType}|${payload.title}|${payload.items[0]?.text ?? ""}`;
       if (seenTopics.has(fingerprint)) continue;
       seenTopics.add(fingerprint);

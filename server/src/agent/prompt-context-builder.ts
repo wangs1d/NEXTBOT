@@ -12,8 +12,6 @@ import { CAPABILITY_DOMAINS, type CapabilityDomain } from "./agent-capabilities.
 import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
 import {
   buildCurrentTimePrompt,
-  formatKvValueForPrompt,
-  sliceMemoryEntriesToPromptContext,
 } from "./prompt-builder.js";
 import { buildTaskContextPrompt } from "./task-context.js";
 import { buildSessionSkillChatTools } from "../skills/skill-openai-bridge.js";
@@ -520,14 +518,25 @@ export class PromptContextBuilder {
   }
 
   /**
-   * 待办的权威读取（2026-11-12）：来自 commitments 表，替代已停写的
-   * KV memory_open_loops / memory_commitments 两个槽。
-   * 未接线时保留 KV 槽的旧行为（灰度回退路径）。
+   * 待办的权威读取（2026-11-12）：来自 commitments 表。
+   * KV memory_open_loops / memory_commitments 两槽 2026-11-12 停写，
+   * 2026-11-30 读路径整体下线（旧槽为冻结账，会复活已触达提醒）。
    */
   private commitmentsProvider: ((actorId: string) => string | null) | null = null;
 
   setCommitmentsProvider(fn: ((actorId: string) => string | null) | null): void {
     this.commitmentsProvider = fn;
+  }
+
+  /**
+   * 提醒触达回执拉取器（统一回执层，2026-11-30）：来自 ReminderDeliveryLedger。
+   * 弹窗/推送已送达的提醒以回执块注入——对话面对「刚提醒过的事」有权威事实，
+   * 不再靠模型从承诺原文反推。无送达记录返回 null（零注入）。
+   */
+  private deliveryReceiptProvider: ((actorId: string) => string | null) | null = null;
+
+  setDeliveryReceiptProvider(fn: ((actorId: string) => string | null) | null): void {
+    this.deliveryReceiptProvider = fn;
   }
 
   /**
@@ -588,36 +597,32 @@ export class PromptContextBuilder {
     const followUpTurn = turnUnderstanding?.isFollowUp === true;
     const digestService = getDailyDigestService();
 
-    // KV 长期字段读路径：按轮召回（sliceMemoryEntriesToPromptContext 内做相关度
-    // 过滤，命中制、无命中零注入）。这里只决定"取哪些键"——取本轮真会渲染的键，
-    // 其余键（persona/values/abilities…）没人读，取回来只是空耗。
-    // AGENT_PROMPT_MEMORY_KEYS=off 仍整体关闭 KV 注入。
+    // KV 长期字段读路径已整体下线（2026-11-30）：DEFAULT_AGENT_PROMPT_MEMORY_KEYS
+    // 清空，memory_summary/commitments/open_loops 等槽位不再进 prompt。
     let fromKv: AgentPromptMemoryContext = {};
-    const memoryKeys = config.memoryPrompt.promptMemoryKeys;
-    if (
-      this.deps.agentMemorySyncService &&
-      memoryKeys &&
-      memoryKeys.length > 0
-    ) {
-      const { entries } = this.deps.agentMemorySyncService.getSnapshot(
-        input.actorId,
-        memoryKeys,
-      );
-      fromKv = sliceMemoryEntriesToPromptContext(entries, userText || undefined);
-      // 待办读路径收敛（2026-11-12）：接了 commitments 权威源后，一律以它为准；
-      // KV 两个槽已停写，若还有存量也一律不读（避免旧事借回退路径复活）。
-      if (this.commitmentsProvider) {
-        try {
-          const block = this.commitmentsProvider(input.actorId) ?? undefined;
-          fromKv.memoryOpenLoops = block;
-          fromKv.memoryCommitments = undefined;
-        } catch (err) {
-          console.log(`[PromptContextBuilder] 待办读取失败（忽略）: ${err}`);
-          fromKv.memoryOpenLoops = undefined;
-          fromKv.memoryCommitments = undefined;
-        }
+    // 待办权威读取（2026-11-12 写入收敛、2026-11-30 读路径收口）：唯一来源
+    // commitmentsProvider（commitments 表）。KV memory_open_loops /
+    // memory_commitments 两槽停写且读路径整体下线——旧槽是冻结账，无时间戳的
+    // 行永不过期，已弹窗送达的提醒曾借这条路复活成「未完成事项」。
+    if (this.commitmentsProvider) {
+      try {
+        const block = this.commitmentsProvider(input.actorId) ?? undefined;
+        if (block) fromKv.memoryOpenLoops = block;
+      } catch (err) {
+        console.log(`[PromptContextBuilder] 待办读取失败（忽略）: ${err}`);
       }
+    }
+
+    // 提醒触达回执（统一回执层，2026-11-30）：独立于 KV 快照的权威回执源。
+    // 弹窗/推送已送达的提醒进回执块，模型据此不再把已触达提醒当未完成事项重提。
+    if (this.deliveryReceiptProvider) {
+      try {
+        const receipt = this.deliveryReceiptProvider(input.actorId);
+        if (receipt) fromKv.reminderDeliveryReceipt = receipt;
+      } catch (err) {
+        console.log(`[PromptContextBuilder] 触达回执读取失败（忽略）: ${err}`);
       }
+    }
 
     const agentCaps = config.memoryPrompt.agentCapsInPrompt
       ? buildAgentBehaviorPrompt()
@@ -1294,6 +1299,7 @@ export class PromptContextBuilder {
       memoryPreferences: redact(ctx.memoryPreferences),
       memoryCommitments: redact(ctx.memoryCommitments),
       memoryOpenLoops: redact(ctx.memoryOpenLoops),
+      reminderDeliveryReceipt: redact(ctx.reminderDeliveryReceipt),
       narrativeRecall: redact(ctx.narrativeRecall),
       dailyDigest: redact(ctx.dailyDigest),
       userProfileSummary: redact(ctx.userProfileSummary),

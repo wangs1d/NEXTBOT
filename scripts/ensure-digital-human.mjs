@@ -30,6 +30,10 @@ const SERVICE_DIR = path.join(ROOT, "avatar-talk-service");
 const LOG_DIR = path.join(ROOT, "logs", "digital-human");
 const SUPERVISOR_LOCK = path.join(LOG_DIR, "supervisor.lock");
 const DEFAULT_PORT = 8765;
+// uvicorn 进程起来到绑端口的窗口（引擎加载期端口是空的）。锁持有者（后端 /
+// 启动器）退出会让锁失效，但 detached 的 uvicorn 还活着 —— 用锁里的 spawnTs
+// 作为「刚拉起的实例还在加载」的凭据，宽限期内不重复 spawn。
+const SPAWN_GRACE_MS = 180_000;
 
 const asBool = (v) => ["1", "true", "yes", "on"].includes((v ?? "").trim().toLowerCase());
 
@@ -44,11 +48,14 @@ function config() {
   };
 }
 
-/** 优先显式指定 → Ditto GPU venv → 项目 .venv（Windows / POSIX 双布局）。 */
+/** 优先显式指定 → Ditto GPU venv → 本机 miniconda 验证环境 → 项目 .venv。 */
 function pickPython() {
   const candidates = [
     process.env.NEXTBOT_DIGITAL_HUMAN_PYTHON,
     "D:\\Ditto\\venv\\Scripts\\python.exe",
+    // 本机（Legion）没有 D:\Ditto\venv，验证环境是 miniconda stable-makeup。
+    // 缺这个候选时本 CLI 会静默 no-python 跳过，只有后端内嵌守护能起。
+    "D:\\miniconda3\\envs\\stable-makeup\\python.exe",
     path.join(SERVICE_DIR, ".venv", "Scripts", "python.exe"),
     path.join(SERVICE_DIR, ".venv", "bin", "python"),
   ].filter(Boolean);
@@ -131,6 +138,25 @@ function readSupervisorLock() {
   }
 }
 
+/** 锁文件在持有者死后会留下，spawnTs 是跨进程的「刚拉过」凭据。 */
+function markSpawned() {
+  try {
+    const current = readSupervisorLock() ?? {};
+    fs.writeFileSync(
+      SUPERVISOR_LOCK,
+      JSON.stringify({ ...current, pid: current.pid ?? process.pid, spawnTs: Date.now() }),
+    );
+  } catch {
+    /* 写不进去不影响主流程 */
+  }
+}
+
+/** 空端口 + 宽限期内的 spawnTs = 已有实例在加载引擎，不能再拉一个。 */
+function spawnInProgress() {
+  const lock = readSupervisorLock();
+  return typeof lock?.spawnTs === "number" && Date.now() - lock.spawnTs < SPAWN_GRACE_MS;
+}
+
 /** 原子抢占 supervisor 锁；已有存活持有者时返回 false。持有者死亡 → 锁自愈可抢。 */
 function acquireSupervisorLock() {
   fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -194,6 +220,7 @@ function spawnService(python, port) {
     },
   );
   log(`spawn uvicorn pid=${child.pid} python=${python} port=${port} attempt=${respawnAttempts}`);
+  markSpawned();
   child.on("error", (err) => log(`spawn 失败：${err.message}`));
   child.once("exit", (code, signal) => {
     if (child?.pid === undefined) return;
@@ -254,6 +281,10 @@ export function ensureDigitalHuman({ fast = true } = {}) {
         log(`端口 ${cfg.port} 已占用，复用现有服务${ok ? "（引擎就绪）" : ""}`);
         return { status: ok ? "ready" : "already-running", base: cfg.base };
       }
+      if (spawnInProgress()) {
+        log(`端口空闲但 ${Math.round(SPAWN_GRACE_MS / 1000)}s 内已有实例在加载，让出 spawn 权`);
+        return { status: "delegated", base: cfg.base };
+      }
       if (!acquireSupervisorLock()) {
         const holder = readSupervisorLock();
         log(`端口空闲但已有活跃 watchdog（pid=${holder?.pid ?? "?"}），让出 spawn 权`);
@@ -308,6 +339,7 @@ if (invokedDirectly) {
       void (async () => {
         if (stopping || child) return;
         if (await portInUse(cfg.port)) return;
+        if (spawnInProgress()) return;
         log("巡检：端口空闲，重拉数字人服务");
         spawnService(pickPython() ?? "", cfg.port);
       })();

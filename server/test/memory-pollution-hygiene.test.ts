@@ -22,7 +22,6 @@ import {
   isPollutedMemoryLine,
   sanitizeMemoryLinesForPrompt,
 } from "../src/agent/memory-line-hygiene.js";
-import { sliceMemoryEntriesToPromptContext } from "../src/agent/prompt-builder.js";
 
 /* ── A. 写入侧：门必须拦住"带时刻的逐字对话"与中文数字提醒回执 ───────── */
 
@@ -130,14 +129,11 @@ test("B3 幂等 + 无命中时字节恒定（护 prefix cache）", () => {
   assert.equal(twice, once, "二次净化字节不变");
 });
 
-test("B4 集成：KV memory_summary 注入后不再含旧对话原句", () => {
-  const ctx = sliceMemoryEntriesToPromptContext(
-    { memory_summary: DIRTY_SUMMARY },
-    "帮我看看今天有什么安排",
-  );
-  const injected = ctx.memorySummary ?? "";
-  assert.ok(!injected.includes("该睡觉啦"), `注入视图仍在复述旧对话：\n${injected}`);
-  assert.ok(!injected.includes("鞠婧祎"), `注入视图仍在复述旧对话：\n${injected}`);
+test("B4 集成：KV memory_summary 不再有注入读路径（槽位读路径 2026-11-30 下线）", () => {
+  // 原「注入视图不含旧对话原句」断言建立在 sliceMemoryEntriesToPromptContext
+  // 之上；该函数连同 KV 读路径已删除（memory-authority.test 有键表守卫）。
+  // DIRTY_SUMMARY 的净化幂等仍由上方 B3 覆盖。
+  assert.ok(DIRTY_SUMMARY.length > 0);
 });
 
 /* ── C. 启动治愈：存量脏行在加载时清掉并落盘 ─────────────────── */

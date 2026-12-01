@@ -456,6 +456,19 @@ export function registerCalendarTools(
     reminderMessage: task.reminderMessage,
   });
 
+  /** 闹钟建好之后把 id 写回任务：删除/改期靠它级联到设备闹钟（见 delete_task）。 */
+  const linkAlarmToTask = async (
+    taskId: string,
+    linkedAlarm: ReturnType<typeof createLinkedAlarmIfRequested>,
+  ): Promise<void> => {
+    if (!linkedAlarm) return;
+    try {
+      await scheduleTaskService.setLinkedAlarmId(taskId, linkedAlarm.alarmId);
+    } catch {
+      // 回填失败不阻断创建回执：删除侧还有「文案 + 下一跳时刻」反查兜底
+    }
+  };
+
   /** 自然语言分支：text → 确定性解析 → 冲突预检 → 补闹钟 → createTask。 */
   const createFromText = async (
     text: string,
@@ -500,6 +513,8 @@ export function registerCalendarTools(
         cronExpression: draft.cronExpression,
         actorId: sessionId,
       });
+      // 双写的两半在这里对齐：闹钟 id 落回任务，删除/改期才有句柄可用
+      await linkAlarmToTask(task.taskId, linkedAlarm);
       return buildCreateResponse(
         task,
         tz,
@@ -601,6 +616,7 @@ export function registerCalendarTools(
           cronExpression,
           actorId: sessionId,
         });
+        await linkAlarmToTask(task.taskId, linkedAlarm);
         return buildCreateResponse(task, timezone, "提醒已写入日程", linkedAlarm);
       }
       if (kindRaw === "weather_brief") {
@@ -729,16 +745,64 @@ export function registerCalendarTools(
     };
   };
 
+  /**
+   * 任务 → 闹钟反查参数：建钟时 label 取 shortTitle/title/reminderMessage（统一截 24 字），
+   * 时刻取 nextRunAt。存量任务没有 linkedAlarmId 时靠它命中那条真闹钟。
+   */
+  const alarmMatchOf = (task: {
+    shortTitle?: string;
+    title?: string;
+    reminderMessage?: string;
+    description?: string;
+    runAt: string;
+    nextRunAt?: string | null;
+  }) => ({
+    label:
+      task.shortTitle?.trim() ||
+      task.title?.trim() ||
+      task.reminderMessage?.trim() ||
+      task.description?.trim() ||
+      "",
+    fireAtMs: new Date(task.nextRunAt ?? task.runAt).getTime(),
+  });
+
+  /**
+   * 级联取消设备闹钟：先按 linkedAlarmId 精确取消，再按「文案 + 时刻」兜底扫一遍
+   * （覆盖存量数据与历史上双写漏记的脏数据）。返回取消条数。
+   */
+  const cancelLinkedAlarms = (actorId: string, task: Parameters<typeof alarmMatchOf>[0] & { linkedAlarmId?: string }): number => {
+    const service = getAlarmClockService?.();
+    if (!service) return 0;
+    let canceled = 0;
+    if (task.linkedAlarmId && service.cancelAlarm(task.linkedAlarmId)) canceled += 1;
+    canceled += service.cancelMatchingAlarms(actorId, alarmMatchOf(task));
+    return canceled;
+  };
+
   const handleDeleteTask = async (input: Record<string, unknown>, context: ToolContext) => {
+    const sessionId = resolveActorId(context);
     const taskId = String(input.taskId ?? "").trim();
     if (!taskId) {
-      return { ok: false, error: "taskId 不能为空" };
+      return { ok: false, error: "taskId 不能为空（来自 calendar 的 action=list_tasks）" };
+    }
+    // 归属校验与 update_task 同口径：拿错 id（别的会话/已删）直接说清，别静默成功
+    const existing = scheduleTaskService.getTask(taskId);
+    if (!existing || existing.sessionId !== sessionId) {
+      return { ok: false, error: `日程 ${taskId} 不存在或不属于当前用户，请用 list_tasks 重新取 taskId` };
     }
     try {
+      // 先撤设备闹钟再删日程：日程删了闹钟就再也找不到（没有 linkedAlarmId 的老数据尤其）
+      const canceledAlarms = cancelLinkedAlarms(sessionId, existing);
       await scheduleTaskService.deleteTask(taskId);
       // 状态回执供提醒确认卡原地刷新（不追加新卡）；日程页条目已由
       // deleteTask 从数据层移除，手机端下次 refresh() 自然不再出现。
-      return { ok: true, summary: "日程已删除", taskId, status: "cancelled" };
+      return {
+        ok: true,
+        summary: canceledAlarms > 0 ? "日程与闹钟已删除" : "日程已删除",
+        taskId,
+        status: "cancelled",
+        canceledAlarms,
+      };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return { ok: false, error: msg };
@@ -801,6 +865,34 @@ export function registerCalendarTools(
             ? input.status
             : undefined,
       });
+      // 改期/改重复/暂停恢复后，设备闹钟必须跟着走：不搬的话到点按旧时间响——
+      // 与「删了日程闹钟还在响」是同一条断线。
+      const alarmChanged =
+        existing.nextRunAt !== task.nextRunAt ||
+        existing.rule !== task.rule ||
+        existing.recurrence !== task.recurrence ||
+        existing.status !== task.status;
+      if (alarmChanged) {
+        const service = getAlarmClockService?.();
+        if (service) {
+          // 有真闹钟才重建：纯提醒（当初没传 alarmIntent）改期不该凭空长出响铃
+          const hadAlarm =
+            !!existing.linkedAlarmId || service.findMatchingAlarms(sessionId, alarmMatchOf(existing)).length > 0;
+          cancelLinkedAlarms(sessionId, existing);
+          await scheduleTaskService.setLinkedAlarmId(taskId, null);
+          if (hadAlarm && task.status === "active" && task.nextRunAt) {
+            const rebuilt = createLinkedAlarmIfRequested(getAlarmClockService, {
+              alarmIntent: true,
+              label: alarmMatchOf(task).label,
+              runAt: task.nextRunAt,
+              recurrence: task.recurrence,
+              cronExpression: task.cronExpression,
+              actorId: sessionId,
+            });
+            if (rebuilt) await scheduleTaskService.setLinkedAlarmId(taskId, rebuilt.alarmId);
+          }
+        }
+      }
       return {
         ok: true,
         matched: true,

@@ -751,6 +751,16 @@ export class AgentCore {
   }
 
   /**
+   * 注入提醒触达回执拉取器（统一回执层，2026-11-30）：来自 ReminderDeliveryLedger。
+   * 弹窗/推送已送达的提醒以回执块进 prompt——对话面对「刚提醒过的事」有权威事实。
+   */
+  setDeliveryReceiptProvider(
+    fn: ((actorId: string) => string | null) | null,
+  ): void {
+    this.promptContextBuilder.setDeliveryReceiptProvider(fn);
+  }
+
+  /**
    * 判定当前轮是否"真正切换了话题"（STM 解析为 topic_switch，无任务延续/无指代）。
    * 命中时抑制长期记忆注入，避免旧话题/跨会话记忆串台。
    */
@@ -1587,7 +1597,7 @@ if (route.plane === "task") {
       historySample: this.locationHistory?.latest(actorId) ?? null,
     });
     if (!selected) return undefined;
-    const { location, observedAt, snapshot } = selected;
+    const { location, observedAt } = selected;
 
     // 语义刷新：getPlaces 命中 TTL 缓存时零成本；未命中只读本地历史 + 已缓存 POI，
     // 不发网络请求（POI 缺失时后台预热，下一轮可用）。
@@ -1605,31 +1615,13 @@ if (route.plane === "task") {
     });
     if (!prompt) return prompt;
 
-    // 语义前缀：让模型每轮都知道「用户现在在家/在公司/在某个已知地点」，
-    // 而不是只知道一串经纬度。用户确认过的语义优先于快照里的推断值。
-    const semantic = snapshot ? this.placeSemantics?.matchCached(actorId, snapshot) : null;
-    const kind =
-      snapshot && snapshot.placeKind !== "unknown" ? snapshot.placeKind : semantic?.record.kind;
-    const semanticLabel =
-      snapshot?.placeLabel?.trim() ||
-      semantic?.record.label?.trim() ||
-      semantic?.record.poiName?.trim() ||
-      "";
-    const prefix =
-      kind === "home"
-        ? `【当前位置】在家${semanticLabel ? `（${semanticLabel}）` : ""}。\n`
-        : kind === "work"
-          ? `【当前位置】在公司${semanticLabel ? `（${semanticLabel}）` : ""}。\n`
-          : semanticLabel
-            ? `【当前位置】在「${semanticLabel}」。\n`
-            : "";
-    const withPrefix = prefix ? `${prefix}${prompt}` : prompt;
-
-    if (observedAt == null) return withPrefix;
+    // 家/公司等常驻语义不在此处注入——它们是长期画像事实，归 USER_PROFILE.md 的
+    // 常驻地点栏（见 syncPlacesToProfile）。本块只报「此刻在哪」，两者职责分开。
+    if (observedAt == null) return prompt;
     const ageMin = Math.floor((Date.now() - observedAt) / 60_000);
-    if (ageMin < 5) return withPrefix;
+    if (ageMin < 5) return prompt;
     const ageText = ageMin < 60 ? `${ageMin} 分钟前` : `${Math.floor(ageMin / 60)} 小时前`;
-    return `${withPrefix}（定位时间：${ageText}，非实时）`;
+    return `${prompt}（定位时间：${ageText}，非实时）`;
   }
 
   /**

@@ -190,15 +190,21 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
   // —— 一类一卡：快递 / 账单 / 邮件各只有一张聚合卡 ——
 
-  /// 待取件优先，同组内按时间新→旧。
+  /// 已取件（服务端 `resolve()` 打的标记）：件已经拿走，不该再显示取件码，
+  /// 也不该被算进「待取 N 件」。列表里仍保留它当历史（服务端 recent 故意不删），
+  /// 所以「是否待取」必须由这里判，不能只看 pickupCode 有没有值。
+  static bool isResolved(Map<String, dynamic> item) =>
+      (item["resolvedAt"] as num?) != null;
+
+  /// 待取件（有码且未取走）优先，同组内按时间新→旧；已取件的自然沉到后面。
   static List<Map<String, dynamic>> _sortParcels(
       List<Map<String, dynamic>> items) {
     return List<Map<String, dynamic>>.from(items)
       ..sort((Map<String, dynamic> a, Map<String, dynamic> b) {
-        final bool aa =
-            (a["pickupCode"]?.toString() ?? "").isNotEmpty;
-        final bool bb =
-            (b["pickupCode"]?.toString() ?? "").isNotEmpty;
+        final bool aa = (a["pickupCode"]?.toString() ?? "").isNotEmpty &&
+            !isResolved(a);
+        final bool bb = (b["pickupCode"]?.toString() ?? "").isNotEmpty &&
+            !isResolved(b);
         if (aa != bb) return aa ? -1 : 1;
         return ((b["occurredAt"] as num?) ?? 0)
             .compareTo((a["occurredAt"] as num?) ?? 0);
@@ -259,8 +265,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             ? 90
             : 0;
     return switch (kind) {
+          // 有待取件的快递才是「优先事项」；已取走的（resolvedAt）不该继续占顶部槽位，
+          // 否则驿站早就拿走的件会一直顶在最前面。
           _DynamicsKind.parcel =>
-            (item["pickupCode"]?.toString().isNotEmpty ?? false) ? 1000 : 280,
+            (item["pickupCode"]?.toString().isNotEmpty ?? false) &&
+                    (item["resolvedAt"] as num?) == null
+                ? 1000
+                : 280,
           _DynamicsKind.bill => 560,
           _DynamicsKind.mail =>
             item["salience"]?.toString() == "high" ? 860 : 680,
@@ -707,7 +718,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   String _parcelCap(_DynamicsCard card) {
     final int awaiting = card.items
         .where((Map<String, dynamic> e) =>
-            (e["pickupCode"]?.toString() ?? "").isNotEmpty)
+            (e["pickupCode"]?.toString() ?? "").isNotEmpty &&
+            !isResolved(e))
         .length;
     return awaiting > 0 ? "快递 · $awaiting 件待取" : "快递";
   }
@@ -917,7 +929,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   /// 点账单卡 → 月报明细页（小结块 + 类目筛选 + 明细，类目可改）。
-  /// 账单条目复用本页已拉取的 bills.recent，改类目后由详情页自己回写本地状态。
+  /// [bills] 是服务端 `bills.recent`，已按 `monthly` 的同一个自然月窗口取好
+  /// （2026-11-30）：明细与标题「X月小结」必须同月，不能再混进 30 天滚动窗里的上月末条目。
   void _openMonthlyDetail(
     BuildContext context,
     Map<String, dynamic> monthly,
@@ -1428,6 +1441,7 @@ class _ParcelPanel extends StatelessWidget {
     final MobilePalette p = MobileTheme.of(context);
     final String title = item["title"]?.toString() ?? "包裹动态";
     final String pickup = item["pickupCode"]?.toString() ?? "";
+    final bool resolved = MobileDynamicsPageState.isResolved(item);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
@@ -1464,9 +1478,12 @@ class _ParcelPanel extends StatelessWidget {
             ],
           ),
         ),
-        if (pickup.isNotEmpty) ...<Widget>[
+        if (pickup.isNotEmpty && !resolved) ...<Widget>[
           const SizedBox(width: 10),
           _PickupBlock(code: pickup),
+        ] else if (resolved) ...<Widget>[
+          const SizedBox(width: 10),
+          const _ResolvedChip(),
         ],
       ],
     );
@@ -1508,6 +1525,28 @@ class _PickupBlock extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 已取件标记：灰描边小标签，取代取件码块——件拿走了，码就没有意义，
+/// 只留一个状态说明，避免用户以为还要去驿站。
+class _ResolvedChip extends StatelessWidget {
+  const _ResolvedChip();
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: p.textMuted.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        "已取件",
+        style: TextStyle(color: p.textMuted, fontSize: 11),
       ),
     );
   }
@@ -1857,9 +1896,11 @@ class _TopCard extends StatelessWidget {
       case _DynamicsKind.parcel:
         final Map<String, dynamic> item = card.items.first;
         final String pickup = item["pickupCode"]?.toString() ?? "";
+        final bool resolved = MobileDynamicsPageState.isResolved(item);
         final int awaiting = card.items
             .where((Map<String, dynamic> e) =>
-                (e["pickupCode"]?.toString() ?? "").isNotEmpty)
+                (e["pickupCode"]?.toString() ?? "").isNotEmpty &&
+                !MobileDynamicsPageState.isResolved(e))
             .length;
         body = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1894,9 +1935,12 @@ class _TopCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                if (pickup.isNotEmpty) ...<Widget>[
+                if (pickup.isNotEmpty && !resolved) ...<Widget>[
                   const SizedBox(width: 10),
                   _PickupBlock(code: pickup),
+                ] else if (resolved) ...<Widget>[
+                  const SizedBox(width: 10),
+                  const _ResolvedChip(),
                 ],
               ],
             ),

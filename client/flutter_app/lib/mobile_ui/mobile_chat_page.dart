@@ -16,6 +16,7 @@ import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/agent_action_choice_card.dart";
 import "../features/chat/agent_result_card.dart";
 import "../features/chat/evening_digest_card.dart";
+import "../features/chat/morning_briefing_card.dart";
 import "../features/chat/image_preview_panel.dart";
 import "../features/chat/local_media_store.dart";
 import "../features/chat/media_disk_cache.dart";
@@ -25,13 +26,13 @@ import "../features/chat/travel_plan_launcher.dart";
 import "../features/chat/followup_bubbles.dart";
 import "../features/chat/voice_message_bubble.dart";
 import "../features/settings/settings_page.dart";
+import "mobile_agent_home_page.dart";
 import "mobile_attach_panel.dart";
 import "mobile_chat_controller.dart";
 import "mobile_theme.dart";
+import "mobile_top_agent_name.dart";
+import "mobile_top_entry_button.dart";
 import "proactive_why_sheet.dart";
-
-/// 顶栏文字字体：与侧边栏统一使用 HarmonyOS Sans SC。
-const String _kTopBarFontFamily = "HarmonyOS Sans SC";
 
 /// 连接横幅的展示态（纯函数，便于单测锁死「首连不报断开」）。
 ///
@@ -47,10 +48,7 @@ const String _kTopBarFontFamily = "HarmonyOS Sans SC";
 }) {
   if (connected) return (dropped: false, text: "");
   if (!everConnected) return (dropped: false, text: "正在连接服务器…");
-  return (
-    dropped: true,
-    text: "连接断开，正在自动重连…（期间发出的消息会在恢复后送达）"
-  );
+  return (dropped: true, text: "连接断开，正在自动重连…（期间发出的消息会在恢复后送达）");
 }
 
 /// 输入框此刻的提示语（纯函数，回归锁：`test/notification_reply_roundtrip_test.dart`）。
@@ -66,7 +64,8 @@ String mobileComposerHint({
 
 /// 手机端对话主界面(白黑极简,跟随主题)。
 ///
-/// - 顶栏：居中 agent 名牌胶囊（名称来自 [AgentNameStore]，未取名时留空）
+/// - 顶栏：居中 agent 名字（独立组件 [MobileTopAgentName]，无底壳；
+///   列表滚动看历史时上移渐隐，回到最新消息缓缓恢复）
 /// - 消息区：用户黑底白字右对齐、助手浅灰底黑字左对齐
 /// - 底部输入栏：圆角输入框(右侧「+」选照片) + 纯黑发送按钮
 ///
@@ -156,22 +155,26 @@ class _MobileChatPageState extends State<MobileChatPage> {
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
-    // 深色下背景由 main 壳的渐变辉光统一承接（设计稿 01 屏背景），
-    // 本页只做透明承载；浅色主题仍用纯色，避免辉光透出。
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    // 背景透明承载：对话历史从物理顶端绘制；只在顶栏那一段用
+    // ShaderMask/dstIn 给消息做溶解淡出（与电脑端同款，见
+    // _topFadeMaskShader），不盖任何实色/色带、不糊字。
     return Scaffold(
-      backgroundColor: dark ? Colors.transparent : p.background,
+      backgroundColor: Colors.transparent,
+      // 对话列表从屏幕物理顶端开始绘制，顶栏（菜单+名字）悬浮在内容之上
+      // （2026-12-01 用户定稿）：否则 AppBar 独占顶部 84px、底下无内容，
+      // 那块就露出引擎黑底，看起来像「一条黑框把菜单和名字框住」。
+      extendBodyBehindAppBar: true,
       appBar: PreferredSize(
-        preferredSize: const Size.fromHeight(108),
+        preferredSize: const Size.fromHeight(84),
         child: ListenableBuilder(
           listenable: _controller,
           builder: (context, _) => _buildTopBar(context, p),
         ),
       ),
       body: Column(
-        children: [
-          // 断线横幅（2026-11-10）：WS 掉线/重连期间必须可见——「假在线」曾让
-          // 用户以为消息已发出，实际全沉在离线队列（服务端 WAL 半天无一条）。
+        children: <Widget>[
+          // 断线横幅（2026-11-10）：WS 掉线/重连期间必须可见——「假在线」
+          // 曾让用户以为消息已发出，实际全沉在离线队列。
           ListenableBuilder(
             listenable: _controller,
             builder: (context, _) => _buildConnectionBanner(context, p),
@@ -181,7 +184,16 @@ class _MobileChatPageState extends State<MobileChatPage> {
               listenable: _controller,
               builder: (context, _) {
                 _maybeScrollToBottom();
-                return _buildMessageList(context, p);
+                // 顶部半影（2026-12-01 定稿，与电脑端 chat_page.dart 完全
+                // 同款）：ShaderMask/dstIn 的**透明度溶解**——滚到顶部的
+                // 历史消息顶边淡出、往下平滑恢复清晰，字仍是清楚的、只是
+                // 「隐隐约约」，不是把字糊掉。只溶解消息列表本身；AppBar
+                // 的名字胶囊/菜单按钮绘制在更上层，不受影响。
+                return ShaderMask(
+                  blendMode: BlendMode.dstIn,
+                  shaderCallback: _topFadeMaskShader,
+                  child: _buildMessageList(context, p),
+                );
               },
             ),
           ),
@@ -192,6 +204,26 @@ class _MobileChatPageState extends State<MobileChatPage> {
         ],
       ),
     );
+  }
+
+  /// 顶部半影遮罩渐变（2026-12-01 定稿，照搬电脑端
+  /// chat_page.dart::_listTopFadeMaskShader）：顶边 alpha 0 → 名字胶囊
+  /// 底边恢复实色。dstIn 只乘 alpha，深/浅色主题行为一致；纯静态、与
+  /// 滚动状态无关。物理高度 = 状态栏（padding.top）+ toolbar 内名字底边
+  /// （≈56px），刚好从屏幕顶端淡出到名字组件底部。
+  Shader _topFadeMaskShader(Rect bounds) {
+    final double h = bounds.height;
+    final double fadePx = MediaQuery.paddingOf(context).top + 56;
+    return LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: const <Color>[Colors.transparent, Colors.white, Colors.white],
+      stops: <double>[
+        0.0,
+        h > 0 ? (fadePx / h).clamp(0.0, 1.0) : 0.0,
+        1.0,
+      ],
+    ).createShader(bounds);
   }
 
   /// 连接横幅：未连接时在消息区上方显示一行状态。
@@ -403,33 +435,36 @@ class _MobileChatPageState extends State<MobileChatPage> {
     final bool side = _controller.isSideChatActive;
     return AppBar(
       backgroundColor: Colors.transparent,
+      // Material 3 下即使 backgroundColor 透明，AppBar 仍会垫一层
+      // surfaceTint/阴影材质底——截图里「菜单+名字被一条黑容器包住」的真凶。
+      // forceMaterialTransparency 强制整条顶栏零材质底，只剩两个独立悬浮组件。
+      forceMaterialTransparency: true,
+      surfaceTintColor: Colors.transparent,
       elevation: 0,
       scrolledUnderElevation: 0,
-      toolbarHeight: 100,
+      toolbarHeight: 84,
       centerTitle: true,
       titleSpacing: 0,
       leadingWidth: 60,
       leading: Padding(
-        padding: EdgeInsets.only(left: side ? 6 : 14, top: 7, bottom: 7),
+        padding: EdgeInsets.only(left: side ? 6 : 14, top: 7),
         child: side
             ? _buildBackToMain(p)
-            : _buildGlassButton(
+            : MobileTopEntryButton(
                 icon: Icons.menu_rounded,
                 tooltip: "打开侧边栏",
                 onTap: widget.onOpenSidebar,
-                p: p,
               ),
       ),
-      title: _buildTitle(context, p),
+      title: _buildTitle(context),
       actions: side
           ? <Widget>[
               Padding(
                 padding: const EdgeInsets.only(right: 14),
-                child: _buildGlassButton(
+                child: MobileTopEntryButton(
                   icon: Icons.more_horiz_rounded,
                   tooltip: "旁聊菜单",
                   onTap: _showSideChatMenu,
-                  p: p,
                   size: 34,
                 ),
               ),
@@ -438,40 +473,42 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 左上角 38px 玻璃圆按钮（设计稿 01 屏汉堡键）。
-  Widget _buildGlassButton({
-    required IconData icon,
-    required String tooltip,
-    required MobilePalette p,
-    VoidCallback? onTap,
-    double size = 38,
-  }) {
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    return Tooltip(
-      message: tooltip,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: dark
-                ? Colors.white.withValues(alpha: 0.07)
-                : p.surface.withValues(alpha: 0.55),
-            border: Border.all(
-              color: dark
-                  ? Colors.white.withValues(alpha: 0.10)
-                  : p.divider.withValues(alpha: 0.8),
-            ),
-          ),
-          child: Icon(
-            icon,
-            size: 18,
-            color: dark ? const Color(0xFFE9EAEF) : p.textPrimary,
-          ),
-        ),
+  /// 手机端顶栏名字（2026-12-01 定稿）：带框胶囊由独立组件
+  /// [MobileTopAgentName] 渲染、在 AppBar 里居中，**恒常驻全清晰**
+  /// （不随滚动隐藏——渐隐只属于消息列表顶部的静态渐变遮罩）。
+  Widget _buildTitle(BuildContext context) {
+    return ValueListenableBuilder<String?>(
+      valueListenable: AgentNameStore.instance.name,
+      builder: (BuildContext context, String? storeName, _) {
+        final String agentName = (storeName ?? widget.agentName ?? "").trim();
+        final String sideName = (_controller.activeSideTitle ?? "").trim();
+        final String idleTitle = _controller.isSideChatActive
+            ? (sideName == "新旁聊" ? "" : sideName)
+            : agentName;
+        final String title = _controller.activityLabel ?? idleTitle;
+        if (title.isEmpty) return const SizedBox.shrink();
+        // 2026-12-01：只有「主会话且不在活动标签态」时，名字才能点进 Agent
+        // 专属页——旁聊名、活动标签（正在搜索…）都不是这个 agent 本身，
+        // 点进去会指错对象，所以那两种态保持纯展示。
+        final bool openable =
+            !_controller.isSideChatActive && _controller.activityLabel == null;
+        return MobileTopAgentName(
+          title: title,
+          onTap: openable ? () => _openAgentHome(agentName) : null,
+        );
+      },
+    );
+  }
+
+  /// 进入 Agent 专属页（2026-12-01）。
+  ///
+  /// 用普通 push：新页顶栏与本站同高（84），胶囊落点一致，进页面时看起来
+  /// 就是「名字没动、背后的东西换了」。
+  void _openAgentHome(String name) {
+    if (!mounted) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileAgentHomePage(agentName: name),
       ),
     );
   }
@@ -619,53 +656,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
-  /// 手机端顶栏：2026-11-27 起数字人头像仅桌面端上线，手机端回退为
-  /// 纯名字胶囊，不再渲染圆形数字人头像，也无点击进入数字人页的入口。
-  Widget _buildTitle(BuildContext context, MobilePalette p) {
-    return ValueListenableBuilder<String?>(
-      valueListenable: AgentNameStore.instance.name,
-      builder: (BuildContext context, String? storeName, _) {
-        final String agentName = (storeName ?? widget.agentName ?? "").trim();
-        final String sideName = (_controller.activeSideTitle ?? "").trim();
-        final String idleTitle = _controller.isSideChatActive
-            ? (sideName == "新旁聊" ? "" : sideName)
-            : agentName;
-        final String title = _controller.activityLabel ?? idleTitle;
-        final bool dark = Theme.of(context).brightness == Brightness.dark;
-        if (title.isEmpty) return const SizedBox.shrink();
-        return Container(
-          constraints: const BoxConstraints(maxWidth: 200),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-          decoration: BoxDecoration(
-            color: dark
-                ? Colors.white.withValues(alpha: 0.07)
-                : p.surface.withValues(alpha: 0.55),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: dark
-                  ? Colors.white.withValues(alpha: 0.10)
-                  : p.divider.withValues(alpha: 0.8),
-            ),
-          ),
-          child: Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontFamily: _kTopBarFontFamily,
-              color: dark ? const Color(0xFFE9EAEF) : p.textPrimary,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.2,
-              height: 1.2,
-            ),
-          ),
-        );
-      },
-    );
-  }
-
   /// 会话里是否已经有用户开口（false = 只有 agent 的开场介绍）。
   bool get _hasUserMessage =>
       _controller.messages.any((ChatMessage m) => m.role == "user");
@@ -688,65 +678,66 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 长按/拖拽选中消息文字复制（与桌面端 SelectionArea 行为对齐）
     // reverse:true 底部锚定（2026-10-13）：index 0 = 最新消息（列表底部）,
     // 旧消息向视觉顶部延伸;offset 0 恒锚最新,重进不再需要滚位计算。
+    // 顶部溶解淡出由 build 里的 ShaderMask/dstIn 统一承接（与电脑端同款），
+    // 本列表自身不再挂任何遮罩——保持列表逻辑单一。
     return SelectionArea(
-      child: ListView.builder(
-        controller: _scroll,
-        reverse: !openingOnly,
-        padding: EdgeInsets.fromLTRB(
-            MobileTheme.messageSidePadding, openingOnly ? 24 : 6,
-            MobileTheme.messageSidePadding, 8),
-        itemCount: messageCount + flowOffset + (typing ? 1 : 0),
-        // 按消息 id 复用 Element（2026-11-11 闪卡根治）：reverse 列表下每追加
-        // 一条消息（用户气泡 / turn_started 空占位），所有已有消息的 index 都
-        // 后移一格；无 key 时 Sliver 按位置匹配，相邻消息 widget 结构不同就整
-        // 棵子树重建——AgentResultCard 的入场动画重播，表现为「提问时卡片闪
-        // 一下」。key + findChildIndexCallback 让漂移后仍按 id 找回旧 Element。
-        findChildIndexCallback: (Key key) {
-          if (key is ValueKey<String> && key.value == "plan-flow") {
-            return showPlanFlow ? 0 : null;
-          }
-          if (key is! ValueKey<String>) return null;
-          final int msgIndex = _controller.messages
-              .indexWhere((ChatMessage m) => m.messageId == key.value);
-          if (msgIndex < 0) return null;
-          final int viewIndex =
-              openingOnly ? msgIndex : messageCount - 1 - msgIndex;
-          final int typedIndex = viewIndex + flowOffset;
-          if (typing && typedIndex >= messageCount + flowOffset) return null;
-          return typedIndex;
-        },
-        itemBuilder: (context, index) {
-          // 内联规划流固定钉在 reverse 列表 index 0（视觉最底部）。
-          if (showPlanFlow && index == 0) {
+        child: ListView.builder(
+          controller: _scroll,
+          reverse: !openingOnly,
+          padding: EdgeInsets.fromLTRB(MobileTheme.messageSidePadding,
+              openingOnly ? 24 : 6, MobileTheme.messageSidePadding, 8),
+          itemCount: messageCount + flowOffset + (typing ? 1 : 0),
+          // 按消息 id 复用 Element（2026-11-11 闪卡根治）：reverse 列表下每追加
+          // 一条消息（用户气泡 / turn_started 空占位），所有已有消息的 index 都
+          // 后移一格；无 key 时 Sliver 按位置匹配，相邻消息 widget 结构不同就整
+          // 棵子树重建——AgentResultCard 的入场动画重播，表现为「提问时卡片闪
+          // 一下」。key + findChildIndexCallback 让漂移后仍按 id 找回旧 Element。
+          findChildIndexCallback: (Key key) {
+            if (key is ValueKey<String> && key.value == "plan-flow") {
+              return showPlanFlow ? 0 : null;
+            }
+            if (key is! ValueKey<String>) return null;
+            final int msgIndex = _controller.messages
+                .indexWhere((ChatMessage m) => m.messageId == key.value);
+            if (msgIndex < 0) return null;
+            final int viewIndex =
+                openingOnly ? msgIndex : messageCount - 1 - msgIndex;
+            final int typedIndex = viewIndex + flowOffset;
+            if (typing && typedIndex >= messageCount + flowOffset) return null;
+            return typedIndex;
+          },
+          itemBuilder: (context, index) {
+            // 内联规划流固定钉在 reverse 列表 index 0（视觉最底部）。
+            if (showPlanFlow && index == 0) {
+              return KeyedSubtree(
+                key: const ValueKey<String>("plan-flow"),
+                child: TravelPlanInlineFlowView(
+                  controller: planFlow,
+                  agentName: (AgentNameStore.instance.name.value ??
+                          widget.agentName ??
+                          "")
+                      .trim(),
+                  onOpenPlan: TravelPlanLauncher.openPlanById,
+                  onClose: _controller.closePlanFlow,
+                  onFocusComposer: () =>
+                      FocusScope.of(context).requestFocus(_composerFocus),
+                ),
+              );
+            }
+            final int viewIndex = index - flowOffset;
+            if (typing && viewIndex == messageCount) {
+              return _buildTypingBubble(p);
+            }
+            // 正向列表（开场介绍）index 即消息顺序；reverse 列表 index 0 是最新。
+            final ChatMessage m = _controller.messages[
+                openingOnly ? viewIndex : messageCount - 1 - viewIndex];
             return KeyedSubtree(
-              key: const ValueKey<String>("plan-flow"),
-              child: TravelPlanInlineFlowView(
-                controller: planFlow,
-                agentName: (AgentNameStore.instance.name.value ??
-                        widget.agentName ??
-                        "")
-                    .trim(),
-                onOpenPlan: TravelPlanLauncher.openPlanById,
-                onClose: _controller.closePlanFlow,
-                onFocusComposer: () =>
-                    FocusScope.of(context).requestFocus(_composerFocus),
-              ),
+              key: ValueKey<String>(m.messageId),
+              child: _buildMessageItem(context, m, p),
             );
-          }
-          final int viewIndex = index - flowOffset;
-          if (typing && viewIndex == messageCount) {
-            return _buildTypingBubble(p);
-          }
-          // 正向列表（开场介绍）index 即消息顺序；reverse 列表 index 0 是最新。
-          final ChatMessage m = _controller
-              .messages[openingOnly ? viewIndex : messageCount - 1 - viewIndex];
-          return KeyedSubtree(
-            key: ValueKey<String>(m.messageId),
-            child: _buildMessageItem(context, m, p),
-          );
-        },
-      ),
-    );
+          },
+        ),
+      );
   }
 
   /// 单条消息 → widget 的分发（不含 key 外壳，见 _buildMessageList）。
@@ -827,10 +818,27 @@ class _MobileChatPageState extends State<MobileChatPage> {
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              maxWidth: MobileTheme.messageMaxWidth(
-                  MediaQuery.sizeOf(context).width),
+              maxWidth:
+                  MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
             ),
             child: EveningDigestCard(digest: m.eveningDigest!),
+          ),
+        ),
+      );
+    }
+    if (m.contentType == "morning_briefing" && m.morningBriefing != null) {
+      // 早安简报卡（2026-11-29 落聊天流定稿）：晨报不再只走系统通知+弹窗，
+      // 对话流里有一张同款卡作为内容真相源；通知只是提醒面。
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth:
+                  MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
+            ),
+            child: MorningBriefingCard(briefing: m.morningBriefing!),
           ),
         ),
       );
@@ -914,8 +922,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
       child: Container(
         width: double.infinity,
         constraints: BoxConstraints(
-          maxWidth: MobileTheme.messageMaxWidth(
-              MediaQuery.sizeOf(context).width),
+          maxWidth:
+              MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
         ),
         margin: const EdgeInsets.symmetric(vertical: 5),
         padding: const EdgeInsets.fromLTRB(15, 9, 15, 4),
@@ -1071,8 +1079,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
           width: double.infinity,
           margin: const EdgeInsets.symmetric(vertical: 4),
           constraints: BoxConstraints(
-            maxWidth: MobileTheme.messageMaxWidth(
-                MediaQuery.sizeOf(context).width),
+            maxWidth:
+                MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
           ),
           decoration: BoxDecoration(
             color: p.surface,

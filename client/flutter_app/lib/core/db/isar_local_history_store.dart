@@ -214,6 +214,7 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
             renderBlocks: _decryptRenderBlocks(map["renderBlocks"]),
             envelopeBlocks: _decryptRenderBlocks(map["envelopeBlocks"]),
             eveningDigest: _decryptEveningDigest(map["eveningDigest"]),
+            morningBriefing: _decryptEveningDigest(map["morningBriefing"]),
             why: _decryptWhy(map["why"]),
           );
         }).toList();
@@ -666,6 +667,7 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       renderBlocks: message.renderBlocks,
       envelopeBlocks: message.envelopeBlocks,
       eveningDigest: message.eveningDigest,
+      morningBriefing: message.morningBriefing,
       // 「为什么是现在」一句话（§3.10）：随气泡落盘，重启后长按仍可解释。
       why: message.why,
     );
@@ -893,6 +895,11 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
                       "envelopeBlocks": _encryptRenderBlocks(m.envelopeBlocks),
                   if (m.eveningDigest != null)
                     "eveningDigest": _encryptEveningDigest(m.eveningDigest),
+                  // 早安简报卡载荷（2026-11-29）：同 eveningDigest 加密模式，
+                  // _encryptEveningDigest/_decryptEveningDigest 是通用 map
+                  // 载荷加解密（命名沿用首个使用者）。
+                  if (m.morningBriefing != null)
+                    "morningBriefing": _encryptEveningDigest(m.morningBriefing),
                   // why 是从正文衍生的一句用户上下文（「你设的 11:10 提醒…」），
                   // 与 text 同策略加密落盘。
                   if (m.why != null && m.why!.isNotEmpty)

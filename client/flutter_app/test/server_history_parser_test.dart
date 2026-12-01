@@ -186,6 +186,32 @@ void main() {
       expect(message.eveningDigest, digest);
     });
 
+    test("早安简报历史透传 messageId 与结构化 briefing（2026-11-29 落聊天流）", () {
+      final Map<String, dynamic> briefing = <String, dynamic>{
+        "appellation": "小王",
+        "todaySchedule": <Map<String, dynamic>>[
+          <String, dynamic>{"title": "站会", "time": "10:00"},
+        ],
+        "narrationText": "早上好，今天有 3 件事。",
+      };
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          <String, dynamic>{
+            "role": "assistant",
+            "text": "早上好，今天有 3 件事。",
+            "ts": 1799900000000,
+            "messageId": "morning-briefing-2026-11-29",
+            "morningBriefing": briefing,
+          },
+        ],
+        sessionKey: "actor-1",
+      );
+      final ChatMessage message = parsed.messages.single;
+      expect(message.messageId, "morning-briefing-2026-11-29");
+      expect(message.contentType, "morning_briefing");
+      expect(message.morningBriefing, briefing);
+    });
+
     test("user item 透传 clientMessageId；user 的 bubbles 字段被忽略", () {
       final ParsedServerHistory parsed = parseServerHistoryMessages(
         raw: <dynamic>[

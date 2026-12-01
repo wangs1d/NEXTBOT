@@ -27,7 +27,6 @@ import { detectSevereWeatherAlerts } from "./weather-service.js";
 import { resolvePoliteAppellation } from "./user-personalization/appellation.js";
 import { travelPlanStore } from "../skills/travel-planning/travel-plan-store.js";
 import { stripProtocolMarkersForDirectOut } from "./reply-envelope.js";
-import { dropExpiredCommitmentLines } from "./memory-record-utils.js";
 import {
   importantDayTypeLabel,
   daysUntilMMdd,
@@ -169,6 +168,14 @@ export type MorningBriefingDeps = {
    * 那是 agent 的网络名（用户叫 agent），方向反了会拿 agent 名称呼用户。
    */
   factStore?: BriefingFactStoreLike;
+  /**
+   * 待办权威源（2026-11-30 统一回执层配套换源）：commitments 表的 active 行。
+   * 此前读 KV memory_open_loops——该槽 2026-11-12 起停写（memory-authority
+   * forbiddenWrites），等于读冻结旧账：无时间戳的行永不过期，已弹窗送达的
+   * 提醒被反复播成"你之前交代的事还没办"。换 commitments 后待办随任务
+   * completed 自动收口，与对话面同一权威源。
+   */
+  activeCommitments?: (sessionId: string) => Array<{ text: string }>;
   /**
    * 当天命中重要日子回调（Task 17 人情关系）：每日扫描挂晨报调度，
    * 当天命中（daysUntil=0）且当日未触发过时回调一次（内部按 sessionId|id 去重）。
@@ -713,8 +720,8 @@ export class MorningBriefingService {
 
   /**
    * 待办跟进（确定性读取，无 LLM）：
-   *  - pending：记忆 KV memory_open_loops（待办/承诺槽位，行格式
-   *    「[时间戳] [话题] 正文」，追加序尾部最新）最新 3 条，剥前缀只留正文；
+   *  - pending：commitments 表 active 行（2026-11-30 换源，见 deps.activeCommitments
+   *    注释——停写的 memory_open_loops KV 槽不再读）；
    *  - doneTodayCount：今日已办结的日程/提醒数（status=completed 且
    *    完成时间在今天）。
    * 两项全空 → null（省略该块）。
@@ -727,28 +734,16 @@ export class MorningBriefingService {
   }
 
   private fetchOpenLoops(sessionId: string): string[] {
-    const { agentMemorySyncService } = this.deps;
-    if (!agentMemorySyncService) return [];
+    const provider = this.deps.activeCommitments;
+    if (!provider) return [];
     try {
-      const { entries } = agentMemorySyncService.getSnapshot(sessionId, [
-        "memory_open_loops",
-      ]);
-      const raw = typeof entries.memory_open_loops === "string" ? entries.memory_open_loops : "";
-      const lines = raw
-        .split("\n")
+      // commitments 是状态机台账：active 即"还没办"，completed 已由任务变更
+      // 处理器收口——这里不再需要任何 TTL/前缀过滤，只做展示层清洗（剥内部
+      // 口径前缀、限长）。
+      return provider(sessionId)
+        .map((row) => cleanOpenLoopText(row.text ?? ""))
         .filter(Boolean)
-        // fast-path 写入时决策为 decay 的行 = 判定为临时/易衰减内容，
-        // 不作为「待办」呈给用户（2026-09-24：此前剥不净标签还截断成乱码，
-        // 正是播报稿含糊提「之前交代的事」的诱因）。
-        .filter((line) => !line.includes("[fast-path][decay]"));
-      // 2026-11-04 老账不消失的根因修补：聊天 prompt 注入侧一直过 72h 保鲜期
-      // （prompt-builder → dropExpiredCommitmentLines），早报这条读路径漏了，
-      // 于是同一件「比价」的事能连播好几天。这里与 chat 同口径。
-      return dropExpiredCommitmentLines(lines)
-        .slice(-TODO_FOLLOWUPS_MAX)
-        .reverse()
-        .map(cleanOpenLoopText)
-        .filter(Boolean);
+        .slice(0, TODO_FOLLOWUPS_MAX);
     } catch {
       return [];
     }

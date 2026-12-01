@@ -1,0 +1,329 @@
+import "dart:convert";
+
+import "package:http/http.dart" as http;
+
+import "../config/api_config.dart";
+import "nb_http.dart";
+import "profile_manage_api.dart";
+
+/// 一份档案里的一条（人设 / 记忆 / 画像共用同一种形状）。
+///
+/// [id] 是各家的稳定标识：人设 = 键名或 `s{段}l{行}`，记忆 = mem0 记录 id，
+/// 画像 = 行原文（画像接口按行定位，UPDATE/DELETE 都要带 match=原文）。
+class AgentArchiveEntry {
+  const AgentArchiveEntry({
+    required this.id,
+    required this.text,
+    this.label = "",
+    this.section = "",
+    this.meta = "",
+    this.docSection = -1,
+    this.docLine = -1,
+  });
+
+  /// 稳定标识。
+  final String id;
+
+  /// 标签（人设 = 键名；画像 = 分区标题；记忆为空串）。
+  final String label;
+
+  /// 正文。
+  final String text;
+
+  /// 画像分区 key（改/删画像行必须带）。
+  final String section;
+
+  /// 右侧小字（记忆 = 日期；人设/画像不再重复显示）。
+  final String meta;
+
+  /// 冻结层（SOUL.md）定位：段落序 / 句序；-1 表示不是 SOUL 正文行。
+  final int docSection;
+  final int docLine;
+
+  bool get isSoulDoc => docSection >= 0 && docLine >= 0;
+}
+
+/// 档案页里的一组：一条分组标题 + 组内若干行。
+///
+/// 分层是这一页的主要工作——人设按「本我 / 说话 / 分寸 / 处事」分，记忆按
+/// 「最近 / 这个月 / 更早」分，画像按分区标题分。三页共用一种渲染方式。
+class AgentArchiveGroup {
+  const AgentArchiveGroup({
+    required this.title,
+    this.hint = "",
+    required this.entries,
+  });
+
+  final String title;
+
+  /// 组下的一句说明（只在该组第一次出现时显示）。
+  final String hint;
+
+  final List<AgentArchiveEntry> entries;
+}
+
+/// Agent 专属页的档案读写（人设 / 记忆 / 画像）。
+///
+/// 三个来源各自独立，互不兜底：
+/// - 人设：`/api/agent-archive/soul`（返回 SOUL.md 分层结构 + 处事层键值）
+/// - 记忆：`/api/memory/items`（mem0 条目，可改可删，不支持手写新增）
+/// - 画像：`/api/profile/manage`（它眼里的你，可增改删）
+class AgentArchiveApi {
+  AgentArchiveApi({String? baseUrl, http.Client? client})
+      : _baseUrl = baseUrl ?? ApiConfig.httpBase,
+        _client = client ?? NbClient();
+
+  final String _baseUrl;
+  final http.Client _client;
+
+  Map<String, String> _headers(Uri uri) => <String, String>{
+        "Content-Type": "application/json",
+        ...NbHttp.headersFor(uri),
+      };
+
+  // ── 人设 ─────────────────────────────────────────────────────────
+
+  /// 人设的分层：SOUL.md 的每一段一组，演化层（处事）单独一组收尾。
+  ///
+  /// [agentName] 用来替换 SOUL.md 正文里的 `{{AGENT_NAME}}` 占位符——
+  /// 文件里存的是占位符，用户起的名字在展示时才落地。
+  Future<List<AgentArchiveGroup>> soulGroups({String agentName = ""}) async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl/api/agent-archive/soul");
+      final http.Response res = await _client
+          .get(uri, headers: NbHttp.headersFor(uri))
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) return const <AgentArchiveGroup>[];
+      final Map<String, dynamic> json =
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      if (json["ok"] != true) return const <AgentArchiveGroup>[];
+
+      final List<AgentArchiveGroup> groups = <AgentArchiveGroup>[];
+
+      final Map<String, dynamic>? doc =
+          json["doc"] as Map<String, dynamic>?;
+      final List<dynamic> sections =
+          (doc?["sections"] as List<dynamic>?) ?? <dynamic>[];
+      for (int si = 0; si < sections.length; si++) {
+        final Map<String, dynamic> s = sections[si] as Map<String, dynamic>;
+        final List<dynamic> lines = (s["lines"] as List<dynamic>?) ?? <dynamic>[];
+        final List<AgentArchiveEntry> entries = <AgentArchiveEntry>[];
+        for (int li = 0; li < lines.length; li++) {
+          final String text = _fillName(lines[li]?.toString() ?? "", agentName);
+          if (text.isEmpty) continue;
+          entries.add(AgentArchiveEntry(
+            id: "s${si}l$li",
+            text: text,
+            docSection: si,
+            docLine: li,
+          ));
+        }
+        if (entries.isEmpty) continue;
+        final String heading = (s["heading"]?.toString() ?? "").trim();
+        groups.add(AgentArchiveGroup(
+          title: heading.isEmpty ? "本我" : heading,
+          hint: si == 0 ? "根设定：它是个什么样的存在。写在仓库文件里，改前会备份。" : "",
+          entries: entries,
+        ));
+      }
+
+      final List<dynamic> raw =
+          (json["entries"] as List<dynamic>?) ?? <dynamic>[];
+      final List<AgentArchiveEntry> evolved = <AgentArchiveEntry>[];
+      for (final dynamic e in raw.whereType<Map<String, dynamic>>()) {
+        final String key = e["key"]?.toString() ?? "";
+        final String value = e["value"]?.toString() ?? "";
+        if (key.isEmpty || value.isEmpty) continue;
+        evolved.add(AgentArchiveEntry(id: key, label: key, text: value));
+      }
+      if (evolved.isNotEmpty) {
+        groups.add(AgentArchiveGroup(
+          title: "处事",
+          hint: "处出来的默契，周级反思会自己更新，你也可以直接改。",
+          entries: evolved,
+        ));
+      }
+      return groups;
+    } catch (_) {
+      return const <AgentArchiveGroup>[];
+    }
+  }
+
+  /// 改写冻结层的一句（段/行定位由服务端按文件顺序校验）。
+  Future<bool> saveSoulDocLine({
+    required int section,
+    required int line,
+    required String text,
+  }) async {
+    return _postOk("/api/agent-archive/soul-doc", <String, dynamic>{
+      "section": section,
+      "line": line,
+      "text": text,
+    });
+  }
+
+  /// 改写/新增一条处事层默契。
+  Future<bool> saveSoul({
+    required String key,
+    required String value,
+  }) async {
+    return _postOk("/api/agent-archive/soul", <String, dynamic>{
+      "key": key,
+      "value": value,
+    });
+  }
+
+  String _fillName(String text, String agentName) {
+    final String name = agentName.trim();
+    if (name.isEmpty) return text;
+    return text.replaceAll("{{AGENT_NAME}}", name);
+  }
+
+  // ── 记忆 ─────────────────────────────────────────────────────────
+
+  /// 记忆的分层：按最后更新时间切成「最近 / 这个月 / 更早」。
+  ///
+  /// 不按 mem0 的 `source` 分——那是采集管道名，用户看不懂；时间的意义是
+  /// 「它最近在记什么」，一眼能对上你们最近聊的事。没有时间戳的落最后一组。
+  Future<List<AgentArchiveGroup>> memoryGroups({int limit = 300}) async {
+    final List<AgentArchiveEntry> all = await _memoryEntries(limit: limit);
+    if (all.isEmpty) return const <AgentArchiveGroup>[];
+    final DateTime now = DateTime.now();
+    final List<AgentArchiveEntry> recent = <AgentArchiveEntry>[];
+    final List<AgentArchiveEntry> month = <AgentArchiveEntry>[];
+    final List<AgentArchiveEntry> older = <AgentArchiveEntry>[];
+    for (final AgentArchiveEntry e in all) {
+      final DateTime? t = DateTime.tryParse(e.meta)?.toLocal();
+      if (t == null) {
+        older.add(e);
+      } else if (now.difference(t).inDays < 7) {
+        recent.add(e);
+      } else if (now.difference(t).inDays < 30) {
+        month.add(e);
+      } else {
+        older.add(e);
+      }
+    }
+    final List<AgentArchiveGroup> groups = <AgentArchiveGroup>[];
+    if (recent.isNotEmpty) {
+      groups.add(AgentArchiveGroup(
+        title: "最近",
+        hint: "它这几天的见闻。改了就按新的记，删了就是真忘。",
+        entries: recent,
+      ));
+    }
+    if (month.isNotEmpty) {
+      groups.add(AgentArchiveGroup(title: "这个月", entries: month));
+    }
+    if (older.isNotEmpty) {
+      groups.add(AgentArchiveGroup(title: "更早", entries: older));
+    }
+    return groups;
+  }
+
+  Future<List<AgentArchiveEntry>> _memoryEntries({int limit = 300}) async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl/api/memory/items").replace(
+        queryParameters: <String, String>{
+          "actorId": ApiConfig.effectiveActorId,
+          "limit": "$limit",
+        },
+      );
+      final http.Response res = await _client
+          .get(uri, headers: NbHttp.headersFor(uri))
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) return const <AgentArchiveEntry>[];
+      final Map<String, dynamic> json =
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      if (json["ok"] != true) return const <AgentArchiveEntry>[];
+      final List<dynamic> raw =
+          (json["items"] as List<dynamic>?) ?? <dynamic>[];
+      return raw.whereType<Map<String, dynamic>>().map((Map<String, dynamic> m) {
+        final String stamp = (m["updatedAt"] ?? m["createdAt"] ?? "").toString();
+        return AgentArchiveEntry(
+          id: m["id"]?.toString() ?? "",
+          text: m["content"]?.toString() ?? "",
+          meta: stamp,
+        );
+      }).where((AgentArchiveEntry e) => e.id.isNotEmpty && e.text.isNotEmpty).toList();
+    } catch (_) {
+      return const <AgentArchiveEntry>[];
+    }
+  }
+
+  /// 改一条记忆（向量同步重建由服务端负责）。
+  Future<bool> updateMemory({
+    required String id,
+    required String content,
+  }) async {
+    return _postOk("/api/memory/update", <String, dynamic>{
+      "actorId": ApiConfig.effectiveActorId,
+      "id": id,
+      "content": content,
+    });
+  }
+
+  Future<bool> deleteMemory(String id) async {
+    return _postOk("/api/memory/delete", <String, dynamic>{
+      "actorId": ApiConfig.effectiveActorId,
+      "id": id,
+    });
+  }
+
+  // ── 画像 ─────────────────────────────────────────────────────────
+
+  /// 画像的分层：按分区标题分组，组序沿用画像文件里的顺序。
+  Future<List<AgentArchiveGroup>> profileGroups() async {
+    final ProfileManageData? data = await ProfileManageApi().fetch();
+    if (data == null) return const <AgentArchiveGroup>[];
+    final List<AgentArchiveGroup> groups = <AgentArchiveGroup>[];
+    for (int i = 0; i < data.sections.length; i++) {
+      final ProfileSectionData s = data.sections[i];
+      if (s.realLines.isEmpty) continue;
+      groups.add(AgentArchiveGroup(
+        title: s.title,
+        hint: i == 0 ? "它对你的理解。改了下一次就这么认，删了就不再提。" : "",
+        entries: <AgentArchiveEntry>[
+          for (final ProfileLineData l in s.realLines)
+            AgentArchiveEntry(
+              id: l.text,
+              label: "",
+              text: l.text,
+              section: s.key,
+            ),
+        ],
+      ));
+    }
+    return groups;
+  }
+
+  /// 画像行：新增（line 必填）/ 改写（line + match）/ 删除（match）。
+  Future<bool> mutateProfileLine({
+    required String op,
+    required String section,
+    String? line,
+    String? match,
+  }) async {
+    final String? markdown = await ProfileManageApi().mutateLine(
+      op: op,
+      section: section,
+      line: line,
+      match: match,
+    );
+    return markdown != null;
+  }
+
+  Future<bool> _postOk(String path, Map<String, dynamic> body) async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl$path");
+      final http.Response res = await _client
+          .post(uri, headers: _headers(uri), body: jsonEncode(body))
+          .timeout(const Duration(seconds: 12));
+      final Map<String, dynamic> json =
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      return json["ok"] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+}

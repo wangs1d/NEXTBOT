@@ -73,6 +73,13 @@ const LOG_DIR = SERVICE_DIR
 const SUPERVISOR_LOCK = path.join(LOG_DIR, "supervisor.lock");
 const PORT = Number(process.env.NEXTBOT_DIGITAL_HUMAN_PORT ?? 8765);
 
+// uvicorn 启动窗口：进程起来了但引擎还在加载，端口尚未绑定。这段时间里
+// 「端口空闲」不代表没人管。后端重启（tsx 热重载 / 桌面端重启）时锁的持有者
+// 正是后端自己，退出即失效 → 新后端会再 spawn 一个引擎，前一个已加载几十秒的
+// 实例被丢弃（2026-12-01 13:00:46 / 13:01:14 实测两次 spawn，白等 28s）。
+// 用锁里的 spawnTs 兜住这个窗口：短于该时长的空闲端口视为「正在加载」。
+const SPAWN_GRACE_MS = 180_000;
+
 // ─── 隐藏启动器 ────────────────────────────────────────────────────────
 // Python 是控制台程序，从 GUI 进程（桌面端）直接 spawn 时 Windows 会分配一个
 // 可见控制台窗口。wscript.exe 是 GUI 程序，由它用 WScript.Shell.Run(..., 0,
@@ -151,12 +158,38 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function readLock(): { pid?: number } | null {
+function readLock(): { pid?: number; spawnTs?: number } | null {
   try {
-    return JSON.parse(fs.readFileSync(SUPERVISOR_LOCK, "utf8")) as { pid?: number };
+    return JSON.parse(fs.readFileSync(SUPERVISOR_LOCK, "utf8")) as {
+      pid?: number;
+      spawnTs?: number;
+    };
   } catch {
     return null;
   }
+}
+
+/**
+ * 锁里记录最近一次 spawn 的时间（持有者死掉后锁文件仍在，这是唯一能跨
+ * 进程传递「刚拉起的实例还在加载」的凭据）。
+ */
+function markSpawned(): void {
+  try {
+    const current = readLock() ?? {};
+    fs.writeFileSync(
+      SUPERVISOR_LOCK,
+      JSON.stringify({ ...current, pid: current.pid ?? process.pid, spawnTs: Date.now() }),
+    );
+  } catch {
+    /* 写不进去也不影响主流程 */
+  }
+}
+
+/** 短于 SPAWN_GRACE_MS 的空闲端口 = 已有实例在加载引擎，不能再拉一个。 */
+function spawnInProgress(): boolean {
+  const lock = readLock();
+  const ts = lock?.spawnTs;
+  return typeof ts === "number" && Date.now() - ts < SPAWN_GRACE_MS;
 }
 
 /** 原子抢占锁；已有存活持有者时返回 false。持有者死亡 → 锁自愈可抢。 */
@@ -196,6 +229,9 @@ function pickPython(): string | null {
     process.env.NEXTBOT_DIGITAL_HUMAN_PYTHON ?? "",
     // 用户指定：本机 Ditto 的 GPU 环境（torch cu130 + onnxruntime-gpu 等）
     "D:\\Ditto\\venv\\Scripts\\python.exe",
+    // 本机（Legion 笔记本）重建的验证环境：miniconda stable-makeup
+    // （py3.10 + torch cu124，引擎依赖已补齐；无 D:\Ditto\venv，见 ditto-runtime-machines）
+    "D:\\miniconda3\\envs\\stable-makeup\\python.exe",
     ...(SERVICE_DIR
       ? [
           path.join(SERVICE_DIR, ".venv", "Scripts", "python.exe"),
@@ -270,6 +306,11 @@ function spawnService(): void {
     OMP_NUM_THREADS: process.env.OMP_NUM_THREADS?.trim() || "1",
     MKL_NUM_THREADS: process.env.MKL_NUM_THREADS?.trim() || "1",
     OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS?.trim() || "1",
+    // 本机 stable-makeup 环境（torch 2.4.1+cu124 / WDDM）下 CUDA Graph 捕获
+    // 失败且污染上下文，服务内回退兜不住 → 自启链默认禁用走逐帧；另一台
+    // 机器（D:\Ditto\venv, torch cu130）不经此链启动，graph 优化不受影响。
+    NEXTBOT_DH_DISABLE_CUDA_GRAPH:
+      process.env.NEXTBOT_DH_DISABLE_CUDA_GRAPH?.trim() || "1",
   };
 
   // 优先走隐藏启动器；非 Windows / 写不出 VBS 时回退直接 spawn（windowsHide 兜底）。
@@ -313,6 +354,7 @@ function spawnService(): void {
   }
   log(`spawn uvicorn pid=${child.pid} python=${python} port=${PORT} attempt=${respawnAttempts}`
     + `${launcherReady ? "（hidden）" : "（direct）"}`);
+  markSpawned();
   child.on("error", (err) => {
     log(`spawn 失败：${err.message}`);
     child = null;
@@ -353,6 +395,12 @@ async function patrol(): Promise<void> {
   // 可能正在加载引擎（加载窗口期端口同样空闲）。拿不到锁就只巡检不 spawn，
   // 否则两套守护会各起一个实例抢显存 → 崩溃循环。
   if (!ownsLock) {
+    // 上一任守护 spawn 出的 uvicorn 可能正在加载（端口未绑），锁持有者已死
+    // 但实例还活着：这段宽限期内不重复拉起，等它自己绑定端口。
+    if (spawnInProgress()) {
+      logSkip(`端口空闲但 ${Math.round(SPAWN_GRACE_MS / 1000)}s 内已有实例在加载，跳过重复拉起`);
+      return;
+    }
     if (!acquireLock()) return;
     ownsLock = true;
   }
@@ -372,6 +420,10 @@ export function startDigitalHumanAutostart(): void {
       if (await portInUse()) {
         const ok = await engineReady();
         log(`端口 ${PORT} 已占用，收编现有服务${ok ? "（引擎就绪）" : "（引擎加载中）"}`);
+      } else if (spawnInProgress()) {
+        // 后端重启的常见路径：上个守护拉起的 uvicorn 还在加载，锁随宿主退出
+        // 而已失效。这里只巡检，宽限期过了端口还空才重拉。
+        log(`端口 ${PORT} 空闲，但 ${Math.round(SPAWN_GRACE_MS / 1000)}s 内已有实例在加载，只巡检不重复拉起`);
       } else if (!acquireLock()) {
         const holder = readLock();
         log(`已有守护进程（pid=${holder?.pid ?? "?"}）在拉起/守护数字人，本进程只巡检`);

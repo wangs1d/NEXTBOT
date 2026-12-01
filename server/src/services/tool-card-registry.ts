@@ -166,11 +166,36 @@ function rainText(dayPrefix: string, pct: number, period: string): string | null
 }
 
 /** ISO 时间「2026-09-10T08:00:00」→「09-10 08:00」；纯字符串截取，不经 Date，跨时区稳定 */
-function shortTime(value: unknown): string {
+/**
+ * 短时刻（MM-DD HH:mm）。给了 timezone 就按它折成用户本地钟点——日程落库是 UTC
+ * ISO（toISOString），直接切字符串会整块早 8 小时（10:30 的闹钟写成 02:30，用户
+ * 看卡只会认为数据是假的）。没给时区（叫车等其它卡）保持原样切片，不动旧口径。
+ */
+function shortTime(value: unknown, timezone?: string): string {
   const raw = str(value);
   const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
   if (!m) return raw;
-  return `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+  const sliced = `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+  const tz = timezone?.trim();
+  if (!tz) return sliced;
+  const d = new Date(raw);
+  if (!Number.isFinite(d.getTime())) return sliced;
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(d);
+    const pick = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
+    const hour = pick("hour") === "24" ? "00" : pick("hour");
+    return `${pick("month")}-${pick("day")} ${hour}:${pick("minute")}`;
+  } catch {
+    // 时区非法：退回切字符串，绝不因此丢掉这张卡
+    return sliced;
+  }
 }
 
 const BUILDERS: Record<string, ToolCardBuilder> = {
@@ -569,7 +594,9 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
     const items: ToolCardItem[] = tasks.slice(0, 8).map((t) => {
       const rec = (t ?? {}) as Record<string, unknown>;
       const title = str(rec.title) || str(rec.reminderMessage) || "（无标题）";
-      const time = shortTime(rec.nextRunAt) || shortTime(rec.runAt);
+      // 时区必须跟着条目走：任务自带 timezone（设备时区），卡片按它折算，不猜不兜底
+      const timeZone = str(rec.timezone) || undefined;
+      const time = shortTime(rec.nextRunAt, timeZone) || shortTime(rec.runAt, timeZone);
       return { type: "num", text: time ? `${time} ${title}` : title };
     });
     const count = num(r.count) ?? tasks.length;

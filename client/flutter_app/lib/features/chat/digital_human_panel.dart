@@ -31,6 +31,14 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
   int _progress = 0;
   String _status = "";
 
+  @override
+  void initState() {
+    super.initState();
+    // 面板一打开就补一次头像同步：服务冷启动（引擎空载）时把头像是谁
+    // 这件事交给这里决定，不再只靠 App 启动那一次（那次常撞上服务还没起）。
+    unawaited(DigitalHumanAvatarSync.ensure());
+  }
+
   Future<void> _changeAvatar() async {
     if (_busy) return;
     final PickedImage? image = await pickGalleryImage();

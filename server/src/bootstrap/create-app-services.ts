@@ -27,9 +27,10 @@ import { initThinkingBudget, describeThinkingBudgetForStartup } from "../externa
 import { createRecommendationCatalog } from "../recommendation/index.js";
 import { aggregateXiaohongshuUgc } from "../recommendation/ugc-aggregator.js";
 import { pickBestProductImage } from "../services/product-image-scorer.js";
-import { buildCommitmentPrompt } from "../services/commitment-prompt-provider.js";
+import { buildCommitmentPrompt, getActiveCommitments } from "../services/commitment-prompt-provider.js";
 import { settleScheduleCommitment, upsertScheduleCommitment } from "../services/commitment-store.js";
 import { pushReminderDirectly, reminderStableMessageId } from "../services/reminder-redelivery-service.js";
+import { ReminderDeliveryLedger, renderDeliveryReceiptBlock } from "../services/reminder-delivery-ledger.js";
 import {
   createTaskCompletionPush,
   type TaskCompletionPushPort,
@@ -1336,6 +1337,17 @@ export async function createAppServices(
     },
   });
 
+  // 提醒触达台账（统一回执层，2026-11-30）：弹窗/推送送达后记一条「已触达」，
+  // 对话 prompt 与 AgentPulse 材料同源消费——主动推送不再把已送达提醒当
+  // 未完成事项重提（根因：送达事件此前只存在于客户端屏幕与服务端日志）。
+  const reminderDeliveryLedger = new ReminderDeliveryLedger({
+    statePath: join(getDataDir(), "reminder-deliveries", "ledger.json"),
+    // 回执行里的 HH:mm 按用户设备时区渲染（actorContext 在下方装配，惰性调用）：
+    // 服务器跑 UTC，不接这条 15:00 的提醒会写成「07:00 已送达」。
+    timezoneFor: (actorId) => actorContext.resolveClock(actorId).timezone,
+  });
+  reminderDeliveryLedger.load();
+
   // 初始化智能提醒系统（弹窗 → TTS闹钟 → 电话呼叫 三级升级链）
   const intelligentReminder = createIntelligentReminderSystem({
     virtualPhoneService,
@@ -1531,6 +1543,16 @@ export async function createAppServices(
         outboundMessage,
         "schedule.reminder_fired",
       );
+      // 触达回执（统一回执层）：WS 任一端送达即记桌面弹窗通道——主动推送面
+      // 据此知道「这条提醒已经响过了」，不再把它当未完成事项重提。
+      reminderDeliveryLedger.recordDelivered({
+        actorId: task.sessionId,
+        taskId: task.taskId,
+        title: task.shortTitle || task.title || "提醒",
+        runAt: task.nextRunAt ?? task.runAt,
+        preReminder,
+        channel: "desktop_island",
+      });
     }
     // 手机端不在场（2026-10-13 根修「桌面在线 → 手机错过到点提醒」）：
     // WS 全端 fan-out 任一端在线即算送达的旧语义，会让桌面在线时手机端
@@ -1610,6 +1632,17 @@ export async function createAppServices(
           JSON.stringify({ type: "agent.proactive_message", payload: reminderPayload }),
           ["mobile"],
         );
+        if (reminderSent) {
+          // 触达回执（统一回执层）：手机对话气泡送达也是一次触达，同实例多通道累加
+          reminderDeliveryLedger.recordDelivered({
+            actorId: task.sessionId,
+            taskId: task.taskId,
+            title: task.shortTitle || task.title || "提醒",
+            runAt: reminderRunAt,
+            preReminder,
+            channel: "mobile_bubble",
+          });
+        }
       }
     }
     // 不再根据"起床/叫醒"等关键词自动拨打电话
@@ -2788,6 +2821,10 @@ export async function createAppServices(
     // 用户称呼源：结构化事实库「称呼」字段（与首启向导/聊天面同源；
     // 绝不回退账号 displayName——那是 agent 的网络名，方向会反）
     factStore: structuredFactStore ?? undefined,
+    // 待办跟进权威源（2026-11-30 换源）：commitments 表 active 行，替代停写的
+    // memory_open_loops KV 槽——提醒随任务 completed 自动收口，已弹窗送达的
+    // 提醒不再被晨报播成"你之前交代的事还没办"
+    activeCommitments: (sessionId) => getActiveCommitments(sessionId),
     onImportantDayToday: (sessionId, day) => onImportantDayToday?.(sessionId, day),
     onSevereWeatherAlert: (sessionId, alerts, scheduleCount) =>
       onSevereWeatherAlert?.(sessionId, alerts, scheduleCount),
@@ -2826,11 +2863,22 @@ export async function createAppServices(
       !proactivityPresence.hasPhoneSignal(sessionId) ||
       proactivityPresence.firstUnlockToday(sessionId) !== null,
     onBriefingTriggered: async (sessionId, payload, desktopPayload) => {
+      // 幂等锚（2026-11-29 落聊天流定稿）：WS 帧 / WAL 留底 / 历史回填共用
+      // `morning-briefing-<本地日期>`，客户端实时落泡与历史回填按同 id 去重。
+      // 日期取服务器本地时区（与 scheduler 的当日去重同口径，不能 UTC——
+      // UTC+8 早晨会错标成"昨天"的 id）。
+      const briefNow = new Date();
+      const briefingMessageId =
+        `morning-briefing-${briefNow.getFullYear()}` +
+        `-${String(briefNow.getMonth() + 1).padStart(2, "0")}` +
+        `-${String(briefNow.getDate()).padStart(2, "0")}`;
       const frame = (p: typeof payload): string =>
         JSON.stringify({
           type: ServerEventType.MorningBriefing,
           payload: {
             sessionId,
+            messageId: briefingMessageId,
+            ts: Date.now(),
             mode: p.mode,
             narrationText: p.narrationText,
             briefing: p.briefing,
@@ -2854,6 +2902,25 @@ export async function createAppServices(
           ) || sent;
       } else {
         sent = wsConnectionRegistry.trySend(sessionId, frame(payload));
+      }
+      // 简报落聊天流的真相源留底（同晚间 digest 口径）：WAL 轮次带结构化
+      // briefing，重装/换设备后历史回填按卡还原，不再依赖客户端本地落盘。
+      // 用电脑版口径（不含在途行程段）留底，与桌面对话流展示一致。
+      // 留底不依赖 WS 是否送达（2026-11-29 手机端复查补强）：两端都离线时
+      // 管道 directText 只落纯文本，WAL 留底保证重装后仍有卡；管道文本与
+      // WAL 轮次同文，两端历史合并的文本包含去重会挡掉重复条目。
+      try {
+        await getTurnWalService().append({
+          ts: new Date().toISOString(),
+          actorId: sessionId,
+          userText: "",
+          assistantText: desktopPayload.narrationText,
+          messageId: briefingMessageId,
+          context: "main",
+          morningBriefing: desktopPayload.briefing as unknown as Record<string, unknown>,
+        });
+      } catch (err) {
+        console.log(`[MorningBriefing] 对话留底失败（忽略）sessionId=${sessionId}: ${err}`);
       }
       if (sent) {
         markMorningBriefingDelivered(sessionId, "scheduled");
@@ -4164,31 +4231,40 @@ export async function createAppServices(
     }
   };
   /**
-   * 常去地点 → 用户画像（2026-11-19）。
+   * 常去地点 → 用户画像（2026-11-19；2026-11-30 加语义标注）。
    *
-   * 不再维护 prompt 动态块与 10 分钟进程缓存：画像里的「常去地点：…」行由
-   * gateProfileMarkdownForPrompt 按本轮 query 词面相关性决定是否注入，
-   * 精确行政区/门牌仍由 place 工具按需查询。
+   * 位置围栏是长期画像事实，属于「用户信息」，写进画像的「常去地点」栏，随画像
+   * 动态注入（gateProfileMarkdownForPrompt 按 query 词面相关性门控），不占独立的
+   * prompt 动态块。这一栏的值带语义标注：家=X、公司=Y，其余为高频到访地点——
+   * 让模型明确「九华苑就是家」，而不是把地名与家当成两个并列信息。
    * 家/公司优先（确认或高置信），其余用 DBSCAN 到访次数补足。
    */
   const syncPlacesToProfile = (actorId: string): void => {
     try {
       const timezone = actorContext.resolveClock(actorId).timezone;
-      const names: string[] = [];
-      for (const kind of ["home", "work"] as const) {
+      // 家/公司的地点名来自该用户自己的语义记录（动态占位，非硬编码）。
+      const residence: string[] = [];
+      for (const [kind, label] of [
+        ["home", "家"],
+        ["work", "公司"],
+      ] as const) {
         const record = placeSemanticsService
           .load(actorId)
           .find((place) => place.kind === kind && (place.confirmed || place.confidence >= 0.6));
         const name = record?.label?.trim() || record?.poiName?.trim();
-        if (name) names.push(name);
+        if (name) residence.push(`${label}=${name}`);
       }
+      const names: string[] = [...residence];
       for (const place of locationHistoryService?.mineFrequentPlaces(actorId, {
         maxPlaces: 5,
         minPoints: 3,
         timezone,
       }) ?? []) {
         const name = place.label?.trim();
-        if (name) names.push(name);
+        // 高频地点若已是家/公司（值在 residence 里），不重复列。
+        if (name && !residence.some((r) => r === `家=${name}` || r === `公司=${name}`)) {
+          names.push(name);
+        }
       }
       void userPersonalizationService.syncFrequentPlaces(actorId, names);
     } catch (err) {
@@ -6150,6 +6226,9 @@ export async function createAppServices(
         idleMinutes: ctx.idleMinutes,
         // 接话的锚点（2026-11-25）：此前只在 fixture 里有值，真实聚合从没填过
         openLoops: ctx.openLoops,
+        // 已触达提醒（统一回执层，2026-11-30）：送达事实进材料，pulse 不再把
+        // 弹窗响过的提醒当未完成事项重提
+        deliveredReminders: reminderDeliveryLedger.recentDeliveredLines(actorId),
         rapport,
         place: ctx.place,
         activity: ctx.activity,
@@ -7153,6 +7232,14 @@ export async function createAppServices(
   // 原先读的 KV memory_open_loops / memory_commitments 已停写，这里换掉读路径。
   agentCore.setCommitmentsProvider((actorId) => buildCommitmentPrompt(actorId) ?? null);
 
+  // ─── 提醒触达回执（统一回执层，2026-11-30）───
+  // 弹窗/推送已送达的提醒从台账渲染成回执块进对话 prompt：待办块说"还有什么没办"，
+  // 回执块说"哪些已经送达过"，主动推送/对话都不再把已触达提醒当未完成事项重提。
+  agentCore.setDeliveryReceiptProvider(
+    (actorId) =>
+      renderDeliveryReceiptBlock(reminderDeliveryLedger.recentDeliveredLines(actorId)) ?? null,
+  );
+
   // ─── 会话级任务计划（2026-10-19 三层尺度架构 · P0-B）───
   // TaskPlan 是三层尺度里的中间层：单次多步任务、会话内可续跑、完成即归档。
   // 存储独立（data/session-plans/），绝不进 goals.json——短任务会冲爆长期台账，
@@ -7747,6 +7834,7 @@ export async function createAppServices(
     pipeline: proactivePipeline,
     ledger: billParcelLedger,
     schedule: scheduleTaskService,
+    reminderDeliveryLedger,
     onBusinessChange: (actorId) => pushTodayBoard(actorId),
     // §4.3「回复」闭环（2026-11-29）：通知栏输入框里的一句话落成主会话一个 user
     // turn 并跑一轮 agent，应答再用**同一条通知**原地更新。
@@ -7921,9 +8009,24 @@ export async function createAppServices(
         message,
         preReminder,
       },
-    ).catch((err) =>
-      console.warn(`[ReminderPush] 推送失败（已丢弃）taskId=${taskId}: ${err}`),
-    );
+    )
+      .then((ok) => {
+        if (ok) {
+          // 触达回执（统一回执层）：手机系统推送受理成功也算送达——这是
+          // 手机不在场时唯一的到点触达通道，同样要进台账
+          reminderDeliveryLedger.recordDelivered({
+            actorId: sessionId,
+            taskId,
+            title: title || "提醒",
+            runAt,
+            preReminder,
+            channel: "mobile_push",
+          });
+        }
+      })
+      .catch((err) =>
+        console.warn(`[ReminderPush] 推送失败（已丢弃）taskId=${taskId}: ${err}`),
+      );
   };
   console.log(
     "[Bootstrap] 统一主动性管道已装配（提案→仲裁→投递→反馈 + known actor 持久化；临会提醒由 meeting_soon 评估器统一承担）",

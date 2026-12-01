@@ -59,6 +59,7 @@ import { registerBrowserHealthRoutes } from "./browser-health.js";
 import { registerChatSuggestionRoutes } from "./chat-suggestions.js";
 import { registerMemoryCrudRoutes } from "./memory-crud.js";
 import { registerProfileManageRoutes } from "./profile-manage.js";
+import { registerAgentArchiveRoutes } from "./agent-archive.js";
 import { registerProfileOverviewRoutes } from "./profile-overview.js";
 import { registerHealthRhythmRoutes } from "./health-rhythm.js";
 import { registerUserAvatarRoutes } from "./user-avatar.js";
@@ -347,6 +348,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerChatSuggestionRoutes(app);
   registerMemoryCrudRoutes(app);
   registerProfileManageRoutes(app);
+  // Agent 专属页「人设」档案（处事层可读可改，单一人格出口不变）
+  registerAgentArchiveRoutes(app);
   // 档案页聚合读（需求 §6.4）：五个画像分区 + 触点计划 + 在办的事 + 反馈分寸，
   // 一次取齐。纯读，所有数据源都来自已装配的 store，缺哪个该分区出空态。
   registerProfileOverviewRoutes(app, {
@@ -468,10 +471,10 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     });
   }
   // 「动态」tab 聚合路由（手机端统一入口页；各数据源可选，缺哪个区块为空）
+  // 提醒不在这一页（2026-11-30 定调，展示面在日程页）：这里只注入账单台账 /
+  // 邮件流 / 订阅盘点三个真数据源。
   registerDynamicsRoutes(app, {
     billParcelLedger: deps.billParcelLedger ?? null,
-    attentionStore: deps.attentionStore ?? null,
-    activityStore: deps.agentActivityStore,
     sourceStore: deps.sourceStore ?? null,
     subscriptionAudit: deps.subscriptionAuditService ?? null,
   });

@@ -121,8 +121,11 @@ class DigitalHumanAvatarApi {
 class DigitalHumanAvatarSync {
   DigitalHumanAvatarSync._();
 
-  static const Duration _retryCooldown = Duration(seconds: 30);
-  static const Duration _serviceWait = Duration(seconds: 30);
+  // 服务冷启动要先加载模型权重（~20s 骨架）+ 上传后注册头像（~10s），
+  // 旧值 30s 比真实关键路径还短：超时后又被 30s 冷却挡住，用户看到的是
+  // 「数字人一直不动、好像没启动」。窗口放到 120s，冷却降到 10s。
+  static const Duration _retryCooldown = Duration(seconds: 10);
+  static const Duration _serviceWait = Duration(seconds: 120);
 
   static Future<void>? _inFlight;
   static DateTime? _lastAttempt;
@@ -156,7 +159,7 @@ class DigitalHumanAvatarSync {
 
     final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
     try {
-      // 服务可能还在随后端启动：先等它至少能回 health（最多 30s）。
+      // 服务可能还在随后端启动：先等它至少能回 health（骨架模式下最多 120s）。
       DigitalHumanEngineState state = DigitalHumanEngineState.unreachable;
       final DateTime deadline = DateTime.now().add(_serviceWait);
       while (DateTime.now().isBefore(deadline)) {
@@ -164,7 +167,11 @@ class DigitalHumanAvatarSync {
         if (state != DigitalHumanEngineState.unreachable) break;
         await Future<void>.delayed(const Duration(seconds: 1));
       }
-      if (state != DigitalHumanEngineState.empty) return; // 已就绪或服务没起
+      // 到点仍不可达 = 服务真没起（或本机没有 GPU 环境）：本轮放弃，
+      // 短冷却后由下一次触发重试。绝不能再把 unreachable 当「已就绪」
+      // 直接 return——那会让空载服务永远等不到头像，画面一直静止。
+      if (state == DigitalHumanEngineState.unreachable) return;
+      if (state == DigitalHumanEngineState.ready) return;
 
       final String job = await api.upload(
         await file.readAsBytes(),

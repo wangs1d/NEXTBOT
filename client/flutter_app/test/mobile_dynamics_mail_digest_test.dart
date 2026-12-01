@@ -341,4 +341,89 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets("已取件的快递不算待取，也不再显示取件码", (WidgetTester tester) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    await _pumpDynamics(tester, <String, dynamic>{
+      "ok": true,
+      "bills": <String, dynamic>{"count": 0, "totalAmount": 0, "recent": <dynamic>[]},
+      "monthly": null,
+      "parcels": <String, dynamic>{
+        "awaitingPickup": 0,
+        "recent": <Map<String, dynamic>>[
+          <String, dynamic>{
+            "id": "parcel-done",
+            "title": "顺丰速运 · 已取走",
+            "carrier": "顺丰速运",
+            "pickupCode": "SF999",
+            "trackingNo": "SF999888",
+            "occurredAt": now - 3600 * 1000,
+            "resolvedAt": now - 60 * 1000,
+          },
+        ],
+      },
+      "mail": <String, dynamic>{"recent": <dynamic>[]},
+    });
+
+    final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
+    // 只有一条且已取件 → 卡头不带「件待取」。
+    expect(
+      find.descendant(of: slot0, matching: find.text("快递")),
+      findsOneWidget,
+    );
+    expect(find.text("快递 · 1 件待取"), findsNothing);
+    // 码没有意义了，换成状态说明。
+    expect(
+      find.descendant(of: slot0, matching: find.text("已取件")),
+      findsOneWidget,
+    );
+    expect(find.text("SF999"), findsNothing);
+  });
+
+  testWidgets("待取件排在已取件前面，计数只算未取走的那几件", (WidgetTester tester) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    await _pumpDynamics(tester, <String, dynamic>{
+      "ok": true,
+      "bills": <String, dynamic>{"count": 0, "totalAmount": 0, "recent": <dynamic>[]},
+      "monthly": null,
+      "parcels": <String, dynamic>{
+        "awaitingPickup": 2,
+        "recent": <Map<String, dynamic>>[
+          <String, dynamic>{
+            "id": "parcel-done",
+            "title": "京东物流 · 早先取走",
+            "carrier": "京东物流",
+            "pickupCode": "JD111",
+            "occurredAt": now - 7200 * 1000,
+            "resolvedAt": now - 3600 * 1000,
+          },
+          <String, dynamic>{
+            "id": "parcel-waiting-1",
+            "title": "顺丰速运 · 待取",
+            "carrier": "顺丰速运",
+            "pickupCode": "SF002",
+            "occurredAt": now - 60 * 1000,
+          },
+          <String, dynamic>{
+            "id": "parcel-waiting-2",
+            "title": "圆通速递 · 待取",
+            "carrier": "圆通速递",
+            "pickupCode": "YT003",
+            "occurredAt": now - 120 * 1000,
+          },
+        ],
+      },
+      "mail": <String, dynamic>{"recent": <dynamic>[]},
+    });
+
+    // 三条快递里有一条已取走：槽位卡副行只说「待取 2 件」，不能把已取的那件也算进去。
+    expect(find.textContaining("待取 2 件"), findsOneWidget);
+    expect(find.textContaining("待取 3 件"), findsNothing);
+    final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
+    // 第一页是待取件里最新的那条（已取件的沉到后面）。
+    expect(
+      find.descendant(of: slot0, matching: find.text("SF002")),
+      findsOneWidget,
+    );
+  });
 }

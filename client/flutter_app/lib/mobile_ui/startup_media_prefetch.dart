@@ -7,6 +7,7 @@ import "package:http/http.dart" as http;
 
 import "../core/config/api_config.dart";
 import "../core/services/nb_http.dart";
+import "../features/chat/media_archive.dart";
 import "../features/chat/media_disk_cache.dart";
 import "mobile_page_cache.dart";
 
@@ -68,6 +69,14 @@ class StartupMediaPrefetch {
         if (body["ok"] == true) {
           // 元数据顺手热进页面缓存：资料库页首次进入时内存命中，秒出卡片。
           MobilePageCache.instance.write(cacheKey, body);
+          // 媒体**永久归档**（第一事实源，2026-12-01）：服务端只有 7 天中转窗口，
+          // 启动这一趟必须把清单里的图落到本地，之后服务端删了也照样能看。
+          unawaited(
+            MediaArchive.instance.syncFromLibrary(
+              body,
+              httpBase: ApiConfig.httpBase,
+            ),
+          );
           warmContent(body);
           return;
         }

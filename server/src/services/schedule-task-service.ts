@@ -105,6 +105,12 @@ export type ScheduleTaskRecord = {
   sourceBookingOrderId?: string;
   /** 关联的外部引用 id（source=ics 时为「uid/occurrenceStartMs」事件键），用于反向同步。 */
   sourceRefId?: string;
+  /**
+   * 关联的设备本地闹钟 id（calendar.create 带 alarmIntent=true 时双写出来的那条）。
+   * 没有它 = 删日程只删一半：alarm 留在 alarms.json 里，手机 AlarmManager 到点照响。
+   * 删除/改期/暂停都靠它级联，存量任务为空靠 label+nextRunAt 反查兜底。
+   */
+  linkedAlarmId?: string;
   /** 本次待触发周期内已发出的提前提醒偏移（主触发后重置）。 */
   firedPreReminderOffsets?: number[];
   createdAt: string;
@@ -883,7 +889,7 @@ export class ScheduleTaskService {
     return undefined;
   }
 
-  async deleteTask(taskId: string): Promise<void> {
+  async deleteTask(taskId: string): Promise<ScheduleTaskRecord> {
     const task = this.byTaskId.get(taskId);
     if (!task) {
       throw new Error("task not found");
@@ -892,6 +898,21 @@ export class ScheduleTaskService {
     this.runsByTaskId.delete(taskId);
     await this.persist();
     await this.emitTaskChange("deleted", task);
+    // 返回被删记录：调用方要拿 linkedAlarmId / 文案 / 下一跳去级联取消设备闹钟
+    return task;
+  }
+
+  /**
+   * 回填/清除关联闹钟 id。创建闹钟在 createTask 之后，只能建完再补写；
+   * 改期重建、删除级联后同样走这里清掉旧 id。
+   */
+  async setLinkedAlarmId(taskId: string, alarmId: string | null): Promise<void> {
+    const task = this.byTaskId.get(taskId);
+    if (!task) return;
+    if (alarmId) task.linkedAlarmId = alarmId;
+    else delete task.linkedAlarmId;
+    task.updatedAt = this.now().toISOString();
+    await this.persist();
   }
 
   /**

@@ -62,7 +62,8 @@ void main() {
     await tester.pump();
 
     expect(find.byType(DesktopDigitalHumanHeader), findsOneWidget);
-    expect(find.text("Muse"), findsWidgets);
+    // 2026-11-28 头部只留人物本体，不再渲染名字（名字组件已删）。
+    expect(find.text("Muse"), findsNothing);
     expect(find.byKey(const ValueKey<String>("desktop-dh-mini")), findsOneWidget);
     expect(find.descendant(
       of: find.byType(DesktopDigitalHumanHeader),
@@ -115,13 +116,12 @@ void main() {
     expect(find.byType(DigitalHumanView), findsNothing);
   });
 
-  testWidgets("名字为空时头部仍渲染数字人形象但隐藏名字",
+  testWidgets("头部只渲染数字人形象，不再渲染名字（2026-11-28 删名字组件）",
       (WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
           body: DesktopDigitalHumanHeader(
-            agentName: "  ",
             onTap: () {},
           ),
         ),

@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { buildLayeredSystemPrompt, sliceMemoryEntriesToPromptContext } from "../src/agent/prompt-builder.js";
+import { buildLayeredSystemPrompt } from "../src/agent/prompt-builder.js";
 import { AgentMemorySyncService } from "../src/services/agent-memory-sync-service.js";
 import { dropExpiredCommitmentLines } from "../src/services/memory-record-utils.js";
 
@@ -33,30 +33,19 @@ test("appendMemorySummaryLine 已下线：任何 KV 槽位都不再落行", asyn
   }
 });
 
-test("sliceMemoryEntriesToPromptContext：档案槽位不再进 prompt，其余槽位照常", () => {
-  const memory = sliceMemoryEntriesToPromptContext({
-    memory_preferences: "[2026-07-14T00:00:00Z] [topic:chat] user prefers concise answers",
-    memory_facts: "[2026-07-14T00:00:00Z] [topic:project] user is working on a Flutter project",
-    memory_commitments: `[${new Date().toISOString()}] [topic:project] agent will continue repairing context retention`,
-    memory_open_loops: `[${new Date().toISOString()}] [topic:project] need to verify behavior after 100 messages`,
-    session_recap: "[2026-07-14T00:00:00Z] [topic:recap] recently focused on fixing chat memory",
+test("待办块：上下文照常渲染，KV 停写槽位不再喂 prompt", () => {
+  // 2026-11-30：sliceMemoryEntriesToPromptContext（KV 槽位 → prompt）已删除，
+  // 待办块唯一来源是 commitmentsProvider（commitments 表）。
+  const prompt = buildLayeredSystemPrompt("base", {
+    memoryOpenLoops: "提醒：明天交房租",
   });
-
-  const prompt = buildLayeredSystemPrompt("base", memory);
-  // 2026-11-13：memory_preferences / memory_facts 的读路径下线——它们是档案字段
-  // 的**旧副本位**，写入侧 2026-11-12 起已停写。档案字段现在只从权威库
-  // structured_facts 经【用户档案·结构化事实】块进上下文（按需注入 +
-  // 称呼恒带）。留着读路径等于保留一条「从旧备份复活第二份档案」的通道。
-  assert.doesNotMatch(prompt, /偏好：/, "档案副本槽位不应再进 prompt");
-  assert.doesNotMatch(prompt, /事实：/, "档案副本槽位不应再进 prompt");
-  assert.doesNotMatch(prompt, /user prefers concise answers/);
-  assert.doesNotMatch(prompt, /Flutter project/);
-  // 其余槽位不受影响
-  assert.match(prompt, /待兑现承诺/);
   assert.match(prompt, /未完成事项/);
-  // 账号级 session_recap 已下线：会话连续性由会话级 STM 承担，不再拼进 prompt
-  assert.doesNotMatch(prompt, /会话回顾/);
-  assert.doesNotMatch(prompt, /recently focused on fixing chat memory/);
+  assert.match(prompt, /明天交房租/);
+
+  // 空上下文不渲染待办块（KV 旧槽读路径下线后不再有"存量复活"来源）
+  const empty = buildLayeredSystemPrompt("base", {});
+  assert.doesNotMatch(empty, /待兑现承诺/);
+  assert.doesNotMatch(empty, /未完成事项/);
 });
 
 
@@ -75,20 +64,6 @@ test("dropExpiredCommitmentLines drops only stale-dated lines, keeps undated one
     "无时间戳的行不冤枉",
     "[not-a-date] [topic:chat] 解析失败也不冤枉",
   ]);
-});
-
-test("sliceMemoryEntriesToPromptContext filters zombie commitments before injection", () => {
-  const now = Date.now();
-  const iso = (agoMs: number) => new Date(now - agoMs).toISOString();
-  const memory = sliceMemoryEntriesToPromptContext({
-    memory_commitments: [
-      `[${iso(1 * 60 * 60 * 1000)}] [topic:chat] 承诺：我会在明早八点送早报`,
-      `[${iso(30 * 24 * 60 * 60 * 1000)}] [topic:chat] 承诺：我会在00:50睡觉`,
-    ].join("\n"),
-  });
-  const prompt = buildLayeredSystemPrompt("base", memory);
-  assert.match(prompt, /明早八点送早报/);
-  assert.doesNotMatch(prompt, /00:50睡觉/);
 });
 
 test("僵尸承诺在注入前被过滤（槽位已停写，保留读取侧兜底）", () => {

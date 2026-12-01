@@ -13,6 +13,7 @@ import "package:nextbot/mobile_ui/mobile_chat_controller.dart";
 import "package:nextbot/mobile_ui/mobile_home.dart";
 import "package:nextbot/mobile_ui/mobile_line_icons.dart";
 import "package:nextbot/mobile_ui/mobile_profile_page.dart";
+import "package:nextbot/mobile_ui/mobile_theme.dart";
 
 import "helpers/temp_path_provider.dart";
 
@@ -74,6 +75,31 @@ void main() {
     // 图库也已退出一级 tab（收进桌面端常用工具），底栏不该再出现。
     expect(find.byIcon(Icons.settings_outlined), findsNothing);
     expect(find.text("图库"), findsNothing);
+  });
+
+  testWidgets("亮色外观主壳有不透明底色，聊天页不会透出引擎黑底", (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: MobileTheme.light,
+        home: const MobileHomePage(),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // 主壳 mainShell 与转场兜底层都必须铺 p.background（亮色 #F7F7F8）：
+    // Scaffold 显式 transparent 时不绘制 scaffoldBackgroundColor，
+    // 少了这两层不透明底衬，亮色下整屏就会透出引擎黑底。
+    final Iterable<ColoredBox> backdrops =
+        tester.widgetList<ColoredBox>(
+          find.byWidgetPredicate(
+            (Widget w) =>
+                w is ColoredBox && w.color == MobilePalette.light.background,
+          ),
+        );
+    expect(backdrops.length, greaterThanOrEqualTo(2));
+    for (final ColoredBox backdrop in backdrops) {
+      expect(backdrop.color.alpha, 0xFF, reason: "底色必须完全不透明");
+    }
   });
 
   testWidgets("「我的」页展示功能菜单与连接状态", (WidgetTester tester) async {

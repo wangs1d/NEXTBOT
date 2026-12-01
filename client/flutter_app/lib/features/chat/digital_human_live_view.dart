@@ -9,16 +9,21 @@ import "package:flutter/material.dart";
 
 import "../../core/config/api_config.dart";
 import "../../core/services/digital_human_avatar_api.dart";
+import "../../core/services/digital_human_avatar_store.dart";
+import "../../core/services/digital_human_state_store.dart";
 
 /// 数字人实时画面：直连本地 avatar-talk-service 的 WebSocket 逐帧推流。
 ///
-/// 协议（与 `avatar-talk-service/static/index.html` 一致）：
-/// - 文本帧：JSON 控制消息（`ready` / `avatar_changed` / `error` …）；
-/// - 二进制帧：`<uint32 idx LE><uint16 ts LE>` 6 字节头 + JPEG；
-///   `ts == 0xFFFF` 为空闲微动帧（呼吸/眨眼），其余为说话同步帧。
+/// 协议（与 `avatar-talk-service/static/index.html` 一致，v2）：
+/// - 文本帧：JSON 控制消息（`ready` / `state_changed` / `flush` /
+///   `avatar_changed` / `error` …）；
+/// - 二进制帧：`<uint32 utterance_id LE><uint32 idx LE><uint32 ts LE>`
+///   12 字节头 + JPEG；`utterance_id == 0` 或 `ts == 0xFFFF` 为空闲微动帧
+///   （呼吸/眨眼），其余为说话同步帧。
 ///
 /// 渲染策略：只画「最新一帧」（解码完上一帧才收下一帧，落后的直接丢弃），
 /// 不做音频同步播放——头像是常驻微动画面，不是播放器。
+/// barge-in：`flush` 后旧会话号以下的说话帧直接丢弃，防止打断后闪回旧口型。
 /// 断线自动重连；10s 收不到任何帧视为连接假死，强制重连。
 class DigitalHumanLiveView extends StatefulWidget {
   const DigitalHumanLiveView({
@@ -162,8 +167,33 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
         if (mounted) setState(() => _frame = null);
         widget.liveActive?.value = false;
         _maybeFetchMask(msg["mask_rev"]);
+        // 头像可能是**别的入口**换的（调试页 8765 / 另一窗口 / 服务端热切换）：
+        // 把服务当前这张图收回本地，否则本地静态兜底还是旧脸，且服务重启后
+        // DigitalHumanAvatarSync 会用旧图把刚换的形象覆盖回去。
+        unawaited(_adoptServerAvatar());
       } else if (type == "ready") {
         _maybeFetchMask(msg["mask_rev"]);
+        // 状态快照对齐：重连后直接采用服务端当前状态
+        final Object? stateName = msg["state"];
+        final Object? stateSeq = msg["state_seq"];
+        if (stateName is String) {
+          DigitalHumanStateStore.instance.applySnapshot(
+            stateName, stateSeq is int ? stateSeq : 0);
+        }
+      } else if (type == "state_changed") {
+        // 服务端 FSM 转移：镜像到全局状态（画面仍由帧流驱动）
+        final Object? stateName = msg["state"];
+        final Object? stateSeq = msg["seq"];
+        if (stateName is String) {
+          DigitalHumanStateStore.instance.applyStateChanged(
+            stateName, stateSeq is int ? stateSeq : 0);
+        }
+      } else if (type == "flush") {
+        // barge-in：被打断会话号以下的说话帧作废（防打断后闪回旧口型）
+        final Object? utt = msg["utterance_id"];
+        if (utt is int) {
+          DigitalHumanStateStore.instance.applyFlush(utt);
+        }
       } else if (type == "error") {
         // 服务空载（后端重启后引擎/头像只在内存里，进程一换就没了）：
         // 交给统一的头像同步器把本地保存的头像补传回去。
@@ -181,6 +211,36 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
     final int? parsed = rev is int ? rev : int.tryParse("$rev");
     if (parsed == null || parsed == _maskRev) return;
     unawaited(_fetchMask(parsed));
+  }
+
+  /// 把服务当前的数字人头像收回本地（本地文件 = 项目里「记住的形象」）。
+  ///
+  /// 为什么需要：`avatar_changed` 只告诉你「服务换脸了」，不告诉你是谁换的。
+  /// 调试页（8765）或另一台窗口换头像时，本地文件还停在旧图：
+  /// ① 断流时静态兜底显示旧脸；② 服务重启后 [DigitalHumanAvatarSync] 会拿
+  /// 本地旧图覆盖刚换上的形象。收一次服务图就两边一致了。
+  Future<void> _adoptServerAvatar() async {
+    try {
+      final HttpClient client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 5);
+      final HttpClientRequest request = await client
+          .getUrl(Uri.parse("${ApiConfig.digitalHumanBase}/api/avatar"));
+      final HttpClientResponse response = await request.close();
+      if (_disposed || response.statusCode != 200) {
+        client.close();
+        return;
+      }
+      final BytesBuilder builder = BytesBuilder(copy: false);
+      await for (final List<int> chunk in response) {
+        builder.add(chunk);
+      }
+      client.close();
+      final Uint8List bytes = builder.takeBytes();
+      if (bytes.isEmpty) return;
+      await DigitalHumanAvatarStore.instance.setBytes(bytes);
+    } catch (_) {
+      /* 服务不可达 / 无头像：保持本地现状 */
+    }
   }
 
   /// 拉一次人物 alpha 蒙版（RGBA PNG，alpha=羽化人物区）。
@@ -223,12 +283,23 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
   }
 
   Future<void> _handleBinary(Uint8List bytes) async {
-    if (_disposed || bytes.length <= 6) return;
+    if (_disposed || bytes.length <= 12) return;
     _armStaleWatchdog();
+    // v2 帧头：<u32 utterance_id><u32 idx><u32 ts>。空闲帧（utt==0 或
+    // ts==0xFFFF）直接放行；说话帧按 flush 会话号丢旧，防 barge-in 闪回。
+    final ByteData header =
+        ByteData.sublistView(bytes, 0, 12);
+    final int utt = header.getUint32(0, Endian.little);
+    final int ts = header.getUint32(8, Endian.little);
+    final bool idleFrame = utt == 0 || ts == 0xFFFF;
+    if (!idleFrame &&
+        DigitalHumanStateStore.instance.shouldDropFrame(utt)) {
+      return;
+    }
     if (_decoding) return; // 上一帧还没解完：丢帧，只追最新。
     _decoding = true;
     try {
-      final Uint8List jpeg = Uint8List.sublistView(bytes, 6);
+      final Uint8List jpeg = Uint8List.sublistView(bytes, 12);
       final ui.Codec codec =
           await ui.instantiateImageCodec(jpeg, targetWidth: 720);
       final ui.FrameInfo info = await codec.getNextFrame();

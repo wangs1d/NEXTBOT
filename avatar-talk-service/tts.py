@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import time
 import uuid
 import wave
@@ -35,12 +36,34 @@ import numpy as np
 from pydub import AudioSegment
 import websockets
 
+
+def _resolve_ffmpeg() -> str:
+    """显式解析可用的 ffmpeg 二进制。
+
+    conda-forge 的 ffmpeg/ffprobe 在本机（Legion）装出来是「空跑 RC=0、
+    零输出」的坏存根；pydub 默认 which('ffmpeg') 会撞上它。imageio-ffmpeg
+    的 wheel 自带静态二进制，最可靠；没有时回退 PATH。
+    """
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return "ffmpeg"
+
+
+AudioSegment.converter = _resolve_ffmpeg()
+
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
 ENGINE_SR = 16000     # 引擎特征提取采样率
 BROWSER_SR = 24000    # 浏览器播放采样率（PCM 16bit 单声道）
 
-# server/.env 相对定位（avatar-talk-service/tts.py → E:\ws-project\NextBot\server\.env）
-_SERVER_ENV_PATH = Path(__file__).resolve().parent.parent / "server" / ".env"
+# 与 server 同源配置：.env（基础）+ .env.local（本机密钥，优先级更高，
+# 后者覆盖前者同一键）。之前只读 .env，导致写进 .env.local 的密钥永远读不到。
+_SERVER_ENV_PATHS = (
+    Path(__file__).resolve().parent.parent / "server" / ".env",
+    Path(__file__).resolve().parent.parent / "server" / ".env.local",
+)
 
 _BREEZE_ENV_KEYS = (
     "BREEZE_API_KEY", "BREEZE_TTS_VOICE", "BREEZE_TTS_MODEL",
@@ -48,23 +71,39 @@ _BREEZE_ENV_KEYS = (
     "BREEZE_TTS_LANGUAGE",
 )
 
+# 硅基流动 CosyVoice2：与 server/src/services/tts-service.ts 同源同音色，
+# 是产品里实际在用的中文 TTS。数字人侧此前只认 Breeze，没配 key 就直接掉到
+# edge-tts（2~3s 底价），这是"回复慢"的第一段。
+_SF_ENV_KEYS = (
+    "SILICONFLOW_API_KEY", "SILICONFLOW_TTS_MODEL", "SILICONFLOW_TTS_VOICE",
+    "SILICONFLOW_TTS_BASE_URL", "SILICONFLOW_TTS_SAMPLE_RATE",
+    "SILICONFLOW_TTS_ENABLED", "SILICONFLOW_TTS_GAIN",
+)
 
-def _read_server_env() -> dict[str, str]:
-    """解析 server/.env 的 BREEZE_* 键；注释行跳过，只读不写。"""
+
+def _read_server_env(keys: tuple[str, ...] = ()) -> dict[str, str]:
+    """解析 server/.env(.local) 中指定前缀键；注释行跳过，只读不写。
+
+    后读的文件覆盖先读的（.env.local 优先），修掉"key 写在本机覆盖文件里
+    但服务只读 .env"的老坑。
+    """
+    wanted = set(keys)
     env: dict[str, str] = {}
-    try:
-        if not _SERVER_ENV_PATH.exists():
-            return env
-        for line in _SERVER_ENV_PATH.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
+    for path in _SERVER_ENV_PATHS:
+        try:
+            if not path.exists():
                 continue
-            key, _, val = line.partition("=")
-            key = key.strip()
-            if key in _BREEZE_ENV_KEYS and not env.get(key):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key = key.strip()
+                if wanted and key not in wanted:
+                    continue
                 env[key] = val.strip().strip('"').strip("'")
-    except OSError:
-        pass
+        except OSError:
+            continue
     return env
 
 
@@ -75,7 +114,7 @@ def _breeze_config() -> dict | None:
     mp3_44100_128（音质门禁要求 ≥32kHz，不要降到 24kHz）。
     """
     env = {k: os.environ.get(k, "") for k in _BREEZE_ENV_KEYS}
-    for key, val in _read_server_env().items():
+    for key, val in _read_server_env(_BREEZE_ENV_KEYS).items():
         if not env.get(key):
             env[key] = val
 
@@ -120,6 +159,120 @@ async def _breeze_synth(text: str, cfg: dict) -> bytes:
     if len(resp.content) < 128:
         raise RuntimeError(f"Breeze TTS 音频过短 ({len(resp.content)} bytes)")
     return resp.content
+
+
+def _siliconflow_config() -> dict | None:
+    """硅基流动 CosyVoice2 配置；Breeze 已可用 / 无 key / 显式关闭时返回 None。
+
+    与 server/src/services/tts-service.ts 完全同源：OpenAI 兼容 /audio/speech，
+    音色必须写成 "<model>:<speaker>"，默认 diana（2026-11-09 逐音色实测最优：
+    电平健康、底噪最低、不沙哑）。
+    """
+    if _breeze_config() is not None:
+        return None   # Breeze 实时流式 TTFA 更低，保持优先
+    env = {k: os.environ.get(k, "") for k in _SF_ENV_KEYS}
+    for key, val in _read_server_env(_SF_ENV_KEYS).items():
+        if not env.get(key):
+            env[key] = val
+
+    enabled = (env.get("SILICONFLOW_TTS_ENABLED") or "1").strip().lower() \
+        not in ("0", "false", "no", "off")
+    api_key = (env.get("SILICONFLOW_API_KEY") or "").strip()
+    if not enabled or not api_key:
+        return None
+    model = (env.get("SILICONFLOW_TTS_MODEL") or "FunAudioLLM/CosyVoice2-0.5B").strip()
+    voice_raw = (env.get("SILICONFLOW_TTS_VOICE") or "diana").strip()
+    voice = voice_raw if ":" in voice_raw else f"{model}:{voice_raw}"
+    try:
+        sr = int((env.get("SILICONFLOW_TTS_SAMPLE_RATE") or "44100").strip())
+    except ValueError:
+        sr = 44100
+    gain_raw = (env.get("SILICONFLOW_TTS_GAIN") or "").strip()
+    gain = None
+    if gain_raw:
+        try:
+            gain = max(-10.0, min(10.0, float(gain_raw)))
+        except ValueError:
+            gain = None
+    return {
+        "api_key": api_key,
+        "base_url": ((env.get("SILICONFLOW_TTS_BASE_URL") or "https://api.siliconflow.cn/v1")
+                     .strip().rstrip("/")),
+        "model": model,
+        "voice": voice,
+        "sample_rate": sr,
+        "gain": gain,
+    }
+
+
+async def _siliconflow_synth(text: str, cfg: dict) -> tuple[bytes, int]:
+    """硅基流动合成一句，返回 (wav bytes, 采样率)。失败抛异常（回退 edge-tts）。"""
+    url = f"{cfg['base_url']}/audio/speech"
+    body: dict = {
+        "model": cfg["model"],
+        "input": text,
+        "voice": cfg["voice"],
+        "response_format": "wav",
+        "sample_rate": cfg["sample_rate"],
+    }
+    if cfg.get("gain") is not None:
+        body["gain"] = cfg["gain"]
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {cfg['api_key']}",
+                     "Content-Type": "application/json"},
+            json=body,
+        )
+    if resp.status_code != 200:
+        raise RuntimeError(f"SiliconFlow TTS HTTP {resp.status_code}: {resp.text[:300]}")
+    data = resp.content
+    if len(data) < 128:
+        raise RuntimeError(f"SiliconFlow TTS 音频过短 ({len(data)} bytes)")
+    ctype = resp.headers.get("content-type", "")
+    if "audio" not in ctype and "octet-stream" not in ctype and data[:4] != b"RIFF":
+        raise RuntimeError(f"SiliconFlow TTS 返回非音频 ({ctype}): {data[:120]}")
+    return data, cfg["sample_rate"]
+
+
+def _wav_bytes_to_samples(data: bytes) -> tuple[np.ndarray, int] | None:
+    """wav bytes → (int16 单声道样本, 采样率)；多声道按第一声道取。"""
+    if len(data) < 44 or data[:4] != b"RIFF":
+        return None
+    import io
+
+    try:
+        with wave.open(io.BytesIO(data), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            width = wf.getsampwidth()
+            raw = wf.readframes(wf.getnframes())
+    except Exception:  # noqa: BLE001
+        return None
+    if width != 2 or not raw:
+        return None
+    samples = np.frombuffer(raw, dtype="<i2")
+    if ch > 1:
+        samples = samples.reshape(-1, ch)[:, 0].copy()
+    return samples, int(sr)
+
+
+def _pack_pcm_samples(samples: np.ndarray, src_sr: int, out_dir: str, tag: str,
+                      text: str, provider: str) -> dict:
+    """int16 样本 → 引擎 16k wav + 浏览器 24k PCM（裁头静音，两路同源同一段）。"""
+    samples = _trim_leading_silence_pcm(samples, src_sr)
+    wav_path = os.path.join(out_dir, f"tts_{tag}.wav")
+    _write_wav16(wav_path, _resample_int16(samples, src_sr, ENGINE_SR))
+    if not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
+        raise RuntimeError("TTS 合成结果异常（wav 过小）")
+    return {
+        "wav": wav_path,
+        "pcm": _resample_int16(samples, src_sr, BROWSER_SR).tobytes(),
+        "sample_rate": BROWSER_SR,
+        "dur_ms": int(round(samples.size * 1000 / src_sr)),
+        "text": text,
+        "provider": provider,
+    }
 
 
 class BreezeRealtimeTTS:
@@ -380,62 +533,29 @@ def _prune_tts_wavs(out_dir: str):
         print(f"[tts] wav 清扫失败: {exc}", flush=True)
 
 
-async def synth_sentence(text: str, out_dir: str, voice: str = DEFAULT_VOICE,
-                         tag: str | None = None) -> dict:
-    """合成一句，返回 {"wav", "pcm", "sample_rate", "dur_ms", "text", "provider"}。
+def _decode_and_package(tmp_mp3: str, out_dir: str, tag: str, text: str,
+                        provider: str) -> dict:
+    """mp3 → ffmpeg 解码 → 裁头静音 → 引擎 wav + 浏览器 PCM（阻塞版）。
 
-    pcm 是 24k/16bit/单声道裸流，前端直接用 WebAudio 建 AudioBuffer 播放。
-    provider 是实际使用的引擎（"breeze" / "edge"）；Breeze 生效时音色固定用
-    BREEZE_TTS_VOICE，voice 参数只对 edge-tts 回退生效。
+    pydub 的 AudioSegment.from_file 依赖 ffprobe（mediainfo_json 是同步子
+    进程调用，在本机曾把整个事件循环挂死）；这里直接用 ffmpeg 解码为 wav、
+    由 stdlib wave 读取，彻底绕开 ffprobe。整段是 CPU/子进程阻塞工作，
+    只允许在 asyncio.to_thread 里跑，不能出现在事件循环线程。
     """
-    _prune_tts_wavs(out_dir)
-    os.makedirs(out_dir, exist_ok=True)
-    tag = tag or f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-    tmp_mp3 = os.path.join(out_dir, f"tmp_{tag}.mp3")
+    wav_tmp = tmp_mp3 + ".wav"
+    proc = subprocess.run(
+        [AudioSegment.converter, "-y", "-loglevel", "error", "-i", tmp_mp3,
+         "-vn", "-acodec", "pcm_s16le", wav_tmp],
+        capture_output=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode != 0 or not os.path.exists(wav_tmp) \
+            or os.path.getsize(wav_tmp) < 100:
+        raise RuntimeError(f"ffmpeg 解码失败: {proc.stderr[-300:]!r}")
 
-    provider = "edge"
-    audio_bytes: bytes | None = None
-    fmt = ""
-    cfg = _breeze_config()
-    if cfg is not None:
-        try:
-            audio_bytes = await _breeze_synth(text, cfg)
-            fmt = cfg["output_format"]
-            provider = "breeze"
-        except Exception as exc:  # noqa: BLE001
-            # 单句失败不打断整段回复，按句回退 edge-tts
-            print(f"[tts] Breeze 失败，本句回退 edge-tts: {exc}", flush=True)
-
-    if provider == "breeze" and fmt.startswith("pcm_"):
-        # PCM 直出快速路径：无 mp3 编解码开销，引擎拿重采样后的 16k，
-        # 浏览器拿 24k（16k 源上采样，带宽 8kHz；要音质用 mp3_44100_128 覆盖）
-        src_sr = int(fmt[4:])
-        samples = np.frombuffer(audio_bytes, dtype=np.int16)
-        samples = _trim_leading_silence_pcm(samples, src_sr)
-        wav_path = os.path.join(out_dir, f"tts_{tag}.wav")
-        _write_wav16(wav_path, _resample_int16(samples, src_sr, ENGINE_SR))
-        if not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
-            raise RuntimeError("TTS 合成结果异常（wav 过小）")
-        return {
-            "wav": wav_path,
-            "pcm": _resample_int16(samples, src_sr, BROWSER_SR).tobytes(),
-            "sample_rate": BROWSER_SR,
-            "dur_ms": int(round(samples.size * 1000 / src_sr)),
-            "text": text,
-            "provider": "breeze",
-        }
-
-    if provider == "breeze":
-        # mp3/wav 等容器格式：落盘走 pydub 解码（原逻辑，兼顾音质档）
-        with open(tmp_mp3, "wb") as f:
-            f.write(audio_bytes or b"")
-    else:
-        await edge_tts.Communicate(text, voice).save(tmp_mp3)
-
-    # 保留原始采样率（edge 一般 24k，Breeze 44.1k），先裁头静音，再分别给引擎和浏览器
-    audio = AudioSegment.from_file(tmp_mp3).set_channels(1)
+    audio = AudioSegment.from_wav(wav_tmp).set_channels(1)
     audio = _trim_leading_silence(audio)
     os.remove(tmp_mp3)
+    os.remove(wav_tmp)
 
     wav_path = os.path.join(out_dir, f"tts_{tag}.wav")
     with open(wav_path, "wb") as f:
@@ -455,3 +575,67 @@ async def synth_sentence(text: str, out_dir: str, voice: str = DEFAULT_VOICE,
         "text": text,
         "provider": provider,
     }
+
+
+async def synth_sentence(text: str, out_dir: str, voice: str = DEFAULT_VOICE,
+                         tag: str | None = None) -> dict:
+    """合成一句，返回 {"wav", "pcm", "sample_rate", "dur_ms", "text", "provider"}。
+
+    pcm 是 24k/16bit/单声道裸流，前端直接用 WebAudio 建 AudioBuffer 播放。
+    provider 是实际使用的引擎（"breeze" / "edge"）；Breeze 生效时音色固定用
+    BREEZE_TTS_VOICE，voice 参数只对 edge-tts 回退生效。
+    """
+    _prune_tts_wavs(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    tag = tag or f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    tmp_mp3 = os.path.join(out_dir, f"tmp_{tag}.mp3")
+
+    provider = "edge"
+    audio_bytes: bytes | None = None
+    fmt = ""
+    # 供应商优先级：Breeze（实时流式）> SiliconFlow CosyVoice2 > edge-tts。
+    # AVATAR_TTS_PROVIDER 可强制单一通道（breeze / siliconflow / edge），
+    # 用于对比与兜底；默认 auto 自动择优。
+    mode = (os.environ.get("AVATAR_TTS_PROVIDER") or "auto").strip().lower()
+    cfg = _breeze_config() if mode in ("auto", "breeze") else None
+    if cfg is not None:
+        try:
+            audio_bytes = await _breeze_synth(text, cfg)
+            fmt = cfg["output_format"]
+            provider = "breeze"
+        except Exception as exc:  # noqa: BLE001
+            # 单句失败不打断整段回复，按句降级
+            print(f"[tts] Breeze 失败，本句降级: {exc}", flush=True)
+
+    if provider == "breeze" and fmt.startswith("pcm_"):
+        # PCM 直出快速路径：无 mp3 编解码开销，引擎拿重采样后的 16k，
+        # 浏览器拿 24k（16k 源上采样，带宽 8kHz；要音质用 mp3_44100_128 覆盖）
+        src_sr = int(fmt[4:])
+        samples = np.frombuffer(audio_bytes or b"", dtype=np.int16)
+        return _pack_pcm_samples(samples, src_sr, out_dir, tag, text, "breeze")
+
+    if provider == "edge" and mode in ("auto", "siliconflow"):
+        sf = _siliconflow_config()
+        if sf is not None:
+            try:
+                data, _sr = await _siliconflow_synth(text, sf)
+                parsed = _wav_bytes_to_samples(data)
+                if parsed is None:
+                    raise RuntimeError("SiliconFlow 返回的音频不是可解析的 wav")
+                samples, real_sr = parsed
+                return _pack_pcm_samples(samples, real_sr, out_dir, tag, text,
+                                         "siliconflow")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[tts] SiliconFlow 失败，本句回退 edge-tts: {exc}", flush=True)
+
+    if provider == "breeze":
+        # mp3/wav 等容器格式：落盘走 pydub 解码（原逻辑，兼顾音质档）
+        with open(tmp_mp3, "wb") as f:
+            f.write(audio_bytes or b"")
+    else:
+        await edge_tts.Communicate(text, voice).save(tmp_mp3)
+
+    # 保留原始采样率（edge 一般 24k，Breeze 44.1k），先裁头静音，再分别给引擎和浏览器。
+    # 解码/裁剪/导出全是阻塞工作，放线程池执行，绝不占事件循环线程。
+    return await asyncio.to_thread(
+        _decode_and_package, tmp_mp3, out_dir, tag, text, provider)

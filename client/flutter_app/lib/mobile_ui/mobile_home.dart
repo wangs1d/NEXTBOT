@@ -19,6 +19,7 @@ import "../features/chat/travel_plan_mobile_page.dart";
 import "../features/chat/travel_plan_models.dart";
 import "../features/help/feedback_dialog.dart";
 import "mobile_browser_preview_overlay.dart";
+import "mobile_capabilities_page.dart";
 import "mobile_chat_controller.dart";
 import "mobile_chat_page.dart";
 import "mobile_dynamics_page.dart";
@@ -100,7 +101,8 @@ class WidgetNavGate {
 /// 设置迁到左侧抽屉左下角（点击进入原「我的」页）。
 ///
 /// - 日程为手机专属「行程表」[MobileSchedulePage]：一天一页 + 顶部日期条跳转，只读展示未来 30 天
-/// - 动态为 Agent 主动性聚合 [MobileDynamicsPage]（账单/快递/提醒/邮件要事，服务端 /api/dynamics 单源）
+/// - 动态为外部世界观察的聚合 [MobileDynamicsPage]（账单/快递/邮件要事，服务端 /api/dynamics 单源）；
+///   提醒与待办不在这一页——它们的展示面是日程 tab
 /// - 资料库为产出物归档 [MobileLibraryPage]（文件/笔记/行程规划，服务端聚合）
 /// - 「设置」不再占 tab；抽屉左下角齿轮 → [MobileProfilePage]（简报/邮箱/设备/审批/模型服务等）
 /// - 底栏为 4 tab 玻璃胶囊（54px 高、左右 8px、圆角 27，选中 34px 圆环）
@@ -373,31 +375,31 @@ class MobileHomePageState extends State<MobileHomePage>
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
     final double drawerWidth = _drawerWidthFor(context);
     final double screenWidth = MediaQuery.sizeOf(context).width;
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    // 主界面深色背景：整屏统一的中性灰（R=G=B），不再自上而下压黑。
-    // 2026-11-07 反馈：底部原本渐变到 #0E0E0E，导致输入框/底栏所在的
-    // 下半屏看起来是黑色、和灰色主题背景不一致；这里改成单一灰底。
-    final Widget mainShell = Container(
-      decoration: BoxDecoration(
-        color: dark ? const Color(0xFF171717) : p.background,
-      ),
+    // 2026-12-01 定稿：顶部不再有实色/渐变横条，菜单按钮与名字胶囊直接
+    // 悬浮在对话内容之上；但整屏底色必须保留——Scaffold 显式 transparent
+    // 时不会绘制 ThemeData.scaffoldBackgroundColor，没有这层不透明底衬，
+    // 亮色下会透出引擎黑底（用户看到的「背景全黑」）。ColoredBox 只铺底，
+    // 不推内容、不加 SafeArea，对话仍从物理顶端绘制。
+    final Widget mainShell = ColoredBox(
+      color: dark ? const Color(0xFF171717) : p.background,
       child: Stack(
         children: <Widget>[
           Scaffold(
             backgroundColor: Colors.transparent,
             // 玻璃底栏压在页面内容之上（backdrop 才能糊到消息/列表）
             extendBody: true,
-            // edge-to-edge 后（app/mobile_bootstrap.dart 开启）：底部 inset
-            // 由玻璃底栏内的 SafeArea 吸收；顶部状态栏 inset 在这里吃掉——
-            // 四个 tab 页都按「窗口从状态栏下方开始」设计，行为与未开
-            // edge-to-edge 时一致，状态栏区域透出主壳底色（不再由系统画白）。
-            body: SafeArea(
-              top: true,
-              bottom: false,
-              child: IndexedStack(index: _tabIndex, children: _buildTabs()),
-            ),
+            // 对话页从物理屏幕顶端铺满（2026-12-01 用户定稿）：去掉包住
+            // IndexedStack 的顶部 SafeArea——聊天页自身 Scaffold 的
+            // extendBodyBehindAppBar 让消息列表从 y=0 起绘制，外层再垫
+            // SafeArea(top) 会把它整体下推一个状态栏高度，顶部就露出引擎
+            // 黑底（用户看到的「黑框框住菜单和名字」）。去掉后内容真正顶到
+            // 屏幕顶端、占据整个手机；其余三个 tab 的顶部安全区下移到各自
+            // 缓存里单独包（见 _buildTabs / _prewarmRemainingTabs），不误伤。
+            // 底部 inset 仍由玻璃底栏内的 SafeArea 吸收。
+            body: IndexedStack(index: _tabIndex, children: _buildTabs()),
             bottomNavigationBar: _buildBottomBar(context),
           ),
           // 「Agent 正在控制浏览器」悬浮窗（2026-11-12）：压在所有 tab 之上、
@@ -423,10 +425,10 @@ class MobileHomePageState extends State<MobileHomePage>
       onHorizontalDragCancel: _handleDrawerDragCancel,
       child: Stack(
         children: <Widget>[
-          // 底色层：进入旁聊时主界面整体从左侧滑入，滑入过程中露出的
-          // 区域必须是与主界面一致的底色（不能透出 MaterialApp 默认底色）。
+          // 转场兜底底色：抽屉/旁聊滑入时主界面整体平移，露出的空档必须
+          // 与主壳同色（否则亮色下透出引擎黑底、深下透白）。
           Positioned.fill(
-            child: Container(
+            child: ColoredBox(
               color: dark ? const Color(0xFF171717) : p.background,
             ),
           ),
@@ -501,6 +503,7 @@ class MobileHomePageState extends State<MobileHomePage>
                       unawaited(_openSideChat(chat)),
                   onOpenSettings: _openSettings,
                   onOpenAppearance: _showAppearanceSheet,
+                  onOpenCapabilities: _openCapabilities,
                   onOpenRecharge: () =>
                       _openSidebarPage(const MobileRechargePage(), "额度充值"),
                   onOpenFeedback: _openFeedbackFromSidebar,
@@ -646,6 +649,18 @@ class MobileHomePageState extends State<MobileHomePage>
     );
   }
 
+  /// 账号卡「能力连接」：页面自带 Scaffold + 顶栏，直接全屏 push。
+  void _openCapabilities() {
+    _closeSidebar();
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => const MobileCapabilitiesPage(),
+        ),
+      ),
+    );
+  }
+
   /// 账号卡「外观」：底部三选一，抽屉保持打开以便直接看到切色效果。
   void _showAppearanceSheet() {
     final ThemeMode? mode = widget.themeMode;
@@ -750,12 +765,8 @@ class MobileHomePageState extends State<MobileHomePage>
       final bool needed = i == 0 || i == _tabIndex;
       if (_tabCache[i] == null && needed) {
         _tabCache[i] = i == 0
-            ? _buildTab(0)
-            : Padding(
-                // 玻璃底栏 overlay 高 69 + 7 缝隙，非对话页留出底部安全区。
-                padding: const EdgeInsets.only(bottom: 76),
-                child: _buildTab(i),
-              );
+            ? _buildTab(0) // 对话页：从物理顶端铺满，不包顶部 SafeArea
+            : _wrapNonChatTab(i);
       }
       tabs.add(_tabCache[i] ?? const SizedBox.shrink());
     }
@@ -805,16 +816,25 @@ class MobileHomePageState extends State<MobileHomePage>
       if (!mounted) return;
       if (_tabCache[i] == null) {
         setState(() {
-          _tabCache[i] = Padding(
-            // 玻璃底栏 overlay 高 69 + 7 缝隙，非对话页留出底部安全区。
-            padding: const EdgeInsets.only(bottom: 76),
-            child: _buildTab(i),
-          );
+          _tabCache[i] = _wrapNonChatTab(i);
         });
       }
       await Future<void>.delayed(const Duration(milliseconds: 900));
     }
   }
+
+  /// 非对话 tab 的统一外壳（2026-12-01）：主壳顶部 SafeArea 已移除（对话页
+  /// 要从物理顶端铺满），这三个 tab 仍按原样从状态栏下方开始 + 底部给玻璃
+  /// 底栏留白。惰性构建与预构建共用本方法，避免两处逻辑漂移。
+  Widget _wrapNonChatTab(int i) => SafeArea(
+        top: true,
+        bottom: false,
+        child: Padding(
+          // 玻璃底栏 overlay 高 69 + 7 缝隙，非对话页留出底部安全区。
+          padding: const EdgeInsets.only(bottom: 76),
+          child: _buildTab(i),
+        ),
+      );
 
   /// 玻璃 tab 栏（2026-11-07 参考图定稿）：60px 高、左右 10px、底部 9px、
   /// 圆角 30；4 个等宽热区，选中仅图标变亮（无圆底）。

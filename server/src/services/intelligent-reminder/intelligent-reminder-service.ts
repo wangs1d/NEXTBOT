@@ -100,48 +100,6 @@ export class IntelligentReminderService {
     }
   }
 
-  async acknowledgeReminder(
-    reminderId: string,
-    userId: string,
-  ): Promise<ReminderInstance | null> {
-    const instance = this.activeReminders.get(reminderId);
-    if (!instance || !["active", "escalated", "delivered"].includes(instance.status)) {
-      return null;
-    }
-
-    const responseTimeMs =
-      instance.startedAt?.getTime()
-        ? Date.now() - instance.startedAt.getTime()
-        : 0;
-
-    instance.status = "acknowledged";
-    instance.acknowledgedAt = new Date();
-    this.persist();
-
-    if (this.deps.updateUserResponseHistory) {
-      await this.deps.updateUserResponseHistory(
-        userId,
-        instance.currentLevel,
-        responseTimeMs,
-        true,
-      );
-    }
-
-    return instance;
-  }
-
-  async markDelivered(reminderId: string): Promise<ReminderInstance | null> {
-    const instance = this.activeReminders.get(reminderId);
-    if (!instance) {
-      return null;
-    }
-
-    instance.status = "delivered";
-    instance.deliveredAt = new Date();
-    this.persist();
-    return instance;
-  }
-
   cancelReminder(reminderId: string): boolean {
     const instance = this.activeReminders.get(reminderId);
     if (!instance || !["pending", "active", "escalated"].includes(instance.status)) {

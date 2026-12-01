@@ -64,6 +64,14 @@ export type NotificationExecutorDeps = {
     snoozeTask(taskId: string, minutes: number): Promise<{ nextRunAt: string | null }>;
   } | null;
   /**
+   * 提醒触达台账（统一回执层，2026-11-30）：schedule.complete 执行成功时按
+   * taskId 结账已送达记录——「已确认」从此是台账一等状态，回执块/已办结计数
+   * 同源可见。未注入 = 只完成任务，回执保持 delivered（不阻塞按钮回执）。
+   */
+  reminderDeliveryLedger?: {
+    recordAcknowledgedByTask(taskId: string, via: string): number;
+  } | null;
+  /**
    * 业务状态变化通知（2026-11-23 需求 §5.2）：领域按钮改完台账后回调，
    * 装配层据此刷新常驻通知与桌面小组件——「在通知上点已取件，3 秒内卡片同步」。
    * 日程类动作不用它：任务变更本身已走 setTaskChangeHandler 推送，再推一次就是重帧。
@@ -152,7 +160,7 @@ export function registerNotificationActionExecutors(
   actionIntents: ActionIntentService,
   deps: NotificationExecutorDeps,
 ): void {
-  const { pipeline, ledger, schedule, onBusinessChange } = deps;
+  const { pipeline, ledger, schedule, onBusinessChange, reminderDeliveryLedger } = deps;
 
   /** 领域动作成功后的统一正反馈：这条主动消息有用（频控回升 + hook 回灌） */
   const noteAccepted = (deliveryId: string | undefined, ref?: string): void => {
@@ -255,6 +263,8 @@ export function registerNotificationActionExecutors(
     // 归属核对：意图签发时的 actor 必须是任务的 session（防 token 外流后改别人的日程）
     if (task.sessionId !== intent.actorId) return { ok: false, message: "这条日程不属于当前账号" };
     await schedule.completeTask(ref);
+    // 触达台账结账：用户点了「完成」，已送达记录升级为已确认（幂等，无送达记录时静默）
+    reminderDeliveryLedger?.recordAcknowledgedByTask(ref, "button");
     noteAccepted(intent.deliveryId, ref);
     return { ok: true, message: "已完成 ✓", detail: { ref } };
   });

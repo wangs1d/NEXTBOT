@@ -6,8 +6,6 @@ import {
   parseAgentAccessMode,
 } from "./agent-access-mode.js";
 import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
-import { sanitizeMemoryLinesForPrompt } from "./memory-line-hygiene.js";
-import { dropExpiredCommitmentLines } from "../services/memory-record-utils.js";
 import type { AgentPromptMemoryContext } from "../external-model/types.js";
 import {
   extractMemoryTopicFromLine,
@@ -268,13 +266,14 @@ export function appendAgentToolCallingSystemSuffix(systemContent: string): strin
 
 /**
  * 未设置 `AGENT_PROMPT_MEMORY_KEYS` 时默认注入的 UAP 键（可用 env 覆盖或 `off` 关闭）。
- * 这张表就是「哪些 KV 键进本轮 prompt」的唯一口径：列出的键与
- * sliceMemoryEntriesToPromptContext 消费的键一致。persona 不在此列——
+ * 这张表就是「哪些 KV 键进本轮 prompt」的唯一口径。persona 不在此列——
  * 人格唯一来源是 soul-store，不走 KV。
+ *
+ * 2026-11-30：memory_commitments / memory_open_loops 读路径整体下线（键从本表移除）。
+ * 两槽 2026-11-12 起停写，读它们等于读冻结旧账——已弹窗送达的提醒曾借这条路
+ * 复活成「未完成事项」。待办的唯一读路径是 commitments 表（commitmentsProvider）。
  */
 export const DEFAULT_AGENT_PROMPT_MEMORY_KEYS = [
-  "memory_commitments",
-  "memory_open_loops",
   // 2026-11-12：user_profile 已从 KV 移除——画像唯一权威是 USER_PROFILE.md，
   // 由 UserPersonalizationService 读取后进入【用户长期画像】块。
   // 保留 KV 副本会与文件版互为陈旧源（实测两处逐字节相同、各自可写）。
@@ -316,52 +315,6 @@ function extractTimestamp(line: string): Date | null {
   if (!match?.[1]) return null;
   const ts = Date.parse(match[1]);
   return isNaN(ts) ? null : new Date(ts);
-}
-
-function sortAndTruncateMemoryLines(
-  raw: string,
-  maxChars: number,
-  maxLines: number,
-  userQuery?: string,
-  opts?: { minRelevance?: number; fallbackOnEmpty?: boolean },
-): string {
-  const minRelevance = opts?.minRelevance ?? 0;
-  const fallbackOnEmpty = opts?.fallbackOnEmpty ?? false;
-  const lines = raw.split("\n").filter((l) => l.trim().length > 0);
-  if (lines.length === 0) return "";
-
-  let scored = lines.map((line) => ({
-    line,
-    timestamp: extractTimestamp(line),
-    relevanceScore: userQuery ? calculateRelevanceScore(line, userQuery) : 0.5,
-  }));
-
-  // 先按相关度过滤（仅 userQuery 存在时启用门槛），过滤后按相关度+时间排序
-  const filtered = minRelevance > 0 && userQuery
-    ? scored.filter((s) => s.relevanceScore >= minRelevance)
-    : scored;
-  const workingSet = filtered.length > 0 ? filtered : (fallbackOnEmpty ? scored : []);
-
-  if (workingSet.length === 0) return "";
-
-  const sorted = [...workingSet].sort((a, b) => {
-    if (Math.abs(b.relevanceScore - a.relevanceScore) > 0.2) {
-      return b.relevanceScore - a.relevanceScore;
-    }
-    const timeA = a.timestamp;
-    const timeB = b.timestamp;
-    if (!timeA && !timeB) return 0;
-    if (!timeA) return 1;
-    if (!timeB) return -1;
-    return timeB.getTime() - timeA.getTime();
-  });
-
-  const truncated = sorted.slice(0, maxLines).map((s) => s.line);
-  let result = truncated.join("\n");
-  if (result.length > maxChars) {
-    result = `…（较早记录已截断）\n${result.slice(-maxChars)}`;
-  }
-  return result;
 }
 
 /**
@@ -457,65 +410,6 @@ function calculateRelevanceScore(line: string, query: string): number {
   }
 
   return Math.min(score, 1);
-}
-
-/** 将 KV 条目格式化为可注入 system 的文本（支持 JSON 对象/数组）。 */
-export function formatKvValueForPrompt(value: unknown): string {
-  if (value == null) return "";
-  if (typeof value === "string") return value.trim();
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    return JSON.stringify(value, null, 0);
-  } catch {
-    return String(value);
-  }
-}
-
-/**
- * 将 UAP 快照中的条目转为分层片段：摘要 / 画像层（偏好·事实）/ 承诺 / 未完成事项 / 会话回顾。
- * 人格文本不从 KV 取——唯一来源是 soul-store.buildPersonaPrompt（见 memory.persona）。
- */
-export function sliceMemoryEntriesToPromptContext(
-  entries: Record<string, unknown>,
-  userQuery?: string,
-): AgentPromptMemoryContext {
-  const str = (v: unknown): string => formatKvValueForPrompt(v);
-
-  // memory_summary 已下线（2026-11-20）：不再从 KV 摘要槽注入。当前状态由
-  // ContextCompiler 从 structured_facts / 理解档案 / 画像编译，历史由事件层召回。
-  // memory_current_mission 不再产出 promptMemory.memoryCurrentMission 字段：
-  // prompt-assembler 从不渲染它（死路），KV mission 经 taskContext 一路注入生效。
-  //
-  // 2026-11-13：memory_facts / memory_preferences 的读路径一并下线。这两个槽
-  // 是档案字段的旧副本位——权威库 structured_facts 已在【用户档案·结构化事实】
-  // 块按需注入，写入侧 2026-11-12 起也已停写。继续读它们，等于保留一条
-  // 「从旧备份/旧路径复活第二份档案」的通道：同一个称呼可能从 KV 与事实库
-  // 两处进上下文，模型看到互相矛盾的值。
-  // 「待兑现承诺 / 未完成事项」默认仅在 topic 相关时才注入 prompt；
-  // 计算得分低于 0.45 的行直接丢弃（与用户当前话题弱相关就别让 LLM 主动提）。
-  // 注入前先滤掉超 TTL 的僵尸承诺（服务端清理只在写路径触发，这里保每轮兜底）。
-  const kvLines = (v: unknown): string[] =>
-    sanitizeMemoryLinesForPrompt(typeof v === "string" ? v : "").text.split("\n").filter(Boolean);
-  const memoryCommitments = sortAndTruncateMemoryLines(
-    dropExpiredCommitmentLines(kvLines(entries["memory_commitments"])).join("\n"),
-    400,
-    2,
-    userQuery,
-    { minRelevance: 0.45, fallbackOnEmpty: false },
-  );
-  const memoryOpenLoops = sortAndTruncateMemoryLines(
-    dropExpiredCommitmentLines(kvLines(entries["memory_open_loops"])).join("\n"),
-    400,
-    2,
-    userQuery,
-    { minRelevance: 0.45, fallbackOnEmpty: false },
-  );
-  // session_recap 是账号级追加槽（2026-10-24 的承诺今天仍能被读到），
-  // 已整体下线：会话回顾由 STM 的会话级原文/情景记忆承担，跨会话不再拼接。
-  const out: AgentPromptMemoryContext = {};
-  if (memoryCommitments) out.memoryCommitments = memoryCommitments;
-  if (memoryOpenLoops) out.memoryOpenLoops = memoryOpenLoops;
-  return out;
 }
 
 /**

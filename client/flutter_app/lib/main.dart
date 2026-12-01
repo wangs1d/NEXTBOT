@@ -145,6 +145,7 @@ import "features/devices/devices_page.dart";
 import "features/settings/settings_page.dart";
 import "features/approvals/approvals_panel.dart";
 import "core/services/access_auth_api.dart";
+import "core/services/email_login_api.dart";
 import "core/services/cloud_model_binding_store.dart";
 import "core/services/ongoing_status_service.dart";
 import "core/services/nb_http.dart";
@@ -521,6 +522,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 分享进来时用户可能停在任何 tab、甚至 App 刚被系统拉起，找不到也
   /// 不该去找那张卡片的 State。主壳退出时会替它 dispose，故登出即置空。
   MobileChatController? _mobileChatController;
+
+  /// 启动简报抢跑挂起区：主壳 builder 还没建 MobileChatController 时，
+  /// 晨报落流先挂在这，controller 建立后补落（保证手机端不丢卡）。
+  Map<String, dynamic>? _pendingMobileBriefingLanding;
   /// 待端出的决策半屏页队列（PRD §4.4 行 2「App 被杀、厂商通道可用」）。
   ///
   /// 为什么要队列而不是直接弹：推送把 App 冷启动起来时，决策是**补投事件**带回来
@@ -1318,32 +1323,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
     }
 
-    // 简报落聊天流退役自愈（2026-10-02 用户定稿）：对话流不再出现简报消息
-    // （早上由桌面悬浮窗卡片直接展示），assistant-briefing-* 历史残留启动即清。
-    final Set<String> retiredBriefingIds = <String>{
-      for (final ChatMessage m in contentDedupedMessages)
-        if (m.messageId.startsWith("assistant-briefing-")) m.messageId,
-    };
-    final List<ChatMessage> displayMessages = retiredBriefingIds.isEmpty
-        ? contentDedupedMessages
-        : contentDedupedMessages
-            .where((m) => !retiredBriefingIds.contains(m.messageId))
-            .toList();
-    for (final String messageId in retiredBriefingIds) {
-      try {
-        await _store.deleteMessage(messageId);
-        debugPrint("[briefing] retired chat landing cleaned: $messageId");
-      } catch (e) {
-        debugPrint(
-            "[briefing] retired briefing cleanup failed for $messageId: $e");
-      }
-    }
+    // 简报落聊天流退役自愈已随 2026-11-29 定稿删除：晨报重新落对话流
+    // （弹窗只做提醒面，内容真相源在对话里），旧 `assistant-briefing-*`
+    // 残留不再清理，作为历史正常展示。
 
     final bool? visionConsent = await _store.getVisionCameraConsent();
 
     // 隐私方案（2026-11-22）：把本机图库里用户发过的图预读进内存，
     // 供桌面端重启后 resolveUserGalleryImages 命中（服务端 7 天 GC 后不再可拉）。
-    for (final ChatMessage m in displayMessages) {
+    for (final ChatMessage m in contentDedupedMessages) {
       if (m.localMediaPaths.isEmpty) continue;
       final List<Uint8List> imgs = <Uint8List>[];
       for (final String path in m.localMediaPaths) {
@@ -1363,7 +1351,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
 
     setState(() {
-      _messages.addAll(displayMessages);
+      _messages.addAll(contentDedupedMessages);
       // 关键：从缓存恢复后必须重建 assistant 消息索引，
       // 否则后续 chat.assistant_chunk / chat.assistant_done 事件按 messageId
       // 去重时找不到记录，会把同一条 agent 消息重复入列表，造成「同一条回复渲染两次」。
@@ -1377,7 +1365,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 冷启动媒体预热（2026-11-12）：桌面端此前完全没接预热，历史照片全靠
     // 滚到才现下——第一屏的图会一张张浮出来。与手机端共用同一份采集口径，
     // 后台通道预热，不抢占屏上正在渲染的图片下载通道。
-    warmChatHistoryMedia(displayMessages);
+    warmChatHistoryMedia(contentDedupedMessages);
 
     // 异步清理本地 store 里已剔除的重复消息（不阻塞首帧渲染）
     if (duplicateMessageIds.isNotEmpty) {
@@ -6177,6 +6165,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           unawaited(_drainPushedInbox());
           // 上一次取件（主壳还没建好时留下的队列）现在有机会端了
           _drainDecisionQueue();
+          // 启动简报抢跑挂起的晨报落流补落（controller 就绪后不丢卡）
+          final Map<String, dynamic>? pendingBriefing =
+              _pendingMobileBriefingLanding;
+          if (pendingBriefing != null) {
+            _pendingMobileBriefingLanding = null;
+            chat.landMorningBriefing(pendingBriefing);
+          }
         }
         return MaterialApp(
           debugShowCheckedModeBanner: false,
@@ -6691,6 +6686,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       });
     }
     _syncIslandGate();
+    // 调试直登（仅 debug 构建 + 手机端）：模拟器里每次都要输邮箱验证码太碍事，
+    // 这里在**完全没有登录态**时自动用固定调试账号进主壳。已有账号/凭据一律
+    // 不动，退出登录后本次进程也不再自动登（能正常测登录/注册流程）。
+    if (kDebugMode && _isMobile && _accountEmail == null) {
+      unawaited(_debugAutoLogin());
+    }
     if (_accountEmail != null) {
       unawaited(_loadUserAvatar());
       // 冷启动自动登录（会话恢复）也补权限询问（2026-11-20）：此前只有显式
@@ -6700,6 +6701,49 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         unawaited(_promptPermissionsAfterEnteringMainShell());
       }
     }
+  }
+
+  /// 调试直登账号：本机 dev 后端未配 SMTP（OTP 闸关闭），登录/注册都免验证码。
+  /// 仅 debug 构建使用；改这个值请先确认服务端已有对应账号（没有会自动补建）。
+  static const String _debugAutoLoginEmail = "debug@nextbot.local";
+
+  /// 本次进程是否已尝试过调试直登（退出登录后不再自动登回去）。
+  bool _debugAutoLoginTried = false;
+
+  /// 调试直登：手机端模拟器里免去每次输邮箱 + 验证码。
+  ///
+  /// 只在 `kDebugMode` 且**完全没有登录态**时由 [_loadAccountSession] 触发，
+  /// 走的是与登录页同样的两条接口（login → 账号不存在才 register），成功后
+  /// 复用 [_completeWebAuth]，落盘凭据 / 身份收敛 / 权限询问一条不落。
+  /// release 构建里 `kDebugMode` 是编译期常量 false，这段会被整段裁掉。
+  Future<void> _debugAutoLogin() async {
+    if (!kDebugMode || _debugAutoLoginTried) return;
+    _debugAutoLoginTried = true;
+    final EmailLoginApi api = EmailLoginApi();
+    EmailLoginResult r = await api.login(_debugAutoLoginEmail);
+    if (!r.ok && r.accountNotFound) {
+      // 服务端还没有这个调试账号：OTP 闸关闭时注册同样免验证码
+      r = await api.register(_debugAutoLoginEmail, name: "调试");
+    }
+    if (!r.ok) {
+      // 静默放弃：留在登录页让用户手动登，不弹错也不打断
+      debugPrint("[debugAutoLogin] 放弃：${r.error}");
+      return;
+    }
+    final String? token = r.accessToken?.trim();
+    if (token != null && token.isNotEmpty) {
+      await AccessCredentialStore.instance.save(
+        AccessDeviceBinding(
+          token: token,
+          userId: _debugAutoLoginEmail,
+          tokenId: r.accessTokenId,
+          expiresAt: r.accessTokenExpiresAt,
+        ),
+        deviceId: r.deviceId,
+      );
+    }
+    if (!mounted) return;
+    await _completeWebAuth(_debugAutoLoginEmail);
   }
 
   /// 拉取当前账号头像（非关键链路：失败静默，各展示位回退缺省球）。
@@ -6872,6 +6916,70 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     DynamicIslandController.instance.dismissAll();
   }
 
+  /// 晨报 messageId（幂等锚）：与服务端 WAL 留底 / 历史回填同一 id 空间
+  /// （morning-briefing-<本地日期>），同日重复事件 / 历史回填按同 id 去重。
+  String _morningBriefingMessageId(DateTime now) =>
+      "morning-briefing-${now.year}"
+      "-${now.month.toString().padLeft(2, "0")}"
+      "-${now.day.toString().padLeft(2, "0")}";
+
+  /// 晨报落对话流（2026-11-29 定稿）：所有弹窗渠道（桌面悬浮窗 / 手机系统
+  /// 通知 / Dialog 兜底 / 启动简报）共用这一个落点。手机端落进聊天控制器
+  /// （对话流唯一 owner），桌面落 _messages；同 messageId 幂等不重复落。
+  /// 服务端无结构 briefing 的旧帧降级为纯文本气泡——内容仍在对话里。
+  Future<void> _landMorningBriefingMessage(Map<String, dynamic> payload) async {
+    final String narrationText = payload["narrationText"]?.toString() ?? "";
+    if (narrationText.trim().isEmpty) return;
+    final Object? rawBriefing = payload["briefing"];
+    final Map<String, dynamic> briefing =
+        rawBriefing is Map ? rawBriefing.cast<String, dynamic>() : payload;
+    final bool structured = rawBriefing is Map;
+    final String messageId = (payload["messageId"]?.toString().isNotEmpty ?? false)
+        ? payload["messageId"].toString()
+        : _morningBriefingMessageId(DateTime.now());
+    final int tsMs = payload["ts"] is num
+        ? (payload["ts"] as num).toInt()
+        : DateTime.now().millisecondsSinceEpoch;
+
+    // 手机端：聊天控制器是主会话线程消息桶的唯一 owner，经桥落流。
+    // 启动简报可能早于主壳 builder 建 controller（1474 行 unawaited 抢跑），
+    // 此时先挂起，controller 建立处补落（_buildMobileMainGate）。
+    final MobileChatController? mobileChat =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+            ? _mobileChatController
+            : null;
+    if (defaultTargetPlatform == TargetPlatform.android && !kIsWeb) {
+      if (mobileChat != null) {
+        mobileChat.landMorningBriefing(payload);
+      } else {
+        _pendingMobileBriefingLanding = payload;
+      }
+      return;
+    }
+
+    if (_messages.any((ChatMessage m) => m.messageId == messageId)) return;
+    final ChatMessage message = ChatMessage(
+      messageId: messageId,
+      sessionId: ApiConfig.effectiveActorId,
+      role: "assistant",
+      text: narrationText,
+      timestamp: DateTime.fromMillisecondsSinceEpoch(tsMs),
+      contentType: structured ? "morning_briefing" : "text",
+      morningBriefing: structured ? briefing : null,
+    );
+    void apply() {
+      _messages.add(message);
+      _assistantMessageIndexById[message.messageId] = _messages.length - 1;
+    }
+
+    if (mounted) {
+      setState(apply);
+    } else {
+      apply();
+    }
+    _persistMessage(message, "morning_briefing");
+  }
+
   Future<void> _handleMorningBriefingEvent(
     Map<String, dynamic> payload, {
     bool markDesktopShown = false,
@@ -6889,8 +6997,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       _ => "卡片",
     };
 
-    // 简报不落聊天流（2026-10-02 用户定稿）：对话里不再出现简报消息，
-    // 早上由桌面悬浮窗卡片直接展示；历史残留见加载自愈清理。
+    // 简报落聊天流（2026-11-29 定稿，推翻 2026-10-02「简报不落聊天流」）：
+    // 弹窗（桌面悬浮窗 / 手机通知 / Dialog 兜底）只做提醒面，内容真相源在
+    // 对话流里，重启/换设备后仍以卡片形态还原（服务端 WAL + 本地 isar 双留底）。
+    await _landMorningBriefingMessage(payload);
     if (markDesktopShown) {
       _lastDesktopBriefingAt = DateTime.now();
     }
@@ -7107,7 +7217,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final Map<String, dynamic> data =
           jsonDecode(payload) as Map<String, dynamic>;
       await _markBriefingDelivered("mobile");
-      await _handleMorningBriefingEvent(data, forceDialog: true);
+      // 简报已落对话流（2026-11-29 定稿）：点通知打开 App 即见对话里的简报卡，
+      // 不再弹临时 Dialog（旧「弹窗承载全部内容」形态退役）。这里只按
+      // messageId 幂等补落一次卡兜底——极冷启动下 WS 帧没赶上时，通知
+      // payload 里带着的完整简报保证「点进去一定有内容」。
+      await _landMorningBriefingMessage(data);
     } catch (_) {
       // ignore invalid mobile briefing payload
     }
@@ -7386,7 +7500,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 主页页体不再渲染自带 AppBar（与 GalleryPage.embedded 同约定）
         return AgentHomePage(embedded: true);
       case RightPanelKind.digitalHuman:
-        // 数字人专属面板：detail 实时流 + 换头像；面板顶栏已有"数字人"标题
+        // 数字人专属面板：detail 实时流 + 换头像 + 底部输入框；面板顶栏已有"数字人"标题
         return DigitalHumanPanel(agentName: _agentName);
       case RightPanelKind.contentSummary:
         // 内容详情面板：标题由正文文档头承担（chrome 不重复），

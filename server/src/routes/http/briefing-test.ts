@@ -61,12 +61,20 @@ export function registerBriefingTestRoutes(
     const service = new MorningBriefingService(briefingDeps);
     const narration = await service.narrateBriefing(sessionId);
 
+    // 幂等锚与调度路径同口径（2026-11-29 落聊天流定稿）：客户端按
+    // morning-briefing-<本地日期> 去重，手动触发与到点触发互不重复落卡。
+    const now = new Date();
+    const dayKey =
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}` +
+      `-${String(now.getDate()).padStart(2, "0")}`;
     const sent = wsRegistry.trySend(
       sessionId,
       JSON.stringify({
         type: ServerEventType.MorningBriefing,
         payload: {
           sessionId,
+          messageId: `morning-briefing-${dayKey}`,
+          ts: now.getTime(),
           mode,
           narrationText: narration.narrationText,
           briefing: narration.briefing,
@@ -76,6 +84,23 @@ export function registerBriefingTestRoutes(
 
     if (sent) {
       markMorningBriefingDelivered(sessionId, "scheduled");
+      // 与调度路径同口径（2026-11-29 落聊天流定稿）：测试触发也留底 WAL，
+      // 否则手动预览的简报在重装/换设备后历史里没有卡。messageId 与 WS 帧
+      // 同一幂等锚，客户端实时落卡与历史回填按同 id 去重。
+      try {
+        const { getTurnWalService } = await import("../../services/turn-wal-service.js");
+        await getTurnWalService().append({
+          ts: new Date().toISOString(),
+          actorId: sessionId,
+          userText: "",
+          assistantText: narration.narrationText,
+          messageId: `morning-briefing-${dayKey}`,
+          context: "main",
+          morningBriefing: narration.briefing as unknown as Record<string, unknown>,
+        });
+      } catch (err) {
+        request.log.info(`[briefing-test] 对话留底失败（忽略）sessionId=${sessionId}: ${err}`);
+      }
     }
 
     return {

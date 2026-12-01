@@ -9,6 +9,7 @@ import "../core/config/api_config.dart";
 import "../core/services/local_file_opener.dart";
 import "../core/utils/link_utils.dart";
 import "../features/chat/image_preview_panel.dart";
+import "../features/chat/media_archive.dart";
 import "../features/chat/media_disk_cache.dart";
 import "../features/chat/travel_plan_mobile_page.dart";
 import "../features/chat/travel_plan_models.dart";
@@ -45,7 +46,7 @@ enum _LibFilter { file, image, note, travel }
 class MobileLibraryPageState extends State<MobileLibraryPage> {
   bool _loading = true;
   String? _error;
-  List<_LibGroup> _groups = const <_LibGroup>[];
+  List<_LibGroup> _groups = <_LibGroup>[];
   _LibFilter? _filter;
   final TextEditingController _search = TextEditingController();
   /// 行程详情拉取中：防止连点重复推路由。
@@ -75,28 +76,34 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
       "library_items_${ApiConfig.effectiveActorId}";
 
   /// [silent]=true 时已有数据保持展示，成功换数据、失败不闪错误页。
+  ///
+  /// 2026-12-01 起**先本地归档、后服务端**：
+  ///   1. 本地归档索引（磁盘，第一事实源）→ 命中即上屏，离线/服务端已清理都能看；
+  ///   2. 页面缓存（上次服务端清单 + 归档补位）→ 秒进，网络后台静默刷新；
+  ///   3. 网络 → 覆盖最新清单，并把新图同步归档。
   Future<void> _load({bool silent = false}) async {
-    // 无数据时的完整加载（首次进入 / 错误重试）：
-    // 初次进入先读磁盘缓存，命中立即上屏（秒进），网络后台静默刷新。
-    if (!silent && _groups.isEmpty) {
-      if (_error == null) {
-        final Map<String, dynamic>? cached =
-            await MobilePageCache.instance.read(_cacheKey);
+    if (!silent && _groups.isEmpty && _error == null) {
+      // 1) 纯本地归档：不依赖网络，服务端 7 天清理后这里仍有全部媒体。
+      final Map<String, dynamic> archived =
+          await MediaArchive.instance.mergedLibraryBody(<String, dynamic>{});
+      if (!mounted) return;
+      final bool hasArchive = _asList(archived["groups"]).isNotEmpty;
+      if (hasArchive) _applyBody(archived);
+
+      // 2) 页面缓存：上次服务端清单，再与归档合并后上屏。
+      final Map<String, dynamic>? cached =
+          await MobilePageCache.instance.read(_cacheKey);
+      if (!mounted) return;
+      if (cached != null) {
+        _applyBody(await MediaArchive.instance.mergedLibraryBody(cached));
         if (!mounted) return;
-        if (cached != null) {
-          final List<_LibGroup> cachedGroups = <_LibGroup>[
-            for (final Map<String, dynamic> g in _asList(cached["groups"]))
-              _LibGroup.fromJson(g),
-          ];
-          setState(() {
-            _groups = cachedGroups;
-            _loading = false;
-          });
-          // 命中磁盘缓存也照常排队预热：冷启动/离线回退后补预内容字节。
-          StartupMediaPrefetch.warmContent(cached);
-          unawaited(_fetch(silent: true));
-          return;
-        }
+        StartupMediaPrefetch.warmContent(cached);
+        unawaited(_fetch(silent: true));
+        return;
+      }
+      if (hasArchive) {
+        unawaited(_fetch(silent: true));
+        return;
       }
       setState(() {
         _loading = true;
@@ -121,28 +128,58 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
       if (body["ok"] != true) {
         throw Exception(body["error"]?.toString() ?? "未知错误");
       }
-      final List<_LibGroup> groups = <_LibGroup>[
-        for (final Map<String, dynamic> g in _asList(body["groups"]))
-          _LibGroup.fromJson(g),
-      ];
       MobilePageCache.instance.write(_cacheKey, body);
+      // 服务端清单 + 本地归档合并：服务端已删的图靠归档补回。
+      final Map<String, dynamic> merged =
+          await MediaArchive.instance.mergedLibraryBody(body);
+      if (!mounted) return;
+      _applyBody(merged);
       // 数据一到就把四类内容（缩略图/原图/文件字节/笔记正文/行程详情）
       // 统一预热进本机缓存，点开详情时零等待。
       StartupMediaPrefetch.warmContent(body);
-      if (!mounted) return;
-      setState(() {
-        _groups = groups;
-        _loading = false;
-        _error = null;
-      });
+      // 媒体永久归档（第一事实源）：完成后把服务端已删的图补回列表。
+      unawaited(_syncArchive(body));
     } catch (e) {
       if (!mounted) return;
       // 静默刷新失败：已有数据保持展示（不闪错误页）；无数据才落到错误态。
       if (silent && _groups.isNotEmpty) return;
+      // 网络不可用但本地归档有数据 → 直接展示归档，不闪错误页。
+      final Map<String, dynamic> archived =
+          await MediaArchive.instance.mergedLibraryBody(<String, dynamic>{});
+      if (!mounted) return;
+      if (_asList(archived["groups"]).isNotEmpty) {
+        _applyBody(archived);
+        return;
+      }
       setState(() {
         _error = e.toString();
         _loading = false;
       });
+    }
+  }
+
+  /// 合并后的响应体 → 分组上屏。
+  void _applyBody(Map<String, dynamic> body) {
+    _groups = <_LibGroup>[
+      for (final Map<String, dynamic> g in _asList(body["groups"]))
+        _LibGroup.fromJson(g),
+    ];
+    _loading = false;
+    _error = null;
+    if (mounted) setState(() {});
+  }
+
+  /// 拉完清单后把媒体字节永久归档，再把补位条目合并上屏。
+  Future<void> _syncArchive(Map<String, dynamic> body) async {
+    try {
+      await MediaArchive.instance.syncFromLibrary(
+        body,
+        httpBase: ApiConfig.httpBase,
+      );
+      if (!mounted) return;
+      _applyBody(await MediaArchive.instance.mergedLibraryBody(body));
+    } catch (e) {
+      debugPrint("[MobileLibrary] 归档同步失败(忽略): $e");
     }
   }
 
@@ -554,6 +591,7 @@ class _LibGroup {
 
   final String sessionId;
   final String title;
+
   final DateTime updatedAt;
   final List<_LibItem> items;
 

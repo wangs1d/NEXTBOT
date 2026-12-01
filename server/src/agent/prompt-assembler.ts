@@ -98,6 +98,7 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "userProfile",
   "memoryCommitments",
   "memoryOpenLoops",
+  "reminderDeliveryReceipt",
   "interruptedContext",
   "currentTime",
   "conversationTimeline",
@@ -294,6 +295,12 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
     { label: "未完成事项", content: m.memoryOpenLoops },
   ]);
   if (todoBlock) dynamicContext.push(todoBlock);
+  // 提醒触达回执（统一回执层，2026-11-30）：紧贴待办块——待办说"还有什么没办"，
+  // 回执说"哪些已经送达过"，两块对照模型才不会把已触达提醒重提一遍
+  const deliveryReceiptBlock = buildFamilyBlock("【提醒触达回执】", undefined, [
+    { label: "已触达", content: m.reminderDeliveryReceipt },
+  ]);
+  if (deliveryReceiptBlock) dynamicContext.push(deliveryReceiptBlock);
   // 顺嘴机会（P1 主动性搭车）：块内自带织入形态指令（括号旁注、不搭不提）
   if (m.turnAside) dynamicContext.push(m.turnAside);
   if (m.onboardingHint) dynamicContext.push(m.onboardingHint);

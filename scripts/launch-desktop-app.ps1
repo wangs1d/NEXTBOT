@@ -3,7 +3,9 @@
 # Backend start reuses the existing autostart chain (scheduled task NextbotServer
 # -> scripts/autostart/autostart-server.mjs) so the resident instance is never duplicated.
 # Keep this file pure ASCII: PowerShell 5.1 decodes BOM-less .ps1 as ANSI/GBK.
-$Root     = "E:\ws-project\NextBot"
+# Repo root derived from this script's location (scripts\..) so the repo can live
+# anywhere (it used to be hardcoded to E:\ws-project\NextBot and broke on rename).
+$Root     = Split-Path -Parent $PSScriptRoot
 $AppExe   = Join-Path $Root "windows_dist\Release\NEXTBOT.exe"
 $TaskName = "NextbotServer"
 $Port     = 3000

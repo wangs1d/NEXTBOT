@@ -57,24 +57,6 @@ export class PopupReminderHandler {
     }
   }
 
-  async handleUserAction(
-    reminderId: string,
-    action: "confirm" | "dismiss",
-  ): Promise<boolean> {
-    const popup = this.activePopups.get(reminderId);
-    if (!popup) {
-      return false;
-    }
-
-    if (popup.closeTimer) {
-      clearTimeout(popup.closeTimer);
-    }
-
-    this.activePopups.delete(reminderId);
-    this.deps.logger?.info(`Popup ${action}: ${reminderId}`);
-    return true;
-  }
-
   getActivePopupCount(): number {
     return this.activePopups.size;
   }

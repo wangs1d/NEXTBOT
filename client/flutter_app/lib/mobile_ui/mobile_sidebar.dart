@@ -16,7 +16,7 @@ import "mobile_theme.dart";
 ///
 /// 设计稿 2026-11-26：
 /// - 288px 宽玻璃抽屉，打开时主界面整体右移、右侧留 32px 缝
-/// - 头部：账号卡（头像 + 名字 + 外观/充值/反馈/设置四个入口），
+/// - 头部：账号卡（头像 + 名字 + 外观/能力连接/充值/反馈/设置五个入口），
 ///   右上角关闭键已移除，关闭走点遮罩 / 左滑
 /// - 旁聊列表：标题 + 预览 + 相对时间；长按重命名 / 右侧按钮删除
 /// - 列表末尾虚线「新建旁聊」卡
@@ -29,6 +29,7 @@ class MobileSidebar extends StatefulWidget {
     required this.onOpenChat,
     required this.onOpenSettings,
     required this.onOpenAppearance,
+    required this.onOpenCapabilities,
     required this.onOpenRecharge,
     required this.onOpenFeedback,
     this.activeSessionId,
@@ -43,6 +44,9 @@ class MobileSidebar extends StatefulWidget {
 
   /// 账号卡「外观」：弹出亮色 / 暗色 / 跟随系统三选一。
   final VoidCallback onOpenAppearance;
+
+  /// 账号卡「能力连接」：打开能力连接页（短信/通话记录/闹钟/邮箱授权）。
+  final VoidCallback onOpenCapabilities;
 
   /// 账号卡「充值」：打开额度充值页。
   final VoidCallback onOpenRecharge;
@@ -344,6 +348,15 @@ class MobileSidebarState extends State<MobileSidebar> {
                   label: "外观",
                   color: fg,
                   onTap: widget.onOpenAppearance,
+                ),
+              ),
+              Expanded(
+                child: _QuickAction(
+                  // 与「我的」页能力连接行同一图标，保持视觉一致。
+                  icon: Icons.link_rounded,
+                  label: "能力连接",
+                  color: fg,
+                  onTap: widget.onOpenCapabilities,
                 ),
               ),
               Expanded(
@@ -864,12 +877,18 @@ class _QuickAction extends StatelessWidget {
         children: <Widget>[
           Icon(icon, size: 22, color: color),
           const SizedBox(height: 8),
-          Text(
-            label,
-            style: TextStyle(
-              fontFamily: "HarmonyOS Sans SC",
-              fontSize: 12,
-              color: color,
+          // 五入口等分后单格较窄，四字标签（如「能力连接」）用 scaleDown
+          // 防溢出：放得下时保持原字号，放不下等比缩小。
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(
+                fontFamily: "HarmonyOS Sans SC",
+                fontSize: 12,
+                color: color,
+              ),
             ),
           ),
         ],

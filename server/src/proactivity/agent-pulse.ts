@@ -81,6 +81,13 @@ export type PulseAggregate = {
    */
   openLoops?: string[];
   /**
+   * 已触达的提醒（统一回执层，2026-11-30）：近 24h 弹窗/推送送达的提醒行。
+   * 送达事实此前只存在于客户端屏幕——pulse 只能从 recentTurns 里看到
+   * 「我会提醒你」的承诺原文，自然把已送达提醒当未完成事项重提。回执进
+   * 材料后，「提醒他别忘了」这个开口角度对已触达提醒被纪律行封死。
+   */
+  deliveredReminders?: string[];
+  /**
    * 你记得的他（2026-11-19）：称呼、城市、职业、稳定偏好这类画像事实，
    * 3-5 行、每行 ≤40 字。
    *
@@ -485,6 +492,13 @@ export function buildPulsePrompt(
   if (a.goalLine) material.push(`【进行中的目标】${a.goalLine}`);
   if (a.findings?.length) material.push(`【还没跟用户说过的发现（邮件/日历/目标等渠道攒下的）】\n${a.findings.map((t) => `- ${t}`).join("\n")}`);
   if (a.openLoops?.length) material.push(`【没聊完 / 没结果的事】\n${a.openLoops.map((t) => `- ${t}`).join("\n")}`);
+  // 已触达提醒（统一回执层）：送达事实 + 硬纪律——回执行必须封死"提醒他别忘了"
+  // 这个角度，否则 recentTurns 里的旧承诺会让 pulse 把弹窗响过的提醒再说一遍
+  if (a.deliveredReminders?.length) {
+    material.push(
+      `【已触达的提醒（弹窗/通知已送达用户）】\n${a.deliveredReminders.map((t) => `- ${t}`).join("\n")}\n以上提醒均已触达：禁止再提起、禁止重新提醒、禁止问办完没有；只在有新进展或用户主动问起时才可提及。`,
+    );
+  }
   if (a.rapport?.length) material.push(`【你记得的他（闲聊时从这里找话头）】\n${a.rapport.map((t) => `- ${t}`).join("\n")}`);
   // 位置 + 活动：闲聊最自然的锚点——「我看到你在哪」比「今天降温了」具体得多
   if (a.place && a.place.kind !== "unknown") {

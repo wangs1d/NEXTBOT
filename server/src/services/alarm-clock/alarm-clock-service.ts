@@ -453,6 +453,41 @@ export class AlarmClockService {
     return alarm;
   }
 
+  /**
+   * 按任务反查闹钟：日程侧没有 linkedAlarmId 时的兜底（存量数据 / 历史上双写漏记）。
+   *
+   * 匹配口径：文案相关（完全相同，或一端包含另一端——建钟时 label 被截到 24 字）
+   * + 时刻吻合（±90s，与 recordTrigger 的幂等窗口同口径）。给了 fireAtMs 就必须
+   * 时刻吻合，避免同文案的另一个闹钟被误杀；只给文案（时刻非法/已清空）时按文案命中。
+   * 只看 active：canceled/done 的不会再响，无需处理。
+   */
+  findMatchingAlarms(actorId: string, opts: { label?: string; fireAtMs?: number }): Alarm[] {
+    const label = opts.label?.trim().slice(0, 24) ?? "";
+    const fireMs = opts.fireAtMs;
+    if (!label && !Number.isFinite(fireMs)) return [];
+    return this.store.listByActor(actorId, "active").filter((alarm) => {
+      if (label) {
+        const alarmLabel = alarm.label.trim();
+        const labelHit =
+          alarmLabel === label || alarmLabel.includes(label) || label.includes(alarmLabel);
+        if (!labelHit) return false;
+      }
+      if (Number.isFinite(fireMs)) {
+        return Math.abs(new Date(alarm.fireAt).getTime() - (fireMs as number)) < 90_000;
+      }
+      return true;
+    });
+  }
+
+  /** 级联取消：返回真正取消掉的条数（0 = 本来就没建真闹钟，纯提醒场景的正常结果）。 */
+  cancelMatchingAlarms(actorId: string, opts: { label?: string; fireAtMs?: number }): number {
+    let canceled = 0;
+    for (const alarm of this.findMatchingAlarms(actorId, opts)) {
+      if (this.cancelAlarm(alarm.id)) canceled += 1;
+    }
+    return canceled;
+  }
+
   snoozeAlarm(id: string, minutes: number): Alarm | undefined {
     const alarm = this.store.get(id);
     if (!alarm) return undefined;

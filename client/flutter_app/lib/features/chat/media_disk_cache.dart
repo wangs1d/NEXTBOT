@@ -1,15 +1,14 @@
 import "dart:async";
 import "dart:collection";
-import "dart:convert";
 import "dart:io";
 
-import "package:crypto/crypto.dart" as crypto;
 import "package:flutter/material.dart";
 import "package:http/http.dart" as http;
 import "package:path_provider/path_provider.dart";
 
 import "../../core/config/media_url.dart";
 import "../../core/services/nb_http.dart";
+import "media_archive.dart";
 
 /// 聊天媒体磁盘缓存（2026-10-12 预缓存根治）。
 ///
@@ -87,7 +86,12 @@ class MediaDiskCache {
   /// 都要先经历一帧 `waiting`（占位/空白）——翻页提交、列表重建时新建的
   /// 图片 state 因此必闪一帧。这里同步返回已解析文件，state 以「有数据」
   /// 起步，首帧就是真图。文件可能已被 LRU 淘汰，命中后仍校验存在性。
+  ///
+  /// 2026-12-01：**先问归档层**——归档是第一事实源且永不淘汰，命中即首帧出图，
+  /// 服务端原图已删（7 天保留期）也不影响。
   File? peekFile(String url) {
+    final File? archived = MediaArchive.instance.peek(url);
+    if (archived != null) return archived;
     final String trimmed = url.trim();
     if (trimmed.isEmpty ||
         !(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
@@ -102,45 +106,14 @@ class MediaDiskCache {
     return null;
   }
 
-  /// 缓存键里一律剔除的「易变凭证参数」。
+  /// 缓存键里一律剔除的「易变凭证参数」，实现已上移到归档层（单一来源，
+  /// 缓存与归档必须用同一套归一：否则同一张图会存成两份、token 轮换还会整库失效）。
   ///
-  /// token 有 TTL，`needsRefresh` 每轮续期都会换新值；一旦它进了缓存键，
-  /// 换 token 就等于把 300MB 缓存整库作废——用户看到的是"照片又要重新加载一遍"。
-  /// 这里做键归一是最后一道保险：即便某条调用链仍把 token 塞进了 URL，
-  /// 同一张图在 token 轮换前后也命中同一个文件。
-  static const Set<String> _volatileParams = <String>{
-    "token",
-    "access_token",
-    "nb_token",
-    "auth",
-    // 未登录设备走 `?userId=inst_…`；它只证明身份、不选择内容。
-    // 一并剔除 → 未登录时的缓存与登录后同一个桶，登录/换 token 都不重下。
-    "userId",
-  };
-
   /// URL → 缓存文件名（内容无关的稳定键；同 URL 恒同一文件）。
-  String keyFor(String url) => crypto.sha256
-      .convert(const Utf8Encoder().convert(_stableOf(url)))
-      .toString();
+  String keyFor(String url) => MediaArchive.keyFor(url);
 
-  /// 去掉易变凭证参数后的稳定形态（无此类参数时原样返回，零开销）。
-  static String _stableOf(String url) {
-    final Uri? uri = Uri.tryParse(url);
-    if (uri == null || uri.queryParameters.isEmpty) return url;
-    if (!uri.queryParameters.keys.any(_volatileParams.contains)) return url;
-    final Map<String, String> kept = <String, String>{
-      for (final MapEntry<String, String> e in uri.queryParameters.entries)
-        if (!_volatileParams.contains(e.key)) e.key: e.value,
-    };
-    return Uri(
-      scheme: uri.scheme,
-      userInfo: uri.userInfo.isEmpty ? null : uri.userInfo,
-      host: uri.host,
-      port: uri.hasPort ? uri.port : null,
-      path: uri.path,
-      queryParameters: kept.isEmpty ? null : kept,
-    ).toString();
-  }
+  /// 去掉易变凭证参数后的稳定形态（委托归档层唯一实现）。
+  static String _stableOf(String url) => MediaArchive.stableUrl(url);
 
   Future<Directory?> _ensureDir() {
     return _dirFuture ??= () async {
@@ -173,17 +146,29 @@ class MediaDiskCache {
   ///
   /// [extraHeaders] 供调用方补充 UA 等（外部 CDN 对非浏览器 UA 会 403）。
   /// [timeout] 大文件（音频）可比图片放宽，默认 20s。
+  /// 2026-12-01 起：资料库媒体（`/agent/images/`、`/agent/travel-media/`）
+  /// **先取本地归档**——归档是第一事实源，永久保存、不受 LRU 与 7 天清理影响；
+  /// 归档未命中才回落到本缓存层（临时图、音视频、产出文件等）。
   Future<File?> fileFor(
     String url, {
     Map<String, String>? extraHeaders,
     Duration? timeout,
-  }) =>
-      _fileFor(
+  }) async {
+    if (MediaArchive.shouldArchive(url)) {
+      final File? archived = await MediaArchive.instance.fileFor(
         url,
-        prefetch: false,
         extraHeaders: extraHeaders,
         timeout: timeout,
       );
+      if (archived != null) return archived;
+    }
+    return _fileFor(
+      url,
+      prefetch: false,
+      extraHeaders: extraHeaders,
+      timeout: timeout,
+    );
+  }
 
   Future<File?> _fileFor(
     String url, {
@@ -322,11 +307,18 @@ class MediaDiskCache {
   /// 这正是「预取一开，屏上的图反而一张张慢慢浮出来」的根因。
   void warm(Iterable<String> urls) {
     final Set<String> seen = <String>{};
+    final List<String> archived = <String>[];
     for (final String raw in urls) {
       final String url = raw.trim();
       if (url.isEmpty || !seen.add(url)) continue;
+      // 资料库媒体交给归档层（后台 4 路、永久落盘）；其余走本层 LRU。
+      if (MediaArchive.shouldArchive(url)) {
+        archived.add(url);
+        continue;
+      }
       unawaited(_fileFor(url, prefetch: true));
     }
+    if (archived.isNotEmpty) MediaArchive.instance.warm(archived);
   }
 }
 

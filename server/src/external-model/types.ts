@@ -80,6 +80,13 @@ export type AgentPromptMemoryContext = {
   memoryCommitments?: string;
   memoryOpenLoops?: string;
   /**
+   * 提醒触达回执（统一回执层，2026-11-30）：近 24h 已弹窗/推送送达的提醒 + 纪律行。
+   * 由 ReminderDeliveryLedger 渲染，经 prompt-context-builder 的
+   * deliveryReceiptProvider 注入。编译器不消费本字段（非候选源，直通渲染）——
+   * 模型据此不再把已送达提醒当未完成事项重提。
+   */
+  reminderDeliveryReceipt?: string;
+  /**
    * 编译块一·当前状态（≤500 字）：事实/理解/关系/画像四源去重后的当前值。
    * 由 memory-context-compiler 唯一产出；上游各块被清空，不再单独渲染。
    */

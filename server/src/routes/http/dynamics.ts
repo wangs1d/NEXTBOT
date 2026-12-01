@@ -3,11 +3,15 @@
 // GET /api/dynamics?userId=&sessionId=&days=30&limit=8
 //
 // 一次请求聚合 Agent 主动性产出，客户端免多次往返：
-//   bills   账单汇总 + 最近条目（bill-parcel-ledger；主动记账）
+//   bills   账单汇总 + 本月条目（bill-parcel-ledger；主动记账）
 //   monthly 「{月份}小结」月报（PRD §9 钱的月报；客户端顶部账单汇总卡 + 明细页）
 //   parcels 快递汇总 + 待取件列表（同台账；快递聚合，待取件排前）
-//   alerts  未决提醒 + 主动动作足迹（attentionStore + activityStore）
 //   mail    邮件流最近要事（跨源采集库 mail 流；low 信号不进动态页）
+//
+// **提醒不属于这里**（2026-11-30 定调）：提醒/待办的展示面是日程页，动态页只放
+// 系统从外部世界观察到的东西（账单、快递、邮件要事）。此前那段 alerts
+// （attentionStore.listOpen + activityStore.list + unreadCount）两端都没有消费者，
+// 已连同两个 deps 一起删除，别再复活。
 //
 // 各数据源均为可选注入：缺哪个该区块为空数组/零值，接口恒 ok:true——
 // 客户端按区块渲染空态，不做整体失败。days 同时约束账单汇总窗口。
@@ -15,25 +19,147 @@
 // POST /api/dynamics/bills/category 改一条账单的类目（§9「类目可改」）：回写台账
 // 并打纠正标记，之后识别器把它当训练样本用（见 bill-parcel-classifier 学习层）。
 import type { FastifyInstance } from "fastify";
+import { randomUUID } from "node:crypto";
 
 import { resolveActorId } from "../../agent/actor-id.js";
 import { listBillTypes } from "../../services/bill-parcel-classifier.js";
 import { looksLikeOtpText } from "../../services/mail-watch-service.js";
 import type { BillParcelLedger, BillParcelEntry } from "../../services/bill-parcel-ledger.js";
 import { buildMonthlyBillSummary } from "../../services/monthly-bill-summary.js";
-import type { MonthlyBillSummaryDeps } from "../../services/monthly-bill-summary.js";
-import type { AttentionStore, AttentionRecord } from "../../proactivity/attention-store.js";
-import type { AgentActivityStore } from "../../proactivity/activity-store.js";
+import {
+  monthlyCost,
+  periodLabel,
+} from "../../services/subscription-audit-service.js";
+import type {
+  SubscriptionConfirmInput,
+  SubscriptionRecord,
+  SubscriptionSource,
+  SubscriptionStatus,
+  SubscriptionUpdateInput,
+} from "../../services/subscription-audit-service.js";
 import type { SourceStore } from "../../proactivity/source-store.js";
+
+/** 账单明细条数上限：与列表 limit（快递/邮件轮播用的 8 条）解耦，明细页要「整月全部」 */
+const BILL_DETAIL_LIMIT = 50;
+
+/** 单次批量导入的条目上限：一次 CSV 解析出的订阅不会更多，防误传大数组 */
+const IMPORT_ITEM_LIMIT = 60;
+
+/**
+ * 动态页订阅卡用到的订阅台账面（比 MonthlyBillSummaryDeps 里的宽：
+ * 卡片和管理页要手动添加 / 批量导入 / 状态更新 / 整批撤销）。
+ * 装配层传的是完整 SubscriptionAuditService，天然满足此接口。
+ */
+export interface DynamicsSubscriptionAudit {
+  listSubscriptions(
+    actorId: string,
+    statuses?: SubscriptionStatus[],
+  ): Promise<SubscriptionRecord[]>;
+  confirmSubscription(
+    actorId: string,
+    input: SubscriptionConfirmInput,
+  ): Promise<SubscriptionRecord | null>;
+  updateSubscription(
+    actorId: string,
+    input: SubscriptionUpdateInput,
+  ): Promise<SubscriptionRecord | null>;
+  importSubscriptions(
+    actorId: string,
+    items: SubscriptionConfirmInput[],
+    opts: { source: SubscriptionSource; batchId: string },
+  ): Promise<{ batchId: string; records: SubscriptionRecord[]; skipped: number }>;
+  removeBatch(actorId: string, batchId: string): Promise<number>;
+}
+
+/** `YYYY-MM-DD` → 当日 00:00 本地 ms（与 monthly-bill-summary 同口径；坏值 null） */
+function parseDayLocalMs(iso: string | undefined | null): number | null {
+  if (!iso) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+  if (!m) {
+    const t = Date.parse(iso);
+    return Number.isFinite(t) ? t : null;
+  }
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+}
+
+/** GET 响应里一条订阅的轻量形状（卡面 / 管理页共用） */
+function pickSubscription(r: SubscriptionRecord): Record<string, unknown> {
+  const nextRenewalAt = parseDayLocalMs(r.nextRenewalDate);
+  return {
+    id: r.id,
+    merchant: r.merchant,
+    amount: r.amount,
+    periodDays: r.periodDays,
+    period: periodLabel(r.periodDays),
+    monthlyCost: monthlyCost(r.amount, r.periodDays),
+    status: r.status,
+    source: r.source ?? "audit",
+    batchId: r.batchId ?? null,
+    nextRenewalDate: r.nextRenewalDate ?? null,
+    nextRenewalAt: nextRenewalAt ?? null,
+    lastChargedAt: r.lastChargedAt ?? null,
+    lastChargedAtMs: parseDayLocalMs(r.lastChargedAt) ?? null,
+    note: r.note ?? null,
+    updatedAt: r.updatedAt,
+  };
+}
+
+/**
+ * 组装 GET 的 subscriptions 区块：confirmed 清单（下次扣款近→远）+ 合计 +
+ * 最近导入批次（撤销入口）。台账未注入时给空结构，客户端渲染导入引导。
+ */
+async function buildSubscriptionSection(
+  audit: DynamicsSubscriptionAudit,
+  actorId: string,
+): Promise<Record<string, unknown>> {
+  const confirmed = await audit.listSubscriptions(actorId, ["confirmed"]);
+  const items = confirmed.map(pickSubscription);
+  items.sort((a, b) => {
+    const an = typeof a.nextRenewalAt === "number" ? a.nextRenewalAt : Number.MAX_SAFE_INTEGER;
+    const bn = typeof b.nextRenewalAt === "number" ? b.nextRenewalAt : Number.MAX_SAFE_INTEGER;
+    return an - bn;
+  });
+  const monthlyTotal =
+    Math.round(
+      confirmed.reduce((sum, r) => sum + monthlyCost(r.amount, r.periodDays), 0) * 100,
+    ) / 100;
+  const nextRaw = items.find((i) => typeof i.nextRenewalAt === "number");
+  const next = nextRaw
+    ? {
+        merchant: nextRaw.merchant,
+        amount: nextRaw.amount,
+        at: nextRaw.nextRenewalAt,
+        date: nextRaw.nextRenewalDate,
+      }
+    : null;
+  // 最近批次：updatedAt 最新的 batchId（同批记录 updatedAt 几乎相同，max 即代表）。
+  let latestBatch: { batchId: string; count: number } | null = null;
+  let latestTs = 0;
+  for (const r of confirmed) {
+    if (!r.batchId) continue;
+    const ts = Date.parse(r.updatedAt);
+    if (Number.isFinite(ts) && ts >= latestTs) {
+      latestTs = ts;
+      const count = confirmed.filter((x) => x.batchId === r.batchId).length;
+      latestBatch = { batchId: r.batchId, count };
+    }
+  }
+  return {
+    count: items.length,
+    monthlyTotal,
+    annualTotal: Math.round(monthlyTotal * 12 * 100) / 100,
+    items,
+    next,
+    latestBatch,
+  };
+}
 
 export interface DynamicsRouteDeps {
   billParcelLedger?: BillParcelLedger | null;
-  attentionStore?: AttentionStore | null;
-  activityStore?: AgentActivityStore | null;
   /** 跨源采集库（mail 流要事；未注入时 mail 区块为空） */
   sourceStore?: SourceStore | null;
-  /** 订阅盘点（月报卡订阅/续费段数据源；未注入时该段为空） */
-  subscriptionAudit?: MonthlyBillSummaryDeps["subscriptionAudit"];
+  /** 订阅台账（月报订阅段 + 动态页订阅卡/管理页的数据源；未注入时该区块为空） */
+  subscriptionAudit?: DynamicsSubscriptionAudit | null;
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -101,12 +227,42 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       }).slice(0, limit);
     }
 
-    // —— 提醒 / 足迹 ——
-    const pending: AttentionRecord[] = deps.attentionStore?.listOpen(actorId).slice(0, limit) ?? [];
-    const activity = deps.activityStore?.list(actorId, limit) ?? [];
+    // —— 提醒 / 足迹 ——（已删：提醒归日程页，动态页不再承载）
 
     // —— 邮件要事：low 信号不进动态页 ——
     const mailSignals = deps.sourceStore?.byStream("mail", { actorId, limit: limit * 3 }) ?? [];
+
+    // §9 钱的月报：先算出来，下面 bills.recent 与它**同窗**（同一个月、同一口径）。
+    // 台账缺失时给 null 而不是零值——客户端据此退回窗口合计口径，不显示一排 0。
+    const monthly = ledger
+      ? await buildMonthlyBillSummary(
+          { ledger, subscriptionAudit: deps.subscriptionAudit ?? null },
+          actorId,
+        )
+      : null;
+
+    // —— 订阅卡 / 管理页：confirmed 清单 + 合计 + 最近导入批次 ——
+    // 每次现算有点浪费，但确认/退订操作随时打在 subscriptions.json 上，
+    // 缓存会让「刚退订的还挂着」——台账文件本身极小，这里不做缓存。
+    const subscriptions = deps.subscriptionAudit
+      ? await buildSubscriptionSection(deps.subscriptionAudit, actorId)
+      : { count: 0, monthlyTotal: 0, annualTotal: 0, items: [], next: null, latestBatch: null };
+
+    // 账单明细 = 本月（与卡面同一个自然月窗口）全部账单，新→旧，最多 50 条。
+    // 此前复用的是 30 天滚动窗里的 summary.recent（20 条混合、再滤 bill 取 8 条），
+    // 后果有两个：① 明细页只有个位数，与小结的「N 笔」对不上；② 月中打开会混进
+    // 上月末的账单、1 号（切上月完整版）会混进本月 1 号当天的。窗口必须同源。
+    // list() 的 until 是开区间，monthly.to 是月末最后一毫秒（闭区间），故 +1。
+    const monthBills =
+      ledger && monthly
+        ? ledger.list({
+            category: "bill",
+            actorId,
+            since: monthly.from,
+            until: monthly.to + 1,
+            limit: BILL_DETAIL_LIMIT,
+          })
+        : [];
 
     return {
       ok: true,
@@ -118,28 +274,19 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
             amountCount: summary.bills.amountCount,
             byType: summary.bills.byType,
             largest: summary.bills.largest,
-            recent: summary.recent.filter((e) => e.category === "bill").slice(0, limit),
+            // 明细与 monthly 同窗（不是 30 天滚动窗）：标题写「X月小结」，
+            // 下面列的就必须是 X 月的账单。
+            recent: monthBills,
           }
         : { count: 0, totalAmount: 0, amountCount: 0, byType: [], largest: null, recent: [] },
-      // §9 钱的月报：客户端顶部「账单月结」汇总卡 + 月报明细页的数据源。
-      // 台账缺失时给 null 而不是零值——客户端据此退回窗口合计口径，不显示一排 0。
-      monthly: ledger
-        ? await buildMonthlyBillSummary(
-            { ledger, subscriptionAudit: deps.subscriptionAudit ?? null },
-            actorId,
-          )
-        : null,
+      monthly,
+      subscriptions,
       parcels: {
         count: summary?.parcels.count ?? 0,
         awaitingPickup: summary?.parcels.awaitingPickup ?? 0,
         byCarrier: summary?.parcels.byCarrier ?? [],
         latestPickup: summary?.parcels.latestPickup ?? null,
         recent: parcelEntries,
-      },
-      alerts: {
-        pending,
-        activity,
-        unreadActivity: deps.activityStore?.unreadCount(actorId) ?? 0,
       },
       mail: {
         recent: mailSignals
@@ -176,6 +323,150 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const entry: BillParcelEntry | null = ledger.setBillType(b.id, actorId, billType);
       if (!entry) return reply.code(404).send({ ok: false, error: "账单不存在或不属于该用户" });
       return { ok: true, entry };
+    },
+  );
+
+  // ─── 订阅台账（动态页订阅卡 / 订阅管理页）────────────────────────
+  // GET    /api/dynamics/subscriptions           管理页轻量取数（不拉整包动态）
+  // POST   /api/dynamics/subscriptions           手动添加一条
+  // POST   /api/dynamics/subscriptions/update    状态操作（退订/忽略/恢复/改续费日/备注）
+  // POST   /api/dynamics/subscriptions/import    批量入库（CSV 解析结果 / 邮件扫描确认结果）
+  // POST   /api/dynamics/subscriptions/batch/undo 整批撤销最近导入
+
+  /** 校验并裁剪一条导入/手动输入；不合法返回 null（批量时跳过该条）。 */
+  function parseSubscriptionInput(raw: unknown): SubscriptionConfirmInput | null {
+    if (!raw || typeof raw !== "object") return null;
+    const r = raw as Record<string, unknown>;
+    const merchant = String(r.merchant ?? "").trim();
+    const amount = Math.abs(Number(r.amount));
+    const periodDays = Math.round(Number(r.periodDays));
+    if (!merchant || merchant.length > 48) return null;
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    if (!Number.isFinite(periodDays) || periodDays < 1 || periodDays > 366) return null;
+    const nextRenewalDate = String(r.nextRenewalDate ?? "").trim();
+    const lastChargedAt = String(r.lastChargedAt ?? "").trim();
+    const note = String(r.note ?? "").trim();
+    return {
+      merchant,
+      amount: Number(amount.toFixed(2)),
+      periodDays,
+      ...(nextRenewalDate ? { nextRenewalDate } : {}),
+      ...(lastChargedAt ? { lastChargedAt } : {}),
+      ...(note ? { note: note.slice(0, 120) } : {}),
+    };
+  }
+
+  const audit = () => deps.subscriptionAudit ?? null;
+
+  app.get("/api/dynamics/subscriptions", async (request) => {
+    const query = request.query as { userId?: string; sessionId?: string };
+    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+    const a = audit();
+    if (!a) return { ok: true, subscriptions: { count: 0, monthlyTotal: 0, annualTotal: 0, items: [], next: null, latestBatch: null } };
+    return { ok: true, subscriptions: await buildSubscriptionSection(a, actorId) };
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/dynamics/subscriptions", async (request, reply) => {
+    const a = audit();
+    if (!a) return reply.code(503).send({ ok: false, error: "订阅台账未启用" });
+    const b = request.body;
+    const actorId = resolveActorId({
+      userId: typeof b?.userId === "string" ? b.userId : undefined,
+      sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+    });
+    const input = parseSubscriptionInput(b);
+    if (!input) {
+      return reply.code(400).send({ ok: false, error: "merchant / amount / periodDays 不合法" });
+    }
+    const batchId = `manual-${randomUUID()}`;
+    const record = await a.confirmSubscription(actorId, { ...input, source: "manual", batchId });
+    if (!record) return reply.code(400).send({ ok: false, error: "订阅登记失败" });
+    return { ok: true, record: pickSubscription(record), batchId };
+  });
+
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/update",
+    async (request, reply) => {
+      const a = audit();
+      if (!a) return reply.code(503).send({ ok: false, error: "订阅台账未启用" });
+      const b = request.body;
+      const subscriptionId = String(b?.subscriptionId ?? "").trim();
+      const action = String(b?.action ?? "").trim();
+      const legal = new Set(["used", "cancel", "ignore", "reactivate", "set_renewal", "note"]);
+      if (!subscriptionId || !legal.has(action)) {
+        return reply.code(400).send({ ok: false, error: "subscriptionId / action 不合法" });
+      }
+      const actorId = resolveActorId({
+        userId: typeof b?.userId === "string" ? b.userId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+      });
+      const note = typeof b?.note === "string" ? b.note.trim().slice(0, 120) : undefined;
+      const nextRenewalDate =
+        typeof b?.nextRenewalDate === "string" ? b.nextRenewalDate.trim() : undefined;
+      const record = await a.updateSubscription(actorId, {
+        subscriptionId,
+        action: action as SubscriptionUpdateInput["action"],
+        ...(nextRenewalDate ? { nextRenewalDate } : {}),
+        ...(note ? { note } : {}),
+      });
+      if (!record) return reply.code(404).send({ ok: false, error: "订阅不存在" });
+      return { ok: true, record: pickSubscription(record) };
+    },
+  );
+
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/import",
+    async (request, reply) => {
+      const a = audit();
+      if (!a) return reply.code(503).send({ ok: false, error: "订阅台账未启用" });
+      const b = request.body;
+      const source = b?.source === "email" || b?.source === "csv" ? b.source : "csv";
+      const rawItems = Array.isArray(b?.items) ? (b.items as unknown[]) : [];
+      if (rawItems.length === 0) {
+        return reply.code(400).send({ ok: false, error: "items 为空" });
+      }
+      if (rawItems.length > IMPORT_ITEM_LIMIT) {
+        return reply.code(400).send({ ok: false, error: `一次最多导入 ${IMPORT_ITEM_LIMIT} 条` });
+      }
+      const actorId = resolveActorId({
+        userId: typeof b?.userId === "string" ? b.userId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+      });
+      const items = rawItems
+        .map(parseSubscriptionInput)
+        .filter((x): x is SubscriptionConfirmInput => x != null);
+      if (items.length === 0) {
+        return reply.code(400).send({ ok: false, error: "没有可导入的合法条目" });
+      }
+      const result = await a.importSubscriptions(actorId, items, {
+        source,
+        batchId: `${source}-${randomUUID()}`,
+      });
+      return {
+        ok: true,
+        batchId: result.batchId,
+        imported: result.records.length,
+        skipped: result.skipped,
+        records: result.records.map(pickSubscription),
+      };
+    },
+  );
+
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/batch/undo",
+    async (request, reply) => {
+      const a = audit();
+      if (!a) return reply.code(503).send({ ok: false, error: "订阅台账未启用" });
+      const b = request.body;
+      const batchId = String(b?.batchId ?? "").trim();
+      if (!batchId) return reply.code(400).send({ ok: false, error: "batchId 必填" });
+      const actorId = resolveActorId({
+        userId: typeof b?.userId === "string" ? b.userId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+      });
+      const removed = await a.removeBatch(actorId, batchId);
+      if (removed === 0) return reply.code(404).send({ ok: false, error: "批次不存在或已撤销" });
+      return { ok: true, removed };
     },
   );
 }

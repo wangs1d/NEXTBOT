@@ -30,7 +30,6 @@ import { NarrativeMemoryFacade } from "../src/services/narrative-memory-port.js"
 import { MemorySalienceFilter } from "../src/brain/memory-cognitive/memory-salience-filter.js";
 import { WorkingMemoryCortex } from "../src/brain/working-memory-cortex.js";
 import { ChatThreadStore } from "../src/external-model/chat-thread-store.js";
-import { sliceMemoryEntriesToPromptContext } from "../src/agent/prompt-builder.js";
 import type { MemoryItem } from "../src/brain/types.js";
 
 // ---- 测试环境 ----
@@ -371,25 +370,8 @@ describe("记忆模块全流程", () => {
       await memorySync.flush();
       const entries = memorySync.getSnapshot(ACTOR, ["memory_summary"]).entries;
       assert.equal(String(entries["memory_summary"] ?? ""), legacy, "摘要槽已下线，整理不得改写它");
-      assert.equal(
-        sliceMemoryEntriesToPromptContext(entries, "周六去游泳吗").memorySummary,
-        undefined,
-        "旧存量摘要在任何提问下都不得进 prompt",
-      );
-    });
-
-    it("同一份 KV 摘要：无论 query 是否相关都零注入", async () => {
-      await memorySync.setEntryAndWait(
-        ACTOR,
-        "memory_summary",
-        [
-          "[2026-10-30T10:00:00.000Z] [topic:general] 用户喜欢喝手冲咖啡，不加糖",
-          "[2026-10-30T10:05:00.000Z] [topic:general] 用户的猫叫橘子，是橘猫",
-        ].join("\n"),
-      );
-      const { entries } = memorySync.getSnapshot(ACTOR, ["memory_summary"]);
-      assert.equal(sliceMemoryEntriesToPromptContext(entries, "我平时喝什么咖啡？").memorySummary, undefined);
-      assert.equal(sliceMemoryEntriesToPromptContext(entries, "怎么配置 SSH 隧道转发？").memorySummary, undefined);
+      // 旧存量摘要不得进 prompt：KV 槽位读路径 2026-11-30 已整体下线，
+      // memory_summary 不在 DEFAULT_AGENT_PROMPT_MEMORY_KEYS（memory-authority.test 有键表守卫）
     });
   });
 

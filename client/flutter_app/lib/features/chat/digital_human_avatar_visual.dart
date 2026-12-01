@@ -87,8 +87,12 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                           "assets/agent_avatars/real_human_cutout.png",
                           width: _imageWidth,
                           height: _imageHeight,
-                          fit: BoxFit.fill,
+                          fit: BoxFit.cover,
                           filterQuality: FilterQuality.high,
+                          // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
+                          // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
+                          errorBuilder: (_, __, ___) =>
+                              const SizedBox.shrink(),
                         ))
                   : const SizedBox.expand();
               return SizedBox(
@@ -130,6 +134,9 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                         fit: BoxFit.cover,
                         alignment: Alignment.topCenter,
                         filterQuality: FilterQuality.high,
+                        // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
+                        // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
+                        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                       ))
                 : const SizedBox.expand();
 
@@ -242,8 +249,13 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                 "assets/agent_avatars/real_human_cutout.png",
                 width: _imageWidth,
                 height: _imageHeight,
-                fit: BoxFit.fill,
+                // 兜底切图不能 fill：容器是 683:900，素材比例不同就会把人脸
+                // 拉伸（这正是"静态状态下脸也怪"的来源之一）。cover 只裁不变形。
+                fit: BoxFit.cover,
                 filterQuality: FilterQuality.high,
+                // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
+                // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
+                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
               ));
     return SizedBox(
       width: _imageWidth,
