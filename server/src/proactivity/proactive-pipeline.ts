@@ -955,24 +955,9 @@ export class ProactivePipeline {
           );
           return;
         }
-        const keptText = String(p.directText ?? p.summary ?? p.title ?? "").trim();
-        if (keptText) {
-          const append =
-            this.deps.transcriptAppend ??
-            ((entry: TurnWalEntry) => getTurnWalService().append(entry));
-          void Promise.resolve(
-            append({
-              ts: new Date(clock()).toISOString(),
-              actorId: p.actorId,
-              userText: "",
-              assistantText: keptText,
-              messageId: `proactive-cover-${p.proposalId}`,
-              context: "main",
-            }),
-          ).catch(() => {
-            /* 留底失败不影响主链路 */
-          });
-        }
+        // 对话留底已由在线投递出口（ProactiveDeliveryService.deliver）按
+        // 气泡 messageId 落 WAL；灰区补推只是同一内容的系统通知，
+        // 再写一次会制造重复轮次，这里不再重复留底。
         console.log(
           `[ProactivePipeline] 灰区补推已送达 kind=${p.kind} provider=${result.provider} actor=${p.actorId}`,
         );

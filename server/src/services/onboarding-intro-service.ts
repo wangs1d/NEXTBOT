@@ -17,6 +17,7 @@ import { applyAgentIdentityRename } from "../tools/agent-identity-tools.js";
 import { getUserPreferences } from "../routes/http/user-preferences.js";
 import { ServerEventType } from "../protocol.js";
 import { publishAssistantTurn } from "../agent/assistant-turn-publisher.js";
+import { appendAssistantTranscript } from "./turn-wal-service.js";
 import type { AgentAccountService } from "./agent-account-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { WsConnectionRegistry } from "./ws-connection-registry.js";
@@ -254,16 +255,31 @@ export class OnboardingIntroService {
       ? messageId.slice("assistant-".length)
       : `onboarding-${Date.now()}`;
     try {
-      return publishAssistantTurn(
-        (json) =>
-          this.deps.wsRegistry?.trySendToDeviceClasses(actorId, json, ["mobile"]) ?? false,
+      let sent = false;
+      const published = publishAssistantTurn(
+        (json) => {
+          const ok = this.deps.wsRegistry?.trySendToDeviceClasses(actorId, json, ["mobile"]) ?? false;
+          if (ok) sent = true;
+          return ok;
+        },
         {
           sessionId: actorId,
           traceId,
           finalText: text,
           proactive: { deliveryId: "", title: "", kind: "first_meeting_intro" },
         },
-      ).messageId;
+      );
+      // 已上屏的开场白也是 agent 发进对话界面的消息（2026-12-01）：落 WAL，
+      // 重装后历史回填仍能看到首启开场白。
+      if (sent) {
+        void appendAssistantTranscript({
+          actorId,
+          messageId: published.baseMessageId,
+          text,
+          ...(published.bubbleSnapshot.length > 0 ? { bubbles: published.bubbleSnapshot } : {}),
+        });
+      }
+      return published.messageId;
     } catch (err) {
       console.log(`[OnboardingIntro] 开场白推送失败: ${err}`);
       return `assistant-${traceId}`;

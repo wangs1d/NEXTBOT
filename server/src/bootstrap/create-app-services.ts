@@ -132,7 +132,7 @@ import { DdlRadarService } from "../services/ddl-radar-service.js";
 import { IngestService } from "../services/ingest-service.js";
 import { createIngestVisionExtract } from "../services/ingest-vision.js";
 import { EveningDigestScheduler } from "../services/evening-digest-scheduler.js";
-import { getTurnWalService } from "../services/turn-wal-service.js";
+import { appendAssistantTranscript, getTurnWalService } from "../services/turn-wal-service.js";
 import { registerPreviewDigestSource } from "../services/tomorrow-preview-bridge.js";
 import { LifeRhythmEngine } from "../rhythm/engine.js";
 import { RhythmProfileStore } from "../rhythm/profile-store.js";
@@ -1642,6 +1642,13 @@ export async function createAppServices(
             runAt: reminderRunAt,
             preReminder,
             channel: "mobile_bubble",
+          });
+          // 到点提醒气泡进聊天记录权威源（2026-12-01）：否则重装/换设备后
+          // 历史回填看不到这条提醒，用户以为 agent 从没提醒过。
+          void appendAssistantTranscript({
+            actorId: task.sessionId,
+            messageId: String(reminderPayload.messageId),
+            text: outboundMessage,
           });
         }
       }
@@ -3604,20 +3611,29 @@ export async function createAppServices(
     );
     // 一次性终态：正文全文随 done 落进聊天流（替代原逐字 chunk）。
     if (displayText.trim()) {
+      const taskMessageId = `schedule:${task.taskId}:a`;
+      const taskFinalText = getToolResultProcessor().processAssistantText(displayText, {
+        userText: prompt,
+      });
       wsConnectionRegistry.trySend(
         task.sessionId,
         JSON.stringify({
           type: ServerEventType.ChatAssistantDone,
           payload: {
             sessionId: task.sessionId,
-            messageId: `schedule:${task.taskId}:a`,
-            finalText: getToolResultProcessor().processAssistantText(displayText, {
-              userText: prompt,
-            }),
+            messageId: taskMessageId,
+            finalText: taskFinalText,
             source: "schedule.agent_task",
           },
         }),
       );
+      // 定时任务结果进聊天记录权威源（2026-12-01）：此前只并入 chat thread
+      // 滑动窗口，?full=1 历史回填读不到，重装/换设备后任务结果就丢了。
+      void appendAssistantTranscript({
+        actorId: task.sessionId,
+        messageId: taskMessageId,
+        text: taskFinalText,
+      });
     }
     // 任务跑完→系统推送（2026-11-24 用户拍板）：在线已有终态事件不重复弹；
     // 离线推一次标题+摘要，失败即丢。结果正文已落盘，重开 App 拉历史可见。
@@ -3658,7 +3674,9 @@ export async function createAppServices(
     // 第三参数 null = 无关系记忆写入（原构造即未传）；第四参数：统一管道提交入口（收敛改造）
     // ——send() 组装提案转投 ProactivePipeline，自动获得去重/仲裁/离线挂起（重连直推）/
     // outcome 反馈；proactivePipeline 在下方装配段创建，箭头函数惰性求值（无 TDZ 问题）。
-  }, null, (p) => proactivePipeline.submitProposal(p));
+    // 第五参数：主动消息历史落盘（2026-12-01），构造时读盘、每次发送后写盘，
+    // 服务重启不再丢最近 30 条主动消息（线程上下文/频控统计依赖它）。
+  }, null, (p) => proactivePipeline.submitProposal(p), join(getDataDir(), "proactivity", "outbound-history.json"));
 
   // ─── Brain Center 开关 ───
   // BRAIN_CENTER_ENABLED 未设置或非 "0"/"false"/"off" → 默认启用 brain
@@ -7293,6 +7311,9 @@ export async function createAppServices(
               if (!reply.streamedChunks && text) {
                 sendProbeChunk(text);
               }
+              const probeFinalText = getToolResultProcessor().processAssistantText(text, {
+                userText: prompt,
+              });
               wsConnectionRegistry.trySend(
                 actorId,
                 JSON.stringify({
@@ -7300,11 +7321,18 @@ export async function createAppServices(
                   payload: {
                     sessionId: actorId,
                     messageId: assistantMsgId,
-                    finalText: getToolResultProcessor().processAssistantText(text, { userText: prompt }),
+                    finalText: probeFinalText,
                     toolCalls: reply.toolName ? [reply.toolName] : [],
                   },
                 }),
               );
+              // 计划续跑结果留底（2026-12-01）：无用户锚的主动结果同样要能在
+              // 重装/换设备后从历史回填里看到。
+              void appendAssistantTranscript({
+                actorId,
+                messageId: assistantMsgId,
+                text: probeFinalText,
+              });
             })
             .catch((err) => {
               app.log.warn({ err, actorId }, "plan probe 续跑失败");

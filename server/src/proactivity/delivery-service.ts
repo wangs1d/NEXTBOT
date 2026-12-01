@@ -5,6 +5,7 @@
 // 移动端应用内弹窗卡片）。每条投递带 deliveryId，客户端回传 outcome 反馈。
 import type { ProactiveImportance, ProactiveProposal } from "./pipeline-types.js";
 import { publishAssistantTurn } from "../agent/assistant-turn-publisher.js";
+import { appendAssistantTranscript } from "../services/turn-wal-service.js";
 // 类型约束：投递正文必须是"已过开口闸"的 OpenedBody（见 DiscoveryLayer.openMouth）。
 // 拿一句裸 string 调 deliver 会编译不过——主动内容无法绕开共享发现层说给用户。
 import type { OpenedBody } from "./discovery-layer.js";
@@ -89,7 +90,7 @@ export class ProactiveDeliveryService {
       if (ok) sent = true;
       return ok;
     };
-    publishAssistantTurn(send, {
+    const published = publishAssistantTurn(send, {
       sessionId: p.actorId,
       traceId: `proactive-${deliveryId}`,
       finalText: String(text),
@@ -110,6 +111,16 @@ export class ProactiveDeliveryService {
     if (!sent) {
       return { ok: false, reason: p.targetDeviceClass ? `no_online_${p.targetDeviceClass}` : "no_online_device" };
     }
+    // 对话历史留底（2026-12-01）：主动消息此前只有 WS 直推 + 客户端本地落盘，
+    // 服务端 WAL 一行都没有——重装/换设备后 ?full=1 回填不到，消息就从对话里
+    // 永久消失。messageId 用本条气泡的基础 id（单泡时与实时气泡 id 完全一致），
+    // 历史回填按 id 去重、删除这一轮时墓碑也能命中。
+    void appendAssistantTranscript({
+      actorId: p.actorId,
+      messageId: published.baseMessageId,
+      text: String(text),
+      ...(published.bubbleSnapshot.length > 0 ? { bubbles: published.bubbleSnapshot } : {}),
+    });
     if (p.kind.startsWith("action.")) {
       try {
         this.deps.ledger?.record(p);

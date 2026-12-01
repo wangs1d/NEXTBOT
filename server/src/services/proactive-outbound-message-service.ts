@@ -1,6 +1,8 @@
 export type ProactiveOutboundChannel = "websocket" | "voice" | "phone_call" | "console";
 
 import type { ArbitrationDecision, ProactiveProposal } from "../proactivity/pipeline-types.js";
+import { readJson, writeJson } from "../proactivity/persist-file.js";
+import { appendAssistantTranscript } from "./turn-wal-service.js";
 
 /** 统一管道提交入口（ProactivePipeline.submitProposal 的薄包装类型） */
 export type ProactivePipelineSubmitter = (p: ProactiveProposal) => ArbitrationDecision;
@@ -101,7 +103,39 @@ export class ProactiveOutboundMessageService {
      * 未注入时保持原直发行为（向后兼容，测试/独立场景）。
      */
     private readonly pipelineSubmit?: ProactivePipelineSubmitter,
-  ) {}
+    /**
+     * 主动消息历史落盘路径（2026-12-01）：此前 history 只在内存 Map 里，
+     * 服务重启即清空，getRecent/countSince/getThreadContext 全部失忆。
+     * 传入路径后构造时读盘恢复、每次 send 后落盘。
+     */
+    private readonly persistPath?: string,
+  ) {
+    if (!persistPath) return;
+    const raw = readJson<Record<string, ProactiveOutboundMessage[]>>(persistPath, {});
+    for (const [actorId, list] of Object.entries(raw)) {
+      if (!Array.isArray(list)) continue;
+      const clean = list.filter(
+        (m): m is ProactiveOutboundMessage =>
+          !!m &&
+          typeof m === "object" &&
+          typeof m.id === "string" &&
+          typeof m.actorId === "string" &&
+          typeof m.text === "string" &&
+          typeof m.createdAt === "string",
+      );
+      if (clean.length > 0) this.history.set(actorId, clean.slice(-30));
+    }
+  }
+
+  /** 主动消息历史落盘（低频写：一次 send 一次）。失败静默，内存态仍可用。 */
+  private persistHistory(): void {
+    if (!this.persistPath) return;
+    try {
+      writeJson(this.persistPath, Object.fromEntries(this.history));
+    } catch {
+      /* 磁盘不可写不影响投递主链路 */
+    }
+  }
 
   async send(message: Omit<ProactiveOutboundMessage, "id" | "createdAt" | "channel"> & {
     channel?: ProactiveOutboundChannel;
@@ -117,6 +151,7 @@ export class ProactiveOutboundMessageService {
     list.push(payload);
     if (list.length > 30) list.splice(0, list.length - 30);
     this.history.set(payload.actorId, list);
+    this.persistHistory();
 
     let sent: boolean;
     if (this.pipelineSubmit) {
@@ -136,6 +171,14 @@ export class ProactiveOutboundMessageService {
       sent = await Promise.resolve(this.sendToClient?.(payload.actorId, envelope) ?? false);
       if (!sent) {
         console.log(`[ProactiveOutbound] ${payload.actorId}: ${payload.title} - ${payload.text}`);
+      } else if (payload.channel === "websocket" && payload.text.trim()) {
+        // legacy 直发路径（未注入统一管道）同样要进聊天记录权威源（2026-12-01）。
+        // 管道模式下由投递出口统一留底，这里不会走到。
+        void appendAssistantTranscript({
+          actorId: payload.actorId,
+          messageId: `proactive-outbound-${payload.id}`,
+          text: payload.text,
+        });
       }
     }
     await Promise.resolve(

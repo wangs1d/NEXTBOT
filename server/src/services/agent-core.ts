@@ -29,6 +29,7 @@ import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "../agent/recall-planner.js";
 import { seedIdentityMarkdown } from "../agent/identity-markdown-seeder.js";
 import { isActorDisabled } from "./user-disable-gate.js";
+import { appendAssistantTranscript } from "./turn-wal-service.js";
 
 /**
  * 位置证据门去重表（2026-10-19）：同一 actor 在同一位置文本上只尝试一次计划确认，
@@ -1397,18 +1398,27 @@ if (route.plane === "task") {
         // 2026-11-05 文字打字机退役（模型仍流式生成）：失败提示改为一次性终态下发，不再推 delta。
         if (event.type === "task_failed") {
           try {
-            registry.trySend(
+            const failedText = FALLBACK_TEXT_BACKGROUND_FAILED();
+            const sent = registry.trySend(
               event.sessionId,
               JSON.stringify({
                 type: ServerEventType.ChatAssistantDone,
                 payload: {
                   sessionId: event.sessionId,
                   messageId: event.taskId,
-                  finalText: FALLBACK_TEXT_BACKGROUND_FAILED(),
+                  finalText: failedText,
                   source: "task_resume",
                 },
               }),
             );
+            if (sent) {
+              // 自主任务失败收口同样进聊天记录（2026-12-01）。
+              void appendAssistantTranscript({
+                actorId: event.sessionId,
+                messageId: event.taskId,
+                text: failedText,
+              });
+            }
           } catch {
             /* ignore */
           }
@@ -3052,6 +3062,15 @@ if (route.plane === "task") {
               },
             }),
           ) ?? false;
+        // 后台任务结果进聊天记录权威源（2026-12-01）：此前只并入 chat thread
+        // 滑动窗口，/api/chat-data/history?full=1 读 WAL，重装/换设备后任务
+        // 结果在历史里就消失了。用稳定的 assistant-task-<taskId> 落盘。
+        void appendAssistantTranscript({
+          actorId: sessionId,
+          messageId,
+          text: finalText,
+          ...(mediaCards.length > 0 ? { mediaCards } : {}),
+        });
         // 任务跑完→系统推送（2026-11-24 用户拍板）：在线已 WS 送达就不重复弹；
         // 离线推一次标题+摘要，失败即丢。结果本身已在 thread 落盘，重开 App 可见。
         this.taskCompletionPush?.({

@@ -33,6 +33,7 @@ import type {
 } from "./attention-store.js";
 import { URGENCY_RANK } from "./attention-store.js";
 import { buildAssistantTurnFrames } from "../agent/assistant-turn-publisher.js";
+import { appendAssistantTranscript } from "../services/turn-wal-service.js";
 
 export type ReachInput = {
   actorId: string;
@@ -240,6 +241,14 @@ export class ReachRouter {
             await this.sendPushFor(record, "high");
             return "offline_pushed";
           }
+          // 对话历史留底（2026-12-01）：分级触达的 chat 气泡同样要进聊天记录
+          // 权威源，否则重装/换设备后历史回填看不到这条主动提醒。
+          await appendAssistantTranscript({
+            actorId,
+            messageId: built.baseMessageId,
+            text: record.summary,
+            ...(built.bubbleSnapshot.length > 0 ? { bubbles: built.bubbleSnapshot } : {}),
+          });
           return "delivered";
         }
         case "popup": {

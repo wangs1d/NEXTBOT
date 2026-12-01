@@ -20,6 +20,7 @@
  */
 
 import { ServerEventType } from "../protocol.js";
+import { appendAssistantTranscript } from "../services/turn-wal-service.js";
 import { getTaskHub, type TaskPlaneRecord } from "./task-hub.js";
 
 /** 自动重跑代数上限：被打断后最多自动重跑 2 次，之后只收口不再重派。 */
@@ -77,7 +78,12 @@ function pushClosureNotice(
   try {
     // 离线未送达即丢弃这一路（2026-11-24：重连不补投旧内容）。
     // 收口任务本身已标 failed/重派，结果不依赖这条通知的送达。
-    registry?.trySend(sessionId, frame);
+    const sent = registry?.trySend(sessionId, frame) ?? false;
+    if (sent) {
+      // 已上屏的收口消息同样进聊天记录权威源（2026-12-01），重装/换设备后
+      // 历史回填能看到「任务被重启打断」这条说明。
+      void appendAssistantTranscript({ actorId: sessionId, messageId, text: finalText });
+    }
   } catch {
     /* 直推失败不补投 */
   }

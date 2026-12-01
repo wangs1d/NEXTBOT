@@ -78,7 +78,11 @@ export type AssistantTurnInput = {
 export function buildAssistantTurnFrames(input: AssistantTurnInput): {
   frames: string[];
   messageId: string;
+  /** 基础 messageId（`assistant-<traceId>`）：单泡时与 messageId 相同，历史留底用它做稳定锚。 */
+  baseMessageId: string;
   bubbles: number;
+  /** 分泡对账数组快照：历史留底与 done 载荷同源，重装后按泡还原。 */
+  bubbleSnapshot: Array<{ id: string; text: string }>;
 } {  const envelope = buildRenderEnvelope({
     finalText: input.finalText,
     ...(input.mediaCards?.length ? { mediaCards: input.mediaCards } : {}),
@@ -102,7 +106,13 @@ export function buildAssistantTurnFrames(input: AssistantTurnInput): {
     ...(tracker.hasBubbles ? { bubbles: tracker.snapshot } : {}),
     proactive: input.proactive,
   });
-  return { frames: [frame], messageId, bubbles: tracker.snapshot.length };
+  return {
+    frames: [frame],
+    messageId,
+    baseMessageId,
+    bubbles: tracker.snapshot.length,
+    bubbleSnapshot: tracker.snapshot,
+  };
 }
 
 /** 唯一的 chunk 帧构造（对话流式与任何主动分段共用同一 wire 形状）。 */
@@ -159,8 +169,18 @@ export function buildDoneFrame(input: {
 export function publishAssistantTurn(
   send: (json: string) => boolean | void,
   input: AssistantTurnInput,
-): { messageId: string; bubbles: number } {
+): {
+  messageId: string;
+  baseMessageId: string;
+  bubbles: number;
+  bubbleSnapshot: Array<{ id: string; text: string }>;
+} {
   const built = buildAssistantTurnFrames(input);
   for (const frame of built.frames) send(frame);
-  return { messageId: built.messageId, bubbles: built.bubbles };
+  return {
+    messageId: built.messageId,
+    baseMessageId: built.baseMessageId,
+    bubbles: built.bubbles,
+    bubbleSnapshot: built.bubbleSnapshot,
+  };
 }

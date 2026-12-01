@@ -200,3 +200,48 @@ export function getTurnWalService(): TurnWalService {
   if (!singleton) singleton = new TurnWalService();
   return singleton;
 }
+
+export type AssistantTranscriptInput = {
+  actorId: string;
+  messageId: string;
+  text: string;
+  ts?: Date;
+  mediaCards?: unknown[];
+  bubbles?: Array<{ id: string; text: string }>;
+  eveningDigest?: unknown;
+  morningBriefing?: unknown;
+  highSignal?: boolean;
+};
+
+/**
+ * 主动消息 / 任务结果等「无用户轮」的助手消息落盘（2026-12-01）。
+ *
+ * 这类消息此前只走 WS 直推 + 客户端本地落盘，服务端 WAL 里没有行——
+ * 重装 / 换设备 / 清本地库后，`/api/chat-data/history?full=1` 回填不到，
+ * 对话里就永久消失了。这里把它们按「userText 空 + assistantText」的孤儿轮
+ * 写进 WAL（聊天记录权威源），与普通对话轮同一套历史回填链路。
+ *
+ * 幂等：messageId 稳定（同一提案/任务/简报复用同一 id），WAL 读取按
+ * messageId 去重，重复投递不会产生重复气泡。
+ */
+export function appendAssistantTranscript(input: AssistantTranscriptInput): Promise<void> {
+  const text = (input.text ?? "").trim();
+  if (!text) return Promise.resolve();
+  return getTurnWalService()
+    .append({
+      ts: (input.ts ?? new Date()).toISOString(),
+      actorId: input.actorId,
+      userText: "",
+      assistantText: text,
+      messageId: input.messageId,
+      context: "main",
+      ...(input.highSignal === true ? { highSignal: true } : {}),
+      ...(input.mediaCards && input.mediaCards.length > 0 ? { mediaCards: input.mediaCards } : {}),
+      ...(input.bubbles && input.bubbles.length > 0 ? { bubbles: input.bubbles } : {}),
+      ...(input.eveningDigest ? { eveningDigest: input.eveningDigest } : {}),
+      ...(input.morningBriefing ? { morningBriefing: input.morningBriefing } : {}),
+    })
+    .catch(() => {
+      /* 留底失败不影响消息投递主链路 */
+    });
+}

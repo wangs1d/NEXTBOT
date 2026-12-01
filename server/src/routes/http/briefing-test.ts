@@ -190,6 +190,17 @@ export function registerEveningDigestTestRoutes(
         payload: { sessionId, narrationText: digest.narrationText, digest },
       }),
     );
+    if (sent) {
+      // 手动补推与到点推送同口径落 WAL（2026-12-01）：重装/换设备后历史
+      // 回填仍能看到这张明日预览卡。
+      const { appendAssistantTranscript } = await import("../../services/turn-wal-service.js");
+      void appendAssistantTranscript({
+        actorId: sessionId,
+        messageId: `evening-digest-${digest.date}`,
+        text: digest.narrationText,
+        eveningDigest: digest,
+      });
+    }
 
     return {
       ok: true,

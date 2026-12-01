@@ -210,9 +210,10 @@ export function registerChatDataRoutes(
               // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）。
               ts: turn.ts == null ? null : turn.ts + 1,
             };
-            // 普通轮次的 WAL messageId 是用户消息锚；只有无用户锚的明日预览
-            // 需要把它作为助手卡 id，避免历史回填与 push 落泡去重失效。
-            if (turn.eveningDigest && turn.clientMessageId) {
+            // 无用户锚的助手轮（主动消息/任务结果/明日预览/早安简报）：
+            // WAL messageId 就是该助手消息自身的 id，回填时透传，客户端按 id
+            // 与实时落泡精确去重（2026-12-01 泛化：不再只限 eveningDigest）。
+            if (!turn.userText && turn.clientMessageId) {
               assistantItem.messageId = turn.clientMessageId;
             }
             // 早安简报轮（2026-11-29 落聊天流定稿）：无用户锚，WAL messageId
