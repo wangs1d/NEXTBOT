@@ -17,6 +17,7 @@ import test from "node:test";
 
 const { BillParcelLedger } = await import("../src/services/bill-parcel-ledger.js");
 const { registerDynamicsRoutes } = await import("../src/routes/http/dynamics.js");
+const { resolveMonthlyWindow } = await import("../src/services/monthly-bill-summary.js");
 
 const ACTOR = "u-dynamics";
 
@@ -64,15 +65,16 @@ function addBill(
 
 test("账单明细与月报同一个自然月窗口：30 天窗里的上月末账单不混进来", async () => {
   const ledger = makeLedger();
-  const now = new Date();
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  // 本月条目：月首 +1h（无论今天几号都在本月窗口内）
-  const inMonth = monthStart + 60 * 60 * 1000;
-  // 上月末最后一毫秒：一定落在「30 天滚动窗」内，但绝不属于本月
-  const lastMonthEnd = monthStart - 1;
+  // 窗口直接用服务端自己的口径算：平时=本月进行中，**每月 1 号锚定到上一整月
+  // 完整版**。此前硬编码「本月=当前月」，测试在 1 号必挂（窗口其实是上月）。
+  const w = resolveMonthlyWindow(new Date());
+  // 窗口内条目：窗口首 +1h（永远落在窗口内）
+  const inWindow = w.from + 60 * 60 * 1000;
+  // 窗口前一毫秒：绝不属于月报窗口（在非 1 号还正好是「上月末」）
+  const beforeWindow = w.from - 1;
 
-  addBill(ledger, "bill-this-month", "本月 · 咖啡", inMonth);
-  addBill(ledger, "bill-last-month", "上月 · 外卖", lastMonthEnd);
+  addBill(ledger, "bill-this-month", "本月 · 咖啡", inWindow);
+  addBill(ledger, "bill-last-month", "上月 · 外卖", beforeWindow);
 
   const app = makeApp(ledger);
   try {
@@ -84,14 +86,14 @@ test("账单明细与月报同一个自然月窗口：30 天窗里的上月末�
     const body = res.json() as Record<string, any>;
 
     const titles = (body.bills.recent as Array<Record<string, unknown>>).map((e) => e.title);
-    assert.deepEqual(titles, ["本月 · 咖啡"], "明细只应含本月账单");
+    assert.deepEqual(titles, ["本月 · 咖啡"], "明细只应含月报窗口内的账单");
     assert.ok(
       !(body.bills.recent as Array<Record<string, unknown>>).some((e) => e.id === "bill-last-month"),
-      "上月末的账单不得进入「X月小结」的明细",
+      "窗口外的账单不得进入「X月小结」的明细",
     );
 
     // 明细窗口 = 月报窗口（客户端据此渲染标题，两边必须同一个 from/to）
-    assert.equal(body.monthly.from, monthStart);
+    assert.equal(body.monthly.from, w.from);
     assert.ok(
       (body.bills.recent as Array<Record<string, unknown>>).every((e) => {
         const at = Number(e.occurredAt);

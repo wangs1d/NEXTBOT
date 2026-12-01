@@ -253,7 +253,7 @@ export class WatchTaskWatcher {
       this.deps.submitProposal({
         proposalId: `wt_${fingerprint}`,
         actorId,
-        kind: "watch_task_hit",
+        kind: "life_reminder",
         tier: "must", // 用户点名要盯的事 = 用户自己下的单，绕过社交预算
         importance: "high",
         dedupKey: `watch_task:${task.id}:${fingerprint}`,

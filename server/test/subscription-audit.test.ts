@@ -120,6 +120,28 @@ test("confirmSubscription：手动登记新订阅（无候选时新建）", asyn
   assert.equal(record.merchant, "iCloud");
 });
 
+test("confirmSubscription：只带 subscriptionId 确认候选，字段沿用识别现值", async () => {
+  const { finance, audit } = await makeFixture();
+  await finance.importTransactions(ACTOR, [
+    { id: "c1", date: dayOffset(62), amount: 25, type: "expense", category: "娱乐", merchant: "B站大会员" },
+    { id: "c2", date: dayOffset(32), amount: 25, type: "expense", category: "娱乐", merchant: "B站大会员" },
+    { id: "c3", date: dayOffset(2), amount: 25, type: "expense", category: "娱乐", merchant: "B站大会员" },
+  ]);
+  await audit.refreshCandidates(ACTOR);
+  const list = await audit.listSubscriptions(ACTOR);
+  assert.equal(list[0].status, "candidate");
+
+  // 动态页确认弹窗的形态：不传 merchant/amount/periodDays
+  const confirmed = await audit.confirmSubscription(ACTOR, {
+    subscriptionId: list[0].id,
+  });
+  assert.ok(confirmed);
+  assert.equal(confirmed.status, "confirmed");
+  assert.equal(confirmed.merchant, "B站大会员");
+  assert.equal(confirmed.amount, 25);
+  assert.equal(confirmed.periodDays, 30);
+});
+
 test("updateSubscription：used/cancel/reactivate/set_renewal", async () => {
   const { audit } = await makeFixture();
   const sub = await audit.confirmSubscription(ACTOR, {

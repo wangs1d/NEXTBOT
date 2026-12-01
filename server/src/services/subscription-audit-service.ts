@@ -91,9 +91,13 @@ export interface SubscriptionRecord {
 /** 订阅记录归一化输入（confirm / 手动登记 / 批量导入共用） */
 export interface SubscriptionConfirmInput {
   subscriptionId?: string;
-  merchant: string;
-  amount: number;
-  periodDays: number;
+  /**
+   * 商户名。只带 subscriptionId 确认候选时可缺省——沿用记录现值
+   * （候选本就从识别数据里长出来，动态页确认弹窗的批量确认走这个形态）。
+   */
+  merchant?: string;
+  amount?: number;
+  periodDays?: number;
   nextRenewalDate?: string;
   category?: FinanceCategory;
   note?: string;
@@ -440,33 +444,53 @@ export class SubscriptionAuditService {
     const merchant = String(input.merchant ?? "").trim();
     const amount = Number(input.amount);
     const periodDays = clampPeriod(Number(input.periodDays));
-    if (!merchant) return null;
-    if (!Number.isFinite(amount) || amount <= 0) return null;
-    if (!Number.isFinite(periodDays)) return null;
 
     const records = await this.loadRecords(actorId);
-    const key = normalizeMerchant(merchant);
+    const key = merchant ? normalizeMerchant(merchant) : "";
     let record =
       (input.subscriptionId
         ? records.find((r) => r.id === input.subscriptionId)
         : undefined) ??
-      records.find((r) => normalizeMerchant(r.merchant) === key);
+      (merchant
+        ? records.find((r) => normalizeMerchant(r.merchant) === key)
+        : undefined);
+
+    // 只带 subscriptionId 的确认（动态页「疑似订阅」批量确认入口）：
+    // 未给的字段沿用记录现值——候选本来就是从识别数据里长出来的。
+    if (record) {
+      if (!merchant) {
+        input = { ...input, merchant: record.merchant };
+      }
+      if (!Number.isFinite(amount) || amount <= 0) {
+        input = { ...input, amount: record.amount };
+      }
+      if (!Number.isFinite(periodDays)) {
+        input = { ...input, periodDays: record.periodDays };
+      }
+    }
+    const finalMerchant = String(input.merchant ?? "").trim();
+    const finalAmount = Number(input.amount);
+    const finalPeriod = clampPeriod(Number(input.periodDays));
+    if (!finalMerchant) return null;
+    if (!Number.isFinite(finalAmount) || finalAmount <= 0) return null;
+    if (!Number.isFinite(finalPeriod)) return null;
+
     const nowIso = this.now().toISOString();
     if (!record) {
       record = {
         id: randomUUID(),
-        merchant,
-        amount,
-        periodDays,
+        merchant: finalMerchant,
+        amount: finalAmount,
+        periodDays: finalPeriod,
         status: "confirmed",
         createdAt: nowIso,
         updatedAt: nowIso,
       };
       records.push(record);
     }
-    record.merchant = merchant;
-    record.amount = amount;
-    record.periodDays = periodDays;
+    record.merchant = finalMerchant;
+    record.amount = finalAmount;
+    record.periodDays = finalPeriod;
     record.status = "confirmed";
     if (input.nextRenewalDate) record.nextRenewalDate = input.nextRenewalDate;
     if (input.category) record.category = input.category;

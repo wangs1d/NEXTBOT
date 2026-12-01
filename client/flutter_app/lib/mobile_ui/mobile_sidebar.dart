@@ -262,13 +262,40 @@ class MobileSidebarState extends State<MobileSidebar> {
         right: false,
         child: Padding(
           padding: const EdgeInsets.only(bottom: 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: Stack(
             children: <Widget>[
-              _buildAccountCard(p),
+              // 深色卡背后不垫任何可糊物（用户裁决）：纯透明黑玻璃自成立。
+              // 亮色白玻璃的「可糊物」：抽屉顶部的白光晕，供 BackdropFilter
+              // 采样——纯色底上盖玻璃等于没糊。
+              if (!dark)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: 200,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: RadialGradient(
+                        center: const Alignment(-0.4, -1.3),
+                        radius: 1.6,
+                        colors: <Color>[
+                          Colors.white.withValues(alpha: 0.85),
+                          Colors.white.withValues(alpha: 0.0),
+                        ],
+                        stops: const <double>[0.0, 0.72],
+                      ),
+                    ),
+                  ),
+                ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _buildAccountCard(p),
               _buildSectionLabel(p),
               Expanded(child: _buildList(p)),
               _buildDock(p),
+              ],
+            ),
             ],
           ),
         ),
@@ -277,7 +304,11 @@ class MobileSidebarState extends State<MobileSidebar> {
     return panel;
   }
 
-  /// 顶部账号卡：头像 + 名字一行，下方四个功能入口。
+  /// 顶部账号卡：头像 + 名字一行，下方五个功能入口。
+  ///
+  /// 背景 = 半透明磨砂玻璃（黑白灰，无彩色）：ClipRRect + BackdropFilter。
+  /// 深色 = 纯黑半透明（黑 35%，无白色提亮：无渐变/无高光棱线/无光晕）；
+  /// 亮色 = 白玻璃（白 60%→34% 渐变 + 顶棱高光 + 卡后白光晕供糊化）。
   Widget _buildAccountCard(MobilePalette p) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     final String actorId = ApiConfig.effectiveActorId;
@@ -287,15 +318,24 @@ class MobileSidebarState extends State<MobileSidebar> {
     final String initial =
         displayName.isEmpty ? "U" : displayName.characters.first.toUpperCase();
     final Color fg = dark ? const Color(0xFFE8E9EE) : p.textPrimary;
+    // 头像兜底球黑白灰：亮色黑底白字，深色深灰底亮字（无白色提亮）。
     final Widget avatarFallback = Container(
       width: 48,
       height: 48,
-      decoration: BoxDecoration(color: p.accent, shape: BoxShape.circle),
+      decoration: BoxDecoration(
+        color: dark
+            ? const Color(0xFF262626)
+            : const Color(0xFF1A1A1A),
+        shape: BoxShape.circle,
+        border: dark
+            ? Border.all(color: const Color(0xFF3A3A3A))
+            : null,
+      ),
       alignment: Alignment.center,
       child: Text(
         initial,
         style: TextStyle(
-          color: p.onAccent,
+          color: dark ? const Color(0xFFE8E9EE) : Colors.white,
           fontSize: 18,
           fontWeight: FontWeight.w600,
         ),
@@ -303,89 +343,165 @@ class MobileSidebarState extends State<MobileSidebar> {
     );
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        // 深色卡底比抽屉底(#121212)亮一档，卡片才能浮起来。
-        color: dark ? const Color(0xFF1F2025) : p.surface,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: dark ? Colors.white.withValues(alpha: 0.06) : p.divider,
-        ),
+        // 亮色玻璃卡的柔影必须画在裁剪外层（ClipRRect 会把阴影裁掉）。
+        // 勾边不在外层画：decoration 先画、child 后画，半透明卡面会盖在
+        // 线上导致深浅不匀 + 内外两层圆弧圆心错位出现溢出脏边。
+        boxShadow: dark
+            ? null
+            : <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.08),
+                  blurRadius: 24,
+                  offset: const Offset(0, 8),
+                ),
+              ],
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              UserAvatar(
-                url: UserAvatarApi.resolveUrl(_avatarPath),
-                size: 48,
-                fallback: avatarFallback,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  displayName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontFamily: "HarmonyOS Sans SC",
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: fg,
+      child: ClipRRect(
+        // 勾边已移入最内层 Stack 顶层绘制，与裁剪同半径即可完整闭环。
+        borderRadius: BorderRadius.circular(20),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: Container(
+            decoration: BoxDecoration(
+              // 深色 = 液态玻璃：黑 8% 压底 + 斜向灰阶流光（左上微亮 →
+              // 右下沉黑），背后不垫任何东西，质感全在卡面自身。
+              // 亮色 = 白玻璃渐变。
+              color: dark ? Colors.black.withValues(alpha: 0.08) : null,
+              gradient: dark
+                  ? const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: <Color>[
+                        Color(0x1AFFFFFF),
+                        Color(0x05FFFFFF),
+                        Color(0x14000000),
+                      ],
+                      stops: <double>[0.0, 0.55, 1.0],
+                    )
+                  : LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        Colors.white.withValues(alpha: 0.60),
+                        Colors.white.withValues(alpha: 0.34),
+                      ],
+                    ),
+            ),
+            child: Stack(
+              children: <Widget>[
+                // 液态玻璃的内顶缘折射光：1px 极淡亮线（深色白 16%）。
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  child: Container(
+                    height: 1,
+                    color: dark
+                        ? Colors.white.withValues(alpha: 0.16)
+                        : Colors.white,
                   ),
                 ),
-              ),
-            ],
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          UserAvatar(
+                            url: UserAvatarApi.resolveUrl(_avatarPath),
+                            size: 48,
+                            fallback: avatarFallback,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: "HarmonyOS Sans SC",
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: fg,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 18),
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: _QuickAction(
+                              // 主流做法：外观 / 显示与亮度统一用太阳，22px 下辨识度最高。
+                              icon: Icons.light_mode_outlined,
+                              label: "外观",
+                              color: fg,
+                              onTap: widget.onOpenAppearance,
+                            ),
+                          ),
+                          Expanded(
+                            child: _QuickAction(
+                              // 与「我的」页能力连接行同一图标，保持视觉一致。
+                              icon: Icons.link_rounded,
+                              label: "能力连接",
+                              color: fg,
+                              onTap: widget.onOpenCapabilities,
+                            ),
+                          ),
+                          Expanded(
+                            child: _QuickAction(
+                              icon: Icons.account_balance_wallet_outlined,
+                              label: "充值",
+                              color: fg,
+                              onTap: widget.onOpenRecharge,
+                            ),
+                          ),
+                          Expanded(
+                            child: _QuickAction(
+                              icon: Icons.feedback_outlined,
+                              label: "反馈",
+                              color: fg,
+                              onTap: widget.onOpenFeedback,
+                            ),
+                          ),
+                          Expanded(
+                            child: _QuickAction(
+                              icon: Icons.settings_outlined,
+                              label: "设置",
+                              color: fg,
+                              onTap: widget.onOpenSettings,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                // 勾边画在 Stack 最顶层（内容之上、裁剪之内、与裁剪同半径）：
+                // 深色 = 黑色勾边做内嵌立体感；亮色 = 白描边。整圈一次闭环，
+                // 不被半透明卡面盖花，圆角处无断口无溢出。
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: dark
+                              ? Colors.black.withValues(alpha: 0.55)
+                              : Colors.white.withValues(alpha: 0.95),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 18),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: _QuickAction(
-                  // 主流做法：外观 / 显示与亮度统一用太阳，22px 下辨识度最高。
-                  icon: Icons.light_mode_outlined,
-                  label: "外观",
-                  color: fg,
-                  onTap: widget.onOpenAppearance,
-                ),
-              ),
-              Expanded(
-                child: _QuickAction(
-                  // 与「我的」页能力连接行同一图标，保持视觉一致。
-                  icon: Icons.link_rounded,
-                  label: "能力连接",
-                  color: fg,
-                  onTap: widget.onOpenCapabilities,
-                ),
-              ),
-              Expanded(
-                child: _QuickAction(
-                  icon: Icons.account_balance_wallet_outlined,
-                  label: "充值",
-                  color: fg,
-                  onTap: widget.onOpenRecharge,
-                ),
-              ),
-              Expanded(
-                child: _QuickAction(
-                  icon: Icons.feedback_outlined,
-                  label: "反馈",
-                  color: fg,
-                  onTap: widget.onOpenFeedback,
-                ),
-              ),
-              Expanded(
-                child: _QuickAction(
-                  icon: Icons.settings_outlined,
-                  label: "设置",
-                  color: fg,
-                  onTap: widget.onOpenSettings,
-                ),
-              ),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }

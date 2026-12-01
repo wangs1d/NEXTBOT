@@ -155,7 +155,6 @@ import {
   initDailyChatSyncService,
   getDailyChatSyncService,
 } from "../services/daily-chat-sync-service.js";
-import { ProactiveAgentCenter } from "../services/proactive-agent-center.js";
 import { ProactiveOutboundMessageService } from "../services/proactive-outbound-message-service.js";
 import {
   ArrivalMonitorService,
@@ -173,7 +172,6 @@ import { registerVoiceDuplexWsRoute } from "../ws/voice-duplex-route.js";
 import type { TravelTicketProvider } from "../services/booking/providers/travel-ticket-provider.js";
 import { LifeSignalHubService } from "../services/life-signal-hub-service.js";
 import { AnticipationEngineService } from "../services/anticipation-engine-service.js";
-import { ProactiveLifeRuntimeService } from "../services/proactive-life-runtime-service.js";
 import { HookBus, setHookBus } from "../services/hooks/index.js";
 import { WebhookService } from "../services/webhook/index.js";
 import { AgentPairingService } from "../services/agent-pairing-service.js";
@@ -536,7 +534,6 @@ import {
 } from "../proactivity/context-snapshot.js";
 import { listFollowUps } from "../services/followup-store.js";
 import { intelTierFor } from "../proactivity/intel/intel-tier.js";
-import { TopicDismissTracker } from "../proactivity/topic-dismiss-tracker.js";
 // ─── 五层主动性架构（传感→评估→仲裁→目标→表达）───
 import { registerFeeder } from "../proactivity/sensors/kernel.js";
 import type { ScreenFocusKind, Signal } from "../proactivity/sensors/types.js";
@@ -607,6 +604,10 @@ import { BoardCompleteActions } from "../proactivity/board-complete-actions.js";
 import { ScheduleAssertionStore } from "../proactivity/branches/schedule-assertion-store.js";
 import { WatchTaskStore } from "../proactivity/branches/watch-tasks.js";
 import { IntelService } from "../proactivity/intel/intel-service.js";
+import {
+  bridgeSensorKernelToIntel,
+  ContentSourceRegistry,
+} from "../proactivity/intel/content-source-registry.js";
 import { createIntelJudge } from "../proactivity/intel/intel-judge.js";
 import { createIntelComposer } from "../proactivity/intel/intel-compose.js";
 import { WatchBoard } from "../services/watch-board.js";
@@ -3661,45 +3662,17 @@ export async function createAppServices(
 
   // ─── Brain Center 开关 ───
   // BRAIN_CENTER_ENABLED 未设置或非 "0"/"false"/"off" → 默认启用 brain
-  // 启用 brain 时：旧 ProactiveAgentCenter.start() / ProactiveLifeRuntimeService.start()
-  //   默认不调用（由 ProactionCortex 接管），除非 BRAIN_PROACTION_LEGACY=1
-  // 关闭 brain 时：旧路径完全保持现状
+  // （旧 ProactiveAgentCenter / ProactiveLifeRuntimeService 已删，2026-12-01 出口统一：
+  //   主动开口唯一出口 = ProactivePipeline，brain 关闭时没有备胎）
   const brainEnabled = !["0", "false", "off"].includes(
     (process.env.BRAIN_CENTER_ENABLED ?? "").trim().toLowerCase(),
   );
   const brainNeuroEnabled = !["0", "false", "off"].includes(
     (process.env.BRAIN_NEURO_ENABLED ?? "").trim().toLowerCase(),
   );
-  const legacyProaction = ["1", "true", "on"].includes(
-    (process.env.BRAIN_PROACTION_LEGACY ?? "").trim().toLowerCase(),
-  );
-
-  const proactiveLifeRuntimeService = new ProactiveLifeRuntimeService(
-    lifeSignalHubService,
-    anticipationEngineService,
-    proactiveOutbound,
-    userPersonalizationService,
-    (actorId) => Boolean(wsConnectionRegistry.get(actorId)),
-    moodInferenceService,
-  );
-  if (!brainEnabled) {
-    proactiveLifeRuntimeService.start();
-  }
-  const proactiveCenter = new ProactiveAgentCenter(
-    externalChat,
-    promptContextBuilder,
-    proactiveOutbound,
-    userPersonalizationService,
-    (actorId) => Boolean(wsConnectionRegistry.get(actorId)),
-  );
-  if (!brainEnabled) {
-    proactiveCenter.start();
-  }
 
   // ─── Brain Center 装配 ───
   // 启用 brain 时：实例化四皮层、注册子系统、注入 prompt builder、启动。
-  // 关闭 brain 时（BRAIN_CENTER_ENABLED=0）：整个 brain/ 模块不实例化、不启动，
-  //   旧路径完全保留（proactiveCenter / proactiveLifeRuntimeService 已在上面 start）。
   let brainCenter: BrainCenter | null = null;
   // synapseBus 在 brainNeuroEnabled 块内创建；此处预先声明，
   // 供 brainEnabled 块内的主动决策闭环在 neuro 未启用时降级为 null。
@@ -3795,7 +3768,7 @@ export async function createAppServices(
     // （brain 关闭时传感器无数据源，静默空转，其余维度不受影响）
     rhythmSleepSensor?.bindSource(awarenessCortex);
 
-    // ProactionCortex：注册 contact policy + awareness + legacy 主动服务（仅 BRAIN_PROACTION_LEGACY=1）
+    // ProactionCortex：注册 contact policy + awareness（legacy 主动服务已删，2026-12-01）
     const proactiveContactPolicyService = new ProactiveContactPolicyService();
     proactionCortex.registerContactPolicy(proactiveContactPolicyService);
     // B3: 注入 AwarenessCortex，让 disturb 评分感知用户活动状态（busy/sleeping/just_off_work）
@@ -3809,11 +3782,7 @@ export async function createAppServices(
     awarenessCortex.registerSemanticInferrer(new SemanticAwarenessInferrerImpl());
     // 端到端认知装配（registerMemory + registerEndToEndMaker + registerCognitiveEngine）
     // 已移到 memoryCortex 声明之后（见 brainNeuroEnabled 块内），避免作用域问题
-    if (legacyProaction) {
-      proactionCortex.registerLegacyProactiveAgentCenter(proactiveCenter);
-      proactionCortex.registerLegacyProactiveLifeRuntime(proactiveLifeRuntimeService);
-      proactionCortex.setShadowMode(true);
-    }
+    // （legacy 主动服务与 BRAIN_PROACTION_LEGACY 已删，2026-12-01 出口统一）
 
     // 注册皮层到 BrainCenter
     brainCenter.registerCapability(capabilityCortex);
@@ -3868,13 +3837,14 @@ export async function createAppServices(
 
     // ─── 主动决策执行器：已移交 proactivity 模块（proactive-outreach-executor.ts）───
     // bootstrap 只做接线：BrainCenter 决策 speak 后，由执行器完成「主动做事 + 话术生成 + 投递」。
-    // brainCenter / synapseBus 以 getter 传入：两者在下方装配段才赋值，执行时才取值。
+    // brainCenter 以 getter 传入：装配段才赋值，执行时才取值。
+    // speakDirect 走 proactivePipelineRef 晚绑定（管道在下方装配段创建，箭头函数惰性求值无 TDZ）。
     const executeProactiveOutreach = createProactiveOutreachExecutor({
       externalChat: () => externalChat,
       toolRegistry,
       brainCenter: () => brainCenter,
-      synapseBus: () => synapseBus,
-      proactiveOutbound,
+      speakDirect: (p) =>
+        proactivePipelineRef.current?.speakDirect(p) ?? { delivered: false, pushed: false },
       // 顺嘴搭车：low 级主动消息挂起等下一轮对话织入（与 hub 共享同一队列实例）
       turnAsideQueue,
       // 死信闸：全设备离线时放弃话术生成（省 LLM 调用，不产生假台账）
@@ -5368,13 +5338,18 @@ export async function createAppServices(
     join(getDataDir(), "proactivity", "attention.json"),
   );
   const reachChannels: ReachChannelDeps = {
-    // L2 对话气泡：synapseBus（WS + MessageHub 离线降级）→ wsRegistry 直推兜底
+    // L2 对话气泡：synapseBus（WS 直投 + MessageHub 离线落箱补投）→ wsRegistry 直推兜底。
+    // 返回值=真实送达判据（出口统一 2026-12-01）：MessageHub 落箱只是补投登记，
+    // 不算送达——返回 false 让 ReachRouter 走手机系统推送兜底（此前恒 true，
+    // 兜底是死代码，告知类 attention 事件手机离线时一条推送都收不到）。
     sendChat: async (actorId, payload) => {
       if (synapseBus) {
         await synapseBus.sendToUser(actorId, payload);
-        return true;
+      } else {
+        wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
       }
-      return wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
+      const conns = wsConnectionRegistry.getOnlineDeviceClasses(actorId);
+      return conns.length > 0;
     },
     // L3 弹窗卡（reminder_popup：客户端弹需点掉的对话框）
     sendPopup: (actorId, payload) =>
@@ -6809,6 +6784,29 @@ export async function createAppServices(
     `[Bootstrap] 跨源统一采集库 ${sourceStore.enabled() ? "已启用" : "已关闭（SENSOR_SOURCE_STORE=0）"}；` +
       `外部信源收编 mail=${!sensorFabricDisabled("MAIL")} ics=${!sensorFabricDisabled("ICS")} finance=${!sensorFabricDisabled("FINANCE")}`,
   );
+  // ─── 内容源动态接入（2026-12-01，Muse 对齐件）───
+  // 信号桥：任何传感器/feeder 的内容类信号（finance/schedule/file/shopping/weather/
+  // call_log，白名单与排他理由见 content-source-registry.ts）带自然语言 delta 自动进
+  // 情报面板——传感器注册即接入，不必再各写开口旁路；闸口/判断/频控全在 intel 链。
+  // 轮询注册表：无传感器的内容源（RSS/订阅页/API…）运行时 registerSource 即接入，
+  // 游标落盘、按 cadence 拉取，失败退避重试。诊断面 GET /api/proactivity/intel-sources。
+  const intelBridge = bridgeSensorKernelToIntel(sensorKernel, {
+    ingest: (input) => intelService.ingest(input),
+  });
+  const contentSourceRegistry = new ContentSourceRegistry({
+    dataPath: proactivityFabricPath,
+    ingest: (input) => intelService.ingest(input),
+    actors: () => {
+      const ids = new Set(proactivityHub.exportActors().map((a) => a.actorId));
+      const primary = primaryActor();
+      if (primary) ids.add(primary);
+      return [...ids];
+    },
+  });
+  contentSourceRegistry.start();
+  console.log(
+    "[Bootstrap] 内容源动态接入已装配（内核信号桥 → 情报面板；轮询源注册表 60s 巡检）",
+  );
   // 思考档位学习（2026-11-12）：启动即加载历史延迟曲线，决定每个模型下发哪一档。
   // 换模型后「莫名变慢」的第一现场就在这里——隐性陷阱（不下发档位反而更慢）用
   // warn 级别打出来，别等用户抱怨才人肉排查。统计文件缺失/损坏都只降级为空表。
@@ -7656,9 +7654,6 @@ export async function createAppServices(
     governor: proactivityGovernor,
     suppression: proactivitySuppressionStore,
     presence: proactivityPresence,
-    // 话题级 dismiss 追踪（2026-10-01）：同话题连续划掉 3 条 → 投「要不要少提这类」建议；
-    // 真正的静音仍只走用户明说（proactivity.feedback mute_topic / 抑制表）
-    topicDismiss: new TopicDismissTracker({ dataPath: join(getDataDir(), "proactivity") }),
     // 共享发现层（2026-10-19）：所有触发源的唯一收口——write/composeBeforeOpen/noteSpoken
     // 都在管道这一个入口发生（messageWatch / 到点提醒 / 早报 / wellness 等直接调
     // submitProposal 的旁路，从此结构性走共享层，不必各自打补丁）。
@@ -7786,6 +7781,11 @@ export async function createAppServices(
     // 「通知即界面」：离线推送路径同样签发动作意图（厂商通知带不了按钮，
     // 但点开通知能进 App 处理这个决策——降级路径共用同一套语义）
     actionIntents: actionIntentService,
+    // 灰区覆盖（出口统一 2026-12-01）：投递成功 ≠ 手机收到。桌面在线、手机离线
+    // 且人不在手机上时，补一次系统推送（与普通回复的镜像行为对齐）。
+    isMobileOnline: (actorId) =>
+      wsConnectionRegistry.getOnlineDeviceClasses(actorId).includes("mobile"),
+    phoneGradeOf: (actorId) => proactivityPresence.phoneGrade(actorId),
     // 升级链已斩断（2026-11-05 定调）：不再给 critical 提案挂 escalate 钩子——
     // 送达 ≠ 被看到 的兜底改由送达确认与重连补投承担，电话仅保留为显式触达级别。
   });
@@ -8219,6 +8219,12 @@ export async function createAppServices(
       intel: () => intelService.status(),
       intelReview: (actorId?: string) =>
         intelService.evaluate(actorId ?? primaryActor() ?? "local_user"),
+      // 内容源动态接入（2026-12-01 Muse 对齐件）：信号桥统计 + 轮询源清单
+      intelSources: () => ({
+        bridge: intelBridge.stats(),
+        registry: contentSourceRegistry.list(),
+      }),
+      intelSourcePoll: () => contentSourceRegistry.tick(),
       // 票务邮件规则漏检埋点（2026-10-11）：预筛命中却零产出 → 计数 + 最近样本。
       // 这是"要不要换 LLM 兜底"的决策数据面（当前 total 恒为 0 表示规则没漏）。
       mailTicketMissStats: () => mailScheduleBridge.missStats(),
@@ -8339,10 +8345,12 @@ export async function createAppServices(
         }),
       emitDeviceSignal: (input) => {
         // 每个物理设备 sensorId 一个推送型 feeder（重复注册自动覆盖），信号进
-        // 统一内核：去重/落盘/面板计数与内置传感器完全同权
+        // 统一内核：去重/落盘/面板计数与内置传感器完全同权。
+        // 2026-12-01：stream/delta 可带——内容类流（桥白名单）+ delta 的信号
+        // 经信号桥自动进情报面板做 LLM 分诊（第三方内容源统一上行口）。
         let emit = deviceFeeders.get(input.sensorId);
         if (!emit) {
-          emit = registerFeeder(sensorKernel, input.sensorId, "device");
+          emit = registerFeeder(sensorKernel, input.sensorId, (input.stream ?? "device") as Parameters<typeof registerFeeder>[2]);
           deviceFeeders.set(input.sensorId, emit);
         }
         const at = input.at ?? Date.now();
@@ -8350,7 +8358,9 @@ export async function createAppServices(
           actorId: input.actorId,
           at,
           fingerprint: input.fingerprint ?? `device:${input.sensorId}:${input.kind}:${at}`,
-          salience: input.salience ?? "low",
+          salience: input.salience ?? (input.delta ? "medium" : "low"),
+          ...(input.delta ? { delta: input.delta } : {}),
+          ...(input.eventKey ? { eventKey: input.eventKey } : {}),
           payload: { kind: input.kind, ...(input.payload ?? {}) },
         });
         return { ok: true };
@@ -8419,7 +8429,6 @@ export async function createAppServices(
     agentPulseCheck: (opts) => agentPulseService.check(opts),
     lifeSignalHubService,
     marketSignalService,
-    proactiveLifeRuntimeService,
     userPersonalizationService,
     webhookService,
     notesService,
@@ -8551,6 +8560,7 @@ export async function createAppServices(
     worldBoard.flush();
     sensorKernel.stop();
     intelService.stop();
+    contentSourceRegistry.stop();
     // 新增子系统：习惯闭环 / 到站监控 / 全双工语音
     habitLoopService.stop();
     arrivalMonitorService.stop();
@@ -8633,7 +8643,6 @@ export async function createAppServices(
     mcpClientService,
     lifeSignalHubService,
     marketSignalService,
-    proactiveLifeRuntimeService,
     hookBus,
     webhookService,
     notesService,

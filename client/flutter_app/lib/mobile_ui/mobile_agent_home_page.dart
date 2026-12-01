@@ -146,46 +146,47 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    return Scaffold(
-      // 2026-12-01 用户定：深色下整页是「磨砂玻璃的黑色」——底色必须跟主壳
-      // 的 #171717 同色（MobileHomePage 那层 ColoredBox），否则推进来时
-      // 会闪一下色差。浅色仍用主题 background。
-      backgroundColor: dark ? MobileTheme.agentHomeDarkBase : MobileTheme.agentHomeLightBase,
-      appBar: _buildTopBar(context, p),
-      body: Stack(
-        children: <Widget>[
-          // 磨砂要「有东西可糊」才成立：纯色底上叠 blur 等于没糊。这里垫一层
-          // 极淡的顶部白光（白 5% → 透明），玻璃面板压上去才有明暗层次，
-          // 又不至于变成一张渐变壁纸。
-          Positioned.fill(child: MobileGlassHalo(dark: dark)),
-          ListView(
-            padding: const EdgeInsets.only(bottom: 28),
-            children: <Widget>[
-              // 2026-12-01 用户定：除了名字胶囊和返回键，下面整块（筛选器 /
-              // 编辑 / 卡片）再往下让一点——顶栏 84 之下原有 16 太贴，眼睛会
-              // 把筛选器读成顶栏的一部分。这里只动这一个数，内部间距不变。
-              const SizedBox(height: 36),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                // Align 给宽约束松绑：ListView 的子项拿到的是「撑满」的紧约束，
-                // 不加这层 SizedBox(width) 会被无视、轨道横贯整屏。
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: _AgentFilterRail(
-                    items: kAgentFilters,
-                    index: _filterIndex,
-                    onChanged: (int i) => setState(() => _filterIndex = i),
-                  ),
+    // 2026-12-01 用户定：底色从**屏幕最顶端**一路铺到底，名字胶囊就落在同一块
+    // 底色里，不再"浮"在另一层上。
+    //
+    // 做法是把底铺在 Scaffold 外面、让 Scaffold 自己透明。反过来（底铺在 body
+    // 里）body 从 AppBar 底下才开始，状态栏和顶栏那一条就是另一个色块，一进页
+    // 就能看见一道横向分界。
+    //
+    // 同时**不**做对话页那种「内容滚到名字下面 + 顶部半影遮罩」：这页内容永远
+    // 从顶栏下方开始，所以不需要遮罩，也就不该有。
+    return MobileGlassBackdrop(
+      dark: dark,
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: _buildTopBar(context, p),
+        body: ListView(
+          padding: const EdgeInsets.only(bottom: 28),
+          children: <Widget>[
+            // 2026-12-01 用户定：除了名字胶囊和返回键，下面整块（筛选器 /
+            // 编辑 / 卡片）再往下让一点——顶栏 84 之下原有 16 太贴，眼睛会
+            // 把筛选器读成顶栏的一部分。这里只动这一个数，内部间距不变。
+            const SizedBox(height: 36),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              // Align 给宽约束松绑：ListView 的子项拿到的是「撑满」的紧约束，
+              // 不加这层 SizedBox(width) 会被无视、轨道横贯整屏。
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _AgentFilterRail(
+                  items: kAgentFilters,
+                  index: _filterIndex,
+                  onChanged: (int i) => setState(() => _filterIndex = i),
                 ),
               ),
-              const SizedBox(height: 24),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: _buildCards(context, p),
-              ),
-            ],
-          ),
-        ],
+            ),
+            const SizedBox(height: 24),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: _buildCards(context, p),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -441,7 +442,6 @@ class _ArchiveCard extends StatelessWidget {
     // 尺寸完全交给外面的 AspectRatio(1)：这里不许写死高宽，否则换屏就扁。
     return MobileGlassPanel(
       radius: BorderRadius.circular(18),
-      blur: 26,
       padding: const EdgeInsets.fromLTRB(13, 13, 13, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

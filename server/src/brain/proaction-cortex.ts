@@ -13,7 +13,7 @@
 //  1. 规则层只做硬闸门和粗筛（policy/安全/阈值/重复抑制），不切片式调 LLM 判相关性。
 //  2. 端到端 LLM 产出 {speak, message, reason}，message 直接写入 BrainDecision.message。
 //  3. 未注入 EndToEndDecisionMaker 时回退规则决策（speak，message 留空交后续话术流程）。
-//  4. 支持 legacy 模式：BRAIN_PROACTION_LEGACY=1 时拉起旧主动服务，cortex 进入 shadow。
+//  4. legacy 模式已删（2026-12-01 出口统一）：BRAIN_PROACTION_LEGACY 置位仅打提示，cortex 始终自主决策。
 //
 // value / disturb 双轨评估：数值仅作规则粗筛 + LLM 参考输入，非硬性数值闸门。
 
@@ -24,9 +24,6 @@ import type {
   MemoryRecallItem,
 } from "./types.js";
 import type { ProactiveContactPolicyService } from "../services/proactive-contact-policy.js";
-import type { ProactiveAgentCenter } from "../services/proactive-agent-center.js";
-import type { ProactiveLifeRuntimeService } from "../services/proactive-life-runtime-service.js";
-
 // ---- 内置权重表 ----------------------------------------------------------
 
 // importance → 权重（0-10）
@@ -37,7 +34,7 @@ const IMPORTANCE_WEIGHT: Record<NonNullable<BrainSignalInput["importance"]>, num
   low: 3,
 };
 
-// 信号 kind → priority 映射（参考 proactive-agent-center.ts 的 BUILTIN_RULES）
+// 信号 kind → priority 映射（沿用旧 ProactiveAgentCenter 的 BUILTIN_RULES 口径（该文件已删））
 const SIGNAL_PRIORITY_MAP: Record<string, number> = {
   transaction_completed: 7,
   task_completed: 6,
@@ -65,7 +62,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-/** 检查是否启用 legacy 模式（旧主动服务接管，cortex 进入 shadow） */
+/** 检查是否启用 legacy 模式（旧主动服务已删，2026-12-01：env 置位仅打提示，无实际效果） */
 function isLegacyEnabled(): boolean {
   const raw = process.env.BRAIN_PROACTION_LEGACY?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "on";
@@ -273,8 +270,6 @@ export class ProactionCortex {
   /** 端到端决策器：一次 LLM 调用完成"要不要说 + 说什么" */
   private endToEndMaker: EndToEndDecisionMaker | null = null;
   private contactPolicy: ProactiveContactPolicyService | null = null;
-  private legacyAgentCenter: ProactiveAgentCenter | null = null;
-  private legacyLifeRuntime: ProactiveLifeRuntimeService | null = null;
   /** ActionExecutor：决策后直接执行环境控制类动作 */
   private actionExecutor: ActionExecutorLike | null = null;
 
@@ -324,18 +319,6 @@ export class ProactionCortex {
     console.log("[ProactionCortex] 已注册 ContactPolicy");
   }
 
-  /** 注册旧 ProactiveAgentCenter（仅 legacy 模式启用） */
-  registerLegacyProactiveAgentCenter(svc: ProactiveAgentCenter): void {
-    this.legacyAgentCenter = svc;
-    console.log("[ProactionCortex] 已注册 LegacyProactiveAgentCenter");
-  }
-
-  /** 注册旧 ProactiveLifeRuntimeService（仅 legacy 模式启用） */
-  registerLegacyProactiveLifeRuntime(svc: ProactiveLifeRuntimeService): void {
-    this.legacyLifeRuntime = svc;
-    console.log("[ProactionCortex] 已注册 LegacyProactiveLifeRuntime");
-  }
-
   /** 注册 ActionExecutor：让决策后能直接执行环境控制类动作（创建日程等） */
   registerActionExecutor(executor: ActionExecutorLike): void {
     this.actionExecutor = executor;
@@ -356,11 +339,9 @@ export class ProactionCortex {
       return;
     }
     if (isLegacyEnabled()) {
-      // legacy 模式：拉起旧服务，cortex 进入 shadow（只记录不发送）
-      console.log("[ProactionCortex] legacy 模式启用，拉起旧主动服务");
-      this.legacyAgentCenter?.start();
-      this.legacyLifeRuntime?.start();
-      this.setShadowMode(true);
+      // 旧主动服务已删（2026-12-01 出口统一）：legacy env 置位不再有 fallback，
+      // cortex 始终自主决策（提示一次，便于发现残留配置）
+      console.log("[ProactionCortex] BRAIN_PROACTION_LEGACY 已失效（旧主动服务已删），cortex 自主决策");
     } else {
       // 默认：cortex 自主决策，start 为 no-op
       console.log("[ProactionCortex] cortex 模式启用（自主决策）");
@@ -373,10 +354,6 @@ export class ProactionCortex {
     if (!this.started) {
       console.log("[ProactionCortex] 未启动，跳过 stop");
       return;
-    }
-    if (isLegacyEnabled()) {
-      this.legacyAgentCenter?.stop();
-      this.legacyLifeRuntime?.stop();
     }
     this.started = false;
     console.log("[ProactionCortex] 已停止");

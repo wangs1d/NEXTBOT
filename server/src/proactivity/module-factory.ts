@@ -476,7 +476,7 @@ export function createBranchesLayer(deps: BranchesLayerDeps): BranchesLayer {
         if (p.directText) {
           p.directText = await deps.speechHub
             .speak({
-              kind: "watch_task_hit",
+              kind: "life_reminder",
               sessionId: p.actorId,
               facts: {
                 task: p.detail?.["任务"] ?? p.subject ?? "",

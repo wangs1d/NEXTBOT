@@ -127,7 +127,7 @@ const SLOT_PREFERENCE: Record<string, TouchpointSlotKind[]> = {
   task_followup: ["leave_work", "tomorrow_preview", "midday"],
   ask_you: ["midday", "leave_work", "tomorrow_preview"],
   // 观察/监听/代办结果：告知类，白天为主
-  watch_task_hit: ["midday", "leave_work", "tomorrow_preview"],
+  // （watch_task_hit 已并入 life_reminder，2026-12-01 种类收敛：两者槽位本就相同）
   price_watch_hit: ["midday", "leave_work", "tomorrow_preview"],
   message_watch: ["midday", "leave_work", "tomorrow_preview"],
   background_job: ["midday", "leave_work", "tomorrow_preview"],
@@ -140,7 +140,6 @@ const SLOT_PREFERENCE: Record<string, TouchpointSlotKind[]> = {
   rhythm: ["tomorrow_preview"],
   sleep_boundary: ["tomorrow_preview"],
   drowsy_driving: ["tomorrow_preview"],
-  mute_suggest: ["tomorrow_preview"],
   agent_pulse: ["midday", "leave_work", "tomorrow_preview"],
   // 情报（2026-11-25 接缝 3）：除 must 外不再即时弹，进白天与收尾时段合并说
   intel: ["midday", "leave_work", "tomorrow_preview"],

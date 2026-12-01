@@ -302,81 +302,82 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    return Scaffold(
-      backgroundColor:
-          dark ? MobileTheme.agentHomeDarkBase : MobileTheme.agentHomeLightBase,
-      appBar: AppBar(
+    // 与首页同款：底色从屏幕最顶端铺到底，Scaffold 自身透明——顶栏和列表
+    // 落在同一块底色里，不会出现"顶栏是另一条"的横向分界。
+    return MobileGlassBackdrop(
+      dark: dark,
+      child: Scaffold(
         backgroundColor: Colors.transparent,
-        forceMaterialTransparency: true,
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        toolbarHeight: 64,
-        centerTitle: true,
-        leading: Padding(
-          padding: const EdgeInsets.only(left: 6, top: 4),
-          child: IconButton(
-            tooltip: "返回",
-            onPressed: () => Navigator.of(context).maybePop(),
-            icon: Icon(Icons.arrow_back_rounded, color: p.textPrimary),
-          ),
-        ),
-        actions: <Widget>[
-          if (widget.kind.canAdd)
-            TextButton(
-              onPressed: _busy ? null : _addEntry,
-              child: Text("新增", style: TextStyle(color: p.textPrimary)),
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          forceMaterialTransparency: true,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          toolbarHeight: 64,
+          centerTitle: true,
+          leading: Padding(
+            padding: const EdgeInsets.only(left: 6, top: 4),
+            child: IconButton(
+              tooltip: "返回",
+              onPressed: () => Navigator.of(context).maybePop(),
+              icon: Icon(Icons.arrow_back_rounded, color: p.textPrimary),
             ),
-        ],
-        title: Text(
-          "${widget.kind.title} · ${widget.agentName}",
-          style: TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.w500,
-            color: p.textPrimary,
           ),
-        ),
-      ),
-      body: Stack(
-        children: <Widget>[
-          // 与首页同款底光：玻璃行要「有东西可糊」，否则只是半透明的灰。
-          Positioned.fill(child: MobileGlassHalo(dark: dark)),
-          if (_loading)
-            Center(
-              child: SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 1.6,
-                  color: p.textMuted,
-                ),
+          actions: <Widget>[
+            if (widget.kind.canAdd)
+              TextButton(
+                onPressed: _busy ? null : _addEntry,
+                child: Text("新增", style: TextStyle(color: p.textPrimary)),
               ),
-            )
-          else if (_groups.isEmpty)
-            _empty(p)
-          else
-            ListView.builder(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
-              itemCount: _groups.length + 1,
-              itemBuilder: (BuildContext ctx, int i) {
-                if (i == 0) {
-                  return Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 0, 4, 18),
-                    child: Text(
-                      widget.kind.blurb,
-                      style: TextStyle(
-                        fontSize: 12,
-                        height: 1.5,
-                        color: p.textMuted,
-                      ),
-                    ),
-                  );
-                }
-                return _groupBlock(p, _groups[i - 1], dark: dark);
-              },
+          ],
+          title: Text(
+            "${widget.kind.title} · ${widget.agentName}",
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w500,
+              color: p.textPrimary,
             ),
-        ],
+          ),
+        ),
+        body: _buildBody(p, dark),
       ),
+    );
+  }
+
+  Widget _buildBody(MobilePalette p, bool dark) {
+    if (_loading) {
+      return Center(
+        child: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(
+            strokeWidth: 1.6,
+            color: p.textMuted,
+          ),
+        ),
+      );
+    }
+    if (_groups.isEmpty) return _empty(p);
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+      itemCount: _groups.length + 1,
+      itemBuilder: (BuildContext ctx, int i) {
+        if (i == 0) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 18),
+            child: Text(
+              widget.kind.blurb,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.5,
+                color: p.textMuted,
+              ),
+            ),
+          );
+        }
+        return _groupBlock(p, _groups[i - 1], dark: dark);
+      },
     );
   }
 
@@ -398,9 +399,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     AgentArchiveGroup g, {
     required bool dark,
   }) {
-    final Color line = dark
-        ? Colors.white.withValues(alpha: 0.07)
-        : const Color(0xFF000000).withValues(alpha: 0.06);
     return Padding(
       padding: const EdgeInsets.only(bottom: 22),
       child: Column(
@@ -430,17 +428,14 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                 ),
               ),
             ),
+          // 板块内部不画分隔线（2026-12-01 用户定）：一组的条目本来就属于同一
+          // 件事，横线把它切成一条条，反而比不用线更碎。板块之间的层级靠组
+          // 标题 + 卡与卡之间的间距表达，够清楚了。
           MobileGlassPanel(
             radius: BorderRadius.circular(16),
             child: Column(
               children: <Widget>[
-                for (int i = 0; i < g.entries.length; i++)
-                  _row(
-                    p,
-                    g.entries[i],
-                    last: i == g.entries.length - 1,
-                    line: line,
-                  ),
+                for (final AgentArchiveEntry e in g.entries) _row(p, e),
               ],
             ),
           ),
@@ -449,22 +444,12 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     );
   }
 
-  Widget _row(
-    MobilePalette p,
-    AgentArchiveEntry e, {
-    required bool last,
-    required Color line,
-  }) {
+  Widget _row(MobilePalette p, AgentArchiveEntry e) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _busy ? null : () => _editEntry(e),
-      child: Container(
-        padding: EdgeInsets.fromLTRB(14, 12, widget.kind.canDelete ? 4 : 14, 12),
-        decoration: BoxDecoration(
-          border: last
-              ? null
-              : Border(bottom: BorderSide(color: line, width: 0.5)),
-        ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(14, 13, widget.kind.canDelete ? 4 : 14, 13),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[

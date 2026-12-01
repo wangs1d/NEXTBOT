@@ -68,6 +68,10 @@ export type ProactivityFabricDeps = {
   intel?: () => unknown;
   /** 立即评审某用户的情报池（诊断/手动唤醒） */
   intelReview?: (actorId?: string) => Promise<unknown> | unknown;
+  /** 内容源动态接入（2026-12-01 Muse 对齐件）：信号桥统计 + 轮询源清单游标 */
+  intelSources?: () => unknown;
+  /** 手动触发一轮轮询源拉取（诊断），返回入板条数 */
+  intelSourcePoll?: () => Promise<number> | number;
   /** 跨源实体检索（"提到三亚的所有来源"）——Muse「汇聚」价值的查询面 */
   sourceFind?: (entity: string, opts?: { since?: number; streams?: string[]; limit?: number }) => unknown;
   /**
@@ -125,11 +129,24 @@ export type ProactivityFabricDeps = {
   callStats?: () => unknown;
   /** 自检来电（?call=1 实拨一通测试电话验证呼叫闭环） */
   testCall?: (actorId: string) => Promise<unknown> | unknown;
-  /** 设备信号上行（家居/手机/可穿戴 → 传感层 feeder） */
+  /** 设备信号上行（家居/手机/可穿戴 → 传感层 feeder）；带 delta 的内容流信号经信号桥进情报面板分诊 */
   emitDeviceSignal?: (input: {
     actorId: string;
     sensorId: string;
     kind: string;
+    /** 信号流（缺省 device）；内容类流 + delta → 信号桥 → 情报面板 LLM 分诊 */
+    stream?: string;
+    /** 状态变化的自然语言描述（内容分诊的原料；缺省纯状态信号不开口） */
+    delta?: string;
+    /**
+     * 跨源事件键：同一件现实事件（银行同笔交易的补发/详情更新）共用一个键 →
+     * 情报面板合并成一条（说过的留墓碑，补发不再重复开口）。
+     */
+    /**
+     * 跨源事件键：同一件现实事件（银行同笔交易的补发/详情更新）共用一个键 →
+     * 情报面板合并成一条（说过的留墓碑，补发不再重复开口）。
+     */
+    eventKey?: string;
     fingerprint?: string;
     salience?: "high" | "medium" | "low";
     payload?: Record<string, unknown>;
@@ -460,6 +477,19 @@ export function registerProactivityPipelineRoutes(
     };
   });
 
+  // GET /api/proactivity/intel-sources —— 内容源动态接入诊断面（2026-12-01 Muse 对齐件）：
+  // 信号桥（内核→情报面板）的入板/过滤统计 + 轮询源注册表清单与游标。
+  app.get("/api/proactivity/intel-sources", async () => {
+    if (!deps.fabric?.intelSources) return { ok: false, error: "intelSources not wired" };
+    return { ok: true, ...(deps.fabric.intelSources() as object) };
+  });
+
+  // POST /api/proactivity/intel-sources/poll —— 手动触发一轮轮询源拉取（诊断）
+  app.post("/api/proactivity/intel-sources/poll", async () => {
+    if (!deps.fabric?.intelSourcePoll) return { ok: false, error: "intelSourcePoll not wired" };
+    return { ok: true, ingested: await deps.fabric.intelSourcePoll() };
+  });
+
   // GET /api/proactivity/sources/find?entity=三亚 —— 跨源实体检索：
   // 一次返回**所有来源**里提到该实体的条目（邮件航班+日历行程+账单酒店可拼图）。
   // 这是 Muse「跨源汇聚」价值的直接查询面，替代过去"逐个服务去问"。
@@ -558,8 +588,12 @@ export function registerProactivityPipelineRoutes(
     return { ok: true, ...base };
   });
 
-  // POST /api/proactivity/device-signal —— 物理设备信号统一上行入口
+  // POST /api/proactivity/device-signal —— 物理设备/第三方内容信号统一上行入口
   // （Flutter 端 WS 复用同一 payload 结构；家居网关/脚本/第三方直接 POST）
+  // 2026-12-01 扩展（统一入口军规）：body 可带 `stream`（缺省 device）与 `delta`
+  // （状态变化的自然语言描述）——带 delta 的内容类信号（finance/schedule/file/
+  // shopping/weather/call_log 白名单）经内核信号桥自动进情报面板做 LLM 分诊，
+  // 值得说的走统一管道主动开口。这是第三方内容源动态接入的唯一上行口。
   app.post("/api/proactivity/device-signal", async (request, reply) => {
     const emit = deps.fabric?.emitDeviceSignal;
     if (!emit) return reply.code(503).send({ ok: false, error: "fabric not wired" });
@@ -570,14 +604,20 @@ export function registerProactivityPipelineRoutes(
     if (!actorId || !sensorId || !kind) {
       return reply.code(400).send({ ok: false, error: "actorId / sensorId / kind required" });
     }
+    const delta = typeof body.delta === "string" && body.delta.trim() ? body.delta.trim() : undefined;
+    const stream = typeof body.stream === "string" && body.stream.trim() ? body.stream.trim() : "device";
+    const eventKey = typeof body.eventKey === "string" && body.eventKey.trim() ? body.eventKey.trim() : undefined;
     const result = emit({
       actorId,
       sensorId,
       kind,
+      stream,
+      ...(delta ? { delta } : {}),
+      ...(eventKey ? { eventKey } : {}),
       ...(typeof body.fingerprint === "string" ? { fingerprint: body.fingerprint } : {}),
       ...(body.salience === "high" || body.salience === "medium" || body.salience === "low"
         ? { salience: body.salience }
-        : {}),
+        : { ...(delta ? { salience: "medium" as const } : {}) }),
       ...(body.payload && typeof body.payload === "object" ? { payload: body.payload as Record<string, unknown> } : {}),
       ...(typeof body.at === "number" ? { at: body.at } : {}),
     });

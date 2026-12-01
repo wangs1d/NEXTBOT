@@ -8,6 +8,7 @@ import "../core/services/call_log_access_service.dart";
 import "../core/services/model_api_tester.dart";
 import "../core/services/sms_access_service.dart";
 import "../features/alarm/alarm_engine.dart";
+import "mobile_glass.dart";
 import "mobile_theme.dart";
 
 /// 手机端「能力连接」页。
@@ -450,8 +451,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     required Widget trailing,
     Widget? body,
   }) {
-    return _GlowCard(
-      palette: p,
+    return MobileGlassPanel(
+      radius: BorderRadius.circular(MobileTheme.bubbleRadius),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -626,36 +627,3 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
 ///
 /// 不做任何动画：一层柔和的白色外发光 + 近乎不可见的白色细描边，
 /// 形成卡片「浮起一点白光」的效果。
-class _GlowCard extends StatelessWidget {
-  const _GlowCard({
-    required this.palette,
-    required this.child,
-  });
-
-  final MobilePalette palette;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final BorderRadius radius =
-        BorderRadius.circular(MobileTheme.bubbleRadius);
-    return Container(
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: radius,
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: Colors.white.withValues(alpha: 0.08),
-            blurRadius: 14,
-            spreadRadius: -2,
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: radius,
-        child: child,
-      ),
-    );
-  }
-}

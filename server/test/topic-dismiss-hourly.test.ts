@@ -1,4 +1,5 @@
-// 话题级 dismiss 追踪 + 按小时接受率画像 单测（2026-10-01 学习闭环补强）。
+// outcome 按小时接受率画像 单测（2026-10-01 学习闭环补强）。
+// 历史注：TopicDismissTracker 部分已随 mute_suggest 种类删除（2026-12-01）。
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { OutcomeStore } from "../src/proactivity/outcome-store.js";
-import { TopicDismissTracker, topicKeyOfProposal } from "../src/proactivity/topic-dismiss-tracker.js";
+import { topicKeyOfProposal } from "../src/proactivity/topic-dismiss-tracker.js";
 
 const T0 = new Date(2026, 9, 1, 10, 0, 0).getTime();
 
@@ -36,39 +37,9 @@ test("hourlyReceptivity: 已决策 outcome 按小时分桶 + Laplace 平滑，de
   }
 });
 
-// ─── TopicDismissTracker ───
+// ─── topicKeyOfProposal ───
 
-test("topicDismiss: 连续 3 次触发建议一次；再 dismiss 不重复建议（30 天间隔）", () => {
-  const dir = mkdtempSync(join(tmpdir(), "topic-dismiss-"));
-  try {
-    const tracker = new TopicDismissTracker({ dataPath: dir, now: () => T0 });
-    assert.equal(tracker.note("u1", "发件人:李雷"), null);
-    assert.equal(tracker.note("u1", "发件人:李雷"), null);
-    const hit = tracker.note("u1", "发件人:李雷");
-    assert.ok(hit, "第 3 次触发建议");
-    assert.equal(hit!.topic, "发件人:李雷");
-    assert.equal(hit!.count, 3);
-    // 第 4/5 次：30 天内不再建议
-    assert.equal(tracker.note("u1", "发件人:李雷", T0 + 3600_000), null);
-    assert.equal(tracker.note("u1", "发件人:李雷", T0 + 2 * 3600_000), null);
-    // 31 天后再次达阈值 → 可再建议
-    assert.equal(tracker.note("u1", "发件人:李雷", T0 + 31 * 24 * 3600_000), null, "计数窗口外重置，此次是第 1 条");
-    assert.equal(tracker.note("u1", "发件人:李雷", T0 + 31 * 24 * 3600_000 + 60_000), null);
-    const again = tracker.note("u1", "发件人:李雷", T0 + 31 * 24 * 3600_000 + 120_000);
-    assert.ok(again, "窗口重置后重新计满 3 条可再建议");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("topicDismiss: 正反馈清零 + 话题键归一", () => {
-  const tracker = new TopicDismissTracker({ now: () => T0 });
-  tracker.note("u1", "王者荣耀");
-  tracker.note("u1", "王者荣耀");
-  tracker.resetTopic("u1", "王者荣耀");
-  assert.equal(tracker.note("u1", "王者荣耀"), null, "清零后第 1 条不触发");
-  assert.equal(tracker.note("u1", "王者荣耀"), null);
-
+test("topicKeyOfProposal: 发件人优先，普通提案取摘要前缀", () => {
   // 话题键：message_watch 提案取发件人；普通提案取摘要前缀
   assert.equal(
     topicKeyOfProposal({ title: "发现日程变动", summary: "李雷：会议推迟", detail: { 发件人: "李雷", 原文: "会议推迟到周四" } }),

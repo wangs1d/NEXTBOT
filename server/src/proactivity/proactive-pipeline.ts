@@ -14,7 +14,7 @@ import type { PresenceService } from "./presence-service.js";
 import { ProposalStore } from "./proposal-store.js";
 import { SilenceLog } from "./silence-log.js";
 import { CONFIRMATION_TTL_MS, type PendingConfirmation, PendingConfirmationStore } from "./pending-confirmation-store.js";
-import { topicKeyOfProposal, TopicDismissTracker } from "./topic-dismiss-tracker.js";
+import { topicKeyOfProposal } from "./topic-dismiss-tracker.js";
 import { primarySubjectOf, type DiscoveryLayer, type OpenedBody } from "./discovery-layer.js";
 import { registerIntentForProposal } from "./notification-actions.js";
 import { explainTiming } from "./explain.js";
@@ -86,12 +86,6 @@ export type ProactivePipelineDeps = {
    */
   escalate?: (p: ProactiveProposal, deliveryId: string) => void;
   /**
-   * 话题级 dismiss 追踪（2026-10-01）：同话题连续 dismiss 达阈值时投一条
-   * 「要不要少提这类」建议（不自动静音，静音仍走用户明说的抑制表）。
-   * 未注入 = 无话题维度学习。
-   */
-  topicDismiss?: TopicDismissTracker;
-  /**
    * 共享发现层（2026-10-19）：本管道是**所有**触发源的共同底（文档自述"任何触发源只调这
    * 一个方法"），所以"发现怎么汇总、开口前读什么"的唯一收口放在这里——write 登记本次发现
    * → composeBeforeOpen 读合成（同 subject 未消费的他人发现 + 实体命中上下文）→ noteSpoken
@@ -124,6 +118,18 @@ export type ProactivePipelineDeps = {
    * 未注入 = 全员按正常档排槽（不改变现有行为）。
    */
   pulseImmediate?: (actorId: string) => boolean;
+  /**
+   * 手机此刻是否有一条在线 WS 连接（出口统一 2026-12-01）：桌面在线、手机离线
+   * 的灰区里，投递成功 ≠ 手机收到——据此决定要不要补系统推送。
+   * 未注入 = 视为手机在线（维持旧行为，不补推）。
+   */
+  isMobileOnline?: (actorId: string) => boolean;
+  /**
+   * 手机在场档位（phone_away / phone_active / phone_recent / null）：
+   * 人正拿着手机（active/recent）时不补推——WS/落流马上能到，推送是双打扰。
+   * 未注入 = 一律按 away 处理（宁可推）。
+   */
+  phoneGradeOf?: (actorId: string) => { grade: import("./phone-presence.js").PhoneGrade } | null;
 };
 
 /** 正反馈 outcome 集合（自适应冷却的方向判定） */
@@ -510,42 +516,10 @@ export class ProactivePipeline {
     // 也不进接受率分母（outcome-store.acceptanceRate 排除），避免污染学习信号
     if (!POSITIVE.has(outcome) && outcome !== "delivered" && outcome !== "viewed") {
       this.deps.governor.noteOutcome(prev.kind, false);
-      // 话题维度学习（2026-10-01）：同话题连续 dismiss 达阈值 → 投一条
-      // 低打扰建议（不自动静音；正反馈清零 streak）
-      if (prev.topic) {
-        const suggestion = this.deps.topicDismiss?.note(prev.actorId, prev.topic);
-        if (suggestion) this.submitMuteSuggestion(suggestion);
-      }
-    } else if (POSITIVE.has(outcome) && prev.topic) {
-      this.deps.topicDismiss?.resetTopic(prev.actorId, prev.topic);
     }
     const rate = this.deps.outcomes.acceptanceRate(prev.kind);
     if (rate !== null && rate > 0.6) this.deps.governor.noteOutcome(prev.kind, true);
     return true;
-  }
-
-  /** 话题静音建议（fire-and-forget）：正常走仲裁链，频控/静默/抑制语义全部继承 */
-  private submitMuteSuggestion(s: { actorId: string; topic: string; count: number }): void {
-    const display = s.topic.startsWith("发件人:") ? s.topic.slice(4) : `「${s.topic}」相关`;
-    const decision = this.submitProposal({
-      proposalId: `mute_${Date.now().toString(36)}`,
-      actorId: s.actorId,
-      kind: "mute_suggest",
-      tier: "social",
-      importance: "medium",
-      dedupKey: `mute_suggest:${s.actorId}:${s.topic}`,
-      title: `少提「${display}」？`,
-      summary: `连续 ${s.count} 条相关提醒被划掉`,
-      evidence: [`topic:${s.topic}`, `dismissed:${s.count}`],
-      directText:
-        `连着几条${display}提醒都被你划掉了。以后少提这类的话，直接跟我说` +
-        `「别再提醒我这个」；想继续就当我没说。`,
-      createdAt: Date.now(),
-      source: "topic_dismiss",
-    });
-    console.log(
-      `[ProactivePipeline] 话题 dismiss 建议已提交 kind=mute_suggest topic=${s.topic} verdict=${decision.verdict}`,
-    );
   }
 
   /** 反馈端点用：按 deliveryId 取投递记录（actorId/kind），供话题静音等关联动作 */
@@ -923,6 +897,91 @@ export class ProactivePipeline {
       : { ok: false, message: "这项暂时推进不了" };
   }
 
+  /**
+   * 必达直投车道（出口统一 2026-12-01）：已由上游决策「必须说」的内容
+   * （brain speak 闭环、确认回执等）不再各自直连 WS——统一从管道出：
+   * 与仲裁车道同一套 delivery 契约（done+bubbles / outcome 记账 / 动作意图），
+   * 但**不走仲裁、去重、频控**（调用方已持决策权，这里只负责「说出去 + 推到位」）。
+   *
+   * 触达保障：
+   *  - 全端都不在线 → 走离线推送主路径（attemptOfflinePush，含退避重试与对话留底）；
+   *  - 桌面收到、手机离线且人不在手机上（phone_away/无信号）→ 补一次系统推送
+   *    （fire-and-forget，不进待发区——内容已送达桌面，重试重投会造成双泡）。
+   *
+   * 返回 delivered = 是否至少送达了一台在线设备（推送不算在线送达）。
+   */
+  speakDirect(p: ProactiveProposal): { delivered: boolean; pushed: boolean } {
+    const delivered = this.dispatch(p);
+    const mobileOnline = this.deps.isMobileOnline?.(p.actorId) ?? true;
+    if (delivered && mobileOnline) return { delivered, pushed: false };
+    const grade = this.deps.phoneGradeOf?.(p.actorId);
+    const phoneAway = !grade || grade.grade === "phone_away";
+    if (!phoneAway) return { delivered, pushed: false };
+    if (delivered) {
+      // 灰区：桌面收到了，手机没收到 → 一次性补推（不重试，不进队列）
+      this.coverMobilePush(p, "gray_zone");
+      return { delivered, pushed: true };
+    }
+    // 全端离线：走完整离线推送路径（含重试 + 对话留底）
+    this.attemptOfflinePush(p);
+    return { delivered, pushed: true };
+  }
+
+  /**
+   * 灰区一次性补推（桌面已收到、手机离线）：与 attemptOfflinePush 的区别是
+   * **不碰待发区**——失败记日志即丢（与 task-completion-push 同一口径），重试
+   * 会在下次仲裁时把已送达桌面的正文重投一遍。推送成功同样落对话留底，
+   * 手机端打开 App 时历史里看得到同一条。
+   */
+  private coverMobilePush(p: ProactiveProposal, why: string): void {
+    const push = this.deps.mobilePush;
+    if (!push || !push.hasChannel(p.actorId)) return;
+    const clock = () => this.deps.nowFn?.() ?? Date.now();
+    const deliveryId = `dc_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
+    void push
+      .push({
+        actorId: p.actorId,
+        title: p.title ?? "提醒",
+        body: p.directText ?? p.summary ?? p.title ?? "点击查看详情",
+        importance: p.importance,
+        kind: p.kind,
+        deliveryId,
+        stableKey: `cover:${p.dedupKey}`,
+      })
+      .then((result) => {
+        if (!result.ok) {
+          console.log(
+            `[ProactivePipeline] 灰区补推失败（不重试）kind=${p.kind} why=${why} reason=${result.reason ?? ""}`,
+          );
+          return;
+        }
+        const keptText = String(p.directText ?? p.summary ?? p.title ?? "").trim();
+        if (keptText) {
+          const append =
+            this.deps.transcriptAppend ??
+            ((entry: TurnWalEntry) => getTurnWalService().append(entry));
+          void Promise.resolve(
+            append({
+              ts: new Date(clock()).toISOString(),
+              actorId: p.actorId,
+              userText: "",
+              assistantText: keptText,
+              messageId: `proactive-cover-${p.proposalId}`,
+              context: "main",
+            }),
+          ).catch(() => {
+            /* 留底失败不影响主链路 */
+          });
+        }
+        console.log(
+          `[ProactivePipeline] 灰区补推已送达 kind=${p.kind} provider=${result.provider} actor=${p.actorId}`,
+        );
+      })
+      .catch((err) => {
+        console.log(`[ProactivePipeline] 灰区补推异常（不重试）kind=${p.kind}: ${err}`);
+      });
+  }
+
   /** 仲裁并执行（提案已在待发区内；delivered 出队投递，deferred 更新时刻，其余出队） */
   private decide(p: ProactiveProposal, at?: number): ArbitrationDecision {
     const decision = this.applyPhoneQuiet(
@@ -942,6 +1001,13 @@ export class ProactivePipeline {
           this.store.markDelivered(p.dedupKey, this.deps.nowFn?.() ?? Date.now());
           this.registerProposalConfirmationIfNeeded(p, decision);
           disposition = "delivered";
+          // 灰区覆盖（出口统一 2026-12-01）：投递成功 ≠ 手机收到。桌面收到、
+          // 手机离线且人不在手机上时补一次系统推送——与普通回复的镜像行为对齐。
+          const mobileOnline = this.deps.isMobileOnline?.(p.actorId) ?? true;
+          if (!mobileOnline) {
+            const grade = this.deps.phoneGradeOf?.(p.actorId);
+            if (!grade || grade.grade === "phone_away") this.coverMobilePush(p, "decided_delivered");
+          }
         } else {
           // 竞态：仲裁时设备在线、发送时已全部掉线 → 保留待发区稍后重试（重连即达）
           this.store.reschedule(p.dedupKey, (this.deps.nowFn?.() ?? Date.now()) + DELIVERY_RETRY_MS);
@@ -1151,7 +1217,6 @@ export class ProactivePipeline {
   private persist(): void {
     this.store.flush();
     this.deps.outcomes.flush();
-    this.deps.topicDismiss?.flush();
     writeJson(`${this.deps.dataPath}/frequency.json`, this.deps.governor.snapshot());
     const actors = this.deps.exportActors?.();
     if (actors?.length) writeJson(`${this.deps.dataPath}/known-actors.json`, actors);

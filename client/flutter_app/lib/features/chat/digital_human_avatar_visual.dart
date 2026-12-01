@@ -64,81 +64,58 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
       valueListenable: DigitalHumanAvatarStore.instance.path,
       builder: (BuildContext context, String? customPath, _) {
         final bool dark = Theme.of(context).brightness == Brightness.dark;
-        final File? customFile = customPath == null ? null : File(customPath);
-        final bool hasCustom = customFile != null && customFile.existsSync();
 
-        return ValueListenableBuilder<bool>(
-          valueListenable: _liveActive,
-          builder: (BuildContext context, bool liveActive, _) {
-            final bool showStatic = !liveActive;
+        // 抠好的透明 cutout（渲染帧 × 蒙版，与实时层同构图）：静态兜底优先
+        // 显示它，面板打开瞬间不再闪"未抠图原图"的白底。
+        return ValueListenableBuilder<String?>(
+          valueListenable: DigitalHumanAvatarStore.instance.cutoutPath,
+          builder: (BuildContext context, String? cutoutPath, _) {
+            return ValueListenableBuilder<bool>(
+              valueListenable: _liveActive,
+              builder: (BuildContext context, bool liveActive, _) {
+                final bool showStatic = !liveActive;
 
-            if (!widget.showBase) {
-              // 裸展示：不带任何底座/框，只有人物本体（实时帧 + 静态兜底）。
-              final Widget bare = showStatic
-                  ? (hasCustom
-                      ? Image.file(
-                          customFile,
+                if (!widget.showBase) {
+                  // 裸展示：不带任何底座/框，只有人物本体（实时帧 + 静态兜底）。
+                  final Widget bare = showStatic
+                      ? _staticFallback(
                           width: _imageWidth,
                           height: _imageHeight,
-                          fit: BoxFit.cover,
-                          filterQuality: FilterQuality.high,
+                          cutoutPath: cutoutPath,
+                          customPath: customPath,
                         )
-                      : Image.asset(
-                          "assets/agent_avatars/real_human_cutout.png",
-                          width: _imageWidth,
-                          height: _imageHeight,
-                          fit: BoxFit.cover,
-                          filterQuality: FilterQuality.high,
-                          // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
-                          // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
-                          errorBuilder: (_, __, ___) =>
-                              const SizedBox.shrink(),
-                        ))
-                  : const SizedBox.expand();
-              return SizedBox(
-                width: _imageWidth,
-                height: _imageHeight,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    Center(child: bare),
-                    // 实时数字人（会动）：本地推流始终盖在静态层之上（自定义
-                    // 头像也会经服务重建进推流），断流/无服务时静态层兜底。
-                    if (DigitalHumanLiveView.globallyEnabled)
-                      DigitalHumanLiveView(
-                        fit: BoxFit.cover,
-                        alignment: Alignment.topCenter,
-                        liveActive: _liveActive,
-                      ),
-                  ],
-                ),
-              );
-            }
+                      : const SizedBox.expand();
+                  return SizedBox(
+                    width: _imageWidth,
+                    height: _imageHeight,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        Center(child: bare),
+                        // 实时数字人（会动）：本地推流始终盖在静态层之上（自定义
+                        // 头像也会经服务重建进推流），断流/无服务时静态层兜底。
+                        if (DigitalHumanLiveView.globallyEnabled)
+                          DigitalHumanLiveView(
+                            fit: BoxFit.cover,
+                            alignment: Alignment.topCenter,
+                            liveActive: _liveActive,
+                          ),
+                      ],
+                    ),
+                  );
+                }
 
-            // 圆内人物：宽 = 圆直径，高按 683:900 等比放大、顶对齐，
-            // 超出圆底的部分被 ClipOval 裁掉 → 头顶贴圆顶、人物收在框内。
-            final Widget character = showStatic
-                ? (hasCustom
-                    ? Image.file(
-                        customFile,
+                // 圆内人物：宽 = 圆直径，高按 683:900 等比放大、顶对齐，
+                // 超出圆底的部分被 ClipOval 裁掉 → 头顶贴圆顶、人物收在框内。
+                final Widget character = showStatic
+                    ? _staticFallback(
                         width: widget.circleSize,
                         height: widget.circleSize * 900.0 / 683.0,
-                        fit: BoxFit.cover,
+                        cutoutPath: cutoutPath,
+                        customPath: customPath,
                         alignment: Alignment.topCenter,
-                        filterQuality: FilterQuality.high,
                       )
-                    : Image.asset(
-                        "assets/agent_avatars/real_human_cutout.png",
-                        width: widget.circleSize,
-                        height: widget.circleSize * 900.0 / 683.0,
-                        fit: BoxFit.cover,
-                        alignment: Alignment.topCenter,
-                        filterQuality: FilterQuality.high,
-                        // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
-                        // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
-                        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                      ))
-                : const SizedBox.expand();
+                    : const SizedBox.expand();
 
             if (widget.clipInsideCircle) {
               // 人物收在圆框中：圆形虚化底座 + 顶对齐人物，整体圆形裁剪。
@@ -211,10 +188,12 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                   ),
                   Positioned(
                     top: -widget.headOverflow,
-                    child: overflowCharacter(showStatic),
+                    child: overflowCharacter(showStatic, cutoutPath),
                   ),
                 ],
               ),
+            );
+              },
             );
           },
         );
@@ -222,8 +201,55 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     );
   }
 
+  /// 静态兜底图：优先显示抠好的透明 cutout（渲染帧 × 蒙版，与实时层同
+  /// 构图、同坐标系，打开面板零跳变）；没有 cutout 时回落用户原图，再回落
+  /// 内置形象。
+  Widget _staticFallback({
+    required double width,
+    required double height,
+    required String? cutoutPath,
+    required String? customPath,
+    Alignment alignment = Alignment.center,
+  }) {
+    final File? cutoutFile = cutoutPath == null ? null : File(cutoutPath);
+    if (cutoutFile != null && cutoutFile.existsSync()) {
+      return Image.file(
+        cutoutFile,
+        width: width,
+        height: height,
+        fit: BoxFit.cover,
+        filterQuality: FilterQuality.high,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
+    }
+    final File? customFile = customPath == null ? null : File(customPath);
+    if (customFile != null && customFile.existsSync()) {
+      return Image.file(
+        customFile,
+        width: width,
+        height: height,
+        fit: BoxFit.cover,
+        alignment: alignment,
+        filterQuality: FilterQuality.high,
+      );
+    }
+    return Image.asset(
+      "assets/agent_avatars/real_human_cutout.png",
+      width: width,
+      height: height,
+      // 兜底切图不能 fill：容器是 683:900，素材比例不同就会把人脸
+      // 拉伸（这正是"静态状态下脸也怪"的来源之一）。cover 只裁不变形。
+      fit: BoxFit.cover,
+      alignment: alignment,
+      filterQuality: FilterQuality.high,
+      // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
+      // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+    );
+  }
+
   /// 越框模式的人物：实时流优先（会动、透明背景），静态层兜底。
-  Widget overflowCharacter(bool showStatic) {
+  Widget overflowCharacter(bool showStatic, String? cutoutPath) {
     final Widget live = DigitalHumanLiveView.globallyEnabled
         ? SizedBox(
             width: _imageWidth,
@@ -237,26 +263,12 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
         : const SizedBox.expand();
     final Widget staticFallback = !showStatic
         ? const SizedBox.expand()
-        : (DigitalHumanAvatarStore.instance.currentPath != null
-            ? Image.file(
-                File(DigitalHumanAvatarStore.instance.currentPath!),
-                width: _imageWidth,
-                height: _imageHeight,
-                fit: BoxFit.cover,
-                filterQuality: FilterQuality.high,
-              )
-            : Image.asset(
-                "assets/agent_avatars/real_human_cutout.png",
-                width: _imageWidth,
-                height: _imageHeight,
-                // 兜底切图不能 fill：容器是 683:900，素材比例不同就会把人脸
-                // 拉伸（这正是"静态状态下脸也怪"的来源之一）。cover 只裁不变形。
-                fit: BoxFit.cover,
-                filterQuality: FilterQuality.high,
-                // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
-                // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
-                errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-              ));
+        : _staticFallback(
+            width: _imageWidth,
+            height: _imageHeight,
+            cutoutPath: cutoutPath,
+            customPath: DigitalHumanAvatarStore.instance.currentPath,
+          );
     return SizedBox(
       width: _imageWidth,
       height: _imageHeight,

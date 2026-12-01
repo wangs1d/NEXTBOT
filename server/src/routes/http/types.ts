@@ -45,7 +45,7 @@ import type { CompanionService } from "../../services/companion-service.js";
 import type { WsConnectionRegistry } from "../../services/ws-connection-registry.js";
 import type { LifeSignalHubService } from "../../services/life-signal-hub-service.js";
 import type { MarketSignalService } from "../../services/market-signal-service.js";
-import type { ProactiveLifeRuntimeService } from "../../services/proactive-life-runtime-service.js";
+import type { ProactiveOutboundMessageService } from "../../services/proactive-outbound-message-service.js";
 import type { UserPersonalizationService } from "../../services/user-personalization/user-personalization-service.js";
 import type { HookBus } from "../../services/hooks/index.js";
 import type { WebhookService } from "../../services/webhook/index.js";
@@ -182,7 +182,6 @@ export type HttpRouteDeps = {
   /** 目标板（主页「盯着」小节数据源：track 类目标；未注入时该小节为空） */
   goalBoard?: import("../../proactivity/goal-board.js").GoalBoard | null;
   marketSignalService?: MarketSignalService;
-  proactiveLifeRuntimeService?: ProactiveLifeRuntimeService;
   userPersonalizationService?: UserPersonalizationService;
   hookBus?: HookBus;
   webhookService?: WebhookService;

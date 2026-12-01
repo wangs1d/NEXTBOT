@@ -10,6 +10,7 @@ import "package:path_provider/path_provider.dart";
 
 import "../core/config/api_config.dart";
 import "mobile_page_cache.dart";
+import "mobile_subscriptions_page.dart";
 import "mobile_theme.dart";
 import "../core/services/nb_http.dart";
 
@@ -255,9 +256,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     Map<String, dynamic> item,
     int now,
   ) {
+    // 订阅卡的时间锚是「下次扣款」（越近越该顶到前面），其余类用发生时间。
     final int at = kind == _DynamicsKind.mail
         ? ((item["at"] as num?) ?? 0).toInt()
-        : ((item["occurredAt"] as num?) ?? 0).toInt();
+        : kind == _DynamicsKind.subscription
+            ? ((item["nextRenewalAt"] as num?) ?? 0).toInt()
+            : ((item["occurredAt"] as num?) ?? 0).toInt();
     final int age = at <= 0 ? 365 : (now - at).clamp(0, 365 * 86400000);
     final int recency = age <= 86400000
         ? 180
@@ -273,6 +277,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
                 ? 1000
                 : 280,
           _DynamicsKind.bill => 560,
+          // 订阅：常驻但不压账单/邮件，临近扣款时靠 recency 顶上去。
+          _DynamicsKind.subscription => 320,
           _DynamicsKind.mail =>
             item["salience"]?.toString() == "high" ? 860 : 680,
         } +
@@ -316,6 +322,20 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         items: mail,
         timestamp: _maxTime(mail, "at"),
         priority: _maxPriority(_DynamicsKind.mail, mail, now),
+      ));
+    }
+
+    // 订阅卡：confirmed 清单（服务端已按下次扣款近→远排好）。有记录才出卡，
+    // 空态的导入引导放在订阅管理页里，动态页不白占一卡。
+    final List<Map<String, dynamic>> subs =
+        _listOf("subscriptions", "items");
+    if (subs.isNotEmpty) {
+      cards.add(_DynamicsCard(
+        id: "subscription",
+        kind: _DynamicsKind.subscription,
+        items: subs,
+        timestamp: _maxTime(subs, "nextRenewalAt"),
+        priority: _maxPriority(_DynamicsKind.subscription, subs, now),
       ));
     }
     return cards;
@@ -610,6 +630,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       _DynamicsKind.bill => monthly != null
           ? () => _openMonthlyDetail(context, _monthly!, card.items)
           : null,
+      _DynamicsKind.subscription => () => _openSubscriptions(context),
       _DynamicsKind.parcel => null,
     };
     final Widget child = _TopCard(
@@ -676,6 +697,14 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             pageHeight: 62,
             pause: _dragPause,
             onTap: () => _openMailDetail(context, card.items),
+          ),
+        _DynamicsKind.subscription => _AggregateCard(
+            icon: Icons.autorenew_outlined,
+            cap: "订阅 · 月 ¥${_fmtAmount(_subMonthlyTotal(card.items))}",
+            pages: _subscriptionFeedPages(card.items),
+            pageHeight: 62,
+            pause: _dragPause,
+            onTap: () => _openSubscriptions(context),
           ),
       },
     );
@@ -809,9 +838,62 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     return pages;
   }
 
+  /// 订阅卡轮播页：月总额（含年折算）+ 下笔扣款。复用账单面板形状（黑白同构）。
+  List<Widget> _subscriptionFeedPages(List<Map<String, dynamic>> items) {
+    final num monthly = _subMonthlyTotal(items);
+    Map<String, dynamic>? next;
+    for (final Map<String, dynamic> e in items) {
+      if (((e["nextRenewalAt"] as num?) ?? 0) > 0) {
+        next = e;
+        break;
+      }
+    }
+    final List<Widget> pages = <Widget>[
+      _BillPanel(
+        big: "¥${_fmtAmount(monthly)}",
+        tag: "${items.length} 项 · 月总额",
+        sub: "年 ¥${_fmtAmount(monthly * 12)} · 点开管理订阅",
+      ),
+    ];
+    if (next != null) {
+      final num amount = (next["amount"] as num?) ?? 0;
+      pages.add(_BillPanel(
+        big: "¥${_fmtAmount(amount)}",
+        tag: "下笔扣款 · ${next["merchant"]?.toString() ?? ""}",
+        sub:
+            "${_fmtDate(((next["nextRenewalAt"] as num?) ?? 0).toInt())} · 每${next["period"]?.toString() ?? ""}",
+      ));
+    }
+    return pages;
+  }
+
+  /// 订阅卡月总额：服务端逐条给了 monthlyCost（amount×30/periodDays），这里求和。
+  static num _subMonthlyTotal(List<Map<String, dynamic>> items) {
+    num sum = 0;
+    for (final Map<String, dynamic> item in items) {
+      sum += (item["monthlyCost"] as num?) ?? 0;
+    }
+    return sum;
+  }
+
+  /// `M月d日`（ms 输入；≤0 返回空串）。订阅的下次扣款用日历日期，不带时分。
+  static String _fmtDate(num ms) {
+    final int v = ms.toInt();
+    if (v <= 0) return "";
+    final DateTime t = DateTime.fromMillisecondsSinceEpoch(v);
+    return "${t.month}月${t.day}日";
+  }
+
+  /// 点订阅卡 → 订阅管理页。返回后静默重拉（管理页里退订/撤销批次后卡面要对上）。
+  Future<void> _openSubscriptions(BuildContext context) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const MobileSubscriptionsPage()),
+    );
+    if (mounted) unawaited(_load(silent: true));
+  }
+
   /// 槽位账单卡小轮播：合计 + 订阅（两页以内，槽位空间有限）。
-  List<Widget> _billSlotPages(_MonthlyView m) {
-    final bool noData = m.count == 0;
+  List<Widget> _billSlotPages(_MonthlyView m) {    final bool noData = m.count == 0;
     final List<Widget> pages = <Widget>[
       _BillMiniPanel(
         amount: noData ? null : m.totalAmount,
@@ -970,7 +1052,7 @@ class _GlassTone {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     if (dark) {
       return _GlassTone(
-        fill: const Color(0xFF1B1B1F).withValues(alpha: 0.45),
+        fill: Colors.white.withValues(alpha: 0.02),
         stroke: Colors.white.withValues(alpha: 0.12),
         shadow: <BoxShadow>[
           BoxShadow(
@@ -982,8 +1064,8 @@ class _GlassTone {
       );
     }
     return _GlassTone(
-      fill: Colors.white.withValues(alpha: 0.48),
-      stroke: Colors.white.withValues(alpha: 0.60),
+      fill: Colors.white.withValues(alpha: 0.10),
+      stroke: const Color(0xFF000000).withValues(alpha: 0.06),
       shadow: <BoxShadow>[
         BoxShadow(
           color: const Color(0xFF1E293B).withValues(alpha: 0.18),
@@ -1732,7 +1814,7 @@ class _MailPanel extends StatelessWidget {
 
 // —— 数据模型 —— //
 
-enum _DynamicsKind { parcel, bill, mail }
+enum _DynamicsKind { parcel, bill, mail, subscription }
 
 /// 一类一张聚合卡：id 即类名，items 为该类全部条目。
 class _DynamicsCard {
@@ -1853,12 +1935,14 @@ class _TopCard extends StatelessWidget {
     _DynamicsKind.parcel: "快递",
     _DynamicsKind.bill: "账单",
     _DynamicsKind.mail: "邮件",
+    _DynamicsKind.subscription: "订阅",
   };
 
   static const Map<_DynamicsKind, IconData> _icons = <_DynamicsKind, IconData>{
     _DynamicsKind.parcel: Icons.local_shipping_outlined,
     _DynamicsKind.bill: Icons.receipt_outlined,
     _DynamicsKind.mail: Icons.mail_outline,
+    _DynamicsKind.subscription: Icons.autorenew_outlined,
   };
 
   @override
@@ -2003,6 +2087,71 @@ class _TopCard extends StatelessWidget {
             ),
           ],
         );
+        break;
+      case _DynamicsKind.subscription:
+        // 槽位小轮播：月总额 + 下笔扣款（与信息流订阅卡同构，空间收紧）。
+        final List<Map<String, dynamic>> items = card.items;
+        final num monthly =
+            MobileDynamicsPageState._subMonthlyTotal(items);
+        final Widget monthlyPage = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              "¥${MobileDynamicsPageState._fmtAmount(monthly)}",
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.3,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              "${items.length} 项 · 月总额",
+              style: TextStyle(color: p.textMuted, fontSize: 11),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+        );
+        Map<String, dynamic>? next;
+        for (final Map<String, dynamic> e in items) {
+          if (((e["nextRenewalAt"] as num?) ?? 0) > 0) {
+            next = e;
+            break;
+          }
+        }
+        final Widget? nextPage = next == null
+            ? null
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    "¥${MobileDynamicsPageState._fmtAmount((next["amount"] as num?) ?? 0)}",
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    <String>[
+                      next["merchant"]?.toString() ?? "",
+                      MobileDynamicsPageState._fmtDate(
+                        ((next["nextRenewalAt"] as num?) ?? 0).toInt(),
+                      ),
+                    ].where((String s) => s.isNotEmpty).join(" · "),
+                    style: TextStyle(color: p.textMuted, fontSize: 11),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              );
+        body = nextPage == null
+            ? monthlyPage
+            : _MiniCarousel(pages: <Widget>[monthlyPage, nextPage], pause: pause);
         break;
     }
 

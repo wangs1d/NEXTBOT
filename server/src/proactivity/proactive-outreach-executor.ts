@@ -12,19 +12,14 @@ import type {
   BrainSignalInput,
   MemoryRecallItem,
 } from "../brain/index.js";
-import type { SynapseBus } from "../brain/synapse-bus.js";
+import type { ProactiveProposal } from "./pipeline-types.js";
 import { getChatThreadStore } from "../external-model/chat-thread-store.js";
 import type { ChatToolExecutionContext, ExternalChatProvider } from "../external-model/types.js";
-import { buildAssistantTurnFrames } from "../agent/assistant-turn-publisher.js";
 import { resolvePrimaryChatSessionId } from "../agent/master-chat-session.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import type { ToolContext, ToolRegistry } from "../tools/tool-registry.js";
 import { isTurnAsideEnabled } from "./turn-aside-queue.js";
 import type { SpeechHub } from "./speech-express.js";
-import {
-  ProactiveOutboundMessageService,
-  type ProactiveOutboundChannel,
-} from "../services/proactive-outbound-message-service.js";
 import { stripProtocolMarkersForDirectOut } from "../services/reply-envelope.js";
 
 function sleep(ms: number): Promise<void> {
@@ -110,15 +105,20 @@ export function extractChatTopics(
 
 /**
  * 构建主动话术 prompt：信号 + 最近主动话术记忆 + 用户当前聊天话题摘要。
- * 依赖用 getter 传入：brainCenter / synapseBus 在 bootstrap 装配段才赋值，
+ * 依赖用 getter 传入：brainCenter 在 bootstrap 装配段才赋值，
  * 执行时（信号到达后）才取值，避免创建执行器时捕获到 null。
  */
 export type ProactiveOutreachDeps = {
   externalChat: () => ExternalChatProvider | null;
   toolRegistry: ToolRegistry;
   brainCenter: () => BrainCenter | null;
-  synapseBus: () => SynapseBus | null;
-  proactiveOutbound: ProactiveOutboundMessageService;
+  /**
+   * 必达直投车道（出口统一 2026-12-01）：话术定稿后从 ProactivePipeline.speakDirect
+   * 出——与全系统主动消息同一 delivery 契约（done+bubbles / outcome 记账 / 动作
+   * 意图），手机离线自动补系统推送。取代旧的 synapseBus 直连旁路（那条路手机
+   * 离线只落 MessageHub 离线箱，App 不开就永远收不到）。
+   */
+  speakDirect: (p: ProactiveProposal) => { delivered: boolean; pushed: boolean };
   /**
    * 顺嘴搭车队列（2026-10-01 P1）：low 级主动消息挂起等用户下一轮对话织入
    * 回复末尾（rhythm 关怀候选等）。队列拒绝/关闭时走原即时推送路径。
@@ -139,7 +139,7 @@ export type ProactiveOutreachDeps = {
 export function createProactiveOutreachExecutor(
   deps: ProactiveOutreachDeps,
 ): (decision: BrainDecision, signal: BrainSignalInput) => Promise<void> {
-  const { toolRegistry, proactiveOutbound } = deps;
+  const { toolRegistry } = deps;
 
   /** C2: 构建主动话术 prompt，注入最近主动话术记忆 + 当前聊天话题摘要。 */
   async function buildProactivePrompt(
@@ -318,38 +318,33 @@ export function createProactiveOutreachExecutor(
       }
     }
 
-    // 3. 通过 SynapseBus.sendToUser 投递（WS + MessageHub 离线降级）
-    //    表达统一到对话出口（2026-11-25）：一个 done 帧带 bubbles，不再在服务端
-    //    自己 sleep 分段发多条 agent.proactive_message。
-    const targetBus = deps.synapseBus();
-    if (targetBus) {
-      const built = buildAssistantTurnFrames({
-        sessionId: signal.actorId,
-        traceId: `outreach-${Date.now()}`,
-        finalText: message.trim(),
-        proactive: {
-          deliveryId: `outreach_${Date.now()}`,
-          title: "Agent 主动联系",
-          kind: "outreach",
-          why: decision.rationale,
-          importance: signal.importance ?? (decision.valueScore > 5 ? "high" : "medium"),
-        },
-      });
-      for (const frame of built.frames) {
-        await targetBus.sendToUser(signal.actorId, JSON.parse(frame));
-      }
-      console.log(`[ProactiveOutreach] 主动消息已发送给 ${signal.actorId}（${built.bubbles} 泡）: ${message.slice(0, 50)}...`);
-    } else {
-      // synapseBus 不存在时降级到 proactiveOutbound
-      await proactiveOutbound.send({
-        actorId: signal.actorId,
-        title: "Agent 主动联系",
-        text: message.trim(),
-        reason: `brain:${decision.rationale}`,
-        channel: (decision.channel ?? "websocket") as ProactiveOutboundChannel,
-      });
-      console.log(`[ProactiveOutreach] 主动消息已通过 outbound 发送给 ${signal.actorId}`);
-    }
+    // 3. 统一出口（2026-12-01）：从管道 speakDirect 车道出——不再直连
+    //    SynapseBus（那条路手机离线只落 MessageHub 离线箱，App 不开收不到，
+    //    且系统里没有任何一层会为它补系统推送）。speakDirect 与仲裁车道同一
+    //    delivery 契约（done+bubbles / outcome / 动作意图），手机离线自动补推。
+    //    kind 收敛到提案四类：社交/跟进类走 followup，其余归 life_reminder。
+    const outreachKind = /^(care|follow|social|check|greet|concern)/i.test(signal.kind)
+      ? "followup"
+      : "life_reminder";
+    const deliveredTo = deps.speakDirect({
+      proposalId: `outreach_${Date.now().toString(36)}`,
+      actorId: signal.actorId,
+      kind: outreachKind,
+      tier: "must",
+      importance: signal.importance ?? (decision.valueScore > 5 ? "high" : "medium"),
+      dedupKey: `outreach:${signal.kind}:${signal.actorId}:${Date.now()}`,
+      title: "Agent 主动联系",
+      summary: message.trim(),
+      evidence: [`reason=${decision.rationale}`],
+      directText: message.trim(),
+      why: decision.rationale,
+      createdAt: Date.now(),
+      source: "brain_speak",
+    });
+    console.log(
+      `[ProactiveOutreach] 主动消息已投递 delivered=${deliveredTo.delivered} pushed=${deliveredTo.pushed} ` +
+        `actor=${signal.actorId}: ${message.slice(0, 50)}...`,
+    );
 
     // 4. 出行建议已合并到 function calling 阶段：
     //    LLM 可自主调 weather.get_local 等工具查信息并融入话术，

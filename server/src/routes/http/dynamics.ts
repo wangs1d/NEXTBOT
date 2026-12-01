@@ -30,6 +30,7 @@ import {
   monthlyCost,
   periodLabel,
 } from "../../services/subscription-audit-service.js";
+import { parsePaymentCsv } from "../../services/subscription-csv-parser.js";
 import type {
   SubscriptionConfirmInput,
   SubscriptionRecord,
@@ -113,8 +114,7 @@ async function buildSubscriptionSection(
   actorId: string,
 ): Promise<Record<string, unknown>> {
   const confirmed = await audit.listSubscriptions(actorId, ["confirmed"]);
-  const items = confirmed.map(pickSubscription);
-  items.sort((a, b) => {
+  const items = confirmed.map(pickSubscription);  items.sort((a, b) => {
     const an = typeof a.nextRenewalAt === "number" ? a.nextRenewalAt : Number.MAX_SAFE_INTEGER;
     const bn = typeof b.nextRenewalAt === "number" ? b.nextRenewalAt : Number.MAX_SAFE_INTEGER;
     return an - bn;
@@ -144,6 +144,14 @@ async function buildSubscriptionSection(
       latestBatch = { batchId: r.batchId, count };
     }
   }
+  // 疑似订阅（邮箱/账单规律检测出的 candidate）：确认弹窗的数据源。
+  // 识别证据带上（连续期数），客户端据期数决定默认勾选与否。
+  const candidates = (await audit.listSubscriptions(actorId, ["candidate"])).map(
+    (r) => ({
+      ...pickSubscription(r),
+      occurrences: r.evidence?.occurrences ?? 0,
+    }),
+  );
   return {
     count: items.length,
     monthlyTotal,
@@ -151,6 +159,7 @@ async function buildSubscriptionSection(
     items,
     next,
     latestBatch,
+    candidates,
   };
 }
 
@@ -246,7 +255,15 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     // 缓存会让「刚退订的还挂着」——台账文件本身极小，这里不做缓存。
     const subscriptions = deps.subscriptionAudit
       ? await buildSubscriptionSection(deps.subscriptionAudit, actorId)
-      : { count: 0, monthlyTotal: 0, annualTotal: 0, items: [], next: null, latestBatch: null };
+      : {
+          count: 0,
+          monthlyTotal: 0,
+          annualTotal: 0,
+          items: [],
+          next: null,
+          latestBatch: null,
+          candidates: [],
+        };
 
     // 账单明细 = 本月（与卡面同一个自然月窗口）全部账单，新→旧，最多 50 条。
     // 此前复用的是 30 天滚动窗里的 summary.recent（20 条混合、再滤 bill 取 8 条），
@@ -338,9 +355,10 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     if (!raw || typeof raw !== "object") return null;
     const r = raw as Record<string, unknown>;
     const merchant = String(r.merchant ?? "").trim();
-    const amount = Math.abs(Number(r.amount));
+    const amount = Number(r.amount);
     const periodDays = Math.round(Number(r.periodDays));
     if (!merchant || merchant.length > 48) return null;
+    // 订阅费恒为正：负数/0 是脏数据（不 abs 硬救，直接跳过该条）
     if (!Number.isFinite(amount) || amount <= 0) return null;
     if (!Number.isFinite(periodDays) || periodDays < 1 || periodDays > 366) return null;
     const nextRenewalDate = String(r.nextRenewalDate ?? "").trim();
@@ -362,7 +380,7 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     const query = request.query as { userId?: string; sessionId?: string };
     const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
     const a = audit();
-    if (!a) return { ok: true, subscriptions: { count: 0, monthlyTotal: 0, annualTotal: 0, items: [], next: null, latestBatch: null } };
+    if (!a) return { ok: true, subscriptions: { count: 0, monthlyTotal: 0, annualTotal: 0, items: [], next: null, latestBatch: null, candidates: [] } };
     return { ok: true, subscriptions: await buildSubscriptionSection(a, actorId) };
   });
 
@@ -372,7 +390,7 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     const b = request.body;
     const actorId = resolveActorId({
       userId: typeof b?.userId === "string" ? b.userId : undefined,
-      sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+      sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
     });
     const input = parseSubscriptionInput(b);
     if (!input) {
@@ -392,25 +410,57 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const b = request.body;
       const subscriptionId = String(b?.subscriptionId ?? "").trim();
       const action = String(b?.action ?? "").trim();
-      const legal = new Set(["used", "cancel", "ignore", "reactivate", "set_renewal", "note"]);
+      const legal = new Set([
+        "confirm", // 疑似订阅 → 已确认（确认弹窗批量入库走这里）
+        "used",
+        "cancel",
+        "ignore",
+        "reactivate",
+        "set_renewal",
+        "note",
+      ]);
       if (!subscriptionId || !legal.has(action)) {
         return reply.code(400).send({ ok: false, error: "subscriptionId / action 不合法" });
       }
       const actorId = resolveActorId({
         userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
       });
       const note = typeof b?.note === "string" ? b.note.trim().slice(0, 120) : undefined;
       const nextRenewalDate =
         typeof b?.nextRenewalDate === "string" ? b.nextRenewalDate.trim() : undefined;
-      const record = await a.updateSubscription(actorId, {
-        subscriptionId,
-        action: action as SubscriptionUpdateInput["action"],
-        ...(nextRenewalDate ? { nextRenewalDate } : {}),
-        ...(note ? { note } : {}),
-      });
+      // confirm：候选按识别现值直接转 confirmed（不带字段覆盖）
+      const record =
+        action === "confirm"
+          ? await a.confirmSubscription(actorId, { subscriptionId })
+          : await a.updateSubscription(actorId, {
+              subscriptionId,
+              action: action as SubscriptionUpdateInput["action"],
+              ...(nextRenewalDate ? { nextRenewalDate } : {}),
+              ...(note ? { note } : {}),
+            });
       if (!record) return reply.code(404).send({ ok: false, error: "订阅不存在" });
       return { ok: true, record: pickSubscription(record) };
+    },
+  );
+
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/parse-csv",
+    async (request, reply) => {
+      const b = request.body;
+      const base64 = String(b?.base64 ?? "").trim();
+      if (!base64) return reply.code(400).send({ ok: false, error: "base64 必填" });
+      if (base64.length > 8_000_000) {
+        return reply.code(400).send({ ok: false, error: "账单文件过大（≤5MB）" });
+      }
+      // 只做解析与规律检测，不落库——结果交确认弹窗，用户勾选后走 /import
+      const parsed = parsePaymentCsv(base64, String(b?.filename ?? ""));
+      return {
+        ok: true,
+        platform: parsed.platform,
+        transactionsCount: parsed.transactions.length,
+        suggestions: parsed.suggestions,
+      };
     },
   );
 
@@ -430,7 +480,7 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       }
       const actorId = resolveActorId({
         userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
       });
       const items = rawItems
         .map(parseSubscriptionInput)
@@ -442,11 +492,12 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         source,
         batchId: `${source}-${randomUUID()}`,
       });
+      // skipped = 路由层解析就淘汰的脏条目 + 服务层逐条登记仍失败的（理论上极少）
       return {
         ok: true,
         batchId: result.batchId,
         imported: result.records.length,
-        skipped: result.skipped,
+        skipped: rawItems.length - items.length + result.skipped,
         records: result.records.map(pickSubscription),
       };
     },
@@ -462,7 +513,7 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       if (!batchId) return reply.code(400).send({ ok: false, error: "batchId 必填" });
       const actorId = resolveActorId({
         userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
       });
       const removed = await a.removeBatch(actorId, batchId);
       if (removed === 0) return reply.code(404).send({ ok: false, error: "批次不存在或已撤销" });

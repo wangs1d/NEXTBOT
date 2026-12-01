@@ -130,7 +130,7 @@ test("watcher: 任务命中 → must 层提案；无截止 → 通用报告话�
   watcher.handleInbound({ actorId: "u", text: "校交响乐团选拔开始招新了，欢迎报名", platform: "wechat" });
   assert.equal(proposals.length, 1);
   const p = proposals[0]!;
-  assert.equal(p.kind, "watch_task_hit");
+  assert.equal(p.kind, "life_reminder", "watch_task_hit 已并入 life_reminder（2026-12-01 种类收敛）");
   assert.equal(p.tier, "must", "用户自己下的单绕过社交预算");
   assert.ok(p.directText?.includes("你让我盯着"), "报告话术带任务名");
   assert.equal(p.confirmAction, undefined, "无截止缺口不升级行动提案");

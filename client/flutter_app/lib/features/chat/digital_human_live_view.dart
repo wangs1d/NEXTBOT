@@ -60,6 +60,7 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
   Timer? _staleTimer;
   bool _disposed = false;
   bool _decoding = false;
+  bool _maskFetching = false;
 
   ui.Image? _frame;
   // 人物 alpha 蒙版（背景透明化）：按 mask_rev 增量拉取一次，逐帧 dstIn 合成
@@ -210,6 +211,7 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
   void _maybeFetchMask(Object? rev) {
     final int? parsed = rev is int ? rev : int.tryParse("$rev");
     if (parsed == null || parsed == _maskRev) return;
+    _maskFetching = true;
     unawaited(_fetchMask(parsed));
   }
 
@@ -279,6 +281,8 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
       previous?.dispose();
     } catch (_) {
       /* 蒙版拉取失败：保持不透明 */
+    } finally {
+      _maskFetching = false;
     }
   }
 
@@ -316,10 +320,64 @@ class _DigitalHumanLiveViewState extends State<DigitalHumanLiveView> {
         info.image.dispose();
       }
       previous?.dispose();
+      // 静态兜底 cutout（2026-12-01）：帧+蒙版齐了且 rev 有更新，就把
+      // 「当前渲染帧 × alpha 蒙版」离屏合成为透明 PNG 落盘。面板下次打开时
+      // 静态兜底显示它（与实时层同构图、同坐标系），不再先闪一张未抠图的
+      // 白底原图。必须留在 _decoding==true 的 try 块内 await：合成期间新帧
+      // 被丢弃，保证 info.image 不会中途被下一帧 dispose。
+      if (mounted && _mask != null && !_maskFetching) {
+        await _buildCutout(info.image);
+      }
     } catch (_) {
       /* 坏帧丢弃 */
     } finally {
       _decoding = false;
+    }
+  }
+
+  /// 离线合成透明 cutout：帧在上、蒙版以 dstIn 写入 alpha（与
+  /// [_MatteFramePainter] 同一套合成语义），编码 PNG 落本地 store。
+  ///
+  /// 只抠一次（2026-12-01 用户定调）：store 按原图内容哈希判定 up-to-date，
+  /// 原图没变（含 App/服务重启、蒙版 rev 重排）就命中已落盘文件，不再合成。
+  /// 失败静默：下一帧会再触发，不影响实时渲染。
+  Future<void> _buildCutout(ui.Image frame) async {
+    final ui.Image? mask = _mask;
+    final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
+    if (mask == null || _disposed) return;
+    // 没换过头像：内置形象本就是抠图，无需合成。
+    if (store.sourceHash == null) return;
+    // 抠过一次且原图没变：直接命中持久化的 cutout，永不重抠。
+    if (store.cutoutUpToDate) return;
+    try {
+      final ui.PictureRecorder recorder = ui.PictureRecorder();
+      final Canvas canvas = Canvas(recorder);
+      final ui.Rect rect = ui.Rect.fromLTWH(
+        0, 0, frame.width.toDouble(), frame.height.toDouble(),
+      );
+      canvas.saveLayer(null, Paint());
+      canvas.drawImageRect(frame, rect, rect, Paint());
+      final ui.Rect maskRect = ui.Rect.fromLTWH(
+        0, 0, mask.width.toDouble(), mask.height.toDouble(),
+      );
+      canvas.drawImageRect(
+        mask,
+        maskRect,
+        rect,
+        Paint()..blendMode = BlendMode.dstIn,
+      );
+      canvas.restore();
+      final ui.Picture picture = recorder.endRecording();
+      final ui.Image cutout = await picture.toImage(frame.width, frame.height);
+      picture.dispose();
+      final ByteData? png =
+          await cutout.toByteData(format: ui.ImageByteFormat.png);
+      cutout.dispose();
+      if (png != null && !_disposed) {
+        await store.setCutoutBytes(png.buffer.asUint8List());
+      }
+    } catch (_) {
+      /* 服务切换中/图已失效：下一帧再试 */
     }
   }
 

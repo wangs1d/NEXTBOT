@@ -61,8 +61,10 @@ export function registerLifeSignalRoutes(app: FastifyInstance, deps: HttpRouteDe
     const limit = Number((request.query as { limit?: string }).limit ?? "20");
     return reply.send({
       ok: true,
-      signals: deps.proactiveLifeRuntimeService?.recentSignals(actorId, limit) ?? [],
-      candidates: deps.proactiveLifeRuntimeService?.recentCandidates(actorId, limit) ?? [],
+      // legacy 主动运行时已删（2026-12-01 出口统一）：信号/候选历史改由管道
+      // decision log 与 outcome store 承担（/api/proactivity/diagnostics）。
+      signals: [],
+      candidates: [],
     });
   });
 }
