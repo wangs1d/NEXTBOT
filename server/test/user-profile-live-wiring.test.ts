@@ -90,6 +90,49 @@ test("净噪：基本信息只留档案字段行（猫粮细节这类塞进来�
   assert.equal(isNoisyProfileLine("称呼：王铭川", "basic"), false);
 });
 
+test("净噪：地址/行政区串不进兴趣、沟通、备注（2026-12-02 兴趣分区 5 条同址重复的根修）", () => {
+  // ECS 生产实盘 5 条脏行（同一个家的 5 种写法）——全部拦截
+  assert.equal(isNoisyProfileLine("九华苑、贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑", "interest"), true);
+  assert.equal(isNoisyProfileLine("兴义市 · 黔西南布依族苗族自治州 · 贵州省 · 中国", "interest"), true);
+  assert.equal(isNoisyProfileLine("贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑", "interest"), true);
+  assert.equal(isNoisyProfileLine("九华苑、兴义市 · 黔西南布依族苗族自治州 · 贵州省 · 中国", "interest"), true);
+  assert.equal(isNoisyProfileLine("家=贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑", "interest"), true);
+  // note/communication 同样拦
+  assert.equal(isNoisyProfileLine("家=贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑", "note"), true);
+  // 反例：正常兴趣/备注行不受影响（防误伤）
+  assert.equal(isNoisyProfileLine("喜欢GTA6，关注主机版上线进度", "interest"), false);
+  assert.equal(isNoisyProfileLine("关注A股行情与救市、融资保证金比例等政策动向", "interest"), false);
+  assert.equal(isNoisyProfileLine("电话号码、路名、小区名都记不住", "note"), false);
+  assert.equal(isNoisyProfileLine("住在新市区，喜欢去公园跑步", "interest"), false);
+});
+
+test("整文净噪：兴趣分区里的地址串清掉、正常兴趣行保留（生产实盘形态）", () => {
+  const md = [
+    "# 用户画像",
+    "",
+    "## 基本信息",
+    "- 居住地：贵州兴义下午屯九华苑",
+    "",
+    "## 兴趣与习惯",
+    "",
+    "- 喜欢GTA6，关注主机版上线进度",
+    "- 兴义市 · 黔西南布依族苗族自治州 · 贵州省 · 中国",
+    "- 贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑",
+    "- 家=贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑",
+    "",
+    "## 沟通偏好",
+    "",
+    "- 称呼用户时必须使用“王哥”，不接受漏称或改称",
+    "",
+  ].join("\n");
+  const out = sanitizeProfileMarkdown(md);
+  assert.ok(!out.includes(" · 黔西南"), "「 · 」分级地址串被清");
+  assert.ok(!out.includes("家=贵州省"), "受管行格式泄漏被清");
+  assert.ok(!out.includes("下五屯街道九华苑\n"), "全称地址行被清（居住地栏已有权威值）");
+  assert.ok(out.includes("- 喜欢GTA6，关注主机版上线进度"), "正常兴趣行保留");
+  assert.ok(out.includes("- 称呼用户时必须使用“王哥”"), "正常沟通偏好行保留");
+});
+
 test("整文净噪：已删噪声行 + 有真实事实时清残留占位行（mem50 实盘样本）", () => {
   const md = [
     "# 用户画像",

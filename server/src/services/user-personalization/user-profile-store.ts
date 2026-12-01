@@ -13,6 +13,7 @@ function sanitizeActorId(actorId: string): string {
 /** 默认模板自带的样板行（这些行不算「真实事实」） */
 const TEMPLATE_BOILERPLATE_LINES = new Set([
   "（待了解：称呼、所在地、职业等）",
+  "（待了解：居住地、常去地点等）",
   "（待了解）",
   "（重要但不宜归类到以上的信息）",
   "回复偏好：精简直接，口语化，像身边熟人回话；少客服腔、少标题、少表格、少长解释",
@@ -32,6 +33,7 @@ const SYSTEM_SAMPLE_LINE_RE = /^(语气风格：.*（系统(?:会)?根据对话�
 /** section 标题 → 内部键（净噪时需要按 section 判定，如「基本信息」只收档案字段行） */
 const SECTION_TITLE_TO_KEY: Record<string, string> = {
   "基本信息": "basic",
+  "居住与位置": "location",
   "兴趣与习惯": "interest",
   "沟通偏好": "communication",
   "备注": "note",
@@ -45,6 +47,23 @@ const AGENT_META_TARGET_RE = /(助手|agent|AI|记忆|你)/i;
 const RECURRING_BEHAVIOR_RE = /^(会|经常|习惯|倾向|乐于|擅长|喜欢)(主动|不时|频繁|反复|多次|总会|都会|总是)/;
 const UNCERTAIN_RE = /(可能|大概|也许|似乎|推测|没准|不确定|应该是)/;
 const FIELD_LINE_RE = /^([^：:\s]{1,12})\s*[：:]\s*(.+)$/;
+/** 地址/行政区串判定（2026-12-02）：行政区链（省/州/街道…）与「 · 」分级串属于
+ *  「居住与位置」的受管数据（定位管线/常去地点投影专职维护），不是兴趣、偏好或
+ *  备注事实。同一家地址的 5 种写法（全称/缩写/「家=」标注/「 · 」分级串）曾把
+ *  兴趣分区挤成 5 条重复位置行——在写入门槛统一拦下（写入与启动净噪共用）。 */
+const GEO_STRONG_TOKEN_RE = /(省|自治区|自治州|街道|小区|村|镇|乡|县|旗)/g;
+/** 「A · B · C · …」地理分级串（currentPlace/行政区划的典型渲染格式） */
+const GEO_CHAIN_RE = /.+ · .+ · .+/;
+/** 受管行格式泄漏：家=/公司=/常去= 只允许出现在「常去地点：」受管行里 */
+const MANAGED_PLACE_PREFIX_RE = /^(家|公司|常去)=/;
+
+/** 行内容是否是「地址/行政区串」而非用户事实（确定性判定） */
+function isAddressShapedLine(t: string): boolean {
+  if (MANAGED_PLACE_PREFIX_RE.test(t)) return true;
+  if (GEO_CHAIN_RE.test(t)) return true;
+  const strong = t.match(GEO_STRONG_TOKEN_RE) ?? [];
+  return strong.length >= 3;
+}
 
 /**
  * 行内容是否属于「不该进画像」的噪声（确定性判定，不调 LLM）。
@@ -57,6 +76,8 @@ const FIELD_LINE_RE = /^([^：:\s]{1,12})\s*[：:]\s*(.+)$/;
  *  - R6 不确定推断（可能/大概/也许/似乎…）
  *  - R7 档案字段行的值可疑（空、问句、待了解/未知、含频率或不确定词、超 40 字）
  *  - R8 基本信息 section 里非「字段：值」形态的长句（职业/所在地之外的细节不该塞进基本信息）
+ *  - R9 兴趣/沟通/备注里的地址与行政区串（「九华苑、贵州省…街道…」「兴义市 · 黔西南…」、
+ *    「家=…」）：位置归「居住与位置」受管数据，混进这些分区只会制造同义重复行
  * 白名单：系统样板行、占位行（占位行由 section 级规则裁决）永不判噪声。
  */
 export function isNoisyProfileLine(content: string, section?: string): boolean {
@@ -86,8 +107,17 @@ export function isNoisyProfileLine(content: string, section?: string): boolean {
     if (!value || value.length > 40) return true;
     if (/^[?？]/.test(value)) return true;
     if (/待了解|未知|经常|频繁|大概|也许|似乎/.test(value)) return true;
-  } else if (section === "basic" && !/^(用户|我)/.test(t)) {
-    // R8 基本信息里非档案字段形态的细节句（猫粮口味、未定义名词的观察等）
+  } else if (
+    (section === "basic" || section === "location") &&
+    !/^(用户|我)/.test(t)
+  ) {
+    // R8 基本信息里非档案字段形态的细节句（猫粮口味、未定义名词的观察等）；
+    // 居住与位置同理——非「字段：值」行必须有主语（用户…），否则 Agent 会
+    // 把「在兴义」这种残句读成任何人的位置。
+    return true;
+  }
+  // R9 兴趣/沟通/备注里的地址与行政区串：位置数据只归「居住与位置」受管通道
+  if ((section === "interest" || section === "note" || section === "communication") && isAddressShapedLine(t)) {
     return true;
   }
   return false;
@@ -167,6 +197,7 @@ export function sanitizeProfileMarkdown(md: string): string {
 /** 各 section 内容行上限（保留最新）；防止同一句被反复追加把画像撑成流水账。 */
 const SECTION_LINE_CAPS: Record<string, number> = {
   basic: 16,
+  location: 10,
   interest: 10,
   communication: 10,
   note: 10,
@@ -282,6 +313,10 @@ export function defaultUserProfileMarkdown(actorId: string): string {
 ## 基本信息
 
 - （待了解：称呼、所在地、职业等）
+
+## 居住与位置
+
+- （待了解：居住地、常去地点等）
 
 ## 兴趣与习惯
 
