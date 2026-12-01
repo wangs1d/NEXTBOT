@@ -8,10 +8,13 @@ import { join, dirname } from "node:path";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
 import { readProfileMeta, parseProfileLines } from "../../brain/profile-lines-meta.js";
 import { UserProfileStore } from "../../services/user-personalization/user-profile-store.js";
+import { ActorContextService } from "../../services/actor-context-service.js";
+import { GeofenceService } from "../../services/geofence-service.js";
 
-const SECTION_KEYS = new Set(["basic", "interest", "communication", "note"]);
+const SECTION_KEYS = new Set(["basic", "location", "interest", "communication", "note"]);
 const SECTION_TITLE_TO_KEY: Record<string, string> = {
   基本信息: "basic",
+  居住与位置: "location",
   兴趣与习惯: "interest",
   沟通偏好: "communication",
   备注: "note",
@@ -53,6 +56,19 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
         metadata: m?.metadata ?? null,
       });
     }
+    // 5 个规范分区恒输出（2026-12-02，对齐 Muse/ChatGPT 的固定分区档案）：
+    // 空分区也要返回——客户端据此渲染空态引导 + 「新增一行」入口，而不是
+    // 让分区凭空消失（兴趣分区清空后就再也加不回去的教训）。
+    const CANONICAL_SECTIONS: Array<{ key: string; title: string }> = [
+      { key: "basic", title: "基本信息" },
+      { key: "location", title: "居住与位置" },
+      { key: "interest", title: "兴趣与习惯" },
+      { key: "communication", title: "沟通偏好" },
+      { key: "note", title: "备注" },
+    ];
+    for (const c of CANONICAL_SECTIONS) {
+      if (!sections.has(c.key)) sections.set(c.key, { key: c.key, title: c.title, lines: [] });
+    }
 
     // 理解档案 / 事实库只读概览（库未装配时为空数组）
     let understandings: Array<Record<string, unknown>> = [];
@@ -90,6 +106,40 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       /* 无队列文件 */
     }
 
+    // 居住与位置（2026-12-02 用户定：位置要有专门一块，不再散在画像行里）。
+    // currentPlace 是定位管线的最新快照（自动观察），geofences 是用户/Agent
+    // 建的地理围栏——两者都不是画像行，客户端按只读条目渲染，不进 USER_PROFILE.md
+    // （它们持续变化，写进画像就是又一份会漂移的副本）。
+    let currentPlace: string | null = null;
+    let geofences: Array<Record<string, unknown>> = [];
+    try {
+      const ctx = new ActorContextService().get(actorId);
+      const loc = ctx?.location;
+      if (loc) {
+        currentPlace =
+          loc.label?.trim() ||
+          [loc.district?.trim(), loc.city?.trim(), loc.region?.trim()]
+            .filter((part) => part && part.length > 0)
+            .join(" · ") ||
+          null;
+      }
+    } catch {
+      /* 位置快照不可用 → null */
+    }
+    try {
+      geofences = new GeofenceService()
+        .list(actorId)
+        .map((f) => ({
+          id: f.id,
+          name: f.name,
+          radiusMeters: f.radiusMeters,
+          event: f.event,
+          enabled: f.enabled,
+        }));
+    } catch {
+      /* 围栏库不可用 → 空列表 */
+    }
+
     return {
       ok: true,
       actorId,
@@ -101,6 +151,7 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       pendingClaims,
       understandingChanges,
       understandingStats,
+      location: { currentPlace, geofences },
       injectionTrace: query.sessionId ? readMemoryInjectionTrace(actorId, query.sessionId, profileRecallRevision(actorId)) : null,
     };
   });

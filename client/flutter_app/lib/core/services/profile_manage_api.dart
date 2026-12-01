@@ -6,18 +6,26 @@ import "../config/api_config.dart";
 import "nb_http.dart";
 
 class ProfileClaimDetails {
-  const ProfileClaimDetails({this.status = "unverified", this.verification = "needs_review", this.scope, this.quotes = const <String>[]});
+  const ProfileClaimDetails({this.status = "unverified", this.verification = "needs_review", this.scope, this.sourceRef = "", this.quotes = const <String>[]});
   final String status;
   final String verification;
   final String? scope;
+
+  /// 首条证据的来源标记：profile-manage:user-edit = 用户手动补的，其余 = 对话里来的。
+  final String sourceRef;
   final List<String> quotes;
+
+  /// 行来源徽章（ChatGPT Memory Sources 同款语义：写进来的 vs 聊出来的）。
+  String get sourceBadge => sourceRef.contains("profile-manage") ? "你补充的" : "对话里记下";
 
   String get label => verification == "needs_review" ? "待核实" : status == "inferred" ? "语境理解（非字面事实）" : "用户自述";
   static ProfileClaimDetails fromJson(dynamic value) {
     final Map<String, dynamic> data = value is Map<String, dynamic> ? value : <String, dynamic>{};
+    final List<dynamic> evidence = (data["evidence"] as List<dynamic>?) ?? const <dynamic>[];
     return ProfileClaimDetails(status: data["epistemicStatus"]?.toString() ?? "unverified",
       verification: data["verification"]?.toString() ?? "needs_review", scope: data["scope"]?.toString(),
-      quotes: ((data["evidence"] as List<dynamic>?) ?? <dynamic>[]).whereType<Map<String, dynamic>>()
+      sourceRef: evidence.whereType<Map<String, dynamic>>().map((e) => e["sourceRef"]?.toString() ?? "").firstWhere((s) => s.isNotEmpty, orElse: () => ""),
+      quotes: evidence.whereType<Map<String, dynamic>>()
         .map((e) => e["quote"]?.toString() ?? "").where((q) => q.isNotEmpty).toList());
   }
 }
@@ -112,6 +120,41 @@ class ProfileFactItem {
       );
 }
 
+/// 一条用户围栏（地理围栏，画像页「居住与位置」块里只读展示）。
+class ProfileGeofenceItem {
+  const ProfileGeofenceItem({
+    required this.name,
+    this.radiusMeters = 0,
+    this.event = "",
+    this.enabled = true,
+  });
+
+  final String name;
+  final int radiusMeters;
+
+  /// enter / leave / both
+  final String event;
+  final bool enabled;
+
+  /// 主语明确的一行文案：「用户围栏「家」：到达或离开时触发（半径 200 米）」。
+  String get line {
+    final String ev = switch (event) {
+      "enter" => "到达时触发",
+      "leave" => "离开时触发",
+      _ => "到达或离开时触发",
+    };
+    final String suffix = enabled ? "" : "（已停用）";
+    return "用户围栏「$name」：$ev，半径 $radiusMeters 米$suffix";
+  }
+
+  static ProfileGeofenceItem fromJson(Map<String, dynamic> json) => ProfileGeofenceItem(
+        name: json["name"]?.toString() ?? "",
+        radiusMeters: (json["radiusMeters"] as num?)?.toInt() ?? 0,
+        event: json["event"]?.toString() ?? "",
+        enabled: json["enabled"] != false,
+      );
+}
+
 /// 一条理解演变记录（旧理解 → 取代它的新理解）。
 /// 用于回答「你现在为什么这么认为我」，是理解档案唯一的可解释数据面。
 class ProfileChangeItem {
@@ -148,6 +191,8 @@ class ProfileManageData {
     this.pendingClaims = const <ProfileUnderstandingItem>[],
     this.understandingChanges = const <ProfileChangeItem>[],
     this.understandingStats = const <String, int>{},
+    this.currentPlace,
+    this.geofences = const <ProfileGeofenceItem>[],
   });
 
   final String markdown;
@@ -160,6 +205,12 @@ class ProfileManageData {
 
   /// active / pending / reviewed / superseded 计数（监控待确认积压用）。
   final Map<String, int> understandingStats;
+
+  /// 当前位置（服务端从最新定位快照取的行政区划描述；null = 没有有效快照）。
+  final String? currentPlace;
+
+  /// 用户围栏（画像页「居住与位置」块只读展示；非画像行，不可编辑）。
+  final List<ProfileGeofenceItem> geofences;
 
   static ProfileManageData fromJson(Map<String, dynamic> json) => ProfileManageData(
         markdown: json["markdown"]?.toString() ?? "",
@@ -184,6 +235,11 @@ class ProfileManageData {
             .toList(),
         understandingStats: ((json["understandingStats"] as Map<String, dynamic>?) ?? <String, dynamic>{})
             .map((String key, dynamic value) => MapEntry<String, int>(key, (value as num?)?.toInt() ?? 0)),
+        currentPlace: (json["location"] as Map<String, dynamic>?)?["currentPlace"]?.toString(),
+        geofences: (((json["location"] as Map<String, dynamic>?)?["geofences"] as List<dynamic>?) ?? <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map(ProfileGeofenceItem.fromJson)
+            .toList(),
       );
 }
 

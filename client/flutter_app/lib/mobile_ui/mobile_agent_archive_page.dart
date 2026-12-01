@@ -27,15 +27,20 @@ extension AgentArchiveKindX on AgentArchiveKind {
   String get blurb => switch (this) {
         AgentArchiveKind.soul => "根设定写在 SOUL 文件里，处事层是你们处出来的默契。",
         AgentArchiveKind.memory => "从你们聊天里记下的事，按时间分层。改了立刻生效，删了就是真忘。",
-        AgentArchiveKind.profile => "它对你的理解，按分区归档。改了它下次就这么认。",
+        AgentArchiveKind.profile =>
+          "它对你的理解，按分区归档。改了下一次就这么认；不用一次设完，平时聊天它会自己学。",
       };
 
   bool get canDelete => this != AgentArchiveKind.soul;
   bool get canAdd => this == AgentArchiveKind.profile;
 }
 
-/// 档案编辑页：分层列表，点行改写（记忆/画像还能删）。
+/// 档案编辑页：分层列表，**点行直接改**（2026-12-02 用户定：不要叉按钮、
+/// 不要弹窗，也不要取消/完成按钮——点哪行哪行原地变成输入框，点输入框
+/// 以外的任何地方即保存；人设单行也可以直接按键盘「完成」）。
 ///
+/// 删除走滑动手势：记忆/画像的行往左一划露出删除，划了就删（无确认弹窗）。
+/// 人设不可删。画像每个分区尾部有「+ 新增一行」，点它原地出现空输入框。
 /// 三个来源都用 [AgentArchiveGroup] 渲染——组标题 + 组内一张玻璃卡 + 行间
 /// 细线。差异只在「保存调哪个接口」和「能不能删/加」。
 class MobileAgentArchivePage extends StatefulWidget {
@@ -62,8 +67,10 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   bool _loading = true;
   bool _busy = false;
 
-  /// 画像新增时可选的分区（key → 标题），从已有行里归纳。
-  final Map<String, String> _sections = <String, String>{};
+  /// 正在原地编辑的行（AgentArchiveEntry.rowKey；画像新增 = `add:<section>`）。
+  /// null = 没有行处于编辑态。同一时刻只允许一行编辑。
+  String? _editingKey;
+  TextEditingController? _editCtrl;
 
   @override
   void initState() {
@@ -71,20 +78,16 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     final List<AgentArchiveGroup>? preview = widget.previewGroups;
     if (preview != null) {
       _groups = preview;
-      _indexSections(preview);
       _loading = false;
     } else {
       _load();
     }
   }
 
-  void _indexSections(List<AgentArchiveGroup> groups) {
-    _sections.clear();
-    for (final AgentArchiveGroup g in groups) {
-      for (final AgentArchiveEntry e in g.entries) {
-        if (e.section.isNotEmpty) _sections[e.section] = g.title;
-      }
-    }
+  @override
+  void dispose() {
+    _editCtrl?.dispose();
+    super.dispose();
   }
 
   /// [trustEmpty]：改/删后的重拉传 true——api 对失败和真空都返回空列表，
@@ -102,7 +105,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       if (cachedGroups.isNotEmpty && _groups.isEmpty) {
         setState(() {
           _groups = cachedGroups;
-          _indexSections(cachedGroups);
           _loading = false;
         });
       }
@@ -122,7 +124,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       });
       setState(() {
         _groups = list;
-        _indexSections(list);
         _loading = false;
       });
       return;
@@ -133,7 +134,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     });
     setState(() {
       _groups = list;
-      _indexSections(list);
       _loading = false;
     });
   }
@@ -145,6 +145,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
           <String, dynamic>{
             "title": g.title,
             "hint": g.hint,
+            "sectionKey": g.sectionKey,
             "entries": <Map<String, dynamic>>[
               for (final AgentArchiveEntry e in g.entries)
                 <String, dynamic>{
@@ -155,6 +156,9 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                   "meta": e.meta,
                   "docSection": e.docSection,
                   "docLine": e.docLine,
+                  "readOnly": e.readOnly,
+                  "sourceBadge": e.sourceBadge,
+                  "traceNote": e.traceNote,
                 },
             ],
           },
@@ -163,24 +167,28 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   List<AgentArchiveGroup> _decodeGroups(List<dynamic> raw) =>
       <AgentArchiveGroup>[
         for (final dynamic g in raw.whereType<Map<String, dynamic>>())
-          AgentArchiveGroup(
-            title: g["title"]?.toString() ?? "",
-            hint: g["hint"]?.toString() ?? "",
-            entries: <AgentArchiveEntry>[
-              for (final dynamic e
-                  in ((g["entries"] as List<dynamic>?) ?? const <dynamic>[])
-                      .whereType<Map<String, dynamic>>())
-                AgentArchiveEntry(
-                  id: e["id"]?.toString() ?? "",
-                  label: e["label"]?.toString() ?? "",
-                  text: e["text"]?.toString() ?? "",
-                  section: e["section"]?.toString() ?? "",
-                  meta: e["meta"]?.toString() ?? "",
-                  docSection: (e["docSection"] as num?)?.toInt() ?? -1,
-                  docLine: (e["docLine"] as num?)?.toInt() ?? -1,
-                ),
-            ],
-          ),
+            AgentArchiveGroup(
+              title: g["title"]?.toString() ?? "",
+              hint: g["hint"]?.toString() ?? "",
+              sectionKey: g["sectionKey"]?.toString() ?? "",
+              entries: <AgentArchiveEntry>[
+                for (final dynamic e
+                    in ((g["entries"] as List<dynamic>?) ?? const <dynamic>[])
+                        .whereType<Map<String, dynamic>>())
+                  AgentArchiveEntry(
+                    id: e["id"]?.toString() ?? "",
+                    label: e["label"]?.toString() ?? "",
+                    text: e["text"]?.toString() ?? "",
+                    section: e["section"]?.toString() ?? "",
+                    meta: e["meta"]?.toString() ?? "",
+                    docSection: (e["docSection"] as num?)?.toInt() ?? -1,
+                    docLine: (e["docLine"] as num?)?.toInt() ?? -1,
+                    readOnly: e["readOnly"] == true,
+                    sourceBadge: e["sourceBadge"]?.toString() ?? "",
+                    traceNote: e["traceNote"]?.toString() ?? "",
+                  ),
+              ],
+            ),
       ];
 
   void _toast(String text) {
@@ -188,85 +196,75 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
-  /// 弹一个输入框，返回用户填的新值（null = 取消/没改）。
-  Future<String?> _prompt({
-    required String title,
-    required String initial,
-    int maxLength = 120,
-    bool multiline = false,
-  }) async {
-    final TextEditingController ctrl = TextEditingController(text: initial);
-    final String? result = await showDialog<String>(
-      context: context,
-      builder: (BuildContext ctx) {
-        final MobilePalette p = MobileTheme.of(ctx);
-        return AlertDialog(
-          backgroundColor: p.surface,
-          title: Text(title, style: TextStyle(fontSize: 16, color: p.textPrimary)),
-          content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            maxLength: maxLength,
-            maxLines: multiline ? 4 : 1,
-            minLines: 1,
-            style: TextStyle(fontSize: 14, color: p.textPrimary),
-            decoration: InputDecoration(
-              counterStyle: TextStyle(color: p.textMuted, fontSize: 11),
-              hintStyle: TextStyle(color: p.textMuted),
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: Text("取消", style: TextStyle(color: p.textSecondary)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-              child: Text(
-                "保存",
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-    ctrl.dispose();
-    if (result == null || result.isEmpty) return null;
-    if (result == initial.trim()) return null;
-    return result;
+  // ── 原地编辑 ─────────────────────────────────────────────────────
+
+  void _startEdit(AgentArchiveEntry e) {
+    if (_busy || e.readOnly) return;
+    _cancelEdit();
+    setState(() {
+      _editingKey = e.rowKey;
+      _editCtrl = TextEditingController(text: e.text);
+    });
   }
 
-  Future<void> _editEntry(AgentArchiveEntry e) async {
+  void _startAdd(String section) {
     if (_busy) return;
-    final bool isDoc = widget.kind == AgentArchiveKind.soul && e.isSoulDoc;
-    final String? next = await _prompt(
-      title: isDoc ? "改写这句" : (e.label.isEmpty ? "改写" : e.label),
-      initial: e.text,
-      maxLength: isDoc ? 200 : (widget.kind == AgentArchiveKind.soul ? 60 : 160),
-      multiline: !isDoc && widget.kind != AgentArchiveKind.soul,
-    );
-    if (next == null) return;
+    _cancelEdit();
+    setState(() {
+      _editingKey = "add:$section";
+      _editCtrl = TextEditingController(text: "");
+    });
+  }
+
+  void _cancelEdit() {
+    if (_editingKey == null) return;
+    _editCtrl?.dispose();
+    _editCtrl = null;
+    if (mounted) setState(() => _editingKey = null);
+  }
+
+  bool get _isAdding => _editingKey?.startsWith("add:") ?? false;
+
+  /// 提交当前编辑（[entry] 传 null 表示画像新增）。编辑框立即收起；
+  /// 保存失败时提示，行内容等下次重拉自愈。
+  Future<void> _commitEdit({AgentArchiveEntry? entry}) async {
+    if (_busy) return;
+    final String? key = _editingKey;
+    final TextEditingController? ctrl = _editCtrl;
+    if (key == null || ctrl == null) return;
+    final String next = ctrl.text.trim();
+    _editCtrl = null;
+    _editingKey = null;
+    ctrl.dispose();
+    setState(() {});
+    if (next.isEmpty) return;
     setState(() => _busy = true);
-    final bool ok = switch (widget.kind) {
-      AgentArchiveKind.soul => isDoc
-          ? await _api.saveSoulDocLine(
-              section: e.docSection,
-              line: e.docLine,
-              text: next,
-            )
-          : await _api.saveSoul(key: e.label, value: next),
-      AgentArchiveKind.memory => await _api.updateMemory(id: e.id, content: next),
-      AgentArchiveKind.profile => await _api.mutateProfileLine(
-          op: "UPDATE",
-          section: e.section,
-          line: next,
-          match: e.text,
-        ),
-    };
+    bool ok = false;
+    if (entry == null && key.startsWith("add:")) {
+      ok = await _api.mutateProfileLine(
+        op: "ADD",
+        section: key.substring(4),
+        line: next,
+      );
+    } else if (entry != null) {
+      final bool isDoc = widget.kind == AgentArchiveKind.soul && entry.isSoulDoc;
+      ok = switch (widget.kind) {
+        AgentArchiveKind.soul => isDoc
+            ? await _api.saveSoulDocLine(
+                section: entry.docSection,
+                line: entry.docLine,
+                text: next,
+              )
+            : await _api.saveSoul(key: entry.label, value: next),
+        AgentArchiveKind.memory => await _api.updateMemory(id: entry.id, content: next),
+        AgentArchiveKind.profile => await _api.mutateProfileLine(
+            op: "UPDATE",
+            section: entry.section,
+            line: next,
+            match: entry.text,
+          ),
+      };
+    }
     if (!mounted) return;
     setState(() => _busy = false);
     if (!ok) {
@@ -276,38 +274,9 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     await _load(trustEmpty: true);
   }
 
+  /// 左划删除：划了就删（无确认弹窗），结果用 SnackBar 回一句。
   Future<void> _deleteEntry(AgentArchiveEntry e) async {
-    if (_busy) return;
-    final bool? yes = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext ctx) {
-        final MobilePalette p = MobileTheme.of(ctx);
-        return AlertDialog(
-          backgroundColor: p.surface,
-          content: Text(
-            "删掉这条？删了它就真不记得了。",
-            style: TextStyle(fontSize: 14, color: p.textPrimary),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: Text("算了", style: TextStyle(color: p.textSecondary)),
-            ),
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: Text(
-                "删掉",
-                style: TextStyle(
-                  color: const Color(0xFFE5484D),
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-    if (yes != true) return;
+    if (_busy || e.readOnly) return;
     setState(() => _busy = true);
     final bool ok = widget.kind == AgentArchiveKind.memory
         ? await _api.deleteMemory(e.id)
@@ -322,60 +291,10 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       _toast("没删掉，再试一次");
       return;
     }
-    await _load(trustEmpty: true);
-  }
-
-  Future<void> _addEntry() async {
-    if (_busy || _sections.isEmpty) {
-      _toast("还没有可写入的分区");
-      return;
-    }
-    final String? section = _sections.length == 1
-        ? _sections.keys.first
-        : await showModalBottomSheet<String>(
-            context: context,
-            backgroundColor: Colors.transparent,
-            builder: (BuildContext ctx) {
-              final MobilePalette p = MobileTheme.of(ctx);
-              return SafeArea(
-                child: Container(
-                  margin: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: p.surface,
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      for (final MapEntry<String, String> e in _sections.entries)
-                        ListTile(
-                          title: Text(
-                            e.value,
-                            style: TextStyle(fontSize: 14, color: p.textPrimary),
-                          ),
-                          onTap: () => Navigator.of(ctx).pop(e.key),
-                        ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          );
-    if (section == null) return;
-    final String? line = await _prompt(title: "新增一条", initial: "");
-    if (line == null) return;
-    setState(() => _busy = true);
-    final bool ok = await _api.mutateProfileLine(
-      op: "ADD",
-      section: section,
-      line: line,
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("已删除")),
     );
-    if (!mounted) return;
-    setState(() => _busy = false);
-    if (!ok) {
-      _toast("没加上，再试一次");
-      return;
-    }
     await _load(trustEmpty: true);
   }
 
@@ -405,13 +324,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
               icon: Icon(Icons.arrow_back_rounded, color: p.textPrimary),
             ),
           ),
-          actions: <Widget>[
-            if (widget.kind.canAdd)
-              TextButton(
-                onPressed: _busy ? null : _addEntry,
-                child: Text("新增", style: TextStyle(color: p.textPrimary)),
-              ),
-          ],
           title: Text(
             "${widget.kind.title} · ${widget.agentName}",
             style: TextStyle(
@@ -480,6 +392,16 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     AgentArchiveGroup g, {
     required bool dark,
   }) {
+    // 空分区也要能加：优先用 group 自带的 sectionKey（空分区没有 entries 可推导）。
+    final String? addSection = widget.kind.canAdd
+        ? (g.sectionKey.isNotEmpty
+            ? g.sectionKey
+            : (g.entries.where((AgentArchiveEntry e) => !e.readOnly).isNotEmpty
+                ? g.entries.firstWhere((AgentArchiveEntry e) => !e.readOnly).section
+                : null))
+        : null;
+    // 分区计数（ChatGPT Manage Memory / Muse 同款）：让一眼看出这块记了多少。
+    final int count = g.entries.where((AgentArchiveEntry e) => !e.readOnly).length;
     return Padding(
       padding: const EdgeInsets.only(bottom: 22),
       child: Column(
@@ -487,14 +409,27 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         children: <Widget>[
           Padding(
             padding: EdgeInsets.only(left: 6, bottom: g.hint.isEmpty ? 8 : 3),
-            child: Text(
-              g.title,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                letterSpacing: 0.4,
-                color: p.textSecondary,
-              ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: <Widget>[
+                Text(
+                  g.title,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    letterSpacing: 0.4,
+                    color: p.textSecondary,
+                  ),
+                ),
+                if (count > 0) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Text(
+                    "$count 条",
+                    style: TextStyle(fontSize: 11, color: p.textMuted),
+                  ),
+                ],
+              ],
             ),
           ),
           if (g.hint.isNotEmpty)
@@ -516,7 +451,9 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
             radius: BorderRadius.circular(16),
             child: Column(
               children: <Widget>[
-                for (final AgentArchiveEntry e in g.entries) _row(p, e),
+                for (final AgentArchiveEntry e in g.entries)
+                  _rowOrEditor(p, e),
+                if (addSection != null) _addRow(p, addSection),
               ],
             ),
           ),
@@ -525,12 +462,83 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     );
   }
 
-  Widget _row(MobilePalette p, AgentArchiveEntry e) {
+  /// 行入口：编辑中的行换成输入框，其余按只读/可编辑渲染。
+  Widget _rowOrEditor(MobilePalette p, AgentArchiveEntry e) {
+    if (!e.readOnly && _editingKey == e.rowKey) {
+      return _editorRow(p);
+    }
+    return _row(p, e);
+  }
+
+  /// 原地编辑器：只有一个输入框，没有按钮（2026-12-02 用户定）。
+  /// 提交 = 点输入框以外的任何地方（onTapOutside），人设单行也可按键盘
+  /// 「完成」。空内容提交 = 什么都不存，编辑框收起，等效取消。
+  Widget _editorRow(MobilePalette p) {
+    final TextEditingController ctrl = _editCtrl!;
+    final bool singleLine = widget.kind == AgentArchiveKind.soul;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+      child: TextField(
+        controller: ctrl,
+        autofocus: true,
+        maxLines: singleLine ? 1 : null,
+        minLines: singleLine ? 1 : 2,
+        // 人设行是单句，键盘「完成」即提交；记忆/画像可换行，点外面提交。
+        textInputAction: singleLine ? TextInputAction.done : TextInputAction.newline,
+        onSubmitted: singleLine ? (_) => _commitEdit(entry: _editingEntry()) : null,
+        onTapOutside: (_) => _commitEdit(entry: _editingEntry()),
+        style: TextStyle(fontSize: 14, height: 1.45, color: p.textPrimary),
+        decoration: InputDecoration(
+          isDense: true,
+          border: InputBorder.none,
+          hintText: _isAdding ? "写一条新内容" : null,
+          hintStyle: TextStyle(fontSize: 14, color: p.textMuted),
+        ),
+      ),
+    );
+  }
+
+  /// 当前编辑对应的原行（新增时为 null）。
+  AgentArchiveEntry? _editingEntry() {
+    final String? key = _editingKey;
+    if (key == null || key.startsWith("add:")) return null;
+    for (final AgentArchiveGroup g in _groups) {
+      for (final AgentArchiveEntry e in g.entries) {
+        if (e.rowKey == key) return e;
+      }
+    }
+    return null;
+  }
+
+  /// 画像分区尾部的「+ 新增一行」：点它原地出现空输入框，不再弹任何窗。
+  Widget _addRow(MobilePalette p, String section) {
+    if (_editingKey == "add:$section") return _editorRow(p);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: _busy ? null : () => _editEntry(e),
+      onTap: _busy ? null : () => _startAdd(section),
       child: Padding(
-        padding: EdgeInsets.fromLTRB(14, 13, widget.kind.canDelete ? 4 : 14, 13),
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        child: Row(
+          children: <Widget>[
+            Icon(Icons.add_rounded, size: 16, color: p.textMuted),
+            const SizedBox(width: 6),
+            Text(
+              "新增一行",
+              style: TextStyle(fontSize: 13, color: p.textMuted),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _row(MobilePalette p, AgentArchiveEntry e) {
+    final bool editable = !e.readOnly;
+    final Widget content = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: editable && !_busy ? () => _startEdit(e) : null,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(14, 13, 14, 13),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
@@ -557,6 +565,20 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                       color: p.textPrimary,
                     ),
                   ),
+                  // 来源 + 溯源小字（ChatGPT Memory Sources 同款）：对话里记下的 /
+                  // 你补充的 · 聊到过几次 · 最后确认时间。黑底上一行 11px 灰字，
+                  // 不抢正文。
+                  if (widget.kind == AgentArchiveKind.profile &&
+                      (e.sourceBadge.isNotEmpty || e.traceNote.isNotEmpty)) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Text(
+                      <String>[
+                        if (e.sourceBadge.isNotEmpty) e.sourceBadge,
+                        if (e.traceNote.isNotEmpty) e.traceNote,
+                      ].join(" · "),
+                      style: TextStyle(fontSize: 11, height: 1.4, color: p.textMuted),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -568,20 +590,43 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                   style: TextStyle(fontSize: 11, color: p.textMuted),
                 ),
               ),
-            if (widget.kind.canDelete)
-              IconButton(
-                tooltip: "删除",
-                onPressed: _busy ? null : () => _deleteEntry(e),
-                icon: Icon(
-                  Icons.close_rounded,
-                  size: 16,
-                  color: p.textMuted,
-                ),
-                visualDensity: VisualDensity.compact,
-              ),
           ],
         ),
       ),
+    );
+    // 叉按钮退场（2026-12-02 用户定）：删除走左划；只读行（位置/围栏）
+    // 和不可删的人设不包 Dismissible。
+    if (!widget.kind.canDelete || e.readOnly) return content;
+    return Dismissible(
+      key: ValueKey<String>(e.rowKey),
+      direction: _busy || _editingKey != null
+          ? DismissDirection.none
+          : DismissDirection.endToStart,
+      background: Container(
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 16),
+        decoration: BoxDecoration(
+          color: const Color(0xFFE5484D).withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.delete_outline_rounded,
+                size: 16, color: const Color(0xFFE5484D)),
+            const SizedBox(width: 5),
+            Text(
+              "删除",
+              style: TextStyle(
+                fontSize: 12,
+                color: const Color(0xFFE5484D),
+              ),
+            ),
+          ],
+        ),
+      ),
+      onDismissed: (_) => _deleteEntry(e),
+      child: content,
     );
   }
 

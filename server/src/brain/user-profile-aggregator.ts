@@ -48,6 +48,7 @@ import {
 } from "../services/user-personalization/profile-fact-authority.js";
 import { touchProfileLines, parseProfileLines } from "./profile-lines-meta.js";
 import { isMemoryUnifiedExtractEnabled, isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
+import { resolveProfileWriteIdentity } from "../services/user-personalization/profile-write-identity.js";
 
 export interface ProfileAggregatorConfig {
   enabled: boolean;
@@ -79,7 +80,7 @@ export function loadProfileAggregatorConfig(): ProfileAggregatorConfig {
  * 结构化画像操作（LLM 输出契约 + 确定性应用）
  * ────────────────────────────────────────────────────────────── */
 
-export type ProfileSectionKey = "basic" | "interest" | "communication" | "note";
+export type ProfileSectionKey = "basic" | "location" | "interest" | "communication" | "note";
 
 export interface ProfileOp {
   metadata?: ClaimMetadata;
@@ -103,6 +104,7 @@ export interface AppliedOp {
 /** 画像 md 的 section 标题（与 UserProfileStore 默认模板一致） */
 const SECTION_HEADINGS: Record<ProfileSectionKey, string> = {
   basic: "## 基本信息",
+  location: "## 居住与位置",
   interest: "## 兴趣与习惯",
   communication: "## 沟通偏好",
   note: "## 备注",
@@ -316,7 +318,7 @@ function buildExtractMessages(
     "规则：",
     "1. 只提取用户明确表达、对未来对话仍有价值的稳定信息（姓名/称呼、所在地、职业、长期偏好、禁忌、长期事实）；寒暄、一次性任务细节、当下情绪不提取。",
     "2. 疑问不是事实：用户问「我叫什么」不得抽取任何姓名；只有用户陈述（如「我叫X」「X 记住没有」「以后叫我X」）才算姓名信息。",
-    "3. section 取值：basic（基本信息：称呼/所在地/职业）、interest（兴趣与习惯）、communication（沟通偏好）、note（备注：重要但不宜归类）。",
+    "3. section 取值：basic（基本信息：称呼/职业）、location（居住与位置：居住地/常去地点，居住地只写一个权威值，禁止同义行并存）、interest（兴趣与习惯）、communication（沟通偏好）、note（备注：重要但不宜归类）。",
     "4. op 取值：ADD（画像中不存在该事实）、UPDATE（已有同类条目需修正，match 填旧条目定位关键词）、DELETE（旧条目已被否定或过时，match 填定位关键词）。",
     "5. line 是一行短句（不超过 40 字），格式「字段：值」或自然短句，不带「- 」前缀、不带 markdown。",
     "6. 与现有画像语义重复的信息不要再次输出；拿不准就不输出。",
@@ -636,11 +638,14 @@ export class UserProfileAggregator {
   async updateProfile(actorId: string, ops: ProfileOp[]): Promise<ProfileUpdateResult> {
     return this.runSerialized(actorId, async () => {
       const currentProfile = await this.store.read(actorId);
-      const preview = applyProfileOps(currentProfile, ops);
+      // 预览也走同一性层：手工 ADD 一条已存在的事实要如实报「没有产生变更」，
+      // 而不是写入了却被同一性层丢掉还给调用方报成功。
+      const identity = await resolveProfileWriteIdentity(currentProfile, ops);
+      const preview = applyProfileOps(currentProfile, identity.ops);
       if (preview.applied.length === 0 || preview.profile === currentProfile) {
         return { changed: false, verified: true, skipped: preview.skipped, profile: currentProfile };
       }
-      const verified = await this.applyOpsAndPersist(actorId, currentProfile, ops);
+      const verified = await this.applyOpsAndPersist(actorId, currentProfile, identity.ops);
       return {
         changed: true,
         verified,
@@ -668,7 +673,17 @@ export class UserProfileAggregator {
     currentProfile: string,
     ops: ProfileOp[],
   ): Promise<boolean> {
-    const { profile: next, applied, skipped } = applyProfileOps(currentProfile, ops);
+    // 写入同一性（2026-12-02 根修）：ADD 先对照库内既有事实做同一性判定——
+    // 字段路由（注册表定落位）→ 字段单行制（latest-wins）→ 语义同一（相似即
+    // 同一条事实，同分区替换/跨分区丢弃）。此后「同一事实多种措辞并存」在
+    // 结构上不再可能，而不是靠词表逐条拦。
+    const identity = await resolveProfileWriteIdentity(currentProfile, ops);
+    if (identity.decisions.length > 0) {
+      console.info(
+        `[ProfileAggregator] 写入同一性判定: ${actorId} (${identity.decisions.length} 条: ${identity.decisions.join(" | ")})`,
+      );
+    }
+    const { profile: next, applied, skipped } = applyProfileOps(currentProfile, identity.ops);
     if (skipped.length > 0) {
       console.info(
         `[ProfileAggregator] 画像写入拒绝噪声条目: ${actorId} (${skipped.length} 条: ${skipped.join(" | ")})`,
