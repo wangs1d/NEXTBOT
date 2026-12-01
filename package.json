@@ -1,6 +1,7 @@
 {
   "name": "nextbot",
   "private": true,
+  "engines": { "node": ">=22.13.0 <25" },
   "version": "0.1.0",
   "type": "module",
   "workspaces": [
@@ -10,6 +11,10 @@
     "packages/picture"
   ],
   "scripts": {
+    "build:release": "node scripts/fast-prebuild.mjs --force && npm run build:ts -w nextbot-server",
+    "check": "node scripts/check.mjs",
+    "test:engineering": "node --import tsx --test server/test/semaphore.test.ts server/test/worker-pool.test.ts server/test/readiness.test.ts server/test/runtime-lifecycle.test.ts server/test/turn-trace.test.ts",
+    "bench:engineering": "node scripts/bench-engineering.mjs",
     "dev:all": "node scripts/dev-all.mjs",
     "migrate:legacy": "node scripts/migrate-legacy-data.mjs",
     "migrate:actor": "node scripts/migrate-actor-claim.mjs",

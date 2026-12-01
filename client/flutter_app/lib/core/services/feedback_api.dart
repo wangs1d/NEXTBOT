@@ -5,6 +5,7 @@ import "package:http/http.dart" as http;
 import "../config/api_config.dart";
 import "access_auth_api.dart";
 import "install_identity.dart";
+import "chat_turn_telemetry.dart";
 import "./nb_http.dart";
 
 /// 反馈提交/查询的通用结果包装。
@@ -107,6 +108,9 @@ class FeedbackApi {
   }) async {
     try {
       final String actor = await InstallIdentity.instance.actorId();
+      final Map<String, Object> attachedDiagnostics = <String, Object>{
+        ...ChatTurnTelemetry.instance.latestDiagnostics, ...diagnostics,
+      };
       final http.Response res = await _client
           .post(
             // 身份必须进 **query**（2026-11-12 根修）：周界鉴权在 onRequest 裁决，
@@ -124,7 +128,7 @@ class FeedbackApi {
               "title": title,
               "description": description,
               if (contact != null && contact.isNotEmpty) "contact": contact,
-              if (diagnostics.isNotEmpty) "diagnostics": diagnostics,
+              if (attachedDiagnostics.isNotEmpty) "diagnostics": attachedDiagnostics,
             }),
           )
           .timeout(_timeout);

@@ -171,7 +171,10 @@ test("C1 AgentMemorySyncService 启动时清理存量污染行并写回", async 
   assert.ok(!summary.includes("RENDER_HINT"), "协议残留应清除");
   assert.ok(summary.includes("用户已婚，妻子是刘浩存"), "事实行必须保留");
   assert.equal(String(snap.entries.session_recap ?? ""), "", "全是污染行时应清空");
-  assert.ok(String(snap.entries.memory_facts).includes("用户已婚"));
+  // 2026-12-01 槽位退役：memory_facts 已被 forbidWrites + 启动期物理删除，
+  // 事实只存在 structured_facts。旧断言「memory_facts 仍含用户已婚」与退役
+  // 策略直接冲突，改为断言它确实被清掉。
+  assert.equal(snap.entries.memory_facts, undefined, "退役槽位 memory_facts 应被物理清理");
 
   await svc.flush();
   const onDisk = readFileSync(file, "utf8");

@@ -17,7 +17,9 @@
  */
 
 import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
 
 import { getDataDir } from "../src/config/data-dir.js";
 
@@ -135,6 +137,39 @@ function evalActor(actorId: string, session: SessionShape): ActorEval {
   return { actorId, anchors: anchorsEval, feedback };
 }
 
+/**
+ * 追加型槽位已迁到 SQLite（append-slot-kv），JSON 里不再有 recall_anchors /
+ * memory_strength。这里按需把两槽从 memory_kv_slots 读回来，保持评测口径不变。
+ */
+function hydrateAppendSlots(filePath: string, sessions: Record<string, SessionShape>): void {
+  const dbPath = join(dirname(filePath), "agentic_memory", "agentic-memory.db");
+  if (!existsSync(dbPath)) return;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const rows = db
+      .prepare(
+        `SELECT actor_id, slot, value_json FROM memory_kv_slots
+         WHERE slot IN ('recall_anchors', 'memory_strength')`,
+      )
+      .all() as Array<{ actor_id: string; slot: string; value_json: string }>;
+    for (const row of rows) {
+      const session = (sessions[row.actor_id] ??= { revision: 0, entries: {} });
+      session.entries ??= {};
+      if (session.entries[row.slot] !== undefined) continue;
+      try {
+        session.entries[row.slot] = JSON.parse(row.value_json);
+      } catch {
+        /* 坏行跳过 */
+      }
+    }
+  } catch (err) {
+    console.warn(`[eval-recall] 读取追加槽位失败（仅用 JSON）：${err instanceof Error ? err.message : err}`);
+  } finally {
+    db?.close();
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const saveReport = !args.includes("--no-save");
@@ -160,6 +195,7 @@ async function main(): Promise<void> {
   }
 
   const sessions = data.sessions ?? {};
+  hydrateAppendSlots(filePath, sessions);
   const actorIds = Object.keys(sessions);
   if (actorIds.length === 0) {
     console.log("[eval-recall] 记忆库为空（无 actor）。");

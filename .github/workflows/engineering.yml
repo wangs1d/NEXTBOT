@@ -1,0 +1,50 @@
+name: engineering-regression
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build:release
+      - run: npm run bench:engineering
+
+  flutter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client/flutter_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.4'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: dart analyze lib/core/db lib/core/widgets/selected_builder.dart lib/core/services/chat_turn_telemetry.dart
+      - run: flutter test test/history_storage_benchmark_test.dart test/history_storage_engineering_test.dart test/voice_message_persistence_test.dart test/selected_builder_test.dart test/chat_turn_telemetry_test.dart test/feedback_trace_test.dart test/mobile_chat_bubble_split_test.dart test/mobile_chat_intro_pacing_test.dart test/mobile_chat_stream_reset_test.dart test/feedback_dialog_test.dart test/ws_chat_heartbeat_test.dart
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean workspace builds (no local dist)
+        run: |
+          docker build --build-arg NPM_REGISTRY=https://registry.npmjs.org -f server/Dockerfile -t nextbot-engineering .
+          docker build -f client/web/Dockerfile -t nextbot-web-engineering client/web
+      - name: Verify runtime workspace links, worker script and static assets
+        run: |
+          docker run --rm --entrypoint node nextbot-engineering --input-type=module -e 'import fs from "node:fs"; for (const name of ["@nextbot/agent-world", "@nextbot/agent-protocol", "@nextbot/picture"]) console.log(import.meta.resolve(name)); for (const path of ["dist/index.js", "dist/services/workers/image-worker.mjs", "web/chat/index.html", "models/bge-small-zh-v1.5/vocab.txt"]) fs.accessSync(path);'

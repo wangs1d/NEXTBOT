@@ -282,6 +282,8 @@ export type ToolRankingHint = {
 
 /** {@link ExternalChatProvider.streamCompletion} 可选行为。 */
 export type AgentStreamOptions = {
+  /** Same stable ID as the originating WS message; shared by diagnostics/feedback. */
+  traceId?: string;
   promptContext?: { memory?: AgentPromptMemoryContext };
   toolLoop?: {
     /**
@@ -465,6 +467,8 @@ export type ToolExecutedInfo = {
 
 /** 外部模型 function calling 与本地 ToolRegistry 之间的桥接。 */
 export type ChatToolExecutionContext = {
+  /** Context-bound, side-effect-free availability check for both discovery and visibility. */
+  isToolAvailable?: (name: string) => Promise<boolean>;
   /** 本轮归属的 actor，缺省 = 未认领身份（与匿名请求共用名额桶） */
   actorId?: string;
   executeTool: (

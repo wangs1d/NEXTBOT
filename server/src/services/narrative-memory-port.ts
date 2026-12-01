@@ -10,6 +10,7 @@ import type {
 import type { MemorySourceRole } from "./memory-source-role.js";
 import type { MemoryRecord } from "../agentic-memory/memory-record.js";
 import { createMemoryRecord, memoryRecordMetadata } from "../agentic-memory/memory-record.js";
+import { prepareMemoryWrite } from "../agentic-memory/write-policy.js";
 
 export type NarrativeMemoryContext = "main" | "notes";
 
@@ -27,7 +28,7 @@ export type MemoryWriteProvenance = {
   record?: MemoryRecord;
 };
 
-/** 写入结果：persisted=false 表示所有配置的落库侧都抛错，调用方不应丢弃源流水。 */
+/** persisted=false 表示至少一个必需落库侧未提交，调用方必须保留源流水重试。 */
 export type WriteDecidedOutcome = { persisted: boolean };
 
 export type NarrativeMemoryPort = {
@@ -148,15 +149,21 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
     });
 
     if (this.bridge) {
-      await this.bridge.writeUnified(actorId, source, text, {
+      const result = await this.bridge.writeUnified(actorId, source, text, {
         context,
         highSignal: opts?.highSignal === true,
         sourceRole: record.sourceRole,
         record,
       });
-      this.fireOnWrite(actorId, text, source);
+      if (!result.ok) throw new Error(`Memory write incomplete: ${result.status ?? "failed"}`);
+      if (result.status !== "rejected") this.fireOnWrite(actorId, text, source);
       return;
     }
+
+    const prepared = prepareMemoryWrite(actorId, source, text);
+    if (prepared.rejected) return;
+    text = prepared.text;
+    if (!this.humanLikeMemory && !this.agenticIngest) throw new Error("No memory writer configured");
 
     if (this.humanLikeMemory) {
       await this.humanLikeMemory.ingest(actorId, text, source, {
@@ -167,6 +174,7 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
         },
         writer: opts?.writer ?? "NarrativeMemoryFacade",
       });
+      await this.humanLikeMemory.flushPersistence();
     }
 
     if (this.agenticIngest) {
@@ -210,18 +218,22 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
         },
         unified,
       );
-      this.fireOnWrite(actorId, text, source);
+      if (result.ok && result.status !== "rejected") this.fireOnWrite(actorId, text, source);
       return { persisted: result.ok };
     }
+    const prepared = prepareMemoryWrite(actorId, source, text, unified);
+    unified = prepared.extraction;
     let attempted = 0;
     let failed = 0;
-    if (this.humanLikeMemory) {
+    if (this.humanLikeMemory && prepared.text) {
       attempted++;
       try {
-        await this.humanLikeMemory.ingest(actorId, text, source, {
+        const nodeId = await this.humanLikeMemory.ingest(actorId, prepared.text, source, {
           context,
           metadata: { highSignal: opts.highSignal, ...provenance },
         });
+        if (!nodeId) throw new Error("Graph declined approved memory");
+        await this.humanLikeMemory.flushPersistence();
       } catch (err) {
         failed++;
         console.error("[NarrativeMemoryFacade] 海马体写入失败:", err);
@@ -255,9 +267,9 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
         console.error("[NarrativeMemoryFacade] Mem0 写入失败:", err);
       }
     }
-    this.fireOnWrite(actorId, text, source);
-    // 只有“配置了落库侧且全部失败”才算未持久化；未配置任何落库侧视为无操作成功
-    return { persisted: attempted === 0 || failed < attempted };
+    const persisted = failed === 0 && (attempted > 0 || prepared.rejected);
+    if (persisted && !prepared.rejected) this.fireOnWrite(actorId, text, source);
+    return { persisted };
   }
 
   /** 写入后钩子（fire-and-forget，异常只记日志不抛出） */

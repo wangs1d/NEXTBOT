@@ -192,12 +192,24 @@ export class MemoryLifecycleOpStore {
     );
   }
 
-  retryable(limit = 100): MemoryLifecycleOpRow[] {
+  recoverInterrupted(): void {
+    this.db.prepare("UPDATE memory_lifecycle_ops SET status='pending' WHERE status='running'").run();
+  }
+
+  purgeActor(actorId: string): number {
+    return this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM memory_lifecycle_receipts WHERE op_id IN
+        (SELECT op_id FROM memory_lifecycle_ops WHERE actor_id=?)`).run(actorId);
+      return this.db.prepare("DELETE FROM memory_lifecycle_ops WHERE actor_id=?").run(actorId).changes;
+    })();
+  }
+
+  retryable(limit = 100, afterOpId = ""): MemoryLifecycleOpRow[] {
     const rows = this.db.prepare(`
       SELECT * FROM memory_lifecycle_ops
-      WHERE status IN ('pending', 'failed')
-      ORDER BY updated_at ASC LIMIT ?
-    `).all(limit) as OpRow[];
+      WHERE status IN ('pending', 'failed') AND op_id > ?
+      ORDER BY op_id ASC LIMIT ?
+    `).all(afterOpId, limit) as OpRow[];
     return rows.map(toOp);
   }
 }

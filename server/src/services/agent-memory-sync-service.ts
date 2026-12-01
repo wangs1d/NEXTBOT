@@ -45,6 +45,7 @@ export class AgentMemorySyncService {
         if (parsed?.sessions && typeof parsed.sessions === "object") {
           this.data = parsed;
           this.healPollutedMemoryLines();
+          this.retireLegacySlots();
         }
       } catch (e: unknown) {
         const code = e && typeof e === "object" && "code" in e ? String((e as NodeJS.ErrnoException).code) : "";
@@ -108,6 +109,52 @@ export class AgentMemorySyncService {
       );
     }
     if (removed > 0 || strippedEmptyHandle > 0) this.schedulePersist();
+  }
+
+  /**
+   * 退役 KV 槽位物理清理（2026-12-01）。
+   *
+   * memory_facts / memory_preferences / memory_open_loops / memory_commitments 在
+   * 权威注册表里已被标为 forbiddenWrites：事实走 structured_facts，在办走
+   * commitments 表，prompt 也不再读这些键（2026-11-12 停写、2026-11-30 读路径下线）。
+   * 但历史 actor 里仍有残留副本，会随每次 JSON 重写反复搬运，也容易被后来的
+   * 「补一条老路径」重新读回去——启动时删掉，比留着更安全。
+   *
+   * 不删 memory_summary / memory_summary_forgotten：healPollutedMemoryLines 仍需要
+   * 用它们做存量污染行清理，属「保留但禁写」。
+   */
+  private retireLegacySlots(): void {
+    const retired = [
+      "memory_facts",
+      "memory_preferences",
+      "memory_open_loops",
+      "memory_commitments",
+    ] as const;
+    let sessions = 0;
+    let removed = 0;
+    for (const session of Object.values(this.data.sessions)) {
+      const entries = session?.entries;
+      if (!entries) continue;
+      let dirty = false;
+      for (const key of retired) {
+        if (key in entries) {
+          delete entries[key];
+          removed += 1;
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        session.revision += 1;
+        sessions += 1;
+      }
+    }
+    if (removed > 0) {
+      console.warn(
+        `[agent-memory-sync] 退役槽位清理：删除 ${removed} 个残留键（${sessions} 个会话）` +
+          `——事实/在办已由 structured_facts 与 commitments 表承载`,
+      );
+      this.schedulePersist();
+    }
   }
 
   /**

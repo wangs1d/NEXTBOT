@@ -2,13 +2,16 @@ import "dart:convert";
 import "dart:io";
 
 import "package:crypto/crypto.dart";
-import "package:flutter/foundation.dart" show debugPrint, kIsWeb;
+import "package:flutter/foundation.dart"
+    show debugPrint, kIsWeb, visibleForTesting;
 import "package:path_provider/path_provider.dart";
 
 import "../models/chat_models.dart";
 import "../models/schedule_models.dart";
 import "../utils/assistant_text_sanitizer.dart";
 import "local_history_store.dart";
+import "coalescing_writer.dart";
+import "history_file_persistence.dart";
 
 class IsarLocalHistoryStore implements LocalHistoryStore {
   IsarLocalHistoryStore({required String userPin}) : _userPin = userPin;
@@ -18,25 +21,33 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
 
   String _userPin;
 
-  /// 当前本地加密口令（与聊天 XOR 密钥同源）。
+  /// 兼容旧字段编码的口令；磁盘文件另由 OS 密钥保护的 AES-GCM 认证加密。
   String get userPin => _userPin;
   final List<ChatSession> _sessions = <ChatSession>[];
-  final Map<String, List<ChatMessage>> _messages = <String, List<ChatMessage>>{};
+  final Map<String, List<ChatMessage>> _messages =
+      <String, List<ChatMessage>>{};
   // 入站中继（好友消息）存储已随好友功能下线移除（2026-11-23）。
   File? _storageFile;
-  /// 扩展偏好（明文；不走聊天 XOR）。
-  Map<String, dynamic> _preferences = <String, dynamic>{};
-  /// 日程事项（明文 JSON；按条存储）。
-  final List<Map<String, dynamic>> _scheduleEvents =
-      <Map<String, dynamic>>[];
 
-  /// 写盘串行链。_flush 是「全量重写整个 JSON」，而 saveMessage 是
-  /// fire-and-forget：分泡定稿一帧内多条 _persist 并发时，两次
-  /// writeAsString 会在同一文件上交错截断 → 半截 JSON → 下次启动命中
-  /// 「JSON parse error」→ 整库被判损坏重建为空（外在表现就是
-  /// 「手机端对话历史没保存」）。这里把写盘排成链，且 JSON 快照在链内
-  /// 依次取（先取快照再排队会丢最后一次状态的时序保证）。
-  Future<void>? _flushQueue;
+  /// 扩展偏好（内存对象；落盘与历史一起认证加密）。
+  Map<String, dynamic> _preferences = <String, dynamic>{};
+
+  /// 日程事项（落盘与历史一起认证加密）。
+  final List<Map<String, dynamic>> _scheduleEvents = <Map<String, dynamic>>[];
+
+  /// 20ms 合并同一突发的保存并串行落盘。消息增量写日志，其余变更或
+  /// 压实时写快照；每个保存 Future 等到对应批次持久化才完成。
+  late final CoalescingWriter _writer = CoalescingWriter(_doFlush);
+  HistoryFilePersistence? _persistence;
+  Object? _loadError;
+  bool _needsCheckpoint = true;
+  final Map<(String, String), ChatMessage> _dirtyMessages =
+      <(String, String), ChatMessage>{};
+  @visibleForTesting
+  ({int snapshots, int journals}) get persistenceStats => (
+        snapshots: _persistence?.snapshotWrites ?? 0,
+        journals: _persistence?.journalWrites ?? 0,
+      );
 
   /// 解析一个可写的存储文件位置。
   ///
@@ -69,7 +80,8 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
 
   /// 在 [dir] 下验证可写性（写入并删除探针文件），可写则返回真实存储文件。
   static Future<File?> _probeWritableFile(Directory dir) async {
-    final File probe = File("${dir.path}${Platform.pathSeparator}.pai_write_probe");
+    final File probe =
+        File("${dir.path}${Platform.pathSeparator}.pai_write_probe");
     await probe.writeAsString("probe");
     await probe.delete();
     return File("${dir.path}${Platform.pathSeparator}nextbot_store.json");
@@ -87,10 +99,10 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
   }
 
   Future<void> _doInit() async {
-
     // Web 平台不支持文件系统，使用内存存储
     if (kIsWeb) {
-      debugPrint('[IsarLocalHistoryStore] Web 平台 detected, using memory storage');
+      debugPrint(
+          '[IsarLocalHistoryStore] Web 平台 detected, using memory storage');
       _storageFile = null; // Web 平台不使用文件
       // 初始化空数据结构
       _preferences = <String, dynamic>{};
@@ -118,48 +130,12 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
     }
 
     try {
-      if (!await _storageFile!.exists()) {
-        await _storageFile!.writeAsString(
-          jsonEncode(<String, dynamic>{
-            "sessions": <Map<String, dynamic>>[],
-            "messages": <String, List<Map<String, dynamic>>>{},
-            "preferences": <String, dynamic>{},
-            "scheduleEvents": <Map<String, dynamic>>[],
-          }),
-        );
-        return;
-      }
-      final String raw = await _storageFile!.readAsString();
-      if (raw.trim().isEmpty) return;
-
-      // 安全解析 JSON（处理损坏的存储文件）
-      final Map<String, dynamic> decoded;
-      try {
-        decoded = jsonDecode(raw) as Map<String, dynamic>;
-      } catch (e) {
-        debugPrint('[IsarLocalHistoryStore] JSON parse error: $e');
-        debugPrint('[IsarLocalHistoryStore] Backing up corrupted file...');
-        try {
-          final backupFile = File("${_storageFile!.path}.backup.${DateTime.now().millisecondsSinceEpoch}");
-          await _storageFile!.copy(backupFile.path);
-          debugPrint('[IsarLocalHistoryStore] Backup created: ${backupFile.path}');
-        } catch (backupError) {
-          debugPrint('[IsarLocalHistoryStore] Backup failed: $backupError');
-        }
-        // 重建空的存储文件
-        await _storageFile!.writeAsString(
-          jsonEncode(<String, dynamic>{
-            "sessions": <Map<String, dynamic>>[],
-            "messages": <String, List<Map<String, dynamic>>>{},
-            "preferences": <String, dynamic>{},
-            "scheduleEvents": <Map<String, dynamic>>[],
-          }),
-        );
-        return;
-      }
+      _persistence = HistoryFilePersistence(_storageFile!);
+      final Map<String, dynamic> decoded = await _persistence!.load();
 
       // 解析 sessions
-      final List<dynamic> sessionRaw = decoded["sessions"] as List<dynamic>? ?? <dynamic>[];
+      final List<dynamic> sessionRaw =
+          decoded["sessions"] as List<dynamic>? ?? <dynamic>[];
       _sessions
         ..clear()
         ..addAll(
@@ -188,7 +164,8 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
             text: map["text"] as String,
             timestamp: DateTime.parse(map["timestamp"] as String),
             contentType: map["contentType"] as String? ?? "text",
-            attachmentImageCount: (map["attachmentImageCount"] as num?)?.toInt() ?? 0,
+            attachmentImageCount:
+                (map["attachmentImageCount"] as num?)?.toInt() ?? 0,
             userImageUrls: (map["userImageUrls"] as List<dynamic>?)
                     ?.whereType<String>()
                     .toList() ??
@@ -237,17 +214,18 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
             (dynamic e) => Map<String, dynamic>.from(e as Map),
           ),
         );
+      if (_persistence!.needsCheckpoint) await _doFlush();
     } catch (e) {
-      debugPrint('[IsarLocalHistoryStore] Init error: $e');
-      // 不抛出异常，让应用继续运行
+      _loadError = e;
+      debugPrint(
+          '[IsarLocalHistoryStore] Init failed; original file preserved: $e');
     }
   }
 
   /// 某自然日内的日程（按开始时间升序）。
   Future<List<ScheduleEvent>> listScheduleEventsForDay(DateTime day) async {
     await init();
-    final DateTime start =
-        DateTime(day.year, day.month, day.day);
+    final DateTime start = DateTime(day.year, day.month, day.day);
     final DateTime end = start.add(const Duration(days: 1));
     final List<ScheduleEvent> out = _scheduleEvents
         .map(_scheduleEventFromMap)
@@ -296,8 +274,8 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
   Future<void> saveScheduleEvent(ScheduleEvent event) async {
     await init();
     final Map<String, dynamic> map = _scheduleEventToMap(event);
-    final int idx =
-        _scheduleEvents.indexWhere((Map<String, dynamic> m) => m["id"] == event.id);
+    final int idx = _scheduleEvents
+        .indexWhere((Map<String, dynamic> m) => m["id"] == event.id);
     if (idx >= 0) {
       _scheduleEvents[idx] = map;
     } else {
@@ -637,7 +615,8 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
   Future<List<ChatSession>> listSessions() async {
     await init();
     final List<ChatSession> sessions = List<ChatSession>.from(_sessions);
-    sessions.sort((ChatSession a, ChatSession b) => a.createdAt.compareTo(b.createdAt));
+    sessions.sort(
+        (ChatSession a, ChatSession b) => a.createdAt.compareTo(b.createdAt));
     return sessions;
   }
 
@@ -682,13 +661,15 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
     } else {
       list.add(masked);
     }
-    await _flush();
+    _dirtyMessages[(masked.sessionId, masked.messageId)] = masked;
+    await _writer.request();
   }
 
   @override
   Future<void> saveSession(ChatSession session) async {
     await init();
-    final bool exists = _sessions.any((ChatSession s) => s.sessionId == session.sessionId);
+    final bool exists =
+        _sessions.any((ChatSession s) => s.sessionId == session.sessionId);
     if (exists) return;
     _sessions.add(session);
     await _flush();
@@ -733,7 +714,8 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       final Object? decoded = jsonDecode(_decryptFor(stored, _userPin));
       if (decoded is! List) return null;
       return decoded
-          .map((dynamic e) => MessageAttachment.fromJson(Map<String, dynamic>.from(e as Map)))
+          .map((dynamic e) =>
+              MessageAttachment.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
     } catch (_) {
       return null;
@@ -827,17 +809,11 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
     }
   }
 
-  /// 排队一次写盘。快照（jsonEncode）在链内取，保证每次快照看到的都是
-  /// 前一次写盘完成后的最新状态；链条本身不带错误中断（_doFlush 内部吞），
-  /// 再加一层 catchError 兜底防链条被毒化（一旦链上 future 带错，后续
-  /// then 回调不再执行 = 后续所有消息永远不落盘）。
+  /// 非消息变更触发合并快照。错误传播到调用方，但不会阻断后续写盘；
+  /// 读盘/认证失败时不允许覆盖原文件，留给用户恢复。
   Future<void> _flush() {
-    final Future<void> prev = _flushQueue ?? Future<void>.value();
-    final Future<void> task = prev.then((_) => _doFlush());
-    _flushQueue = task.catchError((Object e) {
-      debugPrint('[IsarLocalHistoryStore] 写盘链异常（已续链）: $e');
-    });
-    return task;
+    _needsCheckpoint = true;
+    return _writer.request();
   }
 
   Future<void> _doFlush() async {
@@ -847,7 +823,24 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       return;
     }
 
-    final File file = _storageFile!;
+    if (_loadError != null) {
+      throw StateError(
+          "History unavailable; original data preserved: $_loadError");
+    }
+    final HistoryFilePersistence persistence = _persistence!;
+    final List<ChatMessage> dirty = _dirtyMessages.values.toList();
+    _dirtyMessages.clear();
+    final bool checkpoint = _needsCheckpoint || persistence.needsCheckpoint;
+    _needsCheckpoint = false;
+    if (!checkpoint) {
+      try {
+        await persistence.appendMessages(dirty.map(_encodeMessage).toList());
+      } catch (_) {
+        _needsCheckpoint = true;
+        rethrow;
+      }
+      return;
+    }
     final Map<String, dynamic> encoded = <String, dynamic>{
       "sessions": _sessions
           .map(
@@ -863,48 +856,7 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
           key,
           list
               .map(
-                (ChatMessage m) => <String, dynamic>{
-                  "messageId": m.messageId,
-                  "sessionId": m.sessionId,
-                  "role": m.role,
-                  "text": m.text,
-                  "timestamp": m.timestamp.toIso8601String(),
-                  // 卡片类消息（evening_digest 等）靠 contentType 复原专属渲染；
-                  // 默认 "text" 不写盘，旧记录读回时同样缺省 "text"。
-                  if (m.contentType != "text") "contentType": m.contentType,
-                  "attachmentImageCount": m.attachmentImageCount,
-                  if (m.userImageUrls.isNotEmpty)
-                    "userImageUrls": m.userImageUrls,
-                  if (m.localMediaPaths.isNotEmpty)
-                    "localMediaPaths": m.localMediaPaths,
-                  if (m.playUrl != null) "playUrl": m.playUrl,
-                  if (m.pendingDelivery) "pendingDelivery": true,
-                  // 语音条：attachments 含 transcript（隐私文本），与卡片同款加密；
-                  // duration / waveform 为数值，明文写盘即可。
-                  if (m.attachments.isNotEmpty)
-                    "attachments": _encryptAttachments(m.attachments),
-                  if (m.durationMs != null) "durationMs": m.durationMs,
-                  if (m.waveform != null) "waveform": m.waveform,
-                  if (m.mediaCards != null)
-                    "mediaCards": _encryptMediaCards(m.mediaCards),
-                  if (m.summaryCard != null)
-                    "summaryCard": _encryptSummaryCard(m.summaryCard),
-                  if (m.renderBlocks != null)
-                    "renderBlocks": _encryptRenderBlocks(m.renderBlocks),
-                    if (m.envelopeBlocks != null)
-                      "envelopeBlocks": _encryptRenderBlocks(m.envelopeBlocks),
-                  if (m.eveningDigest != null)
-                    "eveningDigest": _encryptEveningDigest(m.eveningDigest),
-                  // 早安简报卡载荷（2026-11-29）：同 eveningDigest 加密模式，
-                  // _encryptEveningDigest/_decryptEveningDigest 是通用 map
-                  // 载荷加解密（命名沿用首个使用者）。
-                  if (m.morningBriefing != null)
-                    "morningBriefing": _encryptEveningDigest(m.morningBriefing),
-                  // why 是从正文衍生的一句用户上下文（「你设的 11:10 提醒…」），
-                  // 与 text 同策略加密落盘。
-                  if (m.why != null && m.why!.isNotEmpty)
-                    "why": _encryptFor(m.why!, _userPin),
-                },
+                _encodeMessage,
               )
               .toList(),
         ),
@@ -913,48 +865,76 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       "scheduleEvents": _scheduleEvents,
     };
     try {
-      // 原子落盘：先写临时文件再改名。直写 writeAsString 中途进程被杀
-      // （手机上滑清后台很常见）会留下半截 JSON，下次启动整库判损坏被
-      // 重建为空——这是「对话历史没保存」的主凶。rename 在 POSIX
-      // （Android/iOS）上是原子替换；rename 覆盖失败的个别场景退回直写。
-      final File tmp = File("${file.path}.tmp");
-      await tmp.writeAsString(jsonEncode(encoded), flush: true);
-      try {
-        await tmp.rename(file.path);
-      } catch (_) {
-        await file.writeAsString(jsonEncode(encoded), flush: true);
-        try {
-          if (await tmp.exists()) await tmp.delete();
-        } catch (_) {
-          // 残留 .tmp 无害，下次写盘会覆盖
-        }
-      }
-    } catch (e) {
-      // 写入失败不抛异常，避免影响调用链（如定位缓存上报）；仅记日志。
-      debugPrint('[IsarLocalHistoryStore] 存储写入失败（已忽略）: $e');
+      await persistence.checkpoint(encoded);
+    } catch (_) {
+      _needsCheckpoint = true;
+      rethrow;
     }
   }
 
+  Map<String, dynamic> _encodeMessage(ChatMessage m) => <String, dynamic>{
+        "messageId": m.messageId,
+        "sessionId": m.sessionId,
+        "role": m.role,
+        "text": m.text,
+        "timestamp": m.timestamp.toIso8601String(),
+        // 卡片类消息（evening_digest 等）靠 contentType 复原专属渲染；
+        // 默认 "text" 不写盘，旧记录读回时同样缺省 "text"。
+        if (m.contentType != "text") "contentType": m.contentType,
+        "attachmentImageCount": m.attachmentImageCount,
+        if (m.userImageUrls.isNotEmpty) "userImageUrls": m.userImageUrls,
+        if (m.localMediaPaths.isNotEmpty) "localMediaPaths": m.localMediaPaths,
+        if (m.playUrl != null) "playUrl": m.playUrl,
+        if (m.pendingDelivery) "pendingDelivery": true,
+        // 语音条：attachments 含 transcript（隐私文本），与卡片同款加密；
+        // duration / waveform 为数值，明文写盘即可。
+        if (m.attachments.isNotEmpty)
+          "attachments": _encryptAttachments(m.attachments),
+        if (m.durationMs != null) "durationMs": m.durationMs,
+        if (m.waveform != null) "waveform": m.waveform,
+        if (m.mediaCards != null)
+          "mediaCards": _encryptMediaCards(m.mediaCards),
+        if (m.summaryCard != null)
+          "summaryCard": _encryptSummaryCard(m.summaryCard),
+        if (m.renderBlocks != null)
+          "renderBlocks": _encryptRenderBlocks(m.renderBlocks),
+        if (m.envelopeBlocks != null)
+          "envelopeBlocks": _encryptRenderBlocks(m.envelopeBlocks),
+        if (m.eveningDigest != null)
+          "eveningDigest": _encryptEveningDigest(m.eveningDigest),
+        // 早安简报卡载荷（2026-11-29）：同 eveningDigest 加密模式，
+        // _encryptEveningDigest/_decryptEveningDigest 是通用 map
+        // 载荷加解密（命名沿用首个使用者）。
+        if (m.morningBriefing != null)
+          "morningBriefing": _encryptEveningDigest(m.morningBriefing),
+        // why 是从正文衍生的一句用户上下文（「你设的 11:10 提醒…」），
+        // 与 text 同策略加密落盘。
+        if (m.why != null && m.why!.isNotEmpty)
+          "why": _encryptFor(m.why!, _userPin),
+      };
+
   @override
   Future<dynamic> getPreference(String key) async {
-    // 数据已在 init 时加载
+    await init();
     return _preferences[key];
   }
 
   @override
   Future<void> savePreference(String key, dynamic value) async {
+    await init();
     _preferences[key] = value;
     await _flush();
   }
 
   @override
   Future<bool> getBiometricRegistrationStatus() async {
-    // 数据已在 init 时加载
+    await init();
     return _preferences['biometricRegistered'] == true;
   }
 
   @override
   Future<void> saveBiometricRegistrationStatus(bool isRegistered) async {
+    await init();
     _preferences['biometricRegistered'] = isRegistered;
     await _flush();
   }

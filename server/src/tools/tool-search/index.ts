@@ -48,7 +48,7 @@ function uniqueTools(tools: ChatCompletionTool[]): ChatCompletionTool[] {
  * 因此把"全量 searchable 的 BM25 索引"缓存起来，每轮只做 O(n) 的 entries 过滤
  * （过滤出 deferred 子集 + 重建 byName/byApiName 两个 Map），不再每轮重建 Bm25Index。
  *
- * 失效策略：按 searchable 工具名签名（排序后 join）做 key，签名变化即重建。
+ * 失效策略：完整 schema、描述与意图元数据的内容签名，变化立即重建。
  * 重建后会覆盖旧缓存，保证 MCP / self-programming 新增工具可见。
  */
 type FullCatalogCache = {
@@ -264,13 +264,9 @@ export function priorDirectMatchesForQuery(
     .slice(0, limit);
 }
 
-function computeToolsSignature(tools: ChatCompletionTool[]): string {
-  const names = tools
-    .map((t) => (t.type === "function" && t.function?.name ? t.function.name : ""))
-    .filter(Boolean)
-    .sort();
-  return names.join(",");
-}
+import { computeToolsSignature } from "./catalog-version.js";
+
+const preparedViews = new WeakMap<DeferredToolCatalog, Map<string, DeferredToolCatalog>>();
 
 /**
  * 取（或构建）全量 catalog。命中缓存时直接返回，否则重建并写入缓存。
@@ -302,12 +298,16 @@ function deriveDeferredCatalog(
   full: DeferredToolCatalog,
   visibleNames: Set<string>,
 ): DeferredToolCatalog {
+  const key = [...visibleNames].sort().join("\0");
+  const cachedViews = preparedViews.get(full) ?? new Map<string, DeferredToolCatalog>();
+  const cached = cachedViews.get(key);
+  if (cached) return cached;
   const entries = full.entries.filter((e) => !visibleNames.has(e.registryName));
   const byName = new Map(entries.map((e) => [e.registryName, e]));
   const byApiName = new Map(
     entries.map((e) => [e.registryName.replace(/\./g, "_"), e] as const),
   );
-  return {
+  const view: DeferredToolCatalog = {
     entries,
     index: full.index,
     byName,
@@ -315,6 +315,10 @@ function deriveDeferredCatalog(
     embeddingIndex: full.embeddingIndex,
     embeddingReady: full.embeddingReady,
   };
+  cachedViews.set(key, view);
+  while (cachedViews.size > 32) cachedViews.delete(cachedViews.keys().next().value!);
+  preparedViews.set(full, cachedViews);
+  return view;
 }
 
 /**
@@ -374,8 +378,11 @@ export function invalidateFullCatalogCache(): void {
 
 export {
   TOOL_SEARCH_BRIDGE_NAMES,
+  TOOL_FACE_META_NAMES,
   isToolSearchBridgeName,
+  isToolFaceMetaName,
 } from "./core-tools.js";
+export { TOOL_DISCOVER_NAME, TOOL_INVOKE_NAME, resolveInvokeTarget, type InvokeResolution } from "./bridge-tools.js";
 export {
   buildDeferredCatalog,
   estimateToolsSchemaTokens,
@@ -392,6 +399,8 @@ export {
   type AdaptiveSearchOptions,
 } from "./adaptive-catalog.js";
 export { executeToolSearchBridge, type ResidentToolInfo, type ToolSearchBridgeResult } from "./handlers.js";
+export { recordToolSearchExecution } from "./handlers.js";
+export { ToolSearchRunContext } from "./search-context.js";
 export * from "./registry/index.js";
 export * from "./retrieval/history-score.js";
 export * from "./retrieval/hybrid-retrieval.js";

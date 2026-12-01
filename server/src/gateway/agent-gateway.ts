@@ -34,6 +34,7 @@ import {
 } from "../tools/tool-search/index.js";
 import { adaptiveSearchDeferredTools, type AdaptiveDeferredToolSearchMatch } from "../tools/tool-search/adaptive-catalog.js";
 import { recordGatewayTrace } from "./gateway-trace.js";
+import type { ToolSearchRunContext } from "../tools/tool-search/search-context.js";
 
 let _traceCounter = 0;
 
@@ -156,12 +157,13 @@ export function executeBridge(
   args: Record<string, unknown>,
   catalog: DeferredToolCatalog,
   residentTools?: ResidentToolInfo[],
+  runContext?: ToolSearchRunContext,
 ): Promise<ToolSearchBridgeResult> {
   return tracedAsync(
     "bridge_execute",
     `bridge=${bridgeName}`,
     [`catalog=${catalog.entries.length}`],
-    () => executeToolSearchBridge(bridgeName, args, catalog, residentTools),
+    () => executeToolSearchBridge(bridgeName, args, catalog, residentTools, runContext),
   );
 }
 

@@ -35,6 +35,9 @@ const {
 const { getBuiltinAgentChatTools } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
 );
+const { getRegisteredToolSearchText } = await import(
+  "../src/tools/tool-search/search-text-registry.js"
+);
 
 const visibleNames = new Set(
   getBuiltinAgentChatTools()
@@ -79,12 +82,11 @@ test("每个复合的 defaultAction 必须是它自己声明的合法 action", (
   );
 });
 
-test("别名归一必须自洽：action 名精确归一，原名归一到同一执行器", () => {
+test("别名归一必须自洽：唯一原名归一，共用执行器的歧义别名必须拒绝", () => {
   // action 名是主键，必须精确归一回自己（否则模型填 action=xxx 会被判非法/串到别的分支）。
-  // 原工具名/下划线名只需归一到「声明了同一执行器的某个 action」——
+  // 唯一原工具名/下划线名必须归一到同一执行器；共用执行器不代表业务动作等价。
   // finance 的 auto_fetch_on/off/status 靠 forwardAction 共用 finance.bills.auto_fetch，
-  // 原名归一到其中任一个都会执行同一执行器，是合法共享，不算碰撞。
-  // 真正的漂移 = 原名归一到了一个 tool 不同的 action（下游按真实名消费会错判）。
+  // 任取一个会把查询变成开启/关闭，因此必须要求显式 action，不能由声明顺序决定。
   const problems: string[] = [];
   const toolByAction = new Map<string, string>();
   for (const spec of COMPOSITE_ACTION_SPECS) {
@@ -99,6 +101,10 @@ test("别名归一必须自洽：action 名精确归一，原名归一到同一�
       // 兼容名：原名和下划线名归一到的 action，其执行器必须仍是 tool
       for (const raw of [tool, tool.replace(/\./g, "_")]) {
         const got = normalizeCompositeAction(spec.name, raw);
+        if (spec.actions.filter((candidate) => candidate.tool === tool).length > 1) {
+          if (got !== null) problems.push(`${spec.name}: 歧义原名 "${raw}" 不应归一为 ${got}`);
+          continue;
+        }
         const gotTool = got ? toolByAction.get(`${spec.name}:${got}`) : undefined;
         if (gotTool !== tool) {
           problems.push(
@@ -146,25 +152,26 @@ test("白名单工具的复合等价路径必须归一到同一执行器（双�
   assert.deepEqual(drift, [], `白名单双入口归一分裂：\n${drift.join("\n")}`);
 });
 
-test("复合 schema description 必须保留每个原工具名（检索入口防护）", () => {
-  // buildSchema 注释明确：检索以 schema 文本为索引，少一个原名就少一个入口。
-  // 这条防止将来有人为「省 token」把原名从 description 里删掉 —— 那会让
-  // 「天气」这类能力在工具搜索层召回不到，等价于天气事故的深层复发。
+test("复合工具的原工具名必须保留在检索语料里（检索入口防护）", () => {
+  // 2026-12-01 瘦身后：展示面只留「定位一句 + 动作=一句话」，原名/触发语改由
+  // search-text-registry 的旁路文本承载（BM25/embedding 用的是旁路，不是展示面）。
+  // 这条仍防"为了省 token 把原名删光"：删展示面可以，删语料等于让「天气」这类
+  // 能力在检索层凭空消失，等价于天气事故的深层复发。
   const missing: string[] = [];
-  const schemaByName = new Map(
+  const searchTextByName = new Map(
     COMPOSITE_CHAT_TOOLS.filter((t) => t.type === "function").map((t) => [
       t.function.name,
-      t.function.description ?? "",
+      getRegisteredToolSearchText(t) ?? "",
     ]),
   );
   for (const spec of COMPOSITE_ACTION_SPECS) {
-    const description = schemaByName.get(spec.name);
-    if (description === undefined) {
-      missing.push(`${spec.name}: schema 缺失`);
+    const searchText = searchTextByName.get(spec.name);
+    if (searchText === undefined || !searchText) {
+      missing.push(`${spec.name}: 检索语料缺失`);
       continue;
     }
     for (const { tool } of spec.actions) {
-      if (!description.includes(tool)) missing.push(`${spec.name}: description 缺少原名 ${tool}`);
+      if (!searchText.includes(tool)) missing.push(`${spec.name}: 检索语料缺少原名 ${tool}`);
     }
   }
   assert.deepEqual(

@@ -13,6 +13,7 @@ import type { AgentStreamOptions, ToolExposureProfile } from "./types.js";
 // 从 tool-search/catalog 具体模块导入而非 gateway/index 大桶——本模块被 abstract-chat-provider 引用，经桶文件会回连 providers/* 形成循环
 import { applyVisibleToolBudget } from "./visible-tool-stabilizer.js";
 import { residentNamesForLane } from "../tools/exposure/residency.js";
+import { computeToolsSignature } from "../tools/tool-search/catalog-version.js";
 
 export type ResolvedChatToolPlan = {
   visibleTools: ChatCompletionTool[];
@@ -23,16 +24,8 @@ const _resolvedToolsCache = new Map<string, ChatCompletionTool[]>();
 const MAX_RESOLVED_TOOLS_CACHE = 32;
 
 function resolvedToolsCacheKey(userText?: string, streamOpts?: AgentStreamOptions): string {
-  const builtinNames = (streamOpts?.chatToolsBuiltin ?? getBuiltinAgentChatTools())
-    .map((t) => (t.type === "function" ? t.function?.name ?? "" : t.type))
-    .filter(Boolean)
-    .sort()
-    .join(",");
-  const extraNames = (streamOpts?.chatToolsExtra ?? [])
-    .map((t) => (t.type === "function" ? t.function?.name ?? "" : t.type))
-    .filter(Boolean)
-    .sort()
-    .join(",");
+  const builtinNames = computeToolsSignature(streamOpts?.chatToolsBuiltin ?? getBuiltinAgentChatTools());
+  const extraNames = computeToolsSignature(streamOpts?.chatToolsExtra ?? []);
   const mode = parseAgentAccessMode(streamOpts?.agentAccessMode);
   const phoneBridge = streamOpts?.phoneBridgeOnline === true ? "1" : "0";
   const profile = resolveToolExposureProfile(streamOpts);

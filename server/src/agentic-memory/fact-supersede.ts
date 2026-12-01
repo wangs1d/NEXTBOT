@@ -17,7 +17,7 @@
  *   ④ 没有归档能力（reinforcement 未装配）时**不删**，交给 lifecycle。
  */
 
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "./memory-index.js";
 
 import { isProfileFieldCopyLine } from "../services/user-personalization/profile-fact-authority.js";
 import type { MemoryReinforcementStore } from "./memory-reinforcement.js";
@@ -59,7 +59,7 @@ const DEFAULT_MAX_CANDIDATES = 12;
 const UNTAGGED_COPY_MAX_CHARS = 40;
 
 /**
- * 归档与已失效事实同字段的旧记忆。失败静默（返回空），不阻塞写入主链路。
+ * 归档与已失效事实同字段的旧记忆。失败抛给持久化 lifecycle/outbox 重试。
  */
 export async function retireMemoriesForFactChange(
   deps: FactSupersedeDeps,
@@ -113,9 +113,9 @@ export async function retireMemoriesForFactChange(
     return { scanned: hits.length, archived: ids.slice(0, n), skipped: null };
   } catch (err) {
     console.warn(
-      "[fact-supersede] 旧记忆归档失败（忽略，交给 lifecycle）:",
+      "[fact-supersede] 旧记忆归档失败（保留任务，等待重试）:",
       err instanceof Error ? err.message : err,
     );
-    return { scanned: 0, archived: [], skipped: null };
+    throw err;
   }
 }

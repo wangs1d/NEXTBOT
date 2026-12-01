@@ -71,7 +71,8 @@ test("统一抽取：传 profileContext 时同一次调用捎带画像操作", a
   });
 
   assert.ok(out, "抽取结果不应为空");
-  assert.deepEqual(out!.profileOps, [{ op: "ADD", section: "basic", line: "居住地：成都" }]);
+  assert.deepEqual(out!.profileOps?.map(({ metadata, ...op }) => op), [{ op: "ADD", section: "basic", line: "居住地：成都" }]);
+  assert.equal(out!.profileOps?.[0]?.metadata?.evidence[0]?.quote, "我从杭州搬到成都了");
   // 记忆侧产物不受影响（合并后仍然照常写入）
   assert.equal(out!.decision, "remember");
   assert.deepEqual(out!.facts.map((f) => `${f.field}:${f.value}`), ["居住地:成都"]);

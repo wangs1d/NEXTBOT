@@ -95,6 +95,23 @@ test("TTL=0：关闭过期，token 长期有效（排障逃生口）", async () 
   assert.equal(state.status, "ok");
 });
 
+test("续期不踢连接：原地轮换不触发 onDeviceRevoked（2026-11-30 登录即退出回归）", async () => {
+  const svc = new AccessAuthService();
+  const revoked: Array<{ deviceId: string; userId: string }> = [];
+  svc.onDeviceRevoked = (deviceId, userId) => revoked.push({ deviceId, userId });
+  const issued = await svc.issueDeviceToken(ACTOR, "inst_ttl_revoked");
+  revoked.length = 0; // 清掉登录发证自身的一次（换号场景该踢）
+
+  const refreshed = await svc.refreshToken(issued.token);
+  assert.ok(!("error" in refreshed), "续期应成功");
+  if ("error" in refreshed) return;
+  assert.deepEqual(revoked, [], "续期绝不能踢掉当前设备的活连接");
+  assert.equal(refreshed.tokenId, issued.tokenId, "原地轮换保留 tokenId");
+  assert.equal(refreshed.deviceId, issued.deviceId);
+  assert.equal(svc.verifyToken(issued.token), null, "旧 token 仍须立即作废");
+  assert.ok(svc.verifyToken(refreshed.token), "新 token 可用");
+});
+
 test("启动清理：只清超过宽限期的记录，宽限期内的保留", async () => {
   process.env.ACCESS_TOKEN_TTL_DAYS = String(1 / 86400);
   process.env.ACCESS_TOKEN_REFRESH_GRACE_DAYS = "30";

@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { canonicalJson } from "./catalog-version.js";
+import { observedToolLatency } from "../execution-metrics.js";
+import { sparseBucketPairs } from "./knowledge-graph/sparse-pairs.js";
 
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
@@ -62,6 +65,7 @@ export type AdaptiveDeferredToolSearchMatch = DeferredToolSearchMatch & {
 };
 
 export type AdaptiveSearchOptions = {
+  onRouting?: (routing: AdaptiveSearchRouting) => void;
   includeSchema?: boolean;
   queryVector?: number[] | Float32Array;
   tenantId?: string;
@@ -103,19 +107,37 @@ const MAX_INDEX_CACHE = 32;
 const GLOBAL_LEXICAL_FLOOR_N = 12;
 // 意图后验与词面证据统一融合；交叉编码只处理歧义头部，失败完整回退基线。
 const retrievalEngine = new HybridRetrievalEngine({ historyStore: sharedHistoryStore });
-/** catalog 级挂载：最近一次检索的路由/评分视图（顶层单份，随 catalog 隔离并发）。 */
-type RoutingCarrier = DeferredToolCatalog & { lastSearchRouting?: AdaptiveSearchRouting | null };
-
-export function getAdaptiveSearchRouting(catalog: DeferredToolCatalog): AdaptiveSearchRouting | null {
-  return (catalog as RoutingCarrier).lastSearchRouting ?? null;
-}
 const topPSelector = new AdaptiveTopPSelector();
 const rerankingPipeline = new ToolRerankingPipeline({ llmReranker: createNeuralLlmReranker() });
 const indexCache = new Map<string, { index: AdaptiveCatalogIndex; createdAt: number }>();
+/**
+ * 每个 catalog 签名共享同一个实体内存图（memoryOnly store + ToolKnowledgeGraphService）。
+ *
+ * 2026-12-01：这张表此前**无淘汰**。签名 = 延迟目录结构（含 visible 子集），
+ * 不同会话的可见面不同 → 签名不同 → 每个新会话都建一份完整图（O(n) upsert + 灌边）。
+ * 128 并发会话就是 128 份图，RSS 单调上涨且不会回落。现改为有界 LRU：
+ * 命中即续位，超出上限淘汰最久未用（淘汰后按需重建，正确性不受影响）。
+ */
+const GRAPH_CACHE_MAX = (() => {
+  const raw = Number.parseInt(process.env.AGENT_GRAPH_CACHE_MAX ?? "", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 8;
+})();
 const graphServiceCache = new Map<
   string,
   Promise<{ store: ToolRegistryStore; graph: ToolKnowledgeGraphService }>
 >();
+let graphWorldsBuilt = 0;
+let graphWorldsEvicted = 0;
+
+/** 观测入口：图世界数量 / 构建次数 / 淘汰次数（诊断内存曲线用）。 */
+export function adaptiveGraphCacheStats(): {
+  entries: number;
+  max: number;
+  built: number;
+  evicted: number;
+} {
+  return { entries: graphServiceCache.size, max: GRAPH_CACHE_MAX, built: graphWorldsBuilt, evicted: graphWorldsEvicted };
+}
 
 // ===== 反馈学习状态（与 Python feedback.py / top_p.py 一比一收敛）=====
 // Python 原型把这些状态放在 registry record 与 selector 实例上；检索进程内化后
@@ -301,11 +323,12 @@ export async function adaptiveSearchDeferredTools(
   let rerankCandidates = applyAdaptiveRecallGuards(retrieved, trimmedQuery);
 
   if (intent.confidence < 0.85) {
-    const expandedRecords = await expandWithKnowledgeGraph(
+    const expanded = await expandWithKnowledgeGraph(
       index,
       rerankCandidates.slice(0, 8).map((candidate) => candidate.resource),
       50,
     );
+    const expandedRecords = expanded.filter((r) => passesRouteFilters(r, DEFAULT_QUERY_CONSTRAINTS, options?.tenantId));
     const expandedRetrieved = await retrievalEngine.search({
       query: trimmedQuery,
       candidates: mergeCandidateRecords(
@@ -337,7 +360,7 @@ export async function adaptiveSearchDeferredTools(
     reranked.candidates.map((candidate) => ({ item: candidate, score: candidate.final_score })),
     { confidence: intent.confidence, topPOverride: getTopPOverride(intent) },
   );
-  (catalog as RoutingCarrier).lastSearchRouting = {
+  options?.onRouting?.({
     intent: intent.intent,
     confidence: intent.confidence,
     top_p: finalTopP.top_p,
@@ -346,7 +369,7 @@ export async function adaptiveSearchDeferredTools(
     primary_capability: intent.primary_capability,
     rerank_seen_count: reranked.llm_seen_count,
     neural_applied: reranked.neural_applied,
-  };
+  });
   return finalTopP.selected
     .slice(0, Math.max(1, limit))
     .map((selected, rank) => matchFromCandidate(catalog, index, selected.item, options, rank));
@@ -513,7 +536,12 @@ function getOrCreateGraphService(
   index: AdaptiveCatalogIndex,
 ): Promise<{ store: ToolRegistryStore; graph: ToolKnowledgeGraphService }> {
   const cached = graphServiceCache.get(index.signature);
-  if (cached) return cached;
+  if (cached) {
+    // LRU 续位：活跃签名不被淘汰。
+    graphServiceCache.delete(index.signature);
+    graphServiceCache.set(index.signature, cached);
+    return cached;
+  }
 
   const created = (async () => {
     const store = new ToolRegistryStore({ memoryOnly: true });
@@ -524,8 +552,15 @@ function getOrCreateGraphService(
     await seedGraphEdges(store, index);
     return { store, graph };
   })();
+  graphWorldsBuilt += 1;
 
   graphServiceCache.set(index.signature, created);
+  while (graphServiceCache.size > GRAPH_CACHE_MAX) {
+    const oldest = graphServiceCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    graphServiceCache.delete(oldest);
+    graphWorldsEvicted += 1;
+  }
   return created;
 }
 
@@ -573,7 +608,17 @@ async function seedGraphEdges(
     }
   }
 
-  // similar_to：共享 capability 的资源互为相似（每个能力桶两两建边）
+  // Similarity/complement edges are bounded per node across all buckets.
+  const degrees = new Map<string, number>();
+  const link = async (a: string, b: string, relation: ToolGraphRelation, weight: number) => {
+    const ka = `${relation}:${a}`, kb = `${relation}:${b}`;
+    if ((degrees.get(ka) ?? 0) >= 16 || (degrees.get(kb) ?? 0) >= 16) return;
+    degrees.set(ka, (degrees.get(ka) ?? 0) + 1);
+    degrees.set(kb, (degrees.get(kb) ?? 0) + 1);
+    await store.upsertGraphEdge({ source_resource_id: a, relation_type: relation, target_resource_id: b, weight });
+    await store.upsertGraphEdge({ source_resource_id: b, relation_type: relation, target_resource_id: a, weight });
+  };
+  // similar_to: bounded neighbors within each capability bucket.
   const capabilityMembers = new Map<string, string[]>();
   for (const record of index.recordsById.values()) {
     for (const cap of record.level1.capability) {
@@ -583,22 +628,7 @@ async function seedGraphEdges(
     }
   }
   for (const members of capabilityMembers.values()) {
-    for (let i = 0; i < members.length; i++) {
-      for (let j = i + 1; j < members.length; j++) {
-        await store.upsertGraphEdge({
-          source_resource_id: members[i],
-          relation_type: ToolGraphRelation.SimilarTo,
-          target_resource_id: members[j],
-          weight: 0.6,
-        });
-        await store.upsertGraphEdge({
-          source_resource_id: members[j],
-          relation_type: ToolGraphRelation.SimilarTo,
-          target_resource_id: members[i],
-          weight: 0.6,
-        });
-      }
-    }
+    for (const [a, b] of sparseBucketPairs(members)) await link(a, b, ToolGraphRelation.SimilarTo, 0.6);
   }
 
   // combine_with：同 domain 内能力互为补充（互补 capability）的资源可组合协作。
@@ -613,27 +643,14 @@ async function seedGraphEdges(
   }
   for (const members of domainMembers.values()) {
     if (members.length < 2) continue;
-    for (let i = 0; i < members.length; i++) {
-      const capA = new Set(index.recordsById.get(members[i])?.level1.capability ?? []);
-      for (let j = i + 1; j < members.length; j++) {
-        const capB = new Set(index.recordsById.get(members[j])?.level1.capability ?? []);
-        // 仅当两边各拥有对方没有的能力才算「互补」，避免与 similar_to 重复
-        const missingFromB = [...capA].filter((c) => !capB.has(c));
-        const missingFromA = [...capB].filter((c) => !capA.has(c));
-        if (missingFromA.length === 0 || missingFromB.length === 0) continue;
-        await store.upsertGraphEdge({
-          source_resource_id: members[i],
-          relation_type: ToolGraphRelation.CombineWith,
-          target_resource_id: members[j],
-          weight: 0.5,
-        });
-        await store.upsertGraphEdge({
-          source_resource_id: members[j],
-          relation_type: ToolGraphRelation.CombineWith,
-          target_resource_id: members[i],
-          weight: 0.5,
-        });
-      }
+    for (const [a, b] of sparseBucketPairs(members)) {
+      const capA = new Set(index.recordsById.get(a)?.level1.capability ?? []);
+      const capB = new Set(index.recordsById.get(b)?.level1.capability ?? []);
+      // 仅当两边各拥有对方没有的能力才算「互补」，避免与 similar_to 重复
+      const missingFromB = [...capA].filter((c) => !capB.has(c));
+      const missingFromA = [...capB].filter((c) => !capA.has(c));
+      if (missingFromA.length === 0 || missingFromB.length === 0) continue;
+      await link(a, b, ToolGraphRelation.CombineWith, 0.5);
     }
   }
 }
@@ -726,8 +743,8 @@ function resourceRecordFromEntry(
       embeddings:
         cachedEmbeddings && cachedEmbeddings.length > 0
           ? cachedEmbeddings
-          : [hashTextToVector(entry.embeddingInput || entry.searchText, 64)],
-      latency_ms: inferLatencyMs(domains[0] ?? "misc", resourceType),
+          : [], // No synthetic hash vectors masquerading as semantic embeddings.
+      latency_ms: observedToolLatency(name, inferLatencyMs(domains[0] ?? "misc", resourceType)),
     },
     level2: {
       resource_id: name,
@@ -1156,16 +1173,20 @@ function getFunction(tool: ChatCompletionTool): FunctionToolDefinition | null {
 // 同一对象内的多次取签名（索引缓存/图服务/边强化各有 key）只算一次排序+sha1。
 // 每轮首次仍 O(N log N)——101 工具无感；数千工具时如成为热点，应由
 // deriveDeferredCatalog 直接携带全量签名+子集指纹来增量化。
-const catalogSignatureMemo = new WeakMap<DeferredToolCatalog, string>();
+const catalogSignatureMemo = new WeakMap<DeferredToolCatalog, { signature: string; embeddingGeneration: string }>();
 
 function catalogSignature(catalog: DeferredToolCatalog): string {
+  const emb = getToolEmbeddingCache();
+  const embeddingGeneration = `${emb.meta.model}:${emb.meta.builtAt}:${Object.keys(emb.entries).length}`;
   const memoed = catalogSignatureMemo.get(catalog);
-  if (memoed) return memoed;
+  if (memoed?.embeddingGeneration === embeddingGeneration) return memoed.signature;
   const hash = createHash("sha1");
   for (const entry of [...catalog.entries].sort((a, b) =>
     a.registryName.localeCompare(b.registryName),
   )) {
     hash.update(entry.registryName);
+    hash.update(canonicalJson(entry.tool));
+    hash.update(canonicalJson([entry.searchAliases, entry.examples, entry.negativeAliases, entry.negativeExamples]));
     hash.update("\0");
     hash.update(String(entry.parameterNames.length));
     hash.update("\0");
@@ -1181,25 +1202,10 @@ function catalogSignature(catalog: DeferredToolCatalog): string {
   // embedding 缓存指纹：后台补全的向量落盘后 builtAt/模型变化 → 新目录对象
   // 换签名 → 索引重建带上真向量。没有它，语义通道要等工具集变化或重启才生效
   //（2026-09-11 N1 落地时实证：同签名索引缓存复用会一直持有 hash 占位向量）。
-  const emb = getToolEmbeddingCache();
-  hash.update(`|emb:${emb.meta.model}:${emb.meta.builtAt}:${Object.keys(emb.entries).length}`);
+  hash.update(`|emb:${embeddingGeneration}`);
   const signature = hash.digest("hex");
-  catalogSignatureMemo.set(catalog, signature);
+  catalogSignatureMemo.set(catalog, { signature, embeddingGeneration });
   return signature;
-}
-
-function hashTextToVector(text: string, dim: number): number[] {
-  const out = new Array<number>(dim).fill(0);
-  const tokens = text.toLowerCase().match(/[\u4e00-\u9fa5]+|[a-z0-9_.-]+/g) ?? [text];
-  for (const token of tokens) {
-    const hash = createHash("sha256").update(token).digest();
-    for (let i = 0; i < dim; i++) {
-      const byte = hash[i % hash.length] ?? 0;
-      out[i] += byte / 127.5 - 1;
-    }
-  }
-  const norm = Math.sqrt(out.reduce((sum, value) => sum + value * value, 0));
-  return norm > 0 ? out.map((value) => value / norm) : out;
 }
 
 function namespaceToDomain(namespace: string): string {

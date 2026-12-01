@@ -29,11 +29,13 @@ export interface MemorySyncLike {
 export async function reconcileProfileFactsRuntime(
   actorId: string,
   memorySync: MemorySyncLike | null,
+  forgottenFields?: readonly string[],
 ): Promise<ProfileAuthorityReport> {
   return reconcileProfileFactsFromStores(actorId, {
     profileStore: new UserProfileStore(),
     factStore: getMemoryComponents().factStore,
     memorySync,
+    forgottenFields,
   });
 }
 

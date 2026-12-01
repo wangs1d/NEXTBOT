@@ -26,6 +26,8 @@ import { isMemoryFtsEnabled, getMemoryFtsTopK } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
 import { actorIdVariants } from "./actor-key.js";
 import { tokenize } from "../services/memory-record-utils.js";
+import { peekMemorySuppressionStore } from "./memory-suppression.js";
+import { getMemoryReinforcementStore } from "./memory-reinforcement.js";
 import {
   classifyMemorySourceRole,
   normalizeMemorySourceRole,
@@ -120,6 +122,7 @@ export class AgenticMemoryFtsStore {
         if (!item.id || !text) continue;
         // 助手时间线不进词法索引；用户事实与旧版未标色文本保留词法召回能力。
         const meta = item.metadata ?? {};
+        const record = meta.memoryRecord as { createdAt?: string } | undefined;
         const sourceRole =
           normalizeMemorySourceRole(meta.sourceRole) ?? classifyMemorySourceRole(text);
         if (sourceRole === "assistant") {
@@ -135,7 +138,7 @@ export class AgenticMemoryFtsStore {
           actorId,
           typeof meta.context === "string" ? meta.context : null,
           text,
-          item.createdAt ?? (typeof meta.createdAt === "string" ? meta.createdAt : null),
+          record?.createdAt ?? item.createdAt ?? (typeof meta.createdAt === "string" ? meta.createdAt : null),
           meta.highSignal === true ? 1 : 0,
           Number.isFinite(Number(meta.importance)) ? Number(meta.importance) : null,
         );
@@ -167,6 +170,12 @@ export class AgenticMemoryFtsStore {
   }
 
   /** actor 级清理（memory-clear-service 级联调用） */
+  removeForActor(actorId: string, memoryIds: string[]): number {
+    if (this.ftsUnavailable) throw new Error("FTS unavailable; actor cleanup unverified");
+    return this.db.transaction(() => memoryIds.reduce((n, id) => n +
+      this.db.prepare("DELETE FROM mem_fts WHERE actor_id=? AND memory_id=?").run(actorId, id).changes, 0))();
+  }
+
   purgeActor(actorId: string): number {
     if (this.ftsUnavailable) return 0;
     try {
@@ -209,9 +218,15 @@ export class AgenticMemoryFtsStore {
       WHERE mem_fts MATCH ? AND actor_id = ?
     `;
 
-    const mapRows = (rows: Array<Record<string, unknown>>): FtsMemoryCandidate[] =>
-      rows
+    const mapRows = (rows: Array<Record<string, unknown>>): FtsMemoryCandidate[] => {
+      const suppression = peekMemorySuppressionStore();
+      const archived = getMemoryReinforcementStore()?.getArchivedIds(rows.map((row) => String(row.memory_id))) ?? new Set<string>();
+      return rows
         .filter((row) => contextMatches(row.context, context))
+        .filter((row) => !archived.has(String(row.memory_id)))
+        .filter((row) => !suppression?.isIdentityForgotten(actorId, "memory", String(row.memory_id)))
+        .filter((row) => !suppression?.isForgotten(actorId, String(row.content ?? "")))
+        .filter((row) => !suppression?.isBeforeActorClear(actorId, typeof row.created_at === "string" ? row.created_at : undefined))
         .map((row) => {
           // bm25 返回负值（越负越相关），rel = 1/(1+e^raw) 单调映射到 (0.5, 1)；仅排序语义
           const raw = Number(row.rank_score);
@@ -227,6 +242,7 @@ export class AgenticMemoryFtsStore {
             ...(typeof row.context === "string" && row.context ? { context: row.context } : {}),
           };
         });
+    };
 
     const runQuery = (match: string): Array<Record<string, unknown>> =>
       this.db

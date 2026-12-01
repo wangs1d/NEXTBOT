@@ -1,4 +1,9 @@
 import { Memory } from "mem0ai/oss";
+import { join } from "node:path";
+import type { MemoryIndex } from "./memory-index.js";
+import { SqliteMemoryIndex, memoryIndexNamespace } from "./sqlite-memory-index.js";
+import { getAgenticMemoryDir } from "./env.js";
+import { resolveEmbeddingEndpoint, fetchOpenAiCompatibleEmbedding } from "../services/openai-embedding-client.js";
 
 import { buildAgenticMemoryConfig } from "./config.js";
 import { isAgenticMemoryEnabled } from "./env.js";
@@ -13,7 +18,7 @@ import {
 import { isMemoryReinforcementEnabled } from "./env.js";
 
 export type AgenticMemoryRuntime = {
-  memory: Memory;
+  memory: MemoryIndex;
   ingest: AgenticMemoryIngestService;
   retrieval: AgenticMemoryRetrievalService;
   lifecycle: AgenticMemoryLifecycleService;
@@ -29,15 +34,23 @@ export function getAgenticMemoryRuntime(): AgenticMemoryRuntime | null {
     return null;
   }
 
-  const config = buildAgenticMemoryConfig();
-  if (!config) {
+  const provider = process.env.AGENT_MEMORY_INDEX_PROVIDER?.trim() || "mem0";
+  if (provider !== "mem0" && provider !== "sqlite") throw new Error(`Unknown memory index provider: ${provider}`);
+  const config = provider === "mem0" ? buildAgenticMemoryConfig() : null;
+  if (provider === "mem0" && !config) {
     console.warn("[agentic-memory] disabled: OPENAI_API_KEY required for Mem0 OSS");
     singleton = null;
     return null;
   }
 
   try {
-    const memory = new Memory(config);
+    const endpoint = provider === "sqlite" ? resolveEmbeddingEndpoint() : null;
+    const namespace = memoryIndexNamespace(endpoint, process.env.AGENT_MEMORY_EMBEDDING_REVISION ?? "1");
+    const memory: MemoryIndex = provider === "sqlite"
+      ? new SqliteMemoryIndex(join(getAgenticMemoryDir(), "native-index.db"), namespace,
+        endpoint ? async (text) => (await fetchOpenAiCompatibleEmbedding({ input: text, baseUrl: endpoint.baseUrl,
+          model: endpoint.model, apiKey: endpoint.apiKey, timeoutMs: 3000 })).vector : undefined)
+      : new Memory(config!);
 
     // 召回强化侧表（SQLite）：初始化失败仅降级（TTL 回退纯时间判据），不阻塞 runtime
     let reinforcement: MemoryReinforcementStore | null = null;
@@ -54,7 +67,9 @@ export function getAgenticMemoryRuntime(): AgenticMemoryRuntime | null {
     configureMemoryReinforcement(reinforcement);
 
     const lifecycle = new AgenticMemoryLifecycleService(memory, reinforcement);
-    lifecycle.start();
+    // The native adapter is a projection: graph/lifecycle operations own its
+    // deletion. Do not start another independent TTL/LLM-dedup policy for it.
+    if (provider === "mem0") lifecycle.start();
 
     singleton = {
       memory,
@@ -63,7 +78,7 @@ export function getAgenticMemoryRuntime(): AgenticMemoryRuntime | null {
       lifecycle,
       compressor: new AgenticMemoryRecallCompressor(),
     };
-    console.info("[agentic-memory] Mem0 OSS runtime ready (entity linking + multi-signal retrieval + lifecycle + compressor)");
+    console.info(`[agentic-memory] ${provider} index ready (application-owned extraction and authority)`);
     return singleton;
   } catch (e) {
     console.warn(

@@ -5,14 +5,16 @@ import {
   UnifiedClientEventType,
   UnifiedServerEventType,
 } from "@nextbot/agent-world";
-import { isBootPending } from "../../bootstrap/boot-readiness.js";
+import { bootSnapshot, isBootPending } from "../../bootstrap/boot-readiness.js";
 import { buildThinkingBudgetHealth } from "../../external-model/thinking-policy.js";
 import type { HttpRouteDeps } from "./types.js";
 import type { BrainCenter } from "../../brain/brain-center.js";
+import { runtimePerformanceSnapshot } from "../../runtime/performance-metrics.js";
+import { profileBacklogSnapshot } from "../../services/profile-consolidation-metrics.js";
 
 /**
  * 系统级：健康检查（根路径，便于探针与旧文档链接）。
- * ready=false 表示端口已开、运行状态仍在初始化；其余路由此时会在就绪闸后排队。
+ * ready=false 表示端口已开、运行状态仍在初始化；业务路由此时返回 503 + Retry-After。
  */
 export function registerSystemRoutes(
   app: FastifyInstance,
@@ -21,6 +23,7 @@ export function registerSystemRoutes(
   app.get("/health", async () => ({
     ok: true,
     ready: !isBootPending(),
+    boot: bootSnapshot(),
     pid: process.pid,
     /**
      * 思考档位学习快照（2026-11-12）：各模型在各档位下的首字延迟 P50/P90，
@@ -32,6 +35,22 @@ export function registerSystemRoutes(
      */
     thinkingBudget: buildThinkingBudgetHealth(4),
   }));
+
+  app.get("/health/live", async () => ({ ok: true }));
+  app.get("/system/performance", async () => ({ ok: true, ...runtimePerformanceSnapshot() }));
+  /**
+   * 画像批抽取积压与趋势（2026-12-01）。
+   *
+   * 数据来自夜间任务每批落盘的 profile-consolidation-metrics.json：
+   *   - actors/总积压 → 「现在欠了多少、最久欠几天」
+   *   - trend → 「在缩小还是扩大」
+   * 从未运行过时 updatedAt 为 null，这本身就是信号（夜间任务没跑）。
+   */
+  app.get("/system/memory-backlog", async () => profileBacklogSnapshot());
+  app.get("/health/ready", async (_request, reply) => {
+    const boot = bootSnapshot();
+    return reply.code(boot.ready ? 200 : 503).send({ ok: boot.ready, ...boot });
+  });
 
   /** AWP v0.1：无鉴权元数据，供外部 Agent 发现入口与事件名。 */
   app.get("/.well-known/agent-world", async () => ({

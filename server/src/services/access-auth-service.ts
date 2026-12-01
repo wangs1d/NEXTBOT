@@ -341,8 +341,15 @@ export class AccessAuthService {
    * 允许两种输入：仍在有效期内的 token（客户端主动提前续），或过期未超过
    * 宽限期的 token（用户久未打开 App）。超过宽限期才算真的失效，必须重登。
    *
-   * 换新时沿用原 deviceId/deviceLabel：`issueDeviceToken` 会顺带吊销同设备
-   * 旧 token，所以换完之后旧凭据立即作废，不留可用副本。
+   * 原地轮换而非重新发证（2026-11-30 修复）：
+   *  - 只替换这条记录的哈希与过期时刻，tokenId/deviceId/userId 全部保留；
+   *  - 旧 token 立即从 hashIndex 移除（不留可用副本，与 issueDeviceToken 同口径）；
+   *  - **绝不调用 issueDeviceToken**：那条路会吊销同设备全部旧 token 并触发
+   *    onDeviceRevoked 踢掉该设备所有 WS 连接。续期是无感换新，此刻正活着的
+   *    连接是用旧 token 建的，一踢就会「credential_revoked → 重连 → 再续期 →
+   *    再踢」死循环，最终 401 被客户端判为登录失效而退回登录页。
+   *  真正需要踢连接的场景只有两个：换号登录（issueDeviceToken）与主动吊销
+   *  （revokeToken）。
    */
   async refreshToken(token: string): Promise<{
     token: string;
@@ -358,7 +365,24 @@ export class AccessAuthService {
       // state.expiresAt 已过期：now - expiresAt 超过宽限期就不再认这台设备。
       if (Date.now() - state.expiresAt > graceMs) return { error: "EXPIRED" };
     }
-    return this.issueDeviceToken(state.userId, state.deviceId, state.deviceLabel);
+    const record = this.tokens.get(state.tokenId);
+    if (!record) return { error: "NOT_FOUND" };
+    const fresh = generateToken();
+    const freshHash = sha256Hex(fresh);
+    this.hashIndex.delete(record.tokenHash);
+    this.hashIndex.set(freshHash, record.tokenId);
+    record.tokenHash = freshHash;
+    record.lastSeenAt = Date.now();
+    const ttlMs = accessTokenTtlMs();
+    record.expiresAt = ttlMs > 0 ? Date.now() + ttlMs : 0;
+    await this.persist();
+    return {
+      token: fresh,
+      tokenId: record.tokenId,
+      userId: record.userId,
+      deviceId: record.deviceId,
+      expiresAt: record.expiresAt,
+    };
   }
 
   /** 从 Authorization: Bearer 头或 ?token= 提取明文 token（供 hook / WS 复用）。 */

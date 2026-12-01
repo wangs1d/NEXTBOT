@@ -26,10 +26,10 @@ test("安全闸：ride_hailing 按 action 分档，不按族名连坐", () => {
   assert.equal(safety.checkToolCall("ride_hailing", { action: "status" }).action, "allow");
   assert.equal(safety.checkToolCall("ride_hailing", { action: "cancel" }).action, "allow");
 
-  // 未填 action 的签名兜底同样要能识别下单意图
+  // 写操作必须显式选择 action；参数签名不能代替用户/模型指定动作。
   assert.equal(
     safety.checkToolCall("ride_hailing", { optionId: "eco", confirm: true, confirmationToken: "t" }).action,
-    "require_approval",
+    "deny",
   );
   // 历史细分名行为不变
   assert.equal(safety.checkToolCall("ride_hailing.book", {}).action, "require_approval");

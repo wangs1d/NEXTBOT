@@ -10,6 +10,8 @@ import type { KnownLocation, ToolContext, ToolMediaCard, ToolRegistry } from "..
 import type { ToolCallGuard } from "../../services/tool-call-guard.js";
 import { recordToolUsageForPromotion } from "../../tools/tool-search/tool-promotion.js";
 import { recordPreloadExecution } from "../../tools/tool-search/preload-feedback.js";
+import { resolveCompositeCall, resolveEffectiveToolName } from "../../external-model/composite-chat-tools.js";
+import { isSensitiveTool, stableStringify } from "../../services/tool-call-guard.js";
 
 export type ToolExecutionAccess = {
   agentAccessMode?: AgentAccessMode;
@@ -59,11 +61,16 @@ export type ToolContextCallbacks = {
 };
 
 export class ToolContextFactory {
+  private readonly inflight = new Map<string, Promise<{ ok: boolean; result: Record<string, unknown> }>>();
   constructor(private readonly deps: ToolContextFactoryDeps) {}
 
   create(base: ToolExecutionBase, callbacks: ToolContextCallbacks = {}): ChatToolExecutionContext {
     return {
       actorId: base.actorId,
+      isToolAvailable: async (name) => {
+        if (this.deps.getBrainCenter()?.getBodyGateway()?.hasRoute(name)) return true;
+        return (await this.deps.toolRegistry.checkCallable(name, this.toToolContext(base))).ok;
+      },
       executeTool: (name, args, extras) => this.execute(name, args, base, extras?.signal),
       onToolExecuteStart: callbacks.onToolExecuteStart,
       onAgentStatusLine: callbacks.onAgentStatusLine,
@@ -77,12 +84,46 @@ export class ToolContextFactory {
     base: ToolExecutionBase,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; result: Record<string, unknown> }> {
+    signal?.throwIfAborted();
+    const resolved = resolveCompositeCall(name, args);
+    if (resolved && !resolved.ok) return { ok: false, result: { ...resolved } };
+    // Coalesce only sensitive, identical calls within the same actor/session/access context.
+    // Persisted replay still belongs to ToolCallGuard; failures are never retained here.
+    if (!this.deps.toolCallGuard || !isSensitiveTool(name, args)) return this.executeOnce(name, args, base, signal);
+    const key = stableStringify([base.actorId, base.sessionId, base.userId, base.access?.agentAccessMode, base.access?.phoneBridgeOnline, base.userText,
+      resolved?.ok ? resolved.capability.effectiveTool : resolveEffectiveToolName(name, args), resolved?.ok ? resolved.input : args]);
+    const pending = this.inflight.get(key);
+    if (pending) return structuredClone(await waitForSharedCall(pending, signal));
+    const task = this.executeOnce(name, args, base, signal);
+    this.inflight.set(key, task);
+    try { return await task; } finally { if (this.inflight.get(key) === task) this.inflight.delete(key); }
+  }
+
+  private async executeOnce(
+    name: string, args: Record<string, unknown>, base: ToolExecutionBase, signal?: AbortSignal,
+  ): Promise<{ ok: boolean; result: Record<string, unknown> }> {
     // 敏感工具幂等闸：TTL 内同 actor+工具+参数已成功 → 回放结果不重复执行
     // （防跨轮重试/重启恢复后的重复下单/重复转账）；guardNote 让模型如实转告用户
     const guard = this.deps.toolCallGuard;
+    const brainCenter = this.deps.getBrainCenter();
+    const brainSafety = brainCenter?.checkSafety(
+      { tool: name, args },
+      { actorId: base.actorId, sessionId: base.sessionId, ...(base.userText ? { userText: base.userText } : {}) },
+    );
+    if (brainSafety && !brainSafety.allowed) {
+      guard?.record(base.actorId, name, args, false, { error: brainSafety.reason, blockedBy: "brain_center" });
+      return { ok: false, result: { error: brainSafety.reason, severity: brainSafety.severity, blockedBy: "brain_center" } };
+    }
     if (guard) {
       const replay = guard.checkReplay(base.actorId, name, args);
       if (replay) {
+        // Replaying a receipt must not bypass a revoked access/availability policy.
+        const resolved = resolveCompositeCall(name, args);
+        for (const target of new Set([name, ...(resolved?.ok ? [resolved.capability.effectiveTool] : [])])) {
+          if (brainCenter?.getBodyGateway()?.hasRoute(target)) continue;
+          const callable = await this.deps.toolRegistry.checkCallable(target, this.toToolContext(base, signal));
+          if (!callable.ok) return { ok: false, result: { error: callable.reason, errorCode: callable.errorCode } };
+        }
         console.log(`[ToolCallGuard] 幂等回放 tool=${name} actor=${base.actorId}（未重复执行）`);
         return {
           ok: true,
@@ -93,27 +134,6 @@ export class ToolContextFactory {
           },
         };
       }
-    }
-
-    const brainCenter = this.deps.getBrainCenter();
-    const brainSafety = brainCenter?.checkSafety(
-      { tool: name, args },
-      {
-        actorId: base.actorId,
-        sessionId: base.sessionId,
-        ...(base.userText ? { userText: base.userText } : {}),
-      },
-    );
-    if (brainSafety && !brainSafety.allowed) {
-      guard?.record(base.actorId, name, args, false, { error: brainSafety.reason, blockedBy: "brain_center" });
-      return {
-        ok: false,
-        result: {
-          error: brainSafety.reason,
-          severity: brainSafety.severity,
-          blockedBy: "brain_center",
-        },
-      };
     }
 
     const bodyGateway = brainCenter?.getBodyGateway();
@@ -161,4 +181,15 @@ export class ToolContextFactory {
       ...(signal ? { signal } : {}),
     };
   }
+}
+
+/** Followers can stop waiting without cancelling the owner of a sensitive operation. */
+function waitForSharedCall<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => { signal.removeEventListener("abort", abort); reject(signal.reason); };
+    signal.addEventListener("abort", abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }

@@ -15,6 +15,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { isOssEdition } from "../../config/env.js";
+import { isBrowserWorkerEnabled } from "../../services/browser-worker/env.js";
 import type { ToolRegistry } from "../tool-registry.js";
 import type { ToolIntentRule } from "../tool-search/intent-metadata.js";
 import type { ImageGenerationService } from "../../services/image-generation-service.js";
@@ -89,6 +90,11 @@ import {
   AGENT_BROWSER_CATEGORY_MAPPING,
   registerAgentBrowserTools,
 } from "./agent-browser/index.js";
+import {
+  BROWSER_TASK_CHAT_TOOLS,
+  BROWSER_TASK_INTENT_RULES,
+  registerBrowserTaskTools,
+} from "./browser/index.js";
 import {
   SHARED_BROWSER_CHAT_TOOLS,
   SHARED_BROWSER_INTENT_RULES,
@@ -189,6 +195,15 @@ export interface CapabilityModuleDeps {
   /** 购物比价服务（跨平台同款比价 + 降价监控 + 调研比价，只读零副作用） */
   shoppingCompareService: ShoppingCompareService;
   agentBrowserService: AgentBrowserService;
+  /**
+   * 浏览器子 Agent（2026-12-01 执行与推理解耦）：`browser_task` 的执行体。
+   *
+   * **晚绑定**：Worker 需要外部模型 provider，而 provider 在装配顺序上晚于本对象
+   * 构造（create-app-services 里 externalChat 在 capabilityModuleDeps 之后）。
+   * 装配层拿到 provider 后赋值一次即可；handler 在调用时读取，读到 null 时如实返回
+   * 「未装配」而不是假装成功。
+   */
+  browserWorker?: import("../../services/browser-worker/browser-worker.js").BrowserWorker | null;
   /** 共用浏览器桥（用户与 Agent 共用客户端内嵌浏览器的动作转发通道） */
   sharedBrowserCoordinator: SharedBrowserCoordinator;
   /** 共用浏览器可信输入网关（CDP 桥，可选；未启用时 trusted 工具回退注入路径） */
@@ -225,6 +240,11 @@ export interface CapabilityModuleDeps {
  * ⚠️ 新增能力域时只改这里，不动其他文件。
  */
 export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityModule[] {
+  // 浏览器执行与推理解耦开关（BROWSER_WORKER=off 回滚旧形态）：
+  //   on  → browser_task 对外、agent_browser 退出工具面与注册表（Worker 直连 service，
+  //         保证所有浏览器执行都过风险闸门）；
+  //   off → agent_browser 恢复原样、browser_task 不注册。
+  const browserWorkerOn = isBrowserWorkerEnabled();
   const modules: CapabilityModule[] = [
     {
       domain: "image_gen",
@@ -359,11 +379,30 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
     },
     {
       domain: "agent_browser",
-      label: "Agent 虚拟浏览器（通用网页多步操作）",
-      chatTools: AGENT_BROWSER_CHAT_TOOLS,
+      label: "Agent 虚拟浏览器（Worker 内部执行器，已退出模型工具面）",
+      // 2026-12-01 执行与推理解耦：模型侧改由 browser_task 委派。
+      // Worker 的 AgentBrowserBackend 直接持有 service 实例，不经注册表——所以这里
+      // 连同执行器一起摘掉，杜绝"绕过闸门的低层调用路径"（headless 点支付无人确认
+      // 正是从这条路进来的）。BROWSER_WORKER=off 时整段恢复旧形态。
+      chatTools: browserWorkerOn ? [] : AGENT_BROWSER_CHAT_TOOLS,
       intentRules: AGENT_BROWSER_INTENT_RULES,
-      register: (registry) => registerAgentBrowserTools(registry, { agentBrowserService: deps.agentBrowserService }),
+      register: (registry) => {
+        if (browserWorkerOn) return;
+        registerAgentBrowserTools(registry, { agentBrowserService: deps.agentBrowserService });
+      },
       category: AGENT_BROWSER_CATEGORY_MAPPING,
+    },
+    {
+      domain: "browser",
+      label: "浏览器任务（子 Agent 执行，目标驱动）",
+      chatTools: browserWorkerOn ? BROWSER_TASK_CHAT_TOOLS : [],
+      intentRules: BROWSER_TASK_INTENT_RULES,
+      register: (registry) => {
+        if (!browserWorkerOn) return;
+        registerBrowserTaskTools(registry, { getWorker: () => deps.browserWorker ?? null });
+      },
+      // 刻意不声明 category：浏览器能力靠"常驻 + 模型自主判断"到达，
+      // 不再由关键词命中决定可见性（这就是要解耦掉的硬编码触发）。
     },
     {
       domain: "shared_browser",

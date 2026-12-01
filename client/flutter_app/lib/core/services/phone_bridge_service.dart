@@ -12,6 +12,8 @@ import "phone_capture_service.dart";
 import "phone_dial_invoker.dart";
 import "phone_sms_invoker.dart";
 import "sms_access_service.dart";
+import "call_log_access_service.dart";
+import "alarm_access_service.dart";
 import "ws_connection_runner.dart";
 
 /// 手机桥接连接状态（供设置页开关旁的状态展示）。
@@ -64,8 +66,7 @@ class PhoneBridgeService {
         unawaited(() async {
           // 注册前查一次通知使用权授权状态，随 deviceInfo 上报——服务端
           // 消息捕捉统计读它决定是否引导 agent 发 permission_request 卡
-          _reportedListenerEnabled =
-              await PhoneCaptureService.instance.isListenerEnabled();
+          await refreshCapabilities(register: false);
           _send("session.init", _sessionInitPayload());
           _send("phone.bridge.register", _registerPayload());
         }());
@@ -240,12 +241,41 @@ class PhoneBridgeService {
   /// 后台放久了指数退避拉到 30s，回前台不等退避直接试。
   void pokeReconnect() {
     if (!_enabled || _serverRejected) return;
+    if (status.value == PhoneBridgeStatus.online) {
+      unawaited(refreshCapabilities());
+      return;
+    }
     status.value = PhoneBridgeStatus.connecting;
     _runner.pokeReconnect();
   }
 
   /// 最近一次注册前查到的通知使用权授权状态（null = 尚未查过，不随注册上报）
   bool? _reportedListenerEnabled;
+  Map<String, bool> _reportedCapabilities = <String, bool>{};
+
+  /// Permission grant/revocation is sent on the existing authenticated bridge.
+  /// The server starts data synchronization when the capability state changes.
+  Future<void> refreshCapabilities({bool register = true}) async {
+    final List<bool> values = await Future.wait(<Future<bool>>[
+      PhoneCaptureService.instance.isListenerEnabled().catchError((_) => false),
+      SmsAccessService.instance.isGranted().catchError((_) => false),
+      CallLogAccessService.instance.isGranted().catchError((_) => false),
+      AlarmAccessService.instance.isGranted().catchError((_) => false),
+    ]);
+    final Map<String, bool> next = <String, bool>{
+      "smsReadGranted": values[1],
+      "callLogReadGranted": values[2],
+      "exactAlarmGranted": values[3],
+    };
+    final bool changed = _reportedListenerEnabled != values[0] ||
+        !mapEquals(_reportedCapabilities, next);
+    _reportedListenerEnabled = values[0];
+    _reportedCapabilities = next;
+    if (register && changed && _enabled &&
+        status.value == PhoneBridgeStatus.online) {
+      _send("phone.bridge.register", _registerPayload());
+    }
+  }
 
   Map<String, dynamic> _deviceInfoPayload() {
     return <String, dynamic>{
@@ -253,6 +283,7 @@ class PhoneBridgeService {
       "manufacturer": Platform.operatingSystem,
       "brand": Platform.operatingSystem,
       "systemVersion": Platform.operatingSystemVersion,
+      ..._reportedCapabilities,
       if (_reportedListenerEnabled != null)
         "notificationListenerEnabled": _reportedListenerEnabled,
     };
@@ -441,7 +472,11 @@ class PhoneBridgeService {
       }
       final int limit = int.tryParse(p["limit"]?.toString() ?? "") ?? 20;
       final dynamic raw = await _nativeChannel
-          .invokeMethod<dynamic>("smsList", <String, dynamic>{"limit": limit})
+          .invokeMethod<dynamic>("smsList", <String, dynamic>{
+            "limit": limit,
+            if (p["sinceMs"] != null) "sinceMs": p["sinceMs"],
+            if (p["cursor"] != null) "cursor": p["cursor"],
+          })
           .timeout(const Duration(seconds: 10));
       if (raw is Map) return raw.cast<String, dynamic>();
       return <String, dynamic>{"ok": false, "error": "bad_native_result"};
@@ -452,9 +487,27 @@ class PhoneBridgeService {
 
   Future<Map<String, dynamic>> _invokeCallLog(Map<String, dynamic> p) async {
     try {
+      final bool granted = await CallLogAccessService.instance.ensureGranted(
+        request: false,
+      );
+      if (!granted) {
+        final bool forever =
+            await CallLogAccessService.instance.isPermanentlyDenied();
+        return <String, dynamic>{
+          "ok": false,
+          "error": forever
+              ? "call_log_permission_denied_forever"
+              : "call_log_permission_denied",
+          "message": "请在手机能力接入页或系统设置中开启本应用的通话记录权限。",
+        };
+      }
       final int limit = int.tryParse(p["limit"]?.toString() ?? "") ?? 20;
       final dynamic raw = await _nativeChannel
-          .invokeMethod<dynamic>("callLog", <String, dynamic>{"limit": limit})
+          .invokeMethod<dynamic>("callLog", <String, dynamic>{
+            "limit": limit,
+            if (p["sinceMs"] != null) "sinceMs": p["sinceMs"],
+            if (p["cursor"] != null) "cursor": p["cursor"],
+          })
           .timeout(const Duration(seconds: 10));
       if (raw is Map) return raw.cast<String, dynamic>();
       return <String, dynamic>{"ok": false, "error": "bad_native_result"};

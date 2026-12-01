@@ -1,5 +1,7 @@
 import type { ToolHandler, ToolContext, ToolRegistry } from "../../tool-registry.js";
 import type { AgentBrowserService } from "../../../services/agent-browser-service.js";
+import { AGENT_BROWSER_ACTION_MANIFEST, AGENT_BROWSER_ACTIONS, type AgentBrowserAction } from "./action-manifest.js";
+export { AGENT_BROWSER_ACTIONS } from "./action-manifest.js";
 
 /**
  * agent_browser.* 工具 handler 工厂集合 + 注册入口。
@@ -189,19 +191,6 @@ export function createAgentBrowserHandoffHandler(
 }
 
 /** 复合工具支持的动作（与 chat-tools 的 action 枚举保持一致）。 */
-export const AGENT_BROWSER_ACTIONS = [
-  "open",
-  "click",
-  "type",
-  "scroll",
-  "extract_text",
-  "screenshot",
-  "wait_for",
-  "close",
-  "handoff",
-] as const;
-
-type AgentBrowserAction = (typeof AGENT_BROWSER_ACTIONS)[number];
 
 /**
  * agent_browser —— 复合入口：按 `action` 分流到上面的 9 个动作 handler。
@@ -226,12 +215,17 @@ export function createAgentBrowserHandler(service: AgentBrowserService): ToolHan
   return async (input: Record<string, unknown>, context: ToolContext) => {
     const action = typeof input.action === "string" ? input.action.trim() : "";
     if (!action) {
-      return { ok: false, error: `缺少 action（可选：${AGENT_BROWSER_ACTIONS.join("/")}）` };
+      return { ok: false, errorCode: "INVALID_ACTION", error: `缺少 action（可选：${AGENT_BROWSER_ACTIONS.join("/")}）` };
     }
-    const handler = byAction[action as AgentBrowserAction];
+    const handler = Object.hasOwn(byAction, action) ? byAction[action as AgentBrowserAction] : undefined;
     if (!handler) {
-      return { ok: false, error: `未知 action: ${action}（可选：${AGENT_BROWSER_ACTIONS.join("/")}）` };
+      return { ok: false, errorCode: "INVALID_ACTION", error: `未知 action: ${action}（可选：${AGENT_BROWSER_ACTIONS.join("/")}）` };
     }
+    const contract = AGENT_BROWSER_ACTION_MANIFEST[action as AgentBrowserAction];
+    for (const field of contract.required) {
+      if (typeof input[field] !== "string" || !String(input[field]).trim()) return { ok: false, errorCode: "VALIDATION_ERROR", error: `缺少 ${field}` };
+    }
+    if (contract.selector && !resolveSelector(input)) return { ok: false, errorCode: "VALIDATION_ERROR", error: "缺少 ref 或 selector" };
     return handler(input, context);
   };
 }

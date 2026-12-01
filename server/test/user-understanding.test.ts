@@ -56,6 +56,41 @@ async function withStore(fn: (store: UserUnderstandingStore) => Promise<void>): 
 // 1. topic 级 upsert（当前理解权威 + 演变历史）
 // ============================================================
 
+test("applyUnderstanding: 同义复述（仅原话附注不同）不算理解修订", async () => {
+  await withStore(async (store) => {
+    const first = store.applyUnderstanding({
+      actorId: "u1",
+      topic: "咖啡",
+      kind: "preference",
+      note: '用户偏好美式（原话："我平时喝美式"）',
+    })!;
+    assert.equal(first.changed, true);
+
+    // 同一件事换个说法：归一理解句相同、引文不同 → 必须是确认，不是修订
+    const same = store.applyUnderstanding({
+      actorId: "u1",
+      topic: "咖啡",
+      kind: "preference",
+      note: '用户偏好美式（原话："我一般喝美式"）',
+    })!;
+    assert.equal(same.changed, false, "同义复述不得产生理解演变");
+    assert.equal(same.note.id, first.note.id);
+    assert.deepEqual(same.previous, []);
+    assert.equal(store.stats().superseded, 0, "演变链不应被同义复述灌满");
+
+    // 真正的理解变化仍要进演变历史
+    const revised = store.applyUnderstanding({
+      actorId: "u1",
+      topic: "咖啡",
+      kind: "preference",
+      note: '用户改喝手冲（原话："最近改喝手冲了"）',
+    })!;
+    assert.equal(revised.changed, true);
+    assert.equal(store.stats().superseded, 1);
+    assert.equal(revised.previous[0]!.id, first.note.id);
+  });
+});
+
 test("applyUnderstanding: 新话题入档；同义理解确认不重复", async () => {
   await withStore(async (store) => {
     const first = store.applyUnderstanding({
@@ -446,6 +481,7 @@ test("统一写入者: 低信号闲聊（'我老婆是刘浩存'）走统一抽�
     service.submitCandidate({
       actorId: "actor-x",
       text: "对了，我老婆是刘浩存",
+      sourceRole: "user",
       source: "chat:turn_archive",
       context: "main",
       highSignal: false, // 低信号闲聊：识别交给 LLM，不靠关键词
@@ -554,4 +590,38 @@ test("统一写入者: 无用消息（天气寒暄，LLM 误标 remember）被�
     resetMemoryConsolidationForTests();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
+});
+
+// ============================================================
+// 7. 溯源与读侧上限（P2）
+// ============================================================
+
+test("getChangeLog: 演变记录带后继正文，可按 topic 过滤", async () => {
+  await withStore(async (store) => {
+    store.applyUnderstanding({ actorId: "u2", topic: "咖啡", kind: "preference", note: "用户偏好美式" });
+    store.applyUnderstanding({ actorId: "u2", topic: "咖啡", kind: "preference", note: "用户改喝手冲" });
+    store.applyUnderstanding({ actorId: "u2", topic: "工作", kind: "literal", note: "用户在做后端" });
+    store.applyUnderstanding({ actorId: "u2", topic: "工作", kind: "literal", note: "用户转做前端" });
+
+    const log = store.getChangeLog("u2");
+    assert.equal(log.length, 2, "两次真修订 = 两条演变记录");
+    const coffee = log.find((entry) => entry.topic === "咖啡")!;
+    assert.equal(coffee.note, "用户偏好美式", "记录的是被取代的旧理解");
+    assert.equal(coffee.successorNote, "用户改喝手冲", "要能回答「现在为什么是这样」");
+    assert.ok(coffee.supersededAt);
+
+    const filtered = store.getChangeLog("u2", { topic: "工作" });
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0]!.successorNote, "用户转做前端");
+  });
+});
+
+test("getActiveUnderstandings: limit 生效（避免长期用户全量读）", async () => {
+  await withStore(async (store) => {
+    for (let i = 0; i < 5; i++) {
+      store.applyUnderstanding({ actorId: "u3", topic: `话题${i}`, kind: "literal", note: `关于话题${i}的理解` });
+    }
+    assert.equal(store.getActiveUnderstandings("u3").length, 5);
+    assert.equal(store.getActiveUnderstandings("u3", 2).length, 2);
+  });
 });

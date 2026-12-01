@@ -36,9 +36,10 @@ COPY package.json package-lock.json ./
 COPY server ./server
 COPY agent-world ./agent-world
 COPY packages ./packages
+COPY scripts ./scripts
 ENV ONNXRUNTIME_NODE_INSTALL=skip
 RUN npm config set registry "${NPM_REGISTRY}" && npm ci
-RUN npm run build -w nextbot-server
+RUN npm run build:release
 
 FROM node:22-bookworm-slim AS runner
 WORKDIR /app
@@ -53,14 +54,14 @@ RUN apt-get update \
 COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=deps --chown=node:node /app/server/package.json ./package.json
 # 显式提供 workspace 包与其运行时依赖，避免软链接在精简镜像中失效
-COPY --from=build --chown=node:node /app/agent-world/package.json ./node_modules/@nextbot/agent-world/package.json
-COPY --from=build --chown=node:node /app/agent-world/dist ./node_modules/@nextbot/agent-world/dist
-COPY --from=build --chown=node:node /app/agent-world/node_modules/zod ./node_modules/zod
+COPY --from=build --chown=node:node /app/agent-world/package.json ./agent-world/package.json
+COPY --from=build --chown=node:node /app/agent-world/dist ./agent-world/dist
+COPY --from=build --chown=node:node /app/agent-world/node_modules/zod ./agent-world/node_modules/zod
 # 另外两个 workspace 包（server 的运行时依赖），fast-prebuild 会产出 dist
-COPY --from=build --chown=node:node /app/packages/agent-protocol/package.json ./node_modules/@nextbot/agent-protocol/package.json
-COPY --from=build --chown=node:node /app/packages/agent-protocol/dist ./node_modules/@nextbot/agent-protocol/dist
-COPY --from=build --chown=node:node /app/packages/picture/package.json ./node_modules/@nextbot/picture/package.json
-COPY --from=build --chown=node:node /app/packages/picture/dist ./node_modules/@nextbot/picture/dist
+COPY --from=build --chown=node:node /app/packages/agent-protocol/package.json ./packages/agent-protocol/package.json
+COPY --from=build --chown=node:node /app/packages/agent-protocol/dist ./packages/agent-protocol/dist
+COPY --from=build --chown=node:node /app/packages/picture/package.json ./packages/picture/package.json
+COPY --from=build --chown=node:node /app/packages/picture/dist ./packages/picture/dist
 COPY --from=build --chown=node:node /app/server/dist ./dist
 # worker_threads 脚本是 .mjs，tsc 不会拷贝；Docker 用 dist/index.js 启动时
 # 必须在 dist/services/workers 下存在，否则 code.run / image.generate 直接 ENOENT。

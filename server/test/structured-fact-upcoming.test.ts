@@ -138,7 +138,7 @@ test("证据门：空证据直接拒绝（没有证据不许确认）", async ()
   });
 });
 
-test("位置证据：定位到成都才确认，定位仍在兴义则不动", async () => {
+test("位置证据：即使到达计划城市也不等于已经定居", async () => {
   await withStore(async (store) => {
     store.applyFact({ actorId: "u1", field: "居住地", value: "兴义", confidence: 0.9 });
     store.applyFact({
@@ -153,11 +153,10 @@ test("位置证据：定位到成都才确认，定位仍在兴义则不动", as
     assert.deepEqual(store.confirmPlansByLocation("u1", "贵州省黔西南州兴义市"), []);
     assert.equal(store.getFact("u1", "居住地")?.value, "兴义");
 
-    // 定位落到成都 → 确认
+    // 定位落到成都也可能只是旅行，不能据此改写住址。
     const ok = store.confirmPlansByLocation("u1", "四川省成都市武侯区", "2026-11-06T12:00:00.000Z");
-    assert.equal(ok.length, 1);
-    assert.equal(ok[0]!.value, "成都");
-    assert.equal(store.getFact("u1", "居住地")?.value, "成都");
+    assert.equal(ok.length, 0);
+    assert.equal(store.getFact("u1", "居住地")?.value, "兴义");
   });
 });
 

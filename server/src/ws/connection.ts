@@ -178,6 +178,9 @@ function parsePhoneDeviceInfo(payload: Record<string, unknown>): Record<string, 
     // 通知使用权授权状态（注册时客户端上报）：capture_status 工具读它决定
     // 是否引导 LLM 发 permission_request 授权卡
     "notificationListenerEnabled",
+    "smsReadGranted",
+    "callLogReadGranted",
+    "exactAlarmGranted",
   ];
   for (const key of keys) {
     if (payload[key] !== undefined) {
@@ -1177,6 +1180,8 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
             return;
           }
           if (!phoneBridgeCoordinator.requiresRegisterToken()) {
+            // Re-registration on the bound bridge channel also refreshes permissions.
+            phoneBridgeCoordinator.bindExecutor(boundActorId, socket, parsePhoneDeviceInfo(event.payload as Record<string, unknown>));
             socket.send(
               JSON.stringify({
                 type: ServerEventType.PhoneBridgeRegisterAck,

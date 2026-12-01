@@ -10,7 +10,19 @@
  *   - 纠错成本 = requestCard 触发次数
  */
 
+import { recordTiming } from "../runtime/performance-metrics.js";
+
+export type ToolOutcome = "success" | "timeout" | "cancelled" | "validation_error" | "execution_error";
+export function classifyToolOutcome(ok: boolean, result: Record<string, unknown>): ToolOutcome {
+  if (ok) return "success";
+  if (result.timeout === true || result.errorCode === "TOOL_TIMEOUT" || result.code === "TASK_TIMEOUT" || result.code === "QUEUE_TIMEOUT") return "timeout";
+  if (result.code === "ABORT_ERR" || result.errorCode === "CANCELLED") return "cancelled";
+  if (result.errorCode === "VALIDATION_ERROR" || result.errorCode === "TOOL_ARGS_MALFORMED") return "validation_error";
+  return "execution_error";
+}
+
 export type ToolCallTraceEntry = {
+  outcome?: ToolOutcome;
   name: string;
   ok: boolean;
   /** 本调用方 await 落定的耗时（含确定性重试；去重共享调用按各自等待计） */
@@ -58,6 +70,8 @@ export function inferToolCallTimedOut(ok: boolean, ms: number, budgetMs?: number
 }
 
 export type TurnTraceRecord = {
+  traceId?: string;
+  sessionId?: string;
   ts: number;
   /** LLM 审计 stage（main_chat_tools / task_plane_* / …），近似车道标识 */
   stage: string;
@@ -96,7 +110,11 @@ export type TurnTraceRecord = {
 
 export function recordTurnTrace(record: TurnTraceRecord): void {
   try {
-    console.info(`[turn-trace] ${JSON.stringify(record)}`);
+    recordTiming("turn.total", record.durationMs);
+    for (const call of record.toolCalls) recordTiming("tool.execute", call.ms);
+    // Query content is opt-in; IDs and low-cardinality timings suffice for diagnosis.
+    const { query, ...safe } = record;
+    console.info(`[turn-trace] ${JSON.stringify(process.env.TURN_TRACE_INCLUDE_QUERY === "1" ? record : safe)}`);
   } catch {
     /* 遥测失败静默 */
   }
@@ -142,7 +160,8 @@ export function summarizeTurnTraces(records: TurnTraceRecord[]): {
   // 预算击杀（2026-10-12）：优先读显式标记，缺标记的旧调用按「贴满预算且失败」兜底
   const budgetKilled = records.flatMap((r) =>
     r.toolCalls.filter(
-      (c) => c.timedOut === true || inferToolCallTimedOut(c.ok, c.ms, c.budgetMs),
+      (c) => c.outcome ? c.outcome === "timeout" : c.timedOut !== undefined
+        ? c.timedOut : inferToolCallTimedOut(c.ok, c.ms, c.budgetMs),
     ),
   );
   return {

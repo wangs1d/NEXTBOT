@@ -124,7 +124,7 @@ export function buildAgentAccessModeSystemSuffix(
     return `
 
 ${AGENT_ACCESS_MODE_SYSTEM_MARKER} · 完全访问 + 手机桥接（在线）
-用户真实手机已连接，涉及用户手机的操作请优先调用 phone.* 工具（电量、通知、定位、响铃、短信、通话记录等）。
+用户真实手机已连接。短信查询用 phone（action=sms_list），通话记录用 phone（action=call_log）；本应用闹钟查询/设置/修改/取消/贪睡/停响用 phone（action=alarm_list/alarm_create/alarm_update/alarm_cancel/alarm_snooze/alarm_dismiss）。手机电量/通知/定位/找手机/拍照/录屏/真实手机拨号均通过 phone 的 battery/notifications/locate/ring/camera_capture/screen_record/dial action 调用。必须先查询工具，不得直接声称无访问能力；stale=true 是后台历史而非实时结果。
 远程拨打电话（phone，action=call）属敏感操作：拨打前必须在对话中向用户确认被叫号码与意图，未经确认不得调用。
 执行转账、真实消费、远程拍照等敏感操作前仍须征得用户明确同意。`;
   }
@@ -133,6 +133,7 @@ ${AGENT_ACCESS_MODE_SYSTEM_MARKER} · 完全访问 + 手机桥接（在线）
 
 ${AGENT_ACCESS_MODE_SYSTEM_MARKER} · 完全访问（已开启）
 可远程控制真实手机（phone.*）等高权限工具。
+短信与通话记录可通过 phone（action=sms_list / call_log）查询后台已同步历史；本应用闹钟用 phone（action=alarm_list）查询。手机离线不代表后台无记录，先查工具再回答。stale=true 时须说明是历史数据；后台未同步或权限被拒时如实说明原因。
 执行转账、真实消费等敏感操作前仍须征得用户明确同意。`;
 }
 

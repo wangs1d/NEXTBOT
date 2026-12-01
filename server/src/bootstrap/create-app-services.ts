@@ -5,7 +5,10 @@ import websocket from "@fastify/websocket";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import Fastify from "fastify";
-import { awaitBoot } from "./boot-readiness.js";
+import { registerReadinessGate } from "./readiness-hook.js";
+import { RuntimeLifecycle } from "../runtime/lifecycle.js";
+import { startRuntimeMetrics } from "../runtime/performance-metrics.js";
+import { workerPool } from "../services/worker-pool.js";
 import {
   A2aOutsourcingService,
   loadPersistedCommunitySkills,
@@ -95,8 +98,15 @@ import {
   reconcileProfileFactsRuntime,
 } from "../services/user-personalization/profile-fact-authority-runtime.js";
 import { createMemoryFtsStoreIfEnabled } from "../agentic-memory/fts-store.js";
-import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor } from "../agentic-memory/memory-lifecycle-controller.js";
+import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor, startMemoryLifecycleRetryWorker } from "../agentic-memory/memory-lifecycle-controller.js";
 import { createMemoryRecord } from "../agentic-memory/memory-record.js";
+import {
+  AppendSlotStore,
+  migrateAppendSlotsFromKv,
+  type LegacySlotKv,
+} from "../agentic-memory/append-slot-kv.js";
+import { startEvalActorTtlSweeper } from "../agentic-memory/eval-actor-purge.js";
+import { openAgenticSqlite } from "../agentic-memory/sqlite-store.js";
 import { initMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 import { getMemoryHealthSnapshot } from "../agentic-memory/health.js";
 import { registerTaskDispatchTool } from "../tools/task-dispatch-tool.js";
@@ -240,6 +250,11 @@ import { ShoppingCompareService } from "../services/shopping-compare-service.js"
 import { buildToolCard } from "../services/tool-card-registry.js";
 import { recordShoppingDecisionPage } from "../services/shopping-decision-store.js";
 import { AgentBrowserService } from "../services/agent-browser-service.js";
+import { BrowserWorker } from "../services/browser-worker/browser-worker.js";
+import { AgentBrowserBackend, SharedBridgeBackend } from "../services/browser-worker/backend.js";
+import { createLlmBrowserBrain } from "../services/browser-worker/llm-brain.js";
+import { isBrowserWorkerEnabled } from "../services/browser-worker/env.js";
+import { BrowserSiteMemory } from "../services/browser-worker/site-memory.js";
 import {
   BookingService,
   BookingOrderStore,
@@ -337,7 +352,9 @@ import { WechatClawBridgeService } from "../services/wechat-claw-bridge-service.
 import { MessageHubService, type MessageHubPlatform } from "../services/message-hub-service.js";
 import { MessagePlatformGateway } from "../services/message-platform-gateway.js";
 import { MessageBridgeService } from "../services/message-bridge-service.js";
-import { registerPhoneBridgeTools, feedCallLog } from "../tools/phone-bridge-tools.js";
+import { registerPhoneBridgeTools } from "../tools/phone-bridge-tools.js";
+import { PhoneDataService } from "../services/phone-data-service.js";
+import { registerAlarmTools } from "../tools/alarm-tools.js";
 import { registerMailWatchTools } from "../tools/mail-watch-tools.js";
 import { PhoneBridgeCoordinator } from "../services/phone-bridge-coordinator.js";
 import { PhoneCallCoordinator } from "../services/phone-call-coordinator.js";
@@ -563,8 +580,7 @@ import { TurnAsideQueue } from "../proactivity/turn-aside-queue.js";
 import { formatCurrentStatePrompt } from "../agent/current-state-prompt.js";
 import { resolveAutoMailAccounts } from "../proactivity/auto-mail-account.js";
 
-/** 就绪闸单请求最长排队时间：到期放行，避免初始化卡死时请求无限挂起。 */
-const READY_GATE_TIMEOUT_MS = 120_000;
+
 
 /** 读 ndjson 尾部 N 行（P3 自诊断用；文件缺失/损坏返回空） */
 function readNdjsonTail(path: string, maxLines: number): unknown[] {
@@ -743,29 +759,9 @@ export async function createAppServices(
       ? { logger: LOGGER_OPTIONS, serverFactory: (handler) => createServer(handler) }
       : { logger: LOGGER_OPTIONS },
   );
-  // 就绪闸：listen 先行时，运行状态初始化完成前只放行 /health，其余请求排队。
-  // 未走 listen 先行入口（单测等）时 awaitBoot() 返回 null，本钩子直接放行。
-  // 排队有上限：初始化意外卡住时到期放行（服务降级但不死等），只记一次告警。
-  let gateTimeoutLogged = false;
-  app.addHook("onRequest", async (request) => {
-    if (request.url === "/health" || request.url.startsWith("/health?")) return;
-    const gate = awaitBoot();
-    if (!gate) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = await Promise.race([
-      gate.then(() => false),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(true), READY_GATE_TIMEOUT_MS);
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    if (timedOut && !gateTimeoutLogged) {
-      gateTimeoutLogged = true;
-      app.log.warn(
-        `[boot] 运行状态初始化超过 ${READY_GATE_TIMEOUT_MS / 1000}s 仍未完成，请求放行（可能读到未装载的数据）`,
-      );
-    }
-  });
+  registerReadinessGate(app);
+  const stopRuntimeMetrics = startRuntimeMetrics();
+  app.addHook("onClose", async () => stopRuntimeMetrics());
   await app.register(cors, {
     origin: true,
     credentials: true,
@@ -1288,29 +1284,17 @@ export async function createAppServices(
   }
 
   // 初始化手机桥接协调器（须在智能提醒系统之前，供其调度 phone.ring）
+  let phoneDataServiceRef: PhoneDataService | null = null;
   const phoneBridgeCoordinator = new PhoneBridgeCoordinator({
     onSync: (actorId, payload) => {
       wsConnectionRegistry.trySend(
         actorId,
         JSON.stringify({ type: ServerEventType.PhoneBridgeSync, payload }),
       );
+      if (payload.phoneBridgeOnline) {
+        void phoneDataServiceRef?.syncActor(actorId).catch(() => {});
+      }
     },
-  });
-  // 通话记录入库 feeder 晚绑定：proactivitySensors 在下方 5600+ 行才创建，
-  // 先挂 ref holder，传感层装配后回填（phone.call_log 拉取成功即回灌 call_log 流）。
-  const callLogFeedRef: {
-    current: ((signal: {
-      actorId?: string;
-      at: number;
-      fingerprint: string;
-      salience: "high" | "medium" | "low";
-      delta?: string;
-      payload?: Record<string, unknown>;
-    }) => void) | null;
-  } = { current: null };
-  registerPhoneBridgeTools(toolRegistry, {
-    bridge: phoneBridgeCoordinator,
-    callLogFeed: (signal) => callLogFeedRef.current?.(signal),
   });
   // 站内消息的 sms 平台经手机桥真发（SmsManager + 手机确认窗）
   messagePlatformGateway.setPhoneBridgeSender({
@@ -1957,35 +1941,7 @@ export async function createAppServices(
   // 事实写后副作用（单一出口）：
   //   · 非 user 主体 → 物化 life_entities（零新增调用）；
   //   · 长尾事实 → 认知图节点，让联想扩散的种子/激活目标覆盖到偏好与自称。
-  if (structuredFactStore) {
-    structuredFactStore.setFactObserver((fact, _input, changed) => {
-      if (fact.entity !== "user" && lifeModelStore) {
-        lifeModelStore.upsertEntity({
-          actorId: fact.actorId,
-          kind: "person",
-          canonicalName: fact.entity,
-          seenAt: fact.updatedAt,
-          confidence: 0.6,
-          sourceRef: fact.sourceRef ?? "structured_fact",
-        });
-      }
-      // 只在「新增这一条」时入图；重复确认（touch）不再触发副作用，
-      // 否则同一事实的两条并发回调会各建一个节点。
-      if (changed && isTailCategory(fact.category)) {
-        void humanLikeMemory
-          .linkTailFactNodes(fact.actorId, [
-            {
-              id: fact.id,
-              value: fact.value,
-              field: fact.field,
-              kind: tailKindOf(fact.category),
-              confidence: fact.confidence,
-            },
-          ])
-          .catch((err) => console.warn("[memory-graph] 长尾事实入图失败（忽略）:", err));
-      }
-    });
-  }
+  // Durable fact projections are wired below, after profile dependencies exist.
   // FTS 关键词第三路（混合检索 P0）：与四件套共用同一 SQLite 文件，
   // 作为 bridge 融合召回的 BM25 rank 来源；关闭/初始化失败返回 null（无害降级）。
   const memoryBridge = createMemoryBridgeIfEnabled({
@@ -2030,10 +1986,54 @@ export async function createAppServices(
   // 用户节奏档案晚绑定容器（承诺板下线后的个性化闭环，见 user-rhythm-store）：
   // explicit 自述经统一抽取→事实钩子桥接落档（对话里说"我20分钟就能出门"即生效）。
   const userRhythmRef: { current: UserRhythmStore | null } = { current: null };
+  registerMemoryLifecycleExecutor("forget:profile", async (_action, plan) => {
+    const closure = plan.results?.["resolve:closure"] as { factFields?: string[] } | undefined;
+    const forgotten = (closure?.factFields ?? []).filter((field) => !structuredFactStore?.getFact(plan.actorId, field));
+    await reconcileProfileFactsRuntime(plan.actorId, agentMemorySyncService, forgotten);
+    return { reconciled: true, limitation: "Only authoritative fact fields can be rebuilt; unlinked free-form history requires erasure inventory" };
+  });
+
+  // Every fact writer shares the authority's transactional outbox. Single owner.
+  if (structuredFactStore) {
+    const drainFactProjections = async (): Promise<void> => {
+      await structuredFactStore.projections.drain(async ({ id, payload }) => {
+        const { fact, changed } = payload;
+        if (!structuredFactStore.isProjectionCurrent(fact)) return;
+        if (fact.entity !== "user" && lifeModelStore) {
+          lifeModelStore.upsertEntity({ actorId: fact.actorId, kind: "person", canonicalName: fact.entity,
+            seenAt: fact.updatedAt, confidence: 0.6, sourceRef: fact.sourceRef ?? "structured_fact" });
+        }
+        if (changed && isTailCategory(fact.category)) {
+          const report = await humanLikeMemory.linkTailFactNodes(fact.actorId, [{ id: fact.id, value: fact.value,
+            field: fact.field, kind: tailKindOf(fact.category), confidence: fact.confidence, sourceRef: fact.sourceRef }]);
+          if (report.skipped && fact.value.length >= 6) throw new Error("Tail fact projection incomplete");
+          await humanLikeMemory.flushPersistence();
+        }
+        if (fact.entity === "user" && fact.temporal === "current" && isProfileField(fact.field)) {
+          await reconcileProfileFactsRuntime(fact.actorId, agentMemorySyncService);
+          const lifecycle = getMemoryLifecycleService();
+          await lifecycle.execute(lifecycle.getRequest(`fact-projection:${id}`) ?? { opId: `fact-projection:${id}`,
+            actorId: fact.actorId, intent: "supersede", reason: "profile_fact_changed",
+            target: { kind: "fact_field", field: fact.field, newValue: fact.value,
+              previousValues: structuredFactStore.getAllValuesForField(fact.actorId, fact.field).filter((value) => value !== fact.value) } });
+        }
+      });
+    };
+    structuredFactStore.setFactObserver(() => { void drainFactProjections().catch((err) => console.warn("[memory-outbox] dispatch failed:", err)); });
+    void import("../services/background-scheduler.js").then(({ backgroundScheduler }) => {
+      backgroundScheduler.schedule({ name: "memory-fact-projections", intervalMs: 10_000,
+        firstDelayMs: 5000, skipWhenBusy: false, run: drainFactProjections });
+    });
+  }
 
   // Mem0 落库钩子（方案 B/D 的统一取数口）：账本落 claim → 溯源登记。
   agenticMemoryRuntime?.ingest.addWriteHook((event) => {
     if (!agenticLedger && !provenance && !userUnderstandingStore && !structuredFactStore && !memoryFtsStore) return;
+    const projectionFailures: unknown[] = [];
+    if (!structuredFactStore && ((event.facts?.length ?? 0) + (event.referents?.length ?? 0) > 0)) {
+      throw new Error("Structured memory store unavailable");
+    }
+    if (!userUnderstandingStore && event.understandings?.length) throw new Error("Understanding store unavailable");
     if (event.results.length > 0) {
       // FTS 关键词索引（混合检索 P0）：与账本同源取数，同步 SQLite 写（μs 级），
       // 失败不阻断账本/溯源主链路
@@ -2098,6 +2098,7 @@ export async function createAppServices(
           actorId: event.actorId,
           field: `指代·${referent.role}`,
           value: referent.name,
+          metadata: referent.metadata,
           sourceRef: event.record?.sourceRef ?? event.sourceId,
           confidence: referent.confidence ?? null,
         }, "UnifiedExtractionHook");
@@ -2107,7 +2108,7 @@ export async function createAppServices(
           );
         }
       } catch (err) {
-        console.warn("[structured-facts] 指代映射登记失败（忽略）:", err);
+        projectionFailures.push(err);
       }
     }
     // 用户理解档案：agent 对用户理解的结构化沉淀（topic + 理解句 + 性质标注）。
@@ -2121,6 +2122,7 @@ export async function createAppServices(
           topic: understanding.topic,
           note: understanding.note,
           kind: understanding.kind,
+          metadata: understanding.metadata,
           sourceRef: event.record?.sourceRef ?? event.sourceId,
           confidence: understanding.confidence ?? null,
         });
@@ -2131,7 +2133,7 @@ export async function createAppServices(
           );
         }
       } catch (err) {
-        console.warn("[user-understanding] 理解入档失败（忽略）:", err);
+        projectionFailures.push(err);
       }
     }
     // 结构化事实库：用户档案字段的实时更新通道（确定性高、字段固定，KV 式
@@ -2143,6 +2145,7 @@ export async function createAppServices(
           actorId: event.actorId,
           field: fact.field,
           value: fact.value,
+          metadata: fact.metadata,
           sourceRef: event.record?.sourceRef ?? event.sourceId,
           confidence: fact.confidence ?? null,
           // 时态与事发时间（2026-10-19 时间锚定）：past 只登记历史、不改现状；
@@ -2167,27 +2170,7 @@ export async function createAppServices(
           );
           // 档案字段变更 → 收敛其它存储里的副本（单一权威源）
           if (isProfileField(fact.field)) {
-            scheduleProfileFactReconcile(event.actorId);
-            // 向量层即时退役（2026-10-19 收尾）：结构化事实是字段级 latest-wins，
-            // 但 Mem0 里"住在杭州"那条旧记忆不会自动消失，不处理就有最长约一天
-            // 的新旧并存窗口。按 factFields 标签/短句线索归档同字段旧条目
-            // （archiveIds：可恢复，非物理删除）；失败静默，交回 lifecycle。
-            void getMemoryLifecycleService().execute({
-              actorId: event.actorId,
-              intent: "supersede",
-              target: {
-                kind: "fact_field",
-                field: fact.field,
-                newValue: fact.value,
-                previousValues: result.previous.map((p) => p.value),
-              },
-              reason: "profile_fact_changed",
-            }).catch((err) => {
-              console.warn(
-                "[memory-lifecycle] 事实覆盖操作已落盘，等待重放:",
-                err instanceof Error ? err.message : err,
-              );
-            });
+            // applyFact already committed reconciliation/retirement in its outbox.
           }
         } else if (result?.ignored) {
           // 时间锚定的各个拦截口都留痕：past=用户说的是过去，不改现状；
@@ -2213,19 +2196,21 @@ export async function createAppServices(
           }
         }
       } catch (err) {
-        console.warn("[structured-facts] 事实入档失败（忽略）:", err);
+        projectionFailures.push(err);
       }
     }
     // 字段级遗忘（Mem0 DELETE 语义）：用户明确要求忘掉的字段 supersede 下线，
     // 历史行保留可追溯；档案字段清档后同样收敛其它存储副本
     for (const field of event.forget ?? []) {
       try {
-        void getMemoryLifecycleService().execute({
+        const lifecycle = getMemoryLifecycleService();
+        const accepted = lifecycle.enqueue({
           actorId: event.actorId,
           intent: "forget",
           target: { kind: "field", key: field },
           reason: "unified_extraction_forget",
-        }).then((result) => {
+        });
+        void lifecycle.replay(accepted.opId).then((result) => {
           const cleared = Number((result.actions["forget:facts"] as { facts?: number } | undefined)?.facts ?? 0);
           if (cleared > 0) {
             console.info(
@@ -2239,10 +2224,11 @@ export async function createAppServices(
           console.warn("[structured-facts] 字段遗忘失败（操作已落盘，等待重放）:", err);
         });
       } catch (err) {
-        console.warn("[structured-facts] 字段遗忘失败（忽略）:", err);
+        projectionFailures.push(err);
       }
     }
-  });
+    if (projectionFailures.length) throw new AggregateError(projectionFailures, "Authoritative memory projections failed");
+  }, { critical: true });
 
   // ─── P0-3/P2-15：lifecycle 删除调和 + 存量 linkage 回填 ───
   // lifecycle 绕过 bridge 删 Mem0（TTL/去重）→ 通知 bridge 摘除 linkage + FTS 摘除索引；
@@ -2388,7 +2374,7 @@ export async function createAppServices(
               const sourceRole = typeof opts?.sourceRole === "string" ? opts.sourceRole : undefined;
               const eventTime = typeof opts?.eventTime === "string" ? opts.eventTime : undefined;
               const context = typeof opts?.context === "string" ? opts.context : "main";
-              const record = createMemoryRecord({
+              let record = (opts?.record as import("../agentic-memory/memory-record.js").MemoryRecord | undefined) ?? createMemoryRecord({
                 actorId,
                 sourceRef: !decided || !sourceEventId ? source : `event:${sourceEventId}`,
                 text,
@@ -2411,7 +2397,10 @@ export async function createAppServices(
                 ]))
                 .digest("hex")
                 .slice(0, 24);
-              const result = await getMemoryLifecycleService().execute({
+              const lifecycle = getMemoryLifecycleService();
+              const previous = lifecycle.getRequest(`memory-upsert:${fingerprint}`);
+              if (!opts?.record && previous?.target.kind === "record") record = previous.target.record;
+              const result = await lifecycle.execute({
                 opId: `memory-upsert:${fingerprint}`,
                 actorId,
                 intent: "upsert",
@@ -2457,7 +2446,7 @@ export async function createAppServices(
     });
   }
 
-  void retryPendingMemoryLifecycleOperations()
+  void retryPendingMemoryLifecycleOperations(true)
     .then((retriedLifecycleOps) => {
       if (retriedLifecycleOps > 0) {
         console.info(`[memory-lifecycle] 启动重放完成 ${retriedLifecycleOps} 个未完成操作`);
@@ -2465,7 +2454,8 @@ export async function createAppServices(
     })
     .catch((err) => {
       console.warn("[memory-lifecycle] 启动重放失败（保留操作日志）:", err);
-    });
+    })
+    .finally(() => { startMemoryLifecycleRetryWorker(); });
 
   // ─── 统一记忆写入者（四路合一）：对话衍生的写入候选全部进整合队列，
   // 由单一链路完成 回声过滤 → 裁决 → 低信号摘要 → supersession → 落库。
@@ -2635,6 +2625,32 @@ export async function createAppServices(
   }
   const externalChatHost = new MutableExternalChatProvider(platformChatProvider);
   const externalChat = externalChatHost;
+  // ─── 浏览器子 Agent（2026-12-01 执行与推理解耦）────────────────────────────
+  //
+  // 为什么在这里构造：Worker 需要外部模型 provider（browser_task 的决策脑），而
+  // provider 晚于 capabilityModuleDeps 构造——所以用「先建对象、后赋值」的晚绑定
+  // （capabilityModuleDeps.browserWorker 是一个可在调用时读取的槽位）。
+  //
+  // 通道：AgentBrowserBackend（既有会话池：内置浏览器优先 / 无头兜底）为默认；
+  // SharedBridgeBackend（用户当前页面）按 backend=shared 显式选用。
+  // 闸门：Worker 内所有 click/type 过 services/browser/risk-policy；high 风险必须
+  // 由调用方（browser_task handler 的两阶段确认）给出 approved，否则不执行。
+  if (isBrowserWorkerEnabled()) {
+    const browserWorker = new BrowserWorker({
+      backends: [new SharedBridgeBackend(sharedBrowserCoordinator), new AgentBrowserBackend(agentBrowserService)],
+      brain: createLlmBrowserBrain({ provider: externalChat }),
+      siteMemory: new BrowserSiteMemory(join(getDataDir(), "browser-site-memory.json")),
+      audit: auditService,
+      // 需要用户本人操作时，复用既有 handoff 推卡（当前页截图 + 指引进聊天）。
+      onHandoff: async ({ ctx, sessionId, instruction }) => {
+        const res = await agentBrowserService
+          .handoff(ctx, sessionId, { instruction })
+          .catch(() => ({ ok: false }) as { ok: boolean });
+        return Boolean((res as { cardPushed?: boolean }).cardPushed);
+      },
+    });
+    capabilityModuleDeps.browserWorker = browserWorker;
+  }
   // 提醒结果 → 对话线程记录器接线（晚绑定，见 taskChangeHandler 注册处）：
   // 走 chat thread 的 [后台任务记录] system 通道——给模型看的事实，不是 assistant 气泡。
   recordReminderResultToThread = (sessionId, goal, resultText) => {
@@ -4606,6 +4622,33 @@ export async function createAppServices(
       memoryCortex.registerNarrative(narrativeMemory);
     }
     memoryCortex.registerKvSummary(agentMemorySyncService);
+    // 追加型槽位迁出 KV JSON（2026-12-01）：recall_anchors / memory_strength /
+    // session_epitome 改为 SQLite 单行 upsert，搬完即删旧键，避免每轮重写 700KB
+    // 的 agent-memory-sync.json。失败只降级为旧路径，不影响启动。
+    void (async () => {
+      let store: AppendSlotStore | null = null;
+      try {
+        store = new AppendSlotStore();
+        await migrateAppendSlotsFromKv(
+          agentMemorySyncService as unknown as LegacySlotKv,
+          store,
+        );
+      } catch (err) {
+        console.warn(
+          "[append-slot-kv] 启动迁移失败（继续使用 KV）：",
+          err instanceof Error ? err.message : err,
+        );
+      } finally {
+        store?.close();
+      }
+    })();
+    // 测试数据 TTL 扫描（用户决策 2026-12-02）：测试/评测内容按最后写入时间
+    // 过期即清（默认 30min），每 5 分钟扫一轮；不进夜间批。
+    startEvalActorTtlSweeper({
+      dataDir: getDataDir(),
+      kv: agentMemorySyncService as unknown as LegacySlotKv,
+      openDb: () => openAgenticSqlite(),
+    });
     const memoryManagerService = getMemoryManagerService();
     if (memoryManagerService) {
       memoryCortex.registerMemoryManager(memoryManagerService);
@@ -5161,7 +5204,7 @@ export async function createAppServices(
         // P2-1 记忆目录（元认知）：统计记忆规模/时间分布/主题，供 prompt 注入
         //   "我知道你什么"摘要（brainCenter.getInventorySummary 消费）。
         //   全局单例：prompt-context-builder assembleMemory 同步读缓存注入【记忆目录】。
-        const memoryInventory = new MemoryInventory(agentMemorySyncService);
+        const memoryInventory = new MemoryInventory(null);
         memoryCortex.registerMemoryInventory(memoryInventory);
         setGlobalMemoryInventory(memoryInventory);
         // 对话时间线：记录首次对话时间/累计轮次/最近对话，首次事实落长期记忆图。
@@ -5767,8 +5810,6 @@ export async function createAppServices(
   // 屏幕状态条件化信号源：内核 signals 日志（落盘持久，重启不丢；最近 600 条覆盖数日窗口）
   screenSignalSourceRef = () => sensorKernel.recentLog(600);
   proactivitySensors.start();
-  // 回填通话记录入库 feeder（上方 registerPhoneBridgeTools 处挂的 ref holder）
-  callLogFeedRef.current = proactivitySensors.callLogFeeder;
 
   // 天气一行话缓存（30min 刷新，按 actor 分桶）：规则 tick 按用户读自己的那一行，
   // 多租户下不能共用"最近交互用户"的天气。只刷新 24h 内有交互的用户，避免云端
@@ -6715,6 +6756,9 @@ export async function createAppServices(
   // 单源回退：SENSOR_FABRIC_MAIL=0 / SENSOR_FABRIC_ICS=0 / SENSOR_FABRIC_FINANCE=0；
   // 整库回退：SENSOR_SOURCE_STORE=0。适配器只做形状转换，业务逻辑仍留在原服务。
   const sourceStore = new SourceStore({ dataPath: proactivityFabricPath });
+  const phoneDataService = new PhoneDataService(phoneBridgeCoordinator, sourceStore);
+  phoneDataServiceRef = phoneDataService;
+  registerPhoneBridgeTools(toolRegistry, { bridge: phoneBridgeCoordinator, data: phoneDataService });
 
   // 启动即清除采集库里已落库的验证码历史信号（2026-11-14 用户定稿「全部删除」：
   // 11-13 旧策略降级落库的验证码漏进了动态页 mail 区块）。须在 loadRecent 之前
@@ -6849,43 +6893,25 @@ export async function createAppServices(
   // 负责重启后仍能查历史。必须放在 sourceStore 定义之后。
   registerMailWatchTools(toolRegistry, { mailWatch, sourceStore });
 
-  // 通话记录后台定期同步（2026-11-26）：不等用户问，桥接在线即周期拉取入库。
-  // - 间隔 CALL_LOG_SYNC_INTERVAL_MIN 分钟（默认 30；0=关闭）
-  // - 只对桥接在线的 actor 拉；fingerprint = 号码|方向|时间，内核与 SourceStore
-  //   双层去重，重复拉取不重复入库
-  // - 久远记录由 SourceStore 保留期统一清理（SENSOR_SOURCE_RETENTION_DAYS，
-  //   默认 30 天，写入时惰性 prune）
+  // 授权/上线立即同步；周期同步与 Agent 查询复用同一分页、去重、持久化路径。
+  // 兼容旧 CALL_LOG_SYNC_INTERVAL_MIN；0 只关闭定时任务，不关闭授权后同步。
   {
-    const syncMin = Number(process.env.CALL_LOG_SYNC_INTERVAL_MIN ?? 30);
+    const syncMin = Number(process.env.PHONE_DATA_SYNC_INTERVAL_MIN ?? process.env.CALL_LOG_SYNC_INTERVAL_MIN ?? 30);
     const intervalMs = Number.isFinite(syncMin) && syncMin > 0 ? syncMin * 60_000 : 0;
     if (intervalMs > 0 && sourceStore.enabled()) {
-      const syncCallLogFor = async (actorId: string): Promise<void> => {
-        const feed = callLogFeedRef.current;
-        if (!feed) return;
-        const result = await phoneBridgeCoordinator.invoke(actorId, "call_log", { limit: 50 });
-        if (result.ok !== true) return;
-        try {
-          feedCallLog(feed, actorId, result);
-        } catch (e) {
-          console.warn(`[CallLogSync] 入库失败（忽略）actorId=${actorId}: ${e instanceof Error ? e.message : String(e)}`);
-        }
-      };
       const syncAllOnline = (): void => {
         const online = phoneBridgeCoordinator.onlineActorIds();
         if (online.length === 0) return;
         for (const actorId of online) {
-          void syncCallLogFor(actorId).catch(() => {});
+          void phoneDataService.syncActor(actorId).catch(() => {});
         }
       };
-      // 启动后 90s 先跑一轮（手机大概率已连上），之后按间隔轮询
-      const firstTimer = setTimeout(syncAllOnline, 90_000);
+      const firstTimer = setTimeout(syncAllOnline, 1500);
       const loopTimer = setInterval(syncAllOnline, intervalMs);
       if (typeof firstTimer.unref === "function") firstTimer.unref();
       if (typeof loopTimer.unref === "function") loopTimer.unref();
-      console.log(
-        `[Bootstrap] 通话记录后台同步已装配：间隔 ${Math.round(intervalMs / 60_000)} 分钟，` +
-          `保留 ${sourceStore.retentionDaysFor("call_log")} 天（流级）`,
-      );
+      app.addHook("onClose", async () => { clearTimeout(firstTimer); clearInterval(loopTimer); });
+      console.log(`[Bootstrap] 短信/通话记录后台同步已装配：间隔 ${Math.round(intervalMs / 60_000)} 分钟`);
     }
   }
 
@@ -8158,6 +8184,7 @@ export async function createAppServices(
   });
   alarmClockService.start();
   alarmClockServiceRef = alarmClockService;
+  registerAlarmTools(toolRegistry, alarmClockService, phoneBridgeCoordinator);
   registerAlarmRoutes(app, { alarmClockService });
   app.addHook("onClose", async () => alarmClockService.stop());
 
@@ -8541,41 +8568,32 @@ export async function createAppServices(
     featureCatalog.build();
   });
 
-  app.addHook("onClose", async () => {
-    proactivePipeline.stop();
-    proactivityHub.stop();
-    interestWatcher.stop();
-    shoppingCompareService.stop();
-    consumptionLedgerListener.stop();
-    subscriptionAuditService.stop();
-    billManagementService.stop();
-    eveningDigestScheduler.stop();
-    transferWatchService.stop();
-    // 推送 token 注册表兜底落盘（register/unregister 已写穿，此处防未来新写路径漏刷）
-    proactivePushService.flush();
-    // 任务面台账强制落盘（1s 防抖窗口内的变更不丢）
-    getTaskHub().flushPersistence();
-    // 主动性：规则状态与去重指纹强制落盘（马拉松计时/去重指纹）+ 状态板落盘
-    mappingExecutor.stop();
-    worldBoard.flush();
-    sensorKernel.stop();
-    intelService.stop();
-    contentSourceRegistry.stop();
-    // 新增子系统：习惯闭环 / 到站监控 / 全双工语音
-    habitLoopService.stop();
-    arrivalMonitorService.stop();
-    voiceDuplexService.stopAll();
-    // 位置子系统：停围栏判定 + 关本地 SQLite（WAL 落盘）
-    locationGeofenceService.close();
-    placeSemanticsService.close();
-    locationHistoryService?.close();
-    try {
-      await moodInferenceService.flush();
-      app.log.info("[MoodInference] 持久化已 flush");
-    } catch (e) {
-      app.log.warn(`[MoodInference] shutdown flush failed: ${e}`);
-    }
-  });
+  const shutdownModules = new RuntimeLifecycle();
+  shutdownModules.add({ name: "mood-persistence", stop: async () => { await moodInferenceService.flush(); } });
+  shutdownModules.add({ name: "worker-pool", stop: () => workerPool.terminate() });
+  shutdownModules.add({ name: "locationHistoryService", stop: async () => { await locationHistoryService?.close(); } });
+  shutdownModules.add({ name: "placeSemanticsService", stop: async () => { await placeSemanticsService.close(); } });
+  shutdownModules.add({ name: "locationGeofenceService", stop: async () => { await locationGeofenceService.close(); } });
+  shutdownModules.add({ name: "voiceDuplexService", stop: async () => { await voiceDuplexService.stopAll(); } });
+  shutdownModules.add({ name: "arrivalMonitorService", stop: async () => { await arrivalMonitorService.stop(); } });
+  shutdownModules.add({ name: "habitLoopService", stop: async () => { await habitLoopService.stop(); } });
+  shutdownModules.add({ name: "contentSourceRegistry", stop: async () => { await contentSourceRegistry.stop(); } });
+  shutdownModules.add({ name: "intelService", stop: async () => { await intelService.stop(); } });
+  shutdownModules.add({ name: "sensorKernel", stop: async () => { await sensorKernel.stop(); } });
+  shutdownModules.add({ name: "worldBoard", stop: async () => { await worldBoard.flush(); } });
+  shutdownModules.add({ name: "mappingExecutor", stop: async () => { await mappingExecutor.stop(); } });
+  shutdownModules.add({ name: "getTaskHub", stop: async () => { await getTaskHub().flushPersistence(); } });
+  shutdownModules.add({ name: "proactivePushService", stop: async () => { await proactivePushService.flush(); } });
+  shutdownModules.add({ name: "transferWatchService", stop: async () => { await transferWatchService.stop(); } });
+  shutdownModules.add({ name: "eveningDigestScheduler", stop: async () => { await eveningDigestScheduler.stop(); } });
+  shutdownModules.add({ name: "billManagementService", stop: async () => { await billManagementService.stop(); } });
+  shutdownModules.add({ name: "subscriptionAuditService", stop: async () => { await subscriptionAuditService.stop(); } });
+  shutdownModules.add({ name: "consumptionLedgerListener", stop: async () => { await consumptionLedgerListener.stop(); } });
+  shutdownModules.add({ name: "shoppingCompareService", stop: async () => { await shoppingCompareService.stop(); } });
+  shutdownModules.add({ name: "interestWatcher", stop: async () => { await interestWatcher.stop(); } });
+  shutdownModules.add({ name: "proactivityHub", stop: async () => { await proactivityHub.stop(); } });
+  shutdownModules.add({ name: "proactivePipeline", stop: async () => { await proactivePipeline.stop(); } });
+  app.addHook("onClose", () => shutdownModules.stop());
 
   // 阶段1 守卫：schema ↔ 执行器双向漂移检测（全部注册与注入完成后执行一次）。
   // 「有 schema 无执行器」= 模型调用必报未知工具；「有执行器无 schema」= 工具对

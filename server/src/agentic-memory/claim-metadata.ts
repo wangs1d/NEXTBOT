@@ -1,0 +1,72 @@
+import { createHash } from "node:crypto";
+
+/** Evidence refers to user input, never a generated summary or an index hit. */
+export interface ClaimEvidence {
+  id: string;
+  sourceRef: string;
+  sourceEventId: string;
+  quote: string;
+  start: number;
+  end: number;
+  observedAt?: string;
+}
+
+export interface ClaimMetadata {
+  epistemicStatus: "self_reported" | "inferred" | "unverified";
+  verification: "grounded" | "needs_review";
+  evidence: ClaimEvidence[];
+  scope?: string;
+  usagePolicy?: "background" | "only_when_asked";
+  changeKind?: "update" | "correction";
+}
+
+export interface EvidenceSource {
+  id: string;
+  text: string;
+  sourceRef?: string;
+  observedAt?: string;
+  role?: string;
+}
+
+export const LEGACY_CLAIM_METADATA: ClaimMetadata = {
+  epistemicStatus: "unverified", verification: "needs_review", evidence: [],
+};
+
+export function readClaimMetadata(raw: string | null | undefined): ClaimMetadata {
+  try {
+    const value = JSON.parse(raw ?? "null") as ClaimMetadata | null;
+    if (value && Array.isArray(value.evidence) &&
+        ["self_reported", "inferred", "unverified"].includes(value.epistemicStatus) &&
+        ["grounded", "needs_review"].includes(value.verification)) return value;
+  } catch { /* Legacy rows have no evidence; do not invent it. */ }
+  return { ...LEGACY_CLAIM_METADATA, evidence: [] };
+}
+
+export function makeEvidence(source: EvidenceSource, quote: string): ClaimEvidence | null {
+  if (source.role && source.role !== "user") return null;
+  const start = source.text.indexOf(quote);
+  if (start < 0 || quote.trim().length < 2) return null;
+  return {
+    id: createHash("sha256").update(`${source.id}\0${start}\0${quote}`).digest("hex").slice(0, 24),
+    sourceRef: source.sourceRef ?? source.id,
+    sourceEventId: source.id,
+    quote, start, end: start + quote.length,
+    ...(source.observedAt ? { observedAt: source.observedAt } : {}),
+  };
+}
+
+/** Reprocessing the same message is not independent confirmation. */
+export function mergeClaimMetadata(previous: ClaimMetadata, incoming?: ClaimMetadata): ClaimMetadata {
+  if (!incoming) return previous;
+  const evidence = new Map(previous.evidence.map((e) => [e.id, e]));
+  for (const item of incoming.evidence) evidence.set(item.id, item);
+  return { ...previous, ...incoming, evidence: [...evidence.values()] };
+}
+
+export function independentEvidenceCount(metadata: ClaimMetadata): number {
+  return new Set(metadata.evidence.map((e) => e.sourceEventId)).size;
+}
+
+export function contentRevision(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 20);
+}

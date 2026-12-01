@@ -107,7 +107,20 @@ export class MemoryInventory {
   }
 
   private async readEntries(actorId: string): Promise<Record<string, string>> {
-    if (!this.kv) return {};
+    if (!this.kv) {
+      const { getMemoryComponents } = await import("../agentic-memory/index.js");
+      const { getHumanLikeMemoryService } = await import("../services/human-like-memory-service.js");
+      const components = getMemoryComponents();
+      const facts = components.factStore?.getActiveFacts(actorId) ?? [];
+      const nodes = (getHumanLikeMemoryService()?.getAllNodes(actorId) ?? [])
+        .filter((node) => node.deletionStage !== "soft_deleted");
+      return {
+        structured_facts: facts.map((fact) => `[${fact.updatedAt}] ${fact.field}: ${fact.value}`).join("\n"),
+        narrative_records: nodes.map((node) => `[${node.timestamp}] ${node.summary}`).join("\n"),
+        user_understandings: (components.understandingStore?.getActiveUnderstandings(actorId) ?? [])
+          .map((note) => `${note.topic}: ${note.note}`).join("\n"),
+      };
+    }
     const out: Record<string, string> = {};
     try {
       const snapshot = this.kv.getSnapshot(actorId, INVENTORY_KEYS);
@@ -136,7 +149,7 @@ export class MemoryInventory {
     const topicFreq = new Map<string, number>();
     let totalLines = 0;
 
-    for (const key of INVENTORY_KEYS) {
+    for (const key of Object.keys(entries)) {
       const lines = toLines(entries[key]);
       if (lines.length === 0) continue;
       byKey.push({ key, lines: lines.length });
@@ -177,7 +190,7 @@ export class MemoryInventory {
       gaps.push("偏好");
       gaps.push("基本事实");
     }
-    if (!entries["memory_commitments"] && !entries["memory_open_loops"]) gaps.push("待办与承诺");
+    if (this.kv && !entries["memory_commitments"] && !entries["memory_open_loops"]) gaps.push("待办与承诺");
 
     const stats: MemoryInventoryStats = { totalLines, byKey, timeDistribution, topTopics, gaps };
     const report: MemoryInventoryReport = { stats, summary: buildSummary(stats) };
@@ -218,6 +231,9 @@ function buildSummary(stats: MemoryInventoryStats): string {
   const parts: string[] = [];
   const labelOf = (key: string): string => {
     switch (key) {
+      case "structured_facts": return "结构化事实";
+      case "narrative_records": return "叙事记录";
+      case "user_understandings": return "派生理解";
       case "memory_summary": return "长期记忆";
       case "memory_preferences": return "偏好";
       case "memory_facts": return "基本事实";

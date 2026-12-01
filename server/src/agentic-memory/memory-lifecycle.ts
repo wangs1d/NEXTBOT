@@ -1,4 +1,4 @@
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "./memory-index.js";
 import OpenAI from "openai";
 import Database from "better-sqlite3";
 import { existsSync } from "node:fs";
@@ -296,7 +296,7 @@ export class AgenticMemoryLifecycleService {
     //
     // 任务级隔离（C 方案）：能拿到本地库路径时优先交给 worker 只读扫描（主线程只等
     // IPC，不解析 JSON）；worker 不可用/超时则回退主进程直读。写操作始终留在主进程。
-    const dbPath = resolveAgenticVectorDbPath();
+    const dbPath = this.memory.provider === "sqlite" ? null : resolveAgenticVectorDbPath();
     if (dbPath && isMemoryScanWorkerEnabled()) {
       try {
         const rows = await scanVectorDbInWorker(dbPath, actorCandidates);
@@ -308,7 +308,7 @@ export class AgenticMemoryLifecycleService {
         );
       }
     }
-    const fast = await this.fetchAllViaVectorDb(actorCandidates);
+    const fast = this.memory.provider === "sqlite" ? null : await this.fetchAllViaVectorDb(actorCandidates);
     if (fast) return fast;
 
     try {
@@ -347,6 +347,7 @@ export class AgenticMemoryLifecycleService {
   private async fetchAllViaVectorDb(
     actorVariants: string[],
   ): Promise<Mem0MemoryItem[] | null> {
+    if (this.memory.provider === "sqlite") return null;
     try {
       const cfg = buildAgenticMemoryConfig();
       const vs = cfg?.vectorStore as

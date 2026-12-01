@@ -31,6 +31,9 @@ export type PhoneDeviceInfo = {
   batteryLevel?: number;
   /** 系统通知使用权是否已授予（客户端注册时上报；undefined=旧客户端未上报） */
   notificationListenerEnabled?: boolean;
+  smsReadGranted?: boolean;
+  callLogReadGranted?: boolean;
+  exactAlarmGranted?: boolean;
   [key: string]: unknown;
 };
 
@@ -89,13 +92,15 @@ export class PhoneBridgeCoordinator {
   }
 
   bindExecutor(actorId: string, socket: WsSendLike, deviceInfo?: PhoneDeviceInfo) {
-    const had = this.executors.has(actorId);
+    const previous = this.executors.get(actorId);
+    const changed = previous !== socket || JSON.stringify(this.deviceInfoByActor.get(actorId)) !== JSON.stringify(deviceInfo);
+    if (previous && previous !== socket) this.cancelPendingForSocket(previous);
     this.executors.set(actorId, socket);
     if (deviceInfo) {
       this.deviceInfoByActor.set(actorId, deviceInfo);
     }
     this.lastSyncAt.set(actorId, new Date().toISOString());
-    if (!had) {
+    if (changed) {
       this._emitSync(actorId, true);
     }
   }

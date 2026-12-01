@@ -49,6 +49,33 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
     },
   },
   {
+    exact: "shopping.order.search",
+    metadata: {
+      aliases: ["搜商品", "找商品", "商品搜索", "有没有卖", "搜一下这个", "product search", "search product"],
+      negativeAliases: ["查快递", "物流", "下单", "订单状态"],
+      examples: ["帮我搜一下这个牌子的耳机", "网上有没有卖这个型号"],
+      negativeExamples: ["快递到哪了", "帮我下单"],
+    },
+  },
+  {
+    exact: "shopping.order.place",
+    metadata: {
+      aliases: ["下单", "帮我买", "提交订单", "买这个", "确认下单", "place order", "buy it"],
+      negativeAliases: ["搜商品", "比价", "查快递"],
+      examples: ["就买这个，帮我下单", "确认下单吧"],
+      negativeExamples: ["先帮我搜一下有没有卖", "快递到哪了"],
+    },
+  },
+  {
+    exact: "finance",
+    metadata: {
+      aliases: ["记账", "账单", "消费分析", "理财", "花钱分析", "月度账单", "import bill"],
+      negativeAliases: ["查快递", "搜商品"],
+      examples: ["帮我看看这个月花了多少钱", "把这张账单导入分析一下"],
+      negativeExamples: ["快递到哪了"],
+    },
+  },
+  {
     prefix: "budget.",
     metadata: {
       aliases: ["budget", "cost estimate", "expense planning", "预算", "花费"],
@@ -643,7 +670,10 @@ export function getToolIntentMetadata(toolName: string): ToolIntentMetadata {
   const prefixMatches = rules
     .filter((rule) => rule.prefix && toolName.startsWith(rule.prefix))
     .map((rule) => rule.metadata);
-  const matches = [...prefixMatches, ...exactMatches];
+  // exact 规则在前：越具体的证据越该被优先消费（检索先验按顺序取样、
+  // 运营排查也先看具体别名）。2026-12-01 之前是 prefix 在前，导致
+  // shopping.order.* 这类兄弟工具全都先吃到家族级泛别名，无法区分。
+  const matches = [...exactMatches, ...prefixMatches];
   return {
     aliases: mergeUnique(matches.map((m) => m.aliases)),
     negativeAliases: mergeUnique(matches.map((m) => m.negativeAliases)),

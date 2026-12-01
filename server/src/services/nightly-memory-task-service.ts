@@ -33,8 +33,14 @@ import { maybeRunSoulReflection } from "../agent/soul-store.js";
 import { auditChatCompletion } from "./llm-token-audit.js";
 import {
   getDefaultProfileConsolidator,
+  listWalActorIdsSync,
+  MAX_SCAN_DAYS,
   type ProfileConsolidationStats,
 } from "./profile-write-scheduler.js";
+import {
+  recordProfileConsolidationRuns,
+  type ProfileConsolidationRun,
+} from "./profile-consolidation-metrics.js";
 
 export type NightlySleepAgentReport = {
   runAt: string;
@@ -495,6 +501,8 @@ function loadNightConfig(): NightModeConfig {
 export class NightlyMemoryTaskService {
   private readonly config: NightModeConfig;
   private schedulerTimer: NodeJS.Timeout | null = null;
+  /** 启动补跑定时器（见 scheduleBootCatchUp） */
+  private catchUpTimer: NodeJS.Timeout | null = null;
   private isNightMode = false;
   /**
    * per-actor 夜间处理水位线（actorId → 已处理日 key）。
@@ -614,12 +622,50 @@ export class NightlyMemoryTaskService {
     console.log(
       `[NightlyMemory] Scheduler started. Night mode: ${this.config.nightStartHour}:00-${this.config.nightEndHour}:00 (${this.config.timezone})`,
     );
+    // 启动补跑：桌面端用户常在夜间窗口外启动（晚上关机、早上开机），原实现只认
+    // 入夜/睡眠/昼夜切换三种触发，错过一次就整天不固化。这里在进程启动时检查
+    // 当日未处理的 actor，延迟到启动噪音结束后补一次。
+    this.scheduleBootCatchUp();
+  }
+
+  /**
+   * 启动补跑调度（P0，2026-12-01）。
+   *
+   * 判定：非夜间模式 + 存在当日未处理 actor。夜间模式不重复调度——tick() 的
+   * 入夜分支和 sleeping 检测会接管。补跑同样走 per-actor 水位线，重复启动
+   * 不会重复处理；失败不推进水位，下一次启动仍会重试。
+   *
+   * @returns 是否已安排补跑（便于测试/诊断）
+   */
+  scheduleBootCatchUp(reason = "boot"): boolean {
+    if (!this.config.enabled) return false;
+    this.updateNightMode();
+    if (this.isNightMode) return false;
+    if (!this.hasDueActors()) return false;
+    const rawDelay = Number.parseInt(process.env.NIGHT_MEMORY_BOOT_CATCHUP_DELAY_MS ?? "", 10);
+    const delayMs = Number.isFinite(rawDelay) && rawDelay >= 0 ? rawDelay : 120_000;
+    if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = setTimeout(() => {
+      this.catchUpTimer = null;
+      console.log(`[NightlyMemory] 启动补跑（${reason}）：存在当日未处理 actor，开始执行`);
+      this.runNightTasks().catch((err) => {
+        console.error("[NightlyMemory] Boot catch-up failed:", err);
+      });
+    }, delayMs);
+    // 补跑定时器不阻止进程退出（桌面端关窗即可退出）。
+    this.catchUpTimer.unref?.();
+    console.log(`[NightlyMemory] 已安排启动补跑（${delayMs}ms 后）`);
+    return true;
   }
 
   stopScheduler(): void {
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
+    }
+    if (this.catchUpTimer) {
+      clearTimeout(this.catchUpTimer);
+      this.catchUpTimer = null;
     }
   }
 
@@ -1518,21 +1564,47 @@ export class NightlyMemoryTaskService {
    */
   private async consolidateUserProfiles(actorIds?: string[]): Promise<void> {
     const consolidate = this.profileConsolidator ?? getDefaultProfileConsolidator();
+    const batchAt = new Date().toISOString();
+    const runs: ProfileConsolidationRun[] = [];
     for (const actorId of actorIds ?? this.getAllActorIds()) {
       try {
         const s = await consolidate(actorId);
+        // 每批都记一条（含零处理），否则「连续几晚没跑」和「跑了但没积压」
+        // 在趋势里长得一样——前者根本不会有记录。
+        runs.push({
+          batchAt,
+          actorId,
+          processed: s.processed + s.topUpProcessed,
+          segments: s.segments,
+          backlogTurns: s.backlogTurns,
+          backlogChars: s.backlogChars,
+          backlogDays: s.backlogDays,
+          extractionFailed: s.extractionFailed === true,
+        });
         if (s.processed > 0 || s.topUpProcessed > 0) {
           console.log(
             `[NightlyMemory] 画像批抽取: actor=${actorId} 候选=${s.candidates} 处理=${s.processed} ` +
-              `补位=${s.topUpProcessed} ops=${s.opsCount} 旁路产物=${s.sideChannels} ` +
+              `补位=${s.topUpProcessed} 段数=${s.segments} ops=${s.opsCount} 旁路产物=${s.sideChannels} ` +
               `applied=${s.applied} checkpoint=${s.checkpointAdvanced ? "已推进" : "未推进"}` +
               (s.extractionFailed ? "（抽取失败，下晚重试）" : ""),
+          );
+        }
+        // 积压单独告警：处理量为 0 但仍有积压，说明卡在段数上限或反复失败，
+        // 这类「看起来没活干、其实欠着账」的状态必须能被看见。
+        if (s.backlogTurns > 0) {
+          console.warn(
+            `[NightlyMemory] 画像积压: actor=${actorId} 未处理=${s.backlogTurns} 轮` +
+              `/${s.backlogChars} 字符，最早 ${s.backlogDays} 天前` +
+              `（段数上限 ${process.env.PROFILE_CONSOLIDATE_MAX_SEGMENTS?.trim() || "5"}，` +
+              `超过 ${MAX_SCAN_DAYS} 天的轮次会被 WAL 扫描窗口丢弃）`,
           );
         }
       } catch (err) {
         console.error(`[NightlyMemory] 画像批抽取失败（跳过该 actor） ${actorId}:`, err);
       }
     }
+    // 一次落盘，供 /system/memory-backlog 看跨天趋势（best-effort，失败不影响本次任务）
+    await recordProfileConsolidationRuns(runs);
   }
 
   /**
@@ -2048,6 +2120,8 @@ export class NightlyMemoryTaskService {
    * 这里只负责把升级前遗留的旧文件按 30 天 TTL 清掉，之后该目录不再产生新文件。
    */
   private async cleanupOldStorage(): Promise<void> {
+    // 评测残留清除已改为 TTL 常驻扫描（startEvalActorTtlSweeper，默认 5min 一轮，
+    // 测试数据最后写入 30min 后即清）——不再挂夜间批，见 eval-actor-purge.ts。
     try {
       const prunedOps = this.compileLedger().prune();
       if (prunedOps > 0) {
@@ -2106,6 +2180,15 @@ export class NightlyMemoryTaskService {
     // journal 目录兜底：digest 依赖移除后，用当日/历史 journal 目录补充 actor 列表
     for (const actorId of getDailyJournalService()?.listActorIds?.() ?? []) {
       if (actorId) actorIds.add(actorId);
+    }
+    // turn-wal 兜底（2026-12-01）：画像抽取的唯一输入源就是 turn-wal，而上面两个
+    // 枚举源都可能漏掉「只在对话里出现、没有 journal/session 索引」的 actor
+    // （实测 local_user 即此类）。只取近期有画像候选标记的 actor，避免把纯测试流
+    // 拉进夜间 LLM。
+    try {
+      for (const actorId of listWalActorIdsSync()) actorIds.add(actorId);
+    } catch {
+      /* WAL 不可读不阻塞其它枚举源 */
     }
     return [...actorIds];
   }

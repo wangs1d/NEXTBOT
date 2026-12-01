@@ -9,6 +9,7 @@
 // 只能靠这里收数。channel 字段记录客户端最后一次读到的运行通道（byok=本机 runtime，
 // platform=统一 API 服务），是把 runtime 收回云端前唯一的判断依据。
 import { getDataDir } from "../../config/data-dir.js";
+import { recordTiming } from "../../runtime/performance-metrics.js";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -73,6 +74,7 @@ const listQuerySchema = z.object({
  * reach-decision-log / silence-log / outcome-store 里，重复打点只会让两份口径打架。
  */
 const CLIENT_EVENT_NAMES: ReadonlySet<string> = new Set([
+  "chat_turn_timing",
   "proactive_displayed",
   "proactive_opened",
   "proactive_action",
@@ -154,6 +156,8 @@ class ClientTelemetryStore {
         );
         CREATE INDEX IF NOT EXISTS idx_client_events_name_at ON client_events(name, at);
         CREATE INDEX IF NOT EXISTS idx_client_events_delivery ON client_events(delivery_id);
+        CREATE INDEX IF NOT EXISTS idx_chat_timing_id ON client_events(id) WHERE name = 'chat_turn_timing';
+        CREATE INDEX IF NOT EXISTS idx_chat_timing_received ON client_events(received_at) WHERE name = 'chat_turn_timing';
       `);
       this.db = db;
       return db;
@@ -227,6 +231,15 @@ class ClientTelemetryStore {
           receivedAt,
         });
         written += 1;
+      }
+      if (input.events.some(event => event.name === "chat_turn_timing")) {
+        // Only the newly introduced timing records: retain at most 50k, prune
+        // expired rows in bounded batches. Other product event policies are unchanged.
+        db.prepare(`DELETE FROM client_events WHERE name = 'chat_turn_timing' AND id <
+          (SELECT id FROM client_events WHERE name = 'chat_turn_timing' ORDER BY id DESC LIMIT 1 OFFSET 49999)`).run();
+        db.prepare(`DELETE FROM client_events WHERE id IN
+          (SELECT id FROM client_events WHERE name = 'chat_turn_timing' AND received_at < ? LIMIT 1000)`)
+          .run(receivedAt - 14 * 24 * 3600 * 1000);
       }
     })();
     return written;
@@ -395,6 +408,14 @@ export function registerClientTelemetryRoutes(app: FastifyInstance): void {
       platform: body.platform || null,
       events: body.events,
     });
+    for (const event of body.events) {
+      if (event.name !== "chat_turn_timing") continue;
+      const stage = event.props?.stage;
+      const ms = event.props?.ms;
+      if ((stage === "received" || stage === "visible" || stage === "done") && typeof ms === "number" && ms >= 0 && ms <= 1_800_000) {
+        recordTiming(`client.${stage}`, ms);
+      }
+    }
     return { ok: true, written };
   });
 

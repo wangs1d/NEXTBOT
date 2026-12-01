@@ -85,7 +85,7 @@ test("域卡（紧凑定稿）：覆盖全部非 misc 域、含发现指引、�
   const cards = buildDomainCards(corpus);
   assert.ok(cards.includes("【能力域目录】"));
   // 紧凑契约（2026-10-22）：不再列工具名，改为域名+一句话，发现靠 tool_discover({domain})。
-  assert.ok(cards.includes('tool_discover({domain:"域名"})'), "紧凑卡应带按域拉取指引");
+  assert.ok(cards.includes('tool_discover({domain:"域名或能力包名"})'), "紧凑卡应带按域拉取指引");
   for (const tool of corpus) {
     const name = tool.type === "function" ? tool.function?.name ?? "" : "";
     if (!name || name.startsWith("tool_")) continue;

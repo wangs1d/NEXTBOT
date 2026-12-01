@@ -147,7 +147,7 @@ test("clearFact: 字段级遗忘（用户明确要求忘掉）supersede 下线�
     store.applyFact({ actorId: "user-1", field: "职业", value: "全栈开发" });
 
     const cleared = store.clearFact("user-1", "住址"); // 别名归一 → 居住地
-    assert.equal(cleared, 1);
+    assert.equal(cleared, 2, "遗忘必须同时下线现状与历史，不能被历史召回复活");
     assert.equal(store.getFact("user-1", "居住地"), null);
     // 其它字段不受牵连
     assert.equal(store.getFact("user-1", "职业")?.value, "全栈开发");
@@ -258,7 +258,7 @@ test("renderForPrompt: 渲染事实块，命中字段带寻址标记，换值附
     const block = store.renderForPrompt("user-1", new Set(["职业"]));
     assert.ok(block);
     assert.ok(block!.includes("【用户档案·结构化事实】"));
-    assert.ok(block!.includes("确定性高于其他记忆来源"));
+    assert.ok(!block!.includes("确定性高于其他记忆来源"), "无证据旧记录不能宣称绝对权威");
     assert.ok(block!.includes("- 职业：全栈开发"));
     assert.ok(block!.includes("- 居住地：上海"));
     assert.ok(block!.includes("（此前：杭州"));
@@ -448,7 +448,7 @@ test("persistUnifiedExtraction: forget 字段遗忘经钩子携带（钩子走�
 
 test("端到端：'我叫张三'→'我叫李四' 实时更新姓名字段并保留历史", { timeout: 30_000 }, async () => {
   await withStore(async (store) => {
-    const fakeMemory = { async add() { return { results: [] }; } } as unknown as Memory;
+    const fakeMemory = { async add() { return { results: [{ id: "test-write-receipt" }] }; } } as unknown as Memory;
     const ingest = new AgenticMemoryIngestService(fakeMemory);
     ingest.addWriteHook((event) => {
       for (const fact of event.facts ?? []) {

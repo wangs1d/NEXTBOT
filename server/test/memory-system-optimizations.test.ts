@@ -377,18 +377,35 @@ test("bridge：writeUnified 的 ingest fake 产出两条 mem0（配合调和用�
   );
 });
 
-test("bridge：syncForgetting 删除连续失败 3 轮后 tombstone（delete_failed）", async () => {
+test("bridge：删除连续失败保留 linkage 不伪造 tombstone，恢复后补删", async () => {
+  // 契约（docs/memory-architecture-reliability.md）：删除失败保留 linkage，不在
+  // 三次失败后假装完成。旧实现第 3 轮把 lastStage 写成 delete_failed 并落
+  // forgotten_at，等于把「没删掉」报告成「已遗忘」——索引里仍能被召回。
+  let down = true;
   await withOptBridge(
     async ({ bridge, graph }) => {
       await bridge.writeUnified("u1", "chat:1", "内容文本内容", { context: "main", highSignal: true });
       const node = graph.getAllNodes("u1")[0]!;
       node.deletionStage = "soft_deleted";
 
-      await bridge.syncForgetting("u1");
-      await bridge.syncForgetting("u1");
-      const report = await bridge.syncForgetting("u1");
-      assert.equal(report.forgottenLinks, 1, "第 3 轮失败后 tombstone");
-      assert.equal(bridge.listLinks()[0]!.lastStage, "delete_failed");
+      for (let round = 1; round <= 3; round += 1) {
+        const report = await bridge.syncForgetting("u1");
+        assert.equal(report.forgottenLinks, 0, `第 ${round} 轮失败不得 tombstone`);
+        assert.equal(report.failedDeletes, 1, "失败计入 failedDeletes");
+        assert.equal(report.deletedMem0, 0);
+        assert.equal(bridge.listLinks({ activeOnly: true }).length, 1, "失败后仍可被重扫");
+      }
+      const pending = bridge.listLinks()[0]!;
+      assert.equal(pending.forgottenAt, null, "失败不落 forgotten_at");
+      assert.notEqual(pending.lastStage, "delete_failed", "不再写伪完成态 delete_failed");
+
+      down = false;
+      const recovered = await bridge.syncForgetting("u1");
+      assert.equal(recovered.deletedMem0, 1, "依赖恢复后补删");
+      assert.equal(recovered.forgottenLinks, 1);
+      const done = bridge.listLinks()[0]!;
+      assert.ok(done.forgottenAt);
+      assert.equal(done.lastStage, "soft_deleted");
 
       const after = await bridge.syncForgetting("u1");
       assert.equal(after.scannedLinks, 0, "tombstone 后不再重扫");
@@ -396,12 +413,45 @@ test("bridge：syncForgetting 删除连续失败 3 轮后 tombstone（delete_fai
     {
       memory: {
         async delete() {
-          throw new Error("qdrant down");
+          if (down) throw new Error("qdrant down");
         },
       },
       extracted: [{ id: "m0-stuck", memory: "删不掉的记忆" }],
     },
   );
+});
+
+test("bridge：连续删除失败达阈值进入死信（可观测、仍重试、不算遗忘）", async () => {
+  process.env.AGENT_MEMORY_FORGET_DEAD_LETTER_AFTER = "4";
+  let down = true;
+  await withOptBridge(
+    async ({ bridge, graph }) => {
+      await bridge.writeUnified("u1", "chat:1", "内容文本内容", { context: "main", highSignal: true });
+      graph.getAllNodes("u1")[0]!.deletionStage = "soft_deleted";
+
+      const reports = [];
+      for (let i = 0; i < 4; i += 1) reports.push(await bridge.syncForgetting("u1"));
+      assert.equal(reports[3]!.deadLettered, 1, "达到阈值应计入死信");
+      assert.equal(reports[3]!.forgottenLinks, 0, "死信不等于已遗忘");
+      const link = bridge.listLinks()[0]!;
+      assert.equal(link.lastStage, "delete_dead_letter");
+      assert.equal(link.forgottenAt, null);
+
+      down = false;
+      const recovered = await bridge.syncForgetting("u1");
+      assert.equal(recovered.forgottenLinks, 1, "死信仍会重试并在恢复后完成");
+      assert.equal(bridge.listLinks()[0]!.lastStage, "soft_deleted");
+    },
+    {
+      memory: {
+        async delete() {
+          if (down) throw new Error("qdrant down");
+        },
+      },
+      extracted: [{ id: "m0-dead", memory: "永远删不掉的记忆" }],
+    },
+  );
+  delete process.env.AGENT_MEMORY_FORGET_DEAD_LETTER_AFTER;
 });
 
 test("bridge：backfillLinks 用文本相似度回填存量 linkage（零 LLM）", async () => {

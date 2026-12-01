@@ -60,6 +60,8 @@ data/
 
 # Uploaded downloads
 **/downloads/
+!client/web/static/downloads/
+!client/web/static/downloads/index.html
 
 # Editor directories and files
 .vscode/*

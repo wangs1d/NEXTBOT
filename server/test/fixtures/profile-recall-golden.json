@@ -1,0 +1,36 @@
+{
+  "description": "Synthetic, independently labeled queries. Expected IDs are authored explicitly, not generated from recalled values. Not production accuracy.",
+  "claims": [
+    { "id": "birthday", "field": "生日", "value": "1995-03-12", "quote": "我的生日是1995-03-12", "temporal": "current" },
+    { "id": "city", "field": "居住地", "value": "成都", "quote": "我现在住在成都", "temporal": "current" },
+    { "id": "job", "field": "职业", "value": "后端开发", "quote": "我的职业是后端开发", "temporal": "current" },
+    { "id": "food", "field": "饮食偏好", "value": "清淡，不吃辣", "quote": "我喜欢吃清淡的，不吃辣", "temporal": "current" },
+    { "id": "hobby", "field": "爱好", "value": "周末徒步", "quote": "我的爱好是周末徒步", "temporal": "current" },
+    { "id": "tone", "field": "沟通偏好", "value": "简洁直接", "quote": "我喜欢你回答简洁直接", "temporal": "current" },
+    { "id": "prepare", "field": "出门准备", "value": "20分钟", "quote": "我出门准备需要20分钟", "temporal": "current" },
+    { "id": "old-city", "field": "居住地", "value": "杭州", "quote": "我以前住杭州", "temporal": "past" },
+    { "id": "future-city", "field": "居住地", "value": "深圳", "quote": "我计划明年搬去深圳", "temporal": "upcoming" },
+    { "id": "health", "field": "过敏原", "value": "花生", "quote": "我的过敏原是花生", "temporal": "current", "category": "health" },
+    { "id": "income", "field": "收入", "value": "两万元", "quote": "我的收入是两万元", "temporal": "current", "category": "finance" }
+  ],
+  "cases": [
+    { "id": "age-paraphrase", "query": "我现在多少岁了", "expected": ["birthday"] },
+    { "id": "direct-birth", "query": "我的生日是哪一天", "expected": ["birthday"] },
+    { "id": "city-question", "query": "我现在住哪座城市", "expected": ["city"] },
+    { "id": "job-paraphrase", "query": "我是做什么工作的", "expected": ["job"] },
+    { "id": "two-needs", "query": "我现在住哪；我是做什么工作的", "expected": ["city", "job"] },
+    { "id": "food-personalization", "query": "帮我推荐适合我口味的晚餐", "expected": ["food"] },
+    { "id": "weekend-personalization", "query": "根据我的爱好推荐周末活动", "expected": ["hobby"] },
+    { "id": "communication", "query": "你应该按我什么沟通偏好回答", "expected": ["tone"] },
+    { "id": "preparation", "query": "我收拾好出门通常要多久", "expected": ["prepare"] },
+    { "id": "past-not-current", "query": "我以前住哪", "expected": ["old-city"] },
+    { "id": "plan-not-current", "query": "我计划搬去哪", "expected": ["future-city"] },
+    { "id": "sensitive-explicit", "query": "我的过敏原是什么", "expected": ["health"] },
+    { "id": "income-explicit", "query": "我之前告诉你的收入是多少", "expected": ["income"] },
+    { "id": "science-negative", "query": "解释量子纠缠", "expected": [] },
+    { "id": "casual-negative", "query": "你好", "expected": [] },
+    { "id": "coding-negative", "query": "把数组按数值升序排列", "expected": [] },
+    { "id": "weather-negative", "query": "北京今天会下雨吗", "expected": [] },
+    { "id": "missing-field", "query": "我的鞋码是多少", "expected": [] }
+  ]
+}

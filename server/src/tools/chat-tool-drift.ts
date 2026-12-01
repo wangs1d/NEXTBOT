@@ -12,13 +12,15 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { resolveRegistryToolName } from "./tool-registry.js";
-import { COMPOSITE_ABSORBED_TOOL_NAMES } from "../external-model/composite-chat-tools.js";
+import { COMPOSITE_ABSORBED_TOOL_NAMES, COMPOSITE_CAPABILITIES, COMPOSITE_SPECS } from "../external-model/composite-chat-tools.js";
 
 export interface ChatToolDriftReport {
   /** 有 LLM schema 但注册表无执行器（模型一调用就报未知工具的故障类） */
   schemaOnly: string[];
   /** 有执行器但无任何 LLM schema（对 LLM 永久不可见） */
   executorOnly: string[];
+  /** Exposed action routes with missing executors or invalid policy/schema contracts. */
+  actionDrift: string[];
 }
 
 /**
@@ -77,7 +79,21 @@ export function reportChatToolDrift(opts: {
     executorOnly.push(name);
   }
 
-  return { schemaOnly: schemaOnly.sort(), executorOnly: executorOnly.sort() };
+  const actionDrift: string[] = [];
+  for (const capability of COMPOSITE_CAPABILITIES) {
+    if (!schemaNames.has(capability.exposedTool)) continue;
+    const key = `${capability.exposedTool}.${capability.action}`;
+    if (!registryNames.has(capability.effectiveTool)) actionDrift.push(`${key}: missing executor ${capability.effectiveTool}`);
+    if (!capability.risk) actionDrift.push(`${key}: missing risk`);
+    if ((capability.risk === "money" || capability.risk === "irreversible") && capability.idempotency !== "required") actionDrift.push(`${key}: missing idempotency`);
+    const properties = capability.inputSchema.properties as Record<string, unknown>;
+    for (const required of capability.inputSchema.required as string[]) {
+      if (!(required in properties)) actionDrift.push(`${key}: required field not in schema: ${required}`);
+    }
+    const spec = COMPOSITE_SPECS.find((item) => item.name === capability.exposedTool)!;
+    if (!spec.actions[spec.defaultAction]) actionDrift.push(`${key}: invalid default action`);
+  }
+  return { schemaOnly: schemaOnly.sort(), executorOnly: executorOnly.sort(), actionDrift: actionDrift.sort() };
 }
 
 /** bootstrap 调用：执行 diff 并输出告警日志。 */
@@ -86,6 +102,10 @@ export function warnOnChatToolDrift(opts: {
   registeredToolNames: string[];
 }): ChatToolDriftReport {
   const report = reportChatToolDrift(opts);
+  if (report.actionDrift.length) console.error(`[chat-tool-drift] action contract drift:\n${report.actionDrift.join("\n")}`);
+  if (process.env.TOOL_CONTRACT_STRICT === "1" && (report.schemaOnly.length || report.actionDrift.length)) {
+    throw new Error("Critical tool capability contract drift; refusing startup (TOOL_CONTRACT_STRICT=1)");
+  }
   if (report.schemaOnly.length > 0) {
     console.warn(
       `[chat-tool-drift] ${report.schemaOnly.length} 个 schema 无对应执行器（模型调用将报"未知工具"，请补注册或删除 schema）:\n  ` +

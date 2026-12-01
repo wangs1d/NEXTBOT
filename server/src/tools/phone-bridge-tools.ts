@@ -1,9 +1,11 @@
 import type { PhoneBridgeCoordinator } from "../services/phone-bridge-coordinator.js";
-import { resolveActorId } from "../agent/actor-id.js";
+import type { PhoneDataService } from "../services/phone-data-service.js";
+import { resolveActorId as resolveLegacyActorId, isEphemeralActorId } from "../agent/actor-id.js";
 import type { ToolContext, ToolRegistry } from "./tool-registry.js";
 
 export type PhoneBridgeToolsDeps = {
   bridge: PhoneBridgeCoordinator;
+  data?: PhoneDataService;
   /**
    * 通话记录入库 feeder（可选，晚绑定）：phone.call_log 拉取成功后回灌
    * call_log 流 → SourceStore 落盘，重启后历史通话仍可跨源检索。
@@ -18,6 +20,12 @@ export type PhoneBridgeToolsDeps = {
     payload?: Record<string, unknown>;
   }) => void;
 };
+
+/** Match the WS bridge key, even when the chat session/user aliases differ. */
+function resolveActorId(ctx: ToolContext): string {
+  const actorId = ctx.actorId?.trim() || resolveLegacyActorId(ctx);
+  return isEphemeralActorId(actorId) ? "" : actorId;
+}
 
 function mustBeOnline(ctx: ToolContext): string {
   if (!ctx.phoneBridgeOnline) {
@@ -121,6 +129,7 @@ export function registerPhoneBridgeTools(registry: ToolRegistry, deps: PhoneBrid
 
   registry.register("phone.sms_list", async (params, ctx: ToolContext) => {
     const actorId = resolveActorId(ctx);
+    if (deps.data) return deps.data.query(actorId, "sms", params);
     const err = mustBeOnline(ctx);
     if (err) return { ok: false, error: err };
     return deps.bridge.invoke(actorId, "sms_list", { limit: params.limit ?? 20 });
@@ -128,6 +137,7 @@ export function registerPhoneBridgeTools(registry: ToolRegistry, deps: PhoneBrid
 
   registry.register("phone.call_log", async (params, ctx: ToolContext) => {
     const actorId = resolveActorId(ctx);
+    if (deps.data) return deps.data.query(actorId, "call_log", params);
     const err = mustBeOnline(ctx);
     if (err) return { ok: false, error: err };
     const result = await deps.bridge.invoke(actorId, "call_log", { limit: params.limit ?? 20 });
@@ -212,9 +222,9 @@ export function feedCallLog(
     if (!number) continue;
     const name = String(entry.name ?? "").trim();
     const type = String(entry.type ?? entry.callType ?? "").trim();
-    const atMs = Number(entry.date ?? entry.ts ?? entry.timestamp ?? 0);
+    const atMs = Number(entry.dateMs ?? entry.date ?? entry.ts ?? entry.timestamp ?? 0);
     const at = Number.isFinite(atMs) && atMs > 0 ? atMs : now;
-    const durationSec = Number(entry.duration ?? 0) || 0;
+    const durationSec = Number(entry.durationSec ?? entry.duration ?? 0) || 0;
     const typeLabel =
       /missed|未接/i.test(type) ? "未接"
       : /outgoing|out|去电|拨/i.test(type) ? "去电"

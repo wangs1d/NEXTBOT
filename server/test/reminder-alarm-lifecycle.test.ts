@@ -112,6 +112,104 @@ test("创建带闹钟的提醒：双写并把闹钟 id 回填到任务", async (
   });
 });
 
+test("漏传 alarmIntent 的自纠兜底（模糊提及）：回执信号 → 补一次 create → 本地闹钟挂到同一条日程", async () => {
+  await withHarness(async (h) => {
+    const runAt = "2099-12-01T02:30:00Z";
+    const args = (alarmIntent?: boolean) => ({
+      action: "create",
+      description: "该闹钟喊我啦",
+      runAt,
+      timezone: "Asia/Shanghai",
+      ...(alarmIntent === undefined ? {} : { alarmIntent }),
+    });
+    // 模糊提及（「我想要个闹钟」非明确祈使）→ 服务端不直建，交模型 + 自纠兜底
+    const ctxWithText: ToolContext = { ...ctx, userText: "我想要个闹钟" };
+
+    // 第一次：漏传 alarmIntent → 只建日程（弹窗），回执必须透出交付信号
+    const first = (
+      await h.registry.execute("calendar", args(), ctxWithText)
+    ).result as Record<string, unknown>;
+    assert.equal(first.ok, true);
+    assert.equal(first.alarmId, undefined, "模糊提及不直建（判定权仍在模型）");
+    const signal = first.deliverySignal as
+      | { alarmWordsFound: string[]; realAlarmCreated: boolean; timeNotInUserText?: boolean }
+      | undefined;
+    assert.ok(signal, "漏传场景必须带 deliverySignal（模型自纠的事实来源）");
+    assert.ok(signal.alarmWordsFound.includes("闹钟"));
+    assert.equal(signal.realAlarmCreated, false);
+
+    // 模型当轮自纠：同参数补一次 create(alarmIntent=true)
+    const second = (
+      await h.registry.execute("calendar", args(true), ctxWithText)
+    ).result as Record<string, unknown>;
+    assert.equal(second.taskId, first.taskId, "幂等：同事项同时刻不重复建日程");
+    assert.ok(second.alarmId, "补建后本地闹钟出现");
+    assert.equal(
+      second.summary,
+      "闹钟已设置（手机端到点响铃）",
+      "补建后的回执口径要切换成响铃",
+    );
+
+    // 双写一致性：闹钟 id 落回同一条任务 + alarm.sync 下发
+    const task = h.tasks.getTask(String(second.taskId));
+    assert.equal(task?.linkedAlarmId, second.alarmId);
+    assert.equal(h.alarms.listAlarms(ACTOR, "active").length, 1, "只补建一个，不炸双响");
+    assert.ok(h.ws.alarmFrames().some((f) => f.payload?.op === "upsert"));
+
+    // 重复自纠（模型又补了一次）→ findDuplicate ±60s 幂等，不双响
+    const third = (
+      await h.registry.execute("calendar", args(true), ctxWithText)
+    ).result as Record<string, unknown>;
+    assert.equal(third.alarmId, second.alarmId, "±60s 去重：同一闹钟不重复建");
+    assert.equal(h.alarms.listAlarms(ACTOR, "active").length, 1);
+  });
+});
+
+test("明确祈使响铃句：服务端直建本地闹钟，一轮到位（消除自纠回程）", async () => {
+  await withHarness(async (h) => {
+    const cases: Array<{ userText: string }> = [
+      { userText: "帮我定个8点的闹钟" },
+      { userText: "明早六点半叫醒我" },
+      { userText: "用闹钟提醒我明天开会" },
+    ];
+    for (const [index, { userText }] of cases.entries()) {
+      const ctxWithText: ToolContext = { ...ctx, userText, sessionId: `${ctx.sessionId}-${index}` };
+      const receipt = (
+        await h.registry.execute(
+          "calendar",
+          { action: "create", description: "到点喊你", runAt: `2099-12-0${index + 1}T02:30:00Z`, timezone: "Asia/Shanghai" },
+          ctxWithText,
+        )
+      ).result as Record<string, unknown>;
+      assert.equal(receipt.ok, true);
+      assert.ok(receipt.alarmId, `祈使句「${userText}」应一轮直建本地闹钟（无需模型传 alarmIntent）`);
+      assert.equal(
+        receipt.summary,
+        "闹钟已设置（手机端到点响铃）",
+      );
+      const task = h.tasks.getTask(String(receipt.taskId));
+      assert.equal(task?.linkedAlarmId, receipt.alarmId, "直建闹钟同样要落到任务上（删除/改期句柄）");
+    }
+    assert.equal(h.alarms.listAlarms(ACTOR, "active").length, cases.length);
+  });
+});
+
+test("管理语境不直建（「闹钟怎么删」等），交回模型与自纠兜底", async () => {
+  await withHarness(async (h) => {
+    const runAt = "2099-12-01T02:30:00Z";
+    for (const userText of ["闹钟怎么删", "别把闹钟关了", "定个闹钟吗？"]) {
+      const receipt = (
+        await h.registry.execute(
+          "calendar",
+          { action: "create", description: "到点喊你", runAt, timezone: "Asia/Shanghai" },
+          { ...ctx, userText },
+        )
+      ).result as Record<string, unknown>;
+      assert.equal(receipt.alarmId, undefined, `「${userText}」是管理/疑问语境，不得直建`);
+    }
+  });
+});
+
 test("delete_task：日程与设备闹钟一起删（不再删一半）", async () => {
   await withHarness(async (h) => {
     const receipt = await createAlarmReminder(h, "2099-12-01T02:30:00Z");

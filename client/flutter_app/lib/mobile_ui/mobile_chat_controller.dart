@@ -3,6 +3,7 @@ import "dart:convert";
 import "dart:io" show Platform;
 
 import "package:flutter/foundation.dart";
+import "package:flutter/scheduler.dart";
 import "package:http/http.dart" as http;
 import "../core/services/nb_http.dart";
 import "package:url_launcher/url_launcher.dart";
@@ -19,6 +20,7 @@ import "../core/services/analytics.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/attention_api.dart";
 import "../core/services/client_clock_service.dart";
+import "../core/services/chat_turn_telemetry.dart";
 import "../core/services/client_geofence_service.dart";
 import "../core/services/client_location_service.dart";
 import "../core/services/local_notification_service.dart";
@@ -647,6 +649,37 @@ class MobileChatController extends ChangeNotifier {
 
   /// 揭示定时器与上一泡揭示时刻（实现泡间最小间隔）。
   Timer? _revealTimer;
+  Timer? _streamNotifyTimer;
+  final Set<String> _visibleTraces = <String>{};
+
+  void _markVisibleAfterFrame(String trace) {
+    if (!ChatTurnTelemetry.instance.isPending(trace, "visible")) return;
+    // Controllers can also run headless (tests/background). Diagnostics must not
+    // require a UI binding or fabricate a visible-frame measurement there.
+    try {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) ChatTurnTelemetry.instance.mark(trace, "visible");
+      });
+    } catch (_) { /* no frame scheduler: no visibility sample */ }
+  }
+
+  void _notifyStreamUpdate() {
+    if (_disposed || _streamNotifyTimer != null) return;
+    _streamNotifyTimer = Timer(const Duration(milliseconds: 16), () {
+      _streamNotifyTimer = null;
+      notifyListeners();
+    });
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    _streamNotifyTimer?.cancel();
+    _streamNotifyTimer = null;
+    super.notifyListeners();
+    for (final String trace in _visibleTraces) { _markVisibleAfterFrame(trace); }
+    _visibleTraces.clear();
+  }
   DateTime _lastBubbleRevealAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// 输入框上方状态条要显示的文案；`null` = 当前没在干活，条不显示。
@@ -740,6 +773,7 @@ class MobileChatController extends ChangeNotifier {
   /// 清空分泡揭示的全部状态（缓冲 / 队列 / 附件 / 活跃泡）。
   void _discardRevealState() {
     _revealTimer?.cancel();
+    _streamNotifyTimer?.cancel();
     _revealTimer = null;
     _revealQueue.clear();
     _bubbleBuffers.clear();
@@ -2999,7 +3033,10 @@ class MobileChatController extends ChangeNotifier {
       pendingMediaCards: prev.pendingMediaCards,
     );
     t.processing = true;
-    if (threadKey == _activeSessionKey) notifyListeners();
+    if (threadKey == _activeSessionKey) {
+      if (traceId != null) _visibleTraces.add(traceId);
+      _notifyStreamUpdate();
+    }
   }
 
   /// 真·分绿泡：分泡 chunk 追加（2026-11-10 改版：泡完成才整泡落屏）。
@@ -3033,8 +3070,9 @@ class MobileChatController extends ChangeNotifier {
         if (traceId != null && traceId.isNotEmpty) "traceId": traceId,
       }, threadKey);
     }
+    final bool wasProcessing = t.processing;
     t.processing = true;
-    if (threadKey == _activeSessionKey) notifyListeners();
+    if (!wasProcessing && threadKey == _activeSessionKey) notifyListeners();
   }
 
   // ===== 分泡揭示泵：泡完成 → 入队 → 按 [_bubbleRevealGap] 间隔逐条落屏 =====
@@ -3124,6 +3162,7 @@ class MobileChatController extends ChangeNotifier {
     // 此时不能再点亮「处理中」状态条。isProcessing 由轮次事件自己管理。
     if (entry.sessionId == _activeSessionKey) {
       notifyListeners();
+      _markVisibleAfterFrame(entry.traceId);
     }
   }
 
@@ -3774,6 +3813,7 @@ class MobileChatController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _streamNotifyTimer?.cancel();
     _introQueue.clear();
     _clockWatchTimer?.cancel();
     _errorHintClearTimer?.cancel();

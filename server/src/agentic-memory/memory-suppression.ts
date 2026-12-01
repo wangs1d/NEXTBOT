@@ -16,6 +16,7 @@ import type { Database as SqliteDatabase } from "better-sqlite3";
 
 import { openAgenticSqlite } from "./sqlite-store.js";
 import { canonicalFactField } from "./structured-fact-store.js";
+import { contentRevision } from "./claim-metadata.js";
 
 export type SuppressionKind = "field" | "text";
 
@@ -66,6 +67,17 @@ export class MemorySuppressionStore {
         created_at TEXT NOT NULL,
         PRIMARY KEY (actor_id, keyword)
       );
+      CREATE TABLE IF NOT EXISTS memory_forgotten_fields (
+        actor_id TEXT NOT NULL, field TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(actor_id, field)
+      );
+      CREATE TABLE IF NOT EXISTS memory_actor_clear_barriers (
+        actor_id TEXT PRIMARY KEY, cleared_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS memory_forgotten_identities (
+        actor_id TEXT NOT NULL, kind TEXT NOT NULL, identity TEXT NOT NULL,
+        PRIMARY KEY(actor_id,kind,identity)
+      );
     `);
   }
 
@@ -104,6 +116,15 @@ export class MemorySuppressionStore {
       .prepare(`SELECT * FROM memory_suppressions WHERE actor_id = ? ORDER BY created_at DESC`)
       .all(actor) as SuppressionRow[];
     return rows.map(toSuppression);
+  }
+
+  getRevision(actorId: string): string {
+    return contentRevision([
+      this.list(actorId),
+      this.db.prepare("SELECT keyword FROM memory_forgotten_keywords WHERE actor_id=? ORDER BY keyword").all(actorId),
+      this.db.prepare("SELECT field FROM memory_forgotten_fields WHERE actor_id=? ORDER BY field").all(actorId),
+      this.db.prepare("SELECT cleared_at FROM memory_actor_clear_barriers WHERE actor_id=?").get(actorId),
+    ]);
   }
 
   remove(actorId: string, kind: SuppressionKind, key: string): boolean {
@@ -149,6 +170,39 @@ export class MemorySuppressionStore {
     return rows.some((row) => value.includes(row.keyword));
   }
 
+  rememberForgottenField(actorId: string, field: string): void {
+    this.db.prepare(`INSERT INTO memory_forgotten_fields VALUES (?, ?, ?)
+      ON CONFLICT(actor_id, field) DO NOTHING`)
+      .run(actorId, canonicalFactField(field), new Date().toISOString());
+  }
+
+  rememberIdentity(actorId: string, kind: "source" | "memory", identity: string): void {
+    if (!identity.trim()) return;
+    this.db.prepare("INSERT OR IGNORE INTO memory_forgotten_identities VALUES (?,?,?)").run(actorId, kind, identity);
+  }
+
+  isIdentityForgotten(actorId: string, kind: "source" | "memory", identity: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM memory_forgotten_identities WHERE actor_id=? AND kind=? AND identity=?").get(actorId, kind, identity);
+  }
+
+  markActorCleared(actorId: string, at = new Date().toISOString()): void {
+    this.db.prepare(`INSERT INTO memory_actor_clear_barriers VALUES (?, ?)
+      ON CONFLICT(actor_id) DO UPDATE SET cleared_at=excluded.cleared_at`).run(actorId, at);
+  }
+
+  isBeforeActorClear(actorId: string, createdAt?: string): boolean {
+    const row = this.db.prepare("SELECT cleared_at FROM memory_actor_clear_barriers WHERE actor_id=?")
+      .get(actorId) as { cleared_at: string } | undefined;
+    if (!row) return false;
+    const created = Date.parse(createdAt ?? "");
+    return !Number.isFinite(created) || created <= Date.parse(row.cleared_at);
+  }
+
+  isFieldForgotten(actorId: string, field: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM memory_forgotten_fields WHERE actor_id=? AND field=?")
+      .get(actorId, canonicalFactField(field));
+  }
+
   /** 文本片段是否命中软抑制（召回时给条目打标记，不删条目） */
   textKeys(actorId: string): string[] {
     const actor = actorId?.trim();
@@ -163,8 +217,9 @@ export class MemorySuppressionStore {
     const actor = actorId?.trim();
     if (!actor) return 0;
     const forgotten = this.db.prepare(`DELETE FROM memory_forgotten_keywords WHERE actor_id = ?`).run(actor).changes;
+    const fields = this.db.prepare("DELETE FROM memory_forgotten_fields WHERE actor_id=?").run(actor).changes;
     const suppressed = this.db.prepare(`DELETE FROM memory_suppressions WHERE actor_id = ?`).run(actor).changes;
-    return forgotten + suppressed;
+    return forgotten + suppressed + fields;
   }
 }
 

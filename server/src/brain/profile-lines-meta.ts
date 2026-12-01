@@ -8,7 +8,11 @@
  * 设计约束：meta 是画像的从属物——画像行消失即回收 meta；meta 丢失/损坏
  * 只影响新鲜度判断，不影响画像本身（rebuild 可从画像全文重建）。
  */
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { contentRevision } from "../agentic-memory/claim-metadata.js";
+import { writeTextAtomic } from "../storage/atomic-text.js";
+import { mergeClaimMetadata, independentEvidenceCount, type ClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { dirname, join } from "node:path";
 import { UserProfileStore } from "../services/user-personalization/user-profile-store.js";
 
@@ -20,6 +24,7 @@ export type ProfileLineMeta = {
   firstSeenAt: string;
   lastConfirmedAt: string;
   seenCount: number;
+  metadata?: ClaimMetadata;
 };
 
 type MetaFile = Record<string, ProfileLineMeta>;
@@ -30,6 +35,14 @@ function lineKey(section: string, line: string): string {
 
 function metaPath(actorId: string): string {
   return join(dirname(new UserProfileStore().profilePath(actorId)), META_FILENAME);
+}
+
+/** Include both files, including deletion, without reading full profiles on the hot path. */
+export function profileFilesRevision(actorId: string): string {
+  return contentRevision([new UserProfileStore().profilePath(actorId), metaPath(actorId)].map((path) => {
+    try { const stat = statSync(path, { bigint: true }); return [stat.size.toString(), stat.mtimeNs.toString(), stat.ctimeNs.toString()]; }
+    catch { return null; }
+  }));
 }
 
 async function loadMeta(actorId: string): Promise<MetaFile> {
@@ -43,8 +56,7 @@ async function loadMeta(actorId: string): Promise<MetaFile> {
 
 async function saveMeta(actorId: string, meta: MetaFile): Promise<void> {
   const path = metaPath(actorId);
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, JSON.stringify(meta), "utf8");
+  await writeTextAtomic(path, JSON.stringify(meta));
 }
 
 type ParsedProfile = { section: string; line: string }[];
@@ -75,6 +87,7 @@ export async function touchProfileLines(
   actorId: string,
   profile: string,
   confirmedLines: string[],
+  claims: ReadonlyMap<string, ClaimMetadata> = new Map(),
 ): Promise<void> {
   const meta = await loadMeta(actorId);
   const now = new Date().toISOString();
@@ -90,7 +103,11 @@ export async function touchProfileLines(
       prev.section = section;
       if (isConfirmed) {
         prev.lastConfirmedAt = now;
-        prev.seenCount += 1;
+        const incoming = claims.get(line);
+        if (incoming) {
+          prev.metadata = prev.metadata ? mergeClaimMetadata(prev.metadata, incoming) : incoming;
+          prev.seenCount = independentEvidenceCount(prev.metadata);
+        } else if (!prev.metadata) prev.seenCount = Math.max(1, prev.seenCount);
       }
     } else {
       meta[key] = {
@@ -98,7 +115,8 @@ export async function touchProfileLines(
         section,
         firstSeenAt: now,
         lastConfirmedAt: now,
-        seenCount: isConfirmed ? 1 : 0,
+        seenCount: claims.has(line) ? independentEvidenceCount(claims.get(line)!) : isConfirmed ? 1 : 0,
+        ...(claims.has(line) ? { metadata: claims.get(line)! } : {}),
       };
     }
   }

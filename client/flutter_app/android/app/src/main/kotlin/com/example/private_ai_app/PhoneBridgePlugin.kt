@@ -108,15 +108,15 @@ class PhoneBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "cameraCapture" -> handleCameraCapture(call, result)
             "screenRecord" -> handleScreenRecord(call, result)
             "smsList" -> {
-                val limit = (call.argument<Int>("limit") ?: 20).coerceIn(1, 100)
-                val r = PhoneDataReader.smsList(context, limit)
-                if (r.ok) result.success(mapOf("ok" to true, "messages" to jsonToList(r.items)))
+                val limit = (call.argument<Int>("limit") ?: 20).coerceIn(1, 200)
+                val r = PhoneDataReader.smsList(context, limit, call.argument<Number>("sinceMs")?.toLong() ?: 0, call.argument<Map<*, *>>("cursor"))
+                if (r.ok) result.success(mapOf("ok" to true, "messages" to jsonToList(r.items), "hasMore" to r.hasMore, "nextCursor" to r.nextCursor))
                 else result.success(mapOf("ok" to false, "error" to r.error))
             }
             "callLog" -> {
-                val limit = (call.argument<Int>("limit") ?: 20).coerceIn(1, 100)
-                val r = PhoneDataReader.callLog(context, limit)
-                if (r.ok) result.success(mapOf("ok" to true, "calls" to jsonToList(r.items)))
+                val limit = (call.argument<Int>("limit") ?: 20).coerceIn(1, 200)
+                val r = PhoneDataReader.callLog(context, limit, call.argument<Number>("sinceMs")?.toLong() ?: 0, call.argument<Map<*, *>>("cursor"))
+                if (r.ok) result.success(mapOf("ok" to true, "calls" to jsonToList(r.items), "hasMore" to r.hasMore, "nextCursor" to r.nextCursor))
                 else result.success(mapOf("ok" to false, "error" to r.error))
             }
             "battery" -> {

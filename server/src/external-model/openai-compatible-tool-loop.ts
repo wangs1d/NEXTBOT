@@ -15,6 +15,10 @@ import {
 } from "../services/llm-token-audit.js";
 import { currentBlockingStep, getTaskPlanStore, taskPlanKey } from "../agent/task-plan-store.js";
 import { isMediaOnlyRequest, mediaToolNameForText, resolveTurnReferent } from "../agent/realtime-search-query.js";
+import { recordTiming } from "../runtime/performance-metrics.js";
+import { ToolSearchRunContext } from "../tools/tool-search/search-context.js";
+import { recordToolSearchExecution } from "../tools/tool-search/handlers.js";
+import { projectToolExposure } from "../tools/exposure/tool-exposure-policy.js";
 import { recordThinkingLatency, effortSentFrom } from "./thinking-policy.js";
 import { filterMediaModalityTools, filterTextSearchTools } from "../agent/web-search-consent.js";
 import { classifyToolSensitivity } from "../security/sensitive-action.js";
@@ -113,11 +117,15 @@ import {
 import { modelSupportsVision } from "./vision-support.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { compactToolOutputForLlm } from "../tokenjuice/compactor.js";
+import { slimToolForModel } from "../tools/tool-search/schema-slimmer.js";
 import {
   executeBridge,
+  isToolFaceMetaName,
   isToolSearchBridgeName,
   prepareTools,
+  resolveInvokeTarget,
   searchResources,
+  TOOL_INVOKE_NAME,
   type ResidentToolInfo,
 } from "../gateway/index.js";
 import {
@@ -178,8 +186,9 @@ import {
   isRouterFirstLaneTurn,
 } from "./lane-tool-sets.js";
 import { topToolMatchesForQuery } from "../tools/tool-search/index.js";
+import { resolveVisibleToolCap, recordFaceGrowth, noteTurnStart, chooseFaceEviction } from "./visible-tool-stabilizer.js";
 import { markTurnScaffold } from "./turn-scaffold.js";
-import { recordTurnTrace, inferToolCallTimedOut, type ToolCallTraceEntry } from "./turn-trace.js";
+import { recordTurnTrace, classifyToolOutcome, type ToolCallTraceEntry } from "./turn-trace.js";
 import {
   fenceUntrustedToolContent,
   shouldFenceToolContent,
@@ -237,6 +246,9 @@ const TOOL_RESULT_PRESET_MAX_CHARS: Record<string, number> = {
   // agent_browser —— 复合工具：extract_text 是主要信息获取工具（文本+可交互元素），
   // 给充足 budget；screenshot 的 base64 已在 service 层截断到 2000 字符，覆盖元数据即可。
   "agent_browser": 5000,
+  // browser_task —— 委派型工具：回执是"结论+事实+证据+最近三步"，不是页面快照，
+  // 给 3000 足够（answer 本身在 handler 内已压到 1600 字符）。
+  "browser_task": 3000,
   // shared_browser.* —— 经 WS 桥转发到客户端浏览器执行，read_page 为主要信息获取工具
   "shared_browser.navigate": 600,
   "shared_browser.control": 300,
@@ -441,6 +453,10 @@ function resolveBaseToolExecutionTimeoutMs(registryToolName: string): number {
   // agent_browser 是复合工具（open/click/type/...）：open 须启动浏览器 + 导航，
   // wait_for 用户可设 60s 等待，取最长档；其余动作在 service 层内部已有 15s 上限。
   if (registryToolName === "agent_browser") return 65_000;
+  // browser_task 内部是 Worker 循环（多步 × 每步动作+观察），默认预算 120s；
+  // 超时上限须覆盖 deadlineMs 的最大档（600s）——交给 Worker 自己按步数收敛，
+  // 外层不要先腰斩（腰斩会让 Worker 来不及回传 trace 与证据）。
+  if (registryToolName === "browser_task") return 320_000;
   // shared_browser.* 经 WS 桥转发到客户端浏览器执行（含往返 + 页面加载），超时须覆盖协调器 30s
   if (registryToolName === "shared_browser.navigate") return 45_000;
   if (registryToolName.startsWith("shared_browser.")) return 35_000;
@@ -542,13 +558,14 @@ function executeBridgeWithTimeout(
   args: Record<string, unknown>,
   catalog: Parameters<typeof executeBridge>[2],
   residentTools?: ResidentToolInfo[],
+  runContext?: ToolSearchRunContext,
 ): Promise<Awaited<ReturnType<typeof executeBridge>>> {
   const timeoutMs = resolveToolBridgeTimeoutMs();
   return new Promise<Awaited<ReturnType<typeof executeBridge>>>((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`tool bridge timeout: ${bridgeName} exceeded ${timeoutMs}ms`));
     }, timeoutMs);
-    executeBridge(bridgeName, args, catalog, residentTools).then(
+    executeBridge(bridgeName, args, catalog, residentTools, runContext).then(
       (result) => {
         clearTimeout(timer);
         resolve(result);
@@ -850,15 +867,18 @@ export function prepareToolsForChatApi(tools: ChatCompletionTool[]): {
     const registryName = tool.function.name;
     const apiName = registryNameToApiToolName(registryName);
     apiToRegistry.set(apiName, registryName);
+    // 瘦身纪律（2026-12-01）：所有出站工具统一走 schema-slimmer —— 首句描述 +
+    // 至多一句硬约束 + 压参数说明；检索语料走 search-text-registry 旁路，不受影响。
+    const slim = slimToolForModel(tool) as Extract<ChatCompletionTool, { type: "function" }>;
     return {
-      ...tool,
+      ...slim,
       function: {
-        ...tool.function,
+        ...slim.function,
         name: apiName,
-        description: compactSchemaText(tool.function.description),
-        parameters: tool.function.parameters
-          ? (compactSchemaDescriptions(tool.function.parameters) as typeof tool.function.parameters)
-          : tool.function.parameters,
+        description: compactSchemaText(slim.function.description),
+        parameters: slim.function.parameters
+          ? (compactSchemaDescriptions(slim.function.parameters) as typeof slim.function.parameters)
+          : slim.function.parameters,
       },
     };
   };
@@ -925,6 +945,8 @@ export function isToolFaceLockStage(stage: string | undefined): boolean {
 }
 
 export interface SessionToolFaceOptions {
+  /** Authoritative descriptors this turn. Frozen order must not freeze schemas/policies. */
+  currentTools?: readonly ChatCompletionTool[];
   /** 缺省取 {@link resolveToolFaceMode}。 */
   mode?: SessionToolFaceMode;
   /** 允许吸收进会话基准的增量工具名（请求卡转正 / 晋升常驻）。仅 lock 模式生效。 */
@@ -961,9 +983,38 @@ function applyHidden(
   return kept.length === tools.length ? tools : kept;
 }
 
+/**
+ * 发现即转正（discover → tools 数组追加）：默认关闭。
+ * P1-2 起执行通道由 tool_invoke 承担，转正只剩回滚价值。
+ */
+function discoverPromoteEnabled(): boolean {
+  const raw = process.env.AGENT_TOOL_DISCOVER_PROMOTE?.trim().toLowerCase();
+  return raw === "1" || raw === "on" || raw === "true";
+}
+
 /** 仅供测试使用：清空会话工具序快照 */
 export function resetSessionToolOrderForTest(): void {
   SESSION_TOOL_ORDER.clear();
+}
+
+/**
+ * 从会话工具面移除指定工具（2026-12-01 容量治理）。
+ *
+ * lock 模式「基准即真相」：光把工具从本轮入参里去掉不会生效，基准里还在。
+ * 轮内转正超过上限时，用它把最久未用的非常驻工具真正摘掉，使 cap 对
+ * 会话中后期同样有效（此前只有解析期能裁）。
+ */
+export function shrinkSessionToolFace(
+  sessionId: string | undefined,
+  drop: ReadonlySet<string>,
+): boolean {
+  if (!sessionId || drop.size === 0) return false;
+  const snap = SESSION_TOOL_ORDER.get(sessionId);
+  if (!snap) return false;
+  const tools = snap.tools.filter((tool) => !drop.has(apiToolNameOf(tool)));
+  if (tools.length === snap.tools.length) return false;
+  SESSION_TOOL_ORDER.set(sessionId, snapshotOf(tools));
+  return true;
 }
 
 /** 导出供测试锁定契约（lock = 首轮冻结；union = 旧单调并集，见上方块注释）。 */
@@ -983,9 +1034,11 @@ function stabilizeToolOrderForSession(
     const oldest = SESSION_TOOL_ORDER.keys().next().value as string | undefined;
     if (oldest !== undefined) SESSION_TOOL_ORDER.delete(oldest);
   }
-  const existing = SESSION_TOOL_ORDER.get(sessionId);
+  let existing = SESSION_TOOL_ORDER.get(sessionId);
   if (existing) {
     SESSION_TOOL_ORDER.delete(sessionId);
+    const current = new Map([...(opts.currentTools ?? []), ...sorted].map((tool) => [apiToolNameOf(tool), tool]));
+    existing = snapshotOf(existing.tools.map((tool) => current.get(apiToolNameOf(tool)) ?? tool));
   }
 
   if (!existing) {
@@ -1363,6 +1416,7 @@ const SUMMARY_TRIM_REFERENCE_CUES =
  * 徒增一次无 schema 调用的延迟——直接进入下一轮带 schema 的 replan。
  */
 const INTERACTIVE_TOOL_PREFIXES = [
+  "browser_task",
   "agent_browser",
   "code.",
   "phone",
@@ -1650,7 +1704,7 @@ export async function streamCompletionWithTools(
      */
     signal?: AbortSignal;
     /** Token 用量审计打点信息（可选，内部自动记录每轮输入/输出） */
-    audit?: { sessionId?: string; stage?: LlmAuditStage; planKey?: string };
+    audit?: { traceId?: string; sessionId?: string; stage?: LlmAuditStage; planKey?: string };
     /**
      * 允许吸收进会话工具面基准的工具名（注册表名）。缺省空 = 冻结后不再增长。
      *
@@ -1727,13 +1781,24 @@ export async function streamCompletionWithTools(
   const keepHandoffVisible = (tools: ChatCompletionTool[]): ChatCompletionTool[] =>
     handoffBlocking ? tools.filter((t) => !isHandoffBlockedTool(apiToolNameOf(t))) : tools;
 
-  const mergedRegistryTools = keepHandoffVisible(options?.tools ?? getBuiltinAgentChatTools());
+  const candidateTools = options?.tools ?? getBuiltinAgentChatTools();
+  const exposure = await projectToolExposure(
+    [...new Map([...(options?.toolSearchSourceTools ?? []), ...candidateTools].map((tool) => [apiToolNameOf(tool), tool])).values()],
+    ctx.isToolAvailable,
+  );
+  const exposedByName = new Map(exposure.map((tool) => [apiToolNameOf(tool), tool]));
+  const projectCandidates = (tools: ChatCompletionTool[]) => tools.flatMap((tool) => {
+    const available = exposedByName.get(apiToolNameOf(tool));
+    return available ? [available] : [];
+  });
+  const mergedRegistryTools = keepHandoffVisible(projectCandidates(candidateTools));
   const handoffFilteredSourceTools = options?.toolSearchSourceTools
-    ? keepHandoffVisible(options.toolSearchSourceTools)
+    ? keepHandoffVisible(projectCandidates(options.toolSearchSourceTools))
     : undefined;
   const toolSearchPrepared = await prepareTools(mergedRegistryTools, handoffFilteredSourceTools);
   const registryTools = toolSearchPrepared.visibleTools;
   const deferredToolCatalog = toolSearchPrepared.deferredCatalog;
+  const toolSearchRun = new ToolSearchRunContext();
 
   if (toolSearchPrepared.toolSearchActive) {
     console.info(
@@ -1770,10 +1835,11 @@ export async function streamCompletionWithTools(
   // 允许吸收进基准的增量（请求卡转正会在循环内往同一集合里加名字）。
   const faceGrowNames = new Set<string>(options?.toolFaceGrowNames ?? []);
   const faceOpts: SessionToolFaceOptions = {
+    currentTools: exposure,
     mode: faceLocked ? "lock" : "union",
     growNames: faceGrowNames,
     allowFreeze: !mediaOnlyTurn,
-    isHidden: (name) => isHandoffBlockedTool(name) || mediaHidden(name),
+    isHidden: (name) => !exposedByName.has(name) || isHandoffBlockedTool(name) || mediaHidden(name),
   };
   let stableRegistryTools = stabilizeToolOrderForSession(
     registryTools,
@@ -1800,9 +1866,47 @@ export async function streamCompletionWithTools(
    *
    * 这里只转正「本次真正下发了完整 schema」的工具（describe 的 name、discover 的
    * matches[].parameters），与请求卡走同一路径：faceGrowNames + stableRegistryTools。
-   * 容量满时只停止转正，不淘汰任何既有工具（避免破坏前缀缓存）。
+   * 2026-12-01：容量满时不再"只跳过"——超过 visibleCap 会淘汰最久未用且本轮未调用
+   * 的非常驻工具（常驻与桥不淘汰）。只跳过会让 cap 在会话中后期彻底失效。
    */
+  // ── 可见面容量治理（2026-12-01）──
+  // 此前 cap 只在解析期（resolve-chat-tools）生效；进入循环后转正只受 48 硬顶，
+  // 会话中后期可见面单调上涨（20 → 48），token 与首字延迟随之线性增长。
+  // 现在让 cap 对轮内增长同样生效：超限时摘掉「最久未转正 + 本轮未调用」的非常驻
+  // 工具；常驻工具与桥永不淘汰（淘汰它们会让模型直接失去能力，比多付 token 更糟）。
+  const residentFaceNames = new Set<string>([...CHAT_LANE_CORE_NAMES, ...TASK_LANE_CORE_NAMES]);
+  const promotedOrder: string[] = [];
+  const calledThisTurn = new Set<string>();
+  /** tool_invoke 的改派目标（按 callId）：反馈/历史分要记在真正执行的工具上。 */
+  const invokedTargetByCallId = new Map<string, string>();
+
+  /** 从可见面摘掉一个已转正工具（同步基准快照 + 各类索引，避免复活）。 */
+  const dropFaceTool = (regName: string): boolean => {
+    const apiTool = apiFormByRegistry.get(regName);
+    const apiName = apiTool ? apiToolNameOf(apiTool) : "";
+    apiFormByRegistry.delete(regName);
+    requestCardLoadedNames.delete(regName);
+    faceGrowNames.delete(regName);
+    const before = stableRegistryTools.length;
+    stableRegistryTools = stableRegistryTools.filter((tool) => {
+      const name = apiToolNameOf(tool) ?? "";
+      return name !== apiName && resolveRegistryToolName(name) !== regName;
+    });
+    shrinkSessionToolFace(
+      options?.audit?.sessionId,
+      new Set([apiName, regName].filter((name): name is string => Boolean(name))),
+    );
+    stableApiTools = stableRegistryTools
+      .map((rt) => apiFormByRegistry.get(apiToolNameOf(rt) ?? ""))
+      .filter((t): t is ChatCompletionTool => Boolean(t));
+    return stableRegistryTools.length < before;
+  };
+
   const promoteDiscoveredTool = (name: string): void => {
+    // P1-2（2026-12-01）：默认不再把发现的工具塞进 tools 数组——
+    // 数组参与请求前缀，一改就整段失效，且严格校验 function name 的 provider
+    // 也只需要一个恒定存在的 tool_invoke 即可。回滚：AGENT_TOOL_DISCOVER_PROMOTE=1。
+    if (!discoverPromoteEnabled()) return;
     const stage = options?.audit?.stage ?? "";
     if (stage.startsWith("main_chat") && isHighRiskToolName(name)) return;
     const entry =
@@ -1815,6 +1919,34 @@ export async function streamCompletionWithTools(
     if (!apiTool) return;
     const known = new Set(stableApiTools.map(apiToolNameOf));
     if (known.has(apiToolNameOf(apiTool))) return;
+
+    const visibleCap = resolveVisibleToolCap();
+    const verdict = chooseFaceEviction({
+      faceSize: stableApiTools.length,
+      cap: visibleCap,
+      promotedOrder,
+      isProtected: (candidate) => residentFaceNames.has(candidate),
+      isCalled: (candidate) => {
+        if (calledThisTurn.has(candidate)) return true;
+        const candidateTool = apiFormByRegistry.get(candidate);
+        const candidateApi = candidateTool ? apiToolNameOf(candidateTool) : candidate.replace(/\./g, "_");
+        return calledThisTurn.has(candidateApi);
+      },
+    });
+    if (verdict.needed) {
+      if (!verdict.victim) {
+        recordFaceGrowth("rejected");
+        console.warn(
+          `[openai-tool-loop] 可见面已达上限 ${visibleCap}，本轮无可淘汰的非常驻工具，discover 转正跳过：${regName || name}`,
+        );
+        return;
+      }
+      dropFaceTool(verdict.victim);
+      const index = promotedOrder.indexOf(verdict.victim);
+      if (index >= 0) promotedOrder.splice(index, 1);
+      recordFaceGrowth("evicted");
+    }
+
     if (stableRegistryTools.length + 1 > SESSION_TOOLS_UNION_MAX) {
       console.warn(
         `[openai-tool-loop] 工具面已满（${SESSION_TOOLS_UNION_MAX}），discover 转正跳过：${regName || name}`,
@@ -1825,7 +1957,9 @@ export async function streamCompletionWithTools(
       requestCardLoadedNames.add(regName);
       faceGrowNames.add(regName);
       apiFormByRegistry.set(regName, apiTool);
+      if (!promotedOrder.includes(regName)) promotedOrder.push(regName);
     }
+    recordFaceGrowth("grown");
     stableRegistryTools = stabilizeToolOrderForSession(
       [...stableRegistryTools, tool],
       options?.audit?.sessionId,
@@ -1865,7 +1999,7 @@ export async function streamCompletionWithTools(
       : CHAT_LANE_CORE_NAMES,
   );
   const recallInjectedNames = [...visibleAtStart]
-    .filter((n) => !laneCoreSet.has(n) && !isToolSearchBridgeName(n))
+    .filter((n) => !laneCoreSet.has(n) && !isToolFaceMetaName(n))
     .sort();
   const staticToolArch = isStaticToolArchEnabled();
   // ── 轮级 trace 收集（[turn-trace] 一行 JSON，见 turn-trace.ts）──
@@ -1957,7 +2091,7 @@ export async function streamCompletionWithTools(
         content:
           "工具调用原则：\n" +
           (routerFirstLane
-            ? "0. 本轮业务工具都在延迟目录中（可见的只有 tool_discover）：先用 tool_discover({domain:\"域名\"}) 按上方【能力域目录】拉取该域参数 schema（或 tool_discover({query}) 做语义检索），schema 加载后下一轮直接调用对应工具。发现和执行加起来也在总波次预算内，别一次 discover 完就收尾。\n"
+            ? "0. 本轮业务工具都在延迟目录中（可见的只有 tool_discover / tool_invoke）：先用 tool_discover({domain:\"域名\"}) 按上方【能力域目录】拉取该域参数 schema（或 tool_discover({query}) 做语义检索），然后**用 tool_invoke({name, arguments}) 调用**（这些工具不在本轮工具列表里，按名直调会被平台拒绝）。发现和执行加起来也在总波次预算内，别一次 discover 完就收尾。\n"
             : "") +
           planAndExecuteRules +
           "4. 拿到工具结果后优先直接回答用户，不要为了「确认」再调一次工具。\n" +
@@ -2056,7 +2190,7 @@ export async function streamCompletionWithTools(
       try {
         exec = await executeDeterministicToolCall(registryName, detArgs);
       } catch (e) {
-        exec = { ok: false, result: { error: (e as Error)?.message ?? String(e) } };
+        exec = { ok: false, result: { error: (e as Error)?.message ?? String(e), ...(isToolExecutionTimeoutError(e) ? { timeout: true, errorCode: "TOOL_TIMEOUT" } : {}) } };
       }
       const compacted = await compactToolOutputForLlm({
         toolName: registryName,
@@ -2121,7 +2255,8 @@ export async function streamCompletionWithTools(
         ok: exec.ok,
         ms: detElapsed,
         budgetMs: detBudgetMs,
-        timedOut: inferToolCallTimedOut(exec.ok, detElapsed, detBudgetMs),
+        outcome: classifyToolOutcome(exec.ok, exec.result),
+        timedOut: classifyToolOutcome(exec.ok, exec.result) === "timeout",
         acquisition: "deterministic",
       });
       console.info(
@@ -2156,6 +2291,7 @@ export async function streamCompletionWithTools(
     messages.push({ role: "user", content: preWaveBoundaryBlock.trim() });
   }
 
+  noteTurnStart();
   for (let wave = 0; wave < waveBudget(); wave++) {
     traceWavesUsed = wave + 1;
     // 只在真有执行压力时出现：闲聊轮凑不到阈值 = 零触发、零 token。
@@ -2501,6 +2637,7 @@ export async function streamCompletionWithTools(
         {
           const ttft = waveFirstDelta ?? waveFirstRaw;
           if (ttft !== null && Number.isFinite(ttft)) {
+            recordTiming("provider.ttft", ttft - waveTimingStart);
             recordThinkingLatency({
               providerId: "openai-compatible",
               model,
@@ -2774,6 +2911,7 @@ export async function streamCompletionWithTools(
       });
       logPrefixCacheStats();
       recordTurnTrace({
+        traceId: options?.audit?.traceId, sessionId: options?.audit?.sessionId,
         ts: traceStartTs,
         stage: options?.audit?.stage ?? "main_chat_tools",
         model,
@@ -2898,6 +3036,56 @@ export async function streamCompletionWithTools(
         let targetToolName = item.registryToolName;
         let targetArgs = item.parsedArgs;
 
+        // ── P1-2：延迟工具调度器（2026-12-01）──
+        // tool_invoke({name, arguments}) → 改派给目标工具，走同一条执行管线
+        // （超时 / 幂等 / 风险分级 / 审计 / 结果压缩），且**不动 tools 数组**。
+        // 这样"发现"不再引起前缀分叉，也就不必为了 strict provider 去改数组。
+        if (item.registryToolName === TOOL_INVOKE_NAME) {
+          const dispatch = resolveInvokeTarget(item.parsedArgs, deferredToolCatalog);
+          if (dispatch.ok) {
+            const stage = options?.audit?.stage ?? "";
+            if (stage.startsWith("main_chat") && isHighRiskToolName(dispatch.name)) {
+              const result: Record<string, unknown> = {
+                error: `工具「${dispatch.name}」涉及资金/下单，需要用户在前台确认后再执行。`,
+                errorCode: "TOOL_REQUIRES_CONFIRMATION",
+              };
+              const compacted = await compactToolOutputForLlm({
+                toolName: TOOL_INVOKE_NAME,
+                ok: false,
+                result,
+                preferredMaxChars: 600,
+              });
+              return {
+                exec: { ok: false, result },
+                compacted,
+                injectFrames: undefined,
+                resultForWire: result,
+                wireToolName: TOOL_INVOKE_NAME,
+                obsHint: "",
+              } as const;
+            }
+            targetToolName = dispatch.name;
+            targetArgs = dispatch.args;
+            invokedTargetByCallId.set(item.tc.id, dispatch.name);
+          } else {
+            const result: Record<string, unknown> = { error: dispatch.error, errorCode: "INVALID_TARGET", candidates: dispatch.candidates };
+            const compacted = await compactToolOutputForLlm({
+              toolName: TOOL_INVOKE_NAME,
+              ok: false,
+              result,
+              preferredMaxChars: 600,
+            });
+            return {
+              exec: { ok: false, result },
+              compacted,
+              injectFrames: undefined,
+              resultForWire: result,
+              wireToolName: TOOL_INVOKE_NAME,
+              obsHint: "",
+            } as const;
+          }
+        }
+
         if (isToolSearchBridgeName(item.registryToolName)) {
           // 同参数轮内只真查一次：桥分支不经过下方普通工具去重。
           const bridgeKey = `bridge::${item.registryToolName}::${stableArgsKey(item.parsedArgs)}`;
@@ -2911,6 +3099,7 @@ export async function streamCompletionWithTools(
                 item.parsedArgs,
                 deferredToolCatalog,
                 toResidentToolIndex(stableApiTools, resolveRegistryToolName),
+                toolSearchRun,
               );
               // ToolSearchBridgeResult 运行时含 {ok, result} 超集，可安全复用去重缓存
               turnDedupeCache.set(bridgeKey, p as unknown as Promise<ToolExecOutcome>);
@@ -3032,6 +3221,9 @@ export async function streamCompletionWithTools(
         }
 
         const TOOL_TIMEOUT_MS = resolveToolExecutionTimeoutMs(targetToolName);
+        // 供可见面容量治理：本轮真正调用过的工具不参与淘汰。
+        calledThisTurn.add(targetToolName);
+        calledThisTurn.add(targetToolName.replace(/\./g, "_"));
 
         let exec: ToolExecOutcome;
 
@@ -3154,12 +3346,15 @@ export async function streamCompletionWithTools(
               }
               try {
                 const retried = await attemptExec();
-                if (retried.ok) {
-                  exec = retried;
-                  break;
-                }
-              } catch {
-                /* 保留上次失败结果 */
+                exec = retried;
+                if (retried.ok || classifyToolOutcome(false, retried.result) === "timeout") break;
+              } catch (error) {
+                const timedOut = isToolExecutionTimeoutError(error);
+                exec = { ok: false, result: {
+                  error: error instanceof Error ? error.message : String(error),
+                  ...(timedOut ? { timeout: true, errorCode: "TOOL_TIMEOUT" } : { errorCode: "TOOL_EXECUTION_FAILED" }),
+                } };
+                if (timedOut) break;
               }
             }
           }
@@ -3330,24 +3525,38 @@ export async function streamCompletionWithTools(
           );
         })();
       const callElapsed = callStart ? Date.now() - callStart : 0;
+      if (!isToolSearchBridgeName(wireToolName) && !SUPPORT_PLUMBING_TOOLS.has(wireToolName)) {
+        // tool_invoke 的实际执行对象是目标工具：反馈/历史分要记在目标工具上，
+        // 否则调度器会吸走所有评分，"哪个工具真好用"就学不到了。
+        const observedName = invokedTargetByCallId.get(item.tc.id) ?? wireToolName;
+        recordToolSearchExecution(toolSearchRun, deferredToolCatalog, observedName, {
+          callId: item.tc.id, ok: exec.ok && exec.result.ok !== false, latencyMs: callElapsed,
+          infrastructureFailure: classifyToolOutcome(exec.ok, exec.result) === "timeout" || exec.result.retryable === true || exec.result.errorCode === "TOOL_UNAVAILABLE",
+        });
+      }
       const callBudgetMs = resolveToolExecutionTimeoutMs(wireToolName);
       traceToolCalls.push({
         name: wireToolName,
         ok: exec.ok,
         ms: callElapsed,
         budgetMs: callBudgetMs,
-        timedOut: inferToolCallTimedOut(exec.ok, callElapsed, callBudgetMs),
+        outcome: classifyToolOutcome(exec.ok, exec.result),
+        timedOut: classifyToolOutcome(exec.ok, exec.result) === "timeout",
         viaRequestCard: requestCardLoadedNames.has(wireToolName),
         ...(paramError ? { paramError: true } : {}),
-        acquisition: isToolSearchBridgeName(wireToolName)
-          ? "bridge"
-          : visibleAtStart.has(wireToolName)
-            ? "visible"
-            : bridgeSurfacedNames.has(wireToolName) || requestCardLoadedNames.has(wireToolName)
-              ? "deferred"
-              : // 未检索/未转正就直呼的不可见名：registry 放行执行（L3 转正语义），
-                // 单独标注供「幻觉转正率」观测与晋升闭环对账。
-                "hallucination_promoted",
+        // tool_invoke 的执行对象是目标工具：观测口径按"经发现调用"记 deferred，
+        // 不能落到 hallucination_promoted（否则调度器会把幻觉率指标整体污染）。
+        acquisition: invokedTargetByCallId.has(item.tc.id)
+          ? "deferred"
+          : isToolFaceMetaName(wireToolName)
+            ? "bridge"
+            : visibleAtStart.has(wireToolName)
+              ? "visible"
+              : bridgeSurfacedNames.has(wireToolName) || requestCardLoadedNames.has(wireToolName)
+                ? "deferred"
+                : // 未检索/未转正就直呼的不可见名：registry 放行执行（L3 转正语义），
+                  // 单独标注供「幻觉转正率」观测与晋升闭环对账。
+                  "hallucination_promoted",
       });
       if (isInteractiveToolName(wireToolName)) {
         waveUsedInteractiveTool = true;
@@ -3478,6 +3687,7 @@ export async function streamCompletionWithTools(
         );
         logPrefixCacheStats();
       recordTurnTrace({
+        traceId: options?.audit?.traceId, sessionId: options?.audit?.sessionId,
           ts: traceStartTs,
           stage: options?.audit?.stage ?? "main_chat_tools",
           model,
@@ -3521,6 +3731,7 @@ export async function streamCompletionWithTools(
   // 删除后本轮就以已流出的文本收场（通常为空），由上层按"本轮无回复"处理。
   logPrefixCacheStats();
   recordTurnTrace({
+        traceId: options?.audit?.traceId, sessionId: options?.audit?.sessionId,
     ts: traceStartTs,
     stage: options?.audit?.stage ?? "main_chat_tools",
     model,

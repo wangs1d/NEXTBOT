@@ -26,6 +26,7 @@ import type { Database as SqliteDatabase } from "better-sqlite3";
 
 import { isUserUnderstandingEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
+import { contentRevision, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 
 /** 理解的性质标注（决定回答时的转述方式） */
 export type UnderstandingKind =
@@ -54,6 +55,7 @@ export function normalizeUnderstandingKind(raw: unknown): UnderstandingKind {
 }
 
 export interface UnderstandingNote {
+  metadata?: ClaimMetadata;
   id: string;
   actorId: string;
   /** 话题词（用户原话中的核心称谓/主题，如「老婆」「工作」「居住地」） */
@@ -68,6 +70,7 @@ export interface UnderstandingNote {
 }
 
 interface UnderstandingRow {
+  metadata_json?: string | null;
   id: string;
   actor_id: string;
   topic: string;
@@ -83,6 +86,7 @@ interface UnderstandingRow {
 }
 
 export interface ApplyUnderstandingInput {
+  metadata?: ClaimMetadata;
   actorId: string;
   topic: string;
   note: string;
@@ -101,6 +105,7 @@ export interface ApplyUnderstandingResult {
 
 function toNote(row: UnderstandingRow): UnderstandingNote {
   return {
+    metadata: readClaimMetadata(row.metadata_json),
     id: row.id,
     actorId: row.actor_id,
     topic: row.topic,
@@ -124,6 +129,17 @@ function normalizeTopic(topic: string): string {
 
 function normalizeNote(note: string): string {
   return note.trim().replace(/\s+/g, " ");
+}
+
+/**
+ * 比较用归一：剥离结尾的溯源附注「（原话："…"）」。
+ *
+ * 2026-12-01：note 现在保留归一理解句、原话只作附注（见 claim-grounding）。
+ * 若仍按 note 全等比，同一件事换个说法就会因为引文不同被当成「理解修订」，
+ * 演变链被同义复述灌满。比较必须只看语义部分。
+ */
+function normalizeNoteForCompare(note: string): string {
+  return normalizeNote(note).replace(/（原话[:：][\s\S]*?）\s*$/, "").trim();
 }
 
 let uidSeq = 0;
@@ -155,6 +171,8 @@ export class UserUnderstandingStore {
       CREATE INDEX IF NOT EXISTS idx_user_understanding_actor_active
         ON user_understanding(actor_id, topic, status);
     `);
+    const columns = this.db.prepare(`PRAGMA table_info(user_understanding)`).all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === "metadata_json")) this.db.exec(`ALTER TABLE user_understanding ADD COLUMN metadata_json TEXT`);
   }
 
   close(): void {
@@ -175,27 +193,31 @@ export class UserUnderstandingStore {
     const kind = normalizeUnderstandingKind(input.kind);
 
     const now = new Date().toISOString();
+    const status = input.metadata?.verification === "needs_review" ? "pending" : "active";
     const run = this.db.transaction((): ApplyUnderstandingResult => {
       const actives = this.db
         .prepare(
           `SELECT * FROM user_understanding
-           WHERE actor_id = ? AND topic = ? AND status = 'active'
+           WHERE actor_id = ? AND topic = ? AND status = ?
            ORDER BY created_at ASC`,
         )
-        .all(actorId, topic) as UnderstandingRow[];
+        .all(actorId, topic, status) as UnderstandingRow[];
+      const scoped = actives.filter((row) => (readClaimMetadata(row.metadata_json).scope ?? "") === (input.metadata?.scope ?? ""));
 
-      const same = actives.find((r) => r.note === note);
+      const same = scoped.find((r) =>
+        normalizeNoteForCompare(r.note) === normalizeNoteForCompare(note) && r.kind === kind,
+      );
       if (same) {
         this.db
           .prepare(
             `UPDATE user_understanding SET last_confirmed_at = ?,
-               confidence = COALESCE(?, confidence)
+               confidence = COALESCE(?, confidence), metadata_json = ?
              WHERE id = ?`,
           )
-          .run(now, clampConfidence(input.confidence), same.id);
+          .run(now, clampConfidence(input.confidence), JSON.stringify(mergeClaimMetadata(readClaimMetadata(same.metadata_json), input.metadata)), same.id);
         return {
           changed: false,
-          note: toNote({ ...same, last_confirmed_at: now }),
+          note: toNote(this.db.prepare(`SELECT * FROM user_understanding WHERE id = ?`).get(same.id) as UnderstandingRow),
           previous: [],
         };
       }
@@ -205,8 +227,8 @@ export class UserUnderstandingStore {
         .prepare(
           `INSERT INTO user_understanding
              (id, actor_id, topic, note, kind, source_ref, confidence,
-              status, created_at, last_confirmed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+              status, created_at, last_confirmed_at, metadata_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -216,34 +238,43 @@ export class UserUnderstandingStore {
           kind,
           input.sourceRef ?? null,
           clampConfidence(input.confidence),
+          status,
           now,
           now,
+          JSON.stringify(input.metadata ?? readClaimMetadata(null)),
         );
-      for (const old of actives) {
+      for (const old of scoped) {
         this.db
           .prepare(
             `UPDATE user_understanding SET status = 'superseded', superseded_at = ?, superseded_by = ?
-             WHERE id = ? AND status = 'active'`,
+             WHERE id = ? AND status = ?`,
           )
-          .run(now, id, old.id);
+          .run(now, id, old.id, status);
       }
       const inserted = this.db
         .prepare(`SELECT * FROM user_understanding WHERE id = ?`)
         .get(id) as UnderstandingRow;
-      return { changed: true, note: toNote(inserted), previous: actives.map(toNote).reverse() };
+      return { changed: true, note: toNote(inserted), previous: scoped.map(toNote).reverse() };
     });
     return run();
   }
 
-  getActiveUnderstandings(actorId: string): UnderstandingNote[] {
+  /**
+   * 当前理解（每 topic 一条）。
+   *
+   * limit（2026-12-01）：加默认上限 200。原实现全量读——长期用户的 topic 数
+   * 会持续增长，而渲染层只取前 12 条，等于每次注入都为用不上的行付 DB/内存成本。
+   */
+  getActiveUnderstandings(actorId: string, limit = 200): UnderstandingNote[] {
     if (!actorId) return [];
     const rows = this.db
       .prepare(
         `SELECT * FROM user_understanding
          WHERE actor_id = ? AND status = 'active'
-         ORDER BY last_confirmed_at DESC`,
+         ORDER BY last_confirmed_at DESC
+         LIMIT ?`,
       )
-      .all(actorId) as UnderstandingRow[];
+      .all(actorId, Math.max(1, Math.floor(limit))) as UnderstandingRow[];
     return rows.map(toNote);
   }
 
@@ -251,6 +282,28 @@ export class UserUnderstandingStore {
    * 问句直接寻址：userText 含某理解的话题词（"我老婆是谁"→topic「老婆」）时
    * 返回对应当前理解，供注入块标记"本轮提问相关，基于此回答"。
    */
+  getPendingUnderstandings(actorId: string): UnderstandingNote[] {
+    return (this.db.prepare(`SELECT * FROM user_understanding WHERE actor_id = ? AND status = 'pending'
+      ORDER BY last_confirmed_at DESC LIMIT 100`).all(actorId) as UnderstandingRow[]).map(toNote);
+  }
+
+  getRevision(actorId: string): string {
+    return contentRevision(this.db.prepare(`SELECT id, status, note, kind, metadata_json FROM user_understanding
+      WHERE actor_id = ? ORDER BY id`).all(actorId));
+  }
+
+  /** The authenticated user confirms/rejects an exact reviewed statement, not an LLM guess. */
+  reviewPending(actorId: string, id: string, action: "confirm" | "reject", metadata: ClaimMetadata): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`SELECT * FROM user_understanding WHERE actor_id = ? AND id = ? AND status = 'pending'`).get(actorId, id) as UnderstandingRow | undefined;
+      if (!row) return false;
+      if (action === "confirm") this.applyUnderstanding({ actorId, topic: row.topic, note: row.note, kind: normalizeUnderstandingKind(row.kind), confidence: 1,
+        metadata: { ...metadata, scope: readClaimMetadata(row.metadata_json).scope }, sourceRef: "profile-manage:review" });
+      this.db.prepare(`UPDATE user_understanding SET status = 'reviewed', superseded_at = ?, superseded_by = ? WHERE id = ?`).run(new Date().toISOString(), action, id);
+      return true;
+    })();
+  }
+
   matchTopicsInText(actorId: string, text: string): UnderstandingNote[] {
     const t = text?.trim();
     if (!t) return [];
@@ -261,8 +314,7 @@ export class UserUnderstandingStore {
   }
 
   /** 某当前理解的演变历史（沿 superseded_by 链回溯，最新在前，limit 条） */
-  getHistoryFor(actorId: string, noteId: string, limit = 2): UnderstandingNote[] {
-    const out: UnderstandingNote[] = [];
+  getHistoryFor(actorId: string, noteId: string, limit = 2): UnderstandingNote[] {    const out: UnderstandingNote[] = [];
     let cursor: string | null = noteId;
     for (let i = 0; i < limit; i++) {
       const row = this.db
@@ -277,6 +329,27 @@ export class UserUnderstandingStore {
       cursor = row.id;
     }
     return out;
+  }
+
+  /**
+   * 「每个新理解 → 它取代的最新一条旧理解」映射（一次性查询）。
+   * 与 `getHistoryFor(actorId, id, 1)` 等价，但把渲染期的 N 次查询压成 1 次。
+   * superseded_at 降序，故首见即最新。
+   */
+  private latestSupersededBy(actorId: string): Map<string, UnderstandingNote> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_understanding
+         WHERE actor_id = ? AND status = 'superseded' AND superseded_by IS NOT NULL
+         ORDER BY superseded_at DESC`,
+      )
+      .all(actorId) as UnderstandingRow[];
+    const map = new Map<string, UnderstandingNote>();
+    for (const row of rows) {
+      const successor = row.superseded_by!;
+      if (!map.has(successor)) map.set(successor, toNote(row));
+    }
+    return map;
   }
 
   /**
@@ -299,15 +372,18 @@ export class UserUnderstandingStore {
       notes = notes.filter((n) => wanted.has(normalizeTopic(n.topic)));
     }
     if (notes.length === 0) return null;
+    // 一次拉齐本 actor 的「被取代」行，替代逐条 getHistoryFor 的 N+1 查询
+    // （渲染最多 12 条，原实现就是 12 次独立 SQL）。
+    const previousBySuccessor = this.latestSupersededBy(actorId);
     const lines = notes.slice(0, 12).map((n) => {
       const confirmedAt = n.lastConfirmedAt.slice(5, 10).replace("-", "/");
       const grounded = groundedTopics?.has(normalizeTopic(n.topic))
         ? " ← 本轮提问相关，基于此理解回答"
         : "";
-      const history = this.getHistoryFor(actorId, n.id, 1);
+      const history = previousBySuccessor.get(n.id);
       const historyLine =
-        history.length > 0
-          ? `\n  理解演变：此前理解「${history[0]!.note}」（${history[0]!.lastConfirmedAt.slice(5, 10).replace("-", "/")}）`
+        history
+          ? `\n  理解演变：此前理解「${history.note}」（${history.lastConfirmedAt.slice(5, 10).replace("-", "/")}）`
           : "";
       return `- 关于「${n.topic}」：${n.note}（${confirmedAt} 确认）${grounded}${historyLine}`;
     });
@@ -332,7 +408,7 @@ export class UserUnderstandingStore {
     const kw = keyword?.trim().toLowerCase();
     if (!actor || !kw) return 0;
     const rows = this.db.prepare(
-      `SELECT id, topic, note FROM user_understanding WHERE actor_id = ? AND status = 'active'`,
+      `SELECT id, topic, note FROM user_understanding WHERE actor_id = ? AND status IN ('active','pending')`,
     ).all(actor) as Array<{ id: string; topic: string; note: string }>;
     const ids = rows.filter((r) => `${r.topic} ${r.note}`.toLowerCase().includes(kw)).map((r) => r.id);
     if (ids.length === 0) return 0;
@@ -347,6 +423,11 @@ export class UserUnderstandingStore {
   }
 
   /** actor 级清理（memory-clear-service 级联调用，隐私闭环） */
+  forgetSources(actorId: string, sourceRefs: string[]): number {
+    return this.db.transaction(() => sourceRefs.reduce((n, ref) => n +
+      this.db.prepare("DELETE FROM user_understanding WHERE actor_id=? AND source_ref=?").run(actorId, ref).changes, 0))();
+  }
+
   purgeActor(actorId: string): number {
     if (!actorId) return 0;
     return this.db
@@ -354,17 +435,93 @@ export class UserUnderstandingStore {
       .run(actorId).changes;
   }
 
-  stats(): { total: number; active: number; superseded: number } {
+  /**
+   * 理解变更溯源（用户可见的「你怎么知道我这个 / 什么时候改过」）。
+   *
+   * 返回被取代的旧理解，附上取代它的新理解正文与时间。这是理解档案
+   * 「可解释」的唯一数据面：只有演变记录能回答「为什么现在是这样」。
+   * limit 默认 20（面板展示用），上限 200 防全量拉取。
+   */
+  getChangeLog(
+    actorId: string,
+    opts?: { limit?: number; topic?: string },
+  ): Array<{
+    id: string;
+    topic: string;
+    note: string;
+    kind: UnderstandingKind;
+    supersededAt: string | null;
+    supersededBy: string | null;
+    /** 取代它的新理解正文；新理解已被再次取代或已删除时为 null */
+    successorNote: string | null;
+    sourceRef: string | null;
+  }> {
+    if (!actorId) return [];
+    const limit = Math.max(1, Math.min(Math.floor(opts?.limit ?? 20), 200));
+    const rows = this.db
+      .prepare(
+        `SELECT u.*, s.note AS successor_note
+         FROM user_understanding u
+         LEFT JOIN user_understanding s
+           ON s.id = u.superseded_by AND s.actor_id = u.actor_id
+         WHERE u.actor_id = ? AND u.status = 'superseded'
+           AND (? = '' OR u.topic = ?)
+         ORDER BY u.superseded_at DESC
+         LIMIT ?`,
+      )
+      .all(actorId, opts?.topic ?? "", opts?.topic ?? "", limit) as Array<
+      UnderstandingRow & { successor_note: string | null }
+    >;
+    return rows.map((row) => ({
+      id: row.id,
+      topic: row.topic,
+      note: row.note,
+      kind: normalizeUnderstandingKind(row.kind),
+      supersededAt: row.superseded_at,
+      supersededBy: row.superseded_by,
+      successorNote: row.successor_note ?? null,
+      sourceRef: row.source_ref,
+    }));
+  }
+
+  /**
+   * 状态计数（监控口径）。
+   *
+   * 2026-12-01 修正：原实现把 `superseded` 算成 `total - active`，于是 `pending`
+   * （待用户确认）与 `reviewed`（已人工审阅）都被计成「已被新理解取代」——两个完全
+   * 相反的语义。用它判断「理解是不是在反复改写」会得到虚高的结论。改为按状态分别
+   * 计数，并额外给出 pending，供「待确认积压」观测。
+   */
+  stats(): {
+    total: number;
+    active: number;
+    pending: number;
+    reviewed: number;
+    superseded: number;
+  } {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS total,
-                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active
+                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN status = 'reviewed' THEN 1 ELSE 0 END) AS reviewed,
+                SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded
          FROM user_understanding`,
       )
-      .get() as { total: number; active: number | null };
-    const total = row.total;
-    const active = row.active ?? 0;
-    return { total, active, superseded: total - active };
+      .get() as {
+      total: number;
+      active: number | null;
+      pending: number | null;
+      reviewed: number | null;
+      superseded: number | null;
+    };
+    return {
+      total: row.total,
+      active: row.active ?? 0,
+      pending: row.pending ?? 0,
+      reviewed: row.reviewed ?? 0,
+      superseded: row.superseded ?? 0,
+    };
   }
 }
 

@@ -1,5 +1,6 @@
 import { getDataDir } from "../../config/data-dir.js";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
+import { writeTextAtomic } from "../../storage/atomic-text.js";
 import { dirname, join } from "node:path";
 
 const PROFILE_FILENAME = "USER_PROFILE.md";
@@ -329,8 +330,7 @@ export class UserProfileStore {
     // 已有真实行时清占位行）+ 压缩器（同字段 latest-wins / 同句去重 / 分段限行），
     // 避免"同一句话被追加几十遍"把画像撑成流水账。
     const clean = compactProfileMarkdown(sanitizeProfileMarkdown(content.trim())).trim();
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, `${clean}\n`, "utf8");
+    await writeTextAtomic(path, `${clean}\n`);
   }
 
   /** 列出已有画像文件的 actor（启动存量净噪用；目录名即 actor 目录名） */

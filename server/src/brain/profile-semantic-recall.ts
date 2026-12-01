@@ -26,6 +26,8 @@
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { embedViaLocalEndpoint } from "../agentic-memory/local-embedding/local-embedding-endpoint.js";
 import type { StructuredFact } from "../agentic-memory/structured-fact-store.js";
+import { contentRevision } from "../agentic-memory/claim-metadata.js";
+import { cosineSimilarity } from "./profile-context-recall.js";
 
 export type SemanticFactHit = { field: string; score: number };
 
@@ -37,7 +39,7 @@ function numEnv(name: string, fallback: number): number {
 }
 
 /** 语义命中分数线（bge-small-zh 余弦：相关短文本对经验值 ≥0.5，无关 ~0.3） */
-const MIN_SCORE = numEnv("PROFILE_SEMANTIC_MIN_SCORE", 0.45);
+const MIN_SCORE = numEnv("PROFILE_SEMANTIC_MIN_SCORE", 0.58);
 /** 最多注入的字段数（命中再多也只取最相关的几行） */
 const TOP_K = Math.max(1, Math.floor(numEnv("PROFILE_SEMANTIC_TOP_K", 3)));
 /** 预取结果的时效：超过视为过期（query 每轮都变，正常轮内即取走） */
@@ -47,6 +49,8 @@ const LINE_VEC_CACHE_CAP = 1024;
 
 /** 画像行向量缓存：键 = 「字段：值」行文本（内容寻址，改值即换键） */
 const lineVecCache = new Map<string, number[]>();
+const embedders = new WeakMap<object, number>();
+let embedderSequence = 0;
 /** 预取结果缓存：actor → 本轮 query 的命中字段 */
 const recallCache = new Map<string, { query: string; fields: string[]; at: number }>();
 
@@ -63,24 +67,14 @@ function profileFactPool(actorId: string): StructuredFact[] {
   try {
     const store = getMemoryComponents().factStore;
     if (!store) return [];
-    const active = store.getActiveFacts(actorId, "user");
-    let past: StructuredFact[] = [];
-    try {
-      past = store.getPastFacts(actorId, undefined, "user");
-    } catch {
-      past = [];
-    }
-    return [...active, ...past];
+    return store.getRecallFacts(actorId, "user");
   } catch {
     return [];
   }
 }
 
 function cosine(a: number[], b: number[]): number {
-  let dot = 0;
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) dot += a[i] * b[i];
-  return dot;
+  return cosineSimilarity(a, b);
 }
 
 /**
@@ -95,6 +89,8 @@ export async function semanticRecallFactFields(
 ): Promise<SemanticFactHit[]> {
   const q = query.trim();
   if (!q || facts.length === 0) return [];
+  if (!embedders.has(embed)) embedders.set(embed, ++embedderSequence);
+  const vectorKey = (text: string) => `${embedders.get(embed)}:${text}`;
 
   // 行文本 =「字段：值」——字段名是语义钩子（生日/职业/居住地），值供实例对齐
   const lines = new Map<string, string>(); // lineText -> field
@@ -108,18 +104,18 @@ export async function semanticRecallFactFields(
   if (lines.size === 0) return [];
 
   const lineTexts = [...lines.keys()];
-  const uncached = lineTexts.filter((t) => !lineVecCache.has(t));
+  const uncached = lineTexts.filter((t) => !lineVecCache.has(vectorKey(t)));
   const embedded = await embed([q, ...uncached]);
   if (!embedded || embedded.length !== 1 + uncached.length) return [];
   const qvec = embedded[0];
   uncached.forEach((text, i) => {
     const vec = embedded[1 + i];
-    if (Array.isArray(vec)) cacheLineVec(text, vec);
+    if (Array.isArray(vec)) cacheLineVec(vectorKey(text), vec);
   });
 
   const scored: SemanticFactHit[] = [];
   for (const [line, field] of lines) {
-    const vec = lineVecCache.get(line);
+    const vec = lineVecCache.get(vectorKey(line));
     if (!vec) continue;
     scored.push({ field, score: cosine(qvec, vec) });
   }
@@ -151,11 +147,13 @@ export async function prefetchProfileRecall(actorId: string, query: string): Pro
     const facts = profileFactPool(actorId);
     if (facts.length === 0) return;
     const hits = await semanticRecallFactFields(facts, q, embedViaLocalEndpoint);
-    recallCache.set(actorId, {
+    const key = contentRevision([actorId, q, getMemoryComponents().factStore?.getRevision(actorId)]);
+    recallCache.set(key, {
       query: q,
       fields: hits.map((h) => h.field),
       at: Date.now(),
     });
+    while (recallCache.size > 128) recallCache.delete(recallCache.keys().next().value!);
   } catch {
     // 预取失败不影响本轮：同步侧读不到缓存即退化
   }
@@ -166,7 +164,8 @@ export async function prefetchProfileRecall(actorId: string, query: string): Pro
  * 未命中返回空数组——本轮画像注入退化为「恒带称呼 + 字面命中」。
  */
 export function recallProfileFieldsSync(actorId: string, query: string): string[] {
-  const entry = recallCache.get(actorId);
+  const key = contentRevision([actorId, query.trim(), getMemoryComponents().factStore?.getRevision(actorId)]);
+  const entry = recallCache.get(key);
   if (!entry) return [];
   if (entry.query !== query.trim()) return [];
   if (Date.now() - entry.at > PREFETCH_TTL_MS) return [];

@@ -4,6 +4,7 @@ import { Bm25Index, buildToolSearchText, buildCharacterTrigrams } from "./bm25.j
 import { negativeMatch } from "./retrieval/hybrid-retrieval.js";
 import { getToolSearchConfig } from "./env.js";
 import { getToolIntentMetadata } from "./intent-metadata.js";
+import { getRegisteredToolSearchText } from "./search-text-registry.js";
 import { ToolEmbeddingIndex } from "./tool-embedding-index.js";
 import {
   buildEmbeddingViews,
@@ -87,13 +88,19 @@ export function buildDeferredCatalog(deferredTools: ChatCompletionTool[]): Defer
   const entries: DeferredToolEntry[] = deferredTools.filter(isFunctionTool).map((tool) => {
     const fn = tool.function;
     const { parameterNames, requiredParameters } = extractParameterSummary(fn.parameters);
+    // 展示 schema 已瘦身，检索必须用完整原文（复合工具在构建时注册了旁路文本）。
+    const searchDescription = getRegisteredToolSearchText(tool) ?? fn.description;
     const { text, aliases } = buildToolSearchText({
       name: fn.name,
-      description: fn.description,
+      description: searchDescription,
       parameters: fn.parameters,
     });
     const metadata = getToolIntentMetadata(fn.name);
-    const embeddingViews = buildEmbeddingViews(tool);
+    const embeddingViews = buildEmbeddingViews(
+      searchDescription && searchDescription !== fn.description
+        ? { ...tool, function: { ...fn, description: searchDescription } }
+        : tool,
+    );
     return {
       registryName: fn.name,
       tool,

@@ -1,4 +1,5 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
+import { AGENT_BROWSER_ACTIONS } from "./action-manifest.js";
 
 /**
  * Agent 虚拟浏览器能力 —— ChatCompletionTool schema（复合工具，单入口）。
@@ -48,17 +49,7 @@ export const AGENT_BROWSER_CHAT_TOOLS: ChatCompletionTool[] = [
         properties: {
           action: {
             type: "string",
-            enum: [
-              "open",
-              "click",
-              "type",
-              "scroll",
-              "extract_text",
-              "screenshot",
-              "wait_for",
-              "close",
-              "handoff",
-            ],
+            enum: AGENT_BROWSER_ACTIONS,
             description: "要执行的浏览器动作。",
           },
           url: {

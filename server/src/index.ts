@@ -32,7 +32,7 @@ import {
   resolvePrimaryExternalModelBinding,
 } from "./external-model/index.js";
 import { createAppServices } from "./bootstrap/create-app-services.js";
-import { beginBoot, markBootDone } from "./bootstrap/boot-readiness.js";
+import { beginBoot, markBootDone, markBootStopping, measureBootStage } from "./bootstrap/boot-readiness.js";
 import { initializeRuntimeState } from "./bootstrap/initialize-runtime-state.js";
 import { logTravelSourceHealth } from "./skills/travel-planning/source-health-check.js";
 import { startOpenClawModelSyncWatcher } from "./services/openclaw-config-sync.js";
@@ -42,7 +42,7 @@ import {
 } from "./services/wechat-claw-bridge-service.js";
 import { isWechatClawFeatureEnabled } from "./services/openclaw-gateway-client.js";
 import { isTcpPortInUse } from "./utils/port-in-use.js";
-import { startAdaptiveConcurrency } from "./services/concurrency-limiter.js";
+import { startAdaptiveConcurrency, stopAdaptiveConcurrency } from "./services/concurrency-limiter.js";
 import { initResourcePool } from "./services/resource-pool.js";
 import { initClusterRouter } from "./services/cluster-router.js";
 import { resolveEmbeddingEndpoint } from "./services/openai-embedding-client.js";
@@ -120,7 +120,8 @@ if (externalChatProbe?.isEnabled()) {
   );
 }
 const socketFromParent = process.env.NEXTBOT_SOCKET_FROM_PARENT === "1";
-const services = await createAppServices({ socketMode: socketFromParent });
+beginBoot();
+const services = await measureBootStage("composition", () => createAppServices({ socketMode: socketFromParent }));
 if (socketFromParent) {
   // 端口由 supervisor 持有：把路由装好再通知它放连接，之后逐条喂 socket。
   await services.app.ready();
@@ -148,17 +149,15 @@ if (socketFromParent) {
 }
 
 // 端口先开：/health 立即可答（带 ready 标记），其余路由在就绪闸后放行；初始化失败则退出进程。
-beginBoot();
 try {
-  await initializeRuntimeState(services);
+  await measureBootStage("runtime-state", () => initializeRuntimeState(services));
 } catch (err) {
   services.app.log.error(
     `[boot] 运行状态初始化失败，进程退出：${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
   );
   process.exit(1);
-} finally {
-  markBootDone();
 }
+markBootDone();
 
 // ─── 旅游数据源启动自检（2026-10-27）：把「静默降级」变启动期显式告警 ───
 // 10-15 至 10-27 事故链（FSQ key 从未配置 / Nominatim 不可达 / 高德冒充国际地名）
@@ -222,7 +221,16 @@ const stopOpenClawModelSync = isWechatClawBridgeEnabled(process.env)
     })()
   : startOpenClawModelSyncWatcher(process.env);
 
+let shutdownStarted = false;
 const performShutdown = (): void => {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  markBootStopping();
+  const deadline = setTimeout(() => {
+    services.app.log.error("[shutdown] exceeded 15s drain deadline");
+    process.exit(1);
+  }, 15_000);
+  deadline.unref();
   // ─── Webhook: Agent 下线事件（通过 HookBus 自动外推） ───
   services.hookBus.emit("agent.offline", {
     port: runtime.port,
@@ -230,16 +238,16 @@ const performShutdown = (): void => {
     timestamp: new Date().toISOString(),
   });
   // 统一记忆写入者：关停前尽力补一次候选整合（队列已持久化，失败也不丢数据）
-  void import("./services/memory-consolidation-service.js").then(
-    ({ getMemoryConsolidationService }) => {
-      getMemoryConsolidationService()?.flushAll().catch(() => {});
-    },
-  );
+  const flushMemory = async () => {
+    const { getMemoryConsolidationService } = await import("./services/memory-consolidation-service.js");
+    await getMemoryConsolidationService()?.flushAll();
+  };
   services.webhookService.stop();
   stopClientUpdatePusher();
   stopOpenClawModelSync();
   // 统一后台调度器：一次停掉全部已迁移的周期任务（错峰/降频调度的那些）。
   backgroundScheduler.stopAll();
+  stopAdaptiveConcurrency();
   // 重启预告（2026-11-18 手机端「老是重连」治理）：先广播一帧，再用
   // 1001(Going Away) + reason=server_restart 关闭全部 WS。客户端据此走 ~1s
   // 快重连，不会把这次发版当成网络故障按 2s→30s 指数退避干等。
@@ -258,8 +266,12 @@ const performShutdown = (): void => {
   } catch {
     /* 关闭广播失败不阻塞进程退出 */
   }
-  void devHttpsHandle?.close();
-  void services.app.close().finally(() => process.exit(0));
+  void Promise.allSettled([flushMemory(), devHttpsHandle?.close(), services.app.close()]).then(results => {
+    clearTimeout(deadline);
+    const failures = results.filter(result => result.status === "rejected");
+    for (const failure of failures) services.app.log.error(failure, "[shutdown] resource cleanup failed");
+    process.exit(failures.length ? 1 : 0);
+  });
 };
 shutdown = performShutdown;
 process.once("SIGINT", performShutdown);

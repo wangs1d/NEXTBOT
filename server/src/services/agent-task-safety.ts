@@ -8,7 +8,7 @@
 import type { SafetyCheckResult } from "./agent-task-types.js";
 import { AuditService } from "./audit-service.js";
 import { classifyFeatureByName } from "../catalog/class-map.js";
-import { resolveEffectiveToolName } from "../external-model/composite-chat-tools.js";
+import { getCompositeCapability, isCompositeToolName, resolveCompositeActionDetailed, resolveEffectiveToolName } from "../external-model/composite-chat-tools.js";
 
 // --------------------------------------------------------------------------- //
 // 正则规则集合
@@ -209,6 +209,12 @@ export class AgentTaskSafety {
     // 复合工具按 action 解析成真实执行器名再判定：ride_hailing+book 必须与
     // ride_hailing.book 同档（两阶段/审批），而 quote/status 等只读分支不被族名连坐。
     const effectiveName = resolveEffectiveToolName(toolName, args);
+    if (isCompositeToolName(toolName)) {
+      const resolution = resolveCompositeActionDetailed(toolName, args);
+      if (resolution.status !== "resolved") return {
+        isHighRisk: true, action: "deny", reason: resolution.reason, matchedRule: "CAPABILITY:unresolved_action",
+      };
+    }
 
     // 1. 绝对禁止规则优先(即使审批也拒)
     for (const rule of DENIED_ACTIONS) {
@@ -243,6 +249,11 @@ export class AgentTaskSafety {
         // match 异常,跳过该规则
       }
     }
+
+    const capability = getCompositeCapability(toolName, args);
+    if (capability?.approval === "required") return {
+      isHighRisk: true, action: "require_approval", reason: `动作 ${capability.effectiveTool} 需要用户批准`, matchedRule: "CAPABILITY:approval_required",
+    };
 
     // 3. 默认放行(工具暴露范围已由 provider 基于 streamOpts 控制)
     return {

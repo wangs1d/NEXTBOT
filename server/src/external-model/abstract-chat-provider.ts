@@ -30,6 +30,7 @@ import {
   preparePromptCachePlan,
 } from "./prefix-cache.js";
 import { fingerprintRequestHead, reportPrefixWatchOutcome } from "./prefix-watchdog.js";
+import { recordTiming } from "../runtime/performance-metrics.js";
 import { recordThinkingLatency, effortSentFrom } from "./thinking-policy.js";
 import { resolveChatToolPlanForStream } from "./resolve-chat-tools.js";
 // 从 agent-gateway 具体模块导入而非 gateway/index 大桶——基类模块经桶文件
@@ -512,6 +513,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
             signal: effectiveStreamOpts.signal,
             audit: {
               sessionId,
+              traceId: effectiveStreamOpts.traceId,
               // 计划主键由 agent-core 下发（工具层写入用的同一个会话键）；缺省回落 sessionId
               planKey: effectiveStreamOpts.planSessionKey ?? sessionId,
               // B1 stage 打标：任务面透传 task_plane_*；缺省 = 前台工具循环 main_chat_tools
@@ -671,6 +673,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
       {
         const ttft = (timingFirstDelta ?? timingFirstRaw);
         if (ttft !== null && Number.isFinite(ttft)) {
+          recordTiming("provider.ttft", ttft - timingStart);
           recordThinkingLatency({
             providerId: this.id,
             model,

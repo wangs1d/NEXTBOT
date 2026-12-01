@@ -9,7 +9,7 @@
 import { resolveActorId } from "../agent/actor-id.js";
 import { primarySubjectOf } from "../proactivity/discovery-layer.js";
 import type { ScheduleAssertionStore } from "../proactivity/branches/schedule-assertion-store.js";
-import { repeatRuleFromRecurrence, type ScheduleRecurrence } from "../services/alarm-clock/alarm-intent.js";
+import { hasImperativeAlarmRequest, repeatRuleFromRecurrence, type ScheduleRecurrence } from "../services/alarm-clock/alarm-intent.js";
 import type { AlarmClockService } from "../services/alarm-clock/alarm-clock-service.js";
 import type { ScheduleConflictService } from "../services/schedule-conflict-service.js";
 import { buildConflictToolResult, precheckCreateConflict } from "../services/schedule-conflict-service.js";
@@ -27,6 +27,7 @@ import {
 } from "../services/schedule-task-service.js";
 import { describeRule } from "../services/schedule-rule.js";
 import { toolResultFromScheduleParse } from "./schedule-create-guard.js";
+import { buildCreateDeliverySignal, type CreateDeliverySignal } from "./schedule-create-signal.js";
 import type { ToolContext, ToolRegistry } from "./tool-registry.js";
 
 /**
@@ -423,6 +424,8 @@ export function registerCalendarTools(
     timezone: string,
     summary: string,
     linkedAlarm: ReturnType<typeof createLinkedAlarmIfRequested> = null,
+    /** 确定性事实信号（2026-12-02）：见 tools/schedule-create-signal.ts。null = 无信息量。 */
+    signal: CreateDeliverySignal | null = null,
   ): Record<string, unknown> => ({
     ok: true,
     matched: true,
@@ -437,6 +440,10 @@ export function registerCalendarTools(
     ...(linkedAlarm
       ? { alarmId: linkedAlarm.alarmId, alarmNextFireAt: linkedAlarm.nextFireAt }
       : {}),
+    // 静默降级的根治（2026-12-02）：不再靠 schema 描述里的行为约束让模型"记得传
+    // alarmIntent"，而是把事实摆回执里——原句提到响铃但本次没建真闹钟时，模型
+    // 当轮就能自己补一次 create({alarmIntent:true}) 或如实转述"已按弹窗提醒"。
+    ...(signal ? { deliverySignal: signal } : {}),
     title: task.reminderMessage || task.title,
     shortTitle: task.shortTitle,
     kind: task.kind,
@@ -501,8 +508,10 @@ export function registerCalendarTools(
       const payload = buildScheduleCreateInput(draft, sessionId, tz);
       const task = await scheduleTaskService.createTask(payload);
       const linkedAlarm = createLinkedAlarmIfRequested(getAlarmClockService, {
-        // 睡觉叫醒判定唯一来源 = 模型填的 alarmIntent（schema 字段），服务端不做文本猜测
-        alarmIntent: input.alarmIntent === true,
+        // 判定权分层（2026-12-02）：① 明确祈使响铃句（「定个8点的闹钟」「叫我起床」）
+        // 由服务端直建本地闹钟——消除漏传后的第二轮回程；② 其余仍归模型的
+        // alarmIntent 字段；③ 模糊提及靠回执 deliverySignal 自纠兜底。
+        alarmIntent: input.alarmIntent === true || hasImperativeAlarmRequest(context.userText ?? text),
         label:
           draft.shortTitle?.trim() ||
           draft.title?.trim() ||
@@ -520,6 +529,14 @@ export function registerCalendarTools(
         tz,
         draft.kind === "reminder" ? "提醒已写入日程" : "日程已写入",
         linkedAlarm,
+        // 交付事实（2026-12-02）：原句里的响铃词 + 是否真建闹钟。
+        // text 路径的时间必然来自原句解析，无需 timeNotInUserText 标记。
+        buildCreateDeliverySignal({
+          userText: context.userText,
+          parsedText: text,
+          alarmIntent: input.alarmIntent === true,
+          realAlarmCreated: linkedAlarm != null,
+        }),
       );
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -609,7 +626,8 @@ export function registerCalendarTools(
           remindBeforeMinutes,
         });
         const linkedAlarm = createLinkedAlarmIfRequested(getAlarmClockService, {
-          alarmIntent: input.alarmIntent === true,
+          // 同 text 路径：明确祈使响铃句服务端直建（见上方判定分层注释）。
+          alarmIntent: input.alarmIntent === true || hasImperativeAlarmRequest(context.userText),
           label: shortTitle || task.shortTitle || task.reminderMessage || task.title || description,
           runAt: task.nextRunAt ?? runAt,
           recurrence,
@@ -617,7 +635,20 @@ export function registerCalendarTools(
           actorId: sessionId,
         });
         await linkAlarmToTask(task.taskId, linkedAlarm);
-        return buildCreateResponse(task, timezone, "提醒已写入日程", linkedAlarm);
+        return buildCreateResponse(
+          task,
+          timezone,
+          "提醒已写入日程",
+          linkedAlarm,
+          // 结构化路径：runAt 来自模型参数。用户本轮原句没有任何时间表达时给出
+          // timeNotInUserText 事实——时间大概率是猜的，交给模型决定追问还是确认。
+          buildCreateDeliverySignal({
+            userText: context.userText,
+            alarmIntent: input.alarmIntent === true,
+            realAlarmCreated: linkedAlarm != null,
+            timeFromModel: true,
+          }),
+        );
       }
       if (kindRaw === "weather_brief") {
         const task = await scheduleTaskService.createTask({

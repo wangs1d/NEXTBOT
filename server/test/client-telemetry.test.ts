@@ -16,6 +16,7 @@ process.env.NEXTBOT_DATA_DIR = mkdtempSync(join(tmpdir(), "client-telemetry-"));
 process.env.ADMIN_UPLOAD_TOKEN = "test-admin-token";
 
 import { registerClientTelemetryRoutes } from "../src/routes/http/client-telemetry.js";
+import { runtimePerformanceSnapshot } from "../src/runtime/performance-metrics.js";
 
 const ADMIN = { "x-admin-token": "test-admin-token" };
 
@@ -116,4 +117,26 @@ test("管理端列表要凭证：无 token 401，提交通道保持开放", asyn
   assert.equal(anon.statusCode, 401);
   const submitted = await boot(app, { installId: "inst_open_post", bootStatus: "notBundled" });
   assert.equal(submitted.statusCode, 200);
+});
+
+test("聊天时延只聚合已知阶段的有限数值；trace 放关联字段而不是指标标签", async () => {
+  const app = makeApp();
+  try {
+    const response = await app.inject({ method:"POST", url:"/api/telemetry/events", payload: {
+      installId:"inst_chat_timing", events:[
+        {name:"chat_turn_timing", at:Date.now(), deliveryId:"client-message-123", props:{stage:"received", ms:42}},
+        {name:"chat_turn_timing", at:Date.now(), props:{stage:"unexpected", ms:1}},
+        {name:"chat_turn_timing", at:Date.now(), props:{stage:"visible", ms:-1}},
+      ],
+    }});
+    assert.equal(response.statusCode,200);
+    const metrics = runtimePerformanceSnapshot().timingsMs;
+    assert.equal(metrics["client.received"].p50,42);
+    assert.equal(metrics["client.unexpected"],undefined);
+    assert.equal(metrics["client.visible"],undefined);
+    assert.equal((await app.inject("/api/admin/telemetry/events")).statusCode,401);
+    const summary = await app.inject({url:"/api/admin/telemetry/events?name=chat_turn_timing",headers:ADMIN});
+    assert.equal(summary.statusCode,200);
+    assert.ok(summary.json().rows.some((row: {name:string}) => row.name === "chat_turn_timing"));
+  } finally { await app.close(); }
 });

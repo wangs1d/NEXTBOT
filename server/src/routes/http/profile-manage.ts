@@ -1,4 +1,8 @@
 import type { FastifyInstance } from "fastify";
+import { randomUUID } from "node:crypto";
+import { makeEvidence, type ClaimMetadata } from "../../agentic-memory/claim-metadata.js";
+import { profileRecallRevision } from "../../brain/profile-context-recall.js";
+import { readMemoryInjectionTrace } from "../../agent/memory-injection-trace.js";
 import { readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
@@ -13,6 +17,11 @@ const SECTION_TITLE_TO_KEY: Record<string, string> = {
   备注: "note",
 };
 
+function manualClaim(text: string, changeKind: "update" | "correction" = "update"): ClaimMetadata {
+  const evidence = makeEvidence({ id: `profile-manage:${randomUUID()}`, text, sourceRef: "profile-manage:user-edit", observedAt: new Date().toISOString(), role: "user" }, text);
+  return { epistemicStatus: "self_reported", verification: "grounded", evidence: evidence ? [evidence] : [], changeKind, usagePolicy: "background" };
+}
+
 /**
  * 「它眼里的你」记忆管理 API（2026-09-29 P0-1，对标 ChatGPT Saved Memories）：
  * 用户可见、可改、可删自己的画像行。理解档案/事实库 v1 只读展示（它们自带
@@ -20,14 +29,14 @@ const SECTION_TITLE_TO_KEY: Record<string, string> = {
  */
 export function registerProfileManageRoutes(app: FastifyInstance): void {
   app.get("/api/profile/manage", async (request, reply) => {
-    const query = request.query as { actorId?: string };
+    const query = request.query as { actorId?: string; sessionId?: string };
     const actorId = String(query.actorId ?? "").trim();
     if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
 
     const store = new UserProfileStore();
     const markdown = await new UserProfileAggregator().readProfile(actorId);
     const meta = await readProfileMeta(actorId);
-    const metaByLine = new Map(meta.map((m) => [m.line, m]));
+    const metaByLine = new Map(meta.map((m) => [`${m.section}:${m.line}`, m]));
 
     const sections = new Map<
       string,
@@ -36,27 +45,38 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     for (const { section, line } of parseProfileLines(markdown)) {
       const key = SECTION_TITLE_TO_KEY[section] ?? section;
       if (!sections.has(key)) sections.set(key, { key, title: section, lines: [] });
-      const m = metaByLine.get(line);
+      const m = metaByLine.get(`${section}:${line}`);
       sections.get(key)!.lines.push({
         text: line,
         lastConfirmedAt: m?.lastConfirmedAt ?? null,
         seenCount: m?.seenCount ?? 0,
+        metadata: m?.metadata ?? null,
       });
     }
 
     // 理解档案 / 事实库只读概览（库未装配时为空数组）
     let understandings: Array<Record<string, unknown>> = [];
     let facts: Array<Record<string, unknown>> = [];
+    let pendingClaims: Array<Record<string, unknown>> = [];
+    // 溯源（2026-12-01）：用户要能回答「这条是从哪来的、什么时候改过」。
+    // changes 是理解档案的演变记录，stats 是 active/pending/superseded 计数
+    // （pending 单独暴露——它是待确认积压，不是「已被推翻」）。
+    let understandingChanges: Array<Record<string, unknown>> = [];
+    let understandingStats: Record<string, number> | null = null;
     try {
       const { getMemoryComponents } = await import("../../agentic-memory/index.js");
       const components = getMemoryComponents();
       understandings = (components.understandingStore?.getActiveUnderstandings?.(actorId) ?? []).map(
-        (n) => ({ topic: n.topic, note: n.note, kind: n.kind }),
+        (n) => ({ id: n.id, topic: n.topic, note: n.note, kind: n.kind, confidence: n.confidence, metadata: n.metadata, lastConfirmedAt: n.lastConfirmedAt, createdAt: n.createdAt, sourceRef: n.sourceRef }),
       );
       facts = (components.factStore?.getActiveFacts?.(actorId) ?? []).map((f) => ({
         field: f.field,
         value: f.value,
+        id: f.id, metadata: f.metadata, confidence: f.confidence, temporal: f.temporal, confirmCount: f.confirmCount,
       }));
+      pendingClaims = (components.understandingStore?.getPendingUnderstandings(actorId) ?? []).map((n) => ({ id: n.id, topic: n.topic, note: n.note, kind: n.kind, metadata: n.metadata }));
+      understandingChanges = (components.understandingStore?.getChangeLog?.(actorId, { limit: 20 }) ?? []) as unknown as Array<Record<string, unknown>>;
+      understandingStats = components.understandingStore?.stats?.() ?? null;
     } catch {
       /* 记忆系统未启用 → 空概览 */
     }
@@ -78,6 +98,10 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       understandings,
       facts,
       pendingTurns,
+      pendingClaims,
+      understandingChanges,
+      understandingStats,
+      injectionTrace: query.sessionId ? readMemoryInjectionTrace(actorId, query.sessionId, profileRecallRevision(actorId)) : null,
     };
   });
 
@@ -106,6 +130,7 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       {
         op: op as "ADD" | "UPDATE" | "DELETE",
         section: section as "basic" | "interest" | "communication" | "note",
+        metadata: manualClaim(line || `删除：${match}`, op === "UPDATE" ? "correction" : "update"),
         ...(line ? { line } : {}),
         ...(match ? { match } : {}),
       },
@@ -144,12 +169,31 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       return reply.code(503).send({ ok: false, error: "事实库未装配（记忆系统未启用）" });
     }
     const result = factStore.applyFact(
-      { actorId, entity: "user", field, value, confidence: 1.0 },
+      { actorId, entity: "user", field, value, confidence: 1.0, sourceRef: "profile-manage:user-edit", metadata: manualClaim(`${field}：${value}`, body.changeKind === "correction" ? "correction" : "update") },
       "ProfileManageRoute",
     );
     if (!result) {
       return reply.code(400).send({ ok: false, error: "字段或值不合法（值过长/字段未识别）" });
     }
-    return { ok: true, changed: result.changed, field, value };
+    await new UserProfileAggregator().reconcileProfileFieldAuthority(actorId);
+    if (result.changed && result.previous.length) {
+      const { getMemoryLifecycleService } = await import("../../agentic-memory/memory-lifecycle-controller.js");
+      await getMemoryLifecycleService().execute({ actorId, intent: "supersede", target: { kind: "fact_field", field, newValue: value, previousValues: result.previous.map((fact) => fact.value) }, reason: "user_profile_edit" });
+    }
+    return { ok: true, changed: result.changed, field, value, metadata: result.fact.metadata };
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/claim/review", async (request, reply) => {
+    const body = request.body ?? {};
+    const actorId = String(body.actorId ?? "").trim();
+    const id = String(body.id ?? "").trim();
+    const action = body.action;
+    if (!actorId || !id || !["confirm", "reject"].includes(String(action))) return reply.code(400).send({ ok: false, error: "actorId/id/action required" });
+    const { getMemoryComponents } = await import("../../agentic-memory/index.js");
+    const store = getMemoryComponents().understandingStore;
+    const pending = store?.getPendingUnderstandings(actorId).find((note) => note.id === id);
+    if (!pending) return reply.code(404).send({ ok: false, error: "待核实记录不存在或已处理" });
+    const changed = store!.reviewPending(actorId, id, action as "confirm" | "reject", manualClaim(pending.note));
+    return { ok: changed };
   });
 }

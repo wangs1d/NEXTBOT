@@ -68,6 +68,8 @@ const PUBLIC_EXACT_PATHS = new Set([
   "/beta",
   "/favicon.ico",
   "/health",
+  "/health/live",
+  "/health/ready",
   "/brain/health",
   "/system/upstream-health", // 运维探活：只出上游模型状态，不含用户数据
   // ① 凭证获取链（绑定码一次性、注册须邮箱 OTP，均在路由内自门禁）

@@ -11,7 +11,7 @@ import { NarrativeMemoryFacade } from "../src/services/narrative-memory-port.js"
 import { NightlyMemoryTaskService } from "../src/services/nightly-memory-task-service.js";
 import { initDailyJournalService } from "../src/services/daily-journal-service.js";
 
-const ACTOR = "e2e-truth-user";
+const ACTOR = "truth-user";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**

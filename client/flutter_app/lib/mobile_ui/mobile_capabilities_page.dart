@@ -7,8 +7,10 @@ import "../core/services/alarm_access_service.dart";
 import "../core/services/call_log_access_service.dart";
 import "../core/services/model_api_tester.dart";
 import "../core/services/sms_access_service.dart";
+import "../core/services/phone_bridge_service.dart";
 import "../features/alarm/alarm_engine.dart";
 import "mobile_glass.dart";
+import "mobile_page_cache.dart";
 import "mobile_theme.dart";
 
 /// 手机端「能力连接」页。
@@ -52,6 +54,10 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   bool _alarmBatteryIgnored = true;
 
   Map<String, dynamic> _mailStatus = <String, dynamic>{};
+
+  /// 邮箱状态是否已就绪（缓存或网络任一来源到达）。与 [_ready] 分离：
+  /// 邮箱走网络，不让它拖住本地权限卡片的转圈门。
+  bool _mailReady = false;
   bool _mailExpanded = false;
   bool _mailSaving = false;
   bool _mailObscure = true;
@@ -79,33 +85,73 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   }
 
   Future<void> _refresh() async {
-    final bool sms = await SmsAccessService.instance.isGranted();
-    final bool smsForever = await SmsAccessService.instance.isPermanentlyDenied();
-    final bool call = await CallLogAccessService.instance.isGranted();
-    final bool callForever =
-        await CallLogAccessService.instance.isPermanentlyDenied();
-    final bool alarmSupported = AlarmAccessService.instance.isSupported;
-    final bool alarm = await AlarmAccessService.instance.isGranted();
-    final bool alarmBattery =
-        await AlarmAccessService.instance.isBatteryOptimizationIgnored();
-    final Map<String, dynamic> mail = await MailWatchApi.status();
+    // 六项本地权限检查并行拉起：都是毫秒级 platform channel，决定整页转圈门。
+    // 邮箱状态是网络请求（超时上限 5s），不进这道门——否则网络一慢，
+    // 已连接的短信/通话/闹钟也跟着全页转圈（2026-12-01 根因修复）。
+    final List<bool> local = await Future.wait(<Future<bool>>[
+      SmsAccessService.instance.isGranted(),
+      SmsAccessService.instance.isPermanentlyDenied(),
+      CallLogAccessService.instance.isGranted(),
+      CallLogAccessService.instance.isPermanentlyDenied(),
+      AlarmAccessService.instance.isGranted(),
+      AlarmAccessService.instance.isBatteryOptimizationIgnored(),
+    ]);
     if (!mounted) return;
+    final bool alarm = local[4];
     // 权限从未授予翻到已授予（用户刚在系统设置里开了精确闹钟）→ 必须全量
     // 重排：存量闹钟此前被原生降级成 setWindow(±10min)，不重排就一直不准。
     // 只在「本次进入页面时未授予、这次查到已授予」时触发，避免每次回前台空跑。
     final bool alarmJustGranted = _ready && !_alarmGranted && alarm;
     setState(() {
-      _smsGranted = sms;
-      _smsForever = smsForever;
-      _callGranted = call;
-      _callForever = callForever;
-      _alarmSupported = alarmSupported;
+      _smsGranted = local[0];
+      _smsForever = local[1];
+      _callGranted = local[2];
+      _callForever = local[3];
+      _alarmSupported = AlarmAccessService.instance.isSupported;
       _alarmGranted = alarm;
-      _alarmBatteryIgnored = alarmBattery;
-      _mailStatus = mail;
+      _alarmBatteryIgnored = local[5];
       _ready = true;
     });
     if (alarmJustGranted) unawaited(AlarmEngine.instance.rescheduleAll());
+    unawaited(PhoneBridgeService.instance.refreshCapabilities());
+    unawaited(_refreshMail());
+  }
+
+  /// 邮箱状态：缓存先上屏（秒进），网络后台静默刷新。
+  ///
+  /// 首次进入无缓存时，邮箱卡片右侧短暂转圈只影响自己这一张卡片；
+  /// 刷新失败（ok:false）保留当前/缓存状态，不把已连接回显冲掉。
+  Future<void> _refreshMail() async {
+    final Map<String, dynamic>? cached =
+        await MobilePageCache.instance.read("mail-watch-status");
+    if (!mounted) return;
+    if (cached != null) {
+      setState(() {
+        _mailStatus = cached;
+        _mailReady = true;
+      });
+    }
+    final Map<String, dynamic> mail = await MailWatchApi.status();
+    if (!mounted) return;
+    if (mail["ok"] != false) {
+      final Map<String, dynamic> st = _unwrapMailStatus(mail);
+      MobilePageCache.instance.write("mail-watch-status", st);
+      setState(() {
+        _mailStatus = st;
+        _mailReady = true;
+      });
+    } else if (!_mailReady) {
+      setState(() => _mailReady = true);
+    }
+  }
+
+  /// 服务端多租户改造后响应是 { ok, actorId, status: {...} } 包装结构，
+  /// 本页状态字段（running/user）都在内层 status 里。缓存落的是解包后的
+  /// 内层，旧缓存如果存的是包装结构也在这里兼容解包。
+  Map<String, dynamic> _unwrapMailStatus(Map<String, dynamic> res) {
+    final Object? inner = res["status"];
+    if (inner is Map<String, dynamic>) return inner;
+    return res;
   }
 
   Future<void> _connectSms() async {
@@ -120,6 +166,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _smsForever = forever;
     });
     // 永久拒绝后再弹窗无效，只能去系统设置
+    unawaited(PhoneBridgeService.instance.refreshCapabilities());
     if (!ok && forever) await SmsAccessService.instance.openSettings();
   }
 
@@ -136,6 +183,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _callForever = forever;
     });
     if (!ok && forever) await CallLogAccessService.instance.openSettings();
+    unawaited(PhoneBridgeService.instance.refreshCapabilities());
   }
 
   /// 闹钟授权：精确闹钟是系统特殊权限，无法用运行时弹窗申请，只能跳系统
@@ -175,9 +223,15 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     final Map<String, dynamic> status = await MailWatchApi.status();
     if (!mounted) return;
     final bool ok = saved["ok"] != false;
+    Map<String, dynamic> st = const <String, dynamic>{};
+    if (status["ok"] != false) st = _unwrapMailStatus(status);
+    if (ok && st.isNotEmpty) {
+      MobilePageCache.instance.write("mail-watch-status", st);
+    }
     setState(() {
       _mailSaving = false;
-      _mailStatus = status;
+      _mailReady = true;
+      if (st.isNotEmpty) _mailStatus = st;
       _mailMessageError = !ok;
       _mailMessage = ok
           ? (status["running"] == true ? "已接通，正在盯邮箱" : "授权码已保存，等待接通")
@@ -285,6 +339,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
               p,
               granted: _mailRunning,
               busy: false,
+              loading: !_mailReady,
               onTap: () => setState(() => _mailExpanded = !_mailExpanded),
               onGrantedTap: () => setState(() => _mailExpanded = !_mailExpanded),
             ),
@@ -306,14 +361,16 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
 
   /// 右侧状态区：未就绪转圈，已连接显示绿色对勾，否则是「连接」。
   /// [onGrantedTap] 用于已连接后仍可操作（邮箱换授权码），未传则已连接时不可点。
+  /// [loading] 覆盖全局就绪门（邮箱状态独立加载时用）。
   Widget _trailing(
     MobilePalette p, {
     required bool granted,
     required bool busy,
     required VoidCallback onTap,
     VoidCallback? onGrantedTap,
+    bool loading = false,
   }) {
-    if (!_ready) {
+    if (!_ready || loading) {
       return SizedBox(
         width: 16,
         height: 16,

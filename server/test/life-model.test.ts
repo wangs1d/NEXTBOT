@@ -73,19 +73,22 @@ test("P0：实体物化 —— structured_facts 写非 user 主体 → life_enti
   const db = openAgenticSqlite(join(dir, "life.db"));
   const store = new LifeModelStore(db);
   const factStore = new StructuredFactStore(db);
-  // 复刻 create-app-services 的观察者接线
-  factStore.setEntityObserver((actorId, entity, seenAt, sourceRef) => {
-    store.upsertEntity({ actorId, kind: "person", canonicalName: entity, seenAt, confidence: 0.6, sourceRef: sourceRef ?? "structured_fact" });
+  // Production projects from the authority's durable outbox, not an old volatile observer.
+  const drain = () => factStore.projections.drain(async ({ payload: { fact } }) => {
+    if (fact.entity !== "user") store.upsertEntity({ actorId: fact.actorId, kind: "person", canonicalName: fact.entity,
+      seenAt: fact.updatedAt, confidence: 0.6, sourceRef: fact.sourceRef ?? "structured_fact" });
   });
   try {
     assert.equal(store.listEntities(ACTOR).length, 0, "写入前无实体");
     factStore.applyFact({ actorId: ACTOR, entity: "妈妈", field: "生日", value: "5月1日", sourceRef: "chat:t1" });
+    await drain();
     const entities = store.listEntities(ACTOR);
     assert.equal(entities.length, 1, "非 user 主体物化出 1 个实体");
     assert.equal(entities[0]!.canonicalName, "妈妈");
     assert.equal(entities[0]!.kind, "person");
     // user 主体不物化
     factStore.applyFact({ actorId: ACTOR, field: "称呼", value: "张三" });
+    await drain();
     assert.equal(store.listEntities(ACTOR).length, 1, "user 主体不物化");
   } finally {
     store.close();

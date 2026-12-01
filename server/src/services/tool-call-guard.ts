@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 
 import { classifyToolRisk, isSensitiveTool } from "./tool-risk.js";
 import { readJson, writeJson } from "../proactivity/persist-file.js";
+import { resolveCompositeCall, resolveEffectiveToolName } from "../external-model/composite-chat-tools.js";
 
 export type ToolGuardReplay = { result: Record<string, unknown>; enqueuedAt: number };
 
@@ -106,7 +107,9 @@ export class ToolCallGuard {
   }
 
   private key(actorId: string, tool: string, args: Record<string, unknown>): string {
-    return `${actorId}::${tool}::${stableStringify(args)}`;
+    const resolved = resolveCompositeCall(tool, args);
+    if (resolved?.ok) return `${actorId}::${resolved.capability.effectiveTool}::${stableStringify(resolved.input)}`;
+    return `${actorId}::${resolveEffectiveToolName(tool, args)}::${stableStringify(args)}`;
   }
 
   private appendAudit(rec: Record<string, unknown>): void {

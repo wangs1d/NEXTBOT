@@ -34,7 +34,9 @@ import { assertMemoryWriter } from "../memory/memory-authority.js";
 import { isEphemeralActorId } from "../agent/actor-id.js";
 import { isStructuredFactsEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
+import { MemoryProjectionOutbox } from "./memory-projection-outbox.js";
 import { tokenize } from "../services/memory-record-utils.js";
+import { contentRevision, independentEvidenceCount, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 
 /**
  * 事实时态（2026-10-19 时间锚定）：
@@ -57,6 +59,7 @@ export type PlanState = "pending" | "lapsed" | "confirmed";
 
 /** 单条结构化事实（当前值或历史值） */
 export interface StructuredFact {
+  metadata?: ClaimMetadata;
   id: string;
   actorId: string;
   /** 事实主体（缺省 "user"；预留家庭成员/设备等扩展） */
@@ -92,6 +95,7 @@ export interface StructuredFact {
 }
 
 interface FactRow {
+  metadata_json?: string | null;
   id: string;
   actor_id: string;
   entity: string;
@@ -114,6 +118,7 @@ interface FactRow {
 }
 
 export interface ApplyFactInput {
+  metadata?: ClaimMetadata;
   actorId: string;
   field: string;
   value: string;
@@ -151,6 +156,7 @@ function toFact(row: FactRow): StructuredFact {
   const temporal: FactTemporality =
     row.temporal === "past" ? "past" : row.temporal === "upcoming" ? "upcoming" : "current";
   return {
+    metadata: readClaimMetadata(row.metadata_json),
     id: row.id,
     actorId: row.actor_id,
     entity: row.entity,
@@ -241,7 +247,7 @@ export const PROFILE_FIELDS: readonly string[] = PROFILE_FIELD_ALIASES.map(
 export const PROFILE_FIELD_QUESTION_HINTS: ReadonlyArray<readonly [string, RegExp]> = [
   ["姓名", /(?:我|本人)(?:叫|名叫|名字叫|全名叫)(?:什么|啥|什么名字)|我的?(?:名字|姓名|全名)(?:是|叫|呢|？|\?|$)/],
   ["称呼", /(?:你|您)(?:都|总|还|就)?(?:叫|称呼)我(?:什么|啥)|怎么(?:称呼|叫)我/],
-  ["年龄", /(?:我|本人)(?:今年)?(?:几岁|多大|多少岁|多大年纪)|我的?(?:年龄|岁数|年纪)/],
+  ["年龄", /(?:我|本人)(?:今年|现在)?(?:几岁|多大|多少岁|多大年纪)|我的?(?:年龄|岁数|年纪)/],
   ["居住地", /(?:我|本人)(?:现在)?(?:住哪|住在哪|在哪住|住什么地方)|我的?(?:住址|居住地)/],
   ["职业", /(?:我|本人)(?:是)?(?:做什么|干什么)(?:工作|的)?|我的?(?:职业|工作)(?:是|呢|？|\?|$)/],
   ["生日", /(?:我|本人)(?:的)?生日|我(?:哪天|几号)生日|我(?:是)?哪年哪月(?:几号)?出生/],
@@ -443,6 +449,7 @@ export function inferValidRange(
 
 export class StructuredFactStore {
   private readonly db: SqliteDatabase;
+  readonly projections: MemoryProjectionOutbox<ApplyFactResult>;
   /**
    * 事实写入后的副作用钩子（装配层注入，只有一个）：实体物化与长尾事实入认知图
    * 都由它分发。判重/置信度/时态裁决都在这张表里做完，副作用只看到最终落库的那条，
@@ -480,6 +487,7 @@ export class StructuredFactStore {
         ON structured_facts(actor_id, entity, field, status);
     `);
     this.migrateTemporalColumns();
+    this.projections = new MemoryProjectionOutbox<ApplyFactResult>(this.db);
   }
 
   /**
@@ -524,6 +532,9 @@ export class StructuredFactStore {
         `ALTER TABLE structured_facts ADD COLUMN confirm_count INTEGER NOT NULL DEFAULT 1`,
       );
     }
+    if (!cols.has("metadata_json")) {
+      this.db.exec(`ALTER TABLE structured_facts ADD COLUMN metadata_json TEXT`);
+    }
     // 存量行回填结构化区间（尽力而为）：event_time 能解析就拆成 from/to，
     // 解析不了就留空——空格比编一个日期更诚实。
     const unparsed = this.db
@@ -549,6 +560,20 @@ export class StructuredFactStore {
       const tagStmt = this.db.prepare(`UPDATE structured_facts SET category = ? WHERE id = ?`);
       for (const row of untagged) tagStmt.run(taxonomyTagFor(row.field), row.id);
     }
+  }
+
+  /** Includes meaningful history, never a retracted claim or an explicitly forgotten value. */
+  getRecallFacts(actorId: string, entity = "user"): StructuredFact[] {
+    return (this.db.prepare(`SELECT * FROM structured_facts WHERE actor_id = ? AND entity = ?
+      AND status IN ('active','historical','superseded','planned','lapsed')
+      AND NOT (status = 'superseded' AND temporal = 'upcoming')
+      AND COALESCE(superseded_by, '') NOT IN ('forget','suppressed') ORDER BY updated_at DESC`)
+      .all(actorId, entity) as FactRow[]).map((row) => ({ ...toFact(row), temporal: row.status === "superseded" ? "past" as const : toFact(row).temporal }));
+  }
+
+  getRevision(actorId: string): string {
+    return contentRevision(this.db.prepare(`SELECT id, value, status, metadata_json, updated_at, valid_from, valid_to
+      FROM structured_facts WHERE actor_id = ? ORDER BY id`).all(actorId));
   }
 
   close(): void {
@@ -578,6 +603,7 @@ export class StructuredFactStore {
     // 会剥坏语义，LLM 抽取时改写成「职业:后端开发」才是正确姿势
     const value = input.value?.trim().replace(/\s+/g, " ");
     if (!actorId || !field || !value || value.length > 80) return null;
+    if (input.metadata && (input.metadata.verification !== "grounded" || input.metadata.epistemicStatus !== "self_reported")) return null;
     if (isEphemeralActorId(actorId)) return null;
     // 长尾不得占用档案字段名：同字段会触发 latest-wins 把权威值顶掉。
     if (isTailCategory(input.category) && PROFILE_FIELDS.includes(field)) return null;
@@ -605,6 +631,10 @@ export class StructuredFactStore {
         .all(actorId, entity, field) as FactRow[];
 
       const same = actives.find((r) => r.value === value);
+      if (same && temporal === "current" && input.metadata?.evidence.length &&
+          input.metadata.evidence.every((item) => readClaimMetadata(same.metadata_json).evidence.some((known) => known.sourceEventId === item.sourceEventId))) {
+        return { changed: false, fact: toFact(same), previous: [] };
+      }
 
       // ── 未来态通道（计划，不是事实）：只登记"用户说要做了"，绝不改现状 ──
       // 2026-10-19 证据门：计划到期也**不会**自动变成"已发生"——无证据的断言
@@ -632,10 +662,6 @@ export class StructuredFactStore {
             fact: toFact({ ...planned, updated_at: now, status: planned.status === "lapsed" ? "planned" : planned.status }),
             previous: [],
           };
-        }
-        if (same) {
-          // 计划值 = 现状值（"我下个月还住兴义"）：没有状态变化，只更新计划时点
-          return { changed: false, ignored: "upcoming", fact: toFact(same), previous: [] };
         }
         const planId = this.insertRow({
           actorId,
@@ -670,25 +696,14 @@ export class StructuredFactStore {
 
       // ── 历史陈述通道（时间认知核心）：只登记，绝不改现状 ──
       if (temporal === "past") {
-        // 与现状同值（"我以前就住兴义"）→ 只更新现状行的确认时间与事发时间
-        if (same) {
-          this.touchRow(same.id, now, confidence, eventTime, validFrom, validTo);
-          return {
-            changed: false,
-            ignored: "past",
-            fact: toFact({
-              ...same,
-              updated_at: now,
-              event_time: eventTime ?? same.event_time,
-            }),
-            previous: [],
-          };
-        }
+        // A statement about a past period is not independent evidence of the current state.
         // 同一历史值重复提及 → touch，不重复插行
         const dup = this.db
           .prepare(
             `SELECT * FROM structured_facts
-             WHERE actor_id = ? AND entity = ? AND field = ? AND value = ? AND status <> 'active'
+             WHERE actor_id = ? AND entity = ? AND field = ? AND value = ?
+               AND status = 'historical' AND temporal = 'past'
+               AND COALESCE(superseded_by, '') NOT IN ('forget','suppressed')
              ORDER BY updated_at DESC LIMIT 1`,
           )
           .get(actorId, entity, field, value) as FactRow | undefined;
@@ -742,7 +757,7 @@ export class StructuredFactStore {
             updated_at: now,
             event_time: eventTime ?? same.event_time,
             confidence: liftedConfidence,
-            confirm_count: same.confirm_count + 1,
+            confirm_count: same.confirm_count,
           }),
           previous: [],
         };
@@ -753,10 +768,10 @@ export class StructuredFactStore {
       const current = actives[actives.length - 1];
       if (
         current &&
-        confidence !== null &&
         current.confidence !== null &&
         current.confidence >= CONFIDENT_CURRENT_FLOOR &&
-        confidence < current.confidence - CONFIDENCE_OVERWRITE_MARGIN
+        (confidence ?? 0) < current.confidence - CONFIDENCE_OVERWRITE_MARGIN &&
+        input.metadata?.changeKind !== "correction"
       ) {
         return {
           changed: false,
@@ -787,17 +802,31 @@ export class StructuredFactStore {
         this.db
           .prepare(
             `UPDATE structured_facts
-             SET status = 'superseded', superseded_at = ?, superseded_by = ?,
+             SET status = ?, superseded_at = ?, superseded_by = ?,
                  valid_to = COALESCE(valid_to, ?)
              WHERE id = ? AND status = 'active'`,
           )
-          .run(now, id, closeAt, old.id);
+          .run(input.metadata?.changeKind === "correction" ? "retracted" : "superseded", now, id, closeAt, old.id);
       }
       const inserted = this.rowById(id);
       this.enforceCapacity(actorId);
       return { changed: true, fact: toFact(inserted), previous: actives.map(toFact).reverse() };
     });
-    const result = run();
+    const result = this.db.transaction(() => {
+      const result = run();
+      if (result.ignored === "low_confidence") return result;
+      const row = this.rowById(result.fact.id);
+      const metadata = mergeClaimMetadata(readClaimMetadata(row.metadata_json), input.metadata);
+      const confirmations = Math.max(1, independentEvidenceCount(metadata));
+      this.db.prepare(`UPDATE structured_facts SET metadata_json = ?, confirm_count = ?,
+        confidence = CASE WHEN ? >= ? THEN max(COALESCE(confidence, 0), ?) ELSE confidence END WHERE id = ?`)
+        .run(JSON.stringify(metadata), confirmations, confirmations, CONFIRM_LIFT_AT, CONFIRM_LIFT_FLOOR, row.id);
+      result.fact = toFact(this.rowById(row.id));
+      // This insert and the authority mutation share the SAME connection and
+      // outer transaction: either both survive a crash, or neither does.
+      this.projections.enqueue(actorId, result);
+      return result;
+    })();
     if (result && isTailCategory(result.fact.category)) this.enforceTailCapacity(actorId);
     // 写后副作用统一从这里分发（实体物化 + 长尾事实入认知图），裁决条件留在消费方。
     if (result && this.factObserver) {
@@ -818,6 +847,12 @@ export class StructuredFactStore {
   }
 
   /** 某 actor 出现过的全部非 user 事实主体（实体物化迁移用，幂等）。 */
+  isProjectionCurrent(fact: StructuredFact): boolean {
+    const row = this.db.prepare(`SELECT * FROM structured_facts WHERE id=? AND actor_id=?
+      AND status IN ('active','historical','planned','lapsed')`).get(fact.id, fact.actorId) as FactRow | undefined;
+    return !!row && row.updated_at === fact.updatedAt && row.value === fact.value;
+  }
+
   listFactEntities(actorId: string): string[] {
     if (!actorId) return [];
     const rows = this.db
@@ -868,18 +903,14 @@ export class StructuredFactStore {
       .prepare(
         `UPDATE structured_facts
          SET updated_at = ?,
-             confirm_count = confirm_count + 1,
-             confidence = CASE
-               WHEN confirm_count + 1 >= ? THEN max(COALESCE(confidence, 0), ?)
-               ELSE COALESCE(?, confidence)
-             END,
+             confidence = max(COALESCE(confidence, 0), COALESCE(?, 0)),
              event_time = COALESCE(?, event_time),
              valid_from = COALESCE(?, valid_from),
              valid_to = COALESCE(?, valid_to),
              observed_at = COALESCE(observed_at, ?)
          WHERE id = ?`,
       )
-      .run(now, CONFIRM_LIFT_AT, CONFIRM_LIFT_FLOOR, confidence, eventTime, validFrom, validTo, now, id);
+      .run(now, confidence, eventTime, validFrom, validTo, now, id);
     return this.rowById(id).confidence;
   }
 
@@ -1206,22 +1237,8 @@ export class StructuredFactStore {
     location: string | null | undefined,
     at?: string,
   ): StructuredFact[] {
-    const loc = location?.trim();
-    if (!loc) return [];
-    const confirmed: StructuredFact[] = [];
-    for (const plan of this.getPlannedFacts(actorId)) {
-      if (plan.field !== "居住地") continue; // 位置只能证明居住地类
-      // 双向包含：计划值"成都" ⊂ 定位"四川省成都市"；计划值"四川成都" ⊃ 定位"成都"
-      const hit = loc.includes(plan.value) || plan.value.includes(loc);
-      if (!hit) continue;
-      const res = this.confirmPlan(actorId, plan.field, {
-        became: "current",
-        evidenceRef: `location:${loc}`,
-        at,
-      });
-      if (res?.changed) confirmed.push(res.fact);
-    }
-    return confirmed;
+    // Presence is not residence. Only explicit user confirmation may promote a move.
+    return [];
   }
 
   /* ───────────────────── 结构化区间查询（双时态） ───────────────────── */
@@ -1261,6 +1278,7 @@ export class StructuredFactStore {
 
     const best = new Map<string, { row: FactRow; from: string }>();
     for (const row of rows) {
+      if (row.status === "retracted" || ["forget", "suppressed"].includes(row.superseded_by ?? "")) continue;
       const from = (row.valid_from ?? (row.observed_at ?? row.created_at).slice(0, 10)).slice(0, 10);
       const to = (row.valid_to ?? "9999-12-31").slice(0, 10);
       if (!(from <= day && day <= to)) continue;
@@ -1583,14 +1601,14 @@ export class StructuredFactStore {
         .prepare(
           `SELECT id FROM structured_facts
            WHERE actor_id = ? AND entity = ? AND field = ?
-             AND status IN ('active','planned','lapsed')`,
+             AND COALESCE(superseded_by, '') <> 'forget'`,
         )
         .all(actor, entity, canonical) as Array<{ id: string }>;
       if (actives.length === 0) return 0;
       const clear = this.db.prepare(
         `UPDATE structured_facts
          SET status = 'superseded', superseded_at = ?, superseded_by = 'forget'
-         WHERE id = ? AND status IN ('active','planned','lapsed')`,
+         WHERE id = ?`,
       );
       for (const row of actives) clear.run(now, row.id);
       return actives.length;
@@ -1639,9 +1657,32 @@ export class StructuredFactStore {
   /** actor 级清理（memory-clear-service 级联调用，隐私闭环） */
   purgeActor(actorId: string): number {
     if (!actorId) return 0;
+    this.projections.purgeActor(actorId);
     return this.db
       .prepare(`DELETE FROM structured_facts WHERE actor_id = ?`)
       .run(actorId).changes;
+  }
+
+  forgetSources(actorId: string, sourceRefs: string[]): number {
+    return this.db.transaction(() => {
+      let deleted = 0;
+      for (const ref of sourceRefs) deleted += this.db.prepare("DELETE FROM structured_facts WHERE actor_id=? AND source_ref=?").run(actorId, ref).changes;
+      // Outbox snapshots contain private values too; remove only matching jobs.
+      for (const row of this.db.prepare("SELECT id,payload FROM memory_projection_outbox WHERE actor_id=?").all(actorId) as Array<{ id: string; payload: string }>) {
+        const job = JSON.parse(row.payload) as ApplyFactResult;
+        if (sourceRefs.includes(job.fact.sourceRef ?? "")) {
+          this.db.prepare("DELETE FROM memory_projection_outbox WHERE id=?").run(row.id);
+        } else if (job.previous.some((fact) => sourceRefs.includes(fact.sourceRef ?? ""))) {
+          this.projections.enqueue(actorId, { ...job, previous: job.previous.filter((fact) => !sourceRefs.includes(fact.sourceRef ?? "")) });
+          this.db.prepare("DELETE FROM memory_projection_outbox WHERE id=?").run(row.id);
+        }
+      }
+      return deleted;
+    })();
+  }
+
+  factsForSources(actorId: string, sourceRefs: string[]): StructuredFact[] {
+    return sourceRefs.flatMap((ref) => (this.db.prepare("SELECT * FROM structured_facts WHERE actor_id=? AND source_ref=?").all(actorId, ref) as FactRow[]).map(toFact));
   }
 
   stats(actorId?: string): { total: number; active: number; superseded: number } {

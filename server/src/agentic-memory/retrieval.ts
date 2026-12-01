@@ -1,4 +1,6 @@
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "./memory-index.js";
+import { peekMemorySuppressionStore } from "./memory-suppression.js";
+import { memorySourceRefs } from "./memory-forget-closure.js";
 
 import {
   getAgenticMemoryTopK,
@@ -67,6 +69,16 @@ export interface AgenticMemoryCandidate {
 
 function itemSourceRole(item: Mem0SearchItem): MemorySourceRole {
   return normalizeMemorySourceRole(item.metadata?.sourceRole) ?? classifyMemorySourceRole(item.memory);
+}
+
+function visibleMemory(actorId: string, item: Mem0SearchItem): boolean {
+  const store = peekMemorySuppressionStore();
+  if (!store) return true;
+  if (store.isIdentityForgotten(actorId, "memory", item.id) || memorySourceRefs(item.metadata).some((ref) => store.isIdentityForgotten(actorId, "source", ref))) return false;
+  const record = item.metadata?.memoryRecord as { createdAt?: string } | undefined;
+  if (store.isBeforeActorClear(actorId, record?.createdAt ?? item.createdAt)) return false;
+  if (store.isForgotten(actorId, item.memory)) return false;
+  return !String(item.metadata?.factFields ?? "").split(",").filter(Boolean).some((field) => store.isFieldForgotten(actorId, field));
 }
 
 function contextMatches(
@@ -328,7 +340,7 @@ export class AgenticMemoryRetrievalService {
 
     const allowAssistant = isAssistantVoiceQuery(query);
     const items = this.filterArchived(result.results ?? []).filter(
-      (item) => allowAssistant || itemSourceRole(item) !== "assistant",
+      (item) => visibleMemory(actorId, item) && (allowAssistant || itemSourceRole(item) !== "assistant"),
     );
     if (!items.length) return "";
 
@@ -457,6 +469,7 @@ export class AgenticMemoryRetrievalService {
     const allowAssistant = isAssistantVoiceQuery(query);
     const items = this.filterArchived(result.results ?? []).filter(
       (item) =>
+        visibleMemory(actorId, item) &&
         contextMatches(item.metadata?.context, context) &&
         (allowAssistant || itemSourceRole(item) !== "assistant"),
     );

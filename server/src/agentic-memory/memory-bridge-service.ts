@@ -34,9 +34,12 @@ import type { Database as SqliteDatabase } from "better-sqlite3";
 import type { Mem0WrittenItem } from "./ingest.js";
 import type { AgenticMemoryCandidate } from "./retrieval.js";
 import type { FtsMemoryCandidate } from "./fts-store.js";
+import { prepareMemoryWrite } from "./write-policy.js";
+import { peekMemorySuppressionStore } from "./memory-suppression.js";
 import {
   getBridgeFusedTopK,
   getBridgeForgetSyncIntervalMin,
+  getForgetDeadLetterAfter,
   getMemoryFtsTopK,
   isMemoryBridgeEnabled,
 } from "./env.js";
@@ -71,6 +74,7 @@ export interface BridgeMem0Like {
 
 /** 认知图侧外观（HumanLikeMemoryService 结构兼容即可） */
 export interface BridgeGraphLike {
+  flushPersistence?(): Promise<void>;
   ingest(
     actorId: string,
     text: string,
@@ -135,6 +139,7 @@ export interface BridgeRetrievalLike {
 
 /** FTS 关键词路外观（AgenticMemoryFtsStore 结构兼容即可；P0 混合检索第三路） */
 export interface BridgeFtsLike {
+  remove?(memoryIds: string[]): unknown;
   search(
     actorId: string,
     query: string,
@@ -164,8 +169,9 @@ export interface FusedMemoryCandidate {
 export interface BridgeWriteResult {
   graphNodeId: string | null;
   mem0Items: Mem0WrittenItem[];
-  /** 两侧是否至少有一侧未抛错（false = 双写都失败，调用方不应丢弃原始流水） */
+  /** The entire configured write completed; partial success must remain retryable. */
   ok: boolean;
+  status?: "committed" | "projection_pending" | "rejected" | "failed";
   /** 同 actor 近期已写入相同内容，本次整笔跳过（未产生任何存储） */
   deduped?: boolean;
 }
@@ -176,6 +182,12 @@ export interface BridgeForgettingReport {
   deletedMem0: number;
   forgottenLinks: number;
   missingNodes: number;
+  failedDeletes?: number;
+  /**
+   * 连续失败达到阈值的 linkage 数（附 last_stage=delete_dead_letter）。
+   * 仍保留活跃、仍会重试——死信只用于告警与人工定位，不代表删除完成。
+   */
+  deadLettered?: number;
 }
 
 /** RRF 常数：越大排名差异对融合分影响越平缓 */
@@ -316,8 +328,7 @@ export class MemoryBridgeService {
    * Mem0 侧走 persistUnifiedExtraction 直存（infer:false，钩子携带 facts/
    * commitments/corrections），不再让 Mem0 二次 LLM 抽取。
    *
-   * 任一侧失败不回滚另一侧（记忆写入尽力而为），仅记录日志——两路本就是
-   * 冗余存储，单侧成功仍有召回价值。
+   * 任一侧失败不回滚已提交数据，但不发成功回执；上游保留任务补齐投影。
    */
   async writeUnified(
     actorId: string,
@@ -335,7 +346,14 @@ export class MemoryBridgeService {
     unified?: import("./unified-extractor.js").UnifiedExtraction,
   ): Promise<BridgeWriteResult> {
     const context = opts.context;
-    if (this.hasRecentWrite(actorId, text)) {
+    if (opts.record && peekMemorySuppressionStore()?.isBeforeActorClear(actorId, opts.record.createdAt)) {
+      return { graphNodeId: null, mem0Items: [], ok: true, status: "rejected" };
+    }
+    const prepared = prepareMemoryWrite(actorId, sourceId, text, unified);
+    unified = prepared.extraction;
+    const approvedText = prepared.text;
+    // Content-only dedupe must not swallow a new correction/forget command.
+    if (!unified && this.hasRecentWrite(actorId, text)) {
       return { graphNodeId: null, mem0Items: [], ok: true, deduped: true };
     }
     const record = opts.record ?? createMemoryRecord({
@@ -352,17 +370,22 @@ export class MemoryBridgeService {
       ...memoryRecordMetadata(record),
       ...(opts.sourceEventIds?.length ? { sourceEventIds: opts.sourceEventIds.join(",") } : {}),
     };
-    const baseMetadata = { highSignal: opts.highSignal, ...provenance };
+    const baseMetadata = {
+      highSignal: opts.highSignal, ...provenance,
+      ...(unified?.facts.length ? { factFields: [...new Set(unified.facts.map((f) => f.field))].join(",") } : {}),
+    };
     let graphNodeId: string | null = null;
     let graphFailed = false;
     try {
-      graphNodeId = await this.graph.ingest(actorId, text, sourceId, {
+      if (approvedText) graphNodeId = await this.graph.ingest(actorId, approvedText, sourceId, {
         context,
         metadata: baseMetadata,
         // 认知图有两个合法写者：本服务直接写（海马体路径）与桥接写入
         // （统一抽取产物一次落图+Mem0）。显式声明身份，契约才抓得到第三个。
         writer: "MemoryBridgeService",
       });
+      if (approvedText && !graphNodeId) graphFailed = true;
+      if (graphNodeId) await this.graph.flushPersistence?.();
     } catch (err) {
       graphFailed = true;
       console.error("[memory-bridge] 认知图写入失败（继续 Mem0 侧）:", err);
@@ -382,11 +405,11 @@ export class MemoryBridgeService {
           text,
           Object.keys(extraMetadata).length > 0 ? extraMetadata : undefined,
         );
-      } else {
+      } else if (approvedText) {
         mem0Items = await this.ingest.writeDecidedDetailed(
           actorId,
           sourceId,
-          text,
+          approvedText,
           context,
           opts.highSignal,
           Object.keys(extraMetadata).length > 0 ? extraMetadata : undefined,
@@ -411,11 +434,16 @@ export class MemoryBridgeService {
         console.error("[memory-bridge] 节点 metadata 回写失败:", err);
       }
       this.insertLink(actorId, record.sourceRef, graphNodeId, mem0Ids);
+      await this.graph.flushPersistence?.();
     }
 
-    const ok = !(graphFailed && mem0Failed);
-    if (ok) this.recordWrite(actorId, text, sourceId);
-    return { graphNodeId, mem0Items, ok };
+    const ok = !graphFailed && !mem0Failed;
+    if (ok && !prepared.rejected) this.recordWrite(actorId, text, sourceId);
+    return {
+      graphNodeId, mem0Items, ok,
+      status: !ok ? (graphNodeId ? "projection_pending" : "failed")
+        : prepared.rejected ? "rejected" : "committed",
+    };
   }
 
   private findNodeMem0Ids(actorId: string, nodeId: string): string[] {
@@ -434,6 +462,7 @@ export class MemoryBridgeService {
         .run(actorId, sourceRef, graphNodeId, toJsonColumn(mem0Ids) ?? "[]", nowIso());
     } catch (err) {
       console.error("[memory-bridge] bridge_links 写入失败:", err);
+      throw err;
     }
   }
 
@@ -450,6 +479,7 @@ export class MemoryBridgeService {
     if (!query) return [];
 
     const context = opts?.context ?? "main";
+    const topK = opts?.topK ?? getBridgeFusedTopK();
     const allowAssistant = isAssistantVoiceQuery(query);
     // 认知图 recall 的 limit 放宽到检索上限，保证两路候选池规模可比
     const [mem0Candidates, graphRecall] = await Promise.all([
@@ -465,7 +495,7 @@ export class MemoryBridgeService {
         )
         .catch(() => [] as AgenticMemoryCandidate[]),
       this.graph
-        .buildRecall(actorId, query, { context, crossDomain: true, detailLevel: "summary" })
+        .buildRecall(actorId, query, { context, crossDomain: true, detailLevel: "summary", limit: topK })
         .catch(() => ({ recalledNodeIds: [] as string[], confidence: 0, text: "" })),
     ]);
 
@@ -545,6 +575,7 @@ export class MemoryBridgeService {
         sourceRole?: MemorySourceRole;
       },
     ): void => {
+      if (peekMemorySuppressionStore()?.isForgotten(actorId, content)) return;
       const mergeKey = findMergeKey(content);
       // 键保持首次插入时的指纹（稳定），代表文本单独跟踪为更长一侧
       const key = mergeKey ?? fingerprintOf(content);
@@ -641,7 +672,7 @@ export class MemoryBridgeService {
   /**
    * 单轮遗忘同步：
    *   - 扫描未 tombstone 的 bridge_links；
-   *   - 节点缺失（图库清空/换库）→ 直接 tombstone，避免永久重扫；
+   *   - 节点缺失也清理关联索引；读取失败绝不能当作节点缺失；
    *   - 节点 stage ∈ {soft_deleted, hard_deleted} → 删除关联 Mem0 记忆，
    *     全部删除成功（或已不存在）后 tombstone；downranked/cold 不动 Mem0。
    */
@@ -657,24 +688,20 @@ export class MemoryBridgeService {
       actorId
         ? this.db
             .prepare(
-              `SELECT id, actor_id, graph_node_id, mem0_ids FROM bridge_links
+              `SELECT id, actor_id, graph_node_id, mem0_ids, source_ref FROM bridge_links
                WHERE forgotten_at IS NULL AND actor_id = ?`,
             )
             .all(actorId)
         : this.db
-            .prepare(`SELECT id, actor_id, graph_node_id, mem0_ids FROM bridge_links WHERE forgotten_at IS NULL`)
+            .prepare(`SELECT id, actor_id, graph_node_id, mem0_ids, source_ref FROM bridge_links WHERE forgotten_at IS NULL`)
             .all()
-    ) as Array<{ id: number; actor_id: string; graph_node_id: string; mem0_ids: string }>;
+    ) as Array<{ id: number; actor_id: string; graph_node_id: string; mem0_ids: string; source_ref: string }>;
 
     const nodesByActor = new Map<string, Map<string, string>>();
     const stageOf = (actor: string, nodeId: string): string | null => {
       let nodeMap = nodesByActor.get(actor);
       if (!nodeMap) {
-        try {
-          nodeMap = new Map(this.graph.getAllNodes(actor).map((n) => [n.id, n.deletionStage]));
-        } catch {
-          nodeMap = new Map();
-        }
+        nodeMap = new Map(this.graph.getAllNodes(actor).map((n) => [n.id, n.deletionStage]));
         nodesByActor.set(actor, nodeMap);
       }
       return nodeMap.get(nodeId) ?? null;
@@ -684,12 +711,9 @@ export class MemoryBridgeService {
       report.scannedLinks += 1;
       const stage = stageOf(row.actor_id, row.graph_node_id);
       if (stage === null) {
-        this.markForgotten(row.id, "node_missing");
         report.missingNodes += 1;
-        report.forgottenLinks += 1;
-        continue;
       }
-      if (stage !== "soft_deleted" && stage !== "hard_deleted") {
+      if (stage !== null && stage !== "soft_deleted" && stage !== "hard_deleted") {
         this.updateStage(row.id, stage);
         continue;
       }
@@ -699,29 +723,38 @@ export class MemoryBridgeService {
       for (const mem0Id of mem0Ids) {
         try {
           await this.memory.delete(mem0Id);
+          this.fts?.remove?.([mem0Id]);
           deleted += 1;
         } catch {
           // 单条删除失败不阻断：下一轮 sync 重试（forgotten_at 不落）
+          report.failedDeletes = (report.failedDeletes ?? 0) + 1;
         }
       }
       report.deletedMem0 += deleted;
       if (deleted === mem0Ids.length) {
-        this.markForgotten(row.id, stage);
+        this.markForgotten(row.id, stage ?? "node_missing");
         this.deleteFailures.delete(row.id);
         report.forgottenLinks += 1;
       } else {
-        // 删除连续失败封顶（Mem0 侧记录已不存在/Qdrant 短暂不可用等）：
-        // 3 轮失败后 tombstone，避免每轮 sync 永远重扫同一条
+        // 保留未完成 linkage；失败次数只用于告警，不把失败伪装成已删除。
         const failures = (this.deleteFailures.get(row.id) ?? 0) + 1;
-        if (failures >= 3) {
-          this.markForgotten(row.id, "delete_failed");
-          this.deleteFailures.delete(row.id);
-          report.forgottenLinks += 1;
+        this.deleteFailures.set(row.id, failures);
+        if (failures === 3) {
           console.warn(
-            `[memory-bridge] link#${row.id} 连续 ${failures} 轮删除失败，tombstone（last_stage=delete_failed）`,
+            `[memory-bridge] link#${row.id} deletion pending after ${failures} attempts`,
           );
-        } else {
-          this.deleteFailures.set(row.id, failures);
+        }
+        // 死信阈值：达到后打上可观测标记（last_stage）并按周期继续重试。
+        // 不写 forgotten_at、不算 forgottenLinks——删除是否完成只能由成功决定。
+        if (failures >= getForgetDeadLetterAfter()) {
+          if (failures === getForgetDeadLetterAfter()) {
+            console.error(
+              `[memory-bridge] link#${row.id} 进入删除死信（连续失败 ${failures} 次，` +
+                `actor=${row.actor_id} source=${row.source_ref}），保留活跃并继续重试`,
+            );
+          }
+          this.updateStage(row.id, "delete_dead_letter");
+          report.deadLettered = (report.deadLettered ?? 0) + 1;
         }
       }
     }

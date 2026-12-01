@@ -5,17 +5,36 @@ import "package:http/http.dart" as http;
 import "../config/api_config.dart";
 import "nb_http.dart";
 
+class ProfileClaimDetails {
+  const ProfileClaimDetails({this.status = "unverified", this.verification = "needs_review", this.scope, this.quotes = const <String>[]});
+  final String status;
+  final String verification;
+  final String? scope;
+  final List<String> quotes;
+
+  String get label => verification == "needs_review" ? "待核实" : status == "inferred" ? "语境理解（非字面事实）" : "用户自述";
+  static ProfileClaimDetails fromJson(dynamic value) {
+    final Map<String, dynamic> data = value is Map<String, dynamic> ? value : <String, dynamic>{};
+    return ProfileClaimDetails(status: data["epistemicStatus"]?.toString() ?? "unverified",
+      verification: data["verification"]?.toString() ?? "needs_review", scope: data["scope"]?.toString(),
+      quotes: ((data["evidence"] as List<dynamic>?) ?? <dynamic>[]).whereType<Map<String, dynamic>>()
+        .map((e) => e["quote"]?.toString() ?? "").where((q) => q.isNotEmpty).toList());
+  }
+}
+
 /// 「它眼里的你」画像管理数据模型（GET /api/profile/manage）。
 class ProfileLineData {
   const ProfileLineData({
     required this.text,
     this.lastConfirmedAt,
     this.seenCount = 0,
+    this.claim = const ProfileClaimDetails(),
   });
 
   final String text;
   final String? lastConfirmedAt;
   final int seenCount;
+  final ProfileClaimDetails claim;
 
   /// 占位行（「（待了解…）」）：不是真实事实，列表里隐藏。
   bool get isPlaceholder {
@@ -27,6 +46,7 @@ class ProfileLineData {
         text: json["text"]?.toString() ?? "",
         lastConfirmedAt: json["lastConfirmedAt"]?.toString(),
         seenCount: (json["seenCount"] as num?)?.toInt() ?? 0,
+        claim: ProfileClaimDetails.fromJson(json["metadata"]),
       );
 }
 
@@ -58,29 +78,63 @@ class ProfileUnderstandingItem {
     required this.topic,
     required this.note,
     required this.kind,
+    this.id = "",
+    this.claim = const ProfileClaimDetails(),
   });
 
   final String topic;
   final String note;
   final String kind;
+  final String id;
+  final ProfileClaimDetails claim;
 
   static ProfileUnderstandingItem fromJson(Map<String, dynamic> json) =>
       ProfileUnderstandingItem(
         topic: json["topic"]?.toString() ?? "",
         note: json["note"]?.toString() ?? "",
         kind: json["kind"]?.toString() ?? "",
+        id: json["id"]?.toString() ?? "",
+        claim: ProfileClaimDetails.fromJson(json["metadata"]),
       );
 }
 
 class ProfileFactItem {
-  const ProfileFactItem({required this.field, required this.value});
+  const ProfileFactItem({required this.field, required this.value, this.claim = const ProfileClaimDetails()});
 
   final String field;
   final String value;
+  final ProfileClaimDetails claim;
 
   static ProfileFactItem fromJson(Map<String, dynamic> json) => ProfileFactItem(
         field: json["field"]?.toString() ?? "",
         value: json["value"]?.toString() ?? "",
+        claim: ProfileClaimDetails.fromJson(json["metadata"]),
+      );
+}
+
+/// 一条理解演变记录（旧理解 → 取代它的新理解）。
+/// 用于回答「你现在为什么这么认为我」，是理解档案唯一的可解释数据面。
+class ProfileChangeItem {
+  const ProfileChangeItem({
+    required this.topic,
+    required this.note,
+    required this.successorNote,
+    this.kind = "",
+    this.supersededAt = "",
+  });
+
+  final String topic;
+  final String note;
+  final String successorNote;
+  final String kind;
+  final String supersededAt;
+
+  static ProfileChangeItem fromJson(Map<String, dynamic> json) => ProfileChangeItem(
+        topic: json["topic"]?.toString() ?? "",
+        note: json["note"]?.toString() ?? "",
+        successorNote: json["successorNote"]?.toString() ?? "",
+        kind: json["kind"]?.toString() ?? "",
+        supersededAt: json["supersededAt"]?.toString() ?? "",
       );
 }
 
@@ -91,6 +145,9 @@ class ProfileManageData {
     required this.understandings,
     required this.facts,
     required this.pendingTurns,
+    this.pendingClaims = const <ProfileUnderstandingItem>[],
+    this.understandingChanges = const <ProfileChangeItem>[],
+    this.understandingStats = const <String, int>{},
   });
 
   final String markdown;
@@ -98,6 +155,11 @@ class ProfileManageData {
   final List<ProfileUnderstandingItem> understandings;
   final List<ProfileFactItem> facts;
   final int pendingTurns;
+  final List<ProfileUnderstandingItem> pendingClaims;
+  final List<ProfileChangeItem> understandingChanges;
+
+  /// active / pending / reviewed / superseded 计数（监控待确认积压用）。
+  final Map<String, int> understandingStats;
 
   static ProfileManageData fromJson(Map<String, dynamic> json) => ProfileManageData(
         markdown: json["markdown"]?.toString() ?? "",
@@ -114,6 +176,14 @@ class ProfileManageData {
             .map(ProfileFactItem.fromJson)
             .toList(),
         pendingTurns: (json["pendingTurns"] as num?)?.toInt() ?? 0,
+        pendingClaims: ((json["pendingClaims"] as List<dynamic>?) ?? <dynamic>[])
+          .whereType<Map<String, dynamic>>().map(ProfileUnderstandingItem.fromJson).toList(),
+        understandingChanges: ((json["understandingChanges"] as List<dynamic>?) ?? <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map(ProfileChangeItem.fromJson)
+            .toList(),
+        understandingStats: ((json["understandingStats"] as Map<String, dynamic>?) ?? <String, dynamic>{})
+            .map((String key, dynamic value) => MapEntry<String, int>(key, (value as num?)?.toInt() ?? 0)),
       );
 }
 
@@ -125,6 +195,19 @@ class ProfileManageApi {
 
   final String _baseUrl;
   final http.Client _client;
+
+  Future<bool> reviewClaim(String id, {required bool confirm}) => _postMutation("/api/profile/manage/claim/review", <String, dynamic>{"id": id, "action": confirm ? "confirm" : "reject"});
+
+  Future<bool> correctFact(String field, String value) => _postMutation("/api/profile/manage/fact", <String, dynamic>{"field": field, "value": value, "changeKind": "correction"});
+
+  Future<bool> _postMutation(String path, Map<String, dynamic> body) async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl$path");
+      final http.Response response = await _client.post(uri, headers: <String, String>{"Content-Type": "application/json", ...NbHttp.headersFor(uri)},
+        body: jsonEncode(<String, dynamic>{"actorId": ApiConfig.effectiveActorId, ...body})).timeout(const Duration(seconds: 15));
+      return response.statusCode == 200 && (jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>)["ok"] == true;
+    } catch (_) { return false; }
+  }
 
   Future<ProfileManageData?> fetch() async {
     try {

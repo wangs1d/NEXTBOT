@@ -2,6 +2,7 @@ import "package:flutter/material.dart";
 
 import "../core/services/agent_archive_api.dart";
 import "mobile_glass.dart";
+import "mobile_page_cache.dart";
 import "mobile_theme.dart";
 
 /// 档案的三类：人设 / 记忆 / 画像。
@@ -86,8 +87,26 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     }
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  /// [trustEmpty]：改/删后的重拉传 true——api 对失败和真空都返回空列表，
+  /// 只有变更触发的重拉可以信任「空 = 真的没了」，此时清缓存落空态；
+  /// 进入页面时的首拉不信任空，网络失败时保留缓存展示。
+  Future<void> _load({bool trustEmpty = false}) async {
+    // 缓存先上屏（stale-while-revalidate）：档案是高频回看页，上次成功响应
+    // 直接秒显，网络后台静默刷新覆盖；改/删后都会走本方法重拉，缓存自愈。
+    final Map<String, dynamic>? cached =
+        await MobilePageCache.instance.read("agent-archive-${widget.kind.name}");
+    if (!mounted) return;
+    final List<dynamic>? cachedRaw = cached?["groups"] as List<dynamic>?;
+    if (cachedRaw != null) {
+      final List<AgentArchiveGroup> cachedGroups = _decodeGroups(cachedRaw);
+      if (cachedGroups.isNotEmpty && _groups.isEmpty) {
+        setState(() {
+          _groups = cachedGroups;
+          _indexSections(cachedGroups);
+          _loading = false;
+        });
+      }
+    }
     final List<AgentArchiveGroup> list = switch (widget.kind) {
       AgentArchiveKind.soul =>
         await _api.soulGroups(agentName: widget.agentName),
@@ -95,12 +114,74 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       AgentArchiveKind.profile => await _api.profileGroups(),
     };
     if (!mounted) return;
+    if (list.isEmpty) {
+      if (!trustEmpty && _groups.isNotEmpty) return;
+      MobilePageCache.instance
+          .write("agent-archive-${widget.kind.name}", <String, dynamic>{
+        "groups": const <dynamic>[],
+      });
+      setState(() {
+        _groups = list;
+        _indexSections(list);
+        _loading = false;
+      });
+      return;
+    }
+    MobilePageCache.instance
+        .write("agent-archive-${widget.kind.name}", <String, dynamic>{
+      "groups": _encodeGroups(list),
+    });
     setState(() {
       _groups = list;
       _indexSections(list);
       _loading = false;
     });
   }
+
+  /// 档案分组 ↔ JSON（MobilePageCache 只存 Map，这里做编解码）。
+  List<Map<String, dynamic>> _encodeGroups(List<AgentArchiveGroup> groups) =>
+      <Map<String, dynamic>>[
+        for (final AgentArchiveGroup g in groups)
+          <String, dynamic>{
+            "title": g.title,
+            "hint": g.hint,
+            "entries": <Map<String, dynamic>>[
+              for (final AgentArchiveEntry e in g.entries)
+                <String, dynamic>{
+                  "id": e.id,
+                  "label": e.label,
+                  "text": e.text,
+                  "section": e.section,
+                  "meta": e.meta,
+                  "docSection": e.docSection,
+                  "docLine": e.docLine,
+                },
+            ],
+          },
+      ];
+
+  List<AgentArchiveGroup> _decodeGroups(List<dynamic> raw) =>
+      <AgentArchiveGroup>[
+        for (final dynamic g in raw.whereType<Map<String, dynamic>>())
+          AgentArchiveGroup(
+            title: g["title"]?.toString() ?? "",
+            hint: g["hint"]?.toString() ?? "",
+            entries: <AgentArchiveEntry>[
+              for (final dynamic e
+                  in ((g["entries"] as List<dynamic>?) ?? const <dynamic>[])
+                      .whereType<Map<String, dynamic>>())
+                AgentArchiveEntry(
+                  id: e["id"]?.toString() ?? "",
+                  label: e["label"]?.toString() ?? "",
+                  text: e["text"]?.toString() ?? "",
+                  section: e["section"]?.toString() ?? "",
+                  meta: e["meta"]?.toString() ?? "",
+                  docSection: (e["docSection"] as num?)?.toInt() ?? -1,
+                  docLine: (e["docLine"] as num?)?.toInt() ?? -1,
+                ),
+            ],
+          ),
+      ];
 
   void _toast(String text) {
     if (!mounted) return;
@@ -192,7 +273,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       _toast("没保存成功，再试一次");
       return;
     }
-    await _load();
+    await _load(trustEmpty: true);
   }
 
   Future<void> _deleteEntry(AgentArchiveEntry e) async {
@@ -241,7 +322,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       _toast("没删掉，再试一次");
       return;
     }
-    await _load();
+    await _load(trustEmpty: true);
   }
 
   Future<void> _addEntry() async {
@@ -295,7 +376,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       _toast("没加上，再试一次");
       return;
     }
-    await _load();
+    await _load(trustEmpty: true);
   }
 
   @override

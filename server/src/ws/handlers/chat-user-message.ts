@@ -97,6 +97,7 @@ import {
 } from "../../utils/timestamp-frame.js";
 import { stripInternalFrames } from "../../external-model/internal-frames.js";
 import { TURN_QUEUE_TIMEOUT, recordTurnOutcome } from "../../services/concurrency-limiter.js";
+import { recordTiming } from "../../runtime/performance-metrics.js";
 import { acquireTurnSlots } from "../../services/actor-quota.js";
 import { FALLBACK_TEXT_BUSY } from "../../external-model/fallback-texts.js";
 
@@ -1172,7 +1173,7 @@ async function processBatchedMessage(
   const turnStartedAt = Date.now();
   let releaseTurn: (() => void) | null = null;
   try {
-    releaseTurn = await acquireTurnSlots(msgActor, TURN_QUEUE_TIMEOUT);
+    releaseTurn = await acquireTurnSlots(msgActor, TURN_QUEUE_TIMEOUT, batched.originalMessageId);
   } catch {
     // 排队超时 → 返回 429 风格提示，避免客户端无限等待
     ctx.socket.send(
@@ -2488,7 +2489,8 @@ async function processBatchedMessage(
     }
     // Phase 2：记录 turn 结果供自适应并发调整（AIMD）
     const turnDuration = Date.now() - turnStartedAt;
+    recordTiming("chat.total", turnDuration);
+    console.info(`[chat-complete] ${JSON.stringify({ traceId: batched.originalMessageId, ok: turnSucceeded, ms: turnDuration })}`);
     recordTurnOutcome(turnSucceeded, turnDuration, turnError);
   }
 }
-

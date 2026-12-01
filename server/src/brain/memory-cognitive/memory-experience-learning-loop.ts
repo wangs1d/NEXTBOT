@@ -75,6 +75,7 @@ type ActorLearningState = {
  * 由 LifeModelStore 提供实现（life_beliefs / life_episodes 表）；结构兼容即可。
  */
 export interface LearningPersistenceLike {
+  onActorInvalidated?(listener: (actorId: string) => void): () => void;
   saveBeliefs(actorId: string, beliefs: BeliefRecord[]): void;
   loadBeliefs(actorId: string): BeliefRecord[];
   saveEpisodes(actorId: string, episodes: LearningEpisode[]): void;
@@ -181,10 +182,16 @@ export class MemoryExperienceLearningLoop {
   /** 落盘适配器（P0）：非空时 getState 先 hydrate、变更后写穿 */
   private persistence: LearningPersistenceLike | null = null;
   private readonly hydratedActors = new Set<string>();
+  private unsubscribeInvalidation?: () => void;
 
   /** 注入落盘适配器（装配层接线；LifeModelStore 实例）。 */
   setPersistence(p: LearningPersistenceLike | null): void {
+    this.unsubscribeInvalidation?.();
     this.persistence = p;
+    this.unsubscribeInvalidation = p?.onActorInvalidated?.((actorId) => {
+      this.store.delete(actorId);
+      this.hydratedActors.delete(actorId);
+    });
   }
 
   observeMemoryItem(actorId: string, item: MemoryItem): LearningEpisode | null {

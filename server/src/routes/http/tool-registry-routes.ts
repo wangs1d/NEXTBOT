@@ -129,10 +129,17 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
     if (!tenant) return tenantError(reply);
 
     const runtime = await getRuntime();
+    if (parsed.data.resource_id) {
+      const existing = await runtime.store.getRecord(parsed.data.resource_id);
+      if (existing && existing.tenant_id !== tenant) return resourceNotFound(reply, tenant, started);
+    }
+    for (const id of new Set([...parsed.data.level2.dependencies, ...(parsed.data.graph_relations ?? []).map((edge) => edge.target_resource_id)])) {
+      if ((await runtime.store.getRecord(id))?.tenant_id !== tenant) return resourceNotFound(reply, tenant, started);
+    }
     const input: RegisterInput = {
       ...parsed.data,
       tenant_id: tenant,
-      embedding: parsed.data.embedding ?? hashTextToVector(parsed.data.name + parsed.data.description, 16),
+      embedding: parsed.data.embedding,
       level2: {
         ...parsed.data.level2,
         resource_id: parsed.data.resource_id ?? "",
@@ -178,7 +185,7 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
     if (!tenant) return tenantError(reply);
     const runtime = await getRuntime();
     toolSearchMetrics.recordLazyLoad();
-    const result = await runtime.lazyLoader.load(parsed.data.resource_id);
+    const result = await runtime.lazyLoader.load(parsed.data.resource_id, { tenantId: tenant, accessScope: tenant });
     const code = result.ok ? 200 : result.error_code === "RESOURCE_NOT_FOUND" ? 404 : 400;
     return reply.code(code).send(envelope(result.ok, tenant, started, result));
   });
@@ -191,7 +198,7 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
     if (!tenant) return tenantError(reply);
     const runtime = await getRuntime();
     toolSearchMetrics.recordExecute();
-    const result = await executeResource(runtime, parsed.data);
+    const result = await executeResource(runtime, parsed.data, tenant);
     const code = result.ok ? 200 : result.error_code === "RESOURCE_NOT_FOUND" ? 404 : 400;
     return reply.code(code).send(envelope(result.ok, tenant, started, result));
   });
@@ -204,7 +211,7 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
     const query = request.query as { resource_id?: string } | undefined;
     if (query?.resource_id) {
       const record = await runtime.store.getRecord(query.resource_id);
-      if (!record) {
+      if (!record || record.tenant_id !== tenant) {
         return reply
           .code(404)
           .send(envelope(false, tenant, started, { error_code: "RESOURCE_NOT_FOUND" }));
@@ -212,14 +219,15 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
       return envelope(true, tenant, started, {
         resources: [healthSummary(record.level1.resource_id, record.level1.status)],
         lazy_loader_cache: runtime.lazyLoader.cacheStats(),
-        mcp_connections: runtime.mcpPool.listStates(),
+        mcp_connections: runtime.mcpPool.listStates().filter((state) => state.resource_id === query.resource_id),
       });
     }
     const records = await runtime.registry.listByTenant(tenant);
+    const owned = new Set(records.map((record) => record.level1.resource_id));
     return envelope(true, tenant, started, {
       resources: records.map((r) => healthSummary(r.level1.resource_id, r.level1.status)),
       lazy_loader_cache: runtime.lazyLoader.cacheStats(),
-      mcp_connections: runtime.mcpPool.listStates(),
+      mcp_connections: runtime.mcpPool.listStates().filter((state) => owned.has(state.resource_id)),
     });
   });
 
@@ -239,7 +247,8 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
     }
     const runtime = await getRuntime();
     toolSearchMetrics.recordGraphQuery();
-    const edges = await runtime.graph.query(parsed.data);
+    const owned = new Set((await runtime.registry.listByTenant(tenant)).map((record) => record.level1.resource_id));
+    const edges = (await runtime.graph.query(parsed.data)).filter((edge) => owned.has(edge.source_resource_id) && owned.has(edge.target_resource_id));
     return envelope(true, tenant, started, { edges });
   });
 
@@ -270,6 +279,7 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
         .safeParse(request.body);
       if (!body.success) return validationError(reply, body.error);
       const runtime = await getRuntime();
+      if ((await runtime.store.getRecord(request.params.id))?.tenant_id !== tenant) return resourceNotFound(reply, tenant, started);
       const result = await runtime.registry.publishVersion(
         request.params.id,
         body.data.version,
@@ -289,6 +299,7 @@ export function registerToolRegistryRoutes(app: FastifyInstance): void {
       const body = z.object({ target_version: z.string() }).safeParse(request.body);
       if (!body.success) return validationError(reply, body.error);
       const runtime = await getRuntime();
+      if ((await runtime.store.getRecord(request.params.id))?.tenant_id !== tenant) return resourceNotFound(reply, tenant, started);
       const result = await runtime.registry.rollbackVersion(
         request.params.id,
         body.data.target_version,
@@ -328,8 +339,9 @@ async function getRuntime(): Promise<ToolSearchRuntime> {
 async function executeResource(
   runtime: ToolSearchRuntime,
   input: z.infer<typeof executeBodySchema>,
+  tenant: string,
 ): Promise<Record<string, unknown> & { ok: boolean }> {
-  const loaded = await runtime.lazyLoader.load(input.resource_id);
+  const loaded = await runtime.lazyLoader.load(input.resource_id, { tenantId: tenant, accessScope: tenant });
   if (!loaded.ok || !loaded.schema) {
     return {
       ok: false,
@@ -363,8 +375,8 @@ async function executeResource(
           error_message: result.error_message,
           mcp_state: result.state,
           alternatives: (await runtime.graph.getAlternatives(input.resource_id)).map(
-            (r) => r.level1.resource_id,
-          ),
+            (r) => r.tenant_id === tenant ? r.level1.resource_id : null,
+          ).filter(Boolean),
         };
   }
 
@@ -463,12 +475,6 @@ function healthSummary(resourceId: string, status: ResourceStatus): Record<strin
   return { resource_id: resourceId, status, alive: status === ResourceStatus.Online };
 }
 
-function hashTextToVector(text: string, dim: number): number[] {
-  const out = new Array<number>(dim).fill(0);
-  const bytes = Buffer.from(text || "tool");
-  for (let i = 0; i < dim; i++) {
-    out[i] = ((bytes[i % bytes.length] ?? 0) / 127.5) - 1;
-  }
-  const norm = Math.sqrt(out.reduce((sum, v) => sum + v * v, 0));
-  return norm > 0 ? out.map((v) => v / norm) : out;
+function resourceNotFound(reply: FastifyReply, tenant: string, started: number): FastifyReply {
+  return reply.code(404).send(envelope(false, tenant, started, { error_code: "RESOURCE_NOT_FOUND" }));
 }

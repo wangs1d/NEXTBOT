@@ -147,14 +147,14 @@ const cases: Case[] = [
   },
   {
     kind: "evidence",
-    name: "定位到目标城市 → 计划转现状",
+    name: "到达计划城市 ≠ 搬过去（定位不构成居住证据）",
     setup: (s) => {
       s.applyFact({ actorId: A, field: "居住地", value: "兴义", confidence: 0.9 });
       s.applyFact({ actorId: A, field: "居住地", value: "成都", temporal: "upcoming", validFrom: "2026-11-05" });
       s.confirmPlansByLocation(A, "四川省成都市武侯区", "2026-11-06T00:00:00.000Z");
     },
     answer: (s) => s.getFact(A, "居住地")?.value ?? null,
-    expect: "成都",
+    expect: "兴义",
   },
   {
     kind: "evidence",

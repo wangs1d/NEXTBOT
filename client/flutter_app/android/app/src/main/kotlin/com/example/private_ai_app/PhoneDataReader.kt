@@ -21,15 +21,31 @@ import org.json.JSONObject
  */
 object PhoneDataReader {
 
-    data class ListResult(val ok: Boolean, val items: JSONArray, val error: String? = null)
+    data class ListResult(
+        val ok: Boolean, val items: JSONArray, val error: String? = null,
+        val hasMore: Boolean = false, val nextCursor: Map<String, Long>? = null,
+    )
+
+    private fun pageSelection(dateColumn: String, idColumn: String, sinceMs: Long, cursor: Map<*, *>?): Pair<String, Array<String>> {
+        var selection = "$dateColumn >= ?"
+        val args = mutableListOf(sinceMs.coerceAtLeast(0).toString())
+        val beforeMs = (cursor?.get("dateMs") as? Number)?.toLong()
+        val beforeId = (cursor?.get("id") as? Number)?.toLong()
+        if (beforeMs != null && beforeId != null) {
+            selection += " AND ($dateColumn < ? OR ($dateColumn = ? AND $idColumn < ?))"
+            args.addAll(listOf(beforeMs.toString(), beforeMs.toString(), beforeId.toString()))
+        }
+        return selection to args.toTypedArray()
+    }
 
     // ─── 短信 ───
 
-    fun smsList(context: Context, limit: Int): ListResult {
+    fun smsList(context: Context, limit: Int, sinceMs: Long = 0, pageCursor: Map<*, *>? = null): ListResult {
         if (!hasPermission(context, Manifest.permission.READ_SMS)) {
             return ListResult(false, JSONArray(), "permission_denied:READ_SMS")
         }
         return try {
+            val (selection, args) = pageSelection(Telephony.Sms.DATE, Telephony.Sms._ID, sinceMs, pageCursor)
             val cursor = context.contentResolver.query(
                 Telephony.Sms.CONTENT_URI,
                 arrayOf(
@@ -40,27 +56,32 @@ object PhoneDataReader {
                     Telephony.Sms.TYPE,
                     Telephony.Sms.PERSON,
                 ),
-                null,
-                null,
-                "${Telephony.Sms.DATE} DESC",
+                "$selection AND ${Telephony.Sms.TYPE} IN (1, 2)",
+                args,
+                "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC",
             ) ?: return ListResult(false, JSONArray(), "query_failed:null_cursor")
             val out = JSONArray()
+            var hasMore = false
+            var nextCursor: Map<String, Long>? = null
             cursor.use { c ->
                 var n = 0
-                while (c.moveToNext() && n < limit) {
+                while (c.moveToNext()) {
+                    if (n >= limit) { hasMore = true; break }
                     val type = c.getInt(4)
                     // 只取收件箱(1)与已发送(2)，跳过草稿/失败项
                     if (type != 1 && type != 2) continue
                     val item = JSONObject()
+                    item.put("id", c.getLong(0))
                     item.put("address", c.getString(1) ?: "")
-                    item.put("body", (c.getString(2) ?: "").take(500))
+                    item.put("body", c.getString(2) ?: "")
                     item.put("dateMs", c.getLong(3))
                     item.put("direction", if (type == 2) "outbound" else "inbound")
                     out.put(item)
+                    nextCursor = mapOf("dateMs" to c.getLong(3), "id" to c.getLong(0))
                     n++
                 }
             }
-            ListResult(true, out)
+            ListResult(true, out, hasMore = hasMore, nextCursor = if (hasMore) nextCursor else null)
         } catch (e: Exception) {
             ListResult(false, JSONArray(), "sms_query_error:${e.message}")
         }
@@ -68,11 +89,12 @@ object PhoneDataReader {
 
     // ─── 通话记录 ───
 
-    fun callLog(context: Context, limit: Int): ListResult {
+    fun callLog(context: Context, limit: Int, sinceMs: Long = 0, pageCursor: Map<*, *>? = null): ListResult {
         if (!hasPermission(context, Manifest.permission.READ_CALL_LOG)) {
             return ListResult(false, JSONArray(), "permission_denied:READ_CALL_LOG")
         }
         return try {
+            val (selection, args) = pageSelection(CallLog.Calls.DATE, CallLog.Calls._ID, sinceMs, pageCursor)
             val cursor = context.contentResolver.query(
                 CallLog.Calls.CONTENT_URI,
                 arrayOf(
@@ -81,15 +103,19 @@ object PhoneDataReader {
                     CallLog.Calls.TYPE,
                     CallLog.Calls.DATE,
                     CallLog.Calls.DURATION,
+                    CallLog.Calls._ID,
                 ),
-                null,
-                null,
-                "${CallLog.Calls.DATE} DESC",
+                selection,
+                args,
+                "${CallLog.Calls.DATE} DESC, ${CallLog.Calls._ID} DESC",
             ) ?: return ListResult(false, JSONArray(), "query_failed:null_cursor")
             val out = JSONArray()
+            var hasMore = false
+            var nextCursor: Map<String, Long>? = null
             cursor.use { c ->
                 var n = 0
-                while (c.moveToNext() && n < limit) {
+                while (c.moveToNext()) {
+                    if (n >= limit) { hasMore = true; break }
                     val type = when (c.getInt(2)) {
                         CallLog.Calls.INCOMING_TYPE -> "incoming"
                         CallLog.Calls.OUTGOING_TYPE -> "outgoing"
@@ -97,16 +123,18 @@ object PhoneDataReader {
                         else -> "other"
                     }
                     val item = JSONObject()
+                    item.put("id", c.getLong(5))
                     item.put("number", c.getString(0) ?: "")
                     item.put("name", c.getString(1) ?: "")
                     item.put("type", type)
                     item.put("dateMs", c.getLong(3))
                     item.put("durationSec", c.getLong(4))
                     out.put(item)
+                    nextCursor = mapOf("dateMs" to c.getLong(3), "id" to c.getLong(5))
                     n++
                 }
             }
-            ListResult(true, out)
+            ListResult(true, out, hasMore = hasMore, nextCursor = if (hasMore) nextCursor else null)
         } catch (e: Exception) {
             ListResult(false, JSONArray(), "calllog_query_error:${e.message}")
         }

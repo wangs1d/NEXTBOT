@@ -5,6 +5,7 @@ import "package:flutter/material.dart";
 import "package:http/http.dart" as http;
 
 import "../core/config/api_config.dart";
+import "mobile_page_cache.dart";
 import "mobile_theme.dart";
 import "../core/services/nb_http.dart";
 
@@ -40,10 +41,17 @@ class _MobileBriefingPageState extends State<MobileBriefingPage> {
   }
 
   Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    // 缓存先上屏（stale-while-revalidate）：简报是每天反复回看的页面，
+    // 上次成功响应直接秒显，网络后台静默刷新后覆盖（2026-12-01）。
+    final Map<String, dynamic>? cached =
+        await MobilePageCache.instance.read("morning-briefing");
+    if (!mounted) return;
+    if (cached != null && cached["ok"] == true) {
+      setState(() {
+        _briefing = cached["briefing"] as Map<String, dynamic>?;
+        _loading = false;
+      });
+    }
     try {
       // 在途行程段只投手机端：手机端显式开启（电脑端不传，晨报里没有行程段）
       final Uri uri = Uri.parse(
@@ -60,16 +68,20 @@ class _MobileBriefingPageState extends State<MobileBriefingPage> {
         throw Exception(body["error"]?.toString() ?? "未知错误");
       }
       if (!mounted) return;
+      MobilePageCache.instance.write("morning-briefing", body);
       setState(() {
         _briefing = body["briefing"] as Map<String, dynamic>?;
         _loading = false;
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _error = e.toString();
-        _loading = false;
-      });
+      // 已有内容（缓存）就保留展示不打断；完全没内容才落错误态
+      if (_briefing == null) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
     }
   }
 

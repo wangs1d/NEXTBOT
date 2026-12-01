@@ -29,7 +29,11 @@ export {
 export {
   estimateToolsSchemaTokens,
   isToolSearchBridgeName,
+  isToolFaceMetaName,
   invalidateFullCatalogCache,
+  TOOL_DISCOVER_NAME,
+  TOOL_INVOKE_NAME,
+  resolveInvokeTarget,
   type DeferredToolCatalog,
   type ResidentToolInfo,
   type ToolSearchBridgeResult,

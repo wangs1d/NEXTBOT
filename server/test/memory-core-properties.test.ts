@@ -91,7 +91,7 @@ test("留得住：新鲜且高重要度的记忆召回时不被遗忘梯度截�
 // 性质二：该忘的退得掉
 // ============================================================
 
-test("退得掉：7 天前的低重要度记忆召回时按梯度截断（褪色而非消失）", async () => {
+test("证据完整性：旧低重要度记忆可以降权，但默认不截断召回正文", async () => {
   const cortex = new MemoryCortex();
   cortex.registerForgettingController(new MemoryForgettingController());
   const body = "一".repeat(200);
@@ -105,9 +105,7 @@ test("退得掉：7 天前的低重要度记忆召回时按梯度截断（褪色
     finalizeRecallItems(a: string, q: string, items: MemoryRecallItem[]): Promise<MemoryRecallItem[]>;
   }).finalizeRecallItems(ACTOR, "查询", [stale]);
   assert.equal(items.length, 1, "褪色记忆仍被召回（不是直接消失）");
-  assert.ok(items[0]!.content.endsWith("…"), `低分记忆应被梯度截断，实际尾部: ${items[0]!.content.slice(-6)}`);
-  assert.ok(items[0]!.content.length < body.length, "截断后应短于原文");
-  assert.ok(items[0]!.content.length >= 100, "50% 档应保留约一半内容");
+  assert.equal(items[0]!.content, body, "降权不能破坏证据正文");
 });
 
 test("退得掉：compactRecallText 三档梯度边界正确（80%/50%/20%）", () => {

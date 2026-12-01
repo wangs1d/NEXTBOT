@@ -13,6 +13,7 @@ import "dart:io";
 import "package:flutter_test/flutter_test.dart";
 
 import "package:nextbot/mobile_ui/mobile_chat_controller.dart";
+import "mobile_chat_intro_pacing_test.dart" show EmptyHistoryStoreForTest;
 
 /// 本地 WebSocket 服务器：控制器构造即连接，连不上会走重连定时器并触发
 /// web_socket 包的异步断连错误污染测试 zone。起真监听端最稳。
@@ -103,7 +104,7 @@ void main() {
       };
 
   test("普通轮：reset 清空已流正文、保留占位泡，done 后结构化内容落位", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(turnStarted());
     c.debugHandleWsEvent(chunk("assistant-trace-1", "兴义两日游可以这样安排，"));
@@ -131,7 +132,7 @@ void main() {
   });
 
   test("分泡轮：reset 撤掉揭示缓冲，done 单条落屏（车道架构）", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "第一泡先说说路线。"));
     c.debugHandleWsEvent(chunk("assistant-trace-1-b2", "第二泡继续补住宿。"));
@@ -157,7 +158,7 @@ void main() {
   });
 
   test("兜底：无 traceId 时清当前流式泡", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1", "正在打的一段话。"));
     expect(c.messages.first.text, "正在打的一段话。");
@@ -168,7 +169,7 @@ void main() {
   });
 
   test("他轮 trace 不误伤：本轮 reset 只撤本 trace 的缓冲泡", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-A-b1", "A 轮正文。", traceId: "trace-A"));
     c.debugHandleWsEvent(chunk("assistant-trace-B-b1", "B 轮正文。", traceId: "trace-B"));
@@ -203,7 +204,7 @@ void main() {
   });
 
   test("reset 保留已挂照片（pendingMediaCards）", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1", "找了几张图给你。"));
     c.debugHandleWsEvent(mediaReady());

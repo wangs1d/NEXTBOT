@@ -1,6 +1,7 @@
 import type { TurnUnderstanding } from "./task-router.js";
 import type { MemoryDomainKind } from "../brain/types.js";
 import { shouldRecallLongTerm } from "./recall-gate.js";
+import { deriveMemoryNeeds } from "./memory-needs.js";
 
 export type MemoryRecallChannel =
   | "agentic"
@@ -70,6 +71,10 @@ function candidateBudgets(
 export function planMemoryRecall(input: MemoryRecallPlanInput): MemoryRecallPlan {
   const gate = shouldRecallLongTerm(input);
   if (!gate.trigger && !input.force) {
+    if (!input.domain && deriveMemoryNeeds(input.text).personalized) return {
+      trigger: true, reason: "task_personalization", channels: ["profile"], candidateK: { profile: 12 }, finalN: 5,
+      budgetChars: 1200, conflictPolicy: "authority_then_recency", skipReasons: [],
+    };
     return {
       trigger: false,
       reason: gate.reason,

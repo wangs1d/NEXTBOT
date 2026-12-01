@@ -67,7 +67,9 @@ const TOOL_TO_CATEGORY: Record<string, ToolCategory> = {
   // life
   "budget.calculate": "life",
   "shopping.suggest": "life",
-  // agent_browser（Playwright 无头浏览器，复合工具 action 分流）
+  // browser_task（浏览器子 Agent，目标驱动；执行与推理解耦）
+  "browser_task": "web",
+  // agent_browser（Worker 内部执行器，已退出工具面）
   "agent_browser": "web",
   // shared_browser（用户与 Agent 共用客户端浏览器，WS 桥转发）
   "shared_browser.navigate": "web",
@@ -186,7 +188,7 @@ function inferRiskLevel(toolName: string): ToolMetadata["riskLevel"] {
   if (/shopping\.order\.place|ride_hailing\.book|home_service\.book|restaurant\.book|phone\.call/.test(toolName)) {
     return "high";
   }
-  if (/agent_browser/.test(toolName)) {
+  if (/browser_task|agent_browser/.test(toolName)) {
     return "medium";
   }
   return "low";

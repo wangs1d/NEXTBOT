@@ -34,6 +34,20 @@ declare module "better-sqlite3" {
     bind(params: StatementBinding): this;
   }
 
+  /**
+   * `db.transaction(fn)` 的返回值**同时是可调用函数和命名空间**：
+   * `tx(...args)` 以 BEGIN 执行，`tx.exclusive(...args)` 以 BEGIN EXCLUSIVE 执行。
+   * 三者都是"调用即执行"（见 lib/methods/transaction.js 的 wrapTransaction），
+   * 不是返回新的 transaction 对象，因此泛型参数与返回值保持一致。
+   */
+  export interface Transaction<T, A extends unknown[] = []> {
+    (...args: A): T;
+    readonly database: Database;
+    readonly deferred: Transaction<T, A>;
+    readonly immediate: Transaction<T, A>;
+    readonly exclusive: Transaction<T, A>;
+  }
+
   export interface Database {
     prepare<Param = StatementBinding, Result = unknown>(
       sql: string,
@@ -41,10 +55,9 @@ declare module "better-sqlite3" {
     exec(sql: string): this;
     pragma(source: string, options?: { simple?: boolean }): unknown;
     close(): void;
-    transaction<T>(fn: () => T): () => T;
-    transaction<T, A extends unknown[]>(
+    transaction<T, A extends unknown[] = []>(
       fn: (...args: A) => T,
-    ): (...args: A) => T;
+    ): Transaction<T, A>;
   }
 
   export interface DatabaseOptions {

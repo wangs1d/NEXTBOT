@@ -27,14 +27,19 @@ import "helpers/temp_path_provider.dart";
 const String _pin = "voice-test-pin";
 
 void main() {
+  late TempPathProviderPlatform paths;
   setUp(() {
     // 同一个 platform 实例 → 两个 store 指向同一份 nextbot_store.json，
     // 才能真实模拟「杀进程后重开 App、从磁盘重新装载」。
-    PathProviderPlatform.instance = TempPathProviderPlatform();
+    paths = TempPathProviderPlatform();
+    PathProviderPlatform.instance = paths;
+  });
+  tearDown(() async {
+    await paths.directory.delete(recursive: true);
   });
 
-  Future<File> storeFile() async =>
-      File("${(await getApplicationDocumentsDirectory()).path}/nextbot_store.json");
+  Future<File> storeFile() async => File(
+      "${(await getApplicationDocumentsDirectory()).path}/nextbot_store.json");
 
   ChatMessage voiceMessage() => ChatMessage(
         messageId: "voice-msg-001",
@@ -82,8 +87,8 @@ void main() {
 
     // 气泡渲染前置条件（mobile_chat_page / chat_page 同款）
     final bool canRenderVoiceBubble = m.contentType == "audio" &&
-        m.attachments.any((MessageAttachment x) =>
-            x.type == MessageAttachmentType.audio);
+        m.attachments.any(
+            (MessageAttachment x) => x.type == MessageAttachmentType.audio);
     expect(canRenderVoiceBubble, isTrue,
         reason: "重启后语音条必须仍满足气泡渲染条件，否则用户看到语音条消失");
   });
@@ -96,7 +101,9 @@ void main() {
     final String raw = await (await storeFile()).readAsString();
     expect(raw, isNot(contains("大哥，明天记得带伞")),
         reason: "transcript 属隐私文本，不能像旧正文一样裸写在磁盘");
-    // 密文标记确实存在（附件被写盘了，而不是被静默丢弃）
-    expect(raw, contains('"attachments"'));
+    expect(raw, contains('"format":"nextbot-history-v2"'));
+    final restarted = IsarLocalHistoryStore(userPin: _pin);
+    expect((await restarted.listMessages("main")).single.attachments,
+        hasLength(1));
   });
 }

@@ -24,6 +24,7 @@ import {
 import { truncateProfileForPrompt } from "../src/services/user-personalization/profile-heuristics.js";
 import { UserProfileStore } from "../src/services/user-personalization/user-profile-store.js";
 import { getMemoryComponents, registerMemoryComponents } from "../src/agentic-memory/index.js";
+import { makeEvidence } from "../src/agentic-memory/claim-metadata.js";
 
 // ── P1-1：召回查询扩展 ──────────────────────────────────────
 
@@ -280,7 +281,10 @@ test("P0-1 updateProfile：管理入口与对话共用权威回灌/投影路径"
   try {
     const agg = new UserProfileAggregator({ extractEnabled: false });
     const updated = await agg.updateProfile("profile-actor", [
-      { op: "UPDATE", section: "basic", line: "称呼：老王", match: "称呼" },
+      { op: "UPDATE", section: "basic", line: "称呼：老王", match: "称呼", metadata: {
+        epistemicStatus: "self_reported", verification: "grounded",
+        evidence: [makeEvidence({ id: "profile-edit-1", sourceRef: "profile-edit:1", text: "以后叫我老王", role: "user" }, "以后叫我老王")!],
+      } },
     ]);
     assert.equal(updated.changed, true);
     assert.equal(updated.verified, true);

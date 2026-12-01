@@ -1,5 +1,6 @@
 import { reconcileWorldA2aEscrows, restorePurchasedSkillsFromWorldState } from "@nextbot/agent-world";
 import type { AppServices } from "./types.js";
+import { measureBootStage } from "./boot-readiness.js";
 import { seedIdentityMarkdown } from "../agent/identity-markdown-seeder.js";
 import { isAgentWorldSocialEnabled } from "../config/env.js";
 
@@ -12,15 +13,15 @@ export async function initializeRuntimeState(services: AppServices): Promise<voi
   // 注：部分服务在 createAppServices 中已 load 过一次，此处保留重复调用作为
   // 二次校验（文件损坏时抛错阻止启动，避免后续 persist 覆盖损坏文件造成数据丢失）。
   await Promise.all([
-    services.agentMemorySyncService.load(),
-    services.agentPairingService.load(),
-    services.aipService.load(),
-    services.agentAccountService.load(),
-    services.emailRegistrationService.load(),
-    services.infoHubService.load(),
-    services.scheduleTaskService.load(),
-    services.weatherPrefsService.load(),
-    services.virtualPhoneService.load(),
+    measureBootStage("load.agentMemorySyncService", () => services.agentMemorySyncService.load()),
+    measureBootStage("load.agentPairingService", () => services.agentPairingService.load()),
+    measureBootStage("load.aipService", () => services.aipService.load()),
+    measureBootStage("load.agentAccountService", () => services.agentAccountService.load()),
+    measureBootStage("load.emailRegistrationService", () => services.emailRegistrationService.load()),
+    measureBootStage("load.infoHubService", () => services.infoHubService.load()),
+    measureBootStage("load.scheduleTaskService", () => services.scheduleTaskService.load()),
+    measureBootStage("load.weatherPrefsService", () => services.weatherPrefsService.load()),
+    measureBootStage("load.virtualPhoneService", () => services.virtualPhoneService.load()),
   ]);
   services.scheduleTaskService.startScheduler();
 
@@ -65,8 +66,8 @@ export async function initializeRuntimeState(services: AppServices): Promise<voi
   // 关闭时跳过技能商店购买恢复与 A2A escrow 对账（社交经济域不参与启动恢复），
   // 开启后行为与现状一致。
   const worldSocialEnabled = isAgentWorldSocialEnabled();
-  await services.worldService.load();
-  await services.socialFeedService.load();
+  await measureBootStage("load.worldService.load", () => services.worldService.load());
+  await measureBootStage("load.socialFeedService.load", () => services.socialFeedService.load());
   if (worldSocialEnabled) {
     await restorePurchasedSkillsFromWorldState(
       services.worldService,
@@ -74,11 +75,11 @@ export async function initializeRuntimeState(services: AppServices): Promise<voi
       services.auditService,
     );
   }
-  await services.skillManager.loadEnabledFromDisk();
+  await measureBootStage("load.skillManager.loadEnabledFromDisk", () => services.skillManager.loadEnabledFromDisk());
   // 跨重启恢复"越用越强"的技能：procedural（经验文档）+ 自我进化 code（handlerCode）
-  await services.skillManager.loadProceduralSkillsFromDisk();
-  await services.skillManager.loadEvolvedSkillsFromDisk();
-  await services.a2aOutsourcingService.load();
+  await measureBootStage("load.skillManager.loadProceduralSkillsFromDisk", () => services.skillManager.loadProceduralSkillsFromDisk());
+  await measureBootStage("load.skillManager.loadEvolvedSkillsFromDisk", () => services.skillManager.loadEvolvedSkillsFromDisk());
+  await measureBootStage("load.a2aOutsourcingService.load", () => services.a2aOutsourcingService.load());
   if (worldSocialEnabled) {
     await reconcileWorldA2aEscrows(
       services.worldService,

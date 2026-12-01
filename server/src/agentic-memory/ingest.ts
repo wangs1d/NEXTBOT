@@ -1,4 +1,4 @@
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "./memory-index.js";
 
 import { decideMemoryWrite } from "../services/memory-decision-engine.js";
 import { factValueInText } from "../services/memory-record-utils.js";
@@ -10,6 +10,7 @@ import { assertMemoryWriter } from "../memory/memory-authority.js";
 import { isEphemeralActorId, warnEphemeralActorMemoryBlocked } from "../agent/actor-id.js";
 import { gateLtmWrite } from "./ltm-write-gate.js";
 import { peekMemorySuppressionStore } from "./memory-suppression.js";
+import { prepareMemoryWrite } from "./write-policy.js";
 import {
   createMemoryRecord,
   memoryRecordFromMetadata,
@@ -71,7 +72,7 @@ export interface Mem0WriteEvent {
   profileOps?: UnifiedProfileOp[];
 }
 
-export type Mem0WriteHook = (event: Mem0WriteEvent) => void;
+export type Mem0WriteHook = (event: Mem0WriteEvent) => void | Promise<void>;
 
 /** 低信号统一写入者接管后的投递口（memory-consolidation-service，bootstrap 接线） */
 export type LowSignalSink = (entry: {
@@ -85,7 +86,7 @@ export type LowSignalSink = (entry: {
 
 export class AgenticMemoryIngestService {
   private lowSignalSink: LowSignalSink | null = null;
-  private writeHooks: Mem0WriteHook[] = [];
+  private writeHooks: Array<{ hook: Mem0WriteHook; critical: boolean }> = [];
   /** 统一抽取 LLM 客户端（测试注入 fake；生产为 null 走内部 OpenAI 构造） */
   private extractionClient: UnifiedLlmClient | null = null;
   /** 当前画像快照读取口（统一抽取捎带画像任务用；未注入则不带画像） */
@@ -135,10 +136,10 @@ export class AgenticMemoryIngestService {
 
   /**
    * 注册 Mem0 落库后钩子（方案 B/C/D 的统一取数口）。
-   * 钩子抛错不影响主写入链路。
+   * critical 钩子失败阻止成功回执；非关键通知失败只记录告警。
    */
-  addWriteHook(hook: Mem0WriteHook): void {
-    this.writeHooks.push(hook);
+  addWriteHook(hook: Mem0WriteHook, options?: { critical?: boolean }): void {
+    this.writeHooks.push({ hook, critical: options?.critical === true });
   }
 
   /**
@@ -148,18 +149,21 @@ export class AgenticMemoryIngestService {
    */
   publishUnifiedSideChannels(
     event: Omit<Mem0WriteEvent, "results" | "context"> & { context?: "main" | "notes" },
-  ): void {
-    this.fireWriteHooks({ context: "main", ...event, results: [] });
+  ): Promise<void> {
+    return this.fireWriteHooks({ context: "main", ...event, results: [] });
   }
 
-  private fireWriteHooks(event: Mem0WriteEvent): void {
-    for (const hook of this.writeHooks) {
+  private async fireWriteHooks(event: Mem0WriteEvent): Promise<void> {
+    const failures: unknown[] = [];
+    for (const { hook, critical } of this.writeHooks) {
       try {
-        hook(event);
+        await hook(event);
       } catch (err) {
-        console.error("[agentic-memory] write hook failed（忽略）:", err);
+        if (critical) failures.push(err);
+        else console.error("[agentic-memory] notification hook failed:", err);
       }
     }
+    if (failures.length) throw new AggregateError(failures, "Critical memory projections did not commit");
   }
 
   /**
@@ -262,6 +266,8 @@ export class AgenticMemoryIngestService {
       ? await extractUnified(body, {
           client: this.extractionClient ?? undefined,
           actorId,
+          sourceRef: sourceId,
+          sourceEventId: typeof recordMetadata.sourceEventId === "string" ? recordMetadata.sourceEventId : undefined,
           ...(profileContext ? { profileContext } : {}),
         })
       : null;
@@ -319,16 +325,9 @@ export class AgenticMemoryIngestService {
       sourceRole: normalizeMemorySourceRole(extraMetadata?.sourceRole) ?? undefined,
       kind: highSignal ? "fact" : "event",
     });
-    const suppression = peekMemorySuppressionStore();
-    const isForgotten = (text: string) => suppression?.isForgotten(actorId, text) === true;
-    const filteredExtraction: UnifiedExtraction = {
-      ...extraction,
-      memories: extraction.memories.filter((text) => !isForgotten(text)),
-      facts: extraction.facts.filter((fact) => !isForgotten(`${fact.field} ${fact.value}`)),
-      understandings: extraction.understandings.filter((note) => !isForgotten(`${note.topic} ${note.note}`)),
-      profileOps: extraction.profileOps?.filter((op) => !isForgotten(`${op.line ?? ""} ${op.match ?? ""}`)),
-    };
-    extraction = filteredExtraction;
+    if (peekMemorySuppressionStore()?.isBeforeActorClear(actorId, record.createdAt)) return [];
+    const usedFallback = !extraction.groundingApplied && extraction.memories.length === 0 && !!fallbackText;
+    extraction = prepareMemoryWrite(actorId, sourceId, fallbackText ?? "", extraction).extraction!;
     const understandings =
       extraction.understandings.length > 0 ? extraction.understandings : undefined;
     const corrections =
@@ -343,8 +342,8 @@ export class AgenticMemoryIngestService {
 
     if (extraction.decision === "reject") {
       // 被拒存：results 为空（账本不落 claim），但纠正/理解/事实仍要落地
-      if (understandings || corrections || facts || forget || referents || profileOps) {
-        this.fireWriteHooks({
+      if (understandings || corrections || facts || forget || referents || profileOps || followUps) {
+        await this.fireWriteHooks({
           actorId,
           sourceId,
           context,
@@ -356,29 +355,25 @@ export class AgenticMemoryIngestService {
           facts,
           forget,
           referents,
+          followUps,
           profileOps,
         });
       }
       return [];
     }
 
-    const memories =
-      extraction.memories.length > 0
-        ? extraction.memories
-        : fallbackText && !isForgotten(fallbackText)
-          ? [fallbackText]
-          : [];
+    const memories = extraction.memories;
     // 原文兜底标记（写入即精简原则的补丁）：抽取未产出条目时落库的是未蒸馏
     // 原文/合并残片——这类条目打 extractionFallback 标记并压低 importance，
     // TTL 按低分加速淡出（base 90d × (0.5+0.15) ≈ 59d，且不享受 ≥0.8 豁免），
     // 而非按 remember=0.7 的待遇长期占位。精简失败的记忆不值得永久保留。
-    const usedFallback = extraction.memories.length === 0 && !!fallbackText && fallbackText.length > 0;
     if (usedFallback) {
       console.log(
         `[agentic-memory] unified 抽取未产条目，原文兜底入库（extractionFallback，低重要度） source=${sourceId}: ${fallbackText!.slice(0, 60)}`,
       );
     }
     const results: Mem0WrittenItem[] = [];
+    const failures: unknown[] = [];
     for (const item of memories) {
       // v3 写入门：任务态/一次性提醒/协议残留/回声体在入口即拒（此前靠生命周期
       // 遗忘回收，实测 327 条里 41 条化石——出口收口后不再产生新污染）
@@ -438,6 +433,8 @@ export class AgenticMemoryIngestService {
               : {}),
             ...extraMetadata,
             ...memoryRecordMetadata(record),
+            ...(extraction.memoryEvidence?.find((claim) => claim.text === item)?.metadata
+              ? { claimMetadata: extraction.memoryEvidence.find((claim) => claim.text === item)!.metadata, memoryGrounding: "user_quotation" } : {}),
           },
           // 统一抽取已完成记忆改写，Mem0 侧直存，不再进 infer 的 LLM
           infer: false,
@@ -446,7 +443,9 @@ export class AgenticMemoryIngestService {
         for (const r of addResult?.results ?? []) {
           if (r?.id) results.push(r);
         }
+        if (!addResult?.results?.some((item) => item.id)) throw new Error("Memory index returned no write receipt");
       } catch (err) {
+        failures.push(err);
         console.error("[agentic-memory] unified 直存失败（跳过该条）:", err);
       }
     }
@@ -458,9 +457,9 @@ export class AgenticMemoryIngestService {
       facts ||
       forget ||
       referents ||
-      profileOps
+      profileOps || followUps
     ) {
-      this.fireWriteHooks({
+      await this.fireWriteHooks({
         actorId,
         sourceId,
         context,
@@ -476,6 +475,7 @@ export class AgenticMemoryIngestService {
         profileOps,
       });
     }
+    if (failures.length) throw new AggregateError(failures, "Memory index write incomplete");
     return results;
   }
 
@@ -515,6 +515,7 @@ export class AgenticMemoryIngestService {
     highSignal: boolean,
     extraMetadata?: Record<string, unknown>,
   ): Promise<Mem0WrittenItem[]> {
+    if (peekMemorySuppressionStore()?.isForgotten(actorId, body)) return [];
     const gateVerdict = gateLtmWrite(body, sourceId);
     if (!gateVerdict.admit) {
       console.log(`[ltm-gate] 拒绝 Mem0 infer 写入(${gateVerdict.reason}) source=${sourceId}: ${body.slice(0, 60)}`);
@@ -537,6 +538,7 @@ export class AgenticMemoryIngestService {
       kind: highSignal ? "fact" : "event",
     });
     const sourceRole = record.sourceRole;
+    if (peekMemorySuppressionStore()?.isBeforeActorClear(actorId, record.createdAt)) return [];
     assertMemoryWriter("mem0", "AgenticMemoryIngestService");
     const addResult = (await this.memory.add(
       [{ role: sourceRole === "assistant" ? "assistant" : "user", content: trimmed }],
@@ -566,8 +568,9 @@ export class AgenticMemoryIngestService {
     )) as unknown as { results?: Mem0WrittenItem[] };
 
     const results = addResult?.results ?? [];
+    if (!results.some((item) => item.id)) throw new Error("Memory index returned no write receipt");
     if (results.length > 0) {
-      this.fireWriteHooks({ actorId, sourceId, context, highSignal, record, results });
+      await this.fireWriteHooks({ actorId, sourceId, context, highSignal, record, results });
     }
     return results;
   }

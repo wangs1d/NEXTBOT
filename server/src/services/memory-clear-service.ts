@@ -12,6 +12,10 @@ import { getShortTermMemoryGatewayService } from "./short-term-memory-gateway.js
 import { getConversationTimelineService } from "./conversation-timeline.js";
 import { getGlobalMemoryInventory } from "../brain/memory-inventory.js";
 import { clearActorTranscript } from "./wal-transcript.js";
+import { getMemoryConsolidationService } from "./memory-consolidation-service.js";
+import { getMemoryLifecycleService } from "../agentic-memory/memory-lifecycle-controller.js";
+import { getMemoryLifecycleOpStore } from "../agentic-memory/memory-lifecycle-ops.js";
+import { listActorIndex } from "../agentic-memory/memory-forget-closure.js";
 
 export type ClearAllMemoryResult = {
   chat: boolean;
@@ -21,6 +25,8 @@ export type ClearAllMemoryResult = {
   agenticMemory: number;
   dailyDigest: number;
   shortTermSessions: number;
+  /** Read barriers are installed, but physical index deletion needs retry. */
+  indexCleanupPending: boolean;
 };
 
 /**
@@ -31,6 +37,18 @@ export async function clearAllMemoryForActor(
   actorId: string,
   deps: { externalChat?: ExternalChatProvider | null; agentMemorySyncService: AgentMemorySyncService },
 ): Promise<ClearAllMemoryResult> {
+  const variants = actorIdVariants(actorId);
+  const consolidation = getMemoryConsolidationService();
+  const lifecycle = getMemoryLifecycleService();
+  const suppression = getMemorySuppressionStore();
+  if (!suppression) throw new Error("Cannot persist actor-clear barrier");
+  for (const variant of variants) suppression.markActorCleared(variant);
+  for (const variant of variants) {
+    await lifecycle.pauseActor(variant);
+    await consolidation?.pauseAndDiscardActor(variant);
+    await getMemoryComponents().factStore?.projections.pauseActor(variant);
+  }
+  try {
   const masterOn = getAgentRuntimeConfig().masterDelegation.enabled;
   const primarySessionId = resolvePrimaryChatSessionId(actorId, masterOn);
 
@@ -61,6 +79,7 @@ export async function clearAllMemoryForActor(
   const nodesCleared = humanMemory
     ? actorIdVariants(actorId).reduce((sum, v) => sum + humanMemory.clearActorMemory(v), 0)
     : 0;
+  await humanMemory?.flushPersistence();
 
   // 3. 结构化记忆（agent-memory-sync）——任一形式清成功即视为已清
   const syncCleared = actorIdVariants(actorId).reduce(
@@ -72,24 +91,28 @@ export async function clearAllMemoryForActor(
   //    user_id（此前 {topK} 裸调必抛，清空对 mem0 完全失效）；按 actorIdVariants
   //    逐形式扫（userId 写入键历史上两种形式并存）再按 metadata.actorId 过滤删。
   let mem0Cleared = 0;
+  let indexDeleteFailed = false;
   const mem0 = getAgenticMemoryRuntime();
   if (mem0?.memory) {
     try {
       type Mem0Record = { id: string; metadata?: { actorId?: string } };
       for (const variant of actorIdVariants(actorId)) {
-        const allResult = (await mem0.memory.getAll({
-          topK: 10000,
-          filters: { user_id: variant },
-        })) as { results?: Mem0Record[] };
-        const toDelete = (allResult.results ?? []).filter(
-          (m) => (m.metadata?.actorId ?? actorId) === actorId,
+        const allResult: Mem0Record[] = await listActorIndex(mem0.memory, variant);
+        const toDelete = allResult.filter(
+          (m) => !m.metadata?.actorId || variants.includes(m.metadata.actorId),
         );
         for (const m of toDelete) {
-          await mem0.memory.delete(m.id).catch(() => {});
+          try {
+            await mem0.memory.delete(m.id);
+            mem0Cleared++;
+          } catch (err) {
+            indexDeleteFailed = true;
+            console.warn(`[memory-clear] index delete remains pending id=${m.id}:`, err);
+          }
         }
-        mem0Cleared += toDelete.length;
       }
     } catch (e) {
+      indexDeleteFailed = true;
       console.warn("[memory-clear] clear mem0 failed:", e instanceof Error ? e.message : e);
     }
   }
@@ -136,7 +159,8 @@ export async function clearAllMemoryForActor(
   for (const variant of actorIdVariants(actorId)) {
     ledgerCleared += components.ledger?.purgeActor(variant) ?? 0;
     provenanceCleared += components.provenance?.purgeActor(variant) ?? 0;
-    bridgeLinksCleared += components.bridge?.purgeActor(variant) ?? 0;
+    // Preserve cleanup linkage if the external index is unavailable.
+    if (!indexDeleteFailed) bridgeLinksCleared += components.bridge?.purgeActor(variant) ?? 0;
     understandingCleared += components.understandingStore?.purgeActor(variant) ?? 0;
     factsCleared += components.factStore?.purgeActor(variant) ?? 0;
     ftsCleared += components.fts?.purgeActor(variant) ?? 0;
@@ -146,6 +170,7 @@ export async function clearAllMemoryForActor(
     // 侧表行不回收会变成孤儿且归档量统计失真。
     reinforcementCleared += getMemoryReinforcementStore()?.purgeActor(variant) ?? 0;
     getMemorySuppressionStore()?.purgeActor(variant);
+    getMemoryLifecycleOpStore().purgeActor(variant);
   }
   if (ledgerCleared + provenanceCleared + bridgeLinksCleared + understandingCleared + factsCleared + ftsCleared + reinforcementCleared + lifeModelCleared > 0) {
     console.info(
@@ -175,5 +200,13 @@ export async function clearAllMemoryForActor(
     agenticMemory: mem0Cleared,
     dailyDigest: digestCleared,
     shortTermSessions: stmCleared,
+    indexCleanupPending: indexDeleteFailed,
   };
+  } finally {
+    for (const variant of variants) {
+      lifecycle.resumeActor(variant);
+      consolidation?.resumeActor(variant);
+      getMemoryComponents().factStore?.projections.resumeActor(variant);
+    }
+  }
 }

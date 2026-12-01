@@ -13,6 +13,7 @@
  */
 
 import { Semaphore, backgroundTaskLimiter, globalTurnLimiter, isHeavyTool } from "./concurrency-limiter.js";
+import { recordTiming } from "../runtime/performance-metrics.js";
 
 export type ActorQuotaClass = "turn" | "bg" | "heavyTool";
 
@@ -104,27 +105,37 @@ async function acquire(
  * 顺序固定 actor → global（反着取会和别的轮次互等），任一失败即回滚已占的。
  * 排队超时会抛错，语义与只用全局闸时一致（调用方回忙线文案）。
  */
-export async function acquireTurnSlots(actorId: string, timeoutMs: number): Promise<() => void> {
-  const releaseActor = await acquire("turn", actorId, timeoutMs);
-  let releaseGlobal: () => void;
+export async function acquireTurnSlots(actorId: string, timeoutMs: number, traceId?: string): Promise<() => void> {
+  const queueStarted = performance.now();
+  let acquired = false;
   try {
-    releaseGlobal = await globalTurnLimiter.acquire(timeoutMs);
-  } catch (err) {
-    releaseActor();
-    throw err;
+    const releaseActor = await acquire("turn", actorId, timeoutMs);
+    try {
+      const remaining = timeoutMs > 0 ? timeoutMs - (performance.now() - queueStarted) : 0;
+      if (timeoutMs > 0 && remaining <= 0) throw Object.assign(new Error("turn queue deadline exceeded"), { code: "QUEUE_TIMEOUT" });
+      const releaseGlobal = await globalTurnLimiter.acquire(remaining);
+      acquired = true;
+      return () => { releaseGlobal(); releaseActor(); };
+    } catch (err) {
+      releaseActor();
+      throw err;
+    }
+  } finally {
+    const ms = performance.now() - queueStarted;
+    recordTiming(acquired ? "turn.queue" : "turn.queueRejected", ms);
+    if (traceId) console.info(`[turn-queue] ${JSON.stringify({ traceId, acquired, ms: Math.round(ms) })}`);
   }
-  return () => {
-    releaseGlobal();
-    releaseActor();
-  };
 }
 
 /** 一个后台任务的两级名额：同 actor 限流 + 全局 bg 闸（超时 0 = 排队等槽位）。 */
 export async function acquireBgTaskSlots(actorId: string, timeoutMs: number): Promise<() => void> {
+  const queueStarted = performance.now();
   const releaseActor = await acquire("bg", actorId, timeoutMs);
   let releaseGlobal: () => void;
   try {
-    releaseGlobal = await backgroundTaskLimiter.acquire(timeoutMs);
+    const remaining = timeoutMs > 0 ? timeoutMs - (performance.now() - queueStarted) : 0;
+    if (timeoutMs > 0 && remaining <= 0) throw Object.assign(new Error("background queue deadline exceeded"), { code: "QUEUE_TIMEOUT" });
+    releaseGlobal = await backgroundTaskLimiter.acquire(remaining);
   } catch (err) {
     releaseActor();
     throw err;

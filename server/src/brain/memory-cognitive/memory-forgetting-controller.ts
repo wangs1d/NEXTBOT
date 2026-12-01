@@ -19,12 +19,10 @@
 
 import type { MemoryDeletionStage } from "../../services/human-like-memory-service.js";
 import { memoryDecayFactor } from "../../services/memory-record-utils.js";
+import { nextGraphRetentionStage, type GraphRetentionPolicy } from "../../memory/graph-retention.js";
 import {
   forgettingVerdict,
   retentionThresholds,
-  lowerTier,
-  HM_STAGE_BY_TIER,
-  TIER_BY_HM_STAGE,
 } from "../../memory/retention-policy.js";
 import {
   emotionalSalience as computeEmotionalSalience,
@@ -43,6 +41,8 @@ interface MemoryNodeLike {
   accessCount: number;
   deletionStage: MemoryDeletionStage;
   lastAccessedAt: string;
+  correctness?: string;
+  timestamp?: string;
   /** 情绪标记（P0/P2）：metadata.emotion 优先，旧节点按 emotionTags 兜底 */
   metadata?: Record<string, unknown>;
   emotionTags?: string[];
@@ -53,6 +53,7 @@ interface MemoryNodeLike {
  * 真实实现已提供这些方法（Phase 2 已完成），结构兼容即可注入。
  */
 export interface HumanLikeMemoryForgettingLike {
+  getRetentionPolicy?(actorId: string, nodeId: string): GraphRetentionPolicy;
   /** 获取指定 actor 的所有节点 */
   getAllNodes(actorId: string): MemoryNodeLike[];
   /** 更新节点 deletionStage */
@@ -94,6 +95,7 @@ export interface SynapseBusLike {
  *  - synapse 未注入时，reawakenAndStrengthen 仍执行 reawakenNode，仅跳过事件发射
  */
 export class MemoryForgettingController {
+  private readonly transitions = new Map<string, string>();
   private humanLike: HumanLikeMemoryForgettingLike | null = null;
   private synapse: SynapseBusLike | null = null;
 
@@ -120,11 +122,6 @@ export class MemoryForgettingController {
     // 旋钮）。旧变量名 BRAIN_MEMORY_FORGET_PRUNE_THRESHOLD 保留可用，但含义
     // 从「认知图专用」升级为「全局档位边界」——两边不会再各调各的。
     return retentionThresholds().archived;
-  }
-
-  /** 衰减阈值（score < 此值时推进 deletionStage 一级），缺省 0.2 */
-  private getDecayThreshold(): number {
-    return retentionThresholds().cold;
   }
 
   /** 再唤醒加成（frequencyScore 增量），缺省 0.3 */
@@ -216,6 +213,7 @@ export class MemoryForgettingController {
     stats.scanned = nodes.length;
 
     for (const node of nodes) {
+      if (node.correctness === "confirmed" || node.metadata?.pinned === true) continue;
       const score = this.scoreNode(node);
       // 档位判定统一走 retention policy（2026-11-13）：KV 摘要与认知图从此
       // 用同一组阈值、同一套档位阶梯，本模块只保留「档位 ↔ deletionStage」
@@ -224,9 +222,16 @@ export class MemoryForgettingController {
 
       // 1) 掉到 archive 及以下 → 推进 deletionStage 一级
       if (verdict === "archive" || verdict === "purge") {
-        const nextStage = this.nextStage(node.deletionStage);
+        const transitionKey = `${actorId}:${node.id}`;
+        const changedAt = this.transitions.get(transitionKey) ?? node.metadata?.retentionStageChangedAt;
+        const nextStage = nextGraphRetentionStage({ ...node,
+          metadata: { ...node.metadata, ...(changedAt ? { retentionStageChangedAt: changedAt } : {}) },
+        }, this.humanLike.getRetentionPolicy?.(actorId, node.id) ?? {
+          coldStorageAfterDays: 45, softDeleteAfterDays: 120, hardDeleteAfterDays: 365,
+        });
         if (nextStage && nextStage !== node.deletionStage) {
           this.humanLike.updateDeletionStage(actorId, node.id, nextStage);
+          this.transitions.set(transitionKey, new Date().toISOString());
           stats.decayed += 1;
         }
       }
@@ -289,6 +294,7 @@ export class MemoryForgettingController {
 
     const pruneThreshold = this.getPruneThreshold();
     for (const node of nodes) {
+      if (node.correctness === "confirmed" || node.metadata?.pinned === true) continue;
       const score = this.scoreNode(node);
       if (score < pruneThreshold) {
         this.humanLike.pruneNodeEdges(actorId, node.id);
@@ -325,17 +331,4 @@ export class MemoryForgettingController {
     return text.slice(0, keepLen) + "…";
   }
 
-  // ─── 内部工具 ───────────────────────────────────────────────────
-
-  /**
-   * 推进 deletionStage 一级。
-   * active → downranked → cold → soft_deleted → hard_deleted
-   * 已是 hard_deleted 时返回 null（不再推进）。
-   */
-  private nextStage(stage: MemoryDeletionStage): MemoryDeletionStage | null {
-    const tier = TIER_BY_HM_STAGE[stage];
-    if (!tier) return null;
-    const next = lowerTier(tier);
-    return next ? (HM_STAGE_BY_TIER[next] as MemoryDeletionStage) : null;
-  }
 }

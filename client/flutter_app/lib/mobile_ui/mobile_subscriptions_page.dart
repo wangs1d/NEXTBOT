@@ -11,6 +11,7 @@ import "../core/config/api_config.dart";
 import "../core/services/model_api_tester.dart" show MailWatchApi;
 import "../core/services/nb_http.dart";
 import "mobile_glass.dart";
+import "mobile_page_cache.dart";
 import "mobile_theme.dart";
 
 /// 订阅管理页（动态页订阅卡点入）。
@@ -54,8 +55,12 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
 
   Future<void> _probeMail() async {
     try {
-      final Map<String, dynamic> status = await MailWatchApi.status();
+      final Map<String, dynamic> res = await MailWatchApi.status();
       if (!mounted) return;
+      // 多租户改造后响应为 { ok, actorId, status: {...} }，running 在内层
+      final Object? inner = res["status"];
+      final Map<String, dynamic> status =
+          inner is Map<String, dynamic> ? inner : res;
       setState(() => _mailConnected = status["running"] == true);
     } catch (_) {
       // 邮箱状态拿不到不阻塞订阅页——徽标只是提示，不是功能开关
@@ -63,10 +68,23 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
   }
 
   Future<void> _load() async {
-    setState(() {
-      _loading = _sub.isEmpty;
-      _error = null;
-    });
+    // 缓存先上屏（与目标/资料库页同一套 stale-while-revalidate）：订阅摘要
+    // 是高频回看页，上次成功响应直接秒显，网络在后台静默刷新（2026-12-01）。
+    final Map<String, dynamic>? cached =
+        await MobilePageCache.instance.read("dynamics-subscriptions");
+    if (!mounted) return;
+    if (cached != null && cached["ok"] == true) {
+      setState(() {
+        _sub = (cached["subscriptions"] as Map<String, dynamic>?) ??
+            const <String, dynamic>{};
+        _loading = false;
+      });
+    } else {
+      setState(() {
+        _loading = _sub.isEmpty;
+        _error = null;
+      });
+    }
     try {
       final Uri uri = Uri.parse(
           "${ApiConfig.httpBase}/api/dynamics/subscriptions?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
@@ -82,6 +100,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
         throw Exception(body["error"]?.toString() ?? "未知错误");
       }
       if (!mounted) return;
+      MobilePageCache.instance.write("dynamics-subscriptions", body);
       setState(() {
         _sub = (body["subscriptions"] as Map<String, dynamic>?) ??
             const <String, dynamic>{};
@@ -89,10 +108,13 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _error = e.toString();
-        _loading = false;
-      });
+      // 已有内容（缓存/上次数据）就保留展示不打断；完全没内容才落错误态
+      if (_sub.isEmpty) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
     }
   }
 

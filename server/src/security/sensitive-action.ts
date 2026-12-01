@@ -15,6 +15,7 @@
  * 步骤自动推进——external 档不自动派发，转「待确认」等用户点头）。
  */
 export type ActionSensitivity = "read" | "act_internal" | "act_external";
+import { getCompositeCapability } from "../external-model/composite-chat-tools.js";
 
 /** 已知外部副作用工具前缀（act_external）。表外工具不默认升档，由调用方自行从严。 */
 const EXTERNAL_TOOL_PREFIXES: string[] = [
@@ -57,13 +58,17 @@ export function classifyToolSensitivity(
   args?: Record<string, unknown> | null,
 ): ActionSensitivity {
   const name = String(toolName ?? "").trim().toLowerCase();
+  const capability = getCompositeCapability(name, args ?? {});
+  if (capability) return capability.sensitivity;
   // 复合工具（单入口 + action 分流）：读类 action 不因族名前缀被误升 external。
   const action = String(args?.action ?? "").trim().toLowerCase();
   // 复合族裸名化后前缀规则失效，按 action 逐分支判定（2026-11-11）。
   if (name === "phone") {
     if (action === "call") return "act_external";
     if (action === "number") return "read";
+    if (["sms_list", "call_log", "alarm_list"].includes(action)) return "read";
   }
+  if (["phone.sms_list", "phone.call_log", "alarm.list"].includes(name)) return "read";
   if (name === "world.link") {
     if (["send_message", "send_friend_request", "respond_friend_request"].includes(action)) return "act_external";
     if (["list_friends", "list_requests"].includes(action)) return "read";

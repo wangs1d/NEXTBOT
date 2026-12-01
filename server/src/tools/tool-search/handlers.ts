@@ -8,8 +8,12 @@ import {
   type AdaptiveDeferredToolSearchMatch,
 } from "./adaptive-catalog.js";
 import { slimJsonSchema, firstSentence } from "./schema-slim.js";
+import { slimParameters } from "./schema-slimmer.js";
 import { domainsForTool, resolveDomainDef } from "./tool-category.js";
-import { getAdaptiveSearchRouting } from "./adaptive-catalog.js";
+import type { AdaptiveSearchRouting } from "./adaptive-catalog.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { ToolSearchRunContext } from "./search-context.js";
+import { classifyToolRisk } from "../../services/tool-risk.js";
 import { getToolSearchConfig } from "./env.js";
 import { getDataDir } from "../../config/data-dir.js";
 import { getQueryEmbedding, getQueryEmbeddingBounded, peekQueryEmbedding } from "./tool-embedding.js";
@@ -23,6 +27,7 @@ import { loadFeedbackState, saveFeedbackState } from "./feedback-state-persisten
 import { isRegisteredSkillChatToolName } from "../../skills/skill-openai-bridge.js";
 
 const historyStore: HistoryScoreStore = sharedHistoryStore;
+const searchScope = new AsyncLocalStorage<{ run: ToolSearchRunContext; routing?: AdaptiveSearchRouting }>();
 
 /**
  * 常驻（车道可见）工具的描述信息，供 discover/describe 回退查询。
@@ -69,11 +74,12 @@ export async function executeToolSearchBridge(
   args: Record<string, unknown>,
   catalog: DeferredToolCatalog,
   residentTools?: ResidentToolInfo[],
+  runContext = new ToolSearchRunContext(),
 ): Promise<ToolSearchBridgeResult> {
   const cfg = getToolSearchConfig();
 
   if (bridgeName === "tool_discover") {
-    return executeToolDiscover(args, catalog, cfg, residentTools);
+    return searchScope.run({ run: runContext }, () => executeToolDiscover(args, catalog, cfg, residentTools));
   }
 
   return { kind: "discover", ok: false, result: { error: `未知桥接工具: ${bridgeName}` } };
@@ -189,7 +195,7 @@ function executeToolDiscoverByDomain(
   // 2026-11-20 Skill 包（两级层次）：domain 传 skill id（如 ride/travel）时，
   // 展开为该 skill 覆盖的全部能力域一次拉全族——意图粒度优于逐域往返。
   const skill = isSkillBundleId(domain) ? findSkillBundle(domain) : undefined;
-  const domainsToPull = skill ? skill.domains : [domain];
+  const domainsToPull = skill ? [...new Set([domain, ...skill.domains])] : [domain];
   const members = [
     ...new Set(
       catalog.entries
@@ -232,6 +238,7 @@ function executeToolDiscoverByDomain(
     }
     return match;
   });
+  searchScope.getStore()?.run.record(`domain:${domain}`, members);
   return Promise.resolve({
     kind: "discover",
     ok: true,
@@ -284,6 +291,7 @@ async function executeToolDiscoverByName(
     return { kind: "discover", ok: false, result: { error: `未找到延迟工具: ${name}` } };
   }
   const result: Record<string, unknown> = { mode: "describe", tool: schema };
+  if (!query) searchScope.getStore()?.run.record(`name:${name}`, [String(schema.name ?? name)]);
   if (query) {
     const limit = resolveSearchLimit(args.limit, cfg);
     result.search = await searchAdaptiveAgentPath(catalog, query, limit, {
@@ -319,7 +327,7 @@ async function executeToolDiscoverByQuery(
       matches = [
         {
           ...matches[0],
-          parameters: (slimJsonSchema(topSchema.parameters) as Record<string, unknown>) ?? {
+          parameters: (slimParameters(topSchema.parameters) as Record<string, unknown>) ?? {
             type: "object",
             properties: {},
           },
@@ -331,12 +339,12 @@ async function executeToolDiscoverByQuery(
 
   // 高置信只读 top-1 预执行标记：省 1 轮 tool_call round trip
   // 条件：top-1 置信度 >= 0.85、无必需参数、工具名不涉写操作
-  const routing = getAdaptiveSearchRouting(catalog);
+  const routing = searchScope.getStore()?.routing;
   const preExecution =
     matches.length > 0 &&
     (routing?.confidence ?? 0) >= 0.85 &&
     matches[0].requiredParameters.length === 0 &&
-    !isWriteToolName(matches[0].name)
+    classifyToolRisk(matches[0].name) === "read_only"
       ? { tool_name: matches[0].name, inferred_args: {} as Record<string, unknown>, status: "ready" as const }
       : undefined;
   // LLM 视图剥离：resource_type/domain/capability 是内部诊断字段（每条重复展开
@@ -347,7 +355,9 @@ async function executeToolDiscoverByQuery(
     score: m.score,
     ...(m.parameterNames.length > 0 ? { parameterNames: m.parameterNames } : {}),
     ...(m.requiredParameters.length > 0 ? { requiredParameters: m.requiredParameters } : {}),
-    ...(m.parameters != null ? { parameters: m.parameters } : {}),
+    ...(m.parameters != null
+      ? { parameters: slimParameters(m.parameters) as Record<string, unknown> }
+      : {}),
   }));
   return {
     kind: "discover",
@@ -401,63 +411,41 @@ async function searchAdaptiveAgentPath(
     queryVector: queryVector ?? undefined,
     tenantId: options.tenantId,
     agentContextHash: options.agentContextHash,
+    onRouting: (routing) => { const scope = searchScope.getStore(); if (scope) scope.routing = routing; },
   });
-  recordSearchContext(catalog, query, matches);
+  searchScope.getStore()?.run.record(query, matches.map((m) => m.name));
   return matches;
 }
 
-function recordSearchContext(
-  catalog: DeferredToolCatalog,
-  query: string,
-  matches: Array<{ name: string }>,
+export function recordToolSearchExecution(
+  run: ToolSearchRunContext, catalog: DeferredToolCatalog, chosen: string,
+  outcome: { callId: string; ok: boolean; latencyMs: number; infrastructureFailure?: boolean },
 ): void {
-  const ctx = catalog as DeferredToolCatalog & {
-    lastSearchQuery?: string;
-    lastSearchMatches?: string[];
-  };
-  ctx.lastSearchQuery = query;
-  ctx.lastSearchMatches = matches.slice(0, 5).map((m) => m.name);
-}
-
-function recordToolCallFeedback(catalog: DeferredToolCatalog, chosen: string): void {
-  const ctx = catalog as DeferredToolCatalog & {
-    lastSearchQuery?: string;
-    lastSearchMatches?: string[];
-  };
-  if (!ctx.lastSearchQuery || !ctx.lastSearchMatches || !ctx.lastSearchMatches.includes(chosen)) {
-    return;
-  }
+  // A resident/plumbing call after a search is not evidence of a deferred recall miss.
+  const entry = catalog.byName.get(chosen) ?? catalog.byApiName.get(chosen);
+  if (!entry) return;
+  chosen = entry.registryName;
+  const observed = run.observe(chosen, outcome.callId);
+  if (!observed) return;
+  const { snapshot, rank: chosenRank } = observed;
   const now = new Date().toISOString();
   // 召回质量观测（阶段优化⑤）：模型实际选中的工具在召回列表中的排名
   // （0 = top-1；-1 = 选了召回列表之外的工具，检索漏报）
-  const chosenRank = ctx.lastSearchMatches.indexOf(chosen);
   toolSearchMetrics.recordRecall(chosenRank);
-  if (chosenRank < 0) recordRecallMissSample(ctx.lastSearchQuery, chosen, ctx.lastSearchMatches);
+  if (chosenRank < 0) recordRecallMissSample(snapshot.query, chosen, snapshot.matches);
   // 阶段收口：调用成功同步驱动 rate_limited 复位 + 图边权重强化（Python
   // feedback.py 语义的进程内收敛实现）
-  recordAdaptiveResourceFeedback(chosen, true);
-  void reinforceAdaptiveGraphEdges(catalog, chosen).catch(() => {});
+  if (outcome.ok || outcome.infrastructureFailure) recordAdaptiveResourceFeedback(chosen, outcome.ok);
+  if (outcome.ok) void reinforceAdaptiveGraphEdges(catalog, chosen).catch(() => {});
   void historyStore.record({
     resource_id: chosen,
-    success: true,
-    latency_ms: 0,
-    result_quality_score: 0.8,
+    success: outcome.ok,
+    latency_ms: outcome.latencyMs,
+    result_quality_score: outcome.ok ? 0.8 : 0,
     call_timestamp: now,
-  });
-  const top1 = ctx.lastSearchMatches[0];
-  if (top1 && top1 !== chosen) {
-    // 实际选中的工具不是检索 top-1：记 top-1 一次失败反馈——连续失败触发
-    // rate_limited 旁路，并抬升该意图的 top-p 阈值（下次召回扩候选面）。
-    recordAdaptiveResourceFeedback(top1, false);
-    void reinforceAdaptiveTopPForQuery(ctx.lastSearchQuery).catch(() => {});
-    void historyStore.record({
-      resource_id: top1,
-      success: false,
-      latency_ms: 0,
-      result_quality_score: 0,
-      call_timestamp: now,
-    });
-  }
+  }).catch(() => {});
+  // A tool not selected is not a failed execution. Only real failures/misses widen recall.
+  if (!outcome.ok || chosenRank < 0) void reinforceAdaptiveTopPForQuery(snapshot.query).catch(() => {});
 }
 
 // ---- 检索漏报样本采集（改写语料回流）：chosen 不在召回列表 = 检索面真实盲区 ----
@@ -517,6 +505,7 @@ async function searchWithAdaptiveFallback(
   query: string,
   limit: number,
   options: {
+    onRouting?: (routing: AdaptiveSearchRouting) => void;
     includeSchema?: boolean;
     queryVector?: number[] | Float32Array;
     tenantId?: string;

@@ -87,6 +87,30 @@ export type GraphEdgeRow = {
   updated_at: string;
 };
 
+/**
+ * 记录一致性戳：只包含「缓存是否仍然有效」需要比对的字段。
+ * 见 {@link ToolRegistryStore.getRecordStamp}。
+ */
+export type RecordStamp = {
+  resource_id: string;
+  tenant_id: string;
+  updated_at: string;
+  level3_pointer: string;
+  version: string;
+  status: string;
+};
+
+function stampOf(record: ResourceRecord): RecordStamp {
+  return {
+    resource_id: record.level1.resource_id,
+    tenant_id: record.tenant_id,
+    updated_at: record.updated_at,
+    level3_pointer: record.level3_pointer,
+    version: String(record.level1.version ?? ""),
+    status: String(record.level1.status ?? ""),
+  };
+}
+
 export type ToolRegistryStoreOptions = {
   qdrantUrl?: string;
   qdrantApiKey?: string;
@@ -607,6 +631,40 @@ export class ToolRegistryStore {
       return this.rowToRecord(row, capRow);
     } catch (e) {
       console.warn(`[tool-registry] getRecord failed (id=${resourceId})`, e);
+      throw e;
+    }
+  }
+
+  /**
+   * 轻量一致性戳（2026-12-01）：只取「命中可用缓存」需要比对的 6 个字段，
+   * 不 join level-2 能力表，也不构造完整 ResourceRecord。
+   *
+   * 用途：懒加载在热路径上要复核"记录有没有变"，此前调用 getRecord（2 次同步
+   * SQLite 查询 + 完整对象构造）。用戳替代后，单次 load 的存储查询从 3 次降到 2 次，
+   * 且不触发 level-2 的额外查询。
+   */
+  async getRecordStamp(resourceId: string): Promise<RecordStamp | null> {
+    if (this.memoryMode) {
+      const record = this.memoryRecords.get(resourceId);
+      return record ? stampOf(record) : null;
+    }
+    this.requireSqlite();
+    try {
+      const row = this.sqlite!.prepare(
+        "SELECT resource_id, tenant_id, updated_at, level3_pointer, level1_json FROM resource_record WHERE resource_id = ?",
+      ).get(resourceId) as Pick<ResourceRecordRow, "resource_id" | "tenant_id" | "updated_at" | "level3_pointer" | "level1_json"> | undefined;
+      if (!row) return null;
+      const level1 = JSON.parse(row.level1_json) as Level1IndexMeta;
+      return {
+        resource_id: row.resource_id,
+        tenant_id: row.tenant_id,
+        updated_at: row.updated_at,
+        level3_pointer: row.level3_pointer,
+        version: String(level1.version ?? ""),
+        status: String(level1.status ?? ""),
+      };
+    } catch (e) {
+      console.warn(`[tool-registry] getRecordStamp failed (id=${resourceId})`, e);
       throw e;
     }
   }

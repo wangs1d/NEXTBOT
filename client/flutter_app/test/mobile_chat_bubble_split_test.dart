@@ -19,6 +19,7 @@ import "package:fake_async/fake_async.dart";
 import "package:flutter_test/flutter_test.dart";
 
 import "package:nextbot/mobile_ui/mobile_chat_controller.dart";
+import "mobile_chat_intro_pacing_test.dart" show EmptyHistoryStoreForTest;
 
 /// 本地 WebSocket 服务器：控制器构造即连接，连不上会走重连定时器并触发
 /// web_socket 包的异步断连错误污染测试 zone。起真监听端最稳。
@@ -94,7 +95,7 @@ void main() {
       };
 
   test("分泡 chunk 组装：流式只缓冲不落屏，flush 后按序整泡弹出", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(turnStarted());
     expect(c.messages.length, 1, reason: "turn_started 建占位");
@@ -123,7 +124,7 @@ void main() {
   });
 
   test("done 对账：逐泡定稿、服务端文本为准、占位撤除、多泡块只留非 text 块", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "哎，在呢。"));
     c.debugHandleWsEvent(chunk("assistant-trace-1-b2", "有什么事？"));
@@ -154,7 +155,7 @@ void main() {
   });
 
   test("done 对账：漏收 b2 chunk 时按对账走揭示队列补建", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "在呢。"));
     c.debugHandleWsEvent(done(
@@ -173,7 +174,7 @@ void main() {
   });
 
   test("撤回轮：stream_reset 撤缓冲，done 不带 bubbles 单条落屏不留泡壳", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "旧版说法一。"));
     c.debugHandleWsEvent(chunk("assistant-trace-1-b2", "旧版说法二。"));
@@ -195,7 +196,7 @@ void main() {
   });
 
   test("分泡轮 media_ready 挂占位泡，不开幻影占位", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "找了几张图。"));
     c.debugHandleWsEvent(<String, dynamic>{
@@ -214,7 +215,7 @@ void main() {
   });
 
   test("照片流式挂占位、done 后清空，最终卡片只挂末泡渲染一次", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "我去找几张。"));
     c.debugHandleWsEvent(<String, dynamic>{
@@ -253,7 +254,7 @@ void main() {
   });
 
   test("回归：非分泡单泡链路行为不变", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(turnStarted());
     c.debugHandleWsEvent(chunk("assistant-trace-1", "单泡正文。"));
@@ -270,7 +271,7 @@ void main() {
   });
 
   test("跨轮隔离：他轮 trace 的缓冲泡不受本轮 done 收口影响", () {
-    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);
     c.debugHandleWsEvent(chunk("assistant-trace-A-b1", "A 轮第一泡。"));
     c.debugHandleWsEvent(chunk("assistant-trace-B-b1", "B 轮第一泡。"));
@@ -299,9 +300,26 @@ void main() {
     expect(c.messages[1].streaming, isFalse);
   });
 
+  test("100 single-message chunks coalesce notifications without losing text", () {
+    fakeAsync((FakeAsync async) {
+      final c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
+      c.debugHandleWsEvent(turnStarted());
+      c.debugHandleWsEvent(chunk("assistant-trace-1", "warmup"));
+      async.elapse(const Duration(milliseconds:20));
+      int notifications = 0;
+      c.addListener(() { notifications++; });
+      for (int i = 0; i < 100; i++) { c.debugHandleWsEvent(chunk("assistant-trace-1", "x")); }
+      expect(notifications,0);
+      expect(c.messages.last.text, "warmup${List<String>.filled(100,"x").join()}");
+      async.elapse(const Duration(milliseconds:20));
+      expect(notifications,1);
+      c.dispose();
+    });
+  });
+
   test("揭示泵：泡整条落屏、done 后末泡按间隔补排（fakeAsync 计时）", () {
     fakeAsync((FakeAsync async) {
-      final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl());
+      final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
       c.debugHandleWsEvent(chunk("assistant-trace-1-b1", "第一泡。"));
       c.debugHandleWsEvent(chunk("assistant-trace-1-b2", "第二泡。"));
       // b1 完成（b2 开）即入队；事件循环转起来之前不落屏

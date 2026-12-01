@@ -3,6 +3,7 @@ import "dart:io";
 import "dart:typed_data";
 
 import "package:flutter/material.dart";
+import "../core/widgets/selected_builder.dart";
 
 import "../core/config/api_config.dart";
 import "../core/config/media_url.dart";
@@ -166,8 +167,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       extendBodyBehindAppBar: true,
       appBar: PreferredSize(
         preferredSize: const Size.fromHeight(84),
-        child: ListenableBuilder(
+        child: SelectedBuilder(
           listenable: _controller,
+          select: () => (_controller.isSideChatActive, _controller.activeSideTitle, _controller.activityLabel),
           builder: (context, _) => _buildTopBar(context, p),
         ),
       ),
@@ -175,8 +177,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
         children: <Widget>[
           // 断线横幅（2026-11-10）：WS 掉线/重连期间必须可见——「假在线」
           // 曾让用户以为消息已发出，实际全沉在离线队列。
-          ListenableBuilder(
+          SelectedBuilder(
             listenable: _controller,
+            select: () => (_controller.isConnected, _controller.hasConnectedOnce),
             builder: (context, _) => _buildConnectionBanner(context, p),
           ),
           Expanded(
@@ -197,8 +200,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
               },
             ),
           ),
-          ListenableBuilder(
+          SelectedBuilder(
             listenable: _controller,
+            select: () => (_controller.errorMessage, _controller.isPlanFlowActive, _controller.isSideChatActive),
             builder: (context, _) => _buildInputBar(context, p),
           ),
         ],
@@ -661,6 +665,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
       _controller.messages.any((ChatMessage m) => m.role == "user");
 
   Widget _buildMessageList(BuildContext context, MobilePalette p) {
+    final List<ChatMessage> messages = _controller.messages;
+    // One index per list build, not one linear history scan per retained row.
+    final Map<String, int> messageIndexes = <String, int>{};
+    for (int i = 0; i < messages.length; i++) {
+      messageIndexes.putIfAbsent(messages[i].messageId, () => i);
+    }
     final TravelPlanFlowController? planFlow = _controller.planFlow;
     final bool showPlanFlow = planFlow != null;
     if (_controller.messages.isEmpty && !showPlanFlow) {
@@ -697,9 +707,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
               return showPlanFlow ? 0 : null;
             }
             if (key is! ValueKey<String>) return null;
-            final int msgIndex = _controller.messages
-                .indexWhere((ChatMessage m) => m.messageId == key.value);
-            if (msgIndex < 0) return null;
+            final int? msgIndex = messageIndexes[key.value];
+            if (msgIndex == null) return null;
             final int viewIndex =
                 openingOnly ? msgIndex : messageCount - 1 - msgIndex;
             final int typedIndex = viewIndex + flowOffset;

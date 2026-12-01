@@ -12,7 +12,7 @@
  *  - 只返回名字、没有下发 schema 的 tool_search 不转正（避免无脑扩面）。
  */
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { describe, test, after } from "node:test";
 
 import { streamCompletionWithTools } from "../src/external-model/openai-compatible-tool-loop.js";
 import type { ChatToolExecutionContext } from "../src/external-model/types.js";
@@ -207,7 +207,19 @@ describe("真实语料的延迟目录召回（手机端浏览器/比价说法）
   });
 });
 
-describe("延迟目录 discover 转正（假 client 端到端）", () => {
+/**
+ * 回滚通道覆盖（2026-12-01 P1-2 后默认关闭）：
+ * 现行默认是「不转正、用 tool_invoke 执行」（见 tool-invoke-dispatch.test.ts），
+ * 本套件保留 AGENT_TOOL_DISCOVER_PROMOTE=1 的旧行为，确保回滚开关仍然可用。
+ */
+describe("延迟目录 discover 转正（假 client 端到端，AGENT_TOOL_DISCOVER_PROMOTE=1）", () => {
+  const original = process.env.AGENT_TOOL_DISCOVER_PROMOTE;
+  process.env.AGENT_TOOL_DISCOVER_PROMOTE = "1";
+  after(() => {
+    if (original === undefined) delete process.env.AGENT_TOOL_DISCOVER_PROMOTE;
+    else process.env.AGENT_TOOL_DISCOVER_PROMOTE = original;
+  });
+
   test("discover(name) 下发的 schema 真的进入下一波 tools 并可执行", async () => {
     const { client, requests } = makeFakeClient([
       [
@@ -302,56 +314,65 @@ describe("延迟目录 discover 转正（假 client 端到端）", () => {
     // 生产实证：手机端会话长跑后工具面 47 个，召回 agent_browser.close 被
     // 「已达上限 48，本次不追加」丢掉。这里冻结出 47 个（45 占位 + core + bridge），
     // 验证 discover 转正还能占满第 48 个槽位——不淘汰、不换位。
-    const fillers = Array.from({ length: 45 }, (_, i) =>
-      fnSchema(`filler_${i}`, `占位工具 ${i}`),
-    );
-    const first = makeFakeClient([[contentChunk("好。", "stop")]]);
-    await streamCompletionWithTools(
-      first.client as never,
-      "test-model",
-      [...baseMessages()],
-      () => {},
-      makeCtx([]),
-      {
-        maxRounds: 1,
-        tools: [CORE_TOOL, ...fillers],
-        toolSearchSourceTools: SOURCE_TOOLS,
-        audit: { stage: "main_chat_tools", sessionId: "test-near-cap-promotion" },
-      },
-    );
+    // 2026-12-01：可见面 cap 默认已收紧到 19，本用例专门守 48 硬顶，故显式放开 cap。
+    const originalCap = process.env.AGENT_TOOL_VISIBLE_CAP;
+    process.env.AGENT_TOOL_VISIBLE_CAP = "60";
+    try {
+      // 44 占位 + core + 两个元工具（tool_discover / tool_invoke）= 47，转正正好占第 48 个。
+      const fillers = Array.from({ length: 44 }, (_, i) =>
+        fnSchema(`filler_${i}`, `占位工具 ${i}`),
+      );
+      const first = makeFakeClient([[contentChunk("好。", "stop")]]);
+      await streamCompletionWithTools(
+        first.client as never,
+        "test-model",
+        [...baseMessages()],
+        () => {},
+        makeCtx([]),
+        {
+          maxRounds: 1,
+          tools: [CORE_TOOL, ...fillers],
+          toolSearchSourceTools: SOURCE_TOOLS,
+          audit: { stage: "main_chat_tools", sessionId: "test-near-cap-promotion" },
+        },
+      );
 
-    const second = makeFakeClient([
-      [
-        toolCallChunk(0, "call_d", "tool_discover", JSON.stringify({ name: "agent_browser" })),
-        chunkFinishToolCalls(),
-      ],
-      [
-        toolCallChunk(0, "call_c", "agent_browser", JSON.stringify({ action: "close" })),
-        chunkFinishToolCalls(),
-      ],
-      [contentChunk("已关闭。", "stop")],
-    ]);
-    const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
+      const second = makeFakeClient([
+        [
+          toolCallChunk(0, "call_d", "tool_discover", JSON.stringify({ name: "agent_browser" })),
+          chunkFinishToolCalls(),
+        ],
+        [
+          toolCallChunk(0, "call_c", "agent_browser", JSON.stringify({ action: "close" })),
+          chunkFinishToolCalls(),
+        ],
+        [contentChunk("已关闭。", "stop")],
+      ]);
+      const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
 
-    await streamCompletionWithTools(
-      second.client as never,
-      "test-model",
-      [...baseMessages()],
-      () => {},
-      makeCtx(executed),
-      {
-        maxRounds: 3,
-        tools: [CORE_TOOL],
-        toolSearchSourceTools: SOURCE_TOOLS,
-        audit: { stage: "main_chat_tools", sessionId: "test-near-cap-promotion" },
-      },
-    );
+      await streamCompletionWithTools(
+        second.client as never,
+        "test-model",
+        [...baseMessages()],
+        () => {},
+        makeCtx(executed),
+        {
+          maxRounds: 3,
+          tools: [CORE_TOOL],
+          toolSearchSourceTools: SOURCE_TOOLS,
+          audit: { stage: "main_chat_tools", sessionId: "test-near-cap-promotion" },
+        },
+      );
 
-    assert.ok(
-      toolNamesOf(second.requests[1]).includes("agent_browser"),
-      `47/48 时 discover 应占满最后一个槽位（实际 ${JSON.stringify(toolNamesOf(second.requests[1]))}）`,
-    );
-    assert.equal(executed[0]?.name, "agent_browser");
+      assert.ok(
+        toolNamesOf(second.requests[1]).includes("agent_browser"),
+        `47/48 时 discover 应占满最后一个槽位（实际 ${JSON.stringify(toolNamesOf(second.requests[1]))}）`,
+      );
+      assert.equal(executed[0]?.name, "agent_browser");
+    } finally {
+      if (originalCap === undefined) delete process.env.AGENT_TOOL_VISIBLE_CAP;
+      else process.env.AGENT_TOOL_VISIBLE_CAP = originalCap;
+    }
   });
 
 });

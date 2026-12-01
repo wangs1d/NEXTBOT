@@ -70,22 +70,28 @@ const toolDefinitions: { name: string; description: string; parameters: Record<s
   },
   {
     name: "phone.sms_list",
-    description: "获取真实手机最近短信列表。",
+    description: "查询手机短信并同步后台；手机离线时查询已持久化历史，结果标明同步时间。",
     parameters: {
       type: "object",
       properties: {
-        limit: { type: "integer", description: "最多返回条数，默认 20" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "最多返回条数，默认 20" },
+        query: { type: "string", description: "短信正文或号码关键词" },
+        since: { type: "string", description: "起始时间 ISO8601" },
+        until: { type: "string", description: "结束时间 ISO8601" },
       },
       additionalProperties: false,
     },
   },
   {
     name: "phone.call_log",
-    description: "获取真实手机最近通话记录。",
+    description: "查询手机通话记录并同步后台；手机离线时查询已持久化历史，结果标明同步时间。",
     parameters: {
       type: "object",
       properties: {
-        limit: { type: "integer", description: "最多返回条数，默认 20" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "最多返回条数，默认 20" },
+        query: { type: "string", description: "联系人、号码或通话方向关键词" },
+        since: { type: "string", description: "起始时间 ISO8601" },
+        until: { type: "string", description: "结束时间 ISO8601" },
       },
       additionalProperties: false,
     },

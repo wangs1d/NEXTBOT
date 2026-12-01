@@ -122,6 +122,7 @@ const RULES: ClassRule[] = [
   { prefix: "file.", domain: "work", action: "query", risk: "read" },
   { prefix: "code.", domain: "work", action: "execute", risk: "write" },
   { prefix: "desktop.", domain: "work", action: "execute", risk: "write" },
+  { exact: "browser_task", domain: "work", action: "execute", risk: "write" },
   { prefix: "agent_browser", domain: "work", action: "execute", risk: "write" },
   { prefix: "shared_browser.", domain: "work", action: "execute", risk: "write" },
   // ── comms 通讯触达 ──

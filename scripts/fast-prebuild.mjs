@@ -118,7 +118,8 @@ const results = await Promise.all(
     const pruneDirs = pkg.pruneDirs ?? new Set(["node_modules", "dist", "test", ".git"]);
     const srcNewest = Math.max(...pkg.srcRoots.map((r) => newestMtime(path.join(pkgDir, r), pruneDirs, pkg.testFilePattern)));
     const distNewest = newestDistMtime(distDir);
-    if (srcNewest === 0 || (srcNewest <= distNewest)) {
+    if (!process.argv.includes("--force") && srcNewest > 0 && srcNewest <= distNewest
+        && fs.existsSync(path.join(distDir, "index.js"))) {
       return { pkg, code: 0, skipped: true, elapsed: 0 };
     }
     console.log(`[fast-prebuild] ${pkg.name} 源码有更新，重新构建…`);

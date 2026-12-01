@@ -486,26 +486,18 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
           kind: {
             type: "string",
             enum: ["reminder", "action", "weather_brief", "agent_task"],
-            description: "action=create 无 text 时必填；缺省 reminder。weather_brief 需已保存定位；agent_task 到点让 Agent 执行 prompt",
+            description: "缺省 reminder；weather_brief 需已保存定位",
           },
           description: { type: "string", description: "action=create 无 text 时必填：事项/日程内容" },
           runAt: { type: "string", description: "action=create 无 text 时必填：ISO-8601" },
-          title: { type: "string", description: "完整标题（日程页用；reminder 可选，由 reminderMessage 兜底；非提醒类型必填）" },
-          shortTitle: { type: "string", description: "「今日安排」紧凑短标题：只留核心事项（如「吃药」）；禁复述原句、禁时间词/「提醒我」/悬空「的」开头；缺省服务端生成" },
-          category: { type: "string", enum: ["itinerary", "trivia"], description: "trivia=喝水/睡觉等琐事（照常提醒，不进「今日安排」）；正事填 itinerary；缺省 itinerary" },
+          title: { type: "string", description: "非提醒类型（action/weather_brief/agent_task）必填" },
           recurrence: {
             type: "string",
             enum: ["none", "daily", "weekly", "yearly"],
             description: "默认 none；仅用户明确要每天/每周/每年重复时才填",
           },
-          timezone: { type: "string", description: "IANA 时区，默认 Asia/Shanghai" },
           durationMinutes: { type: "number", description: "事件时长（分钟）。会议/就诊/课程等有时长的安排必填；纯时间点提醒不填" },
           location: { type: "string", description: "事件地点（可选）。说了具体地点就填：据此估算路程并安排提前提醒" },
-          remindBeforeMinutes: {
-            type: "array",
-            items: { type: "number" },
-            description: "提前量提醒（分钟数组）。仅用户明确说了提前量才填；缺省服务端定，不向用户解释",
-          },
           reminderMessage: { type: "string", description: "仅 kind=reminder：用你自己的口吻写一句到点推送文案（你的人格怎么说话就怎么写）；禁复述原句、禁时间词、禁称呼" },
           forceCreate: { type: "boolean", description: "用户明知时间冲突仍坚持创建时传 true（跳过冲突拦截）" },
           alarmIntent: {
@@ -516,76 +508,55 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
               "只有纯提醒不传：用户没提闹钟字样、只说「提醒我开会/吃药/交周报」「加个日程」这类。" +
               "判断依据是用户有没有明确说要闹钟/叫醒，不是他要不要在睡觉后起床。",
           },
-          httpAction: {
-            type: "object",
-            description: "仅 kind=action",
-            properties: { url: { type: "string" }, method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] } },
-          },
-          actionUrl: { type: "string", description: "与 httpAction.url 二选一" },
-          agentTask: {
-            type: "object",
-            description: "仅 kind=agent_task",
-            properties: { prompt: { type: "string" }, accessMode: { type: "string", enum: ["sandbox", "full"] } },
-          },
-          prompt: { type: "string", description: "agent_task 的快捷 prompt 字段" },
+          // ── 2026-12-02 P1-3 裁参：httpAction/actionUrl/agentTask/prompt 已从展示面
+          //    移除（additionalProperties:true 保证仍可透传，缺字段时创建回执会指路）。
+          //    这些是 kind=action/agent_task 的长尾结构化字段，对话面极少用到。
           // ── action=batch_create ──
           items: {
             type: "array",
-            description: "action=batch_create：日程条目数组",
+            description: "action=batch_create：日程条目数组（从课表/排班图/文提取）",
             items: {
               type: "object",
               properties: {
-                description: { type: "string", description: "日程内容（必填），如「高数 课上」" },
-                runAt: { type: "string", description: "开始时间（ISO-8601，必填）；周期项填首次时间" },
-                title: { type: "string", description: "完整标题，可选" },
-                shortTitle: { type: "string", description: "紧凑短标题（≤12字，今日安排展示用）" },
-                category: { type: "string", enum: ["itinerary", "trivia"], description: "缺省 itinerary" },
-                recurrence: { type: "string", enum: ["none", "daily", "weekly", "yearly"], description: "缺省 none" },
-                durationMinutes: { type: "number", description: "时长（分钟），可选" },
-                location: { type: "string", description: "地点（可选），说了具体地点就填" },
-                remindBeforeMinutes: { type: "array", items: { type: "number" }, description: "提前量（分钟）；仅用户明确说了才填，缺省服务端自动分级" },
-                reminderMessage: { type: "string", description: "到点文案，可选（缺省用 description）" },
+                description: { type: "string" },
+                runAt: { type: "string" },
+                title: { type: "string" },
+                shortTitle: { type: "string" },
+                category: { type: "string", enum: ["itinerary", "trivia"] },
+                recurrence: { type: "string", enum: ["none", "daily", "weekly", "yearly"] },
+                durationMinutes: { type: "number" },
+                location: { type: "string" },
+                remindBeforeMinutes: { type: "array", items: { type: "number" } },
+                reminderMessage: { type: "string" },
               },
               required: ["description", "runAt"],
             },
           },
-          // ── action=list_tasks ──
-          from: { type: "string", description: "list_tasks/find_free_slots：范围起点 ISO，可选兜底。一般不用传——服务端已从原话判定；仅原话无时间词时用" },
-          to: { type: "string", description: "list_tasks/find_free_slots：范围终点 ISO，可选兜底，服务端已从原话判定" },
-          // ── action=delete_task / update_task ──
+          from: { type: "string", description: "list_tasks/find_free_slots：范围起点 ISO，可选兜底（一般不用传）" },
+          to: { type: "string", description: "list_tasks/find_free_slots：范围终点 ISO，可选兜底" },
           taskId: {
             type: "string",
             description: "delete_task/update_task/skip_occurrence/reschedule_occurrence：日程 taskId（list_tasks 返回）",
           },
           occurrenceAt: {
             type: "string",
-            description:
-              "skip_occurrence/reschedule_occurrence：要处理的那一次实例时刻（ISO-8601），取 list_tasks 返回的 nextRunAt 或 occurrences 里的值",
+            description: "skip_occurrence/reschedule_occurrence：要处理的实例时刻（ISO，取 list_tasks 的 nextRunAt）",
           },
           at: {
             type: "string",
-            description: "reschedule_occurrence：改到的新时刻（ISO-8601，须在未来）",
+            description: "reschedule_occurrence：改到的新时刻（ISO，须在未来）",
           },
-          // ── action=update_task 补充 ──
           status: {
             type: "string",
             enum: ["active", "paused", "cancelled"],
-            description: "update_task：paused=暂停提醒；cancelled=取消（软删）；active=恢复",
+            description: "update_task：paused=暂停；cancelled=取消；active=恢复",
           },
-          // ── action=find_free_slots 补充 ──
-          dailyWindow: {
-            type: "object",
-            description: "action=find_free_slots：每日可用窗口（HH:MM），默认 09:00–21:00",
-            properties: {
-              start: { type: "string" },
-              end: { type: "string" },
-            },
-          },
-          excludeTaskId: { type: "string", description: "action=find_free_slots：排除自身任务" },
-          limit: { type: "number", description: "action=find_free_slots：最多返回几个空闲槽" },
         },
         required: ["action"],
-        additionalProperties: false,
+        // 2026-12-02 P1-3：展示面只保留高频参数；shortTitle/category/timezone/
+        // remindBeforeMinutes/dailyWindow/excludeTaskId/limit 等长尾字段改由
+        // additionalProperties 透传（服务端默认值齐全），模型不再为它们付 token。
+        additionalProperties: true,
       },
     },
   },

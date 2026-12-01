@@ -18,7 +18,9 @@ import {
   readWalProfileCandidates,
   readWalTurns,
   consolidateProfileFromWal,
+  listWalActorIdsSync,
   loadProfileCheckpoint,
+  packTurnsIntoSegments,
 } from "../src/services/profile-write-scheduler.js";
 import { applyProfileOps, verifyProfileOps } from "../src/brain/user-profile-aggregator.js";
 import { hasRealProfileContent } from "../src/services/user-personalization/user-profile-store.js";
@@ -383,4 +385,122 @@ test("seedWal 辅助自检：天文件落盘", async () => {
   await seedWal(dir);
   const files = await readdir(dir);
   assert.deepEqual(files.filter((f) => f.endsWith(".jsonl")).sort(), ["2026-10-21.jsonl", "2026-10-22.jsonl"]);
+});
+
+test("T2 budget: 分段追平、连续前缀不跳过非候选、每段不超抽取上限", async () => {
+  const walDir = await mkdtemp(join(tmpdir(), "wal-prefix-"));
+  const checkpointFile = join(walDir, "checkpoint.json");
+  // 18 轮 × ~790 字符 ≈ 2 段（每段上限 8000）
+  const turns = Array.from({ length: 18 }, (_, index) => ({ actorId: "u1", ts: `2026-10-22T01:${String(index).padStart(2, "0")}:00.000Z`,
+    userText: `${index}:${"原文".repeat(390)}`, profileCandidate: index > 0 }));
+  await writeFile(join(walDir, "2026-10-22.jsonl"), turns.map((turn) => JSON.stringify(turn)).join("\n"), "utf8");
+  const batches: string[] = [];
+  const deps = { readProfile: () => "", applyOps: async () => true,
+    extractFn: async (text: string) => { batches.push(text); return fakeExtraction([]); } };
+
+  // ① untilTs 截断：只处理前 9 轮，剩余必须计为积压（不能静默丢）
+  const cut = await consolidateProfileFromWal("u1", deps, { walDir, checkpointFile, untilTs: turns[8]!.ts });
+  assert.equal(cut.processed + cut.topUpProcessed, 9);
+  assert.equal(cut.backlogTurns, 9, "截断之外的轮次要报积压");
+  assert.equal(cut.checkpointAdvanced, true);
+  assert.equal((await loadProfileCheckpoint(checkpointFile)).actors.u1, turns[8]!.ts);
+
+  // ② 续跑：一次调用内追平剩余 9 轮
+  batches.length = 0;
+  const rest = await consolidateProfileFromWal("u1", deps, { walDir, checkpointFile });
+  assert.equal(rest.topUpProcessed, 0, "首轮非候选已在上一段处理过，不再重复");
+  assert.equal(rest.processed + rest.topUpProcessed, 9, "一次调用内追平剩余全部轮次");
+  assert.equal(rest.backlogTurns, 0, "追平后积压归零");
+  assert.equal(rest.backlogChars, 0);
+  assert.equal(rest.segments, batches.length, "每段对应一次抽取调用");
+  assert.ok(batches.length > 0 && batches.every((batch) => batch.length <= 8000), "每段不超抽取器上限");
+  assert.equal((await loadProfileCheckpoint(checkpointFile)).actors.u1, turns[17]!.ts);
+});
+
+test("T2 首段必须从最早未处理轮开始，非候选不被候选跳过", async () => {  const walDir = await mkdtemp(join(tmpdir(), "wal-prefix-head-"));
+  const checkpointFile = join(walDir, "checkpoint.json");
+  const turns = Array.from({ length: 18 }, (_, index) => ({ actorId: "u1", ts: `2026-10-22T02:${String(index).padStart(2, "0")}:00.000Z`,
+    userText: `${index}:${"原文".repeat(390)}`, profileCandidate: index > 0 }));
+  await writeFile(join(walDir, "2026-10-22.jsonl"), turns.map((turn) => JSON.stringify(turn)).join("\n"), "utf8");
+  let firstBatch = "";
+  const deps = { readProfile: () => "", applyOps: async () => true,
+    extractFn: async (text: string) => { if (!firstBatch) firstBatch = text; return fakeExtraction([]); } };
+  const stats = await consolidateProfileFromWal("u1", deps, { walDir, checkpointFile });
+  assert.equal(stats.topUpProcessed, 1, "唯一的非候选轮（index 0）必须被处理");
+  assert.ok(firstBatch.includes("0:原文"), "首段从最早一轮开始，不能为了候选跳过它");
+});
+
+test("T2 async side-channel failure never advances checkpoint and successful retry does", async () => {
+  const walDir = await mkdtemp(join(tmpdir(), "wal-side-channel-"));
+  const checkpointFile = join(walDir, "checkpoint.json");
+  await seedWal(walDir);
+  const deps = { readProfile: () => "", applyOps: async () => true,
+    extractFn: async () => ({ ...fakeExtraction([]), facts: [{ field: "职业", value: "后端开发" }] }),
+    applySideChannels: async () => { throw new Error("durable write failed"); } };
+  await assert.rejects(consolidateProfileFromWal("u1", deps, { walDir, checkpointFile }), /durable write failed/);
+  assert.equal((await loadProfileCheckpoint(checkpointFile)).actors.u1, undefined);
+  const success = await consolidateProfileFromWal("u1", { ...deps, applySideChannels: async () => {} }, { walDir, checkpointFile });
+  assert.equal(success.checkpointAdvanced, true);
+});
+
+/* ── P0-2：夜间任务 actor 枚举纳入 turn-wal ─────────────────── */
+
+test("listWalActorIdsSync：只收有画像候选标记的 actor，过滤 ephemeral 与纯测试流", async () => {
+  const walDir = await mkdtemp(join(tmpdir(), "wal-actors-"));
+  const day = "2026-11-30";
+  const rows = [
+    // 真实用户：有候选标记 → 必须进
+    { actorId: "local_user", ts: `${day}T10:00:00.000Z`, userText: "我搬到兴义了", profileCandidate: true },
+    // 真实用户 2：只有高信号 → 也进
+    { actorId: "someone@qq.com", ts: `${day}T10:01:00.000Z`, userText: "记一下我喜欢美式", highSignal: true },
+    // 闲聊流：无任何标记 → 不进（避免夜间白跑 LLM）
+    { actorId: "chat-only", ts: `${day}T10:02:00.000Z`, userText: "今天天气不错" },
+    // ephemeral 占位身份：即使有候选也不进
+    { actorId: "anonymous", ts: `${day}T10:03:00.000Z`, userText: "我叫张三", profileCandidate: true },
+  ];
+  await writeFile(join(walDir, `${day}.jsonl`), rows.map((r) => JSON.stringify(r)).join("\n"), "utf8");
+
+  const ids = listWalActorIdsSync({ walDir, days: 3 });
+  assert.deepEqual(ids.sort(), ["local_user", "someone@qq.com"]);
+
+  const all = listWalActorIdsSync({ walDir, days: 3, requireCandidate: false });
+  assert.equal(all.includes("chat-only"), true, "requireCandidate=false 时收全天文件 actor");
+  assert.equal(all.includes("anonymous"), false, "ephemeral 恒排除");
+});
+
+test("listWalActorIdsSync：漏标但活跃的真实账号要纳入，压测流不纳入", async () => {
+  const walDir = await mkdtemp(join(tmpdir(), "wal-actors-active-"));
+  const day = "2026-11-30";
+  const rows: Array<Record<string, unknown>> = [];
+  // 真实账号：6 轮全部没命中 hint（无候选标记），但确实在聊 → topUp 兜底应纳入
+  for (let i = 0; i < 6; i++) {
+    rows.push({ actorId: "local_user", ts: `${day}T11:0${i}:00.000Z`, userText: `随便聊聊第${i}句` });
+  }
+  // 压测流：20 轮无候选 → 不进（白烧 token）
+  for (let i = 0; i < 20; i++) {
+    rows.push({ actorId: "style-gate-test", ts: `${day}T12:${String(i).padStart(2, "0")}:00.000Z`, userText: `压测第${i}句` });
+  }
+  // 偶发一条：不足活跃阈值 → 不进
+  rows.push({ actorId: "one-off-visitor", ts: `${day}T13:00:00.000Z`, userText: "路过" });
+  await writeFile(join(walDir, `${day}.jsonl`), rows.map((r) => JSON.stringify(r)).join("\n"), "utf8");
+
+  const ids = listWalActorIdsSync({ walDir, days: 3 });
+  assert.equal(ids.includes("local_user"), true, "漏标但活跃的真实账号必须纳入（否则永远是盲区）");
+  assert.equal(ids.includes("style-gate-test"), false, "压测身份即使轮数多也不纳入");
+  assert.equal(ids.includes("one-off-visitor"), false, "不足活跃阈值不纳入");
+});
+
+test("packTurnsIntoSegments：按预算切段且段内连续，超长单轮独占一段", () => {
+  const turn = (i: number, len = 100): TurnWalEntry => ({
+    ts: `2026-11-30T${String(i).padStart(2, "0")}:00:00.000Z`,
+    userText: "x".repeat(len), assistantText: "", highSignal: false, candidate: true,
+  });
+  const render = (t: TurnWalEntry) => t.userText;
+  const segments = packTurnsIntoSegments([turn(1), turn(2), turn(3), turn(4)], render, 250);
+  assert.equal(segments.length, 2, "100×2 放得下，第三轮超预算另起一段");
+  assert.deepEqual(segments.flat().map((t) => t.ts), [turn(1).ts, turn(2).ts, turn(3).ts, turn(4).ts], "不丢轮次、保持时间序");
+
+  const huge = packTurnsIntoSegments([turn(1, 9999), turn(2)], render, 250);
+  assert.equal(huge.length, 2, "超预算首轮独占一段，不能死循环");
+  assert.equal(huge[0]!.length, 1);
 });

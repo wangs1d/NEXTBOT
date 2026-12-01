@@ -147,6 +147,37 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
     await _reload();
   }
 
+  void _showEvidence(String title, ProfileClaimDetails claim) {
+    showDialog<void>(context: context, builder: (BuildContext ctx) => AlertDialog(
+      title: Text(title), content: SingleChildScrollView(child: SelectableText(<String>[
+        claim.label, if (claim.scope != null) "适用范围：${claim.scope}",
+        if (claim.quotes.isEmpty) "旧记录没有可追溯原句，请通过纠正或对话重新确认。" else ...claim.quotes.map((q) => "用户原话：$q"),
+      ].join("\n\n"))), actions: <Widget>[TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("关闭"))]));
+  }
+
+  Future<void> _reviewClaim(ProfileUnderstandingItem item, bool confirm) async {
+    final bool ok = await _api.reviewClaim(item.id, confirm: confirm);
+    if (!mounted) return;
+    if (!ok) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("处理失败，请重试")));
+    await _reload();
+  }
+
+  Future<void> _factAction(ProfileFactItem item, String action) async {
+    if (action == "evidence") { _showEvidence(item.field, item.claim); return; }
+    final TextEditingController controller = TextEditingController(text: item.value);
+    final String? value = await showDialog<String>(context: context, builder: (BuildContext ctx) => AlertDialog(
+      title: Text(action == "forget" ? "忘记这条事实？" : "纠正${item.field}"),
+      content: action == "forget" ? Text("${item.field}：${item.value}\n将通过记忆遗忘流程下线相关记录。") : TextField(controller: controller, autofocus: true),
+      actions: <Widget>[TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("取消")),
+        TextButton(onPressed: () => Navigator.pop(ctx, controller.text.trim()), child: const Text("确认"))]));
+    controller.dispose();
+    if (value == null || value.isEmpty) return;
+    final bool ok = action == "forget" ? await _api.forget(item.field) != null : await _api.correctFact(item.field, value);
+    if (!mounted) return;
+    if (!ok) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("保存失败，请重试")));
+    await _reload();
+  }
+
   @override
   Widget build(BuildContext context) {
     final TextTheme te = Theme.of(context).textTheme;
@@ -161,7 +192,7 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
           Text("它眼里的你", style: te.titleSmall?.copyWith(fontWeight: FontWeight.w700, letterSpacing: 0.5)),
           const SizedBox(height: 2),
           Text(
-            "随对话自动更新 · 右键一条可改/删",
+            "随对话自动更新 · 点按查看依据 · 长按或右键改/删",
             style: te.bodySmall?.copyWith(color: cs.onSurfaceVariant.withValues(alpha: 0.8)),
           ),
         ],
@@ -195,7 +226,7 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
       for (final ProfileSectionData s in data.sections)
         if (s.realLines.isNotEmpty) s,
     ];
-    final bool empty = visibleSections.isEmpty && data.understandings.isEmpty && data.facts.isEmpty;
+    final bool empty = visibleSections.isEmpty && data.understandings.isEmpty && data.facts.isEmpty && data.pendingClaims.isEmpty;
     if (empty) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -239,6 +270,8 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
                 for (final ProfileLineData line in section.realLines)
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
+                    onTap: () => _showEvidence(line.text, line.claim),
+                    onLongPressStart: (LongPressStartDetails d) => _showLineMenuAt(section, line, d.globalPosition),
                     onSecondaryTapUp: (TapUpDetails d) =>
                         _showLineMenuAt(section, line, d.globalPosition),
                     child: Padding(
@@ -253,6 +286,18 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
             ),
           ),
           const SizedBox(height: 10),
+        ],
+        if (data.pendingClaims.isNotEmpty) ...<Widget>[
+          _QuietCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
+            Text("待核实的认识（不会用于回答）", style: te.labelLarge),
+            for (final item in data.pendingClaims) ListTile(contentPadding: EdgeInsets.zero,
+              title: Text(item.note, style: te.bodySmall), onTap: () => _showEvidence(item.topic, item.claim),
+              subtitle: Text(item.claim.quotes.isEmpty ? "缺少原话依据" : item.claim.quotes.first, maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
+                IconButton(tooltip: "这是真的", onPressed: () => _reviewClaim(item, true), icon: const Icon(Icons.check, size: 18)),
+                IconButton(tooltip: "理解错了", onPressed: () => _reviewClaim(item, false), icon: const Icon(Icons.close, size: 18)),
+              ])),
+          ])), const SizedBox(height: 10),
         ],
         // ── 理解 / 事实（只读，随对话演进） ──
         if (data.understandings.isNotEmpty || data.facts.isNotEmpty)
@@ -272,18 +317,34 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
                 ),
                 children: <Widget>[
                   for (final u in data.understandings)
-                    Padding(
+                    InkWell(onTap: () => _showEvidence(u.topic, u.claim), child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 3),
                       child: Text(
                         "· ${u.topic}（${u.kind}）：${u.note}",
                         style: te.bodySmall?.copyWith(height: 1.5),
                       ),
-                    ),
+                    )),
                   for (final f in data.facts)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Text("· ${f.field}：${f.value}", style: te.bodySmall?.copyWith(height: 1.5)),
-                    ),
+                    ListTile(contentPadding: EdgeInsets.zero, dense: true,
+                      title: Text("${f.field}：${f.value}", style: te.bodySmall), subtitle: Text(f.claim.label, style: te.bodySmall),
+                      onTap: () => _showEvidence(f.field, f.claim), trailing: PopupMenuButton<String>(
+                        onSelected: (String action) => _factAction(f, action), itemBuilder: (_) => const <PopupMenuEntry<String>>[
+                          PopupMenuItem(value: "evidence", child: Text("查看依据")), PopupMenuItem(value: "edit", child: Text("纠正")), PopupMenuItem(value: "forget", child: Text("忘记")),
+                        ])),
+                  // 演变记录（2026-12-01）：只展示它「改过的主意」——用户能看到
+                  // 认知是怎么变的，而不是只看到结论。
+                  if (data.understandingChanges.isNotEmpty) ...<Widget>[
+                    Divider(height: 20, color: cs.outlineVariant.withValues(alpha: 0.4)),
+                    Text("最近的演变", style: te.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+                    for (final c in data.understandingChanges.take(5))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          "· ${c.topic}：${c.note} → ${c.successorNote.isEmpty ? "已移除" : c.successorNote}",
+                          style: te.bodySmall?.copyWith(height: 1.4, color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                  ],
                 ],
               ),
             ),

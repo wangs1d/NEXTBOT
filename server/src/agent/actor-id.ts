@@ -43,3 +43,53 @@ export function warnEphemeralActorMemoryBlocked(actorId: string, action: string)
       `请检查该链路是否遗漏身份字段。`,
   );
 }
+
+/* ─────────────────── 测试身份契约（2026-12-01） ─────────────────── */
+
+/**
+ * 测试/压测身份的**显式前缀契约**。
+ *
+ * 背景：此前判定测试 actor 只有一处启发式正则（在画像调度器里按 `-test`、
+ * `probe-` 等名字猜），而且只管「要不要进夜间批抽取」，**不管写入**。结果是
+ * 测试数据能正常写进长期记忆与画像，只是靠后续过滤兜——两个问题：名字一改就
+ * 漏（名单腐化），以及测试数据确实污染了真实存储。
+ *
+ * 现在改成两层：
+ *   1. 新测试**必须**用这些前缀命名（`makeTestActorId` 生成），写入侧直接拒绝；
+ *   2. 存量历史命名（style-gate-test / mem50-xxx / e2e-xxx …）继续由启发式
+ *      识别，仅用于夜间枚举过滤与写入兜底，不再新增依赖。
+ */
+export const TEST_ACTOR_PREFIXES = ["test:", "probe:", "fixture:", "e2e:", "bench:"] as const;
+
+/** 显式契约：`test:xxx` 之类。唯一推荐的新测试命名方式。 */
+export function hasTestActorPrefix(actorId: string | undefined | null): boolean {
+  const t = actorId?.trim().toLowerCase();
+  if (!t) return false;
+  return TEST_ACTOR_PREFIXES.some((prefix) => t.startsWith(prefix));
+}
+
+/**
+ * 存量启发式：历史测试/压测/探针命名。
+ *
+ * 逐字保留原有形态（含 `-test` 后缀、`probe-` 前缀、`mem50-` 之类），用于兼容
+ * 已沉淀在 WAL / 记忆库里的历史数据。**不要在此新增模式**——新测试用前缀契约。
+ */
+const LEGACY_TEST_ACTOR_RE =
+  /(?:^|[-_.])(?:test|tests|e2e|probe|smoke|mock|fixture|bench|demo|sample|perf|load)(?:$|[-_.])|^style-gate|^actor-live|^mem\d+-|^caps-probe|^leak-probe|^session-mvp/i;
+
+/** 测试身份判定：显式前缀优先，其次存量启发式。 */
+export function isTestActorId(actorId: string | undefined | null): boolean {
+  if (hasTestActorPrefix(actorId)) return true;
+  const t = actorId?.trim();
+  return !!t && LEGACY_TEST_ACTOR_RE.test(t);
+}
+
+/** 生成契约合规的测试 actorId。新测试一律用它，别再手写魔法字符串。 */
+export function makeTestActorId(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `test:${slug || "actor"}`;
+}

@@ -16,8 +16,9 @@
 
 import {
   PROFILE_FIELDS,
+  PROFILE_FIELD_CUES,
   canonicalFactField,
-} from "../../agentic-memory/structured-fact-store.js";
+} from "../../agentic-memory/profile-field-registry.js";
 
 /** 投影用最小事实外观（StructuredFact 的子集） */
 export interface CanonicalFieldFact {
@@ -98,9 +99,11 @@ function stripListPrefix(line: string): string {
 export function projectProfileMarkdown(
   md: string,
   facts: readonly CanonicalFieldFact[],
+  forgottenFields: readonly string[] = [],
 ): string {
   const canon = canonicalFieldMap(facts);
-  if (canon.size === 0) return md;
+  const forgotten = new Set(forgottenFields.map(canonicalFactField));
+  if (canon.size === 0 && !forgotten.size) return md;
 
   const lines = md.split("\n");
   const bounds = sectionBounds(lines, "基本信息");
@@ -113,7 +116,7 @@ export function projectProfileMarkdown(
     const line = lines[i]!;
     const parsed = parseFieldLine(line);
     const field = parsed ? profileFieldOfLabel(parsed.label) : "";
-    if (field && canon.has(field)) {
+    if (field && (canon.has(field) || forgotten.has(field))) {
       if (insertAt < 0) insertAt = kept.length;
       continue; // 该字段行由权威投影替代
     }
@@ -155,22 +158,9 @@ export function sectionBounds(
 }
 
 /**
- * 每个档案字段的「显式线索词」——仅当一行**明确**在陈述该字段时才判定为副本。
- * 刻意不收「工作」「家」「城市」这类泛词：`工作节奏偏忙…` 是自由习惯描述，
- * 不是「职业」字段的副本，误删会丢真信息。
+ * 每个档案字段的「显式线索词」定义已收到 profile-field-registry（单一判据源）。
+ * 本模块只消费，不再本地维护一份——否则新增字段时这里必漏。
  */
-const FIELD_CUES: Readonly<Record<string, readonly string[]>> = {
-  姓名: ["姓名", "名字", "全名", "真名", "本名", "名叫"],
-  称呼: ["称呼", "叫我", "昵称", "外号", "花名"],
-  年龄: ["年龄", "岁数", "年纪", "几岁", "多大"],
-  职业: ["职业", "职位", "岗位", "职务", "行业"],
-  居住地: ["居住地", "住在", "定居", "所在地", "坐标"],
-  技术栈: ["技术栈", "编程语言", "技术方向"],
-  生日: ["生日", "出生日期"],
-  公司: ["公司", "雇主", "任职单位"],
-  学历: ["学历", "毕业院校"],
-};
-
 const COPY_LINE_MAX_CHARS = 60;
 
 /** 「我是 X / 我叫 X / 叫我 X」式自称——用于按“值”识别陈旧称呼副本 */
@@ -196,7 +186,7 @@ export function isProfileFieldCopyLine(
     if (f && fields.has(f)) return true;
   }
   for (const field of fields) {
-    const cues = FIELD_CUES[field];
+    const cues = PROFILE_FIELD_CUES[field];
     if (cues?.some((cue) => text.includes(cue))) return true;
   }
   if (SELF_CLAIM_RE.test(text) && knownValues) {
@@ -413,6 +403,7 @@ export function upsertManagedProfileLine(
 /* ─────────────────────────── 编排（IO） ─────────────────────────── */
 
 export interface ProfileAuthorityDeps {
+  forgottenFields?: readonly string[];
   profileStore: {
     read(actorId: string): Promise<string>;
     write(actorId: string, content: string): Promise<void>;
@@ -458,12 +449,12 @@ export async function reconcileProfileFactsFromStores(
   const canon = canonicalFieldMap(facts);
 
   let profileChanged = false;
-  if (canon.size > 0) {
+  if (canon.size > 0 || deps.forgottenFields?.length) {
     const mdRaw = await deps.profileStore.read(actorId);
     const md = mdRaw.trim();
     // 首尾空白归一：UserProfileStore.write 落盘时会 trim，比较/存储必须同口径，
     // 否则每次收敛都判定「有变化」，幂等性破产。
-    const next = projectProfileMarkdown(md, facts).trim();
+    const next = projectProfileMarkdown(md, facts, deps.forgottenFields).trim();
     if (next !== md) {
       await deps.profileStore.write(actorId, next);
       profileChanged = true;

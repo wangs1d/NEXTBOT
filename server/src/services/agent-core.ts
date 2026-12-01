@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
 
-import { RetentionMap, retentionMaxEntries } from "./resource-pool.js";
-
 import {
   buildPersonaMoodBlock,
   resolvePersonaMood,
@@ -29,15 +27,6 @@ import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "../agent/recall-planner.js";
 import { seedIdentityMarkdown } from "../agent/identity-markdown-seeder.js";
 import { isActorDisabled } from "./user-disable-gate.js";
-
-/**
- * 位置证据门去重表（2026-10-19）：同一 actor 在同一位置文本上只尝试一次计划确认，
- * 避免每轮都查一次计划表。位置变了（真的移动了）才会重新判定。
- */
-const planLocationLastAttempt = new RetentionMap<string>("plan-location-dedupe", {
-  maxEntries: retentionMaxEntries(2000),
-  idleMs: 6 * 60 * 60_000,
-});
 
 /**
  * 本模式职责人格（chat/task 双面差异化 persona）。
@@ -226,6 +215,7 @@ import { attachTravelBriefCard, resolveTravelReceipt } from "./deterministic-car
 import { TASK_PLANE_FALLBACK_BUDGET } from "../agent/task-router.js";
 import { isActionableTaskRequest } from "../agent/task-intent.js";
 import { isDirectCurrentTimeQuestion, isMediaOnlyRequest, type TravelPlanRequest } from "../agent/realtime-search-query.js";
+import { buildPresearchQuery, shouldPreSearch } from "../agent/freshness-signal.js";
 import { needsToolChoiceRequired } from "../gateway/forced-tool.js";
 import { buildCurrentTimePrompt } from "../agent/prompt-builder.js";
 import {
@@ -245,7 +235,6 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import { TaskTier, buildModelOverrideOpts } from "../config/model-routing.js";
 import type { BrainCenter } from "../brain/index.js";
 import type { EmotionVector, MemoryRecallItem } from "../brain/types.js";
-import { prefetchProfileRecall } from "../brain/profile-semantic-recall.js";
 import { parseAgentAccessMode, type AgentAccessMode } from "../agent/agent-access-mode.js";
 import { TurnLifecycle } from "../agent/turn-lifecycle.js";
 import {
@@ -1102,10 +1091,9 @@ export class AgentCore {
           this.userPersonalizationService?.getPromptSlice(actorId, text) ?? Promise.resolve({}),
         ]);
 
-    // 位置证据门（2026-10-19）：本轮有定位、且定位落到某个"计划搬去 X"的目标地，
-    // 才把计划转成现状。**没有位置就不动**——位置是唯一能确定性证明"他真的到了"
-    // 的证据；计划到期本身不构成证据（用户可能根本没去，也没说）。
-    void this.maybeConfirmPlansByLocation(actorId, userLocation);
+    // 位置证据门已下线（2026-12-01）：presence is not residence——定位落到计划目标
+    // 城市也可能只是出差/旅行，不足以改写住址；计划转现状只认用户显式复述
+    // （统一抽取的 changeKind=correction / confirmPlan 的显式证据）。
 
     const enrichedNarrativeRecall = appendLearningDecisionGuidance(
       narrativeRecall,
@@ -1624,40 +1612,6 @@ if (route.plane === "task") {
     return `${prompt}（定位时间：${ageText}，非实时）`;
   }
 
-  /**
-   * 位置证据门（2026-10-19）：只有定位真的落到计划目标地，才把「计划搬去 X」
-   * 转成现状。计划到期本身**不是**证据（用户可能没去、也没说），所以这条通道
-   * 与 sweep 严格分离：sweep 只降级为"未确认"，这里才是唯一的自动转正入口。
-   *
-   * 同一位置文本只尝试一次（进程内缓存），避免每轮查库；确认失败静默。
-   */
-  private maybeConfirmPlansByLocation(actorId: string, userLocation: string | undefined): void {
-    const loc = userLocation?.trim();
-    if (!loc) return;
-    // 陈旧定位不构成证据：resolveUserLocationForPrompt 对超过 5 分钟的定位会附
-    // "（定位时间：X 小时前，非实时）"。拿三天前的缓存位置确认"他搬到了成都"，
-    // 等于用旧证据改档案——直接跳过。
-    if (loc.includes("非实时")) return;
-    if (planLocationLastAttempt.get(actorId) === loc) return;
-    planLocationLastAttempt.set(actorId, loc);
-    void (async () => {
-      try {
-        const { getMemoryComponents } = await import("../agentic-memory/index.js");
-        const store = getMemoryComponents().factStore;
-        if (!store) return;
-        const confirmed = store.confirmPlansByLocation(actorId, loc);
-        if (confirmed.length > 0) {
-          console.info(
-            `[structured-facts] 位置证据确认计划 actor=${actorId} ` +
-              confirmed.map((c) => `${c.field}=${c.value}`).join(", "),
-          );
-        }
-      } catch {
-        /* 记忆组件未装配 / 查询失败 → 忽略（不影响本轮回复） */
-      }
-    })();
-  }
-
   // 常去地点不占 prompt 动态块（2026-11-19）：位置历史/地点语义更新时由装配层
   // 投影进用户画像，画像注入门控按本轮 query 相关性召回；精确地址走 place 工具。
   // 今日足迹/出行习惯同理，统一由 place 工具 action=timeline / habits 按需回查。
@@ -2172,9 +2126,8 @@ if (route.plane === "task") {
       threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
       understanding: routeDecision?.understanding,
     });
-    if (recallPlan.channels.includes("profile")) {
-      await prefetchProfileRecall(actorId, text);
-    }
+    const { prefetchProfileContext } = await import("../brain/profile-context-recall.js");
+    const profileRecall = await prefetchProfileContext(actorId, text, ctx.sessionId);
     const baseStreamOpts = this.isChatLane(mode)
       ? ({
           ...(this.promptContextBuilder.build({
@@ -2183,6 +2136,7 @@ if (route.plane === "task") {
             userText: text,
             understanding: routeDecision?.understanding,
             recallPlan,
+            profileRecall,
             threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
             narrativeRecall: ctx.narrativeRecall,
             workingMemorySummary: ctx.workingMemorySummary,
@@ -2229,6 +2183,7 @@ if (route.plane === "task") {
             userText: text,
             understanding: routeDecision?.understanding,
             recallPlan,
+            profileRecall,
             threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
             narrativeRecall: ctx.narrativeRecall,
             workingMemorySummary: ctx.workingMemorySummary,
@@ -2273,6 +2228,32 @@ if (route.plane === "task") {
           memory.webEvidence = evidence;
           evidenceInjected = true;
           console.info(`[AgentCore] 本地时钟证据已注入（source=clock_local）：${text.slice(0, 40)}`);
+        }
+      }
+    }
+    // ── 时效话题前置检索（2026-12-02 复活 2026-09-13 扣子式管道，触发器换血）──
+    // 当年（2026-10-21）退役的三个理由已逐一解除：
+    //   1. 投机证据质量差（query=用户原话、每轮都搜）→ 现在只在确定性分类器命中
+    //      时效话题的轮触发（实测约 15-30% 轮次，有界），runFreshEvidenceSearch
+    //      本身带「原词 + 最新」双查询，检索质量不依赖原句措辞；
+    //   2. 时间快照事故 → directClockQuestion 分支继续走本地时钟，本分支明确排除
+    //      时间问句（时间永不入搜索引擎）；
+    //   3. 「教模型搜索是系统的事」→ 只对时效轮注入，闲聊 prompt 不再被灌条目；
+    //      证据块自带「结论只来自以上条目 + 可继续深挖」措辞，模型的责任是整合
+    //      而非偷懒。
+    // 这对齐 ChatGPT 产品层的主流结构（阶段一内部分类器 → 命中即自动检索 →
+    // 证据注入）：检索行为不再依赖模型没有被训练过的自决能力。
+    if (shouldPreSearch(text, { webSearchForbidden: ctx.webSearchForbidden, directClockQuestion })) {
+      // 查询词经确定性瘦身（阶段二轻量版）：去对话引导前缀、截搜索友好长度；
+      // 语义级改写（拆多查询/同义扩展）是后续深化项，不在此处。
+      const presearchQuery = buildPresearchQuery(text) ?? text;
+      const evidence = await this.runFreshEvidenceSearch(presearchQuery);
+      if (evidence) {
+        const memory = (baseStreamOpts.promptContext ??= {}).memory;
+        if (memory) {
+          memory.webEvidence = evidence;
+          evidenceInjected = true;
+          console.info(`[AgentCore] 时效话题预检索证据已注入（source=freshness）：${text.slice(0, 40)}`);
         }
       }
     }
@@ -2370,6 +2351,7 @@ if (route.plane === "task") {
     // 事件，与正文流式互不挤占。
     const streamOpts: AgentStreamOptions = {
       ...baseStreamOpts,
+      traceId: opts?.chatUserMessageId,
       ...(effectiveMemory ? { promptContext: { memory: effectiveMemory } } : { promptContext: undefined }),
       ...(runtimePlan.promptMode === "conversation_only"
         ? {
@@ -2792,12 +2774,18 @@ if (route.plane === "task") {
     try {
       // 双查询并行：原词 + 时效变体（realtime 场景对「最新」敏感，搜索引擎的
       // 时效排序依赖查询词里的时间词）。合并时时效变体结果优先。
+      // 超时可配（AGENT_PRESEARCH_TIMEOUT_MS，默认 9s）：预检索串在首字延迟前，
+      // 真机感觉明显时可压到 5s——失败路径是静默回退模型自决，不会断流。
+      const presearchTimeoutMs = (() => {
+        const raw = Number.parseInt(process.env.AGENT_PRESEARCH_TIMEOUT_MS?.trim() ?? "", 10);
+        return Number.isFinite(raw) && raw >= 2_000 ? raw : 9_000;
+      })();
       const runSearch = (q: string) =>
         Promise.race([
           this.toolRegistry.execute("search_web", { query: q, limit: 8 }, {
             actorId: "fresh-evidence",
           } as never),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 9_000)),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), presearchTimeoutMs)),
         ]);
       const [base, recency] = await Promise.all([runSearch(query), runSearch(`${query} 最新`)]);
       const collect = (r: { ok: boolean; result: Record<string, unknown> } | null) =>

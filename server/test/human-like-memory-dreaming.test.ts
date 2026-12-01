@@ -59,8 +59,7 @@ test("Dreaming reinforces an explicitly important memory", async () => {
       metadata: { highSignal: true, salience: 1, userImportance: 1, sourceTurnIds: ["turn-1"] },
     });
 
-    // 新设计：通过反复召回（>= AUTO_CONFIRM_THRESHOLD=3）自动确认为 "confirmed"，
-    // confirmed 节点在 sleep cycle 中受到保护（不衰减、不降级），等价于"强化"。
+    // 使用频率只提升召回权重，不构成独立的事实正确性证据。
     for (let i = 0; i < 3; i++) {
       await service.buildRecall("user-1", "jasmine tea morning preference", { crossDomain: true });
     }
@@ -69,7 +68,7 @@ test("Dreaming reinforces an explicitly important memory", async () => {
     const node = Object.values(getStore().nodes)[0]!;
 
     assert.ok(report);
-    assert.equal(node.correctness, "confirmed");
+    assert.equal(node.correctness, "unknown");
     assert.equal(node.deletionStage, "active");
     assert.deepEqual(node.metadata?.sourceTurnIds, ["turn-1"]);
   });
@@ -92,11 +91,15 @@ test("Dreaming 不在第一晚判新记忆无用，长期未访问才衰减权�
 
     // 模拟长期未访问（8 天）→ 连续衰减权重，但仍是 active、仍可召回
     node.lastAccessedAt = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    node.timestamp = node.lastAccessedAt;
     node.frequencyScore = 1;
     const [second] = await service.runSleepCycleForActors(["user-2"]);
     assert.ok(second.dailyCleanupCount >= 1);
     assert.ok(node.frequencyScore < 1, "长期未访问应衰减权重");
-    assert.equal(node.deletionStage, "active", "衰减不改变可召回状态");
+    assert.equal(node.deletionStage, "downranked", "超过观察期可以降权，但不直接删除");
+    const weight = node.frequencyScore;
+    await service.runSleepCycleForActors(["user-2"]);
+    assert.equal(node.frequencyScore, weight, "同一天重跑不能重复衰减");
   });
 });
 

@@ -345,14 +345,14 @@ export class AgenticLedger {
   }
 
   /** 按来源整体作废（方案 D 级联）：sourceRef 下所有活跃断言标记 supersededBy=void 标记 */
-  supersedeBySource(sourceRef: string, voidToken: string, reason?: string): number {
+  supersedeBySource(sourceRef: string, voidToken: string, reason?: string, actorId?: string): number {
     const res = this.db
       .prepare(
         `UPDATE ledger_records
          SET superseded_by = ?, superseded_at = ?, supersede_reason = ?
-         WHERE source_ref = ? AND superseded_by IS NULL`,
+         WHERE source_ref = ? AND superseded_by IS NULL AND (? IS NULL OR actor_id=?)`,
       )
-      .run(voidToken, new Date().toISOString(), reason ?? null, sourceRef);
+      .run(voidToken, new Date().toISOString(), reason ?? null, sourceRef, actorId ?? null, actorId ?? null);
     return res.changes;
   }
 

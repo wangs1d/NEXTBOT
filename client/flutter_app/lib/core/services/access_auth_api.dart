@@ -138,7 +138,8 @@ class AccessCredentialStore {
   /// 回落值不能是 `local-device`：那个字符串在服务端是「占位身份」黑名单成员，
   /// 多台设备挤在一起会被判成同一个 guest。这里生成一枚进程内唯一值兜底。
   String get deviceId =>
-      _deviceId ?? "dev-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}";
+      _deviceId ??
+      "dev-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}";
 
   /// 是否已有可用凭据。
   bool get hasCredentials =>
@@ -151,8 +152,9 @@ class AccessCredentialStore {
 
   /// URL 查询串形态的凭证：`<img>` 之外的音视频标签、WebView 页面地址发不出
   /// 请求头，云端开周界鉴权后只能靠 `?token=`（服务端 extractToken 两个通道都认）。
-  Map<String, String> get accessTokenQuery =>
-      hasCredentials ? <String, String>{"token": _token!} : const <String, String>{};
+  Map<String, String> get accessTokenQuery => hasCredentials
+      ? <String, String>{"token": _token!}
+      : const <String, String>{};
 
   /// 启动时加载一次；文件缺失/损坏视为未绑定。
   Future<void> load() async {
@@ -242,6 +244,16 @@ class AccessAuthApi {
       : _baseUrl = baseUrl ?? ApiConfig.httpBase,
         _client = client ?? NbClient();
 
+  /// 全局续期去重（2026-11-30 修复）：按 baseUrl 记进行中的续期。
+  ///
+  /// 此前只有 [NbHttp] 内部去重，WS 建连前续期（`ws_chat_service.connect`）与
+  /// 收到 `TOKEN_INVALID` 后续期（`ws_chat_service._handleServerRejection`）
+  /// 都直接调 `AccessAuthApi().refresh()`，绕过那把锁 —— 三路并发各自拿同一枚
+  /// 旧 token 去换，服务端原地轮换后后到的请求必然 401，客户端据此清凭据回
+  /// 登录页，表现就是「一登录就退出」。锁下沉到这里，所有调用点自动共享。
+  static final Map<String, Future<AccessAuthResult<bool>>> _refreshingByBase =
+      <String, Future<AccessAuthResult<bool>>>{};
+
   final String _baseUrl;
   final http.Client _client;
 
@@ -257,7 +269,23 @@ class AccessAuthApi {
   /// 服务端允许「已过期但未超宽限期」的凭据来换，所以这个调用既可以在
   /// 建连前主动做（临期续期），也可以在收到 401 时被动做（兜底）。
   /// 成功后新凭据立即落盘，旧 token 在服务端同时作废。
-  Future<AccessAuthResult<bool>> refresh() async {
+  Future<AccessAuthResult<bool>> refresh() {
+    final Future<AccessAuthResult<bool>>? inflight =
+        _refreshingByBase[_baseUrl];
+    if (inflight != null) return inflight;
+    final Future<AccessAuthResult<bool>> task = _refreshOnce();
+    _refreshingByBase[_baseUrl] = task;
+    // 用 identity 判断，避免「A 完成后 B 才开始」时 B 的 whenComplete 把 A 的
+    // 新 future 误清掉。
+    task.whenComplete(() {
+      if (identical(_refreshingByBase[_baseUrl], task)) {
+        _refreshingByBase.remove(_baseUrl);
+      }
+    });
+    return task;
+  }
+
+  Future<AccessAuthResult<bool>> _refreshOnce() async {
     final String? current = AccessCredentialStore.instance.token;
     if (current == null || current.isEmpty) {
       return AccessAuthResult.failure("本机没有可用凭据");
@@ -277,7 +305,10 @@ class AccessAuthApi {
           ? <String, dynamic>{}
           : jsonDecode(res.body) as Map<String, dynamic>;
       final String? fresh = data["token"] as String?;
-      if (res.statusCode != 200 || data["ok"] != true || fresh == null || fresh.isEmpty) {
+      if (res.statusCode != 200 ||
+          data["ok"] != true ||
+          fresh == null ||
+          fresh.isEmpty) {
         return AccessAuthResult.failure(
           data["error"]?.toString() ?? "续期失败: ${res.statusCode}",
         );
@@ -285,7 +316,9 @@ class AccessAuthApi {
       await AccessCredentialStore.instance.save(
         AccessDeviceBinding(
           token: fresh,
-          userId: data["userId"]?.toString() ?? AccessCredentialStore.instance.userId ?? "",
+          userId: data["userId"]?.toString() ??
+              AccessCredentialStore.instance.userId ??
+              "",
           tokenId: data["tokenId"]?.toString(),
           expiresAt: (data["expiresAt"] as num?)?.toInt() ?? 0,
         ),
@@ -361,8 +394,7 @@ class AccessAuthApi {
             Uri.parse("$_baseUrl/api/auth/pairing-code"),
             headers: _headers,
             body: jsonEncode(<String, dynamic>{
-              "userId":
-                  userId ??
+              "userId": userId ??
                   AccessCredentialStore.instance.userId ??
                   ApiConfig.effectiveActorId,
               "deviceId": AccessCredentialStore.instance.deviceId,
@@ -375,7 +407,8 @@ class AccessAuthApi {
           jsonDecode(res.body) as Map<String, dynamic>;
       if (res.statusCode != 200 || data["ok"] != true) {
         return AccessAuthResult.failure(
-          data["error"]?.toString() ?? data["message"]?.toString() ??
+          data["error"]?.toString() ??
+              data["message"]?.toString() ??
               "生成配对码失败: ${res.statusCode}",
         );
       }

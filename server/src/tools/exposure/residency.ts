@@ -42,6 +42,14 @@ export const RESIDENT_TOOLS: readonly ResidentTool[] = [
   { name: "clock.get_user_location", lanes: ["chat", "task"], note: "时间/定位感知，几乎每轮" },
   { name: "web_search", lanes: ["chat", "task"], note: "复合检索（天气/行情/图片/视频/热搜/深搜 action 合一）" },
   { name: "web_fetch", lanes: ["chat", "task"], note: "网页正文抓取" },
+  {
+    name: "browser_task",
+    lanes: ["chat", "task"],
+    note:
+      "浏览器委派唯一入口（2026-12-01 执行与推理解耦）：模型给目标，浏览器子 Agent 自己找元素/自纠错。"
+      + "必须常驻——它替代了原先靠关键词召回 agent_browser 的硬编码触发，"
+      + "进延迟目录会让模型在「需要动手」时看不见能力、退回用搜索凑",
+  },
   { name: "agent", lanes: ["chat", "task"], note: "子 Agent 委派" },
   { name: "brain.recall", lanes: ["chat", "task"], note: "记忆回溯" },
   { name: "obs_recall", lanes: ["chat", "task"], note: "压缩结果的原文读回（服务每轮被折叠的工具输出）" },
@@ -71,6 +79,7 @@ export const RESIDENT_TOOLS: readonly ResidentTool[] = [
 
   // ── 桥（延迟目录入口，必须在可见面）──
   { name: "tool_discover", lanes: ["task"], note: "延迟目录发现桥（chat 车道由 prepareTools 自动注入）" },
+  { name: "tool_invoke", lanes: ["task"], note: "延迟工具执行调度器（chat 车道由 prepareTools 自动注入）；tools 数组因此可整轮不变" },
 ];
 
 /** 某车道的常驻名单（派生，勿在别处硬编码）。 */

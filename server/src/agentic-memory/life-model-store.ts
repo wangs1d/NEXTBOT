@@ -207,6 +207,14 @@ export interface UpsertEdgeInput {
 }
 
 export class LifeModelStore {
+  private readonly invalidationListeners = new Set<(actorId: string) => void>();
+  onActorInvalidated(listener: (actorId: string) => void): () => void {
+    this.invalidationListeners.add(listener);
+    return () => { this.invalidationListeners.delete(listener); };
+  }
+  private invalidateActor(actorId: string): void {
+    for (const listener of this.invalidationListeners) listener(actorId);
+  }
   private readonly db: SqliteDatabase;
 
   constructor(db?: SqliteDatabase) {
@@ -883,6 +891,57 @@ export class LifeModelStore {
     ].join("\n");
   }
 
+  /** Exact source closure only. Unknown attribution is reported, never guessed. */
+  forgetSources(actorId: string, sourceRefs: string[], memoryIds: string[]): { removed: number; limitations: string[] } {
+    const refs = new Set(sourceRefs), memories = new Set(memoryIds);
+    const removed = this.db.transaction(() => {
+      let n = 0;
+      const deletedEntities = new Set<string>();
+      for (const table of ["life_entities", "life_edges"] as const) {
+        const rows = this.db.prepare(`SELECT id,source_refs_json FROM ${table} WHERE actor_id=?`).all(actorId) as Array<{ id: string; source_refs_json: string }>;
+        for (const row of rows) {
+          const before = fromJsonColumn<string[]>(row.source_refs_json, []);
+          const after = before.filter((ref) => !refs.has(ref));
+          if (after.length === before.length) continue;
+          if (after.length) this.db.prepare(`UPDATE ${table} SET source_refs_json=? WHERE actor_id=? AND id=?`).run(JSON.stringify(after), actorId, row.id);
+          else {
+            n += this.db.prepare(`DELETE FROM ${table} WHERE actor_id=? AND id=?`).run(actorId, row.id).changes;
+            if (table === "life_entities") deletedEntities.add(row.id);
+            else n += this.db.prepare("DELETE FROM life_edge_history WHERE actor_id=? AND edge_id=?").run(actorId, row.id).changes;
+          }
+        }
+      }
+      for (const id of deletedEntities) {
+        const edges = this.db.prepare("SELECT id FROM life_edges WHERE actor_id=? AND (from_entity_id=? OR to_entity_id=?)").all(actorId, id, id) as Array<{ id: string }>;
+        for (const edge of edges) {
+          n += this.db.prepare("DELETE FROM life_edge_history WHERE actor_id=? AND edge_id=?").run(actorId, edge.id).changes;
+          n += this.db.prepare("DELETE FROM life_edges WHERE actor_id=? AND id=?").run(actorId, edge.id).changes;
+        }
+      }
+      for (const ref of refs) n += this.db.prepare("DELETE FROM life_edge_history WHERE actor_id=? AND trigger_ref=?").run(actorId, ref).changes;
+      const episodes = new Set<string>();
+      for (const row of this.db.prepare("SELECT id,source_memory_id FROM life_episodes WHERE actor_id=?").all(actorId) as Array<{ id: string; source_memory_id: string }>) {
+        if (memories.has(row.source_memory_id) || refs.has(row.source_memory_id)) {
+          episodes.add(row.id);
+          n += this.db.prepare("DELETE FROM life_episodes WHERE actor_id=? AND id=?").run(actorId, row.id).changes;
+        }
+      }
+      for (const row of this.db.prepare("SELECT id,support_json,contradict_json FROM life_beliefs WHERE actor_id=?").all(actorId) as Array<{ id: string; support_json: string; contradict_json: string }>) {
+        if ([...fromJsonColumn<string[]>(row.support_json, []), ...fromJsonColumn<string[]>(row.contradict_json, [])].some((id) => episodes.has(id))) {
+          n += this.db.prepare("DELETE FROM life_beliefs WHERE actor_id=? AND id=?").run(actorId, row.id).changes;
+        }
+      }
+      for (const row of this.db.prepare("SELECT id,instances_json FROM life_patterns WHERE actor_id=?").all(actorId) as Array<{ id: string; instances_json: string }>) {
+        if (fromJsonColumn<string[]>(row.instances_json, []).some((id) => memories.has(id) || episodes.has(id))) {
+          n += this.db.prepare("DELETE FROM life_patterns WHERE actor_id=? AND id=?").run(actorId, row.id).changes;
+        }
+      }
+      return n;
+    })();
+    this.invalidateActor(actorId);
+    return { removed, limitations: ["Unlinked legacy records and mixed-source text require independent erasure review"] };
+  }
+
   /** actor 级清理（memory-clear-service 级联调用，隐私闭环）。返回清理的总行数。 */
   purgeActor(actorId: string): number {
     if (!actorId) return 0;
@@ -896,7 +955,9 @@ export class LifeModelStore {
       n += this.db.prepare(`DELETE FROM life_episodes WHERE actor_id = ?`).run(actorId).changes;
       return n;
     });
-    return run();
+    const removed = run();
+    this.invalidateActor(actorId);
+    return removed;
   }
 
   stats(actorId?: string): {

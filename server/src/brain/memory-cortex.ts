@@ -74,6 +74,11 @@ import {
   type SessionEpitomeSnapshot,
 } from "../services/session-epitome.js";
 import { RecallAnchorStore, type RecallAnchorRecord } from "../services/recall-anchor-store.js";
+import {
+  AppendSlotKv,
+  AppendSlotStore,
+  type LegacySlotKv,
+} from "../agentic-memory/append-slot-kv.js";
 import { isEphemeralActorId, warnEphemeralActorMemoryBlocked } from "../agent/actor-id.js";
 import type { AgenticMemoryCandidate } from "../agentic-memory/retrieval.js";
 import { MemoryInventory } from "./memory-inventory.js";
@@ -503,6 +508,11 @@ export class MemoryCortex {
   private narrative: NarrativeMemoryLike | null = null;
   private bridge: MemoryBridgeLike | null = null;
   private kvSummary: KvSummaryLike | null = null;
+  /**
+   * 追加型槽位（recall_anchors / memory_strength / session_epitome）的持久化口。
+   * 优先 SQLite 单行 upsert，不可用时退回 kvSummary（见 append-slot-kv.ts）。
+   */
+  private appendSlotKv: LegacySlotKv | null = null;
   private memoryManager: MemoryManagerLike | null = null;
   private nightlyScheduler: NightlySchedulerLike | null = null;
   private synapseBus: SynapseBusLike | null = null;
@@ -818,7 +828,9 @@ export class MemoryCortex {
    * 容量治理（真删除）仍由 lifecycle TTL 两阶段遗忘承担，二者分工明确。
    */
   private applyForgettingGradient(items: MemoryRecallItem[]): MemoryRecallItem[] {
-    if (!this.forgettingController) return items;
+    // Destructive truncation is opt-in: age is not permission to lose a negation,
+    // dosage, amount or date from evidence that has already passed retrieval.
+    if (!this.forgettingController || process.env.MEMORY_RECALL_FADING_ENABLED !== "1") return items;
     const nowMs = Date.now();
     return items.map((item) => {
       if (typeof item.content !== "string" || item.content.length < 12) return item;
@@ -894,6 +906,9 @@ export class MemoryCortex {
               writer: "MemoryCortex",
               metadata: {
                 associated: true,
+                authority: "derived",
+                sourceRole: "system",
+                derivedFrom: this.humanLike.findNodeIdsByContent?.(actorId, inputs.map((i) => i.content), 1) ?? [],
                 associationConfidence: assoc.confidence,
                 associationReasoning: assoc.reasoning,
                 writeTimeAssociation: true,
@@ -944,6 +959,9 @@ export class MemoryCortex {
               writer: "MemoryCortex",
               metadata: {
                 associated: true,
+                authority: "derived",
+                sourceRole: "system",
+                derivedFrom: this.humanLike.findNodeIdsByContent?.(actorId, inputs.map((i) => i.content), 1) ?? [],
                 associationConfidence: assoc.confidence,
                 associationReasoning: assoc.reasoning,
               },
@@ -1700,6 +1718,7 @@ export class MemoryCortex {
     // recall 命中 downranked/cold 节点的再唤醒反弹由 triggerReawakenForFadedHits
     // 在 buildRecall 返回后触发（遗忘控制器 Phase 2 接线）；BrainStem 45s 心跳 →
     // forgettingController.continuousScore 负责反方向的衰减/剪枝（见 Phase 4 装配）。
+    const spreadItems: MemoryRecallItem[] = [];
     if (allows("association") && this.associativeGraph && this.humanLike && mergedItems.length > 0) {
       try {
         const seedNodeIds =
@@ -1729,10 +1748,10 @@ export class MemoryCortex {
           const activationById = new Map(activated.map((n) => [n.nodeId, n.activationValue]));
           const existing = new Set(mergedItems.map((it) => (it.content ?? "").trim()));
           for (const s of summaries) {
-            const content = `联想记忆: ${s.summary}`;
+            const content = s.summary;
             if (!s.summary || existing.has(content)) continue;
             existing.add(content);
-            mergedItems.push({
+            spreadItems.push({
               content,
               domain: "semantic",
               source: "association",
@@ -1743,6 +1762,20 @@ export class MemoryCortex {
       } catch (err) {
         console.log(`[MemoryCortex] 联想扩散并入当轮召回失败（忽略）: ${err}`);
       }
+    }
+
+    // Spread candidates must obey the same conflict and quota rules as all
+    // other channels, rather than being appended after the decision boundary.
+    if (shortCircuit) mergedItems.push(...spreadItems);
+    else if (spreadItems.length > 0) {
+      const existingAssociation = channels.find((channel) => channel.channel === "association");
+      if (existingAssociation) existingAssociation.items.push(...spreadItems);
+      else channels.push({ channel: "association", items: spreadItems });
+      const strengthBoost = this.buildStrengthBoostMap(actorId, channels);
+      mergedItems = arbitrateMemories(channels, this.arbitratorConfig, {
+        query, strengthBoost, conflictPolicy: recallPlan.conflictPolicy,
+      });
+      strengthBoostApplied = strengthBoost !== undefined;
     }
 
     // 统一召回收尾：敏感过滤 → 反馈加成/惩罚重排 → 去重限长，
@@ -1865,20 +1898,40 @@ export class MemoryCortex {
    * 懒初始化引用锚点存储：绑定 kvSummary 作为持久化适配器。
    * kvSummary 未注册时返回 null（静默降级）。
    */
-  private getAnchorStore(): RecallAnchorStore | null {
+  /**
+   * 追加型槽位的持久化口：优先 `memory_kv_slots`（SQLite 单行 upsert），
+   * 构造失败时退回旧 kvSummary（行为与迁移前一致，不影响主链路）。
+   */
+  private getAppendKv(): LegacySlotKv | null {
+    if (this.appendSlotKv) return this.appendSlotKv;
     if (!this.kvSummary) return null;
+    try {
+      this.appendSlotKv = new AppendSlotKv(new AppendSlotStore(), this.kvSummary as unknown as LegacySlotKv);
+    } catch (err) {
+      console.warn(
+        "[MemoryCortex] 追加槽位 SQLite 不可用，退回 KV：",
+        err instanceof Error ? err.message : err,
+      );
+      this.appendSlotKv = this.kvSummary as unknown as LegacySlotKv;
+    }
+    return this.appendSlotKv;
+  }
+
+  private getAnchorStore(): RecallAnchorStore | null {
+    const kv = this.getAppendKv();
+    if (!kv) return null;
     if (!this.anchorStore) {
       this.anchorStore = new RecallAnchorStore({
         getSnapshot: (actorId, keys) => {
           try {
-            return this.kvSummary!.getSnapshot(actorId, keys);
+            return kv.getSnapshot(actorId, keys);
           } catch {
             return null;
           }
         },
         setEntry: (actorId, key, value) => {
           try {
-            this.kvSummary!.setEntry?.(actorId, key, value);
+            kv.setEntry?.(actorId, key, value);
           } catch {
             /* 持久化失败静默降级 */
           }
@@ -1889,23 +1942,24 @@ export class MemoryCortex {
   }
 
   /**
-   * 懒初始化跨会话开放环路存储：绑定 kvSummary 作为持久化适配器。
-   * kvSummary 未注册时返回 null（静默降级，不影响对话主链路）。
+   * 懒初始化跨会话开放环路存储：绑定追加型槽位持久化口。
+   * 无持久化口时返回 null（静默降级，不影响对话主链路）。
    */
   private getEpitomeStore(): SessionEpitomeStore | null {
-    if (!this.kvSummary) return null;
+    const kv = this.getAppendKv();
+    if (!kv) return null;
     if (!this.epitomeStore) {
       this.epitomeStore = new SessionEpitomeStore({
         getSnapshot: (actorId, keys) => {
           try {
-            return this.kvSummary!.getSnapshot(actorId, keys);
+            return kv.getSnapshot(actorId, keys);
           } catch {
             return null;
           }
         },
         setEntry: (actorId, key, value) => {
           try {
-            this.kvSummary!.setEntry?.(actorId, key, value);
+            kv.setEntry?.(actorId, key, value);
           } catch {
             /* 持久化失败静默降级 */
           }
@@ -1920,19 +1974,20 @@ export class MemoryCortex {
    * kvSummary 未注册时返回 null（反馈记录、命中强化与召回加成静默降级，不影响主链路）。
    */
   private getStrengthModel(): MemoryStrengthModel | null {
-    if (!this.kvSummary) return null;
+    const kv = this.getAppendKv();
+    if (!kv) return null;
     if (!this.strengthModel) {
       this.strengthModel = new MemoryStrengthModel({
         getSnapshot: (actorId, keys) => {
           try {
-            return this.kvSummary!.getSnapshot(actorId, keys);
+            return kv.getSnapshot(actorId, keys);
           } catch {
             return null;
           }
         },
         setEntry: (actorId, key, value) => {
           try {
-            this.kvSummary!.setEntry?.(actorId, key, value);
+            kv.setEntry?.(actorId, key, value);
           } catch {
             /* 持久化失败静默降级 */
           }

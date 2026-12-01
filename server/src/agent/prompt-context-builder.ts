@@ -3,6 +3,11 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { SNAPSHOT_CONSTANT_FIELDS } from "../brain/profile-router.js";
 import { recallProfileFieldsSync } from "../brain/profile-semantic-recall.js";
+import { validProfileRecallPacket, profileRecallRevision, admitProfileCandidate, profileFactsForQuery, type ProfileRecallPacket } from "../brain/profile-context-recall.js";
+import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "./memory-context-candidate.js";
+import { deriveMemoryNeeds, profileFieldMatchesNeed, requestedProfileTimes, sensitiveMemoryAllowed } from "./memory-needs.js";
+import { persistMemoryInjectionTrace, recordMemoryInjectionTrace } from "./memory-injection-trace.js";
+import { contentRevision, readClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 import { buildEventRecallBlock } from "../agentic-memory/event-auto-recall.js";
@@ -10,6 +15,7 @@ import { planMemoryRecall, type MemoryRecallPlan } from "./recall-planner.js";
 import { buildTemporalFactAddressing } from "./memory-temporal-intent.js";
 import { CAPABILITY_DOMAINS, type CapabilityDomain } from "./agent-capabilities.js";
 import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
+import { buildFreshnessFact } from "./freshness-signal.js";
 import {
   buildCurrentTimePrompt,
 } from "./prompt-builder.js";
@@ -30,7 +36,6 @@ import { getDailyDigestService } from "../services/daily-digest-service.js";
 import { getConversationTimelineService } from "../services/conversation-timeline.js";
 import { getTaskPlanStore, taskPlanKey } from "./task-plan-store.js";
 import type { VirtualPhoneService } from "../services/virtual-phone-service.js";
-import { gateProfileMarkdownForPrompt, stripProfileFactDuplicateLines } from "../services/user-personalization/profile-fact-authority.js";
 import { getGlobalMemoryInventory } from "../brain/memory-inventory.js";
 import type { TurnUnderstanding } from "./task-router.js";
 import type {
@@ -44,6 +49,7 @@ import { compileMemoryContext } from "./memory-context-compiler.js";
 import { markInjectedMemory } from "../services/memory-echo-guard.js";
 import type { ShortTermMemoryGatewayService } from "../services/short-term-memory-gateway.js";
 import { redactSensitiveText } from "../utils/redact.js";
+import { hasRealProfileContent } from "../services/user-personalization/user-profile-store.js";
 
 /**
  * 追问锚点块（2026-10-10 语义化重写）：由模型判定的 reference 驱动。
@@ -93,8 +99,9 @@ export function buildDeviceEnvironmentBlock(
       "手机端没有可视内置浏览器，但浏览器能力与桌面端一致：" +
       "购物比价/找最低价一律用 shopping.compare（action=prices；服务端浏览器执行，已导入 Cookie 自动注入；" +
       "撞到登录墙会把二维码推到聊天，用户扫码后继续），不要用 web_search（action=web）凑答案；" +
-      "通用网页浏览用 agent_browser（action=open/click/type/extract_text/...，同样在服务端远端浏览器执行，结果与截图会回到聊天）；" +
-      "用户给了链接或要求打开某网站时，直接调用 agent_browser(action=\"open\", url=...)，不要只查工具描述就放弃。" +
+      "需要在网页上动手（登录态、点按钮、翻页、填表单）用 browser_task：只写 goal（要拿到什么），执行交给浏览器子 Agent，" +
+      "结果与证据回到聊天——不要自己编排 click/type 步骤；" +
+      "用户给了链接且要「打开看看」时，只读内容用 web_fetch，需要交互再用 browser_task(startUrl=...)；不要只查工具描述就放弃。" +
       "不要调用 shared_browser.*，也不要让用户去打开客户端「常用工具 → 浏览器」。"
     );
   }
@@ -146,6 +153,12 @@ function formatReportAge(deltaMs: number): string | undefined {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes} 分钟前`;
   return `${Math.floor(minutes / 60)} 小时前`;
+}
+
+/** 把时效事实行并入【当前时间】动态块（无命中原样返回）。 */
+function withFreshnessFact(timeBlock: string, userText?: string): string {
+  const fact = buildFreshnessFact(userText?.trim() || undefined);
+  return fact ? `${timeBlock}\n${fact}` : timeBlock;
 }
 
 /**
@@ -313,6 +326,7 @@ export function formatNarrativeRecallPrompt(text: string | undefined): string | 
 
 export type BuildPromptContextInput = {
   actorId: string;
+  profileRecall?: ProfileRecallPacket;
   sessionId?: string;
   userText?: string;
   narrativeRecall?: string;
@@ -698,17 +712,12 @@ export class PromptContextBuilder {
     // 当日日志检索块已随 agent-core recallGate 管道拆除（2026-10-22）：
     // journal 搜索自 v3 起从未随门控运行（恒空），不再保留装配分支。
     const toneGuidance = compactPromptBlock(input.personalization?.toneGuidance, 480);
-    // 结构化事实块先算（2026-11-18 根修）：画像投影的行级门控需要本轮实际注入的
-    // 字段白名单——画像里的身份字段行只在权威块本轮真的渲染时才保留，否则画像
-    // 又变成「每轮把全部身份字段摊在桌上」的第二权威源。
-    const facts = this.buildUserFactsBlock(input.actorId, userText, recallPlan);
-    const rawUserProfile = compactPromptBlock(
-      gateProfileMarkdownForPrompt(input.personalization?.userProfile, {
-        injectedFactFields: new Set(facts.injectedValues.keys()),
-        query: userText,
-      }),
-      700,
-    );
+    // Profile records stay typed until compilation; no Markdown render/parse round trip.
+    const typedCandidates = this.buildTypedProfileCandidates(input);
+    const components = getMemoryComponents();
+    const hasKnownUser = (components.factStore?.getActiveFacts(input.actorId).length ?? 0) > 0 ||
+      (components.understandingStore?.getActiveUnderstandings(input.actorId).length ?? 0) > 0 ||
+      hasRealProfileContent(input.personalization?.userProfile ?? "");
     // 仿人记忆连续性：提升阈值让更多召回记忆能被 LLM 看到，避免关键上下文被截断
     const narrativeRecall = compactPromptBlock(formatNarrativeRecallPrompt(input.narrativeRecall), 800);
     // 工作记忆摘要 / 最近对话回顾：作为独立块注入，不走 formatNarrativeRecallPrompt。
@@ -732,33 +741,17 @@ export class PromptContextBuilder {
       turnUnderstanding?.scheduleQuery === true ? 700 : 400,
     );
     const compactTravelState = compactPromptBlock(travelState, 300);
-    // 画像唯一权威：USER_PROFILE.md 投影（manager 派生摘要通道已随 KV 摘要槽下线）。
-    const userProfileSummary = rawUserProfile;
     // 手机端对话式首启引导（2026-11-07）优先：账号级状态机给出「该接哪一步」
     // 的意图（只给状态，不教措辞），跑完自动消失。引导未激活时回退到原来的
     // 冷启动破冰提示（画像空 + 会话首轮，双重门控，零常驻成本）。
     const introHint = peekOnboardingHintRuntime()?.hintForTurn(input.actorId);
     const onboardingHint =
       introHint ??
-      (!userProfileSummary &&
+      (!hasKnownUser &&
       userText &&
       (input.threadMessageCount == null || input.threadMessageCount <= 1)
         ? "【初次见面】\n你还不认识这位用户。可以自然地了解一个称呼或对方最近在忙什么——问一句就好，别连环盘问，下轮也别重复问。"
         : undefined);
-
-    // 深度优化：用户画像注入（来自 OnlineLearningCortex）
-    let userPatternBlock: string | undefined;
-    if (input.userPattern) {
-      const up = input.userPattern;
-      const lines: string[] = [];
-      if (up.topics.length > 0) lines.push(`用户近期关注话题：${up.topics.join("、")}`);
-      if (up.preferredToolDomain) lines.push(`用户偏好工具领域：${up.preferredToolDomain}`);
-      if (up.negativeFeedbackCount > 0) lines.push(`用户近期否定反馈次数：${up.negativeFeedbackCount}`);
-      if (up.learningActive === true) lines.push(`用户处于学习活跃期`);
-      if (lines.length > 0) {
-        userPatternBlock = `【用户画像】\n${lines.join("\n")}`;
-      }
-    }
 
     // 深度优化：工具规划链注入（来自 ToolPlanningCortex），约束 LLM 工具选择顺序和范围
     let toolPlanBlock: string | undefined;
@@ -787,26 +780,6 @@ export class PromptContextBuilder {
     // 冷启动（2026-10-20）：空池不再整体跳过——教学引导语随列表一起被门控的话，
     // 模型永远不知道能入库、兴趣库永远空（真实运行数据 interest-watch.json 从未
     // 产生）。空池时注入仅含引导语的最小块，教学与列表解耦。
-    let interestListBlock: string | undefined;
-    if (this.interestListProvider) {
-      try {
-        const list = this.interestListProvider(input.actorId);
-        if (list) {
-          interestListBlock = [
-            `【用户兴趣关注列表】`,
-            `（后台按常聊话题维护；话题被提起时自然接住、别背诵清单；出现新的长期兴趣时用 interest.manage 的 add/touch 记录，明确不喜欢用 remove）`,
-            list,
-          ].join("\n");
-        } else {
-          interestListBlock = [
-            `【用户兴趣关注列表】（暂无）`,
-            `（当用户明确表达长期喜好、常关注的人或话题时，自然地用 interest.manage 的 add 记一条，后台好帮 TA 盯着新动态；不确定是不是长期兴趣就不记，宁缺毋滥）`,
-          ].join("\n");
-        }
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 兴趣列表注入失败（忽略）: ${err}`);
-      }
-    }
 
     // 在办目标（2026-10-19 三层尺度架构）：GoalBoard 活跃目标摘要，只取前 3 条
     // （裁剪在 provider 内做）。让对话面知道「我正在替用户办这件事」——
@@ -843,27 +816,6 @@ export class PromptContextBuilder {
     } catch (err) {
       console.log(`[PromptContextBuilder] 时间线注入失败（忽略）: ${err}`);
     }
-
-    // 用户理解档案块：agent 对用户理解的结构化沉淀（store 里的当前档案，不是历史
-    // 召回），内容不由本轮 query 决定 → 留稳定层 MEMORY 带；本轮命中的话题
-    // （matchedTopics）另走【本轮寻址】动态块，稳定层字节因此不被逐轮打断。
-    const understanding = this.buildUserUnderstandingBlock(input.actorId, userText);
-    const userUnderstandingBlock = understanding.stableBlock;
-
-    // 结构化事实块：用户档案字段的确定性记录（KV 式精确寻址，无条件注入=用户速览）；
-    // P0-1 后字节稳定渲染，命中字段进 turnAddressing 动态块。
-    // （facts 已在上面提前计算，画像门控依赖它本轮注入的字段集。）
-    const userFactsBlock = facts.stableBlock;
-
-    // 用户关系一览（2026-10-20 生活模型）：人/宠物/组织的结构化关系，稳定层注入
-    // （字节稳定，随关系变更低频刷新）；未被问及也不暴露记忆系统存在。
-    const lifeRelationsBlock = this.buildLifeRelationsBlock(input.actorId);
-
-    // 本轮寻址块（P0-1）：沉底注入动态层，等价承接旧版逐条寻址标记。
-    const turnAddressingBlock = formatTurnAddressingBlock(
-      understanding.matchedTopics,
-      facts.matchedFields,
-    );
 
     // 互斥：shortTermTaskContext 非空时跳过 taskContext，避免语义重叠字段同时以完整长度注入
     const effectiveTaskContext = shortTermTaskContext ? undefined : taskContext;
@@ -930,7 +882,13 @@ export class PromptContextBuilder {
       // 一行动态文本，走动态层不伤 prefix cache；缺它模型会拿「没有注入时间」当
       // 借口拒绝办事（真机实证：「明天天气」轮自称无时间无天气权限）。
       // 【对话时间轴】同样改为每轮注入（2026-10-23 删除按需闸，见 abstract-chat-provider）。
-      currentTime: buildCurrentTimePrompt(new Date(), this.resolveUserTimezone(input.actorId)),
+      // 2026-12-02 追加时效事实行（同一动态块）：「时效话题要不要先检索」的根源
+      // 是模型对自身知识是否过期没有可靠感知——分类交给确定性词表（事实），
+      // 检索决策留给模型。替代此前 schema/system prompt 里的强制检索措辞。
+      currentTime: withFreshnessFact(
+        buildCurrentTimePrompt(new Date(), this.resolveUserTimezone(input.actorId)),
+        input.userText,
+      ),
       ...(buildDeviceEnvironmentBlock(input.deviceClass)
         ? { deviceEnvironment: buildDeviceEnvironmentBlock(input.deviceClass) }
         : {}),
@@ -943,12 +901,6 @@ export class PromptContextBuilder {
       ...(toneGuidance
         ? { toneGuidance }
         : {}),
-      ...(userUnderstandingBlock ? { userUnderstanding: userUnderstandingBlock } : {}),
-      ...(userFactsBlock ? { userFacts: userFactsBlock } : {}),
-      ...(lifeRelationsBlock ? { lifeRelations: lifeRelationsBlock } : {}),
-      // 时间问句定位（动态层：每轮随问句变，不能进稳定前缀）
-      ...(facts.temporalBlock ? { temporalAddressing: facts.temporalBlock } : {}),
-      ...(turnAddressingBlock ? { turnAddressing: turnAddressingBlock } : {}),
       ...(input.personalization?.relationshipGuidance
         ? { relationshipGuidance: input.personalization.relationshipGuidance }
         : {}),
@@ -962,7 +914,6 @@ export class PromptContextBuilder {
       ...(workingMemorySummary ? { workingMemorySummary } : {}),
       ...(recentConversationHistory ? { recentConversationHistory } : {}),
       ...(dedupedDailyDigest ? { dailyDigest: dedupedDailyDigest } : {}),
-      ...(userProfileSummary ? { userProfileSummary } : {}),
       ...(onboardingHint ? { onboardingHint } : {}),
       ...(interruptedContext ? { interruptedContext: interruptedContext } : {}),
       ...(compactFollowUpAnchor ? { followUpAnchor: compactFollowUpAnchor } : {}),
@@ -972,11 +923,7 @@ export class PromptContextBuilder {
       ...(activeGoalsBlock ? { activeGoals: activeGoalsBlock } : {}),
       ...(taskPlanBlock ? { taskPlan: taskPlanBlock } : {}),
       ...(compactTravelState ? { travelState: compactTravelState } : {}),
-      // 规则画像块（OnlineLearningCortex）单独走动态层【用户档案】画像槽；
-      // 文件画像已升稳定层（userProfileSummary），不再在此合并避免双注入
-      ...(userPatternBlock ? { userProfile: userPatternBlock } : {}),
       ...(toolPlanBlock ? { toolPlan: toolPlanBlock } : {}),
-      ...(interestListBlock ? { interestList: interestListBlock } : {}),
       // 承诺板已整体下线（2026-10-23）：不再有未兑现承诺块。待办/承诺类信息
       // 仍经 KV memory_commitments / memory_open_loops 与 epitome 条目注入。
       ...(conversationTimeline ? { conversationTimeline } : {}),
@@ -994,39 +941,17 @@ export class PromptContextBuilder {
       ...(this.buildSkillIndexPrompt(userText) ?? {}),
     };
 
-    // 档案字段去重（2026-11-13）：USER_PROFILE.md 的「字段：值」行是
-    // structured_facts 的投影。本轮已注入的档案字段（称呼恒带 + T2/T3 命中）
-    // 在【用户档案·结构化事实】块里已经渲染过一次，画像里的同值行就是同一份
-    // 数据的第二次渲染——实测「王哥」原本在三处出现。
-    //
-    // 判据（收紧过一次）：**只有当结构化块确实渲染了这个字段**才允许剔，
-    // 否则画像行一律保留。结构化块按需注入、字段数超限会被截断，若只看
-    // 「本轮白名单」就删画像行，那个字段会在这轮彻底消失——「称呼」丢过一次。
-    if (promptMemory.userProfileSummary && facts.stableBlock) {
-      try {
-        const stripped = stripProfileFactDuplicateLines(
-          promptMemory.userProfileSummary,
-          facts.stableBlock,
-        );
-        if (stripped.removed > 0) {
-          promptMemory.userProfileSummary = stripped.text.trim() || undefined;
-        }
-        if (stripped.staleRemoved > 0) {
-          // 画像里留着旧值（老王）而权威块是新值（王哥）：剔除陈旧行是对的，
-          // 但值得留痕——投影不同步通常意味着画像没跑过收敛。
-          console.log(
-            `[PromptContextBuilder] 画像档案字段陈旧副本已剔除 ${stripped.staleRemoved} 行` +
-              `（画像投影未同步，需跑一次画像收敛）`,
-          );
-        }
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 画像档案字段去重失败（忽略）: ${err}`);
-      }
-    }
-
     // 读侧唯一裁决：跨块去重 + 全局预算。各 builder 只负责生产候选，
     // 是否最终进 prompt 由编译器按权威序统一决定（超预算整块丢弃）。
-    const compiled = compileMemoryContext(promptMemory, Date.now(), recallPlan.budgetChars);
+    // Facts and understandings remain typed all the way to rendering. Markdown is only
+    // a projection, not a second fact authority. Lists must not bypass selection/budget.
+    const compiled = compileMemoryContext({ ...promptMemory, userFacts: undefined, userUnderstanding: undefined,
+      userProfileSummary: undefined, userProfile: undefined, lifeRelations: undefined, interestList: undefined, temporalAddressing: undefined, turnAddressing: undefined },
+      Date.now(), recallPlan.budgetChars, { candidates: typedCandidates });
+    try {
+      recordMemoryInjectionTrace(input.actorId, input.sessionId ?? "", userText, profileRecallRevision(input.actorId), compiled.trace);
+      persistMemoryInjectionTrace(input.actorId, input.sessionId ?? "", userText, profileRecallRevision(input.actorId), compiled.trace);
+    } catch { /* diagnostics must not affect the reply */ }
     if (compiled.dedupedLines > 0 || compiled.droppedFields.length > 0) {
       console.log(
         `[mem-compile] actor=${input.actorId} deduped=${compiled.dedupedLines} ` +
@@ -1039,7 +964,10 @@ export class PromptContextBuilder {
     // 一次。校验对象只能是编译后的注入位——候选块本身不进 prompt。
     this.checkResidentProfileFields(
       finalMemory,
-      facts.injectedValues,
+      new Map(typedCandidates.filter((candidate) => candidate.required && candidate.field).flatMap((candidate) => {
+        const fact = components.factStore?.getFact(input.actorId, candidate.field!);
+        return fact ? [[fact.field, fact.value] as const] : [];
+      })),
       finalMemory.memoryCurrentState,
     );
 
@@ -1088,6 +1016,62 @@ export class PromptContextBuilder {
       console.log(`[PromptContextBuilder] 用户理解块构建失败（忽略）: ${err}`);
       return { stableBlock: undefined, matchedTopics: [] };
     }
+  }
+
+  private buildTypedProfileCandidates(input: BuildPromptContextInput): MemoryContextCandidate[] {
+    const query = input.userText?.trim() ?? "";
+    const needs = deriveMemoryNeeds(query);
+    const times = requestedProfileTimes(query);
+    const result = new Map<string, MemoryContextCandidate>();
+    try {
+      const components = getMemoryComponents();
+      const store = components.factStore;
+      const fields = new Set(store?.matchFactsInText(input.actorId, query).map((fact) => fact.field) ?? []);
+      const suppressed = peekMemorySuppressionStore()?.suppressedFields(input.actorId) ?? new Set<string>();
+      const packet = validProfileRecallPacket(input.profileRecall, input.actorId, query, input.sessionId) ? input.profileRecall : undefined;
+      for (const candidate of packet?.candidates ?? []) {
+        if (candidate.field && suppressed.has(candidate.field) && !candidate.explicit) continue;
+        result.set(candidate.id, candidate);
+      }
+      const pool = profileFactsForQuery(store, input.actorId, query);
+      const availableFields = new Set(pool.map((fact) => fact.field));
+      for (const fact of pool) {
+        const resident = SNAPSHOT_CONSTANT_FIELDS.includes(fact.field) && fact.temporal === "current";
+        const explicit = fields.has(fact.field) || profileFieldMatchesNeed(fact.field, query, availableFields) || (fact.value.length >= 2 && query.includes(fact.value));
+        if (!resident && (!explicit || !times.has(fact.temporal))) continue;
+        if (!sensitiveMemoryAllowed(fact.category, fact.field, query)) continue;
+        if (suppressed.has(fact.field) && !explicit) continue;
+        const candidate = factCandidate(fact, resident ? 1 : 0.99, resident ? "resident_address" : "lexical", explicit);
+        candidate.required = resident;
+        if (suppressed.has(fact.field) && candidate.metadata) candidate.metadata = { ...candidate.metadata, usagePolicy: "only_when_asked" };
+        result.set(candidate.id, candidate);
+      }
+      for (const note of components.understandingStore?.matchTopicsInText(input.actorId, query) ?? []) {
+        if (!sensitiveMemoryAllowed("", `${note.topic} ${note.note}`, query)) continue;
+        result.set(note.id, understandingCandidate(note, 0.97, "lexical", true));
+      }
+      const life = components.lifeModel;
+      const entities = life?.matchEntitiesInText(input.actorId, query) ?? [];
+      const selfId = life?.findEntityByName(input.actorId, "我")?.id;
+      const edges = life?.getEdges(input.actorId, { status: "active" }).filter((edge) => edge.kind !== "self_agent" && edge.fromEntityId === selfId) ?? [];
+      const names = new Map((life?.listEntities(input.actorId) ?? []).map((entity) => [entity.id, entity]));
+      for (const edge of edges) {
+        const entity = names.get(edge.toEntityId);
+        if (!entity || edge.sensitivity === "sensitive" || entity.sensitivity === "sensitive") continue;
+        if (!entities.some((hit) => hit.id === entity.id) && !(edge.subKind && query.includes(edge.subKind))) continue;
+        result.set(edge.id, { id: edge.id, source: "relationship", section: "state", text: `用户的${edge.subKind ?? edge.kind}：${entity.canonicalName}`,
+          explicit: true, relevance: 0.94, reason: "explicit_relationship", confidence: Math.min(edge.confidence, entity.confidence), metadata: readClaimMetadata(null) });
+      }
+      const interests = this.interestListProvider?.(input.actorId);
+      for (const raw of interests?.split("\n") ?? []) {
+        const topic = raw.replace(/^[-*]\s*/, "").split(/[：:（(｜|]/)[0]?.trim();
+        if (!topic || topic.length < 2 || !query.includes(topic)) continue;
+        const id = `interest:${contentRevision(raw)}`;
+        result.set(id, { id, source: "profile", section: "state", text: `关注话题：${raw.replace(/^[-*]\s*/, "")}`,
+          relevance: 0.9, explicit: true, reason: "explicit_interest", metadata: readClaimMetadata(null) });
+      }
+    } catch { /* unavailable memory is not permission to invent one */ }
+    return [...result.values()].filter((candidate) => admitProfileCandidate(input.actorId, candidate));
   }
 
   /**
@@ -1208,7 +1192,7 @@ export class PromptContextBuilder {
       if (!inFacts && !inProfile) {
         console.warn(
           `[PromptContextBuilder] 恒带字段「${field}」在本轮 prompt 中缺失` +
-            `（值=${value}；结构化块=${inFacts ? "有" : "无"}，画像=${inProfile ? "有" : "无"}）`,
+            `（结构化块=${inFacts ? "有" : "无"}，画像=${inProfile ? "有" : "无"}）`,
         );
       }
     }

@@ -42,7 +42,7 @@ export interface ProvenanceGraphLike {
 
 /** 账本侧最小外观（AgenticLedger 结构兼容） */
 export interface ProvenanceLedgerLike {
-  supersedeBySource(sourceRef: string, voidToken: string, reason?: string): number;
+  supersedeBySource(sourceRef: string, voidToken: string, reason?: string, actorId?: string): number;
   supersede(id: string, supersededBy: string, reason?: string): boolean;
   getById(id: string): LedgerRecord | null;
 }
@@ -169,11 +169,11 @@ export class ProvenanceService {
        SELECT ?, ?, ?, ?, ?
        WHERE NOT EXISTS (
          SELECT 1 FROM provenance_edges
-         WHERE source_ref = ? AND derived_kind = ? AND derived_id = ? AND invalidated_at IS NULL
+         WHERE source_ref = ? AND actor_id = ? AND derived_kind = ? AND derived_id = ? AND invalidated_at IS NULL
        )`,
     );
     const run = (kind: DerivedKind, id: string): void => {
-      const res = insert.run(sourceRef, actorId, kind, id, nowIso(), sourceRef, kind, id);
+      const res = insert.run(sourceRef, actorId, kind, id, nowIso(), sourceRef, actorId, kind, id);
       inserted += res.changes;
     };
     for (const id of regs.ledgerIds ?? []) run("ledger", id);
@@ -207,7 +207,7 @@ export class ProvenanceService {
    * 来源级作废：级联处理该 sourceRef 的全部活跃派生物。
    * 各存储侧失败不互相阻断（尽力而为级联），错误收集进 report。
    */
-  async invalidateSource(sourceRef: string, reason: string): Promise<InvalidationReport> {
+  async invalidateSource(sourceRef: string, reason: string, actorId?: string, options?: { indexAlreadyDeleted?: boolean }): Promise<InvalidationReport> {
     const report: InvalidationReport = {
       sourceRef,
       reason,
@@ -218,14 +218,14 @@ export class ProvenanceService {
       graphOverridden: 0,
     };
     const voidToken = `${LEDGER_VOID_PREFIX}source:${sourceRef}`;
-    const edges = this.getDerivations(sourceRef);
+    const edges = this.getDerivations(sourceRef).filter((edge) => !actorId || edge.actorId === actorId);
     if (edges.length === 0) return report;
 
     const actorIds = [...new Set(edges.map((e) => e.actorId))];
 
     if (this.ledger) {
       try {
-        report.ledgerSuperseded = this.ledger.supersedeBySource(sourceRef, voidToken, reason);
+        report.ledgerSuperseded = this.ledger.supersedeBySource(sourceRef, voidToken, reason, actorId);
       } catch (err) {
         report.mem0DeleteErrors.push(`ledger: ${String(err)}`);
       }
@@ -237,7 +237,7 @@ export class ProvenanceService {
     );
 
     for (const edge of edges) {
-      if (edge.derivedKind === "mem0" && this.memory) {
+      if (edge.derivedKind === "mem0" && this.memory && !options?.indexAlreadyDeleted) {
         try {
           await this.memory.delete(edge.derivedId);
           this.fts?.remove([edge.derivedId]);
@@ -260,7 +260,7 @@ export class ProvenanceService {
 
     // 补一刀：同 actor 下，metadata.mem0Ids 里挂着被删 Mem0 id 的节点也标记 overridden
     // （bridge 只在统一写入时登记 graph 边，旧数据/非桥接写入的节点走元数据反查）
-    if (this.graph && this.memory) {
+    if (this.graph && this.memory && !options?.indexAlreadyDeleted) {
       const deletedMem0Ids = new Set(
         edges.filter((e) => e.derivedKind === "mem0").map((e) => e.derivedId),
       );
@@ -279,11 +279,13 @@ export class ProvenanceService {
       }
     }
 
+    // Failed deletions remain discoverable on retry; never consume linkage early.
+    if (report.mem0DeleteErrors.length) return report;
     const mark = this.db.prepare(
       `UPDATE provenance_edges SET invalidated_at = ?, invalidated_by = ?
-       WHERE source_ref = ? AND invalidated_at IS NULL`,
+       WHERE source_ref = ? AND invalidated_at IS NULL AND (? IS NULL OR actor_id=?)`,
     );
-    report.edgesInvalidated = mark.run(nowIso(), voidToken, sourceRef).changes;
+    report.edgesInvalidated = mark.run(nowIso(), voidToken, sourceRef, actorId ?? null, actorId ?? null).changes;
     return report;
   }
 
@@ -339,6 +341,7 @@ export class ProvenanceService {
       }
     }
 
+    if (report.mem0DeleteErrors.length) return report;
     const mark = this.db.prepare(
       `UPDATE provenance_edges SET invalidated_at = ?, invalidated_by = ?
        WHERE derived_kind = 'ledger' AND derived_id = ? AND invalidated_at IS NULL`,

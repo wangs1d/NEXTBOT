@@ -25,6 +25,9 @@
  */
 
 import { readFile } from "node:fs/promises";
+import type { ClaimMetadata } from "../agentic-memory/claim-metadata.js";
+import { groundUnifiedExtraction } from "../agentic-memory/claim-grounding.js";
+import { contentRevision } from "../agentic-memory/claim-metadata.js";
 
 import OpenAI from "openai";
 
@@ -43,7 +46,7 @@ import {
   type ProfileAuthorityDeps,
   type ProfileAuthorityReport,
 } from "../services/user-personalization/profile-fact-authority.js";
-import { touchProfileLines } from "./profile-lines-meta.js";
+import { touchProfileLines, parseProfileLines } from "./profile-lines-meta.js";
 import { isMemoryUnifiedExtractEnabled, isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
 
 export interface ProfileAggregatorConfig {
@@ -79,6 +82,7 @@ export function loadProfileAggregatorConfig(): ProfileAggregatorConfig {
 export type ProfileSectionKey = "basic" | "interest" | "communication" | "note";
 
 export interface ProfileOp {
+  metadata?: ClaimMetadata;
   op: "ADD" | "UPDATE" | "DELETE";
   section: ProfileSectionKey;
   /** ADD/UPDATE 的新内容（一行，不带 "- " 前缀） */
@@ -359,7 +363,7 @@ export class UserProfileAggregator {
   private readonly client: OpenAI | null;
 
   /** actorId → 画像写操作串行链（抽取/统一抽取落位互不并发覆盖） */
-  private readonly writeChains = new Map<string, Promise<unknown>>();
+  private static readonly actorWriteChains = new Map<string, Promise<unknown>>();
 
   constructor(config?: Partial<ProfileAggregatorConfig>, apiKey?: string) {
     this.config = { ...loadProfileAggregatorConfig(), ...config };
@@ -450,8 +454,10 @@ export class UserProfileAggregator {
     actorId: string,
     ops: readonly ProfileOp[],
   ): Promise<void> {
-    const candidates: Array<{ field: string; value: string }> = [];
+    const candidates: Array<{ field: string; value: string; metadata: ClaimMetadata }> = [];
     for (const op of ops) {
+      // A Markdown projection, legacy extraction or reconciliation is not fresh evidence.
+      if (!op.metadata || op.metadata.verification !== "grounded" || op.metadata.epistemicStatus !== "self_reported") continue;
       if (op.section !== "basic" || op.op === "DELETE") continue;
       const parsed = op.line ? parseFieldLine(op.line) : null;
       if (!parsed) continue;
@@ -460,7 +466,7 @@ export class UserProfileAggregator {
       // 去掉行内注解（「王哥；也曾使用"王king"」→「王哥」）
       const value = parsed.value.split(/[；;]/)[0]!.trim();
       if (!value || value.length > 40 || /[？?]$/.test(value) || /待了解|未知/.test(value)) continue;
-      candidates.push({ field, value });
+      candidates.push({ field, value, metadata: op.metadata });
     }
     if (candidates.length === 0) return;
     try {
@@ -472,9 +478,12 @@ export class UserProfileAggregator {
         // 这个值已经是该字段的历史值（旧居住地/旧称呼，权威库有据可查），回灌
         // 等于把旧值写回去——"搬走后又变回原籍"的环流事故。已知历史值一律不写。
         const active = store.getFact?.(actorId, c.field);
-        if (active && active.value === c.value) continue; // 已一致，省一次写
+        if (active && active.value === c.value) {
+          store.applyFact({ actorId, field: c.field, value: c.value, metadata: c.metadata, confidence: active.confidence }, "UserProfileAggregator");
+          continue;
+        }
         const known = store.getAllValuesForField?.(actorId, c.field) ?? [];
-        if (known.includes(c.value)) {
+        if (known.includes(c.value) && !c.metadata.evidence.length) {
           console.info(
             `[structured-facts] 画像回灌跳过（历史值不回写）actor=${actorId} ` +
               `${c.field}=${c.value}` +
@@ -487,6 +496,7 @@ export class UserProfileAggregator {
           field: c.field,
           value: c.value,
           sourceRef: "profile-aggregator",
+          metadata: c.metadata,
           // 夜间批量提炼的确定性中等：低于对话内直述，但仍足以登记；
           // 低于 0.8 也让置信度闸能挡住它去覆盖用户刚刚确认过的值。
           confidence: 0.7,
@@ -552,15 +562,18 @@ export class UserProfileAggregator {
 
   /** 同一 actor 的画像相关写操作串行执行 */
   private runSerialized<T>(actorId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.writeChains.get(actorId) ?? Promise.resolve();
+    const chains = UserProfileAggregator.actorWriteChains;
+    const prev = chains.get(actorId) ?? Promise.resolve();
     const next = prev.then(fn, fn);
-    this.writeChains.set(
+    chains.set(
       actorId,
       next.then(
         () => undefined,
         () => undefined,
       ),
     );
+    const settled = chains.get(actorId);
+    void next.then(() => { if (chains.get(actorId) === settled) chains.delete(actorId); }, () => { if (chains.get(actorId) === settled) chains.delete(actorId); });
     return next;
   }
 
@@ -599,7 +612,9 @@ export class UserProfileAggregator {
       }
       if (!content) return false;
 
-      const ops = parseExtractOps(content);
+      const ops = groundUnifiedExtraction({ decision: "remember", memories: [], facts: [], understandings: [], corrections: [], referents: [], forget: [],
+        profileOps: parseExtractOps(content).map((op) => ({ ...op, line: op.line ?? "" })) }, userText,
+        { sourceEventId: `profile:${contentRevision(userText)}` }).profileOps ?? [];
       if (ops.length === 0) return true;
       return this.applyOpsAndPersist(actorId, currentProfile, ops);
     });
@@ -660,6 +675,17 @@ export class UserProfileAggregator {
       );
     }
     if (applied.length === 0) return true;
+    for (const { op } of applied) {
+      if (op.op !== "DELETE" || op.section !== "basic" || !op.metadata?.evidence.length) continue;
+      for (const line of parseProfileLines(currentProfile).filter((line) => line.section === "基本信息" && op.match && line.line.includes(op.match))) {
+        const field = profileFieldOfLabel(parseFieldLine(line.line)?.label ?? "");
+        if (!field) continue;
+        const { getMemoryComponents } = await import("../agentic-memory/index.js");
+        getMemoryComponents().factStore?.clearFact(actorId, field);
+        const { getMemoryLifecycleService } = await import("../agentic-memory/memory-lifecycle-controller.js");
+        await getMemoryLifecycleService().execute({ actorId, intent: "forget", target: { kind: "field", key: field }, reason: "user_profile_line_deleted" });
+      }
+    }
     // 单一权威源闭环：LLM 抽到的档案字段先回灌结构化事实库（唯一写入者），
     // 再把画像的档案字段行投影为权威值（去别名重复行 / 清行内历史注解）。
     await this.feedBasicFieldsToCanonicalStore(actorId, applied.map((a) => a.op));
@@ -687,6 +713,7 @@ export class UserProfileAggregator {
         actorId,
         written,
         applied.map((a) => a.expectLine ?? "").filter(Boolean),
+        new Map(applied.filter((a) => a.expectLine && a.op.metadata).map((a) => [a.expectLine!, a.op.metadata!])),
       );
     } catch (metaErr) {
       console.warn(`[ProfileAggregator] 行元数据同步失败（忽略）: ${metaErr instanceof Error ? metaErr.message : metaErr}`);

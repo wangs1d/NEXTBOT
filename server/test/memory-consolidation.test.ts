@@ -340,7 +340,7 @@ test("统一写入者: 无角色候选 fail-closed，不进入用户长期记忆
   }
 });
 
-test("Supersession: overwrite 语义候选退役语义重合旧记忆", { timeout: 30_000 }, async () => {
+test("Supersession: overwrite 候选不凭语义相似度删除旧记忆", { timeout: 30_000 }, async () => {
   resetMemoryConsolidationForTests();
   resetMemoryEchoGuard();
   const dir = await mkdtemp(join(tmpdir(), "consolidation-supersede-"));
@@ -354,11 +354,11 @@ test("Supersession: overwrite 语义候选退役语义重合旧记忆", { timeou
       filePath: join(dir, "candidates.json"),
     });
 
-    // mutable_fact 语义（"改成/不再" + 偏好词）→ overwrite → 触发退役
+    // 模糊相似不能证明矛盾；精确覆盖由字段/来源生命周期负责。
     submitCandidate(service, { text: "我不再喜欢美式了，现在改成只喝拿铁" });
     await service.flushAll();
 
-    assert.deepEqual(fake.deleted, ["old-1"]);
+    assert.deepEqual(fake.deleted, []);
     assert.equal(calls.length, 1);
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });

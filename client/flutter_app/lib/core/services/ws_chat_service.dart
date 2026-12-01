@@ -9,6 +9,7 @@ import "../config/api_config.dart";
 import "access_auth_api.dart";
 import "cloud_model_binding_store.dart";
 import "ws_session_init.dart";
+import "chat_turn_telemetry.dart";
 
 class _PendingWsEvent {
   const _PendingWsEvent({required this.type, required this.payload});
@@ -373,6 +374,15 @@ class WsChatService {
   /// calling close" 把整个测试进程带崩。
   void _emitEvent(Map<String, dynamic> event) {
     if (_eventsController.isClosed) return;
+    final dynamic raw = event["payload"];
+    if (raw is Map) {
+      final String? trace = raw["traceId"]?.toString();
+      if (event["type"] == "chat.assistant_chunk" && (raw["chunk"]?.toString().isNotEmpty ?? false)) {
+        ChatTurnTelemetry.instance.mark(trace, "received");
+      } else if (event["type"] == "chat.assistant_done") {
+        ChatTurnTelemetry.instance.mark(trace, "done");
+      }
+    }
     _eventsController.add(event);
   }
 
@@ -814,6 +824,9 @@ class WsChatService {
   }
 
   bool sendEvent(String type, Map<String, dynamic> payload) {
+    if (type == "chat.user_message") {
+      ChatTurnTelemetry.instance.begin(payload["messageId"]?.toString() ?? "");
+    }
     if (_isConnected && _channel != null && _channel!.closeCode == null) {
       // 半开连接自检：链路已被中间设备静默掐断时 `sink.add` 不抛错，消息只会沉在
       // 内核发送缓冲区里，客户端却当成「已发出」，回复永远不来。

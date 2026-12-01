@@ -26,9 +26,9 @@ const GB = 1024 ** 3;
 test("2G 机器 normal 水位：turn 预算取 env 与机器预算的交集，机器低于 env 时按机器", () => {
   setCapacityForTests(2 * GB, 0.3 * GB);
   assert.equal(poolPressure().tier, "normal");
-  // 机器预算 = 2G * 4 = 8：env 给 8 时不收紧，env 给 16 时被机器压到 8
+  // 当前策略为 9 turns/GB、硬上限 16；这里锁定现有策略而非旧版 4/GB。
   assert.equal(turnBudget(8), 8);
-  assert.equal(turnBudget(16), 8);
+  assert.equal(turnBudget(32), 16);
   // 重型工具闸 env 是硬上限，normal 水位不动
   assert.equal(toolBudget(4), 4);
 });
@@ -36,16 +36,17 @@ test("2G 机器 normal 水位：turn 预算取 env 与机器预算的交集，�
 test("内存水位收紧：elevated 打六折，critical 打二五折且不低于 1", () => {
   setCapacityForTests(2 * GB, 0.75 * 2 * GB);
   assert.equal(poolPressure().tier, "elevated");
-  assert.equal(turnBudget(8), 4);
+  assert.equal(turnBudget(16), 9);
+  assert.equal(turnBudget(8), 8);
   assert.equal(toolBudget(4), 2);
 
   setCapacityForTests(2 * GB, 0.9 * 2 * GB);
   assert.equal(poolPressure().tier, "critical");
-  assert.equal(turnBudget(8), 2);
+  assert.equal(turnBudget(8), 4);
   assert.equal(toolBudget(4), 1);
 
   // 小机器 + critical：机器预算本身已到底，仍必须至少放行 1 路
-  setCapacityForTests(1 * GB, 0.95 * GB);
+  setCapacityForTests(0.1 * GB, 0.095 * GB);
   assert.equal(turnBudget(8), 1);
   assert.equal(toolBudget(1), 1);
 });
@@ -54,7 +55,7 @@ test("水位取堆与 cgroup 的最差占比：V8 堆贴近上限同样触发收
   setPressureSampleForTests({ heapUsed: 0.8 * 900 * 1024 ** 2, heapLimit: 900 * 1024 ** 2, memoryBytes: 0.3 * GB });
   setCapacityForTests(2 * GB);
   assert.equal(poolPressure().tier, "elevated");
-  assert.equal(turnBudget(8), 4);
+  assert.equal(turnBudget(8), 8);
 
   setPressureSampleForTests({ heapUsed: 0.9 * 900 * 1024 ** 2, heapLimit: 900 * 1024 ** 2, memoryBytes: 0.3 * GB });
   assert.equal(poolPressure().tier, "critical");

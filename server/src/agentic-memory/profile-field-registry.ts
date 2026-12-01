@@ -1,0 +1,74 @@
+/**
+ * 档案字段判据注册表（Profile Field Registry）——**唯一入口**
+ *
+ * 背景（2026-12-01 收敛）：同一条「这个字段在说什么」的判定，此前散在 4 个
+ * 文件、5 套判据里，改一处必漏一处：
+ *
+ *   1. structured-fact-store: PROFILE_FIELD_ALIASES / canonicalFactField —— 字段别名归一
+ *   2. structured-fact-store: PROFILE_FIELD_QUESTION_HINTS / matchProfileQuestionFields —— 问法
+ *   3. profile-fact-authority: FIELD_CUES / profileFieldOfLabel —— 画像行是不是该字段的副本
+ *   4. claim-grounding: relationHints —— 这句话能否作为该字段的写入证据
+ *   5. profile-fact-authority: PROFILE_FIELDS 遍历顺序 —— 投影渲染顺序
+ *
+ * 这四类判据回答的是**不同问题**，不能合并成一个表；但它们必须描述**同一个
+ * 字段集合**。此前分开维护的直接后果：新增一个档案字段要改 2~4 处，漏改则
+ * 该字段「能写入但投影不出来」或「能问出来但写入被关系动词挡住」。
+ *
+ * 现在：字段集合仍由 structured-fact-store 的别名表定义（它是存储层权威），
+ * 其余判据全部在本文件登记，并从这里统一导出。调用方不再各自 import
+ * structured-fact-store 的散装函数。
+ */
+
+export {
+  PROFILE_FIELDS,
+  PROFILE_FIELD_ALIASES,
+  PROFILE_FIELD_QUESTION_HINTS,
+  canonicalFactField,
+  normalizeFactField,
+  matchProfileQuestionFields,
+} from "./structured-fact-store.js";
+
+/**
+ * 「这一行明确在陈述该字段」的线索词——用于判定画像/记忆里的某行是不是
+ * 档案字段的副本（profile-fact-authority 的 stripProfileDuplicateLines）。
+ *
+ * 刻意不收「工作」「家」「城市」这类泛词：`工作节奏偏忙…` 是自由习惯描述，
+ * 不是「职业」字段的副本，误删会丢真信息。
+ */
+export const PROFILE_FIELD_CUES: Readonly<Record<string, readonly string[]>> = {
+  姓名: ["姓名", "名字", "全名", "真名", "本名", "名叫"],
+  称呼: ["称呼", "叫我", "昵称", "外号", "花名"],
+  年龄: ["年龄", "岁数", "年纪", "几岁", "多大"],
+  职业: ["职业", "职位", "岗位", "职务", "行业"],
+  居住地: ["居住地", "住在", "定居", "所在地", "坐标"],
+  技术栈: ["技术栈", "编程语言", "技术方向"],
+  生日: ["生日", "出生日期"],
+  公司: ["公司", "雇主", "任职单位"],
+  学历: ["学历", "毕业院校"],
+};
+
+/**
+ * 「这句话能作为该字段写入证据」的关系动词/句式——claim-grounding 的
+ * factSupported 用它挡住「把第三方/否定/无关句当自身档案」。
+ *
+ * 与 PROFILE_FIELD_CUES 的区别：CUES 看「这一行是不是在说这个字段」，
+ * 这里看「这句话的主语和关系是否真的指向用户本人对该字段的自述」。
+ */
+export const PROFILE_FIELD_WRITE_PATTERNS: Readonly<Record<string, RegExp>> = {
+  姓名: /我叫|我名叫|我的名字|我的姓名|本人叫/,
+  称呼: /叫我|喊我|称呼我|我(?:的)?(?:昵称|称呼|小名)/,
+  居住地: /住|家在|定居|搬到|搬来|搬去/,
+  职业: /职业|工作|上班|我是做|我是一名/,
+  生日: /生日|出生/,
+  年龄: /岁|年龄|多大/,
+  爱好: /爱好|喜欢|迷上|热爱/,
+  出门准备: /出门|收拾/,
+};
+
+/** 转义后按字段名兜底匹配（未登记关系动词的非标准字段用）。 */
+export function profileFieldWritePattern(field: string): RegExp {
+  return (
+    PROFILE_FIELD_WRITE_PATTERNS[field] ??
+    new RegExp(field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  );
+}

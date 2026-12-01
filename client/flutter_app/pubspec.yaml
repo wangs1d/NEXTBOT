@@ -12,6 +12,8 @@ dependencies:
   web_socket_channel: ^3.0.1
   path_provider: ^2.1.4
   crypto: ^3.0.5
+  cryptography: ^2.7.0
+  flutter_secure_storage: ^9.2.4
   http: ^1.2.2
   file_picker: ^8.1.6
   audioplayers: ^6.1.0

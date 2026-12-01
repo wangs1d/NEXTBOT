@@ -23,11 +23,16 @@ const { getBuiltinAgentChatTools } = await import(
 const { prepareToolsWithToolSearch, executeToolSearchBridge } = await import(
   "../src/tools/tool-search/index.js"
 );
+const { getRegisteredToolSearchText } = await import(
+  "../src/tools/tool-search/search-text-registry.js"
+);
 const {
   COMPOSITE_ACTION_SPECS,
   COMPOSITE_CHAT_TOOLS,
   registerCompositeTools,
   resolveCompositeAction,
+  getCompositeCapability,
+  resolveEffectiveToolName,
 } = await import("../src/external-model/composite-chat-tools.js");
 
 type Case = {
@@ -115,7 +120,7 @@ async function discover(query: string, limit = 5): Promise<string[]> {
   return ((res.result as { matches?: Array<{ name: string }> }).matches ?? []).map((m) => m.name);
 }
 
-test("schema 完整：每个 action 都出现在 enum 与描述里，且描述带触发语", () => {
+test("schema 完整：action 都在 enum 与展示描述里，原工具名/触发语在检索旁路里", () => {
   assert.equal(COMPOSITE_CHAT_TOOLS.length, COMPOSITE_ACTION_SPECS.length);
   for (const spec of COMPOSITE_ACTION_SPECS) {
     const schema = COMPOSITE_CHAT_TOOLS.find(
@@ -131,16 +136,23 @@ test("schema 完整：每个 action 都出现在 enum 与描述里，且描述�
       spec.actions.map((a) => a.action).sort(),
       `${spec.name} 的 action enum 与实现不一致`,
     );
+    // 展示面（2026-12-01 瘦身后）：每个 action 必须以 `action=说明` 出现在动作清单里，
+    // 且不再携带触发语瀑布（那是检索语料，不是给模型看的）。
     const description = schema!.function.description ?? "";
-    for (const { action, tool } of spec.actions) {
-      assert.ok(description.includes(`${action}（`), `${spec.name} 描述缺少分支说明: ${action}`);
-      // 检索以 schema 文本为索引：收编后的原工具名必须留在描述里，
-      // 否则按旧名/英文名检索的入口会凭空消失（不再有代码别名表兜底）。
+    for (const { action } of spec.actions) {
       assert.ok(
-        description.includes(`原工具 ${tool}`),
-        `${spec.name}.${action} 描述缺少原工具名 ${tool}`,
+        new RegExp(`${action.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}=`).test(description),
+        `${spec.name} 动作清单缺少分支: ${action}`,
       );
     }
+    // 检索面：原工具名与触发语必须仍在旁路文本里——否则按旧名/英文名检索的入口凭空消失
+    // （不再有代码别名表兜底）。这是瘦身不得打穿召回的硬约束。
+    const searchText = getRegisteredToolSearchText(schema!);
+    assert.ok(searchText, `${spec.name} 缺少检索旁路文本`);
+    for (const { action, tool } of spec.actions) {
+      assert.ok(searchText!.includes(`原工具 ${tool}`), `${spec.name}.${action} 旁路缺少原工具名 ${tool}`);
+    }
+    assert.ok(searchText!.includes("触发语："), `${spec.name} 旁路缺少触发语（召回语料退化）`);
     assert.ok(spec.actions.some((a) => a.action === spec.defaultAction), `${spec.name} 兜底分支不存在`);
   }
 });
@@ -149,7 +161,8 @@ test(`召回可达：${CASES.length} 个 action 的代表性措辞都把所属�
   const failures: string[] = [];
   for (const testCase of CASES) {
     const names = await discover(testCase.query);
-    if (names[0] !== testCase.tool) {
+    const target = resolveEffectiveToolName(testCase.tool, { action: testCase.action });
+    if (names[0] !== testCase.tool && names[0] !== target) {
       failures.push(
         `${testCase.tool}.${testCase.action}「${testCase.query}」→ #${names.indexOf(testCase.tool) + 1} ${names.slice(0, 4).join(",")}`,
       );
@@ -164,6 +177,14 @@ test("兜底路由：漏填 action 时只按参数签名或只读默认分支落
     if (testCase.infer === false) continue;
     const { action: _omit, ...args } = testCase.args ?? {};
     const resolved = resolveCompositeAction(testCase.tool, args);
+    const capability = getCompositeCapability(testCase.tool, { action: testCase.action });
+    // No implicit side effects, even when the parameter signature uniquely matches a write.
+    if (capability?.risk !== "read_only") {
+      if (resolved !== null) failures.push(`${testCase.tool}.${testCase.action}: implicit side effect ${resolved}`);
+      continue;
+    }
+    // Ties between read branches now require explicit disambiguation as well.
+    if (resolved === null) continue;
     const expected = testCase.fallback ?? testCase.action;
     if (resolved !== expected) {
       failures.push(`${testCase.tool}「${testCase.query}」期望 ${expected} 实得 ${resolved}`);

@@ -220,3 +220,26 @@ test("H 生产工具上下文自带 actorId：漏透传=按 actor 收口静默�
   });
   assert.equal(ctx.actorId, "a@corp.com", "工具循环读的是 ctx.actorId");
 });
+
+test("I 两级队列共用同一预算，不在 actor 排队后重置全局等待时间", async () => {
+  resetActorQuotaForTests();
+  const first = await acquireTurnSlots("deadline-test", 1000);
+  const second = await acquireTurnSlots("deadline-test", 1000);
+  let globalBudget = 0;
+  const original = globalTurnLimiter.acquire.bind(globalTurnLimiter);
+  globalTurnLimiter.acquire = async (timeout = 0, signal) => {
+    globalBudget = timeout;
+    return original(timeout, signal);
+  };
+  let third: (() => void) | undefined;
+  try {
+    const pending = acquireTurnSlots("deadline-test", 1000);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    first(); third = await pending;
+    assert.ok(globalBudget > 0 && globalBudget < 990, `remaining budget=${globalBudget}`);
+  } finally {
+    globalTurnLimiter.acquire = original;
+    first(); second(); third?.();
+  }
+  assert.equal(actorQuotaSnapshot().gates.length,0);
+});

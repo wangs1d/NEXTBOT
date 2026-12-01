@@ -70,8 +70,8 @@ export const STATE_MACHINE_TOOL_ALLOWLIST: string[] = [
   "http.request",
   "info.inspect_webpage",
   "info.navigate_site",
-  // 服务端 Playwright 无头浏览器（复合工具，action 分流）
-  "agent_browser",
+  // 浏览器子 Agent（目标驱动，执行与推理解耦）
+  "browser_task",
 ];
 
 /** 格式化子任务进度 section(给 system prompt 用) */
@@ -494,18 +494,14 @@ ${input.recentHistory.length > 0 ? input.recentHistory.join("\n") : "(暂无历�
 - info.navigate_site {startUrl, goalKeywords?}: 同站多页 BFS 爬取
 - weather.get_local {latitude?, longitude?, city?, days?, focus?}: 获取天气与穿衣建议（服务端按对话原话自动判定查哪天、回执只含那天；days=预报天数 1-16 仅主动任务无原话且要多日时传，缺省单日；focus='today'/'tomorrow' 同理为可选兜底）
 
-## 浏览器自动化(服务端 Playwright 无头浏览器)
-当任务需要"在网页上操作"(填表单/点按钮/多步交互/JS 渲染页面)时用以下工具:
-- agent_browser {action, ...}: 复合工具,按 action 分流(以下动作共用同一 sessionId):
-  - action="open" {url}: 打开 URL,返回 sessionId(后续动作都须传此 ID)
-  - action="click" {sessionId, selector/ref}: 点击元素(CSS/text=/xpath= 选择器)
-  - action="type" {sessionId, selector/ref, text}: 在输入框输入文本
-  - action="scroll" {sessionId, selector?/deltaY?/x?/y?}: 滚动页面
-  - action="extract_text" {sessionId, selector?}: **提取页面文本+可交互元素列表**,比截图省 token
-  - action="screenshot" {sessionId, fullPage?}: 截图(仅在复杂页面需要视觉定位时用)
-  - action="wait_for" {sessionId, selector/ref}: 等待元素出现
-  - action="handoff" {sessionId, instruction}: 把截图+指引推给用户,等其完成
-  - action="close" {sessionId}: 关闭会话(完成后应主动调用)
+## 浏览器任务(浏览器子 Agent 执行)
+当任务需要"在网页上操作"(登录态/点按钮/填表单/翻页/动态渲染)时用一个工具:
+- browser_task {goal, startUrl?, maxSteps?, deadlineMs?, backend?, forbid?, confirmHighRisk?, confirmScope?}:
+  - goal: **必填**,写清"拿到什么算成功"(如"查到 12/20 贵阳→北京最低直飞价并返回价格与航班号")
+  - 不要自己编排 click/type 步骤或猜 ref/选择器——Worker 只认目标,自己找元素、自纠错、必要时停下找人
+  - backend 默认 auto(内置浏览器优先/不可用回退无头);forbid 可写死禁令(如 ["提交订单","支付"])
+  - 回执: answer + facts + artifacts + steps;失败时看 reason 与 recentSteps 决定换路/换通道/请用户上
+  - 高风险动作(提交/支付/删除)首次返回 blocked_human,用户确认后带 confirmHighRisk=true 重发
 
 ## 输出格式
 - 如果要调用工具:直接产出 tool_call(OpenAI function calling 格式)

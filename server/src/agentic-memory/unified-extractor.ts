@@ -18,6 +18,9 @@
  */
 
 import OpenAI from "openai";
+import type { ClaimMetadata, EvidenceSource } from "./claim-metadata.js";
+import { groundUnifiedExtraction } from "./claim-grounding.js";
+export const UNIFIED_EXTRACTION_BODY_LIMIT = 8_000;
 
 import {
   getAgenticMemoryLlmModel,
@@ -29,6 +32,8 @@ import {
 } from "./env.js";
 
 export interface UnifiedCorrection {
+  evidenceQuote?: string;
+  metadata?: ClaimMetadata;
   oldClaim: string;
   newClaim: string;
 }
@@ -41,6 +46,9 @@ export interface UnifiedCorrection {
  *     note: "用户半开玩笑地自称'老婆'是明星刘浩存——粉丝式称呼，并非真实关系" }
  */
 export interface UnifiedUnderstanding {
+  evidenceQuote?: string;
+  scope?: string;
+  metadata?: ClaimMetadata;
   topic: string;
   note: string;
   kind: "literal" | "joke" | "fandom" | "figurative" | "preference" | "correction" | "other";
@@ -54,6 +62,10 @@ export interface UnifiedUnderstanding {
  * 同字段再次出现时由事实库按 latest-wins 覆盖（搬家/换工作天然更新）。
  */
 export interface UnifiedFact {
+  evidenceQuote?: string;
+  scope?: string;
+  changeKind?: "update" | "correction";
+  metadata?: ClaimMetadata;
   /** 短字段名（用户档案字段，如：称呼|职业|居住地|技术栈|生日） */
   field: string;
   /** 确定性短值（"张三"/"全栈开发"/"杭州"） */
@@ -88,6 +100,8 @@ export interface UnifiedFact {
  * 挖掘（打地鼠模式）。只记录「用户这么指代」，不断言真实关系（粉丝式称呼同样收）。
  */
 export interface UnifiedReferent {
+  evidenceQuote?: string;
+  metadata?: ClaimMetadata;
   /** 用户使用的称谓（老婆|老公|女朋友|偶像|儿子…，≤12 字） */
   role: string;
   /** 被指代的具体人名（≤40 字） */
@@ -104,6 +118,8 @@ export interface UnifiedReferent {
  * 与日程的分工（§3.5）：日程是「提醒你去做」，跟进是「事后问一句」，同一件事可以两者都有。
  */
 export interface UnifiedFollowUp {
+  evidenceQuote?: string;
+  metadata?: ClaimMetadata;
   /** 事件本身（≤24 字第三人称短句，如「下午面试」「带猫去复查」） */
   event: string;
   /**
@@ -140,6 +156,9 @@ export interface UnifiedScoreDimensions {
 }
 
 export interface UnifiedExtraction {
+  /** Internal persisted admission marker, never requested from the extraction model. */
+  admissionApplied?: boolean;
+  groundingApplied?: boolean;
   decision: "remember" | "decay" | "reject";
   semanticClass?: string;
   /**
@@ -153,6 +172,8 @@ export interface UnifiedExtraction {
   scores?: UnifiedScoreDimensions;
   /** 独立、自包含、可长期召回的陈述条目（第三人称、保留语气/性质/语境） */
   memories: string[];
+  /** Internal evidence map; narrative recall stores quotations, not unverified paraphrases. */
+  memoryEvidence?: Array<{ text: string; claim?: string; evidenceQuote?: string; metadata?: ClaimMetadata }>;
   corrections: UnifiedCorrection[];
   /** 对话理解（理解档案 topic 级 upsert + 演变历史） */
   understandings: UnifiedUnderstanding[];
@@ -180,6 +201,9 @@ export type UnifiedProfileSection = "basic" | "interest" | "communication" | "no
 
 /** 画像增量操作（ADD/UPDATE/DELETE + 目标 section + 定位关键词） */
 export interface UnifiedProfileOp {
+  evidenceQuote?: string;
+  scope?: string;
+  metadata?: ClaimMetadata;
   op: "ADD" | "UPDATE" | "DELETE";
   section: UnifiedProfileSection;
   /** ADD/UPDATE 的新内容（一行，不带 "- " 前缀） */
@@ -257,15 +281,16 @@ const SYSTEM_PROMPT = [
   '"scores":{"persistence":0到1,"frequency":0到1,"emotion":0到1,"impact":0到1,"certainty":0到1},  // 五维独立打分：持久性/复现频率/情感强度/影响范围/确定性（明确陈述≈0.9，猜测/听说/可能≈0.2）',
   '"importance":0到1,  // 你的综合判断（系统会按五维加权重算并裁决）',
   '"semanticClass":"事实|偏好|计划|人物|事件|其他",',
-  '"memories":["第三称、自包含、可长期召回的记录；无则空数组"],',
+  '"memories":[{"text":"自包含、可长期召回的记录","claim":"归一事实句","evidenceQuote":"支持该记录的完整用户原句"}],',
   "  // 保留语气与性质：「我老婆是刘浩存」→「用户半开玩笑地自称老婆是明星刘浩存（粉丝式称呼）」，而不是「用户的老婆是刘浩存」",
+  "  // claim 与 text 的分工：text 保留语气/性质/上下文（可能接近引文）；claim 是**去掉口语噪声的第三人称归一陈述**（≤40字，可直接读给用户听），例：text「用户半开玩笑地自称老婆是明星刘浩存（粉丝式称呼）」→ claim「用户以粉丝式玩笑称呼刘浩存为老婆」。claim 必须能从 evidenceQuote 直接读出，不得引入原话没有的实体、否定或程度词；做不到就省略 claim。",
   '"understandings":[{"topic":"话题词（用原话核心称谓，如 老婆|工作|居住地）","note":"第三人称理解，保留语气与性质判断","kind":"literal|joke|fandom|figurative|preference|correction|other","confidence":0到1}]',
   "  // 明星/公众人物被冠亲属称谓（老婆/老公/女儿…）默认 kind=fandom，note 写明「粉丝式称呼，并非真实关系」（除非用户明确是真实关系）；玩笑/调侃=joke；比喻夸张=figurative；改口=correction（写明从什么改成什么）；字面陈述=literal",
   '"facts":[{"field":"档案字段名","value":"确定值","temporal":"current|past|upcoming","eventTime":"时间线索或省略","validFrom":"YYYY-MM-DD 或 YYYY-MM","validTo":"同上或省略","confidence":0到1}]',
-  "  // 只收用户自身的字面陈述：我叫X→称呼:X；我住X→居住地:X；我是做后端的→职业:后端开发；我用TS和Python→技术栈:TS/Python；我收拾得快20分钟就能出门→出门准备:20分钟",
+  "  // 只收用户自身的字面陈述：我叫X→姓名:X；请叫我X→称呼:X；我住X→居住地:X；我是做后端的→职业:后端开发；我用TS和Python→技术栈:TS/Python；我收拾得快20分钟就能出门→出门准备:20分钟",
   "  // 【时态铁律】temporal 必填：现状（住/是/在做）→current；以前/之前/曾经/小时候/搬走了→past（「我以前住浙江」→居住地:浙江,past,eventTime:以前）；同一句含过去与现在（「以前在杭州，现在搬来兴义了」）→两条：杭州/past + 兴义/current；未来长期状态变更（下月搬去成都/明年换工作/毕业后去深圳）→upcoming + validFrom，不算已发生、不覆盖现状；临时行程（周末去上海玩/下周出差）不进 facts（属 plan/decay）",
   "  // 【证据铁律】计划不得写成已发生：「我要搬去成都」只能 upcoming，除非「我已经搬过来了/我到了」；validFrom/validTo 只写用户明确给出的时间，把去年/上个月按给定当前时间换算成绝对时间，至今→省略 validTo，无法确定就省略，不要编日期",
-  "  // 疑问/玩笑/粉丝式称呼/比喻/假设不进 facts（只进 understandings）；例外：Agent 给用户起昵称且用户接受（没纠正、自然继续）→ 称呼:X，confidence≈0.6，用户表示不喜欢则不输出",
+  "  // 疑问/玩笑/粉丝式称呼/比喻/假设不进 facts；助手建议昵称且用户沉默/继续聊天不算接受，只有用户明确认可才可记录称呼。身份姓名与希望被叫的称呼分别记录为姓名、称呼。",
   "  // 【称呼方向铁律】「喊我X/叫我X/以后叫我X/称呼我X」= 用户指定 Agent 对用户的称呼 → 称呼:X（方向 Agent→用户，X 是喊用户的那个称呼）。绝不能反向写成「用户把助手称作X/用户称呼助手为X」，这类反向描述也不进 memories/understandings",
   "  // field 用 ≤6 字短字段名（称呼|职业|居住地|技术栈|生日|公司|学历|出门准备…）；「我20分钟就能出门/我收拾要半小时」→ 出门准备:20分钟|30分钟，value ≤20 字并改写成无主语短值（我在兴义→居住地:兴义），禁止以「我/我的/我在」开头；用户更正旧信息时输出新值（字段级覆盖由系统完成）",
   '"forget":["字段名"],  // 仅用户明确要求忘掉/清除档案字段时输出（「别记我住哪了」→["居住地"]），拿不准就不删；与 facts 同轮冲突时以 forget 为准',
@@ -277,6 +302,9 @@ const SYSTEM_PROMPT = [
   "归属铁律：Assistant 话中的「我」指 Agent、「你」指用户——Agent 的自述/建议/行为（订了票/推荐了X）绝不进 facts、memories、understandings，它们只记录用户；助手说「喊你X/叫你X」是 Agent 对用户的称呼（方向 Agent→用户），不得反写成用户对 Agent 的称呼；",
   "裁决基准：持久性与影响范围双低的琐事（天气/吃了什么/喝咖啡/寒暄/今天心情）必须 reject；今天的安排/临时事项 decay；只有长期有效且影响未来回答的信息才 remember；",
   "corrections 仅在否定/更正旧信息时输出（「不对，会议改到周三了」），旧陈述原文不确定时用最接近的概括。",
+  "证据契约：每条记忆、事实、理解、纠正、人物指代、跟进事件和附加画像操作都必须包含 evidenceQuote，逐字引用支持这条认识的完整用户原句（保留否定、条件和时间；不是助手发言、不是当前画像、不是你改写的句子）。没有证据就不输出。",
+  "保留适用范围：有条件的偏好必须在 scope 写明条件并在 note/line 保留条件；禁止把一次请求上升为长期偏好，禁止从行为推断健康、收入、人格等敏感标签。",
+  "facts.changeKind：用户说过去记录本来就错了=correction；情况后来发生变化=update。temporal 无法确定时不要输出事实。",
 ].join("\n");
 
 interface RawUnified {
@@ -330,6 +358,15 @@ export function parseJsonObject(output: string): RawUnified | null {
   }
 }
 
+function claimFields(raw: Record<string, unknown>): { evidenceQuote?: string; scope?: string; claim?: string } {
+  const claim = typeof raw.claim === "string" ? raw.claim.trim().slice(0, 120) : "";
+  return {
+    ...(typeof raw.evidenceQuote === "string" ? { evidenceQuote: raw.evidenceQuote.trim().slice(0, 1000) } : {}),
+    ...(typeof raw.scope === "string" ? { scope: raw.scope.trim().slice(0, 160) } : {}),
+    ...(claim ? { claim } : {}),
+  };
+}
+
 /** 导出供测试：结构规范化（决策校验/纠正项） */
 export function normalize(raw: RawUnified): UnifiedExtraction | null {
   const decision =
@@ -343,7 +380,7 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
         .map((c) => {
           const oldClaim = typeof c.oldClaim === "string" ? c.oldClaim.trim() : "";
           const newClaim = typeof c.newClaim === "string" ? c.newClaim.trim() : "";
-          return oldClaim && newClaim ? { oldClaim, newClaim } : null;
+          return oldClaim && newClaim ? { oldClaim, newClaim, ...claimFields(c) } : null;
         })
         .filter((c): c is UnifiedCorrection => c !== null)
         .slice(0, 3)
@@ -363,6 +400,7 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
           return {
             topic,
             note,
+            ...claimFields(u),
             kind:
               typeof u.kind === "string" &&
               ["literal", "joke", "fandom", "figurative", "preference", "correction", "other"].includes(u.kind)
@@ -414,6 +452,8 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
           return {
             field,
             value,
+            ...claimFields(f),
+            ...(f.changeKind === "correction" ? { changeKind: "correction" as const } : {}),
             temporal,
             ...(eventTime ? { eventTime } : {}),
             ...(validFrom ? { validFrom } : {}),
@@ -436,6 +476,7 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
           return {
             role,
             name,
+            ...claimFields(r),
             ...(Number.isFinite(conf) ? { confidence: Math.max(0, Math.min(1, conf)) } : {}),
           } as UnifiedReferent;
         })
@@ -480,12 +521,18 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
           if (op !== "DELETE" && !line) return null;
           const match = typeof o.match === "string" ? o.match.trim().slice(0, 60) : "";
           if (op !== "ADD" && !match) return null;
-          return { op, section, line, ...(match ? { match } : {}) };
+          return { op, section, line, ...claimFields(o), ...(match ? { match } : {}) };
         })
         .filter((o): o is UnifiedProfileOp => o !== null)
         .slice(0, 8)
     : [];
 
+  const memoryEvidence = (Array.isArray(raw.memories) ? raw.memories : []).flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const entry = item as Record<string, unknown>;
+    return typeof entry.text === "string" && entry.text.trim().length >= 4 && !isReverseAddressClaim(entry.text)
+      ? [{ text: entry.text.trim(), ...claimFields(entry) }] : [];
+  }).slice(0, 8);
   return applyPromotionGate({
     decision,
     ...(typeof raw.semanticClass === "string" ? { semanticClass: raw.semanticClass } : {}),
@@ -494,7 +541,8 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
     memories:
       decision === "reject"
         ? []
-        : asStringArray(raw.memories).filter((m) => !isReverseAddressClaim(m)),
+        : [...asStringArray(raw.memories).filter((m) => !isReverseAddressClaim(m)), ...memoryEvidence.map((item) => item.text)].slice(0, 8),
+    ...(memoryEvidence.length ? { memoryEvidence } : {}),
     corrections,
     understandings,
     facts,
@@ -548,6 +596,7 @@ export function parseFollowUps(raw: unknown): UnifiedFollowUp[] {
       if (Number.isFinite(conf) && conf < 0.5) return null;
       return {
         event,
+        ...claimFields(o),
         ...(eventAt ? { eventAt } : {}),
         category,
         ...(o.sensitivity === "private" ? { sensitivity: "private" as const } : {}),
@@ -657,6 +706,9 @@ export async function extractUnified(
     now?: Date;
     actorId?: string;
     sessionId?: string;
+    sourceRef?: string;
+    sourceEventId?: string;
+    sources?: EvidenceSource[];
     /**
      * 画像上下文：传入后同一次调用捎带 profileOps（当前画像 + 本轮对话交给同一 LLM）。
      * 不传则不拼画像段，普通轮输入体积不变。
@@ -689,8 +741,8 @@ export async function extractUnified(
       ...(followUpTask ? [followUpTask] : []),
     ].join("");
     const userContent = profileCtx
-      ? `当前时间：${nowIso}\n\n【当前用户画像】\n${profileCtx.currentProfile.trim() || "（空）"}\n\n对话文本：\n${body.slice(0, 8000)}`
-      : `当前时间：${nowIso}\n\n对话文本：\n${body.slice(0, 8000)}`;
+      ? `当前时间：${nowIso}\n\n【当前用户画像】\n${profileCtx.currentProfile.trim() || "（空）"}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`
+      : `当前时间：${nowIso}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`;
     const model = opts?.model ?? getAgenticMemoryLlmModel();
     // json_object 约束（2026-10-22）：主路径 OpenAI 兼容端普遍支持；个别 provider
     // 不支持时按 400 降级重试一次（只丢格式约束，不丢抽取任务）。
@@ -745,7 +797,8 @@ export async function extractUnified(
         : {}),
     });
 
-    return normalize(parseJsonObject(output) ?? {});
+    const normalized = normalize(parseJsonObject(output) ?? {});
+    return normalized ? groundUnifiedExtraction(normalized, body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT), opts) : null;
   } catch (err) {
     console.warn(
       "[unified-extractor] 抽取失败（回退旧路径）:",

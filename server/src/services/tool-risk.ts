@@ -17,7 +17,9 @@
  * 未识别工具默认 write（保守：按"有副作用"对待，不给静默执行开绿灯）。
  */
 
-export type ToolRiskClass = "read_only" | "write" | "money" | "irreversible";
+import { getCompositeCapability } from "../external-model/composite-chat-tools.js";
+import type { ToolRiskClass } from "../tools/capability-contract.js";
+export type { ToolRiskClass } from "../tools/capability-contract.js";
 
 /** 不可逆/系统级（优先级最高；含 \bkill 防 skill 误伤的写法由消费方正则兜底） */
 const IRREVERSIBLE_PATTERNS: RegExp[] = [
@@ -58,6 +60,11 @@ const COMPOSITE_ACTION_RISK: Record<string, Record<string, ToolRiskClass>> = {
     batch_create: "write",
     update_task: "write",
     delete_task: "irreversible",
+    // 2026-12-01：schema enum 已扩到 8 个 action，此前这两个落到按名兜底（write）。
+    // 语义上都是"改单次实例"，可逆 → write；关键是**必须显式登记**，否则哪天
+    // 兜底规则一变（例如把 calendar 家族整体判成 read_only）就会静默放行写操作。
+    skip_occurrence: "write",
+    reschedule_occurrence: "write",
   },
   geofence: {
     list: "read_only",
@@ -74,6 +81,27 @@ const COMPOSITE_ACTION_RISK: Record<string, Record<string, ToolRiskClass>> = {
 };
 
 /**
+ * 供契约测试读取：非 manifest 复合工具（单入口 + action 分流）的 action 风险表。
+ * 新增 action 时必须在表内显式登记，测试用 schema enum 反查是否有漏网。
+ */
+export function listActionRiskOverrides(): Readonly<Record<string, Readonly<Record<string, ToolRiskClass>>>> {
+  return COMPOSITE_ACTION_RISK;
+}
+
+/** 未登记 action 只告警一次（按 tool.action 去重），避免刷屏又不至于静默。 */
+const warnedUnknownActions = new Set<string>();
+
+function warnUnknownAction(tool: string, action: string): void {
+  const key = `${tool}.${action || "(none)"}`;
+  if (warnedUnknownActions.has(key)) return;
+  warnedUnknownActions.add(key);
+  console.warn(
+    `[tool-risk] 未登记的 action 风险：${key} → 回落按名分级（保守 write）。` +
+      `请在 services/tool-risk.ts 的 COMPOSITE_ACTION_RISK 显式登记`,
+  );
+}
+
+/**
  * 分级（优先级 irreversible > money > read_only > write）。
  * 未知工具按 write 对待——分级错误的代价不对称：把读误判为写只损失一点便利，
  * 把写误判为读可能变成静默执行的资金/数据事故。
@@ -84,11 +112,15 @@ export function classifyToolRisk(
 ): ToolRiskClass {
   const name = String(toolName ?? "").trim();
   if (!name) return "write";
+  const capability = getCompositeCapability(name, args ?? {});
+  if (capability) return capability.risk;
   const composite = COMPOSITE_ACTION_RISK[name];
   if (composite) {
     const action = String(args?.action ?? "").trim();
     const mapped = composite[action];
     if (mapped) return mapped;
+    // action 缺省属于"还没选分支"，不告警；显式给了未登记分支才是契约缺口。
+    if (action) warnUnknownAction(name, action);
   }
   for (const re of IRREVERSIBLE_PATTERNS) if (re.test(name)) return "irreversible";
   for (const re of MONEY_PATTERNS) if (re.test(name)) return "money";

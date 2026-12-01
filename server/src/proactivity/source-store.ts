@@ -123,6 +123,7 @@ export type SourceStoreOptions = {
 };
 
 export class SourceStore {
+  private readonly dataPath: string;
   private readonly rootDir: string;
   /** 分区根目录：<dataPath>/sensor-fabric/streams */
   private readonly streamsDir: string;
@@ -159,6 +160,7 @@ export class SourceStore {
   private readonly openedAt = new Map<string, number>();
 
   constructor(opts: SourceStoreOptions) {
+    this.dataPath = opts.dataPath;
     this.rootDir = join(opts.dataPath, "sensor-fabric");
     this.streamsDir = join(this.rootDir, "streams");
     this.nowFn = opts.nowFn ?? Date.now;
@@ -200,17 +202,17 @@ export class SourceStore {
    * 落盘按天分区；索引按实体词建倒排。同一指纹重复到达直接忽略（内核已去重，
    * 这里是二次保险 + 支持直接喂）。
    */
-  feed(signal: Signal): void {
-    if (!this.enabled()) return;
+  feed(signal: Signal): boolean {
+    if (!this.enabled()) return false;
     // 跨源同一件事：后到的信号并进主信号（refs 记来源），不再各存一条。
     // 合并也要落一份原始记录（审计/重启后重建 refs 用）；窗口里只留主信号。
     // SENSOR_EVENT_KEY_MERGE=0 可一键回退旧行为（每条各存）。
     if (this.env.SENSOR_EVENT_KEY_MERGE !== "0" && this.mergeByEventKey(signal)) {
-      if (!this.disablePersist) this.appendPartition(signal);
-      return;
+      return !this.disablePersist && this.appendPartition(signal);
     }
-    this.ingest(signal, !this.disablePersist);
+    const persisted = this.ingest(signal, !this.disablePersist);
     if (!this.disablePersist) this.maybePrune();
+    return persisted;
   }
 
   /** 事件键合并（零 LLM）：命中已有主信号 → 并 refs/sources、补索引，返回 true。 */
@@ -368,6 +370,23 @@ export class SourceStore {
         (opts.actorId === undefined || s.actorId === opts.actorId),
     );
     return opts.limit !== undefined ? out.slice(-opts.limit) : out;
+  }
+
+  /** Actor-scoped durable query; not limited by the shared 2,000-entry hot window. */
+  queryStream(stream: SignalStream, opts: { actorId: string; since?: number; until?: number; query?: string; limit?: number }): Signal[] {
+    if (!this.enabled() || !opts.actorId.trim()) return [];
+    const days = this.retentionDaysFor(stream);
+    const since = Math.max(opts.since ?? 0, days > 0 ? this.nowFn() - days * DAY_MS : 0);
+    const query = opts.query?.trim().toLowerCase();
+    const unique = new Map<string, Signal>();
+    const signals = this.disablePersist ? [] : readPartition(this.dataPath, stream, -1);
+    for (const signal of [...signals, ...this.byStream(stream, { actorId: opts.actorId })]) {
+      if (signal.stream !== stream || signal.actorId !== opts.actorId || !Number.isFinite(signal.at)) continue;
+      if (signal.at < since || signal.at > (opts.until ?? Number.MAX_SAFE_INTEGER)) continue;
+      if (query && !`${signal.delta ?? ""} ${JSON.stringify(signal.payload ?? {})}`.toLowerCase().includes(query)) continue;
+      unique.set(signal.fingerprint, signal);
+    }
+    return [...unique.values()].sort((a, b) => b.at - a.at).slice(0, opts.limit ?? 200);
   }
 
   /**
@@ -671,7 +690,7 @@ export class SourceStore {
   // ─── 内部 ───
 
   /** 并入窗口 + 索引（可选落盘）。加载路径传 persist=false。 */
-  private ingest(signal: Signal, persist: boolean): void {
+  private ingest(signal: Signal, persist: boolean): boolean {
     this.window.push(signal);
     this.registerEventKey(signal);
     while (this.window.length > MEMORY_WINDOW) {
@@ -679,7 +698,7 @@ export class SourceStore {
       if (dropped) this.unregisterEventKey(dropped);
     }
     this.indexSignal(signal);
-    if (persist) this.appendPartition(signal);
+    return persist && this.appendPartition(signal);
   }
 
   private registerEventKey(signal: Signal): void {
@@ -735,7 +754,7 @@ export class SourceStore {
   }
 
   /** 按天分区写入；单日超限则追加序号分片。 */
-  private appendPartition(signal: Signal): void {
+  private appendPartition(signal: Signal): boolean {
     try {
       const dir = this.partitionDir(signal.stream);
       mkdirSync(dir, { recursive: true });
@@ -751,8 +770,10 @@ export class SourceStore {
         path = cand;
       }
       appendFileSync(path, `${JSON.stringify(signal)}\n`);
+      return true;
     } catch {
       /* 落盘失败不影响内存查询（库降级为内存态） */
+      return false;
     }
   }
 

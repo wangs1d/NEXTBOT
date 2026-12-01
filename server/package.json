@@ -13,6 +13,7 @@
     "dev:remote": "node ../scripts/dev-all.mjs --remote",
     "dev:ports:free": "npm run dev:ports:free --prefix ..",
     "build": "node ../scripts/fast-prebuild.mjs && tsc -p tsconfig.json",
+    "build:ts": "tsc -p tsconfig.json",
     "build:bundle": "node ../scripts/build-server-bundle.mjs",
     "start": "node scripts/start-with-gateway.mjs",
     "start:server": "node dist/index.js",
@@ -30,7 +31,9 @@
     "eval:neural-ab": "tsx scripts/compare-neural-ab.ts",
     "bench:tool-chain": "tsx scripts/bench-tool-chain.ts",
     "eval:dispatch-tag": "tsx scripts/eval-dispatch-tag.ts",
-    "migrate:library": "tsx scripts/migrate-library-assets.ts"
+    "migrate:library": "tsx scripts/migrate-library-assets.ts",
+    "maintain:memory-hygiene": "tsx scripts/memory-data-hygiene.ts",
+    "maintain:purge-eval-actors": "tsx scripts/purge-eval-actors.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.2.0",

@@ -16,8 +16,10 @@
  * 失败语义：按候选/桶粒度隔离重试（attempts 计数封顶 MAX_FLUSH_ATTEMPTS 次，
  * 防毒候选无限重跑重复烧 LLM token），不再整批回灌。
  */
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../agentic-memory/memory-index.js";
 import OpenAI from "openai";
+import { randomUUID } from "node:crypto";
+import { MemoryInbox } from "../agentic-memory/memory-inbox.js";
 
 import { getDataDir } from "../config/data-dir.js";
 import type { NarrativeMemoryPort } from "./narrative-memory-port.js";
@@ -25,12 +27,10 @@ import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { MemoryDecisionResult } from "./memory-decision-engine.js";
 import { decideMemoryWrite } from "./memory-decision-engine.js";
 import { isMemoryEcho } from "./memory-echo-guard.js";
-import { semanticFingerprint } from "./memory-record-utils.js";
 import {
   classifyMemorySourceRole,
   type MemorySourceRole,
 } from "./memory-source-role.js";
-import { writeJsonAtomic } from "../storage/atomic-json.js";
 import { createMemoryRecord, type MemoryRecord } from "../agentic-memory/memory-record.js";
 import {
   extractUnified,
@@ -47,6 +47,9 @@ import {
 } from "../agentic-memory/env.js";
 
 export type MemoryCandidate = {
+  id?: string;
+  memberIds?: string[];
+  prepared?: { decision: MemoryDecisionResult; text: string; unified?: UnifiedExtraction };
   actorId: string;
   text: string;
   /** 产生候选的链路：chat:turn_archive / chat:fast_path / cortex:low_signal ... */
@@ -62,6 +65,7 @@ export type MemoryCandidate = {
   topicHint?: string;
   /** 来源事件 id（LTM 派生条目回溯到具体一轮；缺省表示非对话事件来源） */
   eventId?: string;
+  sourceEventIds?: string[];
   /** 来源事件发生时刻（ISO） */
   eventTime?: string;
   /** 整合失败回灌次数（封顶后丢弃，防毒候选无限重跑） */
@@ -80,8 +84,6 @@ type DecidedCandidate = {
    */
   unified?: UnifiedExtraction;
 };
-
-type PersistedQueue = { candidates: MemoryCandidate[] };
 
 const MAX_CANDIDATE_TEXT_CHARS = 12_000;
 const MAX_QUEUE_SIZE = 500;
@@ -113,9 +115,11 @@ export class MemoryConsolidationService {
   private queue: MemoryCandidate[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   readonly debounceMs: number;
-  private readonly supersedeSimilarity: number;
   private readonly filePath: string;
   private loaded = false;
+  private readonly inbox: MemoryInbox;
+  private readonly actorTails = new Map<string, Promise<void>>();
+  private readonly blockedActors = new Set<string>();
   /** 统一抽取 LLM 客户端（测试注入 fake；生产为 null 走内部 OpenAI 构造） */
   private unifiedClient: UnifiedLlmClient | null = null;
   /** 当前画像快照读取口（bootstrap 接线到 UserProfileAggregator） */
@@ -123,11 +127,12 @@ export class MemoryConsolidationService {
 
   constructor(private readonly deps: MemoryConsolidationDeps) {
     this.debounceMs = envNum("AGENT_MEMORY_CONSOLIDATION_DEBOUNCE_MS", 30_000);
-    this.supersedeSimilarity = envNum("AGENT_MEMORY_SUPERSEDE_SIMILARITY", 0.8);
     this.filePath =
       deps.filePath ??
       (process.env.AGENT_MEMORY_CANDIDATES_FILE?.trim() ||
       `${getDataDir()}/memory-candidates.json`);
+    this.inbox = new MemoryInbox(`${this.filePath}.sqlite`, this.filePath);
+    this.queue = this.inbox.pending();
   }
 
   /** 注入统一抽取客户端（测试用；生产不调用） */
@@ -162,35 +167,27 @@ export class MemoryConsolidationService {
   async load(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
-    try {
-      const { readFile } = await import("node:fs/promises");
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as PersistedQueue;
-      if (Array.isArray(parsed?.candidates)) {
-        this.queue = parsed.candidates.filter(
-          (c) => c && typeof c.actorId === "string" && typeof c.text === "string",
-        );
-      }
-    } catch {
-      // 首次运行/文件缺失：空队列启动
-    }
+    if (this.queue.length) this.scheduleFlush();
   }
 
   /**
    * 提交一条写入候选。指纹去重（同 actor 同内容的重复候选只保留一份），
-   * 并调度防抖整合。永不抛出——候选生产方（turn-lifecycle 等）不允许被写入链路阻塞。
+   * 并调度防抖整合。持久化失败会抛出；生产方必须保留原事件，不能确认已接收。
    */
   submitCandidate(candidate: MemoryCandidate): void {
     const text = candidate.text?.trim();
     if (!text || text.length < 4) return;
     if (!candidate.actorId) return;
+    if (this.blockedActors.has(candidate.actorId)) return;
 
     if (this.queue.length >= MAX_QUEUE_SIZE) {
-      this.queue.splice(0, this.queue.length - MAX_QUEUE_SIZE);
+      // Retain overflow for diagnosis/replay; never silently evict older jobs.
+      this.inbox.save([{ ...candidate, id: candidate.id ?? randomUUID() }], "dead_letter", "queue_capacity");
+      return;
     }
-    const fp = semanticFingerprint(text);
     const dup = this.queue.find(
-      (c) => c.actorId === candidate.actorId && semanticFingerprint(c.text) === fp,
+      (c) => c.actorId === candidate.actorId && c.text === text && c.context === candidate.context &&
+        c.sourceRole === candidate.sourceRole && c.source === candidate.source && c.eventId === candidate.eventId,
     );
     if (dup) return;
 
@@ -204,14 +201,16 @@ export class MemoryConsolidationService {
       sourceEventId: candidate.eventId,
       eventTime: candidate.eventTime,
     });
-    this.queue.push({
+    const accepted = {
       ...candidate,
+      id: candidate.id ?? randomUUID(),
       text: clampText(text),
       sourceRole: record.sourceRole,
       record,
       createdAt: candidate.createdAt || record.createdAt,
-    });
-    void this.persistQueue();
+    };
+    this.inbox.save([accepted], "pending");
+    this.queue.push(accepted);
 
     // 消息数阈值触发：队列攒够（条数/字符数达阈值，env 迁移自原 ingest 内置缓冲）
     // 立即整合，不等 30s 防抖——高频对话时降低记忆入库延迟。
@@ -225,7 +224,11 @@ export class MemoryConsolidationService {
       return;
     }
 
-    if (!this.flushTimer) {
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush(): void {
+    if (!this.flushTimer && this.queue.length) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
         void this.flushAll().catch(() => {});
@@ -252,6 +255,32 @@ export class MemoryConsolidationService {
     return actorId ? this.queue.filter((c) => c.actorId === actorId).length : this.queue.length;
   }
 
+  getQueueTelemetry(): Record<string, number> { return this.inbox.counts(); }
+
+  /** Operator-triggered recovery after fixing the underlying dependency. */
+  retryDeadLetters(actorId: string): number {
+    if (this.blockedActors.has(actorId)) throw new Error("Memory actor is being cleared");
+    const restored = this.inbox.retryDeadLetters(actorId);
+    const queued = new Set(this.queue.map((candidate) => candidate.id));
+    this.queue.push(...restored.filter((candidate) => !queued.has(candidate.id)));
+    this.scheduleFlush();
+    return restored.length;
+  }
+
+  /** Prevent in-flight extraction from resurrecting memory during an actor clear. */
+  async pauseAndDiscardActor(actorId: string): Promise<void> {
+    this.blockedActors.add(actorId);
+    await this.actorTails.get(actorId);
+    this.queue = this.queue.filter((c) => c.actorId !== actorId);
+    this.inbox.clearActor(actorId);
+    if (!this.queue.length && this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  resumeActor(actorId: string): void { this.blockedActors.delete(actorId); }
+
   /** 立即整合单个 actor 的候选（会话结束/WS 断开触发，不等防抖）。 */
   async flushForActor(actorId: string): Promise<void> {
     if (this.pendingCount(actorId) === 0) return;
@@ -260,29 +289,47 @@ export class MemoryConsolidationService {
     });
   }
 
-  /** 单个候选/桶的最大整合尝试次数：超过后丢弃并告警（防毒候选每次 flush 重跑 LLM） */
+  /** 超过重试次数后保留在死信表，避免毒候选持续占用抽取额度。 */
   private static readonly MAX_FLUSH_ATTEMPTS = 3;
 
-  /** 失败候选按次数回灌；达到上限的丢弃（保留时间序，排到队首优先重试）。 */
+  /** 失败候选按次数回灌；达到上限持久保留死信。 */
   private requeueFailed(candidates: MemoryCandidate[], reason: string): void {
     const requeued: MemoryCandidate[] = [];
     for (const c of candidates) {
       const attempts = (c.attempts ?? 0) + 1;
       if (attempts >= MemoryConsolidationService.MAX_FLUSH_ATTEMPTS) {
-        console.error(
-          `[memory-consolidation] 候选连续 ${attempts} 次整合失败，丢弃（source=${c.source}）: ${reason}`,
-        );
+        this.inbox.save([{ ...c, attempts }], "dead_letter", reason);
+        console.error(`[memory-consolidation] dead letter (${attempts} attempts): ${reason}`);
         continue;
       }
       requeued.push({ ...c, attempts });
     }
     if (requeued.length > 0) {
       this.queue = [...requeued, ...this.queue];
-      void this.persistQueue();
+      this.inbox.save(requeued, "pending", reason);
+      this.scheduleFlush();
     }
   }
 
   private async flushActor(actorId: string): Promise<void> {
+    const previous = this.actorTails.get(actorId) ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(async () => {
+      try { await this.processActor(actorId); } catch (err) {
+        const recovered = this.inbox.recoverActor(actorId);
+        const recoveredIds = new Set(recovered.map((c) => c.id));
+        this.queue = this.queue.filter((c) => !recoveredIds.has(c.id));
+        this.requeueFailed(recovered, "unexpected_flush_failure");
+        throw err;
+      }
+    });
+    this.actorTails.set(actorId, task);
+    try { await task; } finally {
+      if (this.actorTails.get(actorId) === task) this.actorTails.delete(actorId);
+    }
+  }
+
+  private async processActor(actorId: string): Promise<void> {
+    if (this.blockedActors.has(actorId)) return;
     const batch = this.queue
       .filter((c) => c.actorId === actorId)
       .map((c) => {
@@ -300,14 +347,14 @@ export class MemoryConsolidationService {
       });
     if (batch.length === 0) return;
     // 先出队再处理；失败按候选/桶粒度回灌（attempts 封顶），不再整批重跑已成功的 LLM 抽取
+    this.inbox.save(batch, "running");
     this.queue = this.queue.filter((c) => c.actorId !== actorId);
-    void this.persistQueue();
 
     const failed: MemoryCandidate[] = [];
-    const decided: DecidedCandidate[] = [];
+    const decided: DecidedCandidate[] = batch.filter((c) => c.prepared).map((candidate) => ({ candidate, ...candidate.prepared! }));
 
     // 回声过滤：注入过的记忆被模型复述的候选不入库
-    const accepted = batch.filter((c) => !isMemoryEcho(actorId, c.text));
+    const accepted = batch.filter((c) => !c.prepared && !isMemoryEcho(actorId, c.text));
 
     // 统一抽取协议（高低信号同轨，消灭「低信号事实必须命中关键词才被
     // 结构化对待」的双轨根因）：高信号逐条抽取；低信号按 context 分桶
@@ -338,6 +385,8 @@ export class MemoryConsolidationService {
           ? await extractUnified(candidate.text, {
               client: this.unifiedClient ?? undefined,
               actorId,
+              sourceRef: candidate.source,
+              sourceEventId: candidate.eventId ?? candidate.id,
               ...(profileContext ? { profileContext } : {}),
             })
           : null;
@@ -388,6 +437,7 @@ export class MemoryConsolidationService {
           ? await extractUnified(combined, {
               client: this.unifiedClient ?? undefined,
               actorId,
+              sources: sorted.map((candidate) => ({ id: candidate.eventId ?? candidate.id!, text: candidate.text, sourceRef: candidate.source, observedAt: candidate.createdAt, role: "user" as const })),
               ...(profileContext ? { profileContext } : {}),
             })
           : null;
@@ -397,7 +447,7 @@ export class MemoryConsolidationService {
               ? unified.memories.join("\n")
               : combined.slice(0, 2000);
           decided.push({
-            candidate: { ...sorted[0]!, text: persistedText },
+            candidate: { ...sorted[0]!, memberIds: sorted.map((c) => c.id!), sourceEventIds: sorted.flatMap((c) => c.eventId ? [c.eventId] : []), text: persistedText },
             decision: unifiedDecisionResult(unified),
             text: persistedText,
             unified,
@@ -412,7 +462,7 @@ export class MemoryConsolidationService {
           { allowLlm: false },
         );
         decided.push({
-          candidate: { ...sorted[0]!, text: summarized },
+          candidate: { ...sorted[0]!, memberIds: sorted.map((c) => c.id!), sourceEventIds: sorted.flatMap((c) => c.eventId ? [c.eventId] : []), text: summarized },
           decision,
           text: summarized,
         });
@@ -426,6 +476,11 @@ export class MemoryConsolidationService {
     }
 
     if (decided.length > 0) {
+      // Cache extraction before external writes. Retry does not call the LLM again.
+      for (const d of decided) {
+        d.candidate.prepared = { decision: d.decision, text: d.text, unified: d.unified };
+        this.inbox.stage(d.candidate);
+      }
       try {
         const egressFailed = await this.egress(actorId, decided);
         failed.push(...egressFailed);
@@ -436,6 +491,11 @@ export class MemoryConsolidationService {
       }
     }
 
+    const failedIds = new Set(failed.flatMap((c) => c.memberIds ?? [c.id!]));
+    this.inbox.acknowledge(batch.filter((c) => !failedIds.has(c.id!)).map((c) => c.id!));
+    // A combined bucket is retried through its representative with cached extraction.
+    const representatives = new Set(failed.map((c) => c.id!));
+    this.inbox.acknowledge([...failedIds].filter((id) => !representatives.has(id)));
     if (failed.length > 0) {
       this.requeueFailed(failed, "flush");
     }
@@ -448,14 +508,12 @@ export class MemoryConsolidationService {
       sourceRole: c.record?.sourceRole ?? c.sourceRole ?? classifyMemorySourceRole(c.text),
       ...(c.record ? { record: c.record } : {}),
       ...(c.eventId ? { sourceEventId: c.eventId } : {}),
+      ...(c.sourceEventIds?.length ? { sourceEventIds: c.sourceEventIds } : {}),
       ...(c.eventTime ? { eventTime: c.eventTime } : {}),
     });
     // Supersession：overwrite/mutable_fact 语义的候选先退役语义重合的旧记忆
-    for (const d of decided) {
-      if (d.decision.decision === "overwrite" || d.decision.semanticClass === "mutable_fact") {
-        await this.retireSuperseded(actorId, d.text);
-      }
-    }
+    // Structured unified facts have exact supersession hooks. Never delete a
+    // merely similar memory before the replacement has actually committed.
 
     // unified 候选逐条直存（understandings/corrections/facts 经钩子驱动下游）。
     // reject 且无旁路数据（纠正/理解/事实）的候选整体跳过；reject 但携带
@@ -468,9 +526,11 @@ export class MemoryConsolidationService {
         d.unified.corrections.length > 0 ||
         d.unified.facts.length > 0 ||
         (d.unified.profileOps?.length ?? 0) > 0;
-      if (d.decision.decision === "reject" && !hasSideData) continue;
+      const hasCommands = (d.unified.forget?.length ?? 0) > 0 || (d.unified.referents?.length ?? 0) > 0 || (d.unified.followUps?.length ?? 0) > 0;
+      if (d.decision.decision === "reject" && !hasSideData && !hasCommands) continue;
       try {
-        await this.deps.narrative!.writeDecided(
+        if (!this.deps.narrative) throw new Error("No narrative writer configured");
+        const outcome = await this.deps.narrative.writeDecided(
           actorId,
           d.text,
           d.candidate.source,
@@ -481,6 +541,7 @@ export class MemoryConsolidationService {
           },
           d.unified,
         );
+        if (outcome?.persisted === false) throw new Error("Memory write not committed");
       } catch (err) {
         egressFailed.push(d.candidate);
         console.warn(
@@ -501,15 +562,18 @@ export class MemoryConsolidationService {
       legacyGroups.set(key, group);
     }
     for (const group of legacyGroups.values()) {
-      if (!this.deps.narrative) continue;
+      if (!this.deps.narrative) { egressFailed.push(...group.map((d) => d.candidate)); continue; }
       const body = group.map((d) => d.text).join("\n");
       const first = group[0]!.candidate;
       try {
-        await this.deps.narrative.writeDecided(actorId, body, first.source, {
+        const outcome = await this.deps.narrative.writeDecided(actorId, body, first.source, {
           context: first.context,
           highSignal: true,
           ...provenanceOf(first),
         });
+        if (outcome?.persisted === false) throw new Error("Memory write not committed");
+        // A similarity hit is not proof of contradiction. Exact field/source
+        // supersession belongs to the lifecycle service, never fuzzy deletion.
       } catch (err) {
         egressFailed.push(...group.map((d) => d.candidate));
         console.warn(
@@ -522,45 +586,6 @@ export class MemoryConsolidationService {
     // KV memory_summary 已下线（2026-11-20）：候选只入 L0 事件/长期图，
     // 读侧由 ContextCompiler 从权威库重建当前状态，不再维护平行摘要槽。
     return egressFailed;
-  }
-
-  /**
-   * Supersession：新事实（overwrite/mutable_fact）到来时，语义重合的旧记忆
-   * 退役（删除），而非靠 Jaccard 字面去重或任由新旧并存——过期偏好并存时
-   * 模型会拿旧值作答。高信号稳定约束不自动退役，防一次误判抹掉长期约束。
-   */
-  private async retireSuperseded(actorId: string, text: string): Promise<string[]> {
-    const memory = this.deps.memory;
-    if (!memory) return [];
-    try {
-      const result = (await memory.search(text, {
-        filters: { user_id: actorId },
-        topK: 8,
-      })) as unknown as {
-        results?: Array<{ id: string; score?: number; metadata?: Record<string, unknown> }>;
-      };
-      const retired: string[] = [];
-      for (const item of result.results ?? []) {
-        const score = item.score ?? 0;
-        if (score < this.supersedeSimilarity) continue;
-        if (
-          item.metadata?.highSignal === true &&
-          item.metadata?.memorySemanticClass === "stable_constraint"
-        ) {
-          continue;
-        }
-        await memory.delete(item.id).catch(() => {});
-        retired.push(item.id);
-      }
-      if (retired.length > 0) {
-        console.info(
-          `[memory-consolidation] superseded ${retired.length} old memories for actor ${actorId}`,
-        );
-      }
-      return retired;
-    } catch {
-      return [];
-    }
   }
 
   private async summarizeLowSignal(actorId: string, text: string): Promise<string> {
@@ -601,13 +626,6 @@ export class MemoryConsolidationService {
     }
   }
 
-  private async persistQueue(): Promise<void> {
-    try {
-      await writeJsonAtomic(this.filePath, { candidates: this.queue } satisfies PersistedQueue);
-    } catch (err) {
-      console.warn("[memory-consolidation] queue persist failed:", err);
-    }
-  }
 }
 
 /** 与原 AgenticMemoryIngestService.extractKeyLowSignalLines 一致的高信号行提取。 */

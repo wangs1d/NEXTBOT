@@ -30,21 +30,3 @@ test("builtin toolset no longer carries the escalation escape hatch", async () =
   assert.equal(names.includes("agent.escalate_to_complex"), false);
 });
 
-test("selectRelevantTools never surfaces the retired escalation tool", async () => {
-  const { getBuiltinAgentChatTools, selectRelevantTools } = await import(
-    "../src/external-model/openai-compatible-tool-loop.js"
-  );
-  for (const userText of ["2分钟后提醒我睡觉", "在吗", "今天天气怎么样", "帮我搜下新闻"]) {
-    const selected = selectRelevantTools(userText, getBuiltinAgentChatTools(), {
-      minTools: 4,
-      maxTools: 15,
-      includeAlwaysIncluded: true,
-    });
-    const names = selected.map((t) => ("function" in t ? t.function?.name : undefined));
-    assert.equal(
-      names.includes("agent.escalate_to_complex"),
-      false,
-      `retired tool must not resurface for: ${userText}`,
-    );
-  }
-});

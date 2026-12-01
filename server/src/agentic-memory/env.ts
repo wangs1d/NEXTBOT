@@ -310,6 +310,12 @@ export function getBridgeFusedTopK(): number {
   return envPositiveInt("AGENT_MEMORY_BRIDGE_FUSED_TOP_K", 8);
 }
 
+/** 删除死信阈值：连续失败达到该次数后标记 last_stage=delete_dead_letter（仍重试） */
+export function getForgetDeadLetterAfter(): number {
+  const v = Number.parseInt(process.env.AGENT_MEMORY_FORGET_DEAD_LETTER_AFTER ?? "", 10);
+  return Number.isFinite(v) && v > 0 ? v : 5;
+}
+
 // ============================================================
 // 方案 B：语义账本（ledger）
 // ============================================================

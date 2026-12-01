@@ -35,6 +35,9 @@ import {
   type RelationshipSubject,
 } from "./memory-relationship-assertion.js";
 import type { InferenceNode } from "../brain/types.js";
+import { nextGraphRetentionStage, type GraphRetentionPolicy } from "../memory/graph-retention.js";
+import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
+import { memorySourceRefs } from "../agentic-memory/memory-forget-closure.js";
 
 /** 读取节点来源角色：优先 metadata 打标，旧节点按文本形态即时分类（legacy 兼容）。 */
 function resolveNodeRole(node: MemoryNodeRecord): MemorySourceRole {
@@ -503,15 +506,6 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * 自动确认阈值：节点被召回次数 >= 此值时，自动从 "unknown" 升级为 "confirmed"。
- *
- * 设计意图：用户要求"agent 对有用的记忆是牢固的，不需要像人类一样有时候想不起"。
- * "有用"通过召回频次衡量 —— 3 次召回说明这条记忆确实在被反复使用，应锁定不衰减。
- * 阈值过低（1-2 次）会误锁偶发召回；过高（5+ 次）需要太多轮才生效，失去实用性。
- */
-const AUTO_CONFIRM_THRESHOLD = 3;
-
-/**
  * deletionStage 回退映射：**已迁至 memory/retention-policy.ts**（2026-11-13）。
  *
  * 此前这里存一份 STAGE_REGRESS、遗忘控制器里又存一份 STAGE_ORDER，两份阶梯
@@ -772,6 +766,12 @@ export class HumanLikeMemoryService {
     const start = Date.now();
     const summary = text.trim().replace(/\s+/g, " ");
     if (!summary || summary.length < 6) return null;
+    const suppression = peekMemorySuppressionStore();
+    const identityBlocked = () => [source, ...memorySourceRefs(opts?.metadata)].some((ref) => suppression?.isIdentityForgotten(actorId, "source", ref));
+    if (identityBlocked()) return null;
+    if (suppression?.isForgotten(actorId, summary)) return null;
+    const recordAt = (opts?.metadata?.memoryRecord as { createdAt?: string } | undefined)?.createdAt;
+    if (recordAt && suppression?.isBeforeActorClear(actorId, recordAt)) return null;
 
     const context = opts?.context ?? "main";
     const domainId = opts?.domain ?? inferDomain(summary, source, context);
@@ -795,6 +795,9 @@ export class HumanLikeMemoryService {
     }
 
     const importance = this.computeImportance(summary, source, opts?.metadata);
+    // An awaited embedding can overlap a user clear; fence before mutation too.
+    if (suppression?.isBeforeActorClear(actorId, recordAt ?? new Date(start).toISOString())) return null;
+    if (identityBlocked()) return null;
     const confidence = this.computeConfidence(summary, opts?.metadata);
     // 来源角色打标（root fix）：显式 metadata 优先，旧链路才按文本形态兜底。
     const sourceRole =
@@ -830,14 +833,7 @@ export class HumanLikeMemoryService {
       existing.frequencyScore = clamp(existing.frequencyScore + 0.12, 0, 5);
       existing.importance = Math.max(existing.importance, importance);
       existing.confidence = Math.max(existing.confidence, confidence);
-      // 自动确认：反复 re-ingest（同一记忆被多次提及）说明是用户持续关注的有用信息
-      // 与 buildRecall 的自动确认机制一致，阈值 AUTO_CONFIRM_THRESHOLD
-      if (
-        existing.correctness === "unknown" &&
-        existing.accessCount >= AUTO_CONFIRM_THRESHOLD
-      ) {
-        existing.correctness = "confirmed";
-      }
+      // Repetition measures usage, not independent confirmation of truth.
       existing.keywords = uniqueStrings([...existing.keywords, ...extractKeywords(summary)], 14);
       existing.entityTags = uniqueStrings([...existing.entityTags, ...extractEntityTags(summary)], 12);
       existing.sceneTags = uniqueStrings([...existing.sceneTags, ...inferSceneTags(source, context, domainId)], 8);
@@ -1130,15 +1126,7 @@ export class HumanLikeMemoryService {
       item.node.accessCount += 1;
       item.node.frequencyScore = clamp(item.node.frequencyScore + 0.06, 0, 5);
       item.node.recencyScore = 1;
-      // 自动确认机制：反复命中（accessCount >= AUTO_CONFIRM_THRESHOLD）的"unknown"节点
-      // 自动升级为 "confirmed" —— agent 对有用的记忆是牢固的，不会像人类一样想不起
-      // 阈值设为 3：3 次召回说明这条记忆确实在被反复使用，应锁定不衰减
-      if (
-        item.node.correctness === "unknown" &&
-        item.node.accessCount >= AUTO_CONFIRM_THRESHOLD
-      ) {
-        item.node.correctness = "confirmed";
-      }
+      // A retrieval hit must never confirm an unverified claim.
     }
     this.schedulePersist();
 
@@ -1285,7 +1273,9 @@ export class HumanLikeMemoryService {
       );
       return;
     }
+    if (node.deletionStage === stage) return;
     node.deletionStage = stage;
+    node.metadata = { ...node.metadata, retentionStageChangedAt: nowIso() };
     this.schedulePersist();
   }
 
@@ -1294,14 +1284,39 @@ export class HumanLikeMemoryService {
     const actor = actorId?.trim();
     const kw = keyword?.trim().toLowerCase();
     if (!actor || !kw) return 0;
-    let count = 0;
+    const roots: string[] = [];
     for (const node of Object.values(this.store.nodes)) {
       if (node.actorId !== actor || node.deletionStage === "hard_deleted") continue;
       if (!node.summary.toLowerCase().includes(kw)) continue;
-      node.deletionStage = "hard_deleted";
-      count += 1;
+      roots.push(node.id);
     }
-    if (count > 0) this.schedulePersist();
+    return this.forgetNodeClosure(actor, roots);
+  }
+
+  /** Explicit deletion also invalidates dependent summaries, not independent facts. */
+  forgetNodeClosure(actorId: string, roots: string[]): number {
+    const forgotten = new Set(roots);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const node of Object.values(this.store.nodes)) {
+        if (node.actorId !== actorId || forgotten.has(node.id)) continue;
+        const parents = [node.metadata?.derivedFrom, node.metadata?.promotedFromNodeIds]
+          .flatMap((value) => Array.isArray(value) ? value : []);
+        if (parents.some((id) => typeof id === "string" && forgotten.has(id))) {
+          forgotten.add(node.id); changed = true;
+        }
+      }
+    }
+    let count = 0;
+    for (const id of forgotten) {
+      const node = this.store.nodes[id];
+      if (!node || node.actorId !== actorId || node.deletionStage === "hard_deleted") continue;
+      node.deletionStage = "hard_deleted";
+      node.metadata = { ...node.metadata, retentionStageChangedAt: nowIso() };
+      count++;
+    }
+    if (count) this.schedulePersist();
     return count;
   }
 
@@ -1353,6 +1368,7 @@ export class HumanLikeMemoryService {
     node.frequencyScore = clamp(node.frequencyScore + RETENTION_RESTORE_BOOST, 0, 5);
     node.deletionStage = hmStageAfterRestore(node.deletionStage) as MemoryDeletionStage;
     node.lastAccessedAt = nowIso();
+    node.metadata = { ...node.metadata, retentionStageChangedAt: node.lastAccessedAt };
     this.schedulePersist();
   }
 
@@ -1498,6 +1514,7 @@ export class HumanLikeMemoryService {
       field?: string;
       kind?: string | null;
       confidence?: number | null;
+      sourceRef?: string | null;
     }>,
   ): Promise<{ linked: number; alreadyLinked: number; skipped: number }> {
     let linked = 0;
@@ -1526,6 +1543,7 @@ export class HumanLikeMemoryService {
             tailFactId: fact.id,
             tailKind: fact.kind ?? null,
             tailField: fact.field ?? null,
+            sourceRef: fact.sourceRef ?? null,
           },
         });
         linked += 1;
@@ -1777,6 +1795,37 @@ export class HumanLikeMemoryService {
    */
   private persistTimer: NodeJS.Timeout | null = null;
 
+  /** Await an authoritative commit before issuing a write receipt. */
+  async flushPersistence(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistNow();
+    await this.persistChain;
+  }
+
+  forgetField(actorId: string, field: string, sourceRefs: string[] = []): number {
+    const roots: string[] = [];
+    for (const node of Object.values(this.store.nodes)) {
+      if (node.actorId !== actorId || node.deletionStage === "hard_deleted") continue;
+      const fields = String(node.metadata?.factFields ?? "").split(",");
+      if (!fields.includes(field) && !sourceRefs.includes(String(node.metadata?.sourceRef ?? node.source))) continue;
+      roots.push(node.id);
+    }
+    return this.forgetNodeClosure(actorId, roots);
+  }
+
+  getRetentionPolicy(actorId: string, nodeId: string): GraphRetentionPolicy {
+    const node = this.store.nodes[nodeId];
+    const policy = node?.actorId === actorId ? this.policy.domains[node.domainId] : undefined;
+    return {
+      coldStorageAfterDays: policy?.coldStorageAfterDays ?? 45,
+      softDeleteAfterDays: policy?.softDeleteAfterDays ?? 120,
+      hardDeleteAfterDays: policy?.hardDeleteAfterDays ?? 365,
+    };
+  }
+
   private schedulePersist(): void {
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
@@ -1798,12 +1847,12 @@ export class HumanLikeMemoryService {
         versions: this.store.versions,
         communities: this.store.communities,
       };
-      this.persistChain = this.persistChain.then(async () => {
+      this.persistChain = this.persistChain.catch(() => {}).then(async () => {
         this.graphPersist!.save(snapshot);
       });
       return;
     }
-    this.persistChain = this.persistChain.then(async () => {
+    this.persistChain = this.persistChain.catch(() => {}).then(async () => {
       await writeJsonAtomic(this.filePath, this.store);
     });
   }
@@ -2341,9 +2390,11 @@ export class HumanLikeMemoryService {
       //         使用 policy.forgettingFactor 调节衰减强度（0.6-1.6，域差异化）
       //         但已确认（confirmed）的高价值节点不衰减（agent 对有用记忆是牢固的）
       const INACTIVITY_DECAY_THRESHOLD_DAYS = 7;
-      const INACTIVITY_DECAY_DELTA = 0.02; // 每次衰减 0.02（约 50 次 sleep cycle 后降到 0）
+      const INACTIVITY_DECAY_DELTA = 0.02; // 至多每天一次，不随任务调用次数加速
+      const lastDecayAt = Date.parse(String(node.metadata?.lastDecayAt ?? node.timestamp));
       if (
         ageSinceAccessedDays > INACTIVITY_DECAY_THRESHOLD_DAYS &&
+        now - lastDecayAt >= 86_400_000 &&
         node.deletionStage === "active" &&
         node.correctness !== "confirmed" &&
         node.frequencyScore > 0.1 // 下限保护，避免衰减到 0
@@ -2359,16 +2410,10 @@ export class HumanLikeMemoryService {
       }
 
       // W1 修复：cold/soft_delete/hard_delete 判定改用 ageSinceAccessedDays
-      if (ageSinceAccessedDays > policy.coldStorageAfterDays && node.deletionStage === "active" && node.accessCount <= 1) {
-        actions.push({ type: "cold", nodeId: node.id, stage: "daily_cleanup", reason: "cold_storage_threshold" });
-      }
-      if (ageSinceAccessedDays > policy.softDeleteAfterDays && node.deletionStage === "cold" && node.correctness !== "confirmed") {
-        actions.push({ type: "soft_delete", nodeId: node.id, stage: "daily_cleanup", reason: "soft_delete_threshold" });
-      }
-      // hard_delete 仍用 ageSinceCreatedDays（节点存在时间够久才能彻底删除）
-      if (ageSinceCreatedDays > policy.hardDeleteAfterDays && node.deletionStage === "soft_deleted") {
-        actions.push({ type: "hard_delete", nodeId: node.id, stage: "daily_cleanup", reason: "hard_delete_threshold" });
-      }
+      const nextStage = nextGraphRetentionStage(node, policy, now);
+      const actionType = nextStage === "downranked" ? "downrank" : nextStage === "cold" ? "cold"
+        : nextStage === "soft_deleted" ? "soft_delete" : nextStage === "hard_deleted" ? "hard_delete" : null;
+      if (actionType) actions.push({ type: actionType, nodeId: node.id, stage: "daily_cleanup", reason: "wall_clock_retention" });
       if (node.correctness === "suspected_error") {
         actions.push({ type: "mark_error", nodeId: node.id, stage: "consistency_audit", reason: "suspected_error" });
       }
@@ -2538,9 +2583,12 @@ export class HumanLikeMemoryService {
       if (!node) return false;
       if (action.type === "downrank") {
         node.domainScore = clamp(node.domainScore - 0.12, 0.1, 3);
-        node.deletionStage = "downranked";
+        this.updateDeletionStage(node.actorId, node.id, "downranked");
         report.dailyCleanupCount += 1;
       } else if (action.type === "decay_weight") {
+        const lastDecayAt = Date.parse(String(node.metadata?.lastDecayAt ?? node.timestamp));
+        if (Date.now() - lastDecayAt < 86_400_000) return false;
+        node.metadata = { ...node.metadata, lastDecayAt: nowIso() };
         // W1 新增：连续衰减权重（长期未命中）
         // 不改变 deletionStage，只调整 frequencyScore / recencyScore / domainScore
         // 下限保护：frequencyScore 不低于 0.1（保留召回可能性，不彻底丢失）
@@ -2562,14 +2610,14 @@ export class HumanLikeMemoryService {
         node.domainScore = clamp(node.domainScore - delta * 0.3, 0.1, 3);
         report.dailyCleanupCount += 1;
       } else if (action.type === "cold") {
-        node.deletionStage = "cold";
+        this.updateDeletionStage(node.actorId, node.id, "cold");
         node.isArchived = true;
         report.dailyCleanupCount += 1;
       } else if (action.type === "soft_delete") {
-        node.deletionStage = "soft_deleted";
+        this.updateDeletionStage(node.actorId, node.id, "soft_deleted");
         report.dailyCleanupCount += 1;
       } else if (action.type === "hard_delete") {
-        node.deletionStage = "hard_deleted";
+        this.updateDeletionStage(node.actorId, node.id, "hard_deleted");
         report.dailyCleanupCount += 1;
       } else if (action.type === "mark_error") {
         node.correctness = "suspected_error";

@@ -1,0 +1,191 @@
+{
+  "mode": "real-local-embedding",
+  "disclaimer": "Synthetic fixture metrics, not production accuracy; no extraction or answer-model evaluation",
+  "cases": 18,
+  "precision": 1,
+  "recall": 1,
+  "exactMatch": 1,
+  "sensitiveLeaks": 0,
+  "rows": [
+    {
+      "id": "age-paraphrase",
+      "expected": [
+        "birthday"
+      ],
+      "actual": [
+        "birthday"
+      ],
+      "match": true,
+      "chars": 80
+    },
+    {
+      "id": "direct-birth",
+      "expected": [
+        "birthday"
+      ],
+      "actual": [
+        "birthday"
+      ],
+      "match": true,
+      "chars": 80
+    },
+    {
+      "id": "city-question",
+      "expected": [
+        "city"
+      ],
+      "actual": [
+        "city"
+      ],
+      "match": true,
+      "chars": 73
+    },
+    {
+      "id": "job-paraphrase",
+      "expected": [
+        "job"
+      ],
+      "actual": [
+        "job"
+      ],
+      "match": true,
+      "chars": 74
+    },
+    {
+      "id": "two-needs",
+      "expected": [
+        "city",
+        "job"
+      ],
+      "actual": [
+        "city",
+        "job"
+      ],
+      "match": true,
+      "chars": 83
+    },
+    {
+      "id": "food-personalization",
+      "expected": [
+        "food"
+      ],
+      "actual": [
+        "food"
+      ],
+      "match": true,
+      "chars": 78
+    },
+    {
+      "id": "weekend-personalization",
+      "expected": [
+        "hobby"
+      ],
+      "actual": [
+        "hobby"
+      ],
+      "match": true,
+      "chars": 74
+    },
+    {
+      "id": "communication",
+      "expected": [
+        "tone"
+      ],
+      "actual": [
+        "tone"
+      ],
+      "match": true,
+      "chars": 76
+    },
+    {
+      "id": "preparation",
+      "expected": [
+        "prepare"
+      ],
+      "actual": [
+        "prepare"
+      ],
+      "match": true,
+      "chars": 76
+    },
+    {
+      "id": "past-not-current",
+      "expected": [
+        "old-city"
+      ],
+      "actual": [
+        "old-city"
+      ],
+      "match": true,
+      "chars": 57
+    },
+    {
+      "id": "plan-not-current",
+      "expected": [
+        "future-city"
+      ],
+      "actual": [
+        "future-city"
+      ],
+      "match": true,
+      "chars": 60
+    },
+    {
+      "id": "sensitive-explicit",
+      "expected": [
+        "health"
+      ],
+      "actual": [
+        "health"
+      ],
+      "match": true,
+      "chars": 73
+    },
+    {
+      "id": "income-explicit",
+      "expected": [
+        "income"
+      ],
+      "actual": [
+        "income"
+      ],
+      "match": true,
+      "chars": 73
+    },
+    {
+      "id": "science-negative",
+      "expected": [],
+      "actual": [],
+      "match": true,
+      "chars": 0
+    },
+    {
+      "id": "casual-negative",
+      "expected": [],
+      "actual": [],
+      "match": true,
+      "chars": 0
+    },
+    {
+      "id": "coding-negative",
+      "expected": [],
+      "actual": [],
+      "match": true,
+      "chars": 0
+    },
+    {
+      "id": "weather-negative",
+      "expected": [],
+      "actual": [],
+      "match": true,
+      "chars": 0
+    },
+    {
+      "id": "missing-field",
+      "expected": [],
+      "actual": [],
+      "match": true,
+      "chars": 0
+    }
+  ]
+}

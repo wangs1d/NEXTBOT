@@ -98,9 +98,9 @@ test("渲染：现状一行 + 「此前」合并 superseded 与历史陈述，�
     assert.ok(block!.includes("浙江，2018"));
     // 现状行不能被历史值顶替
     assert.ok(!block!.includes("- 居住地：浙江"));
-    // 三类时间语义写进块头，模型有据可依
-    assert.ok(block!.includes("「记录」是这条信息的登记时间"));
-    assert.ok(block!.includes("「事发」是事情本身发生的时间"));
+    // 时间留在数据里；块头说明不会进入最终编译块，不能靠说明纠正时间。
+    assert.match(block!, /上海（\d{2}\/\d{2} 记录）/);
+    assert.ok(block!.includes("浙江，2018"));
   });
 });
 

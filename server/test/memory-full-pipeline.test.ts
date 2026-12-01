@@ -33,7 +33,7 @@ import { ChatThreadStore } from "../src/external-model/chat-thread-store.js";
 import type { MemoryItem } from "../src/brain/types.js";
 
 // ---- 测试环境 ----
-const ACTOR = "test-user";
+const ACTOR = "pipeline-user";
 const SESSION = "test-session";
 let tmpDir: string;
 

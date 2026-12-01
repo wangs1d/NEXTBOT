@@ -14,6 +14,8 @@ import {
 import type { SkillManager } from "../skills/index.js";
 
 import type { ClientLocationWire } from "../types/client-location.js";
+import { recordToolExecution } from "./execution-metrics.js";
+import { resolveCompositeCall } from "../external-model/composite-chat-tools.js";
 
 /** 工具执行中途推送给客户端的媒体卡（chat.media_ready cards 项的结构子集）。 */
 export type ToolMediaCard = {
@@ -167,6 +169,8 @@ export class ToolRegistry {
     context: ToolContext,
   ): void {
     if (!this.toolExecutedNotifier) return;
+    // Central wrappers delegate to registry.execute(target), which already emits the event.
+    if (resolveCompositeCall(registryName, input)) return;
     try {
       this.toolExecutedNotifier({
         tool: registryName,
@@ -232,6 +236,22 @@ export class ToolRegistry {
     return this.list().map((name) => this.getMetadata(name));
   }
 
+  /** Read-only projection gate. Execution rechecks this gate; visibility is not authorization. */
+  async checkCallable(name: string, context: ToolContext): Promise<{ ok: boolean; reason?: string; errorCode?: string }> {
+    const registryName = this.normalizeToolName(resolveRegistryToolName(name));
+    const manifest = this.skillManager?.get(registryName);
+    if (!manifest && !this.tools.has(registryName)) return { ok: false, errorCode: UnifiedErrorCode.ToolUnknown, reason: `Unknown tool: ${registryName}` };
+    if (!isToolAllowedInAccessMode(registryName, parseAgentAccessMode(context.agentAccessMode), { phoneBridgeOnline: context.phoneBridgeOnline })) {
+      return { ok: false, errorCode: UnifiedErrorCode.ToolDenied, reason: sandboxDeniedToolMessage(registryName) };
+    }
+    if (manifest?.enabled === false) return { ok: false, errorCode: UnifiedErrorCode.ToolUnavailable, reason: "Skill disabled" };
+    if (manifest?.kind === "community" && this.worldService && !this.worldService.getExisting(resolveActorId(context))?.ownedSkillIds.includes(registryName)) {
+      return { ok: false, errorCode: UnifiedErrorCode.ToolDenied, reason: "Community skill not owned" };
+    }
+    const availability = await this.checkAvailability(registryName, context);
+    return { ...availability, ...(!availability.ok ? { errorCode: UnifiedErrorCode.ToolUnavailable } : {}) };
+  }
+
   async execute(
     name: string,
     input: Record<string, unknown>,
@@ -277,14 +297,18 @@ export class ToolRegistry {
           },
         };
       }
+      const skillStartedAt = performance.now();
       const skillResult = await this.skillManager.execute(registryName, input, context);
       if (skillResult.ok) {
         const safe = jsonSafeResult(skillResult.result || {});
-        this.notifyToolExecuted(registryName, input, safe, context);
-        return { ok: true, result: safe };
+        const ok = safe.ok !== false;
+        recordToolExecution(registryName, ok, performance.now() - skillStartedAt);
+        if (ok) this.notifyToolExecuted(registryName, input, safe, context);
+        return { ok, result: safe };
       }
       // 如果 Skill 不存在，继续尝试传统工具
       if (skillResult.error?.code !== "SKILL_NOT_FOUND") {
+        recordToolExecution(registryName, false, performance.now() - skillStartedAt);
         return {
           ok: false,
           result: {
@@ -308,12 +332,16 @@ export class ToolRegistry {
     // actor，两次真机事故（2026-11-09 图片「再来几张」复用同批图、2026-11-22 天气
     // 「问明天仍回今天+明天」）都源于此。查询新鲜度优先；同轮内同参重复执行由工具循环
     // 的 turnDedupeCache 兜住，服务内新鲜度（如 WeatherService.briefCache）由各自缓存负责。
+    const startedAt = performance.now();
     try {
       const result = await tool(input, context);
       const safeResult = jsonSafeResult(result);
-      this.notifyToolExecuted(registryName, input, safeResult, context);
-      return { ok: true, result: safeResult };
+      const ok = safeResult.ok !== false;
+      recordToolExecution(registryName, ok, performance.now() - startedAt);
+      if (ok) this.notifyToolExecuted(registryName, input, safeResult, context);
+      return { ok, result: safeResult };
     } catch (error) {
+      recordToolExecution(registryName, false, performance.now() - startedAt);
       const message = error instanceof Error ? error.message : "工具执行失败";
       return { ok: false, result: { error: message, errorCode: UnifiedErrorCode.ToolExecutionFailed } };
     }
@@ -363,9 +391,13 @@ export class ToolRegistry {
   ): Promise<{ ok: boolean; reason?: string }> {
     const checkFn = this.metadata.get(name)?.checkFn;
     if (!checkFn) return { ok: true };
-    const result = await checkFn(context);
-    if (typeof result === "boolean") return { ok: result };
-    return { ok: result.ok, reason: result.reason };
+    try {
+      const result = await checkFn(context);
+      if (typeof result === "boolean") return { ok: result };
+      return { ok: result.ok === true, reason: result.reason };
+    } catch {
+      return { ok: false, reason: "Tool availability check failed" };
+    }
   }
 }
 

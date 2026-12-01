@@ -314,6 +314,8 @@ test("continuousScore: score < 0.2 时推进 deletionStage 一级", async () => 
   await ctrl.continuousScore("user-1");
 
   // 三个节点 score=0.05 都 < 0.2，应推进 deletionStage 一级
+  for (const node of nodes) node.lastAccessedAt = new Date(Date.now() - 366 * 86_400_000).toISOString();
+  await ctrl.continuousScore("user-1");
   assert.equal(mockHuman.calls.updateDeletionStage.length, 3, "应推进 3 个节点的 deletionStage");
   assert.deepEqual(
     mockHuman.calls.updateDeletionStage[0],
@@ -441,7 +443,7 @@ test("continuousScore: 0.1 <= score < 0.2 时只推进 deletionStage 不剪枝",
 
   await ctrl.continuousScore("user-1");
 
-  assert.equal(mockHuman.calls.updateDeletionStage.length, 1, "score<0.2 应推进 deletionStage");
+  assert.equal(mockHuman.calls.updateDeletionStage.length, 0, "新近访问的低分节点仍受时间保护");
   assert.equal(mockHuman.calls.pruneNodeEdges.length, 0, "0.1<=score 不应剪枝");
 });
 
@@ -603,7 +605,7 @@ test("降级开关: 默认启用（不设环境变量时正常工作）", async 
     await ctrl.continuousScore("user-1");
 
     assert.equal(mockHuman.calls.getAllNodes, 1, "默认应启用，应调用 getAllNodes");
-    assert.equal(mockHuman.calls.updateDeletionStage.length, 1, "默认应启用，应推进 deletionStage");
+    assert.equal(mockHuman.calls.updateDeletionStage.length, 0, "默认启用不代表可以跳过新记忆观察期");
   });
 });
 
