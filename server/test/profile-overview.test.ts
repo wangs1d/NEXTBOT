@@ -271,7 +271,7 @@ test("触点计划分区：直接搬 planner 快照的时刻/窗口/状态，并
     NOW,
   );
   const g = group(out, "plan");
-  assert.deepEqual(g.items.map((i) => i.text), ["早安简报 07:20", "明日速览 21:30"]);
+  assert.deepEqual(g.items.map((i) => i.text), ["早安 07:20", "明日速览 21:30"]);
   assert.match(g.items[0].detail!, /06:00–09:00 窗口 · 还没到点 · 攒了 2 条/);
   assert.equal(g.items[0].source, "按你的作息定的");
   assert.equal(g.items[1].source, "默认时间（还没学到你的作息）");

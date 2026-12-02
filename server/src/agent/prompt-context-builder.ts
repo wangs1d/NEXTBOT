@@ -2,17 +2,15 @@ import type { WorldService } from "@nextbot/agent-world";
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { SNAPSHOT_CONSTANT_FIELDS } from "../brain/profile-router.js";
-import { recallProfileFieldsSync } from "../brain/profile-semantic-recall.js";
 import { validProfileRecallPacket, profileRecallRevision, admitProfileCandidate, profileFactsForQuery, type ProfileRecallPacket } from "../brain/profile-context-recall.js";
 import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "./memory-context-candidate.js";
-import { deriveMemoryNeeds, profileFieldMatchesNeed, requestedProfileTimes, sensitiveMemoryAllowed } from "./memory-needs.js";
+import { profileFieldMatchesNeed, requestedProfileTimes, sensitiveMemoryAllowed } from "./memory-needs.js";
 import { persistMemoryInjectionTrace, recordMemoryInjectionTrace } from "./memory-injection-trace.js";
 import { contentRevision, readClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 import { buildEventRecallBlock } from "../agentic-memory/event-auto-recall.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "./recall-planner.js";
-import { buildTemporalFactAddressing } from "./memory-temporal-intent.js";
 import { CAPABILITY_DOMAINS, type CapabilityDomain } from "./agent-capabilities.js";
 import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
 import { buildFreshnessFact } from "./freshness-signal.js";
@@ -463,10 +461,7 @@ export class PromptContextBuilder {
 
   /**
    * 用户兴趣关注列表拉取器（InterestWatcher.listForPrompt 的薄包装）。
-   * 每轮 assembleMemory 拉取注入【用户兴趣关注列表】块：
-   *  - 让 agent 知道用户在长期关注什么（话题接得住、聊得深）
-   *  - 附工具引导：听到新的长期兴趣时调 interest.manage 记录
-   * 无兴趣时返回 null（零注入）。
+   * 仅为本轮明确涉及的话题生成候选，统一参与验证、去重和预算；不全量注入。
    */
   private interestListProvider: ((actorId: string) => string | null) | null = null;
 
@@ -601,7 +596,7 @@ export class PromptContextBuilder {
     const userText = input.userText?.trim() ?? "";
     // 本轮语义理解标记（L1 路由产出）：追问/锚定/日程/旅行判定全部读此处，
     // 缺省（路由失败）按「无特殊处理」执行——误注入=串台，漏注入=少点可选上下文。
-    // 命名区分：本变量是本轮路由语义；下方 `understanding` 是用户理解档案块（另一概念）。
+    // 本变量是本轮路由语义，与长期用户理解档案的候选不同。
     const turnUnderstanding = input.understanding;
     const recallPlan = input.recallPlan ?? planMemoryRecall({
       text: userText,
@@ -660,7 +655,7 @@ export class PromptContextBuilder {
       getGlobalMemoryInventory()?.getCachedSummary(input.actorId) ?? "",
       220,
     );
-    // 长期记忆读路径 = 【持久记忆】按轮召回 + 结构化事实/画像恒驻 + brain.recall 按需查。
+    // 长期记忆读路径：按轮召回 typed 候选，经编译器裁决；仅称呼允许常驻。
     // 追问锚点（2026-10-10 语义化重写）：原「FU|anchor=...」密文 + 词表判定退役。
     // 仅当模型判定本轮话头锚定上文（reference ≠ none）时注入，锚文本改用自然
     // 语言说清「承接对象」——只解决指代对齐，不催促推进旧任务（「你叫我什么？」
@@ -773,13 +768,6 @@ export class PromptContextBuilder {
         console.log(`[PromptContextBuilder] toolPlan 注入失败（忽略）: ${err}`);
       }
     }
-
-    // 用户兴趣关注列表（InterestWatcher 接线）：注入【用户兴趣关注列表】块。
-    // 让 agent 知道用户在长期关注什么（话题接得住）；附工具引导：听到新的长期
-    // 兴趣时调 interest.manage 记录。
-    // 冷启动（2026-10-20）：空池不再整体跳过——教学引导语随列表一起被门控的话，
-    // 模型永远不知道能入库、兴趣库永远空（真实运行数据 interest-watch.json 从未
-    // 产生）。空池时注入仅含引导语的最小块，教学与列表解耦。
 
     // 在办目标（2026-10-19 三层尺度架构）：GoalBoard 活跃目标摘要，只取前 3 条
     // （裁剪在 provider 内做）。让对话面知道「我正在替用户办这件事」——
@@ -942,7 +930,7 @@ export class PromptContextBuilder {
     };
 
     // 读侧唯一裁决：跨块去重 + 全局预算。各 builder 只负责生产候选，
-    // 是否最终进 prompt 由编译器按权威序统一决定（超预算整块丢弃）。
+    // 是否最终进 prompt 由编译器按权威序统一决定（超预算跳过该候选后继续）。
     // Facts and understandings remain typed all the way to rendering. Markdown is only
     // a projection, not a second fact authority. Lists must not bypass selection/budget.
     const compiled = compileMemoryContext({ ...promptMemory, userFacts: undefined, userUnderstanding: undefined,
@@ -987,40 +975,8 @@ export class PromptContextBuilder {
     return this.redactMemoryFields(finalMemory);
   }
 
-  /**
-   * 用户理解档案块：agent 对用户理解的结构化沉淀（topic + 理解句 + 性质标注
-   * + 演变历史）。无条件注入（当前理解档案，非历史召回）。
-   *
-   * 2026-09-29 P0-1 缓存优化：渲染不再带 per-turn 寻址标记——标记位置随用户
-   * 措辞逐轮移动会让稳定层逐轮变字节，打断 DeepSeek 前缀缓存（实测改一行
-   * 命中 98%→27%）。字节稳定渲染 + 命中话题走 turnAddressing 动态块沉底，
-   * "我老婆是谁"仍直达当前理解。
-   */
-  private buildUserUnderstandingBlock(
-    actorId: string,
-    userText: string,
-  ): { stableBlock: string | undefined; matchedTopics: string[] } {
-    try {
-      const store = getMemoryComponents().understandingStore;
-      if (!store) return { stableBlock: undefined, matchedTopics: [] };
-      const matchedTopics = store
-        .matchTopicsInText(actorId, userText)
-        .map((n) => n.topic.trim())
-        .filter(Boolean);
-      return {
-        stableBlock:
-          store.renderForPrompt(actorId, new Set(matchedTopics), { onlyMatched: true }) ?? undefined,
-        matchedTopics,
-      };
-    } catch (err) {
-      console.log(`[PromptContextBuilder] 用户理解块构建失败（忽略）: ${err}`);
-      return { stableBlock: undefined, matchedTopics: [] };
-    }
-  }
-
   private buildTypedProfileCandidates(input: BuildPromptContextInput): MemoryContextCandidate[] {
     const query = input.userText?.trim() ?? "";
-    const needs = deriveMemoryNeeds(query);
     const times = requestedProfileTimes(query);
     const result = new Map<string, MemoryContextCandidate>();
     try {
@@ -1075,96 +1031,6 @@ export class PromptContextBuilder {
   }
 
   /**
-   * 结构化事实块：用户档案字段的确定性记录（称呼/职业/居住地/技术栈…）。
-   * 按需注入（2026-11-12 根修，替代恒带全量）：只渲染恒带称呼 + 本轮
-   * query 相关命中字段（T2 字面 / T3 语义，见 brain/profile-semantic-recall.ts）。
-   * 命中字段带 grounded 标记并进 turnAddressing 动态块，"我是做什么工作的"直达当前值。
-   */
-  private buildUserFactsBlock(
-    actorId: string,
-    userText: string,
-    recallPlan: MemoryRecallPlan,
-  ): {
-    stableBlock: string | undefined;
-    matchedFields: string[];
-    temporalBlock?: string;
-    /**
-     * 本轮**已注入**的档案字段当前值（field → value）。
-     * 供画像块剔除同一份数据的副本行——档案字段的权威只有 structured_facts
-     * 一处，USER_PROFILE.md 里同值的行是投影副本，留着就是第二次渲染。
-     */
-    injectedValues: Map<string, string>;
-  } {
-    try {
-      const store = getMemoryComponents().factStore;
-      if (!store) return { stableBlock: undefined, matchedFields: [], injectedValues: new Map() };
-      // T2 字面命中（直提信号）：字段名或字段值出现在用户原话里（"咖啡还喝
-      // 拿铁吗"——字段「咖啡」没出现、值「拿铁」出现了也算直提）。
-      const t2Hits = store.matchFactsInText(actorId, userText);
-      const matchedFields = t2Hits.map((f) => f.field.trim()).filter(Boolean);
-      // 软抑制（"别再提这个"）：只影响"主不主动提"，不移除内容
-      let suppressedFields: Set<string> | undefined;
-      try {
-        suppressedFields = peekMemorySuppressionStore()?.suppressedFields(actorId);
-      } catch {
-        suppressedFields = undefined;
-      }
-      // 时间问句定位（"2024年6月我住哪"）：走区间查询给确定答案，不靠召回猜
-      let temporalBlock: string | undefined;
-      try {
-        temporalBlock = buildTemporalFactAddressing(store, actorId, userText, new Date());
-      } catch {
-        temporalBlock = undefined;
-      }
-      // 按需注入（2026-11-12 根修）：画像不再恒带全量——字段白名单 =
-      // 恒带称呼（每轮回复都要用）+ T2 字面命中 + T3 语义召回（query 相关性，
-      // 预取由 agent-core 在 build 前完成）。未命中零注入，「问 A 带出 B」在
-      // 结构上不可能发生。PROFILE_ROUTER_ENABLED=0 保留灰度回退（全量渲染）。
-      // T2/T3 命中字段同时作为 grounded 标记（「← 本轮提问相关，基于此回答」）
-      // 与 turnAddressing 寻址来源。
-      let fields: ReadonlySet<string> | undefined;
-      const groundedFields = new Set<string>(matchedFields);
-      if (process.env.PROFILE_ROUTER_ENABLED !== "0") {
-        const whitelist = new Set<string>(SNAPSHOT_CONSTANT_FIELDS);
-        // 按需注入的字段白名单（2026-11-18 二次收紧）：
-        //   - T2 命中（字段名/值/问法）→ 只注入命中的字段；
-        //   - T2 无命中 → 语义兜底只取 top-1，不再把 top3 全塞进来当背景。
-        // 事故：「我几岁」T2=年龄，但语义 top3 仍把姓名/住址一并塞入白名单，
-        // 模型看到就顺带全报。召回必须对应问题，背景不能靠"先摆出来"。
-        if (matchedFields.length > 0) {
-          for (const field of matchedFields) whitelist.add(field);
-        } else if (recallPlan.channels.includes("profile")) {
-          const topSemantic = recallProfileFieldsSync(actorId, userText)[0];
-          if (topSemantic) {
-            whitelist.add(topSemantic);
-            groundedFields.add(topSemantic);
-          }
-        }
-        fields = whitelist;
-      }
-      const stableBlock =
-        store.renderForPrompt(actorId, groundedFields, "user", { suppressedFields, fields }) ??
-        undefined;
-      // 本轮真正进了 prompt 的字段当前值（白名单 ∩ 现存字段）。白名单为空时
-      // renderForPrompt 走全量渲染，此时全部现有字段都算已注入。
-      const injectedValues = new Map<string, string>();
-      for (const f of store.getActiveFacts(actorId, "user")) {
-        if (fields && !fields.has(f.field)) continue;
-        injectedValues.set(f.field, f.value);
-      }
-      return {
-        stableBlock,
-        matchedFields,
-        injectedValues,
-        ...(temporalBlock ? { temporalBlock } : {}),
-      };
-    } catch (err) {
-      console.log(`[PromptContextBuilder] 结构化事实块构建失败（忽略）: ${err}`);
-      return { stableBlock: undefined, matchedFields: [], injectedValues: new Map() };
-    }
-  }
-
-  /**
    * 恒带字段保真检查（2026-11-13）。
    *
    * 「称呼」是每轮回复都要用的字段（SNAPSHOT_CONSTANT_FIELDS）。它必须在本轮
@@ -1195,21 +1061,6 @@ export class PromptContextBuilder {
             `（结构化块=${inFacts ? "有" : "无"}，画像=${inProfile ? "有" : "无"}）`,
         );
       }
-    }
-  }
-
-  /**
-   * 用户关系一览块（2026-10-20 生活模型）：LifeModelStore 的实际/关系渲染。
-   * 无实体/关系时返回 undefined（宁缺毋滥，零注入）。失败零阻塞。
-   */
-  private buildLifeRelationsBlock(actorId: string): string | undefined {
-    try {
-      const store = getMemoryComponents().lifeModel;
-      if (!store) return undefined;
-      return store.renderRelationsForPrompt(actorId) ?? undefined;
-    } catch (err) {
-      console.log(`[PromptContextBuilder] 用户关系一览块构建失败（忽略）: ${err}`);
-      return undefined;
     }
   }
 

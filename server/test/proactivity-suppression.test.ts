@@ -1,5 +1,5 @@
 // Task 20 统一频控框架测试：
-//  1. 频控器新 kind 注册（weather_alert 30min / life_reminder 4h / monthly_report 24h）
+//  1. 频控器新 kind 注册（interest_alert 4h / life_reminder 4h / monthly_report 24h）
 //  2. ProactivitySuppressionStore：add/list/remove + 持久化 roundtrip + 匹配语义
 //     （kind 级抑制、kind+关键词双匹配、无文本时仅 kind 级命中、同条目合并续期）
 //  3. ProactivityHub 发送前抑制检查：kind 级拦截、关键词级精准拦截、解除后恢复
@@ -20,14 +20,14 @@ const ACTOR = "actor-suppression-test";
 test("频控器：新场景 kind 注册与冷却配置", () => {
   const governor = new FrequencyGovernor({ ignoreEnv: true, });
 
-  // weather_alert：预警类 30min 冷却（到期前拦截，30min 后放行）
+  // interest_alert：热议推送 4h 冷却（到期前拦截，4h 后放行）
   const t0 = new Date("2026-08-29T10:00:00");
-  assert.equal(governor.canTrigger(ACTOR, "weather_alert", "high", t0).allowed, true);
-  governor.record(ACTOR, "weather_alert", t0);
-  const t0Plus29 = new Date(t0.getTime() + 29 * 60 * 1000);
-  assert.equal(governor.canTrigger(ACTOR, "weather_alert", "high", t0Plus29).allowed, false);
-  const t0Plus31 = new Date(t0.getTime() + 31 * 60 * 1000);
-  assert.equal(governor.canTrigger(ACTOR, "weather_alert", "high", t0Plus31).allowed, true);
+  assert.equal(governor.canTrigger(ACTOR, "interest_alert", "high", t0).allowed, true);
+  governor.record(ACTOR, "interest_alert", t0);
+  const t0Plus3h = new Date(t0.getTime() + 3 * 60 * 60 * 1000);
+  assert.equal(governor.canTrigger(ACTOR, "interest_alert", "high", t0Plus3h).allowed, false);
+  const t0Plus5h = new Date(t0.getTime() + 5 * 60 * 60 * 1000);
+  assert.equal(governor.canTrigger(ACTOR, "interest_alert", "high", t0Plus5h).allowed, true);
 
   // life_reminder：提醒类 4h 冷却
   const t1 = new Date("2026-08-29T10:00:00");
@@ -61,13 +61,13 @@ async function makeStore(): Promise<{
 test("抑制表：kind 级抑制（无关键词 = 整类不再推）", async () => {
   const { store, dir } = await makeStore();
   try {
-    await store.add(ACTOR, "weather_alert", [], "用户说天气预警太吵了");
+    await store.add(ACTOR, "life_reminder", [], "用户说生活提醒太吵了");
     // 整个 kind 被抑制（无论文本内容）
-    const hit = store.isSuppressed(ACTOR, "weather_alert", "暴雨橙色预警，出门带伞");
+    const hit = store.isSuppressed(ACTOR, "life_reminder", "记得把水喝了");
     assert.equal(hit.suppressed, true);
-    assert.match(hit.reason, /kind_suppressed\(weather_alert/);
+    assert.match(hit.reason, /kind_suppressed\(life_reminder/);
     // 其他 kind 不受影响
-    assert.equal(store.isSuppressed(ACTOR, "life_reminder", "今天记得喝水").suppressed, false);
+    assert.equal(store.isSuppressed(ACTOR, "interest_alert", "你关注的话题有新料").suppressed, false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -230,17 +230,17 @@ test("hub：关键词级抑制 → 只挡命中话题，同 kind 其他话题正
 
 test("hub：解除抑制后触达恢复", async () => {
   const store = new ProactivitySuppressionStore({ dirPath: join(tmpdir(), `none-${Date.now()}`) });
-  await store.add(ACTOR, "weather_alert", [], "预警别发了");
+  await store.add(ACTOR, "life_reminder", [], "生活提醒别发了");
   const { deps, signals } = makeHubDeps(store);
   const hub = new ProactivityHub(deps);
 
-  // 抑制期间：任务完成恭喜不受影响（kind 不同），weather_alert 类被拦
+  // 抑制期间：任务完成恭喜不受影响（kind 不同），life_reminder 类被拦
   hub.onAgentTaskCompleted(ACTOR, "整理周报");
   await flush();
   assert.equal(signals.length, 1);
   assert.equal(signals[0].kind, "task_celebration");
 
-  // 解除后：weather_alert 恢复（通过快路径 intent 直接验证 route 放行）
-  await store.remove(ACTOR, "weather_alert");
-  assert.equal(store.isSuppressed(ACTOR, "weather_alert", "暴雨预警").suppressed, false);
+  // 解除后：life_reminder 恢复（直接验证抑制表放行）
+  await store.remove(ACTOR, "life_reminder");
+  assert.equal(store.isSuppressed(ACTOR, "life_reminder", "记得把水喝了").suppressed, false);
 });

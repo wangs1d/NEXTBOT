@@ -32,8 +32,8 @@ export const PROACTIVITY_FEEDBACK_CHAT_TOOLS: ChatCompletionTool[] = [
       name: "proactivity.feedback",
       description: [
         "主动触达负反馈管理（用户对提醒/推送说『别再发了』时使用）。",
-        "当用户明确表达不想再收到某类主动提醒或推送时（如「别再提醒我这个」「别给我推XX的动态了」「天气预警别发了」「太烦了别打扰我」），",
-        "调本工具 action=suppress 写入持久抑制：kind 填触达类别（interest_alert 兴趣推送/weather_alert 天气预警/life_reminder 生活提醒/monthly_report 月报/greeting 问候等），",
+        "当用户明确表达不想再收到某类主动提醒或推送时（如「别再提醒我这个」「别给我推XX的动态了」「太烦了别打扰我」），",
+        "调本工具 action=suppress 写入持久抑制：kind 填触达类别（interest_alert 兴趣推送/life_reminder 生活提醒/monthly_report 月报/greeting 问候等），",
         "keywords 填要抑制的具体对象（如「刘浩存」；留空=抑制整个 kind）。",
         "用户改主意想恢复提醒时用 action=remove（target 填之前抑制的 kind 或对象名）；action=list 查看当前抑制列表。",
       ].join(" "),
@@ -48,7 +48,7 @@ export const PROACTIVITY_FEEDBACK_CHAT_TOOLS: ChatCompletionTool[] = [
           kind: {
             type: "string",
             description:
-              "要抑制的触达类别：interest_alert（兴趣热议推送）/ weather_alert（天气预警）/ life_reminder（生活提醒）/ monthly_report（月度报告）/ greeting（问候）等；action=suppress 必填",
+              "要抑制的触达类别：interest_alert（兴趣热议推送）/ life_reminder（生活提醒）/ monthly_report（月度报告）/ greeting（问候）等；action=suppress 必填",
           },
           keywords: {
             type: "array",

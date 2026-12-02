@@ -116,7 +116,7 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
   } = deps;
   return {
     // 按 actor 查（2026-10-23 跨账号泄漏根修）：listAllTasks() 是全库，规则按 actor
-    // tick 时会把别人的日程 / eval 账号的任务写进当前用户的晨报与时间轴。
+    // tick 时会把别人的日程 / eval 账号的任务写进当前用户的明日速览与时间轴。
     listTodayTasks: (actorId: string) => {
       if (!actorId) return [];
       const now = Date.now();
@@ -185,7 +185,7 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
     },
     // 天气一行话：按 tick 的 actor 读自己的缓存（全局单值会把 A 的天气说给 B）
     weatherLine: (actorId: string) => weatherLineByActor.get(actorId) ?? null,
-    // 未读发件人（digest/晨报拼接）：MessageHub 会话表中该 actor unreadCount>0 的对端
+    // 未读发件人（agent-pulse 审阅拼接）：MessageHub 会话表中该 actor unreadCount>0 的对端
     unreadSenders: (actorId: string) => {
       if (!actorId) return [];
       try {
@@ -200,8 +200,8 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
     },
     readyGoals: (actorId: string) =>
       goalBoard.readyTray(actorId).map((g) => ({ title: g.title, body: String(g.payload?.body ?? g.title) })),
-    // 无数据返回空数组，不能回 [""]——否则 renderDigestCard 会渲染出
-    // 「你关注的话题：」空标题（2026-11-19 根修，agent-pulse 那条路径本就有 trim 过滤）
+    // 无数据返回空数组，不能回 [""]——空串会被下游当真实数据拼进正文
+    // （2026-11-19 根修，agent-pulse 那条路径本就有 trim 过滤）
     interestLines: (actorId: string) => {
       if (!actorId) return [];
       const line = (interestWatcher.listForPrompt(actorId, 3) ?? "").trim();
@@ -315,10 +315,8 @@ function attachDeliveryLayer(executor: MappingExecutor, deps: DeliveryLayerDeps,
       deliver: () => {
         // 话术统一走 SpeechHub light（2026-10-27 模板层删除）：评估器事件正文
         // 一律 LLM 基于素材（title/body/summary）组织语言，生产者成稿仅作兜底。
-        // 例外：morning_brief 是多行数据卡片（不是话术），保持直投；
         // viaCall 走真实来电汇报（caller 内部自带话术）。
         // LLM 失败且无成稿（body 为空）→ 沉默，绝不吐系统态素材。
-        const cardKinds = ["morning_brief"];
         // 呼叫路由：PROACTIVE_CALL_KINDS 白名单（默认行程变化）+
         // 任意 critical 事件——遇到事情打电话汇报，通话内可对话
         const callKinds = (process.env.PROACTIVE_CALL_KINDS ?? "schedule_change")
@@ -373,9 +371,6 @@ function attachDeliveryLayer(executor: MappingExecutor, deps: DeliveryLayerDeps,
               // → 文本兜底）；到这里的外层异常只记日志，防止兜底后二次投递
               console.log(`[ArbiterV2] 通话异常（忽略）kind=${event.kind}: ${err}`);
             });
-        } else if (cardKinds.includes(event.kind)) {
-          // 结构化数据卡片：不是话术，直投
-          submit(event.body);
         } else {
           void (async () => {
             const polished = await speechHub.speak({
@@ -690,7 +685,7 @@ export interface SensorLayer {
   callLogFeeder: ReturnType<typeof registerFeeder>;
   /** 物理设备 feeder 缓存（sensorId → emit；device-signal 上行入口用） */
   deviceFeeders: Map<string, (signal: { actorId?: string; at: number; fingerprint: string; salience: "high" | "medium" | "low"; payload?: Record<string, unknown> }) => void>;
-  /** 主活跃用户口径（最近交互优先；规则 tick 与晨报共用） */
+  /** 主活跃用户口径（最近交互优先；规则 tick 等共用） */
   primaryActor: () => string | null;
   /** 屏幕信号回看（rhythm 引擎的 ScreenFocusSensor 数据源） */
   recentScreenSignals: (n: number) => Signal[];

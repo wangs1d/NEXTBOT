@@ -71,6 +71,7 @@ function actionId(store: string, operation: string): string {
 }
 
 export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecyclePlan {
+  if (!input.actorId?.trim()) throw new Error("Memory lifecycle requires an actor");
   const opId = input.opId?.trim() || randomUUID();
   const base = { opId, actorId: input.actorId, intent: input.intent };
   const target = input.target;
@@ -117,6 +118,7 @@ export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecy
 
   if (input.intent === "forget") {
     if (target.kind === "memory_ids" || target.kind === "source_ref") {
+      if (target.kind === "source_ref" && !target.sourceRef?.trim()) throw new Error("Memory sourceRef must not be empty");
       const payload = { closure: true };
       return {
         ...base,
@@ -229,7 +231,8 @@ export async function executeMemoryLifecycleAction(
       const fact = facts.find((fact) => fact.id === node.metadata?.tailFactId);
       return fact ? { ...node, metadata: { ...node.metadata, sourceRef: fact.sourceRef } } : node;
     }) });
-    return { ...closure, factFields: [...new Set(facts.map((fact) => fact.field))] };
+    return { ...closure, factIds: facts.map((fact) => fact.id),
+      factFields: [...new Set(facts.filter((fact) => fact.entity === "user").map((fact) => fact.field))] };
   }
 
   if (payload.closure === true) {
@@ -246,10 +249,16 @@ export async function executeMemoryLifecycleAction(
       const graphNodes = graph?.forgetNodeClosure(plan.actorId, closure.graphNodeIds) ?? 0;
       if (!graph && closure.graphNodeIds.length) throw new Error("Graph unavailable; closure deletion pending");
       await graph?.flushPersistence();
-      return { graphNodes };
+      const requeued = components.factStore?.requeueFactProjections(plan.actorId, closure.factIds ?? []) ?? 0;
+      return { graphNodes, requeued };
     }
     if (action.store === "vector") return deleteVectorMemories(closure.memoryIds, plan.actorId, runtime, components);
-    if (action.store === "facts") return { facts: components.factStore?.forgetSources(plan.actorId, closure.sourceRefs) ?? 0 };
+    if (action.store === "facts") {
+      const facts = components.factStore;
+      await facts?.projections.pauseActor(plan.actorId);
+      try { return { facts: facts?.forgetSources(plan.actorId, closure.sourceRefs) ?? 0 }; }
+      finally { facts?.projections.resumeActor(plan.actorId); }
+    }
     if (action.store === "understandings") return { understandings: components.understandingStore?.forgetSources(plan.actorId, closure.sourceRefs) ?? 0 };
     if (action.store === "life_model") return components.lifeModel?.forgetSources(plan.actorId, closure.sourceRefs, [...closure.memoryIds, ...closure.graphNodeIds]) ?? { removed: 0 };
     if (action.store === "provenance") {

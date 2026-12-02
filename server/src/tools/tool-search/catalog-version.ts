@@ -1,5 +1,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import { getToolIntentMetadata } from "./intent-metadata.js";
+import { getRegisteredToolSearchText } from "./search-text-registry.js";
+import { getRegisteredDisplayParameters } from "./schema-display-registry.js";
 
 /** 保留导出：其他地方仍用它做确定性序列化（例如图签名）。 */
 export function canonicalJson(value: unknown): string {
@@ -22,24 +24,22 @@ export function canonicalJson(value: unknown): string {
  *     （与旧实现同一契约：同集合不同顺序 → 同签名）；
  *   - intent 元数据仍计入（改别名/例句必须让缓存失效）。
  *
+ * 数组与嵌套 schema 未被强制冻结，旁路语料和意图规则也可热更新；因此不按数组
+ * 身份 memo。每次流式重算，避免同一数组的原地修改或规则更新复用旧目录。
  * 冲突概率：两条独立 32 位通道 + 计数，足以做进程内缓存键；它不是安全边界
  * （签名不参与鉴权），也不写进任何持久化契约。
  */
 export function computeToolsSignature(tools: ChatCompletionTool[], contextVersion = ""): string {
   const list = tools ?? [];
-  const memo = _signatureMemo.get(list);
-  if (memo && memo.contextVersion === contextVersion) return memo.signature;
-
   let sumA = 0;
   let sumB = 0;
   let count = 0;
   for (const tool of list) {
     const state: HashState = { a: 0x811c9dc5, b: 0x9e3779b9 };
-    hashString(state, tool.type ?? "");
+    hashValue(state, tool);
+    hashValue(state, getRegisteredToolSearchText(tool));
+    hashValue(state, getRegisteredDisplayParameters(tool));
     if (tool.type === "function") {
-      hashString(state, tool.function?.name ?? "");
-      hashString(state, tool.function?.description ?? "");
-      hashValue(state, tool.function?.parameters);
       hashValue(state, getToolIntentMetadata(tool.function?.name ?? ""));
     }
     sumA = (sumA + state.a) >>> 0;
@@ -47,17 +47,8 @@ export function computeToolsSignature(tools: ChatCompletionTool[], contextVersio
     count += 1;
   }
   const signature = `${count}:${sumA.toString(16)}:${sumB.toString(16)}:${hashOfString(contextVersion)}`;
-  // 数组身份 memo：同一份数组（如模块级缓存的内置工具）重复调用零成本。
-  // 数组内容若被原地修改，身份不变 → 这里返回旧签名；工具面按构造即为不可变
-  // （每次变更都会新建数组），故以身份为键是安全的。
-  _signatureMemo.set(list, { signature, contextVersion });
   return signature;
 }
-
-const _signatureMemo = new WeakMap<
-  readonly ChatCompletionTool[],
-  { signature: string; contextVersion: string }
->();
 
 type HashState = { a: number; b: number };
 
@@ -76,9 +67,11 @@ function hashString(state: HashState, value: string): void {
 
 function hashValue(state: HashState, value: unknown): void {
   if (value === null || value === undefined) {
-    hashString(state, "\u0000null");
+    hashString(state, value === null ? "null" : "undefined");
     return;
   }
+  // Type tags prevent deterministic collisions such as the number 1 and string "#1".
+  hashString(state, typeof value);
   switch (typeof value) {
     case "string":
       hashString(state, value);
@@ -106,7 +99,7 @@ function hashValue(state: HashState, value: unknown): void {
       hashString(state, "\u0003{");
       const record = value as Record<string, unknown>;
       // 对象内部仍按 key 排序：属性顺序不应影响语义。
-      for (const key of Object.keys(record).sort()) {
+      for (const key of Object.keys(record).filter((key) => record[key] !== undefined).sort()) {
         hashString(state, key);
         hashValue(state, record[key]);
       }

@@ -121,7 +121,6 @@ class ChatMessage {
     this.notifyActions,
     this.why,
     this.eveningDigest,
-    this.morningBriefing,
     this.transferReminder,
     this.nameChoices,
     this.nameCardTitle,
@@ -280,16 +279,6 @@ class ChatMessage {
   /// （isar store 加密存储，同 summaryCard 模式）。
   final Map<String, dynamic>? eveningDigest;
 
-  /// 早安简报卡（contentType="morning_briefing"，2026-11-29 落聊天流定稿）。
-  ///
-  /// 晨报（morning.briefing 事件）落对话流一张专属卡，载荷与服务端
-  /// MorningBriefing 同构（ws payload.briefing）。2026-10-02「简报不落聊天流」
-  /// 定稿被 2026-11-29 推翻：弹窗（桌面悬浮窗 / 手机通知）只做提醒面，
-  /// 内容真相源在对话流里，重启/换设备后仍以卡片形态还原。
-  /// 持久化：随消息落本地历史（isar store 同 eveningDigest 模式），
-  /// 服务端 WAL 同步留底（chat-data history 透传 morningBriefing）。
-  final Map<String, dynamic>? morningBriefing;
-
   /// 接驳确认卡（contentType="transfer_reminder"）。
   ///
   /// 行程段临近到达（如高铁快到站）时服务端经 `agent.transfer_reminder`
@@ -362,7 +351,6 @@ class ChatMessage {
     List<NotifyAction>? notifyActions,
     String? why,
     Map<String, dynamic>? eveningDigest,
-    Map<String, dynamic>? morningBriefing,
     Map<String, dynamic>? transferReminder,
     List<String>? nameChoices,
     String? nameCardTitle,
@@ -399,7 +387,6 @@ class ChatMessage {
       notifyActions: notifyActions ?? this.notifyActions,
       why: why ?? this.why,
       eveningDigest: eveningDigest ?? this.eveningDigest,
-      morningBriefing: morningBriefing ?? this.morningBriefing,
       transferReminder: transferReminder ?? this.transferReminder,
       nameChoices: nameChoices ?? this.nameChoices,
       nameCardTitle: nameCardTitle ?? this.nameCardTitle,

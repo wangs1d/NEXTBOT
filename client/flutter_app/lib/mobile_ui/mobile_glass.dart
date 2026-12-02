@@ -1,5 +1,3 @@
-import "dart:math";
-
 import "package:flutter/material.dart";
 
 import "mobile_theme.dart";
@@ -11,17 +9,15 @@ import "mobile_theme.dart";
 ///  1. 纵向渐变做厚度 → 纯色底上读成"卡里有一块光"（用户否了两次）；
 ///  2. 填充压到 2%/10% → 淡成线框，没有玻璃感；
 ///  3. 只加双层描边 → 边界有了，但**还是没有磨砂**。原因很硬：磨砂的质感
-///     来自"背后有东西被糊开"，而这一页的背景是纯色，没有任何东西可糊，
-///     所以再调边框都只是"线框"。
-///  4. 现在：**卡面自带细颗粒**（[_FrostGrain]）+ 均匀半透明填充 + 双层
-///     描边。颗粒就是磨砂表面本身——真实磨砂玻璃的视觉特征就是"透光 + 表面
-///     有细腻颗粒"，不依赖背后有什么。
+///     来自"背后有东西被糊开"，而这一页的背景是纯色，没有任何东西可糊。
+///  4. 2026-12-02 用户定：**卡面噪点颗粒全部移除**（此前曾用细颗粒承担磨砂
+///     质感，用户要求一颗不留）。现在磨砂观感 = 均匀半透明填充 + 双层描边
+///     + 投影；也顺带去掉了首帧逐点绘制的性能负担。
 ///
 /// 三个旋钮，各管一件事，别串：
 ///  - 填充 alpha → 透不透（深 6% / 浅 32%）；
 ///  - 外圈边 → 边界强度（深 白 16% / 浅 黑 7%）；
-///  - 内圈边 → 玻璃切面反光（深 白 5% / 浅 白 55%）；
-///  - 颗粒 alpha → 磨砂粗细（深 4% / 浅 11%）。
+///  - 内圈边 → 玻璃切面反光（深 白 5% / 浅 白 55%）。
 class MobileGlassPanel extends StatelessWidget {
   const MobileGlassPanel({
     super.key,
@@ -58,9 +54,12 @@ class MobileGlassPanel extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: radius,
-        clipBehavior: Clip.antiAliasWithSaveLayer,
+        // antiAlias 而不是 antiAliasWithSaveLayer：后者每个面板强制一层离屏
+        // 合成，档案页的大面板滑动时是明显的掉帧源；这里没有混合模式子节点，
+        // 两种裁剪的视觉结果一致，用便宜的。
+        clipBehavior: Clip.antiAlias,
         // 不再套 BackdropFilter：页面底是纯色，背后没有可糊的东西，模糊的
-        // 结果和不模糊完全一致；磨砂感改由卡面颗粒表达（见 [_FrostGrain]）。
+        // 结果和不模糊完全一致；2026-12-02 起卡面也不再有颗粒层。
         child: Container(
           decoration: BoxDecoration(
             borderRadius: radius,
@@ -86,72 +85,16 @@ class MobileGlassPanel extends StatelessWidget {
                 strokeAlign: BorderSide.strokeAlignInside,
               ),
             ),
-            child: Stack(
-              children: <Widget>[
-                // 磨砂颗粒压在最底下、内容之上：它属于"玻璃这层材质"，
-                // 不属于内容，所以不能被 padding 挤到内容区里。
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: _FrostGrainPainter(
-                        color: dark
-                            ? Colors.white.withValues(alpha: 0.04)
-                            : const Color(0xFF000000).withValues(alpha: 0.05),
-                      ),
-                    ),
-                  ),
-                ),
-                // padding 放在最里层：内圈边框要贴住外框，不能被 padding 推开。
-                Padding(
-                  padding: padding ?? EdgeInsets.zero,
-                  child: child,
-                ),
-              ],
+            // padding 放在最里层：内圈边框要贴住外框，不能被 padding 推开。
+            child: Padding(
+              padding: padding ?? EdgeInsets.zero,
+              child: child,
             ),
           ),
         ),
       ),
     );
   }
-}
-
-/// 磨砂颗粒：卡面那层极细的随机点。
-///
-/// 为什么用噪点而不是模糊：背景是纯色，`BackdropFilter` 糊不出任何东西；
-/// 而真实磨砂玻璃的视觉特征，除了"透"，就是**表面有一层细腻的颗粒**。
-/// 点径 < 1px、密度约每 26 平方像素一颗、alpha 压到 5% 上下——近看是质感，
-/// 远看只是"这层玻璃不是一块纯色片"。
-///
-/// 用固定种子：每帧生成的点完全一致，不会闪。
-class _FrostGrainPainter extends CustomPainter {
-  _FrostGrainPainter({required this.color});
-
-  final Color color;
-
-  /// 同一种子 = 同一张颗粒图。改种子等于换一批颗粒，视觉上无差别。
-  static const int _seed = 20261201;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final Random rnd = Random(_seed);
-    // 面积越大点越多；上限防极端大卡把帧率拖垮。
-    final int count =
-        (size.width * size.height / 26).clamp(0, 8000).toInt();
-    final Paint paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = false;
-    for (int i = 0; i < count; i++) {
-      final double x = rnd.nextDouble() * size.width;
-      final double y = rnd.nextDouble() * size.height;
-      final double r = 0.3 + rnd.nextDouble() * 0.45;
-      canvas.drawCircle(Offset(x, y), r, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _FrostGrainPainter old) => old.color != color;
 }
 
 /// 页面底：一整张铺满全屏（含状态栏）的**纯色**底。

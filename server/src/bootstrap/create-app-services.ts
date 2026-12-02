@@ -368,7 +368,7 @@ import { McpClientService } from "../services/mcp-client-service.js";
 import { setMcpChatTools, setBrainChatTools, setBodyChatTools, setMemoryChatTools } from "../external-model/openai-compatible-tool-loop.js";
 import { buildEmbeddingViews, ensureToolEmbeddings, isEmbeddingSearchEnabled } from "../tools/tool-search/tool-embedding.js";
 import { getToolSearchConfig } from "../tools/tool-search/env.js";
-import { warnOnChatToolDrift } from "../tools/chat-tool-drift.js";
+import { checkChatToolDriftAtStartup } from "../tools/chat-tool-drift.js";
 import { registerBrainTools, BRAIN_TOOLS } from "../tools/brain-tools.js";
 import { registerMemoryRecallTools, MEMORY_RECALL_CHAT_TOOLS } from "../tools/memory-recall-tools.js";
 import { MEMORY_INVALIDATION_CHAT_TOOLS } from "../tools/memory-invalidation-tools.js";
@@ -378,15 +378,8 @@ import { BrowserSessionService } from "../services/browser-session-service.js";
 import { registerSkillManageTools } from "../tools/skill-manage-tools.js";
 import { NotesService } from "../services/notes-service.js";
 import {
-  MorningBriefingService,
-  generateImportantDayBlessing,
-  importantDayTypeLabel,
-  type MorningBriefingImportantDay,
-} from "../services/morning-briefing-service.js";
-import { MorningBriefingScheduler } from "../services/morning-briefing-scheduler.js";
-import { frequencyTierOf as getUserFrequencyTier, markMorningBriefingDelivered } from "../routes/http/user-preferences.js";
-import {
   applyFrequencyTier,
+  frequencyTierOf as getUserFrequencyTier,
   getUserPreferences,
   listPrefsActorIds,
   patchAgentProfile,
@@ -1986,10 +1979,16 @@ export async function createAppServices(
   // 用户节奏档案晚绑定容器（承诺板下线后的个性化闭环，见 user-rhythm-store）：
   // explicit 自述经统一抽取→事实钩子桥接落档（对话里说"我20分钟就能出门"即生效）。
   const userRhythmRef: { current: UserRhythmStore | null } = { current: null };
+  const reconcileFactProfile = async (actorId: string, forgottenFields?: readonly string[]) => {
+    const aggregator = brainCenter?.getUserProfileAggregator?.();
+    return aggregator
+      ? aggregator.reconcileProfileFieldAuthority(actorId, agentMemorySyncService, forgottenFields)
+      : reconcileProfileFactsRuntime(actorId, agentMemorySyncService, forgottenFields);
+  };
   registerMemoryLifecycleExecutor("forget:profile", async (_action, plan) => {
     const closure = plan.results?.["resolve:closure"] as { factFields?: string[] } | undefined;
     const forgotten = (closure?.factFields ?? []).filter((field) => !structuredFactStore?.getFact(plan.actorId, field));
-    await reconcileProfileFactsRuntime(plan.actorId, agentMemorySyncService, forgotten);
+    await reconcileFactProfile(plan.actorId, forgotten);
     return { reconciled: true, limitation: "Only authoritative fact fields can be rebuilt; unlinked free-form history requires erasure inventory" };
   });
 
@@ -1997,25 +1996,29 @@ export async function createAppServices(
   if (structuredFactStore) {
     const drainFactProjections = async (): Promise<void> => {
       await structuredFactStore.projections.drain(async ({ id, payload }) => {
-        const { fact, changed } = payload;
+        const { fact } = payload;
         if (!structuredFactStore.isProjectionCurrent(fact)) return;
         if (fact.entity !== "user" && lifeModelStore) {
           lifeModelStore.upsertEntity({ actorId: fact.actorId, kind: "person", canonicalName: fact.entity,
             seenAt: fact.updatedAt, confidence: 0.6, sourceRef: fact.sourceRef ?? "structured_fact" });
         }
-        if (changed && isTailCategory(fact.category)) {
+        if (isTailCategory(fact.category)) {
           const report = await humanLikeMemory.linkTailFactNodes(fact.actorId, [{ id: fact.id, value: fact.value,
             field: fact.field, kind: tailKindOf(fact.category), confidence: fact.confidence, sourceRef: fact.sourceRef }]);
           if (report.skipped && fact.value.length >= 6) throw new Error("Tail fact projection incomplete");
           await humanLikeMemory.flushPersistence();
         }
         if (fact.entity === "user" && fact.temporal === "current" && isProfileField(fact.field)) {
-          await reconcileProfileFactsRuntime(fact.actorId, agentMemorySyncService);
+          await reconcileFactProfile(fact.actorId);
+          if (!structuredFactStore.isProjectionCurrent(fact)) return;
           const lifecycle = getMemoryLifecycleService();
-          await lifecycle.execute(lifecycle.getRequest(`fact-projection:${id}`) ?? { opId: `fact-projection:${id}`,
+          // Durable handoff, not a nested await on the lifecycle actor lock.
+          // Forget can now drain projections without cyclically waiting on itself.
+          const accepted = lifecycle.enqueue(lifecycle.getRequest(`fact-projection:${id}`) ?? { opId: `fact-projection:${id}`,
             actorId: fact.actorId, intent: "supersede", reason: "profile_fact_changed",
             target: { kind: "fact_field", field: fact.field, newValue: fact.value,
               previousValues: structuredFactStore.getAllValuesForField(fact.actorId, fact.field).filter((value) => value !== fact.value) } });
+          void lifecycle.replay(accepted.opId).catch((error) => console.warn("[memory-outbox] retirement remains pending:", error));
         }
       });
     };
@@ -2762,31 +2765,6 @@ export async function createAppServices(
     agentMemorySyncService,
     externalChat,
   );
-  // Task 17：当天命中重要日子回调（proactivityHub 在下方创建后注入实现；
-  // 晨报每日生成即每日扫描，当天命中 → 单次 LLM 祝福草稿 → life_reminder 主动提醒）
-  let onImportantDayToday:
-    | ((sessionId: string, day: MorningBriefingImportantDay) => void)
-    | undefined;
-  // Task 15：恶劣天气预警回调（proactivityHub 在下方创建后注入实现；
-  // 晨报生成时检测预警 + 当日有日程 → weather_alert 合并提醒）
-  let onSevereWeatherAlert:
-    | ((sessionId: string, alerts: string[], scheduleCount: number) => void)
-    | undefined;
-  // 简报天气定位兜底：客户端 GPS（比 IP 准）。协调器在下方才创建，这里持
-  // 延迟引用（简报每次生成时才调用，赋值必然先于首次生成）。
-  const locationCoordinatorRef: { current: LocationCoordinator | null } = { current: null };
-  const briefingClientLocation = async (
-    sessionId: string,
-  ): Promise<
-    | { latitude: number; longitude: number; label?: string; city?: string; timezone?: string }
-    | null
-  > => {
-    const coordinator = locationCoordinatorRef.current;
-    if (!coordinator) return null;
-    const live = await coordinator.requestLocation(sessionId, "morning-briefing:weather");
-    if (live) return live;
-    return coordinator.getCachedWithTime(sessionId)?.payload ?? null;
-  };
   /**
    * 天气定位被动兜底（2026-10-23）：`WeatherPrefsService` 只有 PUT /weather/prefs
    * 一个写入口、客户端从不调用，于是明日速览/天气一行话/weather_brief 三处恒拿不到
@@ -2814,174 +2792,25 @@ export async function createAppServices(
   //   - visionExtract：截图抽取。当前模型不支持 image_url 或未配置时为 null，
   //     此时入口页如实显示"读不了图"，用户可改传 ics / 表格（不该假装能读）
   //   - scheduleTasks：课表条目的真实载体。落成 weekly 周期日程后自动获得
-  //     到点提醒 / 今日安排 / schedule-sensor 扫进世界板 / 晨报，不再只躺在台账里
+  //     到点提醒 / 今日安排 / schedule-sensor 扫进世界板，不再只躺在台账里
   const ingestService = new IngestService({
     chat: externalChat,
     visionExtract: createIngestVisionExtract(process.env),
     scheduleTasks: scheduleTaskService,
   });
   // DDL 雷达（大学生线三级提醒梯度）：确定性扫描作业类日程 + 用户上传的
-  // 截止项，分档后交给两个既有投递面（晨报 L3/L1、明日速览 L2）。只读，不推送。
+  // 截止项，分档后交给既有投递面（明日速览 L2）。只读，不推送。
   const ddlRadarService = new DdlRadarService({
     scheduleTaskService,
     ingestService,
   });
-  const morningBriefingService = new MorningBriefingService({
-    weatherService,
-    weatherPrefsService,
-    scheduleTaskService,
-    getSessionPrefs: (sessionId) => getUserPreferences(sessionId),
-    // 天气定位兜底：客户端 GPS（配置城市 > GPS > IP）
-    requestClientLocation: briefingClientLocation,
-    // 第五源：近期重要日子（读 important_dates KV）
-    agentMemorySyncService,
-    // 用户称呼源：结构化事实库「称呼」字段（与首启向导/聊天面同源；
-    // 绝不回退账号 displayName——那是 agent 的网络名，方向会反）
-    factStore: structuredFactStore ?? undefined,
-    // 待办跟进权威源（2026-11-30 换源）：commitments 表 active 行，替代停写的
-    // memory_open_loops KV 槽——提醒随任务 completed 自动收口，已弹窗送达的
-    // 提醒不再被晨报播成"你之前交代的事还没办"
-    activeCommitments: (sessionId) => getActiveCommitments(sessionId),
-    onImportantDayToday: (sessionId, day) => onImportantDayToday?.(sessionId, day),
-    onSevereWeatherAlert: (sessionId, alerts, scheduleCount) =>
-      onSevereWeatherAlert?.(sessionId, alerts, scheduleCount),
-    // 播报稿口语润色（单次小 LLM 调用，与 finance-report 同模式，克制调用）；
-    // LLM 未启用/失败时服务内部回退确定性模板，不阻塞简报
-    llmComplete: externalChat?.isEnabled()
-      ? async (prompt) => {
-          let full = "";
-          await externalChat!.streamCompletion(
-            `morning-briefing-${Date.now()}`,
-            { text: prompt },
-            (delta: string) => {
-              full += delta;
-            },
-            undefined,
-            {
-              systemPromptOverride: prompt,
-              ephemeralTurn: true,
-              disableThinking: true,
-              maxThreadMessages: 0,
-            },
-          );
-          return full;
-        }
-      : undefined,
-    // 第七源：DDL（今天截止置顶 + 这周还要交一句）
-    ddlRadar: ddlRadarService,
-  });
-
-  const morningBriefingScheduler = new MorningBriefingScheduler({
-    briefingService: morningBriefingService,
-    getSessionPrefs: (sessionId) => getUserPreferences(sessionId),
-    // §3.4：早安的触发条件从「固定钟到点」改成「到点且当天已解锁过手机」——
-    // 人在手机前，这句话才有意义。拿不到手机状态（纯桌面）时不拦，保持旧行为。
-    unlockedToday: (sessionId) =>
-      !proactivityPresence.hasPhoneSignal(sessionId) ||
-      proactivityPresence.firstUnlockToday(sessionId) !== null,
-    onBriefingTriggered: async (sessionId, payload, desktopPayload) => {
-      // 幂等锚（2026-11-29 落聊天流定稿）：WS 帧 / WAL 留底 / 历史回填共用
-      // `morning-briefing-<本地日期>`，客户端实时落泡与历史回填按同 id 去重。
-      // 日期取服务器本地时区（与 scheduler 的当日去重同口径，不能 UTC——
-      // UTC+8 早晨会错标成"昨天"的 id）。
-      const briefNow = new Date();
-      const briefingMessageId =
-        `morning-briefing-${briefNow.getFullYear()}` +
-        `-${String(briefNow.getMonth() + 1).padStart(2, "0")}` +
-        `-${String(briefNow.getDate()).padStart(2, "0")}`;
-      const frame = (p: typeof payload): string =>
-        JSON.stringify({
-          type: ServerEventType.MorningBriefing,
-          payload: {
-            sessionId,
-            messageId: briefingMessageId,
-            ts: Date.now(),
-            mode: p.mode,
-            narrationText: p.narrationText,
-            briefing: p.briefing,
-          },
-        });
-      // 在途行程条目只投手机端（2026-11-04 行程并入今日日程，用 kind 判定）：
-      // 手机收完整版，电脑收不含行程条目的那份；无行程时两端同一份，一次全端广播。
-      const hasTravelItem = payload.briefing.todaySchedule.some((i) => i.kind === "travel");
-      let sent = false;
-      if (hasTravelItem) {
-        sent = wsConnectionRegistry.trySendToDeviceClasses(
-          sessionId,
-          frame(payload),
-          ["mobile"],
-        );
-        sent =
-          wsConnectionRegistry.trySendToDeviceClasses(
-            sessionId,
-            frame(desktopPayload),
-            ["desktop"],
-          ) || sent;
-      } else {
-        sent = wsConnectionRegistry.trySend(sessionId, frame(payload));
-      }
-      // 简报落聊天流的真相源留底（同晚间 digest 口径）：WAL 轮次带结构化
-      // briefing，重装/换设备后历史回填按卡还原，不再依赖客户端本地落盘。
-      // 用电脑版口径（不含在途行程段）留底，与桌面对话流展示一致。
-      // 留底不依赖 WS 是否送达（2026-11-29 手机端复查补强）：两端都离线时
-      // 管道 directText 只落纯文本，WAL 留底保证重装后仍有卡；管道文本与
-      // WAL 轮次同文，两端历史合并的文本包含去重会挡掉重复条目。
-      try {
-        await getTurnWalService().append({
-          ts: new Date().toISOString(),
-          actorId: sessionId,
-          userText: "",
-          assistantText: desktopPayload.narrationText,
-          messageId: briefingMessageId,
-          context: "main",
-          morningBriefing: desktopPayload.briefing as unknown as Record<string, unknown>,
-        });
-      } catch (err) {
-        console.log(`[MorningBriefing] 对话留底失败（忽略）sessionId=${sessionId}: ${err}`);
-      }
-      if (sent) {
-        markMorningBriefingDelivered(sessionId, "scheduled");
-      } else {
-        // 两端都不在线：转统一管道挂起（directText 零 LLM，must 层必达），任一设备
-        // 重连 flushDue 直推；配置移动推送时升级系统通知。dedupKey 带日期防跨日重发。
-        // 管道可能落到任一设备 → 用电脑版（不含在途行程段）口径。
-        proactivePipeline.submitProposal({
-          proposalId: `p_${Date.now().toString(36)}_mbrief`,
-          actorId: sessionId,
-          kind: "morning_briefing",
-          tier: "must",
-          importance: "medium",
-          dedupKey: `morning_briefing:${sessionId}:${new Date().toISOString().slice(0, 10)}`,
-          title: "早安简报",
-          summary: desktopPayload.narrationText.slice(0, 200),
-          evidence: ["morning_briefing_scheduled", "ws_push_failed"],
-          directText: desktopPayload.narrationText,
-          createdAt: Date.now(),
-          // 早安简报只在上午有意义：推送失败的重试窗口到当天中午为止，
-          // 不会把「早上好」拖到下午或夜里
-          expiresAt: new Date(
-            new Date().getFullYear(),
-            new Date().getMonth(),
-            new Date().getDate(),
-            12,
-            0,
-            0,
-            0,
-          ).getTime(),
-          source: "time",
-        });
-      }
-    },
-  });
-  morningBriefingScheduler.start();
-  app.log.info("[MorningBriefing] 调度器已启动");
 
   // ─── Task 15 生活节律：晚间 digest「今日回顾 + 明日预告」（场景A）───
   // 数据源全确定性（journal 当日要点 / 当日账本新增 / 明日日程 / 次日天气预警）；
   // 文案交给 agent（2026-10-13 定调）：需要提前提醒的信息 → LLM 动态产出，
   // system 注入 agent 人格正文（buildPersonaPrompt，与主对话同源，文案
-  // 受 agent 人格影响），失败/未启用回退确定性模板；送达链路参考晨报
-  // （WS 推送 EveningDigest 事件），调度模式参考 MorningBriefingScheduler。
+  // 受 agent 人格影响），失败/未启用回退确定性模板；送达链路走
+  // WS 推送 EveningDigest 事件（两端离线由统一管道兜底）。
   const personaSoulProvider = (sessionId: string): string | null => {
     try {
       // 名字自我认知（与聊天面同源：记忆同步 KV 的 agent.name）
@@ -2997,7 +2826,7 @@ export async function createAppServices(
       } catch {
         /* 名字缺失不阻塞人格正文 */
       }
-      // 用户称呼（agent 叫用户的称呼；与晨报同源，不回退 displayName）
+      // 用户称呼（agent 叫用户的称呼；与聊天面同源，不回退 displayName）
       let userAlias: string | undefined;
       try {
         userAlias =
@@ -4078,8 +3907,6 @@ export async function createAppServices(
   // 按需位置协调器：Agent 需要位置（位置类工具）时向客户端请求实时 GPS。
   const locationCoordinator = new LocationCoordinator();
   agentCore.setLocationCoordinator(locationCoordinator);
-  // 简报天气定位兜底经延迟引用取到此处创建的协调器
-  locationCoordinatorRef.current = locationCoordinator;
 
   // 分级提醒策略的实时路程因子（2026-10-05）：出发预留不再按 venue 静态表，
   // 用「用户当前位置 × 任务地点」的驾车实时路程。位置取用顺序：最近已知定位
@@ -7044,75 +6871,6 @@ export async function createAppServices(
   });
   billManagementService.start();
 
-  // ─── Task 17 人情关系管家装配（场景C）───
-  // 晨报每日生成 = 每日扫描：当天命中重要日子（KV important_dates，由
-  // important_dates KV 录入）→ 单次 LLM 祝福草稿（关系标签+交往摘要）
-  // → life_reminder 主动提醒，草稿附带给用户改写；频控 4h + 负反馈抑制兜底。
-  onImportantDayToday = (sessionId, day) => {
-    const label = importantDayTypeLabel(day.type);
-    const rel = day.relationship ? `（${day.relationship}）` : "";
-    void generateImportantDayBlessing(
-      day,
-      // 单次 LLM 祝福草稿（与消费管家月报同模式，克制调用）
-      externalChat?.isEnabled()
-        ? async (prompt) => {
-            let full = "";
-            await externalChat!.streamCompletion(
-              `blessing-${day.id}-${Date.now()}`,
-              { text: prompt },
-              (delta: string) => {
-                full += delta;
-              },
-              undefined,
-              {
-                systemPromptOverride: prompt,
-                ephemeralTurn: true,
-                disableThinking: true,
-                maxThreadMessages: 0,
-              },
-            );
-            return full;
-          }
-        : undefined,
-    )
-      .then((draft) => {
-        proactivityHub.submitIntent({
-          actorId: sessionId,
-          kind: "life_reminder",
-          importance: "high",
-          title: `今天是${day.name}的${label}`,
-          summary:
-            `今天是${day.name}${rel}的${label}。我拟了一条祝福草稿，你可以直接发，` +
-            `也可以改改再发：${draft}`,
-          mode: "speak",
-          source: "relationship",
-        });
-      })
-      .catch((err) => {
-        console.log(`[Bootstrap] 重要日子祝福提醒失败（忽略）: ${err}`);
-      });
-  };
-  console.log("[Bootstrap] 人情关系管家已装配（晨报近期重要日子块 + 当天命中祝福提醒）");
-
-  // ─── Task 15 恶劣天气预警联动装配（场景A）───
-  // 晨报生成时检测当日预警（暴雨/雷暴/冻雨/大雪/高温/寒潮/大风，确定性规则）
-  // → 预警且当日有日程 → weather_alert kind 合并提醒（30min 频控 + 负反馈抑制兜底）。
-  onSevereWeatherAlert = (sessionId, alerts, scheduleCount) => {
-    proactivityHub.submitIntent({
-      actorId: sessionId,
-      kind: "weather_alert",
-      importance: "high",
-      title: `恶劣天气预警：${alerts.join("、")}`,
-      summary:
-        `今天有${alerts.join("、")}预警，而你今天还有${scheduleCount}件事要办。` +
-        `像朋友顺手提醒一样：出门注意安全，该带伞带伞、该添衣添衣，` +
-        `行程如果受影响可以帮你调整或取消。`,
-      mode: "speak",
-      source: "weather",
-    });
-  };
-  console.log("[Bootstrap] 恶劣天气预警联动已装配（晨报检测 + weather_alert 合并提醒）");
-
   // ─── 统一主动性管道装配（docs/proactivity-architecture.md §4）───
   // 触发源只提交提案；管道承担 去重 → 仲裁（过期/负反馈抑制/静默择时/分层预算/在场择时，
   // 纯规则零 LLM）→ 投递（全部在线设备 fan-out 直推，两端离线升级手机推送）→ outcome 回传自适应冷却。
@@ -8534,7 +8292,6 @@ export async function createAppServices(
     devicePairingService,
     userPersonalizationService,
     deviceRegistry,
-    morningBriefingScheduler,
     eveningDigestScheduler,
     accessAuthService,
     phoneCallCoordinator,
@@ -8597,15 +8354,11 @@ export async function createAppServices(
 
   // 阶段1 守卫：schema ↔ 执行器双向漂移检测（全部注册与注入完成后执行一次）。
   // 「有 schema 无执行器」= 模型调用必报未知工具；「有执行器无 schema」= 工具对
-  // LLM 永久不可见。漂移以 warn 输出，不阻断启动（豁免表见 chat-tool-drift.ts）。
-  try {
-    warnOnChatToolDrift({
-      schemas: getBuiltinAgentChatTools(),
-      registeredToolNames: toolRegistry.list(),
-    });
-  } catch (driftError) {
-    console.warn("[chat-tool-drift] 漂移检测自身异常（忽略，不影响启动）:", driftError);
-  }
+  // LLM 永久不可见。默认告警；TOOL_CONTRACT_STRICT=1 时必须向上抛出并阻断启动。
+  checkChatToolDriftAtStartup({
+    schemas: getBuiltinAgentChatTools(),
+    registeredToolNames: toolRegistry.list(),
+  });
 
   return {
     app,
@@ -8666,7 +8419,6 @@ export async function createAppServices(
     notesService,
     externalChat,
     moodInferenceService,
-    morningBriefingScheduler,
     transferWatchService,
     deviceRegistry,
     devicePairingService,

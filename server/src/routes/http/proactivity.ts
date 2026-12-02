@@ -37,19 +37,16 @@ const ALLOWED_PUSH_PROVIDERS = new Set(["huawei", "jpush", "bark", "webhook"]);
 /** 用户语义化反馈动作（一键"太多了/别推这个"直通频控与静音表） */
 const ALLOWED_FEEDBACK_ACTIONS = new Set(["too_many", "mute_topic", "resume_topic", "like"]);
 
-/** 允许被反馈静音的触达类别：与抑制表路由白名单对齐 + 简报系 kind
- *  （greeting 仍被晨间简报 proposalKind 使用，不可删） */
+/** 允许被反馈静音的触达类别：与抑制表路由白名单对齐（greeting 由问候/关怀类提案沿用） */
 const FEEDBACK_SUPPRESSIBLE_KINDS = new Set([
   "greeting",
   "interest_share",
   "interest_alert",
   "followup",
   "task_celebration",
-  "weather_alert",
   "life_reminder",
   "monthly_report",
   "digest",
-  "morning_briefing",
 ]);
 
 export type ProactivityFabricDeps = {

@@ -186,14 +186,7 @@ void main() {
       expect(message.eveningDigest, digest);
     });
 
-    test("早安简报历史透传 messageId 与结构化 briefing（2026-11-29 落聊天流）", () {
-      final Map<String, dynamic> briefing = <String, dynamic>{
-        "appellation": "小王",
-        "todaySchedule": <Map<String, dynamic>>[
-          <String, dynamic>{"title": "站会", "time": "10:00"},
-        ],
-        "narrationText": "早上好，今天有 3 件事。",
-      };
+    test("WAL 里的 morningBriefing 遗留键被忽略：降级为纯文本（2026-12-02 晨报整体下线）", () {
       final ParsedServerHistory parsed = parseServerHistoryMessages(
         raw: <dynamic>[
           <String, dynamic>{
@@ -201,15 +194,18 @@ void main() {
             "text": "早上好，今天有 3 件事。",
             "ts": 1799900000000,
             "messageId": "morning-briefing-2026-11-29",
-            "morningBriefing": briefing,
+            "morningBriefing": <String, dynamic>{
+              "appellation": "小王",
+              "narrationText": "早上好，今天有 3 件事。",
+            },
           },
         ],
         sessionKey: "actor-1",
       );
       final ChatMessage message = parsed.messages.single;
+      // 历史行仍在（文本气泡），只是不再以简报卡形态还原
       expect(message.messageId, "morning-briefing-2026-11-29");
-      expect(message.contentType, "morning_briefing");
-      expect(message.morningBriefing, briefing);
+      expect(message.contentType, "text");
     });
 
     test("user item 透传 clientMessageId；user 的 bubbles 字段被忽略", () {

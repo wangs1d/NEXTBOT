@@ -19,7 +19,7 @@ import {
 } from "../src/services/user-personalization/appellation.js";
 
 test("resolvePoliteAppellation: 用户指定的称呼最优先（可称/叫我/昵称）", () => {
-  // 晨报接口 docstring 的原始示例：大名 + 括号偏好 → 必须取「王哥」而不是大名
+  // 原始示例：大名 + 括号偏好 → 必须取「王哥」而不是大名
   assert.equal(
     resolvePoliteAppellation("王铭川（可称\"王哥\"）；自称「小弟」"),
     "王哥",

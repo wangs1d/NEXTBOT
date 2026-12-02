@@ -22,7 +22,6 @@ import "display_effects/compare_slider.dart";
 import "display_effects/display_effects.dart";
 import "display_effects/soft_icon_chip.dart";
 import "media_gallery.dart";
-import "morning_briefing_card.dart";
 import "reminder_confirm_card.dart";
 import "ride_hailing_card.dart";
 import "travel_guide_select_card.dart";
@@ -224,18 +223,6 @@ class AgentResultCard extends StatelessWidget {
           return ReminderConfirmCard(data: data, cs: cs);
         case "permission_request":
           return _PermissionRequestCard(data: data, cs: cs);
-        case "morning_briefing":
-          // 简报卡（岛上条目退役后简报的聊天流落点）：extra 携带原始简报
-          // 载荷，渲染复用 MorningBriefingCard（与兜底 Dialog 同一组件）。
-          final Map<String, dynamic>? extra = data.extra;
-          final Map<String, dynamic> briefingPayload =
-              (extra?["briefing"] as Map<String, dynamic>?) ??
-                  const <String, dynamic>{};
-          return _MorningBriefingChatCard(
-            briefing: briefingPayload,
-            modeLabel: extra?["modeLabel"]?.toString(),
-            cs: cs,
-          );
         default:
           return _SpecializedCard(data: data, cs: cs);
       }
@@ -2538,41 +2525,6 @@ class _SideHeader extends StatelessWidget {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-      ),
-    );
-  }
-}
-
-/// 简报卡在聊天流里的容器（morning_briefing cardType）。
-///
-/// 内容复用 [MorningBriefingCard]（与兜底 Dialog 同一组件，视觉一致）；
-/// 外层限宽到聊天气泡密度，避免宽屏拉成横幅。
-class _MorningBriefingChatCard extends StatelessWidget {
-  const _MorningBriefingChatCard({
-    required this.briefing,
-    required this.cs,
-    this.modeLabel,
-  });
-
-  final Map<String, dynamic> briefing;
-  final ColorScheme cs;
-  final String? modeLabel;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      constraints: BoxConstraints(maxWidth: CardMetrics.maxWidth(context)),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: cs.outline.withValues(alpha: 0.22)),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(10),
-        child: MorningBriefingCard(
-          briefing: briefing,
-          modeLabel: modeLabel,
-        ),
       ),
     );
   }

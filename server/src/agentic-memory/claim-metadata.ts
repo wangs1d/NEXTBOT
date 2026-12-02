@@ -67,6 +67,26 @@ export function independentEvidenceCount(metadata: ClaimMetadata): number {
   return new Set(metadata.evidence.map((e) => e.sourceEventId)).size;
 }
 
+/** Exact source detachment, never fuzzy text erasure. A merged claim survives
+ * only while independently supported. Do not silently widen a quoted scope
+ * when its only supporting source is removed. */
+export function detachClaimSources(
+  claim: { sourceRef: string | null; metadata?: ClaimMetadata },
+  sourceRefs: ReadonlySet<string>,
+): { affected: boolean; remove: boolean; sourceRef: string | null; metadata: ClaimMetadata } {
+  const metadata = claim.metadata ?? readClaimMetadata(null);
+  const removed = metadata.evidence.filter((item) => sourceRefs.has(item.sourceRef));
+  const evidence = metadata.evidence.filter((item) => !sourceRefs.has(item.sourceRef));
+  const primaryRemoved = sourceRefs.has(claim.sourceRef ?? "");
+  const affected = primaryRemoved || removed.length > 0;
+  const quotedScope = metadata.scope?.startsWith("原话限定：") ? metadata.scope.slice("原话限定：".length) : null;
+  const scopeLost = !!quotedScope && removed.some((item) => item.quote.startsWith(quotedScope)) &&
+    !evidence.some((item) => item.quote.startsWith(quotedScope));
+  const remove = affected && (scopeLost || (metadata.evidence.length > 0 ? evidence.length === 0 : primaryRemoved));
+  return { affected, remove, sourceRef: primaryRemoved ? evidence[0]?.sourceRef ?? null : claim.sourceRef,
+    metadata: { ...metadata, evidence } };
+}
+
 export function contentRevision(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 20);
 }

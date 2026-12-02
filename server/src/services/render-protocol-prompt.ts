@@ -41,7 +41,7 @@ export const RENDER_PROTOCOL_PROMPT = `【回复展示形式协议】
 
 二、整体形态声明（放在回复最前面、单独一行；服务端会剥掉，用户看不到这行字）：
 [RENDER_HINT:structured] —— 回复是条理清晰的多段结构（有分级标题/列表/表格），按富文本排版渲染
-[RENDER_HINT:brief] —— 回复是简报形态（晨报/日报/多板块汇总），按简报版式渲染
+[RENDER_HINT:brief] —— 回复是简报形态（日报/多板块汇总），按简报版式渲染
 
 structured 形态排版范式（正文按 markdown 富文本渲染，长内容照此组织）：
 - 用 ## 划分主要板块，标题用短句、可配一个 emoji（如「## 📅 行程安排」），### 作小节；

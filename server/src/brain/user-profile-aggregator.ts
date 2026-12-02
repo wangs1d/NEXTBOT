@@ -517,6 +517,7 @@ export class UserProfileAggregator {
   async reconcileProfileFieldAuthority(
     actorId: string,
     memorySync?: ProfileAuthorityDeps["memorySync"],
+    forgottenFields?: readonly string[],
   ): Promise<ProfileAuthorityReport> {
     return this.runSerialized(actorId, async () => {
       const { getMemoryComponents } = await import("../agentic-memory/index.js");
@@ -524,6 +525,7 @@ export class UserProfileAggregator {
         profileStore: this.store,
         factStore: getMemoryComponents().factStore,
         memorySync: memorySync ?? null,
+        forgottenFields,
       });
     });
   }

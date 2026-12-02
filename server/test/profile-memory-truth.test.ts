@@ -8,7 +8,7 @@ import { UserUnderstandingStore } from "../src/agentic-memory/user-understanding
 import type { UnifiedExtraction } from "../src/agentic-memory/unified-extractor.js";
 import { compileMemoryContext } from "../src/agent/memory-context-compiler.js";
 import { factCandidate, type MemoryContextCandidate } from "../src/agent/memory-context-candidate.js";
-import { cosineSimilarity, rankProfileCandidates, resetProfileContextRecallForTest, validProfileRecallPacket, profileRecallRevision, type ProfileRecallPacket } from "../src/brain/profile-context-recall.js";
+import { cosineSimilarity, rankProfileCandidates, resetProfileContextRecallForTest, validProfileRecallPacket, profileRecallRevision, profileEmbeddingRevision, type ProfileRecallPacket } from "../src/brain/profile-context-recall.js";
 import { deriveMemoryNeeds, requestedProfileTimes, sensitiveMemoryAllowed } from "../src/agent/memory-needs.js";
 import { registerMemoryComponents } from "../src/agentic-memory/index.js";
 import { PromptContextBuilder } from "../src/agent/prompt-context-builder.js";
@@ -40,6 +40,7 @@ test("claim 层：锚定通过的归一 claim 入库，原话保留为溯源；�
   assert.ok(ok.memories[0]!.startsWith("用户偏好美式咖啡"), "有 claim 时以归一陈述开头");
   assert.ok(ok.memories[0]!.includes("我平时喝美式"), "原话必须仍在同一条里，保证可溯源");
   assert.equal(ok.memoryEvidence?.[0]?.claim, "用户偏好美式咖啡");
+  assert.equal(ok.memoryEvidence?.[0]?.metadata?.epistemicStatus, "inferred");
 
   // ② 漂移：claim 引入原话没有的实体（拿铁），最长公共子串不足 → 丢弃回退引用形态
   const drift = groundUnifiedExtraction({
@@ -179,7 +180,7 @@ test("request packet isolation and revision checks prevent stale or cross-sessio
   registerMemoryComponents({ factStore });
   try {
     const fact = factStore.applyFact({ actorId: "u", field: "职业", value: "开发者", confidence: 0.9, metadata: metadata("job") })!.fact;
-    const packet: ProfileRecallPacket = { key: "test", actorId: "u", sessionId: "a", query: "给我推荐一本书", revision: profileRecallRevision("u"), model: "test", at: Date.now(), candidates: [factCandidate(fact, 0.9, "semantic")] };
+    const packet: ProfileRecallPacket = { key: "test", actorId: "u", sessionId: "a", query: "给我推荐一本书", revision: profileRecallRevision("u"), model: profileEmbeddingRevision(), at: Date.now(), candidates: [factCandidate(fact, 0.9, "semantic")] };
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "a"), true);
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "b"), false);
     const builder = new PromptContextBuilder({ agentMemorySyncService: null, worldService: null, skillManager: null, virtualPhoneService: null });
@@ -190,6 +191,24 @@ test("request packet isolation and revision checks prevent stale or cross-sessio
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "a"), false);
     assert.ok(!(assemble("a").memoryCurrentState ?? "").includes("开发者"));
   } finally { registerMemoryComponents({ factStore: undefined }); db.close(); }
+});
+
+test("embedding revision and packet age are revalidated before prompt compilation", () => {
+  const previous = process.env.AGENT_MEMORY_EMBEDDING_REVISION;
+  try {
+    process.env.AGENT_MEMORY_EMBEDDING_REVISION = "test-vector-space-v1";
+    const packet: ProfileRecallPacket = { key: "test-model", actorId: "u", sessionId: "s", query: "给我推荐一本书",
+      revision: profileRecallRevision("u"), model: profileEmbeddingRevision(), at: Date.now(), candidates: [] };
+    assert.equal(validProfileRecallPacket(packet, "u", packet.query, "s"), true);
+    assert.equal(validProfileRecallPacket({ ...packet, at: Date.now() - 30_001 }, "u", packet.query, "s"), false);
+    assert.equal(validProfileRecallPacket({ ...packet, at: Date.now() + 60_000 }, "u", packet.query, "s"), false);
+    assert.equal(validProfileRecallPacket({ ...packet, model: "another-vector-space" }, "u", packet.query, "s"), false);
+    process.env.AGENT_MEMORY_EMBEDDING_REVISION = "test-vector-space-v2";
+    assert.equal(validProfileRecallPacket(packet, "u", packet.query, "s"), false);
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_MEMORY_EMBEDDING_REVISION;
+    else process.env.AGENT_MEMORY_EMBEDDING_REVISION = previous;
+  }
 });
 
 test("sensitive domains require direct user topic; implicit tasks can request nonsensitive personalization", () => {
@@ -231,6 +250,21 @@ test("narrative quotations cannot launder rejected profile assertions or trigger
   assert.deepEqual(prepareMemoryWrite("u", "chat:test", "今天很开心", invented).extraction?.memories, []);
 });
 
+test("a shared word cannot launder a rejected or high-risk claim through narrative or understanding", () => {
+  for (const quote of ["我不住上海", "我朋友住上海", "如果我住上海", "我计划搬去上海", "我以前住上海", "我住上海吗？", "我喜欢上海"]) {
+    const result = groundUnifiedExtraction({
+      ...extraction([{ field: "居住地", value: "上海", temporal: "current", evidenceQuote: quote }]),
+      memories: ["用户住在上海"],
+      memoryEvidence: [{ text: "用户住在上海", claim: "用户住在上海", evidenceQuote: quote }],
+      understandings: [{ topic: "居住地", note: "用户住在上海", kind: "literal", evidenceQuote: quote }],
+    }, quote);
+    assert.equal(result.facts.length, 0, quote);
+    assert.equal(result.memoryEvidence?.[0]?.claim, undefined, quote);
+    assert.ok(result.memories.every((memory) => memory.startsWith("用户原话：")), quote);
+    assert.ok(result.understandings.every((item) => item.metadata?.verification === "needs_review"), quote);
+  }
+});
+
 test("correction, referent, follow-up and forget products each require actual user evidence", () => {
   const result = groundUnifiedExtraction({ ...extraction(), corrections: [{ oldClaim: "旧工作", newClaim: "新工作" }],
     referents: [{ role: "老婆", name: "虚构人" }], followUps: [{ event: "用户明天面试" }], forget: ["职业"] }, "今天很开心");
@@ -265,7 +299,7 @@ test("profile-only writes/deletion and suppression changes invalidate request pa
     const store = new UserProfileStore();
     const profile = "# 用户画像\n\n## 兴趣与习惯\n\n- 爱好：游泳\n";
     await store.write("u", profile);
-    const packet: ProfileRecallPacket = { key: "test", actorId: "u", sessionId: "s", query: "我的爱好", revision: profileRecallRevision("u"), model: "test", at: Date.now(), candidates: [] };
+    const packet: ProfileRecallPacket = { key: "test", actorId: "u", sessionId: "s", query: "我的爱好", revision: profileRecallRevision("u"), model: profileEmbeddingRevision(), at: Date.now(), candidates: [] };
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "s"), true);
     await touchProfileLines("u", profile, ["爱好：游泳"], new Map([["爱好：游泳", metadata("e1")]]));
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "s"), false);

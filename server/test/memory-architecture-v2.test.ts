@@ -4,13 +4,16 @@ import Database from "better-sqlite3";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { StructuredFactStore } from "../src/agentic-memory/structured-fact-store.js";
 import { UserUnderstandingStore } from "../src/agentic-memory/user-understanding-store.js";
 import { MemoryProjectionOutbox } from "../src/agentic-memory/memory-projection-outbox.js";
 import { listActorIndex, resolveForgetClosure } from "../src/agentic-memory/memory-forget-closure.js";
 import { ProvenanceService } from "../src/agentic-memory/provenance.js";
 import { AgenticLedger } from "../src/agentic-memory/ledger.js";
-import { MemoryLifecycleService, executeMemoryLifecycleAction, type MemoryLifecycleExecutionContext } from "../src/agentic-memory/memory-lifecycle-controller.js";
+import { MemoryLifecycleService, executeMemoryLifecycleAction, planMemoryLifecycle, type MemoryLifecycleExecutionContext } from "../src/agentic-memory/memory-lifecycle-controller.js";
+import { detachClaimSources, makeEvidence, type ClaimMetadata } from "../src/agentic-memory/claim-metadata.js";
 import { MemoryLifecycleOpStore } from "../src/agentic-memory/memory-lifecycle-ops.js";
 import { LifeModelStore } from "../src/agentic-memory/life-model-store.js";
 import { MemoryExperienceLearningLoop } from "../src/brain/memory-cognitive/memory-experience-learning-loop.js";
@@ -74,6 +77,95 @@ test("outbox pause drains live actor work and prevents later projections during 
     outbox.purgeActor("a"); outbox.resumeActor("a");
     assert.equal(outbox.pending(), 0);
   } finally { db.close(); }
+});
+
+test("failed in-flight projection cannot strand actor pause or prevent retry after resume", async () => {
+  const db = new Database(":memory:"), outbox = new MemoryProjectionOutbox(db);
+  try {
+    outbox.enqueue("a", { private: "retry" });
+    let release!: () => void, started!: () => void;
+    const signal = new Promise<void>((resolve) => { started = resolve; });
+    const drain = outbox.drain(async () => { started(); await new Promise<void>((resolve) => { release = resolve; }); throw new Error("offline"); }, 100, 1000);
+    await signal;
+    const paused = outbox.pauseActor("a");
+    release(); await paused; await drain;
+    assert.equal(outbox.pending("a"), 1);
+    assert.equal(await outbox.drain(async () => {}, 100, 3000), 0);
+    outbox.resumeActor("a");
+    assert.equal(await outbox.drain(async () => {}, 100, 3000), 1);
+  } finally { db.close(); }
+});
+
+function grounded(sourceRef: string, quote: string): ClaimMetadata {
+  return { epistemicStatus: "self_reported", verification: "grounded",
+    evidence: [makeEvidence({ id: `event:${sourceRef}`, sourceRef, text: quote }, quote)!] };
+}
+
+test("source erasure detaches secondary evidence and redacts current and previous job snapshots", () => {
+  const db = new Database(":memory:"), facts = new StructuredFactStore(db);
+  try {
+    const first = { actorId: "a", field: "职业", value: "教师", sourceRef: "primary",
+      observedAt: "2026-01-01T00:00:00.000Z", metadata: grounded("primary", "我是一名教师，主要教数学") };
+    facts.applyFact(first);
+    const merged = facts.applyFact({ ...first, sourceRef: "secondary", metadata: grounded("secondary", "独立确认私密引文：我的职业仍是教师") })!.fact;
+    assert.equal(merged.metadata?.evidence.length, 2);
+    assert.equal(facts.factsForSources("a", ["secondary"]).length, 1);
+    facts.applyFact({ actorId: "a", field: "职业", value: "工程师", sourceRef: "current", confidence: 1 });
+    assert.equal(facts.forgetSources("a", ["secondary"]), 0);
+    const previous = facts.factsForSources("a", ["primary"])[0]!;
+    assert.equal(previous.metadata?.evidence.length, 1);
+    assert.equal(facts.getFact("a", "职业")?.value, "工程师");
+    const payloads = (db.prepare("SELECT payload FROM memory_projection_outbox").all() as Array<{ payload: string }>).map((row) => row.payload).join("\n");
+    assert.ok(!payloads.includes("独立确认私密引文")); assert.ok(!payloads.includes('"sourceRef":"secondary"'));
+  } finally { db.close(); }
+});
+
+test("forgetting primary evidence preserves independent facts and understanding without stale quotations", () => {
+  const db = new Database(":memory:"), facts = new StructuredFactStore(db), notes = new UserUnderstandingStore(db);
+  try {
+    const input = { actorId: "a", field: "职业", value: "教师", sourceRef: "s1", metadata: grounded("s1", "私密原话一：我在学校当教师"), observedAt: "2026-01-01T00:00:00.000Z" };
+    facts.applyFact(input);
+    const merged = facts.applyFact({ ...input, sourceRef: "s2", metadata: grounded("s2", "独立原话二：我是一名教师") })!.fact;
+    notes.applyUnderstanding({ actorId: "a", topic: "职业", note: "用户职业为教师（原话：私密原话一）", kind: "literal", sourceRef: "s1", metadata: input.metadata });
+    notes.applyUnderstanding({ actorId: "a", topic: "职业", note: "用户职业为教师（原话：独立原话二）", kind: "literal", sourceRef: "s2", metadata: grounded("s2", "独立原话二：我是一名教师") });
+    assert.equal(facts.forgetSources("a", ["s1"]), 0); assert.equal(notes.forgetSources("a", ["s1"]), 0);
+    const survivor = facts.getFact("a", "职业")!;
+    assert.equal(survivor.sourceRef, "s2"); assert.equal(survivor.confirmCount, 1);
+    assert.equal(facts.isProjectionCurrent(merged), false, "evidence-only revision invalidates old snapshots even with identical timestamps");
+    assert.equal(notes.getActiveUnderstandings("a")[0]?.note, "用户职业为教师");
+    assert.equal(notes.getActiveUnderstandings("a")[0]?.sourceRef, "s2");
+    assert.ok(!JSON.stringify(db.prepare("SELECT * FROM memory_projection_outbox").all()).includes("私密原话一"));
+    assert.equal(facts.forgetSources("a", ["s2"]), 1); assert.equal(notes.forgetSources("a", ["s2"]), 1);
+    assert.equal(facts.projections.pending(), 0);
+  } finally { db.close(); }
+});
+
+test("detaching evidence never silently broadens a source-only quoted scope", () => {
+  const one = grounded("s1", "工作的时候我喜欢安静"), two = grounded("s2", "聊天的时候我喜欢安静");
+  const claim = { sourceRef: "s1", metadata: { ...one, scope: "原话限定：工作的时候我喜欢安静", evidence: [...one.evidence, ...two.evidence] } };
+  assert.equal(detachClaimSources(claim, new Set(["s1"])).remove, true);
+  assert.equal(detachClaimSources(claim, new Set(["s2"])).remove, false);
+});
+
+test("direct authority writers reject forgotten source and evidence identities, actor scoped", () => {
+  const db = new Database(":memory:"), facts = new StructuredFactStore(db), notes = new UserUnderstandingStore(db), suppression = new MemorySuppressionStore(db);
+  setMemorySuppressionStoreForTests(suppression);
+  try {
+    const before = suppression.getRevision("a");
+    suppression.rememberIdentity("a", "source", "forgotten");
+    assert.notEqual(suppression.getRevision("a"), before);
+    assert.equal(facts.applyFact({ actorId: "a", field: "职业", value: "教师", sourceRef: "forgotten" }), null);
+    assert.equal(facts.applyFact({ actorId: "a", field: "职业", value: "教师", sourceRef: "fresh", metadata: grounded("forgotten", "我是一名教师") }), null);
+    assert.equal(notes.applyUnderstanding({ actorId: "a", topic: "工作", note: "用户职业为教师", sourceRef: "forgotten" }), null);
+    assert.equal(notes.applyUnderstanding({ actorId: "a", topic: "工作", note: "用户职业为教师", sourceRef: "fresh", metadata: grounded("forgotten", "我是一名教师") }), null);
+    assert.ok(facts.applyFact({ actorId: "b", field: "职业", value: "教师", sourceRef: "forgotten" }));
+    assert.equal(facts.projections.pending("a"), 0);
+  } finally { setMemorySuppressionStoreForTests(null); db.close(); }
+});
+
+test("lifecycle rejects empty actor and empty source instead of planning broad erasure", () => {
+  assert.throws(() => planMemoryLifecycle({ actorId: " ", intent: "forget", target: { kind: "source_ref", sourceRef: "s" } }), /actor/);
+  assert.throws(() => planMemoryLifecycle({ actorId: "a", intent: "forget", target: { kind: "source_ref", sourceRef: " " } }), /sourceRef/);
 });
 
 test("source erasure removes history and private job copies, preserving independent new authority", () => {
@@ -168,6 +260,9 @@ test("last forgotten fact removes only its explicit profile projection, not unre
   const next = projectProfileMarkdown(md, [], ["职业"]);
   assert.ok(!next.includes("教师")); assert.ok(next.includes("小王")); assert.ok(next.includes("喜欢读书"));
   assert.equal(projectProfileMarkdown(md, []), md);
+  const legacy = "## 基本信息\n- 居住地：杭州\n\n## 居住与位置\n- 居住地：杭州\n\n## 兴趣\n- 喜欢读书";
+  const cleared = projectProfileMarkdown(legacy, [], ["居住地"]);
+  assert.ok(!cleared.includes("杭州")); assert.ok(cleared.includes("喜欢读书"));
 });
 
 test("identity forget barrier prevents source replay and stale FTS recall", () => {
@@ -310,4 +405,103 @@ test("offline erasure inventory detects JSON graph ownership instead of false cl
     assert.equal(inventorySqliteErasure(db, "a")[0]?.rows, 1);
     assert.throws(() => eraseActorSqlite(db, "a"), /Unrecognized/);
   } finally { db.close(); }
+});
+
+test("source forget drains a live profile projection without actor-lock deadlock or stale profile resurrection", { timeout: 5000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "memory-forget-race-")), db = new Database(":memory:");
+  const facts = new StructuredFactStore(db), suppression = new MemorySuppressionStore(db);
+  try {
+    facts.applyFact({ actorId: "a", field: "职业", value: "教师", sourceRef: "s" });
+    const index = new SqliteMemoryIndex(join(dir, "index.db"), "offline-race");
+    const context: MemoryLifecycleExecutionContext = { components: { ...getMemoryComponents(), factStore: facts },
+      runtime: { memory: index, lifecycle: new AgenticMemoryLifecycleService(index) }, suppression, graph: null };
+    let profile = "", signalPause!: () => void, signalStarted!: () => void, release!: () => void;
+    const atPause = new Promise<void>((resolve) => { signalPause = resolve; });
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const service = new MemoryLifecycleService(new MemoryLifecycleOpStore(db), async (action, plan) => {
+      if (action.id === "forget:facts") signalPause();
+      if (action.store === "profile") { profile = facts.getFact("a", "职业")?.value ?? ""; return { reconciled: true }; }
+      return executeMemoryLifecycleAction(action, plan, context);
+    });
+    let handoff: Promise<unknown> | undefined;
+    const drain = facts.projections.drain(async ({ id, payload }) => {
+      if (!facts.isProjectionCurrent(payload.fact)) return;
+      signalStarted(); await blocked;
+      profile = payload.fact.value;
+      // Same durable, non-blocking handoff used by the bootstrap consumer.
+      if (!facts.isProjectionCurrent(payload.fact)) return;
+      const plan = service.enqueue({ opId: `fact-projection:${id}`, actorId: "a", intent: "supersede",
+        target: { kind: "fact_field", field: "职业", newValue: "教师", previousValues: [] } });
+      handoff = service.replay(plan.opId);
+    });
+    await started;
+    const forgetting = service.execute({ actorId: "a", intent: "forget", target: { kind: "source_ref", sourceRef: "s" } });
+    await atPause; release();
+    await Promise.all([drain, forgetting]); await handoff;
+    assert.equal(profile, ""); assert.equal(facts.getFact("a", "职业"), null);
+    assert.equal(facts.projections.pending("a"), 0);
+    assert.ok(suppression.isIdentityForgotten("a", "source", "s"));
+  } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("deleting a mixed-source graph projection requeues surviving authority and excludes third-party profile fields", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "memory-reprojection-")), db = new Database(":memory:");
+  const facts = new StructuredFactStore(db), suppression = new MemorySuppressionStore(db);
+  try {
+    const input = { actorId: "a", field: "活动偏好", value: "用户周末喜欢去户外徒步", category: "tail:preference", sourceRef: "s1", metadata: grounded("s1", "我周末喜欢去户外徒步") };
+    const fact = facts.applyFact(input)!.fact;
+    facts.applyFact({ ...input, sourceRef: "s2", metadata: grounded("s2", "我也确认周末喜欢去户外徒步") });
+    facts.applyFact({ actorId: "a", entity: "妹妹", field: "职业", value: "教师", sourceRef: "s1" });
+    const index = new SqliteMemoryIndex(join(dir, "index.db"), "offline-reprojection"), deleted: string[] = [];
+    const context: MemoryLifecycleExecutionContext = { components: { ...getMemoryComponents(), factStore: facts },
+      runtime: { memory: index, lifecycle: new AgenticMemoryLifecycleService(index) }, suppression,
+      graph: { getAllNodes: () => [{ id: "g1", metadata: { tailFactId: fact.id, sourceRef: "s1" } }],
+        forgetNodeClosure: (_actor, ids) => { deleted.push(...ids); return ids.length; }, async flushPersistence() {}, forgetField: () => 0, forgetMatching: () => 0 } };
+    const service = new MemoryLifecycleService(new MemoryLifecycleOpStore(db), async (action, plan) => {
+      if (action.store === "profile") return { reconciled: true };
+      if (action.store === "graph") {
+        // Simulate the earlier clean projection being consumed before graph invalidation.
+        await facts.projections.drain(async () => {});
+        assert.equal(facts.projections.pending("a"), 0);
+      }
+      return executeMemoryLifecycleAction(action, plan, context);
+    });
+    const result = await service.execute({ actorId: "a", intent: "forget", target: { kind: "source_ref", sourceRef: "s1" } });
+    const closure = result.actions["resolve:closure"] as { factFields: string[] };
+    assert.ok(!closure.factFields.includes("职业")); assert.deepEqual(deleted, ["g1"]);
+    assert.equal(facts.projections.pending("a"), 1);
+    assert.equal(facts.getTailFacts("a")[0]?.sourceRef, "s2");
+  } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("erasure CLI defaults to read-only and requires explicit offline actor confirmation before applying", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "memory-erasure-cli-"));
+  const path = join(dir, "synthetic.db"), script = new URL("../scripts/erase-memory-sqlite.ts", import.meta.url);
+  const run = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", fileURLToPath(script), `--db=${path}`, "--actor=a", ...args], { encoding: "utf8", windowsHide: true });
+  try {
+    let db = new Database(path);
+    const facts = new StructuredFactStore(db);
+    facts.applyFact({ actorId: "a", field: "职业", value: "教师" });
+    facts.applyFact({ actorId: "b", field: "职业", value: "工程师" });
+    db.close();
+    const preview = run();
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).mode, "read-only-dry-run");
+    assert.ok(!preview.stdout.includes("教师"));
+    const refused = run("--apply", "--confirm-actor=a");
+    assert.notEqual(refused.status, 0); assert.match(refused.stderr, /offline-maintenance/);
+    db = new Database(path);
+    assert.equal((db.prepare("SELECT count(*) AS n FROM structured_facts WHERE actor_id='a'").get() as { n: number }).n, 1);
+    db.close();
+    const erased = run("--apply", "--offline-maintenance", "--confirm-actor=a");
+    assert.equal(erased.status, 0, erased.stderr);
+    assert.deepEqual(JSON.parse(erased.stdout).result.remaining, []);
+    db = new Database(path);
+    try {
+      assert.equal((db.prepare("SELECT count(*) AS n FROM structured_facts WHERE actor_id='a'").get() as { n: number }).n, 0);
+      assert.equal((db.prepare("SELECT count(*) AS n FROM structured_facts WHERE actor_id='b'").get() as { n: number }).n, 1);
+      assert.ok(db.prepare("SELECT 1 FROM memory_actor_clear_barriers WHERE actor_id='a'").get());
+    } finally { db.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

@@ -25,7 +25,6 @@ import "message_body_renderer.dart";
 import "followup_bubbles.dart";
 import "agent_result_card.dart";
 import "evening_digest_card.dart";
-import "morning_briefing_card.dart";
 import "plan_steps_card.dart";
 import "mood_driven_emotion_ball.dart";
 import "chat_suggestions.dart";
@@ -2731,9 +2730,6 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
     final bool isEveningDigest =
         widget.mainMessage.contentType == "evening_digest" &&
             widget.mainMessage.eveningDigest != null;
-    final bool isMorningBriefing =
-        widget.mainMessage.contentType == "morning_briefing" &&
-            widget.mainMessage.morningBriefing != null;
     final bool isVoiceMessage = widget.mainMessage.contentType == "audio" &&
         widget.mainMessage.attachments.any(
             (MessageAttachment a) => a.type == MessageAttachmentType.audio);
@@ -2751,13 +2747,6 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
       bubble = ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 440),
         child: EveningDigestCard(digest: widget.mainMessage.eveningDigest!),
-      );
-    } else if (isMorningBriefing) {
-      // 早安简报卡（2026-11-29 落聊天流定稿）：晨报不再只走桌面悬浮窗/
-      // 通知弹窗，对话流里有一张同款卡作为内容真相源；弹窗只是提醒面。
-      bubble = ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: MorningBriefingCard(briefing: widget.mainMessage.morningBriefing!),
       );
     } else if (isVoiceMessage) {
       final MessageAttachment audio = widget.mainMessage.attachments.firstWhere(

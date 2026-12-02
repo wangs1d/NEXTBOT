@@ -13,8 +13,8 @@ import { join } from "node:path";
 import { readJson, writeJson } from "../proactivity/persist-file.js";
 import type { BillParcelCategory } from "./bill-parcel-classifier.js";
 
-/** 来源 */
-export type BillParcelSource = "sms" | "email" | "notification" | "other";
+/** 来源（csv = 用户自助导入的支付宝/微信账单文件，2026-12-02） */
+export type BillParcelSource = "sms" | "email" | "notification" | "csv" | "other";
 
 /** 台账条目 */
 export type BillParcelEntry = {

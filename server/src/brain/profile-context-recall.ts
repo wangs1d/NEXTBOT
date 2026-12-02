@@ -23,6 +23,7 @@ const packets = new Map<string, ProfileRecallPacket>();
 const vectors = new Map<string, number[]>();
 const inFlight = new Map<string, Promise<ProfileRecallPacket | undefined>>();
 const TTL = 30_000;
+// Packets are scoped to both canonical data and the active vector space.
 const MAX_PACKETS = 128;
 const MAX_VECTORS = 2048;
 
@@ -107,7 +108,7 @@ export async function rankProfileCandidates(
     const ranked = eligible.filter((item) => !item.required).sort((a, b) => b.scores[need]! - a.scores[need]!);
     const best = ranked[0];
     const margin = best && ranked[1] ? best.scores[need]! - ranked[1].scores[need]! : 1;
-    if (best && margin >= 0.035 && selected.size < topK) selected.set(best.id, best);
+    if (best && best.scores[need]! >= (options.minScore ?? 0.58) && margin >= 0.035 && selected.size < topK) selected.set(best.id, best);
   }
   return [...selected.values()].slice(0, topK);
 }
@@ -116,6 +117,13 @@ export function profileRecallRevision(actorId: string): string {
   const components = getMemoryComponents();
   return contentRevision([components.factStore?.getRevision(actorId), components.understandingStore?.getRevision(actorId),
     profileFilesRevision(actorId), peekMemorySuppressionStore()?.getRevision(actorId)]);
+}
+
+/** Identifies the vector space; a packet must not survive an embedding/config change. */
+export function profileEmbeddingRevision(): string {
+  const endpoint = getLocalEmbeddingEndpoint();
+  return contentRevision([endpoint?.baseUrl ?? "none", endpoint?.model ?? "unavailable", endpoint?.dims ?? 0,
+    process.env.AGENT_MEMORY_EMBEDDING_REVISION ?? "1"]);
 }
 
 /** Recheck at compilation too: cache validity is not a substitute for admission. */
@@ -136,8 +144,7 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
     if (!query.trim() || !needs.personalized) return undefined;
     const revision = profileRecallRevision(actorId);
     const meta = await readProfileMeta(actorId);
-    const endpoint = getLocalEmbeddingEndpoint();
-    const model = `${endpoint?.baseUrl ?? "none"}:${endpoint?.model ?? "unavailable"}:${endpoint?.dims ?? 0}:${process.env.AGENT_MEMORY_EMBEDDING_REVISION ?? "1"}`;
+    const model = profileEmbeddingRevision();
     const key = contentRevision([actorId, sessionId, query.trim(), revision, model, meta]);
     const cached = packets.get(key);
     if (cached && Date.now() - cached.at < TTL) return cached;
@@ -172,7 +179,7 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
         new Promise<MemoryContextCandidate[]>((resolve) => { timer = setTimeout(() => resolve(admitted.filter((item) => item.required || item.explicit)), 1200); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
       // Do not publish a packet computed across a concurrent canonical write/forget.
-      if (revision !== profileRecallRevision(actorId)) return undefined;
+      if (revision !== profileRecallRevision(actorId) || model !== profileEmbeddingRevision()) return undefined;
       const packet = { key, actorId, sessionId, query: query.trim(), revision, model, at: Date.now(), candidates };
       boundedSet(packets, key, packet, MAX_PACKETS);
       return packet;
@@ -183,7 +190,9 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
 }
 
 export function validProfileRecallPacket(packet: ProfileRecallPacket | undefined, actorId: string, query: string, sessionId = ""): boolean {
-  return !!packet && packet.actorId === actorId && packet.sessionId === sessionId && packet.query === query.trim() && Date.now() - packet.at < TTL && packet.revision === profileRecallRevision(actorId);
+  return !!packet && packet.actorId === actorId && packet.sessionId === sessionId && packet.query === query.trim() &&
+    Date.now() - packet.at >= 0 && Date.now() - packet.at < TTL && packet.revision === profileRecallRevision(actorId) &&
+    packet.model === profileEmbeddingRevision();
 }
 
 export function resetProfileContextRecallForTest(): void { packets.clear(); vectors.clear(); inFlight.clear(); }

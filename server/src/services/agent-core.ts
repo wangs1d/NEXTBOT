@@ -2118,8 +2118,8 @@ if (route.plane === "task") {
     };
     // 画像 query 相关性召回预取（2026-11-12 按需注入根修）：embed 调用是异步的，
     // 而 promptContextBuilder.build() 是同步链——在进入 build 前把本轮 query 的
-    // 画像语义命中算好进缓存，buildUserFactsBlock 内同步读取。失败静默（退化
-    // 为仅字面命中），绝不阻塞消息管线。
+    // 画像语义候选随本次请求传入 build，避免 actor 级邮箱串会话。失败时退化
+    // 为字段直达；预取有时限，不把向量服务的长超时传给消息管线。
     const routeDecision = opts?.routeDecision ? await opts.routeDecision : undefined;
     const recallPlan = ctx.recallPlan ?? planMemoryRecall({
       text,

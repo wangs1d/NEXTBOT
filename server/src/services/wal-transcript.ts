@@ -28,8 +28,6 @@ type WalRawEntry = {
   mediaCards?: unknown[];
   /** 明日预览结构化卡片（2026-11-27）；旧行/非预览轮缺省。 */
   eveningDigest?: unknown;
-  /** 早安简报结构化卡片（2026-11-29 落聊天流定稿）；旧行/非简报轮缺省。 */
-  morningBriefing?: unknown;
   /** 出口补写的真·分绿泡对账数组（2026-11-13）；旧行/非分泡轮缺省。 */
   bubbles?: Array<{ id?: unknown; text?: unknown }>;
   /** 出口补写的用户照片 URL（2026-11-18）；旧行/无图轮缺省。 */
@@ -46,8 +44,6 @@ export type WalTranscriptTurn = {
   mediaCards?: unknown[];
   /** 明日预览结构化卡片，供超长 push / 换设备历史还原。 */
   eveningDigest?: Record<string, unknown>;
-  /** 早安简报结构化卡片（2026-11-29），供换设备历史还原简报卡。 */
-  morningBriefing?: Record<string, unknown>;
   /** 用户随消息发出的照片 URL（2026-11-18），供历史回填真实缩略图。 */
   userImageUrls?: string[];
   /**
@@ -236,13 +232,6 @@ export async function readActorTranscriptFromWal(
         !Array.isArray(entry.eveningDigest)
       ) {
         turn.eveningDigest = entry.eveningDigest as Record<string, unknown>;
-      }
-      if (
-        entry.morningBriefing &&
-        typeof entry.morningBriefing === "object" &&
-        !Array.isArray(entry.morningBriefing)
-      ) {
-        turn.morningBriefing = entry.morningBriefing as Record<string, unknown>;
       }
       if (Array.isArray(entry.userImageUrls) && entry.userImageUrls.length > 0) {
         turn.userImageUrls = entry.userImageUrls.filter(

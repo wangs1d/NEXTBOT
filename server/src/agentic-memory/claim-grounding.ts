@@ -14,6 +14,13 @@ const UNCERTAIN_RELATION = /粉丝|开玩笑|比喻|偶像|明星|幻想/;
 const PLANNED = /打算|计划|准备搬|将要|下个?月|明年|以后要|想搬|要搬/;
 const PAST = /以前|曾经|过去|原来|小时候|搬走|不再/;
 
+/** A genuine quote does not by itself establish the meaning of a paraphrase. */
+function requiresQuoteOnly(quote: string): boolean {
+  return NON_ASSERTION.test(quote) || UNCERTAIN_RELATION.test(quote) || PLANNED.test(quote) || PAST.test(quote) ||
+    /不是|并非|不住|不叫|不喜欢|不在|没有|没在|别叫|不想|不爱|不喝|不吃/.test(quote) ||
+    /我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(quote);
+}
+
 /** 最长公共子串长度（claim 锚定校验用；串很短，O(n·m) 可接受）。 */
 function longestCommonSubstringLength(a: string, b: string): number {
   if (!a || !b) return 0;
@@ -38,14 +45,14 @@ const CLAIM_MIN_ANCHOR = 2;
 /**
  * 归一 claim 的锚定校验（2026-12-01）。
  *
- * claim 允许换词（「我平时喝美式」→「用户偏好美式」），但不允许引入原话没有的
- * 实体、否定或程度词。判据取保守：与证据句的最长公共子串 ≥2 字符。
- * 完全无关的改写通常连 2 字都撞不上，直接丢弃并回退到引用形态——宁可少一层
- * 归纳，也不要一句无法溯源的漂亮总结。
+ * 先拦截否定、第三方、历史、计划等高风险语境，再要求共同实词锚点。
+ * 这只是保守的漂移检查，不是语义蕴含证明；通过的改写仍属于模型归纳，
+ * 不得因附带真实引文而升级为用户明确自述。
  */
 export function pickAnchoredClaim(claim: string | undefined, quote: string): string {
   const c = (claim ?? "").trim();
   if (c.length < CLAIM_MIN_CHARS || c.length > 120) return "";
+  if (requiresQuoteOnly(quote)) return "";
   if (/^(?:我|你|助手|agent)/i.test(c)) return "";
   const norm = (s: string) => s.toLowerCase().replace(/[\s，。；：、,.;:！!？?「」“”"'（）()]/g, "");
   if (longestCommonSubstringLength(norm(c), norm(quote)) < CLAIM_MIN_ANCHOR) return "";
@@ -144,8 +151,13 @@ export function groundUnifiedExtraction(
   const understandings = extraction.understandings.flatMap((item) => {
     const metadata = groundClaim(item, item.note, sources, item.topic);
     if (!metadata.evidence.length) return [];
-    if (["joke", "fandom", "figurative", "other"].includes(item.kind)) metadata.epistemicStatus = "inferred";
+    // A normalized interpretation is not verbatim self-report, even if its quote is real.
+    if (["joke", "fandom", "figurative", "other"].includes(item.kind) ||
+      normalized(item.note).replace(/^用户/, "我") !== normalized(metadata.evidence[0]!.quote)) metadata.epistemicStatus = "inferred";
     if (item.kind === "other") metadata.verification = "needs_review";
+    if (["literal", "preference", "correction"].includes(item.kind) &&
+      (requiresQuoteOnly(metadata.evidence[0]!.quote) || pending.some((claim) => claim.metadata?.verification === "needs_review" &&
+        claim.metadata.evidence.some((evidence) => evidence.id === metadata.evidence[0]!.id)))) metadata.verification = "needs_review";
     // 2026-12-01 修正：原实现把 literal/preference/correction 的 note **整体替换**成
     // `用户原话：“…”`，理解档案的归一语义（「agent 对这句话的理解」）被消解，且
     // 同义复述因引文逐字不同而 note 不同 → applyUnderstanding 判为「理解修订」，
@@ -213,9 +225,11 @@ export function groundUnifiedExtraction(
     const label = interpretation && ["joke", "fandom", "figurative"].includes(interpretation.kind) ? "〔玩笑/粉丝式/比喻，非真实关系〕" : "";
     // 归一 claim 优先（agent 直接可读的事实句），原话保留在同一条里做溯源；
     // claim 未通过锚定校验时回退到纯引用形态——不牺牲可验证性换取通顺。
-    const claim = pickAnchoredClaim(requested?.claim, quote);
+    const rejectedEvidence = pending.some((item) => item.metadata?.verification === "needs_review" &&
+      item.metadata.evidence.some((evidence) => evidence.id === metadata.evidence[0]!.id));
+    const claim = rejectedEvidence ? "" : pickAnchoredClaim(requested?.claim, quote);
     const text = claim ? `${label}${claim}（原话：“${quote}”）` : `${label}用户原话：“${quote}”`;
-    return [{ text, ...(claim ? { claim } : {}), metadata }];
+    return [{ text, ...(claim ? { claim } : {}), metadata: claim ? { ...metadata, epistemicStatus: "inferred" as const } : metadata }];
   });
   return { ...extraction, groundingApplied: true, facts, understandings: [...understandings, ...pending], profileOps, corrections, referents, followUps, forget,
     memories: [...new Set(memoryEvidence.map((item) => item.text))], memoryEvidence };

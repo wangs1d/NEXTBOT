@@ -32,6 +32,7 @@ export interface ForgetClosure {
   memoryIds: string[];
   graphNodeIds: string[];
   factFields?: string[];
+  factIds?: string[];
   /** Unlinked historical data is never guessed away by fuzzy text matching. */
   limitations: string[];
 }

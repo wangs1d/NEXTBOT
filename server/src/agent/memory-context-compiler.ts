@@ -136,26 +136,6 @@ function withAge(item: string, now: number): string {
   return `${item}（${days > 0 ? `${days} 天前` : "今天"}）`;
 }
 
-function joinWithinBudget(
-  header: string,
-  rule: string,
-  lines: string[],
-  budgetChars: number,
-): string | undefined {
-  if (lines.length === 0) return undefined;
-  const head = `${header}\n${rule}`;
-  const kept: string[] = [];
-  let size = head.length;
-  for (const line of lines) {
-    const rendered = `\n- ${line}`;
-    if (size + rendered.length > budgetChars) continue;
-    kept.push(rendered);
-    size += rendered.length;
-  }
-  if (kept.length === 0) return undefined;
-  return head + kept.join("");
-}
-
 export type CompiledMemoryContext = {
   trace: MemoryCompileTrace;
   memory: AgentPromptMemoryContext;

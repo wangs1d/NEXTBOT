@@ -339,8 +339,6 @@ export const ServerEventType = {
   /** 主 Agent 具身控制：3D 漫游、移动、停驻等（球形机器人身体） */
   AgentEmbodimentCommand: "agent.embodiment.command",
   ErrorEvent: "error.event",
-  /** 晨间简报：调度器到点触发后推送 */
-  MorningBriefing: "morning.briefing",
   /** 晚间 digest（今日回顾+明日预告）：调度器到点触发后推送（Task 15 生活节律） */
   EveningDigest: "evening.digest",
   /**

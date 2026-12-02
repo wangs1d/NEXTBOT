@@ -4,13 +4,13 @@
  * ## 为什么要有这一层（2026-10-22 收编）
  *
  * 上一版把课表存成 ingest 台账里的 `weeklySlot`，等于给课表单开了一套记录：
- * 它不会进 `schedule-sensor` → 世界板 → 晨报，也不会到点提醒。而
+ * 它不会进 `schedule-sensor` → 世界板，也不会到点提醒。而
  * `ScheduleTaskService` 本来就支持 `recurrence: "weekly"` 并有
  * `schedule-recurrence-expand.js` 展开器——"每周三 1-2 节高数"可以原样表达。
  *
  * 所以课表的**真实载体是日程**，台账只留条目做「重传=更新」的去重索引
  * （条目上回写 `scheduleTaskId`）。这样一条上传的课表会自动：
- *   到点提醒（日程自己的提醒链）→ 进「今日安排」→ 被 schedule-sensor 扫进世界板 → 晨报
+ *   到点提醒（日程自己的提醒链）→ 进「今日安排」→ 被 schedule-sensor 扫进世界板 → 明日速览
  *
  * ## 不编日期，但要给一个基准日
  *

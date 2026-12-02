@@ -199,19 +199,6 @@ test("forEvening 只给 L2：明天到期 + 今天已过期（不含今天还没
   assert.deepEqual(overdue.map((i) => i.id), ["ingest:b"]);
 });
 
-test("forMorning 给 L3 + L1，且不含明天的（L2 不在晨报重复）", () => {
-  const svc = radar({
-    ingest: ingestOf([
-      { key: "a", title: "今天截止", dueAt: at(0, 20) },
-      { key: "b", title: "明天截止", dueAt: at(1, 12) },
-      { key: "c", title: "后天截止", dueAt: at(2, 12) },
-    ]),
-  });
-  const { today, soon } = svc.forMorning("s1", "u1");
-  assert.deepEqual(today.map((i) => i.id), ["ingest:a"]);
-  assert.deepEqual(soon.map((i) => i.id), ["ingest:c"]);
-});
-
 test("单档最多 5 条（防卡片被撑爆）", () => {
   const rows = Array.from({ length: 9 }, (_, i) => ({
     key: `m${i}`,

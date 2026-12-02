@@ -48,8 +48,7 @@ import { registerDownloadRoutes } from "./downloads.js";
 import { registerLifeSignalRoutes } from "./life-signals.js";
 import { registerMoodInferenceRoutes } from "./mood-inferences.js";
 import { registerMarketSignalRoutes } from "./market-signals.js";
-import { registerMorningBriefingRoutes } from "./morning-briefing.js";
-import { registerBriefingDeliveryRoutes } from "./briefing-delivery.js";
+import { registerEveningDigestTestRoutes } from "./briefing-test.js";
 import { registerPresenceDetectRoutes } from "./presence-detect.js";
 import { registerProactivitySuppressionRoutes } from "./proactivity-suppression.js";
 import { registerProactivityPipelineRoutes, registerAutonomyRoutes } from "./proactivity.js";
@@ -68,7 +67,6 @@ import { registerUnifiedPaymentRoutes } from "./payment-unified.js";
 import { registerWebpayRoutes } from "./webpay.js";
 import { registerRechargeRoutes } from "./recharge.js";
 import { registerV1GatewayRoutes } from "./v1-gateway.js";
-import { registerBriefingTestRoutes, registerEveningDigestTestRoutes } from "./briefing-test.js";
 import { registerBriefingTtsRoutes } from "./briefing-tts.js";
 import { registerVoiceRealtimeRoutes } from "./voice-realtime.js";
 import { registerUserPreferencesRoutes } from "./user-preferences.js";
@@ -265,58 +263,6 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   if (deps.webhookService && deps.hookBus) {
     registerWebhookRoutes(app, deps.webhookService, deps.hookBus);
   }
-  // 简报天气定位兜底：客户端 GPS（比 IP 准）——实时定位优先，离线回退缓存
-  const briefingClientLocation = deps.locationCoordinator
-    ? async (
-        sessionId: string,
-      ): Promise<
-        | { latitude: number; longitude: number; label?: string; city?: string; timezone?: string }
-        | null
-      > => {
-        const coordinator = deps.locationCoordinator!;
-        const live = await coordinator.requestLocation(
-          sessionId,
-          "morning-briefing:weather",
-        );
-        if (live) return live;
-        return coordinator.getCachedWithTime(sessionId)?.payload ?? null;
-      }
-    : undefined;
-  // 播报稿口语润色（单次小 LLM 调用，ephemeral 不污染会话）：启动简报路由与
-  // 手动预览共用同一份，保证与调度推送路径口径一致；LLM 未启用时服务内回退模板
-  const briefingLlmComplete = deps.externalChat?.isEnabled()
-    ? async (prompt: string) => {
-        let full = "";
-        await deps.externalChat!.streamCompletion(
-          `morning-briefing-${Date.now()}`,
-          { text: prompt },
-          (delta: string) => {
-            full += delta;
-          },
-          undefined,
-          {
-            systemPromptOverride: prompt,
-            ephemeralTurn: true,
-            disableThinking: true,
-            maxThreadMessages: 0,
-          },
-        );
-        return full;
-      }
-    : undefined;
-  registerMorningBriefingRoutes(app, {
-    weatherService: deps.weatherService,
-    weatherPrefsService: deps.weatherPrefsService,
-    scheduleTaskService: deps.scheduleTaskService,
-    // 用户称呼第一事实源：结构化事实库「称呼」字段（与首启向导/聊天面同源；
-    // 绝不回退账号 displayName——那是 agent 的网络名，方向会反）
-    factStore: deps.factStore,
-    // 兜底：记忆同步 KV 的 user_profile「称呼」行
-    agentMemorySyncService: deps.agentMemorySyncService,
-    requestClientLocation: briefingClientLocation,
-    llmComplete: briefingLlmComplete,
-  });
-  registerBriefingDeliveryRoutes(app);
   if (deps.proactivitySuppressionStore) {
     registerProactivitySuppressionRoutes(app, {
       suppressionStore: deps.proactivitySuppressionStore,
@@ -374,17 +320,6 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   // /v1 对话网关（OpenAI 兼容，余额按 token 扣减；单价/模型未配置时端点自报 503）
   registerV1GatewayRoutes(app);
   registerAgentActivityRoutes(app, { activityStore: deps.agentActivityStore, auditTrailService: deps.auditTrailService });
-  registerBriefingTestRoutes(app, {
-    wsConnectionRegistry: deps.wsConnectionRegistry,
-    agentMemorySyncService: deps.agentMemorySyncService,
-    // 手动预览与调度路径同源：天气/日程/笔记依赖必须齐，否则预览永远全空
-    weatherService: deps.weatherService,
-    weatherPrefsService: deps.weatherPrefsService,
-    scheduleTaskService: deps.scheduleTaskService,
-    notesService: deps.notesService,
-    requestClientLocation: briefingClientLocation,
-    llmComplete: briefingLlmComplete,
-  });
   // 明日速览手动触发：与到点自动推送同实例、同 WS 事件，用于验证卡片渲染与文案口径
   registerEveningDigestTestRoutes(app, {
     wsConnectionRegistry: deps.wsConnectionRegistry,

@@ -32,7 +32,12 @@ export class MemoryProjectionOutbox<T = unknown> {
     return row.n;
   }
 
-  async pauseActor(actorId: string): Promise<void> { this.paused.add(actorId); await this.active.get(actorId); }
+  async pauseActor(actorId: string): Promise<void> {
+    this.paused.add(actorId);
+    // Handler failures are already journaled by drain. A failed in-flight task
+    // must not strand a clear operation before its finally/resume path.
+    await this.active.get(actorId)?.catch(() => undefined);
+  }
   resumeActor(actorId: string): void { this.paused.delete(actorId); }
 
   purgeActor(actorId: string): number {

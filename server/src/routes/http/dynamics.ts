@@ -31,6 +31,10 @@ import {
   periodLabel,
 } from "../../services/subscription-audit-service.js";
 import { parsePaymentCsv } from "../../services/subscription-csv-parser.js";
+import {
+  decodeBillFileBytes,
+  parseBillStatement,
+} from "../../services/finance-bill-file-parser.js";
 import type {
   SubscriptionConfirmInput,
   SubscriptionRecord,
@@ -340,6 +344,145 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const entry: BillParcelEntry | null = ledger.setBillType(b.id, actorId, billType);
       if (!entry) return reply.code(404).send({ ok: false, error: "账单不存在或不属于该用户" });
       return { ok: true, entry };
+    },
+  );
+
+  // ─── 账单 CSV 自助导入（2026-12-02「用户自己接入」）────────────────
+  // 支付宝/微信导出的账单文件是这条链唯一官方入口（两家都不开放 API）。
+  // 注意主流现实（钱迹/随手记同款流程）：两家 App 邮件送达的是**带解压密码的
+  // zip 压缩包**，用户要用「微信支付/支付宝」通知里的密码解压出 CSV 再上传——
+  // 客户端要在选到 zip 时明确引导，不能只报「格式不认识」。
+  // 解析用 parseBillStatement（确定性零 LLM：GBK/BOM/说明头/列名/退款与未完成
+  // 交易过滤，见 finance-bill-file-parser），比订阅侧 parsePaymentCsv 多了状态
+  // 过滤——已退款行不再被计成支出。
+  // 两步走：先 parse-csv 预览，用户确认后 import 落账单台账——月报/合计/类目
+  // 全部吃这份数据。台账去重指纹 = 来源|归属|商户|日|金额，同一文件重复导入
+  // 不会翻倍。
+
+  /** 单次导入上限：台账本身 500 条封顶，一次灌 600 笔会把旧历史挤掉 */
+  const BILL_IMPORT_LIMIT = 300;
+
+  /**
+   * 账单请求体上限。默认 Fastify bodyLimit 是 1MB——真账单（一个季度流水）
+   * base64 后轻松超线，会以 413「Request body is too large」失败且文案看不懂，
+   * 这是「导入总是不行」的第一根因；路由级放宽到 16MB（≈12MB 原始文件）。
+   */
+  const BILL_CSV_BODY_LIMIT = 16 * 1024 * 1024;
+
+  /** 校验 CSV 导入请求体；不合法返回错误文案（null = 通过） */
+  function invalidCsvPayload(b: Record<string, unknown> | undefined): string | null {
+    const base64 = String(b?.base64 ?? "").trim();
+    if (!base64) return "base64 必填";
+    if (base64.length > 8_000_000) return "账单文件过大（≤6MB），请按更短的时间段分段导出";
+    return null;
+  }
+
+  /** base64 → 字节 → 文本（GBK/BOM 自动探测）→ 解析账单。 */
+  function parseBillFromBase64(base64: string) {
+    return parseBillStatement(decodeBillFileBytes(Buffer.from(base64, "base64")));
+  }
+
+  /** 解析结果 → 客户端预览行（date 转 ms；只列支出，收入/中性行不进账单台账） */
+  function billPreviewRows(parsed: ReturnType<typeof parseBillStatement>) {
+    return parsed.transactions
+      .filter((t) => t.type === "expense")
+      .map((t) => ({
+        date: Date.parse(t.date),
+        merchant: t.merchant ?? t.description ?? "未知商户",
+        amount: t.amount,
+      }));
+  }
+
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/bills/parse-csv",
+    { bodyLimit: BILL_CSV_BODY_LIMIT },
+    async (request, reply) => {
+      const ledger = deps.billParcelLedger;
+      if (!ledger) return reply.code(503).send({ ok: false, error: "账单台账未启用" });
+      const b = request.body as Record<string, unknown> | undefined;
+      const invalid = invalidCsvPayload(b);
+      if (invalid) return reply.code(400).send({ ok: false, error: invalid });
+      const parsed = parseBillFromBase64(String(b?.base64 ?? ""));
+      if (parsed.source === "unknown") {
+        // 如实回传解析器告警（含「无法识别为支付宝/微信账单导出」），
+        // 客户端直接展示——用户能知道自己是不是选错了文件（比如选了 zip）。
+        return reply.code(400).send({
+          ok: false,
+          error: parsed.warnings[0] ?? "无法识别为支付宝/微信账单导出文件",
+        });
+      }
+      const rows = billPreviewRows(parsed);
+      return {
+        ok: true,
+        platform: parsed.source,
+        transactionsCount: rows.length,
+        // 预览截 200 条：确认弹窗只是让用户知道「读了什么」，不必整月全量下发
+        transactions: rows.slice(0, 200),
+        skippedCount: parsed.skipped.length,
+        warnings: parsed.warnings,
+      };
+    },
+  );
+
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/bills/import",
+    { bodyLimit: BILL_CSV_BODY_LIMIT },
+    async (request, reply) => {
+      const ledger = deps.billParcelLedger;
+      if (!ledger) return reply.code(503).send({ ok: false, error: "账单台账未启用" });
+      const b = request.body as Record<string, unknown> | undefined;
+      const invalid = invalidCsvPayload(b);
+      if (invalid) return reply.code(400).send({ ok: false, error: invalid });
+      // 导入端点服务端重解析（不信任客户端回传的条目列表）：同一解析器、同一结果
+      const parsed = parseBillFromBase64(String(b?.base64 ?? ""));
+      if (parsed.source === "unknown") {
+        return reply.code(400).send({
+          ok: false,
+          error: parsed.warnings[0] ?? "无法识别为支付宝/微信账单导出文件",
+        });
+      }
+      const rows = billPreviewRows(parsed);
+      if (rows.length === 0) {
+        return reply.code(400).send({ ok: false, error: "账单里没有可导入的支出交易" });
+      }
+      if (rows.length > BILL_IMPORT_LIMIT) {
+        return reply.code(400).send({
+          ok: false,
+          error: `一次最多导入 ${BILL_IMPORT_LIMIT} 笔（当前 ${rows.length}），请分段导出账单`,
+        });
+      }
+      const actorId = resolveActorId({
+        userId: typeof b?.userId === "string" ? b.userId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
+      });
+      const platformLabel =
+        parsed.source === "wechat" ? "微信" : parsed.source === "alipay" ? "支付宝" : "账单文件";
+      let imported = 0;
+      for (const t of rows) {
+        // 不带 id/externalId：去重指纹 = 来源|归属|商户|日|金额，重复导入/重新
+        // 导出（含同一批旧行）天然幂等
+        const added = ledger.add({
+          category: "bill",
+          source: "csv",
+          actorId,
+          title: t.merchant,
+          amount: t.amount,
+          billType: null,
+          trackingNo: null,
+          pickupCode: null,
+          carrier: null,
+          occurredAt: t.date,
+          excerpt: `${platformLabel}账单导入`,
+        });
+        imported += added.length;
+      }
+      return {
+        ok: true,
+        platform: parsed.source,
+        total: rows.length,
+        imported,
+        skipped: rows.length - imported,
+      };
     },
   );
 

@@ -98,9 +98,7 @@ import {
 import type { DeviceRegistry } from "../device-bus/device-registry.js";
 import type { DevicePairingService } from "../services/device-pairing-service.js";
 import { AccessAuthService } from "../services/access-auth-service.js";
-import type { MorningBriefingScheduler } from "../services/morning-briefing-scheduler.js";
 import type { EveningDigestScheduler } from "../services/evening-digest-scheduler.js";
-import { getUserPreferences } from "../routes/http/user-preferences.js";
 import { getTaskPlanStore, taskPlanKey } from "../agent/task-plan-store.js";
 
 type SocketWithHeartbeat = {
@@ -242,8 +240,6 @@ export type WsRouteDeps = {
   userPersonalizationService: UserPersonalizationService;
   deviceRegistry: DeviceRegistry;
   devicePairingService: DevicePairingService;
-  /** 早间简报调度器：WS 连接建立时 subscribe，断开时 unsubscribe */
-  morningBriefingScheduler?: MorningBriefingScheduler;
   /** 晚间 digest 调度器（Task 15 生活节律）：WS 连接建立时 subscribe，断开时 unsubscribe */
   eveningDigestScheduler?: EveningDigestScheduler;
   /** 设备自绑定鉴权服务（ACCESS_AUTH_REQUIRED=1 时 session.init 须持有效 token） */
@@ -337,7 +333,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
     userPersonalizationService,
     deviceRegistry,
     devicePairingService,
-    morningBriefingScheduler,
     eveningDigestScheduler,
     accessAuthService,
     phoneCallCoordinator,
@@ -506,7 +501,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
             messageBatchProcessor.setClientProcessingUiActive(boundActorId, false);
             socialFeedService.unsubscribe(boundActorId);
             wsConnectionRegistry.unregister(boundActorId, socket);
-            morningBriefingScheduler?.unsubscribe(boundActorId);
             // 晚间 digest 断线不退订（2026-11-25 实证）：明日预览的投递有两跳——
             // 在线 WS 直推、离线转统一管道升级系统推送。此前 close 就退订，等于
             // 「App 没开的那一晚整天不生成也不推送」（11-23 全天 0 次）。订阅只增不减，
@@ -1092,8 +1086,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
             // 重连不补投历史内容（2026-11-24 用户拍板）：任务结果已 appendTaskRecord
             // 落盘到对话 thread，重开 App 拉历史即可见；活跃任务快照也不再在重连时
             // 重播——系统推送负责送达提醒，重连只更新在场状态，不复活旧消息。
-            // 早间简报：WS 连接建立时把 session 加入调度器，按用户偏好定时推送
-            morningBriefingScheduler?.subscribe(actorId, getUserPreferences(actorId));
             // 晚间 digest（Task 15 生活节律）：连接建立时订阅，到点推送今日回顾+明日预告
             eveningDigestScheduler?.subscribe(actorId);
             // 按需位置：绑定 socket，Agent 需要位置时向该客户端请求实时 GPS

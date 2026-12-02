@@ -105,15 +105,12 @@ const COLD_START_CONFIDENCE = 0.5;
  * 只会招人烦；② 用户要拍板的（目标确认/待处理事项）不进深夜槽，宁可排到下一趟通勤。
  */
 const SLOT_PREFERENCE: Record<string, TouchpointSlotKind[]> = {
-  // 早报/早安本身：只属于早间那个触点
-  morning_briefing: ["morning"],
-  morning_brief: ["morning"],
+  // 唤醒类：只属于早间那个触点（早安简报已下线，2026-12-02）
   alarm_wake: ["morning"],
   // 晚报正文就是「明日预览」这个触点
   evening_digest: ["tomorrow_preview"],
   monthly_report: ["tomorrow_preview"],
-  // 天气：预警要赶在出门前说，天气简报跟着早报/预览
-  weather_alert: ["leave_home", "midday", "leave_work"],
+  // 天气简报：跟着早报/预览（恶劣天气预警源已随晨报下线，2026-12-02）
   weather_brief: ["morning", "tomorrow_preview"],
   location_enter: ["leave_home", "midday", "leave_work"],
   geofence_event: ["leave_home", "leave_work"],
@@ -179,13 +176,13 @@ function isWeekendDate(d: Date): boolean {
  * 候选归类：kind 优先、source 次之，都支持「带前缀的命名族取最后一段」。
  * 真实提案有两类前缀：
  *   - kind 形如 wellness.sleep_boundary / action.bill_parcel（点号命名族）；
- *   - source 形如 evaluator:morning_brief（评估器规则名，冒号前缀，2026-11-25 修）。
- * 表里登记的是语义叶子名（sleep_boundary / bill_parcel / morning_brief）——否则
+ *   - source 形如 evaluator:sleep_boundary（评估器规则名，冒号前缀，2026-11-25 修）。
+ * 表里登记的是语义叶子名（sleep_boundary / bill_parcel / weather_brief）——否则
  * 每个新前缀都要回来补一张键。
  *
  * 冒号段不能漏：评估器的 proposalKind 只是话术分类（greeting / life_reminder…），
- * 决定「这类内容该在哪个触点说」的是规则名（morning_brief 只属于早安）。此前只按
- * 点号切，晨报因此落到 default 的午间→下班→明日预览，早报被当晚安在 22 点推出去。
+ * 决定「这类内容该在哪个触点说」的是规则名（sleep_boundary 只属于睡前预览）。此前只按
+ * 点号切，带前缀的规则名全部落到 default。
  */
 function preferenceOf(p: ProactiveProposal): TouchpointSlotKind[] {
   const candidates = [p.kind, p.source];

@@ -80,6 +80,36 @@ export function reportChatToolDrift(opts: {
   }
 
   const actionDrift: string[] = [];
+  for (const tool of opts.schemas) {
+    if (tool.type !== "function") continue;
+    const spec = COMPOSITE_SPECS.find((item) => item.name === tool.function.name);
+    if (!spec) continue;
+    const parameters = tool.function.parameters;
+    const properties = parameters?.properties as Record<string, unknown> | undefined;
+    const action = properties?.action as { type?: unknown; enum?: unknown } | undefined;
+    if (action?.type !== "string" || !Array.isArray(action.enum) || action.enum.some((value) => typeof value !== "string")) {
+      actionDrift.push(`${spec.name}: schema action must declare a string enum`);
+    } else {
+      const actions = new Set(action.enum);
+      if (actions.size !== action.enum.length) actionDrift.push(`${spec.name}: duplicate schema actions`);
+      for (const expected of Object.keys(spec.actions)) {
+        if (!actions.has(expected)) actionDrift.push(`${spec.name}.${expected}: missing schema action`);
+      }
+      for (const exposed of actions) {
+        if (!Object.hasOwn(spec.actions, exposed)) actionDrift.push(`${spec.name}.${exposed}: unknown schema action`);
+      }
+    }
+    if (!Array.isArray(parameters?.required) || !parameters.required.includes("action")) {
+      actionDrift.push(`${spec.name}: schema must require action`);
+    }
+    for (const capability of COMPOSITE_CAPABILITIES.filter((item) => item.exposedTool === spec.name)) {
+      for (const required of capability.inputSchema.required as string[]) {
+        if (!properties || !Object.hasOwn(properties, required)) {
+          actionDrift.push(`${spec.name}.${capability.action}: required field not in exposed schema: ${required}`);
+        }
+      }
+    }
+  }
   for (const capability of COMPOSITE_CAPABILITIES) {
     if (!schemaNames.has(capability.exposedTool)) continue;
     const key = `${capability.exposedTool}.${capability.action}`;
@@ -88,10 +118,10 @@ export function reportChatToolDrift(opts: {
     if ((capability.risk === "money" || capability.risk === "irreversible") && capability.idempotency !== "required") actionDrift.push(`${key}: missing idempotency`);
     const properties = capability.inputSchema.properties as Record<string, unknown>;
     for (const required of capability.inputSchema.required as string[]) {
-      if (!(required in properties)) actionDrift.push(`${key}: required field not in schema: ${required}`);
+      if (!Object.hasOwn(properties, required)) actionDrift.push(`${key}: required field not in schema: ${required}`);
     }
     const spec = COMPOSITE_SPECS.find((item) => item.name === capability.exposedTool)!;
-    if (!spec.actions[spec.defaultAction]) actionDrift.push(`${key}: invalid default action`);
+    if (!Object.hasOwn(spec.actions, spec.defaultAction)) actionDrift.push(`${key}: invalid default action`);
   }
   return { schemaOnly: schemaOnly.sort(), executorOnly: executorOnly.sort(), actionDrift: actionDrift.sort() };
 }
@@ -122,4 +152,15 @@ export function warnOnChatToolDrift(opts: {
     console.info("[chat-tool-drift] schema ↔ 执行器 双向对齐，无漂移");
   }
   return report;
+}
+
+/** Startup may tolerate diagnostic errors only when strict enforcement is disabled. */
+export function checkChatToolDriftAtStartup(opts: Parameters<typeof warnOnChatToolDrift>[0]): ChatToolDriftReport | undefined {
+  try {
+    return warnOnChatToolDrift(opts);
+  } catch (error) {
+    if (process.env.TOOL_CONTRACT_STRICT === "1") throw error;
+    console.warn("[chat-tool-drift] diagnostic failed (strict enforcement disabled):", error);
+    return undefined;
+  }
 }

@@ -1,7 +1,7 @@
 /**
  * 晚间 digest 调度器（Task 15 场景A 生活节律）。
  *
- * 调度模式参考 MorningBriefingScheduler：每分钟 tick，对已订阅 session
+ * 调度模式：每分钟 tick，对已订阅 session
  * 到点触发一次晚间 digest。
  *
  * 推送时刻（2026-10-16 动态学习定调，用户拍板）：不再固定 21 点整，按优先级：

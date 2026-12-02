@@ -147,7 +147,6 @@ const KIND_CATEGORY: Record<string, string> = {
   goal_ready: "WORK",
   goal_blocked: "WORK",
   goal_confirm: "WORK",
-  morning_brief: "WORK",
   weather_brief: "WORK",
   daily: "WORK",
   weekly: "WORK",

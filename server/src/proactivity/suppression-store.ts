@@ -23,7 +23,7 @@ import { join } from "node:path";
 export interface SuppressionEntry {
   id: string;
   actorId: string;
-  /** 抑制的主动触达 kind（如 interest_alert / life_reminder / weather_alert） */
+  /** 抑制的主动触达 kind（如 interest_alert / life_reminder） */
   kind: string;
   /** 关键词（空数组 = 抑制整个 kind；非空 = kind+关键词双匹配才抑制） */
   keywords: string[];

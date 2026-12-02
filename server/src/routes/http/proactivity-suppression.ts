@@ -8,14 +8,13 @@ import type { FastifyInstance } from "fastify";
 import type { ProactivitySuppressionStore } from "../../proactivity/suppression-store.js";
 
 /** 允许的触达类别（白名单防任意 kind 注入；列表与频控 kind 对齐；
- *  greeting 仍被晨间简报 proposalKind 使用，不可删） */
+ *  greeting 由问候/关怀类提案沿用，不可删） */
 const ALLOWED_KINDS = new Set([
   "greeting",
   "interest_share",
   "interest_alert",
   "followup",
   "task_celebration",
-  "weather_alert",
   "life_reminder",
   "monthly_report",
 ]);

@@ -120,11 +120,8 @@ import "features/chat/travel_web_panel_host.dart";
 import "features/chat/right_side_panel.dart";
 import "core/services/split_ratio_preference.dart";
 import "features/chat/sidebar_user_menu.dart";
-import "features/chat/morning_briefing_card.dart";
 import "core/services/agent_sphere_voice_controller.dart";
 import "core/services/connected_call_launcher.dart";
-import "core/services/briefing_delivery_api.dart";
-import "features/briefing/daily_briefing_window.dart";
 import "core/services/incoming_call_launcher.dart";
 import "core/services/phone_call_session.dart";
 import "core/services/pure_voice_mode.dart";
@@ -135,8 +132,6 @@ import "core/services/keep_alive_service.dart";
 import "core/services/phone_capture_service.dart";
 import "core/services/network_watch_service.dart";
 import "core/services/media_playback_service.dart";
-import "core/services/mobile_briefing_launcher.dart";
-import "core/services/presence_gate_service.dart";
 import "core/services/mobile_push_service.dart";
 import "core/services/outgoing_call_launcher.dart";
 import "core/services/tts_player.dart";
@@ -221,15 +216,6 @@ void main() async {
     _writeCrashLog("[START]", "app booting", StackTrace.current);
     if (travelWindowMailbox != null && travelWindowMailbox.isNotEmpty) {
       await runTravelPlanWindow(travelWindowMailbox);
-      return;
-    }
-    // 今日简报独立窗口模式：主应用 spawn 本 exe 并经环境变量传递载荷文件，
-    // 命中即只运行简报悬浮窗，不 bootstrap 完整应用（见
-    // features/briefing/daily_briefing_window.dart）。
-    final String? briefingWindowPayload =
-        Platform.environment[kDailyBriefingWindowEnv];
-    if (briefingWindowPayload != null && briefingWindowPayload.isNotEmpty) {
-      await runDailyBriefingWindow(briefingWindowPayload);
       return;
     }
     // 注册界面独立预览模式：只渲染注册页，不 bootstrap 主应用任何服务
@@ -523,9 +509,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 不该去找那张卡片的 State。主壳退出时会替它 dispose，故登出即置空。
   MobileChatController? _mobileChatController;
 
-  /// 启动简报抢跑挂起区：主壳 builder 还没建 MobileChatController 时，
-  /// 晨报落流先挂在这，controller 建立后补落（保证手机端不丢卡）。
-  Map<String, dynamic>? _pendingMobileBriefingLanding;
   /// 待端出的决策半屏页队列（PRD §4.4 行 2「App 被杀、厂商通道可用」）。
   ///
   /// 为什么要队列而不是直接弹：推送把 App 冷启动起来时，决策是**补投事件**带回来
@@ -551,8 +534,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       CatalogApiClient(baseUrl: ApiConfig.httpBase);
   final UserPreferencesApi _preferencesApi =
       UserPreferencesApi(baseUrl: ApiConfig.httpBase);
-  final BriefingDeliveryApi _briefingDeliveryApi =
-      BriefingDeliveryApi(baseUrl: ApiConfig.httpBase);
   final ValueNotifier<int> _scheduleReloadSignal = ValueNotifier<int>(0);
 
   /// 缓存日程 Future，避免每次 build 重建导致 FutureBuilder 反复重置为 waiting（卡片闪烁/震动）
@@ -865,8 +846,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 通话中是否免提（与 ConnectedCallWindow 同步）
   // ignore: unused_field
   bool _phoneSpeakerOn = true;
-  DateTime? _lastDesktopBriefingAt;
-  StreamSubscription<String>? _mobileBriefingTapSub;
   /// 手机端权限询问只发起一次的守卫：_completeWebAuth（登录/注册）与
   /// _loadAccountSession（冷启动恢复会话）会在相邻帧内都触发 bootstrap，
   /// 若两次都真去 request，Android 在系统框尚未销毁时会静默吞掉后一个请求
@@ -981,7 +960,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         onSpeakerToggle: _handleSpeakerToggle,
       );
     }
-    MobileBriefingLauncher.bind();
     // 移动端推送通道：上报 push token（原生侧未接入厂商推送时静默跳过）
     unawaited(MobilePushRegistrar.registerIfNeeded());
     // 注册自愈定时器（2026-10-14）：HMS token 就绪后 60s 内自动完成上报，
@@ -992,10 +970,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         unawaited(MobilePushRegistrar.registerIfNeeded());
       });
     }
-    _mobileBriefingTapSub =
-        MobileBriefingLauncher.payloads.listen((String payload) {
-      unawaited(_openBriefingFromPayload(payload));
-    });
     if (!ApiConfig.isOssEdition) {
       OutgoingCallLauncher.bindHandlers(onHangUp: _handleOutgoingCallHangup);
     }
@@ -1109,10 +1083,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     WidgetsBinding.instance.removeObserver(this);
     unawaited(AgentSphereVoiceController.instance.dispose());
     unawaited(TtsPlayer.instance.dispose());
-    unawaited(_mobileBriefingTapSub?.cancel());
     IncomingCallLauncher.unbind();
     ConnectedCallLauncher.unbind();
-    unawaited(MobileBriefingLauncher.unbind());
     OutgoingCallLauncher.unbind();
     _inputFocusNode.dispose();
     _inputController.dispose();
@@ -1323,9 +1295,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
     }
 
-    // 简报落聊天流退役自愈已随 2026-11-29 定稿删除：晨报重新落对话流
-    // （弹窗只做提醒面，内容真相源在对话里），旧 `assistant-briefing-*`
-    // 残留不再清理，作为历史正常展示。
+    // 旧 `assistant-briefing-*` / `morning-briefing-*` 残留不再清理，
+    // 作为历史按普通文本气泡还原（晨报链路 2026-12-02 整体下线）。
 
     final bool? visionConsent = await _store.getVisionCameraConsent();
 
@@ -1473,10 +1444,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 收件人列表，否则后台「全体用户」群发站内信时不会包含本机
     // （fire-and-forget；未登录时内部跳过，登录后由 _completeWebAuth 补注册）。
     unawaited(ControlPlaneAccount.ensureRegistered());
-    unawaited(_consumePendingMobileBriefingLaunch());
     // 通知权限申请已挪到 _completeWebAuth 进主壳后：手机端冷启动还在登录门禁页，
     // 此时弹系统框既突兀又常被系统丢弃（原 bootstrap 处无脑申请已移除）。
-    unawaited(_tryShowMobileLaunchBriefing());
 
     AgentSphereMoodBridge.instance.addFocusListener(() {
       if (_tabIndex != 0) {
@@ -2838,9 +2807,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             PhoneCallSession.instance.setTalking(false);
           }
         }
-        if (type == "morning.briefing") {
-          await _handleMorningBriefingEvent(payload);
-        }
         if (type == "evening.digest") {
           await _handleEveningDigestEvent(payload);
         }
@@ -3938,9 +3904,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       unawaited(SharedBrowserHost.instance.ensureStarted());
     }
     unawaited(_flushScheduleOfflineDeletes());
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
-      unawaited(_tryShowDesktopLaunchBriefing());
-    }
     // 闹钟服务端对账（2026-10-13）：每次 WS 连上（含断线重连）都拉一次服务端
     // 活跃闹钟补挂本地——建钟那一刻不在线的闹钟由此收敛进本地库。
     if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.android ||
@@ -5319,7 +5282,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 不走应用内玻璃胶囊弹窗（2026-10-19 用户定调）。2026-10-22 定调升级：
   /// 结构化块（明日行程/天气/超支/今日回顾）由 EveningDigestCard 专属渲染，
   /// narrationText 保留为卡顶部的 agent 文案段；旧服务端无 digest 结构时
-  /// 回退纯文本气泡。后台不另发系统通知（离线兜底由 proactivePipeline 承担）。
+  /// 回退纯文本气泡。后台补本地系统横幅（2026-12-02）：切后台但进程存活时
+  /// WS 仍在线，服务端 offline-event-pusher 判 mobileDelivered=true 不会走
+  /// 厂商推送兜底——后台静默曾经一条通知都没有；ts 新鲜度（120s）挡旧帧。
   Future<void> _handleEveningDigestEvent(Map<String, dynamic> payload) async {
     final Object? rawDigest = payload["digest"];
     final Map<String, dynamic>? digest =
@@ -5330,6 +5295,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
     text = text.trim();
     if (text.isEmpty) return;
+    // 后台横幅共用判定（结构化/回退两条路都吃）：ts 缺失按当下算（新鲜）
+    final Object? tsRaw = payload["ts"];
+    final int tsMs =
+        tsRaw is num ? tsRaw.toInt() : DateTime.now().millisecondsSinceEpoch;
+    final bool backgroundNotify = _appBackgrounded &&
+        DateTime.now().millisecondsSinceEpoch - tsMs < 120000;
     if (digest != null && digest.isNotEmpty) {
       // 结构化主路：专属卡片。同为「真实消息」（2026-10-21 口径，与手机端
       // mobile_chat_controller 同源）：落本地历史，重启后仍以卡片形态渲染
@@ -5355,9 +5326,22 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         apply();
       }
       _persistMessage(message, "evening_digest");
+      if (backgroundNotify) {
+        unawaited(LocalNotificationService.show(
+          title: "明日速览",
+          body: text,
+          deliveryId: message.messageId,
+        ));
+      }
       return;
     }
     _appendAssistantText("assistant-evening-digest", text);
+    if (backgroundNotify) {
+      unawaited(LocalNotificationService.show(
+        title: "明日速览",
+        body: text,
+      ));
+    }
   }
 
   // ====== 桌面端独立来电悬浮窗回调 ======
@@ -6165,13 +6149,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           unawaited(_drainPushedInbox());
           // 上一次取件（主壳还没建好时留下的队列）现在有机会端了
           _drainDecisionQueue();
-          // 启动简报抢跑挂起的晨报落流补落（controller 就绪后不丢卡）
-          final Map<String, dynamic>? pendingBriefing =
-              _pendingMobileBriefingLanding;
-          if (pendingBriefing != null) {
-            _pendingMobileBriefingLanding = null;
-            chat.landMorningBriefing(pendingBriefing);
-          }
         }
         return MaterialApp(
           debugShowCheckedModeBanner: false,
@@ -6914,363 +6891,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 先关岛上屏门禁，再清残留条目（清空会触发一次同步，门禁已挡）。
     _syncIslandGate();
     DynamicIslandController.instance.dismissAll();
-  }
-
-  /// 晨报 messageId（幂等锚）：与服务端 WAL 留底 / 历史回填同一 id 空间
-  /// （morning-briefing-<本地日期>），同日重复事件 / 历史回填按同 id 去重。
-  String _morningBriefingMessageId(DateTime now) =>
-      "morning-briefing-${now.year}"
-      "-${now.month.toString().padLeft(2, "0")}"
-      "-${now.day.toString().padLeft(2, "0")}";
-
-  /// 晨报落对话流（2026-11-29 定稿）：所有弹窗渠道（桌面悬浮窗 / 手机系统
-  /// 通知 / Dialog 兜底 / 启动简报）共用这一个落点。手机端落进聊天控制器
-  /// （对话流唯一 owner），桌面落 _messages；同 messageId 幂等不重复落。
-  /// 服务端无结构 briefing 的旧帧降级为纯文本气泡——内容仍在对话里。
-  Future<void> _landMorningBriefingMessage(Map<String, dynamic> payload) async {
-    final String narrationText = payload["narrationText"]?.toString() ?? "";
-    if (narrationText.trim().isEmpty) return;
-    final Object? rawBriefing = payload["briefing"];
-    final Map<String, dynamic> briefing =
-        rawBriefing is Map ? rawBriefing.cast<String, dynamic>() : payload;
-    final bool structured = rawBriefing is Map;
-    final String messageId = (payload["messageId"]?.toString().isNotEmpty ?? false)
-        ? payload["messageId"].toString()
-        : _morningBriefingMessageId(DateTime.now());
-    final int tsMs = payload["ts"] is num
-        ? (payload["ts"] as num).toInt()
-        : DateTime.now().millisecondsSinceEpoch;
-
-    // 手机端：聊天控制器是主会话线程消息桶的唯一 owner，经桥落流。
-    // 启动简报可能早于主壳 builder 建 controller（1474 行 unawaited 抢跑），
-    // 此时先挂起，controller 建立处补落（_buildMobileMainGate）。
-    final MobileChatController? mobileChat =
-        !kIsWeb && defaultTargetPlatform == TargetPlatform.android
-            ? _mobileChatController
-            : null;
-    if (defaultTargetPlatform == TargetPlatform.android && !kIsWeb) {
-      if (mobileChat != null) {
-        mobileChat.landMorningBriefing(payload);
-      } else {
-        _pendingMobileBriefingLanding = payload;
-      }
-      return;
-    }
-
-    if (_messages.any((ChatMessage m) => m.messageId == messageId)) return;
-    final ChatMessage message = ChatMessage(
-      messageId: messageId,
-      sessionId: ApiConfig.effectiveActorId,
-      role: "assistant",
-      text: narrationText,
-      timestamp: DateTime.fromMillisecondsSinceEpoch(tsMs),
-      contentType: structured ? "morning_briefing" : "text",
-      morningBriefing: structured ? briefing : null,
-    );
-    void apply() {
-      _messages.add(message);
-      _assistantMessageIndexById[message.messageId] = _messages.length - 1;
-    }
-
-    if (mounted) {
-      setState(apply);
-    } else {
-      apply();
-    }
-    _persistMessage(message, "morning_briefing");
-  }
-
-  Future<void> _handleMorningBriefingEvent(
-    Map<String, dynamic> payload, {
-    bool markDesktopShown = false,
-    bool forceDialog = false,
-  }) async {
-    final String mode =
-        payload["mode"]?.toString() ?? UserPreferencesApi.modeCard;
-    final String narrationText = payload["narrationText"]?.toString() ?? "";
-    final Object? rawBriefing = payload["briefing"];
-    final Map<String, dynamic> briefing =
-        rawBriefing is Map ? rawBriefing.cast<String, dynamic>() : payload;
-    final String modeLabel = switch (mode) {
-      UserPreferencesApi.modeVoice => "语音",
-      UserPreferencesApi.modeWindow => "独立窗口",
-      _ => "卡片",
-    };
-
-    // 简报落聊天流（2026-11-29 定稿，推翻 2026-10-02「简报不落聊天流」）：
-    // 弹窗（桌面悬浮窗 / 手机通知 / Dialog 兜底）只做提醒面，内容真相源在
-    // 对话流里，重启/换设备后仍以卡片形态还原（服务端 WAL + 本地 isar 双留底）。
-    await _landMorningBriefingMessage(payload);
-    if (markDesktopShown) {
-      _lastDesktopBriefingAt = DateTime.now();
-    }
-
-    // Windows 桌面：简报统一走「独立 WebView 悬浮窗 + 语音播报」（私人管家
-    // 形态，一比一还原 design/daily-briefing-floating.html）。窗口打开成功
-    // 即视为 desktop 渠道已投放；失败退回下方通知 / 对话框既有路径。
-    if (!kIsWeb &&
-        defaultTargetPlatform == TargetPlatform.windows &&
-        !forceDialog) {
-      // 每天仅一次：今日桌面渠道已展示过则不再弹（重启应用也不重复）
-      if (await _isBriefingDeliveredOnDesktopToday()) return;
-      final bool opened = await DailyBriefingWindowLauncher.open(
-        narrationText: narrationText,
-        briefing: briefing,
-        appellation: briefing["appellation"]?.toString(),
-      );
-      if (opened) {
-        await _markBriefingDelivered("desktop");
-        return;
-      }
-    }
-    if (!mounted) return;
-
-    if (mode == UserPreferencesApi.modeVoice && narrationText.isNotEmpty) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        const SnackBar(content: Text("已开始播报今日简报")),
-      );
-      if (!forceDialog) {
-        return;
-      }
-    }
-
-    // 右下角原生弹窗兜底已随 2026-10-14 删除；悬浮窗打开失败时落到
-    // 下方 Android 通知 / 对话框既有路径。
-
-    if (!kIsWeb &&
-        defaultTargetPlatform == TargetPlatform.android &&
-        !forceDialog) {
-      final bool alreadyDelivered =
-          await _isBriefingDeliveredElsewhere(preferredChannel: "mobile");
-      if (alreadyDelivered) return;
-      final String payloadText = jsonEncode(<String, dynamic>{
-        "mode": mode,
-        "narrationText": narrationText,
-        "briefing": briefing,
-      });
-      await MobileBriefingLauncher.showBriefingNotification(
-        title: "每日简报",
-        message: buildMobileBriefingSummary(briefing),
-        payload: payloadText,
-      );
-      await _markBriefingDelivered("mobile");
-      return;
-    }
-
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (BuildContext dialogContext) {
-        return Dialog(
-          insetPadding:
-              const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    MorningBriefingCard(
-                      briefing: briefing,
-                      modeLabel: modeLabel,
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: <Widget>[
-                          TextButton(
-                            onPressed: () => Navigator.of(dialogContext).pop(),
-                            child: const Text("知道了"),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-    if (defaultTargetPlatform == TargetPlatform.windows) {
-      await _markBriefingDelivered("desktop");
-    } else if (defaultTargetPlatform == TargetPlatform.android) {
-      await _markBriefingDelivered("mobile");
-    }
-  }
-
-  Future<void> _tryShowDesktopLaunchBriefing() async {
-    try {
-      // 每日简报只在早上固定时段（05:00–12:00）主动播报，其余时间启动不弹
-      final DateTime gateNow = DateTime.now();
-      if (gateNow.hour < 5 || gateNow.hour >= 12) return;
-      final Map<String, dynamic> prefs =
-          await _preferencesApi.getPreferences(ApiConfig.effectiveActorId);
-      final Object? rawMb = prefs["morningBriefing"];
-      final Map<String, dynamic> mb =
-          rawMb is Map ? rawMb.cast<String, dynamic>() : <String, dynamic>{};
-      if (mb["enabled"] == false || mb["showOnDesktopLaunch"] == false) {
-        return;
-      }
-      final DateTime now = DateTime.now();
-      if (_lastDesktopBriefingAt != null &&
-          now.difference(_lastDesktopBriefingAt!).inMinutes < 10) {
-        return;
-      }
-      if (await _isBriefingDeliveredElsewhere(preferredChannel: "desktop")) {
-        return;
-      }
-      // 开机在座门禁：开启摄像头检测时，等用户坐到电脑前再播（简报不播给空房间）。
-      // 无摄像头/未授权/服务不可用 → 直接放行（等价「没有摄像头开机即播」）；
-      // 等满 10 分钟仍无人 → 兜底放行（不漏报），但播报前重查时段与投递状态。
-      final bool? camConsent = await _store.getVisionCameraConsent();
-      if (camConsent != false) {
-        final bool present = await PresenceGateService.waitUntilPresent(
-          sessionId: ApiConfig.effectiveActorId,
-          maxWait: const Duration(minutes: 10),
-          shouldAbort: () async =>
-              await _isBriefingDeliveredElsewhere(preferredChannel: "desktop"),
-        );
-        if (!present) {
-          final DateTime afterWait = DateTime.now();
-          if (afterWait.hour < 5 || afterWait.hour >= 12) return;
-          if (await _isBriefingDeliveredElsewhere(preferredChannel: "desktop")) {
-            return;
-          }
-        }
-      }
-      final Uri uri = Uri.parse(
-        "${ApiConfig.httpBase}/api/morning-briefing?sessionId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}&format=narration",
-      );
-      final http.Response res = await NbHttp
-          .get(uri)
-          .timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) return;
-      final Map<String, dynamic> data =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      final Object? briefingRaw = data["briefing"];
-      if (briefingRaw is! Map) return;
-      await _handleMorningBriefingEvent(
-        <String, dynamic>{
-          "mode": mb["mode"]?.toString() ?? UserPreferencesApi.modeWindow,
-          "narrationText": data["narrationText"]?.toString() ?? "",
-          "briefing": briefingRaw.cast<String, dynamic>(),
-        },
-        markDesktopShown: true,
-      );
-    } catch (_) {
-      // ignore desktop launch briefing failures
-    }
-  }
-
-  Future<void> _tryShowMobileLaunchBriefing() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
-    try {
-      // 每日简报只在早上固定时段（05:00–12:00）主动播报，其余时间启动不弹
-      final DateTime gateNow = DateTime.now();
-      if (gateNow.hour < 5 || gateNow.hour >= 12) return;
-      final Map<String, dynamic> prefs =
-          await _preferencesApi.getPreferences(ApiConfig.effectiveActorId);
-      final Object? rawMb = prefs["morningBriefing"];
-      final Map<String, dynamic> mb =
-          rawMb is Map ? rawMb.cast<String, dynamic>() : <String, dynamic>{};
-      if (mb["enabled"] == false) return;
-      if (await _isBriefingDeliveredElsewhere(preferredChannel: "mobile")) {
-        return;
-      }
-      final Uri uri = Uri.parse(
-        "${ApiConfig.httpBase}/api/morning-briefing?sessionId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}&format=narration",
-      );
-      final http.Response res = await NbHttp
-          .get(uri)
-          .timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) return;
-      final Map<String, dynamic> data =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      final Object? briefingRaw = data["briefing"];
-      if (briefingRaw is! Map) return;
-      await _handleMorningBriefingEvent(
-        <String, dynamic>{
-          "mode": mb["mode"]?.toString() ?? UserPreferencesApi.modeCard,
-          "narrationText": data["narrationText"]?.toString() ?? "",
-          "briefing": briefingRaw.cast<String, dynamic>(),
-        },
-      );
-    } catch (_) {
-      // ignore mobile launch briefing failures
-    }
-  }
-
-  Future<void> _consumePendingMobileBriefingLaunch() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
-    final String? payload = await MobileBriefingLauncher.consumeLaunchPayload();
-    if (payload == null || payload.isEmpty) return;
-    await _openBriefingFromPayload(payload);
-  }
-
-  Future<void> _openBriefingFromPayload(String payload) async {
-    try {
-      final Map<String, dynamic> data =
-          jsonDecode(payload) as Map<String, dynamic>;
-      await _markBriefingDelivered("mobile");
-      // 简报已落对话流（2026-11-29 定稿）：点通知打开 App 即见对话里的简报卡，
-      // 不再弹临时 Dialog（旧「弹窗承载全部内容」形态退役）。这里只按
-      // messageId 幂等补落一次卡兜底——极冷启动下 WS 帧没赶上时，通知
-      // payload 里带着的完整简报保证「点进去一定有内容」。
-      await _landMorningBriefingMessage(data);
-    } catch (_) {
-      // ignore invalid mobile briefing payload
-    }
-  }
-
-  /// 今日桌面渠道已展示过简报（deliveredAt 为今天且渠道为 desktop）。
-  /// 用于简报悬浮窗「每天仅一次」判定：重启应用 / 同日多次事件不重复弹。
-  Future<bool> _isBriefingDeliveredOnDesktopToday() async {
-    try {
-      final Map<String, dynamic> status =
-          await _briefingDeliveryApi.getStatus(ApiConfig.effectiveActorId);
-      final String? deliveredAt = status["deliveredAt"]?.toString();
-      final String? deliveredChannel = status["deliveredChannel"]?.toString();
-      // 服务端按 UTC 日重置投放状态（resetMorningBriefingDeliveryIfNeeded），
-      // 这里必须用 UTC 日期对齐，否则 UTC+8 的凌晨会误判为"昨天已投放"
-      final String todayUtc =
-          DateTime.now().toUtc().toIso8601String().substring(0, 10);
-      return deliveredAt != null &&
-          deliveredAt.startsWith(todayUtc) &&
-          deliveredChannel == "desktop";
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<bool> _isBriefingDeliveredElsewhere({
-    required String preferredChannel,
-  }) async {    try {
-      final Map<String, dynamic> status =
-          await _briefingDeliveryApi.getStatus(ApiConfig.effectiveActorId);
-      final String? deliveredAt = status["deliveredAt"]?.toString();
-      final String? deliveredChannel = status["deliveredChannel"]?.toString();
-      if (deliveredAt == null || deliveredAt.isEmpty) return false;
-      if (deliveredChannel == null || deliveredChannel.isEmpty) return false;
-      return deliveredChannel != preferredChannel;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<void> _markBriefingDelivered(String channel) async {
-    try {
-      await _briefingDeliveryApi.markDelivered(
-        ApiConfig.effectiveActorId,
-        channel: channel,
-      );
-    } catch (_) {
-      // ignore delivery mark failures
-    }
   }
 
   Future<void> _loadAgentProfile() async {

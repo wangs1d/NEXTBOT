@@ -36,7 +36,8 @@ import { isStructuredFactsEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
 import { MemoryProjectionOutbox } from "./memory-projection-outbox.js";
 import { tokenize } from "../services/memory-record-utils.js";
-import { contentRevision, independentEvidenceCount, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
+import { contentRevision, detachClaimSources, independentEvidenceCount, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
+import { peekMemorySuppressionStore } from "./memory-suppression.js";
 
 /**
  * 事实时态（2026-10-19 时间锚定）：
@@ -214,7 +215,7 @@ export const PROFILE_FIELD_ALIASES: ReadonlyArray<readonly [string, RegExp]> = [
   ["称呼", /^(称呼|叫我|昵称|英名|花名|外号)$/],
   ["年龄", /^(年龄|岁数|年纪)$/],
   ["职业", /^(工作|职务|职位|岗位|行业|职业)$/],
-  ["居住地", /^(住址|住处|所在地|城市|定居地|家在|坐标|居住地)$/],
+  ["居住地", /^(住址|住处|所在地|所在城市|所在位置|城市|定居地|家在|坐标|居住地)$/],
   ["技术栈", /^(技术|技术方向|stack|编程语言|技术栈)$/i],
   ["生日", /^(出生日期|生日|诞辰|生日日期)$/],
   ["公司", /^(任职|雇主|单位|公司|所在公司)$/],
@@ -603,6 +604,9 @@ export class StructuredFactStore {
     // 会剥坏语义，LLM 抽取时改写成「职业:后端开发」才是正确姿势
     const value = input.value?.trim().replace(/\s+/g, " ");
     if (!actorId || !field || !value || value.length > 80) return null;
+    const suppression = peekMemorySuppressionStore();
+    if ([input.sourceRef, ...(input.metadata?.evidence.map((item) => item.sourceRef) ?? [])]
+      .some((ref) => ref && suppression?.isIdentityForgotten(actorId, "source", ref))) return null;
     if (input.metadata && (input.metadata.verification !== "grounded" || input.metadata.epistemicStatus !== "self_reported")) return null;
     if (isEphemeralActorId(actorId)) return null;
     // 长尾不得占用档案字段名：同字段会触发 latest-wins 把权威值顶掉。
@@ -850,7 +854,9 @@ export class StructuredFactStore {
   isProjectionCurrent(fact: StructuredFact): boolean {
     const row = this.db.prepare(`SELECT * FROM structured_facts WHERE id=? AND actor_id=?
       AND status IN ('active','historical','planned','lapsed')`).get(fact.id, fact.actorId) as FactRow | undefined;
-    return !!row && row.updated_at === fact.updatedAt && row.value === fact.value;
+    return !!row && row.updated_at === fact.updatedAt && row.value === fact.value &&
+      contentRevision([row.source_ref, readClaimMetadata(row.metadata_json)]) ===
+        contentRevision([fact.sourceRef, fact.metadata ?? readClaimMetadata(null)]);
   }
 
   listFactEntities(actorId: string): string[] {
@@ -1664,25 +1670,64 @@ export class StructuredFactStore {
   }
 
   forgetSources(actorId: string, sourceRefs: string[]): number {
+    const refs = new Set(sourceRefs.filter((ref) => ref.trim()));
+    if (!actorId.trim() || refs.size === 0) return 0;
     return this.db.transaction(() => {
       let deleted = 0;
-      for (const ref of sourceRefs) deleted += this.db.prepare("DELETE FROM structured_facts WHERE actor_id=? AND source_ref=?").run(actorId, ref).changes;
-      // Outbox snapshots contain private values too; remove only matching jobs.
+      for (const row of this.db.prepare("SELECT * FROM structured_facts WHERE actor_id=?").all(actorId) as FactRow[]) {
+        const detached = detachClaimSources(toFact(row), refs);
+        if (!detached.affected) continue;
+        if (detached.remove) {
+          deleted += this.db.prepare("DELETE FROM structured_facts WHERE id=? AND actor_id=?").run(row.id, actorId).changes;
+        } else {
+          this.db.prepare("UPDATE structured_facts SET source_ref=?,metadata_json=?,confirm_count=? WHERE id=? AND actor_id=?")
+            .run(detached.sourceRef, JSON.stringify(detached.metadata), Math.max(1, independentEvidenceCount(detached.metadata)), row.id, actorId);
+          if (["active", "historical", "planned", "lapsed"].includes(row.status)) {
+            this.projections.enqueue(actorId, { changed: false, fact: toFact(this.rowById(row.id)), previous: [] });
+          }
+        }
+      }
+      // Private evidence lives in current AND previous job snapshots. Redact
+      // both, preserving independent authority and its retryable projection.
+      const redact = (fact: StructuredFact): StructuredFact | null => {
+        const detached = detachClaimSources(fact, refs);
+        if (!detached.affected) return fact;
+        return detached.remove ? null : { ...fact, sourceRef: detached.sourceRef, metadata: detached.metadata,
+          confirmCount: Math.max(1, independentEvidenceCount(detached.metadata)) };
+      };
       for (const row of this.db.prepare("SELECT id,payload FROM memory_projection_outbox WHERE actor_id=?").all(actorId) as Array<{ id: string; payload: string }>) {
         const job = JSON.parse(row.payload) as ApplyFactResult;
-        if (sourceRefs.includes(job.fact.sourceRef ?? "")) {
-          this.db.prepare("DELETE FROM memory_projection_outbox WHERE id=?").run(row.id);
-        } else if (job.previous.some((fact) => sourceRefs.includes(fact.sourceRef ?? ""))) {
-          this.projections.enqueue(actorId, { ...job, previous: job.previous.filter((fact) => !sourceRefs.includes(fact.sourceRef ?? "")) });
-          this.db.prepare("DELETE FROM memory_projection_outbox WHERE id=?").run(row.id);
-        }
+        if (![job.fact, ...job.previous].some((fact) => detachClaimSources(fact, refs).affected)) continue;
+        const fact = redact(job.fact);
+        if (fact) this.projections.enqueue(actorId, { ...job, fact,
+          previous: job.previous.map(redact).filter((item): item is StructuredFact => item !== null) });
+        this.db.prepare("DELETE FROM memory_projection_outbox WHERE id=?").run(row.id);
       }
       return deleted;
     })();
   }
 
   factsForSources(actorId: string, sourceRefs: string[]): StructuredFact[] {
-    return sourceRefs.flatMap((ref) => (this.db.prepare("SELECT * FROM structured_facts WHERE actor_id=? AND source_ref=?").all(actorId, ref) as FactRow[]).map(toFact));
+    const refs = new Set(sourceRefs.filter((ref) => ref.trim()));
+    if (!actorId.trim() || refs.size === 0) return [];
+    return (this.db.prepare("SELECT * FROM structured_facts WHERE actor_id=?").all(actorId) as FactRow[])
+      .map(toFact).filter((fact) => detachClaimSources(fact, refs).affected);
+  }
+
+  /** Rebuild surviving authority after invalidating an older mixed-source graph
+   * projection. The deletion snapshot supplies exact IDs, not fuzzy matches. */
+  requeueFactProjections(actorId: string, factIds: string[]): number {
+    return this.db.transaction(() => {
+      let queued = 0;
+      for (const id of new Set(factIds)) {
+        const row = this.db.prepare(`SELECT * FROM structured_facts WHERE actor_id=? AND id=?
+          AND status IN ('active','historical','planned','lapsed')`).get(actorId, id) as FactRow | undefined;
+        if (!row) continue;
+        this.projections.enqueue(actorId, { changed: false, fact: toFact(row), previous: [] });
+        queued++;
+      }
+      return queued;
+    })();
   }
 
   stats(actorId?: string): { total: number; active: number; superseded: number } {

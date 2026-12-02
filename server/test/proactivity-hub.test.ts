@@ -199,12 +199,12 @@ test("顺嘴搭车：medium 默认搭车挂起；扩面开关关闭时回退即�
 
     hub.submitIntent({
       actorId: ACTOR,
-      kind: "weather_alert",
+      kind: "geofence_event",
       importance: "high",
-      title: "暴雨预警",
-      summary: "今天有暴雨",
+      title: "围栏事件",
+      summary: "进入设定围栏",
       mode: "speak",
-      source: "weather",
+      source: "location",
     });
     await flush();
     assert.equal(signals.length, 2, "high 恒即时，不受扩面影响");

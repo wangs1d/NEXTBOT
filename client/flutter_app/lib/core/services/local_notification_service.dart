@@ -43,6 +43,18 @@ class LocalNotificationService {
   /// 那个 MaterialApp 的导航器上（与 QuickNoteSheet 同一个坑位）。
   static void Function(DecisionRequest decision)? onDecisionTap;
 
+  /// 测试注入口（2026-12-02）：非空时 [show] 直接委托给它，不再走插件。
+  /// 单测用它记录调用（标题/正文/deliveryId）断言后台横幅行为。
+  @visibleForTesting
+  static Future<void> Function({
+    required String title,
+    required String body,
+    String? deliveryId,
+    String? intentId,
+    List<NotifyAction> actions,
+    String? why,
+  })? showHook;
+
   /// [requestNotificationPermission] 默认 true，保持既有调用语义。
   /// 手机端冷启动传 false：通知权限改到「注册/登录成功进入主壳」时再申请
   /// （main.dart 的 _ensureMobileNotificationPermission），避免在登录门禁页
@@ -205,6 +217,19 @@ class LocalNotificationService {
     // 副题行（subText），同一条 proactive 渠道、不新建渠道；缺省不带不动通知形态。
     String? why,
   }) async {
+    // 测试注入口（2026-12-02）：非空时全量委托（跳过平台初始化探测），
+    // 生产链路零感知。放在 _initialized 之前——测试环境没有插件宿主。
+    final showHook = LocalNotificationService.showHook;
+    if (showHook != null) {
+      return showHook(
+        title: title,
+        body: body,
+        deliveryId: deliveryId,
+        intentId: intentId,
+        actions: actions,
+        why: why,
+      );
+    }
     if (!_initialized) return;
     // Android 13+ 通知权限未授权时，插件的 show 是静默 no-op——用户侧表现
     // 即「后台触达全盲但毫无日志」。这里显式探测一次并打日志，便于诊断。

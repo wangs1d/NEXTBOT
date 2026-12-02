@@ -36,7 +36,7 @@ Future<void> bootstrapWindowsWebView({
 }
 
 /// 子进程窗口专用的 WebView2 用户数据目录（[suffix] 区分用途，如
-/// "_briefing" / "_travel"）；LOCALAPPDATA 取不到时返回 null（回退插件默认）。
+/// "_travel"）；LOCALAPPDATA 取不到时返回 null（回退插件默认）。
 ///
 /// 仅作为 [ensureChildWebViewEnvironment] 加入失败时的独立实例兜底——
 /// 正常路径子窗口与主应用共用同一目录同一参数，直接加入同一个浏览器进程。

@@ -56,7 +56,6 @@ import type { ProactiveOutboundMessageService } from "../services/proactive-outb
 import type { HookBus } from "../services/hooks/index.js";
 import type { WebhookService } from "../services/webhook/index.js";
 import type { NotesService } from "../services/notes-service.js";
-import type { MorningBriefingScheduler } from "../services/morning-briefing-scheduler.js";
 import type { ExternalChatProvider } from "../external-model/types.js";
 import type { MoodInferenceService } from "../services/mood-inference-service.js";
 import type { MessageHubService } from "../services/message-hub-service.js";
@@ -146,7 +145,6 @@ export type AppServices = {
   hookBus: HookBus;
   webhookService: WebhookService;
   notesService: NotesService;
-  morningBriefingScheduler: MorningBriefingScheduler;
   externalChat: ExternalChatProvider | null;
   moodInferenceService: MoodInferenceService;
   /** 终端互连平台 —— 设备注册表（多设备并存，按 deviceId 路由） */

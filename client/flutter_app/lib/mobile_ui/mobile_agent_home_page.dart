@@ -351,7 +351,7 @@ class _AgentFilterRail extends StatelessWidget {
       child: dark
           ? ClipRRect(
               borderRadius: BorderRadius.circular(_kFilterHeight / 2),
-              clipBehavior: Clip.antiAliasWithSaveLayer,
+              clipBehavior: Clip.antiAlias,
               child: BackdropFilter(
                 filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                 child: rail,

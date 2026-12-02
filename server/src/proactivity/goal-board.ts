@@ -10,7 +10,8 @@
 //    逐步派后台任务推进、随生活变化重排。步骤状态机在 GoalPlanner
 //    （proactivity/goal-planner.ts），本板只管台账与生命周期。
 //
-// 旗舰预执行场景：晨间简报 —— 见 evaluators/morning_brief（数据全本地，即时拼接）
+// 旗舰预执行场景（晨间简报）已随早安卡下线移除（2026-12-02）；
+// 预执行目标现经 goal_ready 评估器独立投递。
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -21,7 +22,7 @@ export type GoalRecord = {
   actorId: string;
   /** track=盯一件事；preexec=后台提前备一件事；plan=长期目标拆步推进 */
   kind: "track" | "preexec" | "plan";
-  /** 场景类型（morning_brief / custom） */
+  /** 场景类型（自定义标记，由上层场景自赋） */
   type: string;
   title: string;
   status: GoalStatus;

@@ -242,7 +242,8 @@ test("账单/话费/快递/物流/取件码/快递单号 → high（用户明确
     textSnippet: "",
   });
   assert.equal(bill.importance, "high", "账单必须进入汇报");
-  assert.match(bill.reasons[0]!, /账单/);
+  // 2026-12-02 起主题带账单关键词的先走 transactional_bill 直通（早于营销/噪声判定）
+  assert.match(bill.reasons[0]!, /transactional_bill/);
 
   const phone = classifyMailImportance({
     from: "noreply@telecom.com",
@@ -554,7 +555,9 @@ test("服务级过滤：noise 邮件不回调 onNewMessage、不进 message-hub�
   await service.pollOnce(); // 基线
 
   mailbox.add(801, "GitHub <notifications@github.com>", "[GitHub] Build completed");
-  mailbox.add(802, "Autodesk <no-reply@autodesk.com>", "Your subscription receipt");
+  // 2026-12-02 起「Your subscription receipt」属交易性财务件（先于噪声判定进账单链），
+  // 噪声样本换成不带财务词的普通机器通知。
+  mailbox.add(802, "Autodesk <no-reply@autodesk.com>", "Autodesk 组件更新通知");
   mailbox.add(803, "friend@example.com", "周末聚餐呀", "周六晚上老地方见？");
   const result = await service.pollOnce();
   assert.ok(result.ok && result.handled === 3, "系统通知也计入 handled（UID 消费掉不重判）");
@@ -568,6 +571,52 @@ test("服务级过滤：noise 邮件不回调 onNewMessage、不进 message-hub�
   const again = await service.pollOnce();
   assert.ok(again.ok && again.handled === 0);
   assert.equal(service.status().noiseFiltered, 2);
+});
+
+// 2026-12-02 账单链修复：订阅收据/账单确认信（多为英文机器发件人 + List-Unsubscribe 头）
+// 先于营销/噪声判定，否则账单台账永远等不到数据（实证：连了邮箱但动态页账单区恒空）。
+test("交易性财务邮件先于营销/噪声判定：订阅收据进账单链，营销仍被拦", () => {
+  // a) 英文订阅收据：机器发件人 + List-Unsubscribe 头 + 主题无营销词 → 必须放行
+  const receipt = classifyMailImportance({
+    from: "Autodesk <no-reply@autodesk.com>",
+    subject: "Your subscription receipt",
+    textSnippet: "Thanks for your payment. This is your receipt for November.",
+    source: Buffer.from(
+      "From: no-reply@autodesk.com\r\nList-Unsubscribe: <mailto:un@autodesk.com>\r\n\r\nbody",
+      "latin1",
+    ),
+  });
+  assert.equal(receipt.importance, "high");
+  assert.match(receipt.reasons[0]!, /transactional_bill/);
+
+  // b) 账单专用发件人（billing@）：主题再中性也按财务件处理
+  const senderHit = classifyMailImportance({
+    from: "billing@stripe.com",
+    subject: "Your October summary is ready",
+    textSnippet: "",
+  });
+  assert.equal(senderHit.importance, "high");
+  assert.match(senderHit.reasons[0]!, /bill_sender/);
+
+  // c) 营销主题即使带财务词也让位：「电费缴费优惠」不得借道混进账单链
+  const promoFinance = classifyMailImportance({
+    from: "news@power.com",
+    subject: "电费缴费优惠进行时",
+    textSnippet: "",
+    source: Buffer.from(
+      "From: news@power.com\r\nList-Unsubscribe: <mailto:un@power.com>\r\n\r\nbody",
+      "latin1",
+    ),
+  });
+  assert.equal(promoFinance.importance, "promotional");
+
+  // d) 普通系统通知（无财务词）不受影响，仍走噪声判定
+  const noise = classifyMailImportance({
+    from: "noreply@notice01.cloud.huawei.com.cn",
+    subject: "暖冬兑礼进行时｜积分冲刺攻略已备好",
+    textSnippet: "",
+  });
+  assert.equal(noise.importance, "noise");
 });
 
 // 2026-11-14 用户定稿：验证码整封丢弃——与营销/系统通知同一短路，

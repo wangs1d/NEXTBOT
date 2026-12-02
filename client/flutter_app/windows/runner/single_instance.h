@@ -12,8 +12,8 @@
 // 窗口，请求它从托盘恢复并前置，随后自己立刻退出，绝不创建第二个窗口。
 //
 // ⚠️ 仅「主应用模式」可调用。本 exe 同时以「子窗口模式」被主应用
-// Process.start 拉起（行程窗 PAI_TRAVEL_PLAN_MAILBOX、今日简报
-// PAI_DAILY_BRIEFING_WINDOW、注册预览 PAI_REGISTER_PREVIEW），那些子进程
+// Process.start 拉起（行程窗 PAI_TRAVEL_PLAN_MAILBOX、注册预览
+// PAI_REGISTER_PREVIEW），那些子进程
 // 必须跳过本模块，否则它们会把既有主实例当成重复实例、反而把自己杀掉。
 namespace pai_single_instance {
 

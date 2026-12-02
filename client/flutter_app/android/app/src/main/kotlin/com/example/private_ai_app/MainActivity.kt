@@ -71,7 +71,6 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         AppContextHolder.init(this)
         super.configureFlutterEngine(flutterEngine)
-        flutterEngine.plugins.add(MobileBriefingPlugin(this))
         flutterEngine.plugins.add(PhoneBridgePlugin())
         flutterEngine.plugins.add(MobilePushPlugin())
         flutterEngine.plugins.add(MessageCapturePlugin())

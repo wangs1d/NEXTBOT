@@ -23,7 +23,6 @@ const DEFAULT_KIND_COOLDOWN_MS: Record<string, number> = {
   commitment: 12 * 60 * 60 * 1000,
   task_celebration: 30 * 60 * 1000,     // 恭喜：每任务一次（30min 防连发）
   // ── C 端生活管家场景（Task 20 统一频控注册）──
-  weather_alert: 30 * 60 * 1000,        // 恶劣天气预警：预警类需即时触达，30min 冷却防同一场雨连发
   life_reminder: 4 * 60 * 60 * 1000,    // 生活提醒（重要日子/预算超支/节律提醒等）：4h 冷却
   monthly_report: 24 * 60 * 60 * 1000,  // 月度报告（消费月报等）：每日最多 1 次
   // ── 评估器场景独立档（一个场景一个 kind，避免与生活提醒互相挤占冷却）──

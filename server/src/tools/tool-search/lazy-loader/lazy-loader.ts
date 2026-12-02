@@ -54,6 +54,8 @@ export class ResourceLazyLoader {
   private readonly negative = new Map<string, { result: LazyLoadResult; expiresAt: number }>();
   private readonly cacheKeys = new Map<string, Set<string>>();
   private readonly generations = new Map<string, string>();
+  // accessScope describes the cache namespace, not the identity of an authorization decision.
+  private readonly authorizers = new WeakMap<NonNullable<LazyLoadContext["canAccess"]>, string>();
   private readonly loading: Semaphore;
 
   constructor(
@@ -74,7 +76,12 @@ export class ResourceLazyLoader {
     this.generations.delete(resourceId);
     this.generations.set(resourceId, epoch);
     while (this.generations.size > this.memoryMaxEntries * 2) this.generations.delete(this.generations.keys().next().value!);
-    const flightKey = JSON.stringify([resourceId, context.tenantId, context.accessScope, context.schemaVersion, epoch]);
+    let authorizerId: string | undefined;
+    if (context.canAccess) {
+      authorizerId = this.authorizers.get(context.canAccess) ?? randomUUID();
+      this.authorizers.set(context.canAccess, authorizerId);
+    }
+    const flightKey = JSON.stringify([resourceId, context.tenantId, context.accessScope, context.schemaVersion, epoch, authorizerId]);
     const negative = this.negative.get(flightKey);
     if (negative && negative.expiresAt > Date.now()) return structuredClone(negative.result);
     const pending = this.inflight.get(flightKey);
@@ -135,6 +142,11 @@ export class ResourceLazyLoader {
       while (this.cacheKeys.size > this.memoryMaxEntries) this.cacheKeys.delete(this.cacheKeys.keys().next().value!);
       await this.setCached(cacheKey, schema);
     }
+    // Redis writes may yield while a publication/revocation invalidates this resource.
+    // The epoch-keyed cache cannot be reused, but this caller must not receive it either.
+    if (epoch !== this.generations.get(resourceId)) {
+      return fail(resourceId, "RESOURCE_CHANGED", "resource changed while publishing schema cache; rediscover before retry");
+    }
     return {
       ok: true,
       resource_id: resourceId,
@@ -171,16 +183,18 @@ export class ResourceLazyLoader {
     // 有 canAccess 必须拿完整记录再判一次——用戳代替会让权限复核失去依据。
     if (!context.canAccess) {
       const stamp = await this.readStamp(id);
-      return Boolean(stamp && stamp.updated_at === record.updated_at &&
+      return generation === this.generations.get(id) && Boolean(stamp && stamp.updated_at === record.updated_at &&
         stamp.version === record.level1.version && stamp.level3_pointer === record.level3_pointer &&
         stamp.status === "online" && stamp.tenant_id === record.tenant_id &&
         (!context.tenantId || stamp.tenant_id === context.tenantId));
     }
+    this.storeReads += 1;
     const current = await this.store.getRecord(id);
-    return Boolean(current && current.updated_at === record.updated_at &&
+    const allowed = Boolean(current && current.updated_at === record.updated_at &&
       current.level1.version === record.level1.version && current.level3_pointer === record.level3_pointer &&
       current.level1.status === "online" && current.tenant_id === record.tenant_id &&
-      (!context.tenantId || current.tenant_id === context.tenantId) && (!context.canAccess || await context.canAccess(current)));
+      (!context.tenantId || current.tenant_id === context.tenantId) && await context.canAccess(current));
+    return allowed && generation === this.generations.get(id);
   }
 
   /**

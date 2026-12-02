@@ -9,7 +9,7 @@ import '../services/media_session_service.dart';
 
 /// 岛内容类别（与原生 Kind 枚举一一对应）。
 /// briefing 已退役：简报就绪不再上岛，触达交给各呈现形态（悬浮窗/系统通知/
-/// 对话流卡片），见 _handleMorningBriefingEvent。
+/// 对话流卡片）。
 enum IslandKind { task, update, schedule, inbox, voice }
 
 /// 一条要在岛上展示的信息。

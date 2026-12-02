@@ -200,22 +200,22 @@ test("排槽：关怀类只进明日预览（需要一段时间静下来看）",
   assert.ok(at.kind === "slot" && at.slot.kind === "tomorrow_preview");
 });
 
-test("排槽：评估器晨报（greeting / evaluator:morning_brief）只进早安槽", () => {
+test("排槽：评估器规则名（source 的 evaluator: 前缀）按叶子名命中槽位偏好", () => {
   const p = makePlanner();
   // 2026-11-25 实证：真实提案的 kind 是话术分类 greeting，规则名只在 source 的
-  // evaluator: 前缀里。只按点号取叶子会漏成 default，早报被排到午间/下班/明日预览。
+  // evaluator: 前缀里。只按点号取叶子会漏成 default（sleep_boundary 本该只进睡前预览）。
   const at = p.assign(
     "u1",
     candidate({
       kind: "greeting",
-      source: "evaluator:morning_brief",
-      dedupKey: "mb1",
-      title: "晨间简报",
-      directText: "今天两场会，下午那场要带笔记本。",
+      source: "evaluator:sleep_boundary",
+      dedupKey: "sb1",
+      title: "深夜还在屏幕前",
+      directText: "23 点了，早点歇吧。",
     }),
     WED_0700,
   );
-  assert.ok(at.kind === "slot" && at.slot.kind === "morning", `实得 ${JSON.stringify(at)}`);
+  assert.ok(at.kind === "slot" && at.slot.kind === "tomorrow_preview", `实得 ${JSON.stringify(at)}`);
 });
 
 test("排槽：保质期赶不上任何槽 → no_slot 并留原因，不静默丢", () => {
@@ -413,7 +413,7 @@ test("管道：诊断视图里看得见当天的触点计划", () => {
   assert.ok(mine!.plan.slots.some((s) => s.candidates.includes("diag-1")));
 });
 
-test("管道：早安槽等当天首次解锁，没解锁就一轮都不说（§3.4）", () => {
+test("管道：早安槽等当天首次解锁，没解锁就一轮都不说", () => {
   const now = { value: WED_0700 };
   const planner = makePlanner({ now: WED_0700 });
   const h = makePipelineHarness({ planner, now: () => now.value });
@@ -421,7 +421,7 @@ test("管道：早安槽等当天首次解锁，没解锁就一轮都不说（§
   // 手机连着但锁着屏（人不在手机前）：有状态、无解锁
   h.presence.notePhoneState("u1", { interactive: false, screenOn: false, inCall: false, dnd: false, charging: true }, WED_0700);
   const d = h.pipeline.submitProposal(
-    candidate({ dedupKey: "mb", kind: "morning_briefing", directText: "今天两场会，下午那场要带笔记本。" }),
+    candidate({ dedupKey: "mb", kind: "alarm_wake", directText: "今天两场会，下午那场要带笔记本。" }),
   );
   assert.ok(d.proposal.slotId?.endsWith(":morning"), `实得 ${d.proposal.slotId}`);
   now.value = (d.proposal.deliverAfter ?? 0) + 1;

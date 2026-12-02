@@ -124,6 +124,7 @@ export class MemorySuppressionStore {
       this.db.prepare("SELECT keyword FROM memory_forgotten_keywords WHERE actor_id=? ORDER BY keyword").all(actorId),
       this.db.prepare("SELECT field FROM memory_forgotten_fields WHERE actor_id=? ORDER BY field").all(actorId),
       this.db.prepare("SELECT cleared_at FROM memory_actor_clear_barriers WHERE actor_id=?").get(actorId),
+      this.db.prepare("SELECT kind,identity FROM memory_forgotten_identities WHERE actor_id=? ORDER BY kind,identity").all(actorId),
     ]);
   }
 

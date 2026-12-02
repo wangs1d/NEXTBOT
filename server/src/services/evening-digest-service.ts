@@ -1,29 +1,27 @@
 /**
- * 晚间 digest 服务（Task 15 场景A 生活节律）——「明日预览」。
+ * 晚间 digest 服务（Task 15 场景A 生活节律）——「明日速览」。
  *
- * 2026-11-23 §3.4 分工写死（docs/prd-mobile-proactive-2026-11-23.md）：
- * **日程和截止事项只在早安出现；明日预览只讲天气，再加一两句闲聊。**
- * 于是本服务一次取数、两个出口：
- *   - digest（主动推送面）= 次日天气 / 穿衣带伞 + 一两句闲聊 + 周日作息周报，
- *     **不再列**明日行程、截止事项（DDL L2）、近期重要日子；
- *   - facts（问答数据面）= 完整明日事实（行程 + 天气 + DDL + 重要日子），
- *     只在用户主动问「明天有什么安排」时经 tomorrow-preview-bridge 注入
- *     `tomorrow_preview` 场景——那是问答不是主动推送，不受分工限制。
+ * 2026-12-02 用户拍板（§3.4 分工废止，早安卡整体下线）：明日速览**完整恢复**——
+ * 明日日程、明天到期 DDL（含今天已过期）、7 天窗口重要日子重新回到主动推送卡，
+ * 与次日天气同卡。原「日程和截止只在早安出现；明日预览只讲天气」的分工随晨报
+ * 一起作废。
  *
- * 搬走的内容没有丢：重要日子（生日/纪念日）搬回早安卡
- * （MorningBriefingService.importantDays，2026-11-04 那次搬到夜里、这次按
- * §3.4 搬回去）；行程与 DDL 本来就是早安的三源合并（已有）。
+ * 本服务一次取数、两个出口：
+ *   - digest（主动推送面）= 明日日程 + 次日天气 / 穿衣带伞 + DDL L2 + 重要日子
+ *     + 一两句闲聊 + 周日作息周报；
+ *   - facts（问答数据面）= 同一份完整明日事实，用户主动问「明天有什么安排」时
+ *     经 tomorrow-preview-bridge 注入 `tomorrow_preview` 场景——问答与推送
+ *     共用一份取数，形状一致。
  *
- * 没内容不发兜底话术（§3.4「没内容时」一行）：天气正常拿到就只发天气（有闲聊
- * 素材就加一两句）；天气拉取失败且没有闲聊素材 → narrationText 留空，调度器据此
+ * 没内容不发兜底话术：天气正常拿到就必有正文；天气拉取失败时，日程/DDL/重要
+ * 日子/闲聊素材任一在场也照发；全都拿不到 → narrationText 留空，调度器据此
  * 判 skipped，绝不硬凑「明天不用操心，早点睡」这类垫话。
  *
- * 送达链路不变：调度器（EveningDigestScheduler）到点触发 → 装配层
+ * 送达链路：调度器（EveningDigestScheduler）到点触发 → 装配层
  * onDigestTriggered → WS 推送（ServerEventType.EveningDigest）。
  * 文案仍是 2026-10-13 那条定调：narrationText 唯一文案源（通知/卡片/口播共用），
- * 主路交 agent 产出、兜底走确定性模板。2026-11-06「天气不上文案」的前提（卡上
- * 有行程可说）已随分工消失，现在天气就是这一格的全部内容，文案必须说天气。
- * 2026-10-24 收敛：删「今日回顾」与「行程超支」两块（白算 + 不属睡前场景）。
+ * 主路交 agent 产出、兜底走确定性模板。2026-10-24 收敛：删「今日回顾」与
+ * 「行程超支」两块（白算 + 不属睡前场景）。
  */
 
 import type { ScheduleTaskService } from "./schedule-task-service.js";
@@ -32,6 +30,7 @@ import { detectSevereWeatherAlerts } from "./weather-service.js";
 import type { WeatherService } from "./weather-service.js";
 import type { WeatherLocation, WeatherPrefsService } from "./weather-prefs-service.js";
 import {
+  importantDayTypeLabel,
   readUpcomingImportantDays,
   type ImportantDay,
   type ImportantDaysStoreLike,
@@ -47,8 +46,6 @@ export interface EveningDigestScheduleItem {
    * 本身，不重复进明日数据），预渲染成「7:20 叫你起床」式短句供 agent 消化。
    * 2026-10-26 用户拍板：advanceNotes 只进文案 prompt，不再上卡片
    * （卡上行程 = 时刻 + 简短标题两列，预告信息由 narration 承担）。
-   * 2026-11-23 §3.4：本条目整体退到**问答数据面**（TomorrowPreviewFacts）——
-   * 主动推送的明日预览不再列行程，行程是早安的内容。
    */
   advanceNotes?: string[];
 }
@@ -68,8 +65,8 @@ export interface EveningDigestTomorrowWeather {
 }
 
 /**
- * 问答数据面（2026-11-23 §3.4）：用户主动问「明天有什么安排」时要答全的
- * 那份事实。形状与 `tomorrow-preview.scene` 的 `PreviewDigestLike` 对齐，
+ * 问答数据面：用户主动问「明天有什么安排」时要答全的那份事实。
+ * 形状与 `tomorrow-preview.scene` 的 `PreviewDigestLike` 对齐，
  * 场景侧不需要区分新旧载荷。
  */
 export interface TomorrowPreviewFacts {
@@ -81,7 +78,6 @@ export interface TomorrowPreviewFacts {
   tomorrowWeather: EveningDigestTomorrowWeather | null;
   /**
    * DDL 三级提醒梯度的 L2 档（明天到期 + 今天已过期未交）。
-   * 主动推送面已按 §3.4 去掉这块，问答面照旧回答。
    */
   deadlineReminders?: DdlItem[];
   /** 近期重要日子（7 天窗口内的生日/纪念日，按剩余天数升序） */
@@ -89,21 +85,29 @@ export interface TomorrowPreviewFacts {
 }
 
 /**
- * 主动推送面 = 卡上的「明日预览」（§3.4 分工后的形状）。
- * 只有天气与一两句闲聊：日程 / 截止事项 / 重要日子在本载荷里根本不存在
- * （不是空数组，是整块删字段）——旧卡面读到 key 才会渲染，缺 key 自然什么都不出。
+ * 主动推送面 = 卡上的「明日速览」（2026-12-02 完整恢复后的形状）。
+ * 明日日程 + 次日天气 + DDL L2 + 重要日子 + 闲聊 + 周日作息周报。
+ * 后四块空/取不到时整块省略（不是空数组）——旧卡面读到 key 才会渲染，
+ * 缺 key 自然什么都不出。
  */
 export interface EveningDigest {
   date: string;
+  /** 明日行程（与问答面同一份取数；advanceNotes 不上卡，仅喂文案） */
+  tomorrowSchedule: EveningDigestScheduleItem[];
   /** 次日天气（既无天气位置偏好、也无定位兜底时 null） */
   tomorrowWeather: EveningDigestTomorrowWeather | null;
   /**
-   * 闲聊素材（§3.4「可接今天聊过的事、当天承诺跟进、节律关怀」）：
-   * 最多两句，由装配层的取用口给；没有就整块省略。
+   * DDL L2 档：明天到期 + 今天已过期未交（补推口径下时点错位，整块省略）。
+   */
+  deadlineReminders?: DdlItem[];
+  /** 近期重要日子（7 天窗口，生日/纪念日，按剩余天数升序） */
+  importantDays?: ImportantDay[];
+  /**
+   * 闲聊素材：最多两句，由装配层的取用口给；没有就整块省略。
    */
   chatLines?: string[];
   /**
-   * 周日作息周报（§10 需求八：每周日搭在明日预览 slot）：
+   * 周日作息周报（§10 需求八：每周日搭在明日速览 slot）：
    * 平均入睡/起床、与上周对比、一句建议（不说教）。非周日或无数据 → 省略。
    */
   rhythmReport?: string[];
@@ -126,17 +130,18 @@ export interface EveningPreviewMaterial {
 }
 
 /**
- * 主动推送的明日预览到底有没有内容可发（§3.4「没内容时」那一格：天气拉取
- * 失败且没有闲聊素材 → skipped，不发，也不发兜底话术）。
- *
- * narrationText 一起判空是投递侧的硬要求：客户端拿到空文案会整张卡丢弃
- * （EveningDigest 事件在 text 为空时直接 return），与其推一张空卡，
- * 不如按 skipped 留痕。调度器（EveningDigestScheduler）是唯一调用方。
+ * 主动推送的明日速览到底有没有内容可发：日程/天气/DDL/重要日子/闲聊/周报
+ * 任一在场即算有；narrationText 一起判空是投递侧的硬要求：客户端拿到空文案
+ * 会整张卡丢弃（EveningDigest 事件在 text 为空时直接 return），与其推一张
+ * 空卡，不如按 skipped 留痕。调度器（EveningDigestScheduler）是唯一调用方。
  */
 export function hasEveningDigestContent(d: EveningDigest): boolean {
   if (d.narrationText.trim().length === 0) return false;
   return (
+    d.tomorrowSchedule.length > 0 ||
     d.tomorrowWeather !== null ||
+    (d.deadlineReminders?.length ?? 0) > 0 ||
+    (d.importantDays?.length ?? 0) > 0 ||
     (d.chatLines?.length ?? 0) > 0 ||
     (d.rhythmReport?.length ?? 0) > 0
   );
@@ -158,14 +163,14 @@ export type EveningDigestDeps = {
    * 天气定位兜底（2026-10-23）：`weatherPrefsService` 只有 PUT /weather/prefs 一个
    * 写入口、客户端从不调用，于是明日速览常年「天气我这儿没真实数据」。装配层
    * 在这里注入被动定位来源（位置历史的最新定位样本）。
-   * 与晨报不同，睡前是后台定时路径：不做按需 GPS 请求（会唤醒手机并等 12s）。
+   * 睡前是后台定时路径：不做按需 GPS 请求（会唤醒手机并等 12s）。
    */
   locationProvider?: (sessionId: string) => Promise<WeatherLocation | null>;
   /**
    * 文案生成 agent（2026-10-13 定调：文案交给 agent，不硬编码）。
    * 传入结构化的明日信息，agent 动态产出睡前文案；未注入/失败/空输出
    * 回退确定性模板（composeNarration），不阻塞 digest 主链路。
-   * 与晨报同款模式（ephemeralTurn 单次小调用，克制调用）。
+   * ephemeralTurn 单次小调用，克制调用。
    * 第二参 opts.systemPrompt = agent 自身 soul（【人格】块）——文案受
    * agent 本人性格影响，换人设产出味道跟着变。
    */
@@ -179,24 +184,21 @@ export type EveningDigestDeps = {
    */
   soulProvider?: (sessionId: string) => string | null | Promise<string | null>;
   /**
-   * DDL 雷达（大学生线 L2 档）：**只喂问答数据面**（facts.deadlineReminders）。
-   * 2026-11-23 §3.4：截止事项不再进主动推送的明日预览——早安才是讲截止的地方。
-   * 未注入 = 问答面也不带这块；只读扫描，不推送——投递由本服务自身的睡前出口
+   * DDL 雷达（大学生线 L2 档）：明天到期 + 今天已过期未交，推送卡与问答面共用。
+   * 未注入 = 两面都不带这块；只读扫描，不推送——投递由本服务自身的睡前出口
    * 完成，避免与承诺板分钟级梯度提醒撞车。
    */
   ddlRadar?: DdlRadarLike | null;
   /**
-   * 重要日子存储：读 important_dates KV 中的
-   * important_dates KV。**只喂问答数据面**（§3.4：生日/纪念日搬回早安卡，
-   * 夜里那张卡不再列）。未注入 = 不做该块。
+   * 重要日子存储：读 important_dates KV 中的生日/纪念日（7 天窗口）。
+   * 推送卡与问答面共用同一份取数。未注入 = 不做该块。
    */
   importantDaysStore?: ImportantDaysStoreLike;
   /**
-   * 闲聊素材取用口（2026-11-23 §3.4）：明日预览除了天气只允许一两句闲聊，
+   * 闲聊素材取用口：明日速览正文之外允许一两句闲聊，
    * 素材来自触点计划里已落进本 slot 的 social 候选 / 节律关怀 / 周日作息周报，
    * 由装配层注入（服务侧不新造数据源、不开新调度器）。
-   * 未注入 / 抛错 / 返回空 = 只发天气；天气也拿不到 → narrationText 为空，
-   * 调度器判 skipped。
+   * 未注入 / 抛错 / 返回空 = 不带闲聊。
    */
   previewMaterialProvider?: (
     sessionId: string,
@@ -225,7 +227,7 @@ function clipItemTitle(raw: string): string {
   return s.length <= 20 ? s : `${s.slice(0, 20)}…`;
 }
 
-/** 闲聊最多两句（§3.4「明日预览只讲天气，再加一两句闲聊」） */
+/** 闲聊最多两句（正文已把明天的正事交代完，闲聊只做点缀） */
 const CHAT_LINES_MAX = 2;
 /** 单条闲聊/周报行的上卡长度（超长截断兜底——通知是一行表面） */
 const CHAT_LINE_MAX_CHARS = 60;
@@ -255,8 +257,6 @@ function cleanMaterialLines(raw: unknown, max: number): string[] {
 
 /**
  * 天气事实行（供 LLM prompt）：现象 + 温度区间 + 雨时段 + 预警。
- * §3.4 之后天气就是这一格的正文主体，所以它重新回到文案数据面
- * （2026-11-06「天气不上文案」的前提是卡上有行程可说，现在没有了）。
  */
 function formatWeatherFacts(w: EveningDigestTomorrowWeather | null): string {
   if (!w) return "（明天天气没取到，不要编）";
@@ -288,7 +288,7 @@ export class EveningDigestService {
   constructor(private readonly deps: EveningDigestDeps = {}) {}
 
   /**
-   * 主动推送面（明日预览卡）：天气 + 一两句闲聊（§3.4）。
+   * 主动推送面（明日速览卡）：明日日程 + 天气 + DDL L2 + 重要日子 + 闲聊。
    * 一次取数同时算出问答面，见 buildPreviewBundle。
    */
   async generateDigest(
@@ -299,8 +299,8 @@ export class EveningDigestService {
   }
 
   /**
-   * 问答数据面（§3.4 例外通道）：用户在对话里问「明天有什么安排」时答全——
-   * 行程 + 天气 + 截止事项 + 重要日子。这是问答不是主动推送，不受分工限制。
+   * 问答数据面：用户在对话里问「明天有什么安排」时答全——
+   * 行程 + 天气 + 截止事项 + 重要日子。与推送面共用一份取数。
    * 零 LLM（skipNarration 语义在这里恒成立）。
    */
   async generatePreviewFacts(
@@ -338,32 +338,31 @@ export class EveningDigestService {
         );
         return null;
       }),
-      // 闲聊素材与问答面数据并行取：它只喂文案，取不到就当没有
+      // 闲聊素材并行取：它只喂文案，取不到就当没有
       this.fetchChatMaterial(sessionId, now),
     ]);
+
+    // DDL L2 档（推送卡与问答面共用）：明天到期 + 今天已过期未交（过期项按
+    // 时间自然排在前面）。补推口径（previewDate）下 radar 按真实时钟分 tier，
+    // 时点错位 → 整块省略。
+    const ddl = previewMatch ? [] : this.fetchDeadlineReminders(sessionId);
+    // 近期重要日子（7 天窗口，确定性读取，零 LLM）：补推口径用虚拟"今天"
+    // 计算剩余天数，与 date 标签保持一致。
+    const importantDays = readUpcomingImportantDays(this.deps.importantDaysStore, sessionId, {
+      now,
+    });
 
     const facts: TomorrowPreviewFacts = {
       date: localDateKey(now),
       tomorrowSchedule,
       tomorrowWeather: tomorrowBundle,
+      ...(ddl.length > 0 ? { deadlineReminders: ddl } : {}),
+      ...(importantDays.length > 0 ? { importantDays } : {}),
     };
-    // L2 档（问答面专属，2026-11-23 §3.4 后不再上主动推送的卡）：
-    // 明天到期 + 今天已过期未交（过期项按时间自然排在前面）。
-    // 补推口径（previewDate）下 radar 按真实时钟分 tier，时点错位 → 省略
-    if (!previewMatch) {
-      const ddl = this.fetchDeadlineReminders(sessionId);
-      if (ddl.length > 0) facts.deadlineReminders = ddl;
-    }
-    // 近期重要日子（7 天窗口，确定性读取，零 LLM）：主动推送面已按 §3.4 撤下
-    // （展示位搬回早安卡），这里只留给问答面——问「明天有什么安排」照旧要说。
-    // 补推口径用虚拟"今天"计算剩余天数，与 date 标签保持一致。
-    const importantDays = readUpcomingImportantDays(this.deps.importantDaysStore, sessionId, {
-      now,
-    });
-    if (importantDays.length > 0) facts.importantDays = importantDays;
 
     const digest: EveningDigest = {
       date: localDateKey(now),
+      tomorrowSchedule,
       tomorrowWeather: tomorrowBundle,
       ...(material.lines.length > 0 ? { chatLines: material.lines } : {}),
       // 作息周报只搭周日那一格（§10 需求八）；取用口在非周日给了也不上卡
@@ -372,6 +371,8 @@ export class EveningDigestService {
         : {}),
       narrationText: "",
     };
+    if (ddl.length > 0) digest.deadlineReminders = ddl;
+    if (importantDays.length > 0) digest.importantDays = importantDays;
     digest.narrationText = opts.skipNarration
       ? ""
       : await this.composeNarrationText(sessionId, digest);
@@ -402,7 +403,7 @@ export class EveningDigestService {
     }
   }
 
-  /** DDL L2 取数（问答面）：radar 未注入 / 抛错 → 空数组（整块省略），不阻塞 digest */
+  /** DDL L2 取数（推送卡与问答面共用）：radar 未注入 / 抛错 → 空数组（整块省略），不阻塞 digest */
   private fetchDeadlineReminders(sessionId: string): DdlItem[] {
     if (!this.deps.ddlRadar) return [];
     try {
@@ -442,12 +443,11 @@ export class EveningDigestService {
   }
 
   /**
-   * agent 提示词：数据段 = 「明天天气 + 可聊的素材」（2026-11-23 §3.4 分工）。
-   * 行程 / 截止事项 / 重要日子在这里根本不存在——它们只属于早安那张卡，
-   * 数据面删净比写禁令可靠（模型看不到就不会说）。
+   * agent 提示词：数据段 = 「明日安排 + 天气 + 截止事项 + 重要日子 + 可聊素材」
+   * （2026-12-02 完整恢复后的口径）。
    * 口吻归 soulProvider（SpeechHub system 单点，人格+记忆+语境多因素），
    * user 段不放人格设定、不放禁令模板（2026-11-06：禁令/人设一律不加，
-   * 只删数据）；仅保留内容性要求。
+   * 没有的数据自然不说）；仅保留内容性要求。
    */
   private buildNarrationPrompt(d: EveningDigest): string {
     // 明天日期从 digest.date（今日本地键）推导，不新取时钟
@@ -456,7 +456,31 @@ export class EveningDigestService {
     const week = ["日", "一", "二", "三", "四", "五", "六"];
     const dateLabel = `${tomorrow.getMonth() + 1}月${tomorrow.getDate()}日 周${week[tomorrow.getDay()]}`;
 
-    const dataLines = [`- 明天（${dateLabel}）的天气：${formatWeatherFacts(d.tomorrowWeather)}`];
+    const dataLines: string[] = [];
+    if (d.tomorrowSchedule.length > 0) {
+      const lines = d.tomorrowSchedule.map(
+        (s) => `  - ${s.time ?? ""} ${s.title}${s.advanceNotes?.length ? `（${s.advanceNotes.join("，")}）` : ""}`.trimEnd(),
+      );
+      dataLines.push(`- 明天（${dateLabel}）的安排：\n${lines.join("\n")}`);
+    } else {
+      dataLines.push("- 明天（" + dateLabel + "）暂时没有安排");
+    }
+    if (d.deadlineReminders && d.deadlineReminders.length > 0) {
+      const lines = d.deadlineReminders.map((item) => {
+        const time = localTimeHm(Date.parse(item.dueAt));
+        return `  - ${item.overdue ? `今天 ${time} 已过还没交` : `明天 ${time} 前`}：《${item.title}》`;
+      });
+      dataLines.push(`- 要交的东西（最要紧，必须说）：\n${lines.join("\n")}`);
+    }
+    // 只把「明天就到」的重要日子喂给文案；更远的 7 天窗口留给卡片展示
+    const tomorrowDays = (d.importantDays ?? []).filter((x) => x.daysUntil === 1);
+    if (tomorrowDays.length > 0) {
+      const lines = tomorrowDays.map(
+        (x) => `  - ${x.name}${x.relationship ? `（${x.relationship}）` : ""}：${importantDayTypeLabel(x.type)}`,
+      );
+      dataLines.push(`- 明天是特别的日子：\n${lines.join("\n")}`);
+    }
+    dataLines.push(`- 明天的天气：${formatWeatherFacts(d.tomorrowWeather)}`);
     if (d.rhythmReport && d.rhythmReport.length > 0) {
       dataLines.push(`- 这周的作息（周日才有一条）：${d.rhythmReport.join("；")}`);
     }
@@ -467,26 +491,26 @@ export class EveningDigestService {
     return [
       // 口吻不在这里定：agent 人格走 soulProvider（SpeechHub system 单点），
       // 由人格、记忆、语境等多种因素决定；user 段只给任务与数据（2026-11-06）。
-      "根据下面的信息，写今晚「明日预览」要发给用户的一条消息正文。",
+      "根据下面的信息，写今晚「明日速览」要发给用户的一条消息正文。",
       "",
-      "这一格只回答一个问题：明天出门要跟天气打什么招呼。日程和要交的东西归早上那张卡说，这里不重复。",
+      "这一格把明天交代清楚：有什么安排、有没有要交的东西、天气怎么样、有没有特别的日子。",
       "",
       "素材：",
       ...dataLines,
       "",
       "写法：",
-      "- 一到两句，短句。天气只挑最要紧的那一点说（要不要带伞 / 早晚温差 / 有没有预警），" +
+      "- 有要交的东西必须先说：明天要交的直接点名，今天已过期还没交的要正经提一句别拖。",
+      "- 有安排就交代明天大概有什么：两三个以内可以点名时刻，多了就说个数和最要紧的一件；" +
+        "没有安排就一句「明天没什么安排」带过。",
+      "- 天气只挑最要紧的那一点说（要不要带伞 / 早晚温差 / 有没有预警），" +
         "说人话：「明早有点凉，午后能到 22 度」「雨大概在下午两点多到五点，伞放包里」，" +
         "不要念数字表，也不要一行一条报数据。",
-      "- 有温差就说穿衣上的那句，有雨就说带伞，有预警就正经提一句别看天气就出门；" +
-        "天气平平常就一句带过，不用硬找话说。",
+      "- 明天是生日/纪念日就顺口带一句祝福的话头；不是就不提。",
       "- 有素材就顺口加一两句闲聊（接今天聊过的事、作息上的关心），最多两句；" +
-        "素材为空就只说天气，不许编没发生的事，也不许硬凑「今天过得真快」这类空话。",
+        "素材为空就不凑，也不许编没发生的事。",
       "- 有作息周报就带一句，只报数字和一句建议，不说教、不评判。",
-      "- 松弛不等于贫嘴：「就下雨这点事」「不就个XX」这种把正事说成玩笑的轻浮腔不许有，" +
-        "提醒要正经给，收尾可以随意。",
-      "- 可以有自然的语气词或一句收尾（「伞放包里」），但别每次都一个套路。",
-      "- 不要：敬语、「亲爱的」、「您好」、「温馨提示」、汇报腔、排比、书面语、emoji、标题、引号、换行、任何解释。",
+      "- 总共一到三句，短句；松弛不等于贫嘴，「就下雨这点事」这种把正事说成玩笑的轻浮腔不许有；" +
+        "不要敬语、「亲爱的」、「您好」、「温馨提示」、汇报腔、排比、书面语、emoji、标题、引号、换行、任何解释。",
       "只输出消息正文本身。",
     ].join("\n");
   }
@@ -611,19 +635,64 @@ export class EveningDigestService {
 
   /**
    * 确定性兜底文案（LLM 未注入/失败/空输出时降级用，不再是文案主源）。
-   * 2026-11-23 §3.4 口径：只说天气 + 素材里那一两句；**没素材不凑话**——
-   * 天气也拿不到时返回空串，调度器据此判 skipped（PRD：没内容不发兜底话术，
-   * 原来那句「明天没安排，想睡就多睡会儿」随行程块一起撤下）。
+   * 口径：DDL 最要紧排最前，然后日程、天气、重要日子；**没素材不凑话**——
+   * 全都拿不到时返回空串，调度器据此判 skipped（PRD：没内容不发兜底话术）。
    */
   private composeNarration(d: EveningDigest): string {
     const parts: string[] = [];
+    const ddl = deadlineBit(d.deadlineReminders);
+    if (ddl) parts.push(ddl);
+    const schedule = scheduleBit(d.tomorrowSchedule);
+    if (schedule) parts.push(schedule);
     const weather = weatherBit(d.tomorrowWeather);
     if (weather) parts.push(weather);
+    const day = importantDayBit(d.importantDays);
+    if (day) parts.push(day);
     // 作息周报（周日）与闲聊素材：素材本身就是人话行，只补句号，不改写
     for (const line of d.rhythmReport ?? []) parts.push(ensureSentence(line));
     for (const line of d.chatLines ?? []) parts.push(ensureSentence(line));
     return parts.join("").trim();
   }
+}
+
+/**
+ * 兜底文案的截止句（DDL 最要紧，永远排在最前）：明天要交的直接点名，
+ * 今天已过期的提醒别拖；最多念三项防止兜底文案被撑爆。
+ */
+function deadlineBit(items: DdlItem[] | undefined): string {
+  if (!items || items.length === 0) return "";
+  const parts: string[] = [];
+  for (const item of items.slice(0, 3)) {
+    const ts = Date.parse(item.dueAt);
+    const time = Number.isFinite(ts) ? localTimeHm(ts) : "";
+    parts.push(
+      item.overdue
+        ? `今天${time ? ` ${time} ` : ""}已过还没交的《${item.title}》`
+        : `明天${time ? ` ${time} ` : ""}前要交的《${item.title}》`,
+    );
+  }
+  return `别忘了${parts.join("，")}。`;
+}
+
+/** 兜底文案的日程句：两项以内点名时刻+标题，更多只报个数和头一件 */
+function scheduleBit(items: EveningDigestScheduleItem[]): string {
+  if (items.length === 0) return "";
+  if (items.length <= 2) {
+    const list = items.map((i) => (i.time ? `${i.time} ${i.title}` : i.title)).join("、");
+    return `明天 ${list}。`;
+  }
+  const first = items[0]!;
+  const head = first.time ? `${first.time} ${first.title}` : first.title;
+  return `明天有 ${items.length} 个安排，${head}打头。`;
+}
+
+/** 兜底文案的重要日子句：只提明天就到的那个（更远的留给卡片展示） */
+function importantDayBit(days: ImportantDay[] | undefined): string {
+  const hit = (days ?? []).find((x) => x.daysUntil === 1);
+  if (!hit) return "";
+  const type = importantDayTypeLabel(hit.type);
+  const subject = hit.name.endsWith(type) ? hit.name : `${hit.name}的${type}`;
+  return `明天是${subject}。`;
 }
 
 /** 素材行 → 一句话（末尾没标点就补个句号；空行不产出任何字符） */
@@ -634,7 +703,7 @@ function ensureSentence(raw: string): string {
 }
 
 /**
- * 兜底文案的天气句（确定性模板也要说天气——§3.4 之后这就是这一格的正文）：
+ * 兜底文案的天气句（确定性模板也要说天气）：
  * 现象 + 温度、温差、预警、雨时段，只挑用得上的，不念数据表。
  */
 function weatherBit(w: EveningDigestTomorrowWeather | null): string {

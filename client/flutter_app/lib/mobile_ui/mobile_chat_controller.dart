@@ -9,7 +9,6 @@ import "../core/services/nb_http.dart";
 import "package:url_launcher/url_launcher.dart";
 
 import "../app/ambient_feeds_controller.dart";
-import "../app/app_helpers.dart";
 import "../app/phone_call_controller.dart";
 import "../core/config/api_config.dart";
 import "../core/db/isar_local_history_store.dart";
@@ -25,7 +24,6 @@ import "../core/services/client_geofence_service.dart";
 import "../core/services/client_location_service.dart";
 import "../core/services/local_notification_service.dart";
 import "../core/services/local_notification_actions.dart";
-import "../core/services/mobile_briefing_launcher.dart";
 import "../core/services/ongoing_status_service.dart";
 import "../core/services/proactive_decision.dart";
 import "../core/services/tts_player.dart";
@@ -1906,9 +1904,6 @@ class MobileChatController extends ChangeNotifier {
         // 睡前提醒（2026-10-16 接线）：narrationText 是唯一文案源，落文字气泡。
         // 后台不发系统通知（离线兜底已由服务端 proactivePipeline 承担）。
         _handleEveningDigestEvent(payload);
-      case "morning.briefing":
-        // 早安简报（2026-11-29 落聊天流定稿）：落对话流专属卡，通知只做提醒面。
-        _handleMorningBriefingEvent(payload);
       case "agent.transfer_reminder":
         // 接驳提醒（行程段临近到达）：落对话流确认卡，一键回复帮我叫车。
         _handleTransferReminderEvent(payload);
@@ -2316,89 +2311,18 @@ class MobileChatController extends ChangeNotifier {
     _mainThreadMessages.insert(insertIndex, digest);
     _persist(digest);
     notifyListeners();
-  }
-
-  /// 晨报 messageId（幂等锚）：与服务端 WAL 留底 / 历史回填同一 id 空间
-  /// （morning-briefing-<本地日期>），同日重复事件 / 历史回填按同 id 去重。
-  static String _localBriefingDateKey(DateTime d) =>
-      "${d.year}-${d.month.toString().padLeft(2, "0")}"
-      "-${d.day.toString().padLeft(2, "0")}";
-
-  /// 早安简报落流公共入口（2026-11-29 落聊天流定稿，推翻 2026-10-02
-  /// 「简报不落聊天流」）：WS 事件与桌面根分发器桥（main._landMorningBriefingMessage）
-  /// 共用。内容真相源在对话流里——结构化 briefing 由 MorningBriefingCard 渲染，
-  /// 旧服务端无 briefing 结构时降级纯文本气泡；同 messageId 幂等不重复落。
-  void landMorningBriefing(Map<String, dynamic> payload) {
-    final Object? rawBriefing = payload["briefing"];
-    final Map<String, dynamic>? briefingMap =
-        rawBriefing is Map ? rawBriefing.cast<String, dynamic>() : null;
-    String text = payload["narrationText"]?.toString() ?? "";
-    if (text.trim().isEmpty) {
-      text = briefingMap?["narrationText"]?.toString() ?? "";
-    }
-    if (text.trim().isEmpty) return;
-    final bool structured = briefingMap != null && briefingMap.isNotEmpty;
-    final String serverMessageId = (payload["messageId"] ?? "").toString().trim();
-    final String messageId = serverMessageId.isNotEmpty
-        ? serverMessageId
-        : "morning-briefing-${_localBriefingDateKey(DateTime.now())}";
-    final int tsMs = payload["ts"] is num
-        ? (payload["ts"] as num).toInt()
-        : DateTime.now().millisecondsSinceEpoch;
-    final int existingIndex = _mainThreadMessages
-        .indexWhere((ChatMessage m) => m.messageId == messageId);
-    if (existingIndex >= 0) {
-      final ChatMessage existing = _mainThreadMessages[existingIndex];
-      if (!structured || existing.contentType == "morning_briefing") return;
-      final ChatMessage upgraded = existing.copyWith(
-        text: text.trim(),
-        contentType: "morning_briefing",
-        morningBriefing: briefingMap,
-      );
-      _mainThreadMessages[existingIndex] = upgraded;
-      _persist(upgraded);
-      notifyListeners();
-      return;
-    }
-    final ChatMessage message = ChatMessage(
-      messageId: messageId,
-      sessionId: _mainSessionKey,
-      role: "assistant",
-      text: text.trim(),
-      timestamp: DateTime.fromMillisecondsSinceEpoch(tsMs),
-      contentType: structured ? "morning_briefing" : "text",
-      morningBriefing: structured ? briefingMap : null,
-    );
-    int insertIndex = _mainThreadMessages
-        .indexWhere((ChatMessage m) => m.timestamp.isAfter(message.timestamp));
-    if (insertIndex < 0) insertIndex = _mainThreadMessages.length;
-    _mainThreadMessages.insert(insertIndex, message);
-    _persist(message);
-    notifyListeners();
-  }
-
-  /// 早安简报 WS 事件（手机端唯一 owner）：落卡 + 提醒面通知。
-  /// 通知只在后台或不在对话页时发（前台正看着对话流即视为已触达，
-  /// 与日程到点提醒同口径）；点开回 App 即见对话里的简报卡，
-  /// 不再有「通知只有摘要、点进去什么都没有」的空转。
-  void _handleMorningBriefingEvent(Map<String, dynamic> payload) {
-    landMorningBriefing(payload);
-    final bool chatVisible =
-        AmbientFeedsController.instance.isChatTabActive?.call() ?? false;
-    if (_appBackgrounded || !chatVisible) {
-      final String text = payload["narrationText"]?.toString().trim() ?? "";
-      if (text.isEmpty) return;
-      final Object? rawBriefing = payload["briefing"];
-      final Map<String, dynamic> briefing =
-          rawBriefing is Map ? rawBriefing.cast<String, dynamic>() : payload;
-      unawaited(MobileBriefingLauncher.showBriefingNotification(
-        title: "每日简报",
-        message: buildMobileBriefingSummary(briefing),
-        payload: jsonEncode(<String, dynamic>{
-          "mode": payload["mode"]?.toString() ?? "card",
-          "narrationText": text,
-          "briefing": briefing,
-        }),
+    // 后台触达（2026-12-02）：切后台但进程存活时聊天 WS 仍在线（KeepAlive
+    // 前台服务保活），服务端 offline-event-pusher 判 mobileDelivered=true
+    // 不会走厂商推送兜底——这里补本地系统横幅（类微信，与 _finalizeReply /
+    // _handleReminderPopupEvent 同款模式）。透传写穿回前台取件落在前台不
+    // 命中；旧帧由 ts 新鲜度（120s）挡住，不弹过期横幅。同 messageId 去重
+    // / 升级路径已在上方 return，天然只对首投弹一次。
+    final bool fresh = DateTime.now().millisecondsSinceEpoch - tsMs < 120000;
+    if (_appBackgrounded && fresh) {
+      unawaited(LocalNotificationService.show(
+        title: "明日速览",
+        body: text.trim(),
+        deliveryId: messageId,
       ));
     }
   }

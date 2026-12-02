@@ -223,7 +223,7 @@ function minuteLabel(minuteOf: number): string {
 }
 
 const SLOT_TITLES: Record<string, string> = {
-  morning: "早安简报",
+  morning: "早安",
   leave_home: "出门路上",
   midday: "午间",
   leave_work: "下班路上",

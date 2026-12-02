@@ -26,7 +26,8 @@ import type { Database as SqliteDatabase } from "better-sqlite3";
 
 import { isUserUnderstandingEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
-import { contentRevision, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
+import { contentRevision, detachClaimSources, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
+import { peekMemorySuppressionStore } from "./memory-suppression.js";
 
 /** 理解的性质标注（决定回答时的转述方式） */
 export type UnderstandingKind =
@@ -190,6 +191,9 @@ export class UserUnderstandingStore {
     const topic = normalizeTopic(input.topic ?? "");
     const note = normalizeNote(input.note ?? "");
     if (!actorId || !topic || topic.length > 24 || !note || note.length > 200) return null;
+    const suppression = peekMemorySuppressionStore();
+    if ([input.sourceRef, ...(input.metadata?.evidence.map((item) => item.sourceRef) ?? [])]
+      .some((ref) => ref && suppression?.isIdentityForgotten(actorId, "source", ref))) return null;
     const kind = normalizeUnderstandingKind(input.kind);
 
     const now = new Date().toISOString();
@@ -424,8 +428,24 @@ export class UserUnderstandingStore {
 
   /** actor 级清理（memory-clear-service 级联调用，隐私闭环） */
   forgetSources(actorId: string, sourceRefs: string[]): number {
-    return this.db.transaction(() => sourceRefs.reduce((n, ref) => n +
-      this.db.prepare("DELETE FROM user_understanding WHERE actor_id=? AND source_ref=?").run(actorId, ref).changes, 0))();
+    const refs = new Set(sourceRefs.filter((ref) => ref.trim()));
+    if (!actorId.trim() || refs.size === 0) return 0;
+    return this.db.transaction(() => {
+      let deleted = 0;
+      for (const row of this.db.prepare("SELECT * FROM user_understanding WHERE actor_id=?").all(actorId) as UnderstandingRow[]) {
+        const detached = detachClaimSources(toNote(row), refs);
+        if (!detached.affected) continue;
+        if (detached.remove) {
+          deleted += this.db.prepare("DELETE FROM user_understanding WHERE id=? AND actor_id=?").run(row.id, actorId).changes;
+        } else {
+          // The normalized note may carry an appended quotation of the original
+          // source. Keep its independently supported meaning, not that quotation.
+          this.db.prepare("UPDATE user_understanding SET source_ref=?,metadata_json=?,note=? WHERE id=? AND actor_id=?")
+            .run(detached.sourceRef, JSON.stringify(detached.metadata), normalizeNoteForCompare(row.note), row.id, actorId);
+        }
+      }
+      return deleted;
+    })();
   }
 
   purgeActor(actorId: string): number {

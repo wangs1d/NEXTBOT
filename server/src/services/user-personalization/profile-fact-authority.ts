@@ -87,12 +87,33 @@ function stripListPrefix(line: string): string {
   return line.replace(/^\s*[-*+]\s*/, "");
 }
 
+/** 投影落点：档案字段 → 目标 section 标题（2026-12-02 居住地独立成块） */
+const LOCATION_FIELDS = new Set<string>(["居住地"]);
+const SECTION_FOR_FIELD = (field: string): string =>
+  LOCATION_FIELDS.has(field) ? "居住与位置" : "基本信息";
+
+/** section 标题 → 字段桶（渲染时按 section 分组替换） */
+function bucketBySection(
+  fields: Iterable<string>,
+): Map<string, string[]> {
+  const buckets = new Map<string, string[]>();
+  for (const f of fields) {
+    const title = SECTION_FOR_FIELD(f);
+    const list = buckets.get(title) ?? [];
+    list.push(f);
+    buckets.set(title, list);
+  }
+  return buckets;
+}
+
 /**
- * USER_PROFILE.md 投影：把「基本信息」section 内的档案字段行替换为权威值。
+ * USER_PROFILE.md 投影：把档案字段行替换为权威值，按字段落点分区处理。
  *
  * - 同一字段的多个别名行（称呼 / 用户称呼）合并成**一行**权威行；
  * - 行内历史注解（「称呼：王哥；也曾使用"王king"」）被清掉——演变链归权威库；
  * - 插入位置沿用该 section 内首个被替换行的位置，保持已有行序；
+ * - 「居住与位置」section 缺失但权威库有居住地时，自动补建该 section
+ *   （紧随「基本信息」之后；基本信息也不存在时落到文末）；
  * - 权威库没有的字段（无 fact）保持原样，不擅自删用户可见内容；
  * - facts 为空 → 原样返回（零注入）。
  */
@@ -105,18 +126,62 @@ export function projectProfileMarkdown(
   const forgotten = new Set(forgottenFields.map(canonicalFactField));
   if (canon.size === 0 && !forgotten.size) return md;
 
-  const lines = md.split("\n");
-  const bounds = sectionBounds(lines, "基本信息");
-  if (!bounds) return md;
-  const { start, end } = bounds;
+  const relevant = new Set<string>([...canon.keys(), ...forgotten]);
+  // Explicitly forgotten fields can survive in legacy/misplaced sections.
+  // Deletion follows the field identity, not today's presentation layout.
+  const lines = md.split("\n").filter((line) => {
+    const parsed = parseFieldLine(line);
+    const field = parsed ? profileFieldOfLabel(parsed.label) : "";
+    return !field || !forgotten.has(field) || canon.has(field);
+  });
 
+  let out = lines;
+  for (const [title, fields] of bucketBySection(relevant)) {
+    out = projectSectionFields(out, title, fields, canon, forgotten, {
+      // 居住与位置缺失时插在「基本信息」之后——按**当前**行号探测（前面的
+      // 分组投影会改变行数），不能用进场时的旧行号。
+      afterSectionTitle: title === "居住与位置" ? "基本信息" : null,
+    });
+  }
+  return out.join("\n");
+}
+
+/**
+ * 单个 section 的字段行投影。section 不存在且桶里确有权威字段时补建
+ * （afterSectionTitle 给出锚点：插在该 section 之后；锚点缺失落文末）。
+ */
+function projectSectionFields(
+  lines: string[],
+  title: string,
+  fields: readonly string[],
+  canon: ReadonlyMap<string, string>,
+  forgotten: ReadonlySet<string>,
+  opts: { afterSectionTitle: string | null },
+): string[] {
+  const sectionFields = new Set<string>(fields);
+  const bounds = sectionBounds(lines, title);
+  if (!bounds) {
+    const authoritativelyMissing = fields.some((f) => canon.has(f));
+    if (!authoritativelyMissing) return lines;
+    const heading = `## ${title}`;
+    const block = [heading, "", ...fields.filter((f) => canon.has(f)).map((f) =>
+      renderCanonicalLine({ field: f, value: canon.get(f)! }),
+    ), ""];
+    const at = opts.afterSectionTitle
+      ? (sectionBounds(lines, opts.afterSectionTitle)?.end ?? lines.length)
+      : lines.length;
+    const withBlank = at > 0 && lines[at - 1]?.trim() !== "" ? ["", ...block] : block;
+    return [...lines.slice(0, at), ...withBlank, ...lines.slice(at)];
+  }
+
+  const { start, end } = bounds;
   const kept: string[] = [];
   let insertAt = -1;
   for (let i = start; i < end; i++) {
     const line = lines[i]!;
     const parsed = parseFieldLine(line);
     const field = parsed ? profileFieldOfLabel(parsed.label) : "";
-    if (field && (canon.has(field) || forgotten.has(field))) {
+    if (field && sectionFields.has(field) && (canon.has(field) || forgotten.has(field))) {
       if (insertAt < 0) insertAt = kept.length;
       continue; // 该字段行由权威投影替代
     }
@@ -125,12 +190,12 @@ export function projectProfileMarkdown(
   if (insertAt < 0) insertAt = 0;
 
   // 稳定顺序：按标准字段表顺序渲染（称呼 → 职业 → 居住地 …）
-  const authoritative = PROFILE_FIELDS.filter((f) => canon.has(f)).map((f) =>
+  const authoritative = PROFILE_FIELDS.filter((f) => canon.has(f) && sectionFields.has(f)).map((f) =>
     renderCanonicalLine({ field: f, value: canon.get(f)! }),
   );
 
   const rebuilt = [...kept.slice(0, insertAt), ...authoritative, ...kept.slice(insertAt)];
-  return [...lines.slice(0, start), ...rebuilt, ...lines.slice(end)].join("\n");
+  return [...lines.slice(0, start), ...rebuilt, ...lines.slice(end)];
 }
 
 /** 定位 markdown `## 标题` section 的内容行区间 [start, end) */

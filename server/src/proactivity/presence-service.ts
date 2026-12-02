@@ -77,7 +77,7 @@ export class PresenceService {
 
   /** actorId → 手机最近状态 */
   private readonly phone = new Map<string, PhoneState>();
-  /** 当天首次解锁（actorId → 本地日期 + 时刻）：§3.4 早安槽的触发条件 */
+  /** 当天首次解锁（actorId → 本地日期 + 时刻）：早间触点（first_unlock）的触发条件 */
   private readonly firstUnlockOfDay = new Map<string, { date: string; at: number }>();
 
   constructor(private readonly deps: PresenceServiceDeps = {}) {}
@@ -110,7 +110,7 @@ export class PresenceService {
     });
     if (s.interactive) {
       this.noteActivity(actorId, at);
-      // 当天首次解锁（§3.4 早安的触发条件）：只在第一次落，后续解锁不刷新
+      // 当天首次解锁（first_unlock 槽位的触发条件）：只在第一次落，后续解锁不刷新
       const key = localDayKey(at);
       const hit = this.firstUnlockOfDay.get(actorId);
       if (!hit || hit.date !== key) this.firstUnlockOfDay.set(actorId, { date: key, at });
@@ -119,15 +119,15 @@ export class PresenceService {
 
   /**
    * 当天首次解锁时刻（ms）；今天还没解锁 / 从来没有过手机状态 → null。
-   * 只活在内存里：重启后等手机重连再报，早安最坏是晚一点播，不会重复播
-   * （当日去重在 prefs.morningBriefing.deliveredAt 那一侧）。
+   * 只活在内存里：重启后等手机重连再报，早间触点最坏是晚一点触发，不会重复触发
+   * （下游槽位条件每 tick 重算，不依赖此处的持久化）。
    */
   firstUnlockToday(actorId: string, now = Date.now()): number | null {
     const hit = this.firstUnlockOfDay.get(actorId);
     return hit && hit.date === localDayKey(now) ? hit.at : null;
   }
 
-  /** 此刻是否拿得到这个用户的手机状态（过期/从未上报 = false，早安因此不拦） */
+  /** 此刻是否拿得到这个用户的手机状态（过期/从未上报 = false，first_unlock 因此不拦） */
   hasPhoneSignal(actorId: string, now = Date.now()): boolean {
     return this.phoneState(actorId, now) !== null;
   }

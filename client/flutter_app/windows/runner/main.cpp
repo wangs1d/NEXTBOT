@@ -96,11 +96,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // 主应用单实例：同一登录会话内只允许一个主进程。
   //
   // 本 exe 还以「子窗口模式」被主应用 Process.start 拉起（行程窗 /
-  // 今日简报 / 注册预览，均由环境变量门控），那些子进程必须跳过本判定——
+  // 注册预览，均由环境变量门控），那些子进程必须跳过本判定——
   // 否则它们会把既有主实例当成重复实例、反而把自己杀掉。
   const bool child_window_mode =
       GetEnvironmentVariableW(L"PAI_TRAVEL_PLAN_MAILBOX", nullptr, 0) > 0 ||
-      GetEnvironmentVariableW(L"PAI_DAILY_BRIEFING_WINDOW", nullptr, 0) > 0 ||
       GetEnvironmentVariableW(L"PAI_REGISTER_PREVIEW", nullptr, 0) > 0;
   // 已有主实例（点 X 后驻留在托盘里）：请求它恢复并前置主窗口，本进程
   // 立即退出，绝不再建第二个窗口/后台服务。窗口未就绪的启动竞态由模块

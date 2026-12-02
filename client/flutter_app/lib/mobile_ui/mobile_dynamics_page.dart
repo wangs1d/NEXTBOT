@@ -35,6 +35,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   Map<String, dynamic> _data = const <String, dynamic>{};
   List<String> _order = <String>[];
   List<String?> _pins = <String?>[null, null];
+
+  /// true = 用户动过置顶（拖拽 / 换位 / 移出）。false 时套默认置顶：
+  /// 财务卡（账单）钉左槽——它是动态页的主组件，空态也是「接入账单」的入口。
+  bool _pinsTouched = false;
   Set<String> _autoExcluded = <String>{};
 
   /// true = 有卡片正在被长按拖拽。轮播在拖拽期间暂停自动翻页，
@@ -152,10 +156,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     if (!mounted) return;
     setState(() {
       _order = layout.order;
-      _pins = <String?>[
-        layout.pins.isNotEmpty ? layout.pins[0] : null,
-        layout.pins.length > 1 ? layout.pins[1] : null,
-      ];
+      _pinsTouched = layout.pinsTouched;
+      _pins = _pinsTouched
+          ? <String?>[
+              layout.pins.isNotEmpty ? layout.pins[0] : null,
+              layout.pins.length > 1 ? layout.pins[1] : null,
+            ]
+          : const <String?>["bill", null];
       _autoExcluded = layout.excluded.toSet();
       _reconcileLayout();
     });
@@ -303,15 +310,15 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
     final List<Map<String, dynamic>> bills =
         _sortBills(_listOf("bills", "recent"));
-    if (bills.isNotEmpty) {
-      cards.add(_DynamicsCard(
-        id: "bill",
-        kind: _DynamicsKind.bill,
-        items: bills,
-        timestamp: _maxTime(bills, "occurredAt"),
-        priority: _maxPriority(_DynamicsKind.bill, bills, now),
-      ));
-    }
+    // 账单卡常驻（2026-12-02 定调：财务是默认置顶的主组件）：空态不是白占，
+    // 而是给用户一个「导入 CSV / 连接邮箱」的接入入口。
+    cards.add(_DynamicsCard(
+      id: "bill",
+      kind: _DynamicsKind.bill,
+      items: bills,
+      timestamp: _maxTime(bills, "occurredAt"),
+      priority: _maxPriority(_DynamicsKind.bill, bills, now),
+    ));
 
     final List<Map<String, dynamic>> mail =
         sortMailByNewest(_listOf("mail", "recent"));
@@ -395,6 +402,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         order: List<String>.of(_order),
         pins: List<String?>.of(_pins),
         excluded: _autoExcluded.toList(),
+        pinsTouched: _pinsTouched,
       ),
     ));
   }
@@ -413,6 +421,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     if (slot < 0 || slot > 1 || _slotIds[slot] == id) return;
     final String? displaced = _slotIds[slot];
     setState(() {
+      _pinsTouched = true;
       final List<String?> nextPins = List<String?>.of(_pins);
       final int existing = nextPins.indexOf(id);
       final bool displacedMoved = existing >= 0 && existing != slot;
@@ -431,6 +440,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     if (sourceSlot < 0 || sourceSlot == targetSlot) return;
     final String? displaced = _slotIds[targetSlot];
     setState(() {
+      _pinsTouched = true;
       final List<String?> nextPins = List<String?>.of(_pins);
       nextPins[sourceSlot] = displaced;
       nextPins[targetSlot] = id;
@@ -443,6 +453,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   /// 槽位卡拖到信息流卡上：移出置顶，插到目标卡前面，且不再被自动补位。
   void _moveTopCardToFeed(String id, String targetId) {
     setState(() {
+      _pinsTouched = true;
       _pins = <String?>[
         for (final String? pin in _pins) pin == id ? null : pin,
       ];
@@ -495,7 +506,6 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   Widget _buildBody(MobilePalette p) {
-    final List<_DynamicsCard> all = _cards;
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final double feedWidth = constraints.maxWidth - 32;
@@ -506,29 +516,11 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
           padding: const EdgeInsets.only(bottom: 24),
           children: <Widget>[
             _buildTopArea(p, slotWidth),
-            if (all.isEmpty) _buildEmpty(p),
             for (final _DynamicsCard card in feed)
               _buildFeedCard(p, card, feedWidth),
           ],
         );
       },
-    );
-  }
-
-  Widget _buildEmpty(MobilePalette p) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 40, 20, 24),
-      child: Column(
-        children: <Widget>[
-          Icon(Icons.graphic_eq, size: 44, color: p.textMuted),
-          const SizedBox(height: 12),
-          Text(
-            "还没有动静\n识别到账单、快递或重要邮件时会出现在这里",
-            textAlign: TextAlign.center,
-            style: TextStyle(color: p.textSecondary, fontSize: 14),
-          ),
-        ],
-      ),
     );
   }
 
@@ -627,9 +619,9 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         _monthly == null ? null : _MonthlyView(_monthly!);
     final VoidCallback? onTap = switch (card.kind) {
       _DynamicsKind.mail => () => _openMailDetail(context, card.items),
-      _DynamicsKind.bill => monthly != null
-          ? () => _openMonthlyDetail(context, _monthly!, card.items)
-          : null,
+      // 账单卡（空/非空同路）：点进账单内容页，导入 CSV / 连邮箱都在页内做，
+      // 卡面不放操作（2026-12-02 用户要求「操作进内容页，不放卡片表面」）。
+      _DynamicsKind.bill => () => _openBillsPage(context),
       _DynamicsKind.subscription => () => _openSubscriptions(context),
       _DynamicsKind.parcel => null,
     };
@@ -686,9 +678,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             pages: _billFeedPages(monthly, card.items),
             pageHeight: 72,
             pause: _dragPause,
-            onTap: monthly != null
-                ? () => _openMonthlyDetail(context, _monthly!, card.items)
-                : null,
+            onTap: () => _openBillsPage(context),
           ),
         _DynamicsKind.mail => _AggregateCard(
             icon: Icons.mail_outline,
@@ -760,7 +750,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   ) {
     if (m == null) {
       if (bills.isEmpty) {
-        return <Widget>[_BillPanel(big: "—", tag: "本月合计", sub: "暂无账单")];
+        return <Widget>[
+          _BillPanel(
+              big: "—", tag: "本月合计", sub: "连接邮箱后账单自动入账"),
+        ];
       }
       final Map<String, dynamic> item = bills.first;
       final num? amount = item["amount"] as num?;
@@ -773,6 +766,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             switch (item["source"]?.toString()) {
               "email" => "邮件识别",
               "sms" => "短信识别",
+              "csv" => "CSV导入",
               _ => "通知识别",
             },
             _fmtTime(((item["occurredAt"] as num?) ?? 0).toInt()),
@@ -785,7 +779,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       _BillPanel(
         big: noData ? "—" : "¥${_fmtAmount(m.totalAmount)}",
         tag: "本月合计",
-        sub: noData ? "这个月还没有识别到账单" : "${m.count} 笔 · ${m.momLine}",
+        sub: noData ? "连接邮箱后账单自动入账" : "${m.count} 笔 · ${m.momLine}",
       ),
     ];
     final num chargedCount = _MonthlyView._n(m.subscriptions, "chargedCount");
@@ -892,13 +886,14 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     if (mounted) unawaited(_load(silent: true));
   }
 
+
   /// 槽位账单卡小轮播：合计 + 订阅（两页以内，槽位空间有限）。
   List<Widget> _billSlotPages(_MonthlyView m) {    final bool noData = m.count == 0;
     final List<Widget> pages = <Widget>[
       _BillMiniPanel(
         amount: noData ? null : m.totalAmount,
         tag: "本月合计",
-        sub: noData ? "这个月还没有识别到账单" : "${m.count} 笔 · ${m.momLine}",
+        sub: noData ? "连接邮箱后账单自动入账" : "${m.count} 笔 · ${m.momLine}",
       ),
     ];
     final num chargedCount = _MonthlyView._n(m.subscriptions, "chargedCount");
@@ -1010,25 +1005,23 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     );
   }
 
-  /// 点账单卡 → 月报明细页（小结块 + 类目筛选 + 明细，类目可改）。
+  /// 点账单卡 → 账单内容页（空/非空同路）：页内有月小结 + 明细（类目可改）。
+  /// 接入不做 UI 入口（2026-12-02 用户拍板）：邮箱在能力页连接后，账单邮件
+  /// 由服务端自动识别入账，无需按钮；CSV 导入暂时下线（服务端端点保留）。
   /// [bills] 是服务端 `bills.recent`，已按 `monthly` 的同一个自然月窗口取好
   /// （2026-11-30）：明细与标题「X月小结」必须同月，不能再混进 30 天滚动窗里的上月末条目。
-  void _openMonthlyDetail(
-    BuildContext context,
-    Map<String, dynamic> monthly,
-    List<Map<String, dynamic>> bills,
-  ) {
-    unawaited(
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => MobileMonthlyDetailPage(
-            monthly: monthly,
-            bills: bills,
-            billTypes: _billTypes,
-          ),
+  /// 返回后静默重拉：类目纠正后卡面轮播要对上。
+  Future<void> _openBillsPage(BuildContext context) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileMonthlyDetailPage(
+          monthly: _monthly,
+          bills: _listOf("bills", "recent"),
+          billTypes: _billTypes,
         ),
       ),
     );
+    if (mounted) unawaited(_load(silent: true));
   }
 }
 
@@ -1846,11 +1839,15 @@ class _DynamicsLayout {
     this.order = const <String>[],
     this.pins = const <String?>[null, null],
     this.excluded = const <String>[],
+    this.pinsTouched = false,
   });
 
   final List<String> order;
   final List<String?> pins;
   final List<String> excluded;
+
+  /// true = 用户动过置顶；false 时客户端套默认置顶（账单卡钉左槽）。
+  final bool pinsTouched;
 }
 
 class _DynamicsLayoutStore {
@@ -1865,6 +1862,9 @@ class _DynamicsLayoutStore {
           jsonDecode(await file.readAsString()) as Map<String, dynamic>;
       final List<dynamic> rawPins =
           json["pins"] as List<dynamic>? ?? const <dynamic>[];
+      // 老版本布局没有 pinsTouched 字段：存过非 null pin 就视为动过（迁移）
+      final bool pinsTouched =
+          json["pinsTouched"] == true || rawPins.any((dynamic e) => e is String);
       return _DynamicsLayout(
         order: (json["order"] as List<dynamic>? ?? const <dynamic>[])
             .whereType<String>()
@@ -1878,6 +1878,7 @@ class _DynamicsLayoutStore {
         excluded: (json["excluded"] as List<dynamic>? ?? const <dynamic>[])
             .whereType<String>()
             .toList(),
+        pinsTouched: pinsTouched,
       );
     } catch (_) {
       return const _DynamicsLayout();
@@ -1895,6 +1896,7 @@ class _DynamicsLayoutStore {
           "order": layout.order,
           "pins": layout.pins,
           "excluded": layout.excluded,
+          "pinsTouched": layout.pinsTouched,
           "updatedAt": DateTime.now().toIso8601String(),
         }),
         flush: true,
@@ -2035,6 +2037,31 @@ class _TopCard extends StatelessWidget {
         final List<Widget>? pages = billPages;
         if (pages != null && pages.isNotEmpty) {
           body = _MiniCarousel(pages: pages, pause: pause);
+          break;
+        }
+        if (card.items.isEmpty) {
+          // 空账单卡：接入引导卡面，点卡进账单内容页（操作在页内做）。
+          body = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                "暂无账单",
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: -0.2,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                "连接邮箱后账单自动入账",
+                style: TextStyle(color: p.textMuted, fontSize: 11),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          );
           break;
         }
         final Map<String, dynamic> item = card.items.first;
@@ -2379,11 +2406,15 @@ class _MonthlyView {
   }
 }
 
-/// 月报明细页：小结块 + 类目筛选 + 全部明细，类目在这里改。
+/// 账单内容页：月小结块 + 类目筛选 + 全部明细，类目在这里改。
 ///
 /// 改类目 → POST /api/dynamics/bills/category → 服务端回写台账并打纠正标记，
 /// 下一次识别把这条当训练样本用（分类器反馈闭环）。改完只更新本地这一行，
 /// 不回灌整页重拉：合计要变的是下一次打开动态页，用户当场看的是这条改对了。
+///
+/// 空态（2026-12-02）：动态页账单卡空/非空都点进本页；不做任何接入按钮——
+/// 邮箱在能力页连接后账单邮件自动识别入账（服务端全自动），CSV 导入暂时
+/// 下线（服务端端点保留，客户端无入口）。
 class MobileMonthlyDetailPage extends StatefulWidget {
   const MobileMonthlyDetailPage({
     super.key,
@@ -2392,7 +2423,8 @@ class MobileMonthlyDetailPage extends StatefulWidget {
     required this.billTypes,
   });
 
-  final Map<String, dynamic> monthly;
+  /// 月结数据；null = 服务端台账未启用（空态只给提示文案）。
+  final Map<String, dynamic>? monthly;
   final List<Map<String, dynamic>> bills;
   final List<String> billTypes;
 
@@ -2498,7 +2530,17 @@ class _MobileMonthlyDetailPageState extends State<MobileMonthlyDetailPage> {
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
-    final _MonthlyView m = _MonthlyView(widget.monthly);
+    final Map<String, dynamic>? monthly = widget.monthly;
+    // 空 = 无月结数据且无明细：只给提示文案（邮箱连接后自动入账），无操作按钮。
+    final bool noData = monthly == null && _bills.isEmpty;
+    if (noData) {
+      return Scaffold(
+        backgroundColor: p.background,
+        appBar: _GlassAppBar(title: "账单"),
+        body: _BillEmptyHint(p: p),
+      );
+    }
+    final _MonthlyView m = _MonthlyView(monthly!);
     final List<String> options = <String>["全部"];
     for (final Map<String, dynamic> b in _bills) {
       final String t = b["billType"]?.toString() ?? "";
@@ -2513,7 +2555,7 @@ class _MobileMonthlyDetailPageState extends State<MobileMonthlyDetailPage> {
                 .toList(growable: false);
     return Scaffold(
       backgroundColor: p.background,
-      appBar: const _GlassAppBar(title: "账单"),
+      appBar: _GlassAppBar(title: "账单"),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: <Widget>[
@@ -2564,6 +2606,45 @@ class _MobileMonthlyDetailPageState extends State<MobileMonthlyDetailPage> {
               ),
         ],
       ),
+    );
+  }
+}
+
+/// 账单空态：只有说明文案，无操作按钮（2026-12-02 用户拍板）。
+/// 接入链路是全自动的——邮箱在能力页连接后，服务端扫描账单邮件自动入账；
+/// CSV 导入暂时下线，服务端端点保留，客户端不做入口。
+class _BillEmptyHint extends StatelessWidget {
+  const _BillEmptyHint({required this.p});
+
+  final MobilePalette p;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(24, 48, 24, 24),
+      children: <Widget>[
+        Icon(Icons.receipt_outlined, size: 44, color: p.textMuted),
+        const SizedBox(height: 16),
+        Center(
+          child: Text(
+            "还没有账单",
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 18,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.2,
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Center(
+          child: Text(
+            "在能力页连接邮箱后，账单邮件会自动识别入账，\n不用手动导入",
+            style: TextStyle(color: p.textMuted, fontSize: 13, height: 1.5),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ],
     );
   }
 }

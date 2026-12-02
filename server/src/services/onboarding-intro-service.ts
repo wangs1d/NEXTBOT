@@ -8,7 +8,7 @@
 //     → 广播 identity_renamed（两端共享）→ 标记 done，此后永不再触发。
 //
 // 用户称呼在注册时即落账号 displayName（注册表单填写），开场白时顺带写
-// structured_facts「称呼」供 prompt/晨报同源使用；不再在对话里问称呼。
+// structured_facts「称呼」供 prompt 同源使用；不再在对话里问称呼。
 //
 // 「确保落库」不靠 LLM 自觉调工具：agent.update_identity 默认不在常驻工具集、
 // 且 prompt 禁写工具名/场景映射，所以答案由服务端确定性拦截写入。
@@ -79,7 +79,7 @@ export class OnboardingIntroService {
       now,
     );
     if (!started) return;
-    // 注册时登记的用户名称 → structured_facts「称呼」（prompt/晨报同源）。
+    // 注册时登记的用户名称 → structured_facts「称呼」（prompt 同源）。
     const userName = this.userNameOf(actorId);
     if (userName) {
       try {

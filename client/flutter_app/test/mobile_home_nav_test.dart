@@ -1,14 +1,10 @@
-// 手机端主壳 widget 测试：4 tab 自绘导航卡、设置页菜单、简报页渲染。
-// 网络依赖通过注入 http.Client mock 解决；本地存储走临时目录。
+// 手机端主壳 widget 测试：4 tab 自绘导航卡、设置页菜单。
+// 本地存储走临时目录。
 library;
-
-import "dart:convert";
 
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
-import "package:http/http.dart" as http;
 import "package:path_provider_platform_interface/path_provider_platform_interface.dart";
-import "package:nextbot/mobile_ui/mobile_briefing_page.dart";
 import "package:nextbot/mobile_ui/mobile_chat_controller.dart";
 import "package:nextbot/mobile_ui/mobile_home.dart";
 import "package:nextbot/mobile_ui/mobile_line_icons.dart";
@@ -16,48 +12,6 @@ import "package:nextbot/mobile_ui/mobile_profile_page.dart";
 import "package:nextbot/mobile_ui/mobile_theme.dart";
 
 import "helpers/temp_path_provider.dart";
-
-/// 假 http client：/api/morning-briefing 返回样例简报,其余返回 404。
-class _MockHttpClient extends http.BaseClient {
-  @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    final String url = request.url.toString();
-    if (url.contains("/api/morning-briefing")) {
-      final String body = jsonEncode(<String, dynamic>{
-        "ok": true,
-        "briefing": <String, dynamic>{
-          "date": "2026-10-07 周三",
-          "appellation": "王哥",
-          "agentGreeting": "早上好",
-          "todaySchedule": <Map<String, dynamic>>[
-            <String, dynamic>{"id": "s1", "title": "写周报", "time": "10:00"},
-            <String, dynamic>{
-              "id": "d1",
-              "title": "数据结构作业",
-              "time": "17:00",
-              "kind": "deadline",
-            },
-          ],
-          "todoFollowups": <String, dynamic>{
-            "pending": <String>["查一下机票"],
-            "doneTodayCount": 2,
-          },
-        },
-      });
-      return http.StreamedResponse(
-        Stream<List<int>>.value(utf8.encode(body)),
-        200,
-        headers: const <String, String>{"content-type": "application/json; charset=utf-8"},
-        request: request,
-      );
-    }
-    return http.StreamedResponse(
-      Stream<List<int>>.value(utf8.encode("not found")),
-      404,
-      request: request,
-    );
-  }
-}
 
 void main() {
   setUp(() {
@@ -138,27 +92,5 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     controller.dispose();
     await tester.pump();
-  });
-
-  testWidgets("简报页渲染服务端样例数据", (WidgetTester tester) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: MobileBriefingPage(client: _MockHttpClient()),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text("2026-10-07 周三"), findsOneWidget);
-    expect(find.text("王哥，早上好"), findsOneWidget);
-    expect(find.text("今日日程"), findsOneWidget);
-    expect(find.text("写周报"), findsOneWidget);
-    // 2026-11-04 收敛：笔记/热搜/纪念日不再进晨报；DDL 并入日程并带「截止：」前缀
-    expect(find.text("没看过的笔记"), findsNothing);
-    expect(find.text("近期重要日子"), findsNothing);
-    expect(find.text("截止：数据结构作业"), findsOneWidget);
-    expect(find.text("之前交代的事"), findsOneWidget);
-    // 2026-10-16 天气/穿衣迁出简报（搬往睡前提醒），页面不再渲染这两块
-    expect(find.text("多云 18°C"), findsNothing);
-    expect(find.text("穿衣建议"), findsNothing);
   });
 }

@@ -61,7 +61,7 @@ export async function seedOnboardingStage(
   return sync.seedIfAbsent(actorId, ONBOARDING_STATE_KV_KEY, JSON.stringify(value));
 }
 
-/** 用户称呼（structured_facts「称呼」字段，与晨报/首启向导同源）。 */
+/** 用户称呼（structured_facts「称呼」字段，与首启向导同源）。 */
 export function userAliasOf(actorId: string): string | undefined {
   try {
     return (

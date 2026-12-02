@@ -1,9 +1,8 @@
 // Task 15 生活节律测试：
 //  1. detectSevereWeatherAlerts：暴雨/雷暴/冻雨/大雪/高温/寒潮/大风 确定性检测
-//  2. EveningDigestService：明日预览主动推送面（只有天气 + 一两句闲聊，
-//     2026-11-23 §3.4 分工）+ 问答数据面（行程/天气/DDL/重要日子照旧答全）
+//  2. EveningDigestService：明日速览主动推送面（2026-12-02 完整恢复：明日日程
+//     + 天气 + DDL L2 + 重要日子 + 一两句闲聊）+ 问答数据面（同一份取数）
 //     + 没内容不发（skipped）
-//  3. 晨报恶劣天气预警联动：预警 + 当日有日程 → 回调一次（同日去重）
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -12,7 +11,6 @@ import {
   EveningDigestService,
   hasEveningDigestContent,
 } from "../src/services/evening-digest-service.js";
-import { MorningBriefingService } from "../src/services/morning-briefing-service.js";
 import { renderTomorrowPreviewFacts } from "../src/render/scenes/tomorrow-preview.scene.js";
 
 const SESSION = "actor-evening-digest-test";
@@ -48,7 +46,7 @@ test("预警检测：高温/寒潮/大风按阈值", () => {
   assert.deepEqual(detectSevereWeatherAlerts({ weatherText: "晴", maxC: 37, windKmh: 50 }), ["高温", "大风"]);
 });
 
-// ── 2. EveningDigestService：一次取数、两个出口（§3.4）──────────────
+// ── 2. EveningDigestService：一次取数、两个出口 ─────────────────────
 
 /** 明天（真实明天，9:30「项目周会」）+ 一条后天的事（不该出现在明日数据里） */
 function scheduleMock() {
@@ -131,8 +129,8 @@ const makeFullService = (
     ...deps,
   });
 
-test("明日预览推送面：只有天气与闲聊，载荷里没有行程/截止/重要日子（§3.4 分工写死）", async () => {
-  // 3 天后的生日：7 天窗口内，问答面会有、推送面必须没有
+test("明日速览推送面：完整恢复——日程/天气/DDL/重要日子同卡（2026-12-02）", async () => {
+  // 明天（1 天后）的生日：7 天窗口内、daysUntil=1 → 卡与文案都带
   const soon = new Date();
   soon.setDate(soon.getDate() + 3);
   const soonMMDD = `${String(soon.getMonth() + 1).padStart(2, "0")}-${String(soon.getDate()).padStart(2, "0")}`;
@@ -166,33 +164,36 @@ test("明日预览推送面：只有天气与闲聊，载荷里没有行程/截�
 
   const digest = await svc.generateDigest(SESSION);
 
-  // 天气在文案里（§3.4：天气就是这一格的正文，2026-11-06「天气不上文案」作废）
+  // 天气块照旧
   assert.equal(digest.tomorrowWeather?.text, "雷暴");
   assert.deepEqual(digest.tomorrowWeather?.alerts, ["雷暴"]);
   assert.equal(digest.tomorrowWeather?.rainWindowLabel, "下午 14–18 点");
-  assert.match(digest.narrationText, /雷暴/);
-  assert.match(digest.narrationText, /17~23℃/);
-  assert.match(digest.narrationText, /预警/);
-  assert.match(digest.narrationText, /伞/);
 
-  // 行程 / 截止 / 重要日子：不是空数组，是整块没有这个 key（卡面读不到 key 就什么都不出）
-  assert.equal("tomorrowSchedule" in digest, false);
-  assert.equal("deadlineReminders" in digest, false);
-  assert.equal("importantDays" in digest, false);
-  assert.doesNotMatch(digest.narrationText, /项目周会|数据结构作业|妈妈/);
+  // 完整恢复的四块都在卡上：行程 / 截止 / 重要日子 / 天气
+  assert.equal(digest.tomorrowSchedule[0]?.title, "项目周会");
+  assert.equal(digest.deadlineReminders?.[0]?.title, "交数据结构作业");
+  assert.equal(digest.importantDays?.[0]?.name, "妈妈");
   assert.equal(hasEveningDigestContent(digest), true);
 
-  // 同一份数据的问答面三块都还在（§3.4 是搬家，不是删数据）
+  // 兜底文案：DDL 最要紧排最前，然后日程，再天气；3 天后的生日不进文案
+  assert.match(digest.narrationText, /要交的《交数据结构作业》/);
+  assert.match(digest.narrationText, /明天 09:30 项目周会/);
+  assert.match(digest.narrationText, /雷暴/);
+  assert.match(digest.narrationText, /伞/);
+  assert.doesNotMatch(digest.narrationText, /妈妈/);
+
+  // 同一份数据的问答面四块也都在（一次取数、两个出口）
   const facts = await svc.generatePreviewFacts(SESSION);
   assert.equal(facts.tomorrowSchedule[0]?.title, "项目周会");
   assert.equal(facts.deadlineReminders?.[0]?.title, "交数据结构作业");
   assert.equal(facts.importantDays?.[0]?.name, "妈妈");
+  assert.equal(facts.tomorrowWeather?.text, "雷暴");
 });
 
-test("问答数据面不受分工限制：问「明天有什么安排」照旧拿到完整行程", async () => {
+test("两个出口共享同一份取数：推送面喂场景块同样列全行程", async () => {
   const svc = makeFullService();
-  const facts = await svc.generatePreviewFacts(SESSION);
 
+  const facts = await svc.generatePreviewFacts(SESSION);
   assert.equal(facts.tomorrowSchedule.length, 1);
   assert.equal(facts.tomorrowSchedule[0]!.title, "项目周会");
   assert.equal(facts.tomorrowWeather?.text, "雷暴");
@@ -203,10 +204,11 @@ test("问答数据面不受分工限制：问「明天有什么安排」照旧�
   assert.match(factsBlock, /- 09:30 项目周会/);
   assert.match(factsBlock, /天气：雷暴 17–23℃|天气：雷暴 17~23℃/);
 
-  // 推送面喂同一个场景也不会漏出行程——载荷里根本没有那一面（缺键 ≠ 没日程）
+  // 推送面同一份取数：场景块照样列全（问答与推送形状一致）
   const digest = await svc.generateDigest(SESSION);
   const pushBlock = renderTomorrowPreviewFacts(digest);
-  assert.doesNotMatch(pushBlock, /行程：|项目周会/);
+  assert.match(pushBlock, /行程：/);
+  assert.match(pushBlock, /项目周会/);
   assert.match(pushBlock, /雷暴/);
 });
 
@@ -226,18 +228,26 @@ test("闲聊素材：取用口给的话进文案，最多两句、空行不凑�
   assert.doesNotMatch(digest.narrationText, /第三条/);
 });
 
-test("没内容不发兜底话术：天气拉不到且无闲聊素材 → 文案空串（调度器据此 skipped）", async () => {
-  // 只有行程源活着：天气没配、素材没给 → 明日预览这一格无话可说
+test("没内容不发兜底话术：所有源都拿不到 → 文案空串（调度器据此 skipped）", async () => {
+  const svc = new EveningDigestService({});
+  const digest = await svc.generateDigest(SESSION);
+  assert.equal(digest.tomorrowWeather, null);
+  assert.equal(digest.tomorrowSchedule.length, 0);
+  assert.equal(digest.narrationText, "");
+  assert.doesNotMatch(digest.narrationText, /明天没安排|早点睡|晚安/);
+  assert.equal(hasEveningDigestContent(digest), false);
+});
+
+test("只有行程也有内容：兜底文案点出明日安排（不再要求天气在场）", async () => {
   const svc = new EveningDigestService({
     scheduleTaskService: scheduleMock() as never,
   });
   const digest = await svc.generateDigest(SESSION);
   assert.equal(digest.tomorrowWeather, null);
-  assert.equal(digest.narrationText, "");
-  assert.doesNotMatch(digest.narrationText, /明天没安排|早点睡|晚安/);
-  assert.equal(hasEveningDigestContent(digest), false);
+  assert.match(digest.narrationText, /明天 09:30 项目周会/);
+  assert.equal(hasEveningDigestContent(digest), true);
 
-  // 问答面同一次取数照样有行程（数据没丢，只是不上睡前的卡）
+  // 问答面同一次取数照样有行程
   const facts = await svc.generatePreviewFacts(SESSION);
   assert.equal(facts.tomorrowSchedule.length, 1);
 });
@@ -280,7 +290,7 @@ test("作息周报只搭周日那一格（非周日给了也不上卡）", async
   assert.equal(hasEveningDigestContent(monday), false, "非周日 + 无天气 → 不发");
 });
 
-test("晚间 digest：天气取数失败（抛错）也只丢天气块，问答面数据不受影响", async () => {
+test("晚间 digest：天气取数失败（抛错）也只丢天气块，行程照常上卡", async () => {
   const svc = new EveningDigestService({
     scheduleTaskService: scheduleMock() as never,
     weatherService: {
@@ -292,12 +302,13 @@ test("晚间 digest：天气取数失败（抛错）也只丢天气块，问答�
   });
   const digest = await svc.generateDigest(SESSION);
   assert.equal(digest.tomorrowWeather, null);
-  assert.equal(digest.narrationText, "");
+  assert.match(digest.narrationText, /项目周会/, "天气挂了日程兜底文案照说");
+  assert.equal(hasEveningDigestContent(digest), true);
   const facts = await svc.generatePreviewFacts(SESSION);
   assert.equal(facts.tomorrowSchedule.length, 1, "天气挂了不影响行程取数");
 });
 
-test("晚间 digest：文案主路交 agent —— system 走 soul、数据段只有天气与素材", async () => {
+test("晚间 digest：文案主路交 agent —— system 走 soul、数据段带全四块", async () => {
   let capturedSystem: string | undefined;
   let capturedPrompt = "";
   const svc = new EveningDigestService({
@@ -331,12 +342,15 @@ test("晚间 digest：文案主路交 agent —— system 走 soul、数据段�
   });
   const digest = await svc.generateDigest(SESSION);
 
-  // 数据段：天气 + 素材；行程 / 截止在 prompt 里根本不存在（看不到就不会说）
+  // 数据段：安排（含时刻）+ 截止 + 天气 + 素材都在 prompt 里
   const dataSection = capturedPrompt.split("写法：")[0] ?? "";
-  assert.match(dataSection, /明天（\d+月\d+日 周.）的天气：雷暴 17~23℃/);
+  assert.match(dataSection, /明天（\d+月\d+日 周.）的安排：/);
+  assert.match(dataSection, /09:30 项目周会/);
+  assert.match(dataSection, /要交的东西/);
+  assert.match(dataSection, /《交数据结构作业》/);
+  assert.match(dataSection, /明天的天气：雷暴 17~23℃/);
   assert.match(dataSection, /雨集中在下午 14–18 点/);
   assert.match(dataSection, /今天下午聊的那件事/);
-  assert.doesNotMatch(dataSection, /项目周会|交数据结构作业|截止事项|行程/);
   // 贫嘴禁令沿用（口吻纪律仍在写法段，人格走 system 单点）
   assert.match(capturedPrompt, /贫嘴/);
   assert.match(capturedSystem ?? "", /人格·静态/);
@@ -353,15 +367,16 @@ test("晚间 digest：文案主路交 agent —— system 走 soul、数据段�
   });
   assert.equal((await messySvc.generateDigest(SESSION)).narrationText, "明天雷暴，伞放包里。");
 
-  // LLM 抛错 → 确定性兜底顶上（兜底也说天气，不说行程）
+  // LLM 抛错 → 确定性兜底顶上（日程 + 天气都说）
   const failSvc = makeFullService({
     llmComplete: async () => {
       throw new Error("llm down");
     },
   });
   const failDigest = await failSvc.generateDigest(SESSION);
+  assert.match(failDigest.narrationText, /项目周会/);
   assert.match(failDigest.narrationText, /雷暴/);
-  assert.doesNotMatch(failDigest.narrationText, /项目周会|晚上好|晚安/);
+  assert.doesNotMatch(failDigest.narrationText, /晚上好|晚安/);
 });
 
 test("skipNarration：问答/补推路径只要数据，不白花一次 LLM", async () => {
@@ -427,7 +442,6 @@ test("晚间 digest：无天气位置偏好时按定位兜底取明日天气", a
   assert.deepEqual(providerCalls, [SESSION]);
   assert.deepEqual(calledWith, [25.09]);
   assert.equal(fallbackDigest.tomorrowWeather?.text, "小雨");
-  // §3.4：兜底文案的正文就是天气（行程/「明天没安排」那句随行程块一起撤下）
   assert.equal(fallbackDigest.narrationText, "明天小雨，15~19℃。出门记得带伞。");
 
   // 显式位置偏好优先：有 prefs 时不打兜底口
@@ -457,125 +471,4 @@ test("晚间 digest：无天气位置偏好时按定位兜底取明日天气", a
   const noneDigest = await noneSvc.generateDigest(SESSION);
   assert.equal(noneDigest.tomorrowWeather, null);
   assert.equal(hasEveningDigestContent(noneDigest), false);
-});
-
-// ── 3. 晨报恶劣天气预警联动 ──────────────────────────
-test("晨报预警联动：预警 + 当日有日程 → 回调一次（同日去重）", async () => {
-  const fired: Array<{ sessionId: string; alerts: string[]; scheduleCount: number }> = [];
-
-  const weatherService = {
-    getBrief: async () => ({
-      source: "open-meteo" as const,
-      latitude: 39.9,
-      longitude: 116.4,
-      timezone: "Asia/Shanghai",
-      locationLabel: "北京市",
-      currentTempC: 37,
-      apparentTempC: 40,
-      humidityPct: 40,
-      windKmh: 50,
-      precipitationMm: 0,
-      weatherCode: 0,
-      weatherText: "晴",
-      todayMinC: 28,
-      todayMaxC: 38,
-      peakRainPct: 0,
-      clothingAdvice: "",
-      hourlyForecast: [],
-    }),
-  };
-  const weatherPrefsService = {
-    get: (sessionId: string) => ({ sessionId, latitude: 39.9, longitude: 116.4, timezone: "Asia/Shanghai" }),
-  };
-  const scheduleTaskService = {
-    listTasksBySession: () => [
-      { taskId: "task-1", title: "外出办事", description: "", nextRunAt: new Date().toISOString(), runAt: "" },
-      { taskId: "task-2", title: "晚上聚餐", description: "", nextRunAt: new Date().toISOString(), runAt: "" },
-    ],
-  };
-
-  const svc = new MorningBriefingService({
-    weatherService: weatherService as never,
-    weatherPrefsService: weatherPrefsService as never,
-    scheduleTaskService: scheduleTaskService as never,
-    onSevereWeatherAlert: (sessionId, alerts, scheduleCount) => {
-      fired.push({ sessionId, alerts, scheduleCount });
-    },
-  });
-
-  // 第一次生成：高温 + 大风预警，且有 2 项日程 → 触发
-  await svc.generateBriefing(SESSION);
-  assert.equal(fired.length, 1);
-  assert.deepEqual(fired[0]!.alerts, ["高温", "大风"]);
-  assert.equal(fired[0]!.scheduleCount, 2);
-
-  // 同日再次生成 → 去重
-  await svc.generateBriefing(SESSION);
-  assert.equal(fired.length, 1);
-});
-
-test("晨报预警联动：无预警或无日程 → 不触发", async () => {
-  const fired: string[] = [];
-
-  const makeSvc = (weatherText: string, hasSchedule: boolean) =>
-    new MorningBriefingService({
-      weatherService: {
-        getBrief: async () => ({
-          source: "open-meteo" as const,
-          latitude: 39.9,
-          longitude: 116.4,
-          timezone: "Asia/Shanghai",
-          locationLabel: "北京市",
-          currentTempC: 25,
-          apparentTempC: 25,
-          humidityPct: 50,
-          windKmh: 10,
-          precipitationMm: 0,
-          weatherCode: 1,
-          weatherText,
-          todayMinC: 20,
-          todayMaxC: 28,
-          peakRainPct: 0,
-          clothingAdvice: "",
-          hourlyForecast: [],
-        }),
-      } as never,
-      weatherPrefsService: {
-        get: (sessionId: string) => ({ sessionId, latitude: 39.9, longitude: 116.4, timezone: "Asia/Shanghai" }),
-      } as never,
-      scheduleTaskService: {
-        listTasksBySession: () => (hasSchedule ? [{ taskId: "t", title: "事", description: "", nextRunAt: new Date().toISOString(), runAt: "" }] : []),
-      } as never,
-      onSevereWeatherAlert: () => {
-        fired.push("hit");
-      },
-    });
-
-  // 有预警但无日程 → 不触发
-  await (await makeSvc("暴雨", false)).generateBriefing(`${SESSION}-a`);
-  assert.equal(fired.length, 0);
-  // 无预警有日程 → 不触发
-  await (await makeSvc("晴", true)).generateBriefing(`${SESSION}-b`);
-  assert.equal(fired.length, 0);
-});
-
-test("晨报照旧列今日日程（§3.4 分工：日程与截止只在早安出现）", async () => {
-  const svc = new MorningBriefingService({
-    scheduleTaskService: {
-      listTasksBySession: () => [
-        {
-          taskId: "t-today",
-          title: "今天的周会",
-          description: "",
-          nextRunAt: new Date().toISOString(),
-          runAt: "",
-        },
-      ],
-    } as never,
-  });
-  const briefing = await svc.generateBriefing(SESSION);
-  assert.match(
-    briefing.todaySchedule.map((i) => i.title).join("、"),
-    /今天的周会/,
-  );
 });

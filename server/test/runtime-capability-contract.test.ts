@@ -12,7 +12,10 @@ import { ToolContextFactory } from "../src/agent/execution/tool-context-factory.
 import { projectToolExposure } from "../src/tools/exposure/tool-exposure-policy.js";
 import { toolExecutionMetrics } from "../src/tools/execution-metrics.js";
 import { validateCapabilityInput } from "../src/tools/capability-contract.js";
-import { reportChatToolDrift, warnOnChatToolDrift } from "../src/tools/chat-tool-drift.js";
+import { checkChatToolDriftAtStartup, reportChatToolDrift, warnOnChatToolDrift } from "../src/tools/chat-tool-drift.js";
+import { getRegisteredToolSearchText } from "../src/tools/tool-search/search-text-registry.js";
+import { getRegisteredDisplayParameters } from "../src/tools/tool-search/schema-display-registry.js";
+import { buildDeferredCatalog } from "../src/tools/tool-search/catalog.js";
 import { AGENT_BROWSER_CHAT_TOOLS } from "../src/tools/capability-modules/agent-browser/chat-tools.js";
 import { AGENT_BROWSER_ACTIONS, createAgentBrowserHandler } from "../src/tools/capability-modules/agent-browser/handlers.js";
 
@@ -20,6 +23,10 @@ const context = { sessionId: "runtime-contract", actorId: "runtime-contract", ag
 
 test("every central composite action declares risk, approval, sensitivity and valid required fields", () => {
   assert.ok(COMPOSITE_CAPABILITIES.length > 60);
+  const registeredToolNames = [...new Set(COMPOSITE_CAPABILITIES.flatMap((capability) => [capability.exposedTool, capability.effectiveTool]))];
+  assert.deepEqual(reportChatToolDrift({ schemas: COMPOSITE_CHAT_TOOLS, registeredToolNames }), {
+    schemaOnly: [], executorOnly: [], actionDrift: [],
+  }, "all central exposed schemas must match their manifests and executor routes");
   for (const capability of COMPOSITE_CAPABILITIES) {
     assert.ok(["read_only", "write", "money", "irreversible"].includes(capability.risk));
     assert.ok(["none", "required", "two_phase", "tool_enforced"].includes(capability.approval));
@@ -136,7 +143,24 @@ test("partial exposure preserves branch semantics and never reopens an upstream-
   assert.ok(description.includes("weather="), `裁剪后应保留可用分支（实际 ${description.slice(0, 120)}）`);
   assert.ok(!description.includes("deep="), "被上游裁掉的分支不得出现在动作清单里");
   assert.ok(!description.includes("search.deep"));
+  const searchText = getRegisteredToolSearchText(projected[0]) ?? "";
+  assert.ok(searchText.includes("weather.get_local"));
+  assert.ok(searchText.includes("触发语"));
+  assert.ok(!searchText.includes("deep（"));
+  const catalog = buildDeferredCatalog(projected);
+  assert.ok(catalog.entries[0].searchText.includes("weather.get_local"));
   assert.ok(JSON.stringify(original.function.parameters).includes("images_batch"), "projection must not mutate the source descriptor");
+});
+
+test("availability projection preserves full retrieval metadata and restricts display parameters on partial projection", async () => {
+  const original = COMPOSITE_CHAT_TOOLS.find((tool) => tool.type === "function" && tool.function.name === "web_search")!;
+  const full = await projectToolExposure([original], async () => true);
+  assert.equal(full[0], original);
+  assert.ok(getRegisteredToolSearchText(full[0])?.includes("weather.get_local"));
+  const partial = await projectToolExposure([original], async (name) => ["web_search", "weather.get_local"].includes(name));
+  const display = getRegisteredDisplayParameters(partial[0]) as { properties: { action: { enum: string[] } } };
+  assert.deepEqual(display.properties.action.enum, ["weather"]);
+  assert.ok(!getRegisteredToolSearchText(partial[0])?.includes("deep（"));
 });
 
 test("action-level drift catches a missing target and strict mode refuses startup", (t) => {
@@ -150,10 +174,58 @@ test("action-level drift catches a missing target and strict mode refuses startu
   try {
     process.env.TOOL_CONTRACT_STRICT = "1";
     assert.throws(() => warnOnChatToolDrift(opts), /refusing startup/);
+    assert.throws(() => checkChatToolDriftAtStartup(opts), /refusing startup/, "bootstrap entry must not swallow strict failures");
   } finally {
     if (strictBefore === undefined) delete process.env.TOOL_CONTRACT_STRICT;
     else process.env.TOOL_CONTRACT_STRICT = strictBefore;
   }
+});
+
+test("startup drift checks actual action enums and exposed required fields, not just manifest targets", () => {
+  const original = COMPOSITE_CHAT_TOOLS.find((tool) => tool.type === "function" && tool.function.name === "payment")!;
+  const schema = structuredClone(original);
+  if (schema.type !== "function") return assert.fail("function expected");
+  const opts = { schemas: [schema], registeredToolNames: ["payment", ...new Set(COMPOSITE_CAPABILITIES.map((capability) => capability.effectiveTool))] };
+  const params = schema.function.parameters as { properties: Record<string, unknown> & { action: { type: string; enum: string[] } }; required: string[] };
+  params.properties.action.enum = params.properties.action.enum.filter((action) => action !== "refund");
+  params.properties.action.enum.push("ghost", "toString", "ghost");
+  delete params.properties.intentId;
+  params.required = [];
+  const drift = reportChatToolDrift(opts).actionDrift;
+  assert.ok(drift.includes("payment.refund: missing schema action"));
+  assert.ok(drift.includes("payment.ghost: unknown schema action"));
+  assert.ok(drift.includes("payment.toString: unknown schema action"));
+  assert.ok(drift.includes("payment: duplicate schema actions"));
+  assert.ok(drift.includes("payment: schema must require action"));
+  assert.ok(drift.includes("payment.refund: required field not in exposed schema: intentId"));
+  params.properties.action.type = "number";
+  assert.ok(reportChatToolDrift(opts).actionDrift.includes("payment: schema action must declare a string enum"));
+  assert.ok(original.type === "function" && JSON.stringify(original.function.parameters).includes('"refund"'), "audit fixture must not mutate source schema");
+});
+
+test("inflight receipts cannot bypass a follower's brain safety or wrapper availability", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "nextbot-runtime-follower-"));
+  try {
+    let finish!: () => void, entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    let blocked = false;
+    const registry = new ToolRegistry();
+    registry.register("payment.refund", async () => { entered(); await gate; return { ok: true }; });
+    registerCompositeTools(registry);
+    registry.register("payment", async () => assert.fail("wrapper must not execute"), { checkFn: () => false });
+    const factory = new ToolContextFactory({ toolRegistry: registry, toolCallGuard: new ToolCallGuard({ dirPath: dir }),
+      getBrainCenter: () => ({ checkSafety: () => ({ allowed: !blocked, reason: "revoked", severity: "high" }), getBodyGateway: () => undefined }) as never });
+    const base = { ...context, source: "test" };
+    const args = { intentId: "i2", reason: "test" };
+    const owner = factory.execute("payment.refund", args, base);
+    await started;
+    assert.equal((await factory.execute("payment", { action: "refund", ...args }, base)).ok, false);
+    blocked = true;
+    assert.equal((await factory.execute("payment.refund", args, base)).result.blockedBy, "brain_center");
+    finish();
+    assert.equal((await owner).ok, true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("composite/direct sensitive calls share inflight execution and persisted replay; revocation blocks replay", async () => {

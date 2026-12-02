@@ -83,12 +83,10 @@ const RULES: Array<{ match: RegExp; say: (m: RegExpMatchArray) => string }> = [
 const KIND_LINES: Record<string, string> = {
   alarm_wake: "你定的闹钟到点了。",
   schedule_reminder: "你自己设的提醒时间到了。",
-  morning_briefing: "按你要的时间，把今天的事说一下。",
   evening_digest: "按你的作息，睡前把明天的事过一遍。",
   commitment: "上次你答应过这件事，到日子了问一句。",
   followup: "之前那件事有下文，跟你说一下。",
   task_followup: "之前那件事有下文，跟你说一下。",
-  weather_alert: "天气有变化，怕你出门吃亏。",
   parcel: "东西到了，顺路捎一句。",
   bill: "这笔该处理了，提醒一下。",
 };

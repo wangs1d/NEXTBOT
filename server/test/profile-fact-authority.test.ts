@@ -142,6 +142,38 @@ test("E 投影：权威库有值但画像缺该行时补齐", () => {
   assert.ok(out.includes("- 常用语言：中文"));
 });
 
+test("P 投影：居住地落「居住与位置」分区（缺失时补建，紧随基本信息）", () => {
+  const out = projectProfileMarkdown(MD, [
+    { field: "称呼", value: "王哥" },
+    { field: "居住地", value: "贵州省黔西南州兴义市" },
+  ]);
+  assert.ok(out.includes("- 居住地：贵州省黔西南州兴义市"), "居住地应有权威行");
+  assert.ok(out.includes("## 居住与位置"), "分区应补建");
+  const basicAt = out.indexOf("## 基本信息");
+  const locAt = out.indexOf("## 居住与位置");
+  const interestAt = out.indexOf("## 兴趣与习惯");
+  assert.ok(locAt > basicAt && locAt < interestAt, "居住与位置应插在基本信息之后、兴趣之前");
+  assert.ok(out.indexOf("- 居住地：贵州省黔西南州兴义市") > locAt, "居住地行应在该分区里");
+  // 基本信息 section 里不许再残留居住地行
+  const basicBlock = out.slice(basicAt, locAt);
+  assert.ok(!basicBlock.includes("居住地"), "居住地不该再出现在基本信息");
+  // 幂等
+  const facts = [
+    { field: "称呼", value: "王哥" },
+    { field: "居住地", value: "贵州省黔西南州兴义市" },
+  ];
+  const twice = projectProfileMarkdown(out, facts);
+  assert.equal(twice, out, "二次投影必须不再变化");
+});
+
+test("P2 投影：画像已有「居住与位置」分区时原位替换，不重复建块", () => {
+  const withSection = `${MD}## 居住与位置\n\n- 用户所在城市：兴义（贵州）\n\n`;
+  const out = projectProfileMarkdown(withSection, [{ field: "居住地", value: "贵州省兴义市" }]);
+  assert.equal((out.match(/## 居住与位置/g) ?? []).length, 1, "分区只该有一个");
+  assert.ok(out.includes("- 居住地：贵州省兴义市"), "别名行应被权威行替换");
+  assert.ok(!out.includes("用户所在城市"), "别名行应被清掉");
+});
+
 test("F KV 副本识别：显式线索词 / 陈旧值自称 / 自由描述不误伤", () => {
   const fields = new Set(["称呼"]);
   const known = new Map<string, readonly string[]>([["称呼", ["王哥", "王king"]]]);

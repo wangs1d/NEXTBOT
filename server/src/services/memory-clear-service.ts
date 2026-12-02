@@ -43,12 +43,12 @@ export async function clearAllMemoryForActor(
   const suppression = getMemorySuppressionStore();
   if (!suppression) throw new Error("Cannot persist actor-clear barrier");
   for (const variant of variants) suppression.markActorCleared(variant);
+  try {
   for (const variant of variants) {
     await lifecycle.pauseActor(variant);
     await consolidation?.pauseAndDiscardActor(variant);
     await getMemoryComponents().factStore?.projections.pauseActor(variant);
   }
-  try {
   const masterOn = getAgentRuntimeConfig().masterDelegation.enabled;
   const primarySessionId = resolvePrimaryChatSessionId(actorId, masterOn);
 

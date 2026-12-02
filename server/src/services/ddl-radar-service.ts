@@ -3,14 +3,14 @@
  *
  * 定位（2026-10-22）：**只做聚合与分档，不做投递**。
  * 三级梯度不是再造一个推送通道，而是把同一批 DDL 按"离截止还有几个日历日"
- * 分档后，交付给既有的两个投递面：
+ * 分档后，交付给既有的投递面（早间晨报出口已随晨报下线，2026-12-02）：
  *
- *   L1 soon     （2~3 天后到期）→ 晨报末尾一行"这周还要交 N 项"
  *   L2 tomorrow （明天到期）    → 晚间备忘卡的"明天要交"
- *   L3 today    （今天到期/已过期）→ 晨报"今天截止"置顶
+ *   L3 today    （今天到期/已过期）→ 晚间备忘卡的"今天已过期"
+ *   L1 soon     （2~3 天后到期）→ 暂无投递面（保留分档口径）
  *
  * 为什么不在这里推送：日程任务自带 preReminders，再发一遍推送会撞车。
- * 本模块只把"跨天的 DDL 语义"补齐，让睡前/晨间两个既有出口看到它们。
+ * 本模块只把"跨天的 DDL 语义"补齐，让睡前出口看到它们。
  *
  * 数据源（全部可选注入，缺失即降级为空，不抛错）：
  *   1. 日程任务（sessionId 维度）：只收**命中 DDL 语义**的条目（截止/提交/
@@ -178,12 +178,6 @@ export class DdlRadarService {
     return { tomorrow: r.tomorrow, overdue: r.today.filter((i) => i.overdue) };
   }
 
-  /** L3 + L1 投递面用：今天截止 + 这周还要交的（晨间简报） */
-  forMorning(sessionId: string, actorId?: string): { today: DdlItem[]; soon: DdlItem[] } {
-    const r = this.scan(sessionId, actorId);
-    return { today: r.today, soon: r.soon };
-  }
-
   // ---- 数据源 ---------------------------------------------------------
 
   private fromSchedule(sessionId: string, now: Date): DdlItem[] {
@@ -226,7 +220,7 @@ export class DdlRadarService {
    * 用户自己上传的数据（数据入口台账）里的截止项。
    *
    * 只认「有绝对截止时刻」的条目。课表条目是「周一第1-2节」，没有日期——
-   * 混进来会让晨报的"今天要交"里冒出一门周三的课（见 ingest-types 的说明）。
+   * 混进来会让"今天要交"里冒出一门周三的课（见 ingest-types 的说明）。
    *
    * 已过期的**不丢**：归 today 档并标 overdue。没交的作业第二天更该催，
    * 静默消失是这套梯度最不能犯的错（与 ddl 分级定调一致）。

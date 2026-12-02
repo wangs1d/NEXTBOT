@@ -68,7 +68,7 @@ export function createForgetHandler(deps: MemoryGovernanceModuleDeps): ToolHandl
       }
     }
 
-    // 4) 计划/盯梢目标（系统预执行目标 morning_brief 不在遗忘范围）
+    // 4) 计划/盯梢目标（系统预执行目标不在遗忘范围）
     if (hitScope("plan")) {
       const board = deps.goalBoard;
       if (!board) skipped.push("plan(目标板未装配)");

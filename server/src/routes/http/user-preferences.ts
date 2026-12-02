@@ -5,14 +5,7 @@ import type { FastifyInstance } from "fastify";
 
 import { resolveActorId } from "../../agent/actor-id.js";
 import { writeJsonAtomic } from "../../storage/atomic-json.js";
-import { isWithinBriefingWindow } from "../../services/morning-briefing-service.js";
 import { AGENT_NAME_SUGGESTIONS } from "../../services/agent-identity.js";
-
-type BriefingMode = "voice" | "window" | "card";
-type BriefingSections = {
-  schedule: boolean;
-  notes: boolean;
-};
 
 type AgentProfileMoodStyle =
   | "funny"
@@ -49,16 +42,6 @@ type AgentProfile = {
 type AgentProfileNameOrigin = "self" | "user" | "default";
 
 type UserPreferences = {
-  morningBriefing: {
-    enabled: boolean;
-    time: string;
-    mode: BriefingMode;
-    showOnDesktopLaunch: boolean;
-    sections: BriefingSections;
-    lastSentAt: string | null;
-    deliveredAt: string | null;
-    deliveredChannel: "desktop" | "mobile" | "scheduled" | null;
-  };
   /**
    * 主动触达档位（2026-11-23 §3.10）：quiet=只在有事时 / normal=正常（默认）/
    * chatty=多聊点。设置页与「了解你」的提问都能改；频控预算与触点计划都读这一档。
@@ -158,19 +141,6 @@ function setFrequencyTier(actorId: string, tier: unknown): ProactiveFrequencyTie
 }
 
 const DEFAULT_PREFS: UserPreferences = {
-  morningBriefing: {
-    enabled: true,
-    time: "08:00",
-    mode: "voice",
-    showOnDesktopLaunch: true,
-    sections: {
-      schedule: true,
-      notes: true,
-    },
-    lastSentAt: null,
-    deliveredAt: null,
-    deliveredChannel: null,
-  },
   proactivity: { frequencyTier: "normal" },
   agentProfile: {
     // 出厂不预设名字（2026-10-20 定调）：用户设定前各处置为「未命名」，
@@ -207,6 +177,10 @@ function getOrCreatePrefs(sessionId: string): UserPreferences {
   if (prefs.agentProfile?.nameOrigin === "default") {
     prefs.agentProfile.displayName = "";
     prefs.agentProfile.handle = "";
+  }
+  // 存量清理（2026-12-02）：早安简报下线，历史键不再读取、读取时剔除避免脏字段外泄。
+  if ("morningBriefing" in prefs) {
+    delete (prefs as Record<string, unknown>).morningBriefing;
   }
   prefsStore.set(sessionId, prefs);
   return prefs;
@@ -328,32 +302,6 @@ export async function listPrefsActorIds(): Promise<string[]> {
   return Object.keys(persistedPrefs);
 }
 
-export function markMorningBriefingDelivered(
-  sessionId: string,
-  channel: "desktop" | "mobile" | "scheduled",
-  deliveredAt = new Date(),
-): UserPreferences {
-  const prefs = getOrCreatePrefs(sessionId);
-  prefs.morningBriefing.deliveredAt = deliveredAt.toISOString();
-  prefs.morningBriefing.deliveredChannel = channel;
-  mirrorPersist(sessionId, prefs);
-  return prefs;
-}
-
-export function resetMorningBriefingDeliveryIfNeeded(
-  sessionId: string,
-  now = new Date(),
-): UserPreferences {
-  const prefs = getOrCreatePrefs(sessionId);
-  const deliveredAt = prefs.morningBriefing.deliveredAt;
-  const today = now.toISOString().slice(0, 10);
-  if (deliveredAt && !deliveredAt.startsWith(today)) {
-    prefs.morningBriefing.deliveredAt = null;
-    prefs.morningBriefing.deliveredChannel = null;
-  }
-  return prefs;
-}
-
 export function registerUserPreferencesRoutes(app: FastifyInstance): void {
   app.get("/api/user-preferences", async (request) => {
     const q = (request.query ?? {}) as { sessionId?: string; userId?: string };
@@ -379,32 +327,6 @@ export function registerUserPreferencesRoutes(app: FastifyInstance): void {
     const key = resolveActorId({ userId: body.userId, sessionId: body.sessionId ?? "" });
     await ensurePrefsLoaded();
     const prefs = getOrCreatePrefs(key);
-    if (body.preferences?.morningBriefing) {
-      const mb = body.preferences.morningBriefing;
-      if (typeof mb.enabled === "boolean") prefs.morningBriefing.enabled = mb.enabled;
-      if (
-        typeof mb.time === "string" &&
-        /^\d{2}:\d{2}$/.test(mb.time) &&
-        isWithinBriefingWindow(mb.time)
-      ) {
-        prefs.morningBriefing.time = mb.time;
-      }
-      if (typeof mb.mode === "string" && ["voice", "window", "card"].includes(mb.mode)) {
-        prefs.morningBriefing.mode = mb.mode as BriefingMode;
-      }
-      if (typeof mb.showOnDesktopLaunch === "boolean") {
-        prefs.morningBriefing.showOnDesktopLaunch = mb.showOnDesktopLaunch;
-      }
-      if (mb.sections && typeof mb.sections === "object") {
-        const nextSections = mb.sections as Partial<BriefingSections>;
-        if (typeof nextSections.schedule === "boolean") {
-          prefs.morningBriefing.sections.schedule = nextSections.schedule;
-        }
-        if (typeof nextSections.notes === "boolean") {
-          prefs.morningBriefing.sections.notes = nextSections.notes;
-        }
-      }
-    }
     if (body.preferences?.proactivity?.frequencyTier !== undefined) {
       const applied = setFrequencyTier(key, body.preferences.proactivity.frequencyTier);
       if (!applied) {
@@ -431,7 +353,6 @@ export type {
   AgentProfile,
   AgentProfileMoodStyle,
   AgentProfileNameOrigin,
-  BriefingMode,
   ProactiveFrequencyTier,
   UserPreferences,
 };

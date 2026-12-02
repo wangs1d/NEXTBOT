@@ -1101,7 +1101,7 @@ class _SettingsPageState extends State<SettingsPage>
     (
       "quiet",
       "只在有事时",
-      "一天最多两处：早安与睡前的明日预览，而且只在真有内容时才开口。不追问、不闲聊。"
+      "只在睡前的明日速览开口，而且只在真有内容时才说。不追问、不闲聊。"
     ),
     (
       "normal",

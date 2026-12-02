@@ -87,7 +87,6 @@ const KIND_WINDOWS: Record<string, KindWindow> = {
   care: { delivery: 6 * HOUR, ceiling: 24 * HOUR },
   location_arrival: { delivery: 3 * HOUR, ceiling: 12 * HOUR },
   interest_alert: { delivery: 24 * HOUR, ceiling: 72 * HOUR },
-  weather_alert: { delivery: 6 * HOUR, ceiling: 24 * HOUR },
 };
 
 /**

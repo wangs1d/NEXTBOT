@@ -464,7 +464,7 @@ class AgentResultData {
   /// 再写回时原样带走，不再解析成模型。
   final Map<String, dynamic>? priceCompare;
 
-  /// 卡片私有载荷透传（morning_briefing 等自渲染卡携带的原始数据）。
+  /// 卡片私有载荷透传（自渲染卡携带的原始数据）。
   /// 通用卡不读它；由对应 cardType 的渲染分支自行解析。
   final Map<String, dynamic>? extra;
 

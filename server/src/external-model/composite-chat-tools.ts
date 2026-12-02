@@ -11,8 +11,8 @@
  * - 并列候选或有副作用的候选必须显式指定 action，不推测写操作。
  *
  * ⚠️ 新增/修改复合工具的硬性约束（违反会在 CI 直接红，见文末测试）：
- * 1. 被收编的细分工具默认对模型隐藏，子能力靠 schema 的 `原工具 xxx` 文本被检索召回。
- *    **绝不删 buildSchema 里的原名拼接** —— 少一个原名就等于少一个入口。
+ * 1. 被收编的细分工具默认对模型隐藏，子能力靠检索旁路的 `原工具 xxx` 文本被召回。
+ *    branchDetailText 的原名/触发语必须保留并注册；展示面可瘦身，检索语料不可丢。
  * 2. 语义与 prompt 强绑定 / 下游有确定性回执消费（如天气卡、语音气泡）的细分工具，
  *    必须加入 DIRECTLY_EXPOSED_COMPOSITE_TOOLS 白名单；同时能力 prompt 只能写
  *    「复合入口名(action=分支)」，禁止点名被收编的独立工具名（否则模型找不到 → 凭知识答）。
@@ -44,7 +44,7 @@ interface ActionSpec {
   tool: string;
   /** 给模型看的分支说明 */
   desc: string;
-  /** 该分支的用户口语触发词（写进 schema，供模型选择与检索） */
+  /** 该分支的用户口语触发词（写进完整检索旁路，不占展示 schema） */
   keywords: string[];
   /** 该分支独有、可用于兜底判定的参数名 */
   params?: string[];
@@ -1093,6 +1093,15 @@ export function describeAvailableCompositeActions(name: string, available: reado
   const schema = buildSchema({ ...spec, description: `${spec.name} 当前可用能力如下，按 action 选择。`,
     actions: Object.fromEntries(Object.entries(spec.actions).filter(([action]) => allowed.has(action))) });
   return schema.type === "function" ? schema.function.description ?? name : name;
+}
+
+/** Full retrieval cues for the surviving actions; display compression must not erase them. */
+export function getAvailableCompositeSearchText(name: string, available: readonly string[]): string {
+  const spec = compositeByName.get(name);
+  if (!spec) return name;
+  const allowed = new Set(available);
+  return `${name} 当前可用能力如下\n${branchDetailText({ ...spec,
+    actions: Object.fromEntries(Object.entries(spec.actions).filter(([action]) => allowed.has(action))) })}`;
 }
 
 function manifestFor(spec: CompositeSpec, action: string): CapabilityManifest {

@@ -189,7 +189,7 @@ test("跟进/闲聊类主动消息在通知栏拿到「回复」输入框（§4.
   // 触发源也可以显式声明回复角色（联合类型之外，按字符串再认一次）
   const declared = buildNotifyActions(
     pulseProposal({
-      kind: "morning_brief",
+      kind: "intel",
       suppressDefaultActions: false,
       notifyOptions: [{ action: "chat_reply" as never, label: "回一句" }],
     }),

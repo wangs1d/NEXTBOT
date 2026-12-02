@@ -14,6 +14,13 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Fastify from "fastify";
 import test from "node:test";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+/** Node Buffer 不认 gbk，测试里用 iconv-lite 编（与解析器同一依赖） */
+const iconv = require("iconv-lite") as {
+  encode: (text: string, encoding: string) => Buffer;
+};
 
 const { BillParcelLedger } = await import("../src/services/bill-parcel-ledger.js");
 const { registerDynamicsRoutes } = await import("../src/routes/http/dynamics.js");
@@ -126,6 +133,176 @@ test("响应里没有 alerts：提醒归日程页，动态页只放账单/快递
       assert.ok(key in body, `${key} 区块必须存在`);
     }
     assert.equal((body.mail as Record<string, unknown>).recent instanceof Array, true);
+  } finally {
+    await app.close();
+  }
+});
+
+// ─── 账单 CSV 自助导入（2026-12-02「用户自己接入」）──────────────────
+
+/** n 天前 → 「YYYY-MM-DD HH:00:00」（parseCsvTime 只取日期部分，本地时区；
+ *  用相对日期是因为 bills 合计走 30 天滚动窗，写死月份过阵子就滚出窗外） */
+function csvDaysAgo(n: number, hour = 10): string {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day} ${String(hour).padStart(2, "0")}:00:00`;
+}
+
+/** 造一份支付宝形状的账单 CSV（UTF-8 直给；解析器自行探测编码）。
+ *  交易号每行唯一：parseBillStatement 按交易号做文件内幂等去重，
+ *  重复交易号会被当作同一笔跳过（真实账单里交易号本就唯一）。 */
+function alipayCsvBase64(
+  rows: Array<[string, string, string, string?]>,
+): string {
+  const lines = [
+    "支付宝交易记录明细查询",
+    "账号: someone@example.com",
+    "起始日期: 2026-11-01 终止日期: 2026-11-30",
+    "交易号,商家订单号,交易时间,交易来源地,类型,交易对方,商品名称,金额（元）,收/支,交易状态",
+    ...rows.map(
+      ([time, merchant, amount, direction], i) =>
+        `T${1000 + i},PO${1000 + i},${time},上海市,交易,${merchant},商品,${amount},${direction ?? "支出"},交易成功`,
+    ),
+  ];
+  return Buffer.from(lines.join("\n"), "utf8").toString("base64");
+}
+
+test("账单 CSV：parse-csv 预览支出交易，import 落台账且重复导入幂等", async () => {
+  const ledger = makeLedger();
+  const app = makeApp(ledger);
+  const base64 = alipayCsvBase64([
+    [csvDaysAgo(3), "美团外卖", "35.50"],
+    [csvDaysAgo(5), "中国移动", "59.00"],
+    [csvDaysAgo(7), "某转账对方", "200.00"],
+  ]);
+  try {
+    const parseRes = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/parse-csv",
+      payload: { userId: ACTOR, filename: "alipay.csv", base64 },
+    });
+    assert.equal(parseRes.statusCode, 200);
+    const parsed = parseRes.json() as Record<string, any>;
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.platform, "alipay");
+    assert.equal(parsed.transactionsCount, 3, "三笔支出都应被读到");
+    assert.equal((parsed.transactions as unknown[]).length, 3);
+
+    const importRes = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/import",
+      payload: { userId: ACTOR, filename: "alipay.csv", base64 },
+    });
+    assert.equal(importRes.statusCode, 200);
+    const imported = importRes.json() as Record<string, any>;
+    assert.equal(imported.ok, true);
+    assert.equal(imported.total, 3);
+    assert.equal(imported.imported, 3, "三笔全部入台账");
+
+    // 台账里确实有了，GET 动态页 bills 区块能看见（金额合计 294.50）
+    const getRes = await app.inject({
+      method: "GET",
+      url: `/api/dynamics?userId=${encodeURIComponent(ACTOR)}`,
+    });
+    const body = getRes.json() as Record<string, any>;
+    assert.equal(body.bills.count, 3);
+    assert.equal(body.bills.totalAmount, 294.5);
+
+    // 同一文件再导一遍：指纹（来源|归属|商户|日|金额）相同 → 全部跳过
+    const againRes = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/import",
+      payload: { userId: ACTOR, filename: "alipay.csv", base64 },
+    });
+    const again = againRes.json() as Record<string, any>;
+    assert.equal(again.imported, 0, "重复导入不得翻倍");
+    assert.equal(again.skipped, 3);
+  } finally {
+    await app.close();
+  }
+});
+
+test("账单 CSV：缺 base64 / 无支出交易 / 超 300 笔 各自拒绝", async () => {
+  const ledger = makeLedger();
+  const app = makeApp(ledger);
+  try {
+    const missing = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/import",
+      payload: { userId: ACTOR },
+    });
+    assert.equal(missing.statusCode, 400);
+
+    // 只有收入的文件：收入行被过滤后无交易可导
+    const incomeOnly = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/import",
+      payload: {
+        userId: ACTOR,
+        base64: alipayCsvBase64([[csvDaysAgo(5), "某人", "100.00", "收入"]]),
+      },
+    });
+    assert.equal(incomeOnly.statusCode, 400, "无可导入支出必须拒绝而不是静默成功");
+
+    const tooMany = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/import",
+      payload: {
+        userId: ACTOR,
+        base64: alipayCsvBase64(
+          Array.from({ length: 301 }, (_, i) => [
+            csvDaysAgo(1),
+            `商户${i}`,
+            "1.00",
+          ]) as Array<[string, string, string]>,
+        ),
+      },
+    });
+    assert.equal(tooMany.statusCode, 400);
+    assert.match((tooMany.json() as Record<string, unknown>).error as string, /300/);
+  } finally {
+    await app.close();
+  }
+});
+
+test("账单 CSV：GBK 编码（支付宝官网导出默认）路由侧自动解码", async () => {
+  const ledger = makeLedger();
+  const app = makeApp(ledger);
+  const lines = [
+    "支付宝交易记录明细查询",
+    "账号: someone@example.com",
+    "起始日期: 2026-11-01 终止日期: 2026-11-30",
+    "交易号,商家订单号,交易时间,交易来源地,类型,交易对方,商品名称,金额（元）,收/支,交易状态",
+    `T2001,PO2001,${csvDaysAgo(2)},上海市,交易,美团外卖,商品,42.00,支出,交易成功`,
+  ];
+  const base64 = iconv.encode(lines.join("\n"), "gbk").toString("base64");
+  try {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/parse-csv",
+      payload: { userId: ACTOR, filename: "alipay-gbk.csv", base64 },
+    });
+    assert.equal(res.statusCode, 200);
+    const body = res.json() as Record<string, any>;
+    assert.equal(body.ok, true);
+    assert.equal(body.platform, "alipay");
+    assert.equal(body.transactionsCount, 1, "GBK 字节必须解码成功再解析");
+
+    // 选错文件（zip 压缩包）→ 如实报错且文案可读
+    const zip = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/bills/parse-csv",
+      payload: {
+        userId: ACTOR,
+        filename: "账单.zip",
+        base64: Buffer.from("PK\x03\x04 fake zip").toString("base64"),
+      },
+    });
+    assert.equal(zip.statusCode, 400);
+    assert.match((zip.json() as Record<string, unknown>).error as string, /无法识别|账单/);
   } finally {
     await app.close();
   }

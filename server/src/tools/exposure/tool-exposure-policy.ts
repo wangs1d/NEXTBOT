@@ -1,6 +1,8 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
-import { COMPOSITE_CAPABILITIES, describeAvailableCompositeActions } from "../../external-model/composite-chat-tools.js";
+import { COMPOSITE_CAPABILITIES, describeAvailableCompositeActions, getAvailableCompositeSearchText } from "../../external-model/composite-chat-tools.js";
 import type { CapabilityManifest } from "../capability-contract.js";
+import { registerToolSearchText } from "../tool-search/search-text-registry.js";
+import { getRegisteredDisplayParameters, registerDisplayParameters } from "../tool-search/schema-display-registry.js";
 
 const BRIDGES = new Set(["tool_discover", "tool_invoke", "tool_request", "obs_recall"]);
 const byExposedName = new Map<string, CapabilityManifest[]>();
@@ -35,13 +37,22 @@ export async function projectToolExposure(
     const declaredActions = ((tool.function.parameters?.properties as Record<string, unknown> | undefined)?.action as { enum?: unknown[] } | undefined)?.enum;
     const actions = capabilities.filter((c) => availability.get(c.effectiveTool) && (!declaredActions || declaredActions.includes(c.action))).map((c) => c.action);
     if (!actions.length) return [];
+    // Preserve WeakMap-backed retrieval/display metadata when nothing was pruned.
+    if (actions.length === capabilities.length) return [tool];
     const parameters = (tool.function.parameters ?? {}) as { properties?: Record<string, unknown> };
     const properties = parameters.properties ?? {};
     const actionSchema = (properties.action ?? {}) as Record<string, unknown>;
     // Do not advertise unavailable branches in the full composite description.
-    const description = actions.length === capabilities.length
-      ? tool.function.description
-      : describeAvailableCompositeActions(name, actions);
-    return [{ ...tool, function: { ...tool.function, description, parameters: { ...parameters, properties: { ...properties, action: { ...actionSchema, enum: actions } } } } }];
+    const description = describeAvailableCompositeActions(name, actions);
+    const projected: ChatCompletionTool = { ...tool, function: { ...tool.function, description,
+      parameters: { ...parameters, properties: { ...properties, action: { ...actionSchema, enum: actions } } } } };
+    registerToolSearchText(projected, getAvailableCompositeSearchText(name, actions));
+    const display = getRegisteredDisplayParameters(tool);
+    if (display) {
+      const displayProperties = (display.properties ?? {}) as Record<string, unknown>;
+      registerDisplayParameters(projected, { ...display, properties: { ...displayProperties,
+        action: { ...(displayProperties.action as Record<string, unknown> ?? {}), enum: actions } } });
+    }
+    return [projected];
   });
 }

@@ -12,7 +12,6 @@ import { WorldBoard } from "../src/proactivity/world-board.js";
 import { MappingExecutor, type AttentionEvent } from "../src/proactivity/mapping-executor.js";
 import { buildBoardRules } from "../src/proactivity/mapping-rules.js";
 import { ArbiterV2, interruptCost } from "../src/proactivity/arbiter-v2.js";
-import { renderDigestCard } from "../src/proactivity/voice-templates.js";
 import { ProactivityHub } from "../src/proactivity/proactivity-hub.js";
 import type { SpeechHub } from "../src/proactivity/speech-express.js";
 import { FrequencyGovernor } from "../src/proactivity/frequency-governor.js";
@@ -123,49 +122,7 @@ function makeExecutor(clock: MockClock, services: Record<string, unknown> = {}, 
   return { board, executor, events, feed, tick };
 }
 
-test("映射规则: morning_brief + digest 数据拼接（天气不进卡片）", async () => {
-  const clock = new MockClock(MockClock.localAt(7, 30));
-  const services = {
-    listTodayTasks: () => [{ title: "10点站会" }, { title: "14点评审" }],
-    weatherLine: () => "小雨，18-24°C",
-  };
-  const { feed, tick, events } = makeExecutor(clock, services, "morning_brief");
-  feed("presence", { state: "active" });
-  await tick();
-  assert.equal(events.length, 1);
-  assert.equal(events[0].kind, "morning_brief");
-  const body = events[0].body;
-  assert.ok(body.includes("10点站会"), `简报含日程: ${body}`);
-  assert.ok(!body.includes("小雨"), "天气已迁睡前提醒，不进晨间简报");
-});
-
-test("映射规则: morning_brief 的拍板按钮随内容动态生成，最多两项", async () => {
-  const clock = new MockClock(MockClock.localAt(7, 30));
-  const services = { unreadSenders: () => ["支付宝提醒"], interestLines: () => [""] };
-  const { feed, tick, events } = makeExecutor(clock, services, "morning_brief");
-  feed("presence", { state: "active" });
-  await tick();
-  assert.equal(events.length, 1);
-  const ev = events[0];
-  assert.ok(!ev.body.includes("你关注的话题"), "空串话题不渲染空标题");
-  assert.deepEqual(
-    ev.notifyOptions?.map((o) => [o.action, o.label]),
-    [
-      ["acknowledge", "去看看消息"],
-      ["snooze", "稍后再说"],
-    ],
-    "有未读→主按钮去看看消息 + 稍后再说；话题无数据不生成对应按钮",
-  );
-});
-
-test("映射规则: morning_brief 全空数据 → 不生成按钮", async () => {
-  const clock = new MockClock(MockClock.localAt(7, 30));
-  const { feed, tick, events } = makeExecutor(clock, {}, "morning_brief");
-  feed("presence", { state: "active" });
-  await tick();
-  assert.equal(events.length, 1);
-  assert.ok(!events[0].notifyOptions?.length, "没有任何数据 → 无按钮 → 客户端不渲染拍板行");
-});
+// （原 morning_brief 简报规则及其模板渲染测试已随早安卡下线删除，2026-12-02）
 
 
 test("映射规则: 传感信号入板（桥接映射）——meeting/unread/goal 三场景", async () => {
@@ -364,21 +321,6 @@ test("仲裁: 低成本直投 / 高成本挂起 / pause 后放行", () => {
   busy.forceTick();
   assert.equal(delivered.length, 2);
   assert.equal(busy.parkedEntries().length, 0);
-});
-
-// ─── L5 表达层 ───
-
-test("模板: 简报卡片渲染（天气不进卡片；空数据段不渲染）", () => {
-  const card = renderDigestCard({ slot: "morning", tasks: ["站会"] });
-  assert.ok(card.includes("站会"));
-  assert.ok(!card.includes("天气"), "天气不进简报卡片（已迁睡前提醒）");
-  assert.ok(renderDigestCard({ slot: "evening" }).length > 0, "空数据也非空");
-});
-
-test("模板: 空串数据段不渲染空标题（关注话题无数据 → 不留冒号）", () => {
-  const card = renderDigestCard({ slot: "morning", unread: ["支付宝提醒"], interests: ["", "  "] });
-  assert.ok(card.includes("未读消息"));
-  assert.ok(!card.includes("你关注的话题"), "空串过滤后不应出现话题标题");
 });
 
 // ─── 直达车道（hub → 管道，全程零 LLM）────

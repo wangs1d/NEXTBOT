@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ResourceLazyLoader } from "../src/tools/tool-search/lazy-loader/lazy-loader.js";
+import { ResourceLazyLoader, type LazyLoaderOptions } from "../src/tools/tool-search/lazy-loader/lazy-loader.js";
 import type { ResourceRecord, Level3Schema } from "../src/tools/tool-search/registry/models.js";
 
 function record(id: string, tenant = "tenant-a"): ResourceRecord {
@@ -10,7 +10,7 @@ function record(id: string, tenant = "tenant-a"): ResourceRecord {
     level2: { resource_id: id, input_type: "object", output_type: "object", use_cases: [], limitations: [], preconditions: [], dependencies: [] },
   };
 }
-function fixture() {
+function fixture(options?: LazyLoaderOptions) {
   const records = new Map(["a", "b", "c"].map((id) => [id, record(id)]));
   let reads = 0;
   let gate: Promise<void> | undefined;
@@ -19,7 +19,7 @@ function fixture() {
     async getLevel3(id: string): Promise<Level3Schema> { reads++; await gate; return { resource_id: id, parameters: [], required_fields: [], validation_rules: {}, timeout_ms: 100 }; },
   };
   const graph = { async getAlternatives() { return [...records.values()].filter((r) => r.level1.resource_id === "c"); } };
-  const loader = new ResourceLazyLoader(store as never, graph as never);
+  const loader = new ResourceLazyLoader(store as never, graph as never, options);
   return { loader, records, reads: () => reads, setGate: (value: Promise<void>) => { gate = value; } };
 }
 
@@ -48,6 +48,31 @@ test("warm cache never bypasses tenant, authorization, online status or active v
   assert.equal((await f.loader.load("a", { schemaVersion: "2" })).cache_hit, false);
 });
 
+test("equal accessScope never shares another caller's authorization decision", async () => {
+  const f = fixture();
+  let release!: () => void;
+  f.setGate(new Promise<void>((resolve) => { release = resolve; }));
+  const owner = f.loader.load("a", { tenantId: "tenant-a", accessScope: "shared" });
+  const denied = f.loader.load("a", { tenantId: "tenant-a", accessScope: "shared", canAccess: () => false });
+  const allowed = f.loader.load("a", { tenantId: "tenant-a", accessScope: "shared", canAccess: () => true });
+  release();
+  assert.equal((await owner).ok, true);
+  assert.equal((await denied).error_code, "RESOURCE_DENIED");
+  assert.equal((await allowed).ok, true);
+  assert.equal(f.loader.cacheStats().coalesced, 0);
+});
+
+test("invalidation during an awaited authorization recheck cannot publish a stale schema", async () => {
+  const f = fixture();
+  let checks = 0;
+  const result = await f.loader.load("a", { accessScope: "authorized", canAccess: async () => {
+    if (++checks === 2) await f.loader.invalidate("a");
+    return true;
+  } });
+  assert.equal(result.error_code, "RESOURCE_CHANGED");
+  assert.equal(f.loader.cacheStats().memory_entries, 0);
+});
+
 test("invalidating one resource preserves unrelated warm caches and defeats stale inflight publication", async () => {
   const f = fixture();
   await f.loader.load("a");
@@ -62,6 +87,25 @@ test("invalidating one resource preserves unrelated warm caches and defeats stal
   release();
   assert.equal((await pending).error_code, "RESOURCE_CHANGED");
   assert.equal((await f.loader.load("a")).cache_hit, false);
+});
+
+test("invalidation while awaiting a cache write prevents stale success receipts", async () => {
+  const f = fixture({ redisUrl: "redis://fixture.invalid" });
+  let writes = 0;
+  const redis = {
+    isOpen: true,
+    async get() { return null; },
+    async del() { return 1; },
+    async set() { if (++writes === 1) await f.loader.invalidate("a"); return "OK"; },
+  };
+  // Inject a local transport fixture: no external Redis connection is opened.
+  (f.loader as unknown as { redis: typeof redis }).redis = redis;
+  assert.equal((await f.loader.load("a")).error_code, "RESOURCE_CHANGED");
+  assert.equal(f.loader.cacheStats().memory_entries, 0);
+  const fresh = await f.loader.load("a");
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.cache_hit, false);
+  assert.equal(f.reads(), 2);
 });
 
 test("missing dependencies fail closed; substitutions must be online, authorized and type compatible", async () => {

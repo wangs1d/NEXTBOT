@@ -359,7 +359,10 @@ const IMPORTANCE_RULES: ReadonlyArray<{
   fields?: ReadonlyArray<"subject" | "text">;
 }> = [
   // —— 财务类（用户明确要求进入汇报：账单/还款/扣款/话费）——
-  { label: "账单/还款", pattern: /(账单|扣款|还款|付款提醒|代扣|对账单|话费|流量费|套餐费|通信费|invoice|payment\s*(?:due|reminder)|billing)/i },
+  // 2026-12-02 补英文事务词（receipt/renewal/subscription/charged）：订阅收据类
+  // 账单邮件（Autodesk/Adobe 等）此前主题不命中任何规则，整封被当 noise 拦掉，
+  // 账单台账永远等不来数据（实证：用户连了邮箱但动态页账单区恒空）。
+  { label: "账单/还款", pattern: /(账单|扣款|还款|付款提醒|代扣|对账单|话费|流量费|套餐费|通信费|缴费|收据|回执|发票|月结|invoice|payment\s*(?:due|reminder|received|successful)|billing|receipt|renewal|subscription|charged)/i },
   { label: "逾期/欠费", pattern: /(逾期|欠费|滞纳|违约金|overdue|past\s*due)/i },
   // —— 生活服务类（用户明确要求进入汇报：快递/物流/取件码/快递单号）——
   { label: "快递/驿站取件", pattern: /(快递|包裹|取件码|取件码|驿站|物流|运单|快递单号|发货|收货|签收|parcel|pickup\s*code|tracking\s*(?:no|number))/i },
@@ -609,6 +612,20 @@ export function detectNoiseMail(
  *   f) 其余（即真人来信）→ "normal"。
  * 返回 { importance, reasons[] }，reasons 记录命中来源便于解释与排障。
  */
+/**
+ * 交易性财务主题词（2026-12-02 加，只看主题）：订阅收据/账单确认信多为机器发件人
+ * 且常带 List-Unsubscribe 头——按原顺序会先被营销过滤整封拦掉，账单台账永远
+ * 等不到数据。这里先于营销/噪声判定命中；只认强财务词，且主题同时命中营销词时
+ * 让位（营销优先，防「电费缴费优惠」这类促销混进来）。与票务邮件「先于 noise
+ * 命中」同一设计先例（出票通知多由 no-reply 发出）。
+ */
+const BILL_SUBJECT_PATTERN =
+  /(账单|对账单|月结|缴费|扣款|扣费|代扣|还款|收据|回执|电子发票|发票|invoice|receipt|renewal|payment|charged|billing)/i;
+
+/** 账单/财务专用发件人身份（local part）：billing@/invoice@/receipts@ 这类。 */
+const BILL_SENDER_LOCAL_PATTERN =
+  /(?:^|[._-])(?:billing|invoice|receipt|payment|payments|billcenter)(?:[._-]|$)/i;
+
 export function classifyMailImportance(
   mail: Pick<IncomingMail, "from" | "subject" | "textSnippet" | "source">,
   vipSenders: readonly string[] = [],
@@ -618,13 +635,24 @@ export function classifyMailImportance(
   if (vipHit) {
     return { importance: "critical", reasons: [`vip_sender:${vipHit}`] };
   }
+  const subject = mail.subject ?? "";
+  if (!PROMO_SUBJECT_PATTERN.test(subject)) {
+    // 账单专用发件人（billing@/invoice@…）主题再中性也按财务件处理
+    const addr = extractEmailAddress(mail.from ?? "").toLowerCase();
+    const local = addr.split("@")[0] ?? "";
+    if (local && BILL_SENDER_LOCAL_PATTERN.test(local)) {
+      return { importance: "high", reasons: ["rule:bill_sender", "field:from"] };
+    }
+    if (BILL_SUBJECT_PATTERN.test(subject)) {
+      return { importance: "high", reasons: ["rule:transactional_bill", "field:subject"] };
+    }
+  }
   if (opts.filterPromotional !== false) {
     const promo = detectPromotionalMail(mail);
     if (promo.promotional) {
       return { importance: "promotional", reasons: [promo.reason] };
     }
   }
-  const subject = mail.subject ?? "";
   const text = mail.textSnippet ?? "";
   for (const rule of IMPORTANCE_RULES) {
     const fields = rule.fields ?? (["subject", "text"] as const);

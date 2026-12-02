@@ -10,7 +10,6 @@ export type ProactiveIntentKind =
   | "interest_alert"   // 兴趣话题热议推送（后台盯用户关注话题，热搜命中→主动告知）
   | "followup"         // 对话内待办跟进（迁移自 agent-core 对话钩子）
   // ── C 端生活管家场景（Task 20 统一频控注册）──
-  | "weather_alert"    // 恶劣天气预警联动（暴雨/高温/寒潮等 + 当日有日程 → 合并提醒）
   | "life_reminder"    // 生活提醒（重要日子/预算超支/节律喝水睡觉运动等）
   | "monthly_report"   // 月度报告（消费月报等，确定性数据拼接 + 单次 LLM 总结）
   // ── 位置场景（方案 D：位置与主动性联动）──
@@ -90,7 +89,6 @@ export type ProactiveIntent = {
     | "epitome"
     | "interest_watch"
     // ── C 端生活管家场景触发源 ──
-    | "weather"       // 天气预警联动（晨报/天气服务检测）
     | "finance"       // 消费管家（自动入账/预算超支/月报）
     | "email"         // 邮箱盯梢（IMAP 轮询新邮件 → VIP/关键词分级 → 主动提醒）
     | "ics"           // 日历订阅（ICS 轮询 diff → 日程导入/改期/取消 → 主动提醒）

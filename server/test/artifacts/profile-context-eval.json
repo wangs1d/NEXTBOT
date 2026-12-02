@@ -58,8 +58,8 @@
         "job"
       ],
       "actual": [
-        "city",
-        "job"
+        "job",
+        "city"
       ],
       "match": true,
       "chars": 83

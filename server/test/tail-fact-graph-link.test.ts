@@ -3,7 +3,7 @@
  *
  * 联想扩散的种子与激活目标都是图节点；长尾事实只活在 structured_facts 里时，
  * 「提到骑行想起用户喜欢骑行」这类走不通。本测试锁住三件事：
- *   1. 写长尾事实即在图上落一个节点（写后钩子，生产接线同款条件）；
+ *   1. 写长尾事实后经持久投影在图上落一个节点；
  *   2. 同一条事实被重复确认时只 touch，图上不多一个节点；
  *   3. 档案字段不入图（它们每轮都确定性注入，不需要联想）。
  */
@@ -36,6 +36,7 @@ async function withWired(
   fn: (ctx: {
     store: StructuredFactStore;
     graph: HumanLikeMemoryService;
+    flushProjections: () => Promise<number>;
     tailNodes: () => Array<{ id: string; summary: string; metadata?: Record<string, unknown> }>;
   }) => Promise<void>,
 ): Promise<void> {
@@ -50,18 +51,22 @@ async function withWired(
   const graph = new HumanLikeMemoryService(join(dir, "graph.json"), join(dir, "policy.json"));
   await graph.load();
 
-  // 与 create-app-services 的写后钩子同一条件：只有新增的长尾类目入图
-  store.setFactObserver((fact, _input, changed) => {
-    if (!changed || !isTailCategory(fact.category)) return;
-    void graph.linkTailFactNodes(fact.actorId, [
+  // Match the production outbox consumer: the newest confirmation can make the
+  // initial changed=true task stale before any graph node has been created.
+  const flushProjections = () => store.projections.drain(async ({ payload }) => {
+    const fact = payload.fact;
+    if (!store.isProjectionCurrent(fact) || !isTailCategory(fact.category)) return;
+    await graph.linkTailFactNodes(fact.actorId, [
       {
         id: fact.id,
         value: fact.value,
         field: fact.field,
         kind: tailKindOf(fact.category),
         confidence: fact.confidence,
+        sourceRef: fact.sourceRef,
       },
     ]);
+    await graph.flushPersistence();
   });
 
   const tailNodes = () =>
@@ -71,7 +76,7 @@ async function withWired(
       .map((n) => ({ id: n.id, summary: n.summary, metadata: n.metadata }));
 
   try {
-    await fn({ store, graph, tailNodes });
+    await fn({ store, graph, tailNodes, flushProjections });
   } finally {
     db.close();
     await graph.shutdown();
@@ -84,7 +89,7 @@ async function withWired(
 }
 
 test("写长尾事实即在认知图建节点（metadata 回指事实 id）", () =>
-  withWired(async ({ store, tailNodes }) => {
+  withWired(async ({ store, tailNodes, flushProjections }) => {
     const written = store.applyFact({
       actorId: ACTOR,
       field: "周末活动",
@@ -94,7 +99,7 @@ test("写长尾事实即在认知图建节点（metadata 回指事实 id）", ()
       category: tailCategoryFor("preference"),
     });
     assert.ok(written?.changed, "长尾事实应落库");
-    await new Promise((r) => setTimeout(r, 30));
+    await flushProjections();
 
     const nodes = tailNodes();
     assert.equal(nodes.length, 1, "一条长尾事实对应一个图节点");
@@ -103,37 +108,43 @@ test("写长尾事实即在认知图建节点（metadata 回指事实 id）", ()
   }));
 
 test("同一条事实重复沉淀只 touch 已有行，图上不多一个节点", () =>
-  withWired(async ({ store, tailNodes }) => {
+  withWired(async ({ store, tailNodes, flushProjections }) => {
     const input = {
       actorId: ACTOR,
       field: "周末活动",
       value: "用户喜欢周末去万峰林骑行",
       confidence: 0.7,
       category: tailCategoryFor("preference"),
+      observedAt: "2026-01-01T00:00:00.000Z",
+      sourceRef: "test:sediment-1",
     };
     store.applyFact(input);
-    const second = store.applyFact({ ...input, sourceRef: "test:sediment-2" });
+    const second = store.applyFact({ ...input, sourceRef: "test:sediment-2", observedAt: "2026-01-02T00:00:00.000Z" });
     assert.equal(second!.changed, false, "同值重复只确认");
-    await new Promise((r) => setTimeout(r, 30));
+    await flushProjections();
 
     assert.equal(store.getTailFacts(ACTOR).length, 1);
     assert.equal(tailNodes().length, 1, "同一条事实只对应一个图节点");
+    assert.equal(tailNodes()[0]?.metadata?.sourceRef, "test:sediment-1");
+    store.applyFact({ ...input, observedAt: "2026-01-03T00:00:00.000Z" });
+    await flushProjections();
+    assert.equal(tailNodes().length, 1, "再次投影幂等，不新增节点");
   }));
 
 test("档案字段不入图（每轮确定性注入，无需联想）", () =>
-  withWired(async ({ store, tailNodes }) => {
+  withWired(async ({ store, tailNodes, flushProjections }) => {
     store.applyFact({
       actorId: ACTOR,
       field: "居住地",
       value: "兴义",
       confidence: 0.9,
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await flushProjections();
     assert.equal(tailNodes().length, 0);
   }));
 
 test("夜间存量补节点幂等：已建过的按 tailFactId 跳过", () =>
-  withWired(async ({ store, graph, tailNodes }) => {
+  withWired(async ({ store, graph, tailNodes, flushProjections }) => {
     const fact = store.applyFact({
       actorId: ACTOR,
       field: "饮品",
@@ -142,7 +153,7 @@ test("夜间存量补节点幂等：已建过的按 tailFactId 跳过", () =>
       category: tailCategoryFor("preference"),
     });
     assert.ok(fact?.changed);
-    await new Promise((r) => setTimeout(r, 30));
+    await flushProjections();
     const before = tailNodes().length;
 
     const tails = store.getTailFacts(ACTOR);

@@ -3,28 +3,30 @@ import "package:flutter/material.dart";
 /// 明日速览卡（contentType="evening_digest"，2026-10-22 定调；原名「睡前备忘」，
 /// 2026-10-24 因内容实为明日信息而改名，载荷与事件名未变）。
 ///
-/// 晚间 digest（evening.digest 事件）不再渲染纯文本气泡：本卡是每晚对
-/// 「明天大概什么天儿 + 顺带聊一句」的简短汇报——narrationText（agent 口吻
-/// 睡前文案）为卡顶部的「agent 说的话」段落，下面接次日天气块与素材条。
-/// 整卡恒展开，无折叠展开（2026-10-22 用户定稿：不做今日回顾、不做折叠）。
+/// 晚间 digest（evening.digest 事件）不再渲染纯文本气泡：narrationText
+/// （agent 口吻睡前文案）为卡顶部的「agent 说的话」段落，下面按块还原
+/// 明天的真实信息。
 ///
-/// 2026-11-23 §3.4 分工（PRD「早安 / 明日预览分工」）：**日程、截止事项（DDL）、
-/// 重要日子从这张卡上撤下，只在早安出现**；这张卡从此只讲天气，外加一两句闲聊
-/// （可接今天聊过的事、作息关怀），周日多一条作息周报。
-/// 卡上不列行程不是丢数据：用户问「明天有什么安排」时走
-/// TomorrowPreviewFacts 问答面（服务端同一份取数），照旧答全。
+/// 2026-12-02 完整恢复口径（推翻 2026-11-23 §3.4 的「卡上只讲天气」分工）：
+/// 明日日程、明天到期/已过期的 DDL、7 天窗口内的重要日子重新上卡——
+/// 服务端 EveningDigest 与问答面（TomorrowPreviewFacts）是同一份取数，
+/// 卡面与「明天有什么安排」的问答从此说同一套事实。
 ///
 /// 载荷与服务端 [EveningDigest] 同构（ws EveningDigest payload.digest）：
-///   - narrationText: agent 口吻睡前文案（正文就是天气——2026-11-23 起
-///     旧口径「天气不上文案」作废：卡面只剩天气，文案再说一遍是分工后的正解；
-///     客户端在 narration 为空时会整卡不渲染，正文总得有点东西）
+///   - narrationText: agent 口吻睡前文案（为空时控制器整卡不落，见
+///     MobileChatController._handleEveningDigestEvent 的空文案闸）
 ///   - date: 今日本地日期键（YYYY-MM-DD），明日标签由此推导
+///   - tomorrowSchedule: { id, title, time? }[]（明日行程；advanceNotes
+///     只进文案，不上卡）
 ///   - tomorrowWeather: { text, minC, maxC, rainWindowLabel?, alerts[] } | null
+///   - deadlineReminders?: DdlItem[]（{ title, dueAt, overdue, ... }；
+///     明天到期 + 今天已过未交，整块省略 = 没有要交的）
+///   - importantDays?: ImportantDay[]（{ name, type, daysUntil, ... }）
 ///   - chatLines?: string[]（一两句闲聊素材，服务端已截断）
 ///   - rhythmReport?: string[]（作息周报，仅周日那一格有）
 ///
-/// 兼容：老载荷里若还带 tomorrowSchedule / deadlineReminders / importantDays
-/// （升级前落库的历史消息），本卡一律不读、不显示——分工之后睡前的卡上没有这些。
+/// 兼容：上述结构化键缺省（旧载荷/纯文案帧）时对应块不渲染，卡退化为
+/// 「文案 + 天气」形态。
 class EveningDigestCard extends StatelessWidget {
   const EveningDigestCard({super.key, required this.digest});
 
@@ -45,6 +47,17 @@ class EveningDigestCard extends StatelessWidget {
     ];
   }
 
+  /// Map 数组读数（行程/DDL/重要日子三块同构载荷）：缺键 / 非数组 /
+  /// 非 Map 元素一律忽略。
+  List<Map<String, dynamic>> _readMapList(String key) {
+    final Object? raw = digest[key];
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    return <Map<String, dynamic>>[
+      for (final Object? x in raw)
+        if (x is Map) Map<String, dynamic>.from(x),
+    ];
+  }
+
   /// 明日日期标签（从 digest.date = 今日本地键 +1 天推导）：「10月23日 周五」
   String? _tomorrowLabel() {
     final String dateKey = digest["date"]?.toString() ?? "";
@@ -59,6 +72,29 @@ class EveningDigestCard extends StatelessWidget {
     return "${tomorrow.month}月${tomorrow.day}日 周${week[tomorrow.weekday - 1]}";
   }
 
+  /// ISO 截止时刻的 HH:mm（解析失败返回空串，行内只留「截止」）
+  String _dueTimeLabel(Map<String, dynamic> d) {
+    final String dueAt = d["dueAt"]?.toString() ?? "";
+    final DateTime? due = DateTime.tryParse(dueAt);
+    if (due == null) return "";
+    final int h = due.hour;
+    final int m = due.minute;
+    return "${h.toString().padLeft(2, "0")}:${m.toString().padLeft(2, "0")}";
+  }
+
+  /// 重要日子的「谁的日子」：名字已含类型尾缀（如「结婚纪念日」）不再叠
+  /// 「的纪念日」（与服务端口播 same 判据）
+  String _importantDayWho(Map<String, dynamic> d) {
+    final String name = d["name"]?.toString().trim() ?? "";
+    final String type = switch (d["type"]?.toString()) {
+      "birthday" => "生日",
+      "anniversary" => "纪念日",
+      _ => "特殊日子",
+    };
+    if (name.isEmpty) return type;
+    return name.endsWith(type) ? name : "$name的$type";
+  }
+
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
@@ -66,6 +102,10 @@ class EveningDigestCard extends StatelessWidget {
 
     final String narration =
         (digest["narrationText"]?.toString() ?? "").trim();
+    final List<Map<String, dynamic>> schedule = _readMapList("tomorrowSchedule");
+    final List<Map<String, dynamic>> deadlines =
+        _readMapList("deadlineReminders");
+    final List<Map<String, dynamic>> importantDays = _readMapList("importantDays");
     final Object? rawWeather = digest["tomorrowWeather"];
     final Map<String, dynamic> weather = rawWeather is Map
         ? rawWeather.cast<String, dynamic>()
@@ -121,7 +161,130 @@ class EveningDigestCard extends StatelessWidget {
                 style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
               ),
             ],
-            // ── 明日天气（§3.4 之后这张卡的正文；温度 + 现象 + 雨时段 + 预警）──
+            // ── 明日日程（2026-12-02 恢复上卡）：时刻 + 简短标题两列 ──
+            if (schedule.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 14),
+              _SectionHeader(
+                icon: Icons.event_outlined,
+                text: "明天安排",
+                theme: theme,
+              ),
+              const SizedBox(height: 6),
+              for (final Map<String, dynamic> item in schedule)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        item["time"]?.toString() ?? "",
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if ((item["time"]?.toString() ?? "").isNotEmpty)
+                        const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          item["title"]?.toString() ?? "",
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+            // ── 要交的（DDL L2 档）：明天到期 + 今天已过未交；已过的高亮 ──
+            if (deadlines.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 14),
+              _SectionHeader(
+                icon: Icons.assignment_outlined,
+                text: "要交的",
+                theme: theme,
+              ),
+              const SizedBox(height: 6),
+              for (final Map<String, dynamic> d in deadlines)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        _dueTimeLabel(d).isEmpty
+                            ? (d["overdue"] == true ? "已过" : "截止")
+                            : "${d["overdue"] == true ? "已过" : "截止"} ${_dueTimeLabel(d)}",
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: d["overdue"] == true ? cs.error : null,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          d["title"]?.toString() ?? "",
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+            // ── 特别日子（7 天窗口，按剩余天数升序；服务端已截 5 条）──
+            if (importantDays.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 14),
+              _SectionHeader(
+                icon: Icons.celebration_outlined,
+                text: "特别日子",
+                theme: theme,
+                iconColor: _moonColor,
+              ),
+              const SizedBox(height: 6),
+              for (final Map<String, dynamic> d in importantDays)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Builder(
+                    builder: (BuildContext context) {
+                      final int daysUntil =
+                          d["daysUntil"] is num ? (d["daysUntil"] as num).toInt() : -1;
+                      final String when = daysUntil == 0
+                          ? "今天"
+                          : daysUntil == 1
+                              ? "明天"
+                              : daysUntil > 1
+                                  ? "$daysUntil 天后"
+                                  : "";
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          if (when.isNotEmpty) ...<Widget>[
+                            Text(
+                              when,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: daysUntil <= 1 ? _moonColor : null,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                          ],
+                          Expanded(
+                            child: Text(
+                              _importantDayWho(d),
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                height: 1.4,
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+            ],
+            // ── 明天天气（温度 + 现象 + 雨时段 + 预警）──
             if (weather.isNotEmpty) ...<Widget>[
               const SizedBox(height: 14),
               _SectionHeader(
@@ -152,8 +315,7 @@ class EveningDigestCard extends StatelessWidget {
                   ],
                 ],
               ),
-              // 带伞这件事的落点：雨时段小字（旧口径里它跟着行程块，现在天气
-              // 就是主角，值得单独一行；服务端只在雨集中时给 label）
+              // 带伞这件事的落点：雨时段小字（服务端只在雨集中时给 label）
               if (rainWindow.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 6),
                 Text(
@@ -258,7 +420,7 @@ class EveningDigestCard extends StatelessWidget {
   }
 }
 
-/// 分节标题（小图标 + 小标题，晨报卡同款形态）
+/// 分节标题（小图标 + 小标题）
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({
     required this.icon,
@@ -270,7 +432,7 @@ class _SectionHeader extends StatelessWidget {
   final IconData icon;
   final String text;
   final ThemeData theme;
-  /// 图标着色：不传就用次级文字色（暖黄只在作息那一格用一次）
+  /// 图标着色：不传就用次级文字色（暖黄只用在特别日子/作息两格）
   final Color? iconColor;
 
   @override

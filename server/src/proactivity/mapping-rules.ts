@@ -6,10 +6,10 @@
 //
 // 规则来源：原 builtin-evaluators 确定性场景整体迁移（语义一一对应，
 // 数据源从"信号缓冲窗口"换成"状态板字段"）：
-//   meeting_soon / digest_beat / goal_ready / sleep_boundary / morning_brief
+//   meeting_soon / digest_beat / goal_ready / sleep_boundary
 //   （away_return / work_marathon / unread_burst / spend_alert 已于 2026-11-19
-//    按用户拍板整体下线，见 proactivity/module.ts 的模块层说明）
-import { renderDigestCard } from "./voice-templates.js";
+//    按用户拍板整体下线，见 proactivity/module.ts 的模块层说明；
+//    morning_brief 晨报已随早安卡下线删除，2026-12-02）
 import type { BoardRule, RuleServices } from "./mapping-executor.js";
 
 type BoardView = Parameters<BoardRule["eval"]>[0]["board"];
@@ -20,15 +20,8 @@ function readField<T>(board: BoardView, layer: "obligations" | "current" | "sess
 
 /** 屏幕焦点板值 */
 type ScreenFocus = { kind: string; since: number; lastSeenAt: number };
-/** presence 板值 */
-type Presence = { state: string; since: number };
 /** 日程板值 */
 type NextEvent = { title: string; runAt: number; updatedAt: number };
-
-/** 本地当天的某个整点（毫秒）：给「只在上午有意义」的晨报做保质期 */
-function localHourToday(now: Date, hour: number): number {
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, 0, 0, 0).getTime();
-}
 
 /**
  * 构建全部映射规则。services 全部可选——缺哪个数据源就自动跳过对应段，
@@ -156,67 +149,6 @@ export function buildBoardRules(services: RuleServices): BoardRule[] {
             salience: "low",
             // 过了当晚就失去意义：早晨说「昨晚该睡了」是噪音，最多保留到凌晨 1 点
             expiresAt: ctx.nowMs + (60 - ctx.now.getMinutes()) * 60_000 + 60 * 60_000,
-          },
-        ];
-      },
-    },
-
-    // 7. morning_brief：晨间唤醒触发（7-10 点首次活跃）—— 旗舰预执行场景
-    {
-      id: "morning_brief",
-      layers: ["current"],
-      tickEveryMs: 5 * 60_000,
-      eval(ctx) {
-        const st = ctx.state;
-        const dayKey = ctx.now.toISOString().slice(0, 10);
-        const hour = ctx.now.getHours();
-        const presence = readField<Presence>(ctx.board, "current", "presence");
-        const presenceState = presence?.state ?? "offline";
-        const lastBriefDay = (st.get("lastBriefDay") as string | null) ?? null;
-        if (lastBriefDay === dayKey) return [];
-        // 触发：7-10 点且用户变为 active（唤醒/开机），或兜底 8:30 后仍无触发
-        const wakeTrigger = presenceState === "active" && hour >= 7 && hour < 10;
-        const fallbackTrigger = hour === 8 && ctx.now.getMinutes() >= 30;
-        if (!wakeTrigger && !fallbackTrigger) return [];
-        st.set("lastBriefDay", dayKey);
-        const clean = (xs: string[]): string[] => xs.map((s) => String(s ?? "").trim()).filter(Boolean);
-        const tasks = clean((services.listTodayTasks?.(ctx.actorId) ?? []).map((t) => t.title));
-        const unread = clean(services.unreadSenders?.(ctx.actorId) ?? []);
-        const interests = clean(services.interestLines?.(ctx.actorId) ?? []);
-        const goals = clean((services.readyGoals?.(ctx.actorId) ?? []).map((g) => g.title));
-        const body = renderDigestCard({ slot: "morning", tasks, unread, interests, goals });
-
-        // 「需要你拍板」按钮按本条晨报真实内容生成（2026-11-19 用户拍板：动态、
-        // 最多两个、不要硬编码）。主按钮文案跟着主导数据块走，次按钮固定「稍后再说」
-        // （唯一有真执行器语义的推迟动作）。没有任何数据 → 不给按钮，整行不渲染。
-        const notifyOptions: Array<{ action: "acknowledge" | "snooze"; label: string }> = [];
-        const primary =
-          unread.length ? "去看看消息"
-          : tasks.length || goals.length ? "看看今天安排"
-          : interests.length ? "聊聊这个话题"
-          : "";
-        if (primary) {
-          notifyOptions.push({ action: "acknowledge", label: primary });
-          notifyOptions.push({ action: "snooze", label: "稍后再说" });
-        }
-        return [
-          {
-            kind: "morning_brief",
-            urgency: "normal",
-            proposalKind: "greeting",
-            tier: "social",
-            importance: "low",
-            // PROACTIVE_MORNING_CALL=1：晨间简报升级为来电汇报（通话内可对话）
-            ...(process.env.PROACTIVE_MORNING_CALL === "1" ? { callPolicy: "always" as const } : {}),
-            title: "晨间简报",
-            body,
-            dedupKey: `morning_brief:${dayKey}`,
-            salience: "medium",
-            // 晨报只在上午有意义（2026-11-25 实证）：保质期到当天中午。排槽若把它
-            // 排到下午/夜里，或首次解锁拖到晚上，仲裁层按 expired 丢弃——绝不把
-            // 「今天两场会」当晚安推。
-            expiresAt: localHourToday(ctx.now, 12),
-            ...(notifyOptions.length ? { notifyOptions } : {}),
           },
         ];
       },

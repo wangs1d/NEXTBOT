@@ -17,7 +17,6 @@ import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/agent_action_choice_card.dart";
 import "../features/chat/agent_result_card.dart";
 import "../features/chat/evening_digest_card.dart";
-import "../features/chat/morning_briefing_card.dart";
 import "../features/chat/image_preview_panel.dart";
 import "../features/chat/local_media_store.dart";
 import "../features/chat/media_disk_cache.dart";
@@ -831,23 +830,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
                   MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
             ),
             child: EveningDigestCard(digest: m.eveningDigest!),
-          ),
-        ),
-      );
-    }
-    if (m.contentType == "morning_briefing" && m.morningBriefing != null) {
-      // 早安简报卡（2026-11-29 落聊天流定稿）：晨报不再只走系统通知+弹窗，
-      // 对话流里有一张同款卡作为内容真相源；通知只是提醒面。
-      return Align(
-        alignment: Alignment.centerLeft,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth:
-                  MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
-            ),
-            child: MorningBriefingCard(briefing: m.morningBriefing!),
           ),
         ),
       );

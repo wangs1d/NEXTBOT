@@ -250,7 +250,7 @@ test("提案自带选项优先：文案随内容生成，且仍受两项上限 +
   const proposal: ProactiveProposal = {
     proposalId: "p4",
     actorId: "user-a",
-    kind: "morning_brief",
+    kind: "intel",
     tier: "social",
     importance: "low",
     dedupKey: "k4",
@@ -298,7 +298,7 @@ test("suppressDefaultActions：没有真动作时不再回退「知道了 / 稍�
   assert.equal(actions[0]?.kind, "input");
   // 不可回答的种类照旧一个按钮都不放
   assert.deepEqual(
-    buildNotifyActions({ ...base, kind: "morning_brief", notifyOptions: [] }),
+    buildNotifyActions({ ...base, kind: "intel", notifyOptions: [] }),
     [],
   );
   // 自带真动作时照常渲染（抑制只关默认回退，不关显式选项）
