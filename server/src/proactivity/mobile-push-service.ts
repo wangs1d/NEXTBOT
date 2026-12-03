@@ -165,6 +165,9 @@ const KIND_CATEGORY: Record<string, string> = {
   monthly_report: "WORK",
   sleep_boundary: "WORK",
   message_watch: "WORK",
+  // 批量简报（扫到几件事合成一条）：内容是日程/账单/快递类工作事项，归 WORK；
+  // 未登记会回落 MARKETING（静默通知），用户就看不到弹窗了
+  briefing: "WORK",
   push_test: "WORK",
   // 音频、视频通话 → VOIP（来电/通话邀请）
   voip: "VOIP",
