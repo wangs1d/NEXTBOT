@@ -51,7 +51,12 @@ export type PushInput = {
   skipChatMirror?: boolean;
 };
 
-/** 通知 id 的唯一口径：有 intent 用 intent，没有就用 delivery（两端必须一致） */
+/** 通知 id 的唯一口径：有 intent 用 intent，没有就用 delivery（两端必须一致）。
+ *
+ * 注意：不要改成 stableKey。客户端收起/更新通知时用的是 intentId||deliveryId
+ * （local_notification_service.dart 的 notificationIdFor），服务端换口径会让
+ * 「厂商通知」与「App 本地通知」变成两条不同 id 的通知，反而叠两条。
+ */
 export function pushNotificationKey(input: PushInput): string {
   return input.intentId?.trim() || input.deliveryId;
 }

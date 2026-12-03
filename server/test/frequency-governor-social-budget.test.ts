@@ -19,23 +19,23 @@ function mkGov(opts: { daily?: number; social?: number } = {}): FrequencyGoverno
   });
 }
 
-test("社交预算：标准档第 15 条后拒绝（Muse 量级，额度只当上限）", () => {
+test("社交预算：标准档第 10 条后拒绝（额度只当上限）", () => {
   const g = mkGov();
   // 每次换 kind：同 kind 会先被冷却挡住，掩盖预算本身的判定
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 10; i++) {
     const kind = `social_${i}`;
     const v = g.canTrigger("u1", kind, "low", NOON, { tier: "social" });
     assert.equal(v.allowed, true, `第 ${i + 1} 条应放行`);
     g.record("u1", kind, NOON, "social");
   }
-  const blocked = g.canTrigger("u1", "social_16", "low", NOON, { tier: "social" });
+  const blocked = g.canTrigger("u1", "social_11", "low", NOON, { tier: "social" });
   assert.equal(blocked.allowed, false);
-  assert.ok(blocked.reason.includes("social_budget_exhausted(15/15"));
+  assert.ok(blocked.reason.includes("social_budget_exhausted(10/10"));
 });
 
 test("社交预算：闲聊满了不影响事务提醒（分账的关键）", () => {
   const g = mkGov();
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 10; i++) {
     g.canTrigger("u1", "agent_pulse", "low", NOON, { tier: "social" });
     g.record("u1", "agent_pulse", NOON, "social");
   }
@@ -61,7 +61,7 @@ test("社交预算：跨天自动重置（闲聊不该带昨天的账）", () =>
   const g = mkGov();
   const d1 = new Date(2026, 10, 19, 20, 0, 0);
   const d2 = new Date(2026, 10, 20, 9, 0, 0);
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 10; i++) {
     g.canTrigger("u1", `agent_pulse_${i}`, "low", d1, { tier: "social" });
     g.record("u1", `agent_pulse_${i}`, d1, "social");
   }
@@ -71,9 +71,9 @@ test("社交预算：跨天自动重置（闲聊不该带昨天的账）", () =>
 
 test("社交预算：快照与恢复保留 socialCount（重启不吃掉额度）", () => {
   const g = mkGov();
-  for (let i = 0; i < 15; i++) g.record("u1", `agent_pulse_${i}`, NOON, "social");
+  for (let i = 0; i < 10; i++) g.record("u1", `agent_pulse_${i}`, NOON, "social");
   const snap = g.snapshot();
-  assert.equal(snap.actors[0]?.socialCount, 15);
+  assert.equal(snap.actors[0]?.socialCount, 10);
 
   const g2 = mkGov();
   g2.restore(snap);
@@ -96,5 +96,5 @@ test("预算快照：usageSnapshot 同时暴露两类用量", () => {
   const [u] = g.usageSnapshot();
   assert.equal(u.dailyCount, 2);
   assert.equal(u.socialCount, 1);
-  assert.equal(u.socialBudget, 15, "标准档额度上限");
+  assert.equal(u.socialBudget, 10, "标准档额度上限");
 });

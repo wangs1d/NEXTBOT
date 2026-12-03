@@ -110,6 +110,13 @@ type ActorFrequencyState = {
   agentCount: number;
   /** 冷却桶 → 最近一次触发时间戳（桶见 cooldownBucket：多数就是 kind，跟进类是 kind#身份） */
   kindLastAt: Map<string, number>;
+  /**
+   * 最近一条 Agent 自发消息**真正送达**的时刻（2026-12-03 最小间隔闸）。
+   * 与 kind 冷却正交：kind 冷却管「这类话别连着说」，这里管「别在 10 分钟里
+   * 换个话题说三条」——几条不同来源的消息（短信扫描/备案回执/离线关怀）各走
+   * 各的 kind，分 kind 冷却一条也拦不住。
+   */
+  lastAgentAt?: number;
 };
 
 /** 频控状态快照（重启恢复用：预算计数 + 分 kind 冷却 + 自适应调整结果） */
@@ -123,6 +130,8 @@ export type GovernorSnapshot = {
     agentCount?: number;
     /** 冷却桶 → 时刻（桶 = kind，跟进类是 `kind#dedupKey`，见 cooldownBucket） */
     kindLastAt: Array<[string, number]>;
+    /** 最近一条自发消息送达时刻（最小间隔闸；旧快照没有该字段按 0 恢复） */
+    lastAgentAt?: number;
   }>;
   cooldowns: Record<string, number>;
   /** kind → 连续被忽略次数（§3.10 降频连击，旧快照没有该字段） */
@@ -163,6 +172,12 @@ export class FrequencyGovernor {
   private readonly ignoreStreak = new Map<string, number>();
   /** 频率档读取（§3.10）：社交预算随档位走；未注入 = 全员按 normal */
   private tierOf?: (actorId: string) => FrequencyTier;
+  /**
+   * 合并窗口显式覆盖（ms）：不传 = 按档位取（见 frequency-policy）。
+   * 单测与「同一时段合并」用例要一个确定窗口，不想被档位默认值绑住；生产由
+   * env `PROACTIVITY_MERGE_WINDOW_MS` 兜底调参。
+   */
+  private readonly mergeWindowOverrideMs?: number;
   /** 勿扰检查（AutonomySettingsStore.isDnd 的薄依赖；bootstrap 注入，缺省不启用） */
   private dndCheck?: (actorId: string) => boolean;
 
@@ -190,8 +205,9 @@ export class FrequencyGovernor {
     return policyOf(this.tierOf?.(actorId) ?? "normal").dailyTotal;
   }
 
-  /** 同一时段合并窗口（低 10 分钟 / 中 5 分钟 / 高 2 分钟） */
+  /** 同一时段合并窗口（档位默认：低 2h / 中 30min / 高 15min；亦可 env/构造覆盖） */
   mergeWindowMsOf(actorId: string): number {
+    if (this.mergeWindowOverrideMs !== undefined) return this.mergeWindowOverrideMs;
     return policyOf(this.tierOf?.(actorId) ?? "normal").mergeWindowMs;
   }
 
@@ -221,10 +237,32 @@ export class FrequencyGovernor {
   recordAgentMessage(actorId: string, now: Date = this.nowFn()): void {
     const state = this.stateOf(actorId, now);
     state.agentCount += 1;
+    state.lastAgentAt = now.getTime();
   }
 
   agentCountOf(actorId: string, now: Date = this.nowFn()): number {
     return this.stateOf(actorId, now).agentCount;
+  }
+
+  /**
+   * 最小间隔闸（2026-12-03 用户定调「太频繁了」）：
+   * 两条 Agent 自发消息之间至少隔一个合并窗口（低 2h / 中 30min / 高 15min）。
+   *
+   * 为什么必须在投递前判、而不是在提交时判：提交时刻挡掉的话，内容就没了；
+   * 这里返回「还要等多久」，调用方把提案留在待发区，到点和后面的兄弟合并成一条。
+   * 用户自己的提醒/闹钟/critical 不查这道闸（调用方传 essential 跳过）。
+   */
+  agentGapRemainingMs(actorId: string, now: Date = this.nowFn()): number {
+    const state = this.stateOf(actorId, now);
+    const last = state.lastAgentAt ?? 0;
+    if (last <= 0) return 0;
+    const window = this.mergeWindowMsOf(actorId);
+    return Math.max(0, last + window - now.getTime());
+  }
+
+  /** 该 actor 上一条自发消息的时刻（诊断用） */
+  lastAgentAtOf(actorId: string, now: Date = this.nowFn()): number {
+    return this.stateOf(actorId, now).lastAgentAt ?? 0;
   }
 
   /** 连续忽略计数（诊断用） */
@@ -256,6 +294,8 @@ export class FrequencyGovernor {
     kindCooldownMs?: Record<string, number>;
     /** 测试用：不读 env */
     ignoreEnv?: boolean;
+    /** 合并窗口覆盖（ms）；env PROACTIVITY_MERGE_WINDOW_MS 亦可覆盖档位默认值 */
+    mergeWindowMs?: number;
     /** 注入测试时钟（默认真实系统时间；集成冒烟用 mock 时钟） */
     nowFn?: () => Date;
   }) {
@@ -263,6 +303,10 @@ export class FrequencyGovernor {
     // 频控只剩日预算 + 分 kind 冷却 + 勿扰开关 + 自适应反馈。
     this.nowFn = opts?.nowFn ?? (() => new Date());
     this.tierOf = opts?.tierOf;
+    // 窗口覆盖：构造参数优先，其次 env（运维调参不用改代码）
+    const envWindow = Number.parseInt(process.env.PROACTIVITY_MERGE_WINDOW_MS ?? "", 10);
+    this.mergeWindowOverrideMs =
+      opts?.mergeWindowMs ?? (Number.isFinite(envWindow) && envWindow >= 0 ? envWindow : undefined);
     // 每日预算定位为「异常熔断」而非主动性的日常约束：正常节制的责任在
     // ArbiterV2 打断成本 + 分 kind 冷却 + 反馈自适应，这里只防 LLM 抽风连发。
     this.dailyBudget = opts?.dailyBudget ?? readEnvInt("PROACTIVITY_DAILY_BUDGET", 15);
@@ -324,6 +368,7 @@ export class FrequencyGovernor {
       socialCount: s.socialCount,
       agentCount: s.agentCount,
       kindLastAt: [...s.kindLastAt],
+      ...(s.lastAgentAt !== undefined ? { lastAgentAt: s.lastAgentAt } : {}),
     })),
       cooldowns: { ...this.kindCooldownMs },
       // 连击数也要跨重启保留：否则每次重启都把「他已经连着三条没看」的账清干净
@@ -340,6 +385,7 @@ export class FrequencyGovernor {
         socialCount: a.socialCount ?? 0,
         agentCount: a.agentCount ?? 0,
         kindLastAt: new Map(a.kindLastAt ?? []),
+        ...(typeof a.lastAgentAt === "number" ? { lastAgentAt: a.lastAgentAt } : {}),
       });
     }
     for (const [kind, ms] of Object.entries(snapshot.cooldowns ?? {})) {
@@ -361,6 +407,8 @@ export class FrequencyGovernor {
     agentCount: number;
     agentBudget: number;
     frequencyTier: FrequencyTier;
+    /** 上一条自发消息时刻（0 = 今天还没说过）——诊断「为什么现在不说」 */
+    lastAgentAt: number;
   }> {
     return [...this.actors].map(([actorId, s]) => ({
       actorId,
@@ -371,6 +419,7 @@ export class FrequencyGovernor {
       agentCount: s.agentCount,
       agentBudget: this.agentBudgetOf(actorId),
       frequencyTier: this.tierOf?.(actorId) ?? "normal",
+      lastAgentAt: s.lastAgentAt ?? 0,
     }));
   }
 
@@ -385,6 +434,8 @@ export class FrequencyGovernor {
         socialCount: 0,
         agentCount: 0,
         kindLastAt: state?.kindLastAt ?? new Map(),
+        // 跨零点保留「上一条什么时候说的」：23:55 说过、00:05 不该再说一条
+        ...(state?.lastAgentAt !== undefined ? { lastAgentAt: state.lastAgentAt } : {}),
       };
       this.actors.set(actorId, state);
     }

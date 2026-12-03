@@ -309,7 +309,7 @@ test("quiet 档（只在有事时）：事件照记，一条跟进都不发", ()
   assert.equal(listFollowUps(dbPath, "u1").length, 1, "不开口不等于不记得：用户哪天问起来它还在");
 });
 
-test("quiet 档：服务层 tierAllows 先拦跟进；额度本身仍有 3 条（Muse 五档）", () => {
+test("quiet 档：服务层 tierAllows 先拦跟进；额度本身仍有 2 条（Muse 五档）", () => {
   const dir = tmp("-fu-quiet");
   const now = { value: WED_1300 };
   const quietGovernor = new FrequencyGovernor({
@@ -317,7 +317,7 @@ test("quiet 档：服务层 tierAllows 先拦跟进；额度本身仍有 3 条�
     tierOf: () => "quiet",
     nowFn: () => new Date(now.value),
   });
-  assert.equal(quietGovernor.socialBudgetOf("u1"), 3, "安静档额度 3（Muse 量级）");
+  assert.equal(quietGovernor.socialBudgetOf("u1"), 2, "安静档额度 2（2026-12-03 收紧：太频繁）");
   assert.equal(quietGovernor.tierAllows("u1", "followup"), false, "安静档不做跟进类提问");
 
   // 绕过服务那道闸（模拟装配漏接）：把一条真实的跟进提案直接投给管道

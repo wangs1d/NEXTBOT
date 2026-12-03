@@ -28,24 +28,29 @@ export type FrequencyPolicy = {
 };
 
 /**
- * 五档标定值（2026-12-03 对齐 Muse）：
- * 安静 3 / 克制 6 / 标准 15 / 主动 24 / 黏人不设上限。
+ * 五档标定值（2026-12-03 用户实证后收紧）：
+ * 安静 2 / 克制 5 / 标准 10 / 主动 18 / 黏人不设上限。
  *
  * 内部键沿用 quiet/normal/chatty 三个历史值，新增 reserved（克制）与
  * clingy（黏人）——老用户已存的档位无需迁移，`chatty` 语义正好是「主动」。
+ *
+ * 收紧依据（用户实拍）：短信扫描、备案回执、离线关怀三条不同来源的消息在 11 分钟
+ * 内各走各的 kind，分 kind 冷却一条都拦不住，锁屏上叠了三条。合并窗口同时充当
+ * **最小间隔**（见 FrequencyGovernor.agentGapRemainingMs）：标准档 30 分钟内最多
+ * 开口一次，攒到的一起说。
  */
 export const FREQUENCY_POLICY: Record<FrequencyTier, FrequencyPolicy> = {
   // 合并窗口是「后台扫描到的东西先攒多久再说」：档位越安静，攒得越久；
-  // 粘人档也不做「来一条推一条」，仍有 3 分钟去重窗口。
-  quiet: { label: "安静", dailyTotal: 3, socialDaily: 3, mergeWindowMs: 60 * 60_000 },
-  reserved: { label: "克制", dailyTotal: 6, socialDaily: 6, mergeWindowMs: 30 * 60_000 },
-  normal: { label: "标准", dailyTotal: 15, socialDaily: 15, mergeWindowMs: 15 * 60_000 },
-  chatty: { label: "主动", dailyTotal: 24, socialDaily: 24, mergeWindowMs: 8 * 60_000 },
+  // 粘人档也不做「来一条推一条」，仍有 10 分钟去重窗口。
+  quiet: { label: "安静", dailyTotal: 2, socialDaily: 2, mergeWindowMs: 120 * 60_000 },
+  reserved: { label: "克制", dailyTotal: 5, socialDaily: 5, mergeWindowMs: 60 * 60_000 },
+  normal: { label: "标准", dailyTotal: 10, socialDaily: 10, mergeWindowMs: 30 * 60_000 },
+  chatty: { label: "主动", dailyTotal: 18, socialDaily: 18, mergeWindowMs: 15 * 60_000 },
   clingy: {
     label: "黏人",
     dailyTotal: Number.POSITIVE_INFINITY,
     socialDaily: Number.POSITIVE_INFINITY,
-    mergeWindowMs: 3 * 60_000,
+    mergeWindowMs: 10 * 60_000,
   },
 };
 

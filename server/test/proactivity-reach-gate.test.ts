@@ -158,7 +158,13 @@ test("reachGate: must 层与 topic_dismiss 元反馈不过闸", () => {
     const must = h.pipeline.submitProposal(proposal({ dedupKey: "k_must", tier: "must", importance: "high" }));
     assert.equal(must.verdict, "delivered", "must 是用户点名的事，不被软分寸拦");
     const meta = h.pipeline.submitProposal(
-      proposal({ dedupKey: "k_meta", source: "topic_dismiss", title: "少提这类？" }),
+      proposal({
+        dedupKey: "k_meta",
+        source: "topic_dismiss",
+        title: "少提这类？",
+        summary: "以后日程类的消息要不要少提两句？",
+        directText: "以后日程类的消息要不要少提两句？",
+      }),
     );
     assert.equal(meta.verdict, "delivered", "静音建议必须送达，否则用户没法表达不满");
     assert.equal(calls, 0, "两类都没进闸");

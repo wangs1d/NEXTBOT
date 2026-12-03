@@ -18,11 +18,11 @@ const gov = (tier: Tier) =>
 const socialOk = (g: FrequencyGovernor) =>
   g.canTrigger("u1", "greeting", "low", at(0), { awake: true, tier: "social" });
 
-test("governor: 五档额度（安静 3 / 克制 6 / 标准 15 / 主动 24 / 黏人 ∞）", () => {
-  assert.equal(gov("quiet").socialBudgetOf("u1"), 3);
-  assert.equal(gov("reserved").socialBudgetOf("u1"), 6);
-  assert.equal(gov("normal").socialBudgetOf("u1"), 15);
-  assert.equal(gov("chatty").socialBudgetOf("u1"), 24);
+test("governor: 五档额度（安静 2 / 克制 5 / 标准 10 / 主动 18 / 黏人 ∞）", () => {
+  assert.equal(gov("quiet").socialBudgetOf("u1"), 2);
+  assert.equal(gov("reserved").socialBudgetOf("u1"), 5);
+  assert.equal(gov("normal").socialBudgetOf("u1"), 10);
+  assert.equal(gov("chatty").socialBudgetOf("u1"), 18);
   assert.equal(gov("clingy").socialBudgetOf("u1"), Number.POSITIVE_INFINITY);
 
   // 额度只是上限：事务提醒不受这一档限制
@@ -33,21 +33,21 @@ test("governor: 五档额度（安静 3 / 克制 6 / 标准 15 / 主动 24 / 黏
 });
 
 test("governor: 每日总量按档位分配，用户提醒豁免，黏人无上限", () => {
-  assert.equal(gov("quiet").agentBudgetOf("u1"), 3);
-  assert.equal(gov("reserved").agentBudgetOf("u1"), 6);
-  assert.equal(gov("normal").agentBudgetOf("u1"), 15);
-  assert.equal(gov("chatty").agentBudgetOf("u1"), 24);
+  assert.equal(gov("quiet").agentBudgetOf("u1"), 2);
+  assert.equal(gov("reserved").agentBudgetOf("u1"), 5);
+  assert.equal(gov("normal").agentBudgetOf("u1"), 10);
+  assert.equal(gov("chatty").agentBudgetOf("u1"), 18);
   assert.equal(gov("clingy").agentBudgetOf("u1"), Number.POSITIVE_INFINITY);
 
   const normal = gov("normal");
   const t = at(0);
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 10; i++) {
     assert.equal(normal.canDeliverAgentMessage("u1", "medium", { now: t }).allowed, true);
     normal.recordAgentMessage("u1", t);
   }
   const blocked = normal.canDeliverAgentMessage("u1", "low", { now: t });
   assert.equal(blocked.allowed, false);
-  assert.match(blocked.reason, /agent_daily_cap\(15\/15/);
+  assert.match(blocked.reason, /agent_daily_cap\(10\/10/);
 
   // 用户自己设的提醒/闹钟不吃这个额度
   const essential = normal.canDeliverAgentMessage("u1", "high", { essential: true, now: t });
@@ -62,23 +62,30 @@ test("governor: 每日总量按档位分配，用户提醒豁免，黏人无上�
   assert.equal(normal.agentCountOf("u1", at(24 * 60 + 1)), 0);
 });
 
-test("governor: 合并窗口按档位（60 / 30 / 15 / 8 / 3 分钟）", () => {
-  assert.equal(gov("quiet").mergeWindowMsOf("u1"), 60 * 60_000);
-  assert.equal(gov("reserved").mergeWindowMsOf("u1"), 30 * 60_000);
-  assert.equal(gov("normal").mergeWindowMsOf("u1"), 15 * 60_000);
-  assert.equal(gov("chatty").mergeWindowMsOf("u1"), 8 * 60_000);
-  assert.equal(gov("clingy").mergeWindowMsOf("u1"), 3 * 60_000);
+test("governor: 合并窗口按档位（120 / 60 / 30 / 15 / 10 分钟），同时充当最小间隔", () => {
+  assert.equal(gov("quiet").mergeWindowMsOf("u1"), 120 * 60_000);
+  assert.equal(gov("reserved").mergeWindowMsOf("u1"), 60 * 60_000);
+  assert.equal(gov("normal").mergeWindowMsOf("u1"), 30 * 60_000);
+  assert.equal(gov("chatty").mergeWindowMsOf("u1"), 15 * 60_000);
+  assert.equal(gov("clingy").mergeWindowMsOf("u1"), 10 * 60_000);
+
+  // 最小间隔闸：说了一条之后，窗口内不能再开口；窗口一过立刻恢复
+  const g = gov("normal");
+  assert.equal(g.agentGapRemainingMs("u1", at(0)), 0, "还没说过 → 不拦");
+  g.recordAgentMessage("u1", at(0));
+  assert.equal(g.agentGapRemainingMs("u1", at(10)), 20 * 60_000);
+  assert.equal(g.agentGapRemainingMs("u1", at(30)), 0);
 });
 
-test("governor: 标准档第 16 条社交被拦，主动档第 16 条仍放行", () => {
+test("governor: 标准档第 11 条社交被拦，主动档第 11 条仍放行", () => {
   const normal = gov("normal");
-  for (let i = 0; i < 15; i++) normal.record("u1", `greeting${i}`, at(i), "social");
+  for (let i = 0; i < 10; i++) normal.record("u1", `greeting${i}`, at(i), "social");
   const blocked = normal.canTrigger("u1", "greeting", "low", at(30), { awake: true, tier: "social" });
   assert.equal(blocked.allowed, false);
-  assert.match(String(blocked.reason), /social_budget_exhausted\(15\/15,tier=normal\)/);
+  assert.match(String(blocked.reason), /social_budget_exhausted\(10\/10,tier=normal\)/);
 
   const chatty = gov("chatty");
-  for (let i = 0; i < 15; i++) chatty.record("u1", `greeting${i}`, at(i), "social");
+  for (let i = 0; i < 10; i++) chatty.record("u1", `greeting${i}`, at(i), "social");
   assert.equal(
     chatty.canTrigger("u1", "greeting", "low", at(30), { awake: true, tier: "social" }).allowed,
     true,

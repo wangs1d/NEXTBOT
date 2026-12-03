@@ -418,8 +418,8 @@ test("同一时段合并：窗口内多条 Agent 自发消息 → 一次说完�
   assert.ok(a.proposal.mergeHold, "带合并等待标记");
   assert.equal(h.delivered.length, 0);
 
-  // 标准档合并窗口 15 分钟：后台扫描到的东西先攒着，到点才合成一条
-  now.value = WED_1300 + 15 * 60_000 + 1;
+  // 标准档合并窗口 30 分钟（2026-12-03 收紧）：后台扫描到的东西先攒着，到点才合成一条
+  now.value = WED_1300 + 30 * 60_000 + 1;
   h.pipeline.flushDue(now.value);
   assert.equal(h.delivered.length, 1, "两条合成一次开口");
   const text = said(h.delivered)[0]!;
