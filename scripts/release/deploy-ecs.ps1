@@ -109,7 +109,12 @@ mkdir -p /tmp/nb-extract
 tar -xzf /tmp/nextbot-ecs.tar.gz -C /tmp/nb-extract
 rm -f /tmp/nextbot-ecs.tar.gz /tmp/node.tar.xz
 if [ -f /tmp/nb-extract/server/.env ]; then
-  cp /opt/nextbot/server/.env /opt/nextbot/server/.env.bak-deploy-`$(date +%Y%m%d-%H%M%S) 2>/dev/null
+  # 服务器上还没有 .env 时（新机/被清理的机器）cp 必然失败：set -e 会在这里
+  # 当场中止整个部署，而 stderr 被重定向到 /dev/null，线上只看到一句
+  # 「服务器端部署失败」再无任何线索（2026-12-04 实测踩中）。备份是尽力而为，
+  # 缺源文件不算错；下面的逐键合并用 >> 自己建文件。
+  touch /opt/nextbot/server/.env
+  cp /opt/nextbot/server/.env /opt/nextbot/server/.env.bak-deploy-`$(date +%Y%m%d-%H%M%S) 2>/dev/null || true
   # 逐键合并：以现网 .env 为底，tar 内 .env 只补现网没有的键（键名精确匹配行首）。
   # 2026-11-13 修复：`$line/`$key 此前未转义，被 PowerShell 展开成空串，合并整体
   # 静默空转（上线以来从未真正追加过任何键，缺键只能靠人肉发现——搜索配置事故）。

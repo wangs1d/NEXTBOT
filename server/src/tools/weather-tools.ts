@@ -60,6 +60,29 @@ export function parseWeatherDayIntent(userText: string | undefined | null): Weat
   return null;
 }
 
+/**
+ * 本轮原话是否真的点名了这个城市（2026-12-04）。
+ *
+ * 用来判断模型填的 `city` 是「转述用户说的城市」还是「自己猜的」。判定口径与
+ * [parseWeatherDayIntent] 一致：用户原话才是权威意图源，模型参数只作转述。
+ * 兼容全称/简称：原话说「上海」而模型填「上海市」、「贵阳」对「贵阳市」都算提到。
+ */
+export function userTextMentionsCity(
+  userText: string | undefined | null,
+  city: string,
+): boolean {
+  const text = (userText ?? "").replace(/\s+/g, "");
+  if (!text) return false;
+  const name = city
+    .replace(/(特别行政区|自治区|自治州|地区|盟|市|省|区|县|旗)$/u, "")
+    .trim();
+  if (!name) return false;
+  if (text.includes(name)) return true;
+  // 三字以上再放宽到前两字（「呼和浩特」→「呼和」）；两字城市不再截，
+  // 否则「兴义」会被截成「兴」在任意句子里误命中。
+  return name.length > 2 && text.includes(name.slice(0, 2));
+}
+
 export function registerWeatherTools(registry: ToolRegistry, weather: WeatherService): void {
   registry.register("weather.get_local", async (input, context) => {
     // 时区默认交给接口按坐标推导（auto）：服务端不用本机时区、不用出口 IP 的时区冒充
@@ -69,6 +92,18 @@ export function registerWeatherTools(registry: ToolRegistry, weather: WeatherSer
     let lat = input.latitude != null ? Number(input.latitude) : NaN;
     let lon = input.longitude != null ? Number(input.longitude) : NaN;
     let label = input.locationLabel != null ? String(input.locationLabel).trim() : "";
+    // 模型自报城市必须由「本轮原话」背书（2026-12-04 根治）。
+    // 实证：用户站在兴义（设备 GPS 25.063,104.892 已在上下文），模型把 city 填成
+    // 「上海」（线索来自几天前聊过的行程选项），天气卡就答了上海；而下面
+    // `if (!lat && !city)` 的短路让真实坐标一次都没被读过。
+    // 模型没有位置感知，city 只能是「用户点名了城市」的转述；用户没点名时一律丢弃，
+    // 让实时 GPS 分支接管。与 prompt「未点城市不要传 city」同口径，但不再靠模型自觉。
+    if (city && !userTextMentionsCity(context.userText, city)) {
+      console.log(
+        `[weather.get_local] 丢弃模型自报城市「${city}」：本轮原话未提该城市 → 改用设备定位`,
+      );
+      city = "";
+    }
     // 位置来源可观测（2026-10-08）：定位答错的排查日志——真机测试时看这行
     // 就知道 agent 为什么答这个城市（实时GPS/兜底解析/用户显式城市）。
     let locSource = city ? "explicit-city" : "unresolved";
