@@ -140,6 +140,22 @@ if [ -f /tmp/nb-extract/server/.env ]; then
   done < /tmp/nb-extract/server/.env
   rm -f /tmp/nb-extract/server/.env
 fi
+# 密钥层逃生舱（2026-12-04）：server/.env 在两次部署后整文件消失过（连带
+# SMTP / AMAP / SEARCH 一并静默失效，登录验证码直接 503），而 systemd 主 unit
+# 每次部署都被整文件重写，把密钥写进 unit 也不安全。现在钉一份到 /etc/nextbot/env，
+# 由固定 drop-in（/etc/systemd/system/nextbot.service.d/10-env-file.conf，
+# 内容是 EnvironmentFile=-/etc/nextbot/env）读取 —— drop-in 不受主 unit
+# 重写影响，所以即使部署目录里的 .env 再次被清掉，进程仍有全部密钥。
+if [ -f /opt/nextbot/server/.env ]; then
+  env_keys=`$(grep -cE '^[A-Za-z0-9_]+=' /opt/nextbot/server/.env || true)
+  if [ "`${env_keys:-0}" -lt 10 ]; then
+    echo "[ecs] FATAL: /opt/nextbot/server/.env 只有 `${env_keys:-0} 个键，疑似被清空，中止部署" >&2
+    exit 1
+  fi
+  mkdir -p /etc/nextbot
+  install -m 600 /opt/nextbot/server/.env /etc/nextbot/env
+  echo "[ecs] 密钥层已同步 /etc/nextbot/env（`${env_keys} 键）"
+fi
 # .env.local（个人密钥层，含 SEARCH_API_PROVIDER/SEARCH_API_KEY/ANYSEARCH_*）同样逐键合并：
 # 现网已有键保留现网值，只补缺失键；合并后从解包目录移除，不随 rsync 落进部署目录。
 if [ -f /tmp/nb-extract/server/.env.local ]; then
