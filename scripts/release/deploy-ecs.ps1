@@ -139,6 +139,15 @@ if [ -f /tmp/nb-extract/server/.env.local ]; then
   rm -f /tmp/nb-extract/server/.env.local
 fi
 rsync -a /tmp/nb-extract/ $DeployDir/ 2>/dev/null || cp -a /tmp/nb-extract/. $DeployDir/
+# dist 必须与本次构建逐文件一致（2026-12-03）：rsync 不带 --delete 时，历史构建里
+# 已删除的模块会一直留在服务器上（实证：云端 dist 1433 个 js，本地只有 1221）。
+# 僵尸文件不参与 import 时不致命，但会让「线上到底是哪份代码」无法核对。
+for d in server/dist agent-world/dist packages/agent-protocol/dist packages/picture/dist; do
+  if [ -d "/tmp/nb-extract/$d" ]; then
+    mkdir -p "$DeployDir/$d"
+    rsync -a --delete "/tmp/nb-extract/$d/" "$DeployDir/$d/" 2>/dev/null || true
+  fi
+done
 rm -rf /tmp/nb-extract
 cd $DeployDir
 export NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
