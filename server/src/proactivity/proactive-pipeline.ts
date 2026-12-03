@@ -16,6 +16,8 @@ import { ProposalStore } from "./proposal-store.js";
 import { SilenceLog } from "./silence-log.js";
 import { SpokenLedger } from "./spoken-ledger.js";
 import { mergeDistinctLines } from "./text-duplicate.js";
+import { TopicStore } from "./topic-store.js";
+import { OutboundBroker } from "./outbound-broker.js";
 import { CONFIRMATION_TTL_MS, type PendingConfirmation, PendingConfirmationStore } from "./pending-confirmation-store.js";
 import { topicKeyOfProposal } from "./topic-dismiss-tracker.js";
 import { primarySubjectOf, type DiscoveryLayer, type OpenedBody } from "./discovery-layer.js";
@@ -134,6 +136,12 @@ export type ProactivePipelineDeps = {
    * 只记录实际送达的正文（含离线推送成功路径），补推/重试不重复记。
    */
   onSpoken?: (p: ProactiveProposal, text: string) => void;
+  /**
+   * 不够格打扰的发现（2026-12-03，对齐 Muse 的 Ideas）：事由冷静期内又有新进展时，
+   * 不再发消息、也不丢弃，落到「想法 / 动态」面（装配层接助手动态台账）。
+   * 未注入 = 只记进事由账本（诊断可见），不额外落库。
+   */
+  onIdea?: (p: ProactiveProposal, text: string, topic: import("./topic-store.js").TopicState) => void;
 };
 
 /** 正反馈 outcome 集合（自适应冷却的方向判定） */
@@ -209,6 +217,10 @@ export class ProactivePipeline {
   private readonly silenceLog: SilenceLog;
   /** 说出去的话台账（内容去重 + 已发送标记，见 spoken-ledger.ts） */
   private readonly spoken: SpokenLedger;
+  /** 事由账本（一件事只有一条线：冷静期/上次说到哪/攒下的进展，见 topic-store.ts） */
+  private readonly topics: TopicStore;
+  /** 统一出口（唯一允许说一句话的地方，见 outbound-broker.ts） */
+  private readonly broker: OutboundBroker;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly flushIntervalMs: number;
   private pushSeq = 0;
@@ -226,6 +238,23 @@ export class ProactivePipeline {
     this.store = new ProposalStore(`${deps.dataPath}/proposals.json`);
     this.silenceLog = deps.silenceLog ?? new SilenceLog(`${deps.dataPath}/silence-log.json`);
     this.spoken = new SpokenLedger(`${deps.dataPath}/spoken.json`);
+    this.topics = new TopicStore(`${deps.dataPath}/topics.json`);
+    // 出口：所有投递/落账都从这里走。deliverWs 复用既有 DeliveryService（动作意图、
+    // 横幅归属端、多端 fan-out 都在里面），broker 只负责「该不该说 / 说完怎么记账」。
+    this.broker = new OutboundBroker({
+      governor: deps.governor,
+      topics: this.topics,
+      spoken: this.spoken,
+      now: () => deps.nowFn?.() ?? Date.now(),
+      deliverWs: (p, text) => {
+        const result = deps.delivery.deliver(p, text as OpenedBody, p.title);
+        return result.ok ? { ok: true, deliveryId: result.deliveryId } : { ok: false };
+      },
+      hasPushChannel: (actorId) => deps.mobilePush?.hasChannel(actorId) === true,
+      onCommitted: (p, text, messageId) => this.recordSpoken(p, text, messageId),
+      onIdea: (p, text, topic) => deps.onIdea?.(p, text, topic),
+      isEssential: (p) => isEssentialProactive(p),
+    });
     this.flushIntervalMs = deps.flushIntervalMs ?? 30_000;
     // 重启恢复：频控状态（预算/冷却）+ 已知 actor —— 否则重启后 agent 永不主动
     const govSnapshot = readJson<import("./frequency-governor.js").GovernorSnapshot | null>(
@@ -309,6 +338,21 @@ export class ProactivePipeline {
         const preview = this.deps.discovery.previewOpen(subject, p.importance, p.needsUser === true);
         proposal = { ...p, importance: preview.importance };
       }
+    }
+    // ─── 事由归并（2026-12-03）───
+    // 在入队前给提案钉上「这件事」的身份：显式 id（goal/task）→ subject → 正文 token。
+    // 出口的冷静期判定、诊断面板、「上次说到哪」都以它为准。
+    try {
+      const topic = this.topics.resolve({
+        actorId: proposal.actorId,
+        text: String(proposal.directText ?? proposal.summary ?? proposal.title ?? ""),
+        explicitTopicId: proposal.topicId,
+        subject: proposal.subject,
+        at: now,
+      });
+      proposal = { ...proposal, topicId: topic.topicId };
+    } catch (err) {
+      console.log(`[ProactivePipeline] 事由归并失败（忽略）kind=${p.kind}: ${err}`);
     }
     // ─── 触点排槽（2026-11-23 §3.4）───
     // 排槽发生在入队之前：slot 的时刻靠 deliverAfter 表达，到点由既有 30s flush 触发，
@@ -627,6 +671,17 @@ export class ProactivePipeline {
       },
       { actorId: prev.actorId, source: "proactive-pipeline" },
     );
+    // 事由级回灌（2026-12-03）：同一件事被忽略两次 → 该事由冷静期翻倍；被回应 → 回归默认。
+    // 比 kind 级更准：用户烦的往往是「这件事又来烦我」，不是「这类话都别说了」。
+    if (prev.topic) {
+      const positive = POSITIVE.has(outcome) || outcome === "viewed";
+      try {
+        this.topics.noteOutcome(prev.topic, positive && outcome !== "viewed", at);
+        this.topics.flush();
+      } catch {
+        /* 事由回灌失败不影响频控主链路 */
+      }
+    }
     // viewed = 应用内已展示（impression），非用户决策：不算负反馈，
     // 也不进接受率分母（outcome-store.acceptanceRate 排除），避免污染学习信号
     if (!POSITIVE.has(outcome) && outcome !== "delivered" && outcome !== "viewed") {
@@ -663,6 +718,8 @@ export class ProactivePipeline {
       recentSilences: this.silenceLog.recent(10),
       // 触点计划（§3.4）：今天给谁排了哪几个触点、各自攒了什么、有没有说出去
       touchpoints: this.touchpointSnapshot(),
+      // 事由账本（2026-12-03）：每件事上次什么时候说的、冷静期到哪天、攒了几条没说
+      topics: this.topics.snapshot().slice(-60),
     };
   }
 
@@ -775,9 +832,8 @@ export class ProactivePipeline {
           if (this.deps.discovery && p.findingFingerprints?.length) {
             this.deps.discovery.settle(p.findingFingerprints, "delivered");
           }
-          // 推送成功 = 用户真的收到了这条：写回对话线程 + WAL（统一留痕出口）。
-          // 只在成功时写一次；重试与灰区补推不重复记。总量额度也只在真正送达时计。
-          this.recordSpoken(p, String(p.directText ?? p.summary ?? p.title ?? ""));
+          // 推送成功 = 用户真的收到了这条：走统一出口补记（同一 messageId，不重复落历史）
+          this.broker.markDelivered(p, String(p.directText ?? p.summary ?? p.title ?? ""));
           if (!isEssentialProactive(p)) {
             this.deps.governor.recordAgentMessage(p.actorId, new Date(this.deps.nowFn?.() ?? Date.now()));
           }
@@ -1008,30 +1064,34 @@ export class ProactivePipeline {
    * 返回 delivered = 是否至少送达了一台在线设备（推送不算在线送达）。
    */
   speakDirect(p: ProactiveProposal): { delivered: boolean; pushed: boolean } {
-    // 必达直投车道也吃「太频繁」这道闸（2026-12-03）：话术型主动联系（brain_speak /
-    // 目标播报等）在此前完全绕过频控——每来一个信号就一条。非必达的内容
-    // 改成入队等合并窗口，到点与其它候选合成一条；用户自己的提醒/闹钟不拦。
-    if (!isEssentialProactive(p)) {
-      const now = this.deps.nowFn?.() ?? Date.now();
-      const body = String(p.directText ?? p.summary ?? "").trim();
-      const seen = body ? this.spoken.hasSpoken(p.actorId, p.dedupKey, body, now) : { spoken: false };
-      const gap = this.deps.governor.agentGapRemainingMs(p.actorId, new Date(now));
-      if (seen.spoken) {
-        console.log(
-          `[ProactivePipeline] 直投车道拦下重复内容（已说过:${seen.reason}）kind=${p.kind} actor=${p.actorId}`,
-        );
-        return { delivered: false, pushed: false };
-      }
-      if (gap > 0) {
-        const holdUntil = now + gap;
-        this.store.enqueue({ ...p, mergeHold: true, deliverAfter: holdUntil });
-        this.store.flush();
-        console.log(
-          `[ProactivePipeline] 直投车道缓发（间隔闸 ${Math.ceil(gap / 60_000)}m）kind=${p.kind} actor=${p.actorId}`,
-        );
-        return { delivered: false, pushed: false };
-      }
+    // 必达直投车道也吃同一套出口判定（2026-12-03）：话术型主动联系（brain_speak /
+    // 目标播报等）此前完全绕过频控——每来一个信号就一条。现在与管道共用 broker：
+    // 重复内容直接不说；这件事在冷静期转「想法」；距上一条不够久则入队等窗口。
+    // 用户自己的提醒/闹钟/critical 在 gate 内部豁免。
+    const body = String(p.directText ?? p.summary ?? "").trim();
+    const g = this.broker.gate(p, body || p.title);
+    if (g.action === "drop") {
+      console.log(
+        `[ProactivePipeline] 直投车道拦下重复内容（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
+      );
+      return { delivered: false, pushed: false };
     }
+    if (g.action === "idea") {
+      this.broker.landAsIdea({ ...p, topicId: g.topic.topicId }, body, g.topic);
+      console.log(
+        `[ProactivePipeline] 直投车道转想法（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
+      );
+      return { delivered: false, pushed: false };
+    }
+    if (g.action === "defer") {
+      this.store.enqueue({ ...p, topicId: g.topic.topicId, mergeHold: true, deliverAfter: g.until });
+      this.store.flush();
+      console.log(
+        `[ProactivePipeline] 直投车道缓发（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
+      );
+      return { delivered: false, pushed: false };
+    }
+    p = { ...p, topicId: g.topic.topicId };
     const delivered = this.dispatch(p);
     const mobileOnline = this.deps.isMobileOnline?.(p.actorId) ?? true;
     if (delivered && mobileOnline) return { delivered, pushed: false };
@@ -1093,51 +1153,61 @@ export class ProactivePipeline {
   /** 仲裁并执行（提案已在待发区内；delivered 出队投递，deferred 更新时刻，其余出队） */
   private decide(p: ProactiveProposal, at?: number): ArbitrationDecision {
     const now = at ?? this.deps.nowFn?.() ?? Date.now();
-    // ─── 出口前三道闸（2026-12-03 用户定调，按顺序）───
-    // 1) 已说过：同 dedupKey 或正文在说同一件事 → 不再说第二遍（不论它绕了几条链路）。
-    // 2) 最小间隔：上一条自发消息还没过一个合并窗口 → 留在待发区，到点与兄弟合并成一条。
-    // 3) 合并窗口本身由 applySlotPlan 负责（到达即压窗口）。
-    // 必达类（用户提醒/闹钟/critical）全部跳过——少说一句是体验，漏一次提醒是事故。
-    const essential = isEssentialProactive(p);
+    // ─── 出口统一判定（2026-12-03，见 outbound-broker.ts）───
+    // 已说过 / 这件事在冷静期 / 距上一条不够久 —— 三道闸只在 broker.gate 里实现一次，
+    // 管道、直投车道、离线补推共用同一套语义。此前这三段逻辑散在本方法与 speakDirect
+    // 两处，任何一条新链路都会漏掉其中一段。
     const body = String(p.directText ?? p.summary ?? "").trim();
-    // 元反馈类（「少提这类？」的收口）不受间隔闸限制：被压住的话用户当下就没法
-    // 表达"别再说这个"，比多说一句伤害大得多。
-    const bypassGap = essential || p.source === "topic_dismiss";
-    if (!essential && body) {
-      const seen = this.spoken.hasSpoken(p.actorId, p.dedupKey, body, now);
-      if (seen.spoken) {
-        const decision: ArbitrationDecision = {
-          proposal: p,
-          verdict: "merged",
-          reasonChain: [`already_spoken:${seen.reason}`],
-        };
-        this.store.take(p.dedupKey);
-        this.store.markDelivered(p.dedupKey, now);
-        this.store.logDecision(decision);
-        if (this.deps.discovery && p.findingFingerprints?.length) {
-          this.deps.discovery.settle(p.findingFingerprints, "dropped");
-        }
-        console.log(
-          `[ProactivePipeline] 内容已说过，本次不再发送 kind=${p.kind} actor=${p.actorId} reason=${seen.reason}`,
-        );
-        return decision;
+    const bypassGate = p.source === "topic_dismiss";
+    const g = this.broker.gate(p, body || p.title, { bypassThrottle: bypassGate });
+    if (g.action === "drop") {
+      const decision: ArbitrationDecision = {
+        proposal: { ...p, topicId: g.topic.topicId },
+        verdict: "merged",
+        reasonChain: [g.reason],
+      };
+      this.store.take(p.dedupKey);
+      this.store.markDelivered(p.dedupKey, now);
+      this.store.logDecision(decision);
+      if (this.deps.discovery && p.findingFingerprints?.length) {
+        this.deps.discovery.settle(p.findingFingerprints, "dropped");
       }
+      console.log(
+        `[ProactivePipeline] 内容已说过，本次不再发送 kind=${p.kind} actor=${p.actorId} reason=${g.reason}`,
+      );
+      return decision;
     }
-    if (!bypassGap) {
-      const gap = this.deps.governor.agentGapRemainingMs(p.actorId, new Date(now));
-      if (gap > 0) {
-        const holdUntil = now + gap;
-        const decision: ArbitrationDecision = {
-          proposal: p,
-          verdict: "deferred",
-          reasonChain: [`agent_gap:${Math.ceil(gap / 60_000)}m`],
-          deliverAfter: holdUntil,
-        };
-        this.store.reschedule(p.dedupKey, holdUntil);
-        this.store.logDecision(decision);
-        return decision;
+    if (g.action === "idea") {
+      // 冷静期内又有新进展：不发消息、不丢弃——落「想法」面，等用户自己翻到
+      this.broker.landAsIdea({ ...p, topicId: g.topic.topicId }, body || p.summary, g.topic);
+      const decision: ArbitrationDecision = {
+        proposal: { ...p, topicId: g.topic.topicId },
+        verdict: "merged",
+        reasonChain: [g.reason],
+      };
+      this.store.take(p.dedupKey);
+      this.store.markDelivered(p.dedupKey, now);
+      this.store.logDecision(decision);
+      if (this.deps.discovery && p.findingFingerprints?.length) {
+        this.deps.discovery.settle(p.findingFingerprints, "dropped");
       }
+      console.log(
+        `[ProactivePipeline] 这件事在冷静期，转想法 kind=${p.kind} actor=${p.actorId} topic=${g.topic.topicId}`,
+      );
+      return decision;
     }
+    if (g.action === "defer") {
+      const decision: ArbitrationDecision = {
+        proposal: { ...p, topicId: g.topic.topicId },
+        verdict: "deferred",
+        reasonChain: [g.reason],
+        deliverAfter: g.until,
+      };
+      this.store.reschedule(p.dedupKey, g.until);
+      this.store.logDecision(decision);
+      return decision;
+    }
+    if (g.action === "send") p = { ...p, topicId: g.topic.topicId };
     const decision = this.applyPhoneQuiet(
       p,
       this.applyReachGate(p, arbitrate(p, this.buildContext(p, at)), at),
@@ -1305,27 +1375,9 @@ export class ProactivePipeline {
    * 主动消息留痕（2026-12-03）：只在「正文确实说出去」之后调用一次。
    * 投递失败/重试/灰区补推都不该重复记（补推是同一句话的第二次触达）。
    */
-  private recordSpoken(p: ProactiveProposal, text: string | undefined): void {
+  private recordSpoken(p: ProactiveProposal, text: string | undefined, messageId?: string): void {
     const body = String(text ?? "").trim();
     if (!body) return;
-    // 已发送标记（跨重启 / 跨链路）：记下这句话与它的 dedupKey，之后同一件事
-    // 不论从哪条链路再提交，decide 都会在出口前拦掉（见 spoken-ledger.ts）。
-    try {
-      this.spoken.record({
-        actorId: p.actorId,
-        key: p.dedupKey,
-        text: body,
-        at: this.deps.nowFn?.() ?? Date.now(),
-      });
-    } catch (err) {
-      console.log(`[ProactivePipeline] 已说过台账写入失败（忽略）kind=${p.kind}: ${err}`);
-    }
-    // 立即落盘：进程重启后「已经说过」这件事必须还在（否则重连/重启会再说一遍）
-    try {
-      this.spoken.flush();
-    } catch {
-      /* 落盘失败不影响投递 */
-    }
     // 对话线程（模型上下文）+ 状态板（pulse 复审素材）
     try {
       this.deps.onSpoken?.(p, body);
@@ -1345,7 +1397,7 @@ export class ProactivePipeline {
           actorId: p.actorId,
           userText: "",
           assistantText: body,
-          messageId: `proactive-${p.proposalId}`,
+          messageId: messageId ?? `proactive-${p.proposalId}`,
           context: "main",
         }),
       ).catch((err) => {
@@ -1358,11 +1410,17 @@ export class ProactivePipeline {
 
   private dispatch(p: ProactiveProposal): boolean {
     if (p.directText) {
-      // 正文在 submitProposal 里已经过 openMouth 闸；本方法是**唯一**被授权把正文投出去的
-      // 地方（无发现层回退时由本类作为唯一编排者铸造）。外部模块想投递，只能拿到 openMouth
-      // 产出的 OpenedBody——绕过开口闸会在 delivery.deliver 这里编译不过，而非靠约定。
-      const result = this.deps.delivery.deliver(p, p.directText as OpenedBody, p.title);
-      if (!result.ok) return false;
+      // 唯一出站点（2026-12-03）：正文在 submitProposal 里已过 openMouth 闸，这里交给
+      // broker —— 它做「已说过 / 冷静期 / 间隔」的最终判定、落四本账（thread / WAL /
+      // 已说过 / 事由），然后才把气泡投出去。管道因此不再自己写台账。
+      const committed = this.broker.commit(p, String(p.directText));
+      if (!committed.ok) {
+        // landed 且不需要补推 = 已被消化（重复内容 / 转想法），不是失败，别重试也别补推；
+        // 需要补推（在线设备一个都没收到）则交给 decide 走离线推送升级。
+        if (committed.landed && !committed.needPush) return true;
+        return false;
+      }
+      const result = { ok: true, deliveryId: committed.deliveryId ?? "" };
       this.deps.outcomes.record({
         deliveryId: result.deliveryId,
         actorId: p.actorId,
@@ -1375,7 +1433,7 @@ export class ProactivePipeline {
         tier: p.tier,
         // 触点槽类别（§4.6 slotKind）：slotId 形如 tp:<actor>:<date>:<kind>，取末段
         ...(p.slotId ? { slotKind: p.slotId.split(":").pop() } : {}),
-        ...(topicKeyOfProposal(p) ? { topic: topicKeyOfProposal(p) } : {}),
+        ...(p.topicId ?? topicKeyOfProposal(p) ? { topic: p.topicId ?? topicKeyOfProposal(p) } : {}),
       });
       // 冷却记账与裁决同键：跟进类按这件事（dedupKey）记，不同事件互不占冷却
       if (p.tier === "social") this.deps.governor.record(p.actorId, p.kind, undefined, "social", p.dedupKey);
@@ -1393,7 +1451,7 @@ export class ProactivePipeline {
           console.log(`[ProactivePipeline] 升级钩子失败（忽略）kind=${p.kind}: ${err}`);
         }
       }
-      this.recordSpoken(p, String(p.directText));
+      // 留痕（thread/WAL/台账）已由 broker.commit 完成，这里不再重复写
       return true;
     }
     this.deps.speak?.(p);
@@ -1437,6 +1495,7 @@ export class ProactivePipeline {
     this.store.flush();
     this.deps.outcomes.flush();
     this.spoken.flush();
+    this.topics.flush();
     writeJson(`${this.deps.dataPath}/frequency.json`, this.deps.governor.snapshot());
     const actors = this.deps.exportActors?.();
     if (actors?.length) writeJson(`${this.deps.dataPath}/known-actors.json`, actors);

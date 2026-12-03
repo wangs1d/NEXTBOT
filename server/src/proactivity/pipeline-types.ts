@@ -79,6 +79,12 @@ export type ProactiveProposal = {
   interruptible?: boolean;
   source: string;
   /**
+   * 事由 id（2026-12-03）：这条提案属于「哪件事」。由管道在提交时解析并回写
+   * （显式 goalId/taskId → subject → 正文 token 归并），生产者不必手填。
+   * 出口据此做「同一件事冷静期内不重复说」，也是「上次说到哪」的索引。
+   */
+  topicId?: string;
+  /**
    * 共享发现层共同键（2026-10-19）：本提案"属于哪个主题"（目标=goalId，
    * 其余=主体词）。直达车道据此在开口前读走其它层的同主题发现（预留，不拼正文）。
    */

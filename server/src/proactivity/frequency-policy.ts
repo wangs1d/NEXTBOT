@@ -88,6 +88,9 @@ const ESSENTIAL_KINDS = new Set<string>([
   "ride",
   "voip",
   "phone_call",
+  // 用户点名让 Agent 跑的后台任务：结果是他要的，不该被"今天聊够了"压到明天
+  "agent_task",
+  "task_progress",
   // 每日固定节目（明日速览 / 月报 / 天气简报）：属于计划内容，不算「Agent 想聊天」
   "evening_digest",
   "digest",

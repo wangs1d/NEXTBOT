@@ -35,7 +35,7 @@ import { settleScheduleCommitment, upsertScheduleCommitment } from "../services/
 import { pushReminderDirectly, reminderStableMessageId } from "../services/reminder-redelivery-service.js";
 import { ReminderDeliveryLedger, renderDeliveryReceiptBlock } from "../services/reminder-delivery-ledger.js";
 import {
-  createTaskCompletionPush,
+  taskCompletionPushSummary,
   type TaskCompletionPushPort,
 } from "../services/task-completion-push.js";
 import { getChatThreadStore } from "../external-model/chat-thread-store.js";
@@ -7113,8 +7113,33 @@ export async function createAppServices(
       console.warn(`[MobilePushService] push.re_register 下发失败 actor=${actorId}: ${err}`);
     }
   };
-  // 任务完成系统推送端口就绪（agentCore / 定时任务共用同一晚绑定句柄）
-  taskCompletionPushRef.fn = createTaskCompletionPush(() => proactivePushService);
+  // 任务完成系统推送端口就绪（agentCore / 定时任务共用同一晚绑定句柄）。
+  //
+  // 出口统一（2026-12-03，对齐 Muse「一个主聊天」）：任务结果不再自己调厂商推送，
+  // 而是作为一条提案进管道——于是它和别的主动消息共享同一套「说过没有 / 间隔 /
+  // 事由冷静期 / 落历史」语义。此前这条路完全绕过频控：任务跑完就推，不入历史、
+  // 不查重，用户看到的就是「通知里有一句话，对话里翻不到」。
+  taskCompletionPushRef.fn = (input) => {
+    if (input.onlineDelivered) return; // 在线已送达 → 不重复弹
+    const summary = taskCompletionPushSummary(input.text);
+    const dedupKey = `taskdone:${input.actorId}:${summary.slice(0, 40)}`;
+    proactivePipelineRef.current?.submitProposal({
+      proposalId: `p_taskdone_${Date.now().toString(36)}`,
+      actorId: input.actorId,
+      kind: "agent_task",
+      // 用户点名要的事（他让 Agent 跑的任务）→ 必达层：不排队等触点、不被间隔闸压住
+      tier: "must",
+      importance: input.ok === false ? "high" : "medium",
+      dedupKey,
+      topicId: `task:${dedupKey}`,
+      title: input.ok === false ? "任务没跑成" : "任务跑完了",
+      summary,
+      directText: summary,
+      evidence: ["task_completion", `ok=${input.ok !== false}`],
+      createdAt: Date.now(),
+      source: "agent_task",
+    });
+  };
   // ─── 动作意图服务（2026-11-13「通知即界面」）───
   // 通知栏按钮的唯一真相源：签发一次性 HMAC token、验签、幂等执行、落审计。
   // 聊天卡按钮与通知栏按钮共用**同一个 intent**——两个渲染面，同一套语义与审计。
@@ -7782,6 +7807,24 @@ export async function createAppServices(
     // 且人不在手机上时，补一次系统推送（与普通回复的镜像行为对齐）。
     isMobileOnline: (actorId) =>
       wsConnectionRegistry.getOnlineDeviceClasses(actorId).includes("mobile"),
+    // 冷静期内的新进展 → 「想法」（2026-12-03，对齐 Muse Ideas）：不打扰，但不丢。
+    // 落在既有「助手动态 / 代办足迹」台账上，客户端不需要新面板就能看到。
+    onIdea: (p, text, topic) => {
+      try {
+        agentActivityStore.record({
+          actorId: p.actorId,
+          kind: `idea.${p.kind || "note"}`,
+          title: "先记下一个想法",
+          summary: String(text).slice(0, 200),
+          status: "changed",
+          statusLabel: "想法 · 没打扰你",
+          // 同一件事每小时最多留一条，避免想法面板被同类进展刷屏
+          dedupKey: `idea:${topic.topicId}:${Math.floor(Date.now() / 3_600_000)}`,
+        });
+      } catch (err) {
+        console.log(`[Proactive] 想法落库失败（忽略）kind=${p.kind}: ${err}`);
+      }
+    },
     // 主动消息留痕（2026-12-03）：说出去的话必须回到 Agent 自己的上下文——
     // 对话线程（用户追问「你刚才说啥」时答得出）+ 状态板（pulse 复审时知道自己
     // 已经说过什么、今天说了几条，避免重复开口）。此前两条路都没写：客户端本地

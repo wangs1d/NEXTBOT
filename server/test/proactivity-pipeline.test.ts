@@ -360,7 +360,16 @@ test("pipeline: 同 dedupKey 已投递窗口内二次提交防重", () => {
     assert.equal(h.delivered.length, 1);
     // 离线提案不再挂起待发区（时效信息不靠重连补投）：重连后重扫同键属于新的一次开口
     h.presence.markDisconnected("user-a");
-    const offline = h.pipeline.submitProposal(proposal({ dedupKey: "k-offline", tier: "social", importance: "medium" }));
+    const offline = h.pipeline.submitProposal(
+      proposal({
+        dedupKey: "k-offline",
+        tier: "social",
+        importance: "medium",
+        // 换一句话：内容级去重先于频控（同 sentence 不再说第二遍）
+        summary: "你之前问的那份材料我整理好了，要不要现在看？",
+        directText: "你之前问的那份材料我整理好了，要不要现在看？",
+      }),
+    );
     assert.equal(offline.verdict, "deferred");
     assert.equal(h.pipeline.diagnostics().pending.length, 0, "离线即丢弃，不留存待发区等重连");
   } finally {
@@ -457,7 +466,14 @@ test("pipeline: social 层预算耗尽节流（governor 共享口径）", () => 
     h.presence.markConnected("user-a", NOON - 5 * 60_000);
     const first = h.pipeline.submitProposal(proposal({ tier: "social", dedupKey: "s1" }));
     assert.equal(first.verdict, "delivered");
-    const second = h.pipeline.submitProposal(proposal({ tier: "social", dedupKey: "s2" }));
+    const second = h.pipeline.submitProposal(
+      proposal({
+        tier: "social",
+        dedupKey: "s2",
+        summary: "另外你昨天说的那家店我路过了，人不多。",
+        directText: "另外你昨天说的那家店我路过了，人不多。",
+      }),
+    );
     assert.equal(second.verdict, "throttled");
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
@@ -469,7 +485,14 @@ test("pipeline: must 层不占社交预算（预算耗尽仍投递）", () => {
   try {
     h.presence.markConnected("user-a", NOON - 5 * 60_000);
     h.pipeline.submitProposal(proposal({ tier: "social", dedupKey: "s1" }));
-    const must = h.pipeline.submitProposal(proposal({ tier: "must", dedupKey: "m1" }));
+    const must = h.pipeline.submitProposal(
+      proposal({
+        tier: "must",
+        dedupKey: "m1",
+        summary: "10 分钟后要开评审，材料我再贴一遍。",
+        directText: "10 分钟后要开评审，材料我再贴一遍。",
+      }),
+    );
     assert.equal(must.verdict, "delivered");
   } finally {
     rmSync(h.dir, { recursive: true, force: true });

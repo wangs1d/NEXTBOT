@@ -13,10 +13,14 @@ import { isSameTopicText } from "./text-duplicate.js";
 
 export type SpokenEntry = {
   actorId: string;
-  /** 提案 dedupKey（同一件事的稳定键） */
+  /** 消息 id（topic + 正文指纹）：同一句话重试得到同一个 key */
   key: string;
   text: string;
   at: number;
+  /** 事由 id（2026-12-03）：内容级去重只在**同一件事**内生效——
+   *  两条不同的跟进用同一句模板话术（「今天面试辛苦了」）是合法的两件事，
+   *  不能因为字面相同吞掉第二条。 */
+  topicId?: string;
 };
 
 type Shape = { entries: SpokenEntry[] };
@@ -41,6 +45,7 @@ export class SpokenLedger {
     text: string,
     now = Date.now(),
     windowMs = 3 * 60 * 60 * 1000,
+    topicId?: string,
   ): { spoken: boolean; reason?: string; matchedAt?: number } {
     const body = String(text ?? "").trim();
     for (let i = this.entries.length - 1; i >= 0; i--) {
@@ -49,6 +54,8 @@ export class SpokenLedger {
       if (now - e.at > TTL_MS) continue;
       if (key && e.key === key) return { spoken: true, reason: "same_key", matchedAt: e.at };
       if (now - e.at > windowMs) continue;
+      // 内容级去重只在同一件事内生效：不同事由即使模板话术完全相同也应各自说出
+      if (topicId && e.topicId && e.topicId !== topicId) continue;
       if (body && isSameTopicText(e.text, body)) {
         return { spoken: true, reason: "same_topic", matchedAt: e.at };
       }

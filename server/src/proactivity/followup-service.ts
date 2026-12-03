@@ -409,6 +409,9 @@ export class FollowUpService {
       importance: "low",
       // dedupKey 锁事件本身：待发区同键合并 + 已投递 24h 指纹，双保险防重发
       dedupKey: `commitment:followup:${rec.id}`,
+      // 事由 = 这一次事件本身（2026-12-03）：两条不同事件的跟进即使套用同一句
+      // 模板话术，也必须各自说；同一事件的「提醒过又提醒」才该被冷静期拦住。
+      topicId: `commitment:${rec.id}`,
       title: lockScreenTitle({ sensitivity: rec.sensitivity }, name, rec.event),
       summary: full,
       directText: body,
