@@ -60,6 +60,16 @@ if (-not $SkipPackage) {
     'packages/picture/package.json', 'packages/picture/dist'
   )
   if (Test-Path -LiteralPath (Join-Path $Repo 'server\.env.local')) { $packList += 'server/.env.local' }
+  # 本地内置向量引擎的模型资产（2026-12-04）：模型不在 dist 里，packList 也从未带过
+  # server/models —— 云端日志长期是「[local-embedding] 内置向量引擎不可用（模型资产
+  # 缺失 models/bge-small-zh-v1.5）→ 记忆向量化禁用、agentic-memory 禁用、工具神经
+  # 检索降级」。dev 机上一切正常，正是因为模型文件只在 dev 机的 server/models 下。
+  # 只带 bge-small-zh-v1.5（int8 量化 24MB，512 维）；bge-reranker-base（283MB）在
+  # AGENT_MEMORY_RERANKER=llm、AGENT_NEURAL_RERANK_ENABLED=off 时云端用不到，要开
+  # 本地重排再显式加进清单，别让每次部署白扛 283MB。
+  if (Test-Path -LiteralPath (Join-Path $Repo 'server\models\bge-small-zh-v1.5')) {
+    $packList += 'server/models/bge-small-zh-v1.5'
+  }
   & tar -czf windows_dist/ecs-deploy/nextbot-ecs.tar.gz @packList
   Pop-Location
   if ($LASTEXITCODE -ne 0) { throw 'tar 打包失败' }
