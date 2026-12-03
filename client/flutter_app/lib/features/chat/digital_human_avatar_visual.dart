@@ -4,7 +4,7 @@ import "dart:ui" show ImageFilter;
 import "package:flutter/material.dart";
 
 import "../../core/services/digital_human_avatar_store.dart";
-import "digital_human_live_view.dart";
+import "digital_human_rtc_view.dart";
 
 /// 数字人形象：WebSocket 实时帧渲染（会动），底层保留静态抠图做未连接兜底。
 ///
@@ -94,8 +94,8 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                         Center(child: bare),
                         // 实时数字人（会动）：本地推流始终盖在静态层之上（自定义
                         // 头像也会经服务重建进推流），断流/无服务时静态层兜底。
-                        if (DigitalHumanLiveView.globallyEnabled)
-                          DigitalHumanLiveView(
+                        if (DigitalHumanRtcView.globallyEnabled)
+                          DigitalHumanRtcView(
                             fit: BoxFit.cover,
                             alignment: Alignment.topCenter,
                             liveActive: _liveActive,
@@ -142,9 +142,9 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                         child: character,
                       ),
                       // 实时数字人（会动）：本地推流始终盖在静态层之上。
-                      if (DigitalHumanLiveView.globallyEnabled)
+                      if (DigitalHumanRtcView.globallyEnabled)
                         Positioned.fill(
-                          child: DigitalHumanLiveView(
+                          child: DigitalHumanRtcView(
                             fit: BoxFit.cover,
                             alignment: Alignment.topCenter,
                             liveActive: _liveActive,
@@ -250,11 +250,11 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
 
   /// 越框模式的人物：实时流优先（会动、透明背景），静态层兜底。
   Widget overflowCharacter(bool showStatic, String? cutoutPath) {
-    final Widget live = DigitalHumanLiveView.globallyEnabled
+    final Widget live = DigitalHumanRtcView.globallyEnabled
         ? SizedBox(
             width: _imageWidth,
             height: _imageHeight,
-            child: DigitalHumanLiveView(
+            child: DigitalHumanRtcView(
               fit: BoxFit.cover,
               alignment: Alignment.topCenter,
               liveActive: _liveActive,

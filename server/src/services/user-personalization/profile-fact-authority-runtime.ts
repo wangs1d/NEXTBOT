@@ -11,6 +11,7 @@ import {
   reconcileProfileFactsFromStores,
   type ProfileAuthorityReport,
 } from "./profile-fact-authority.js";
+import { commitProfileWrite } from "./profile-write-commit.js";
 import { UserProfileStore } from "./user-profile-store.js";
 
 /** AgentMemorySyncService 的最小结构接口 */
@@ -31,8 +32,12 @@ export async function reconcileProfileFactsRuntime(
   memorySync: MemorySyncLike | null,
   forgottenFields?: readonly string[],
 ): Promise<ProfileAuthorityReport> {
+  const profileStore = new UserProfileStore();
   return reconcileProfileFactsFromStores(actorId, {
-    profileStore: new UserProfileStore(),
+    profileStore,
+    // 经唯一落盘口提交：与聚合器/个人化服务共用同一条串行链。
+    commitProfile: (actor, mutate, writer) =>
+      commitProfileWrite(profileStore, actor, () => mutate(), { writer }),
     factStore: getMemoryComponents().factStore,
     memorySync,
     forgottenFields,
@@ -52,7 +57,7 @@ export async function reconcileProfileFactsForActors(
     try {
       const report = await reconcileProfileFactsRuntime(actorId, memorySync);
       reports.push(report);
-      if (report.profileChanged || report.profileKvSynced || report.legacyProfileKvCleared) changed += 1;
+      if (report.profileChanged || report.legacyProfileKvCleared) changed += 1;
     } catch {
       /* 单 actor 失败跳过 */
     }

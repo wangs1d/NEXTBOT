@@ -371,10 +371,78 @@ test("管道：日程/提醒类 must 提案不受触点计划影响，仍然即�
   const h = makePipelineHarness({ planner, now: () => now.value });
   h.presence.markConnected("u1", WED_1300 - 60_000);
   const d = h.pipeline.submitProposal(
-    candidate({ tier: "must", importance: "high", directText: "3 分钟后评审", createdAt: WED_1300 }),
+    // 真正的日程提醒（essential）：不排槽、不吃合并等待，必须即时投递
+    candidate({
+      kind: "reminder",
+      source: "schedule",
+      tier: "must",
+      importance: "high",
+      directText: "3 分钟后评审",
+      createdAt: WED_1300,
+    }),
   );
   assert.equal(d.verdict, "delivered");
   assert.equal(d.proposal.slotId, undefined);
+  assert.equal(h.delivered.length, 1);
+});
+
+test("同一时段合并：窗口内多条 Agent 自发消息 → 一次说完，只投递一条", () => {
+  const now = { value: WED_1300 };
+  const planner = makePlanner({ now: WED_1300 });
+  const h = makePipelineHarness({ planner, now: () => now.value });
+  h.presence.markConnected("u1", WED_1300 - 60_000);
+  const a = h.pipeline.submitProposal(
+    candidate({
+      dedupKey: "burst-a",
+      kind: "watch_task",
+      source: "watch_task",
+      tier: "must",
+      importance: "high",
+      directText: "你盯的学校邮件来了",
+      createdAt: WED_1300,
+    }),
+  );
+  const b = h.pipeline.submitProposal(
+    candidate({
+      dedupKey: "burst-b",
+      kind: "message_watch",
+      source: "message_watch",
+      tier: "must",
+      importance: "high",
+      directText: "会议改到明天下午三点",
+      createdAt: WED_1300 + 1000,
+    }),
+  );
+  assert.equal(a.verdict, "deferred", "先压合并窗口，不当场弹");
+  assert.equal(b.verdict, "deferred");
+  assert.ok(a.proposal.mergeHold, "带合并等待标记");
+  assert.equal(h.delivered.length, 0);
+
+  // 标准档合并窗口 15 分钟：后台扫描到的东西先攒着，到点才合成一条
+  now.value = WED_1300 + 15 * 60_000 + 1;
+  h.pipeline.flushDue(now.value);
+  assert.equal(h.delivered.length, 1, "两条合成一次开口");
+  const text = said(h.delivered)[0]!;
+  assert.match(text, /学校邮件/);
+  assert.match(text, /会议改到明天下午三点/, "第二条没有被吞");
+});
+
+test("同一时段合并：用户自己的提醒不吃合并等待（到点即发）", () => {
+  const now = { value: WED_1300 };
+  const planner = makePlanner({ now: WED_1300 });
+  const h = makePipelineHarness({ planner, now: () => now.value });
+  h.presence.markConnected("u1", WED_1300 - 60_000);
+  const d = h.pipeline.submitProposal(
+    candidate({
+      kind: "reminder",
+      source: "schedule",
+      tier: "must",
+      importance: "high",
+      directText: "该吃药了",
+      createdAt: WED_1300,
+    }),
+  );
+  assert.equal(d.verdict, "delivered");
   assert.equal(h.delivered.length, 1);
 });
 

@@ -63,6 +63,7 @@ import {
 } from "../agent/agent-runtime-config.js";
 import { resolvePrimaryChatSessionId } from "../agent/master-chat-session.js";
 import { UserPersonalizationService } from "../services/user-personalization/user-personalization-service.js";
+import type { PlaceCoord, ProfileEntityRef } from "../services/user-personalization/profile-entity-identity.js";
 import { createHash } from "node:crypto";
 
 import { createNarrativeMemoryPort, type NarrativeMemoryPort } from "../services/narrative-memory-port.js";
@@ -231,6 +232,7 @@ import { createImapflowClient, purgeStoredOtpMailSignals } from "../services/mai
 import { MailWatchRegistry } from "../services/mail-watch-registry.js";
 import { BillParcelLedger } from "../services/bill-parcel-ledger.js";
 import { BillParcelIngestService } from "../services/bill-parcel-ingest-service.js";
+import { assessSmsUsefulness, redactOtp } from "../services/sms-usefulness.js";
 import { BillParcelReactiveReporter } from "../services/bill-parcel-reporter.js";
 import { buildMonthlyBillSummary } from "../services/monthly-bill-summary.js";
 import {
@@ -629,7 +631,11 @@ import { SpeechHub } from "../proactivity/speech-express.js";
 import { TurnLocationHook, formatActorLocationBrief } from "../services/turn-location-hook.js";
 import { OnboardingIntroService } from "../services/onboarding-intro-service.js";
 import { setOnboardingHintRuntime } from "../services/onboarding-state.js";
-import { MobilePushService } from "../proactivity/mobile-push-service.js";
+import {
+  MobilePushService,
+  type PushAttemptResult,
+  type PushInput,
+} from "../proactivity/mobile-push-service.js";
 import { createOfflineEventPusher } from "../proactivity/offline-event-pusher.js";
 import { AlarmClockService, buildWakeFallback } from "../services/alarm-clock/alarm-clock-service.js";
 import { registerAlarmRoutes } from "../routes/http/alarms.js";
@@ -1285,7 +1291,21 @@ export async function createAppServices(
         JSON.stringify({ type: ServerEventType.PhoneBridgeSync, payload }),
       );
       if (payload.phoneBridgeOnline) {
-        void phoneDataServiceRef?.syncActor(actorId).catch(() => {});
+        // 同步完成后告知客户端刷新「动态」页（2026-12-03）：用户刚授权短信时，
+        // 服务端 register → syncActor 拉到数据，短信卡不必等切 tab 或下一次
+        // 30 分钟定时同步才出现。事件走聊天 WS，客户端动态页订阅后静默重拉。
+        void phoneDataServiceRef
+          ?.syncActor(actorId)
+          .then(() => {
+            wsConnectionRegistry.trySend(
+              actorId,
+              JSON.stringify({
+                type: ServerEventType.PhoneDataUpdated,
+                payload: { source: "phone", at: new Date().toISOString() },
+              }),
+            );
+          })
+          .catch(() => {});
       }
     },
   });
@@ -1342,8 +1362,9 @@ export async function createAppServices(
       mobileOnline: wsConnectionRegistry.hasDeviceClass(userId, "mobile"),
     }),
     // 离线必达主力：手机系统级推送（proactivePushService 在下方装配段创建，
-    // 回调在提醒触发时才执行，届时必已初始化）
-    offlinePush: (input) => proactivePushService.push(input),
+    // 回调在提醒触发时才执行，届时必已初始化）。走统一出口——推送成功即写回
+    // 对话线程/WAL，用户点进对话能看到同一条，Agent 也知道自己提醒过什么。
+    offlinePush: (input) => pushWithChatMirror(input),
     // 离线末级兜底：真实短信。收件人取 REMINDER_SMS_TO（私人管家单主人场景）；
     // 号码未配置或阿里云 SMS 凭证不齐时如实失败，链路继续落微信/站内信
     offlineSms: async (_userId, text) => {
@@ -1959,11 +1980,10 @@ export async function createAppServices(
           const report = agg
             ? await agg.reconcileProfileFieldAuthority(actorId, agentMemorySyncService)
             : await reconcileProfileFactsRuntime(actorId, agentMemorySyncService);
-          if (report.profileChanged || report.profileKvSynced || report.legacyProfileKvCleared) {
+          if (report.profileChanged || report.legacyProfileKvCleared) {
             console.info(
               `[profile-fact-authority] 收敛 ${actorId}: ` +
                 `画像${report.profileChanged ? "已投影" : "不变"}` +
-                `${report.profileKvSynced ? "，KV画像副本已同步" : ""}` +
                 `${report.legacyProfileKvCleared ? "，清 KV 画像全文副本" : ""}`,
             );
           }
@@ -4056,30 +4076,58 @@ export async function createAppServices(
     try {
       const timezone = actorContext.resolveClock(actorId).timezone;
       // 家/公司的地点名来自该用户自己的语义记录（动态占位，非硬编码）。
-      const residence: string[] = [];
-      for (const [kind, label] of [
-        ["home", "家"],
-        ["work", "公司"],
-      ] as const) {
+      //
+      // 2026-12-02 根修：此前用 `r === \`家=${name}\`` 判断「高频地点是否已是
+      // 家/公司」——左侧是「家=九华苑」、右侧是裸名，**永远不相等**，于是同一个
+      // 家必然被写成「家=九华苑」与「九华苑」两行。改为携带坐标交给实体同一性层
+      // 判定（坐标优先、名称归一兜底），见 profile-entity-identity。
+      const residences: ProfileEntityRef[] = [];
+      const coordIndex = new Map<string, PlaceCoord>();
+      for (const kind of ["home", "work"] as const) {
         const record = placeSemanticsService
           .load(actorId)
           .find((place) => place.kind === kind && (place.confirmed || place.confidence >= 0.6));
         const name = record?.label?.trim() || record?.poiName?.trim();
-        if (name) residence.push(`${label}=${name}`);
+        if (!name) continue;
+        residences.push({
+          key: `place:${kind}`,
+          value: name,
+          latitude: record!.latitude,
+          longitude: record!.longitude,
+          radiusMeters: record!.radiusMeters,
+        });
+        coordIndex.set(name, {
+          latitude: record!.latitude,
+          longitude: record!.longitude,
+          radiusMeters: record!.radiusMeters,
+        });
       }
-      const names: string[] = [...residence];
+      const frequent: ProfileEntityRef[] = [];
       for (const place of locationHistoryService?.mineFrequentPlaces(actorId, {
         maxPlaces: 5,
         minPoints: 3,
         timezone,
       }) ?? []) {
         const name = place.label?.trim();
-        // 高频地点若已是家/公司（值在 residence 里），不重复列。
-        if (name && !residence.some((r) => r === `家=${name}` || r === `公司=${name}`)) {
-          names.push(name);
-        }
+        if (!name) continue;
+        coordIndex.set(name, {
+          latitude: place.latitude,
+          longitude: place.longitude,
+          radiusMeters: place.radiusMeters,
+        });
+        frequent.push({
+          key: "place:frequent",
+          value: name,
+          latitude: place.latitude,
+          longitude: place.longitude,
+          radiusMeters: place.radiusMeters,
+        });
       }
-      void userPersonalizationService.syncFrequentPlaces(actorId, names);
+      void userPersonalizationService.syncFrequentPlaces(actorId, {
+        residences,
+        frequent,
+        coords: coordIndex,
+      });
     } catch (err) {
       console.log(`[Location] 常去地点写入画像失败（忽略）: ${err}`);
     }
@@ -6029,6 +6077,26 @@ export async function createAppServices(
       // 共享上下文（2026-11-25 接缝 2）：在场/屏幕/位置/活动/情绪/未闭环事/关注话题
       // 不再在这里各拼一份，改由 readSharedContext 统一归一——情报判断读的也是它。
       const ctx = readSharedContext(actorId);
+      // 今天已经主动说过的话（2026-12-03）：pulse 复审必须知道自己说过什么，
+      // 否则同一件事/同一种话头会被反复开口（用户实感：一天收到七八条同类消息）。
+      // 只取今天、最多 6 条、正文截断——它是「别重复」的事实依据，不是让模型背台词。
+      const dayStart = new Date();
+      dayStart.setHours(0, 0, 0, 0);
+      const spokenToday = (
+        worldBoardRef.current?.read<Array<{ at?: number; text?: string }>>(
+          actorId,
+          "session",
+          "proactiveSpoken",
+        ) ?? []
+      )
+        .filter((x) => (x.at ?? 0) >= dayStart.getTime())
+        .slice(-6)
+        .map((x) => {
+          const d = new Date(x.at ?? Date.now());
+          const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+          return `${hhmm} ${String(x.text ?? "").replace(/\s+/g, " ").slice(0, 80)}`;
+        })
+        .filter((line) => line.trim().length > 0);
       // 「你记得的他」：画像里的短事实（称呼/城市/职业/偏好），闲聊的锚点。
       // 只取 key：value 型短行、敏感字段过滤——主动消息会出现在锁屏上，
       // 记忆里有的事不等于适合这个渠道说。画像读失败不影响主动性。
@@ -6079,6 +6147,7 @@ export async function createAppServices(
         contextVersion: ctx.version,
         persona,
         memories,
+        spokenToday,
       };
     },
     // 单次小 LLM 审阅。调用形态刻意对齐 decision-maker-factory 的 e2e-proaction
@@ -6583,9 +6652,85 @@ export async function createAppServices(
   // 单源回退：SENSOR_FABRIC_MAIL=0 / SENSOR_FABRIC_ICS=0 / SENSOR_FABRIC_FINANCE=0；
   // 整库回退：SENSOR_SOURCE_STORE=0。适配器只做形状转换，业务逻辑仍留在原服务。
   const sourceStore = new SourceStore({ dataPath: proactivityFabricPath });
-  const phoneDataService = new PhoneDataService(phoneBridgeCoordinator, sourceStore);
+  const phoneDataService = new PhoneDataService(phoneBridgeCoordinator, sourceStore, {
+    // 短信同步 → 账单/快递识别（2026-12-03）：手机 SMS Provider 拉下来的记录
+    // 以前只进 SourceStore，进不了「动态」页的快递/账单卡；这里把新同步到的
+    // 短信喂给统一识别器，取件码/单号/金额就会落台账并刷新对应卡片。
+    // 首次同步可能带出历史存量：只吃最近 7 天，避免把几个月前的快递全翻出来。
+    onNewRecords: (actorId, kind, records) => {
+      if (kind !== "sms") return;
+      const cutoff = Date.now() - 7 * 24 * 60 * 60_000;
+      for (const signal of records) {
+        if (signal.at < cutoff) continue;
+        const payload = (signal.payload ?? {}) as Record<string, unknown>;
+        if (payload.recordType !== "record") continue;
+        const text = String(payload.body ?? "").trim();
+        if (!text) continue;
+        try {
+          billParcelIngest.ingest({
+            actorId,
+            source: "sms",
+            text,
+            at: signal.at,
+            externalId: String(payload.id ?? signal.fingerprint),
+          });
+        } catch {
+          /* 单条识别失败不影响其余短信与同步主链路 */
+        }
+      }
+    },
+  });
   phoneDataServiceRef = phoneDataService;
   registerPhoneBridgeTools(toolRegistry, { bridge: phoneBridgeCoordinator, data: phoneDataService });
+
+  // 最近手机短信进对话上下文（2026-12-03）：短信早已接入手机桥并落 SourceStore，
+  // 但此前只有 phone.sms_list 工具「按需查」——用户问「刚才短信说什么」时 Agent
+  // 手里没有内容，只能先调工具。这里每轮给最近 5 条来信（48h 内、验证码省略）
+  // 作为背景，Agent 一眼能看到；完整历史仍走工具。
+  promptContextBuilder.setRecentPhoneMessagesProvider((actorId) => {
+    if (!actorId) return null;
+    try {
+      if (!sourceStore.enabled()) return null;
+      const signals = sourceStore.queryStream("sms", { actorId, limit: 80 });
+      const cutoff = Date.now() - 48 * 60 * 60_000;
+      const seen = new Set<string>();
+      const lines: string[] = [];
+      let otpSkipped = 0;
+      for (const signal of signals.sort((a, b) => b.at - a.at)) {
+        if (signal.at < cutoff) continue;
+        const payload = (signal.payload ?? {}) as Record<string, unknown>;
+        if (payload.recordType !== "record") continue;
+        const body = String(payload.body ?? "").replace(/\s+/g, " ").trim();
+        if (!body) continue;
+        // 有用性闸（2026-12-03）：验证码 / 广告 / 运营商促销不进上下文；
+        // 账单、快递、取件码、预约、航班、到账等生活信号才保留。
+        const verdict = assessSmsUsefulness(body);
+        if (!verdict.useful) {
+          if (verdict.reason === "otp") otpSkipped += 1;
+          continue;
+        }
+        const direction = String(payload.direction ?? "");
+        if (/^(2|sent|outbox|out)$/i.test(direction)) continue;
+        // 复合内容里的验证码数字也要脱敏（业务信息保留，凭据不保留）
+        const safeBody = redactOtp(body);
+        const address = String(payload.address ?? "").trim();
+        const key = `${address}|${safeBody.slice(0, 60)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const d = new Date(signal.at);
+        const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        lines.push(`- ${hhmm} ${address ? `${address}：` : ""}${safeBody.slice(0, 160)}`);
+        if (lines.length >= 5) break;
+      }
+      if (lines.length === 0 && otpSkipped === 0) return null;
+      return [
+        ...lines,
+        ...(otpSkipped > 0 ? [`（另有 ${otpSkipped} 条验证码短信，内容已省略）`] : []),
+      ].join("\n");
+    } catch {
+      return null;
+    }
+  });
 
   // 启动即清除采集库里已落库的验证码历史信号（2026-11-14 用户定稿「全部删除」：
   // 11-13 旧策略降级落库的验证码漏进了动态页 mail 区块）。须在 loadRecent 之前
@@ -6730,7 +6875,19 @@ export async function createAppServices(
         const online = phoneBridgeCoordinator.onlineActorIds();
         if (online.length === 0) return;
         for (const actorId of online) {
-          void phoneDataService.syncActor(actorId).catch(() => {});
+          // 同步完成 → 通知客户端刷新动态页（短信卡/快递卡不必等下次切 tab）
+          void phoneDataService
+            .syncActor(actorId)
+            .then(() => {
+              wsConnectionRegistry.trySend(
+                actorId,
+                JSON.stringify({
+                  type: ServerEventType.PhoneDataUpdated,
+                  payload: { source: "phone", at: new Date().toISOString() },
+                }),
+              );
+            })
+            .catch(() => {});
         }
       };
       const firstTimer = setTimeout(syncAllOnline, 1500);
@@ -6879,6 +7036,54 @@ export async function createAppServices(
   const proactivePushService = new MobilePushService({
     registryPath: join(getDataDir(), "proactivity", "push-tokens.json"),
   });
+  /**
+   * 推送 → 对话留痕（2026-12-03 用户定调）：只要一条消息弹了系统通知，它就必须
+   * 同时进入 Agent 的对话线程与聊天记录（WAL）——通知栏只是同一句话的另一种
+   * 呈现，不是第二条通道。此前只有管道自己的离线推送写了 WAL，提醒 / 任务回执 /
+   * 分级触达的推送都只留在通知栏，点进来对话里找不到，Agent 也不知道自己说过。
+   *
+   * 不镜像的三类（内容已经在对话里，再写就是双泡）：
+   *  - `event`：WS 事件的离线镜像（聊天回复 / 明日预览 / 卡片），原事件已落线程；
+   *  - `silent`：卡片/看板状态同步，本来就只写穿不弹通知；
+   *  - `task`：任务结果全文已由 appendTaskRecord 落线程（推送只是摘要）。
+   */
+  async function pushWithChatMirror(input: PushInput): Promise<PushAttemptResult> {
+    const result = await proactivePushService.push(input);
+    if (!result.ok) return result;
+    if (
+      input.skipChatMirror ||
+      input.silent ||
+      input.event ||
+      input.kind === "task" ||
+      input.kind === "evening_digest"
+    ) {
+      return result;
+    }
+    const text = String(input.body ?? "").trim();
+    if (!text) return result;
+    try {
+      getChatThreadStore().appendAssistantFollowup(
+        resolvePrimaryChatSessionId(input.actorId),
+        undefined,
+        text,
+      );
+    } catch (err) {
+      console.log(`[Push] 对话线程留痕失败（忽略）kind=${input.kind}: ${err}`);
+    }
+    try {
+      void getTurnWalService().append({
+        ts: new Date().toISOString(),
+        actorId: input.actorId,
+        userText: "",
+        assistantText: text,
+        messageId: `push-${input.stableKey ?? input.deliveryId}`,
+        context: "main",
+      });
+    } catch (err) {
+      console.log(`[Push] WAL 留痕失败（忽略）kind=${input.kind}: ${err}`);
+    }
+    return result;
+  }
   // 离线事件统一镜像（2026-11-26）：聊天回复 / 卡片 / 看板在手机端不在线时
   // 经厂商 push 的 data-only 写穿，客户端冷启动再按 WAL 历史补齐。
   // 只认白名单事件，在线手机端不镜像，同一稳定键 10 分钟内不重复推。
@@ -7300,7 +7505,7 @@ export async function createAppServices(
   });
   // 分级触达通道补齐：离线推送（push 服务刚创建）+ 静默执行台账（晚绑定闭包）
   reachChannels.sendPush = (input) =>
-    Promise.resolve(proactivePushService.push(input))
+    Promise.resolve(pushWithChatMirror(input))
       .then((r) => r?.ok === true)
       .catch(() => false);
   reachChannels.recordActivity = (input) => {
@@ -7433,8 +7638,11 @@ export async function createAppServices(
     dataPath: join(getDataDir(), "proactivity"),
     // 触点计划（§3.4）：submitProposal 入队前排槽，flush 到点合并投递
     planner: touchpointPlanner,
-    // §3.10「多聊点」档：AgentPulse 不等触点即时开口；其余档照常排槽
-    pulseImmediate: (actorId) => getUserFrequencyTier(actorId) === "chatty",
+    // 主动 / 黏人档：AgentPulse 不等触点即时开口；安静/克制/标准照常排槽
+    pulseImmediate: (actorId) => {
+      const tier = getUserFrequencyTier(actorId);
+      return tier === "chatty" || tier === "clingy";
+    },
     governor: proactivityGovernor,
     suppression: proactivitySuppressionStore,
     presence: proactivityPresence,
@@ -7561,7 +7769,12 @@ export async function createAppServices(
     restoreActors: (entries) => proactivityHub.restoreActors(entries),
     // 移动端推送通道（离线必达升级）：两端都不在线时，必达/critical 提案改走手机系统推送
     // （JPUSH_APP_KEY/JPUSH_MASTER_SECRET 或 BARK_URL / MOBILE_PUSH_WEBHOOK_URL 任一配置即启用）
-    mobilePush: proactivePushService,
+    // 统一推送出口：pushWithChatMirror 在厂商受理成功后补写对话线程 + WAL，
+    // 保证「弹了通知的消息在对话里也有同一条」（2026-12-03 用户定调）。
+    mobilePush: {
+      hasChannel: (actorId: string) => proactivePushService.hasChannel(actorId),
+      push: (input: PushInput) => pushWithChatMirror(input),
+    },
     // 「通知即界面」：离线推送路径同样签发动作意图（厂商通知带不了按钮，
     // 但点开通知能进 App 处理这个决策——降级路径共用同一套语义）
     actionIntents: actionIntentService,
@@ -7569,7 +7782,32 @@ export async function createAppServices(
     // 且人不在手机上时，补一次系统推送（与普通回复的镜像行为对齐）。
     isMobileOnline: (actorId) =>
       wsConnectionRegistry.getOnlineDeviceClasses(actorId).includes("mobile"),
-    phoneGradeOf: (actorId) => proactivityPresence.phoneGrade(actorId),
+    // 主动消息留痕（2026-12-03）：说出去的话必须回到 Agent 自己的上下文——
+    // 对话线程（用户追问「你刚才说啥」时答得出）+ 状态板（pulse 复审时知道自己
+    // 已经说过什么、今天说了几条，避免重复开口）。此前两条路都没写：客户端本地
+    // 有气泡，服务端模型却是空白，`/api/chat-data/history` 换设备也回不到。
+    onSpoken: (p, text) => {
+      try {
+        getChatThreadStore().appendAssistantFollowup(
+          resolvePrimaryChatSessionId(p.actorId),
+          undefined,
+          text,
+        );
+      } catch (err) {
+        console.log(`[Proactive] 对话线程留痕失败（忽略）kind=${p.kind}: ${err}`);
+      }
+      try {
+        worldBoard.append(
+          p.actorId,
+          "session",
+          "proactiveSpoken",
+          { at: Date.now(), text: text.slice(0, 200), kind: p.kind },
+          20,
+        );
+      } catch {
+        /* 状态板留痕失败不影响投递 */
+      }
+    },
     // 升级链已斩断（2026-11-05 定调）：不再给 critical 提案挂 escalate 钩子——
     // 送达 ≠ 被看到 的兜底改由送达确认与重连补投承担，电话仅保留为显式触达级别。
   });
@@ -7582,14 +7820,28 @@ export async function createAppServices(
   {
     const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60_000;
     const now = Date.now();
-    let seeded = 0;
+    const subscribed = new Set<string>();
+    let activeSeeded = 0;
     for (const a of proactivityHub.exportActors()) {
       if (now - a.lastInteractionAt >= ACTIVE_WINDOW_MS) continue;
       eveningDigestScheduler.subscribe(a.actorId);
-      seeded += 1;
+      subscribed.add(a.actorId);
+      activeSeeded += 1;
     }
-    if (seeded > 0) {
-      console.log(`[EveningDigest] 启动补订阅近 7 天活跃账号 ${seeded} 个（App 未开也照常生成）`);
+    // A registered system-push token is a durable opt-in. It must keep the
+    // evening digest subscribed even when the account has been inactive for
+    // more than seven days or is absent from known-actors.json.
+    let pushSeeded = 0;
+    for (const [actorId] of proactivePushService.listAll()) {
+      if (!proactivePushService.hasChannel(actorId) || subscribed.has(actorId)) continue;
+      eveningDigestScheduler.subscribe(actorId);
+      subscribed.add(actorId);
+      pushSeeded += 1;
+    }
+    if (activeSeeded > 0 || pushSeeded > 0) {
+      console.log(
+        `[EveningDigest] startup subscriptions: active=${activeSeeded}, pushToken=${pushSeeded}`,
+      );
     }
   }
   // 通知栏动作执行器（2026-11-13）：把 actionId 接到真实管道能力上——
@@ -7783,7 +8035,7 @@ export async function createAppServices(
   onReminderOfflineRedeliver = (taskId, sessionId, title, message, runAt, preReminder) => {
     void pushReminderDirectly(
       {
-        push: (input) => proactivePushService.push(input),
+        push: (input) => pushWithChatMirror(input),
       },
       {
         actorId: sessionId,
@@ -7965,6 +8217,7 @@ export async function createAppServices(
     proactivitySuppressionStore,
     proactivePipeline,
     proactivityPhoneBuckets: phoneSignalBuckets,
+    proactivityPresence,
     proactivityBoardActions: boardCompleteActions,
     // 简报用户称呼第一事实源（与调度推送路径同源）
     factStore: structuredFactStore ?? undefined,

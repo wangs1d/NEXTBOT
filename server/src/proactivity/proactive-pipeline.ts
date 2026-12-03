@@ -6,6 +6,7 @@
 // hub 快路径（对话/问候/兴趣等 social 层）仍走 LifeSignalHub→ProactionCortex 直发
 // （分段拟人节奏），投递层已统一到 DeliveryService。
 import { arbitrate, DELIVERY_RETRY_MS, IN_CONVERSATION_WINDOW_MS, type ArbiterContext } from "./arbiter.js";
+import { isEssentialProactive } from "./frequency-policy.js";
 import type { ProactiveDeliveryService } from "./delivery-service.js";
 import { readJson, writeJson } from "./persist-file.js";
 import type { ArbitrationDecision, ProactiveImportance, ProactiveOutcome, ProactiveProposal, ProposalVerdict } from "./pipeline-types.js";
@@ -125,11 +126,12 @@ export type ProactivePipelineDeps = {
    */
   isMobileOnline?: (actorId: string) => boolean;
   /**
-   * 手机在场档位（phone_away / phone_active / phone_recent / null）：
-   * 人正拿着手机（active/recent）时不补推——WS/落流马上能到，推送是双打扰。
-   * 未注入 = 一律按 away 处理（宁可推）。
+   * 一条主动消息真正说出去之后的留痕（2026-12-03）：
+   * 把正文写回 Agent 的对话线程与状态板——否则模型完全不知道自己说过什么，
+   * 用户追问「你刚才说啥」时只能反问「要不要我去看看」，决策时也会重复开口。
+   * 只记录实际送达的正文（含离线推送成功路径），补推/重试不重复记。
    */
-  phoneGradeOf?: (actorId: string) => { grade: import("./phone-presence.js").PhoneGrade } | null;
+  onSpoken?: (p: ProactiveProposal, text: string) => void;
 };
 
 /** 正反馈 outcome 集合（自适应冷却的方向判定） */
@@ -190,7 +192,10 @@ function mergeIntoSlotText(
   return {
     ...host,
     summary,
-    ...(host.directText !== undefined ? { directText: summary } : {}),
+    // 只要任意一条有现成正文，合并后就走直投；否则保留 speak 兜底（同一开口仍只一次）
+    ...(host.directText !== undefined || rest.some((p) => p.directText !== undefined)
+      ? { directText: summary }
+      : {}),
     evidence: [...host.evidence, ...rest.flatMap((p) => p.evidence)],
     findingFingerprints: fingerprints.length > 0 ? fingerprints : undefined,
   };
@@ -329,27 +334,46 @@ export class ProactivePipeline {
    */
   private applySlotPlan(p: ProactiveProposal, now: number): ProactiveProposal {
     const planner = this.deps.planner;
-    if (!planner || p.slotId) return p;
-    try {
-      // §3.10「多聊点」档：AgentPulse 不等触点，想到就说（其余档仍排槽，安静档/正常档
-      // 的差别由预算与槽数承担）
-      const chattyPulse = p.kind === "agent_pulse" && this.deps.pulseImmediate?.(p.actorId) === true;
-      const at = planner.assign(
-        p.actorId,
-        p,
-        now,
-        chattyPulse ? { immediate: true, reason: "tier_chatty_pulse" } : undefined,
-      );
-      if (at.kind !== "slot") return p;
-      return {
-        ...p,
-        slotId: at.slot.slotId,
-        deliverAfter: Math.max(p.deliverAfter ?? 0, at.slot.windowStart),
-      };
-    } catch (err) {
-      console.log(`[ProactivePipeline] 排槽异常（按即时通道放行）kind=${p.kind}: ${err}`);
-      return p;
+    let planned = p;
+    /** 计划层异常 = 回退到改造前的即时语义（不额外压合并窗口，别让异常改变体感） */
+    let plannerFailed = false;
+    if (planner && !p.slotId) {
+      try {
+        // §3.10「多聊点」档：AgentPulse 不等触点，想到就说（其余档仍排槽，安静档/正常档
+        // 的差别由预算与槽数承担）
+        const chattyPulse = p.kind === "agent_pulse" && this.deps.pulseImmediate?.(p.actorId) === true;
+        const at = planner.assign(
+          p.actorId,
+          p,
+          now,
+          chattyPulse ? { immediate: true, reason: "tier_chatty_pulse" } : undefined,
+        );
+        if (at.kind === "slot") {
+          planned = {
+            ...p,
+            slotId: at.slot.slotId,
+            deliverAfter: Math.max(p.deliverAfter ?? 0, at.slot.windowStart),
+          };
+        }
+      } catch (err) {
+        plannerFailed = true;
+        console.log(`[ProactivePipeline] 排槽异常（按即时通道放行）kind=${p.kind}: ${err}`);
+      }
     }
+    if (!planner || planned.slotId || plannerFailed) return planned;
+    // 同一时段合并的等待阶段（2026-12-03）：非紧急的即时提案先压一个窗口，
+    // 期间同 actor 攒到多条就一次说完。用户自己的提醒/闹钟与 critical 不压；
+    // 已带 firedAt 的补推按原时刻落屏；保质期等不到窗口结束的也不压。
+    if (isEssentialProactive(planned) || planned.firedAt !== undefined) return planned;
+    const window = this.deps.governor.mergeWindowMsOf(planned.actorId);
+    if (window <= 0) return planned;
+    const holdUntil = now + window;
+    if (planned.expiresAt !== undefined && planned.expiresAt <= holdUntil) return planned;
+    return {
+      ...planned,
+      mergeHold: true,
+      deliverAfter: Math.max(planned.deliverAfter ?? 0, holdUntil),
+    };
   }
 
   /** 推进到期延迟提案（deferred/offline 挂起的在在场变化后重仲裁；at 可注入推进时钟） */
@@ -367,7 +391,8 @@ export class ProactivePipeline {
     } catch { /* 计划层异常不阻断投递 */ }
     const bySlot = new Map<string, ProactiveProposal[]>();
     const immediate: ProactiveProposal[] = [];
-    for (const p of this.store.listPending()) {
+    const pending = this.store.listPending();
+    for (const p of pending) {
       if ((p.deliverAfter ?? 0) > now) continue;
       if (!p.slotId) {
         immediate.push(p);
@@ -377,10 +402,76 @@ export class ProactivePipeline {
       list.push(p);
       bySlot.set(p.slotId, list);
     }
-    for (const p of immediate) this.decide(p, now);
+    this.flushImmediate(immediate, pending, now);
     // 同触点候选一次说完（§3.4 步骤 2）：攒了几条就一次开口，而不是连着弹三条
     // 通知——「合并成一条」是触点计划这个特性的存在理由。
     for (const [slotId, group] of bySlot) this.flushSlot(slotId, group, now);
+  }
+
+  /**
+   * 即时通道的一次 flush（2026-12-03 同一时段合并）。
+   *
+   * 分两层：
+   *  1. 到点即发的（用户提醒/闹钟、critical）逐条走，不等待、不合并；
+   *  2. Agent 自发消息：把同 actor「正在合并窗口里等着」的兄弟也一起取出来，
+   *     多条拼成一条正文再走一次裁决——离线积压后的七八条会变成一条。
+   *
+   * 合并只拼接现成话术，不叫 LLM 重写；按钮/详情跟随主提案（一次开口只承载
+   * 一组拍板项）。
+   */
+  private flushImmediate(
+    due: ProactiveProposal[],
+    pending: ProactiveProposal[],
+    now: number,
+  ): void {
+    if (due.length === 0) return;
+    const byActor = new Map<string, ProactiveProposal[]>();
+    for (const p of due) {
+      const list = byActor.get(p.actorId) ?? [];
+      list.push(p);
+      byActor.set(p.actorId, list);
+    }
+    const heldRegular = pending.filter(
+      (p) => !p.slotId && p.mergeHold === true && !isEssentialProactive(p),
+    );
+    for (const [actorId, group] of byActor) {
+      // 用户点名要的触达：逐条即时，和其他消息不合并
+      for (const p of group) if (isEssentialProactive(p)) this.decide(p, now);
+      const regular = group.filter((p) => !isEssentialProactive(p));
+      if (regular.length === 0) continue;
+      const window = this.deps.governor.mergeWindowMsOf(actorId);
+      // 同一等待窗口内的兄弟（还没到点也算）：它们本来就在等合并，一起取走
+      const siblings = heldRegular.filter(
+        (p) =>
+          p.actorId === actorId &&
+          !regular.some((x) => x.dedupKey === p.dedupKey) &&
+          (p.deliverAfter ?? 0) <= now + window,
+      );
+      const all = [...regular, ...siblings];
+      if (all.length === 1) {
+        this.decide(all[0]!, now);
+        continue;
+      }
+      const sorted = [...all].sort(
+        (a, b) =>
+          (IMPORTANCE_RANK[a.importance] ?? 9) - (IMPORTANCE_RANK[b.importance] ?? 9) ||
+          a.createdAt - b.createdAt,
+      );
+      const host = sorted[0]!;
+      const rest = sorted.slice(1);
+      for (const r of rest) {
+        this.store.take(r.dedupKey);
+        this.store.markDelivered(r.dedupKey, now);
+        this.store.logDecision({
+          proposal: r,
+          verdict: "merged",
+          reasonChain: [`burst_merge:${all.length} → ${host.dedupKey}`],
+        });
+      }
+      const merged = mergeIntoSlotText(host, rest);
+      // 合并后已到点：清掉等待标记，按一条投递（总量只记一条）
+      this.decide({ ...merged, deliverAfter: undefined, mergeHold: undefined }, now);
+    }
   }
 
   /**
@@ -484,7 +575,9 @@ export class ProactivePipeline {
   ): boolean {
     const prev = this.deps.outcomes.findByDeliveryId(deliveryId);
     if (!prev) return false;
-    const at = Date.now();
+    // 与投递/裁决同一时钟：测试注入的时间轴要贯穿到回执，否则「今天吃的药」
+    // 会被记到真实墙上日期的另一本账里。
+    const at = this.deps.nowFn?.() ?? Date.now();
     const surface = normalizeSurface(meta?.surface);
     this.deps.outcomes.record({
       ...prev,
@@ -623,10 +716,9 @@ export class ProactivePipeline {
           });
           if (intent) {
             intentId = intent.intentId;
-            // withOpenChat（2026-11-30 §4.4）：厂商通知渲染不出按钮，点开进的是决策
-            // 半屏页——页上除了那两个执行按钮，还要留一个「打开对话」的出口。
-            // 这枚动作与那两个走同一条 execute 链路（同一套签发/幂等/审计）。
-            actionIntent = intentService.renderForClient(intent, { withOpenChat: true });
+            // 点开通知只回对话界面（2026-12-03）：动作视图就是通知栏那一批，
+            // 不再额外签发「打开对话」出口（底部半屏页已删除）。
+            actionIntent = intentService.renderForClient(intent);
           }
         } catch (err) {
           console.log(`[ProactivePipeline] 离线推送动作意图签发失败（忽略）kind=${p.kind}: ${err}`);
@@ -643,6 +735,8 @@ export class ProactivePipeline {
           deliveryId,
           // 透传写穿的本地消息 id：同一件事重试多次也只落一条
           stableKey: p.dedupKey,
+          // 本管道已在下方自行写回对话线程/WAL，统一推送出口不再重复留痕
+          skipChatMirror: true,
           ...(intentId ? { intentId } : {}),
           ...(actionIntent ? { actionIntent } : {}),
         })
@@ -655,35 +749,14 @@ export class ProactivePipeline {
           this.store.take(p.dedupKey);
           this.pushRetries.delete(p.dedupKey);
           this.store.markDelivered(p.dedupKey, clock());
-          // 对话留底（2026-11-25 用户拍板）：系统推送是离线时主出口，但此前的
-          // 结果是「推完对话里什么都不留」——点开通知只看得到主界面、找不到内容。
-          // 这里把同一条正文落成主会话轮次（userText 空 + assistantText），
-          // /api/chat-data/history?full=1 回填后对话里就是同一条消息。
-          // 只在推送成功时写一次：在线直投由客户端本地持久化，两端各写会重复。
-          const keptText = String(p.directText ?? p.summary ?? p.title ?? "").trim();
-          if (keptText) {
-            const append =
-              this.deps.transcriptAppend ??
-              ((entry: TurnWalEntry) => getTurnWalService().append(entry));
-            void Promise.resolve(
-              append({
-                ts: new Date(clock()).toISOString(),
-                actorId: p.actorId,
-                userText: "",
-                assistantText: keptText,
-                messageId: `proactive-${p.proposalId}`,
-                context: "main",
-              }),
-            ).catch((err) => {
-              console.log(
-                `[ProactivePipeline] 离线推送对话留底失败（忽略）kind=${p.kind}: ${err}`,
-              );
-            });
-          }
           // 手机推送真的送达 → 读走的发现此刻结算成消费（否则会随预留到期释放、被再合并一遍）
           if (this.deps.discovery && p.findingFingerprints?.length) {
             this.deps.discovery.settle(p.findingFingerprints, "delivered");
           }
+          // 推送成功 = 用户真的收到了这条：写回对话线程 + WAL（统一留痕出口）。
+          // 只在成功时写一次；重试与灰区补推不重复记。总量额度也只在真正送达时计。
+          this.recordSpoken(p, String(p.directText ?? p.summary ?? p.title ?? ""));
+          if (!isEssentialProactive(p)) this.deps.governor.recordAgentMessage(p.actorId);
           this.deps.outcomes.record({
             deliveryId,
             actorId: p.actorId,
@@ -914,9 +987,10 @@ export class ProactivePipeline {
     const delivered = this.dispatch(p);
     const mobileOnline = this.deps.isMobileOnline?.(p.actorId) ?? true;
     if (delivered && mobileOnline) return { delivered, pushed: false };
-    const grade = this.deps.phoneGradeOf?.(p.actorId);
-    const phoneAway = !grade || grade.grade === "phone_away";
-    if (!phoneAway) return { delivered, pushed: false };
+    // 判定口径（2026-12-03 修正）：手机是否在线只看**WS 连接**，不再看手机状态档。
+    // 手机状态（phone_active/recent）是客户端上报的、最长 30 分钟才过期；App 被杀
+    // 或断网时它可能还停在 phone_active，旧逻辑据此跳过推送 → 桌面收到了、手机
+    // 实际什么都没收到。WS 都断了，推送就是唯一出口，必须发。
     if (delivered) {
       // 灰区：桌面收到了，手机没收到 → 一次性补推（不重试，不进队列）
       this.coverMobilePush(p, "gray_zone");
@@ -930,8 +1004,8 @@ export class ProactivePipeline {
   /**
    * 灰区一次性补推（桌面已收到、手机离线）：与 attemptOfflinePush 的区别是
    * **不碰待发区**——失败记日志即丢（与 task-completion-push 同一口径），重试
-   * 会在下次仲裁时把已送达桌面的正文重投一遍。推送成功同样落对话留底，
-   * 手机端打开 App 时历史里看得到同一条。
+   * 会在下次仲裁时把已送达桌面的正文重投一遍。对话线程/WAL 留痕已由 dispatch
+   * 成功时的 recordSpoken 完成，补推不再重复写（同一句话不落两条）。
    */
   private coverMobilePush(p: ProactiveProposal, why: string): void {
     const push = this.deps.mobilePush;
@@ -947,6 +1021,8 @@ export class ProactivePipeline {
         kind: p.kind,
         deliveryId,
         stableKey: `cover:${p.dedupKey}`,
+        // 灰区补推：正文已在 dispatch 时写回对话线程（WAL 由本方法下方补写）
+        skipChatMirror: true,
       })
       .then((result) => {
         if (!result.ok) {
@@ -955,24 +1031,8 @@ export class ProactivePipeline {
           );
           return;
         }
-        const keptText = String(p.directText ?? p.summary ?? p.title ?? "").trim();
-        if (keptText) {
-          const append =
-            this.deps.transcriptAppend ??
-            ((entry: TurnWalEntry) => getTurnWalService().append(entry));
-          void Promise.resolve(
-            append({
-              ts: new Date(clock()).toISOString(),
-              actorId: p.actorId,
-              userText: "",
-              assistantText: keptText,
-              messageId: `proactive-cover-${p.proposalId}`,
-              context: "main",
-            }),
-          ).catch(() => {
-            /* 留底失败不影响主链路 */
-          });
-        }
+        // 正文已在 dispatch 成功时由 recordSpoken 写回线程 + WAL；补推只是同一句话
+        // 的第二次触达，不再重复留痕（否则聊天记录/上下文各多一条）。
         console.log(
           `[ProactivePipeline] 灰区补推已送达 kind=${p.kind} provider=${result.provider} actor=${p.actorId}`,
         );
@@ -1002,12 +1062,10 @@ export class ProactivePipeline {
           this.registerProposalConfirmationIfNeeded(p, decision);
           disposition = "delivered";
           // 灰区覆盖（出口统一 2026-12-01）：投递成功 ≠ 手机收到。桌面收到、
-          // 手机离线且人不在手机上时补一次系统推送——与普通回复的镜像行为对齐。
+          // 手机 WS 不在线时补一次系统推送——手机状态档可能滞后 30 分钟，不能拿它
+          // 当「手机能收到」的证据（2026-12-03 修正，见 speakDirect 注释）。
           const mobileOnline = this.deps.isMobileOnline?.(p.actorId) ?? true;
-          if (!mobileOnline) {
-            const grade = this.deps.phoneGradeOf?.(p.actorId);
-            if (!grade || grade.grade === "phone_away") this.coverMobilePush(p, "decided_delivered");
-          }
+          if (!mobileOnline) this.coverMobilePush(p, "decided_delivered");
         } else {
           // 竞态：仲裁时设备在线、发送时已全部掉线 → 保留待发区稍后重试（重连即达）
           this.store.reschedule(p.dedupKey, (this.deps.nowFn?.() ?? Date.now()) + DELIVERY_RETRY_MS);
@@ -1149,6 +1207,43 @@ export class ProactivePipeline {
    * speak 兜底（装配层 → hub 直达车道模板直投，零 LLM）。投递失败（两端都不在线）
    * 返回 false，由 decide 改判重试——预算计数与 outcome 都只在真正送达后记录。
    */
+  /**
+   * 主动消息留痕（2026-12-03）：只在「正文确实说出去」之后调用一次。
+   * 投递失败/重试/灰区补推都不该重复记（补推是同一句话的第二次触达）。
+   */
+  private recordSpoken(p: ProactiveProposal, text: string | undefined): void {
+    const body = String(text ?? "").trim();
+    if (!body) return;
+    // 对话线程（模型上下文）+ 状态板（pulse 复审素材）
+    try {
+      this.deps.onSpoken?.(p, body);
+    } catch (err) {
+      // 留痕失败不影响投递主链路（下一轮模型看不到这句话，但用户已经收到了）
+      console.log(`[ProactivePipeline] 主动消息留痕失败（忽略）kind=${p.kind}: ${err}`);
+    }
+    // WAL 聊天记录（客户端换设备 / 重装后 ?full=1 反解）：用户定调——只要这条
+    // 主动消息真的触达了（WS 气泡或系统弹窗），聊天记录里就必须能翻到。
+    try {
+      const append =
+        this.deps.transcriptAppend ??
+        ((entry: TurnWalEntry) => getTurnWalService().append(entry));
+      void Promise.resolve(
+        append({
+          ts: new Date(this.deps.nowFn?.() ?? Date.now()).toISOString(),
+          actorId: p.actorId,
+          userText: "",
+          assistantText: body,
+          messageId: `proactive-${p.proposalId}`,
+          context: "main",
+        }),
+      ).catch((err) => {
+        console.log(`[ProactivePipeline] 主动消息 WAL 留痕失败（忽略）kind=${p.kind}: ${err}`);
+      });
+    } catch (err) {
+      console.log(`[ProactivePipeline] 主动消息 WAL 留痕异常（忽略）kind=${p.kind}: ${err}`);
+    }
+  }
+
   private dispatch(p: ProactiveProposal): boolean {
     if (p.directText) {
       // 正文在 submitProposal 里已经过 openMouth 闸；本方法是**唯一**被授权把正文投出去的
@@ -1172,6 +1267,9 @@ export class ProactivePipeline {
       });
       // 冷却记账与裁决同键：跟进类按这件事（dedupKey）记，不同事件互不占冷却
       if (p.tier === "social") this.deps.governor.record(p.actorId, p.kind, undefined, "social", p.dedupKey);
+      // 每日总量计数（2026-12-03）：只算 Agent 自发消息；用户自己的提醒/闹钟不计。
+      // 同一时段合并后只投递一次，因此也只计一条。
+      if (!isEssentialProactive(p)) this.deps.governor.recordAgentMessage(p.actorId);
       // critical 提案挂起升级链（送达 ≠ 被看到；fire-and-forget 不影响投递主链路）
       if (p.importance === "critical" && this.deps.escalate) {
         try {
@@ -1180,6 +1278,7 @@ export class ProactivePipeline {
           console.log(`[ProactivePipeline] 升级钩子失败（忽略）kind=${p.kind}: ${err}`);
         }
       }
+      this.recordSpoken(p, String(p.directText));
       return true;
     }
     this.deps.speak?.(p);
@@ -1195,10 +1294,15 @@ export class ProactivePipeline {
     const last = this.deps.lastConversationAt
       ? this.deps.lastConversationAt(p.actorId)
       : this.deps.presence.lastActivityAt(p.actorId);
+    // 用户点名要的触达（提醒/闹钟/临会/critical）豁免每日总量闸
+    const essential = isEssentialProactive(p);
     return {
       now,
       presence,
+      essential,
       inConversation: presence === "active" && last !== null && now - last <= IN_CONVERSATION_WINDOW_MS,
+      agentCanTrigger: (importance) =>
+        this.deps.governor.canDeliverAgentMessage(p.actorId, importance, { essential, now: new Date(now) }),
       isSuppressed: (actorId, kind, text) => this.deps.suppression.isSuppressed(actorId, kind, text),
       // 用户活跃（在设备前）时告知频控：静默时段的低打扰消息不算惊扰（见 arbitrate）
       // tier=social：走社交类独立日预算（不和事务类抢额度，见 FrequencyGovernor）

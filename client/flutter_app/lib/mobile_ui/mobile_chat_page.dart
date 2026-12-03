@@ -8,6 +8,7 @@ import "../core/widgets/selected_builder.dart";
 import "../core/config/api_config.dart";
 import "../core/config/media_url.dart";
 import "../core/models/chat_models.dart";
+import "../core/models/notify_action.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/side_chat_api.dart";
 import "../core/theme/app_typography.dart";
@@ -16,6 +17,7 @@ import "../core/vision/vision_user_limits.dart";
 import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/agent_action_choice_card.dart";
 import "../features/chat/agent_result_card.dart";
+import "../features/chat/digital_human_avatar_visual.dart";
 import "../features/chat/evening_digest_card.dart";
 import "../features/chat/image_preview_panel.dart";
 import "../features/chat/local_media_store.dart";
@@ -33,6 +35,13 @@ import "mobile_theme.dart";
 import "mobile_top_agent_name.dart";
 import "mobile_top_entry_button.dart";
 import "proactive_why_sheet.dart";
+
+/// 手机对话页顶栏高度（2026-12-03）：名字胶囊上方新增数字人圆框，
+/// 原 84 放不下「圆框 + 名字」两层，抬到 128（状态栏在 AppBar 内另加）。
+const double _kMobileTopBarHeight = 128;
+
+/// 顶栏数字人圆框直径：与桌面端浮层同尺寸（78），保证两端同一个形象观感。
+const double _kMobileDigitalHumanSize = 78;
 
 /// 连接横幅的展示态（纯函数，便于单测锁死「首连不报断开」）。
 ///
@@ -165,7 +174,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
       // 那块就露出引擎黑底，看起来像「一条黑框把菜单和名字框住」。
       extendBodyBehindAppBar: true,
       appBar: PreferredSize(
-        preferredSize: const Size.fromHeight(84),
+        preferredSize: const Size.fromHeight(_kMobileTopBarHeight),
         child: SelectedBuilder(
           listenable: _controller,
           select: () => (_controller.isSideChatActive, _controller.activeSideTitle, _controller.activityLabel),
@@ -209,14 +218,14 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 顶部半影遮罩渐变（2026-12-01 定稿，照搬电脑端
-  /// chat_page.dart::_listTopFadeMaskShader）：顶边 alpha 0 → 名字胶囊
-  /// 底边恢复实色。dstIn 只乘 alpha，深/浅色主题行为一致；纯静态、与
-  /// 滚动状态无关。物理高度 = 状态栏（padding.top）+ toolbar 内名字底边
-  /// （≈56px），刚好从屏幕顶端淡出到名字组件底部。
+  /// 顶部半影遮罩渐变（2026-12-03 调整）：顶边 alpha 0 → 名字胶囊底边恢复
+  /// 实色。dstIn 只乘 alpha，深/浅色主题行为一致；纯静态、与滚动状态无关。
+  /// 物理高度 = 状态栏 + 顶栏内名字底边（新顶栏 118 - 底部留白 ≈ 106）。
   Shader _topFadeMaskShader(Rect bounds) {
     final double h = bounds.height;
-    final double fadePx = MediaQuery.paddingOf(context).top + 56;
+    final double fadePx = MediaQuery.paddingOf(context).top +
+        _kMobileTopBarHeight -
+        12;
     return LinearGradient(
       begin: Alignment.topCenter,
       end: Alignment.bottomCenter,
@@ -445,7 +454,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       scrolledUnderElevation: 0,
-      toolbarHeight: 84,
+      toolbarHeight: _kMobileTopBarHeight,
       centerTitle: true,
       titleSpacing: 0,
       leadingWidth: 60,
@@ -476,9 +485,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 手机端顶栏名字（2026-12-01 定稿）：带框胶囊由独立组件
-  /// [MobileTopAgentName] 渲染、在 AppBar 里居中，**恒常驻全清晰**
-  /// （不随滚动隐藏——渐隐只属于消息列表顶部的静态渐变遮罩）。
+  /// 手机端顶栏（2026-12-03）：**数字人透明圆框在上、名字胶囊在下**，
+  /// 圆框即「小豆」式常驻形象（WebRTC 实时驱动，绿幕抠像后圆外全透明）。
+  /// 名字胶囊仍是独立组件 [MobileTopAgentName]，恒常驻全清晰。
   Widget _buildTitle(BuildContext context) {
     return ValueListenableBuilder<String?>(
       valueListenable: AgentNameStore.instance.name,
@@ -489,15 +498,33 @@ class _MobileChatPageState extends State<MobileChatPage> {
             ? (sideName == "新旁聊" ? "" : sideName)
             : agentName;
         final String title = _controller.activityLabel ?? idleTitle;
-        if (title.isEmpty) return const SizedBox.shrink();
-        // 2026-12-01：只有「主会话且不在活动标签态」时，名字才能点进 Agent
-        // 专属页——旁聊名、活动标签（正在搜索…）都不是这个 agent 本身，
-        // 点进去会指错对象，所以那两种态保持纯展示。
+        // 只有「主会话且不在活动标签态」时，名字/圆框才能点进 Agent 专属页。
         final bool openable =
             !_controller.isSideChatActive && _controller.activityLabel == null;
-        return MobileTopAgentName(
-          title: title,
-          onTap: openable ? () => _openAgentHome(agentName) : null,
+        final VoidCallback? onTap =
+            openable ? () => _openAgentHome(agentName) : null;
+        final Widget avatar = Semantics(
+          button: openable,
+          label: "打开 Agent 主页",
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: const DigitalHumanAvatarVisual(
+              key: ValueKey<String>("mobile-dh-top"),
+              circleSize: _kMobileDigitalHumanSize,
+              clipInsideCircle: true,
+              blur: 5,
+            ),
+          ),
+        );
+        if (title.isEmpty) return avatar;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            avatar,
+            const SizedBox(height: 2),
+            MobileTopAgentName(title: title, onTap: onTap),
+          ],
         );
       },
     );
@@ -1582,20 +1609,30 @@ class _MobileChatPageState extends State<MobileChatPage> {
             // 助手消息：复用桌面端同一共享渲染器，保证卡片 / 图文交错 /
             // [RENDER_AS] 标记等结构化内容与桌面端渲染效果完全一致；
             // 正文整泡落屏，不做打字机逐字 reveal（2026-11-10 下线）。
-            : _AssistantBody(
-                message: m,
-                cs: Theme.of(context).colorScheme,
-                // 卡片动作：带 messageId 交给控制器——有 cardAction 的按钮走
-                // card.action（只换这张卡，不产生消息），其余仍走
-                // chat.user_action（与桌面端 _handleCardAction 同协议）。
-                onUserAction: (AgentResultAction action,
-                        {required AgentResultData cardData}) =>
-                    _controller.sendCardAction(
-                  action,
-                  cardData: cardData,
-                  messageId: m.messageId,
-                ),
-                excludeCardTypes: excludeCardTypes,
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _AssistantBody(
+                    message: m,
+                    cs: Theme.of(context).colorScheme,
+                    // 卡片动作：带 messageId 交给控制器——有 cardAction 的按钮走
+                    // card.action（只换这张卡，不产生消息），其余仍走
+                    // chat.user_action（与桌面端 _handleCardAction 同协议）。
+                    onUserAction: (AgentResultAction action,
+                            {required AgentResultData cardData}) =>
+                        _controller.sendCardAction(
+                      action,
+                      cardData: cardData,
+                      messageId: m.messageId,
+                    ),
+                    excludeCardTypes: excludeCardTypes,
+                  ),
+                  // 主动消息的动作按钮直接内联在气泡里（2026-12-03）：不再用
+                  // 底部半屏页承载，和正常对话一样留在对话流里点。
+                  if ((m.notifyActions ?? const <NotifyAction>[]).isNotEmpty)
+                    _buildBubbleActions(context, m, p),
+                ],
               ),
       ),
     );
@@ -1609,6 +1646,82 @@ class _MobileChatPageState extends State<MobileChatPage> {
       )),
       child: bubbleShell,
     );
+  }
+
+  /// 主动消息的内联动作按钮（2026-12-03 用户定调）。
+  ///
+  /// 与通知栏按钮同一 actionId + 同一枚 token；点完由控制器撤掉按钮并落一条
+  /// 回执气泡，和正常对话的操作反馈一致，不再弹出底部半屏页。
+  Widget _buildBubbleActions(
+      BuildContext context, ChatMessage m, MobilePalette p) {
+    final List<NotifyAction> actions =
+        (m.notifyActions ?? const <NotifyAction>[]).take(2).toList();
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: <Widget>[
+          for (final NotifyAction action in actions)
+            OutlinedButton(
+              onPressed: () => unawaited(_handleBubbleAction(action)),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: p.assistantBubbleText,
+                side: BorderSide(
+                  color: p.assistantBubbleText.withValues(alpha: 0.28),
+                ),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(18),
+                ),
+              ),
+              child: Text(
+                action.label,
+                style: const TextStyle(fontSize: 13),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 点气泡上的动作按钮：需要补一句的动作先弹输入框，再交给控制器执行。
+  Future<void> _handleBubbleAction(NotifyAction action) async {
+    String input = "";
+    if (action.needsInput) {
+      final String? typed = await showDialog<String>(
+        context: context,
+        builder: (BuildContext ctx) {
+          final TextEditingController controller = TextEditingController();
+          return AlertDialog(
+            title: Text(action.inputLabel ?? action.label),
+            content: TextField(
+              controller: controller,
+              autofocus: true,
+              maxLines: 3,
+              decoration: const InputDecoration(hintText: "写一句再按确认"),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text("取消"),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(controller.text),
+                child: const Text("确认"),
+              ),
+            ],
+          );
+        },
+      );
+      if (!mounted || typed == null || typed.trim().isEmpty) return;
+      input = typed.trim();
+    }
+    await _controller.runNotifyAction(action, input: input);
   }
 
   /// 「以后少一点」的落点：既有设置页的「主动性」分区（三档频率唯一真源，

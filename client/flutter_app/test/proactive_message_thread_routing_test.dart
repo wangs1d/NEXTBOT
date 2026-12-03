@@ -204,14 +204,11 @@ void main() {
     };
   }
 
-  test("补投重放同一条消息：只落一泡、决策页只弹一次", () async {
+  test("补投重放同一条消息：只落一泡", () async {
     final EmptyHistoryStoreForTest store = EmptyHistoryStoreForTest();
     final MobileChatController c = await controllerInSideChat(store);
     addTearDown(c.dispose);
     await waitHistoryReady(c);
-
-    int sheets = 0;
-    c.onDecisionRequest = (_) => sheets++;
 
     final Map<String, dynamic> payload = vendorPushReplayPayload(
       messageId: "proactive-dp_replay_1",
@@ -234,10 +231,9 @@ void main() {
       1,
       reason: "同一条 messageId 补投两次只能有一个气泡",
     );
-    expect(sheets, 1, reason: "补投重放不能让决策半屏页跟着重放");
   });
 
-  test("补投命中已有气泡（历史不存按钮）：按钮回挂、决策页不再弹", () async {
+  test("补投命中已有气泡（历史不存按钮）：按钮回挂到气泡", () async {
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     final _PreloadedHistoryStoreForTest store = _PreloadedHistoryStoreForTest(
       <ChatMessage>[
@@ -255,9 +251,6 @@ void main() {
         MobileChatController(wsBaseUrl: wsUrl(), historyStore: store);
     addTearDown(c.dispose);
     await waitHistoryReady(c);
-
-    int sheets = 0;
-    c.onDecisionRequest = (_) => sheets++;
 
     c.debugHandleWsEvent(<String, dynamic>{
       "type": "agent.proactive_message",
@@ -279,6 +272,5 @@ void main() {
       <String>["去过了", "改天吧"],
       reason: "未过期决策的按钮要回挂到旧气泡，不能静默失效",
     );
-    expect(sheets, 0, reason: "已见过的卡片不再弹半屏页");
   });
 }

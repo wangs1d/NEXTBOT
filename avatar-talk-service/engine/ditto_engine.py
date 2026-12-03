@@ -143,6 +143,49 @@ IDLE_SACC_MAX_DEG = 13.0        # 注视转移扫视幅度（°）
 IDLE_SACC_GAIN = 1.0            # 扫视 exp 注入总增益
 IDLE_BREATH_SCALE = 0.004       # 呼吸的 scale 起伏（胸廓/整体轻微起伏）
 IDLE_BLINK_LONG_EVERY = (6, 12) # 平均每 6-12 次眨眼掺一次长眨眼（闭眼 ~1s）
+# 眨眼基础间隔（帧，25fps）：折算 90~150 帧 = 3.6~6.0s，约 12~16 次/分。
+# 真人静息眨眼率约 15~20 次/分，读屏时会降到 10 左右；原先 60~100 帧
+# （2.4~4.0s＝≈20 次/分）实测偏快，用户反馈「眨眼太频繁」，故整体放慢。
+IDLE_BLINK_GAP_FRAMES = (90, 150)
+# 注视转移时补眨眼的概率与最小间隔：真人换注视点常伴随眨眼，但不是每次。
+# 原来每次都补，叠加注视转移的高频（1.2~3.5s 一次）把眨眼率顶到 ~25 次/分。
+IDLE_LOOK_BLINK_P = 0.18         # 注视转移补眨眼的概率
+IDLE_BLINK_MIN_GAP_S = 2.2       # 两次眨眼最短间隔（秒），防止撞在一起
+
+# ── 空闲唤醒模型（2026-12-02）──
+# 问题：空闲态此前是「开环」的——无论刚说完、人走开十分钟、还是没人理，
+# 画面统计分布完全一样；各通道（呼吸/注视/表情/唇姿/眨眼）各自独立抽随机，
+# 像一组并行噪声，而不是「一个人」。
+# 做法：一个慢变量 awake ∈ [0,1] 由空闲时长指数衰减，刚说完/刚被打断时
+# 被抬起；所有空闲通道从它取参数（幅度/频率/概率），于是通道之间同源，
+# 呈现「人在、走神、回神」的阶段变化，而不是均匀噪声。
+# 只在 listen/think 都关闭（纯 idle）时推进；listening/thinking 不受影响。
+IDLE_AWAKE_TAU = 42.0        # 空闲唤醒衰减时间常数（秒）
+IDLE_AWAKE_HOOK_SEC = 8.0    # 说完/被打断后的保持段：这段时间唤醒不衰减
+IDLE_AWAKE_FLOOR = 0.18      # 衰减下界：彻底走神也留一点点（全 0 会显得「死」）
+# 回神：低唤醒持续够久后，眼睛先回镜头、头再跟上，落地时补一次眨眼。
+# 这是「他注意到你了」的唯一主动事件，也是活人感最强的一笔。
+IDLE_RETURN_SEC = (30.0, 70.0)   # 进入走神区间后隔多久回神（每次重抽）
+# 回神门限：awake 衰减到「明显走神」区间才进入可能回神的状态。
+# 按 TAU=42/HOOK=8 的衰减曲线，0.42 ≈ 空闲 60s（正好是人对视的舒服间隔）。
+IDLE_RETURN_AWAKE = 0.42
+IDLE_RETURN_NEXT_SEC = (70.0, 165.0)   # 两次回神之间的最短间隔（稀疏事件，别显得焦躁）
+IDLE_RETURN_HOLD = (2.5, 6.0)    # 回神后「看着镜头」的停留时长（秒），之后重新放空
+# 叹气：低唤醒长时间静坐后的自主呼吸事件（纯 scale 层，不走 LMDM）
+IDLE_SIGH_SEC = (40.0, 95.0)     # 低唤醒后隔多久叹一次（每次重抽）
+IDLE_SIGH_DUR = (1.6, 2.6)       # 单次叹气时长（秒）
+IDLE_SIGH_GAIN = 1.9             # 叹气时呼吸 scale 的相对起伏（1.0 = 正常幅度）
+# 空闲行为（回神/叹气）结束后，实时渲染再多留一会儿的余量（秒）：
+# 让落地眨眼完整播完，不被预烘焙池中途裁掉（池侧读 idle_busy_until）。
+IDLE_BUSY_SETTLE_S = 2.0
+# 眨眼间隔随唤醒度缩放：走神时眨眼变慢（真人专注/放空都会压低眨眼率）
+IDLE_BLINK_SCALE_MIN = 1.55      # awake=0 时眨眼间隔拉长到 1.55×
+# ── 幅度硬约束（Ditto 是 2D 单图驱动，大角度会放大侧脸形变与嘴部歪斜）──
+# 空闲的所有动作都必须是「微动」：能看出来，但不能大。这几个值是上限，
+# 改动前请确认不会让五官超出 source 图能自然形变的范围。
+IDLE_GAZE_YAW_MAX = 2.2          # 随机注视的 yaw 上限（°），原设计值，不放宽
+IDLE_DRIFT_HOLD = 0.6            # 走神时注视停留时长的额外放大（只拉长、不加大角度）
+IDLE_LOOK_SHARE_MAX = 0.70       # 头部跟随视线的比例上限（眼先动、头后跟）
 
 # ── 眨眼唇稳（2026-11-30）──
 # 挖帧眨眼表的闭眼关键点几何会经 warp 网络/解码器在整张中脸生成「挤眼笑」：
@@ -388,6 +431,27 @@ def _mask_png_bytes(mask: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def _cutout_png_bytes(rgb: np.ndarray, mask: np.ndarray) -> bytes:
+    """渲染中性帧 × 人物蒙版 → 透明 PNG（静态兜底用的「抠好的图」）。
+
+    只在注册/换头像时算一次并随注册缓存落盘：客户端静态层直接显示它，
+    打开面板不再重复抠图，也不会先闪一张带原始背景的图。
+    """
+    rgb_u8 = (np.ascontiguousarray(np.clip(rgb, 0, 255).astype(np.uint8))
+              if rgb.dtype != np.uint8
+              else np.ascontiguousarray(rgb))
+    h, w = rgb_u8.shape[:2]
+    m = mask
+    if m.shape[0] != h or m.shape[1] != w:
+        m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+    bgr = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR)
+    bgra = np.dstack([bgr, m])
+    ok, buf = cv2.imencode(".png", bgra, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+    if not ok:
+        raise RuntimeError("cutout png 编码失败")
+    return buf.tobytes()
+
+
 class _BehaviorSched:
     """单通道拟人行为调度器（2026-11-29 设计原则落地）。
 
@@ -407,6 +471,11 @@ class _BehaviorSched:
                       "brow": .18, "smile": .10, "still": .18},
         "thinking": {"nod": .00, "tilt": .18, "gaze_away": .32,
                      "brow": .12, "smile": .00, "still": .38},
+        # 空闲（2026-12-02）：此前没有 idle 曲目，空闲态完全不经过调度器。
+        # 空闲的人不点头、不对着空气笑；以静默 + 侧倾 + 视线漂移为主，
+        # 偶有轻微的挑眉/抿嘴（自己想到什么的那种「微表情」）。
+        "idle": {"nod": .02, "tilt": .20, "gaze_away": .26,
+                 "brow": .10, "smile": .00, "still": .42},
     }
 
     def __init__(self):
@@ -416,6 +485,8 @@ class _BehaviorSched:
         self.dur = 0.0
         self.params = {}
         self._last = None
+        # 空闲唤醒度（只由引擎在纯 idle 时写入，见 _idle_awake_update）
+        self.awake = 1.0
 
     def _pick(self, t: float, state: str):
         weights = self.WEIGHTS.get(state)
@@ -452,6 +523,15 @@ class _BehaviorSched:
             self.dur = random.uniform(2.0, 3.5)
         else:   # still
             self.dur = random.uniform(1.5, 4.0)
+        # 唤醒度调制（2026-12-02）：走神时动作变轻、变少、拖得更长。
+        # 只乘幅度/拉长时长，不改变行为语义（点头还是点头，不会变成别的动作）。
+        if state == "idle":
+            aw = float(getattr(self, "awake", 1.0))
+            amp_k = 0.55 + 0.45 * aw
+            for k in ("amp", "side", "yaw", "pitch", "w"):
+                if k in p:
+                    p[k] *= amp_k
+            self.dur *= 1.0 + 0.5 * (1.0 - aw)
 
     def gaze_target(self):
         """gaze_away 行为进行中时返回 (yaw°, pitch°) 注视目标，否则 None。"""
@@ -712,11 +792,26 @@ class DittoEngine:
         self._sacc_dur = 0.1
         self._sacc_next = 0.0
         self._force_blink_at = None      # 扫视后强排一次眨眼的时间点
+        self._last_blink_at = 0.0        # 上一次眨眼的墙钟时刻（限制补眨眼的最小间隔）
         # 眨眼唇稳状态（见 BLINK_LIP_FIX_* 常量注释）
         self._blink_lip_fix = (os.getenv("AVATAR_BLINK_LIP_FIX") or "1") != "0"
         self._idle_prev_open = None      # 上一睁眼空闲帧（合成源，uint8 RGB）
         self._lip_fix_mask_cache = None  # 羽化掩码缓存（按帧尺寸）
         self._blink_lip_fix_logged = False
+        # ── 空闲唤醒模型（见 IDLE_AWAKE_* 常量注释）──
+        self._awake = 1.0                # 当前唤醒度 0..1
+        self._awake_t0 = None            # 本次「高唤醒」起算时刻（monotonic）
+        self._awake_t_min = None         # 上一次推进时传入的 t（None=首次；检测时间轴跳变）
+        self._return_not_before = 0.0    # 回神冷却截止（不早于此时刻再次回神）
+        self._return_at = 0.0            # 下一次回神的最早时刻（到点后随机退避触发）
+        self._return_until = 0.0         # 本次回神的「看着镜头」保持到此刻
+        self._sigh_not_before = 0.0
+        self._sigh_at = 0.0              # 下一次叹气的最早时刻
+        self._sigh_t0 = None             # 当前叹气起始时刻（None=没在叹气）
+        self._sigh_dur = 2.0
+        self._breath_boost = 1.0         # 当前呼吸 scale 倍数（叹气时放大）
+        self._idle_feel_cache = None
+        self._blink_gap_max = 0          # 眨眼表当前最大空档（帧），重排时用
         # 中性唇姿微漂移：微张/抿嘴（不含微笑方向，微笑由说话负责）
         self._lip_part_vec = None        # 唇部"张合方向"单位向量（来自 surprise 唇部差）
         self._lip_p = 0.0
@@ -816,6 +911,9 @@ class DittoEngine:
         self.person_mask = None
         self.mask_png = None
         self.mask_rev = 0
+        # 抠好的静态图（渲染中性帧 × 蒙版）：注册时算一次、随注册缓存落盘，
+        # 客户端静态层直接显示它，打开面板不再重抠、也不闪原背景图。
+        self.cutout_png = None
 
         # 与官方输出平均差低于 0.01/255，用于守住实时帧率。
         # 先触发官方 SpectralNorm 前向钩子生成归一化权重，再静态折叠。
@@ -983,9 +1081,12 @@ class DittoEngine:
         # 关键：渲染输出是 decoder 的固定方形裁剪区（512×512），不是整张源图，
         # 所以蒙版必须对「渲染出的中性帧」分割——天然与所有帧同坐标系。
         # 失败时置 None → /api/avatar/mask 404 → 客户端保持不透明（同旧行为）。
+        probe = None
+        cutout_dirty = False
         if cached and cached.get("person_mask") is not None:
             self.person_mask = cached["person_mask"]
             self.mask_png = cached.get("mask_png")
+            self.cutout_png = cached.get("cutout_png")
             self.mask_rev += 1
             _log(f"人物蒙版复用缓存 rev={self.mask_rev} "
                  f"person%={100 * float((self.person_mask > 127).mean()):.1f}")
@@ -994,22 +1095,38 @@ class DittoEngine:
                 probe = self.render_frame(self._neutral_motion())
                 self.person_mask = _compute_person_mask(probe)
                 self.mask_png = _mask_png_bytes(self.person_mask)
+                self.cutout_png = _cutout_png_bytes(probe, self.person_mask)
                 self.mask_rev += 1
+                cutout_dirty = True
                 _log(f"人物蒙版已更新 rev={self.mask_rev} "
                      f"person%={100 * float((self.person_mask > 127).mean()):.1f}")
             except Exception as exc:  # noqa: BLE001
                 self.person_mask = None
                 self.mask_png = None
+                self.cutout_png = None
                 _log(f"人物蒙版计算失败，背景保持不透明: {exc}")
 
-        if not cached:
-            # 首次注册：把整包产物落盘，下次服务重启直接命中
+        # 旧缓存（2026-12-03 之前注册的）没有 cutout：补渲一帧中性帧合成一次，
+        # 之后写回缓存 —— 抠图只在「换头像/首次注册」时发生一次，绝不逐次重抠。
+        if self.cutout_png is None and self.person_mask is not None:
+            try:
+                if probe is None:
+                    probe = self.render_frame(self._neutral_motion())
+                self.cutout_png = _cutout_png_bytes(probe, self.person_mask)
+                cutout_dirty = True
+                _log("抠图静态层已补算（旧版缓存没有 cutout）")
+            except Exception as exc:  # noqa: BLE001
+                _log(f"抠图静态层计算失败，静态兜底回落原图: {exc}")
+
+        if not cached or cutout_dirty:
+            # 首次注册 / 补算 cutout：把整包产物落盘，下次服务重启直接命中
             _avatar_cache_save(cache_key, {
                 "source_info": source_info,
                 "expr_basis": self._expr_basis,
                 "lip_part_vec": self._lip_part_vec,
                 "person_mask": self.person_mask,
                 "mask_png": self.mask_png,
+                "cutout_png": self.cutout_png,
             })
 
         self._last_motion = None
@@ -1063,16 +1180,22 @@ class DittoEngine:
         long_run = list(range(n_fast, n_fast + n_long))
         n = 3000
         lst: list[int] = []
+        gaps: list[int] = []          # 每次眨眼前的空档（帧），供唤醒度重排复用
         long_every = random.randint(*IDLE_BLINK_LONG_EVERY)
         count = 0
         while len(lst) < n:
-            lst.extend([0] * random.randint(60, 100))
+            gap = random.randint(*IDLE_BLINK_GAP_FRAMES)
+            gaps.append(gap)
+            lst.extend([0] * gap)
             count += 1
             lst.extend(long_run if count % long_every == 0 else normal)
             if count % long_every == 0:
                 long_every = random.randint(*IDLE_BLINK_LONG_EVERY)
         self.stitch.delta_eye_arr = ext
         self.stitch.delta_eye_idx_list = lst[:n]
+        self.stitch.delta_eye_idx_list_orig = lst[:n]   # 唤醒度重排的基准（原表）
+        self._blink_gaps = gaps
+        self._blink_gap_max = max(gaps) if gaps else IDLE_BLINK_GAP_FRAMES[1]
         _log(f"眨眼多样化表就绪（长眨眼比例 1/{long_every}±，总帧 {n}）")
 
     def _setup_a2m(self):
@@ -1332,6 +1455,22 @@ class DittoEngine:
             self._graft_left = self._graft_total
         else:
             self._graft = None
+        # 空闲唤醒只属于空闲：说话路径共用眨眼表与呼吸相位，这里复位，
+        # 保证 listening/thinking/speaking 的观感与改造前完全一致。
+        self._reset_idle_shared_state()
+
+    def _reset_idle_shared_state(self):
+        """把与说话共用的空闲调制复原（眨眼表缩放到 1.0、醒着、不叹气）。
+
+        只改「空闲调制」这一层：眨眼波形、呼吸相位、姿态接力都不动。
+        """
+        if abs(getattr(self, "_blink_scale", 1.0) - 1.0) >= 0.06:
+            self._blink_scale = 1.0
+            self._rebuild_blink_gaps(1.0)
+        self._awake = 1.0
+        self._beh.awake = 1.0
+        self._sigh_t0 = None
+        self._breath_boost = 1.0
 
     def _speech_gesture_ctrl(self, e: float, tm: float) -> dict:
         """说话运动增强（走官方 ctrl_motion 通路）：只放大 LMDM 自身的头动。
@@ -1363,6 +1502,241 @@ class DittoEngine:
             "alpha_yaw": actl,
             "alpha_roll": actl,
         }
+
+    # ── 空闲唤醒：慢变量 + 回神 + 叹气 ──
+    def poke_idle(self, reason: str = "speech_end"):
+        """把空闲唤醒度抬回高位（刚说完 / 刚被打断 / 用户刚有动作时调用）。
+
+        只影响之后的纯 idle 渲染，不触碰 listening/thinking/speaking 的任何
+        路径——它只是给「一个人的注意力」重新充电。
+        """
+        now = time.monotonic()
+        # 保持段内重复调用（连续 say_append 句间）只续期，不重抽事件节奏
+        in_hook = self._awake_t0 is not None and \
+            now - self._awake_t0 <= IDLE_AWAKE_HOOK_SEC + 1.0
+        self._awake = 1.0
+        self._awake_t0 = now
+        if in_hook:
+            return
+        self._return_not_before = now + random.uniform(*IDLE_RETURN_NEXT_SEC)
+        self._sigh_not_before = now + random.uniform(*IDLE_SIGH_SEC)
+        self._sigh_t0 = None
+        self._idle_feel_cache = (now, reason)
+
+    def idle_busy_until(self) -> float:
+        """空闲行为活跃到的时刻（monotonic）：推帧侧据此让预烘焙池让位。
+
+        返回 0 表示空闲行为已经安静下来、可以回池（GPU 归零）。窗口 =
+        当前行为结束 + 余量，保证「眼先动、头后跟、落地眨眼」整段都走实时
+        渲染，不被池里的固定画面切断。
+        """
+        now = time.monotonic()
+        until = 0.0
+        if self._sigh_t0 is not None:
+            until = max(until, self._sigh_t0 + self._sigh_dur)
+        if self._return_until > until and now < self._return_until:
+            until = self._return_until
+        if self._force_blink_at is not None and now < self._force_blink_at:
+            until = max(until, self._force_blink_at)
+        if until <= 0.0:
+            return 0.0
+        return until + IDLE_BUSY_SETTLE_S
+
+    @staticmethod
+    def _smoothstep(u: float) -> float:
+        u = min(1.0, max(0.0, u))
+        return u * u * (3 - 2 * u)
+
+    def idle_feel(self) -> dict:
+        """当前空闲观感参数（对外只读快照，供埋点/调试页显示）。"""
+        return {
+            "awake": round(self._awake, 3),
+            "sighing": self._sigh_t0 is not None,
+            "breath_boost": round(self._breath_boost, 2),
+            "beh": self._beh.name if not (self.listening or self.thinking) else None,
+        }
+
+    def _idle_awake_update(self, t: float):
+        """推进唤醒度（只在纯 idle：非 listening / 非 thinking 时调用）。
+
+        两次空闲之间 t 可能跳变（跨过一段说话/没客户端），此时不补算，
+        直接按「刚说完」起算——与 _idle_ensure 的重置口径一致。
+        """
+        now = time.monotonic()
+        # t 跳变 = 中间跨过了一段说话/没客户端：这是「刚刚安静下来」，
+        # 不补算这段衰减（与 _idle_ensure 的重置口径一致）。
+        # 不依赖 _idle_last_t（那是 _idle_ensure 的时钟），避免两个函数互相耦合。
+        if self._awake_t0 is None or self._awake_t_min is None \
+                or t < self._awake_t_min or t - self._awake_t_min > 1.0:
+            self._awake_t0 = now
+        self._awake_t_min = t
+        hook = IDLE_AWAKE_HOOK_SEC
+        secs = max(0.0, now - self._awake_t0 - hook)
+        aw = math.exp(-secs / IDLE_AWAKE_TAU)
+        self._awake = IDLE_AWAKE_FLOOR + (1.0 - IDLE_AWAKE_FLOOR) * aw
+        self._beh.awake = self._awake
+
+    def _idle_events(self, t: float):
+        """回神与叹气：两个非周期的自主事件（都由唤醒度门控）。
+
+        回神 = 眼睛先回镜头、头随后跟上、落地补一次眨眼（复用既有
+        _start_saccade / _look_head_* 延时 / _force_blink_at 机制）。
+        叹气 = 呼吸 scale 的一次单独起伏，不走 LMDM、不进说话路径。
+        """
+        now = time.monotonic()
+        low = self._awake <= IDLE_RETURN_AWAKE
+        # 状态化的「回神包络」：每次回神在 _return_until 之前保持「看着镜头」，
+        # 期间暂停随机注视转移（否则回不到位就被下一次 look 覆盖）。
+        returning = now < self._return_until
+
+        # ── 回神 ──
+        # _return_at 是「最早可回神时刻」，0 表示还没排期（进入走神区间时再抽）
+        if self._return_at <= 0.0 and low:
+            self._return_at = now + random.uniform(*IDLE_RETURN_SEC)
+        if low and not returning and self._return_at > 0.0 \
+                and now >= self._return_at and now >= self._return_not_before:
+            self._return_at = 0.0
+            # 冷却：两次回神之间至少隔 IDLE_RETURN_NEXT_SEC（比单次排期长得多，
+            # genome 上「回神」应是稀疏事件——否则人物显得焦躁、一直在瞄人）
+            self._return_not_before = now + random.uniform(*IDLE_RETURN_NEXT_SEC)
+            self._look_head_from = list(self._look_head_now)
+            self._look_head_to = [0.0, 0.0, 0.0]      # 三个轴都回中：看着镜头
+            self._look_head_t0 = t + random.uniform(0.18, 0.34)   # 眼先动，头后跟
+            # 回神是「主动转向镜头」：眼先跳、头随后回到中位。只是把已有
+            # 偏移平滑拉回 0（不会超出原始姿态），但时长仍要比随机注视慢，
+            # 避免出现「急转头」——2D 驱动下转得越快，形变越容易被看到。
+            self._look_head_dur = random.uniform(0.6, 0.9)
+            self._start_saccade([0.0, 0.0], t, random.uniform(0.06, 0.10))
+            self._force_blink_at = now + random.uniform(0.18, 0.34)
+            # 看到镜头后停留一段再重新放空（凝视时长每次重抽）
+            self._return_until = (self._look_head_t0 + self._look_head_dur
+                                  + random.uniform(*IDLE_RETURN_HOLD))
+            self._look_next = self._return_until + random.uniform(2.0, 5.0)
+            # 回神窗口内不抽新的微扫视；窗口结束后恢复（而不是永久推后）
+            self._sacc_next = self._return_until + random.uniform(0.3, 1.2)
+            # 回神是一次注意力事件：唤醒度抬到 0.55（不必回到刚说完那么高）。
+            # 反解 _awake_t0，让下一帧的衰减公式正好给出这个 awake：
+            #   awake = FLOOR + (1-FLOOR)·exp(-(now - t0 - HOOK)/TAU)
+            #   ⇒ now - t0 - HOOK = TAU·ln((1-FLOOR)/(awake-FLOOR))
+            #   ⇒ t0 = now - HOOK - TAU·ln((1-FLOOR)/(awake-FLOOR))
+            # awake ∈ (FLOOR, 1) ⇒ ln 为正 ⇒ t0 落在过去。
+            # 不改 _awake_t0 的话，下一帧公式会立刻把这次提振衰减掉。
+            self._awake = min(1.0, max(self._awake, 0.55))
+            self._beh.awake = self._awake
+            r = min(1.0 - 1e-4, max(1e-4, self._awake))
+            self._awake_t0 = now - IDLE_AWAKE_HOOK_SEC \
+                - IDLE_AWAKE_TAU * math.log(
+                    (1.0 - IDLE_AWAKE_FLOOR) / max(1e-6, r - IDLE_AWAKE_FLOOR))
+            self._telemetry_idle("return_camera")
+
+        # ── 叹气 ──
+        if self._sigh_t0 is not None:
+            u = (now - self._sigh_t0) / max(self._sigh_dur, 1e-3)
+            if u >= 1.0:
+                self._sigh_t0 = None
+                self._breath_boost = 1.0
+            else:
+                # 单峰包络：吸气抬升 → 呼气回落（r 曲线不等于正弦节拍）
+                k = math.sin(math.pi * u)
+                self._breath_boost = 1.0 + (IDLE_SIGH_GAIN - 1.0) * (k ** 0.7)
+        elif low:
+            if self._sigh_at <= 0.0:
+                self._sigh_at = now + random.uniform(*IDLE_SIGH_SEC)
+            if now >= self._sigh_at and now >= self._sigh_not_before:
+                self._sigh_t0 = now
+                self._sigh_dur = random.uniform(*IDLE_SIGH_DUR)
+                self._sigh_not_before = now + random.uniform(*IDLE_SIGH_SEC)
+                self._sigh_at = 0.0
+                self._telemetry_idle("sigh")
+
+    def _telemetry_idle(self, kind: str):
+        """空闲事件埋点：只在事件发生时报一次（不逐帧刷屏）。"""
+        try:
+            import json as _json
+
+            rec = {"src": "server", "kind": f"idle_{kind}",
+                   "awake": round(self._awake, 3),
+                   "idle_s": round(time.monotonic() - (self._awake_t0 or 0), 1)}
+            print(f"[idle-behavior] {_json.dumps(rec, ensure_ascii=False)}", flush=True)
+            tel = getattr(self, "_idle_tel", None)
+            if callable(tel):
+                tel(rec)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _maybe_force_blink(self):
+        """注视转移时「可能」补一次眨眼（真人换注视点常伴随眨眼，但不是每次）。
+
+        原先每次注视转移都强制补眨眼，而注视转移每 1.2~3.5s 就发生一次，
+        结果眨眼率被顶到 ~25 次/分（用户反馈「太频繁」）。现在：
+          1. 只按 IDLE_LOOK_BLINK_P 的概率补；
+          2. 距离上次眨眼不足 IDLE_BLINK_MIN_GAP_S 时不补，避免两个眨眼撞在一起。
+        说话路径不调用这里（它有自己基于运动帧号的眨眼相位）。
+        """
+        now = time.monotonic()
+        if now - self._last_blink_at < IDLE_BLINK_MIN_GAP_S:
+            return
+        if random.random() >= IDLE_LOOK_BLINK_P:
+            return
+        self._force_blink_at = now + random.uniform(0.15, 0.30)
+
+    def _idle_blink_scale(self) -> float:
+        """眨眼间隔倍率：唤醒越低间隔越长（走神/放空时眨眼率下降）。"""
+        return 1.0 + (IDLE_BLINK_SCALE_MIN - 1.0) * (1.0 - self._awake)
+
+    def _rebuild_blink_gaps(self, scale: float):
+        """按 scale 重排眨眼表的空档（保留原波形，只拉伸间隔）。
+
+        走神时把空档拉长，唤醒恢复时还原到 1.0 —— 同一张表、同一套波形，
+        只是整体节奏变了。表整体等比缩放，_speech_eye_anchor 的相对语义不变；
+        说话路径不调用本方法（见 begin_speech_graft 的复位）。
+
+        切分口径：表是「空档 + 波形」重复铺成的，这里单遍扫描成段——
+        每段 = 前导零（空档）+ 非零波形（长眨眼波形以 0 开头，靠
+        「前面的 0 是否已开始算波形」区分空档与波形首帧）。
+        末尾未闭合的空档会被丢掉：它只是「下一次眨眼还没写出来」的填充，
+        任何波形都不跨边界读取，丢掉不影响下一次眨眼的时序。
+        """
+        gaps = getattr(self, "_blink_gaps", None)
+        lst = getattr(self.stitch, "delta_eye_idx_list_orig", None)
+        if not gaps or not lst or abs(scale - 1.0) < 1e-6:
+            if lst and abs(scale - 1.0) < 1e-6:
+                self.stitch.delta_eye_idx_list = lst   # 还原到原表（说话/回池用）
+            return
+        segments: list[tuple[int, list[int]]] = []   # (空档长度, 波形)
+        i, n = 0, len(lst)
+        in_wave = False
+        gap = 0
+        wave: list[int] = []
+        while i < n:
+            v = lst[i]
+            if not in_wave:
+                if v > 0:
+                    in_wave = True
+                    wave = [v]
+                else:
+                    gap += 1
+            else:
+                if v > 0:
+                    wave.append(v)
+                else:
+                    segments.append((gap, wave))
+                    gap, wave, in_wave = 1, [], False
+            i += 1
+        if in_wave and wave:
+            segments.append((gap, wave))
+        if not segments:
+            return
+        out: list[int] = []
+        max_gap = 0
+        for gap_len, wave in segments:
+            g = max(1, int(round(gap_len * scale)))
+            max_gap = max(max_gap, g)
+            out.extend([0] * g)
+            out.extend(wave)
+        if out:
+            self.stitch.delta_eye_idx_list = out
+            self._blink_gap_max = max_gap
 
     # ── 空闲微动调度 ──
     def _idle_ensure(self, t: float):
@@ -1485,10 +1859,16 @@ class DittoEngine:
             else:
                 carry = [c * k for c in self._idle_carry]
 
+        # 回神锁定：回神事件触发的「看着镜头」窗口内，微扫视与随机注视转移
+        # 都不许把视线拽走（否则回神只维持一两帧就被下一个行为覆盖，
+        # 视觉上等于没有）。窗口结束后自动解除，进入下一轮放空。
+        returning = (not (self.listening or self.thinking)) \
+            and time.monotonic() < self._return_until
+
         # 眼球扫视：真实注视转移是眼睛 ~100ms 先跳到位、头随后跟上。
         # 大扫视（伴随 look 转移）与微扫视（闲时眼球乱动）共用一套状态，
         # 视线目标一直保持到下一次转移。
-        if t >= self._sacc_next:
+        if t >= self._sacc_next and not returning:
             micro = random.uniform(IDLE_SACC_MIN_DEG,
                                    IDLE_SACC_MIN_DEG * 1.8) \
                 * (0.6 if self.listening else (1.2 if self.thinking else 1.0))
@@ -1525,33 +1905,46 @@ class DittoEngine:
             self._look_head_t0 = t
             self._look_head_dur = 0.6
             self._look_next = t + self._look_head_dur + random.uniform(2.0, 4.0)
+        elif returning and t >= self._look_next:
+            # 回神窗口：头保持在镜头方向（由回神事件设为 0），不抽新的随机
+            # 注视目标；窗口结束后自动落回下面的随机注视分支。
+            self._look_next = self._return_until + 0.1
         elif (not self.listening) and t >= self._look_next:
             idle_secs = max(0.0, time.monotonic() - self._last_motion_at)
             p_camera = 0.30 + 0.35 * math.exp(-idle_secs / 6.0)
             if self.thinking and not self.listening:
                 p_camera *= 0.4   # 思考时更少看镜头：目光偏向侧方远眺
+            if not self.thinking:
+                # 唤醒度：走神时更少看镜头、更愿意看向侧方（与回神事件互补）
+                p_camera *= 0.55 + 0.45 * self._awake
             self._look_head_from = list(self._look_head_now)
+            # 走神强度只影响「频率与时长」，绝不放大角度：
+            # Ditto 2D 单图驱动，角度一大侧脸形变/嘴部歪斜就露馅。
+            drift = 1.0 - self._awake          # 0=清醒, 1=彻底走神
             if random.random() > p_camera:
                 side = self._look_side_bias if random.random() < 0.65 else -self._look_side_bias
-                to_y = side * random.uniform(1.0, 2.2)
+                to_y = side * random.uniform(1.0, IDLE_GAZE_YAW_MAX)
                 to_p = random.uniform(-1.2, 1.2)   # 俯仰对称：避免"总在低头看"的偏置
                 roll = -side * random.uniform(2.0, 3.5)
-                hold = random.uniform(1.2, 3.5)
+                # 走神时看得更「久」：目光停在别处不来回扫（1.2~3.5s → 最多 5s）
+                hold = random.uniform(1.2, 3.5) * (1.0 + IDLE_DRIFT_HOLD * drift)
                 # 大扫视：眼睛先跳到注视方向（满幅），头延迟跟随（share 部分）
                 self._start_saccade(
                     [max(-IDLE_SACC_MAX_DEG, min(IDLE_SACC_MAX_DEG, to_y * 6.0)),
                      max(-IDLE_SACC_MAX_DEG * 0.7,
                          min(IDLE_SACC_MAX_DEG * 0.7, to_p * 6.0))],
                     t, random.uniform(0.06, 0.12))
-                self._force_blink_at = time.monotonic() + random.uniform(0.15, 0.30)
+                self._maybe_force_blink()
             else:
                 to_y = to_p = 0.0
                 roll = 0.0
                 hold = random.uniform(0.8, 2.5)
                 self._start_saccade([0.0, 0.0], t, random.uniform(0.06, 0.12))
-                self._force_blink_at = time.monotonic() + random.uniform(0.15, 0.30)
+                self._maybe_force_blink()
             amp = max(abs(to_y), abs(to_p))
-            share = random.uniform(0.45, 0.70)
+            # 头部只跟随视线的一部分（眼先动、头后跟）。上限保持原设计，
+            # 不随唤醒度放大——2D 驱动下头转得越多，侧脸伪影越明显。
+            share = random.uniform(0.45, IDLE_LOOK_SHARE_MAX)
             self._look_head_to = [to_y * share, to_p * share, roll]
             self._look_head_t0 = t + random.uniform(0.12, 0.28)   # 眼先动，头后跟
             self._look_head_dur = 0.45 + 0.05 * amp
@@ -1623,7 +2016,10 @@ class DittoEngine:
         u = min(1.0, max(0.0, (t - self._lip_p_t0) / max(self._lip_p_dur, 1e-3)))
         a = u * u * (3 - 2 * u)
         self._lip_p = self._lip_p_from + (self._lip_p_to - self._lip_p_from) * a
-        return vec.reshape(1, 63) * (self._lip_p * IDLE_LIP_POSTURE_MAX)
+        # 唤醒度：走神时唇部更松（微张），紧张/刚说完时更接近中性
+        amp = 1.0 if (self.listening or self.thinking) \
+            else (0.7 + 0.6 * (1.0 - self._awake))
+        return vec.reshape(1, 63) * (self._lip_p * IDLE_LIP_POSTURE_MAX * amp)
 
     def relax_lips_after_speech(self):
         """说话结束：唇姿回到中性并放慢游走（收口不接抿嘴）。
@@ -1761,6 +2157,9 @@ class DittoEngine:
         for name, w in self._expr_w.items():
             if w > 0.0:
                 delta += basis[name] * w
+        # 唤醒度：走神时表情更淡（人放空时脸上是「平」的，不是持续有情绪）
+        if not (self.listening or self.thinking):
+            delta *= 0.55 + 0.45 * self._awake
         peak = float(np.abs(delta).max())
         if peak > IDLE_EXPR_MAX_DELTA:
             delta *= IDLE_EXPR_MAX_DELTA / peak
@@ -2027,6 +2426,23 @@ class DittoEngine:
         self._beh.update(t, "listening" if self.listening
                          else ("thinking" if self.thinking else "idle"))
 
+        # 纯 idle：推进唤醒度并跑回神/叹气两个自主事件；listening/thinking
+        # 保持唤醒满格、不触发空闲事件（对话中的观感完全不变）
+        if self.listening or self.thinking:
+            self._awake = 1.0
+            self._beh.awake = 1.0
+            self._breath_boost = 1.0
+        else:
+            self._idle_awake_update(t)
+            self._idle_events(t)
+
+        # 眨眼节奏随唤醒度（只在变化够大时重排表，避免每帧重建）
+        want_scale = self._idle_blink_scale() if not (self.listening or self.thinking) else 1.0
+        cur_scale = getattr(self, "_blink_scale", 1.0)
+        if abs(want_scale - cur_scale) >= 0.06:
+            self._blink_scale = want_scale
+            self._rebuild_blink_gaps(want_scale)
+
         if self.listening:
             pose = self._listening_pose(t)
         elif self.thinking:
@@ -2069,6 +2485,7 @@ class DittoEngine:
         if self._force_blink_at is not None and time.monotonic() >= self._force_blink_at:
             self._force_blink_at = None
             self._jump_to_next_blink()
+            self._last_blink_at = time.monotonic()
 
         # 空闲帧的相对基准必须是「中性运动」：d0 若还留着上一句首帧，
         # 整段空闲都会带着一个常量偏移（脸一直歪着/僵着），直到下一句才被覆盖。
@@ -2077,7 +2494,9 @@ class DittoEngine:
 
         neutral = self._neutral_motion()
         # 呼吸进 scale：胸廓/整体轻微起伏（与说话端"前伸后缩"同通道）
-        neutral["scale"] = neutral["scale"] + IDLE_BREATH_SCALE * math.sin(self._breath_phase)
+        # _breath_boost：叹气时的一次性放大（纯空闲事件，说话路径不经过这里）
+        neutral["scale"] = neutral["scale"] + IDLE_BREATH_SCALE \
+            * math.sin(self._breath_phase) * self._breath_boost
 
         x_s_info = self.source_info["x_s_info_lst"][0]
         self._eye_current_idx = self._idle_eye_idx()
@@ -2089,6 +2508,9 @@ class DittoEngine:
         if lst is not None and darr is not None and len(lst):
             row = darr[int(lst[int(self._eye_current_idx) % len(lst)])]
             blink_deep = bool(np.abs(row).max() > BLINK_LIP_FIX_ROW_THR)
+            if blink_deep:
+                # 同理记录自然眨眼的时刻：补眨眼的最小间隔对所有眨眼生效
+                self._last_blink_at = time.monotonic()
         xs, xd = self.stitch(x_s_info, neutral,
                              delta_exp=delta_exp, **pose)
         frame = self._render_hi(xs, xd)

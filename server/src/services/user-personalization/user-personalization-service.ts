@@ -24,6 +24,15 @@ import {
 import { UserProfileStore, hasRealProfileContent } from "./user-profile-store.js";
 import { projectProfileMarkdown, upsertManagedProfileLine } from "./profile-fact-authority.js";
 import {
+  isSameProfileEntity,
+  mergeProfileEntities,
+  parseProfileLineEntity,
+  type PlaceCoord,
+  type ProfileEntityRef,
+} from "./profile-entity-identity.js";
+import { commitProfileWrite } from "./profile-write-commit.js";
+import { recordProfileAudit } from "./profile-audit.js";
+import {
   decayFactStore,
   defaultFactStore,
   extractFactCandidates,
@@ -69,15 +78,46 @@ const FREQUENT_PLACES_PROFILE_LABEL = "常去地点";
 /** 行值上限 40 字（净噪器 R7），留出标签与分隔符余量。 */
 const FREQUENT_PLACES_PROFILE_MAX_CHARS = 36;
 
-function buildFrequentPlacesValue(places: readonly string[]): string | null {
-  const names: string[] = [];
-  for (const raw of places) {
-    const name = raw.trim();
-    if (!name || names.includes(name)) continue;
-    if ([...names, name].join("、").length > FREQUENT_PLACES_PROFILE_MAX_CHARS) break;
-    names.push(name);
+/** 地点坐标（家/公司/常去地点统一口径；半径缺省时由同一性层兜底） */
+export type { PlaceCoord };
+
+/**
+ * 常去地点写入入参（2026-12-02）：不再传扁平字符串，改传带坐标的实体，
+ * 让同一性判定能按坐标识别「同一个家」。
+ */
+export interface FrequentPlacesInput {
+  /** 家/公司（单值槽位） */
+  residences: readonly ProfileEntityRef[];
+  /** 高频到访地点（多值槽位） */
+  frequent: readonly ProfileEntityRef[];
+  /** 名称 → 坐标（可缺省：缺坐标时同一性退化为名称判据） */
+  coords?: ReadonlyMap<string, PlaceCoord>;
+}
+
+/**
+ * 把合并后的实体渲染成画像行值：`家=九华苑、公司=科技园、万峰林`。
+ *
+ * 单值槽位（家/公司）优先且带标签——让模型明确「九华苑就是家」，而不是把
+ * 地名与家当成两个并列信息；常去地点只写裸名。
+ */
+function buildFrequentPlacesValue(entities: readonly ProfileEntityRef[]): string | null {
+  const pieces: string[] = [];
+  const push = (text: string): void => {
+    // 与既有行值保持同一长度闸（净噪器 R7），超出即停止追加。
+    if ([...pieces, text].join("、").length > FREQUENT_PLACES_PROFILE_MAX_CHARS) return;
+    pieces.push(text);
+  };
+  const home = entities.find((e) => e.key === "place:home");
+  const work = entities.find((e) => e.key === "place:work");
+  if (home) push(`家=${home.value}`);
+  if (work) push(`公司=${work.value}`);
+  for (const entity of entities) {
+    if (entity.key !== "place:frequent") continue;
+    // 常去地点若与家/公司是同一个地点，已被单值槽位收编 → 不重复列。
+    if ((home && isSameProfileEntity(home, entity)) || (work && isSameProfileEntity(work, entity))) continue;
+    push(entity.value);
   }
-  return names.length > 0 ? names.join("、") : null;
+  return pieces.length > 0 ? pieces.join("、") : null;
 }
 
 type BehaviorSignals = {
@@ -846,17 +886,64 @@ export class UserPersonalizationService {
    * 注入侧由 gateProfileMarkdownForPrompt 按本轮 query 的词面相关性门控——
    * 问「我常去哪」才会带出这行；精确行政区/门牌仍由 place 工具按需查询。
    * places 为空时删除该行（数据被清空 → 画像不留旧地点）。
+   *
+   * 2026-12-02 去重根修：入参从 `string[]` 改为实体列表，写入前先过
+   * profile-entity-identity 的同一性判定（坐标优先、名称归一兜底）。
+   * 此前调用方用字符串拼「家=九华苑」再和裸名比较，永远不相等，导致
+   * 同一个家被写成两行；现在家/公司与常去地点在同一判据下合并。
    */
-  async syncFrequentPlaces(actorId: string, places: readonly string[]): Promise<void> {
+  async syncFrequentPlaces(actorId: string, input: FrequentPlacesInput): Promise<void> {
     if (!isUserPersonalizationEnabled()) return;
     try {
-      const value = buildFrequentPlacesValue(places);
-      const md = await this.store.read(actorId);
-      const next = upsertManagedProfileLine(md, FREQUENT_PLACES_PROFILE_LABEL, value);
-      if (next !== md) await this.store.write(actorId, next);
+      await commitProfileWrite(this.store, actorId, (md) => {
+        // 既有行 → 实体（家/公司单值槽位 + 常去地点多值槽位），坐标从本轮入参补齐。
+        const existing = this.readPlaceEntitiesFromProfile(md, input.coords);
+        const incoming = [...input.residences, ...input.frequent];
+        const { merged, decisions } = mergeProfileEntities(existing, incoming);
+        if (decisions.length > 0) {
+          console.info(
+            `[ProfilePlaces] 地点同一性判定 actor=${actorId} (${decisions.length} 条: ${decisions.join(" | ")})`,
+          );
+          for (const decision of decisions) {
+            recordProfileAudit({
+              actorId,
+              writer: "UserPersonalizationService",
+              stage: "places",
+              outcome: "dropped",
+              reason: decision,
+              key: "地点",
+            });
+          }
+        }
+        // 无变化不写盘：合并结果与原既有实体逐条等价即跳过。
+        // （commit 自己也会比全文，这里提前返回省一次 upsert 渲染。）
+        const unchanged =
+          merged.length === existing.length &&
+          existing.every((e) => merged.some((m) => isSameProfileEntity(e, m) && m.value === e.value));
+        if (unchanged) return { md, write: false };
+        const value = buildFrequentPlacesValue(merged);
+        return upsertManagedProfileLine(md, FREQUENT_PLACES_PROFILE_LABEL, value);
+      }, { writer: "UserPersonalizationService" });
     } catch {
       /* 画像写失败不影响位置主链路 */
     }
+  }
+
+  /**
+   * 从画像里读回地点实体（供同一性判定比对）。
+   *
+   * 家/公司的点位标签是「家」「公司」，常去地点是「常去地点」；三者可能分散在
+   * 不同 section（历史写入留下的），所以整篇扫而不是只扫某一个 section。
+   */
+  private readPlaceEntitiesFromProfile(
+    md: string,
+    coords?: ReadonlyMap<string, PlaceCoord>,
+  ): ProfileEntityRef[] {
+    const out: ProfileEntityRef[] = [];
+    for (const raw of md.replace(/\r\n/g, "\n").split("\n")) {
+      out.push(...parseProfileLineEntity(raw, coords));
+    }
+    return out;
   }
 
   getRelationshipState(actorId: string): PersonalizationRelationshipState {
@@ -983,20 +1070,26 @@ export class UserPersonalizationService {
   }
 
   private async observeTurnAsync(actorId: string, userText: string, assistantText: string): Promise<void> {
-    const md = await this.store.read(actorId);
-    let nextMd = md;
-    if (!this.profileWritesDelegatedToAggregator) {
-      const patches = extractProfilePatches(userText);
-      if (patches.length > 0) nextMd = applyProfilePatches(nextMd, patches);
-    }
-    let state = this.loadEmotionState(actorId);
-    nextMd = syncPreferredToneInProfile(nextMd, TONE_ZH[state.preferredTone]);
-    // 单一权威源：档案字段行以结构化事实库为准（投影后再落盘/KV，避免两处两个值）
-    nextMd = await this.projectProfileFieldAuthority(actorId, nextMd);
-    // 内容无变化则跳过文件写，缩小与聚合器（LLM 抽取）read-modify-write 的竞态窗口；
-    // KV 副本仍同步，保证 prompt 后备基底与最新画像一致。
-    if (nextMd !== md) await this.store.write(actorId, nextMd);
-    this.syncProfileKv(actorId, nextMd);
+    // 单一权威源：档案字段行以结构化事实库为准（投影后再落盘/KV，避免两处两个值）。
+    // 2026-12-02 收口：改走唯一落盘口 commitProfileWrite——串行链与其它写方共享，
+    // 无变化不写盘（原来自己比 md 再 write，和聚合器交叉时仍会丢更新）。
+    const state = this.loadEmotionState(actorId);
+    const committed = await commitProfileWrite(
+      this.store,
+      actorId,
+      async (md) => {
+        let nextMd = md;
+        if (!this.profileWritesDelegatedToAggregator) {
+          const patches = extractProfilePatches(userText);
+          if (patches.length > 0) nextMd = applyProfilePatches(nextMd, patches);
+        }
+        nextMd = syncPreferredToneInProfile(nextMd, TONE_ZH[state.preferredTone]);
+        // 投影需要 actorId 与事实库，放在 mutate 内保证基于「本轮真正读到的」那一版。
+        return this.projectProfileFieldAuthority(actorId, nextMd);
+      },
+      { writer: "UserPersonalizationService" },
+    );
+    this.syncProfileKv(actorId, committed.profile);
     this.updateFactStore(actorId, userText);
     this.learnFromAssistantStyle(actorId, assistantText);
 
@@ -1035,7 +1128,7 @@ export class UserPersonalizationService {
       state.turnCount > 0 &&
       state.turnCount % everyN === 0
     ) {
-      await this.refineProfileWithLlm(actorId, userText, nextMd);
+      await this.refineProfileWithLlm(actorId, userText, committed.profile);
     }
   }
 
@@ -1477,10 +1570,14 @@ export class UserPersonalizationService {
     );
     const trimmed = out.trim();
     if (!trimmed.startsWith("#")) return;
-    // 单一权威源：整文重写同样受权威投影约束
-    const projected = await this.projectProfileFieldAuthority(actorId, trimmed);
-    await this.store.write(actorId, projected);
-    this.syncProfileKv(actorId, projected);
+    // 单一权威源：整文重写同样受权威投影约束，并走唯一落盘口（串行 + 无变化不写盘）。
+    const committed = await commitProfileWrite(
+      this.store,
+      actorId,
+      async () => this.projectProfileFieldAuthority(actorId, trimmed),
+      { writer: "UserPersonalizationService" },
+    );
+    this.syncProfileKv(actorId, committed.profile);
   }
 
   /**

@@ -14,6 +14,13 @@ export type ArbiterContext = {
   isSuppressed: (actorId: string, kind: string, text: string) => { suppressed: boolean; reason: string };
   /** 社交层预算查询（FrequencyGovernor.canTrigger 薄包装；must 层不查） */
   socialCanTrigger: (actorId: string, kind: string, importance: "high" | "medium" | "low") => GovernorVerdict;
+  /**
+   * 每日总量闸（2026-12-03）：Agent 自发消息按频率档（低 2 / 中 4 / 高 7）封顶。
+   * `essential` = 用户自己的提醒/闹钟或 critical，由调用方判定后传入，直接放行。
+   */
+  agentCanTrigger?: (importance: "high" | "medium" | "low") => GovernorVerdict;
+  /** 本条提案是否属于「用户点名要的触达」（豁免总量闸） */
+  essential?: boolean;
 };
 
 /** 对话进行中的判定窗口 */
@@ -67,10 +74,16 @@ export function arbitrate(p: ProactiveProposal, ctx: ArbiterContext): Arbitratio
   // 少了一环——排到未来的槽会在提交那一刻直接弹出，触点计划当场形同虚设。
   // 放在抑制判定之后：用户明确说过的「别再提这类」不必等到槽位时间才丢弃。
   if (p.deliverAfter !== undefined && p.deliverAfter > ctx.now) {
+    // 区分「排到某个触点」与「同一时段合并等待」：用户长按「为什么」时两种
+    // 解释完全不同，不能都写成「排到某个触点」。
+    const until = new Date(p.deliverAfter).toISOString();
     return {
       proposal: p,
       verdict: "deferred",
-      reasonChain: [...chain, `wait_until:${new Date(p.deliverAfter).toISOString()}`],
+      reasonChain: [
+        ...chain,
+        p.mergeHold ? `merge_hold:${until}` : `wait_until:${until}`,
+      ],
       deliverAfter: p.deliverAfter,
       utility: utilityResult,
     };
@@ -89,6 +102,24 @@ export function arbitrate(p: ProactiveProposal, ctx: ArbiterContext): Arbitratio
     }
   } else {
     chain.push("tier=must_bypass_social_budget");
+  }
+  // 每日总量闸（2026-12-03）：社交/闲聊与「Agent 自己想说的 must」一起算总账，
+  // 用户自己设的提醒/闹钟与 critical 豁免（essential）。放在社交预算之后：
+  // 社交先撞自己的小额度，再撞总量；两类原因都能在 reasonChain 里看清。
+  if (!ctx.essential && ctx.agentCanTrigger) {
+    const importance = (p.importance === "critical" ? "high" : p.importance) as
+      | "high"
+      | "medium"
+      | "low";
+    const verdict = ctx.agentCanTrigger(importance);
+    if (!verdict.allowed) {
+      return {
+        proposal: p,
+        verdict: "throttled",
+        reasonChain: [...chain, `frequency_governor:${verdict.reason}`],
+        utility: utilityResult,
+      };
+    }
   }
   // 在场择时：两端都不在线 → 挂起待重连（不落离线信箱；任一设备重连后 flush 立即直推）。
   // 对话中且不打断 → 短延迟（本轮对话结束再发，仅 social 层；must 层是用户点名要的事，即时直推）。

@@ -118,6 +118,8 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   // 当下状态（2026-10-01）：屏幕焦点/在线状态，顺嘴与关心的 grounded 依据，
   // 剥离会让回复退回「拿旧记忆套模板」（熬夜→劝睡事故）
   "currentUserState",
+  // 最近手机短信（2026-12-03）：外部来信背景，剥离后 Agent 只能反复调工具
+  "recentPhoneMessages",
   // 顺嘴机会（主动性搭车通道）：挂起的 low 意图织入本轮回复末尾
   "turnAside",
   // 情绪：让 LLM 知道"自己现在感觉如何"——剥离会让 Agent 失去情绪感知
@@ -140,6 +142,7 @@ const DYNAMIC_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "userProfile",
   "userLocation",
   "currentUserState",
+  "recentPhoneMessages",
   "turnAside",
   "dailyDigest",
   // 人格：正文（唯一出口）与每轮 mood 都不剥离

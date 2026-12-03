@@ -276,19 +276,25 @@ _Leg _estimateLeg(double? fromLat, double? fromLng, double? lat, double? lng) {
 List<_DayPlan> _adaptDays(TravelPlanData plan) {
   final List<_DayPlan> result = <_DayPlan>[];
   for (final TravelPlanDay day in plan.days) {
-    final int n = day.entries.length;
+    // 住宿不是行程站点（2026-12-02 定稿）：新规划服务端已不再下发酒店条目；
+    // 存量旧行程里仍烤着「办理入住/从酒店出发/返回酒店」三类酒店锚点，
+    // 统一在此跳过——每日时间线只留景点/餐饮/茶歇，住宿走预订卡。
+    final List<TravelDayEntry> entries = day.entries
+        .where((TravelDayEntry e) => e.kind != TravelEntryKind.hotel)
+        .toList(growable: false);
+    final int n = entries.length;
     // 第一遍：服务端真值优先（显式起止 / visitDuration），再退回文本时刻
     final List<int?> starts = List<int?>.filled(n, null);
     final List<int?> durations = List<int?>.filled(n, null);
     final List<bool> realDurations = List<bool>.filled(n, false);
     for (int i = 0; i < n; i++) {
-      final parsed = _parseClock(day.entries[i].time);
+      final parsed = _parseClock(entries[i].time);
       if (parsed != null) {
         starts[i] = parsed.start;
         durations[i] = parsed.duration;
         realDurations[i] = parsed.duration != null;
       }
-      final int? end = _parseClock(day.entries[i].endTime)?.start;
+      final int? end = _parseClock(entries[i].endTime)?.start;
       if (durations[i] == null &&
           starts[i] != null &&
           end != null &&
@@ -296,7 +302,7 @@ List<_DayPlan> _adaptDays(TravelPlanData plan) {
         durations[i] = end - starts[i]!;
         realDurations[i] = true;
       }
-      final int? real = day.entries[i].visitDuration;
+      final int? real = entries[i].visitDuration;
       if (durations[i] == null && real != null && real > 0) {
         durations[i] = real;
         realDurations[i] = true;
@@ -328,7 +334,7 @@ List<_DayPlan> _adaptDays(TravelPlanData plan) {
     // 第三遍：构建 stops
     final List<_Stop> stops = <_Stop>[];
     for (int i = 0; i < n; i++) {
-      final TravelDayEntry e = day.entries[i];
+      final TravelDayEntry e = entries[i];
       final TravelStopLeg? real = e.leg;
       final String? realMode = real == null ? null : _legModeOf(real.mode);
       final _Leg leg = i == 0

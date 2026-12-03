@@ -1,4 +1,4 @@
-﻿﻿# NEXTBOT 手机 APK 构建脚本
+﻿# NEXTBOT 手机 APK 构建脚本
 # 用法：在 client/flutter_app 目录下执行 .\build_apk.ps1
 # 效果：flutter build apk --release 后，把产物统一命名为 NEXTBOT.apk（不带版本号）放到桌面
 #
@@ -61,19 +61,16 @@ if ([string]::IsNullOrWhiteSpace($ControlPlaneUrl)) {
     $ControlPlaneUrl = $HttpBase
   }
 }
-# 数字人服务暂时只在电脑端上线（2026-11-28）：手机 APK 不接数字人服务，
-# 不再强制要求 / 自动烤入 DIGITAL_HUMAN_BASE_URL，也不会因此中断构建。
-# 需要恢复手机端数字人时，把下面整段取消注释即可。
-# if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
-#   if ($Lan) {
-#     $ip = Get-LanIPv4
-#     if (-not $ip) { throw "未能探测到局域网 IPv4，请显式传 -DigitalHumanBase http://<电脑IP>:8765" }
-#     $DigitalHumanBase = "http://${ip}:$DigitalHumanPort"
-#     Write-Host "本机联调（-Lan）：烤入数字人地址 $DigitalHumanBase" -ForegroundColor Cyan
-#   } else {
-#     throw "生产 APK 必须显式传 -DigitalHumanBase（数字人需独立 GPU 服务）；局域网联调请传 -Lan"
-#   }
-# }
+# 数字人独立服务（同 WiFi 联调）：-Lan 时自动烤入 http://<局域网IP>:8765，
+# 手机端顶栏圆框通过 WebRTC 直连电脑的 Ditto 服务。
+if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
+  if ($Lan) {
+    $ip = Get-LanIPv4
+    if (-not $ip) { throw "未能探测到局域网 IPv4，请显式传 -DigitalHumanBase http://<电脑IP>:8765" }
+    $DigitalHumanBase = "http://${ip}:$DigitalHumanPort"
+    Write-Host "本机联调（-Lan）：烤入数字人地址 $DigitalHumanBase" -ForegroundColor Cyan
+  }
+}
 
 # --no-version-check：跳过 flutter 启动时的 `git log` 版本新鲜度检查。
 # 该检查纯属提示用途；在管道资源紧张的机器上它会直接让 flutter 崩掉
@@ -92,19 +89,23 @@ if (-not [string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
 
 Write-Host "烤入：HTTP_BASE=$HttpBase | CONTROL_PLANE_URL=$ControlPlaneUrl$(if ($DigitalHumanBase) { " | DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase" }) | PAI_EDITION=$Edition" -ForegroundColor Yellow
 
-# 明文 HTTP 白名单提醒：Android 9+ 默认禁明文，局域网 http:// 地址必须在
-# android/app/src/main/res/xml/network_security_config.xml 的白名单里，
-# 否则请求被系统直接掐掉（表现同样是「网络错误」）。
+# 明文 HTTP 白名单：Android 9+ 默认禁明文，局域网 http:// 地址必须在
+# android/app/src/main/res/xml/network_security_config.xml 白名单里，
+# 否则请求被系统直接掐掉（表现同样是「网络错误」、WebRTC 信令也发不出去）。
+# -Lan 时自动把探测到的 IP 写进白名单，不再靠人工同步。
 $nsConfig = Join-Path $PSScriptRoot "android\app\src\main\res\xml\network_security_config.xml"
 foreach ($base in @($HttpBase, $DigitalHumanBase) | Where-Object { $_ }) {
   $uri = [Uri]$base
-  if ((Test-Path $nsConfig) -and $uri.Scheme -eq "http" -and $uri.Host -match '^\d+\.\d+\.\d+\.\d+$') {
+  if ((Test-Path $nsConfig) -and $uri.Scheme -eq "http" -and
+      $uri.Host -match '^\d+\.\d+\.\d+\.\d+$') {
     $xmlText = Get-Content $nsConfig -Raw
     if ($xmlText -notmatch "<domain[^>]*>\s*$([regex]::Escape($uri.Host))\s*</domain>") {
-      Write-Host ""
-      Write-Host "⚠ 明文白名单未包含 $($uri.Host)：Android 会拦截 $base。" -ForegroundColor Yellow
-      Write-Host "  请把 <domain includeSubdomains=""false"">$($uri.Host)</domain> 加进：" -ForegroundColor Yellow
-      Write-Host "  $nsConfig" -ForegroundColor Yellow
+      $entry = "        <domain includeSubdomains=`"false`">$($uri.Host)</domain>`r`n"
+      $xmlText = $xmlText -replace
+        '(?s)(<domain-config cleartextTrafficPermitted="true">\s*)',
+        "`$1$entry"
+      Set-Content -LiteralPath $nsConfig -Value $xmlText -Encoding UTF8
+      Write-Host "已自动加入明文白名单：$($uri.Host)" -ForegroundColor Cyan
     }
   }
 }

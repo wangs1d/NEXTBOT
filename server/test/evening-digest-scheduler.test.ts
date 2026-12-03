@@ -45,6 +45,8 @@ function restoreEnv(saved: { hour?: string; minute?: string }): void {
  */
 const pushDigest = (over: Partial<EveningDigest> = {}): EveningDigest => ({
   date: "2026-10-16",
+  // 2026-12-02 完整恢复后推送面必带明日行程（hasEveningDigestContent 直接读 length）
+  tomorrowSchedule: [],
   tomorrowWeather: { text: "小雨", minC: 15, maxC: 19, alerts: [] },
   narrationText: "明天小雨，15~19℃。出门记得带伞。",
   ...over,

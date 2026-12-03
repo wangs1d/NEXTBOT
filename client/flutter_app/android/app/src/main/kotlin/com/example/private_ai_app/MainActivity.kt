@@ -59,7 +59,8 @@ class MainActivity : FlutterActivity() {
             ShareIntakeStore.setRoute(this, route)
         }
         // 厂商推送点击深链（2026-11-25）：华为 click_action.type=1 带下来的
-        // intentId / deliveryId，落同一条中转队列，Dart 取件后拉取意图端决策半屏页。
+        // intentId / deliveryId，落同一条中转队列。2026-12-03 起点通知只回对话界面
+        // 看那条消息，不再拉取意图弹底部半屏页（动作按钮内联在气泡上）。
         val pushIntent = intent?.getStringExtra("nb_push_intent")
         val pushDelivery = intent?.getStringExtra("nb_push_delivery")
         if (!pushIntent.isNullOrEmpty() || !pushDelivery.isNullOrEmpty()) {

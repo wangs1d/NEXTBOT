@@ -25,7 +25,8 @@ export type TouchpointSlotKind =
 
 export type TouchpointTrigger = "time" | "first_unlock" | "geofence_exit";
 export type TouchpointSlotStatus = "planned" | "open" | "sent" | "skipped" | "merged";
-export type FrequencyTier = "quiet" | "normal" | "chatty";
+/** 主动程度五档（2026-12-03 对齐 Muse：安静 / 克制 / 标准 / 主动 / 黏人） */
+export type FrequencyTier = "quiet" | "reserved" | "normal" | "chatty" | "clingy";
 
 export type TouchpointSlot = {
   /** tp:<actorId>:<date>:<kind> */

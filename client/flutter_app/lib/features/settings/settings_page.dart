@@ -1075,6 +1075,9 @@ class _SettingsPageState extends State<SettingsPage>
       _smsGranted = ok;
       _smsPermanentlyDenied = forever;
     });
+    // 授权状态变更立即上报服务端（register），服务端随即拉一次短信；
+    // 同步完成后会推 phone.data.updated，动态页的短信卡无需手动刷新。
+    unawaited(PhoneBridgeService.instance.refreshCapabilities());
     if (!ok && forever) {
       // 再 request 也不会弹窗了，只能去系统设置
       await SmsAccessService.instance.openSettings();
@@ -1096,22 +1099,35 @@ class _SettingsPageState extends State<SettingsPage>
   String _frequencyTier = "normal";
   bool _frequencySaving = false;
 
+  /// 五档标定值与服务端 frequency-policy.ts 保持一致（对齐 Muse）：
+  /// 安静 3 / 克制 6 / 标准 15 / 主动 24 / 黏人不设上限；
+  /// 后台扫描合并窗口 60 / 30 / 15 / 8 / 3 分钟。额度只是上限，实际开口看牵挂账本。
   static const List<(String, String, String)> _tierOptions =
       <(String, String, String)>[
     (
       "quiet",
-      "只在有事时",
-      "只在睡前的明日速览开口，而且只在真有内容时才说。不追问、不闲聊。"
+      "安静",
+      "每天最多 3 条。后台扫到的事先攒 1 小时，再挑值得说的合成一条。"
+    ),
+    (
+      "reserved",
+      "克制",
+      "每天最多 6 条。后台扫到的事先攒 30 分钟，再一起说。"
     ),
     (
       "normal",
-      "正常",
-      "一天不超过 5 个触点，闲话最多两句；会跟进你提过的事。"
+      "标准",
+      "每天最多 15 条。后台扫到的事先攒 15 分钟，合成一条再说。"
     ),
     (
       "chatty",
-      "多聊点",
-      "触点同「正常」，另外它想到什么随时搭话（不排队等触点），闲话最多四句。"
+      "主动",
+      "每天最多 24 条。后台扫到的事先攒 8 分钟，仍会合并。"
+    ),
+    (
+      "clingy",
+      "黏人",
+      "不设上限。后台扫到的事也会先攒 3 分钟，不会来一条推一条。"
     ),
   ];
 
@@ -1184,27 +1200,56 @@ class _SettingsPageState extends State<SettingsPage>
                   ),
               ],
             ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: _tierOptions
-                  .map((o) => ChoiceChip(
-                      label: Text(o.$2),
-                      selected: o.$1 == selected.$1,
-                      onSelected: _frequencySaving
-                          ? null
-                          : (_) => unawaited(_setFrequencyTier(o.$1)),
-                    ),
-                  )
-                  .toList(),
+            const SizedBox(height: 8),
+            // Muse 同款「带档位名的轨道控件」：拖动即选档，档位名在轨道下方。
+            Slider(
+              value: _tierOptions
+                  .indexWhere((o) => o.$1 == selected.$1)
+                  .clamp(0, _tierOptions.length - 1)
+                  .toDouble(),
+              min: 0,
+              max: (_tierOptions.length - 1).toDouble(),
+              divisions: _tierOptions.length - 1,
+              label: selected.$2,
+              onChanged: _frequencySaving
+                  ? null
+                  : (double v) {
+                      final (String, String, String) next =
+                          _tierOptions[v.round()];
+                      if (next.$1 == _frequencyTier) return;
+                      unawaited(_setFrequencyTier(next.$1));
+                    },
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: _tierOptions
+                    .map((o) => Text(
+                          o.$2,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: o.$1 == selected.$1
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: o.$1 == selected.$1
+                                ? Theme.of(context).colorScheme.onSurface
+                                : Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                          ),
+                        ))
+                    .toList(),
+              ),
             ),
             const SizedBox(height: 10),
             Text(selected.$3, style: sub),
             const SizedBox(height: 12),
             Text(
               "对任何一条它主动发来的消息长按「为什么」，能看到它为什么挑这个时刻说。"
-              "同一类话你连着几条都没看，它会自动少说这类；想彻底安静就选「只在有事时」。",
+              "同一类话你连着几条都没看，它会自动少说这类；想彻底安静就拖到「安静」。"
+              "这些数字是上限不是目标，实际开口由它记下的「想问你的事」决定；"
+              "闹钟、日程提醒和紧急消息不受这里限制。",
               style: sub,
             ),
           ],

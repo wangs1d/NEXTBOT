@@ -6,7 +6,9 @@ import "package:permission_handler/permission_handler.dart";
 import "package:photo_manager/photo_manager.dart";
 
 import "../core/vision/pick_gallery_vision.dart";
-import "../core/vision/vision_user_limits.dart";import "../core/vision/vision_wire_frame.dart";
+import "../core/vision/vision_user_limits.dart";
+import "../core/vision/vision_wire_frame.dart";
+import "../features/camera_guidance/camera_guidance_page.dart";
 import "mobile_theme.dart";
 
 /// 手机端输入栏「+」点开的底部附件面板。
@@ -41,8 +43,7 @@ class MobileAttachPanel extends StatefulWidget {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black54,
-      builder: (BuildContext sheetContext) =>
-          MobileAttachPanel(onCall: onCall),
+      builder: (BuildContext sheetContext) => MobileAttachPanel(onCall: onCall),
     );
   }
 
@@ -166,6 +167,13 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     Navigator.of(context).pop(<VisionWireFrame>[frame]);
   }
 
+  Future<void> _takeGuidedPhoto() async {
+    final List<VisionWireFrame>? frames =
+        await CameraGuidancePage.show(context);
+    if (!mounted || frames == null || frames.isEmpty) return;
+    Navigator.of(context).pop(frames);
+  }
+
   Future<void> _pickFromSystemGallery() async {
     final List<VisionWireFrame> frames = await pickGalleryVisionWireFrames();
     if (!mounted || frames.isEmpty) return;
@@ -243,6 +251,13 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                     onTap: _pickFromSystemGallery,
                   ),
                   _actionTile(
+                    icon: Icons.center_focus_strong_outlined,
+                    label: "辅助拍照",
+                    color: iconColor,
+                    labelColor: labelColor,
+                    onTap: _takeGuidedPhoto,
+                  ),
+                  _actionTile(
                     icon: Icons.folder_outlined,
                     label: "本地文件",
                     color: iconColor,
@@ -262,7 +277,8 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                 ],
               ),
             ),
-            Divider(height: 1, color: dark ? const Color(0xFF262626) : p.divider),
+            Divider(
+                height: 1, color: dark ? const Color(0xFF262626) : p.divider),
             _buildGrid(p, dark, labelColor),
             if (_selectedIds.isNotEmpty)
               Padding(
@@ -335,8 +351,7 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Icon(Icons.photo_library_outlined,
-                  size: 30, color: labelColor),
+              Icon(Icons.photo_library_outlined, size: 30, color: labelColor),
               const SizedBox(height: 10),
               Text("需要相册权限才能显示照片",
                   style: TextStyle(fontSize: 12, color: labelColor)),
@@ -389,8 +404,10 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: thumb == null
-                      ? Container(color: dark ? const Color(0xFF232323) : p.divider)
-                      : Image.memory(thumb, fit: BoxFit.cover, gaplessPlayback: true),
+                      ? Container(
+                          color: dark ? const Color(0xFF232323) : p.divider)
+                      : Image.memory(thumb,
+                          fit: BoxFit.cover, gaplessPlayback: true),
                 ),
                 Positioned(
                   right: 4,

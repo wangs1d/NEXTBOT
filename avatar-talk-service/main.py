@@ -38,6 +38,7 @@ sys.path.insert(0, str(SERVICE_DIR / "engine"))
 from tts import split_speech_chunks, synth_sentence  # noqa: E402
 import tts  # noqa: E402
 import websockets  # noqa: E402
+from webrtc_out import MediaHub, WebRTCOut  # noqa: E402
 
 STATIC_DIR = SERVICE_DIR / "static"
 AUDIO_DIR = SERVICE_DIR / "data" / "tts"
@@ -119,6 +120,12 @@ _reload_busy = False             # 是否有上传/重建正在进行
 IDLE_TASK = None                 # 全局空闲推帧任务
 IDLE_T0 = time.monotonic()       # 空闲微动时间基准（跨连接连续，头姿相位不跳变）
 
+# WebRTC 视频出口：所有推帧管线把 JPEG 发布到这里，RTP 侧只取最新帧。
+# 透明由客户端用 `/api/avatar/mask`（注册时算好并缓存）做 dstIn 抠像，
+# 视频本身不做绿幕合成——避免 H.264 4:2:0 在轮廓上留绿边。
+MEDIA_HUB = MediaHub()
+WEBRTC_OUT = WebRTCOut(MEDIA_HUB)
+
 
 class ClientConn:
     """单连接媒体出口（MediaSink 接缝）：所有 JSON / 帧下发都走这里。
@@ -135,6 +142,9 @@ class ClientConn:
         self.ws = ws
         self.lock = asyncio.Lock()
         self.alive = True
+        # WebRTC 客户端仍用 /ws 收 JSON 控制消息，但视频走 RTP：
+        # 置 False 后不再参与逐帧 JPEG 广播（否则带宽一个字都没省）。
+        self.frames_enabled = True
 
     async def _send(self, send_coro, timeout: float) -> bool:
         async def _do():
@@ -319,6 +329,10 @@ def _apply_engine_flags(state: str):
             ENGINE.set_thinking(False)   # 收势/尾帧不再带思考姿态
     except Exception:  # noqa: BLE001
         traceback.print_exc()
+    # 回到空闲 = 一次「刚发生完事情」：唤醒度拉满，接下来几十秒是有神的，
+    # 再慢慢走神（引擎侧 awake 衰减，见 IDLE_AWAKE_*）。
+    if state == "idle":
+        _poke_idle("fsm_idle")
 
 
 # 埋点文件上限可用环境变量覆盖（12-Factor：部署相关边界值走环境配置）
@@ -1049,10 +1063,10 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
                                         break
                                     n_frames += 1
                                     rendered_frames += 1
+                                    _ts = int(round(idx * 1000 / RENDER_FPS))
+                                    MEDIA_HUB.publish(utt, idx, _ts, jpeg)
                                     await conn.send_frame(
-                                        _frame_header(
-                                            utt, idx,
-                                            int(round(idx * 1000 / RENDER_FPS))),
+                                        _frame_header(utt, idx, _ts),
                                         jpeg, 3.0)
                                 if cancelled:
                                     break
@@ -1141,6 +1155,8 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
                                                # 眨眼相位帧强制渲染
                                 idx, jpeg = await loop.run_in_executor(
                                     None, _stream_render_one, x_d_info, idx)
+                                MEDIA_HUB.publish(
+                                    utt, idx, int(round(idx * 1000 / RENDER_FPS)), jpeg)
                                 await conn.send_frame(
                                     _frame_header(
                                         utt, idx,
@@ -1151,6 +1167,8 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
                             for k in range(TAIL_FRAMES):
                                 n_k, jpeg = await loop.run_in_executor(
                                     None, _stream_idle_one, n_out + k)
+                                MEDIA_HUB.publish(
+                                    utt, n_k, int(round(n_k * 1000 / RENDER_FPS)), jpeg)
                                 await conn.send_frame(
                                     _frame_header(
                                         utt, n_k,
@@ -1336,6 +1354,7 @@ class _PoolPlayer:
 
 
 def _reset_idle_pool():
+
     """旧头像的池作废（换头像/重建引擎时调用），由空闲实渲重新录制。"""
     global IDLE_POOL
     IDLE_POOL = None
@@ -1343,14 +1362,38 @@ def _reset_idle_pool():
 
 
 # ── 空闲推帧（程序化微动 + 预烘焙池）──────────────────────────
+# 空闲行为的「实时让位」宽限：事件结束后再多渲染这么久再回池。
+# 眨眼表在事件里被跳转过（落地补一次眨眼），多留 2s 让那次眨眼完整播完，
+# 否则切回池的那一帧会把闭眼到一半的画面裁掉。
+IDLE_BUSY_SETTLE_S = 2.0
+
+
+def _idle_busy() -> bool:
+    """空闲行为（回神/叹气）是否还在进行中：是 → 本帧必须实时渲染。
+
+    只读引擎状态，不触碰对话路径；引擎没有这个方法（旧骨架/自定义引擎）
+    时按「不忙」处理，退回原有池播放行为。
+    """
+    eng = ENGINE
+    if eng is None:
+        return False
+    fn = getattr(eng, "idle_busy_until", None)
+    if not callable(fn):
+        return False
+    try:
+        return time.monotonic() < float(fn())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def _idle_loop():
     """全局空闲推帧：只渲染一份并广播给所有连接。
 
     帧来源按 FSM 状态分流：idle 且池就绪 → 预烘焙池（GPU 零推理）；
-    listening/thinking（或池未就绪）→ 引擎实时 render_idle（引擎按自身
-    listening/thinking 标志渲染对应微动，切换连续）。speaking 期间整条
-    循环让位（TALKING_ANY）。说话结束/状态切回 idle 时用 HANDOFF_JPEG
-    或最后一帧实渲做交接淡化，状态之间无跳变。
+    listening/thinking（或池未就绪）或空闲行为进行中 → 引擎实时
+    render_idle（引擎按自身 listening/thinking 标志渲染对应微动，切换连续）。
+    speaking 期间整条循环让位（TALKING_ANY）。说话结束/状态切回 idle 时用
+    HANDOFF_JPEG 或最后一帧实渲做交接淡化，状态之间无跳变。
     """
     loop = asyncio.get_running_loop()
     global HANDOFF_JPEG
@@ -1381,7 +1424,8 @@ async def _idle_loop():
 
     while True:
         try:
-            if ENGINE is None or RELOADING.is_set() or TALKING_ANY.is_set() or not CLIENTS:
+            if ENGINE is None or RELOADING.is_set() or TALKING_ANY.is_set() \
+                    or (not CLIENTS and not MEDIA_HUB.has_subscribers()):
                 prepared_jpeg = None
                 player = None
                 player_pool = None
@@ -1390,12 +1434,16 @@ async def _idle_loop():
 
             t_frame = time.monotonic()
             async with GPU_LOCK:
-                if RELOADING.is_set() or TALKING_ANY.is_set() or not CLIENTS:
+                if RELOADING.is_set() or TALKING_ANY.is_set() \
+                        or (not CLIENTS and not MEDIA_HUB.has_subscribers()):
                     prepared_jpeg = None
                     continue
                 try:
-                    # 池播放仅在纯 idle 态；listening/thinking 走实时微动
-                    pool = IDLE_POOL if FSM.state == "idle" else None
+                    # 池播放仅在纯 idle 态；listening/thinking 走实时微动。
+                    # 空闲行为进行中（回神/叹气）也必须实时渲染：池是固定内容
+                    # 的循环回放，事件驱动的东西放进去就永远看不见。
+                    pool = (IDLE_POOL if (FSM.state == "idle" and not _idle_busy())
+                            else None)
                     if pool is not None and (player is None or player_pool is not pool):
                         # 状态交接：说话收势帧 → listening/thinking 最后实渲帧 → 池，淡化衔接
                         handoff = HANDOFF_JPEG
@@ -1424,11 +1472,14 @@ async def _idle_loop():
                             None, render_idle_jpeg, time.monotonic() - IDLE_T0
                         )
                     header = _frame_header(0, idx, IDLE_TS)
+                    # WebRTC 出口：与 WS 广播解耦，即使没有 WS 客户端，
+                    # 只要有 WebRTC peer 也照样产出（帧源只此一份）。
+                    MEDIA_HUB.publish(0, idx, IDLE_TS, prepared_jpeg)
                     # 并发广播：一个卡死的连接最多拖住自己的 1.5s 超时，
                     # 不能串行拖累其他连接的帧节奏（串行时一个僵尸连接
                     # 会把全局推帧拖到 0.3fps）
                     targets = [(ws, conn) for ws, conn in list(CLIENTS.items())
-                               if conn is not None]
+                               if conn is not None and conn.frames_enabled]
                     if targets:
                         results = await asyncio.gather(
                             *(conn.send_frame(header, prepared_jpeg, 1.5)
@@ -1485,6 +1536,22 @@ async def _idle_loop():
 def _post_speech_state() -> str:
     """说完/失败后的去向：用户仍在说话（倾听标志在）就留在倾听微动。"""
     return "listening" if (ENGINE is not None and ENGINE.listening) else "idle"
+
+
+def _poke_idle(reason: str):
+    """把空闲唤醒度抬回高位（刚说完 / 被打断 / 用户有动作）。
+
+    只影响之后的纯 idle 微动；对话中的 listening/thinking/speaking 不受影响。
+    引擎侧异常不能影响状态机主流程，因此吞掉异常只记日志。
+    """
+    eng = ENGINE
+    fn = getattr(eng, "poke_idle", None) if eng is not None else None
+    if not callable(fn):
+        return
+    try:
+        fn(reason)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
 
 
 async def _barge_in(next_state: str, reason: str):
@@ -1706,6 +1773,7 @@ async def _speak_classic(conn: "ClientConn", text: str, utt: int, voice: str,
 
                     _, frame_idx, ts_ms, jpeg = item
                     last_jpeg = jpeg
+                    MEDIA_HUB.publish(utt, frame_idx, ts_ms, jpeg)
                     if not cancelled:
                         # 取消后只排水不发帧；客户端按 flush 已丢旧会话
                         if not await conn.send_frame(
@@ -1789,6 +1857,8 @@ async def ws_endpoint(sock: WebSocket):
     })
 
     conn = ClientConn(sock)
+    # ?media=rtc：客户端视频走 WebRTC，本连接只做控制面，不再收逐帧 JPEG。
+    conn.frames_enabled = (sock.query_params.get("media") or "") != "rtc"
     CLIENTS[sock] = conn
 
     try:
@@ -1935,6 +2005,21 @@ async def telemetry_ingest(payload: dict):
     return {"ok": True}
 
 
+@app.post("/api/webrtc/offer")
+async def webrtc_offer(payload: dict):
+    """WebRTC 信令：SDP offer → answer（非 trickle，局域网直连）。
+
+    视频出口替代 /ws 的逐帧 JPEG 下行；/ws 仍保留（控制消息 + 兼容回退）。
+    """
+    if ENGINE is None:
+        raise HTTPException(status_code=503, detail="引擎未就绪")
+    sdp = payload.get("sdp")
+    if not isinstance(sdp, str) or not sdp.strip():
+        raise HTTPException(status_code=400, detail="缺少 sdp")
+    type_ = payload.get("type") or "offer"
+    return await WEBRTC_OUT.handle_offer(sdp, type_)
+
+
 @app.get("/api/avatar")
 async def avatar_image():
     """当前头像原图（内存字节）。头像完全内存化，无头像时 404。"""
@@ -1957,6 +2042,19 @@ async def avatar_mask():
     if ENGINE is None or ENGINE.mask_png is None:
         raise HTTPException(status_code=404, detail="mask unavailable")
     return Response(content=ENGINE.mask_png, media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/avatar/cutout")
+async def avatar_cutout():
+    """抠好的静态图（渲染中性帧 × 人物蒙版，PNG 带 alpha）。
+
+    只在该头像注册时算一次、随注册缓存落盘；客户端在 ready / 换头像时
+    拉一次并落本地 —— 打开面板不再重复抠图，也不会先闪一张原背景图。
+    """
+    if ENGINE is None or getattr(ENGINE, "cutout_png", None) is None:
+        raise HTTPException(status_code=404, detail="cutout unavailable")
+    return Response(content=ENGINE.cutout_png, media_type="image/png",
                     headers={"Cache-Control": "no-store"})
 
 

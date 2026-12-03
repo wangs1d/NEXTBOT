@@ -208,9 +208,11 @@ export function registerChatDataRoutes(
               // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）。
               ts: turn.ts == null ? null : turn.ts + 1,
             };
-            // 普通轮次的 WAL messageId 是用户消息锚；只有无用户锚的明日预览
-            // 需要把它作为助手卡 id，避免历史回填与 push 落泡去重失效。
-            if (turn.eveningDigest && turn.clientMessageId) {
+            // 普通轮次的 WAL messageId 是用户消息锚，不能拿来当助手泡 id；
+            // 只有无用户锚的轮次（明日预览 / 主动推送留底）才用它做助手 id——
+            // 推送落泡的客户端 id 是 `push-<stableKey>`，与这里同源，回填时按 id
+            // 去重，不会同一条通知在聊天记录里出现两遍（2026-12-03）。
+            if (turn.clientMessageId && (turn.eveningDigest || !turn.userText)) {
               assistantItem.messageId = turn.clientMessageId;
             }
             // 本轮媒体卡随行下发（2026-11-09）：客户端重装/换设备后回填历史

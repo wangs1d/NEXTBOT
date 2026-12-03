@@ -9,6 +9,8 @@
  * 未知字段归 "note"（杂记类，可被 snapshot 携带但不参与精确路由）。
  */
 
+import { PROFILE_FIELDS } from "./profile-field-registry.js";
+
 export const PROFILE_TAGS = [
   "identity", // 身份：称呼/职业/所在地/生日
   "rhythm", // 作息与节奏：入睡/起床/出门准备/工作时段
@@ -42,9 +44,29 @@ const FIELD_RULES: Array<{ tag: ProfileTag; re: RegExp }> = [
   { tag: "goals", re: /(正在赶|在做|在办|盯|进行中|当前任务|deadline|截止)/ },
   // preference：口味/品牌/兴趣
   { tag: "preference", re: /(喜欢|爱吃|爱喝|偏好|口味|咖啡|奶茶|品牌|爱好|兴趣|常点|爱用|球队|剧|游戏|音乐)/ },
-  // identity：身份字段（放后面做兜底命中）
-  { tag: "identity", re: /^(称呼|昵称|名字|姓名|职业|工作|居住地|所在地|城市|生日|出生|学历|公司|学校|专业|部门|籍贯|家乡|属相|星座)/ },
 ];
+
+/**
+ * identity 的最后一段兜底：标准档案字段（从注册表派生）+ 非档案字段的本地补充。
+ *
+ * 2026-12-02 收敛：此前 identity 规则在 FIELD_RULES 里硬编码了一份字段名单，
+ * 与 PROFILE_FIELDS 是两份平行表，新增字段必然漏改一处（表现为「能写入但召不回」）。
+ * 现在档案字段部分直接取注册表，本地只保留不入权威库的补充词
+ * （学校/专业/籍贯…——它们是身份信息但不进档案库）。
+ *
+ * **惰性构建**：本模块在初始化期就被 structured-fact-store 引用，顶层读
+ * PROFILE_FIELDS 会撞循环依赖的 TDZ，故首次使用时计算并缓存。
+ */
+let identityPattern: RegExp | null = null;
+function identityRule(): RegExp {
+  if (identityPattern === null) {
+    const fields = PROFILE_FIELDS.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    identityPattern = new RegExp(
+      `^(?:${fields}|昵称|工作|所在地|城市|出生|学校|专业|部门|籍贯|家乡|属相|星座)`,
+    );
+  }
+  return identityPattern;
+}
 
 export function taxonomyTagFor(field: string): ProfileTag {
   const f = String(field ?? "").trim();
@@ -52,7 +74,7 @@ export function taxonomyTagFor(field: string): ProfileTag {
   for (const rule of FIELD_RULES) {
     if (rule.re.test(f)) return rule.tag;
   }
-  return "note";
+  return identityRule().test(f) ? "identity" : "note";
 }
 
 /** 类 → 中文显示名（prompt/前端展示用） */

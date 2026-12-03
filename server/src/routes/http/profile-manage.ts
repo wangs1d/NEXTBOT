@@ -10,6 +10,12 @@ import { readProfileMeta, parseProfileLines } from "../../brain/profile-lines-me
 import { UserProfileStore } from "../../services/user-personalization/user-profile-store.js";
 import { ActorContextService } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
+import {
+  readProfileAudit,
+  type ProfileAuditOutcome,
+  type ProfileAuditStage,
+} from "../../services/user-personalization/profile-audit.js";
+import { getIdentityMetrics } from "../../services/user-personalization/profile-metrics.js";
 
 const SECTION_KEYS = new Set(["basic", "location", "interest", "communication", "note"]);
 const SECTION_TITLE_TO_KEY: Record<string, string> = {
@@ -232,6 +238,38 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       await getMemoryLifecycleService().execute({ actorId, intent: "supersede", target: { kind: "fact_field", field, newValue: value, previousValues: result.previous.map((fact) => fact.value) }, reason: "user_profile_edit" });
     }
     return { ok: true, changed: result.changed, field, value, metadata: result.fact.metadata };
+  });
+
+  /**
+   * 画像写入诊断（2026-12-02）：把「为什么没记住 / 为什么重复」从翻日志变成
+   * 一次可查的结构化响应。
+   *
+   *   - audit：近 N 条写入决策（加了什么、被哪条判据拦下、为什么）
+   *   - metrics：同一性判据的健康度（嵌入端点是否曾成功、降级时间与原因）
+   *   - ttl：embedding 降级时能力实际掉档到哪一层
+   *
+   * 只读，不改变任何状态；不传 actorId 时返回全局视图。
+   */
+  app.get("/api/profile/manage/audit", async (request) => {
+    const query = request.query as {
+      actorId?: string;
+      key?: string;
+      stage?: string;
+      outcome?: string;
+      limit?: string;
+    };
+    const limit = Number.parseInt(String(query.limit ?? "50"), 10);
+    return {
+      ok: true,
+      audit: readProfileAudit({
+        actorId: String(query.actorId ?? "").trim() || undefined,
+        key: String(query.key ?? "").trim() || undefined,
+        stage: (query.stage as ProfileAuditStage | undefined) || undefined,
+        outcome: (query.outcome as ProfileAuditOutcome | undefined) || undefined,
+        limit: Number.isFinite(limit) ? limit : 50,
+      }),
+      metrics: getIdentityMetrics(),
+    };
   });
 
   app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/claim/review", async (request, reply) => {

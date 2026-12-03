@@ -20,7 +20,7 @@ import "package:nextbot/features/chat/desktop_digital_human_header.dart";
 import "package:nextbot/features/chat/digital_human_avatar_visual.dart";
 import "package:nextbot/features/chat/digital_human_panel.dart";
 import "package:nextbot/features/chat/digital_human_view.dart";
-import "package:nextbot/features/chat/digital_human_live_view.dart";
+import "package:nextbot/features/chat/digital_human_rtc_view.dart";
 
 Widget _hostChatPage({
   required VoidCallback? onOpenDigitalHuman,
@@ -42,7 +42,7 @@ void main() {
   setUp(() {
     AgentNameStore.instance.clear();
     // 测试环境不连本地推流（8765 可能真的在跑），只用静态兜底图。
-    DigitalHumanLiveView.globallyEnabled = false;
+    DigitalHumanRtcView.globallyEnabled = false;
   });
   tearDown(() => AgentNameStore.instance.clear());
 

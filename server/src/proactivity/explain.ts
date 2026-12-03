@@ -29,6 +29,10 @@ const RULES: Array<{ match: RegExp; say: (m: RegExpMatchArray) => string }> = [
     },
   },
   {
+    match: /^merge_hold:/,
+    say: () => "同一时段攒了几件事，合成一条说，省得连着弹你好几条。",
+  },
+  {
     match: /^slot:.*同触点合并/,
     say: () => "和同一时段的几件事并成一条说，省得连着给你弹好几条。",
   },

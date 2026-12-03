@@ -15,24 +15,16 @@ import { dirname, join } from "node:path";
 import { isEphemeralActorId } from "../src/agent/actor-id.js";
 import { createStructuredFactStoreIfEnabled } from "../src/agentic-memory/structured-fact-store.js";
 import { AgentMemorySyncService } from "../src/services/agent-memory-sync-service.js";
-import {
-  canonicalFieldMap,
-  filterUserFactLikeEntries,
-} from "../src/services/user-personalization/profile-fact-authority.js";
 import { reconcileProfileFactsFromStores } from "../src/services/user-personalization/profile-fact-authority.js";
+import { isLegacyProfileFact } from "../src/services/user-fact-store.js";
 import { UserProfileStore } from "../src/services/user-personalization/user-profile-store.js";
 
 function sanitize(actorId: string): string {
   return actorId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "anonymous";
 }
 
-/** 行式事实库（JSON）去重 + 剔除档案字段副本 */
-async function cleanUserFactFile(
-  actorId: string,
-  fields: ReadonlySet<string>,
-  knownValues: ReadonlyMap<string, readonly string[]>,
-): Promise<number> {
-  if (fields.size === 0) return 0;
+/** 行式事实库（JSON）清理：剔除权威库已持有的档案字段副本 */
+async function cleanUserFactFile(actorId: string): Promise<number> {
   const path = join(process.cwd(), "data", "user-facts", `${sanitize(actorId)}.json`);
   let raw: string;
   try {
@@ -47,11 +39,13 @@ async function cleanUserFactFile(
     return 0;
   }
   const facts = Array.isArray(parsed.facts) ? parsed.facts : [];
-  const { kept, removed } = filterUserFactLikeEntries(
-    facts as Array<{ kind?: string; subject?: string; value: string }>,
-    fields,
-    knownValues,
+  // 剔除档案字段副本：这些字段的唯一权威是 structured_facts（2026-11-13 词表统一）。
+  // 判据复用 user-fact-store 的 isLegacyProfileFact（按旧 subject 前缀 + 值句式识别），
+  // 保守——认不出的保留，宁可多留一条长尾事实，也不误删真实信息。
+  const kept = facts.filter(
+    (f) => !isLegacyProfileFact({ subject: String(f.subject ?? ""), value: String(f.value ?? "") }),
   );
+  const removed = facts.length - kept.length;
   if (removed === 0) return 0;
   const next = JSON.stringify({ ...parsed, facts: kept }, null, 2);
   await mkdir(dirname(path), { recursive: true });
@@ -85,7 +79,6 @@ async function main(): Promise<void> {
   let touched = 0;
   for (const actorId of actors) {
     const facts = factStore.getActiveFacts(actorId);
-    const fields = new Set(canonicalFieldMap(facts).keys());
     if (facts.length === 0) {
       console.log(`- ${actorId}: 权威库无档案字段，跳过`);
       continue;
@@ -95,18 +88,14 @@ async function main(): Promise<void> {
       factStore,
       memorySync,
     });
-    const knownValues = new Map<string, readonly string[]>(
-      [...fields].map((f) => [f, factStore.getAllValuesForField(actorId, f)]),
-    );
-    const walletRemoved = await cleanUserFactFile(actorId, fields, knownValues);
-    if (report.profileChanged || report.profileKvSynced || report.kvRemoved > 0 || walletRemoved > 0) {
+    const walletRemoved = await cleanUserFactFile(actorId);
+    if (report.profileChanged || report.legacyProfileKvCleared || walletRemoved > 0) {
       touched += 1;
     }
     console.log(
       `- ${actorId}: 权威字段=${JSON.stringify(report.fields)} ` +
         `画像${report.profileChanged ? "已投影" : "不变"} ` +
-        `KV画像副本${report.profileKvSynced ? "已同步" : "不变"} ` +
-        `KV 清副本=${report.kvRemoved} 行式库清=${walletRemoved} 条`,
+        `KV 清副本=${report.legacyProfileKvCleared ? 1 : 0} 行式库清=${walletRemoved} 条`,
     );
   }
 

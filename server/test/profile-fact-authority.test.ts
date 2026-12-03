@@ -222,8 +222,6 @@ test("I 端到端收敛：画像投影 + 存量 KV 画像全文副本作废", as
 
   const report = await reconcileProfileFactsFromStores("u1", deps);
   assert.equal(report.profileChanged, true, "画像应被投影");
-  // 2026-11-12：画像不再写 KV 副本（权威 = USER_PROFILE.md）
-  assert.equal(report.profileKvSynced, false, "不得再同步画像 KV 副本");
   assert.equal(report.legacyProfileKvCleared, true, "存量 KV 副本应被作废");
   assert.deepEqual(report.fields, { 称呼: "王哥" });
 
@@ -240,7 +238,6 @@ test("J 端到端收敛幂等：第二次调用零副作用", async () => {
   const snapshot = JSON.stringify(state);
   const second = await reconcileProfileFactsFromStores("u1", deps);
   assert.equal(second.profileChanged, false);
-  assert.equal(second.profileKvSynced, false);
   assert.equal(second.legacyProfileKvCleared, false, "副本已清空，第二次不应再写");
   assert.equal(JSON.stringify(state), snapshot, "收敛必须是幂等变换");
 });

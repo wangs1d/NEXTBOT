@@ -62,6 +62,12 @@ export class PresenceService {
   static readonly IDLE_AFTER_MS = 10 * 60 * 1000;
   /** 手机状态有效期：客户端每次状态变化即报 + 前台服务每 10 分钟心跳一次，30 分钟没刷新即作废 */
   static readonly PHONE_STATE_TTL_MS = 30 * 60 * 1000;
+  /**
+   * 原生后台心跳有效期（2026-12-03）：Android 前台服务每 3 分钟用系统 API 读一次
+   * 亮屏/锁屏/通话/勿扰/充电并直连 HTTP 上报。App 没打开（Flutter 引擎没起）时
+   * WS 不在线，但手机显然还在——这条心跳让「在线」不再等于「App 开着」。
+   */
+  static readonly DEVICE_HEARTBEAT_TTL_MS = 10 * 60 * 1000;
   /** 「解锁中、最近 2min 有交互」= phone_active（需求文档 §3.7 表格原口径） */
   static readonly PHONE_ACTIVE_WINDOW_MS = 2 * 60 * 1000;
   /** 锁屏 < 15min = phone_recent */
@@ -77,6 +83,8 @@ export class PresenceService {
 
   /** actorId → 手机最近状态 */
   private readonly phone = new Map<string, PhoneState>();
+  /** actorId → 原生后台心跳时刻（不依赖 WS/Flutter 引擎） */
+  private readonly deviceHeartbeat = new Map<string, number>();
   /** 当天首次解锁（actorId → 本地日期 + 时刻）：早间触点（first_unlock）的触发条件 */
   private readonly firstUnlockOfDay = new Map<string, { date: string; at: number }>();
 
@@ -94,7 +102,37 @@ export class PresenceService {
   }
 
   noteActivity(actorId: string, at = Date.now()): void {
-    if (this.deviceCount.has(actorId)) this.lastActivity.set(actorId, at);
+    // WS 在线，或原生后台心跳还在有效期内——两者都说明人可能正在手机上。
+    if (this.deviceCount.has(actorId) || this.hasDeviceHeartbeat(actorId, at)) {
+      this.lastActivity.set(actorId, at);
+    }
+  }
+
+  /**
+   * 原生后台心跳（2026-12-03）：App 没打开、WS 不在线时，Android 前台服务仍可用
+   * 系统 API 判断手机状态并直连 HTTP 上报。它不提供投递通道（WS 仍然只能给在线
+   * 连接发），但让「在场/在线」判断不再被 App 是否打开绑架。
+   */
+  noteDeviceHeartbeat(
+    actorId: string,
+    state: Omit<PhoneState, "at" | "lockedSince" | "lastInteractiveAt"> | null,
+    at = Date.now(),
+  ): void {
+    if (!actorId) return;
+    // 先落心跳再喂状态：notePhoneState 里的 noteActivity 要看到这条心跳才肯刷新。
+    this.deviceHeartbeat.set(actorId, at);
+    if (state) this.notePhoneState(actorId, state, at);
+  }
+
+  /** 原生后台心跳是否仍在有效期 */
+  hasDeviceHeartbeat(actorId: string, now = Date.now()): boolean {
+    const at = this.deviceHeartbeat.get(actorId);
+    if (at === undefined) return false;
+    if (now - at > PresenceService.DEVICE_HEARTBEAT_TTL_MS) {
+      this.deviceHeartbeat.delete(actorId);
+      return false;
+    }
+    return true;
   }
 
   /** 记录手机上报的状态；解锁在用顺带算一次活动 */
@@ -176,20 +214,24 @@ export class PresenceService {
     return g?.grade === "in_call" ? "in_call" : g?.grade === "dnd" ? "dnd" : null;
   }
 
-  isOnline(actorId: string): boolean {
-    return (this.deviceCount.get(actorId) ?? 0) > 0;
+  isOnline(actorId: string, now = Date.now()): boolean {
+    return (this.deviceCount.get(actorId) ?? 0) > 0 || this.hasDeviceHeartbeat(actorId, now);
   }
 
   lastActivityAt(actorId: string): number | null {
     return this.lastActivity.get(actorId) ?? null;
   }
 
-  listOnline(): string[] {
-    return [...this.deviceCount.keys()];
+  listOnline(now = Date.now()): string[] {
+    const ids = new Set(this.deviceCount.keys());
+    for (const actorId of this.deviceHeartbeat.keys()) {
+      if (this.hasDeviceHeartbeat(actorId, now)) ids.add(actorId);
+    }
+    return [...ids];
   }
 
   getPresence(actorId: string, now = Date.now()): PresenceState {
-    if (!this.isOnline(actorId)) return "offline";
+    if (!this.isOnline(actorId, now)) return "offline";
     const last = this.lastActivity.get(actorId);
     return last !== undefined && now - last <= PresenceService.IDLE_AFTER_MS ? "active" : "idle";
   }

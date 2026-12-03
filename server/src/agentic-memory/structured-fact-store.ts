@@ -38,6 +38,7 @@ import { MemoryProjectionOutbox } from "./memory-projection-outbox.js";
 import { tokenize } from "../services/memory-record-utils.js";
 import { contentRevision, detachClaimSources, independentEvidenceCount, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 import { peekMemorySuppressionStore } from "./memory-suppression.js";
+import { rankFactsBySalience, renderElidedNotice } from "./fact-salience.js";
 
 /**
  * 事实时态（2026-10-19 时间锚定）：
@@ -1511,7 +1512,15 @@ export class StructuredFactStore {
     const day = (iso: string | null | undefined): string =>
       iso ? iso.slice(5, 10).replace("-", "/") : "";
 
-    const lines = facts.slice(0, 20).map((f) => {
+    // 2026-12-02 召回按重要性排序（此前按 updated_at 硬截断前 20 条）：
+    // 超过容量时靠后的字段会静默消失，「新学会一个偏好就挤掉我叫什么」。
+    // 现在按 身份权重 × 确认度 × 新鲜度 排序，并显式告知被截断的条数。
+    const MAX_RENDERED_CURRENT = 20;
+    const rankedFacts = rankFactsBySalience(facts);
+    const shownFacts = rankedFacts.slice(0, MAX_RENDERED_CURRENT);
+    const elidedCurrent = Math.max(0, rankedFacts.length - shownFacts.length);
+
+    const lines = shownFacts.map((f) => {
       const updatedAt = day(f.updatedAt);
       const grounded = groundedFields?.has(f.field)
         ? " ← 本轮提问相关，基于此回答"
@@ -1574,6 +1583,7 @@ export class StructuredFactStore {
     // 根本进不了最终 prompt——故只留精简块头。规则移到真正生效的位置：
     //   · 问一答一 / 称呼用法 / 名字方向 → prompt-assembler.GLOBAL_MEMORY_RULE；
     //   · 「称呼=X 是你对用户的呼语」随数据行存活 → 下方 FIELD_HINTS。
+    const elidedNotice = renderElidedNotice(elidedCurrent);
     return [
       "【用户档案·结构化事实】",
       ...lines.map((line) =>
@@ -1581,6 +1591,8 @@ export class StructuredFactStore {
       ),
       ...pastLines,
       ...planLines,
+      // 截断可见：显式提示还有未展示的事实，避免模型把「没看到」当成「不存在」
+      ...(elidedNotice ? [elidedNotice] : []),
     ].join("\n");
   }
 

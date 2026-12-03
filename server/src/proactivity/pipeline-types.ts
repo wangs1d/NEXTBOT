@@ -69,6 +69,12 @@ export type ProactiveProposal = {
    * 落屏（如实展示"这是几点该响的提醒"），而不是补推到达时刻。
    */
   firedAt?: number;
+  /**
+   * 同一时段合并的等待标记（2026-12-03）：非紧急提案先压 `mergeWindowMs`，
+   * 期间攒到同 actor 的多条就一次说完。带此标记的挂起项才会被合并窗口
+   * 提前取走——其他原因的延迟（择时/触达闸）不得被误并。
+   */
+  mergeHold?: boolean;
   /** 是否允许打断进行中的对话（critical 默认允许） */
   interruptible?: boolean;
   source: string;

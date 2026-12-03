@@ -114,10 +114,18 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
     domain: "profile",
     authority: "file:user_profiles/<actor>/USER_PROFILE.md",
     owner: "services/user-personalization/user-profile-store.ts",
+    /**
+     * 2026-12-02 收口：所有生产者都必须经唯一的落盘口
+     * services/user-personalization/profile-write-commit.ts（commitProfileWrite）。
+     * 直接调用 UserProfileStore.write 的旁路已全部改道；新增生产者在此登记，
+     * 否则 assertMemoryWriter 会在运行时抛错（见 profile-write-commit 的单测）。
+     */
     producers: [
       { id: "UserProfileStore", file: "services/user-personalization/user-profile-store.ts" },
       { id: "UserProfileAggregator", file: "brain/user-profile-aggregator.ts" },
       { id: "ProfileFactAuthority", file: "services/user-personalization/profile-fact-authority.ts" },
+      { id: "UserPersonalizationService", file: "services/user-personalization/user-personalization-service.ts" },
+      { id: "ProfileWriteCommit", file: "services/user-personalization/profile-write-commit.ts" },
     ],
     readers: ["PromptContextBuilder", "UserPersonalizationService"],
     // KV 全文副本已删除：画像以文件为唯一权威，读取时实时投影。

@@ -2225,8 +2225,28 @@ export class ChatThreadStore {
   ): string | null {
     const trimmed = text.trim();
     if (!trimmed) return null;
-    const msgs = this.history.get(sessionId);
+    // 主动消息留痕（2026-12-03）：进程刚重启 / 该会话本进程还没聊过时，线程只在
+    // 持久层——只查内存会让「Agent 说过什么」在重启后彻底消失（用户实感：追问它
+    // 刚发的消息，它反问「要不要我现在去看看是什么内容」）。这里与 thread() 同源
+    // 恢复，缺省不建脏内容（systemProvider 已注入则拿到正式会话头）。
+    const msgs =
+      this.history.get(sessionId) ??
+      this.thread(sessionId, this.sessionSystemProvider?.() ?? "");
     if (!msgs) return null;
+    // 同一句话不重复入线程：主动消息可能既走 WS 直投、又走系统推送（灰区补推 /
+    // 客户端写穿），两条通道各调一次留痕会变成「自己说过两遍」。只在最近几条里
+    // 找同文——跨天的同一句提醒仍应保留各自的出现记录。
+    const recent = msgs.slice(-8);
+    if (
+      recent.some(
+        (m) =>
+          m.role === "assistant" &&
+          typeof m.content === "string" &&
+          m.content.trim() === trimmed,
+      )
+    ) {
+      return null;
+    }
 
     let insertAfter = msgs.length - 1;
     if (clientMessageId) {

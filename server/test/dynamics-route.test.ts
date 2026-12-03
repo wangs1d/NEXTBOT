@@ -25,14 +25,18 @@ const iconv = require("iconv-lite") as {
 const { BillParcelLedger } = await import("../src/services/bill-parcel-ledger.js");
 const { registerDynamicsRoutes } = await import("../src/routes/http/dynamics.js");
 const { resolveMonthlyWindow } = await import("../src/services/monthly-bill-summary.js");
+const { SourceStore } = await import("../src/proactivity/source-store.js");
 
 const ACTOR = "u-dynamics";
 
-function makeApp(ledger: InstanceType<typeof BillParcelLedger>) {
+function makeApp(
+  ledger: InstanceType<typeof BillParcelLedger>,
+  sourceStore: InstanceType<typeof SourceStore> | null = null,
+) {
   const app = Fastify();
   registerDynamicsRoutes(app, {
     billParcelLedger: ledger,
-    sourceStore: null,
+    sourceStore,
     subscriptionAudit: null,
   });
   return app;
@@ -129,10 +133,56 @@ test("响应里没有 alerts：提醒归日程页，动态页只放账单/快递
     assert.equal("alerts" in body, false);
     // 三类真数据源仍在（空台账时给空数组/零值，不整体失败）
     assert.equal(body.ok, true);
-    for (const key of ["bills", "parcels", "mail"] as const) {
+    for (const key of ["bills", "parcels", "mail", "sms"] as const) {
       assert.ok(key in body, `${key} 区块必须存在`);
     }
     assert.equal((body.mail as Record<string, unknown>).recent instanceof Array, true);
+  } finally {
+    await app.close();
+  }
+});
+
+test("动态页短信要事：有用短信捕捉，验证码/广告/寒暄挡掉，账单快递不重复", async () => {
+  const ledger = makeLedger();
+  const store = new SourceStore({
+    dataPath: mkdtempSync(join(tmpdir(), "dynamics-sms-")),
+    disablePersist: true,
+  });
+  const now = Date.now();
+  const feedSms = (id: string, body: string, direction = "inbox"): void => {
+    store.feed({
+      stream: "sms",
+      actorId: ACTOR,
+      at: now - 60_000,
+      salience: "low",
+      fingerprint: `sms:test:${id}`,
+      payload: { recordType: "record", id, address: "95588", body, direction },
+    });
+  };
+  feedSms("1", "您预订的航班 MU5101 将于明日 09:30 起飞，请提前值机");
+  feedSms("2", "【某应用】验证码 482913，5 分钟内有效");
+  feedSms("3", "限时特惠，会员日全场折扣，回复TD退订");
+  feedSms("4", "【顺丰】您的包裹已到驿站，取件码 8-2-3041");
+  feedSms("5", "好的 收到 谢谢");
+  feedSms("6", "我自己发出的一条短信", "sent");
+
+  const app = makeApp(ledger, store);
+  try {
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/dynamics?userId=${encodeURIComponent(ACTOR)}`,
+    });
+    assert.equal(res.statusCode, 200);
+    const body = res.json() as Record<string, any>;
+    const texts = (body.sms.recent as Array<Record<string, unknown>>).map(
+      (e) => e.text,
+    );
+    assert.deepEqual(
+      texts,
+      ["您预订的航班 MU5101 将于明日 09:30 起飞，请提前值机"],
+      "只保留非垃圾、非账单快递的其他有用短信",
+    );
+    assert.equal(body.sms.count, 1);
   } finally {
     await app.close();
   }

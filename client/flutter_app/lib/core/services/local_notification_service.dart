@@ -9,7 +9,6 @@ import "package:permission_handler/permission_handler.dart";
 import "client_telemetry.dart";
 import "local_notification_actions.dart";
 import "notification_id.dart";
-import "proactive_decision.dart";
 import "ws_event_router.dart"
     show WsEventCatalog, WsEventRouter, WsSubscribeScope, wsEventPayload;
 import "../models/notify_action.dart";
@@ -35,13 +34,13 @@ class LocalNotificationService {
   /// 通知点按回调（main.dart 注入：回传 outcome 反馈）
   static void Function(String deliveryId, String outcome)? onOutcome;
 
-  /// 「点开一条带决策的通知」（2026-11-30 §4.4 行 2）：main.dart 注入，
-  /// 负责把 [DecisionRequest] 端成决策半屏页。
+  /// 通知正文被点：main.dart 注入，把用户带回对话界面看那条消息
+  /// （2026-12-03 用户定调：主动内容一律先落对话流，点通知只做导航，
+  /// 不再弹任何底部半屏页）。
   ///
-  /// 为什么要有这个回调而不是在通知服务里直接弹卡：本服务是**无界面层**的
-  /// （还要被后台 isolate 复用），拿不到 BuildContext；半屏页必须挂在手机主壳
-  /// 那个 MaterialApp 的导航器上（与 QuickNoteSheet 同一个坑位）。
-  static void Function(DecisionRequest decision)? onDecisionTap;
+  /// 为什么要有这个回调而不是在通知服务里直接导航：本服务是**无界面层**的
+  /// （还要被后台 isolate 复用），拿不到 BuildContext；导航必须由主壳做。
+  static void Function()? onOpenChat;
 
   /// 测试注入口（2026-12-02）：非空时 [show] 直接委托给它，不再走插件。
   /// 单测用它记录调用（标题/正文/deliveryId）断言后台横幅行为。
@@ -199,12 +198,9 @@ class LocalNotificationService {
     ClientEventTelemetry.track("proactive_opened",
         deliveryId: deliveryId,
         props: const <String, Object>{"surface": "notification"});
-    // §4.4 行 2：点开通知 = 要处理这条决策。载荷里带得出 intentId + 动作
-    // （见 show() 的 payloadMap，服务端厂商推送的 data 用的是同一套键名），
-    // 就把它交给主壳端出的决策半屏页；认不出决策（普通通知）就什么都不做。
-    final DecisionRequest? decision =
-        DecisionRequest.parse(data, nowMs: DateTime.now().millisecondsSinceEpoch);
-    if (decision != null) onDecisionTap?.call(decision);
+    // 点通知只负责把用户带回对话界面（2026-12-03 用户定调）：这条内容已经在
+    // 对话流里，动作按钮也挂在气泡上，不再额外弹底部半屏页。
+    onOpenChat?.call();
   }
 
   static Future<void> show({
@@ -303,8 +299,8 @@ class LocalNotificationService {
     final Map<String, dynamic> payloadMap = <String, dynamic>{
       if (deliveryId != null && deliveryId.isNotEmpty) "deliveryId": deliveryId,
       if (intentId != null && intentId.isNotEmpty) "intentId": intentId,
-      // 标题/正文一起进载荷（2026-11-30 §4.4）：NotificationResponse 只回传 payload，
-      // 拿不到通知本身的 title/body，而决策半屏页要照原样把这条决策念给用户。
+      // 标题/正文一起进载荷：NotificationResponse 只回传 payload，拿不到通知
+      // 本身的 title/body；点开时按 deliveryId 回传 outcome、按该载荷回到对话。
       "title": title,
       "body": body,
       if (actions.isNotEmpty)

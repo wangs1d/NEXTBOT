@@ -20,6 +20,7 @@ import type { PhoneSignalBucketStore } from "../../proactivity/phone-signal-buck
 import { buildFunnel } from "../../proactivity/funnel-metrics.js";
 import type { MobilePushService } from "../../proactivity/mobile-push-service.js";
 import type { ProactivitySuppressionStore } from "../../proactivity/suppression-store.js";
+import type { PresenceService } from "../../proactivity/presence-service.js";
 import type { ProactiveOutcome } from "../../proactivity/pipeline-types.js";
 
 const ALLOWED_OUTCOMES = new Set<ProactiveOutcome>([
@@ -162,6 +163,8 @@ export function registerProactivityPipelineRoutes(
     suppressionStore?: ProactivitySuppressionStore | null;
     /** 端侧聚合的手机信号桶（§7.2），诊断页只读 */
     phoneBuckets?: PhoneSignalBucketStore | null;
+    /** 在场服务：原生后台心跳入口（App 没打开时也能判断手机是否在线） */
+    presence?: PresenceService | null;
   },
 ): void {
   const pipeline = deps.pipeline;
@@ -651,6 +654,38 @@ export function registerProactivityPipelineRoutes(
     }
     const entries = pushService.register(actorId, { provider, token: body.token?.trim() || undefined, deviceId: body.deviceId?.trim() || undefined });
     return { ok: true, actorId, entries };
+  });
+
+  /**
+   * 原生后台心跳（2026-12-03）：Android 前台服务在 App 没打开时，用系统 API 读
+   * 亮屏/锁屏/通话/勿扰/充电，直连 HTTP 上报。它不建立 WS，只回答「手机还在不在」。
+   * 鉴权：优先用已注册的 push token 比对（同一台设备注册过的 token）；
+   * 没有注册 token 的旧设备退化为无凭证心跳——它只能影响在场判断，拿不到任何数据。
+   */
+  app.post("/api/proactivity/phone-presence", async (request, reply) => {
+    if (!deps.presence) return reply.code(503).send({ ok: false, error: "presence not wired" });
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const actorId = String(body.actorId ?? "").trim();
+    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    if (pushService) {
+      const entries = pushService.listByActor(actorId);
+      const token = String(body.pushToken ?? body.token ?? "").trim();
+      if (entries.length > 0 && (!token || !entries.some((e) => e.token === token))) {
+        return reply.code(401).send({ ok: false, error: "push token mismatch" });
+      }
+    }
+    const rawState =
+      body.state && typeof body.state === "object"
+        ? (body.state as Record<string, unknown>)
+        : body;
+    deps.presence.noteDeviceHeartbeat(actorId, {
+      interactive: rawState.interactive === true,
+      screenOn: rawState.screenOn !== false,
+      inCall: rawState.inCall === true,
+      dnd: rawState.dnd === true,
+      charging: rawState.charging === true,
+    });
+    return { ok: true, actorId, online: true };
   });
 
   app.delete("/api/proactivity/push/register", async (request) => {

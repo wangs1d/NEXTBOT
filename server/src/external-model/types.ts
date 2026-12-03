@@ -174,6 +174,12 @@ export type AgentPromptMemoryContext = {
    */
   clientSurfaces?: string;
   /**
+   * 最近接到的手机短信（2026-12-03）：已接入手机桥的用户，Agent 不必每次先调
+   * phone.sms_list 才知道内容。只注入最近少量、已脱敏（验证码省略）的来信，
+   * 作为对话背景；完整历史仍由工具按需查询。
+   */
+  recentPhoneMessages?: string;
+  /**
    * 当前情绪状态摘要：LimbicCortex/EmotionModulator 的 VAD 值可读化输出。
    * 让 LLM 知道自己当前的情绪（如低落、兴奋、关注），影响回复语气。
    * 由 agent-core 从 brainCenter.limbicCortex.getEmotion() 拉取并格式化注入。

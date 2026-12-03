@@ -309,7 +309,7 @@ test("quiet 档（只在有事时）：事件照记，一条跟进都不发", ()
   assert.equal(listFollowUps(dbPath, "u1").length, 1, "不开口不等于不记得：用户哪天问起来它还在");
 });
 
-test("quiet 档兜底：跟进带 tier=social，社交预算 0 这一关也过不去", () => {
+test("quiet 档：服务层 tierAllows 先拦跟进；额度本身仍有 3 条（Muse 五档）", () => {
   const dir = tmp("-fu-quiet");
   const now = { value: WED_1300 };
   const quietGovernor = new FrequencyGovernor({
@@ -317,8 +317,8 @@ test("quiet 档兜底：跟进带 tier=social，社交预算 0 这一关也过�
     tierOf: () => "quiet",
     nowFn: () => new Date(now.value),
   });
-  assert.equal(quietGovernor.socialBudgetOf("u1"), 0, "§3.10「只在有事时」= 社交预算 0");
-  assert.equal(quietGovernor.tierAllows("u1", "followup"), false);
+  assert.equal(quietGovernor.socialBudgetOf("u1"), 3, "安静档额度 3（Muse 量级）");
+  assert.equal(quietGovernor.tierAllows("u1", "followup"), false, "安静档不做跟进类提问");
 
   // 绕过服务那道闸（模拟装配漏接）：把一条真实的跟进提案直接投给管道
   const { svc, dbPath } = makeService({ tier: "quiet" });
@@ -344,12 +344,10 @@ test("quiet 档兜底：跟进带 tier=social，社交预算 0 这一关也过�
   presence.markConnected("u1", now.value - MIN);
   // deliverAfter 抹平到当下：排除「因为还没到点所以没发」，只留频控这一条解释
   const d = pipeline.submitProposal({ ...svc.buildProposal(rec, now.value), deliverAfter: now.value - MIN });
-  assert.notEqual(d.verdict, "delivered", `quiet 档发出去了：${JSON.stringify(d.reasonChain)}`);
-  assert.equal(delivered.length, 0);
-  assert.ok(
-    d.reasonChain.some((r) => r.includes("social_budget_exhausted")),
-    `原因应落在社交预算上，实得 ${JSON.stringify(d.reasonChain)}`,
-  );
+  // 绕过服务层后不再有第二道「预算 0」兜底：安静档的额度是 3，靠服务层的
+  // tierAllows 决定不做跟进；这是 Muse 五档模型（额度是上限，不是内容闸）。
+  assert.equal(d.verdict, "delivered", `实得 ${JSON.stringify(d.reasonChain)}`);
+  assert.equal(delivered.length, 1);
 });
 
 // ─── 「别跟进这个」→ 同类 30 天抑制 ───

@@ -43,8 +43,11 @@ type AgentProfileNameOrigin = "self" | "user" | "default";
 
 type UserPreferences = {
   /**
-   * 主动触达档位（2026-11-23 §3.10）：quiet=只在有事时 / normal=正常（默认）/
-   * chatty=多聊点。设置页与「了解你」的提问都能改；频控预算与触点计划都读这一档。
+   * 主动触达档位（2026-11-23 §3.10；2026-12-03 对齐 Muse 改为五档）：
+   * quiet=安静（3 条）/ reserved=克制（6）/ normal=标准（15，默认）/
+   * chatty=主动（24）/ clingy=黏人（不设上限）。
+   * 设置页与「了解你」的提问都能改；频控预算、触点计划与合并窗口都读这一档
+   * （标定值见 proactivity/frequency-policy.ts）。额度只是上限，实际开口看牵挂账本。
    * 可选：历史落盘的 prefs 没有这个块，缺省按 normal。
    */
   proactivity?: {
@@ -53,8 +56,8 @@ type UserPreferences = {
   agentProfile: AgentProfile;
 };
 
-/** 主动触达频率档名（与 TouchpointPlanner 的 FrequencyTier 同口径） */
-type ProactiveFrequencyTier = "quiet" | "normal" | "chatty";
+/** 主动触达频率档名（与 TouchpointPlanner 的 FrequencyTier 同口径，五档） */
+type ProactiveFrequencyTier = "quiet" | "reserved" | "normal" | "chatty" | "clingy";
 
 const VALID_MOODS = new Set<AgentProfileMoodStyle>([
   "funny",
@@ -133,7 +136,15 @@ function getFrequencyTier(actorId: string): ProactiveFrequencyTier {
 
 /** 设定频率档（PUT 接口与「了解你」回答共用）；非法值忽略 */
 function setFrequencyTier(actorId: string, tier: unknown): ProactiveFrequencyTier | null {
-  if (tier !== "quiet" && tier !== "normal" && tier !== "chatty") return null;
+  if (
+    tier !== "quiet" &&
+    tier !== "reserved" &&
+    tier !== "normal" &&
+    tier !== "chatty" &&
+    tier !== "clingy"
+  ) {
+    return null;
+  }
   frequencyTierCache.set(actorId, tier);
   const prefs = prefsStore.get(actorId);
   if (prefs) prefs.proactivity = { ...prefs.proactivity, frequencyTier: tier };

@@ -8,7 +8,7 @@
  *
  * API来源（2026-10-27：国际实时发现 Foursquare 优先 + Overpass 兜实时）：
  *   - 高德 v3 place/text: 国内 POI 搜索（景点/酒店/餐厅/咖啡茶馆，extensions=all 带实拍图）
- *   - Foursquare Places v3: 国际 POI 主源（按类别 ID 分池，rating/photos 平台校验，需 FSQ_API_KEY）
+ *   - Foursquare Places v3: 国际 POI 主源（按类别 ID 分池，rating 平台校验，需 FSQ_API_KEY）
  *   - OSM Overpass: 国际免 key 实时发现源（未配 FSQ key / 空结果时生效，见 overpass-service.ts）
  *   - Nominatim: 仅地理编码（地名→坐标）
  *
@@ -28,6 +28,8 @@ import { isPlausiblePoiName } from './poi-name-filter.js';
 import { pricingService, formatQuotePriceInfo, type MemberTier, type PriceQuote, type BoundPlatform, type PricingContext } from './pricing-service.js';
 import { travelMediaStore, type PoiMediaType } from './travel-media-store.js';
 import { fetchBingPhotoUrls } from './bing-photos.js';
+import { fetchStockPhotoUrls } from './stock-photos.js';
+import { WIKI_BLOCKED_PATTERNS, STOCK_WATERMARK_HOST_SUFFIXES, isStockWatermarkHost } from './image-url-filters.js';
 import { destinationCoverStore, type DestinationCoverSource } from './travel-destination-cover-store.js';
 import { compressImage } from '../../services/image-caption-service.js';
 import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from '../../external-model/resolve-provider.js';
@@ -479,6 +481,7 @@ function imageQualifierFor(type: string, poiName: string): string | undefined {
   const labels: Array<[RegExp, string]> = [
     [/^(attraction|sight|shopping|indoor|other)$/, '景点'],
     [/^(hotel|stay)$/, '酒店'],
+
     [/^(restaurant|food)$/, '美食'],
   ];
   const row = labels.find(([re]) => re.test(type || ''));
@@ -487,47 +490,37 @@ function imageQualifierFor(type: string, poiName: string): string | undefined {
   return (poiName || '').includes(label) ? undefined : label;
 }
 
+/**
+ * 图库搜词（Unsplash/Pexels，2026-12-02 接入）：图库站收录的是风格化摄影图，
+ * 具体 POI（尤其中文长尾）命中率极低，所以查询词用「目的地 + 英文类别词」，
+ * 返回目的地相符的专业高清图。景点先试专名（知名地标图库有收录）。
+ */
+function stockQueryFor(type: string, poiName: string, destination?: string): string {
+  const cat: Record<string, string> = {
+    hotel: 'luxury hotel resort',
+    restaurant: 'restaurant food dining',
+    cafe: 'coffee shop cafe',
+  };
+  const dest = (destination ?? '').trim();
+  if (type === 'attraction') {
+    const name = (poiName || '').trim();
+    // 中文专名在图库站基本无收录，直接走目的地词；拉丁专名才值得试
+    const nameIsLatin = name.length > 0 && !/[\u4e00-\u9fa5]/.test(name);
+    if (nameIsLatin) return dest ? `${dest} ${name}` : name;
+    return dest ? `${dest} landmark` : 'landmark travel';
+  }
+  return dest ? `${dest} ${cat[type] ?? 'travel'}` : (cat[type] ?? 'travel scenic');
+}
+
 const OSM_NOMINATIM_BASE = 'https://nominatim.openstreetmap.org/search';
 
 // ===== Wikimedia 图片搜索配置 =====
-// 文件名黑名单：排除地图、图标、标记等非实拍图
-const WIKI_BLOCKED_PATTERNS = [
-  /map/i, /icon/i, /logo/i, /flag/i, /\bpin\b/i, /marker/i, /symbol/i,
-  /svg$/i, /sign/i, /coat[_-]?of[_-]?arms/i, /pictogram/i, /emblem/i,
-  /blank[_-]?flag/i, /no[_-]?image/i, /placeholder/i, /locator/i,
-];
+// 文件名黑名单 WIKI_BLOCKED_PATTERNS 与图库水印站黑名单
+// STOCK_WATERMARK_HOST_SUFFIXES / isStockWatermarkHost 共享自
+// image-url-filters.ts（2026-12-02 抽出：必应回填链路 bing-photos.ts 同用）。
 const WIKI_MIN_WIDTH = 640;
 const WIKI_MIN_HEIGHT = 480;
 const WIKI_GPS_MAX_RADIUS_KM = 50; // EXIF GPS 校验半径
-
-// ===== 图库水印站（2026-10-15）=====
-// 摄图网等图库的 CDN 预览图都烙着站标水印（699pic 实证：贵阳封面中幅
-// 「摄图网 699pic.com」水印），做封面/POI 实拍图版权与观感双输；当前主模型
-// MiniMax-M3 无视觉能力，rankCoverWithVlm 终审闸结构性缺席，host 级黑名单
-// 是仅存的画质过滤（与 WIKI_BLOCKED_PATTERNS 文件名黑名单同族）。
-const STOCK_WATERMARK_HOST_SUFFIXES = [
-  '699pic.com',      // 摄图网（贵阳封面实测水印）
-  'nipic.com',       // 我图网
-  'vcg.com',         // 视觉中国
-  'gettyimages.com', // Getty
-  'ibaotu.com',      // 包图网
-  '51yuansu.com',    // 觅元素
-  'gaoding.com',     // 稿定设计
-  '818ps.com',       // 稿定旗下
-  'photophoto.cn',   // 图行天下
-  'quanjing.com',    // 全景网
-] as const;
-
-function isStockWatermarkHost(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    return STOCK_WATERMARK_HOST_SUFFIXES.some(
-      (s) => host === s || host.endsWith(`.${s}`),
-    );
-  } catch {
-    return false;
-  }
-}
 
 // ===== 必应图片搜索（2026-10-12 起为 POI 配图的主源）=====
 // 为什么是必应而不是 Wikimedia：本机网络下 commons.wikimedia.org 与
@@ -1213,9 +1206,9 @@ export class PlanningService {
     this.reportProgress(request.sessionId, "media", "正在装配图片与点评…");
     const tMedia0 = Date.now();
     // 茶歇 cafe 不在缓存三桶（attractions/hotels/restaurants）里，findCachedPOIImages
-    // 查不到——这里把 cafe 已抓到的实拍图（2026-10-15 高德图退役后仅剩 FSQ
-    // photos，国际茶歇）按 poiId 透传进媒体装配；国内茶歇无图进 missing，
-    // 与其他 POI 同走 web 图搜后台回填。
+    // 查不到——这里把 cafe 已抓到的实拍图按 poiId 透传进媒体装配。2026-12-02
+    // FSQ photos 退役后国际茶歇同样无图进 missing，与其他 POI 同走
+    // Wikimedia → Unsplash/Pexels 图库 → 必应 的后台回填链。
     const cafeImagesByPoiId = new Map<string, string[]>(
       cafes.filter(c => (c.images?.length ?? 0) > 0).map(c => [c.id, c.images!]),
     );
@@ -1251,6 +1244,17 @@ export class PlanningService {
       selectedTransport: request.selectedTransport,
     });
     const pricingSummary = this._summarizePricing(days, pricingCtx, livePricing);
+
+    // 8.45 住宿条目出清（2026-12-02 用户定稿）：酒店不是行程站点——每日时间线
+    // 只留景点/餐饮/茶歇，住宿信息走预订卡与「住哪儿」落位。住宿锚定依旧生效：
+    // 交通腿从酒店起算、房费由 _summarizePricing 计入总价，都在上面计价阶段
+    // 完成（彼时酒店条目还在，实时房价查询与报价汇总不受影响）。
+    // 仅当天完全没有实质条目时保留「酒店自由活动」占位，保证任何一天都不会空白。
+    for (const day of days) {
+      if (day.items.some(it => it.type !== 'hotel')) {
+        day.items = day.items.filter(it => it.type !== 'hotel');
+      }
+    }
 
     // 8.5 剧本式攻略（travel-upgrade-plan）：逐站 why/photoTip/pitfall 标注 + 每日
     //     主题线 + 横向聚合清单（出片/漂亮饭/避雷）。全模板化生成，数据只来自
@@ -4751,12 +4755,11 @@ export class PlanningService {
 
     const attractionTotal = days.reduce((n, d) => n + d.items.filter(it => it.type === 'attraction').length, 0);
     const mealTotal = days.reduce((n, d) => n + d.items.filter(it => it.type === 'restaurant').length, 0);
-    const hotelTotal = days.reduce((n, d) => n + d.items.filter(it => it.type === 'hotel').length, 0);
     const daysWithAttractions = days.filter(d => d.items.some(it => it.type === 'attraction')).length;
     this.reportProgress(
       sessionId,
       'schedule',
-      `已编排完成：${dayCount} 天 · ${attractionTotal} 个景点 · ${mealTotal} 次用餐 · ${hotelTotal} 处住宿安排`,
+      `已编排完成：${dayCount} 天 · ${attractionTotal} 个景点 · ${mealTotal} 次用餐`,
     );
     console.log(
       `[PlanningService] 每日完整性: ${daysWithAttractions}/${dayCount} 天有景点安排，` +
@@ -4983,7 +4986,11 @@ export class PlanningService {
     if (!before || before.imageCount === 0) {
       let fetched = await this.fetchSingleWithRetry(name, type, latitude, longitude);
       if (fetched.length === 0) {
-        // Wikimedia 盖不住的长尾 POI（酒店/小馆）由必应兜底
+        // 长尾 POI 高清图库图（Unsplash/Pexels）；此处无目的地上下文，走类别词
+        fetched = await this.fetchStockImagesFor(type, name);
+      }
+      if (fetched.length === 0) {
+        // 图库也没命中才落必应兜底
         try {
           fetched = await fetchBingPhotoUrls(name, 3);
         } catch {
@@ -5033,7 +5040,11 @@ export class PlanningService {
             if (!agg || agg.imageCount === 0) {
               let fetched = await this.fetchSingleWithRetry(info.name, info.type, info.latitude, info.longitude);
               if (fetched.length === 0) {
-                // Wikimedia 盖不住的长尾 POI（酒店/小馆）由必应兜底
+                // 长尾 POI 高清图库图（Unsplash/Pexels）：目的地+类别词，专业摄影图
+                fetched = await this.fetchStockImagesFor(info.type, info.name, entry?.destination);
+              }
+              if (fetched.length === 0) {
+                // 图库也没命中（目的地冷门/接口不可达）才落必应兜底
                 try {
                   fetched = await fetchBingPhotoUrls(info.name, 3);
                 } catch {
@@ -5057,6 +5068,26 @@ export class PlanningService {
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, missing.length) }, () => worker()));
       console.log(`[PlanningService] 后台媒体回填完成: ${tag}`);
     })().finally(() => this.backfillInFlight.delete(tag));
+  }
+
+  /**
+   * 图库高清图（Unsplash/Pexels，2026-12-02 接入）：长尾 POI 的质量主力源。
+   * 查询词 = 目的地 + 类别词（图库站不收录具体小 POI，专名搜索必空）；
+   * 失败静默为空，由调用方继续走必应兜底。
+   */
+  private async fetchStockImagesFor(
+    type: string,
+    poiName: string,
+    destination?: string,
+  ): Promise<string[]> {
+    try {
+      const hits = await fetchStockPhotoUrls(stockQueryFor(type, poiName, destination), 3);
+      if (hits.length > 0) return hits;
+      // 图库对「目的地+类别」都空（接口失败/超冷门）就不硬凑，交必应
+      return [];
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -5101,8 +5132,11 @@ export class PlanningService {
     // 2026-10-15 高德实拍图退役：新搜索不再种子实拍图，但 7 天期磁盘缓存里
     // 还烤着旧的高德图 URL（aos-comment.amap.com / store.is.autonavi.com），
     // 读取时按 host 过滤丢弃，缓存自然过期后这段就是空过滤。
+    // 2026-12-02 FSQ 实拍图同款退役：400x300 平台小图观感差，缓存里烤着的
+    // FSQ URL（4sqi.net/foursquare.com）同样读取时丢弃，交给图库回填链。
     return (list.find((p) => p.id === poiId)?.images ?? [])
-      .filter((u) => !/^https?:\/\/[^/]*(amap|autonavi)\.com\//i.test(u));
+      .filter((u) => !/^https?:\/\/[^/]*(amap|autonavi)\.com\//i.test(u))
+      .filter((u) => !/4sqi\.net|foursquare/i.test(u));
   }
 
   /**

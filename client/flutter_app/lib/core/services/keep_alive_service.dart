@@ -69,6 +69,40 @@ class KeepAliveService {
     }
   }
 
+  /// 原生后台在场心跳配置（2026-12-03）。
+  ///
+  /// 只把 actorId / httpBase 写进原生 SharedPreferences；手机状态与 push token
+  /// 由原生自己读系统 API 和 `pai_push`。配置落盘后，即使 App 没打开、Flutter
+  /// 引擎没起，常驻前台服务也会每 3 分钟报一次「手机还在不在」。
+  static Future<void> configurePresenceHeartbeat({
+    required String actorId,
+    required String httpBase,
+  }) async {
+    final String actor = actorId.trim();
+    if (actor.isEmpty || !actor.contains("@")) return;
+    try {
+      await _channel.invokeMethod<bool>("configurePresenceHeartbeat", <String, String>{
+        "actorId": actor,
+        "httpBase": httpBase,
+      });
+    } on MissingPluginException {
+      /* 桌面/旧版本原生没有这个通道：静默跳过 */
+    } catch (e) {
+      debugPrint("[keep-alive] presence heartbeat configure failed: $e");
+    }
+  }
+
+  /// 登出/切换账号：清掉原生心跳身份，避免继续替旧账号报在场。
+  static Future<void> clearPresenceHeartbeat() async {
+    try {
+      await _channel.invokeMethod<bool>("clearPresenceHeartbeat");
+    } on MissingPluginException {
+      /* 桌面/旧版本无此通道 */
+    } catch (e) {
+      debugPrint("[keep-alive] presence heartbeat clear failed: $e");
+    }
+  }
+
   /// 电池优化是否已被豁免（诊断上报 / 保活引导展示用）。
   static Future<bool> isBatteryExempt() async {
     try {

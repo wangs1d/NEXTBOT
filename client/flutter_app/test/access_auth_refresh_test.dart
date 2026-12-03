@@ -78,6 +78,32 @@ void main() {
     expect(AccessCredentialStore.instance.token, "new-token-1");
   });
 
+  test("401 后短退避重试：一次失败不当场判登录失效", () async {
+    int calls = 0;
+    final http.Client client = MockClient((http.Request _) async {
+      calls++;
+      if (calls == 1) {
+        return _json(<String, dynamic>{
+          "ok": false,
+          "code": "TOKEN_INVALID",
+          "error": "本机访问凭据已失效，请重新登录",
+        }, 401);
+      }
+      return _json(<String, dynamic>{
+        "ok": true,
+        "token": "retry-token",
+        "userId": "owner@example.com",
+        "deviceId": "inst_test",
+        "expiresAt": 0,
+      }, 200);
+    });
+    final AccessAuthApi api = AccessAuthApi(baseUrl: baseUrl, client: client);
+    final AccessAuthResult<bool> result = await api.refresh();
+    expect(result.ok, isTrue, reason: "单次 401 应被重试覆盖");
+    expect(calls, 2);
+    expect(AccessCredentialStore.instance.token, "retry-token");
+  });
+
   test("续期完成后锁释放：下一次调用能再次发起请求", () async {
     int calls = 0;
     final http.Client client = MockClient((http.Request _) async {

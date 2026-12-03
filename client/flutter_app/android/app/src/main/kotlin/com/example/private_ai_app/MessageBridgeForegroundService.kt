@@ -41,10 +41,18 @@ class MessageBridgeForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         startForegroundCompat()
+        // 原生后台在场心跳（2026-12-03）：App 没打开、Flutter 引擎没起时，
+        // 仍用系统 API 每 3 分钟报一次「手机还在不在」。
+        try {
+            PresenceHeartbeat.start(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "presence heartbeat start failed", e)
+        }
     }
 
     override fun onDestroy() {
         running = false
+        PresenceHeartbeat.stop()
         Log.i(TAG, "foreground service destroyed")
         super.onDestroy()
     }

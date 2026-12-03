@@ -10,35 +10,77 @@ import type { ProactiveProposal } from "../src/proactivity/pipeline-types.js";
 const NOON = new Date("2026-11-23T12:00:00+08:00").getTime();
 const at = (min: number) => new Date(NOON + min * 60_000);
 
-const gov = (tier: "quiet" | "normal" | "chatty") =>
-  new FrequencyGovernor({ ignoreEnv: true, tierOf: () => tier });
+type Tier = "quiet" | "reserved" | "normal" | "chatty" | "clingy";
+// 总预算调高：本文件测的是档位额度本身，不能被旧的 15 条总闸先挡住
+const gov = (tier: Tier) =>
+  new FrequencyGovernor({ ignoreEnv: true, dailyBudget: 10_000, tierOf: () => tier });
 
 const socialOk = (g: FrequencyGovernor) =>
   g.canTrigger("u1", "greeting", "low", at(0), { awake: true, tier: "social" });
 
-test("governor: 三档社交预算（只在有事时 0 / 正常 2 / 多聊点 4）", () => {
-  assert.equal(gov("quiet").socialBudgetOf("u1"), 0);
-  assert.equal(gov("normal").socialBudgetOf("u1"), 2);
-  assert.equal(gov("chatty").socialBudgetOf("u1"), 4);
-  // 只在有事时：第一条社交话都不给过，事务类不受这一档影响
+test("governor: 五档额度（安静 3 / 克制 6 / 标准 15 / 主动 24 / 黏人 ∞）", () => {
+  assert.equal(gov("quiet").socialBudgetOf("u1"), 3);
+  assert.equal(gov("reserved").socialBudgetOf("u1"), 6);
+  assert.equal(gov("normal").socialBudgetOf("u1"), 15);
+  assert.equal(gov("chatty").socialBudgetOf("u1"), 24);
+  assert.equal(gov("clingy").socialBudgetOf("u1"), Number.POSITIVE_INFINITY);
+
+  // 额度只是上限：事务提醒不受这一档限制
   const quiet = gov("quiet");
-  assert.equal(socialOk(quiet).allowed, false);
-  assert.match(String(quiet.usageSnapshot()[0]?.socialBudget ?? quiet.socialBudgetOf("u1")), /0/);
+  assert.equal(socialOk(quiet).allowed, true);
   const must = quiet.canTrigger("u1", "schedule_reminder", "high", at(0), { tier: "must" });
   assert.equal(must.allowed, true);
 });
 
-test("governor: 正常档第 3 条社交被拦，多聊点第 3、4 条仍放行", () => {
+test("governor: 每日总量按档位分配，用户提醒豁免，黏人无上限", () => {
+  assert.equal(gov("quiet").agentBudgetOf("u1"), 3);
+  assert.equal(gov("reserved").agentBudgetOf("u1"), 6);
+  assert.equal(gov("normal").agentBudgetOf("u1"), 15);
+  assert.equal(gov("chatty").agentBudgetOf("u1"), 24);
+  assert.equal(gov("clingy").agentBudgetOf("u1"), Number.POSITIVE_INFINITY);
+
   const normal = gov("normal");
-  for (let i = 0; i < 2; i++) normal.record("u1", `greeting${i}`, at(i), "social");
-  const blocked = normal.canTrigger("u1", "greeting", "low", at(10), { awake: true, tier: "social" });
+  const t = at(0);
+  for (let i = 0; i < 15; i++) {
+    assert.equal(normal.canDeliverAgentMessage("u1", "medium", { now: t }).allowed, true);
+    normal.recordAgentMessage("u1", t);
+  }
+  const blocked = normal.canDeliverAgentMessage("u1", "low", { now: t });
   assert.equal(blocked.allowed, false);
-  assert.match(String(blocked.reason), /social_budget_exhausted\(2\/2,tier=normal\)/);
+  assert.match(blocked.reason, /agent_daily_cap\(15\/15/);
+
+  // 用户自己设的提醒/闹钟不吃这个额度
+  const essential = normal.canDeliverAgentMessage("u1", "high", { essential: true, now: t });
+  assert.equal(essential.allowed, true);
+
+  // 黏人不设上限
+  const clingy = gov("clingy");
+  for (let i = 0; i < 200; i++) clingy.recordAgentMessage("u1", t);
+  assert.equal(clingy.canDeliverAgentMessage("u1", "low", { now: t }).allowed, true);
+
+  // 跨天重置
+  assert.equal(normal.agentCountOf("u1", at(24 * 60 + 1)), 0);
+});
+
+test("governor: 合并窗口按档位（60 / 30 / 15 / 8 / 3 分钟）", () => {
+  assert.equal(gov("quiet").mergeWindowMsOf("u1"), 60 * 60_000);
+  assert.equal(gov("reserved").mergeWindowMsOf("u1"), 30 * 60_000);
+  assert.equal(gov("normal").mergeWindowMsOf("u1"), 15 * 60_000);
+  assert.equal(gov("chatty").mergeWindowMsOf("u1"), 8 * 60_000);
+  assert.equal(gov("clingy").mergeWindowMsOf("u1"), 3 * 60_000);
+});
+
+test("governor: 标准档第 16 条社交被拦，主动档第 16 条仍放行", () => {
+  const normal = gov("normal");
+  for (let i = 0; i < 15; i++) normal.record("u1", `greeting${i}`, at(i), "social");
+  const blocked = normal.canTrigger("u1", "greeting", "low", at(30), { awake: true, tier: "social" });
+  assert.equal(blocked.allowed, false);
+  assert.match(String(blocked.reason), /social_budget_exhausted\(15\/15,tier=normal\)/);
 
   const chatty = gov("chatty");
-  for (let i = 0; i < 3; i++) chatty.record("u1", `greeting${i}`, at(i), "social");
+  for (let i = 0; i < 15; i++) chatty.record("u1", `greeting${i}`, at(i), "social");
   assert.equal(
-    chatty.canTrigger("u1", "greeting", "low", at(10), { awake: true, tier: "social" }).allowed,
+    chatty.canTrigger("u1", "greeting", "low", at(30), { awake: true, tier: "social" }).allowed,
     true,
   );
 });

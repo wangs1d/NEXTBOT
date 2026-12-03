@@ -44,6 +44,11 @@ export type PushInput = {
   wire?: string;
   /** 事件 type，客户端据此分派到既有 handler */
   event?: string;
+  /**
+   * 调用方已自行把正文写回对话线程 / WAL（主动管道的离线推送路径）。
+   * 统一推送出口据此跳过二次留痕，避免同一句话在对话里出现两遍。
+   */
+  skipChatMirror?: boolean;
 };
 
 /** 通知 id 的唯一口径：有 intent 用 intent，没有就用 delivery（两端必须一致） */
@@ -361,6 +366,12 @@ export class HuaweiPushProvider implements PushProvider {
 
   async push(target: PushTarget, input: PushInput): Promise<{ ok: boolean; reason?: string }> {
     if (!target.token) return { ok: false, reason: "huawei 需要 HMS push token" };
+    // 华为 messages:send 对 notification 的 title/body 做非空校验：空串会被判成
+    // `80100003 Illegal payload, title cannot be null in body` 直接整条丢弃
+    //（2026-12-02 线上实证：agent_pulse 提案 title 为空串，连续 7 次重试全被拒）。
+    // 调用方可能传空串（`p.title ?? "提醒"` 拦不住 ""），统一在通道边界兜底。
+    const title = input.title?.trim() || "NEXTBOT";
+    const body = input.body?.trim() || title;
     try {
       const accessToken = await this.getAccessToken();
       // 自分类权益（2026-11-23 AGC 审批通过：出行 TRAVEL / 工作事项提醒 WORK /
@@ -380,8 +391,8 @@ export class HuaweiPushProvider implements PushProvider {
             urgency: "HIGH",
             category,
             notification: {
-              title: input.title,
-              body: input.body,
+              title,
+              body,
               // 顶部横幅弹窗（heads-up）：channel_id 指向客户端 init 时创建的
               // HIGH 重要性渠道（LocalNotificationService："proactive"）
               channel_id: "proactive",
@@ -455,15 +466,23 @@ export class HuaweiPushProvider implements PushProvider {
       // 事件帧超长时只带稳定键，冷启动由 WAL 历史补齐（不在厂商通道上赌大包）。
       const wire = input.wire;
       const wireTooLarge = !!wire && new TextEncoder().encode(wire).length > MAX_PUSH_WIRE_BYTES;
+      // 动作视图随透传一起写穿（2026-12-03）：点通知只回对话，按钮必须能在气泡里点。
+      // 超过 1.5KB 就不带（厂商 data 载荷有上限），气泡仍可长按看详情。
+      const actionIntentJson = input.actionIntent
+        ? JSON.stringify(input.actionIntent)
+        : "";
       const dataPayload: Record<string, unknown> = {
-        title: input.title,
-        body: input.body,
-        text: input.body,
+        title,
+        body,
+        text: body,
         deliveryId: input.deliveryId,
         intentId: input.intentId ?? "",
         kind: input.kind,
         importance: input.importance,
         stableKey: input.stableKey ?? input.deliveryId,
+        ...(input.actionIntent && actionIntentJson.length <= 1500
+          ? { actionIntent: input.actionIntent }
+          : {}),
         ts: Date.now(),
         ...(input.event ? { type: input.event } : {}),
         ...(wire && !wireTooLarge ? { wire } : {}),

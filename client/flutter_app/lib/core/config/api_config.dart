@@ -14,21 +14,29 @@ class ApiConfig {
   static const String _digitalHumanBaseFromEnv =
       String.fromEnvironment("DIGITAL_HUMAN_BASE_URL");
 
+  /// 数字人独立服务（Ditto）的端口。与后端同机，只是进程不同。
+  static const int digitalHumanPort = 8765;
+
   /// 数字人独立服务根地址；不能用手机上的 127.0.0.1 访问电脑 GPU 服务。
   static String get digitalHumanBase {
     final String configured = _normalizeBase(_digitalHumanBaseFromEnv) ?? "";
     if (configured.isNotEmpty) return configured;
-    // 数字人暂时只在电脑端上线（2026-11-28）：手机 APK 不再要求烤入
-    // DIGITAL_HUMAN_BASE_URL，也不再因此 fail-fast。
-    // if (!kIsWeb && Platform.isAndroid && kReleaseMode) {
-    //   throw StateError(
-    //     "APK 未烤入 DIGITAL_HUMAN_BASE_URL。"
-    //     "请用 client/flutter_app/build_apk.ps1 -Lan 打包，"
-    //     "或显式传 --dart-define=DIGITAL_HUMAN_BASE_URL=http://<数字人地址>:8765。",
-    //   );
-    // }
-    if (!kIsWeb && Platform.isAndroid) return "http://10.0.2.2:8765";
-    return "http://127.0.0.1:8765";
+    // 手机真机同 WiFi 联调（2026-12-03）：数字人和后端跑在同一台电脑上，
+    // 直接复用后端地址里的 host —— 换 IP 只需重新烤一次 HTTP_BASE，
+    // 不用再单独维护第二份地址，也不会出现「后端通了、数字人还指着旧 IP」。
+    if (!kIsWeb && Platform.isAndroid) {
+      final Uri? backend = Uri.tryParse(httpBase);
+      if (backend != null &&
+          backend.scheme == "http" &&
+          backend.host.isNotEmpty &&
+          backend.host != "127.0.0.1" &&
+          backend.host != "localhost") {
+        return "http://${backend.host}:$digitalHumanPort";
+      }
+      // 模拟器：10.0.2.2 是宿主机回环的别名。
+      return "http://10.0.2.2:$digitalHumanPort";
+    }
+    return "http://127.0.0.1:$digitalHumanPort";
   }
 
   /// 主服务 HTTP 根地址。
@@ -117,11 +125,39 @@ class ApiConfig {
     }
   }
 
+  /// 烤入地址是否为「本机联调包」：http + 私网/回环 IP。
+  ///
+  /// 这类包的唯一用途就是手机与电脑同 WiFi 直连调试，地址必须就是电脑的
+  /// 局域网 IP。手机上如果残留了上一次云版的远程配置缓存（httpBase 指向
+  /// 生产域名），会把刚装好的局域网包又劫持回云端——表现就是「明明装了
+  /// LAN 包，后端还在连服务器」。所以联调包直接忽略远程地址覆盖。
+  static bool get _isLanBuild {
+    if (_httpBaseFromEnv.isEmpty) return false;
+    final Uri? uri = Uri.tryParse(_httpBaseFromEnv);
+    if (uri == null || uri.scheme != "http") return false;
+    return _isPrivateHost(uri.host);
+  }
+
+  static bool _isPrivateHost(String host) {
+    if (host == "localhost" || host == "10.0.2.2") return true;
+    final List<String> parts = host.split(".");
+    if (parts.length != 4) return false;
+    final int? a = int.tryParse(parts[0]);
+    final int? b = int.tryParse(parts[1]);
+    if (a == null || b == null) return false;
+    if (a == 127 || a == 10) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
   static String get httpBase {
     // P0（2026-11-27）：桌面端强制本地后端。放在所有覆盖之前，远程配置缓存、
     // platform channel、烤入的云端 HTTP_BASE 都无权把电脑端劫持回云端。
     // 本机 runtime（LocalRuntimeManager）监听 127.0.0.1:3000，与探测/回落同址。
     if (_isDesktopLocalBackend) return "http://127.0.0.1:3000";
+    // 本机联调包：地址就是烤进去的局域网 IP，不接受任何远程覆盖。
+    if (_isLanBuild) return _httpBaseFromEnv;
     // 远程配置覆盖（运维最新决定）优先于一切烤入值；null = 从未下发/下发为空。
     final String? remote = _remoteHttpBase;
     if (remote != null) return remote;
@@ -191,6 +227,11 @@ class ApiConfig {
   /// 用户可见，必须用域名而非裸 IP；必须 https，80 已 301 跨协议重定向不可靠）。
   /// 未配置时回落 [httpBase]（单机部署/开发联调形态，两者同源，行为不变）。
   static String get controlPlaneBase {
+    // 联调包的控制面同样是电脑本机（登录页/反馈都指向 LAN 地址）。
+    if (_isLanBuild) {
+      final String c = _controlPlaneFromEnv.trim();
+      return c.isNotEmpty ? c : httpBase;
+    }
     if (_remoteControlPlaneUrl != null) return _remoteControlPlaneUrl!;
     final String c = _controlPlaneFromEnv.trim();
     return c.isNotEmpty ? c : httpBase;

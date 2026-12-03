@@ -86,15 +86,6 @@ export type ClientActionIntent = {
   risk: ActionRisk;
   expiresAt: number;
   actions: ClientAction[];
-  /**
-   * 「打开对话」导航动作（2026-11-30 §4.4 App 被杀时的决策半屏页）。
-   *
-   * 为什么单独一枚、不塞进 actions：通知栏并排按钮上限是 2（§4.2 硬规则），
-   * 半屏页除了那两个执行按钮还需要一个「算了，去对话里说」的出口。它走的仍是
-   * 同一条 action-intent 链路（同一枚 HMAC token、同一次幂等执行），所以
-   * 不需要为它新建任何状态存储。
-   */
-  openChat?: ClientAction;
 };
 
 /**
@@ -210,14 +201,10 @@ export class ActionIntentService {
    * 签的仍是这条意图自己的 intentId（验签/幂等各轮独立）。回复线程的每一轮都拿
    * 根意图 id 出去，客户端才会把 agent 的新回复**原地更新到同一条通知**
    * （通知 id = notificationIdFor(intentId)），而不是又弹一条。
-   *
-   * `withOpenChat`（2026-11-30 §4.4）：离线厂商推送那一侧专用——系统模板通知渲染
-   * 不出按钮，点开进的是**决策半屏页**，页上必须留一个「打开对话」的出口。视图
-   * 多带一枚 openChat 动作（同一套签发），聊天卡与通知栏的按钮数量不受影响。
    */
   renderForClient(
     intent: ActionIntent,
-    opts: { displayIntentId?: string; withOpenChat?: boolean } = {},
+    opts: { displayIntentId?: string } = {},
   ): ClientActionIntent {
     return {
       intentId: opts.displayIntentId?.trim() || intent.intentId,
@@ -227,11 +214,10 @@ export class ActionIntentService {
       risk: intent.risk,
       expiresAt: intent.expiresAt,
       actions: intent.actions.map((a) => this.renderAction(intent, a)),
-      ...(opts.withOpenChat ? { openChat: this.renderAction(intent, openChatAction()) } : {}),
     };
   }
 
-  /** 单个动作 → 客户端视图（带 token）；actions 渲染与 openChat 共用同一份口径 */
+  /** 单个动作 → 客户端视图（带 token） */
   private renderAction(intent: ActionIntent, a: ActionIntentAction): ClientAction {
     return {
       actionId: a.actionId,

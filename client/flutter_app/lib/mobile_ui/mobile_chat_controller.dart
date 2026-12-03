@@ -25,7 +25,6 @@ import "../core/services/client_location_service.dart";
 import "../core/services/local_notification_service.dart";
 import "../core/services/local_notification_actions.dart";
 import "../core/services/ongoing_status_service.dart";
-import "../core/services/proactive_decision.dart";
 import "../core/services/tts_player.dart";
 import "../core/services/ws_chat_service.dart";
 import "../core/services/ws_event_router.dart";
@@ -188,22 +187,6 @@ class MobileChatController extends ChangeNotifier {
 
   /// 服务端线程历史拉取去重闸（每个线程只拉一次）。
   final Set<String> _serverHistoryPulled = <String>{};
-
-  /// 「App 被杀时」的决策半屏页入口（2026-11-30 PRD §4.4 行 2）。
-  ///
-  /// 厂商通知（华为 Push Kit）渲染不出按钮，点开只能把 App 拉起来。拉起来之后
-  /// 这条待处理决策从哪儿来？就从这个口子：服务端把当初**推进去**的那条主动消息
-  /// 走补投通道重放（`agent.proactive_message` + `replay:true` + `pushed:true`，
-  /// 载荷里带着渲染好的 `actionIntent`：标题/正文/≤2 个动作 + HMAC token），
-  /// [DecisionRequest.fromProactiveEvent] 认出「这是一条还活着的、推送弹过的待拍板
-  /// 事项」，就交给 main.dart 端半屏页。
-  /// 与 `LocalNotificationService.onDecisionTap`（前台服务通知被点）是两条入口、
-  /// 同一个 [DecisionRequest]、同一个半屏页、同一个 execute 通道。
-  void Function(DecisionRequest decision)? onDecisionRequest;
-
-  /// 本进程已经端过半屏页的 intentId。补投区保留 24h，每次重连/每次 session.init
-  /// 都会重放一遍——不去重就会变成「点一次通知，之后每重连弹一次同一个决定」。
-  final Set<String> _decisionSheetShown = <String>{};
 
   /// 本地历史是否已加载完（2026-11-24「每次进 App 同一张卡重复弹」根修）。
   ///
@@ -851,7 +834,7 @@ class MobileChatController extends ChangeNotifier {
   ///
   /// 本地历史不持久化 notifyActions，冷启动后旧卡片只剩正文；如果此时决策
   /// 还没拍板、意图也没过期，整条跳过补投会让它**再也点不动**。这里只回挂
-  /// 按钮、**不弹半屏页**——用户在进 App 时已经见过这条卡，重复弹就是打扰。
+  /// 按钮、**不弹任何浮层**——按钮直接画在对话气泡上，和正常对话同形。
   /// 返回是否命中并更新了某条消息。
   bool _reattachReplayActions(String messageId, Map<String, dynamic> payload) {
     if (payload["replay"] != true || messageId.isEmpty) return false;
@@ -865,8 +848,6 @@ class MobileChatController extends ChangeNotifier {
       return false;
     final List<NotifyAction> actions = NotifyAction.listFromIntent(rawIntent);
     if (actions.isEmpty) return false;
-    final String intentId = rawIntent["intentId"]?.toString() ?? "";
-    if (intentId.isNotEmpty) _decisionSheetShown.add(intentId);
     final List<ChatMessage> thread = _mainThreadMessages;
     for (int i = 0; i < thread.length; i++) {
       final ChatMessage m = thread[i];
@@ -1865,9 +1846,10 @@ class MobileChatController extends ChangeNotifier {
         // 与正常比价回复同形态，用户不用回来点任何按钮。
         _handleShoppingAutoReady(payload);
       case "agent.proactive_voice":
-        // Agent 语音联系：手机端唯一 owner——TTS 播放与后台系统通知都在
-        // 这里完成（桌面端由根分发器处理，见归属表）。
+        // Agent 语音联系：手机端唯一 owner——TTS 播放、落对话流与后台系统
+        // 通知都在这里完成（桌面端由根分发器处理，见归属表）。
         _playEventTts(payload);
+        _appendVoiceProactiveBubble(payload);
         if (_appBackgrounded) {
           final String vt = payload["text"]?.toString() ?? "";
           if (vt.trim().isNotEmpty) {
@@ -1876,8 +1858,9 @@ class MobileChatController extends ChangeNotifier {
           }
         }
       case "agent.voice.alarm":
-        // 语音提醒：同上（唯一 owner）。
+        // 语音提醒：同上（唯一 owner）——先落对话流，后台再补系统横幅。
         _playEventTts(payload);
+        _appendVoiceProactiveBubble(payload);
         if (_appBackgrounded) {
           final String vt = payload["text"]?.toString() ?? "";
           if (vt.trim().isNotEmpty) {
@@ -2440,6 +2423,19 @@ class MobileChatController extends ChangeNotifier {
         return false;
       });
       if (alreadyThere) continue;
+      // 透传载荷里的动作视图同样挂到气泡上（2026-12-03）：进程被杀时点通知
+      // 只回对话，按钮必须能在气泡里点，不能再依赖已删除的底部半屏页。
+      // 动作视图优先取 wire 里的（WS 事件镜像）；主动管道的离线推送没有 wire，
+      // 服务端把 actionIntent 直接放进透传 data（2026-12-03），这里一并接住——
+      // 点通知只回对话，按钮必须在气泡里可点。
+      final Object? rawPushedIntent =
+          payload["actionIntent"] ?? item["actionIntent"];
+      final Map<String, dynamic>? pushedIntent =
+          rawPushedIntent is Map
+              ? Map<String, dynamic>.from(rawPushedIntent)
+              : null;
+      final List<NotifyAction> pushedActions =
+          NotifyAction.listFromIntent(pushedIntent);
       final ChatMessage msg = ChatMessage(
         messageId: messageId,
         sessionId: _mainSessionKey,
@@ -2449,6 +2445,10 @@ class MobileChatController extends ChangeNotifier {
         mediaCards: _pushedMaps(payload["mediaCards"]),
         renderBlocks: _pushedMaps(payload["renderBlocks"]),
         envelopeBlocks: _pushedMaps(payload["envelopeBlocks"]),
+        notifyActions: pushedActions.isEmpty ? null : pushedActions,
+        why: (payload["why"]?.toString().trim().isEmpty ?? true)
+            ? null
+            : payload["why"]?.toString(),
       );
       // 按时间戳落位：透传可能比 App 启动早（TTL 内补来），不能一律追加到末尾
       int idx = list
@@ -2474,20 +2474,46 @@ class MobileChatController extends ChangeNotifier {
     }
   }
 
+  /// 语音类主动消息（agent.proactive_voice / agent.voice.alarm）的文字正文
+  /// 也作为一条普通助手消息落进主会话（2026-12-03 用户定调：所有主动推送内容
+  /// 都先出现在对话界面，和正常对话一样；系统通知只做后台补充提醒）。
+  void _appendVoiceProactiveBubble(Map<String, dynamic> payload) {
+    final String text = (payload["text"]?.toString() ?? "").trim();
+    if (text.isEmpty) return;
+    final String sourceId =
+        (payload["messageId"] ?? payload["deliveryId"] ?? "").toString();
+    final String messageId = sourceId.isNotEmpty
+        ? "assistant-voice-proactive-$sourceId"
+        : "assistant-voice-proactive-${DateTime.now().microsecondsSinceEpoch}";
+    if (_mainThreadMessages.any((ChatMessage m) => m.messageId == messageId)) {
+      return;
+    }
+    final ChatMessage msg = ChatMessage(
+      messageId: messageId,
+      sessionId: _mainSessionKey,
+      role: "assistant",
+      text: text,
+      timestamp: DateTime.now(),
+    );
+    _mainThreadMessages.add(msg);
+    _persist(msg);
+    notifyListeners();
+  }
+
   void _handleProactiveMessageEvent(Map<String, dynamic> payload) {
     final String serverMessageId = payload["messageId"]?.toString() ?? "";
     // 落流补投（2026-11-23）：重连补投的历史消息只落气泡——横幅在推送送达时
     // 已经弹过一次，补投再弹就是同一内容打扰两次。
     final bool isReplay = payload["replay"] == true;
     // 本地历史还没加载完就先压住补投：此刻内存是空的，按它判重必然误判成
-    // 「新消息」，每次冷启动都把同一张卡（连同旧按钮、半屏页）再演一遍。
+    // 「新消息」，每次冷启动都把同一条消息（连同旧按钮）再演一遍。
     if (isReplay && !_historyReady) {
       _pendingReplays.add(payload);
       return;
     }
     // 「补投只补缺」（2026-11-24）：同一条 messageId 已在本机（历史合入或本进程
-    // 已落屏）就整条忽略——不重复落泡、不再触发决策半屏页；只把仍未过期的
-    // 按钮回挂到已有气泡上（历史不持久化按钮，否则待拍板决策会静默失效）。
+    // 已落屏）就整条忽略——不重复落泡；只把仍未过期的按钮回挂到已有气泡上
+    // （历史不持久化按钮，否则待办动作会静默失效）。
     if (serverMessageId.isNotEmpty &&
         _mainThreadMessages
             .any((ChatMessage m) => m.messageId == serverMessageId)) {
@@ -2514,18 +2540,8 @@ class MobileChatController extends ChangeNotifier {
             : null;
     final List<NotifyAction> actions = NotifyAction.listFromIntent(intent);
     final String intentId = intent?["intentId"]?.toString() ?? "";
-    // §4.4 行 2「进程被杀、厂商通道可用」：厂商通知渲染不出按钮，点开只是把 App
-    // 冷启动起来。当初推进去的那条待拍板事项走补投通道回到这条事件里
-    // （pushed:true + actionIntent），这里认出它就端上决策半屏页——而不是把用户
-    // 丢在首页让他自己翻那条气泡。补投区留 24h、每次重连都重放，故按 intentId
-    // 做进程内去重；过期/已办/无动作的条目在 fromProactiveEvent 里已被挡掉。
-    final DecisionRequest? decision = DecisionRequest.fromProactiveEvent(
-      payload,
-      nowMs: DateTime.now().millisecondsSinceEpoch,
-    );
-    if (decision != null && _decisionSheetShown.add(decision.intentId)) {
-      onDecisionRequest?.call(decision);
-    }
+    // 2026-12-03 用户定调：主动消息只作为一条普通对话消息落在对话流里，
+    // 不再根据补投载荷弹决策半屏页；动作按钮由气泡内联渲染，点通知只回对话。
     if (_appBackgrounded &&
         !isReplay &&
         !_bannerOnOtherDevice(payload) &&
@@ -2703,8 +2719,9 @@ class MobileChatController extends ChangeNotifier {
   ///
   /// 执行后：气泡上的按钮撤掉（同一条决策拍完就不再留可点的按钮），并落一条
   /// 回执气泡，让用户看见「到底发生了什么」——不回执的话按钮点了像没点。
-  Future<void> runNotifyAction(NotifyAction action) async {
-    final ActionReceipt receipt = await executeNotifyAction(action);
+  Future<void> runNotifyAction(NotifyAction action, {String input = ""}) async {
+    final ActionReceipt receipt =
+        await executeNotifyAction(action, input: input);
     // 失败 ≠ 已经拍板：按钮必须留着让用户重试（2026-11-23 周界 401 事故——
     // 按钮被撤掉、错误文案却伪装成助手回执，用户既不能重试也不知道发生了
     // 什么）。失败走错误提示条，成功才撤按钮并落回执气泡。

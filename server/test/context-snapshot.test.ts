@@ -85,6 +85,35 @@ test("人格与长期记忆进 pulse 材料：不是一套独立的推送 prompt
   assert.ok(prompt.includes("上次聊到他想去三亚"));
 });
 
+test("离线不带持续时长：模型无法顺势说「离线 8 小时了，起没起」", () => {
+  const ctx = buildSharedContext({
+    actorId: "u1",
+    at: T0,
+    presence: { state: "offline", since: T0 - 8 * 60 * 60_000 },
+  });
+  assert.equal(presenceText(ctx), "offline", "offline 只报状态，不报已持续多久");
+  const lines = sharedContextPromptLines(ctx).join("\n");
+  assert.ok(lines.includes("【他此刻状态】在线：offline"));
+  assert.ok(!/已持续\s*480/.test(lines), "不能把离线时长喂给模型当话头");
+});
+
+test("pulse 知道自己今天说过什么：重复话头有事实依据可收敛", () => {
+  const prompt = buildPulsePrompt(
+    new Date(T0),
+    {
+      tasks: [],
+      unread: [],
+      goals: [],
+      interests: [],
+      spokenToday: ["09:10 起床了吗？今天有什么安排", "13:30 项目周会材料要不要提前过一眼"],
+    },
+    { socialPath: true },
+  );
+  assert.ok(prompt.includes("【今天你已经主动说过的话"));
+  assert.ok(prompt.includes("09:10 起床了吗？今天有什么安排"));
+  assert.ok(prompt.includes("同一件事、同一个话头、同一句关心不要再说第二次"));
+});
+
 test("共享块：情报判断与 pulse 看到的是同一套人话", () => {
   const ctx = buildSharedContext({
     actorId: "u1",

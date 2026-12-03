@@ -527,6 +527,16 @@ export class PromptContextBuilder {
   }
 
   /**
+   * 最近接到的手机短信（2026-12-03）：已接入手机桥的用户，Agent 不必每次都先调
+   * phone.sms_list。provider 只给最近少量、已脱敏的来信；null = 不注入。
+   */
+  private recentPhoneMessagesProvider: ((actorId: string) => string | null) | null = null;
+
+  setRecentPhoneMessagesProvider(fn: ((actorId: string) => string | null) | null): void {
+    this.recentPhoneMessagesProvider = fn;
+  }
+
+  /**
    * 待办的权威读取（2026-11-12）：来自 commitments 表。
    * KV memory_open_loops / memory_commitments 两槽 2026-11-12 停写，
    * 2026-11-30 读路径整体下线（旧槽为冻结账，会复活已触达提醒）。
@@ -864,6 +874,17 @@ export class PromptContextBuilder {
       }
     }
 
+    // 最近手机短信（2026-12-03）：只在对话面注入，作为「他刚才收到过什么」的背景；
+    // 完整历史仍由 phone.sms_list 按需查。失败零阻塞。
+    let recentPhoneMessages: string | undefined;
+    if (this.recentPhoneMessagesProvider && input.plane === "chat") {
+      try {
+        recentPhoneMessages = this.recentPhoneMessagesProvider(input.actorId) ?? undefined;
+      } catch (err) {
+        console.log(`[PromptContextBuilder] 最近短信注入失败（忽略）: ${err}`);
+      }
+    }
+
     const promptMemory: AgentPromptMemoryContext = {
       ...fromKv,
       // 【当前时间】每轮注入（2026-10-07 用户拍板，撤 10-06 按需闸对本块的控制）：
@@ -881,6 +902,7 @@ export class PromptContextBuilder {
         ? { deviceEnvironment: buildDeviceEnvironmentBlock(input.deviceClass) }
         : {}),
       ...(clientSurfaces ? { clientSurfaces } : {}),
+      ...(recentPhoneMessages ? { recentPhoneMessages } : {}),
       ...(currentUserState ? { currentUserState } : {}),
       ...(turnAside ? { turnAside } : {}),
       ...(fromKv.taskContext || effectiveTaskContext || shortTermTaskContext
@@ -1177,6 +1199,7 @@ export class PromptContextBuilder {
       Boolean(memory.currentTime) ||
       Boolean(memory.deviceEnvironment) ||
       Boolean(memory.clientSurfaces) ||
+      Boolean(memory.recentPhoneMessages) ||
       Boolean(memory.workingMemorySummary) ||
       Boolean(memory.recentConversationHistory) ||
       Boolean(memory.semanticIntent)

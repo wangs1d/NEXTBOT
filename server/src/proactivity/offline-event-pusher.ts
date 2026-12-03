@@ -158,7 +158,6 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
   return {
     handle(ctx: OfflineMirrorContext): void {
       if (ctx.mobileDelivered) return;
-      if (!deps.hasChannel(ctx.actorId)) return;
       let frame: unknown;
       try {
         frame = JSON.parse(ctx.data);
@@ -169,6 +168,13 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
       const { type, payload } = frame as Record<string, unknown>;
       if (typeof type !== "string" || !MIRRORED_TYPES.has(type)) return;
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
+      // 无推送通道（token 被清/注册失败/厂商未配置）时直接丢弃：这条留痕是
+      // 「服务端生成了但用户没收到」的唯一证据——此前静默返回，2026-12-01
+      // 晚间速览没送达完全无迹可循。
+      if (!deps.hasChannel(ctx.actorId)) {
+        console.log(`[OfflinePush] 无推送通道，跳过 type=${type} actor=${ctx.actorId}`);
+        return;
+      }
       const mapped = mapEvent(type, payload as Record<string, unknown>);
       if (!mapped || alreadyPushed(mapped.stableKey)) return;
       remember(mapped.stableKey);
@@ -179,8 +185,23 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
           event: type,
           wire: ctx.data,
         })
-        .catch(() => {
-          /* push 失败保持静默：WAL / 看板 refresh 仍是兜底 */
+        .then((result) => {
+          if (result.ok) {
+            // 晚间速览一天只发一次，成功留痕便于核对「到底推没推」
+            if (type === ServerEventType.EveningDigest) {
+              console.log(
+                `[OfflinePush] 已推送 type=${type} actor=${ctx.actorId} provider=${result.provider}`,
+              );
+            }
+            return;
+          }
+          console.log(
+            `[OfflinePush] 推送失败 type=${type} actor=${ctx.actorId} provider=${result.provider} reason=${result.reason ?? ""}`,
+          );
+        })
+        .catch((err) => {
+          /* push 失败保持静默不影响主链路，但必须留痕：WAL / 看板 refresh 仍是兜底 */
+          console.log(`[OfflinePush] 推送异常 type=${type} actor=${ctx.actorId}: ${err}`);
         });
     },
   };

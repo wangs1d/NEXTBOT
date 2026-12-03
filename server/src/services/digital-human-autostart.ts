@@ -294,8 +294,12 @@ function spawnService(): void {
   }
   lastSkipReason = "";
 
+  // 2026-12-03：手机端同 WiFi 直连电脑的 8765（WebRTC 画面 + 控制面），
+  // 必须监听 0.0.0.0 而不是回环。桌面端自身仍走 127.0.0.1，不受影响。
+  // 需要收回回环时设 NEXTBOT_DIGITAL_HUMAN_HOST=127.0.0.1。
+  const bindHost = process.env.NEXTBOT_DIGITAL_HUMAN_HOST?.trim() || "0.0.0.0";
   const pythonArgs = [
-    "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", String(PORT),
+    "-m", "uvicorn", "main:app", "--host", bindHost, "--port", String(PORT),
   ];
   const env: NodeJS.ProcessEnv = {
     ...process.env,

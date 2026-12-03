@@ -168,9 +168,16 @@ export function contextVersion(s: Omit<SharedContextSnapshot, "version">): strin
   return (h >>> 0).toString(36);
 }
 
-/** 「在线：active（已持续 8 分钟）」——pulse 材料与情报判断共用同一套人话 */
+/**
+ * 「在线：active（已持续 8 分钟）」——pulse 材料与情报判断共用同一套人话。
+ *
+ * offline 刻意不带时长（2026-12-03 用户实证）：给模型「离线 480 分钟」它就会
+ * 顺势问「离线 8 小时了，起没起」。离线时长不是可观测的生活素材，只该用于
+ * 「现在能不能直递」的判断——那由 present 服务自己负责，不需要进 prompt。
+ */
 export function presenceText(s: SharedContextSnapshot): string | null {
   if (!s.presence) return null;
+  if (s.presence.state === "offline") return "offline";
   const min = s.presence.sinceMinutes;
   return `${s.presence.state}${min !== undefined ? `（已持续 ${min} 分钟）` : ""}`;
 }

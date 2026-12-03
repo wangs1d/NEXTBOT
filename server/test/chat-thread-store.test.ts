@@ -490,3 +490,32 @@ test("foldCompletedToolChains：中断链折叠为 system 动作台账，摘录�
   assert.ok(content.includes("search_web"), "工具名事实保留");
   assert.ok(!content.includes("禁止原样或改写后复述"), "system 通道不再需要禁复述恳求（那是 assistant 通道的补丁）");
 });
+
+// 主动消息留痕（2026-12-03）：说出去的话要进模型上下文——重启后线程只在持久层时
+// 也必须能恢复并追加，而不是只查内存后静默失败。
+test("appendAssistantFollowup：线程不在内存时创建/恢复并追加主动消息", () => {
+  const store = new ChatThreadStore(null);
+  const sid = "proactive-followup-new";
+  assert.equal(store.appendAssistantFollowup(sid, undefined, "该睡觉啦"), "该睡觉啦");
+  const thread = store.thread(sid, "");
+  assert.equal(thread.filter((m) => m.role === "assistant").length, 1);
+  assert.equal(thread.at(-1)?.content, "该睡觉啦");
+});
+
+test("appendAssistantFollowup：同文不重复入线程（WS 直投 + 系统推送同一句）", () => {
+  const store = new ChatThreadStore(null);
+  const sid = "proactive-followup-dedup";
+  store.appendAssistantFollowup(sid, undefined, "15 分钟后有评审");
+  const second = store.appendAssistantFollowup(sid, undefined, "15 分钟后有评审");
+  assert.equal(second, null, "同一条消息的第二条通道不应再落一遍");
+  const thread = store.thread(sid, "");
+  assert.equal(
+    thread.filter((m) => m.role === "assistant" && m.content === "15 分钟后有评审").length,
+    1,
+  );
+
+  // 不同内容（哪怕同一时段）仍各自保留
+  store.appendAssistantFollowup(sid, undefined, "外面下雨了，带伞");
+  const after = store.thread(sid, "");
+  assert.equal(after.filter((m) => m.role === "assistant").length, 2);
+});

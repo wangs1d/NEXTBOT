@@ -121,6 +121,13 @@ export type PulseAggregate = {
   persona?: string | null;
   /** 长期记忆召回（按当前材料检索）：主动消息也要「记得你」，不是只看今天发生了什么 */
   memories?: string[];
+  /**
+   * 今天已经主动说过的话（2026-12-03）：`HH:mm 正文` 行。
+   * 之前 pulse 只从 recentTurns 看到用户的话，自己说过什么完全空白——于是同一件
+   * 事/同一种关心会被反复开口（用户实感：一天七八条同类消息）。这是「别重复、
+   * 该收敛了」的事实依据；刻意不进指纹（否则每说一句都触发一次再审，自激）。
+   */
+  spokenToday?: string[];
 };
 
 /** 测试端点的替代材料：tasks 兼容旧协议的「HH:mm 事项」字符串 */
@@ -197,6 +204,11 @@ export const SOCIAL_ACTIVE_HOUR = { start: 8, end: 22 } as const;
 function isSocialHour(now: Date): boolean {
   const h = now.getHours();
   return h >= SOCIAL_ACTIVE_HOUR.start && h < SOCIAL_ACTIVE_HOUR.end;
+}
+
+/** 全部设备离线（`presence` 形如 "offline（已持续…）"）——没有可观测的在场 */
+function isOfflinePresence(p?: string | null): boolean {
+  return !!p && p.trim().toLowerCase().startsWith("offline");
 }
 
 function isPulseEnabled(): boolean {
@@ -523,6 +535,15 @@ export function buildPulsePrompt(
       a.mood === "negative" ? "情绪偏低" : a.mood === "stressed" ? "压力大/有点累" : "状态不错";
     material.push(`【他最近的状态】${label}`);
   }
+  // 自己说过的话（2026-12-03）：这是「别重复」与「该收敛」的唯一依据。
+  // 放在最近对话之前——先看自己说过什么，再看用户说过什么。
+  if (a.spokenToday?.length) {
+    material.push(
+      `【今天你已经主动说过的话（不要重复，也不要换个说法再说一遍）】\n${a.spokenToday
+        .map((t) => `- ${t}`)
+        .join("\n")}\n以上都是你今天已经主动开口说过的（至少 ${a.spokenToday.length} 条）：同一件事、同一个话头、同一句关心不要再说第二次；没有真正的新信息就 NOP。`,
+    );
+  }
   if (a.recentTurns?.length) material.push(`【最近对话摘录（这些用户已经知道，不要重复提）】\n${a.recentTurns.map((t) => `- ${t}`).join("\n")}`);
   // 距上次对话：关系时钟的事实依据（C 类开口的唯一许可条件）
   if (a.idleMinutes === null) {
@@ -541,9 +562,11 @@ export function buildPulsePrompt(
     "开口有三种理由，满足任意一种就可以开口：",
     "A 有事：日程有冲突或马上要到期的安排、重要的人发来未读、答应过用户的事有了结果、用户关心的动态有了新进展。",
     "B 接话：接着最近对话或【没聊完的事】里的一件具体的事往下说一句。",
-    "C 观察：从材料里挑一个你确实看见的信号——他在哪、在干什么、在动还是待着、屏幕停了多久——像朋友一样问一句或说一句。只有【距上次对话】超过 6 小时时才可以，且一天最多一次。",
+    "C 观察：从材料里挑一个你确实看见的信号——他在哪、在干什么、在动还是待着——像朋友一样问一句或说一句。只有【距上次对话】超过 6 小时时才可以，且一天最多一次。",
     "",
     "判断标准：",
+    "- 在线状态（offline / idle / 已持续多久）只用于判断「现在适不适合打扰」，**不是**用来观察用户生活的素材：禁止拿「离线多久 / 不在线 / 屏幕停了多久 / 睡了多久」当话头，禁止问「起没起 / 怎么还没睡 / 这么久没动」。没有真实活动观测就不说这类话。",
+    "- 【今天你已经主动说过的话】是你自己说过的话：同一件事、同一个话头、同一句关心不要再说第二遍；今天已经说了好几条时，除非有明确的新信息，否则 NOP。宁可沉默，不可重复。",
     "- C 类是好奇和搭话，不是叮嘱（「记得穿衣服」），也不是播报（「你现在在家」）：「你在外面呢？这是去哪儿」「还在公司啊」才是。没有真实观测就别硬编，改从【你记得的他】里找个具体话头。",
     "- 【他最近的状态】情绪低或压力大时，C 类收着说，别自顾自唠；宁可只说一句「今天还顺利吗」。",
     "- 只有【今天到未来 24h 的安排】里的两个不同事项同一时刻才算冲突；时间照抄材料里的 HH:mm，不要取整成「六点整」，不要拿最近对话或记忆内容推断、编造冲突和事项。",
@@ -723,6 +746,13 @@ export class AgentPulseService {
     const socialPath = !hasMaterial || !materialChanged;
     // 无论材料评审还是社交评审，都记一次——下一次机会要等满 4h。
     if (!fixture) this.setLastSocialReviewAt(actorId, now.getTime());
+    // 社交补位必须有可观测的在场（2026-12-03 用户实证）：全部设备离线时，「观察」
+    // 只剩离线时长本身，模型只能憋出「离线 8 小时了，起没起」这种话。离线时这次
+    // 社交机会直接作废（材料性开口不走这条路，不受影响），等下一个窗口再说。
+    if (socialPath && !fixture && isOfflinePresence(aggregate.presence)) {
+      if (!fixture) this.setSignature(actorId, signature);
+      return { ...base, ran: false, reason: "offline_social_suppressed" };
+    }
 
     const prompt = buildPulsePrompt(now, aggregate, { socialPath });
     let raw: string | null = null;
@@ -856,6 +886,13 @@ export class AgentPulseService {
   ): boolean {
     if (!aggregate) return false;
     if (!isSocialHour(now)) return false;
+    // 离线时没有可观测的在场：社交补位只会退化成「离线多久/起没起」的问候
+    if (isOfflinePresence(aggregate.presence)) return false;
+    // 牵挂账本（2026-12-03 对齐 Muse）：只有「还没聊完的事 / 还没说过的发现」
+    // 才能撑起一次无新材料的开口；账本空着就安静——不凭空找话。
+    const ledgerItems =
+      (aggregate.openLoops?.length ?? 0) + (aggregate.findings?.length ?? 0);
+    if (ledgerItems === 0) return false;
     const idle = aggregate.idleMinutes;
     if (typeof idle !== "number" || idle < SOCIAL_IDLE_MINUTES) return false;
     const last = this.state.lastSocialReviewAt?.[actorId] ?? 0;

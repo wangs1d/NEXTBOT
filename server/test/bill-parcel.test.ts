@@ -229,6 +229,28 @@ test("汇入服务：验证码不进台账、不发信号", () => {
   }
 });
 
+test("汇入服务：营销短信里的「流量包/套餐」不进台账、不发信号", () => {
+  const { ledger, dir } = tempLedger();
+  try {
+    const emitted: unknown[] = [];
+    const svc = new BillParcelIngestService({
+      ledger,
+      now: () => BASE_AT,
+      emit: (s) => emitted.push(s),
+    });
+    const r = svc.ingest({
+      actorId: "u1",
+      source: "sms",
+      text: "尊敬的客户，您可办理5G流量包，套餐升级享特惠，回复TD退订。",
+    });
+    assert.equal(r.matched, false);
+    assert.equal(ledger.size(), 0);
+    assert.equal(emitted.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("汇入服务：命中则发 high 信号，payload 带结构化字段", () => {
   const { ledger, dir } = tempLedger();
   try {

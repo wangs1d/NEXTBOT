@@ -95,7 +95,6 @@ import "features/onboarding/onboarding_flow.dart";
 import "features/share/quick_note_sheet.dart";
 import "core/services/share_intake_service.dart";
 import "mobile_ui/mobile_chat_controller.dart";
-import "mobile_ui/mobile_decision_sheet.dart";
 import "features/chat/agent_profile_page.dart";
 import "features/chat/agent_home_page.dart";
 import "features/chat/chat_page.dart";
@@ -127,7 +126,6 @@ import "core/services/phone_call_session.dart";
 import "core/services/pure_voice_mode.dart";
 import "core/presentation/phone_call_page.dart";
 import "core/services/local_notification_service.dart";
-import "core/services/proactive_decision.dart";
 import "core/services/keep_alive_service.dart";
 import "core/services/phone_capture_service.dart";
 import "core/services/network_watch_service.dart";
@@ -509,16 +507,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 不该去找那张卡片的 State。主壳退出时会替它 dispose，故登出即置空。
   MobileChatController? _mobileChatController;
 
-  /// 待端出的决策半屏页队列（PRD §4.4 行 2「App 被杀、厂商通道可用」）。
-  ///
-  /// 为什么要队列而不是直接弹：推送把 App 冷启动起来时，决策是**补投事件**带回来
-  /// 的，到达时刻往往就在主壳那个 MaterialApp 还没挂上 context 的那一两帧里——
-  /// 直接丢弃等于把用户点通知这一下整个吞掉。主壳每次装配完会再来取一次件。
-  final List<DecisionRequest> _pendingDecisions = <DecisionRequest>[];
-  /// 半屏页是否正在台上（一次只端一条，第二条等它自己收台）
-  bool _decisionSheetShowing = false;
-  /// 台上那条决策的 intentId（重复入口按它去重，不给同一条决策叠出第二份页）
-  String? _decisionSheetIntentId;
   final IsarLocalHistoryStore _store =
       IsarLocalHistoryStore(userPin: ApiConfig.localPin);
   // 进程内唯一连接：根状态与手机聊天控制器共用，事件经 WsEventRouter 分拣。
@@ -733,6 +721,16 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 是否已初始化完成
   bool _isInitialized = false;
 
+  /// 账号身份决议的 in-flight future（桌面端冷启动竞态根修）。
+  ///
+  /// 桌面端 main() 的 bootIdentity 恒为 null（只有手机端在首帧前决议身份），
+  /// 身份是在 initState 里由 [_loadAccountSession] 异步读凭据/会话文件后写入
+  /// ApiConfig.runtimeUserId 的。而 [_bootstrap] 读本地历史用的
+  /// ApiConfig.effectiveActorId——若它抢在身份决议前执行，会回落到设备匿名
+  /// 身份（inst_…）去读别的桶，表现为「登录后历史空/串到匿名桶」。
+  /// 两者共享同一个 future，_bootstrap 读历史前显式 await，消除竞态。
+  late Future<void> _accountIdentityReady;
+
   /// 本机账号会话：null = 未注册/已退出登录 → 启动与退出后停在注册页。
   /// 重量级初始化不依赖它，读盘独立先行，注册页能赶在 init 完成前亮出。
   String? _accountEmail;
@@ -879,7 +877,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 读盘/回连晚于建连时，补发一次 session.init 改绑真实账号。
       WsChatService.shared.ensureIdentityAnnounced();
     }
-    unawaited(_loadAccountSession());
+    _accountIdentityReady = _loadAccountSession();
     // 本地正在播放的曲目（Windows SMTC）→ 换歌时拉歌词，供灵动岛展示
     unawaited(MediaSessionService.instance.start());
     // debug 构建的 VM service 直调通道：注册页表单有 ext.pai.debug.registerFill
@@ -1120,9 +1118,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     LocalNotificationService.onOutcome = (String deliveryId, String outcome) {
       AmbientFeedsController.instance.sendProactiveOutcome(deliveryId, outcome);
     };
-    // 通知正文被点（不是按钮）= 要处理这条决策 → 决策半屏页（PRD §4.4 行 1 的
-    // 「一步完成」也走这同一个页面，与厂商推送补投那条路汇成一处）。
-    LocalNotificationService.onDecisionTap = _openDecisionSheet;
+    // 通知正文被点（不是按钮）= 回到对话界面看这条消息（2026-12-03 用户定调：
+    // 主动内容一律先落在对话流里，点通知只负责把用户带回那条消息，不再弹任何
+    // 底部半屏页；进程被杀时原生透传队列也会在进主壳时写回对话）。
+    LocalNotificationService.onOpenChat = () {
+      _applyWidgetRoute("chat");
+      unawaited(_drainPushedInbox());
+    };
     try {
       await _store.init();
     } catch (e) {
@@ -1187,6 +1189,17 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
     } catch (e) {
       debugPrint("[chat] migrateAssistantTimestampFrames failed: $e");
+    }
+
+    // 身份决议护栏（桌面端冷启动竞态根修）：读历史之前必须等账号身份写入
+    // ApiConfig.runtimeUserId。_loadAccountSession 由 initState 启动、与本函数
+    // 并发；它未完成就取 effectiveActorId 会回落到设备匿名身份 inst_…，
+    // saveSession / listMessages 会读错桶 → 「登录后历史空或串台」。
+    // 手机端身份已在首帧前决议，这个 await 立即返回，零成本。
+    try {
+      await _accountIdentityReady;
+    } catch (e) {
+      debugPrint("[Bootstrap] account identity resolution failed: $e");
     }
 
     try {
@@ -6143,12 +6156,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             ..onEntryRequest = _openQuickNoteSheet
             ..onRouteRequest = _applyWidgetRoute
             ..onPushOpen = _handlePushOpen;
-          // 厂商通知点开 → 冷启动 → 补投事件带回来的决策，从控制器接出来端上半屏页
-          chat.onDecisionRequest = _openDecisionSheet;
           // 透传写穿：原生队列里 App 被杀期间收到的消息，主壳就绪即落对话
           unawaited(_drainPushedInbox());
-          // 上一次取件（主壳还没建好时留下的队列）现在有机会端了
-          _drainDecisionQueue();
         }
         return MaterialApp(
           debugShowCheckedModeBanner: false,
@@ -6192,59 +6201,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     });
   }
 
-  /// 决策半屏页（PRD §4.4 行 2「App 被杀、厂商通道可用」）——两条入口的共用落点：
-  ///  · 厂商通知点开 → App 冷启动 → 补投事件带出 `actionIntent`
-  ///    （[MobileChatController.onDecisionRequest]）；
-  ///  · 本机通知正文被点（[LocalNotificationService.onDecisionTap]）。
-  ///
-  /// 「厂商通知没有按钮」这件事就是这一页存在的全部理由：点开通知不能再是「落到
-  /// 首页自己找那条消息」，而是把标题 + 正文 + 那两个按钮直接端上来；拍完板显示
-  /// 服务端那句回执，然后**自己收起**，不要用户再按一次关闭。
-  /// 弹法与 [_openQuickNoteSheet] 同款（主壳的 context + 等这一帧画完）。
-  void _openDecisionSheet(DecisionRequest decision) {
-    // 同一条决策可能从两条入口同时到（补投 + 用户又顺手点了那条通知）：只留一份
-    if (_pendingDecisions
-        .any((DecisionRequest d) => d.intentId == decision.intentId)) {
-      return;
-    }
-    if (_decisionSheetShowing && _decisionSheetIntentId == decision.intentId) {
-      return;
-    }
-    _pendingDecisions.add(decision);
-    _drainDecisionQueue();
-  }
-
-  /// 端下一条：一次只端一条，前一条自己收台后才端下一条。
-  void _drainDecisionQueue() {
-    if (_decisionSheetShowing || _pendingDecisions.isEmpty) return;
-    final BuildContext? ctx = _mobileMainNavigatorKey.currentContext;
-    if (ctx == null) {
-      debugPrint("[decision] 主壳未就绪，决策留到下次取件");
-      return;
-    }
-    final DecisionRequest decision = _pendingDecisions.removeAt(0);
-    _decisionSheetShowing = true;
-    _decisionSheetIntentId = decision.intentId;
-    // 同 _openQuickNoteSheet：取件常落在一次 build 里，弹模态要等这一帧画完
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) {
-        _decisionSheetShowing = false;
-        _decisionSheetIntentId = null;
-        return;
-      }
-      final bool wantsChat =
-          await MobileDecisionSheet.show(ctx, request: decision);
-      _decisionSheetShowing = false;
-      _decisionSheetIntentId = null;
-      if (wantsChat) {
-        // 这一步之后不该再要求第二次操作：他要的是接着把这件事聊完，
-        // 所以直接落到会话 tab（切 index，不 push 新路由，退栈干净）。
-        _mobileHomeKey.currentState?.goToTab(0);
-      }
-      _drainDecisionQueue();
-    });
-  }
-
   /// 桌面小组件各区域（2026-11-23 PRD §5.3）→ 主壳切 tab。
   ///
   /// 与 [_openQuickNoteSheet] 同一个来路（原生队列 → ShareIntakeService.drain），
@@ -6285,45 +6241,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
   /// 厂商推送点开（2026-11-25「点通知直达」）：深链把 intentId/deliveryId 带进来。
   ///
-  /// - 落到对话页：这条内容已有服务端留底，历史回填后就在对话里，不再让用户自己翻；
-  /// - 有 intentId：拉取该意图的可渲染视图，直接端决策半屏页——厂商系统模板
-  ///   渲染不出按钮，点开不处理等于白推一条。
+  /// 2026-12-03 用户定调：主动内容一律先落对话流，点通知只把用户带回对话界面
+  /// 看那条消息，不再拉取意图弹底部半屏页；进程被杀时原生透传队列会在进主壳时
+  /// 写回对话，动作按钮就挂在气泡上。
   void _handlePushOpen(String intentId, String deliveryId) {
     // 服务端深链已带 route=chat；旧服务端/参数丢失时这里兜一次
     _applyWidgetRoute("chat");
-    if (intentId.isEmpty) return;
-    unawaited(_openIntentFromPush(intentId));
-  }
-
-  Future<void> _openIntentFromPush(String intentId) async {
-    try {
-      final Uri uri = Uri.parse(
-        "${ApiConfig.httpBase}/api/action-intents/$intentId",
-      ).replace(queryParameters: <String, String>{
-        "userId": ApiConfig.effectiveActorId,
-      });
-      final http.Response res = await NbHttp.get(
-        uri,
-        headers: AccessCredentialStore.instance.authHeaders,
-      ).timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) return;
-      final Map<String, dynamic> body =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      final Object? rawView = body["view"];
-      if (rawView is! Map) return;
-      final DecisionRequest? decision = DecisionRequest.parse(
-        rawView.cast<String, dynamic>(),
-        nowMs: DateTime.now().millisecondsSinceEpoch,
-      );
-      if (decision == null) return;
-      _openDecisionSheet(decision);
-      // 冷启动时导航器可能还在建：下一帧再端一次，避免决策留在队列里等下一次触发
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _drainDecisionQueue();
-      });
-    } catch (e) {
-      debugPrint("[push-open] 拉取意图失败: $e");
-    }
+    unawaited(_drainPushedInbox());
   }
 
   /// 注册门禁页：与独立预览窗口同款深色整页（页面自带自绘标题栏与
@@ -6628,6 +6552,47 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     return null;
   }
 
+  /// 换账号/重新登录时把对话视图切到 [actorId] 的历史。
+  ///
+  /// 桌面端根 State 在「退出登录 → 重新登录」之间不重建（`_messages` 是实例
+  /// 字段），若只切 `ApiConfig.runtimeUserId` 而不动内存，上一个账号的气泡会
+  /// 原样留在新账号界面——这正是「换号后历史一模一样」的根因。
+  /// 本地 store 本身按 sessionId(=effectiveActorId) 分桶、服务端 history 按
+  /// userId 过滤，两端隔离都在；断的只有内存这一层，这里补上。
+  Future<void> _reloadHistoryForActor(String actorId) async {
+    final String actor = ApiConfig.normalizeIdentity(actorId);
+    if (actor.isEmpty) return;
+
+    // 1) 先清内存：旧账号气泡立即从当前视图移除。
+    _messages.clear();
+    _assistantMessageIndexById.clear();
+    _sentGalleryImageBytes.clear();
+    if (mounted) {
+      setState(() {
+        _agentName = "";
+      });
+    }
+
+    // 2) 按新 actor 重读本地桶（store 按 sessionId 分桶，天然隔离）。
+    try {
+      await _store.init();
+      final List<ChatMessage> cached = (await _store.listMessages(actor))
+          .map(_sanitizeLoadedChatMessage)
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        _messages.addAll(cached);
+        _rebuildAssistantIndex();
+      });
+    } catch (e) {
+      debugPrint("[AccountSwitch] reload local history failed: $e");
+    }
+
+    // 3) 拉新账号的服务端历史回填。_pullServerHistoryIntoStream 内部取
+    //    ApiConfig.effectiveActorId，此时已指向本账号，不会串回旧账号。
+    unawaited(_pullServerHistoryIntoStream());
+  }
+
   Future<void> _loadAccountSession() async {
     if (widget.initialSessionLoaded) {
       // 桌面端：会话已在 main() 首帧前读完。留一个事件循环边界，灵动岛/
@@ -6794,6 +6759,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // prefs）在本次会话里永远到不了顶栏，要等下次冷启动才补上。这里身份
     // 已就位，立即补拉，顶栏胶囊当场出现。
     unawaited(_loadAgentProfile());
+    // 换账号/重新登录：按新身份重读对话历史（桌面端根 State 复用，不清内存
+    // 就会把上一个账号的历史带进新账号界面）。手机端 controller 随主壳重建后
+    // 已自行 bootstrap，这里对手机端是幂等的二次加载（锚定去重不会重复气泡）。
+    unawaited(_reloadHistoryForActor(mail));
     // 手机端：注册/登录成功即进主壳（无首启向导），弹定位/通知权限的时机就在这里。
     // 已注册老用户 likewise 走这里——getLocationConsent 有记录时会跟随、不重弹。
     unawaited(_promptPermissionsAfterEnteringMainShell());
@@ -6875,6 +6844,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     unawaited(OngoingStatusService.instance.refresh());
     // 账号级名字清空，避免换账号后顶栏还挂着上一个 agent 的名牌。
     AgentNameStore.instance.clear();
+    // 桌面端根 State 不随登出销毁（_messages 是 State 字段）：必须主动清空
+    // 对话内存与索引，否则退出后内存里还留着上一个账号的全部气泡，重新登录
+    // 任意账号都会先看到这份残留历史（换账号串台根因之一）。手机端的控制器
+    // 会随主壳 dispose 重建，不受影响，但这里一起清无副作用。
+    _messages.clear();
+    _assistantMessageIndexById.clear();
+    _sentGalleryImageBytes.clear();
     // 手机主壳的对话控制器随主壳一起 dispose（MobileHomePageState.dispose），
     // 这里只断引用：分享队列留在原生，重新登录、新控制器接上后再取。
     _mobileChatController = null;

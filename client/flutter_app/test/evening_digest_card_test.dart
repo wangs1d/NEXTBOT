@@ -6,7 +6,8 @@ import "package:flutter_test/flutter_test.dart";
 import "package:nextbot/features/chat/evening_digest_card.dart";
 
 void main() {
-  Future<void> pumpCard(WidgetTester tester, Map<String, dynamic> digest) async {
+  Future<void> pumpCard(
+      WidgetTester tester, Map<String, dynamic> digest) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -42,7 +43,12 @@ void main() {
         },
       ],
       "importantDays": <Map<String, dynamic>>[
-        <String, dynamic>{"id": "k1", "name": "妈妈", "type": "birthday", "daysUntil": 1},
+        <String, dynamic>{
+          "id": "k1",
+          "name": "妈妈",
+          "type": "birthday",
+          "daysUntil": 1
+        },
         <String, dynamic>{
           "id": "k2",
           "name": "结婚纪念日",
@@ -82,7 +88,7 @@ void main() {
     expect(find.text("5 天后"), findsOneWidget);
     expect(find.text("结婚纪念日"), findsOneWidget);
     // 天气块
-    expect(find.text("明天天气"), findsOneWidget);
+    expect(find.text("雷暴预警"), findsOneWidget);
     expect(find.text("17~23°"), findsOneWidget);
     // 闲聊 + 作息
     expect(find.textContaining("游记我记下了"), findsOneWidget);
@@ -101,7 +107,8 @@ void main() {
       },
     });
     expect(find.text("明日速览"), findsOneWidget);
-    expect(find.text("明天天气"), findsOneWidget);
+    expect(find.text("小雨"), findsOneWidget);
+    expect(find.text("15~19°"), findsOneWidget);
     expect(find.text("明天安排"), findsNothing);
     expect(find.text("要交的"), findsNothing);
     expect(find.text("特别日子"), findsNothing);

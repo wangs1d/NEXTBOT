@@ -65,10 +65,33 @@ const TOKEN_BYTES = 32;
 /** lastSeenAt 防抖落盘窗口 */
 const LAST_SEEN_FLUSH_DEBOUNCE_MS = 60 * 1000;
 
+/**
+ * 轮换重叠窗口：旧 token 在换新后仍被认可的时间（毫秒）。
+ *
+ * 为什么必须有：一次续期同时牵涉 HTTP 请求头、请求体、WS 握手、WebView
+ * URL、后台 isolate 等多份副本。旧 hash 一旦「立即」从索引里删掉，任何
+ * 晚到几秒的副本都会拿到 401；客户端按 401 判凭据失效就直接回登录页。
+ * 60s 重叠足够覆盖在途请求与重连，又不显著拉长泄漏窗口。
+ */
+export const DEFAULT_TOKEN_ROTATION_OVERLAP_MS = 60 * 1000;
+
+/** 可用环境变量覆盖（测试/排障用；0 = 退回旧的「立即作废」语义）。 */
+export function tokenRotationOverlapMs(): number {
+  const raw = Number(
+    process.env.ACCESS_TOKEN_ROTATION_OVERLAP_MS ?? DEFAULT_TOKEN_ROTATION_OVERLAP_MS,
+  );
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_TOKEN_ROTATION_OVERLAP_MS;
+}
+
 export class AccessAuthService {
   private readonly tokens = new Map<string, AccessTokenRecord>();
   /** tokenId 索引：tokenHash → tokenId（verify 查找用） */
   private readonly hashIndex = new Map<string, string>();
+  /**
+   * 轮换重叠索引：旧 tokenHash → { tokenId, expiresAt }。
+   * 仅内存态，进程重启即失效（最坏结果是用户被要求重登一次，可接受）。
+   */
+  private readonly overlapHashes = new Map<string, { tokenId: string; expiresAt: number }>();
   private readonly pendingCodes = new Map<string, PendingBindingCode>();
   private lastSeenDirty = false;
   private lastSeenFlushTimer: NodeJS.Timeout | null = null;
@@ -96,6 +119,7 @@ export class AccessAuthService {
       const data = JSON.parse(raw) as AccessTokenFileShape;
       this.tokens.clear();
       this.hashIndex.clear();
+      this.overlapHashes.clear();
       for (const rec of data.tokens ?? []) {
         if (!rec.tokenId || !rec.tokenHash || !rec.userId) continue;
         this.tokens.set(rec.tokenId, rec);
@@ -111,6 +135,15 @@ export class AccessAuthService {
   /** 是否已有任何绑定设备（false = bootstrap 模式：允许免鉴权签发首个绑定码）。 */
   hasAnyTokens(): boolean {
     return this.tokens.size > 0;
+  }
+
+  /** 彻底忘掉一条凭据：主索引 + 轮换重叠索引一起清，避免吊销后旧 hash 还能用。 */
+  private forgetToken(tokenId: string, tokenHash: string): void {
+    this.hashIndex.delete(tokenHash);
+    this.tokens.delete(tokenId);
+    for (const [hash, entry] of this.overlapHashes) {
+      if (entry.tokenId === tokenId) this.overlapHashes.delete(hash);
+    }
   }
 
   // ------------------------------------------------------------------ //
@@ -212,8 +245,7 @@ export class AccessAuthService {
     const revokedUsers: string[] = [];
     for (const [tokenId, rec] of this.tokens) {
       if (rec.deviceId !== device) continue;
-      this.hashIndex.delete(rec.tokenHash);
-      this.tokens.delete(tokenId);
+      this.forgetToken(tokenId, rec.tokenHash);
       revokedUsers.push(rec.userId);
     }
     const token = generateToken();
@@ -231,10 +263,13 @@ export class AccessAuthService {
     this.tokens.set(record.tokenId, record);
     this.hashIndex.set(record.tokenHash, record.tokenId);
     await this.persist();
-    // 旧凭据已废：踢掉该设备上仍以旧身份活着的连接（换号时尤其重要）。
-    if (revokedUsers.length > 0) {
+    // 旧凭据已废，但**只有换号**才需要踢连接。同一账号同一设备重新登录时，
+    // 在线连接绑定的 actor 没变，踢掉它只会造成「刚登录就被断线 → 重连 →
+    // 再发证 → 再踢」的抖动，实测是登录后几分钟内掉线回登录页的一环。
+    const revokedOtherUsers = revokedUsers.filter((u) => u !== actor);
+    if (revokedOtherUsers.length > 0) {
       try {
-        this.onDeviceRevoked?.(device, revokedUsers[revokedUsers.length - 1] ?? actor);
+        this.onDeviceRevoked?.(device, revokedOtherUsers[revokedOtherUsers.length - 1] ?? actor);
       } catch {
         /* 踢连接失败不影响发证 */
       }
@@ -283,6 +318,10 @@ export class AccessAuthService {
       this.tokens.delete(tokenId);
       removed += 1;
     }
+    const nowForOverlap = Date.now();
+    for (const [hash, entry] of this.overlapHashes) {
+      if (entry.expiresAt <= nowForOverlap) this.overlapHashes.delete(hash);
+    }
     if (removed > 0) void this.persist();
     return removed;
   }
@@ -314,15 +353,24 @@ export class AccessAuthService {
       deviceLabel: "",
     };
     const hash = sha256Hex(token);
-    const tokenId = this.hashIndex.get(hash);
-    if (!tokenId) return { status: "not_found", ...empty };
+    let tokenId = this.hashIndex.get(hash);
+    if (!tokenId) {
+      // 轮换重叠窗口内仍认旧 token：在途的 HTTP/WS/WebView 副本不会因为
+      // 「刚被续期换新」而瞬间变成 401（登录后被踢回登录页的根因之一）。
+      const overlap = this.overlapHashes.get(hash);
+      if (!overlap || overlap.expiresAt <= Date.now()) {
+        if (overlap) this.overlapHashes.delete(hash);
+        return { status: "not_found", ...empty };
+      }
+      tokenId = overlap.tokenId;
+    }
     const rec = this.tokens.get(tokenId);
     if (!rec) return { status: "not_found", ...empty };
     const expiresAt = rec.expiresAt ?? 0;
     const base = {
       userId: rec.userId,
       tokenId: rec.tokenId,
-      tokenHash: rec.tokenHash,
+      tokenHash: hash,
       expiresAt,
       deviceId: rec.deviceId,
       deviceLabel: rec.deviceLabel,
@@ -369,7 +417,17 @@ export class AccessAuthService {
     if (!record) return { error: "NOT_FOUND" };
     const fresh = generateToken();
     const freshHash = sha256Hex(fresh);
-    this.hashIndex.delete(record.tokenHash);
+    // 旧 token（以及本次用来续期的重叠 token）不立即作废，留一段重叠窗口。
+    // 并发的 HTTP 重试 / WS 重连 / WebView 副本仍持旧值，立即删索引会让它们
+    // 拿到 401，客户端据此清凭据回登录页——这是「登录后没多久又退出」的根因。
+    for (const oldHash of new Set([record.tokenHash, state.tokenHash])) {
+      if (oldHash === freshHash) continue;
+      this.overlapHashes.set(oldHash, {
+        tokenId: record.tokenId,
+        expiresAt: Date.now() + tokenRotationOverlapMs(),
+      });
+      this.hashIndex.delete(oldHash);
+    }
     this.hashIndex.set(freshHash, record.tokenId);
     record.tokenHash = freshHash;
     record.lastSeenAt = Date.now();
@@ -401,8 +459,7 @@ export class AccessAuthService {
     const rec = this.tokens.get(tokenId);
     if (!rec) return false;
     if (userId !== undefined && rec.userId !== userId) return false;
-    this.tokens.delete(tokenId);
-    this.hashIndex.delete(rec.tokenHash);
+    this.forgetToken(tokenId, rec.tokenHash);
     await this.persist();
     try {
       this.onDeviceRevoked?.(rec.deviceId, rec.userId);

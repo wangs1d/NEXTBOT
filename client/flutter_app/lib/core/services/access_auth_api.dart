@@ -6,7 +6,6 @@ import "package:http/http.dart" as http;
 import "package:path_provider/path_provider.dart";
 
 import "../config/api_config.dart";
-import "./nb_http.dart";
 
 /// 访问鉴权 API 通用结果包装（与 DeviceApiResult 同风格）。
 class AccessAuthResult<T> {
@@ -242,7 +241,10 @@ class AccessCredentialStore {
 class AccessAuthApi {
   AccessAuthApi({String? baseUrl, http.Client? client})
       : _baseUrl = baseUrl ?? ApiConfig.httpBase,
-        _client = client ?? NbClient();
+        // 必须用裸 Client：若用 NbClient，续期请求自身收到 401 时会被它的
+        // 自动续期拦截再次调进这里，和上面的去重锁互相等待直到 10s 超时。
+        // 续期请求在 _refreshOnce 里已显式带 Bearer + body token，无需包装。
+        _client = client ?? http.Client();
 
   /// 全局续期去重（2026-11-30 修复）：按 baseUrl 记进行中的续期。
   ///
@@ -291,40 +293,50 @@ class AccessAuthApi {
       return AccessAuthResult.failure("本机没有可用凭据");
     }
     try {
-      final http.Response res = await _client
-          .post(
-            Uri.parse("$_baseUrl/api/auth/refresh"),
-            headers: <String, String>{
-              "Content-Type": "application/json",
-              "Authorization": "Bearer $current",
-            },
-            body: jsonEncode(<String, dynamic>{"token": current}),
-          )
-          .timeout(_timeout);
-      final Map<String, dynamic> data = res.body.isEmpty
-          ? <String, dynamic>{}
-          : jsonDecode(res.body) as Map<String, dynamic>;
-      final String? fresh = data["token"] as String?;
-      if (res.statusCode != 200 ||
-          data["ok"] != true ||
-          fresh == null ||
-          fresh.isEmpty) {
-        return AccessAuthResult.failure(
-          data["error"]?.toString() ?? "续期失败: ${res.statusCode}",
-        );
+      // 401 最多重试两次（短退避）：服务端轮换有 60s 重叠窗口，但后端若在
+      // 切换瞬间（dev ↔ bundled 两套 token 库）读到旧索引，一次 401 不代表
+      // 登录真的失效。不要在第一次失败就通知上层清凭据回登录页。
+      const int maxAttempts = 3;
+      for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        final http.Response res = await _client
+            .post(
+              Uri.parse("$_baseUrl/api/auth/refresh"),
+              headers: <String, String>{
+                "Content-Type": "application/json",
+                "Authorization": "Bearer $current",
+              },
+              body: jsonEncode(<String, dynamic>{"token": current}),
+            )
+            .timeout(_timeout);
+        final Map<String, dynamic> data = res.body.isEmpty
+            ? <String, dynamic>{}
+            : jsonDecode(res.body) as Map<String, dynamic>;
+        final String? fresh = data["token"] as String?;
+        if (res.statusCode == 200 &&
+            data["ok"] == true &&
+            fresh != null &&
+            fresh.isNotEmpty) {
+          await AccessCredentialStore.instance.save(
+            AccessDeviceBinding(
+              token: fresh,
+              userId: data["userId"]?.toString() ??
+                  AccessCredentialStore.instance.userId ??
+                  "",
+              tokenId: data["tokenId"]?.toString(),
+              expiresAt: (data["expiresAt"] as num?)?.toInt() ?? 0,
+            ),
+            deviceId: data["deviceId"]?.toString(),
+          );
+          return AccessAuthResult.success(true);
+        }
+        if (res.statusCode != 401 || attempt == maxAttempts - 1) {
+          return AccessAuthResult.failure(
+            data["error"]?.toString() ?? "续期失败: ${res.statusCode}",
+          );
+        }
+        await Future<void>.delayed(Duration(milliseconds: 250 * (attempt + 1)));
       }
-      await AccessCredentialStore.instance.save(
-        AccessDeviceBinding(
-          token: fresh,
-          userId: data["userId"]?.toString() ??
-              AccessCredentialStore.instance.userId ??
-              "",
-          tokenId: data["tokenId"]?.toString(),
-          expiresAt: (data["expiresAt"] as num?)?.toInt() ?? 0,
-        ),
-        deviceId: data["deviceId"]?.toString(),
-      );
-      return AccessAuthResult.success(true);
+      return AccessAuthResult.failure("续期失败");
     } catch (e) {
       return AccessAuthResult.failure("网络错误: $e");
     }

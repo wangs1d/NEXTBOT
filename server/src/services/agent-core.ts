@@ -21,6 +21,7 @@ import type { ActorContextService } from "./actor-context-service.js";
 import type { LocationHistoryService } from "./location-history-service.js";
 import type { PlaceSemanticsService } from "./place-semantics-service.js";
 import type { TaskCompletionPushPort } from "./task-completion-push.js";
+import { getTurnWalService } from "./turn-wal-service.js";
 import type { TurnLocationHook } from "./turn-location-hook.js";
 import { selectPromptLocation } from "./turn-location-hook.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
@@ -3040,6 +3041,27 @@ if (route.plane === "task") {
               },
             }),
           ) ?? false;
+        // 离线才推系统通知 → 同一条结果必须进聊天记录（2026-12-03 用户定调）：
+        // appendTaskRecord 只进模型线程（且是 system 角色），`/history?full=1`
+        // 从 WAL 反解，不写这里的话用户点开通知只看得到 110 字摘要、翻不到正文。
+        if (!delivered) {
+          try {
+            void getTurnWalService()
+              .append({
+                ts: new Date().toISOString(),
+                actorId: sessionId,
+                userText: "",
+                assistantText: finalText,
+                messageId,
+                context: "main",
+              })
+              .catch(() => {
+                /* 留底失败不影响推送与结果投递 */
+              });
+          } catch {
+            /* 同上 */
+          }
+        }
         // 任务跑完→系统推送（2026-11-24 用户拍板）：在线已 WS 送达就不重复弹；
         // 离线推一次标题+摘要，失败即丢。结果本身已在 thread 落盘，重开 App 可见。
         this.taskCompletionPush?.({

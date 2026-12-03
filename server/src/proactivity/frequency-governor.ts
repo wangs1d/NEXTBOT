@@ -10,6 +10,7 @@
 // （触发源层），ProactionCortex 保留细筛（决策层），二者不冲突。
 import type { FrequencyVerdict } from "./proactivity-types.js";
 import type { FrequencyTier } from "./touchpoint-planner.js";
+import { policyOf } from "./frequency-policy.js";
 
 /** 分 kind 冷却毫秒表（env PROACTIVITY_COOLDOWN_<KIND> 可覆盖单值） */
 const DEFAULT_KIND_COOLDOWN_MS: Record<string, number> = {
@@ -101,6 +102,12 @@ type ActorFrequencyState = {
   dailyCount: number;
   /** 其中「社交类」条数（2026-11-19：与事务类分账） */
   socialCount: number;
+  /**
+   * Agent 自发消息条数（2026-12-03 每日总量上限）：
+   * 不含用户自己的提醒/闹钟与 critical——那些不是「Agent 想说话」。
+   * 口径 = 真正送达的一条（同一时段合并后算一条）。
+   */
+  agentCount: number;
   /** 冷却桶 → 最近一次触发时间戳（桶见 cooldownBucket：多数就是 kind，跟进类是 kind#身份） */
   kindLastAt: Map<string, number>;
 };
@@ -112,6 +119,8 @@ export type GovernorSnapshot = {
     dateKey: string;
     dailyCount: number;
     socialCount?: number;
+    /** Agent 自发消息条数（每日总量上限；旧快照没有该字段按 0 恢复） */
+    agentCount?: number;
     /** 冷却桶 → 时刻（桶 = kind，跟进类是 `kind#dedupKey`，见 cooldownBucket） */
     kindLastAt: Array<[string, number]>;
   }>;
@@ -167,9 +176,55 @@ export class FrequencyGovernor {
    * opts/env 给的数是「正常档」的标定值，多聊点按 ×2 派生，只在有事时恒为 0。
    */
   socialBudgetOf(actorId: string): number {
-    const tier = this.tierOf?.(actorId) ?? "normal";
-    if (tier === "quiet") return 0;
-    return tier === "chatty" ? this.socialDailyBudget * 2 : this.socialDailyBudget;
+    // Muse 模型：不再有独立的小额度，社交与事务共用一个档位天花板。
+    // 真正的节制来自插手账本 + 分 kind 冷却，额度只是最后一道熔断。
+    return policyOf(this.tierOf?.(actorId) ?? "normal").socialDaily;
+  }
+
+  /**
+   * Agent 自发消息的每日总量上限（2026-12-03）：低 2 / 中 4 / 高 7。
+   * 不含用户自己的提醒、闹钟与 critical——那些走 must 层，由调用方用
+   * `isEssentialProactive` 判定后跳过本闸。
+   */
+  agentBudgetOf(actorId: string): number {
+    return policyOf(this.tierOf?.(actorId) ?? "normal").dailyTotal;
+  }
+
+  /** 同一时段合并窗口（低 10 分钟 / 中 5 分钟 / 高 2 分钟） */
+  mergeWindowMsOf(actorId: string): number {
+    return policyOf(this.tierOf?.(actorId) ?? "normal").mergeWindowMs;
+  }
+
+  /**
+   * 总量闸：Agent 自发消息是否还有额度。
+   * critical / essential（用户点名要的提醒）由调用方传 essential=true 直接放行。
+   */
+  canDeliverAgentMessage(
+    actorId: string,
+    importance: "high" | "medium" | "low",
+    opts?: { essential?: boolean; now?: Date },
+  ): FrequencyVerdict {
+    if (opts?.essential) return { allowed: true, reason: "essential" };
+    const state = this.stateOf(actorId, opts?.now ?? this.nowFn());
+    const budget = this.agentBudgetOf(actorId);
+    if (state.agentCount >= budget) {
+      const tier = this.tierOf?.(actorId) ?? "normal";
+      return {
+        allowed: false,
+        reason: `agent_daily_cap(${state.agentCount}/${budget},${importance},tier=${tier})`,
+      };
+    }
+    return { allowed: true, reason: "ok" };
+  }
+
+  /** 记一条 Agent 自发消息（送达后调用；合并只记一次） */
+  recordAgentMessage(actorId: string, now: Date = this.nowFn()): void {
+    const state = this.stateOf(actorId, now);
+    state.agentCount += 1;
+  }
+
+  agentCountOf(actorId: string, now: Date = this.nowFn()): number {
+    return this.stateOf(actorId, now).agentCount;
   }
 
   /** 连续忽略计数（诊断用） */
@@ -267,6 +322,7 @@ export class FrequencyGovernor {
       dateKey: s.dateKey,
       dailyCount: s.dailyCount,
       socialCount: s.socialCount,
+      agentCount: s.agentCount,
       kindLastAt: [...s.kindLastAt],
     })),
       cooldowns: { ...this.kindCooldownMs },
@@ -282,6 +338,7 @@ export class FrequencyGovernor {
         dateKey: a.dateKey,
         dailyCount: a.dailyCount,
         socialCount: a.socialCount ?? 0,
+        agentCount: a.agentCount ?? 0,
         kindLastAt: new Map(a.kindLastAt ?? []),
       });
     }
@@ -300,6 +357,9 @@ export class FrequencyGovernor {
     budget: number;
     socialCount: number;
     socialBudget: number;
+    /** Agent 自发消息用量与上限（低 2 / 中 4 / 高 7） */
+    agentCount: number;
+    agentBudget: number;
     frequencyTier: FrequencyTier;
   }> {
     return [...this.actors].map(([actorId, s]) => ({
@@ -308,6 +368,8 @@ export class FrequencyGovernor {
       budget: this.dailyBudget,
       socialCount: s.socialCount,
       socialBudget: this.socialBudgetOf(actorId),
+      agentCount: s.agentCount,
+      agentBudget: this.agentBudgetOf(actorId),
       frequencyTier: this.tierOf?.(actorId) ?? "normal",
     }));
   }
@@ -321,6 +383,7 @@ export class FrequencyGovernor {
         dateKey,
         dailyCount: 0,
         socialCount: 0,
+        agentCount: 0,
         kindLastAt: state?.kindLastAt ?? new Map(),
       };
       this.actors.set(actorId, state);

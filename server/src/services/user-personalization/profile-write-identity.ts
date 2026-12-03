@@ -32,6 +32,8 @@ import { embedViaLocalEndpoint } from "../../agentic-memory/local-embedding/loca
 import { cosineSimilarity } from "../../brain/profile-context-recall.js";
 import type { ProfileOp, ProfileSectionKey } from "../../brain/user-profile-aggregator.js";
 import { parseFieldLine } from "./profile-fact-authority.js";
+import { isSameProfileEntity, parseProfileLineEntity } from "./profile-entity-identity.js";
+import { recordIdentityDegradation, recordIdentityOutcome } from "./profile-metrics.js";
 
 /** 档案字段 → 唯一落位 section（注册表口径，模型声明的 section 不作数） */
 const FIELD_SECTION: Readonly<Record<string, ProfileSectionKey>> = {
@@ -46,11 +48,35 @@ const FIELD_SECTION: Readonly<Record<string, ProfileSectionKey>> = {
   居住地: "location",
 };
 
-/** 语义同一性阈值（bge-small-zh 余弦：同一条事实的两种措辞经验值 ≥0.85） */
-function identityMinSim(): number {
-  const raw = process.env.PROFILE_IDENTITY_MIN_SIM?.trim();
-  const n = raw ? Number(raw) : NaN;
-  return Number.isFinite(n) && n > 0 && n < 1 ? n : 0.86;
+/**
+ * 语义同一性阈值（bge-small-zh 余弦：同一条事实的两种措辞经验值 ≥0.85）。
+ *
+ * 2026-12-02 可配：0.86 是经验值，不同嵌入模型的最优阈值不同。查找顺序：
+ *   1. 调用方显式传入（per-actor 调参 / 回放实验）；
+ *   2. PROFILE_IDENTITY_MIN_SIM_<actor 归一化>（按用户覆盖，治「有人偏好短句、
+ *      有人爱长叙述」导致的阈值漂移）；
+ *   3. PROFILE_IDENTITY_MIN_SIM（全局）；
+ *   4. 0.86。
+ * 非法值一律丢弃回退，不做「猜你想设多少」。
+ */
+function parseThreshold(raw: string | undefined | null): number | null {
+  const n = raw?.trim() ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 && n < 1 ? n : null;
+}
+
+function actorEnvKey(actorId: string): string {
+  return actorId.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+}
+
+export function identityMinSim(actorId?: string, override?: number): number {
+  if (typeof override === "number" && override > 0 && override < 1) return override;
+  if (actorId?.trim()) {
+    const perActor = parseThreshold(
+      process.env[`PROFILE_IDENTITY_MIN_SIM_${actorEnvKey(actorId)}`],
+    );
+    if (perActor !== null) return perActor;
+  }
+  return parseThreshold(process.env.PROFILE_IDENTITY_MIN_SIM) ?? 0.86;
 }
 
 function sectionBoundsOf(lines: string[], section: ProfileSectionKey): Array<string> {
@@ -119,18 +145,31 @@ export interface ProfileWriteIdentityResult {
 
 type EmbedFn = (texts: string[]) => Promise<number[][] | null>;
 
+export interface ProfileIdentityOptions {
+  /** 按 actor 覆盖语义阈值（回放调参 / 实验用）；缺省按 env 或 0.86 */
+  minSim?: number;
+  /** 用于 per-actor 阈值查找与指标归因 */
+  actorId?: string;
+}
+
 /**
- * 写入前同一性判定：对每条 ADD 依次过「字段路由 → 字段单行制 → 语义同一性」，
+ * 写入前同一性判定：对每条 ADD 依次过
+ * 「字段路由 → 字段单行制 → 实体同一性 → 语义同一性」，
  * 产出可直接交给 applyProfileOps 的操作序列。UPDATE/DELETE 定位的是既有行，
  * 原样透传。
+ *
+ * 2026-12-02：实体判据前置到语义之前——地点/档案字段这类有结构化身份的行，
+ * 坐标与名称判据又快又准又可解释，没必要再花一次嵌入；只有自由文本才落到余弦。
  */
 export async function resolveProfileWriteIdentity(
   currentProfile: string,
   ops: readonly ProfileOp[],
   embed: EmbedFn = embedViaLocalEndpoint,
+  options: ProfileIdentityOptions = {},
 ): Promise<ProfileWriteIdentityResult> {
   const decisions: string[] = [];
   const result: ProfileOp[] = [];
+  const minSim = identityMinSim(options.actorId, options.minSim);
 
   // 语义比对池：本轮已确认会写入的行也要进来（同批多条 ADD 互查）
   const pool: Array<{ section: ProfileSectionKey | null; text: string; vec: number[] | null }> =
@@ -157,6 +196,8 @@ export async function resolveProfileWriteIdentity(
       semanticUsed = false;
     }
     if (!semanticUsed) {
+      // 静默降级是能力掉档而不自知：记进指标 + 保留日志（2026-12-02）
+      recordIdentityDegradation("嵌入端点不可用或返回条数不符");
       console.info("[ProfileIdentity] 嵌入端点不可用，本轮退化为归一文本去重");
     }
   }
@@ -170,7 +211,7 @@ export async function resolveProfileWriteIdentity(
     for (const p of pool) {
       if (!p.vec) continue;
       const score = cosineSimilarity(vec, p.vec);
-      if (score >= identityMinSim() && (!best || score > best.score)) {
+      if (score >= minSim && (!best || score > best.score)) {
         best = { line: p.text, section: p.section, score };
       }
     }
@@ -207,6 +248,7 @@ export async function resolveProfileWriteIdentity(
           normalizeText(existing.split(/[；;]/)[0] ?? "") === normalizeText(parsed.value);
         if (sameValue) {
           decisions.push(`幂等丢弃：「${cleanLine}」（${field} 已有相同值）`);
+          recordIdentityOutcome("exact_drop");
           continue;
         }
         decisions.push(
@@ -216,11 +258,40 @@ export async function resolveProfileWriteIdentity(
         continue;
       }
     } else {
-      // ── 3. 语义同一性（无标签行）：先归一精确，再余弦近似 ──
+      // ── 3. 实体同一性（地点/受管行）：坐标 + 名称判据，先于语义 ──
+      // 地点这类有结构化身份的行，名称归一与坐标比余弦更快也更可解释；
+      // 命中即「该实体已有记录」——同分区原位替换，跨分区丢弃。
+      const incoming = parseProfileLineEntity(cleanLine);
+      if (incoming.length > 0) {
+        const existingEntities = allContentLines(currentProfile).flatMap((l) =>
+          parseProfileLineEntity(l.text).map((e) => ({ entity: e, section: l.section, text: l.text })),
+        );
+        const hit = existingEntities.find((x) =>
+          incoming.some((e) => isSameProfileEntity(e, x.entity)),
+        );
+        if (hit) {
+          if (hit.section === op.section) {
+            decisions.push(
+              `实体同一：同分区原位替换「${hit.text}」→「${cleanLine}」`,
+            );
+            recordIdentityOutcome("identity_drop");
+            result.push({ ...op, op: "UPDATE", line: cleanLine, match: hit.text });
+          } else {
+            decisions.push(
+              `实体同一：分区 ${hit.section ?? "?"} 已有同一实体「${hit.text}」，丢弃`,
+            );
+            recordIdentityOutcome("identity_drop");
+          }
+          continue;
+        }
+      }
+
+      // ── 4. 语义同一性（无标签行）：先归一精确，再余弦近似 ──
       const norm = normalizeText(cleanLine);
       const exact = pool.find((p) => normalizeText(p.text) === norm);
       if (exact) {
         decisions.push(`幂等丢弃：「${cleanLine}」（与既有行「${exact.text}」归一相同）`);
+        recordIdentityOutcome("exact_drop");
         continue;
       }
       if (semanticUsed) {
@@ -232,11 +303,13 @@ export async function resolveProfileWriteIdentity(
             decisions.push(
               `语义同一（${match.score.toFixed(2)}）：同分区原位替换「${match.line}」→「${cleanLine}」`,
             );
+            recordIdentityOutcome("semantic_update");
             result.push({ ...op, op: "UPDATE", line: cleanLine, match: match.line });
           } else {
             decisions.push(
               `语义同一（${match.score.toFixed(2)}）：分区 ${match.section ?? "?"} 已有记录「${match.line}」，丢弃`,
             );
+            recordIdentityOutcome("semantic_drop");
           }
           continue;
         }

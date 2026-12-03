@@ -78,6 +78,16 @@ test("huawei provider: click_action 用 type=1 深链（点通知直达对话/�
         kind: "greeting",
         deliveryId: "d1",
         intentId: "i1",
+        actionIntent: {
+          intentId: "i1",
+          title: "该睡觉啦",
+          body: "该睡觉啦",
+          risk: "L1",
+          expiresAt: NOON + 60_000,
+          actions: [
+            { actionId: "a1", label: "已完成", kind: "execute", token: "tk1" },
+          ],
+        },
       },
     );
     assert.equal(r.ok, true);
@@ -110,10 +120,45 @@ test("huawei provider: click_action 用 type=1 深链（点通知直达对话/�
       body: string;
       stableKey: string;
       intentId: string;
+      actionIntent?: { actions?: Array<{ label?: string }> };
     };
     assert.equal(data.body, "该睡觉啦");
     assert.equal(data.intentId, "i1");
     assert.equal(data.stableKey, "d1", "未显式给 stableKey 时退回 deliveryId");
+    // 2026-12-03：动作视图随透传写穿，点通知只回对话时按钮挂在气泡上
+    assert.equal(data.actionIntent?.actions?.[0]?.label, "已完成");
+  } finally {
+    restore();
+  }
+});
+
+test("huawei provider: 空 title 兜底为非空，避免 80100003（title cannot be null）", async () => {
+  const { calls, restore } = stubFetch((url) => {
+    if (url.includes("oauth-login")) {
+      return { status: 200, body: JSON.stringify({ access_token: "tok", expires_in: 3600 }) };
+    }
+    return { status: 200, body: JSON.stringify({ code: "80000000", msg: "Success" }) };
+  });
+  try {
+    const provider = new HuaweiPushProvider("app-id", "secret");
+    const r = await provider.push(
+      { provider: "huawei", token: "hms-token" },
+      {
+        actorId: "a@x.com",
+        title: "",
+        body: "",
+        importance: "medium",
+        kind: "agent_pulse",
+        deliveryId: "d-empty",
+      },
+    );
+    assert.equal(r.ok, true);
+    const pushCall = calls.find((c) => c.url.includes("messages:send"));
+    const payload = JSON.parse(String(pushCall!.init.body)) as {
+      message: { android: { notification: { title: string; body: string } } };
+    };
+    assert.equal(payload.message.android.notification.title, "NEXTBOT", "空 title 必须兜底");
+    assert.equal(payload.message.android.notification.body, "NEXTBOT", "空 body 回退到 title");
   } finally {
     restore();
   }
@@ -369,6 +414,44 @@ function makeHarness(opts: { pushOk?: boolean; pushReason?: string } = {}): Harn
   });
   return { pipeline, presence, delivered, pushes, transcripts, flags, clock, dir };
 }
+
+test("pipeline: 桌面在线、手机 WS 离线 → 即使手机状态是 phone_active 也补推", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proactive-gray-"));
+  const presence = new PresenceService();
+  presence.markConnected("user-a");
+  const pushes: Array<{ actorId: string; title: string }> = [];
+  const pipeline = new ProactivePipeline({
+    dataPath: dir,
+    governor: new FrequencyGovernor({ ignoreEnv: true }),
+    suppression: { isSuppressed: () => ({ suppressed: false, reason: "" }) },
+    presence,
+    delivery: new ProactiveDeliveryService({
+      // 桌面在线：WS 直投成功
+      trySend: () => true,
+    }),
+    outcomes: new OutcomeStore(join(dir, "outcomes.json")),
+    transcriptAppend: () => {},
+    // 关键：手机 WS 不在线。旧逻辑会再去看 phoneGrade（客户端上报，可能滞后
+    // 30 分钟仍是 phone_active），于是跳过推送 → 手机实际什么都没收到。
+    isMobileOnline: () => false,
+    mobilePush: {
+      hasChannel: () => true,
+      push: async (input) => {
+        pushes.push({ actorId: input.actorId, title: input.title });
+        return { ok: true, provider: "stub" };
+      },
+    },
+  });
+  try {
+    const d = pipeline.submitProposal(proposal());
+    assert.equal(d.verdict, "delivered", "桌面在线 → 直投成功");
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pushes.length, 1, "手机 WS 离线就必须补推，不能被滞后的手机状态档拦住");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("pipeline: 两端离线 + 推送通道 → must 提案自动升级系统推送并出队", async () => {
   const h = makeHarness();

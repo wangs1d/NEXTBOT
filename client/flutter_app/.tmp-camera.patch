@@ -1,0 +1,6 @@
+*** Begin Patch
+*** Update File: test/camera_guidance_pose_scene_test.dart
+@@
+-import "package:flutter/painting.dart";
+ import "package:flutter_test/flutter_test.dart";
+*** End Patch

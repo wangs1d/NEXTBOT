@@ -262,6 +262,22 @@ class KeepAlivePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 真实运行态（服务 onDestroy 会置假）：诊断信标与 60s 自愈都靠它，
             // 不能再把「请求过启动」当成「正在运行」。
             "isRunning" -> result.success(MessageBridgeForegroundService.running)
+            // 原生后台在场心跳配置（2026-12-03）：登录后由 Dart 写入 actorId/httpBase；
+            // 之后即使 App 没打开，常驻服务也能每 3 分钟用系统 API 报一次在线状态。
+            "configurePresenceHeartbeat" -> {
+                if (ctx == null) {
+                    result.success(false)
+                    return
+                }
+                val actorId = call.argument<String>("actorId").orEmpty()
+                val httpBase = call.argument<String>("httpBase").orEmpty()
+                PresenceHeartbeat.configure(ctx, actorId, httpBase)
+                result.success(true)
+            }
+            "clearPresenceHeartbeat" -> {
+                if (ctx != null) PresenceHeartbeat.clear(ctx)
+                result.success(true)
+            }
             // 手机状态即时快照（心跳上报用；不经去重，监听未开时也能查）
             "getPhoneState" -> {
                 val ctx = context

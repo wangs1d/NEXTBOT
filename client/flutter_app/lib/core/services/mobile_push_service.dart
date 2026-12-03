@@ -9,6 +9,7 @@ import "nb_http.dart";
 
 import "../config/api_config.dart";
 import "install_identity.dart";
+import "keep_alive_service.dart";
 
 /// 移动端推送通道注册（华为 HMS 直连）：
 /// 原生侧（MobilePushPlugin.kt）实现 MethodChannel "pai/mobile_push" 的 getPushToken：
@@ -35,6 +36,8 @@ class MobilePushRegistrar {
   static void reset() {
     _registeredForActor = null;
     _registeredToken = null;
+    // 登出/切换账号：原生后台心跳也不能再替旧账号报在场
+    unawaited(KeepAliveService.clearPresenceHeartbeat());
   }
 
   /// 取走原生侧攒下的透传消息（HMS onMessageReceived 落队列），取走即清空。
@@ -62,6 +65,12 @@ class MobilePushRegistrar {
     // 未登录（游客身份 inst_…）不注册推送：游客没有可投递的提醒数据，注册只会在
     // 服务端 token 表留垃圾条目（2026-11-23 实测 inst_373d… 占坑）。
     if (!actorId.contains("@")) return;
+    // 原生后台在场心跳（2026-12-03）：把身份与后端地址写进原生配置。
+    // 每次启动/回前台都写一遍（幂等），保证 App 没打开时前台服务也知道报给谁。
+    unawaited(KeepAliveService.configurePresenceHeartbeat(
+      actorId: actorId,
+      httpBase: ApiConfig.httpBase,
+    ));
     if (_registeredForActor == actorId) return;
     final String diagActor = actorId.isEmpty ? "(empty)" : actorId;
 

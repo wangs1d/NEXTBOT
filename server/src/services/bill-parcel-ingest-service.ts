@@ -13,6 +13,7 @@ import {
   type BillParcelMatch,
   type ClassifierCorrectionSample,
 } from "./bill-parcel-classifier.js";
+import { isPromotionalNoise } from "./sms-usefulness.js";
 import type {
   BillParcelEntry,
   BillParcelLedger,
@@ -103,7 +104,11 @@ export class BillParcelIngestService {
       corrections && corrections.length > 0 ? { corrections } : {},
     );
 
-    if (!shouldReportBillParcel(match)) {
+    // 营销噪音闸（2026-12-03）：分类器只认关键词，「办理流量包、套餐升级享特惠」
+    // 会被判成话费账单，于是广告既进上下文又进动态页账单卡。这里与短信上下文
+    // 用同一道判定：只有营销词、没有金额/交易动词时，不落台账、不发信号。
+    const combinedText = input.title ? `${input.title}\n${input.text}` : input.text;
+    if (!shouldReportBillParcel(match) || isPromotionalNoise(combinedText, match)) {
       return { matched: false, otpOnly: match.isOtpOnly, match, entries: [] };
     }
 

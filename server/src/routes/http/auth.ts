@@ -112,6 +112,10 @@ const PUBLIC_EXACT_PATHS = new Set([
   // 用户看到的是「需要访问凭证：请登录后重试」——token 根本没机会验签。
   // 精确匹配：GET /api/action-intents/:intentId 仍要设备凭据。
   "/api/action-intents/execute",
+  // 原生后台在场心跳（2026-12-03）：App 没打开时由 Android 前台服务直连 HTTP，
+  // 没有登录态；安全边界是已注册的 push token 比对（见 routes/http/proactivity.ts），
+  // 且该接口只写在场状态、不返回任何用户数据。
+  "/api/proactivity/phone-presence",
 ]);
 
 const PUBLIC_PATH_PREFIXES = [

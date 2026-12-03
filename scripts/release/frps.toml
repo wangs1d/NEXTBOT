@@ -1,0 +1,32 @@
+# NEXTBOT 数字人隧道 — 服务端 frps（ECS 47.98.122.29）
+# 安装（Ubuntu 22.04）：
+#   curl -LO https://github.com/fatedier/frp/releases/download/v0.61.1/frp_0.61.1_linux_amd64.tar.gz
+#   tar -xzf frp_0.61.1_linux_amd64.tar.gz -C /opt && ln -sf /opt/frp_0.61.1_linux_amd64 /opt/frp
+#   cp /opt/frp/frps /usr/local/bin/ && mkdir -p /etc/frp && cp frps.toml /etc/frp/
+#   systemd（/etc/systemd/system/frps.service）：
+#     [Unit]
+#     Description=frp server
+#     After=network.target
+#     [Service]
+#     ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
+#     Restart=always
+#     RestartSec=3
+#     [Install]
+#     WantedBy=multi-user.target
+#   systemctl daemon-reload && systemctl enable --now frps
+#
+# 阿里云安全组：入方向放行 7000/TCP（仅 frpc 用）。18765 不对外暴露。
+
+bindPort = 7000
+
+auth.method = "token"
+# 换成自己的长随机串，并与 frpc.toml 保持一致
+auth.token = "REPLACE_WITH_LONG_RANDOM_TOKEN"
+
+# 只让本机 nginx 连 18765，公网扫不到这个端口
+proxyBindAddr = "127.0.0.1"
+
+# 调试期限流日志更细；稳定后可删
+log.to = "/var/log/frps.log"
+log.level = "info"
+log.maxDays = 7

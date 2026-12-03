@@ -1,0 +1,31 @@
+# NEXTBOT 数字人隧道 — 笔记本侧 frpc（4060 + Ditto）
+# 用法：
+#   .\frpc.exe -c scripts\release\frpc.toml
+#   常驻：任务计划程序 → 登录时启动，程序 frpc.exe，参数 -c <本文件绝对路径>
+#
+# 前置：本机 avatar-talk-service 已在 127.0.0.1:8765 跑起来（start_all.ps1 默认就是 127.0.0.1）。
+# 笔记本不需要开公网、不需要路由器端口映射，也不需要 -Lan。
+
+serverAddr = "47.98.122.29"
+serverPort = 7000
+
+auth.method = "token"
+# 与服务端 frps.toml 完全一致
+auth.token = "REPLACE_WITH_LONG_RANDOM_TOKEN"
+
+# 断线自动重连，别让网络抖动把手机上那一路直接掐死
+transport.heartbeatInterval = 10
+transport.heartbeatTimeout = 30
+
+[[proxies]]
+name = "nextbot-avatar"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8765
+remotePort = 18765
+
+# 引擎还没加载完（首次约 10-20 秒）时隧道先别急着报活
+healthCheck.type = "tcp"
+healthCheck.timeoutSeconds = 3
+healthCheck.maxFailed = 3
+healthCheck.intervalSeconds = 10

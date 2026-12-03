@@ -8,6 +8,8 @@
  *   长尾 POI——酒店/小馆——由必应补，再经 media store 落地为本机资产）
  */
 
+import { isCleanImageUrl } from "./image-url-filters.js";
+
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
@@ -27,10 +29,12 @@ export function parseBingMurls(html: string, limit = 6): string[] {
   return [...new Set(urls)].slice(0, limit);
 }
 
-/** 必应图片：抓取该地点名称的真实照片直链（murl 字段，去重后最多 limit 条） */
+/** 必应图片：抓取该地点名称的真实照片直链（murl 字段，去重后最多 limit 条）。
+ *  2026-12-02：补上与主管线 fetchBingImages 同级的脏图过滤——文件名黑名单
+ *  （地图/图标/logo）+ 图库水印站（实测「京都 金阁寺」此前返回摄图网水印图）。 */
 export async function fetchBingPhotoUrls(name: string, limit = 6): Promise<string[]> {
   const html = await fetchText(
     `https://cn.bing.com/images/async?q=${encodeURIComponent(name)}&first=0&count=8&mmasync=1`,
   );
-  return parseBingMurls(html, limit);
+  return parseBingMurls(html, limit * 2).filter(isCleanImageUrl).slice(0, limit);
 }

@@ -7,6 +7,8 @@
 //   monthly 「{月份}小结」月报（PRD §9 钱的月报；客户端顶部账单汇总卡 + 明细页）
 //   parcels 快递汇总 + 待取件列表（同台账；快递聚合，待取件排前）
 //   mail    邮件流最近要事（跨源采集库 mail 流；low 信号不进动态页）
+//   sms     短信要事（跨源采集库 sms 流；验证码/广告/寒暄在入口挡掉，
+//           账单快递不重复展示——它们已有 bills / parcels 卡）
 //
 // **提醒不属于这里**（2026-11-30 定调）：提醒/待办的展示面是日程页，动态页只放
 // 系统从外部世界观察到的东西（账单、快递、邮件要事）。此前那段 alerts
@@ -25,6 +27,7 @@ import { resolveActorId } from "../../agent/actor-id.js";
 import { listBillTypes } from "../../services/bill-parcel-classifier.js";
 import { looksLikeOtpText } from "../../services/mail-watch-service.js";
 import type { BillParcelLedger, BillParcelEntry } from "../../services/bill-parcel-ledger.js";
+import { assessSmsUsefulness, isJunkSms, redactOtp } from "../../services/sms-usefulness.js";
 import { buildMonthlyBillSummary } from "../../services/monthly-bill-summary.js";
 import {
   monthlyCost,
@@ -212,6 +215,43 @@ function pickMailSignal(s: Record<string, unknown>): {
   };
 }
 
+/** 短信要事窗口：只展示最近 7 天，避免首次同步把几个月前的历史全翻出来 */
+const SMS_DYNAMICS_WINDOW_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * 从跨源库的 sms 流挑出「动态要事」：
+ *   - 只认真实短信记录（同步元数据、权限记录不算），排除已发送；
+ *   - 垃圾短信（验证码/广告营销/无内容寒暄）直接挡掉，不进动态页；
+ *   - 账单/快递已有专属卡片，这里不重复展示；
+ *   - 复合内容里的验证码数字脱敏后再展示。
+ */
+function pickSmsSignals(
+  signals: Array<Record<string, unknown>>,
+  limit: number,
+): Array<{ at: number; title: string; text: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ at: number; title: string; text: string }> = [];
+  for (const s of signals) {
+    if (out.length >= limit) break;
+    const payload = (s.payload ?? {}) as Record<string, unknown>;
+    if (payload.recordType !== "record") continue;
+    // 短信记录里的 TYPE=2（sent）是用户自己发的，不算要事
+    if (/^(2|sent|outbox|out)$/i.test(String(payload.direction ?? ""))) continue;
+    const body = String(payload.body ?? "").replace(/\s+/g, " ").trim();
+    if (!body || isJunkSms(body)) continue;
+    // 账单/快递已由 bills / parcels 卡承载，避免同一件事出现两次
+    const verdict = assessSmsUsefulness(body);
+    if (verdict.reason === "bill_parcel") continue;
+    const text = redactOtp(body).slice(0, 160);
+    const address = String(payload.address ?? "").trim();
+    const key = `${address}|${text.slice(0, 60)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ at: Number(s.at ?? 0), title: address || "短信", text });
+  }
+  return out;
+}
+
 export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRouteDeps): void {
   app.get("/api/dynamics", async (request) => {
     const query = request.query as {
@@ -244,6 +284,17 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
 
     // —— 邮件要事：low 信号不进动态页 ——
     const mailSignals = deps.sourceStore?.byStream("mail", { actorId, limit: limit * 3 }) ?? [];
+
+    // —— 短信要事（2026-12-03）：不只快递/账单，其他有用短信也动态捕捉 ——
+    // 走持久化查询（重启后仍可看），垃圾短信在这里挡掉。
+    const smsSignals =
+      deps.sourceStore?.queryStream("sms", {
+        actorId,
+        since: Date.now() - SMS_DYNAMICS_WINDOW_MS,
+        // 多取一些再过滤：垃圾短信占比可能很高，取太少会让有用短信被挤出窗口
+        limit: Math.max(limit * 8, 120),
+      }) ?? [];
+    const smsRecent = pickSmsSignals(smsSignals as Array<Record<string, unknown>>, limit);
 
     // §9 钱的月报：先算出来，下面 bills.recent 与它**同窗**（同一个月、同一口径）。
     // 台账缺失时给 null 而不是零值——客户端据此退回窗口合计口径，不显示一排 0。
@@ -315,6 +366,10 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
           .filter((s) => !isOtpSignal(s as Record<string, unknown>))
           .slice(0, limit)
           .map((s) => pickMailSignal(s as Record<string, unknown>)),
+      },
+      sms: {
+        count: smsRecent.length,
+        recent: smsRecent,
       },
       // 改类目的候选项（与识别规则同源，见 listBillTypes）
       billTypes: listBillTypes(),

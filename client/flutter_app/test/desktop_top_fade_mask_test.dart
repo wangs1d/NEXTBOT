@@ -5,7 +5,7 @@ import "package:nextbot/core/models/chat_models.dart";
 import "package:nextbot/core/services/agent_name_store.dart";
 import "package:nextbot/features/chat/chat_page.dart";
 import "package:nextbot/features/chat/desktop_digital_human_header.dart";
-import "package:nextbot/features/chat/digital_human_live_view.dart";
+import "package:nextbot/features/chat/digital_human_rtc_view.dart";
 
 /// 桌面端顶部数字人浮层常驻 + 列表顶部常驻渐隐带回归（2026-11-29 定稿）。
 ///
@@ -30,7 +30,7 @@ void main() {
   setUp(() {
     AgentNameStore.instance.clear();
     // 测试环境不连本地推流（8765 可能真的在跑），只用静态兜底图。
-    DigitalHumanLiveView.globallyEnabled = false;
+    DigitalHumanRtcView.globallyEnabled = false;
   });
   tearDown(() => AgentNameStore.instance.clear());
 

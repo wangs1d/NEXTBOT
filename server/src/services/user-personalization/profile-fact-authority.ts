@@ -473,6 +473,15 @@ export interface ProfileAuthorityDeps {
     read(actorId: string): Promise<string>;
     write(actorId: string, content: string): Promise<void>;
   };
+  /**
+   * 唯一落盘口（2026-12-02）。给出时经它提交（串行 + 越权校验 + 写后钩子）；
+   * 缺省时退回直写 profileStore——仅供未装配 commit 的脚本/测试使用。
+   */
+  commitProfile?: (
+    actorId: string,
+    mutate: () => string,
+    writer: string,
+  ) => Promise<{ changed: boolean }>;
   factStore: {
     getActiveFacts(actorId: string): readonly CanonicalFieldFact[];
     /** 该字段的全部已知值（当前 + 历史）；缺省则不启用陈旧值识别 */
@@ -494,8 +503,6 @@ export interface ProfileAuthorityReport {
   /** 权威库中的档案字段（投影依据） */
   fields: Record<string, string>;
   profileChanged: boolean;
-  /** @deprecated 2026-11-12 起画像不再写 KV 副本，恒为 false */
-  profileKvSynced: boolean;
   /** 是否清掉了存量的 KV user_profile 全文副本（一次性迁移，幂等） */
   legacyProfileKvCleared: boolean;
 }
@@ -521,16 +528,22 @@ export async function reconcileProfileFactsFromStores(
     // 否则每次收敛都判定「有变化」，幂等性破产。
     const next = projectProfileMarkdown(md, facts, deps.forgottenFields).trim();
     if (next !== md) {
-      await deps.profileStore.write(actorId, next);
-      profileChanged = true;
+      // 2026-12-02 收口：经唯一落盘口提交（串行 + 越权校验），
+      // 不再直写 profileStore——否则它与聚合器/个人化服务交叉写会丢更新。
+      if (deps.commitProfile) {
+        const result = await deps.commitProfile(actorId, () => next, "ProfileFactAuthority");
+        profileChanged = result.changed;
+      } else {
+        await deps.profileStore.write(actorId, next);
+        profileChanged = true;
+      }
     }
   }
 
-  const profileKvSynced = false;
   // 2026-11-12 权威源收敛：画像全文只以 USER_PROFILE.md 为准，不再往 KV 写副本。
   // 此前 `user_profile` 键与 md 逐字节相同（实测 392/393 字符），是纯粹的冗余副本：
-  // 写入要同步两处、读取可能拿到旧版、删除要删两处。现在读取侧直接从 md 实时投影
-  // （见 PromptContextBuilder），`profileKvKey` 保留参数只为兼容调用方签名。
+  // 读侧直接从 md 实时投影（见 PromptContextBuilder）；`profileKvKey` 仅用于
+  // 下面的存量副本清理。
 
   // 顺带清掉存量副本：老实例升级后 KV 里可能还留着上一次同步的全文，必须一并作废，
   // 否则「读到旧副本」的风险窗口仍然存在（幂等：空了就不再写）。
@@ -551,7 +564,6 @@ export async function reconcileProfileFactsFromStores(
     actorId,
     fields: Object.fromEntries(canon),
     profileChanged,
-    profileKvSynced,
     legacyProfileKvCleared,
   };
 }

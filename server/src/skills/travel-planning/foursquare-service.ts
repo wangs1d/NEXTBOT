@@ -40,7 +40,6 @@ interface FsqPlace {
   location?: { formatted_address?: string; locality?: string; region?: string };
   categories?: Array<{ id: number; name: string }>;
   rating?: number; // 0~10
-  photos?: Array<{ prefix?: string; suffix?: string; width?: number; height?: number }>;
   hours?: { display?: string; open_now?: boolean };
   tel?: string;
   website?: string;
@@ -71,7 +70,7 @@ export async function searchFoursquarePois(
     // 候选池足够深由编排层优选。
     sort: 'RELEVANCE',
     limit: '50',
-    fields: 'fsq_id,name,geocodes,location,categories,rating,photos,hours,tel,website,price,distance',
+    fields: 'fsq_id,name,geocodes,location,categories,rating,hours,tel,website,price,distance',
   });
 
   try {
@@ -100,11 +99,10 @@ export async function searchFoursquarePois(
       const rating = typeof p.rating === 'number' && p.rating > 0
         ? Math.round((p.rating / 2) * 10) / 10
         : 4.0;
-      // 照片：真实平台照片，取 400x300 中图；无照片也照收（阶段2有补图链路）
-      const images = (p.photos || [])
-        .filter(ph => ph.prefix && ph.suffix)
-        .slice(0, 3)
-        .map(ph => `${ph.prefix}400x300${ph.suffix}`);
+      // FSQ 实拍图退役（2026-12-02 用户定稿）：400x300 平台小图观感差。POI
+      // 发现/评分照常，配图交给阶段2.5 回填链（Wikimedia → Unsplash/Pexels
+      // 图库高清图 → 必应），不再消费 photos 字段（请求 fields 已去掉）。
+      const images: string[] = [];
       return [{
         id: `fsq-${p.fsq_id}`,
         name,

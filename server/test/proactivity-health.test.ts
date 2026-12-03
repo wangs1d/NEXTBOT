@@ -595,7 +595,11 @@ test("经既有管道：不早跑、social 那句随明日预览 slot 说；reco
     assert.equal(delivered.length, 1, "反复 flush 不重复说");
 
     // 按钮回执：schedule_complete 执行器记的是 accepted + ref，回灌只走 proactive.outcome 这一个口子
-    const deliveryId = String(JSON.parse(delivered[0]!.json).payload.deliveryId);
+    // 主动投递的 deliveryId 在 done.payload.proactive 里（2026-11-25 表达层收口后
+    // 不再有顶层 deliveryId；旧的读法恒拿到 "undefined"）
+    const deliveryId = String(
+      JSON.parse(delivered[0]!.json).payload?.proactive?.deliveryId ?? "",
+    );
     assert.ok(deliveryId, "投递回执带 deliveryId，闭环表态才对得上");
     assert.equal(pipeline.recordOutcome(deliveryId, "accepted", { ref: "m1" }), true);
     assert.equal(health.snapshot("u1", now.value).today.find((d) => d.taskId === "m1")?.state, "taken", "recordOutcome → proactive.outcome → 健康台账");
@@ -629,7 +633,9 @@ test("经既有管道：不早跑、social 那句随明日预览 slot 说；reco
     assert.doesNotMatch(delivered[2]!.json, /鱼油/);
 
     // 晚间那句按下「已吃」= acknowledge（不带 ref）→ 当天还没落账的一起收口
-    const missDeliveryId = String(JSON.parse(delivered[2]!.json).payload.deliveryId);
+    const missDeliveryId = String(
+      JSON.parse(delivered[2]!.json).payload?.proactive?.deliveryId ?? "",
+    );
     assert.equal(pipeline.recordOutcome(missDeliveryId, "accepted"), true);
     assert.equal(health.snapshot("u1", now.value).today.every((d) => d.state === "taken"), true);
 

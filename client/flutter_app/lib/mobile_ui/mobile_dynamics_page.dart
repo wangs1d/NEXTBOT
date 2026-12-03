@@ -13,8 +13,9 @@ import "mobile_page_cache.dart";
 import "mobile_subscriptions_page.dart";
 import "mobile_theme.dart";
 import "../core/services/nb_http.dart";
+import "../core/services/ws_event_router.dart";
 
-/// 手机端「动态」页：快递 / 账单 / 邮件三类聚合卡的统一入口。
+/// 手机端「动态」页：快递 / 账单 / 邮件 / 短信 / 订阅五类聚合卡的统一入口。
 ///
 /// 每类全页只有一张聚合卡（卡面轮播类内数据）；顶部两个等宽槽位与信息流
 /// 严格互斥——卡进槽后信息流整块消失，被挤出的卡回落信息流且不再被自动
@@ -41,6 +42,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   bool _pinsTouched = false;
   Set<String> _autoExcluded = <String>{};
 
+  /// 手机数据同步完成（如刚授权短信）→ 静默重拉，短信卡立即出现，
+  /// 不必等用户手动切 tab 或下一次 30 分钟定时同步。
+  WsBusSubscription? _phoneDataSub;
+
   /// true = 有卡片正在被长按拖拽。轮播在拖拽期间暂停自动翻页，
   /// 松手恢复——既保证拖拽不被翻页打断，也让 FakeAsync 测试时序确定。
   final ValueNotifier<bool> _dragPause = ValueNotifier<bool>(false);
@@ -50,10 +55,19 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     super.initState();
     unawaited(_loadLayout());
     unawaited(_load());
+    _phoneDataSub = WsEventRouter.instance.subscribe(
+      module: "mobile_dynamics",
+      types: const <String>{"phone.data.updated"},
+      onEvent: (Map<String, dynamic> event) {
+        if (!mounted) return;
+        unawaited(_load(silent: true));
+      },
+    );
   }
 
   @override
   void dispose() {
+    _phoneDataSub?.cancel();
     _dragPause.dispose();
     super.dispose();
   }
@@ -264,7 +278,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     int now,
   ) {
     // 订阅卡的时间锚是「下次扣款」（越近越该顶到前面），其余类用发生时间。
-    final int at = kind == _DynamicsKind.mail
+    final int at = kind == _DynamicsKind.mail || kind == _DynamicsKind.sms
         ? ((item["at"] as num?) ?? 0).toInt()
         : kind == _DynamicsKind.subscription
             ? ((item["nextRenewalAt"] as num?) ?? 0).toInt()
@@ -288,6 +302,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
           _DynamicsKind.subscription => 320,
           _DynamicsKind.mail =>
             item["salience"]?.toString() == "high" ? 860 : 680,
+          // 短信要事与邮件同档：都是「世界观察到的事」，不压账单/待取快递。
+          _DynamicsKind.sms => 660,
         } +
         recency;
   }
@@ -329,6 +345,20 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         items: mail,
         timestamp: _maxTime(mail, "at"),
         priority: _maxPriority(_DynamicsKind.mail, mail, now),
+      ));
+    }
+
+    // 短信要事：服务端已挡掉验证码/广告/寒暄，账单快递也有各自的卡；
+    // 这里承接航班、酒店、预约、到账、个人消息等其余有用短信。
+    final List<Map<String, dynamic>> sms =
+        sortMailByNewest(_listOf("sms", "recent"));
+    if (sms.isNotEmpty) {
+      cards.add(_DynamicsCard(
+        id: "sms",
+        kind: _DynamicsKind.sms,
+        items: sms,
+        timestamp: _maxTime(sms, "at"),
+        priority: _maxPriority(_DynamicsKind.sms, sms, now),
       ));
     }
 
@@ -619,6 +649,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         _monthly == null ? null : _MonthlyView(_monthly!);
     final VoidCallback? onTap = switch (card.kind) {
       _DynamicsKind.mail => () => _openMailDetail(context, card.items),
+      _DynamicsKind.sms =>
+        () => _openSmsDetail(context, card.items),
       // 账单卡（空/非空同路）：点进账单内容页，导入 CSV / 连邮箱都在页内做，
       // 卡面不放操作（2026-12-02 用户要求「操作进内容页，不放卡片表面」）。
       _DynamicsKind.bill => () => _openBillsPage(context),
@@ -687,6 +719,14 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             pageHeight: 62,
             pause: _dragPause,
             onTap: () => _openMailDetail(context, card.items),
+          ),
+        _DynamicsKind.sms => _AggregateCard(
+            icon: Icons.sms_outlined,
+            cap: "短信 · ${card.items.length} 条要事",
+            pages: <Widget>[_MailPanel(item: card.items.first)],
+            pageHeight: 62,
+            pause: _dragPause,
+            onTap: () => _openSmsDetail(context, card.items),
           ),
         _DynamicsKind.subscription => _AggregateCard(
             icon: Icons.autorenew_outlined,
@@ -999,6 +1039,20 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         MaterialPageRoute<void>(
           builder: (_) => MobileMailDetailPage(
             items: MobileDynamicsPageState.sortMailByNewest(items),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 点短信卡 → 同一套详情页（换标题），展示全部短信要事。
+  void _openSmsDetail(BuildContext context, List<Map<String, dynamic>> items) {
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => MobileMailDetailPage(
+            items: MobileDynamicsPageState.sortMailByNewest(items),
+            title: "短信要事",
           ),
         ),
       ),
@@ -1807,7 +1861,7 @@ class _MailPanel extends StatelessWidget {
 
 // —— 数据模型 —— //
 
-enum _DynamicsKind { parcel, bill, mail, subscription }
+enum _DynamicsKind { parcel, bill, mail, sms, subscription }
 
 /// 一类一张聚合卡：id 即类名，items 为该类全部条目。
 class _DynamicsCard {
@@ -1937,6 +1991,7 @@ class _TopCard extends StatelessWidget {
     _DynamicsKind.parcel: "快递",
     _DynamicsKind.bill: "账单",
     _DynamicsKind.mail: "邮件",
+    _DynamicsKind.sms: "短信",
     _DynamicsKind.subscription: "订阅",
   };
 
@@ -1944,6 +1999,7 @@ class _TopCard extends StatelessWidget {
     _DynamicsKind.parcel: Icons.local_shipping_outlined,
     _DynamicsKind.bill: Icons.receipt_outlined,
     _DynamicsKind.mail: Icons.mail_outline,
+    _DynamicsKind.sms: Icons.sms_outlined,
     _DynamicsKind.subscription: Icons.autorenew_outlined,
   };
 
@@ -2115,6 +2171,44 @@ class _TopCard extends StatelessWidget {
           ],
         );
         break;
+      case _DynamicsKind.sms:
+        // 短信槽位：号码/发件人 + 最新一条正文 + 时间。
+        final Map<String, dynamic> item = card.items.first;
+        body = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              item["title"]?.toString() ?? "短信",
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 4),
+            Expanded(
+              child: Text(
+                item["text"]?.toString() ?? "",
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12,
+                  height: 1.3,
+                ),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Text(
+              MobileDynamicsPageState._fmtTime(
+                ((item["at"] as num?) ?? 0).toInt(),
+              ),
+              style: TextStyle(color: p.textMuted, fontSize: 11),
+            ),
+          ],
+        );
+        break;
       case _DynamicsKind.subscription:
         // 槽位小轮播：月总额 + 下笔扣款（与信息流订阅卡同构，空间收紧）。
         final List<Map<String, dynamic>> items = card.items;
@@ -2202,16 +2296,23 @@ class _TopCard extends StatelessWidget {
 /// 邮件要事详情页：全屏列表展示全部高价值邮件（最新在前）。
 /// 列表项复用 [_MailDetailRow]，数据由动态页带过来，不发第二次请求。
 class MobileMailDetailPage extends StatelessWidget {
-  const MobileMailDetailPage({super.key, required this.items});
+  const MobileMailDetailPage({
+    super.key,
+    required this.items,
+    this.title = "邮件要事",
+  });
 
   final List<Map<String, dynamic>> items;
+
+  /// 详情页标题：邮件卡用「邮件要事」，短信卡复用同页时传「短信要事」。
+  final String title;
 
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     return Scaffold(
       backgroundColor: p.background,
-      appBar: const _GlassAppBar(title: "邮件要事"),
+      appBar: _GlassAppBar(title: title),
       body: ListView.builder(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         itemCount: items.length,

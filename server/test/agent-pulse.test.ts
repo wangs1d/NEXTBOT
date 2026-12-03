@@ -399,7 +399,17 @@ test("agent pulse: 此刻状态与最近对话进 prompt（状态段 + 已知勿
 // 新行为：隔得够久 + 时段合适，给一次「想想要不要说句话」的机会（NOP 仍合法）。
 
 function emptyAggregate(overrides: Partial<PulseAggregate> = {}): PulseAggregate {
-  return { tasks: [], unread: [], goals: [], interests: [], goalLine: null, ...overrides };
+  return {
+    tasks: [],
+    unread: [],
+    goals: [],
+    interests: [],
+    goalLine: null,
+    // 默认给一条牵挂账本：Muse 模型下「账本空着就不主动开口」，
+    // 关系时钟用例要测的是节奏而不是账本闸。
+    openLoops: ["还没聊到：下午面试"],
+    ...overrides,
+  };
 }
 
 test("关系时钟：无材料但 6h+ 没聊、白天 → 仍然评审并开口", async () => {
@@ -412,6 +422,26 @@ test("关系时钟：无材料但 6h+ 没聊、白天 → 仍然评审并开口"
   assert.equal(h.submitted.length, 1);
   assert.ok(h.llmCalls[0].includes("【距上次对话】7 小时"), "距上次对话是社交开口的事实依据");
   assert.equal(h.submitted[0].tier, "social");
+});
+
+test("关系时钟：全部设备离线 → 社交补位不评审（不再问「离线多久，起没起」）", async () => {
+  const h = mkHarness({ now: new Date("2026-11-19T14:00:00") });
+  h.setAggregate(emptyAggregate({ idleMinutes: 8 * 60, presence: "offline" }));
+  const r = await h.svc.check();
+  assert.equal(r.ran, false);
+  assert.equal(r.reason, "no_material", "离线没有可观测的在场 → 放弃这次社交开口");
+  assert.equal(h.llmCalls.length, 0, "不烧 LLM");
+});
+
+test("关系时钟：材料为已有但离线时也不做社交补位", async () => {
+  const h = mkHarness({ now: new Date("2026-11-19T10:00:00") });
+  h.setAggregate(mkAggregate({ idleMinutes: 7 * 60, presence: "offline" }));
+  h.setLlm("NOP");
+  await h.svc.check();
+  h.setNow(new Date("2026-11-19T14:30:00"));
+  const r2 = await h.svc.check();
+  assert.equal(r2.ran, false, "材料没变 + 离线 → 不重评");
+  assert.equal(h.llmCalls.length, 1, "只有第一次材料评审烧了 LLM");
 });
 
 test("关系时钟：材料为空且没聊够 6h → 不评审（不打扰）", async () => {
@@ -464,9 +494,18 @@ test("关系时钟：有材料且刚聊过 → 仍按材料指纹去重（不额
   assert.equal(r2.reason, "unchanged", "刚聊过时，材料没变就不重评");
 });
 
+test("关系时钟：账本空着 → 再久没聊也不凭空找话（Muse 牵挂账本）", async () => {
+  const h = mkHarness({ now: new Date("2026-11-19T14:00:00") });
+  h.setAggregate(emptyAggregate({ idleMinutes: 8 * 60, openLoops: [] }));
+  const r = await h.svc.check();
+  assert.equal(r.ran, false);
+  assert.equal(r.reason, "no_material");
+  assert.equal(h.llmCalls.length, 0, "账本里没记下想说的话，就不开口");
+});
+
 test("关系时钟：有材料但恒久没变、又 7h 没聊 → 社交补位评审一次", async () => {
   const h = mkHarness({ now: new Date("2026-11-19T10:00:00") });
-  h.setAggregate(mkAggregate({ idleMinutes: 7 * 60 }));
+  h.setAggregate(mkAggregate({ idleMinutes: 7 * 60, openLoops: ["还没聊到：下午面试"] }));
   h.setLlm("NOP");
   await h.svc.check();
   h.setNow(new Date("2026-11-19T14:30:00"));

@@ -147,6 +147,27 @@ test("presence: active/idle/offline 三态", () => {
   assert.equal(presence.getPresence("u", NOON), "offline");
 });
 
+test("presence: 原生后台心跳——App 没打开也算在线（亮屏 active / 锁屏 idle）", () => {
+  const p = new PresenceService();
+  // 锁屏：在线但不算活跃
+  p.noteDeviceHeartbeat(
+    "u",
+    { interactive: false, screenOn: false, inCall: false, dnd: false, charging: true },
+    NOON,
+  );
+  assert.equal(p.getPresence("u", NOON + 60_000), "idle", "没有 WS，但手机还在线");
+  assert.equal(p.getPresence("u", NOON + 11 * 60_000), "offline", "心跳过期才离线");
+
+  // 亮屏解锁：直接算活跃
+  p.noteDeviceHeartbeat(
+    "u",
+    { interactive: true, screenOn: true, inCall: false, dnd: false, charging: false },
+    NOON + 12 * 60_000,
+  );
+  assert.equal(p.getPresence("u", NOON + 12 * 60_000 + 1_000), "active");
+  assert.deepEqual(p.listOnline(NOON + 12 * 60_000 + 1_000), ["u"]);
+});
+
 test("presence: 多端引用计数（任一设备在线即在线，全部掉线才离线）", () => {
   const presence = new PresenceService();
   presence.markConnected("u", NOON);

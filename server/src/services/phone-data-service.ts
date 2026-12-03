@@ -51,7 +51,18 @@ function isPermissionFailure(result: Record<string, unknown>): boolean {
 export class PhoneDataService {
   private readonly inFlight = new Map<string, Promise<PhoneBridgeResult>>();
 
-  constructor(private readonly bridge: PhoneBridgeCoordinator, private readonly store: SourceStore) {}
+  constructor(
+    private readonly bridge: PhoneBridgeCoordinator,
+    private readonly store: SourceStore,
+    /**
+     * 新同步到的记录回调（2026-12-03）：短信同步落库后，账单/快递识别链路要
+     * 跟进落台账——否则「短信里的取件码」只进了检索流，动态页的快递卡看不到。
+     * 只回调**本次新增**的记录；历史存量首次同步由调用方按时间窗自行截断。
+     */
+    private readonly deps: {
+      onNewRecords?: (actorId: string, kind: PhoneDataKind, records: Signal[]) => void;
+    } = {},
+  ) {}
 
   async syncActor(actorId: string): Promise<void> {
     if (isEphemeralActorId(actorId) || !this.store.enabled() || !this.bridge.hasExecutor(actorId)) return;
@@ -96,6 +107,8 @@ export class PhoneDataService {
     const sinceMs = incremental ? Math.max(retentionSince, previous.at - 60_000) : retentionSince;
     const startedAt = Date.now();
     const live: Signal[] = [];
+    /** 本次真正新增的信号（账单/快递识别只吃新增，避免每次同步重复入账） */
+    const added: Signal[] = [];
     let cursor: unknown;
     let complete = false;
     let persisted = this.store.enabled();
@@ -113,6 +126,7 @@ export class PhoneDataService {
         if (!fingerprints.has(signal.fingerprint)) {
           persisted = this.store.feed(signal) && persisted;
           fingerprints.add(signal.fingerprint);
+          added.push(signal);
         }
       }
       if (!result.nextCursor || JSON.stringify(result.nextCursor) === JSON.stringify(cursor)) {
@@ -131,6 +145,13 @@ export class PhoneDataService {
     };
     persisted = this.store.feed(syncSignal) && persisted;
     if (!persisted) syncSignal.payload!.persisted = false;
+    if (added.length > 0 && this.deps.onNewRecords) {
+      try {
+        this.deps.onNewRecords(actorId, kind, added);
+      } catch {
+        /* 下游识别失败不影响同步主链路 */
+      }
+    }
     return { ok: true, complete, syncedAt: syncAt, persisted, live };
   }
 

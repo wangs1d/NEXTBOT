@@ -47,6 +47,8 @@ import {
   type ProfileAuthorityReport,
 } from "../services/user-personalization/profile-fact-authority.js";
 import { touchProfileLines, parseProfileLines } from "./profile-lines-meta.js";
+import { commitProfileWrite, runProfileSerialized } from "../services/user-personalization/profile-write-commit.js";
+import { recordProfileAudit } from "../services/user-personalization/profile-audit.js";
 import { isMemoryUnifiedExtractEnabled, isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
 import { resolveProfileWriteIdentity } from "../services/user-personalization/profile-write-identity.js";
 
@@ -364,8 +366,7 @@ export class UserProfileAggregator {
   private readonly config: ProfileAggregatorConfig;
   private readonly client: OpenAI | null;
 
-  /** actorId → 画像写操作串行链（抽取/统一抽取落位互不并发覆盖） */
-  private static readonly actorWriteChains = new Map<string, Promise<unknown>>();
+  /** actorId → 画像写操作串行链已移至 profile-write-commit（跨实例共享） */
 
   constructor(config?: Partial<ProfileAggregatorConfig>, apiKey?: string) {
     this.config = { ...loadProfileAggregatorConfig(), ...config };
@@ -552,8 +553,11 @@ export class UserProfileAggregator {
         if (!md) continue;
         const next = sanitizeProfileMarkdown(md);
         if (next === md) continue;
-        await this.store.write(actorId, next);
-        cleaned++;
+        // 经唯一落盘口（串行 + 越权校验），与运行时写入共用同一条链
+        const committed = await commitProfileWrite(this.store, actorId, () => next, {
+          writer: "UserProfileAggregator",
+        });
+        if (committed.changed) cleaned++;
       } catch {
         /* 单个 actor 失败不影响其余 */
       }
@@ -564,21 +568,14 @@ export class UserProfileAggregator {
     return cleaned;
   }
 
-  /** 同一 actor 的画像相关写操作串行执行 */
+  /**
+   * 同一 actor 的画像相关写操作串行执行。
+   *
+   * 2026-12-02：串行链搬到 profile-write-commit（模块级，跨实例共享）——
+   * 此前链是聚合器私有的，个人化服务/权威收敛各写各的，交叉写会丢更新。
+   */
   private runSerialized<T>(actorId: string, fn: () => Promise<T>): Promise<T> {
-    const chains = UserProfileAggregator.actorWriteChains;
-    const prev = chains.get(actorId) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    chains.set(
-      actorId,
-      next.then(
-        () => undefined,
-        () => undefined,
-      ),
-    );
-    const settled = chains.get(actorId);
-    void next.then(() => { if (chains.get(actorId) === settled) chains.delete(actorId); }, () => { if (chains.get(actorId) === settled) chains.delete(actorId); });
-    return next;
+    return runProfileSerialized(actorId, fn);
   }
 
   /* ── 每轮 LLM 抽取：决策 → 确定性落位 → 写后校验 ── */
@@ -642,7 +639,7 @@ export class UserProfileAggregator {
       const currentProfile = await this.store.read(actorId);
       // 预览也走同一性层：手工 ADD 一条已存在的事实要如实报「没有产生变更」，
       // 而不是写入了却被同一性层丢掉还给调用方报成功。
-      const identity = await resolveProfileWriteIdentity(currentProfile, ops);
+      const identity = await resolveProfileWriteIdentity(currentProfile, ops, undefined, { actorId });
       const preview = applyProfileOps(currentProfile, identity.ops);
       if (preview.applied.length === 0 || preview.profile === currentProfile) {
         return { changed: false, verified: true, skipped: preview.skipped, profile: currentProfile };
@@ -679,17 +676,38 @@ export class UserProfileAggregator {
     // 字段路由（注册表定落位）→ 字段单行制（latest-wins）→ 语义同一（相似即
     // 同一条事实，同分区替换/跨分区丢弃）。此后「同一事实多种措辞并存」在
     // 结构上不再可能，而不是靠词表逐条拦。
-    const identity = await resolveProfileWriteIdentity(currentProfile, ops);
+    const identity = await resolveProfileWriteIdentity(currentProfile, ops, undefined, { actorId });
     if (identity.decisions.length > 0) {
       console.info(
         `[ProfileAggregator] 写入同一性判定: ${actorId} (${identity.decisions.length} 条: ${identity.decisions.join(" | ")})`,
       );
+      // 结构化审计：一条决策一行，可按字段/实体词检索「为什么被拦」
+      for (const decision of identity.decisions) {
+        recordProfileAudit({
+          actorId,
+          writer: "UserProfileAggregator",
+          stage: "identity",
+          outcome: "dropped",
+          reason: decision,
+          line: decision.match(/「([^」]+)」/)?.[1],
+        });
+      }
     }
     const { profile: next, applied, skipped } = applyProfileOps(currentProfile, identity.ops);
     if (skipped.length > 0) {
       console.info(
         `[ProfileAggregator] 画像写入拒绝噪声条目: ${actorId} (${skipped.length} 条: ${skipped.join(" | ")})`,
       );
+      for (const line of skipped) {
+        recordProfileAudit({
+          actorId,
+          writer: "UserProfileAggregator",
+          stage: "apply",
+          outcome: "dropped",
+          reason: "净噪器判定为噪声行",
+          line,
+        });
+      }
     }
     if (applied.length === 0) return true;
     for (const { op } of applied) {
@@ -706,12 +724,18 @@ export class UserProfileAggregator {
     // 单一权威源闭环：LLM 抽到的档案字段先回灌结构化事实库（唯一写入者），
     // 再把画像的档案字段行投影为权威值（去别名重复行 / 清行内历史注解）。
     await this.feedBasicFieldsToCanonicalStore(actorId, applied.map((a) => a.op));
-    const projected = await this.projectProfileFields(actorId, next);
-    await this.store.write(actorId, projected);
+    // 2026-12-02 收口：经唯一落盘口提交。投影放进 mutate 内、基于「当前真值」
+    // 重算，避免 mutate 外算好的 next 覆盖掉这期间别人（如 place 确认）写的新行。
+    const committed = await commitProfileWrite(
+      this.store,
+      actorId,
+      async () => this.projectProfileFields(actorId, next),
+      { writer: "UserProfileAggregator", auditReason: `落位 ${applied.length} 条操作` },
+    );
+    const written = committed.profile;
 
-    // 写后校验：重读文件，确认每条操作真实生效且落在正确 section。
+    // 写后校验：确认每条操作真实生效且落在正确 section。
     // 基本信息里的档案字段行由权威投影接管（会被重渲染），不计为失败。
-    const written = await this.store.read(actorId);
     const failures = verifyProfileOps(written, applied).filter((a) => {
       if (a.op.section !== "basic" || a.expectLine === undefined) return true;
       const parsed = parseFieldLine(a.expectLine);

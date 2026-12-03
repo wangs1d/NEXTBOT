@@ -155,6 +155,11 @@ class WsChatService {
   /// 续期进行中标记：服务端 TOKEN_INVALID 可能连发两帧，重复续期会互相顶掉。
   bool _tokenRefreshInFlight = false;
 
+  /// 连续续期失败次数。单次失败（后端切换/重叠窗口竞态）不足以判定登录失效，
+  /// 连续多次仍失败才清凭据回登录页——避免「登录后没多久自己退出」。
+  int _authRefreshFailures = 0;
+  static const int _maxAuthRefreshFailures = 3;
+
   /// 服务端 ack 事件名：三者的 payload 都带客户端 messageId（done 走 traceId）。
   static const Set<String> _chatAckEventTypes = <String>{
     "chat.message_received",
@@ -347,6 +352,7 @@ class WsChatService {
           });
           // session.init 必须先于补发队列：重连补发的 chat.user_message 若抢在
           // session.init 之前到达，服务端会归错车道。
+          _authRefreshFailures = 0; // 连上了说明凭据仍可用，重置失败计数
           onConnected?.call();
           _flushPendingOutbound();
         }).catchError((Object _) {
@@ -482,6 +488,7 @@ class WsChatService {
         try {
           final AccessAuthResult<bool> r = await AccessAuthApi().refresh();
           if (r.ok) {
+            _authRefreshFailures = 0;
             debugPrint("[ws] access token refreshed, re-announcing identity");
             _announcedActorId = null;
             _sendSessionInit();
@@ -492,6 +499,14 @@ class WsChatService {
         } finally {
           _tokenRefreshInFlight = false;
         }
+        _authRefreshFailures += 1;
+        if (_authRefreshFailures < _maxAuthRefreshFailures) {
+          // 一次失败先静默重试：此时凭据仍在，连接层会自行重连再问一次。
+          // 直接 _expireCredentials 会把「瞬时 401」放大成用户可见的退出。
+          debugPrint("[ws] token refresh failed ($_authRefreshFailures/$_maxAuthRefreshFailures), keep credentials");
+          return;
+        }
+        _authRefreshFailures = 0;
         _expireCredentials(rawPayload["message"]?.toString());
       }());
       return;
