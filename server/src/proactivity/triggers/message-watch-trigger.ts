@@ -19,6 +19,11 @@ import type { ProactiveProposal } from "../pipeline-types.js";
 
 export type MessageWatchDeps = {
   submitProposal: (p: ProactiveProposal) => void;
+  /**
+   * 批量入口（2026-12-03，对齐 Muse「扫到不等于要说」）：注入了就只把发现丢进
+   * 简报评估器，由它攒一批、判一次、合成一条；未注入退回旧的即时提交（单测/老装配）。
+   */
+  intake?: (p: ProactiveProposal) => void;
   /** 提案时间基准（单测注入固定时钟） */
   now?: () => number;
   /** 提案重要度（默认 high）：静默时段(23-7点) high 会被顺延到早7点，
@@ -92,7 +97,7 @@ export class MessageWatchTrigger {
         .digest("hex")
         .slice(0, 16);
 
-      this.deps.submitProposal({
+      const proposal: ProactiveProposal = {
         proposalId: `mw_${fingerprint}`,
         actorId,
         // action.* 前缀：投递成功后由投递层自动落入代办足迹台账
@@ -136,7 +141,8 @@ export class MessageWatchTrigger {
           authorization: "none",
         },
         confirmAction: { label: "让助手处理" },
-      });
+      };
+      (this.deps.intake ?? this.deps.submitProposal)(proposal);
     } catch {
       /* 监控失败不影响消息主链路 */
     }

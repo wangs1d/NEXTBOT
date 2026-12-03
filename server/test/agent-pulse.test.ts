@@ -654,3 +654,37 @@ test("pulse 可拍板材料过滤：提醒/琐事不进评审材料（游泳提�
   // 旧数据没有 kind/category：按 itinerary 兜底放行（展示兜底口径一致）
   assert.equal(isPulseTaskCandidate({}), true);
 });
+
+// ─── 离线不是素材（2026-12-03 用户实证修正）──────────────────────────
+
+test("离线状态进 prompt 时只写 offline，不带时长", () => {
+  const prompt = buildPulsePrompt(
+    new Date("2026-12-03T22:30:00"),
+    mkAggregate({ presence: "offline" }),
+    { socialPath: false },
+  );
+  assert.match(prompt, /在线：offline/);
+  assert.doesNotMatch(prompt, /离线[^\n]{0,8}\d+\s*(分钟|小时|钟头)/, "离线时长不许进 prompt");
+  assert.match(prompt, /禁止拿「离线多久/);
+});
+
+test("全部设备离线时不做社交补位（不开口、不烧 LLM）", async () => {
+  const h = mkHarness({ now: new Date("2026-12-03T14:00:00") });
+  // 空材料 + 离线：旧实现在这里会憋出「离线 11 小时了，起没起」
+  h.setAggregate(
+    mkAggregate({
+      tasks: [],
+      unread: [],
+      // 材料为空 = 只剩「社交补位」这一种开口理由；离线时它必须作废
+      findings: [],
+      openLoops: [],
+      idleMinutes: 120,
+      presence: "offline",
+    }),
+  );
+  const r = await h.svc.check();
+  assert.equal(r.ran, false);
+  assert.ok(["no_material", "unchanged", "offline_social_suppressed"].includes(String(r.reason)), String(r.reason));
+  assert.equal(h.llmCalls.length, 0, "离线社交补位不烧 LLM");
+  assert.equal(h.submitted.length, 0, "不开口");
+});

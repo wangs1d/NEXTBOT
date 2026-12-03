@@ -80,6 +80,13 @@ const PORT = Number(process.env.NEXTBOT_DIGITAL_HUMAN_PORT ?? 8765);
 // 用锁里的 spawnTs 兜住这个窗口：短于该时长的空闲端口视为「正在加载」。
 const SPAWN_GRACE_MS = 180_000;
 
+// 锁心跳过期判定（2026-12-03 实锤）：Windows 的 PID 会复用——持锁的后端被杀后，
+// 锁里的 pid 会被系统分配给无关进程（当天是 taskhostw），pidAlive 恒 true →
+// acquireLock 永远失败、巡检一路「让权」，8765 静默躺了一整天没人重拉。
+// 所以「pid 存活」不足以证明持有者还在：锁的 ts 由持有者每轮巡检刷新，
+// 超过该时长没刷新即视为已死，允许抢占。
+const STALE_LOCK_MS = 5 * 60_000;
+
 // ─── 隐藏启动器 ────────────────────────────────────────────────────────
 // Python 是控制台程序，从 GUI 进程（桌面端）直接 spawn 时 Windows 会分配一个
 // 可见控制台窗口。wscript.exe 是 GUI 程序，由它用 WScript.Shell.Run(..., 0,
@@ -158,10 +165,11 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function readLock(): { pid?: number; spawnTs?: number } | null {
+function readLock(): { pid?: number; ts?: number; spawnTs?: number } | null {
   try {
     return JSON.parse(fs.readFileSync(SUPERVISOR_LOCK, "utf8")) as {
       pid?: number;
+      ts?: number;
       spawnTs?: number;
     };
   } catch {
@@ -192,6 +200,25 @@ function spawnInProgress(): boolean {
   return typeof ts === "number" && Date.now() - ts < SPAWN_GRACE_MS;
 }
 
+/** 锁的 ts 是持有者心跳：过期 = 持有者已死，或锁里的 pid 已被系统复用。 */
+function lockExpired(lock: { ts?: number } | null): boolean {
+  const ts = lock?.ts;
+  return typeof ts !== "number" || Date.now() - ts > STALE_LOCK_MS;
+}
+
+/** 刷新自己持有的锁（每轮巡检一次）；pid 写成自己，避免 markSpawned 留下别人的 pid。 */
+function touchLock(): void {
+  try {
+    const current = readLock() ?? {};
+    fs.writeFileSync(
+      SUPERVISOR_LOCK,
+      JSON.stringify({ ...current, pid: process.pid, ts: Date.now() }),
+    );
+  } catch {
+    /* 写不进去不影响主流程 */
+  }
+}
+
 /** 原子抢占锁；已有存活持有者时返回 false。持有者死亡 → 锁自愈可抢。 */
 function acquireLock(): boolean {
   try {
@@ -201,7 +228,12 @@ function acquireLock(): boolean {
   }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const existing = readLock();
-    if (existing && typeof existing.pid === "number" && pidAlive(existing.pid)) {
+    if (
+      existing &&
+      typeof existing.pid === "number" &&
+      pidAlive(existing.pid) &&
+      !lockExpired(existing)
+    ) {
       return false;
     }
     if (existing) {
@@ -389,6 +421,8 @@ function spawnService(): void {
 
 async function patrol(): Promise<void> {
   if (stopping) return;
+  // 心跳先打：无论本次巡检走哪条分支，持有者都证明自己还活着（见 STALE_LOCK_MS）。
+  if (ownsLock) touchLock();
   if (child) return; // 自己的 uvicorn 还活着（加载中或服务中）
   if (await portInUse()) {
     // 别人拉起的服务在跑：不抢占；若引擎已就绪则退避归零。

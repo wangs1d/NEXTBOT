@@ -142,6 +142,11 @@ export type ProactivePipelineDeps = {
    * 未注入 = 只记进事由账本（诊断可见），不额外落库。
    */
   onIdea?: (p: ProactiveProposal, text: string, topic: import("./topic-store.js").TopicState) => void;
+  /**
+   * 每轮 flush 的旁路钩子（2026-12-03）：扫描类发现的批量评估挂在这里，
+   * 复用管道既有的 30s tick，不新增定时器。
+   */
+  onFlush?: (now: number) => void;
 };
 
 /** 正反馈 outcome 集合（自适应冷却的方向判定） */
@@ -403,11 +408,19 @@ export class ProactivePipeline {
           chattyPulse ? { immediate: true, reason: "tier_chatty_pulse" } : undefined,
         );
         if (at.kind === "slot") {
-          planned = {
-            ...p,
-            slotId: at.slot.slotId,
-            deliverAfter: Math.max(p.deliverAfter ?? 0, at.slot.windowStart),
-          };
+          // 槽位太近（已经开窗，或就在合并窗口之内）：不占槽，走下面的同一时段合并。
+          // 占槽会让每条候选各自按自己的 deliverAfter 到点单独弹出去——正是
+          // 「11 分钟三条」的形态；这类候选必须进同一个合并批次。
+          const hold = now + this.deps.governor.mergeWindowMsOf(p.actorId);
+          if (at.slot.windowStart <= hold && !isEssentialProactive(p)) {
+            planner.releaseCandidate(p.dedupKey);
+          } else {
+            planned = {
+              ...p,
+              slotId: at.slot.slotId,
+              deliverAfter: Math.max(p.deliverAfter ?? 0, at.slot.windowStart),
+            };
+          }
         }
       } catch (err) {
         plannerFailed = true;
@@ -430,6 +443,8 @@ export class ProactivePipeline {
     // 攒到多条就一次说完。用户自己的提醒/闹钟与 critical 不压；已带 firedAt 的
     // 补推按原时刻落屏；保质期等不到窗口结束也不压（否则等于变相丢弃）。
     if (isEssentialProactive(planned) || planned.firedAt !== undefined) return planned;
+    // 简报本身就是一批已经攒过的结果，不再二次排队（但仍受全局间隔与每日上限约束）
+    if (planned.mergeHoldExempt === true) return planned;
     const window = this.deps.governor.mergeWindowMsOf(planned.actorId);
     if (window <= 0) return planned;
     const holdUntil = now + window;
@@ -444,6 +459,13 @@ export class ProactivePipeline {
 
   /** 推进到期延迟提案（deferred/offline 挂起的在在场变化后重仲裁；at 可注入推进时钟） */
   flushDue(now = Date.now()): void {
+    // 批量评估（扫描类发现）：先让简报评估器把攒下的一批判完、可能提交一条简报，
+    // 再走下面的待发区推进——同一 tick 内简报就能被正常裁决。
+    try {
+      this.deps.onFlush?.(now);
+    } catch (err) {
+      console.log(`[ProactivePipeline] onFlush 钩子失败（忽略）: ${err}`);
+    }
     // 运行期僵尸清理（2026-11-12）：启动清理只覆盖重启，长驻进程内 defer-forever
     // 的挂起提案靠这里每轮兜底（48h 超龄 + 无 firedAt 才丢，补推提案豁免）。
     this.store.pruneStale(now);
@@ -690,6 +712,25 @@ export class ProactivePipeline {
     const rate = this.deps.outcomes.acceptanceRate(prev.kind);
     if (rate !== null && rate > 0.6) this.deps.governor.noteOutcome(prev.kind, true);
     return true;
+  }
+
+  /**
+   * 事由解析（公开给批量评估器）：把一段正文归到「这件事」上，返回 topicId。
+   * 简报评估器用它给每条扫描发现钉身份，才能做到「同一件事说过就不再进简报」。
+   */
+  ensureTopic(actorId: string, text: string, explicitTopicId?: string, subject?: string): string {
+    return this.topics.resolve({
+      actorId,
+      text,
+      explicitTopicId,
+      subject,
+      at: this.deps.nowFn?.() ?? Date.now(),
+    }).topicId;
+  }
+
+  /** 这件事还在冷静期吗（ms，0=可以说） */
+  topicCoolingRemaining(topicId: string): number {
+    return this.topics.coolingRemaining(topicId, this.deps.nowFn?.() ?? Date.now());
   }
 
   /** 反馈端点用：按 deliveryId 取投递记录（actorId/kind），供话题静音等关联动作 */

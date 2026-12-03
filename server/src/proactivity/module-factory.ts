@@ -419,6 +419,11 @@ export interface BranchesLayerDeps {
   scheduleTasks: ScheduleTaskService;
   pipeline: { submitProposal(p: ProactiveProposal): unknown };
   speechHub: SpeechHub;
+  /**
+   * 批量入口（2026-12-03）：注入了就把「扫到的日程变动」丢进简报评估器攒批，
+   * 不再每条都现场生成话术、现场提交。未注入退回旧的即时提交（单测/老装配）。
+   */
+  briefingIntake?: (p: ProactiveProposal) => void;
 }
 
 export interface BranchesLayer {
@@ -501,6 +506,8 @@ export function createBranchesLayer(deps: BranchesLayerDeps): BranchesLayer {
   });
 
   const messageWatchTrigger = new MessageWatchTriggerImpl({
+    // 扫到消息只登记发现：攒到窗口由 BriefingEvaluator 一次评估、合成一条。
+    ...(deps.briefingIntake ? { intake: deps.briefingIntake } : {}),
     submitProposal: (p) => {
       // 行程/安排变化 = 内容型场景：LLM 基于消息原话生成主动回复（模板兜底），
       // 再进统一管道（must 层必达语义不变）

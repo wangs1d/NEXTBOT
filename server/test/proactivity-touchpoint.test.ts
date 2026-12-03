@@ -503,3 +503,55 @@ test("管道：早安槽等当天首次解锁，没解锁就一轮都不说", ()
   assert.equal(h.delivered.length, 1, "解锁后当轮就补上");
   assert.match(said(h.delivered)[0]!, /两场会/);
 });
+
+test("合并最近几条：窗口内三条不同的事 → 只发一条，内容都在", () => {
+  // 用户实拍形态：22:19 / 22:28 / 22:30 各来一条，锁屏叠三条。
+  // 现在：窗口内的候选进同一个合并批次，到点合成一条。
+  // 22:05 之后：当天的触点（午间/下班/明日预览 21:00）都已经开过窗，
+  // 正是用户实拍「晚上连着三条」的时段——候选不再占槽，全部进合并批次。
+  const NIGHT = new Date(2026, 10, 25, 22, 5, 0).getTime();
+  const now = { value: NIGHT };
+  const planner = makePlanner({ now: NIGHT });
+  const h = makePipelineHarness({ planner, now: () => now.value });
+  h.presence.markConnected("u1", NIGHT - 60_000);
+
+  const a = h.pipeline.submitProposal(
+    candidate({ dedupKey: "m-a", createdAt: NIGHT, directText: "阿里云备案交到管局了，等着就行。", summary: "阿里云备案交到管局了" }),
+  );
+  now.value = NIGHT + 5 * 60_000;
+  h.presence.markConnected("u1", now.value - 60_000);
+  const b = h.pipeline.submitProposal(
+    candidate({
+      dedupKey: "m-b",
+      kind: "message_watch",
+      directText: "李雷说会议改到明天下午三点。",
+      summary: "李雷说会议改到明天下午三点",
+      createdAt: now.value,
+    }),
+  );
+  now.value = NIGHT + 8 * 60_000;
+  h.presence.markConnected("u1", now.value - 60_000);
+  const c = h.pipeline.submitProposal(
+    candidate({
+      dedupKey: "m-c",
+      kind: "life_reminder",
+      directText: "丰巢 3 号柜的取件码是 8821。",
+      summary: "丰巢取件码 8821",
+      createdAt: now.value,
+    }),
+  );
+  assert.equal(a.verdict, "deferred");
+  assert.equal(b.verdict, "deferred");
+  assert.equal(c.verdict, "deferred");
+  assert.equal(h.delivered.length, 0, "窗口内一条都不弹");
+
+  // 标准档 30 分钟窗口：最早那条到期时把兄弟一起取走
+  now.value = NIGHT + 30 * 60_000 + 1000;
+  h.presence.markConnected("u1", now.value - 60_000);
+  h.pipeline.flushDue(now.value);
+  assert.equal(h.delivered.length, 1, "三条合成一次开口");
+  const text = said(h.delivered)[0]!;
+  assert.match(text, /阿里云备案/);
+  assert.match(text, /会议改到明天下午三点/);
+  assert.match(text, /8821/);
+});

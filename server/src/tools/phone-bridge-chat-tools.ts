@@ -24,11 +24,19 @@ const toolDefinitions: { name: string; description: string; parameters: Record<s
   },
   {
     name: "phone.camera_capture",
-    description: "远程控制真实手机拍照。",
+    description:
+      "远程控制真实手机拍照。传入 plan 时手机端打开引导取景页，按步骤引导用户构图（成片落手机相册）；不传 plan 为后台直接拍摄。",
     parameters: {
       type: "object",
       properties: {
         camera: { type: "string", enum: ["back", "front"], description: "使用前置或后置摄像头，默认 back" },
+        plan: {
+          type: "object",
+          description:
+            "拍摄计划，结构见 docs/design/mobile-camera-agent-guidance.md §8.1：{sessionId, planVersion, mode, steps:[{order, instruction, overlay:{normalizedRect:{left,top,width,height}}, requiredStableMs}]}",
+          additionalProperties: true,
+        },
+        referenceImageUrl: { type: "string", description: "参考图 URL，手机端以半透明叠加显示供用户对齐" },
       },
       additionalProperties: false,
     },

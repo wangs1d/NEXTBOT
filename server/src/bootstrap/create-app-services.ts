@@ -149,6 +149,7 @@ import { LifeRhythmEngine } from "../rhythm/engine.js";
 import { RhythmProfileStore } from "../rhythm/profile-store.js";
 import { UserTimingService } from "../proactivity/user-timing-service.js";
 import { TouchpointPlanner } from "../proactivity/touchpoint-planner.js";
+import { BriefingEvaluator } from "../proactivity/briefing-evaluator.js";
 import { NightlyRhythmAnalyzer } from "../rhythm/nightly-rhythm-analyzer.js";
 import { SleepWindowSensor } from "../rhythm/sensors/sleep-window-sensor.js";
 import { PhoneUsageSensor, type PhoneBucketReader } from "../rhythm/sensors/phone-usage-sensor.js";
@@ -7659,8 +7660,13 @@ export async function createAppServices(
   // 诊断路由与后续设置页从这里取实例（同 setFollowUpService 惯例）
   setHealthService(healthService);
   healthServiceRef.current = healthService;
+  // 简报评估器（2026-12-03）：扫描类发现先攒批、一次评估、合成一条。用 ref 解循环依赖
+  // （管道 flush 时回调它，它提交时又要回管道）。
+  const briefingEvaluatorRef: { current?: BriefingEvaluator } = {};
   const proactivePipeline = new ProactivePipeline({
     dataPath: join(getDataDir(), "proactivity"),
+    // 扫描类发现的批量评估挂在既有 30s tick 上（不新增定时器）
+    onFlush: (now) => briefingEvaluatorRef.current?.flush(now),
     // 触点计划（§3.4）：submitProposal 入队前排槽，flush 到点合并投递
     planner: touchpointPlanner,
     // 主动 / 黏人档：AgentPulse 不等触点即时开口；安静/克制/标准照常排槽
@@ -7855,6 +7861,39 @@ export async function createAppServices(
     // 送达 ≠ 被看到 的兜底改由送达确认与重连补投承担，电话仅保留为显式触达级别。
   });
   proactivePipeline.start();
+  // 简报评估器：窗口取当前档位的合并窗口（最长 10 分钟），攒够 4 条提前触发；
+  // 全是低价值发现时一条都不发，落「想法」（助手动态）。
+  briefingEvaluatorRef.current = new BriefingEvaluator({
+    now: () => Date.now(),
+    windowMsOf: (actorId) => proactivityGovernor.mergeWindowMsOf(actorId),
+    submit: (p) => {
+      proactivePipelineRef.current?.submitProposal(p);
+    },
+    resolveTopic: (item) =>
+      proactivePipelineRef.current?.ensureTopic(
+        item.actorId,
+        item.summary,
+        item.topicId,
+        item.subject,
+      ),
+    isCooling: (topicId) => (proactivePipelineRef.current?.topicCoolingRemaining(topicId) ?? 0) > 0,
+    onIdeaItem: (item) => {
+      try {
+        agentActivityStore.record({
+          actorId: item.actorId,
+          kind: `idea.${item.kind || "note"}`,
+          title: "先记下一个想法",
+          summary: String(item.summary ?? "").slice(0, 200),
+          status: "changed",
+          statusLabel: "想法 · 没打扰你",
+          dedupKey: `idea:brief:${item.actorId}:${Math.floor(item.at / 3_600_000)}`,
+        });
+      } catch (err) {
+        console.log(`[Briefing] 想法落库失败（忽略）: ${err}`);
+      }
+    },
+    path: join(getDataDir(), "proactivity", "briefings.json"),
+  });
   // 明日预览的订阅不再依赖「此刻有设备在线」（2026-11-25 实证：11-23 全天 0 次推送）：
   // 断线不退订，开机再把近 7 天交互过的账号补进订阅表（与 module-factory 的
   // isActiveActor 同一口径，避免把测试 actor 坟场带进来）。到点照常生成 digest，
@@ -8018,6 +8057,22 @@ export async function createAppServices(
     scheduleTasks: scheduleTaskService,
     pipeline: proactivePipeline,
     speechHub,
+    // 扫到消息只登记，攒到窗口由简报评估器一次评估（不再一条一扫就推）
+    briefingIntake: (p) =>
+      briefingEvaluatorRef.current?.intake({
+        actorId: p.actorId,
+        kind: p.kind,
+        title: p.title,
+        summary: p.summary,
+        importance: p.importance,
+        evidence: p.evidence,
+        source: p.source,
+        ...(p.topicId ? { topicId: p.topicId } : {}),
+        ...(p.subject ? { subject: p.subject } : {}),
+        ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+        ...(p.needsUser ? { needsUser: true } : {}),
+        at: p.createdAt,
+      }),
   });
   const branchRegistry = proactivityBranches.branchRegistry;
   const branchCondenser = proactivityBranches.branchCondenser;

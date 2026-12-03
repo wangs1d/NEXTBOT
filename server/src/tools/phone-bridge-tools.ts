@@ -98,7 +98,13 @@ export function registerPhoneBridgeTools(registry: ToolRegistry, deps: PhoneBrid
     const actorId = resolveActorId(ctx);
     const err = mustBeOnline(ctx);
     if (err) return { ok: false, error: err };
-    return deps.bridge.invoke(actorId, "camera_capture", { camera: params.camera ?? "back" });
+    // 带 plan 时客户端会打开引导取景页（docs/design/mobile-camera-agent-guidance.md §8.1）；
+    // 不带则是原来的后台拍摄。
+    return deps.bridge.invoke(actorId, "camera_capture", {
+      camera: params.camera ?? "back",
+      ...(params.plan ? { plan: params.plan } : {}),
+      ...(params.referenceImageUrl ? { referenceImageUrl: params.referenceImageUrl } : {}),
+    });
   });
 
   registry.register("phone.screen_record", async (params, ctx: ToolContext) => {
