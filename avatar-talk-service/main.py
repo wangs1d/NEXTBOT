@@ -583,7 +583,7 @@ async def _reload_avatar_job(job_id: str):
     头像完全内存化：原图字节取自 UPLOAD_PENDING，临时文件加载完即删；
     磁盘不保存任何头像图片（用户要求），服务重启后空载、等重新上传。
     """
-    global _reload_busy, ENGINE, SKELETON
+    global _reload_busy, ENGINE, SKELETON, HANDOFF_JPEG
     job = JOBS[job_id]
     loop = asyncio.get_running_loop()
     cold = ENGINE is None
@@ -635,6 +635,11 @@ async def _reload_avatar_job(job_id: str):
             "mask_rev": ENGINE.mask_rev,
         })
         _reset_idle_pool()
+        # 旧头像的交接帧绝不许淡入新人的画面（换头像重影的来源之一）：
+        # HANDOFF_JPEG 若还留着旧人最后一帧，新池烘焙完成后第一次建
+        # _PoolPlayer 会拿它做 0.45s 交叉淡化 → 两个人像叠影。这里随池
+        # 一起作废，重连后的第一帧就是干净的新人画面。
+        HANDOFF_JPEG = None
         if cold:
             # warmup 不再挡 ready：头像与首帧先出去，预热在后台补。
             # 旧实现里这一等 ~20s 全落在用户看空屏的关键路径上。

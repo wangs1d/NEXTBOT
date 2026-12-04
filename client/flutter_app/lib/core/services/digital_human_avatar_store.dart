@@ -43,6 +43,14 @@ class DigitalHumanAvatarStore {
   /// 当前 cutout 是用哪一版原图抠的（与 [_sourceHash] 相同即命中）。
   String? _cutoutSourceHash;
 
+  /// 当前 cutout 是按服务端哪一版蒙版（mask_rev）合成的。
+  ///
+  /// 2026-12-04：抠图管线升级（v3 去黑影）时同一张原图会重新注册，
+  /// 原图哈希不变 → 只按哈希判「已最新」会让客户端永远用旧黑环抠图。
+  /// cutout 必须同时按（原图哈希 + 蒙版 rev）双条件判新，rev 对不上
+  /// 就重拉。内存态：冷启动为 null，首个 ready 就会触发一次重拉。
+  int? _cutoutMaskRev;
+
   /// 首次扫描本地头像完成：冷启动同步头像时必须先等它，否则
   /// [currentPath] 还是 null，会误判为「没换过头像」而跳过上传。
   final Completer<void> _ready = Completer<void>();
@@ -54,6 +62,9 @@ class DigitalHumanAvatarStore {
   String? get currentPath => _path.value;
 
   ValueListenable<String?> get cutoutPath => _cutoutPath;
+
+  /// 当前 cutout 对应的服务端蒙版 rev（null = 未知/旧版落盘，需重拉）。
+  int? get cutoutMaskRev => _cutoutMaskRev;
 
   /// 本地原图内容哈希；null = 没换过头像（内置形象本就是抠图，无需合成）。
   String? get sourceHash => _sourceHash;
@@ -138,19 +149,22 @@ class DigitalHumanAvatarStore {
   }
 
   /// 落盘合成好的透明 cutout（PNG）。原图必须已存在（哈希是它的身份）。
-  Future<void> setCutoutBytes(List<int> bytes) async {
+  /// [maskRev]：合成该 cutout 用的服务端蒙版版本，供双条件判新。
+  Future<void> setCutoutBytes(List<int> bytes, {int? maskRev}) async {
     final String? hash = _sourceHash;
     if (hash == null) return;
     final File file = await _cutoutFile;
     await file.parent.create(recursive: true);
     await file.writeAsBytes(bytes, flush: true);
     _cutoutSourceHash = hash;
+    _cutoutMaskRev = maskRev;
     _cutoutPath.value = file.path;
   }
 
   /// 作废 cutout（文件删除 + 通知清空）。cutout 缺失时静态兜底回落原图。
   Future<void> invalidateCutout() async {
     _cutoutSourceHash = null;
+    _cutoutMaskRev = null;
     _cutoutPath.value = null;
     try {
       final File file = await _file;

@@ -28,8 +28,6 @@ class DigitalHumanPanel extends StatefulWidget {
 
 class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
   bool _busy = false;
-  int _progress = 0;
-  String _status = "";
 
   @override
   void initState() {
@@ -39,16 +37,14 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
     unawaited(DigitalHumanAvatarSync.ensure());
   }
 
+  /// 换头像（2026-12-04 用户定调）：过程提醒只给正常转圈 + 一句固定文案，
+  /// 不显示百分比/重建进度（counter）——那是实现细节，不该糊用户脸上。
   Future<void> _changeAvatar() async {
     if (_busy) return;
     final PickedImage? image = await pickGalleryImage();
     if (image == null || !mounted) return;
 
-    setState(() {
-      _busy = true;
-      _progress = 5;
-      _status = "上传并校验中…";
-    });
+    setState(() => _busy = true);
 
     final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
     try {
@@ -60,10 +56,6 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
         if (!mounted) return;
         final DigitalHumanAvatarJob status = await api.status(job);
         if (!mounted) return;
-        setState(() {
-          _progress = status.progress;
-          _status = status.message;
-        });
         if (status.isReady) {
           if (!mounted) return;
           ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -73,7 +65,7 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
         }
         if (status.isError) throw StateError(status.message);
       }
-      throw StateError("头像重建超时，请稍后再试");
+      throw StateError("头像切换超时，请稍后再试");
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -128,15 +120,13 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
                       const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          "$_status $_progress%",
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: Color(0xFF8A8A8E),
-                          ),
+                      const Text(
+                        "正在切换数字人形象…",
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF8A8A8E),
                         ),
                       ),
                     ],

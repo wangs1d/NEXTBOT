@@ -167,14 +167,15 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
   void _back() => Navigator.of(context).maybePop();
 
   /// 换头像（2026-12-04，铅笔角标入口）：相册选图 → 本地静态层即时换装 →
-  /// 上传服务重建（15-25s，模态进度）→ 实时推流自动跟进。
+  /// 上传服务重建（15-25s，模态转圈）→ 实时推流自动跟进。
   /// 与数字人面板 `_changeAvatar` 同一语义，只是入口从面板挪到了头像上。
+  /// 2026-12-04 用户定调：过程提醒不带进度数字（counter），只给正常转圈
+  /// 加一句固定文案——重建多少秒、百分比都是实现细节，不该糊用户脸上。
   Future<void> _changeAvatar() async {
     final PickedImage? image = await pickGalleryImage();
     if (image == null || !mounted) return;
 
     final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
-    final ValueNotifier<String> status = ValueNotifier<String>("上传并校验中…");
     // 进度框的存活句柄：builder 里抓对话框自己的 context，完成/失败时
     // 判活再 pop（barrierDismissible=false + canPop=false，唯一关闭路径
     // 就是这里；重建期间用户离开本页也不影响关闭）。
@@ -187,21 +188,20 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
         dialogCtxRef = dialogCtx;
         return PopScope(
         canPop: false,
-        child: ValueListenableBuilder<String>(
-          valueListenable: status,
-          builder: (BuildContext _, String text, __) => AlertDialog(
+        child: AlertDialog(
             content: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 const CircularProgressIndicator(strokeWidth: 2.4),
                 const SizedBox(height: 18),
-                Text(text, style: Theme.of(dialogCtx).textTheme.bodyMedium),
+                Text("正在切换数字人形象…",
+                    style: Theme.of(dialogCtx).textTheme.bodyMedium),
               ],
             ),
           ),
-        ),
-      );
-    }));
+        );
+      },
+    ));
     void closeDialog() {
       final BuildContext? c = dialogCtxRef;
       dialogCtxRef = null;
@@ -214,9 +214,6 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
       for (int attempt = 0; attempt < 600; attempt++) {
         await Future<void>.delayed(const Duration(milliseconds: 800));
         final DigitalHumanAvatarJob s = await api.status(job);
-        status.value = s.message.isEmpty
-            ? "重建中 ${s.progress}%"
-            : "${s.message}（${s.progress}%）";
         if (s.isReady) {
           closeDialog();
           messenger?.showSnackBar(
@@ -226,7 +223,7 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
         }
         if (s.isError) throw StateError(s.message);
       }
-      throw StateError("头像重建超时，请稍后再试");
+      throw StateError("头像切换超时，请稍后再试");
     } catch (error) {
       closeDialog();
       messenger?.showSnackBar(
@@ -236,7 +233,6 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
       );
     } finally {
       api.close();
-      status.dispose();
     }
   }
 

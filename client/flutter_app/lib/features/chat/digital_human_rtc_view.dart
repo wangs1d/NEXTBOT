@@ -153,8 +153,9 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
               .applySnapshot(stateName, seq is int ? seq : 0);
         }
         // 静态兜底图：服务端已把「渲染帧 × 蒙版」抠好，本地没有对应
-        // 版本的 cutout 时拉一次落盘（只按原图哈希失效，不重复抠图）。
-        unawaited(_syncCutout());
+        // 版本的 cutout 时拉一次落盘。按（原图哈希 + 蒙版 rev）双条件判新：
+        // 服务端抠图管线升级重注册时原图不变、rev 变化，也要重拉。
+        unawaited(_syncCutout(maskRev: _parseRev(msg["mask_rev"])));
         _syncMask(msg["mask_rev"]);
         // 本机还没有任何本地形象（比如手机第一次用）：把电脑端当前形象收下来，
         // 否则圆形/面板在没有实时帧时没有兜底图，会是一块空白。
@@ -170,14 +171,38 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
         final Object? utt = msg["utterance_id"];
         if (utt is int) DigitalHumanStateStore.instance.applyFlush(utt);
       } else if (type == "avatar_changed") {
-        unawaited(_adoptServerAvatar());
-        unawaited(_syncCutout(force: true));
-        _syncMask(msg["mask_rev"], force: true);
+        unawaited(_handleAvatarChanged(msg["mask_rev"]));
       }
     } catch (_) {
       /* 非 JSON：忽略 */
     }
   }
+
+  /// 头像热切换完成（2026-12-04 重影修复）。
+  ///
+  /// 旧实现三个动作并行发车：新蒙版先落地，而旧 RTC 连接的缓冲帧（还是
+  /// 旧人的画面）继续上屏 →「新人蒙版 × 旧人视频」叠出重影，且旧连接
+  /// 不清理，重影一直持续到缓冲耗尽。改为按序执行：
+  /// 1. 先把新形象的静态素材收齐（服务端原图 + cutout + 新蒙版）——
+  ///    静态层先换成新形象（cutout 与实时帧同构图，衔接零跳变），蒙版
+  ///    也在断流前就位，重连后的第一帧不会被旧蒙版裁剪；
+  /// 2. 再把整条 RTC 链路推倒重连——旧引擎渲染的缓存帧随旧连接一起
+  ///    丢弃，重连后推上来的直接是新形象首帧，中间由静态层无缝兜底。
+  Future<void> _handleAvatarChanged(Object? maskRev) async {
+    await _adoptServerAvatar();
+    if (_disposed) return;
+    await _syncCutout(maskRev: _parseRev(maskRev), force: true);
+    if (_disposed) return;
+    await _syncMask(maskRev, force: true);
+    if (_disposed) return;
+    _teardown();
+    _setLive(false);
+    unawaited(_start());
+  }
+
+  /// WS 载荷里的 mask_rev → int（缺省/非数字返回 null）。
+  static int? _parseRev(Object? rev) =>
+      rev is int ? rev : int.tryParse("$rev");
 
   /// 别处换了头像：把服务当前这张图收回本地，避免服务重启后用旧图覆盖回去。
   Future<void> _adoptServerAvatar() async {
@@ -219,14 +244,17 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
   /// 拉服务端「抠好的静态图」并落本地（同一原图只落一次）。
   ///
   /// 之前是客户端收帧后自己用蒙版合成 cutout；换成 WebRTC 后拿不到视频
-  /// 像素，改由服务端在注册时算一次（并随注册缓存落盘）。这里只在本地
-  /// 没有对应原图版本的 cutout 时拉取，换头像时强制刷新一次。
-  Future<void> _syncCutout({bool force = false}) async {
+  /// 像素，改由服务端在注册时算一次（并随注册缓存落盘）。按（原图哈希 +
+  /// 蒙版 rev）双条件判新：本地没拉过、原图换图、或服务端抠图管线升级
+  /// 重注册（rev 变了、原图没变）都重拉一次。2026-12-04 v3 去黑影版抠图
+  /// 就属于第三种——只按哈希判新会永远用旧黑环抠图。
+  Future<void> _syncCutout({bool force = false, int? maskRev}) async {
     final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
     await store.ready;
     // 内置形象本身就是抠好的图，不需要服务端 cutout。
     if (store.sourceHash == null) return;
-    if (!force && store.cutoutUpToDate) return;
+    final bool revStale = maskRev != null && store.cutoutMaskRev != maskRev;
+    if (!force && !revStale && store.cutoutUpToDate) return;
     try {
       final HttpClient client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 5);
@@ -244,7 +272,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
       client.close();
       final Uint8List bytes = builder.takeBytes();
       if (bytes.isNotEmpty) {
-        await store.setCutoutBytes(bytes);
+        await store.setCutoutBytes(bytes, maskRev: maskRev);
       }
     } catch (_) {
       /* 服务不可达 / 无 cutout：静态兜底回落原图 */

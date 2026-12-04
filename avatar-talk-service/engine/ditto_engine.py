@@ -402,34 +402,37 @@ def matte_avatar_photo(rgb: np.ndarray) -> np.ndarray:
                                                          ).astype(np.uint8)
 
 
-def _compute_person_mask(rgb: np.ndarray) -> np.ndarray:
-    """客户端合成蒙版（uint8 H×W，255=人物）：渲染中性帧的 MODNet alpha
-    + 轻外扩羽化。
+def _compute_person_masks(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """客户端合成蒙版 + 抠图专用真 alpha（一次 MODNet 推理双产出）。
 
-    2026-12-04 修订（手机端黑影）：外扩环里的像素是渲染帧的深色背景
-    （AVATAR_BG_FILL_RGB），旧版 dilate 9×9 + blur 13×13 让贴着轮廓一圈
-    近乎实心的深色带——底色恰好同款深底（桌面端）时隐形，底色更亮
-    （手机圆底座叠白 8% / 亮色主题）就显形成黑影。收紧为 dilate 3×3 +
-    blur 7×7，并把原图 alpha≈0 的外扩背景区 alpha 上限压到 60%：
-    头动位移 1-2px 内全保真，更大幅度时边缘半透明软过渡（轻微 ghost），
-    不再出现实心深色块。失败回退全 255（不透明，同旧行为）。注册期调用
-    一次，不占帧预算。
+    返回 (live_mask, cutout_alpha)：
+    - live_mask：给实时视频做 dstIn 的蒙版，uint8 H×W，255=人物；
+    - cutout_alpha：[0,1] 真 alpha（未外扩），供静态抠图无环合成，
+      None = MODNet 不可用（cutout 退回 live_mask 合成）。
+
+    2026-12-04 v3 修订（换头像后仍有黑影）：v2 的外扩背景环还带 60%
+    alpha——环里像素是渲染帧的深色背景（AVATAR_BG_FILL_RGB），亮底上
+    依然显形为灰黑描边。压到 25%（blur 7×7 → 5×5）：静止时几乎不可见，
+    头动 1-2px 内仍保真（轻微软过渡），不再出现实心深色带。抠图则彻底
+    不用外扩环（静态图不需要头动容差），走真 alpha + 逆 premultiply
+    去污（见 _cutout_png_bytes），机制上无环。失败回退全 255（不透明，
+    同旧行为）。注册期调用一次，不占帧预算。
     """
     rgb_u8 = np.ascontiguousarray(
         np.clip(rgb, 0, 255).astype(np.uint8)) if rgb.dtype != np.uint8 \
         else np.ascontiguousarray(rgb)
     alpha = _matte_modnet_alpha(rgb_u8)
     if alpha is None:
-        return np.full(rgb_u8.shape[:2], 255, dtype=np.uint8)
+        return np.full(rgb_u8.shape[:2], 255, dtype=np.uint8), None
     m = (alpha * 255.0 + 0.5).astype(np.uint8)
     m = cv2.dilate(m, np.ones((3, 3), np.uint8))
-    m = cv2.GaussianBlur(m, (7, 7), 0)
-    # 外扩背景区（原图 alpha<0.08）alpha 上限 60%：深色带变淡变软；
+    m = cv2.GaussianBlur(m, (5, 5), 0)
+    # 外扩背景区（原图 alpha<0.08）alpha 上限 25%：深色环只剩极淡的软边；
     # 人物本体（alpha≥0.08，含发丝）不受影响
     bg_soft = np.clip(alpha / 0.08, 0.0, 1.0)
     m = np.clip(
-        m.astype(np.float32) * (0.60 + 0.40 * bg_soft), 0, 255).astype(np.uint8)
-    return m
+        m.astype(np.float32) * (0.25 + 0.75 * bg_soft), 0, 255).astype(np.uint8)
+    return m, alpha
 
 
 def _mask_png_bytes(mask: np.ndarray) -> bytes:
@@ -443,16 +446,42 @@ def _mask_png_bytes(mask: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
-def _cutout_png_bytes(rgb: np.ndarray, mask: np.ndarray) -> bytes:
-    """渲染中性帧 × 人物蒙版 → 透明 PNG（静态兜底用的「抠好的图」）。
+def _cutout_png_bytes(rgb: np.ndarray, mask: np.ndarray,
+                      cutout_alpha: np.ndarray | None = None) -> bytes:
+    """渲染中性帧 → 透明 PNG（静态兜底用的「抠好的图」）。
 
     只在注册/换头像时算一次并随注册缓存落盘：客户端静态层直接显示它，
     打开面板不再重复抠图，也不会先闪一张带原始背景的图。
+
+    2026-12-04 v3：带 cutout_alpha（MODNet 真 alpha，未外扩）时走
+    「逆 premultiply 去污」合成——渲染帧边缘像素是 P = F·α + BG·(1-α)
+    （BG=深色背景填充），直接乘蒙版会把 (1-α)·BG·α 的深色残留烘进环里
+    （「抠图有黑影没抠干净」的直接来源）。这里解出真前景
+    F = (P - BG·(1-α)) / α 再按 α 合成：发丝边缘恢复真实颜色，深色环
+    机制上消失。α<0.04 的软光晕区整体压到全透明（ramp 平滑无锯齿）。
+    cutout_alpha 为 None（旧调用/MODNet 不可用）时退回 mask 直乘。
     """
     rgb_u8 = (np.ascontiguousarray(np.clip(rgb, 0, 255).astype(np.uint8))
               if rgb.dtype != np.uint8
               else np.ascontiguousarray(rgb))
     h, w = rgb_u8.shape[:2]
+    if cutout_alpha is not None and \
+            cutout_alpha.shape[:2] == rgb_u8.shape[:2]:
+        a = np.clip(cutout_alpha.astype(np.float32), 0.0, 1.0)
+        bg = np.array(AVATAR_BG_FILL_RGB, dtype=np.float32)
+        safe_a = np.clip(a, 1e-3, 1.0)[..., None]
+        # P = F·α + BG·(1-α) → F = (P - BG·(1-α)) / α（低 α 噪声放大靠 clamp 兜住）
+        fg = (rgb_u8.astype(np.float32) - bg * (1.0 - safe_a)) / safe_a
+        fg = np.clip(fg, 0.0, 255.0)
+        # 极低 alpha 的软光晕（MODNet 对背景的误检/羽化尾）整体归零
+        keep = np.clip((a - 0.04) / 0.08, 0.0, 1.0)
+        a_out = (a * keep * 255.0 + 0.5).astype(np.uint8)
+        bgr = cv2.cvtColor(fg.astype(np.uint8), cv2.COLOR_RGB2BGR)
+        bgra = np.dstack([bgr, a_out])
+        ok, buf = cv2.imencode(".png", bgra, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        if not ok:
+            raise RuntimeError("cutout png 编码失败")
+        return buf.tobytes()
     m = mask
     if m.shape[0] != h or m.shape[1] != w:
         m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
@@ -618,8 +647,10 @@ AVATAR_CACHE_ENABLED = (os.environ.get("AVATAR_CACHE") or "1").strip().lower() \
 AVATAR_CACHE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "avatar-cache")
 # 注册算法 / 表情基 / 蒙版逻辑一改就 +1，旧缓存自动作废，避免读到过期产物。
-# v2（2026-12-04）：人物蒙版收紧羽化（修手机端黑影，见 _compute_person_mask）
-AVATAR_CACHE_VERSION = 2
+# v2（2026-12-04）：人物蒙版收紧羽化（修手机端黑影，见 _compute_person_masks）
+# v3（2026-12-04）：换头像后仍有黑影——外扩环 alpha 60%→25%、抠图改走
+#   真 alpha + 逆 premultiply 去污（见 _compute_person_masks/_cutout_png_bytes）
+AVATAR_CACHE_VERSION = 3
 
 
 def _avatar_cache_key(avatar_path: str, params: dict) -> str | None:
@@ -1106,9 +1137,10 @@ class DittoEngine:
         else:
             try:
                 probe = self.render_frame(self._neutral_motion())
-                self.person_mask = _compute_person_mask(probe)
+                self.person_mask, cutout_alpha = _compute_person_masks(probe)
                 self.mask_png = _mask_png_bytes(self.person_mask)
-                self.cutout_png = _cutout_png_bytes(probe, self.person_mask)
+                self.cutout_png = _cutout_png_bytes(
+                    probe, self.person_mask, cutout_alpha)
                 self.mask_rev += 1
                 cutout_dirty = True
                 _log(f"人物蒙版已更新 rev={self.mask_rev} "

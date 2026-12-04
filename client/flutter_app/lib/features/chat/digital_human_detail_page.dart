@@ -19,8 +19,6 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
       GlobalKey<DigitalHumanViewState>();
   DigitalHumanAvatarApi? _api;
   bool _busy = false;
-  int _progress = 0;
-  String _status = "";
 
   @override
   void initState() {
@@ -58,11 +56,9 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
 
     final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
     _api = api;
-    setState(() {
-      _busy = true;
-      _progress = 5;
-      _status = "正在上传并校验人脸…";
-    });
+    // 2026-12-04 用户定调：过程提醒只给正常转圈 + 一句固定文案，不带
+    // 百分比/重建进度（counter）。
+    setState(() => _busy = true);
 
     try {
       final String job = await api.upload(image.bytes, image.name);
@@ -71,10 +67,6 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
         if (!mounted) return;
         final DigitalHumanAvatarJob status = await api.status(job);
         if (!mounted) return;
-        setState(() {
-          _progress = status.progress;
-          _status = status.message;
-        });
         if (status.isReady) {
           await _viewKey.currentState?.reloadAvatar();
           if (!mounted) return;
@@ -86,7 +78,7 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
         }
         if (status.isError) throw StateError(status.message);
       }
-      throw StateError("头像重建超时，请稍后再试");
+      throw StateError("头像切换超时，请稍后再试");
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -112,11 +104,11 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
           children: [
             const Text("数字人", style: TextStyle(fontSize: 16)),
             if (_busy)
-              Text(
-                "$_status $_progress%",
+              const Text(
+                "正在切换数字人形象…",
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11, color: Color(0xFF8A8A8E)),
+                style: TextStyle(fontSize: 11, color: Color(0xFF8A8A8E)),
               ),
           ],
         ),
