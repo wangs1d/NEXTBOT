@@ -12,6 +12,7 @@ import "package:window_manager/window_manager.dart";
 import "app/ambient_feeds_controller.dart";
 import "app/chat_turn_controller.dart";
 import "app/mobile_bootstrap.dart";
+import "core/navigation/app_navigator.dart";
 import "app/phone_call_controller.dart";
 import "core/config/api_config.dart";
 import "core/theme/app_theme.dart";
@@ -95,10 +96,10 @@ import "features/onboarding/onboarding_flow.dart";
 import "features/share/quick_note_sheet.dart";
 import "core/services/share_intake_service.dart";
 import "mobile_ui/mobile_chat_controller.dart";
+import "mobile_ui/mobile_agent_home_page.dart";
 import "features/chat/agent_profile_page.dart";
 import "features/chat/agent_home_page.dart";
 import "features/chat/chat_page.dart";
-import "features/chat/digital_human_panel.dart";
 // v2 统一渲染信封（P4，2026-11-10 桌面端接入）：done 载荷抽信封块序列，
 // 与手机端 mobile_chat_controller 同一入口、同一挂载规则。
 import "features/chat/render_envelope_dispatcher.dart" show extractEnvelopeBlocks;
@@ -854,6 +855,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 手机桥接等无 BuildContext 的服务靠它打开应用内页面（引导拍照等）。
+    AppNavigator.key = _mobileMainNavigatorKey;
     // 账号门禁读盘（毫秒级文件读）：未注册先亮注册页，重量级初始化照常并行。
     // 手机端已在 main() 首帧前预读：这里直接把状态摆好，让 N 动画从第一帧
     // 就开播，不再有「系统启动画面 → 等读盘的静止帧 → N 动画」这段延迟
@@ -4673,8 +4676,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     });
   }
 
-  /// 桌面数字人头像入口：从右侧滑出数字人专属 split 面板（聊天在左、数字人在右）。
-  /// 数字人头像/面板只在桌面端上线；窄窗口下不提供入口（头部组件也不渲染）。
+  /// 桌面数字人头像入口：从右侧滑出 Agent 专属 split 面板（聊天在左）。
+  /// 2026-12-04 用户改口：面板内容从「一大个数字人」换成与手机端同构的
+  /// Agent 页（头像+铅笔换头像 / 名字 / 人设·记忆·画像卡）。
+  /// 头像/面板只在桌面端上线；窄窗口下不提供入口（头部组件也不渲染）。
   void _openDigitalHumanPanel() {
     if (MediaQuery.sizeOf(context).width < kWideLayoutBreakpoint) return;
     setState(() {
@@ -7096,8 +7101,14 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 主页页体不再渲染自带 AppBar（与 GalleryPage.embedded 同约定）
         return AgentHomePage(embedded: true);
       case RightPanelKind.digitalHuman:
-        // 数字人专属面板：detail 实时流 + 换头像 + 底部输入框；面板顶栏已有"数字人"标题
-        return DigitalHumanPanel(agentName: _agentName);
+        // 2026-12-04 用户改口：点对话界面的数字人框不再开「一大个数字人」
+        // 面板，改为与手机端同构的 Agent 页（头像+铅笔角标换头像 / 名字 /
+        // 思考文案 / 人设·记忆·画像卡）。面板 chrome 不显示标题（同前约定），
+        // 关闭钮仍在。
+        return MobileAgentHomePage(
+          embedded: true,
+          agentName: _agentName,
+        );
       case RightPanelKind.contentSummary:
         // 内容详情面板：标题由正文文档头承担（chrome 不重复），
         // 正文区与弹窗共用视图；按摘要 id 建 Key，切换详情时重置滚动/书签状态
@@ -7175,7 +7186,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       onUserAction: _handleCardAction,
       // 光球头像单击 → 右侧双栏面板打开 Agent 主页（窄窗口退化为全屏路由页）
       onOpenAgentHome: _openAgentHomePanel,
-      // 桌面数字人头像单击 → 右侧数字人专属面板（仅桌面宽屏渲染该入口）
+      // 桌面数字人头像单击 → 右侧 Agent 页面板（仅桌面宽屏渲染该入口）
       onOpenDigitalHuman: MediaQuery.sizeOf(context).width >= kWideLayoutBreakpoint
           ? _openDigitalHumanPanel
           : null,

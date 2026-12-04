@@ -30,9 +30,16 @@ class SceneGuidanceEngine {
   final double brightThreshold;
   final double motionThreshold;
 
-  SceneGuidanceResult? evaluate(SceneSignals? signals) {
+  /// [subjectCentric] selects the checks that only make sense for a person:
+  /// a backlit face or a blocked subject. Scenery keeps the exposure and
+  /// shake checks, which apply to any frame, and skips the rest so a bright
+  /// landscape or a wall in the frame is not reported as a mistake.
+  SceneGuidanceResult? evaluate(
+    SceneSignals? signals, {
+    bool subjectCentric = true,
+  }) {
     if (signals == null) return null;
-    if (signals.subjectOccluded) {
+    if (subjectCentric && signals.subjectOccluded) {
       return const SceneGuidanceResult(
         message: "把人物前面的遮挡移开",
         progress: 0.2,
@@ -44,13 +51,13 @@ class SceneGuidanceEngine {
         progress: 0.35,
       );
     }
-    if (signals.brightness > brightThreshold) {
+    if (subjectCentric && signals.brightness > brightThreshold) {
       return const SceneGuidanceResult(
         message: "避开直射强光",
         progress: 0.40,
       );
     }
-    if (signals.backlit) {
+    if (subjectCentric && signals.backlit) {
       return const SceneGuidanceResult(
         message: "让光线从人物前面照过来",
         progress: 0.45,

@@ -1,12 +1,14 @@
-/// 桌面端数字人头像 + 专属面板回归（2026-11-27）。
+/// 桌面端数字人头像 + 专属面板回归（2026-11-27；2026-12-04 名字回归）。
 ///
 /// 覆盖：
-///  1. 桌面聊天页传 onOpenDigitalHuman 时渲染真实数字人模型人物 + 名字头部；
+///  1. 桌面聊天页传 onOpenDigitalHuman 时渲染真实数字人模型人物 + 名字胶囊；
 ///  2. 未传回调（手机端路径）不渲染该头部；
 ///  3. 点击头部触发打开右侧面板回调；
 ///  4. 数字人面板裸展示人物本体（无底座/框）+ 换头像按钮（无名字/绿点/在线文案）；
 ///  5. 头像/面板只渲染模型本体，不嵌 WebView、不是 DG2 球；
-///  6. RightPanelKind.digitalHuman 的默认分割比例已接线。
+///  6. RightPanelKind.digitalHuman 的默认分割比例已接线；
+///  7. 2026-12-04 对齐手机端口径：头部头像在上、名字胶囊在下，
+///     思考/干活文案挂名字下方（不传则不渲染）。
 library;
 
 import "package:flutter/material.dart";
@@ -62,8 +64,8 @@ void main() {
     await tester.pump();
 
     expect(find.byType(DesktopDigitalHumanHeader), findsOneWidget);
-    // 2026-11-28 头部只留人物本体，不再渲染名字（名字组件已删）。
-    expect(find.text("Muse"), findsNothing);
+    // 2026-12-04 名字回归（Muse 口径对齐手机端）：头像在上、名字胶囊在下。
+    expect(find.text("Muse"), findsOneWidget);
     expect(find.byKey(const ValueKey<String>("desktop-dh-mini")), findsOneWidget);
     expect(find.descendant(
       of: find.byType(DesktopDigitalHumanHeader),
@@ -116,8 +118,27 @@ void main() {
     expect(find.byType(DigitalHumanView), findsNothing);
   });
 
-  testWidgets("头部只渲染数字人形象，不再渲染名字（2026-11-28 删名字组件）",
+  testWidgets("头部只传名字时渲染头像+胶囊；不传名字退化为纯头像",
       (WidgetTester tester) async {
+    // 2026-12-04（Muse 口径）：名字组件回来了——头像在上、名字胶囊在下，
+    // 与手机端顶栏同构；statusText 不传时不渲染思考小字。
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DesktopDigitalHumanHeader(
+            onTap: () {},
+            name: "Muse",
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byType(DesktopDigitalHumanHeader), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>("desktop-dh-mini")), findsOneWidget);
+    expect(find.text("Muse"), findsOneWidget);
+
+    // 不传名字：退化为 2026-11-28 的纯头像形态。
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -129,8 +150,26 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.byType(DesktopDigitalHumanHeader), findsOneWidget);
     expect(find.byKey(const ValueKey<String>("desktop-dh-mini")), findsOneWidget);
-    expect(find.text("  "), findsNothing);
+    expect(find.text("Muse"), findsNothing);
+  });
+
+  testWidgets("statusText 只在传入时渲染在名字下方",
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DesktopDigitalHumanHeader(
+            onTap: () {},
+            name: "Muse",
+            statusText: "正在思考",
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text("正在思考"), findsOneWidget);
+    expect(find.text("Muse"), findsOneWidget);
   });
 }

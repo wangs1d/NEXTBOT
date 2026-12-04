@@ -9,6 +9,7 @@ import "../core/config/api_config.dart";
 import "../core/config/media_url.dart";
 import "../core/models/chat_models.dart";
 import "../core/models/notify_action.dart";
+import "../core/services/account_profile_api.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/side_chat_api.dart";
 import "../core/theme/app_typography.dart";
@@ -111,6 +112,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
   int _lastMessageCount = 0;
   int _lastPlanFlowRevision = 0;
 
+  /// agent 对用户的称呼（画像事实 field=称呼，空串 = 取不到时不带称呼）。
+  String _appellation = "";
+
   /// 待发送的相册图帧（「+」选入，随下一条消息一起发出）。
   final List<VisionWireFrame> _pendingFrames = <VisionWireFrame>[];
 
@@ -125,6 +129,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 兜底灌值：外部已拿到名字（登录时读档案）就直接进唯一活水源，
     // 之后对话中改名由 identity_renamed 覆盖，不必等外部重建。
     _seedAgentName();
+    // 空态问候的称呼（agent 对用户的称呼，画像事实 field=称呼）。
+    // AccountProfileApi 进程内缓存，失败/无记录退化为不带称呼。
+    unawaited(AccountProfileApi.resolveAppellation().then((String name) {
+      if (!mounted || name.isEmpty) return;
+      setState(() => _appellation = name);
+    }));
     _input.addListener(() {
       final bool now = _canSendNow();
       if (now != _canSend) {
@@ -332,6 +342,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
     final List<VisionWireFrame>? frames = await MobileAttachPanel.show(
       context,
       onCall: _callAgent,
+      agentName: (AgentNameStore.instance.name.value ?? widget.agentName ?? "")
+          .trim(),
     );
     if (frames == null || frames.isEmpty || !mounted) return;
     setState(() {
@@ -488,16 +500,25 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 手机端顶栏（2026-12-03）：**数字人透明圆框在上、名字胶囊在下**，
   /// 圆框即「小豆」式常驻形象（WebRTC 实时驱动，绿幕抠像后圆外全透明）。
   /// 名字胶囊仍是独立组件 [MobileTopAgentName]，恒常驻全清晰。
+  ///
+  /// 2026-12-04 对齐改版（Muse 口径）：
+  /// - 旁聊顶栏此前只有头像、胶囊里放的是旁聊标题（新旁聊时干脆只剩头像），
+  ///   没有 agent 名字组件——现在主聊/旁聊统一：胶囊恒显 agent 名字。
+  ///   旁聊标题不再展示（2026-12-04 用户明确：旁聊标题不需要显示）。
+  /// - 思考文案（activityLabel）不再顶掉名字（旧口径 `activityLabel ?? 名字`
+  ///   会把名字整条隐藏），改为**同一个组件内挂在名字下方**的一行小字；
+  ///   没有思考文案时不渲染小字，头像+名字原样。
   Widget _buildTitle(BuildContext context) {
     return ValueListenableBuilder<String?>(
       valueListenable: AgentNameStore.instance.name,
       builder: (BuildContext context, String? storeName, _) {
         final String agentName = (storeName ?? widget.agentName ?? "").trim();
-        final String sideName = (_controller.activeSideTitle ?? "").trim();
-        final String idleTitle = _controller.isSideChatActive
-            ? (sideName == "新旁聊" ? "" : sideName)
-            : agentName;
-        final String title = _controller.activityLabel ?? idleTitle;
+        // 名字胶囊恒显 agent 名字（主聊/旁聊一致）；store 尚未灌值时
+        // 短暂为空 → 只剩头像，名字灌值后即出现。
+        final String title = agentName;
+        // 名字下方的小字：只承载思考文案（activityLabel），不再顶掉名字；
+        // 没在思考/干活时为 null → 不渲染，外观保持原样。
+        final String? statusText = _controller.activityLabel;
         // 只有「主会话且不在活动标签态」时，名字/圆框才能点进 Agent 专属页。
         final bool openable =
             !_controller.isSideChatActive && _controller.activityLabel == null;
@@ -517,13 +538,19 @@ class _MobileChatPageState extends State<MobileChatPage> {
             ),
           ),
         );
-        if (title.isEmpty) return avatar;
+        if (title.isEmpty && statusText == null) return avatar;
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             avatar,
             const SizedBox(height: 2),
-            MobileTopAgentName(title: title, onTap: onTap),
+            if (title.isNotEmpty) MobileTopAgentName(title: title, onTap: onTap),
+            if (statusText != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: TopStatusLine(
+                    text: statusText, palette: MobileTheme.of(context)),
+              ),
           ],
         );
       },
@@ -538,7 +565,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (!mounted) return;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => MobileAgentHomePage(agentName: name),
+        // 2026-12-04：注入对话控制器——Agent 专属页顶栏名字下方的
+        // 思考/干活文案与本页同源（activityLabel），切换页面不断流。
+        builder: (_) => MobileAgentHomePage(
+          agentName: name,
+          chatController: _controller,
+        ),
       ),
     );
   }
@@ -1236,33 +1268,20 @@ class _MobileChatPageState extends State<MobileChatPage> {
   }
 
   Widget _buildEmpty(MobilePalette p) {
+    // 空态只留问候语（2026-12-04）：背景图标彻底删除；
+    // 文案 = agent 对用户的称呼 + 尾句，称呼取不到则退化不带称呼。
+    final String appellation = _appellation.trim();
+    // 称呼默认值（2026-12-04）：解析不到时先叫「你好」，不留光杆问候。
+    final String greeting =
+        "${appellation.isEmpty ? "你好" : appellation}，有什么能够帮你的？";
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              color: p.surface,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              Icons.auto_awesome_outlined,
-              size: 30,
-              color: p.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            "有什么可以帮你?",
-            style: TextStyle(
-              color: p.textPrimary,
-              fontSize: 17,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
+      child: Text(
+        greeting,
+        style: TextStyle(
+          color: p.textPrimary,
+          fontSize: 17,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }

@@ -715,8 +715,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         _DynamicsKind.mail => _AggregateCard(
             icon: Icons.mail_outline,
             cap: "邮件 · ${card.items.length} 封要事",
-            pages: <Widget>[_MailPanel(item: card.items.first)],
-            pageHeight: 62,
+            // 卡面平铺最近几封的单行摘要（标题 + 时间），不再一次只露一封；
+            // 每封的完整内容点卡进「邮件要事」详情页看（2026-12-04）。
+            pages: <Widget>[
+              _MailStackPanel(items: card.items.take(3).toList()),
+            ],
+            pageHeight: 80,
             pause: _dragPause,
             onTap: () => _openMailDetail(context, card.items),
           ),
@@ -1814,6 +1818,52 @@ class _BillMiniPanel extends StatelessWidget {
   }
 }
 
+/// 邮件卡卡面：平铺最近几封要事的单行摘要（标题 + 时间）。
+/// 「几个」指同屏并列多封而不是轮播一封；完整内容点卡进详情页看。
+class _MailStackPanel extends StatelessWidget {
+  const _MailStackPanel({required this.items});
+
+  final List<Map<String, dynamic>> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        for (final Map<String, dynamic> item in items)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 9),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    item["title"]?.toString() ?? "邮件",
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  MobileDynamicsPageState._fmtTime(
+                    ((item["at"] as num?) ?? 0).toInt(),
+                  ),
+                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 /// 邮件页：最新一封的标题 / 摘要 / 时间。
 class _MailPanel extends StatelessWidget {
   const _MailPanel({required this.item});
@@ -2294,7 +2344,8 @@ class _TopCard extends StatelessWidget {
 // —— 邮件详情页 —— //
 
 /// 邮件要事详情页：全屏列表展示全部高价值邮件（最新在前）。
-/// 列表项复用 [_MailDetailRow]，数据由动态页带过来，不发第二次请求。
+/// 列表项是收紧的摘要卡（标题 + 一行摘要 + 时间，2026-12-04 用户要求
+/// 「这一层卡片高度不能太高」），点卡片才进完整正文页。
 class MobileMailDetailPage extends StatelessWidget {
   const MobileMailDetailPage({
     super.key,
@@ -2317,57 +2368,145 @@ class MobileMailDetailPage extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         itemCount: items.length,
         itemBuilder: (BuildContext context, int index) =>
-            _MailDetailRow(p: p, item: items[index]),
+            _MailDetailRow(p: p, item: items[index], detailTitle: title),
       ),
     );
   }
 }
 
-/// 详情页单封邮件：标题 + 摘要（完整展示，不截断）+ 时间。
+/// 详情页单封邮件摘要卡：标题 + 一行摘要 + 时间，高度收紧不铺全文。
+/// 点卡片 → [MobileMailFullPage] 看完整正文。
 class _MailDetailRow extends StatelessWidget {
-  const _MailDetailRow({required this.p, required this.item});
+  const _MailDetailRow({
+    required this.p,
+    required this.item,
+    required this.detailTitle,
+  });
 
   final MobilePalette p;
   final Map<String, dynamic> item;
+
+  /// 完整正文页沿用本页标题（邮件要事 / 短信要事）。
+  final String detailTitle;
 
   @override
   Widget build(BuildContext context) {
     final String title = item["title"]?.toString() ?? "邮件";
     final String text = item["text"]?.toString() ?? "";
     final num at = (item["at"] as num?) ?? 0;
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: p.divider.withValues(alpha: 0.6)),
+    return InkWell(
+      onTap: () => unawaited(
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => MobileMailFullPage(
+              item: item,
+              title: detailTitle,
+            ),
+          ),
+        ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.divider.withValues(alpha: 0.6)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  MobileDynamicsPageState._fmtTime(at),
+                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                ),
+              ],
+            ),
+            if (text.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                text,
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12,
+                  height: 1.4,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 单封邮件完整详情页：标题 + 完整正文 + 时间（从摘要卡点进来才看全文）。
+class MobileMailFullPage extends StatelessWidget {
+  const MobileMailFullPage({
+    super.key,
+    required this.item,
+    this.title = "邮件要事",
+  });
+
+  final Map<String, dynamic> item;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    final String subject = item["title"]?.toString() ?? "邮件";
+    final String text = item["text"]?.toString() ?? "";
+    final num at = (item["at"] as num?) ?? 0;
+    return Scaffold(
+      backgroundColor: p.background,
+      appBar: _GlassAppBar(title: title),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+        children: <Widget>[
           Text(
-            title,
+            subject,
             style: TextStyle(
               color: p.textPrimary,
-              fontSize: 15,
+              fontSize: 18,
               fontWeight: FontWeight.w600,
+              letterSpacing: -0.2,
             ),
           ),
-          if (text.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              text,
-              style:
-                  TextStyle(color: p.textSecondary, fontSize: 13, height: 1.5),
-            ),
-          ],
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           Text(
             MobileDynamicsPageState._fmtTime(at),
-            style: TextStyle(color: p.textMuted, fontSize: 11),
+            style: TextStyle(color: p.textMuted, fontSize: 12),
           ),
+          if (text.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 16),
+            Text(
+              text,
+              style: TextStyle(
+                color: p.textSecondary,
+                fontSize: 14,
+                height: 1.6,
+              ),
+            ),
+          ],
         ],
       ),
     );

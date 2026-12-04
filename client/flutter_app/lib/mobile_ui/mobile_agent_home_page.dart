@@ -1,33 +1,44 @@
+import "dart:async";
 import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
 
 import "../core/services/agent_archive_api.dart";
 import "../core/services/agent_name_store.dart";
+import "../core/services/digital_human_avatar_api.dart";
+import "../core/services/digital_human_avatar_store.dart";
+import "../core/vision/pick_gallery_vision.dart";
+import "../features/chat/digital_human_avatar_visual.dart";
 import "mobile_agent_archive_page.dart";
+import "mobile_chat_controller.dart" show MobileChatController;
 import "mobile_glass.dart";
 import "mobile_theme.dart";
 import "mobile_top_agent_name.dart";
 import "mobile_top_entry_button.dart";
 
-/// 手机端 Agent 专属页（点顶栏名字胶囊进入）。
+/// 手机端 Agent 专属页（点顶栏名字胶囊/头像进入）。
 ///
 /// 2026-12-01 用户定稿（对标参考产品的二级页）：
-/// - **不带头像、不带名字大字、不带头像下的状态**——顶部只留名字胶囊，
-///   且直接复用 [MobileTopAgentName]，参数一个不改。
-/// - 顶栏高度与对话页同源（[kAgentHomeTopBarHeight] = 84，见
-///   `mobile_chat_page.dart` 的 toolbarHeight）：胶囊在两页都是「84 里居中」，
-///   所以全屏 y 天然一致（状态栏 + 42），不靠手动微调。
-/// - 名字胶囊在本页点一下 = 回对话页（文案不变，只换语义）。
+/// - 顶栏直接复用 [MobileTopAgentName]，名字胶囊在本页点一下 = 回对话页
+///   （文案不变，只换语义）。
+/// - 顶栏高度与对话页同源（[kAgentHomeTopBarHeight]，见
+///   `mobile_chat_page.dart` 的 toolbarHeight）：胶囊在两页落同一个像素，
+///   不靠手动微调。
 /// - 名字下方一条筛选器：**当前只做「人格」这一格（指纹）**，其余四格
 ///   （清单/权限/设备/时间）用户明确要求先不做，代码结构留好按需追加。
 /// - 内容区：人设 / 记忆 两张档案卡（数据取自 `/api/profile/manage`）。
+///
+/// 2026-12-04 用户改口（Muse 口径对齐）：顶栏从「只有名字胶囊」升级为
+/// 与对话页完全同构——**头像在上、名字胶囊在下、思考/干活文案挂名字
+/// 下方**（同一组件，不顶掉名字）。没有思考文案时不渲染小字，名字/头像
+/// 原样；文案来自注入的 [MobileChatController.activityLabel]。
 
 /// 顶栏高度口径：与对话页 `AppBar.toolbarHeight` 完全一致。
 ///
 /// 两页都用同一个数字，胶囊才会落在同一个像素上；任何一页单独调这个值，
-/// 进页面时名字就会「往上/往下跳一下」。改这里必须同步改对话页。
-const double kAgentHomeTopBarHeight = 84;
+/// 进页面时名字就会「往上/往下跳一下」。改这里必须同步改对话页
+/// （2026-12-04 随对话页 128 对齐）。
+const double kAgentHomeTopBarHeight = 128;
 
 /// 筛选器单格宽度（当前只有一格时，轨道宽 = 44 + 左右各 4）。
 const double _kFilterCell = 44;
@@ -61,6 +72,8 @@ class MobileAgentHomePage extends StatefulWidget {
     super.key,
     this.agentName,
     this.previewCounts,
+    this.chatController,
+    this.embedded = false,
   });
 
   /// 名字兜底（AgentNameStore 未就绪时用）。
@@ -68,6 +81,17 @@ class MobileAgentHomePage extends StatefulWidget {
 
   /// 预览条数：截图/测试注入，跳过网络请求（生产传 null 走真实接口）。
   final AgentArchiveCounts? previewCounts;
+
+  /// 对话控制器（2026-12-04）：顶栏名字下方的思考/干活文案取它的
+  /// [MobileChatController.activityLabel]——agent 在后台思考时，进到
+  /// 本页名字下方同样能看到它在干什么。null（测试/截图）= 不渲染小字。
+  final MobileChatController? chatController;
+
+  /// 嵌入模式（2026-12-04）：渲染在桌面端右侧 Dock 面板内容区，不自带
+  /// Scaffold/AppBar——Agent 头部（头像+铅笔角标/名字/状态）改排在滚动区
+  /// 顶部，面板 chrome 提供关闭钮（与 AgentHomePage.embedded 同约定）。
+  /// 嵌入模式下「点头像/名字回对话」退化为无操作（面板不是路由，不能 pop）。
+  final bool embedded;
 
   @override
   State<MobileAgentHomePage> createState() => _MobileAgentHomePageState();
@@ -142,10 +166,87 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
 
   void _back() => Navigator.of(context).maybePop();
 
+  /// 换头像（2026-12-04，铅笔角标入口）：相册选图 → 本地静态层即时换装 →
+  /// 上传服务重建（15-25s，模态进度）→ 实时推流自动跟进。
+  /// 与数字人面板 `_changeAvatar` 同一语义，只是入口从面板挪到了头像上。
+  Future<void> _changeAvatar() async {
+    final PickedImage? image = await pickGalleryImage();
+    if (image == null || !mounted) return;
+
+    final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
+    final ValueNotifier<String> status = ValueNotifier<String>("上传并校验中…");
+    // 进度框的存活句柄：builder 里抓对话框自己的 context，完成/失败时
+    // 判活再 pop（barrierDismissible=false + canPop=false，唯一关闭路径
+    // 就是这里；重建期间用户离开本页也不影响关闭）。
+    BuildContext? dialogCtxRef;
+    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (BuildContext dialogCtx) {
+        dialogCtxRef = dialogCtx;
+        return PopScope(
+        canPop: false,
+        child: ValueListenableBuilder<String>(
+          valueListenable: status,
+          builder: (BuildContext _, String text, __) => AlertDialog(
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const CircularProgressIndicator(strokeWidth: 2.4),
+                const SizedBox(height: 18),
+                Text(text, style: Theme.of(dialogCtx).textTheme.bodyMedium),
+              ],
+            ),
+          ),
+        ),
+      );
+    }));
+    void closeDialog() {
+      final BuildContext? c = dialogCtxRef;
+      dialogCtxRef = null;
+      if (c != null && c.mounted) Navigator.of(c).pop();
+    }
+    try {
+      // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
+      await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
+      final String job = await api.upload(image.bytes, image.name);
+      for (int attempt = 0; attempt < 600; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        final DigitalHumanAvatarJob s = await api.status(job);
+        status.value = s.message.isEmpty
+            ? "重建中 ${s.progress}%"
+            : "${s.message}（${s.progress}%）";
+        if (s.isReady) {
+          closeDialog();
+          messenger?.showSnackBar(
+            const SnackBar(content: Text("数字人形象已切换")),
+          );
+          return;
+        }
+        if (s.isError) throw StateError(s.message);
+      }
+      throw StateError("头像重建超时，请稍后再试");
+    } catch (error) {
+      closeDialog();
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(error is StateError ? error.message : error.toString()),
+        ),
+      );
+    } finally {
+      api.close();
+      status.dispose();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final bool dark = Theme.of(context).brightness == Brightness.dark;
+    // 桌面嵌入模式：无 Scaffold/AppBar，Agent 头部排在滚动区顶部
+    //（面板 chrome 提供关闭钮，底色/磨砂与手机端同款）。
+    if (widget.embedded) return _embeddedBody(context, p, dark);
     // 2026-12-01 用户定：底色从**屏幕最顶端**一路铺到底，名字胶囊就落在同一块
     // 底色里，不再"浮"在另一层上。
     //
@@ -191,8 +292,68 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
     );
   }
 
-  /// 顶栏：与对话页同结构（leadingWidth 60 / toolbarHeight 84 / 标题居中），
-  /// 只是左边从「菜单」换成「返回」、中间是同一个名字胶囊。
+  /// Agent 头部：头像（含铅笔角标）/ 名字胶囊 / 思考/干活文案。
+  /// 手机端 AppBar 的 title 与桌面嵌入模式的滚动区顶部共用同一套。
+  Widget _buildAgentHeader(BuildContext context, MobilePalette p) {
+    // 嵌入模式（桌面面板）没有「回对话」的路由语义：点头像/名字不 pop，
+    // 关面板走 chrome 的关闭钮。
+    final VoidCallback? backTap = widget.embedded ? null : _back;
+    return ValueListenableBuilder<String?>(
+      valueListenable: AgentNameStore.instance.name,
+      builder: (BuildContext context, String? storeName, _) {
+        final String name = (storeName ?? widget.agentName ?? "").trim();
+        // 思考/干活文案：跟随对话控制器实时刷新（agent 思考中进本页
+        // 也能看到它在干什么）；没有就整块不渲染，头像+名字原样。
+        return ListenableBuilder(
+          listenable: widget.chatController ?? _noopListenable,
+          builder: (BuildContext context, _) {
+            final String? statusText = widget.chatController?.activityLabel;
+            final Widget avatar = GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: backTap,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  const DigitalHumanAvatarVisual(
+                    key: ValueKey<String>("mobile-dh-agent-home"),
+                    circleSize: 78,
+                    clipInsideCircle: true,
+                    blur: 5,
+                  ),
+                  // 换头像入口（2026-12-04）：右下角铅笔角标，主流
+                  // 「头像可编辑」语义——此前手机端没有任何换头像入口。
+                  // 角标手势命中优先于外层「点头像回对话」，两者互不打扰。
+                  Positioned(
+                    right: 0,
+                    bottom: 0,
+                    child: _AvatarEditBadge(onTap: _changeAvatar),
+                  ),
+                ],
+              ),
+            );
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                avatar,
+                const SizedBox(height: 2),
+                if (name.isNotEmpty)
+                  MobileTopAgentName(title: name, onTap: backTap),
+                if (statusText != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: TopStatusLine(text: statusText, palette: p),
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// 顶栏（2026-12-04 对齐对话页同构）：头像在上、名字胶囊在下、
+  /// 思考/干活文案挂名字下方。leadingWidth / toolbarHeight / centerTitle
+  /// 与对话页一致；左边从「菜单」换成「返回」，头像与胶囊点一下都 = 回对话。
   PreferredSizeWidget _buildTopBar(BuildContext context, MobilePalette p) {
     return AppBar(
       backgroundColor: Colors.transparent,
@@ -215,16 +376,47 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
           onTap: _back,
         ),
       ),
-      title: ValueListenableBuilder<String?>(
-        valueListenable: AgentNameStore.instance.name,
-        builder: (BuildContext context, String? storeName, _) {
-          final String name = (storeName ?? widget.agentName ?? "").trim();
-          if (name.isEmpty) return const SizedBox.shrink();
-          return MobileTopAgentName(title: name, onTap: _back);
-        },
+      title: _buildAgentHeader(context, p),
+    );
+  }
+
+  /// 桌面嵌入模式（2026-12-04）：面板内容区直接铺 Agent 页体——头部
+  /// （头像+角标/名字/状态）排滚动区顶部，往下是指纹筛选器与三张档案卡，
+  /// 与手机端同一套组件与间距语言。
+  Widget _embeddedBody(BuildContext context, MobilePalette p, bool dark) {
+    return MobileGlassBackdrop(
+      dark: dark,
+      child: ListView(
+        padding: const EdgeInsets.only(top: 10, bottom: 28),
+        children: <Widget>[
+          Center(child: _buildAgentHeader(context, p)),
+          const SizedBox(height: 24),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            // Align 给宽约束松绑：ListView 的子项拿到的是「撑满」的紧约束，
+            // 不加这层 SizedBox(width) 会被无视、轨道横贯整屏。
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _AgentFilterRail(
+                items: kAgentFilters,
+                index: _filterIndex,
+                onChanged: (int i) => setState(() => _filterIndex = i),
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: _buildCards(context, p),
+          ),
+        ],
       ),
     );
   }
+
+  /// [widget.chatController] 为 null（测试/截图注入）时的占位 listenable：
+  /// 永不通知，ListenableBuilder 只 build 一次。
+  static final ChangeNotifier _noopListenable = ChangeNotifier();
 
   /// 三张档案卡（人设 / 记忆 / 画像），都是**正方形**、都可点进编辑页。
   ///
@@ -487,6 +679,54 @@ class _ArchiveCard extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 头像右下角的铅笔角标（2026-12-04）：「头像可编辑」的主流语义。
+///
+/// 质感对齐 [MobileTopEntryButton]（磨砂圆 + 细描边），尺寸缩到 24、图标
+/// 13px——挂在 78 的头像圆弧角落，小而不抢主体。命中区域即 24 见方。
+class _AvatarEditBadge extends StatelessWidget {
+  const _AvatarEditBadge({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final MobilePalette p = MobileTheme.of(context);
+    final Color color = dark ? const Color(0xFFE9EAEF) : p.textPrimary;
+    return Tooltip(
+      message: "修改数字人形象",
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: ClipOval(
+          clipBehavior: Clip.antiAliasWithSaveLayer,
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+            child: Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                color: dark
+                    ? Colors.black.withValues(alpha: 0.55)
+                    : p.surface.withValues(alpha: 0.72),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: dark
+                      ? Colors.white.withValues(alpha: 0.2)
+                      : p.divider.withValues(alpha: 0.9),
+                ),
+              ),
+              child: Center(
+                child: Icon(Icons.edit_rounded, size: 13, color: color),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

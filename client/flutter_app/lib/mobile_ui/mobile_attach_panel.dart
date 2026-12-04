@@ -29,21 +29,27 @@ class MobileAttachPanel extends StatefulWidget {
   const MobileAttachPanel({
     super.key,
     required this.onCall,
+    this.agentName,
   });
 
   /// 点「打电话」时回调，由外层决定拉起哪个通话入口。
   final VoidCallback onCall;
 
+  /// 用户为 Agent 设置的名字；空串时由引导页回退到占位名 Agent。
+  final String? agentName;
+
   static Future<List<VisionWireFrame>?> show(
     BuildContext context, {
     required VoidCallback onCall,
+    String? agentName,
   }) {
     return showModalBottomSheet<List<VisionWireFrame>>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black54,
-      builder: (BuildContext sheetContext) => MobileAttachPanel(onCall: onCall),
+      builder: (BuildContext sheetContext) =>
+          MobileAttachPanel(onCall: onCall, agentName: agentName),
     );
   }
 

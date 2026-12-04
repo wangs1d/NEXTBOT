@@ -45,33 +45,48 @@ class AlignmentEngine {
     required Rect target,
     required Rect? subject,
     double horizonRadians = 0,
+    bool requireSubject = true,
+    String subjectMissingMessage = "把人物放进画面",
+    String sceneAlignedMessage = "画面很稳，可以拍",
   }) {
     if (subject == null) {
-      return const AlignmentResult(
-        isAligned: false,
-        direction: GuidanceDirection.findSubject,
-        message: "把人物放进画面",
-        progress: 0,
+      // Portrait coaching waits for a person. Scenery, food and objects have
+      // no detector at all, so they are judged on posture instead of presence.
+      if (requireSubject) {
+        return AlignmentResult(
+          isAligned: false,
+          direction: GuidanceDirection.findSubject,
+          message: subjectMissingMessage,
+          progress: 0,
+        );
+      }
+      return _evaluateWithoutSubject(
+        horizonRadians: horizonRadians,
+        alignedMessage: sceneAlignedMessage,
       );
     }
 
     final double dx = subject.center.dx - target.center.dx;
     final double dy = subject.center.dy - target.center.dy;
-    final double scale = subject.width / target.width;
+    // Both axes matter: filling a portrait's width must not crop their feet.
+    final double scale =
+        subject.width / target.width > subject.height / target.height
+            ? subject.width / target.width
+            : subject.height / target.height;
 
     final GuidanceDirection direction;
     final String message;
     if (dx < -centerTolerance) {
-      direction = GuidanceDirection.right;
-      message = "向右移动一点";
-    } else if (dx > centerTolerance) {
       direction = GuidanceDirection.left;
-      message = "向左移动一点";
+      message = "镜头向左转一点";
+    } else if (dx > centerTolerance) {
+      direction = GuidanceDirection.right;
+      message = "镜头向右转一点";
     } else if (dy < -centerTolerance) {
-      direction = GuidanceDirection.down;
+      direction = GuidanceDirection.up;
       message = "镜头抬高一点";
     } else if (dy > centerTolerance) {
-      direction = GuidanceDirection.up;
+      direction = GuidanceDirection.down;
       message = "镜头放低一点";
     } else if (scale < minScale) {
       direction = GuidanceDirection.closer;
@@ -81,10 +96,10 @@ class AlignmentEngine {
       message = "稍微退后一点";
     } else if (horizonRadians < -horizonToleranceRadians) {
       direction = GuidanceDirection.tiltRight;
-      message = "手机向右转一点";
+      message = "端平手机，让地平线放平";
     } else if (horizonRadians > horizonToleranceRadians) {
       direction = GuidanceDirection.tiltLeft;
-      message = "手机向左转一点";
+      message = "端平手机，让地平线放平";
     } else {
       return AlignmentResult(
         isAligned: true,
@@ -106,6 +121,41 @@ class AlignmentEngine {
       direction: direction,
       message: message,
       progress: (centerProgress * 0.65 + scaleProgress * 0.35).clamp(0.0, 0.96),
+    );
+  }
+
+  /// Scene mode: without a detected subject the only framing error worth
+  /// reporting is a tilted horizon.
+  AlignmentResult _evaluateWithoutSubject({
+    required double horizonRadians,
+    required String alignedMessage,
+  }) {
+    final GuidanceDirection direction;
+    final String message;
+    if (horizonRadians < -horizonToleranceRadians) {
+      direction = GuidanceDirection.tiltRight;
+      message = "端平手机，让地平线放平";
+    } else if (horizonRadians > horizonToleranceRadians) {
+      direction = GuidanceDirection.tiltLeft;
+      message = "端平手机，让地平线放平";
+    } else {
+      return AlignmentResult(
+        isAligned: true,
+        direction: GuidanceDirection.none,
+        message: alignedMessage,
+        progress: 1,
+      );
+    }
+
+    final double progress =
+        (1 - horizonRadians.abs() / (horizonToleranceRadians * 4))
+            .clamp(0.0, 0.96)
+            .toDouble();
+    return AlignmentResult(
+      isAligned: false,
+      direction: direction,
+      message: message,
+      progress: progress,
     );
   }
 }

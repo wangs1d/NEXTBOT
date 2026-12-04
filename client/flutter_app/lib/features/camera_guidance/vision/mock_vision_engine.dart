@@ -1,7 +1,7 @@
 import "package:camera/camera.dart";
 import "package:flutter/painting.dart";
 
-import "../pose_guidance.dart";
+import "../pose_snapshot.dart";
 import "../scene_guidance.dart";
 import "realtime_vision_engine.dart";
 import "vision_detection.dart";

@@ -404,8 +404,15 @@ def matte_avatar_photo(rgb: np.ndarray) -> np.ndarray:
 
 def _compute_person_mask(rgb: np.ndarray) -> np.ndarray:
     """客户端合成蒙版（uint8 H×W，255=人物）：渲染中性帧的 MODNet alpha
-    + 轻外扩羽化。头动位移多带住的像素是抠像后的中性色，与面板底
-    融为一体不可见。失败回退全 255（不透明，同旧行为）。注册期调用
+    + 轻外扩羽化。
+
+    2026-12-04 修订（手机端黑影）：外扩环里的像素是渲染帧的深色背景
+    （AVATAR_BG_FILL_RGB），旧版 dilate 9×9 + blur 13×13 让贴着轮廓一圈
+    近乎实心的深色带——底色恰好同款深底（桌面端）时隐形，底色更亮
+    （手机圆底座叠白 8% / 亮色主题）就显形成黑影。收紧为 dilate 3×3 +
+    blur 7×7，并把原图 alpha≈0 的外扩背景区 alpha 上限压到 60%：
+    头动位移 1-2px 内全保真，更大幅度时边缘半透明软过渡（轻微 ghost），
+    不再出现实心深色块。失败回退全 255（不透明，同旧行为）。注册期调用
     一次，不占帧预算。
     """
     rgb_u8 = np.ascontiguousarray(
@@ -415,8 +422,13 @@ def _compute_person_mask(rgb: np.ndarray) -> np.ndarray:
     if alpha is None:
         return np.full(rgb_u8.shape[:2], 255, dtype=np.uint8)
     m = (alpha * 255.0 + 0.5).astype(np.uint8)
-    m = cv2.dilate(m, np.ones((9, 9), np.uint8))
-    m = cv2.GaussianBlur(m, (13, 13), 0)
+    m = cv2.dilate(m, np.ones((3, 3), np.uint8))
+    m = cv2.GaussianBlur(m, (7, 7), 0)
+    # 外扩背景区（原图 alpha<0.08）alpha 上限 60%：深色带变淡变软；
+    # 人物本体（alpha≥0.08，含发丝）不受影响
+    bg_soft = np.clip(alpha / 0.08, 0.0, 1.0)
+    m = np.clip(
+        m.astype(np.float32) * (0.60 + 0.40 * bg_soft), 0, 255).astype(np.uint8)
     return m
 
 
@@ -606,7 +618,8 @@ AVATAR_CACHE_ENABLED = (os.environ.get("AVATAR_CACHE") or "1").strip().lower() \
 AVATAR_CACHE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "avatar-cache")
 # 注册算法 / 表情基 / 蒙版逻辑一改就 +1，旧缓存自动作废，避免读到过期产物。
-AVATAR_CACHE_VERSION = 1
+# v2（2026-12-04）：人物蒙版收紧羽化（修手机端黑影，见 _compute_person_mask）
+AVATAR_CACHE_VERSION = 2
 
 
 def _avatar_cache_key(avatar_path: str, params: dict) -> str | None:

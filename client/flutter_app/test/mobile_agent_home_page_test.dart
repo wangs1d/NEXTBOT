@@ -69,4 +69,41 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(MobileAgentHomePage), findsNothing);
   });
+
+  testWidgets("头像右下角有铅笔角标；点头像本体仍回上一页", (WidgetTester tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: MobileTheme.light,
+      home: Builder(
+        builder: (BuildContext ctx) => Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: () => Navigator.of(ctx).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const MobileAgentHomePage(
+                    agentName: "阿岩",
+                    previewCounts: _counts,
+                  ),
+                ),
+              ),
+              child: const Text("进入"),
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text("进入"));
+    await tester.pumpAndSettle();
+
+    // 换头像入口（2026-12-04）：头像右下角铅笔角标 + 无障碍提示。
+    expect(find.byIcon(Icons.edit_rounded), findsOneWidget);
+    expect(find.byTooltip("修改数字人形象"), findsOneWidget);
+
+    // 角标不能吃掉头像本体的手势：点头像中心（避开右下角角标）仍 = 回对话。
+    await tester.tap(
+      find.byKey(const ValueKey<String>("mobile-dh-agent-home")),
+      warnIfMissed: false,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(MobileAgentHomePage), findsNothing);
+  });
 }

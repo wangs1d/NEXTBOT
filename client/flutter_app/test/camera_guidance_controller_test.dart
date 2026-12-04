@@ -1,0 +1,251 @@
+import "dart:typed_data";
+import "dart:async";
+
+import "package:camera/camera.dart";
+// ignore: depend_on_referenced_packages
+import "package:camera_platform_interface/camera_platform_interface.dart";
+import "package:flutter/painting.dart";
+import "package:flutter_test/flutter_test.dart";
+import "package:nextbot/features/camera_guidance/camera_guidance_controller.dart";
+import "package:nextbot/features/camera_guidance/auto_composition.dart";
+import "package:nextbot/features/camera_guidance/camera_guidance_plan.dart";
+import "package:nextbot/features/camera_guidance/camera_guidance_state.dart";
+import "package:nextbot/features/camera_guidance/scene_guidance.dart";
+import "package:nextbot/features/camera_guidance/vision/realtime_vision_engine.dart";
+import "package:nextbot/features/camera_guidance/vision/vision_detection.dart";
+
+class _SequenceVisionEngine implements RealtimeVisionEngine {
+  _SequenceVisionEngine(this._detections);
+
+  final List<VisionDetection> _detections;
+  int _index = 0;
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<VisionDetection?> analyze(CameraImage frame) async {
+    final VisionDetection detection =
+        _detections[_index.clamp(0, _detections.length - 1)];
+    _index += 1;
+    return detection;
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _DeferredEngine implements RealtimeVisionEngine {
+  final Completer<VisionDetection?> result = Completer<VisionDetection?>();
+  int calls = 0;
+  @override
+  Future<void> initialize() async {}
+  @override
+  Future<VisionDetection?> analyze(CameraImage frame) {
+    calls++;
+    return result.future;
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+CameraImage _testFrame() => CameraImage.fromPlatformInterface(
+      CameraImageData(
+        format: const CameraImageFormat(ImageFormatGroup.yuv420, raw: 35),
+        height: 1,
+        width: 1,
+        planes: <CameraImagePlane>[
+          CameraImagePlane(
+            bytes: Uint8List.fromList(<int>[0]),
+            bytesPerRow: 1,
+            bytesPerPixel: 1,
+            height: 1,
+            width: 1,
+          ),
+        ],
+      ),
+    );
+
+void main() {
+  const Rect foodTarget = Rect.fromLTWH(.17, .25, .66, .50);
+  const VisionDetection food =
+      VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food);
+
+  test("honors plan stability duration and removes readiness on a missed frame",
+      () async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        plan: const CameraGuidancePlan(steps: <CameraGuidanceStep>[
+          CameraGuidanceStep(
+              title: "美食",
+              instruction: "拍细节",
+              targetRect: foodTarget,
+              subjectType: "food",
+              requiredStableMs: 1200)
+        ]),
+        visionEngine: _SequenceVisionEngine(
+            <VisionDetection>[food, food, food, VisionDetection.lost, food]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    Future<void> frameAt(int ms) async {
+      clock = DateTime(2026).add(Duration(milliseconds: ms));
+      controller.submitFrame(_testFrame());
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await frameAt(0);
+    await frameAt(800);
+    expect(controller.state.guidanceReady, isFalse);
+    await frameAt(1201);
+    expect(controller.state.guidanceReady, isTrue);
+    await frameAt(1250);
+    expect(controller.state.guidanceReady, isFalse);
+    expect(controller.state.trackingFresh, isFalse);
+    expect(controller.state.canCapture, isTrue);
+    await frameAt(1300);
+    expect(controller.state.guidanceReady, isFalse);
+    expect(controller.state.stabilityProgress, 0);
+    controller.dispose();
+  });
+
+  test("a required person cannot be satisfied by a food detection", () async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        plan: const CameraGuidancePlan(steps: <CameraGuidanceStep>[
+          CameraGuidanceStep(
+              title: "人物", instruction: "拍人物", targetRect: foodTarget)
+        ]),
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[food]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    controller.submitFrame(_testFrame());
+    await Future<void>.delayed(Duration.zero);
+    clock = clock.add(const Duration(seconds: 2));
+    controller.submitFrame(_testFrame());
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.guidanceReady, isFalse);
+    expect(controller.state.status, CameraGuidanceStatus.recognizing);
+    controller.dispose();
+  });
+
+  test(
+      "scene changes need sustained evidence and suspend auto framing meanwhile",
+      () async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[
+          const VisionDetection(
+              subjectRect: foodTarget, scene: PhotoScene.portrait),
+          food,
+          food,
+          food
+        ]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    Future<void> frameAt(int ms) async {
+      clock = DateTime(2026).add(Duration(milliseconds: ms));
+      controller.submitFrame(_testFrame());
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await frameAt(0);
+    expect(controller.state.sceneType, PhotoScene.portrait);
+    await frameAt(100);
+    expect(controller.state.sceneType, PhotoScene.portrait);
+    expect(controller.state.trackingFresh, isFalse);
+    await frameAt(500);
+    expect(controller.state.sceneType, PhotoScene.portrait);
+    await frameAt(800);
+    expect(controller.state.sceneType, PhotoScene.food);
+    expect(controller.state.targetRect, foodTarget);
+    expect(controller.state.trackingFresh, isTrue);
+    controller.dispose();
+  });
+
+  test("a lens reset drops old inference results and never queues frames",
+      () async {
+    final _DeferredEngine engine = _DeferredEngine();
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: engine, analysisInterval: Duration.zero);
+    await controller.initialize();
+    controller.submitFrame(_testFrame());
+    controller.submitFrame(_testFrame());
+    controller.submitFrame(_testFrame());
+    expect(engine.calls, 1);
+    controller.resetTracking();
+    engine.result.complete(food);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.detection, isNull);
+    expect(controller.state.trackingFresh, isFalse);
+    controller.dispose();
+  });
+
+  testWidgets("frozen streams remove readiness even if no new frame arrives",
+      (WidgetTester tester) async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[food]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    controller.submitFrame(_testFrame());
+    await tester.pump();
+    clock = clock.add(const Duration(milliseconds: 800));
+    controller.submitFrame(_testFrame());
+    await tester.pump();
+    expect(controller.state.guidanceReady, isTrue);
+    controller.submitMotion(.8);
+    expect(controller.state.guidanceReady, isFalse,
+        reason: "motion must invalidate readiness immediately");
+    clock = clock.add(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(controller.state.detection, isNull);
+    expect(controller.state.status, CameraGuidanceStatus.recognizing);
+    controller.dispose();
+  });
+
+  test("explicit free plans remain open after taking a photo", () async {
+    final CameraGuidanceController controller = CameraGuidanceController(
+        plan: CameraGuidancePlan.free,
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[food]));
+    await controller.initialize();
+    expect(controller.currentStep, isNull);
+    await controller.recordCapture();
+    expect(controller.state.status, CameraGuidanceStatus.recognizing);
+    controller.dispose();
+  });
+
+  test("clears a resolved scene blocker", () async {
+    const Rect target = Rect.fromLTWH(0.3, 0.2, 0.4, 0.6);
+    const VisionDetection blocked = VisionDetection(
+      subjectRect: target,
+      sceneSignals: SceneSignals(brightness: 0.1),
+    );
+    const VisionDetection clear = VisionDetection(
+      subjectRect: target,
+      sceneSignals: SceneSignals(),
+    );
+    final _SequenceVisionEngine engine =
+        _SequenceVisionEngine(<VisionDetection>[blocked, clear]);
+    final CameraGuidanceController controller = CameraGuidanceController(
+      visionEngine: engine,
+      analysisInterval: Duration.zero,
+      now: () => DateTime(2026, 12, 3, 12),
+    );
+
+    await controller.initialize();
+    final CameraImage frame = _testFrame();
+    controller.submitFrame(frame);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.scene, isNotNull);
+
+    controller.submitFrame(frame);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.scene, isNull);
+    controller.dispose();
+  });
+}

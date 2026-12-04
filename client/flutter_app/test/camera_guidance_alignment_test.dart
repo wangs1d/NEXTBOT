@@ -13,8 +13,9 @@ void main() {
     );
 
     expect(result.isAligned, isFalse);
-    expect(result.direction, GuidanceDirection.right);
-    expect(result.message, "向右移动一点");
+    // Moving the camera left brings a subject on the left toward the target.
+    expect(result.direction, GuidanceDirection.left);
+    expect(result.message, "镜头向左转一点");
   });
 
   test("asks the user to change distance when the subject is too small", () {

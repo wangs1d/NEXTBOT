@@ -1,7 +1,7 @@
 class StabilityTracker {
   StabilityTracker({this.requiredStable = const Duration(milliseconds: 700)});
 
-  final Duration requiredStable;
+  Duration requiredStable;
   DateTime? _stableSince;
 
   bool update({required bool aligned, required DateTime now}) {
@@ -11,11 +11,6 @@ class StabilityTracker {
     }
     _stableSince ??= now;
     return now.difference(_stableSince!) >= requiredStable;
-  }
-
-  Duration get elapsed {
-    if (_stableSince == null) return Duration.zero;
-    return DateTime.now().difference(_stableSince!);
   }
 
   double progressAt(DateTime now) {

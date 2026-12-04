@@ -36,6 +36,7 @@ import "../../core/presentation/emotion_ball_ids.dart";
 import "../../core/utils/chat_time_label.dart";
 import "../../core/utils/tool_friendly_label.dart";
 import "../../core/utils/agent_activity_label.dart";
+import "../../core/services/agent_name_store.dart";
 
 /// 输入框内图标按钮的视觉强度
 /// - muted：默认（onSurfaceVariant 色），用于次要功能
@@ -626,12 +627,14 @@ class _ChatPageState extends State<ChatPage>
     return false;
   }
 
-  /// 顶部常驻渐隐带的遮罩渐变：顶边 alpha 0 → 110px 处恢复实色
-  /// （110 ≈ 数字人浮层 84px 高 + 一点余量）。dstIn 只乘 alpha，
+  /// 顶部常驻渐隐带的遮罩渐变：顶边 alpha 0 → 132px 处恢复实色。
+  /// （2026-12-04 从 110 上调：浮层改为「头像+名字胶囊+思考小字」竖排，
+  /// 78 + 2 + 胶囊 ~29 + 3 + 小字 ~13 ≈ 125，132 留一点余量全盖住。
+  /// 旧值 110 ≈ 纯头像浮层 84px + 余量。）dstIn 只乘 alpha，
   /// 深/浅色主题行为一致；纯静态，无任何滚动状态参与。
   Shader _listTopFadeMaskShader(Rect bounds) {
     final double h = bounds.height;
-    final double fadePx = h < 180 ? h * 0.6 : 110.0;
+    final double fadePx = h < 200 ? h * 0.6 : 132.0;
     return LinearGradient(
       begin: Alignment.topCenter,
       end: Alignment.bottomCenter,
@@ -1629,6 +1632,25 @@ class _ChatPageState extends State<ChatPage>
     );
   }
 
+  /// 顶栏数字人浮层名字下方的思考/干活文案（2026-12-04 对齐手机端口径）。
+  ///
+  /// 与 [_buildAgentStatusStrip] 同源同优先级：服务端口语化进度 > 工具族
+  /// 文案 > 默认思考态；仅后台任务时兜底「N 个任务后台进行中」。
+  /// null = 没在干活 → 浮层只显示头像+名字（原样），不渲染这行小字。
+  /// 文案挂在名字下方，不再需要独立顶掉名字。
+  String? _agentWorkingLineText() {
+    final String tool = widget.currentToolName?.trim() ?? "";
+    final bool foregroundActive = widget.isAgentProcessing || tool.isNotEmpty;
+    if (!foregroundActive && widget.backgroundTaskCount <= 0) return null;
+    if (foregroundActive) {
+      final String? live = sanitizeAgentStatusLine(widget.agentStatusLine);
+      final String? toolLabel =
+          tool.isNotEmpty ? friendlyToolLabel(tool) : null;
+      return live ?? toolLabel ?? _processingStatusText();
+    }
+    return "${widget.backgroundTaskCount} 个任务后台进行中";
+  }
+
   void _showAgentProfilePopover(GlobalKey avatarKey) {
     // 头像单击 → 进入 Agent 主页。
     // 桌面宽屏由父级路由到右侧 Dock 双栏面板（聊天在左、主页在右），
@@ -1968,8 +1990,19 @@ class _ChatPageState extends State<ChatPage>
                     left: 0,
                     right: 0,
                     child: Center(
-                      child: DesktopDigitalHumanHeader(
-                        onTap: widget.onOpenDigitalHuman,
+                      // 2026-12-04 对齐手机端口径：头像在上、名字胶囊在下，
+                      // 思考/干活文案挂名字下方（不顶掉名字）。名字真值以
+                      // AgentNameStore 为准，widget.agentName 只作兜底。
+                      child: ValueListenableBuilder<String?>(
+                        valueListenable: AgentNameStore.instance.name,
+                        builder: (BuildContext context, String? storeName, _) {
+                          return DesktopDigitalHumanHeader(
+                            onTap: widget.onOpenDigitalHuman,
+                            name:
+                                (storeName ?? widget.agentName ?? "").trim(),
+                            statusText: _agentWorkingLineText(),
+                          );
+                        },
                       ),
                     ),
                   ),

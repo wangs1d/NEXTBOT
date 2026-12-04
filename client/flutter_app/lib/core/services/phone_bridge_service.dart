@@ -3,11 +3,17 @@ import "dart:convert";
 import "dart:io" show Platform;
 
 import "package:flutter/foundation.dart";
+import "package:flutter/widgets.dart";
 import "package:flutter/services.dart";
 import "package:geolocator/geolocator.dart";
+import "package:http/http.dart" as http;
 import "package:web_socket_channel/web_socket_channel.dart";
 
+import "../../features/camera_guidance/camera_guidance_page.dart";
+import "../../features/camera_guidance/camera_guidance_plan.dart";
+import "../../core/vision/vision_wire_frame.dart";
 import "../config/api_config.dart";
+import "../navigation/app_navigator.dart";
 import "phone_capture_service.dart";
 import "phone_dial_invoker.dart";
 import "phone_sms_invoker.dart";
@@ -575,8 +581,17 @@ class PhoneBridgeService {
     }
   }
 
-  /// 远程拍照：前台服务 CameraX 拍摄 → 服务端上传 → 返回 {ok, url}。
+  /// 远程拍照。
+  ///
+  /// * 带 `plan` 时走引导拍照：打开应用内取景页，按服务端下发的拍摄计划
+  ///   （docs/design/mobile-camera-agent-guidance.md §8.1）一步步引导，成片
+  ///   落手机相册后返回张数。
+  /// * 不带 `plan` 时保持原行为：前台服务 CameraX 直接拍摄并上传。
   Future<Map<String, dynamic>> _invokeCameraCapture(Map<String, dynamic> p) async {
+    final Object? rawPlan = p["plan"];
+    if (rawPlan is Map) {
+      return _invokeGuidedCapture(rawPlan.cast<String, dynamic>(), p);
+    }
     try {
       final dynamic raw = await _nativeChannel
           .invokeMethod<dynamic>(
@@ -593,6 +608,58 @@ class PhoneBridgeService {
       return <String, dynamic>{"ok": false, "error": "bad_native_result"};
     } catch (e) {
       return <String, dynamic>{"ok": false, "error": "camera_capture_exception:$e"};
+    }
+  }
+
+  Future<Map<String, dynamic>> _invokeGuidedCapture(
+    Map<String, dynamic> planJson,
+    Map<String, dynamic> params,
+  ) async {
+    final BuildContext? context = AppNavigator.context;
+    if (context == null) {
+      return <String, dynamic>{"ok": false, "error": "app_not_foreground"};
+    }
+    final CameraGuidancePlan plan;
+    try {
+      plan = CameraGuidancePlan.fromJson(planJson);
+    } catch (e) {
+      return <String, dynamic>{"ok": false, "error": "bad_plan:$e"};
+    }
+    final Uint8List? reference = await _fetchReferenceImage(
+      plan.referenceImageUrl ?? params["referenceImageUrl"]?.toString(),
+    );
+    if (!context.mounted) {
+      return <String, dynamic>{"ok": false, "error": "app_not_foreground"};
+    }
+    final List<VisionWireFrame>? frames = await CameraGuidancePage.show(
+      context,
+      plan: plan,
+      referenceImageBytes: reference,
+    );
+    if (frames == null) {
+      return <String, dynamic>{"ok": false, "error": "cancelled", "state": "cancelled"};
+    }
+    // 相机只负责帮用户把照片拍好并存进相册，不回传图片本身：
+    // 需要让 Agent 看到照片时，用户自己从相册/附件发出去。
+    return <String, dynamic>{
+      "ok": true,
+      "count": frames.length,
+      "savedToGallery": true,
+      "message": "已帮用户拍好 ${frames.length} 张，保存在手机相册里。",
+      "sessionId": plan.sessionId,
+      "planVersion": plan.planVersion,
+    };
+  }
+
+  Future<Uint8List?> _fetchReferenceImage(String? url) async {
+    if (url == null || url.isEmpty) return null;
+    try {
+      final http.Response response =
+          await http.get(Uri.parse(url)).timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) return null;
+      return response.bodyBytes;
+    } catch (_) {
+      return null;
     }
   }
 

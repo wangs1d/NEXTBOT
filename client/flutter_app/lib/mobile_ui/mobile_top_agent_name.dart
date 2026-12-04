@@ -80,3 +80,36 @@ class MobileTopAgentName extends StatelessWidget {
     );
   }
 }
+
+/// 顶栏名字下方的小字行（2026-12-04）：只承载 agent 思考/干活文案
+/// （activityLabel）。
+///
+/// 与名字胶囊同属顶栏居中组件的组成部分——名字恒常驻，思考文案挂在
+/// 名字**下方**，不再像旧口径那样顶掉名字整条隐藏。样式刻意轻：无底壳、
+/// 单行省略、muted 色，不与名字胶囊抢视觉。对话页与 Agent 专属页共用。
+class TopStatusLine extends StatelessWidget {
+  const TopStatusLine({super.key, required this.text, required this.palette});
+
+  final String text;
+  final MobilePalette palette;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      textAlign: TextAlign.center,
+      style: TextStyle(
+        fontFamily: kMobileTopBarFontFamily,
+        color:
+            dark ? Colors.white.withValues(alpha: 0.62) : palette.textMuted,
+        fontSize: 11,
+        fontWeight: FontWeight.w400,
+        letterSpacing: 0.2,
+        height: 1.1,
+      ),
+    );
+  }
+}

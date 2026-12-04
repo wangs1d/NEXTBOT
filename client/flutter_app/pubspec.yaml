@@ -49,6 +49,8 @@ dependencies:
   photo_manager: ^3.12.0
   image: ^4.13.1
   flutter_webrtc: ^1.7.0
+  mediapipe_vision: ^0.5.0
+  sensors_plus: ^7.1.1
 
 dev_dependencies:
   flutter_test:
@@ -62,6 +64,13 @@ dev_dependencies:
 # audioplayers_windows 4.4.1 从媒体线程直发平台通道事件（引擎 messenger
 # 非线程安全）→ flutter_windows.dll+0x14f37 AV 硬崩。本地 fork：
 # event_stream_handler.h 经隐藏消息窗把事件转发到平台线程后才碰 EventSink。
+hooks:
+  user_defines:
+    mediapipe_vision:
+      # Pose Landmarker Lite：33 点姿态 + 由关键点推导人物框，一个模型覆盖构图与姿态引导
+      # Object Detector：EfficientDet-Lite0（80 类 COCO），无人时识别猫/食物/杯子/书等主体
+      models: [pose_landmarker, object_detector, image_classifier]
+
 dependency_overrides:
   audioplayers_windows:
     path: third_party/audioplayers_windows-4.4.1
@@ -74,6 +83,8 @@ dependency_overrides:
 flutter:
   uses-material-design: true
   assets:
+    # MediaPipe Tasks 官方模型，构建时随包打入，运行时零下载（见 docs/design/mobile-camera-agent-guidance.md）
+    - assets/mediapipe/
     - assets/agent_avatars/
     - assets/fonts/
     # 系统托盘图标（点 X 后台驻留，见 core/services/app_tray_service.dart）

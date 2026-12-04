@@ -4,6 +4,7 @@ import "alignment_engine.dart";
 import "pose_guidance.dart";
 import "scene_guidance.dart";
 import "vision/vision_detection.dart";
+import "auto_composition.dart";
 
 enum CameraGuidanceStatus {
   initializing,
@@ -20,73 +21,101 @@ enum CameraGuidanceStatus {
 class CameraGuidanceState {
   const CameraGuidanceState({
     required this.status,
-    required this.stepIndex,
-    required this.stepCount,
-    required this.targetRect,
+    this.stepIndex = 0,
+    this.stepCount = 1,
+    this.targetRect = defaultTargetRect,
+    this.showTargetGuide = false,
     this.detection,
     this.alignment,
     this.pose,
     this.scene,
     this.stabilityProgress = 0,
     this.errorMessage,
+    this.sceneType = PhotoScene.unknown,
+    this.compositionTitle = "正在观察画面",
+    this.trackingFresh = false,
+    this.zoomAdjusting = false,
+    this.horizonRadians = 0,
   });
 
-  factory CameraGuidanceState.initial(CameraGuidanceStepData step) {
-    return CameraGuidanceState(
-      status: CameraGuidanceStatus.initializing,
-      stepIndex: 0,
-      stepCount: step.stepCount,
-      targetRect: step.targetRect,
-    );
-  }
+  /// Framing rule used when no plan is driving the session.
+  static const Rect defaultTargetRect = Rect.fromLTWH(0.29, 0.12, 0.42, 0.76);
 
   final CameraGuidanceStatus status;
+
+  /// Position in an agent-provided plan, or 0/1 for a free session.
   final int stepIndex;
   final int stepCount;
+
+  /// Where the subject should sit for the current step.
   final Rect targetRect;
+
+  /// Show the planned or automatically selected composition once identified.
+  final bool showTargetGuide;
   final VisionDetection? detection;
   final AlignmentResult? alignment;
+
+  /// Pose coaching result for a plan step that asks for a specific stance.
   final PoseGuidanceResult? pose;
   final SceneGuidanceResult? scene;
   final double stabilityProgress;
   final String? errorMessage;
+  final PhotoScene sceneType;
+  final String compositionTitle;
+  final bool trackingFresh;
+  final bool zoomAdjusting;
+  final double horizonRadians;
 
-  bool get canCapture => status == CameraGuidanceStatus.ready;
+  /// The shutter is available whenever the camera can take a picture.
+  /// Guidance never blocks a shot: a slightly off frame is still the user's
+  /// photo to take.
+  bool get canCapture =>
+      status != CameraGuidanceStatus.initializing &&
+      status != CameraGuidanceStatus.permissionDenied &&
+      status != CameraGuidanceStatus.error;
+
+  /// The coached shot is at its best moment. This only highlights the shutter,
+  /// it does not gate it.
+  bool get guidanceReady => status == CameraGuidanceStatus.ready;
 
   CameraGuidanceState copyWith({
     CameraGuidanceStatus? status,
     int? stepIndex,
     int? stepCount,
     Rect? targetRect,
+    bool? showTargetGuide,
     VisionDetection? detection,
     AlignmentResult? alignment,
     PoseGuidanceResult? pose,
     SceneGuidanceResult? scene,
     double? stabilityProgress,
     String? errorMessage,
+    bool clearPose = false,
+    bool clearScene = false,
+    bool clearDetection = false,
+    PhotoScene? sceneType,
+    String? compositionTitle,
+    bool? trackingFresh,
+    bool? zoomAdjusting,
+    double? horizonRadians,
   }) {
     return CameraGuidanceState(
       status: status ?? this.status,
       stepIndex: stepIndex ?? this.stepIndex,
       stepCount: stepCount ?? this.stepCount,
       targetRect: targetRect ?? this.targetRect,
-      detection: detection ?? this.detection,
+      showTargetGuide: showTargetGuide ?? this.showTargetGuide,
+      detection: clearDetection ? null : detection ?? this.detection,
       alignment: alignment ?? this.alignment,
-      pose: pose ?? this.pose,
-      scene: scene ?? this.scene,
+      pose: clearPose ? null : pose ?? this.pose,
+      scene: clearScene ? null : scene ?? this.scene,
       stabilityProgress: stabilityProgress ?? this.stabilityProgress,
       errorMessage: errorMessage ?? this.errorMessage,
+      sceneType: sceneType ?? this.sceneType,
+      compositionTitle: compositionTitle ?? this.compositionTitle,
+      trackingFresh: trackingFresh ?? this.trackingFresh,
+      zoomAdjusting: zoomAdjusting ?? this.zoomAdjusting,
+      horizonRadians: horizonRadians ?? this.horizonRadians,
     );
   }
-}
-
-/// Small value object used to keep the state independent from the plan type.
-class CameraGuidanceStepData {
-  const CameraGuidanceStepData({
-    required this.targetRect,
-    required this.stepCount,
-  });
-
-  final Rect targetRect;
-  final int stepCount;
 }

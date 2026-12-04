@@ -35,6 +35,10 @@ const DEFAULT_PORT = 8765;
 // 作为「刚拉起的实例还在加载」的凭据，宽限期内不重复 spawn。
 const SPAWN_GRACE_MS = 180_000;
 
+// PID 复用防线（2026-12-03）：持锁进程死后，锁里的 pid 可能被系统分配给
+// 无关进程，pidAlive 恒真 → 永远抢不到锁。锁的 ts 是心跳，超期即视为已死。
+const STALE_LOCK_MS = 5 * 60_000;
+
 const asBool = (v) => ["1", "true", "yes", "on"].includes((v ?? "").trim().toLowerCase());
 
 function config() {
@@ -157,12 +161,17 @@ function spawnInProgress() {
   return typeof lock?.spawnTs === "number" && Date.now() - lock.spawnTs < SPAWN_GRACE_MS;
 }
 
+/** 锁的 ts 是持有者心跳：过期 = 持有者已死，或锁里的 pid 已被系统复用。 */
+function lockExpired(lock) {
+  return typeof lock?.ts !== "number" || Date.now() - lock.ts > STALE_LOCK_MS;
+}
+
 /** 原子抢占 supervisor 锁；已有存活持有者时返回 false。持有者死亡 → 锁自愈可抢。 */
 function acquireSupervisorLock() {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   for (let attempt = 0; attempt < 3; attempt++) {
     const existing = readSupervisorLock();
-    if (existing && pidAlive(existing.pid)) {
+    if (existing && pidAlive(existing.pid) && !lockExpired(existing)) {
       return false;
     }
     if (existing) {
