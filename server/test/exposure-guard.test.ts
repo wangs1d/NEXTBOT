@@ -17,16 +17,15 @@ import { resetToolSearchConfigForTests } from "../src/tools/tool-search/env.js";
 
 /** 冻结快照（2026-11-20）：改常驻名单必须同步这里，评审可见 diff。 */
 const GOLDEN_CHAT = [
-  "agent", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall", "phone",
-  "profile.update", "ride_hailing", "task.cancel", "task.dispatch",
-  "task.status", "web_fetch", "web_search", "world.link",
+  "agent", "background_task", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall", "phone",
+  "profile.update", "ride_hailing", "web_fetch", "web_search",
 ];
 const GOLDEN_TASK = [
-  "agent", "brain.recall", "browser.session.list", "browser_task", "calendar", "clock.get_user_location",
+  "agent", "background_task", "brain.recall", "browser.session.list", "browser_task", "calendar", "clock.get_user_location",
   "code.read_file", "code.run", "code.write_file", "obs_recall",
-  "perception.overview", "task.cancel", "task.dispatch", "task.status", "tool_discover",
+  "tool_discover",
   "tool_invoke",
-  "web_fetch", "web_search", "world.link",
+  "web_fetch", "web_search",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();

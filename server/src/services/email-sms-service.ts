@@ -156,14 +156,28 @@ export class EmailSmsService {
       throw new Error("SMTP 未配置：请设置 OUTBOUND_SMTP_HOST / OUTBOUND_SMTP_USER / OUTBOUND_SMTP_PASS");
     }
     if (!this.transporter) {
+      // 显式超时 + 连接池：默认 connectionTimeout 是 2 分钟，SMTP 一旦挂起
+      // 会把调用方按两分钟量级拖住（2026-12-05 手机登录 16s 发码卡顿的根因）。
       this.transporter = nodemailer.createTransport({
         host: this.smtpConfig.host,
         port: this.smtpConfig.port,
         secure: this.smtpConfig.secure,
         auth: { user: this.smtpConfig.user, pass: this.smtpConfig.pass },
+        pool: true,
+        maxConnections: 2,
+        maxMessages: 50,
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 20_000,
       });
     }
     return this.transporter;
+  }
+
+  /** 释放 SMTP 连接池（进程优雅退出 / 测试清理）。 */
+  close(): void {
+    this.transporter?.close();
+    this.transporter = null;
   }
 
   /**

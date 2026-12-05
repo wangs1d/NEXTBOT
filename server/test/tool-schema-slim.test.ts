@@ -188,7 +188,7 @@ test("延迟目录工具都能被自己的别名召回（含此前零召回的�
   const deferred = COMPOSITE_CHAT_TOOLS.filter((tool) => {
     const name = tool.type === "function" ? tool.function.name : "";
     // 常驻项由可见面直接覆盖，不参与本断言。
-    return !["web_search", "web_fetch", "phone", "agent", "ride_hailing", "world.link", "calendar"].includes(name);
+    return !["web_search", "web_fetch", "phone", "agent", "ride_hailing", "calendar", "background_task"].includes(name);
   });
   const catalog = buildDeferredCatalog(COMPOSITE_CHAT_TOOLS);
   const targets = ["finance", "payment", "shopping.order.search", "shopping.order.place", "voice", "device", "aip", "world"];

@@ -310,55 +310,6 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
     },
   },
   {
-    name: "world.link",
-    description:
-      "站内好友链路：看好友/待处理申请、加好友、处理申请、给好友发消息。这是 Agent 世界里的通信方式。",
-    defaultAction: "list_friends",
-    actions: {
-      list_friends: {
-        risk: "read_only",
-        tool: "world.link.list_friends",
-        desc: "看我的好友列表",
-        keywords: ["好友列表", "有哪些好友", "谁是我的好友", "我的好友"],
-      },
-      list_requests: {
-        risk: "read_only",
-        tool: "world.link.list_friend_requests",
-        desc: "看待处理的好友申请",
-        keywords: ["好友申请", "加我好友", "谁加我", "待处理申请"],
-      },
-      send_request: {
-        risk: "write", sensitivity: "act_external", approval: "required",
-        tool: "world.link.send_friend_request",
-        desc: "加某人为好友",
-        keywords: ["加好友", "添加好友", "加个好友", "交个朋友"],
-        params: ["targetName", "message"],
-      },
-      respond_request: {
-        risk: "write", sensitivity: "act_external", approval: "required", required: ["requestId", "accept"],
-        tool: "world.link.respond_friend_request",
-        desc: "同意/拒绝申请",
-        keywords: ["同意申请", "拒绝申请", "通过申请", "接受申请"],
-        params: ["requestId"],
-      },
-      send_message: {
-        risk: "write", sensitivity: "act_external", approval: "required", required: ["content"],
-        tool: "world.link.send_message",
-        desc: "给好友发一条消息",
-        keywords: ["发消息", "回复", "告诉", "给好友", "发一句", "私信", "联系他"],
-        params: ["content"],
-      },
-    },
-    properties: {
-      targetId: { type: "string", description: "对方 id" },
-      targetName: { type: "string", description: "对方昵称（没有 id 时用）" },
-      requestId: { type: "string", description: "好友申请 id" },
-      accept: { type: "boolean", description: "true 同意，false 拒绝" },
-      message: { type: "string", description: "加好友时的附言" },
-      content: { type: "string", description: "要发送的消息正文" },
-    },
-  },
-  {
     name: "voice",
     description:
       "语音输出：把一段文字说出来，或直接以语音消息发给对方。用户要求「发语音/语音条/用语音和我说/用语音回复」时用 message（落地可见气泡）；只有明确要求「念给我听/朗读/播报」这种后台说一遍才用 speak（无气泡）。",
@@ -472,6 +423,49 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       since: { type: "string", description: "短信/通话起始时间，ISO8601" },
       until: { type: "string", description: "短信/通话结束时间，ISO8601" },
       ...ALARM_TOOL_PROPERTIES,
+    },
+  },
+  {
+    name: "background_task",
+    description:
+      "后台任务入口：预计超过约 1 分钟、多步/浏览器/代码/外部等待，或用户说「慢慢办/办完告诉我」时用 action=start，立即返回 taskId，完成后再单独汇报。",
+    defaultAction: "status",
+    actions: {
+      start: {
+        risk: "write", sensitivity: "act_internal", required: ["goal"],
+        tool: "task.dispatch",
+        desc: "排进后台并立即返回 taskId",
+        keywords: ["后台", "慢慢办", "办完告诉我", "跑一会儿", "异步", "派人去查", "先放着办"],
+        params: ["goal", "note"],
+      },
+      status: {
+        risk: "read_only",
+        tool: "task.status",
+        desc: "查进度（不传 taskId 查全部）",
+        keywords: ["进度", "怎么样了", "办到哪", "还在弄吗", "后台任务", "跑完了吗"],
+        params: ["taskId"],
+      },
+      cancel: {
+        risk: "write", sensitivity: "act_internal", required: ["taskId"],
+        tool: "task.cancel",
+        desc: "取消未完成的后台任务",
+        keywords: ["取消任务", "别办了", "算了别弄", "停止任务"],
+        params: ["taskId"],
+      },
+    },
+    properties: {
+      goal: {
+        type: "string",
+        description: "action=start：要达成的结果，用一句自包含的话写全（后台执行者看不到当前聊天上下文）",
+      },
+      note: {
+        type: "string",
+        description: "action=start：可选补充信息（时间、对象、偏好、约束）",
+      },
+      taskId: {
+        type: "string",
+        description: "status/cancel：start 返回或 status 查到的任务 id",
+      },
     },
   },
   {
@@ -629,7 +623,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   },
   {
     name: "world",
-    description: "Agent 世界接入：看在线状态、开房间、完成开放注册挑战。日常通信走 world.link。",
+    description: "Agent 世界接入：看在线状态、开房间、完成开放注册挑战。",
     defaultAction: "status",
     actions: {
       status: {

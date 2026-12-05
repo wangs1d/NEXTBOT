@@ -87,7 +87,6 @@ test("prompt 不再点名已知的四个历史断链工具名（回归锁）", (
   for (const legacy of [
     "weather.get_local",
     "market.quote",
-    "world.link.list_friends",
     "aip.dispatch",
   ]) {
     assert.ok(

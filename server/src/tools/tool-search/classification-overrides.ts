@@ -54,12 +54,6 @@ export const TOOL_CLASSIFICATION_OVERRIDES: Record<string, ToolClassificationOve
   },
 
   // ── 复合 action 覆盖（2026-11-11）：只保留防串台的负向压制 ──
-  "world.link": {
-    recallBoost: [
-      { pattern: "语音消息|发语音|朗读|播报|念给我听", weight: -0.2 },
-    ],
-    reason: "站内通信入口；压掉 voice 对『消息』二字的字面抢占（仅负向护栏）",
-  },
   voice: {
     recallBoost: [
       { pattern: "好友|加好友|好友申请|回复好友消息", weight: -0.2 },
@@ -90,7 +84,7 @@ export const TOOL_CLASSIFICATION_OVERRIDES: Record<string, ToolClassificationOve
     recallBoost: [
       { pattern: "好友消息|加好友|发消息", weight: -0.18 },
     ],
-    reason: "Agent 世界接入入口；日常通信归 world.link（仅负向护栏）",
+    reason: "Agent 世界接入入口；好友通信能力已下线（仅负向护栏）",
   },
 };
 

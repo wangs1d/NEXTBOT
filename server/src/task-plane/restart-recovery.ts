@@ -35,6 +35,8 @@ export type TaskDispatchPort = {
       goal: string;
       source?: string;
       restartCount?: number;
+      /** 自动转后台的原始工具调用：重启后按原调用重派 */
+      directToolCall?: { name: string; args: Record<string, unknown> };
     },
   ): string | null;
 };
@@ -116,6 +118,7 @@ export function recoverInterruptedTasks(
             goal: rec.goal,
             source: "task.restart",
             restartCount: restartCount + 1,
+            ...(rec.directToolCall ? { directToolCall: rec.directToolCall } : {}),
           }) ?? null;
       } catch {
         restartedTaskId = null;

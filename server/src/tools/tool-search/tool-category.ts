@@ -182,7 +182,7 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
   },
   {
     name: "world",
-    summary: "Agent World 注册/房间/好友联络（world.link.*）",
+    summary: "Agent World 注册/房间/世界状态（world.*）",
     prefixes: ["world.", "world"],
     secondaryTools: [],
   },

@@ -35,12 +35,11 @@ const { streamCompletionWithTools, selectForegroundCapabilityToolAdditions } = a
 const { resolveChatToolPlanForStream } = await import("../src/external-model/resolve-chat-tools.js");
 const { buildLaneCoreTools, toolsMatchingCapabilityBeam } = await import("../src/external-model/lane-tool-sets.js");
 const { ToolRegistry } = await import("../src/tools/tool-registry.js");
-const { TASK_DISPATCH_TOOL_DEFINITION } = await import("../src/tools/task-dispatch-tool.js");
 const { recordTurnTrace, summarizeTurnTraces } = await import("../src/external-model/turn-trace.js");
 import type { TurnTraceRecord } from "../src/external-model/turn-trace.js";
 import OpenAI from "openai";
 
-const corpus: any[] = [...getBuiltinAgentChatTools(), TASK_DISPATCH_TOOL_DEFINITION];
+const corpus: any[] = [...getBuiltinAgentChatTools()];
 
 const registry = new ToolRegistry() as any;
 registry.register("search_web", async (input: any) => ({
@@ -111,11 +110,11 @@ console.info = (...args: unknown[]) => {
 const chatPlanStatic = () =>
   resolveChatToolPlanForStream(undefined, {
     toolExposureProfile: "explicit",
-    chatToolsBuiltin: buildLaneCoreTools("chat", corpus, [TASK_DISPATCH_TOOL_DEFINITION]),
+    chatToolsBuiltin: buildLaneCoreTools("chat", corpus),
     chatToolsExtra: corpus,
   } as any);
 function taskPlanStatic(capabilities?: string[]) {
-  const core = buildLaneCoreTools("task", corpus, [TASK_DISPATCH_TOOL_DEFINITION]);
+  const core = buildLaneCoreTools("task", corpus);
   const coreNames = new Set(core.map((t: any) => t.function?.name));
   const beam = toolsMatchingCapabilityBeam(corpus, capabilities).filter(
     (t: any) => !coreNames.has(t.function?.name),

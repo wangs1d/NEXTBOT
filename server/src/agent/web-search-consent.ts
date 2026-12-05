@@ -79,7 +79,7 @@ export function filterMediaModalityTools(
     : /^(search_videos|video\.(find|grab))$/;
   // 委派/后台任务工具也收起：纯媒体请求是前台一次检索的事，模型不该把它
   // 转成 task.dispatch 后台任务（真机实测：模型会派后台然后正文说"数据太少"）。
-  const delegationRe = /^task\.(dispatch|status|cancel)$/;
+  const delegationRe = /^(task\.(dispatch|status|cancel)|background_task)$/;
   return tools.filter((t) => {
     const name = ("function" in t ? t.function?.name : "") ?? "";
     return !dropRe.test(name) && !delegationRe.test(name);

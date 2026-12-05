@@ -26,7 +26,6 @@ const EXTERNAL_TOOL_PREFIXES: string[] = [
   "phone.dial", // 真实拨号外呼
   "phone.call_user", // 代拨电话给用户联系人
   "message.send", // 代发消息（旧族）
-  "world.link.send_message", // 站内消息直达他人
   "wallet.pay", // 资金支出
   "payment.", // 支付族
   // alipay 支付/绑卡族（query-payment / check-wallet / merchant-list 是只读，不列）
@@ -69,10 +68,6 @@ export function classifyToolSensitivity(
     if (["sms_list", "call_log", "alarm_list"].includes(action)) return "read";
   }
   if (["phone.sms_list", "phone.call_log", "alarm.list"].includes(name)) return "read";
-  if (name === "world.link") {
-    if (["send_message", "send_friend_request", "respond_friend_request"].includes(action)) return "act_external";
-    if (["list_friends", "list_requests"].includes(action)) return "read";
-  }
   if (name === "voice") {
     if (action === "message") return "act_external";
   }

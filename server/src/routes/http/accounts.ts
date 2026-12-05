@@ -143,22 +143,39 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     const email = normalizeEmailLikeActor(parsed.data.email);
     let result: OtpIssueResult;
     try {
+      // 发码不等待 SMTP：验证码先落内存并立即返回，邮件在后台投递。
+      // 此前同步 await 让 QQ 邮箱偶发的 SMTP 挂起（实测 16s）直接变成
+      // 手机端 15s 超时/一直转圈；异步化后 HTTP 耗时不再受外部邮箱影响。
+      // 投递失败会回滚 60s 冷却并向用户保留重发机会（见 EmailOtpService）。
       result = await emailOtpService.issue(email, {
         ip: request.ip,
+        background: true,
+        onDeliverError: (e) => {
+          console.error(
+            `[accounts] OTP 邮件投递失败 email=${email} ip=${request.ip}:`,
+            e instanceof Error ? e.message : e,
+          );
+        },
         deliver: async (to, code) => {
-          const sent = await emailSmsService.sendEmail({
-            to,
-            subject: `NEXTBOT 登录验证码：${code}`,
-            body: `你的 NEXTBOT 登录验证码是 ${code}，10 分钟内有效。若非本人操作，请忽略本邮件。`,
-            html: otpEmailHtml(code, 10),
-          });
-          if (!sent.ok) throw new Error(sent.error);
+          let lastError = "验证码邮件发送失败";
+          // 一次重试只针对网络类瞬时失败；认证/地址类错误立即放弃。
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const sent = await emailSmsService.sendEmail({
+              to,
+              subject: `NEXTBOT 登录验证码：${code}`,
+              body: `你的 NEXTBOT 登录验证码是 ${code}，10 分钟内有效。若非本人操作，请忽略本邮件。`,
+              html: otpEmailHtml(code, 10),
+            });
+            if (sent.ok) return;
+            lastError = sent.error;
+            if (!sent.retryable) break;
+            await new Promise((resolve) => setTimeout(resolve, 800));
+          }
+          throw new Error(lastError);
         },
       });
     } catch (e) {
-      // 发码失败（SMTP 凭据/网络）：不锁冷却，用户改后可立即重试
-      // 静默吞掉 SMTP 错误会导致「发送失败」无法归因（2026-10-08 手机端
-      // 发码失败排查时发现日志完全缺失），此处必须打出底层错误。
+      // 同步阶段异常（非投递失败）：同样打出底层错误便于归因。
       console.error(
         `[accounts] OTP 发码失败 email=${email} ip=${request.ip}:`,
         e instanceof Error ? e.message : e,

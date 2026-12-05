@@ -63,10 +63,21 @@ export class EmailOtpService {
   /**
    * 签发验证码并交付（deliver 由调用方注入：路由层负责真正发邮件，
    * 便于测试注入假通道）。限频不通过时返回 ok:false。
+   *
+   * `background: true` 时本方法在校验/记冷却后立即返回，投递在后台进行。
+   * 投递失败会回滚本次冷却（用户可立刻重发），并通过 `onDeliverError`
+   * 交给调用方记日志——HTTP 请求不再被外部 SMTP 的抖动拖住。
    */
   async issue(
     rawEmail: string,
-    opts: { ip?: string; deliver: (email: string, code: string) => Promise<void> },
+    opts: {
+      ip?: string;
+      deliver: (email: string, code: string) => Promise<void>;
+      /** true = 不等待投递结果（路由发码用）；false/缺省 = 等待（单测与既有调用） */
+      background?: boolean;
+      /** 后台投递失败回调（记录底层错误；不影响已返回的响应） */
+      onDeliverError?: (e: unknown) => void;
+    },
   ): Promise<OtpIssueResult> {
     this.prune();
     const email = EmailOtpService.normalize(rawEmail);
@@ -112,12 +123,36 @@ export class EmailOtpService {
       this.ipSends.set(opts.ip, [...(this.ipSends.get(opts.ip) ?? []), now]);
     }
 
-    try {
-      await opts.deliver(email, code);
-    } catch (e) {
-      // 发送失败：保留记录但立刻可重试（不锁冷却），避免凭据故障把用户锁死
-      next.sentAt = next.sentAt.slice(0, -1);
-      throw e;
+    // 投递失败时回滚本次冷却：否则用户看到「发送失败」后重试会被 429 拦住，
+    // 或后台投递失败但客户端已收到 200、60 秒内无法重发。
+    const rollbackCooldown = (): void => {
+      const current = this.byEmail.get(email);
+      if (current && current.code === code) {
+        current.sentAt = current.sentAt.filter((t) => t !== now);
+        if (current.sentAt.length === 0) this.byEmail.delete(email);
+      }
+      if (opts.ip) {
+        const stamps = this.ipSends.get(opts.ip);
+        if (stamps) {
+          const remain = stamps.filter((t) => t !== now);
+          if (remain.length === 0) this.ipSends.delete(opts.ip);
+          else this.ipSends.set(opts.ip, remain);
+        }
+      }
+    };
+    const delivery = Promise.resolve().then(() => opts.deliver(email, code));
+    if (opts.background) {
+      void delivery.catch((e) => {
+        rollbackCooldown();
+        opts.onDeliverError?.(e);
+      });
+    } else {
+      try {
+        await delivery;
+      } catch (e) {
+        rollbackCooldown();
+        throw e;
+      }
     }
 
     return {

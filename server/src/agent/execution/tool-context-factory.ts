@@ -52,6 +52,18 @@ export type ToolContextFactoryDeps = {
   getBrainCenter: () => BrainCenter | null;
   /** 敏感工具（金额/不可逆）守卫：持久幂等回放 + 审计落盘（bootstrap 注入，缺省不启用） */
   toolCallGuard?: ToolCallGuard;
+  /**
+   * 工具级后台配置（2026-12-05）：命中长工具的原始调用直接转后台执行。
+   * 返回 taskId 表示已接管；工具循环据此回执 queued，不再内联执行。
+   */
+  dispatchBackgroundTool?: (input: {
+    actorId: string;
+    sessionId?: string;
+    chatUserMessageId?: string;
+    userText?: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => { taskId: string } | null;
 };
 
 export type ToolContextCallbacks = {
@@ -72,6 +84,16 @@ export class ToolContextFactory {
         return (await this.deps.toolRegistry.checkCallable(name, this.toToolContext(base))).ok;
       },
       executeTool: (name, args, extras) => this.execute(name, args, base, extras?.signal),
+      dispatchBackgroundTool: this.deps.dispatchBackgroundTool
+        ? (input) =>
+            this.deps.dispatchBackgroundTool!({
+              ...input,
+              actorId: base.actorId,
+              sessionId: base.sessionId,
+              ...(base.chatUserMessageId ? { chatUserMessageId: base.chatUserMessageId } : {}),
+              ...(base.userText ? { userText: base.userText } : {}),
+            })
+        : undefined,
       onToolExecuteStart: callbacks.onToolExecuteStart,
       onAgentStatusLine: callbacks.onAgentStatusLine,
       onToolExecuted: callbacks.onToolExecuted,

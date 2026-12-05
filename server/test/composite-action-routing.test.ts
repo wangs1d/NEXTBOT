@@ -64,12 +64,6 @@ const CASES: Case[] = [
   { tool: "web_fetch", action: "inspect", query: "这个网页说了什么 https://example.com", args: { url: "https://example.com", question: "报名时间" } },
   { tool: "web_fetch", action: "navigate", query: "在这个网站里找一下报名入口 https://example.com", args: { url: "https://example.com", goal: "报名" } },
   { tool: "web_fetch", action: "raw", query: "调用这个接口拿数据 https://api.example.com", args: { url: "https://api.example.com", method: "POST", body: { a: 1 } } },
-  // world.link
-  { tool: "world.link", action: "list_friends", query: "看看我有哪些好友", args: {} },
-  { tool: "world.link", action: "list_requests", query: "看看待处理的好友申请", args: {}, infer: false },
-  { tool: "world.link", action: "send_request", query: "帮我加个好友", args: { targetName: "小满" } },
-  { tool: "world.link", action: "respond_request", query: "同意这个人的好友申请", args: { requestId: "r1", accept: true } },
-  { tool: "world.link", action: "send_message", query: "给好友发消息", args: { targetId: "u1", content: "在吗" } },
   // voice
   { tool: "voice", action: "speak", query: "把这段话念给我听", args: { text: "晚安" } },
   { tool: "voice", action: "message", query: "发一条语音消息给他", args: { action: "message", text: "晚安", targetId: "u1" }, infer: false },

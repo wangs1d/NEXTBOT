@@ -39,9 +39,7 @@ const NON_PROMOTABLE_NAMES: ReadonlySet<string> = new Set([
   "tool_describe",
   "obs_recall",
   "agent",
-  "task.dispatch",
-  "task.status",
-  "task.cancel",
+  "background_task",
 ]);
 
 type ActorPromotionState = Map<string, number[]>; // toolName → 成功调用时间戳数组

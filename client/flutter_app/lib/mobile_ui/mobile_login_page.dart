@@ -251,8 +251,15 @@ class _AuthCardState extends State<_AuthCard> {
   final TextEditingController _code = TextEditingController();
   final FocusNode _codeFocus = FocusNode();
 
-  /// 正在请求（发码/提交）。
+  /// 正在提交登录/注册。
   bool _busy = false;
+
+  /// 正在请求验证码。与 [_busy] 分开：发码时主登录按钮不再跟着转圈，
+  /// 避免用户误以为「登录卡住了」。
+  bool _otpBusy = false;
+
+  /// 任一请求进行中：输入框与模式切换统一禁用。
+  bool get _locked => _busy || _otpBusy;
 
   /// 验证码重发倒计时（秒；>0 时按钮禁用）。
   int _countdown = 0;
@@ -309,7 +316,12 @@ class _AuthCardState extends State<_AuthCard> {
     });
   }
 
-  /// 步骤 1：获取验证码。发码前先探一次账号是否存在，把走错门的人送到对的地方。
+  /// 步骤 1：获取验证码。
+  ///
+  /// 不再先串行探测账号是否存在：那次往返会把发码等待时间翻倍，而
+  /// `/accounts/login` 与 `/accounts/register` 在提交阶段本来就会用
+  /// ACCOUNT_NOT_FOUND / ACCOUNT_EXISTS 给出准话，届时自动切模式即可
+  ///（验证码与邮箱绑定，切换后仍然有效）。
   Future<void> _requestOtp() async {
     final String email = _email.text.trim().toLowerCase();
     if (!EmailLoginApi.isValidEmail(email)) {
@@ -317,28 +329,17 @@ class _AuthCardState extends State<_AuthCard> {
       return;
     }
     setState(() {
-      _busy = true;
+      _otpBusy = true;
       _message = null;
     });
-    // 探测失败（null）不拦人：照常发码，走到提交那一步服务端还会给准话
-    final bool? registered = await widget.api.checkRegistered(email);
-    if (!mounted) return;
-    String? switchNote;
-    if (registered == false && _isLogin) {
-      _switchMode(_AuthMode.register, "这个邮箱还没有账号，验证后填个名称就能创建");
-      switchNote = _message;
-    } else if (registered == true && !_isLogin) {
-      _switchMode(_AuthMode.login, "这个邮箱已注册，验证后直接登录");
-      switchNote = _message;
-    }
     final EmailLoginResult r = await widget.api.startOtp(email);
     if (!mounted) return;
-    setState(() => _busy = false);
+    setState(() => _otpBusy = false);
     if (r.ok) {
       _startCountdown(r.retryAfterSeconds ?? 60);
       _codeFocus.requestFocus();
       _showMessage(
-        switchNote ?? "验证码已发送到 $email，请查收（可能在垃圾箱）",
+        "验证码已发送到 $email，请查收（可能在垃圾箱）",
         error: false,
       );
       return;
@@ -483,7 +484,7 @@ class _AuthCardState extends State<_AuthCard> {
                 controller: _email,
                 hint: "you@example.com",
                 keyboardType: TextInputType.emailAddress,
-                enabled: !_busy,
+                enabled: !_locked,
               ),
               // ── 名称（仅注册：落账号 displayName，开场白用它称呼用户）──
               if (!_isLogin) ...<Widget>[
@@ -500,7 +501,7 @@ class _AuthCardState extends State<_AuthCard> {
                 _buildField(
                   controller: _name,
                   hint: "怎么称呼你，如：阿哲",
-                  enabled: !_busy,
+                  enabled: !_locked,
                 ),
               ],
               // ── 验证码（OTP 闸关闭时隐藏）──
@@ -523,7 +524,7 @@ class _AuthCardState extends State<_AuthCard> {
                     FilteringTextInputFormatter.digitsOnly,
                     LengthLimitingTextInputFormatter(6),
                   ],
-                  enabled: !_busy,
+                  enabled: !_locked,
                   focusNode: _codeFocus,
                   suffix: _buildOtpSuffix(),
                 ),
@@ -567,7 +568,7 @@ class _AuthCardState extends State<_AuthCard> {
                 width: double.infinity,
                 height: 44,
                 child: FilledButton(
-                  onPressed: _busy ? null : _submit,
+                  onPressed: _locked ? null : _submit,
                   style: FilledButton.styleFrom(
                     backgroundColor: Colors.white,
                     disabledBackgroundColor: const Color(0xFF2E2E2E),
@@ -600,7 +601,7 @@ class _AuthCardState extends State<_AuthCard> {
               // ── 模式切换（登录⇄注册）──
               Center(
                 child: TextButton(
-                  onPressed: _busy
+                  onPressed: _locked
                       ? null
                       : () => _switchMode(
                             _isLogin ? _AuthMode.register : _AuthMode.login,
@@ -675,7 +676,7 @@ class _AuthCardState extends State<_AuthCard> {
     return Padding(
       padding: const EdgeInsets.only(left: 4, right: 8),
       child: OutlinedButton(
-        onPressed: (_busy || cooling) ? null : _requestOtp,
+        onPressed: (_locked || cooling) ? null : _requestOtp,
         style: OutlinedButton.styleFrom(
           foregroundColor: _textPrimary,
           side: BorderSide(
@@ -687,7 +688,13 @@ class _AuthCardState extends State<_AuthCard> {
           padding: const EdgeInsets.symmetric(horizontal: 10),
           textStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
         ),
-        child: Text(cooling ? "重新发送($_countdown s)" : "获取验证码"),
+        child: Text(
+          _otpBusy
+              ? "发送中…"
+              : cooling
+                  ? "重新发送($_countdown s)"
+                  : "获取验证码",
+        ),
       ),
     );
   }

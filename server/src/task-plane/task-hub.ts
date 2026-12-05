@@ -50,6 +50,11 @@ export type TaskPlaneRecord = {
    * 防止"每次重启都杀掉重跑中的任务"形成无限循环。
    */
   restartCount?: number;
+  /**
+   * 自动转后台的工具调用（2026-12-05）：工具级后台配置命中时，后台直接执行
+   * 这次原始工具调用（不再走一遍 LLM 重新决策）。重启恢复按原调用重派。
+   */
+  directToolCall?: { name: string; args: Record<string, unknown> };
 };
 
 const TERMINAL_RETENTION_MS = 10 * 60_000;
@@ -209,6 +214,8 @@ export class TaskHub {
     quiet?: boolean;
     /** 自动重跑代数：重启恢复重派时由 restart-recovery 传入（上一代 +1） */
     restartCount?: number;
+    /** 自动转后台的原始工具调用（见 TaskPlaneRecord.directToolCall） */
+    directToolCall?: { name: string; args: Record<string, unknown> };
   }): TaskPlaneRecord {
     const now = Date.now();
     const record: TaskPlaneRecord = {
@@ -218,6 +225,7 @@ export class TaskHub {
       goal: input.goal,
       ...(input.quiet ? { quiet: true } : {}),
       ...(input.restartCount && input.restartCount > 0 ? { restartCount: input.restartCount } : {}),
+      ...(input.directToolCall ? { directToolCall: input.directToolCall } : {}),
       state: "running",
       startedAt: now,
       updatedAt: now,

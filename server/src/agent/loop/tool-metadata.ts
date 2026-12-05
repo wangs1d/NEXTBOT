@@ -87,7 +87,6 @@ const TOOL_TO_CATEGORY: Record<string, ToolCategory> = {
   "ride_hailing": "life",
   // 复合工具（细分入口已收编进各自 action）
   agent: "agent",
-  "world.link": "world",
   world: "world",
   proactivity: "proactivity",
   device: "device",

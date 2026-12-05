@@ -23,6 +23,15 @@ type ToolIntentMetadataFile = {
 
 const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
   {
+    exact: "background_task",
+    metadata: {
+      aliases: ["后台任务", "放到后台", "慢慢办", "办完告诉我", "不着急", "异步处理", "后台查", "后台跑"],
+      examples: ["这个慢慢办，办完告诉我", "放到后台查一下再回我", "后台任务进度怎么样了", "算了别办了"],
+      negativeAliases: ["现在就要答案", "马上告诉我", "一句话回答"],
+      negativeExamples: ["现在几点", "今天天气怎么样"],
+    },
+  },
+  {
     prefix: "shopping.",
     metadata: {
       aliases: ["shopping", "buy", "compare prices", "product recommendation", "购物", "比价", "推荐商品", "查订单", "订单状态"],
@@ -225,15 +234,6 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
   },
   // ── 复合 action 覆盖（2026-11-11）：细分名收编后，各 action 的用户口语
   //    必须还能命中复合入口，否则模型看到的是空召回。──
-  {
-    exact: "world.link",
-    metadata: {
-      aliases: ["好友", "好友列表", "我的好友", "加好友", "添加好友", "好友申请", "谁加我", "发消息", "回复好友", "给好友", "私信", "发一句"],
-      examples: ["给好友发消息", "回复好友消息", "看看我有哪些好友", "同意他的好友申请"],
-      negativeAliases: ["语音消息", "朗读", "播报"],
-      negativeExamples: ["把这段话念给我听"],
-    },
-  },
   {
     exact: "agent",
     metadata: {

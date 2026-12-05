@@ -48,9 +48,7 @@ const { getRuntimeKernel } = await import("../src/agent/runtime-kernel.js");
 const { claimsWebSearch } = await import("../src/agent/realtime-search-query.js");
 const { buildLaneCoreTools } = await import("../src/external-model/lane-tool-sets.js");
 const { getBuiltinAgentChatTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
-const { TASK_DISPATCH_TOOL_DEFINITION } = await import("../src/tools/task-dispatch-tool.js");
-const { TASK_CANCEL_TOOL_DEFINITION, TASK_STATUS_TOOL_DEFINITION } = await import("../src/tools/task-plane-tools.js");
-const { PERCEPTION_OVERVIEW_TOOL_DEFINITION } = await import("../src/tools/perception-tools.js");
+// task.* / perception.overview 的 schema 已并入统一内置工具集（background_task 复合入口），不再单独注入。
 const { ToolRegistry } = await import("../src/tools/tool-registry.js");
 const { InfoHubService } = await import("../src/services/info-hub-service.js");
 const { UpstreamSearchService } = await import("../src/services/upstream-search-service.js");
@@ -118,7 +116,7 @@ function buildToolContext() {
   }));
   // 其余 Core 工具（钱包/消息/日程/派发等）本台架不接执行器：明确报错而非静默假成功
   const stub = async (name: string) => ({ ok: false, result: { error: `eval-harness: ${name} 未接执行器` } });
-  for (const name of ["calendar", "brain.recall", "agent.query_capabilities", "task.dispatch", "task.status", "task.cancel", "phone.ensure_my_number", "phone.virtual_call", "world.link.send_message", "fetch_web", "deep_search", "search_videos"]) {
+  for (const name of ["calendar", "brain.recall", "agent.query_capabilities", "task.dispatch", "task.status", "task.cancel", "phone.ensure_my_number", "phone.virtual_call", "fetch_web", "deep_search", "search_videos"]) {
     registry.register(name, stub.bind(null, name));
   }
   const calls: Array<{ name: string; ok: boolean }> = [];
@@ -154,12 +152,7 @@ async function main(): Promise<void> {
   const identity = kernel.buildSessionSystem() ?? "";
   const systemPrompt = [identity, guidance].filter(Boolean).join("\n\n");
 
-  const tools = buildLaneCoreTools("chat", getBuiltinAgentChatTools() as any, [
-    TASK_DISPATCH_TOOL_DEFINITION,
-    TASK_STATUS_TOOL_DEFINITION,
-    TASK_CANCEL_TOOL_DEFINITION,
-    PERCEPTION_OVERVIEW_TOOL_DEFINITION,
-  ] as any);
+  const tools = buildLaneCoreTools("chat", getBuiltinAgentChatTools() as any);
   // 旧世界基线：工具描述同步回退（新世界 = 新指导语 + 新描述，单一变量是本次改造）
   const worldTools = guidanceMode === "old"
     ? tools.map((t: any) =>

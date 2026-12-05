@@ -57,7 +57,6 @@ export const RESIDENT_TOOLS: readonly ResidentTool[] = [
   // ── 对话高频单步动作 ──
   { name: "calendar", lanes: ["chat", "task"], note: "日程/提醒唯一入口" },
   { name: "phone", lanes: ["chat"], note: "手机号查询（口语召回不稳，进目录即嘴硬“没权限”）" },
-  { name: "world.link", lanes: ["chat", "task"], note: "Agent World 链接" },
   { name: "profile.update", lanes: ["chat"], note: "用户画像自编辑（进目录模型会忘记搜、谎称已记）" },
 
   // ── 时点性刚需（写操作例外）──
@@ -68,10 +67,11 @@ export const RESIDENT_TOOLS: readonly ResidentTool[] = [
   },
 
   // ── 任务车道执行主力 ──
-  { name: "task.dispatch", lanes: ["chat", "task"], note: "任务派发" },
-  { name: "task.status", lanes: ["chat", "task"], note: "任务状态" },
-  { name: "task.cancel", lanes: ["chat", "task"], note: "任务取消" },
-  { name: "perception.overview", lanes: ["task"], note: "感知总览" },
+  {
+    name: "background_task",
+    lanes: ["chat", "task"],
+    note: "后台任务统一入口（start/status/cancel）：长任务派发与完成回灌的唯一对话面出口",
+  },
   { name: "browser.session.list", lanes: ["task"], note: "后台浏览器会话" },
   { name: "code.run", lanes: ["task"], note: "代码执行" },
   { name: "code.write_file", lanes: ["task"], note: "写文件" },

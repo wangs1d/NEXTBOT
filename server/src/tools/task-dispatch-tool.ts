@@ -33,15 +33,7 @@ export const TASK_DISPATCH_TOOL_DEFINITION: ChatCompletionTool = {
   function: {
     name: "task.dispatch",
     description:
-      "把**确实需要后台长时间跑**的复杂任务派出去：多步串联、需要轮询等待外部状态、" +
-      "用户明确要求「慢慢办、办完告诉我」的代办事项。\n" +
-      "只在一种情况下用它：这一次调用拿不到结果，而且用户能接受稍后才拿到。\n" +
-      "不要用于：一次工具调用就能当场回答的问题（新闻、价格、比分、天气、位置、" +
-      "日程查询、找张图）——直接调对应的专用工具，本轮就把答案给用户。" +
-      "不要用于：任何有专用工具可用的单步动作。" +
-      "不要用于：只是为了显得在办事而把活转手。\n" +
-      "注意：调用后任务只是排进队列，用户要的答案此刻并不存在，" +
-      "不要把它当成已经办完。",
+      "后台任务派发：预计超过约 1 分钟、多步/浏览器/代码/外部等待，或用户说「慢慢办/办完告诉我」时调用，把任务排进后台并立即返回 taskId；完成后再单独汇报。",
     parameters: {
       type: "object",
       properties: {
@@ -52,7 +44,7 @@ export const TASK_DISPATCH_TOOL_DEFINITION: ChatCompletionTool = {
         },
         note: {
           type: "string",
-          description: "可选补充信息：时间、对象、偏好等执行时需要的细节",
+          description: "可选补充信息：时间、对象、偏好、约束等执行时需要的细节",
         },
       },
       required: ["goal"],

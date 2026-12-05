@@ -110,6 +110,15 @@ function extractCode(mail: CapturedMail): string {
   return m[1];
 }
 
+/** 发码已改为后台投递：等待 mock SMTP 真正收到邮件，而不是假设 inject 返回时已送达。 */
+async function waitFor(cond: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error("等待条件超时");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 // ── 装配 ──
 
 const accountService = new AgentAccountService();
@@ -117,6 +126,8 @@ await accountService.load();
 const otpService = new EmailOtpService();
 
 const openSmtpServers: Array<{ close: () => void }> = [];
+/** 连接池实例：after 时显式关闭，否则池内 socket 会拖住测试进程。 */
+const openSmtpServices: Array<{ close: () => void }> = [];
 
 async function buildDeps(otpOn: boolean): Promise<HttpRouteDeps> {
   if (!otpOn) {
@@ -130,6 +141,7 @@ async function buildDeps(otpOn: boolean): Promise<HttpRouteDeps> {
   const emailSmsService = new EmailSmsService({
     smtp: { host: "127.0.0.1", port: smtp.port, secure: false, user: "bot@test", pass: "x", from: "NEXTBOT <bot@test>" },
   });
+  openSmtpServices.push(emailSmsService);
   (buildDeps as unknown as { _smtp?: ReturnType<typeof startMockSmtp> })._smtp = smtp;
   return {
     agentAccountService: accountService,
@@ -219,7 +231,7 @@ test("OTP 闸开启：无码/错码拒绝 → 正确码放行 → 重放拒绝�
   });
   assert.equal(start.statusCode, 200);
   const mails = (buildDeps as unknown as { _smtp: { mails: CapturedMail[] } })._smtp.mails;
-  assert.equal(mails.length, 1);
+  await waitFor(() => mails.length >= 1);
   assert.ok(mails[0].to.includes("otp-user@example.com"), "收件人是归一后的邮箱");
   // 验证码直读服务（邮件正文是 MIME 编码，不在原始报文里做脆弱解析）
   const code = otpService.peekCodeForTest("otp-user@example.com");
@@ -270,6 +282,7 @@ test("OTP 闸开启：无码/错码拒绝 → 正确码放行 → 重放拒绝�
   assert.equal(start2.statusCode, 200);
   void sent2;
   const mails2 = (buildDeps as unknown as { _smtp: { mails: CapturedMail[] } })._smtp.mails;
+  await waitFor(() => mails2.length >= 2);
   assert.ok(mails2[mails2.length - 1].to.includes("otp-user@example.com"));
   const code2 = otpService.peekCodeForTest("otp-user@example.com");
   assert.ok(code2);
@@ -357,6 +370,7 @@ test("OTP 闸由 OUTBOUND_SMTP_* 环境变量驱动（生产构造路径）", as
   process.env.OUTBOUND_SMTP_FROM = "NEXTBOT <probe@test>";
   try {
     const envDriven = new EmailSmsService();
+    openSmtpServices.push(envDriven);
     assert.equal(envDriven.isEmailEnabled(), true, "env 凭据齐备即启用");
 
     const deps = {
@@ -389,6 +403,9 @@ test("OTP 闸由 OUTBOUND_SMTP_* 环境变量驱动（生产构造路径）", as
   }
 });
 
-test.after(() => {
+test.after(async () => {
+  // 先等后台投递收尾，再释放连接池，最后关 mock SMTP。
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  for (const s of openSmtpServices) s.close();
   for (const s of openSmtpServers) s.close();
 });

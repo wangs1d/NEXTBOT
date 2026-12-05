@@ -491,6 +491,14 @@ export type ChatToolExecutionContext = {
   onAgentStatusLine?: (line: string) => void;
   onToolExecuteStart?: (info: ToolExecuteStartInfo) => void;
   onToolExecuted?: (info: ToolExecutedInfo) => void;
+  /**
+   * 工具级后台配置（2026-12-05）：命中长工具时把「原始工具调用」直接转后台执行。
+   * 返回 taskId 表示已接管；工具循环回执 queued，不再内联等待。
+   */
+  dispatchBackgroundTool?: (input: {
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => { taskId: string } | null;
 };
 
 /**

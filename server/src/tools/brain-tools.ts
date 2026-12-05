@@ -42,26 +42,6 @@ export const BRAIN_OBSERVE_USER_TOOL: ChatCompletionTool = {
   },
 };
 
-/** brain.look —— 截屏查看 */
-export const BRAIN_LOOK_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "brain.look",
-    description:
-      "截屏查看：截取屏幕画面并可选生成文字描述。当需要看到用户屏幕内容、或进行视觉操控前的环境感知时调用。",
-    parameters: {
-      type: "object",
-      properties: {
-        regionX: { type: "number", description: "截屏区域左上角 x 坐标。" },
-        regionY: { type: "number", description: "截屏区域左上角 y 坐标。" },
-        regionWidth: { type: "number", description: "截屏区域宽度。" },
-        regionHeight: { type: "number", description: "截屏区域高度。" },
-      },
-      additionalProperties: false,
-    },
-  },
-};
-
 /** brain.speak —— 语音合成 */
 export const BRAIN_SPEAK_TOOL: ChatCompletionTool = {
   type: "function",
@@ -313,7 +293,6 @@ export const BRAIN_RUNTIME_KERNEL_UPDATE_TOOL: ChatCompletionTool = {
 
 export const BRAIN_TOOLS: ChatCompletionTool[] = [
   BRAIN_OBSERVE_USER_TOOL,
-  BRAIN_LOOK_TOOL,
   BRAIN_SPEAK_TOOL,
   BRAIN_REMEMBER_TOOL,
   BRAIN_RECALL_TOOL,

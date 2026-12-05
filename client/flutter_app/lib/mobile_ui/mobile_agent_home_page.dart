@@ -114,6 +114,9 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
   bool _loading = false;
   int _filterIndex = 0;
 
+  /// 换头像重建中（仅桌面嵌入面板使用）：缓冲提示收在本面板内。
+  bool _changingAvatar = false;
+
   @override
   void initState() {
     super.initState();
@@ -168,46 +171,17 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
   void _back() => Navigator.of(context).maybePop();
 
   /// 换头像（2026-12-04，铅笔角标入口）：相册选图 → 本地静态层即时换装 →
-  /// 上传服务重建（15-25s，模态转圈）→ 实时推流自动跟进。
-  /// 与数字人面板 `_changeAvatar` 同一语义，只是入口从面板挪到了头像上。
-  /// 2026-12-04 用户定调：过程提醒不带进度数字（counter），只给正常转圈
-  /// 加一句固定文案——重建多少秒、百分比都是实现细节，不该糊用户脸上。
+  /// 上传服务重建（15-25s）→ 实时推流自动跟进。
+  /// 2026-12-05 用户定调：电脑端面板与手机端页面都不再弹模态遮罩/文案，
+  /// 缓冲只在本页内展示——头像右下角角标原位转圈，全程零文案。
   Future<void> _changeAvatar() async {
+    if (_changingAvatar) return;
     final PickedImage? image = await pickGalleryImage();
     if (image == null || !mounted) return;
 
     final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
-    // 进度框的存活句柄：builder 里抓对话框自己的 context，完成/失败时
-    // 判活再 pop（barrierDismissible=false + canPop=false，唯一关闭路径
-    // 就是这里；重建期间用户离开本页也不影响关闭）。
-    BuildContext? dialogCtxRef;
     final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
-    unawaited(showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (BuildContext dialogCtx) {
-        dialogCtxRef = dialogCtx;
-        return PopScope(
-        canPop: false,
-        child: AlertDialog(
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                const CircularProgressIndicator(strokeWidth: 2.4),
-                const SizedBox(height: 18),
-                Text("正在切换数字人形象…",
-                    style: Theme.of(dialogCtx).textTheme.bodyMedium),
-              ],
-            ),
-          ),
-        );
-      },
-    ));
-    void closeDialog() {
-      final BuildContext? c = dialogCtxRef;
-      dialogCtxRef = null;
-      if (c != null && c.mounted) Navigator.of(c).pop();
-    }
+    setState(() => _changingAvatar = true);
     try {
       // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
       await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
@@ -220,17 +194,13 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
         await Future<void>.delayed(const Duration(milliseconds: 800));
         final DigitalHumanAvatarJob s = await api.status(job);
         if (s.isReady) {
-          closeDialog();
-          messenger?.showSnackBar(
-            const SnackBar(content: Text("数字人形象已切换")),
-          );
+          // 切换成功不播报：头像画面直接变。
           return;
         }
         if (s.isError) throw StateError(s.message);
       }
       throw StateError("头像切换超时，请稍后再试");
     } catch (error) {
-      closeDialog();
       messenger?.showSnackBar(
         SnackBar(
           content: Text(error is StateError ? error.message : error.toString()),
@@ -238,6 +208,7 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
       );
     } finally {
       api.close();
+      if (mounted) setState(() => _changingAvatar = false);
     }
   }
 
@@ -324,10 +295,14 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
                   // 换头像入口（2026-12-04）：右下角铅笔角标，主流
                   // 「头像可编辑」语义——此前手机端没有任何换头像入口。
                   // 角标手势命中优先于外层「点头像回对话」，两者互不打扰。
+                  // 2026-12-05：换头像重建期间角标原位转圈（缓冲不出页面、零文案）。
                   Positioned(
                     right: 0,
                     bottom: 0,
-                    child: _AvatarEditBadge(onTap: _changeAvatar),
+                    child: _AvatarEditBadge(
+                      onTap: _changeAvatar,
+                      busy: _changingAvatar,
+                    ),
                   ),
                 ],
               ),
@@ -689,46 +664,56 @@ class _ArchiveCard extends StatelessWidget {
 ///
 /// 质感对齐 [MobileTopEntryButton]（磨砂圆 + 细描边），尺寸缩到 24、图标
 /// 13px——挂在 78 的头像圆弧角落，小而不抢主体。命中区域即 24 见方。
+/// [busy] 时原位换成小转圈并屏蔽点击（换头像缓冲的唯一提示，零文案）。
 class _AvatarEditBadge extends StatelessWidget {
-  const _AvatarEditBadge({required this.onTap});
+  const _AvatarEditBadge({required this.onTap, this.busy = false});
 
   final VoidCallback onTap;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     final MobilePalette p = MobileTheme.of(context);
     final Color color = dark ? const Color(0xFFE9EAEF) : p.textPrimary;
-    return Tooltip(
-      message: "修改数字人形象",
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: ClipOval(
-          clipBehavior: Clip.antiAliasWithSaveLayer,
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-            child: Container(
-              width: 24,
-              height: 24,
-              decoration: BoxDecoration(
+    final Widget badge = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: busy ? null : onTap,
+      child: ClipOval(
+        clipBehavior: Clip.antiAliasWithSaveLayer,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+          child: Container(
+            width: 24,
+            height: 24,
+            decoration: BoxDecoration(
+              color: dark
+                  ? Colors.black.withValues(alpha: 0.55)
+                  : p.surface.withValues(alpha: 0.72),
+              shape: BoxShape.circle,
+              border: Border.all(
                 color: dark
-                    ? Colors.black.withValues(alpha: 0.55)
-                    : p.surface.withValues(alpha: 0.72),
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: dark
-                      ? Colors.white.withValues(alpha: 0.2)
-                      : p.divider.withValues(alpha: 0.9),
-                ),
+                    ? Colors.white.withValues(alpha: 0.2)
+                    : p.divider.withValues(alpha: 0.9),
               ),
-              child: Center(
-                child: Icon(Icons.edit_rounded, size: 13, color: color),
-              ),
+            ),
+            child: Center(
+              child: busy
+                  ? SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: color,
+                      ),
+                    )
+                  : Icon(Icons.edit_rounded, size: 13, color: color),
             ),
           ),
         ),
       ),
     );
+    // 缓冲中不挂任何提示文案（含 tooltip）；空闲时才给「修改数字人形象」。
+    return busy ? badge : Tooltip(message: "修改数字人形象", child: badge);
   }
 }

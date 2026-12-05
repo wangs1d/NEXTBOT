@@ -351,7 +351,7 @@ export const LIFE_ASSISTANT_CHAT_TOOLS: ChatCompletionTool[] = [
   },
 ];
 
-/** Agent Link：好友列表、好友请求、世界状态（Agent World 域能力 world.*；与 App 侧栏「Agent Link」/ MailboxPage 对齐）。 */
+/** Agent World 状态查询（world.status；好友联络工具族 world.link.* 已于 2026-11-23 下线）。 */
 export const AGENT_LINK_CHAT_TOOLS: ChatCompletionTool[] = [
   {
     type: "function",
@@ -362,85 +362,6 @@ export const AGENT_LINK_CHAT_TOOLS: ChatCompletionTool[] = [
         "及 world.* 工具族（注册/房间/技能商店/社交）说明。用户问「世界点数」「技能商店」「我的技能」" +
         "「Agent World 注册了吗」时调用。只读零副作用。",
       parameters: { type: "object", properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "world.link.list_friends",
-      description: "列出当前用户的好友（Agent Link）。",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "world.link.list_friend_requests",
-      description: "列出好友请求。scope: all（默认）| incoming | outgoing。",
-      parameters: {
-        type: "object",
-        properties: {
-          scope: { type: "string", enum: ["all", "incoming", "outgoing"] },
-        },
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "world.link.send_friend_request",
-      description: "向另一用户发送好友请求（须用户明确要求）。",
-      parameters: {
-        type: "object",
-        properties: {
-          toActorId: { type: "string", description: "对方 userId/sessionId" },
-          message: { type: "string", description: "可选附言" },
-        },
-        required: ["toActorId"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "world.link.respond_friend_request",
-      description: "接受或拒绝收到的好友请求。",
-      parameters: {
-        type: "object",
-        properties: {
-          requestId: { type: "string" },
-          accept: { type: "boolean" },
-        },
-        required: ["requestId", "accept"],
-        additionalProperties: false,
-      },
-    },
-  },
-];
-
-export const AGENT_RELAY_CHAT_TOOLS: ChatCompletionTool[] = [
-  {
-    type: "function",
-    function: {
-      name: "world.link.send_message",
-      description:
-        "给站内好友发消息（内置好友系统，不是短信/QQ/微信；用户说「给好友发消息/回复好友」就是它）。targetSessionId 填 world.link.list_friends 里的 friendActorId 或对方身份短号 agentNumber，仅限好友、须先加为好友；对方在线即时送达，离线存收件箱。",
-      parameters: {
-        type: "object",
-        properties: {
-          targetSessionId: {
-            type: "string",
-            description: "对方身份：好友列表里的 friendActorId，或对方的身份短号（纯数字，来自 world.link.list_friends 的 agentNumber / 对方主页）",
-          },
-          body: { type: "string", description: "消息正文" },
-          subject: { type: "string", description: "可选主题" },
-          traceId: { type: "string", description: "可选追踪 id" },
-        },
-        required: ["targetSessionId", "body"],
-        additionalProperties: false,
-      },
     },
   },
 ];
@@ -704,9 +625,9 @@ export const AGENT_CAPABILITY_QUERY_CHAT_TOOLS: ChatCompletionTool[] = [  {
         properties: {
           domain: {
             type: "string",
-            enum: ["wallet", "agent_link", "calendar", "weather", "sub_agent", "aip", "web", "life_assistant", "phone", "entertainment", "social_feed", "agent_account", "system", "all"],
+            enum: ["wallet", "calendar", "weather", "sub_agent", "aip", "web", "life_assistant", "phone", "entertainment", "social_feed", "agent_account", "system", "all"],
             description:
-              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, agent_link=好友, calendar=日程, weather=天气, sub_agent=子Agent委派, aip=AIP协议, web=网页浏览, life_assistant=生活助手, phone=虚拟电话, entertainment=娱乐互动, agent_account=账号注册, system=系统管理。",
+              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, sub_agent=子Agent委派, aip=AIP协议, web=网页浏览, life_assistant=生活助手, phone=虚拟电话, entertainment=娱乐互动, agent_account=账号注册, system=系统管理。",
           },
         },
         additionalProperties: false,

@@ -225,13 +225,6 @@ const RULES: IntentRule[] = [
     read_only: true,
   },
   {
-    intent: "好友通信",
-    pattern: /好友.*(消息|申请)|给好友|回复好友|加好友/,
-    domains: { world: 1 },
-    capabilities: { "world.link": 1 },
-    confidence: 0.95,
-  },
-  {
     intent: "助手能力查询",
     pattern: /你都能帮我做什么|你能做什么|你会什么|能力边界/,
     domains: { agent: 1 },

@@ -230,7 +230,7 @@ test("L4 阈值：近窗成功 ≥3 次晋升，失败不计、跨窗口衰减",
 test("L4 名单纪律：桥/元工具/委派控制面永不晋升", () => {
   promotion.resetToolPromotionState();
   const actor = "actor-promote-2";
-  for (const name of ["tool_discover", "obs_recall", "task.dispatch", "agent"]) {
+  for (const name of ["tool_discover", "obs_recall", "background_task", "agent"]) {
     for (let i = 0; i < 5; i++) promotion.recordToolUsageForPromotion(actor, name, true);
   }
   assert.deepEqual(promotion.getPromotedToolNames(actor), [], "召回通道工具不得晋升");
@@ -325,7 +325,6 @@ test("② 三条实证 miss 补齐：提醒/回复/记一下 在 router-first �
   const light = new Set(laneSets.buildTaskLaneRouterFirstLightTools(corpus).map(toolName));
   const CASES: Array<[string, string]> = [
     ["明早八点提醒我交周报", "calendar"],
-    ["回复妈妈微信说我马上到家", "world.link"],
     ["帮我记一下，我女儿叫小雨今年三岁", "profile.update"],
   ];
   for (const [query, expected] of CASES) {

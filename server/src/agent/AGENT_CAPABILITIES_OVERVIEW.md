@@ -90,11 +90,6 @@ import {
 - web_search（action="weather"）: 获取本地天气预报
 提示：可提供天气信息、出行建议
 
-3️⃣ 【Agent间通信能力】
-可用工具：
-- world.link（action="send_message"）: 向好友Agent发送站内消息（仅限好友关系）
-提示：需要双方完成配对才能通信
-
 4️⃣ 【AIP协议能力】
 可用工具：
 - aip（action="dispatch"）: 分发任务到其他Agent

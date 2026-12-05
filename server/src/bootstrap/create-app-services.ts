@@ -1039,6 +1039,7 @@ export async function createAppServices(
   const fileProcessingService = new FileProcessingService();
   // 初始化邮件/短信主动发送服务（SMTP + 阿里云短信，凭证从环境变量读取）。
   const emailSmsService = new EmailSmsService();
+  app.addHook("onClose", () => emailSmsService.close());
   // 邮箱所有权验证码（OTP）：注册/登录前向自报邮箱发码证明所有权；
   // 凭据复用 emailSmsService 的 OUTBOUND_SMTP_*（未配置时 OTP 闸不生效）。
   const emailOtpService = new EmailOtpService();
@@ -5719,7 +5720,6 @@ export async function createAppServices(
   const proactivitySensors = createSensorLayer({
     dataPath: proactivityFabricPath,
     scheduleTasks: scheduleTaskService,
-    toolRegistry,
     hub: proactivityHub,
     presence: proactivityPresence,
   });

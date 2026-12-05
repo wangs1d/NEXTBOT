@@ -35,6 +35,7 @@ const List<(String, String)> kToolFriendlyLabels = <(String, String)>[
   ("task_plan", "我捋一下怎么做"),
   ("master.invoke_sub_agent", "我叫个帮手一起弄"),
   ("master_invoke_sub_agent", "我叫个帮手一起弄"),
+  ("background_task", "我先放着办，好了跟你说"),
   ("task.dispatch", "我先放着办，好了跟你说"),
   ("task.cancel", "我把那个活儿停一下"),
   ("task.status", "我去看看那件事办到哪了"),

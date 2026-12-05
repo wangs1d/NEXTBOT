@@ -33,7 +33,6 @@ import { isAgentWorldSocialEnabled } from "../config/env.js";
 import {
   AGENT_CAPABILITY_QUERY_CHAT_TOOLS,
   AGENT_LINK_CHAT_TOOLS,
-  AGENT_RELAY_CHAT_TOOLS,
   CALENDAR_CHAT_TOOLS,
   CLOCK_CHAT_TOOLS,
   INFO_WEB_CHAT_TOOLS,
@@ -308,7 +307,34 @@ const SUPPORT_PLUMBING_TOOLS = new Set<string>([OBS_RECALL_TOOL_NAME, "brain.rec
  * 名字集合只是旧结果/低版本工具的兜底。出口闸据此区分「拿到了能回答用户的内容」
  * 与「只是把活派出去了」——不读任何措辞。
  */
-const QUEUED_PRODUCER_TOOLS = new Set<string>(["task.dispatch"]);
+const QUEUED_PRODUCER_TOOLS = new Set<string>(["task.dispatch", "background_task"]);
+
+/**
+ * 工具级后台配置（2026-12-05）：命中即把这次原始调用转后台执行。
+ *
+ * 主流做法（Mastra / MCP Tasks）是在工具配置层声明长任务，而不是让模型
+ * 每次重新判断。这里只作用于 chat 面（main_chat），后台任务面不二次转后台。
+ */
+const AUTO_BACKGROUND_TOOL_POLICY: Record<string, (args: Record<string, unknown>) => boolean> = {
+  // 浏览器任务天然是分钟级 Worker，chat 面一律转后台，避免阻塞当前轮
+  browser_task: () => true,
+  // 代码执行：显式长超时 / 大段代码 / 调用方标记 longRunning 才转后台，快脚本仍内联
+  code_run: (args) =>
+    Number(args.timeoutMs ?? 0) >= 30_000 ||
+    String(args.code ?? "").length >= 1200 ||
+    args.longRunning === true,
+};
+
+/** 导出供单测锁策略：工具名 + 参数 → 是否应自动转后台。 */
+export function shouldAutoBackgroundTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  stage: string | undefined,
+): boolean {
+  if (!stage?.startsWith("main_chat")) return false;
+  const policy = AUTO_BACKGROUND_TOOL_POLICY[toolName.replace(/\./g, "_")];
+  return policy ? policy(args ?? {}) : false;
+}
 
 function getToolResultBudget(toolName: string): number | undefined {
   return TOOL_RESULT_PRESET_MAX_CHARS[toolName];
@@ -1199,7 +1225,6 @@ export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
       ...(OBS_PACK_ENABLED ? [OBS_RECALL_CHAT_TOOL] : []),
       ...LIFE_ASSISTANT_CHAT_TOOLS,
       ...AGENT_LINK_CHAT_TOOLS,
-      ...AGENT_RELAY_CHAT_TOOLS,
       ...CALENDAR_CHAT_TOOLS,
       ...PHONE_CHAT_TOOLS,
       ...VOICE_CHAT_TOOLS,
@@ -2113,12 +2138,13 @@ export async function streamCompletionWithTools(
             ? "0. 本轮业务工具大部分在延迟目录中（可见的常驻工具可直接按名调用）：先用 tool_discover({domain:\"域名\"}) 按上方【能力域目录】拉取该域参数 schema（或 tool_discover({query}) 做语义检索），然后**不在本轮工具列表里的用 tool_invoke({name, arguments}) 调用**（已在列表里的直接调用即可）。发现和执行加起来也在总波次预算内，别一次 discover 完就收尾。\n"
             : "") +
           planAndExecuteRules +
-          "4. 拿到工具结果后优先直接回答用户，不要为了「确认」再调一次工具。\n" +
-          "5. 图片/照片类需求用 web_search（action=images），不要用 web_search（action=web）编造图片来源（如 duitang.com 这类假域名）——前端拿不到真实图片。一轮最多调一次 web_search（action=images）（多角度/对比出图用 action=images_batch）；搜到的每张照片会由视觉模型自动生成真实画面描述并展示在照片下方，正文**不要**逐张介绍照片、不要用「第一张图/第二张图」这类指代（你看不见图片内容，写了必然对不上），也不要把图片链接复述进正文；正文只写整体性的结论、建议或补充信息。\n" +
-          "6. 如果此前（含更早轮次）就任务细节向用户追问过（目的地/时间/选项/偏好等），而用户本轮给出了答案、确认或补充（哪怕只有几个字如「先去A吧」「就这个」）：不要只回一句「好的/收到/不错」——立即调用对应工具把任务真正完成，拿到结果后再回复用户。只确认不兑现 = 任务失败。\n" +
-          "7. 实数只认真值：价格/报价/库存/时刻/天气这类数字，只能来自本轮当场取到的数据。工具回执里出现「体验模式/脱敏/需登录/超时/0 条结果」时，不要把二手搜索结果当实时价，也不要自己估一个数——回执若写明了可取数的替代路径，照它当场再取一次；仍取不到就如实说这项没取到。" +
+          "4. 长任务：预计超过约 1 分钟、需要多步浏览器/代码/外部等待，或用户说「慢慢办/办完告诉我/后台查」时，用 background_task（action=start）交给后台，本轮只回执「已排进后台、完成会单独汇报」，不要在当前轮硬跑长流程。\n" +
+          "5. 拿到工具结果后优先直接回答用户，不要为了「确认」再调一次工具。\n" +
+          "6. 图片/照片类需求用 web_search（action=images），不要用 web_search（action=web）编造图片来源（如 duitang.com 这类假域名）——前端拿不到真实图片。一轮最多调一次 web_search（action=images）（多角度/对比出图用 action=images_batch）；搜到的每张照片会由视觉模型自动生成真实画面描述并展示在照片下方，正文**不要**逐张介绍照片、不要用「第一张图/第二张图」这类指代（你看不见图片内容，写了必然对不上），也不要把图片链接复述进正文；正文只写整体性的结论、建议或补充信息。\n" +
+          "7. 如果此前（含更早轮次）就任务细节向用户追问过（目的地/时间/选项/偏好等），而用户本轮给出了答案、确认或补充（哪怕只有几个字如「先去A吧」「就这个」）：不要只回一句「好的/收到/不错」——立即调用对应工具把任务真正完成，拿到结果后再回复用户。只确认不兑现 = 任务失败。\n" +
+          "8. 实数只认真值：价格/报价/库存/时刻/天气这类数字，只能来自本轮当场取到的数据。工具回执里出现「体验模式/脱敏/需登录/超时/0 条结果」时，不要把二手搜索结果当实时价，也不要自己估一个数——回执若写明了可取数的替代路径，照它当场再取一次；仍取不到就如实说这项没取到。" +
           (toolSearchPrepared.toolSearchActive
-            ? "\n8. 当可见工具不足以完成任务时，在回复中输出 <tool_request>一句话描述你需要的能力</tool_request>（如 <tool_request>查一下下周三杭州的天气</tool_request>），系统会从延迟工具目录检索并加载对应工具供你下一轮直接调用（每轮最多一次）。拿到加载的工具后继续完成任务，不要只输出请求标记就停。"
+            ? "\n9. 当可见工具不足以完成任务时，在回复中输出 <tool_request>一句话描述你需要的能力</tool_request>（如 <tool_request>查一下下周三杭州的天气</tool_request>），系统会从延迟工具目录检索并加载对应工具供你下一轮直接调用（每轮最多一次）。拿到加载的工具后继续完成任务，不要只输出请求标记就停。"
             : ""),
       }),
     );
@@ -2785,7 +2811,7 @@ export async function streamCompletionWithTools(
           const best = matches.find((m) => m.score >= REQUEST_CARD_MIN_SCORE);
           if (best) {
             // 高危拦截（2026-09-19 P1-1）：资金/外发类工具不因请求卡自动转正进
-            // chat 车道——引导模型走 task.dispatch 派发后台（人工审批兜底），
+            // chat 车道——引导模型走 background_task（action=start）派发后台（人工审批兜底），
             // 防弱模型一句 <tool_request> 就把支付工具拉进可见集直接调用。
             const stage = options?.audit?.stage ?? "";
             if (stage.startsWith("main_chat") && isHighRiskToolName(best.name)) {
@@ -2796,7 +2822,7 @@ export async function streamCompletionWithTools(
                 role: "system",
                 content:
                   `你请求的能力（${best.name}）涉及资金或对外发送，属于高危操作，系统不会自动加载。` +
-                  `如用户明确要求办理，请改用 task.dispatch 把它派发为后台任务（会经人工审批），` +
+                  `如用户明确要求办理，请改用 background_task（action=start）把它派发为后台任务（会经人工审批），` +
                   `并先向用户复述将执行的操作内容；不要再次输出请求标记直接索要该工具。`,
               }));
               lastAssistantText = "";
@@ -3112,6 +3138,42 @@ export async function streamCompletionWithTools(
               injectFrames: undefined,
               resultForWire: result,
               wireToolName: TOOL_INVOKE_NAME,
+              obsHint: "",
+            } as const;
+          }
+        }
+
+        // ── 工具级后台配置（2026-12-05）──
+        // chat 面命中长工具（browser_task / 长 code.run）时不内联等，直接把
+        // 原始调用交给后台执行，工具结果回执 queued；完成后走任务面既有投递链。
+        if (
+          !item.argsMalformed &&
+          ctx.dispatchBackgroundTool &&
+          shouldAutoBackgroundTool(targetToolName, targetArgs, options?.audit?.stage)
+        ) {
+          const dispatched = ctx.dispatchBackgroundTool({
+            toolName: targetToolName,
+            args: targetArgs,
+          });
+          if (dispatched?.taskId) {
+            const result: Record<string, unknown> = {
+              ok: true,
+              taskId: dispatched.taskId,
+              status: "queued",
+              note: "已转后台执行，完成后会单独汇报；不要在本轮等待或重复调用。",
+            };
+            const compacted = await compactToolOutputForLlm({
+              toolName: targetToolName,
+              ok: true,
+              result,
+              preferredMaxChars: 600,
+            });
+            return {
+              exec: { ok: true, result },
+              compacted,
+              injectFrames: undefined,
+              resultForWire: result,
+              wireToolName: targetToolName,
               obsHint: "",
             } as const;
           }
@@ -3705,7 +3767,13 @@ export async function streamCompletionWithTools(
     // 「稍后给」。出口对账闸已删（2026-11-08），零内容收尾即如实收尾，不再打回。
     const allQueued =
       allSucceeded &&
-      toolResults.every((r) => QUEUED_PRODUCER_TOOLS.has(r.name.replace(/_/g, ".")));
+      toolResults.every((r, i) => {
+        if (QUEUED_PRODUCER_TOOLS.has(r.name.replace(/_/g, "."))) return true;
+        const settled = settledResults[i];
+        const result = settled?.status === "fulfilled" ? settled.value.exec.result : undefined;
+        // 工具级后台配置的自动转后台回执：与派发同语义，不得走汇总捷径收尾
+        return result?.status === "queued";
+      });
 
     if (allSucceeded && !allQueued && !hasMetaTool && !waveUsedInteractiveTool) {
       // 充分性探测（token 最省路径）：不带 schema 的轻量汇总调用。工具结果已完整

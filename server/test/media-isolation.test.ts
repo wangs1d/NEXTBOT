@@ -23,9 +23,7 @@ test("媒体模态收敛：要照片时视频检索族不可见，要视频时�
     tool("search_videos"),
     tool("video.find"),
     tool("video.grab"),
-    tool("task.dispatch"),
-    tool("task.status"),
-    tool("task.cancel"),
+    tool("background_task"),
   ];
   assert.deepEqual(
     filterMediaModalityTools(all, "帮我搜几张刘浩存最近的照片").map((t) => t.function.name),

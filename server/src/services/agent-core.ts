@@ -75,9 +75,12 @@ function getForegroundChatToolWhitelist(userText?: string): ChatCompletionTool[]
       (tool) =>
         tool.type === "function" && tool.function && FOREGROUND_INLINE_TOOL_NAMES.has(tool.function.name),
     );
+    const backgroundTask = getBuiltinAgentChatTools().find(
+      (tool) => tool.type === "function" && tool.function?.name === "background_task",
+    );
     _foregroundToolWhitelist = [
       ...inlineWriteTools,
-      TASK_DISPATCH_TOOL_DEFINITION,
+      ...(backgroundTask ? [backgroundTask] : []),
       ...searchWeb,
     ];
     return _foregroundToolWhitelist;
@@ -178,16 +181,10 @@ import {
   isForegroundDispatchMode,
   isForegroundTagProtocolEnabled,
 } from "../agent/task-router.js";
-import { TASK_DISPATCH_TOOL_DEFINITION } from "../tools/task-dispatch-tool.js";
 import {
   isSessionBudgetExceeded,
   isDailyBudgetExceeded,
 } from "./llm-budget-guard.js";
-import {
-  TASK_CANCEL_TOOL_DEFINITION,
-  TASK_STATUS_TOOL_DEFINITION,
-} from "../tools/task-plane-tools.js";
-import { PERCEPTION_OVERVIEW_TOOL_DEFINITION } from "../tools/perception-tools.js";
 import { extractContentSummaryCard } from "./content-summary-service.js";
 import {
   allImageCardsHaveCaption,
@@ -342,10 +339,36 @@ type ShortTermTurnContext = {
   resumedTask: boolean;
 };
 
+/**
+ * 自动转后台的直接工具结果 → 用户可读文本。
+ * browser_task 回 answer、code.run 回 stdout/stderr；其余回退 JSON 摘要。
+ */
+function formatBackgroundToolResult(
+  _toolName: string,
+  result: Record<string, unknown>,
+): string {
+  const pick = (keys: string[]): string => {
+    for (const key of keys) {
+      const value = result[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return "";
+  };
+  const direct = pick(["answer", "summary", "text", "output", "stdout", "content"]);
+  const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
+  const body = direct || stderr || JSON.stringify(result, null, 2);
+  const clipped =
+    body.length > 8000 ? `${body.slice(0, 8000)}\n…（结果过长已截断）` : body;
+  if (!clipped || clipped === "{}") return "";
+  return clipped;
+}
+
 export class AgentCore {
   private readonly promptContextBuilder: PromptContextBuilder;
   private readonly turnLifecycle: TurnLifecycle;
   private readonly toolContextFactory: ToolContextFactory;
+  /** 自动转后台工具调用的取消句柄（taskId → AbortController） */
+  private readonly backgroundToolAborts = new Map<string, AbortController>();
   private readonly turnFinalizer: TurnFinalizer;
   private readonly toolPolicyResolver: ToolPolicyResolver;
   private readonly agentTaskOrchestrator: AgentTaskOrchestrator | null = null;
@@ -413,6 +436,8 @@ export class AgentCore {
       getBrainCenter: () => this.brainCenter,
       // 敏感工具（金额/不可逆）守卫：TTL 内同参成功幂等回放 + 审计落盘
       toolCallGuard: getToolCallGuard(),
+      // 工具级后台配置：chat 面命中长工具时，由工具循环直接转后台（不走 LLM 重决策）
+      dispatchBackgroundTool: (input) => this.dispatchAutoBackgroundTool(input),
     });
     this.toolPolicyResolver = new ToolPolicyResolver({
       getBrainCenter: () => this.brainCenter,
@@ -2048,12 +2073,7 @@ if (route.plane === "task") {
       const corpusLane = isMediaOnlyRequest(text)
         ? filterMediaModalityTools(filterTextSearchTools(corpusSafe), text)
         : corpusSafe;
-      const coreTools = buildLaneCoreTools("chat", corpusLane, [
-        TASK_DISPATCH_TOOL_DEFINITION,
-        TASK_STATUS_TOOL_DEFINITION,
-        TASK_CANCEL_TOOL_DEFINITION,
-        PERCEPTION_OVERVIEW_TOOL_DEFINITION,
-      ]);
+      const coreTools = buildLaneCoreTools("chat", corpusLane);
       const coreFiltered = webForbidden ? filterWebSearchTools(coreTools) : coreTools;
       const coreNames = new Set(
         coreFiltered
@@ -2532,12 +2552,7 @@ if (route.plane === "task") {
         // 静态双车道（2026-09-19 架构改造）：可见 = task Core（静态常驻）∪ 路由
         // 能力束投影（Tier-2 确定性增量，TurnPlan.capabilities 不变则集合不变）；
         // 其余全部进延迟目录经 tool_discover/tool_request 到达。
-        const coreTools = buildLaneCoreTools("task", corpus, [
-          TASK_DISPATCH_TOOL_DEFINITION,
-          TASK_STATUS_TOOL_DEFINITION,
-          TASK_CANCEL_TOOL_DEFINITION,
-          PERCEPTION_OVERVIEW_TOOL_DEFINITION,
-        ]);
+        const coreTools = buildLaneCoreTools("task", corpus);
         // 显式禁网轮（2026-09-23）：task Core 同样剥离联网检索族；延迟目录
         // 语料（corpus）一并过滤，防 tool_discover 把搜索工具召回回来绕过开关。
         const webForbidden = ctx.webSearchForbidden === true;
@@ -2878,8 +2893,76 @@ if (route.plane === "task") {
       return false;
     }
     taskHub.setState(taskId, "cancelled");
+    // 自动转后台的直接工具调用：取消即中止执行（协作式，handler 可消费 signal）
+    this.backgroundToolAborts.get(taskId)?.abort();
+    this.backgroundToolAborts.delete(taskId);
     console.info(`[AgentCore] 后台任务已取消 ${taskId} (goal=${record.goal.slice(0, 60)})`);
     return true;
+  }
+
+  /**
+   * 工具级后台配置的执行端：直接跑这一次原始工具调用（不经 LLM 重决策），
+   * 结果交给 dispatchBackgroundTask 既有收尾链路（thread 并入 / WS 直推 / 系统推送）。
+   */
+  private async runBackgroundDirectTool(
+    actorId: string,
+    sessionId: string,
+    taskId: string,
+    call: { name: string; args: Record<string, unknown> },
+    isCancelled: () => boolean,
+  ): Promise<string> {
+    const hub = getTaskHub();
+    hub.setProgress(taskId, `执行 ${call.name}`);
+    const controller = new AbortController();
+    this.backgroundToolAborts.set(taskId, controller);
+    try {
+      const ctx = this.toolContextFactory.create({
+        actorId,
+        sessionId,
+        source: "auto_background_tool",
+        ...(typeof call.args.query === "string" && call.args.query.trim()
+          ? { userText: call.args.query.trim().slice(0, 500) }
+          : {}),
+      });
+      const out = await ctx.executeTool(call.name, call.args, { signal: controller.signal });
+      if (isCancelled()) return "";
+      if (!out.ok) {
+        const reason =
+          typeof out.result?.error === "string" && out.result.error.trim()
+            ? out.result.error.trim()
+            : `${call.name} 执行失败`;
+        throw new Error(reason);
+      }
+      const text = formatBackgroundToolResult(call.name, out.result);
+      if (!text) throw new Error(`${call.name} 没有返回可用结果`);
+      return text;
+    } finally {
+      this.backgroundToolAborts.delete(taskId);
+    }
+  }
+
+  /**
+   * 工具级后台配置入口（2026-12-05）：工具循环判定某次调用属于长工具后，
+   * 把「原始工具调用」交给后台直接执行。返回 taskId 表示已接管。
+   */
+  private dispatchAutoBackgroundTool(input: {
+    actorId: string;
+    sessionId?: string;
+    chatUserMessageId?: string;
+    userText?: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }): { taskId: string } | null {
+    const preview = JSON.stringify(input.args ?? {}).slice(0, 180);
+    const goal = `后台执行 ${input.toolName}${preview && preview !== "{}" ? `：${preview}` : ""}`;
+    const taskId = this.dispatchBackgroundTask(input.actorId, {
+      sessionId: input.sessionId,
+      ...(input.chatUserMessageId ? { chatUserMessageId: input.chatUserMessageId } : {}),
+      goal,
+      source: "auto_background_tool",
+      directToolCall: { name: input.toolName, args: input.args },
+    });
+    return taskId ? { taskId } : null;
   }
 
   dispatchBackgroundTask(
@@ -2927,6 +3010,11 @@ if (route.plane === "task") {
        */
       restartCount?: number;
       /**
+       * 工具级后台配置（2026-12-05）：直接执行这一次原始工具调用，
+       * 不再跑 LLM 任务面。用于 browser_task / code.run 等长工具自动转后台。
+       */
+      directToolCall?: { name: string; args: Record<string, unknown> };
+      /**
        * token 审计 stage 覆盖（2026-10-01）：goal 计划步骤传 "goal_plan_stage"
        * 单列归因（usage 台账可见主动性执行成本），缺省按任务面 light/full 分档。
        */
@@ -2952,6 +3040,7 @@ if (route.plane === "task") {
       ...(input.chatUserMessageId ? { replyAnchorId: input.chatUserMessageId } : {}),
       goal: input.goal,
       ...(input.restartCount && input.restartCount > 0 ? { restartCount: input.restartCount } : {}),
+      ...(input.directToolCall ? { directToolCall: input.directToolCall } : {}),
     });
     console.info(
       `[AgentCore] 后台任务已派发 ${taskId} (source=${input.source ?? "task.dispatch"}, goal=${input.goal.slice(0, 60)})`,
@@ -3113,6 +3202,17 @@ if (route.plane === "task") {
         // 产出直接推给用户（pushDone 以完整 finalText 收尾同一 messageId），升级段延续同一消息流。
         // 路由派发（fullChannel）跳过快车道：delegate 能力束直接注入业务工具，
         // 避免「Flash + 桥两跳召回」弱链路跳过工具口头编结果。
+        let finalText = "";
+        if (input.directToolCall) {
+          // 工具级后台配置：直接执行原始工具调用，不再跑 LLM 任务面。
+          finalText = await this.runBackgroundDirectTool(
+            actorId,
+            sessionId,
+            taskId,
+            input.directToolCall,
+            isCancelled,
+          );
+        } else {
         let result = await this.runStandardLlmPath(
           actorId,
           input.goal,
@@ -3149,7 +3249,7 @@ if (route.plane === "task") {
             ...(input.fullChannel ? {} : { toolRecallOnly: true }),
           },
         );
-        let finalText = (result.text ?? "").trim();
+        finalText = (result.text ?? "").trim();
         const firstAttemptedTools = result.attemptedToolCalls ?? [];
         const firstAttemptMs = Date.now() - firstAttemptStart;
         if (!finalText || isApologyStyleFallback(finalText)) {
@@ -3207,6 +3307,7 @@ if (route.plane === "task") {
           );
         } else {
           recordBackgroundOutcome("direct_ok", firstAttemptMs, input.goal);
+        }
         }
         // 已取消：轮次自然跑完但一切投递/记账短路——结果不进对话、不并 thread，
         // TaskHub 终态维持 cancelled（不被 done/failed 覆盖）。

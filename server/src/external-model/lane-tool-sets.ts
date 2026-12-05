@@ -6,8 +6,8 @@
  * （≤6）∪ 桥工具；「这轮调不调工具」由模型原生 tool_calls 自决。
  *
  *   - CHAT_LANE_CORE_NAMES：普通对话轮常驻（感知只读 + 单步轻动作 + 控制工具）
- *   - TASK_LANE_CORE_NAMES：仅**后台任务执行器**（task_plane：task.dispatch
- *     派发的重活 / 计划续跑）使用的执行主力清单，不进普通对话轮
+ *   - TASK_LANE_CORE_NAMES：仅**后台任务执行器**（background_task 派发的重活 /
+ *     计划续跑）使用的执行主力清单，不进普通对话轮
  *   - 其余工具全部进延迟目录，经 tool_discover / tool_request 到达
  *
  * 回滚：AGENT_TOOL_ARCH=legacy 恢复旧路径（见 isStaticToolArchEnabled）。
@@ -50,7 +50,7 @@ export const CHAT_LANE_CORE_NAMES: readonly string[] = residentNamesForLane("cha
 /**
  * 后台任务执行器 Core（task_plane 专用）：在 chat 常驻基础上换进执行主力
  * （深网/桌面/代码）。2026-10-21 去路由化后不存在"task 车道"前置分类——
- * 本清单只服务 task.dispatch 派发的后台重活与计划续跑。
+ * 本清单只服务 background_task 派发的后台重活与计划续跑。
  * 长尾（购物订单、智能家居、财务域等）留在延迟目录。
  */
 /** 任务车道执行主力 —— 派生自 tools/exposure/residency.ts（单一声明源）。 */
@@ -117,7 +117,7 @@ export function dedupeToolsByName(tools: ChatCompletionTool[]): ChatCompletionTo
 
 /**
  * 按静态清单解析车道 Core 工具。extraDefinitions 用于注册表外单独注入的
- * 定义（如 task.dispatch 在 agent-core 晚绑定）。清单外工具一律不进。
+ * 定义（如 background_task 由复合入口提供）。清单外工具一律不进。
  *
  * 2026-10-22 定稿（架构文档 5.1.4）：环 1 常驻工具**一律全量 schema**——
  * BFCL 实测 62% 的失败在参数层，常驻工具是模型零往返直调的主战场，在
@@ -127,13 +127,11 @@ export function dedupeToolsByName(tools: ChatCompletionTool[]): ChatCompletionTo
 export function buildLaneCoreTools(
   lane: LaneId,
   source: ChatCompletionTool[],
-  extraDefinitions: ChatCompletionTool[] = [],
 ): ChatCompletionTool[] {
   const names = lane === "chat" ? CHAT_LANE_CORE_NAMES : TASK_LANE_CORE_NAMES;
   const wanted = new Set<string>(names);
-  const pool = [...source, ...extraDefinitions];
   const resolved: ChatCompletionTool[] = [];
-  for (const tool of pool) {
+  for (const tool of source) {
     const name = tool.type === "function" ? tool.function?.name : undefined;
     if (!name || !wanted.has(name)) continue;
     resolved.push(tool);
@@ -337,7 +335,6 @@ function toolNameOfPreload(tool: ChatCompletionTool): string {
  */
 export const TASK_LANE_ROUTER_FIRST_LIGHT_NAMES: readonly string[] = [
   "calendar",
-  "world.link",
   "profile.update",
 ];
 

@@ -6,7 +6,6 @@ import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
 
 export const CAPABILITY_DOMAINS = [
   "wallet",
-  "agent_link",
   "calendar",
   "weather",
   "market",
@@ -41,7 +40,6 @@ export type CapabilityDomain = (typeof CAPABILITY_DOMAINS)[number] | "all";
 
 export const DOMAIN_LABELS: Record<CapabilityDomain, string> = {
   wallet: "钱包（余额/交易/转账/充值/购买）",
-  agent_link: "Agent Link 好友（列表/请求/中继消息）",
   calendar: "日程与提醒（创建/查询）",
   weather: "天气查询",
   market: "行情报价（股票/指数实时报价）",
@@ -91,12 +89,6 @@ function buildStaticSections(): CapabilitySection[] {
         "   - nextAction=pay 表示收款单/收银台已生成：把二维码/链接发给用户，付款后用 payment（action=status）向渠道核对真实状态（用户的「我付了」不算数）",
         "   - 退款用 payment（action=refund，渠道支持时原路退）；支付记录用 payment（action=receipt）",
         "   - 历史通道仍在同一入口：payment（action=merchant_create）商户收款码、alipay.*（钱包收银台代付，依赖 alipay-bot CLI）",
-      ],
-    },
-    {
-      domain: "agent_link",
-      lines: [
-        "2️⃣ Agent Link 好友（Agent World 域）：world.link（复合工具，必填 action：list_friends 好友列表 / list_requests 待处理申请 / send_request 加好友 / respond_request 处理申请 / send_message 给好友发消息，仅限好友）；aip（action=dispatch 跨 Agent 派协作请求）",
       ],
     },
     {
@@ -395,7 +387,6 @@ const PHONE_MODEL_LINES = [
   "【模式一 · 语音提醒（闹钟式）】适用「提醒我xxx」「语音告诉我」—— 单向 TTS 播报，无来电 UI。spokenMessage 填内容，ringStyle=\"reminder\"。",
   "【模式二 · 电话通话（来电式）】适用「给我打个电话」—— 振铃8秒 → 自动接通 → TTS 播放。spokenMessage 填对用户说的话。当前为 TTS-only 单向模式。",
   "【号码归属】6 位站内号登记在本 Agent 名下，即用户的站内电话号，申领后方可呼出虚拟电话；接收来电不要求对方有号。",
-  "【Agent↔Agent 联络】Agent 之间不打电话，用 world.link（action=send_message） 文本通道联系（仅限好友）。",
   "【禁止】禁止回复「马上给你打过去」「好的我给您打电话」「现在打确认」—— 直接调工具即可，不要废话。同一条消息禁止多次调用 phone（action=call）。",
 ];
 

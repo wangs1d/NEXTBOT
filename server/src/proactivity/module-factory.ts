@@ -674,15 +674,12 @@ import { SensorKernel as SensorKernelImpl, registerFeeder } from "./sensors/kern
 import type { Signal } from "./sensors/types.js";
 import { ScheduleSensor as ScheduleSensorImpl } from "./sensors/schedule-sensor.js";
 import { FileWatcherSensor as FileWatcherSensorImpl } from "./sensors/file-watcher.js";
-import { registerPerceptionOverviewTool } from "../tools/perception-tools.js";
 import type { PresenceService } from "./presence-service.js";
 
 export interface SensorLayerDeps {
   /** 内核 signals 日志落盘目录（原 proactivityFabricPath） */
   dataPath: string;
   scheduleTasks: ScheduleTaskService;
-  /** 感知回溯查询工具挂载面（toolRegistry） */
-  toolRegistry: Parameters<typeof registerPerceptionOverviewTool>[0];
   hub: ProactivityHub;
   presence: PresenceService;
 }
@@ -714,14 +711,9 @@ export function createSensorLayer(deps: SensorLayerDeps): SensorLayer {
   kernel.register(scheduleSensor);
   // ─── 持续感知补全：文件系统传感器 ───
   // file_watcher：fs.watch 递归监听（env AGENT_FILE_WATCH_DIRS，缺省下载目录），
-  //   只报文件名/动作不读内容。
-  //   感知回溯查询经 perception.overview 工具暴露给对话面。
+  //   只报文件名/动作不读内容。感知在后台持续运行，不通过对话工具回读。
   const fileWatcherSensor = new FileWatcherSensorImpl();
   kernel.register(fileWatcherSensor);
-  registerPerceptionOverviewTool(deps.toolRegistry, {
-    kernel,
-    screenFocus: () => null,
-  });
   const goalFeeder = registerFeeder(kernel, "goal_board", "goal");
   const messageFeeder = registerFeeder(kernel, "message_hub", "message");
   // 通话记录流：agent 每次成功拉取 phone.call_log 后回灌（去重靠 fingerprint），

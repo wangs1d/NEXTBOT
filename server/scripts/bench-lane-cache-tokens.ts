@@ -119,7 +119,7 @@ async function benchLanes(): Promise<void> {
   // 2026-09-23 后：与 agent-core 的静态双车道装配同源——router-first 时可见
   // 候选为空（桥工具由 prepareToolsWithToolSearch 自动注入），core 模式回退旧路径。
   const routerFirst = laneMod.isTaskLaneRouterFirst?.() ?? false;
-  const taskCore = laneMod.buildLaneCoreTools("task", corpus, []);
+  const taskCore = laneMod.buildLaneCoreTools("task", corpus);
   const beam = laneMod.toolsMatchingCapabilityBeam(
     corpus,
     ["search"],

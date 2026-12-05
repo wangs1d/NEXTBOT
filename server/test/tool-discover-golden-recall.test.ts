@@ -71,11 +71,6 @@ const GOLDEN: GoldenCase[] = [
   { query: "到家的时候提醒我拿快递", expect: ["geofence"], topK: 3 },
   { query: "每天提醒我喝水", expect: ["calendar"], topK: 3 },
   { query: "帮我盯着这款耳机降价", expect: ["watch.track"], topK: 3 },
-  // 2026-10-15：站内好友消息闭环回归锁——「给好友发消息」必须召回 world.link
-  // （复合工具面：world.link.send_message 收进 world.link 的 action）
-  { query: "给好友发消息", expect: ["world.link"] },
-  // 复合 world.link 描述被收窄后与 voice（「语音消息」）竞争，当前稳定在前 2。
-  { query: "回复好友消息", expect: ["world.link"], topK: 2 },
 ];
 
 type DiscoverMatch = { name: string; routing?: { confidence?: number } };

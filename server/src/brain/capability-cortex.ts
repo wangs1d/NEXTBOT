@@ -39,7 +39,6 @@ export type CapabilityExpansionProposal = {
  *   - social_outreach 走无 `world.` 前缀的 `social.post / social.comment / ...`
  */
 const DOMAIN_TOOL_PATTERNS: Record<string, string[]> = {
-  agent_link: ["world.link."],
   calendar: ["calendar."],
   weather: ["weather."],
   sub_agent: ["master."],

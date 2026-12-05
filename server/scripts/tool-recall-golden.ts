@@ -60,7 +60,6 @@ export const TOOL_RECALL_GOLDEN: ToolRecallGoldenCase[] = [
   { id: "mail_recent", query: "最近有什么新邮件", expected: ["mail.recent"], forbidden: ["phone.notifications"], group: "communication_media_agent", topK: 3 },
   { id: "browser_sessions", query: "我有哪些浏览器登录态", expected: ["browser.session.list"], group: "communication_media_agent", topK: 3 },
   { id: "phone_sms", query: "给妈妈发条短信", expected: ["phone", "sms.send"], group: "communication_media_agent", topK: 3 },
-  { id: "world_friend", query: "给好友发个消息", expected: ["world.link", "phone"], group: "communication_media_agent", topK: 3 },
   { id: "agent_capability", query: "你都能帮我做什么", expected: ["agent"], forbidden: ["proactivity"], group: "communication_media_agent", topK: 3 },
   { id: "proactive_tasks", query: "看看你给我设了哪些主动任务", expected: ["proactivity", "commitment.list"], group: "communication_media_agent", topK: 3 },
 ];
