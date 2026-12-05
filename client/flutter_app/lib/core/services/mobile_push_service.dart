@@ -71,7 +71,31 @@ class MobilePushRegistrar {
       actorId: actorId,
       httpBase: ApiConfig.httpBase,
     ));
-    if (_registeredForActor == actorId) return;
+    // 已注册：只做 token 跟随检查（2026-12-06 根修）。
+    // HMS 会在后台轮换 token（PushTokenService.onNewToken 只写 SharedPreferences），
+    // 旧实现在这里按 actorId 直接 return，导致 60s 定时器 / WS 重连 / 回前台全都
+    // 不会重新读取 token——服务端一直拿旧 token 推送，直到回执把它清掉才「断」。
+    // 现在每次调用都读一次原生缓存（快路径，不触发 getToken 网络握手）并比对；
+    // 变了就上报。读不到/未配置时静默返回，不进入 15 次退避循环。
+    if (_registeredForActor == actorId) {
+      final (raw, readErr) = await _readPushToken();
+      if (raw == null || raw["configured"] != true) {
+        if (raw == null && readErr.isNotEmpty) {
+          debugPrint("[mobile-push] token 跟随检查失败：$readErr");
+        }
+        return;
+      }
+      final String token = raw["token"]?.toString() ?? "";
+      if (token.isEmpty || token == _registeredToken) return;
+      debugPrint("[mobile-push] HMS token 已轮换，重新上报");
+      await _postRegister(
+        actorId,
+        raw["provider"]?.toString() ?? "huawei",
+        token,
+      );
+      return;
+    }
+
     final String diagActor = actorId.isEmpty ? "(empty)" : actorId;
 
     // HMS 首次取 token 可能需要与华为后端握手较久：退避序列 4/8/12...60s，
@@ -81,11 +105,9 @@ class MobilePushRegistrar {
       try {
         // 原生侧已加 15s 超时；这里再兜一层：通道/引擎异常时也不让重试循环
         // 永久挂起（2026-11-22 实测过一次 await 8 分钟不返回，零日志零上报）。
-        final Object? raw = await _channel
-            .invokeMethod<Object>("getPushToken")
-            .timeout(const Duration(seconds: 20));
-        if (raw is! Map) {
-          lastErr = "native returned non-map";
+        final (raw, readErr) = await _readPushToken();
+        if (raw == null) {
+          lastErr = readErr;
           break;
         }
         final String provider = raw["provider"]?.toString() ?? "huawei";
@@ -98,30 +120,8 @@ class MobilePushRegistrar {
         final String token = raw["token"]?.toString() ?? "";
         lastErr = raw["err"]?.toString() ?? "";
         if (token.isNotEmpty) {
-          // token 动态跟随：同一身份 + 同一 token 已注册过就不再上报；
-          // HMS 轮换 token 后（PushTokenService.onNewToken 更新缓存），
-          // 下次 WS 重连走到这里会拿到新值 → 重新上报 → 服务端按 deviceId 顶掉旧 token。
-          if (_registeredForActor == actorId && _registeredToken == token) return;
-          final http.Response response = await NbHttp.post(
-            Uri.parse("${ApiConfig.httpBase}/api/proactivity/push/register"),
-            headers: const {"Content-Type": "application/json"},
-            body: jsonEncode(<String, String>{
-              "actorId": actorId,
-              "provider": provider,
-              "token": token,
-              // 安装标识（Android=ANDROID_ID 派生，同签名卸载重装不变）：服务端按
-              // (provider, deviceId) upsert——重装/清数据后的新 token 顶掉旧 token。
-              "deviceId": InstallIdentity.instance.cachedInstallId ?? "",
-            }),
-          );
-          if (response.statusCode == 200) {
-            _registeredForActor = actorId;
-            _registeredToken = token;
-            debugPrint("[mobile-push] token registered (provider=$provider)");
-            return;
-          }
-          lastErr = "register HTTP ${response.statusCode}";
-          debugPrint("[mobile-push] register failed: $lastErr");
+          if (await _postRegister(actorId, provider, token)) return;
+          lastErr = "register failed";
         } else {
           // 设备侧根本没有 HMS Core（非华为/荣耀设备）：907135003 = SDK 连不上
           // HMS Core、907122054 = HMS Core 缺失或版本过低。这两种重试 15 次
@@ -160,5 +160,51 @@ class MobilePushRegistrar {
       }
     }
     debugPrint("[mobile-push] register gave up after $maxAttempts attempts");
+  }
+
+  /// 读原生侧当前的 provider/token（快路径：HMS 已缓存时立即返回）。
+  /// 返回 (map, err)；map 为 null 时 err 是可直接上报的诊断原因。
+  static Future<(Map<Object?, Object?>?, String)> _readPushToken() async {
+    try {
+      final Object? raw = await _channel
+          .invokeMethod<Object>("getPushToken")
+          .timeout(const Duration(seconds: 20));
+      if (raw is! Map) return (null, "native returned non-map");
+      return (Map<Object?, Object?>.from(raw), "");
+    } catch (e) {
+      return (null, "client: $e");
+    }
+  }
+
+  /// 上报 token（幂等 upsert）。成功即更新本地去重状态。
+  static Future<bool> _postRegister(
+    String actorId,
+    String provider,
+    String token,
+  ) async {
+    try {
+      final http.Response response = await NbHttp.post(
+        Uri.parse("${ApiConfig.httpBase}/api/proactivity/push/register"),
+        headers: const {"Content-Type": "application/json"},
+        body: jsonEncode(<String, String>{
+          "actorId": actorId,
+          "provider": provider,
+          "token": token,
+          // 安装标识（Android=ANDROID_ID 派生，同签名卸载重装不变）：服务端按
+          // (provider, deviceId) upsert——重装/清数据后的新 token 顶掉旧 token。
+          "deviceId": InstallIdentity.instance.cachedInstallId ?? "",
+        }),
+      );
+      if (response.statusCode == 200) {
+        _registeredForActor = actorId;
+        _registeredToken = token;
+        debugPrint("[mobile-push] token registered (provider=$provider)");
+        return true;
+      }
+      debugPrint("[mobile-push] register failed: HTTP ${response.statusCode}");
+    } catch (e) {
+      debugPrint("[mobile-push] register failed: $e");
+    }
+    return false;
   }
 }

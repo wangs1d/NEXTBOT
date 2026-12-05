@@ -4,13 +4,14 @@ import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
 
 import "../../core/config/api_config.dart";
+import "../../core/services/local_notification_service.dart";
 import "../../core/services/user_preferences_api.dart";
 
 /// 主动消息频率档卡片（§3.10）。
 ///
 /// 桌面设置页与手机「我的」页共用同一份读写面：真值在服务端 prefs，
-/// 频控与触点计划都读它，这里只是 UI。五档标定值与服务端 frequency-policy.ts
-/// 保持一致：安静 2 / 克制 5 / 标准 10 / 主动 18 / 黏人不设上限。
+/// 评审模型与系统通知强度都读它，这里只是 UI。五档只决定「推送程度」
+/// （开口意愿 + 通知渠道强度：安静→通知栏 … 黏人→最高），没有间隔/硬闸。
 class ProactiveFrequencyCard extends StatefulWidget {
   const ProactiveFrequencyCard({super.key});
 
@@ -67,6 +68,7 @@ class _ProactiveFrequencyCardState extends State<ProactiveFrequencyCard> {
       final String tier = proactivity is Map
           ? proactivity["frequencyTier"]?.toString() ?? "normal"
           : "normal";
+      LocalNotificationService.setFrequencyTier(tier);
       if (mounted) setState(() => _frequencyTier = tier);
     } catch (_) {
       // 拉不到就按「标准」显示；用户改动仍会写回服务端
@@ -78,6 +80,7 @@ class _ProactiveFrequencyCardState extends State<ProactiveFrequencyCard> {
       _frequencyTier = tier;
       _frequencySaving = true;
     });
+    LocalNotificationService.setFrequencyTier(tier);
     try {
       await UserPreferencesApi(baseUrl: ApiConfig.httpBase).updatePreferences(
         ApiConfig.effectiveActorId,

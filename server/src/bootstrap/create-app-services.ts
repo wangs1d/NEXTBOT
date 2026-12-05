@@ -7166,6 +7166,8 @@ export async function createAppServices(
   // 重启后 hub 才能在用户开口前自主发起问候。
   const proactivePushService = new MobilePushService({
     registryPath: join(getDataDir(), "proactivity", "push-tokens.json"),
+    // 五档只决定推送程度（通知渠道 / 提醒强度），规则是无间隔、无硬闸。
+    tierOf: (actorId) => getUserFrequencyTier(actorId),
   });
   /**
    * 推送 → 对话留痕（2026-12-03 用户定调）：只要一条消息弹了系统通知，它就必须

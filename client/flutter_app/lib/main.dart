@@ -6929,6 +6929,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     try {
       final Map<String, dynamic> prefs =
           await _preferencesApi.getPreferences(ApiConfig.effectiveActorId);
+      // 五档推送程度（2026-12-06）：本地通知与厂商推送使用同一档位语义。
+      final Object? proactivity = prefs["proactivity"];
+      if (proactivity is Map) {
+        LocalNotificationService.setFrequencyTier(
+          proactivity["frequencyTier"]?.toString(),
+        );
+      }
       final AgentProfileData profile = AgentProfileData.fromPreferences(prefs);
       if (!mounted) return;
       // 手机端顶栏名牌读同一活水源：档案里的名字灌进来，对话中改名再被

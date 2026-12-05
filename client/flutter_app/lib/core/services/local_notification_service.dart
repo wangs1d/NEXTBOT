@@ -31,6 +31,97 @@ class LocalNotificationService {
       FlutterLocalNotificationsPlugin();
   static bool _initialized = false;
 
+  /// 五档 → 通知渠道（2026-12-06）。渠道 id 与服务端
+  /// mobile-push-service.ts 的 TIER_CHANNEL **逐字一致**；厂商推送按
+  /// tier 下发 channel_id，渠道不存在时华为会直接丢弃这条通知。
+  /// 重要性逐档递增：安静仅通知栏、克制轻提醒、标准/主动横幅、黏人最高。
+  static const List<AndroidNotificationChannel> _tierChannels =
+      <AndroidNotificationChannel>[
+    AndroidNotificationChannel(
+      "proactive_quiet",
+      "安静档提醒",
+      description: "只在真有正事时开口（仅通知栏，不响铃）",
+      importance: Importance.min,
+      playSound: false,
+      enableVibration: false,
+      showBadge: true,
+    ),
+    AndroidNotificationChannel(
+      "proactive_reserved",
+      "克制档提醒",
+      description: "比标准更少的主动提醒（轻提醒）",
+      importance: Importance.low,
+      playSound: false,
+      enableVibration: true,
+      showBadge: true,
+    ),
+    AndroidNotificationChannel(
+      "proactive",
+      "主动提醒",
+      description: "Agent 主动消息与日程提醒（横幅弹窗）",
+      importance: Importance.high,
+      playSound: true,
+      enableVibration: true,
+      showBadge: true,
+    ),
+    AndroidNotificationChannel(
+      "proactive_chatty",
+      "主动档提醒",
+      description: "更愿意主动开口（横幅弹窗）",
+      importance: Importance.high,
+      playSound: true,
+      enableVibration: true,
+      showBadge: true,
+    ),
+    AndroidNotificationChannel(
+      "proactive_clingy",
+      "黏人档提醒",
+      description: "最高推送程度（横幅弹窗）",
+      importance: Importance.max,
+      playSound: true,
+      enableVibration: true,
+      showBadge: true,
+    ),
+  ];
+
+  /// 当前用户频率档（服务端 prefs 同步；缺省标准档）。只影响通知强度，
+  /// 不参与频次裁决——频次由服务端评审模型决定。
+  static String _frequencyTier = "normal";
+
+  static void setFrequencyTier(String? tier) {
+    final String t = (tier ?? "").trim();
+    if (t.isEmpty) return;
+    _frequencyTier = t;
+  }
+
+  static String _channelIdForTier(String tier) => switch (tier) {
+        "quiet" => "proactive_quiet",
+        "reserved" => "proactive_reserved",
+        "chatty" => "proactive_chatty",
+        "clingy" => "proactive_clingy",
+        _ => "proactive",
+      };
+
+  static AndroidNotificationChannel _channelForTier(String tier) {
+    final String id = _channelIdForTier(tier);
+    for (final AndroidNotificationChannel c in _tierChannels) {
+      if (c.id == id) return c;
+    }
+    return _tierChannels[2];
+  }
+
+  static InterruptionLevel _iosLevelForTier(String tier) {
+    switch (tier) {
+      case "quiet":
+        return InterruptionLevel.passive;
+      case "chatty":
+      case "clingy":
+        return InterruptionLevel.timeSensitive;
+      default:
+        return InterruptionLevel.active;
+    }
+  }
+
   /// 通知点按回调（main.dart 注入：回传 outcome 反馈）
   static void Function(String deliveryId, String outcome)? onOutcome;
 
@@ -81,27 +172,18 @@ class LocalNotificationService {
         final PermissionStatus status = await Permission.notification.request();
         debugPrint("[local-notification] permission=$status");
       }
-      // 显式创建 HIGH 重要性渠道（2026-10-13 建 / 2026-11-23 修条件嵌套）：
-      // 厂商推送（HMS 等）的服务端 payload 指定 channel_id="proactive"，渠道必须
-      // 在首条推送到达前就存在，否则华为直接丢弃这条通知（实测：网关返回
-      // 80000000 Success，手机上什么都没有）。**建渠道与申请权限是两件事**，
-      // 旧写法 `Platform.isAndroid && requestNotificationPermission` 把两者绑在
-      // 一个 if 里，而手机端 init 传的正是 requestNotificationPermission=false
-      // （权限延后到进主壳才申请）→ 渠道从未创建 → 离线推送 100% 弹不出来。
-      await _plugin
+      // 显式创建五档通知渠道（2026-10-13 建 / 2026-11-23 修条件嵌套 /
+      // 2026-12-06 扩成五档）：厂商推送（HMS 等）的服务端 payload 按用户档位
+      // 指定 channel_id，渠道必须在首条推送到达前就存在，否则华为直接丢弃这条
+      // 通知（实测：网关返回 80000000 Success，手机上什么都没有）。
+      // **建渠道与申请权限是两件事**，旧写法把两者绑在一个 if 里，而手机端 init
+      // 传的正是 requestNotificationPermission=false → 渠道从未创建 → 推送弹不出来。
+      final AndroidFlutterLocalNotificationsPlugin? androidPlugin = _plugin
           .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin>()
-          ?.createNotificationChannel(
-            const AndroidNotificationChannel(
-              "proactive",
-              "主动提醒",
-              description: "Agent 主动消息与日程提醒（横幅弹窗）",
-              importance: Importance.high,
-              playSound: true,
-              enableVibration: true,
-              showBadge: true,
-            ),
-          );
+              AndroidFlutterLocalNotificationsPlugin>();
+      for (final AndroidNotificationChannel channel in _tierChannels) {
+        await androidPlugin?.createNotificationChannel(channel);
+      }
       // 渠道被用户关掉的埋点（2026-11-23 M1，护栏指标）：每次启动查一次。
       unawaited(_reportDisabledChannels());
     }
@@ -268,23 +350,29 @@ class LocalNotificationService {
     }).toList();
 
     // 「为什么是现在」一句话（§3.10，服务端 explainTiming 产出）：走 Android
-    // subText 副题行（标题下方一行小字），同一条 proactive 渠道、不新建渠道，
-    // 正文 body 一字不动；iOS 无副题槽位，忽略即可（点开回 App 长按气泡同样能看）。
+    // subText 副题行（标题下方一行小字），不改变档位渠道，正文 body 一字不动；
+    // iOS 无副题槽位，忽略即可（点开回 App 长按气泡同样能看）。
     final String? whyLine = (why ?? "").trim().isEmpty ? null : why!.trim();
+    // 推送程度随五档走（2026-12-06）：安静档只进通知栏，黏人档最高。
+    final AndroidNotificationChannel channel = _channelForTier(_frequencyTier);
+    final bool gentle =
+        channel.importance == Importance.min || channel.importance == Importance.low;
     final AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
-      "proactive",
-      "主动提醒",
-      channelDescription: "Agent 主动消息与日程提醒",
-      importance: Importance.high,
-      priority: Priority.high,
+      channel.id,
+      channel.name,
+      channelDescription: channel.description,
+      importance: channel.importance,
+      priority: gentle ? Priority.low : Priority.high,
+      playSound: channel.playSound,
+      enableVibration: channel.enableVibration,
       category: AndroidNotificationCategory.reminder,
       actions: androidActions,
       subText: whyLine,
     );
-    const DarwinNotificationDetails iosDetails = DarwinNotificationDetails(
+    final DarwinNotificationDetails iosDetails = DarwinNotificationDetails(
       presentAlert: true,
       presentSound: true,
-      interruptionLevel: InterruptionLevel.timeSensitive,
+      interruptionLevel: _iosLevelForTier(_frequencyTier),
     );
     final NotificationDetails details = NotificationDetails(
       android: androidDetails,

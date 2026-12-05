@@ -11,6 +11,8 @@ import {
   JPushProvider,
   MobilePushService,
   WebhookPushProvider,
+  type PushProvider,
+  type PushTarget,
 } from "../src/proactivity/mobile-push-service.js";
 import { DELIVERY_RETRY_MS } from "../src/proactivity/arbiter.js";
 import { ProactiveDeliveryService } from "../src/proactivity/delivery-service.js";
@@ -588,5 +590,91 @@ test("pipeline: WS 竞态失败也触发离线推送升级", async () => {
     void DELIVERY_RETRY_MS;
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── 2026-12-06 多 token / 五档推送程度 ───
+
+class RecordingProvider implements PushProvider {
+  readonly name = "recording";
+  readonly seen: string[] = [];
+  constructor(private readonly okToken: string) {}
+  isConfigured(): boolean {
+    return true;
+  }
+  async push(target: PushTarget, _input: unknown) {
+    this.seen.push(target.token ?? "");
+    return { ok: target.token === this.okToken };
+  }
+}
+
+test("push service: 多条目时优先尝试最新注册的 token（旧实现只取最旧 3 条）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mobile-push-order-"));
+  try {
+    const provider = new RecordingProvider("tok-5");
+    const service = new MobilePushService({ registryPath: join(dir, "t.json"), providers: [provider] });
+    for (let i = 1; i <= 5; i++) {
+      service.register("user-a", { provider: "recording", token: `tok-${i}`, deviceId: `d${i}` });
+    }
+    const result = await service.push({
+      actorId: "user-a",
+      title: "t",
+      body: "b",
+      importance: "high",
+      kind: "greeting",
+      deliveryId: "d",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(provider.seen[0], "tok-5", "最新注册的 token 必须第一个尝试");
+    assert.equal(provider.seen.length, 1, "成功即止，不重复打扰旧设备");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("huawei provider: 五档映射到不同通知渠道（推送程度），未登记 kind 取叶子分类", async () => {
+  const { calls, restore } = stubFetch((url) => {
+    if (url.includes("oauth-login")) {
+      return { status: 200, body: JSON.stringify({ access_token: "tok", expires_in: 3600 }) };
+    }
+    return { status: 200, body: JSON.stringify({ code: "80000000", msg: "Success" }) };
+  });
+  try {
+    const provider = new HuaweiPushProvider("app-id", "secret");
+    const expected: Record<string, string> = {
+      quiet: "proactive_quiet",
+      reserved: "proactive_reserved",
+      normal: "proactive",
+      chatty: "proactive_chatty",
+      clingy: "proactive_clingy",
+    };
+    for (const [tier, channel] of Object.entries(expected)) {
+      const before = calls.length;
+      await provider.push(
+        { provider: "huawei", token: "hms-token" },
+        {
+          actorId: "a@x.com",
+          title: "t",
+          body: "b",
+          importance: "medium",
+          kind: "health.medication_miss",
+          deliveryId: `d-${tier}`,
+          tier: tier as "quiet" | "reserved" | "normal" | "chatty" | "clingy",
+        },
+      );
+      const send = calls.slice(before).find((c) => c.url.includes("messages:send"));
+      assert.ok(send, `tier=${tier} 应发送推送`);
+      const payload = JSON.parse(String(send.init.body)) as {
+        message: { android: { category: string; notification: { channel_id: string } } };
+      };
+      assert.equal(payload.message.android.notification.channel_id, channel, `tier=${tier} 渠道`);
+      assert.equal(
+        payload.message.android.category,
+        "WORK",
+        "health.medication_miss 必须按叶子命中 WORK，而不是回落 MARKETING",
+      );
+    }
+  } finally {
+    restore();
   }
 });

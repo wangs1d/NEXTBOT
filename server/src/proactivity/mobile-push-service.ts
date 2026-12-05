@@ -14,6 +14,7 @@
 import { readJson, writeJson } from "./persist-file.js";
 import { notificationIdFor } from "./notification-id.js";
 import type { ClientActionIntent } from "./action-intent-service.js";
+import type { FrequencyTier } from "./touchpoint-planner.js";
 
 export type PushInput = {
   actorId: string;
@@ -49,6 +50,11 @@ export type PushInput = {
    * 统一推送出口据此跳过二次留痕，避免同一句话在对话里出现两遍。
    */
   skipChatMirror?: boolean;
+  /**
+   * 用户主动频率五档（2026-12-06）：只决定「推送程度」（通知渠道/提醒强度），
+   * 不参与频次裁决。由 MobilePushService 按 actorId 解析后注入，provider 直接读。
+   */
+  tier?: FrequencyTier;
 };
 
 /** 通知 id 的唯一口径：有 intent 用 intent，没有就用 delivery（两端必须一致）。
@@ -134,16 +140,29 @@ const KIND_CATEGORY: Record<string, string> = {
   flight: "TRAVEL",
   hotel: "TRAVEL",
   ride: "TRAVEL",
+  transfer_reminder: "TRAVEL",
   location_arrival: "TRAVEL",
   location_enter: "TRAVEL",
   place_home_arrival: "TRAVEL",
   place_home_departure: "TRAVEL",
   place_work_arrival: "TRAVEL",
   place_new_city: "TRAVEL",
+  commute_leave_home: "TRAVEL",
+  commute_leave_work: "TRAVEL",
+  geofence_event: "TRAVEL",
   // 工作事项提醒 → WORK（日程/待办/会议/DDL/各类简报）
   reminder: "WORK",
   schedule_reminder: "WORK",
+  schedule_pre_reminder: "WORK",
   intelligent_reminder: "WORK",
+  medication: "WORK",
+  medication_miss: "WORK",
+  bill_due: "WORK",
+  bill_parcel: "WORK",
+  parcel_pending: "WORK",
+  price_watch_hit: "WORK",
+  schedule_change: "WORK",
+  schedule_conflict: "WORK",
   life_reminder: "WORK",
   meeting_soon: "WORK",
   meeting_soon_early: "WORK",
@@ -153,6 +172,8 @@ const KIND_CATEGORY: Record<string, string> = {
   task_progress: "WORK",
   task_approval: "WORK",
   task_celebration: "WORK",
+  // 分级触达（ReachRouter）的 popup/chat 升级：需要用户拍板，按工作事项提醒
+  confirmation: "WORK",
   goal_progress: "WORK",
   goal_ready: "WORK",
   goal_blocked: "WORK",
@@ -176,6 +197,11 @@ const KIND_CATEGORY: Record<string, string> = {
   // 即时聊天 → IM（Agent 主动发起的聊天内容：关怀、分享、追问等）
   greeting: "IM",
   followup: "IM",
+  commitment: "IM",
+  social_opportunity: "IM",
+  rhythm_insight: "IM",
+  preference_change_noted: "IM",
+  preference_reversal_confirm: "WORK",
   interest_share: "IM",
   interest_alert: "IM",
   message: "IM",
@@ -191,10 +217,66 @@ const KIND_CATEGORY: Record<string, string> = {
   first_meeting_intro: "IM",
 };
 
-/** 未登记的 kind 一律按资讯营销类（静默通知）——合规优先，不冒用服务类权益。 */
+/**
+ * 未登记的 kind 按资讯营销类（静默通知）——合规优先，不冒用服务类权益。
+ *
+ * 带命名空间前缀的 kind（action.bill_parcel / health.medication_miss /
+ * wellness.sleep_boundary）先取叶子再查一次：此前只做全串匹配，导致
+ * `action.schedule_change`、`health.medication_miss` 这类真实业务提醒全部
+ * 落到 MARKETING——华为照回 80000000 Success，手机上却静默不弹。
+ */
 function categoryForKind(kind?: string): string {
   const key = String(kind ?? "").toLowerCase();
-  return KIND_CATEGORY[key] ?? "MARKETING";
+  const direct = KIND_CATEGORY[key];
+  if (direct) return direct;
+  const leaf = key.split(/[.:]/).pop() ?? key;
+  return KIND_CATEGORY[leaf] ?? "MARKETING";
+}
+
+/**
+ * 五档 → 推送程度（2026-12-06 用户定调）：
+ * 五档保留，每一档对应不同的通知强度；但不再有间隔/硬闸，条数由评审模型决定。
+ *
+ * 客户端 LocalNotificationService 会创建同名渠道（重要度逐档递增），
+ * 厂商推送按这里下发的 channel_id 落到对应渠道；两端渠道 id 必须逐字一致。
+ */
+const TIER_CHANNEL: Record<FrequencyTier, string> = {
+  quiet: "proactive_quiet",
+  reserved: "proactive_reserved",
+  normal: "proactive",
+  chatty: "proactive_chatty",
+  clingy: "proactive_clingy",
+};
+
+/** 华为推送 urgency（Android 8+ 以渠道重要度为准，这里给厂商一个一致信号） */
+const TIER_HUAWEI_URGENCY: Record<FrequencyTier, "LOW" | "NORMAL" | "HIGH"> = {
+  quiet: "LOW",
+  reserved: "NORMAL",
+  normal: "HIGH",
+  chatty: "HIGH",
+  clingy: "HIGH",
+};
+
+/** 华为 Android 8.0 以下遗留 priority：0=低 1=默认 2=高（heads-up） */
+const TIER_ANDROID_PRIORITY: Record<FrequencyTier, number> = {
+  quiet: 0,
+  reserved: 1,
+  normal: 2,
+  chatty: 2,
+  clingy: 2,
+};
+
+/** Bark（iOS）打断级别：安静档 passive，主动/黏人档 timeSensitive */
+const TIER_BARK_LEVEL: Record<FrequencyTier, "passive" | "active" | "timeSensitive"> = {
+  quiet: "passive",
+  reserved: "active",
+  normal: "active",
+  chatty: "timeSensitive",
+  clingy: "timeSensitive",
+};
+
+function tierOf(input: PushInput): FrequencyTier {
+  return input.tier ?? "normal";
 }
 
 async function postJson(url: string, headers: Record<string, string>, body: unknown): Promise<{ ok: boolean; status: number; text: string }> {
@@ -237,11 +319,10 @@ export class JPushProvider implements PushProvider {
             android: {
               alert: `${input.title}：${input.body}`,
               title: input.title,
-              // 顶部横幅弹窗（heads-up）：channel_id 指向客户端 init 时创建的
-              // HIGH 重要性渠道（LocalNotificationService），priority=2 为
-              // Android 8.0 以下的遗留横幅优先级
-              channel_id: "proactive",
-              priority: 2,
+              // 推送程度随五档走（2026-12-06）：channel_id 指向客户端为每一档
+              // 创建的渠道，priority 是 Android 8.0 以下的遗留等级。
+              channel_id: TIER_CHANNEL[tierOf(input)],
+              priority: TIER_ANDROID_PRIORITY[tierOf(input)],
               category: "reminder",
             },
             ios: { alert: `${input.title}：${input.body}`, sound: "default", badge: 1 },
@@ -282,7 +363,15 @@ export class BarkProvider implements PushProvider {
       const result = await postJson(
         this.url,
         {},
-        { title: input.title, body, group: "nextbot", level: input.importance === "critical" ? "timeSensitive" : "active" },
+        {
+          title: input.title,
+          body,
+          group: "nextbot",
+          level:
+            input.importance === "critical"
+              ? "timeSensitive"
+              : TIER_BARK_LEVEL[tierOf(input)],
+        },
       );
       return result.ok ? { ok: true } : { ok: false, reason: `bark HTTP ${result.status}: ${result.text}` };
     } catch (err) {
@@ -321,6 +410,8 @@ export class WebhookPushProvider implements PushProvider {
           intentId: input.intentId ?? "",
           notificationId: notificationIdFor(pushNotificationKey(input)),
           actionIntent: input.actionIntent ?? null,
+          tier: tierOf(input),
+          pushChannel: TIER_CHANNEL[tierOf(input)],
         },
       );
       return result.ok ? { ok: true } : { ok: false, reason: `webhook HTTP ${result.status}: ${result.text}` };
@@ -396,14 +487,15 @@ export class HuaweiPushProvider implements PushProvider {
         message: {
           android: {
             collapse_key: -1,
-            urgency: "HIGH",
+            urgency: TIER_HUAWEI_URGENCY[tierOf(input)],
             category,
             notification: {
               title,
               body,
-              // 顶部横幅弹窗（heads-up）：channel_id 指向客户端 init 时创建的
-              // HIGH 重要性渠道（LocalNotificationService："proactive"）
-              channel_id: "proactive",
+              // 推送程度随五档走（2026-12-06）：客户端为每一档建了同名渠道
+              // （proactive_quiet / proactive_reserved / proactive /
+              // proactive_chatty / proactive_clingy），重要性逐档递增。
+              channel_id: TIER_CHANNEL[tierOf(input)],
               // 点击行为：华为 Push API v1 的 ClickAction.type 合法取值为
               // 1=自定义动作（必填 intent）/ 2=打开 HTTPS 网页（必填 url）/
               // 3=启动本地应用 / 4=富媒体（必填 rich_resource）。**没有 0**——
@@ -526,7 +618,13 @@ export class HuaweiPushProvider implements PushProvider {
 
 type PersistedTokens = Record<string, PushTokenEntry[]>;
 
-export type MobilePushDeps = { registryPath: string; env?: NodeJS.ProcessEnv; providers?: PushProvider[] };
+export type MobilePushDeps = {
+  registryPath: string;
+  env?: NodeJS.ProcessEnv;
+  providers?: PushProvider[];
+  /** 用户五档（推送程度）；缺省 normal，不参与频次裁决 */
+  tierOf?: (actorId: string) => FrequencyTier;
+};
 
 export class MobilePushService {
   private readonly providers: PushProvider[];
@@ -639,10 +737,15 @@ export class MobilePushService {
     const entries = this.listByActor(input.actorId).filter((e) => this.providers.some((p) => p.name === e.provider && p.isConfigured()));
     if (entries.length === 0) return { ok: false, provider: "none", reason: "no_registered_token" };
     let lastReason = "all_failed";
-    for (const entry of entries.slice(0, 3)) {
+    const tier = input.tier ?? this.deps.tierOf?.(input.actorId) ?? "normal";
+    const enriched: PushInput = { ...input, tier };
+    // 新注册的 token 追加在表尾（register 里 list.push）：必须「最新优先」尝试。
+    // 旧实现只遍历 entries.slice(0, 3)（最旧三条），条目一多，本机最新 token
+    // 永远轮不到——表现为「有推送通道，但一条也收不到」。旧条目仍作为回退。
+    for (const entry of [...entries].reverse()) {
       const provider = this.providers.find((p) => p.name === entry.provider)!;
       try {
-        const result = await provider.push({ provider: entry.provider, token: entry.token }, input);
+        const result = await provider.push({ provider: entry.provider, token: entry.token }, enriched);
         if (result.ok) return { ok: true, provider: provider.name };
         lastReason = result.reason ?? "provider_failed";
       } catch (err) {
