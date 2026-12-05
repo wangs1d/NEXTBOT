@@ -715,7 +715,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         _DynamicsKind.mail => _AggregateCard(
             icon: Icons.mail_outline,
             cap: "邮件 · ${card.items.length} 封要事",
-            // 卡面平铺最近几封的单行摘要（标题 + 时间），不再一次只露一封；
+            // 卡面平铺最近几封的单行摘要（标题 + 内容 + 时间），不再一次只露一封；
             // 每封的完整内容点卡进「邮件要事」详情页看（2026-12-04）。
             pages: <Widget>[
               _MailStackPanel(items: card.items.take(3).toList()),
@@ -1818,7 +1818,7 @@ class _BillMiniPanel extends StatelessWidget {
   }
 }
 
-/// 邮件卡卡面：平铺最近几封要事的单行摘要（标题 + 时间）。
+/// 邮件卡卡面：平铺最近几封要事，每封一行「标题 + 内容摘要 + 时间」。
 /// 「几个」指同屏并列多封而不是轮播一封；完整内容点卡进详情页看。
 class _MailStackPanel extends StatelessWidget {
   const _MailStackPanel({required this.items});
@@ -1834,27 +1834,41 @@ class _MailStackPanel extends StatelessWidget {
       children: <Widget>[
         for (final Map<String, dynamic> item in items)
           Padding(
-            padding: const EdgeInsets.only(bottom: 9),
+            padding: const EdgeInsets.only(bottom: 6),
             child: Row(
               children: <Widget>[
                 Expanded(
-                  child: Text(
-                    item["title"]?.toString() ?? "邮件",
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
+                  child: Text.rich(
+                    TextSpan(
+                      children: <InlineSpan>[
+                        TextSpan(
+                          text: item["title"]?.toString() ?? "邮件",
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        if ((item["text"]?.toString() ?? "").isNotEmpty)
+                          TextSpan(
+                            text: "  ${item["text"]}",
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                      ],
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Text(
                   MobileDynamicsPageState._fmtTime(
                     ((item["at"] as num?) ?? 0).toInt(),
                   ),
-                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                  style: TextStyle(color: p.textMuted, fontSize: 10.5),
                 ),
               ],
             ),
@@ -1864,7 +1878,7 @@ class _MailStackPanel extends StatelessWidget {
   }
 }
 
-/// 邮件页：最新一封的标题 / 摘要 / 时间。
+/// 短信摘要面板：标题 / 摘要 / 时间。
 class _MailPanel extends StatelessWidget {
   const _MailPanel({required this.item});
 
@@ -2025,7 +2039,8 @@ class _DynamicsLayoutStore {
 // —— 槽位卡 —— //
 
 /// 顶部槽位卡：玻璃壳 + 类型头 + 按类定制的主体。
-/// 快递 = 标题/来源 + 反白取件码；账单 = 合计/订阅小轮播；邮件 = 最新一封标题。
+/// 快递 = 标题/来源 + 反白取件码；账单 = 合计/订阅小轮播；
+/// 邮件 = 最近几封标题 + 摘要平铺。
 class _TopCard extends StatelessWidget {
   const _TopCard({
     required this.card,
@@ -2204,22 +2219,8 @@ class _TopCard extends StatelessWidget {
         );
         break;
       case _DynamicsKind.mail:
-        body = Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              card.items.first["title"]?.toString() ?? "邮件",
-              style: TextStyle(
-                color: p.textPrimary,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                letterSpacing: -0.2,
-              ),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        );
+        // 槽位与信息流同构：平铺最近几封的标题 + 一行内容摘要。
+        body = _MailStackPanel(items: card.items.take(3).toList());
         break;
       case _DynamicsKind.sms:
         // 短信槽位：号码/发件人 + 最新一条正文 + 时间。

@@ -50,27 +50,10 @@ const DEFAULT_KIND_COOLDOWN_MS: Record<string, number> = {
 const DEFAULT_UNKNOWN_KIND_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
 /**
- * 「每天最多一次」语义的 kind：按日历日本地日去重（而非 24h 滚动冷却）。
- * 滚动冷却下晨间问候时刻每天提前几分钟就会吞掉次日的晨报（实测：
- * d1 8:50 问候 → d2 7:50 晨报被 24h 冷却拦截）。日历日语义才符合
- * "每天最多一次"的用户预期。
- */
-const DAILY_ONCE_KINDS = new Set(["greeting", "interest_share", "monthly_report", "digest"]);
-
-/**
  * 冷却按「同一件事」计的 kind（2026-11-30，PRD §3.5 限制）。
  *
- * 分 kind 冷却的本意是拦住**同一件事说第二遍**，但跟进类的 kind 是个大类
- * （`commitment` 覆盖用户所有未来事件）：按 kind 记冷却，等于「今天说过一句
- * 『面试辛苦了』，下午那句『搬家最累』就不许说了」——而 §3.5 的三条限制里没有
- * 这一条：「同一事件最多跟进 1 次；用户点了『别跟进这个』，同类事件 30 天内不再
- * 跟进；计入社交日预算」。拦住 B 事件靠的是那三条（事件指纹 + 类别抑制 + 社交预算），
- * 不是靠 A 事件的冷却。跨事件的合并/顺延由 §3.4 的 slot 容量与同触点合并负责
- * （「同一 slot 内的 3 条候选合并为 1 条投递」），限流不该替计划层做决定。
- *
- * 因此这些 kind 的冷却键带上提案身份（dedupKey，跟进类形如
- * `commitment:followup:<事件指纹 id>`）：同一件事仍在冷却里，不同件事各说各的。
- * 未带身份的调用（hub 快路径、旧调用点）退回按 kind 计——保守，不改既有语义。
+ * 2026-12-05 硬闸拆除后，这些冷却不再参与开口裁决，只作为诊断/反馈学习数据保留
+ * （noteOutcome 的自适应冷却仍按同一口径记账）。真正防重复的是已说过台账。
  */
 const IDENTITY_SCOPED_KINDS = new Set(["commitment", "followup"]);
 
@@ -252,12 +235,13 @@ export class FrequencyGovernor {
    * 这里返回「还要等多久」，调用方把提案留在待发区，到点和后面的兄弟合并成一条。
    * 用户自己的提醒/闹钟/critical 不查这道闸（调用方传 essential 跳过）。
    */
-  agentGapRemainingMs(actorId: string, now: Date = this.nowFn()): number {
-    const state = this.stateOf(actorId, now);
-    const last = state.lastAgentAt ?? 0;
-    if (last <= 0) return 0;
-    const window = this.mergeWindowMsOf(actorId);
-    return Math.max(0, last + window - now.getTime());
+  /**
+   * 最小间隔闸：2026-12-05 用户定调「硬闸全拆，只留去重」——不再按合并窗口
+   * 阻塞第二条消息；重复内容由 OutboundBroker 的已说过台账与 dedupKey 拦截。
+   * 保留方法签名给既有调用点（返回 0 = 随时可发）。
+   */
+  agentGapRemainingMs(_actorId: string, _now: Date = this.nowFn()): number {
+    return 0;
   }
 
   /** 该 actor 上一条自发消息的时刻（诊断用） */
@@ -271,13 +255,11 @@ export class FrequencyGovernor {
   }
 
   /**
-   * 档位功能开关（§3.10 表）：「只在有事时」关掉跟进类提问——
-   * 这一档的语义是「有事直说，别没事找我」，追问和提问都属于后者。
-   * 社交类不在此判定（由 socialBudgetOf=0 兜住）。
+   * 档位功能开关（§3.10 表）：2026-12-05 起档位只是评审偏好，不再关掉任何功能。
+   * 保留方法签名给既有调用点。
    */
-  tierAllows(actorId: string, feature: "followup" | "ask_you"): boolean {
-    void feature; // 两个特性在同一档上同开同关，故不看具体值
-    return (this.tierOf?.(actorId) ?? "normal") !== "quiet";
+  tierAllows(_actorId: string, _feature: "followup" | "ask_you"): boolean {
+    return true;
   }
 
   /** 注入勿扰检查（每用户 DND 开关；传 null 清除） */
@@ -459,57 +441,16 @@ export class FrequencyGovernor {
     now: Date = this.nowFn(),
     opts?: { awake?: boolean; tier?: "must" | "social"; identity?: string },
   ): FrequencyVerdict {
-    const state = this.stateOf(actorId, now);
+    void kind;
+    void opts;
+    void now;
 
-    // 规则 0：用户勿扰（AutonomySettingsStore DND）——medium/low 一律沉默，
-    // high 及以上放行（紧急事不被勿扰吞掉）
+    // 唯一保留的硬闸：用户自己开的勿扰（medium/low 沉默，high 及以上放行）。
+    // 每日额度、社交额度、分 kind 冷却、合并窗口 2026-12-05 全部拆除——
+    // 值不值得说交给评审模型，重复内容交给已说过台账去重。
     if (this.dndCheck?.(actorId) === true && importance !== "high") {
       return { allowed: false, reason: "dnd_active" };
     }
-
-    // 规则 1：每日总预算
-    if (state.dailyCount >= this.dailyBudget) {
-      return { allowed: false, reason: `daily_budget_exhausted(${state.dailyCount}/${this.dailyBudget})` };
-    }
-
-    // 规则 1b：社交类独立预算（与事务类分账，见 socialDailyBudget 注释），
-    // 上限按用户频率档取（§3.10：只在有事时 0 / 正常 2 / 多聊点 4）
-    if (opts?.tier === "social") {
-      const budget = this.socialBudgetOf(actorId);
-      if (state.socialCount >= budget) {
-        return {
-          allowed: false,
-          reason: `social_budget_exhausted(${state.socialCount}/${budget},tier=${
-            this.tierOf?.(actorId) ?? "normal"
-          })`,
-        };
-      }
-    }
-
-    // 规则 2：分 kind 冷却（未知 kind 用默认冷却，防新标签绕过）。
-    // 跟进类大类按「同一件事」分桶（cooldownBucket）：A 事件的跟进不该拦住 B 事件的
-    // 跟进（§3.5 的三条限制里没有这一条），但理由串仍报 kind 名，用户侧文案与
-    // explain.ts 的解析口径不变。
-    const bucket = cooldownBucket(kind, opts?.identity);
-    const lastAt = state.kindLastAt.get(bucket);
-    if (lastAt !== undefined) {
-      // 日历日 kind：同一天已发过即拦（跨零点立刻恢复资格）
-      if (DAILY_ONCE_KINDS.has(kind)) {
-        if (localDateKey(new Date(lastAt)) === state.dateKey) {
-          return { allowed: false, reason: `daily_once(${kind},${state.dateKey})` };
-        }
-      } else {
-        const elapsed = now.getTime() - lastAt;
-        const cooldown = this.kindCooldownMs[kind] ?? DEFAULT_UNKNOWN_KIND_COOLDOWN_MS;
-        if (elapsed < cooldown) {
-          return {
-            allowed: false,
-            reason: `kind_cooldown(${kind},${Math.round(elapsed / 60000)}m<${Math.round(cooldown / 60000)}m)`,
-          };
-        }
-      }
-    }
-
     return { allowed: true, reason: "ok" };
   }
 

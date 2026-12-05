@@ -110,7 +110,7 @@
       <canvas id="view" width="480" height="640"></canvas>
       <div class="upload-overlay" id="uploadOverlay" hidden>
         <div class="upload-box">
-          <div class="upload-text" id="uploadText">校验中…</div>
+          <div class="upload-text" id="uploadText" hidden></div>
           <div class="upload-bar"><div class="upload-fill" id="uploadFill"></div></div>
         </div>
       </div>
@@ -790,7 +790,8 @@
   // ── 头像上传 / 热切换 ──
   function showUpload(text, pct) {
     uploadOverlay.hidden = false;
-    uploadText.textContent = text;
+    uploadText.textContent = text || '';
+    uploadText.hidden = !text;   // 过程零文案：只留进度条，错误信息才显示文字
     uploadFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
   }
   function hideUpload() { uploadOverlay.hidden = true; }
@@ -808,7 +809,7 @@
 
     avatarBtn.disabled = true;
     sendBtn.disabled = true;
-    showUpload('上传并校验中…', 8);
+    showUpload('', 8);
 
     try {
       const fd = new FormData();
@@ -824,15 +825,14 @@
         return;
       }
 
-      showUpload('已接收，准备重建…', 15);
+      showUpload('', 15);
       const job = data.job;
       for (;;) {
         await new Promise(r => setTimeout(r, 400));
         const s = await (await fetch('/api/avatar/status/' + job, { cache: 'no-store' })).json();
-        showUpload(s.message || '处理中…', s.progress || 15);
+        showUpload('', s.progress || 15);   // 主流做法：过程只走进度条，不冒技术文案
         if (s.state === 'ready') {
           hideUpload();
-          addMsg('sys', '头像已切换');
           clearStage();
           break;
         }

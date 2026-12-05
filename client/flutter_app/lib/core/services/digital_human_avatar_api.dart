@@ -54,10 +54,13 @@ class DigitalHumanAvatarApi {
       ));
     final http.StreamedResponse response =
         await _client.send(request).timeout(const Duration(seconds: 60));
+    final String body = utf8.decode(await response.stream.toBytes());
+    if (response.statusCode != 200) {
+      throw StateError(_httpErrorMessage(response.statusCode, body));
+    }
     final Map<String, dynamic> data =
-        jsonDecode(utf8.decode(await response.stream.toBytes()))
-            as Map<String, dynamic>;
-    if (response.statusCode != 200 || data["ok"] != true) {
+        jsonDecode(body) as Map<String, dynamic>;
+    if (data["ok"] != true) {
       throw StateError(_message(data) ?? "头像上传失败");
     }
     final Object? job = data["job"];
@@ -71,11 +74,12 @@ class DigitalHumanAvatarApi {
     final Uri uri = Uri.parse("$_baseUrl/api/avatar/status/$jobId");
     final http.Response response =
         await _client.get(uri).timeout(const Duration(seconds: 15));
-    final Map<String, dynamic> data =
-        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+    final String body = utf8.decode(response.bodyBytes);
     if (response.statusCode != 200) {
-      throw StateError(_message(data) ?? "头像任务查询失败");
+      throw StateError(_httpErrorMessage(response.statusCode, body));
     }
+    final Map<String, dynamic> data =
+        jsonDecode(body) as Map<String, dynamic>;
     return DigitalHumanAvatarJob(
       state: (data["state"] ?? "").toString(),
       progress: (data["progress"] as num?)?.round() ?? 0,
@@ -103,6 +107,22 @@ class DigitalHumanAvatarApi {
   }
 
   void close() => _client.close();
+
+  /// 非 200 响应文案：优先取服务端 JSON 里的 message/detail；纯文本错误体
+  /// （网关/框架的 "Internal Server Error"）给带状态码的兜底，绝不再让
+  /// jsonDecode 把错误体当 JSON 解析成 FormatException。
+  static String _httpErrorMessage(int statusCode, String body) {
+    try {
+      final Object? decoded = jsonDecode(body);
+      if (decoded is Map) {
+        final String? message = _message(Map<String, dynamic>.from(decoded));
+        if (message != null && message.isNotEmpty) return message;
+      }
+    } catch (_) {
+      // 非 JSON 错误体：走兜底文案
+    }
+    return "数字人服务异常（HTTP $statusCode）";
+  }
 
   static String? _message(Map<String, dynamic> data) {
     final Object? message = data["message"];
@@ -181,12 +201,36 @@ class DigitalHumanAvatarSync {
       for (int attempt = 0; attempt < 300; attempt++) {
         await Future<void>.delayed(const Duration(milliseconds: 800));
         final DigitalHumanAvatarJob status = await api.status(job);
-        if (status.isReady || status.isError) return;
+        if (status.isReady || status.isError) {
+          // 重建成功后顺手把服务端抠好的静态素材拉回本地（2026-12-04
+          // 更换历史定调）：素材落本地，静态展示不再依赖服务在线，RTC
+          // 通道没跑起来（iOS/直播开关关）也能拿到同一张抠图。
+          if (status.isReady) await _pullCutout(api);
+          return;
+        }
       }
     } catch (_) {
       // 服务未就绪 / 网络抖动：冷却结束后下一次触发再试
     } finally {
       api.close();
+    }
+  }
+
+  /// 把服务端当前（刚重建完成、即本机原图）的抠图素材拉回本地历史。
+  ///
+  /// 只在「本机刚上传重建成功」后调用——此时服务端头像与本机原图同源，
+  /// 拉回来的抠图必然对应本地哈希，不会串到别人设备刚换的形象。
+  static Future<void> _pullCutout(DigitalHumanAvatarApi api) async {
+    final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
+    if (store.sourceHash == null) return; // 内置形象无需抠图
+    try {
+      final http.Response response = await api._client
+          .get(Uri.parse("${api._baseUrl}/api/avatar/cutout"))
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) return;
+      await store.setCutoutBytes(response.bodyBytes);
+    } catch (_) {
+      // 拉取失败无碍：RTC ready 消息仍会触发 _syncCutout 重试。
     }
   }
 }

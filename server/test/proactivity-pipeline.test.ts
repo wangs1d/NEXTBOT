@@ -433,7 +433,8 @@ test("pipeline: WS 发送失败 → 走离线出口即丢，不保留待发区�
   try {
     h.presence.markConnected("user-a", NOON - 5 * 60_000);
     const d = h.pipeline.submitProposal(proposal());
-    assert.equal(d.verdict, "delivered");
+    assert.equal(d.verdict, "deferred", "仲裁放行不等于传输送达");
+    assert.ok(d.reasonChain.includes("transport_pending"));
     assert.equal(h.delivered.length, 0, "发送失败不产出投递");
     await new Promise((r) => setImmediate(r));
     assert.equal(h.pipeline.diagnostics().pending.length, 0, "竞态失败也出队，不保留待发区");
@@ -460,7 +461,7 @@ test("pipeline: 对话中提案延迟 90s 后自动投递", () => {
   }
 });
 
-test("pipeline: social 层预算耗尽节流（governor 共享口径）", () => {
+test("pipeline: 社交日预算不再节流（2026-12-05 硬闸全拆）", () => {
   const h = makeHarness({ dailyBudget: 1 });
   try {
     h.presence.markConnected("user-a", NOON - 5 * 60_000);
@@ -474,7 +475,7 @@ test("pipeline: social 层预算耗尽节流（governor 共享口径）", () => 
         directText: "另外你昨天说的那家店我路过了，人不多。",
       }),
     );
-    assert.equal(second.verdict, "throttled");
+    assert.equal(second.verdict, "delivered");
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }
@@ -527,7 +528,7 @@ test("pipeline: unknown deliveryId 的 outcome 返回 false", () => {
 
 // ─── 频控持久化 ───
 
-test("governor: 快照恢复（重启不重置预算与冷却）", () => {
+test("governor: 快照恢复用量；冷却不再作为拦截依据", () => {
   const g1 = new FrequencyGovernor({ ignoreEnv: true });
   g1.record("u", "care", new Date(NOON - 60_000));
   g1.noteOutcome("care", false);
@@ -536,10 +537,9 @@ test("governor: 快照恢复（重启不重置预算与冷却）", () => {
   g2.restore(snap);
   assert.equal(g2.usageSnapshot()[0].dailyCount, 1);
   assert.equal(g2.snapshot().cooldowns.care, snap.cooldowns.care);
-  // 恢复后 kind 冷却沿用：1 分钟前刚触发过 care（8h 冷却）→ 拦截
+  // 2026-12-05：分 kind 冷却只留作诊断/学习数据，不再拦截开口
   const v = g2.canTrigger("u", "care", "medium", new Date(NOON));
-  assert.equal(v.allowed, false);
-  assert.ok(v.reason.startsWith("kind_cooldown"), `reason=${v.reason}`);
+  assert.equal(v.allowed, true);
 });
 
 test("governor: 自适应冷却上下界（负反馈×1.5 上限 48h，正反馈回落不低于默认）", () => {

@@ -376,6 +376,19 @@ export async function executeMemoryLifecycleAction(
 }
 
 const actionExecutors = new Map<string, MemoryLifecycleExecutor>();
+const acceptanceBarriers = new Set<(request: MemoryLifecycleRequest) => void>();
+const actorClearBarriers = new Set<(actorId: string) => void>();
+
+export function registerMemoryActorClearBarrier(barrier: (actorId: string) => void): () => void {
+  actorClearBarriers.add(barrier);
+  return () => { actorClearBarriers.delete(barrier); };
+}
+
+/** Synchronous consumers establish durable read/commit barriers before actor-lock waits. */
+export function registerMemoryLifecycleBarrier(barrier: (request: MemoryLifecycleRequest) => void): () => void {
+  acceptanceBarriers.add(barrier);
+  return () => { acceptanceBarriers.delete(barrier); };
+}
 
 export function registerMemoryLifecycleExecutor(
   actionId: string,
@@ -398,6 +411,7 @@ export class MemoryLifecycleService {
 
   async pauseActor(actorId: string): Promise<void> {
     this.pausedActors.add(actorId);
+    for (const barrier of actorClearBarriers) barrier(actorId);
     await this.opTails.get(actorId);
   }
 
@@ -429,6 +443,7 @@ export class MemoryLifecycleService {
       throw new Error(`记忆生命周期 opId 已用于不同请求: ${plan.opId}`);
     }
     this.store.enqueue({ ...request, request });
+    for (const barrier of acceptanceBarriers) barrier(request);
     return plan;
   }
 
@@ -440,6 +455,7 @@ export class MemoryLifecycleService {
     const op = this.store.get(opId);
     if (!op) throw new Error(`memory lifecycle operation not found: ${opId}`);
     if (this.pausedActors.has(op.actorId)) throw new Error("Memory actor is being cleared");
+    for (const barrier of acceptanceBarriers) barrier(op.request as MemoryLifecycleRequest);
     return this.serialize(op.actorId, () => this.run(planMemoryLifecycle(op.request as MemoryLifecycleRequest), executor));
   }
 

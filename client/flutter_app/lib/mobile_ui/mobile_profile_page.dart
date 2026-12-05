@@ -8,6 +8,7 @@ import "../core/config/api_config.dart";
 import "../core/presentation/user_avatar.dart";
 import "../core/services/user_avatar_api.dart";
 import "../features/help/feedback_dialog.dart";
+import "../features/settings/proactive_frequency_card.dart";
 import "mobile_capabilities_page.dart";
 import "mobile_chat_controller.dart";
 import "mobile_recharge_page.dart";
@@ -267,6 +268,12 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
                 onTap: _showFeedback,
               ),
             ],
+          ),
+          const SizedBox(height: 16),
+          _GroupLabel(label: "主动性"),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16),
+            child: ProactiveFrequencyCard(),
           ),
           const SizedBox(height: 16),
           _GroupLabel(label: "关于"),

@@ -1358,7 +1358,8 @@ export class ScheduleTaskService {
       };
       this.byTaskId.set(task.taskId, updated);
       await this.persist();
-      const base = task.reminderMessage || task.title || task.description;
+      // 预告段底材同契约：只落模型手笔/中性事项词，原句（title/description）不进推送
+      const base = task.reminderMessage || task.shortTitle || "到点提醒";
       for (const dueOffset of dueOffsets.sort((a, b) => b - a)) {
         // 策略段有专属脚本（睡前备忘/起床闹钟/该出门了…），无脚本段保持历史模板
         const script = task.preReminders?.find((p) => p.offsetMinutes === dueOffset);
@@ -1419,7 +1420,10 @@ export class ScheduleTaskService {
     };
     try {
       if (task.kind === "reminder") {
-        const message = task.reminderMessage || task.shortTitle || task.title || task.description;
+        // 文案契约（2026-12-05 用户定调）：到点推送只落模型手笔（reminderMessage）
+        // 或模型产出的中性事项词（shortTitle），title/description 是用户原句或
+        // 事项原文（回声），一律不再进投递链——文案缺失由装配层的到点组稿兜底。
+        const message = task.reminderMessage || task.shortTitle || "到点提醒";
         run.output = {
           type: "reminder",
           title: task.title,
@@ -1459,11 +1463,10 @@ export class ScheduleTaskService {
         }
       }
       if (task.kind === "reminder" && run.status === "success" && this.reminderHandler) {
-        // 文案优先级（2026-11-25 live 验证后定）：模型写的 reminderMessage →
-        // 中性事项词 shortTitle → title。description 是用户原句（回声），只配
-        // 垫底——否则手机端会收到「2分钟后提醒我睡觉」这类原句弹窗。
-        const message =
-          task.reminderMessage || task.shortTitle || task.title || task.description;
+        // 文案契约（2026-12-05 用户定调）：reminderMessage/shortTitle 之外一律不兜
+        // ——description 是用户原句（回声），此前「只配垫底」实际上就是照搬进弹窗。
+        // 缺失时落中性词，装配层会先经一次 LLM 到点组稿再投递（见 bootstrap handler）。
+        const message = task.reminderMessage || task.shortTitle || "到点提醒";
         await this.reminderHandler(nextTaskState, message);
       }
     }

@@ -35,6 +35,7 @@ import {
 import { dirname, join } from "node:path";
 
 import type { Signal, SignalStream } from "./sensors/types.js";
+import { readJson, writeJsonStrict } from "./persist-file.js";
 
 /** 单个分区文件落盘上限（超过则同日追加序号分片） */
 const PARTITION_MAX_BYTES = 4 * 1024 * 1024;
@@ -166,6 +167,11 @@ export class SourceStore {
     this.nowFn = opts.nowFn ?? Date.now;
     this.disablePersist = opts.disablePersist === true;
     this.env = opts.env ?? process.env;
+    if (!this.disablePersist) {
+      const state = readJson<{ consumed: Array<[string, number]>; reserved: Array<[string, number]> }>(join(this.rootDir, "finding-state.json"), { consumed: [], reserved: [] });
+      for (const [fp, at] of state.consumed ?? []) if (Number.isFinite(at) && this.nowFn() - at <= 7 * DAY_MS) this.consumedFindings.set(fp, at);
+      for (const [fp, until] of state.reserved ?? []) if (until > this.nowFn()) this.reservedFindings.set(fp, until);
+    }
   }
 
   /** 总开关（SENSOR_SOURCE_STORE=0 关；缺省开） */
@@ -476,8 +482,8 @@ export class SourceStore {
     if (!subject || !content) return null;
     const at = input.at ?? this.nowFn();
     const ttlMs = input.ttlMs && input.ttlMs > 0 ? input.ttlMs : DEFAULT_FINDING_TTL_MS;
-    const fingerprint = `finding:${subject}:${hashText(content)}`;
-    if (this.findingsFor(subject).some((f) => f.fingerprint === fingerprint)) return null;
+    const fingerprint = `finding:v2:${encodeURIComponent(input.actorId ?? "*")}:${subject}:${hashText(content)}`;
+    if (this.findingsFor(subject, { actorId: input.actorId, includeConsumed: true }).some((f) => f.content === content)) return null;
     const signal: Signal = {
       stream: "finding",
       ...(input.actorId ? { actorId: input.actorId } : {}),
@@ -612,6 +618,7 @@ export class SourceStore {
       marked += 1;
     }
     this.pruneReservations();
+    this.persistFindingState();
     return marked;
   }
 
@@ -630,6 +637,7 @@ export class SourceStore {
       if (oldest === undefined) break;
       this.consumedFindings.delete(oldest);
     }
+    this.persistFindingState();
     return marked;
   }
 
@@ -639,7 +647,15 @@ export class SourceStore {
     for (const fp of fingerprints) {
       if (fp && this.reservedFindings.delete(fp)) released += 1;
     }
+    if (released) this.persistFindingState();
     return released;
+  }
+
+  private persistFindingState(): void {
+    if (this.disablePersist) return;
+    writeJsonStrict(join(this.rootDir, "finding-state.json"), {
+      consumed: [...this.consumedFindings], reserved: [...this.reservedFindings],
+    });
   }
 
   /** 标记若干 finding 已被消费（commitFindings 的别名，保留旧调用点语义） */
@@ -898,7 +914,8 @@ export function findingOf(signal: Signal): DiscoveryFinding | null {
     content,
     at: signal.at,
     ttlMs: typeof p?.ttlMs === "number" && p.ttlMs > 0 ? p.ttlMs : DEFAULT_FINDING_TTL_MS,
-    fingerprint: signal.fingerprint,
+    fingerprint: signal.fingerprint.startsWith("finding:v2:") ? signal.fingerprint :
+      `finding:v2:${encodeURIComponent(signal.actorId ?? "*")}:${subject}:${hashText(content)}`,
     ...(signal.actorId ? { actorId: signal.actorId } : {}),
   };
 }

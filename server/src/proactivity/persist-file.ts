@@ -25,3 +25,11 @@ export function writeJson(path: string, value: unknown): void {
     }
   }
 }
+
+/** Durability-critical state must fail visibly; callers must not acknowledge a lost write. */
+export function writeJsonStrict(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value));
+  renameSync(tmp, path);
+}

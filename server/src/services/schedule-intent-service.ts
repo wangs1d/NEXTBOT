@@ -212,6 +212,159 @@ export class ScheduleIntentService {
     );
   }
 
+  /**
+   * 公开改写入口（calendar.create 结构化路径 / batch_create 用，2026-12-05 用户定调）：
+   * 不带 text 的创建路径里模型自填字段同样可能缺失或回声，文案生成权统一收敛到
+   * 模型——缺失/回声时请模型按人格转写一次；文案已干净直接返回（不浪费调用）。
+   * 模型缺位/失败时只保留干净字段、回声置空（落库闸口与展示端中性兜底）。
+   */
+  async ensureReminderCopyForFields(
+    sessionId: string,
+    userText: string,
+    fields: { shortTitle?: string; reminderMessage?: string },
+  ): Promise<{ shortTitle?: string; reminderMessage?: string }> {
+    const message = fields.reminderMessage?.trim() ?? "";
+    const short = fields.shortTitle?.trim() ?? "";
+    if (
+      message.length > 0 &&
+      short.length > 0 &&
+      !isEchoLikeReminderCopy(message) &&
+      !isEchoLikeReminderCopy(short)
+    ) {
+      return fields;
+    }
+    if (this.externalChat?.isEnabled()) {
+      const rewritten = await this.rewriteCopyByModel(sessionId, userText);
+      if (rewritten) {
+        return {
+          shortTitle:
+            rewritten.shortTitle ??
+            (short && !isEchoLikeReminderCopy(short) ? fields.shortTitle : undefined),
+          reminderMessage:
+            rewritten.reminderMessage ??
+            (message && !isEchoLikeReminderCopy(message) ? fields.reminderMessage : undefined),
+        };
+      }
+    }
+    return {
+      shortTitle: short && !isEchoLikeReminderCopy(short) ? fields.shortTitle : undefined,
+      reminderMessage: message && !isEchoLikeReminderCopy(message) ? fields.reminderMessage : undefined,
+    };
+  }
+
+  /**
+   * 批量改写入口（batch_create）：N 条事项合并成**一次**小调用（逐条调会拖慢
+   * 课表导入），只对缺失/回声的条目请求转写，干净条目原样返回。失败时全部
+   * 原样返回（落库闸口兜底置空）。
+   */
+  async ensureBatchReminderCopy(
+    sessionId: string,
+    userText: string,
+    items: Array<{ description: string; shortTitle?: string; reminderMessage?: string }>,
+  ): Promise<Array<{ shortTitle?: string; reminderMessage?: string }>> {
+    const dirtyIndexes: number[] = [];
+    const out = items.map((it) => ({
+      shortTitle: it.shortTitle?.trim() || undefined,
+      reminderMessage: it.reminderMessage?.trim() || undefined,
+    }));
+    items.forEach((it, i) => {
+      const message = out[i]!.reminderMessage ?? "";
+      const short = out[i]!.shortTitle ?? "";
+      if (
+        message.length === 0 ||
+        short.length === 0 ||
+        isEchoLikeReminderCopy(message) ||
+        isEchoLikeReminderCopy(short)
+      ) {
+        dirtyIndexes.push(i);
+      }
+    });
+    if (dirtyIndexes.length === 0) return out;
+    if (!this.externalChat?.isEnabled()) {
+      // 模型缺位：回声置空，保留干净字段
+      for (const i of dirtyIndexes) {
+        const message = out[i]!.reminderMessage ?? "";
+        const short = out[i]!.shortTitle ?? "";
+        out[i] = {
+          shortTitle: short && !isEchoLikeReminderCopy(short) ? short : undefined,
+          reminderMessage: message && !isEchoLikeReminderCopy(message) ? message : undefined,
+        };
+      }
+      return out;
+    }
+    const rewritten = await this.rewriteBatchCopyByModel(
+      sessionId,
+      userText,
+      dirtyIndexes.map((i) => ({ index: i, description: items[i]!.description })),
+    );
+    for (const i of dirtyIndexes) {
+      const one = rewritten.get(i);
+      const message = out[i]!.reminderMessage ?? "";
+      const short = out[i]!.shortTitle ?? "";
+      out[i] = {
+        shortTitle:
+          one?.shortTitle ??
+          (short && !isEchoLikeReminderCopy(short) ? short : undefined),
+        reminderMessage:
+          one?.reminderMessage ??
+          (message && !isEchoLikeReminderCopy(message) ? message : undefined),
+      };
+    }
+    return out;
+  }
+
+  /** 批量转写子调用：一次请求 N 条事项的成对文案，按 index 回填。 */
+  private async rewriteBatchCopyByModel(
+    sessionId: string,
+    userText: string,
+    entries: Array<{ index: number; description: string }>,
+  ): Promise<Map<number, { shortTitle?: string; reminderMessage?: string }>> {
+    const result = new Map<number, { shortTitle?: string; reminderMessage?: string }>();
+    if (!this.externalChat?.isEnabled() || entries.length === 0) return result;
+    const persona = this.personaPrompt?.(sessionId)?.trim();
+    const lines = entries.map((e) => `${e.index}. ${e.description}`);
+    const prompt = [
+      persona ? `【你的说话人格】\n${persona}\n` : null,
+      "你是提醒文案助手。下面是批量导入的多条提醒事项（编号是数组下标）。",
+      "请给每条写出到点时展示的两条文案，用助手（agent）主动提醒用户的口吻，受上面人格影响：",
+      '1. reminderMessage：到点推送文案，像助手在身边催用户去做这件事；不复述事项原文，不出现「提醒我」「喊醒我」类指令词，不带任何时间表述（时刻会单独展示）。',
+      "2. shortTitle：不超过 8 字的纯事项短标题，无指令词、无时间词、无标点。",
+      '只返回 JSON，不要输出 markdown 或解释：{"items":[{"index":0,"shortTitle":"...","reminderMessage":"..."}]}，items 必须覆盖全部给定编号。',
+      `用户当时的原话（仅供理解语境）：${userText || "（无）"}`,
+      "事项列表：",
+      ...lines,
+    ]
+      .filter((line): line is string => line !== null)
+      .join("\n");
+    try {
+      const text = await this.externalChat.streamCompletion(
+        `schedule_copy_batch:${sessionId}`,
+        { text: prompt },
+        () => {},
+        undefined,
+        this.internalStreamOpts("schedule_copy_batch"),
+      );
+      const json = safeParseJsonObject(text);
+      const arr = Array.isArray(json?.items) ? (json!.items as Array<Record<string, unknown>>) : [];
+      for (const one of arr) {
+        const idx = Number(one.index);
+        if (!Number.isInteger(idx) || !entries.some((e) => e.index === idx)) continue;
+        const reminderMessage = String(one.reminderMessage ?? "").trim();
+        const shortTitle = String(one.shortTitle ?? "").trim();
+        result.set(idx, {
+          shortTitle: shortTitle && !isEchoLikeReminderCopy(shortTitle) ? shortTitle : undefined,
+          reminderMessage:
+            reminderMessage && !isEchoLikeReminderCopy(reminderMessage) ? reminderMessage : undefined,
+        });
+      }
+    } catch (e) {
+      console.warn(
+        `[schedule_copy_batch] 批量转写失败 session=${sessionId}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    return result;
+  }
+
   /** 请模型把用户原句转写成到点时 agent 口吻的提醒文案（单次小调用，人格注入）。 */
   private async rewriteCopyByModel(
     sessionId: string,

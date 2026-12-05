@@ -46,7 +46,7 @@ test("finding 落进同一条总线：幂等、未消费可读、读走即消费
   assert.equal(discovery.findingsFor(subject).length, 0, "读走后不再返回（同一发现不会被两个出口各说一遍）");
 });
 
-test("一个共同键：GoalRunner 的发现被夜间内省读走预留，正文不拼旁注（也不各说一遍）", () => {
+test("关联发现只作诊断：正文没有表达的事实不能预留或消费", () => {
   const now = () => 1_700_000_000_000;
   const { store, discovery } = makeLayer(now);
   const subject = "g_搬家";
@@ -64,7 +64,7 @@ test("一个共同键：GoalRunner 的发现被夜间内省读走预留，正文
   });
   assert.equal(composed.merged.length, 1, "诊断视图仍记录读到的他人发现");
   assert.equal(composed.body, "在办目标「搬家」还作数吗？", "正文原样输出，不拼「（另：…）」旁注");
-  assert.equal(composed.pendingFingerprints.length, 1, "读到 1 条他人发现");
+  assert.equal(composed.pendingFingerprints.length, 0, "读到但未表达，不占用他人发现");
 
   // 没说出口（被频控/静默挡下）→ 发现不消费：留给下一个出口，信息不蒸发
   discovery.noteSpoken(composed.pendingFingerprints, "suppressed");
@@ -79,10 +79,10 @@ test("一个共同键：GoalRunner 的发现被夜间内省读走预留，正文
     body: "看见你连续工作 3 小时（顺便：你还在推进「搬家」）",
     importance: "medium",
   });
-  assert.equal(third.merged.length, 0, "同一条发现不会第三次出现");
+  assert.equal(third.merged.length, 1, "未表达的事实仍可供真正的批次审阅");
   assert.equal(third.repeat, true, "窗口内二次开口判为重复");
   assert.equal(third.importance, "low", "重复 + 非 needsUser → 降一档");
-  assert.equal(store.stats().findings.pending, 0, "原有发现已被消费（未新增他人发现）");
+  assert.equal(store.stats().findings.pending, 1, "只读不消费");
 });
 
 test("重复降档：needsUser 的开口不降（用户是阻塞点，价值不由刚不刚说过决定）", () => {
@@ -192,7 +192,7 @@ test("旁路生产者（直接 submitProposal）也走共享层：读走预留�
     assert.equal(payload.type, "chat.assistant_done");
     assert.equal(payload.payload.finalText, "搬家这事有新动静", "投递正文保持原样（不拼「（另：…）」）");
     assert.equal(payload.payload.proactive?.deliveryId != null, true);
-    assert.equal(store.stats().findings.pending, 0, "说出口后未消费发现被消费（不会在别处再各说一遍）");
+    assert.equal(store.stats().findings.pending, 1, "只消费正文实际表达的自身发现，保留未表达的关联发现");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -210,7 +210,7 @@ test("消费解耦：开口即预留；deferred 不消费；丢弃释放、投�
   const subject = "g_搬家";
   discovery.write({ subject, source: "goal_runner", content: "计划「搬家」卡在第 3 步" });
 
-  const composed = discovery.composeBeforeOpen({ subject, ownSource: "hub:goal", body: "搬家提醒", importance: "medium" });
+  const composed = discovery.composeBeforeOpen({ subject, ownSource: "hub:goal", body: "计划「搬家」卡在第 3 步", importance: "medium" });
   assert.equal(composed.pendingFingerprints.length, 1);
   assert.equal(discovery.findingsFor(subject).length, 0, "开口瞬间即预留：第二个出口读不到（杜绝各说一遍）");
 
@@ -256,14 +256,15 @@ test("管道结算：deferred 提案维持预留（不消费发现），等真�
       dedupKey: "defer:1",
       title: "X 进度",
       summary: "X 有动静",
-      directText: "X 有动静",
+      directText: "X 有动静。别处也提到 X",
+      deliverAfter: now() + 30_000,
       evidence: ["e"],
       createdAt: now(),
       source: "commitment-board",
       subject: "g_x",
     });
 
-    assert.equal(decision.verdict, "deferred", "离线 → 挂起待重连");
+    assert.equal(decision.verdict, "deferred", "未到最早发送时间，仍在队列");
     assert.equal(store.findingStats().consumed, 0, "deferred 不消费发现");
     assert.equal(store.findingStats().pending, 0, "被这次开口预留中（对别的出口不可见）");
     assert.ok(pipeline.diagnostics().pending.length >= 1, "提案仍在待发区（fingerprints 已随提案留存，等真投递结算）");

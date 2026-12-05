@@ -41,6 +41,11 @@ type StoreFile = {
   tombstones: IntelTombstone[];
 };
 
+export function actorIntelKey(actorId: string, key: string): string {
+  const prefix = `actor:${encodeURIComponent(actorId)}|`;
+  return key.startsWith(prefix) ? key : `${prefix}${key}`;
+}
+
 export class IntelStore {
   private readonly file: string;
   private readonly nowFn: () => number;
@@ -65,6 +70,9 @@ export class IntelStore {
       this.flush();
       return { entry, isNew: true };
     }
+    if (JSON.stringify(prev.raw) === JSON.stringify(entry.raw) && prev.brief === entry.brief && prev.detail === entry.detail && entry.refs.every((ref) => prev.refs.includes(ref))) {
+      return { entry: prev, isNew: false };
+    }
     prev.raw = entry.raw;
     prev.brief = entry.brief || prev.brief;
     prev.detail = entry.detail || prev.detail;
@@ -78,7 +86,7 @@ export class IntelStore {
       prev.state === "held" ||
       prev.state === "to_compose" ||
       prev.state === "unconfirmed" ||
-      prev.state === "dropped"
+      prev.state === "dropped" || prev.state === "batched"
     ) {
       prev.state = "new";
       delete prev.judgment;
@@ -95,6 +103,12 @@ export class IntelStore {
 
   get(id: string): IntelEntry | undefined {
     return this.items.get(id);
+  }
+
+  /** Ownership transfer is not delivery: keep evidence and omit spoken/history/tombstones. */
+  markHandedOff(id: string): void {
+    const entry = this.items.get(id);
+    if (entry) { entry.state = "batched"; this.flush(); }
   }
 
   /** 等判断（失败的条目按退避时刻放行） */
@@ -260,11 +274,11 @@ export class IntelStore {
         }
         continue;
       }
-      if (e.state === "held" || e.state === "new" || e.state === "to_compose") {
+      if (e.state === "held" || e.state === "new" || e.state === "to_compose" || e.state === "batched") {
         const deadline =
           e.state === "held"
             ? Math.min(e.expiresAt ?? Infinity, (e.dueAt ?? e.receivedAt) + HELD_TTL_MS)
-            : e.expiresAt ?? e.receivedAt + (e.state === "new" ? NEW_TTL_MS : HELD_TTL_MS);
+            : e.expiresAt ?? e.receivedAt + (e.state === "batched" ? 6 * 3600_000 : e.state === "new" ? NEW_TTL_MS : HELD_TTL_MS);
         if (deadline <= now) {
           e.state = "dropped";
           if (!e.lastError) e.lastError = "过期未处理";
@@ -323,6 +337,7 @@ export class IntelStore {
     held: number;
     toCompose: number;
     unconfirmed: number;
+    batched: number;
     dropped: number;
     history: number;
     tombstones: number;
@@ -332,6 +347,7 @@ export class IntelStore {
     let held = 0;
     let toCompose = 0;
     let unconfirmed = 0;
+    let batched = 0;
     let dropped = 0;
     let overdue = 0;
     for (const e of this.items.values()) {
@@ -341,6 +357,7 @@ export class IntelStore {
         if ((e.dueAt ?? 0) <= now) overdue += 1;
       } else if (e.state === "to_compose") toCompose += 1;
       else if (e.state === "unconfirmed") unconfirmed += 1;
+      else if (e.state === "batched") batched += 1;
       else dropped += 1;
     }
     return {
@@ -349,6 +366,7 @@ export class IntelStore {
       held,
       toCompose,
       unconfirmed,
+      batched,
       dropped,
       history: this.history.length,
       tombstones: this.tombstones.length,
@@ -401,14 +419,22 @@ export class IntelStore {
       if (Array.isArray(file.items)) {
         for (const row of file.items) {
           if (!isEntry(row)) continue;
+          row.id = actorIntelKey(row.actorId, row.id);
+          row.eventKey = actorIntelKey(row.actorId, row.eventKey);
           this.items.set(row.id, row);
         }
       }
       if (Array.isArray(file.history)) {
-        this.history = file.history.filter(isHistory).slice(0, MAX_HISTORY);
+        this.history = file.history.filter(isHistory).slice(0, MAX_HISTORY).map((h) => ({ ...h,
+          id: actorIntelKey(h.actorId, h.id), eventKey: actorIntelKey(h.actorId, h.eventKey) }));
       }
       if (Array.isArray(file.tombstones)) {
-        this.tombstones = file.tombstones.filter(isTombstone).slice(0, MAX_TOMBSTONES);
+        this.tombstones = file.tombstones.filter(isTombstone).slice(0, MAX_TOMBSTONES).flatMap((t) => {
+          if (t.eventKey.startsWith("actor:")) return [t];
+          // Legacy tombstones had no actor. Only recover ownership from history.
+          const owners = new Set(this.history.filter((h) => h.eventKey.endsWith(`|${t.eventKey}`)).map((h) => h.actorId));
+          return [...owners].map((actorId) => ({ ...t, eventKey: actorIntelKey(actorId, t.eventKey) }));
+        });
       }
     } catch {
       /* 文件损坏按空面板处理 */

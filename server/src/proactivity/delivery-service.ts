@@ -72,7 +72,7 @@ export class ProactiveDeliveryService {
    * 产出，因此「绕过开口闸直接投递」在这里是编译错误，而不是靠人记约定。
    */
   deliver(p: ProactiveProposal, text: OpenedBody, title: string): DeliveryResult {
-    const deliveryId = `d_${Date.now().toString(36)}_${(this.seq++).toString(36)}`;
+    const deliveryId = p.reviewedBatchId ? `d_${p.reviewedBatchId}` : `d_${Date.now().toString(36)}_${(this.seq++).toString(36)}`;
     const popup = p.importance === "high" || p.importance === "critical";
     // 「通知即界面」：签发带按钮的动作视图（同一 intent 也用于离线推送的降级路径）
     const actionIntent = this.buildActionIntent(p, deliveryId, title, String(text));

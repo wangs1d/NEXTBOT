@@ -1,0 +1,2 @@
+[ WARN:0@3.524] global loadsave.cpp:279 findDecoder imread_('E:/ws-project/NextBot/scratch/cache_img0.png'): can't open/read file: check file path/integrity
+读不到图: E:/ws-project/NextBot/scratch/cache_img0.png

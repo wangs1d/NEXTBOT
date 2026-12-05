@@ -71,22 +71,25 @@ _REGISTRAR_PATCHED = False
 
 
 def _ensure_registrar_module():
-    """首次注册头像时导入注册器并打上抠像补丁（幂等）。"""
+    """首次注册头像时导入注册器并挂接双帧注册（幂等）。
+
+    2026-12-04 双帧分流（根治，无开关无回退）：检测/关键点恒走原图帧
+    ——原图是检测器的 native 分布，任意主体（真人/宠物/CG）置信度最大化；
+    抠像帧只承担特征提取与渲染源（深色底 + 去污，客户端合成干净）。
+    两帧几何逐像素一致（M 只由关键点决定），旧缓存与蒙版链路不受影响。
+    """
     global AvatarRegistrar, _REGISTRAR_PATCHED
     if _REGISTRAR_PATCHED:
         return AvatarRegistrar
     from core.atomic_components import avatar_registrar as _mod
 
-    orig = _mod.load_source_frames
+    orig_register = _mod.AvatarRegistrar.register
 
-    def _matted(source_path, max_dim=-1, n_frames=-1):
-        rgb_list, is_image_flag = orig(
-            source_path, max_dim=max_dim, n_frames=n_frames)
-        for i, rgb in enumerate(rgb_list):
-            rgb_list[i] = matte_avatar_photo(rgb)
-        return rgb_list, is_image_flag
+    def _register(self, source_path, n_frames=-1, **kwargs):
+        return orig_register(self, source_path, n_frames=n_frames,
+                             matte_fn=matte_avatar_photo, **kwargs)
 
-    _mod.load_source_frames = _matted
+    _mod.AvatarRegistrar.register = _register
     AvatarRegistrar = _mod.AvatarRegistrar
     _REGISTRAR_PATCHED = True
     return AvatarRegistrar
@@ -370,11 +373,21 @@ def matte_avatar_photo(rgb: np.ndarray) -> np.ndarray:
         if mod_alpha is None:
             _log("MODNet 不可用，跳过抠像，保留原图背景")
             return rgb_u8
+        # 全主体适配（2026-12-04）：MODNet 是人像模型，对宠物/CG/罕见主体
+        # 没把握时整图 alpha 都偏低——此时低 alpha 抑制与换底会把主体压暗。
+        # 主体置信度过低（最高 alpha 都站不上 0.5）直接放弃抠像保留原图，
+        # 绝不挡上传、绝不损伤主体。
+        if float(mod_alpha.max()) < 0.5:
+            _log("主体置信度过低（非典型人像主体），跳过抠像保留原图")
+            return rgb_u8
         # 低 alpha 抑制：发丝外围的软光晕密度压低（连续曲线避免分层；
         # alpha>0.35 的实体发丝不受影响）
         a = mod_alpha
         alpha_s = a * (0.45 + 0.55 * np.clip(a / 0.35, 0.0, 1.0))
         alpha_s = cv2.GaussianBlur(alpha_s, (3, 3), 0)
+        # 连通域过滤（2026-12-04）：原图背景上的离岛误检块若不清，会带着
+        # 原始背景色被烤进引擎源图，渲染帧里就成了抠不掉的黑色浮团
+        alpha_s = _keep_main_component(alpha_s)
         # B0 = 确信背景像素（α<0.05）的中位色；不足则退回图像边框采样
         bg_mask = a < 0.05
         if float(bg_mask.sum()) >= 100:
@@ -402,6 +415,24 @@ def matte_avatar_photo(rgb: np.ndarray) -> np.ndarray:
                                                          ).astype(np.uint8)
 
 
+def _keep_main_component(alpha: np.ndarray, thr: float = 0.5) -> np.ndarray:
+    """只保留与最大连通域相连的人物区域，离岛误检清零。
+
+    MODNet 对「深发贴深底」（渲染帧背景是深色填充）有离岛误检：背景上
+    浮着与人物不相连的黑团/碎屑，alpha 还不低（实测 p50≈0.6）——直接
+    合成就是用户看到的「没抠干净的黑影」。人物主体是图像里最大的
+    alpha 连通域，与它不相连的小岛一律清零（发丝都与头部相连，无误伤）。
+    """
+    binary = (alpha > thr).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if n <= 2:            # 只有背景 + 一个主体：无需过滤
+        return alpha
+    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    out = alpha.copy()
+    out[labels != largest] = 0.0
+    return out
+
+
 def _compute_person_masks(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
     """客户端合成蒙版 + 抠图专用真 alpha（一次 MODNet 推理双产出）。
 
@@ -424,6 +455,8 @@ def _compute_person_masks(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray | Non
     alpha = _matte_modnet_alpha(rgb_u8)
     if alpha is None:
         return np.full(rgb_u8.shape[:2], 255, dtype=np.uint8), None
+    # 连通域过滤：清掉深底上的离岛误检（浮在背景上的黑团），再进外扩羽化
+    alpha = _keep_main_component(alpha)
     m = (alpha * 255.0 + 0.5).astype(np.uint8)
     m = cv2.dilate(m, np.ones((3, 3), np.uint8))
     m = cv2.GaussianBlur(m, (5, 5), 0)
@@ -650,7 +683,9 @@ AVATAR_CACHE_DIR = os.path.join(
 # v2（2026-12-04）：人物蒙版收紧羽化（修手机端黑影，见 _compute_person_masks）
 # v3（2026-12-04）：换头像后仍有黑影——外扩环 alpha 60%→25%、抠图改走
 #   真 alpha + 逆 premultiply 去污（见 _compute_person_masks/_cutout_png_bytes）
-AVATAR_CACHE_VERSION = 3
+# v4（2026-12-04）：MODNet 离岛误检（深发贴深底浮黑团）——抠像与蒙版均加
+#   最大连通域过滤（见 _keep_main_component）
+AVATAR_CACHE_VERSION = 4
 
 
 def _avatar_cache_key(avatar_path: str, params: dict) -> str | None:
@@ -752,7 +787,7 @@ class DittoEngine:
         torch.zeros(1, device=DEV)
         _log(f"[骨架] CUDA 上下文 {time.time() - t_cuda:.1f}s")
         self._registrar_cfg = avatar_registrar_cfg
-        self.registrar = None
+        self._registrar = None
         self._registrar_future = None
         self.cond_handler = ConditionHandler(**condition_handler_cfg)
         self.a2m = Audio2Motion(lmdm_cfg)
@@ -998,22 +1033,32 @@ class DittoEngine:
                 _log(f"HuBERT 加载完成 {time.time() - _t:.1f}s（懒加载）")
             return self._wav2feat
 
+    @property
+    def registrar(self):
+        """人脸注册器（检测 + 关键点 + 特征），懒加载、永不为 None。
+
+        头像注册缓存命中时引擎不预建它（省启动 ~9s），所以任何调用方都
+        必须走这个属性取用 —— 直接持有 None 再访问 source2info 会让请求
+        500（2026-12-05 换头像人脸预校验踩过）。
+        """
+        return self._ensure_registrar()
+
     def _ensure_registrar(self):
         """按需拿人脸注册器（检测 + 3 landmark + 2 extractor，约 9s）。
 
         头像缓存命中时永远不会走到这里——这正是启动关键路径能砍掉 9s 的原因。
         只有首次注册（新装/换头像）才付这笔钱，且会写缓存，下次不再付。
         """
-        if self.registrar is not None:
-            return self.registrar
+        if self._registrar is not None:
+            return self._registrar
         fut = self._registrar_future
         if fut is None:
             cls = _ensure_registrar_module()
             fut = ThreadPoolExecutor(max_workers=1).submit(
                 cls, **self._registrar_cfg)
             self._registrar_future = fut
-        self.registrar = fut.result()
-        return self.registrar
+        self._registrar = fut.result()
+        return self._registrar
 
     def load_avatar(self, avatar_path: str) -> dict:
         """加载 / 热切换头像：重新注册人脸并重建 CUDA Graph，模型权重复用。

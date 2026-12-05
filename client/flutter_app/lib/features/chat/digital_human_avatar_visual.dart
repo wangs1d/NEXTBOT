@@ -70,52 +70,61 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
         return ValueListenableBuilder<String?>(
           valueListenable: DigitalHumanAvatarStore.instance.cutoutPath,
           builder: (BuildContext context, String? cutoutPath, _) {
-            return ValueListenableBuilder<bool>(
-              valueListenable: _liveActive,
-              builder: (BuildContext context, bool liveActive, _) {
-                final bool showStatic = !liveActive;
+            // 更换历史里最新的抠图素材（2026-12-04 定调）：当前头像还没抠
+            // 好（服务离线时换的头像）时用它兜底——素材都在本地，服务开
+            // 不开都能显示同一个场景，只是不动而已。
+            return ValueListenableBuilder<String?>(
+              valueListenable:
+                  DigitalHumanAvatarStore.instance.fallbackCutoutPath,
+              builder: (BuildContext context, String? historyCutout, _) {
+                return ValueListenableBuilder<bool>(
+                  valueListenable: _liveActive,
+                  builder: (BuildContext context, bool liveActive, _) {
+                    final bool showStatic = !liveActive;
 
-                if (!widget.showBase) {
-                  // 裸展示：不带任何底座/框，只有人物本体（实时帧 + 静态兜底）。
-                  final Widget bare = showStatic
-                      ? _staticFallback(
-                          width: _imageWidth,
-                          height: _imageHeight,
-                          cutoutPath: cutoutPath,
-                          customPath: customPath,
-                        )
-                      : const SizedBox.expand();
-                  return SizedBox(
-                    width: _imageWidth,
-                    height: _imageHeight,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        Center(child: bare),
-                        // 实时数字人（会动）：本地推流始终盖在静态层之上（自定义
-                        // 头像也会经服务重建进推流），断流/无服务时静态层兜底。
-                        if (DigitalHumanRtcView.globallyEnabled)
-                          DigitalHumanRtcView(
-                            fit: BoxFit.cover,
+                    if (!widget.showBase) {
+                      // 裸展示：不带任何底座/框，只有人物本体（实时帧 + 静态兜底）。
+                      final Widget bare = showStatic
+                          ? _staticFallback(
+                              width: _imageWidth,
+                              height: _imageHeight,
+                              cutoutPath: cutoutPath,
+                              historyCutoutPath: historyCutout,
+                              customPath: customPath,
+                            )
+                          : const SizedBox.expand();
+                      return SizedBox(
+                        width: _imageWidth,
+                        height: _imageHeight,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: <Widget>[
+                            Center(child: bare),
+                            // 实时数字人（会动）：本地推流始终盖在静态层之上（自定义
+                            // 头像也会经服务重建进推流），断流/无服务时静态层兜底。
+                            if (DigitalHumanRtcView.globallyEnabled)
+                              DigitalHumanRtcView(
+                                fit: BoxFit.cover,
+                                alignment: Alignment.topCenter,
+                                liveActive: _liveActive,
+                              ),
+                          ],
+                        ),
+                      );
+                    }
+
+                    // 圆内人物：宽 = 圆直径，高按 683:900 等比放大、顶对齐，
+                    // 超出圆底的部分被 ClipOval 裁掉 → 头顶贴圆顶、人物收在框内。
+                    final Widget character = showStatic
+                        ? _staticFallback(
+                            width: widget.circleSize,
+                            height: widget.circleSize * 900.0 / 683.0,
+                            cutoutPath: cutoutPath,
+                            historyCutoutPath: historyCutout,
+                            customPath: customPath,
                             alignment: Alignment.topCenter,
-                            liveActive: _liveActive,
-                          ),
-                      ],
-                    ),
-                  );
-                }
-
-                // 圆内人物：宽 = 圆直径，高按 683:900 等比放大、顶对齐，
-                // 超出圆底的部分被 ClipOval 裁掉 → 头顶贴圆顶、人物收在框内。
-                final Widget character = showStatic
-                    ? _staticFallback(
-                        width: widget.circleSize,
-                        height: widget.circleSize * 900.0 / 683.0,
-                        cutoutPath: cutoutPath,
-                        customPath: customPath,
-                        alignment: Alignment.topCenter,
-                      )
-                    : const SizedBox.expand();
+                          )
+                        : const SizedBox.expand();
 
             if (widget.clipInsideCircle) {
               // 人物收在圆框中：圆形虚化底座 + 顶对齐人物，整体圆形裁剪。
@@ -188,11 +197,13 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                   ),
                   Positioned(
                     top: -widget.headOverflow,
-                    child: overflowCharacter(showStatic, cutoutPath),
+                    child: overflowCharacter(showStatic, cutoutPath, historyCutout),
                   ),
                 ],
               ),
             );
+                  },
+                );
               },
             );
           },
@@ -201,13 +212,20 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     );
   }
 
-  /// 静态兜底图：优先显示抠好的透明 cutout（渲染帧 × 蒙版，与实时层同
-  /// 构图、同坐标系，打开面板零跳变）；没有 cutout 时回落用户原图，再回落
-  /// 内置形象。
+  /// 静态兜底图（2026-12-05 用户定调：只用本地历史头像，不内置人物图）。
+  ///
+  /// 1. 当前头像抠好的透明 cutout（首选，与实时层同构图，打开面板零跳变）；
+  /// 2. 当前头像原图（抠图还没完成时先显示当前选中的，不拿旧头像顶替）；
+  /// 3. 最近一张历史头像（有 cutout 用 cutout，没有就用历史原图）；
+  /// 4. 都没有 → 空态，等连上数字人服务后从服务端收下当前头像。
+  ///
+  /// 历史素材全部保存在本机（`avatar-history/` + 按哈希常驻的 cutout），
+  /// 数字人服务没开也能显示用户自己的头像，只是不会动。
   Widget _staticFallback({
     required double width,
     required double height,
     required String? cutoutPath,
+    required String? historyCutoutPath,
     required String? customPath,
     Alignment alignment = Alignment.center,
   }) {
@@ -218,10 +236,12 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
         width: width,
         height: height,
         fit: BoxFit.cover,
+        alignment: alignment,
         filterQuality: FilterQuality.high,
         errorBuilder: (_, __, ___) => const SizedBox.shrink(),
       );
     }
+    // 当前头像原图：优先于历史素材，避免「刚换完头像却显示上一个」。
     final File? customFile = customPath == null ? null : File(customPath);
     if (customFile != null && customFile.existsSync()) {
       return Image.file(
@@ -231,25 +251,33 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
         fit: BoxFit.cover,
         alignment: alignment,
         filterQuality: FilterQuality.high,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
       );
     }
-    return Image.asset(
-      "assets/agent_avatars/real_human_cutout.png",
-      width: width,
-      height: height,
-      // 兜底切图不能 fill：容器是 683:900，素材比例不同就会把人脸
-      // 拉伸（这正是"静态状态下脸也怪"的来源之一）。cover 只裁不变形。
-      fit: BoxFit.cover,
-      alignment: alignment,
-      filterQuality: FilterQuality.high,
-      // 机器级切图（git 不跟踪）可能缺失：缺图显示空态，
-      // 不让 build 期异常炸掉整棵树（widget 测试环境必现）。
-      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-    );
+    // 历史头像：store 已按「原图哈希」解析成对应的 cutout（没有 cutout
+    // 时直接给原图路径），这里只负责显示。
+    final File? historyFile =
+        historyCutoutPath == null ? null : File(historyCutoutPath);
+    if (historyFile != null && historyFile.existsSync()) {
+      return Image.file(
+        historyFile,
+        width: width,
+        height: height,
+        fit: BoxFit.cover,
+        alignment: alignment,
+        filterQuality: FilterQuality.high,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
+    }
+    return const SizedBox.expand();
   }
 
   /// 越框模式的人物：实时流优先（会动、透明背景），静态层兜底。
-  Widget overflowCharacter(bool showStatic, String? cutoutPath) {
+  Widget overflowCharacter(
+    bool showStatic,
+    String? cutoutPath,
+    String? historyCutoutPath,
+  ) {
     final Widget live = DigitalHumanRtcView.globallyEnabled
         ? SizedBox(
             width: _imageWidth,
@@ -267,6 +295,7 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
             width: _imageWidth,
             height: _imageHeight,
             cutoutPath: cutoutPath,
+            historyCutoutPath: historyCutoutPath,
             customPath: DigitalHumanAvatarStore.instance.currentPath,
           );
     return SizedBox(

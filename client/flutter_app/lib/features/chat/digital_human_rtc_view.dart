@@ -8,6 +8,7 @@ import "dart:io"
         HttpClientResponse,
         Platform,
         WebSocket;
+import "dart:math" as math;
 import "dart:typed_data";
 import "dart:ui" as ui;
 
@@ -16,6 +17,7 @@ import "package:flutter_webrtc/flutter_webrtc.dart";
 
 import "../../core/config/api_config.dart";
 import "../../core/services/digital_human_avatar_store.dart";
+import "../../core/services/digital_human_local_matte.dart";
 import "../../core/services/digital_human_state_store.dart";
 
 /// 数字人实时画面（WebRTC 版）：H.264 视频流替代 `/ws` 逐帧 JPEG。
@@ -30,8 +32,8 @@ import "../../core/services/digital_human_state_store.dart";
 /// 控制面仍走 `/ws?media=rtc`（只收 JSON，不收帧）：拿 ready 快照、蒙版版本、
 /// 头像切换与 FSM 状态；断线后 RTC 自己重连。
 ///
-/// 没有 JPEG 回退：建连失败就保持静态兜底图（并每 2s 重试），避免「看起来
-/// 在用 WebRTC、其实还在偷偷吃 JPEG 带宽」。
+/// 没有 JPEG 回退：建连失败就保持静态兜底图，并按指数退避重试（2s → 30s），
+/// 避免「看起来在用 WebRTC、其实还在偷偷吃 JPEG 带宽」。
 class DigitalHumanRtcView extends StatefulWidget {
   const DigitalHumanRtcView({
     super.key,
@@ -44,15 +46,30 @@ class DigitalHumanRtcView extends StatefulWidget {
   final Alignment alignment;
   final ValueNotifier<bool>? liveActive;
 
-  /// 实时数字人总开关：桌面/手机都接本地 Ditto 服务（同 WiFi 直连）。
-  static bool globallyEnabled = Platform.isWindows || Platform.isAndroid;
+  /// 平台是否支持实时数字人（测试可关）。
+  static bool _platformEnabled = Platform.isWindows || Platform.isAndroid;
+
+  /// 实时数字人总开关：平台支持 **且** 本机确实配置了数字人服务。
+  ///
+  /// 手机端曾经在没烤入数字人地址时也强行连接（回落到 10.0.2.2:8765），
+  /// 服务没开就每 2s 无限重连，白白拖慢整机网络与 UI。没有可用地址时
+  /// 直接不建连，保持静态形象即可。
+  static bool get globallyEnabled =>
+      _platformEnabled && ApiConfig.digitalHumanEnabled;
+
+  static set globallyEnabled(bool value) => _platformEnabled = value;
 
   @override
   State<DigitalHumanRtcView> createState() => _DigitalHumanRtcViewState();
 }
 
-class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
-  static const Duration _retryDelay = Duration(seconds: 2);
+class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
+    with WidgetsBindingObserver {
+  static const Duration _retryBase = Duration(seconds: 2);
+  static const Duration _retryMax = Duration(seconds: 30);
+  static const Duration _healthTimeout = Duration(seconds: 2);
+  static const Duration _connectTimeout = Duration(seconds: 5);
+  static const Duration _offerTimeout = Duration(seconds: 10);
 
   final RTCVideoRenderer _renderer = RTCVideoRenderer();
   RTCPeerConnection? _pc;
@@ -62,6 +79,10 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
   bool _starting = false;
   bool _rendererReady = false;
   bool _live = false;
+  bool _foreground = true;
+  // 连续失败次数：只在成功连上后归零，用来做指数退避。服务没开时
+  // 从 2s 逐步退到 30s，避免每 2s 一次建 WebRTC 连接把手机拖垮。
+  int _failures = 0;
   // 人物蒙版：服务端注册时算好并缓存，客户端只在 rev 变化时拉一次。
   // 视频层用 ShaderMask(dstIn) 按这张蒙版抠像——不逐帧重抠、不做色键。
   ui.Image? _mask;
@@ -70,17 +91,36 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_start());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposed = true;
     _retryTimer?.cancel();
-    _teardown();
+    unawaited(_teardown());
     unawaited(_renderer.dispose());
     _mask?.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool foreground = state == AppLifecycleState.resumed;
+    if (_foreground == foreground) return;
+    _foreground = foreground;
+    if (!foreground) {
+      // 退到后台不再重试：服务没开时继续连只会白耗电。
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      return;
+    }
+    if (!_live && !_starting) {
+      _retryTimer?.cancel();
+      _retryTimer = Timer(Duration.zero, () => unawaited(_start()));
+    }
   }
 
   String get _httpBase => ApiConfig.digitalHumanBase;
@@ -93,6 +133,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
   }
 
   void _setLive(bool value) {
+    if (value) _failures = 0;
     if (_live == value) return;
     _live = value;
     widget.liveActive?.value = value;
@@ -100,44 +141,98 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
   }
 
   Future<void> _start() async {
-    if (_disposed || _starting) return;
+    if (_disposed || _starting || !_foreground) return;
+    if (!ApiConfig.digitalHumanEnabled) return;
     _starting = true;
+    bool engineLoading = false;
     try {
+      // 先探活再建 WebRTC：服务没开时只付一次 HTTP 探测的成本，
+      // 不再创建 PeerConnection / ICE 收集。
+      final ({bool reachable, bool ready}) probe = await _probeService();
+      if (!probe.reachable) {
+        throw StateError("数字人服务不可达");
+      }
+      if (!probe.ready) {
+        // 服务在、引擎还在加载：保持 2s 短间隔，别退到 30s 让形象迟到。
+        engineLoading = true;
+        throw StateError("数字人引擎加载中");
+      }
       if (!_rendererReady) {
         await _renderer.initialize();
         _rendererReady = true;
       }
       await _openControl();
+      if (_control == null) {
+        throw StateError("数字人控制通道未就绪");
+      }
       await _openPeer();
+      _failures = 0;
     } catch (error) {
-      debugPrint("[dh-rtc] 建连失败，2s 后重试: $error");
-      _teardown();
-      _scheduleRetry();
+      debugPrint("[dh-rtc] 建连失败: $error");
+      await _teardown();
+      _scheduleRetry(quick: engineLoading);
     } finally {
       _starting = false;
     }
   }
 
-  void _scheduleRetry() {
-    if (_disposed) return;
+  /// 指数退避：2s → 4s → 8s → 16s → 30s 封顶；连上后由 [_setLive] 归零。
+  /// [quick] 用于「服务在、引擎加载中」：保持 2s 短间隔，不计入失败次数。
+  void _scheduleRetry({bool quick = false}) {
+    if (_disposed || !_foreground) return;
     _retryTimer?.cancel();
-    _retryTimer = Timer(_retryDelay, () => unawaited(_start()));
+    if (quick) {
+      _failures = 0;
+      _retryTimer = Timer(_retryBase, () => unawaited(_start()));
+      return;
+    }
+    final int shift = math.min(_failures, 4);
+    final Duration delay = Duration(
+      milliseconds: math.min(
+        _retryMax.inMilliseconds,
+        _retryBase.inMilliseconds * (1 << shift),
+      ),
+    );
+    _failures = shift + 1;
+    _retryTimer = Timer(delay, () => unawaited(_start()));
+  }
+
+  /// 探活：reachable = 服务进程在；ready = 引擎已可出帧。
+  Future<({bool reachable, bool ready})> _probeService() async {
+    final HttpClient client = HttpClient()..connectionTimeout = _healthTimeout;
+    try {
+      final HttpClientRequest request =
+          await client.getUrl(Uri.parse("$_httpBase/api/health"));
+      final HttpClientResponse response =
+          await request.close().timeout(_healthTimeout);
+      final String body = await response.transform(utf8.decoder).join();
+      if (response.statusCode != 200) {
+        return (reachable: false, ready: false);
+      }
+      final Object? data = jsonDecode(body);
+      final Object? engine = data is Map ? data["engine"] : null;
+      return (
+        reachable: true,
+        ready: engine is Map && engine["ready"] == true,
+      );
+    } catch (_) {
+      return (reachable: false, ready: false);
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<void> _openControl() async {
-    try {
-      final WebSocket socket = await WebSocket.connect(_wsUrl);
-      if (_disposed) {
-        socket.close();
-        return;
-      }
-      _control = socket;
-      socket.listen(_handleJson, onError: (_) {}, onDone: () {
-        _control = null;
-      });
-    } catch (_) {
-      /* 控制面由 RTC 建连结果决定是否回退 */
+    final WebSocket socket =
+        await WebSocket.connect(_wsUrl).timeout(_connectTimeout);
+    if (_disposed) {
+      await socket.close();
+      return;
     }
+    _control = socket;
+    socket.listen(_handleJson, onError: (_) {}, onDone: () {
+      _control = null;
+    });
   }
 
   void _handleJson(dynamic data) {
@@ -155,11 +250,11 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
         // 静态兜底图：服务端已把「渲染帧 × 蒙版」抠好，本地没有对应
         // 版本的 cutout 时拉一次落盘。按（原图哈希 + 蒙版 rev）双条件判新：
         // 服务端抠图管线升级重注册时原图不变、rev 变化，也要重拉。
-        unawaited(_syncCutout(maskRev: _parseRev(msg["mask_rev"])));
-        _syncMask(msg["mask_rev"]);
-        // 本机还没有任何本地形象（比如手机第一次用）：把电脑端当前形象收下来，
-        // 否则圆形/面板在没有实时帧时没有兜底图，会是一块空白。
-        unawaited(_adoptAvatarIfMissing());
+        //
+        // 2026-12-05 双端自动同步：先对账服务端当前头像（手机换过或电脑
+        // 换过，两端最终都以服务端为准），再拉 cutout / 蒙版——顺序不能
+        // 反，否则会用旧头像的抠图去配新原图。
+        unawaited(_handleReady(msg["mask_rev"]));
       } else if (type == "state_changed") {
         final Object? stateName = msg["state"];
         final Object? seq = msg["seq"];
@@ -192,11 +287,13 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
     await _adoptServerAvatar();
     if (_disposed) return;
     await _syncCutout(maskRev: _parseRev(maskRev), force: true);
+    unawaited(DigitalHumanLocalMatte.ensure());
     if (_disposed) return;
     await _syncMask(maskRev, force: true);
     if (_disposed) return;
-    _teardown();
+    await _teardown();
     _setLive(false);
+    _failures = 0;
     unawaited(_start());
   }
 
@@ -204,8 +301,41 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
   static int? _parseRev(Object? rev) =>
       rev is int ? rev : int.tryParse("$rev");
 
+  /// 连上控制面后的固定动作：头像对账 → cutout → 蒙版。
+  Future<void> _handleReady(Object? maskRev) async {
+    final bool adopted = await _syncAvatarFromServer();
+    if (_disposed) return;
+    await _syncCutout(maskRev: _parseRev(maskRev), force: adopted);
+    if (_disposed) return;
+    await _syncMask(maskRev, force: adopted);
+    // 服务端 cutout 没拉到时，端上抠一份兜底（服务开不开，静态层都有图）。
+    unawaited(DigitalHumanLocalMatte.ensure());
+  }
+
   /// 别处换了头像：把服务当前这张图收回本地，避免服务重启后用旧图覆盖回去。
   Future<void> _adoptServerAvatar() async {
+    await _syncAvatarFromServer();
+  }
+
+  /// 服务端头像对账（2026-12-05 用户定调：手机/电脑双端自动同步）。
+  ///
+  /// 无论当前本地有没有头像，只要和服务端当前头像不一致就收下来：
+  /// - 手机换头像 → 电脑下次连上后跟进；
+  /// - 电脑换头像 → 手机下次连上后跟进；
+  /// - 上一代头像由 [DigitalHumanAvatarStore.setBytes] 自动归档进本地历史。
+  ///
+  /// 返回是否真的换了头像。
+  Future<bool> _syncAvatarFromServer() async {
+    final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
+    await store.ready;
+    if (_disposed) return false;
+    final Uint8List? bytes = await _fetchServerAvatar();
+    if (bytes == null || bytes.isEmpty) return false;
+    return store.adoptIfChanged(bytes);
+  }
+
+  /// 拉服务端当前头像原图（内存态；服务端不落盘）。
+  Future<Uint8List?> _fetchServerAvatar() async {
     try {
       final HttpClient client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 5);
@@ -214,7 +344,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
       final HttpClientResponse response = await request.close();
       if (_disposed || response.statusCode != 200) {
         client.close();
-        return;
+        return null;
       }
       final BytesBuilder builder = BytesBuilder(copy: false);
       await for (final List<int> chunk in response) {
@@ -222,23 +352,11 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
       }
       client.close();
       final Uint8List bytes = builder.takeBytes();
-      if (bytes.isNotEmpty) {
-        await DigitalHumanAvatarStore.instance.setBytes(bytes);
-      }
+      return bytes.isEmpty ? null : bytes;
     } catch (_) {
       /* 服务不可达 / 无头像 */
+      return null;
     }
-  }
-
-  /// 本机没有自定义形象时，接管服务端当前形象（手机首次进入即与电脑端一致）。
-  Future<void> _adoptAvatarIfMissing() async {
-    final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
-    await store.ready;
-    if (_disposed || store.sourceHash != null) return;
-    await _adoptServerAvatar();
-    if (_disposed || store.sourceHash == null) return;
-    // 有了原图哈希，才谈得上「这个原图对应的抠图」——顺手把静态层拉下来。
-    await _syncCutout(force: true);
   }
 
   /// 拉服务端「抠好的静态图」并落本地（同一原图只落一次）。
@@ -381,7 +499,8 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
     if (sdp == null || sdp.isEmpty) {
       throw StateError("本地 SDP 为空");
     }
-    final Map<String, dynamic> answer = await _postOffer(sdp);
+    final Map<String, dynamic> answer =
+        await _postOffer(sdp).timeout(_offerTimeout);
     await pc.setRemoteDescription(RTCSessionDescription(
       answer["sdp"] as String?,
       answer["type"] as String? ?? "answer",
@@ -410,18 +529,24 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView> {
     }
   }
 
-  void _teardown() {
-    try {
-      _pc?.close();
-    } catch (_) {}
+  Future<void> _teardown() async {
+    final RTCPeerConnection? pc = _pc;
+    final WebSocket? control = _control;
     _pc = null;
-    try {
-      _control?.close();
-    } catch (_) {}
     _control = null;
     try {
       _renderer.srcObject = null;
     } catch (_) {}
+    if (control != null) {
+      try {
+        await control.close();
+      } catch (_) {}
+    }
+    if (pc != null) {
+      try {
+        await pc.close();
+      } catch (_) {}
+    }
   }
 
   @override

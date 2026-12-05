@@ -51,17 +51,13 @@ void main() {
     wsServer = null;
   });
 
-  test("输入框提示语仍按规划会话和旁聊切换", () {
+  test("输入框提示语按规划会话切换，旁聊不再用专属提示", () {
     expect(
-      mobileComposerHint(planFlowActive: true, sideChatActive: true),
+      mobileComposerHint(planFlowActive: true),
       "继续说，可补充或调整规划…",
     );
     expect(
-      mobileComposerHint(planFlowActive: false, sideChatActive: true),
-      "在这个旁聊里继续说…",
-    );
-    expect(
-      mobileComposerHint(planFlowActive: false, sideChatActive: false),
+      mobileComposerHint(planFlowActive: false),
       "发消息…",
     );
   });

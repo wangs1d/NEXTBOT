@@ -233,7 +233,7 @@ export class WatchTaskWatcher {
         `你让我盯着「${task.label}」，刚看到一条相关的：「${excerpt}」。要展开看看吗？`;
       let confirmAction: { label: string } | undefined;
       const evidence = ["watch_task", `task:${task.id}`, `keyword:${task.keywords.find((k) => text.includes(k)) ?? ""}`];
-      const detail: Record<string, string> = { 任务: task.label, 原文: excerpt };
+      const detail: Record<string, string> = { 任务: task.label, 原文: excerpt, watchTaskId: task.id };
 
       const dl = extractDeadline(text, now);
       if (dl) {
@@ -262,6 +262,9 @@ export class WatchTaskWatcher {
         evidence,
         directText,
         createdAt: now,
+        originAt: now,
+        sourceKey: `watch_task:${task.id}:${fingerprint}`,
+        sourceRefs: [`watch_task:${task.id}`, ...(input.channelId ? [`channel:${input.channelId}`] : [])],
         source: "watch_task",
         subject: task.label,
         needsUser: true,

@@ -65,10 +65,8 @@ const double _kMobileDigitalHumanSize = 78;
 @visibleForTesting
 String mobileComposerHint({
   required bool planFlowActive,
-  required bool sideChatActive,
 }) {
   if (planFlowActive) return "继续说，可补充或调整规划…";
-  if (sideChatActive) return "在这个旁聊里继续说…";
   return "发消息…";
 }
 
@@ -519,13 +517,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
         // 名字下方的小字：只承载思考文案（activityLabel），不再顶掉名字；
         // 没在思考/干活时为 null → 不渲染，外观保持原样。
         final String? statusText = _controller.activityLabel;
-        // 只有「主会话且不在活动标签态」时，名字/圆框才能点进 Agent 专属页。
-        final bool openable =
-            !_controller.isSideChatActive && _controller.activityLabel == null;
-        final VoidCallback? onTap =
-            openable ? () => _openAgentHome(agentName) : null;
+        // 2026-12-04 用户明确：只要在对话界面（主聊 / 旁聊、agent 思考与否），
+        // 点数字人头像框都进 Agent 专属页——旁聊与主会话是同一个 agent，
+        // 页面同源，不需要任何前置条件。
+        void onTap() => _openAgentHome(agentName);
         final Widget avatar = Semantics(
-          button: openable,
+          button: true,
           label: "打开 Agent 主页",
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -1842,7 +1839,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
                       isCollapsed: true,
                       hintText: mobileComposerHint(
                         planFlowActive: _controller.isPlanFlowActive,
-                        sideChatActive: _controller.isSideChatActive,
                       ),
                       hintStyle: TextStyle(
                         color: Theme.of(context).brightness == Brightness.dark

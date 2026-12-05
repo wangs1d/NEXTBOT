@@ -16,10 +16,10 @@ import "../../core/services/phone_capture_service.dart";
 import "../../core/services/profile_manage_api.dart";
 import "../../core/services/keep_alive_service.dart";
 import "../../core/services/sms_access_service.dart";
-import "../../core/services/user_preferences_api.dart";
 import "../../core/services/ws_chat_service.dart";
 import "../../core/theme/app_theme.dart";
 import "access_pairing_card.dart";
+import "proactive_frequency_card.dart";
 import "../model_config/model_provider_card.dart";
 import "../model_config/model_provider_catalog.dart";
 import "../../widgets/app_window_titlebar.dart";
@@ -107,7 +107,6 @@ class _SettingsPageState extends State<SettingsPage>
     _loadModelConfig();
     _loadCloudModelConfig();
     _refreshMailStatus();
-    _loadFrequencyTier();
   }
 
   @override
@@ -1088,176 +1087,6 @@ class _SettingsPageState extends State<SettingsPage>
   // 通用（Windows 本机行为）
   // ------------------------------------------------------------------ //
 
-  /// 通用卡：开机自动启动。注册表直读直写，不依赖任何服务器加载状态，
-  /// 进页即可切；失败回滚开关并 toast。
-  // ------------------------------------------------------------------ //
-  // 主动性（需求 §3.10：频率与用户控制）
-  // ------------------------------------------------------------------ //
-
-  /// 主动消息频率档：quiet=只在有事时 / normal=正常（默认）/ chatty=多聊点。
-  /// 真值在服务端 prefs（频控与触点计划都读它），这里只是设置页的读写面。
-  String _frequencyTier = "normal";
-  bool _frequencySaving = false;
-
-  /// 五档标定值与服务端 frequency-policy.ts 保持一致（对齐 Muse）：
-  /// 安静 3 / 克制 6 / 标准 15 / 主动 24 / 黏人不设上限；
-  /// 后台扫描合并窗口 60 / 30 / 15 / 8 / 3 分钟。额度只是上限，实际开口看牵挂账本。
-  static const List<(String, String, String)> _tierOptions =
-      <(String, String, String)>[
-    (
-      "quiet",
-      "安静",
-      "每天最多 2 条。后台扫到的事先攒 2 小时，再挑值得说的合成一条。"
-    ),
-    (
-      "reserved",
-      "克制",
-      "每天最多 5 条。后台扫到的事先攒 1 小时，再一起说。"
-    ),
-    (
-      "normal",
-      "标准",
-      "每天最多 10 条。后台扫到的事先攒 30 分钟，合成一条再说。"
-    ),
-    (
-      "chatty",
-      "主动",
-      "每天最多 18 条。后台扫到的事先攒 15 分钟，仍会合并。"
-    ),
-    (
-      "clingy",
-      "黏人",
-      "不设上限。后台扫到的事也会先攒 10 分钟，不会来一条推一条。"
-    ),
-  ];
-
-  Future<void> _loadFrequencyTier() async {
-    if (kIsWeb) return;
-    try {
-      final Map<String, dynamic> prefs = await UserPreferencesApi(
-        baseUrl: ApiConfig.httpBase,
-      ).getPreferences(ApiConfig.effectiveActorId);
-      final Object? proactivity = prefs["proactivity"];
-      final String tier = proactivity is Map
-          ? proactivity["frequencyTier"]?.toString() ?? "normal"
-          : "normal";
-      if (mounted) setState(() => _frequencyTier = tier);
-    } catch (_) {
-      // 拉不到就按「正常」显示；用户改动仍会写回服务端
-    }
-  }
-
-  Future<void> _setFrequencyTier(String tier) async {
-    setState(() {
-      _frequencyTier = tier;
-      _frequencySaving = true;
-    });
-    try {
-      await UserPreferencesApi(baseUrl: ApiConfig.httpBase).updatePreferences(
-        ApiConfig.effectiveActorId,
-        frequencyTier: tier,
-      );
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("频率档位保存失败：$e")),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _frequencySaving = false);
-    }
-  }
-
-  /// 主动性卡（§3.10）：三档频率 + 这一档实际会怎么做，写进一句话而不是让用户猜。
-  Widget _buildProactiveCard() {
-    final TextStyle sub = TextStyle(
-      fontSize: 12,
-      color: Theme.of(context).colorScheme.onSurfaceVariant,
-    );
-    final (String, String, String) selected = _tierOptions.firstWhere(
-      (o) => o.$1 == _frequencyTier,
-      orElse: () => _tierOptions[1],
-    );
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                const Icon(Icons.campaign_outlined, size: 18),
-                const SizedBox(width: 8),
-                Text("它主动找你的频率",
-                    style: Theme.of(context).textTheme.titleMedium),
-                const Spacer(),
-                if (_frequencySaving)
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            // Muse 同款「带档位名的轨道控件」：拖动即选档，档位名在轨道下方。
-            Slider(
-              value: _tierOptions
-                  .indexWhere((o) => o.$1 == selected.$1)
-                  .clamp(0, _tierOptions.length - 1)
-                  .toDouble(),
-              min: 0,
-              max: (_tierOptions.length - 1).toDouble(),
-              divisions: _tierOptions.length - 1,
-              label: selected.$2,
-              onChanged: _frequencySaving
-                  ? null
-                  : (double v) {
-                      final (String, String, String) next =
-                          _tierOptions[v.round()];
-                      if (next.$1 == _frequencyTier) return;
-                      unawaited(_setFrequencyTier(next.$1));
-                    },
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: _tierOptions
-                    .map((o) => Text(
-                          o.$2,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: o.$1 == selected.$1
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            color: o.$1 == selected.$1
-                                ? Theme.of(context).colorScheme.onSurface
-                                : Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                          ),
-                        ))
-                    .toList(),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Text(selected.$3, style: sub),
-            const SizedBox(height: 12),
-            Text(
-              "对任何一条它主动发来的消息长按「为什么」，能看到它为什么挑这个时刻说。"
-              "同一类话你连着几条都没看，它会自动少说这类；想彻底安静就拖到「安静」。"
-              "这些数字是上限不是目标，实际开口由它记下的「想问你的事」决定；"
-              "闹钟、日程提醒和紧急消息不受这里限制。",
-              style: sub,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildGeneralCard() {
     return Card(
       margin: EdgeInsets.zero,
@@ -1287,6 +1116,14 @@ class _SettingsPageState extends State<SettingsPage>
       ),
     );
   }
+
+  // ------------------------------------------------------------------ //
+  // 主动性（需求 §3.10：频率与用户控制）
+  // ------------------------------------------------------------------ //
+
+  /// 主动性卡（§3.10）：五档频率 + 这一档实际会怎么做。
+  /// 桌面设置页与手机「我的」页共用 [ProactiveFrequencyCard]。
+  Widget _buildProactiveCard() => const ProactiveFrequencyCard();
 
   // ------------------------------------------------------------------ //
   // 后台保活

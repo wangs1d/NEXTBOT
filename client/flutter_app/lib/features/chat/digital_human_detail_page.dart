@@ -70,9 +70,7 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
         if (status.isReady) {
           await _viewKey.currentState?.reloadAvatar();
           if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("头像已切换")),
-          );
+          // 2026-12-04 主流做法：切换成功不播报，头像画面直接变。
           setState(() => _busy = false);
           return;
         }
@@ -103,13 +101,7 @@ class _DigitalHumanDetailPageState extends State<DigitalHumanDetailPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text("数字人", style: TextStyle(fontSize: 16)),
-            if (_busy)
-              const Text(
-                "正在切换数字人形象…",
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: Color(0xFF8A8A8E)),
-              ),
+            // 2026-12-04 切换中零文案（对齐 web 端）：只留右上角转圈。
           ],
         ),
         actions: [

@@ -15,7 +15,7 @@ import type { SharedContextSnapshot } from "../context-snapshot.js";
 import { IntelGate, createIntelGate } from "./intel-gate.js";
 import { checkJudgeDraft } from "./intel-draft.js";
 import { extractBrief, extractDetail } from "./intel-refine.js";
-import { IntelStore } from "./intel-store.js";
+import { IntelStore, actorIntelKey } from "./intel-store.js";
 import { formatRelativeClock } from "./intel-time.js";
 import type {
   IntelComposer,
@@ -62,6 +62,8 @@ export type IntelServiceDeps = {
   /** 单次成稿最多几条（保证每句都被认真写） */
   composeBatch?: number;
   autoTicker?: boolean;
+  /** Persist normalized evidence in the common batch instead of judging/composing per source. */
+  enqueueFinding?: (entry: IntelEntry) => boolean;
 };
 
 export type IntelPanelGroup = {
@@ -148,11 +150,12 @@ export class IntelService {
     });
     if (!verdict.allow) return null;
 
-    const eventKey = input.eventKey?.trim()
+    const nativeKey = input.eventKey?.trim()
       ? `event:${input.eventKey.trim()}`
       : input.externalId
         ? `${input.source}:${input.externalId}`
         : `${input.source}:${fingerprint(input)}`;
+    const eventKey = actorIntelKey(input.actorId, nativeKey);
     // 同一事件已经说过且已从面板删除：重复通知不再开口（墓碑）。
     // 仍在面板里的（含已发未确认）走合并更新，补充信息可以被重新判断。
     if (!this.store.get(eventKey) && this.store.wasSaid(eventKey)) return null;
@@ -224,6 +227,13 @@ export class IntelService {
     try {
       const now = this.nowFn();
       this.store.sweep(now);
+      if (this.deps.enqueueFinding) {
+        for (const entry of this.store.panel(actorId)) {
+          if (entry.state === "unconfirmed") continue;
+          if (this.deps.enqueueFinding(entry)) this.store.markHandedOff(entry.id);
+        }
+        return;
+      }
       await this.judgeNew(actorId, now);
       await this.composeDue(actorId);
       await this.deliverReady(actorId);

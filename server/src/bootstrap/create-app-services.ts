@@ -100,6 +100,9 @@ import {
 } from "../services/user-personalization/profile-fact-authority-runtime.js";
 import { createMemoryFtsStoreIfEnabled } from "../agentic-memory/fts-store.js";
 import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor, startMemoryLifecycleRetryWorker } from "../agentic-memory/memory-lifecycle-controller.js";
+import { attachProactiveMemoryLifecycle } from "../proactivity/memory-lifecycle-bridge.js";
+import { readProactiveMemories, proactiveMemoryRevision, isProactiveEvidenceAllowed } from "../proactivity/memory-context.js";
+import { isEssentialProactive, policyOf } from "../proactivity/frequency-policy.js";
 import { createMemoryRecord } from "../agentic-memory/memory-record.js";
 import {
   AppendSlotStore,
@@ -536,7 +539,7 @@ import { AgentActivityStore } from "../proactivity/activity-store.js";
 import { AttentionStore } from "../proactivity/attention-store.js";
 import { ReachRouter, type ReachChannelDeps } from "../proactivity/reach-router.js";
 import { OutcomeStore } from "../proactivity/outcome-store.js";
-import { AgentPulseService, extractRapport } from "../proactivity/agent-pulse.js";
+import { AgentPulseService } from "../proactivity/agent-pulse.js";
 // 共享上下文快照（2026-11-25 接缝 2）：pulse 与情报判断吃同一份事实
 import {
   buildSharedContext,
@@ -1492,12 +1495,38 @@ export async function createAppServices(
         facts: Record<string, unknown>;
       }) => Promise<string>)
     | undefined;
+  // 到点组稿兜底（2026-12-05 用户定调「到点提醒的回复一定要经过一次 LLM」）：
+  // 存量任务/漏写路径没有模型手笔文案（reminderMessage 空）时，投递前用
+  // SpeechHub 按人格+事实补组一次稿；晚绑定同 preReminderPolish 惯例。
+  let reminderFireCompose:
+    | ((input: { sessionId: string; facts: Record<string, unknown>; fallback: string }) => Promise<string>)
+    | undefined;
   // 通知闭环 M1（2026-11-23）：到点提醒带「完成 / 15 分钟后」两键。
   // actionIntentService 在下方主动性装配块才创建，这里经 ref 晚绑定（同 proactivePipelineRef 惯例）；
   // 未就绪时提醒照发，只是不带按钮。
   const reminderActionIntentsRef: { current: ActionIntentService | null } = { current: null };
   scheduleTaskService.setReminderHandler(async (task, message, options) => {
-    const displayMessage = formatReminderDisplayMessage(message);
+    // 到点组稿兜底（2026-12-05）：reminderMessage 缺失（存量任务/漏写路径）说明
+    // 文案没经过模型手笔——投递前补一次 LLM 组稿，失败回落传入 message（已是
+    // 中性词，原句 title/description 在投递链里已不兜底）。预告段有自己的
+    // preReminderPolish，不重复组稿。
+    let outboundBase = message;
+    if (!task.reminderMessage?.trim() && options?.preReminder !== true && reminderFireCompose) {
+      outboundBase = await reminderFireCompose({
+        sessionId: task.sessionId,
+        facts: {
+          事项: task.shortTitle || task.description || "",
+          开始时间: formatNextRunAtLocal(
+            task.nextRunAt ?? task.runAt,
+            task.timezone || "Asia/Shanghai",
+          ),
+          ...(task.location?.trim() ? { 地点: task.location.trim() } : {}),
+          提醒性质: "到点提醒：这件事现在到时间了",
+        },
+        fallback: message,
+      }).catch(() => message);
+    }
+    const displayMessage = formatReminderDisplayMessage(outboundBase);
     // 到点提醒 vs 提前量预告：客户端据此分流（岛默认短档 / 岛长驻留档；
     // 2026-10-05 定调提醒统一归灵动岛，桌面弹窗退役为纯决策出口）。
     // 预告段无 task.title 时给出段名，避免岛上只有泛化「提醒」。
@@ -2744,6 +2773,16 @@ export async function createAppServices(
       sessionId: input.sessionId,
       facts: input.facts,
       fallback: input.draft,
+      tier: "light",
+      importance: "high",
+    });
+  // 到点组稿兜底回填：同 SpeechHub light 档，kind 只进材料与审计（禁 per-kind 指令）。
+  reminderFireCompose = (input) =>
+    speechHub.speak({
+      kind: "schedule_reminder_fired",
+      sessionId: input.sessionId,
+      facts: input.facts,
+      fallback: input.fallback,
       tier: "light",
       importance: "high",
     });
@@ -5661,6 +5700,15 @@ export async function createAppServices(
   // 仲裁层按"打断成本 × 紧迫度"裁决何时说，目标板后台预执行备结果。
   // LLM 只在两个点出现：InitiativeEngine 开放评估（有熔断上限）+ 可选话术。
   const proactivityFabricPath = join(getDataDir(), "proactivity");
+  const briefingEvaluatorRef: { current?: BriefingEvaluator } = {};
+  const completeProactiveReview = async (prompt: string): Promise<string> => {
+    const provider = createExternalChatProviderFromEnv();
+    if (!provider) throw new Error("proactive_review_model_unavailable");
+    return (await provider.streamCompletion(
+      `proactive-review-${Date.now()}`, { text: prompt }, () => {}, undefined,
+      { ephemeralTurn: true, disableThinking: true, maxThreadMessages: 0, auditStage: "proactive_review" },
+    )) ?? "";
+  };
   /** 管道 outcome 存储（提升为命名引用：CostCalibrator 定时读取） */
   let outcomesStoreForCalibrator: InstanceType<typeof OutcomeStore> | null = null;
   // 统一模块层 · 方案 B 第三步（2026-11-19）：感知内核核心簇（日程/文件
@@ -6063,6 +6111,7 @@ export async function createAppServices(
           const hhmm = new Date(at).toTimeString().slice(0, 5);
           return {
             at: hhmm,
+            originAt: at,
             title: t.title,
             // 只有「单次、未取消」才有可落点的领域动作；周期日程不挂按钮
             ...(t.actionable ? { ref: t.taskId } : {}),
@@ -6091,7 +6140,8 @@ export async function createAppServices(
         ) ?? []
       )
         .filter((x) => (x.at ?? 0) >= dayStart.getTime())
-        .slice(-6)
+        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+        .slice(0, 6)
         .map((x) => {
           const d = new Date(x.at ?? Date.now());
           const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -6101,28 +6151,11 @@ export async function createAppServices(
       // 「你记得的他」：画像里的短事实（称呼/城市/职业/偏好），闲聊的锚点。
       // 只取 key：value 型短行、敏感字段过滤——主动消息会出现在锁屏上，
       // 记忆里有的事不等于适合这个渠道说。画像读失败不影响主动性。
-      let rapport: string[] = [];
-      try {
-        const slice = await userPersonalizationService.getProfileOnlySlice(actorId);
-        rapport = extractRapport(slice.userProfile);
-      } catch (err) {
-        console.log(`[AgentPulse] 画像读取失败（忽略）actor=${actorId}: ${err}`);
-      }
+      const rapport: string[] = []; // authoritative typed memory is read once by the batch
       // 人格与长期记忆（2026-11-25）：主动评审不是一套独立的推送 prompt——
       // 同一份 SOUL 人格 + 按当前材料召回的长期记忆，和对话回合同一副嗓子。
       const persona = personaSoulProviderRef.current?.(actorId) ?? null;
-      const memoryQuery = [
-        ...ctx.findings,
-        ...ctx.openLoops,
-        ...ctx.interests,
-        ...ctx.recentTurns,
-      ].join(" ").slice(0, 200);
-      let memories: string[] = [];
-      try {
-        memories = (await builtinServices.recallMemory?.(actorId, memoryQuery || "最近的事", 3)) ?? [];
-      } catch {
-        memories = [];
-      }
+      const memories: string[] = [];
       // 2026-11-19：不再「材料全空就 return null」——那等于「没事发生就永不开口」，
       // 主动性退化成告警器。空材料也返回，由 AgentPulse 的关系时钟决定要不要评审。
       return {
@@ -6132,6 +6165,7 @@ export async function createAppServices(
         interests: ctx.interests,
         goalLine,
         findings: ctx.findings,
+        structuredFindings: discovery.allUnconsumed(actorId, 24),
         presence: presenceText(ctx),
         screenFocus: screenFocusText(ctx),
         recentTurns: ctx.recentTurns,
@@ -6151,7 +6185,87 @@ export async function createAppServices(
         spokenToday,
       };
     },
-    // 单次小 LLM 审阅。调用形态刻意对齐 decision-maker-factory 的 e2e-proaction
+    intakeAggregate: (actorId, aggregate, opportunity) => {
+      const evaluator = briefingEvaluatorRef.current;
+      if (!evaluator) throw new Error("proactive_batch_not_ready");
+      // 一天一版：同一件事每天最多再进一次评审，昨天的沉默不压到今天。
+      const dayKey = new Date(opportunity.at).toISOString().slice(0, 10);
+      let intaken = 0;
+      for (const f of aggregate.structuredFindings ?? []) {
+        evaluator.intakeProposal({
+          proposalId: f.fingerprint, actorId, kind: "discovery", tier: "social", importance: "medium",
+          dedupKey: f.fingerprint, title: "", summary: f.content, evidence: [f.source, f.fingerprint],
+          createdAt: f.at, originAt: f.at, expiresAt: f.at + f.ttlMs, source: f.source,
+          sourceKey: f.fingerprint, sourceRefs: [f.fingerprint], subject: f.subject, findingFingerprints: [f.fingerprint],
+        });
+        intaken += 1;
+      }
+      for (const task of aggregate.tasks) {
+        const current = task.ref ? scheduleTaskService.getTask(task.ref) : undefined;
+        if (!current || current.status !== "active" || !task.overdue || !task.originAt) continue;
+        evaluator.intakeProposal({
+          proposalId: `pulse_task:${current.taskId}`, actorId, kind: "pulse_task", tier: "social", importance: "medium",
+          dedupKey: `pulse_task:${current.taskId}`, sourceKey: `schedule:${current.taskId}`,
+          sourceVersion: current.updatedAt, sourceRefs: [`schedule:${current.taskId}`],
+          title: current.title ?? task.title, summary: `安排时间 ${task.at}，事项：${task.title}。目前仍为 active；到点不等于用户未完成，不可擅自断言。`,
+          evidence: [`schedule:${current.taskId}`], createdAt: opportunity.at, originAt: task.originAt,
+          source: "pulse_schedule", detail: { taskId: current.taskId },
+          notifyOptions: [{ action: "schedule_complete", label: "已完成", ref: current.taskId }, { action: "schedule_snooze", label: "稍后提醒", ref: current.taskId }],
+        });
+        intaken += 1;
+      }
+      // 未读消息：只带发件人（不读正文，正文在消息中心由 Agent 按需查）。
+      // 2026-12-05 修：批量评审只收结构化发现 + 逾期任务，未读/目标这类老 pulse 材料
+      // 被静默丢弃——聚合认为"有材料"，评审队列却是空的，主动性于是退化成几乎不开口。
+      for (const sender of aggregate.unread.slice(0, 3)) {
+        const name = sender.trim();
+        if (!name) continue;
+        evaluator.intakeProposal({
+          proposalId: `pulse_unread:${dayKey}:${name}`, actorId, kind: "pulse_unread", tier: "social", importance: "low",
+          dedupKey: `pulse_unread:${actorId}:${dayKey}:${name}`, sourceKey: `pulse_unread:${dayKey}:${name}`,
+          title: "", summary: `${name} 那边还有未读消息没看（只看到未读状态，没读正文，不要编内容）。`,
+          evidence: ["pulse_unread", `sender:${name}`], createdAt: opportunity.at,
+          originAt: opportunity.at, expiresAt: opportunity.at + 6 * 3600_000,
+          source: "pulse_unread", subject: name,
+        });
+        intaken += 1;
+      }
+      // 目标板里已经备好的结果：用户点名要做的事做完了，值得告诉他。
+      for (const title of aggregate.goals.slice(0, 3)) {
+        const name = title.trim();
+        if (!name) continue;
+        evaluator.intakeProposal({
+          proposalId: `pulse_goal:${dayKey}:${name}`, actorId, kind: "pulse_goal", tier: "social", importance: "medium",
+          dedupKey: `pulse_goal:${actorId}:${dayKey}:${name}`, sourceKey: `pulse_goal:${dayKey}:${name}`,
+          title: "", summary: `你之前交代的事有结果了：${name}`,
+          evidence: ["pulse_goal", `goal:${name}`], createdAt: opportunity.at,
+          originAt: opportunity.at, expiresAt: opportunity.at + 6 * 3600_000,
+          source: "pulse_goal", subject: name,
+        });
+        intaken += 1;
+      }
+      if (opportunity.socialPath && aggregate.presence && !aggregate.presence.startsWith("offline")) {
+        // 牵挂账本是社交开口的唯一理由：把账本条目原样交给评审，而不是只递一句
+        // 「没有新事件」——那样模型只能沉默，账本有内容也白有。
+        const loops = (aggregate.openLoops ?? [])
+          .map((v) => String(v).trim())
+          .filter(Boolean)
+          .slice(0, 3);
+        evaluator.intakeProposal({
+          proposalId: `social:${actorId}:${opportunity.at}`, actorId, kind: "social_opportunity", tier: "social", importance: "low",
+          dedupKey: `social:${actorId}:${Math.floor(opportunity.at / (4 * 3600_000))}`,
+          // sourceVersion 钉在 4h 桶上：同一桶内每 10 分钟一次的巡检只会刷新同一条，
+          // 不会因为在场时长/账本文案变化而堆出几十条社交候选。
+          sourceKey: `social:${actorId}:${Math.floor(opportunity.at / (4 * 3600_000))}`,
+          sourceVersion: Math.floor(opportunity.at / (4 * 3600_000)),
+          title: "", summary: `当前在场：${aggregate.presence}。没有新事件；牵挂账本上还挂着：${loops.length ? loops.join("；") : "（空）"}。有值得接的话就自然接一句，没有就保持沉默，别硬找话，也别凭空编造进展。`,
+          evidence: ["social_clock"], createdAt: opportunity.at, originAt: opportunity.at, expiresAt: opportunity.at + 30 * 60_000, source: "pulse_social",
+        });
+        intaken += 1;
+      }
+      return intaken;
+    },
+    // Fixture diagnostics retain their isolated reviewer; production uses the raw intake above.
     // 决策器（同机实测稳定出字）：**新建** provider（不走共享 externalChat 的
     // prefix 管线）+ 指令全放 user 消息（不用 systemPromptOverride）+ 关思考。
     // 两个坑都已踩实（2026-10-25 pulse 实测）：
@@ -6222,7 +6336,7 @@ export async function createAppServices(
         `已经低于你说的 ¥${watch.targetPrice} 了。` +
         (hit.url ? `链接在这儿：${hit.url}。` : "") +
         `要我发你看看吗？`;
-      const directText = await speechHub
+      const directText = proactivePipelineRef.current?.usesBatchReview ? fallback : await speechHub
         .speak({
           kind: "price_watch_hit",
           sessionId: actorId,
@@ -6261,7 +6375,7 @@ export async function createAppServices(
         importance: "medium",
         dedupKey: `price_hit:${watch.id}:${hit.priceCny}`,
         title: `「${watch.query}」已降到 ¥${hit.priceCny}`,
-        summary: directText.slice(0, 200),
+        summary: `商品：${watch.query}；平台：${watch.platform}；当前价：${hit.priceCny}元；目标价：${watch.targetPrice}元。${hit.url ?? ""}`,
         evidence: ["price_watch", `watch:${watch.id}`, `platform:${watch.platform}`, `target:${watch.targetPrice}`],
         directText,
         createdAt: Date.now(),
@@ -6291,6 +6405,20 @@ export async function createAppServices(
       (await userProfileAggregatorRef.current?.readProfile(actorId)) ?? "",
   });
   const intelService = new IntelService({
+    enqueueFinding: (entry) => {
+      const evaluator = briefingEvaluatorRef.current;
+      if (!evaluator) return false;
+      const rawAt = entry.raw.date ? Date.parse(entry.raw.date) : entry.receivedAt;
+      evaluator.intakeProposal({
+        proposalId: `intel:${entry.id}:${entry.version}`, actorId: entry.actorId, kind: "intel", tier: "social", importance: "medium",
+        dedupKey: `intel:${entry.id}`, sourceKey: `intel:${entry.id}`, sourceVersion: entry.version,
+        sourceRefs: entry.refs, title: entry.raw.title, summary: entry.detail || entry.brief,
+        evidence: [entry.source, ...entry.refs], createdAt: entry.receivedAt,
+        originAt: Number.isFinite(rawAt) ? rawAt : entry.receivedAt,
+        expiresAt: entry.expiresAt ?? entry.judgment?.expiresAt, source: "intel_service",
+      });
+      return true;
+    },
     dataPath: proactivityFabricPath,
     presence: proactivityPresence,
     inConversation: (actorId) => {
@@ -7662,11 +7790,17 @@ export async function createAppServices(
   healthServiceRef.current = healthService;
   // 简报评估器（2026-12-03）：扫描类发现先攒批、一次评估、合成一条。用 ref 解循环依赖
   // （管道 flush 时回调它，它提交时又要回管道）。
-  const briefingEvaluatorRef: { current?: BriefingEvaluator } = {};
   const proactivePipeline = new ProactivePipeline({
     dataPath: join(getDataDir(), "proactivity"),
     // 扫描类发现的批量评估挂在既有 30s tick 上（不新增定时器）
     onFlush: (now) => briefingEvaluatorRef.current?.flush(now),
+    batchIntake: (p) => {
+      if (!briefingEvaluatorRef.current) throw new Error("proactive_batch_not_ready");
+      briefingEvaluatorRef.current.intakeProposal(p);
+    },
+    reviewDiagnostics: () => briefingEvaluatorRef.current?.store.inspect() ?? null,
+    validateReviewed: (p) => briefingEvaluatorRef.current?.validateProposal(p) ?? false,
+    onReviewReceipt: (p, state) => briefingEvaluatorRef.current?.receipt(p, state),
     // 触点计划（§3.4）：submitProposal 入队前排槽，flush 到点合并投递
     planner: touchpointPlanner,
     // 主动 / 黏人档：AgentPulse 不等触点即时开口；安静/克制/标准照常排槽
@@ -7861,13 +7995,40 @@ export async function createAppServices(
     // 送达 ≠ 被看到 的兜底改由送达确认与重连补投承担，电话仅保留为显式触达级别。
   });
   proactivePipeline.start();
-  // 简报评估器：窗口取当前档位的合并窗口（最长 10 分钟），攒够 4 条提前触发；
-  // 全是低价值发现时一条都不发，落「想法」（助手动态）。
+  // 普通事实按用户组批（最长10分钟/最多12项），一次模型调用选题与成稿。
   briefingEvaluatorRef.current = new BriefingEvaluator({
     now: () => Date.now(),
     windowMsOf: (actorId) => proactivityGovernor.mergeWindowMsOf(actorId),
-    submit: (p) => {
-      proactivePipelineRef.current?.submitProposal(p);
+    submit: (p) => proactivePipeline.submitProposal(p),
+    review: externalChat?.isEnabled() ? completeProactiveReview : undefined,
+    revision: proactiveMemoryRevision,
+    eligible: (p) => {
+      if (!isProactiveEvidenceAllowed(p) || proactivitySuppressionStore.isSuppressed(p.actorId, p.kind, p.summary).suppressed) return false;
+      if (p.source === "pulse_schedule" && p.detail?.taskId) {
+        const task = scheduleTaskService.getTask(p.detail.taskId);
+        return !!task && task.sessionId === p.actorId && task.status === "active" && task.updatedAt === p.sourceVersion;
+      }
+      if (p.source === "watch_task") {
+        const id = p.evidence.find((e) => e.startsWith("task:"))?.slice(5);
+        return !!id && watchTaskStore.list(p.actorId).some((task) => task.id === id && task.active);
+      }
+      return true;
+    },
+    context: async (actorId, findings) => {
+      const revision = proactiveMemoryRevision(actorId);
+      const ctx = readSharedContext(actorId);
+      const spoken = (worldBoard.read<Array<{ at?: number; text?: string }>>(actorId, "session", "proactiveSpoken") ?? [])
+        .filter((entry) => (entry.at ?? 0) > Date.now() - 86400_000)
+        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, 8);
+      return { revision, persona: personaSoulProviderRef.current?.(actorId),
+        memories: readProactiveMemories(actorId, findings.map((f) => f.proposal.summary).join(" ")),
+        current: { presence: presenceText(ctx), screenFocus: screenFocusText(ctx),
+          // 频率档只是偏好：硬闸全拆后不再有额度/窗口，档位以一句话交给模型参考。
+          frequencyPreference: `用户把主动频率偏好设为「${policyOf(getUserFrequencyTier(actorId)).label}」（偏好，不是上限；真值得说就说，不值得就沉默）`,
+          alreadySpoken: spoken.filter((entry) => isProactiveEvidenceAllowed({ actorId, title: "", summary: entry.text ?? "",
+            evidence: [], createdAt: entry.at ?? 0, originAt: entry.at ?? 0 }) &&
+            !briefingEvaluatorRef.current?.store.blockedText(actorId, entry.text ?? "", entry.at ?? 0)),
+          deliveredReminders: reminderDeliveryLedger.recentDeliveredLines(actorId) } };
     },
     resolveTopic: (item) =>
       proactivePipelineRef.current?.ensureTopic(
@@ -7879,6 +8040,9 @@ export async function createAppServices(
     isCooling: (topicId) => (proactivePipelineRef.current?.topicCoolingRemaining(topicId) ?? 0) > 0,
     onIdeaItem: (item) => {
       try {
+        // 一件事一个想法：按 topicId / subject 归一，而不是按小时桶——
+        // 同一小时里的两件不同的事都应该各自出现在「想法」面板里（Muse 的 Ideas 面）。
+        const key = item.topicId ?? item.subject ?? String(item.summary ?? "").slice(0, 60);
         agentActivityStore.record({
           actorId: item.actorId,
           kind: `idea.${item.kind || "note"}`,
@@ -7886,7 +8050,7 @@ export async function createAppServices(
           summary: String(item.summary ?? "").slice(0, 200),
           status: "changed",
           statusLabel: "想法 · 没打扰你",
-          dedupKey: `idea:brief:${item.actorId}:${Math.floor(item.at / 3_600_000)}`,
+          dedupKey: `idea:brief:${item.actorId}:${key}`,
         });
       } catch (err) {
         console.log(`[Briefing] 想法落库失败（忽略）: ${err}`);
@@ -7894,6 +8058,7 @@ export async function createAppServices(
     },
     path: join(getDataDir(), "proactivity", "briefings.json"),
   });
+  const removeProactiveMemoryBarrier = attachProactiveMemoryLifecycle(briefingEvaluatorRef.current.store);
   // 明日预览的订阅不再依赖「此刻有设备在线」（2026-11-25 实证：11-23 全天 0 次推送）：
   // 断线不退订，开机再把近 7 天交互过的账号补进订阅表（与 module-factory 的
   // isActiveActor 同一口径，避免把测试 actor 坟场带进来）。到点照常生成 digest，
@@ -7985,6 +8150,7 @@ export async function createAppServices(
   // 直达车道：hub 的 speak/advise（模板直出）→ ArbiterV2 仲裁（连发统计口径
   // 与评估器事件归一）→ 统一管道（deliveryId/outcome/离线挂起继承）
   proactivityHub.setDirectLane((p) => {
+    if (proactivePipeline.usesBatchReview && !isEssentialProactive(p)) return proactivePipeline.submitProposal(p);
     // ─── 开口时机（共享发现层收口已下沉到管道）───
     // "发现登记 + 开口前读合成 + 按 verdict 消费"现在统一在 proactivePipeline.submitProposal
     // 这一所有触发源的共同底发生一次（2026-10-19）；这里只负责开口时机：按（可能因重复开口
@@ -8007,7 +8173,7 @@ export async function createAppServices(
         );
       },
     });
-  });
+  }, { batchReview: proactivePipeline.usesBatchReview });
   // 映射规则事件 → 仲裁裁决 → 管道投递（决策零 LLM；状态板不再喂任何 LLM 观察流）
   // 统一模块层 · 方案 B 第一步：投递出口接线（原 mappingExecutor.onEvent 整段）
   // 已迁入 proactivity/module-factory.ts 的 attachDeliveryLayer，逐字承载：
@@ -8058,21 +8224,7 @@ export async function createAppServices(
     pipeline: proactivePipeline,
     speechHub,
     // 扫到消息只登记，攒到窗口由简报评估器一次评估（不再一条一扫就推）
-    briefingIntake: (p) =>
-      briefingEvaluatorRef.current?.intake({
-        actorId: p.actorId,
-        kind: p.kind,
-        title: p.title,
-        summary: p.summary,
-        importance: p.importance,
-        evidence: p.evidence,
-        source: p.source,
-        ...(p.topicId ? { topicId: p.topicId } : {}),
-        ...(p.subject ? { subject: p.subject } : {}),
-        ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
-        ...(p.needsUser ? { needsUser: true } : {}),
-        at: p.createdAt,
-      }),
+    briefingIntake: (p) => { proactivePipeline.submitProposal(p); },
   });
   const branchRegistry = proactivityBranches.branchRegistry;
   const branchCondenser = proactivityBranches.branchCondenser;
@@ -8677,6 +8829,10 @@ export async function createAppServices(
   });
 
   const shutdownModules = new RuntimeLifecycle();
+  shutdownModules.add({ name: "proactiveReview", stop: async () => {
+    removeProactiveMemoryBarrier();
+    await briefingEvaluatorRef.current?.stop();
+  } });
   shutdownModules.add({ name: "mood-persistence", stop: async () => { await moodInferenceService.flush(); } });
   shutdownModules.add({ name: "worker-pool", stop: () => workerPool.terminate() });
   shutdownModules.add({ name: "locationHistoryService", stop: async () => { await locationHistoryService?.close(); } });

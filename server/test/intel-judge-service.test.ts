@@ -186,7 +186,7 @@ test("svc：now → 目录行判断 → 懒加载详情成稿 → 投递 → 面
     assert.match(h.deliveries[0].message, /说一句/);
 
     assert.equal(h.service.query("u1").length, 0, "说出后从面板删除");
-    assert.notEqual(h.service.store.findHistory("email:1"), undefined);
+    assert.notEqual(h.service.store.findHistory("actor:u1|email:1"), undefined);
     assert.equal(h.service.status().spokenToday, 1);
     assert.equal(h.service.status().gate.blocked, 0);
   } finally {
@@ -198,7 +198,7 @@ test("svc：later 到点才成稿投递，never 不成稿", async () => {
   const h = makeHarness({
     judge: async (input) =>
       input.lines.map((line): IntelJudgeResult =>
-        line.id === "email:1"
+        line.id === "actor:u1|email:1"
           ? { id: line.id, verdict: "later", reason: "出发前说", dueAt: T0 + 3600_000 }
           : { id: line.id, verdict: "never", reason: "广告" },
       ),
@@ -218,7 +218,7 @@ test("svc：later 到点才成稿投递，never 不成稿", async () => {
     await h.service.evaluate("u1");
     assert.equal(h.composeInputs.length, 1);
     assert.equal(h.deliveries.length, 1);
-    assert.equal(h.deliveries[0].id, "email:1");
+    assert.equal(h.deliveries[0].id, "actor:u1|email:1");
   } finally {
     h.dispose();
   }
@@ -370,7 +370,7 @@ test("svc：跨来源同一事件键合并，只判断一次；说出后墓碑�
       externalId: "w1",
       eventKey: "meeting-42",
     });
-    const entry = h.service.store.get("event:meeting-42");
+    const entry = h.service.store.get("actor:u1|event:meeting-42");
     assert.equal(entry?.version, 2);
     assert.deepEqual(entry?.refs, ["email:e1", "wechat:w1"]);
 
@@ -404,13 +404,13 @@ test("svc：已发未确认留在面板，确认后关闭", async () => {
     const groups = h.service.query("u1");
     assert.equal(groups[0]?.items[0]?.state, "unconfirmed");
     assert.equal(h.service.status().store.unconfirmed, 1);
-    const hist = h.service.store.findHistory("email:1");
+    const hist = h.service.store.findHistory("actor:u1|email:1");
     assert.equal(hist?.needsConfirm, true);
     assert.equal(hist?.acknowledged, false);
 
-    assert.equal(h.service.acknowledge("email:1"), true);
+    assert.equal(h.service.acknowledge("actor:u1|email:1"), true);
     assert.equal(h.service.query("u1").length, 0);
-    assert.equal(h.service.store.findHistory("email:1")?.acknowledged, true);
+    assert.equal(h.service.store.findHistory("actor:u1|email:1")?.acknowledged, true);
   } finally {
     h.dispose();
   }
@@ -459,7 +459,7 @@ test("svc：落盘后重启面板与历史都在", async () => {
     a.applyJudgment("email:1", { verdict: "later", reason: "晚点说", dueAt: T0 + 1000 }, T0);
 
     const b = new IntelStore({ dataPath: dir, nowFn: () => T0 });
-    const restored = b.get("email:1");
+    const restored = b.get("actor:u1|email:1");
     assert.ok(restored);
     assert.equal(restored?.state, "held");
     assert.equal(restored?.brief, "主题｜正文");

@@ -156,7 +156,7 @@ export class TopicStore {
       // 不能再拿它去 hash 一遍——否则每次出口判定都会新建一个「显式事由」，
       // 冷静期永远打不中（实测：同一句话第二次被判成新事由）。
       if (explicit.startsWith("t_")) {
-        const known = this.topics.find((t) => t.topicId === explicit);
+        const known = this.topics.find((t) => t.topicId === explicit && t.actorId === input.actorId);
         if (known) {
           known.lastFindingAt = Math.max(known.lastFindingAt, input.at);
           this.touchTokens(known, input.text);
@@ -164,8 +164,9 @@ export class TopicStore {
           return known;
         }
       }
-      const id = explicit.startsWith("t_") ? explicit : `t_${hashId(`explicit|${explicit}`)}`;
-      const hit = this.topics.find((t) => t.topicId === id);
+      const legacyId = explicit.startsWith("t_") ? explicit : `t_${hashId(`explicit|${explicit}`)}`;
+      const id = `t_${hashId(`explicit|${input.actorId}|${explicit}`)}`;
+      const hit = this.topics.find((t) => (t.topicId === id || t.topicId === legacyId) && t.actorId === input.actorId);
       if (hit) {
         hit.lastFindingAt = Math.max(hit.lastFindingAt, input.at);
         this.touchTokens(hit, input.text);
@@ -233,11 +234,9 @@ export class TopicStore {
     return this.topics.find((t) => t.topicId === topicId);
   }
 
-  /** 冷静期还剩多久（0 = 现在可以说） */
-  coolingRemaining(topicId: string, now: number): number {
-    const t = this.get(topicId);
-    if (!t?.coolingUntil) return 0;
-    return Math.max(0, t.coolingUntil - now);
+  /** 冷静期还剩多久（2026-12-05 硬闸拆除后恒为 0；保留签名给诊断/解释调用点） */
+  coolingRemaining(_topicId: string, _now: number): number {
+    return 0;
   }
 
   /** 说出口：记时刻、消息 id、摘要，并重新计算冷静期（连续忽略会放大） */

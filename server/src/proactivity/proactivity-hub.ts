@@ -16,6 +16,7 @@ import type {
 } from "./proactivity-types.js";
 import type { ArbitrationDecision, ProactiveProposal } from "./pipeline-types.js";
 import type { SpeechHub } from "./speech-express.js";
+import { isEssentialProactive } from "./frequency-policy.js";
 import { readJson, writeJson } from "./persist-file.js";
 import { join } from "node:path";
 import {
@@ -269,6 +270,7 @@ export class ProactivityHub {
    * 装配层在管道创建后经 setDirectLane 注入。
    */
   private directLane: ((p: ProactiveProposal) => ArbitrationDecision | void) | null = null;
+  private batchReviewEnabled = false;
   private readonly directLaneEnabled = readDirectLaneEnabled();
   /** 共享发现层（晚绑定：装配层在 discovery 创建后经 setDiscovery 注入） */
   private discovery: DiscoveryLayer | null = null;
@@ -310,8 +312,9 @@ export class ProactivityHub {
    * 提案带 directText 模板文案进统一管道——投递带 deliveryId、outcome 反馈、
    * 去重、离线挂起、静默择时全部继承管道既有语义。
    */
-  setDirectLane(fn: (p: ProactiveProposal) => ArbitrationDecision | void): void {
+  setDirectLane(fn: (p: ProactiveProposal) => ArbitrationDecision | void, options?: { batchReview?: boolean }): void {
     this.directLane = fn;
+    this.batchReviewEnabled = options?.batchReview === true;
   }
 
   /**
@@ -570,7 +573,7 @@ export class ProactivityHub {
     if (!this.isDirectLaneEnabled()) {
       this.governor.record(intent.actorId, intent.kind);
     }
-    this.rememberInitiative(intent.actorId, `${intent.kind}: ${intent.title}`);
+    if (!this.batchReviewEnabled) this.rememberInitiative(intent.actorId, `${intent.kind}: ${intent.title}`);
 
     switch (intent.mode as ProactiveBehaviorMode) {
       case "speak":
@@ -619,6 +622,17 @@ export class ProactivityHub {
       // 车道未接线（管道未创建/测试环境）：回退旧路径
       this.emitSpeakSignal(intent, admissionEvidence);
       return;
+    }
+    if (this.batchReviewEnabled) {
+      const at = Date.now();
+      const raw: ProactiveProposal = { proposalId: `hub_${at.toString(36)}_${(this.hubSeq++).toString(36)}`,
+        actorId: intent.actorId, kind: intent.kind, tier: "social", importance: intent.importance,
+        dedupKey: `hub:${semanticDedupKey(intent.kind, intent.summary)}`, title: intent.title, summary: intent.summary,
+        evidence: [`source=${intent.source}`, ...(admissionEvidence ? [admissionEvidence] : [])],
+        createdAt: at, originAt: intent.originAt ?? at, source: `hub:${intent.source}`,
+        subject: intent.subject, needsUser: intent.needsUser,
+        detail: intent.templateData ? Object.fromEntries(Object.entries(intent.templateData).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)])) : undefined };
+      if (!isEssentialProactive(raw)) { this.directLane(raw); return; }
     }
     const speechHub = this.deps.speechHub;
     if (!speechHub) {
@@ -678,6 +692,7 @@ export class ProactivityHub {
         ...(admissionEvidence ? [admissionEvidence] : []),
       ],
       createdAt: Date.now(),
+      originAt: intent.originAt,
       source: `hub:${intent.source}`,
       // 共享发现层共同键随提案下传（2026-10-19）：直达车道据此合并同主题发现
       ...(intent.subject ? { subject: intent.subject } : {}),

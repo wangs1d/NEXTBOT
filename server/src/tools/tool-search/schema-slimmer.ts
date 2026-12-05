@@ -23,8 +23,13 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { getRegisteredDisplayParameters } from "./schema-display-registry.js";
+import { actionClauseOf } from "./schema-slim.js";
 
 const MAX_DESCRIPTION_CHARS = 100;
+/** 复合工具动作清单保留上限（实测最长 finance 595 字，720 完整保留全部分支）。 */
+const MAX_ACTION_CLAUSE_CHARS = 720;
+/** 分行式动作说明的单支上限：只留一句定位语义。 */
+const MAX_ACTION_LINE_CHARS = 40;
 /**
  * 参数说明上限。
  *
@@ -67,7 +72,10 @@ function clampAtBoundary(text: string, maxChars: number): string {
  * 交由 Agent 自主判断——描述只回答"这是什么、什么时候用"，不替 Agent 做决策。
  * 完整原文仍在检索旁路（search-text-registry），审计与找回不受影响。
  */
-export function slimDescription(text: string | undefined): string | undefined {
+export function slimDescription(
+  text: string | undefined,
+  actionNames?: ReadonlySet<string>,
+): string | undefined {
   if (!text) return undefined;
   const normalized = text
     // 去掉"触发语：a、b、c"这类瀑布（检索靠意图元数据，展示不需要）
@@ -80,7 +88,31 @@ export function slimDescription(text: string | undefined): string | undefined {
 
   const parts = sentences(normalized);
   if (parts.length === 0) return undefined;
-  return clampAtBoundary(parts[0]!, MAX_DESCRIPTION_CHARS);
+  const base = clampAtBoundary(parts[0]!, MAX_DESCRIPTION_CHARS);
+  // 复合工具的动作清单是第二行（不是首句），只取首句会把分支语义整段丢掉。
+  const actions: string[] = [];
+  const declared = actionClauseOf(text);
+  if (declared) actions.push(declared.replace(/^动作[：:]\s*/, ""));
+  // 另一类入口（如 calendar）把分支写成分行 `action：说明`——只保留
+  // 「分支=一句话」语义，行为约束句仍在下面被丢弃。
+  if (actionNames?.size) actions.push(...actionLinesOf(text, actionNames));
+  if (actions.length === 0 || base.includes("动作：") || base.includes("动作:")) return base;
+  const clause = clampAtBoundary(actions.join("｜"), MAX_ACTION_CLAUSE_CHARS);
+  return `${base}\n动作：${clause}`;
+}
+
+/** 分行式动作说明（`create：创建提醒…`）→ `create=创建提醒…`，每支只留首句。 */
+function actionLinesOf(text: string, actionNames: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    const match = /^([a-z][a-z0-9_]*)[：:]\s*(.+)$/.exec(line);
+    if (!match || !actionNames.has(match[1]!)) continue;
+    const first = sentences(match[2]!)[0];
+    if (!first) continue;
+    out.push(`${match[1]}=${clampAtBoundary(first, MAX_ACTION_LINE_CHARS).replace(/[。；;]$/, "")}`);
+  }
+  return out;
 }
 
 type SchemaLike = { [key: string]: unknown };
@@ -143,11 +175,16 @@ export function slimToolForModel(
 ): ChatCompletionTool {
   if (tool.type !== "function") return tool;
   const source = tool as FunctionTool;
-  const description = opts.description ?? slimDescription(source.function.description);
   // P1-3：复合工具注册了「展示参数表」（可选参数去描述）时优先取用；
   // 原始参数表不动——检索语料与测试按原文工作。
   const rawParams =
     getRegisteredDisplayParameters(source) ?? source.function.parameters;
+  const actionEnum = ((rawParams as { properties?: Record<string, unknown> } | undefined)
+    ?.properties?.action as { enum?: unknown[] } | undefined)?.enum;
+  const actionNames = new Set(
+    (actionEnum ?? []).filter((value): value is string => typeof value === "string"),
+  );
+  const description = opts.description ?? slimDescription(source.function.description, actionNames);
   return {
     ...source,
     function: {

@@ -4,6 +4,7 @@ import "package:flutter/material.dart";
 
 import "../../core/services/digital_human_avatar_api.dart";
 import "../../core/services/digital_human_avatar_store.dart";
+import "../../core/services/digital_human_local_matte.dart";
 import "../../core/vision/pick_gallery_vision.dart";
 import "digital_human_avatar_visual.dart";
 
@@ -50,6 +51,9 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
     try {
       // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
       await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
+      // 端上抠图兜底（2026-12-04 更换历史定调）：新图先由本机现抠一份落
+      // 历史，服务离线时静态头像也是抠好的；服务端抠图就绪后按 rev 覆盖。
+      unawaited(DigitalHumanLocalMatte.ensure());
       final String job = await api.upload(image.bytes, image.name);
       for (int attempt = 0; attempt < 600; attempt++) {
         await Future<void>.delayed(const Duration(milliseconds: 800));

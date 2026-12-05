@@ -1880,6 +1880,25 @@ export async function streamCompletionWithTools(
   /** tool_invoke 的改派目标（按 callId）：反馈/历史分要记在真正执行的工具上。 */
   const invokedTargetByCallId = new Map<string, string>();
 
+  /**
+   * tool_invoke 目标兜底：延迟目录只收录「本轮不可见」的工具，模型若对
+   * 可见常驻工具（web_search / calendar 等）也走 tool_invoke，会得到
+   * 「延迟目录里没有工具」的假失败——这里按注册名/API 名双口径找回可见工具，
+   * 保证「发现→执行」与「可见直调」两条路都能到达同一执行器。
+   */
+  const findVisibleRegistryName = (rawName: string): string | null => {
+    if (!rawName) return null;
+    for (const tool of stableRegistryTools) {
+      const apiName = apiToolNameOf(tool) ?? "";
+      const registryName = resolveRegistryToolName(apiName);
+      if (!registryName) continue;
+      if (rawName === registryName || rawName === apiName || rawName === registryName.replace(/\./g, "_")) {
+        return registryName;
+      }
+    }
+    return null;
+  };
+
   /** 从可见面摘掉一个已转正工具（同步基准快照 + 各类索引，避免复活）。 */
   const dropFaceTool = (regName: string): boolean => {
     const apiTool = apiFormByRegistry.get(regName);
@@ -2073,15 +2092,15 @@ export async function streamCompletionWithTools(
     const taskStage = (options?.audit?.stage ?? "").startsWith("task_plane");
     const planAndExecuteRules = taskStage
       ? "1. 一次性规划：把本轮需要的所有工具调用放在同一次回复里并行发出（独立的信息需求拆成多个并行调用），不要拆成多轮串行。\n" +
-        "2. 不要用完全相同的 query 重复搜索；但对比/多主题/盘点类需求，或首轮结果覆盖不全时，应换角度拆多个 query 补搜，或用 fetch_web / deep_search 深读，把信息收齐再回答，不要急着收尾。\n" +
-        "   例外（硬性）：search_images 一轮只调用一次，不适用「换角度拆多个 query 补搜」——多角度/对比/多主题出图用 search_images_batch 一次调用完成；同轮第二次 search_images 会被服务端拦截并复用首次结果。\n" +
+        "2. 不要用完全相同的 query 重复搜索；但对比/多主题/盘点类需求，或首轮结果覆盖不全时，应换角度拆多个 query 补搜，或用 web_fetch / web_search（action=deep）深读，把信息收齐再回答，不要急着收尾。\n" +
+        "   例外（硬性）：web_search（action=images）一轮只调用一次，不适用「换角度拆多个 query 补搜」——多角度/对比/多主题出图用 web_search（action=images_batch）一次调用完成；同轮第二次会被服务端拦截并复用首次结果。\n" +
         "3. code.run 的 stdout/stderr 如果已包含答案，不要重跑同样代码。输出被截断(truncated=true)时，改用 code.write_file 写产物再 code.read_file 分段读，不要重跑。\n"
       // 2026-11-12 对话面补回并行要求（此前 2026-10-06 治啰嗦时整条删掉，只留任务面）：
       // 不带 schema 的 chat 面同样会一工具一波次——实测「wave=0/1/2 各 4-7s」，
       // 每波都要重付一次 prefill + 思考。但对话面不能照搬任务面那三条长守则，
       // 只保留「无依赖就并行、有依赖才分轮」这一句，且只在真的要调多个工具时生效，
       // 不会诱导闲聊轮去调工具（没有「应该调」的暗示，只有「要调就一起调」）。
-      : "· 多工具并行：需要多个工具时，互不依赖的调用放在同一次回复里一次发出（如同时查天气、搜餐厅），不要分轮排队；只有存在先后依赖（先搜到结果再下单）才分轮。例外：search_images 一轮只调用一次，不要为不同侧面/关键词并行发起多次，多角度出图用 search_images_batch。\n";
+      : "· 多工具并行：需要多个工具时，互不依赖的调用放在同一次回复里一次发出（如同时查天气、搜餐厅），不要分轮排队；只有存在先后依赖（先搜到结果再下单）才分轮。例外：web_search（action=images）一轮只调用一次，不要为不同侧面/关键词并行发起多次，多角度出图用 action=images_batch。\n";
     // 轮内脚手架（2026-10-22）：域卡/守则只在**本轮**有意义，标记后轮末写回会跳过，
     // 否则一份 8,266 字符的域卡会常驻历史、每轮重发（实测 ≈3,200 real tokens/轮），
     // 且位置随历史漂移，跨轮前缀缓存从注入点起整段作废。
@@ -2091,11 +2110,11 @@ export async function streamCompletionWithTools(
         content:
           "工具调用原则：\n" +
           (routerFirstLane
-            ? "0. 本轮业务工具都在延迟目录中（可见的只有 tool_discover / tool_invoke）：先用 tool_discover({domain:\"域名\"}) 按上方【能力域目录】拉取该域参数 schema（或 tool_discover({query}) 做语义检索），然后**用 tool_invoke({name, arguments}) 调用**（这些工具不在本轮工具列表里，按名直调会被平台拒绝）。发现和执行加起来也在总波次预算内，别一次 discover 完就收尾。\n"
+            ? "0. 本轮业务工具大部分在延迟目录中（可见的常驻工具可直接按名调用）：先用 tool_discover({domain:\"域名\"}) 按上方【能力域目录】拉取该域参数 schema（或 tool_discover({query}) 做语义检索），然后**不在本轮工具列表里的用 tool_invoke({name, arguments}) 调用**（已在列表里的直接调用即可）。发现和执行加起来也在总波次预算内，别一次 discover 完就收尾。\n"
             : "") +
           planAndExecuteRules +
           "4. 拿到工具结果后优先直接回答用户，不要为了「确认」再调一次工具。\n" +
-          "5. 图片/照片类需求用 search_images，不要用 search_web 编造图片来源（如 duitang.com 这类假域名）——前端拿不到真实图片。一轮最多调一次 search_images（多角度/对比出图用 search_images_batch）；搜到的每张照片会由视觉模型自动生成真实画面描述并展示在照片下方，正文**不要**逐张介绍照片、不要用「第一张图/第二张图」这类指代（你看不见图片内容，写了必然对不上），也不要把图片链接复述进正文；正文只写整体性的结论、建议或补充信息。\n" +
+          "5. 图片/照片类需求用 web_search（action=images），不要用 web_search（action=web）编造图片来源（如 duitang.com 这类假域名）——前端拿不到真实图片。一轮最多调一次 web_search（action=images）（多角度/对比出图用 action=images_batch）；搜到的每张照片会由视觉模型自动生成真实画面描述并展示在照片下方，正文**不要**逐张介绍照片、不要用「第一张图/第二张图」这类指代（你看不见图片内容，写了必然对不上），也不要把图片链接复述进正文；正文只写整体性的结论、建议或补充信息。\n" +
           "6. 如果此前（含更早轮次）就任务细节向用户追问过（目的地/时间/选项/偏好等），而用户本轮给出了答案、确认或补充（哪怕只有几个字如「先去A吧」「就这个」）：不要只回一句「好的/收到/不错」——立即调用对应工具把任务真正完成，拿到结果后再回复用户。只确认不兑现 = 任务失败。\n" +
           "7. 实数只认真值：价格/报价/库存/时刻/天气这类数字，只能来自本轮当场取到的数据。工具回执里出现「体验模式/脱敏/需登录/超时/0 条结果」时，不要把二手搜索结果当实时价，也不要自己估一个数——回执若写明了可取数的替代路径，照它当场再取一次；仍取不到就如实说这项没取到。" +
           (toolSearchPrepared.toolSearchActive
@@ -3041,7 +3060,19 @@ export async function streamCompletionWithTools(
         // （超时 / 幂等 / 风险分级 / 审计 / 结果压缩），且**不动 tools 数组**。
         // 这样"发现"不再引起前缀分叉，也就不必为了 strict provider 去改数组。
         if (item.registryToolName === TOOL_INVOKE_NAME) {
-          const dispatch = resolveInvokeTarget(item.parsedArgs, deferredToolCatalog);
+          let dispatch = resolveInvokeTarget(item.parsedArgs, deferredToolCatalog);
+          if (!dispatch.ok) {
+            const rawName = typeof item.parsedArgs.name === "string" ? item.parsedArgs.name.trim() : "";
+            const visibleName = findVisibleRegistryName(rawName);
+            if (visibleName) {
+              const entry = { registryName: visibleName };
+              dispatch = resolveInvokeTarget(item.parsedArgs, {
+                byName: new Map<string, unknown>([[rawName, entry], [visibleName, entry]]),
+                byApiName: new Map<string, unknown>(),
+                entries: [entry],
+              });
+            }
+          }
           if (dispatch.ok) {
             const stage = options?.audit?.stage ?? "";
             if (stage.startsWith("main_chat") && isHighRiskToolName(dispatch.name)) {

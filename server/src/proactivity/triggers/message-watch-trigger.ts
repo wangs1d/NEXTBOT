@@ -117,6 +117,9 @@ export class MessageWatchTrigger {
           `刚帮你盯着消息呢——${sender ?? "有人"}发来「${excerpt}」，` +
           `看起来涉及日程变动。要我帮你改日程或者提醒相关的人吗？`,
         createdAt: now,
+        originAt: now,
+        sourceKey: `message:${actorId}:${input.channelId}:${input.externalMessageId ?? fingerprint}`,
+        sourceRefs: [`channel:${input.channelId}`, ...(input.externalMessageId ? [`message:${input.externalMessageId}`] : [])],
         // 不设 expiresAt：静默时段被顺延到早7点的提案仍然有效
         // （「昨晚说会议改期」早上告知依旧有用），由 dedupKey 防重
         source: "message_watch",

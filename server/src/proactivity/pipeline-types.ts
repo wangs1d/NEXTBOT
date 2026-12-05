@@ -78,6 +78,19 @@ export type ProactiveProposal = {
   /** 是否允许打断进行中的对话（critical 默认允许） */
   interruptible?: boolean;
   source: string;
+  /** Immutable evidence time/identity. Re-scanning must not refresh old facts. */
+  originAt?: number;
+  sourceKey?: string;
+  sourceVersion?: string | number;
+  sourceRefs?: string[];
+  /** Frozen batch output. Only the batch evaluator sets these fields. */
+  reviewedBatchId?: string;
+  reviewRevision?: string;
+  usedFindingIds?: string[];
+  usedMemoryIds?: string[];
+  topicReports?: Array<{ topicId: string; summary: string }>;
+  /** Original action owner, so approval never executes against an aggregate summary. */
+  actionProposal?: ProactiveProposal;
   /**
    * 事由 id（2026-12-03）：这条提案属于「哪件事」。由管道在提交时解析并回写
    * （显式 goalId/taskId → subject → 正文 token 归并），生产者不必手填。

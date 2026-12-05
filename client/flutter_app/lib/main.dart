@@ -46,6 +46,7 @@ import "package:package_info_plus/package_info_plus.dart";
 import "core/services/local_runtime_config.dart";
 import "core/services/local_runtime_manager.dart";
 import "core/services/digital_human_avatar_api.dart";
+import "core/services/digital_human_local_matte.dart";
 import "core/services/client_telemetry.dart";
 import "core/services/analytics.dart";
 import "core/services/install_identity.dart";
@@ -1421,6 +1422,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 数字人服务端头像只存内存：本地文件才是事实源。每次启动都把本地
       // 已保存的头像同步过去（服务空载时才真正上传），避免冷启动后只剩静态图。
       unawaited(DigitalHumanAvatarSync.ensure());
+    }
+    // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
+    // 头像的抠图素材，就用打包进 APK 的 Selfie Segmenter 现抠一份落历史
+    // ——服务开不开，静态头像都是抠好图的那张，只是不动。
+    if (!kIsWeb) {
+      unawaited(DigitalHumanLocalMatte.ensure());
     }
     // 统一使用习惯埋点：开启会话 + 定时心跳/批量上报（幂等，fail-open）。
     unawaited(Analytics.instance.start());

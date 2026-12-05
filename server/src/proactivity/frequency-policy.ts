@@ -1,10 +1,8 @@
-// 主动消息频率策略（2026-12-03 用户定调）：低 / 中 / 高三档，每档给一套
-// 「每天最多几条 + 社交闲聊占几条 + 同一时段等多久合并」。
+// 主动消息频率策略（2026-12-05 用户定调：硬闸全拆，只留去重）。
 //
-// 为什么收口成一张表：此前预算散在 FrequencyGovernor（社交日预算）与触点计划
-// （slots）两处，用户设置页的三档文案与实际行为各说各话；这里成为唯一口径，
-// 频控、合并窗口与设置页说明都读同一张表。
-//
+// 每日额度 / 社交额度 / 合并窗口都不再参与裁决：扫到什么、值不值得说，
+// 交给评审模型判断；重复内容仍由已说过台账与 dedupKey 去重。
+// 档位只作为「用户希望的频率偏好」一句话注入评审 prompt，以及设置页展示。
 // 重要边界：用户自己设的闹钟/日程提醒、critical 消息不占额度——它们不是
 // 「Agent 想说话」，而是用户点名要的触达；把这类也砍掉会直接伤到信任。
 import type { FrequencyTier } from "./touchpoint-planner.js";
@@ -14,43 +12,33 @@ export type FrequencyPolicy = {
   /** 设置页展示的中文档名（Muse 同款五档） */
   label: "安静" | "克制" | "标准" | "主动" | "黏人";
   /**
-   * Agent 自发消息的每日总量上限（不含用户提醒/闹钟/critical）。
-   * 计数口径 = 真正送达的一条（同一时段合并后算一条）。
-   *
-   * 这是**天花板不是目标**（Muse 的设计）：实际说不说由牵挂账本与冷却决定，
-   * 账本里没记下任何想说的话时，额度再高也不开口。
+   * 历史字段：Agent 自发消息的每日总量上限。
+   * 2026-12-05 起恒为 Infinity——硬闸全拆，值不值得说交给模型。
    */
   dailyTotal: number;
-  /** 其中「闲聊/社交」最多几条（打招呼、接话、兴趣分享…） */
+  /** 历史字段：闲聊/社交日上限；同样恒为 Infinity。 */
   socialDaily: number;
-  /** 同一时段合并窗口：新消息先等这么久，攒到多条就一次说完 */
+  /** 历史字段：同一时段合并窗口；恒为 0（不再攒批拖延）。 */
   mergeWindowMs: number;
 };
 
 /**
- * 五档标定值（2026-12-03 用户实证后收紧）：
- * 安静 2 / 克制 5 / 标准 10 / 主动 18 / 黏人不设上限。
- *
- * 内部键沿用 quiet/normal/chatty 三个历史值，新增 reserved（克制）与
- * clingy（黏人）——老用户已存的档位无需迁移，`chatty` 语义正好是「主动」。
- *
- * 收紧依据（用户实拍）：短信扫描、备案回执、离线关怀三条不同来源的消息在 11 分钟
- * 内各走各的 kind，分 kind 冷却一条都拦不住，锁屏上叠了三条。合并窗口同时充当
- * **最小间隔**（见 FrequencyGovernor.agentGapRemainingMs）：标准档 30 分钟内最多
- * 开口一次，攒到的一起说。
+ * 五档（2026-12-05 用户定调：硬闸全拆，只留去重）：
+ * 安静 / 克制 / 标准 / 主动 / 黏人不再对应任何每日额度或合并窗口——
+ * 扫到的东西由评审模型自己判断值不值得说，频控不再替它做决定。
+ * 档位保留为一句话偏好注入评审 prompt（见 bootstrap 的 frequencyPreference），
+ * 以及设置页展示；额度字段保留为 Infinity、窗口为 0 以兼容旧调用点与诊断。
  */
 export const FREQUENCY_POLICY: Record<FrequencyTier, FrequencyPolicy> = {
-  // 合并窗口是「后台扫描到的东西先攒多久再说」：档位越安静，攒得越久；
-  // 粘人档也不做「来一条推一条」，仍有 10 分钟去重窗口。
-  quiet: { label: "安静", dailyTotal: 2, socialDaily: 2, mergeWindowMs: 120 * 60_000 },
-  reserved: { label: "克制", dailyTotal: 5, socialDaily: 5, mergeWindowMs: 60 * 60_000 },
-  normal: { label: "标准", dailyTotal: 10, socialDaily: 10, mergeWindowMs: 30 * 60_000 },
-  chatty: { label: "主动", dailyTotal: 18, socialDaily: 18, mergeWindowMs: 15 * 60_000 },
+  quiet: { label: "安静", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
+  reserved: { label: "克制", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
+  normal: { label: "标准", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
+  chatty: { label: "主动", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
   clingy: {
     label: "黏人",
     dailyTotal: Number.POSITIVE_INFINITY,
     socialDaily: Number.POSITIVE_INFINITY,
-    mergeWindowMs: 10 * 60_000,
+    mergeWindowMs: 0,
   },
 };
 

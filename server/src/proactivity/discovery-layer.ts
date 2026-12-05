@@ -275,7 +275,10 @@ export class DiscoveryLayer {
     // 读走即**预留**（不等裁决）：读到的他人发现在本次开口裁决期间对别的出口不可见，
     // 于是"同一发现被两个出口各说一遍"在开口瞬间就挡住了；但预留≠消费——真说出口才
     // 由 settle（commit）转消费，被抑制/丢弃/过期则 release 回总线（信息不蒸发）。
-    const fingerprints = findings.map((f) => f.fingerprint);
+    // Diagnostics/association are not expression. Legacy direct lanes may only
+    // settle evidence literally present in their body. Reviewed batches pass
+    // explicit used IDs through the pipeline and do not enter this inference path.
+    const fingerprints = findings.filter((f) => base.includes(f.content)).map((f) => f.fingerprint);
     if (fingerprints.length) this.deps.store.reserveFindings(fingerprints);
     return { body, importance, subject, repeat, merged, linked, pendingFingerprints: fingerprints };
   }

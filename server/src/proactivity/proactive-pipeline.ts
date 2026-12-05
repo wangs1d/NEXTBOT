@@ -146,7 +146,12 @@ export type ProactivePipelineDeps = {
    * 每轮 flush 的旁路钩子（2026-12-03）：扫描类发现的批量评估挂在这里，
    * 复用管道既有的 30s tick，不新增定时器。
    */
-  onFlush?: (now: number) => void;
+  onFlush?: (now: number) => void | Promise<void>;
+  /** Ordinary sources enqueue evidence before discovery, prose generation or slot merging. */
+  batchIntake?: (p: ProactiveProposal) => void;
+  validateReviewed?: (p: ProactiveProposal) => boolean;
+  onReviewReceipt?: (p: ProactiveProposal, state: "delivered" | "dropped") => void;
+  reviewDiagnostics?: () => unknown;
 };
 
 /** 正反馈 outcome 集合（自适应冷却的方向判定） */
@@ -227,8 +232,11 @@ export class ProactivePipeline {
   /** 统一出口（唯一允许说一句话的地方，见 outbound-broker.ts） */
   private readonly broker: OutboundBroker;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private stopping = false;
   private readonly flushIntervalMs: number;
   private pushSeq = 0;
+  private readonly pushesInFlight = new Set<string>();
+  private readonly pushTasks = new Set<Promise<void>>();
   /** dedupKey → 被 reachGate 延后的次数（防「永远等时机」饿死消息） */
   private readonly reachDefers = new Map<string, number>();
   /**
@@ -283,7 +291,15 @@ export class ProactivePipeline {
     return this.deps.delivery;
   }
 
+  get usesBatchReview(): boolean { return !!this.deps.batchIntake; }
+
+  private shouldBatch(p: ProactiveProposal): boolean {
+    return !!this.deps.batchIntake && !p.reviewedBatchId && !isEssentialProactive(p) &&
+      !["confirm-flow", "topic_dismiss", "notification_reply"].includes(p.source);
+  }
+
   start(): void {
+    this.stopping = false;
     if (this.timer) return;
     this.timer = setInterval(() => {
       try {
@@ -296,16 +312,27 @@ export class ProactivePipeline {
     if (typeof this.timer.unref === "function") this.timer.unref();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.flushDue();
+    // Persist pending work for restart; shutdown must not start a fresh model call.
+    await Promise.allSettled([...this.pushTasks]);
     this.persist();
   }
 
   /** 统一入口：任何触发源只调这一个方法（fire-and-forget，绝不阻塞调用方） */
   submitProposal(p: ProactiveProposal): ArbitrationDecision {
     const now = this.deps.nowFn?.() ?? Date.now();
+    if (this.shouldBatch(p)) {
+      this.deps.batchIntake!(p);
+      return { proposal: p, verdict: "deferred", reasonChain: ["batch_review_pending"] };
+    }
+    // Durable handoff may be replayed after a crash. Do not overwrite a pending
+    // proposal or interpret an existing queue entry as delivered.
+    if (p.reviewedBatchId && this.store.listPending().some((x) => x.dedupKey === p.dedupKey)) {
+      return { proposal: p, verdict: "deferred", reasonChain: ["review_already_queued"] };
+    }
     // ─── 共享发现层收口（2026-10-19）───
     // 所有触发源（邮件/日历/目标/承诺/提醒/早报/承诺代催…）都汇到这一个方法，所以"发现
     // 怎么汇总、开口前读什么"只在这里发生一次：先把本次发现登记进总线，再读合成（同
@@ -315,7 +342,7 @@ export class ProactivePipeline {
     // 被去重/抑制/丢弃则释放回总线。这是"之后的信息都走共享层"的结构性保证，而不是让
     // N 个生产者各自打补丁。
     let proposal = p;
-    if (this.deps.discovery) {
+    if (this.deps.discovery && !p.reviewedBatchId) {
       const subject = (p.subject ?? primarySubjectOf(`${p.title} ${p.summary}`) ?? "").trim();
       if (p.directText !== undefined) {
         // 唯一开口入口：登记本次发现 + 读合成（读走即预留），返回 branded 正文与结算句柄。
@@ -380,7 +407,11 @@ export class ProactivePipeline {
       return merged;
     }
     // decide 内部按提案最终去向结算预留（delivered=消费 / pending=维持预留 / dropped=释放）
-    return this.decide(proposal);
+    this.store.flush();
+    if (this.stopping) return { proposal, verdict: "deferred", reasonChain: ["shutdown_pending"] };
+    const result = this.decide(proposal);
+    this.store.flush();
+    return result;
   }
 
   /**
@@ -393,6 +424,7 @@ export class ProactivePipeline {
    * 槽位时刻晚于窗口就按槽位走，两者取更晚的那个。
    */
   private applySlotPlan(p: ProactiveProposal, now: number): ProactiveProposal {
+    if (p.reviewedBatchId) return p;
     const planner = this.deps.planner;
     let planned = p;
     /** 计划层异常 = 回退到改造前的即时语义（不额外压合并窗口，别让异常改变体感） */
@@ -459,10 +491,11 @@ export class ProactivePipeline {
 
   /** 推进到期延迟提案（deferred/offline 挂起的在在场变化后重仲裁；at 可注入推进时钟） */
   flushDue(now = Date.now()): void {
+    if (this.stopping) return;
     // 批量评估（扫描类发现）：先让简报评估器把攒下的一批判完、可能提交一条简报，
     // 再走下面的待发区推进——同一 tick 内简报就能被正常裁决。
     try {
-      this.deps.onFlush?.(now);
+      void Promise.resolve(this.deps.onFlush?.(now)).catch((err) => console.warn(`[ProactivePipeline] async flush: ${err}`));
     } catch (err) {
       console.log(`[ProactivePipeline] onFlush 钩子失败（忽略）: ${err}`);
     }
@@ -481,6 +514,13 @@ export class ProactivePipeline {
     const immediate: ProactiveProposal[] = [];
     const pending = this.store.listPending();
     for (const p of pending) {
+      // Upgrade legacy queued prose as evidence, preserving original timestamps.
+      if (this.shouldBatch(p)) {
+        this.deps.batchIntake!(p);
+        this.store.take(p.dedupKey);
+        if (p.slotId) this.deps.planner?.releaseCandidate(p.dedupKey);
+        continue;
+      }
       if ((p.deliverAfter ?? 0) > now) continue;
       if (!p.slotId) {
         immediate.push(p);
@@ -520,12 +560,12 @@ export class ProactivePipeline {
       byActor.set(p.actorId, list);
     }
     const heldRegular = pending.filter(
-      (p) => !p.slotId && p.mergeHold === true && !isEssentialProactive(p),
+      (p) => !p.slotId && p.mergeHold === true && !isEssentialProactive(p) && !p.reviewedBatchId && !this.shouldBatch(p),
     );
     for (const [actorId, group] of byActor) {
       // 用户点名要的触达：逐条即时，和其他消息不合并
-      for (const p of group) if (isEssentialProactive(p)) this.decide(p, now);
-      const regular = group.filter((p) => !isEssentialProactive(p));
+      for (const p of group) if (isEssentialProactive(p) || p.reviewedBatchId) this.decide(p, now);
+      const regular = group.filter((p) => !isEssentialProactive(p) && !p.reviewedBatchId);
       if (regular.length === 0) continue;
       const window = this.deps.governor.mergeWindowMsOf(actorId);
       // 同一等待窗口内的兄弟（还没到点也算）：它们本来就在等合并，一起取走
@@ -761,6 +801,7 @@ export class ProactivePipeline {
       touchpoints: this.touchpointSnapshot(),
       // 事由账本（2026-12-03）：每件事上次什么时候说的、冷静期到哪天、攒了几条没说
       topics: this.topics.snapshot().slice(-60),
+      batchReview: this.deps.reviewDiagnostics?.() ?? null,
     };
   }
 
@@ -818,10 +859,17 @@ export class ProactivePipeline {
    */
   private attemptOfflinePush(p: ProactiveProposal): void {
     const clock = () => this.deps.nowFn?.() ?? Date.now();
+    if (p.reviewedBatchId && this.deps.validateReviewed?.(p) === false) {
+      this.store.take(p.dedupKey);
+      this.deps.onReviewReceipt?.(p, "dropped");
+      return;
+    }
+    if (this.pushesInFlight.has(p.dedupKey)) return;
     const push = this.deps.mobilePush;
 
     if (push && push.hasChannel(p.actorId)) {
-      const deliveryId = `dp_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
+      this.pushesInFlight.add(p.dedupKey);
+      const deliveryId = p.reviewedBatchId ? `d_${p.reviewedBatchId}` : `dp_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
       // 「通知即界面」：离线推送同样签发动作意图。厂商通道渲染不出按钮（系统模板），
       // 但通知里带上 intentId → 点开进 App 能直接处理这个决策（降级路径同一套语义）。
       let intentId = "";
@@ -844,11 +892,11 @@ export class ProactivePipeline {
           console.log(`[ProactivePipeline] 离线推送动作意图签发失败（忽略）kind=${p.kind}: ${err}`);
         }
       }
-      void push
+      const task = push
         .push({
           actorId: p.actorId,
           // 华为通道强制 title 非空（80100003 Illegal payload）
-          title: p.title ?? "提醒",
+          title: p.title?.trim() || "提醒",
           body: p.directText ?? p.summary ?? p.title ?? "点击查看详情",
           importance: p.importance,
           kind: p.kind,
@@ -875,6 +923,8 @@ export class ProactivePipeline {
           }
           // 推送成功 = 用户真的收到了这条：走统一出口补记（同一 messageId，不重复落历史）
           this.broker.markDelivered(p, String(p.directText ?? p.summary ?? p.title ?? ""));
+          this.deps.onReviewReceipt?.(p, "delivered");
+          this.store.flush();
           if (!isEssentialProactive(p)) {
             this.deps.governor.recordAgentMessage(p.actorId, new Date(this.deps.nowFn?.() ?? Date.now()));
           }
@@ -894,12 +944,18 @@ export class ProactivePipeline {
         .catch((err) => {
           // 通道抛异常与「返回失败」同待遇：可重试，别静默吞掉
           this.handlePushFailure(p, deliveryId, String(err));
-        });
+        }).finally(() => { this.pushesInFlight.delete(p.dedupKey); this.store.flush(); });
+      this.trackPush(task);
       return;
     }
 
     // 无推送通道（没有注册 token / 未配置 provider）：重试也不会变好，如实丢弃。
     // 站内信不承载聊天式提醒（只做平台/运营消息）。
+    if (p.reviewedBatchId) {
+      this.store.reschedule(p.dedupKey, clock() + DELIVERY_RETRY_MS);
+      this.store.flush();
+      return;
+    }
     this.store.take(p.dedupKey);
     this.pushRetries.delete(p.dedupKey);
     console.log(
@@ -941,6 +997,7 @@ export class ProactivePipeline {
     }
 
     // 超出重试窗口 / token 失效 / 次数用尽：如实丢弃并留痕（不制造"还在补"的假象）
+    this.deps.onReviewReceipt?.(p, "dropped");
     this.store.take(p.dedupKey);
     this.pushRetries.delete(p.dedupKey);
     this.deps.outcomes.record({
@@ -965,6 +1022,11 @@ export class ProactivePipeline {
     console.log(
       `[ProactivePipeline] 离线推送最终失败（丢弃：${why}）kind=${p.kind} attempts=${attempts} reason=${reason}`,
     );
+  }
+
+  private trackPush(task: Promise<void>): void {
+    this.pushTasks.add(task);
+    void task.finally(() => this.pushTasks.delete(task)).catch((err) => console.warn(`[ProactivePipeline] push settlement: ${err}`));
   }
 
   /**
@@ -1013,7 +1075,7 @@ export class ProactivePipeline {
         source: "confirm-flow",
       } as ProactiveProposal);
     try {
-      this.deps.onProposalApproved?.(proposal);
+      this.deps.onProposalApproved?.(proposal.actionProposal ?? proposal);
     } catch (err) {
       console.log(`[ProactivePipeline] 提案批准回调失败（忽略）kind=${proposal.kind}: ${err}`);
     }
@@ -1105,6 +1167,10 @@ export class ProactivePipeline {
    * 返回 delivered = 是否至少送达了一台在线设备（推送不算在线送达）。
    */
   speakDirect(p: ProactiveProposal): { delivered: boolean; pushed: boolean } {
+    if (this.shouldBatch(p)) {
+      this.submitProposal(p);
+      return { delivered: false, pushed: false };
+    }
     // 必达直投车道也吃同一套出口判定（2026-12-03）：话术型主动联系（brain_speak /
     // 目标播报等）此前完全绕过频控——每来一个信号就一条。现在与管道共用 broker：
     // 重复内容直接不说；这件事在冷静期转「想法」；距上一条不够久则入队等窗口。
@@ -1157,14 +1223,17 @@ export class ProactivePipeline {
    * 成功时的 recordSpoken 完成，补推不再重复写（同一句话不落两条）。
    */
   private coverMobilePush(p: ProactiveProposal, why: string): void {
+    // Called before the terminal delivery receipt; recheck the evidence before
+    // starting a second-device notification.
+    if (p.reviewedBatchId && p.reviewRevision && this.deps.validateReviewed?.(p) === false) return;
     const push = this.deps.mobilePush;
     if (!push || !push.hasChannel(p.actorId)) return;
     const clock = () => this.deps.nowFn?.() ?? Date.now();
-    const deliveryId = `dc_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
-    void push
+    const deliveryId = p.reviewedBatchId ? `d_${p.reviewedBatchId}` : `dc_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
+    const task = push
       .push({
         actorId: p.actorId,
-        title: p.title ?? "提醒",
+        title: p.title?.trim() || "提醒",
         body: p.directText ?? p.summary ?? p.title ?? "点击查看详情",
         importance: p.importance,
         kind: p.kind,
@@ -1189,11 +1258,19 @@ export class ProactivePipeline {
       .catch((err) => {
         console.log(`[ProactivePipeline] 灰区补推异常（不重试）kind=${p.kind}: ${err}`);
       });
+    this.trackPush(task);
   }
 
   /** 仲裁并执行（提案已在待发区内；delivered 出队投递，deferred 更新时刻，其余出队） */
   private decide(p: ProactiveProposal, at?: number): ArbitrationDecision {
     const now = at ?? this.deps.nowFn?.() ?? Date.now();
+    if (p.reviewedBatchId && ((p.expiresAt ?? Infinity) <= now || this.deps.validateReviewed?.(p) === false)) {
+      this.store.take(p.dedupKey);
+      this.deps.onReviewReceipt?.(p, "dropped");
+      const decision: ArbitrationDecision = { proposal: p, verdict: "expired", reasonChain: ["review_evidence_invalidated"] };
+      this.store.logDecision(decision);
+      return decision;
+    }
     // ─── 出口统一判定（2026-12-03，见 outbound-broker.ts）───
     // 已说过 / 这件事在冷静期 / 距上一条不够久 —— 三道闸只在 broker.gate 里实现一次，
     // 管道、直投车道、离线补推共用同一套语义。此前这三段逻辑散在本方法与 speakDirect
@@ -1210,6 +1287,7 @@ export class ProactivePipeline {
       this.store.take(p.dedupKey);
       this.store.markDelivered(p.dedupKey, now);
       this.store.logDecision(decision);
+      this.deps.onReviewReceipt?.(p, "dropped");
       if (this.deps.discovery && p.findingFingerprints?.length) {
         this.deps.discovery.settle(p.findingFingerprints, "dropped");
       }
@@ -1229,6 +1307,7 @@ export class ProactivePipeline {
       this.store.take(p.dedupKey);
       this.store.markDelivered(p.dedupKey, now);
       this.store.logDecision(decision);
+      this.deps.onReviewReceipt?.(p, "dropped");
       if (this.deps.discovery && p.findingFingerprints?.length) {
         this.deps.discovery.settle(p.findingFingerprints, "dropped");
       }
@@ -1286,7 +1365,7 @@ export class ProactivePipeline {
           // 就交给系统推送。2026-11-25 起推送失败会在内容时效内退避重试（见
           // handlePushFailure），不再一次失败就吞掉。
           this.attemptOfflinePush(p);
-          disposition = "dropped";
+          disposition = "pending";
         } else if (decision.deliverAfter !== undefined) {
           // 非离线原因的延迟（通话中 / 勿扰 / 排槽窗口）仍按点重裁决——
           // 这是「挑合适时机说」的正常调度，不是「等人上线补旧账」的兜底。
@@ -1318,6 +1397,13 @@ export class ProactivePipeline {
     }
     if (this.deps.discovery && p.findingFingerprints?.length) {
       this.deps.discovery.settle(p.findingFingerprints, disposition);
+    }
+    if (p.reviewedBatchId && disposition === "delivered") this.deps.onReviewReceipt?.(p, "delivered");
+    else if (p.reviewedBatchId && !["deferred", "delivered"].includes(decision.verdict)) this.deps.onReviewReceipt?.(p, "dropped");
+    // Arbitration grants permission; a failed transport is still pending. The
+    // batch owner must never interpret that grant as an actual delivery receipt.
+    if (decision.verdict === "delivered" && disposition === "pending") {
+      return { ...decision, verdict: "deferred", reasonChain: [...decision.reasonChain, "transport_pending"] };
     }
     return decision;
   }

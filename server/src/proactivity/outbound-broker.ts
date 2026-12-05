@@ -70,6 +70,7 @@ export class OutboundBroker {
   constructor(private readonly deps: OutboundBrokerDeps) {}
 
   messageIdOf(p: ProactiveProposal, text: string, topicId: string): string {
+    if (p.reviewedBatchId) return `pm_${p.reviewedBatchId}`;
     const h = createHash("sha1")
       .update(`${p.actorId}|${topicId}|${normalizeForId(text)}`)
       .digest("hex")
@@ -94,31 +95,18 @@ export class OutboundBroker {
    * 前两者是「不该说这件事」，后者是「现在不适合说任何事」，理由链要分得清。
    */
   gate(p: ProactiveProposal, text: string, opts?: { bypassThrottle?: boolean }): GateResult {
+    void opts;
     const now = this.deps.now();
     const body = String(text ?? "").trim();
     const topic = this.resolveTopic(p, body);
     const messageId = this.messageIdOf(p, body, topic.topicId);
-    const essential = this.deps.isEssential(p) || opts?.bypassThrottle === true;
-    // 简报是把一批事由合成的一条消息，它自己的容器事由不参与冷静期
-    // （否则当天第二条简报会被自己拦掉）；被覆盖的事由在 markCommitted 里逐项记账。
-    const coolingExempt = p.kind === "briefing";
 
-    // 1) 已经说过：同 dedupKey / 同 messageId / 正文在说同一件事（跨重启）
+    // 2026-12-05 用户定调「硬闸全拆，只留去重」：话题冷静期与全局最小间隔
+    // 都不再拦消息。唯一保留的是「这句话是不是已经说过」——同 dedupKey /
+    // 同 messageId / 正文在说同一件事，三条都指向已说过台账。
     const seen = this.deps.spoken.hasSpoken(p.actorId, messageId, body, now, undefined, topic.topicId);
     if (seen.spoken) {
       return { action: "drop", reason: `already_spoken:${seen.reason}`, topic };
-    }
-    if (!essential && !coolingExempt) {
-      // 2) 这件事的冷静期：默认 7 天内只主动提一次（用户追问走聊天回复，不在此列）
-      const cooling = this.deps.topics.coolingRemaining(topic.topicId, now);
-      if (cooling > 0) {
-        return { action: "idea", reason: `topic_cooling:${Math.ceil(cooling / 3_600_000)}h`, topic };
-      }
-      // 3) 全局最小间隔：上一条自发消息还没过合并窗口
-      const gap = this.deps.governor.agentGapRemainingMs(p.actorId, new Date(now));
-      if (gap > 0) {
-        return { action: "defer", until: now + gap, reason: `agent_gap:${Math.ceil(gap / 60_000)}m`, topic };
-      }
     }
     return { action: "send", topic, messageId };
   }
@@ -154,7 +142,9 @@ export class OutboundBroker {
       // 没有任何通道：不落幽灵历史（否则用户回来看到一条自己从没被通知过的消息）
       return { ok: false, landed: false, reason: "no_channel", messageId, topicId: topic.topicId };
     }
-    this.markCommitted(p, body, messageId, topic);
+    // A configured push channel is not a receipt. A failed push must remain
+    // retryable and must not create spoken/history records.
+    if (sent.ok) this.markCommitted(p, body, messageId, topic);
     return {
       ok: sent.ok,
       landed: true,
@@ -191,7 +181,9 @@ export class OutboundBroker {
       // 一份简报覆盖的每件事都要各自了结，否则下一轮扫描又各报一遍
       for (const id of p.topicIds ?? []) {
         if (id === topic.topicId) continue;
-        this.deps.topics.recordSpoken({ topicId: id, messageId, text: body, at });
+        if (this.deps.topics.get(id)?.actorId !== p.actorId) continue;
+        const summary = p.topicReports?.find((r) => r.topicId === id)?.summary ?? body;
+        this.deps.topics.recordSpoken({ topicId: id, messageId, text: summary, at });
       }
       this.deps.topics.flush();
     } catch (err) {

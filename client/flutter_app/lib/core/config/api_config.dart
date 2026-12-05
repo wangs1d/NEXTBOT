@@ -17,6 +17,32 @@ class ApiConfig {
   /// 数字人独立服务（Ditto）的端口。与后端同机，只是进程不同。
   static const int digitalHumanPort = 8765;
 
+  /// 是否显式烤入了数字人服务地址。
+  static bool get hasDigitalHumanBase =>
+      _normalizeBase(_digitalHumanBaseFromEnv) != null;
+
+  /// 本机是否应该启用实时数字人。
+  ///
+  /// 手机端只有在「显式烤入数字人地址」或「后端地址本身是局域网 http」
+  /// 时才可用；云端 APK 没配数字人时不能回落到 10.0.2.2/127.0.0.1 去
+  /// 无限重连——那只会白白消耗手机网络与电量，主 API 也不在同一个地址上。
+  static bool get digitalHumanEnabled {
+    if (kIsWeb) return false;
+    if (Platform.isAndroid) {
+      if (hasDigitalHumanBase) return true;
+      try {
+        final Uri? backend = Uri.tryParse(httpBase);
+        return backend != null &&
+            backend.scheme == "http" &&
+            _isPrivateHost(backend.host);
+      } catch (_) {
+        // httpBase 在缺烤入值的 Android Release 会抛错：当作没有数字人。
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// 数字人独立服务根地址；不能用手机上的 127.0.0.1 访问电脑 GPU 服务。
   static String get digitalHumanBase {
     final String configured = _normalizeBase(_digitalHumanBaseFromEnv) ?? "";

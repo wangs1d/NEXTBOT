@@ -18,6 +18,7 @@
 // 接入/失败时直接用初稿（表达永不因语气层失败而中断）。
 import { readJson, writeJson } from "./persist-file.js";
 import type { ProposalNotifyOption } from "./pipeline-types.js";
+import type { DiscoveryFinding } from "./source-store.js";
 
 /**
  * 材料里的一条日程（2026-11-23）。
@@ -34,6 +35,7 @@ export type PulseTask = {
   ref?: string;
   /** 今天已过点、单次、还没完成——最该问「还去吗 / 弄完了吗」的那一类 */
   overdue?: boolean;
+  originAt?: number;
 };
 
 /**
@@ -64,6 +66,7 @@ export type PulseAggregate = {
   goalLine?: string | null;
   /** 共享发现层里还没被任何出口说过的发现（"来源：内容"行；主动性聚合的主体） */
   findings?: string[];
+  structuredFindings?: DiscoveryFinding[];
   /** 用户此刻在线状态（含持续时长，如 "active（已持续 8 分钟）"）；世界板 current.presence */
   presence?: string | null;
   /** 用户此刻屏幕焦点（含持续时长，如 "写代码（已持续 52 分钟）"）；世界板 current.screenFocus */
@@ -149,6 +152,9 @@ export type AgentPulseDeps = {
   aggregate: (actorId: string) => PulseAggregate | null | Promise<PulseAggregate | null>;
   /** agent 审阅（单次小 LLM 调用；未注入 = 功能关闭） */
   llmComplete?: (prompt: string) => Promise<string>;
+  /** Production path: persist raw deltas into the shared batch, without a local LLM/polish.
+   *  返回实际递进评审队列的条数（0 = 材料全空，这次机会不算用掉）。 */
+  intakeAggregate?: (actorId: string, aggregate: PulseAggregate, opportunity: { socialPath: boolean; at: number }) => number;
   /**
    * 统一主动语气层（SpeechHub.speak 薄包装）：把审阅初稿重写成与其它
    * 主动消息同一副嗓子的最终文案；失败/未接入回退 fallback（= 初稿）。
@@ -624,7 +630,7 @@ export class AgentPulseService {
   }
 
   start(): void {
-    if (this.timer || !this.deps.llmComplete || !isPulseEnabled()) return;
+    if (this.timer || (!this.deps.llmComplete && !this.deps.intakeAggregate) || !isPulseEnabled()) return;
     this.bootTimer = setTimeout(() => {
       void this.check();
     }, FIRST_CHECK_DELAY_MS);
@@ -652,7 +658,7 @@ export class AgentPulseService {
     /** 只评审指定用户（测试端点用）；缺省 = 本轮所有活跃用户 */
     actorId?: string;
   }): Promise<PulseCheckResult> {
-    const enabled = isPulseEnabled() && !!this.deps.llmComplete;
+    const enabled = isPulseEnabled() && !!(this.deps.llmComplete || this.deps.intakeAggregate);
     const targets = opts?.actorId ? [opts.actorId] : this.deps.actors();
     if (!enabled) {
       return { enabled: false, actorId: targets[0] ?? null, ran: false, reason: "disabled" };
@@ -745,7 +751,8 @@ export class AgentPulseService {
     // 空材料也算社交补位。
     const socialPath = !hasMaterial || !materialChanged;
     // 无论材料评审还是社交评审，都记一次——下一次机会要等满 4h。
-    if (!fixture) this.setLastSocialReviewAt(actorId, now.getTime());
+    // 批量路径要等 intake 真的递了东西才算用掉，否则材料被丢弃时会把机会空烧掉。
+    if (!fixture && !this.deps.intakeAggregate) this.setLastSocialReviewAt(actorId, now.getTime());
     // 社交补位必须有可观测的在场（2026-12-03 用户实证）：全部设备离线时，「观察」
     // 只剩离线时长本身，模型只能憋出「离线 8 小时了，起没起」这种话。离线时这次
     // 社交机会直接作废（材料性开口不走这条路，不受影响），等下一个窗口再说。
@@ -754,6 +761,13 @@ export class AgentPulseService {
       return { ...base, ran: false, reason: "offline_social_suppressed" };
     }
 
+    if (this.deps.intakeAggregate) {
+      const intaken = this.deps.intakeAggregate(actorId, aggregate, { socialPath, at: now.getTime() });
+      if (!fixture && intaken > 0) this.setLastSocialReviewAt(actorId, now.getTime());
+      this.setSignature(actorId, signature);
+      this.persist();
+      return { ...base, ran: false, submitted: intaken > 0, reason: intaken > 0 ? "batch_intake" : "batch_empty", verdict: "deferred" };
+    }
     const prompt = buildPulsePrompt(now, aggregate, { socialPath });
     let raw: string | null = null;
     try {
@@ -872,31 +886,22 @@ export class AgentPulseService {
   /**
    * 关系时钟：多久没跟人说话，就该有一次「想想要不要开口」的机会。
    *
-   * 三个条件同时满足才放行——距上次对话 >6h、时段合适（8-22 点）、
-   * 距上次评审满 4h（既省 token，也防 10min tick 连着问）。
-   *
-   * 注意它**不要求材料为空**：大多数用户每天都有一两条日程，材料恒定时指纹不变，
-   * 旧逻辑下 agent 一天都不会开口——那正是「主动性弱」的日常形态。
-   * 放行 ≠ 开口：仍由 LLM 判断，NOP 合法。
+   * 2026-12-05 用户定调「硬闸全拆，只留去重」：牵挂账本、6h 空闲、4h 评审间隔
+   * 都不再是门槛——材料照常评审，没有材料也把这次机会交给模型判断。
+   * 仍保留两条在场条件：合适时段、至少有一端在线（否则只观察得到「离线多久」）。
+   * 重复内容由社交机会的 4h dedupKey 与已说过台账去重。
    */
   private isSocialDue(
     actorId: string,
     now: Date,
     aggregate: PulseAggregate | null,
   ): boolean {
+    void actorId;
+    void now;
     if (!aggregate) return false;
     if (!isSocialHour(now)) return false;
-    // 离线时没有可观测的在场：社交补位只会退化成「离线多久/起没起」的问候
     if (isOfflinePresence(aggregate.presence)) return false;
-    // 牵挂账本（2026-12-03 对齐 Muse）：只有「还没聊完的事 / 还没说过的发现」
-    // 才能撑起一次无新材料的开口；账本空着就安静——不凭空找话。
-    const ledgerItems =
-      (aggregate.openLoops?.length ?? 0) + (aggregate.findings?.length ?? 0);
-    if (ledgerItems === 0) return false;
-    const idle = aggregate.idleMinutes;
-    if (typeof idle !== "number" || idle < SOCIAL_IDLE_MINUTES) return false;
-    const last = this.state.lastSocialReviewAt?.[actorId] ?? 0;
-    return now.getTime() - last >= SOCIAL_REVIEW_GAP_MS;
+    return true;
   }
 
   private setLastSocialReviewAt(actorId: string, at: number): void {

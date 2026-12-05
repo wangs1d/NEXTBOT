@@ -310,10 +310,12 @@ test("② 轻量常驻：清单工具从真实语料全量解析，顺序=清单
   const light = laneSets.buildTaskLaneRouterFirstLightTools(corpus);
   const names = light.map(toolName);
   assert.deepEqual(names, [...laneSets.TASK_LANE_ROUTER_FIRST_LIGHT_NAMES]);
-  // 与预载同款瘦身：description 压首句 ≤120 字符（profile.update 原描述远超）
+  // 与预载同款瘦身：description 首句压到 ≤120 字符（profile.update 原描述远超）；
+  // 复合工具的动作清单作为第二行保留（分支语义是"能不能用"的前提，不计入首句上限）。
   for (const t of light) {
     const desc = t.type === "function" ? (t.function?.description ?? "") : "";
-    assert.ok(desc.length <= 120, `${toolName(t)} 描述未瘦身: ${desc.length}`);
+    const head = desc.split("\n")[0] ?? "";
+    assert.ok(head.length <= 120, `${toolName(t)} 描述首句未瘦身: ${head.length}`);
   }
 });
 

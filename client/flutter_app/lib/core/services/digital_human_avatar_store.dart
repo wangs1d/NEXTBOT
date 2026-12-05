@@ -33,9 +33,31 @@ class DigitalHumanAvatarStore {
   static const String _cutoutFileStem = "digital-human-avatar-cutout";
   static const int _cutoutHashLen = 16;
 
+  /// 更换历史目录（2026-12-04 用户定调）：每次换头像前，上一代原图归档到
+  /// 这里（`<时间戳>-<hash16>.png`）。抠图素材按原图哈希内容寻址、常驻
+  /// app support 根目录，永不因换头像被删——静态展示直接按情况从本地
+  /// 历史拉取，不依赖数字人服务在线。
+  static const String _historyDirName = "avatar-history";
+
   final ValueNotifier<String?> _path = ValueNotifier<String?>(null);
 
   final ValueNotifier<String?> _cutoutPath = ValueNotifier<String?>(null);
+
+  /// 更换历史里最新一张抠好的静态素材（任意一代头像，按文件修改时间取最新）。
+  ///
+  /// 用途：当前头像还没抠好（比如服务离线时换的头像）时，静态层显示这一
+  /// 张，保证「该抠图的一样抠图、该展现的一样展现出来」——服务开不开都
+  /// 一样。
+  final ValueNotifier<String?> _fallbackCutoutPath =
+      ValueNotifier<String?>(null);
+
+  /// 更换历史里最新一张原图（`avatar-history/<时间戳>-<hash16>.png`）。
+  ///
+  /// 优先级低于 [fallbackCutoutPath]：历史原图还没抠图时先显示它，
+  /// 端上抠图完成后再切到 [fallbackCutoutPath]。只在本地没有任何当前头像
+  /// 时才会用到（例如换机后 App 数据清空、服务又离线）。
+  final ValueNotifier<String?> _fallbackSourcePath =
+      ValueNotifier<String?>(null);
 
   /// 本地原图内容的 sha256（内存缓存，避免逐帧读盘哈希）。
   String? _sourceHash;
@@ -62,6 +84,18 @@ class DigitalHumanAvatarStore {
   String? get currentPath => _path.value;
 
   ValueListenable<String?> get cutoutPath => _cutoutPath;
+
+  /// 更换历史里最新的抠图素材路径（可能属于上一代头像）。
+  ValueListenable<String?> get fallbackCutoutPath => _fallbackCutoutPath;
+
+  /// 更换历史里最新的原图路径（没有当前头像时用于静态兜底）。
+  ValueListenable<String?> get fallbackSourcePath => _fallbackSourcePath;
+
+  /// 端上抠图的目标：当前头像优先，没有当前头像时取最近一张历史原图。
+  String? get matteTargetPath => _path.value ?? _fallbackSourcePath.value;
+
+  /// 最近一张历史原图（供端上抠图 / 静态兜底使用）。
+  String? get latestHistoryPath => _fallbackSourcePath.value;
 
   /// 当前 cutout 对应的服务端蒙版 rev（null = 未知/旧版落盘，需重拉）。
   int? get cutoutMaskRev => _cutoutMaskRev;
@@ -98,8 +132,9 @@ class DigitalHumanAvatarStore {
         // 原图哈希只算这一次（启动期），之后全部走内存缓存。
         _sourceHash = _hashOf(await file.readAsBytes());
       }
-      // 找回上次抠好的 cutout：文件名里带原图哈希，哈希对得上才认；
-      // 对不上的（旧头像遗留）顺手清掉。
+      // 找回上次抠好的 cutout：文件名里带原图哈希，哈希对得上才认。
+      // 对不上的（旧头像遗留）不再删除（2026-12-04 更换历史定调）——
+      // 它们是历史素材，静态层在当前头像没抠好时按修改时间取最新一张兜底。
       final Directory dir = file.parent;
       if (await dir.exists()) {
         await for (final FileSystemEntity entity in dir.list()) {
@@ -116,15 +151,10 @@ class DigitalHumanAvatarStore {
               embedded == _sourceHash) {
             _cutoutSourceHash = _sourceHash;
             _cutoutPath.value = entity.path;
-          } else {
-            try {
-              await entity.delete();
-            } catch (_) {
-              /* 清理失败无碍 */
-            }
           }
         }
       }
+      unawaited(_refreshFallbackCutout());
     } catch (_) {
       // 测试环境/无目录权限：保持内置形象即可。
     } finally {
@@ -135,17 +165,166 @@ class DigitalHumanAvatarStore {
   static String _hashOf(List<int> bytes) =>
       sha256.convert(bytes).toString();
 
-  /// 保存用户选择的图片并广播更新。
+  /// 服务端当前头像同步（2026-12-05 用户定调：手机/电脑双端自动同步）。
+  ///
+  /// - 字节与本机当前原图一致 → 什么都不做（避免重复归档历史）；
+  /// - 不一致 → 落盘为新当前头像，上一代原图归档进 `avatar-history/`。
+  ///
+  /// 返回是否真的换了头像。
+  Future<bool> adoptIfChanged(List<int> bytes) async {
+    if (bytes.isEmpty) return false;
+    if (_hashOf(bytes) == _sourceHash) return false;
+    await setBytes(bytes);
+    return true;
+  }
+
+  /// 保存用户选择的图片并广播更新（2026-12-04 更换历史版）。
+  ///
+  /// - 上一代原图归档进 `avatar-history/`，其抠图素材按哈希常驻不删；
+  /// - 新原图落盘后，若历史上抠过同一张（哈希命中）直接复用，不等服务。
   Future<void> setBytes(List<int> bytes) async {
     final File file = await _file;
     await file.parent.create(recursive: true);
+    await _archiveCurrent();
     await file.writeAsBytes(bytes, flush: true);
     _path.value = file.path;
     _sourceHash = _hashOf(bytes);
-    // 旧 cutout 是旧形象的合成产物：立即作废，否则"换头像"后本地静态层
-    // 还显示旧人透明版，违背「本地静态层即时换装」。原图变了（哈希不同），
-    // 新 cutout 由实时流收到新蒙版后自动重新合成——每次换头像只抠一次。
-    await invalidateCutout();
+    // 旧抠图不再作废删除：抠图按原图哈希内容寻址，是更换历史的素材，
+    // 留着给静态层兜底。这里只把「当前头像的抠图」指针清掉。
+    _cutoutSourceHash = null;
+    _cutoutMaskRev = null;
+    _cutoutPath.value = null;
+    // 同一张原图历史上抠过（比如换回来）：直接命中已落盘的抠图。
+    try {
+      final File candidate = await _cutoutFile;
+      if (await candidate.exists()) {
+        _cutoutSourceHash = _sourceHash;
+        _cutoutPath.value = candidate.path;
+      }
+    } catch (_) {
+      /* 无自定义头像哈希：忽略 */
+    }
+    await _refreshFallbackCutout();
+  }
+
+  /// 上一代素材归档：当前原图复制进 `avatar-history/<时间戳>-<hash16>.png`。
+  /// 抠图不复制——它本身就按哈希常驻在 app support 根目录，属历史素材。
+  Future<void> _archiveCurrent() async {
+    final String? path = _path.value;
+    final String? hash = _sourceHash;
+    if (path == null || hash == null) return;
+    try {
+      final File source = File(path);
+      if (!await source.exists()) return;
+      final Directory history =
+          Directory("${(await _file).parent.path}${Platform.pathSeparator}$_historyDirName");
+      await history.create(recursive: true);
+      final String stamp = DateTime.now().millisecondsSinceEpoch.toString();
+      await source.copy(
+        "${history.path}${Platform.pathSeparator}$stamp-${hash.substring(0, _cutoutHashLen)}.png",
+      );
+    } catch (_) {
+      // 归档失败不阻塞换头像：抠图素材（真正用于静态兜底的）按哈希常驻。
+    }
+  }
+
+  /// 扫描本地素材，刷新静态兜底：
+  /// - [fallbackCutoutPath]：最近一张历史头像的静态素材（有 cutout 用 cutout，
+  ///   没有就用历史原图）；
+  /// - [fallbackSourcePath]：`avatar-history/` 里最新一张原图（端上抠图目标）。
+  Future<void> _refreshFallbackCutout() async {
+    try {
+      final Directory dir = (await _file).parent;
+      if (!await dir.exists()) return;
+      File? latestCutout;
+      DateTime latestCutoutTime = DateTime.fromMillisecondsSinceEpoch(0);
+      await for (final FileSystemEntity entity in dir.list()) {
+        if (entity is! File) continue;
+        final String name = entity.uri.pathSegments.last;
+        if (!name.startsWith("$_cutoutFileStem-") ||
+            !name.endsWith(".png")) {
+          continue;
+        }
+        final DateTime modified = await entity.lastModified();
+        if (modified.isAfter(latestCutoutTime)) {
+          latestCutout = entity;
+          latestCutoutTime = modified;
+        }
+      }
+      File? latestSource;
+      DateTime latestSourceTime = DateTime.fromMillisecondsSinceEpoch(0);
+      final Directory history =
+          Directory("${dir.path}${Platform.pathSeparator}$_historyDirName");
+      if (await history.exists()) {
+        await for (final FileSystemEntity entity in history.list()) {
+          if (entity is! File || !entity.path.endsWith(".png")) continue;
+          final DateTime modified = await entity.lastModified();
+          if (modified.isAfter(latestSourceTime)) {
+            latestSource = entity;
+            latestSourceTime = modified;
+          }
+        }
+      }
+      _fallbackSourcePath.value = latestSource?.path;
+      if (latestSource != null) {
+        // 历史素材按「原图哈希」找对应 cutout：有就显示抠好的透明图，
+        // 没有就先用原图顶上（端上抠图完成后会自动切过去）。
+        final String name = latestSource.uri.pathSegments.last;
+        final int dash = name.indexOf("-");
+        final String hash16 = dash >= 0 && name.length > 4
+            ? name.substring(dash + 1, name.length - 4)
+            : "";
+        final File cutout = File(
+          "${dir.path}${Platform.pathSeparator}$_cutoutFileStem-$hash16.png",
+        );
+        _fallbackCutoutPath.value =
+            await cutout.exists() ? cutout.path : latestSource.path;
+      } else {
+        _fallbackCutoutPath.value = latestCutout?.path;
+      }
+    } catch (_) {
+      // 扫描失败：保持现状，静态层继续走原图/内置兜底。
+    }
+  }
+
+  /// 任意本地原图的 sha256（历史原图也适用）。
+  Future<String?> hashOfSource(String path) async {
+    try {
+      return _hashOf(await File(path).readAsBytes());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 该原图是否已经有按哈希落盘的 cutout。
+  Future<bool> hasCutoutForSource(String path) async {
+    final String? hash = await hashOfSource(path);
+    if (hash == null) return false;
+    final Directory dir = (await _file).parent;
+    return File(
+      "${dir.path}${Platform.pathSeparator}${_cutoutNameFor(hash)}",
+    ).exists();
+  }
+
+  /// 端上抠图落盘（2026-12-04 更换历史定调）。
+  ///
+  /// 与 [setCutoutBytes] 的区别：不要求这是「当前头像」——历史原图也能抠，
+  /// 按原图哈希命名，服务离线时静态层仍能拿到抠好的素材。
+  Future<void> saveCutoutForSource(String sourcePath, List<int> bytes) async {
+    final String? hash = await hashOfSource(sourcePath);
+    if (hash == null) return;
+    final Directory dir = (await _file).parent;
+    await dir.create(recursive: true);
+    final File out = File(
+      "${dir.path}${Platform.pathSeparator}${_cutoutNameFor(hash)}",
+    );
+    await out.writeAsBytes(bytes, flush: true);
+    if (_sourceHash == hash) {
+      _cutoutSourceHash = hash;
+      _cutoutMaskRev = -1;
+      _cutoutPath.value = out.path;
+    }
+    await _refreshFallbackCutout();
   }
 
   /// 落盘合成好的透明 cutout（PNG）。原图必须已存在（哈希是它的身份）。
@@ -159,33 +338,22 @@ class DigitalHumanAvatarStore {
     _cutoutSourceHash = hash;
     _cutoutMaskRev = maskRev;
     _cutoutPath.value = file.path;
+    await _refreshFallbackCutout();
   }
 
-  /// 作废 cutout（文件删除 + 通知清空）。cutout 缺失时静态兜底回落原图。
+  /// 作废「当前头像的抠图」指针（2026-12-04 更换历史版：只清指针，不再删
+  /// 文件——历史抠图按哈希常驻，是静态层的本地兜底素材）。
   Future<void> invalidateCutout() async {
     _cutoutSourceHash = null;
     _cutoutMaskRev = null;
     _cutoutPath.value = null;
-    try {
-      final File file = await _file;
-      final Directory dir = file.parent;
-      if (!await dir.exists()) return;
-      await for (final FileSystemEntity entity in dir.list()) {
-        final String name = entity.uri.pathSegments.last;
-        if (name.startsWith("$_cutoutFileStem-") && name.endsWith(".png")) {
-          try {
-            await entity.delete();
-          } catch (_) {
-            /* 删除失败不影响内存态回退 */
-          }
-        }
-      }
-    } catch (_) {
-      // 删除失败不影响内存态回退。
-    }
+    await _refreshFallbackCutout();
   }
 
   /// 恢复内置 Muse 形象。
+  ///
+  /// 只清当前选择，不删更换历史（历史抠图按哈希寻址，换回来还能命中）。
+  /// 内置形象模式下静态层直接用内置素材，历史抠图不会越权显示。
   Future<void> reset() async {
     try {
       final File file = await _file;

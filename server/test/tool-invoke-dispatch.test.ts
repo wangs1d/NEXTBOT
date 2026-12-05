@@ -130,6 +130,33 @@ describe("tool_invoke 调度器", () => {
     );
   });
 
+  test("可见工具经 tool_invoke 也能执行（延迟目录外的目标不假失败）", async () => {
+    const { client } = makeFakeClient([
+      [
+        toolCallChunk(0, "i1", "tool_invoke", JSON.stringify({ name: "clock_get_current_time", arguments: {} })),
+        chunkFinishToolCalls(),
+      ],
+      [contentChunk("好的。", "stop")],
+    ]);
+    const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
+
+    await streamCompletionWithTools(
+      client as never,
+      "test-model",
+      [{ role: "user", content: "现在几点" }],
+      () => {},
+      makeCtx(executed),
+      {
+        maxRounds: 2,
+        tools: [CORE_TOOL],
+        toolSearchSourceTools: SOURCE_TOOLS,
+        audit: { stage: "main_chat_tools", sessionId: "test-tool-invoke-visible-target" },
+      },
+    );
+
+    assert.equal(executed[0]?.name, "clock_get_current_time", `可见工具应可经调度器执行（实际 ${executed[0]?.name}）`);
+  });
+
   test("调度器与发现桥一起注入可见面", () => {
     const names = buildToolSearchBridgeTools(10).map((tool) => tool.function.name);
     assert.deepEqual(names.sort(), ["tool_discover", "tool_invoke"]);

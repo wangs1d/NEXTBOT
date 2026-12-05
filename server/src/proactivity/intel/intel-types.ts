@@ -44,7 +44,7 @@ export type IntelGateStats = {
  *   dropped    模型明确放弃 / 过期 / 通道拒投
  * 说出后条目从面板删除，只留历史与墓碑。
  */
-export type IntelEntryState = "new" | "held" | "to_compose" | "unconfirmed" | "dropped";
+export type IntelEntryState = "new" | "held" | "to_compose" | "unconfirmed" | "dropped" | "batched";
 
 export type IntelVerdict = "now" | "later" | "never";
 

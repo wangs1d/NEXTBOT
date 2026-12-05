@@ -80,10 +80,8 @@ export function bridgeSensorKernelToIntel(
       stats.skippedStream += 1;
       return;
     }
-    if (signal.salience === "low") {
-      stats.skippedLowSalience += 1;
-      return;
-    }
+    // 2026-12-05 用户定调：扫到的东西都要交给评审模型判断，不再按显著度
+    // 预先丢弃（low 也可能包含值得说的信息）。真正无用的由来源黑名单挡住。
     const delta = signal.delta?.trim();
     if (!delta) {
       stats.skippedNoDelta += 1;

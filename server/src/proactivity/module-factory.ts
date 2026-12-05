@@ -336,10 +336,13 @@ function attachDeliveryLayer(executor: MappingExecutor, deps: DeliveryLayerDeps,
             importance: event.importance,
             dedupKey: event.dedupKey,
             title: event.title,
-            summary: (event.summary || event.body).slice(0, 120),
+            summary: (event.summary || event.body).slice(0, 2000),
             directText: bodyText || undefined,
             evidence: [`evaluator:${event.kind}`],
             createdAt: Date.now(),
+            originAt: event.at,
+            sourceKey: event.dedupKey,
+            sourceRefs: [event.id],
             source: `evaluator:${event.kind}`,
             // 共同键 + 是否请用户拍板随提案下传：管道的单开口闸据此合并同目标/同实体的
             // 他人发现（不再由本出口自己 compose）
@@ -371,6 +374,8 @@ function attachDeliveryLayer(executor: MappingExecutor, deps: DeliveryLayerDeps,
               // → 文本兜底）；到这里的外层异常只记日志，防止兜底后二次投递
               console.log(`[ArbiterV2] 通话异常（忽略）kind=${event.kind}: ${err}`);
             });
+        } else if (proactivePipeline.usesBatchReview && event.importance !== "critical") {
+          submit("");
         } else {
           void (async () => {
             const polished = await speechHub.speak({
@@ -417,7 +422,7 @@ export interface BranchesLayerDeps {
   scheduleAssertionStore: ScheduleAssertionStore;
   watchTaskStore: WatchTaskStore;
   scheduleTasks: ScheduleTaskService;
-  pipeline: { submitProposal(p: ProactiveProposal): unknown };
+  pipeline: { submitProposal(p: ProactiveProposal): unknown; readonly usesBatchReview?: boolean };
   speechHub: SpeechHub;
   /**
    * 批量入口（2026-12-03）：注入了就把「扫到的日程变动」丢进简报评估器攒批，
@@ -470,6 +475,7 @@ export function createBranchesLayer(deps: BranchesLayerDeps): BranchesLayer {
   const watchTaskWatcher = new WatchTaskWatcherImpl({
     store: deps.watchTaskStore,
     submitProposal: (p) => {
+      if (deps.pipeline.usesBatchReview) { deps.pipeline.submitProposal(p); return; }
       // 盯梢命中 = 内容型场景：LLM 基于命中原话润色话术（模板兜底，润色失败不双发），
       // 再进统一管道（must 层必达语义不变）——与 messageWatchTrigger 同范式。
       void (async () => {
@@ -509,6 +515,7 @@ export function createBranchesLayer(deps: BranchesLayerDeps): BranchesLayer {
     // 扫到消息只登记发现：攒到窗口由 BriefingEvaluator 一次评估、合成一条。
     ...(deps.briefingIntake ? { intake: deps.briefingIntake } : {}),
     submitProposal: (p) => {
+      if (deps.pipeline.usesBatchReview) { deps.pipeline.submitProposal(p); return; }
       // 行程/安排变化 = 内容型场景：LLM 基于消息原话生成主动回复（模板兜底），
       // 再进统一管道（must 层必达语义不变）
       void (async () => {

@@ -13,6 +13,8 @@ import { FrequencyGovernor } from "../src/proactivity/frequency-governor.js";
 import { TurnAsideQueue } from "../src/proactivity/turn-aside-queue.js";
 import { SourceStore } from "../src/proactivity/source-store.js";
 import { DiscoveryLayer } from "../src/proactivity/discovery-layer.js";
+import type { ProactiveProposal } from "../src/proactivity/pipeline-types.js";
+import type { SpeechHub } from "../src/proactivity/speech-express.js";
 
 const ACTOR = "actor-1";
 
@@ -56,6 +58,26 @@ function makeDeps(overrides?: {
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 20));
+
+test("统一批次车道：Hub 只交原始事实与发生时间，不单独调用表达模型", async () => {
+  const { deps, signals } = makeDeps();
+  const submitted: ProactiveProposal[] = [];
+  let calls = 0;
+  const hub = new ProactivityHub({ ...deps, speechHub: { speak: async () => {
+    calls++; throw new Error("普通来源不应提前成稿");
+  } } as unknown as SpeechHub });
+  hub.setDirectLane((p) => { submitted.push(p); return { proposal: p, verdict: "deferred", reasonChain: [] }; }, { batchReview: true });
+  const originAt = Date.now() - 60_000;
+  hub.submitIntent({ actorId: ACTOR, kind: "task_celebration", importance: "medium", title: "任务完成",
+    summary: "周报已生成", mode: "speak", source: "task", originAt, subject: "task:weekly",
+    templateData: { taskId: "weekly", count: 2 } });
+  await flush();
+  assert.equal(calls, 0); assert.equal(signals.length, 0); assert.equal(submitted.length, 1);
+  assert.equal(submitted[0]!.directText, undefined);
+  assert.equal(submitted[0]!.originAt, originAt);
+  assert.equal(submitted[0]!.subject, "task:weekly");
+  assert.deepEqual(submitted[0]!.detail, { taskId: "weekly", count: "2" });
+});
 
 // ── 快路径 ─────────────────────────────────────────────
 
@@ -115,17 +137,17 @@ test("对话观察文本截断到 120 字符（入板口径）", async () => {
 
 // ── 频控 ─────────────────────────────────────────────
 
-test("频控：同 kind 冷却期内二次触发被拦", async () => {
+test("频控：同 kind 不再按冷却拦截（2026-12-05 硬闸全拆）", async () => {
   const { deps, signals } = makeDeps();
   const hub = new ProactivityHub(deps);
   hub.onAgentTaskCompleted(ACTOR, "任务一");
   await flush();
-  hub.onAgentTaskCompleted(ACTOR, "任务二"); // task_celebration 30min 冷却
+  hub.onAgentTaskCompleted(ACTOR, "任务二"); // 硬闸拆除后不再有 30min kind 冷却
   await flush();
-  assert.equal(signals.length, 1);
+  assert.equal(signals.length, 2);
 });
 
-test("频控：每日预算耗尽后全部拦截", async () => {
+test("频控：每日预算不再拦截（交给评审模型判断）", async () => {
   const signals: PublishedSignal[] = [];
   const hub = new ProactivityHub({
     publishSignal: (s) => signals.push(s),
@@ -139,9 +161,9 @@ test("频控：每日预算耗尽后全部拦截", async () => {
   hub.onAgentTaskCompleted(ACTOR, "任务一");
   await flush();
   assert.equal(signals.length, 1);
-  hub.onUserLoopCompleted(ACTOR, "待办一"); // 不同 kind，但预算已尽
+  hub.onUserLoopCompleted(ACTOR, "待办一"); // 不同 kind；预算不再是硬闸
   await flush();
-  assert.equal(signals.length, 1);
+  assert.equal(signals.length, 2);
 });
 
 // ── 顺嘴搭车（2026-10-01 P1）──────────────────────────────
@@ -235,7 +257,7 @@ test("顺嘴搭车：未注入队列时 low 照旧即时推送（回退兼容）
 // 合并进旁注，并"取走即说出"地结算（预留转消费），于是同一发现不会被
 // 两个出口（管道 / 旁注）各说一遍。
 
-test("顺嘴搭车取货也走同一开口闸：读走预留并结算消费，正文不拼旁注", async () => {
+test("顺嘴搭车只结算正文表达的事实，同主题但未采用的发现仍然可读", async () => {
   const now = () => 1_700_000_400_000;
   const dir = mkdtempSync(join(tmpdir(), "pa-hub-aside-"));
   try {
@@ -272,8 +294,8 @@ test("顺嘴搭车取货也走同一开口闸：读走预留并结算消费，�
     assert.doesNotMatch(aside, /房东邮件/, "他人同主题发现只被读走预留，不拼进旁注");
     assert.equal(
       discovery.findingsFor("g_搬家").length,
-      0,
-      "取走即说出 → 结算为消费，读走的发现不再被别的出口重说",
+      1,
+      "关联但没说出的房东邮件不能误记为已表达",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

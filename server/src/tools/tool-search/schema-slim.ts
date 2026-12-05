@@ -15,12 +15,34 @@
  * 无依赖叶子模块：两侧（external-model / tool-search）都可安全 import，不成环。
  */
 
-/** 压到首个句末边界（。！？.!?\n），超长截断加省略号。同输入恒同输出。 */
+/**
+ * 复合工具的动作清单（`动作：web=…｜images=…`）。
+ *
+ * 复合工具把「定位句」放首行、把 action 清单放第二行（composite-chat-tools
+ * 的 buildSchema），而首句截断只按句末边界取——清单会被整段丢掉，模型只剩
+ * action 枚举值、不知道每个分支干什么（搜图/天气等子能力看似"消失"）。
+ * 动作清单是复合工具的唯一分支语义，必须与首句一起保留。
+ */
+const ACTION_CLAUSE_RE = /(?:^|\n)\s*(动作[：:][^\n]*)/;
+/** 动作清单保留上限：仅复合工具命中；实测最长 finance 595 字，720 可完整保留全部分支。 */
+const ACTION_CLAUSE_MAX_CHARS = 720;
+
+export function actionClauseOf(text: string): string {
+  const m = ACTION_CLAUSE_RE.exec(text ?? "");
+  return m ? m[1].trim() : "";
+}
+
+/** 压到首个句末边界（。！？.!?\n），超长截断加省略号；复合工具的动作清单随首句保留。 */
 export function firstSentence(text: string, maxChars: number): string {
   const trimmed = text.trim().replace(/\s+/g, " ");
   const m = /^.{1,200}?[。！？.!?\n]/.exec(trimmed);
   const head = m ? m[0] : trimmed;
-  return head.length > maxChars ? `${head.slice(0, maxChars)}…` : head;
+  const clipped = head.length > maxChars ? `${head.slice(0, maxChars)}…` : head;
+  const action = actionClauseOf(text);
+  if (!action || clipped.includes("动作：") || clipped.includes("动作:")) return clipped;
+  const clause =
+    action.length > ACTION_CLAUSE_MAX_CHARS ? `${action.slice(0, ACTION_CLAUSE_MAX_CHARS)}…` : action;
+  return `${clipped}\n${clause}`;
 }
 
 type JsonSchemaLike = {

@@ -7,6 +7,7 @@ import "../core/services/agent_archive_api.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/digital_human_avatar_api.dart";
 import "../core/services/digital_human_avatar_store.dart";
+import "../core/services/digital_human_local_matte.dart";
 import "../core/vision/pick_gallery_vision.dart";
 import "../features/chat/digital_human_avatar_visual.dart";
 import "mobile_agent_archive_page.dart";
@@ -210,6 +211,10 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
     try {
       // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
       await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
+      // 端上抠图兜底（2026-12-04 更换历史定调）：新图还没有抠图素材，先
+      // 用打包进 APK 的 Selfie Segmenter 现抠一份落历史——服务重建成功后
+      // 服务端抠图（与实时层同构图）会按 rev 自动覆盖它；失败也不影响上传。
+      unawaited(DigitalHumanLocalMatte.ensure());
       final String job = await api.upload(image.bytes, image.name);
       for (int attempt = 0; attempt < 600; attempt++) {
         await Future<void>.delayed(const Duration(milliseconds: 800));

@@ -212,7 +212,7 @@ export function buildScheduleCreateInput(
       recurrence: draft.recurrence,
       cronExpression: draft.cronExpression,
       timezone: tz,
-      reminderMessage: draft.reminderMessage?.trim() || draft.description,
+      reminderMessage: draft.reminderMessage?.trim() || undefined,
       durationMinutes: draft.durationMinutes,
       location: draft.location?.trim() || undefined,
       remindBeforeMinutes: draft.remindBeforeMinutes,
@@ -444,7 +444,7 @@ export function registerCalendarTools(
     // alarmIntent"，而是把事实摆回执里——原句提到响铃但本次没建真闹钟时，模型
     // 当轮就能自己补一次 create({alarmIntent:true}) 或如实转述"已按弹窗提醒"。
     ...(signal ? { deliverySignal: signal } : {}),
-    title: task.reminderMessage || task.title,
+    title: task.reminderMessage || task.shortTitle || task.title,
     shortTitle: task.shortTitle,
     kind: task.kind,
     category: task.category,
@@ -607,12 +607,25 @@ export function registerCalendarTools(
         if (conflictResult) return conflictResult;
       }
       if (kindRaw === "reminder") {
-        const reminderMessage = String(input.reminderMessage ?? description).trim();
+        // 文案生成权统一收敛到模型（2026-12-05 用户定调）：结构化路径模型漏填或
+        // 写了回声时，与 text 路径同权——请模型按人格转写一次，不再 `?? description`
+        // 把事项描述（常是用户原句回声）直接当推送文案。解析服务缺位（测试桩）
+        // 时只保留模型自填字段，回声由落库闸口置空。
+        const copyFields = scheduleIntentService
+          ? await scheduleIntentService.ensureReminderCopyForFields(
+              sessionId,
+              context.userText?.trim() || description,
+              { shortTitle, reminderMessage: String(input.reminderMessage ?? "").trim() || undefined },
+            )
+          : {
+              shortTitle,
+              reminderMessage: String(input.reminderMessage ?? "").trim() || undefined,
+            };
         const location = String(input.location ?? "").trim() || undefined;
         const task = await scheduleTaskService.createTask({
           sessionId,
           title: title || undefined,
-          shortTitle,
+          shortTitle: copyFields.shortTitle,
           description,
           kind: "reminder",
           category,
@@ -620,7 +633,7 @@ export function registerCalendarTools(
           recurrence,
           cronExpression,
           timezone,
-          reminderMessage,
+          reminderMessage: copyFields.reminderMessage,
           durationMinutes,
           location,
           remindBeforeMinutes,
@@ -757,7 +770,7 @@ export function registerCalendarTools(
       count: tasks.length,
       tasks: tasks.map((t) => ({
         taskId: t.taskId,
-        title: t.kind === "reminder" ? (t.reminderMessage || t.title) : t.title,
+        title: t.kind === "reminder" ? (t.reminderMessage || t.shortTitle || t.title) : t.title,
         kind: t.kind,
         status: t.status,
         recurrence: t.recurrence,
@@ -929,7 +942,7 @@ export function registerCalendarTools(
         matched: true,
         summary: "日程已更新",
         taskId: task.taskId,
-        title: task.reminderMessage || task.title,
+        title: task.reminderMessage || task.shortTitle || task.title,
         shortTitle: task.shortTitle,
         kind: task.kind,
         category: task.category,
@@ -1086,6 +1099,22 @@ export function registerCalendarTools(
     let created = 0;
     let skipped = 0;
     let failed = 0;
+    // 文案生成权统一收敛到模型（2026-12-05）：批量条目缺失/回声合并成一次 LLM
+    // 转写（逐条调会拖慢导入），不再 `?? description` 把事项原文当推送文案。
+    const batchCopy = scheduleIntentService
+      ? await scheduleIntentService.ensureBatchReminderCopy(
+          sessionId,
+          context.userText?.trim() || "",
+          rawItems.map((raw) => ({
+            description: String(raw.description ?? "").trim(),
+            shortTitle: String(raw.shortTitle ?? "").trim() || undefined,
+            reminderMessage: String(raw.reminderMessage ?? "").trim() || undefined,
+          })),
+        )
+      : rawItems.map((raw) => ({
+          shortTitle: String(raw.shortTitle ?? "").trim() || undefined,
+          reminderMessage: String(raw.reminderMessage ?? "").trim() || undefined,
+        }));
     for (let i = 0; i < rawItems.length; i++) {
       const raw = rawItems[i] ?? {};
       const description = String(raw.description ?? "").trim();
@@ -1125,14 +1154,14 @@ export function registerCalendarTools(
         const task = await scheduleTaskService.createTask({
           sessionId,
           title: String(raw.title ?? "").trim() || undefined,
-          shortTitle: String(raw.shortTitle ?? "").trim() || undefined,
+          shortTitle: batchCopy[i]?.shortTitle ?? (String(raw.shortTitle ?? "").trim() || undefined),
           description,
           kind: "reminder",
           category,
           runAt,
           recurrence: recurrenceRaw as "none" | "daily" | "weekly" | "yearly",
           timezone,
-          reminderMessage: String(raw.reminderMessage ?? description).trim(),
+          reminderMessage: batchCopy[i]?.reminderMessage,
           durationMinutes,
           location,
           remindBeforeMinutes,

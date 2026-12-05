@@ -17,6 +17,7 @@ import {
 } from "../src/tools/tool-search/schema-slimmer.js";
 import { COMPOSITE_CHAT_TOOLS } from "../src/external-model/composite-chat-tools.js";
 import { getRegisteredToolSearchText } from "../src/tools/tool-search/search-text-registry.js";
+import { firstSentence } from "../src/tools/tool-search/schema-slim.js";
 import { buildDeferredCatalog } from "../src/tools/tool-search/catalog.js";
 import { executeToolSearchBridge } from "../src/tools/tool-search/handlers.js";
 import { getToolIntentMetadata } from "../src/tools/tool-search/intent-metadata.js";
@@ -97,6 +98,34 @@ test("复合工具：展示面没有触发语，检索旁路里必须还在", ()
     savedChars += 1;
   }
   assert.ok(savedChars > 5);
+});
+
+test("复合工具：出站描述必须保留动作清单（分支语义不能随首句截断丢掉）", () => {
+  for (const tool of COMPOSITE_CHAT_TOOLS) {
+    if (tool.type !== "function") continue;
+    const raw = tool.function.description ?? "";
+    const actions = (tool.function.parameters?.properties as Record<string, { enum?: string[] }> | undefined)
+      ?.action?.enum;
+    if (!actions || actions.length === 0) continue;
+    // 原始 schema 把动作清单放在第二行
+    assert.ok(raw.includes("动作："), `${tool.function.name} 原始描述应含动作清单`);
+    const slim = slimToolForModel(tool);
+    const description = slim.type === "function" ? slim.function.description ?? "" : "";
+    assert.ok(
+      description.includes("动作："),
+      `${tool.function.name} 出站描述丢了动作清单：${description.slice(0, 120)}`,
+    );
+    for (const action of actions) {
+      assert.ok(
+        description.includes(`${action}=`),
+        `${tool.function.name} 出站描述缺少动作 ${action} 的说明`,
+      );
+    }
+  }
+  // 发现线（首句截断）同样要保留动作清单，否则延迟目录拉回来的工具没有分支语义
+  const sample = "定位一句。\n动作：web=普通网页搜索｜images=找图片";
+  const wire = firstSentence(sample, 90);
+  assert.ok(wire.includes("images=找图片"), `首句截断后动作清单丢失：${wire}`);
 });
 
 test("检索索引仍按原文构建（瘦身不打穿召回）", () => {
