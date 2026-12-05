@@ -5,6 +5,11 @@ import { TurnLifecycle } from "../turn-lifecycle.js";
 import type { TaskExecutionPlan } from "../plan-execute-loop.js";
 import type { ShortTermMemoryGatewayService } from "../../services/short-term-memory-gateway.js";
 import { getDailyJournalService } from "../../services/daily-journal-service.js";
+import { getTurnWalService } from "../../services/turn-wal-service.js";
+import {
+  isNotesChatSessionId,
+  isSideChatSessionId,
+} from "../master-chat-session.js";
 import { normalizeTraditionalToSimplified } from "../../utils/simplified-chinese.js";
 import type { EventToolTrace } from "../../agentic-memory/event-builder.js";
 
@@ -81,6 +86,29 @@ export class TurnFinalizer {
       // 空回复重生兜底已删除（2026-11-09 用户指令）：空就如实收尾，
       // 不再补跑一次 LLM。空轮不进 quota/记忆/日志记账，与旧空分支一致。
       console.warn("[TurnFinalizer] received empty output, finishing as-is");
+      // 但「本轮没正文」不等于「本轮不存在」（2026-12-06 根修）：
+      // 纯图片/卡片轮的正文可能整轮为空（内容由 done 阶段的结构化载荷
+      // 承载）。WAL 是聊天记录的权威源，这里不落行，done 的
+      // replaceAssistantText 就找不到目标行，重装/换设备后整轮
+      // （连用户那句提问）都从历史里消失。只补 WAL 一行，不动记账。
+      const sessionId = meta.sessionId ?? "";
+      if (
+        sessionId &&
+        !isSideChatSessionId(sessionId) &&
+        userText.trim().length > 0
+      ) {
+        void getTurnWalService()
+          .append({
+            ts: new Date().toISOString(),
+            actorId,
+            userText,
+            assistantText: "",
+            messageId: meta.messageId,
+            planExecuteUsed: meta.planExecuteUsed,
+            context: isNotesChatSessionId(sessionId) ? "notes" : "main",
+          })
+          .catch(() => {});
+      }
       return {
         text: "",
         streamedChunks: meta.streamedChunks,

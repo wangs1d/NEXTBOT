@@ -1250,9 +1250,11 @@ class MobileChatController extends ChangeNotifier {
       if (m.role == "user") {
         localUserIds.add(m.messageId);
         localUserTexts.add(m.text.trim());
-      } else if (m.role == "assistant" && m.text.trim().isNotEmpty) {
-        localAssistantIds.add(m.messageId);
-        localAssistants.add(m);
+      } else if (m.role == "assistant") {
+        // 纯媒体卡轮正文为空（工具只产图），仍要按 messageId 记住它——
+        // 否则重连对账会把同一条图片消息再插一遍。
+        if (m.messageId.isNotEmpty) localAssistantIds.add(m.messageId);
+        if (m.text.trim().isNotEmpty) localAssistants.add(m);
       }
     }
     final Set<String> backfilledAssistantTexts = <String>{};
@@ -1278,6 +1280,11 @@ class MobileChatController extends ChangeNotifier {
       // 透传写穿已用服务端 messageId 落过同一条：历史回填不再插双份。
       if (m.messageId.isNotEmpty && localAssistantIds.contains(m.messageId))
         return true;
+      // 纯媒体卡轮正文为空：不能按文本判重（所有空正文都会被看成同一条），
+      // 是否重复交给上面的轮锚 / messageId 判定。
+      if (text.isEmpty) {
+        return false;
+      }
       final bool fromBubbles = bubbleBackfillIds.contains(m.messageId);
       // 分泡回填消息跳过批量内精确文本去重：同文分泡是刻意形态，逐泡都要落。
       if (!fromBubbles && backfilledAssistantTexts.contains(text)) return true;
@@ -1308,7 +1315,9 @@ class MobileChatController extends ChangeNotifier {
       if (turnExistsLocally(turn)) continue;
       for (final ChatMessage m in turn) {
         if (m.role == "assistant" && assistantKnown(m)) continue;
-        if (m.role == "assistant") backfilledAssistantTexts.add(m.text.trim());
+        if (m.role == "assistant" && m.text.trim().isNotEmpty) {
+          backfilledAssistantTexts.add(m.text.trim());
+        }
         insertByTimestamp(m);
         mutated = true;
         insertedCount++;
@@ -3074,7 +3083,9 @@ class MobileChatController extends ChangeNotifier {
             attachments["renderBlocks"] != null ||
             attachments["replyBlocks"] != null ||
             attachments["envelopeBlocks"] != null ||
-            attachments["followUps"] != null);
+            attachments["followUps"] != null ||
+            attachments["notifyActions"] != null ||
+            attachments["why"] != null);
     if (text.isEmpty && !hasAttachments) return;
     final List<ChatMessage> list = _sessionMessages.putIfAbsent(
       entry.sessionId,
@@ -3467,12 +3478,19 @@ class MobileChatController extends ChangeNotifier {
         payload["why"]?.toString() ?? retractedAtt["why"]?.toString();
     if (idx < 0) {
       // 没有流式占位:直接落一条最终消息（整轮只剩内部帧 → 不落空白泡）
-      if (finalText.trim().isEmpty &&
+      // 2026-12-06：只有「文本 + 所有结构化产出 + 接续建议 + 通知动作 + why」
+      // 全空才算真空轮。此前只看正文与媒体/块，纯 followUps / 纯按钮轮会被
+      // 当空消息整条丢掉。
+      final bool nothingToShow = finalText.trim().isEmpty &&
           mediaCards == null &&
           summaryCard == null &&
           renderBlocks == null &&
           replyBlocks == null &&
-          envelopeBlocks == null) {
+          envelopeBlocks == null &&
+          followUps == null &&
+          proactiveActions == null &&
+          (why == null || why.trim().isEmpty);
+      if (nothingToShow) {
         t.streamingMessageId = null;
         _resetActivityState(threadKey);
         notifyListeners();
@@ -3504,7 +3522,11 @@ class MobileChatController extends ChangeNotifier {
           summaryCard == null &&
           renderBlocks == null &&
           replyBlocks == null &&
-          envelopeBlocks == null;
+          envelopeBlocks == null &&
+          followUps == null &&
+          proactiveActions == null &&
+          prev.notifyActions == null &&
+          (why == null || why.trim().isEmpty);
       if (nothingToShow) {
         list.removeAt(idx);
         t.streamingMessageId = null;
@@ -3651,7 +3673,9 @@ class MobileChatController extends ChangeNotifier {
                 renderBlocksForLast != null ||
                 replyBlocksForLast != null ||
                 envelopeBlocksForLast != null ||
-                followUps != null);
+                followUps != null ||
+                _proactiveActionsOf(payload) != null ||
+                payload["why"] != null);
         if (text.trim().isEmpty && !hasAttachments) continue;
         if (isLast) {
           final List<NotifyAction>? proactiveActions =
@@ -3682,7 +3706,9 @@ class MobileChatController extends ChangeNotifier {
                   renderBlocksForLast != null ||
                   replyBlocksForLast != null ||
                   envelopeBlocksForLast != null ||
-                  followUps != null);
+                  followUps != null ||
+                  _proactiveActionsOf(payload) != null ||
+                  payload["why"] != null);
           if (!keepForAttachments) {
             list.removeAt(idx);
             continue;

@@ -1445,8 +1445,16 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     if (!kIsWeb && Platform.isWindows) {
       final RuntimeBootResult boot = await LocalRuntimeManager.ensureRunning();
       unawaited(ClientTelemetry.reportBoot(boot));
-      // 数字人服务端头像只存内存：本地文件才是事实源。每次启动都把本地
-      // 已保存的头像同步过去（服务空载时才真正上传），避免冷启动后只剩静态图。
+    }
+    // 数字人服务端头像只存内存：本地文件才是事实源。每次启动都把本地
+    // 已保存的头像同步过去（服务空载时才真正上传），避免冷启动后只剩静态图。
+    //
+    // 手机端（2026-12-05）：服务重启后如果只有手机在线，之前没人触发同步，
+    // 服务永远空载 → 手机既拿不到实时画面，也拉不到服务端抠好的 cutout，
+    // 静态层只能显示未抠原图。手机同样要补这一步。
+    if (!kIsWeb &&
+        (Platform.isWindows || Platform.isAndroid) &&
+        ApiConfig.digitalHumanEnabled) {
       unawaited(DigitalHumanAvatarSync.ensure());
     }
     // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
@@ -4793,9 +4801,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // v2 统一信封块（P4，2026-11-10 桌面端接入，对齐前台轮次）：非 v2 帧为 null。
     final List<Map<String, dynamic>>? envelopeBlocksFromPayload =
         extractEnvelopeBlocks(payload);
+    // 任务面回复同样不能按「正文为空」判空：图片任务常只有 mediaCards、
+    // 卡片任务只有 replyBlocks —— 都是有效回复（2026-12-06）。
     if (finalText.trim().isEmpty &&
         (mediaCardsFromPayload == null || mediaCardsFromPayload.isEmpty) &&
         summaryCardFromPayload == null &&
+        replyBlocksFromPayload == null &&
         envelopeBlocksFromPayload == null) {
       return;
     }
@@ -5071,6 +5082,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           localUserIds.add(m.messageId);
           localUserTexts.add(m.text.trim());
         } else if (m.text.trim().isNotEmpty) {
+          // 纯媒体卡轮（正文为空）不进文本去重池：空正文参与文本比对会
+          // 把所有图片消息看成同一条，重连对账时只留第一条。
           localAssistants.add(m);
         }
       }
@@ -5094,6 +5107,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
       bool assistantKnown(ChatMessage m) {
         final String text = m.text.trim();
+        // 纯媒体卡轮正文为空：空正文不能参与文本去重（会把所有图片消息
+        // 当成同一条），重复与否交给轮锚判定。
+        if (text.isEmpty) {
+          return false;
+        }
         final bool fromBubbles = bubbleBackfillIds.contains(m.messageId);
         // 分泡回填消息跳过批量内精确文本去重：同文分泡是刻意形态，逐泡都要落。
         if (!fromBubbles && backfilledAssistantTexts.contains(text)) return true;
@@ -5114,7 +5132,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         if (turnExistsLocally(turn)) continue;
         for (final ChatMessage m in turn) {
           if (m.role == "assistant" && assistantKnown(m)) continue;
-          if (m.role == "assistant") backfilledAssistantTexts.add(m.text.trim());
+          if (m.role == "assistant" && m.text.trim().isNotEmpty) {
+            backfilledAssistantTexts.add(m.text.trim());
+          }
           int idx = merged
               .indexWhere((local) => local.timestamp.isAfter(m.timestamp));
           if (idx < 0) idx = merged.length;

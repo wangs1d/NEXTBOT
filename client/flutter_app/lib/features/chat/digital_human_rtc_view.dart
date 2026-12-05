@@ -286,6 +286,9 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
   Future<void> _handleAvatarChanged(Object? maskRev) async {
     await _adoptServerAvatar();
     if (_disposed) return;
+    // 旧蒙版只属于旧人：新视频上来之前先丢弃，避免「新人物 × 旧蒙版」的
+    // 重影（即使新蒙版这一次没拉到，也宁可回退静态 cutout，不叠错图）。
+    _dropMask();
     await _syncCutout(maskRev: _parseRev(maskRev), force: true);
     unawaited(DigitalHumanLocalMatte.ensure());
     if (_disposed) return;
@@ -549,9 +552,24 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     }
   }
 
+  /// 丢弃当前蒙版（换头像时调用）。
+  void _dropMask() {
+    final ui.Image? previous = _mask;
+    if (previous == null) return;
+    if (mounted) {
+      setState(() => _mask = null);
+    } else {
+      _mask = null;
+    }
+    previous.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (!_live) return const SizedBox.expand();
+    // 蒙版没到位时不渲染视频：WebRTC 视频本身没有 alpha，直接铺上去就是
+    // 一整块未抠图的画面（用户看到的「抠图没出来」）。此时交由静态 cutout
+    // 兜底，蒙版拉到后自动切回实时层。
+    if (!_live || _mask == null) return const SizedBox.expand();
     return _MatteVideo(
       renderer: _renderer,
       mask: _mask,

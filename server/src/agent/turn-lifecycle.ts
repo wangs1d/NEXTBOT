@@ -248,6 +248,31 @@ export class TurnLifecycle {
       if (!incognito) {
         this.deps.getUserProfileAggregator?.()?.observeTurn(input.actorId, input.userText, "");
       }
+      // 正文为空 ≠ 这一轮不存在（2026-12-06 根修）：
+      // 纯图片/卡片轮由工具产出，正文在 done 阶段才由 replaceAssistantText
+      // 补写；若这里直接 return，WAL 连行都不落，done 的补写永远找不到目标，
+      // 重装/换设备后整轮（含用户提问）从历史里消失——「搜照片的对话不在了」
+      // 就是这条路径。只要用户说过话就先把轮次落盘，正文留空等出口补齐。
+      const walContext: "main" | "notes" = isNotesChatSessionId(input.sessionId)
+        ? "notes"
+        : "main";
+      if (
+        !isSideChatSessionId(input.sessionId) &&
+        input.userText.trim().length > 0
+      ) {
+        void getTurnWalService()
+          .append({
+            ts: new Date().toISOString(),
+            actorId: input.actorId,
+            userText: input.userText,
+            assistantText: "",
+            highSignal: false,
+            messageId: input.messageId,
+            planExecuteUsed: input.planExecuteUsed,
+            context: walContext,
+          })
+          .catch(() => {});
+      }
       return this.applyQuota(input);
     }
 

@@ -213,7 +213,26 @@ export async function readActorTranscriptFromWal(
       if (entry.context === "notes") continue;
       const userText = (entry.userText ?? "").trim();
       const assistantText = (entry.assistantText ?? "").trim();
-      if (!userText && !assistantText) continue;
+      // 纯媒体卡轮 / 明日预览轮没有正文，但整轮内容全在 mediaCards /
+      // eveningDigest / bubbles 里。只按正文判空会把它们当脏行丢掉——
+      // 下游 chat-data 已支持下发无正文的卡轮，这里必须先保留。
+      const hasStructuredPayload =
+        (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) ||
+        (Array.isArray(entry.userImageUrls) &&
+          entry.userImageUrls.length > 0) ||
+        (entry.eveningDigest !== undefined &&
+          entry.eveningDigest !== null &&
+          typeof entry.eveningDigest === "object") ||
+        (Array.isArray(entry.bubbles) &&
+          entry.bubbles.some(
+            (b) =>
+              !!b &&
+              typeof b === "object" &&
+              typeof b.id === "string" &&
+              typeof b.text === "string" &&
+              b.text.trim().length > 0,
+          ));
+      if (!userText && !assistantText && !hasStructuredPayload) continue;
       const ts = entryTsMs(entry);
       const key = entry.messageId?.trim() || `${ts ?? name}:${userText.slice(0, 80)}`;
       // 单轮删除墓碑：已删轮次不下发（按 messageId 精确匹配；旧行无 id 时墓碑

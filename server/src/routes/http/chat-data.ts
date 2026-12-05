@@ -175,14 +175,23 @@ export function registerChatDataRoutes(
           bubbles?: Array<{ id: string; text: string }>;
         }> = [];
         for (const turn of turns) {
-          if (turn.userText) {
+          // 用户轮只要“有文字或有图”就必须下发：纯图轮（文字被视觉管线
+          // 置空）只靠 userImageUrls 承载内容，按文字判空会把整条用户
+          // 消息连图一起丢掉。
+          const hasUserPayload = Boolean(turn.userText) ||
+            (Array.isArray(turn.userImageUrls) && turn.userImageUrls.length > 0);
+          if (hasUserPayload) {
             const item: {
               role: "user" | "assistant";
               text: string;
               ts: number | null;
               clientMessageId?: string;
               userImageUrls?: string[];
-            } = { role: "user", text: turn.userText.slice(0, 8000), ts: turn.ts };
+            } = {
+              role: "user",
+              text: turn.userText ? turn.userText.slice(0, 8000) : "",
+              ts: turn.ts,
+            };
             if (turn.clientMessageId) item.clientMessageId = turn.clientMessageId;
             // 用户随消息发出的照片（2026-11-18）：WAL 已持久化 URL，透传给
             // 两端按真实缩略图重建用户泡，替换旧的「配图 ×N」文案。
@@ -191,7 +200,14 @@ export function registerChatDataRoutes(
             }
             messages.push(item);
           }
-          if (turn.assistantText) {
+          // 纯媒体卡轮（工具只产图/卡、模型没写正文）assistantText 天然为空。
+          // 只按正文判空会把整条图片回复丢掉——重装/换设备后「搜图的对话」
+          // 只剩用户那句提问、助手图片凭空消失，根因就在这。
+          const hasAssistantPayload = Boolean(turn.assistantText) ||
+            (Array.isArray(turn.mediaCards) && turn.mediaCards.length > 0) ||
+            (Array.isArray(turn.bubbles) && turn.bubbles.length > 0) ||
+            Boolean(turn.eveningDigest);
+          if (hasAssistantPayload) {
             const assistantItem: {
               role: "user" | "assistant";
               text: string;
@@ -202,7 +218,9 @@ export function registerChatDataRoutes(
               bubbles?: Array<{ id: string; text: string }>;
             } = {
               role: "assistant",
-              text: capAssistantTextForHistory(turn.assistantText),
+              text: turn.assistantText
+                ? capAssistantTextForHistory(turn.assistantText)
+                : "",
               // 同轮 user/assistant 共享同一 ts（同一毫秒）会让客户端渲染层
               // 的不稳定排序随机翻序（回复冒到提问上面）——assistant 恒 +1ms
               // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）。

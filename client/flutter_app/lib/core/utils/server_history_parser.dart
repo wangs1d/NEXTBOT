@@ -45,10 +45,10 @@ ParsedServerHistory parseServerHistoryMessages({
   for (final dynamic item in raw) {
     if (item is! Map<String, dynamic>) continue;
     final String role = item["role"]?.toString() ?? "";
+    if (role != "user" && role != "assistant") continue;
     final String text = stripAssistantProtocolFrames(
       item["text"]?.toString() ?? "",
     ).trim();
-    if ((role != "user" && role != "assistant") || text.isEmpty) continue;
     final int? tsMs = item["ts"] is int ? item["ts"] as int : null;
     final DateTime ts = tsMs != null
         ? DateTime.fromMillisecondsSinceEpoch(tsMs)
@@ -84,13 +84,32 @@ ParsedServerHistory parseServerHistoryMessages({
                 .toList() ??
             const <String>[]
         : const <String>[];
-    final int attachmentCount = userImageUrls.isNotEmpty
-        ? userImageUrls.length
-        : ((item["attachmentImageCount"] as num?)?.toInt() ?? 0);
     // 真·分绿泡对账数组（2026-11-13）：真实分泡轮逐泡建消息；旧行/塌缩/
     // 单泡轮缺省（或仅一泡，形态等价）→ 单泡路径，行为与升级前一致。
     final List<Map<String, dynamic>>? histBubbles =
         role == "assistant" ? parseHistoryBubbles(item["bubbles"]) : null;
+    final String bubblesText = histBubbles == null
+        ? ""
+        : histBubbles
+            .map((Map<String, dynamic> b) =>
+                stripAssistantProtocolFrames(b["text"]?.toString() ?? "").trim())
+            .where((String t) => t.isNotEmpty)
+            .join("\n");
+    // 空正文 ≠ 空消息（2026-12-06 全链路根治）：
+    // - assistant：媒体卡 / 明日预览 / 分泡文本任一存在就保留——纯图片卡轮
+    //   的正文天然为空，丢掉就是「重装后搜照片的对话不见了」；
+    // - user：视觉管线会把纯图轮的正文置空，有图即保留。
+    // 只有“确实没有任何可展示内容”的轮次才跳过。
+    final bool hasPayload = role == "assistant"
+        ? ((mediaCards?.isNotEmpty ?? false) ||
+            hasEveningDigest ||
+            bubblesText.isNotEmpty)
+        : userImageUrls.isNotEmpty;
+    final String resolvedText = text.isNotEmpty ? text : bubblesText;
+    if (resolvedText.isEmpty && !hasPayload) continue;
+    final int attachmentCount = userImageUrls.isNotEmpty
+        ? userImageUrls.length
+        : ((item["attachmentImageCount"] as num?)?.toInt() ?? 0);
     if (histBubbles != null && histBubbles.length > 1) {
       for (int j = 0; j < histBubbles.length; j++) {
         final String bubbleText = stripAssistantProtocolFrames(
@@ -116,7 +135,7 @@ ParsedServerHistory parseServerHistoryMessages({
       messageId: messageId,
       sessionId: sessionKey,
       role: role,
-      text: text,
+      text: resolvedText,
       timestamp: ts,
       attachmentImageCount: role == "user" ? attachmentCount : 0,
       userImageUrls: userImageUrls,

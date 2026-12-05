@@ -148,8 +148,11 @@ class DigitalHumanLocalMatte {
     }
     try {
       final Stopwatch watch = Stopwatch()..start();
+      // 手机端 1024 长边 + CPU 推理 + PNG 编码在低端机可能超过 5s，超时会被
+      // 当成失败 → 静态层退回未抠原图（用户看到的「抠图没出来」）。放宽到
+      // 20s 只影响兜底等待，不阻塞头像先上屏（原图过渡后自动替换）。
       final Uint8List? cutout =
-          await matteFile(path).timeout(const Duration(seconds: 5));
+          await matteFile(path).timeout(const Duration(seconds: 20));
       if (cutout == null || cutout.isEmpty) {
         debugPrint("[local-matte] 抠图无产物 ${watch.elapsedMilliseconds}ms");
         _settle(LocalMattePhase.failed);

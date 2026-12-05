@@ -141,7 +141,10 @@
   if (detailMode) document.documentElement.classList.add('detail-mode');
 
   const view = document.getElementById('view');
-  const ctx = view.getContext('2d', { alpha: false, desynchronized: true });
+  // 必须是 alpha:true：人物抠图靠 destination-in 把人物之外的像素擦成透明，
+  // 一旦画布没有 alpha 通道（alpha:false），擦掉的部分会被画成黑底，抠图
+  // 在页面上等于完全没生效（手机/桌面 WebView 的 mini、detail 都是这页）。
+  const ctx = view.getContext('2d', { alpha: true, desynchronized: true });
   const stage = document.getElementById('stage');
   const statusEl = document.getElementById('status');
   const chat = document.getElementById('chat');

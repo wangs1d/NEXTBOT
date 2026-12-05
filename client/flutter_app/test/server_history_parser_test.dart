@@ -208,6 +208,35 @@ void main() {
       expect(message.contentType, "text");
     });
 
+    test("纯媒体卡轮（正文为空）保留：重装后搜图对话不再只剩提问", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          <String, dynamic>{
+            "role": "user",
+            "text": "帮我搜几张照片",
+            "ts": 1799900000000,
+            "clientMessageId": "msg-photo",
+          },
+          _assistantItem(
+            text: "",
+            mediaCards: <Map<String, dynamic>>[
+              <String, dynamic>{
+                "type": "image",
+                "mediaUrl": "/agent/images/p.png",
+              },
+            ],
+            ts: 1799900000001,
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.length, 2);
+      final ChatMessage assistant = parsed.messages[1];
+      expect(assistant.role, "assistant");
+      expect(assistant.text, "");
+      expect(assistant.mediaCards?.length, 1);
+    });
+
     test("user item 透传 clientMessageId；user 的 bubbles 字段被忽略", () {
       final ParsedServerHistory parsed = parseServerHistoryMessages(
         raw: <dynamic>[

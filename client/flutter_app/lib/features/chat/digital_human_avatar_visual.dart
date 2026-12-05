@@ -1,9 +1,11 @@
+import "dart:async";
 import "dart:io";
 import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
 
 import "../../core/services/digital_human_avatar_store.dart";
+import "../../core/services/digital_human_local_matte.dart";
 import "digital_human_rtc_view.dart";
 
 /// 数字人形象：WebSocket 实时帧渲染（会动），底层保留静态抠图做未连接兜底。
@@ -53,7 +55,26 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
   double get _imageWidth => _imageHeight * 683.0 / 900.0;
 
   @override
+  void initState() {
+    super.initState();
+    // 端上抠图兜底（2026-12-05 手机端）：登录页只在前台登录那一次触发抠图，
+    // 之后换头像 / 服务离线时换的图 / 装的是不含抠图逻辑的旧包，都不会自动补。
+    // 头像组件一出现就补一次；store 的当前头像或历史原图变化时再补——
+    // 静态层显示原图的时间窗口尽量短（抠好落盘后 store 通知自动换成 cutout）。
+    DigitalHumanAvatarStore.instance.path.addListener(_ensureCutout);
+    DigitalHumanAvatarStore.instance.fallbackSourcePath.addListener(_ensureCutout);
+    _ensureCutout();
+  }
+
+  void _ensureCutout() {
+    unawaited(DigitalHumanLocalMatte.ensure());
+  }
+
+  @override
   void dispose() {
+    DigitalHumanAvatarStore.instance.path.removeListener(_ensureCutout);
+    DigitalHumanAvatarStore.instance.fallbackSourcePath
+        .removeListener(_ensureCutout);
     _liveActive.dispose();
     super.dispose();
   }

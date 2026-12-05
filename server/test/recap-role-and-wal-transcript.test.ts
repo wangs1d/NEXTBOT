@@ -154,6 +154,34 @@ test("mediaCards 透传（2026-11-09）：出口补写的媒体卡随转史下�
   }
 });
 
+test("纯媒体卡轮（正文为空）不得被当成空轮丢弃——重装后搜图对话消失的根因", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "wal-cardonly-"));
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "2026-12-05.jsonl"),
+      JSON.stringify({
+        ts: "2026-12-05T22:00:00+08:00",
+        actorId: "p@x",
+        userText: "帮我搜几张照片",
+        assistantText: "",
+        messageId: "photos-1",
+        mediaCards: [{ type: "image", mediaUrl: "/agent/images/p.png" }],
+      }) + "\n",
+      "utf8",
+    );
+    const turns = await readActorTranscriptFromWal(dir, "p@x");
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0]?.userText, "帮我搜几张照片");
+    assert.equal(turns[0]?.assistantText, "");
+    assert.deepEqual(turns[0]?.mediaCards, [
+      { type: "image", mediaUrl: "/agent/images/p.png" },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("eveningDigest 透传（2026-11-27）：超长 push / 换设备后仍能还原明日预览卡", async () => {
   const dir = await mkdtemp(join(tmpdir(), "wal-digest-"));
   try {
