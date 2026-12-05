@@ -259,6 +259,15 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     fileProcessingService: deps.fileProcessingService,
     notesService: deps.notesService ?? null,
     imageGenerationService: deps.imageGenerationService,
+    // 历史行程卡面图重复时自动换图（每次旅游规划不重复用图）
+    ...(deps.travelPlanningService
+      ? {
+          travelPlanningService: {
+            diversifyPlanCoversForActor: (actorId: string) =>
+              deps.travelPlanningService!.diversifyPlanCoversForActor(actorId),
+          },
+        }
+      : {}),
   });
   if (deps.webhookService && deps.hookBus) {
     registerWebhookRoutes(app, deps.webhookService, deps.hookBus);

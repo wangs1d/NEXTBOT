@@ -66,12 +66,19 @@ export function registerLibraryRoutes(
     fileProcessingService: FileProcessingService;
     notesService: NotesService | null;
     imageGenerationService: ImageGenerationService;
+    /** 行程封面去重（每次旅游规划卡面图不重复）；未装配时跳过 */
+    travelPlanningService?: {
+      diversifyPlanCoversForActor(actorId: string): Promise<number>;
+    };
   },
 ): void {
   app.get("/api/library/items", async (request) => {
     const q = (request.query ?? {}) as { userId?: string; sessionId?: string; limit?: string };
     const sessionId = typeof q.sessionId === "string" ? q.sessionId : "";
     const actorId = resolveActorId({ userId: q.userId, sessionId });
+    // 历史行程卡面图重复时换图：同步段先消费本地图库里没被用过的图（本次响应即生效），
+    // 需要新抓图的剩余部分在后台继续，不阻塞资料库打开。
+    void deps.travelPlanningService?.diversifyPlanCoversForActor(actorId);
     // 资料全在本机磁盘，默认全量返回、不截断；limit 仅在调用方显式传入时作为可选上限。
     const rawLimit = Number(q.limit);
     const limit = q.limit && Number.isFinite(rawLimit) && rawLimit > 0

@@ -47,7 +47,8 @@ class DigitalHumanAvatarStore {
   ///
   /// 用途：当前头像还没抠好（比如服务离线时换的头像）时，静态层显示这一
   /// 张，保证「该抠图的一样抠图、该展现的一样展现出来」——服务开不开都
-  /// 一样。
+  /// 一样。**只指向真正的透明 cutout**：历史原图未抠时这里为 null，静态层
+  /// 宁可不显示也不把白底原图糊上屏。
   final ValueNotifier<String?> _fallbackCutoutPath =
       ValueNotifier<String?>(null);
 
@@ -127,33 +128,41 @@ class DigitalHumanAvatarStore {
   Future<void> _loadExisting() async {
     try {
       final File file = await _file;
-      if (await file.exists()) {
-        _path.value = file.path;
+      final bool exists = await file.exists();
+      if (exists) {
         // 原图哈希只算这一次（启动期），之后全部走内存缓存。
-        _sourceHash = _hashOf(await file.readAsBytes());
-      }
-      // 找回上次抠好的 cutout：文件名里带原图哈希，哈希对得上才认。
-      // 对不上的（旧头像遗留）不再删除（2026-12-04 更换历史定调）——
-      // 它们是历史素材，静态层在当前头像没抠好时按修改时间取最新一张兜底。
-      final Directory dir = file.parent;
-      if (await dir.exists()) {
-        await for (final FileSystemEntity entity in dir.list()) {
-          final String name = entity.uri.pathSegments.last;
-          if (!name.startsWith("$_cutoutFileStem-") ||
-              !name.endsWith(".png")) {
-            continue;
-          }
-          final String embedded = name.substring(
-            "$_cutoutFileStem-".length,
-            name.length - ".png".length,
-          );
-          if (embedded.length == _cutoutHashLen &&
-              embedded == _sourceHash) {
-            _cutoutSourceHash = _sourceHash;
-            _cutoutPath.value = entity.path;
+        final String sourceHash = _hashOf(await file.readAsBytes());
+        _sourceHash = sourceHash;
+        // cutout 文件名只带哈希前 [_cutoutHashLen] 位（见 _cutoutNameFor），
+        // 比对必须用同长度前缀——此前拿 16 位文件名片段比 64 位完整 sha256，
+        // 永远不相等，导致每次冷启动都误判「没抠过」而重抠一遍。
+        final String hash16 = sourceHash.substring(0, _cutoutHashLen);
+        // 找回上次抠好的 cutout：文件名里带原图哈希，哈希对得上才认。
+        // 对不上的（旧头像遗留）不再删除（2026-12-04 更换历史定调）——
+        // 它们是历史素材，静态层在当前头像没抠好时按修改时间取最新一张兜底。
+        final Directory dir = file.parent;
+        if (await dir.exists()) {
+          await for (final FileSystemEntity entity in dir.list()) {
+            final String name = entity.uri.pathSegments.last;
+            if (!name.startsWith("$_cutoutFileStem-") ||
+                !name.endsWith(".png")) {
+              continue;
+            }
+            final String embedded = name.substring(
+              "$_cutoutFileStem-".length,
+              name.length - ".png".length,
+            );
+            if (embedded == hash16) {
+              _cutoutSourceHash = sourceHash;
+              _cutoutPath.value = entity.path;
+            }
           }
         }
       }
+      // 顺序关键：cutout 指针先就位、再发布 path。ValueNotifier 是同步通知，
+      // 先发 path 再异步扫 cutout 会让头像框先渲染一帧未抠原图（白底），
+      // 冷启动那一下白闪就是这么来的——两边都设好再发，监听方一次到位。
+      if (exists) _path.value = file.path;
       unawaited(_refreshFallbackCutout());
     } catch (_) {
       // 测试环境/无目录权限：保持内置形象即可。
@@ -187,23 +196,26 @@ class DigitalHumanAvatarStore {
     await file.parent.create(recursive: true);
     await _archiveCurrent();
     await file.writeAsBytes(bytes, flush: true);
-    _path.value = file.path;
     _sourceHash = _hashOf(bytes);
     // 旧抠图不再作废删除：抠图按原图哈希内容寻址，是更换历史的素材，
     // 留着给静态层兜底。这里只把「当前头像的抠图」指针清掉。
     _cutoutSourceHash = null;
     _cutoutMaskRev = null;
-    _cutoutPath.value = null;
     // 同一张原图历史上抠过（比如换回来）：直接命中已落盘的抠图。
+    String? hitCutout;
     try {
       final File candidate = await _cutoutFile;
       if (await candidate.exists()) {
         _cutoutSourceHash = _sourceHash;
-        _cutoutPath.value = candidate.path;
+        hitCutout = candidate.path;
       }
     } catch (_) {
       /* 无自定义头像哈希：忽略 */
     }
+    // 与 _loadExisting 同理：cutout 指针和 path 在同一个同步段里发布，
+    // 中间不 await，监听方不会先看到「有原图没抠图」的中间态。
+    _cutoutPath.value = hitCutout;
+    _path.value = file.path;
     await _refreshFallbackCutout();
   }
 
@@ -267,8 +279,9 @@ class DigitalHumanAvatarStore {
       }
       _fallbackSourcePath.value = latestSource?.path;
       if (latestSource != null) {
-        // 历史素材按「原图哈希」找对应 cutout：有就显示抠好的透明图，
-        // 没有就先用原图顶上（端上抠图完成后会自动切过去）。
+        // 历史素材按「原图哈希」找对应 cutout：只把**真正抠好的透明图**
+        // 发布出去；还没抠就留空（静态层不许拿历史原图白底顶替，端上
+        // 抠图完成后这里会自动补上）。
         final String name = latestSource.uri.pathSegments.last;
         final int dash = name.indexOf("-");
         final String hash16 = dash >= 0 && name.length > 4
@@ -277,8 +290,7 @@ class DigitalHumanAvatarStore {
         final File cutout = File(
           "${dir.path}${Platform.pathSeparator}$_cutoutFileStem-$hash16.png",
         );
-        _fallbackCutoutPath.value =
-            await cutout.exists() ? cutout.path : latestSource.path;
+        _fallbackCutoutPath.value = await cutout.exists() ? cutout.path : null;
       } else {
         _fallbackCutoutPath.value = latestCutout?.path;
       }

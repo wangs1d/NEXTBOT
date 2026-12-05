@@ -278,7 +278,10 @@ export function registerTravelPlanRoutes(
     if (!requireService(reply)) return;
     // 动态数据（规划/编辑/视频回填后即时变化）：禁中间层缓存，浏览器每次验证
     reply.header("Cache-Control", "no-cache");
-    return { ok: true, plans: travelPlanStore.listSummariesForActor(actorIdOf(request), 20) };
+    const actorId = actorIdOf(request);
+    // 历史行程卡面图重复时换图（同步段优先，网络部分后台继续）
+    void deps.travelPlanningService?.diversifyPlanCoversForActor?.(actorId);
+    return { ok: true, plans: travelPlanStore.listSummariesForActor(actorId, 20) };
   });
 
   /** 端点自述清单（与其他路由域一致的自我描述） */

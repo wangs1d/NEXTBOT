@@ -53,7 +53,14 @@ class ScheduleToolResultSync {
     if (!toolOk || result == null) return;
     try {
       final String normalizedTool = toolName.replaceAll("_", ".");
-      if (normalizedTool == "calendar.delete_task") {
+      final String action = result["action"]?.toString() ?? "";
+      // 复合入口 `calendar` 的 action 才带真实语义：delete_task 的 toolName
+      // 恒为 calendar，不能只匹配旧的 calendar.delete_task，否则删完本地镜像
+      // 不更新，日程页/今日安排仍然显示，用户以为「根本没删」。
+      final bool deleted =
+          normalizedTool == "calendar.delete_task" ||
+          (normalizedTool == "calendar" && action == "delete_task");
+      if (deleted) {
         final String? deletedId = result["taskId"]?.toString();
         if (deletedId != null && deletedId.isNotEmpty) {
           await removeLocalScheduleForDeletedTask(store, deletedId);

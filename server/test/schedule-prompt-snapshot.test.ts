@@ -57,6 +57,10 @@ test("pending view: active one-shot reminder renders remaining time and local cl
     assert.match(snapshot, /\|单次\|\d{2}:\d{2} 还剩约7分钟\|/);
     // 引用纪律脚注：禁止复读历史对话里的相对措辞
     assert.match(snapshot, /禁止照搬历史对话里的相对说法/);
+    // 删除/改期句柄：行尾 id= 让模型不必再绕 list_tasks 就能直接调工具
+    assert.match(snapshot, /\|id=[0-9a-f-]{8,}/i);
+    // 使用纪律：这块是资料，不是每轮播报的任务
+    assert.match(snapshot, /不要主动播报/);
   });
 });
 

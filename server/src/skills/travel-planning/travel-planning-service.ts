@@ -30,12 +30,18 @@ import { travelMediaStore, type PoiMediaType } from './travel-media-store.js';
 import { fetchBingPhotoUrls } from './bing-photos.js';
 import { fetchStockPhotoUrls } from './stock-photos.js';
 import { WIKI_BLOCKED_PATTERNS, STOCK_WATERMARK_HOST_SUFFIXES, isStockWatermarkHost } from './image-url-filters.js';
-import { destinationCoverStore, type DestinationCoverSource } from './travel-destination-cover-store.js';
+import {
+  destinationCoverStore,
+  destinationCoverKey,
+  type CoverPoolRecord,
+  type DestinationCoverSource,
+} from './travel-destination-cover-store.js';
 import { compressImage } from '../../services/image-caption-service.js';
 import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from '../../external-model/resolve-provider.js';
 import { modelSupportsVision } from '../../external-model/vision-support.js';
 import OpenAI from 'openai';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { WeatherService, type WeatherBrief } from '../../services/weather-service.js';
 import { amapDrivingRoute, amapWalkingRoute } from '../../services/route-duration-service.js';
 import { knowledgeBase } from './knowledge-base.js';
@@ -43,6 +49,7 @@ import { extractDays, extractDestination, extractPreferences } from './intent-pa
 import { addDaysISO, daysFromToday, isValidISODate, localTodayISO } from './travel-date.js';
 import { verifyItinerary, summarizeIssues, type DossierIssue } from './travel-poi-dossier.js';
 import { travelFavoritesStore } from './travel-favorites-store.js';
+import { travelPlanStore, type StoredTravelPlan } from './travel-plan-store.js';
 import {
   lookupAttractionPrice,
   lookupHotelPrice,
@@ -162,6 +169,11 @@ export interface PlanningRequest {
   sessionId?: string;
   /** 归属用户 actorId（可选）：收藏加权等按 actor 取数；缺省不跨用户加权 */
   actorId?: string;
+  /**
+   * 同一目的地已有行程用过的封面 URL：本次规划要换一张没被用过的目的地形象照。
+   * 调用方（行程工具/规划会话）从 travelPlanStore 摘出来后传入；缺省不避让。
+   */
+  avoidCoverUrls?: string[];
   /** 用户画像提示（UserFact travel 类别；原文未说的 style 用它兜底；含 POI 负向偏好与人格分型，travel 双端②③） */
   profileHints?: {
     photoDriven?: boolean;
@@ -1143,7 +1155,21 @@ export class PlanningService {
     ) {
       console.log(`[PlanningService] 【行程缓存命中】直接返回 ${destName} ${dayCount}天行程（免重算+免抓图）`);
       // 深拷贝返回：调用方（编辑链路/序列化）一旦 mutate 不得污染缓存内对象
-      return structuredClone(cachedItin.result);
+      const reused = structuredClone(cachedItin.result);
+      // 缓存里那份行程的封面可能已被同目的地的另一份行程占用：缓存命中也要换一张，
+      // 否则同一目的地多次规划在资料库里仍是同一张图。新 planId 避免覆盖缓存里的旧行程。
+      const avoidCoverUrls = (request.avoidCoverUrls ?? []).filter(Boolean);
+      if (reused.coverImage && avoidCoverUrls.includes(reused.coverImage)) {
+        const distinct = await this.resolveDestinationCover(destName, cacheEntry.center, [], {
+          avoidUrls: avoidCoverUrls,
+        });
+        if (distinct && !avoidCoverUrls.includes(distinct)) {
+          reused.coverImage = distinct;
+          // 新 planId 避免这份「换了封面的副本」覆盖缓存里对应的旧行程
+          reused.id = `plan-${Date.now()}`;
+        }
+      }
+      return reused;
     }
 
     // 6. 心愿点补搜：点名地点没进候选池时定向搜索补上（用户点名的必须能排进去）
@@ -1186,7 +1212,8 @@ export class PlanningService {
     let coverSettled = false;
     const coverPromise: Promise<string | undefined> = this
       .resolveDestinationCover(destName, cacheEntry.center,
-        ranked.attractions.slice(0, 3).map((a) => a.name))
+        ranked.attractions.slice(0, 3).map((a) => a.name),
+        { avoidUrls: (request.avoidCoverUrls ?? []).filter(Boolean) })
       .then((url) => { coverSettled = true; return url; });
 
     // === 阶段1：构建行程数据（聚类+交通腿+排时，交通腿走 OSRM 缓存）===
@@ -5810,10 +5837,7 @@ export class PlanningService {
     return await this.fetchImageUrlsByTitles(fileTitles, validate);
   }
 
-  /** 封面解析总截止：候选池（并行）+ 预排序 + VLM 终审共用（各阶段按剩余预算竞速） */
-  private static readonly COVER_DEADLINE_MS = 15_000;
-
-  /** VLM 终审单次看图选优的独立超时（与候选池预算分开计） */
+  /** VLM 排序单次看图的独立超时（与候选池/补库预算分开计） */
   private static readonly COVER_VLM_TIMEOUT_MS = 12_000;
 
   /**
@@ -5902,36 +5926,8 @@ export class PlanningService {
   }
 
   /**
-   * 目的地代表性封面解析（行程卡海报区背景的唯一数据源）。
-   *
-   * 2026-09-28 选图升级（用户反馈「背景图选择太随意」：维基条目主图给大理
-   * 选了张街道全景）：从「第一个来源命中即用」改为「多候选池 + 预排序 +
-   * 视觉模型终审」。
-   *
-   * 候选池（并行、预算内竞速）：
-   *   a. zh/en.wikipedia 条目主图（pageimages）；
-   *   b. Wikidata P18 图像；
-   *   c. 目的地中心地理锚定实拍 + Commons 文本搜索（fetchDestinationCover）；
-   *   d. 风景向文本搜索（「{目的地}风景」/「{目的地} scenery」）——百科主图
-   *      常是行政区划条目的街景/行政区图，风景向查询直接把洱海/古城类照片
-   *      拉进候选池。
-   * 全链路经 WIKI_BLOCKED_PATTERNS（旗/图/徽标/地图不进）+ 最小尺寸过滤。
-   *
-   * 终审两段：
-   *   1. 关键词预排序（scoreCoverCandidate：湖/山/古城/塔加分，街道/道路减分）；
-   *   2. 视觉模型终审（主模型支持视觉时，取预排序前 5 张看图选出最具旅游
-   *      代表性的一张；不可用/超时/失败静默回退预排序第一）。
-   *
-   * 结果落 destinationCoverStore（30 天 TTL），重复规划零网络开销；换图时
-   * 旧 URL 登记升级映射（markSuperseded/registerCoverDir），历史卡片自动换新。
-   * 失败返回 undefined——宁可让海报走渐变兜底，不放与目的地不符的占位图。
-   */
-  /** 迁移失败备忘（进程内）：每个目的地的存量远程封面只尝试迁移一次，失败不再重试拖慢请求路径 */
-  private coverMigrationFailed = new Set<string>();
-
-  /**
-   * 强制刷新目的地封面（管理端）：驱逐缓存 → 走完整解析链（候选池含网搜
-   * 风景源 + VLM 终审）重选 → 新旧不同时登记升级映射。历史卡片烤死的旧
+   * 强制刷新目的地封面（管理端）：驱逐缓存 → 重建本地图库（候选池含网搜
+   * 风景源 + VLM 排序）→ 新旧不同时登记升级映射。历史卡片烤死的旧
    * URL 经 /travel/media/assets 与 /travel/media/remote 出口的升级映射自动
    * 换发新封面；客户端海报另会活取当前封面，磁盘缓存也不会钉死旧图。
    * 解析失败返回 url: undefined（不回写旧值，下次规划自然重试）。
@@ -5943,6 +5939,8 @@ export class PlanningService {
   ): Promise<{ url?: string; changed: boolean }> {
     const stale = destinationCoverStore.peek(destName);
     destinationCoverStore.evict(destName);
+    // 强制刷新同时重建本地图库（旧图文件仍在磁盘，历史卡片地址不受影响）
+    destinationCoverStore.resetPool(destName);
     const url = await this.resolveDestinationCover(destName, center, attractionNames);
     // 驱逐后 resolveDestinationCover 内部看不到旧图，升级映射在此登记
     if (url && stale && stale.url !== url) {
@@ -5951,80 +5949,516 @@ export class PlanningService {
     return { url, changed: !!url && !!stale && stale.url !== url };
   }
 
+  /**
+   * 存量行程封面分流（2026-12-05）：用户的所有行程卡面图要求互不相同——
+   * 不论是否同一目的地。按创建先后保留第一份的封面，其余凡是与前面重复的
+   * 一律换成没出现过的封面。
+   *
+   * 两个阶段：
+   *   1. 先用本地预置图库里没被用过的图即时分流（纯内存，零网络）——调用方在拼
+   *      资料库响应前同步执行这一段，本次响应就能看到部分卡片换图；
+   *   2. 图库不够的再补库/解析新图（网络，后台进行），完成后下次刷新即生效。
+   *
+   * 幂等：封面已互不相同的用户直接跳过；同一 actor 同时只跑一份。失败静默。
+   */
+  async diversifyPlanCoversForActor(actorId: string): Promise<number> {
+    if (!actorId || this.coverDiversifyInFlight.has(actorId)) return 0;
+    this.coverDiversifyInFlight.add(actorId);
+    try {
+      const summaries = travelPlanStore
+        .listSummariesForActor(actorId, 50)
+        .filter((s) => !!s.coverImage && !!s.destination);
+      // 旧→新：每张卡面图只归最早那份行程
+      summaries.sort((a, b) => a.createdAt - b.createdAt);
+      const assigned = new Set<string>();
+      const assignedHashes = new Set<string>();
+      const duplicated: typeof summaries = [];
+      for (const s of summaries) {
+        const cover = s.coverImage!;
+        const hash = this.localAssetHash(cover);
+        if (assigned.has(cover) || (hash && assignedHashes.has(hash))) duplicated.push(s);
+        else {
+          assigned.add(cover);
+          if (hash) assignedHashes.add(hash);
+        }
+      }
+      if (duplicated.length === 0) return 0;
+
+      let updated = 0;
+      // 阶段1：本地图库里还没用过的图直接分流（无网络）
+      const pending: typeof summaries = [];
+      for (const s of duplicated) {
+        const next = this.pickPooledCover(s.destination, assigned, assignedHashes);
+        if (next && travelPlanStore.updateCover(s.planId, next.url)) {
+          assigned.add(next.url);
+          const hash = next.sha256 ?? this.localAssetHash(next.url);
+          if (hash) assignedHashes.add(hash);
+          updated++;
+        } else {
+          pending.push(s);
+        }
+      }
+      if (pending.length === 0) return updated;
+
+      // 阶段2：图库不够 → 补库/解析新图（后台继续，不阻塞本次响应）
+      for (const s of pending) {
+        const plan = travelPlanStore.getForActor(actorId, s.planId);
+        if (!plan) continue;
+        const url = await this.resolveDestinationCover(
+          plan.destination || s.destination,
+          plan.center,
+          this.attractionNamesOf(plan),
+          { avoidUrls: [...assigned] },
+        );
+        if (!url) continue;
+        const hash = this.localAssetHash(url);
+        if (assigned.has(url) || (hash && assignedHashes.has(hash))) continue;
+        if (travelPlanStore.updateCover(s.planId, url)) {
+          assigned.add(url);
+          if (hash) assignedHashes.add(hash);
+          updated++;
+        }
+      }
+      return updated;
+    } catch (err) {
+      console.warn(
+        "[ImageSearch] 存量行程封面分流失败:",
+        err instanceof Error ? err.message : err,
+      );
+      return 0;
+    } finally {
+      this.coverDiversifyInFlight.delete(actorId);
+    }
+  }
+
+  /**
+   * 启动后的封面分流维护：延迟扫描所有 actor，把存量「多份行程同图」逐份换成
+   * 没出现过的封面（不区分目的地）。延迟是为了不跟启动期初始化抢网络；失败
+   * 静默，下次启动或打开资料库时再补。TRAVEL_COVER_DIVERSIFY=off 可关闭。
+   */
+  scheduleCoverDiversification(delayMs = 15_000): void {
+    if ((process.env.TRAVEL_COVER_DIVERSIFY ?? "on").toLowerCase() === "off") return;
+    const timer = setTimeout(() => {
+      void this.diversifyAllPlanCovers();
+    }, delayMs);
+    timer.unref?.();
+  }
+
+  /** 全量扫描（启动维护）：逐个 actor 执行封面分流，单 actor 失败不影响其它 */
+  async diversifyAllPlanCovers(): Promise<number> {
+    let updated = 0;
+    for (const actorId of travelPlanStore.listActorIds()) {
+      updated += await this.diversifyPlanCoversForActor(actorId);
+    }
+    // 预热图库：有行程但图库不满 6 张的目的地，启动后顺手补齐（限 6 个，低并发）
+    await this.warmDestinationPools();
+    return updated;
+  }
+
+  /**
+   * 预热目的地预置图库：把「有历史行程、但图库还不满」的目的地补到目标张数，
+   * 这样之后打开资料库/再规划时封面选择全是本地零网络。单次最多处理 6 个
+   * 目的地，避免启动期大规模抓图；剩余的下次启动或首次规划时自然补齐。
+   */
+  async warmDestinationPools(limit = 6): Promise<number> {
+    const dests = new Map<string, string>();
+    for (const s of travelPlanStore.listSummaries(50)) {
+      const dest = (s.destination ?? "").trim();
+      if (dest) dests.set(destinationCoverKey(dest), dest);
+    }
+    let warmed = 0;
+    for (const [key, dest] of dests) {
+      if (warmed >= limit) break;
+      if (destinationCoverStore.listPool(key).length >= PlanningService.COVER_POOL_TARGET) continue;
+      const plan = travelPlanStore.findByDestination(dest);
+      await this.fillDestinationPool(
+        dest,
+        plan?.center,
+        plan ? this.attractionNamesOf(plan) : [],
+        PlanningService.COVER_POOL_TARGET,
+      );
+      warmed++;
+    }
+    return warmed;
+  }
+
+  /** 从行程里取前 3 个景点名：换封面时作为候选池的景点锚定词 */
+  private attractionNamesOf(plan: Pick<StoredTravelPlan, "days">): string[] {
+    const names: string[] = [];
+    for (const day of plan.days ?? []) {
+      for (const item of day.items ?? []) {
+        if (item.type === "attraction" && item.name) names.push(item.name);
+        if (names.length >= 3) return names;
+      }
+    }
+    return names;
+  }
+
+  /** 同一 actor 的封面分流任务只跑一份（防止资料库/行程列表并发触发叠加） */
+  private coverDiversifyInFlight = new Set<string>();
+
+  /** 候选池内存缓存：同一目的地多次规划/补库时不必重复打外网 */
+  private coverPoolCache = new Map<string, { urls: string[]; webHits: string[]; ts: number }>();
+  private static readonly COVER_POOL_TTL_MS = 12 * 60 * 60 * 1000;
+
+  /** 目的地图库补库任务（同目的地并发去重） */
+  private poolFillInFlight = new Map<string, Promise<number>>();
+  /** 上一次后台补库尝试时间：失败后 1 小时内不再重复触发，避免每次规划都白等网络 */
+  private poolWarmAt = new Map<string, number>();
+  private static readonly COVER_POOL_WARM_TTL_MS = 60 * 60 * 1000;
+  /** 本地图库：首次目标 6 张、耗尽后每次再扩 6 张、单目的地上限 24 张 */
+  private static readonly COVER_POOL_TARGET = 6;
+  private static readonly COVER_POOL_GROW_STEP = 6;
+  private static readonly COVER_POOL_HARD_LIMIT = 24;
+  /** 单次补库时间预算（与行程编排行并行，不额外拖慢主流程） */
+  private static readonly COVER_POOL_BUILD_DEADLINE_MS = 14_000;
+
+  /**
+   * 解析本次行程要用的封面（本地预置图库优先）。
+   *
+   * 2026-12-05 用户要求：每一次旅游规划的卡面图都不重复——不论是否同一目的地。
+   * 数据流：
+   *   1. 目的地图库（pool）里挑一张 URL 和文件内容都没被该用户其它行程用过的；
+   *   2. 图库为空或都已被用 → 补库（首次一次生成 6 张，落本机），再挑；
+   *   3. 图库仍不够 → 用该目的地的景点实拍兜底；
+   *   4. 最后才退回旧主封面（宁可重复也不让卡片空白）。
+   *
+   * 除首次补库/图库耗尽补库外，后续规划的封面选择零网络。
+   */
   private async resolveDestinationCover(
     destName: string,
     center: Coordinates | undefined,
     attractionNames: string[] = [],
+    opts: { avoidUrls?: readonly string[] } = {},
   ): Promise<string | undefined> {
-    const cached = destinationCoverStore.get(destName);
-    if (cached) {
-      // 已是本机 assets 路径 → 直接用
-      if (cached.url.startsWith('/travel/media/assets/')) return cached.url;
-      // 存量远程 URL（wikimedia）在客户端网络不可直连（Flutter 不走系统代理）
-      // → 迁移落盘为本机路径；失败记入备忘不再重试（2026-09-28 抓取通道已修为
-      //   双路竞速，正常一次即成），本进程内后续命中直接回远程原 URL
-      if (this.coverMigrationFailed.has(destName)) return cached.url;
-      const migrated = await travelMediaStore.saveRemoteAsset(`dest-cover-${destName}`, cached.url, 8_000);
-      if (migrated) {
-        destinationCoverStore.registerCoverDir(destName, migrated);
-        // 迁移即换图：旧远程 URL 登记升级映射（存量卡片烤的远程缩略 URL 走
-        // 代理时被改发当前封面）
-        destinationCoverStore.markSuperseded(destName, cached.url);
-        destinationCoverStore.set(destName, { url: migrated, source: cached.source });
-        console.log(`[ImageSearch] 目的地封面「${destName}」: 远程封面已落盘本地 (${migrated})`);
-        return migrated;
+    const avoid = new Set((opts.avoidUrls ?? []).filter(Boolean));
+    const avoidHashes = this.assetHashesOf(avoid);
+
+    // 0. 旧版数据只有主封面：先收进图库，避免升级后第一单又去外网重抓
+    if (destinationCoverStore.listPool(destName).length === 0) {
+      const canonical = destinationCoverStore.peek(destName);
+      if (canonical) {
+        const hash = this.localAssetHash(canonical.url);
+        const origin = canonical.originUrl ?? (/^https?:/i.test(canonical.url) ? canonical.url : undefined);
+        destinationCoverStore.addToPool(destName, {
+          url: canonical.url,
+          ...(origin ? { originUrl: origin } : {}),
+          ...(hash ? { sha256: hash } : {}),
+          source: canonical.source,
+        });
       }
-      this.coverMigrationFailed.add(destName);
+    }
+
+    // 1. 本地图库优先
+    const pooled = this.pickPooledCover(destName, avoid, avoidHashes);
+    if (pooled) {
+      this.ensureCanonicalFromPool(destName, pooled);
+      this.maybeWarmPoolInBackground(destName, center, attractionNames);
+      return pooled.url;
+    }
+
+    // 2. 图库为空/全被用过 → 补库
+    const existing = destinationCoverStore.listPool(destName);
+    const firstBuild = existing.length === 0;
+    // 首次只等第一张（和老链路一样只等一张下载），图库其余在后台慢慢补到 6 张；
+    // 图库被用光的场景才同步扩容，避免卡片卡在“没有可用新图”。
+    const target = firstBuild
+      ? 1
+      : Math.min(
+          PlanningService.COVER_POOL_HARD_LIMIT,
+          existing.length + PlanningService.COVER_POOL_GROW_STEP,
+        );
+    const t0 = Date.now();
+    const added = await this.fillDestinationPool(destName, center, attractionNames, target);
+    if (added > 0) {
+      const after = this.pickPooledCover(destName, avoid, avoidHashes);
+      if (after) {
+        this.ensureCanonicalFromPool(destName, after);
+        if (firstBuild) {
+          // 首张已可用：剩余图库异步补齐，不拖慢本次规划
+          void this.fillDestinationPool(
+            destName,
+            center,
+            attractionNames,
+            PlanningService.COVER_POOL_TARGET,
+          );
+        }
+        console.log(
+          `[ImageSearch] 目的地封面「${destName}」: 本地图库 ${destinationCoverStore.listPool(destName).length} 张` +
+          `（本次补 ${added} 张）${avoid.size > 0 ? `，避让已用封面 ${avoid.size} 张` : ''}` +
+          ` (${Date.now() - t0}ms)`,
+        );
+        return after.url;
+      }
+    }
+
+    // 3. 图库不够 → 该目的地景点实拍兜底（本机已有）
+    const poiCover = this.pickPoiFallbackCover(destName, attractionNames, avoid, avoidHashes);
+    if (poiCover) return poiCover;
+
+    // 4. 最后退回旧主封面（避免卡片空白）
+    const cached = destinationCoverStore.peek(destName);
+    if (cached && !avoid.has(cached.url) && !this.coverContentUsed(cached.url, avoid)) {
       return cached.url;
     }
-    // 被 TTL 淘汰的旧封面仍在历史卡片里烤着：换图前取出，供升级映射登记
-    const stale = destinationCoverStore.peek(destName);
+    return cached?.url;
+  }
+
+  /** 图库不满时后台补齐（失败 1 小时内不重复触发；不阻塞当前规划） */
+  private maybeWarmPoolInBackground(
+    destName: string,
+    center: Coordinates | undefined,
+    attractionNames: string[],
+  ): void {
+    if (destinationCoverStore.listPool(destName).length >= PlanningService.COVER_POOL_TARGET) return;
+    const key = destinationCoverKey(destName);
+    const last = this.poolWarmAt.get(key) ?? 0;
+    if (Date.now() - last < PlanningService.COVER_POOL_WARM_TTL_MS) return;
+    this.poolWarmAt.set(key, Date.now());
+    void this.fillDestinationPool(
+      destName,
+      center,
+      attractionNames,
+      PlanningService.COVER_POOL_TARGET,
+    );
+  }
+
+  /** 主封面缺失或过期时用图库里这张补齐（兼容 /travel/media/destination-cover 与老卡片） */
+  private ensureCanonicalFromPool(destName: string, entry: CoverPoolRecord): void {
+    if (destinationCoverStore.get(destName)) return;
+    destinationCoverStore.set(destName, {
+      url: entry.url,
+      source: entry.source,
+      ...(entry.originUrl ? { originUrl: entry.originUrl } : {}),
+    });
+  }
+
+  /** 从本地图库挑一张该用户还没用过的封面（同步、零网络） */
+  private pickPooledCover(
+    destination: string,
+    avoidUrls: Set<string>,
+    avoidHashes: Set<string>,
+  ): CoverPoolRecord | null {
+    for (const item of destinationCoverStore.listPool(destination)) {
+      if (avoidUrls.has(item.url)) continue;
+      // 命中目录级升级映射的图会被 302 回主封面，当作不可用
+      if (destinationCoverStore.resolveSuperseded(item.url)) continue;
+      const hash = item.sha256 ?? this.localAssetHash(item.url);
+      if (hash && avoidHashes.has(hash)) continue;
+      return item;
+    }
+    return null;
+  }
+
+  /**
+   * 补齐目的地预置图库：候选池 → 关键词预排序 → VLM 排序 → 并发下载落本地。
+   * 同一个目的地同时只跑一份补库任务；返回本次新增张数。
+   */
+  private async fillDestinationPool(
+    destName: string,
+    center: Coordinates | undefined,
+    attractionNames: string[],
+    target: number,
+  ): Promise<number> {
+    const key = destinationCoverKey(destName);
+    const running = this.poolFillInFlight.get(key);
+    if (running) return running;
+    const task = this.doFillDestinationPool(destName, center, attractionNames, target)
+      .finally(() => this.poolFillInFlight.delete(key));
+    this.poolFillInFlight.set(key, task);
+    return task;
+  }
+
+  private async doFillDestinationPool(
+    destName: string,
+    center: Coordinates | undefined,
+    attractionNames: string[],
+    target: number,
+  ): Promise<number> {
     const t0 = Date.now();
+    const deadline = PlanningService.COVER_POOL_BUILD_DEADLINE_MS;
     try {
-      // ===== 阶段1：候选池（并行，预算内竞速）=====
-      const pool = await this.collectCoverCandidates(destName, center, attractionNames, () =>
-        PlanningService.COVER_DEADLINE_MS - (Date.now() - t0));
-      if (pool.urls.length === 0) return undefined;
+      const existing = destinationCoverStore.listPool(destName);
+      if (existing.length >= target) return 0;
+      const existingOrigins = destinationCoverStore.poolOrigins(destName);
+      const existingHashes = new Set<string>();
+      for (const item of existing) {
+        const hash = item.sha256 ?? this.localAssetHash(item.url);
+        if (hash) existingHashes.add(hash);
+      }
 
-      // ===== 阶段2：关键词预排序 =====
-      const ranked = [...pool.urls].sort(
-        (a, b) => scoreCoverCandidate(b) - scoreCoverCandidate(a),
-      );
-      // 视觉终审名单：预排序前 6 + 网搜风景候选补位（网搜 URL 多为 CDN 缩略
-      // 地址，文件名无关键词可打分，预排序排名天然吃亏；不补位就进不了
-      // VLM 视野，终审选不出真正的风景照）。上限 8 张控制看图开销。
-      const review = ranked.slice(0, 6);
+      // 候选池（进程内 12h 复用）
+      const pool = await this.collectCoverCandidatesCached(destName, center, attractionNames, () =>
+        Math.max(2_000, deadline - (Date.now() - t0)));
+      const candidates = pool.urls.filter((u) => !!u && !existingOrigins.has(u));
+      if (candidates.length === 0) return 0;
+
+      // 关键词预排序 + VLM 排序（VLM 不可用/失败回退关键词序）
+      const ranked = [...candidates].sort((a, b) => scoreCoverCandidate(b) - scoreCoverCandidate(a));
+      const review = ranked.slice(0, 8);
       for (const u of pool.webHits) {
-        if (review.length >= 8) break;
-        if (!review.includes(u)) review.push(u);
+        if (review.length >= 10) break;
+        if (!review.includes(u) && candidates.includes(u)) review.push(u);
       }
+      const vlmOrder = await this.rankCoversWithVlm(destName, review);
+      const ordered = vlmOrder
+        ? [...vlmOrder.filter((u) => candidates.includes(u)), ...ranked.filter((u) => !vlmOrder.includes(u))]
+        : ranked;
 
-      // ===== 阶段3：视觉模型终审（不可用/失败回退预排序第一）=====
-      let winner = ranked[0]!;
-      let source: DestinationCoverSource = 'wikimedia';
-      const vlmPick = await this.rankCoverWithVlm(destName, review);
-      if (vlmPick) {
-        winner = vlmPick;
-        source = 'vlm-pick';
-      }
+      const dirKey = `dest-cover-${destName}-pool`;
+      let added = 0;
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const idx = cursor++;
+          if (idx >= ordered.length) return;
+          if (added >= target - existing.length) return;
+          if (Date.now() - t0 > deadline) return;
+          const candidate = ordered[idx]!;
+          if (existingOrigins.has(candidate)) continue;
+          if (destinationCoverStore.poolOrigins(destName).has(candidate)) continue;
 
-      const local = await travelMediaStore.saveRemoteAsset(`dest-cover-${destName}`, winner, 8_000);
-      const url = local ?? winner;
-      if (!local) this.coverMigrationFailed.add(destName);
-      if (local) destinationCoverStore.registerCoverDir(destName, local);
-      // 旧封面（含 TTL 淘汰的）与本次不同的 → 登记升级映射，历史卡片自动换新
-      if (stale && stale.url !== url) destinationCoverStore.markSuperseded(destName, stale.url);
-      destinationCoverStore.set(destName, { url, source });
-      console.log(
-        `[ImageSearch] 目的地封面「${destName}」: 候选 ${pool.urls.length} 张（网搜风景 ${pool.webHits.length}）` +
-        `${vlmPick ? '，VLM 终审选出' : '，关键词预排序首推'} ${local ? '(已落盘本地)' : '(远程)'} (${Date.now() - t0}ms)`,
-      );
-      return url;
+          const local = await travelMediaStore.saveRemoteAsset(dirKey, candidate, 8_000);
+          const url = local ?? candidate;
+          const hash = local ? this.localAssetHash(local) : null;
+          if (local && hash && (existingHashes.has(hash) || this.poolHasHash(destName, hash))) {
+            this.removeLocalAsset(local);
+            continue;
+          }
+          const vlmIdx = vlmOrder ? vlmOrder.indexOf(candidate) : -1;
+          const source: DestinationCoverSource =
+            vlmIdx >= 0 && vlmIdx < 3
+              ? 'vlm-pick'
+              : (candidate === ranked[0] ? 'wikipedia-lead' : 'wikimedia');
+          const ok = destinationCoverStore.addToPool(destName, {
+            url,
+            originUrl: candidate,
+            ...(hash ? { sha256: hash } : {}),
+            source,
+          });
+          if (!ok) {
+            if (local) this.removeLocalAsset(local);
+            continue;
+          }
+          existingOrigins.add(candidate);
+          if (hash) existingHashes.add(hash);
+          added++;
+          if (existing.length + added >= target) return;
+        }
+      };
+      // 并发下载：首张（target=existing+1）只跑 1 路，图库批量补才开 3 路
+      const concurrency = target - existing.length >= 3 ? 3 : 1;
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      return added;
     } catch (err) {
-      console.warn(`[ImageSearch] 目的地封面「${destName}」解析失败:`, err instanceof Error ? err.message : err);
-      return undefined;
+      console.warn(`[ImageSearch] 目的地图库补库失败「${destName}」:`, err instanceof Error ? err.message : err);
+      return 0;
     }
   }
+
+  /** 图库里是否已有同内容图（补库并发去重用） */
+  private poolHasHash(destination: string, hash: string): boolean {
+    return destinationCoverStore.listPool(destination).some((v) => v.sha256 === hash);
+  }
+
+  /**
+   * 景点实拍兜底：图库候选耗尽时，用本机媒体库里该目的地景点的真实照片补一张。
+   * 同时登记进目的地图库，后续行程可复用。
+   */
+  private pickPoiFallbackCover(
+    destName: string,
+    attractionNames: string[],
+    avoidUrls: Set<string>,
+    avoidHashes: Set<string>,
+  ): string | null {
+    for (const name of attractionNames) {
+      const entry = travelMediaStore.get('attraction', name);
+      for (const img of entry?.images ?? []) {
+        const url = img.url?.trim();
+        if (!url || !url.startsWith('/travel/media/assets/')) continue;
+        if (avoidUrls.has(url) || destinationCoverStore.resolveSuperseded(url)) continue;
+        const hash = this.localAssetHash(url);
+        if (hash && avoidHashes.has(hash)) continue;
+        destinationCoverStore.addToPool(destName, {
+          url,
+          ...(img.originUrl ? { originUrl: img.originUrl } : {}),
+          ...(hash ? { sha256: hash } : {}),
+          source: 'wikimedia',
+        });
+        return url;
+      }
+    }
+    return null;
+  }
+
+  /** 候选池缓存：命中直接复用（同一目的地的第二次及以后规划不重复打外网） */
+  private async collectCoverCandidatesCached(
+    destName: string,
+    center: Coordinates | undefined,
+    attractionNames: string[],
+    remaining: () => number,
+  ): Promise<{ urls: string[]; webHits: string[] }> {
+    const key = destinationCoverKey(destName);
+    const hit = this.coverPoolCache.get(key);
+    if (hit && Date.now() - hit.ts < PlanningService.COVER_POOL_TTL_MS) {
+      return { urls: [...hit.urls], webHits: [...hit.webHits] };
+    }
+    const pool = await this.collectCoverCandidates(destName, center, attractionNames, remaining);
+    if (pool.urls.length > 0) {
+      this.coverPoolCache.set(key, { urls: [...pool.urls], webHits: [...pool.webHits], ts: Date.now() });
+      if (this.coverPoolCache.size > 32) {
+        const oldest = [...this.coverPoolCache.entries()].sort((a, b) => a[1].ts - b[1].ts)[0];
+        if (oldest) this.coverPoolCache.delete(oldest[0]);
+      }
+    }
+    return pool;
+  }
+
+  /** 本地资产 URL → 绝对路径（仅 /travel/media/assets/<dir>/<file> 形态） */
+  private localAssetPath(url: string): string | null {
+    const m = /^\/travel\/media\/assets\/([^/]+)\/([^/]+)$/.exec(url?.trim() ?? '');
+    return m ? travelMediaStore.resolveAssetPath(m[1]!, m[2]!) : null;
+  }
+
+  /** 本地资产内容哈希（远程 URL/读不到返回 null） */
+  private localAssetHash(url: string): string | null {
+    const file = this.localAssetPath(url);
+    if (!file) return null;
+    try {
+      return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    } catch {
+      return null;
+    }
+  }
+
+  /** 该封面内容是否已被 avoid 里的某张卡面用过（同图不同 URL 也算；远程/读不到视为未用过） */
+  private coverContentUsed(url: string, avoid: Set<string>): boolean {
+    const hash = this.localAssetHash(url);
+    if (!hash) return false;
+    return this.assetHashesOf(avoid).has(hash);
+  }
+
+  /** 一组封面里本地资产的哈希集合（远程地址自然跳过） */
+  private assetHashesOf(urls: Iterable<string>): Set<string> {
+    const out = new Set<string>();
+    for (const url of urls) {
+      const hash = this.localAssetHash(url);
+      if (hash) out.add(hash);
+    }
+    return out;
+  }
+
+  /** 删除本地资产文件（重复图的清理入口） */
+  private removeLocalAsset(url: string): void {
+    const file = this.localAssetPath(url);
+    if (!file) return;
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      // 文件已不在 → 视为清理完成
+    }
+  }
+
 
   /**
    * 封面候选池：百科主图（zh/en 全收）+ Wikidata P18 + 地理锚定/文本搜索 +
@@ -6039,7 +6473,7 @@ export class PlanningService {
     center: Coordinates | undefined,
     attractionNames: string[],
     remaining: () => number,
-    maxCandidates = 10,
+    maxCandidates = 16,
   ): Promise<{ urls: string[]; webHits: string[] }> {
     const clean = destName.replace(/[（(].*?[)）]/g, '').trim() || destName;
     const plausible: (info: any, title: string) => boolean = (info, title) =>
@@ -6192,15 +6626,15 @@ export class PlanningService {
   }
 
   /**
-   * 视觉模型终审：把候选封面按顺序看图，选出最适合做「{目的地}」旅游行程卡
-   * 封面的一张。主模型不支持视觉/未配置/超时/失败一律返回 null（调用方回退
-   * 关键词预排序结果）。整体失败绝不抛出。
+   * 视觉模型排序：把候选封面按「适合做 {目的地} 旅游行程卡封面」的程度从高到低
+   * 排序，供本地图库一次预生成多张（不只是挑一张）。主模型不支持视觉/未配置/
+   * 超时/失败一律返回 null（调用方回退关键词预排序）。整体失败绝不抛出。
    *
    * 这道闸是选图质量的最终保证：Commons 文本搜索存在同名污染（如「大理」
    * 命中画家 Salvador Dalí 的作品），关键词打分器识别不了这类语义错误，
    * 只有看图才能拒掉。
    */
-  private async rankCoverWithVlm(destName: string, urls: string[]): Promise<string | null> {
+  private async rankCoversWithVlm(destName: string, urls: string[]): Promise<string[] | null> {
     if (urls.length < 2) return null;
     // 终审通道：主模型有视觉能力直用；无视觉（当前 MiniMax-M3，主链终审恒
     // 缺席——贵阳封面水印图漏网根因之一）降级 SiliconFlow Qwen2.5-VL 侧车，
@@ -6240,14 +6674,18 @@ export class PlanningService {
           type: 'text',
           text:
             `以下是 ${images.length} 张「${destName}」的候选封面照片（按顺序编号 1~${images.length}）。` +
-            '请为旅游行程卡选出最佳封面：最能代表目的地旅游形象（地标/自然风光/城市天际线），构图美观、画面干净；' +
-            '排除普通街景、行政区照片、特写人像、室内、杂乱场景，以及画面中带水印/站标/署名文字的图片。',
+            '请为旅游行程卡把这些照片从最适合到最不适合排序：最能代表目的地旅游形象（地标/自然风光/城市天际线），' +
+            '构图美观、画面干净；排除普通街景、行政区照片、特写人像、室内、杂乱场景，以及画面中带水印/站标/署名文字的图片。',
         },
         ...images.map((img) => ({
           type: 'image_url' as const,
           image_url: { url: `data:${img.mime};base64,${img.base64}` },
         })),
       ];
+      const systemPrompt =
+        '你是旅游内容选图师。用户给出候选照片和目的地名，你只输出 JSON：' +
+        '{"order": [序号...]}。序号是 1 起始的整数，按「最适合做封面」到「最不适合」排序，' +
+        '必须包含全部候选且不重复；不要输出任何其他文字。';
       const client = new OpenAI({
         apiKey,
         baseURL,
@@ -6257,12 +6695,7 @@ export class PlanningService {
       const resp = await client.chat.completions.create({
         model,
         messages: [
-          {
-            role: 'system',
-            content:
-              '你是旅游内容选图师。用户给出候选照片和目的地名，你只输出 JSON：' +
-              '{"best": 序号}。序号是 1 起始的整数，必须是给出的候选之一；不要输出任何其他文字。',
-          },
+          { role: 'system', content: systemPrompt },
           { role: 'user', content },
         ],
         temperature: 0.2,
@@ -6274,32 +6707,42 @@ export class PlanningService {
       auditChatCompletion({
         stage: "travel_plan",
         messages: [
-          {
-            role: "system",
-            content:
-              "你是旅游内容选图师。用户给出候选照片和目的地名，你只输出 JSON：" +
-              '{"best": 序号}。序号是 1 起始的整数，必须是给出的候选之一；不要输出任何其他文字。',
-          },
+          { role: "system", content: systemPrompt },
           { role: "user", content },
         ],
         completion: resp,
         model,
       });
       const raw = (resp.choices?.[0]?.message?.content ?? '').trim();
-      const m = raw.match(/"best"\s*:\s*(\d+)/);
+      const m = raw.match(/"order"\s*:\s*\[([^\]]*)\]/);
       if (!m) {
-        console.info(`[ImageSearch] 封面终审无有效输出（回退预排序）: ${raw.slice(0, 120) || '(空)'}`);
+        console.info(`[ImageSearch] 封面排序无有效输出（回退预排序）: ${raw.slice(0, 120) || '(空)'}`);
         return null;
       }
-      const idx = Number(m[1]) - 1;
-      if (!Number.isInteger(idx) || idx < 0 || idx >= urls.length) {
-        console.info(`[ImageSearch] 封面终审序号越界（回退预排序）: ${m[1]}`);
+      const idxs = m[1]!
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= urls.length)
+        .map((n) => n - 1);
+      if (idxs.length === 0) {
+        console.info(`[ImageSearch] 封面排序序号无效（回退预排序）: ${m[1]}`);
         return null;
       }
-      return urls[idx]!;
+      const seen = new Set<number>();
+      const ordered: string[] = [];
+      for (const idx of idxs) {
+        if (seen.has(idx)) continue;
+        seen.add(idx);
+        ordered.push(urls[idx]!);
+      }
+      // VLM 可能漏掉部分候选：按原顺序补齐，保证排序完整
+      for (let i = 0; i < urls.length; i++) {
+        if (!seen.has(i)) ordered.push(urls[i]!);
+      }
+      return ordered;
     } catch (err) {
       console.info(
-        `[ImageSearch] 封面终审失败（回退预排序）: ${err instanceof Error ? err.message : String(err)}`,
+        `[ImageSearch] 封面排序失败（回退预排序）: ${err instanceof Error ? err.message : String(err)}`,
       );
       return null;
     }

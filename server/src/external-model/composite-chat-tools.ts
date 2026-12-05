@@ -261,7 +261,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       symbols: { type: "string", description: "quote 分支：一般不用传，服务端已从用户原话自动提取全部标的（多个也一次查全）；仅原话无明确标的时才用它兜底，逗号分隔多个" },
       limit: {
         type: "integer",
-        description: "web 返回条数（默认 5）；images 分支为返回张数——服务端已按用户原话自动判定（默认 4 张），一般不用传；仅原话没说张数且需要多于 4 张时才传，最大 8",
+        description: "web 返回条数（默认 5）。images 分支张数只按用户原话判定（没说张数固定 4 张，此参数不生效）",
       },
     },
   },

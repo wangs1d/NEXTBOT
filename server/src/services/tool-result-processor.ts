@@ -1314,9 +1314,9 @@ export function extractMediaCards(
 
   const isVideo = toolName === "search_videos";
   const cards: MediaCardItem[] = [];
-  // 硬上限 8：单 call 不再无限堆图，超过部分直接截断。
-  // LLM 需要更多时应该拆成多个 query 并行搜，由 renderBlocks 自然交错。
-  for (const it of sources.slice(0, 8)) {
+  // 不再硬截断条数：张数由用户原话决定（工具层已按 query 动态解析并取回），
+  // 这里若再按 8 张截断，用户明确要的更多张会在定稿阶段被无声吞掉。
+  for (const it of sources) {
     const title = String(it.title ?? "").trim();
     const thumbnailUrl = String(it.thumbnailUrl ?? "").trim();
     const mediaUrl = String(it.mediaUrl ?? "").trim();

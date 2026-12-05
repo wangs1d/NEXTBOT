@@ -11,6 +11,9 @@ const Set<String> _scheduleReminderTools = <String>{
   "reminder_plan",
   "calendar_create_from_text",
   "calendar_create_task",
+  // 2026-11-11 起日程/提醒复合为单入口 `calendar`（action 分流）：
+  // tool.result 的 toolName 恒为 calendar，不登记会让创建/改期回执落不进本地镜像。
+  "calendar",
 };
 
 /// 服务端节律任务标记（与 server/src/services/schedule-task-service.ts 的 RHYTHM_MARK 对应）。

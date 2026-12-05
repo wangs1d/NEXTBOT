@@ -81,7 +81,12 @@ async function main(): Promise<void> {
     registerCalendarTools(registry, tasks, new ScheduleIntentService(null));
     const context = { sessionId: ACTOR, userId: ACTOR };
     const create = async (text: string): Promise<Record<string, unknown>> => {
-      const reply = await registry.execute("calendar.create", { text, timezone: "Asia/Shanghai" }, context);
+      // 2026-12-05：文案由主 Agent 在同一次调用里给（探针模拟模型参数）。
+      const reply = await registry.execute(
+        "calendar.create",
+        { text, timezone: "Asia/Shanghai", reminderMessage: "到点了，该叫阿哲起床啦" },
+        context,
+      );
       return reply.result as Record<string, unknown>;
     };
     const effect = (tool: string, result: Record<string, unknown>): TurnEffect => ({

@@ -372,6 +372,25 @@ Future<void> _warmMobileBootServices() async {
       debugPrint("[BootWarm] ignored: $e");
     }
   }
+
+  // 数字人静态头像预算（2026-12-05 用户定调）：借系统 splash 这段被同色
+  // 遮住的等待期，把端上抠图模型/任务预热好；本地还没有当前头像 cutout 时，
+  // 直接把图抠完再放行 runApp——进主壳第一帧显示的就是抠好的透明头像，
+  // 不会先露白底，也不用等抠图。
+  //
+  // 超时是硬上限：算不完不阻塞进主壳（后台继续算），用户登录/看 N 光扫
+  // 的那几秒足够补完。
+  try {
+    await DigitalHumanLocalMatte.preload()
+        .timeout(const Duration(seconds: 2));
+  } catch (e) {
+    debugPrint("[BootWarm] matte preload ignored: $e");
+  }
+  try {
+    await DigitalHumanLocalMatte.ensure().timeout(const Duration(seconds: 4));
+  } catch (e) {
+    debugPrint("[BootWarm] matte ensure ignored: $e");
+  }
 }
 
 /// 全局错误兜底：把 Dart/Flutter 侧所有致命错误写入本地日志文件。
@@ -1101,6 +1120,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   }
 
   Future<void> _bootstrap() async {
+    // 数字人静态头像：先把端上抠图模型预热、并检查当前头像是否已有 cutout。
+    // 放在所有 await 之前，避免通知/存储初始化把抠图拖到首帧之后——冷启动
+    // 那一下的白底原图就是这么被拖出来的。
+    if (!kIsWeb) {
+      unawaited(DigitalHumanLocalMatte.preload());
+      unawaited(DigitalHumanLocalMatte.ensure());
+    }
     // 后台保活（2026-11-10 根修）：App 切后台成为 cached 进程后会被系统冻结
     // （进程在、Dart 引擎全线程挂起），WS 心跳停摆 → 主动消息/提醒全部静默
     // 丢失。前台服务进程不参与冻结，主 WS 后台持续在线；必须在启动（前台）
@@ -1426,9 +1452,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
     // 头像的抠图素材，就用打包进 APK 的 Selfie Segmenter 现抠一份落历史
     // ——服务开不开，静态头像都是抠好图的那张，只是不动。
-    if (!kIsWeb) {
-      unawaited(DigitalHumanLocalMatte.ensure());
-    }
+    // 已在 _bootstrap 开头预加载/检查（见函数首行），这里不再重复。
     // 统一使用习惯埋点：开启会话 + 定时心跳/批量上报（幂等，fail-open）。
     unawaited(Analytics.instance.start());
     // 闹钟引擎引导：装载本地闹钟库并全量重排本地精确闹钟（杀进程/重启恢复主路）

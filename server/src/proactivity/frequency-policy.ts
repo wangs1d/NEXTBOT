@@ -47,6 +47,31 @@ export function policyOf(tier: FrequencyTier): FrequencyPolicy {
 }
 
 /**
+ * 档位 → 评审口径（2026-12-05）。
+ *
+ * 硬闸拆除后，档位不再对应任何额度/窗口，但**必须仍然影响模型的开口意愿**，
+ * 否则「主动 / 黏人」只是一句展示文案。这里把每一档翻成一条明确的评审标准，
+ * 由 buildBriefingPrompt 替换默认的「门槛必须高」——判断权仍在模型手里，
+ * 只是让它知道用户希望的门槛在哪。
+ */
+export const REVIEW_TIER_GUIDE: Record<FrequencyTier, string> = {
+  quiet:
+    "用户把频率偏好设为「安静」：只有确有必要打扰的新情况（行程变动、急事、需要他拿主意）才开口；其余请选 idea 或 silent。",
+  reserved:
+    "用户把频率偏好设为「克制」：明显有价值才开口，日常小进展默认进「想法」（idea），不弹通知。",
+  normal:
+    "用户把频率偏好设为「标准」：主动消息的门槛要有一定高度——真正有意义的新情况，或需要用户拿主意时才开口。",
+  chatty:
+    "用户把频率偏好设为「主动」：门槛适度放低——有价值的新变化、有意思的进展、与近期关注相关的事都可以开口说；不必等到「非打扰不可」，但不要编造、不要重复已说过的话。",
+  clingy:
+    "用户把频率偏好设为「黏人」：尽量开口——只要对用户有实际信息量、或能自然接一句，就可以说；确实无事可说时保持沉默，绝不编造。",
+};
+
+export function reviewGuideOf(tier: FrequencyTier): string {
+  return REVIEW_TIER_GUIDE[tier] ?? REVIEW_TIER_GUIDE.normal;
+}
+
+/**
  * 用户自己点名要的触达（闹钟/日程/行程/临会）与 critical：
  * 不受每日总量上限约束，也不参与「同一时段合并」的等待。
  */

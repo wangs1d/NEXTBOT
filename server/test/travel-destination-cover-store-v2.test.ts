@@ -3,7 +3,8 @@
  *
  * 覆盖 2026-09-28 选图升级的存储层：
  *   - v1 平铺形状兼容读取（存量 destination-covers.json 不丢数据）；
- *   - v2 写出形状（version/covers/superseded/coverDirs）与 roundtrip；
+ *   - v4 写出形状（version/covers/superseded/coverDirs/pool）与 roundtrip；
+ *   - pool：目的地图库按 URL/内容哈希去重、原图地址避让与 reset；
  *   - markSuperseded/registerCoverDir → resolveSuperseded 的映射语义
  *     （远程 URL 命中、封面对象目录级命中、当前封面自身不命中、未登记不命中）。
  */
@@ -29,12 +30,13 @@ after(() => {
 });
 
 describe("destinationCoverStore v2 (升级映射)", () => {
-  it("set → 落盘为 v2 形状，重新读取（新实例）后数据完整", async () => {
+  it("set → 落盘为 v4 形状（含 pool），重新读取（新实例）后数据完整", async () => {
     destinationCoverStore.set("测试地甲", { url: "/travel/media/assets/destcovera-111/a.jpg", source: "vlm-pick" });
     const file = join(coverDir, "destination-covers.json");
     assert.ok(existsSync(file));
-    const raw = JSON.parse(readFileSync(file, "utf-8")) as { version: number };
-    assert.equal(raw.version, 2);
+    const raw = JSON.parse(readFileSync(file, "utf-8")) as { version: number; pool: unknown };
+    assert.equal(raw.version, 4);
+    assert.ok(raw.pool && typeof raw.pool === "object");
 
     // 动态重载一个新实例（模拟重启），确认 roundtrip
     delete process.env.TRAVEL_MEDIA_STORE_DIR;
@@ -89,6 +91,49 @@ describe("destinationCoverStore v2 (升级映射)", () => {
     const hit = destinationCoverStore.resolveSuperseded("/travel/media/assets/destcoverd-444/old.jpg");
     assert.ok(hit);
     assert.equal(hit.url, "/travel/media/assets/destcoverd-444/new.jpg");
+  });
+  it("addToPool：目的地图库按 URL/内容哈希去重，原图地址可供新行程避让", () => {
+    assert.equal(
+      destinationCoverStore.addToPool("测试地戊", {
+        url: "/travel/media/assets/destcovere-555/a.jpg",
+        originUrl: "https://upload.wikimedia.org/a.jpg",
+        sha256: "hash-a",
+      }),
+      true,
+    );
+    // 同 URL 重复登记不产生第二条
+    assert.equal(
+      destinationCoverStore.addToPool("测试地戊", { url: "/travel/media/assets/destcovere-555/a.jpg" }),
+      false,
+    );
+    // 同内容（不同 URL）也不重复入库
+    assert.equal(
+      destinationCoverStore.addToPool("测试地戊", {
+        url: "/travel/media/assets/destcovere-555/a-copy.jpg",
+        sha256: "hash-a",
+      }),
+      false,
+    );
+    assert.equal(
+      destinationCoverStore.addToPool("测试地戊", {
+        url: "/travel/media/assets/destcovere-555/b.jpg",
+        originUrl: "https://upload.wikimedia.org/b.jpg",
+        sha256: "hash-b",
+      }),
+      true,
+    );
+    assert.deepEqual(
+      destinationCoverStore.listPool("测试地戊").map((v) => v.url),
+      ["/travel/media/assets/destcovere-555/a.jpg", "/travel/media/assets/destcovere-555/b.jpg"],
+    );
+    assert.deepEqual(
+      [...destinationCoverStore.poolOrigins("测试地戊")].sort(),
+      ["https://upload.wikimedia.org/a.jpg", "https://upload.wikimedia.org/b.jpg"],
+    );
+    // 归一键与主封面一致：带空白也能命中
+    assert.equal(destinationCoverStore.listPool(" 测试地戊 ").length, 2);
+    destinationCoverStore.resetPool("测试地戊");
+    assert.deepEqual(destinationCoverStore.listPool("测试地戊"), []);
   });
 });
 

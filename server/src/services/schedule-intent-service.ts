@@ -4,7 +4,7 @@ import {
   type ScheduleRecurrence,
   type ScheduleTaskCategory,
 } from "./schedule-task-service.js";
-import { extractReminderSubject, isEchoLikeReminderCopy } from "./reminder-copy.js";
+import { extractReminderSubject } from "./reminder-copy.js";
 
 // 展示文案规整已抽到 reminder-copy.ts（createTask 落库闸口共用）；此处按旧出口转发，
 // 既有调用方（测试）不受影响。formatReminderMessage 模板已删除（2026-11-25
@@ -54,9 +54,8 @@ export type ScheduleIntentParseResult =
 
 export class ScheduleIntentService {
   constructor(
+    /** 仅用于解析时间/重复方式（parseByModel）；提醒文案不在这里生成。 */
     private readonly externalChat: ExternalChatProvider | null = null,
-    /** agent 人格正文（agent/SOUL.md → soul-store.buildPersonaPrompt，与主对话同源）。晚绑定可选。 */
-    private readonly personaPrompt: ((sessionId: string) => string | null) | null = null,
   ) {}
 
   /**
@@ -135,11 +134,7 @@ export class ScheduleIntentService {
     const ruleDraft = this.parseByRule(userText, userTimezone, now);
     const tz = userTimezone?.trim() || "Asia/Shanghai";
     if (ruleDraft) {
-      return this.ensureReminderCopy(
-        sessionId,
-        userText,
-        applyRecurrenceFromUserText(userText, ruleDraft, tz),
-      );
+      return withoutCopy(applyRecurrenceFromUserText(userText, ruleDraft, tz));
     }
     // 时间锚定闸（2026-11-15 根修「设置一个闹钟 → 明早 08:00 自动建」）：用户原句里
     // 没有任何可锚定的时刻时，解析模型给出的 runAt 只能是它替用户编的默认值。
@@ -147,281 +142,15 @@ export class ScheduleIntentService {
     if (!hasStatedTimeAnchor(userText)) return null;
     const modelDraft = await this.parseByModel(sessionId, userText, userTimezone);
     if (!modelDraft) return null;
-    return this.ensureReminderCopy(
-      sessionId,
-      userText,
+    // 文案只由主 Agent 写：解析器（内部小调用）即使顺手写了 shortTitle/
+    // reminderMessage 也丢弃——这里只输出时间/事项结构，不产出展示口吻。
+    return withoutCopy(
       applyRecurrenceFromUserText(
         userText,
         backfillDurationFromUserText(userText, modelDraft),
         tz,
       ),
-      true,
     );
-  }
-
-  /**
-   * 提醒展示文案的生成权在模型（2026-11-25 用户定调：不硬编码口吻，文案受
-   * agent 人格/记忆影响）。文案已干净（非回声、字段齐全）直接用；缺省/回声
-   * 时请模型转写（人格注入）。模型不可用/失败 → 不造口吻：reminderMessage
-   * 留空（到点展示端落 description/shortTitle 中性字段），shortTitle 用
-   * extractReminderSubject 的中性事项词。
-   */
-  private async ensureReminderCopy(
-    sessionId: string,
-    userText: string,
-    draft: ScheduleDraft,
-    fromModel = false,
-  ): Promise<ScheduleDraft> {
-    if (draft.kind !== "reminder") return draft;
-    if (this.isCleanReminderCopy(draft)) return draft;
-    if (this.externalChat?.isEnabled()) {
-      const rewritten = await this.rewriteCopyByModel(sessionId, userText);
-      if (rewritten) {
-        return {
-          ...draft,
-          shortTitle: rewritten.shortTitle ?? draft.shortTitle,
-          reminderMessage: rewritten.reminderMessage ?? draft.reminderMessage,
-        };
-      }
-    }
-    // 模型缺位：回声/空文案一律置空，绝不模板包装
-    const message = draft.reminderMessage?.trim() ?? "";
-    const short = draft.shortTitle?.trim() ?? "";
-    const subject = extractReminderSubject(userText);
-    return {
-      ...draft,
-      shortTitle:
-        short && !isEchoLikeReminderCopy(short)
-          ? short
-          : subject === "到点提醒"
-            ? undefined
-            : subject,
-      reminderMessage:
-        message && !isEchoLikeReminderCopy(message) ? message : undefined,
-    };
-  }
-
-  private isCleanReminderCopy(draft: ScheduleDraft): boolean {
-    const message = draft.reminderMessage?.trim() ?? "";
-    const short = draft.shortTitle?.trim() ?? "";
-    return (
-      message.length > 0 &&
-      short.length > 0 &&
-      !isEchoLikeReminderCopy(message) &&
-      !isEchoLikeReminderCopy(short)
-    );
-  }
-
-  /**
-   * 公开改写入口（calendar.create 结构化路径 / batch_create 用，2026-12-05 用户定调）：
-   * 不带 text 的创建路径里模型自填字段同样可能缺失或回声，文案生成权统一收敛到
-   * 模型——缺失/回声时请模型按人格转写一次；文案已干净直接返回（不浪费调用）。
-   * 模型缺位/失败时只保留干净字段、回声置空（落库闸口与展示端中性兜底）。
-   */
-  async ensureReminderCopyForFields(
-    sessionId: string,
-    userText: string,
-    fields: { shortTitle?: string; reminderMessage?: string },
-  ): Promise<{ shortTitle?: string; reminderMessage?: string }> {
-    const message = fields.reminderMessage?.trim() ?? "";
-    const short = fields.shortTitle?.trim() ?? "";
-    if (
-      message.length > 0 &&
-      short.length > 0 &&
-      !isEchoLikeReminderCopy(message) &&
-      !isEchoLikeReminderCopy(short)
-    ) {
-      return fields;
-    }
-    if (this.externalChat?.isEnabled()) {
-      const rewritten = await this.rewriteCopyByModel(sessionId, userText);
-      if (rewritten) {
-        return {
-          shortTitle:
-            rewritten.shortTitle ??
-            (short && !isEchoLikeReminderCopy(short) ? fields.shortTitle : undefined),
-          reminderMessage:
-            rewritten.reminderMessage ??
-            (message && !isEchoLikeReminderCopy(message) ? fields.reminderMessage : undefined),
-        };
-      }
-    }
-    return {
-      shortTitle: short && !isEchoLikeReminderCopy(short) ? fields.shortTitle : undefined,
-      reminderMessage: message && !isEchoLikeReminderCopy(message) ? fields.reminderMessage : undefined,
-    };
-  }
-
-  /**
-   * 批量改写入口（batch_create）：N 条事项合并成**一次**小调用（逐条调会拖慢
-   * 课表导入），只对缺失/回声的条目请求转写，干净条目原样返回。失败时全部
-   * 原样返回（落库闸口兜底置空）。
-   */
-  async ensureBatchReminderCopy(
-    sessionId: string,
-    userText: string,
-    items: Array<{ description: string; shortTitle?: string; reminderMessage?: string }>,
-  ): Promise<Array<{ shortTitle?: string; reminderMessage?: string }>> {
-    const dirtyIndexes: number[] = [];
-    const out = items.map((it) => ({
-      shortTitle: it.shortTitle?.trim() || undefined,
-      reminderMessage: it.reminderMessage?.trim() || undefined,
-    }));
-    items.forEach((it, i) => {
-      const message = out[i]!.reminderMessage ?? "";
-      const short = out[i]!.shortTitle ?? "";
-      if (
-        message.length === 0 ||
-        short.length === 0 ||
-        isEchoLikeReminderCopy(message) ||
-        isEchoLikeReminderCopy(short)
-      ) {
-        dirtyIndexes.push(i);
-      }
-    });
-    if (dirtyIndexes.length === 0) return out;
-    if (!this.externalChat?.isEnabled()) {
-      // 模型缺位：回声置空，保留干净字段
-      for (const i of dirtyIndexes) {
-        const message = out[i]!.reminderMessage ?? "";
-        const short = out[i]!.shortTitle ?? "";
-        out[i] = {
-          shortTitle: short && !isEchoLikeReminderCopy(short) ? short : undefined,
-          reminderMessage: message && !isEchoLikeReminderCopy(message) ? message : undefined,
-        };
-      }
-      return out;
-    }
-    const rewritten = await this.rewriteBatchCopyByModel(
-      sessionId,
-      userText,
-      dirtyIndexes.map((i) => ({ index: i, description: items[i]!.description })),
-    );
-    for (const i of dirtyIndexes) {
-      const one = rewritten.get(i);
-      const message = out[i]!.reminderMessage ?? "";
-      const short = out[i]!.shortTitle ?? "";
-      out[i] = {
-        shortTitle:
-          one?.shortTitle ??
-          (short && !isEchoLikeReminderCopy(short) ? short : undefined),
-        reminderMessage:
-          one?.reminderMessage ??
-          (message && !isEchoLikeReminderCopy(message) ? message : undefined),
-      };
-    }
-    return out;
-  }
-
-  /** 批量转写子调用：一次请求 N 条事项的成对文案，按 index 回填。 */
-  private async rewriteBatchCopyByModel(
-    sessionId: string,
-    userText: string,
-    entries: Array<{ index: number; description: string }>,
-  ): Promise<Map<number, { shortTitle?: string; reminderMessage?: string }>> {
-    const result = new Map<number, { shortTitle?: string; reminderMessage?: string }>();
-    if (!this.externalChat?.isEnabled() || entries.length === 0) return result;
-    const persona = this.personaPrompt?.(sessionId)?.trim();
-    const lines = entries.map((e) => `${e.index}. ${e.description}`);
-    const prompt = [
-      persona ? `【你的说话人格】\n${persona}\n` : null,
-      "你是提醒文案助手。下面是批量导入的多条提醒事项（编号是数组下标）。",
-      "请给每条写出到点时展示的两条文案，用助手（agent）主动提醒用户的口吻，受上面人格影响：",
-      '1. reminderMessage：到点推送文案，像助手在身边催用户去做这件事；不复述事项原文，不出现「提醒我」「喊醒我」类指令词，不带任何时间表述（时刻会单独展示）。',
-      "2. shortTitle：不超过 8 字的纯事项短标题，无指令词、无时间词、无标点。",
-      '只返回 JSON，不要输出 markdown 或解释：{"items":[{"index":0,"shortTitle":"...","reminderMessage":"..."}]}，items 必须覆盖全部给定编号。',
-      `用户当时的原话（仅供理解语境）：${userText || "（无）"}`,
-      "事项列表：",
-      ...lines,
-    ]
-      .filter((line): line is string => line !== null)
-      .join("\n");
-    try {
-      const text = await this.externalChat.streamCompletion(
-        `schedule_copy_batch:${sessionId}`,
-        { text: prompt },
-        () => {},
-        undefined,
-        this.internalStreamOpts("schedule_copy_batch"),
-      );
-      const json = safeParseJsonObject(text);
-      const arr = Array.isArray(json?.items) ? (json!.items as Array<Record<string, unknown>>) : [];
-      for (const one of arr) {
-        const idx = Number(one.index);
-        if (!Number.isInteger(idx) || !entries.some((e) => e.index === idx)) continue;
-        const reminderMessage = String(one.reminderMessage ?? "").trim();
-        const shortTitle = String(one.shortTitle ?? "").trim();
-        result.set(idx, {
-          shortTitle: shortTitle && !isEchoLikeReminderCopy(shortTitle) ? shortTitle : undefined,
-          reminderMessage:
-            reminderMessage && !isEchoLikeReminderCopy(reminderMessage) ? reminderMessage : undefined,
-        });
-      }
-    } catch (e) {
-      console.warn(
-        `[schedule_copy_batch] 批量转写失败 session=${sessionId}: ${e instanceof Error ? e.message : String(e)}`,
-      );
-    }
-    return result;
-  }
-
-  /** 请模型把用户原句转写成到点时 agent 口吻的提醒文案（单次小调用，人格注入）。 */
-  private async rewriteCopyByModel(
-    sessionId: string,
-    userText: string,
-  ): Promise<{ shortTitle?: string; reminderMessage?: string } | null> {
-    if (!this.externalChat?.isEnabled()) return null;
-    // 人格正文（agent/SOUL.md → buildPersonaPrompt，与主对话/SpeechHub 同源）：
-    // 文案用 agent 自己的嗓子写；缺省时退化为中立的助手口吻指令。
-    const persona = this.personaPrompt?.(sessionId)?.trim();
-    const prompt = [
-      persona ? `【你的说话人格】\n${persona}\n` : null,
-      "你是提醒文案助手。用户让助手到点提醒自己做一件事，下面是用户原句。",
-      "请把它转写成到点时展示的两条文案，用助手（agent）主动提醒用户的口吻，受上面人格影响：",
-      '1. reminderMessage：到点推送文案，像助手在身边催用户去做这件事，如「到点了，快去游泳吧」「时间到了，该吃药啦」；不复述用户原句，不出现「提醒我」「喊醒我」类指令词，不带任何时间表述（时刻会单独展示），不把用户对助手的称呼写进文案。',
-      "2. shortTitle：不超过 8 字的纯事项短标题（如「去游泳」），无指令词、无时间词、无标点。",
-      "只返回 JSON，不要输出 markdown 或解释：{\"shortTitle\":\"...\",\"reminderMessage\":\"...\"}",
-      `用户原句：${userText}`,
-    ]
-      .filter((line): line is string => line !== null)
-      .join("\n");
-    try {
-      const text = await this.externalChat.streamCompletion(
-        // 独立会话键：内部子调用不得复用主聊天线程（见 internalStreamOpts 注释）。
-        `schedule_copy:${sessionId}`,
-        { text: prompt },
-        () => {
-          // 后台转写，不需要流式回传。
-        },
-        undefined,
-        this.internalStreamOpts("schedule_copy"),
-      );
-      const json = safeParseJsonObject(text);
-      if (!json) {
-        // 转写失败要有痕迹（live 排查依赖）：glm 系偶发 content=empty 只有 reasoning
-        console.warn(
-          `[schedule_copy] 转写失败(解析为空) session=${sessionId} resp=${text.slice(0, 120)}`,
-        );
-        return null;
-      }
-      const reminderMessage = String(json.reminderMessage ?? "").trim();
-      if (!reminderMessage || isEchoLikeReminderCopy(reminderMessage)) {
-        console.warn(
-          `[schedule_copy] 转写结果不可用(空/回声) session=${sessionId} reminderMessage=${JSON.stringify(reminderMessage.slice(0, 60))}`,
-        );
-        return null;
-      }
-      const shortTitle = String(json.shortTitle ?? "").trim();
-      return {
-        shortTitle: shortTitle && !isEchoLikeReminderCopy(shortTitle) ? shortTitle : undefined,
-        reminderMessage,
-      };
-    } catch (e) {
-      console.warn(
-        `[schedule_copy] 转写调用失败 session=${sessionId}: ${e instanceof Error ? e.message : String(e)}`,
-      );
-      return null;
-    }
   }
 
   private async parseByModel(
@@ -454,14 +183,13 @@ export class ScheduleIntentService {
       "recurrence 规则：仅当用户明确说出「每天/每日/每周/每年」等重复词时用 daily、weekly 或 yearly；明确单次（仅一次/明天/今天/后天）用 none。",
       "若只有时刻与提醒事项、未说明单次或每天/每周/每年，返回 {\"ok\":false,\"reason\":\"needs_recurrence\"}，不要猜测 recurrence。",
       "若用户句子里没有给出任何可锚定的时间（既无相对时间如「十分钟后」，也无钟点如「八点/08:00」，也无日期+钟点），返回 {\"ok\":false,\"reason\":\"needs_time\"}，绝对不要替用户假设或补一个默认时刻。",
-      "若用户要「天气/气温/穿衣/带伞」类定时简报，kind 用 weather_brief，不要填 reminderMessage 或 action。",
+      "若用户要「天气/气温/穿衣/带伞」类定时简报，kind 用 weather_brief，不要填 action。",
       "category：行程/正事用 itinerary；喝水/睡觉/锻炼等生活琐事用 trivia（照常提醒，不进今日安排）；不确定用 itinerary。",
       "JSON 结构：",
       "{",
       '  "ok": true,',
       '  "task": {',
-      '    "title": "完整标题，如「记得提醒我3点吃药」（可选；reminder 可不填，由 reminderMessage 自动生成）",',
-      '    "shortTitle": "简洁展示标题，用于「今日安排」紧凑列表：去掉时间与「记得/提醒我/帮我/给我」等指令词，只保留核心事项，如「记得提醒我3点吃药」→「吃药」；用户对助手的称呼（如「小弟」「老哥」）不是事项，也要去掉。必须是干净的事项词（≤12字），出现时间词/指令词/悬空的「的」开头都算错；不要复述原句。reminder 必填，其他类型与 title 相同或更短（可选)",',
+      '    "title": "完整标题（weather_brief/action 必填；reminder 不填）",',
       '    "description": "用户原句",',
       '    "kind": "reminder|action|weather_brief",',
       '    "category": "itinerary|trivia",',
@@ -470,7 +198,6 @@ export class ScheduleIntentService {
       '    "durationMinutes": "事件时长（分钟，整数，可选）。用户说了起止时间（如「9点到10点半开会」→ 90）或明确时长（「开会1小时」→ 60）时必须填写；只说「X点提醒我做某事」没有时长概念时省略",',
       '    "location": "事件地点（可选）。用户说了具体地点（如「去协和医院看牙」「首都机场T3」）就填；据此估算路程并安排提前提醒；没说地点就不填",',
       '    "remindBeforeMinutes": "提前量提醒（分钟数组，可选）。仅当用户明确说出提前量（如「提前15分钟提醒我开会」→ [15]）时填写；用户没说就省略——提前量由服务端按事项时间/重要程度/地点决定，不要替用户默认填 [15]",',
-      '    "reminderMessage": "到点时展示给用户的友好提醒，如「该吃药啦！记得按时服药」而非「喊我睡觉」或「睡觉」；不要把用户对助手的称呼（如「小弟」）写进文案（仅 reminder）。禁止复述用户原句（「11点提醒我吃饭」这类回声是错的），禁止带时间表述——到点时刻会单独展示，文案只说事本身",',
       '    "action": { "url": "https://...", "method": "POST", "body": {} }',
       "  }",
       "}",
@@ -529,9 +256,7 @@ export class ScheduleIntentService {
       };
     }
     if (isReminderIntent(normalized)) {
-      const reminderText = extractReminderSubject(normalized);
       return {
-        shortTitle: reminderText === "到点提醒" ? undefined : reminderText,
         description: normalized,
         kind: "reminder",
         // 规则路径没有 LLM，用保守关键词兜底识别琐事（宁漏勿误：漏判只是多展示一条，误判会藏掉正事）
@@ -540,12 +265,20 @@ export class ScheduleIntentService {
         recurrence,
         durationMinutes,
         remindBeforeMinutes: parseRemindBeforeFromUserText(normalized),
-        // 文案只由模型写（2026-11-25 定调）：规则路径不预设 reminderMessage，
-        // ensureReminderCopy 会请模型按人格转写；模型缺位时留空走中性展示。
+        // 文案只由主 Agent 写：解析层不预设 shortTitle/reminderMessage。
       };
     }
     return null;
   }
+}
+
+/**
+ * 展示文案只由主 Agent 写（2026-12-05 用户定调）：解析层只回答时间/事项结构，
+ * 解析模型即使顺手产出了 shortTitle/reminderMessage 也在此丢弃。
+ */
+function withoutCopy(draft: ScheduleDraft): ScheduleDraft {
+  const { shortTitle: _short, reminderMessage: _message, ...rest } = draft;
+  return rest;
 }
 
 /** 规则路径（无 LLM）的琐事兜底识别：仅命中明确的自我照顾类措辞才判 trivia。 */
@@ -664,8 +397,8 @@ function validateDraft(input: unknown): ScheduleDraft | null {
     return { title, shortTitle, description, kind: "weather_brief", category, runAt: runAtDate.toISOString(), recurrence, cronExpression };
   }
   if (kind === "reminder") {
-    // reminderMessage 缺省不回填 description（那等于构造性回声）：留空交给
-    // ensureReminderCopy 统一补齐（模型转写优先，正则兜底）。
+    // 解析器不产出展示文案：shortTitle/reminderMessage 即使出现也会被
+    // withoutCopy 丢弃，文案统一由主 Agent 在同一次工具调用里给。
     const reminderMessage = String(v.reminderMessage ?? "").trim() || undefined;
     return {
       description,

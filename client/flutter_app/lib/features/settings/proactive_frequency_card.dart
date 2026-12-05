@@ -171,12 +171,7 @@ class _ProactiveFrequencyCardState extends State<ProactiveFrequencyCard> {
             const SizedBox(height: 10),
             Text(selected.$3, style: sub),
             const SizedBox(height: 12),
-            Text(
-              "这一档只是你希望它多主动的偏好，不是硬性上限：后台扫到的东西都会交给它判断——"
-              "真值得说就说，不值得就保持安静。同一句话不会重复发；"
-              "闹钟、日程提醒和紧急消息不受这里影响。",
-              style: sub,
-            ),
+            Text("这一档只是你希望它多主动的偏好。", style: sub),
           ],
         ),
       ),

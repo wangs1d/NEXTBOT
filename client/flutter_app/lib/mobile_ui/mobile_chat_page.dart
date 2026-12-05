@@ -30,6 +30,7 @@ import "../features/chat/followup_bubbles.dart";
 import "../features/chat/voice_message_bubble.dart";
 import "../features/settings/settings_page.dart";
 import "mobile_agent_home_page.dart";
+import "mobile_agent_status_badge.dart";
 import "mobile_attach_panel.dart";
 import "mobile_chat_controller.dart";
 import "mobile_theme.dart";
@@ -43,6 +44,9 @@ const double _kMobileTopBarHeight = 128;
 
 /// 顶栏数字人圆框直径：与桌面端浮层同尺寸（78），保证两端同一个形象观感。
 const double _kMobileDigitalHumanSize = 78;
+
+/// 思考状态条左缘距屏幕左缘的缩进：与消息气泡左缘（列表 padding 16）左对齐。
+const double _kAgentStatusInset = 16;
 
 /// 连接横幅的展示态（纯函数，便于单测锁死「首连不报断开」）。
 ///
@@ -185,7 +189,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         preferredSize: const Size.fromHeight(_kMobileTopBarHeight),
         child: SelectedBuilder(
           listenable: _controller,
-          select: () => (_controller.isSideChatActive, _controller.activeSideTitle, _controller.activityLabel),
+          select: () => (_controller.isSideChatActive, _controller.activeSideTitle),
           builder: (context, _) => _buildTopBar(context, p),
         ),
       ),
@@ -216,6 +220,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
               },
             ),
           ),
+          // 独立组件：思考/干活状态条长在消息区与输入栏之间，不进输入栏容器。
+          _buildAgentStatusBadge(),
           SelectedBuilder(
             listenable: _controller,
             select: () => (_controller.errorMessage, _controller.isPlanFlowActive, _controller.isSideChatActive),
@@ -503,9 +509,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// - 旁聊顶栏此前只有头像、胶囊里放的是旁聊标题（新旁聊时干脆只剩头像），
   ///   没有 agent 名字组件——现在主聊/旁聊统一：胶囊恒显 agent 名字。
   ///   旁聊标题不再展示（2026-12-04 用户明确：旁聊标题不需要显示）。
-  /// - 思考文案（activityLabel）不再顶掉名字（旧口径 `activityLabel ?? 名字`
-  ///   会把名字整条隐藏），改为**同一个组件内挂在名字下方**的一行小字；
-  ///   没有思考文案时不渲染小字，头像+名字原样。
+  /// - 思考/干活文案 2026-12-05 起回到输入框上方的状态条，顶栏不再挂小字。
   Widget _buildTitle(BuildContext context) {
     return ValueListenableBuilder<String?>(
       valueListenable: AgentNameStore.instance.name,
@@ -513,10 +517,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
         final String agentName = (storeName ?? widget.agentName ?? "").trim();
         // 名字胶囊恒显 agent 名字（主聊/旁聊一致）；store 尚未灌值时
         // 短暂为空 → 只剩头像，名字灌值后即出现。
+        // 2026-12-05 用户明确：思考/干活文案回到输入框上方（状态条），
+        // 顶栏只留头像+名字，不再在名字下方挂小字。
         final String title = agentName;
-        // 名字下方的小字：只承载思考文案（activityLabel），不再顶掉名字；
-        // 没在思考/干活时为 null → 不渲染，外观保持原样。
-        final String? statusText = _controller.activityLabel;
         // 2026-12-04 用户明确：只要在对话界面（主聊 / 旁聊、agent 思考与否），
         // 点数字人头像框都进 Agent 专属页——旁聊与主会话是同一个 agent，
         // 页面同源，不需要任何前置条件。
@@ -535,19 +538,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
             ),
           ),
         );
-        if (title.isEmpty && statusText == null) return avatar;
+        if (title.isEmpty) return avatar;
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             avatar,
             const SizedBox(height: 2),
-            if (title.isNotEmpty) MobileTopAgentName(title: title, onTap: onTap),
-            if (statusText != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 3),
-                child: TopStatusLine(
-                    text: statusText, palette: MobileTheme.of(context)),
-              ),
+            MobileTopAgentName(title: title, onTap: onTap),
           ],
         );
       },
@@ -1745,6 +1742,58 @@ class _MobileChatPageState extends State<MobileChatPage> {
   void _openProactiveFrequencySettings() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+    );
+  }
+
+  /// Agent 状态条（思考链浮标）：**独立组件**，长在消息区与输入栏之间，
+  /// 不嵌进输入栏容器、不与输入框连体。
+  ///
+  /// 文案裁决在控制器（`activityLabel`），这里只管「什么时候出现 / 淡入淡出」：
+  /// 空闲时高度收回到 0（不留空白），干活时撑开一条状态带、淡入；文案变化原地
+  /// 更新，不重建整块（避免闪）。2026-12-05 用户明确：只保留文案，去掉白色表情球。
+  Widget _buildAgentStatusBadge() {
+    return ListenableBuilder(
+      listenable: _controller,
+      builder: (BuildContext context, Widget? _) {
+        final String? label = _controller.activityLabel;
+        final bool live = label != null;
+        return AnimatedSize(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+          // 底对齐 + 不裁剪：收起/展开时状态条底部始终贴住输入框上边、整块向上
+          // 长出来或沉回去，中途不会被剪掉半截。
+          alignment: Alignment.bottomLeft,
+          clipBehavior: Clip.none,
+          // 底部间距也随状态归零：空闲时这条带子的高度必须是 0，
+          // 否则输入框上会常驻一道空隙。
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: _kAgentStatusInset,
+              bottom: live ? 10 : 0,
+            ),
+            // 靠左钉住：Column 交叉轴默认居中，不套 Align 会把文案推到屏幕中间。
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 200),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                transitionBuilder:
+                    (Widget child, Animation<double> animation) =>
+                        FadeTransition(opacity: animation, child: child),
+                child: live
+                    ? MobileAgentStatusBadge(
+                        key: const ValueKey<String>("agent-status-live"),
+                        label: label,
+                        percent: _controller.agentStatusPercent,
+                      )
+                    : const SizedBox.shrink(
+                        key: ValueKey<String>("agent-status-idle")),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

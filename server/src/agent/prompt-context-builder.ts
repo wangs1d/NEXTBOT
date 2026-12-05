@@ -740,10 +740,12 @@ export class PromptContextBuilder {
     // followUpAnchor 追问场景扩容：180 → 400 字，增加指代消解线索
     const followUpAnchorLimit = followUpTurn ? 400 : 180;
     const compactFollowUpAnchor = compactPromptBlock(followUpAnchor, followUpAnchorLimit);
-    // extended（schedule_query 7 天视野 5 条 + 引用纪律脚注）行更长，预算放宽，防截断
+    // extended（schedule_query 7 天视野 5 条 + 引用纪律脚注）行更长，预算放宽，防截断。
+    // 2026-12-05：行尾补 taskId、加使用纪律后普通档也常超 400 字——截断会把
+    // id= 与「不要主动播报」的约束一起切掉，直接放大原问题，所以两档统一放宽。
     const compactScheduleSnapshot = compactPromptBlock(
       scheduleSnapshot,
-      turnUnderstanding?.scheduleQuery === true ? 700 : 400,
+      turnUnderstanding?.scheduleQuery === true ? 900 : 700,
     );
     const compactTravelState = compactPromptBlock(travelState, 300);
     // 手机端对话式首启引导（2026-11-07）优先：账号级状态机给出「该接哪一步」

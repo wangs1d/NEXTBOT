@@ -214,10 +214,14 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
 
   /// 静态兜底图（2026-12-05 用户定调：只用本地历史头像，不内置人物图）。
   ///
+  /// 顺序（2026-12-05 第二次定调：头像必须先出来，不能为了等抠图留空）：
   /// 1. 当前头像抠好的透明 cutout（首选，与实时层同构图，打开面板零跳变）；
-  /// 2. 当前头像原图（抠图还没完成时先显示当前选中的，不拿旧头像顶替）；
-  /// 3. 最近一张历史头像（有 cutout 用 cutout，没有就用历史原图）；
-  /// 4. 都没有 → 空态，等连上数字人服务后从服务端收下当前头像。
+  /// 2. 最近一张历史头像的**真 cutout**；
+  /// 3. 当前/历史原图——先上屏，端上抠好后自动无缝替换成 cutout；
+  /// 4. 都没有 → 空态（等用户设置头像或服务同步）。
+  ///
+  /// 原图只作为「立刻可见」的过渡：本地抠图通常几百毫秒内完成，cutout
+  /// 落盘后 store 会通知重建，用户几乎看不到白底过程。
   ///
   /// 历史素材全部保存在本机（`avatar-history/` + 按哈希常驻的 cutout），
   /// 数字人服务没开也能显示用户自己的头像，只是不会动。
@@ -241,11 +245,11 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
         errorBuilder: (_, __, ___) => const SizedBox.shrink(),
       );
     }
-    // 当前头像原图：优先于历史素材，避免「刚换完头像却显示上一个」。
-    final File? customFile = customPath == null ? null : File(customPath);
-    if (customFile != null && customFile.existsSync()) {
+    final File? historyFile =
+        historyCutoutPath == null ? null : File(historyCutoutPath);
+    if (historyFile != null && historyFile.existsSync()) {
       return Image.file(
-        customFile,
+        historyFile,
         width: width,
         height: height,
         fit: BoxFit.cover,
@@ -254,13 +258,14 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
         errorBuilder: (_, __, ___) => const SizedBox.shrink(),
       );
     }
-    // 历史头像：store 已按「原图哈希」解析成对应的 cutout（没有 cutout
-    // 时直接给原图路径），这里只负责显示。
-    final File? historyFile =
-        historyCutoutPath == null ? null : File(historyCutoutPath);
-    if (historyFile != null && historyFile.existsSync()) {
+    // 原图过渡：当前头像优先，其次最近一张历史原图。先让头像出来，
+    // 抠图结果落盘后 store 推送新的 cutoutPath，这里自动切走。
+    final String? rawPath =
+        customPath ?? DigitalHumanAvatarStore.instance.fallbackSourcePath.value;
+    final File? rawFile = rawPath == null ? null : File(rawPath);
+    if (rawFile != null && rawFile.existsSync()) {
       return Image.file(
-        historyFile,
+        rawFile,
         width: width,
         height: height,
         fit: BoxFit.cover,

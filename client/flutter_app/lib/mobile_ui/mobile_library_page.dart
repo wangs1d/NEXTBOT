@@ -671,6 +671,7 @@ class _LibItem {
     this.planId = "",
     this.noteId = "",
     this.coverUrl = "",
+    this.destination = "",
   });
 
   factory _LibItem.fromFile(Map<String, dynamic> f) {
@@ -737,6 +738,7 @@ class _LibItem {
       source: bits.isEmpty ? "行程规划" : bits.join(" · "),
       planId: t["planId"]?.toString() ?? "",
       coverUrl: t["coverImage"]?.toString() ?? "",
+      destination: dest,
     );
   }
 
@@ -758,6 +760,9 @@ class _LibItem {
 
   /// 行程封面（可为 `/agent/travel-media/...` 相对地址）。
   final String coverUrl;
+
+  /// 行程目的地（封面缺失时按目的地活取景点图）。
+  final String destination;
 
   static String _fmt(DateTime t) {
     final String mm = t.month.toString().padLeft(2, "0");
@@ -829,6 +834,8 @@ class _GroupCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final List<_LibItem> photos = group.photos.take(3).toList(growable: false);
+    // 行程卡面图：优先展示目的地代表性景点照，不再用类型色块占位。
+    final _LibItem? travelCover = _travelCoverItem(group);
     return InkWell(
       borderRadius: BorderRadius.circular(14),
       onTap: onTap,
@@ -841,12 +848,18 @@ class _GroupCard extends StatelessWidget {
         ),
         child: Row(
           children: [
-            // 缩略图区：1~3 张并排；纯文件/笔记对话用类型色块兜底
+            // 缩略图区：1~3 张并排；行程卡用目的地景点图；其余用类型色块兜底
             SizedBox(
               width: 116,
               height: 76,
               child: photos.isEmpty
-                  ? _iconTile()
+                  ? (travelCover != null
+                      ? _TravelCoverTile(
+                          coverUrl: travelCover.coverUrl,
+                          destination: travelCover.destination,
+                          fallback: _iconTile(),
+                        )
+                      : _iconTile())
                   : Row(
                       children: [
                         for (int i = 0; i < photos.length; i++)
@@ -909,6 +922,18 @@ class _GroupCard extends StatelessWidget {
     );
   }
 
+  /// 组内可用于卡面的行程条目：有烤入封面或至少知道目的地（可活取封面）。
+  static _LibItem? _travelCoverItem(_LibGroup group) {
+    for (final _LibItem item in group.items) {
+      if (item.type == _LibType.travel &&
+          (item.coverUrl.trim().isNotEmpty ||
+              item.destination.trim().isNotEmpty)) {
+        return item;
+      }
+    }
+    return null;
+  }
+
   Widget _iconTile() {
     final _LibItem? first = group.items.isEmpty ? null : group.items.first;
     final Color color = first == null ? const Color(0xFF9B7BDE) : _typeColor(first.type);
@@ -922,6 +947,80 @@ class _GroupCard extends StatelessWidget {
         first == null ? Icons.folder_outlined : _typeIcon(first.type),
         size: 30,
         color: color.withValues(alpha: 0.8),
+      ),
+    );
+  }
+}
+
+/// 行程卡卡面：展示目的地代表性景点照（服务端视觉终审选出的真实景区图）。
+///
+/// 优先用行程上烤入的封面（经升级映射自动换新）；封面缺失时按目的地向
+/// 服务端活取当前封面。都拿不到才退回类型色块——不再拿纯色占位冒充景点图。
+class _TravelCoverTile extends StatefulWidget {
+  const _TravelCoverTile({
+    required this.coverUrl,
+    required this.destination,
+    required this.fallback,
+  });
+
+  final String coverUrl;
+  final String destination;
+  final Widget fallback;
+
+  @override
+  State<_TravelCoverTile> createState() => _TravelCoverTileState();
+}
+
+class _TravelCoverTileState extends State<_TravelCoverTile> {
+  /// 卡面解码宽度（物理像素）：96~116pt 宽在 3~4 倍屏上约 350~460px，
+  /// 480 保证景点图足够锐利；不按原图解码避免列表把内存吃满。
+  static const int _coverCacheWidth = 480;
+
+  String _url = "";
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TravelCoverTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.coverUrl != widget.coverUrl ||
+        oldWidget.destination != widget.destination) {
+      _resolve();
+    }
+  }
+
+  void _resolve() {
+    final String raw = widget.coverUrl.trim();
+    _url = raw.isEmpty ? "" : resolveTravelMediaUrl(raw);
+    if (_url.isEmpty && widget.destination.trim().isNotEmpty) {
+      unawaited(_loadLiveCover());
+    }
+  }
+
+  /// 封面缺失（早期行程）：按目的地取服务端封面库当前值。
+  Future<void> _loadLiveCover() async {
+    final String? live = await TravelLiveCover.fetch(widget.destination);
+    if (!mounted || live == null || live.isEmpty) return;
+    setState(() => _url = live);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_url.isEmpty) return widget.fallback;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: CachedMediaImage(
+        url: _url,
+        fit: BoxFit.cover,
+        width: double.infinity,
+        height: double.infinity,
+        cacheWidth: _coverCacheWidth,
+        filterQuality: FilterQuality.high,
+        errorBuilder: (_, __, ___) => widget.fallback,
       ),
     );
   }

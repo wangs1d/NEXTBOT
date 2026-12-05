@@ -4,6 +4,7 @@ import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 
 import "../core/services/access_auth_api.dart";
+import "../core/services/digital_human_local_matte.dart";
 import "../core/services/email_login_api.dart";
 
 /// 登录 / 注册两种界面形态。
@@ -69,6 +70,16 @@ class _MobileLoginPageState extends State<MobileLoginPage> {
         onLoggedIn: widget.onLoggedIn,
       ),
     );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // 登录页也是现成的「等待界面」：停留期间把端上抠图模型/任务预热好，
+    // 并补一次缺 cutout 的预算。登录成功切主壳时头像直接是抠好的透明图，
+    // 不再出现白底或空白。
+    unawaited(DigitalHumanLocalMatte.preload());
+    unawaited(DigitalHumanLocalMatte.ensure());
   }
 
   @override

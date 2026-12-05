@@ -51,6 +51,22 @@ function applyModelRecurrenceOverride(
   return { ...draft, recurrence, cronExpression };
 }
 
+/**
+ * 提醒文案只由主 Agent 写（2026-12-05 用户定调）：text 路径同一次工具调用里
+ * 模型给的 shortTitle/reminderMessage 直接覆盖解析草案——不再请内部小模型代写，
+ * 人格/记忆/上下文与主对话同源。回声仍由 createTask 落库闸口拦下。
+ */
+function applyModelCopyOverride(
+  draft: ScheduleDraft,
+  input: Record<string, unknown>,
+): ScheduleDraft {
+  if (draft.kind !== "reminder") return draft;
+  const shortTitle = String(input.shortTitle ?? "").trim() || draft.shortTitle;
+  const reminderMessage = String(input.reminderMessage ?? "").trim() || draft.reminderMessage;
+  if (shortTitle === draft.shortTitle && reminderMessage === draft.reminderMessage) return draft;
+  return { ...draft, shortTitle, reminderMessage };
+}
+
 /** 将 ISO UTC 时间字符串格式化为用户可读的本地时间描述 */
 export function formatNextRunAtLocal(iso: string | null | undefined, timezone: string): string {
   if (!iso) return "";
@@ -444,7 +460,11 @@ export function registerCalendarTools(
     // alarmIntent"，而是把事实摆回执里——原句提到响铃但本次没建真闹钟时，模型
     // 当轮就能自己补一次 create({alarmIntent:true}) 或如实转述"已按弹窗提醒"。
     ...(signal ? { deliverySignal: signal } : {}),
-    title: task.reminderMessage || task.shortTitle || task.title,
+    // 提醒只回模型手笔（reminderMessage/shortTitle）：title 可能是原句回声，不兜。
+    title:
+      task.kind === "reminder"
+        ? task.reminderMessage || task.shortTitle
+        : task.title,
     shortTitle: task.shortTitle,
     kind: task.kind,
     category: task.category,
@@ -492,7 +512,10 @@ export function registerCalendarTools(
     });
     const guarded = toolResultFromScheduleParse(parsed);
     if (!guarded.proceed) return guarded.result;
-    const draft = applyModelRecurrenceOverride(guarded.draft, input);
+    const draft = applyModelCopyOverride(
+      applyModelRecurrenceOverride(guarded.draft, input),
+      input,
+    );
     try {
       if (conflictService) {
         const conflictResult = precheckCreateConflict(conflictService, {
@@ -512,11 +535,12 @@ export function registerCalendarTools(
         // 由服务端直建本地闹钟——消除漏传后的第二轮回程；② 其余仍归模型的
         // alarmIntent 字段；③ 模糊提及靠回执 deliverySignal 自纠兜底。
         alarmIntent: input.alarmIntent === true || hasImperativeAlarmRequest(context.userText ?? text),
+        // 闹钟 label 只取模型手笔文案，回落到 description（用户原句回声）会原样念出来。
         label:
           draft.shortTitle?.trim() ||
-          draft.title?.trim() ||
           draft.reminderMessage?.trim() ||
-          draft.description,
+          draft.title?.trim() ||
+          "闹钟",
         runAt: draft.runAt,
         recurrence: draft.recurrence,
         cronExpression: draft.cronExpression,
@@ -551,7 +575,10 @@ export function registerCalendarTools(
     const sessionId = resolveActorId(context);
     const title = String(input.title ?? "").trim();
     const shortTitle = String(input.shortTitle ?? "").trim() || undefined;
-    const description = String(input.description ?? input.subject ?? "").trim();
+    // 结构化调用可能只给 title（模型常这么写）：description 是事项本体，
+    // 允许用 title 补位——两者都是模型手笔，不是用户原句回声。
+    const description =
+      String(input.description ?? input.subject ?? "").trim() || title;
     const runAt = String(input.runAt ?? "").trim();
     const kindRaw = String(input.kind ?? "reminder").trim();
     const recurrenceRaw = String(input.recurrence ?? "none").trim();
@@ -607,20 +634,12 @@ export function registerCalendarTools(
         if (conflictResult) return conflictResult;
       }
       if (kindRaw === "reminder") {
-        // 文案生成权统一收敛到模型（2026-12-05 用户定调）：结构化路径模型漏填或
-        // 写了回声时，与 text 路径同权——请模型按人格转写一次，不再 `?? description`
-        // 把事项描述（常是用户原句回声）直接当推送文案。解析服务缺位（测试桩）
-        // 时只保留模型自填字段，回声由落库闸口置空。
-        const copyFields = scheduleIntentService
-          ? await scheduleIntentService.ensureReminderCopyForFields(
-              sessionId,
-              context.userText?.trim() || description,
-              { shortTitle, reminderMessage: String(input.reminderMessage ?? "").trim() || undefined },
-            )
-          : {
-              shortTitle,
-              reminderMessage: String(input.reminderMessage ?? "").trim() || undefined,
-            };
+        // 文案只由主 Agent 写（2026-12-05 用户定调）：直接用模型本次调用给的
+        // shortTitle/reminderMessage，不再请内部小模型代写；回声由落库闸口置空。
+        const copyFields = {
+          shortTitle,
+          reminderMessage: String(input.reminderMessage ?? "").trim() || undefined,
+        };
         const location = String(input.location ?? "").trim() || undefined;
         const task = await scheduleTaskService.createTask({
           sessionId,
@@ -641,7 +660,13 @@ export function registerCalendarTools(
         const linkedAlarm = createLinkedAlarmIfRequested(getAlarmClockService, {
           // 同 text 路径：明确祈使响铃句服务端直建（见上方判定分层注释）。
           alarmIntent: input.alarmIntent === true || hasImperativeAlarmRequest(context.userText),
-          label: shortTitle || task.shortTitle || task.reminderMessage || task.title || description,
+          // 同上：不用 description 兜底，避免闹钟名复述用户原句。
+          label:
+            shortTitle ||
+            task.shortTitle ||
+            task.reminderMessage ||
+            task.title ||
+            "闹钟",
           runAt: task.nextRunAt ?? runAt,
           recurrence,
           cronExpression,
@@ -770,7 +795,7 @@ export function registerCalendarTools(
       count: tasks.length,
       tasks: tasks.map((t) => ({
         taskId: t.taskId,
-        title: t.kind === "reminder" ? (t.reminderMessage || t.shortTitle || t.title) : t.title,
+        title: t.kind === "reminder" ? (t.reminderMessage || t.shortTitle) : t.title,
         kind: t.kind,
         status: t.status,
         recurrence: t.recurrence,
@@ -942,7 +967,7 @@ export function registerCalendarTools(
         matched: true,
         summary: "日程已更新",
         taskId: task.taskId,
-        title: task.reminderMessage || task.shortTitle || task.title,
+        title: task.kind === "reminder" ? task.reminderMessage || task.shortTitle : task.title,
         shortTitle: task.shortTitle,
         kind: task.kind,
         category: task.category,
@@ -1099,22 +1124,12 @@ export function registerCalendarTools(
     let created = 0;
     let skipped = 0;
     let failed = 0;
-    // 文案生成权统一收敛到模型（2026-12-05）：批量条目缺失/回声合并成一次 LLM
-    // 转写（逐条调会拖慢导入），不再 `?? description` 把事项原文当推送文案。
-    const batchCopy = scheduleIntentService
-      ? await scheduleIntentService.ensureBatchReminderCopy(
-          sessionId,
-          context.userText?.trim() || "",
-          rawItems.map((raw) => ({
-            description: String(raw.description ?? "").trim(),
-            shortTitle: String(raw.shortTitle ?? "").trim() || undefined,
-            reminderMessage: String(raw.reminderMessage ?? "").trim() || undefined,
-          })),
-        )
-      : rawItems.map((raw) => ({
-          shortTitle: String(raw.shortTitle ?? "").trim() || undefined,
-          reminderMessage: String(raw.reminderMessage ?? "").trim() || undefined,
-        }));
+    // 文案只由主 Agent 写（2026-12-05）：批量条目直接用本次工具调用给的
+    // shortTitle/reminderMessage，不再请内部小模型代写；回声由落库闸口置空。
+    const batchCopy = rawItems.map((raw) => ({
+      shortTitle: String(raw.shortTitle ?? "").trim() || undefined,
+      reminderMessage: String(raw.reminderMessage ?? "").trim() || undefined,
+    }));
     for (let i = 0; i < rawItems.length; i++) {
       const raw = rawItems[i] ?? {};
       const description = String(raw.description ?? "").trim();

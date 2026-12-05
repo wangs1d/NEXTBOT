@@ -180,7 +180,9 @@ export function registerTravelMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const cover = destinationCoverStore.get(parsed.data.destination);
+    const dest = parsed.data.destination;
+    // 主封面过期时用本地图库首张兜底（图库长期有效，不受 TTL 影响）
+    const cover = destinationCoverStore.get(dest) ?? destinationCoverStore.listPool(dest)[0] ?? null;
     return { ok: true, url: cover?.url ?? null, source: cover?.source ?? null };
   });
 

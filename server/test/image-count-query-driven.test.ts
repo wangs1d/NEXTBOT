@@ -3,8 +3,10 @@
  *
  * 背景：张数此前只看模型转填的 limit（缺省 4）——用户原话明确说「来 6 张」
  * 而模型没转填时就丢成 4 张。根治：权威意图源 = context.userText，服务端
- * 直接解析张数；模型 limit 降级兜底；泛问默认 4 张。
- * 产品口径：默认 4、上限 8。跨轮结果缓存已整层拆除（同日），不存在缓存串味。
+ * 直接解析张数；泛问没说张数时固定 4 张，**不采纳模型 limit**
+ * （2026-12-05：模型习惯性传 8/12，服务端放行会实际交付 8 张）。
+ * 产品口径：默认 4、其余张数完全由原话动态决定（无硬上限）。
+ * 跨轮结果缓存已整层拆除（同日），不存在缓存串味。
  */
 
 import assert from "node:assert/strict";
@@ -23,11 +25,12 @@ test("parseImageCountIntent：阿拉伯数字 + 中文数字 + 常见动词前�
   assert.equal(parseImageCountIntent("要 4 张"), 4);
 });
 
-test("parseImageCountIntent：泛问/无关量词/超上限返回 null（默认 4 张）", () => {
+test("parseImageCountIntent：泛问/无关量词返回 null（默认 4 张），张数无硬上限", () => {
   assert.equal(parseImageCountIntent("找一下这位明星的照片"), null, "没说张数");
   assert.equal(parseImageCountIntent("对比4家酒店"), null, "「家」不是张，不误伤");
   assert.equal(parseImageCountIntent("他今年8岁"), null, "「岁」不误伤");
-  assert.equal(parseImageCountIntent("来100张"), null, "超产品上限 8 不认");
+  assert.equal(parseImageCountIntent("来100张"), 100, "张数由原话动态决定，不设 8 张硬上限");
+  assert.equal(parseImageCountIntent("来20张"), 20);
   assert.equal(parseImageCountIntent(""), null);
   assert.equal(parseImageCountIntent(undefined), null);
 });
@@ -75,6 +78,11 @@ test("原话「来6张」：模型没传 limit 也按原话查 6 张", async () 
   assert.equal(result.requestedCount, 6);
 });
 
+test("原话「来20张」：按原话动态放大，无 8 张硬上限", async () => {
+  const { limitsSeen } = await exec("来20张风景图");
+  assert.equal(limitsSeen[0], 20);
+});
+
 test("原话张数覆盖模型乱传：用户说三张，模型填 8 也以原话为准", async () => {
   const { limitsSeen } = await exec("三张照片", { limit: 8 });
   assert.equal(limitsSeen[0], 3);
@@ -86,7 +94,10 @@ test("泛问没说张数：默认 4 张（模型没传也不升级）", async ()
   assert.equal(result.countFromUserText, undefined, "无来源标注");
 });
 
-test("原话没说张数时模型 limit 仍被尊重（兜底路径不回退）", async () => {
-  const { limitsSeen } = await exec("找一些风景照", { limit: 5 });
-  assert.equal(limitsSeen[0], 5);
+test("原话没说张数时模型 limit 不生效：传 5/8/12 都固定 4 张", async () => {
+  for (const limit of [5, 8, 12]) {
+    const { result, limitsSeen } = await exec("找一些风景照", { limit });
+    assert.equal(limitsSeen[0], 4, `模型传 ${limit} 也不放大，固定 4`);
+    assert.equal(result.countFromUserText, undefined, "无原话张数时不标注来源");
+  }
 });

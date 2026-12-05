@@ -531,6 +531,53 @@ class TravelPlanStore {
       .map(summaryDto);
   }
 
+  /**
+   * 全部有行程的 actorId（启动期封面分流维护用；同一 actor 只出现一次）。
+   * 只读摘要索引，不触磁盘全量解析。
+   */
+  listActorIds(): string[] {
+    const out = new Set<string>();
+    for (const s of this.ensureSummaryIndex().values()) {
+      if (s.actorId) out.add(s.actorId);
+    }
+    return [...out];
+  }
+
+  /**
+   * 本 actor 全部行程已用过的封面（资料库卡面换图避让用）。
+   * 不区分目的地：每一次旅游规划的卡面图都要求互不相同；无封面的行程不进列表。
+   */
+  listCoverImages(actorId: string): string[] {
+    const bucket = this.actorBucket(actorId);
+    const out: string[] = [];
+    for (const s of this.ensureSummaryIndex().values()) {
+      if (s.actorKey !== bucket) continue;
+      if (s.coverImage) out.push(s.coverImage);
+    }
+    return out;
+  }
+
+  /**
+   * 服务端换卡面封面（行程卡面图去重）：直改内存+刷盘，不走 save()
+   * 不自增编辑乐观锁——封面是展示图，不是行程内容，不能把桌面端正在编辑的
+   * 面板顶成 409。
+   */
+  updateCover(planId: string, url: string): boolean {
+    const plan = this.get(planId);
+    const cover = url?.trim() ?? "";
+    if (!plan || !cover) return false;
+    if (plan.coverImage === cover) return true;
+    plan.coverImage = cover;
+    this.mem.set(planId, plan);
+    this.summaryIndex?.set(planId, this.buildSummary(plan));
+    try {
+      this.writePlan(plan);
+    } catch (err) {
+      console.error("[TravelPlanStore] updateCover failed:", err);
+    }
+    return true;
+  }
+
   private buildSummary(plan: StoredTravelPlan): PlanSummaryEntry {
     return {
       planId: plan.planId,

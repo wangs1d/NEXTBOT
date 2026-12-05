@@ -1977,12 +1977,17 @@ async function generateDraft(
   // 同行人既决定默认节奏（planning-service 的 paceForParty），也决定住宿/餐饮取向；
   // 原文里说过就结构化传下去，避免只靠 input 正则二次解析。
   const party = extractParty(input);
+  // 本用户全部行程已用过的封面：订一次规划就换一张没出现过的卡面图
+  const avoidCoverUrls = session.actorId
+    ? travelPlanStore.listCoverImages(session.actorId)
+    : [];
   const result = await service.generateItinerary({
     actorId: session.actorId,
     input,
     destination: session.destination,
     days: effectiveDays(session) ?? undefined,
     preferences: preferencesOf(session),
+    ...(avoidCoverUrls.length > 0 ? { avoidCoverUrls } : {}),
     // 结构化槽位：勾选 + 自选补充都真正进入规划（wishlist 会定向补搜并置顶）
     ...(wish.view.length ? { wishlist: wish.view } : {}),
     ...(wish.stay.length ? { stayWishlist: wish.stay } : {}),

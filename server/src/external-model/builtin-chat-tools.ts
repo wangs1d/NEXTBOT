@@ -53,14 +53,14 @@ export const INFO_WEB_CHAT_TOOLS: ChatCompletionTool[] = [
         "搜索公开图片结果，下载并转存为服务端本地 PNG，返回可在对话中直接预览的 mediaUrl/thumbnailUrl（形如 /agent/images/...png），以及可打开来源页的 pageUrl。\n" +
         "适用场景：用户**主动表达**想看/找图/照片/实拍图/长什么样/配图/壁纸/风景照/表情包/给我看看等视觉诉求时，调用本工具直接出图，不要建议用户去其他平台。一轮最多调用一次本工具（服务端会拦截同轮重复调用并复用首次结果）；可与 search_web 并行。\n" +
         "不要误触发：仅当**当前轮**用户明确要图时才调用。若只是普通提及某事物（如聊天里带\"图\"字、或前面轮次搜过图），且本轮用户并未索图，不要调用本工具——宁缺勿滥，避免无关照片刷屏。\n" +
-        "用户没有明确要几张时默认只返回 4 张；用户原话明确说了张数（如「来 6 张」「三张照片」）时**服务端会自动按原话定张数**，limit 一般不用传；只有用户没说张数、你又希望多于 4 张时才传 limit，最大 8。\n" +
+        "张数固定由用户原话决定：用户没说张数时**固定返回 4 张**（不用传 limit，传了也不生效）；用户原话明确说了张数（如「来 6 张」「三张照片」）时服务端按原话动态定张数，不设硬上限。\n" +
         "回答时附来源页链接；不要把图片搜索误用成 image.generate（生成图）。\n" +
         "降级策略（重要）：当用户要「某人+某场景/风格」的照片而组合搜索被拒/为空时，立刻只用该人名重新调用一次，交付人物的通用照片，并在回复里说明具体场景图暂时搜不到——宁可给通用真照片，也不要空手而归或编造说辞。",
       parameters: {
         type: "object",
         properties: {
           query: { type: "string", description: "图片搜索词，只允许两种形态：① 单一实体词——人名/地名/作品名/事物名（2-12 字，如「刘浩存」「灯塔」「科莫多岛」），人物照片必须只传人名本身；② 普通事物的「事物+场景」两词组合（如「灯塔 风景」「雪山 日落」）。禁止人名+修饰词组合（如「刘浩存 红毯」「卢昱晓 写真」）和中英混排——这类组合在图片搜索引擎只会返回随机无关填充。一轮只搜一次，不要为同一人或不同侧面拆成多次调用" },
-          limit: { type: "integer", description: "返回张数。服务端已按用户原话自动判定（默认 4 张），一般不用传；仅原话没说张数且需要多于 4 张时才传，最大 8" },
+          limit: { type: "integer", description: "已废弃：张数只按用户原话判定（没说张数固定 4 张），此参数不生效" },
         },
         required: ["query"],
         additionalProperties: false,
@@ -380,8 +380,8 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
         "create：创建提醒/日程/定时任务。优先把用户原句（含时间+事项）放进 text，服务端确定性解析；仅时间/类型已结构化时才用字段。用户明确要闹钟/叫醒/响铃（「定个8点闹钟」「叫我起床」「用闹钟提醒我」）必须传 alarmIntent=true，别漏传——漏传只弹窗不响铃；纯提醒（「提醒我开会/吃药」）不传。带明确时间点直接调用不追问；用户没说任何时间（如「设置一个闹钟」「提醒我交周报」）→ 先问清几点并停止本轮，不调用、不把自己猜的时间写进 text/runAt。重复方式你自判：没提就按单次建（别为单次还是每天中断一轮）；明确每天/每周才传对应值；「每天除周一」「周一到周五」用 cronExpression（如「0 11 * * 2-7」「0 9 * * 1,2,3,4,5」）。返回里的 whenSpoken（口语时间，如「明天上午十一点」）仅在时间与你理解的不同时才交代一句，用户刚说过就别复读，别把钟点念成 11:00、别念 11/6 这种日期；advanceReminderKinds（departure=出发前/evening_before=前一晚）与 hasAdvanceReminder 是事实不是台词：让用户知道另有提前提醒即可，别提字段名、别说几级、别报时点、不罗列提醒时间点。提醒方式默认弹窗；仅用户明确要求电话/语音才升级。\n" +
         "batch_create：一次导入多条日程（课表/排班/会议行程，≤60 条）：先从图/文提取各条 description 与 runAt（ISO），一次建完；逐条转述结果，冲突/失败条目如实说明。单条日程别用本 action。\n" +
         "list_tasks：查用户已建的定时日程/提醒（含下次执行时间）。查询范围由服务端从用户原话判定（今天/昨天/本周/上周/未来N天…），from/to 一般不用传；没说范围默认未来 120 天。status=completed 或有 lastRunAt = 已执行的过去事件；回执 rangeLabel 说明实际查询范围，据此如实转述。仅用户明确要查看/确认日程时调用；禁止用于「你确定？」「真的吗？」等短句追问。\n" +
-        "delete_task：删除用户的定时日程/提醒，仅用户明确要求删除/取消时调用；可先用 list_tasks 找 taskId。\n" +
-        "update_task：改期/改时长/改提前量/暂停/恢复单个日程；taskId 来自 list_tasks。\n" +
+        "delete_task：删除用户的定时日程/提醒（真删除，不是标记已取消）。用户明确要求删除/取消时必须真正调用本工具，不能只在正文里答应——没调用就是没删。taskId 优先取【待触发日程快照】每行末尾的 id=，快照没有再用 list_tasks 查；不要向用户索要 taskId。成功返回 status=cancelled。\n" +
+        "update_task：改期/改时长/改提前量/暂停/恢复单个日程；taskId 优先取【待触发日程快照】行尾 id=，或 list_tasks 返回。\n" +
         "find_free_slots：查未来空闲时段（自动扣已有安排）。用于「什么时候有空」「帮我约时间」，或改期遇 conflict=true 后给用户改期建议；返回 slots[]（startLocal/endLocal）由用户选定。\n" +
         "skip_occurrence：跳过重复提醒的某一次（「这周三不去游泳」「明天那次不提醒」），其余天数照旧；传 taskId + occurrenceAt（取 list_tasks 的 nextRunAt/occurrences）。\n" +
         "reschedule_occurrence：只把重复提醒的某一次挪到别的时刻（「明天那次改到下午三点」），其余不变；传 taskId + occurrenceAt + at。",
@@ -419,7 +419,7 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
           },
           durationMinutes: { type: "number", description: "事件时长（分钟）。会议/就诊/课程等有时长的安排必填；纯时间点提醒不填" },
           location: { type: "string", description: "事件地点（可选）。说了具体地点就填：据此估算路程并安排提前提醒" },
-          reminderMessage: { type: "string", description: "仅 kind=reminder：用你自己的口吻写一句到点推送文案（你的人格怎么说话就怎么写）；禁复述原句、禁时间词、禁称呼" },
+          reminderMessage: { type: "string", description: "仅提醒：用你自己的口吻写一句到点推送文案（人格/记忆怎么说话就怎么写）；text 与结构化创建都要填。禁复述原句、禁时间词、禁称呼" },
           forceCreate: { type: "boolean", description: "用户明知时间冲突仍坚持创建时传 true（跳过冲突拦截）" },
           alarmIntent: {
             type: "boolean",
@@ -457,7 +457,8 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
           to: { type: "string", description: "list_tasks/find_free_slots：范围终点 ISO，可选兜底" },
           taskId: {
             type: "string",
-            description: "delete_task/update_task/skip_occurrence/reschedule_occurrence：日程 taskId（list_tasks 返回）",
+            description:
+              "delete_task/update_task/skip_occurrence/reschedule_occurrence：日程 taskId。优先取【待触发日程快照】行尾 id=，或 list_tasks 返回",
           },
           occurrenceAt: {
             type: "string",

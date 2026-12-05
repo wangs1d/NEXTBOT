@@ -431,8 +431,16 @@ export class ProactivePipeline {
     let plannerFailed = false;
     if (planner && !p.slotId) {
       try {
-        // §3.10「主动 / 黏人」档：AgentPulse 不等触点，想到就说（其余档照常排槽）
-        const chattyPulse = p.kind === "agent_pulse" && this.deps.pulseImmediate?.(p.actorId) === true;
+        // §3.10「主动 / 黏人」档：想到就说，不等触点（其余档照常排槽）。
+        // 批量评审上线后，pulse 只把材料递进评审、不再产出 agent_pulse 提案——
+        // 如果只认 agent_pulse，这两档就彻底失效；评审产出的消息（reviewedBatchId）
+        // 同样是「Agent 自己的开口」，必须一起豁免排槽。
+        // 即时开口仍只在 8-22 点：文档保留的唯一时段约束，不能让「主动」档
+        // 把半夜扫到的材料直接弹到用户脸上。
+        const hour = new Date(now).getHours();
+        const chattyPulse = this.deps.pulseImmediate?.(p.actorId) === true
+          && hour >= 8 && hour < 22
+          && (p.kind === "agent_pulse" || p.reviewedBatchId !== undefined);
         const at = planner.assign(
           p.actorId,
           p,

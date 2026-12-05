@@ -102,7 +102,7 @@ import { createMemoryFtsStoreIfEnabled } from "../agentic-memory/fts-store.js";
 import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor, startMemoryLifecycleRetryWorker } from "../agentic-memory/memory-lifecycle-controller.js";
 import { attachProactiveMemoryLifecycle } from "../proactivity/memory-lifecycle-bridge.js";
 import { readProactiveMemories, proactiveMemoryRevision, isProactiveEvidenceAllowed } from "../proactivity/memory-context.js";
-import { isEssentialProactive, policyOf } from "../proactivity/frequency-policy.js";
+import { isEssentialProactive, policyOf, reviewGuideOf } from "../proactivity/frequency-policy.js";
 import { createMemoryRecord } from "../agentic-memory/memory-record.js";
 import {
   AppendSlotStore,
@@ -1863,6 +1863,8 @@ export async function createAppServices(
     travelPlanningService.backfillMediaForPoi(name, type, lat, lon),
   );
   travelDataRefresh.scheduleStartupLocalize();
+  // 存量行程封面分流：同目的地多份行程不再共用一张卡面图（启动后延迟跑一次）
+  travelPlanningService.scheduleCoverDiversification();
   // POI 打卡视频回填（travel 视频下放）：搜索走 searchVideos 三源（B站 API/Bing/社交中转），
   // 从严过滤后每景点只落 1 条播放页 URL（不下载视频文件）；PA_TRAVEL_POI_VIDEO=0 关闭
   const travelPoiVideoBackfill = new TravelPoiVideoService(
@@ -3169,7 +3171,7 @@ export async function createAppServices(
     app.log.info("[RhythmEngine] 生活节律引擎已启动（夜间统计建模 + 三出口落权）");
   }
 
-  const scheduleIntentService = new ScheduleIntentService(externalChat, personaSoulProvider);
+  const scheduleIntentService = new ScheduleIntentService(externalChat);
   // 购物建议商品库（runtime 内置能力）：shopping.suggest 工具数据源；数据落 data/recommendation/。
   const recommendationCatalog = createRecommendationCatalog(
     join(getDataDir(), "recommendation"),
@@ -7803,7 +7805,8 @@ export async function createAppServices(
     onReviewReceipt: (p, state) => briefingEvaluatorRef.current?.receipt(p, state),
     // 触点计划（§3.4）：submitProposal 入队前排槽，flush 到点合并投递
     planner: touchpointPlanner,
-    // 主动 / 黏人档：AgentPulse 不等触点即时开口；安静/克制/标准照常排槽
+    // 主动 / 黏人档：Agent 自己的开口（pulse / 批量评审产物）不等触点即时说；
+    // 安静/克制/标准照常排槽
     pulseImmediate: (actorId) => {
       const tier = getUserFrequencyTier(actorId);
       return tier === "chatty" || tier === "clingy";
@@ -8020,11 +8023,13 @@ export async function createAppServices(
       const spoken = (worldBoard.read<Array<{ at?: number; text?: string }>>(actorId, "session", "proactiveSpoken") ?? [])
         .filter((entry) => (entry.at ?? 0) > Date.now() - 86400_000)
         .sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, 8);
+      const tier = getUserFrequencyTier(actorId);
       return { revision, persona: personaSoulProviderRef.current?.(actorId),
         memories: readProactiveMemories(actorId, findings.map((f) => f.proposal.summary).join(" ")),
+        // 档位直接改写评审门槛：拆掉硬闸之后，这是「主动 / 黏人」唯一真正生效的地方。
+        frequencyGuide: reviewGuideOf(tier),
         current: { presence: presenceText(ctx), screenFocus: screenFocusText(ctx),
-          // 频率档只是偏好：硬闸全拆后不再有额度/窗口，档位以一句话交给模型参考。
-          frequencyPreference: `用户把主动频率偏好设为「${policyOf(getUserFrequencyTier(actorId)).label}」（偏好，不是上限；真值得说就说，不值得就沉默）`,
+          frequencyPreference: `用户把主动频率偏好设为「${policyOf(tier).label}」`,
           alreadySpoken: spoken.filter((entry) => isProactiveEvidenceAllowed({ actorId, title: "", summary: entry.text ?? "",
             evidence: [], createdAt: entry.at ?? 0, originAt: entry.at ?? 0 }) &&
             !briefingEvaluatorRef.current?.store.blockedText(actorId, entry.text ?? "", entry.at ?? 0)),

@@ -344,11 +344,12 @@ test("删除/改期轮不回显「日程安排」列表卡；纯查询轮仍出�
 
 test("list_tasks 只返回本 actor 的日程（不会拿到别人的'假数据'）", async () => {
   await withHarness(async (h) => {
-    await h.registry.execute(
+    const mine = await h.registry.execute(
       "calendar",
       { action: "create", description: "我的会", runAt: "2026-12-03T02:00:00Z", timezone: "Asia/Shanghai" },
       ctx,
     );
+    const myTaskId = (mine.result as Record<string, unknown>).taskId;
     await h.registry.execute(
       "calendar",
       { action: "create", description: "别人的会", runAt: "2026-12-03T03:00:00Z", timezone: "Asia/Shanghai" },
@@ -357,8 +358,9 @@ test("list_tasks 只返回本 actor 的日程（不会拿到别人的'假数据'
 
     const out = await h.registry.execute("calendar", { action: "list_tasks" }, ctx);
     const result = out.result as Record<string, unknown>;
-    const tasks = result.tasks as Array<{ title?: string; reminderMessage?: string }>;
+    const tasks = result.tasks as Array<{ taskId?: string }>;
     assert.equal(result.count, 1);
-    assert.equal(tasks[0].title ?? tasks[0].reminderMessage, "我的会");
+    // 文案只由模型写（无模型时不造兜底），归属校验看 taskId。
+    assert.equal(tasks[0]?.taskId, myTaskId);
   });
 });

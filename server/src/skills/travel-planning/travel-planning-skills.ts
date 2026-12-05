@@ -459,6 +459,11 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         // 偏好（出片向/体验向/负向偏好/人格分型）并入本次偏好推断；
         // 原文表达优先级更高（不覆盖）。任一字段存在即传（travel 双端②③）
         const profileHints = getUserTravelProfile?.(execContext?.sessionId);
+        // 本用户全部行程已用过的封面：订一次规划就换一张没出现过的卡面图
+        const planActorId = resolveActorId(execContext);
+        const avoidCoverUrls = planActorId
+          ? travelPlanStore.listCoverImages(planActorId)
+          : [];
         const result = await travelPlanningService.generateItinerary({
           input: rawInput,
           // 进度流式：规划引擎各阶段经 travel-progress-bus 汇报，聊天侧按 sessionId 订阅下发
@@ -466,6 +471,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           destination: destName,
           days: typeof input.days === "number" && input.days > 0 ? input.days : undefined,
           preferences: mergedPrefs.length > 0 ? mergedPrefs : undefined,
+          ...(avoidCoverUrls.length > 0 ? { avoidCoverUrls } : {}),
           // 规划主线 F0：结构化槽位（模型从对话里对齐/简报卡回传），优先级高于原文正则
           ...slots,
           ...(originRegion ? { originRegion, originSource: "located" as const } : {}),

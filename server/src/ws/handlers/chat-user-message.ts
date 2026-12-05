@@ -2075,6 +2075,14 @@ async function processBatchedMessage(
     }
     // 同一张图不重复展示：跨轮聚合后按图片地址去重（对比图各维度/两侧常重复返回）
     mediaCards = dedupMediaCards(mediaCards);
+    // 用户原话点名的张数（工具层解析后回执带 requestedCount）：有就按原话保留，
+    // 没有就回落默认 4。旧实现写死 4，用户明确说「来 12 张」也会被裁成 4。
+    const requestedImageCount = [...executedMediaToolResults.map((mt) => mt.result)]
+      .concat(reply.toolName && toolResult?.result ? [toolResult.result] : [])
+      .reduce((max, result) => {
+        const n = Number((result as { requestedCount?: unknown } | undefined)?.requestedCount);
+        return Number.isFinite(n) && n > 0 ? Math.max(max, Math.floor(n)) : max;
+      }, 0);
     // 主题粒度自适应裁剪：不设全局总量硬限，按主题(分组)保证"少而精、不遗漏"。
     // - 普通分组(单次搜索)最多 maxPerGroup 张，不堆一墙；
     // - 对比分组(A/B)每侧各 maxPerSide 张，两侧对称；
@@ -2083,7 +2091,12 @@ async function processBatchedMessage(
     // 图搜转存是落盘即进资料库，被裁掉的卡从未渲染，这里标记 libraryHidden，
     // 避免「前端 4 张、资料库 +8」的数量错位。
     const trimmed = splitMediaCardsByTopic(mediaCards, {
-      maxPerGroup: 4,
+      // 张数按用户原话动态裁决：原话点名了张数（requestedCount）就保留那么多，
+      // 没点名时固定 4（2026-12-05 用户口径：默认 4，其余由 query 决定，无上限）。
+      maxPerGroup: Math.max(
+        requestedImageCount,
+        4,
+      ),
       maxPerSide: 2,
     });
     mediaCards = trimmed.kept;

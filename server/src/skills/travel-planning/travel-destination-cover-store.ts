@@ -6,6 +6,12 @@
  * POI 都不同——挂到某个景点名下会造成「张冠李戴」，因此独立成库按目的地
  * 缓存，不进 POI 媒体库。
  *
+ * 2026-12-05 起按「本地预置图库」形态组织：
+ *   - pool：每个目的地预生成的多张精选照（默认 6 张，落本机 assets）；
+ *   - covers：该目的地的主封面（兼容 /travel/media/destination-cover 出口）；
+ *   - 每份行程从 pool 里挑一张没被用过的，不再为每次规划现搜外网。
+ * pool 是分配的唯一来源；variants（v3）已并入 pool。
+ *
  * 来源（由 TravelPlanningService 解析后写入）：
  *   wikipedia-lead = 维基百科条目主图（pageimages，百科选定的条目代表照）
  *   wikimedia      = 地理锚定 / Commons 文本搜索的实拍（兜底）
@@ -15,12 +21,12 @@
  * 旧图升级（supersede）：封面重新解析出更好的图时，把旧 URL/旧资产目录登记
  * 到升级映射；/travel/media/remote 与 /travel/media/assets 两个出口查映射后
  * 改发当前封面——已烤死在历史聊天快照/行程 JSON 里的旧封面自动换新，无需
- * 改写任何存量数据。
+ * 改写任何存量数据。pool 内图片落独立目录、不登记目录映射，避免被主封面
+ * 的升级映射 302 掉。
  *
  * 存储：data/travel-media/destination-covers.json 单文件（低频写，同步刷盘），
- * 进程内 Map + 懒加载；30 天 TTL（目的地形象照稳定，过期后重新解析）。
- * v2 文件形状：{ version:2, covers, superseded, coverDirs }；兼容读取 v1 平铺
- * 形状（整体即 covers）。
+ * 进程内 Map + 懒加载。v4 形状：{ version:4, covers, superseded, coverDirs, pool }；
+ * 兼容读取 v3（variants 迁入 pool）、v2 与 v1 平铺形状。
  * TRAVEL_MEDIA_STORE_DIR 环境变量可覆盖存储根目录（与 POI 媒体库一致，测试用）。
  */
 import { getDataDir } from "../../config/data-dir.js";
@@ -32,27 +38,56 @@ export type DestinationCoverSource = 'wikipedia-lead' | 'wikimedia' | 'vlm-pick'
 export interface DestinationCover {
   url: string;
   source: DestinationCoverSource;
+  /** 原始远程地址（图片真实来源）：同一目的地多份行程去重时用来排除已用过的图 */
+  originUrl?: string;
 }
 
 interface CoverRecord {
   url: string;
   source: DestinationCoverSource;
   ts: number;
+  originUrl?: string;
 }
 
-interface StoreFileV2 {
-  version: 2;
+/** 目的地图库中的一张精选照（预生成、可被任一行程选用） */
+export interface CoverPoolRecord {
+  url: string;
+  /** 原始远程地址：候选池按此排除，避免同一张图以不同本地文件名重复入库 */
+  originUrl?: string;
+  /** 图片内容哈希（本地资产才有）：跨 URL/跨目的地内容去重 */
+  sha256?: string;
+  source: DestinationCoverSource;
+  ts: number;
+}
+
+interface StoreFileV4 {
+  version: 4;
   covers: Record<string, CoverRecord>;
   /** 旧封面 URL（远程 wikimedia）→ 目的地归一键 */
   superseded: Record<string, string>;
   /** 目的封面对象目录名（fileNameFor(dest-cover-xxx)）→ 目的地归一键 */
   coverDirs: Record<string, string>;
+  /** 目的地归一键 → 预置图库（多张精选照，供每份行程各取一张） */
+  pool: Record<string, CoverPoolRecord[]>;
 }
 
-/** 封面有效期：目的地形象照基本不变，长缓存即可；过期后下次规划重新解析 */
+/** 旧版（v3）文件形状：variants 在读取时迁入 pool */
+interface StoreFileV3 {
+  version: 3;
+  covers?: Record<string, CoverRecord>;
+  superseded?: Record<string, string>;
+  coverDirs?: Record<string, string>;
+  variants?: Record<string, Array<{ url: string; originUrl?: string; ts?: number }>>;
+}
+
+/** 封面有效期：仅用于旧数据的主封面回退；pool 内图片长期有效 */
 const COVER_TTL_MS = 30 * 24 * 3600 * 1000;
 
 /** 缓存键归一化：忽略大小写/空白/括号注记，剥尾部行政区划后缀（「杭州市」≈「杭州」） */
+export function destinationCoverKey(destination: string): string {
+  return normalizeDest(destination);
+}
+
 function normalizeDest(destination: string): string {
   return destination
     .toLowerCase()
@@ -69,11 +104,15 @@ function stripUtm(url: string): string {
   return url.replace(/\?utm_source=[^#]*$/, '');
 }
 
+/** 单目的地图库上限：防止反复规划时无限膨胀（也避免磁盘占用失控） */
+const MAX_POOL_PER_DEST = 24;
+
 class TravelDestinationCoverStore {
   private file: string;
   private mem = new Map<string, CoverRecord>();
   private superseded = new Map<string, string>();
   private coverDirs = new Map<string, string>();
+  private pool = new Map<string, CoverPoolRecord[]>();
   private loaded = false;
 
   constructor() {
@@ -87,14 +126,62 @@ class TravelDestinationCoverStore {
     const hit = this.mem.get(normalizeDest(destination));
     if (!hit || !hit.url) return null;
     if (Date.now() - hit.ts > COVER_TTL_MS) return null;
-    return { url: hit.url, source: hit.source };
+    return { url: hit.url, source: hit.source, ...(hit.originUrl ? { originUrl: hit.originUrl } : {}) };
   }
 
   /** 读取目的地封面（无视 TTL）：升级映射登记时需要拿到「被换下的旧图」 */
   peek(destination: string): DestinationCover | null {
     this.ensureLoaded();
     const hit = this.mem.get(normalizeDest(destination));
-    return hit?.url ? { url: hit.url, source: hit.source } : null;
+    return hit?.url
+      ? { url: hit.url, source: hit.source, ...(hit.originUrl ? { originUrl: hit.originUrl } : {}) }
+      : null;
+  }
+
+  /** 目的地预置图库（拷贝返回，调用方可安全遍历） */
+  listPool(destination: string): CoverPoolRecord[] {
+    this.ensureLoaded();
+    return [...(this.pool.get(normalizeDest(destination)) ?? [])];
+  }
+
+  /** 已入库的原始远程图地址：候选池按此排除，避免同一张图重复入库 */
+  poolOrigins(destination: string): Set<string> {
+    const out = new Set<string>();
+    for (const v of this.listPool(destination)) {
+      if (v.originUrl) out.add(v.originUrl);
+    }
+    return out;
+  }
+
+  /** 入库一张精选照（按 URL + 内容哈希去重；单目的地上限 24 张） */
+  addToPool(
+    destination: string,
+    record: { url: string; originUrl?: string; sha256?: string; source?: DestinationCoverSource },
+  ): boolean {
+    const url = record.url?.trim();
+    if (!url) return false;
+    this.ensureLoaded();
+    const key = normalizeDest(destination);
+    const list = this.pool.get(key) ?? [];
+    if (list.some((v) => v.url === url)) return false;
+    if (record.sha256 && list.some((v) => v.sha256 === record.sha256)) return false;
+    list.push({
+      url,
+      ...(record.originUrl ? { originUrl: record.originUrl } : {}),
+      ...(record.sha256 ? { sha256: record.sha256 } : {}),
+      source: record.source ?? 'wikimedia',
+      ts: Date.now(),
+    });
+    this.pool.set(key, list.slice(-MAX_POOL_PER_DEST));
+    this.persist();
+    return true;
+  }
+
+  /** 清空目的地图库（管理端强制重建用；旧文件留在磁盘，历史卡片地址不受影响） */
+  resetPool(destination: string): void {
+    this.ensureLoaded();
+    if (!this.pool.delete(normalizeDest(destination))) return;
+    this.persist();
   }
 
   /**
@@ -116,7 +203,12 @@ class TravelDestinationCoverStore {
     const url = cover.url?.trim();
     if (!url) return;
     this.ensureLoaded();
-    this.mem.set(normalizeDest(destination), { url, source: cover.source, ts: Date.now() });
+    this.mem.set(normalizeDest(destination), {
+      url,
+      source: cover.source,
+      ts: Date.now(),
+      ...(cover.originUrl ? { originUrl: cover.originUrl } : {}),
+    });
     this.persist();
   }
 
@@ -164,9 +256,11 @@ class TravelDestinationCoverStore {
     return { url: current.url, source: current.source };
   }
 
-  get stats(): { entries: number } {
+  get stats(): { entries: number; poolEntries: number } {
     this.ensureLoaded();
-    return { entries: this.mem.size };
+    let poolEntries = 0;
+    for (const list of this.pool.values()) poolEntries += list.length;
+    return { entries: this.mem.size, poolEntries };
   }
 
   private ensureLoaded(): void {
@@ -174,22 +268,63 @@ class TravelDestinationCoverStore {
     this.loaded = true;
     if (!fs.existsSync(this.file)) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf-8')) as Partial<StoreFileV2> & Record<string, CoverRecord>;
-      if (raw && (raw as StoreFileV2).version === 2) {
-        for (const [key, rec] of Object.entries(raw.covers ?? {})) {
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf-8')) as
+        | StoreFileV4
+        | StoreFileV3
+        | Record<string, CoverRecord>;
+      const version = (raw as { version?: number }).version;
+      if (version === 4) {
+        const v4 = raw as StoreFileV4;
+        for (const [key, rec] of Object.entries(v4.covers ?? {})) {
           if (rec && typeof rec.url === 'string' && rec.url) this.mem.set(key, rec);
         }
-        for (const [url, dest] of Object.entries(raw.superseded ?? {})) {
+        for (const [url, dest] of Object.entries(v4.superseded ?? {})) {
           if (typeof dest === 'string' && dest) this.superseded.set(url, dest);
         }
-        for (const [dir, dest] of Object.entries(raw.coverDirs ?? {})) {
+        for (const [dir, dest] of Object.entries(v4.coverDirs ?? {})) {
           if (typeof dest === 'string' && dest) this.coverDirs.set(dir, dest);
+        }
+        for (const [key, list] of Object.entries(v4.pool ?? {})) {
+          if (!Array.isArray(list)) continue;
+          const kept = list.filter(
+            (v): v is CoverPoolRecord => !!v && typeof v.url === 'string' && !!v.url,
+          ).slice(-MAX_POOL_PER_DEST);
+          if (kept.length > 0) this.pool.set(key, kept);
         }
         return;
       }
-      // v1 平铺形状：整体即 covers
-      const flat = raw as unknown as Record<string, CoverRecord>;
-      for (const [key, rec] of Object.entries(flat)) {
+      if (version === 3 || version === 2) {
+        // v2/v3 → v4：v3 的 variants 就是已分配给行程的图片，直接迁入 pool（文件不重下）；
+        // v2 没有 variants，pool 由服务层首次解析时用主封面播种。
+        const legacy = raw as StoreFileV3;
+        for (const [key, rec] of Object.entries(legacy.covers ?? {})) {
+          if (rec && typeof rec.url === 'string' && rec.url) this.mem.set(key, rec);
+        }
+        for (const [url, dest] of Object.entries(legacy.superseded ?? {})) {
+          if (typeof dest === 'string' && dest) this.superseded.set(url, dest);
+        }
+        for (const [dir, dest] of Object.entries(legacy.coverDirs ?? {})) {
+          if (typeof dest === 'string' && dest) this.coverDirs.set(dir, dest);
+        }
+        for (const [key, list] of Object.entries(legacy.variants ?? {})) {
+          if (!Array.isArray(list)) continue;
+          const kept: CoverPoolRecord[] = list
+            .filter((v) => !!v && typeof v.url === 'string' && !!v.url)
+            .map((v) => ({
+              url: v.url,
+              ...(v.originUrl ? { originUrl: v.originUrl } : {}),
+              source: 'wikimedia' as const,
+              ts: typeof v.ts === 'number' ? v.ts : Date.now(),
+            }))
+            .slice(-MAX_POOL_PER_DEST);
+          if (kept.length > 0) this.pool.set(key, kept);
+        }
+        // 迁移后立即按 v4 落盘，下次启动不再走兼容分支
+        this.persist();
+        return;
+      }
+      // v1 平铺形状：整体即 covers（pool 由服务层首次解析时补齐）
+      for (const [key, rec] of Object.entries(raw as Record<string, CoverRecord>)) {
         if (rec && typeof rec.url === 'string' && rec.url) this.mem.set(key, rec);
       }
     } catch (err) {
@@ -198,11 +333,12 @@ class TravelDestinationCoverStore {
   }
 
   private persist(): void {
-    const payload: StoreFileV2 = {
-      version: 2,
+    const payload: StoreFileV4 = {
+      version: 4,
       covers: Object.fromEntries(this.mem),
       superseded: Object.fromEntries(this.superseded),
       coverDirs: Object.fromEntries(this.coverDirs),
+      pool: Object.fromEntries(this.pool),
     };
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });

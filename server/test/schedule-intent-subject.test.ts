@@ -57,6 +57,19 @@ test("extractReminderSubject cleans punctuation after instruction words", () => 
   assert.equal(extractReminderSubject("今晚8点提醒我，闹钟"), "闹钟");
 });
 
+test("extractReminderSubject 剥掉闹钟工具词与叫醒指令，不复述用户原句", () => {
+  // 2026-12-05 回归：用户「7点叫闹钟喊醒我」曾把整句留成短标题/确认卡文案，
+  // 到点与确认卡都在复述用户原话。工具词与叫醒指令都不是事项；剥空即无文案，
+  // 不再用「起床/到点提醒」这类程序词兜底。
+  assert.equal(extractReminderSubject("7点叫闹钟喊醒我"), "");
+  assert.equal(extractReminderSubject("定个闹钟喊醒我"), "");
+  assert.equal(extractReminderSubject("明天7点设置一个闹钟喊醒我"), "");
+  // 只说了工具、没给事项：同样留空。
+  assert.equal(extractReminderSubject("七点用闹钟提醒我"), "");
+  // 带真实事项时只剥工具词
+  assert.equal(extractReminderSubject("七点用闹钟提醒我开会"), "开会");
+});
+
 test("isEchoLikeReminderCopy catches wake-up instruction variants", () => {
   // 2026-11-25 回归：「定个闹钟喊醒我」的回声「闹钟喊醒我」曾漏判、到点被模板
   // 包成「该闹钟喊醒我啦」。叫醒类指令词一并判回声。

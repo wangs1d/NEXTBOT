@@ -283,8 +283,7 @@ function normalizeScheduleContent(value: string | undefined): string {
  */
 function reminderSubjectKey(description: string, shortTitle?: string): string {
   const subject = extractReminderSubject(description);
-  const key = subject !== "到点提醒" ? subject : shortTitle?.trim() || subject;
-  return normalizeScheduleContent(key);
+  return normalizeScheduleContent(subject || shortTitle?.trim() || "");
 }
 
 /**
@@ -328,7 +327,6 @@ export type ScheduleTaskServiceOptions = {
  */
 function normalizeReminderDisplayCopy(
   kind: ScheduleTaskKind,
-  description: string,
   shortTitle: string | undefined,
   reminderMessage: string | undefined,
   source?: ScheduleTaskRecord["source"],
@@ -345,14 +343,12 @@ function normalizeReminderDisplayCopy(
   }
   const short = shortTitle?.trim() ?? "";
   const message = reminderMessage?.trim() ?? "";
-  const subject = extractReminderSubject(description ?? "");
   const shortBad = !short || short.length > 16 || isEchoLikeReminderCopy(short);
   const msgBad = !message || isEchoLikeReminderCopy(message);
   return {
-    // 短标题回退拿不到干净事项词时宁缺毋滥（今日安排走展示端剥离简化）
-    shortTitle: shortBad ? (subject === "到点提醒" ? undefined : subject) : short,
-    // 只拦回声（原句/半截原句）：置空，到点展示端落到 description/shortTitle；
-    // 不再硬编码包装（「该X啦」模板已删）。
+    // 不做文案兜底：短标题脏/缺失就置空，不再用抽取词补一个。
+    shortTitle: shortBad ? undefined : short,
+    // 只拦回声（原句/半截原句）：置空。
     reminderMessage: msgBad ? undefined : message,
   };
 }
@@ -955,7 +951,6 @@ export class ScheduleTaskService {
         // 否则闸口改写（回声文案重推导）会让同内容重放在签名上错位。
         const taskCopy = normalizeReminderDisplayCopy(
           task.kind,
-          task.description,
           task.shortTitle,
           task.reminderMessage,
           task.source,
@@ -993,7 +988,6 @@ export class ScheduleTaskService {
     // 文案契约先归一再判重：幂等签名与落库值同源（见 findActiveDuplicate 注释）。
     const copy = normalizeReminderDisplayCopy(
       input.kind,
-      input.description,
       input.shortTitle,
       input.reminderMessage,
       input.source,
@@ -1128,7 +1122,6 @@ export class ScheduleTaskService {
     // 更新同样过文案契约闸（改期/改写不得把回声文案带进展示链）。
     const copy = normalizeReminderDisplayCopy(
       next.kind,
-      next.description,
       next.shortTitle,
       next.reminderMessage,
     );
@@ -1358,8 +1351,8 @@ export class ScheduleTaskService {
       };
       this.byTaskId.set(task.taskId, updated);
       await this.persist();
-      // 预告段底材同契约：只落模型手笔/中性事项词，原句（title/description）不进推送
-      const base = task.reminderMessage || task.shortTitle || "到点提醒";
+      // 预告段底材同契约：只落模型手笔/中性事项词，缺失就留空（不拼「到点提醒」）
+      const base = task.reminderMessage || task.shortTitle || "";
       for (const dueOffset of dueOffsets.sort((a, b) => b - a)) {
         // 策略段有专属脚本（睡前备忘/起床闹钟/该出门了…），无脚本段保持历史模板
         const script = task.preReminders?.find((p) => p.offsetMinutes === dueOffset);
@@ -1422,8 +1415,8 @@ export class ScheduleTaskService {
       if (task.kind === "reminder") {
         // 文案契约（2026-12-05 用户定调）：到点推送只落模型手笔（reminderMessage）
         // 或模型产出的中性事项词（shortTitle），title/description 是用户原句或
-        // 事项原文（回声），一律不再进投递链——文案缺失由装配层的到点组稿兜底。
-        const message = task.reminderMessage || task.shortTitle || "到点提醒";
+        // 事项原文（回声），一律不再进投递链；缺失留空，由装配层的到点组稿补写。
+        const message = task.reminderMessage || task.shortTitle || "";
         run.output = {
           type: "reminder",
           title: task.title,
@@ -1465,8 +1458,8 @@ export class ScheduleTaskService {
       if (task.kind === "reminder" && run.status === "success" && this.reminderHandler) {
         // 文案契约（2026-12-05 用户定调）：reminderMessage/shortTitle 之外一律不兜
         // ——description 是用户原句（回声），此前「只配垫底」实际上就是照搬进弹窗。
-        // 缺失时落中性词，装配层会先经一次 LLM 到点组稿再投递（见 bootstrap handler）。
-        const message = task.reminderMessage || task.shortTitle || "到点提醒";
+        // 缺失留空，装配层会先经一次 LLM 到点组稿再投递（见 bootstrap handler）。
+        const message = task.reminderMessage || task.shortTitle || "";
         await this.reminderHandler(nextTaskState, message);
       }
     }

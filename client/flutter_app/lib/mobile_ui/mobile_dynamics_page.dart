@@ -50,6 +50,16 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   /// 松手恢复——既保证拖拽不被翻页打断，也让 FakeAsync 测试时序确定。
   final ValueNotifier<bool> _dragPause = ValueNotifier<bool>(false);
 
+  /// true = 正在拖拽顶部槽位卡。拖拽期间信息流尾部露出「移出置顶」落点，
+  /// 保证槽位卡能拖回信息流（哪怕信息流已经空了，也有地方可落）。
+  final ValueNotifier<bool> _slotDrag = ValueNotifier<bool>(false);
+
+  /// 拖拽指针最近一次全局位置：落回信息流时据此决定插到哪张卡前面。
+  Offset? _dragGlobal;
+
+  /// 信息流卡的跨帧定位 key（算插入位置用，一类一张卡，数量固定）。
+  final Map<String, GlobalKey> _feedKeys = <String, GlobalKey>{};
+
   @override
   void initState() {
     super.initState();
@@ -69,6 +79,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   void dispose() {
     _phoneDataSub?.cancel();
     _dragPause.dispose();
+    _slotDrag.dispose();
     super.dispose();
   }
 
@@ -493,6 +504,48 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     _saveLayout();
   }
 
+  /// 槽位卡拖到信息流空白处（卡与卡之间的缝、末尾或信息流已空）：
+  /// 同样移出置顶，按落点位置插进信息流；落点在哪张卡上半区之前就插到它前面。
+  void _unpinToFeed(String id, int index) {
+    final List<_DynamicsCard> feed = _feedCards;
+    final String? beforeId =
+        index >= 0 && index < feed.length ? feed[index].id : null;
+    setState(() {
+      _pinsTouched = true;
+      _pins = <String?>[
+        for (final String? pin in _pins) pin == id ? null : pin,
+      ];
+      _autoExcluded.add(id);
+      if (beforeId != null) {
+        _moveOrderBefore(id, beforeId);
+      } else {
+        _order = <String>[
+          ..._order.where((String cardId) => cardId != id),
+          id,
+        ];
+      }
+    });
+    _saveLayout();
+  }
+
+  GlobalKey _feedKey(String id) =>
+      _feedKeys[id] ??= GlobalKey(debugLabel: "dynamics-feed-$id");
+
+  /// 以落点纵坐标定位插入下标：跳过上半区还在落点上方的卡。
+  int _feedInsertIndexAt(Offset? position) {
+    final List<_DynamicsCard> feed = _feedCards;
+    if (position == null) return feed.length;
+    for (int i = 0; i < feed.length; i++) {
+      final RenderBox? box = _feedKey(feed[i].id)
+          .currentContext
+          ?.findRenderObject() as RenderBox?;
+      if (box == null || !box.attached || !box.hasSize) continue;
+      final double top = box.localToGlobal(Offset.zero).dy;
+      if (position.dy < top + box.size.height / 2) return i;
+    }
+    return feed.length;
+  }
+
   // —— 构建 ——
 
   @override
@@ -546,11 +599,67 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
           padding: const EdgeInsets.only(bottom: 24),
           children: <Widget>[
             _buildTopArea(p, slotWidth),
-            for (final _DynamicsCard card in feed)
-              _buildFeedCard(p, card, feedWidth),
+            _buildFeedArea(p, feed, feedWidth),
           ],
         );
       },
+    );
+  }
+
+  /// 信息流区域整体作为槽位卡的落点：卡与卡之间的缝、列表末尾、以及信息流
+  /// 已空时的留白都能接住拖拽。落在具体某张卡上时内层卡片的 DragTarget
+  /// 优先命中（Flutter 取命中路径最深的 target），不会触发这里的兜底。
+  Widget _buildFeedArea(
+    MobilePalette p,
+    List<_DynamicsCard> feed,
+    double width,
+  ) {
+    return DragTarget<_TopDragData>(
+      key: const ValueKey<String>("dynamics-feed-drop"),
+      onWillAcceptWithDetails: (DragTargetDetails<_TopDragData> details) =>
+          details.data.slot >= 0,
+      onAcceptWithDetails: (DragTargetDetails<_TopDragData> details) {
+        _unpinToFeed(details.data.id, _feedInsertIndexAt(_dragGlobal));
+      },
+      builder: (BuildContext context, List<_TopDragData?> candidateData,
+          List<dynamic> rejectedData) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            for (final _DynamicsCard card in feed)
+              _buildFeedCard(p, card, width),
+            ValueListenableBuilder<bool>(
+              valueListenable: _slotDrag,
+              builder: (BuildContext context, bool dragging, Widget? _) {
+                if (!dragging) return const SizedBox.shrink();
+                return _buildFeedDropTail(p, feed.isEmpty);
+              },
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// 拖拽槽位卡时，信息流末尾露出的落点提示。信息流为空时给足高度，
+  /// 让「拖回下面」有明确去处。
+  Widget _buildFeedDropTail(MobilePalette p, bool empty) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: CustomPaint(
+        foregroundPainter: _DashRectPainter(
+          color: p.textMuted.withValues(alpha: 0.45),
+        ),
+        child: SizedBox(
+          height: empty ? 128 : 72,
+          child: Center(
+            child: Text(
+              "拖到这里，移出置顶",
+              style: TextStyle(color: p.textMuted, fontSize: 12),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -667,8 +776,18 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     return LongPressDraggable<_TopDragData>(
       data: _TopDragData(card.id, slot),
       delay: const Duration(milliseconds: 220),
-      onDragStarted: () => _dragPause.value = true,
-      onDragEnd: (_) => _dragPause.value = false,
+      onDragStarted: () {
+        _dragPause.value = true;
+        _slotDrag.value = true;
+      },
+      onDragUpdate: (DragUpdateDetails details) {
+        _dragGlobal = details.globalPosition;
+      },
+      onDragEnd: (_) {
+        _dragPause.value = false;
+        _slotDrag.value = false;
+        _dragGlobal = null;
+      },
       feedback: _dragFeedback(
         content: child,
         width: width,
@@ -743,7 +862,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       },
     );
     return Padding(
-      key: ValueKey<String>(card.id),
+      key: _feedKey(card.id),
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       child: DragTarget<_TopDragData>(
         onWillAcceptWithDetails: (DragTargetDetails<_TopDragData> details) =>
@@ -764,7 +883,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             data: _TopDragData(card.id, -1),
             delay: const Duration(milliseconds: 220),
             onDragStarted: () => _dragPause.value = true,
-            onDragEnd: (_) => _dragPause.value = false,
+            onDragUpdate: (DragUpdateDetails details) {
+              _dragGlobal = details.globalPosition;
+            },
+            onDragEnd: (_) {
+              _dragPause.value = false;
+              _dragGlobal = null;
+            },
             feedback: _dragFeedback(content: content, width: width),
             childWhenDragging: _dragPlaceholder(context, content),
             child: AnimatedScale(

@@ -19,6 +19,17 @@ const TRAILING_VOCATIVE_RE = new RegExp(
 
 const LEADING_PUNCT_RE = /^[，,、；;。．：:！!？?（()）\s]+/;
 
+/** 建钟祈使前缀（「定个闹钟」「设置一个闹钟」）：闹钟只是工具，不是事项本身。 */
+const LEADING_ALARM_SETUP_RE =
+  /^(?:设定|设置|设|定|上|加|添加|建|创建)\s*(?:一个|个|一|下)?\s*(?:的)?\s*(?:闹钟|起床铃)\s*/;
+/** 用钟方式前缀（「用闹钟」「叫闹钟」「让闹钟」）：同样不是事项。 */
+const LEADING_ALARM_TOOL_RE = /^(?:用|叫|让|拿)\s*(?:一个|个)?\s*(?:闹钟|起床铃)\s*/;
+/** 裸「闹钟」只有后面跟动作时才剥：「提醒我，闹钟」这类事项词不能被清空。 */
+const LEADING_ALARM_NOUN_RE = /^(?:一个|个)?\s*(?:闹钟|起床铃)\s*(?=喊|叫|提醒)/;
+/** 尾部叫醒指令（「喊醒我」「叫我起床」「叫早」）：是让助手做的动作，不是事项。 */
+const TRAILING_WAKE_INSTRUCTION_RE =
+  /[\s，,、；;。：:！!？?]*(?:喊醒我|叫醒我|喊我起床|叫我起床|喊我起来|叫我起来|给我叫早|叫早|喊我|叫我)(?:呀|啊|啦|哦|哈|呗|呢|吧)*$/;
+
 /** 相对时间（X 分钟后 / 半小时后）前缀。第二个分支处理「半小时」不带重复
  * 单位词的独立用法；整体锚定句首（原版分支未锚定，会误匹配句中片段）。 */
 const RELATIVE_TIME_PREFIX_RE =
@@ -39,16 +50,28 @@ export function extractReminderSubject(userText: string): string {
     rest = stripLeadingTimeExpression(rest);
     rest = rest.replace(LEADING_PUNCT_RE, "");
     rest = rest.replace(/^(请|帮我|把我)\s*/, "");
+    // 闹钟类请求：工具词（定个闹钟/用闹钟/叫闹钟）不是事项，先剥掉，
+    // 否则「7点叫闹钟喊醒我」会整句留成短标题，到点/确认卡原样复述用户原话。
+    rest = rest.replace(LEADING_ALARM_SETUP_RE, "");
+    rest = rest.replace(LEADING_ALARM_TOOL_RE, "");
+    rest = rest.replace(LEADING_ALARM_NOUN_RE, "");
     rest = rest.replace(/^(喊我|叫我)\s*/, "");
     rest = rest.replace(/^提醒我\s*/, "");
     rest = rest.replace(/^提醒一下\s*/, "");
     rest = rest.replace(/^提醒\s*/, "");
     if (rest === prev) break;
   }
+  // 叫醒指令在句尾（「喊醒我」「叫我起床」）：剥掉后可能只剩空串。
+  for (let i = 0; i < 3; i += 1) {
+    const prev = rest;
+    rest = rest.replace(TRAILING_WAKE_INSTRUCTION_RE, "");
+    if (rest === prev) break;
+  }
   rest = rest.replace(/\s*提醒我\s*$/, "");
   rest = rest.replace(TRAILING_VOCATIVE_RE, "");
-  rest = rest.replace(/\s+/g, " ").trim();
-  return rest || "到点提醒";
+  // 不做文案兜底：剥完没有事项就返回空串，由调用方按「无文案」处理，
+  // 绝不把用户原句或「到点提醒」这类程序词当文案。
+  return rest.replace(/\s+/g, " ").trim();
 }
 
 function stripLeadingTimeExpression(text: string): string {
@@ -71,26 +94,27 @@ function stripLeadingTimeExpression(text: string): string {
 
 // ───────────────────── 回声判定（模型输出契约） ─────────────────────
 
-/** 回声特征一：文案里还带着时间表述（时刻会单独展示，进文案即原句回声）。 */
-const ECHO_CLOCK_RE =
-  /\d{1,2}[:：]\d{2}|\d{1,2}\s*点(?:\d{1,2}\s*分?)?|[零一二两三四五六七八九十]{1,4}\s*点|今天|明天|后天|今晚|明晚|今早|明早|昨晚|前天|大后天|每天|每周|每年/;
-/** 回声特征二：还带着「提醒我」类指令词（事项里不会出现的话；含叫醒变体）。 */
+/**
+ * 回声特征一：还带着「提醒我」类指令词（事项里不会出现的话；含叫醒变体）。
+ *
+ * 不再按时间词判回声（2026-12-05）：真实 Agent 的自然口吻里「7点了，快起来」
+ * 本来就该有时间感，一刀切会把好文案杀成空文案；只有用户原句式的指令词
+ * （「提醒我」「喊醒我」）才是明确回声。
+ */
 const ECHO_INSTRUCTION_RE = /提醒我|提醒一下|叫我|喊我|喊醒我|叫醒我/;
-/** 回声特征三：以悬空助词/标点开头（「一分钟后的…」被模型掐头的典型残迹）。 */
+/** 回声特征二：以悬空助词/标点开头（「一分钟后的…」被模型掐头的典型残迹）。 */
 const ECHO_DANGLING_PREFIX_RE = /^[的了吗呢吧呀啊哦哈，,。．、；;：:！!？?]/;
-/** 回声特征四：「到点提醒」是无事项词时的兜底标记，它的任何包装（「该到点提醒啦」）
+/** 回声特征三：「到点提醒」是无事项词时的兜底标记，它的任何包装（「该到点提醒啦」）
  * 都是垃圾文案，原样落库会在到点时展示无意义的「到点提醒你」。 */
 const ECHO_FALLBACK_RE = /到点提醒/;
 
 /**
- * 是否为「原句回声」型坏文案。命中任一特征即视为解析污染，调用方应放弃该文案
- * （reminderMessage 留空，由模型转写重写；模型缺位时展示端落到中性字段）。
- * 注意「记得/别忘了」是合法的文案用语（如「该吃药啦！记得按时服药」），不判回声。
+ * 是否为「原句回声」型坏文案。命中任一特征即视为解析污染，调用方应放弃该文案。
+ * 注意「记得/别忘了」以及自然的时间表述是合法文案，不判回声。
  */
 export function isEchoLikeReminderCopy(text: string): boolean {
   if (!text) return false;
   return (
-    ECHO_CLOCK_RE.test(text) ||
     ECHO_INSTRUCTION_RE.test(text) ||
     ECHO_DANGLING_PREFIX_RE.test(text) ||
     ECHO_FALLBACK_RE.test(text)

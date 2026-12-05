@@ -50,7 +50,7 @@ function formatLocalClock(iso: string, timezone?: string): string {
 function buildSnapshotLine(task: ScheduleTaskRecord, nowMs: number): string {
   const when = task.nextRunAt ?? task.runAt;
   const recurrence = RECURRENCE_LABEL[task.recurrence] ?? task.recurrence;
-  const title = task.reminderMessage?.trim() || task.title;
+  const title = (task.reminderMessage?.trim() || task.title || "").slice(0, 24);
   const localClock = formatLocalClock(when, task.timezone);
   let human: string;
   if (task.status !== "active") {
@@ -60,7 +60,9 @@ function buildSnapshotLine(task: ScheduleTaskRecord, nowMs: number): string {
     const remainingLabel = formatRemainingLabel(remaining);
     human = localClock ? `${localClock} ${remainingLabel}` : remainingLabel;
   }
-  return `- ${when}|${recurrence}|${human}|${title}`;
+  // 行尾带上 taskId：用户说「删掉/改掉这条」时模型手里已经有句柄，不必再绕
+  // list_tasks 一趟；否则模型常把快照当成「已经知道的事」直接口头应答而不调工具。
+  return `- ${when}|${recurrence}|${human}|${title}|id=${task.taskId}`;
 }
 
 /**
@@ -115,10 +117,18 @@ export function buildSchedulePromptSnapshot(
     : `SCH|pending|count=${tasks.length}|shown=${Math.min(tasks.length, maxItems)}|more=${Math.max(0, hiddenCount)}`;
 
   return [
+    // 人类可读标题：raw SCH 行没有语义标签，模型容易把它当成「本轮要播报的任务」。
+    "【待触发日程·参考资料（非本轮任务）】",
     header,
     ...lines,
     // 引用纪律：剩余时间是本轮实时算的，模型引用提醒以本块为准，禁止复读历史对话
     // 里的相对措辞（「七分钟后」这类）。
     "（以上为待触发日程/提醒权威快照，剩余时间按本轮实时计算；引用提醒时间以此块为准，禁止照搬历史对话里的相对说法。已响过/已过期的提醒不在本块，属于过去事件，别再当未来安排复述）",
+    // 使用纪律（2026-12-05）：这块是每轮都在的资料，不是每轮都要播报的内容。
+    // 用户没提日程/提醒时，模型仍会「顺手」念一遍，用户感知为「每次说话都塞一个日程」。
+    "（本块只是参考资料：仅当用户提到日程/提醒、询问时间安排，或当前对话确实需要核对某件事的时刻时才引用；其余话题不要主动播报、罗列或问候式复述日程）",
+    // 删除/改期的句柄：行尾 id= 即任务唯一标识，直接用于 calendar 工具，
+    // 避免模型知道事项却没有 taskId、最终只口头答应不落工具。
+    "（每行末尾 id= 是任务唯一标识：用户明确要删除/取消或改期某条时，直接用它对 calendar action=delete_task / update_task 操作，不必再问用户要 id，也不要只口头答应而不调用工具）",
   ].join("\n");
 }

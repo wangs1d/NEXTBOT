@@ -362,6 +362,45 @@ void main() {
     );
   });
 
+  testWidgets("槽位卡拖回信息流空白区即可移出置顶", (WidgetTester tester) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    await _pumpDynamics(tester, <String, dynamic>{
+      "ok": true,
+      "bills": <String, dynamic>{"count": 0, "totalAmount": 0, "recent": <dynamic>[]},
+      "monthly": null,
+      "mail": <String, dynamic>{
+        "recent": <Map<String, dynamic>>[
+          <String, dynamic>{"title": "邮件C 最新", "text": "摘要C", "at": now - 1000},
+        ],
+      },
+    });
+
+    // 只有账单 + 邮件两类卡：两槽占满，信息流为空。
+    final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
+    expect(
+      find.descendant(of: slot1, matching: find.text("邮件")),
+      findsOneWidget,
+    );
+
+    // 长按槽 1 的邮件卡拖到信息流空白处（拖拽时露出的落点提示）。
+    final TestGesture gesture = await tester.startGesture(tester.getCenter(slot1));
+    await tester.pump(const Duration(milliseconds: 700));
+    final Finder hint = find.text("拖到这里，移出置顶");
+    expect(hint, findsOneWidget);
+    await gesture.moveTo(tester.getCenter(hint));
+    await tester.pump(const Duration(milliseconds: 320));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+
+    // 邮件卡回落信息流（聚合卡卡头），槽 1 空出来。
+    expect(
+      find.descendant(of: slot1, matching: find.text("暂无优先事项")),
+      findsOneWidget,
+    );
+    expect(find.text("邮件 · 1 封要事"), findsOneWidget);
+  });
+
   testWidgets("已取件的快递不算待取，也不再显示取件码", (WidgetTester tester) async {
     final int now = DateTime.now().millisecondsSinceEpoch;
     await _pumpDynamics(tester, <String, dynamic>{

@@ -281,11 +281,12 @@ export class UpstreamSearchService {
     if (!keyword) {
       return { provider: "bing-images", mediaType: "image", items: [], notes: ["query 不能为空"] };
     }
-    // 单次默认 4、上限 8：单 call 不应铺一整面图墙。
+    // 张数完全由用户原话决定（工具层解析，无 8 张硬上限）；泛问没说张数时
+    // 工具层固定 4。这里只做最小值兜底，不设产品上限。
     // 2026-11-12 用户口径：一轮只搜索一次——工具层同轮单次闸已拦截重复调用，
     // 服务层不再假设会有同轮扇出；多角度/多主题出图由 search_images_batch
     // 一次调用内部拆维度完成。
-    const boundedLimit = clamp(limit, 1, 8);
+    const boundedLimit = clamp(limit, 1, Number.MAX_SAFE_INTEGER);
     // 候选池放大 5 倍：远程图防盗链 / 格式不支持时转存层会跳过并继续取下一张，
     // 池子太浅会出现「整批下载失败 → 0 张图」，用户拿不到任何照片。
     // 转存层一旦凑够 boundedLimit 张即停止，放大池子只增加解析量、不增加下载量。
@@ -466,9 +467,12 @@ export class UpstreamSearchService {
     // 发射前先过错峰闸：并发 query 在此排队错峰，先进先出。
     await acquireBingImageLaunchSlot();
     const enc = encodeURIComponent(keyword);
+    // 异步端点单页条数随请求张数放大（用户原话要更多张时别只取 20 条），
+    // 上限压到 100 避免单请求过大被引擎截断。
+    const asyncCount = Math.min(100, Math.max(20, candidateLimit));
     const targets: Array<{ label: string; url: string }> = [
       { label: "cn", url: `https://cn.bing.com/images/search?q=${enc}&form=HDRSC2` },
-      { label: "cn-async", url: `https://cn.bing.com/images/async?q=${enc}&first=0&count=20&relp=20&lostate=r&mmasync=1` },
+      { label: "cn-async", url: `https://cn.bing.com/images/async?q=${enc}&first=0&count=${asyncCount}&relp=${asyncCount}&lostate=r&mmasync=1` },
       { label: "www", url: `https://www.bing.com/images/search?q=${enc}&form=HDRSC2` },
     ];
 
@@ -1326,10 +1330,16 @@ export class UpstreamSearchService {
     // 导致前端媒体卡片无法注入、照片展示不出来。这里返回"已达成的部分结果"即可。
     const deadline = Date.now() + IMAGE_MATERIALIZE_BUDGET_MS;
     let cursor = 0;
+    // 在途计数：并发 worker 只在 `已产出 + 在途 < limit` 时才领取新候选。
+    // 旧实现只判 `out.length < limit`，多个 worker 在 await 前同时通过检查，
+    // 下载完成后各自 push，实际落盘/返回会超过 limit（真机：limit=8 时落盘
+    // 10 张，多出的图既没渲染也没进 hidden，资料库数量与聊天对不上）。
+    let inFlight = 0;
 
     const workers = Array.from({ length: IMAGE_MATERIALIZE_CONCURRENCY }, async () => {
-      while (out.length < limit) {
+      while (true) {
         if (Date.now() >= deadline) return;
+        if (out.length + inFlight >= limit) return;
         const idx = cursor++;
         const item = items[idx];
         if (!item) return;
@@ -1337,6 +1347,7 @@ export class UpstreamSearchService {
         if (!remoteUrl) continue;
         const remaining = deadline - Date.now();
         if (remaining <= 0) return;
+        inFlight += 1;
         try {
           // 用剩余预算作为本次下载的截断超时，确保并发任务不会越过预算、
           // Promise.all 能及时收尾，避免整体超时导致 items 丢失。
@@ -1349,6 +1360,8 @@ export class UpstreamSearchService {
           });
         } catch {
           // 某些外站图片会防盗链或格式不受支持，跳过该候选，继续转存下一张。
+        } finally {
+          inFlight -= 1;
         }
       }
     });

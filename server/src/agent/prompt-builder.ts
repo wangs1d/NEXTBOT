@@ -170,7 +170,7 @@ export function buildCurrentTimePrompt(at: Date = new Date(), timezone?: string)
   return (
     `当前时间：${local} ${weekday}（${tz}）` +
     "（历史对话中出现的时间点若与本块矛盾，以本块为准，勿复述历史里的旧时间；" +
-    "日程/提醒只以待触发快照为准，已响过或已过期的提醒属于过去，不得再说成「明早」「待会」这类未来安排；" +
+    "历史里提过的提醒不代表现在仍然有效，只有待触发日程快照里出现过的才算未来安排，已响过/已过期的属于过去；" +
     "要核对历史提醒时调用 calendar（action=list_tasks，from 传过去时间）查询）"
   );
 }
