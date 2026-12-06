@@ -3,6 +3,7 @@ import "dart:io";
 
 import "package:crypto/crypto.dart" show sha256;
 import "package:flutter/foundation.dart" show ValueListenable, ValueNotifier;
+import "package:flutter/painting.dart" show FileImage;
 import "package:path_provider/path_provider.dart";
 
 /// 桌面端数字人形象的用户自定义头像（本地文件）。
@@ -42,6 +43,14 @@ class DigitalHumanAvatarStore {
   final ValueNotifier<String?> _path = ValueNotifier<String?>(null);
 
   final ValueNotifier<String?> _cutoutPath = ValueNotifier<String?>(null);
+
+  /// cutout 文件内容版本（2026-12-06）。
+  ///
+  /// 端上抠图和服务端抠图写的是**同一个文件路径**：服务端版本覆盖端上版本
+  /// 后，`_cutoutPath` 值不变、Flutter 图片缓存也仍命中旧解码，静态层会一直
+  /// 显示旧的端上抠图。每次写盘后自增版本，静态层把它拼进 Image key（配合
+  /// 缓存 evict）才会真正换成服务端那版。
+  final ValueNotifier<int> _cutoutVersion = ValueNotifier<int>(0);
 
   /// 更换历史里最新一张抠好的静态素材（任意一代头像，按文件修改时间取最新）。
   ///
@@ -85,6 +94,12 @@ class DigitalHumanAvatarStore {
   String? get currentPath => _path.value;
 
   ValueListenable<String?> get cutoutPath => _cutoutPath;
+
+  /// cutout 文件内容版本（同一路径被重写时递增，供静态层强制重载）。
+  ValueListenable<int> get cutoutVersion => _cutoutVersion;
+
+  /// 当前 cutout 内容版本号（拼进 Image key，内容重写后强制重新解码）。
+  int get cutoutRevision => _cutoutVersion.value;
 
   /// 更换历史里最新的抠图素材路径（可能属于上一代头像）。
   ValueListenable<String?> get fallbackCutoutPath => _fallbackCutoutPath;
@@ -325,12 +340,16 @@ class DigitalHumanAvatarStore {
   Future<void> saveCutoutForSource(String sourcePath, List<int> bytes) async {
     final String? hash = await hashOfSource(sourcePath);
     if (hash == null) return;
+    // 端上抠图跑的过程中服务端抠图已经到位：服务端（MODNet）那一版更好，
+    // 不能用端上结果回写覆盖（rev >= 0 是服务端蒙版版本身份）。
+    if (_sourceHash == hash && (_cutoutMaskRev ?? -1) >= 0) return;
     final Directory dir = (await _file).parent;
     await dir.create(recursive: true);
     final File out = File(
       "${dir.path}${Platform.pathSeparator}${_cutoutNameFor(hash)}",
     );
     await out.writeAsBytes(bytes, flush: true);
+    await _publishCutout(out);
     if (_sourceHash == hash) {
       _cutoutSourceHash = hash;
       _cutoutMaskRev = -1;
@@ -347,10 +366,18 @@ class DigitalHumanAvatarStore {
     final File file = await _cutoutFile;
     await file.parent.create(recursive: true);
     await file.writeAsBytes(bytes, flush: true);
+    await _publishCutout(file);
     _cutoutSourceHash = hash;
     _cutoutMaskRev = maskRev;
     _cutoutPath.value = file.path;
     await _refreshFallbackCutout();
+  }
+
+  /// 同一路径的文件内容变了：清掉 Flutter 图片缓存并递增版本，静态层才会
+  /// 真正重新解码（FileImage 相等时不会自动重读文件）。
+  Future<void> _publishCutout(File file) async {
+    await FileImage(file).evict();
+    _cutoutVersion.value++;
   }
 
   /// 作废「当前头像的抠图」指针（2026-12-04 更换历史版：只清指针，不再删

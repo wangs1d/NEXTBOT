@@ -44,12 +44,27 @@ class DigitalHumanLocalMatte {
   DigitalHumanLocalMatte._();
 
   /// 随 APK 打包的 MediaPipe Selfie Segmenter（人像前景分割）。
-  static const String _modelAsset =
-      "assets/mediapipe/selfie_segmenter.tflite";
+  static const String _modelAsset = "assets/mediapipe/selfie_segmenter.tflite";
 
   /// 端上推理用的工作分辨率上限（长边）：1024 保证发丝/边缘抠图质量。
   /// 提速不在这一层牺牲画质，而是靠启动阶段的预热与预算（见类注释）。
   static const int _maxWorkDimension = 1024;
+
+  /// 蒙版精修参数（2026-12-06 用户要求「优化抠图 + 拉一下羽化」）。
+  ///
+  /// 端上模型只在 256×256 上推理，直接放大到 1024 后边缘是粗锯齿，且发丝
+  /// 外侧常混进白底像素（用户看到的「旁边一圈白光」）。这里不换更重的模型
+  /// （selfie_multiclass 体积 16MB、同机推理慢 14 倍），而是在高分辨率原图
+  /// 上做引导滤波，把蒙版边缘吸附到真实发丝/身体边界，再收紧羽化：
+  /// - 引导滤波（guided filter）：窗口半径 10、正则 0.006；
+  /// - 羽化双阈值 0.42 / 0.70，边缘整体向内收；
+  /// - 低透明度雾状区抑制，去掉白底误检的软尾；
+  /// - 最后 1px 收缩，清掉残余白边。
+  static const int _guidedRadius = 10;
+  static const double _guidedEps = 0.006;
+  static const double _alphaLow = 0.42;
+  static const double _alphaHigh = 0.70;
+  static const double _hazeKnee = 0.18;
 
   static Future<void>? _inFlight;
   static Future<void>? _preloadInFlight;
@@ -199,8 +214,9 @@ class DigitalHumanLocalMatte {
       // 只指定长边目标，另一轴由引擎按比例缩放（避免自己算舍入导致变形）。
       final bool widthIsLong = originWidth >= originHeight;
       final int longSide = widthIsLong ? originWidth : originHeight;
-      final int? targetWidth =
-          widthIsLong && longSide > _maxWorkDimension ? _maxWorkDimension : null;
+      final int? targetWidth = widthIsLong && longSide > _maxWorkDimension
+          ? _maxWorkDimension
+          : null;
       final int? targetHeight = !widthIsLong && longSide > _maxWorkDimension
           ? _maxWorkDimension
           : null;
@@ -239,28 +255,63 @@ class DigitalHumanLocalMatte {
       final int segmentMs = watch.elapsedMilliseconds - decodeMs;
       // selfie_segmenter 单通道 = 人像前景置信度；万一模型元数据带
       // background/person 两通道，取最后一通道（person）。
-      final Float32List confidence =
-          (masks.length == 1 ? masks.first : masks.last).confidence;
-
-      // 掩码 × 原图 → alpha。不做线性映射：低置信度背景（狗坐的白色毛毯、
-      // 白底上的雾状区域）会以半透明残留（2026-12-04 真实素材实测左下角
-      // 一片 0.3-0.6 灰雾）。双阈值重映射：< 0.5 全透明、> 0.8 全不透明，
-      // 中间平滑过渡保留毛发边缘的柔和感——主体置信度接近 1 不受影响。
-      const double low = 0.5;
-      const double high = 0.8;
+      final ConfidenceMask mask = masks.length == 1 ? masks.first : masks.last;
       final int pixelCount = width * height;
+      final Float32List person = _maskAtSize(mask, width, height);
+      // 原图亮度做引导：模型分辨率内的蒙版边缘会被吸附到真实轮廓上，
+      // 白底残留在半透明边缘处被压掉（详见 [_guidedRadius] 注释）。
+      final Float32List guide = Float32List(pixelCount);
       for (int i = 0; i < pixelCount; i++) {
-        final double c =
-            ((confidence[i] - low) / (high - low)).clamp(0.0, 1.0);
-        final int alpha = (c * 255).round();
-        rgba[i * 4 + 3] = alpha;
-        // decodeImageFromPixels(rgba8888) 要 premultiplied：这里顺手乘上，
-        // 避免半透明发丝边缘在合成时偏亮。
-        if (alpha != 255) {
-          rgba[i * 4] = (rgba[i * 4] * alpha + 127) ~/ 255;
-          rgba[i * 4 + 1] = (rgba[i * 4 + 1] * alpha + 127) ~/ 255;
-          rgba[i * 4 + 2] = (rgba[i * 4 + 2] * alpha + 127) ~/ 255;
+        final int o = i * 4;
+        guide[i] =
+            (rgba[o] * 0.299 + rgba[o + 1] * 0.587 + rgba[o + 2] * 0.114) /
+                255.0;
+      }
+      final int refineStart = watch.elapsedMilliseconds;
+      final Float32List picked = _guidedFilter(
+        guide,
+        person,
+        width,
+        height,
+        _guidedRadius,
+        _guidedEps,
+      );
+      final Float32List alpha = _tightenAlpha(picked, width, height);
+      final int refineMs = watch.elapsedMilliseconds - refineStart;
+      // 背景色（去污染用）：原模型判为背景的像素均值；背景太少就跳过
+      // despill，避免把真实边缘颜色压暗。
+      final Float32List? background = _estimateBackground(rgba, person);
+
+      // alpha 写进通道 + 去背景污染：
+      // premultiplied 颜色 = C - B*(1-a)，等价于把白底从半透明边缘里减掉，
+      // 边缘不再带一圈浅色描边（C 是原像素，B 是背景色）。
+      final double bgR = background?[0] ?? 0.0;
+      final double bgG = background?[1] ?? 0.0;
+      final double bgB = background?[2] ?? 0.0;
+      for (int i = 0; i < pixelCount; i++) {
+        final int o = i * 4;
+        final double a = alpha[i];
+        final int alpha8 = (a * 255.0).round();
+        if (alpha8 == 0) {
+          rgba[o] = 0;
+          rgba[o + 1] = 0;
+          rgba[o + 2] = 0;
+          rgba[o + 3] = 0;
+          continue;
         }
+        rgba[o + 3] = alpha8;
+        if (alpha8 == 255) continue;
+        if (background == null) {
+          // 没有可靠背景色：退化为标准 premultiply（不做去污染）。
+          rgba[o] = (rgba[o] * a).round();
+          rgba[o + 1] = (rgba[o + 1] * a).round();
+          rgba[o + 2] = (rgba[o + 2] * a).round();
+          continue;
+        }
+        final double inv = 1.0 - a;
+        rgba[o] = (rgba[o] - bgR * inv).clamp(0.0, 255.0).round();
+        rgba[o + 1] = (rgba[o + 1] - bgG * inv).clamp(0.0, 255.0).round();
+        rgba[o + 2] = (rgba[o + 2] - bgB * inv).clamp(0.0, 255.0).round();
       }
 
       final ui.Image cutout = await _imageFromRgba(rgba, width, height);
@@ -269,7 +320,8 @@ class DigitalHumanLocalMatte {
             await cutout.toByteData(format: ui.ImageByteFormat.png);
         if (png == null) return null;
         debugPrint("[local-matte] ${width}x$height 解码 ${decodeMs}ms / "
-            "推理 ${segmentMs}ms / 总计 ${watch.elapsedMilliseconds}ms");
+            "推理 ${segmentMs}ms / 精修 ${refineMs}ms / "
+            "总计 ${watch.elapsedMilliseconds}ms");
         return Uint8List.fromList(
           png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
         );
@@ -284,6 +336,182 @@ class DigitalHumanLocalMatte {
       codec?.dispose();
       descriptor?.dispose();
     }
+  }
+
+  /// 掩码对齐到工作分辨率（正常情况下模型输出就是输入尺寸，直接复用）。
+  static Float32List _maskAtSize(ConfidenceMask mask, int width, int height) {
+    if (mask.width == width && mask.height == height) return mask.confidence;
+    final Float32List out = Float32List(width * height);
+    final double sx = mask.width / width;
+    final double sy = mask.height / height;
+    for (int y = 0; y < height; y++) {
+      final double fy = ((y + 0.5) * sy - 0.5).clamp(0.0, mask.height - 1.0);
+      final int y0 = fy.floor();
+      final int y1 = y0 + 1 < mask.height ? y0 + 1 : y0;
+      final double wy = fy - y0;
+      for (int x = 0; x < width; x++) {
+        final double fx = ((x + 0.5) * sx - 0.5).clamp(0.0, mask.width - 1.0);
+        final int x0 = fx.floor();
+        final int x1 = x0 + 1 < mask.width ? x0 + 1 : x0;
+        final double wx = fx - x0;
+        final double top = mask.confidence[y0 * mask.width + x0] * (1 - wx) +
+            mask.confidence[y0 * mask.width + x1] * wx;
+        final double bottom = mask.confidence[y1 * mask.width + x0] * (1 - wx) +
+            mask.confidence[y1 * mask.width + x1] * wx;
+        out[y * width + x] = top * (1 - wy) + bottom * wy;
+      }
+    }
+    return out;
+  }
+
+  /// 引导滤波（He et al.）：用 [guide]（0..1 亮度）修正 [src]（0..1 蒙版），
+  /// 让蒙版边缘跟随图像自身的高频边缘（发丝、衣服褶皱），而不是模型放大后
+  /// 的粗轮廓。窗口均值用可分离滑动窗口，O(N)。
+  static Float32List _guidedFilter(
+    Float32List guide,
+    Float32List src,
+    int width,
+    int height,
+    int radius,
+    double eps,
+  ) {
+    final int n = width * height;
+    final Float32List meanGuide = _boxBlur(guide, width, height, radius);
+    final Float32List meanSrc = _boxBlur(src, width, height, radius);
+    // 复用两块缓冲：先存 g*g / g*p，算出均值后直接改写成 a / b。
+    final Float32List a = Float32List(n);
+    final Float32List b = Float32List(n);
+    for (int i = 0; i < n; i++) {
+      final double g = guide[i];
+      a[i] = g * g;
+      b[i] = g * src[i];
+    }
+    final Float32List meanSq = _boxBlur(a, width, height, radius);
+    final Float32List meanGs = _boxBlur(b, width, height, radius);
+    for (int i = 0; i < n; i++) {
+      final double cov = meanGs[i] - meanGuide[i] * meanSrc[i];
+      final double variance = meanSq[i] - meanGuide[i] * meanGuide[i];
+      final double ai = cov / (variance + eps);
+      a[i] = ai;
+      b[i] = meanSrc[i] - ai * meanGuide[i];
+    }
+    final Float32List meanA = _boxBlur(a, width, height, radius);
+    final Float32List meanB = _boxBlur(b, width, height, radius);
+    final Float32List out = Float32List(n);
+    for (int i = 0; i < n; i++) {
+      out[i] = meanA[i] * guide[i] + meanB[i];
+    }
+    return out;
+  }
+
+  /// 可分离滑动窗口均值滤波；边缘按最外圈像素夹取。
+  static Float32List _boxBlur(
+    Float32List src,
+    int width,
+    int height,
+    int radius,
+  ) {
+    final int window = radius * 2 + 1;
+    final double inv = 1.0 / window;
+    final Float32List tmp = Float32List(src.length);
+    final Float32List out = Float32List(src.length);
+    for (int y = 0; y < height; y++) {
+      final int row = y * width;
+      double sum = 0;
+      for (int k = -radius; k <= radius; k++) {
+        sum += src[row + (k < 0 ? 0 : (k >= width ? width - 1 : k))];
+      }
+      for (int x = 0; x < width; x++) {
+        tmp[row + x] = sum * inv;
+        final int addX = x + radius + 1 < width ? x + radius + 1 : width - 1;
+        final int subX = x - radius > 0 ? x - radius : 0;
+        sum += src[row + addX] - src[row + subX];
+      }
+    }
+    for (int x = 0; x < width; x++) {
+      double sum = 0;
+      for (int k = -radius; k <= radius; k++) {
+        final int yy = k < 0 ? 0 : (k >= height ? height - 1 : k);
+        sum += tmp[yy * width + x];
+      }
+      for (int y = 0; y < height; y++) {
+        out[y * width + x] = sum * inv;
+        final int addY = y + radius + 1 < height ? y + radius + 1 : height - 1;
+        final int subY = y - radius > 0 ? y - radius : 0;
+        sum += tmp[addY * width + x] - tmp[subY * width + x];
+      }
+    }
+    return out;
+  }
+
+  /// 收紧羽化：双阈值重映射 → 低透明度抑制 → 1px 收缩。
+  static Float32List _tightenAlpha(Float32List src, int width, int height) {
+    final Float32List out = Float32List(src.length);
+    final double span = _alphaHigh - _alphaLow;
+    for (int i = 0; i < src.length; i++) {
+      double v = ((src[i] - _alphaLow) / span).clamp(0.0, 1.0);
+      // 模型对白底的误检/羽化尾：低 alpha 再压一档，避免一条灰白软边。
+      v *= (v / _hazeKnee).clamp(0.0, 1.0);
+      out[i] = v;
+    }
+    return _minFilter(out, width, height, 1);
+  }
+
+  /// 3×3 最小值滤波（可分离），等价于单像素收缩，去掉放大后的残余白边。
+  static Float32List _minFilter(
+    Float32List src,
+    int width,
+    int height,
+    int radius,
+  ) {
+    final Float32List tmp = Float32List(src.length);
+    final Float32List out = Float32List(src.length);
+    for (int y = 0; y < height; y++) {
+      final int row = y * width;
+      for (int x = 0; x < width; x++) {
+        double min = src[row + x];
+        for (int k = -radius; k <= radius; k++) {
+          final int xx = x + k < 0 ? 0 : (x + k >= width ? width - 1 : x + k);
+          final double v = src[row + xx];
+          if (v < min) min = v;
+        }
+        tmp[row + x] = min;
+      }
+    }
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        double min = tmp[y * width + x];
+        for (int k = -radius; k <= radius; k++) {
+          final int yy = y + k < 0 ? 0 : (y + k >= height ? height - 1 : y + k);
+          final double v = tmp[yy * width + x];
+          if (v < min) min = v;
+        }
+        out[y * width + x] = min;
+      }
+    }
+    return out;
+  }
+
+  /// 背景色估计：模型判为背景（< 0.05）像素的均值。背景占比太低时返回
+  /// null，此时跳过去污染（B=0），不强行改边缘颜色。
+  static Float32List? _estimateBackground(
+    Uint8List rgba,
+    Float32List person,
+  ) {
+    double r = 0;
+    double g = 0;
+    double b = 0;
+    int count = 0;
+    for (int i = 0; i < person.length; i++) {
+      if (person[i] >= 0.05) continue;
+      final int o = i * 4;
+      r += rgba[o];
+      g += rgba[o + 1];
+      b += rgba[o + 2];
+      count++;
+    }
+    if (count < person.length ~/ 100) return null;
+    return Float32List.fromList(<double>[r / count, g / count, b / count]);
   }
 
   static Future<ui.Image> _imageFromRgba(
