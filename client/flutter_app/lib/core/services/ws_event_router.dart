@@ -43,6 +43,9 @@ class WsEventCatalog {
     "schedule.tasks_changed",
     "schedule.reminder_fired",
     "inbox.message",
+    // 定时天气简报（weather_brief 任务到点）：桌面端此前无人消费，手机端
+    // 也没有系统通知入口——归到这里统一做「后台弹系统通知」。
+    "weather.brief",
   };
 
   /// 媒体播放（root 域）。
@@ -143,6 +146,9 @@ class WsEventRouter {
     // ── 日程（手机端日程页由聊天控制器驱动；模块订阅走 auto 域）──
     "schedule.reminder_fired": WsEventRoute.chatOnly,
     "schedule.tasks_changed": WsEventRoute.chatOnly,
+    // 定时天气简报（2026-12-06）：环境信息流模块在两端都要处理，显式登记为
+    // both，避免被默认归类成「没人消费的 rootOnly」。
+    "weather.brief": WsEventRoute.both,
 
     // ── 主动消息 / 提醒弹窗：落手机对话流 + 系统通知 + ack，只允许一次 ──
     "agent.proactive_message": WsEventRoute.chatOnly,

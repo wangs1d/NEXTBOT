@@ -899,6 +899,50 @@ export class ScheduleTaskService {
   }
 
   /**
+   * 提前段润色稿回填（2026-12-06）：建钟/改期后由装配层异步调用。
+   *
+   * 只更新对应偏移的 polishedMessage，不发 task change 事件（客户端不需要
+   * 因为一句润色就刷新日程表），也不触碰调度时间。任务已被删除/改期导致
+   * 偏移不存在时静默忽略。
+   */
+  async setPreReminderPolishedMessage(
+    taskId: string,
+    offsetMinutes: number,
+    message: string,
+  ): Promise<boolean> {
+    const task = this.byTaskId.get(taskId);
+    if (!task?.preReminders?.length) return false;
+    const text = message.trim();
+    if (!text) return false;
+    let changed = false;
+    task.preReminders = task.preReminders.map((stage) => {
+      if (stage.offsetMinutes !== offsetMinutes || stage.polishedMessage === text) {
+        return stage;
+      }
+      changed = true;
+      return { ...stage, polishedMessage: text };
+    });
+    if (!changed) return false;
+    task.updatedAt = this.now().toISOString();
+    await this.persist();
+    return true;
+  }
+
+  /**
+   * 待润色的提前段（启动扫描 / 建钟后回填共用）：只返回 active 且下一跳仍
+   * 在未来窗口内的任务，避免给早已过去的日程白花 LLM。
+   */
+  listPreRemindersNeedingPolish(withinMs = 7 * 24 * 60 * 60_000): ScheduleTaskRecord[] {
+    const now = this.now().getTime();
+    return Array.from(this.byTaskId.values()).filter((task) => {
+      if (task.status !== "active" || !task.preReminders?.length) return false;
+      const nextMs = new Date(task.nextRunAt ?? task.runAt).getTime();
+      if (!Number.isFinite(nextMs) || nextMs < now || nextMs - now > withinMs) return false;
+      return task.preReminders.some((stage) => !stage.polishedMessage?.trim());
+    });
+  }
+
+  /**
    * 回填/清除关联闹钟 id。创建闹钟在 createTask 之后，只能建完再补写；
    * 改期重建、删除级联后同样走这里清掉旧 id。
    */
@@ -1354,9 +1398,14 @@ export class ScheduleTaskService {
       // 预告段底材同契约：只落模型手笔/中性事项词，缺失就留空（不拼「到点提醒」）
       const base = task.reminderMessage || task.shortTitle || "";
       for (const dueOffset of dueOffsets.sort((a, b) => b - a)) {
-        // 策略段有专属脚本（睡前备忘/起床闹钟/该出门了…），无脚本段保持历史模板
+        // 策略段有专属脚本（睡前备忘/起床闹钟/该出门了…），优先用建钟后
+        // 已异步润色好的稿子（2026-12-06）：到点不再调用 LLM，保证准时弹出。
+        // 还没润色完成时退回模板，宁早不晚。
         const script = task.preReminders?.find((p) => p.offsetMinutes === dueOffset);
-        let message = script?.message ?? `【提前${dueOffset}分钟】${base}`;
+        let message =
+          script?.polishedMessage?.trim() ||
+          script?.message ||
+          `【提前${dueOffset}分钟】${base}`;
         // 出发段实时富化（2026-10-05）：触发瞬间重算一次「当前位置 × 目的地」
         // 的实时路程，文案带真实车程；实时路程+到场缓冲已超过剩余时间 → 升档
         // 走到点弹窗决策出口（轻触达拦不住迟到的出发）。
@@ -1460,7 +1509,13 @@ export class ScheduleTaskService {
         // ——description 是用户原句（回声），此前「只配垫底」实际上就是照搬进弹窗。
         // 缺失留空，装配层会先经一次 LLM 到点组稿再投递（见 bootstrap handler）。
         const message = task.reminderMessage || task.shortTitle || "";
-        await this.reminderHandler(nextTaskState, message);
+        // 触发时刻快照（2026-12-06）：nextTaskState 里 nextRunAt 已经推进到**下一次**
+        // （每天重复的提醒会变成明天同一时刻）。投递链用 nextRunAt 生成 firedAt /
+        // 稳定 messageId，直接传 nextTaskState 会让气泡时间变成未来时刻、台账也记错
+        // 周期。这里只把「本次刚刚触发的这一跳」交给 handler：取触发前任务的
+        // nextRunAt（手动 triggerNow 时 plannedAt 是当前时刻，不能用它）。
+        const firedOccurrenceAt = task.nextRunAt ?? task.runAt;
+        await this.reminderHandler({ ...nextTaskState, nextRunAt: firedOccurrenceAt }, message);
       }
     }
   }

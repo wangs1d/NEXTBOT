@@ -1419,6 +1419,10 @@ export async function createAppServices(
         ? scheduleWsPayloadDeleted(task.sessionId, task.taskId)
         : scheduleWsPayloadFromTask(task, action),
     );
+    // 新建/改期后立刻异步润色提前段（不阻塞当前轮，也不等到点再调 LLM）
+    if (task.kind === "reminder" && task.status === "active" && task.preReminders?.length) {
+      void polishPreRemindersForTask(task.taskId);
+    }
     // 任务一有增减，状态栏那条常驻通知就得跟着换（下一件事变了）
     pushTodayBoardRef.current?.(task.sessionId);
     // 待办权威源写路径（2026-11-12 根修）：此前 commitments 表只读不写，
@@ -1511,8 +1515,19 @@ export async function createAppServices(
     // 文案没经过模型手笔——投递前补一次 LLM 组稿，失败回落传入 message（已是
     // 中性词，原句 title/description 在投递链里已不兜底）。预告段有自己的
     // preReminderPolish，不重复组稿。
+    // 本次触发的这一跳（不是推进后的下一次）：到点提醒的 firedAt / 稳定消息 id /
+    // 触达台账都锚在这一刻。重复提醒的 nextTaskState 已是下一次，不能拿来当本次。
+    const firedAtIso = task.nextRunAt ?? task.runAt;
     let outboundBase = message;
-    if (!task.reminderMessage?.trim() && options?.preReminder !== true && reminderFireCompose) {
+    // 组稿只在「完全没有模型手笔」时发生（2026-12-06）：shortTitle 也是模型写的
+    // 中性事项词，有它就直接投递，不在投递链上等 LLM（此前只有 reminderMessage
+    // 才跳过组稿，模型常只写 shortTitle，弹窗被 LLM 拖慢数秒乃至 8s 超时）。
+    if (
+      !task.reminderMessage?.trim() &&
+      !task.shortTitle?.trim() &&
+      options?.preReminder !== true &&
+      reminderFireCompose
+    ) {
       outboundBase = await reminderFireCompose({
         sessionId: task.sessionId,
         facts: {
@@ -1532,23 +1547,10 @@ export async function createAppServices(
     // 2026-10-05 定调提醒统一归灵动岛，桌面弹窗退役为纯决策出口）。
     // 预告段无 task.title 时给出段名，避免岛上只有泛化「提醒」。
     const preReminder = options?.preReminder === true;
-    // 预告段过统一语气层（2026-10-25）：模板是报数机器腔，润色成对话式
-    // 「你说的今天10点…现在可以出发了」；到点主提醒与升档决策出口不过润色
-    // （主提醒创建时已是模型手笔，升档要快、要确定性）。
-    const outboundMessage =
-      preReminder && preReminderPolish
-        ? await preReminderPolish({
-            sessionId: task.sessionId,
-            draft: displayMessage,
-            // 只给 agent 事实：说得出口就行，内部段名/分级结构一律不进去
-            facts: {
-              事项: task.shortTitle || task.title || task.description || "",
-              开始时间: formatNextRunAtLocal(task.nextRunAt ?? task.runAt, task.timezone || "Asia/Shanghai"),
-              ...(task.location?.trim() ? { 地点: task.location.trim() } : {}),
-              提醒性质: "比开始时间提前的一次预告，不是到点提醒",
-            },
-          }).catch(() => displayMessage)
-        : displayMessage;
+    // 预告段语气在**建钟/改期时**已经异步润色并落库（SchedulePreReminder.polishedMessage），
+    // 到点只做投递（2026-12-06）：把 LLM 从投递链摘出去，避免最长 8s 的润色把
+    // 「提前 30 分钟」的提醒拖到不合时宜的时刻。
+    const outboundMessage = displayMessage;
     const wsDelivered = wsConnectionRegistry.trySend(
       task.sessionId,
       JSON.stringify({
@@ -1563,6 +1565,12 @@ export async function createAppServices(
           recurrence: task.recurrence,
           status: task.status,
           nextRunAt: task.nextRunAt,
+          // 本次实际触发时刻（快照，见 handler 开头）：客户端 / 台账 / 通知 id
+          // 都锚在这一刻，不再拿推进后的下一次。
+          firedAt: Number.isFinite(Date.parse(firedAtIso)) ? Date.parse(firedAtIso) : undefined,
+          // 到点主提醒的通知 id 与随后定向手机的对话气泡共用同一口径：
+          // 两次 show 落到同一个系统通知 id 上，只留一条横幅（带按钮的那条）。
+          ...(preReminder ? {} : { deliveryId: reminderStableMessageId(task.taskId, firedAtIso, false) }),
         },
       }),
     );
@@ -1579,7 +1587,7 @@ export async function createAppServices(
         actorId: task.sessionId,
         taskId: task.taskId,
         title: task.shortTitle || task.title || "提醒",
-        runAt: task.nextRunAt ?? task.runAt,
+        runAt: firedAtIso,
         preReminder,
         channel: "desktop_island",
       });
@@ -1595,7 +1603,7 @@ export async function createAppServices(
         task.sessionId,
         task.title ?? "",
         outboundMessage,
-        task.nextRunAt ?? task.runAt,
+        firedAtIso,
         preReminder,
       );
     } else {
@@ -1606,7 +1614,7 @@ export async function createAppServices(
           task.sessionId,
           task.title ?? "",
           outboundMessage,
-          task.nextRunAt ?? task.runAt,
+          firedAtIso,
           preReminder,
         );
       }
@@ -1616,8 +1624,11 @@ export async function createAppServices(
       // importance=normal → 告知类，客户端落文字气泡不弹决策卡；
       // kind=schedule_reminder 供客户端跳过重复横幅（reminder_fired 已弹过）。
       if (preReminder !== true) {
-        const reminderRunAt = task.nextRunAt ?? task.runAt;
-        const reminderDeliveryId = `d_rm${task.taskId.slice(-6)}_${Date.now().toString(36)}`;
+        const reminderRunAt = firedAtIso;
+        // 通知 id 与刚才的 schedule.reminder_fired 完全一致（同一稳定键）：
+        // 手机端两次 show 命中同一个系统通知 id，后到的气泡版本（带按钮）
+        // 原地替换前一条，而不是并排弹两条内容相同的横幅。
+        const reminderDeliveryId = reminderStableMessageId(task.taskId, reminderRunAt, false);
         const reminderPayload: Record<string, unknown> = {
           deliveryId: reminderDeliveryId,
           // 稳定 messageId：与触发身份绑定，客户端按 (sessionId, messageId) upsert 去重。
@@ -2789,6 +2800,51 @@ export async function createAppServices(
       tier: "light",
       importance: "high",
     });
+
+  // 提前段润色（2026-12-06）：建钟/改期/冷启动时异步把每个 preReminder 的模板稿
+  // 过一遍 SpeechHub 并落库。到点投递只读落库稿，不再在必须准时的链路上等 LLM。
+  const preReminderPolishInFlight = new Set<string>();
+  async function polishPreRemindersForTask(taskId: string): Promise<void> {
+    if (preReminderPolishInFlight.has(taskId)) return;
+    preReminderPolishInFlight.add(taskId);
+    try {
+      const fresh = scheduleTaskService.getTask(taskId);
+      if (!fresh || fresh.status !== "active" || !fresh.preReminders?.length) return;
+      for (const stage of fresh.preReminders) {
+        if (stage.polishedMessage?.trim()) continue;
+        if (!preReminderPolish) return;
+        const polished = await preReminderPolish({
+          sessionId: fresh.sessionId,
+          draft: stage.message,
+          // 只给事实，不给成文草案：与到点投递时的口径一致
+          facts: {
+            事项: fresh.shortTitle || fresh.title || fresh.description || "",
+            开始时间: formatNextRunAtLocal(
+              fresh.nextRunAt ?? fresh.runAt,
+              fresh.timezone || "Asia/Shanghai",
+            ),
+            ...(fresh.location?.trim() ? { 地点: fresh.location.trim() } : {}),
+            提醒性质: "比开始时间提前的一次预告，不是到点提醒",
+          },
+        }).catch(() => "");
+        if (polished.trim()) {
+          await scheduleTaskService.setPreReminderPolishedMessage(
+            taskId,
+            stage.offsetMinutes,
+            polished,
+          );
+        }
+      }
+    } finally {
+      preReminderPolishInFlight.delete(taskId);
+    }
+  }
+  // 冷启动补齐存量任务（只扫未来 7 天内还没润色的，避免给历史日程白花 LLM）
+  setTimeout(() => {
+    for (const task of scheduleTaskService.listPreRemindersNeedingPolish()) {
+      void polishPreRemindersForTask(task.taskId);
+    }
+  }, 15_000).unref?.();
   // 画像 v2 统一输出（ProfileRouter）：query/brief 视图 + profile.query 工具取数口。
   // 主对话按需注入（2026-11-12 根修）：意图词表路由与 identity 恒带层已退役，
   // 注入走 T2 字面命中 + T3 语义召回（brain/profile-semantic-recall.ts），Agent

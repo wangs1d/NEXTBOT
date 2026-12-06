@@ -46,6 +46,12 @@ export type SchedulePreReminder = {
   label: string;
   /** 该段实际推送的完整文案 */
   message: string;
+  /**
+   * 提前润色稿（2026-12-06）：建钟/改期后由 SpeechHub 异步生成并落库。
+   * 到点投递只读这一份——把 LLM 从「必须准时」的投递链上摘出去，
+   * 否则模板润色最长 8s，系统通知会明显晚于设定时刻。
+   */
+  polishedMessage?: string;
 };
 
 export type ScheduleEventFactors = {

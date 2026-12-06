@@ -128,6 +128,54 @@ test("registry 只有桌面端在线时也触发镜像，手机端在线则标�
   assert.equal(seen.length, 0, "手机端已收到：不触发离线镜像");
 });
 
+test("语音消息 / 站内信 / 比价结果 / 定时天气 离线时都弹系统通知", () => {
+  const { pushed, pusher } = harness({ value: 1_000_000 });
+  const handle = (type: string, payload: Record<string, unknown>) =>
+    pusher.handle({
+      actorId: "u@example.com",
+      data: JSON.stringify({ type, payload }),
+      mobileDelivered: false,
+    });
+
+  handle(ServerEventType.AgentVoiceMessage, {
+    messageId: "voice-1",
+    text: "开会要迟到了",
+    transcript: "开会要迟到了",
+  });
+  handle(ServerEventType.InboxMessage, {
+    messageId: "inbox-1",
+    title: "系统通知",
+    body: "你的账号已在新设备登录",
+    importance: "normal",
+  });
+  handle("agent.shopping_auto_ready", {
+    messageId: "shop-1",
+    title: "比价好了",
+    text: "三个平台都查完了",
+  });
+  handle(ServerEventType.WeatherBrief, {
+    taskId: "task-weather-1",
+    message: "今天小雨，记得带伞。",
+  });
+
+  assert.equal(pushed.length, 4);
+  assert.deepEqual(
+    pushed.map((p) => p.event),
+    [
+      ServerEventType.AgentVoiceMessage,
+      ServerEventType.InboxMessage,
+      "agent.shopping_auto_ready",
+      ServerEventType.WeatherBrief,
+    ],
+  );
+  assert.equal(pushed[0]?.title, "语音消息");
+  assert.equal(pushed[0]?.body, "开会要迟到了");
+  assert.equal(pushed[1]?.body, "你的账号已在新设备登录");
+  assert.equal(pushed[2]?.title, "比价好了");
+  assert.equal(pushed[3]?.body, "今天小雨，记得带伞。");
+  assert.ok(pushed.every((p) => p.silent === false));
+});
+
 test("明日预览离线时推送完整卡片帧，并弹系统通知", () => {
   const { pushed, pusher } = harness({ value: 1_000_000 });
   const frame = eveningDigestFrame();

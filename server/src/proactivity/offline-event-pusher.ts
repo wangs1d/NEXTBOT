@@ -33,6 +33,16 @@ const MIRRORED_TYPES = new Set<string>([
   ServerEventType.CardUpdate,
   ServerEventType.EveningDigest,
   "agent.today_board",
+  // 2026-12-06：以下事件此前只走 WS——手机不在线（App 被杀/断网）时用户
+  // 完全收不到任何系统通知。它们是「服务端主动发给用户的消息」，统一并入
+  // 离线镜像，由厂商通道弹系统横幅。
+  ServerEventType.AgentVoiceMessage,
+  ServerEventType.AgentVoiceAlarm,
+  ServerEventType.InboxMessage,
+  ServerEventType.WeatherBrief,
+  // 这两类在协议枚举里没有常量（沿用字面量），与发送端逐字一致。
+  "agent.proactive_voice",
+  "agent.shopping_auto_ready",
 ]);
 
 type MappedEvent = {
@@ -100,6 +110,83 @@ function mapEvent(type: string, payload: Record<string, unknown>): MappedEvent |
       kind: "evening_digest",
       deliveryId: stableKey,
       stableKey,
+      silent: false,
+    };
+  }
+  if (type === ServerEventType.AgentVoiceMessage) {
+    const messageId = (payload.messageId ?? "").toString().trim();
+    const text = summaryOf(payload.transcript ?? payload.text, "");
+    const deliveryId = messageId ? `voice-${messageId}` : `voice-${shortHash(JSON.stringify(payload))}`;
+    return {
+      title: "语音消息",
+      body: text || "给你发了一条语音消息",
+      importance: "medium",
+      // 语音条属于即时聊天内容 → 华为 IM 分类（与正常消息同一权益）
+      kind: "message",
+      deliveryId,
+      stableKey: deliveryId,
+      silent: false,
+    };
+  }
+  if (type === ServerEventType.AgentVoiceAlarm || type === "agent.proactive_voice") {
+    const text = summaryOf(payload.text, "");
+    if (!text) return null;
+    const messageId = (payload.messageId ?? payload.deliveryId ?? "").toString().trim();
+    const deliveryId = messageId
+      ? `voice-${type}-${messageId}`
+      : `voice-${type}-${shortHash(JSON.stringify(payload))}`;
+    return {
+      title: (payload.title ?? "").toString().trim() || (type === "agent.proactive_voice" ? "语音消息" : "语音提醒"),
+      body: text,
+      importance: (payload.priority ?? "").toString() === "urgent" ? "high" : "medium",
+      kind: "message",
+      deliveryId,
+      stableKey: deliveryId,
+      silent: false,
+    };
+  }
+  if (type === "agent.shopping_auto_ready") {
+    const messageId = (payload.messageId ?? "").toString().trim();
+    const deliveryId = messageId
+      ? `shopping-${messageId}`
+      : `shopping-${shortHash(JSON.stringify(payload))}`;
+    return {
+      title: (payload.title ?? "").toString().trim() || "比价好了",
+      body: summaryOf(payload.text, "比价结果已经出来了"),
+      importance: "medium",
+      kind: "message",
+      deliveryId,
+      stableKey: deliveryId,
+      silent: false,
+    };
+  }
+  if (type === ServerEventType.InboxMessage) {
+    const messageId = (payload.messageId ?? "").toString().trim();
+    if (!messageId) return null;
+    const deliveryId = `inbox-${messageId}`;
+    return {
+      title: (payload.title ?? "").toString().trim() || "新消息",
+      body: summaryOf(payload.body, ""),
+      importance: (payload.importance ?? "normal").toString(),
+      kind: "message",
+      deliveryId,
+      stableKey: deliveryId,
+      silent: false,
+    };
+  }
+  if (type === ServerEventType.WeatherBrief) {
+    const body = summaryOf(payload.message, "");
+    if (!body) return null;
+    const taskId = (payload.taskId ?? "").toString().trim() || shortHash(JSON.stringify(payload));
+    const deliveryId = `weather-${taskId}`;
+    return {
+      title: "天气简报",
+      body,
+      importance: "medium",
+      // 工作事项提醒（华为 WORK）：天气是日程安排的一部分
+      kind: "weather_brief",
+      deliveryId,
+      stableKey: deliveryId,
       silent: false,
     };
   }
