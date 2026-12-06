@@ -54,7 +54,11 @@ class DigitalHumanAvatarApi {
       ));
     final http.StreamedResponse response =
         await _client.send(request).timeout(const Duration(seconds: 60));
-    final String body = utf8.decode(await response.stream.toBytes());
+    // 只对「等响应头」设超时不够：网络半开/服务进程卡住时响应体可能永远
+    // 读不完，调用方的缓冲状态会跟着一直转圈。响应体同样要有上限。
+    final String body = utf8.decode(
+      await response.stream.toBytes().timeout(const Duration(seconds: 30)),
+    );
     if (response.statusCode != 200) {
       throw StateError(_httpErrorMessage(response.statusCode, body));
     }
