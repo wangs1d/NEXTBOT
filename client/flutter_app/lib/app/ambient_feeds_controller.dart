@@ -52,6 +52,10 @@ class AmbientFeedsController {
         } else if (type == "inbox.message") {
           // 站内信：服务端已落盘必达，这里只做即时提醒，两端同一处理。
           return instance.onInboxMessage(payload);
+        } else if (type == "weather.brief") {
+          // 定时天气简报到点：服务端只推这一条事件，此前手机端没有消费方，
+          // 用户收不到任何触达。这里并入环境信息流统一处理。
+          return instance.onWeatherBrief(payload);
         }
       },
     );
@@ -150,7 +154,14 @@ class AmbientFeedsController {
         // 根本看不见（进程可能被冻结后恢复，视内早已不可见）——后台一律发
         // 系统通知；前台保持原跳过逻辑（对话页视内可见，无需通知）。
         if (!(isChatTabActive?.call() ?? false) || _backgrounded) {
-          unawaited(LocalNotificationService.show(title: text, body: ""));
+          // 通知 id 与服务端随后定向手机的对话气泡一致（同一条提醒共用一个
+          // deliveryId）：两条 show 命中同一个系统通知，气泡那条原地替换横幅，
+          // 不会并排出现两条相同提醒。
+          unawaited(LocalNotificationService.show(
+            title: text,
+            body: "",
+            deliveryId: payload["deliveryId"]?.toString(),
+          ));
         }
       } else {
         // 岛上只出提醒文案本身（2026-10-19 修订，取代 2026-10-07「标题+说明
@@ -199,18 +210,36 @@ class AmbientFeedsController {
     final String inboxTitle = payload["title"]?.toString() ?? "新消息";
     final String inboxBody = payload["body"]?.toString() ?? "";
     final String inboxId = payload["messageId"]?.toString() ?? "";
-    final String inboxImportance = payload["importance"]?.toString() ?? "normal";
-    final bool inboxImportant =
-        inboxImportance == "high" || inboxImportance == "critical";
     // 角标即时 +1（轮询会在下个周期校准）
     bumpInboxUnread?.call();
-    // 手机后台（类微信常在线）：系统通知触达，点开回前台后到邮箱-消息 Tab 查看
-    if (isMobile && _backgrounded && inboxImportant) {
+    // 手机后台（类微信常在线）：系统通知触达，点开回前台后到邮箱-消息 Tab 查看。
+    // 2026-12-06：站内信本身就是「服务端主动发来的消息」，不再按 importance
+    // 过滤——normal 级的运营/平台消息此前在后台被静默，用户完全不知道有新信。
+    if (isMobile && _backgrounded) {
       unawaited(LocalNotificationService.show(
-        title: inboxTitle, body: inboxBody,
+        title: inboxTitle,
+        body: inboxBody,
+        deliveryId: inboxId.isEmpty ? null : "inbox-$inboxId",
       ));
     } else {
       await showInboxSnackBar?.call(inboxTitle, inboxBody, inboxId);
+    }
+  }
+
+  /// 定时天气简报到点（weather.brief）。
+  ///
+  /// 服务端 `setWeatherBriefHandler` 只发这一条 WS 事件，没有对话气泡、也没有
+  /// 厂商推送兜底。手机端补一条系统通知，保证「定时要看的天气」到点能弹出。
+  Future<void> onWeatherBrief(Map<String, dynamic> payload) async {
+    final String message = payload["message"]?.toString().trim() ?? "";
+    if (message.isEmpty) return;
+    if (isMobile) {
+      final String taskId = payload["taskId"]?.toString() ?? "";
+      unawaited(LocalNotificationService.show(
+        title: payload["title"]?.toString() ?? "天气简报",
+        body: message,
+        deliveryId: taskId.isEmpty ? null : "weather-$taskId",
+      ));
     }
   }
 

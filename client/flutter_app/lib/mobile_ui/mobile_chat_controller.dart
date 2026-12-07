@@ -2580,6 +2580,12 @@ class MobileChatController extends ChangeNotifier {
         body: text,
         deliveryId: deliveryId.isEmpty ? null : deliveryId,
         intentId: intentId.isEmpty ? null : intentId,
+        // 到点提醒的横幅已用 deliveryId 弹过一次（无按钮）；这条带按钮的
+        // 对话气泡必须命中同一个系统通知 id，否则会并排出现两条。
+        notificationKey: (payload["kind"]?.toString() ?? "") == "schedule_reminder" &&
+                deliveryId.isNotEmpty
+            ? deliveryId
+            : null,
         actions: actions,
         why: why.isEmpty ? null : why,
       ));
@@ -2686,6 +2692,16 @@ class MobileChatController extends ChangeNotifier {
     _mainThreadMessages.add(msg);
     _persist(msg);
     notifyListeners();
+    // 后台触达（2026-12-06）：比价登录自动闭环是用户主动发起的长流程，
+    // 结果卡到达时 App 多半在后台。此前只落对话流、不弹系统通知，用户
+    // 不知道已经比完了。
+    if (_appBackgrounded && text.trim().isNotEmpty) {
+      unawaited(LocalNotificationService.show(
+        title: payload["title"]?.toString() ?? "比价好了",
+        body: text.trim(),
+        deliveryId: "shopping-$serverMessageId",
+      ));
+    }
   }
 
   /// 语音条落地（agent.voice.message，与桌面 main.dart:2244 同构）。
@@ -2738,6 +2754,16 @@ class MobileChatController extends ChangeNotifier {
     _mainThreadMessages.add(voiceMsg);
     _persist(voiceMsg);
     notifyListeners();
+    // 后台触达（2026-12-06）：语音条此前只落对话流，App 在后台时用户完全
+    // 感知不到「Agent 发来一条语音」。后台补一条系统通知，正文用转写文本。
+    final String notifyBody = transcript.trim().isNotEmpty ? transcript.trim() : text.trim();
+    if (_appBackgrounded && notifyBody.isNotEmpty) {
+      unawaited(LocalNotificationService.show(
+        title: "语音消息",
+        body: notifyBody,
+        deliveryId: "voice-$messageId",
+      ));
+    }
   }
 
   /// 执行一个「拍板」动作（2026-11-13「通知即界面」）。

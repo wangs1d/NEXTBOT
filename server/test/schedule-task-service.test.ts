@@ -79,8 +79,7 @@ test("creates cron task and computes next run", async () => {
   });
 });
 
-test("triggers webhook task by token", async () => {
-  await withTempScheduleFile(async (service) => {
+test("triggers webhook task by token", async () => {  await withTempScheduleFile(async (service) => {
     let fired = 0;
     service.setReminderHandler(async () => {
       fired += 1;
@@ -101,6 +100,47 @@ test("triggers webhook task by token", async () => {
     assert.equal(triggered.taskId, task.taskId);
     assert.equal(fired, 1);
   });
+});
+
+test("重复提醒触发时，handler 拿到的是本次触发时刻而不是推进后的下一次", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-fired-at-"));
+  try {
+    let now = new Date("2026-12-06T10:00:00.000Z");
+    const service = new ScheduleTaskService({
+      persistPath: join(dir, "schedule-tasks.json"),
+      now: () => now,
+    });
+    const firedAt: Array<string | null> = [];
+    service.setReminderHandler(async (task) => {
+      firedAt.push(task.nextRunAt);
+    });
+    const runAt = "2026-12-06T10:01:00.000Z";
+    const task = await service.createTask({
+      sessionId: "session-recurring",
+      description: "每天喝水",
+      shortTitle: "喝水",
+      kind: "reminder",
+      runAt,
+      recurrence: "daily",
+      timezone: "Asia/Shanghai",
+    });
+
+    now = new Date("2026-12-06T10:02:00.000Z");
+    await service.runSchedulerTick();
+    // tick 内部是 void executeTask（不阻塞扫描循环），等 handler 落地
+    for (let i = 0; i < 50 && firedAt.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    assert.equal(firedAt.length, 1);
+    // 投递链的 firedAt / 稳定 messageId 必须锚在 10-06 这一跳，而不是 10-07
+    assert.equal(firedAt[0], runAt);
+    const advanced = service.getTask(task.taskId);
+    assert.notEqual(advanced?.nextRunAt, runAt, "任务库仍要推进到下一次");
+    assert.equal(advanced?.nextRunAt, "2026-12-07T10:01:00.000Z");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("emits task change events for create update and delete", async () => {

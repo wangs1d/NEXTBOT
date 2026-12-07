@@ -92,12 +92,16 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 首帧到达后 renderer 的宽高才会从 0 变成真实尺寸：用这个信号决定
+    // 何时真正切到实时层（见 [_syncLiveActive]）。
+    _renderer.addListener(_handleRendererChanged);
     unawaited(_start());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _renderer.removeListener(_handleRendererChanged);
     _disposed = true;
     _retryTimer?.cancel();
     unawaited(_teardown());
@@ -136,8 +140,30 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     if (value) _failures = 0;
     if (_live == value) return;
     _live = value;
-    widget.liveActive?.value = value;
+    _syncLiveActive();
     if (mounted) setState(() {});
+  }
+
+  void _handleRendererChanged() {
+    _syncLiveActive();
+  }
+
+  /// 只有「连接在、蒙版到位、且视频真的出了第一帧」才算实时层可显示。
+  ///
+  /// 之前一连上连接就把 `liveActive` 置 true，而蒙版/首帧还没到，外层静态
+  /// 兜底图被立刻隐藏 → 圆框里只剩背景（用户看到的「中间一个黑影」），
+  /// 等蒙版和图都到位后才突然出现实时形象。现在把切换时机推迟到首帧，
+  /// 并配合外层的透明度过渡（见 DigitalHumanAvatarVisual）。
+  void _syncLiveActive() {
+    if (_disposed) return;
+    final bool active = _live &&
+        _mask != null &&
+        _renderer.value.width > 0 &&
+        _renderer.value.height > 0;
+    final ValueNotifier<bool>? notifier = widget.liveActive;
+    if (notifier != null && notifier.value != active) {
+      notifier.value = active;
+    }
   }
 
   Future<void> _start() async {
@@ -301,8 +327,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
   }
 
   /// WS 载荷里的 mask_rev → int（缺省/非数字返回 null）。
-  static int? _parseRev(Object? rev) =>
-      rev is int ? rev : int.tryParse("$rev");
+  static int? _parseRev(Object? rev) => rev is int ? rev : int.tryParse("$rev");
 
   /// 连上控制面后的固定动作：头像对账 → cutout → 蒙版。
   Future<void> _handleReady(Object? maskRev) async {
@@ -436,6 +461,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
           _maskRev = parsed;
         });
       }
+      _syncLiveActive();
       previous?.dispose();
     } catch (_) {
       /* 蒙版不可用：视频按不透明渲染（同旧行为） */
@@ -561,6 +587,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     } else {
       _mask = null;
     }
+    _syncLiveActive();
     previous.dispose();
   }
 

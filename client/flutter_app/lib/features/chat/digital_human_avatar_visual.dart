@@ -62,7 +62,9 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     // 头像组件一出现就补一次；store 的当前头像或历史原图变化时再补——
     // 静态层显示原图的时间窗口尽量短（抠好落盘后 store 通知自动换成 cutout）。
     DigitalHumanAvatarStore.instance.path.addListener(_ensureCutout);
-    DigitalHumanAvatarStore.instance.fallbackSourcePath.addListener(_ensureCutout);
+    DigitalHumanAvatarStore.instance.fallbackSourcePath
+        .addListener(_ensureCutout);
+    DigitalHumanAvatarStore.instance.cutoutVersion.addListener(_onCutoutVersion);
     _ensureCutout();
   }
 
@@ -70,11 +72,18 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     unawaited(DigitalHumanLocalMatte.ensure());
   }
 
+  /// cutout 内容版本变化（同一路径被服务端抠图覆盖）→ 重建静态层。
+  void _onCutoutVersion() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     DigitalHumanAvatarStore.instance.path.removeListener(_ensureCutout);
     DigitalHumanAvatarStore.instance.fallbackSourcePath
         .removeListener(_ensureCutout);
+    DigitalHumanAvatarStore.instance.cutoutVersion
+        .removeListener(_onCutoutVersion);
     _liveActive.dispose();
     super.dispose();
   }
@@ -101,34 +110,33 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
                 return ValueListenableBuilder<bool>(
                   valueListenable: _liveActive,
                   builder: (BuildContext context, bool liveActive, _) {
-                    final bool showStatic = !liveActive;
-
                     if (!widget.showBase) {
                       // 裸展示：不带任何底座/框，只有人物本体（实时帧 + 静态兜底）。
-                      final Widget bare = showStatic
-                          ? _staticFallback(
-                              width: _imageWidth,
-                              height: _imageHeight,
-                              cutoutPath: cutoutPath,
-                              historyCutoutPath: historyCutout,
-                              customPath: customPath,
-                            )
-                          : const SizedBox.expand();
+                      final Widget bare = _staticLayer(
+                        liveActive: liveActive,
+                        child: _staticFallback(
+                          width: _imageWidth,
+                          height: _imageHeight,
+                          cutoutPath: cutoutPath,
+                          historyCutoutPath: historyCutout,
+                          customPath: customPath,
+                        ),
+                      );
                       return SizedBox(
                         width: _imageWidth,
                         height: _imageHeight,
                         child: Stack(
                           fit: StackFit.expand,
                           children: <Widget>[
-                            Center(child: bare),
-                            // 实时数字人（会动）：本地推流始终盖在静态层之上（自定义
-                            // 头像也会经服务重建进推流），断流/无服务时静态层兜底。
+                            // 实时数字人（会动）：本地推流铺在静态层之下，静态层
+                            // 在首帧真正可显示后淡出（见 [_staticLayer]）。
                             if (DigitalHumanRtcView.globallyEnabled)
                               DigitalHumanRtcView(
                                 fit: BoxFit.cover,
                                 alignment: Alignment.topCenter,
                                 liveActive: _liveActive,
                               ),
+                            Center(child: bare),
                           ],
                         ),
                       );
@@ -136,93 +144,98 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
 
                     // 圆内人物：宽 = 圆直径，高按 683:900 等比放大、顶对齐，
                     // 超出圆底的部分被 ClipOval 裁掉 → 头顶贴圆顶、人物收在框内。
-                    final Widget character = showStatic
-                        ? _staticFallback(
-                            width: widget.circleSize,
-                            height: widget.circleSize * 900.0 / 683.0,
-                            cutoutPath: cutoutPath,
-                            historyCutoutPath: historyCutout,
-                            customPath: customPath,
-                            alignment: Alignment.topCenter,
-                          )
-                        : const SizedBox.expand();
-
-            if (widget.clipInsideCircle) {
-              // 人物收在圆框中：圆形虚化底座 + 顶对齐人物，整体圆形裁剪。
-              return SizedBox(
-                width: widget.circleSize,
-                height: widget.circleSize,
-                child: ClipOval(
-                  clipBehavior: Clip.antiAlias,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: <Widget>[
-                      // 圆形虚化底座：背景虚化融进聊天背景，无硬边框。
-                      BackdropFilter(
-                        filter: ImageFilter.blur(
-                            sigmaX: widget.blur, sigmaY: widget.blur),
-                        child: ColoredBox(
-                          color: dark
-                              ? const Color(0x14FFFFFF)
-                              : const Color(0x0A000000),
-                        ),
-                      ),
-                      Align(
+                    final Widget character = _staticLayer(
+                      liveActive: liveActive,
+                      child: _staticFallback(
+                        width: widget.circleSize,
+                        height: widget.circleSize * 900.0 / 683.0,
+                        cutoutPath: cutoutPath,
+                        historyCutoutPath: historyCutout,
+                        customPath: customPath,
                         alignment: Alignment.topCenter,
-                        child: character,
                       ),
-                      // 实时数字人（会动）：本地推流始终盖在静态层之上。
-                      if (DigitalHumanRtcView.globallyEnabled)
-                        Positioned.fill(
-                          child: DigitalHumanRtcView(
-                            fit: BoxFit.cover,
-                            alignment: Alignment.topCenter,
-                            liveActive: _liveActive,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              );
-            }
+                    );
 
-            // 越框模式：人物头部越过圆圈上沿，底边落在圆圈内。
-            final double width = _imageWidth > widget.circleSize
-                ? _imageWidth
-                : widget.circleSize;
-            return SizedBox(
-              width: width,
-              height: widget.circleSize,
-              child: Stack(
-                clipBehavior: Clip.none,
-                alignment: Alignment.topCenter,
-                children: <Widget>[
-                  Positioned(
-                    top: 0,
-                    child: SizedBox(
-                      width: widget.circleSize,
-                      height: widget.circleSize,
-                      child: ClipOval(
-                        clipBehavior: Clip.antiAlias,
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(
-                              sigmaX: widget.blur, sigmaY: widget.blur),
-                          child: ColoredBox(
-                            color: dark
-                                ? const Color(0x14FFFFFF)
-                                : const Color(0x0A000000),
+                    if (widget.clipInsideCircle) {
+                      // 人物收在圆框中：圆形虚化底座 + 顶对齐人物，整体圆形裁剪。
+                      return SizedBox(
+                        width: widget.circleSize,
+                        height: widget.circleSize,
+                        child: ClipOval(
+                          clipBehavior: Clip.antiAlias,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: <Widget>[
+                              // 圆形虚化底座：背景虚化融进聊天背景，无硬边框。
+                              BackdropFilter(
+                                filter: ImageFilter.blur(
+                                    sigmaX: widget.blur, sigmaY: widget.blur),
+                                child: ColoredBox(
+                                  color: dark
+                                      ? const Color(0x14FFFFFF)
+                                      : const Color(0x0A000000),
+                                ),
+                              ),
+                              // 实时数字人（会动）：铺在静态层之下，静态层最后淡出。
+                              if (DigitalHumanRtcView.globallyEnabled)
+                                Positioned.fill(
+                                  child: DigitalHumanRtcView(
+                                    fit: BoxFit.cover,
+                                    alignment: Alignment.topCenter,
+                                    liveActive: _liveActive,
+                                  ),
+                                ),
+                              Align(
+                                alignment: Alignment.topCenter,
+                                child: character,
+                              ),
+                            ],
                           ),
                         ),
+                      );
+                    }
+
+                    // 越框模式：人物头部越过圆圈上沿，底边落在圆圈内。
+                    final double width = _imageWidth > widget.circleSize
+                        ? _imageWidth
+                        : widget.circleSize;
+                    return SizedBox(
+                      width: width,
+                      height: widget.circleSize,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        alignment: Alignment.topCenter,
+                        children: <Widget>[
+                          Positioned(
+                            top: 0,
+                            child: SizedBox(
+                              width: widget.circleSize,
+                              height: widget.circleSize,
+                              child: ClipOval(
+                                clipBehavior: Clip.antiAlias,
+                                child: BackdropFilter(
+                                  filter: ImageFilter.blur(
+                                      sigmaX: widget.blur, sigmaY: widget.blur),
+                                  child: ColoredBox(
+                                    color: dark
+                                        ? const Color(0x14FFFFFF)
+                                        : const Color(0x0A000000),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            top: -widget.headOverflow,
+                            child: overflowCharacter(
+                              liveActive,
+                              cutoutPath,
+                              historyCutout,
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ),
-                  Positioned(
-                    top: -widget.headOverflow,
-                    child: overflowCharacter(showStatic, cutoutPath, historyCutout),
-                  ),
-                ],
-              ),
-            );
+                    );
                   },
                 );
               },
@@ -230,6 +243,22 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
           },
         );
       },
+    );
+  }
+
+  /// 静态层淡入淡出（2026-12-06 用户要求「平滑过渡」）。
+  ///
+  /// 实时层真正出帧之前静态层保持可见；首帧就绪后淡出，断流后淡入。
+  /// 之前是硬切：连接一建立静态图就被撤掉，蒙版/首帧还没到，圆框里只剩
+  /// 背景（用户看到的「中间一个黑影」），再突然出现实时形象。
+  static const Duration _fadeDuration = Duration(milliseconds: 260);
+
+  Widget _staticLayer({required bool liveActive, required Widget child}) {
+    return AnimatedOpacity(
+      opacity: liveActive ? 0.0 : 1.0,
+      duration: _fadeDuration,
+      curve: Curves.easeOut,
+      child: child,
     );
   }
 
@@ -241,8 +270,8 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
   /// 3. 当前/历史原图——先上屏，端上抠好后自动无缝替换成 cutout；
   /// 4. 都没有 → 空态（等用户设置头像或服务同步）。
   ///
-  /// 原图只作为「立刻可见」的过渡：本地抠图通常几百毫秒内完成，cutout
-  /// 落盘后 store 会通知重建，用户几乎看不到白底过程。
+  /// 换图统一走 [AnimatedSwitcher] 淡入淡出：端上抠图落盘 / 服务端 cutout
+  /// 覆盖时不会先空一帧再跳新图（那一下也会被看成黑影）。
   ///
   /// 历史素材全部保存在本机（`avatar-history/` + 按哈希常驻的 cutout），
   /// 数字人服务没开也能显示用户自己的头像，只是不会动。
@@ -254,53 +283,57 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     required String? customPath,
     Alignment alignment = Alignment.center,
   }) {
-    final File? cutoutFile = cutoutPath == null ? null : File(cutoutPath);
-    if (cutoutFile != null && cutoutFile.existsSync()) {
-      return Image.file(
-        cutoutFile,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        alignment: alignment,
-        filterQuality: FilterQuality.high,
-        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-      );
-    }
-    final File? historyFile =
-        historyCutoutPath == null ? null : File(historyCutoutPath);
-    if (historyFile != null && historyFile.existsSync()) {
-      return Image.file(
-        historyFile,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        alignment: alignment,
-        filterQuality: FilterQuality.high,
-        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-      );
+    final String? path =
+        _staticPath(cutoutPath, historyCutoutPath, customPath);
+    // 服务端 cutout 覆盖端上 cutout 时路径不变，用版本号让 Image 换 key，
+    // 配合 store 里的图片缓存 evict 真正重新解码；原图路径不受影响。
+    final int revision = path != null &&
+            (path == cutoutPath || path == historyCutoutPath)
+        ? DigitalHumanAvatarStore.instance.cutoutRevision
+        : 0;
+    return AnimatedSwitcher(
+      duration: _fadeDuration,
+      switchInCurve: Curves.easeOut,
+      switchOutCurve: Curves.easeIn,
+      child: path == null
+          ? const SizedBox.expand()
+          : Image.file(
+              File(path),
+              key: ValueKey<String>("$path#$revision"),
+              width: width,
+              height: height,
+              fit: BoxFit.cover,
+              alignment: alignment,
+              // 同一路径的文件被重写（服务端 cutout 覆盖端上 cutout）时，
+              // 先保留旧画面直到新图解码完成，避免中途空帧。
+              gaplessPlayback: true,
+              filterQuality: FilterQuality.high,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            ),
+    );
+  }
+
+  /// 静态层当前该显示的路径（优先级见 [_staticFallback]）。
+  String? _staticPath(
+    String? cutoutPath,
+    String? historyCutoutPath,
+    String? customPath,
+  ) {
+    if (cutoutPath != null && File(cutoutPath).existsSync()) return cutoutPath;
+    if (historyCutoutPath != null && File(historyCutoutPath).existsSync()) {
+      return historyCutoutPath;
     }
     // 原图过渡：当前头像优先，其次最近一张历史原图。先让头像出来，
     // 抠图结果落盘后 store 推送新的 cutoutPath，这里自动切走。
     final String? rawPath =
         customPath ?? DigitalHumanAvatarStore.instance.fallbackSourcePath.value;
-    final File? rawFile = rawPath == null ? null : File(rawPath);
-    if (rawFile != null && rawFile.existsSync()) {
-      return Image.file(
-        rawFile,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        alignment: alignment,
-        filterQuality: FilterQuality.high,
-        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-      );
-    }
-    return const SizedBox.expand();
+    if (rawPath != null && File(rawPath).existsSync()) return rawPath;
+    return null;
   }
 
-  /// 越框模式的人物：实时流优先（会动、透明背景），静态层兜底。
+  /// 越框模式的人物：实时流在底层（会动、透明背景），静态层在上层淡出。
   Widget overflowCharacter(
-    bool showStatic,
+    bool liveActive,
     String? cutoutPath,
     String? historyCutoutPath,
   ) {
@@ -315,23 +348,24 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
             ),
           )
         : const SizedBox.expand();
-    final Widget staticFallback = !showStatic
-        ? const SizedBox.expand()
-        : _staticFallback(
-            width: _imageWidth,
-            height: _imageHeight,
-            cutoutPath: cutoutPath,
-            historyCutoutPath: historyCutoutPath,
-            customPath: DigitalHumanAvatarStore.instance.currentPath,
-          );
+    final Widget staticFallback = _staticLayer(
+      liveActive: liveActive,
+      child: _staticFallback(
+        width: _imageWidth,
+        height: _imageHeight,
+        cutoutPath: cutoutPath,
+        historyCutoutPath: historyCutoutPath,
+        customPath: DigitalHumanAvatarStore.instance.currentPath,
+      ),
+    );
     return SizedBox(
       width: _imageWidth,
       height: _imageHeight,
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          Center(child: staticFallback),
           live,
+          Center(child: staticFallback),
         ],
       ),
     );

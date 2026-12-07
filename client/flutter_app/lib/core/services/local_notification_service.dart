@@ -212,6 +212,10 @@ class LocalNotificationService {
     // 「为什么是现在」一句话（§3.10，服务端 explainTiming 产出）：进通知的
     // 副题行（subText），同一条 proactive 渠道、不新建渠道；缺省不带不动通知形态。
     String? why,
+    /// 通知 id 的显式覆盖（2026-12-06）：到点提醒的横幅（schedule.reminder_fired）
+    /// 与随后带按钮的对话气泡必须命中同一个系统通知 id，否则并排两条。该场景下
+    /// 服务端推送口径也是 deliveryId，所以这里统一钉死 deliveryId。
+    String? notificationKey,
   }) async {
     // 测试注入口（2026-12-02）：非空时全量委托（跳过平台初始化探测），
     // 生产链路零感知。放在 _initialized 之前——测试环境没有插件宿主。
@@ -280,6 +284,10 @@ class LocalNotificationService {
       category: AndroidNotificationCategory.reminder,
       actions: androidActions,
       subText: whyLine,
+      // 同一通知 id 的后续更新（例如到点提醒先弹无按钮横幅、随后对话气泡带着
+      // 按钮命中同一个 id）只原地刷新内容，不再二次响铃/震动——否则用户会
+      // 听到两次提示音、看到「两条」相同提醒。
+      onlyAlertOnce: true,
     );
     const DarwinNotificationDetails iosDetails = DarwinNotificationDetails(
       presentAlert: true,
@@ -291,10 +299,13 @@ class LocalNotificationService {
       iOS: iosDetails,
     );
 
-    // 通知 id 统一口径：有 intent 用 intent，没有就用 delivery（与服务端同源）
-    final String idKey = (intentId != null && intentId.isNotEmpty)
-        ? intentId
-        : (deliveryId ?? "nb-${DateTime.now().millisecondsSinceEpoch}");
+    // 通知 id 统一口径：显式覆盖优先；否则有 intent 用 intent，没有就用 delivery
+    // （与服务端同源）
+    final String idKey = notificationKey?.isNotEmpty == true
+        ? notificationKey!
+        : (intentId != null && intentId.isNotEmpty)
+            ? intentId
+            : (deliveryId ?? "nb-${DateTime.now().millisecondsSinceEpoch}");
 
     final Map<String, dynamic> payloadMap = <String, dynamic>{
       if (deliveryId != null && deliveryId.isNotEmpty) "deliveryId": deliveryId,
