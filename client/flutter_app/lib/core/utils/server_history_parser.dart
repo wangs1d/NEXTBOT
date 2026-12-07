@@ -35,6 +35,22 @@ List<Map<String, dynamic>>? parseHistoryBubbles(Object? rawBubbles) {
   return cleaned.isEmpty ? null : cleaned;
 }
 
+/// 从 assistant 正文提取结构化卡标记块（含标记本身的完整原文，可多块）。
+///
+/// 只做提取不改写：标记块原样拼回泡文本后，渲染层的既有标记解析会重建
+/// 卡片（天气/日程/钱包等场景卡都是这条通道）。无标记返回空串。
+String extractCardMarkerBlocks(String text) {
+  if (text.isEmpty || !text.contains("[AGENT_RESULT_CARD_START]")) return "";
+  final RegExp blockRe = RegExp(
+    r"\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]",
+  );
+  return blockRe
+      .allMatches(text)
+      .map((RegExpMatch m) => m.group(0) ?? "")
+      .where((String b) => b.isNotEmpty)
+      .join("\n\n");
+}
+
 ParsedServerHistory parseServerHistoryMessages({
   required List<dynamic> raw,
   required String sessionKey,
@@ -110,11 +126,25 @@ ParsedServerHistory parseServerHistoryMessages({
     final int attachmentCount = userImageUrls.isNotEmpty
         ? userImageUrls.length
         : ((item["attachmentImageCount"] as num?)?.toInt() ?? 0);
+    // 结构化卡标记回填（2026-12-07）：天气/日程等场景卡由出口以
+    // [AGENT_RESULT_CARD_START]{json}[AGENT_RESULT_CARD_END] 标记编在
+    // assistantText 里落 WAL；分泡路径此前只读 bubbles[].text，把带标记的
+    // assistantText 整段丢弃 →「当轮有天气卡、重开历史卡消失」。此处从
+    // assistantText 提取卡标记块挂到末泡正文（与实时路径卡挂末泡同构），
+    // 渲染层的标记解析会照常重建卡片。
+    final String cardMarkerBlocks =
+        role == "assistant" ? extractCardMarkerBlocks(text) : "";
     if (histBubbles != null && histBubbles.length > 1) {
       for (int j = 0; j < histBubbles.length; j++) {
-        final String bubbleText = stripAssistantProtocolFrames(
+        String bubbleText = stripAssistantProtocolFrames(
           histBubbles[j]["text"]?.toString() ?? "",
         ).trim();
+        // 卡标记块挂末泡（与媒体卡挂末泡同一口径）
+        if (j == histBubbles.length - 1 && cardMarkerBlocks.isNotEmpty) {
+          bubbleText = bubbleText.isEmpty
+              ? cardMarkerBlocks
+              : "$bubbleText\n\n$cardMarkerBlocks";
+        }
         if (bubbleText.isEmpty) continue;
         messages.add(ChatMessage(
           messageId:

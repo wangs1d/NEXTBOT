@@ -457,7 +457,7 @@ function recordRecallMissSample(
   chosen: string,
   matches: string[],
 ): void {
-  const base = process.env.PA_DATA_DIR?.trim() || getDataDir();
+  const base = getDataDir();
   const path = join(base, "tool-recall-miss-samples.ndjson");
   const line =
     JSON.stringify({

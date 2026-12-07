@@ -1,3 +1,5 @@
+import { clampFinite as clamp } from "../../../kernel/math.js";
+
 export type ScoredCandidate<T> = {
   item: T;
   score: number;
@@ -74,7 +76,3 @@ function normalizeScores<T>(candidates: Array<ScoredCandidate<T>>): number[] {
   return scores.map((s) => s / sum);
 }
 
-function clamp(n: number, min: number, max: number): number {
-  if (!Number.isFinite(n)) return min;
-  return Math.min(max, Math.max(min, n));
-}

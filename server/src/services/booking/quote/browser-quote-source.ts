@@ -20,6 +20,7 @@ import type {
   QuoteType,
   TravelQuote,
 } from "./quote-source.js";
+import { sleep } from "../../../kernel/async.js";
 
 /** AgentBrowserService 最小依赖面（open/extractText/close）。 */
 export interface BrowserResultLike {
@@ -50,15 +51,6 @@ export interface BrowserQuoteSourceConfig {
   parseText(text: string, req: QuoteRequest): TravelQuote[];
   /** 打开后额外等待毫秒（给 SPA 渲染时间，默认 1500） */
   settleMs?: number;
-}
-
-function sleep(ms: number): Promise<void> {
-  // 不 unref：本定时器永远被 await，必须持有事件循环直到兑现——
-  // unref 会让「sleep 是唯一挂起工作时」事件循环提前排空，await 永远悬空
-  // （Node 22 测试环境确定性复现：进程收摊、用例被取消）。
-  return new Promise((r) => {
-    setTimeout(r, ms);
-  });
 }
 
 export class BrowserQuoteSource implements QuoteSource {

@@ -16,6 +16,7 @@ import type { SkillManager } from "../skills/index.js";
 import type { ClientLocationWire } from "../types/client-location.js";
 import { recordToolExecution } from "./execution-metrics.js";
 import { resolveCompositeCall } from "../external-model/composite-chat-tools.js";
+import { shapeReceiptAtOutlet } from "./receipt-shaping.js";
 
 /** 工具执行中途推送给客户端的媒体卡（chat.media_ready cards 项的结构子集）。 */
 export type ToolMediaCard = {
@@ -301,10 +302,13 @@ export class ToolRegistry {
       const skillResult = await this.skillManager.execute(registryName, input, context);
       if (skillResult.ok) {
         const safe = jsonSafeResult(skillResult.result || {});
-        const ok = safe.ok !== false;
+        // query 驱动回执整形统一出口（2026-12-07）：用户/卡片拿裁剪后的回执，
+        // 下游机器消费（notifyToolExecuted → HookBus 入账等）仍拿全量事实。
+        const shaped = shapeReceiptAtOutlet(registryName, safe, context.userText);
+        const ok = shaped.ok !== false;
         recordToolExecution(registryName, ok, performance.now() - skillStartedAt);
         if (ok) this.notifyToolExecuted(registryName, input, safe, context);
-        return { ok, result: safe };
+        return { ok, result: shaped };
       }
       // 如果 Skill 不存在，继续尝试传统工具
       if (skillResult.error?.code !== "SKILL_NOT_FOUND") {
@@ -336,10 +340,13 @@ export class ToolRegistry {
     try {
       const result = await tool(input, context);
       const safeResult = jsonSafeResult(result);
-      const ok = safeResult.ok !== false;
+      // query 驱动回执整形统一出口（2026-12-07）：同上——用户/卡片裁剪，
+      // 下游 hook 全量。
+      const shapedResult = shapeReceiptAtOutlet(registryName, safeResult, context.userText);
+      const ok = shapedResult.ok !== false;
       recordToolExecution(registryName, ok, performance.now() - startedAt);
       if (ok) this.notifyToolExecuted(registryName, input, safeResult, context);
-      return { ok, result: safeResult };
+      return { ok, result: shapedResult };
     } catch (error) {
       recordToolExecution(registryName, false, performance.now() - startedAt);
       const message = error instanceof Error ? error.message : "工具执行失败";

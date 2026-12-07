@@ -205,7 +205,7 @@ export function resetBudgetGuardForTest(): void {
 /** 重启后尽力恢复当日/近期累计（读审计 NDJSON 的最后 5000 行，丢了从头计）。 */
 export function restoreBudgetFromAuditFile(): void {
   try {
-    const base = process.env.PA_DATA_DIR?.trim() || getDataDir();
+    const base = getDataDir();
     const lines = readFileSync(join(base, "llm-token-audit.ndjson"), "utf8")
       .trim()
       .split("\n")

@@ -1,22 +1,9 @@
-// 模块内的小型原子 JSON 持久化（与宿主 persist-file 同策略：tmp 原子替换 + 损坏读旧兜底）
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-
-export function readJson<T>(path: string, fallback: T): T {
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function writeJson(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(value));
-    renameSync(tmp, path);
-  } catch {
-    /* 磁盘不可写时静默（内存态仍可用） */
-  }
-}
+/**
+ * 兼容门面（2026-12-07 收敛）。
+ *
+ * 曾是 recommendation 自带的原子 JSON 持久化副本（头注释明写"与宿主 persist-file
+ * 同策略"，即已知重复）。实现已统一到 kernel/json-store.ts，此处仅转发。
+ *
+ * **新代码请直接从 `kernel/json-store.js` 导入**。
+ */
+export { readJson, writeJson, writeJsonStrict } from "../kernel/json-store.js";

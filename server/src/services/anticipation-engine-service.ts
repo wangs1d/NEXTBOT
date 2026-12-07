@@ -7,6 +7,7 @@ import type {
   LifeSignal,
   LifeSignalEvidenceWindow,
 } from "./life-signal-types.js";
+import { clamp } from "../kernel/math.js";
 
 function normalizeImportance(value: LifeSignal["importance"]): number {
   switch (value) {
@@ -23,10 +24,6 @@ function normalizeImportance(value: LifeSignal["importance"]): number {
 
 function containsAny(text: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(text));
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
 }
 
 type CandidateDraft = Omit<AnticipationCandidate, "id" | "actorId" | "signalId" | "createdAt">;

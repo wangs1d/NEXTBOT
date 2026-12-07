@@ -31,6 +31,7 @@ import {
   inferEmotionFromText,
   type EmotionSignal,
 } from "../services/emotion-memory.js";
+import { clamp01Finite as clamp01 } from "../kernel/math.js";
 
 export type MemoryChannelId =
   | "agentic"
@@ -143,13 +144,6 @@ export function loadArbitratorConfigFromEnv(
     ),
     defaultScoreWhenMissing: base.defaultScoreWhenMissing,
   };
-}
-
-function clamp01(x: number): number {
-  if (!Number.isFinite(x)) return 0;
-  if (x < 0) return 0;
-  if (x > 1) return 1;
-  return x;
 }
 
 /**

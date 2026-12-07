@@ -4,6 +4,7 @@ import {
   type ParsedIntent,
   type QueryConstraints,
 } from "./retrieval-intent.js";
+import { clamp } from "../../kernel/math.js";
 
 export type RetrievalIntent = ParsedIntent & {
   domain_scores: Record<string, number>;
@@ -319,6 +320,3 @@ function rankedKeys(scores: Record<string, number>, limit: number, floor: number
     .map(([key]) => key);
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}

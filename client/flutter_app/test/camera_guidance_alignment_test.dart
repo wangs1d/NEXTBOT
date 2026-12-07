@@ -39,6 +39,26 @@ void main() {
     expect(result.progress, 1);
   });
 
+  test("wide subject under a tall target still converges", () {
+    // A wide table against a tall box: judged per-axis this is unsolvable —
+    // too wide to back up, too short to step closer. Size is judged by area.
+    final AlignmentResult result = engine.evaluate(
+      target: const Rect.fromLTWH(0.22, 0.22, 0.56, 0.56),
+      subject: const Rect.fromLTWH(0.05, 0.42, 0.90, 0.30),
+    );
+
+    expect(result.isAligned, isTrue);
+  });
+
+  test("a subject that would be cropped still asks to back up", () {
+    final AlignmentResult result = engine.evaluate(
+      target: const Rect.fromLTWH(0.22, 0.22, 0.56, 0.56),
+      subject: const Rect.fromLTWH(0.02, 0.02, 0.96, 0.96),
+    );
+
+    expect(result.direction, GuidanceDirection.farther);
+  });
+
   test("asks for a subject when detection is lost", () {
     final AlignmentResult result = engine.evaluate(
       target: target,

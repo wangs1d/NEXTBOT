@@ -31,6 +31,7 @@ import type {
   BodyToolRegistry,
 } from "./types.js";
 import { BODY_SIGNAL_KIND } from "./types.js";
+import { clamp01 } from "../kernel/math.js";
 
 // ---- 外观接口（本地解耦）------------------------------------------------
 
@@ -908,11 +909,6 @@ export class HomeostasisCore implements BodyModuleLike {
 /**
  * 把数值限制在 [0, 1] 区间。
  */
-function clamp01(v: number): number {
-  if (v < 0) return 0;
-  if (v > 1) return 1;
-  return v;
-}
 
 /**
  * 把 UserLocationLike 返回的位置信息格式化为字符串。

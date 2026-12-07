@@ -2,6 +2,7 @@ import "dart:async";
 
 import "package:flutter/material.dart";
 
+import "../../core/services/agent_avatar_sync.dart";
 import "../../core/services/digital_human_avatar_api.dart";
 import "../../core/services/digital_human_avatar_store.dart";
 import "../../core/services/digital_human_local_matte.dart";
@@ -51,6 +52,9 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
     try {
       // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
       await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
+      // 账号级云端持久化（2026-12-07）：推上 /api/agent-avatar，手机端
+      // 启动对账即可拉到。失败静默——本地已保存，下次启动自愈补推。
+      unawaited(AgentAvatarSync.pushLocal(image.bytes));
       // 端上抠图兜底（2026-12-04 更换历史定调）：新图先由本机现抠一份落
       // 历史，服务离线时静态头像也是抠好的；服务端抠图就绪后按 rev 覆盖。
       unawaited(DigitalHumanLocalMatte.ensure());

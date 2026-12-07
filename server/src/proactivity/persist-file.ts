@@ -1,35 +1,10 @@
-// 小型 JSON 落盘工具：目录自动创建 + tmp 原子替换（写一半损坏时读旧文件兜底）
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-
-export function readJson<T>(path: string, fallback: T): T {
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function writeJson(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(value));
-    renameSync(tmp, path);
-  } catch {
-    try {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify(value));
-    } catch {
-      /* 磁盘不可写时静默（内存态仍可用） */
-    }
-  }
-}
-
-/** Durability-critical state must fail visibly; callers must not acknowledge a lost write. */
-export function writeJsonStrict(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value));
-  renameSync(tmp, path);
-}
+/**
+ * 兼容门面（2026-12-07 收敛）。
+ *
+ * 本文件曾是 proactivity 的私有 JSON 落盘工具，但被 40+ 个模块 import，实际上
+ * 早已是全局基础设施——位置在 proactivity 下属于历史意外。实现已迁至
+ * kernel/json-store.ts，这里只做转发，避免一次性改动 40 个调用点。
+ *
+ * **新代码请直接从 `kernel/json-store.js` 导入**，别再从这里拿。
+ */
+export { readJson, writeJson, writeJsonStrict } from "../kernel/json-store.js";

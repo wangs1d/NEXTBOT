@@ -183,7 +183,7 @@ void main() {
     const Size(844, 390)
   ]) {
     testWidgets(
-        "real camera surface fits ${size.width} x ${size.height} and manual zoom releases auto control",
+        "real camera surface fills ${size.width} x ${size.height}",
         (WidgetTester tester) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
@@ -197,7 +197,11 @@ void main() {
       camera.emit();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text("人像"), findsOneWidget);
+      // The scene label chip and the zoom chips are gone: the viewfinder is
+      // full screen and the coaching is fully automatic.
+      expect(find.text("人像"), findsNothing);
+      expect(find.text("1×"), findsNothing);
+      expect(find.text("完成"), findsNothing);
       expect(find.byType(CameraGuidanceOverlay), findsOneWidget);
       expect(tester.takeException(), isNull);
       final int buildsBefore = camera.previewBuilds;
@@ -205,20 +209,13 @@ void main() {
       await tester.pump(const Duration(milliseconds: 150));
       expect(camera.previewBuilds, buildsBefore,
           reason: "inference must not rebuild the camera texture");
-      await tester.tap(find.text("2×"));
-      await tester.pump();
-      expect(camera.zooms.last, 2);
-      expect(find.text("自动 2.0×"), findsOneWidget);
-      await tester.tap(find.text("自动 2.0×"));
-      await tester.pump();
-      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 1));
     });
   }
 
   testWidgets(
-      "automatic zoom reaches the platform in small steps and manual selection stops it",
+      "automatic zoom reaches the platform in small steps",
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -238,15 +235,6 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 520)));
     await tester.pump(const Duration(milliseconds: 80));
     expect(camera.zooms.last, closeTo(1.075, .00001));
-    await tester.tap(find.text("2×"));
-    await tester.pump();
-    expect(camera.zooms.last, 2);
-    final int commands = camera.zooms.length;
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 520)));
-    await tester.pump(const Duration(milliseconds: 800));
-    expect(camera.zooms.length, commands,
-        reason: "manual selection must remain in control");
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
   });
@@ -274,7 +262,7 @@ void main() {
           find.text(state.zoomAdjusting
               ? "正在自动调整取景"
               : state.guidanceReady
-                  ? "构图就绪，按下快门"
+                  ? "就是现在"
                   : "对准你想拍的画面"),
           findsOneWidget);
       expect(tester.takeException(), isNull);

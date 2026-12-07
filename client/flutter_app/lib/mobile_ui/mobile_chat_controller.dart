@@ -1138,7 +1138,14 @@ class MobileChatController extends ChangeNotifier {
       final http.Response res = await NbHttp.get(uri,
               headers: AccessCredentialStore.instance.authHeaders)
           .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return 0;
+      if (res.statusCode != 200) {
+        // 拉取失败必须退闸（2026-12-07「重开后最近一段历史迟迟不渲染」根修）：
+        // 否则冷启动赶上网络不顺拉空一次，这段历史就只能等「掉线再重连」
+        // 才有机会补——首连不做对账，WS 一次连上就永远缺着。退闸后由
+        // ws_connected 分支的首连补偿立即重试（已成功则闸照常挡掉）。
+        _serverHistoryPulled.remove(key);
+        return 0;
+      }
       final Map<String, dynamic> body =
           jsonDecode(res.body) as Map<String, dynamic>;
       // 旁聊历史必须严格属于请求的会话键。服务端一旦把请求钉到别的线程
@@ -1175,6 +1182,9 @@ class MobileChatController extends ChangeNotifier {
       );
     } catch (e) {
       debugPrint("[MobileChatController] 服务端历史拉取失败(跳过回填): $e");
+      // 失败退闸：与上方非 200 同理，失败必须允许重试，否则启动时网络不顺
+      // 拉空一次后这段历史要等下次断线重连才有机会补（首连不触发对账）。
+      _serverHistoryPulled.remove(key);
       return 0;
     }
   }
@@ -1812,6 +1822,15 @@ class MobileChatController extends ChangeNotifier {
         final bool isReconnect = _routerSawWsConnected;
         _routerSawWsConnected = true;
         _everConnected = true;
+        // 首连补偿（2026-12-07）：启动时 `_pullServerHistory` 因网络不顺失败
+        // 会退闸（见 `_pullServerHistoryFor`），但重连对账只认「掉线再重连」
+        // ——冷启动后第一次连上不算，缺的那段历史会一直缺到下次断线。这里
+        // 补上：主线程还没拉成功过就补拉一次；启动拉取仍在飞行或已成功时，
+        // 拉取闸直接挡掉，不会重复请求。
+        if (!_ownsConnection &&
+            !_serverHistoryPulled.contains(_mainSessionKey)) {
+          unawaited(_pullServerHistory());
+        }
         if (isReconnect && !_ownsConnection) {
           _serverHistoryPulled.clear();
           unawaited(_reconcileAfterReconnect());

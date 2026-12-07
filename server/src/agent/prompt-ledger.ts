@@ -30,7 +30,7 @@ export type PromptLedgerRecord = {
 };
 
 function ledgerPath(): string {
-  const base = process.env.PA_DATA_DIR?.trim() || getDataDir();
+  const base = getDataDir();
   return join(base, "prompt-ledger.ndjson");
 }
 

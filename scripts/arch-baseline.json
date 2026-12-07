@@ -1,0 +1,34 @@
+{
+  "direct-fs-write": {
+    "total": 109,
+    "files": 81
+  },
+  "direct-sqlite": {
+    "total": 1,
+    "files": 1
+  },
+  "raw-console": {
+    "total": 1776,
+    "files": 319
+  },
+  "direct-env": {
+    "total": 726,
+    "files": 249
+  },
+  "raw-setInterval": {
+    "total": 53,
+    "files": 46
+  },
+  "hardcoded-timezone": {
+    "total": 48,
+    "files": 20
+  },
+  "local-clamp-def": {
+    "total": 4,
+    "files": 4
+  },
+  "local-sleep-def": {
+    "total": 0,
+    "files": 0
+  }
+}

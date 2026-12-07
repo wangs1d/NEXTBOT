@@ -15,7 +15,7 @@
 // 写入方：
 //  1. ProactiveDeliveryService 投递成功后，kind 以 "action." 开头的提案自动落库（告知类）；
 //  2. POST /agent/activities（执行类，可携带结构化 detail）。
-// 持久化：单 JSON 文件（persist-file 原子替换），每个 actor 最多保留 MAX_PER_ACTOR 条。
+// 持久化：单 JSON 文件（原子替换），每个 actor 最多保留 MAX_PER_ACTOR 条。
 import { readJson, writeJson } from "./persist-file.js";
 
 export type AgentActivityStatus = "pending" | "done" | "failed" | "changed";

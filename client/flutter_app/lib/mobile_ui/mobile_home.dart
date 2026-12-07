@@ -768,7 +768,13 @@ class MobileHomePageState extends State<MobileHomePage>
             ? _buildTab(0) // 对话页：从物理顶端铺满，不包顶部 SafeArea
             : _wrapNonChatTab(i);
       }
-      tabs.add(_tabCache[i] ?? const SizedBox.shrink());
+      // TickerMode 门控（2026-12-07 流畅度）：IndexedStack 不会自动静音离屏
+      // tab 的 ticker/Timer——隐藏页的轮播、呼吸灯等动画照跑，每帧都在跟
+      // 前台页抢 UI 线程。只有当前 tab 保留动画能力。
+      final Widget? tab = _tabCache[i];
+      tabs.add(tab == null
+          ? const SizedBox.shrink()
+          : TickerMode(enabled: i == _tabIndex, child: tab));
     }
     return tabs;
   }
@@ -894,33 +900,49 @@ class MobileHomePageState extends State<MobileHomePage>
                         stops: const <double>[0, 0.55, 1],
                       ),
                     ),
-              child: AnimatedBuilder(
-                animation: _glowAnim,
-                builder: (BuildContext context, Widget? child) {
-                  final double t =
-                      Curves.easeInOutSine.transform(_glowAnim.value);
-                  // 呼吸灯向内：灰光贴着胶囊内侧边缘，缓慢明暗并向内淡出。
-                  return CustomPaint(
-                    painter: dark
-                        ? _InnerRimGlowPainter(alpha: 0.07 + 0.05 * t)
-                        : null,
-                    child: child,
-                  );
-                },
-                child: Row(
-                  children: <Widget>[
-                    for (int i = 0; i < 4; i++)
-                      Expanded(
-                        child: _TabItem(
-                          kind: MobileLineIconKind.values[i],
-                          selected: _tabIndex == i,
-                          p: p,
-                          onTap: () => _switchTab(i),
-                        ),
+              // 呼吸灯只在暗色主题存在（浅色 painter 为 null）。此前浅色下
+              // AnimatedBuilder 仍订阅 _glowAnim —— 60fps 空转 widget rebuild，
+              // 纯浪费（2026-12-07 流畅度修复）：浅色直接渲染 Row，零订阅。
+              child: dark
+                  ? AnimatedBuilder(
+                      animation: _glowAnim,
+                      builder: (BuildContext context, Widget? child) {
+                        final double t =
+                            Curves.easeInOutSine.transform(_glowAnim.value);
+                        // 呼吸灯向内：灰光贴着胶囊内侧边缘，缓慢明暗并向内淡出。
+                        return CustomPaint(
+                          painter: _InnerRimGlowPainter(
+                              alpha: 0.07 + 0.05 * t),
+                          child: child,
+                        );
+                      },
+                      child: Row(
+                        children: <Widget>[
+                          for (int i = 0; i < 4; i++)
+                            Expanded(
+                              child: _TabItem(
+                                kind: MobileLineIconKind.values[i],
+                                selected: _tabIndex == i,
+                                p: p,
+                                onTap: () => _switchTab(i),
+                              ),
+                            ),
+                        ],
                       ),
-                  ],
-                ),
-              ),
+                    )
+                  : Row(
+                      children: <Widget>[
+                        for (int i = 0; i < 4; i++)
+                          Expanded(
+                            child: _TabItem(
+                              kind: MobileLineIconKind.values[i],
+                              selected: _tabIndex == i,
+                              p: p,
+                              onTap: () => _switchTab(i),
+                            ),
+                          ),
+                      ],
+                    ),
             ),
           ),
         ),

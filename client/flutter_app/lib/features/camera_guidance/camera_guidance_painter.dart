@@ -1,21 +1,29 @@
+import "dart:ui" show PathMetric;
+
 import "package:flutter/material.dart";
 import "dart:math" as math;
 
 import "alignment_engine.dart";
 import "camera_guidance_state.dart";
+import "composition_templates.dart";
 import "pose_snapshot.dart";
 import "auto_composition.dart";
 
-/// Draws subject-to-target guidance or a scene grid and device level. A pose
+/// Draws subject-to-target guidance or the active composition template. A pose
 /// skeleton is shown only when a plan actually requests pose coaching.
 class CameraGuidancePainter extends CustomPainter {
   const CameraGuidancePainter(
-      {required this.state, this.subjectRect, this.targetRect, this.progress});
+      {required this.state,
+      this.subjectRect,
+      this.targetRect,
+      this.progress,
+      this.template = CompositionTemplate.thirds});
 
   final CameraGuidanceState state;
   final Rect? subjectRect;
   final Rect? targetRect;
   final double? progress;
+  final CompositionTemplate template;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -28,33 +36,21 @@ class CameraGuidancePainter extends CustomPainter {
 
     final bool scenery = state.sceneType == PhotoScene.landscape ||
         state.sceneType == PhotoScene.architecture;
-    if (scenery) {
-      final Paint grid = Paint()
-        ..color = Colors.white.withValues(alpha: 0.2)
-        ..strokeWidth = 0.8;
-      for (int i = 1; i <= 2; i++) {
-        canvas.drawLine(Offset(size.width * i / 3, 0),
-            Offset(size.width * i / 3, size.height), grid);
-        canvas.drawLine(Offset(0, size.height * i / 3),
-            Offset(size.width, size.height * i / 3), grid);
-      }
-    }
-    if (state.showTargetGuide && !scenery) {
-      _paintDashedRect(
-        canvas,
-        _scaleRect(targetRect ?? state.targetRect, size),
-        Colors.white.withValues(alpha: 0.42),
-      );
-    }
+    // The template layer is what the photographer composes against: thirds
+    // grid, golden spiral, whatever is active. Scenery gets a touch brighter
+    // because horizons are judged against the lines.
+    CompositionTemplates.draw(canvas, size, template,
+        alpha: scenery ? 0.16 : 0.11);
     if (subject != null) {
       _paintCorners(
         canvas,
         subject,
-        state.trackingFresh ? accent : accent.withValues(alpha: 0.3),
+        state.trackingFresh ? accent : accent.withValues(alpha: 0.35),
       );
     }
-    if (state.showTargetGuide && !scenery) {
-      _paintCenterGuide(canvas, size, accent);
+    if (state.showTargetGuide) {
+      _paintTargetFrame(canvas, size, accent);
+      if (!scenery) _paintCenterGuide(canvas, size, accent);
     }
     if (scenery || state.horizonRadians.abs() > 0.055) {
       _paintLevel(canvas, size);
@@ -71,38 +67,13 @@ class CameraGuidancePainter extends CustomPainter {
     );
   }
 
-  void _paintDashedRect(Canvas canvas, Rect rect, Color color) {
-    final Paint paint = Paint()
-      ..color = color
-      ..strokeWidth = 1.5
-      ..style = PaintingStyle.stroke;
-    const double dash = 8;
-    const double gap = 6;
-    _dashLine(canvas, paint, rect.topLeft, rect.topRight, dash, gap);
-    _dashLine(canvas, paint, rect.bottomLeft, rect.bottomRight, dash, gap);
-    _dashLine(canvas, paint, rect.topLeft, rect.bottomLeft, dash, gap);
-    _dashLine(canvas, paint, rect.topRight, rect.bottomRight, dash, gap);
-  }
-
-  void _dashLine(Canvas canvas, Paint paint, Offset start, Offset end,
-      double dash, double gap) {
-    final Offset vector = end - start;
-    final double length = vector.distance;
-    if (length <= 0) return;
-    final Offset unit = vector / length;
-    for (double offset = 0; offset < length; offset += dash + gap) {
-      final double endOffset = (offset + dash).clamp(0.0, length);
-      canvas.drawLine(start + unit * offset, start + unit * endOffset, paint);
-    }
-  }
-
   void _paintCorners(Canvas canvas, Rect rect, Color color) {
     final Paint paint = Paint()
       ..color = color
-      ..strokeWidth = 3
+      ..strokeWidth = 2.2
       ..strokeCap = StrokeCap.round
       ..style = PaintingStyle.stroke;
-    const double length = 16;
+    const double length = 14;
     canvas
       ..drawLine(rect.topLeft, rect.topLeft + const Offset(length, 0), paint)
       ..drawLine(rect.topLeft, rect.topLeft + const Offset(0, length), paint)
@@ -118,50 +89,100 @@ class CameraGuidancePainter extends CustomPainter {
           rect.bottomRight, rect.bottomRight + const Offset(0, -length), paint);
   }
 
-  /// One centre reticle: the dot the user lines the subject up with. When the
-  /// frame needs a nudge, a single arrow points the way; once the frame is
-  /// aligned the reticle turns green. No line ever crosses the picture.
+  /// The composition frame itself, drawn as a quiet dashed outline. This is
+  /// what makes a composition concrete: the subject goes *into this box*.
+  /// Without it the only guide is a 40px ring, and nothing on screen says
+  /// what shape or size the picture is supposed to take.
+  void _paintTargetFrame(Canvas canvas, Size size, Color accent) {
+    final Rect rect = _scaleRect(targetRect ?? state.targetRect, size);
+    final bool aligned = state.status == CameraGuidanceStatus.aligned ||
+        state.status == CameraGuidanceStatus.ready;
+    final Paint paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.4
+      ..color = aligned
+          ? accent.withValues(alpha: 0.85)
+          : Colors.white.withValues(alpha: 0.40);
+    final Path path = Path()
+      ..addRRect(RRect.fromRectAndRadius(rect, const Radius.circular(12)));
+    const double dash = 5;
+    const double gap = 6;
+    final Path dashed = Path();
+    for (final PathMetric metric in path.computeMetrics()) {
+      double distance = 0;
+      while (distance < metric.length) {
+        dashed.addPath(
+          metric.extractPath(distance, math.min(distance + dash, metric.length)),
+          Offset.zero,
+        );
+        distance += dash + gap;
+      }
+    }
+    canvas.drawPath(dashed, paint);
+  }
+
+  /// A single quiet reticle: a thin ring at the composition point, a soft dot
+  /// on the subject, one arrow when the frame needs a nudge, and a progress
+  /// arc once the shot is aligned. Nothing crosses the picture.
   void _paintCenterGuide(Canvas canvas, Size size, Color color) {
     final Offset center =
         _scaleRect(targetRect ?? state.targetRect, size).center;
+    final bool aligned = state.status == CameraGuidanceStatus.aligned ||
+        state.status == CameraGuidanceStatus.ready;
+    const double radius = 20;
+
+    canvas.drawCircle(
+      center,
+      radius + 6,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.8
+        ..color = Colors.white.withValues(alpha: aligned ? 0.16 : 0.10),
+    );
+
     final Rect? normalized = subjectRect ?? state.detection?.subjectRect;
     if (normalized != null) {
       final Offset dot = _scaleRect(normalized, size).center;
-      canvas.drawLine(
+      if (!aligned) {
+        canvas.drawLine(
           dot,
           center,
           Paint()
-            ..color = color.withValues(alpha: 0.45)
-            ..strokeWidth = 1);
+            ..color = color.withValues(alpha: 0.28)
+            ..strokeWidth = 1,
+        );
+      }
       canvas.drawCircle(
-          dot,
-          4,
-          Paint()
-            ..color = color.withValues(alpha: state.trackingFresh ? 1 : 0.3));
+        dot,
+        3.5,
+        Paint()
+          ..color = color.withValues(alpha: state.trackingFresh ? 1 : 0.35),
+      );
     }
-    final bool aligned = state.status == CameraGuidanceStatus.aligned ||
-        state.status == CameraGuidanceStatus.ready;
+
     canvas.drawCircle(
       center,
-      13,
+      radius,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4
+        ..strokeWidth = 1.6
         ..color = aligned
             ? color.withValues(alpha: 0.95)
-            : Colors.white.withValues(alpha: 0.38),
+            : Colors.white.withValues(alpha: 0.42),
     );
+
     if (aligned) {
       canvas.drawArc(
-          Rect.fromCircle(center: center, radius: 17),
-          -math.pi / 2,
-          2 * math.pi * (progress ?? state.stabilityProgress).clamp(0, 1),
-          false,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.5
-            ..strokeCap = StrokeCap.round
-            ..color = color);
+        Rect.fromCircle(center: center, radius: radius + 4),
+        -math.pi / 2,
+        2 * math.pi * (progress ?? state.stabilityProgress).clamp(0, 1),
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.4
+          ..strokeCap = StrokeCap.round
+          ..color = color,
+      );
     }
 
     final Offset unit = switch (state.alignment?.direction) {
@@ -174,9 +195,9 @@ class CameraGuidancePainter extends CustomPainter {
       _ => Offset.zero,
     };
     if (unit == Offset.zero) return;
-    final Offset tip = center + unit * 31;
-    final Offset base = center + unit * 20;
-    final Offset side = Offset(unit.dy, unit.dx) * 6;
+    final Offset tip = center + unit * (radius + 16);
+    final Offset base = center + unit * (radius + 8);
+    final Offset side = Offset(unit.dy, unit.dx) * 5.5;
     final Path arrow = Path()
       ..moveTo(tip.dx, tip.dy)
       ..lineTo(base.dx + side.dx, base.dy + side.dy)
@@ -244,5 +265,6 @@ class CameraGuidancePainter extends CustomPainter {
       oldDelegate.state != state ||
       oldDelegate.subjectRect != subjectRect ||
       oldDelegate.targetRect != targetRect ||
-      oldDelegate.progress != progress;
+      oldDelegate.progress != progress ||
+      oldDelegate.template != template;
 }

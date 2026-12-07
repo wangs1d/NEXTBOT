@@ -19,11 +19,21 @@ import "camera_guidance_overlay.dart";
 import "camera_guidance_plan.dart";
 import "camera_guidance_shots_page.dart";
 import "camera_guidance_state.dart";
+import "coaching_cue_card.dart";
+import "coaching_cues.dart";
+import "composition_candidates.dart";
+import "composition_sheet.dart";
+import "composition_templates.dart";
+import "filter_recommendation.dart";
+import "filter_recommendation_bar.dart";
 import "horizon_sensor.dart";
 import "photo_auto_enhance.dart";
+import "photo_capture_ledger.dart";
 import "photo_preset_store.dart";
 import "photo_saver.dart";
+import "photo_score.dart";
 import "preview_coordinates.dart";
+import "scene_guidance.dart";
 import "vision/mediapipe_vision_engine.dart";
 import "vision/realtime_vision_engine.dart";
 
@@ -40,6 +50,7 @@ class CameraGuidancePage extends StatefulWidget {
     this.plan,
     this.visionEngine,
     this.referenceImageBytes,
+    this.autoCapture = false,
   });
 
   /// Agent-provided shooting plan (docs §8.1). Null opens a normal camera.
@@ -48,6 +59,11 @@ class CameraGuidancePage extends StatefulWidget {
 
   /// Reference frame the agent wants the user to match (docs §9.3).
   final Uint8List? referenceImageBytes;
+
+  /// Fire the shutter by itself once the frame is aligned. Off by default:
+  /// the moment to press belongs to the person holding the phone, and the
+  /// camera only says "就是现在".
+  final bool autoCapture;
 
   static Future<List<VisionWireFrame>?> show(
     BuildContext context, {
@@ -72,6 +88,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     with WidgetsBindingObserver {
   static const Color _accent = Color(0xFF56E39F);
 
+  /// Agent-provided shooting plan present → the session was started by the
+  /// Agent and the final shot is reported back (metadata only, never bytes).
+  /// A free guided session (no plan) is a camera for the user's own photos:
+  /// everything lands in the library and nothing is handed to the chat.
+  bool get _isAgentSession => widget.plan != null;
+
   late final CameraGuidanceController _guidance;
   late final HorizonSensor _horizon;
   StreamSubscription<double>? _rollSubscription;
@@ -82,8 +104,13 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   int _lensIndex = 0;
 
   final List<CameraShot> _shots = <CameraShot>[];
+
+  /// One id per guided session: burst frames and multi-step plans share it,
+  /// which is what album burst grouping reconciles on.
+  late final String _sessionId =
+      "s-${DateTime.now().millisecondsSinceEpoch}";
+
   Uint8List? _referenceBytes;
-  bool _referenceVisible = true;
 
   bool _openingCamera = false;
   int _cameraEpoch = 0;
@@ -91,17 +118,16 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   bool _capturing = false;
   bool _processing = false;
   bool _flash = false;
+  bool _delivered = false;
   double _zoom = 1;
   bool _canZoom = true;
   double _minZoom = 1;
   double _maxZoom = 1;
-  bool _autoZoom = true;
   bool _zoomBusy = false;
-  double? _pendingManualZoom;
   Completer<void>? _zoomSettled;
   final AutoZoomPolicy _zoomPolicy = AutoZoomPolicy();
-  final ValueNotifier<double> _zoomDisplay = ValueNotifier<double>(1);
   Timer? _zoomTimer;
+  Timer? _autoCaptureTimer;
   DateTime? _lastZoomAt;
   DateTime? _lastReadyHaptic;
   bool _wasReady = false;
@@ -117,6 +143,28 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   String? _toast;
   String? _toastDetail;
   Timer? _toastTimer;
+
+  /// Panels that only exist while the user asks for them. The viewfinder
+  /// never carries a button for any of these: a double tap opens the framing
+  /// choices, a long press opens the cue card, and both close on their own.
+  bool _showCompositions = false;
+  bool _showCues = false;
+  bool _showFilters = false;
+  Timer? _filterTimer;
+  Timer? _lessonTimer;
+  PhotoScene? _filterScene;
+
+  /// The framing template under the subject: null follows the scene
+  /// automatically, a value is the user's manual pick from the framing sheet.
+  CompositionTemplate? _templateOverride;
+
+  /// The template currently drawn on the viewfinder: the manual pick, or the
+  /// camera's scene-appropriate default.
+  CompositionTemplate get _activeTemplate =>
+      _templateOverride ??
+      CompositionTemplates.autoFor(_guidance.state.sceneType);
+  CompositionCandidate? _lesson;
+  int? _lessonScore;
 
   @override
   void initState() {
@@ -248,7 +296,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       await camera.dispose();
       return;
     }
-    _zoomDisplay.value = _zoom;
     setState(() {
       _camera = camera;
       _canZoom = _maxZoom - _minZoom > 0.01;
@@ -380,7 +427,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   Future<void> _closeCamera() async {
     _cameraEpoch++;
-    _pendingManualZoom = null;
+    _autoCaptureTimer?.cancel();
+    _autoCaptureTimer = null;
     _zoomPolicy.reset();
     _guidance.resetTracking();
     final FlutterCameraController? camera = _camera;
@@ -432,19 +480,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }
   }
 
-  Future<void> _setZoom(double value, {bool automatic = false}) async {
+  Future<void> _setZoom(double value) async {
     final FlutterCameraController? camera = _camera;
     if (camera == null || !camera.value.isInitialized || _capturing) {
       return;
     }
-    if (!automatic) {
-      setState(() => _autoZoom = false);
-      _zoomPolicy.reset();
-    }
-    if (_zoomBusy) {
-      if (!automatic) _pendingManualZoom = value;
-      return;
-    }
+    if (_zoomBusy) return;
     final double next = value.clamp(_minZoom, _maxZoom);
     _zoomBusy = true;
     _zoomSettled = Completer<void>();
@@ -455,7 +496,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _lastZoomAt = DateTime.now();
       if (mounted && identical(camera, _camera)) {
         _zoom = next;
-        _zoomDisplay.value = next;
       }
     } catch (_) {
       _zoomPolicy.reset();
@@ -463,11 +503,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _zoomBusy = false;
       _zoomSettled?.complete();
       _zoomSettled = null;
-    }
-    final double? pending = _pendingManualZoom;
-    _pendingManualZoom = null;
-    if (pending != null && mounted && identical(camera, _camera)) {
-      await _setZoom(pending);
     }
   }
 
@@ -483,7 +518,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }
     if (_zoomBusy) return;
     if (!_guidance.isActivelyGuiding ||
-        !_autoZoom ||
         !_canZoom ||
         _capturing ||
         !_guidance.state.trackingFresh ||
@@ -500,7 +534,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         min: _minZoom,
         max: _maxZoom,
         now: now);
-    if (next != null) await _setZoom(next, automatic: true);
+    if (next != null) await _setZoom(next);
   }
 
   /// The shutter is never gated by coaching. Shoot, grade, file; if grading
@@ -543,6 +577,31 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       final Uint8List? thumb = await buildThumbnail(finalBytes);
       final PhotoSaveResult saved = await savePhoto(finalBytes);
       if (!mounted) return;
+      // 台账只增不改、失败静默：相册的废片清理/连拍聚组靠它取数，
+      // 但写失败绝不能影响拍照主链路。
+      final CameraGuidanceState guided = _guidance.state;
+      final SceneSignals? shotSignals = guided.detection?.sceneSignals;
+      final PhotoScore shotScore = PhotoScorer.score(PhotoScoreInput(
+        alignmentProgress: guided.alignment?.progress ?? 0,
+        stabilityProgress: guided.stabilityProgress,
+        horizonRadians: guided.horizonRadians,
+        brightness: shotSignals?.brightness ?? 0.5,
+        backlit: shotSignals?.backlit ?? false,
+      ));
+      unawaited(CaptureLedger.record(CaptureLedgerEntry(
+        fileName: saved.fileName ?? "",
+        takenAtMs: DateTime.now().millisecondsSinceEpoch,
+        sessionId: _sessionId,
+        score: shotScore.total,
+        verdict: shotScore.verdict,
+        compositionTitle:
+            guided.selectedCandidate?.title ?? guided.compositionTitle,
+        sceneType: guided.sceneType.name,
+        preset: _preset.name,
+        saveTarget: saved.target == PhotoSaveTarget.gallery
+            ? "gallery"
+            : "appFolder",
+      )));
       setState(() {
         _shots.add(CameraShot(
           bytes: finalBytes,
@@ -559,8 +618,16 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         saved.target == PhotoSaveTarget.gallery ? "已存入相册" : "已存入本地",
         graded?.summary,
       );
+      _showLesson();
       unawaited(_loadGalleryThumb());
       await _guidance.recordCapture();
+      // A multi-step plan keeps shooting on its own; only the final frame is
+      // handed back to the caller. A free guided session never hands frames
+      // back — the gallery copy is the whole deliverable (2026-12-07 定稿).
+      if (_isAgentSession &&
+          (_guidance.currentStep == null || _guidance.isLastStep)) {
+        _scheduleDeliver();
+      }
     } on CameraException catch (error) {
       _resumeAnalysis(camera);
       if (mounted) {
@@ -591,6 +658,16 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }());
   }
 
+  /// Photos exist to be handed back, so once a shot lands the page returns it
+  /// automatically. There is no separate confirm step.
+  void _scheduleDeliver() {
+    if (_delivered) return;
+    _delivered = true;
+    Future<void>.delayed(const Duration(milliseconds: 850), () {
+      if (mounted) unawaited(_deliver());
+    });
+  }
+
   void _showToast(String title, String? detail) {
     _toastTimer?.cancel();
     setState(() {
@@ -615,10 +692,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  /// Bottom-left corner is the gallery: it shows the newest photo actually in
-  /// the phone's library, and tapping it lets the user add more photos to the
-  /// same message.
+  /// Bottom-left corner is the gallery. In an Agent-driven session it lets
+  /// the user add more photos to the same request; in a free guided session
+  /// nothing is handed to a chat, so it simply reviews this session's shots.
   Future<void> _openGallery() async {
+    if (!_isAgentSession) {
+      await _openSheet();
+      return;
+    }
     final List<PickedImage> picked = await pickGalleryImages();
     if (!mounted || picked.isEmpty) return;
     final List<CameraShot> added = <CameraShot>[];
@@ -636,6 +717,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     setState(() => _shots.addAll(added));
     _showToast("已加入 ${added.length} 张相册照片", null);
     unawaited(_loadGalleryThumb());
+    _scheduleDeliver();
   }
 
   Future<void> _deliver() async {
@@ -668,27 +750,63 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _lastReadyHaptic = now;
     }
     _wasReady = ready;
+    _syncFilterBar();
+    if (widget.autoCapture) _syncAutoCapture(ready);
+  }
+
+  /// Suggested looks appear once per scene, and only while the user has not
+  /// chosen a look on purpose. Ignore them and they sink away.
+  void _syncFilterBar() {
+    final PhotoScene scene = _guidance.state.sceneType;
+    if (scene == PhotoScene.unknown || scene == _filterScene) return;
+    _filterScene = scene;
+    if (_preset != PhotoPreset.auto) return;
+    // The framing choice outranks a filter suggestion, and the two panels
+    // would sit on top of each other, so the look waits this scene out.
+    if (_showCompositions) return;
+    _filterTimer?.cancel();
+    setState(() => _showFilters = true);
+    _filterTimer = Timer(const Duration(seconds: 8), () {
+      if (mounted) setState(() => _showFilters = false);
+    });
+  }
+
+  /// The whole point of the assistant is that the user can hold the phone up
+  /// and let it finish the shot. Once recognition reports a stable, aligned
+  /// frame the shutter fires by itself.
+  void _syncAutoCapture(bool ready) {
+    final FlutterCameraController? camera = _camera;
+    final bool armed = ready &&
+        !_delivered &&
+        !_capturing &&
+        !_processing &&
+        !_zoomBusy &&
+        camera != null &&
+        camera.value.isInitialized;
+    if (!armed) {
+      _autoCaptureTimer?.cancel();
+      _autoCaptureTimer = null;
+      return;
+    }
+    if (_autoCaptureTimer != null) return;
+    _autoCaptureTimer = Timer(const Duration(milliseconds: 420), () {
+      _autoCaptureTimer = null;
+      if (!mounted || !_guidance.state.guidanceReady) return;
+      unawaited(_takePhoto());
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final CameraGuidanceState state = _guidance.state;
     final FlutterCameraController? camera = _camera;
-    final Size surface = MediaQuery.sizeOf(context);
-    final bool landscape = surface.width > surface.height;
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
         children: <Widget>[
           if (camera != null && camera.value.isInitialized)
-            Positioned.fill(
-                top: MediaQuery.paddingOf(context).top + 64,
-                left: landscape ? 16 : 0,
-                right: landscape ? surface.width * .4 : 0,
-                bottom: MediaQuery.paddingOf(context).bottom +
-                    (landscape ? 16 : 258),
-                child: _buildPreview(camera, state))
+            Positioned.fill(child: _buildPreview(camera, state))
           else
             ListenableBuilder(
                 listenable: _guidance,
@@ -704,22 +822,30 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
             child: Stack(
               fit: StackFit.expand,
               children: <Widget>[
-                _buildTopBar(),
-                _buildToast(),
+                // 自由辅助拍照拍完不再自动带回聊天，取景页需要自己的出口；
+                // Agent 计划的会话同样允许用户中途取消（pop(null) 即取消）。
+                Positioned(top: 10, left: 16, child: _buildBackButton()),
                 Positioned(
-                    left: landscape ? surface.width * .62 : 16,
-                    right: 16,
-                    bottom: 154,
+                  top: 10,
+                  left: 68,
+                  right: 16,
+                  child: Center(
                     child: ListenableBuilder(
                         listenable: _guidance,
                         builder: (_, __) => CameraCoachCard(
                             state: _guidance.state,
                             hint: _guidance.hintMessage,
-                            step: _stepText(_guidance.state)))),
+                            step: _stepText(_guidance.state))),
+                  ),
+                ),
+                _buildToast(),
+                _buildCompositionSheet(),
+                _buildCueCard(),
+                _buildFilterBar(),
+                _buildLessonCard(),
                 ListenableBuilder(
                     listenable: _guidance,
-                    builder: (_, __) =>
-                        _buildBottom(_guidance.state, landscape: landscape)),
+                    builder: (_, __) => _buildBottom(_guidance.state)),
               ],
             ),
           ),
@@ -734,34 +860,45 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   ) {
     final Size frame = _frameSize(camera);
     return LayoutBuilder(builder: (_, BoxConstraints constraints) {
+      // Cover, not contain: the viewfinder always fills the phone. The frame
+      // box keeps its real aspect ratio and simply overflows the screen.
       final Size fitted =
-          applyBoxFit(BoxFit.contain, frame, constraints.biggest).destination;
-      return Center(
-          child: SizedBox(
+          applyBoxFit(BoxFit.cover, frame, constraints.biggest).destination;
+      return Stack(
+        fit: StackFit.expand,
+        clipBehavior: Clip.hardEdge,
+        children: <Widget>[
+          Center(
+            child: SizedBox(
               width: fitted.width,
               height: fitted.height,
-              child: ClipRRect(
-                  borderRadius: BorderRadius.circular(18),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (TapDownDetails d) =>
-                        unawaited(_focusAtPoint(d.localPosition, fitted)),
-                    onVerticalDragUpdate: (DragUpdateDetails d) {
-                      if (_focusAt != null) {
-                        unawaited(_nudgeExposure(-d.delta.dy / 120));
-                      }
-                    },
-                    child: Stack(fit: StackFit.expand, children: <Widget>[
-                      RepaintBoundary(child: camera.buildPreview()),
-                      ListenableBuilder(
-                          listenable: _guidance,
-                          builder: (_, __) => CameraGuidanceOverlay(
-                              state: _guidance.state,
-                              referenceImageBytes:
-                                  _referenceVisible ? _referenceBytes : null)),
-                      _buildFocusIndicator(fitted),
-                    ]),
-                  ))));
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapDown: (TapDownDetails d) =>
+                    unawaited(_focusAtPoint(d.localPosition, fitted)),
+                onDoubleTap: () =>
+                    setState(() => _showCompositions = !_showCompositions),
+                onLongPress: () => setState(() => _showCues = !_showCues),
+                onVerticalDragUpdate: (DragUpdateDetails d) {
+                  if (_focusAt != null) {
+                    unawaited(_nudgeExposure(-d.delta.dy / 120));
+                  }
+                },
+                child: Stack(fit: StackFit.expand, children: <Widget>[
+                  RepaintBoundary(child: camera.buildPreview()),
+                  ListenableBuilder(
+                      listenable: _guidance,
+                      builder: (_, __) => CameraGuidanceOverlay(
+                          state: _guidance.state,
+                          referenceImageBytes: _referenceBytes,
+                          template: _activeTemplate)),
+                  _buildFocusIndicator(fitted),
+                ]),
+              ),
+            ),
+          ),
+        ],
+      );
     });
   }
 
@@ -780,51 +917,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       return portrait ? const Size(9, 16) : const Size(16, 9);
     }
     return portrait ? Size(shortSide, longSide) : Size(longSide, shortSide);
-  }
-
-  Widget _buildTopBar() {
-    return Positioned(
-      top: 0,
-      left: 0,
-      right: 0,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-        child: Row(
-          children: <Widget>[
-            _glassButton(Icons.close, () => Navigator.of(context).pop()),
-            if (_referenceBytes != null) ...<Widget>[
-              const SizedBox(width: 8),
-              _glassButton(
-                _referenceVisible
-                    ? Icons.layers_clear_outlined
-                    : Icons.layers_outlined,
-                () => setState(() => _referenceVisible = !_referenceVisible),
-                active: _referenceVisible,
-              ),
-            ],
-            const Spacer(),
-            ListenableBuilder(
-                listenable: _guidance,
-                builder: (_, __) => Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    decoration: BoxDecoration(
-                        color: Colors.white10,
-                        borderRadius: BorderRadius.circular(20)),
-                    child:
-                        Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
-                      const Icon(Icons.auto_awesome, color: _accent, size: 13),
-                      const SizedBox(width: 6),
-                      Text(_guidance.state.sceneType.label,
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 12)),
-                    ]))),
-            const Spacer(),
-            _buildDoneChip(),
-          ],
-        ),
-      ),
-    );
   }
 
   /// The agent's plan step, when the session is a scripted shot.
@@ -874,6 +966,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
+  /// Leave the viewfinder. Free sessions keep every already-saved photo; an
+  /// Agent-driven session that exits here counts as cancelled upstream.
+  Widget _buildBackButton() {
+    return _glassButton(Icons.close, () => Navigator.of(context).maybePop());
+  }
+
   Widget _buildToast() {
     final String? text = _toast;
     if (text == null) return const SizedBox.shrink();
@@ -915,37 +1013,172 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  Widget _buildBottom(CameraGuidanceState state, {bool landscape = false}) {
+  /// Framing choices, opened with a double tap on the viewfinder.
+  Widget _buildCompositionSheet() {
+    if (!_showCompositions) return const SizedBox.shrink();
     return Positioned(
-      left: landscape ? MediaQuery.sizeOf(context).width * .62 : 16,
+      left: 16,
+      right: 16,
+      bottom: 104,
+      child: ListenableBuilder(
+        listenable: _guidance,
+        builder: (_, __) {
+          final List<CompositionCandidate> candidates =
+              _guidance.compositionCandidates;
+          if (candidates.isEmpty) return const SizedBox.shrink();
+          // Template choices ride along in the same sheet: nothing new on
+          // the viewfinder, one double tap reaches both.
+          final List<CompositionTemplate> templates =
+              <CompositionTemplate>[
+            CompositionTemplate.auto,
+            ...CompositionTemplates.forScene(_guidance.state.sceneType),
+          ].toList();
+          return CompositionSheet(
+            candidates: candidates,
+            selected: _guidance.selectedComposition,
+            currentTitle: _guidance.selectedComposition == null
+                ? _guidance.state.compositionTitle
+                : null,
+            templates: templates,
+            activeTemplate: _activeTemplate,
+            onTemplateSelected: (CompositionTemplate template) {
+              setState(() {
+                _templateOverride =
+                    template == CompositionTemplate.auto ? null : template;
+                _showCompositions = false;
+              });
+            },
+            onSelected: (CompositionKind kind) {
+              _guidance.selectComposition(kind);
+              setState(() => _showCompositions = false);
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  /// Lines the photographer can say out loud, opened with a long press.
+  Widget _buildCueCard() {
+    if (!_showCues) return const SizedBox.shrink();
+    return Positioned(
+      left: 16,
+      right: 16,
+      bottom: 104,
+      child: ListenableBuilder(
+        listenable: _guidance,
+        builder: (_, __) {
+          final List<CoachingCue> cues =
+              CoachingCues.forScene(_guidance.state.sceneType);
+          if (cues.isEmpty) return const SizedBox.shrink();
+          return CoachingCueCard(
+            cues: cues,
+            selfie: _lenses.isNotEmpty &&
+                _lenses[_lensIndex].lensDirection == CameraLensDirection.front,
+          );
+        },
+      ),
+    );
+  }
+
+  /// Three suggested looks, shown once per scene and gone after eight
+  /// seconds if nobody touches them.
+  Widget _buildFilterBar() {
+    if (!_showFilters) return const SizedBox.shrink();
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 100,
+      child: Center(
+        child: ListenableBuilder(
+          listenable: _guidance,
+          builder: (_, __) {
+            final SceneSignals? signals =
+                _guidance.state.detection?.sceneSignals;
+            final List<FilterRecommendation> picks =
+                FilterRecommender.recommend(
+              _guidance.state.sceneType,
+              brightness: signals?.brightness ?? 0.5,
+              backlit: signals?.backlit ?? false,
+            );
+            return FilterRecommendationBar(
+              recommendations: picks,
+              current: _preset,
+              onSelected: (PhotoPreset preset) {
+                setState(() {
+                  _preset = preset;
+                  _showFilters = false;
+                });
+                unawaited(PhotoPresetStore.save(preset));
+              },
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  /// The after-shot lesson: what framing was used and why it works.
+  Widget _buildLessonCard() {
+    final CompositionCandidate? lesson = _lesson;
+    if (lesson == null) return const SizedBox.shrink();
+    return Positioned(
+      left: 16,
+      right: 16,
+      top: 84,
+      child: CompositionLessonCard(
+        candidate: lesson,
+        score: _lessonScore,
+        onDismiss: () => setState(() => _lesson = null),
+      ),
+    );
+  }
+
+  void _showLesson() {
+    final CameraGuidanceState state = _guidance.state;
+    final CompositionCandidate? used = state.selectedCandidate ??
+        (state.compositionCandidates.isEmpty
+            ? null
+            : state.compositionCandidates.first);
+    if (used == null) return;
+    final SceneSignals? signals = state.detection?.sceneSignals;
+    final PhotoScore score = PhotoScorer.score(PhotoScoreInput(
+      alignmentProgress: state.alignment?.progress ?? 0,
+      stabilityProgress: state.stabilityProgress,
+      horizonRadians: state.horizonRadians,
+      brightness: signals?.brightness ?? 0.5,
+      backlit: signals?.backlit ?? false,
+    ));
+    _lessonTimer?.cancel();
+    setState(() {
+      _lesson = used;
+      _lessonScore = score.total;
+    });
+    _lessonTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted) setState(() => _lesson = null);
+    });
+  }
+
+  Widget _buildBottom(CameraGuidanceState state) {
+    return Positioned(
+      left: 16,
       right: 16,
       bottom: 6,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          if (_canZoom) ...<Widget>[
-            ValueListenableBuilder<double>(
-                valueListenable: _zoomDisplay,
-                builder: (_, __, ___) => _buildZoomRow()),
-            const SizedBox(height: 10),
-          ],
-          SizedBox(
-            height: 84,
-            child: Stack(
-              children: <Widget>[
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: _buildGalleryButton(),
-                ),
-                Align(alignment: Alignment.center, child: _buildShutter(state)),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: _buildLensSwitch(),
-                ),
-              ],
+      child: SizedBox(
+        height: 84,
+        child: Stack(
+          children: <Widget>[
+            Align(
+              alignment: Alignment.centerLeft,
+              child: _buildGalleryButton(),
             ),
-          ),
-        ],
+            Align(alignment: Alignment.center, child: _buildShutter(state)),
+            Align(
+              alignment: Alignment.centerRight,
+              child: _buildLensSwitch(),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -956,60 +1189,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       Icons.cameraswitch_outlined,
       _lenses.length > 1 ? _switchLens : null,
       size: 48,
-    );
-  }
-
-  Widget _buildZoomRow() {
-    Widget chip(double value, String label) {
-      final bool selected = !_autoZoom && (_zoom - value).abs() < 0.01;
-      return GestureDetector(
-        onTap: () => unawaited(_setZoom(value)),
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 3),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-          decoration: BoxDecoration(
-            color:
-                selected ? Colors.white : Colors.black.withValues(alpha: 0.4),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: selected ? Colors.black : Colors.white70,
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Wrap(
-      alignment: WrapAlignment.center,
-      runSpacing: 6,
-      children: <Widget>[
-        GestureDetector(
-            onTap: () {
-              setState(() => _autoZoom = true);
-              _zoomPolicy.reset();
-            },
-            child: Container(
-                margin: const EdgeInsets.only(right: 6),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                decoration: BoxDecoration(
-                    color: _autoZoom ? _accent : Colors.white12,
-                    borderRadius: BorderRadius.circular(18)),
-                child: Text("自动 ${_zoom.toStringAsFixed(1)}×",
-                    style: TextStyle(
-                        color: _autoZoom ? Colors.black : Colors.white70,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600)))),
-        if (_minZoom < 1) chip(_minZoom, "${_minZoom.toStringAsFixed(1)}×"),
-        if (_minZoom <= 1 && _maxZoom >= 1) chip(1, "1×"),
-        if (_maxZoom >= 2) chip(2, "2×"),
-      ],
     );
   }
 
@@ -1107,33 +1286,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  /// "Done N" lives top-right: the bottom row belongs to the shutter, the
-  /// gallery and the lens switch.
-  Widget _buildDoneChip() {
-    final bool enabled = _shots.isNotEmpty;
-    return GestureDetector(
-      onTap: enabled ? () => unawaited(_deliver()) : null,
-      behavior: HitTestBehavior.opaque,
-      child: Container(
-        height: 42,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: enabled ? Colors.white : Colors.black.withValues(alpha: 0.38),
-          borderRadius: BorderRadius.circular(21),
-        ),
-        child: Text(
-          enabled ? "完成 ${_shots.length}" : "完成",
-          style: TextStyle(
-            color: enabled ? Colors.black : Colors.white38,
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _glassButton(
     IconData icon,
     VoidCallback? onTap, {
@@ -1203,7 +1355,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _focusTimer?.cancel();
     _toastTimer?.cancel();
     _zoomTimer?.cancel();
-    _zoomDisplay.dispose();
+    _autoCaptureTimer?.cancel();
+    _filterTimer?.cancel();
+    _lessonTimer?.cancel();
     unawaited(_closeCamera());
     unawaited(_rollSubscription?.cancel());
     unawaited(_motionSubscription?.cancel());

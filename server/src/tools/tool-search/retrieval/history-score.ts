@@ -1,4 +1,5 @@
 import { createClient, type RedisClientType } from "redis";
+import { clamp01, clampFinite as clamp } from "../../../kernel/math.js";
 
 export type HistoryFeedbackSample = {
   resource_id: string;
@@ -236,11 +237,3 @@ function parseSample(raw: string): HistoryFeedbackSample | null {
   }
 }
 
-function clamp01(n: number): number {
-  return clamp(n, 0, 1);
-}
-
-function clamp(n: number, min: number, max: number): number {
-  if (!Number.isFinite(n)) return min;
-  return Math.min(max, Math.max(min, n));
-}

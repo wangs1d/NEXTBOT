@@ -25,6 +25,7 @@ import type { TouchpointPlan } from "../../proactivity/touchpoint-planner.js";
 import type { BillParcelSummary } from "../../services/bill-parcel-ledger.js";
 import type { ScheduleTaskRecord } from "../../services/schedule-task-service.js";
 import { isTriviaTask } from "../../services/schedule-task-service.js";
+import { clamp01 } from "../../kernel/math.js";
 
 /** 分区键（客户端按这个顺序渲染，键名与 PRD §6.2 的五个分区 + 三个补充区对齐） */
 export type ProfileGroupKey =
@@ -198,10 +199,6 @@ function toMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : null;
-}
-
-function clamp01(n: number): number {
-  return Math.max(0, Math.min(1, n));
 }
 
 /** 十进制小时 → "07:20" */

@@ -154,7 +154,7 @@ export type LlmUsageAggregate = {
 
 /** 简短环境信息，便于区分不同部署实例 */
 function auditLogPath(): string {
-  const base = process.env.PA_DATA_DIR?.trim() || getDataDir();
+  const base = getDataDir();
   return join(base, "llm-token-audit.ndjson");
 }
 

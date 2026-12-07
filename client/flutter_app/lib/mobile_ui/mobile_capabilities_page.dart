@@ -5,6 +5,7 @@ import "package:url_launcher/url_launcher.dart";
 
 import "../core/services/alarm_access_service.dart";
 import "../core/services/call_log_access_service.dart";
+import "../core/services/capability_restore_service.dart";
 import "../core/services/model_api_tester.dart";
 import "../core/services/sms_access_service.dart";
 import "../core/services/phone_bridge_service.dart";
@@ -113,6 +114,11 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _ready = true;
     });
     if (alarmJustGranted) unawaited(AlarmEngine.instance.rescheduleAll());
+    // 闹钟授权状态进统一设置意图（recordIntent 内部按变化去重，不会反复落盘）；
+    // 闹钟是系统特殊权限弹不出授权窗，重装后只能靠能力页指引，但意图仍要记。
+    unawaited(
+      CapabilityRestoreService.instance.recordIntent("alarm", connected: alarm),
+    );
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
     unawaited(_refreshMail());
   }
@@ -167,6 +173,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     });
     // 永久拒绝后再弹窗无效，只能去系统设置
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
+    unawaited(CapabilityRestoreService.instance.recordIntent("sms", connected: ok));
     if (!ok && forever) await SmsAccessService.instance.openSettings();
   }
 
@@ -184,6 +191,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     });
     if (!ok && forever) await CallLogAccessService.instance.openSettings();
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
+    unawaited(CapabilityRestoreService.instance.recordIntent("call_log", connected: ok));
   }
 
   /// 闹钟授权：精确闹钟是系统特殊权限，无法用运行时弹窗申请，只能跳系统
@@ -237,6 +245,10 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
           ? (status["running"] == true ? "已接通，正在盯邮箱" : "授权码已保存，等待接通")
           : (saved["error"]?.toString() ?? "保存失败");
       if (ok) _mailPass.clear();
+    if (ok && st["running"] == true) {
+      // 邮箱凭据在服务端本就跨安装存活，记意图只为状态页口径统一
+      unawaited(CapabilityRestoreService.instance.recordIntent("mail", connected: true));
+    }
     });
   }
 

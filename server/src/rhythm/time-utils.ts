@@ -72,9 +72,9 @@ export function circularHourDiff(target: number, current: number): number {
   return (((target - current) % 24) + 36) % 24 - 12;
 }
 
-export function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
+// 兼容转发：实现已收口到 kernel/math，reminder-rescheduler 等既有 import 方不受影响。
+// 新代码请直接从 kernel/math.js 导入。
+export { clamp } from "../kernel/math.js";
 
 /** 十进制小时 → "HH:MM"（就地取整到分钟） */
 export function formatHour(h: number): string {

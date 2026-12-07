@@ -19,8 +19,14 @@ import { isAbsolute, join, resolve } from "node:path";
  *      override 加载，dev/autostart/prod 所有链路强制同根；启动脚本不得各自
  *      注入分歧值——2026-10-24 之前 dev 注入 Nextbot-dev、autostart 落平台默认，
  *      同一个 :3000 双根 split-brain，删除落在 A 根、列表刷新读 B 根）
- *   2. 测试进程（npm run test*）—— 用系统临时目录，绝不碰真实数据
- *   3. 平台默认目录（打包安装版无 .env.local 时的兜底）
+ *   2. PA_DATA_DIR —— **仅作脚本/测试的旧别名**（2026-12-07 收口）。scripts/ 下
+ *      大量 e2e 用 `process.env.PA_DATA_DIR = mkdtemp()` 做进程内隔离，别名收在
+ *      本函数内部解析，调用点一律只写 getDataDir()。历史坑：5 处业务代码写成
+ *      `process.env.PA_DATA_DIR?.trim() || getDataDir()`，一旦脚本设了 PA_DATA_DIR，
+ *      这 5 个模块落到 A 根、其余模块落到 B 根——同一进程双根 split-brain。
+ *      **新代码禁止再直读 PA_DATA_DIR**（ESLint 已设红线）。
+ *   3. 测试进程（npm run test*）—— 用系统临时目录，绝不碰真实数据
+ *   4. 平台默认目录（打包安装版无 .env.local 时的兜底）
  *
  * 旧数据迁移不在启动期自动整目录回灌（目标目录一旦为空，server/data 之类的
  * 陈旧全量副本会被原样灌回来，实证过是僵尸数据复活源）；改为显式命令：
@@ -49,7 +55,10 @@ export function resolveDataPath(p: string): string {
 }
 
 function resolveDataDir(): string {
-  const override = process.env.NEXTBOT_DATA_DIR?.trim();
+  // NEXTBOT_DATA_DIR 是正式名；PA_DATA_DIR 为 scripts/ 遗留别名，收在此处统一解析，
+  // 优先级低于正式名，避免调用点各自判断造成双根。
+  const override =
+    process.env.NEXTBOT_DATA_DIR?.trim() || process.env.PA_DATA_DIR?.trim();
   if (override) return resolve(override);
   if (isTestProcess()) return join(tmpdir(), "nextbot-test-data");
   if (process.platform === "win32") {

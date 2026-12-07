@@ -51,7 +51,7 @@ interface OutlineRow {
 }
 
 export function getSandboxIndexDbPath(): string {
-  const base = process.env.PA_DATA_DIR?.trim() || getDataDir();
+  const base = getDataDir();
   return join(base, "sandbox-index.sqlite");
 }
 

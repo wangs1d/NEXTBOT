@@ -21,6 +21,7 @@
 //   - FrequencyGovernor         → 日预算/分 kind 冷却/静默（本模块不重复，只做效用层裁决）
 //   - ReachRouter               → 已确认要发之后的通道升级阶梯（本模块在其之前选初始通道）
 import type { ProactiveImportance } from "../proactivity/pipeline-types.js";
+import { clamp01Finite as clamp01 } from "../kernel/math.js";
 
 // ============================================================
 // 通道模型
@@ -214,11 +215,6 @@ export const BATCH_MIN_UTILITY = 0.0;
 /** Beta 后验先验（等价 Beta(α,β)）：均匀先验 → 无样本时 p=0.5。 */
 export const PRIOR_ALPHA = 1;
 export const PRIOR_BETA = 1;
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(1, n));
-}
 
 export function round3(n: number): number {
   return Math.round(n * 1000) / 1000;

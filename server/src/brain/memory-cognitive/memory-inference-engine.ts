@@ -28,6 +28,7 @@ import type { EmotionState, InferenceEmotionModulator } from "./memory-inference
 import { RuleLearner, type LearnedRule } from "./memory-inference-rule-learner.js";
 import type { AnalogyMigrator, MigratedRule } from "./memory-inference-analogy-migrator.js";
 import type { LLMRuleInducer } from "./memory-inference-llm-inducer.js";
+import { clamp } from "../../kernel/math.js";
 
 // ============================================================
 // 外观接口（结构兼容即可，不要求 HumanLikeMemoryService 实现这些方法）
@@ -177,9 +178,6 @@ function fnv1aHash(s: string): string {
 }
 
 /** 限制数值在 [min, max] 区间 */
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
 
 /**
  * 简单 NER：从 clue text 中提取匹配 pattern 的子串作为实体。

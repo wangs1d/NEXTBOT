@@ -1,0 +1,5 @@
+# 本机 Android 签名口令（已被 .gitignore 忽略，禁止提交 / 禁止分享）
+# CI 可改用环境变量 NEXTBOT_STORE_PASSWORD / NEXTBOT_KEY_PASSWORD 覆盖。
+# 格式见 app/build.gradle.kts 顶部的 signingCredential。
+storePassword=Nextbot@2026
+keyPassword=Nextbot@2026

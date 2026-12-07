@@ -4,6 +4,7 @@ import "package:flutter/material.dart";
 
 import "camera_guidance_painter.dart";
 import "camera_guidance_state.dart";
+import "composition_templates.dart";
 
 /// Framing guides painted over the live preview, plus the optional reference
 /// frame the agent asked the user to match (docs §9.3).
@@ -13,11 +14,13 @@ class CameraGuidanceOverlay extends StatefulWidget {
     required this.state,
     this.referenceImageBytes,
     this.referenceOpacity = 0.22,
+    this.template = CompositionTemplate.thirds,
   });
 
   final CameraGuidanceState state;
   final Uint8List? referenceImageBytes;
   final double referenceOpacity;
+  final CompositionTemplate template;
 
   @override
   State<CameraGuidanceOverlay> createState() => _CameraGuidanceOverlayState();
@@ -76,7 +79,8 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
                           state: widget.state,
                           subjectRect: _subject,
                           targetRect: _target,
-                          progress: _progress)))),
+                          progress: _progress,
+                          template: widget.template)))),
         ],
       ),
     );

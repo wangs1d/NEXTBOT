@@ -7,7 +7,7 @@
 //   - summary() —— 区间汇总（账单金额合计 + 分类分组、快递件数 + 承运商分组 + 待取件）
 //
 // 存储选 JSON 而非 SQLite：条目量级是「每月几十条」，无并发写压力，
-// 读写模式与仓库既有 persist-file.ts 一致（tmp 原子替换），可读性/可调试性更好。
+// 读写走统一的原子 JSON 落盘（tmp 原子替换），可读性/可调试性更好。
 import { join } from "node:path";
 
 import { readJson, writeJson } from "../proactivity/persist-file.js";

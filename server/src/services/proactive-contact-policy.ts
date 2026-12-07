@@ -3,6 +3,7 @@ import type {
   PersonalizationStyleProfileState,
   PersonalizationTimeRhythmState,
 } from "./user-personalization/user-personalization-service.js";
+import { clamp } from "../kernel/math.js";
 
 export type ProactiveContactChannel = "websocket" | "voice" | "phone_call";
 
@@ -40,10 +41,6 @@ export type ProactiveContactDecision = {
   reason: string;
   rationale: string[];
 };
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 function normalizeHour(raw: number, fallback: number): number {
   if (!Number.isFinite(raw)) return fallback;

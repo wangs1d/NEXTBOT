@@ -1,5 +1,6 @@
 import type { QueryConstraints } from "../retrieval-intent.js";
 import type { HybridRetrievedResource } from "../retrieval/hybrid-retrieval.js";
+import { clamp01 } from "../../../kernel/math.js";
 
 export type RerankInput = {
   raw_query: string;
@@ -168,10 +169,6 @@ function envFloat(name: string, fallback: number, min: number, max: number): num
   const value = Number.parseFloat(process.env[name] ?? "");
   if (!Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, value));
-}
-
-function clamp01(value: number): number {
-  return Math.max(0, Math.min(1, value));
 }
 
 function passesRules(

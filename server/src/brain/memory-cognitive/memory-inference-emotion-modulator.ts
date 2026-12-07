@@ -1,3 +1,5 @@
+import { clamp } from "../../kernel/math.js";
+
 // Agent Brain Center — EmotionModulator（情感调制）
 //
 // 职责：让情绪状态参与推理置信度计算。
@@ -67,9 +69,6 @@ const HIGH_DOMINANCE_THRESHOLD = 0.7;
 // ============================================================
 
 /** 限制数值在 [min, max] 区间 */
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
 
 // ============================================================
 // EmotionModulator 主类

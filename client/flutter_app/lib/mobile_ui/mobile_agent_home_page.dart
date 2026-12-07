@@ -4,6 +4,7 @@ import "dart:ui" show ImageFilter;
 import "package:flutter/material.dart";
 
 import "../core/services/agent_archive_api.dart";
+import "../core/services/agent_avatar_sync.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/digital_human_avatar_api.dart";
 import "../core/services/digital_human_avatar_store.dart";
@@ -185,6 +186,9 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
     try {
       // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
       await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
+      // 账号级云端持久化（2026-12-07）：推上 /api/agent-avatar，换设备/
+      // 重装后启动对账拉回。失败静默——本地已保存，下次启动自愈补推。
+      unawaited(AgentAvatarSync.pushLocal(image.bytes));
       // 端上抠图兜底（2026-12-04 更换历史定调）：新图还没有抠图素材，先
       // 用打包进 APK 的 Selfie Segmenter 现抠一份落历史——服务重建成功后
       // 服务端抠图（与实时层同构图）会按 rev 自动覆盖它；失败也不影响上传。

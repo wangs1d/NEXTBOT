@@ -6,7 +6,7 @@
 //   3. 给诊断/夜间分析一个能读的口径（按天汇总，含夜间亮屏）。
 //
 // 为什么是 JSON 而不是 SQLite：单装机每天 96 桶 × 少量账号，写频 ≤ 4 次/小时，
-// 与 proactivity 里其它台账（outcome-store、silence-log）同一套 persist-file 读写。
+// 与 proactivity 里其它台账（outcome-store、silence-log）共用同一套磁盘读写约定。
 import { readJson, writeJson } from "./persist-file.js";
 
 export type PhoneSignalBucket = {

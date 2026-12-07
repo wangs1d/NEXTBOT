@@ -1,3 +1,5 @@
+import "dart:math" as math;
+
 import "package:flutter/painting.dart";
 
 enum GuidanceDirection {
@@ -68,11 +70,11 @@ class AlignmentEngine {
 
     final double dx = subject.center.dx - target.center.dx;
     final double dy = subject.center.dy - target.center.dy;
-    // Both axes matter: filling a portrait's width must not crop their feet.
-    final double scale =
-        subject.width / target.width > subject.height / target.height
-            ? subject.width / target.width
-            : subject.height / target.height;
+    // Size is judged by area, not by the widest axis: a wide table under a
+    // tall portrait box would otherwise be asked to back up (too wide) and
+    // step closer (too short) forever — no distance ever satisfies both.
+    final double scale = math.sqrt(
+        (subject.width * subject.height) / (target.width * target.height));
 
     final GuidanceDirection direction;
     final String message;

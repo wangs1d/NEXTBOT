@@ -187,7 +187,9 @@ abstract final class MobileTheme {
       brightness: brightness,
       colorScheme: cs,
       scaffoldBackgroundColor: p.background,
-      splashFactory: InkSparkle.splashFactory,
+      // InkSparkle 的烟花着色器在中低端手机上首帧编译 + 每次点击成本都高，
+      // 是全 app 点击掉帧的常见来源；InkRipple 观感接近、成本极低。
+      splashFactory: InkRipple.splashFactory,
       // 全局字体族跟随桌面统一 MiSans,移动端同样内嵌生效
       fontFamily: "MiSans",
       fontFamilyFallback: const [

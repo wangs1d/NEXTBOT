@@ -7,6 +7,8 @@
  * 避免权重在两处各自漂移。
  */
 
+import { clamp01 } from "../kernel/math.js";
+
 /** 内容形态分权重：文本/内容形态决定效果（主判据）。 */
 export const CONTENT_WEIGHT = 0.78;
 /** 工具场景分权重：无内容信号时保证落到正确场景；弱工具只是倾向。 */
@@ -17,10 +19,14 @@ export function ratio(matched: number, total: number): number {
   return total === 0 ? 0 : matched / total;
 }
 
-/** 归一到 [0,1]。 */
-export function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
+/**
+ * 归一到 [0,1]。
+ *
+ * 实现已收口到 kernel/math（2026-12-07）：本模块内 aggregateScore 仍直接调用它，
+ * 因此必须 import 进本地作用域，再单独 re-export 给 display-effect-router 等
+ * 既有 import 方，保持对外 API 不变。
+ */
+export { clamp01 };
 
 /**
  * 对比意图词表（两层路由共用，单一维护点）。

@@ -9,7 +9,7 @@
  *     `ScheduleTaskService` 的重复提醒任务（对话里说「每天早饭后吃维生素 D」，
  *     chat 侧走的就是既有的 calendar.create → recurrence=daily 那条路）。本模块只给
  *     它加一层**类型化的读侧视图**（description 前缀标记，沿用 `RHYTHM_MARK` 的同一种
- *     元数据约定），外加一份「今天这颗吃没吃」的流水账（persist-file 的一个 json）。
+ *     元数据约定），外加一份「今天这颗吃没吃」的流水账（一个 JSON 文件）。
  *     节律均值一律从 `LifeRhythmEngine` 的画像里取，绝不在别处拿原始事件重算睡眠。
  *  2. **不开任何定时器**：本模块没有 timer / 轮询 / cron。所有的「时刻」都是给提案写
  *     `deliverAfter`，落哪个触点由 §3.4 的 `TouchpointPlanner` 说了算，到点由管道既有的
@@ -34,7 +34,7 @@
  * 锁屏不泄露：药名/病症属于 §3.5 的 private 面，通知正文（directText）只出「该吃药啦」
  * 这一类不带事项名的话，具体是哪一种药留在 summary（点开进 App 才看得见）。
  *
- * 落盘：`data/proactivity/health.json`（persist-file 原子写，不新建 DB 文件）。
+ * 落盘：`data/proactivity/health.json`（原子写，不新建 DB 文件）。
  */
 import { readJson, writeJson } from "./persist-file.js";
 // 「回复」按钮的角色常量（与 followup-service 同一个来源，不自己拼字符串）

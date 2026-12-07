@@ -8,6 +8,7 @@ import "alignment_engine.dart";
 import "auto_composition.dart";
 import "camera_guidance_plan.dart";
 import "camera_guidance_state.dart";
+import "composition_candidates.dart";
 import "pose_guidance.dart";
 import "scene_guidance.dart";
 import "stability_tracker.dart";
@@ -88,6 +89,8 @@ class CameraGuidanceController extends ChangeNotifier {
   bool _disposed = false;
   int _capturedCount = 0;
   final AutoComposition _composition = AutoComposition();
+  CompositionKind? _selectedComposition;
+  List<CompositionCandidate> _candidates = const <CompositionCandidate>[];
   PhotoScene _sceneType = PhotoScene.unknown;
   PhotoScene? _candidateScene;
   DateTime? _candidateSceneAt;
@@ -145,6 +148,8 @@ class CameraGuidanceController extends ChangeNotifier {
     stabilityTracker.reset();
     _hint = null;
     _hintCandidate = null;
+    _candidates = const <CompositionCandidate>[];
+    _selectedComposition = null;
     _setState(_state.copyWith(
         status: CameraGuidanceStatus.recognizing,
         clearDetection: true,
@@ -155,7 +160,10 @@ class CameraGuidanceController extends ChangeNotifier {
         clearPose: true,
         showTargetGuide: currentStep != null,
         zoomAdjusting: false,
-        stabilityProgress: 0));
+        stabilityProgress: 0,
+        compositionCandidates: _candidates,
+        clearSelectedComposition: true,
+        clearActiveComposition: true));
   }
 
   static const double _tiltHintRadians = 0.061; // ~3.5°
@@ -176,6 +184,35 @@ class CameraGuidanceController extends ChangeNotifier {
   /// The single line of advice currently worth showing, or null for a clean
   /// viewfinder. Debounced so it does not flicker between frames.
   String? get hintMessage => _hint;
+
+  /// Framings that fit what is in the frame right now, never more than three.
+  List<CompositionCandidate> get compositionCandidates => _candidates;
+
+  CompositionKind? get selectedComposition => _selectedComposition;
+
+  /// The user picks the framing; the camera never picks for them once they
+  /// have. Passing null hands the choice back to the camera.
+  void selectComposition(CompositionKind? kind) {
+    if (_disposed || kind == _selectedComposition) return;
+    _selectedComposition = kind;
+    stabilityTracker.reset();
+    CompositionCandidate? picked;
+    for (final CompositionCandidate candidate in _candidates) {
+      if (candidate.kind == kind) {
+        picked = candidate;
+        break;
+      }
+    }
+    _setState(_state.copyWith(
+      selectedComposition: kind,
+      clearSelectedComposition: kind == null,
+      activeCompositionKind: picked?.kind,
+      targetRect: picked?.rect ?? _state.targetRect,
+      compositionTitle: picked?.title ?? _state.compositionTitle,
+      status: CameraGuidanceStatus.moving,
+      stabilityProgress: 0,
+    ));
+  }
 
   int get capturedCount => _capturedCount;
 
@@ -276,8 +313,14 @@ class CameraGuidanceController extends ChangeNotifier {
 
       PhotoScene observed = detection.scene;
       if (observed == PhotoScene.unknown && hasSubject) {
-        observed =
-            detection.pose != null ? PhotoScene.portrait : PhotoScene.object;
+        // A subject in frame whose pose landmarks dropped for a moment is
+        // still the scene we already confirmed: flipping it to "object" would
+        // reset the composition target and swing the coaching back and forth.
+        observed = detection.pose != null
+            ? PhotoScene.portrait
+            : _sceneType == PhotoScene.unknown
+                ? PhotoScene.object
+                : _sceneType;
       }
       if (observed != _sceneType) {
         if (_sceneType == PhotoScene.unknown ||
@@ -289,6 +332,9 @@ class CameraGuidanceController extends ChangeNotifier {
           _smoothedRect = null;
           stabilityTracker.reset();
           _candidateScene = null;
+          // A framing chosen for a person means nothing once the frame holds
+          // food: the choice belongs to the scene it was made for.
+          _selectedComposition = null;
         } else if (_candidateScene != observed) {
           _candidateScene = observed;
           _candidateSceneAt = now;
@@ -315,7 +361,26 @@ class CameraGuidanceController extends ChangeNotifier {
       final CameraGuidanceStep? step = currentStep;
       final CompositionTarget composition =
           _composition.target(_sceneType, detection);
-      final Rect target = step?.targetRect ?? composition.rect;
+      final bool fullBody = detection.pose?["leftAnkle"] != null ||
+          detection.pose?["rightAnkle"] != null;
+      _candidates = CompositionCandidates.forScene(
+        _sceneType,
+        fullBody: fullBody,
+        subjectCenterX: detection.subjectRect?.center.dx ?? 0.5,
+      );
+      CompositionCandidate? picked;
+      for (final CompositionCandidate candidate in _candidates) {
+        if (candidate.kind == _selectedComposition) {
+          picked = candidate;
+          break;
+        }
+      }
+      // A picked framing wins over the automatic one; a plan step still wins
+      // over both, because the agent asked for that exact frame.
+      final Rect target =
+          step?.targetRect ?? picked?.rect ?? composition.rect;
+      final String compositionTitle =
+          step == null ? picked?.title ?? composition.title : composition.title;
       final PhotoScene requiredScene =
           PhotoSceneLabels.fromLabel(step?.subjectType ?? "");
       final bool validSubject = hasSubject &&
@@ -392,8 +457,14 @@ class CameraGuidanceController extends ChangeNotifier {
         clearPose: pose == null,
         clearScene: scene == null,
         sceneType: _sceneType,
-        compositionTitle: composition.title,
+        compositionTitle: compositionTitle,
         targetRect: target,
+        compositionCandidates: _candidates,
+        selectedComposition: _selectedComposition,
+        clearSelectedComposition: _selectedComposition == null,
+        activeCompositionKind: step == null
+            ? (picked?.kind ?? composition.kind)
+            : null,
         showTargetGuide: step != null || validSubject || sceneOnly,
         trackingFresh: sceneConfirmed && (validSubject || sceneOnly),
         zoomAdjusting: _zoomAdjusting,

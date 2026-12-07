@@ -1,4 +1,5 @@
 import type { MemoryItem, MemoryRecallItem } from "../types.js";
+import { clamp01Finite as clamp01 } from "../../kernel/math.js";
 
 export type ExperienceLifecycleStatus =
   | "raw"
@@ -84,11 +85,6 @@ export interface LearningPersistenceLike {
 
 const MAX_EPISODES_PER_ACTOR = 200;
 const MAX_BELIEFS_PER_ACTOR = 120;
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(1, n));
-}
 
 function nowIso(): string {
   return new Date().toISOString();

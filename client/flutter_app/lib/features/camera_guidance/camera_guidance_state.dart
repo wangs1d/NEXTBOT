@@ -1,6 +1,7 @@
 import "package:flutter/painting.dart";
 
 import "alignment_engine.dart";
+import "composition_candidates.dart";
 import "pose_guidance.dart";
 import "scene_guidance.dart";
 import "vision/vision_detection.dart";
@@ -36,6 +37,9 @@ class CameraGuidanceState {
     this.trackingFresh = false,
     this.zoomAdjusting = false,
     this.horizonRadians = 0,
+    this.compositionCandidates = const <CompositionCandidate>[],
+    this.selectedComposition,
+    this.activeCompositionKind,
   });
 
   /// Framing rule used when no plan is driving the session.
@@ -65,6 +69,33 @@ class CameraGuidanceState {
   final bool trackingFresh;
   final bool zoomAdjusting;
   final double horizonRadians;
+
+  /// At most three framings that fit the current scene. Empty while the
+  /// scene is still unknown.
+  final List<CompositionCandidate> compositionCandidates;
+
+  /// The framing the user picked, or null when the camera chose for them.
+  final CompositionKind? selectedComposition;
+
+  /// The framing rule actually driving the target box right now — the user's
+  /// pick when there is one, otherwise the camera's automatic choice. The
+  /// viewfinder draws the matching reference lines (grid, symmetry axis)
+  /// under it; null means no rule is settled yet.
+  final CompositionKind? activeCompositionKind;
+
+  /// A lighting or shake problem bad enough to wreck the shot. This is the
+  /// only thing the UI paints red.
+  bool get hasRuinedShotWarning =>
+      scene?.severity == SceneSeverity.ruinsShot;
+
+  /// The candidate the user picked, if it is still offered.
+  CompositionCandidate? get selectedCandidate {
+    if (selectedComposition == null) return null;
+    for (final CompositionCandidate candidate in compositionCandidates) {
+      if (candidate.kind == selectedComposition) return candidate;
+    }
+    return null;
+  }
 
   /// The shutter is available whenever the camera can take a picture.
   /// Guidance never blocks a shot: a slightly off frame is still the user's
@@ -98,6 +129,11 @@ class CameraGuidanceState {
     bool? trackingFresh,
     bool? zoomAdjusting,
     double? horizonRadians,
+    List<CompositionCandidate>? compositionCandidates,
+    CompositionKind? selectedComposition,
+    bool clearSelectedComposition = false,
+    CompositionKind? activeCompositionKind,
+    bool clearActiveComposition = false,
   }) {
     return CameraGuidanceState(
       status: status ?? this.status,
@@ -116,6 +152,14 @@ class CameraGuidanceState {
       trackingFresh: trackingFresh ?? this.trackingFresh,
       zoomAdjusting: zoomAdjusting ?? this.zoomAdjusting,
       horizonRadians: horizonRadians ?? this.horizonRadians,
+      compositionCandidates:
+          compositionCandidates ?? this.compositionCandidates,
+      selectedComposition: clearSelectedComposition
+          ? null
+          : selectedComposition ?? this.selectedComposition,
+      activeCompositionKind: clearActiveComposition
+          ? null
+          : activeCompositionKind ?? this.activeCompositionKind,
     );
   }
 }

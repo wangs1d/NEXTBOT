@@ -149,7 +149,7 @@ export class IntelligentReminderService {
     this.persist();
   }
 
-  /** 把活跃实例（含升级状态）落盘。写失败静默（内存态仍可用，与 persist-file 约定一致）。 */
+  /** 把活跃实例（含升级状态）落盘。写失败静默（内存态仍可用）。 */
   private persist(): void {
     if (!this.deps.persistPath) return;
     const instances = [...this.activeReminders.values()].filter((r) =>

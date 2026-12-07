@@ -2,6 +2,7 @@ import "dart:math" as math;
 
 import "package:flutter/painting.dart";
 
+import "composition_candidates.dart";
 import "vision/vision_detection.dart";
 
 enum PhotoScene {
@@ -152,9 +153,17 @@ abstract final class PhotoSceneLabels {
 }
 
 class CompositionTarget {
-  const CompositionTarget({required this.rect, required this.title});
+  const CompositionTarget({
+    required this.rect,
+    required this.title,
+    this.kind,
+  });
   final Rect rect;
   final String title;
+
+  /// The framing rule this target expresses, so the viewfinder can draw the
+  /// matching reference lines (grid, symmetry axis) under it.
+  final CompositionKind? kind;
 }
 
 /// Prefer a prominent central subject; retain it only while it remains a
@@ -200,13 +209,39 @@ VisionDetection? selectPrimarySubject(List<VisionDetection> candidates,
 }
 
 /// Targets stay fixed for a scene, rather than chasing the current box.
+/// The full/half body split is the one exception: locking it on the first
+/// noisy frame makes the target permanently unreachable, and the user gets
+/// "再靠近一点" / "稍微退后一点" forever. It follows the ankles with a short
+/// hysteresis instead.
 class AutoComposition {
   double? _portraitCenter;
   bool? _fullBody;
+  int _fullBodyVotes = 0;
 
   void reset() {
     _portraitCenter = null;
     _fullBody = null;
+    _fullBodyVotes = 0;
+  }
+
+  bool _resolveFullBody(VisionDetection detection) {
+    final bool ankles = detection.pose?["leftAnkle"] != null ||
+        detection.pose?["rightAnkle"] != null;
+    final bool? locked = _fullBody;
+    if (locked == null || locked == ankles) {
+      _fullBody = ankles;
+      _fullBodyVotes = 0;
+      return ankles;
+    }
+    // A framing change has to survive a few frames: a single missed or
+    // hallucinated ankle must not flip the target mid-shot.
+    _fullBodyVotes += 1;
+    if (_fullBodyVotes >= 6) {
+      _fullBody = ankles;
+      _fullBodyVotes = 0;
+      return ankles;
+    }
+    return locked;
   }
 
   CompositionTarget target(PhotoScene scene, VisionDetection detection) {
@@ -216,9 +251,7 @@ class AutoComposition {
           : (detection.subjectRect?.center.dx ?? 0.5) > 0.57
               ? 0.66
               : 0.5;
-      final bool fullBody = _fullBody ??=
-          detection.pose?["leftAnkle"] != null ||
-              detection.pose?["rightAnkle"] != null;
+      final bool fullBody = _resolveFullBody(detection);
       return CompositionTarget(
         rect: Rect.fromCenter(
           center: Offset(_portraitCenter!, 0.49),
@@ -226,21 +259,38 @@ class AutoComposition {
           height: fullBody ? 0.76 : 0.62,
         ),
         title: fullBody ? "全身人像 · 保留环境" : "半身人像 · 突出人物",
+        kind: fullBody
+            ? CompositionKind.fullBody
+            : _portraitCenter == 0.5
+                ? CompositionKind.halfBody
+                : CompositionKind.thirds,
       );
     }
     return switch (scene) {
       PhotoScene.food => const CompositionTarget(
-          rect: Rect.fromLTWH(0.17, 0.25, 0.66, 0.50), title: "美食构图 · 突出细节"),
+          rect: Rect.fromLTWH(0.17, 0.25, 0.66, 0.50),
+          title: "美食构图 · 突出细节",
+          kind: CompositionKind.center),
       PhotoScene.pet => const CompositionTarget(
-          rect: Rect.fromLTWH(0.20, 0.22, 0.60, 0.56), title: "动物构图 · 留出视线空间"),
+          rect: Rect.fromLTWH(0.20, 0.22, 0.60, 0.56),
+          title: "动物构图 · 留出视线空间",
+          kind: CompositionKind.center),
       PhotoScene.plant => const CompositionTarget(
-          rect: Rect.fromLTWH(0.22, 0.22, 0.56, 0.56), title: "花草构图 · 简洁背景"),
+          rect: Rect.fromLTWH(0.22, 0.22, 0.56, 0.56),
+          title: "花草构图 · 简洁背景",
+          kind: CompositionKind.center),
       PhotoScene.architecture => const CompositionTarget(
-          rect: Rect.fromLTWH(0.10, 0.14, 0.80, 0.72), title: "建筑取景 · 保留边缘"),
+          rect: Rect.fromLTWH(0.10, 0.14, 0.80, 0.72),
+          title: "建筑取景 · 保留边缘",
+          kind: CompositionKind.symmetry),
       PhotoScene.landscape => const CompositionTarget(
-          rect: Rect.fromLTWH(0.06, 0.14, 0.88, 0.72), title: "风景取景 · 三分参考"),
+          rect: Rect.fromLTWH(0.06, 0.14, 0.88, 0.72),
+          title: "风景取景 · 三分参考",
+          kind: CompositionKind.thirds),
       _ => const CompositionTarget(
-          rect: Rect.fromLTWH(0.22, 0.22, 0.56, 0.56), title: "主体构图 · 留出空间"),
+          rect: Rect.fromLTWH(0.22, 0.22, 0.56, 0.56),
+          title: "主体构图 · 留出空间",
+          kind: CompositionKind.center),
     };
   }
 }

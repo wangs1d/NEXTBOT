@@ -6,7 +6,7 @@
 // POST /api/proactivity/outcome —— 客户端回传触达结果（accepted/dismissed/...），
 //       回灌自适应冷却：连续忽略的 kind 自动降频，高接受率自动回升。
 // POST/DELETE /api/proactivity/push/register —— 客户端上报/注销推送 token（provider + token）。
-// GET  /api/proactivity/push/status —— 已配置 provider 与各 actor 注册的 token 概览。
+// GET  /api/proactivity/push/status —— 已配置 provider、各 actor token 概览 + 统一离线推送目录。
 // POST /api/proactivity/push/test —— 给指定 actor 发一条测试推送（验证通道连通）。
 import { getDataDir } from "../../config/data-dir.js";
 import type { FastifyInstance } from "fastify";
@@ -14,6 +14,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveActorId } from "../../agent/actor-id.js";
+import { describeOfflinePushCatalog } from "../../proactivity/offline-push-catalog.js";
 import type { MailboxAccountInput } from "../../services/mail-watch-registry.js";
 import type { ProactivePipeline } from "../../proactivity/proactive-pipeline.js";
 import type { PhoneSignalBucketStore } from "../../proactivity/phone-signal-buckets.js";
@@ -626,6 +627,13 @@ export function registerProactivityPipelineRoutes(
 
   const pushService = deps.pushService ?? null;
 
+  // 设备侧推送注册失败日志去重（2026-12-07 兜底）：同一 (actor, provider, err)
+  // 30 分钟内只落一条，超窗口或换了错误内容再落。防旧版客户端（无进程内记忆）
+  // 或未来客户端 bug 每 60s 刷爆日志——2026-12-07 实测 push-register-errors.log
+  // 已积累 1815 条 907135003。诊断语义不变：首次失败必留痕，重复失败按窗口聚合。
+  const pushErrLogSeen = new Map<string, number>();
+  const PUSH_ERR_DEDUP_MS = 30 * 60 * 1000;
+
   app.post("/api/proactivity/push/register", async (request, reply) => {
     if (!pushService) return reply.code(503).send({ ok: false, error: "push service not wired" });
     const body = (request.body ?? {}) as { actorId?: string; provider?: string; token?: string; deviceId?: string; err?: string };
@@ -635,15 +643,28 @@ export function registerProactivityPipelineRoutes(
     // 便于远程定位（无 token 不进注册表；放在 actorId 校验之前——未登录时
     // actorId 可能为空，同样要留痕）
     if (!body.token?.trim()) {
-      const errLine = `${new Date().toISOString()} actor=${actorId || "(empty)"} provider=${provider || "?"} err=${String(body.err ?? "token missing").slice(0, 300)}\n`;
-      try {
-        const diagDir = join(getDataDir(), "debug");
-        mkdirSync(diagDir, { recursive: true });
-        appendFileSync(join(diagDir, "push-register-errors.log"), errLine);
-      } catch {
-        /* 落盘失败不影响响应 */
+      const errText = String(body.err ?? "token missing").slice(0, 300);
+      const errKey = `${actorId || "(empty)"}|${provider || "?"}|${errText.slice(0, 120)}`;
+      const lastSeen = pushErrLogSeen.get(errKey) ?? 0;
+      const now = Date.now();
+      if (now - lastSeen >= PUSH_ERR_DEDUP_MS) {
+        pushErrLogSeen.set(errKey, now);
+        // 防内存缓慢增长：超过 200 个 key 时清理已过窗口的旧条目
+        if (pushErrLogSeen.size > 200) {
+          for (const [k, t] of pushErrLogSeen) {
+            if (now - t >= PUSH_ERR_DEDUP_MS) pushErrLogSeen.delete(k);
+          }
+        }
+        const errLine = `${new Date().toISOString()} actor=${actorId || "(empty)"} provider=${provider || "?"} err=${errText}\n`;
+        try {
+          const diagDir = join(getDataDir(), "debug");
+          mkdirSync(diagDir, { recursive: true });
+          appendFileSync(join(diagDir, "push-register-errors.log"), errLine);
+        } catch {
+          /* 落盘失败不影响响应 */
+        }
       }
-      return { ok: false, logged: true, error: "token missing (diag logged)" };
+      return { ok: false, logged: now - lastSeen >= PUSH_ERR_DEDUP_MS, error: "token missing (diag logged)" };
     }
     if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
     if (!ALLOWED_PUSH_PROVIDERS.has(provider)) {
@@ -703,6 +724,9 @@ export function registerProactivityPipelineRoutes(
       ok: true,
       configuredProviders: pushService.configuredProviders(),
       tokens: pushService.listAll().map(([actorId, entries]) => ({ actorId, count: entries.length, providers: entries.map((e) => e.provider) })),
+      // 统一离线推送目录（2026-12-07）：所有可离线触达的消息类型登记处（单一事实源
+      // offline-push-catalog.ts）——新增类型去目录加条目，这里自动可见。
+      catalog: describeOfflinePushCatalog(),
     };
   });
 

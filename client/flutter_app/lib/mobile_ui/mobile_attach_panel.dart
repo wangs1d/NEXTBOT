@@ -15,7 +15,8 @@ import "mobile_theme.dart";
 ///
 /// 结构（对齐设计稿）：
 /// - 顶部拖拽把手
-/// - 一排四个功能入口：拍照 / 相册 / 本地文件 / 打电话
+/// - 一排五个功能入口：拍照 / 相册 / 辅助拍照 / 本地文件 / 打电话
+///   （辅助拍照只存相册不进聊天；拍给 Agent 的照片走「拍照」）
 /// - 下面直接铺最近相册九宫格（右下角选择圈）
 ///
 /// 交互（2026-11-19 起，对齐主流相册勾选）：
@@ -173,11 +174,12 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     Navigator.of(context).pop(<VisionWireFrame>[frame]);
   }
 
+  /// 辅助拍照（2026-12-07 定稿）：只帮用户把照片拍好存进相册，不往聊天
+  /// 待发送区带图；要发照片给 Agent 走「拍照」或相册选择。拍完收起面板回聊天。
   Future<void> _takeGuidedPhoto() async {
-    final List<VisionWireFrame>? frames =
-        await CameraGuidancePage.show(context);
-    if (!mounted || frames == null || frames.isEmpty) return;
-    Navigator.of(context).pop(frames);
+    await CameraGuidancePage.show(context);
+    if (!mounted) return;
+    Navigator.of(context).pop(<VisionWireFrame>[]);
   }
 
   Future<void> _pickFromSystemGallery() async {

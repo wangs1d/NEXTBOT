@@ -1557,7 +1557,7 @@ export class MailWatchService {
     };
   }
 
-  /** 原子写（tmp + rename，persist-file 已兜底磁盘不可写场景）；落盘失败不影响内存态轮询。 */
+  /** 原子写（tmp + rename）；落盘失败不影响内存态轮询。 */
   private saveState(state: MailWatchState): void {
     writeJson(this.statePath, state);
   }

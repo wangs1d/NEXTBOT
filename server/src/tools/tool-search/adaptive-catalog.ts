@@ -81,8 +81,6 @@ export type AdaptiveCatalogSummary = {
   capabilities: Record<string, number>;
 };
 
-
-
 type AdaptiveCatalogIndex = {
   signature: string;
   recordsById: Map<string, ResourceRecord>;
@@ -146,6 +144,7 @@ export function adaptiveGraphCacheStats(): {
 // redis（fire-and-forget，失败静默），重启恢复、多实例共享；未配置时纯内存。
 
 import { loadFeedbackState, saveFeedbackState } from "./feedback-state-persistence.js";
+import { clampFinite as clamp } from "../../kernel/math.js";
 
 const TOPP_STATE_KEY = "topp-overrides";
 const FAILURE_STATE_KEY = "resource-failures";
@@ -1278,11 +1277,6 @@ function countSummary(summary: AdaptiveCatalogSummary, record: ResourceRecord): 
 
 function dedupe(values: string[]): string[] {
   return Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)));
-}
-
-function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  return Math.min(max, Math.max(min, value));
 }
 
 function round4(value: number): number {

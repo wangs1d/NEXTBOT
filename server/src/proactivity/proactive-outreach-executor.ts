@@ -21,10 +21,7 @@ import type { ToolContext, ToolRegistry } from "../tools/tool-registry.js";
 import { isTurnAsideEnabled } from "./turn-aside-queue.js";
 import type { SpeechHub } from "./speech-express.js";
 import { stripProtocolMarkersForDirectOut } from "../services/reply-envelope.js";
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+import { sleep } from "../kernel/async.js";
 
 function buildFallbackMessage(signal: BrainSignalInput): string {
   // 通用兜底：基于 importance 和信号标题，不依赖活动类型枚举

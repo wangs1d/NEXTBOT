@@ -38,6 +38,7 @@ import type { InferenceNode } from "../brain/types.js";
 import { nextGraphRetentionStage, type GraphRetentionPolicy } from "../memory/graph-retention.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 import { memorySourceRefs } from "../agentic-memory/memory-forget-closure.js";
+import { clamp } from "../kernel/math.js";
 
 /** 读取节点来源角色：优先 metadata 打标，旧节点按文本形态即时分类（legacy 兼容）。 */
 function resolveNodeRole(node: MemoryNodeRecord): MemorySourceRole {
@@ -500,10 +501,6 @@ function resolveRecallCharBudget(): number {
  */
 const MMR_REDUNDANCE_FLOOR = 0.5;
 const MMR_REDUNDANCE_WEIGHT = 0.25;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 /**
  * deletionStage 回退映射：**已迁至 memory/retention-policy.ts**（2026-11-13）。

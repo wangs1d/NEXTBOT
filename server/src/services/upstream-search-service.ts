@@ -15,6 +15,7 @@ import { filterUnseenMedia, rememberShownMedia } from "./media-shown-ledger.js";
 import { normalizeImageSearchQuery } from "./image-query-normalizer.js";
 import type { ImageGenerationService } from "./image-generation-service.js";
 import type { MediaTurnInfo } from "./library-meta.js";
+import { clampFinite as clamp } from "../kernel/math.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1417,11 +1418,6 @@ async function acquireBingImageLaunchSlot(): Promise<void> {
   }
 }
 
-function clamp(input: number, min: number, max: number): number {
-  if (!Number.isFinite(input)) return min;
-  return Math.max(min, Math.min(max, Math.floor(input)));
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 图片来源闸（2026-10-15 同兴山庄实证）
 // 图搜「住宅小区/山庄/单位名」高频返回两类垃圾图：地图位置截图（软件生成，
@@ -1755,7 +1751,6 @@ export function parseBingImageResults(html: string, limit: number): MediaSearchI
   return out;
 }
 
-
 // B站风控（HTTP 412）对无 cookie 的直查按词间歇触发：先访首页种下 buvid3 等
 // cookie 再调接口即可放行（真实测试实证）。cookie 进程级缓存 30 分钟。
 let biliCookieCache: { cookie: string; at: number } | null = null;
@@ -1850,7 +1845,6 @@ function tryParseJson<T>(text: string): T | null {
     return null;
   }
 }
-
 
 function isLikelyVideoUrl(url: string): boolean {
   return /(?:youtube\.com\/watch|youtu\.be\/|bilibili\.com\/video\/|v\.qq\.com|ixigua\.com|douyin\.com|kuaishou\.com|youku\.com|iqiyi\.com|mgtv\.com|weibo\.com\/tv|video\.weibo\.com|\/video\/)/i.test(url);

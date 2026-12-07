@@ -11,6 +11,7 @@
 //   - 阈值可通过环境变量运行时配置
 
 import type { MemoryItem, EmotionVector, SalienceDecision } from "../types.js";
+import { clamp01Finite as clamp01 } from "../../kernel/math.js";
 
 /** 显著性评分加权系数（总和 = 1.0） */
 const WEIGHT_EMOTION_VALENCE = 0.4;
@@ -37,12 +38,6 @@ export interface RecallModulationItem {
 }
 
 /** 将数值夹紧到 [0, 1]；非有限值归零 */
-function clamp01(v: number): number {
-  if (!Number.isFinite(v)) return 0;
-  if (v < 0) return 0;
-  if (v > 1) return 1;
-  return v;
-}
 
 /** 四舍五入到 4 位小数，消除浮点噪声，保证决策与断言稳定 */
 function round4(v: number): number {

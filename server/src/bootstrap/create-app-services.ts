@@ -7736,7 +7736,7 @@ export async function createAppServices(
   // 用药提醒 / 作息周报 / 喝水久坐。三条硬口径（见 health-service.ts 头注释）：
   //  · 不新建存储：用药的「吃什么、几点、多久一次」唯一出处仍是上面的 ScheduleTaskService
   //    （对话说「每天早饭后吃维生素 D」建的就是那条重复提醒），本模块只加类型化读侧视图
-  //    + 一份打卡流水 data/proactivity/health.json（persist-file 原子写）；
+  //    + 一份打卡流水 data/proactivity/health.json（原子写）；
   //  · 不开定时器：时刻一律写成 deliverAfter，落点交给 touchpointPlanner，到点靠管道 flush；
   //  · 均值只从节律引擎画像取（rhythmEngine.getProfile 的 sleep/wake 两维），不在别处重算睡眠；
   //  · Health Connect / 步数属 §10 后续，故**故意不接** stillnessOf：没有静止时长依据时

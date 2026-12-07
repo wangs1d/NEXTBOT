@@ -1,3 +1,5 @@
+import { clamp01Finite as clamp01 } from "../kernel/math.js";
+
 // EmotionMemory —— 情感标记统一出入口（P0）
 //
 // 目标：让「情绪」成为记忆的一等属性，而不是只活在当轮对话状态里。
@@ -68,13 +70,6 @@ const SINGLE_POLARITY_CONFIDENCE = 0.7;
 function clampValence(v: number): number {
   if (!Number.isFinite(v)) return 0;
   return Math.max(-10, Math.min(10, v));
-}
-
-function clamp01(x: number): number {
-  if (!Number.isFinite(x)) return 0;
-  if (x < 0) return 0;
-  if (x > 1) return 1;
-  return x;
 }
 
 function uniq(list: string[], max = 8): string[] {

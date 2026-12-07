@@ -35,6 +35,7 @@ import type {
   TomorrowPreviewFacts,
 } from "./evening-digest-service.js";
 import { hasEveningDigestContent } from "./evening-digest-service.js";
+import { clamp } from "../kernel/math.js";
 
 type SchedulerDeps = {
   digestService: EveningDigestService;
@@ -63,10 +64,6 @@ const DEFAULT_TRIGGER_MINUTES = 21 * 60;
 const CATCHUP_WINDOW_MIN = 30;
 /** lastSentDay 落盘文件（sessionId → YYYY-MM-DD），跨重启防同一天重发 */
 const SENT_DAY_FILE = "evening-digest-sent.json";
-
-function clamp(n: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, n));
-}
 
 export class EveningDigestScheduler {
   private timer: NodeJS.Timeout | null = null;

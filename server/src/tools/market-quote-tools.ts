@@ -1,4 +1,5 @@
 import type { ToolRegistry } from "./tool-registry.js";
+import { registerReceiptShaper } from "./receipt-shaping.js";
 import * as iconv from "iconv-lite";
 
 /**
@@ -193,7 +194,38 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
+/**
+ * 行情字段维度解析（2026-12-07，与天气 parseWeatherQueryScope 同构）：问什么维度给什么维度。
+ *
+ * 背景：标的粒度已由 extractSymbolsFromUserText 按 query 驱动，但字段粒度仍是全量——
+ * 问「特斯拉现在多少钱」回执也带 prevClose/change/changePct，「回执是事实来源」契约下
+ * 模型照单全收。服务端从原话解析维度，回执只放问到的字段：
+ * - price：多少钱/多少点/现价/报价/汇率 → 只留 price（quoteTime 必留，防旧数据纪律）；
+ * - change：涨/跌/涨幅 → 留 price+change+changePct+prevClose（涨跌以现价为锚）；
+ * - 两者都点到或都解析不出（「大盘怎么样」概览）→ null/全量，不裁。
+ * 纯函数、不读时钟。
+ */
+export interface QuoteQueryScope {
+  aspects: { price: boolean; change: boolean };
+}
+
+export function parseQuoteQueryScope(userText: string | undefined | null): QuoteQueryScope | null {
+  const t = (userText ?? "").replace(/\s+/g, "");
+  if (!t) return null;
+  const aspects = { price: false, change: false };
+  if (/多少钱|多少点|什么价|现价|价格|报价|汇率|点位|多少元|多少美|多少港|几块/.test(t)) aspects.price = true;
+  if (/涨|跌|涨幅|跌幅|红还是绿|红了吗|绿了|表现(如何|怎么样|怎样)?/.test(t)) aspects.change = true;
+  if (!aspects.price && !aspects.change) return null;
+  if (aspects.price && aspects.change) return null; // 双维度=概览级提问，走全量
+  return { aspects };
+}
+
 export function registerMarketQuoteTools(registry: ToolRegistry): void {
+  // query 驱动回执整形统一层（2026-12-07）：handler 恒出全量字段，出口按原话裁维度。
+  registerReceiptShaper("market.quote", {
+    parseScope: parseQuoteQueryScope,
+    shape: shapeQuoteReceipt,
+  });
   registry.register("market.quote", async (input, context) => {
     // 权威意图源 = 用户原话（2026-11-21 根治 P2）：服务端自己扫描原话里的标的，
     // 覆盖模型漏填/少填的 symbols；原话里没有任何标的时才退回模型参数。
@@ -279,6 +311,9 @@ export function registerMarketQuoteTools(registry: ToolRegistry): void {
       };
     }
 
+    // 字段维度裁剪已收口到统一层（2026-12-07 receipt-shaping）：handler 恒构造
+    // 全量字段回执，出口按 parseQuoteQueryScope 的解析结果裁剪（见 shapeQuoteReceipt）。
+
     return {
       ok: true,
       quotes,
@@ -290,4 +325,44 @@ export function registerMarketQuoteTools(registry: ToolRegistry): void {
       note: "price 是交易所最近成交快照。quoteTime 是该报价的时间：不是今天就是最近收盘，回复中必须说明数据是哪天的；报价只回答「多少」，涨跌原因仍需 search_web。",
     };
   });
+}
+
+/**
+ * 行情回执字段裁剪（统一层 shaper，2026-12-07）：问价只给价，问涨跌才带涨跌字段。
+ * quoteTime 任何裁剪下都保留——「数据是哪天的」是回执纪律，不是可选信息。
+ * 输出与旧 handler 内联分支逐字段一致（迁移不改行为）。
+ */
+function shapeQuoteReceipt(
+  result: Record<string, unknown>,
+  scope: { aspects: { price: boolean; change: boolean } },
+  userText: string | undefined | null,
+): Record<string, unknown> {
+  const quotes = Array.isArray(result.quotes) ? (result.quotes as Array<Record<string, unknown>>) : [];
+  const shapeOne = (q: Record<string, unknown>): Record<string, unknown> => {
+    if (scope.aspects.price && !scope.aspects.change) {
+      return {
+        query: q.query,
+        symbol: q.symbol,
+        name: q.name,
+        market: q.market,
+        price: q.price,
+        quoteTime: q.quoteTime,
+      };
+    }
+    // change：涨跌以现价为锚，price/prevClose/change/changePct 一起给。
+    return {
+      query: q.query,
+      symbol: q.symbol,
+      name: q.name,
+      market: q.market,
+      price: q.price,
+      prevClose: q.prevClose,
+      change: q.change,
+      changePct: q.changePct,
+      quoteTime: q.quoteTime,
+    };
+  };
+  const queryScope = scope.aspects.price ? "price" : "change";
+  console.log(`[market.quote] 字段裁剪=${queryScope}（原话：${userText ?? "-"}）`);
+  return { ...result, quotes: quotes.map(shapeOne), queryScope };
 }

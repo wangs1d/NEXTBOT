@@ -1,7 +1,7 @@
 import "dart:async";
 import "dart:convert";
 import "dart:io";
-import "dart:ui" show ImageFilter, PathMetric;
+import "dart:ui" show PathMetric;
 
 import "package:flutter/foundation.dart" show ValueListenable, ValueNotifier;
 import "package:flutter/material.dart";
@@ -13,6 +13,7 @@ import "mobile_page_cache.dart";
 import "mobile_subscriptions_page.dart";
 import "mobile_theme.dart";
 import "../core/services/nb_http.dart";
+import "../core/services/user_settings_store.dart";
 import "../core/services/ws_event_router.dart";
 
 /// 手机端「动态」页：快递 / 账单 / 邮件 / 短信 / 订阅五类聚合卡的统一入口。
@@ -1253,8 +1254,14 @@ class _GlassTone {
   }
 }
 
-/// 磨砂玻璃卡容器。投影层在 ClipRRect 外（否则阴影被裁掉），
-/// 内层 半透明底 + 白描边（顶部高光渐变已移除，无发光效果）。
+/// 玻璃卡容器。投影 + 描边 + 预混合不透明底色。
+///
+/// 性能定稿（2026-12-07）：此前是 ClipRRect + BackdropFilter(sigma 26)。
+/// 但本页 Scaffold 底色是纯色（浅 #F7F7F8 / 深 #121214），实时模糊采样到的
+/// 永远是同一块纯色——模糊结果 = fill 与底色的固定混合，视觉零收益，成本
+/// 却是每卡一个 saveLayer + 大半径高斯：滚动/轮播动画期间每帧全量重算，
+/// 是动态页掉帧的根因。改为 [Color.alphaBlend] 预混合成不透明底色，
+/// 像素级同观感，GPU 成本趋近于零。别再加回 BackdropFilter。
 class _GlassCard extends StatelessWidget {
   const _GlassCard({
     required this.child,
@@ -1269,26 +1276,16 @@ class _GlassCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final _GlassTone tone = _GlassTone.of(context);
+    final Color base = MobileTheme.of(context).background;
     return Container(
+      padding: padding,
       decoration: BoxDecoration(
+        color: Color.alphaBlend(tone.fill, base),
         borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: tone.stroke),
         boxShadow: tone.shadow,
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(radius),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-          child: Container(
-            padding: padding,
-            decoration: BoxDecoration(
-              color: tone.fill,
-              borderRadius: BorderRadius.circular(radius),
-              border: Border.all(color: tone.stroke),
-            ),
-            child: child,
-          ),
-        ),
-      ),
+      child: child,
     );
   }
 }
@@ -1314,15 +1311,12 @@ class _GlassAppBar extends StatelessWidget implements PreferredSizeWidget {
       surfaceTintColor: Colors.transparent,
       centerTitle: true,
       title: Text(title),
-      flexibleSpace: ClipRect(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-          child: Container(
-            decoration: BoxDecoration(
-              color: tone.fill,
-              border: Border(bottom: BorderSide(color: tone.stroke)),
-            ),
-          ),
+      // 同 _GlassCard：AppBar 底下是纯色背景，实时模糊无视觉收益，
+      // 预混合同色替代（2026-12-07 性能定稿）。
+      flexibleSpace: Container(
+        decoration: BoxDecoration(
+          color: Color.alphaBlend(tone.fill, p.background),
+          border: Border(bottom: BorderSide(color: tone.stroke)),
         ),
       ),
     );
@@ -1397,6 +1391,10 @@ class _AggregateCardState extends State<_AggregateCard> {
   Timer? _timer;
   int _index = 0;
 
+  /// 本卡是否可见（宿主 IndexedStack + TickerMode 门控）：不可见时停掉
+  /// 自动翻页 Timer，避免隐藏 tab 每 4s 空转一次 PageView 动画抢 UI 线程。
+  bool _visible = true;
+
   bool get _multi => widget.pages.length > 1;
 
   bool get _paused => widget.pause?.value ?? false;
@@ -1406,6 +1404,13 @@ class _AggregateCardState extends State<_AggregateCard> {
     super.initState();
     widget.pause?.addListener(_onPauseChanged);
     if (_multi) _ctrl = PageController();
+    _arm();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
     _arm();
   }
 
@@ -1437,7 +1442,7 @@ class _AggregateCardState extends State<_AggregateCard> {
   void _arm() {
     _timer?.cancel();
     _timer = null;
-    if (_multi && !_paused) {
+    if (_multi && !_paused && _visible) {
       _timer = Timer.periodic(const Duration(seconds: 4), (_) => _flip());
     }
   }
@@ -1604,6 +1609,9 @@ class _MiniCarouselState extends State<_MiniCarousel> {
   PageController? _ctrl;
   Timer? _timer;
 
+  /// 与 _AggregateCardState 同一套可见性门控（详见其注释）。
+  bool _visible = true;
+
   bool get _multi => widget.pages.length > 1;
 
   bool get _paused => widget.pause?.value ?? false;
@@ -1613,6 +1621,13 @@ class _MiniCarouselState extends State<_MiniCarousel> {
     super.initState();
     widget.pause?.addListener(_onPauseChanged);
     if (_multi) _ctrl = PageController();
+    _arm();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
     _arm();
   }
 
@@ -1643,7 +1658,7 @@ class _MiniCarouselState extends State<_MiniCarousel> {
   void _arm() {
     _timer?.cancel();
     _timer = null;
-    if (_multi && !_paused) {
+    if (_multi && !_paused && _visible) {
       _timer = Timer.periodic(const Duration(seconds: 4), (_) => _flip());
     }
   }
@@ -1945,60 +1960,87 @@ class _BillMiniPanel extends StatelessWidget {
 
 /// 邮件卡卡面：平铺最近几封要事，每封一行「标题 + 内容摘要 + 时间」。
 /// 「几个」指同屏并列多封而不是轮播一封；完整内容点卡进详情页看。
+///
+/// 高度自适应（2026-12-07 溢出根修）：槽位卡给面板的高度随屏高/窗口变化
+/// （测试窗 600 高时只剩 65px，3 行放不下 → RenderFlex 溢出 7px 崩树）。
+/// 行高改为固定口径（正文 12.5 × 1.35 ≈ 17 + 行距 6），按可用高度只渲染
+/// 放得下的行数——最新一封永远在第一行，永不溢出。
 class _MailStackPanel extends StatelessWidget {
   const _MailStackPanel({required this.items});
 
   final List<Map<String, dynamic>> items;
 
+  /// 单行固定口径：标题行 17px + 行距 6px。
+  static const double _rowExtent = 17 + 6;
+
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        for (final Map<String, dynamic> item in items)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text.rich(
-                    TextSpan(
-                      children: <InlineSpan>[
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double h = constraints.maxHeight;
+        final int maxRows = h.isFinite
+            ? ((h + 6) ~/ _rowExtent).clamp(0, items.length)
+            : items.length;
+        final List<Map<String, dynamic>> shown =
+            items.take(maxRows).toList(growable: false);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            for (int i = 0; i < shown.length; i++)
+              Padding(
+                // 行距只在行与行之间，末行不占——配合 _rowExtent 口径整除。
+                padding: EdgeInsets.only(
+                  bottom: i == shown.length - 1 ? 0 : 6,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text.rich(
                         TextSpan(
-                          text: item["title"]?.toString() ?? "邮件",
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        if ((item["text"]?.toString() ?? "").isNotEmpty)
-                          TextSpan(
-                            text: "  ${item["text"]}",
-                            style: TextStyle(
-                              color: p.textSecondary,
-                              fontSize: 11.5,
+                          children: <InlineSpan>[
+                            TextSpan(
+                              text: shown[i]["title"]?.toString() ?? "邮件",
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
-                          ),
-                      ],
+                            if ((shown[i]["text"]?.toString() ?? "").isNotEmpty)
+                              TextSpan(
+                                text: "  ${shown[i]["text"]}",
+                                style: TextStyle(
+                                  color: p.textSecondary,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                          ],
+                        ),
+                        // height 固定行高口径（12.5 × 1.35 ≈ 17），配合自适应行数。
+                        style: const TextStyle(height: 1.35),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                    const SizedBox(width: 6),
+                    Text(
+                      MobileDynamicsPageState._fmtTime(
+                        ((shown[i]["at"] as num?) ?? 0).toInt(),
+                      ),
+                      style: TextStyle(
+                        color: p.textMuted,
+                        fontSize: 10.5,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 6),
-                Text(
-                  MobileDynamicsPageState._fmtTime(
-                    ((item["at"] as num?) ?? 0).toInt(),
-                  ),
-                  style: TextStyle(color: p.textMuted, fontSize: 10.5),
-                ),
-              ],
-            ),
-          ),
-      ],
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -2093,62 +2135,85 @@ class _DynamicsLayout {
   final bool pinsTouched;
 }
 
+/// 动态页布局存储（2026-12-07 迁入统一设置入口）。
+///
+/// 落盘走 [UserSettingsStore]（key=`dynamics_layout`）：本地原子落盘 +
+/// 按 key 增量同步服务端——Android 卸载重装清空私有存储后，登录同账号
+/// 会从云侧拉回布局，不再归零。旧版独立文件
+/// `mobile_dynamics_layout_<actor>.json` 在首次读取时迁移进统一入口。
 class _DynamicsLayoutStore {
-  static const String _fileName = "mobile_dynamics_layout";
+  static const String _settingsKey = "dynamics_layout";
+
+  /// 旧版独立文件（统一入口上线前的落盘位置），迁移用。
+  static const String _legacyFileName = "mobile_dynamics_layout";
 
   static Future<_DynamicsLayout> load(String actorId) async {
+    final Map<String, dynamic>? stored =
+        await UserSettingsStore.instance.read(_settingsKey, actorId: actorId);
+    if (stored != null && stored.isNotEmpty) return _fromJson(stored);
+    // 统一入口里还没有：尝试从旧文件迁移（升级安装场景；重装后旧文件
+    // 也被清空，走云侧 pull 恢复，与这里的迁移不冲突）。
+    final _DynamicsLayout legacy = await _loadLegacyFile(actorId);
+    final bool hasLegacy = legacy.order.isNotEmpty ||
+        legacy.excluded.isNotEmpty ||
+        legacy.pinsTouched;
+    if (hasLegacy) await save(actorId, legacy);
+    return legacy;
+  }
+
+  static Future<void> save(String actorId, _DynamicsLayout layout) async {
+    await UserSettingsStore.instance.write(
+      _settingsKey,
+      <String, dynamic>{
+        "order": layout.order,
+        "pins": layout.pins,
+        "excluded": layout.excluded,
+        "pinsTouched": layout.pinsTouched,
+      },
+      actorId: actorId,
+    );
+  }
+
+  static _DynamicsLayout _fromJson(Map<String, dynamic> json) {
+    final List<dynamic> rawPins =
+        json["pins"] as List<dynamic>? ?? const <dynamic>[];
+    // 老版本布局没有 pinsTouched 字段：存过非 null pin 就视为动过（迁移）
+    final bool pinsTouched =
+        json["pinsTouched"] == true || rawPins.any((dynamic e) => e is String);
+    return _DynamicsLayout(
+      order: (json["order"] as List<dynamic>? ?? const <dynamic>[])
+          .whereType<String>()
+          .toList(),
+      pins: <String?>[
+        for (int i = 0; i < 2; i++)
+          i < rawPins.length && rawPins[i] is String
+              ? rawPins[i] as String
+              : null,
+      ],
+      excluded: (json["excluded"] as List<dynamic>? ?? const <dynamic>[])
+          .whereType<String>()
+          .toList(),
+      pinsTouched: pinsTouched,
+    );
+  }
+
+  static Future<_DynamicsLayout> _loadLegacyFile(String actorId) async {
     try {
+      // 与旧实现同构：超时兜住整条链（path_provider 在 widget 测试 FakeAsync
+      // 下永不回包）。不能用「超时返回兜底 File 再 exists()」的写法——exists()
+      // 本身也会挂死，load 整体卡住后默认置顶永远设置不上（2026-12-07 教训）。
       final File file =
-          await _file(actorId).timeout(const Duration(seconds: 1));
+          await _legacyFile(actorId).timeout(const Duration(seconds: 1));
       if (!await file.exists()) return const _DynamicsLayout();
       final Map<String, dynamic> json =
           jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-      final List<dynamic> rawPins =
-          json["pins"] as List<dynamic>? ?? const <dynamic>[];
-      // 老版本布局没有 pinsTouched 字段：存过非 null pin 就视为动过（迁移）
-      final bool pinsTouched =
-          json["pinsTouched"] == true || rawPins.any((dynamic e) => e is String);
-      return _DynamicsLayout(
-        order: (json["order"] as List<dynamic>? ?? const <dynamic>[])
-            .whereType<String>()
-            .toList(),
-        pins: <String?>[
-          for (int i = 0; i < 2; i++)
-            i < rawPins.length && rawPins[i] is String
-                ? rawPins[i] as String
-                : null,
-        ],
-        excluded: (json["excluded"] as List<dynamic>? ?? const <dynamic>[])
-            .whereType<String>()
-            .toList(),
-        pinsTouched: pinsTouched,
-      );
+      return _fromJson(json);
     } catch (_) {
       return const _DynamicsLayout();
     }
   }
 
-  static Future<void> save(String actorId, _DynamicsLayout layout) async {
-    try {
-      final File file =
-          await _file(actorId).timeout(const Duration(seconds: 1));
-      await file.parent.create(recursive: true);
-      final File temp = File("${file.path}.tmp");
-      await temp.writeAsString(
-        const JsonEncoder.withIndent("  ").convert(<String, dynamic>{
-          "order": layout.order,
-          "pins": layout.pins,
-          "excluded": layout.excluded,
-          "pinsTouched": layout.pinsTouched,
-          "updatedAt": DateTime.now().toIso8601String(),
-        }),
-        flush: true,
-      );
-      await temp.rename(file.path);
-    } catch (_) {}
-  }
-
-  static Future<File> _file(String actorId) async {
+  static Future<File> _legacyFile(String actorId) async {
     final Directory directory = await getApplicationSupportDirectory();
     final String safeActor = actorId.replaceAll(
       RegExp(r"[^A-Za-z0-9_.-]"),
@@ -2156,7 +2221,7 @@ class _DynamicsLayoutStore {
     );
     return File(
       "${directory.path}${Platform.pathSeparator}nextbot"
-      "${Platform.pathSeparator}${_fileName}_$safeActor.json",
+      "${Platform.pathSeparator}${_legacyFileName}_$safeActor.json",
     );
   }
 }

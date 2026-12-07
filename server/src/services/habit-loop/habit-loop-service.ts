@@ -11,6 +11,7 @@ import type {
   HabitToolObservation,
   HabitTrigger,
 } from "./habit-types.js";
+import { clamp } from "../../kernel/math.js";
 
 /**
  * 习惯学习 → 自动执行闭环 —— 编排服务。
@@ -603,10 +604,6 @@ function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number)
   const a =
     Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(a));
-}
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
 }
 
 /** "HH:mm" → 当日分钟数；非法格式返回 null。 */

@@ -312,7 +312,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "voice",
     description:
-      "语音输出：把一段文字说出来，或直接以语音消息发给对方。用户要求「发语音/语音条/用语音和我说/用语音回复」时用 message（落地可见气泡）；只有明确要求「念给我听/朗读/播报」这种后台说一遍才用 speak（无气泡）。",
+      "语音输出：把一段文字说出来，或直接以语音消息发给对方。需要落地可见语音气泡（用户要求「发语音/语音条/用语音和我说」，或长文本、聊天语境适合语音时）用 message；只有明确要求「念给我听/朗读/播报」这种后台说一遍才用 speak（无气泡）。",
     defaultAction: "speak",
     actions: {
       speak: {
@@ -323,7 +323,11 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
         params: ["text"],
       },
       message: {
-        risk: "write", sensitivity: "act_external", approval: "required", required: ["text"],
+        // 2026-12-07 根修：语音条只是落到当前会话的可重播气泡（发给用户自己），
+        // 不是「触达外部世界」。此前标 act_external + approval=required，导致
+        // 计划/任务链路上发语音被拦成「待确认」、handoff 阻塞时整族工具消失——
+        // 表现为「模型该发语音却不发」。降级为默认 act_internal，无确认闸。
+        risk: "write", required: ["text"],
         tool: "voice.send_message",
         desc: "生成语音消息并发送",
         keywords: ["语音消息", "发语音", "语音回复", "用语音发", "语音条", "语音给我", "发送语音", "语音说", "用语音"],

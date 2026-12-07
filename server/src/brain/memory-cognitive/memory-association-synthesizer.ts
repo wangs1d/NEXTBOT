@@ -23,6 +23,7 @@ import OpenAI from "openai";
 import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../../external-model/resolve-provider.js";
 import { getModelForTask, TaskTier } from "../../config/model-routing.js";
 import { auditChatCompletion } from "../../services/llm-token-audit.js";
+import { clamp01Finite as clamp01 } from "../../kernel/math.js";
 
 export interface MemoryAssociation {
   conclusion: string;
@@ -67,11 +68,6 @@ function parseIntEnv(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const n = parseInt(raw, 10);
   return Number.isFinite(n) ? n : fallback;
-}
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(1, n));
 }
 
 /** 解析 LLM 输出的 JSON（容忍代码块围栏与多余文本）。 */

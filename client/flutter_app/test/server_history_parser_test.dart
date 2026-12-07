@@ -107,8 +107,49 @@ void main() {
       expect(parsed.messages[1].mediaCards, isNotNull);
     });
 
-    test("空 text 泡被过滤；全空 → 降级单泡", () {
-      final ParsedServerHistory filtered = parseServerHistoryMessages(
+    test("结构化卡标记挂末泡：分泡轮的天气卡从 assistantText 回填（2026-12-07）", () {
+      const String cardJson =
+          '{"avatar":"NB","title":"兴义 明日小雨","items":[{"type":"num","text":"小雨"}],"cardType":"weather","cardId":"w1"}';
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          _assistantItem(
+            // assistantText（WAL 定稿文本）带卡标记；bubbles 是流式分泡快照，
+            // 天然不含标记（卡在 done 阶段才附加）
+            text: "明天有雨，记得带伞。\n\n[AGENT_RESULT_CARD_START]\n$cardJson\n[AGENT_RESULT_CARD_END]",
+            bubbles: <Map<String, dynamic>>[
+              <String, dynamic>{"id": "assistant-t1-b1", "text": "明天有雨，记得带伞。"},
+              <String, dynamic>{"id": "assistant-t1-b2", "text": "出门看下预报。"},
+            ],
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+
+      expect(parsed.messages.length, 2);
+      // 卡标记挂末泡：渲染层的标记解析据此重建天气卡
+      expect(parsed.messages[0].text.contains("AGENT_RESULT_CARD"), isFalse);
+      expect(parsed.messages[1].text.contains("[AGENT_RESULT_CARD_START]"), isTrue);
+      expect(parsed.messages[1].text.contains('"cardType":"weather"'), isTrue);
+    });
+
+    test("无卡标记的普通分泡轮：末泡正文不被污染", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          _assistantItem(
+            text: "好的，记住了。",
+            bubbles: <Map<String, dynamic>>[
+              <String, dynamic>{"id": "assistant-t1-b1", "text": "好的，"},
+              <String, dynamic>{"id": "assistant-t1-b2", "text": "记住了。"},
+            ],
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.length, 2);
+      expect(parsed.messages[1].text.contains("AGENT_RESULT_CARD"), isFalse);
+    });
+
+    test("空 text 泡被过滤；全空 → 降级单泡", () {      final ParsedServerHistory filtered = parseServerHistoryMessages(
         raw: <dynamic>[
           _assistantItem(
             text: "只有一条真的。",

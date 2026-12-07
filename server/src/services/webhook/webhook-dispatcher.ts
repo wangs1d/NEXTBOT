@@ -14,6 +14,7 @@ import type {
   WebhookDispatchResult,
   WebhookServiceConfig,
 } from "./webhook-event-types.js";
+import { sleep } from "../../kernel/async.js";
 
 export class WebhookDispatcher {
   private readonly config: WebhookServiceConfig;
@@ -149,6 +150,3 @@ export class WebhookDispatcher {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}

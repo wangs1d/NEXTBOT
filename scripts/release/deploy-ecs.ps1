@@ -174,9 +174,14 @@ rsync -a /tmp/nb-extract/ $DeployDir/ 2>/dev/null || cp -a /tmp/nb-extract/. $De
 # 已删除的模块会一直留在服务器上（实证：云端 dist 1433 个 js，本地只有 1221）。
 # 僵尸文件不参与 import 时不致命，但会让「线上到底是哪份代码」无法核对。
 for d in server/dist agent-world/dist packages/agent-protocol/dist packages/picture/dist; do
-  if [ -d "/tmp/nb-extract/$d" ]; then
-    mkdir -p "$DeployDir/$d"
-    rsync -a --delete "/tmp/nb-extract/$d/" "$DeployDir/$d/" 2>/dev/null || true
+  # `$d` 必须反引号转义：这里在 PowerShell 可展开 here-string（@"..."@）里，
+  # 不转义的话 PS 会在生成远端脚本时就把 `$d 展开成空串——rsync --delete
+  # 的源/目标退化成整个 nb-extract 根 → /opt/nextbot/，每次部署把 .env /
+  # .env.local / backup 快照等 tar 外文件整批抹掉（2026-12-07 实锤，
+  # .env「两次部署后整文件消失」顽疾的真根因）。与 `$line/`$key 同类教训。
+  if [ -d "/tmp/nb-extract/`$d" ]; then
+    mkdir -p "$DeployDir/`$d"
+    rsync -a --delete "/tmp/nb-extract/`$d/" "$DeployDir/`$d/" 2>/dev/null || true
   fi
 done
 rm -rf /tmp/nb-extract

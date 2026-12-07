@@ -86,6 +86,7 @@ import type {
   ImplicitFeedbackSignal,
   RecalledMemoryLite,
 } from "./memory-implicit-feedback.js";
+import { clamp01Finite as clamp01 } from "../kernel/math.js";
 
 // ============================================================
 // 子系统外观接口（最小化，只声明 MemoryCortex 用到的方法）
@@ -380,12 +381,7 @@ function inferDomain(kind: MemoryItemKind): MemoryDomainKind {
 /** 单条 MemoryRecallItem.text 的最大字符数，超出则截断并追加省略标记 */
 const MAX_RECALL_ITEM_TEXT_LENGTH = 800;
 
-
 /** 数值 clamp 到 [0, 1]，用于反馈回灌与反馈调整后的分数归一。 */
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(1, n));
-}
 
 /**
  * 从写入 metadata 中提取图式场景标签（图式形成接线的取数口）：

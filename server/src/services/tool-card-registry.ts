@@ -552,6 +552,12 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
 
     const items: ToolCardItem[] = [];
     if (weatherText) items.push({ type: "num", text: weatherText });
+    // 点问温度的裁剪回执（2026-12-07，queryScope 含 temp）：卡上给一行当前温度。
+    // 全量概览回执保持原有行构成（区间/湿度/风），不加当前温度行。
+    if (str(r.queryScope).includes("temp")) {
+      const cur = num(r.currentTempC);
+      if (cur != null) items.push({ type: "num", text: `当前 ${Math.round(cur)}°` });
+    }
     const range = str(r.todayRangeC);
     if (range) items.push({ type: "num", text: `气温 ${range}` });
     const humidity = num(r.humidityPct);

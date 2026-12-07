@@ -32,6 +32,7 @@ import type {
   WorkerRiskEvent,
   WorkerStep,
 } from "./types.js";
+import { clampFinite as clamp } from "../../kernel/math.js";
 
 export interface BrowserApprovalAsk {
   goal: string;
@@ -69,11 +70,6 @@ const DEFAULT_MAX_STEPS = 12;
 const MAX_STEPS_CAP = 30;
 const DEFAULT_DEADLINE_MS = 120_000;
 const NO_PROGRESS_LIMIT = 3;
-
-function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  return Math.min(max, Math.max(min, Math.round(value)));
-}
 
 /** 从决策里取「人类可读的目标」——风险分级与审计都用它，而不是冷冰冰的 selector。 */
 function targetLabel(decision: WorkerDecision, observation: WorkerObservation | null): string {

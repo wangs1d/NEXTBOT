@@ -16,6 +16,7 @@ import type {
   InferenceClue,
 } from "../types.js";
 import type { InferenceRule } from "./memory-inference-engine.js";
+import { clamp } from "../../kernel/math.js";
 
 // ============================================================
 // 类型
@@ -55,9 +56,6 @@ function escapeRegex(s: string): string {
 }
 
 /** 限制数值在 [min, max] 区间 */
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
 
 // ============================================================
 // AnalogyMigrator 主类

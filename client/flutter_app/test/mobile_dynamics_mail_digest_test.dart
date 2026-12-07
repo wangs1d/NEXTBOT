@@ -180,7 +180,7 @@ Future<void> _longPressDrag(
 }
 
 void main() {
-  testWidgets("邮件收束成一张聚合卡，槽位卡面只展示最新一封", (WidgetTester tester) async {
+  testWidgets("邮件收束成一张聚合卡，槽位卡面按新→旧平铺最近几封", (WidgetTester tester) async {
     await _pumpDynamics(tester);
 
     // 默认置顶：账单卡钉槽 0（空态即接入入口），唯一的邮件卡自动补位到槽 1，
@@ -191,12 +191,39 @@ void main() {
       find.descendant(of: slot0, matching: find.text("暂无账单")),
       findsOneWidget,
     );
+    // 槽位行是「标题 + 摘要」富文本合并段（find.text 只匹配整段），
+    // 用 textContaining 按标题定位。
     expect(
-      find.descendant(of: slot1, matching: find.text("邮件C 最新")),
+      find.descendant(
+        of: slot1,
+        matching: find.textContaining("邮件C 最新"),
+      ),
       findsOneWidget,
     );
-    expect(find.text("邮件A 旧"), findsNothing);
-    expect(find.text("邮件B 中"), findsNothing);
+    // 2026-12-05 起槽位与信息流同构：平铺最近几封（不再是只展示最新一封）。
+    expect(
+      find.descendant(
+        of: slot1,
+        matching: find.textContaining("邮件B 中"),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: slot1,
+        matching: find.textContaining("邮件A 旧"),
+      ),
+      findsOneWidget,
+    );
+    // 平铺顺序：最新在前。
+    final double yC =
+        tester.getTopLeft(find.textContaining("邮件C 最新")).dy;
+    final double yB =
+        tester.getTopLeft(find.textContaining("邮件B 中")).dy;
+    final double yA =
+        tester.getTopLeft(find.textContaining("邮件A 旧")).dy;
+    expect(yC, lessThan(yB));
+    expect(yB, lessThan(yA));
     // 旧的统计文案已删除。
     expect(find.text("共 3 封"), findsNothing);
     expect(find.text("共 3 封 · 查看全部"), findsNothing);
@@ -218,7 +245,8 @@ void main() {
   testWidgets("点槽位邮件卡进全屏详情页，按新→旧展示全部邮件", (WidgetTester tester) async {
     await _pumpDynamics(tester);
 
-    await tester.tap(find.text("邮件C 最新"));
+    // 槽位行是富文本合并段，tap 用 textContaining 定位标题。
+    await tester.tap(find.textContaining("邮件C 最新"));
     await tester.pumpAndSettle();
 
     // 详情页三封都在。
@@ -257,7 +285,7 @@ void main() {
       findsOneWidget,
     );
     // 邮件被挤到信息流；提醒和 Agent 足迹不渲染。
-    expect(find.text("航司里程到账提醒"), findsOneWidget);
+    expect(find.textContaining("航司里程到账提醒"), findsOneWidget);
     expect(find.text("不应出现的提醒"), findsNothing);
     expect(find.text("不应出现的 Agent 足迹"), findsNothing);
   });
@@ -291,13 +319,13 @@ void main() {
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
     await _longPressDrag(
       tester,
-      tester.getCenter(find.text("航司里程到账提醒")),
+      tester.getCenter(find.textContaining("航司里程到账提醒")),
       tester.getCenter(slot0),
     );
 
     // 槽 0 变成邮件卡；被顶掉的账单卡进入信息流（卡头轮播第一页是本月合计）。
     expect(
-      find.descendant(of: slot0, matching: find.text("航司里程到账提醒")),
+      find.descendant(of: slot0, matching: find.textContaining("航司里程到账提醒")),
       findsOneWidget,
     );
     expect(
@@ -314,23 +342,23 @@ void main() {
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
     await _longPressDrag(
       tester,
-      tester.getCenter(find.text("航司里程到账提醒")),
+      tester.getCenter(find.textContaining("航司里程到账提醒")),
       tester.getCenter(slot0),
     );
     // 第二步：槽 0 的邮件卡拖到信息流账单卡上 → 移出置顶，插在账单卡前面。
     await _longPressDrag(
       tester,
-      tester.getCenter(find.text("航司里程到账提醒")),
+      tester.getCenter(find.textContaining("航司里程到账提醒")),
       tester.getCenter(find.text("账单 · 11月")),
     );
     // 第三步：两张信息流卡之间拖动换序（账单拖到邮件卡上）。
     await _longPressDrag(
       tester,
       tester.getCenter(find.text("账单 · 11月")),
-      tester.getCenter(find.text("航司里程到账提醒")),
+      tester.getCenter(find.textContaining("航司里程到账提醒")),
     );
 
-    final double yMail = tester.getTopLeft(find.text("航司里程到账提醒")).dy;
+    final double yMail = tester.getTopLeft(find.textContaining("航司里程到账提醒")).dy;
     final double yBill = tester.getTopLeft(find.text("账单 · 11月")).dy;
     expect(yBill, lessThan(yMail));
   });
@@ -343,17 +371,17 @@ void main() {
     final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
     await _longPressDrag(
       tester,
-      tester.getCenter(find.text("航司里程到账提醒")),
+      tester.getCenter(find.textContaining("航司里程到账提醒")),
       tester.getCenter(slot0),
     );
     await _longPressDrag(
       tester,
-      tester.getCenter(find.text("航司里程到账提醒")),
+      tester.getCenter(find.textContaining("航司里程到账提醒")),
       tester.getCenter(slot1),
     );
 
     expect(
-      find.descendant(of: slot1, matching: find.text("航司里程到账提醒")),
+      find.descendant(of: slot1, matching: find.textContaining("航司里程到账提醒")),
       findsOneWidget,
     );
     expect(

@@ -176,3 +176,74 @@ test("明日预览手机优先：桌面在线不吞手机推送，手机在线�
   assert.equal(desktopFrames.length, 1, "不再向桌面重复投递");
   assert.equal(pushed.length, 1, "手机已收到，不再触发系统推送");
 });
+
+// ── 自声明收录（2026-12-07）：新工具/新内容类型带 offlinePush 元数据自动镜像 ──
+
+function inlineFrame(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    type: "tool.recipe_ready",
+    payload: {
+      title: "新菜谱已就绪",
+      text: "今晚的红烧肉步骤已经整理好了",
+      offlinePush: { surface: "banner", importance: "high", dedupeKey: "recipe-101" },
+      ...overrides,
+    },
+  });
+}
+
+test("自声明 banner 帧自动镜像，dedupeKey 生效", () => {
+  const nowRef = { value: 1_000_000 };
+  const { pushed, pusher } = harness(nowRef);
+  pusher.handle({ actorId: "u@example.com", data: inlineFrame(), mobileDelivered: false });
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0]?.title, "新菜谱已就绪");
+  assert.equal(pushed[0]?.importance, "high");
+  assert.equal(pushed[0]?.silent, false);
+  assert.equal(pushed[0]?.stableKey, "inline-recipe-101");
+  // 同 dedupeKey 重发不重复弹
+  pusher.handle({ actorId: "u@example.com", data: inlineFrame(), mobileDelivered: false });
+  assert.equal(pushed.length, 1);
+});
+
+test("自声明 silent 帧写穿不弹横幅", () => {
+  const nowRef = { value: 1_000_000 };
+  const { pushed, pusher } = harness(nowRef);
+  pusher.handle({
+    actorId: "u@example.com",
+    data: inlineFrame({
+      offlinePush: { surface: "silent", dedupeKey: "sync-7" },
+      title: "周报数据已更新",
+    }),
+    mobileDelivered: false,
+  });
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0]?.silent, true);
+  assert.equal(pushed[0]?.importance, "medium", "未声明 importance 回落 medium");
+});
+
+test("非法自声明（surface 乱写 / 带 proactive）整帧拒绝", () => {
+  const nowRef = { value: 1_000_000 };
+  const { pushed, pusher } = harness(nowRef);
+  pusher.handle({
+    actorId: "u@example.com",
+    data: inlineFrame({ offlinePush: { surface: "loudest" } }),
+    mobileDelivered: false,
+  });
+  pusher.handle({
+    actorId: "u@example.com",
+    data: inlineFrame({ proactive: { deliveryId: "pipe-1" } }),
+    mobileDelivered: false,
+  });
+  assert.equal(pushed.length, 0, "宁可不推，不放垃圾进厂商通道");
+});
+
+test("目录外且无自声明的帧仍然丢弃（回归）", () => {
+  const nowRef = { value: 1_000_000 };
+  const { pushed, pusher } = harness(nowRef);
+  pusher.handle({
+    actorId: "u@example.com",
+    data: JSON.stringify({ type: "agent.heartbeat", payload: { ts: 1 } }),
+    mobileDelivered: false,
+  });
+  assert.equal(pushed.length, 0, "心跳/遥测永远不进厂商通道");
+});

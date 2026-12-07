@@ -39,6 +39,7 @@ import "core/utils/server_history_parser.dart";
 import "core/utils/content_summary_parser.dart";
 import "core/services/app_auto_start.dart";
 import "core/services/agent_name_store.dart";
+import "core/services/agent_avatar_sync.dart";
 import "core/services/app_tray_service.dart";
 import "core/services/client_update_checker.dart";
 import "core/services/desk_pet_session.dart";
@@ -62,6 +63,8 @@ import "core/services/agent_sphere_mood_bridge.dart";
 import "core/services/agent_sphere_embodiment_mapper.dart";
 import "core/services/sphere_embodiment_motion_bridge.dart";
 import "core/services/phone_bridge_service.dart";
+import "core/services/capability_restore_service.dart";
+import "core/services/user_settings_store.dart";
 import "core/services/agent_location_responder.dart";
 import "core/services/schedule_tool_result_sync.dart";
 import "core/services/sphere_entity_controller.dart";
@@ -1232,6 +1235,17 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       debugPrint("[Bootstrap] account identity resolution failed: $e");
     }
 
+    // 统一设置入口的云侧恢复（2026-12-07）：身份落定后拉回服务端按 key
+    // 备份的端侧设置（动态页布局等），只补本地缺失的 key。Android 卸载
+    // 重装清空私有存储，这一步是「重装登录同账号设置自动恢复」的入口。
+    // 随后按能力连接意图自动重放运行时授权弹窗（短信/通话，72h 防打扰窗）。
+    if (_isMobile) {
+      unawaited(() async {
+        await UserSettingsStore.instance.pullFromServer();
+        await CapabilityRestoreService.instance.restoreIfNeeded();
+      }());
+    }
+
     try {
       await _store.saveSession(
         ChatSession(
@@ -1452,10 +1466,23 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 手机端（2026-12-05）：服务重启后如果只有手机在线，之前没人触发同步，
     // 服务永远空载 → 手机既拿不到实时画面，也拉不到服务端抠好的 cutout，
     // 静态层只能显示未抠原图。手机同样要补这一步。
-    if (!kIsWeb &&
-        (Platform.isWindows || Platform.isAndroid) &&
-        ApiConfig.digitalHumanEnabled) {
-      unawaited(DigitalHumanAvatarSync.ensure());
+    //
+    // 账号级云同步（2026-12-07）：本地文件只在这台设备上活着——重装/换设备
+    // 就没了，生产环境又没有数字人服务兜底。启动时先做账号对账（云端有就
+    // 收进本地=预加载；云端还没有就把本地推上去自愈），完成后再把本地头像
+    // 推给数字人服务。对账不受 digitalHumanEnabled 门控：那只是 GPU 推流
+    // 服务的可用性开关，账号头像的持久化走主 API，生产包同样需要。
+    if (!kIsWeb && (Platform.isWindows || Platform.isAndroid)) {
+      unawaited(() async {
+        try {
+          await AgentAvatarSync.pullAndAdopt();
+        } catch (_) {
+          // 对账失败不阻塞启动：本地头像保持现状，下次启动重试
+        }
+        if (ApiConfig.digitalHumanEnabled) {
+          unawaited(DigitalHumanAvatarSync.ensure());
+        }
+      }());
     }
     // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
     // 头像的抠图素材，就用打包进 APK 的 Selfie Segmenter 现抠一份落历史

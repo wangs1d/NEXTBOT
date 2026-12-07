@@ -1,4 +1,5 @@
 import type { ToolRegistry } from "./tool-registry.js";
+import { registerReceiptShaper } from "./receipt-shaping.js";
 import {
   buildClothingAdvice,
   geocodeCity,
@@ -61,6 +62,60 @@ export function parseWeatherDayIntent(userText: string | undefined | null): Weat
 }
 
 /**
+ * 从用户本轮原句确定性解析「问的是哪个天气维度」（2026-12-07 根治）。
+ *
+ * 背景：回执永远是全量的（区间/湿度/风速/降水全塞给模型），而「回执是事实来源」
+ * 是全链路契约——模型照单全收，问「现在多少度」也把湿度风速全报一遍。
+ * 加 prompt 规则压不住（规则是软约束，回执里的数是硬诱惑），根治同 [parseWeatherDayIntent]
+ * 的思路：用户原话才是权威意图源，服务端解析问到的维度，**回执只放问到的字段**。
+ * 回执里没有的数，模型想多说也没数据可说；概览类提问（天气怎么样）一个维度都
+ * 没点到 → 返回 null，走全量回执。
+ *
+ * 纯函数、不读时钟。误裁剪的代价远小于漏裁剪的观感伤害，所以词表宁可窄：
+ * 「台风」不点风、「谷雨」不点雨这类误命中靠具体词形规避。
+ */
+export interface WeatherQueryScope {
+  aspects: {
+    temp: boolean;
+    apparent: boolean;
+    humidity: boolean;
+    wind: boolean;
+    rain: boolean;
+    clothing: boolean;
+  };
+}
+
+export function parseWeatherQueryScope(userText: string | undefined | null): WeatherQueryScope | null {
+  const t = (userText ?? "").replace(/\s+/g, "");
+  if (!t) return null;
+  const aspects = { temp: false, apparent: false, humidity: false, wind: false, rain: false, clothing: false };
+  // 温度点问：「多少度/几度/温度」。
+  if (/(?:多少|几)度|温度/.test(t)) aspects.temp = true;
+  // 体感温度：必带实况温度作锚。
+  if (/体感/.test(t)) {
+    aspects.apparent = true;
+    aspects.temp = true;
+  }
+  // 冷热判断：本质是「该穿多少」的问题，温度+穿衣一起给。
+  if (/冷不冷|热不热|凉不凉|冷吗|热吗|多冷|多热/.test(t)) {
+    aspects.temp = true;
+    aspects.clothing = true;
+  }
+  if (/湿度/.test(t)) aspects.humidity = true;
+  // 风：用具体词形，避免「台风」「风波」误命中。
+  if (/风力|风速|风级|阵风|风多大|风大吗|风大不大|有没有风|刮风|风向/.test(t)) aspects.wind = true;
+  // 降水/带伞。
+  if (/雨|伞/.test(t)) aspects.rain = true;
+  // 穿衣：温度一并给，建议才有落点。
+  if (/穿|外套|短袖|长袖|羽绒服|秋裤|加衣|添衣/.test(t)) {
+    aspects.clothing = true;
+    aspects.temp = true;
+  }
+  if (!Object.values(aspects).some(Boolean)) return null;
+  return { aspects };
+}
+
+/**
  * 本轮原话是否真的点名了这个城市（2026-12-04）。
  *
  * 用来判断模型填的 `city` 是「转述用户说的城市」还是「自己猜的」。判定口径与
@@ -84,6 +139,11 @@ export function userTextMentionsCity(
 }
 
 export function registerWeatherTools(registry: ToolRegistry, weather: WeatherService): void {
+  // query 驱动回执整形统一层（2026-12-07）：handler 恒出全量事实，出口按原话裁维度。
+  registerReceiptShaper("weather.get_local", {
+    parseScope: parseWeatherQueryScope,
+    shape: shapeWeatherReceipt,
+  });
   registry.register("weather.get_local", async (input, context) => {
     // 时区默认交给接口按坐标推导（auto）：服务端不用本机时区、不用出口 IP 的时区冒充
     // 用户所在时区——只有用户/客户端明确说了时区才覆盖。
@@ -241,6 +301,9 @@ export function registerWeatherTools(registry: ToolRegistry, weather: WeatherSer
       return buildSingleDayFocusResult(brief.daily[singleDayIndex], singleDayIndex, locLabel);
     }
 
+    // 维度裁剪已收口到统一层（2026-12-07 receipt-shaping）：handler 恒构造全量
+    // 事实回执，出口按 parseWeatherQueryScope 的解析结果裁剪（见下方 shapeWeatherReceipt）。
+
     // 不再透出服务端拼好的整句模板（2026-11-26 用户定稿）：那句话与下面的结构化字段
     // 是同一份数据，模型会既复述它又按字段再说一遍 → 用户看到「现况」+「今日区间」两遍。
     // 正文完全由模型按回执字段实时生成；服务端任何场景都不再拼整句天气文案。
@@ -273,6 +336,42 @@ export function registerWeatherTools(registry: ToolRegistry, weather: WeatherSer
 }
 
 const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+/**
+ * 天气回执维度裁剪（统一层 shaper，2026-12-07）：问点答点，问面答面。
+ *
+ * 从全量实况回执只保留用户问到的维度；weatherText/locationLabel 恒保留
+ * （卡片标题与正文现象都依赖它们）。不裁的情况：
+ * - 已按「天」聚焦的回执（focusDay=tomorrow/single）只含那一天的数据；
+ * - 多日预报（原话为 multi 意图）——逐日数组本身就是概览形态。
+ * 输出与旧 handler 内联分支逐字段一致（迁移不改行为）。
+ */
+function shapeWeatherReceipt(
+  result: Record<string, unknown>,
+  scope: { aspects: { temp: boolean; apparent: boolean; humidity: boolean; wind: boolean; rain: boolean; clothing: boolean } },
+  userText: string | undefined | null,
+): Record<string, unknown> {
+  if (result.focusDay) return result;
+  if (parseWeatherDayIntent(userText)?.kind === "multi") return result;
+  const a = scope.aspects;
+  const matched = Object.entries(a)
+    .filter(([, v]) => v)
+    .map(([k]) => k)
+    .join("+");
+  console.log(`[weather.get_local] 维度裁剪=${matched}（原话：${userText ?? "-"}）`);
+  return {
+    ok: true,
+    queryScope: matched,
+    weatherText: result.weatherText,
+    locationLabel: result.locationLabel,
+    ...(a.temp ? { currentTempC: result.currentTempC } : {}),
+    ...(a.apparent ? { apparentTempC: result.apparentTempC } : {}),
+    ...(a.humidity ? { humidityPct: result.humidityPct } : {}),
+    ...(a.wind ? { windKmh: result.windKmh } : {}),
+    ...(a.rain ? { peakRainPct: result.peakRainPct, todayRainPeriod: result.todayRainPeriod } : {}),
+    ...(a.clothing ? { clothingAdvice: result.clothingAdvice } : {}),
+  };
+}
 
 /**
  * 明日聚焦回执（2026-11-05）：用户只问「明天天气」时，回执里只放明天的数据——

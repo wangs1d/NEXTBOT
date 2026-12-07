@@ -2,6 +2,7 @@ import { Bm25Index, tokenize } from "../bm25.js";
 import { cosineSimilarity } from "../tool-embedding-index.js";
 import type { ResourceRecord } from "../registry/models.js";
 import { HistoryScoreStore, type ResourceHistoryScore } from "./history-score.js";
+import { clamp01Finite as clamp01 } from "../../../kernel/math.js";
 
 export type HybridScoreComponents = {
   embedding_score: number;
@@ -343,11 +344,6 @@ function envFloat(name: string, fallback: number, min: number, max: number): num
   const n = raw ? Number(raw) : fallback;
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
-}
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.min(1, Math.max(0, n));
 }
 
 function round4(n: number): number {

@@ -69,7 +69,10 @@ export function classifyToolSensitivity(
   }
   if (["phone.sms_list", "phone.call_log", "alarm.list"].includes(name)) return "read";
   if (name === "voice") {
-    if (action === "message") return "act_external";
+    // 2026-12-07：voice.action=message（语音条）此前被归 act_external，导致
+    // 计划链路发语音被拦成「待确认」、handoff 阻塞时工具整族消失。语音条只是
+    // 发到当前会话的气泡（收件人=用户自己），不是外部触达，降为默认 act_internal。
+    return "act_internal";
   }
   if (name === "device") {
     if (action === "use") return "act_external";

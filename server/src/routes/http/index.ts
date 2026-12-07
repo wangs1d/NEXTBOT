@@ -70,6 +70,8 @@ import { registerV1GatewayRoutes } from "./v1-gateway.js";
 import { registerBriefingTtsRoutes } from "./briefing-tts.js";
 import { registerVoiceRealtimeRoutes } from "./voice-realtime.js";
 import { registerUserPreferencesRoutes } from "./user-preferences.js";
+import { registerUserSettingsRoutes } from "./user-settings.js";
+import { registerAgentAvatarRoutes } from "./agent-avatar.js";
 import { registerFeedbackRoutes } from "./feedback.js";
 import { registerAdminAuthRoutes } from "./admin-session-auth.js";
 import { installAdminConsoleLoopbackGate } from "./admin-console-gate.js";
@@ -368,6 +370,10 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerVoiceRealtimeRoutes(app);
   registerPresenceDetectRoutes(app);
   registerUserPreferencesRoutes(app);
+  // 端侧设置云备份（手机统一设置入口 UserSettingsStore 的服务端持久层）
+  registerUserSettingsRoutes(app);
+  // 数字人头像账号级持久化（跨设备/重装恢复 + 启动预加载）
+  registerAgentAvatarRoutes(app);
   registerAgentHomepageRoutes(app, {
     agentActivityStore: deps.agentActivityStore,
     agentMemorySyncService: deps.agentMemorySyncService,

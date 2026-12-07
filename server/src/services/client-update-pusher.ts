@@ -27,6 +27,7 @@
 
 import { MANIFEST_EVENT_TOKEN_HEADER } from "../routes/http/internal-manifest-events.js";
 import type { WsConnectionRegistry } from "./ws-connection-registry.js";
+import { sleep } from "../kernel/async.js";
 
 const RECONNECT_DELAY_MS = 3_000;
 
@@ -92,10 +93,6 @@ function broadcastCurrent(): void {
   } catch {
     /* 广播失败不影响订阅循环 */
   }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** 控制面按口令拒绝：重连不会自愈，别再每 3 秒敲一次门（公网订阅方曾这样一天刷出上万条 403）。 */

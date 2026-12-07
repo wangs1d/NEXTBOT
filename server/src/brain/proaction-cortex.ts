@@ -24,6 +24,7 @@ import type {
   MemoryRecallItem,
 } from "./types.js";
 import type { ProactiveContactPolicyService } from "../services/proactive-contact-policy.js";
+import { clamp } from "../kernel/math.js";
 // ---- 内置权重表 ----------------------------------------------------------
 
 // importance → 权重（0-10）
@@ -57,10 +58,6 @@ const REPEAT_SUPPRESS_WINDOW_MS = 10 * 60 * 1000;
 const PERSONALITY_SENSITIVITY = 0.5;
 
 // ---- 辅助函数 ------------------------------------------------------------
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 /** 检查是否启用 legacy 模式（旧主动服务已删，2026-12-01：env 置位仅打提示，无实际效果） */
 function isLegacyEnabled(): boolean {

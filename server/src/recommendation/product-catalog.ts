@@ -2,7 +2,8 @@
  * 产品目录存储：模块自有数据源，原子 JSON 落盘（data/recommendation/products.json）。
  *
  * 首次访问时用种子数据初始化；之后以磁盘为准（宿主/运营可手工编辑文件扩充）。
- * 刻意不依赖宿主的存储设施——搬去 Agent World 时只带这个目录即可。
+ * 刻意不依赖宿主的业务设施——落盘只走 kernel/json-store 这个零业务依赖的底座，
+ * 搬去 Agent World 时带上本目录 + kernel 即可。
  */
 
 import { join } from "node:path";

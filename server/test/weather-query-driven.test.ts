@@ -14,6 +14,7 @@ import test from "node:test";
 
 import {
   parseWeatherDayIntent,
+  parseWeatherQueryScope,
   registerWeatherTools,
 } from "../src/tools/weather-tools.js";
 import { ToolRegistry, type ToolContext } from "../src/tools/tool-registry.js";
@@ -132,12 +133,16 @@ test("问「明天天气」：模型乱传 days=7 也以原话为准，不被带
   assert.equal(result.todayRangeC, undefined);
 });
 
-test("问「今天天气」：days=1，回执不带预拼整句", async () => {
+test("问「今天天气热不热」：点问冷热，回执只给温度+穿衣，不带全量", async () => {
   const { result, daysSeen } = await exec("今天天气热不热");
   assert.equal(daysSeen[0], 1);
-  assert.equal(result.todayRangeC, "9°–16°");
-  assert.equal(result.summary, undefined, "今日回执也不带服务端拼好的整句");
-  assert.equal(result.focusDay, undefined, "今日走默认回执，无需特殊 focus 标记");
+  assert.equal(result.currentTempC, 11, "点问维度：温度必须给");
+  assert.ok(result.clothingAdvice, "冷热判断带穿衣建议");
+  assert.equal(result.todayRangeC, undefined, "没问区间就不给区间——回执里没有，模型说不出");
+  assert.equal(result.humidityPct, undefined, "没问湿度就不给湿度");
+  assert.equal(result.windKmh, undefined, "没问风就不给风");
+  assert.equal(result.summary, undefined, "回执不带服务端预拼整句");
+  assert.equal(result.focusDay, undefined, "今日走裁剪回执，无需特殊 focus 标记");
 });
 
 test("问「后天天气」：出通用单日回执，只有后天一组温度", async () => {
@@ -194,4 +199,81 @@ test("跨轮：同一 registry 内先问今天再问明天，第二次不得命�
   assert.equal((first.result as any).todayRangeC, "9°–16°", "第一轮今天：默认回执带今日区间");
   assert.equal((second.result as any).focusDay, "tomorrow", "第二轮明天：必须重新解析出明日聚焦");
   assert.equal((second.result as any).todayRangeC, undefined, "第二轮不得残留今天的区间");
+});
+
+// ---------- 4. 维度裁剪：问点答点，问面答面（2026-12-07 根治）----------
+// 背景：回执永远是全量的，模型照单全收——问「现在多少度」也把湿度风速全报一遍。
+// 加 prompt 规则压不住，根治=服务端从原话解析问到的维度，回执只放问到的字段。
+
+test("parseWeatherQueryScope：点问维度识别", () => {
+  const temp = parseWeatherQueryScope("现在多少度");
+  assert.ok(temp, "「多少度」必须识别为点问");
+  assert.equal(temp.aspects.temp, true);
+  assert.equal(temp.aspects.humidity, false);
+  assert.equal(temp.aspects.wind, false);
+  assert.equal(temp.aspects.rain, false);
+
+  assert.equal(parseWeatherQueryScope("湿度多少")?.aspects.humidity, true);
+  assert.equal(parseWeatherQueryScope("风大吗")?.aspects.wind, true);
+  assert.equal(parseWeatherQueryScope("今天会下雨吗")?.aspects.rain, true);
+  assert.equal(parseWeatherQueryScope("出门要带伞吗")?.aspects.rain, true);
+  assert.equal(parseWeatherQueryScope("体感多少度")?.aspects.apparent, true);
+  const cloth = parseWeatherQueryScope("穿什么外套");
+  assert.equal(cloth?.aspects.clothing, true);
+  assert.equal(cloth?.aspects.temp, true, "穿衣建议必须带温度作落点");
+});
+
+test("parseWeatherQueryScope：概览/误命中防御", () => {
+  assert.equal(parseWeatherQueryScope("天气怎么样"), null, "概览提问返回 null → 全量回执");
+  assert.equal(parseWeatherQueryScope("查一下天气"), null);
+  assert.equal(parseWeatherQueryScope("天气预报"), null);
+  assert.equal(parseWeatherQueryScope(""), null);
+  assert.equal(parseWeatherQueryScope(undefined), null);
+  assert.equal(parseWeatherQueryScope("台风天注意安全")?.aspects.wind ?? false, false, "「台风」不点风");
+});
+
+test("问「现在多少度」：回执只有当前温度，不带区间/湿度/风/降水", async () => {
+  const { result } = await exec("现在多少度");
+  assert.equal(result.ok, true);
+  assert.equal(result.queryScope, "temp");
+  assert.equal(result.currentTempC, 11);
+  assert.equal(result.weatherText, "晴", "现象文本保留：卡片与正文都需要它");
+  assert.equal(result.todayRangeC, undefined, "没问区间——回执里没有，模型说不出");
+  assert.equal(result.apparentTempC, undefined, "没问体感就不给体感");
+  assert.equal(result.humidityPct, undefined);
+  assert.equal(result.windKmh, undefined);
+  assert.equal(result.peakRainPct, undefined);
+  assert.equal(result.clothingAdvice, undefined);
+  assert.equal(result.dailyForecast, undefined);
+});
+
+test("问「现在多少度」：卡片只出「现象+当前温度」两行", () => {
+  const receipt = {
+    ok: true,
+    queryScope: "temp",
+    weatherText: "晴",
+    currentTempC: 11.4,
+    locationLabel: "兴义市",
+  };
+  const card = buildToolCard("weather.get_local", receipt);
+  assert.ok(card);
+  assert.equal(card.items.length, 2, "现象 + 当前温度，不多一行");
+  assert.match(String(card.items[1].text), /当前 11°/);
+});
+
+test("点问湿度/风：回执只带对应维度字段", async () => {
+  const humidity = await exec("湿度多少");
+  assert.equal(humidity.result.queryScope, "humidity");
+  assert.equal(humidity.result.humidityPct, 50);
+  assert.equal(humidity.result.currentTempC, undefined);
+
+  const wind = await exec("今天风大吗");
+  assert.equal(wind.result.queryScope, "wind");
+  assert.equal(wind.result.windKmh, 8);
+  assert.equal(wind.result.humidityPct, undefined);
+});
+
+test("多日提问不裁剪：「这周多少度」仍走全量逐日回执", async () => {
+  const { result } = await exec("这周多少度");
+  assert.ok(Array.isArray(result.dailyForecast), "多日逐日数组是概览形态，不裁");
 });

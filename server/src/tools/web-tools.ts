@@ -6,6 +6,7 @@ import { enrichVideosWithPlayable } from "./video-tools.js";
 import { resolveActorId } from "../agent/actor-id.js";
 import { mediaTurnFromContext } from "../services/library-meta.js";
 import { fetchHotRankings, type HotRankSource } from "../services/hot-rankings.js";
+import { registerReceiptShaper } from "./receipt-shaping.js";
 
 function toBoundedLimit(input: unknown, fallback: number): number {
   const limit = Number(input ?? fallback);
@@ -36,6 +37,76 @@ export function parseImageCountIntent(userText: string | undefined | null): numb
   return Math.floor(n);
 }
 
+/**
+ * 热点榜单的 query 驱动裁剪意图（2026-12-07，与天气 parseWeatherQueryScope /
+ * 行情 parseQuoteQueryScope 同构）：问什么条数就回什么条数。
+ *
+ * 背景：回执恒为全榜 20 条，schema 只能软约束「讲之前挑重点」——用户问
+ * 「微博热搜第一」模型仍可能倒出一串榜单。根治同先例：用户原话是权威意图源，
+ * 服务端解析问到的条数/平台，回执只放问到的。
+ *
+ * - topN：「第一/榜首/冠军」→1、「前三/前五/前十/前N」→N；null=没点名条数。
+ * - platform：原话点名平台（微博/百度/知乎/B站）→ 权威覆盖模型参数。
+ * 两者都解析不出 → null，走原全量回执（泛问「热搜都有啥」不裁）。
+ * 纯函数、不读时钟。
+ */
+export interface HotListQueryScope {
+  topN: number | null;
+  platform: HotRankSource | null;
+}
+
+export function parseHotListQueryScope(userText: string | undefined | null): HotListQueryScope | null {
+  const t = (userText ?? "").replace(/\s+/g, "").toLowerCase();
+  if (!t) return null;
+  let topN: number | null = null;
+  if (/第一|第一名|榜首|冠军|头条/.test(t)) topN = 1;
+  else if (/前三|前3|top3/.test(t)) topN = 3;
+  else if (/前五|前5|top5/.test(t)) topN = 5;
+  else if (/前十|前10|top10/.test(t)) topN = 10;
+  else {
+    const m = t.match(/前(\d{1,2})|第(\d{1,2})名/);
+    if (m) topN = Math.max(1, Math.min(60, Number(m[1] ?? m[2])));
+  }
+  let platform: HotRankSource | null = null;
+  if (/微博/.test(t)) platform = "weibo";
+  else if (/百度/.test(t)) platform = "baidu";
+  else if (/知乎/.test(t)) platform = "zhihu";
+  else if (/b站|哔哩|bilibili/.test(t)) platform = "bilibili";
+  if (topN == null && platform == null) return null;
+  return { topN, platform };
+}
+
+/** 按榜单条数意图裁剪条目（每平台各自保留 rank<=topN）。null 或未点名条数时原样返回。 */
+export function trimHotItemsByScope<T extends { rank: number }>(
+  items: T[],
+  scope: HotListQueryScope | null,
+): T[] {
+  const topN = scope?.topN;
+  if (!topN || topN < 1) return items;
+  return items.filter((i) => i.rank <= topN);
+}
+
+/**
+ * 热榜回执条数裁剪（统一层 shaper，2026-12-07）：问「第一/前N」只留前 N 条。
+ * 平台已在 handler 取数阶段收窄；未点名条数时原样返回（只裁平台不改条数）。
+ */
+function shapeHotReceipt(
+  result: Record<string, unknown>,
+  scope: HotListQueryScope,
+  _userText: string | undefined | null,
+): Record<string, unknown> {
+  const rawItems = Array.isArray(result.items) ? (result.items as Array<{ rank: number }>) : [];
+  const items = trimHotItemsByScope(rawItems, scope);
+  if (scope.topN) {
+    console.log(`[hot_rankings] query 裁剪 topN=${scope.topN} → ${items.length} 条`);
+  }
+  return {
+    ...result,
+    items,
+    ...(scope.topN ? { queryScope: `top${scope.topN}` } : {}),
+  };
+}
+
 /** 截断正文，控制返回 token 量。 */
 function trimContent(text: string, maxChars: number): string {
   const t = text.trim();
@@ -61,6 +132,12 @@ export function registerWebTools(
   upstreamSearchService: UpstreamSearchService,
   videoGrabService?: VideoGrabService,
 ): void {
+  // query 驱动回执整形统一层（2026-12-07）：榜单条数按原话裁剪（平台覆盖影响
+  // 取数参数，留在 hot_rankings handler 内）。
+  registerReceiptShaper("hot_rankings", {
+    parseScope: parseHotListQueryScope,
+    shape: shapeHotReceipt,
+  });
   toolRegistry.register("search_web", async (input) => {
     const query = String(input.query ?? "").trim();
     const limit = toBoundedLimit(input.limit, 12);
@@ -266,15 +343,21 @@ export function registerWebTools(
 
   /**
    * 实时热点榜单：聚合微博/百度/知乎/B站 当前热门话题。
+   * 平台权威覆盖（2026-12-07）：原话点名平台 → 覆盖模型参数，影响取数参数，
+   * 留在 handler；条数裁剪收口到统一层 receipt-shaping（见 shapeHotReceipt）。
    */
-  toolRegistry.register("hot_rankings", async (input) => {
-    const limit = Math.max(1, Math.min(60, Math.floor(Number(input.limit ?? 20)) || 20));
+  toolRegistry.register("hot_rankings", async (input, context) => {
+    const scope = parseHotListQueryScope(context?.userText);
     const rawPlatforms = Array.isArray(input.platforms)
       ? input.platforms.map((p) => String(p).trim().toLowerCase()).filter(Boolean)
       : [];
     const allowed = new Set<HotRankSource>(["weibo", "baidu", "zhihu", "bilibili"]);
-    const platforms = rawPlatforms.filter((p) => allowed.has(p as HotRankSource)) as HotRankSource[];
-    const result = await fetchHotRankings(limit, platforms);
+    // 原话点名的平台权威覆盖模型参数（模型漏传/传错都不再偏航）。
+    const platforms = (scope?.platform ? [scope.platform] : rawPlatforms.filter((p) => allowed.has(p as HotRankSource))) as HotRankSource[];
+    const limit = Math.max(1, Math.min(60, Math.floor(Number(input.limit ?? 20)) || 20));
+    // 点名条数时保证抓够：每平台至少抓 topN 条再由统一层裁。
+    const fetchLimit = scope?.topN ? Math.max(limit, scope.topN) : limit;
+    const result = await fetchHotRankings(fetchLimit, platforms);
     return {
       items: result.items,
       fetchedSources: result.fetchedSources,

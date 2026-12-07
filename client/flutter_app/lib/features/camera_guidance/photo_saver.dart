@@ -56,11 +56,17 @@ class PhotoSaveResult {
     required this.target,
     this.path,
     this.message,
+    this.fileName,
   });
 
   final PhotoSaveTarget target;
   final String? path;
   final String? message;
+
+  /// The file name the photo was written under (NEXTBOT_*.jpg). The album
+  /// cleanup and burst grouping match against it, so the capture ledger can
+  /// reconcile with the system library.
+  final String? fileName;
 
   bool get isSaved => target != PhotoSaveTarget.failed;
 }
@@ -92,6 +98,7 @@ Future<PhotoSaveResult> savePhoto(
       return PhotoSaveResult(
         target: PhotoSaveTarget.gallery,
         path: file?.path,
+        fileName: name,
       );
     }
   } catch (_) {
@@ -104,11 +111,16 @@ Future<PhotoSaveResult> savePhoto(
     if (!await dir.exists()) await dir.create(recursive: true);
     final File file = File("${dir.path}${Platform.pathSeparator}$name");
     await file.writeAsBytes(bytes, flush: true);
-    return PhotoSaveResult(target: PhotoSaveTarget.appFolder, path: file.path);
+    return PhotoSaveResult(
+      target: PhotoSaveTarget.appFolder,
+      path: file.path,
+      fileName: name,
+    );
   } catch (error) {
     return PhotoSaveResult(
       target: PhotoSaveTarget.failed,
       message: "保存失败：$error",
+      fileName: name,
     );
   }
 }

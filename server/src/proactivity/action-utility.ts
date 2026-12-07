@@ -21,6 +21,7 @@
 
 import type { ProactiveImportance } from "./pipeline-types.js";
 import { classifyToolRisk } from "../services/tool-risk.js";
+import { clamp01Finite as clamp01 } from "../kernel/math.js";
 
 // ============================================================
 // 输入类型
@@ -112,11 +113,6 @@ export function isUtilityEvalEnabled(): boolean {
 // ============================================================
 // 评估器（纯函数，零 LLM，确定性可测）
 // ============================================================
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(1, n));
-}
 
 export function computeRiskScore(risk: RiskDimensions): number {
   let score = 0;

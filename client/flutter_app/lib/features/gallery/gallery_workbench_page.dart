@@ -4,6 +4,7 @@ import "package:flutter/material.dart";
 import "package:webview_windows/webview_windows.dart";
 
 import "../../widgets/app_window_titlebar.dart";
+import "album_page.dart";
 import "gallery_page.dart";
 import "gallery_review_page.dart";
 import "gallery_wall_host.dart";
@@ -37,7 +38,7 @@ class GalleryWorkbenchPage extends StatefulWidget {
   State<GalleryWorkbenchPage> createState() => _GalleryWorkbenchPageState();
 }
 
-enum _GalleryView { wall, manage, review }
+enum _GalleryView { album, wall, manage, review }
 
 class _GalleryWorkbenchPageState extends State<GalleryWorkbenchPage> {
   final GalleryWallHost _host = GalleryWallHost.instance;
@@ -77,8 +78,9 @@ class _GalleryWorkbenchPageState extends State<GalleryWorkbenchPage> {
     return _buildScaffold(
       cs,
       body: IndexedStack(
-        index: _view == _GalleryView.wall ? 0 : (_view == _GalleryView.manage ? 1 : 2),
+        index: _view.index,
         children: <Widget>[
+          const AlbumPage(),
           _buildWallView(),
           const GalleryPage(embedded: true),
           const GalleryReviewPage(),
@@ -112,6 +114,13 @@ class _GalleryWorkbenchPageState extends State<GalleryWorkbenchPage> {
             onTap: () => Navigator.of(context).maybePop(),
           ),
           const SizedBox(width: 12),
+          _ToggleChip(
+            label: "相册",
+            selected: _view == _GalleryView.album,
+            cs: cs,
+            onTap: () => setState(() => _view = _GalleryView.album),
+          ),
+          const SizedBox(width: 8),
           _ToggleChip(
             label: "照片墙",
             selected: _view == _GalleryView.wall,

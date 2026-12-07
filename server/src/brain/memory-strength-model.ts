@@ -18,6 +18,7 @@
  */
 
 import { normalizeMemoryLine, semanticFingerprint } from "../services/memory-record-utils.js";
+import { clamp01Finite as clamp01 } from "../kernel/math.js";
 
 export type MemoryFeedbackOutcome = "relevant" | "irrelevant" | "correction";
 
@@ -82,11 +83,6 @@ const MS_PER_DAY = 86_400_000;
 function clampScore(n: number): number {
   if (!Number.isFinite(n)) return 0;
   return Math.max(-1, Math.min(1, n));
-}
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(1, n));
 }
 
 function nowIso(): string {

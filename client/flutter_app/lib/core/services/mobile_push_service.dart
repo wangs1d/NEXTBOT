@@ -32,6 +32,12 @@ class MobilePushRegistrar {
   /// 上次上报的 token：HMS 轮换 token 后值变化 → 触发重新上报（动态跟随）
   static String? _registeredToken;
 
+  /// 进程内已判定「本设备永远拿不到 token」的 HMS 错误码（907135003=无权限访问
+  /// Push API / 设备无 HMS Core，907122054=缺失或版本过低）：记住后整个进程不再
+  /// 重试、不再上报。否则每次 WS 重连都会重新跑一轮（2026-12-07 实测：模拟器
+  /// 每 60s 打一条 err 上报，服务端 push-register-errors.log 无限增长）。
+  static final Set<String> _hmsPermanentlyUnavailable = {};
+
   /// 登录身份切换后允许重新注册（保留给登出/切换账号场景）
   static void reset() {
     _registeredForActor = null;
@@ -73,6 +79,8 @@ class MobilePushRegistrar {
     ));
     if (_registeredForActor == actorId) return;
     final String diagActor = actorId.isEmpty ? "(empty)" : actorId;
+    // 本设备已判定无 HMS Core / 无权限：直接跳过，不发起也不上报（进程内记忆）
+    if (_hmsPermanentlyUnavailable.isNotEmpty) return;
 
     // HMS 首次取 token 可能需要与华为后端握手较久：退避序列 4/8/12...60s，
     // 全窗口约 5.5 分钟；仍未就绪则等下次 WS 重连/回前台再补（见 main.dart）。
@@ -126,10 +134,16 @@ class MobilePushRegistrar {
           // 设备侧根本没有 HMS Core（非华为/荣耀设备）：907135003 = SDK 连不上
           // HMS Core、907122054 = HMS Core 缺失或版本过低。这两种重试 15 次
           // （约 8 分钟）永远不可能成功，只会刷服务端错误日志 + 耗电
-          // （2026-11-23 平板实测：每 60s 一条 907135003）。立即放弃，只留
-          // 一条诊断上报。
-          if (lastErr.contains("907135003") || lastErr.contains("907122054")) {
-            debugPrint("[mobile-push] HMS Core 不可用，放弃注册：$lastErr");
+          // （2026-11-23 平板实测：每 60s 一条 907135003）。立即放弃并记住，
+          // 本进程内不再重试（WS 重连也不再触发），只留一条诊断上报。
+          if (lastErr.contains("907135003")) {
+            _hmsPermanentlyUnavailable.add("907135003");
+            debugPrint("[mobile-push] HMS Push API 不可用（907135003），本进程不再重试");
+            break;
+          }
+          if (lastErr.contains("907122054")) {
+            _hmsPermanentlyUnavailable.add("907122054");
+            debugPrint("[mobile-push] HMS Core 缺失/版本过低（907122054），本进程不再重试");
             break;
           }
           debugPrint("[mobile-push] registrationID pending (attempt $attempt)");

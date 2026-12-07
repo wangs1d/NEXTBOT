@@ -1,4 +1,5 @@
 import { getToolIntentMetadata } from "./intent-metadata.js";
+import { clamp01Finite as clamp01 } from "../../kernel/math.js";
 
 const STOP_WORDS = new Set([
   "a", "an", "the", "to", "for", "of", "in", "on", "at", "by", "with", "and", "or", "is", "are",
@@ -358,11 +359,6 @@ function normalizeSearchQuery(query: string): string {
     .replace(/[^\u4e00-\u9fa5a-z0-9._\s-]/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function clamp01(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(1, Math.max(0, value));
 }
 
 function buildCharacterTrigrams(text: string): Set<string> {
