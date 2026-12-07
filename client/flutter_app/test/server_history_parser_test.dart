@@ -299,4 +299,62 @@ void main() {
       expect(parsed.fromBubbles, <bool>[false]);
     });
   });
+
+  group("parseServerHistoryMessages：服务端轮边界", () {
+    test("无用户锚的主动消息（明日预览）独立成轮，不并入上一轮", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          <String, dynamic>{
+            "role": "user",
+            "text": "没事",
+            "ts": 1799900000000,
+            "clientMessageId": "msg-1",
+          },
+          <String, dynamic>{
+            "role": "assistant",
+            "text": "行，那先不管了。",
+            "ts": 1799900000001,
+          },
+          <String, dynamic>{
+            "role": "assistant",
+            "text": "明天11点去游泳。",
+            "ts": 1799900100000,
+            "messageId": "evening-digest-2026-12-07",
+            "eveningDigest": <String, dynamic>{
+              "date": "2026-12-07",
+              "narrationText": "明天11点去游泳。",
+            },
+          },
+        ],
+        sessionKey: "actor-1",
+      );
+      // 每条 raw item 一个轮序号：卡片与上一轮回复必须分开
+      expect(parsed.turnIndexOf, <int>[0, 1, 2]);
+      expect(parsed.messages[2].contentType, "evening_digest");
+      // 防回归：按 role 切轮会把 3 条并成 [user, assistant, assistant]
+      expect(parsed.messages[2].messageId, "evening-digest-2026-12-07");
+    });
+
+    test("分泡展开的多条共用同一轮序号", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          <String, dynamic>{
+            "role": "user",
+            "text": "在吗",
+            "ts": 1799900000000,
+            "clientMessageId": "msg-1",
+          },
+          _assistantItem(
+            text: "在。\\n\\n怎么了？",
+            bubbles: <Map<String, dynamic>>[
+              <String, dynamic>{"id": "a-b1", "text": "在。"},
+              <String, dynamic>{"id": "a-b2", "text": "怎么了？"},
+            ],
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.turnIndexOf, <int>[0, 1, 1]);
+    });
+  });
 }

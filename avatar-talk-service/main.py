@@ -2071,12 +2071,18 @@ async def upload_avatar(file: UploadFile = File(...)):
     """
     global _reload_busy, IDLE_POOL
 
+    # 2026-12-07 修复 errno 103（Software caused connection abort）：
+    # 此前 _reload_busy 的 409 在读请求体之前就 return，uvicorn 会带着
+    # 未消费完的 multipart 直接关连接——客户端还在流式上传几 MB 的图片，
+    # 收到的不是 409 JSON 而是底层 ECONNABORTED（Flutter 侧表现为
+    # ClientException + SocketException errno 103，角标转圈后只看到一坨
+    # 裸错误文案）。先把体读完再谈拒绝，客户端能正常拿到 409/400 JSON。
+    data = await file.read()
     cold = ENGINE is None          # 空载冷启动：没有现成引擎做预校验
     if _reload_busy:
         return JSONResponse({"ok": False, "message": "正在切换头像，请稍后再试"},
                             status_code=409)
 
-    data = await file.read()
     if not data:
         return JSONResponse({"ok": False, "message": "空文件"}, status_code=400)
     if len(data) > MAX_UPLOAD_BYTES:

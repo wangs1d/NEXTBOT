@@ -13,13 +13,25 @@ import "../models/chat_models.dart";
 import "assistant_text_sanitizer.dart";
 
 class ParsedServerHistory {
-  const ParsedServerHistory(
-      {required this.messages, required this.fromBubbles});
+  const ParsedServerHistory({
+    required this.messages,
+    required this.fromBubbles,
+    this.turnIndexOf = const <int>[],
+  });
 
   final List<ChatMessage> messages;
 
   /// 与 [messages] 等长：第 i 条是否来自分泡对账数组（逐泡重建）。
   final List<bool> fromBubbles;
+
+  /// 与 [messages] 等长：第 i 条属于服务端第几个原始 turn（raw item 一个序号，
+  /// 分泡展开的多条共用同一序号）。
+  ///
+  /// 2026-12-07 定调：合并端「按 role 猜轮」会把无用户锚的主动消息轮（明日预览
+  /// / 语音条 / 主动提醒）粘进上一轮——上一轮本地已存在就整轮跳过，卡片跟着
+  /// 一起被吞，表现为「通知弹了、点进对话看不见」。轮边界只能来自服务端顺序。
+  /// 旧调用方不传时为空表，合并端回退按 role 切轮（兼容）。
+  final List<int> turnIndexOf;
 }
 
 /// 单条 assistant item 的 bubbles 字段解析：只收 text 非空串的泡；缺省 /
@@ -57,11 +69,16 @@ ParsedServerHistory parseServerHistoryMessages({
 }) {
   final List<ChatMessage> messages = <ChatMessage>[];
   final List<bool> fromBubbles = <bool>[];
+  final List<int> turnIndexOf = <int>[];
+  int turnSeq = 0;
   int fallbackSeq = 0;
   for (final dynamic item in raw) {
     if (item is! Map<String, dynamic>) continue;
     final String role = item["role"]?.toString() ?? "";
     if (role != "user" && role != "assistant") continue;
+    // 每个合法 raw item = 服务端一个 turn：序号在消息展开前固定，分泡展开的
+    // 多条共用同一序号（合并端据此切轮，不再靠 role 猜）。
+    final int turnIndex = turnSeq++;
     final String text = stripAssistantProtocolFrames(
       item["text"]?.toString() ?? "",
     ).trim();
@@ -158,6 +175,7 @@ ParsedServerHistory parseServerHistoryMessages({
           mediaCards: j == histBubbles.length - 1 ? mediaCards : null,
         ));
         fromBubbles.add(true);
+        turnIndexOf.add(turnIndex);
       }
       continue;
     }
@@ -175,6 +193,11 @@ ParsedServerHistory parseServerHistoryMessages({
       eveningDigest: eveningDigest,
     ));
     fromBubbles.add(false);
+    turnIndexOf.add(turnIndex);
   }
-  return ParsedServerHistory(messages: messages, fromBubbles: fromBubbles);
+  return ParsedServerHistory(
+    messages: messages,
+    fromBubbles: fromBubbles,
+    turnIndexOf: turnIndexOf,
+  );
 }

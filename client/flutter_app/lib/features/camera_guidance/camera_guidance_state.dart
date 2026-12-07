@@ -40,6 +40,9 @@ class CameraGuidanceState {
     this.compositionCandidates = const <CompositionCandidate>[],
     this.selectedComposition,
     this.activeCompositionKind,
+    this.frameRect,
+    this.stale = false,
+    this.zoomSettling = false,
   });
 
   /// Framing rule used when no plan is driving the session.
@@ -82,6 +85,17 @@ class CameraGuidanceState {
   /// viewfinder draws the matching reference lines (grid, symmetry axis)
   /// under it; null means no rule is settled yet.
   final CompositionKind? activeCompositionKind;
+
+  /// The recommended framing box (rectangle with rounded corners) drawn while
+  /// the camera converges the zoom. Null when no subject is tracked.
+  final Rect? frameRect;
+
+  /// Detection went quiet. The guide stays on screen but stops claiming to be
+  /// fresh; this is what keeps the target from vanishing between frames.
+  final bool stale;
+
+  /// The camera is walking the zoom towards [frameRect].
+  final bool zoomSettling;
 
   /// A lighting or shake problem bad enough to wreck the shot. This is the
   /// only thing the UI paints red.
@@ -134,6 +148,10 @@ class CameraGuidanceState {
     bool clearSelectedComposition = false,
     CompositionKind? activeCompositionKind,
     bool clearActiveComposition = false,
+    Rect? frameRect,
+    bool clearFrameRect = false,
+    bool? stale,
+    bool? zoomSettling,
   }) {
     return CameraGuidanceState(
       status: status ?? this.status,
@@ -160,6 +178,9 @@ class CameraGuidanceState {
       activeCompositionKind: clearActiveComposition
           ? null
           : activeCompositionKind ?? this.activeCompositionKind,
+      frameRect: clearFrameRect ? null : frameRect ?? this.frameRect,
+      stale: stale ?? this.stale,
+      zoomSettling: zoomSettling ?? this.zoomSettling,
     );
   }
 }

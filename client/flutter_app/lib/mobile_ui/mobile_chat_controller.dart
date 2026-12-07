@@ -1179,6 +1179,7 @@ class MobileChatController extends ChangeNotifier {
         key,
         incoming,
         bubbleBackfillIds: bubbleBackfillIds,
+        turnIndexOf: parsed.turnIndexOf,
       );
     } catch (e) {
       debugPrint("[MobileChatController] 服务端历史拉取失败(跳过回填): $e");
@@ -1237,16 +1238,34 @@ class MobileChatController extends ChangeNotifier {
     String key,
     List<ChatMessage> incoming, {
     Set<String> bubbleBackfillIds = const <String>{},
+    List<int> turnIndexOf = const <int>[],
   }) {
     final List<ChatMessage> target = _sessionMessages.putIfAbsent(
       key,
       () => <ChatMessage>[],
     );
-    // 按 user 锚切轮（开头没有锚的孤儿助手消息自成一轮）
+    // 切轮（2026-12-07 根修）：轮边界以服务端原始 turn 序号为准。
+    // 旧实现「user 起新轮、其余 appends 到上一轮」会把无用户锚的主动消息
+    // （明日预览 / 语音条 / 主动提醒）粘到前一轮上——前一轮本地已存在就
+    // 整轮 continue，卡片被一起吞掉：通知弹了、点进对话看不到内容。
+    // turnIndexOf 缺失（旧调用方）时回退按 role 切轮，行为与升级前一致。
+    final bool hasTurnIndex = turnIndexOf.length == incoming.length;
     final List<List<ChatMessage>> turns = <List<ChatMessage>>[];
-    for (final ChatMessage m in incoming) {
-      if (m.role == "user" || turns.isEmpty) {
+    int lastTurnIndex = -1;
+    for (int i = 0; i < incoming.length; i++) {
+      final ChatMessage m = incoming[i];
+      if (!hasTurnIndex) {
+        if (m.role == "user" || turns.isEmpty) {
+          turns.add(<ChatMessage>[m]);
+        } else {
+          turns.last.add(m);
+        }
+        continue;
+      }
+      final int t = turnIndexOf[i];
+      if (turns.isEmpty || t != lastTurnIndex) {
         turns.add(<ChatMessage>[m]);
+        lastTurnIndex = t;
       } else {
         turns.last.add(m);
       }
@@ -1551,6 +1570,19 @@ class MobileChatController extends ChangeNotifier {
   /// 测试观测点：本地历史是否已加载完（补投放行闸，见 [_historyReady]）。
   @visibleForTesting
   bool get debugHistoryReady => _historyReady;
+
+  /// 测试入口：驱动服务端历史合并（生产路径走 [_pullServerHistoryFor]）。
+  /// `turnIndexOf` 是服务端原始轮序号（见 parseServerHistoryMessages）。
+  @visibleForTesting
+  int debugMergeServerHistory(
+    List<ChatMessage> incoming, {
+    List<int> turnIndexOf = const <int>[],
+  }) =>
+      _mergeServerTurnsFor(
+        _mainSessionKey,
+        incoming,
+        turnIndexOf: turnIndexOf,
+      );
 
   /// 测试入口：跳过揭示间隔，把缓冲/队列里的分泡立即整泡落屏（同步断言用）。
   @visibleForTesting

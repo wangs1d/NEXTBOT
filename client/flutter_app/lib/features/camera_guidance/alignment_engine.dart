@@ -50,6 +50,8 @@ class AlignmentEngine {
     bool requireSubject = true,
     String subjectMissingMessage = "把人物放进画面",
     String sceneAlignedMessage = "画面很稳，可以拍",
+    Size? viewport,
+    bool wasAligned = false,
   }) {
     if (subject == null) {
       // Portrait coaching waits for a person. Scenery, food and objects have
@@ -75,34 +77,29 @@ class AlignmentEngine {
     // step closer (too short) forever — no distance ever satisfies both.
     final double scale = math.sqrt(
         (subject.width * subject.height) / (target.width * target.height));
+    final bool sizeOk = scale >= minScale && scale <= maxScale;
 
-    final GuidanceDirection direction;
-    final String message;
-    if (dx < -centerTolerance) {
-      direction = GuidanceDirection.left;
-      message = "镜头向左转一点";
-    } else if (dx > centerTolerance) {
-      direction = GuidanceDirection.right;
-      message = "镜头向右转一点";
-    } else if (dy < -centerTolerance) {
-      direction = GuidanceDirection.up;
-      message = "镜头抬高一点";
-    } else if (dy > centerTolerance) {
-      direction = GuidanceDirection.down;
-      message = "镜头放低一点";
-    } else if (scale < minScale) {
-      direction = GuidanceDirection.closer;
-      message = "再靠近一点";
-    } else if (scale > maxScale) {
-      direction = GuidanceDirection.farther;
-      message = "稍微退后一点";
-    } else if (horizonRadians < -horizonToleranceRadians) {
-      direction = GuidanceDirection.tiltRight;
-      message = "端平手机，让地平线放平";
-    } else if (horizonRadians > horizonToleranceRadians) {
-      direction = GuidanceDirection.tiltLeft;
-      message = "端平手机，让地平线放平";
-    } else {
+    // Pixel space, so the on-screen ring radius and the "aligned" test are the
+    // same number. Normalised tolerances are anisotropic on a tall screen
+    // (0.075 of width is 29px, of height is 63px), which is why users could
+    // never learn where the edge was.
+    final double radius = viewport == null
+        ? 0
+        : centerTolerance * math.min(viewport.width, viewport.height);
+    final double dxPx = viewport == null ? 0 : dx * viewport.width;
+    final double dyPx = viewport == null ? 0 : dy * viewport.height;
+    final double distance =
+        viewport == null ? 0 : math.sqrt(dxPx * dxPx + dyPx * dyPx);
+    final bool centered = viewport == null
+        ? dx.abs() <= centerTolerance && dy.abs() <= centerTolerance
+        // Hysteresis: entering needs the inner band, leaving needs the outer
+        // one, so a trembling hand cannot flicker the state.
+        : wasAligned
+            ? distance <= radius * 1.35
+            : distance <= radius * 0.90;
+
+    final bool level = horizonRadians.abs() <= horizonToleranceRadians;
+    if (centered && sizeOk && level) {
       return AlignmentResult(
         isAligned: true,
         direction: GuidanceDirection.none,
@@ -111,8 +108,51 @@ class AlignmentEngine {
       );
     }
 
-    final double centerProgress =
-        1 - ((dx.abs() + dy.abs()) / (centerTolerance * 4)).clamp(0.0, 1.0);
+    final GuidanceDirection direction;
+    final String message;
+    final double tolerance = viewport == null
+        ? centerTolerance
+        : radius;
+    if (!centered) {
+      final bool horizontal = viewport == null
+          ? dx.abs() >= dy.abs()
+          : dxPx.abs() >= dyPx.abs();
+      final bool negative =
+          horizontal ? dx < 0 : dy < 0;
+      final double magnitude =
+          horizontal ? (viewport == null ? dx.abs() : dxPx.abs()) : (viewport == null ? dy.abs() : dyPx.abs());
+      if (magnitude > tolerance * 0.5) {
+        if (horizontal) {
+          direction =
+              negative ? GuidanceDirection.left : GuidanceDirection.right;
+          message = negative ? "镜头向左转一点" : "镜头向右转一点";
+        } else {
+          direction = negative ? GuidanceDirection.up : GuidanceDirection.down;
+          message = negative ? "镜头抬高一点" : "镜头放低一点";
+        }
+      } else if (!sizeOk) {
+        // Dead centre but the subject is the wrong size: the remaining error is
+        // distance, not direction.
+        direction =
+            scale < minScale ? GuidanceDirection.closer : GuidanceDirection.farther;
+        message = scale < minScale ? "再靠近一点" : "稍微退后一点";
+      } else {
+        direction = GuidanceDirection.none;
+        message = "保持稳定";
+      }
+    } else if (!sizeOk) {
+      direction =
+          scale < minScale ? GuidanceDirection.closer : GuidanceDirection.farther;
+      message = scale < minScale ? "再靠近一点" : "稍微退后一点";
+    } else {
+      direction = horizonRadians < 0
+          ? GuidanceDirection.tiltRight
+          : GuidanceDirection.tiltLeft;
+      message = "端平手机，让地平线放平";
+    }
+    final double centerProgress = viewport == null
+        ? 1 - ((dx.abs() + dy.abs()) / (centerTolerance * 4)).clamp(0.0, 1.0)
+        : 1 - (distance / (radius * 2)).clamp(0.0, 1.0);
     final double scaleProgress = scale < minScale
         ? (scale / minScale).clamp(0.0, 1.0)
         : scale > maxScale

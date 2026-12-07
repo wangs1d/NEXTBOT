@@ -18,6 +18,7 @@ import { ServerEventType } from "@nextbot/agent-protocol";
 
 import type { PushAttemptResult, PushInput } from "./mobile-push-service.js";
 import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
+import { appendProactiveTranscriptTurn } from "../services/proactive-transcript.js";
 
 export type OfflineMirrorContext = {
   actorId: string;
@@ -111,6 +112,43 @@ function summaryOf(value: unknown, fallback: string): string {
   const text = stripDisplayProtocol(value).replace(/\s+/g, " ").trim();
   if (!text) return fallback;
   return text.slice(0, 160);
+}
+
+/**
+ * 从原始 WS 帧里取「可回填对话线程」的正文与消息 id（2026-12-07 留底）。
+ *
+ * 离线镜像出去的每一条，历史接口都必须能按同一个 id 回填——否则透传没送达 /
+ * 点通知时原生队列还是空的，用户点进来看到的是空对话，且没有自愈路径。
+ * 优先用帧里的完整正文（summaryOf 会截到 160 字，不适合落历史）；帧里没有
+ * messageId（天气简报只有 taskId 等）回退到 mapped.deliveryId，与推送侧同源。
+ */
+function transcriptOf(
+  data: string,
+  fallbackId: string,
+  fallbackText: string,
+): { messageId: string; text: string } {
+  try {
+    const frame = JSON.parse(data) as { payload?: Record<string, unknown> };
+    const payload = frame.payload ?? {};
+    const messageId = String(
+      payload.messageId ?? payload.deliveryId ?? "",
+    ).trim();
+    const text = String(
+      payload.finalText ??
+        payload.narrationText ??
+        payload.text ??
+        payload.transcript ??
+        payload.body ??
+        payload.summary ??
+        payload.message ??
+        "",
+    )
+      .replace(/\s+$/, "")
+      .trim();
+    return { messageId: messageId || fallbackId, text: text || fallbackText };
+  } catch {
+    return { messageId: fallbackId, text: fallbackText };
+  }
 }
 
 function mapEvent(type: string, payload: Record<string, unknown>): MappedEvent | null {
@@ -315,6 +353,18 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
       const mapped = mapEvent(type, payload as Record<string, unknown>);
       if (!mapped || alreadyPushed(mapped.stableKey)) return;
       remember(mapped.stableKey);
+      // 留底（2026-12-07 定调）：离线镜像出去的每一条都要同时写 turn WAL，
+      // 与厂商通知同一时刻产生。历史接口按这里的 messageId 回填，客户端点开
+      // 通知才看得到内容。silent（card.update / 看板）只是状态同步、没有
+      // 正文可展示，不入对话线程；evening.digest 在触发侧已留底，不重复写。
+      if (!mapped.silent && type !== ServerEventType.EveningDigest) {
+        const transcript = transcriptOf(ctx.data, mapped.deliveryId, mapped.body);
+        appendProactiveTranscriptTurn({
+          actorId: ctx.actorId,
+          messageId: transcript.messageId,
+          text: transcript.text,
+        });
+      }
       void deps
         .push({
           actorId: ctx.actorId,

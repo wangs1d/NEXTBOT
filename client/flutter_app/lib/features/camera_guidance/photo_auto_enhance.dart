@@ -364,3 +364,57 @@ Future<GradedPhoto?> gradePhotoBytes(
   if (bytes.isEmpty) return Future<GradedPhoto?>.value();
   return compute(_gradeTask, _GradeRequest(bytes, preset, straightenRadians));
 }
+
+class _LookGradeRequest {
+  const _LookGradeRequest(
+      this.bytes, this.adjustments, this.pivot, this.straighten, this.quality);
+
+  final Uint8List bytes;
+  final PhotoAdjustments adjustments;
+  final double pivot;
+  final double straighten;
+  final int quality;
+}
+
+GradedPhoto? _gradeLookTask(_LookGradeRequest request) {
+  final img.Image? decoded = img.decodeImage(request.bytes);
+  if (decoded == null) return null;
+  final img.Image graded =
+      PhotoAutoEnhance.apply(decoded, request.adjustments, pivot: request.pivot);
+  final img.Image upright =
+      PhotoAutoEnhance.straighten(graded, request.straighten);
+  final Uint8List encoded = img.encodeJpg(upright, quality: request.quality);
+  return GradedPhoto(
+    bytes: encoded,
+    analysis: PhotoAnalysis(
+      brightness: request.pivot,
+      contrast: 0.2,
+      saturation: 0.3,
+      warmth: 0,
+      clippedHighlights: 0,
+    ),
+    adjustments: request.adjustments,
+    width: upright.width,
+    height: upright.height,
+    straightenedRadians:
+        upright.width == graded.width ? 0 : request.straighten,
+  );
+}
+
+/// Applies the exact adjustments frozen at the shutter. This is the only path
+/// used by the capture pipeline: analysing the photo again would produce a
+/// different look from the one the user saw while framing.
+Future<GradedPhoto?> gradePhotoWithLook(
+  Uint8List bytes, {
+  required PhotoAdjustments adjustments,
+  required double pivot,
+  double straightenRadians = 0,
+  int jpegQuality = 90,
+}) {
+  if (bytes.isEmpty) return Future<GradedPhoto?>.value();
+  return compute(
+    _gradeLookTask,
+    _LookGradeRequest(
+        bytes, adjustments, pivot, straightenRadians, jpegQuality),
+  );
+}

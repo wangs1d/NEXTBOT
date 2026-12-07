@@ -64,7 +64,7 @@ export class OpenAILLMAdapter implements LLMProvider {
     const client = this.requireClient();
 
     const response = await client.chat.completions.create({
-      model: process.env.OPENAI_CHAT_MODEL?.trim() || "gpt-4o-mini",
+      model: process.env.OPENAI_CHAT_MODEL?.trim() || "deepseek-chat",
       messages: finalMessages.map((m) => ({
         role: m.role,
         content: m.content,
@@ -76,7 +76,7 @@ export class OpenAILLMAdapter implements LLMProvider {
       stage: "voice_llm",
       messages: finalMessages,
       completion: response,
-      model: process.env.OPENAI_CHAT_MODEL?.trim() || "gpt-4o-mini",
+      model: process.env.OPENAI_CHAT_MODEL?.trim() || "deepseek-chat",
     });
 
     return response.choices[0]?.message?.content ?? "";
@@ -101,7 +101,7 @@ export class OpenAILLMAdapter implements LLMProvider {
     const client = this.requireClient();
 
     const stream = await client.chat.completions.create({
-      model: process.env.OPENAI_CHAT_MODEL?.trim() || "gpt-4o-mini",
+      model: process.env.OPENAI_CHAT_MODEL?.trim() || "deepseek-chat",
       messages: finalMessages.map((m) => ({ role: m.role, content: m.content })),
       temperature: options?.temperature ?? 0.7,
       max_tokens: options?.maxTokens ?? 500,
@@ -119,7 +119,7 @@ export class OpenAILLMAdapter implements LLMProvider {
       stage: "voice_llm",
       messages: finalMessages,
       completion: full,
-      model: process.env.OPENAI_CHAT_MODEL?.trim() || "gpt-4o-mini",
+      model: process.env.OPENAI_CHAT_MODEL?.trim() || "deepseek-chat",
     });
     return full;
   }

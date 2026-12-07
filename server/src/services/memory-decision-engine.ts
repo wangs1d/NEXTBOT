@@ -187,7 +187,7 @@ async function llmDecision(
     ];
     const auditInputChars = JSON.stringify(messages).length;
     const response = await openai.chat.completions.create({
-      model: process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "gpt-4.1-mini",
+      model: process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "deepseek-chat",
       temperature: 0,
       response_format: { type: "json_object" },
       messages,
@@ -202,7 +202,7 @@ async function llmDecision(
       stage: "memory_write_decision",
       inputChars: auditInputChars,
       outputChars: content.length,
-      model: process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "gpt-4.1-mini",
+      model: process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "deepseek-chat",
       actorId: context.actorId,
     });
     const parsed = JSON.parse(content) as Partial<MemoryDecisionResult>;

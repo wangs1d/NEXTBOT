@@ -19,6 +19,13 @@ const KERNEL_TICK_MS = 5_000;
 /** 熔断阈值与半开恢复等待 */
 const BREAKER_TRIP_FAILS = 3;
 const BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
+/**
+ * 自适应退避的绝对上限（env SENSOR_ADAPTIVE_CAP_MS 可覆写，默认 15 分钟）。
+ * 主流口径（webhook 为主 + 增量轮询兜底）：空闲内容源指数退避后收敛到该上限，
+ * 平衡「空转开销」与「兜底新鲜度」——15 分钟内最多错过一个兜底窗口，
+ * 活动恢复（wake/有信号）立即回到快节奏。
+ */
+const ADAPTIVE_CAP_MS_DEFAULT = 15 * 60 * 1000;
 /** 信号日志轮转阈值 */
 const SIGNALS_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -228,15 +235,21 @@ export class SensorKernel {
     }
   }
 
-  /** 计算并写入下一轮采集时刻（adaptive：空轮指数退避，封顶 5× 基础间隔） */
+  /** 计算并写入下一轮采集时刻（adaptive：空轮指数退避，收敛到绝对上限而非倍数） */
   private scheduleNext(rt: SensorRuntime, now: number): void {
     const base = Math.max(rt.sensor.pollIntervalMs, KERNEL_TICK_MS);
     const state = { now, idleRounds: rt.idleRounds, lastSignalAt: rt.lastSignalAt };
+    const capMs = Math.max(
+      base * 2,
+      Number(process.env.SENSOR_ADAPTIVE_CAP_MS) > 0
+        ? Number(process.env.SENSOR_ADAPTIVE_CAP_MS)
+        : ADAPTIVE_CAP_MS_DEFAULT,
+    );
     let interval = base;
     if (rt.sensor.nextIntervalMs) {
       interval = rt.sensor.nextIntervalMs(state);
     } else if (rt.transport === "adaptive") {
-      interval = Math.min(base * 2 ** Math.min(rt.idleRounds, 3), base * 5);
+      interval = Math.min(base * 2 ** Math.min(rt.idleRounds, 6), capMs);
     }
     rt.nextPollAt = now + Math.max(interval, KERNEL_TICK_MS);
     if (rt.health.mode === "adaptive") {

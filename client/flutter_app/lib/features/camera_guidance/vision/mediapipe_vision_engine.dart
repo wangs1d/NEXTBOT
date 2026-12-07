@@ -188,7 +188,12 @@ class MediaPipeVisionEngine implements RealtimeVisionEngine {
       scene: primary?.scene ?? _scene,
       label: primary?.label ?? "",
       confidence: primary?.confidence ?? _sceneConfidence,
-      sceneSignals: SceneSignals(brightness: pixels.brightness),
+      sceneSignals: SceneSignals(
+        brightness: pixels.brightness,
+        contrast: pixels.contrast,
+        saturation: pixels.saturation,
+        warmth: pixels.warmth,
+      ),
     );
   }
 

@@ -3,6 +3,7 @@ import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
 
+import "../core/config/api_config.dart";
 import "../core/services/agent_archive_api.dart";
 import "../core/services/agent_avatar_sync.dart";
 import "../core/services/agent_name_store.dart";
@@ -193,8 +194,15 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
       // 用打包进 APK 的 Selfie Segmenter 现抠一份落历史——服务重建成功后
       // 服务端抠图（与实时层同构图）会按 rev 自动覆盖它；失败也不影响上传。
       unawaited(DigitalHumanLocalMatte.ensure());
+      // GPU 服务不可用（云包/未配数字人地址）就不推了（2026-12-07）：
+      // 此前无门控，请求会打到 digitalHumanBase 的兜底地址上必然失败，
+      // 角标长时间转圈 + 裸 SocketException 文案。本地与云端已落，
+      // 等服务可用时由启动同步（DigitalHumanAvatarSync.ensure）补传。
+      if (!ApiConfig.digitalHumanEnabled) return;
       final String job = await api.upload(image.bytes, image.name);
-      for (int attempt = 0; attempt < 600; attempt++) {
+      // 重建常规 15-25s，冷启动模型加载也只需 ~20s：180×800ms≈2.4min
+      // 远超关键路径（此前 600 次≈8 分钟，失败形态下就是「一直转」）。
+      for (int attempt = 0; attempt < 180; attempt++) {
         await Future<void>.delayed(const Duration(milliseconds: 800));
         final DigitalHumanAvatarJob s = await api.status(job);
         if (s.isReady) {
@@ -203,12 +211,10 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
         }
         if (s.isError) throw StateError(s.message);
       }
-      throw StateError("头像切换超时，请稍后再试");
+      throw StateError("数字人形象重建超时：头像已保存在本地，稍后会自动同步");
     } catch (error) {
       messenger?.showSnackBar(
-        SnackBar(
-          content: Text(error is StateError ? error.message : error.toString()),
-        ),
+        SnackBar(content: Text(DigitalHumanAvatarApi.friendlyError(error))),
       );
     } finally {
       api.close();

@@ -1912,7 +1912,7 @@ export class NightlyMemoryTaskService {
     const empty = { facts: [], conflicts: [], themes: 0, rejected: 0 };
     const openai = new OpenAI({ apiKey: llm.apiKey, baseURL: llm.baseURL, maxRetries: 1 });
     const model =
-      process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "gpt-4.1-mini";
+      process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "deepseek-chat";
     const lines = transcript.split("\n");
     const numbered = lines.map((line, i) => `#${i + 1} ${line}`).join("\n").slice(0, 12_000);
     const maxEvidenceId = lines.length;

@@ -531,7 +531,7 @@ async function orchestrateTurn(session: PlanSession): Promise<Orchestration | nu
   const llm = resolvePrimaryLlmClientConfig();
   if (!llm) return null;
   const openai = new OpenAI({ apiKey: llm.apiKey, baseURL: llm.baseURL, maxRetries: 1 });
-  const model = process.env.TRAVEL_SESSION_MODEL?.trim() || llm.model || "gpt-4.1-mini";
+  const model = process.env.TRAVEL_SESSION_MODEL?.trim() || llm.model || "deepseek-chat";
   const now = new Date();
   const two = (v: number): string => String(v).padStart(2, "0");
   const today = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;

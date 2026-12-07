@@ -39,7 +39,10 @@ export class OpenAiOfficialProvider extends AbstractChatProvider {
     super();
     const apiKey = process.env.OPENAI_API_KEY?.trim();
     const baseURL = (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").trim();
-    this.model = (process.env.OPENAI_MODEL ?? "gpt-4o-mini").trim();
+    // 2026-12-07 用户定调：接入的全是国内模型，gpt-4o 系兜底名只会撞 400
+    // （DeepSeek 网关实证：只收 deepseek-flash/deepseek-v4-pro）。终极兜底改
+    // deepseek-chat（两台部署的标准模型）；正常部署都显式配了 OPENAI_MODEL。
+    this.model = (process.env.OPENAI_MODEL ?? "deepseek-chat").trim();
     this.client = apiKey
       ? new OpenAI({ apiKey, baseURL, timeout: 180_000, maxRetries: 2 })
       : null;
@@ -58,10 +61,13 @@ export class OpenAiOfficialProvider extends AbstractChatProvider {
     const complexity = this.analyzeTaskComplexityForModel(userText, messageCount);
 
     // 可用模型池（按成本从低到高排序）
+    // 分档 lane 未显式配置时一律回落主模型（this.model）——不再有 gpt-4o 系
+    // 幻影默认值（2026-12-07 主动消息断流事故：评审 lane 漏出 gpt-4o 被
+    // DeepSeek 网关 400，发现重试 3 次全量丢弃）。
     const modelPool = [
-      { name: process.env.FAST_MODEL || 'gpt-4o-mini', maxComplexity: 0.3 },
-      { name: process.env.STANDARD_MODEL || 'gpt-4o', maxComplexity: 0.7 },
-      { name: process.env.POWER_MODEL || 'gpt-4-turbo', maxComplexity: 1.0 },
+      { name: process.env.FAST_MODEL || this.model, maxComplexity: 0.3 },
+      { name: process.env.STANDARD_MODEL || this.model, maxComplexity: 0.7 },
+      { name: process.env.POWER_MODEL || this.model, maxComplexity: 1.0 },
     ];
 
     // 选择最适合的模型

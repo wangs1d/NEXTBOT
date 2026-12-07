@@ -980,6 +980,8 @@ export async function createAppServices(
         payload: { taskId: task.taskId, message, brief },
       }),
     );
+    // 留底由离线镜像出口统一做（offline-event-pusher，2026-12-07 定调）：
+    // 天气简报 / 比价结果离线漏投后靠它回填对话线程，这里不重复写。
     return {
       type: "weather_brief",
       ok: true,
@@ -1195,6 +1197,7 @@ export async function createAppServices(
         // 总线尚未装配（启动早期）：直推 WS 兜底，不丢结果
         wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
       }
+      // 留底由离线镜像出口统一做（offline-event-pusher，2026-12-07 定调）。
       console.log(`[ShoppingCompare] 登录自动闭环：已向 ${actorId} 推送比价结果卡`);
     },
   });
@@ -6159,7 +6162,8 @@ export async function createAppServices(
     actors: () =>
       proactivityHub
         .exportActors()
-        .filter((a) => Date.now() - a.lastInteractionAt < 30 * 24 * 60 * 60_000)
+        // 主动性资格只给登录账号：游客 inst_ 身份无推送/提醒数据，白扫浪费（2026-12-07 定调）
+        .filter((a) => a.actorId.includes("@") && Date.now() - a.lastInteractionAt < 30 * 24 * 60 * 60_000)
         .map((a) => a.actorId),
     aggregate: async (actorId) => {
       const tasks = (builtinServices.listPulseTasks?.(actorId) ?? [])
@@ -6488,7 +6492,10 @@ export async function createAppServices(
       );
     },
     actors: () => {
-      const ids = new Set(proactivityHub.exportActors().map((a) => a.actorId));
+      // 主动性资格只给登录账号：游客 inst_ 身份无推送/提醒数据（2026-12-07 定调）
+      const ids = new Set(
+        proactivityHub.exportActors().filter((a) => a.actorId.includes("@")).map((a) => a.actorId),
+      );
       const primary = primaryActor();
       if (primary) ids.add(primary);
       return [...ids];
@@ -7000,7 +7007,10 @@ export async function createAppServices(
     dataPath: proactivityFabricPath,
     ingest: (input) => intelService.ingest(input),
     actors: () => {
-      const ids = new Set(proactivityHub.exportActors().map((a) => a.actorId));
+      // 主动性资格只给登录账号：游客 inst_ 身份无推送/提醒数据（2026-12-07 定调）
+      const ids = new Set(
+        proactivityHub.exportActors().filter((a) => a.actorId.includes("@")).map((a) => a.actorId),
+      );
       const primary = primaryActor();
       if (primary) ids.add(primary);
       return [...ids];

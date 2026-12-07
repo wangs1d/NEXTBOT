@@ -51,7 +51,7 @@ export function loadAssociationSynthesizerConfig(): AssociationSynthesizerConfig
       process.env.MEMORY_ASSOCIATION_MODEL?.trim() ||
       getModelForTask(TaskTier.MINI) ||
       resolvePrimaryLlmClientConfig()?.model ||
-      "gpt-4.1-mini",
+      "deepseek-chat",
     minConfidence: parseFloatEnv(process.env.MEMORY_ASSOCIATION_MIN_CONFIDENCE, 0.65),
     maxItems: parseIntEnv(process.env.MEMORY_ASSOCIATION_MAX_ITEMS, 5),
     maxTokens: parseIntEnv(process.env.MEMORY_ASSOCIATION_MAX_TOKENS, 500),

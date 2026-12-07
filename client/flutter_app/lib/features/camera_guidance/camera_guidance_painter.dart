@@ -1,12 +1,8 @@
-import "dart:ui" show PathMetric;
-
 import "package:flutter/material.dart";
 import "dart:math" as math;
 
-import "alignment_engine.dart";
 import "camera_guidance_state.dart";
 import "composition_templates.dart";
-import "pose_snapshot.dart";
 import "auto_composition.dart";
 
 /// Draws subject-to-target guidance or the active composition template. A pose
@@ -27,35 +23,25 @@ class CameraGuidancePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final Rect? normalizedSubject = subjectRect ?? state.detection?.subjectRect;
-    final Rect? subject =
-        normalizedSubject == null ? null : _scaleRect(normalizedSubject, size);
     final bool ready = state.status == CameraGuidanceStatus.ready;
     final Color accent =
         ready ? const Color(0xFF56E39F) : const Color(0xFFFFD166);
 
     final bool scenery = state.sceneType == PhotoScene.landscape ||
         state.sceneType == PhotoScene.architecture;
-    // The template layer is what the photographer composes against: thirds
-    // grid, golden spiral, whatever is active. Scenery gets a touch brighter
-    // because horizons are judged against the lines.
-    CompositionTemplates.draw(canvas, size, template,
-        alpha: scenery ? 0.16 : 0.11);
-    if (subject != null) {
-      _paintCorners(
-        canvas,
-        subject,
-        state.trackingFresh ? accent : accent.withValues(alpha: 0.35),
-      );
+    // No grid, no framing rectangle, no silhouette: the guide is one ring and
+    // one dot. Composition lines only exist while the user is deliberately
+    // choosing a template, never as decoration around the subject.
+    if (template != CompositionTemplate.auto) {
+      CompositionTemplates.draw(canvas, size, template,
+          alpha: scenery ? 0.16 : 0.11);
     }
     if (state.showTargetGuide) {
-      _paintTargetFrame(canvas, size, accent);
       if (!scenery) _paintCenterGuide(canvas, size, accent);
     }
     if (scenery || state.horizonRadians.abs() > 0.055) {
       _paintLevel(canvas, size);
     }
-    if (state.pose != null) _paintPose(canvas, size);
   }
 
   Rect _scaleRect(Rect normalized, Size size) {
@@ -67,77 +53,62 @@ class CameraGuidancePainter extends CustomPainter {
     );
   }
 
-  void _paintCorners(Canvas canvas, Rect rect, Color color) {
-    final Paint paint = Paint()
-      ..color = color
-      ..strokeWidth = 2.2
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
-    const double length = 14;
-    canvas
-      ..drawLine(rect.topLeft, rect.topLeft + const Offset(length, 0), paint)
-      ..drawLine(rect.topLeft, rect.topLeft + const Offset(0, length), paint)
-      ..drawLine(rect.topRight, rect.topRight + const Offset(-length, 0), paint)
-      ..drawLine(rect.topRight, rect.topRight + const Offset(0, length), paint)
-      ..drawLine(
-          rect.bottomLeft, rect.bottomLeft + const Offset(length, 0), paint)
-      ..drawLine(
-          rect.bottomLeft, rect.bottomLeft + const Offset(0, -length), paint)
-      ..drawLine(
-          rect.bottomRight, rect.bottomRight + const Offset(-length, 0), paint)
-      ..drawLine(
-          rect.bottomRight, rect.bottomRight + const Offset(0, -length), paint);
-  }
+  /// The rainbow ring, sampled from the reference app.
+  ///
+  /// Mint at the top, pale yellow at the bottom right, lilac at the bottom
+  /// left, back to mint: a soft conic gradient rather than one flat colour.
+  /// It reads as "aim here" without looking like a warning, and it never
+  /// collides with the accent green used for "ready".
+  static const List<Color> _ringColors = <Color>[
+    Color(0xFF93EBDD),
+    Color(0xFFC2F8F1),
+    Color(0xFFF6E88C),
+    Color(0xFFFAF0AE),
+    Color(0xFFAB85E4),
+    Color(0xFFC79AE2),
+    Color(0xFF93EBDD),
+  ];
 
-  /// The composition frame itself, drawn as a quiet dashed outline. This is
-  /// what makes a composition concrete: the subject goes *into this box*.
-  /// Without it the only guide is a 40px ring, and nothing on screen says
-  /// what shape or size the picture is supposed to take.
-  void _paintTargetFrame(Canvas canvas, Size size, Color accent) {
-    final Rect rect = _scaleRect(targetRect ?? state.targetRect, size);
-    final bool aligned = state.status == CameraGuidanceStatus.aligned ||
-        state.status == CameraGuidanceStatus.ready;
-    final Paint paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4
-      ..color = aligned
-          ? accent.withValues(alpha: 0.85)
-          : Colors.white.withValues(alpha: 0.40);
-    final Path path = Path()
-      ..addRRect(RRect.fromRectAndRadius(rect, const Radius.circular(12)));
-    const double dash = 5;
-    const double gap = 6;
-    final Path dashed = Path();
-    for (final PathMetric metric in path.computeMetrics()) {
-      double distance = 0;
-      while (distance < metric.length) {
-        dashed.addPath(
-          metric.extractPath(distance, math.min(distance + dash, metric.length)),
-          Offset.zero,
-        );
-        distance += dash + gap;
-      }
-    }
-    canvas.drawPath(dashed, paint);
-  }
+  static const List<double> _ringStops = <double>[
+    0.0,
+    0.18,
+    0.40,
+    0.55,
+    0.72,
+    0.86,
+    1.0,
+  ];
 
-  /// A single quiet reticle: a thin ring at the composition point, a soft dot
-  /// on the subject, one arrow when the frame needs a nudge, and a progress
-  /// arc once the shot is aligned. Nothing crosses the picture.
+  /// A single quiet reticle: a rainbow ring at the composition point, a solid
+  /// white dot on the subject, one thin line between them, and a progress arc
+  /// once the shot is aligned. Nothing crosses the picture.
   void _paintCenterGuide(Canvas canvas, Size size, Color color) {
     final Offset center =
         _scaleRect(targetRect ?? state.targetRect, size).center;
     final bool aligned = state.status == CameraGuidanceStatus.aligned ||
         state.status == CameraGuidanceStatus.ready;
-    const double radius = 20;
+    // Same number the alignment engine measures against: 7.5% of the short
+    // side. "Inside the ring" now means "aligned", literally.
+    final double radius = 0.075 * math.min(size.width, size.height);
+    final Rect ringRect = Rect.fromCircle(center: center, radius: radius);
+    final Shader rainbow = const SweepGradient(
+      colors: _ringColors,
+      stops: _ringStops,
+      transform: GradientRotation(-math.pi / 2),
+    ).createShader(ringRect);
 
+    // A very soft halo: the ring has to stay legible over bright and dark
+    // scenes without turning into a lamp.
     canvas.drawCircle(
       center,
-      radius + 6,
+      radius,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.8
-        ..color = Colors.white.withValues(alpha: aligned ? 0.16 : 0.10),
+        ..strokeWidth = 3.2
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2)
+        ..colorFilter = const ColorFilter.mode(
+            Color(0x59FFFFFF), BlendMode.modulate)
+        ..shader = rainbow,
     );
 
     final Rect? normalized = subjectRect ?? state.detection?.subjectRect;
@@ -148,29 +119,37 @@ class CameraGuidancePainter extends CustomPainter {
           dot,
           center,
           Paint()
-            ..color = color.withValues(alpha: 0.28)
+            ..color = Colors.white.withValues(alpha: 0.55)
             ..strokeWidth = 1,
         );
       }
+      // White halo then a solid white centre: the dot must read on any
+      // background, which a coloured dot never does.
       canvas.drawCircle(
         dot,
-        3.5,
+        6.5,
+        Paint()..color = _ringColors[1].withValues(alpha: 0.12),
+      );
+      canvas.drawCircle(
+        dot,
+        4,
         Paint()
-          ..color = color.withValues(alpha: state.trackingFresh ? 1 : 0.35),
+          ..color = Colors.white
+              .withValues(alpha: state.trackingFresh ? 1 : 0.45),
       );
     }
 
+    // The ring keeps its rainbow in every state, exactly like the reference:
+    // alignment is told by the progress arc closing around it, not by
+    // swapping the ring's identity colour.
     canvas.drawCircle(
       center,
       radius,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6
-        ..color = aligned
-            ? color.withValues(alpha: 0.95)
-            : Colors.white.withValues(alpha: 0.42),
+        ..strokeWidth = aligned ? 2.4 : 2.0
+        ..shader = rainbow,
     );
-
     if (aligned) {
       canvas.drawArc(
         Rect.fromCircle(center: center, radius: radius + 4),
@@ -181,32 +160,9 @@ class CameraGuidancePainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2.4
           ..strokeCap = StrokeCap.round
-          ..color = color,
+          ..color = const Color(0xFF9EF2DC),
       );
     }
-
-    final Offset unit = switch (state.alignment?.direction) {
-      GuidanceDirection.left => const Offset(-1, 0),
-      GuidanceDirection.right => const Offset(1, 0),
-      GuidanceDirection.up => const Offset(0, -1),
-      GuidanceDirection.down => const Offset(0, 1),
-      GuidanceDirection.closer => const Offset(0, -1),
-      GuidanceDirection.farther => const Offset(0, 1),
-      _ => Offset.zero,
-    };
-    if (unit == Offset.zero) return;
-    final Offset tip = center + unit * (radius + 16);
-    final Offset base = center + unit * (radius + 8);
-    final Offset side = Offset(unit.dy, unit.dx) * 5.5;
-    final Path arrow = Path()
-      ..moveTo(tip.dx, tip.dy)
-      ..lineTo(base.dx + side.dx, base.dy + side.dy)
-      ..lineTo(base.dx - side.dx, base.dy - side.dy)
-      ..close();
-    canvas.drawPath(
-      arrow,
-      Paint()..color = color.withValues(alpha: 0.92),
-    );
   }
 
   void _paintLevel(Canvas canvas, Size size) {
@@ -225,39 +181,6 @@ class CameraGuidancePainter extends CustomPainter {
     canvas.rotate(state.horizonRadians.clamp(-0.6, 0.6));
     canvas.drawLine(const Offset(-23, 0), const Offset(23, 0), paint);
     canvas.restore();
-  }
-
-  void _paintPose(Canvas canvas, Size size) {
-    final PoseSnapshot? pose = state.detection?.pose;
-    if (pose == null || pose.landmarks.isEmpty) return;
-    final Paint pointPaint = Paint()
-      ..color = const Color(0xFFB8F4E6)
-      ..style = PaintingStyle.fill;
-    final Paint linePaint = Paint()
-      ..color = const Color(0x99B8F4E6)
-      ..strokeWidth = 1.2
-      ..style = PaintingStyle.stroke;
-    const List<List<String>> bones = <List<String>>[
-      <String>["leftShoulder", "rightShoulder"],
-      <String>["leftShoulder", "leftHip"],
-      <String>["rightShoulder", "rightHip"],
-      <String>["leftHip", "rightHip"],
-      <String>["leftHip", "leftKnee"],
-      <String>["rightHip", "rightKnee"],
-      <String>["leftKnee", "leftAnkle"],
-      <String>["rightKnee", "rightAnkle"],
-    ];
-    Offset toCanvas(Offset point) =>
-        Offset(point.dx * size.width, point.dy * size.height);
-    for (final List<String> bone in bones) {
-      final PoseLandmark? first = pose[bone[0]];
-      final PoseLandmark? second = pose[bone[1]];
-      if (first == null || second == null) continue;
-      canvas.drawLine(toCanvas(first.point), toCanvas(second.point), linePaint);
-    }
-    for (final PoseLandmark landmark in pose.landmarks.values) {
-      canvas.drawCircle(toCanvas(landmark.point), 3.5, pointPaint);
-    }
   }
 
   @override

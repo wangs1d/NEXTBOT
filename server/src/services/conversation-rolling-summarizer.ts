@@ -63,7 +63,7 @@ export function normalizeRecapSummaryResult(
   return null;
 }
 
-const DEFAULT_MODEL = "gpt-4.1-mini";
+const DEFAULT_MODEL = "deepseek-chat";
 /** 单批摘要行上限默认值（新对话 + 待归纳原文吸收；可用环境变量覆盖） */
 const DEFAULT_MAX_LINES = 30;
 const DEFAULT_MAX_LINE_CHARS = 160;

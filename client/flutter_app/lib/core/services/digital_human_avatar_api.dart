@@ -108,6 +108,32 @@ class DigitalHumanAvatarApi {
 
   void close() => _client.close();
 
+  /// 换头像失败的**用户可见文案**（2026-12-07）。
+  ///
+  /// 底层 SocketException/ClientException/TimeoutException 原样吐给用户
+  /// 只会是一坨 errno 103 之类的噪音（换头像卡转圈时尤其伤观感）。这里
+  /// 统一收口：业务校验错误（StateError，服务端 message）原样透传；
+  /// 连接层故障统一译成「已保存本地 + 会自动同步」的安抚话术——本地与
+  /// 云端在 try 的第一步就已落盘，失败只发生在推 GPU 服务这一步。
+  static String friendlyError(Object error) {
+    if (error is StateError) return error.message;
+    final String text = error.toString();
+    const List<String> networkSignals = <String>[
+      "SocketException",
+      "ClientException",
+      "TimeoutException",
+      "HandshakeException",
+      "Connection refused",
+      "Connection reset",
+    ];
+    for (final String signal in networkSignals) {
+      if (text.contains(signal)) {
+        return "数字人服务暂时不可用，头像已保存在本地，稍后会自动同步";
+      }
+    }
+    return text;
+  }
+
   /// 非 200 响应文案：优先取服务端 JSON 里的 message/detail；纯文本错误体
   /// （网关/框架的 "Internal Server Error"）给带状态码的兜底，绝不再让
   /// jsonDecode 把错误体当 JSON 解析成 FormatException。

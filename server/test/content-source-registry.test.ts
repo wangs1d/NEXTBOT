@@ -171,7 +171,7 @@ test("registry: cadence 到期才拉取，条目强制回填 actorId/source，�
   }
 });
 
-test("registry: poll 失败 → since 不推进（下轮重拉）、lastError 记录、按 cadence 退避", async () => {
+test("registry: poll 失败 → since 不推进（下轮重拉）、lastError 记录、错误视同空轮按退避间隔重试", async () => {
   const dir = mkdtempSync(join(tmpdir(), "csr-err-"));
   try {
     let now = 1_000_000;
@@ -199,9 +199,9 @@ test("registry: poll 失败 → since 不推进（下轮重拉）、lastError �
     await reg.tick();
     status = reg.list()[0];
     assert.equal(status.cursors[0].lastRunAt, 1_000_000);
-    // 超过 cadence 恢复：since 从 0 起重拉成功
+    // 超过退避间隔（错误空轮后 effective=120s）恢复：since 从 0 起重拉成功
     fail = false;
-    now += 61_000;
+    now += 121_000;
     await reg.tick();
     status = reg.list()[0];
     assert.equal(status.cursors[0].lastError, undefined);

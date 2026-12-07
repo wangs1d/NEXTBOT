@@ -529,7 +529,12 @@ export function resolveIcsOccurrences(
 // ---------------------------------------------------------------------- //
 
 /** `feeds` 的键是「归属::源名」（旧数据是裸源名，加载时挂到默认账号下） */
-type IcsFeedState = { materialized: Record<string, string> };
+type IcsFeedState = {
+  materialized: Record<string, string>;
+  /** HTTP 条件请求验证器（主流「廉价预检」）：命中 304 时零下载零解析零 diff */
+  etag?: string;
+  lastModified?: string;
+};
 type IcsWatchPersistedState = { version: 1; feeds: Record<string, IcsFeedState> };
 
 export type IcsFeedStatus = {
@@ -900,11 +905,36 @@ export class IcsSubscriptionService {
   async pollFeed(feed: IcsFeedConfig): Promise<number> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20_000);
+    const feedState0 = this.ensureFeedState(this.keyOf(feed));
+    const headers: Record<string, string> = {};
+    // 廉价预检（主流口径）：带上次验证器做条件请求，304 = 内容没变，一次空响应
+    // 即完成本轮「扫描」，省掉全文下载 + ICS 解析 + diff 的全部开销
+    if (feedState0.etag) headers["If-None-Match"] = feedState0.etag;
+    if (feedState0.lastModified) headers["If-Modified-Since"] = feedState0.lastModified;
     let text: string;
     try {
-      const res = await this.fetchImpl(feed.url, { signal: controller.signal, redirect: "follow" });
+      const res = await this.fetchImpl(feed.url, {
+        signal: controller.signal,
+        redirect: "follow",
+        headers: Object.keys(headers).length ? headers : undefined,
+      });
+      if (res.status === 304) {
+        const st304 = this.ensureFeedStatus(this.keyOf(feed));
+        st304.lastSyncAt = this.now().toISOString();
+        st304.lastError = null;
+        return 0;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       text = await res.text();
+      // 记录本轮验证器，供下轮条件请求（服务器不给就保持原值/无值，退化为全量拉取）
+      const etag = res.headers.get("etag");
+      const lastModified = res.headers.get("last-modified");
+      if (etag || lastModified) {
+        const fs0 = this.ensureFeedState(this.keyOf(feed));
+        if (etag) fs0.etag = etag;
+        if (lastModified) fs0.lastModified = lastModified;
+        writeJson(this.statePath, this.state);
+      }
     } finally {
       clearTimeout(timeout);
     }

@@ -1,6 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { ServerEventType } from "../../protocol.js";
 import { hasEveningDigestContent } from "../../services/evening-digest-service.js";
+import { appendProactiveTranscriptTurn } from "../../services/proactive-transcript.js";
+import { readActorTranscript } from "../../services/wal-transcript.js";
 import type { HttpRouteDeps } from "./types.js";
 
 /**
@@ -33,15 +35,35 @@ export function registerEveningDigestTestRoutes(
     }
     const body = (request.body ?? {}) as {
       sessionId?: string;
+      /**
+       * 显式指定补发给哪个账号（2026-12-07）：身份钉死只覆盖 userId/actorId/
+       * sessionId，`targetActorId` 不参与裁决——服务端自己补漏卡时必须能点名。
+       */
+      targetActorId?: string;
       previewDate?: string;
       markSent?: boolean;
+      /** 补发指定那一条（复用原 messageId：客户端按 id 与历史回填天然去重） */
+      messageId?: string;
+      /** 原卡发生时刻（ms）：卡片按真实时间落位，且客户端不会当成新消息弹横幅 */
+      ts?: number;
+      /**
+       * 原地补发（2026-12-07）：按 WAL 里已有的 messageId 取回**原卡**内容与
+       * 时间戳直接重推，不重新生成——补回来的就是那一张，文案/日期/行程与
+       * 当初完全一致，也不会和真实内容产生第二份。
+       */
+      replayMessageId?: string;
     };
     const online = wsRegistry.connectedSessionIds();
     // 手机端优先（2026-11-09 用户指令）：多端在线时 online[0] 会被本机桌面会话
     // 占住（实证：session-mvp-001 恒排在前，真机卡全被它吃掉）。先挑有 mobile
     // 在线的 session，一个都没有才回退首个在线；显式传 sessionId 仍最高优先。
     const mobileOnline = online.filter((id) => wsRegistry.hasDeviceClass(id, "mobile"));
-    const sessionId = body.sessionId?.trim() || mobileOnline[0] || online[0] || "";
+    const sessionId =
+      body.targetActorId?.trim() ||
+      body.sessionId?.trim() ||
+      mobileOnline[0] ||
+      online[0] ||
+      "";
     if (!sessionId) {
       return reply.code(400).send({ ok: false, error: "无在线 session，且未指定 sessionId" });
     }
@@ -62,6 +84,51 @@ export function registerEveningDigestTestRoutes(
       deps.eveningDigestScheduler.markSentDay(sessionId, markDay);
     }
 
+    // 原地补发（2026-12-07）：按已有 messageId 从 WAL 取回原卡，内容/时间戳
+    // 与当初一致——用于「通知弹了、对话里没有」的漏卡补齐。
+    const replayId = body.replayMessageId?.trim();
+    if (replayId) {
+      const turns = await readActorTranscript(sessionId);
+      const hit = turns.find((t) => t.clientMessageId === replayId);
+      const replayDigest =
+        hit?.eveningDigest && typeof hit.eveningDigest === "object"
+          ? (hit.eveningDigest as Record<string, unknown>)
+          : null;
+      if (!hit || !replayDigest) {
+        return reply.code(404).send({
+          ok: false,
+          error: "WAL 里没有这条可补发的明日预览",
+          messageId: replayId,
+          sessionId,
+        });
+      }
+      const narrationText =
+        (hit.assistantText ?? "").trim() ||
+        (replayDigest.narrationText as string | undefined)?.trim() ||
+        "";
+      if (!narrationText) {
+        return reply.code(409).send({ ok: false, error: "原卡没有可展示的正文", messageId: replayId });
+      }
+      const replayTs = hit.ts ?? Date.now();
+      const sent = wsRegistry.trySend(
+        sessionId,
+        JSON.stringify({
+          type: ServerEventType.EveningDigest,
+          payload: { sessionId, messageId: replayId, ts: replayTs, narrationText, digest: replayDigest },
+        }),
+      );
+      return {
+        ok: true,
+        replayed: true,
+        delivered: sent,
+        messageId: replayId,
+        ts: replayTs,
+        sessionId,
+        onlineSessions: online,
+        narrationText,
+      };
+    }
+
     const digest = await service.generateDigest(sessionId, { previewDate: body.previewDate });
     // §3.4「没内容时」：明日预览只剩天气 + 一两句闲聊，天气拉不到又没有素材时
     // 整格 skipped——手动补推也不发空卡（空文案会被客户端整张丢弃）。
@@ -72,18 +139,30 @@ export function registerEveningDigestTestRoutes(
       );
       return { ok: true, skipped: true, reason: "no_content", sessionId, digest };
     }
+    const messageId = body.messageId?.trim() || `evening-digest-${digest.date}`;
+    const ts = Number.isFinite(body.ts) ? Number(body.ts) : Date.now();
     const sent = wsRegistry.trySend(
       sessionId,
       JSON.stringify({
         type: ServerEventType.EveningDigest,
-        payload: { sessionId, narrationText: digest.narrationText, digest },
+        payload: { sessionId, messageId, ts, narrationText: digest.narrationText, digest },
       }),
     );
+    // 补发也留底（2026-12-07）：手动补推走的是同一条内容，历史接口必须能回填
+    // 同一条 messageId，换设备/重连后不出现「补过的那张卡又不见了」。
+    appendProactiveTranscriptTurn({
+      actorId: sessionId,
+      messageId,
+      text: digest.narrationText,
+      ts,
+    });
 
     return {
       ok: true,
       delivered: sent,
       markSent: body.markSent === true,
+      messageId,
+      ts,
       sessionId,
       onlineSessions: online,
       narrationText: digest.narrationText,

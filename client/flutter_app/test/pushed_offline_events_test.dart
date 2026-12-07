@@ -214,4 +214,63 @@ void main() {
     expect(c.messages.any((ChatMessage m) => m.text == "一张卡片已更新"), isFalse);
     expect(c.messages.any((ChatMessage m) => m.text == "管家在"), isFalse);
   });
+
+  // 2026-12-07 根因回归：明日预览这类主动卡片没有用户锚，历史回填时若按 role
+  // 切轮会被粘到上一条对话轮上；上一轮本地已存在 → 整轮跳过 → 卡片被一起吞掉。
+  // 现象就是「通知弹了，点进对话看不到内容」。
+  test("紧随已存在对话轮之后的明日预览卡必须落屏", () async {
+    final ChatMessage priorUser = ChatMessage(
+      messageId: "msg-prior",
+      sessionId: ApiConfig.effectiveActorId,
+      role: "user",
+      text: "没事",
+      timestamp: DateTime.fromMillisecondsSinceEpoch(1799900000000),
+    );
+    final ChatMessage priorAssistant = ChatMessage(
+      messageId: "assistant-prior",
+      sessionId: ApiConfig.effectiveActorId,
+      role: "assistant",
+      text: "行，那先不管了。",
+      timestamp: DateTime.fromMillisecondsSinceEpoch(1799900000001),
+    );
+    final MobileChatController c = await newController(
+      preloaded: <ChatMessage>[priorUser, priorAssistant],
+    );
+    addTearDown(c.dispose);
+
+    final Map<String, dynamic> digest = <String, dynamic>{
+      "date": "2026-12-07",
+      "narrationText": "明天11点去游泳。",
+    };
+    final int inserted = c.debugMergeServerHistory(
+      <ChatMessage>[
+        priorUser,
+        ChatMessage(
+          messageId: "hist-prior",
+          sessionId: ApiConfig.effectiveActorId,
+          role: "assistant",
+          text: "行，那先不管了。",
+          timestamp: DateTime.fromMillisecondsSinceEpoch(1799900000001),
+        ),
+        ChatMessage(
+          messageId: "evening-digest-2026-12-07",
+          sessionId: ApiConfig.effectiveActorId,
+          role: "assistant",
+          text: "明天11点去游泳。",
+          timestamp: DateTime.fromMillisecondsSinceEpoch(1799900100000),
+          contentType: "evening_digest",
+          eveningDigest: digest,
+        ),
+      ],
+      turnIndexOf: <int>[0, 1, 2],
+    );
+
+    expect(inserted, 1);
+    final List<ChatMessage> cards = c.messages
+        .where((ChatMessage m) => m.messageId == "evening-digest-2026-12-07")
+        .toList();
+    expect(cards.length, 1);
+    expect(cards.single.contentType, "evening_digest");
+    expect(cards.single.eveningDigest?["date"], "2026-12-07");
+  });
 }

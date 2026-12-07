@@ -5062,11 +5062,29 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final List<ChatMessage> incoming = parsed.messages;
       final List<bool> incomingFromBubbles = parsed.fromBubbles;
 
-      // 按 user 锚切轮（开头没有锚的孤儿助手消息自成一轮）
+      // 切轮（2026-12-07 根修，与手机端同口径）：轮边界以服务端原始 turn
+      // 序号为准。旧实现「user 起新轮、其余 appends 到上一轮」会把无用户锚的
+      // 主动消息（明日预览 / 语音条 / 主动提醒）粘到前一轮上——前一轮本地
+      // 已存在就整轮跳过，卡片被一起吞掉：通知弹了、点进对话看不到内容。
+      // turnIndexOf 缺失（旧调用方）时回退按 role 切轮。
+      final List<int> turnIndexOf = parsed.turnIndexOf;
+      final bool hasTurnIndex = turnIndexOf.length == incoming.length;
       final List<List<ChatMessage>> turns = <List<ChatMessage>>[];
-      for (final ChatMessage m in incoming) {
-        if (m.role == "user" || turns.isEmpty) {
+      int lastTurnIndex = -1;
+      for (int i = 0; i < incoming.length; i++) {
+        final ChatMessage m = incoming[i];
+        if (!hasTurnIndex) {
+          if (m.role == "user" || turns.isEmpty) {
+            turns.add(<ChatMessage>[m]);
+          } else {
+            turns.last.add(m);
+          }
+          continue;
+        }
+        final int t = turnIndexOf[i];
+        if (turns.isEmpty || t != lastTurnIndex) {
           turns.add(<ChatMessage>[m]);
+          lastTurnIndex = t;
         } else {
           turns.last.add(m);
         }
@@ -6241,6 +6259,14 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             ..onPushOpen = _handlePushOpen;
           // 透传写穿：原生队列里 App 被杀期间收到的消息，主壳就绪即落对话
           unawaited(_drainPushedInbox());
+          // 补扫一次（2026-12-07）：点通知拉起进程时，系统常常先把 UI 拉起来
+          // 才回调 onMessageReceived——首次取件时队列还空，内容就永远进不了
+          // 对话（表现：通知弹了、点进去看不到）。取件幂等（取走即清空），
+          // 延后补扫不会产生重复。
+          unawaited(Future<void>.delayed(
+            const Duration(seconds: 3),
+            _drainPushedInbox,
+          ));
         }
         return MaterialApp(
           debugShowCheckedModeBanner: false,

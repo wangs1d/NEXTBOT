@@ -203,7 +203,10 @@ void main() {
         reason: "motion must invalidate readiness immediately");
     clock = clock.add(const Duration(seconds: 2));
     await tester.pump(const Duration(milliseconds: 250));
-    expect(controller.state.detection, isNull);
+    // A quiet stream is not a wrong frame: the guide goes stale but the target
+    // stays where the user last saw it, so aiming does not start from zero.
+    expect(controller.state.detection, isNotNull);
+    expect(controller.state.stale, isTrue);
     expect(controller.state.status, CameraGuidanceStatus.recognizing);
     controller.dispose();
   });

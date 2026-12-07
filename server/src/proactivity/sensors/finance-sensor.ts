@@ -21,6 +21,8 @@ export class FinanceSensor implements ProactiveSensor {
   readonly stream = "finance" as const;
   /** 账本由服务侧实时入账；内核侧 5min 兜底同步进库 */
   readonly pollIntervalMs = 300_000;
+  /** 空闲自适应退避（封顶 SENSOR_ADAPTIVE_CAP_MS，默认 15min）：兜底扫描不必固定高频 */
+  readonly transport = "adaptive" as const;
 
   constructor(
     private readonly port: FinanceReadPort,

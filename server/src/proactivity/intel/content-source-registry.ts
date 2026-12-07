@@ -146,6 +146,11 @@ export type PollableContentSource = {
   poll(ctx: { actorId: string; since: number; now: number }):
     | Promise<Omit<IntelIngestInput, "actorId" | "source">[]>
     | Omit<IntelIngestInput, "actorId" | "source">[];
+  /**
+   * 廉价预检（主流口径，2026-12-07）：远端支持条件请求/版本号时实现本方法，
+   * false=没变化 → 本轮跳过 poll（零下载零解析）。缺省不预检直接 poll。
+   */
+  probe?(ctx: { actorId: string; now: number }): Promise<boolean> | boolean;
 };
 
 export type ContentSourceStatus = {
@@ -153,16 +158,33 @@ export type ContentSourceStatus = {
   label: string;
   cadenceMs: number;
   enabled: boolean;
-  /** 各用户的游标（since/lastRunAt/入板条数） */
-  cursors: Array<{ actorId: string; since: number; lastRunAt: number; ingested: number; lastError?: string }>;
+  /** 各用户的游标（since/lastRunAt/入板条数；空转退避时附 emptyStreak/effectiveIntervalMs） */
+  cursors: Array<{
+    actorId: string;
+    since: number;
+    lastRunAt: number;
+    ingested: number;
+    lastError?: string;
+    emptyStreak?: number;
+    effectiveIntervalMs?: number;
+  }>;
 };
 
-type CursorState = { since: number; lastRunAt: number; ingested: number; lastError?: string };
+type CursorState = {
+  since: number;
+  lastRunAt: number;
+  ingested: number;
+  lastError?: string;
+  /** 连续空轮数：指数退避输入，有新材料立即归零 */
+  emptyStreak?: number;
+};
 
 type PersistedShape = { cursors?: Record<string, CursorState> };
 
 const MIN_CADENCE_MS = 60_000;
 const DEFAULT_TICK_MS = 60_000;
+/** 空闲退避绝对上限（env INTEL_POLL_BACKOFF_CAP_MS 可覆写，默认 15 分钟） */
+const BACKOFF_CAP_MS_DEFAULT = 15 * 60 * 1000;
 
 export class ContentSourceRegistry {
   private sources = new Map<string, PollableContentSource>();
@@ -224,9 +246,21 @@ export class ContentSourceRegistry {
         lastRunAt: c?.lastRunAt ?? 0,
         ingested: c?.ingested ?? 0,
         ...(c?.lastError ? { lastError: c.lastError } : {}),
+        ...(c?.emptyStreak ? { emptyStreak: c.emptyStreak } : {}),
+        ...(c?.emptyStreak ? { effectiveIntervalMs: this.effectiveCadence(sourceId, c.emptyStreak) } : {}),
       });
     }
     return out;
+  }
+
+  /** 空转退避后的有效间隔：连续空轮指数翻倍，收敛到绝对上限（默认 15min） */
+  private effectiveCadence(sourceId: string, emptyStreak: number): number {
+    const s = this.sources.get(sourceId);
+    const base = Math.max(s?.cadenceMs ?? MIN_CADENCE_MS, MIN_CADENCE_MS);
+    const cap = Number(process.env.INTEL_POLL_BACKOFF_CAP_MS) > 0
+      ? Number(process.env.INTEL_POLL_BACKOFF_CAP_MS)
+      : BACKOFF_CAP_MS_DEFAULT;
+    return Math.round(Math.min(base * 2 ** Math.min(emptyStreak, 6), Math.max(base * 2, cap)));
   }
 
   private isEnabled(s: PollableContentSource): boolean {
@@ -260,9 +294,18 @@ export class ContentSourceRegistry {
         for (const source of this.sources.values()) {
           if (!this.isEnabled(source)) continue;
           const key = `${source.id}:${actorId}`;
-          const cursor = this.cursors.get(key) ?? { since: 0, lastRunAt: 0, ingested: 0 };
-          if (now - cursor.lastRunAt < source.cadenceMs) continue;
+          const cursor = this.cursors.get(key) ?? { since: 0, lastRunAt: 0, ingested: 0, emptyStreak: 0 };
+          // 自适应退避：连续空轮翻倍间隔，命中新材料归零恢复快节奏（主流口径）
+          const streak = cursor.emptyStreak ?? 0;
+          if (now - cursor.lastRunAt < this.effectiveCadence(source.id, streak)) continue;
           try {
+            // 廉价预检：源支持时先探后拉——false 即「没变化」，本轮零拉取
+            if (source.probe && !(await source.probe({ actorId, now }))) {
+              cursor.lastRunAt = now;
+              cursor.emptyStreak = streak + 1;
+              this.cursors.set(key, cursor);
+              continue;
+            }
             const items = await source.poll({ actorId, since: cursor.since, now });
             for (const item of items) {
               this.ingest({
@@ -275,11 +318,13 @@ export class ContentSourceRegistry {
             cursor.lastRunAt = now;
             cursor.ingested += items.length;
             cursor.lastError = undefined;
+            cursor.emptyStreak = items.length > 0 ? 0 : streak + 1;
             total += items.length;
           } catch (e) {
-            // 失败也推进 lastRunAt（按 cadence 退避重试），但 since 不动——下轮重拉同一段
+            // 失败视同空轮参与退避（不重锤故障对端），since 不动——下轮重拉同一段
             cursor.lastRunAt = now;
             cursor.lastError = e instanceof Error ? e.message : String(e);
+            cursor.emptyStreak = streak + 1;
           }
           this.cursors.set(key, cursor);
         }

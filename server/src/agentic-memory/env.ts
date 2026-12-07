@@ -120,7 +120,7 @@ export function getAgenticMemoryLlmModel(): string {
   if (explicit) return explicit;
   const own = ownProviderLlmEnv();
   if (own) return process.env[own.modelEnv]?.trim() || own.fallbackModel;
-  return process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini";
+  return process.env.OPENAI_MODEL?.trim() || "deepseek-chat";
 }
 
 /**

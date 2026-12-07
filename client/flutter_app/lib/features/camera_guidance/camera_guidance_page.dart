@@ -1,5 +1,6 @@
 import "dart:async";
 import "dart:math" as math;
+import "dart:ui" as ui;
 
 import "package:camera/camera.dart";
 import "package:flutter/material.dart";
@@ -9,31 +10,36 @@ import "package:flutter/services.dart";
 import "package:permission_handler/permission_handler.dart";
 import "package:photo_manager/photo_manager.dart";
 
+import "../../core/services/briefing_tts_api.dart";
+import "../../core/services/tts_player.dart";
 import "../../core/vision/pick_gallery_vision.dart";
 import "../../core/vision/vision_image_compress.dart";
 import "../../core/vision/vision_wire_frame.dart";
+import "../gallery/album_page.dart";
+import "auto_frame.dart";
+import "capture_pipeline.dart";
 import "camera_guidance_controller.dart";
 import "auto_composition.dart";
 import "camera_coach_card.dart";
 import "camera_guidance_overlay.dart";
 import "camera_guidance_plan.dart";
-import "camera_guidance_shots_page.dart";
 import "camera_guidance_state.dart";
 import "coaching_cue_card.dart";
 import "coaching_cues.dart";
 import "composition_candidates.dart";
 import "composition_sheet.dart";
 import "composition_templates.dart";
-import "filter_recommendation.dart";
-import "filter_recommendation_bar.dart";
+import "film_drawer.dart";
+import "first_run_guide.dart";
 import "horizon_sensor.dart";
+import "look_hint_bubble.dart";
+import "look_presets.dart";
 import "photo_auto_enhance.dart";
-import "photo_capture_ledger.dart";
-import "photo_preset_store.dart";
 import "photo_saver.dart";
 import "photo_score.dart";
 import "preview_coordinates.dart";
 import "scene_guidance.dart";
+import "shot_strip_sheet.dart";
 import "vision/mediapipe_vision_engine.dart";
 import "vision/realtime_vision_engine.dart";
 
@@ -98,12 +104,18 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   late final HorizonSensor _horizon;
   StreamSubscription<double>? _rollSubscription;
   StreamSubscription<double>? _motionSubscription;
-  PhotoPreset _preset = PhotoPreset.auto;
   FlutterCameraController? _camera;
   List<CameraDescription> _lenses = const <CameraDescription>[];
   int _lensIndex = 0;
 
   final List<CameraShot> _shots = <CameraShot>[];
+
+  /// Shots travelling to the gallery. The newest one feeds the corner
+  /// thumbnail before its file even exists, which is what makes the shutter
+  /// feel instant.
+  late final CapturePipeline _pipeline;
+  final PhotoSaver _saver = PhotoSaver();
+  final List<PendingShot> _pending = <PendingShot>[];
 
   /// One id per guided session: burst frames and multi-step plans share it,
   /// which is what album burst grouping reconciles on.
@@ -116,7 +128,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   int _cameraEpoch = 0;
   DeviceOrientation? _streamOrientation;
   bool _capturing = false;
-  bool _processing = false;
   bool _flash = false;
   bool _delivered = false;
   double _zoom = 1;
@@ -126,11 +137,15 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   bool _zoomBusy = false;
   Completer<void>? _zoomSettled;
   final AutoZoomPolicy _zoomPolicy = AutoZoomPolicy();
+  final ZoomConvergence _zoomConvergence = ZoomConvergence();
   Timer? _zoomTimer;
-  Timer? _autoCaptureTimer;
-  DateTime? _lastZoomAt;
+  Timer? _recoveryTimer;
   DateTime? _lastReadyHaptic;
   bool _wasReady = false;
+
+  /// Pinch zoom: the gesture every phone user tries first.
+  double _pinchBase = 1;
+  DateTime? _manualZoomAt;
 
   Offset? _focusAt;
   double _exposureOffset = 0;
@@ -149,10 +164,76 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// choices, a long press opens the cue card, and both close on their own.
   bool _showCompositions = false;
   bool _showCues = false;
-  bool _showFilters = false;
-  Timer? _filterTimer;
   Timer? _lessonTimer;
-  PhotoScene? _filterScene;
+
+  /// The film look applied to the live preview and baked into the shot.
+  FilmLook _look = FilmLooks.natural;
+  double _lookStrength = 0.75;
+  double _lookPivot = 0.5;
+  bool _lookChosen = false;
+  LookRecommendation? _recommendation;
+  Timer? _bubbleTimer;
+  bool _showFilmDrawer = false;
+  DateTime? _lastLookUpdate;
+  PhotoScene _lookScene = PhotoScene.unknown;
+
+  /// The film strip of this session, opened from the corner thumbnail. It is
+  /// a half sheet so the viewfinder and the shutter stay where they were.
+  bool _showShotStrip = false;
+
+  /// Three-step coaching, shown once and never again.
+  bool _showGuide = false;
+
+  /// Self-timer shutter. Off unless the caller asked for it: pressing the
+  /// button is the user's decision, and a camera that fires on its own with
+  /// no warning is a camera people stop trusting.
+  bool _autoShoot = false;
+  int _autoCountdown = 0;
+  Timer? _autoCountdownTimer;
+
+  /// Held shutter. A burst is a burst of photos, not a judge of which is best:
+  /// every frame is kept and grouped by session, the way a camera rolls.
+  bool _bursting = false;
+  int _burstCount = 0;
+
+  /// Spoken coaching for assisted shoots (someone else holds the phone).
+  bool _voiceOn = false;
+  DateTime? _lastVoiceAt;
+
+  /// True while any shot is still being graded or written.
+  bool get _processing => _pending.any((PendingShot shot) => !shot.isSettled);
+
+  /// A frame analysis good enough to drive the preview matrix. The numbers come
+  /// from the same 384px frame the vision pipeline already converts.
+  PhotoAnalysis get _liveAnalysis {
+    final SceneSignals? signals = _guidance.state.detection?.sceneSignals;
+    return PhotoAnalysis(
+      brightness: _lookPivot,
+      contrast: signals?.contrast ?? 0.2,
+      saturation: signals?.saturation ?? 0.3,
+      warmth: signals?.warmth ?? 0,
+      clippedHighlights: 0,
+    );
+  }
+
+  /// The numbers frozen when the shutter is pressed. Preview and saved bytes
+  /// are produced from this one object, so they cannot disagree.
+  LookSnapshot get _lookSnapshot {
+    final PhotoAnalysis analysis = _liveAnalysis;
+    final PhotoAdjustments raw = _look.adjustmentsFor(analysis);
+    final double s = _lookStrength.clamp(0.0, 1.0);
+    final PhotoAdjustments scaled = PhotoAdjustments(
+      exposure: 1 + (raw.exposure - 1) * s,
+      contrast: 1 + (raw.contrast - 1) * s,
+      saturation: 1 + (raw.saturation - 1) * s,
+      warmth: raw.warmth * s,
+    );
+    return LookSnapshot(
+      look: _look,
+      adjustments: scaled,
+      pivot: _lookPivot,
+    );
+  }
 
   /// The framing template under the subject: null follows the scene
   /// automatically, a value is the user's manual pick from the framing sheet.
@@ -180,7 +261,21 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _motionSubscription = _horizon.motion.listen(_guidance.submitMotion);
     _zoomTimer = Timer.periodic(
         const Duration(milliseconds: 80), (_) => unawaited(_tickAutoZoom()));
-    unawaited(_loadPreset());
+    _autoShoot = widget.autoCapture;
+    // The coach layer waits for the first frame, otherwise it covers the
+    // permission dialog that is already on screen.
+    unawaited(Future<void>.delayed(const Duration(milliseconds: 700), () async {
+      if (!mounted) return;
+      if (await FirstRunGuide.shouldShow()) {
+        if (mounted) setState(() => _showGuide = true);
+      }
+    }));
+    _pipeline = CapturePipeline(saver: _saver);
+    // After the camera permission dialog, not during it: recovery asks for the
+    // photo library, and two system dialogs at once is how users say no.
+    _recoveryTimer = Timer(const Duration(seconds: 2), () {
+      unawaited(_pipeline.recover());
+    });
     // Let the camera permission dialog land first; the gallery permission then
     // follows once the viewfinder is up.
     unawaited(Future<void>.delayed(
@@ -190,18 +285,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     unawaited(_openCamera());
   }
 
-  Future<void> _loadPreset() async {
-    final PhotoPreset preset = await PhotoPresetStore.load();
-    if (mounted) setState(() => _preset = preset);
-  }
-
   /// Reads the latest photo straight from the system library so the corner
   /// button shows the user's real gallery instead of an empty placeholder.
   Future<void> _loadGalleryThumb() async {
     try {
-      final PermissionState permission =
-          await PhotoManager.requestPermissionExtend();
-      if (!permission.hasAccess) return;
+      if (!await _saver.ensurePermission()) return;
       final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
         type: RequestType.image,
         onlyAll: true,
@@ -211,8 +299,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           await paths.first.getAssetListPaged(page: 0, size: 1);
       if (latest.isEmpty) return;
       final Uint8List? thumb = await latest.first.thumbnailDataWithSize(
-        const ThumbnailSize(200, 200),
-        quality: 85,
+        const ThumbnailSize(240, 240),
+        quality: 82,
       );
       if (!mounted || thumb == null) return;
       setState(() => _galleryThumb = thumb);
@@ -228,7 +316,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         !_openingCamera) {
       unawaited(_openCamera());
     }
-    if (state == AppLifecycleState.inactive) {
+    // Only a real pause releases the camera. `inactive` fires for the
+    // permission dialog, the control centre and the photo picker; tearing the
+    // camera down there meant a 1-2s black screen every time the user came
+    // back.
+    if (state == AppLifecycleState.paused) {
       unawaited(_closeCamera());
     }
   }
@@ -427,8 +519,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   Future<void> _closeCamera() async {
     _cameraEpoch++;
-    _autoCaptureTimer?.cancel();
-    _autoCaptureTimer = null;
+    _autoCountdownTimer?.cancel();
+    _autoCountdownTimer = null;
     _zoomPolicy.reset();
     _guidance.resetTracking();
     final FlutterCameraController? camera = _camera;
@@ -489,12 +581,10 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     final double next = value.clamp(_minZoom, _maxZoom);
     _zoomBusy = true;
     _zoomSettled = Completer<void>();
-    _lastZoomAt = DateTime.now();
-    _guidance.setZoomAdjusting(true);
+    _guidance.submitZoomBusy(true);
     try {
       await camera.setZoomLevel(next);
-      _lastZoomAt = DateTime.now();
-      if (mounted && identical(camera, _camera)) {
+        if (mounted && identical(camera, _camera)) {
         _zoom = next;
       }
     } catch (_) {
@@ -503,38 +593,48 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _zoomBusy = false;
       _zoomSettled?.complete();
       _zoomSettled = null;
+      _guidance.submitZoomBusy(false);
     }
   }
 
   Future<void> _tickAutoZoom() async {
-    if (!mounted || _camera == null) return;
-    final DateTime now = DateTime.now();
-    if (_guidance.isActivelyGuiding &&
-        _guidance.state.zoomAdjusting &&
-        !_zoomBusy &&
-        _lastZoomAt != null &&
-        now.difference(_lastZoomAt!) > const Duration(milliseconds: 450)) {
-      _guidance.setZoomAdjusting(false);
-    }
-    if (_zoomBusy) return;
+    if (!mounted || _camera == null || _capturing || _zoomBusy) return;
+    final CameraGuidanceState state = _guidance.state;
     if (!_guidance.isActivelyGuiding ||
         !_canZoom ||
-        _capturing ||
-        !_guidance.state.trackingFresh ||
-        _guidance.isDeviceMoving) {
-      _zoomPolicy.reset();
+        !state.trackingFresh ||
+        _showFilmDrawer ||
+        state.stale) {
+      _zoomConvergence.reset();
       return;
     }
-    final CameraGuidanceState state = _guidance.state;
-    final double? next = _zoomPolicy.evaluate(
-        subject: state.detection?.subjectRect,
-        target: state.targetRect,
-        scene: state.sceneType,
-        current: _zoom,
-        min: _minZoom,
-        max: _maxZoom,
-        now: now);
-    if (next != null) await _setZoom(next);
+    // Once the frame is aligned the focal length is frozen: this is the bug
+    // that made the picture "drift" while the user was trying to hold still.
+    if (state.alignment?.isAligned == true ||
+        state.status == CameraGuidanceStatus.aligned ||
+        state.status == CameraGuidanceStatus.ready) {
+      return;
+    }
+    // A deliberate pinch wins for a few seconds; the camera only takes the
+    // zoom back once the user stops touching it.
+    final DateTime now = DateTime.now();
+    if (_manualZoomAt != null &&
+        now.difference(_manualZoomAt!) < const Duration(seconds: 3)) {
+      return;
+    }
+    final double? budget = _zoomConvergence.stepBudget(now);
+    if (budget == null) return;
+    final double? next = AutoFrame.nextZoom(
+      scene: state.sceneType,
+      subject: state.detection?.subjectRect,
+      current: _zoom,
+      min: _minZoom,
+      max: _maxZoom,
+      coarse: _zoomConvergence.steps == 0,
+    );
+    if (next == null || (next - _zoom).abs() < 0.02) return;
+    _zoomConvergence.markCommand(now);
+    await _setZoom(next);
   }
 
   /// The shutter is never gated by coaching. Shoot, grade, file; if grading
@@ -549,8 +649,23 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }
     _capturing = true;
     _zoomPolicy.reset();
+    _zoomConvergence.reset();
+    // Freeze the look now: the photo must match what the user saw at this
+    // instant, even if the scene finishes changing while it is processed.
+    final LookSnapshot look = _lookSnapshot;
+    final double tilt = _horizon.isAvailable ? -(_horizon.roll ?? 0) : 0;
+    final CameraGuidanceState guided = _guidance.state;
+    final SceneSignals? shotSignals = guided.detection?.sceneSignals;
+    final PhotoScore shotScore = PhotoScorer.score(PhotoScoreInput(
+      alignmentProgress: guided.alignment?.progress ?? 0,
+      stabilityProgress: guided.stabilityProgress,
+      horizonRadians: guided.horizonRadians,
+      brightness: shotSignals?.brightness ?? 0.5,
+      backlit: shotSignals?.backlit ?? false,
+    ));
     setState(() => _flash = true);
     unawaited(HapticFeedback.mediumImpact());
+    XFile? capture;
     try {
       await _zoomSettled?.future;
       if (camera.value.isStreamingImages) {
@@ -560,90 +675,67 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           // Already stopped.
         }
       }
-      final XFile capture = await camera.takePicture();
-      _resumeAnalysis(camera);
-      final Uint8List bytes = await capture.readAsBytes();
-      if (bytes.isEmpty) return;
-      if (mounted) setState(() => _processing = true);
-      // Straightening uses the roll measured while the shutter was pressed:
-      // a level horizon on screen maps to a correction of -roll on the image.
-      final double tilt = _horizon.isAvailable ? -(_horizon.roll ?? 0) : 0;
-      final GradedPhoto? graded = await gradePhotoBytes(
-        bytes,
-        preset: _preset,
-        straightenRadians: tilt,
-      );
-      final Uint8List finalBytes = graded?.bytes ?? bytes;
-      final Uint8List? thumb = await buildThumbnail(finalBytes);
-      final PhotoSaveResult saved = await savePhoto(finalBytes);
-      if (!mounted) return;
-      // 台账只增不改、失败静默：相册的废片清理/连拍聚组靠它取数，
-      // 但写失败绝不能影响拍照主链路。
-      final CameraGuidanceState guided = _guidance.state;
-      final SceneSignals? shotSignals = guided.detection?.sceneSignals;
-      final PhotoScore shotScore = PhotoScorer.score(PhotoScoreInput(
-        alignmentProgress: guided.alignment?.progress ?? 0,
-        stabilityProgress: guided.stabilityProgress,
-        horizonRadians: guided.horizonRadians,
-        brightness: shotSignals?.brightness ?? 0.5,
-        backlit: shotSignals?.backlit ?? false,
-      ));
-      unawaited(CaptureLedger.record(CaptureLedgerEntry(
-        fileName: saved.fileName ?? "",
-        takenAtMs: DateTime.now().millisecondsSinceEpoch,
-        sessionId: _sessionId,
-        score: shotScore.total,
-        verdict: shotScore.verdict,
-        compositionTitle:
-            guided.selectedCandidate?.title ?? guided.compositionTitle,
-        sceneType: guided.sceneType.name,
-        preset: _preset.name,
-        saveTarget: saved.target == PhotoSaveTarget.gallery
-            ? "gallery"
-            : "appFolder",
-      )));
-      setState(() {
-        _shots.add(CameraShot(
-          bytes: finalBytes,
-          original: bytes,
-          preset: _preset,
-          thumbnail: thumb,
-          summary: graded?.summary ?? "已按原样保存",
-          saveTarget: saved.target,
-          path: saved.path,
-        ));
-        _processing = false;
-      });
-      _showToast(
-        saved.target == PhotoSaveTarget.gallery ? "已存入相册" : "已存入本地",
-        graded?.summary,
-      );
-      _showLesson();
-      unawaited(_loadGalleryThumb());
-      await _guidance.recordCapture();
-      // A multi-step plan keeps shooting on its own; only the final frame is
-      // handed back to the caller. A free guided session never hands frames
-      // back — the gallery copy is the whole deliverable (2026-12-07 定稿).
-      if (_isAgentSession &&
-          (_guidance.currentStep == null || _guidance.isLastStep)) {
-        _scheduleDeliver();
-      }
+      capture = await camera.takePicture();
     } on CameraException catch (error) {
-      _resumeAnalysis(camera);
-      if (mounted) {
-        setState(() => _processing = false);
-        _guidance.setError(_cameraErrorMessage(error));
-      }
-    } catch (_) {
-      _resumeAnalysis(camera);
-      if (mounted) _showToast("照片处理失败，请重试", null);
+      if (mounted) _guidance.setError(_cameraErrorMessage(error));
+      return;
     } finally {
       _capturing = false;
-      if (mounted) setState(() => _processing = false);
-      if (mounted) {
-        await Future<void>.delayed(const Duration(milliseconds: 90));
-        if (mounted) setState(() => _flash = false);
-      }
+      // The white veil lives exactly as long as the shutter call. Anything
+      // longer and the user is staring at a processing screen.
+      if (mounted) setState(() => _flash = false);
+    }
+    _resumeAnalysis(camera);
+    final Uint8List bytes = await capture.readAsBytes();
+    if (bytes.isEmpty) return;
+
+    final PendingShot shot = await _pipeline.submit(
+      bytes: bytes,
+      look: look,
+      straightenRadians: tilt,
+      sessionId: _sessionId,
+      score: shotScore.total,
+      verdict: shotScore.verdict,
+      sceneType: guided.sceneType.name,
+      compositionTitle:
+          guided.selectedCandidate?.title ?? guided.compositionTitle,
+    );
+    if (!mounted) return;
+    setState(() => _pending.add(shot));
+    shot.phase.addListener(() => _onShotPhase(shot));
+    // A tiny shot can finish before the listener is attached.
+    if (shot.isSettled) _onShotPhase(shot);
+    unawaited(_guidance.recordCapture());
+    _showLesson();
+  }
+
+  void _onShotPhase(PendingShot shot) {
+    if (!mounted) return;
+    if (shot.phase.value == ShotPhase.failed) {
+      _showToast("保存失败", shot.message);
+      setState(() {});
+      return;
+    }
+    if (shot.phase.value != ShotPhase.saved) {
+      setState(() {});
+      return;
+    }
+    setState(() {
+      _shots.add(CameraShot(
+        bytes: shot.output ?? shot.bytes,
+        original: shot.bytes,
+        thumbnail: null,
+        summary: "已保存",
+        saveTarget: shot.target,
+        path: shot.path,
+        assetId: shot.target == PhotoSaveTarget.gallery ? shot.path : null,
+        lookId: shot.look.look.id,
+      ));
+    });
+    unawaited(_loadGalleryThumb());
+    if (_isAgentSession &&
+        (_guidance.currentStep == null || _guidance.isLastStep)) {
+      _scheduleDeliver();
     }
   }
 
@@ -684,19 +776,24 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     });
   }
 
+  /// The strip of this session, opened as a half sheet over the viewfinder.
   Future<void> _openSheet() async {
     if (_shots.isEmpty) return;
-    await CameraGuidanceShotsPage.show(
-      context,
-      shots: List<CameraShot>.unmodifiable(_shots),
-    );
+    setState(() {
+      _showShotStrip = true;
+      _showFilmDrawer = false;
+    });
   }
 
-  /// Bottom-left corner is the gallery. In an Agent-driven session it lets
-  /// the user add more photos to the same request; in a free guided session
-  /// nothing is handed to a chat, so it simply reviews this session's shots.
+  /// Bottom-left corner is the library. In a free session it reviews this
+  /// session first and the whole album one tap further. With nothing shot yet
+  /// it goes straight to the album instead of doing nothing.
   Future<void> _openGallery() async {
     if (!_isAgentSession) {
+      if (_shots.isEmpty) {
+        await AlbumPage.show(context);
+        return;
+      }
       await _openSheet();
       return;
     }
@@ -740,7 +837,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   void _onGuidanceChanged() {
     if (!mounted) return;
-    final bool ready = _guidance.state.guidanceReady;
+    final CameraGuidanceState state = _guidance.state;
+    final bool ready = state.guidanceReady;
     final DateTime now = DateTime.now();
     if (ready &&
         !_wasReady &&
@@ -748,52 +846,166 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
             now.difference(_lastReadyHaptic!) > const Duration(seconds: 3))) {
       unawaited(HapticFeedback.selectionClick());
       _lastReadyHaptic = now;
+      _speak("就这样，别动");
     }
     _wasReady = ready;
-    _syncFilterBar();
-    if (widget.autoCapture) _syncAutoCapture(ready);
+    _syncLookPreview(state, now);
+    _syncLookRecommendation(state);
+    _syncAutoCapture(ready);
   }
 
-  /// Suggested looks appear once per scene, and only while the user has not
-  /// chosen a look on purpose. Ignore them and they sink away.
-  void _syncFilterBar() {
-    final PhotoScene scene = _guidance.state.sceneType;
-    if (scene == PhotoScene.unknown || scene == _filterScene) return;
-    _filterScene = scene;
-    if (_preset != PhotoPreset.auto) return;
-    // The framing choice outranks a filter suggestion, and the two panels
-    // would sit on top of each other, so the look waits this scene out.
-    if (_showCompositions) return;
-    _filterTimer?.cancel();
-    setState(() => _showFilters = true);
-    _filterTimer = Timer(const Duration(seconds: 8), () {
-      if (mounted) setState(() => _showFilters = false);
+  /// The preview runs on the same numbers the shot will use. Recomputing the
+  /// matrix at 4Hz is enough: colour does not need 60fps, and rebuilding the
+  /// camera preview every frame would fight the image stream.
+  void _syncLookPreview(CameraGuidanceState state, DateTime now) {
+    final double brightness =
+        state.detection?.sceneSignals?.brightness ?? _lookPivot;
+    if ((brightness - _lookPivot).abs() < 0.02 &&
+        (_lastLookUpdate == null ||
+            now.difference(_lastLookUpdate!) < const Duration(milliseconds: 220))) {
+      return;
+    }
+    if (_lastLookUpdate != null &&
+        now.difference(_lastLookUpdate!) <
+            const Duration(milliseconds: 220)) {
+      return;
+    }
+    _lastLookUpdate = now;
+    setState(() => _lookPivot = brightness.clamp(0.05, 0.95));
+  }
+
+  /// One bubble per scene, only while the user has not picked a stock by hand.
+  void _syncLookRecommendation(CameraGuidanceState state) {
+    final PhotoScene scene = state.sceneType;
+    if (scene == PhotoScene.unknown || scene == _lookScene) return;
+    _lookScene = scene;
+    _recommendation = null;
+    _bubbleTimer?.cancel();
+    if (_lookChosen || _showFilmDrawer) return;
+    final SceneSignals? signals = state.detection?.sceneSignals;
+    final LookRecommendation pick = FilmRecommender.recommend(
+      sceneLabel: scene.label,
+      brightness: signals?.brightness ?? 0.5,
+      backlit: signals?.backlit ?? false,
+    );
+    setState(() => _recommendation = pick);
+    _bubbleTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && _recommendation?.look.id == pick.look.id) {
+        setState(() => _recommendation = null);
+      }
     });
+  }
+
+  void _acceptRecommendation() {
+    final LookRecommendation? pick = _recommendation;
+    if (pick == null) return;
+    _applyLook(pick.look, chosen: true);
+    setState(() => _recommendation = null);
+    _bubbleTimer?.cancel();
+  }
+
+  void _applyLook(FilmLook look, {required bool chosen}) {
+    setState(() {
+      _look = look;
+      _lookChosen = _lookChosen || chosen;
+    });
+    _showToast(look.name, "已应用到画面");
   }
 
   /// The whole point of the assistant is that the user can hold the phone up
   /// and let it finish the shot. Once recognition reports a stable, aligned
-  /// frame the shutter fires by itself.
+  /// frame the shutter counts down in the open, then fires.
   void _syncAutoCapture(bool ready) {
     final FlutterCameraController? camera = _camera;
-    final bool armed = ready &&
+    final bool armed = _autoShoot &&
+        ready &&
         !_delivered &&
         !_capturing &&
+        !_bursting &&
         !_processing &&
         !_zoomBusy &&
         camera != null &&
         camera.value.isInitialized;
     if (!armed) {
-      _autoCaptureTimer?.cancel();
-      _autoCaptureTimer = null;
+      _cancelCountdown();
       return;
     }
-    if (_autoCaptureTimer != null) return;
-    _autoCaptureTimer = Timer(const Duration(milliseconds: 420), () {
-      _autoCaptureTimer = null;
-      if (!mounted || !_guidance.state.guidanceReady) return;
-      unawaited(_takePhoto());
+    if (_autoCountdownTimer != null) return;
+    setState(() => _autoCountdown = 3);
+    _speak("三秒后自动拍摄");
+    _autoCountdownTimer =
+        Timer.periodic(const Duration(seconds: 1), (Timer timer) {
+      if (!mounted || !_guidance.state.guidanceReady) {
+        _cancelCountdown();
+        return;
+      }
+      final int next = _autoCountdown - 1;
+      if (next <= 0) {
+        _cancelCountdown();
+        unawaited(_takePhoto());
+        return;
+      }
+      setState(() => _autoCountdown = next);
     });
+  }
+
+  void _cancelCountdown() {
+    _autoCountdownTimer?.cancel();
+    _autoCountdownTimer = null;
+    if (_autoCountdown != 0 && mounted) setState(() => _autoCountdown = 0);
+  }
+
+  /// Holding the shutter rolls frames. Every frame is kept: silently throwing
+  /// away eight of nine photos is worse than no burst at all.
+  Future<void> _stopBurst() async {
+    _bursting = false;
+  }
+
+  Future<void> _startBurst() async {
+    if (_bursting) return;
+    _bursting = true;
+    _burstCount = 0;
+    if (mounted) setState(() {});
+    while (_bursting && _burstCount < 10 && mounted) {
+      while (_capturing && mounted) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      if (!_bursting || !mounted) break;
+      await _takePhoto();
+      _burstCount += 1;
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+    }
+    final int total = _burstCount;
+    _bursting = false;
+    _burstCount = 0;
+    if (!mounted) return;
+    setState(() {});
+    if (total > 1) _showToast("连拍 $total 张", "已按顺序存入相册");
+  }
+
+  /// Speech only exists for the person being photographed. Every phrase is
+  /// short, and a failed request simply means silence — the screen always
+  /// says the same thing.
+  void _speak(String text) {
+    if (!_voiceOn) return;
+    final DateTime now = DateTime.now();
+    if (_lastVoiceAt != null &&
+        now.difference(_lastVoiceAt!) < const Duration(milliseconds: 2200)) {
+      return;
+    }
+    _lastVoiceAt = now;
+    unawaited(() async {
+      try {
+        final String? audio = await BriefingTtsApi.fetchSpeech(
+          text,
+          timeout: const Duration(seconds: 4),
+        );
+        if (audio == null || audio.isEmpty || !mounted) return;
+        await TtsPlayer.instance.playFromBase64(audio);
+      } catch (_) {
+        // Silence is an acceptable outcome for a convenience feature.
+      }
+    }());
   }
 
   @override
@@ -806,15 +1018,24 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         fit: StackFit.expand,
         children: <Widget>[
           if (camera != null && camera.value.isInitialized)
-            Positioned.fill(child: _buildPreview(camera, state))
+            Positioned.fill(
+              child: AnimatedPadding(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                padding: EdgeInsets.only(
+                  bottom: _showFilmDrawer ? FilmDrawer.height : 0,
+                ),
+                child: _buildPreview(camera, state),
+              ),
+            )
           else
             ListenableBuilder(
                 listenable: _guidance,
                 builder: (_, __) => _buildCameraPlaceholder(_guidance.state)),
           IgnorePointer(
             child: AnimatedOpacity(
-              opacity: _flash ? 0.72 : 0,
-              duration: const Duration(milliseconds: 110),
+              opacity: _flash ? 0.22 : 0,
+              duration: const Duration(milliseconds: 80),
               child: const ColoredBox(color: Colors.white),
             ),
           ),
@@ -827,8 +1048,20 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 Positioned(top: 10, left: 16, child: _buildBackButton()),
                 Positioned(
                   top: 10,
-                  left: 68,
                   right: 16,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _buildVoiceButton(),
+                      const SizedBox(width: 8),
+                      _buildFilmButton(),
+                    ],
+                  ),
+                ),
+                Positioned(
+                  top: 10,
+                  left: 68,
+                  right: 116,
                   child: Center(
                     child: ListenableBuilder(
                         listenable: _guidance,
@@ -841,11 +1074,17 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 _buildToast(),
                 _buildCompositionSheet(),
                 _buildCueCard(),
-                _buildFilterBar(),
                 _buildLessonCard(),
+                _buildLookBubble(),
+                _buildFilmDrawer(),
+                _buildShotStrip(),
+                _buildAutoCountdown(),
                 ListenableBuilder(
                     listenable: _guidance,
                     builder: (_, __) => _buildBottom(_guidance.state)),
+                if (_showGuide)
+                  FirstRunGuide(
+                      onDone: () => setState(() => _showGuide = false)),
               ],
             ),
           ),
@@ -860,6 +1099,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   ) {
     final Size frame = _frameSize(camera);
     return LayoutBuilder(builder: (_, BoxConstraints constraints) {
+      // The alignment test measures against the same surface the ring is drawn
+      // on, so "inside the ring" and "aligned" cannot disagree.
+      _guidance.setViewport(constraints.biggest);
       // Cover, not contain: the viewfinder always fills the phone. The frame
       // box keeps its real aspect ratio and simply overflows the screen.
       final Size fitted =
@@ -874,24 +1116,42 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
               height: fitted.height,
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onTapDown: (TapDownDetails d) =>
-                    unawaited(_focusAtPoint(d.localPosition, fitted)),
+                onTapDown: (TapDownDetails d) {
+                  if (_showFilmDrawer) {
+                    setState(() => _showFilmDrawer = false);
+                    return;
+                  }
+                  unawaited(_focusAtPoint(d.localPosition, fitted));
+                },
                 onDoubleTap: () =>
                     setState(() => _showCompositions = !_showCompositions),
                 onLongPress: () => setState(() => _showCues = !_showCues),
+                onScaleStart: (ScaleStartDetails d) {
+                  _pinchBase = _zoom;
+                },
+                onScaleUpdate: (ScaleUpdateDetails d) {
+                  if (d.pointerCount < 2 || !_canZoom) return;
+                  _manualZoomAt = DateTime.now();
+                  final double next =
+                      (_pinchBase * d.scale).clamp(_minZoom, _maxZoom);
+                  if ((next - _zoom).abs() > 0.01) {
+                    unawaited(_setZoom(next));
+                  }
+                },
                 onVerticalDragUpdate: (DragUpdateDetails d) {
                   if (_focusAt != null) {
                     unawaited(_nudgeExposure(-d.delta.dy / 120));
                   }
                 },
                 child: Stack(fit: StackFit.expand, children: <Widget>[
-                  RepaintBoundary(child: camera.buildPreview()),
+                  _buildFilteredPreview(camera),
                   ListenableBuilder(
                       listenable: _guidance,
                       builder: (_, __) => CameraGuidanceOverlay(
                           state: _guidance.state,
                           referenceImageBytes: _referenceBytes,
-                          template: _activeTemplate)),
+                          template: _templateOverride ??
+                              CompositionTemplate.auto)),
                   _buildFocusIndicator(fitted),
                 ]),
               ),
@@ -900,6 +1160,18 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         ],
       );
     });
+  }
+
+  /// The live film look. The matrix comes from the same [LookSnapshot] the
+  /// capture pipeline will use, so the saved photo matches this frame.
+  Widget _buildFilteredPreview(FlutterCameraController camera) {
+    final Widget preview = RepaintBoundary(child: camera.buildPreview());
+    final LookSnapshot snapshot = _lookSnapshot;
+    if (snapshot.isIdentity) return preview;
+    return ColorFiltered(
+      colorFilter: ColorFilter.matrix(snapshot.matrix),
+      child: preview,
+    );
   }
 
   /// The camera reports its preview buffer in sensor order, which is landscape
@@ -1083,37 +1355,42 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   /// Three suggested looks, shown once per scene and gone after eight
   /// seconds if nobody touches them.
-  Widget _buildFilterBar() {
-    if (!_showFilters) return const SizedBox.shrink();
+  /// One bubble of film advice inside the viewfinder. It is the only piece of
+  /// filter copy on screen; the stock itself is already in the picture.
+  Widget _buildLookBubble() {
+    final LookRecommendation? pick = _recommendation;
+    if (pick == null) return const SizedBox.shrink();
+    return Positioned(
+      top: 96,
+      left: 24,
+      right: 24,
+      child: Center(
+        child: LookHintBubble(
+          recommendation: pick,
+          onAccept: _acceptRecommendation,
+        ),
+      ),
+    );
+  }
+
+  /// The film drawer. It sits in the black strip and the preview shrinks above
+  /// it, so no part of the picture is ever hidden.
+  Widget _buildFilmDrawer() {
+    if (!_showFilmDrawer) return const SizedBox.shrink();
     return Positioned(
       left: 0,
       right: 0,
-      bottom: 100,
-      child: Center(
-        child: ListenableBuilder(
-          listenable: _guidance,
-          builder: (_, __) {
-            final SceneSignals? signals =
-                _guidance.state.detection?.sceneSignals;
-            final List<FilterRecommendation> picks =
-                FilterRecommender.recommend(
-              _guidance.state.sceneType,
-              brightness: signals?.brightness ?? 0.5,
-              backlit: signals?.backlit ?? false,
-            );
-            return FilterRecommendationBar(
-              recommendations: picks,
-              current: _preset,
-              onSelected: (PhotoPreset preset) {
-                setState(() {
-                  _preset = preset;
-                  _showFilters = false;
-                });
-                unawaited(PhotoPresetStore.save(preset));
-              },
-            );
-          },
-        ),
+      bottom: 0,
+      child: FilmDrawer(
+        looks: FilmLooks.all,
+        current: _look,
+        strength: _lookStrength,
+        onSelected: (FilmLook look) => _applyLook(look, chosen: true),
+        onStrength: (double value) {
+          setState(() => _lookStrength = value.clamp(0.0, 1.0));
+        },
+        onClear: () => _applyLook(FilmLooks.original, chosen: true),
+        onCollapse: () => setState(() => _showFilmDrawer = false),
       ),
     );
   }
@@ -1163,41 +1440,222 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     return Positioned(
       left: 16,
       right: 16,
-      bottom: 6,
-      child: SizedBox(
-        height: 84,
-        child: Stack(
-          children: <Widget>[
-            Align(
-              alignment: Alignment.centerLeft,
-              child: _buildGalleryButton(),
+      bottom: _showFilmDrawer
+          ? FilmDrawer.height + 6
+          : (_showShotStrip ? ShotStripSheet.height + 6 : 6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _buildZoomCapsule(),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 84,
+            child: Stack(
+              children: <Widget>[
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: _buildGalleryButton(),
+                ),
+                Align(alignment: Alignment.center, child: _buildShutter(state)),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: _buildLensSwitch(),
+                ),
+              ],
             ),
-            Align(alignment: Alignment.center, child: _buildShutter(state)),
-            Align(
-              alignment: Alignment.centerRight,
-              child: _buildLensSwitch(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// The focal lengths the phone actually has, in the language phones use:
+  /// one capsule holding `1× 2× 3×`, the active one in white. The taps are
+  /// the labels themselves — three separate pills inside one pill reads as
+  /// three buttons competing instead of one control.
+  Widget _buildZoomCapsule() {
+    if (!_canZoom || _maxZoom <= 1.05) return const SizedBox.shrink();
+    final List<double> stops = <double>[
+      1,
+      if (_maxZoom >= 1.9) 2,
+      if (_maxZoom >= 2.9) 3,
+    ];
+    // Only an in-between value gets its own slot (the camera is mid-converge).
+    // When the lens sits on a real stop, repeating it is noise.
+    final bool between =
+        stops.every((double stop) => (_zoom - stop).abs() > 0.12);
+    // Frosted glass: the picture stays visible through the control, so the
+    // chips read as an overlay on the scene rather than a sticker on top of
+    // it. Same position phones converged on — centred just above the shutter.
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.30),
+              width: 0.8,
             ),
-          ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              for (final double stop in stops)
+                _ZoomChip(
+                  value: stop,
+                  active: (_zoom - stop).abs() < 0.08,
+                  onTap: () => unawaited(_setZoom(stop)),
+                ),
+              if (between) _ZoomChip(value: _zoom, active: true, onTap: () {}),
+            ],
+          ),
         ),
       ),
+    );
+  }
+
+  /// The stock picker. It sits in the top-right corner, not next to the
+  /// gallery: the bottom-left slot belongs to the photo library alone, and two
+  /// buttons side by side there read as two ways to do the same thing.
+  Widget _buildFilmButton() {
+    return Material(
+      color: _showFilmDrawer
+          ? _accent.withValues(alpha: 0.9)
+          : Colors.black.withValues(alpha: 0.38),
+      shape: const CircleBorder(),
+      child: InkWell(
+        onTap: () => setState(() {
+          _showFilmDrawer = !_showFilmDrawer;
+          _showShotStrip = false;
+        }),
+        customBorder: const CircleBorder(),
+        child: SizedBox(
+          width: 42,
+          height: 42,
+          child: Center(
+            child: CustomPaint(
+              size: const Size(20, 18),
+              painter: _FilterGlyphPainter(
+                color: _showFilmDrawer ? Colors.black : Colors.white,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Spoken coaching, only meaningful when the phone is handed to someone
+  /// else. Off by default and one tap away, never a surprise voice.
+  Widget _buildVoiceButton() {
+    if (!_isAgentSession) return const SizedBox.shrink();
+    return _glassButton(
+      _voiceOn ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+      () {
+        setState(() => _voiceOn = !_voiceOn);
+        if (_voiceOn) _speak("我在看着，按我说的摆就好");
+      },
+      active: _voiceOn,
+      size: 42,
     );
   }
 
   /// Flip-lens control, anchored bottom-right where a camera app keeps it.
   Widget _buildLensSwitch() {
     return _glassButton(
-      Icons.cameraswitch_outlined,
+      // The glyph every phone camera uses for this: two arcs and a camera.
+      Icons.flip_camera_ios_outlined,
       _lenses.length > 1 ? _switchLens : null,
       size: 48,
     );
   }
 
+  /// The session's shots as a half sheet. Everything the user needs to review
+  /// or re-grade is here; the full album is one tap further out.
+  Widget _buildShotStrip() {
+    if (!_showShotStrip) return const SizedBox.shrink();
+    if (_shots.isEmpty) return const SizedBox.shrink();
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: ShotStripSheet(
+        shots: List<CameraShot>.unmodifiable(_shots),
+        onOpen: (int index) => unawaited(_openShot(index)),
+        onOpenAlbum: () {
+          setState(() => _showShotStrip = false);
+          unawaited(AlbumPage.show(context));
+        },
+        onCollapse: () => setState(() => _showShotStrip = false),
+      ),
+    );
+  }
+
+  /// The self-timer, drawn over the shutter as a plain number. It is the only
+  /// thing added to the screen while it runs.
+  Widget _buildAutoCountdown() {
+    if (_autoCountdown <= 0) return const SizedBox.shrink();
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: _showFilmDrawer ? FilmDrawer.height + 96 : 100,
+      child: IgnorePointer(
+        child: Center(
+          child: Container(
+            width: 54,
+            height: 54,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: Colors.black.withValues(alpha: 0.44),
+              border: Border.all(color: _accent, width: 2),
+            ),
+            child: Text(
+              "$_autoCountdown",
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 24,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openShot(int index) async {
+    if (index < 0 || index >= _shots.length) return;
+    final bool changed = await showModalBottomSheet<bool>(
+          context: context,
+          isScrollControlled: true,
+          backgroundColor: Colors.transparent,
+          barrierColor: Colors.black.withValues(alpha: 0.55),
+          builder: (_) => ShotLookSheet(shot: _shots[index], saver: _saver),
+        ) ??
+        false;
+    if (!mounted || !changed) return;
+    // Re-read the library thumbnail: the photo was replaced, not added.
+    unawaited(_loadGalleryThumb());
+  }
+
   Widget _buildGalleryButton() {
-    final CameraShot? last = _shots.isEmpty ? null : _shots.last;
-    final Uint8List? thumb = _galleryThumb ?? last?.thumbnail;
+    final PendingShot? pending = _pending.isEmpty ? null : _pending.last;
+    final Uint8List? thumb = pending?.bytes ??
+        (_shots.isEmpty ? null : _shots.last.bytes) ??
+        _galleryThumb;
+    final int count = _shots.length + _pending.length;
+    final ShotPhase? phase = pending?.phase.value;
+    final bool saving =
+        phase == ShotPhase.queued || phase == ShotPhase.grading || phase == ShotPhase.saving;
     return GestureDetector(
       onTap: () => unawaited(_openGallery()),
-      onLongPress: _shots.isEmpty ? null : () => unawaited(_openSheet()),
+      onLongPress:
+          count == 0 ? null : () => unawaited(_openSheet()),
       child: Container(
         width: 54,
         height: 54,
@@ -1210,25 +1668,30 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           fit: StackFit.expand,
           children: <Widget>[
             if (thumb != null)
-              Image.memory(thumb, fit: BoxFit.cover, gaplessPlayback: true)
+              // Decoded natively off the UI thread; no extra isolate decode.
+              Image.memory(
+                thumb,
+                fit: BoxFit.cover,
+                cacheWidth: 240,
+                gaplessPlayback: true,
+              )
             else
               const Icon(Icons.photo_library_outlined,
                   color: Colors.white, size: 22),
-            if (_processing)
-              const ColoredBox(
-                color: Color(0x88000000),
-                child: Center(
-                  child: SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 1.6,
-                      color: Colors.white,
-                    ),
+            if (saving)
+              Positioned(
+                top: 3,
+                right: 3,
+                child: SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white.withValues(alpha: 0.9),
                   ),
                 ),
               ),
-            if (_shots.isNotEmpty)
+            if (count > 0)
               Positioned(
                 right: 3,
                 bottom: 3,
@@ -1240,7 +1703,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    "${_shots.length}",
+                    "$count",
                     style: const TextStyle(color: Colors.white, fontSize: 9),
                   ),
                 ),
@@ -1252,35 +1715,85 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   }
 
   Widget _buildShutter(CameraGuidanceState state) {
-    final bool enabled = state.canCapture && !_processing;
+    // Never disabled: a photo already being processed must not take the
+    // shutter away. Only the camera API itself can briefly hold a tap.
+    final bool enabled = state.canCapture;
     final bool ready = state.guidanceReady;
+    final bool holding = state.status == CameraGuidanceStatus.aligned;
+    final double progress = (state.stabilityProgress).clamp(0.0, 1.0);
+    // Two rings, two meanings: the inner one is how close the frame is to
+    // "now", the outer one is the self-timer counting down.
+    final double countdownProgress =
+        _autoCountdown > 0 ? (_autoCountdown / 3).clamp(0.0, 1.0) : 0;
     return GestureDetector(
       onTap: enabled ? () => unawaited(_takePhoto()) : null,
+      onLongPressStart: enabled
+          ? (_) {
+              unawaited(HapticFeedback.heavyImpact());
+              unawaited(_startBurst());
+            }
+          : null,
+      onLongPressEnd:
+          enabled ? (_) => unawaited(_stopBurst()) : null,
       behavior: HitTestBehavior.opaque,
       child: SizedBox(
-        width: 84,
-        height: 84,
-        child: Center(
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            width: 70,
-            height: 70,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: enabled ? Colors.white : Colors.white24,
-              border: Border.all(
-                color: ready
-                    ? _accent.withValues(alpha: 0.95)
-                    : Colors.white.withValues(alpha: 0.92),
-                width: ready ? 3 : 4,
+        width: 88,
+        height: 88,
+        child: Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            if (_autoCountdown > 0)
+              SizedBox(
+                width: 86,
+                height: 86,
+                child: CircularProgressIndicator(
+                  value: countdownProgress,
+                  strokeWidth: 3,
+                  strokeCap: StrokeCap.round,
+                  backgroundColor: Colors.white.withValues(alpha: 0.16),
+                  color: _accent,
+                ),
+              ),
+            if (ready || holding)
+              SizedBox(
+                width: 78,
+                height: 78,
+                child: CircularProgressIndicator(
+                  value: progress,
+                  strokeWidth: 2.6,
+                  strokeCap: StrokeCap.round,
+                  backgroundColor: Colors.transparent,
+                  color: _accent,
+                ),
+              ),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              width: _bursting ? 58 : 66,
+              height: _bursting ? 58 : 66,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                // A hollow ring, like a camera, not a button with an icon.
+                color: _bursting
+                    ? Colors.white.withValues(alpha: 0.82)
+                    : Colors.transparent,
+                border: Border.all(
+                  color: enabled
+                      ? Colors.white
+                      : Colors.white.withValues(alpha: 0.35),
+                  width: ready ? 5 : 3.4,
+                ),
               ),
             ),
-            child: Icon(
-              Icons.camera_alt,
-              color: enabled ? Colors.black : Colors.white54,
-              size: 24,
-            ),
-          ),
+            if (ready && _autoCountdown <= 0)
+              Container(
+                width: 54,
+                height: 54,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _accent.withValues(alpha: 0.16),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -1355,9 +1868,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _focusTimer?.cancel();
     _toastTimer?.cancel();
     _zoomTimer?.cancel();
-    _autoCaptureTimer?.cancel();
-    _filterTimer?.cancel();
+    _autoCountdownTimer?.cancel();
+    _bursting = false;
+    _recoveryTimer?.cancel();
+    _bubbleTimer?.cancel();
     _lessonTimer?.cancel();
+    _pipeline.dispose();
     unawaited(_closeCamera());
     unawaited(_rollSubscription?.cancel());
     unawaited(_motionSubscription?.cancel());
@@ -1370,3 +1886,81 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 }
 
 typedef FlutterCameraController = CameraController;
+
+/// One focal length inside the shared capsule: a label, not a button. The
+/// active stop is white and bold; the others are dimmed. No per-item
+/// background — the capsule around them is the only container.
+class _ZoomChip extends StatelessWidget {
+  const _ZoomChip({
+    required this.value,
+    required this.active,
+    required this.onTap,
+  });
+
+  final double value;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final String label = value == value.roundToDouble()
+        ? "${value.toInt()}×"
+        : "${value.toStringAsFixed(1)}×";
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active
+                ? Colors.white
+                : Colors.white.withValues(alpha: 0.55),
+            fontSize: 12,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            letterSpacing: 0.2,
+            shadows: const <Shadow>[
+              Shadow(color: Color(0x73000000), blurRadius: 2),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The three overlapping circles every phone camera uses for "colour/filter".
+/// Drawn instead of picked from an icon font: the Material icon for this is a
+/// half-frame camera, which reads as "switch camera", not "choose a stock".
+class _FilterGlyphPainter extends CustomPainter {
+  const _FilterGlyphPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint fill = Paint()..style = PaintingStyle.fill;
+    // Three circles sharing a centre, the way iOS draws its filter button:
+    // small enough to overlap, so the glyph reads as one mark, not a cluster.
+    final double r = size.height * 0.27;
+    final Offset center = Offset(size.width / 2, size.height / 2);
+    final double orbit = r * 0.62;
+    fill.color = color.withValues(alpha: 0.45);
+    canvas.drawCircle(center + Offset(-orbit, -orbit * 0.72), r, fill);
+    fill.color = color.withValues(alpha: 0.65);
+    canvas.drawCircle(center + Offset(orbit, -orbit * 0.72), r, fill);
+    fill.color = color.withValues(alpha: 0.98);
+    canvas.drawCircle(center + Offset(0, orbit * 0.78), r, fill);
+    final Paint edge = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2
+      ..color = color.withValues(alpha: 0.95);
+    canvas.drawCircle(center + Offset(0, orbit * 0.78), r, edge);
+  }
+
+  @override
+  bool shouldRepaint(covariant _FilterGlyphPainter oldDelegate) =>
+      oldDelegate.color != color;
+}

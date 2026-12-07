@@ -23,6 +23,8 @@ export class MailSensor implements ProactiveSensor {
   readonly stream = "mail" as const;
   /** 邮件到达的主要通道是服务自身轮询 + 账单邮件实时桥；内核侧 2min 兜底兜"漏网" */
   readonly pollIntervalMs = 120_000;
+  /** 空闲自适应退避（封顶 SENSOR_ADAPTIVE_CAP_MS，默认 15min）：主通道实时，兜底不必固定 2min */
+  readonly transport = "adaptive" as const;
 
   constructor(private readonly port: MailWatchReadPort) {}
 

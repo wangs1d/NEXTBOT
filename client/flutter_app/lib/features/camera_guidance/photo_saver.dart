@@ -6,6 +6,7 @@ import "package:path_provider/path_provider.dart";
 import "package:photo_manager/photo_manager.dart";
 
 import "photo_auto_enhance.dart";
+import "look_presets.dart";
 
 /// A finished capture: graded bytes, a thumbnail for the shutter strip, and
 /// where it actually ended up.
@@ -18,6 +19,8 @@ class CameraShot {
     this.preset = PhotoPreset.auto,
     this.thumbnail,
     this.path,
+    this.assetId,
+    this.lookId = "natural",
     this.sourceKind = "device_camera",
   });
 
@@ -30,7 +33,19 @@ class CameraShot {
   final Uint8List? thumbnail;
   final String summary;
   final PhotoSaveTarget saveTarget;
+
+  /// Gallery asset id on mobile, file path in the app folder elsewhere.
+  /// Keeping both is what lets "change the look" replace the photo in place
+  /// instead of stacking a second copy next to it.
   final String? path;
+  final String? assetId;
+
+  /// Which film stock produced [bytes]. The review sheet re-renders from the
+  /// stock id, so it must travel with the shot.
+  final String lookId;
+
+  String get presetId => lookId;
+  String get presetCode => FilmLooks.byId(lookId).code;
 
   /// Vision frame kind reported upstream. Photos taken here are
   /// `device_camera`; ones picked from the phone library are
@@ -130,6 +145,145 @@ String _stamp() {
   String two(int value) => value.toString().padLeft(2, "0");
   return "${now.year}${two(now.month)}${two(now.day)}_"
       "${two(now.hour)}${two(now.minute)}${two(now.second)}";
+}
+
+/// File name used for every saved shot. The album cleanup and burst grouping
+/// reconcile on this prefix, so it stays stable.
+String nextShotFileName({int sequence = 0}) {
+  final String stamp = _stamp();
+  final String millis =
+      DateTime.now().millisecond.toString().padLeft(3, "0");
+  return sequence <= 0
+      ? "NEXTBOT_${stamp}_$millis.jpg"
+      : "NEXTBOT_${stamp}_${millis}_$sequence.jpg";
+}
+
+/// A long-lived saver. Asking for the library permission on every shot added
+/// hundreds of milliseconds and, on first run, a system dialog in the middle
+/// of the capture burst; the answer cannot change while the page is open.
+class PhotoSaver {
+  bool? _hasAccess;
+
+  Future<bool> ensurePermission() async {
+    if (_hasAccess == true) return true;
+    try {
+      final PermissionState permission =
+          await PhotoManager.requestPermissionExtend();
+      _hasAccess = permission.hasAccess;
+      return permission.hasAccess;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Re-grades a photo that is already in the library **in place**.
+  ///
+  /// The user asked for one photo, so switching its stock must not leave the
+  /// old version sitting beside it. The write happens first: if anything goes
+  /// wrong there is still one good photo on the phone, never zero. Deleting
+  /// the previous asset is the platform's own "save changes" flow and may
+  /// raise a system confirmation on iOS — that is expected, not a bug.
+  Future<bool> replace(
+    Uint8List bytes, {
+    String? assetId,
+    String? path,
+    String? filename,
+  }) async {
+    if (bytes.isEmpty) return false;
+    // App-folder photos have a real path: overwrite it and nothing is left
+    // behind, no permission prompt at all.
+    if ((assetId == null || assetId.isEmpty) &&
+        path != null &&
+        path.contains("/")) {
+      try {
+        await File(path).writeAsBytes(bytes, flush: true);
+        return true;
+      } catch (_) {
+        // Fall through to a normal save.
+      }
+    }
+    final PhotoSaveResult saved =
+        await save(bytes, filename: filename ?? nextShotFileName());
+    if (!saved.isSaved) return false;
+    final String? oldId = assetId;
+    if (oldId == null || oldId.isEmpty) return true;
+    try {
+      await PhotoManager.editor.deleteWithIds(<String>[oldId]);
+    } catch (_) {
+      // Permission denied or the asset is gone: the new copy is already safe.
+      return false;
+    }
+    return true;
+  }
+
+  /// Removes a shot from the library. Used by burst culling and by the review
+  /// sheet's explicit delete.
+  Future<bool> delete({String? assetId, String? path}) async {
+    if (assetId != null && assetId.isNotEmpty) {
+      try {
+        final List<String> failed =
+            await PhotoManager.editor.deleteWithIds(<String>[assetId]);
+        return failed.isEmpty;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (path != null && path.contains("/")) {
+      try {
+        final File file = File(path);
+        if (await file.exists()) await file.delete();
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  Future<PhotoSaveResult> save(Uint8List bytes, {String? filename}) async {
+    if (bytes.isEmpty) {
+      return const PhotoSaveResult(
+        target: PhotoSaveTarget.failed,
+        message: "照片为空",
+      );
+    }
+    final String name = filename ?? nextShotFileName();
+    if (await ensurePermission()) {
+      try {
+        final AssetEntity asset = await PhotoManager.editor.saveImage(
+          bytes,
+          filename: name,
+          title: name,
+        );
+        return PhotoSaveResult(
+          target: PhotoSaveTarget.gallery,
+          path: asset.id,
+          fileName: name,
+        );
+      } catch (_) {
+        // Fall through to the app folder.
+      }
+    }
+    try {
+      final Directory root = await getApplicationDocumentsDirectory();
+      final Directory dir =
+          Directory("${root.path}${Platform.pathSeparator}NEXTBOT");
+      if (!await dir.exists()) await dir.create(recursive: true);
+      final File file = File("${dir.path}${Platform.pathSeparator}$name");
+      await file.writeAsBytes(bytes, flush: true);
+      return PhotoSaveResult(
+        target: PhotoSaveTarget.appFolder,
+        path: file.path,
+        fileName: name,
+      );
+    } catch (error) {
+      return PhotoSaveResult(
+        target: PhotoSaveTarget.failed,
+        message: "保存失败：$error",
+        fileName: name,
+      );
+    }
+  }
 }
 
 /// Small JPEG used for the gallery thumbnail button so the UI never decodes a

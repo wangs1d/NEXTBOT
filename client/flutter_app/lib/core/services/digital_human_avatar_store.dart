@@ -34,6 +34,17 @@ class DigitalHumanAvatarStore {
   static const String _cutoutFileStem = "digital-human-avatar-cutout";
   static const int _cutoutHashLen = 16;
 
+  /// 端上高清抠图文件后缀（2026-12-07）：与 [setCutoutBytes] 的服务端 512
+  /// 渲染帧抠图**分开落盘**。此前两版共用同一个文件，服务端同步一到位就
+  /// 覆盖端上版（1024 全图）——服务没开时静态层只能显示 512 版，电脑端
+  /// 大面板放大后很糊（用户反馈）。现在端上版存 `-local.png` 永不被覆盖：
+  /// 服务没开（实时层不存在、无同构图诉求）时静态层优先显示它。
+  static const String _localCutoutSuffix = "-local";
+
+  static String _localCutoutNameFor(String hash) =>
+      "$_cutoutFileStem-${hash.substring(0, _cutoutHashLen)}"
+      "$_localCutoutSuffix.png";
+
   /// 更换历史目录（2026-12-04 用户定调）：每次换头像前，上一代原图归档到
   /// 这里（`<时间戳>-<hash16>.png`）。抠图素材按原图哈希内容寻址、常驻
   /// app support 根目录，永不因换头像被删——静态展示直接按情况从本地
@@ -44,12 +55,16 @@ class DigitalHumanAvatarStore {
 
   final ValueNotifier<String?> _cutoutPath = ValueNotifier<String?>(null);
 
-  /// cutout 文件内容版本（2026-12-06）。
+  /// 端上高清抠图（全图 1024 长边）路径，对应当前头像原图哈希。
+  /// 与 [_cutoutPath]（服务端 512 渲染帧抠图）互不覆盖，见 [_localCutoutSuffix]。
+  final ValueNotifier<String?> _localCutoutPath = ValueNotifier<String?>(null);
+
+  /// cutout 文件内容版本（2026-12-06；2026-12-07 起端上/服务端两版分文件）。
   ///
-  /// 端上抠图和服务端抠图写的是**同一个文件路径**：服务端版本覆盖端上版本
-  /// 后，`_cutoutPath` 值不变、Flutter 图片缓存也仍命中旧解码，静态层会一直
-  /// 显示旧的端上抠图。每次写盘后自增版本，静态层把它拼进 Image key（配合
-  /// 缓存 evict）才会真正换成服务端那版。
+  /// 同一个路径的文件被重写（服务端 cutout 重拉覆盖 / 端上高清版落盘）时，
+  /// `_cutoutPath` / `_localCutoutPath` 值不变、Flutter 图片缓存也仍命中旧
+  /// 解码，静态层会一直显示旧内容。每次写盘后自增版本，静态层把它拼进
+  /// Image key（配合缓存 evict）才会真正换成新版。
   final ValueNotifier<int> _cutoutVersion = ValueNotifier<int>(0);
 
   /// 更换历史里最新一张抠好的静态素材（任意一代头像，按文件修改时间取最新）。
@@ -94,6 +109,9 @@ class DigitalHumanAvatarStore {
   String? get currentPath => _path.value;
 
   ValueListenable<String?> get cutoutPath => _cutoutPath;
+
+  /// 端上高清抠图路径（当前头像；null = 还没端上抠过）。
+  ValueListenable<String?> get localCutoutPath => _localCutoutPath;
 
   /// cutout 文件内容版本（同一路径被重写时递增，供静态层强制重载）。
   ValueListenable<int> get cutoutVersion => _cutoutVersion;
@@ -173,6 +191,11 @@ class DigitalHumanAvatarStore {
             }
           }
         }
+        // 端上高清版按哈希独立找回（-local 文件不会命中上面的精确匹配）。
+        final File localCutout = File(
+          "${dir.path}${Platform.pathSeparator}${_localCutoutNameFor(sourceHash)}",
+        );
+        if (await localCutout.exists()) _localCutoutPath.value = localCutout.path;
       }
       // 顺序关键：cutout 指针先就位、再发布 path。ValueNotifier 是同步通知，
       // 先发 path 再异步扫 cutout 会让头像框先渲染一帧未抠原图（白底），
@@ -230,6 +253,18 @@ class DigitalHumanAvatarStore {
     // 与 _loadExisting 同理：cutout 指针和 path 在同一个同步段里发布，
     // 中间不 await，监听方不会先看到「有原图没抠图」的中间态。
     _cutoutPath.value = hitCutout;
+    // 端上高清版按新原图哈希重定位（换图后旧 -local 文件按哈希常驻）。
+    String? localHit;
+    try {
+      final File candidate = File(
+        "${(await _file).parent.path}${Platform.pathSeparator}"
+        "${_localCutoutNameFor(_sourceHash!)}",
+      );
+      if (await candidate.exists()) localHit = candidate.path;
+    } catch (_) {
+      /* 无自定义头像哈希：忽略 */
+    }
+    _localCutoutPath.value = localHit;
     _path.value = file.path;
     await _refreshFallbackCutout();
   }
@@ -302,10 +337,20 @@ class DigitalHumanAvatarStore {
         final String hash16 = dash >= 0 && name.length > 4
             ? name.substring(dash + 1, name.length - 4)
             : "";
-        final File cutout = File(
-          "${dir.path}${Platform.pathSeparator}$_cutoutFileStem-$hash16.png",
+        // 端上高清版优先（服务没开时大面板显示高清版），没有再退服务端
+        // 512 版；都没有留空（静态层不许拿历史原图白底顶替，端上抠图
+        // 完成后这里会自动补上）。
+        final File localCutout = File(
+          "${dir.path}${Platform.pathSeparator}${_localCutoutNameFor(hash16)}",
         );
-        _fallbackCutoutPath.value = await cutout.exists() ? cutout.path : null;
+        if (await localCutout.exists()) {
+          _fallbackCutoutPath.value = localCutout.path;
+        } else {
+          final File cutout = File(
+            "${dir.path}${Platform.pathSeparator}$_cutoutFileStem-$hash16.png",
+          );
+          _fallbackCutoutPath.value = await cutout.exists() ? cutout.path : null;
+        }
       } else {
         _fallbackCutoutPath.value = latestCutout?.path;
       }
@@ -333,28 +378,33 @@ class DigitalHumanAvatarStore {
     ).exists();
   }
 
-  /// 端上抠图落盘（2026-12-04 更换历史定调）。
+  /// 该原图是否已经有端上高清抠图（`-local.png`）落盘。
+  /// 端上抠图的判新只看这个，不看服务端 512 版是否存在。
+  Future<bool> hasLocalCutoutForSource(String path) async {
+    final String? hash = await hashOfSource(path);
+    if (hash == null) return false;
+    final Directory dir = (await _file).parent;
+    return File(
+      "${dir.path}${Platform.pathSeparator}${_localCutoutNameFor(hash)}",
+    ).exists();
+  }
+
+  /// 端上抠图落盘（2026-12-04 更换历史定调；2026-12-07 改独立文件）。
   ///
-  /// 与 [setCutoutBytes] 的区别：不要求这是「当前头像」——历史原图也能抠，
-  /// 按原图哈希命名，服务离线时静态层仍能拿到抠好的素材。
+  /// 与 [setCutoutBytes]（服务端 512 版）分开落盘到 `-local.png`，按原图
+  /// 哈希命名、服务离线时静态层仍能拿到抠好的素材。端上抠图跑的过程中
+  /// 服务端抠图到位也互不干扰——两版各有文件，静态层按服务开关状态选用。
   Future<void> saveCutoutForSource(String sourcePath, List<int> bytes) async {
     final String? hash = await hashOfSource(sourcePath);
     if (hash == null) return;
-    // 端上抠图跑的过程中服务端抠图已经到位：服务端（MODNet）那一版更好，
-    // 不能用端上结果回写覆盖（rev >= 0 是服务端蒙版版本身份）。
-    if (_sourceHash == hash && (_cutoutMaskRev ?? -1) >= 0) return;
     final Directory dir = (await _file).parent;
     await dir.create(recursive: true);
     final File out = File(
-      "${dir.path}${Platform.pathSeparator}${_cutoutNameFor(hash)}",
+      "${dir.path}${Platform.pathSeparator}${_localCutoutNameFor(hash)}",
     );
     await out.writeAsBytes(bytes, flush: true);
     await _publishCutout(out);
-    if (_sourceHash == hash) {
-      _cutoutSourceHash = hash;
-      _cutoutMaskRev = -1;
-      _cutoutPath.value = out.path;
-    }
+    if (_sourceHash == hash) _localCutoutPath.value = out.path;
     await _refreshFallbackCutout();
   }
 
@@ -386,6 +436,8 @@ class DigitalHumanAvatarStore {
     _cutoutSourceHash = null;
     _cutoutMaskRev = null;
     _cutoutPath.value = null;
+    // 端上高清版指针一并清（文件按哈希常驻，重新设置同一张图还能命中）。
+    _localCutoutPath.value = null;
     await _refreshFallbackCutout();
   }
 

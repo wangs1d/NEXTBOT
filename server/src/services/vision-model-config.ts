@@ -37,7 +37,7 @@ export function resolveVisionModelConfig(
       model:
         envStr(env, "VISION_MODEL") ||
         envStr(env, "OPENAI_VISION_MODEL") ||
-        envStr(env, "OPENAI_MODEL", "gpt-4o-mini"),
+        envStr(env, "OPENAI_MODEL", "deepseek-chat"),
     };
   }
 

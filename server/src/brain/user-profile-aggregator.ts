@@ -69,7 +69,7 @@ function envFlag(raw: string | undefined, fallback: boolean): boolean {
 
 export function loadProfileAggregatorConfig(): ProfileAggregatorConfig {
   // 抽取默认走 MINI 档（默认跟随主模型，MODEL_MINI env 可统一切小模型）
-  const miniModel = getModelForTask(TaskTier.MINI) || resolvePrimaryLlmClientConfig()?.model || "gpt-4.1-mini";
+  const miniModel = getModelForTask(TaskTier.MINI) || resolvePrimaryLlmClientConfig()?.model || "deepseek-chat";
   return {
     enabled: envFlag(process.env.MEMORY_PROFILE_AGGREGATOR_ENABLED, true),
     extractEnabled: envFlag(process.env.MEMORY_PROFILE_EXTRACT_ENABLED, true),

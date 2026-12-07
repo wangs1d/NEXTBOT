@@ -64,7 +64,8 @@ function openaiBinding(env: NodeJS.ProcessEnv): PrimaryExternalModelBinding | nu
   if (!apiKey) return null;
   return {
     providerId: "openai",
-    model: (env.OPENAI_MODEL ?? "gpt-4o-mini").trim(),
+    // 兜底名改 deepseek-chat（2026-12-07：gpt-4o 系默认值对国内网关必 400）
+    model: (env.OPENAI_MODEL ?? "deepseek-chat").trim(),
     apiKey,
     baseUrl: (env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").trim(),
   };

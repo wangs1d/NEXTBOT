@@ -2,6 +2,7 @@ import "dart:async";
 
 import "package:flutter/material.dart";
 
+import "../../core/config/api_config.dart";
 import "../../core/services/agent_avatar_sync.dart";
 import "../../core/services/digital_human_avatar_api.dart";
 import "../../core/services/digital_human_avatar_store.dart";
@@ -58,8 +59,12 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
       // 端上抠图兜底（2026-12-04 更换历史定调）：新图先由本机现抠一份落
       // 历史，服务离线时静态头像也是抠好的；服务端抠图就绪后按 rev 覆盖。
       unawaited(DigitalHumanLocalMatte.ensure());
+      // 门控与手机端一致（2026-12-07）：服务不可用就不推 GPU，本地与云端
+      // 已落，等启动同步补传——别让角标/按钮转圈转成假死。
+      if (!ApiConfig.digitalHumanEnabled) return;
       final String job = await api.upload(image.bytes, image.name);
-      for (int attempt = 0; attempt < 600; attempt++) {
+      // 重建常规 15-25s：180×800ms≈2.4min 远超关键路径（此前 600 次≈8 分钟）。
+      for (int attempt = 0; attempt < 180; attempt++) {
         await Future<void>.delayed(const Duration(milliseconds: 800));
         if (!mounted) return;
         final DigitalHumanAvatarJob status = await api.status(job);
@@ -73,12 +78,12 @@ class _DigitalHumanPanelState extends State<DigitalHumanPanel> {
         }
         if (status.isError) throw StateError(status.message);
       }
-      throw StateError("头像切换超时，请稍后再试");
+      throw StateError("数字人形象重建超时：头像已保存在本地，稍后会自动同步");
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
-          content: Text(error is StateError ? error.message : error.toString()),
+          content: Text(DigitalHumanAvatarApi.friendlyError(error)),
         ),
       );
     } finally {

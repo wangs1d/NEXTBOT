@@ -1,7 +1,6 @@
 import "package:flutter/material.dart";
 
 import "alignment_engine.dart";
-import "auto_composition.dart";
 import "camera_guidance_state.dart";
 
 /// A single floating line of coaching above the viewfinder.
@@ -33,14 +32,6 @@ class CameraCoachCard extends StatelessWidget {
                 : tracked
                     ? const Color(0xFFFFD166)
                     : Colors.white70;
-
-    final String caption = unavailable
-        ? "拍摄辅助"
-        : state.scene?.action ??
-            step ??
-            (state.sceneType == PhotoScene.unknown
-                ? "自动识别 · 实时构图"
-                : state.compositionTitle);
 
     final String action = unavailable
         ? state.errorMessage ?? "需要相机权限"
@@ -113,38 +104,22 @@ class CameraCoachCard extends StatelessWidget {
               ),
               const SizedBox(width: 12),
               Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      caption,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white54,
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: 0.4,
-                      ),
+                // One line, one action. The scene name is already visible in
+                // the picture; a second line turns coaching into a log.
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  child: Text(
+                    action,
+                    key: ValueKey<String>(action),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: ready ? accent : Colors.white,
+                      fontSize: 14.5,
+                      height: 1.15,
+                      fontWeight: FontWeight.w600,
                     ),
-                    const SizedBox(height: 3),
-                    AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 180),
-                      child: Text(
-                        action,
-                        key: ValueKey<String>(action),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: ready ? accent : Colors.white,
-                          fontSize: 15,
-                          height: 1.15,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ],

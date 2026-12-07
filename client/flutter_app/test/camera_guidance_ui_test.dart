@@ -14,6 +14,7 @@ import "package:nextbot/features/camera_guidance/camera_coach_card.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_overlay.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_page.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_state.dart";
+import "package:nextbot/features/camera_guidance/first_run_guide.dart";
 import "package:nextbot/features/camera_guidance/preview_coordinates.dart";
 import "package:nextbot/features/camera_guidance/vision/realtime_vision_engine.dart";
 import "package:nextbot/features/camera_guidance/vision/vision_detection.dart";
@@ -197,10 +198,11 @@ void main() {
       camera.emit();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
-      // The scene label chip and the zoom chips are gone: the viewfinder is
-      // full screen and the coaching is fully automatic.
+      // The scene label chip is gone: the viewfinder carries no status copy.
+      // The focal-length chips stay — they are the camera's own controls, and
+      // every phone shows them.
       expect(find.text("人像"), findsNothing);
-      expect(find.text("1×"), findsNothing);
+      expect(find.text("1×"), findsOneWidget);
       expect(find.text("完成"), findsNothing);
       expect(find.byType(CameraGuidanceOverlay), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -234,7 +236,14 @@ void main() {
     await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 520)));
     await tester.pump(const Duration(milliseconds: 80));
-    expect(camera.zooms.last, closeTo(1.075, .00001));
+    // Two-stage auto zoom: a coarse step (<=0.20) then fine steps (<=0.08),
+    // never a jump straight to the target focal length.
+    final List<double> zooms = camera.zooms;
+    expect(zooms.last, greaterThan(1.0));
+    expect(zooms.last, lessThanOrEqualTo(1.30));
+    for (int i = 1; i < zooms.length; i++) {
+      expect((zooms[i] - zooms[i - 1]).abs(), lessThanOrEqualTo(0.21));
+    }
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
   });
@@ -309,6 +318,54 @@ void main() {
       final Directory directory = Directory("build/camera-guidance-qa")
         ..createSync(recursive: true);
       File("${directory.path}/portrait-ui.png")
+          .writeAsBytesSync(png.buffer.asUint8List());
+      image.dispose();
+    });
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets("export onboarding guide review when requested",
+      (WidgetTester tester) async {
+    if (Platform.environment["CAMERA_GUIDANCE_QA"] != "1") return;
+    final File font = File("C:/Windows/Fonts/msyh.ttc");
+    await tester.runAsync(() async {
+      if (font.existsSync()) {
+        final FontLoader loader = FontLoader("CameraQA");
+        loader.addFont(Future<ByteData>.value(
+            ByteData.sublistView(font.readAsBytesSync())));
+        await loader.load();
+      }
+      final FontLoader icons = FontLoader("MaterialIcons");
+      icons.addFont(rootBundle.load("fonts/MaterialIcons-Regular.otf"));
+      await icons.load();
+    });
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    FirstRunGuide.debugForce = true;
+    addTearDown(() => FirstRunGuide.debugForce = false);
+    final GlobalKey boundary = GlobalKey();
+    await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(fontFamily: "CameraQA"),
+        home: RepaintBoundary(
+            key: boundary,
+            child: CameraGuidancePage(
+                visionEngine: _Vision(PhotoScene.portrait)))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 900));
+    await tester.pump();
+    expect(find.text("先让相机框住它"), findsOneWidget);
+    final RenderRepaintBoundary render =
+        boundary.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    await tester.runAsync(() async {
+      final ui.Image image = await render.toImage(pixelRatio: 2);
+      final ByteData png =
+          (await image.toByteData(format: ui.ImageByteFormat.png))!;
+      final Directory directory = Directory("build/camera-guidance-qa")
+        ..createSync(recursive: true);
+      File("${directory.path}/guide-step1.png")
           .writeAsBytesSync(png.buffer.asUint8List());
       image.dispose();
     });

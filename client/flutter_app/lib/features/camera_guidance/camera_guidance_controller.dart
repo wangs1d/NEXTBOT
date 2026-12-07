@@ -6,6 +6,7 @@ import "package:flutter/painting.dart";
 
 import "alignment_engine.dart";
 import "auto_composition.dart";
+import "auto_frame.dart";
 import "camera_guidance_plan.dart";
 import "camera_guidance_state.dart";
 import "composition_candidates.dart";
@@ -104,6 +105,34 @@ class CameraGuidanceController extends ChangeNotifier {
   bool mirrorPreview = false;
   bool get isDeviceMoving => _motion >= 0.35;
 
+  /// Preview surface size, in logical pixels. The alignment test and the drawn
+  /// ring share this, so "inside the ring" and "aligned" are the same thing.
+  Size viewport = Size.zero;
+
+  /// A subject has been seen at least once this scene: the guide stays on
+  /// screen from then on, even through dropped frames.
+  bool _anchored = false;
+  bool _wasAligned = false;
+  bool _stale = false;
+  bool _zoomBusy = false;
+
+  void setViewport(Size size) {
+    if (size.width < 1 || size.height < 1) return;
+    if ((size.width - viewport.width).abs() < 0.5 &&
+        (size.height - viewport.height).abs() < 0.5) {
+      return;
+    }
+    viewport = size;
+  }
+
+  /// The camera is currently walking the zoom. Guidance progress is held, not
+  /// cleared: a zoom step is not the user's mistake.
+  void submitZoomBusy(bool value) {
+    if (_disposed || _zoomBusy == value) return;
+    _zoomBusy = value;
+    _setState(_state.copyWith(zoomSettling: value));
+  }
+
   bool get isActivelyGuiding => const <CameraGuidanceStatus>{
         CameraGuidanceStatus.recognizing,
         CameraGuidanceStatus.moving,
@@ -141,6 +170,10 @@ class CameraGuidanceController extends ChangeNotifier {
     _lastResultAt = null;
     _lastAnalyzedAt = null;
     _zoomAdjusting = false;
+    _anchored = false;
+    _wasAligned = false;
+    _stale = false;
+    _zoomBusy = false;
     _sceneType = PhotoScene.unknown;
     _candidateScene = null;
     _candidateSceneAt = null;
@@ -163,7 +196,10 @@ class CameraGuidanceController extends ChangeNotifier {
         stabilityProgress: 0,
         compositionCandidates: _candidates,
         clearSelectedComposition: true,
-        clearActiveComposition: true));
+        clearActiveComposition: true,
+        clearFrameRect: true,
+        stale: false,
+        zoomSettling: false));
   }
 
   static const double _tiltHintRadians = 0.061; // ~3.5°
@@ -235,7 +271,18 @@ class CameraGuidanceController extends ChangeNotifier {
               const Duration(milliseconds: 1000) &&
           _state.detection != null) {
         _lastResultAt = null;
-        resetTracking();
+        // Quiet is not wrong. Mark the guide stale and keep the target where
+        // the user last saw it; wiping everything on a slow frame is what made
+        // the ring vanish mid-aim.
+        if (!_stale) {
+          _stale = true;
+          _setState(_state.copyWith(
+            status: CameraGuidanceStatus.recognizing,
+            stale: true,
+            trackingFresh: false,
+            stabilityProgress: 0,
+          ));
+        }
       }
     });
     // A missing model must not take the camera away: the page still takes
@@ -302,14 +349,17 @@ class CameraGuidanceController extends ChangeNotifier {
 
       if (detection == null) {
         _updateHint(null, now);
+        _stale = true;
         _setState(_state.copyWith(
           status: CameraGuidanceStatus.recognizing,
           clearScene: true,
           clearDetection: true,
           trackingFresh: false,
+          stale: true,
         ));
         return;
       }
+      _stale = false;
 
       PhotoScene observed = detection.scene;
       if (observed == PhotoScene.unknown && hasSubject) {
@@ -343,6 +393,7 @@ class CameraGuidanceController extends ChangeNotifier {
         _candidateScene = null;
       }
       if (hasSubject) {
+        _anchored = true;
         final Rect raw = detection.subjectRect!;
         _smoothedRect = _smoothedRect == null ||
                 (raw.center - _smoothedRect!.center).distance > 0.3
@@ -401,7 +452,12 @@ class CameraGuidanceController extends ChangeNotifier {
         requireSubject: sceneOnly ? false : step?.requireSubject ?? hasSubject,
         subjectMissingMessage: "对准要拍的东西",
         sceneAlignedMessage: "画面很稳，可以拍",
+        viewport: viewport == Size.zero ? null : viewport,
+        wasAligned: _wasAligned,
       );
+      _wasAligned = result.isAligned;
+      final Rect? frameRect =
+          AutoFrame.rectFor(_sceneType, hasSubject ? detection.subjectRect : null);
       final PoseGuidanceResult? pose = step == null
           ? null
           : poseEngine.evaluate(
@@ -423,10 +479,14 @@ class CameraGuidanceController extends ChangeNotifier {
           poseAligned &&
           _motion < 0.35 &&
           !_zoomAdjusting;
-      final bool stable = stabilityTracker.update(
-        aligned: fullyAligned,
-        now: now,
-      );
+      final bool stable = _zoomBusy && !fullyAligned
+          // Hold the progress while the camera changes focal length; only a
+          // real frame problem is allowed to reset it.
+          ? false
+          : stabilityTracker.update(
+              aligned: fullyAligned,
+              now: now,
+            );
       final CameraGuidanceStatus status;
       if (stable) {
         status = CameraGuidanceStatus.ready;
@@ -465,10 +525,14 @@ class CameraGuidanceController extends ChangeNotifier {
         activeCompositionKind: step == null
             ? (picked?.kind ?? composition.kind)
             : null,
-        showTargetGuide: step != null || validSubject || sceneOnly,
+        showTargetGuide: step != null || _anchored || sceneOnly,
         trackingFresh: sceneConfirmed && (validSubject || sceneOnly),
         zoomAdjusting: _zoomAdjusting,
         horizonRadians: horizon,
+        frameRect: frameRect,
+        clearFrameRect: frameRect == null,
+        stale: _stale,
+        zoomSettling: _zoomBusy,
         stabilityProgress: fullyAligned
             ? stabilityTracker.progressAt(now)
             : scene?.progress ?? pose?.progress ?? result.progress,

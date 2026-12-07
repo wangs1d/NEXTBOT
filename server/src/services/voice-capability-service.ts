@@ -217,6 +217,8 @@ export class VoiceCapabilityService {
         toUserId,
         JSON.stringify({ type: ServerEventType.AgentVoiceMessage, payload: eventPayload }),
       );
+      // 留底由离线镜像出口统一做（offline-event-pusher，2026-12-07 定调）：
+      // 这里不重复写 WAL，避免同一条语音条落两行不同 id。
       return {
         ok: false,
         error: stored.reason,

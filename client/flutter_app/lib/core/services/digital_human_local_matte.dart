@@ -36,10 +36,11 @@ enum LocalMattePhase { idle, running, failed }
 /// - 静态头像**不等待抠图**：先显示已有 cutout / 原图，抠好后无缝替换，
 ///   避免「抠图期间头像空白不出来」。
 ///
-/// 优先级：服务端抠图 > 端上抠图。端上抠图落盘时 `maskRev = -1` 标记，
-/// 服务端蒙版 rev 恒 >= 0，rev 对不上时既有同步通道（RTC `_syncCutout` /
-/// `DigitalHumanAvatarSync._pullCutout`）会自动用服务端抠图覆盖本地版本
-/// （服务端版与实时层同构图，衔接零跳变）。
+/// 优先级：服务端抠图 > 端上抠图（服务开启、实时层需要同构图时）；但
+/// 两版**分开落盘**（2026-12-07）：端上高清版存 `-local.png`，服务端 512
+/// 渲染帧版存原文件名，同步覆盖不再销毁端上版本——服务没开时静态层显示
+/// 高清版，电脑端大面板不再糊。判新按 `hasLocalCutoutForSource`（原图哈希
+/// 寻址），同一张原图一生只端上抠一次。
 class DigitalHumanLocalMatte {
   DigitalHumanLocalMatte._();
 
@@ -57,13 +58,15 @@ class DigitalHumanLocalMatte {
   /// （selfie_multiclass 体积 16MB、同机推理慢 14 倍），而是在高分辨率原图
   /// 上做引导滤波，把蒙版边缘吸附到真实发丝/身体边界，再收紧羽化：
   /// - 引导滤波（guided filter）：窗口半径 10、正则 0.006；
-  /// - 羽化双阈值 0.42 / 0.70，边缘整体向内收；
+  /// 羽化双阈值 0.26 / 0.78：过渡带从 0.28 拉宽到 0.52（2026-12-07 用户要求
+  /// 「羽化再拉大一点」——边缘仍有白色线条，过渡带太窄时污染像素还挂在
+  /// 较高 alpha 上，拉宽后白底残留落到低 alpha 区，叠加上雾状抑制基本不可见）；
   /// - 低透明度雾状区抑制，去掉白底误检的软尾；
   /// - 最后 1px 收缩，清掉残余白边。
-  static const int _guidedRadius = 10;
+  static const int _guidedRadius = 14;
   static const double _guidedEps = 0.006;
-  static const double _alphaLow = 0.42;
-  static const double _alphaHigh = 0.70;
+  static const double _alphaLow = 0.26;
+  static const double _alphaHigh = 0.78;
   static const double _hazeKnee = 0.18;
 
   static Future<void>? _inFlight;
@@ -100,7 +103,10 @@ class DigitalHumanLocalMatte {
     try {
       final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
       await store.ready;
-      if (store.cutoutUpToDate) return;
+      final String? target = store.matteTargetPath;
+      if (target == null) return;
+      // 本地高清版已存在就跳过（服务端 512 抠图在不在都不影响本判断）。
+      if (await store.hasLocalCutoutForSource(target)) return;
       final ImageSegmenter task = await _ensureSegmenter();
       final Uint8List warmup = Uint8List.fromList(
         List<int>.filled(64 * 64 * 4, 255),
@@ -151,13 +157,14 @@ class DigitalHumanLocalMatte {
       _settle(LocalMattePhase.failed);
       return;
     }
-    if (store.currentPath == path) {
-      if (_matteForHash == hash) {
-        _settle(LocalMattePhase.idle);
-        return;
-      }
-    } else if (await store.hasCutoutForSource(path)) {
-      // 历史原图已经抠过：直接命中落盘素材。
+    // 判新只看「本地高清版」是否已按原图哈希落盘：服务端 512 抠图存在
+    // 不再跳过端上抠图——两版分开落盘，服务没开时静态层显示高清版
+    // （2026-12-07 用户反馈电脑端大面板上 512 服务端抠图放大后很糊）。
+    if (await store.hasLocalCutoutForSource(path)) {
+      _settle(LocalMattePhase.idle);
+      return;
+    }
+    if (store.currentPath == path && _matteForHash == hash) {
       _settle(LocalMattePhase.idle);
       return;
     }
@@ -174,7 +181,6 @@ class DigitalHumanLocalMatte {
         return;
       }
       _matteForHash = hash;
-      // maskRev = -1：标记「端上抠图」，服务端 rev 到位后自动覆盖（见类注释）。
       await store.saveCutoutForSource(path, cutout);
       debugPrint("[local-matte] 抠图完成 ${watch.elapsedMilliseconds}ms "
           "(${cutout.length ~/ 1024}KB)");
@@ -301,6 +307,7 @@ class DigitalHumanLocalMatte {
         }
         rgba[o + 3] = alpha8;
         if (alpha8 == 255) continue;
+        final double inv = 1.0 - a;
         if (background == null) {
           // 没有可靠背景色：退化为标准 premultiply（不做去污染）。
           rgba[o] = (rgba[o] * a).round();
@@ -308,10 +315,24 @@ class DigitalHumanLocalMatte {
           rgba[o + 2] = (rgba[o + 2] * a).round();
           continue;
         }
-        final double inv = 1.0 - a;
-        rgba[o] = (rgba[o] - bgR * inv).clamp(0.0, 255.0).round();
-        rgba[o + 1] = (rgba[o + 1] - bgG * inv).clamp(0.0, 255.0).round();
-        rgba[o + 2] = (rgba[o + 2] - bgB * inv).clamp(0.0, 255.0).round();
+        // 去污染必须在**直线空间**解真前景：F = (C - B·(1-a)) / a，clamp
+        // 放在除法之后（与服务端 _cutout_png_bytes 同款公式）。
+        // 2026-12-07 修「轮廓黑影」：旧实现在 premultiplied 空间算
+        // C - B·(1-a) 并直接钳 0——深色发丝边缘该值为负，钳 0 后 PNG 反预乘
+        // 得到 F=0 的纯黑像素，边缘挂一圈黑描边。先除 a 再 clamp 恢复的才是
+        // 真前景色，深色边缘不再发黑。
+        final double fr =
+            ((rgba[o] - bgR * inv) / a).clamp(0.0, 255.0);
+        final double fg =
+            ((rgba[o + 1] - bgG * inv) / a).clamp(0.0, 255.0);
+        final double fb =
+            ((rgba[o + 2] - bgB * inv) / a).clamp(0.0, 255.0);
+        // decodeImageFromPixels(rgba8888) 按 premultiplied 解释像素：
+        // 这里写入 P = F·a，PNG 导出时引擎反预乘回直线 F——任何背景上
+        // 合成都还原真前景色，不再有黑描边/亮描边。
+        rgba[o] = (fr * a).round().clamp(0, 255);
+        rgba[o + 1] = (fg * a).round().clamp(0, 255);
+        rgba[o + 2] = (fb * a).round().clamp(0, 255);
       }
 
       final ui.Image cutout = await _imageFromRgba(rgba, width, height);

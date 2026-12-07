@@ -44,23 +44,37 @@ class ApiConfig {
   }
 
   /// 数字人独立服务根地址；不能用手机上的 127.0.0.1 访问电脑 GPU 服务。
+  ///
+  /// 2026-12-07 修复：此前 Android 上一律「后端 host 复用，否则回落
+  /// 10.0.2.2」。10.0.2.2 只是**模拟器**的宿主机回环别名——真机云包
+  /// （后端是 https 域名/公网 IP）也落到这个地址，请求必然被掐断或挂死，
+  /// 换头像的角标就卡成长转圈 + SocketException。现在只有后端地址本身
+  /// 可信（模拟器 10.0.2.2 / 局域网 http）才推导服务地址；其余形态
+  /// 回落 127.0.0.1（真机上快速失败），是否可用一律以
+  /// [digitalHumanEnabled] 为准——禁用形态下调用方根本不该发请求。
   static String get digitalHumanBase {
     final String configured = _normalizeBase(_digitalHumanBaseFromEnv) ?? "";
     if (configured.isNotEmpty) return configured;
-    // 手机真机同 WiFi 联调（2026-12-03）：数字人和后端跑在同一台电脑上，
-    // 直接复用后端地址里的 host —— 换 IP 只需重新烤一次 HTTP_BASE，
-    // 不用再单独维护第二份地址，也不会出现「后端通了、数字人还指着旧 IP」。
     if (!kIsWeb && Platform.isAndroid) {
       final Uri? backend = Uri.tryParse(httpBase);
-      if (backend != null &&
-          backend.scheme == "http" &&
-          backend.host.isNotEmpty &&
-          backend.host != "127.0.0.1" &&
-          backend.host != "localhost") {
-        return "http://${backend.host}:$digitalHumanPort";
+      if (backend != null && backend.scheme == "http") {
+        // 模拟器：10.0.2.2 是宿主机回环的别名。
+        if (backend.host == "10.0.2.2") {
+          return "http://10.0.2.2:$digitalHumanPort";
+        }
+        // 手机真机同 WiFi 联调（2026-12-03）：数字人和后端跑在同一台电脑上，
+        // 直接复用后端地址里的 host —— 换 IP 只需重新烤一次 HTTP_BASE，
+        // 不用再单独维护第二份地址，也不会出现「后端通了、数字人还指着旧 IP」。
+        if (backend.host.isNotEmpty &&
+            backend.host != "127.0.0.1" &&
+            backend.host != "localhost" &&
+            _isPrivateHost(backend.host)) {
+          return "http://${backend.host}:$digitalHumanPort";
+        }
       }
-      // 模拟器：10.0.2.2 是宿主机回环的别名。
-      return "http://10.0.2.2:$digitalHumanPort";
+      // 云端/无法判断的形态：没有可用的 GPU 服务。回落本机地址让它快速
+      // 失败（真机上 127.0.0.1 是手机自己），别再漫游到 10.0.2.2。
+      return "http://127.0.0.1:$digitalHumanPort";
     }
     return "http://127.0.0.1:$digitalHumanPort";
   }

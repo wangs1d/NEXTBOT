@@ -24,6 +24,8 @@ export class IcsSensor implements ProactiveSensor {
   readonly stream = "schedule" as const;
   /** 订阅轮询间隔由服务自身控制；内核侧 10min 兜底同步进库 */
   readonly pollIntervalMs = 600_000;
+  /** 空闲自适应退避（封顶 SENSOR_ADAPTIVE_CAP_MS，默认 15min） */
+  readonly transport = "adaptive" as const;
 
   constructor(private readonly port: IcsReadPort) {}
 

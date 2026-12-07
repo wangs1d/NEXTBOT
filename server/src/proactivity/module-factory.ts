@@ -721,8 +721,10 @@ export function createSensorLayer(deps: SensorLayerDeps): SensorLayer {
   const callLogFeeder = registerFeeder(kernel, "phone_bridge", "call_log");
   const deviceFeeders = new Map<string, (signal: { actorId?: string; at: number; fingerprint: string; salience: "high" | "medium" | "low"; payload?: Record<string, unknown> }) => void>();
   const primaryActor = (): string | null => {
-    const actors = deps.hub.exportActors();
-    return actors.sort((a, b) => b.lastInteractionAt - a.lastInteractionAt)[0]?.actorId ?? null;
+    // 只认登录账号（含 @）：游客 inst_ 身份可对话但无主动性资格（无推送/提醒数据，
+    // 2026-12-07 定调），不得成为 primaryActor
+    const accounts = deps.hub.exportActors().filter((a) => a.actorId.includes("@"));
+    return accounts.sort((a, b) => b.lastInteractionAt - a.lastInteractionAt)[0]?.actorId ?? null;
   };
   // presence 追踪传感器：轮询每个活跃用户的在场状态，变化才产出信号
   // （presence 是晨间简报唤醒判断的数据源）。按 actor 记录上次状态，不能共用一个变量。

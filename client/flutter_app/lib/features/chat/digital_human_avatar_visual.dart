@@ -288,7 +288,10 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     // 服务端 cutout 覆盖端上 cutout 时路径不变，用版本号让 Image 换 key，
     // 配合 store 里的图片缓存 evict 真正重新解码；原图路径不受影响。
     final int revision = path != null &&
-            (path == cutoutPath || path == historyCutoutPath)
+            (path == cutoutPath ||
+                path == historyCutoutPath ||
+                path ==
+                    DigitalHumanAvatarStore.instance.localCutoutPath.value)
         ? DigitalHumanAvatarStore.instance.cutoutRevision
         : 0;
     return AnimatedSwitcher(
@@ -313,20 +316,32 @@ class _DigitalHumanAvatarVisualState extends State<DigitalHumanAvatarVisual> {
     );
   }
 
-  /// 静态层当前该显示的路径（优先级见 [_staticFallback]）。
+  /// 静态层当前该显示的路径（2026-12-07 重排优先级）：
+  ///
+  /// - 服务没开（实时层不挂载、无同构图诉求）：优先**端上高清抠图**——
+  ///   服务端 cutout 是 512×512 渲染帧抠的，电脑端大面板放大后很糊
+  ///   （用户反馈）；端上版是 1024 全图，清晰度高一个档次。
+  /// - 服务开了：优先服务端 cutout（与实时层同构图，衔接零跳变）；
+  ///   服务端版还没拉到时端上高清版也比原图强。
+  /// - 再退：历史抠图 → 原图（端上抠好自动切走）→ null。
   String? _staticPath(
     String? cutoutPath,
     String? historyCutoutPath,
     String? customPath,
   ) {
+    final DigitalHumanAvatarStore store = DigitalHumanAvatarStore.instance;
+    final String? local = store.localCutoutPath.value;
+    final bool liveConfigured = DigitalHumanRtcView.globallyEnabled;
+    final bool hasLocal = local != null && File(local).existsSync();
+    if (!liveConfigured && hasLocal) return local;
     if (cutoutPath != null && File(cutoutPath).existsSync()) return cutoutPath;
+    if (hasLocal) return local;
     if (historyCutoutPath != null && File(historyCutoutPath).existsSync()) {
       return historyCutoutPath;
     }
     // 原图过渡：当前头像优先，其次最近一张历史原图。先让头像出来，
     // 抠图结果落盘后 store 推送新的 cutoutPath，这里自动切走。
-    final String? rawPath =
-        customPath ?? DigitalHumanAvatarStore.instance.fallbackSourcePath.value;
+    final String? rawPath = customPath ?? store.fallbackSourcePath.value;
     if (rawPath != null && File(rawPath).existsSync()) return rawPath;
     return null;
   }

@@ -20,11 +20,28 @@ class FrameInput {
 }
 
 class FramePixels {
-  const FramePixels(this.rgba, this.width, this.height, this.brightness);
+  const FramePixels(
+    this.rgba,
+    this.width,
+    this.height,
+    this.brightness, {
+    this.contrast = 0.2,
+    this.saturation = 0.3,
+    this.warmth = 0,
+  });
   final Uint8List rgba;
   final int width;
   final int height;
   final double brightness;
+
+  /// Luma standard deviation in 0..1, used by the live film preview.
+  final double contrast;
+
+  /// Mean chroma in 0..1.
+  final double saturation;
+
+  /// Red minus blue cast, positive means warm.
+  final double warmth;
 }
 
 FramePixels? convertCameraFrame(FrameInput input) {
@@ -60,6 +77,9 @@ FramePixels? convertCameraFrame(FrameInput input) {
   final int outHeight = quarter ? width : height;
   final Uint8List rgba = Uint8List(outWidth * outHeight * 4);
   double lumaSum = 0;
+  double lumaSqSum = 0;
+  double satSum = 0;
+  double warmthSum = 0;
   int read(int plane, int row, int column, [int channel = 0]) {
     final int index = row * input.rowStrides[plane] +
         column * input.pixelStrides[plane] +
@@ -95,9 +115,26 @@ FramePixels? convertCameraFrame(FrameInput input) {
       rgba[offset + 1] = g;
       rgba[offset + 2] = b;
       rgba[offset + 3] = 255;
-      lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      final double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      lumaSum += luma;
+      lumaSqSum += luma * luma;
+      final int maxChannel = math.max(r, math.max(g, b));
+      final int minChannel = math.min(r, math.min(g, b));
+      if (maxChannel > 0) satSum += (maxChannel - minChannel) / maxChannel;
+      warmthSum += (r - b) / 255;
     }
   }
+  final int count = math.max(1, width * height);
+  final double mean = lumaSum / count;
+  final double variance =
+      math.max(0, lumaSqSum / count - mean * mean);
   return FramePixels(
-      rgba, outWidth, outHeight, lumaSum / (width * height * 255));
+    rgba,
+    outWidth,
+    outHeight,
+    (mean / 255).clamp(0.0, 1.0),
+    contrast: (math.sqrt(variance) / 255).clamp(0.0, 1.0),
+    saturation: (satSum / count).clamp(0.0, 1.0),
+    warmth: (warmthSum / count).clamp(-1.0, 1.0),
+  );
 }

@@ -4,12 +4,22 @@ class SceneSignals {
     this.backlit = false,
     this.motionLevel = 0,
     this.subjectOccluded = false,
+    this.contrast = 0.2,
+    this.saturation = 0.3,
+    this.warmth = 0,
   });
 
   final double brightness;
   final bool backlit;
   final double motionLevel;
   final bool subjectOccluded;
+
+  /// Frame statistics used by the live film preview. They come from the same
+  /// 384px frame the vision pipeline already converts, so the preview matrix
+  /// costs nothing extra.
+  final double contrast;
+  final double saturation;
+  final double warmth;
 }
 
 /// How much a lighting problem costs the shot.
