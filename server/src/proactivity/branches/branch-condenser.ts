@@ -10,7 +10,7 @@
 //  - 每日调用熔断（BRANCH_MAX_CONDENSE_PER_DAY，默认 20）
 //  - 8s 超时 / 任何失败 / 输出异常 → 确定性模板兜底（上报永不因 LLM 失败而中断）
 //  - BRANCH_CONDENSE_LLM=0 一键关闭（全模板模式）
-//  - 模型钉位：BRANCH_CONDENSE_MODEL > PROACTIVITY_MODEL > provider 默认
+//  - 模型钉位：显式钉位只在 model-pins.ts 一处读取（默认不钉，跟随 actor 主模型）
 //
 // 设计红线：本器是入站信号处理器，只加工"要上报的内容"；绝不碰对话正文与已流式
 // 输出（已流式即定稿）。
@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 
 import type { ExternalChatProvider } from "../../external-model/types.js";
 import type { BranchSignal } from "./branch-types.js";
+import { proactivityModelPin } from "../model-pins.js";
 
 const SYSTEM_PROMPT = `你是信息流的精简器。输入一段刚到达的原始内容，输出 JSON（不要 markdown 代码块、不要解释）：
 {"delta":"一句话摘要，≤60字，保留人名/时间/金额/事件等硬信息","salience":"low|medium|high","entities":["出现的实体词"]}
@@ -26,8 +27,8 @@ salience 判定：需要用户马上知道=high；有用但不急=medium；背�
 const SIGNAL_MAX = 300;
 
 export type BranchCondenserDeps = {
-  /** 外部模型（晚绑定；null/未启用 = 全模板模式） */
-  chat: () => ExternalChatProvider | null;
+  /** chat provider（晚绑定：按 actorId 取，BYOK 优先、无绑定回落平台；null = 全模板模式） */
+  chat: (actorId?: string | null) => ExternalChatProvider | null;
   /** 测试注入 */
   nowFn?: () => number;
   timeoutMs?: number;
@@ -53,11 +54,11 @@ export class BranchCondenser {
     this.cap = Number.isFinite(n) && n > 0 ? n : 20;
   }
 
-  /** LLM 精简是否可用（kill switch / provider / 熔断） */
-  isEnabled(): boolean {
+  /** LLM 精简是否可用（kill switch / provider / 熔断）。诊断面不带 actor 时按平台口径。 */
+  isEnabled(actorId?: string | null): boolean {
     if (process.env.BRANCH_CONDENSE_LLM === "0") return false;
     if (this.callsToday >= this.cap) return false;
-    return this.deps.chat()?.isEnabled() === true;
+    return this.deps.chat(actorId)?.isEnabled() === true;
   }
 
   stats(): CondenseStats {
@@ -106,7 +107,7 @@ export class BranchCondenser {
         text: input.text,
         payload: input.payload,
       });
-    if (!this.isEnabled()) {
+    if (!this.isEnabled(input.sessionId)) {
       this.lastUsedLlm = false;
       this.lastFallback = process.env.BRANCH_CONDENSE_LLM === "0" ? "kill_switch" : "cap_or_no_provider";
       return fallback();
@@ -117,12 +118,13 @@ export class BranchCondenser {
       return fallback();
     }
 
-    const chat = this.deps.chat();
+    const chat = this.deps.chat(input.sessionId);
     if (!chat) {
       this.lastUsedLlm = false;
       return fallback();
     }
     const userPrompt = `来源树枝：${input.branchId}\n原始内容：\n${text}`;
+    const modelPin = proactivityModelPin("condense");
     try {
       let full = "";
       await this.withTimeout(
@@ -139,11 +141,7 @@ export class BranchCondenser {
             disableThinking: true,
             maxThreadMessages: 0,
             auditStage: "branch_condense",
-            ...(process.env.BRANCH_CONDENSE_MODEL
-              ? { modelOverride: process.env.BRANCH_CONDENSE_MODEL }
-              : process.env.PROACTIVITY_MODEL
-                ? { modelOverride: process.env.PROACTIVITY_MODEL }
-                : {}),
+            ...(modelPin ? { modelOverride: modelPin } : {}),
           },
         ),
       );

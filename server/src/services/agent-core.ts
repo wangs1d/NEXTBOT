@@ -140,6 +140,10 @@ import type {
 } from "../external-model/types.js";
 import type { ActorModelBindingStore } from "../external-model/actor-model-bindings.js";
 import {
+  createChatProviderResolver,
+  type ChatProviderResolver,
+} from "../external-model/chat-provider-resolver.js";
+import {
   isApologyStyleFallback,
   FALLBACK_TEXT_BACKGROUND_FAILED,
   buildTaskFailureNotice,
@@ -377,6 +381,8 @@ export class AgentCore {
    * 用户对话轮优先走 actor 绑定的自有 provider，无绑定回落运营方 externalChat。
    */
   private actorModelBindings: ActorModelBindingStore | null = null;
+  /** 统一 chat 模型出口（BYOK 优先、无绑定回落平台）——与主动性模块共用同一实现 */
+  private chatResolver: ChatProviderResolver | null = null;
   private phoneBridgeCoordinator: PhoneBridgeCoordinator | null = null;
   private locationCoordinator: LocationCoordinator | null = null;
   private locationHistory: LocationHistoryService | null = null;
@@ -464,20 +470,20 @@ export class AgentCore {
   /** 注入按 actor 的用户自有模型绑定仓（云端连接版 BYOK；bootstrap 装配）。 */
   setActorModelBindings(store: ActorModelBindingStore): void {
     this.actorModelBindings = store;
+    this.chatResolver = null; // 绑定仓换了重解析器
   }
 
   /**
-   * 该 actor 本轮应使用的对话 provider：绑定了用户自有模型（BYOK）则用之，
-   * 否则回落全局 externalChat（运营方配置）。仅用户轮调用点使用；
-   * TurnFinalizer / AgentTaskOrchestrator 等旁路保持运营方 provider。
+   * 该 actor 本轮应使用的 chat provider：BYOK 优先、无绑定回落运营方 externalChat。
+   * 单一实现在 external-model/chat-provider-resolver.ts——主动性各模块（情报判定 /
+   * 成稿 / 主动开口 / 分支浓缩）与用户轮共用同一个出口，归属不再分裂。
    */
   private chatProviderFor(actorId: string): ExternalChatProvider | null {
-    const byok = this.actorModelBindings?.get(actorId) ?? null;
-    if (byok && byok.isEnabled()) return byok;
-    // 落盘里存着他的 key 却取不出 provider（主密钥轮换/密文损坏）= 配置坏了：
-    // 这种情况不用运营方 provider 顶上去，钱是他的额度，宁可这一轮明确跑不了
-    if (byok || this.actorModelBindings?.hasStoredKey(actorId)) return null;
-    return this.externalChat;
+    this.chatResolver ??= createChatProviderResolver({
+      bindings: () => this.actorModelBindings,
+      fallback: () => this.externalChat,
+    });
+    return this.chatResolver(actorId);
   }
 
   /** 在 bootstrap 注册手机桥接后注入，用于按轮检测手机是否在线。 */

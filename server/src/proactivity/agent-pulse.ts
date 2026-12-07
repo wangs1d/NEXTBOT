@@ -151,7 +151,7 @@ export type AgentPulseDeps = {
    *  可返回 Promise：画像读取是异步的（闲聊需要「他是谁」这类素材）。 */
   aggregate: (actorId: string) => PulseAggregate | null | Promise<PulseAggregate | null>;
   /** agent 审阅（单次小 LLM 调用；未注入 = 功能关闭） */
-  llmComplete?: (prompt: string) => Promise<string>;
+  llmComplete?: (prompt: string, actorId: string) => Promise<string>;
   /** Production path: persist raw deltas into the shared batch, without a local LLM/polish.
    *  返回实际递进评审队列的条数（0 = 材料全空，这次机会不算用掉）。 */
   intakeAggregate?: (actorId: string, aggregate: PulseAggregate, opportunity: { socialPath: boolean; at: number }) => number;
@@ -772,7 +772,7 @@ export class AgentPulseService {
     let raw: string | null = null;
     try {
       raw = await Promise.race([
-        this.deps.llmComplete!(prompt),
+        this.deps.llmComplete!(prompt, actorId),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), REVIEW_TIMEOUT_MS)),
       ]);
     } catch (err) {

@@ -93,14 +93,15 @@ function clampConfidence(v: number): number {
  *   - 每条 template 必须包含 {A} 和 {B} 占位符，否则丢弃
  */
 export class LLMRuleInducer {
-  private readonly chatProvider: ExternalChatProvider | null;
+  private readonly chatFor: ((actorId?: string) => ExternalChatProvider | null) | null;
   /** 会话 id 计数器（每次调用递增，避免会话串扰） */
   private sessionCounter = 0;
 
   constructor(opts: {
-    chatProvider?: ExternalChatProvider | null;
+    /** chat provider 解析（按 actorId：BYOK 优先、无绑定回落平台） */
+    chatFor?: ((actorId?: string) => ExternalChatProvider | null) | null;
   }) {
-    this.chatProvider = opts.chatProvider ?? null;
+    this.chatFor = opts.chatFor ?? null;
   }
 
   /**
@@ -113,9 +114,11 @@ export class LLMRuleInducer {
   async induceRules(
     coOccurrencePairs: Array<{ tagA: string; tagB: string; count: number }>,
     relatedNodes: Array<{ summary: string; keywords?: string[] }>,
+    actorId?: string,
   ): Promise<LLMInducedRule[]> {
-    // chatProvider 不可用 → 直接降级返回空数组
-    if (!this.chatProvider || !this.chatProvider.isEnabled()) {
+    // provider 不可用 → 直接降级返回空数组
+    const chatProvider = this.chatFor?.(actorId) ?? null;
+    if (!chatProvider || !chatProvider.isEnabled()) {
       return [];
     }
     // 无候选共现对 → 无需调 LLM
@@ -133,7 +136,7 @@ export class LLMRuleInducer {
     let streamedText = "";
     let finalText = "";
     try {
-      finalText = await this.chatProvider.streamCompletion(
+      finalText = await chatProvider.streamCompletion(
         sessionId,
         { text: userPrompt },
         (delta) => {

@@ -23,6 +23,7 @@
 // PROACTIVITY_PHRASE_MIN_IMPORTANCE，默认 high——低优提醒不值得花润色）/
 // 超时（默认 8s）。任何失败静默回退 fallback，表达永不因 LLM 失败而中断。
 import type { ExternalChatProvider } from "../external-model/types.js";
+import { proactivityModelPin } from "./model-pins.js";
 
 /** 档位：light = 必达润色（不否决）；full = 先做事再开口（调用方持工具循环） */
 export type SpeechTier = "light" | "full";
@@ -47,8 +48,11 @@ export type SpeechRequest = {
 };
 
 export type SpeechHubDeps = {
-  /** 外部模型（晚绑定：bootstrap 运行期取值；null/未启用 = 全模板模式） */
-  chat: () => ExternalChatProvider | null;
+  /**
+   * chat provider（晚绑定：按 actorId 取——BYOK 优先、无绑定回落平台）。
+   * 主动说的这句话和对话里说的话必须同一副嗓子、同一份额度，故与用户轮同源。
+   */
+  chat: (actorId?: string | null) => ExternalChatProvider | null;
   dataPath: string;
   /**
    * 人格正文（agent/SOUL.md → soul-store.buildPersonaPrompt），与主对话同字节。晚绑定。
@@ -136,11 +140,11 @@ export class SpeechHub {
     this.cap = Number.isFinite(n) && n > 0 ? n : 30;
   }
 
-  /** LLM 话术是否可用（kill switch / provider / 熔断） */
-  isEnabled(): boolean {
+  /** LLM 话术是否可用（kill switch / provider / 熔断）。诊断面不带 actor 时按平台口径。 */
+  isEnabled(actorId?: string | null): boolean {
     if (process.env.PROACTIVITY_PHRASE_LLM === "0") return false;
     if (this.callsToday >= this.cap) return false;
-    return this.deps.chat()?.isEnabled() === true;
+    return this.deps.chat(actorId)?.isEnabled() === true;
   }
 
   stats(): SpeechStats {
@@ -206,7 +210,7 @@ export class SpeechHub {
    * 数据段/结构要求复杂的调用方走此口——人格与纪律仍单点，任务文本留在 user 轮。
    */
   async speakRaw(req: SpeechRequest & { userPrompt: string }): Promise<string> {
-    if (!this.isEnabled()) {
+    if (!this.isEnabled(req.sessionId)) {
       this.lastFallback =
         process.env.PROACTIVITY_PHRASE_LLM === "0" ? "kill_switch" : "cap_or_no_provider";
       return req.fallback;
@@ -219,8 +223,9 @@ export class SpeechHub {
         return req.fallback;
       }
     }
-    const chat = this.deps.chat();
+    const chat = this.deps.chat(req.sessionId);
     if (!chat) return req.fallback;
+    const modelPin = proactivityModelPin("phrase");
     let systemPrompt: string;
     try {
       systemPrompt = await this.buildSystemPrompt({
@@ -250,11 +255,7 @@ export class SpeechHub {
             // 块装配结果（人格 + 通用纪律 + 画像）由此注入 system
             systemPromptOverride: systemPrompt,
             auditStage: "proactive_phrase",
-            ...(process.env.PROACTIVITY_PHRASE_MODEL
-              ? { modelOverride: process.env.PROACTIVITY_PHRASE_MODEL }
-              : process.env.PROACTIVITY_MODEL
-                ? { modelOverride: process.env.PROACTIVITY_MODEL }
-                : {}),
+            ...(modelPin ? { modelOverride: modelPin } : {}),
           },
         ),
       );

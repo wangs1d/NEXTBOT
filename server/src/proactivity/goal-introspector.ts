@@ -202,7 +202,7 @@ export class GoalIntrospector {
       const steps = planStepsOf(goal);
       if (steps.length === 0) continue;
       budget -= 1;
-      const res = await verifyGoal({ title: goal.title, successCriteria: goal.successCriteria, steps }, semantic);
+      const res = await verifyGoal({ title: goal.title, successCriteria: goal.successCriteria, steps }, semantic, actorId);
       if (res?.mode !== "semantic" || res.verdict !== "met") continue;
       this.deps.goalBoard.setVerdict(goal.goalId, "met", res.note, {
         body: `「${goal.title}」我复核过了：${res.note}`,

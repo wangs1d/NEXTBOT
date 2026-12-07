@@ -118,7 +118,8 @@ export interface IngestCommitResult {
 export interface IngestServiceOptions {
   /** 统一时间源（铁律：禁 Date.now()） */
   now?: () => Date;
-  chat?: IngestChatLike | null;
+  /** chat provider 解析（按 actorId：BYOK 优先、无绑定回落平台）——非结构化正文抽取用 */
+  chat?: ((actorId?: string) => IngestChatLike | null) | null;
   visionExtract?: IngestVisionExtract | null;
   /** 数据根目录，缺省 <cwd>/data/ingest */
   rootDir?: string;
@@ -253,7 +254,7 @@ export class IngestService {
         break;
       default:
         result = await extractProse(text, {
-          chat: this.opts.chat ?? null,
+          chat: this.opts.chat?.(input.actorId) ?? null,
           now,
           hint: payload.hint,
           sessionId: input.sessionId ?? `ingest:${safeActorDir(input.actorId)}`,
@@ -457,7 +458,7 @@ export class IngestService {
   /** 供装配层判断能力是否可用（入口页据此显示"能不能读图"）。 */
   capability(): { llm: boolean; vision: boolean } {
     return {
-      llm: Boolean(this.opts.chat?.isEnabled?.()),
+      llm: Boolean(this.opts.chat?.(undefined)?.isEnabled?.()),
       vision: Boolean(this.opts.visionExtract),
     };
   }

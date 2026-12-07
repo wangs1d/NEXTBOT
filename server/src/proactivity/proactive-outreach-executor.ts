@@ -106,7 +106,8 @@ export function extractChatTopics(
  * 执行时（信号到达后）才取值，避免创建执行器时捕获到 null。
  */
 export type ProactiveOutreachDeps = {
-  externalChat: () => ExternalChatProvider | null;
+  /** chat provider（按 actorId 取：BYOK 优先、无绑定回落平台）——主动外呼与用户轮同一份额度与嗓子 */
+  externalChat: (actorId: string) => ExternalChatProvider | null;
   toolRegistry: ToolRegistry;
   brainCenter: () => BrainCenter | null;
   /**
@@ -238,7 +239,7 @@ export function createProactiveOutreachExecutor(
     }
 
     const brainCenter = deps.brainCenter();
-    const externalChat = deps.externalChat();
+    const externalChat = deps.externalChat(signal.actorId);
 
     // 1. 调 LLM 生成话术（启用 function calling，LLM 可自主调工具做事）
     let message = "";

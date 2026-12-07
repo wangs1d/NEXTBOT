@@ -30,6 +30,8 @@ export type VerifyInput = {
 
 export type SemanticVerifier = (
   input: VerifyInput,
+  /** 谁的目标谁付钱：语义终审按 actorId 取 provider（BYOK 优先），与用户轮同一出口 */
+  actorId?: string,
 ) => Promise<{ verdict: GoalVerdict; note: string } | null> | { verdict: GoalVerdict; note: string } | null;
 
 export type VerifyResult = {
@@ -109,11 +111,12 @@ export function verifyDeterministic(input: VerifyInput): VerifyResult | null {
 export async function verifyGoal(
   input: VerifyInput,
   semantic?: SemanticVerifier | null,
+  actorId?: string,
 ): Promise<VerifyResult | null> {
   const deterministic = verifyDeterministic(input);
   if (!semantic || !input.successCriteria) return deterministic;
   try {
-    const semanticResult = await semantic(input);
+    const semanticResult = await semantic(input, actorId);
     if (!semanticResult) return deterministic;
     return { ...semanticResult, mode: "semantic" };
   } catch {

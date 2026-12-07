@@ -18,6 +18,10 @@ import type { BrainDecisionAction } from "./types.js";
 import { createExternalChatProviderFromEnv } from "../external-model/index.js";
 import type { ExternalChatProvider } from "../external-model/types.js";
 
+/** chat provider 解析（按 actorId：BYOK 优先、无绑定回落平台）；缺省按环境新建 */
+type ChatFor = (actorId?: string) => ExternalChatProvider | null;
+const envChatFor: ChatFor = () => createExternalChatProviderFromEnv();
+
 // ============================================================
 // EndToEndDecisionMaker 默认实现
 // ============================================================
@@ -30,7 +34,7 @@ import type { ExternalChatProvider } from "../external-model/types.js";
  *   - 支持环境控制动作输出（calendar）
  *   - LLM 失败 → speak=false 兜底
  */
-export function createDefaultEndToEndDecisionMaker(): EndToEndDecisionMaker {
+export function createDefaultEndToEndDecisionMaker(chatFor: ChatFor = envChatFor): EndToEndDecisionMaker {
   return {
     async decide(signal, ctx) {
       const memBrief = ctx.recentMemories.map((m) => `- ${m.content}`).join("\n").slice(0, 800) || "（无）";
@@ -57,7 +61,7 @@ export function createDefaultEndToEndDecisionMaker(): EndToEndDecisionMaker {
         `actions 可为空数组。仅在信号明显匹配工具场景时才填。`;
       let raw = "";
       try {
-        const provider = createExternalChatProviderFromEnv();
+        const provider = chatFor(signal.actorId);
         if (!provider) throw new Error("no_chat_provider");
         await provider.streamCompletion(
           `e2e-proaction:${signal.actorId}:${Date.now()}`,
@@ -109,7 +113,7 @@ export function createDefaultEndToEndDecisionMaker(): EndToEndDecisionMaker {
  *   - 边界情况（步骤数>阈值但规则未命中委派关键词）时调 LLM 做语义判断
  *   - LLM 失败 → 抛错（由调用方降级到纯规则 shouldDelegate）
  */
-export function createDefaultDelegateJudge(): DelegateJudge {
+export function createDefaultDelegateJudge(chatFor: ChatFor = envChatFor): DelegateJudge {
   return {
     async judge(params) {
       const { userMessage, ruleHint } = params;
@@ -130,7 +134,7 @@ export function createDefaultDelegateJudge(): DelegateJudge {
         `只输出 JSON：{"delegate": true/false, "agentType": "tech|info|life或null", "reason": "简短理由", "confidence": 0.0-1.0}`;
       let raw = "";
       try {
-        const provider = createExternalChatProviderFromEnv();
+        const provider = chatFor(params.actorId ?? "default");
         if (!provider) throw new Error("no_chat_provider");
         await provider.streamCompletion(
           `delegate-judge:${params.actorId ?? "default"}:${Date.now()}`,
@@ -190,10 +194,10 @@ export interface DecisionMakerSet {
  * 主模型/recap 从短期记忆上下文即可把握话题；实测每轮恒定 2s 超时且空输出）。
  */
 export function createDecisionMakersFromEnv(
-  _externalChat?: ExternalChatProvider | null,
+  chatFor: ChatFor = envChatFor,
 ): DecisionMakerSet {
   return {
-    endToEndMaker: createDefaultEndToEndDecisionMaker(),
-    delegateJudge: createDefaultDelegateJudge(),
+    endToEndMaker: createDefaultEndToEndDecisionMaker(chatFor),
+    delegateJudge: createDefaultDelegateJudge(chatFor),
   };
 }

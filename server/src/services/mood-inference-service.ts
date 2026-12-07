@@ -40,7 +40,8 @@ export type MoodCareDecision =
   | { shouldCare: false };
 
 export type MoodInferenceServiceDeps = {
-  externalChat: ExternalChatProvider | null;
+  /** chat provider（按 actorId 取：BYOK 优先、无绑定回落平台；与用户轮同一出口） */
+  chat: (actorId?: string | null) => ExternalChatProvider | null;
   /** Path to JSONL persistence file. If null, persistence is disabled. */
   persistFilePath?: string | null;
   /** Optional logger */
@@ -63,7 +64,7 @@ export class MoodInferenceService {
   private readonly maxQueueSize = 1000;
   private loaded = false;
 
-  constructor(private readonly deps: MoodInferenceServiceDeps = { externalChat: null }) {}
+  constructor(private readonly deps: MoodInferenceServiceDeps = { chat: () => null }) {}
 
   /** Load persisted inferences from JSONL file. Call once at startup. */
   async load(): Promise<void> {
@@ -281,7 +282,8 @@ export class MoodInferenceService {
    * 读取并写入 working memory 主题槽，仅在本调用未覆盖时才回退独立 TopicExtractor。
    */
   async analyzeMessage(sessionId: string, userMessage: string): Promise<MoodInference | null> {
-    if (!this.deps.externalChat || !this.deps.externalChat.isEnabled()) return null;
+    const moodChat = this.deps.chat(sessionId);
+    if (!moodChat || !moodChat.isEnabled()) return null;
     const text = userMessage.trim();
     if (!text) return null;
 
@@ -317,7 +319,7 @@ export class MoodInferenceService {
         return Number.isFinite(n) && n > 0 ? n : 2500;
       })();
       const result = await Promise.race([
-        this.deps.externalChat.streamCompletion(
+        moodChat.streamCompletion(
           `mood-inference:${sessionId}`,
           { text: prompt },
           () => {},

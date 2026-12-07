@@ -472,6 +472,7 @@ export class IntelService {
       shared = null;
     }
     return {
+      actorId,
       now,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
       presence: this.deps.presence.getPresence(actorId, now),

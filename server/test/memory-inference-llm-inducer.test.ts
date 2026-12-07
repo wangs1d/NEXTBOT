@@ -120,7 +120,7 @@ test("场景 A: LLM 归纳出因果规则（合法 JSON 解析）", async () => 
     ]);
   });
 
-  const inducer = new LLMRuleInducer({ chatProvider: mockProvider });
+  const inducer = new LLMRuleInducer({ chatFor: () => mockProvider });
   const rules = await inducer.induceRules(
     [{ tagA: "拼多多", tagB: "加群", count: 3 }],
     [{ summary: "朋友让加群帮他点拼多多助力", keywords: ["拼多多", "加群"] }],
@@ -148,7 +148,7 @@ test("场景 A: LLM 归纳出因果规则（合法 JSON 解析）", async () => 
 // ============================================================
 
 test("场景 B: chatProvider 不可用时降级返回空数组", async () => {
-  const inducer = new LLMRuleInducer({ chatProvider: null });
+  const inducer = new LLMRuleInducer({ chatFor: null });
   const rules = await inducer.induceRules(
     [{ tagA: "拼多多", tagB: "加群", count: 3 }],
     [{ summary: "朋友让加群帮他点拼多多助力" }],
@@ -167,7 +167,7 @@ test("场景 C: LLM 输出非 JSON 文本时降级返回空数组", async () => 
     return "这不是 JSON，只是普通的自然语言对话回复，无法解析。";
   });
 
-  const inducer = new LLMRuleInducer({ chatProvider: mockProvider });
+  const inducer = new LLMRuleInducer({ chatFor: () => mockProvider });
   const rules = await inducer.induceRules(
     [{ tagA: "拼多多", tagB: "加群", count: 3 }],
     [{ summary: "朋友让加群帮他点拼多多助力" }],
@@ -202,7 +202,7 @@ test("场景 D: LLM 输出规则 template 完整句子和占位符两种模式�
     ]);
   });
 
-  const inducer = new LLMRuleInducer({ chatProvider: mockProvider });
+  const inducer = new LLMRuleInducer({ chatFor: () => mockProvider });
   const rules = await inducer.induceRules(
     [
       { tagA: "拼多多", tagB: "加群", count: 3 },
@@ -279,7 +279,7 @@ test("场景 E: RuleLearner + LLMInducer 集成（学到的 template 是因果�
     ]);
   });
 
-  const llmInducer = new LLMRuleInducer({ chatProvider: mockProvider });
+  const llmInducer = new LLMRuleInducer({ chatFor: () => mockProvider });
   const humanLike = makeMockHumanLike(nodes);
   const engine = new MemoryInferenceEngine({ humanLike });
   const learner = new RuleLearner({
@@ -358,7 +358,7 @@ test("场景 F: 端到端拼多多推理（学规则 → 推理 → 结论包含
     ]);
   });
 
-  const llmInducer = new LLMRuleInducer({ chatProvider: mockProvider });
+  const llmInducer = new LLMRuleInducer({ chatFor: () => mockProvider });
   const humanLike = makeMockHumanLike(nodes);
   const engine = new MemoryInferenceEngine({ humanLike });
   const learner = new RuleLearner({

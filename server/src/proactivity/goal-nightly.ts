@@ -189,12 +189,15 @@ export class GoalNightlyJob {
  * 纪律：只做**终审**（每夜 ≤5 个），失败/解析不出/模型不可用 → null，
  * 由 goal-verifier 回落到确定性结论——验收器故障绝不把办成的事判死。
  */
-export function createGoalSemanticVerifier(chat: ExternalChatProvider): (input: {
+export function createGoalSemanticVerifier(
+  chatFor: (actorId?: string) => ExternalChatProvider | null,
+): (input: {
   title: string;
   successCriteria?: string;
   steps: Array<{ title: string; status: string; note?: string }>;
-}) => Promise<{ verdict: "met" | "partial" | "failed"; note: string } | null> {
-  return async (input) => {
+}, actorId?: string) => Promise<{ verdict: "met" | "partial" | "failed"; note: string } | null> {
+  return async (input, actorId) => {
+    const chat = chatFor(actorId);
     if (!chat?.isEnabled?.()) return null;
     const prompt = [
       "你是目标验收员。判断下面这个生活目标有没有真正达成，只输出一行 JSON，不要解释。",

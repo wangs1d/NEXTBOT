@@ -55,7 +55,7 @@ import type { WatchTaskWatcher } from "./branches/watch-tasks.js";
 import { WatchTaskWatcher as WatchTaskWatcherImpl } from "./branches/watch-tasks.js";
 import type { ScheduleAssertionStore } from "./branches/schedule-assertion-store.js";
 import type { WatchTaskStore } from "./branches/watch-tasks.js";
-import type { MutableExternalChatProvider } from "../external-model/index.js";
+import type { ExternalChatProvider } from "../external-model/index.js";
 import type { ProactiveProposal } from "./pipeline-types.js";
 import { isPulseTaskCandidate } from "./agent-pulse.js";
 
@@ -417,8 +417,8 @@ function attachDeliveryLayer(executor: MappingExecutor, deps: DeliveryLayerDeps,
 export interface BranchesLayerDeps {
   /** 配置落盘目录（原 getDataDir()：branches.json 写 dataDir/proactivity/） */
   dataDir: () => string;
-  /** 外部聊天宿主（L3 精简器的 LLM 供给；未启用时精简器全模板兜底） */
-  externalChat: MutableExternalChatProvider;
+  /** chat provider 解析（按 actorId 取：BYOK 优先、无绑定回落平台；与用户轮同一出口） */
+  chatFor: (actorId: string) => ExternalChatProvider | null;
   scheduleAssertionStore: ScheduleAssertionStore;
   watchTaskStore: WatchTaskStore;
   scheduleTasks: ScheduleTaskService;
@@ -453,7 +453,7 @@ export function createBranchesLayer(deps: BranchesLayerDeps): BranchesLayer {
   // L3 精简器（Phase 2）：挂在注册表统一编排入口（ingest），按树枝配置决定
   // 是否花 LLM；全模板兜底。熔断/kill switch 与 SpeechHub 同纪律。
   const branchCondenser = new BranchCondenserImpl({
-    chat: () => (deps.externalChat?.isEnabled() ? deps.externalChat : null),
+    chat: (actorId) => (actorId ? deps.chatFor(actorId) : null),
   });
   branchRegistry.attachCondenser(branchCondenser);
   console.log(

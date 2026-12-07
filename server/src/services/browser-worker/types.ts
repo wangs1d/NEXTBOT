@@ -157,6 +157,8 @@ export interface BrowserWorkerDecisionResult {
 /** 决策脑：把「目标 + 观察 + 历史」变成「下一步动作」。 */
 export interface BrowserWorkerBrain {
   decide(input: {
+    /** 谁的任务谁付钱：决策脑按 actorId 取 provider（BYOK 优先），与用户轮同一出口 */
+    actorId?: string;
     goal: string;
     step: number;
     maxSteps: number;

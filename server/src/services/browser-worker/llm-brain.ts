@@ -18,7 +18,8 @@ import { BROWSER_WORKER_SYSTEM_PROMPT, buildWorkerStepPrompt, estimateTokens, pa
 import type { BrowserWorkerBrain, BrowserWorkerDecisionResult, WorkerObservation, WorkerStep } from "./types.js";
 
 export interface LlmBrowserBrainOptions {
-  provider: ExternalChatProvider;
+  /** chat provider 解析（按 actorId：BYOK 优先、无绑定回落平台） */
+  provider: (actorId?: string) => ExternalChatProvider | null;
   /** 覆盖模型名（缺省按 MINI 档路由）。 */
   modelOverride?: string;
   /** 注入点：测试可替换 provider 调用。 */
@@ -32,31 +33,37 @@ export function createLlmBrowserBrain(options: LlmBrowserBrainOptions): BrowserW
   const { provider } = options;
   const modelOverride = options.modelOverride ?? buildModelOverrideOpts(TaskTier.MINI).modelOverride;
 
-  const complete =
-    options.complete ??
-    (async ({ system, user, sessionId }: { system: string; user: string; sessionId: string }) => {
-      if (!provider.isEnabled()) throw new Error("模型服务未启用");
-      let text = "";
-      await provider.streamCompletion(
-        sessionId,
-        { text: user },
-        (delta) => {
-          text += delta;
-        },
-        undefined,
-        {
-          systemPromptOverride: system,
-          ephemeralTurn: true,
-          maxThreadMessages: 2,
-          auditStage: "browser_worker",
-          ...(modelOverride ? { modelOverride } : {}),
-        },
-      );
-      return text;
-    });
+  /** 单步决策调用：注入点优先（测试），否则走该 actor 的 provider */
+  async function runComplete(
+    chat: ExternalChatProvider | null,
+    system: string,
+    user: string,
+    sessionId: string,
+  ): Promise<string> {
+    if (options.complete) return options.complete({ system, user, sessionId });
+    if (!chat?.isEnabled()) throw new Error("模型服务未启用（该账号的 provider 不可用）");
+    let text = "";
+    await chat.streamCompletion(
+      sessionId,
+      { text: user },
+      (delta) => {
+        text += delta;
+      },
+      undefined,
+      {
+        systemPromptOverride: system,
+        ephemeralTurn: true,
+        maxThreadMessages: 2,
+        auditStage: "browser_worker",
+        ...(modelOverride ? { modelOverride } : {}),
+      },
+    );
+    return text;
+  }
 
   return {
     async decide(input: {
+      actorId?: string;
       goal: string;
       step: number;
       maxSteps: number;
@@ -68,13 +75,14 @@ export function createLlmBrowserBrain(options: LlmBrowserBrainOptions): BrowserW
       correction?: string;
     }): Promise<BrowserWorkerDecisionResult> {
       const user = buildWorkerStepPrompt(input);
+      const brainChat = provider(input.actorId);
       const sessionId = `browser-worker:${randomUUID()}`;
       const usage = { calls: 0, inputTokens: 0, outputTokens: 0 };
 
       const attempt = async (promptText: string): Promise<{ decision: ReturnType<typeof parseWorkerDecision>; raw: string }> => {
         usage.calls += 1;
         usage.inputTokens += estimateTokens(promptText) + estimateTokens(BROWSER_WORKER_SYSTEM_PROMPT);
-        const raw = await complete({ system: BROWSER_WORKER_SYSTEM_PROMPT, user: promptText, sessionId });
+        const raw = await runComplete(brainChat, BROWSER_WORKER_SYSTEM_PROMPT, promptText, sessionId);
         usage.outputTokens += estimateTokens(raw);
         return { decision: parseWorkerDecision(raw), raw };
       };

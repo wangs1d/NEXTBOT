@@ -17,8 +17,8 @@ import { formatDistance, formatRelativeClock } from "./intel-time.js";
 import { sharedContextPromptLines } from "../context-snapshot.js";
 
 export type IntelJudgeDeps = {
-  /** 主聊天模型（晚绑定：运行期取；null/未启用 = 判断不可用） */
-  chat: () => ExternalChatProvider | null;
+  /** chat provider（晚绑定：按 actorId 取，BYOK 优先、无绑定回落平台） */
+  chat: (actorId: string) => ExternalChatProvider | null;
   timeoutMs?: number;
   /** 单次最多要求看详情的条数（防止把面板全量拉进上下文） */
   maxNeedDetail?: number;
@@ -183,8 +183,8 @@ export function createIntelJudge(deps: IntelJudgeDeps): IntelJudge {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxNeedDetail = deps.maxNeedDetail ?? DEFAULT_MAX_NEED_DETAIL;
   return async (input: IntelJudgeInput) => {
-    const chat = deps.chat();
-    if (!chat) throw new Error("主聊天模型未启用，判断暂缓");
+    const chat = deps.chat(input.actorId);
+    if (!chat) throw new Error("该账号的主聊天模型不可用，判断暂缓");
     const ids = new Set(input.lines.map((line) => line.id));
     let full = "";
     const call = chat.streamCompletion(

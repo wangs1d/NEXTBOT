@@ -11,7 +11,8 @@ import type {
 import { formatDistance, formatRelativeClock } from "./intel-time.js";
 
 export type IntelComposerDeps = {
-  chat: () => ExternalChatProvider | null;
+  /** chat provider（晚绑定：按 actorId 取，BYOK 优先、无绑定回落平台） */
+  chat: (actorId: string) => ExternalChatProvider | null;
   /** 人格（agent/SOUL.md）：说出口的话与主对话同一副嗓子 */
   personaPrompt?: (actorId: string) => string | null;
   timeoutMs?: number;
@@ -119,8 +120,8 @@ export function parseComposeOutput(raw: string, ids: Set<string>): IntelComposeR
 export function createIntelComposer(deps: IntelComposerDeps): IntelComposer {
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   return async (input: IntelComposeInput) => {
-    const chat = deps.chat();
-    if (!chat) throw new Error("主聊天模型未启用，成稿暂缓");
+    const chat = deps.chat(input.actorId);
+    if (!chat) throw new Error("该账号的主聊天模型不可用，成稿暂缓");
     const ids = new Set(input.items.map((it) => it.id));
     let full = "";
     const call = chat.streamCompletion(

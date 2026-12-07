@@ -140,6 +140,8 @@ export type IntelJudgeFeedback = {
 };
 
 export type IntelJudgeInput = {
+  /** 谁的活谁付钱：判定按 actor 取 provider（BYOK 优先），归属与用户轮一致 */
+  actorId: string;
   now: number;
   timezone: string;
   presence: "active" | "idle" | "offline";

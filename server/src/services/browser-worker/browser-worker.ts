@@ -169,6 +169,7 @@ export class BrowserWorker {
       let decideResult;
       try {
         decideResult = await this.deps.brain.decide({
+          actorId: req.actorId,
           goal: req.goal,
           step,
           maxSteps,

@@ -792,7 +792,8 @@ export class UserPersonalizationService {
 
   constructor(
     private readonly memory: AgentMemorySyncService | null,
-    private readonly externalChat: ExternalChatProvider | null = null,
+    /** chat provider 解析（按 actorId：BYOK 优先、无绑定回落平台）；null = 不做 LLM 画像精修 */
+    private readonly chatFor: ((actorId: string) => ExternalChatProvider | null) | null = null,
   ) {
     this.personalityAdjuster = new PersonalityAdjuster();
   }
@@ -1542,7 +1543,8 @@ export class UserPersonalizationService {
   }
 
   private async refineProfileWithLlm(actorId: string, latestUserText: string, currentMd: string): Promise<void> {
-    if (!this.externalChat?.isEnabled()) return;
+    const profileChat = this.chatFor?.(actorId) ?? null;
+    if (!profileChat?.isEnabled()) return;
     const mood = dominantRecentEmotion(this.loadEmotionState(actorId).recent);
     const prompt = [
       "你是用户画像整理助手。根据现有 USER_PROFILE.md 与用户最近一句话，输出更新后的完整 Markdown。",
@@ -1554,7 +1556,7 @@ export class UserPersonalizationService {
       currentMd.slice(-4000),
     ].join("\n");
     let out = "";
-    await this.externalChat.streamCompletion(
+    await profileChat.streamCompletion(
       `profile-refine:${actorId}:${Date.now()}`,
       { text: prompt },
       (delta) => {

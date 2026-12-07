@@ -299,6 +299,7 @@ export class RuleLearner {
         const inducedRules = await this.llmInducer.induceRules(
           filteredCandidates.slice(0, 10),
           relatedNodes,
+          aid,
         );
         // 用 dedupKey 索引 LLM 归纳出的规则，便于候选对匹配
         for (const ir of inducedRules) {

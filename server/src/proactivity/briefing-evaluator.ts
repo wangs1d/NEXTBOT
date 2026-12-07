@@ -20,7 +20,8 @@ export type BriefingEvaluatorDeps = {
   windowMsOf: (actorId: string) => number;
   maxPerBriefing?: number;
   submit: (p: ProactiveProposal) => ArbitrationDecision | void;
-  review?: (prompt: string) => Promise<string>;
+  /** 选题与成稿的模型调用（按 actorId 取 provider：BYOK 优先，与用户轮同一出口） */
+  review?: (prompt: string, actorId: string) => Promise<string>;
   context?: (actorId: string, findings: ReviewFinding[]) => Promise<ProactiveReviewContext>;
   revision?: (actorId: string) => string;
   eligible?: (p: ProactiveProposal) => boolean;
@@ -158,7 +159,7 @@ export class BriefingEvaluator {
       if (batch.revision !== this.revision(actorId) || context.revision !== (this.deps.revision?.(actorId) ?? "")) throw new Error("context_changed");
       let timer: ReturnType<typeof setTimeout> | undefined;
       const raw = await Promise.race([
-        this.deps.review!(buildBriefingPrompt(batch, context, now)),
+        this.deps.review!(buildBriefingPrompt(batch, context, now), actorId),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("review_timeout")), 30_000); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
       const output = parseBriefingOutput(raw, batch, context);

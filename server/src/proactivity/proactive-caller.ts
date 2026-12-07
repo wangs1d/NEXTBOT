@@ -16,7 +16,10 @@ import { dirname, join } from "node:path";
 
 import type { VirtualPhoneService } from "../services/virtual-phone-service.js";
 /** 通话后 LLM 口语回复函数（bootstrap 注入 externalChat 薄包装） */
-export type CallTurnLlm = (history: Array<{ role: "system" | "user" | "assistant"; content: string }>) => Promise<string>;
+export type CallTurnLlm = (
+  history: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+  actorId: string,
+) => Promise<string>;
 
 export type CallOutcome = "replied" | "no_response" | "user_hangup" | "no_device" | "disabled" | "cooldown";
 
@@ -176,7 +179,7 @@ export class ProactiveCaller {
         outcome = "replied";
         break;
       }
-      const answer = this.turnsToday < DAILY_TURN_CAP && this.deps.turnLlm ? await this.deps.turnLlm(history).catch(() => "") : "";
+      const answer = this.turnsToday < DAILY_TURN_CAP && this.deps.turnLlm ? await this.deps.turnLlm(history, input.actorId).catch(() => "") : "";
       turns += 1;
       this.turnsToday += 1;
       if (!answer || answer.includes("[END]")) {

@@ -625,6 +625,8 @@ import {
 } from "../proactivity/intel/content-source-registry.js";
 import { createIntelJudge } from "../proactivity/intel/intel-judge.js";
 import { createIntelComposer } from "../proactivity/intel/intel-compose.js";
+import { createChatProviderResolver } from "../external-model/chat-provider-resolver.js";
+import { describeProactivityModelPins, proactivityModelPin } from "../proactivity/model-pins.js";
 import { WatchBoard } from "../services/watch-board.js";
 import { UserRhythmStore, parsePrepMinutesFromFact } from "../services/user-rhythm-store.js";
 import { createUserStyleBrief } from "../brain/user-style-brief.js";
@@ -2708,7 +2710,8 @@ export async function createAppServices(
   if (isBrowserWorkerEnabled()) {
     const browserWorker = new BrowserWorker({
       backends: [new SharedBridgeBackend(sharedBrowserCoordinator), new AgentBrowserBackend(agentBrowserService)],
-      brain: createLlmBrowserBrain({ provider: externalChat }),
+      // 决策脑按 actorId 取 provider（resolveChatProvider 声明在本段之后，闭包惰性求值）
+      brain: createLlmBrowserBrain({ provider: (actorId) => resolveChatProvider(actorId) }),
       siteMemory: new BrowserSiteMemory(join(getDataDir(), "browser-site-memory.json")),
       audit: auditService,
       // 需要用户本人操作时，复用既有 handoff 推卡（当前页截图 + 指引进聊天）。
@@ -2746,6 +2749,22 @@ export async function createAppServices(
       );
     }
   }
+  // 统一 chat 模型出口（2026-12-08 定调）：用户轮、情报判定/成稿、主动开口、
+  // 分支浓缩、后台任务一律按 actorId 取 provider——BYOK 优先、无绑定回落平台。
+  // 归属统一（谁的钱）/ 口径人格统一（谁的嗓子），模型型号仍默认跟随该 provider 主模型。
+  // 专模（embedding/TTS/识图 VLM/图像生成/语音对话）不走此出口，各自单配。
+  const resolveChatProvider = createChatProviderResolver({
+    bindings: () => actorModelBindings,
+    fallback: () => (externalChat?.isEnabled() ? externalChat : null),
+  });
+  console.log(describeProactivityModelPins());
+  // 同一条 BYOK 判定、不同回落策略：平台回落时每次新建实例（不共享 externalChat 的
+  // prefix/净化管线）。2026-10-25 pulse 实测结论依赖「独立实例」，此处只统一归属
+  // （BYOK 用户走自己的 key），不改变平台路径的既有行为。
+  const resolveIsolatedChatProvider = createChatProviderResolver({
+    bindings: () => actorModelBindings,
+    fallback: () => createExternalChatProviderFromEnv(),
+  });
   // 主动话术生成器（内容型场景：行程变化/消息来临 → LLM 主动回复；模板兜底）。
   // 用量纪律：每日熔断 PROACTIVITY_MAX_PHRASE_PER_DAY（默认 30），PROACTIVITY_PHRASE_LLM=0 关闭。
   // 用户画像浅层摘要（画像架构优化）：所有 agent 主动开口的话术都携带用户的
@@ -2769,7 +2788,7 @@ export async function createAppServices(
     current: ((actorId: string) => Promise<string | null>) | null;
   } = { current: null };
   const speechHub = new SpeechHub({
-    chat: () => (externalChat?.isEnabled() ? externalChat : null),
+    chat: (actorId) => resolveChatProvider(actorId),
     dataPath: join(getDataDir(), "proactivity"),
     personaPrompt: (sessionId) => personaSoulProviderRef.current?.(sessionId) ?? null,
     styleBrief: createUserStyleBrief({
@@ -2868,7 +2887,7 @@ export async function createAppServices(
   setProfileRouter(profileRouter);
   registerProfileQueryTool(toolRegistry);
   const moodInferenceService = new MoodInferenceService({
-    externalChat,
+    chat: (actorId) => resolveChatProvider(actorId),
     persistFilePath: join(getDataDir(), "mood-inferences.jsonl"),
     logger: {
       info: (msg) => app.log.info(msg),
@@ -2885,7 +2904,7 @@ export async function createAppServices(
   });
   const userPersonalizationService = new UserPersonalizationService(
     agentMemorySyncService,
-    externalChat,
+    (actorId) => resolveChatProvider(actorId),
   );
   /**
    * 天气定位被动兜底（2026-10-23）：`WeatherPrefsService` 只有 PUT /weather/prefs
@@ -2916,7 +2935,7 @@ export async function createAppServices(
   //   - scheduleTasks：课表条目的真实载体。落成 weekly 周期日程后自动获得
   //     到点提醒 / 今日安排 / schedule-sensor 扫进世界板，不再只躺在台账里
   const ingestService = new IngestService({
-    chat: externalChat,
+    chat: (actorId) => resolveChatProvider(actorId),
     visionExtract: createIngestVisionExtract(process.env),
     scheduleTasks: scheduleTaskService,
   });
@@ -3807,7 +3826,7 @@ export async function createAppServices(
     // brainCenter 以 getter 传入：装配段才赋值，执行时才取值。
     // speakDirect 走 proactivePipelineRef 晚绑定（管道在下方装配段创建，箭头函数惰性求值无 TDZ）。
     const executeProactiveOutreach = createProactiveOutreachExecutor({
-      externalChat: () => externalChat,
+      externalChat: (actorId) => resolveChatProvider(actorId),
       toolRegistry,
       brainCenter: () => brainCenter,
       speakDirect: (p) =>
@@ -4755,7 +4774,7 @@ export async function createAppServices(
     // 热路径成本控制：白名单预筛 + 规则快速路径 + 步骤数阈值 → 绝大多数请求不触发 LLM。
     // BRAIN_LLM_SHOULDDELEGATE_ENABLED=0 时降级到纯规则 shouldDelegate。
     // 决策器实现已抽到 brain/decision-maker-factory.ts，支持未来"换大脑"时同步替换。
-    const delegateJudge = createDefaultDelegateJudge();
+    const delegateJudge = createDefaultDelegateJudge((actorId) => resolveIsolatedChatProvider(actorId));
     plannerCortex.registerDelegateJudge(delegateJudge);
 
     // ─── subcortical 分区（脑干/小脑）───
@@ -4832,7 +4851,7 @@ export async function createAppServices(
     };
     proactionCortex.registerRecentConversationProvider(recentConvProvider);
     // 决策器实现已抽到 brain/decision-maker-factory.ts，支持未来"换大脑"时同步替换。
-    const endToEndMaker = createDefaultEndToEndDecisionMaker();
+    const endToEndMaker = createDefaultEndToEndDecisionMaker((actorId) => resolveIsolatedChatProvider(actorId));
     proactionCortex.registerEndToEndMaker(endToEndMaker);
 
     // 注册 ActionExecutor：让 ProactionCortex 决策后能直接执行环境控制类动作
@@ -5040,7 +5059,7 @@ export async function createAppServices(
           );
           const llmInducer =
             llmInducerEnabled && externalChat?.isEnabled()
-              ? new LLMRuleInducer({ chatProvider: externalChat })
+              ? new LLMRuleInducer({ chatFor: (actorId) => resolveChatProvider(actorId) })
               : null;
           if (llmInducer) {
             console.log("[BrainCenter] LLM 规则归纳器已启用（学规则用 LLM，推理仍走算法）");
@@ -5763,9 +5782,11 @@ export async function createAppServices(
   // LLM 只在两个点出现：InitiativeEngine 开放评估（有熔断上限）+ 可选话术。
   const proactivityFabricPath = join(getDataDir(), "proactivity");
   const briefingEvaluatorRef: { current?: BriefingEvaluator } = {};
-  const completeProactiveReview = async (prompt: string): Promise<string> => {
-    const provider = createExternalChatProviderFromEnv();
-    if (!provider) throw new Error("proactive_review_model_unavailable");
+  // 简报评审：按 actorId 取 provider（原实现每次 createExternalChatProviderFromEnv() 新建
+  // 一个平台 provider——绕过热替换与 BYOK，用户 A 的选题成稿却烧平台额度，已修）。
+  const completeProactiveReview = async (prompt: string, actorId: string): Promise<string> => {
+    const provider = resolveChatProvider(actorId);
+    if (!provider?.isEnabled()) throw new Error("proactive_review_model_unavailable");
     return (await provider.streamCompletion(
       `proactive-review-${Date.now()}`, { text: prompt }, () => {}, undefined,
       { ephemeralTurn: true, disableThinking: true, maxThreadMessages: 0, auditStage: "proactive_review" },
@@ -5872,35 +5893,32 @@ export async function createAppServices(
   // LLM 只花在接通后的每轮口语回复；无应答自动降级文本补达。
   const proactiveCaller = new ProactiveCaller({
     virtualPhone: virtualPhoneService,
-    turnLlm: externalChat?.isEnabled()
-      ? async (history) => {
-          let full = "";
-          const last = history[history.length - 1];
-          await externalChat!.streamCompletion(
-            `proactive_call:${Date.now()}`,
-            { text: last?.content ?? "" },
-            (delta: string) => {
-              full += delta;
-            },
-            undefined,
-            {
-              systemPromptOverride: history
-                .filter((m) => m.role === "system")
-                .map((m) => m.content)
-                .join(" "),
-              ephemeralTurn: true,
-              disableThinking: true,
-              maxThreadMessages: 0,
-              ...(process.env.PROACTIVITY_PHRASE_MODEL
-                ? { modelOverride: process.env.PROACTIVITY_PHRASE_MODEL }
-                : process.env.PROACTIVITY_MODEL
-                  ? { modelOverride: process.env.PROACTIVITY_MODEL }
-                  : {}),
-            },
-          );
-          return full;
-        }
-      : null,
+    // 通话内每轮口语回复：按 actorId 取 provider（BYOK 优先），与用户轮同一份额度
+    turnLlm: async (history, actorId) => {
+      const turnChat = resolveChatProvider(actorId);
+      if (!turnChat?.isEnabled()) return "";
+      let full = "";
+      const last = history[history.length - 1];
+      await turnChat.streamCompletion(
+        `proactive_call:${Date.now()}`,
+        { text: last?.content ?? "" },
+        (delta: string) => {
+          full += delta;
+        },
+        undefined,
+        {
+          systemPromptOverride: history
+            .filter((m) => m.role === "system")
+            .map((m) => m.content)
+            .join(" "),
+          ephemeralTurn: true,
+          disableThinking: true,
+          maxThreadMessages: 0,
+          ...(proactivityModelPin("phrase") ? { modelOverride: proactivityModelPin("phrase") } : {}),
+        },
+      );
+      return full;
+    },
     dataPath: proactivityFabricPath,
     // 振铃无应答/设备离线 → 文本兜底（信息必达，空响不打扰）
     fallbackTextDelivery: (actorId, title, text) => {
@@ -6336,9 +6354,10 @@ export async function createAppServices(
     //     （emotion-recognition 2026-09-28 同款修复）；
     //  ② deepseek-flash 空白输出兜底：返回值仍空时开思考重试一次。
     llmComplete: externalChat?.isEnabled()
-      ? async (prompt) => {
+      ? async (prompt, actorId) => {
           const run = async (disableThinking: boolean): Promise<string> => {
-            const provider = createExternalChatProviderFromEnv();
+            // 归属统一：BYOK 用户走自己的 key；平台用户每次新建独立实例（原行为）
+            const provider = resolveIsolatedChatProvider(actorId);
             if (!provider) return "";
             const full = await provider.streamCompletion(
               `agent-pulse-${Date.now()}`,
@@ -6362,6 +6381,9 @@ export async function createAppServices(
           return run(false);
         }
       : undefined,
+    // 门控沿旧语义：平台 provider 未启用时整个 pulse 关闭（部署预期平台有模型；
+    // 纯 BYOK 部署会出现「pulse 不跑」，属已知取舍，不是漏配）。启用后每次调用
+    // 按 actorId 取 provider——BYOK 用户烧自己的 key，平台用户仍走独立实例。
     // 统一主动语气层：初稿过 SpeechHub light 档（人格 + 用户画像语气 + 模型钉位 +
     // 每日熔断），与其它主动消息同一副嗓子；失败回退初稿不阻塞
     polish: (input) =>
@@ -6501,10 +6523,10 @@ export async function createAppServices(
       return [...ids];
     },
     judge: createIntelJudge({
-      chat: () => (externalChat?.isEnabled() ? externalChat : null),
+      chat: (actorId) => resolveChatProvider(actorId),
     }),
     compose: createIntelComposer({
-      chat: () => (externalChat?.isEnabled() ? externalChat : null),
+      chat: (actorId) => resolveChatProvider(actorId),
       personaPrompt: (actorId) => personaSoulProviderRef.current?.(actorId) ?? null,
     }),
     // 白名单与邮箱盯梢共用同一份配置：用户钦点的发件人永远绕过入口闸
@@ -7589,7 +7611,7 @@ export async function createAppServices(
   // 「步骤做完但没留结果说明」的 partial 计划复核翻案；未配置模型则全程零 LLM。
   const goalIntrospector = new GoalIntrospector({
     goalBoard,
-    ...(externalChat?.isEnabled() ? { semanticVerifier: createGoalSemanticVerifier(externalChat) } : {}),
+    ...(externalChat?.isEnabled() ? { semanticVerifier: createGoalSemanticVerifier((actorId) => resolveChatProvider(actorId)) } : {}),
   });
 
   // L3 排期与开口（2026-10-19）：内省引擎此前只在 HTTP 查询时被动读，闲置衰减/
@@ -8069,7 +8091,7 @@ export async function createAppServices(
     now: () => Date.now(),
     windowMsOf: (actorId) => proactivityGovernor.mergeWindowMsOf(actorId),
     submit: (p) => proactivePipeline.submitProposal(p),
-    review: externalChat?.isEnabled() ? completeProactiveReview : undefined,
+    review: (prompt, actorId) => completeProactiveReview(prompt, actorId),
     revision: proactiveMemoryRevision,
     eligible: (p) => {
       if (!isProactiveEvidenceAllowed(p) || proactivitySuppressionStore.isSuppressed(p.actorId, p.kind, p.summary).suppressed) return false;
@@ -8288,7 +8310,7 @@ export async function createAppServices(
   // 经返回句柄消费。
   const proactivityBranches = createBranchesLayer({
     dataDir: getDataDir,
-    externalChat,
+    chatFor: (actorId) => resolveChatProvider(actorId),
     scheduleAssertionStore,
     watchTaskStore,
     scheduleTasks: scheduleTaskService,
