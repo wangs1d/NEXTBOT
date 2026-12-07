@@ -3,6 +3,7 @@ import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
 
+import "../core/config/api_config.dart";
 import "../core/services/agent_archive_api.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/digital_human_avatar_api.dart";
@@ -117,6 +118,12 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
   /// 换头像重建中（仅桌面嵌入面板使用）：缓冲提示收在本面板内。
   bool _changingAvatar = false;
 
+  /// 换头像序号：连续换图时旧的「服务端推送」自行放弃，最新的选择最终生效。
+  int _avatarChangeSeq = 0;
+
+  /// 角标兜底计时器：底层任何一步卡住，到点也强制复原，绝不无限转圈。
+  Timer? _avatarBusyWatchdog;
+
   @override
   void initState() {
     super.initState();
@@ -125,6 +132,12 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
     } else {
       _load();
     }
+  }
+
+  @override
+  void dispose() {
+    _avatarBusyWatchdog?.cancel();
+    super.dispose();
   }
 
   /// 三份档案的条数各自独立拉，一份失败不影响另外两张卡。
@@ -171,45 +184,109 @@ class _MobileAgentHomePageState extends State<MobileAgentHomePage> {
   void _back() => Navigator.of(context).maybePop();
 
   /// 换头像（2026-12-04，铅笔角标入口）：相册选图 → 本地静态层即时换装 →
-  /// 上传服务重建（15-25s）→ 实时推流自动跟进。
+  /// 端上抠图 → 服务端后台重建，实时推流自动跟进。
+  ///
   /// 2026-12-05 用户定调：电脑端面板与手机端页面都不再弹模态遮罩/文案，
   /// 缓冲只在本页内展示——头像右下角角标原位转圈，全程零文案。
+  ///
+  /// 2026-12-07 修复「抠图已完成、铅笔角标仍无限转圈」：角标只跟随**本机
+  /// 换装 + 端上抠图**（用户看到的头像就是这一步的结果），完成即复原；
+  /// 服务端重建（15-25s，服务不在/很慢时可能长时间不回）改到后台静默进行，
+  /// 不再决定角标状态。另加 30s 兜底计时器，任何一步异常都不会卡住角标。
   Future<void> _changeAvatar() async {
     if (_changingAvatar) return;
     final PickedImage? image = await pickGalleryImage();
     if (image == null || !mounted) return;
 
-    final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
-    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
+    final int seq = ++_avatarChangeSeq;
+    _avatarBusyWatchdog?.cancel();
+    _avatarBusyWatchdog = Timer(const Duration(seconds: 30), () {
+      if (mounted && _changingAvatar) {
+        setState(() => _changingAvatar = false);
+      }
+    });
     setState(() => _changingAvatar = true);
     try {
       // 本地静态层即时换装；服务重建完成后实时推流自动跟进（推流覆盖静态层）
       await DigitalHumanAvatarStore.instance.setBytes(image.bytes);
+      // 服务端重建尽早发车（实时层越早拿到新形象越好），但不等它——
+      // 角标只跟随下面的端上抠图，服务慢/不在时不会再一直转圈。
+      unawaited(_pushAvatarToService(image, seq));
       // 端上抠图兜底（2026-12-04 更换历史定调）：新图还没有抠图素材，先
       // 用打包进 APK 的 Selfie Segmenter 现抠一份落历史——服务重建成功后
       // 服务端抠图（与实时层同构图）会按 rev 自动覆盖它；失败也不影响上传。
-      unawaited(DigitalHumanLocalMatte.ensure());
-      final String job = await api.upload(image.bytes, image.name);
-      for (int attempt = 0; attempt < 600; attempt++) {
-        await Future<void>.delayed(const Duration(milliseconds: 800));
-        final DigitalHumanAvatarJob s = await api.status(job);
-        if (s.isReady) {
-          // 切换成功不播报：头像画面直接变。
-          return;
-        }
-        if (s.isError) throw StateError(s.message);
+      //
+      // 角标等到这里就结束：抠图落盘（静态层换成抠好那张）即视为换装完成。
+      // timeout 是兜底：模型异常时也要把角标复原，不能无限转。
+      try {
+        await DigitalHumanLocalMatte.ensure()
+            .timeout(const Duration(seconds: 25));
+      } catch (_) {
+        // 端上抠图失败/超时：静态层按既有兜底链显示原图，不阻塞换装。
       }
-      throw StateError("头像切换超时，请稍后再试");
-    } catch (error) {
-      messenger?.showSnackBar(
-        SnackBar(
-          content: Text(error is StateError ? error.message : error.toString()),
-        ),
-      );
+    } catch (_) {
+      // 本地落盘失败（磁盘/权限异常）：保持旧头像，别让角标卡住。
+      _showAvatarNotice("头像保存失败，请重试");
     } finally {
-      api.close();
+      _avatarBusyWatchdog?.cancel();
+      _avatarBusyWatchdog = null;
       if (mounted) setState(() => _changingAvatar = false);
     }
+  }
+
+  /// 把新头像推给数字人服务并等后台重建结束（静默，不驱动 UI 状态）。
+  ///
+  /// 服务不可达时直接放弃（本地头像才是事实源，下次启动
+  /// [DigitalHumanAvatarSync] 会自动补同步），避免 60s 上传超时白等。
+  /// 只有服务端明确拒绝（无人脸/多张脸等校验失败）才提示用户。
+  Future<void> _pushAvatarToService(PickedImage image, int seq) async {
+    if (!ApiConfig.digitalHumanEnabled) return;
+    final DigitalHumanAvatarApi api = DigitalHumanAvatarApi();
+    try {
+      final DigitalHumanEngineState state = await api.engineState();
+      if (state == DigitalHumanEngineState.unreachable) return;
+      // 服务端同一时刻只允许一个头像重建：上一张还没重建完时上传会返回
+      // 409（正在切换头像）。等它收尾后重传，保证用户最后选的那张最终
+      // 生效——否则上一张重建完成后的广播会把本地新头像又盖回去。
+      String? job;
+      for (int attempt = 0; attempt < 30; attempt++) {
+        if (seq != _avatarChangeSeq) return; // 已有更新的选择，交给新流程
+        try {
+          job = await api.upload(image.bytes, image.name);
+          break;
+        } on StateError catch (error) {
+          if (!error.message.toString().contains("正在切换")) rethrow;
+          await Future<void>.delayed(const Duration(seconds: 2));
+        }
+      }
+      if (job == null) return;
+      for (int attempt = 0; attempt < 300; attempt++) {
+        if (seq != _avatarChangeSeq) return;
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        final DigitalHumanAvatarJob status = await api.status(job);
+        // 成功不播报（头像画面直接变）。
+        if (status.isReady) return;
+        // 服务端重建失败（不是网络问题）：实时层换不过去，给用户一句原因。
+        if (status.isError) {
+          _showAvatarNotice(status.message);
+          return;
+        }
+      }
+    } on StateError catch (error) {
+      // 服务端明确拒绝（上传校验失败）：这是用户能纠正的问题，给一句提示。
+      _showAvatarNotice(error.message.toString());
+    } catch (_) {
+      // 网络超时/服务抖动：静默，后台同步机制会重试。
+    } finally {
+      api.close();
+    }
+  }
+
+  void _showAvatarNotice(String message) {
+    if (!mounted || message.trim().isEmpty) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
   @override
