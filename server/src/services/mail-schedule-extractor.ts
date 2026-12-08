@@ -31,6 +31,8 @@ import type { ScheduleTaskService } from "./schedule-task-service.js";
 export type MailScheduleIntent = "create" | "reschedule" | "cancel";
 
 export type MailScheduleDraft = {
+  /** 来源：邮件（缺省）或短信；决定日程 source 与汇总文案 */
+  source?: "email" | "sms";
   /** 稳定事件键（sourceRefId），同一订单全生命周期复用 */
   matchKey: string;
   intent: MailScheduleIntent;
@@ -487,7 +489,7 @@ export class MailScheduleBridge {
         sessionId: actorId,
         title: draft.title,
         shortTitle: draft.shortTitle,
-        description: `票务邮件自动创建（${draft.ruleId}）`,
+        description: `票务${draft.source === "sms" ? "短信" : "邮件"}自动创建（${draft.ruleId}）`,
         kind: "reminder",
         category: "itinerary",
         runAt: draft.runAtIso,
@@ -495,30 +497,35 @@ export class MailScheduleBridge {
         timezone: "Asia/Shanghai",
         reminderMessage: draft.reminderMessage,
         durationMinutes: draft.durationMinutes,
-        source: "email",
+        source: draft.source ?? "email",
         sourceRefId: draft.matchKey,
       });
       report.created += 1;
     }
-    this.notifySummary(actorId, report);
+    this.notifySummary(actorId, report, drafts.some((d) => d.source === "sms") ? "sms" : "email");
     return report;
   }
 
-  private notifySummary(actorId: string, report: MailScheduleSyncReport): void {
+  private notifySummary(
+    actorId: string,
+    report: MailScheduleSyncReport,
+    source: "email" | "sms" = "email",
+  ): void {
     const changed = report.created + report.updated + report.cancelled;
     if (changed === 0 || !this.notify) return;
     const parts: string[] = [];
     if (report.created > 0) parts.push(`新增 ${report.created} 条`);
     if (report.updated > 0) parts.push(`改期 ${report.updated} 条`);
     if (report.cancelled > 0) parts.push(`取消 ${report.cancelled} 条`);
+    const label = source === "sms" ? "短信" : "邮件";
     this.notify({
       actorId,
       kind: "life_reminder",
       importance: "medium",
-      title: "从邮件加入了日程",
-      summary: `票务邮件已同步到日程：${parts.join("、")}。像顺口交代一句一样自然提起即可；用户说不要时直接删除对应日程。`,
+      title: `从${label}加入了日程`,
+      summary: `票务${label}已同步到日程：${parts.join("、")}。像顺口交代一句一样自然提起即可；用户说不要时直接删除对应日程。`,
       mode: "speak",
-      source: "email",
+      source,
     });
   }
 }

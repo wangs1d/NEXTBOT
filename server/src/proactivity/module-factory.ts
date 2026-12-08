@@ -128,7 +128,7 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
         // 此前只取 title，主动性审阅拿到的是「18:00 」这种无事项的空行，只能从最近
         // 对话里猜事项，于是编出了「六点整健身和游泳撞一块了」（2026-11-01）。
         .map((t) => ({
-          title: (t.title ?? t.shortTitle ?? t.description ?? "").trim(),
+          title: (t.title || t.shortTitle || t.reminderMessage || t.description || "").trim(),
           runAt: t.nextRunAt ?? t.runAt,
         }))
         .filter((t) => {
@@ -692,8 +692,15 @@ export interface SensorLayer {
   goalFeeder: ReturnType<typeof registerFeeder>;
   /** 入站消息 feeder（MessageHub onInbound 推送） */
   messageFeeder: ReturnType<typeof registerFeeder>;
-  /** 通话记录 feeder（phone.call_log 拉取成功后回灌 → call_log 流持久化） */
+  /** 通话记录 feeder（未接来电增量同步/工具拉取后回灌 → call_log 流 → 情报扫描） */
   callLogFeeder: ReturnType<typeof registerFeeder>;
+  /**
+   * 短信 feeder（高价值短信 → sms 流 → 情报判断池）。
+   *
+   * 只喂「有用、但规则提取不出结构化条目」的短信：账单/快递走 bill_parcel 直报，
+   * 票务/酒店/预约走日程物化桥——同一件事不重复投给判断模型。
+   */
+  smsFeeder: ReturnType<typeof registerFeeder>;
   /** 物理设备 feeder 缓存（sensorId → emit；device-signal 上行入口用） */
   deviceFeeders: Map<string, (signal: { actorId?: string; at: number; fingerprint: string; salience: "high" | "medium" | "low"; payload?: Record<string, unknown> }) => void>;
   /** 主活跃用户口径（最近交互优先；规则 tick 等共用） */
@@ -716,9 +723,13 @@ export function createSensorLayer(deps: SensorLayerDeps): SensorLayer {
   kernel.register(fileWatcherSensor);
   const goalFeeder = registerFeeder(kernel, "goal_board", "goal");
   const messageFeeder = registerFeeder(kernel, "message_hub", "message");
-  // 通话记录流：agent 每次成功拉取 phone.call_log 后回灌（去重靠 fingerprint），
-  // 经 kernel.onSignal → SourceStore.feed 落盘，重启后 mail.recent 同款跨源可查。
+  // 通话记录流：未接来电增量同步（及 agent 拉取 phone.call_log）后回灌
+  // （去重靠 fingerprint），经 kernel.onSignal → SourceStore 落盘 + 情报桥扫描，
+  // 重启后仍可跨源检索。
   const callLogFeeder = registerFeeder(kernel, "phone_bridge", "call_log");
+  // 短信流：账单/快递与票务日程各走自己的确定性链路，这里只承接「有用但没被
+  // 结构化提取」的短信，交给情报桥的判断模型决定现在说 / 稍后说 / 不说。
+  const smsFeeder = registerFeeder(kernel, "phone_bridge_sms", "sms");
   const deviceFeeders = new Map<string, (signal: { actorId?: string; at: number; fingerprint: string; salience: "high" | "medium" | "low"; payload?: Record<string, unknown> }) => void>();
   const primaryActor = (): string | null => {
     // 只认登录账号（含 @）：游客 inst_ 身份可对话但无主动性资格（无推送/提醒数据，
@@ -761,6 +772,7 @@ export function createSensorLayer(deps: SensorLayerDeps): SensorLayer {
     goalFeeder,
     messageFeeder,
     callLogFeeder,
+    smsFeeder,
     deviceFeeders,
     primaryActor,
     recentScreenSignals,

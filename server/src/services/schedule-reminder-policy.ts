@@ -203,7 +203,7 @@ export function assessScheduleEventFactors(input: {
 }): ScheduleEventFactors {
   const text = `${input.location ?? ""} ${input.description ?? ""}`;
   const importance: ScheduleEventImportance =
-    input.source === "booking" || input.source === "email" || HIGH_IMPORTANCE_PATTERN.test(text)
+    input.source === "booking" || input.source === "email" || input.source === "sms" || HIGH_IMPORTANCE_PATTERN.test(text)
       ? "high"
       : "normal";
   let venue: ScheduleVenueKind = "unknown";

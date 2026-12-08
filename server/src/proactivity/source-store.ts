@@ -9,8 +9,8 @@
 //    （单日超 4MB 追加序号分片 `.1.ndjson` / `.2.ndjson`，不再"单代轮转覆盖"）。
 //  - **保留 N 天**：`SENSOR_SOURCE_RETENTION_DAYS`（2026-11-26 由 30 缩到 3：
 //    扫描类数据流只需近几天可查，保留搜索能力即可；0=永久保留。流级可用
-//    `SENSOR_SOURCE_RETENTION_DAYS_<STREAM>` 覆盖，如通话记录；mail 缺省
-//    至少 7 天，与动态页「邮件要事」窗口对齐，避免卡片随保留期突然消失）。
+//    `SENSOR_SOURCE_RETENTION_DAYS_<STREAM>` 覆盖，如通话记录；mail/sms 缺省
+//    至少 7 天，与动态页「邮件要事 / 短信要事」窗口对齐，避免卡片随保留期突然消失）。
 //    写入时每日惰性清理 + 公开 `pruneExpired()`（可被定时任务/诊断调用）。
 //  - **启动分段加载**：`loadRecent()` 读最近 `SENSOR_SOURCE_LOAD_DAYS`（2026-11-26
 //    由 7 缩到 3，与保留期对齐）天的日分区，重建内存窗口与实体倒排 → 重启后历史
@@ -55,7 +55,9 @@ const DEFAULT_RETENTION_DAYS = 3;
  * 流级缺省保留天数（env 未显式覆盖时生效，且不会低于全局值）：
  * mail 是「动态」页要事卡的数据源，展示窗口 7 天，留档必须同口径。
  */
-const STREAM_RETENTION_DEFAULTS: Record<string, number> = { mail: 7 };
+// 流级保留期下限：邮件与短信共用「动态页 7 天要事」窗口，别让卡片随全局 3 天
+// 保留期突然少一半；其余流仍按全局值。
+const STREAM_RETENTION_DEFAULTS: Record<string, number> = { mail: 7, sms: 7 };
 /** 启动加载天数缺省（0=不加载历史） */
 const DEFAULT_LOAD_DAYS = 3;
 /** 启动加载时单文件最多读的行数（尾部 N 行，防大文件拖慢启动） */

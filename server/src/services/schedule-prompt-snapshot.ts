@@ -50,7 +50,17 @@ function formatLocalClock(iso: string, timezone?: string): string {
 function buildSnapshotLine(task: ScheduleTaskRecord, nowMs: number): string {
   const when = task.nextRunAt ?? task.runAt;
   const recurrence = RECURRENCE_LABEL[task.recurrence] ?? task.recurrence;
-  const title = (task.reminderMessage?.trim() || task.title || "").slice(0, 24);
+  // 事项标题回退链必须带 shortTitle：模型建钟常只写 shortTitle/reminderMessage，
+  // 缺了它快照行会只剩「HH:mm 还剩约N分钟」而没有任何事项名（最近事件标题丢失）。
+  // 最后兜 description：这是对话上下文而非投递文案，宁可给模型原文线索，
+  // 也不让它拿到一条没有事项名的空行（回声契约只约束到点推送，不约束资料快照）。
+  const title = (
+    task.shortTitle?.trim() ||
+    task.reminderMessage?.trim() ||
+    task.title?.trim() ||
+    task.description ||
+    ""
+  ).slice(0, 24);
   const localClock = formatLocalClock(when, task.timezone);
   let human: string;
   if (task.status !== "active") {

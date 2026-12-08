@@ -39,6 +39,47 @@ export function normalizePhoneRecord(kind: PhoneDataKind, actorId: string, item:
   };
 }
 
+/** 未接来电主动扫描窗口：只跟最近 24h，过期未接没有再提醒的价值 */
+export const MISSED_CALL_SCAN_WINDOW_MS = 24 * 60 * 60_000;
+
+/**
+ * 从增量同步到的通话记录里挑出「值得进主动扫描」的未接来电。
+ *
+ * 规则（用户定稿）：
+ *   - 首次/重新全量同步（incremental=false）只入库不扫描，避免补授权时
+ *     被几个月前的历史未接电话刷屏；
+ *   - 只有未接（Android MISSED_TYPE = "missed"/3）才进扫描，已接/呼出不扫；
+ *   - 只跟最近 24h，离线多天回来后的陈年未接不再提醒。
+ */
+export function missedCallScanSignals(
+  actorId: string,
+  kind: PhoneDataKind,
+  records: Signal[],
+  meta: { incremental: boolean; now?: number; windowMs?: number },
+): Array<Omit<Signal, "stream">> {
+  if (kind !== "call_log" || !meta.incremental) return [];
+  const cutoff = (meta.now ?? Date.now()) - (meta.windowMs ?? MISSED_CALL_SCAN_WINDOW_MS);
+  const out: Array<Omit<Signal, "stream">> = [];
+  for (const signal of records) {
+    const payload = (signal.payload ?? {}) as Record<string, unknown>;
+    if (payload.recordType !== "record") continue;
+    if (!/^(missed|3)$/i.test(String(payload.type ?? ""))) continue;
+    if (signal.at < cutoff) continue;
+    const name = String(payload.name ?? "").trim();
+    const number = String(payload.number ?? "").trim();
+    const who = name && number ? `${name}（${number}）` : name || number || "未知号码";
+    out.push({
+      actorId,
+      at: signal.at,
+      fingerprint: signal.fingerprint,
+      salience: "high",
+      delta: `未接来电：${who}`,
+      payload: { ...payload, caller: who },
+    });
+  }
+  return out;
+}
+
 function permissionKey(kind: PhoneDataKind): string {
   return kind === "sms" ? "smsReadGranted" : "callLogReadGranted";
 }
@@ -60,7 +101,17 @@ export class PhoneDataService {
      * 只回调**本次新增**的记录；历史存量首次同步由调用方按时间窗自行截断。
      */
     private readonly deps: {
-      onNewRecords?: (actorId: string, kind: PhoneDataKind, records: Signal[]) => void;
+      /**
+       * 本次新增记录回调。`incremental=false` 表示这是首次/重新全量同步（历史存量），
+       * 下游据此区分「动态新增」与「首次回填」——未接来电只扫前者，授权时不会被
+       * 几个月前的历史未接电话刷屏。
+       */
+      onNewRecords?: (
+        actorId: string,
+        kind: PhoneDataKind,
+        records: Signal[],
+        meta: { incremental: boolean },
+      ) => void;
     } = {},
   ) {}
 
@@ -147,7 +198,7 @@ export class PhoneDataService {
     if (!persisted) syncSignal.payload!.persisted = false;
     if (added.length > 0 && this.deps.onNewRecords) {
       try {
-        this.deps.onNewRecords(actorId, kind, added);
+        this.deps.onNewRecords(actorId, kind, added, { incremental });
       } catch {
         /* 下游识别失败不影响同步主链路 */
       }

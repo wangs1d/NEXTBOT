@@ -73,7 +73,7 @@ class _FirstRunGuideState extends State<FirstRunGuide> {
     _GuideStep(
       icon: Icons.center_focus_strong_rounded,
       title: "再让白点走进圆环",
-      body: "彩色圆环固定在屏幕上不动，只有白点跟着主体走。点进环里就是对准了。",
+      body: "彩色圆环固定在构图点不动，只有白点跟着主体走。点进环里就是对准了。",
     ),
     _GuideStep(
       icon: Icons.camera_roll_rounded,

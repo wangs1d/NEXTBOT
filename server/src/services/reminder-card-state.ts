@@ -69,6 +69,46 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+/**
+ * 到点触发：把原确认卡原地刷成 fired（「已提醒」），不追加新卡。
+ *
+ * 设计契约（docs/design/mobile-reminder/index.html「到点触发 → 刷新原卡」）：
+ * 到点只更新原卡状态，主动提醒文案走 SpeechHub 链路，与确认卡解耦。
+ * 未登记过卡（进程重启 / 非对话建钟）返回 null——绝不凭空造一张卡。
+ */
+export function buildReminderCardFired(
+  actorId: string,
+  taskId: string,
+): { messageId: string; card: Record<string, unknown> } | null {
+  if (!actorId || !taskId) return null;
+  const entry = entries.get(key(actorId, taskId));
+  if (!entry) return null;
+  const card = clone(entry.card);
+  const reminder = reminderOf(card);
+  if (!reminder) return null;
+  const rows = Array.isArray(reminder.rows)
+    ? reminder.rows.filter(isRecord).map((r) => clone(r))
+    : [];
+  let matched = false;
+  for (const row of rows) {
+    if (str(row.taskId) !== taskId) continue;
+    matched = true;
+    row.status = "fired";
+  }
+  if (!matched) return null;
+  reminder.status = "fired";
+  // 单行卡改整卡状态；多行卡保留「已定好 N 条提醒」，只把命中行标为已提醒。
+  if (rows.length === 1) card.title = "已提醒";
+  reminder.rows = rows as unknown as ReminderConfirmRow[];
+  card.items = rows
+    .filter(isRecord)
+    .map((r) => ({ type: "text" as const, text: `${str(r.label)} ${str(r.time)} · ${str(r.title)}` }));
+  for (const id of entry.taskIds) {
+    entries.set(key(actorId, id), { messageId: entry.messageId, card: clone(card), taskIds: entry.taskIds });
+  }
+  return { messageId: entry.messageId, card };
+}
+
 /** 本轮若有修改/删除成功回执，构造 card.update 的新卡载荷；否则返回 null。 */
 export function buildReminderCardUpdate(
   actorId: string,

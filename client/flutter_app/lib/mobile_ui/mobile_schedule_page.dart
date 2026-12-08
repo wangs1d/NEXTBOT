@@ -697,6 +697,10 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
                           fontSize: 15,
                           fontWeight: FontWeight.w600,
                           height: 1.35,
+                          // 到点后只把事项划掉、保留卡片，不整条删除。
+                          decoration:
+                              e.completed ? TextDecoration.lineThrough : null,
+                          decorationColor: p.textMuted,
                         ),
                       ),
                       if (location != null)

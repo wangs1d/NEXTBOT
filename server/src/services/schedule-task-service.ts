@@ -6,7 +6,7 @@ import { isIP } from "net";
 import { dirname, join } from "path";
 
 import { buildReminderPolicy, type ScheduleHabitHints, type SchedulePreReminder } from "./schedule-reminder-policy.js";
-import { extractReminderSubject, isEchoLikeReminderCopy } from "./reminder-copy.js";
+import { extractReminderSubject, isEchoLikeReminderCopy, isPlaceholderCopy } from "./reminder-copy.js";
 import type { RouteEstimate } from "./route-duration-service.js";
 import { expandTaskOccurrenceTimes } from "./schedule-recurrence-expand.js";
 import {
@@ -99,8 +99,8 @@ export type ScheduleTaskRecord = {
   preReminders?: SchedulePreReminder[];
   /** 生成当前分段计划的因子指纹（如 "high/mid"），改期重算判定与排查用。 */
   reminderPolicy?: string;
-  /** 来源标记：manual=用户/LLM 直建；booking=预订下单联动；ics=日历订阅导入；email=票务邮件提取。 */
-  source?: "manual" | "booking" | "ics" | "email" | "ingest";
+  /** 来源标记：manual=用户/LLM 直建；booking=预订下单联动；ics=日历订阅导入；email=票务邮件提取；sms=票务/预约短信提取。 */
+  source?: "manual" | "booking" | "ics" | "email" | "ingest" | "sms";
   /** 关联的本地预订订单号（source=booking 时写入，用于取消/改期反向同步）。 */
   sourceBookingOrderId?: string;
   /** 关联的外部引用 id（source=ics 时为「uid/occurrenceStartMs」事件键），用于反向同步。 */
@@ -152,7 +152,7 @@ export type CreateScheduleTaskInput = {
   durationMinutes?: number;
   remindBeforeMinutes?: number[];
   location?: string;
-  source?: "manual" | "booking" | "ics" | "email" | "ingest";
+  source?: "manual" | "booking" | "ics" | "email" | "ingest" | "sms";
   sourceBookingOrderId?: string;
   sourceRefId?: string;
 };
@@ -325,6 +325,12 @@ export type ScheduleTaskServiceOptions = {
  * 超长短标题即视为解析污染。2026-11-25 用户定调：文案只由模型写，回声污染
  * 一律置空（展示端落中性字段），不再用模板重新包装口吻。
  */
+/** 展示字段清洗：空白与占位词（undefined/null/NaN）一律视为缺失。 */
+function cleanDisplayText(value: string | undefined): string | undefined {
+  const s = value?.trim() ?? "";
+  return !s || isPlaceholderCopy(s) ? undefined : s;
+}
+
 function normalizeReminderDisplayCopy(
   kind: ScheduleTaskKind,
   shortTitle: string | undefined,
@@ -332,17 +338,17 @@ function normalizeReminderDisplayCopy(
   source?: ScheduleTaskRecord["source"],
 ): { shortTitle?: string; reminderMessage?: string } {
   if (kind !== "reminder") {
-    return { shortTitle: shortTitle?.trim() || undefined };
+    return { shortTitle: cleanDisplayText(shortTitle) };
   }
   // 非手动来源（承诺/ics/邮件/预订）有各自的确定性文案生成器，不是模型回声，不动。
   if (source && source !== "manual") {
     return {
-      shortTitle: shortTitle?.trim() || undefined,
-      reminderMessage: reminderMessage?.trim() || undefined,
+      shortTitle: cleanDisplayText(shortTitle),
+      reminderMessage: cleanDisplayText(reminderMessage),
     };
   }
-  const short = shortTitle?.trim() ?? "";
-  const message = reminderMessage?.trim() ?? "";
+  const short = cleanDisplayText(shortTitle) ?? "";
+  const message = cleanDisplayText(reminderMessage) ?? "";
   const shortBad = !short || short.length > 16 || isEchoLikeReminderCopy(short);
   const msgBad = !message || isEchoLikeReminderCopy(message);
   return {
@@ -482,6 +488,7 @@ export class ScheduleTaskService {
 
   async load(): Promise<void> {
     let backfilledRules = false;
+    let sanitizedCopy = false;
     try {
       const raw = await readFile(this.persistPath, "utf8");
       const data = JSON.parse(raw) as PersistedScheduleState;
@@ -489,6 +496,14 @@ export class ScheduleTaskService {
       this.runsByTaskId.clear();
       for (const task of data.tasks ?? []) {
         if (task?.taskId && task?.sessionId) {
+          // 存量数据清洗：历史版本可能把占位词当标题写进库（显示成 undefined），
+          // 在加载闸口按缺失处理，下一次 persist 顺带写回干净数据。
+          for (const field of ["title", "shortTitle", "reminderMessage"] as const) {
+            if (isPlaceholderCopy(task[field])) {
+              task[field] = undefined;
+              sanitizedCopy = true;
+            }
+          }
           // 老数据没有 rule：按 runAt + 枚举补一条 RRULE（确定性换算，不算"猜"）。
           // 补完统一落盘一次，之后的读写只有 rule 一个真源。
           if (!task.rule && (task.recurrence !== "none" || task.cronExpression)) {
@@ -517,7 +532,7 @@ export class ScheduleTaskService {
       if (err.code === "ENOENT") return;
       throw e;
     }
-    if (backfilledRules) {
+    if (backfilledRules || sanitizedCopy) {
       // 迁移落盘失败不挡启动：内存里的 rule 已经可用，下次 persist 会再写一次。
       try {
         await this.persist();
@@ -1043,7 +1058,7 @@ export class ScheduleTaskService {
     const task: ScheduleTaskRecord = {
       taskId: randomUUID(),
       sessionId: input.sessionId,
-      title: input.title?.trim() || undefined,
+      title: cleanDisplayText(input.title),
       shortTitle: copy.shortTitle,
       description: input.description.trim(),
       kind: input.kind,

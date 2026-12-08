@@ -22,6 +22,7 @@ import { normalizeReplyCardLayout } from "../src/services/reply-envelope.js";
 import {
   rememberReminderCards,
   buildReminderCardUpdate,
+  buildReminderCardFired,
 } from "../src/services/reminder-card-state.js";
 import { SceneRegistry, sceneRegistry } from "../src/render/scenes/registry.js";
 import { planRenderScene, listSceneContracts } from "../src/render/scenes/plan.js";
@@ -281,6 +282,26 @@ test("提醒确认卡：修改 / 取消走 card.update 原地刷新，不追加�
     ],
   });
   assert.equal(updateRound.cards.length, 0, "修改/取消轮不得追加新卡");
+});
+
+test("提醒确认卡：到点触发原地刷成「已提醒」，不删卡也不追加新卡", () => {
+  const out = runFull({
+    text: "定好了，到点叫你。",
+    effects: reminderEffects([{ ...REMINDER_RECEIPT }]),
+  });
+  const card = collectCardPayloads(out)[0];
+  rememberReminderCards("actor-fired-test", "msg-fired", [card]);
+
+  const fired = buildReminderCardFired("actor-fired-test", "task-1");
+  assert.ok(fired, "登记的卡到点必须能刷新");
+  assert.equal(fired.messageId, "msg-fired");
+  assert.equal(fired.card.title, "已提醒");
+  assert.equal(reminderOf(fired.card).status, "fired");
+  const rows = reminderOf(fired.card).rows as Array<Record<string, unknown>>;
+  assert.equal(rows.length, 1, "到点刷新只改状态，不删行");
+  assert.equal(rows[0].status, "fired");
+  // 没登记过的任务绝不凭空造卡
+  assert.equal(buildReminderCardFired("actor-fired-test", "task-unknown"), null);
 });
 
 // ── 2. 天气（Tier A：回执确定性建卡） ─────────────────────────────────────────

@@ -156,7 +156,8 @@ export function buildTodayBoard(deps: TodayBoardDeps, actorId: string, now = Dat
   if (ev) {
     const startMs = Date.parse(ev.nextRunAt ?? ev.runAt);
     const label = hhmm(startMs);
-    const name = ev.shortTitle?.trim() || ev.title?.trim() || ev.description;
+    const name =
+      ev.shortTitle?.trim() || ev.reminderMessage?.trim() || ev.title?.trim() || ev.description;
     lines.push({
       kind: "next_event",
       text: `${label} ${name} · ${countdownLabel(startMs - now)}`,

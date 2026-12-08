@@ -87,9 +87,10 @@ class CameraGuidancePainter extends CustomPainter {
     1.0,
   ];
 
-  /// A single quiet reticle: a rainbow ring at the composition point, a solid
-  /// white dot on the subject, one thin line between them, and a progress arc
-  /// once the shot is aligned. Nothing crosses the picture.
+  /// A single quiet reticle: a rainbow ring fixed at the composition point
+  /// (dynamically chosen per scene, not necessarily screen centre), a solid
+  /// white dot on the subject, and a progress arc once the dot has been
+  /// brought into the ring. Nothing connects them or crosses the picture.
   void _paintCenterGuide(Canvas canvas, Size size) {
     final Offset center =
         _scaleRect(targetRect ?? state.targetRect, size).center;
@@ -121,15 +122,6 @@ class CameraGuidancePainter extends CustomPainter {
     final Rect? normalized = subjectRect ?? state.detection?.subjectRect;
     if (normalized != null) {
       final Offset dot = _scaleRect(normalized, size).center;
-      if (!aligned) {
-        canvas.drawLine(
-          dot,
-          center,
-          Paint()
-            ..color = Colors.white.withValues(alpha: 0.55)
-            ..strokeWidth = 1,
-        );
-      }
       // White halo then a solid white centre: the dot must read on any
       // background, which a coloured dot never does.
       canvas.drawCircle(

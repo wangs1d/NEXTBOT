@@ -202,6 +202,27 @@ test("normalizes echoed reminder copy at the write gate", async () => {
   });
 });
 
+test("placeholder copy (undefined/null/NaN) is treated as missing at the write gate", async () => {
+  await withTempScheduleFile(async (service) => {
+    const task = await service.createTask({
+      sessionId: "session-placeholder",
+      description: "明天早上九点提醒我开会",
+      kind: "reminder",
+      title: "undefined",
+      runAt: "2099-01-01T09:00:00",
+      recurrence: "none",
+      timezone: "Asia/Shanghai",
+      shortTitle: "null",
+      reminderMessage: "NaN",
+    });
+    // 占位词是真值，会绕过展示端所有 || 回退链（"undefined" 原样显示给用户），
+    // 必须在落库闸口按缺失处理。
+    assert.equal(task.title, undefined);
+    assert.equal(task.shortTitle, undefined);
+    assert.equal(task.reminderMessage, undefined);
+  });
+});
+
 test("keeps clean friendly copy and non-manual source copy untouched", async () => {
   await withTempScheduleFile(async (service) => {
     const task = await service.createTask({

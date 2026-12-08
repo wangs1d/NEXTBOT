@@ -44,22 +44,22 @@ function sig(partial: Partial<Signal> = {}): Signal {
 
 // ─── ① 信号桥 ───
 
-test("bridge: 白名单外的流/low 显著度/空 delta/无归属 全部过滤并计数", () => {
+test("bridge: 白名单外的流/空 delta/无归属 全部过滤并计数（low 显著度不再预筛）", () => {
   const kernel = new FakeKernel();
   const ingested: IntelIngestInput[] = [];
   const bridge = bridgeSensorKernelToIntel(kernel, { ingest: (i) => ingested.push(i) });
 
   kernel.emit(sig({ stream: "screen" }));      // 状态流，不在白名单
   kernel.emit(sig({ stream: "mail" }));        // 已有开口链路，不在白名单
-  kernel.emit(sig({ salience: "low" }));       // 显著度过滤
+  kernel.emit(sig({ salience: "low" }));       // 2026-12-05 定调：low 也交给评审模型
   kernel.emit(sig({ delta: "  " }));           // 空描述
   kernel.emit(sig({ actorId: undefined }));    // 无归属
   kernel.emit(sig());                          // 有效信号
   const s = bridge.stats();
-  assert.equal(ingested.length, 1);
-  assert.equal(s.bridged, 1);
+  assert.equal(ingested.length, 2);
+  assert.equal(s.bridged, 2);
   assert.equal(s.skippedStream, 2);
-  assert.equal(s.skippedLowSalience, 1);
+  assert.equal(s.skippedLowSalience, 0);
   assert.equal(s.skippedNoDelta, 1);
   assert.equal(s.skippedNoActor, 1);
   assert.ok(DEFAULT_BRIDGE_STREAMS.includes("finance"));

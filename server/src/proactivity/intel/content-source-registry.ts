@@ -29,6 +29,9 @@ export const DEFAULT_BRIDGE_STREAMS: readonly string[] = [
   "shopping",
   "weather",
   "call_log",
+  // 高价值短信（2026-12-08）：账单/快递走 bill_parcel 直报、票务/预约走日程桥，
+  // 只有「有用但提取不出结构化条目」的短信才从这里进判断池，因此不会双投。
+  "sms",
 ];
 
 /** 单流每小时入板上限：传感器故障刷屏时保护判断池 */

@@ -34,6 +34,7 @@ import { buildCommitmentPrompt, getActiveCommitments } from "../services/commitm
 import { settleScheduleCommitment, upsertScheduleCommitment } from "../services/commitment-store.js";
 import { pushReminderDirectly, reminderStableMessageId } from "../services/reminder-redelivery-service.js";
 import { ReminderDeliveryLedger, renderDeliveryReceiptBlock } from "../services/reminder-delivery-ledger.js";
+import { buildReminderCardFired } from "../services/reminder-card-state.js";
 import {
   taskCompletionPushSummary,
   type TaskCompletionPushPort,
@@ -216,6 +217,7 @@ import {
   suppressMailInterrupt,
   type MailScheduleSyncReport,
 } from "../services/mail-schedule-extractor.js";
+import { extractSmsScheduleDrafts } from "../services/sms-schedule-extractor.js";
 import { estimateDriveMinutes } from "../services/route-duration-service.js";
 
 /** 出发预留起点的新鲜度阈值：最近已知定位超过该时长改走按需实时定位 */
@@ -359,7 +361,7 @@ import { MessageHubService, type MessageHubPlatform } from "../services/message-
 import { MessagePlatformGateway } from "../services/message-platform-gateway.js";
 import { MessageBridgeService } from "../services/message-bridge-service.js";
 import { registerPhoneBridgeTools } from "../tools/phone-bridge-tools.js";
-import { PhoneDataService } from "../services/phone-data-service.js";
+import { PhoneDataService, missedCallScanSignals } from "../services/phone-data-service.js";
 import { registerAlarmTools } from "../tools/alarm-tools.js";
 import { registerMailWatchTools } from "../tools/mail-watch-tools.js";
 import { PhoneBridgeCoordinator } from "../services/phone-bridge-coordinator.js";
@@ -1442,7 +1444,7 @@ export async function createAppServices(
           upsertScheduleCommitment({
             actorId: task.sessionId,
             taskId: task.taskId,
-            text: `提醒：${task.shortTitle || task.title || task.description}`,
+            text: `提醒：${task.shortTitle || task.reminderMessage || task.title || task.description}`,
             deadline: task.nextRunAt ?? task.runAt,
             category: task.category,
           });
@@ -1476,7 +1478,7 @@ export async function createAppServices(
             : `到点未成功执行（本地 ${localTime} 前后），已按失败收口。`;
         recordReminderResultToThread?.(
           task.sessionId,
-          `到点提醒：${task.shortTitle || task.title || task.description}`,
+          `到点提醒：${task.shortTitle || task.reminderMessage || task.title || task.description}`,
           resultText,
         );
       }
@@ -1555,6 +1557,29 @@ export async function createAppServices(
     // 2026-10-05 定调提醒统一归灵动岛，桌面弹窗退役为纯决策出口）。
     // 预告段无 task.title 时给出段名，避免岛上只有泛化「提醒」。
     const preReminder = options?.preReminder === true;
+    // 事项标题回退链：shortTitle（模型产出的中性事项词）→ reminderMessage（模型手笔）
+    // → title（原文兜底）。此前只取 shortTitle/title，模型只写 reminderMessage 时
+    // 主动消息的标题是空串，锁屏/通知栏看不到是哪件事。
+    const eventTitle =
+      task.shortTitle?.trim() || task.reminderMessage?.trim() || task.title?.trim() || "";
+    // 到点触发：原确认卡原地刷成「已提醒」（设计契约：到点只更新原卡，不追加新卡）。
+    // 主动提醒文案仍走下面的投递链，与确认卡解耦。
+    if (!preReminder) {
+      const firedCard = buildReminderCardFired(task.sessionId, task.taskId);
+      if (firedCard) {
+        const frame = JSON.stringify({
+          type: ServerEventType.CardUpdate,
+          payload: { messageId: firedCard.messageId, card: firedCard.card, ok: true },
+        });
+        const mobileOnline = wsConnectionRegistry.hasDeviceClass(task.sessionId, "mobile");
+        const sent = wsConnectionRegistry.trySend(task.sessionId, frame);
+        if (!sent || !mobileOnline) {
+          // 到点手机不在线（或全端离线）：card.update 走离线镜像静默写穿，
+          // 重连补投时原地刷新为「已提醒」——卡片只会被划掉，绝不消失。
+          wsConnectionRegistry.mirrorOffline(task.sessionId, frame);
+        }
+      }
+    }
     // 预告段语气在**建钟/改期时**已经异步润色并落库（SchedulePreReminder.polishedMessage），
     // 到点只做投递（2026-12-06）：把 LLM 从投递链摘出去，避免最长 8s 的润色把
     // 「提前 30 分钟」的提醒拖到不合时宜的时刻。
@@ -1565,7 +1590,7 @@ export async function createAppServices(
         type: ServerEventType.ScheduleReminderFired,
         payload: {
           taskId: task.taskId,
-          title: task.title,
+          title: eventTitle,
           shortTitle: task.shortTitle,
           message: outboundMessage,
           reminderMessage: message,
@@ -1594,7 +1619,7 @@ export async function createAppServices(
       reminderDeliveryLedger.recordDelivered({
         actorId: task.sessionId,
         taskId: task.taskId,
-        title: task.shortTitle || task.title || "提醒",
+        title: eventTitle || "提醒",
         runAt: firedAtIso,
         preReminder,
         channel: "desktop_island",
@@ -1609,7 +1634,7 @@ export async function createAppServices(
       onReminderOfflineRedeliver?.(
         task.taskId,
         task.sessionId,
-        task.title ?? "",
+        eventTitle,
         outboundMessage,
         firedAtIso,
         preReminder,
@@ -1620,7 +1645,7 @@ export async function createAppServices(
         onReminderOfflineRedeliver?.(
           task.taskId,
           task.sessionId,
-          task.title ?? "",
+          eventTitle,
           outboundMessage,
           firedAtIso,
           preReminder,
@@ -1641,7 +1666,7 @@ export async function createAppServices(
           deliveryId: reminderDeliveryId,
           // 稳定 messageId：与触发身份绑定，客户端按 (sessionId, messageId) upsert 去重。
           messageId: reminderStableMessageId(task.taskId, reminderRunAt, false),
-          title: task.shortTitle || task.title || "",
+          title: eventTitle,
           text: outboundMessage,
           importance: "normal",
           kind: "schedule_reminder",
@@ -1657,7 +1682,7 @@ export async function createAppServices(
             const intent = intents.register({
               actorId: task.sessionId,
               kind: "schedule_reminder",
-              title: task.shortTitle || task.title || "日程提醒",
+              title: eventTitle || "日程提醒",
               body: outboundMessage.slice(0, 300),
               risk: "L0",
               deliveryId: reminderDeliveryId,
@@ -1686,7 +1711,7 @@ export async function createAppServices(
           reminderDeliveryLedger.recordDelivered({
             actorId: task.sessionId,
             taskId: task.taskId,
-            title: task.shortTitle || task.title || "提醒",
+            title: eventTitle || "提醒",
             runAt: reminderRunAt,
             preReminder,
             channel: "mobile_bubble",
@@ -2843,7 +2868,7 @@ export async function createAppServices(
           draft: stage.message,
           // 只给事实，不给成文草案：与到点投递时的口径一致
           facts: {
-            事项: fresh.shortTitle || fresh.title || fresh.description || "",
+            事项: fresh.shortTitle || fresh.reminderMessage || fresh.title || fresh.description || "",
             开始时间: formatNextRunAtLocal(
               fresh.nextRunAt ?? fresh.runAt,
               fresh.timezone || "Asia/Shanghai",
@@ -6876,25 +6901,98 @@ export async function createAppServices(
     // 以前只进 SourceStore，进不了「动态」页的快递/账单卡；这里把新同步到的
     // 短信喂给统一识别器，取件码/单号/金额就会落台账并刷新对应卡片。
     // 首次同步可能带出历史存量：只吃最近 7 天，避免把几个月前的快递全翻出来。
-    onNewRecords: (actorId, kind, records) => {
+    onNewRecords: (actorId, kind, records, meta) => {
+      // 通话记录：全量入库照旧；主动扫描只吃「动态新增的未接来电」。
+      // 规则（首次不扫、只扫未接、只看最近 24h）集中在 missedCallScanSignals。
+      if (kind === "call_log") {
+        for (const signal of missedCallScanSignals(actorId, kind, records, {
+          incremental: meta.incremental,
+        })) {
+          try {
+            proactivitySensors.callLogFeeder(signal);
+          } catch {
+            /* 单条信号失败不影响通话记录入库与同步主链路 */
+          }
+        }
+        return;
+      }
       if (kind !== "sms") return;
-      const cutoff = Date.now() - 7 * 24 * 60 * 60_000;
+      // 短信两条后续链路的取数窗口不同：
+      //   - 账单/快递：只吃最近 7 天新增（历史存量不该重复入账）；
+      //   - 票务/预约：提前预订的短信可能早于 7 天，放宽到 30 天，真正过期的事件
+      //     由日程物化桥的时间闸拦掉（宁漏不误）。
+      const billCutoff = Date.now() - 7 * 24 * 60 * 60_000;
+      const scheduleCutoff = Date.now() - 30 * 24 * 60 * 60_000;
+      const scheduleDrafts: ReturnType<typeof extractSmsScheduleDrafts> = [];
+      const intelSignals: Array<Parameters<typeof proactivitySensors.smsFeeder>[0]> = [];
       for (const signal of records) {
-        if (signal.at < cutoff) continue;
+        if (signal.at < scheduleCutoff) continue;
         const payload = (signal.payload ?? {}) as Record<string, unknown>;
         if (payload.recordType !== "record") continue;
         const text = String(payload.body ?? "").trim();
         if (!text) continue;
+        // 自己发出的短信（Android TYPE=2 / sent）不参与识别
+        if (/^(2|sent|outbox|out)$/i.test(String(payload.direction ?? ""))) continue;
+        const address = String(payload.address ?? "").trim();
+        if (signal.at >= billCutoff) {
+          try {
+            billParcelIngest.ingest({
+              actorId,
+              source: "sms",
+              text,
+              at: signal.at,
+              externalId: String(payload.id ?? signal.fingerprint),
+            });
+          } catch {
+            /* 单条识别失败不影响其余短信与同步主链路 */
+          }
+        }
         try {
-          billParcelIngest.ingest({
-            actorId,
-            source: "sms",
-            text,
-            at: signal.at,
-            externalId: String(payload.id ?? signal.fingerprint),
-          });
+          // ① 票务/酒店/预约：确定性规则抽出结构化条目 → 落日程（source=sms）。
+          // 抽出了结构（哪怕后续因过期被时间闸跳过）就不再交给判断模型，
+          // 避免同一件事既进日程又被主动说一遍。
+          const drafts = extractSmsScheduleDrafts({ address, text, atMs: signal.at });
+          if (drafts.length > 0) {
+            scheduleDrafts.push(...drafts);
+            continue;
+          }
+          // ② 抽不出结构化条目、但确有生活信号的短信（到账/欠费/罚单/停电…），
+          // 交给情报判断池：由模型决定现在说 / 稍后说 / 不说，不全量喂原始短信。
+          const verdict = assessSmsUsefulness(text);
+          if (verdict.useful && verdict.reason === "life_signal") {
+            intelSignals.push({
+              actorId,
+              at: signal.at,
+              fingerprint: `sms:intel:${signal.fingerprint}`,
+              salience: "medium",
+              delta: `短信 ${address || "未知号码"}：${redactOtp(text).slice(0, 160)}`,
+              payload: {
+                // 不冒充真实短信记录：动态页/对话上下文的短信卡只认 recordType=record，
+                // 这条仅供情报链路判断，避免同一内容在卡片里出现两次。
+                recordType: "sms_intel",
+                from: address || undefined,
+                address,
+                text: redactOtp(text).slice(0, 300),
+                sourceFingerprint: signal.fingerprint,
+              },
+            });
+          }
         } catch {
-          /* 单条识别失败不影响其余短信与同步主链路 */
+          /* 单条提取失败不影响其余短信与同步主链路 */
+        }
+      }
+      if (scheduleDrafts.length > 0) {
+        void mailScheduleBridge.syncDrafts(actorId, scheduleDrafts).catch((e) => {
+          app.log.warn(
+            `[sms-schedule] 短信票务同步日程失败（忽略）: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        });
+      }
+      for (const signal of intelSignals) {
+        try {
+          proactivitySensors.smsFeeder(signal);
+        } catch {
+          /* 单条信号失败不影响短信入库与同步主链路 */
         }
       }
     },

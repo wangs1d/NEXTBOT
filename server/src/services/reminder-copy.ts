@@ -92,6 +92,20 @@ function stripLeadingTimeExpression(text: string): string {
   }
 }
 
+// ───────────────────── 占位词判定（模型输出契约） ─────────────────────
+
+/**
+ * 模型偶尔把「没填」写成字面量占位词而不是留空（`title: "undefined"` 等）。
+ * 这类字符串是真值，会整段绕过下游所有 `||` 回退链，最终原样显示给用户；
+ * 统一在落库/加载闸口按「缺失」处理，绝不让占位词进展示面。
+ */
+const PLACEHOLDER_COPY_RE = /^(?:undefined|null|nan|none|nil|n\/a|-{1,2})$/i;
+
+export function isPlaceholderCopy(text: string | undefined): boolean {
+  const s = text?.trim() ?? "";
+  return !!s && PLACEHOLDER_COPY_RE.test(s);
+}
+
 // ───────────────────── 回声判定（模型输出契约） ─────────────────────
 
 /**

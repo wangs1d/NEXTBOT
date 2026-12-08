@@ -211,9 +211,12 @@ class _ReminderConfirmCardState extends State<ReminderConfirmCard> {
     final String label = _s(row["label"]);
     final String time = _s(row["time"]);
     final String title = _s(row["title"]);
+    // 取消整卡划掉；到点只划掉命中的那一行，卡本身保留（不删除、不追加）。
     final bool cancelled = _s(row["status"]) == "cancelled" || status == "cancelled";
-    final Color mainInk = cancelled ? strikeInk : ink;
-    final TextDecoration? deco = cancelled ? TextDecoration.lineThrough : null;
+    final bool fired = _s(row["status"]) == "fired";
+    final bool struck = cancelled || fired;
+    final Color mainInk = struck ? strikeInk : ink;
+    final TextDecoration? deco = struck ? TextDecoration.lineThrough : null;
     final Color decoColor = strikeInk.withValues(alpha: 0.5);
 
     return SizedBox(
@@ -229,7 +232,7 @@ class _ReminderConfirmCardState extends State<ReminderConfirmCard> {
               textBaseline: TextBaseline.alphabetic,
               children: <Widget>[
                 if (label.isNotEmpty)
-                  Text(label, style: TextStyle(fontSize: 12, color: cancelled ? strikeInk : hintInk)),
+                  Text(label, style: TextStyle(fontSize: 12, color: struck ? strikeInk : hintInk)),
                 if (label.isNotEmpty && time.isNotEmpty) const SizedBox(width: 5),
                 if (time.isNotEmpty)
                   Text(
@@ -259,7 +262,7 @@ class _ReminderConfirmCardState extends State<ReminderConfirmCard> {
                 fontSize: 15,
                 fontWeight: FontWeight.w400,
                 letterSpacing: 0.1,
-                color: cancelled ? strikeInk : titleInk,
+                color: struck ? strikeInk : titleInk,
                 decoration: deco,
                 decorationColor: decoColor,
               ),

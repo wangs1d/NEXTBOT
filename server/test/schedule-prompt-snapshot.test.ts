@@ -64,6 +64,22 @@ test("pending view: active one-shot reminder renders remaining time and local cl
   });
 });
 
+test("pending view: placeholder/empty copy falls back to description instead of blank event title", async () => {
+  await withTempScheduleFile(async (service) => {
+    // 模型把「没填」写成字面量占位词时，落库闸口会清空；快照再兜 description，
+    // 保证「最近的事项标题」永远不是空行/undefined。
+    await createReminder(service, {
+      title: "undefined",
+      shortTitle: "null",
+      reminderMessage: "NaN",
+      description: "明天九点提醒我去开会",
+    });
+    const snapshot = buildSchedulePromptSnapshot(service, "session-1", false);
+    assert.match(snapshot, /去开会/);
+    assert.doesNotMatch(snapshot, /undefined|null|NaN/);
+  });
+});
+
 test("pending view: reminder 45s away renders less-than-one-minute label", async () => {
   await withTempScheduleFile(async (service) => {
     await createReminder(service, { runAt: new Date(Date.now() + 45_000).toISOString() });

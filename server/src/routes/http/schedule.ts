@@ -62,7 +62,8 @@ function getTaskDisplayTime(task: ScheduleTaskRecord): string {
 }
 
 function toTodayScheduleItem(task: ScheduleTaskRecord): TodayScheduleItem {
-  const title = task.reminderMessage?.trim() || task.title?.trim() || task.description;
+  const title =
+    task.shortTitle?.trim() || task.reminderMessage?.trim() || task.title?.trim() || task.description;
   return {
     id: task.taskId,
     title,
