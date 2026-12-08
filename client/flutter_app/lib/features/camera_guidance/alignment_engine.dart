@@ -34,12 +34,23 @@ class AlignmentResult {
   final GuidanceDirection direction;
   final String message;
   final double progress;
+
+  /// Same verdict with a smoothed direction. The controller uses this so the
+  /// coaching arrow cannot flip left/right on every noisy frame.
+  AlignmentResult withDirection(GuidanceDirection next, {String? message}) =>
+      AlignmentResult(
+        isAligned: isAligned,
+        withinRing: withinRing,
+        direction: next,
+        message: message ?? this.message,
+        progress: progress,
+      );
 }
 
 /// Converts a model box into one simple instruction for the user.
 class AlignmentEngine {
   const AlignmentEngine({
-    this.centerTolerance = 0.075,
+    this.centerTolerance = 0.06,
     this.minScale = 0.72,
     this.maxScale = 1.35,
     this.horizonToleranceRadians = 0.055,
@@ -54,10 +65,11 @@ class AlignmentEngine {
   /// and the alignment test both call this, so the circle the user sees and
   /// the circle that decides "inside" are literally the same circle.
   ///
-  /// The lower bound keeps the ring readable and aimable on 320pt-wide phones,
-  /// where 7.5% of the short side would shrink to 24px.
-  static double ringRadiusFor(Size viewport, {double tolerance = 0.075}) =>
-      math.max(22.0, tolerance * math.min(viewport.width, viewport.height));
+  /// The ring is ~12% of the short side, matching the reference app (about
+  /// 47px across on a 390pt-wide phone). The lower bound keeps it aimable on
+  /// small screens.
+  static double ringRadiusFor(Size viewport, {double tolerance = 0.06}) =>
+      math.max(20.0, tolerance * math.min(viewport.width, viewport.height));
 
   AlignmentResult evaluate({
     required Rect target,
@@ -114,8 +126,12 @@ class AlignmentEngine {
         // kept narrow because "inside the ring" is now the shutter trigger —
         // a dot parked visibly outside must not count as aligned.
         : wasAligned
-            ? distance <= radius * 1.15
-            : distance <= radius * 0.90;
+            // Leaving is forgiving so a trembling hand does not lose the lock.
+            ? distance <= radius * 0.95
+            // Entering leaves room for the whole ball inside the ring, not
+            // just its centre: a ball straddling the stroke does not read as
+            // "found it".
+            : distance <= radius * 0.65;
 
     final bool level = horizonRadians.abs() <= horizonToleranceRadians;
     if (centered && sizeOk && level) {
@@ -130,17 +146,14 @@ class AlignmentEngine {
 
     final GuidanceDirection direction;
     final String message;
-    final double tolerance = viewport == null
-        ? centerTolerance
-        : radius;
+    final double tolerance = viewport == null ? centerTolerance : radius;
     if (!centered) {
-      final bool horizontal = viewport == null
-          ? dx.abs() >= dy.abs()
-          : dxPx.abs() >= dyPx.abs();
-      final bool negative =
-          horizontal ? dx < 0 : dy < 0;
-      final double magnitude =
-          horizontal ? (viewport == null ? dx.abs() : dxPx.abs()) : (viewport == null ? dy.abs() : dyPx.abs());
+      final bool horizontal =
+          viewport == null ? dx.abs() >= dy.abs() : dxPx.abs() >= dyPx.abs();
+      final bool negative = horizontal ? dx < 0 : dy < 0;
+      final double magnitude = horizontal
+          ? (viewport == null ? dx.abs() : dxPx.abs())
+          : (viewport == null ? dy.abs() : dyPx.abs());
       if (magnitude > tolerance * 0.5) {
         if (horizontal) {
           direction =
@@ -153,16 +166,18 @@ class AlignmentEngine {
       } else if (!sizeOk) {
         // Dead centre but the subject is the wrong size: the remaining error is
         // distance, not direction.
-        direction =
-            scale < minScale ? GuidanceDirection.closer : GuidanceDirection.farther;
+        direction = scale < minScale
+            ? GuidanceDirection.closer
+            : GuidanceDirection.farther;
         message = scale < minScale ? "再靠近一点" : "稍微退后一点";
       } else {
         direction = GuidanceDirection.none;
         message = "保持稳定";
       }
     } else if (!sizeOk) {
-      direction =
-          scale < minScale ? GuidanceDirection.closer : GuidanceDirection.farther;
+      direction = scale < minScale
+          ? GuidanceDirection.closer
+          : GuidanceDirection.farther;
       message = scale < minScale ? "再靠近一点" : "稍微退后一点";
     } else {
       direction = horizonRadians < 0

@@ -214,6 +214,11 @@ export type WsRouteDeps = {
   cdpTunnelHub?: import("../services/shared-browser/cdp-tunnel.js").CdpTunnelHub | null;
   /** 消息聚合中心：手机桥接 phone.msg.report 批量落库用；null=未装配 */
   messageHubService?: MessageHubService | null;
+  /**
+   * 手机本地数据源变化（phone.data.changed）：短信库 ContentObserver 触发，
+   * 服务端据此立即做一次增量同步并刷新动态页；未装配时事件静默忽略。
+   */
+  onPhoneDataChanged?: (actorId: string, kind: "sms" | "call_log") => void;
   /** 按需位置协调器：Agent 需要位置时向客户端请求实时 GPS */
   locationCoordinator: LocationCoordinator;
   /** 位置上报管线（方案 A-D）：历史落库 / 围栏判定 / 到达触发；null=未装配 */
@@ -347,6 +352,15 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
     onClientPresenceState,
     onboardingIntroService,
   } = deps;
+
+  /**
+   * phone.data.changed 节流：同一 actor 5s 内只触发一次增量同步。
+   * ContentObserver 在批量写入（如短信备份恢复）时可能连续回调，合并能避免
+   * 对手机桥发起多次并发 invoke。
+   */
+  const lastPhoneDataChangedAt = new Map<string, number>();
+  /** 支持的本地数据源（统一 hook 的 kind 白名单；新增数据源在此登记） */
+  const phoneDataKinds = new Set<string>(["sms", "call_log"]);
 
   // device-bus 处理器依赖（device.* 事件路由）
   const deviceHandlerDeps: DeviceWsHandlerDeps = {
@@ -1410,6 +1424,25 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
               payload: { ok: true, batchId, accepted, duplicates, invalid, total: items.length },
             }),
           );
+          return;
+        }
+
+        if (event.type === ClientEventType.PhoneDataChanged) {
+          // 手机本地数据源变化（短信库 ContentObserver）→ 立即增量同步并刷新动态页。
+          // 只接受手机桥连接；5s 内同一 actor 的重复事件合并（批量写入去抖）。
+          if (!boundActorId || !initAsPhoneBridge) return;
+          if (!deps.onPhoneDataChanged) return;
+          const now = Date.now();
+          const last = lastPhoneDataChangedAt.get(boundActorId) ?? 0;
+          if (now - last < 5_000) return;
+          lastPhoneDataChangedAt.set(boundActorId, now);
+          const rawKind = String((event.payload as Record<string, unknown>)?.kind ?? "sms");
+          if (!phoneDataKinds.has(rawKind)) return;
+          try {
+            deps.onPhoneDataChanged(boundActorId, rawKind as "sms" | "call_log");
+          } catch {
+            /* 同步触发失败不影响连接 */
+          }
           return;
         }
 

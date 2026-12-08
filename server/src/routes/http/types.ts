@@ -177,6 +177,10 @@ export type HttpRouteDeps = {
   billParcelLedger?: import("../../services/bill-parcel-ledger.js").BillParcelLedger | null;
   /** 订阅盘点（动态页月报卡的续费段数据源；未注入时订阅段为空） */
   subscriptionAuditService?: import("../../services/subscription-audit-service.js").SubscriptionAuditService | null;
+  /** 邮箱订阅扫描（绑定邮箱后自动发现订阅；未注入时 scan-mail 端点 503） */
+  subscriptionMailScanService?: import("../../services/subscription-mail-scan-service.js").SubscriptionMailScanService | null;
+  /** 手机本机会员短信直读（绑定手机后扫描订阅扣款短信；未注入时 scan-phone 503） */
+  subscriptionDeviceScanService?: import("../../services/subscription-device-scan-service.js").SubscriptionDeviceScanService | null;
   /** 跨源统一采集库（「动态」tab mail 要事区块数据源；未注入时区块为空） */
   sourceStore?: import("../../proactivity/source-store.js").SourceStore | null;
   /** 行为审计时间线（GET /agent/audit-timeline；可选，未注入时该端点 503） */

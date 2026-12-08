@@ -428,6 +428,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     billParcelLedger: deps.billParcelLedger ?? null,
     sourceStore: deps.sourceStore ?? null,
     subscriptionAudit: deps.subscriptionAuditService ?? null,
+    subscriptionMailScan: deps.subscriptionMailScanService ?? null,
+    subscriptionDeviceScan: deps.subscriptionDeviceScanService ?? null,
   });
   // 今日看板（常驻通知 + 桌面小组件共用，2026-11-23 §5.2/§5.3）
   registerTodayBoardRoutes(app, {

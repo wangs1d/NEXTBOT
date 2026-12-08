@@ -27,9 +27,8 @@ class FirstRunGuide extends StatefulWidget {
   @visibleForTesting
   static bool debugForce = false;
 
-  static bool get suppressed => !debugForce &&
-      !kIsWeb &&
-      Platform.environment["FLUTTER_TEST"] != null;
+  static bool get suppressed =>
+      !debugForce && !kIsWeb && Platform.environment["FLUTTER_TEST"] != null;
 
   /// True when the guide should be shown. Failure to read the flag is treated
   /// as "already seen": a settings hiccup must not re-teach the camera every
@@ -50,8 +49,8 @@ class FirstRunGuide extends StatefulWidget {
   static Future<void> markSeen() async {
     try {
       await UserSettingsStore.instance
-          .write(settingsKey, <String, dynamic>{"seen": true})
-          .timeout(const Duration(milliseconds: 800));
+          .write(settingsKey, <String, dynamic>{"seen": true}).timeout(
+              const Duration(milliseconds: 800));
     } catch (_) {
       // Best effort; worst case the guide shows one extra time.
     }
@@ -72,8 +71,8 @@ class _FirstRunGuideState extends State<FirstRunGuide> {
     ),
     _GuideStep(
       icon: Icons.center_focus_strong_rounded,
-      title: "再让白点走进圆环",
-      body: "彩色圆环固定在构图点不动，只有白点跟着主体走。点进环里就是对准了。",
+      title: "把中间小球移进圆环",
+      body: "彩色圆环会跟着目标跑。移动手机去找它，把屏幕中线的小球放进环里，就是对上了。",
     ),
     _GuideStep(
       icon: Icons.camera_roll_rounded,
@@ -157,8 +156,7 @@ class _FirstRunGuideState extends State<FirstRunGuide> {
                                 decoration: BoxDecoration(
                                   color: i == _step
                                       ? Colors.white
-                                      : Colors.white
-                                          .withValues(alpha: 0.24),
+                                      : Colors.white.withValues(alpha: 0.24),
                                   borderRadius: BorderRadius.circular(3),
                                 ),
                               ),

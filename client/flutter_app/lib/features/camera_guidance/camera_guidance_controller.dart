@@ -52,10 +52,10 @@ class CameraGuidanceController extends ChangeNotifier {
       status: CameraGuidanceStatus.initializing,
       stepCount: plan?.steps.length ?? 1,
       targetRect: first?.targetRect ?? CameraGuidanceState.defaultTargetRect,
-      // The aim ring is part of the assisted camera itself, not something
-      // that waits for a detection: the user must see the target before
-      // anything is recognised, otherwise the feature looks unwired.
-      showTargetGuide: true,
+      // The ring is anchored to something the camera can actually see. It is
+      // hidden until a subject is recognised, so "find the ring" is a real
+      // search rather than a reticle that starts already aligned.
+      showTargetGuide: false,
     );
   }
 
@@ -114,6 +114,26 @@ class CameraGuidanceController extends ChangeNotifier {
   CompositionKind? _lockedKind;
   String _lockedTitle = "";
   int _subjectFrames = 0;
+
+  /// The ring's position on screen. It is anchored to the tracked subject, so
+  /// moving the phone drags the ring across the picture while the centre ball
+  /// stays fixed. Held across dropped frames so the user can keep searching
+  /// instead of losing the point.
+  Rect? _ringRect;
+
+  /// Ignore scene/target churn for a moment after a shot. A small hand movement
+  /// while the photo is being filed must not throw the user into a different
+  /// target area.
+  DateTime? _captureSettledAt;
+
+  /// Last direction shown to the user. Direction flips are debounced so a few
+  /// noisy frames cannot make the arrow jitter left-right.
+  GuidanceDirection _shownDirection = GuidanceDirection.none;
+  GuidanceDirection _directionCandidate = GuidanceDirection.none;
+  DateTime? _directionCandidateAt;
+
+  static const Duration _postCaptureHold = Duration(milliseconds: 1600);
+  static const Duration _directionHold = Duration(milliseconds: 260);
 
   /// Lock on the first subject frame. Waiting for three frames let the ring
   /// hop between scene compositions while the user was already aiming; a
@@ -176,8 +196,7 @@ class CameraGuidanceController extends ChangeNotifier {
     // holding a phone is never perfectly still at the gyro's resolution.
     _movingSince ??= now;
     if (now.difference(_movingSince!) < _motionHold) return;
-    if (_state.guidanceReady ||
-        _state.status == CameraGuidanceStatus.aligned) {
+    if (_state.guidanceReady || _state.status == CameraGuidanceStatus.aligned) {
       stabilityTracker.reset();
       _setState(_state.copyWith(
           status: CameraGuidanceStatus.moving, stabilityProgress: 0));
@@ -210,6 +229,11 @@ class CameraGuidanceController extends ChangeNotifier {
     _movingSince = null;
     _stale = false;
     _zoomBusy = false;
+    _ringRect = null;
+    _captureSettledAt = null;
+    _shownDirection = GuidanceDirection.none;
+    _directionCandidate = GuidanceDirection.none;
+    _directionCandidateAt = null;
     _sceneType = PhotoScene.unknown;
     _candidateScene = null;
     _candidateSceneAt = null;
@@ -227,7 +251,8 @@ class CameraGuidanceController extends ChangeNotifier {
         compositionTitle: "正在观察画面",
         clearScene: true,
         clearPose: true,
-        showTargetGuide: true,
+        clearRingRect: true,
+        showTargetGuide: false,
         zoomAdjusting: false,
         stabilityProgress: 0,
         compositionCandidates: _candidates,
@@ -435,10 +460,12 @@ class CameraGuidanceController extends ChangeNotifier {
             ? (detection.pose != null ? PhotoScene.portrait : PhotoScene.object)
             : _sceneType;
       }
-      if (observed != _sceneType) {
+      final bool captureHold =
+          _captureSettledAt != null && now.isBefore(_captureSettledAt!);
+      if (observed != _sceneType && !captureHold) {
         // Once a target is locked the advice may change with the scene, but
-        // the ring stays where the user was told to aim. Re-deriving it on
-        // every re-classification is what made the point "keep moving".
+        // the ring stays anchored to the subject. Re-deriving it on every
+        // re-classification is what made the point "keep moving".
         final bool lockHeld = _lockedTarget != null;
         if (_sceneType == PhotoScene.unknown ||
             _candidateScene == observed &&
@@ -467,17 +494,28 @@ class CameraGuidanceController extends ChangeNotifier {
             (raw.center - _smoothedRect!.center).distance > 0.3) {
           _smoothedRect = raw;
         } else {
-          // Near the target, damp harder: the model's per-frame jitter is what
-          // kept nudging the dot across the ring boundary.
-          final bool nearTarget =
-              (raw.center - _state.targetRect.center).distance < 0.10;
+          // Near the reticle, damp harder: the model's per-frame jitter is what
+          // kept nudging the ring across the trigger boundary.
+          final bool nearReticle =
+              (raw.center - CameraGuidanceState.aimRect.center).distance < 0.10;
           final double weight =
-              _zoomAdjusting ? 0.7 : (nearTarget ? 0.30 : 0.45);
+              _zoomAdjusting ? 0.7 : (nearReticle ? 0.30 : 0.45);
           _smoothedRect = Rect.lerp(_smoothedRect, raw, weight);
         }
         detection = detection.withRect(_smoothedRect);
+        // The ring is the subject's projection on screen: panning the phone
+        // slides it across the picture while the centre ball stays fixed.
+        _ringRect = _smoothedRect;
       } else {
         _smoothedRect = null;
+        if (_sceneType == PhotoScene.landscape ||
+            _sceneType == PhotoScene.architecture) {
+          // Scenery has no subject to anchor on; keep the ring on the reticle
+          // and let a level horizon be the thing the user can actually fix.
+          _ringRect = CameraGuidanceState.aimRect;
+        }
+        // Otherwise hold the last anchor: a dropped frame must not make the
+        // ring the user is chasing vanish.
       }
 
       // Accelerometer roll is the only reliable horizon source: the pose
@@ -561,19 +599,24 @@ class CameraGuidanceController extends ChangeNotifier {
           (step == null || !step.requireSubject || requiredScene == observed);
       stabilityTracker.requiredStable =
           Duration(milliseconds: step?.requiredStableMs ?? 700);
-      final AlignmentResult result = alignmentEngine.evaluate(
-        target: target,
+      // The user aims the fixed centre ball at the ring, so the geometric fact
+      // that matters is "how far is the subject's centre from the middle of
+      // the screen". Size is handled by the auto-zoom and never competes.
+      final AlignmentResult rawResult = alignmentEngine.evaluate(
+        target: CameraGuidanceState.aimRect,
         subject: validSubject ? detection.subjectRect : null,
         horizonRadians: horizon,
-        requireSubject: sceneOnly ? false : step?.requireSubject ?? hasSubject,
-        subjectMissingMessage: "对准要拍的东西",
+        requireSubject: !sceneOnly,
+        subjectMissingMessage: "移动手机，寻找彩色圆环",
         sceneAlignedMessage: "画面很稳，可以拍",
         viewport: viewport == Size.zero ? null : viewport,
         wasAligned: _wasAligned,
       );
+      final AlignmentResult result =
+          rawResult.withDirection(_smoothedDirection(rawResult.direction, now));
       _wasAligned = result.withinRing;
-      final Rect? frameRect =
-          AutoFrame.rectFor(_sceneType, hasSubject ? detection.subjectRect : null);
+      final Rect? frameRect = AutoFrame.rectFor(
+          _sceneType, hasSubject ? detection.subjectRect : null);
       final PoseGuidanceResult? pose = step == null
           ? null
           : poseEngine.evaluate(
@@ -585,10 +628,9 @@ class CameraGuidanceController extends ChangeNotifier {
         detection.sceneSignals,
         subjectCentric: observed == PhotoScene.portrait,
       );
-      // The assisted-photo trigger is one geometric fact: the subject dot is
-      // inside the target ring. Size, horizon, pose and exposure stay visible
-      // as advice, but none of them can hold the shutter hostage — that was
-      // the over-constrained gate that never opened.
+      // The assisted-photo trigger is one geometric fact: the centre ball is
+      // inside the ring. Size, pose and exposure stay visible as advice, but
+      // none of them can hold the shutter hostage.
       final bool ringAligned =
           sceneOnly ? result.withinRing : validSubject && result.withinRing;
       // The scene label is advice, not a gate: the target ring is already
@@ -638,10 +680,10 @@ class CameraGuidanceController extends ChangeNotifier {
         compositionCandidates: _candidates,
         selectedComposition: _selectedComposition,
         clearSelectedComposition: _selectedComposition == null,
-        activeCompositionKind: step == null
-            ? (picked?.kind ?? _lockedKind)
-            : null,
-        showTargetGuide: true,
+        activeCompositionKind:
+            step == null ? (picked?.kind ?? _lockedKind) : null,
+        ringRect: _ringRect,
+        showTargetGuide: _ringRect != null,
         trackingFresh: validSubject || sceneOnly,
         zoomAdjusting: _zoomAdjusting,
         horizonRadians: horizon,
@@ -665,6 +707,36 @@ class CameraGuidanceController extends ChangeNotifier {
               : 0);
       _analysisInFlight = false;
     }
+  }
+
+  /// Debounces the coaching arrow. Only a direction that survives a short
+  /// window replaces the current one; success and "find the subject" are
+  /// adopted immediately so the reward feels instant.
+  GuidanceDirection _smoothedDirection(GuidanceDirection next, DateTime now) {
+    if (next == GuidanceDirection.none ||
+        next == GuidanceDirection.findSubject) {
+      _shownDirection = next;
+      _directionCandidate = next;
+      _directionCandidateAt = null;
+      return next;
+    }
+    if (next == _shownDirection) {
+      _directionCandidate = next;
+      _directionCandidateAt = null;
+      return next;
+    }
+    if (next != _directionCandidate) {
+      _directionCandidate = next;
+      _directionCandidateAt = now;
+      return _shownDirection;
+    }
+    final DateTime? since = _directionCandidateAt;
+    if (since != null && now.difference(since) >= _directionHold) {
+      _shownDirection = next;
+      _directionCandidateAt = null;
+      return next;
+    }
+    return _shownDirection;
   }
 
   /// One line, highest priority first. A tilted horizon is the one problem
@@ -718,6 +790,10 @@ class CameraGuidanceController extends ChangeNotifier {
     if (_disposed) return;
     _capturedCount += 1;
     _zoomAdjusting = false;
+    // The photo is still being filed for a moment. Treat that window as
+    // "hands off": scene re-classification and target changes are ignored so a
+    // tiny hand movement cannot throw the user into a different area.
+    _captureSettledAt = _now().add(_postCaptureHold);
     _setState(_state.copyWith(
       status: CameraGuidanceStatus.captured,
       zoomAdjusting: false,
@@ -727,11 +803,8 @@ class CameraGuidanceController extends ChangeNotifier {
     await Future<void>.delayed(const Duration(milliseconds: 520));
     if (_disposed) return;
     stabilityTracker.reset();
-    // The shot is done, so the next framing starts from a clean lock.
-    _lockedTarget = null;
-    _lockedKind = null;
-    _lockedTitle = "";
-    _subjectFrames = 0;
+    // The locked composition and the ring anchor are deliberately kept: the
+    // user has not moved, so the next frame starts from the same target.
     if (currentStep != null && !isLastStep) {
       final int next = _state.stepIndex + 1;
       _setState(_state.copyWith(

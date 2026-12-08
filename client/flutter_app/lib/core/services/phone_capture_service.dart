@@ -55,6 +55,8 @@ class CapturedPhoneMessage {
 ///
 ///  - 原生通知监听服务（MessageCaptureListenerService）批量推
 ///    `onMessagesCaptured`，本服务校验后经 [onBatch] 交给 PhoneBridgeService 上报；
+///  - 本地数据源变化（短信库/通话记录等）统一走 `onLocalDataChanged(kind)`，
+///    由 [onLocalDataChanged] 交给 PhoneBridgeService 上报 phone.data.changed；
 ///  - [drainQueue] 在桥接上线时取走引擎未运行期间落盘积压的消息补报；
 ///  - [isListenerEnabled]/[openListenerSettings] 供设置页做通知使用权引导；
 ///  - [startBridgeService] 拉起常驻前台服务保活。
@@ -68,14 +70,29 @@ class PhoneCaptureService {
   bool _initialized = false;
   final StreamController<List<CapturedPhoneMessage>> _batchController =
       StreamController<List<CapturedPhoneMessage>>.broadcast();
+  final StreamController<String> _localDataChangedController =
+      StreamController<String>.broadcast();
 
   /// 捕获到的消息批次（原生批量合并后推送，约 1.5s 一批）
   Stream<List<CapturedPhoneMessage>> get onBatch => _batchController.stream;
+
+  /// 手机本地数据源变化（kind：sms / call_log …，原生 ContentObserver 去抖后推送）。
+  /// 服务端据此立即增量同步对应数据源，取代定时轮询；新数据源复用同一通道。
+  Stream<String> get onLocalDataChanged => _localDataChangedController.stream;
 
   void ensureInitialized() {
     if (_initialized) return;
     _initialized = true;
     _channel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == "onLocalDataChanged") {
+        final Object? args = call.arguments;
+        final String kind =
+            args is Map ? (args["kind"]?.toString() ?? "") : "";
+        if (kind.isNotEmpty && _localDataChangedController.hasListener) {
+          _localDataChangedController.add(kind);
+        }
+        return null;
+      }
       if (call.method == "onMessagesCaptured") {
         final List<dynamic>? raw = call.arguments as List<dynamic>?;
         final batch = <CapturedPhoneMessage>[];

@@ -34,6 +34,7 @@ import {
   type IncomingMail,
   type MailWatchConfig,
   type MailWatchDeps,
+  type MailWatchFetchedMail,
   type MailWatchStatus,
   type MailboxAccount,
 } from "./mail-watch-service.js";
@@ -76,6 +77,11 @@ export type MailWatchRegistryDeps = Omit<MailWatchDeps, "persistPath" | "account
    * 多租户云端必须为 false——那种时候"没带身份"就该拒，不能替别人收凭据。
    */
   allowAnonymousFallback?: boolean;
+  /**
+   * 账号绑定成功（写入了授权码）后的回调：订阅自动发现在这里跑首轮扫描
+   * （2026-12-08）。异常被吞掉，绑定本身不因扫描失败而失败。
+   */
+  onAccountBound?: (actorId: string) => void;
 };
 
 interface StoredMailboxPass {
@@ -135,6 +141,8 @@ export class MailWatchRegistry {
   private readonly envOrphanPass: string;
   private readonly accounts = new Map<string, LiveAccount>();
   private readonly engines = new Map<string, MailWatchService>();
+  /** 绑定成功回调（订阅自动发现首扫；见 MailWatchRegistryDeps.onAccountBound） */
+  private readonly onAccountBound?: (actorId: string) => void;
   /** 只用于产出"这个账号还没配邮箱"的同形状状态，永不启动 */
   private readonly statusShell: MailWatchService;
   private started = false;
@@ -144,8 +152,9 @@ export class MailWatchRegistry {
   constructor(deps: MailWatchRegistryDeps = {}) {
     this.env = deps.env ?? process.env;
     this.base = readMailWatchConfig(this.env);
-    const { stateDir, ...service } = deps;
+    const { stateDir, onAccountBound, ...service } = deps;
     this.serviceDeps = service;
+    this.onAccountBound = onAccountBound;
     this.dir = stateDir ?? join(getDataDir(), "mail-watch");
     this.accountsPath = join(this.dir, "accounts.json");
     this.legacyStatePath = join(this.dir, "processed-uids.json");
@@ -339,6 +348,15 @@ export class MailWatchRegistry {
     this.accounts.set(k, account);
     this.persistAccounts();
     const engine = this.syncEngine(account);
+    // 绑定即发现：授权码落定后让订阅扫描跑一轮（订阅收据多半早就躺在邮箱里）。
+    // 回调里自行承担失败，不影响绑定结果。
+    if (pass && this.onAccountBound) {
+      try {
+        this.onAccountBound(actorId);
+      } catch {
+        /* 扫描启动失败不阻断绑定 */
+      }
+    }
     if (pass && !account.passStored) {
       this.log(
         "warn",
@@ -466,6 +484,16 @@ export class MailWatchRegistry {
   engineOf(actorId: string): MailWatchService | null {
     const account = this.accounts.get(this.key(actorId));
     return account ? this.syncEngine(account) : null;
+  }
+
+  /**
+   * 只读拉最近 limit 封（订阅自动发现用，2026-12-08）。
+   * 没绑邮箱返回 null；已绑定但缺授权码/连不上时由引擎抛错，调用方如实呈现。
+   */
+  async fetchRecentForScan(actorId: string, limit: number): Promise<MailWatchFetchedMail[] | null> {
+    const account = this.accounts.get(this.key(actorId));
+    if (!account) return null;
+    return this.syncEngine(account).fetchRecentForScan(limit);
   }
 
   /**

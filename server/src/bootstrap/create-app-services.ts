@@ -236,6 +236,8 @@ import { EmailOtpService } from "../services/email-otp-service.js";
 import { MediaMusicService } from "../services/media-music-service.js";
 import { createImapflowClient, purgeStoredOtpMailSignals } from "../services/mail-watch-service.js";
 import { MailWatchRegistry } from "../services/mail-watch-registry.js";
+import { SubscriptionMailScanService } from "../services/subscription-mail-scan-service.js";
+import { SubscriptionDeviceScanService } from "../services/subscription-device-scan-service.js";
 import { BillParcelLedger } from "../services/bill-parcel-ledger.js";
 import { BillParcelIngestService } from "../services/bill-parcel-ingest-service.js";
 import { assessSmsUsefulness, redactOtp } from "../services/sms-usefulness.js";
@@ -1299,6 +1301,9 @@ export async function createAppServices(
 
   // 初始化手机桥接协调器（须在智能提醒系统之前，供其调度 phone.ring）
   let phoneDataServiceRef: PhoneDataService | null = null;
+  // 手机本机会员短信直读（2026-12-08）：手机上线/绑定后自动回溯订阅扣款短信。
+  // 服务在装配后段才创建，这里先声明晚绑定，避免为它调整启动顺序。
+  let subscriptionDeviceScanRef: SubscriptionDeviceScanService | null = null;
   const phoneBridgeCoordinator = new PhoneBridgeCoordinator({
     onSync: (actorId, payload) => {
       wsConnectionRegistry.trySend(
@@ -1312,10 +1317,12 @@ export async function createAppServices(
         void phoneDataServiceRef
           ?.syncActor(actorId)
           .then(() => {
+            // 手机刚绑定/上线：设备直读会员短信（非强制，6 小时内不重复扫）
+            void subscriptionDeviceScanRef?.scanActor(actorId);
             wsConnectionRegistry.trySend(
               actorId,
               JSON.stringify({
-                type: ServerEventType.PhoneDataUpdated,
+                type: ServerEventType.DynamicsUpdated,
                 payload: { source: "phone", at: new Date().toISOString() },
               }),
             );
@@ -6672,6 +6679,9 @@ export async function createAppServices(
     //   - 账单 = 汇总型 → medium + 6h 冷却，真正的汇总口径交给台账与工具。
     onMatched: (info) => billParcelReporter.report(info),
   });
+  // 订阅自动发现（2026-12-08）：绑定邮箱后扫描订阅/收据类邮件 → 写订阅台账 +
+  // 账单台账「订阅续费」流水。晚绑定到 MailWatch 的两个回调里（先声明后赋值）。
+  let subscriptionMailScan: SubscriptionMailScanService | null = null;
   const mailWatch = new MailWatchRegistry({
     env: process.env,
     // 单机装机（未开周界鉴权）允许"没带身份"的授权码提交认给本机唯一账号；
@@ -6680,6 +6690,14 @@ export async function createAppServices(
     messageHub: messageHubService,
     // 账单/快递识别：邮件侧与短信侧共用同一套规则与台账（2026-11-13）
     billParcel: billParcelIngest,
+    // 订阅自动发现（2026-12-08）：新邮件先过一遍订阅抽取（早于营销/noise 短路），
+    // 绑定邮箱成功后自动扫最近的订阅收据邮件。闭包晚绑定：扫描服务在下面才创建。
+    onSubscriptionMail: (mail) => {
+      void subscriptionMailScan?.ingestMail(mail);
+    },
+    onAccountBound: (actorId) => {
+      void subscriptionMailScan?.scanActor(actorId, { force: true });
+    },
     // 生产 IMAP 客户端（imapflow，每轮 poll 新建连接用完即弃）。此前从未注入——
     // 邮件链即使填了授权码也会「running=true 但空转」（2026-10-01 补接线）。
     // cfg 由 service 每轮传入（含运行时 applyPass 设置的授权码）。
@@ -6732,6 +6750,39 @@ export async function createAppServices(
             : {}),
         });
       })();
+      // 动态页事件驱动刷新：IDLE 收到的新邮件已落 sourceStore，广播后客户端立即重拉，
+      // 不再依赖页面 2 分钟空闲刷新。广播失败不影响邮件处理主链路。
+      try {
+        wsConnectionRegistry.trySend(
+          mail.actorId,
+          JSON.stringify({
+            type: ServerEventType.DynamicsUpdated,
+            payload: { source: "mail", at: new Date().toISOString() },
+          }),
+        );
+      } catch {
+        /* 广播失败忽略 */
+      }
+    },
+  });
+  subscriptionMailScan = new SubscriptionMailScanService({
+    mailWatch,
+    subscriptions: subscriptionAuditService,
+    ledger: billParcelLedger,
+    logger: (level, message) => {
+      if (level === "warn") app.log.warn(`[subscription-mail-scan] ${message}`);
+      else app.log.info(`[subscription-mail-scan] ${message}`);
+    },
+  });
+  // 手机本机会员短信直读（2026-12-08）：不依赖邮箱，直接读短信库里的
+  // 会员/续费/扣款短信；手机上线时自动扫，订阅页也可手动触发。
+  subscriptionDeviceScanRef = new SubscriptionDeviceScanService({
+    phone: phoneBridgeCoordinator,
+    subscriptions: subscriptionAuditService,
+    ledger: billParcelLedger,
+    logger: (level, message) => {
+      if (level === "warn") app.log.warn(`[subscription-device-scan] ${message}`);
+      else app.log.info(`[subscription-device-scan] ${message}`);
     },
   });
   // P2 邮箱自动接入（2026-10-01，2026-11-02 改逐账号）：注册登录留下的邮箱逐个接线
@@ -6946,6 +6997,13 @@ export async function createAppServices(
           } catch {
             /* 单条识别失败不影响其余短信与同步主链路 */
           }
+          // 订阅扣款短信实时汇入（2026-12-08）：会员续费短信不需要等页面打开
+          void subscriptionDeviceScanRef?.ingestSms(actorId, {
+            body: text,
+            atMs: signal.at,
+            direction: String(payload.direction ?? ""),
+            id: payload.id,
+          });
         }
         try {
           // ① 票务/酒店/预约：确定性规则抽出结构化条目 → 落日程（source=sms）。
@@ -7185,39 +7243,11 @@ export async function createAppServices(
   // 负责重启后仍能查历史。必须放在 sourceStore 定义之后。
   registerMailWatchTools(toolRegistry, { mailWatch, sourceStore });
 
-  // 授权/上线立即同步；周期同步与 Agent 查询复用同一分页、去重、持久化路径。
-  // 兼容旧 CALL_LOG_SYNC_INTERVAL_MIN；0 只关闭定时任务，不关闭授权后同步。
-  {
-    const syncMin = Number(process.env.PHONE_DATA_SYNC_INTERVAL_MIN ?? process.env.CALL_LOG_SYNC_INTERVAL_MIN ?? 30);
-    const intervalMs = Number.isFinite(syncMin) && syncMin > 0 ? syncMin * 60_000 : 0;
-    if (intervalMs > 0 && sourceStore.enabled()) {
-      const syncAllOnline = (): void => {
-        const online = phoneBridgeCoordinator.onlineActorIds();
-        if (online.length === 0) return;
-        for (const actorId of online) {
-          // 同步完成 → 通知客户端刷新动态页（短信卡/快递卡不必等下次切 tab）
-          void phoneDataService
-            .syncActor(actorId)
-            .then(() => {
-              wsConnectionRegistry.trySend(
-                actorId,
-                JSON.stringify({
-                  type: ServerEventType.PhoneDataUpdated,
-                  payload: { source: "phone", at: new Date().toISOString() },
-                }),
-              );
-            })
-            .catch(() => {});
-        }
-      };
-      const firstTimer = setTimeout(syncAllOnline, 1500);
-      const loopTimer = setInterval(syncAllOnline, intervalMs);
-      if (typeof firstTimer.unref === "function") firstTimer.unref();
-      if (typeof loopTimer.unref === "function") loopTimer.unref();
-      app.addHook("onClose", async () => { clearTimeout(firstTimer); clearInterval(loopTimer); });
-      console.log(`[Bootstrap] 短信/通话记录后台同步已装配：间隔 ${Math.round(intervalMs / 60_000)} 分钟`);
-    }
-  }
+  // 短信/通话记录改为事件驱动（2026-12-08）：
+  //   - 短信：Android ContentObserver 监听 content://sms → phone.data.changed →
+  //     onPhoneDataChanged（registerWebSocketRoute 注入）→ 立即增量同步；
+  //   - 授权/手机桥上线：PhoneBridgeCoordinator.onSync 里立即同步一次。
+  // 不再装配分钟级定时轮询；旧 PHONE_DATA_SYNC_INTERVAL_MIN 一并废弃。
 
   // ─── Task 16 消费管家闭环装配（场景B）───
   // 工具执行成功 → hookBus tool.executed → 自动入账（finance-deep）
@@ -8928,6 +8958,8 @@ export async function createAppServices(
     // 「动态」tab 聚合区块（账单快递台账 + 跨源 mail 要事 + §9 月报卡订阅段）
     billParcelLedger,
     subscriptionAuditService,
+    subscriptionMailScanService: subscriptionMailScan,
+    subscriptionDeviceScanService: subscriptionDeviceScanRef,
     sourceStore,
     brainCenter,
     bodyCenter,
@@ -8963,6 +8995,22 @@ export async function createAppServices(
     agentMemorySyncService,
     unifiedIdempotencyService,
     phoneBridgeCoordinator,
+    // 手机本地数据源变化（统一 hook：phone.data.changed，kind 决定同步哪一路）：
+    // 服务端只增量同步变化的数据源，完成后广播动态页刷新——替代此前的定时轮询。
+    onPhoneDataChanged: (actorId, kind) => {
+      void phoneDataService
+        .syncKind(actorId, kind)
+        .then(() => {
+          wsConnectionRegistry.trySend(
+            actorId,
+            JSON.stringify({
+              type: ServerEventType.DynamicsUpdated,
+              payload: { source: "phone", at: new Date().toISOString() },
+            }),
+          );
+        })
+        .catch(() => {});
+    },
     sharedBrowserCoordinator,
     cdpTunnelHub,
     messageHubService,

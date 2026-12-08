@@ -3,7 +3,9 @@ import "dart:typed_data";
 import "package:camera/camera.dart";
 // ignore: depend_on_referenced_packages
 import "package:camera_platform_interface/camera_platform_interface.dart";
+import "package:flutter/painting.dart";
 import "package:flutter_test/flutter_test.dart";
+import "package:nextbot/features/camera_guidance/auto_composition.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_controller.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_plan.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_state.dart";
@@ -18,6 +20,20 @@ class _SilentEngine implements RealtimeVisionEngine {
   @override
   Future<VisionDetection?> analyze(CameraImage frame) async =>
       VisionDetection.lost;
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _SubjectEngine implements RealtimeVisionEngine {
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<VisionDetection?> analyze(CameraImage frame) async =>
+      const VisionDetection(
+          subjectRect: Rect.fromLTWH(.30, .20, .40, .60),
+          scene: PhotoScene.portrait);
 
   @override
   Future<void> dispose() async {}
@@ -113,7 +129,9 @@ void main() {
     controller.submitFrame(_frame());
     await Future<void>.delayed(Duration.zero);
 
-    expect(controller.state.showTargetGuide, isTrue);
+    // The ring is anchored to a recognised subject, so an empty frame has
+    // nothing for the user to find yet.
+    expect(controller.state.showTargetGuide, isFalse);
     expect(controller.state.stepCount, 2);
     expect(controller.state.stepIndex, 0);
 
@@ -128,19 +146,20 @@ void main() {
     controller.dispose();
   });
 
-  test("free capture always shows the aim ring", () async {
+  test("free capture reveals the aim ring once a subject is found", () async {
     final CameraGuidanceController controller = CameraGuidanceController(
-      visionEngine: _SilentEngine(),
+      visionEngine: _SubjectEngine(),
       analysisInterval: Duration.zero,
     );
     await controller.initialize();
-    // The assisted camera must show its target before anything is detected;
-    // an empty frame without a ring is what looked like an unwired feature.
-    expect(controller.state.showTargetGuide, isTrue);
+    // Nothing recognised yet: there is no ring to find, so the user is not
+    // shown a reticle that would already look aligned.
+    expect(controller.state.showTargetGuide, isFalse);
     controller.submitFrame(_frame());
     await Future<void>.delayed(Duration.zero);
 
     expect(controller.state.showTargetGuide, isTrue);
+    expect(controller.state.ringRect, isNotNull);
     expect(controller.state.stepCount, 1);
     controller.dispose();
   });

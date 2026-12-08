@@ -46,6 +46,25 @@ class MessageCapturePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return true
         }
 
+        /**
+         * 手机本地数据源变化（短信库/通话记录等）的统一 hook 入口：
+         * 轻量通知 Dart 上报 phone.data.changed(kind)，服务端据此立即增量同步对应数据源。
+         * 新增数据源只需传新的 kind，不再为每个来源加专用方法/通道。
+         * 通道不存在（引擎未起）时丢弃：手机桥重连时的 onSync 会做一次补齐。
+         */
+        fun dispatchLocalDataChanged(kind: String): Boolean {
+            val ch = channel ?: return false
+            val normalized = kind.trim().ifEmpty { "sms" }
+            mainHandler.post {
+                try {
+                    ch.invokeMethod("onLocalDataChanged", mapOf("kind" to normalized))
+                } catch (e: Exception) {
+                    Log.w(TAG, "dispatchLocalDataChanged failed", e)
+                }
+            }
+            return true
+        }
+
         fun detachEngine() {
             channel = null
             MessageCaptureListenerService.dartChannelReady = false

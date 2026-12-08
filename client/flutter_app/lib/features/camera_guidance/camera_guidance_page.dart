@@ -114,8 +114,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   /// One id per guided session: burst frames and multi-step plans share it,
   /// which is what album burst grouping reconciles on.
-  late final String _sessionId =
-      "s-${DateTime.now().millisecondsSinceEpoch}";
+  late final String _sessionId = "s-${DateTime.now().millisecondsSinceEpoch}";
 
   Uint8List? _referenceBytes;
 
@@ -284,13 +283,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Future<void> _loadGalleryThumb() async {
     try {
       if (!await _saver.ensurePermission()) return;
-      final AssetEntity? latest =
-          await DeviceAlbumCache.instance.latest();
+      // 相册页的网格缩略图是 340px；趁用户在取景这段时间先把首页备好，
+      // 点「打开相册」时直接命中内存，不再一张张加载出来。
+      unawaited(DeviceAlbumCache.instance.preload());
+      final AssetEntity? latest = await DeviceAlbumCache.instance.latest();
       if (latest == null) return;
       final Uint8List? thumb = await DeviceAlbumCache.instance.thumb(
         latest,
-        size: 240,
-        quality: 82,
+        size: DeviceAlbumCache.cellThumbSize,
       );
       if (!mounted || thumb == null) return;
       setState(() => _galleryThumb = thumb);
@@ -584,7 +584,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _guidance.submitZoomBusy(true);
     try {
       await camera.setZoomLevel(next);
-        if (mounted && identical(camera, _camera)) {
+      if (mounted && identical(camera, _camera)) {
         _zoom = next;
       }
     } catch (_) {
@@ -657,8 +657,10 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }
     _capturing = true;
     _zoomPolicy.reset();
-    _zoomConvergence.reset();
-    _zoomKey = null;
+    // Deliberately do NOT reset the zoom budget here. It belongs to the
+    // framing target, and taking a picture is not a new target: re-arming it
+    // made the lens walk right after the shot, which read as the picture
+    // jumping on its own. A real target change re-arms it via [_zoomKey].
     // Freeze the look now: the photo must match what the user saw at this
     // instant, even if the scene finishes changing while it is processed.
     final LookSnapshot look = _lookSnapshot;
@@ -870,12 +872,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         state.detection?.sceneSignals?.brightness ?? _lookPivot;
     if ((brightness - _lookPivot).abs() < 0.02 &&
         (_lastLookUpdate == null ||
-            now.difference(_lastLookUpdate!) < const Duration(milliseconds: 220))) {
+            now.difference(_lastLookUpdate!) <
+                const Duration(milliseconds: 220))) {
       return;
     }
     if (_lastLookUpdate != null &&
-        now.difference(_lastLookUpdate!) <
-            const Duration(milliseconds: 220)) {
+        now.difference(_lastLookUpdate!) < const Duration(milliseconds: 220)) {
       return;
     }
     _lastLookUpdate = now;
@@ -1014,19 +1016,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 Positioned(
                   top: 10,
                   right: 16,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      _buildVoiceButton(),
-                      const SizedBox(width: 8),
-                      _buildFilmButton(),
-                    ],
-                  ),
+                  child: _buildVoiceButton(),
                 ),
                 Positioned(
                   top: 10,
-                  left: 68,
-                  right: 116,
+                  left: 62,
+                  right: 100,
                   child: Center(
                     child: ListenableBuilder(
                         listenable: _guidance,
@@ -1115,8 +1110,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                       builder: (_, __) => CameraGuidanceOverlay(
                           state: _guidance.state,
                           referenceImageBytes: _referenceBytes,
-                          template: _templateOverride ??
-                              CompositionTemplate.auto)),
+                          template:
+                              _templateOverride ?? CompositionTemplate.auto)),
                   _buildFocusIndicator(fitted),
                 ]),
               ),
@@ -1265,8 +1260,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           if (candidates.isEmpty) return const SizedBox.shrink();
           // Template choices ride along in the same sheet: nothing new on
           // the viewfinder, one double tap reaches both.
-          final List<CompositionTemplate> templates =
-              <CompositionTemplate>[
+          final List<CompositionTemplate> templates = <CompositionTemplate>[
             CompositionTemplate.auto,
             ...CompositionTemplates.forScene(_guidance.state.sceneType),
           ].toList();
@@ -1424,7 +1418,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 Align(alignment: Alignment.center, child: _buildShutter(state)),
                 Align(
                   alignment: Alignment.centerRight,
-                  child: _buildLensSwitch(),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _buildFilmButton(),
+                      const SizedBox(width: 8),
+                      _buildLensSwitch(),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -1483,9 +1484,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  /// The stock picker. It sits in the top-right corner, not next to the
-  /// gallery: the bottom-left slot belongs to the photo library alone, and two
-  /// buttons side by side there read as two ways to do the same thing.
+  /// The stock picker. A camera's filter entry belongs with the capture
+  /// controls, not in the top bar: it sits bottom-right next to the lens
+  /// switch, where thumbs already are.
   Widget _buildFilmButton() {
     return Material(
       color: _showFilmDrawer
@@ -1582,12 +1583,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         _galleryThumb;
     final int count = _shots.length + _pending.length;
     final ShotPhase? phase = pending?.phase.value;
-    final bool saving =
-        phase == ShotPhase.queued || phase == ShotPhase.grading || phase == ShotPhase.saving;
+    final bool saving = phase == ShotPhase.queued ||
+        phase == ShotPhase.grading ||
+        phase == ShotPhase.saving;
     return GestureDetector(
       onTap: () => unawaited(_openGallery()),
-      onLongPress:
-          count == 0 ? null : () => unawaited(_openSheet()),
+      onLongPress: count == 0 ? null : () => unawaited(_openSheet()),
       child: Container(
         width: 54,
         height: 54,
@@ -1604,7 +1605,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
               Image.memory(
                 thumb,
                 fit: BoxFit.cover,
-                cacheWidth: 240,
+                cacheWidth: DeviceAlbumCache.cellThumbSize,
                 gaplessPlayback: true,
               )
             else
@@ -1663,8 +1664,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
               unawaited(_startBurst());
             }
           : null,
-      onLongPressEnd:
-          enabled ? (_) => unawaited(_stopBurst()) : null,
+      onLongPressEnd: enabled ? (_) => unawaited(_stopBurst()) : null,
       behavior: HitTestBehavior.opaque,
       child: SizedBox(
         width: 88,
@@ -1832,9 +1832,7 @@ class _ZoomChip extends StatelessWidget {
         child: Text(
           label,
           style: TextStyle(
-            color: active
-                ? Colors.white
-                : Colors.white.withValues(alpha: 0.55),
+            color: active ? Colors.white : Colors.white.withValues(alpha: 0.55),
             fontSize: 12,
             fontWeight: active ? FontWeight.w700 : FontWeight.w500,
             letterSpacing: 0.2,

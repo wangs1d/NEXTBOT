@@ -178,6 +178,38 @@ export interface DynamicsRouteDeps {
   sourceStore?: SourceStore | null;
   /** 订阅台账（月报订阅段 + 动态页订阅卡/管理页的数据源；未注入时该区块为空） */
   subscriptionAudit?: DynamicsSubscriptionAudit | null;
+  /** 邮箱订阅扫描（绑定邮箱后自动发现；未注入时 scan-mail 返回 503） */
+  subscriptionMailScan?: {
+    scanActor(
+      actorId: string,
+      opts?: { force?: boolean },
+    ): Promise<{
+      ok: boolean;
+      scanned: number;
+      matched: number;
+      imported: number;
+      skipped: number;
+      skippedRecent?: boolean;
+      scannedAt?: string;
+      error?: string;
+    }>;
+  } | null;
+  /** 手机本机会员短信直读（绑定手机后扫描订阅扣款短信；未注入时 scan-phone 503） */
+  subscriptionDeviceScan?: {
+    scanActor(
+      actorId: string,
+      opts?: { force?: boolean },
+    ): Promise<{
+      ok: boolean;
+      scanned: number;
+      matched: number;
+      imported: number;
+      skipped: number;
+      skippedRecent?: boolean;
+      scannedAt?: string;
+      error?: string;
+    }>;
+  } | null;
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -616,10 +648,12 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
   );
 
   // ─── 订阅台账（动态页订阅卡 / 订阅管理页）────────────────────────
-  // GET    /api/dynamics/subscriptions           管理页轻量取数（不拉整包动态）
-  // POST   /api/dynamics/subscriptions           手动添加一条
-  // POST   /api/dynamics/subscriptions/update    状态操作（退订/忽略/恢复/改续费日/备注）
-  // POST   /api/dynamics/subscriptions/import    批量入库（CSV 解析结果 / 邮件扫描确认结果）
+  // GET    /api/dynamics/subscriptions            管理页轻量取数（不拉整包动态）
+  // POST   /api/dynamics/subscriptions            手动添加一条
+  // POST   /api/dynamics/subscriptions/update     状态操作（退订/忽略/恢复/改续费日/备注）
+  // POST   /api/dynamics/subscriptions/import     批量入库（CSV 解析结果）
+  // POST   /api/dynamics/subscriptions/scan-mail  扫描绑定邮箱自动发现订阅（2026-12-08）
+  // POST   /api/dynamics/subscriptions/scan-phone 扫描手机本机会员短信自动发现（2026-12-08）
   // POST   /api/dynamics/subscriptions/batch/undo 整批撤销最近导入
 
   /** 校验并裁剪一条导入/手动输入；不合法返回 null（批量时跳过该条）。 */
@@ -771,6 +805,74 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         imported: result.records.length,
         skipped: rawItems.length - items.length + result.skipped,
         records: result.records.map(pickSubscription),
+      };
+    },
+  );
+
+  /**
+   * 扫描绑定邮箱自动发现订阅（2026-12-08）。
+   *
+   * 只读检索最近的订阅/收据类邮件，识别出的订阅写订阅台账、对应的实际扣款写
+   * 账单台账（billType=订阅续费）。绑定邮箱时服务端也会自动跑一轮；这个端点
+   * 是「空态主动重扫 / 用户想立刻刷新」的入口。
+   */
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/scan-mail",
+    async (request, reply) => {
+      const scanner = deps.subscriptionMailScan;
+      if (!scanner) return reply.code(503).send({ ok: false, error: "邮件订阅扫描未启用" });
+      const b = request.body;
+      const actorId = resolveActorId({
+        userId: typeof b?.userId === "string" ? b.userId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
+      });
+      const result = await scanner.scanActor(actorId, { force: true });
+      if (!result.ok) {
+        return reply.code(400).send({ ok: false, error: result.error ?? "邮箱扫描失败" });
+      }
+      const a = audit();
+      return {
+        ok: true,
+        scanned: result.scanned,
+        matched: result.matched,
+        imported: result.imported,
+        skipped: result.skipped,
+        scannedAt: result.scannedAt ?? null,
+        subscriptions: a ? await buildSubscriptionSection(a, actorId) : null,
+      };
+    },
+  );
+
+  /**
+   * 扫描手机本机会员短信（2026-12-08）。
+   *
+   * 绑定手机/授权短信后，直接读短信库近 12 个月的会员/续费/扣款短信，
+   * 识别出的订阅写订阅台账、对应实际扣款写「订阅续费」账单。
+   * 手机不在线或未授权时返回可读原因，客户端直接展示。
+   */
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/scan-phone",
+    async (request, reply) => {
+      const scanner = deps.subscriptionDeviceScan;
+      if (!scanner) return reply.code(503).send({ ok: false, error: "手机订阅扫描未启用" });
+      const b = request.body;
+      const actorId = resolveActorId({
+        userId: typeof b?.userId === "string" ? b.userId : undefined,
+        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
+      });
+      const result = await scanner.scanActor(actorId, { force: true });
+      if (!result.ok) {
+        return reply.code(400).send({ ok: false, error: result.error ?? "手机短信扫描失败" });
+      }
+      const a = audit();
+      return {
+        ok: true,
+        scanned: result.scanned,
+        matched: result.matched,
+        imported: result.imported,
+        skipped: result.skipped,
+        scannedAt: result.scannedAt ?? null,
+        subscriptions: a ? await buildSubscriptionSection(a, actorId) : null,
       };
     },
   );

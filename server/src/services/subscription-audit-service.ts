@@ -25,13 +25,14 @@ export type SubscriptionStatus = "candidate" | "confirmed" | "cancelled" | "igno
 
 /**
  * 记录来源（2026-12-01 动态页订阅卡）：
- * audit=账本规律检测 / manual=用户手动添加 / csv=账单文件导入 / email=邮件扫描识别。
+ * audit=账本规律检测 / manual=用户手动添加 / csv=账单文件导入 / email=邮件扫描识别 /
+ * phone=手机本机会员短信直读（2026-12-08）。
  * 旧记录无此字段时按 audit 展示。
  */
-export type SubscriptionSource = "audit" | "manual" | "csv" | "email";
+export type SubscriptionSource = "audit" | "manual" | "csv" | "email" | "phone";
 
 function isSource(v: unknown): v is SubscriptionSource {
-  return v === "audit" || v === "manual" || v === "csv" || v === "email";
+  return v === "audit" || v === "manual" || v === "csv" || v === "email" || v === "phone";
 }
 
 /** 取消方式：agent=自动执行通道代办完成 / guide=生成取消路径指引由用户手动完成 */

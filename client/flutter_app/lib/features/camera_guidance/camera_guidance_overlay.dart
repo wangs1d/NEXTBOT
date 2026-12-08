@@ -14,7 +14,7 @@ class CameraGuidanceOverlay extends StatefulWidget {
     super.key,
     required this.state,
     this.referenceImageBytes,
-    this.referenceOpacity = 0.22,
+    this.referenceOpacity = 0.5,
     this.template = CompositionTemplate.thirds,
   });
 
@@ -35,17 +35,16 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
 
   /// Drives the ring's conic gradient. 8s per turn reads as a slow shimmer,
   /// not a spinner, and the ticker stops whenever no reticle is on screen.
-  late final AnimationController _ringSpin = AnimationController(
-      vsync: this, duration: const Duration(seconds: 8));
+  late final AnimationController _ringSpin =
+      AnimationController(vsync: this, duration: const Duration(seconds: 8));
 
-  Rect? _fromSubject;
-  late Rect _fromTarget = widget.state.targetRect;
+  late Rect _fromRing = widget.state.ringRect ?? widget.state.targetRect;
   double _fromProgress = 0;
 
-  Rect? get _subject => Rect.lerp(
-      _fromSubject, widget.state.detection?.subjectRect, _animation.value);
-  Rect get _target =>
-      Rect.lerp(_fromTarget, widget.state.targetRect, _animation.value)!;
+  Rect get _ring =>
+      Rect.lerp(_fromRing, widget.state.ringRect ?? widget.state.targetRect,
+          _animation.value) ??
+      _fromRing;
   double get _progress =>
       _fromProgress +
       (widget.state.stabilityProgress - _fromProgress) * _animation.value;
@@ -67,10 +66,9 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
   @override
   void didUpdateWidget(covariant CameraGuidanceOverlay oldWidget) {
     final double t = _animation.value;
-    _fromSubject =
-        Rect.lerp(_fromSubject, oldWidget.state.detection?.subjectRect, t) ??
-            widget.state.detection?.subjectRect;
-    _fromTarget = Rect.lerp(_fromTarget, oldWidget.state.targetRect, t)!;
+    _fromRing = Rect.lerp(_fromRing,
+            oldWidget.state.ringRect ?? oldWidget.state.targetRect, t) ??
+        _fromRing;
     _fromProgress += (oldWidget.state.stabilityProgress - _fromProgress) * t;
     super.didUpdateWidget(oldWidget);
     _animation.forward(from: 0);
@@ -80,13 +78,19 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
   @override
   Widget build(BuildContext context) {
     final Uint8List? reference = widget.referenceImageBytes;
+    // The reference/target picture is the reward: it fades in only once the
+    // centre ball is inside the ring, instead of sitting faintly over the
+    // preview forever and giving the eye no clear "found it" moment.
+    final bool found = widget.state.targetFound;
     return IgnorePointer(
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
           if (reference != null)
-            Opacity(
-              opacity: widget.referenceOpacity,
+            AnimatedOpacity(
+              opacity: found ? widget.referenceOpacity : 0,
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOut,
               child: Image.memory(
                 reference,
                 fit: BoxFit.contain,
@@ -95,12 +99,12 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
             ),
           RepaintBoundary(
               child: AnimatedBuilder(
-                  animation: Listenable.merge(<Listenable>[_animation, _ringSpin]),
+                  animation:
+                      Listenable.merge(<Listenable>[_animation, _ringSpin]),
                   builder: (_, __) => CustomPaint(
                       painter: CameraGuidancePainter(
                           state: widget.state,
-                          subjectRect: _subject,
-                          targetRect: _target,
+                          ringRect: _ring,
                           progress: _progress,
                           template: widget.template,
                           ringPhase: _ringSpin.value * 2 * math.pi)))),

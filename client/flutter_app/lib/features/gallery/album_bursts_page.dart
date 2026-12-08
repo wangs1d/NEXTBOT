@@ -5,6 +5,7 @@ import "package:flutter/material.dart";
 import "package:photo_manager/photo_manager.dart";
 
 import "../camera_guidance/photo_capture_ledger.dart";
+import "device_album_cache.dart";
 
 /// 连拍聚组：同一次引导拍摄（防闭眼连拍 / 多步计划）≥2 张成组。
 ///
@@ -81,9 +82,7 @@ class _AlbumBurstsPageState extends State<AlbumBurstsPage> {
             }
           }
           if (asset != null) {
-            thumb = await asset.thumbnailDataWithSize(
-              const ThumbnailSize(340, 340),
-            );
+            thumb = await DeviceAlbumCache.instance.thumb(asset);
           }
           items.add(_BurstItem(entry: e, asset: asset, thumbBytes: thumb));
         }
@@ -103,19 +102,9 @@ class _AlbumBurstsPageState extends State<AlbumBurstsPage> {
     }
   }
 
-  Future<List<AssetEntity>> _recentDeviceAssets() async {
-    try {
-      final PermissionState permission =
-          await PhotoManager.requestPermissionExtend();
-      if (!permission.hasAccess) return const <AssetEntity>[];
-      final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
-        type: RequestType.image,
-      );
-      if (paths.isEmpty) return const <AssetEntity>[];
-      return await paths.first.getAssetListRange(start: 0, end: 500);
-    } catch (_) {
-      return const <AssetEntity>[];
-    }
+  /// 与相册页、废片清理共用同一份枚举与缩略图缓存。
+  Future<List<AssetEntity>> _recentDeviceAssets() {
+    return DeviceAlbumCache.instance.range(0, 500);
   }
 
   Future<void> _deleteOne(_BurstItem item) async {

@@ -1,7 +1,6 @@
 import "dart:async";
 import "dart:typed_data";
 
-import "package:flutter/foundation.dart" show SynchronousFuture;
 import "package:flutter/material.dart";
 
 import "../../core/config/api_config.dart";
@@ -10,7 +9,6 @@ import "../chat/media_disk_cache.dart";
 import "album_bursts_page.dart";
 import "album_cleanup_page.dart";
 import "album_sources.dart";
-import "device_album_cache.dart";
 
 /// 相册（2026-12-08）。
 ///
@@ -48,11 +46,6 @@ class _AlbumPageState extends State<AlbumPage> {
   int _cleanupCount = 0;
   int _burstCount = 0;
   bool _organizerLoading = true;
-
-  /// 设备缩略图 Future 只建一次。放在 build 里现造会让每次 setState
-  /// （整理区返回、翻页、删除）都重新走平台通道取图，转圈且卡顿。
-  final Map<String, Future<Uint8List?>> _thumbFutures =
-      <String, Future<Uint8List?>>{};
 
   /// 上次成功加载的快照：再次进入先秒开，后台再刷新。
   static List<AlbumItem> _snapshot = const <AlbumItem>[];
@@ -103,7 +96,6 @@ class _AlbumPageState extends State<AlbumPage> {
         _items
           ..clear()
           ..addAll(page.items);
-        _thumbFutures.clear();
         _nextPageToken = page.nextPageToken;
         _snapshot = List<AlbumItem>.unmodifiable(page.items);
         _snapshotToken = page.nextPageToken;
@@ -135,14 +127,9 @@ class _AlbumPageState extends State<AlbumPage> {
     }
   }
 
-  /// 同一张图的缩略图 Future 只创建一次；内存命中时同步出图。
+  /// 缩略图统一走共享缓存：内存命中同步出图，未命中同图只请求一次。
   Future<Uint8List?>? _thumbFutureFor(AlbumItem item) {
-    final Future<Uint8List?> Function()? loader = item.thumbBytes;
-    if (loader == null) return null;
-    final Uint8List? cached =
-        DeviceAlbumCache.instance.peek(item.id, size: 340);
-    if (cached != null) return SynchronousFuture<Uint8List?>(cached);
-    return _thumbFutures.putIfAbsent(item.id, loader);
+    return item.thumbBytes?.call();
   }
 
   Future<void> _openViewer(int index) async {
@@ -153,7 +140,6 @@ class _AlbumPageState extends State<AlbumPage> {
           items: _items,
           initialIndex: index,
           onDeleted: (AlbumItem item) {
-            _thumbFutures.remove(item.id);
             if (!mounted) return;
             setState(() {
               _items.removeWhere((AlbumItem e) => e.id == item.id);

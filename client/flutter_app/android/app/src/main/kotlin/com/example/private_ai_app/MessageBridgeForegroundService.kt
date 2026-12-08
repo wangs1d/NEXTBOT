@@ -48,11 +48,22 @@ class MessageBridgeForegroundService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "presence heartbeat start failed", e)
         }
+        // 短信库变化监听（2026-12-08）：短信到达即上报服务端增量同步，替代定时轮询。
+        try {
+            SmsChangeObserver.start(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "sms observer start failed", e)
+        }
     }
 
     override fun onDestroy() {
         running = false
         PresenceHeartbeat.stop()
+        try {
+            SmsChangeObserver.stop(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "sms observer stop failed", e)
+        }
         Log.i(TAG, "foreground service destroyed")
         super.onDestroy()
     }

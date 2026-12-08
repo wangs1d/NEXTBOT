@@ -183,8 +183,7 @@ void main() {
     const Size(320, 568),
     const Size(844, 390)
   ]) {
-    testWidgets(
-        "real camera surface fills ${size.width} x ${size.height}",
+    testWidgets("real camera surface fills ${size.width} x ${size.height}",
         (WidgetTester tester) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
@@ -216,8 +215,7 @@ void main() {
     });
   }
 
-  testWidgets(
-      "automatic zoom reaches the platform in small steps",
+  testWidgets("automatic zoom reaches the platform in small steps",
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -272,7 +270,7 @@ void main() {
               ? "正在自动调整取景"
               : state.guidanceReady
                   ? "就是现在，按快门"
-                  : "对准你想拍的画面"),
+                  : "移动手机，寻找彩色圆环"),
           findsOneWidget);
       expect(tester.takeException(), isNull);
     }

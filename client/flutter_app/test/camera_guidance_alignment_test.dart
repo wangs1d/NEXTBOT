@@ -44,7 +44,7 @@ void main() {
     // too wide to back up, too short to step closer. Size is judged by area.
     final AlignmentResult result = engine.evaluate(
       target: const Rect.fromLTWH(0.22, 0.22, 0.56, 0.56),
-      subject: const Rect.fromLTWH(0.05, 0.42, 0.90, 0.30),
+      subject: const Rect.fromLTWH(0.05, 0.35, 0.90, 0.30),
     );
 
     expect(result.isAligned, isTrue);
@@ -75,7 +75,7 @@ void main() {
     // while the size advice stays purely advisory.
     final AlignmentResult result = engine.evaluate(
       target: target,
-      subject: const Rect.fromLTWH(0.43, 0.36, 0.12, 0.24),
+      subject: const Rect.fromLTWH(0.44, 0.37, 0.12, 0.24),
       viewport: const Size(390, 844),
     );
 

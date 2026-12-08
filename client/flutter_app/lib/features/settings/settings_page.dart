@@ -1075,7 +1075,7 @@ class _SettingsPageState extends State<SettingsPage>
       _smsPermanentlyDenied = forever;
     });
     // 授权状态变更立即上报服务端（register），服务端随即拉一次短信；
-    // 同步完成后会推 phone.data.updated，动态页的短信卡无需手动刷新。
+    // 同步完成后会推统一的 dynamics.updated，动态页的短信卡无需手动刷新。
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
     if (!ok && forever) {
       // 再 request 也不会弹窗了，只能去系统设置

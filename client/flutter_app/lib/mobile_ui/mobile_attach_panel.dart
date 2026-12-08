@@ -61,7 +61,6 @@ class MobileAttachPanel extends StatefulWidget {
 
 class _MobileAttachPanelState extends State<MobileAttachPanel> {
   final List<AssetEntity> _assets = <AssetEntity>[];
-  final Map<String, Uint8List> _thumbs = <String, Uint8List>{};
   final Set<String> _selectedIds = <String>{};
   bool _loading = true;
   bool _denied = false;
@@ -86,29 +85,13 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
         _assets.addAll(assets);
         _loading = false;
       });
-      unawaited(_prefetchThumbs(assets.take(12)));
+      // 面板只露出两行，预热可见的前 12 张；其余滚到时按需走同一缓存。
+      unawaited(DeviceAlbumCache.instance.warm(
+        assets.take(12),
+        size: DeviceAlbumCache.cellThumbSize,
+      ));
     } catch (_) {
       if (mounted) setState(() => _loading = false);
-    }
-  }
-
-  /// 4 路并发、按批刷新：不再一张一 await、一张一 setState。
-  Future<void> _prefetchThumbs(Iterable<AssetEntity> assets) async {
-    final List<AssetEntity> list = assets.toList();
-    const int batchSize = 4;
-    for (int i = 0; i < list.length; i += batchSize) {
-      final int end = i + batchSize <= list.length ? i + batchSize : list.length;
-      final List<Uint8List?> loaded = await Future.wait(<Future<Uint8List?>>[
-        for (final AssetEntity asset in list.sublist(i, end))
-          DeviceAlbumCache.instance.thumb(asset, size: 240, quality: 80),
-      ]);
-      if (!mounted) return;
-      setState(() {
-        for (int j = i; j < end; j++) {
-          final Uint8List? data = loaded[j - i];
-          if (data != null) _thumbs[list[j].id] = data;
-        }
-      });
     }
   }
 
@@ -396,7 +379,6 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
         itemCount: _assets.length,
         itemBuilder: (BuildContext context, int index) {
           final AssetEntity asset = _assets[index];
-          final Uint8List? thumb = _thumbs[asset.id];
           final bool selected = _selectedIds.contains(asset.id);
           return GestureDetector(
             onTap: () => _onTapTile(asset),
@@ -405,11 +387,22 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
               children: <Widget>[
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
-                  child: thumb == null
-                      ? Container(
-                          color: dark ? const Color(0xFF232323) : p.divider)
-                      : Image.memory(thumb,
-                          fit: BoxFit.cover, gaplessPlayback: true),
+                  child: FutureBuilder<Uint8List?>(
+                    future: DeviceAlbumCache.instance.thumbFor(
+                      asset,
+                      size: DeviceAlbumCache.cellThumbSize,
+                    ),
+                    builder: (BuildContext context,
+                        AsyncSnapshot<Uint8List?> snapshot) {
+                      final Uint8List? thumb = snapshot.data;
+                      if (thumb == null) {
+                        return Container(
+                            color: dark ? const Color(0xFF232323) : p.divider);
+                      }
+                      return Image.memory(thumb,
+                          fit: BoxFit.cover, gaplessPlayback: true);
+                    },
+                  ),
                 ),
                 Positioned(
                   right: 4,

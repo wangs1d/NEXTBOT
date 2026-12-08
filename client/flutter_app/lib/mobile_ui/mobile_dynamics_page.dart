@@ -16,6 +16,11 @@ import "../core/services/nb_http.dart";
 import "../core/services/user_settings_store.dart";
 import "../core/services/ws_event_router.dart";
 
+/// 账单卡是否放出（2026-12-08 用户定调：先不放出来，卡片相关代码全部保留，
+/// 等账单能力完善后再把这里改回 true）。
+/// 关闭时不生成账单卡，默认置顶也不再钉账单到左槽，槽位由其它有数据的卡补位。
+const bool _kBillCardVisible = false;
+
 /// 手机端「动态」页：快递/物流、账单、邮件、短信、订阅五类聚合卡的统一入口。
 ///
 /// 每类全页只有一张聚合卡（卡面轮播类内数据）；顶部两个等宽槽位与信息流
@@ -43,7 +48,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   List<String?> _pins = <String?>[null, null];
 
   /// true = 用户动过置顶（拖拽 / 换位 / 移出）。false 时套默认置顶：
-  /// 财务卡（账单）钉左槽——它是动态页的主组件，空态也是「接入账单」的入口。
+  /// 账单卡放出时钉左槽（财务是主组件，空态也是「接入账单」的入口）；
+  /// 账单卡暂不放出时两个槽位都留空，由有数据的卡按优先级自动补位。
   bool _pinsTouched = false;
   Set<String> _autoExcluded = <String>{};
 
@@ -79,7 +85,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     _scheduleIdleRefresh();
     _phoneDataSub = WsEventRouter.instance.subscribe(
       module: "mobile_dynamics",
-      types: const <String>{"phone.data.updated"},
+      types: const <String>{"dynamics.updated"},
       onEvent: (Map<String, dynamic> event) {
         if (!mounted) return;
         unawaited(_load(silent: true));
@@ -226,7 +232,9 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
               layout.pins.isNotEmpty ? layout.pins[0] : null,
               layout.pins.length > 1 ? layout.pins[1] : null,
             ]
-          : const <String?>["bill", null];
+          : _kBillCardVisible
+              ? const <String?>["bill", null]
+              : const <String?>[null, null];
       _autoExcluded = layout.excluded.toSet();
       _reconcileLayout();
     });
@@ -409,8 +417,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       _listOf("parcels", "recent"),
       sortMailByNewest(_listOf("shopping", "recent")),
     );
-    // 五类卡常驻（2026-12-08 用户定调）：无数据也出卡，空态是「接入/授权」入口，
-    // 不再让动态页只剩财务一张卡。
+    // 四类卡常驻（2026-12-08 用户定调）：无数据也出卡，空态是「接入/授权」入口，
+    // 不再让动态页只剩财务一张卡。账单卡暂不放出（见下方 [_kBillCardVisible]）。
     cards.add(_DynamicsCard(
       id: "parcel",
       kind: _DynamicsKind.parcel,
@@ -419,17 +427,21 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       priority: _maxPriority(_DynamicsKind.parcel, logistics, now),
     ));
 
-    final List<Map<String, dynamic>> bills =
-        _sortBills(_listOf("bills", "recent"));
-    // 账单卡常驻（2026-12-02 定调：财务是默认置顶的主组件）：空态不是白占，
+    // 账单卡（2026-12-02 定调：财务是默认置顶的主组件）：空态不是白占，
     // 而是给用户一个「导入 CSV / 连接邮箱」的接入入口。
-    cards.add(_DynamicsCard(
-      id: "bill",
-      kind: _DynamicsKind.bill,
-      items: bills,
-      timestamp: _maxTime(bills, "occurredAt"),
-      priority: _maxPriority(_DynamicsKind.bill, bills, now),
-    ));
+    // 2026-12-08 用户定调：暂不放出（代码保留，等账单能力完善后打开
+    // [_kBillCardVisible] 即恢复）。
+    if (_kBillCardVisible) {
+      final List<Map<String, dynamic>> bills =
+          _sortBills(_listOf("bills", "recent"));
+      cards.add(_DynamicsCard(
+        id: "bill",
+        kind: _DynamicsKind.bill,
+        items: bills,
+        timestamp: _maxTime(bills, "occurredAt"),
+        priority: _maxPriority(_DynamicsKind.bill, bills, now),
+      ));
+    }
 
     final List<Map<String, dynamic>> mail =
         sortMailByNewest(_listOf("mail", "recent"));
@@ -454,7 +466,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     ));
 
     // 订阅卡：confirmed 清单（服务端已按下次扣款近→远排好）。常驻，空态点开
-    // 进订阅管理页做手动添加/邮件识别。
+    // 进订阅管理页绑定手机，直读本机会员/续费短信。
     final List<Map<String, dynamic>> subs =
         _listOf("subscriptions", "items");
     cards.add(_DynamicsCard(
@@ -971,7 +983,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
                 ? const <Widget>[
                     _EmptyBlock(
                       title: "暂无订阅",
-                      hint: "点开添加订阅或从邮件识别",
+                      hint: "点开绑定手机，自动读取会员",
                     ),
                   ]
                 : _subscriptionFeedPages(card.items),
@@ -2314,7 +2326,7 @@ class _DynamicsLayout {
   final List<String?> pins;
   final List<String> excluded;
 
-  /// true = 用户动过置顶；false 时客户端套默认置顶（账单卡钉左槽）。
+  /// true = 用户动过置顶；false 时客户端套默认置顶（账单卡放出时钉左槽）。
   final bool pinsTouched;
 }
 
@@ -2659,7 +2671,7 @@ class _TopCard extends StatelessWidget {
         if (card.items.isEmpty) {
           body = const _EmptyBlock(
             title: "暂无订阅",
-            hint: "点开添加订阅或从邮件识别",
+            hint: "点开绑定手机，自动读取会员",
           );
           break;
         }

@@ -11,16 +11,18 @@ import "auto_composition.dart";
 class CameraGuidancePainter extends CustomPainter {
   const CameraGuidancePainter({
     required this.state,
-    this.subjectRect,
-    this.targetRect,
+    this.ringRect,
     this.progress,
     this.template = CompositionTemplate.thirds,
     this.ringPhase = 0,
   });
 
   final CameraGuidanceState state;
-  final Rect? subjectRect;
-  final Rect? targetRect;
+
+  /// Where the rainbow ring currently is. It is anchored to the subject and
+  /// therefore slides as the phone moves. This is the point the fixed centre
+  /// ball has to reach.
+  final Rect? ringRect;
   final double? progress;
   final CompositionTemplate template;
 
@@ -39,11 +41,73 @@ class CameraGuidancePainter extends CustomPainter {
       CompositionTemplates.draw(canvas, size, template,
           alpha: scenery ? 0.16 : 0.11);
     }
-    // The aim ring is the assisted camera's only aiming cue, so it is drawn in
-    // every scene. Scenery has no subject box, which just means no dot moves
-    // towards it — a missing ring made the whole feature look absent.
+    // The centre ball is the one fixed point in the picture, so it is always
+    // visible: the user steers it onto the ring. The ring itself only appears
+    // once there is a subject or scene to anchor it to.
+    _paintCenterBall(canvas, size);
     if (state.showTargetGuide) {
       _paintCenterGuide(canvas, size);
+    }
+  }
+
+  /// Dark halo, soft mint glow, then a solid white core. Deliberately larger
+  /// than a camera's AF point so it reads at arm's length and can be steered
+  /// into the ring without squinting.
+  void _paintCenterBall(Canvas canvas, Size size) {
+    // Not the geometric centre: the reference app puts the aim point on the
+    // vertical midline at the golden-ratio height, which is where a phone
+    // portrait looks balanced.
+    final Offset ballCenter =
+        _scaleRect(CameraGuidanceState.aimRect, size).center;
+    final double unit = _unit(size);
+    final bool live = state.trackingFresh || state.targetFound;
+    canvas.drawCircle(
+      ballCenter,
+      13 * unit,
+      Paint()..color = Colors.black.withValues(alpha: 0.18),
+    );
+    canvas.drawCircle(
+      ballCenter,
+      11 * unit,
+      Paint()..color = _ringColors[1].withValues(alpha: live ? 0.16 : 0.10),
+    );
+    canvas.drawCircle(
+      ballCenter,
+      7.5 * unit,
+      Paint()..color = Colors.white.withValues(alpha: live ? 1 : 0.72),
+    );
+  }
+
+  /// A low-key dashed path from the ball to the ring, like the reference app:
+  /// it turns "which way do I turn?" into one visible line instead of a
+  /// sentence. Drawn only while the two are apart.
+  void _paintDashedPath(Canvas canvas, Offset from, Offset to, double unit) {
+    final Offset delta = to - from;
+    final double total = delta.distance;
+    if (total <= 0) return;
+    final Offset direction = delta / total;
+    final Paint paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.9 * unit
+      ..strokeCap = StrokeCap.round
+      ..color = Colors.white.withValues(alpha: 0.55);
+    // A wider dark backing keeps the dashes visible over a bright subject
+    // without turning the path into a hard line.
+    final Paint backing = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.4 * unit
+      ..strokeCap = StrokeCap.round
+      ..color = Colors.black.withValues(alpha: 0.20);
+    final double dash = 7 * unit;
+    final double gap = 6 * unit;
+    double at = 0;
+    while (at < total) {
+      final double end = math.min(at + dash, total);
+      final Offset start = from + direction * at;
+      final Offset stop = from + direction * end;
+      canvas.drawLine(start, stop, backing);
+      canvas.drawLine(start, stop, paint);
+      at = end + gap;
     }
   }
 
@@ -87,31 +151,46 @@ class CameraGuidancePainter extends CustomPainter {
     1.0,
   ];
 
-  /// A single quiet reticle: a rainbow ring fixed at the composition point
-  /// (dynamically chosen per scene, not necessarily screen centre), a solid
-  /// white dot on the subject, and a progress arc once the dot has been
-  /// brought into the ring. Nothing connects them or crosses the picture.
+  /// A single quiet reticle: a fixed white ball on the vertical midline and a
+  /// rainbow ring anchored to the subject somewhere in the picture. The user
+  /// pans the phone until the ball sits inside the ring; that is the moment
+  /// the target is found and the reference frame is revealed.
   void _paintCenterGuide(Canvas canvas, Size size) {
-    final Offset center =
-        _scaleRect(targetRect ?? state.targetRect, size).center;
-    final bool aligned = state.status == CameraGuidanceStatus.aligned ||
-        state.status == CameraGuidanceStatus.ready;
+    final Rect ring =
+        _scaleRect(ringRect ?? state.ringRect ?? state.targetRect, size);
+    final Offset ringCenter = ring.center;
+    final Offset ballCenter =
+        _scaleRect(CameraGuidanceState.aimRect, size).center;
+    final bool found = state.targetFound;
     final double unit = _unit(size);
     // Same number the alignment engine measures against, so "inside the ring"
     // and "aligned" are literally the same circle.
     final double radius = AlignmentEngine.ringRadiusFor(size);
-    final Rect ringRect = Rect.fromCircle(center: center, radius: radius);
+    final Rect ringBounds = Rect.fromCircle(center: ringCenter, radius: radius);
     final Shader rainbow = SweepGradient(
       colors: _ringColors,
       stops: _ringStops,
       transform: GradientRotation(-math.pi / 2 + ringPhase),
-    ).createShader(ringRect);
+    ).createShader(ringBounds);
+
+    if (!found) {
+      final double apart = (ringCenter - ballCenter).distance;
+      if (apart > radius + 14 * unit) {
+        final Offset direction = (ringCenter - ballCenter) / apart;
+        _paintDashedPath(
+          canvas,
+          ballCenter + direction * (14 * unit),
+          ringCenter - direction * (radius + 5 * unit),
+          unit,
+        );
+      }
+    }
 
     // A cheap two-pass stroke instead of a blur: a dark backing keeps the ring
     // legible over bright skies and it costs one extra circle per frame, which
     // matters because this layer repaints while the gradient flows.
     canvas.drawCircle(
-      center,
+      ringCenter,
       radius,
       Paint()
         ..style = PaintingStyle.stroke
@@ -119,39 +198,20 @@ class CameraGuidancePainter extends CustomPainter {
         ..color = Colors.black.withValues(alpha: 0.22),
     );
 
-    final Rect? normalized = subjectRect ?? state.detection?.subjectRect;
-    if (normalized != null) {
-      final Offset dot = _scaleRect(normalized, size).center;
-      // White halo then a solid white centre: the dot must read on any
-      // background, which a coloured dot never does.
-      canvas.drawCircle(
-        dot,
-        6.5 * unit,
-        Paint()..color = _ringColors[1].withValues(alpha: 0.12),
-      );
-      canvas.drawCircle(
-        dot,
-        4 * unit,
-        Paint()
-          ..color = Colors.white
-              .withValues(alpha: state.trackingFresh ? 1 : 0.45),
-      );
-    }
-
     // The ring keeps its rainbow in every state, exactly like the reference:
     // alignment is told by the progress arc closing around it, not by
     // swapping the ring's identity colour.
     canvas.drawCircle(
-      center,
+      ringCenter,
       radius,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = (aligned ? 2.6 : 2.2) * unit
+        ..strokeWidth = (found ? 2.8 : 2.4) * unit
         ..shader = rainbow,
     );
-    if (aligned) {
+    if (found) {
       canvas.drawArc(
-        Rect.fromCircle(center: center, radius: radius + 4 * unit),
+        Rect.fromCircle(center: ringCenter, radius: radius + 4 * unit),
         -math.pi / 2,
         2 * math.pi * (progress ?? state.stabilityProgress).clamp(0, 1),
         false,
@@ -167,8 +227,7 @@ class CameraGuidancePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant CameraGuidancePainter oldDelegate) =>
       oldDelegate.state != state ||
-      oldDelegate.subjectRect != subjectRect ||
-      oldDelegate.targetRect != targetRect ||
+      oldDelegate.ringRect != ringRect ||
       oldDelegate.progress != progress ||
       oldDelegate.template != template ||
       oldDelegate.ringPhase != ringPhase;

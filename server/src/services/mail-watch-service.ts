@@ -1,19 +1,20 @@
 /**
- * 邮箱 IMAP 轮询服务（MailWatchService）——"Agent 帮用户盯消息"的入站邮件地基。
+ * 邮箱 IMAP 盯梢服务（MailWatchService）——"Agent 帮用户盯消息"的入站邮件地基。
  *
- * 为什么是轮询而非 IDLE 长连接：
- *   - 私人管家场景分钟级延迟足够；轮询每轮新建连接、用完即弃，没有长连接状态机，
- *     断线语义清晰（连不上就是连续失败 + 退避重试），对家用/企业邮箱的 IMAP 限制也最友好。
- *   - 自适应节奏：收件箱安静时逐级拉长到 MAIL_WATCH_IDLE_MAX_SEC（默认 5min），
- *     拉到新邮件后先快节奏跟进两轮（可能还有同批/补发），再回到基础间隔。
- *     外部提示（手动刷新/重连/唤醒）调 wake() 立即拉一轮，不等退避走完。
- *   - 每轮 poll：连接 → 打开邮箱 → 取最新 N 封（uid/信封/正文摘要）→ 与落盘的
- *     已处理 UID 集合（data/mail-watch/processed-uids.json，原子写）做差量 →
- *     新邮件逐条分级（VIP 白名单 → 关键词规则 → normal，仅用于营销过滤与
- *     消息中心标注；说不说由情报链路的模型判断）→ onNewMessage 回调 + message-hub 落库。
+ * 为什么是 IDLE 常驻连接：
+ *   - 连接建立并打开邮箱后由 imapflow 自动进入 IDLE，服务器用 EXISTS 主动推新邮件，
+ *     不再每 2 分钟重建 TLS 连接空转拉取；断线按 30s→5min 指数退避重连。
+ *   - 服务器不支持 IDLE 时，imapflow 以 `maxIdleTime`（上限 2 分钟）自动 NOOP 轮询，
+ *     这是协议能力协商；仅当客户端完全没有 IDLE 能力（旧实现/测试假件）才退化为
+ *     低频 pollOnce 调度（fallback-poll）。
+ *   - 每轮差量：取最新 N 封（uid/信封/正文摘要）→ 与落盘的已处理 UID 集合
+ *     （data/mail-watch/processed-uids.json，原子写）做差量 → 新邮件逐条分级
+ *     （VIP 白名单 → 关键词规则 → normal，仅用于营销过滤与消息中心标注；
+ *     说不说由情报链路的模型判断）→ onNewMessage 回调 + message-hub 落库。
+ *   - 外部提示（手动刷新/重连/唤醒）调 wake() 立即差量或重连，不等退避走完。
  *
- * 诚实失败约定：未启用 / 未配置 / 连不上邮箱都如实反映在 status()（reason / lastError /
- * consecutiveFailures），绝不假装在盯；任何失败只退避重试，不 crash 主进程。
+ * 诚实失败约定：未启用 / 未配置 / 连不上邮箱都如实反映在 status()（reason / mode /
+ * lastError / consecutiveFailures），绝不假装在盯；任何失败只退避重试，不 crash 主进程。
  *
  * UID 幂等约定：默认不标记邮件已读（MAIL_WATCH_MARK_SEEN=0），"处理过没有"只看本地
  * 已处理 UID 集合——用户邮箱里的已读状态不被 Agent 污染。UIDVALIDITY 变化（服务器
@@ -27,8 +28,8 @@
  *   MAIL_WATCH_USER        登录账号（启用时必填）
  *   MAIL_WATCH_PASS        登录密码/授权码（启用时必填）
  *   MAIL_WATCH_MAILBOX     默认 INBOX
- *   MAIL_WATCH_POLL_SEC    基础轮询间隔秒，默认 120，下限 30（防把服务器拉黑）
- *   MAIL_WATCH_IDLE_MAX_SEC 收件箱安静时的间隔上限秒，默认 300（自适应退避封顶）
+ *   MAIL_WATCH_POLL_SEC    仅 IDLE 客户端不可用时的降级轮询间隔秒（默认 120，下限 30）
+ *   MAIL_WATCH_IDLE_MAX_SEC 降级轮询在安静时的间隔上限秒，默认 300
  *   MAIL_WATCH_MARK_SEEN   默认 0：不标已读，只在本地记录已处理 UID
  *   MAIL_WATCH_ACTOR_ID    消息归属用户；默认沿用消息桥的既有约定
  *                          MESSAGE_BRIDGE_DEFAULT_ACTOR_ID，再兜底 "default_user"
@@ -93,6 +94,9 @@ export interface IncomingMail {
  * 最小 IMAP 客户端接口：按 imapflow 实际方法（connect/logout/mailboxOpen/
  * fetch/messageFlagsAdd）抽象出的最小面。测试注入假实现，生产用
  * {@link createImapflowClient}。
+ *
+ * IDLE 能力为可选：实现 `onExists` 的客户端走常驻长连接（服务器主动推新邮件）；
+ * 未实现的旧实现/测试假件自动回落到低频 pollOnce 调度。
  */
 export interface MailWatchClient {
   connect(): Promise<void>;
@@ -103,6 +107,12 @@ export interface MailWatchClient {
   fetchRecentMessages(limit: number): Promise<MailWatchFetchedMail[]>;
   /** 标记 \Seen（仅 MAIL_WATCH_MARK_SEEN=1 时被调用） */
   markSeen(uid: number): Promise<void>;
+  /** 新邮件到达（IMAP IDLE 的 EXISTS）；存在即表示客户端支持常驻推送 */
+  onExists?(cb: () => void): void;
+  /** 连接断开（含服务端踢连接/网络错误）；存在即表示客户端支持常驻推送 */
+  onClose?(cb: (err?: Error) => void): void;
+  /** 保活探活（IMAP NOOP）；常驻连接空闲较久时调用 */
+  noop?(): Promise<void>;
 }
 
 export type MailWatchLogger = (level: "info" | "warn" | "error", message: string) => void;
@@ -118,6 +128,12 @@ export interface MailWatchDeps {
   }) => MailWatchClient | Promise<MailWatchClient>;
   /** 新邮件分级完成后的回调（ProactivityHub 主动提醒接线点）；异常被吞掉，不阻断落库 */
   onNewMessage?: (mail: IncomingMail, classification: MailWatchClassification) => void | Promise<void>;
+  /**
+   * 订阅邮件识别（2026-12-08）：在营销/noise/otp 短路**之前**调用。
+   * 订阅收据常由 no-reply 机器发件人发出、正文还带退订尾巴，按普通过滤会被
+   * 整封丢掉；订阅识别只读不推送，提前喂给它不会制造未读。异常被吞掉。
+   */
+  onSubscriptionMail?: (mail: IncomingMail) => void | Promise<void>;
   /** 可选：邮件同步 ingest 进消息聚合中心（bootstrap 传 messageHubService） */
   messageHub?: Pick<MessageHubService, "ingestInbound"> | null;
   /**
@@ -198,6 +214,8 @@ export interface MailWatchStatus {
   hardStop: boolean;
   configured: boolean;
   running: boolean;
+  /** 当前连接模式：idle=常驻长连接（服务器推 EXISTS）；reconnect=断线重连等待 */
+  mode: "idle" | "reconnect" | "fallback-poll" | null;
   /** 是否有一轮拉取正在进行 */
   polling: boolean;
   /** 未运行时的如实原因（未启用/未配置/手动停止）；运行中为 null */
@@ -259,6 +277,11 @@ const BURST_INTERVAL_MS = 60_000;
 const BURST_ROUNDS = 2;
 /** 外部唤醒的最小间隔（防手动连点把邮箱拉黑） */
 const MIN_WAKE_INTERVAL_MS = 5_000;
+/** IDLE 断线重连退避：30s 起步指数翻倍，5 分钟封顶（与失败重试同量级） */
+const RECONNECT_BASE_MS = 30_000;
+const RECONNECT_MAX_MS = 5 * 60_000;
+/** EXISTS 去抖：同一批到达的多封邮件合并成一次差量拉取 */
+const EXISTS_DEBOUNCE_MS = 1_000;
 const DEFAULT_WINDOW_SIZE = 50;
 
 /**
@@ -969,7 +992,12 @@ function formatAddressList(list?: Array<{ name?: string; address?: string }>): s
 }
 
 /**
- * 生产默认 IMAP 客户端：imapflow 实现，每轮 poll 新建连接、用完即弃。
+ * 生产默认 IMAP 客户端：imapflow 实现。
+ *
+ * 常驻模式（IDLE）：连接建立并打开邮箱后，imapflow 自动进入 IDLE，服务器用
+ * EXISTS 主动推新邮件（`client.idle()` / `on('exists')`），因此不需要每轮重建连接。
+ * 服务器不支持 IDLE 时，imapflow 会按 `maxIdleTime`（上限 2 分钟）自动用 NOOP
+ * 轮询兜底（`missingIdleCommand`），属于协议能力协商，不再叠加自建定时器。
  * 动态 import：测试/未启用场景完全不加载 imapflow 模块。
  */
 export async function createImapflowClient(cfg: ImapflowClientConfig): Promise<MailWatchClient> {
@@ -982,9 +1010,44 @@ export async function createImapflowClient(cfg: ImapflowClientConfig): Promise<M
     auth: { user: cfg.user, pass: cfg.pass },
     logger: false, // imapflow 自带日志过啰嗦；统一走本服务 logger
     emitLogs: false,
+    // IDLE 常驻推送：连接空闲 1s 后自动进入 IDLE；每 29 分钟重进一次（IMAP 建议 ≤30 分钟）。
+    autoIdleDelay: 1000,
+    maxIdleTime: 29 * 60_000,
+    missingIdleCommand: "NOOP",
   });
   // mailboxOpen 后记录 exists，fetchRecentMessages 直接用（避免依赖 client.mailbox 内部状态类型）
   let openedExists = 0;
+
+  // 事件在 connect 之前就注册：避免「刚连上/刚打开邮箱」时的 EXISTS 落在注册前空窗。
+  const existsListeners: Array<() => void> = [];
+  const closeListeners: Array<(err?: Error) => void> = [];
+  client.on("exists", () => {
+    try {
+      if (client.mailbox && typeof client.mailbox === "object") {
+        openedExists = client.mailbox.exists;
+      }
+    } catch {
+      /* mailbox 状态不可读时保持旧快照 */
+    }
+    for (const cb of existsListeners) {
+      try {
+        cb();
+      } catch {
+        /* 单个监听异常不影响连接 */
+      }
+    }
+  });
+  const notifyClose = (err?: Error): void => {
+    for (const cb of closeListeners) {
+      try {
+        cb(err);
+      } catch {
+        /* 单个监听异常不影响连接 */
+      }
+    }
+  };
+  client.on("close", () => notifyClose());
+  client.on("error", (err: Error) => notifyClose(err));
 
   return {
     async connect() {
@@ -1006,6 +1069,15 @@ export async function createImapflowClient(cfg: ImapflowClientConfig): Promise<M
       const box = await client.mailboxOpen(mailbox);
       openedExists = box.exists;
       return { uidValidity: box.uidValidity, exists: box.exists };
+    },
+    onExists(cb) {
+      existsListeners.push(cb);
+    },
+    onClose(cb) {
+      closeListeners.push(cb);
+    },
+    async noop() {
+      await client.noop();
     },
     async fetchRecentMessages(limit) {
       if (openedExists < 1) return [];
@@ -1074,6 +1146,19 @@ export class MailWatchService {
 
   private running = false;
   private polling = false;
+  /** 当前连接模式：常驻 IDLE / 断线重连 / 客户端不支持 IDLE 时的降级轮询 */
+  private mode: "idle" | "reconnect" | "fallback-poll" | null = null;
+  /** IDLE 常驻连接（null=未建立或已断开） */
+  private idleClient: MailWatchClient | null = null;
+  /** 常驻连接打开邮箱时返回的 uidValidity/exists 快照 */
+  private idleBox: { uidValidity: number | bigint; exists: number } | null = null;
+  /** 常驻连接是否已打开邮箱并完成首轮同步 */
+  private idleReady = false;
+  /** 断线重连定时器 */
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  /** EXISTS 去抖：同批到达的多封邮件合并成一次差量拉取 */
+  private existsDebounceTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
   private reason: string | null = null;
   private timer: NodeJS.Timeout | null = null;
   private consecutiveFailures = 0;
@@ -1108,8 +1193,9 @@ export class MailWatchService {
   // ---------------- 生命周期 ----------------
 
   /**
-   * 启动轮询。未启用或未配置时直接 no-op（不抛错），并在 status().reason 里如实说明——
-   * 装配层可以无脑 start()，由 status() 判断真实状态。
+   * 启动盯梢：优先建立 IMAP IDLE 常驻连接（服务器推 EXISTS）；
+   * 客户端不支持 IDLE 时回落为低频 pollOnce 调度。
+   * 未启用或未配置时直接 no-op（不抛错），并在 status().reason 里如实说明。
    */
   start(): void {
     if (this.running) return; // 幂等：重复 start 忽略
@@ -1131,9 +1217,157 @@ export class MailWatchService {
     this.running = true;
     this.log(
       "info",
-      `邮箱盯梢已启动：${this.cfg.user}@${this.cfg.host}:${this.cfg.port}（${this.cfg.mailbox}，${this.cfg.pollSec}s 起，安静时最慢 ${this.cfg.idleMaxSec}s）`,
+      `邮箱盯梢已启动：${this.cfg.user}@${this.cfg.host}:${this.cfg.port}（${this.cfg.mailbox}，IDLE 长连接，断线自动重连）`,
     );
-    this.scheduleTick(0); // 启动即拉第一轮
+    void this.startConnection();
+  }
+
+  /**
+   * 建立连接：支持 IDLE 的客户端走常驻推送；否则回落为一次性 poll 调度。
+   * 首次启动、断线重连与外部唤醒共用此入口。
+   */
+  private async startConnection(): Promise<void> {
+    if (!this.running) return;
+    if (!this.deps.clientFactory) {
+      this.recordFailure("clientFactory 未注入（未接生产 imapflow 工厂）");
+      this.scheduleReconnect();
+      return;
+    }
+    this.lastPollStartedMs = Date.now();
+    let client: MailWatchClient;
+    try {
+      client = await this.deps.clientFactory({
+        host: this.cfg.host,
+        port: this.cfg.port,
+        user: this.cfg.user,
+        pass: this.cfg.pass,
+        mailbox: this.cfg.mailbox,
+      });
+    } catch (e) {
+      this.recordFailure(`创建 IMAP 客户端失败：${errorMessage(e)}`);
+      this.scheduleReconnect();
+      return;
+    }
+    if (typeof client.onExists === "function" && typeof client.onClose === "function") {
+      await this.openIdleConnection(client);
+      return;
+    }
+    // 兼容旧客户端/测试假件：没有 IDLE 能力就退回「连接→拉取→断开」的降级调度
+    try {
+      await client.logout();
+    } catch {
+      /* 尚未连接，忽略 */
+    }
+    if (!this.running) return;
+    this.mode = "fallback-poll";
+    this.log("warn", "IMAP 客户端不支持 IDLE：降级为低频轮询（服务器不支持推送时的兜底）");
+    this.scheduleTick(0);
+  }
+
+  /** 建立常驻 IDLE 连接：打开邮箱 → 首轮差量 → 交给 imapflow 自动 IDLE。 */
+  private async openIdleConnection(client: MailWatchClient): Promise<void> {
+    try {
+      await client.connect();
+      const box = await client.mailboxOpen(this.cfg.mailbox);
+      if (!this.running) {
+        try {
+          await client.logout();
+        } catch {
+          /* 停止期间断开，忽略 */
+        }
+        return;
+      }
+      this.idleClient = client;
+      this.idleBox = box;
+      this.idleReady = true;
+      this.mode = "idle";
+      this.reconnectAttempts = 0;
+      this.retryDelaySec = null;
+      this.reason = null;
+      this.lastPollAt = new Date().toISOString();
+      client.onExists?.(() => this.onIdleExists());
+      client.onClose?.((err) => this.onIdleClose(client, err));
+      this.log("info", "IMAP IDLE 长连接已建立：新邮件由服务器 EXISTS 主动推送");
+      await this.syncFromClient(client, box);
+    } catch (e) {
+      this.recordFailure(errorMessage(e));
+      this.idleClient = null;
+      this.idleBox = null;
+      this.idleReady = false;
+      try {
+        await client.logout();
+      } catch {
+        /* 连接未建立或已断，忽略 */
+      }
+      this.scheduleReconnect();
+    }
+  }
+
+  /** 服务器推来 EXISTS：去抖合并后做一次差量拉取。 */
+  private onIdleExists(): void {
+    if (!this.running || !this.idleClient) return;
+    if (this.existsDebounceTimer) clearTimeout(this.existsDebounceTimer);
+    this.existsDebounceTimer = setTimeout(() => {
+      this.existsDebounceTimer = null;
+      void this.syncIdle();
+    }, EXISTS_DEBOUNCE_MS);
+    this.existsDebounceTimer.unref?.();
+  }
+
+  /** 常驻连接上的差量拉取（复用首轮同步的 UID 判重与落库路径）。 */
+  private async syncIdle(): Promise<void> {
+    const client = this.idleClient;
+    const box = this.idleBox;
+    if (!this.running || !client || !box || !this.idleReady) return;
+    if (this.polling) {
+      this.pendingWake = true;
+      return;
+    }
+    this.polling = true;
+    try {
+      const r = await this.syncFromClient(client, box);
+      if (r.ok && r.handled > 0) this.log("info", `IDLE 推送：本轮处理 ${r.handled} 封新邮件`);
+    } finally {
+      this.polling = false;
+    }
+    if (this.pendingWake) {
+      this.pendingWake = false;
+      void this.syncIdle();
+    }
+  }
+
+  /** 常驻连接断开：清理状态并按指数退避重连（同一连接只处理一次）。 */
+  private onIdleClose(client: MailWatchClient, err?: Error): void {
+    if (this.idleClient !== client) return;
+    this.idleClient = null;
+    this.idleBox = null;
+    this.idleReady = false;
+    if (!this.running) return;
+    if (err) this.recordFailure(errorMessage(err));
+    try {
+      void client.logout();
+    } catch {
+      /* 已断开，忽略 */
+    }
+    this.scheduleReconnect();
+  }
+
+  /** 断线重连（幂等：已有重连定时器时不重复排程）。 */
+  private scheduleReconnect(): void {
+    if (!this.running || this.reconnectTimer) return;
+    this.reconnectAttempts += 1;
+    const delayMs = Math.min(RECONNECT_BASE_MS * 2 ** (this.reconnectAttempts - 1), RECONNECT_MAX_MS);
+    this.mode = "reconnect";
+    this.retryDelaySec = Math.round(delayMs / 1000);
+    this.log(
+      "warn",
+      `IMAP 连接断开/建立失败（第 ${this.reconnectAttempts} 次，${this.retryDelaySec}s 后重连）：${this.lastError ?? ""}`,
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.startConnection();
+    }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   /**
@@ -1149,21 +1383,55 @@ export class MailWatchService {
     }
     if (now - this.lastPollStartedMs < MIN_WAKE_INTERVAL_MS) return;
     this.lastPollStartedMs = now; // 连点节流：这次唤醒已算一次拉取承诺
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.mode === "idle" && this.idleClient) {
+      this.log("info", `外部唤醒（${reason}）：IDLE 连接立即差量拉取`);
+      void this.syncIdle();
+      return;
     }
-    this.log("info", `外部唤醒（${reason}）：立即拉取`);
-    this.scheduleTick(0);
+    if (this.mode === "fallback-poll") {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      this.scheduleTick(0);
+      return;
+    }
+    // 重连等待中：不空等退避，立即重建连接
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.log("info", `外部唤醒（${reason}）：立即建立连接`);
+    void this.startConnection();
   }
 
   stop(): void {
+    const wasRunning = this.running;
+    // 先落 running=false：停机期间 close 回调不再触发重连
+    this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    if (!this.running) return;
-    this.running = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.existsDebounceTimer) {
+      clearTimeout(this.existsDebounceTimer);
+      this.existsDebounceTimer = null;
+    }
+    const client = this.idleClient;
+    this.idleClient = null;
+    this.idleBox = null;
+    this.idleReady = false;
+    this.mode = null;
+    if (client) {
+      void client.logout().catch(() => {
+        /* 连接可能已断，忽略 */
+      });
+    }
+    if (!wasRunning) return;
     this.retryDelaySec = null;
     this.reason = "已手动停止";
     this.log("info", "邮箱盯梢已停止");
@@ -1172,6 +1440,46 @@ export class MailWatchService {
   /** 配置是否齐备（host/user/pass）。 */
   isConfigured(): boolean {
     return Boolean(this.cfg.host && this.cfg.user && this.cfg.pass);
+  }
+
+  /**
+   * 只读扫描最近 limit 封邮件（订阅自动发现用，2026-12-08）。
+   *
+   * 与 pollOnce 的区别：不读写已处理 UID、不动用户邮箱已读状态，用完即断；
+   * 明确由用户绑定邮箱/主动重扫触发，所以允许在轮询未启动时使用，但部署级
+   * 硬闸（MAIL_WATCH_ENABLED=0）仍然优先——不绕过部署方的停机决定。
+   */
+  async fetchRecentForScan(limit: number): Promise<MailWatchFetchedMail[]> {
+    if (this.cfg.hardStop) {
+      throw new Error("MAIL_WATCH_ENABLED=0：本机已停用邮箱盯梢（部署级硬闸）");
+    }
+    if (!this.isConfigured()) {
+      throw new Error(
+        this.cfg.host && this.cfg.user
+          ? "等待邮箱授权码：请先在能力接入页填入这个邮箱的 IMAP 授权码"
+          : "邮箱未配置：需要 IMAP 地址、账号与授权码",
+      );
+    }
+    if (!this.deps.clientFactory) throw new Error("clientFactory 未注入（未接生产 imapflow 工厂）");
+
+    const client = await this.deps.clientFactory({
+      host: this.cfg.host,
+      port: this.cfg.port,
+      user: this.cfg.user,
+      pass: this.cfg.pass,
+      mailbox: this.cfg.mailbox,
+    });
+    try {
+      await client.connect();
+      await client.mailboxOpen(this.cfg.mailbox);
+      return await client.fetchRecentMessages(Math.max(1, Math.trunc(limit) || 1));
+    } finally {
+      try {
+        await client.logout();
+      } catch {
+        /* 连接已断：忽略 */
+      }
+    }
   }
 
   /**
@@ -1209,6 +1517,7 @@ export class MailWatchService {
       hardStop: this.cfg.hardStop,
       configured: this.isConfigured(),
       running: this.running,
+      mode: this.mode,
       polling: this.polling,
       reason: this.reason,
       host: this.cfg.host,
@@ -1239,12 +1548,13 @@ export class MailWatchService {
     };
   }
 
-  // ---------------- 轮询 ----------------
+  // ---------------- 拉取 ----------------
 
   /**
-   * 单轮拉取（不抛错）。返回 { ok: true, handled } 或 { ok: false, error }；
-   * 失败/恢复的记账（lastError / consecutiveFailures）就地维护——诚实失败：
-   * 无论从轮询循环还是外部直接调用，status() 都能看到真实状态。
+   * 单轮拉取（不抛错）：连接 → 打开邮箱 → 差量 → 断开。
+   *
+   * 常态由 {@link openIdleConnection} 建立常驻 IDLE 连接推送新邮件；本方法保留给
+   * 不支持 IDLE 的客户端降级调度、外部一次性校验与测试。
    */
   async pollOnce(): Promise<{ ok: true; handled: number } | { ok: false; error: string }> {
     this.lastPollStartedMs = Date.now();
@@ -1271,6 +1581,30 @@ export class MailWatchService {
     try {
       await client.connect();
       const box = await client.mailboxOpen(this.cfg.mailbox);
+      return await this.syncFromClient(client, box);
+    } catch (e) {
+      const err = errorMessage(e);
+      this.recordFailure(err);
+      return { ok: false, error: err };
+    } finally {
+      // 一次性连接用完即弃：logout 失败（连接已断）吞掉
+      try {
+        await client.logout();
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  /**
+   * 在已打开的连接上做一次 UID 差量拉取并逐封处理。
+   * 常驻 IDLE 连接复用同一连接反复调用；错误就地记账并返回 ok:false，不向上抛。
+   */
+  private async syncFromClient(
+    client: MailWatchClient,
+    box: { uidValidity: number | bigint; exists: number },
+  ): Promise<{ ok: true; handled: number } | { ok: false; error: string }> {
+    try {
       const uidValidity = String(box.uidValidity);
       let state = this.loadState();
       if (state.initialized && state.uidValidity && state.uidValidity !== uidValidity) {
@@ -1335,13 +1669,6 @@ export class MailWatchService {
       const err = errorMessage(e);
       this.recordFailure(err);
       return { ok: false, error: err };
-    } finally {
-      // 每轮连接用完即弃：logout 失败（连接已断）吞掉，下轮新建连接
-      try {
-        await client.logout();
-      } catch {
-        /* 忽略 */
-      }
     }
   }
 
@@ -1363,6 +1690,16 @@ export class MailWatchService {
       filterNoise: this.cfg.filterNoise,
     });
     this.newMessagesHandled += 1;
+
+    // 订阅识别先于过滤：收据邮件常是 no-reply 机器发件人、正文带退订尾巴，
+    // 按营销/noise 规则会被整封丢掉；这里只读取不推送，不影响后面的分级处置。
+    if (this.deps.onSubscriptionMail) {
+      try {
+        await this.deps.onSubscriptionMail(mail);
+      } catch (e) {
+        this.log("warn", `onSubscriptionMail 回调失败（忽略）：${errorMessage(e)}`);
+      }
+    }
 
     if (
       classification.importance === "promotional" ||

@@ -7,6 +7,7 @@ import "package:path_provider/path_provider.dart";
 import "package:photo_manager/photo_manager.dart";
 
 import "../camera_guidance/photo_capture_ledger.dart";
+import "device_album_cache.dart";
 
 /// 废片清理（定调：逐张确认才删，删除进系统回收站，30 天内可恢复）。
 ///
@@ -87,9 +88,7 @@ class _AlbumCleanupPageState extends State<AlbumCleanupPage> {
         Uint8List? thumb;
         File? file;
         if (asset != null) {
-          thumb = await asset.thumbnailDataWithSize(
-            const ThumbnailSize(340, 340),
-          );
+          thumb = await DeviceAlbumCache.instance.thumb(asset);
         } else {
           file = await _locateAppFolderFile(e.fileName);
           if (file != null && await file.exists()) {
@@ -113,20 +112,9 @@ class _AlbumCleanupPageState extends State<AlbumCleanupPage> {
     }
   }
 
-  /// 系统相册最近 500 张（对账池）。
-  Future<List<AssetEntity>> _recentDeviceAssets() async {
-    try {
-      final PermissionState permission =
-          await PhotoManager.requestPermissionExtend();
-      if (!permission.hasAccess) return const <AssetEntity>[];
-      final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
-        type: RequestType.image,
-      );
-      if (paths.isEmpty) return const <AssetEntity>[];
-      return await paths.first.getAssetListRange(start: 0, end: 500);
-    } catch (_) {
-      return const <AssetEntity>[];
-    }
+  /// 系统相册最近 500 张（对账池），与相册页共用同一份枚举与缓存。
+  Future<List<AssetEntity>> _recentDeviceAssets() {
+    return DeviceAlbumCache.instance.range(0, 500);
   }
 
   /// iOS 落库文件名可能被系统改写，按拍摄时间 ±3 秒兜底对账。

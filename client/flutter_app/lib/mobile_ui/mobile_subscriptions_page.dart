@@ -10,16 +10,20 @@ import "package:http/http.dart" as http;
 import "../core/config/api_config.dart";
 import "../core/services/model_api_tester.dart" show MailWatchApi;
 import "../core/services/nb_http.dart";
+import "mobile_capabilities_page.dart";
 import "mobile_glass.dart";
 import "mobile_page_cache.dart";
 import "mobile_theme.dart";
 
 /// 订阅管理页（动态页订阅卡点入）。
 ///
+/// - 订阅来源以「绑定邮箱自动发现」为主：绑定后服务端定向检索订阅/收据类邮件，
+///   自动写入订阅台账；实际扣款仍进动态页账单菜单（billType=订阅续费）。
+/// - 保留 CSV 账单导入作为兜底（支付宝/微信不开放 API，只能导出文件）。
+/// - 不再提供「手动添加」：逐条录入不现实，入口只保留邮箱绑定/重扫/导入。
 /// - 简洁：顶部一块玻璃汇总卡，年 / 月 / 周三档折算切换（年付折算进月成本）；
-/// - 详细：每条订阅带周期、扣款日、来源徽标（自动识别/手动/账单导入/邮件识别）、
-///   下次扣款日；行内可改续费日、退订、标记误识别；
-/// - 直观：按下次扣款时间近 → 远排；最近导入批次一条横栏，支持整批撤销。
+/// - 详细：每条订阅带周期、扣款日、来源徽标、下次扣款日；行内可改续费日、
+///   退订、标记误识别；按下次扣款时间近 → 远排；最近导入批次支持整批撤销。
 ///
 /// 黑白配色：复用 [MobilePalette] 双主题，组件底走 [MobileGlassPanel] 磨砂。
 class MobileSubscriptionsPage extends StatefulWidget {
@@ -42,28 +46,130 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
   _PeriodView _view = _PeriodView.monthly;
   bool _busy = false;
 
-  /// 邮箱是否已连接（能力接入页的 MailWatch 状态）：
-  /// 连接了才显示「邮箱已连接」徽标——订阅会随邮件扫描自动发现。
+  /// 邮箱是否已连接（能力接入页的 MailWatch 状态）：邮箱作为补充通道。
   bool _mailConnected = false;
+
+  /// 手机桥是否在线：设备直读本机会员/续费短信是主通道。
+  bool _phoneConnected = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
-    unawaited(_probeMail());
+    unawaited(_init());
+  }
+
+  /// 绑定状态探测 → 加载订阅 → 列表为空时自动直读。
+  /// 顺序：先手机（本机会员短信），再邮箱（收据），与产品定位一致。
+  Future<void> _init() async {
+    await Future.wait(<Future<void>>[_probeMail(), _probePhone()]);
+    await _load();
+    if (_items.isEmpty) {
+      await _scanPhone(silent: true);
+    }
+    if (_items.isEmpty && _mailConnected) {
+      await _scanMail();
+    }
   }
 
   Future<void> _probeMail() async {
     try {
       final Map<String, dynamic> res = await MailWatchApi.status();
       if (!mounted) return;
-      // 多租户改造后响应为 { ok, actorId, status: {...} }，running 在内层
+      // 多租户改造后响应为 { ok, actorId, status: {...} }，configured 在内层。
+      // 用 configured（已绑定授权码）而不是 running：部署侧轮询开关不该让
+      // 「邮箱已连接」徽标和自动扫描一起消失。
       final Object? inner = res["status"];
       final Map<String, dynamic> status =
           inner is Map<String, dynamic> ? inner : res;
-      setState(() => _mailConnected = status["running"] == true);
+      setState(() =>
+          _mailConnected = status["configured"] == true && status["enabled"] != false);
     } catch (_) {
       // 邮箱状态拿不到不阻塞订阅页——徽标只是提示，不是功能开关
+    }
+  }
+
+  /// 让服务端扫描手机本机会员短信（POST scan-phone）。
+  /// [silent] 用于页面自动触发：手机没连/没授权时不弹错误打扰。
+  Future<void> _scanPhone({bool silent = false}) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final Map<String, dynamic> res =
+          await _post("/api/dynamics/subscriptions/scan-phone",
+              <String, dynamic>{"userId": ApiConfig.effectiveActorId},
+              timeout: const Duration(seconds: 90));
+      await _load();
+      if (!silent && mounted) {
+        final Object? scanned = res["scanned"];
+        final Object? imported = res["imported"];
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("已读取 $scanned 条短信，识别 $imported 个订阅")),
+        );
+      }
+    } catch (e) {
+      if (!silent && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text(
+                  "扫描手机短信失败：${e.toString().replaceFirst("Exception: ", "")}")),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _probePhone() async {
+    try {
+      final Uri uri = Uri.parse(
+          "${ApiConfig.httpBase}/phone-bridge/status?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
+      final http.Response res = await (widget.client ?? NbClient())
+          .get(uri)
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) return;
+      final Object? body = jsonDecode(res.body);
+      if (!mounted || body is! Map<String, dynamic>) return;
+      setState(() => _phoneConnected = body["phoneBridgeOnline"] == true);
+    } catch (_) {
+      // 开源版/未接入手机桥时没有这个端点：按未连接处理即可
+    }
+  }
+
+  /// 顶部主动刷新：手机直读优先，已连邮箱再补一轮收据扫描。
+  Future<void> _rescanAll() async {
+    await _scanPhone();
+    if (_mailConnected) await _scanMail();
+  }
+
+  /// 让服务端扫描邮箱并自动发现订阅（POST scan-mail），成功后重拉列表。
+  /// 未绑定邮箱/部署侧停用时静默失败：空态会引导去连接邮箱，不弹错误打扰。
+  Future<void> _scanMail() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await _post("/api/dynamics/subscriptions/scan-mail",
+          <String, dynamic>{"userId": ApiConfig.effectiveActorId});
+      await _load();
+    } catch (_) {
+      // 静默：空态自己会说明「先连接邮箱」
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// 去能力接入页绑定手机/邮箱；返回后重新探测并扫描。
+  Future<void> _openCapabilities() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const MobileCapabilitiesPage()),
+    );
+    if (!mounted) return;
+    await Future.wait(<Future<void>>[_probeMail(), _probePhone()]);
+    await _load();
+    if (_items.isEmpty) {
+      await _scanPhone(silent: true);
+    }
+    if (_items.isEmpty && _mailConnected) {
+      await _scanMail();
     }
   }
 
@@ -171,10 +277,12 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
         "manual" => "手动",
         "csv" => "账单导入",
         "email" => "邮件识别",
+        "phone" => "手机识别",
         _ => "自动识别",
       };
 
-  Future<void> _post(String path, Map<String, dynamic> body) async {
+  Future<Map<String, dynamic>> _post(String path, Map<String, dynamic> body,
+      {Duration timeout = const Duration(seconds: 20)}) async {
     final http.Response res = await (widget.client ?? NbClient())
         .post(
           Uri.parse("${ApiConfig.httpBase}$path"),
@@ -182,15 +290,26 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
           body: jsonEncode(body),
           encoding: utf8,
         )
-        .timeout(const Duration(seconds: 20));
+        .timeout(timeout);
     if (res.statusCode != 200) {
-      throw Exception("服务端返回 ${res.statusCode}");
+      // 扫描类端点会把「手机未连接/未授权短信」放在 error 里，原样带给用户
+      String message = "服务端返回 ${res.statusCode}";
+      try {
+        final Object? decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic> && decoded["error"] != null) {
+          message = decoded["error"].toString();
+        }
+      } catch (_) {
+        /* 非 JSON 响应保持状态码提示 */
+      }
+      throw Exception(message);
     }
     final Map<String, dynamic> decoded =
         jsonDecode(res.body) as Map<String, dynamic>;
     if (decoded["ok"] != true) {
       throw Exception(decoded["error"]?.toString() ?? "操作失败");
     }
+    return decoded;
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -218,7 +337,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       backgroundColor: p.background,
       appBar: _GlassBar(
         title: "我的订阅",
-        onAdd: _showAddSheet,
+        onScan: _rescanAll,
         onImport: _importCsv,
       ),
       body: _loading
@@ -301,7 +420,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
             "订阅支出",
             style: TextStyle(color: p.textSecondary, fontSize: 12),
           ),
-          if (_mailConnected) ...<Widget>[
+          if (_phoneConnected || _mailConnected) ...<Widget>[
             const SizedBox(height: 4),
             Align(
               alignment: Alignment.centerLeft,
@@ -312,7 +431,9 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                   border: Border.all(color: p.divider),
                 ),
                 child: Text(
-                  "邮箱已连接 · 会自动发现订阅",
+                  _phoneConnected
+                      ? "手机已连接 · 自动读取会员短信"
+                      : "邮箱已连接 · 会自动发现订阅",
                   style: TextStyle(color: p.textMuted, fontSize: 10),
                 ),
               ),
@@ -738,10 +859,12 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
       child: Column(
         children: <Widget>[
-          Icon(Icons.autorenew_outlined, size: 40, color: p.textMuted),
+          Icon(Icons.sms_outlined, size: 40, color: p.textMuted),
           const SizedBox(height: 12),
           Text(
-            "还没有订阅记录\n连接邮箱（能力接入）可自动发现订阅，\n也可以手动添加或导入账单文件",
+            _phoneConnected
+                ? "还没有发现订阅\n会直接读取本机会员/续费短信\n也可以导入支付宝/微信账单文件"
+                : "绑定手机后自动发现订阅\n直接读取本机会员/续费短信，不翻邮箱历史\n连接邮箱可补充收据类订阅",
             textAlign: TextAlign.center,
             style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.6),
           ),
@@ -751,23 +874,20 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
               backgroundColor: p.accent,
               foregroundColor: p.onAccent,
             ),
-            onPressed: _busy ? null : _showAddSheet,
-            child: const Text("手动添加订阅"),
+            onPressed: _busy ? null : () => _scanPhone(),
+            child: const Text("扫描本机会员短信"),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: _busy ? null : _openCapabilities,
+            child: Text(
+              _mailConnected ? "连接/管理邮箱与手机" : "连接邮箱（补充收据订阅）",
+              style: TextStyle(color: p.textSecondary, fontSize: 12),
+            ),
           ),
         ],
       ),
     );
-  }
-
-  // ─── 手动添加 ──────────────────────────────────────────────
-
-  Future<void> _showAddSheet() async {
-    final Map<String, dynamic>? created = await showModalBottomSheet<Map<String, dynamic>>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => _SubscriptionFormSheet(client: widget.client),
-    );
-    if (created != null) await _load();
   }
 
   // ─── 行内编辑（改续费日 / 退订 / 误识别） ──────────────────
@@ -861,12 +981,12 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
 
 // ─── 部件 ──────────────────────────────────────────────────────
 
-/// 玻璃 AppBar：与动态页同款磨砂底，右侧「导入账单」与「＋」手动添加。
+/// 玻璃 AppBar：与动态页同款磨砂底，右侧「导入账单」与「扫描邮箱订阅」。
 class _GlassBar extends StatelessWidget implements PreferredSizeWidget {
-  const _GlassBar({required this.title, this.onAdd, this.onImport});
+  const _GlassBar({required this.title, this.onScan, this.onImport});
 
   final String title;
-  final VoidCallback? onAdd;
+  final VoidCallback? onScan;
   final VoidCallback? onImport;
 
   @override
@@ -891,11 +1011,11 @@ class _GlassBar extends StatelessWidget implements PreferredSizeWidget {
             icon: const Icon(Icons.upload_file_outlined, size: 21),
             onPressed: onImport,
           ),
-        if (onAdd != null)
+        if (onScan != null)
           IconButton(
-            tooltip: "手动添加订阅",
-            icon: const Icon(Icons.add, size: 22),
-            onPressed: onAdd,
+            tooltip: "扫描邮箱订阅",
+            icon: const Icon(Icons.radar, size: 21),
+            onPressed: onScan,
           ),
       ],
       flexibleSpace: ClipRect(
@@ -1096,260 +1216,3 @@ class _SheetAction extends StatelessWidget {
   }
 }
 
-/// 手动添加订阅的表单（底部弹起）。
-class _SubscriptionFormSheet extends StatefulWidget {
-  const _SubscriptionFormSheet({this.client});
-
-  final http.Client? client;
-
-  @override
-  State<_SubscriptionFormSheet> createState() => _SubscriptionFormSheetState();
-}
-
-class _SubscriptionFormSheetState extends State<_SubscriptionFormSheet> {
-  final TextEditingController _merchant = TextEditingController();
-  final TextEditingController _amount = TextEditingController();
-  final TextEditingController _note = TextEditingController();
-  final TextEditingController _customDays = TextEditingController();
-  int? _periodDays = 30;
-  DateTime? _nextRenewal;
-  bool _busy = false;
-  String? _error;
-
-  static const List<(int, String)> _periods = <(int, String)>[
-    (7, "周"),
-    (30, "月"),
-    (90, "季"),
-    (365, "年"),
-  ];
-
-  @override
-  void dispose() {
-    _merchant.dispose();
-    _amount.dispose();
-    _note.dispose();
-    _customDays.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    final String merchant = _merchant.text.trim();
-    final num? amount = num.tryParse(_amount.text.trim());
-    final int? custom = int.tryParse(_customDays.text.trim());
-    final int? periodDays = _periodDays ?? custom;
-    if (merchant.isEmpty || amount == null || amount <= 0 || periodDays == null || periodDays < 1) {
-      setState(() => _error = "请填好名称、金额和周期");
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      final http.Response res = await (widget.client ?? NbClient())
-          .post(
-            Uri.parse("${ApiConfig.httpBase}/api/dynamics/subscriptions"),
-            headers: const <String, String>{"Content-Type": "application/json"},
-            body: jsonEncode(<String, dynamic>{
-              "userId": ApiConfig.effectiveActorId,
-              "merchant": merchant,
-              "amount": amount,
-              "periodDays": periodDays,
-              if (_nextRenewal != null)
-                "nextRenewalDate":
-                    "${_nextRenewal!.year}-${_nextRenewal!.month.toString().padLeft(2, "0")}-${_nextRenewal!.day.toString().padLeft(2, "0")}",
-              if (_note.text.trim().isNotEmpty) "note": _note.text.trim(),
-            }),
-            encoding: utf8,
-          )
-          .timeout(const Duration(seconds: 20));
-      final Map<String, dynamic> decoded =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      if (decoded["ok"] != true) {
-        throw Exception(decoded["error"]?.toString() ?? "登记失败");
-      }
-      if (!mounted) return;
-      Navigator.of(context).pop(<String, dynamic>{"ok": true});
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = e.toString().replaceFirst("Exception: ", "");
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final MobilePalette p = MobileTheme.of(context);
-    return SafeArea(
-      child: Padding(
-        padding: EdgeInsets.only(
-          left: 20,
-          right: 20,
-          top: 18,
-          bottom: MediaQuery.of(context).viewInsets.bottom + 16,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              "手动添加订阅",
-              style: TextStyle(
-                color: p.textPrimary,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 14),
-            _Field(
-              controller: _merchant,
-              label: "名称",
-              hint: "如 Netflix / 爱奇艺 VIP",
-            ),
-            const SizedBox(height: 10),
-            _Field(
-              controller: _amount,
-              label: "每期金额",
-              hint: "如 15.49",
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-            ),
-            const SizedBox(height: 12),
-            Text("周期", style: TextStyle(color: p.textSecondary, fontSize: 12)),
-            const SizedBox(height: 6),
-            Row(
-              children: <Widget>[
-                for (final (int days, String label) in _periods) ...<Widget>[
-                  Expanded(
-                    child: _PeriodChip(
-                      label: label,
-                      selected: _periodDays == days,
-                      onTap: () => setState(() => _periodDays = days),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Expanded(
-                  child: _PeriodChip(
-                    label: "自定义",
-                    selected: _periodDays == null,
-                    onTap: () => setState(() => _periodDays = null),
-                  ),
-                ),
-              ],
-            ),
-            if (_periodDays == null) ...<Widget>[
-              const SizedBox(height: 8),
-              _Field(
-                controller: _customDays,
-                label: "周期天数（1~366）",
-                hint: "如 14",
-                keyboardType: TextInputType.number,
-              ),
-            ],
-            const SizedBox(height: 12),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    _nextRenewal == null
-                        ? "下次扣款日（可选）"
-                        : "下次扣款：${_nextRenewal!.year}-${_nextRenewal!.month.toString().padLeft(2, "0")}-${_nextRenewal!.day.toString().padLeft(2, "0")}",
-                    style: TextStyle(color: p.textSecondary, fontSize: 12),
-                  ),
-                ),
-                TextButton(
-                  onPressed: () async {
-                    final DateTime? picked = await showDatePicker(
-                      context: context,
-                      initialDate: _nextRenewal ?? DateTime.now(),
-                      firstDate: DateTime(2020),
-                      lastDate: DateTime(2100),
-                    );
-                    if (picked != null) setState(() => _nextRenewal = picked);
-                  },
-                  child: Text(_nextRenewal == null ? "选择" : "修改",
-                      style: TextStyle(fontSize: 12)),
-                ),
-                if (_nextRenewal != null)
-                  TextButton(
-                    onPressed: () => setState(() => _nextRenewal = null),
-                    child: const Text("清除", style: TextStyle(fontSize: 12)),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            _Field(
-              controller: _note,
-              label: "备注（可选）",
-              hint: "如 套餐级别 / 和谁共用",
-            ),
-            if (_error != null) ...<Widget>[
-              const SizedBox(height: 8),
-              Text(
-                _error!,
-                style: TextStyle(color: p.textPrimary, fontSize: 12),
-              ),
-            ],
-            const SizedBox(height: 14),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: p.accent,
-                foregroundColor: p.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-              ),
-              onPressed: _busy ? null : _submit,
-              child: Text(_busy ? "登记中…" : "添加订阅"),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 表单里的一个输入行（标签在上，输入框玻璃底）。
-class _Field extends StatelessWidget {
-  const _Field({
-    required this.controller,
-    required this.label,
-    required this.hint,
-    this.keyboardType,
-  });
-
-  final TextEditingController controller;
-  final String label;
-  final String hint;
-  final TextInputType? keyboardType;
-
-  @override
-  Widget build(BuildContext context) {
-    final MobilePalette p = MobileTheme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Text(label, style: TextStyle(color: p.textSecondary, fontSize: 12)),
-        const SizedBox(height: 6),
-        TextField(
-          controller: controller,
-          keyboardType: keyboardType,
-          style: TextStyle(color: p.textPrimary, fontSize: 14),
-          decoration: InputDecoration(
-            hintText: hint,
-            hintStyle: TextStyle(color: p.textMuted, fontSize: 13),
-            filled: true,
-            fillColor: p.innerFieldBackground,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(12),
-              borderSide: BorderSide.none,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}

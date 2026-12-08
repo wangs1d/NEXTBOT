@@ -43,10 +43,10 @@ class CameraCoachCard extends StatelessWidget {
                     ? "就是现在，按快门"
                     : hint ??
                         (holding
-                            ? "保持住，马上就好"
+                            ? "小球进环了，保持住"
                             : tracked
-                                ? "正在确认构图…"
-                                : "对准你想拍的画面");
+                                ? "正在确认目标…"
+                                : "移动手机，寻找彩色圆环");
 
     final IconData icon = unavailable
         ? Icons.no_photography_outlined
@@ -66,7 +66,7 @@ class CameraCoachCard extends StatelessWidget {
                         GuidanceDirection.tiltLeft ||
                         GuidanceDirection.tiltRight =>
                           Icons.screen_rotation_rounded,
-                        _ => Icons.center_focus_weak_rounded,
+                        _ => Icons.auto_awesome_rounded,
                       };
 
     final double progress = unavailable
@@ -78,7 +78,7 @@ class CameraCoachCard extends StatelessWidget {
     return Semantics(
       liveRegion: true,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 320),
+        constraints: const BoxConstraints(maxWidth: 420),
         child: Container(
           padding: const EdgeInsets.fromLTRB(12, 10, 16, 10),
           decoration: BoxDecoration(

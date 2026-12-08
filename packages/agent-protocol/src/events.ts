@@ -81,6 +81,14 @@ export const ClientEventType = {
    */
   PhoneMsgReport: "phone.msg.report",
   /**
+   * 手机桥接：本地数据源发生变化（短信库/通话记录等）的统一 hook 事件。
+   *
+   * 原生 ContentObserver 监听数据源变化后，经统一通道上报 kind（"sms" | "call_log"），
+   * 服务端收到只对该 kind 做一次增量同步并刷新动态页——取代此前的定时轮询。
+   * 新增数据源只需扩展 kind，不再新增事件类型。
+   */
+  PhoneDataChanged: "phone.data.changed",
+  /**
    * 手机桥接：定位低频回传（前台服务定时上报；与 phone.locate 按需定位分离）。
    * 服务端落入 location-history（location.db）。
    */
@@ -313,11 +321,11 @@ export const ServerEventType = {
   /** 手机桥接状态同步 */
   PhoneBridgeSync: "phone.bridge.sync",
   /**
-   * 手机数据同步完成（短信/通话记录已写入服务端）。
-   * 客户端据此静默刷新「动态」页——用户刚授权短信时，短信卡不必等下一次
-   * 手动切 tab 或 30 分钟定时同步才出现。
+   * 动态页数据变化（统一刷新事件）：邮件 IDLE 收到新邮件、手机数据源变化同步完成等
+   * 场景广播，客户端据此静默重拉「动态」页，不再依赖分钟级空闲刷新，也不按数据源
+   * 拆多个刷新事件。
    */
-  PhoneDataUpdated: "phone.data.updated",
+  DynamicsUpdated: "dynamics.updated",
   /** 发往客户端：让用户正在看的浏览器（WebView2）执行一个动作（导航/点击/输入/读页） */
   SharedBrowserInvoke: "shared.browser.invoke",
   /** 共用浏览器桥在线状态同步（随 session.init 绑定后下发） */

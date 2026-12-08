@@ -7,6 +7,7 @@ import "package:camera_platform_interface/camera_platform_interface.dart";
 import "package:flutter/painting.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_controller.dart";
+import "package:nextbot/features/camera_guidance/alignment_engine.dart";
 import "package:nextbot/features/camera_guidance/auto_composition.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_plan.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_state.dart";
@@ -68,7 +69,8 @@ CameraImage _testFrame() => CameraImage.fromPlatformInterface(
     );
 
 void main() {
-  const Rect foodTarget = Rect.fromLTWH(.17, .25, .66, .50);
+  // Centred on the golden-ratio aim point used by the reversed interaction.
+  const Rect foodTarget = Rect.fromLTWH(.17, .368, .66, .50);
   const VisionDetection food =
       VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food);
 
@@ -238,6 +240,102 @@ void main() {
     expect(controller.state.detection?.hasSubject, isFalse);
     // ...but the ring is still the point the user was told to aim at.
     expect(controller.state.targetRect, locked);
+    controller.dispose();
+  });
+
+  test("the ring follows the subject and the centre ball is the trigger",
+      () async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[
+          const VisionDetection(
+              subjectRect: Rect.fromLTWH(-0.10, .318, .30, .60),
+              scene: PhotoScene.portrait),
+          const VisionDetection(
+              subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+              scene: PhotoScene.portrait),
+          const VisionDetection(
+              subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+              scene: PhotoScene.portrait),
+        ]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    // Nothing recognised yet, so there is no ring to find. This is what makes
+    // "move the phone to find the ring" a real instruction.
+    expect(controller.state.showTargetGuide, isFalse);
+    expect(controller.state.ringRect, isNull);
+    Future<void> frameAt(int ms) async {
+      clock = DateTime(2026).add(Duration(milliseconds: ms));
+      controller.submitFrame(_testFrame());
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await frameAt(0);
+    // The ring is anchored to the subject, which is off to the left of the
+    // fixed centre ball: not found.
+    expect(controller.state.ringRect, isNotNull);
+    expect(controller.state.alignment!.withinRing, isFalse);
+    expect(controller.state.status, CameraGuidanceStatus.moving);
+
+    await frameAt(800);
+    // Subject is now under the centre reticle; the ball is inside the ring.
+    expect(controller.state.ringRect!.center.dx, closeTo(.5, .001));
+    expect(controller.state.ringRect!.center.dy, closeTo(.618, .001));
+    expect(controller.state.alignment!.withinRing, isTrue);
+    expect(controller.state.alignment!.direction, GuidanceDirection.none);
+
+    await frameAt(1600);
+    expect(controller.state.guidanceReady, isTrue);
+    controller.dispose();
+  });
+
+  test("a shot holds its target so a small move cannot switch the scene",
+      () async {
+    DateTime clock = DateTime(2026);
+    const VisionDetection portrait = VisionDetection(
+        subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+        scene: PhotoScene.portrait);
+    const VisionDetection food = VisionDetection(
+        subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+        scene: PhotoScene.food);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: _SequenceVisionEngine(
+            <VisionDetection>[portrait, food, food, food]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    Future<void> frameAt(int ms) async {
+      clock = DateTime(2026).add(Duration(milliseconds: ms));
+      controller.submitFrame(_testFrame());
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await frameAt(0);
+    final Rect ring = controller.state.ringRect!;
+    expect(controller.state.sceneType, PhotoScene.portrait);
+    await controller.recordCapture();
+    // The shot is filed; the ring the user was aiming at stays exactly put.
+    expect(controller.state.ringRect, ring);
+
+    // A different scene is read right after the shot. Inside the settle window
+    // it must be ignored, otherwise a tiny hand movement throws the user into
+    // another target area.
+    clock = DateTime(2026).add(const Duration(milliseconds: 900));
+    controller.submitFrame(_testFrame());
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.sceneType, PhotoScene.portrait);
+
+    // Once the window has passed and the new scene is sustained, it is
+    // accepted normally.
+    clock = DateTime(2026).add(const Duration(milliseconds: 2000));
+    controller.submitFrame(_testFrame());
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.sceneType, PhotoScene.portrait);
+    clock = DateTime(2026).add(const Duration(milliseconds: 2700));
+    controller.submitFrame(_testFrame());
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.state.sceneType, PhotoScene.food);
     controller.dispose();
   });
 

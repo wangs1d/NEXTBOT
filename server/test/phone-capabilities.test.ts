@@ -117,6 +117,22 @@ test("background sync requires explicit grants, and records both SMS and calls",
   assert.deepEqual(h.calls.map((c) => c.action).sort(), ["call_log", "sms_list"]);
 });
 
+test("统一 hook：syncKind 只同步变化的数据源，未授权时如实 no-op", async (t) => {
+  const h = harness(t);
+
+  await h.data.syncKind(ACTOR, "sms");
+  assert.deepEqual(h.calls.map((c) => c.action), ["sms_list"], "短信变化只拉短信，不捎带通话记录");
+
+  h.calls.length = 0;
+  await h.data.syncKind(ACTOR, "call_log");
+  assert.deepEqual(h.calls.map((c) => c.action), ["call_log"], "通话变化只拉通话记录");
+
+  h.calls.length = 0;
+  h.setInfo({ smsReadGranted: true, callLogReadGranted: false });
+  await h.data.syncKind(ACTOR, "call_log");
+  assert.equal(h.calls.length, 0, "未授权数据源不发起拉取");
+});
+
 test("permission denial propagates through compound; cached data does not bypass revocation", async (t) => {
   const h = harness(t);
   h.setImpl(async () => ({ ok: true, messages: [{ address: "10086", body: "余额", dateMs: Date.now() }], hasMore: false }));

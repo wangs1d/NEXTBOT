@@ -124,6 +124,7 @@ class PhoneBridgeService {
 
   // 连接通道/订阅/重连定时器/退避计数等生命周期状态已收编进 WsConnectionRunner
   StreamSubscription<List<CapturedPhoneMessage>>? _captureSub;
+  StreamSubscription<String>? _localDataChangedSub;
   Timer? _locReportTimer;
 
   /// 捕获消息上报：待 ack 批次（重连后原样重发）与批量计数器
@@ -230,6 +231,16 @@ class PhoneBridgeService {
     PhoneCaptureService.instance.ensureInitialized();
     _captureSub ??= PhoneCaptureService.instance.onBatch.listen(
       (List<CapturedPhoneMessage> batch) => _queueCapturedMessages(batch),
+    );
+    // 本地数据源变化（短信库/通话记录等）：统一走 onLocalDataChanged(kind)，
+    // 只发轻量事件，服务端收到后自己增量拉取对应 Provider。
+    // 不在线时直接丢弃——手机桥重连时的 onSync 会做一次增量补齐。
+    _localDataChangedSub ??= PhoneCaptureService.instance.onLocalDataChanged.listen(
+      (String kind) {
+        if (status.value == PhoneBridgeStatus.online) {
+          _send("phone.data.changed", <String, dynamic>{"kind": kind});
+        }
+      },
     );
     status.value = PhoneBridgeStatus.connecting;
     _runner.start();

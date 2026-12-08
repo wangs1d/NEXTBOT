@@ -1,3 +1,4 @@
+import "dart:async";
 import "dart:convert" show jsonDecode;
 import "dart:io" show Platform;
 import "dart:typed_data";
@@ -115,19 +116,24 @@ class DeviceAlbumSource extends AlbumSource {
     final int start = int.tryParse(pageToken ?? "") ?? 0;
     final List<AssetEntity> assets = await DeviceAlbumCache.instance
         .range(start, start + _pageSize);
+    // 与云端来源同一约定：本页一返回就把缩略图灌进共享缓存，
+    // 滚动到这一页时直接命中，不再逐张转圈。
+    unawaited(DeviceAlbumCache.instance.warm(assets));
     return AlbumSourcePage(
       items: <AlbumItem>[
         for (final AssetEntity a in assets)
           AlbumItem(
             id: a.id,
             takenAt: a.createDateTime,
-            thumbBytes: () =>
-                DeviceAlbumCache.instance.thumb(a, size: 340),
+            thumbBytes: () => DeviceAlbumCache.instance.thumbFor(a),
             // 查看器按屏幕尺寸取 2048 预览：12MP 原图整张解码会占几十 MB，
             // 放大 4 倍也看不出差别。需要原图时仍可按 id 从系统相册取。
             fullBytes: () => a.thumbnailDataWithSize(
-              const ThumbnailSize(2048, 2048),
-              quality: 92,
+              const ThumbnailSize(
+                DeviceAlbumCache.previewSize,
+                DeviceAlbumCache.previewSize,
+              ),
+              quality: DeviceAlbumCache.previewQuality,
             ),
           ),
       ],

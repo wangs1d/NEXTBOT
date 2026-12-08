@@ -115,16 +115,26 @@ export class PhoneDataService {
     } = {},
   ) {}
 
+  /**
+   * 全量同步（授权/手机桥上线用）：短信与通话记录并行各同步一次。
+   * 数据源变化 hook 请走 {@link syncKind}，只拉变化的那一路。
+   */
   async syncActor(actorId: string): Promise<void> {
+    await Promise.all((["sms", "call_log"] as const).map((kind) => this.syncKind(actorId, kind)));
+  }
+
+  /**
+   * 单个数据源同步（统一 hook 入口）：phone.data.changed 的 kind 直接分发到这里。
+   * 自动采集仍是 opt-in——未授权/无执行端时如实 no-op，不假装同步。
+   */
+  async syncKind(actorId: string, kind: PhoneDataKind): Promise<void> {
     if (isEphemeralActorId(actorId) || !this.store.enabled() || !this.bridge.hasExecutor(actorId)) return;
-    await Promise.all((["sms", "call_log"] as const).map(async (kind) => {
-      // Automatic collection is opt-in; old clients still work via explicit Agent reads.
-      const granted = this.bridge.getDeviceInfo(actorId)?.[permissionKey(kind)];
-      if (granted === false) this.recordPermissionDenied(actorId, kind);
-      if (granted !== true) return;
-      const result = await this.refresh(actorId, kind);
-      if (!result.ok && isPermissionFailure(result)) this.recordPermissionDenied(actorId, kind);
-    }));
+    // Automatic collection is opt-in; old clients still work via explicit Agent reads.
+    const granted = this.bridge.getDeviceInfo(actorId)?.[permissionKey(kind)];
+    if (granted === false) this.recordPermissionDenied(actorId, kind);
+    if (granted !== true) return;
+    const result = await this.refresh(actorId, kind);
+    if (!result.ok && isPermissionFailure(result)) this.recordPermissionDenied(actorId, kind);
   }
 
   private cached(actorId: string, kind: PhoneDataKind): Signal[] {

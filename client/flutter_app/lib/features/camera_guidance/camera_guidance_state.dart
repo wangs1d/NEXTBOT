@@ -25,6 +25,7 @@ class CameraGuidanceState {
     this.stepIndex = 0,
     this.stepCount = 1,
     this.targetRect = defaultTargetRect,
+    this.ringRect,
     this.showTargetGuide = false,
     this.detection,
     this.alignment,
@@ -48,6 +49,11 @@ class CameraGuidanceState {
   /// Framing rule used when no plan is driving the session.
   static const Rect defaultTargetRect = Rect.fromLTWH(0.29, 0.12, 0.42, 0.76);
 
+  /// The fixed reticle: on the vertical midline at the golden-ratio height,
+  /// matching the reference app's recommended portrait anchor. The ball never
+  /// moves; the subject's ring is steered onto it.
+  static const Rect aimRect = Rect.fromLTWH(0.29, 0.238, 0.42, 0.76);
+
   final CameraGuidanceStatus status;
 
   /// Position in an agent-provided plan, or 0/1 for a free session.
@@ -56,6 +62,12 @@ class CameraGuidanceState {
 
   /// Where the subject should sit for the current step.
   final Rect targetRect;
+
+  /// Where the rainbow ring currently is, in normalized screen space. The ring
+  /// is anchored to the tracked subject, so panning the phone slides it across
+  /// the picture while the centre ball stays put. Null before anything is
+  /// recognised, which is what makes "go find the ring" true.
+  final Rect? ringRect;
 
   /// Show the planned or automatically selected composition once identified.
   final bool showTargetGuide;
@@ -99,8 +111,7 @@ class CameraGuidanceState {
 
   /// A lighting or shake problem bad enough to wreck the shot. This is the
   /// only thing the UI paints red.
-  bool get hasRuinedShotWarning =>
-      scene?.severity == SceneSeverity.ruinsShot;
+  bool get hasRuinedShotWarning => scene?.severity == SceneSeverity.ruinsShot;
 
   /// The candidate the user picked, if it is still offered.
   CompositionCandidate? get selectedCandidate {
@@ -123,11 +134,20 @@ class CameraGuidanceState {
   /// it does not gate it.
   bool get guidanceReady => status == CameraGuidanceStatus.ready;
 
+  /// The centre ball has been steered into the ring. This is the moment the
+  /// reference/target picture is revealed.
+  bool get targetFound =>
+      alignment?.withinRing == true ||
+      status == CameraGuidanceStatus.aligned ||
+      status == CameraGuidanceStatus.ready;
+
   CameraGuidanceState copyWith({
     CameraGuidanceStatus? status,
     int? stepIndex,
     int? stepCount,
     Rect? targetRect,
+    Rect? ringRect,
+    bool clearRingRect = false,
     bool? showTargetGuide,
     VisionDetection? detection,
     AlignmentResult? alignment,
@@ -158,6 +178,7 @@ class CameraGuidanceState {
       stepIndex: stepIndex ?? this.stepIndex,
       stepCount: stepCount ?? this.stepCount,
       targetRect: targetRect ?? this.targetRect,
+      ringRect: clearRingRect ? null : ringRect ?? this.ringRect,
       showTargetGuide: showTargetGuide ?? this.showTargetGuide,
       detection: clearDetection ? null : detection ?? this.detection,
       alignment: alignment ?? this.alignment,
