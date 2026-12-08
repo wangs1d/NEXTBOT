@@ -82,11 +82,10 @@ const double _kCardRadius = 16;
 const double _kCardPad = 16;
 const double _kBtnRadius = 10;
 
-/// 规划页字体：内嵌 HarmonyOS Sans SC（开口大、小字更清透），回退 MiSans/系统。
-const String _kFontFamily = "HarmonyOS Sans SC";
+/// 规划页字体：与应用全局统一 MiSans（app_theme.appFontFamily），不再额外内嵌字体。
+const String _kFontFamily = "MiSans";
 const List<String> _kFontFallback = <String>[
-  "MiSans",
-  "Noto Sans SC",
+  "PingFang SC",
   "Microsoft YaHei",
 ];
 
@@ -652,7 +651,7 @@ class _TravelPlanArchivePageState extends State<TravelPlanArchivePage> {
   @override
   Widget build(BuildContext context) {
     final _StageColors c = _StageColors.of(context);
-    // 本页统一用 HarmonyOS Sans SC（全局主题是 MiSans），文字与输入框一起换。
+    // 本页字体与应用全局一致（MiSans），文字与输入框一起换。
     final ThemeData base = Theme.of(context);
     final TextTheme typography = base.textTheme.apply(
       fontFamily: _kFontFamily,

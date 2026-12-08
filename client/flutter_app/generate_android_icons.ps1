@@ -54,7 +54,6 @@ $ms.Position = 0
 $src = [System.Drawing.Bitmap]::FromStream($ms)
 $gw = $src.Width
 $gh = $src.Height
-Write-Host ("Icon source: {0}x{1}" -f $gw, $gh)
 
 # --- Extract glyph (white on transparent) + body center ------------------
 $cell = [Math]::Max(1, [int][Math]::Round($gw / 64.0))
@@ -135,7 +134,6 @@ $bodyCY = ($bMinY + $bMaxY) / 2.0
 $bodyW = [Math]::Max(1.0, ($bMaxX - $bMinX + 1.0))
 $anchorX = $bodyCX - $gboxX
 $anchorY = $bodyCY - $gboxY
-Write-Host ("glyph bbox: {0},{1} {2}x{3}; body center: {4},{5}; body width: {6}" -f $gboxX, $gboxY, $gwUsed, $ghUsed, $bodyCX, $bodyCY, $bodyW)
 
 $resRoot = Join-Path $PSScriptRoot "android\app\src\main\res"
 $srcRect = New-Object System.Drawing.Rectangle($gboxX, $gboxY, $gwUsed, $ghUsed)
@@ -192,7 +190,6 @@ foreach ($k in $legacy.Keys) {
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
   $dst.Save((Join-Path $outDir "ic_launcher.png"), [System.Drawing.Imaging.ImageFormat]::Png)
   $dst.Dispose()
-  Write-Host ("legacy {0}: {1}px" -f $k, $s)
 }
 
 # --- Adaptive foreground (API 26+): transparent + centered glyph ---------
@@ -221,7 +218,6 @@ foreach ($k in $fg.Keys) {
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
   $canvas.Save((Join-Path $outDir "ic_launcher_foreground.png"), [System.Drawing.Imaging.ImageFormat]::Png)
   $canvas.Dispose()
-  Write-Host ("foreground {0}: {1}px" -f $k, $s)
 }
 
 $glyph.Dispose()

@@ -9,6 +9,7 @@ import "../core/vision/pick_gallery_vision.dart";
 import "../core/vision/vision_user_limits.dart";
 import "../core/vision/vision_wire_frame.dart";
 import "../features/camera_guidance/camera_guidance_page.dart";
+import "../features/gallery/device_album_cache.dart";
 import "mobile_theme.dart";
 
 /// 手机端输入栏「+」点开的底部附件面板。
@@ -72,50 +73,42 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
   }
 
   Future<void> _loadGallery() async {
-    PermissionState state;
     try {
-      state = await PhotoManager.requestPermissionExtend();
-    } catch (_) {
-      state = PermissionState.denied;
-    }
-    if (!state.hasAccess && !state.isAuth) {
-      if (mounted) setState(() => _denied = true);
-      return;
-    }
-    try {
-      final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
-        type: RequestType.image,
-        onlyAll: true,
-      );
-      if (paths.isEmpty) {
-        if (mounted) setState(() => _loading = false);
+      final AssetPathEntity? path = await DeviceAlbumCache.instance.path();
+      if (path == null) {
+        if (mounted) setState(() => _denied = true);
         return;
       }
       final List<AssetEntity> assets =
-          await paths.first.getAssetListRange(start: 0, end: 120);
+          await DeviceAlbumCache.instance.range(0, 60);
       if (!mounted) return;
       setState(() {
         _assets.addAll(assets);
         _loading = false;
       });
-      _prefetchThumbs(assets.take(24));
+      unawaited(_prefetchThumbs(assets.take(12)));
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
   }
 
+  /// 4 路并发、按批刷新：不再一张一 await、一张一 setState。
   Future<void> _prefetchThumbs(Iterable<AssetEntity> assets) async {
-    for (final AssetEntity asset in assets) {
-      try {
-        final Uint8List? data = await asset.thumbnailDataWithSize(
-          const ThumbnailSize(240, 240),
-          quality: 80,
-        );
-        if (data == null || !mounted) continue;
-        setState(() => _thumbs[asset.id] = data);
-      } catch (_) {
-        // 单张缩略图失败不影响整格。
-      }
+    final List<AssetEntity> list = assets.toList();
+    const int batchSize = 4;
+    for (int i = 0; i < list.length; i += batchSize) {
+      final int end = i + batchSize <= list.length ? i + batchSize : list.length;
+      final List<Uint8List?> loaded = await Future.wait(<Future<Uint8List?>>[
+        for (final AssetEntity asset in list.sublist(i, end))
+          DeviceAlbumCache.instance.thumb(asset, size: 240, quality: 80),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        for (int j = i; j < end; j++) {
+          final Uint8List? data = loaded[j - i];
+          if (data != null) _thumbs[list[j].id] = data;
+        }
+      });
     }
   }
 
@@ -176,6 +169,7 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
 
   /// 辅助拍照（2026-12-07 定稿）：只帮用户把照片拍好存进相册，不往聊天
   /// 待发送区带图；要发照片给 Agent 走「拍照」或相册选择。拍完收起面板回聊天。
+  /// 对准只做引导，快门始终由用户按。
   Future<void> _takeGuidedPhoto() async {
     await CameraGuidancePage.show(context);
     if (!mounted) return;

@@ -797,6 +797,8 @@ class MobileHomePageState extends State<MobileHomePage>
       case 2:
         return MobileDynamicsPage(
           key: _dynamicsKey,
+          // 前台可见判定：空闲静默刷新只在本 tab 真正显示时执行。
+          isActive: () => _tabIndex == 2,
         );
       case 3:
         return MobileLibraryPage(key: _libraryKey);

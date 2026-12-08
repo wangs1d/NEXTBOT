@@ -132,9 +132,8 @@ class WeatherInlineText extends StatelessWidget {
                   height: 1.2,
                   fontWeight: FontWeight.w700,
                   color: cs.onSurface,
-                  // 数字用 HarmonyOS Sans + 等宽字形，区间不挤
-                  fontFamily: "HarmonyOS Sans SC",
-                  fontFamilyFallback: const <String>["MiSans"],
+                  // 数字用 MiSans + 等宽字形，区间不挤
+                  fontFamily: "MiSans",
                   fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
                 ),
               ),
@@ -149,8 +148,7 @@ class WeatherInlineText extends StatelessWidget {
                     fontSize: 15,
                     height: 1.4,
                     color: cs.onSurface,
-                    fontFamily: "HarmonyOS Sans SC",
-                    fontFamilyFallback: const <String>["MiSans"],
+                    fontFamily: "MiSans",
                   ),
                 ),
               ),

@@ -189,6 +189,28 @@ export class WsConnectionRegistry {
     }
   }
 
+  /**
+   * 按设备类别广播（2026-12-08 自分发 APK）：电脑端与手机端的安装包不同，
+   * 版本清单必须分开发。回调返回 null 表示该类设备本次没有可下发内容
+   * （例如安卓清单还没配置），跳过该连接；发送失败同样吞掉。
+   */
+  broadcastByDeviceClass(dataFor: (deviceClass: DeviceClass) => string | null): void {
+    for (const set of this.connections.values()) {
+      for (const entry of set) {
+        const open =
+          entry.socket.readyState === undefined || entry.socket.readyState === 1;
+        if (!open) continue;
+        const data = dataFor(entry.deviceClass);
+        if (!data) continue;
+        try {
+          entry.socket.send(data);
+        } catch {
+          /* 半开连接 send 可能抛错：吞掉，其余连接照常 */
+        }
+      }
+    }
+  }
+
   /** 该 actor 是否有指定类别的在线设备（升级链设备分级路由用） */
   hasDeviceClass(sessionId: string, deviceClass: DeviceClass): boolean {
     const set = this.connections.get(sessionId);

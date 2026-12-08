@@ -47,6 +47,7 @@ import "package:package_info_plus/package_info_plus.dart";
 import "core/services/local_runtime_config.dart";
 import "core/services/local_runtime_manager.dart";
 import "core/services/digital_human_avatar_api.dart";
+import "core/services/digital_human_avatar_store.dart";
 import "core/services/digital_human_local_matte.dart";
 import "core/services/client_telemetry.dart";
 import "core/services/analytics.dart";
@@ -140,6 +141,7 @@ import "core/services/outgoing_call_launcher.dart";
 import "core/services/tts_player.dart";
 import "core/services/windows_titlebar_theme.dart";
 import "features/devices/devices_page.dart";
+import "features/settings/proactivity_tier_store.dart";
 import "features/settings/settings_page.dart";
 import "features/approvals/approvals_panel.dart";
 import "core/services/access_auth_api.dart";
@@ -1122,6 +1124,44 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     super.dispose();
   }
 
+  /// 账号级数字人头像对账，完成后把本地头像推给数字人服务。
+  ///
+  /// 数字人服务端头像只存内存：本地文件才是事实源。每次启动都把本地已保存
+  /// 的头像同步过去（服务空载时才真正上传），避免冷启动后只剩静态图。
+  /// 手机端（2026-12-05）：服务重启后如果只有手机在线，之前没人触发同步，
+  /// 服务永远空载 → 手机既拿不到实时画面，也拉不到服务端抠好的 cutout，
+  /// 静态层只能显示未抠原图。手机同样要补这一步。
+  ///
+  /// 账号级云同步（2026-12-07）：本地文件只在这台设备上活着——重装/换设备
+  /// 就没了。先做账号对账（云端有就收进本地=预加载；云端还没有就把本地推
+  /// 上去自愈），再把本地头像推给数字人服务。对账不受 digitalHumanEnabled
+  /// 门控：那只是 GPU 推流服务的可用性开关，账号头像持久化走主 API。
+  ///
+  /// 本地素材严格按 User ID 隔离（2026-12-08）：对账前先等身份读盘完成、
+  /// 再让 [DigitalHumanAvatarStore] 切到当前 actor 的目录，绝不拿上一个账号
+  /// 的本地文件去推云端（桌面端身份读盘晚于 initState，尤其需要这个 await）。
+  ///
+  /// 触发点有两个（2026-12-08）：启动 [_bootstrap] 与登录成功 [_completeWebAuth]。
+  /// 后者缺一不可——重装后首启是登录门禁，启动那次对账跑的是登录前的 guest
+  /// 身份（[AgentAvatarSync] 直接跳过），不补这一次本次会话就一直是内置形象。
+  Future<void> _syncAccountAvatar() async {
+    if (kIsWeb || !(Platform.isWindows || Platform.isAndroid)) return;
+    // 身份读盘是异步的（桌面端晚于 initState）：先等它就绪，否则会拿 guest
+    // 身份去对账，当前账号的头像永远拉不回来。
+    await _accountIdentityReady;
+    await DigitalHumanAvatarStore.instance.switchActor();
+    try {
+      await AgentAvatarSync.pullAndAdopt();
+    } catch (_) {
+      // 对账失败不阻塞界面：本地头像保持现状，下次触发重试
+    }
+    // 对账可能刚把云端头像落进本地：给新头像补一次端上抠图。
+    unawaited(DigitalHumanLocalMatte.ensure());
+    if (ApiConfig.digitalHumanEnabled) {
+      unawaited(DigitalHumanAvatarSync.ensure());
+    }
+  }
+
   Future<void> _bootstrap() async {
     // 数字人静态头像：先把端上抠图模型预热、并检查当前头像是否已有 cutout。
     // 放在所有 await 之前，避免通知/存储初始化把抠图拖到首帧之后——冷启动
@@ -1460,30 +1500,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final RuntimeBootResult boot = await LocalRuntimeManager.ensureRunning();
       unawaited(ClientTelemetry.reportBoot(boot));
     }
-    // 数字人服务端头像只存内存：本地文件才是事实源。每次启动都把本地
-    // 已保存的头像同步过去（服务空载时才真正上传），避免冷启动后只剩静态图。
-    //
-    // 手机端（2026-12-05）：服务重启后如果只有手机在线，之前没人触发同步，
-    // 服务永远空载 → 手机既拿不到实时画面，也拉不到服务端抠好的 cutout，
-    // 静态层只能显示未抠原图。手机同样要补这一步。
-    //
-    // 账号级云同步（2026-12-07）：本地文件只在这台设备上活着——重装/换设备
-    // 就没了，生产环境又没有数字人服务兜底。启动时先做账号对账（云端有就
-    // 收进本地=预加载；云端还没有就把本地推上去自愈），完成后再把本地头像
-    // 推给数字人服务。对账不受 digitalHumanEnabled 门控：那只是 GPU 推流
-    // 服务的可用性开关，账号头像的持久化走主 API，生产包同样需要。
-    if (!kIsWeb && (Platform.isWindows || Platform.isAndroid)) {
-      unawaited(() async {
-        try {
-          await AgentAvatarSync.pullAndAdopt();
-        } catch (_) {
-          // 对账失败不阻塞启动：本地头像保持现状，下次启动重试
-        }
-        if (ApiConfig.digitalHumanEnabled) {
-          unawaited(DigitalHumanAvatarSync.ensure());
-        }
-      }());
-    }
+    // 账号头像对账 + 推给数字人服务（见 [_syncAccountAvatar]）。
+    unawaited(_syncAccountAvatar());
     // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
     // 头像的抠图素材，就用打包进 APK 的 Selfie Segmenter 现抠一份落历史
     // ——服务开不开，静态头像都是抠好图的那张，只是不动。
@@ -5725,17 +5743,28 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 显示即后台静默预下载 + 左下角胶囊（下完一键「重启更新」）；仅低于
   /// minVersion 的强锁仍走不可关闭弹窗截停。
   Future<void> _checkClientUpdateAtStartup() async {
-    if (kIsWeb || !Platform.isWindows) return;
+    if (kIsWeb || !(Platform.isWindows || Platform.isAndroid)) return;
     final ClientUpdateCheckResult? result = await checkClientUpdate();
     if (result == null || !mounted) return;
     unawaited(InstallIdentity.instance.saveChannel(result.manifest.channel));
     if (result.status == ClientUpdateStatus.upToDate) return;
+    // 手机端（2026-12-08 自分发 APK）：主界面直接弹更新弹窗（主流式），
+    // 可选升级可「暂不更新」，低于 minVersion 的强锁不可关闭。
+    if (Platform.isAndroid) {
+      await _showAndroidUpdateDialog(
+        manifest: result.manifest,
+        localVersion: result.localVersion,
+        forced: result.status == ClientUpdateStatus.forcedUpdate,
+      );
+      return;
+    }
     if (result.status == ClientUpdateStatus.optionalUpdate) {
       // 主流式：后台预下载 + 左下角胶囊，不打断启动流程
       _islandNotifiedVersions.add(result.manifest.latest);
       UpdateCornerToast.showUpdate(
         latestVersion: result.manifest.latest,
         downloadUrl: result.manifest.url,
+        manifest: result.manifest,
       );
       return;
     }
@@ -5757,8 +5786,31 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 与左下角胶囊（用户在别处完成升级后，下次任何推送都会把过期提示撤掉）。
   final Set<String> _islandNotifiedVersions = <String>{};
 
+  /// 手机端已弹过更新弹窗的版本（同一进程同一版本只弹一次：启动检查与
+  /// wss 补推不重复打扰；下次启动重新判断）
+  final Set<String> _androidUpdatePromptedVersions = <String>{};
+
+  /// 手机端更新弹窗。手机主壳在独立 MaterialApp 里，必须用
+  /// [_mobileMainNavigatorKey] 取 context（根 Navigator 在手机端从不挂载）。
+  /// 主壳还没挂载（登录门禁）时直接返回，登录后 session.init 补推会再触发。
+  Future<void> _showAndroidUpdateDialog({
+    required ClientManifest manifest,
+    required String localVersion,
+    required bool forced,
+  }) async {
+    final BuildContext? ctx = _mobileMainNavigatorKey.currentContext;
+    if (ctx == null || !ctx.mounted) return;
+    if (!_androidUpdatePromptedVersions.add(manifest.latest)) return;
+    await showClientUpdateDialog(
+      context: ctx,
+      manifest: manifest,
+      localVersion: localVersion,
+      forced: forced,
+    );
+  }
+
   Future<void> _handleUpdateAvailablePush(Map<String, dynamic> manifestJson) async {
-    if (kIsWeb || !Platform.isWindows || kDebugMode) return;
+    if (kIsWeb || !(Platform.isWindows || Platform.isAndroid) || kDebugMode) return;
     if (manifestJson.isEmpty) return;
     final manifest = ClientManifest.fromJson(manifestJson);
     unawaited(InstallIdentity.instance.saveChannel(manifest.channel));
@@ -5770,8 +5822,19 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
     final ClientUpdateStatus status = classifyUpdate(local, manifest);
     if (status == ClientUpdateStatus.upToDate) {
-      DynamicIslandController.instance.dismiss('update.available');
-      UpdateCornerToast.dismiss();
+      if (Platform.isWindows) {
+        DynamicIslandController.instance.dismiss('update.available');
+        UpdateCornerToast.dismiss();
+      }
+      return;
+    }
+    // 手机端：主界面弹窗（与启动检查同一出口）
+    if (Platform.isAndroid) {
+      await _showAndroidUpdateDialog(
+        manifest: manifest,
+        localVersion: local,
+        forced: status == ClientUpdateStatus.forcedUpdate,
+      );
       return;
     }
     if (status == ClientUpdateStatus.optionalUpdate) {
@@ -5786,6 +5849,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       UpdateCornerToast.showUpdate(
         latestVersion: manifest.latest,
         downloadUrl: manifest.url,
+        manifest: manifest,
       );
       return;
     }
@@ -6862,6 +6926,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     });
     _syncIslandGate();
     unawaited(_loadUserAvatar());
+    // 数字人头像账号对账（2026-12-08）：重装后首启的启动对账跑的是登录前
+    // 的 guest 身份（被跳过），登录完成这里身份才可用，必须当场补一次——
+    // 否则本次会话头像要等下次冷启动才回来。
+    unawaited(_syncAccountAvatar());
     // 登录成功即刻拉一次 agent 档案（2026-11-12 修复）：_loadAgentProfile
     // 此前只在 _bootstrap 跑一次，首次登录时那一次用的是登录前的 guest 身份
     // （inst_… 名下没有 agentProfile）——服务端账号名下的名字（改名管道写
@@ -6941,6 +7009,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 账号进线（服务端按 token 归属绑定 actor，不看客户端自报）。
     await AccessCredentialStore.instance.clear();
     ApiConfig.runtimeUserId = null;
+    // 数字人头像本地素材按 User ID 隔离：登出立即切回游客目录，上一个账号
+    // 的形象既不再显示，也不会被当成本地素材补推到别的账号。
+    await DigitalHumanAvatarStore.instance.switchActor();
     // 本机 BYOK 三元组必须一起清：它不按 actor 分桶（单文件单例），登出后
     // 紧接着的 ensureIdentityAnnounced() 会把它当新身份的 modelProvider 上送，
     // 等于把上一个账号的密钥绑到 guest / 下一个账号（2026-11-11 审计）。
@@ -6953,6 +7024,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     unawaited(OngoingStatusService.instance.refresh());
     // 账号级名字清空，避免换账号后顶栏还挂着上一个 agent 的名牌。
     AgentNameStore.instance.clear();
+    // 频率档同样按账号隔离：换账号后不能沿用上一个账号的档位。
+    ProactivityTierStore.instance.clear();
     // 桌面端根 State 不随登出销毁（_messages 是 State 字段）：必须主动清空
     // 对话内存与索引，否则退出后内存里还留着上一个账号的全部气泡，重新登录
     // 任意账号都会先看到这份残留历史（换账号串台根因之一）。手机端的控制器
@@ -6983,6 +7056,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final Map<String, dynamic> prefs =
           await _preferencesApi.getPreferences(ApiConfig.effectiveActorId);
       final AgentProfileData profile = AgentProfileData.fromPreferences(prefs);
+      // 同一次回包里就有主动消息频率档：顺手灌成活水源，进设置页时滑块
+      // 首帧即落在已保存档位，不再先画「标准」再回填。
+      ProactivityTierStore.instance.applyPreferences(prefs);
       if (!mounted) return;
       // 手机端顶栏名牌读同一活水源：档案里的名字灌进来，对话中改名再被
       // identity_renamed 覆盖。

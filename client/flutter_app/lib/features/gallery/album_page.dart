@@ -1,6 +1,7 @@
 import "dart:async";
 import "dart:typed_data";
 
+import "package:flutter/foundation.dart" show SynchronousFuture;
 import "package:flutter/material.dart";
 
 import "../../core/config/api_config.dart";
@@ -9,18 +10,20 @@ import "../chat/media_disk_cache.dart";
 import "album_bursts_page.dart";
 import "album_cleanup_page.dart";
 import "album_sources.dart";
+import "device_album_cache.dart";
 
-/// 相册（2026-12-06 重设计）。
+/// 相册（2026-12-08）。
 ///
 /// 结构上只为两件事服务：
-/// 1. **来源可插拔**——所有内容经 [albumSources] 注册表接入，v1 是
-///    「手机相册」「云端图库」，后续加来源只改注册表（见 album_sources.dart
-///    顶部注释）。主网格恒按时间序，**不做按分排序**（定调）。
+/// 1. **来源可插拔**——所有内容经 [albumSources] 注册表接入，当前只有
+///    「手机相册」；后续加来源只改注册表（见 album_sources.dart 顶部注释）。
+///    主网格恒按时间序，**不做按分排序**（定调）。
 /// 2. **智能整理**——网格上方的整理区，入口卡只在有数据时出现：
 ///    废片清理（低分候选，逐张确认，删入系统回收站）、连拍聚组
 ///    （同一次引导拍摄 ≥2 张成组，组内按分排序选片）。
 ///
-/// 主网格不承载任何操作按钮：浏览为点开大图，长按进入多选（后续扩展）。
+/// 主网格只负责浏览：点开大图（左右滑动、双指缩放、删除），
+/// 长按多选留待后续扩展。
 class AlbumPage extends StatefulWidget {
   const AlbumPage({super.key});
 
@@ -46,11 +49,25 @@ class _AlbumPageState extends State<AlbumPage> {
   int _burstCount = 0;
   bool _organizerLoading = true;
 
+  /// 设备缩略图 Future 只建一次。放在 build 里现造会让每次 setState
+  /// （整理区返回、翻页、删除）都重新走平台通道取图，转圈且卡顿。
+  final Map<String, Future<Uint8List?>> _thumbFutures =
+      <String, Future<Uint8List?>>{};
+
+  /// 上次成功加载的快照：再次进入先秒开，后台再刷新。
+  static List<AlbumItem> _snapshot = const <AlbumItem>[];
+  static String? _snapshotToken;
+
   final ScrollController _scroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
+    if (_snapshot.isNotEmpty) {
+      _items.addAll(_snapshot);
+      _nextPageToken = _snapshotToken;
+      _loading = false;
+    }
     _reload();
     _scroll.addListener(_onScroll);
   }
@@ -72,20 +89,24 @@ class _AlbumPageState extends State<AlbumPage> {
 
   AlbumSource get _source => albumSources[_sourceIndex];
 
-  Future<void> _reload() async {
+  Future<void> _reload({bool force = false}) async {
+    if (force) _source.invalidateCache();
     setState(() {
-      _loading = true;
+      _loading = _items.isEmpty;
       _error = null;
-      _items.clear();
-      _nextPageToken = null;
     });
     unawaited(_loadOrganizer());
     try {
       final AlbumSourcePage page = await _source.load();
       if (!mounted) return;
       setState(() {
-        _items.addAll(page.items);
+        _items
+          ..clear()
+          ..addAll(page.items);
+        _thumbFutures.clear();
         _nextPageToken = page.nextPageToken;
+        _snapshot = List<AlbumItem>.unmodifiable(page.items);
+        _snapshotToken = page.nextPageToken;
         _loading = false;
       });
     } catch (e) {
@@ -112,6 +133,42 @@ class _AlbumPageState extends State<AlbumPage> {
       if (!mounted) return;
       setState(() => _loadingMore = false);
     }
+  }
+
+  /// 同一张图的缩略图 Future 只创建一次；内存命中时同步出图。
+  Future<Uint8List?>? _thumbFutureFor(AlbumItem item) {
+    final Future<Uint8List?> Function()? loader = item.thumbBytes;
+    if (loader == null) return null;
+    final Uint8List? cached =
+        DeviceAlbumCache.instance.peek(item.id, size: 340);
+    if (cached != null) return SynchronousFuture<Uint8List?>(cached);
+    return _thumbFutures.putIfAbsent(item.id, loader);
+  }
+
+  Future<void> _openViewer(int index) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => _AlbumViewer(
+          source: _source,
+          items: _items,
+          initialIndex: index,
+          onDeleted: (AlbumItem item) {
+            _thumbFutures.remove(item.id);
+            if (!mounted) return;
+            setState(() {
+              _items.removeWhere((AlbumItem e) => e.id == item.id);
+              // 设备相册下标整体前移，下一页 token 跟着当前条数走。
+              if (_nextPageToken != null) {
+                _nextPageToken = _items.length.toString();
+              }
+              _snapshot = List<AlbumItem>.unmodifiable(_items);
+              _snapshotToken = _nextPageToken;
+            });
+            unawaited(_loadOrganizer());
+          },
+        ),
+      ),
+    );
   }
 
   /// 整理区计数（废片候选数 / 连拍组数）。来源切换不打断。
@@ -142,7 +199,7 @@ class _AlbumPageState extends State<AlbumPage> {
           _buildSourceChips(cs),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: _reload,
+              onRefresh: () => _reload(force: true),
               child: _buildBody(cs),
             ),
           ),
@@ -152,6 +209,8 @@ class _AlbumPageState extends State<AlbumPage> {
   }
 
   Widget _buildSourceChips(ColorScheme cs) {
+    // 只有一个来源时不显示切换条，直接呈现本地相册。
+    if (albumSources.length < 2) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
       child: Row(
@@ -199,18 +258,62 @@ class _AlbumPageState extends State<AlbumPage> {
         ),
       );
     }
-    return ListView(
+    return CustomScrollView(
       controller: _scroll,
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
-      children: <Widget>[
+      physics: const AlwaysScrollableScrollPhysics(),
+      slivers: <Widget>[
         if (!_organizerLoading && (_cleanupCount > 0 || _burstCount > 0))
-          _buildOrganizer(cs),
-        const SizedBox(height: 4),
-        _buildGrid(cs),
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+            sliver: SliverToBoxAdapter(child: _buildOrganizer(cs)),
+          ),
+        if (_items.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(Icons.photo_outlined, size: 44, color: cs.outline),
+                  const SizedBox(height: 10),
+                  Text(
+                    "${_source.label}还没有照片",
+                    style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else
+          // SliverGrid 按视口懒构建：翻几页后也只创建可见格子的缩略图。
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+            sliver: SliverGrid(
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 112,
+                mainAxisSpacing: 4,
+                crossAxisSpacing: 4,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (BuildContext context, int index) {
+                  final AlbumItem item = _items[index];
+                  return _AlbumTile(
+                    key: ValueKey<String>(item.id),
+                    item: item,
+                    thumbFuture: _thumbFutureFor(item),
+                    onTap: () => unawaited(_openViewer(index)),
+                  );
+                },
+                childCount: _items.length,
+              ),
+            ),
+          ),
         if (_loadingMore)
-          const Padding(
-            padding: EdgeInsets.all(14),
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.all(14),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            ),
           ),
       ],
     );
@@ -258,34 +361,6 @@ class _AlbumPageState extends State<AlbumPage> {
   Future<void> _openBursts() async {
     await AlbumBurstsPage.show(context);
     unawaited(_loadOrganizer());
-  }
-
-  Widget _buildGrid(ColorScheme cs) {
-    if (_items.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 56),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(Icons.photo_outlined, size: 44, color: cs.outline),
-            const SizedBox(height: 10),
-            Text("${_source.label}还没有照片", style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13)),
-          ],
-        ),
-      );
-    }
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 112,
-        mainAxisSpacing: 4,
-        crossAxisSpacing: 4,
-      ),
-      itemCount: _items.length,
-      itemBuilder: (BuildContext context, int index) =>
-          _AlbumTile(item: _items[index]),
-    );
   }
 }
 
@@ -350,23 +425,31 @@ class _OrganizerCard extends StatelessWidget {
 }
 
 class _AlbumTile extends StatelessWidget {
-  const _AlbumTile({required this.item});
+  const _AlbumTile({
+    super.key,
+    required this.item,
+    this.thumbFuture,
+    this.onTap,
+  });
 
   final AlbumItem item;
-
-  /// 服务端相对路径补 httpBase；绝对 URL 原样。
-  String get _thumbUrl {
-    final String url = item.thumbUrl ?? "";
-    if (url.isEmpty) return url;
-    return url.startsWith("http") ? url : "${ApiConfig.httpBase}$url";
-  }
+  final Future<Uint8List?>? thumbFuture;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    final Future<Uint8List?> Function()? loader = item.thumbBytes;
-    if (loader != null) {
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: _buildImage(),
+    );
+  }
+
+  Widget _buildImage() {
+    final Future<Uint8List?>? future = thumbFuture;
+    if (future != null) {
       return FutureBuilder<Uint8List?>(
-        future: loader(),
+        future: future,
         builder: (BuildContext context, AsyncSnapshot<Uint8List?> snapshot) {
           final Uint8List? bytes = snapshot.data;
           if (bytes == null) {
@@ -385,7 +468,7 @@ class _AlbumTile extends StatelessWidget {
         },
       );
     }
-    final String url = _thumbUrl;
+    final String url = _absoluteUrl(item.thumbUrl ?? "");
     if (url.isEmpty) {
       return const ColoredBox(
         color: Color(0x22800000),
@@ -402,4 +485,362 @@ class _AlbumTile extends StatelessWidget {
       ),
     );
   }
+}
+
+String _absoluteUrl(String url) {
+  if (url.isEmpty || url.startsWith("http")) return url;
+  return "${ApiConfig.httpBase}$url";
+}
+
+String _formatTakenAt(DateTime time) {
+  final DateTime t = time.toLocal();
+  String two(int value) => value.toString().padLeft(2, "0");
+  return "${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}";
+}
+
+/// 全屏看图：左右滑动切换、双指缩放；手机相册来源支持删除（系统回收站）。
+class _AlbumViewer extends StatefulWidget {
+  const _AlbumViewer({
+    required this.source,
+    required this.items,
+    required this.initialIndex,
+    required this.onDeleted,
+  });
+
+  final AlbumSource source;
+  final List<AlbumItem> items;
+  final int initialIndex;
+  final ValueChanged<AlbumItem> onDeleted;
+
+  @override
+  State<_AlbumViewer> createState() => _AlbumViewerState();
+}
+
+class _AlbumViewerState extends State<_AlbumViewer> {
+  late final PageController _controller;
+  late int _index;
+  bool _zoomed = false;
+  bool _deleting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _index = widget.initialIndex;
+    _controller = PageController(initialPage: _index);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _deleteCurrent() async {
+    if (_deleting || widget.items.isEmpty) return;
+    final int index = _index.clamp(0, widget.items.length - 1).toInt();
+    final AlbumItem item = widget.items[index];
+    final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: const Text("删除这张照片？"),
+        content: Text(widget.source.deleteHint),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text("取消"),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text("删除"),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _deleting = true);
+    try {
+      await widget.source.delete(item);
+      if (!mounted) return;
+      widget.onDeleted(item);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 3),
+          content: Text("已删除，可在系统回收站恢复"),
+        ),
+      );
+      if (widget.items.isEmpty) {
+        Navigator.of(context).pop();
+        return;
+      }
+      final int next = _index.clamp(0, widget.items.length - 1).toInt();
+      setState(() {
+        _index = next;
+        _zoomed = false;
+        _deleting = false;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_controller.hasClients) return;
+        if (_controller.page?.round() != next) {
+          _controller.jumpToPage(next);
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _deleting = false);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(SnackBar(content: Text("删除失败：$e")));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AlbumItem? current = widget.items.isEmpty
+        ? null
+        : widget.items[_index.clamp(0, widget.items.length - 1).toInt()];
+    final DateTime? takenAt = current?.takenAt;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: <Widget>[
+          if (widget.items.isEmpty)
+            const Center(
+              child: Text("没有照片", style: TextStyle(color: Colors.white54)),
+            )
+          else
+            PageView.builder(
+              controller: _controller,
+              // 放大后禁用翻页，把横向拖动手势留给图片平移。
+              physics: _zoomed
+                  ? const NeverScrollableScrollPhysics()
+                  : const PageScrollPhysics(),
+              itemCount: widget.items.length,
+              onPageChanged: (int index) => setState(() {
+                _index = index;
+                _zoomed = false;
+              }),
+              itemBuilder: (BuildContext context, int index) {
+                final AlbumItem item = widget.items[index];
+                return _ZoomablePhoto(
+                  key: ValueKey<String>(item.id),
+                  item: item,
+                  onZoomChanged: (bool zoomed) {
+                    if (!mounted || _zoomed == zoomed) return;
+                    setState(() => _zoomed = zoomed);
+                  },
+                );
+              },
+            ),
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[Color(0x99000000), Color(0x00000000)],
+                ),
+              ),
+              child: SafeArea(
+                bottom: false,
+                child: SizedBox(
+                  height: 48,
+                  child: Row(
+                    children: <Widget>[
+                      IconButton(
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        icon: const Icon(
+                          Icons.arrow_back_ios_new_rounded,
+                          color: Colors.white,
+                          size: 20,
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          "${_index + 1} / ${widget.items.length}",
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                      if (widget.source.canDelete)
+                        _deleting
+                            ? const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              )
+                            : IconButton(
+                                onPressed: _deleteCurrent,
+                                icon: const Icon(
+                                  Icons.delete_outline_rounded,
+                                  color: Colors.white,
+                                  size: 22,
+                                ),
+                              )
+                      else
+                        const SizedBox(width: 48),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (takenAt != null)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Container(
+                padding: const EdgeInsets.only(top: 24, bottom: 8),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: <Color>[Color(0x99000000), Color(0x00000000)],
+                  ),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: Text(
+                    _formatTakenAt(takenAt),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 单页可缩放图片：缩放后通知外层禁用 PageView 翻页。
+class _ZoomablePhoto extends StatefulWidget {
+  const _ZoomablePhoto({
+    super.key,
+    required this.item,
+    required this.onZoomChanged,
+  });
+
+  final AlbumItem item;
+  final ValueChanged<bool> onZoomChanged;
+
+  @override
+  State<_ZoomablePhoto> createState() => _ZoomablePhotoState();
+}
+
+class _ZoomablePhotoState extends State<_ZoomablePhoto> {
+  final TransformationController _controller = TransformationController();
+  bool _zoomed = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onInteractionEnd(ScaleEndDetails details) {
+    final bool zoomed = _controller.value.getMaxScaleOnAxis() > 1.01;
+    if (zoomed == _zoomed) return;
+    _zoomed = zoomed;
+    widget.onZoomChanged(zoomed);
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return InteractiveViewer(
+      transformationController: _controller,
+      minScale: 1,
+      maxScale: 4,
+      panEnabled: _zoomed,
+      onInteractionEnd: _onInteractionEnd,
+      child: Center(child: _FullPhoto(item: widget.item)),
+    );
+  }
+}
+
+/// 大图：设备来源取 2048 预览字节，云端来源走磁盘缓存 URL。
+class _FullPhoto extends StatefulWidget {
+  const _FullPhoto({required this.item});
+
+  final AlbumItem item;
+
+  @override
+  State<_FullPhoto> createState() => _FullPhotoState();
+}
+
+class _FullPhotoState extends State<_FullPhoto> {
+  Future<Uint8List?>? _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = widget.item.fullBytes?.call();
+  }
+
+  @override
+  void didUpdateWidget(covariant _FullPhoto oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.id != widget.item.id) {
+      _future = widget.item.fullBytes?.call();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Future<Uint8List?>? future = _future;
+    if (future != null) {
+      return FutureBuilder<Uint8List?>(
+        future: future,
+        builder: (BuildContext context, AsyncSnapshot<Uint8List?> snapshot) {
+          final Uint8List? bytes = snapshot.data;
+          if (bytes != null) {
+            return Image.memory(bytes, fit: BoxFit.contain, gaplessPlayback: true);
+          }
+          if (snapshot.hasError ||
+              snapshot.connectionState == ConnectionState.done) {
+            return _broken();
+          }
+          return _spinner();
+        },
+      );
+    }
+    final String url = _absoluteUrl(widget.item.fullUrl ?? "");
+    if (url.isEmpty) return _broken();
+    return CachedMediaImage(
+      url: url,
+      fit: BoxFit.contain,
+      errorBuilder: (_, Object error, StackTrace? stack) => _broken(),
+      loadingBuilder: (BuildContext context) => _spinner(),
+    );
+  }
+
+  Widget _spinner() => const Center(
+        child: SizedBox(
+          width: 26,
+          height: 26,
+          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
+        ),
+      );
+
+  Widget _broken() => const Center(
+        child: Icon(Icons.broken_image_outlined, color: Colors.white38, size: 40),
+      );
 }

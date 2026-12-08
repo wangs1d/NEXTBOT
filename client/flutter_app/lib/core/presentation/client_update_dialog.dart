@@ -1,3 +1,5 @@
+import "dart:io";
+
 import "package:flutter/material.dart";
 
 import "../services/client_update_checker.dart";
@@ -60,6 +62,7 @@ class _ClientUpdateDialogBodyState extends State<_ClientUpdateDialogBody> {
     sharedUpdateFlow(
       downloadUrl: widget.manifest.url,
       version: widget.manifest.latest,
+      manifest: widget.manifest,
     );
     ensureSharedUpdateDownloading();
     setState(() => _flow = activeSharedUpdateFlow);
@@ -78,12 +81,37 @@ class _ClientUpdateDialogBodyState extends State<_ClientUpdateDialogBody> {
     // 配色走主题 ColorScheme：深色/暖米白两套主题各自成立，
     // 不再写死深色 locationDialog 常量（暖色主题下弹窗不再变成深灰）
     final ColorScheme cs = Theme.of(context).colorScheme;
-    final String title = widget.forced ? "版本过旧，需要升级" : "发现新版本";
-    final String body = widget.forced
-        ? "当前版本 v${widget.localVersion} 已不可用，请升级到 v${widget.manifest.latest} 后继续使用。\n"
-            "点击立即升级将在应用内下载新版，完成后重启即完成更新。"
-        : "当前 v${widget.localVersion} → 最新 v${widget.manifest.latest}"
-            "${widget.manifest.notes.isEmpty ? "" : "\n\n${widget.manifest.notes}"}";
+    final bool android = Platform.isAndroid;
+    // 手机端标题直接带版本号，正文只放简洁更新说明（不再展示版本箭头与
+    // 安装包直链——手机上那两行对用户没有操作价值）。
+    final String title = widget.forced
+        ? "版本过旧，需要升级"
+        : android
+            ? "发现新版本 v${widget.manifest.latest}"
+            : "发现新版本";
+    final List<String> conciseNotes = _conciseNotes(widget.manifest.notes);
+    final String notesBlock =
+        conciseNotes.map((String line) => "· $line").join("\n");
+    final String applyHint = android
+        ? "点击立即升级将在应用内下载新版，完成后按系统提示安装。"
+        : "点击立即升级将在应用内下载新版，完成后重启即完成更新。";
+    final String body;
+    if (widget.forced) {
+      final String reason =
+          "当前版本 v${widget.localVersion} 已不可用，请升级到 v${widget.manifest.latest} 后继续使用。";
+      body = !android
+          ? "$reason\n$applyHint"
+          : notesBlock.isEmpty
+              ? reason
+              : "$reason\n\n$notesBlock";
+    } else if (android) {
+      body = notesBlock.isEmpty
+          ? "建议升级到最新版本，获得更好的使用体验。"
+          : notesBlock;
+    } else {
+      body = "当前 v${widget.localVersion} → 最新 v${widget.manifest.latest}"
+          "${widget.manifest.notes.isEmpty ? "" : "\n\n${widget.manifest.notes}"}";
+    }
 
     return PopScope(
       canPop: !widget.forced,
@@ -118,15 +146,17 @@ class _ClientUpdateDialogBodyState extends State<_ClientUpdateDialogBody> {
                     height: 1.5,
                   ),
                 ),
-                const SizedBox(height: 12),
-                // 手动出口：极端失败场景可复制链接去别处下载
-                SelectableText(
-                  widget.manifest.url,
-                  style: TextStyle(
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                    fontSize: 12,
+                if (!android) ...<Widget>[
+                  const SizedBox(height: 12),
+                  // 手动出口（仅桌面）：极端失败场景可复制链接去别处下载
+                  SelectableText(
+                    widget.manifest.url,
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                      fontSize: 12,
+                    ),
                   ),
-                ),
+                ],
                 const SizedBox(height: 20),
                 if (_flow == null)
                   Row(
@@ -164,3 +194,11 @@ class _ClientUpdateDialogBodyState extends State<_ClientUpdateDialogBody> {
     );
   }
 }
+
+/// 更新说明拆成弹窗短行：清单 notes 里用换行或中英文分号分隔的条目逐条展示
+/// （手机端正文只留这些简洁条目，不再铺版本箭头与安装包直链）。
+List<String> _conciseNotes(String raw) => raw
+    .split(RegExp(r"[\n;；]+"))
+    .map((String line) => line.trim())
+    .where((String line) => line.isNotEmpty)
+    .toList();

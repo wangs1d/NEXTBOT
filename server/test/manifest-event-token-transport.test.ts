@@ -83,6 +83,14 @@ const M_0_2_0: PushManifest = {
   channel: "byok",
 };
 const M_0_2_1: PushManifest = { ...M_0_2_0, latest: "0.2.1", notes: "第二条" };
+const M_ANDROID_0_2_5: PushManifest = {
+  latest: "0.2.5",
+  minVersion: "0.2.0",
+  url: "https://login.nextbot.top/downloads/NEXTBOT.apk",
+  notes: "",
+  channel: "byok",
+};
+const M_ANDROID_0_2_6: PushManifest = { ...M_ANDROID_0_2_5, latest: "0.2.6" };
 
 const RECONNECT_WAIT_MS = 3_400; // 订阅侧重连退避 3s，跨过它才能证明"不再重连"
 
@@ -105,7 +113,7 @@ async function createManifestSource(
   url: string;
   attempts: () => number;
   openConnections: () => number;
-  push: (m: PushManifest) => void;
+  push: (m: PushManifest, edition?: string | null) => void;
   close: () => Promise<void>;
 }> {
   let attempts = 0;
@@ -131,8 +139,8 @@ async function createManifestSource(
     url: `http://127.0.0.1:${port}`,
     attempts: () => attempts,
     openConnections: () => live.size,
-    push: (m) => {
-      for (const res of live) res.write(`data: ${JSON.stringify({ edition: null, manifest: m })}\n\n`);
+    push: (m, edition = null) => {
+      for (const res of live) res.write(`data: ${JSON.stringify({ edition, manifest: m })}\n\n`);
     },
     close: async () => {
       server.closeAllConnections();
@@ -142,7 +150,26 @@ async function createManifestSource(
 }
 
 function stubRegistry(received: string[]): WsConnectionRegistry {
-  return { broadcastAll: (data: string) => received.push(data) } as unknown as WsConnectionRegistry;
+  return {
+    broadcastByDeviceClass: (dataFor: (dc: "desktop" | "mobile") => string | null) => {
+      const data = dataFor("desktop");
+      if (data) received.push(data);
+    },
+  } as unknown as WsConnectionRegistry;
+}
+
+/** 双端注册表桩：分别记录桌面/手机两类连接收到的帧 */
+function stubDeviceRegistry(
+  received: { desktop: string[]; mobile: string[] },
+): WsConnectionRegistry {
+  return {
+    broadcastByDeviceClass: (dataFor: (dc: "desktop" | "mobile") => string | null) => {
+      for (const dc of ["desktop", "mobile"] as const) {
+        const data = dataFor(dc);
+        if (data) received[dc].push(data);
+      }
+    },
+  } as unknown as WsConnectionRegistry;
 }
 
 test("清单变化沿订阅链广播给在线连接：首帧只入缓存、变化即广播、同内容静默", async () => {
@@ -169,6 +196,31 @@ test("清单变化沿订阅链广播给在线连接：首帧只入缓存、变�
   src.push(M_0_2_1); // 同内容重复帧（重连校准会再来一遍）
   await sleep(150);
   assert.equal(received.length, 1, "内容未变不得重复广播");
+
+  stopClientUpdatePusher();
+  await src.close();
+});
+
+test("android 清单只下发手机端：桌面端不会收到 .apk 下载地址", async () => {
+  const src = await createManifestSource();
+  const received: { desktop: string[]; mobile: string[] } = { desktop: [], mobile: [] };
+  process.env.UPDATE_MANIFEST_SOURCE_URL = src.url;
+  process.env.UPDATE_MANIFEST_EVENT_TOKEN = TOKEN;
+  startClientUpdatePusher(stubDeviceRegistry(received));
+
+  await waitFor(() => src.openConnections() === 1, "订阅连接建立");
+  src.push(M_ANDROID_0_2_5, "android"); // 首帧：只入缓存
+  await sleep(150);
+  assert.deepEqual(received.mobile, [], "手机清单首帧不该广播");
+
+  src.push(M_ANDROID_0_2_6, "android"); // 变化：只发手机端
+  await waitFor(() => received.mobile.length === 1, "手机端收到更新");
+  assert.equal(received.desktop.length, 0, "桌面端不得收到 android 清单");
+  const msg = JSON.parse(received.mobile[0]) as {
+    payload: { manifest: PushManifest };
+  };
+  assert.equal(msg.payload.manifest.latest, "0.2.6");
+  assert.ok(msg.payload.manifest.url.endsWith(".apk"));
 
   stopClientUpdatePusher();
   await src.close();

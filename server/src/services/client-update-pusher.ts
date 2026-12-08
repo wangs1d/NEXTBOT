@@ -7,15 +7,17 @@
  *      长连接推变化清单（routes/http/internal-manifest-events.ts）；
  *   2. 本进程订阅该事件流（UPDATE_MANIFEST_SOURCE_URL + UPDATE_MANIFEST_EVENT_TOKEN），
  *      收到与自身 UPDATE_MANIFEST_EDITION 匹配的清单后与内存缓存比对，变化即经
- *      WsConnectionRegistry 全量广播 `update.available` 给全部在线客户端——
- *      发布方改完文件，在线客户端秒级收到提示，无操作、无延迟；
+ *      WsConnectionRegistry 按设备类别广播 `update.available`：
+ *      桌面端收主清单（.exe），手机端收 android 清单（.apk）——发布方改完文件，
+ *      在线客户端秒级收到提示，无操作、无延迟；
  *   3. SSE 断线自动重连（3s 退避），重连后控制面全量重推 → 与缓存比对：
  *      相同则静默，不同（断连期间漏掉的变化）则补广播——无事件丢失窗口；
  *   4. 离线上线补推：session.init 成功后对聊天主通道连接单发当前清单
  *      （{@link notifySessionInit}），覆盖「发布期间不在线」的用户。
  *
- * 客户端收到后自比版本：可升级 → 灵动岛简短提示；低于 minVersion → 强更弹窗；
- * 已最新 → 撤下岛上提示。0.1.3 及更早客户端不认识该事件，按未知消息静默忽略
+ * 客户端收到后自比版本：桌面端可升级 → 灵动岛简短提示；手机端 → 主界面更新
+ * 弹窗（应用内下载 APK 后交系统安装器）；低于 minVersion → 强更弹窗；
+ * 已最新 → 撤下提示。0.1.3 及更早客户端不认识该事件，按未知消息静默忽略
  * （继续走各自的旧机制直至下次升级）。
  *
  * 未配置 UPDATE_MANIFEST_SOURCE_URL / UPDATE_MANIFEST_EVENT_TOKEN 时整体不启用：
@@ -26,7 +28,7 @@
  */
 
 import { MANIFEST_EVENT_TOKEN_HEADER } from "../routes/http/internal-manifest-events.js";
-import type { WsConnectionRegistry } from "./ws-connection-registry.js";
+import type { DeviceClass, WsConnectionRegistry } from "./ws-connection-registry.js";
 import { sleep } from "../kernel/async.js";
 
 const RECONNECT_DELAY_MS = 3_000;
@@ -38,11 +40,23 @@ export type UpdatePushManifest = {
   url: string;
   notes: string;
   channel: string;
+  /** 最新安装包 sha256（空 = 客户端不校验）；补丁字段同 /api/client/manifest */
+  sha256?: string;
+  patches?: Record<
+    string,
+    { url: string; size: number; sha256: string; baseSize?: number }
+  >;
 };
 
+/**
+ * 清单槽位：桌面端读主清单（.exe），手机端读 android 平台清单（.apk）。
+ * 两端的安装包不能共用同一个 url，所以分开缓存、按连接的 deviceClass 下发。
+ */
+type ManifestSlot = "desktop" | "mobile";
+
 let registryRef: WsConnectionRegistry | null = null;
-let currentManifest: UpdatePushManifest | null = null;
-let currentKey = "";
+const manifests = new Map<ManifestSlot, UpdatePushManifest>();
+const manifestKeys = new Map<ManifestSlot, string>();
 let started = false;
 /** 停机用：置真后不再重连，并 abort 在途的 SSE 读——否则本进程握着自家事件流的
  *  长连接，Fastify 的 app.close() 永远等不到这个请求结束，停服拖到 SIGKILL。 */
@@ -67,28 +81,40 @@ function manifestKey(m: UpdatePushManifest): string {
     m.url,
     m.notes,
     m.channel,
+    m.sha256 ?? "",
+    // 补丁表变化（补丁重新生成/换地址）也是用户可感知的变化，必须触发广播
+    m.patches ?? null,
   ]);
 }
 
-function applyManifest(m: UpdatePushManifest): void {
+function applyManifest(slot: ManifestSlot, m: UpdatePushManifest): void {
   if (!m.latest || !m.minVersion) return; // 字段不完整的清单视为异常事件
   const key = manifestKey(m);
-  if (key === currentKey) return;
-  const hadPrevious = currentManifest !== null;
-  currentManifest = m;
-  currentKey = key;
+  if (key === manifestKeys.get(slot)) return;
+  const hadPrevious = manifests.has(slot);
+  manifests.set(slot, m);
+  manifestKeys.set(slot, key);
   // 首帧（服务启动）只入缓存不广播；此后每次变化（含重连校准补上的漏帧）即广播
-  if (hadPrevious) broadcastCurrent();
+  if (hadPrevious) broadcastSlot(slot);
 }
 
-function broadcastCurrent(): void {
-  if (!registryRef || !currentManifest) return;
+function manifestFrame(m: UpdatePushManifest): string {
+  return JSON.stringify({
+    type: "update.available",
+    payload: { manifest: m },
+  });
+}
+
+function broadcastSlot(slot: ManifestSlot): void {
+  const m = manifests.get(slot);
+  if (!registryRef || !m) return;
+  // 只发给该清单对应的设备类别：手机端收 android 清单、桌面端收主清单，
+  // 两端互不串包（不会把 .exe 地址推给安卓，也不重复打扰另一端）。
+  const target: DeviceClass = slot === "mobile" ? "mobile" : "desktop";
+  const frame = manifestFrame(m);
   try {
-    registryRef.broadcastAll(
-      JSON.stringify({
-        type: "update.available",
-        payload: { manifest: currentManifest },
-      }),
+    registryRef.broadcastByDeviceClass((deviceClass: DeviceClass) =>
+      deviceClass === target ? frame : null,
     );
   } catch {
     /* 广播失败不影响订阅循环 */
@@ -98,7 +124,16 @@ function broadcastCurrent(): void {
 /** 控制面按口令拒绝：重连不会自愈，别再每 3 秒敲一次门（公网订阅方曾这样一天刷出上万条 403）。 */
 class ManifestSubscriptionRejected extends Error {}
 
-/** 解析一帧 SSE data（JSON {edition, manifest}），edition 不匹配自身配置则忽略 */
+/** edition → 清单槽。未配置 WANT_EDITION 时：主清单给桌面端、android 给手机端；
+ *  配置了 WANT_EDITION 时只认该分发版（单清单部署的旧语义，不变）。 */
+function slotForEdition(edition: string | null): ManifestSlot | null {
+  if (WANT_EDITION) return edition === WANT_EDITION ? "desktop" : null;
+  if (edition === null) return "desktop";
+  if (edition === "android") return "mobile";
+  return null;
+}
+
+/** 解析一帧 SSE data（JSON {edition, manifest}），不关心的 edition 直接忽略 */
 function handleEventData(raw: string): void {
   let parsed: { edition?: string | null; manifest?: UpdatePushManifest };
   try {
@@ -106,10 +141,10 @@ function handleEventData(raw: string): void {
   } catch {
     return;
   }
-  const edition = parsed.edition ?? null;
-  if (WANT_EDITION ? edition !== WANT_EDITION : edition !== null) return;
+  const slot = slotForEdition(parsed.edition ?? null);
+  if (!slot) return;
   if (!parsed.manifest || typeof parsed.manifest !== "object") return;
-  applyManifest(parsed.manifest);
+  applyManifest(slot, parsed.manifest);
 }
 
 /** 消费一条 SSE 连接直到断开（断开由 connectLoop 捕获后重连） */
@@ -185,20 +220,20 @@ export function stopClientUpdatePusher(): void {
 }
 
 /**
- * session.init 成功后的上线补推：当前有缓存清单且连接 open 才发；单发失败吞掉
+ * session.init 成功后的上线补推：按连接自报的设备类别发对应清单（手机 → android
+ * 清单，桌面 → 主清单）；该端清单未缓存或连接非 open 则不发，单发失败吞掉
  * （下次 session.init 重连自然重试）。桥接通道由调用方过滤。
  */
-export function notifySessionInit(socket: { send(data: string): void; readyState?: number }): void {
-  if (!currentManifest) return;
+export function notifySessionInit(
+  socket: { send(data: string): void; readyState?: number },
+  deviceClass: DeviceClass = "desktop",
+): void {
+  const m = manifests.get(deviceClass === "mobile" ? "mobile" : "desktop");
+  if (!m) return;
   const open = socket.readyState === undefined || socket.readyState === 1;
   if (!open) return;
   try {
-    socket.send(
-      JSON.stringify({
-        type: "update.available",
-        payload: { manifest: currentManifest },
-      }),
-    );
+    socket.send(manifestFrame(m));
   } catch {
     /* 上线补推失败不打扰主流程 */
   }

@@ -1,4 +1,5 @@
 import "dart:async";
+import "dart:convert" show utf8;
 import "dart:io";
 
 import "package:crypto/crypto.dart" show sha256;
@@ -6,19 +7,37 @@ import "package:flutter/foundation.dart" show ValueListenable, ValueNotifier;
 import "package:flutter/painting.dart" show FileImage;
 import "package:path_provider/path_provider.dart";
 
-/// 桌面端数字人形象的用户自定义头像（本地文件）。
+import "../config/api_config.dart";
+
+/// 数字人形象的用户自定义头像（本地文件）。
 ///
 /// 默认展示内置的 Muse 模型形象；用户点「换头像」后把图片落到 app support 目录，
 /// 并通过 [path] 通知头像框与右侧面板即时重建。这样不依赖浏览器/WebView，
 /// 也不依赖 8765 服务在线——用户选哪张就立刻显示哪张。
+///
+/// **User ID 隔离（2026-12-08）**：本地素材按 actor 分目录存放
+/// （`digital-human-avatars/<sha256(actorId) 前 16 位>/`），原图、cutout、
+/// 更换历史全部在该目录内。切换账号/登出只扫描当前 actor 的目录——A 账号的
+/// 头像不会出现在 B 账号下，也不会被当成 B 的本地素材补推上云端。
 class DigitalHumanAvatarStore {
   DigitalHumanAvatarStore._() {
+    _loadedActor = ApiConfig.effectiveActorId;
     unawaited(_loadExisting());
   }
 
   static final DigitalHumanAvatarStore instance = DigitalHumanAvatarStore._();
 
   static const String _fileName = "digital-human-avatar.png";
+
+  /// 本地素材当前归属的 actor（User ID）。所有文件路径都由它派生；
+  /// 登录/登出/换账号后由 [switchActor] 切换并重扫。
+  String _loadedActor = "";
+
+  /// 每个 actor 一个子目录（app support 下），目录名 = sha256(actor) 前 16 位。
+  static const String _rootDirName = "digital-human-avatars";
+
+  /// 正在进行的身份切换（并发调用共用同一份，避免两次重扫交错）。
+  Future<void>? _switchInFlight;
 
   /// 抠好背景的静态兜底图（渲染帧 × alpha 蒙版合成，与实时层同构图）。
   ///
@@ -143,9 +162,52 @@ class DigitalHumanAvatarStore {
       _cutoutSourceHash != null &&
       _cutoutSourceHash == _sourceHash;
 
+  /// 当前 actor 的素材目录（原图、cutout、更换历史都在里面）。
+  Future<Directory> get _actorDir async {
+    final Directory base = await getApplicationSupportDirectory();
+    final String hash = sha256.convert(utf8.encode(_loadedActor)).toString();
+    return Directory(
+      "${base.path}${Platform.pathSeparator}$_rootDirName"
+      "${Platform.pathSeparator}${hash.substring(0, _cutoutHashLen)}",
+    );
+  }
+
   Future<File> get _file async {
-    final Directory dir = await getApplicationSupportDirectory();
+    final Directory dir = await _actorDir;
     return File("${dir.path}${Platform.pathSeparator}$_fileName");
+  }
+
+  /// 身份切换对账：当前身份与内存中素材归属不一致时，重扫新 actor 的目录。
+  ///
+  /// 登录成功、退出登录、切换账号后都必须调用（[_ready] 完成后才生效）。
+  /// 重扫会清空全部指针再按新目录重建，保证上一账号的头像既不被显示，
+  /// 也不被当作本账号的本地素材参与云端补推。
+  Future<void> switchActor() async {
+    await _ready.future;
+    final String actor = ApiConfig.effectiveActorId;
+    if (actor == _loadedActor) return;
+    final Future<void>? running = _switchInFlight;
+    if (running != null) return running;
+    final Future<void> task = _reload(actor);
+    _switchInFlight = task;
+    try {
+      await task;
+    } finally {
+      _switchInFlight = null;
+    }
+  }
+
+  Future<void> _reload(String actor) async {
+    _loadedActor = actor;
+    _sourceHash = null;
+    _cutoutSourceHash = null;
+    _cutoutMaskRev = null;
+    _path.value = null;
+    _cutoutPath.value = null;
+    _localCutoutPath.value = null;
+    _fallbackCutoutPath.value = null;
+    _fallbackSourcePath.value = null;
+    await _loadExisting();
   }
 
   static String _cutoutNameFor(String hash) =>
@@ -218,18 +280,25 @@ class DigitalHumanAvatarStore {
   /// - 不一致 → 落盘为新当前头像，上一代原图归档进 `avatar-history/`。
   ///
   /// 返回是否真的换了头像。
-  Future<bool> adoptIfChanged(List<int> bytes) async {
+  ///
+  /// [expectedActor]：这批字节归属的 actor（云端拉取时传入）。扫描/切换后
+  /// 当前身份已不是它，就丢弃——网络回来的数据绝不能写进另一个账号目录。
+  Future<bool> adoptIfChanged(List<int> bytes, {String? expectedActor}) async {
     if (bytes.isEmpty) return false;
+    await switchActor();
+    if (expectedActor != null && _loadedActor != expectedActor) return false;
     if (_hashOf(bytes) == _sourceHash) return false;
-    await setBytes(bytes);
-    return true;
+    return setBytes(bytes, expectedActor: expectedActor);
   }
 
   /// 保存用户选择的图片并广播更新（2026-12-04 更换历史版）。
   ///
   /// - 上一代原图归档进 `avatar-history/`，其抠图素材按哈希常驻不删；
   /// - 新原图落盘后，若历史上抠过同一张（哈希命中）直接复用，不等服务。
-  Future<void> setBytes(List<int> bytes) async {
+  Future<bool> setBytes(List<int> bytes, {String? expectedActor}) async {
+    // 写之前先对账身份：本地素材按 User ID 分目录，身份变了先切目录。
+    await switchActor();
+    if (expectedActor != null && _loadedActor != expectedActor) return false;
     final File file = await _file;
     await file.parent.create(recursive: true);
     await _archiveCurrent();
@@ -267,6 +336,7 @@ class DigitalHumanAvatarStore {
     _localCutoutPath.value = localHit;
     _path.value = file.path;
     await _refreshFallbackCutout();
+    return true;
   }
 
   /// 上一代素材归档：当前原图复制进 `avatar-history/<时间戳>-<hash16>.png`。
@@ -395,9 +465,13 @@ class DigitalHumanAvatarStore {
   /// 哈希命名、服务离线时静态层仍能拿到抠好的素材。端上抠图跑的过程中
   /// 服务端抠图到位也互不干扰——两版各有文件，静态层按服务开关状态选用。
   Future<void> saveCutoutForSource(String sourcePath, List<int> bytes) async {
+    // 切换账号后，上一账号的端上抠图可能才刚跑完：源图不在当前 actor 目录
+    // 下就直接丢弃，绝不写进新账号的素材目录。
+    await switchActor();
+    final Directory dir = await _actorDir;
+    if (!sourcePath.startsWith("${dir.path}${Platform.pathSeparator}")) return;
     final String? hash = await hashOfSource(sourcePath);
     if (hash == null) return;
-    final Directory dir = (await _file).parent;
     await dir.create(recursive: true);
     final File out = File(
       "${dir.path}${Platform.pathSeparator}${_localCutoutNameFor(hash)}",
@@ -411,6 +485,9 @@ class DigitalHumanAvatarStore {
   /// 落盘合成好的透明 cutout（PNG）。原图必须已存在（哈希是它的身份）。
   /// [maskRev]：合成该 cutout 用的服务端蒙版版本，供双条件判新。
   Future<void> setCutoutBytes(List<int> bytes, {int? maskRev}) async {
+    // 先对账身份：切换账号后 _sourceHash 会归零，旧账号的 cutout 不会写进
+    // 新账号目录。
+    await switchActor();
     final String? hash = _sourceHash;
     if (hash == null) return;
     final File file = await _cutoutFile;
@@ -446,6 +523,7 @@ class DigitalHumanAvatarStore {
   /// 只清当前选择，不删更换历史（历史抠图按哈希寻址，换回来还能命中）。
   /// 内置形象模式下静态层直接用内置素材，历史抠图不会越权显示。
   Future<void> reset() async {
+    await switchActor();
     try {
       final File file = await _file;
       if (await file.exists()) await file.delete();

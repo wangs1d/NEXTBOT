@@ -1,7 +1,7 @@
 name: nextbot
 description: Nextbot MVP client
 publish_to: "none"
-version: 0.2.5+15
+version: 0.2.6+16
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -89,14 +89,6 @@ flutter:
     - assets/fonts/
     # 系统托盘图标（点 X 后台驻留，见 core/services/app_tray_service.dart）
     - assets/tray_icon.ico
-    # 灵动岛专用字体（GDI 直读文件，见 windows/runner/embedded_font.h）
-    - assets/fonts/noto/NotoSansSC-Regular.otf
-    - assets/fonts/noto/NotoSansSC-Medium.otf
-    - assets/fonts/noto/NotoSansSC-Bold.otf
-    - assets/fonts/noto/LICENSE.txt
-    - assets/fonts/harmonyos/HarmonyOS_Sans_SC_Medium.ttf
-    - assets/fonts/harmonyos/HarmonyOS_Sans_SC_Bold.ttf
-    - assets/fonts/harmonyos/LICENSE.txt
     # 旅游行程地图模块（内嵌 MapLibre GL JS 单文件页面）
     # MapLibre 本地化副本（装载时内联进 html，WebView 零 CDN 等待）
     # emotion-ball 小球表情动画（自包含宿主页，来源 aora-bot，见目录内 ATTRIBUTION.md）
@@ -115,11 +107,4 @@ flutter:
         - asset: assets/fonts/MiSans-Semibold.otf
           weight: 600
         - asset: assets/fonts/MiSans-Bold.otf
-          weight: 700
-    # 数字展示字体（天气卡等指标大数，字形开口更大、小字号更清晰）
-    - family: HarmonyOS Sans SC
-      fonts:
-        - asset: assets/fonts/harmonyos/HarmonyOS_Sans_SC_Medium.ttf
-          weight: 500
-        - asset: assets/fonts/harmonyos/HarmonyOS_Sans_SC_Bold.ttf
           weight: 700

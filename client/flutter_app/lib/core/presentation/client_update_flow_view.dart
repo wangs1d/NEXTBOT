@@ -1,13 +1,16 @@
+import "dart:io";
+
 import "package:flutter/material.dart";
 
 import "../services/client_update_installer.dart";
 
-/// 「立即升级 → 下载进度 → 重启完成更新」的共享操作区。
+/// 「立即升级 → 下载进度 → 重启/安装完成更新」的共享操作区。
 ///
 /// 启动检查弹窗（client_update_dialog.dart）与「检查更新」浮卡
 /// （update_result_card.dart）两个容器都嵌它：用户点升级后就地进入
-/// 下载流程，全程不出应用、不跳浏览器；下完一键重启静默安装。
-/// 胶囊按钮与浮卡同一套黑白玻璃语言，配色按明暗主题推导。
+/// 下载流程，全程不出应用、不跳浏览器。桌面端下完一键重启静默安装；
+/// 手机端下完把 APK 交给系统安装器。胶囊按钮与浮卡同一套黑白玻璃语言，
+/// 配色按明暗主题推导。
 class ClientUpdateFlowView extends StatelessWidget {
   const ClientUpdateFlowView({
     super.key,
@@ -43,9 +46,30 @@ class ClientUpdateFlowView extends StatelessWidget {
               _pill("暂不更新", ink: ink, line: line, onTap: onDismiss),
           ]),
         ClientUpdatePhase.downloading => _buildDownloading(ink, inkSoft, line),
+        // 差量路径：补丁已下完，本地合成安装包（不可中断，不提供取消出口）
+        ClientUpdatePhase.applying => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(
+                  value: null,
+                  minHeight: 3,
+                  backgroundColor: ink.withValues(alpha: 0.18),
+                  valueColor: AlwaysStoppedAnimation<Color>(ink),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                "补丁已下载，正在本地合成新版本…",
+                style: TextStyle(fontSize: 12, color: inkSoft),
+              ),
+            ],
+          ),
         ClientUpdatePhase.downloaded => _wrapPills(<Widget>[
             _pill(
-              "重启完成更新",
+              Platform.isAndroid ? "安装新版本" : "重启完成更新",
               emphasized: true,
               onTap: controller.restartToUpdate,
             ),
@@ -54,7 +78,10 @@ class ClientUpdateFlowView extends StatelessWidget {
           ]),
         ClientUpdatePhase.launching => _wrapPills(<Widget>[
             // onPressed=null = 主题禁用态（灰阶减弱），不再手调透明度
-            _pill("正在完成更新…", emphasized: true),
+            _pill(
+              Platform.isAndroid ? "正在唤起安装器…" : "正在完成更新…",
+              emphasized: true,
+            ),
           ]),
         ClientUpdatePhase.failed => Column(
             crossAxisAlignment: CrossAxisAlignment.start,

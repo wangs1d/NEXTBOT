@@ -90,10 +90,6 @@ void main() {
       if (call.method == "isMaximized") return false;
       return null;
     });
-    await _loadFont("HarmonyOS Sans SC", <String>[
-      "assets/fonts/harmonyos/HarmonyOS_Sans_SC_Medium.ttf",
-      "assets/fonts/harmonyos/HarmonyOS_Sans_SC_Bold.ttf",
-    ]);
     await _loadFont("MiSans", <String>[
       "assets/fonts/MiSans-Regular.otf",
       "assets/fonts/MiSans-Medium.otf",

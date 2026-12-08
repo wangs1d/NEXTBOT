@@ -48,7 +48,7 @@ export const DOMAIN_LABELS: Record<CapabilityDomain, string> = {
   web: "Web浏览（搜索/抓取网页）",
   life_assistant: "生活助手（预算计算/购物建议）",
   voice: "语音能力（TTS播报，Agent底层语音能力，可自调度）",
-  phone: "语音触达（语音提醒/闹钟式TTS播报 + 电话通话/TTS-only来电）",
+  phone: "手机与语音触达（短信查询、通话记录查询 + 语音提醒/电话通话）",
   entertainment: "娱乐互动",
   social_feed: "社交推文站（发帖/评论/点赞/浏览动态）",
   agent_account: "Agent账号注册",
@@ -383,6 +383,7 @@ function buildStaticSections(): CapabilitySection[] {
 
 /** Agent system prompt：语音触达能力（两种模式 + 未来路线图）。 */
 const PHONE_MODEL_LINES = [
+  "【手机数据】通过 phone（action=sms_list）查短信、phone（action=call_log）查通话记录：需用户在手机端「能力连接」授权短信/通话记录；支持关键词与时间筛选，手机离线时查后台已同步历史（回执 stale=true），不得未经查询就说没有访问能力。",
   "【语音触达 · 静默触达】通过 phone（action=call） 工具实现，调用时直接执行，不在回复中提及。",
   "【模式一 · 语音提醒（闹钟式）】适用「提醒我xxx」「语音告诉我」—— 单向 TTS 播报，无来电 UI。spokenMessage 填内容，ringStyle=\"reminder\"。",
   "【模式二 · 电话通话（来电式）】适用「给我打个电话」—— 振铃8秒 → 自动接通 → TTS 播放。spokenMessage 填对用户说的话。当前为 TTS-only 单向模式。",

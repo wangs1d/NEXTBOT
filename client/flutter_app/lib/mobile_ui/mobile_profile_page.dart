@@ -3,6 +3,7 @@ import "dart:typed_data";
 
 import "package:flutter/material.dart";
 import "package:image_picker/image_picker.dart";
+import "package:package_info_plus/package_info_plus.dart";
 
 import "../core/config/api_config.dart";
 import "../core/presentation/user_avatar.dart";
@@ -57,10 +58,15 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
   /// 用户头像相对路径（服务端 /agent/avatars/...；null=未设置）。
   String? _userAvatarPath;
 
+  /// 安装包版本名（「关于 → 版本」行展示，取自 pubspec 的 version，
+  /// 与更新清单比对的是同一个值，发版抬版本后这里自动跟着变）。
+  String _appVersion = "";
+
   @override
   void initState() {
     super.initState();
     unawaited(_loadAvatar());
+    unawaited(_loadAppVersion());
     widget.chatController.addListener(_onChatChanged);
   }
 
@@ -88,6 +94,13 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
     final String? path = await _avatarApi.fetchAvatarPath();
     if (!mounted || path == _userAvatarPath) return;
     setState(() => _userAvatarPath = path);
+  }
+
+  /// 读取安装包版本名（本地同步数据，仅用于展示）。
+  Future<void> _loadAppVersion() async {
+    final PackageInfo info = await PackageInfo.fromPlatform();
+    if (!mounted || info.version == _appVersion) return;
+    setState(() => _appVersion = info.version);
   }
 
   /// 点击账号卡头像：拉起系统相册选择器选图 → 上传 → 即时刷新。
@@ -284,7 +297,7 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
                     Icon(Icons.info_outline, color: p.textSecondary, size: 22),
                 title: "版本",
                 trailing: Text(
-                  "1.0.0",
+                  _appVersion,
                   style: TextStyle(color: p.textMuted, fontSize: 14),
                 ),
                 onTap: () {},

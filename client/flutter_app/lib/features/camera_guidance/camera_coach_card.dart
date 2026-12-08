@@ -39,14 +39,14 @@ class CameraCoachCard extends StatelessWidget {
             ? "本组拍摄已完成"
             : state.zoomAdjusting
                 ? "正在自动调整取景"
-                :                     hint ??
-                        (ready
-                            ? "就是现在"
-                            : holding
-                                ? "保持住，马上就好"
-                                : tracked
-                                    ? "正在确认构图…"
-                                    : "对准你想拍的画面");
+                : ready
+                    ? "就是现在，按快门"
+                    : hint ??
+                        (holding
+                            ? "保持住，马上就好"
+                            : tracked
+                                ? "正在确认构图…"
+                                : "对准你想拍的画面");
 
     final IconData icon = unavailable
         ? Icons.no_photography_outlined

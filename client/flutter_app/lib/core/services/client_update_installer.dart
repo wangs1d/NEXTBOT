@@ -1,23 +1,44 @@
 import "dart:async";
 import "dart:io";
+import "dart:isolate";
 
+import "package:crypto/crypto.dart";
 import "package:flutter/foundation.dart"
     show ChangeNotifier, debugPrint, visibleForTesting;
 import "package:http/http.dart" as http;
+import "package:package_info_plus/package_info_plus.dart";
+import "package:path_provider/path_provider.dart";
+import "./android_apk_installer.dart";
+import "./apk_delta_patcher.dart";
+import "./client_update_checker.dart";
 import "./nb_http.dart";
 
-/// ZCode 式一键更新的应用内下载与静默安装编排。
+/// 应用内下载与安装编排（桌面 Windows / 安卓自分发 APK）。
 ///
-/// 流程：点「立即升级」→ 流式下载安装包到 %LOCALAPPDATA%\Nextbot\update
-/// （.part 落盘、完成后原子改名；目录里已有同尺寸成品直接复用不重下）→
-/// 用户点「重启完成更新」→ 写 apply_update.cmd（等当前进程退出 → 安装器
-/// /VERYSILENT 覆盖安装 → 拉起新版）→ spawn 分离进程执行 → 本应用 exit(0)。
+/// 流程：点「立即升级」→ 流式下载安装包（.part 落盘、完成后原子改名；目录里
+/// 已有同尺寸成品直接复用不重下）→
+/// - Windows：写 apply_update.cmd（等当前进程退出 → 安装器 /VERYSILENT 覆盖
+///   安装 → 拉起新版）→ spawn 分离进程执行 → 本应用 exit(0)；
+/// - Android：把 APK 交系统安装器（FileProvider content:// URI），本应用不退出。
 ///
-/// 安装器侧职责（installer/nextbot.iss 已预埋，勿在客户端重复做）：
+/// 安卓差量更新（2026-12-08）：清单带 `patches[当前版本]` 且本机留有当前版本
+/// 的安装包时，只下载补丁（日常十几 MB，全量 156MB），本地合成出新包再交系统
+/// 安装器；补丁缺失/校验失败/旧包被清理都自动回落全量，不影响升级可达性。
+/// 下载全程支持 Range 断点续传——移动网络中断后从断点继续，不再从 0 重来。
+///
+/// Windows 安装器侧职责（installer/nextbot.iss 已预埋，勿在客户端重复做）：
 /// `PrepareToInstall` 按路径限定 kill 残留 runtime/node 进程（本地 runtime
 /// 常驻复用、应用退出不杀，其文件锁由安装器清）；`[Run] skipifsilent`
 /// 保证静默安装不会自动拉起造成双开，重启由 cmd 脚本负责。
-enum ClientUpdatePhase { idle, downloading, downloaded, launching, failed }
+enum ClientUpdatePhase {
+  idle,
+  downloading,
+  /// 补丁已下完，正在本地合成完整安装包（安卓差量路径）
+  applying,
+  downloaded,
+  launching,
+  failed,
+}
 
 class ClientUpdateFlowController extends ChangeNotifier {
   ClientUpdateFlowController({
@@ -25,21 +46,33 @@ class ClientUpdateFlowController extends ChangeNotifier {
     required String version,
     http.Client? httpClient,
     Directory? storageDir,
+    Map<String, ClientDeltaPatch> patches = const <String, ClientDeltaPatch>{},
+    String fullSha256 = "",
   }) : _downloadUrl = downloadUrl,
        _version = version,
        _httpClient = httpClient ?? NbClient(),
-       _storageDirOverride = storageDir;
+       _storageDirOverride = storageDir,
+       _patches = patches,
+       _fullSha256 = fullSha256;
 
   final String _downloadUrl;
   final String _version;
   final http.Client _httpClient;
   final Directory? _storageDirOverride;
 
+  /// 差量补丁表（键 = 客户端当前版本）；空表 = 只走全量
+  final Map<String, ClientDeltaPatch> _patches;
+
+  /// 最新安装包 sha256（空 = 不校验）
+  final String _fullSha256;
+
   ClientUpdatePhase _phase = ClientUpdatePhase.idle;
   int _received = 0;
   int? _total;
   String? _error;
   String? _installerPath;
+  /// 本次下载实际使用的目录（安卓在 begin 时异步解析应用支持目录）
+  String? _resolvedDirPath;
   StreamSubscription<List<int>>? _bodySub;
   Completer<void>? _bodyDone;
   IOSink? _sink;
@@ -55,17 +88,38 @@ class ClientUpdateFlowController extends ChangeNotifier {
   double? get progress =>
       _total == null || _total == 0 ? null : _received / _total!;
 
-  /// 更新包暂存目录（测试可注入临时目录）
-  Directory get _updateDir => _storageDirOverride ?? resolveUpdateDirectory();
+  /// 安卓路径判定（单测注入 [debugForceAndroidDelta] 后可在桌面上跑差量链路）
+  bool get _android => Platform.isAndroid || debugForceAndroidDelta;
 
-  /// 开始/重试下载。downloading/launching 中忽略重复触发。
+  /// 更新包暂存目录（测试可注入临时目录）
+  Directory get _updateDir {
+    if (_storageDirOverride != null) return _storageDirOverride;
+    final String? resolved = _resolvedDirPath;
+    if (resolved != null) return Directory(resolved);
+    return resolveUpdateDirectory();
+  }
+
+  /// 解析落盘目录：安卓用应用支持目录（filesDir，FileProvider 已声明 update/），
+  /// 桌面沿用 %LOCALAPPDATA%\Nextbot\update。
+  Future<Directory> _resolveUpdateDir() async {
+    final Directory? override = _storageDirOverride;
+    if (override != null) return override;
+    if (Platform.isAndroid) {
+      final Directory base = await getApplicationSupportDirectory();
+      return Directory("${base.path}${Platform.pathSeparator}update");
+    }
+    return resolveUpdateDirectory();
+  }
+
+  /// 开始/重试下载。downloading/applying/launching 中忽略重复触发。
   Future<void> begin() async {
     if (_phase == ClientUpdatePhase.downloading ||
+        _phase == ClientUpdatePhase.applying ||
         _phase == ClientUpdatePhase.launching) {
       return;
     }
-    if (!Platform.isWindows) {
-      _fail("仅在 Windows 上支持应用内更新");
+    if (!Platform.isWindows && !Platform.isAndroid) {
+      _fail("仅在 Windows / Android 上支持应用内更新");
       return;
     }
     _cancelRequested = false;
@@ -75,7 +129,9 @@ class ClientUpdateFlowController extends ChangeNotifier {
     _phase = ClientUpdatePhase.downloading;
     _notifyNow();
     try {
-      _installerPath = await _download();
+      _resolvedDirPath = (await _resolveUpdateDir()).path;
+      // 差量优先：拿得到基线 + 对应补丁就走补丁，任何不满足都回落全量
+      _installerPath = await _tryDelta() ?? await _downloadFull();
       _phase = ClientUpdatePhase.downloaded;
       _notifyNow();
     } catch (e) {
@@ -90,6 +146,7 @@ class ClientUpdateFlowController extends ChangeNotifier {
   }
 
   /// 用户取消（下载中→回到待升级；已下载→放弃成品回 idle）。
+  /// 已下部分**保留**：下次 begin 走 Range 从断点继续（移动网络下不重复消耗）。
   Future<void> cancel() async {
     if (_phase != ClientUpdatePhase.downloading &&
         _phase != ClientUpdatePhase.downloaded) {
@@ -104,27 +161,26 @@ class ClientUpdateFlowController extends ChangeNotifier {
     }
     _bodyDone = null;
     await _closeSink();
-    final File? part = _partFile();
-    if (part != null && part.existsSync()) {
-      try {
-        part.deleteSync();
-      } catch (_) {}
-    }
     _phase = ClientUpdatePhase.idle;
     _received = 0;
     _total = null;
     _notifyNow();
   }
 
-  /// 「重启完成更新」：写 cmd → 分离执行 → 本应用退出。脚本职责：
-  /// 等当前 PID 退出 → 安装器静默覆盖安装 → 拉起新版 exe。
+  /// 「重启完成更新」（Windows）/「安装新版本」（Android）：
+  /// - Windows：写 cmd → 静默覆盖安装 → 拉起新版 → 本应用退出；
+  /// - Android：把已下载 APK 交系统安装器（FileProvider content:// URI），
+  ///   本应用不退出——用户可取消安装返回后再点一次。
   Future<void> restartToUpdate() async {
     final String? installer = _installerPath;
-    if (installer == null ||
-        _phase != ClientUpdatePhase.downloaded ||
-        !Platform.isWindows) {
+    if (installer == null || _phase != ClientUpdatePhase.downloaded) {
       return;
     }
+    if (Platform.isAndroid) {
+      await _installAndroidApk(installer);
+      return;
+    }
+    if (!Platform.isWindows) return;
     _phase = ClientUpdatePhase.launching;
     _notifyNow();
     try {
@@ -151,6 +207,25 @@ class ClientUpdateFlowController extends ChangeNotifier {
     }
   }
 
+  /// 安卓拉起系统安装器。未授予「安装未知应用」时插件会跳系统设置页并回
+  /// need_permission——这里转成可见错误 + 重试按钮，用户授权返回后可直接再点。
+  Future<void> _installAndroidApk(String installer) async {
+    _phase = ClientUpdatePhase.launching;
+    _notifyNow();
+    final AndroidApkInstallResult result =
+        await AndroidApkInstaller.install(installer);
+    switch (result) {
+      case AndroidApkInstallResult.started:
+        // 安装器接管后本应用可能被覆盖；回到已下载态，取消安装返回时还能再点
+        _phase = ClientUpdatePhase.downloaded;
+      case AndroidApkInstallResult.needPermission:
+        _fail("请先允许「安装未知应用」，返回后点重试");
+      case AndroidApkInstallResult.failed:
+        _fail("无法启动安装器，请重试");
+    }
+    _notifyNow();
+  }
+
   @override
   void dispose() {
     _cancelRequested = true;
@@ -165,66 +240,155 @@ class ClientUpdateFlowController extends ChangeNotifier {
     _notifyNow();
   }
 
-  File? _partFile() {
-    final String? name = _targetFileName();
-    if (name == null) return null;
-    final Directory dir = _updateDir;
-    final File part = File(
-      "${dir.path}${Platform.pathSeparator}$name.part",
-    );
-    return part;
-  }
-
+  /// 安卓包统一按版本号命名：本次目标即下次差量更新的基线（安装器装的就是
+  /// 这份字节，本机留着它才敢只下补丁）。桌面沿用安装包直链里的文件名。
   String? _targetFileName() {
+    if (_android) return "NEXTBOT-$_version.apk";
     final Uri? uri = Uri.tryParse(_downloadUrl);
     final String? last = uri?.pathSegments.isNotEmpty == true
         ? uri!.pathSegments.last
         : null;
-    if (last != null && last.toLowerCase().endsWith(".exe")) {
+    final String? lower = last?.toLowerCase();
+    if (last != null &&
+        (lower!.endsWith(".exe") || lower.endsWith(".apk"))) {
       return Uri.decodeComponent(last);
     }
     return "Nextbot-Setup-$_version.exe";
   }
 
-  Future<String> _download() async {
+  /// 差量路径：本机留有「已安装版本」的安装包、清单给了对应补丁 → 只下补丁。
+  /// 返回 null 表示无法走差量（调用方回落全量）；用户取消则抛出终止整轮下载。
+  Future<String?> _tryDelta() async {
+    if (!_android || _patches.isEmpty) return null;
+    final String installed;
+    try {
+      installed = (await PackageInfo.fromPlatform()).version;
+    } catch (e) {
+      debugPrint("[update-flow] read installed version failed: $e");
+      return null;
+    }
+    final ClientDeltaPatch? patch = _patches[installed];
+    if (patch == null) return null;
+    final Directory dir = _updateDir..createSync(recursive: true);
+    final String sep = Platform.pathSeparator;
+    final File base = File("${dir.path}${sep}NEXTBOT-$installed.apk");
+    if (!base.existsSync()) return null;
+    if (patch.baseSize > 0 && base.lengthSync() != patch.baseSize) return null;
+
+    final File patchFile = File("${dir.path}$sep$installed-to-$_version.patch");
+    final String targetName = _targetFileName()!;
+    final File target = File("${dir.path}$sep$targetName");
+    try {
+      await _downloadTo(
+        patchFile,
+        patch.url,
+        expectedSize: patch.size,
+        expectedSha: patch.sha256,
+      );
+      _phase = ClientUpdatePhase.applying;
+      _notifyNow();
+      // 合成失败/校验不过都回落全量：宁可多下一次，也不能拿不完整的包装上去
+      await ApkDeltaPatcher.apply(
+        base: base,
+        patch: patchFile,
+        target: target,
+        expectedSha256: _fullSha256,
+      );
+      try {
+        patchFile.deleteSync();
+      } catch (_) {}
+      _purgeOtherInstallers(dir, keepName: targetName);
+      return target.path;
+    } catch (e) {
+      try {
+        if (target.existsSync()) target.deleteSync();
+      } catch (_) {}
+      if (e is _CancelledUpdateException || _cancelRequested) rethrow;
+      debugPrint("[update-flow] delta failed, fallback to full: $e");
+      // 合成阶段失败会停在 applying：回落全量前把界面拉回下载态
+      _phase = ClientUpdatePhase.downloading;
+      _notifyNow();
+      return null;
+    }
+  }
+
+  Future<String> _downloadFull() async {
     final Directory dir = _updateDir..createSync(recursive: true);
     final String name = _targetFileName()!;
     final File finalFile = File("${dir.path}${Platform.pathSeparator}$name");
-    final File partFile = File("${finalFile.path}.part");
-    final Uri uri = Uri.parse(_downloadUrl);
+    await _downloadTo(
+      finalFile,
+      _downloadUrl,
+      expectedSha: _fullSha256.isEmpty ? null : _fullSha256,
+      useHeadForSize: true,
+    );
+    _purgeOtherInstallers(dir, keepName: name);
+    return finalFile.path;
+  }
 
-    // 成品复用：HEAD 拿 Content-Length，与已有成品等长即不重下（升级失败
-    // 重开应用再点的场景不重复消耗流量）。
-    int? contentLength;
-    try {
-      final http.Response head = await _httpClient
-          .head(uri)
-          .timeout(const Duration(seconds: 10));
-      contentLength = int.tryParse(head.headers["content-length"] ?? "");
-    } catch (_) {
-      // HEAD 失败不阻塞下载
+  /// 通用下载：成品复用 → Range 断点续传 → 尺寸/sha256 校验 → 原子改名。
+  /// [expectedSize] 已知（差量补丁）直接用；未知且 [useHeadForSize] 时先 HEAD
+  /// 一次拿长度（桌面旧行为：升级失败重开应用再点不重复消耗流量）。
+  Future<void> _downloadTo(
+    File dest,
+    String url, {
+    int? expectedSize,
+    String? expectedSha,
+    bool useHeadForSize = false,
+  }) async {
+    final File part = File("${dest.path}.part");
+    int? total = expectedSize;
+    if (total == null && useHeadForSize) {
+      total = await _headContentLength(Uri.parse(url));
     }
-    if (contentLength != null &&
-        finalFile.existsSync() &&
-        finalFile.lengthSync() == contentLength) {
-      return finalFile.path;
-    }
-    if (partFile.existsSync()) {
+    if (dest.existsSync() && total != null && dest.lengthSync() == total) {
+      if (expectedSha == null || await _fileSha256(dest) == expectedSha) {
+        return;
+      }
+      // 成品校验不过（换包/损坏）：删掉重下
       try {
-        partFile.deleteSync();
+        dest.deleteSync();
       } catch (_) {}
     }
+    int resumeFrom = 0;
+    if (part.existsSync()) {
+      resumeFrom = part.lengthSync();
+      if (total != null && resumeFrom >= total) {
+        try {
+          part.deleteSync();
+        } catch (_) {}
+        resumeFrom = 0;
+      }
+    }
+    _received = resumeFrom;
+    _total = total;
+    _notifyNow();
 
+    final http.Request request = http.Request("GET", Uri.parse(url));
+    if (resumeFrom > 0) request.headers["range"] = "bytes=$resumeFrom-";
     final http.StreamedResponse res = await _httpClient
-        .send(http.Request("GET", uri))
+        .send(request)
         .timeout(const Duration(seconds: 30));
-    if (res.statusCode != 200) {
+    bool append = false;
+    if (res.statusCode == 206) {
+      append = true;
+      total ??= _totalFromContentRange(res.headers["content-range"]);
+    } else if (res.statusCode == 200) {
+      // 服务端不支持 Range（或对象已变）：整包重来
+      resumeFrom = 0;
+      _received = 0;
+      total ??= res.contentLength;
+      try {
+        if (part.existsSync()) part.deleteSync();
+      } catch (_) {}
+    } else {
       throw HttpException("HTTP ${res.statusCode}");
     }
-    contentLength ??= res.contentLength;
-    _total = contentLength;
+    _total = total;
 
-    final IOSink sink = partFile.openWrite();
+    final IOSink sink = part.openWrite(
+      mode: append ? FileMode.append : FileMode.write,
+    );
     _sink = sink;
     final Completer<void> done = Completer<void>();
     _bodyDone = done;
@@ -249,17 +413,47 @@ class ClientUpdateFlowController extends ChangeNotifier {
     } catch (e) {
       _bodyDone = null;
       await _closeSink();
-      // 取消路径的 .part 清理由 cancel() 负责，这里不重复动
-      if (!_cancelRequested) {
-        try {
-          if (partFile.existsSync()) partFile.deleteSync();
-        } catch (_) {}
-      }
+      // 中断/取消都保留 .part：下次 begin 走 Range 从断点继续
       rethrow;
     }
-    partFile.renameSync(finalFile.path);
-    _purgeOtherInstallers(dir, keepName: name);
-    return finalFile.path;
+    final int actual = part.lengthSync();
+    if (total != null && actual != total) {
+      throw HttpException("下载不完整：$actual/$total");
+    }
+    if (expectedSha != null && await _fileSha256(part) != expectedSha) {
+      try {
+        part.deleteSync();
+      } catch (_) {}
+      throw HttpException("下载内容校验失败");
+    }
+    part.renameSync(dest.path);
+  }
+
+  Future<int?> _headContentLength(Uri uri) async {
+    try {
+      final http.Response head = await _httpClient
+          .head(uri)
+          .timeout(const Duration(seconds: 10));
+      return int.tryParse(head.headers["content-length"] ?? "");
+    } catch (_) {
+      return null; // HEAD 失败不阻塞下载
+    }
+  }
+
+  /// `bytes 100-999/1000` → 1000（Range 响应的完整长度）
+  static int? _totalFromContentRange(String? value) {
+    if (value == null) return null;
+    final int slash = value.lastIndexOf("/");
+    if (slash < 0) return null;
+    return int.tryParse(value.substring(slash + 1).trim());
+  }
+
+  /// 大文件哈希放独立 isolate：160MB 级计算压在主 isolate 会卡住动画与手势
+  Future<String> _fileSha256(File file) {
+    final String path = file.path;
+    return Isolate.run(
+      () async => (await sha256.bind(File(path).openRead()).first).toString(),
+    );
   }
 
   Future<void> _closeSink() async {
@@ -276,8 +470,11 @@ class ClientUpdateFlowController extends ChangeNotifier {
       for (final FileSystemEntity e in dir.listSync()) {
         final String base = e.path.split(Platform.pathSeparator).last;
         if (base == keepName || base == "apply_update.cmd") continue;
-        if (base.toLowerCase().endsWith(".exe") ||
-            base.toLowerCase().endsWith(".part")) {
+        final String lower = base.toLowerCase();
+        if (lower.endsWith(".exe") ||
+            lower.endsWith(".apk") ||
+            lower.endsWith(".patch") ||
+            lower.endsWith(".part")) {
           e.deleteSync();
         }
       }
@@ -349,11 +546,17 @@ http.Client Function()? debugUpdateHttpClientFactory;
 @visibleForTesting
 Directory? debugUpdateStorageDirOverride;
 
+/// 测试注入点：单测跑在桌面上，置真后按安卓差量路径走（读版本 + 补丁合成）
+@visibleForTesting
+bool debugForceAndroidDelta = false;
+
 /// 取（或建）当前版本对应的共享下载流。同版本重复调用幂等返回同一实例；
-/// 版本/地址变了才换新流（旧流取消收尾）。
+/// 版本/地址变了才换新流（旧流取消收尾）。[manifest] 提供差量补丁与全量包
+/// 校验值（不传 = 只走全量、不校验）。
 ClientUpdateFlowController sharedUpdateFlow({
   required String downloadUrl,
   required String version,
+  ClientManifest? manifest,
 }) {
   final String key = "$version\u241F$downloadUrl";
   final ClientUpdateFlowController? existing = _sharedFlow;
@@ -364,6 +567,8 @@ ClientUpdateFlowController sharedUpdateFlow({
     version: version,
     httpClient: debugUpdateHttpClientFactory?.call(),
     storageDir: debugUpdateStorageDirOverride,
+    patches: manifest?.patches ?? const <String, ClientDeltaPatch>{},
+    fullSha256: manifest?.sha256 ?? "",
   );
   _sharedFlowKey = key;
   return _sharedFlow!;

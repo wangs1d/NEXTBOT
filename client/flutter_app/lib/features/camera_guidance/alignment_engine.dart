@@ -21,9 +21,16 @@ class AlignmentResult {
     required this.direction,
     required this.message,
     required this.progress,
+    required this.withinRing,
   });
 
+  /// Full framing opinion: position, size and horizon all fit. Used for advice
+  /// and scoring, never as a shutter gate.
   final bool isAligned;
+
+  /// The subject dot sits inside the target ring. This is the one geometric
+  /// condition the assisted-photo flow waits for: the ring is the trigger.
+  final bool withinRing;
   final GuidanceDirection direction;
   final String message;
   final double progress;
@@ -43,6 +50,15 @@ class AlignmentEngine {
   final double maxScale;
   final double horizonToleranceRadians;
 
+  /// Radius, in logical pixels, of the target ring on a viewport. The painter
+  /// and the alignment test both call this, so the circle the user sees and
+  /// the circle that decides "inside" are literally the same circle.
+  ///
+  /// The lower bound keeps the ring readable and aimable on 320pt-wide phones,
+  /// where 7.5% of the short side would shrink to 24px.
+  static double ringRadiusFor(Size viewport, {double tolerance = 0.075}) =>
+      math.max(22.0, tolerance * math.min(viewport.width, viewport.height));
+
   AlignmentResult evaluate({
     required Rect target,
     required Rect? subject,
@@ -59,6 +75,7 @@ class AlignmentEngine {
       if (requireSubject) {
         return AlignmentResult(
           isAligned: false,
+          withinRing: false,
           direction: GuidanceDirection.findSubject,
           message: subjectMissingMessage,
           progress: 0,
@@ -85,23 +102,26 @@ class AlignmentEngine {
     // never learn where the edge was.
     final double radius = viewport == null
         ? 0
-        : centerTolerance * math.min(viewport.width, viewport.height);
+        : AlignmentEngine.ringRadiusFor(viewport, tolerance: centerTolerance);
     final double dxPx = viewport == null ? 0 : dx * viewport.width;
     final double dyPx = viewport == null ? 0 : dy * viewport.height;
     final double distance =
         viewport == null ? 0 : math.sqrt(dxPx * dxPx + dyPx * dyPx);
     final bool centered = viewport == null
         ? dx.abs() <= centerTolerance && dy.abs() <= centerTolerance
-        // Hysteresis: entering needs the inner band, leaving needs the outer
-        // one, so a trembling hand cannot flicker the state.
+        // Hysteresis: entering needs the inner band, leaving needs a slightly
+        // wider one, so a trembling hand cannot flicker the state. The band is
+        // kept narrow because "inside the ring" is now the shutter trigger —
+        // a dot parked visibly outside must not count as aligned.
         : wasAligned
-            ? distance <= radius * 1.35
+            ? distance <= radius * 1.15
             : distance <= radius * 0.90;
 
     final bool level = horizonRadians.abs() <= horizonToleranceRadians;
     if (centered && sizeOk && level) {
       return AlignmentResult(
         isAligned: true,
+        withinRing: true,
         direction: GuidanceDirection.none,
         message: "保持稳定",
         progress: 1,
@@ -160,6 +180,7 @@ class AlignmentEngine {
             : 1;
     return AlignmentResult(
       isAligned: false,
+      withinRing: centered,
       direction: direction,
       message: message,
       progress: (centerProgress * 0.65 + scaleProgress * 0.35).clamp(0.0, 0.96),
@@ -183,6 +204,7 @@ class AlignmentEngine {
     } else {
       return AlignmentResult(
         isAligned: true,
+        withinRing: true,
         direction: GuidanceDirection.none,
         message: alignedMessage,
         progress: 1,
@@ -195,6 +217,7 @@ class AlignmentEngine {
             .toDouble();
     return AlignmentResult(
       isAligned: false,
+      withinRing: false,
       direction: direction,
       message: message,
       progress: progress,

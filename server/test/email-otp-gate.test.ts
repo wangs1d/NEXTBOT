@@ -187,6 +187,29 @@ test("EmailOtpService：60 秒重发冷却", async () => {
   if (!again.ok) assert.ok((again.retryAfterSeconds ?? 0) > 0 && again.retryAfterSeconds <= 60);
 });
 
+test("EmailOtpService：重启（load）后验证码与限频状态从磁盘恢复", async () => {
+  const file = path.join(tmpDir, "otp-persist.json");
+  process.env.EMAIL_OTP_FILE = file;
+  try {
+    const before = new EmailOtpService();
+    const sent: string[] = [];
+    const issued = await before.issue("restart@example.com", {
+      deliver: async (_e, code) => sent.push(code),
+    });
+    assert.equal(issued.ok, true);
+    await waitFor(() => fs.existsSync(file), 2000);
+
+    // 模拟进程重启：新实例从同一份文件恢复。
+    const after = new EmailOtpService();
+    await after.load();
+    assert.equal(after.verify("restart@example.com", sent[0]), true, "重启后已收到的码仍可用");
+    const again = await after.issue("restart@example.com", { deliver: async () => {} });
+    assert.equal(again.ok, false, "限频状态一并恢复，重启不清零");
+  } finally {
+    delete process.env.EMAIL_OTP_FILE;
+  }
+});
+
 // ── 路由级：闸关（无 SMTP 凭据）＝旧行为，不锁注册 ──
 
 test("OTP 闸关闭：无验证码照常注册（向后兼容）", async () => {

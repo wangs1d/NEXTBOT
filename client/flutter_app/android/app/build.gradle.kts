@@ -92,6 +92,14 @@ android {
         versionName = flutter.versionName
         // 高德定位 key 注入 manifest（见文件顶部的 amapApiKey 解析）。
         manifestPlaceholders["amapApiKey"] = amapApiKey
+
+        // 只打真机在用的 ABI（2026-12-08）。flutter --target-platform 只影响
+        // 引擎与 Dart AOT 产物；flutter_webrtc 等插件自带的 jniLibs 仍会全 ABI
+        // 打包（x86_64 的 libjingle_peerconnection_so.so 约 15MB，只有模拟器用得上），
+        // 必须在 Gradle 层裁掉。
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
     }
 
     // NextBot 正式签名（2026-10-13）：nextbot-release.jks 与华为 AGC 登记的

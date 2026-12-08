@@ -440,7 +440,16 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
   }
 
   /// 进入会话详情：照片网格 → 全屏滑动查看；文件 → 仍在详情页点开。
+  ///
+  /// 行程卡（服务端按 planId 独立成组，组内只有这一个行程）点卡直接打开
+  /// 已规划好的行程内容，不再先进中间详情页、再点一次行程条目。
   Future<void> _openGroup(_LibGroup group) {
+    final _LibItem? only = group.items.length == 1 ? group.items.first : null;
+    if (only != null &&
+        only.type == _LibType.travel &&
+        only.planId.isNotEmpty) {
+      return _openTravelPlan(only);
+    }
     return Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (BuildContext context) => _GroupDetailPage(

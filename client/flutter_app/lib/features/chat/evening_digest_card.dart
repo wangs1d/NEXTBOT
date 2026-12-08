@@ -489,8 +489,7 @@ class _WeatherHero extends StatelessWidget {
               _tempLabel(),
               style: TextStyle(
                 color: colors.onSurface,
-                fontFamily: "HarmonyOS Sans SC",
-                fontFamilyFallback: const <String>["MiSans"],
+                fontFamily: "MiSans",
                 fontSize: 22,
                 fontWeight: FontWeight.w600,
                 height: 1.15,

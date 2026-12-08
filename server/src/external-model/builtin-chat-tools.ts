@@ -630,7 +630,7 @@ export const AGENT_CAPABILITY_QUERY_CHAT_TOOLS: ChatCompletionTool[] = [  {
             type: "string",
             enum: ["wallet", "calendar", "weather", "sub_agent", "aip", "web", "life_assistant", "phone", "entertainment", "social_feed", "agent_account", "system", "all"],
             description:
-              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, sub_agent=子Agent委派, aip=AIP协议, web=网页浏览, life_assistant=生活助手, phone=虚拟电话, entertainment=娱乐互动, agent_account=账号注册, system=系统管理。",
+              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, sub_agent=子Agent委派, aip=AIP协议, web=网页浏览, life_assistant=生活助手, phone=手机与语音触达（短信/通话记录查询、虚拟电话）, entertainment=娱乐互动, agent_account=账号注册, system=系统管理。",
           },
         },
         additionalProperties: false,

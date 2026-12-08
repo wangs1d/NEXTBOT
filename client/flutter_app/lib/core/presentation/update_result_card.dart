@@ -110,6 +110,7 @@ class UpdateResultCard {
         latestVersion: result.manifest.latest,
         notes: result.manifest.notes,
         downloadUrl: result.manifest.url,
+        manifest: result.manifest,
       );
       return;
     }
@@ -127,6 +128,7 @@ class UpdateResultCard {
     required String latestVersion,
     String notes = "",
     required String downloadUrl,
+    ClientManifest? manifest,
   }) {
     _updateCardController.value = _UpdateCardSpec(
       title: "发现新版本 v$latestVersion",
@@ -141,6 +143,7 @@ class UpdateResultCard {
           onTap: () => startFlow(
             downloadUrl: downloadUrl,
             latestVersion: latestVersion,
+            manifest: manifest,
           ),
         ),
         const _UpdateCardPillSpec(
@@ -157,8 +160,13 @@ class UpdateResultCard {
   static void startFlow({
     required String downloadUrl,
     required String latestVersion,
+    ClientManifest? manifest,
   }) {
-    sharedUpdateFlow(downloadUrl: downloadUrl, version: latestVersion);
+    sharedUpdateFlow(
+      downloadUrl: downloadUrl,
+      version: latestVersion,
+      manifest: manifest,
+    );
     ensureSharedUpdateDownloading();
     _cardFlowController.value = activeSharedUpdateFlow;
   }

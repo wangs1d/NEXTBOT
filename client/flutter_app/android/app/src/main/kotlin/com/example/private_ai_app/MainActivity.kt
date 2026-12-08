@@ -96,6 +96,10 @@ class MainActivity : FlutterActivity() {
         // 里已预载的产出文件转 content:// URI 交系统应用，离线秒开。
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FileOpenPlugin.CHANNEL)
             .setMethodCallHandler(FileOpenPlugin(this))
+        // 自分发 APK 应用内更新（2026-12-08）：下载完成的 APK 经 FileProvider
+        // 交系统安装器；未授权「安装未知应用」时跳系统设置页。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, ApkInstallPlugin.CHANNEL)
+            .setMethodCallHandler(ApkInstallPlugin(this))
         // 分享给管家（2026-11-23 §8）：原生中转队列 → Dart（内容进既有聊天链路）
         flutterEngine.plugins.add(ShareIntakePlugin())
     }

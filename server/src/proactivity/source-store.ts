@@ -9,7 +9,8 @@
 //    （单日超 4MB 追加序号分片 `.1.ndjson` / `.2.ndjson`，不再"单代轮转覆盖"）。
 //  - **保留 N 天**：`SENSOR_SOURCE_RETENTION_DAYS`（2026-11-26 由 30 缩到 3：
 //    扫描类数据流只需近几天可查，保留搜索能力即可；0=永久保留。流级可用
-//    `SENSOR_SOURCE_RETENTION_DAYS_<STREAM>` 覆盖，如通话记录）。
+//    `SENSOR_SOURCE_RETENTION_DAYS_<STREAM>` 覆盖，如通话记录；mail 缺省
+//    至少 7 天，与动态页「邮件要事」窗口对齐，避免卡片随保留期突然消失）。
 //    写入时每日惰性清理 + 公开 `pruneExpired()`（可被定时任务/诊断调用）。
 //  - **启动分段加载**：`loadRecent()` 读最近 `SENSOR_SOURCE_LOAD_DAYS`（2026-11-26
 //    由 7 缩到 3，与保留期对齐）天的日分区，重建内存窗口与实体倒排 → 重启后历史
@@ -50,6 +51,11 @@ const ENTITY_INDEX_MAX_KEYS = 5000;
 const ENTITY_BUCKET_MAX = 200;
 /** 保留天数缺省（0=永久保留） */
 const DEFAULT_RETENTION_DAYS = 3;
+/**
+ * 流级缺省保留天数（env 未显式覆盖时生效，且不会低于全局值）：
+ * mail 是「动态」页要事卡的数据源，展示窗口 7 天，留档必须同口径。
+ */
+const STREAM_RETENTION_DEFAULTS: Record<string, number> = { mail: 7 };
 /** 启动加载天数缺省（0=不加载历史） */
 const DEFAULT_LOAD_DAYS = 3;
 /** 启动加载时单文件最多读的行数（尾部 N 行，防大文件拖慢启动） */
@@ -187,7 +193,7 @@ export class SourceStore {
   /**
    * 按流保留天数：流级 env `SENSOR_SOURCE_RETENTION_DAYS_<STREAM>`（如
    * `..._CALL_LOG`）覆盖全局值，0=该流永久保留。通话记录只需近几天可查，
-   * 全局 30 天对它是浪费；邮件/消息等仍走全局。
+   * 全局 30 天对它是浪费；邮件有 7 天缺省下限（见 STREAM_RETENTION_DEFAULTS）。
    */
   retentionDaysFor(stream: string): number {
     const raw = this.env[`SENSOR_SOURCE_RETENTION_DAYS_${stream.toUpperCase()}`];
@@ -195,7 +201,11 @@ export class SourceStore {
       const v = Number(String(raw).trim());
       if (Number.isFinite(v) && v >= 0) return Math.trunc(v);
     }
-    return this.retentionDays();
+    const global = this.retentionDays();
+    // 全局 0 = 永久保留，流级缺省不得把它改成有限天数
+    if (global <= 0) return 0;
+    const floor = STREAM_RETENTION_DEFAULTS[stream];
+    return floor !== undefined ? Math.max(global, floor) : global;
   }
 
   /** 启动加载天数（SENSOR_SOURCE_LOAD_DAYS；0=不加载历史） */

@@ -20,7 +20,10 @@ param(
   [string] $Edition = "internal",
   [int] $Port = 3000,
   # 本机联调开关：烤入 http://<局域网IP>:3000（明文，需白名单内 IP）
-  [switch] $Lan
+  [switch] $Lan,
+  # 差量补丁：传上一版 APK 路径，构建完自动生成「上一版 → 本版」补丁并打印
+  # 可直接粘进 client-manifest.android.json 的 JSON 片段（见下方生成步骤）
+  [string] $BaseApk = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,16 +78,20 @@ if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
 # --no-version-check：跳过 flutter 启动时的 `git log` 版本新鲜度检查。
 # 该检查纯属提示用途；在管道资源紧张的机器上它会直接让 flutter 崩掉
 # （ProcessException: 所有的管道范例都在使用中 / OS error 231），构建跑不起来。
-$dartDefines = @(
+# --target-platform：只打真机在用的两个 ABI（arm64 主力 + arm 老机型）。
+# Flutter 默认会额外塞 x86_64（仅模拟器可用，占 ~62MB）——它是本包体积的
+# 头号冗余，直接不打。桌面分发仍是单个 APK，不分包。
+$buildArgs = @(
   "--no-version-check",
   "--suppress-analytics",
+  "--target-platform", "android-arm,android-arm64",
   "--dart-define", "HTTP_BASE=$HttpBase",
   "--dart-define", "CONTROL_PLANE_URL=$ControlPlaneUrl",
   "--dart-define", "PAI_EDITION=$Edition"
 )
 # 显式传了数字人地址才烤入（手机端暂不上线，默认不带该 define）
 if (-not [string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
-  $dartDefines += @("--dart-define", "DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase")
+  $buildArgs += @("--dart-define", "DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase")
 }
 
 Write-Host "烤入：HTTP_BASE=$HttpBase | CONTROL_PLANE_URL=$ControlPlaneUrl$(if ($DigitalHumanBase) { " | DIGITAL_HUMAN_BASE_URL=$DigitalHumanBase" }) | PAI_EDITION=$Edition" -ForegroundColor Yellow
@@ -132,7 +139,7 @@ foreach ($f in @($registrant, $pluginsList)) {
   }
 }
 
-flutter build apk --release @dartDefines
+flutter build apk --release @buildArgs
 if ($LASTEXITCODE -ne 0) {
   # 并发 flutter test/run 会在构建中途把 dev 插件（integration_test）写回共享 registrant，
   # release 的 javac 随即报「程序包 dev.flutter.plugins.integration_test 不存在」。
@@ -142,7 +149,7 @@ if ($LASTEXITCODE -ne 0) {
   if (-not $poisoned) { throw "flutter build 失败" }
   Write-Warning "registrant 混入 dev 插件（integration_test），清理后重试一次"
   try { [System.IO.File]::Delete($registrant) } catch { Write-Warning "清理失败: $registrant" }
-  flutter build apk --release @dartDefines
+  flutter build apk --release @buildArgs
   if ($LASTEXITCODE -ne 0) { throw "flutter build 失败" }
 }
 
@@ -157,3 +164,13 @@ Write-Host "已放到桌面: $dst"
 (Get-Item $dst) | Format-Table Name, LastWriteTime, Length
 $sha1 = (Get-FileHash $dst -Algorithm SHA1).Hash
 Write-Host "SHA1: $sha1"
+
+# 差量补丁（可选）：手上有上一版 APK 就顺手生成「上一版 → 本版」补丁，
+# 脚本自带还原校验并打印清单片段（sha256 / patches），发布时贴进
+# server/config/client-manifest.android.json 即可让存量用户只下补丁。
+if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
+  $deltaScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-delta.mjs"
+  if (-not (Test-Path -LiteralPath $deltaScript)) { throw "差量脚本不存在: $deltaScript" }
+  node $deltaScript $BaseApk $dst
+  if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败" }
+}

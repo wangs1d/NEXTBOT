@@ -422,7 +422,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontFamily: "HarmonyOS Sans SC",
+                                fontFamily: "MiSans",
                                 fontSize: 16,
                                 fontWeight: FontWeight.w600,
                                 color: fg,
@@ -518,7 +518,7 @@ class MobileSidebarState extends State<MobileSidebar> {
           Text(
             "旁聊",
             style: TextStyle(
-              fontFamily: "HarmonyOS Sans SC",
+              fontFamily: "MiSans",
               fontSize: 13,
               fontWeight: FontWeight.w500,
               letterSpacing: 0.4,
@@ -529,7 +529,7 @@ class MobileSidebarState extends State<MobileSidebar> {
           Text(
             _loading ? "…" : "${_chats.length} 个",
             style: TextStyle(
-              fontFamily: "HarmonyOS Sans SC",
+              fontFamily: "MiSans",
               fontSize: 11.5,
               color: hintColor,
             ),
@@ -557,7 +557,7 @@ class MobileSidebarState extends State<MobileSidebar> {
           child: Text(
             _query.isEmpty ? "还没有旁聊" : "没有匹配的旁聊",
             style: TextStyle(
-              fontFamily: "HarmonyOS Sans SC",
+              fontFamily: "MiSans",
               fontSize: 12.5,
               color: p.textMuted,
             ),
@@ -604,7 +604,7 @@ class MobileSidebarState extends State<MobileSidebar> {
       child: Text(
         label,
         style: TextStyle(
-          fontFamily: "HarmonyOS Sans SC",
+          fontFamily: "MiSans",
           fontSize: 13,
           fontWeight: FontWeight.w500,
           letterSpacing: 0.4,
@@ -681,7 +681,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontFamily: "HarmonyOS Sans SC",
+                            fontFamily: "MiSans",
                             fontSize: 16,
                             height: 22 / 16,
                             fontWeight: FontWeight.w700,
@@ -715,7 +715,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontFamily: "HarmonyOS Sans SC",
+                      fontFamily: "MiSans",
                       fontSize: 13,
                       height: 18 / 13,
                       fontWeight: FontWeight.w500,
@@ -807,7 +807,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                     Text(
                       "新建旁聊",
                       style: TextStyle(
-                        fontFamily: "HarmonyOS Sans SC",
+                        fontFamily: "MiSans",
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
                         color: dark ? const Color(0xFFCFD2DA) : p.textPrimary,
@@ -817,7 +817,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                     Text(
                       "独立上下文，不打断主会话",
                       style: TextStyle(
-                        fontFamily: "HarmonyOS Sans SC",
+                        fontFamily: "MiSans",
                         fontSize: 12,
                         color: dark ? const Color(0xFF6A6E78) : p.textMuted,
                       ),
@@ -874,7 +874,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                         controller: _searchInput,
                         onChanged: _onSearchChanged,
                         style: TextStyle(
-                          fontFamily: "HarmonyOS Sans SC",
+                          fontFamily: "MiSans",
                           fontSize: 12.5,
                           color: p.textPrimary,
                         ),
@@ -883,7 +883,7 @@ class MobileSidebarState extends State<MobileSidebar> {
                           border: InputBorder.none,
                           hintText: "搜索旁聊",
                           hintStyle: TextStyle(
-                            fontFamily: "HarmonyOS Sans SC",
+                            fontFamily: "MiSans",
                             fontSize: 12.5,
                             color: searchText,
                           ),
@@ -1001,7 +1001,7 @@ class _QuickAction extends StatelessWidget {
               label,
               maxLines: 1,
               style: TextStyle(
-                fontFamily: "HarmonyOS Sans SC",
+                fontFamily: "MiSans",
                 fontSize: 12,
                 color: color,
               ),

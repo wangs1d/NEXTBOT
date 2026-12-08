@@ -128,16 +128,19 @@ void main() {
     controller.dispose();
   });
 
-  test("free capture has no target box", () async {
+  test("free capture always shows the aim ring", () async {
     final CameraGuidanceController controller = CameraGuidanceController(
       visionEngine: _SilentEngine(),
       analysisInterval: Duration.zero,
     );
     await controller.initialize();
+    // The assisted camera must show its target before anything is detected;
+    // an empty frame without a ring is what looked like an unwired feature.
+    expect(controller.state.showTargetGuide, isTrue);
     controller.submitFrame(_frame());
     await Future<void>.delayed(Duration.zero);
 
-    expect(controller.state.showTargetGuide, isFalse);
+    expect(controller.state.showTargetGuide, isTrue);
     expect(controller.state.stepCount, 1);
     controller.dispose();
   });

@@ -1,13 +1,40 @@
 // 一键更新链路单测：应用内下载控制器的状态机与落盘行为（真实临时目录 +
-// mock http），以及静默安装 cmd 脚本的关键内容。UI 层不在此测。
+// mock http）、断点续传、安卓差量合成，以及静默安装 cmd 脚本的关键内容。
+// UI 层不在此测。
 import "dart:async";
+import "dart:convert";
 import "dart:io";
+import "dart:typed_data";
 
+import "package:crypto/crypto.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:http/http.dart" as http;
 import "package:http/testing.dart" as http;
+import "package:package_info_plus/package_info_plus.dart";
 
+import "package:nextbot/core/services/apk_delta_patcher.dart";
+import "package:nextbot/core/services/client_update_checker.dart";
 import "package:nextbot/core/services/client_update_installer.dart";
+
+/// 最小可用补丁：整段目标都当字面量（COPY/ADD 组合逻辑由 patcher 单测覆盖）
+Uint8List _wholeAddPatch(int baseSize, List<int> target) {
+  final Uint8List header = utf8.encode(jsonEncode(<String, Object>{
+    "baseSize": baseSize,
+    "targetSize": target.length,
+    "targetSha256": sha256.convert(target).toString(),
+    "blockSize": 4096,
+  }));
+  final BytesBuilder out = BytesBuilder();
+  out.add(ascii.encode(ApkDeltaPatcher.magic));
+  final ByteData len = ByteData(4)..setUint32(0, header.length, Endian.little);
+  out.add(len.buffer.asUint8List());
+  out.add(header);
+  out.add(<int>[0]);
+  final ByteData addLen = ByteData(4)..setUint32(0, target.length, Endian.little);
+  out.add(addLen.buffer.asUint8List());
+  out.add(target);
+  return out.toBytes();
+}
 
 void main() {
   late Directory storageDir;
@@ -68,6 +95,7 @@ void main() {
   }
 
   const String fakeUrl = "http://ecs.example.com/downloads/Nextbot-Setup-0.2.2.exe";
+  const String desktopName = "Nextbot-Setup-0.2.2.exe";
 
   test("下载完成：落盘、进度到 100%、状态 downloaded", () async {
     final ClientUpdateFlowController c = buildController(
@@ -121,7 +149,7 @@ void main() {
     expect(c.error, isNotNull);
   });
 
-  test("下载中取消：回到 idle 且 .part 清理，begin 正常收尾", () async {
+  test("下载中取消：回到 idle，已下部分保留供续传", () async {
     final StreamController<List<int>> stalled = StreamController<List<int>>();
     final ClientUpdateFlowController c = buildController(
       client: http.MockClient.streaming(
@@ -152,11 +180,159 @@ void main() {
     await begun;
 
     expect(c.phase, ClientUpdatePhase.idle);
+    // 断点续传（2026-12-08）：取消不清 .part，下次 begin 从断点继续
     expect(
       Directory(storageDir.path).listSync().any(
             (FileSystemEntity e) => e.path.endsWith(".part"),
           ),
-      isFalse,
+      isTrue,
+    );
+  });
+
+  test("断点续传：已有 .part 时带 Range 续下并拼成完整文件", () async {
+    final List<int> full = List<int>.generate(8, (int i) => i);
+    File("${storageDir.path}${Platform.pathSeparator}$desktopName.part")
+        .writeAsBytesSync(full.sublist(0, 4));
+    String? range;
+    final ClientUpdateFlowController c = buildController(
+      client: http.MockClient.streaming(
+        (http.BaseRequest request, http.ByteStream _) async {
+          if (request.method == "HEAD") {
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              200,
+              headers: const <String, String>{"content-length": "8"},
+            );
+          }
+          range = request.headers["range"];
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[full.sublist(4)]),
+            206,
+            headers: const <String, String>{"content-range": "bytes 4-7/8"},
+          );
+        },
+      ),
+      url: fakeUrl,
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(range, "bytes=4-");
+    expect(
+      File("${storageDir.path}${Platform.pathSeparator}$desktopName")
+          .readAsBytesSync(),
+      full,
+    );
+  });
+
+  test("差量：有基线 + 对应补丁 → 只下补丁并在本地合成新包", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.5",
+      buildNumber: "15",
+      buildSignature: "",
+    );
+    final List<int> base = List<int>.generate(4096, (int i) => i % 256);
+    final List<int> target =
+        List<int>.generate(4096, (int i) => (i * 7) % 256);
+    File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.5.apk")
+        .writeAsBytesSync(base);
+    final Uint8List patch = _wholeAddPatch(base.length, target);
+    const String patchUrl = "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch";
+    final List<String> requested = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.6",
+      httpClient: http.MockClient.streaming(
+        (http.BaseRequest request, http.ByteStream _) async {
+          requested.add(request.url.toString());
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[patch]),
+            200,
+            contentLength: patch.length,
+          );
+        },
+      ),
+      storageDir: storageDir,
+      patches: <String, ClientDeltaPatch>{
+        "0.2.5": ClientDeltaPatch(
+          url: patchUrl,
+          size: patch.length,
+          sha256: sha256.convert(patch).toString(),
+          baseSize: base.length,
+        ),
+      },
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    // 只请求了补丁，没有拉全量包
+    expect(requested, <String>[patchUrl]);
+    final File out =
+        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk");
+    expect(out.existsSync(), isTrue);
+    expect(out.readAsBytesSync(), target);
+  });
+
+  test("差量：基线不存在 → 回落全量包", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.5",
+      buildNumber: "15",
+      buildSignature: "",
+    );
+    final List<int> full = List<int>.generate(16, (int i) => i);
+    final List<String> requested = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.6",
+      httpClient: http.MockClient.streaming(
+        (http.BaseRequest request, http.ByteStream _) async {
+          requested.add("${request.method} ${request.url}");
+          if (request.method == "HEAD") {
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              200,
+              headers: <String, String>{"content-length": "${full.length}"},
+            );
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[full]),
+            200,
+            contentLength: full.length,
+          );
+        },
+      ),
+      storageDir: storageDir,
+      patches: const <String, ClientDeltaPatch>{
+        "0.2.5": ClientDeltaPatch(
+          url: "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch",
+          size: 1,
+          sha256: "deadbeef",
+        ),
+      },
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(requested.last, "GET http://ecs.example.com/downloads/NEXTBOT.apk");
+    expect(
+      File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk")
+          .readAsBytesSync(),
+      full,
     );
   });
 

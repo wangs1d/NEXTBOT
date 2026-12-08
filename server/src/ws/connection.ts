@@ -1014,12 +1014,14 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
               }
             }
           }
+          const deviceClass = normalizeDeviceClass(payload.platform ?? payload.deviceClass);
           if (!isPhoneBridgeChannel) {
             // 整表透传：任何 `true` 键即一项已声明能力，未声明的键在工具侧 fail-closed。
             declareClientCapabilities(actorId, declaredCapabilities);
             // 更新推送（2026-10-21）：上线即补推当前版本清单（发布期间离线的用户
-            // 连上就知道；发布时的在线用户由清单变化广播覆盖，见 client-update-pusher）
-            notifySessionInit(socket);
+            // 连上就知道；发布时的在线用户由清单变化广播覆盖，见 client-update-pusher）。
+            // 手机端拿 android 清单（.apk），桌面端拿主清单（.exe）。
+            notifySessionInit(socket, deviceClass);
           }
           if (isPhoneBridgeChannel) {
             if (!userIdRaw) {
@@ -1069,7 +1071,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           // 活跃打点：session.init = 应用启动/重连，是「最近活跃」最可靠的信号
           agentAccountService?.touchLastActive(actorId);
           if (!isPhoneBridgeChannel) {
-            const deviceClass = normalizeDeviceClass(payload.platform ?? payload.deviceClass);
             // 设备类别随连接登记（2026-09-18）：session.init 自报 platform，
             // critical 升级链据此区分电脑端/移动端触达；旧客户端缺省按桌面端处理
             wsConnectionRegistry.register(actorId, socket, {

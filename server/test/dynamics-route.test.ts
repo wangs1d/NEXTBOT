@@ -142,6 +142,113 @@ test("响应里没有 alerts：提醒归日程页，动态页只放账单/快递
   }
 });
 
+test("动态页邮件要事：持久查询按 7 天窗口取数，8 天前的邮件不再展示", async () => {
+  const ledger = makeLedger();
+  const store = new SourceStore({
+    dataPath: mkdtempSync(join(tmpdir(), "dynamics-mail-")),
+    disablePersist: true,
+  });
+  const now = Date.now();
+  const feedMail = (id: string, at: number): void => {
+    store.feed({
+      stream: "mail",
+      actorId: ACTOR,
+      at,
+      salience: "medium",
+      fingerprint: `mail:test:${id}`,
+      delta: `新邮件：主题${id}`,
+      payload: { importance: "normal", text: "正文", from: "sender@example.com" },
+    });
+  };
+  feedMail("recent", now - 2 * 86_400_000);
+  feedMail("old", now - 8 * 86_400_000);
+
+  const app = makeApp(ledger, store);
+  try {
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/dynamics?userId=${encodeURIComponent(ACTOR)}`,
+    });
+    assert.equal(res.statusCode, 200);
+    const body = res.json() as Record<string, any>;
+    const titles = (body.mail.recent as Array<Record<string, unknown>>).map(
+      (e) => e.title,
+    );
+    assert.deepEqual(titles, ["主题recent"], "只保留 7 天窗口内的邮件");
+  } finally {
+    await app.close();
+  }
+});
+
+test("动态页购物/物流：shopping 流入卡，与快递卡按取件码去重", async () => {
+  const ledger = makeLedger();
+  const now = Date.now();
+  ledger.add({
+    id: "parcel-1",
+    category: "parcel",
+    source: "notification",
+    actorId: ACTOR,
+    title: "顺丰包裹",
+    amount: null,
+    billType: null,
+    trackingNo: "SF123",
+    pickupCode: "8-2-3041",
+    carrier: "顺丰",
+    occurredAt: now - 3_600_000,
+    excerpt: "",
+  });
+  const store = new SourceStore({
+    dataPath: mkdtempSync(join(tmpdir(), "dynamics-shopping-")),
+    disablePersist: true,
+  });
+  store.feed({
+    stream: "shopping",
+    actorId: ACTOR,
+    at: now - 60_000,
+    salience: "medium",
+    fingerprint: "order:test:1",
+    delta: "【美团外卖】订单已送达",
+    payload: {
+      platform: "美团外卖",
+      title: "美团外卖",
+      text: "您的订单已送达，请及时取餐",
+    },
+  });
+  store.feed({
+    stream: "shopping",
+    actorId: ACTOR,
+    at: now - 30_000,
+    salience: "medium",
+    fingerprint: "order:test:2",
+    delta: "【顺丰】包裹到达",
+    payload: {
+      platform: "顺丰",
+      title: "顺丰",
+      text: "您的包裹已到驿站，取件码 8-2-3041",
+    },
+  });
+
+  const app = makeApp(ledger, store);
+  try {
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/dynamics?userId=${encodeURIComponent(ACTOR)}`,
+    });
+    assert.equal(res.statusCode, 200);
+    const body = res.json() as Record<string, any>;
+    assert.equal(body.shopping.count, 1);
+    assert.deepEqual(
+      (body.shopping.recent as Array<Record<string, unknown>>).map(
+        (e) => e.platform,
+      ),
+      ["美团外卖"],
+      "已由快递卡承载的取件码通知不重复展示",
+    );
+  } finally {
+    await app.close();
+  }
+});
+
 test("动态页短信要事：有用短信捕捉，验证码/广告/寒暄挡掉，账单快递不重复", async () => {
   const ledger = makeLedger();
   const store = new SourceStore({

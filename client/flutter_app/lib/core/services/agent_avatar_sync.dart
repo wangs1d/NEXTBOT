@@ -26,8 +26,12 @@ class AgentAvatarSync {
 
   static const Duration _timeout = Duration(seconds: 15);
 
-  /// 同一进程只跑一份的启动对账（防启动期并发重复拉取）。
+  /// 同一进程、同一 actor 只跑一份的启动对账（防启动期并发重复拉取）。
+  ///
+  /// 按 actor 区分而不是全局单份：A 账号的对账在飞时切到 B 账号，B 必须
+  /// 能立刻发起自己的对账，否则本次会话 B 的头像要等下次冷启动才回来。
   static Future<void>? _inFlightPull;
+  static String? _inFlightActor;
 
   static String get _actor => ApiConfig.effectiveActorId;
 
@@ -35,35 +39,58 @@ class AgentAvatarSync {
   /// 直接跳过（云端按 actor 隔离，游客 inst_ 本就不该上云）。
   static bool get _actorUsable => _actor.contains("@");
 
-  static Uri _avatarUri() => Uri.parse(
+  static Uri _avatarUriFor(String actor) => Uri.parse(
         "${ApiConfig.httpBase}/api/agent-avatar?userId="
-        "${Uri.encodeQueryComponent(_actor)}",
+        "${Uri.encodeQueryComponent(actor)}",
       );
 
   /// 启动对账：云端为准（有则收本地），云端空缺时本地自愈补推。
   static Future<void> pullAndAdopt() {
-    return _inFlightPull ??= _runPull().whenComplete(() => _inFlightPull = null);
+    final String actor = _actor;
+    final Future<void>? running = _inFlightPull;
+    if (running != null && _inFlightActor == actor) return running;
+    final Future<void> future = _runPullGuarded(actor);
+    _inFlightPull = future;
+    _inFlightActor = actor;
+    return future;
+  }
+
+  static Future<void> _runPullGuarded(String actor) async {
+    try {
+      await _runPull();
+    } finally {
+      // 只有自己仍是当前那次才清空，避免把后来者的飞行态误清。
+      if (_inFlightActor == actor) {
+        _inFlightPull = null;
+        _inFlightActor = null;
+      }
+    }
   }
 
   static Future<void> _runPull() async {
+    final String actor = _actor;
     if (!_actorUsable) return;
-    // 本地扫描是异步的：先等它，避免把「还没扫完盘」误判成「本地没有头像」
-    // 而反向补推一份旧图覆盖云端。
-    await DigitalHumanAvatarStore.instance.ready;
+    // 本地素材按 actor 分目录（User ID 隔离）：先切到当前身份的目录，
+    // 否则「云端空缺时补推」可能把上一个账号的本地头像推给当前账号。
+    await DigitalHumanAvatarStore.instance.switchActor();
     final http.Response response;
     try {
-      response = await NbHttp.get(_avatarUri()).timeout(_timeout);
+      response = await NbHttp.get(_avatarUriFor(actor)).timeout(_timeout);
     } catch (_) {
       return; // 网络/超时：下次启动重试，本地现状不动
     }
+    // 请求期间身份被切换（登出/换账号）：本次结果作废，不能落到新账号目录。
+    if (actor != _actor) return;
     if (response.statusCode == 200) {
       final List<int> bytes = response.bodyBytes;
       if (bytes.isEmpty) return;
-      await DigitalHumanAvatarStore.instance.adoptIfChanged(bytes);
+      await DigitalHumanAvatarStore.instance
+          .adoptIfChanged(bytes, expectedActor: actor);
       return;
     }
     if (response.statusCode == 404) {
       // 云端还没有：本地有头像就补推上去（自愈），下次别的设备进来就有。
+      // 此时本地目录已经是当前 actor 的，推的必然是本账号自己的素材。
       final String? local = DigitalHumanAvatarStore.instance.currentPath;
       if (local == null) return;
       final File file = File(local);
@@ -76,10 +103,12 @@ class AgentAvatarSync {
   /// 把给定头像字节推上云端（换头像后调用；失败静默——本地已保存，
   /// 下次启动 pullAndAdopt 的 404 自愈分支会补推）。
   static Future<void> pushLocal(List<int> bytes) async {
+    // 以发起时的身份为准：字节属于哪个账号就推到哪个账号的云端槽位。
+    final String actor = _actor;
     if (!_actorUsable || bytes.isEmpty) return;
     try {
       final http.Response response = await NbHttp.put(
-        _avatarUri(),
+        _avatarUriFor(actor),
         headers: const <String, String>{
           "content-type": "application/octet-stream",
         },

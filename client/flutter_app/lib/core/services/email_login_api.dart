@@ -91,37 +91,64 @@ class EmailLoginApi {
 
   static final RegExp emailRe = RegExp(r"^[^\s@]+@[^\s@]+\.[^\s@]+$");
 
+  /// 请求真正没送到服务端（DNS/连接/超时）时才用它。
+  static const EmailLoginResult _networkFailure =
+      EmailLoginResult(ok: false, error: "网络错误，请检查网络后重试");
+
+  /// 服务端回了 HTTP 响应，但 body 不是 JSON——典型是网关 502/504 的 HTML
+  /// 错误页（服务重启/上游不可达）。这不是「网络错误」：用户按提示去查手机
+  /// 网络只会南辕北辙，必须把矛头指向服务端不可用（2026-12-08 真机实证：
+  /// 服务重启中登录，nginx 502 页面被当成断网提示）。
+  static const EmailLoginResult _serverUnavailable =
+      EmailLoginResult(ok: false, error: "服务暂时不可用，请稍后重试");
+
+  /// 解析 JSON 对象；非 JSON（HTML 网关错误页、空 body）返回 null 交给调用方
+  /// 按「服务端不可用」处理，而不是笼统归入网络异常。
+  static Map<String, dynamic>? _decodeJsonMap(http.Response res) {
+    try {
+      final Object? decoded = jsonDecode(utf8.decode(res.bodyBytes));
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static bool isValidEmail(String email) => emailRe.hasMatch(email.trim());
 
   /// 步骤 1：向邮箱发送登录验证码。
   Future<EmailLoginResult> startOtp(String email) async {
     final String mail = email.trim().toLowerCase();
+    final http.Response res;
     try {
-      final http.Response res = await _client
+      res = await _client
           .post(
             Uri.parse("$_baseUrl/accounts/email/otp/start"),
             headers: const <String, String>{"Content-Type": "application/json"},
             body: jsonEncode(<String, String>{"email": mail}),
           )
           .timeout(_timeout);
-      final Map<String, dynamic> data =
-          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-      if (res.statusCode == 200 && data["ok"] == true) {
-        return EmailLoginResult(
-          ok: true,
-          retryAfterSeconds: data["resendAfterSeconds"] as int?,
-        );
-      }
-      return EmailLoginResult(
-        ok: false,
-        error: data["message"]?.toString() ?? "验证码发送失败，请稍后重试",
-        otpChannelDisabled: res.statusCode == 503,
-        retryAfterSeconds: data["retryAfterSeconds"] as int?,
-      );
     } catch (e) {
       debugPrint("[EmailLoginApi] startOtp failed: $e");
-      return const EmailLoginResult(ok: false, error: "网络错误，请检查网络后重试");
+      return _networkFailure;
     }
+    final Map<String, dynamic>? data = _decodeJsonMap(res);
+    if (data == null) {
+      debugPrint(
+          "[EmailLoginApi] startOtp 非 JSON 响应（HTTP ${res.statusCode}），按服务端不可用处理");
+      return _serverUnavailable;
+    }
+    if (res.statusCode == 200 && data["ok"] == true) {
+      return EmailLoginResult(
+        ok: true,
+        retryAfterSeconds: data["resendAfterSeconds"] as int?,
+      );
+    }
+    return EmailLoginResult(
+      ok: false,
+      error: data["message"]?.toString() ?? "验证码发送失败，请稍后重试",
+      otpChannelDisabled: res.statusCode == 503,
+      retryAfterSeconds: data["retryAfterSeconds"] as int?,
+    );
   }
 
   /// 账号是否已注册（登录界面的分流依据）。
@@ -156,8 +183,9 @@ class EmailLoginApi {
     final String mail = email.trim().toLowerCase();
     final String otp = code?.trim() ?? "";
     final String deviceId = await InstallIdentity.instance.installId();
+    final http.Response res;
     try {
-      final http.Response res = await _client
+      res = await _client
           .post(
             Uri.parse("$_baseUrl/accounts/login"),
             headers: const <String, String>{"Content-Type": "application/json"},
@@ -171,27 +199,31 @@ class EmailLoginApi {
             }),
           )
           .timeout(_timeout);
-      final Map<String, dynamic> data =
-          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-      if (res.statusCode == 200 && data["ok"] == true) {
-        return EmailLoginResult(
-          ok: true,
-          accessToken: data["accessToken"]?.toString(),
-          accessTokenId: data["accessTokenId"]?.toString(),
-          deviceId: data["deviceId"]?.toString(),
-          accessTokenExpiresAt:
-              (data["accessTokenExpiresAt"] as num?)?.toInt() ?? 0,
-        );
-      }
-      return EmailLoginResult(
-        ok: false,
-        code: data["code"]?.toString(),
-        error: data["message"]?.toString() ?? "登录失败，请稍后重试",
-      );
     } catch (e) {
       debugPrint("[EmailLoginApi] login failed: $e");
-      return const EmailLoginResult(ok: false, error: "网络错误，请检查网络后重试");
+      return _networkFailure;
     }
+    final Map<String, dynamic>? data = _decodeJsonMap(res);
+    if (data == null) {
+      debugPrint(
+          "[EmailLoginApi] login 非 JSON 响应（HTTP ${res.statusCode}），按服务端不可用处理");
+      return _serverUnavailable;
+    }
+    if (res.statusCode == 200 && data["ok"] == true) {
+      return EmailLoginResult(
+        ok: true,
+        accessToken: data["accessToken"]?.toString(),
+        accessTokenId: data["accessTokenId"]?.toString(),
+        deviceId: data["deviceId"]?.toString(),
+        accessTokenExpiresAt:
+            (data["accessTokenExpiresAt"] as num?)?.toInt() ?? 0,
+      );
+    }
+    return EmailLoginResult(
+      ok: false,
+      code: data["code"]?.toString(),
+      error: data["message"]?.toString() ?? "登录失败，请稍后重试",
+    );
   }
 
   /// 注册（只注册，不登录已有账号）。
@@ -204,8 +236,9 @@ class EmailLoginApi {
     final String otp = code?.trim() ?? "";
     final String userName = name?.trim() ?? "";
     final String deviceId = await InstallIdentity.instance.installId();
+    final http.Response res;
     try {
-      final http.Response res = await _client
+      res = await _client
           .post(
             Uri.parse("$_baseUrl/accounts/register"),
             headers: const <String, String>{"Content-Type": "application/json"},
@@ -219,36 +252,40 @@ class EmailLoginApi {
             }),
           )
           .timeout(_timeout);
-      final Map<String, dynamic> data =
-          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-      if (res.statusCode == 200 && data["ok"] == true) {
-        return EmailLoginResult(
-          ok: true,
-          accessToken: data["accessToken"]?.toString(),
-          accessTokenId: data["accessTokenId"]?.toString(),
-          deviceId: data["deviceId"]?.toString(),
-          accessTokenExpiresAt:
-              (data["accessTokenExpiresAt"] as num?)?.toInt() ?? 0,
-        );
-      }
-      final String message = data["message"]?.toString() ?? "";
-      final String? code2 = data["code"]?.toString();
-      // 老服务端没有 code 字段：沿用文案识别，行为不倒退
-      if (code2 == "ACCOUNT_EXISTS" || message.contains("已存在")) {
-        return EmailLoginResult(
-          ok: false,
-          code: "ACCOUNT_EXISTS",
-          error: message.isNotEmpty ? message : "该邮箱已注册，请直接登录",
-        );
-      }
-      return EmailLoginResult(
-        ok: false,
-        code: code2,
-        error: message.isNotEmpty ? message : "注册失败，请稍后重试",
-      );
     } catch (e) {
       debugPrint("[EmailLoginApi] register failed: $e");
-      return const EmailLoginResult(ok: false, error: "网络错误，请检查网络后重试");
+      return _networkFailure;
     }
+    final Map<String, dynamic>? data = _decodeJsonMap(res);
+    if (data == null) {
+      debugPrint(
+          "[EmailLoginApi] register 非 JSON 响应（HTTP ${res.statusCode}），按服务端不可用处理");
+      return _serverUnavailable;
+    }
+    if (res.statusCode == 200 && data["ok"] == true) {
+      return EmailLoginResult(
+        ok: true,
+        accessToken: data["accessToken"]?.toString(),
+        accessTokenId: data["accessTokenId"]?.toString(),
+        deviceId: data["deviceId"]?.toString(),
+        accessTokenExpiresAt:
+            (data["accessTokenExpiresAt"] as num?)?.toInt() ?? 0,
+      );
+    }
+    final String message = data["message"]?.toString() ?? "";
+    final String? code2 = data["code"]?.toString();
+    // 老服务端没有 code 字段：沿用文案识别，行为不倒退
+    if (code2 == "ACCOUNT_EXISTS" || message.contains("已存在")) {
+      return EmailLoginResult(
+        ok: false,
+        code: "ACCOUNT_EXISTS",
+        error: message.isNotEmpty ? message : "该邮箱已注册，请直接登录",
+      );
+    }
+    return EmailLoginResult(
+      ok: false,
+      code: code2,
+      error: message.isNotEmpty ? message : "注册失败，请稍后重试",
+    );
   }
 }

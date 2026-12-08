@@ -16,6 +16,7 @@ import "../../core/vision/pick_gallery_vision.dart";
 import "../../core/vision/vision_image_compress.dart";
 import "../../core/vision/vision_wire_frame.dart";
 import "../gallery/album_page.dart";
+import "../gallery/device_album_cache.dart";
 import "auto_frame.dart";
 import "capture_pipeline.dart";
 import "camera_guidance_controller.dart";
@@ -56,7 +57,6 @@ class CameraGuidancePage extends StatefulWidget {
     this.plan,
     this.visionEngine,
     this.referenceImageBytes,
-    this.autoCapture = false,
   });
 
   /// Agent-provided shooting plan (docs §8.1). Null opens a normal camera.
@@ -65,11 +65,6 @@ class CameraGuidancePage extends StatefulWidget {
 
   /// Reference frame the agent wants the user to match (docs §9.3).
   final Uint8List? referenceImageBytes;
-
-  /// Fire the shutter by itself once the frame is aligned. Off by default:
-  /// the moment to press belongs to the person holding the phone, and the
-  /// camera only says "就是现在".
-  final bool autoCapture;
 
   static Future<List<VisionWireFrame>?> show(
     BuildContext context, {
@@ -127,6 +122,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   bool _openingCamera = false;
   int _cameraEpoch = 0;
   DeviceOrientation? _streamOrientation;
+
+  /// Rotation actually applied to the stream. Tracking is reset only when this
+  /// number changes — the orientation value itself flickers while the phone is
+  /// held near vertical, and resetting on each flip moved the ring by itself.
+  int? _streamRotation;
   bool _capturing = false;
   bool _flash = false;
   bool _delivered = false;
@@ -138,6 +138,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Completer<void>? _zoomSettled;
   final AutoZoomPolicy _zoomPolicy = AutoZoomPolicy();
   final ZoomConvergence _zoomConvergence = ZoomConvergence();
+
+  /// Identity of the framing the current zoom budget belongs to. The budget is
+  /// re-armed only when this changes; a dropped detection frame is not a new
+  /// framing and must not let the camera walk the zoom again.
+  String? _zoomKey;
   Timer? _zoomTimer;
   Timer? _recoveryTimer;
   DateTime? _lastReadyHaptic;
@@ -184,13 +189,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// Three-step coaching, shown once and never again.
   bool _showGuide = false;
 
-  /// Self-timer shutter. Off unless the caller asked for it: pressing the
-  /// button is the user's decision, and a camera that fires on its own with
-  /// no warning is a camera people stop trusting.
-  bool _autoShoot = false;
-  int _autoCountdown = 0;
-  Timer? _autoCountdownTimer;
-
   /// Held shutter. A burst is a burst of photos, not a judge of which is best:
   /// every frame is kept and grouped by session, the way a camera rolls.
   bool _bursting = false;
@@ -199,9 +197,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// Spoken coaching for assisted shoots (someone else holds the phone).
   bool _voiceOn = false;
   DateTime? _lastVoiceAt;
-
-  /// True while any shot is still being graded or written.
-  bool get _processing => _pending.any((PendingShot shot) => !shot.isSettled);
 
   /// A frame analysis good enough to drive the preview matrix. The numbers come
   /// from the same 384px frame the vision pipeline already converts.
@@ -261,7 +256,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _motionSubscription = _horizon.motion.listen(_guidance.submitMotion);
     _zoomTimer = Timer.periodic(
         const Duration(milliseconds: 80), (_) => unawaited(_tickAutoZoom()));
-    _autoShoot = widget.autoCapture;
     // The coach layer waits for the first frame, otherwise it covers the
     // permission dialog that is already on screen.
     unawaited(Future<void>.delayed(const Duration(milliseconds: 700), () async {
@@ -290,16 +284,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Future<void> _loadGalleryThumb() async {
     try {
       if (!await _saver.ensurePermission()) return;
-      final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
-        type: RequestType.image,
-        onlyAll: true,
-      );
-      if (paths.isEmpty) return;
-      final List<AssetEntity> latest =
-          await paths.first.getAssetListPaged(page: 0, size: 1);
-      if (latest.isEmpty) return;
-      final Uint8List? thumb = await latest.first.thumbnailDataWithSize(
-        const ThumbnailSize(240, 240),
+      final AssetEntity? latest =
+          await DeviceAlbumCache.instance.latest();
+      if (latest == null) return;
+      final Uint8List? thumb = await DeviceAlbumCache.instance.thumb(
+        latest,
+        size: 240,
         quality: 82,
       );
       if (!mounted || thumb == null) return;
@@ -367,9 +357,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     final int epoch = _cameraEpoch;
     _guidance.resetTracking();
     _zoomPolicy.reset();
+    _zoomConvergence.reset();
+    _zoomKey = null;
     _guidance.mirrorPreview = defaultTargetPlatform != TargetPlatform.iOS &&
         description.lensDirection == CameraLensDirection.front;
     _streamOrientation = null;
+    _streamRotation = null;
     _syncVisionRotation(description);
     final FlutterCameraController camera = await _createCamera(description);
     if (!mounted || epoch != _cameraEpoch) {
@@ -500,17 +493,26 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         camera.value.lockedCaptureOrientation ?? camera.value.deviceOrientation;
     if (_streamOrientation != orientation) {
       _streamOrientation = orientation;
+      _horizon.setOrientation(orientationDegrees(orientation) * math.pi / 180);
+    }
+    // Only a real rotation change invalidates the aim lock. The camera plugin
+    // reports orientation values that flicker while a phone is held near
+    // vertical; resetting tracking on each flip was moving the ring by itself.
+    final int rotation = cameraFrameRotation(
+      ios: defaultTargetPlatform == TargetPlatform.iOS,
+      front: camera.description.lensDirection == CameraLensDirection.front,
+      sensorOrientation: camera.description.sensorOrientation,
+      orientation: orientation,
+    );
+    if (_streamRotation != rotation) {
+      _streamRotation = rotation;
       _guidance.resetTracking();
       _zoomPolicy.reset();
-      _horizon.setOrientation(orientationDegrees(orientation) * math.pi / 180);
+      _zoomConvergence.reset();
+      _zoomKey = null;
       final RealtimeVisionEngine engine = _guidance.visionEngine;
       if (engine is MediaPipeVisionEngine) {
-        engine.rotationDegrees = cameraFrameRotation(
-            ios: defaultTargetPlatform == TargetPlatform.iOS,
-            front:
-                camera.description.lensDirection == CameraLensDirection.front,
-            sensorOrientation: camera.description.sensorOrientation,
-            orientation: orientation);
+        engine.rotationDegrees = rotation;
         engine.resetObservations();
       }
     }
@@ -519,8 +521,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   Future<void> _closeCamera() async {
     _cameraEpoch++;
-    _autoCountdownTimer?.cancel();
-    _autoCountdownTimer = null;
     _zoomPolicy.reset();
     _guidance.resetTracking();
     final FlutterCameraController? camera = _camera;
@@ -600,18 +600,26 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Future<void> _tickAutoZoom() async {
     if (!mounted || _camera == null || _capturing || _zoomBusy) return;
     final CameraGuidanceState state = _guidance.state;
-    if (!_guidance.isActivelyGuiding ||
-        !_canZoom ||
-        !state.trackingFresh ||
-        _showFilmDrawer ||
-        state.stale) {
-      _zoomConvergence.reset();
+    if (!_guidance.isActivelyGuiding || !_canZoom || _showFilmDrawer) {
       return;
     }
-    // Once the frame is aligned the focal length is frozen: this is the bug
-    // that made the picture "drift" while the user was trying to hold still.
+    // The three-step budget belongs to one framing target. It is re-armed
+    // exactly when the scene, the step or the locked ring changes — never on a
+    // dropped frame, a stale tick or a drawer open. Resetting on those was
+    // what made the picture keep zooming in small steps forever.
+    final String key =
+        "${state.sceneType.name}|${state.stepIndex}|${state.targetRect}";
+    if (key != _zoomKey) {
+      _zoomKey = key;
+      _zoomConvergence.reset();
+    }
+    // A detection gap is not a new framing: stop nudging, keep the lock.
+    if (!state.trackingFresh || state.stale) return;
+    // Once the framing fits, the focal length is frozen: this is the bug that
+    // made the picture "drift" while the user was trying to hold still. The
+    // ring being aligned is not enough here — a small subject still needs the
+    // lens to converge before its centre is a meaningful target.
     if (state.alignment?.isAligned == true ||
-        state.status == CameraGuidanceStatus.aligned ||
         state.status == CameraGuidanceStatus.ready) {
       return;
     }
@@ -650,6 +658,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _capturing = true;
     _zoomPolicy.reset();
     _zoomConvergence.reset();
+    _zoomKey = null;
     // Freeze the look now: the photo must match what the user saw at this
     // instant, even if the scene finishes changing while it is processed.
     final LookSnapshot look = _lookSnapshot;
@@ -846,12 +855,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
             now.difference(_lastReadyHaptic!) > const Duration(seconds: 3))) {
       unawaited(HapticFeedback.selectionClick());
       _lastReadyHaptic = now;
-      _speak("就这样，别动");
+      _speak("就是现在，按快门");
     }
     _wasReady = ready;
     _syncLookPreview(state, now);
     _syncLookRecommendation(state);
-    _syncAutoCapture(ready);
   }
 
   /// The preview runs on the same numbers the shot will use. Recomputing the
@@ -910,49 +918,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _lookChosen = _lookChosen || chosen;
     });
     _showToast(look.name, "已应用到画面");
-  }
-
-  /// The whole point of the assistant is that the user can hold the phone up
-  /// and let it finish the shot. Once recognition reports a stable, aligned
-  /// frame the shutter counts down in the open, then fires.
-  void _syncAutoCapture(bool ready) {
-    final FlutterCameraController? camera = _camera;
-    final bool armed = _autoShoot &&
-        ready &&
-        !_delivered &&
-        !_capturing &&
-        !_bursting &&
-        !_processing &&
-        !_zoomBusy &&
-        camera != null &&
-        camera.value.isInitialized;
-    if (!armed) {
-      _cancelCountdown();
-      return;
-    }
-    if (_autoCountdownTimer != null) return;
-    setState(() => _autoCountdown = 3);
-    _speak("三秒后自动拍摄");
-    _autoCountdownTimer =
-        Timer.periodic(const Duration(seconds: 1), (Timer timer) {
-      if (!mounted || !_guidance.state.guidanceReady) {
-        _cancelCountdown();
-        return;
-      }
-      final int next = _autoCountdown - 1;
-      if (next <= 0) {
-        _cancelCountdown();
-        unawaited(_takePhoto());
-        return;
-      }
-      setState(() => _autoCountdown = next);
-    });
-  }
-
-  void _cancelCountdown() {
-    _autoCountdownTimer?.cancel();
-    _autoCountdownTimer = null;
-    if (_autoCountdown != 0 && mounted) setState(() => _autoCountdown = 0);
   }
 
   /// Holding the shutter rolls frames. Every frame is kept: silently throwing
@@ -1078,7 +1043,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 _buildLookBubble(),
                 _buildFilmDrawer(),
                 _buildShotStrip(),
-                _buildAutoCountdown(),
                 ListenableBuilder(
                     listenable: _guidance,
                     builder: (_, __) => _buildBottom(_guidance.state)),
@@ -1099,13 +1063,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   ) {
     final Size frame = _frameSize(camera);
     return LayoutBuilder(builder: (_, BoxConstraints constraints) {
-      // The alignment test measures against the same surface the ring is drawn
-      // on, so "inside the ring" and "aligned" cannot disagree.
-      _guidance.setViewport(constraints.biggest);
       // Cover, not contain: the viewfinder always fills the phone. The frame
       // box keeps its real aspect ratio and simply overflows the screen.
       final Size fitted =
           applyBoxFit(BoxFit.cover, frame, constraints.biggest).destination;
+      // The alignment test must measure the same surface the overlay paints on
+      // — that is [fitted], not the cropped viewport. Passing the visible box
+      // made the drawn ring and the judgement ring two different circles.
+      _guidance.setViewport(fitted);
       return Stack(
         fit: StackFit.expand,
         clipBehavior: Clip.hardEdge,
@@ -1595,39 +1560,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  /// The self-timer, drawn over the shutter as a plain number. It is the only
-  /// thing added to the screen while it runs.
-  Widget _buildAutoCountdown() {
-    if (_autoCountdown <= 0) return const SizedBox.shrink();
-    return Positioned(
-      left: 0,
-      right: 0,
-      bottom: _showFilmDrawer ? FilmDrawer.height + 96 : 100,
-      child: IgnorePointer(
-        child: Center(
-          child: Container(
-            width: 54,
-            height: 54,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.black.withValues(alpha: 0.44),
-              border: Border.all(color: _accent, width: 2),
-            ),
-            child: Text(
-              "$_autoCountdown",
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 24,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Future<void> _openShot(int index) async {
     if (index < 0 || index >= _shots.length) return;
     final bool changed = await showModalBottomSheet<bool>(
@@ -1721,10 +1653,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     final bool ready = state.guidanceReady;
     final bool holding = state.status == CameraGuidanceStatus.aligned;
     final double progress = (state.stabilityProgress).clamp(0.0, 1.0);
-    // Two rings, two meanings: the inner one is how close the frame is to
-    // "now", the outer one is the self-timer counting down.
-    final double countdownProgress =
-        _autoCountdown > 0 ? (_autoCountdown / 3).clamp(0.0, 1.0) : 0;
+    // The inner ring fills while the frame settles; once it closes the button
+    // lights up. The shot itself is always a tap: no camera fires on its own.
     return GestureDetector(
       onTap: enabled ? () => unawaited(_takePhoto()) : null,
       onLongPressStart: enabled
@@ -1742,18 +1672,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         child: Stack(
           alignment: Alignment.center,
           children: <Widget>[
-            if (_autoCountdown > 0)
-              SizedBox(
-                width: 86,
-                height: 86,
-                child: CircularProgressIndicator(
-                  value: countdownProgress,
-                  strokeWidth: 3,
-                  strokeCap: StrokeCap.round,
-                  backgroundColor: Colors.white.withValues(alpha: 0.16),
-                  color: _accent,
-                ),
-              ),
             if (ready || holding)
               SizedBox(
                 width: 78,
@@ -1784,7 +1702,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 ),
               ),
             ),
-            if (ready && _autoCountdown <= 0)
+            if (ready)
               Container(
                 width: 54,
                 height: 54,
@@ -1868,7 +1786,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _focusTimer?.cancel();
     _toastTimer?.cancel();
     _zoomTimer?.cancel();
-    _autoCountdownTimer?.cancel();
     _bursting = false;
     _recoveryTimer?.cancel();
     _bubbleTimer?.cancel();

@@ -6,9 +6,11 @@
 //   bills   账单汇总 + 本月条目（bill-parcel-ledger；主动记账）
 //   monthly 「{月份}小结」月报（PRD §9 钱的月报；客户端顶部账单汇总卡 + 明细页）
 //   parcels 快递汇总 + 待取件列表（同台账；快递聚合，待取件排前）
-//   mail    邮件流最近要事（跨源采集库 mail 流；low 信号不进动态页）
+//   mail    邮件流最近要事（跨源采集库 mail 流；7 天窗口，low 信号/验证码不进）
 //   sms     短信要事（跨源采集库 sms 流；验证码/广告/寒暄在入口挡掉，
 //           账单快递不重复展示——它们已有 bills / parcels 卡）
+//   shopping 购物/物流通知（手机通知捕捉派生的 shopping 流；与快递卡按
+//           取件码/运单号去重，避免同一件事出现两次）
 //
 // **提醒不属于这里**（2026-11-30 定调）：提醒/待办的展示面是日程页，动态页只放
 // 系统从外部世界观察到的东西（账单、快递、邮件要事）。此前那段 alerts
@@ -218,6 +220,48 @@ function pickMailSignal(s: Record<string, unknown>): {
 /** 短信要事窗口：只展示最近 7 天，避免首次同步把几个月前的历史全翻出来 */
 const SMS_DYNAMICS_WINDOW_MS = 7 * 24 * 60 * 60_000;
 
+/** 邮件要事窗口：与 mail 流 7 天保留期对齐（source-store STREAM_RETENTION_DEFAULTS） */
+const MAIL_DYNAMICS_WINDOW_MS = 7 * 24 * 60 * 60_000;
+
+/** 购物/物流通知窗口：订单状态是时效信息，跟全局 3 天保留期同口径 */
+const SHOPPING_DYNAMICS_WINDOW_MS = 3 * 24 * 60 * 60_000;
+
+/**
+ * 购物/物流通知（2026-12-08）→ 动态页轻量形状。
+ * 数据源是手机通知捕捉派生的 shopping 流（proactivity/shopping-signal.ts，
+ * 美团/饿了么/快递物流状态）。与快递卡去重：正文带已有取件码/运单号的条目
+ * 不再重复展示——那件事已经由 parcels 卡承载。
+ */
+function pickShoppingSignals(
+  signals: Array<Record<string, unknown>>,
+  parcelTokens: Set<string>,
+  limit: number,
+): Array<{ at: number; platform: string; title: string; text: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ at: number; platform: string; title: string; text: string }> = [];
+  for (const s of signals) {
+    if (out.length >= limit) break;
+    const payload = (s.payload ?? {}) as Record<string, unknown>;
+    const platform = String(payload.platform ?? "").trim();
+    const title = String(payload.title ?? "").trim() || platform || "购物通知";
+    const text = String(payload.text ?? s.delta ?? "").replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    let duplicate = false;
+    for (const token of parcelTokens) {
+      if (token && text.includes(token)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    const key = `${title}|${text.slice(0, 60)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ at: Number(s.at ?? 0), platform, title, text: text.slice(0, 160) });
+  }
+  return out;
+}
+
 /**
  * 从跨源库的 sms 流挑出「动态要事」：
  *   - 只认真实短信记录（同步元数据、权限记录不算），排除已发送；
@@ -263,6 +307,7 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
     const days = clampInt(query.days, 30, 1, 90);
     const limit = clampInt(query.limit, 8, 1, 50);
+    const now = Date.now();
 
     // —— 账单 / 快递（同一台账，summary 内已按窗口聚合）——
     const ledger = deps.billParcelLedger;
@@ -282,19 +327,44 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
 
     // —— 提醒 / 足迹 ——（已删：提醒归日程页，动态页不再承载）
 
-    // —— 邮件要事：low 信号不进动态页 ——
-    const mailSignals = deps.sourceStore?.byStream("mail", { actorId, limit: limit * 3 }) ?? [];
+    // —— 邮件要事：走持久查询（不是共享内存热窗口），7 天窗口内 low/验证码不进 ——
+    // 之前的 byStream 只读 2000 条共享 FIFO：邮件会被高频消息挤出窗口，重启后
+    // 只剩启动加载的 3 天——这就是「邮件卡突然不见了」的根因。
+    const mailSignals =
+      deps.sourceStore?.queryStream("mail", {
+        actorId,
+        since: now - MAIL_DYNAMICS_WINDOW_MS,
+        limit: Math.max(limit * 3, 60),
+      }) ?? [];
 
     // —— 短信要事（2026-12-03）：不只快递/账单，其他有用短信也动态捕捉 ——
     // 走持久化查询（重启后仍可看），垃圾短信在这里挡掉。
     const smsSignals =
       deps.sourceStore?.queryStream("sms", {
         actorId,
-        since: Date.now() - SMS_DYNAMICS_WINDOW_MS,
+        since: now - SMS_DYNAMICS_WINDOW_MS,
         // 多取一些再过滤：垃圾短信占比可能很高，取太少会让有用短信被挤出窗口
         limit: Math.max(limit * 8, 120),
       }) ?? [];
     const smsRecent = pickSmsSignals(smsSignals as Array<Record<string, unknown>>, limit);
+
+    // —— 购物/物流通知（2026-12-08）：手机通知捕捉已派生的 shopping 流 ——
+    const shoppingSignals =
+      deps.sourceStore?.queryStream("shopping", {
+        actorId,
+        since: now - SHOPPING_DYNAMICS_WINDOW_MS,
+        limit: Math.max(limit * 4, 40),
+      }) ?? [];
+    const parcelTokens = new Set<string>();
+    for (const e of parcelEntries) {
+      if (e.pickupCode) parcelTokens.add(e.pickupCode);
+      if (e.trackingNo) parcelTokens.add(e.trackingNo);
+    }
+    const shoppingRecent = pickShoppingSignals(
+      shoppingSignals as Array<Record<string, unknown>>,
+      parcelTokens,
+      limit,
+    );
 
     // §9 钱的月报：先算出来，下面 bills.recent 与它**同窗**（同一个月、同一口径）。
     // 台账缺失时给 null 而不是零值——客户端据此退回窗口合计口径，不显示一排 0。
@@ -366,6 +436,10 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
           .filter((s) => !isOtpSignal(s as Record<string, unknown>))
           .slice(0, limit)
           .map((s) => pickMailSignal(s as Record<string, unknown>)),
+      },
+      shopping: {
+        count: shoppingRecent.length,
+        recent: shoppingRecent,
       },
       sms: {
         count: smsRecent.length,

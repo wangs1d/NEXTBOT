@@ -1046,7 +1046,10 @@ export async function createAppServices(
   app.addHook("onClose", () => emailSmsService.close());
   // 邮箱所有权验证码（OTP）：注册/登录前向自报邮箱发码证明所有权；
   // 凭据复用 emailSmsService 的 OUTBOUND_SMTP_*（未配置时 OTP 闸不生效）。
+  // 状态落盘（data/email-otp.json）并在启动时恢复：重启不能把用户已收到的
+  // 验证码一起作废（2026-12-08 线上：发码 3 秒后重启，登录被判验证码失效）。
   const emailOtpService = new EmailOtpService();
+  await emailOtpService.load();
   // 初始化媒体音乐服务（搜索 + WS 推送播放控制事件）。
   // 登录音源（2026-09-18）：注入浏览器会话库——用户导入 music.163.com Cookie 并授权后，
   // 播放 URL 解析带用户身份（VIP 曲目用其会员权益）；无会话自动回退匿名。

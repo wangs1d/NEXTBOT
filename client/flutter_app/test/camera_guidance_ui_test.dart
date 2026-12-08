@@ -271,7 +271,7 @@ void main() {
           find.text(state.zoomAdjusting
               ? "正在自动调整取景"
               : state.guidanceReady
-                  ? "就是现在"
+                  ? "就是现在，按快门"
                   : "对准你想拍的画面"),
           findsOneWidget);
       expect(tester.takeException(), isNull);

@@ -1,6 +1,6 @@
 import "dart:async";
 import "dart:convert";
-import "dart:io" show Directory, File, FileMode;
+import "dart:io" show Directory, File, FileMode, Platform;
 
 import "package:flutter/foundation.dart" show debugPrint, kDebugMode;
 import "package:http/http.dart" as http;
@@ -8,6 +8,37 @@ import "package:package_info_plus/package_info_plus.dart";
 
 import "../config/api_config.dart";
 import "./nb_http.dart";
+
+/// 差量补丁：把「客户端当前版本」的安装包逐字节还原成最新安装包。
+/// [baseSize] = 旧包字节数（0 = 服务端未提供，客户端只按实际文件校验）。
+class ClientDeltaPatch {
+  const ClientDeltaPatch({
+    required this.url,
+    required this.size,
+    required this.sha256,
+    this.baseSize = 0,
+  });
+
+  final String url;
+  final int size;
+  final String sha256;
+  final int baseSize;
+
+  static ClientDeltaPatch? fromJson(Object? raw) {
+    if (raw is! Map<String, dynamic>) return null;
+    final String url = raw["url"]?.toString() ?? "";
+    final String sha = raw["sha256"]?.toString() ?? "";
+    final num? size = raw["size"] is num ? raw["size"] as num : null;
+    if (url.isEmpty || sha.isEmpty || size == null || size <= 0) return null;
+    final num? baseSize = raw["baseSize"] is num ? raw["baseSize"] as num : null;
+    return ClientDeltaPatch(
+      url: url,
+      size: size.toInt(),
+      sha256: sha,
+      baseSize: baseSize?.toInt() ?? 0,
+    );
+  }
+}
 
 /// 服务端 `GET /api/client/manifest` 下发的客户端版本清单。
 ///
@@ -21,6 +52,8 @@ class ClientManifest {
     required this.url,
     required this.notes,
     required this.channel,
+    this.sha256 = "",
+    this.patches = const <String, ClientDeltaPatch>{},
   });
 
   final String latest;
@@ -29,13 +62,32 @@ class ClientManifest {
   final String notes;
   final String channel;
 
-  factory ClientManifest.fromJson(Map<String, dynamic> json) => ClientManifest(
-        latest: json["latest"]?.toString() ?? "",
-        minVersion: json["minVersion"]?.toString() ?? "",
-        url: json["url"]?.toString() ?? "",
-        notes: json["notes"]?.toString() ?? "",
-        channel: json["channel"]?.toString() ?? "byok",
-      );
+  /// 最新安装包 sha256（空 = 不校验）
+  final String sha256;
+
+  /// 差量补丁表：键 = 客户端当前版本（无键 = 该版本只能全量下载）
+  final Map<String, ClientDeltaPatch> patches;
+
+  factory ClientManifest.fromJson(Map<String, dynamic> json) {
+    final Map<String, ClientDeltaPatch> patches = <String, ClientDeltaPatch>{};
+    final Object? rawPatches = json["patches"];
+    if (rawPatches is Map) {
+      for (final MapEntry<Object?, Object?> e in rawPatches.entries) {
+        final ClientDeltaPatch? p = ClientDeltaPatch.fromJson(e.value);
+        final String key = e.key?.toString().trim() ?? "";
+        if (p != null && key.isNotEmpty) patches[key] = p;
+      }
+    }
+    return ClientManifest(
+      latest: json["latest"]?.toString() ?? "",
+      minVersion: json["minVersion"]?.toString() ?? "",
+      url: json["url"]?.toString() ?? "",
+      notes: json["notes"]?.toString() ?? "",
+      channel: json["channel"]?.toString() ?? "byok",
+      sha256: json["sha256"]?.toString() ?? "",
+      patches: patches,
+    );
+  }
 }
 
 enum ClientUpdateStatus { upToDate, optionalUpdate, forcedUpdate }
@@ -151,10 +203,15 @@ Future<ClientUpdateCheckResult?> _checkClientUpdateUncached() async {
   }
   try {
     final Stopwatch httpSw = Stopwatch()..start();
+    // 发行版双清单：服务端按 ?edition= 读 client-manifest.<edition>.json（缺失回落主文件）。
+    // 平台清单（2026-12-08）：安卓带 ?platform=android 读 client-manifest.android.json
+    // ——桌面装 .exe、安卓装 .apk，下载地址不能共用；平台文件缺失时服务端返回空
+    // url，客户端按"已最新"处理，不会被引到错误的安装包。
+    final String platformQuery =
+        Platform.isAndroid ? "&platform=android" : "";
     final http.Response res = await _updateHttpClient
-        // 发行版双清单：服务端按 ?edition= 读 client-manifest.<edition>.json（缺失回落主文件）
         .get(Uri.parse(
-            "${ApiConfig.updateManifestUrl}/api/client/manifest?edition=${ApiConfig.edition}"))
+            "${ApiConfig.updateManifestUrl}/api/client/manifest?edition=${ApiConfig.edition}$platformQuery"))
         .timeout(const Duration(seconds: 3));
     updateCheckTrace("http done code=${res.statusCode} in ${httpSw.elapsedMilliseconds}ms url=${Uri.parse("${ApiConfig.updateManifestUrl}/api/client/manifest").host}");
     if (res.statusCode != 200) return null;

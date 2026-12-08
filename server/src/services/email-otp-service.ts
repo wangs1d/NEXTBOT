@@ -1,4 +1,9 @@
 import { randomInt } from "crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { getDataDir } from "../config/data-dir.js";
+import { writeJsonAtomic } from "../storage/atomic-json.js";
 
 /**
  * 邮箱所有权验证码（OTP）：注册/登录前向用户自报的邮箱发验证码，
@@ -8,8 +13,14 @@ import { randomInt } from "crypto";
  * 这里的邮箱是用户自己填的外部真实邮箱，验证码通过 {@link EmailSmsService}
  * 的 SMTP 通道发出（OUTBOUND_SMTP_* 凭据齐备才启用）。
  *
- * 存储为进程内存（验证码 TTL 10 分钟，重启清空 = 重新走一次发码即可，
- * 不值得为瞬时状态落盘）；限频防两种滥用：
+ * 存储：签发/校验状态原子落盘到 data/email-otp.json（可用 `EMAIL_OTP_FILE`
+ * 覆盖路径），启动时由装配层 `load()` 恢复。此前是纯内存态，服务重启（发版、
+ * systemctl restart）会把用户已经收到的验证码一起抹掉——真机 login 随即
+ * 被判 OTP_INVALID，看起来像「验证码刚发就过期」（2026-12-08 线上实证：
+ * 01:37:55 发码，01:37:58 重启，01:40 登录报验证码失效）。
+ *
+ * 落盘的是 6 位一次性码与限频时间戳，TTL 10 分钟；data 目录本身是服务端
+ * 私有目录，不对外暴露。限频状态同样持久化，否则重启等于给爆破/轰炸清零：
  * - 拿我们的 SMTP 通道当垃圾邮件跳板（对任意邮箱狂发）；
  * - 对同一邮箱验证码爆破（尝试次数封顶）。
  */
@@ -39,9 +50,68 @@ export type OtpIssueResult =
   | { ok: true; /** 重发冷却秒数（前端倒计时用） */ resendAfterSeconds: number; ttlMinutes: number }
   | { ok: false; error: string; retryAfterSeconds?: number };
 
+interface EmailOtpFileShape {
+  version: 1;
+  byEmail: Record<string, EmailOtpRecord>;
+  ipSends: Record<string, number[]>;
+}
+
 export class EmailOtpService {
   private readonly byEmail = new Map<string, EmailOtpRecord>();
   private readonly ipSends = new Map<string, number[]>();
+  /** 串行化落盘：并发写同一文件会互相覆盖，队列保证「最后一次快照」胜出。 */
+  private persistChain: Promise<void> = Promise.resolve();
+
+  private get persistPath(): string {
+    const override = process.env.EMAIL_OTP_FILE?.trim();
+    return override && override.length > 0 ? override : join(getDataDir(), "email-otp.json");
+  }
+
+  /**
+   * 启动时恢复签发状态（装配层在 new 之后调用一次）。
+   * 文件缺失 = 全新部署；解析失败只告警并继续空载，不阻断启动。
+   */
+  async load(): Promise<void> {
+    try {
+      const raw = await readFile(this.persistPath, "utf8");
+      const data = JSON.parse(raw) as EmailOtpFileShape;
+      for (const [email, rec] of Object.entries(data.byEmail ?? {})) {
+        if (!rec || typeof rec.code !== "string" || typeof rec.expiresAt !== "number") continue;
+        this.byEmail.set(EmailOtpService.normalize(email), {
+          code: rec.code,
+          expiresAt: rec.expiresAt,
+          attempts: Number.isFinite(rec.attempts) ? rec.attempts : 0,
+          sentAt: Array.isArray(rec.sentAt) ? rec.sentAt.filter((t) => typeof t === "number") : [],
+        });
+      }
+      for (const [ip, stamps] of Object.entries(data.ipSends ?? {})) {
+        if (Array.isArray(stamps)) this.ipSends.set(ip, stamps.filter((t) => typeof t === "number"));
+      }
+      // 启动即清理过期码/过期限频窗口（顺带把清理结果写回）。
+      this.prune();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return;
+      console.warn("[email-otp] 恢复验证码状态失败（按空载继续）:", e);
+    }
+  }
+
+  /** 把当前状态排进落盘队列；失败只告警——发码/校验不能因磁盘问题被阻断。 */
+  private persist(): void {
+    const snapshot: EmailOtpFileShape = {
+      version: 1,
+      byEmail: Object.fromEntries(this.byEmail),
+      ipSends: Object.fromEntries(this.ipSends),
+    };
+    // 路径与快照都在入队时固定：队列里的回调晚些执行时，环境已可能变化
+    // （测试切 EMAIL_OTP_FILE），现场取值会写到错误的文件。
+    const path = this.persistPath;
+    this.persistChain = this.persistChain
+      .then(() => writeJsonAtomic(path, snapshot))
+      .catch((e) => {
+        console.warn("[email-otp] 落盘验证码状态失败:", e);
+      });
+  }
 
   /** 邮箱归一：与账号主键同一套小写规则。 */
   static normalize(email: string): string {
@@ -50,14 +120,24 @@ export class EmailOtpService {
 
   private prune(): void {
     const now = Date.now();
+    let changed = false;
     for (const [k, rec] of this.byEmail) {
-      if (now > rec.expiresAt) this.byEmail.delete(k);
+      if (now > rec.expiresAt) {
+        this.byEmail.delete(k);
+        changed = true;
+      }
     }
     for (const [k, stamps] of this.ipSends) {
       const alive = stamps.filter((t) => now - t < 3_600_000);
-      if (alive.length === 0) this.ipSends.delete(k);
-      else this.ipSends.set(k, alive);
+      if (alive.length === 0) {
+        this.ipSends.delete(k);
+        changed = true;
+      } else if (alive.length !== stamps.length) {
+        this.ipSends.set(k, alive);
+        changed = true;
+      }
     }
+    if (changed) this.persist();
   }
 
   /**
@@ -122,6 +202,8 @@ export class EmailOtpService {
     if (opts.ip) {
       this.ipSends.set(opts.ip, [...(this.ipSends.get(opts.ip) ?? []), now]);
     }
+    // 先把码落盘再投递：进程在发信后、响应前重启时，用户收到的码仍然有效。
+    this.persist();
 
     // 投递失败时回滚本次冷却：否则用户看到「发送失败」后重试会被 429 拦住，
     // 或后台投递失败但客户端已收到 200、60 秒内无法重发。
@@ -139,6 +221,7 @@ export class EmailOtpService {
           else this.ipSends.set(opts.ip, remain);
         }
       }
+      this.persist();
     };
     const delivery = Promise.resolve().then(() => opts.deliver(email, code));
     if (opts.background) {
@@ -172,26 +255,29 @@ export class EmailOtpService {
     const email = EmailOtpService.normalize(rawEmail);
     const rec = this.byEmail.get(email);
     if (!rec) return false;
+    let ok = false;
     if (Date.now() > rec.expiresAt) {
       this.byEmail.delete(email);
-      return false;
-    }
-    if (rec.attempts >= MAX_VERIFY_ATTEMPTS) {
+    } else if (rec.attempts >= MAX_VERIFY_ATTEMPTS) {
       this.byEmail.delete(email);
-      return false;
+    } else {
+      rec.attempts += 1;
+      ok = rec.code === code.trim();
+      if (!ok) {
+        if (rec.attempts >= MAX_VERIFY_ATTEMPTS) this.byEmail.delete(email);
+      } else if (opts.consume) {
+        this.byEmail.delete(email);
+      }
     }
-    rec.attempts += 1;
-    if (rec.code !== code.trim()) {
-      if (rec.attempts >= MAX_VERIFY_ATTEMPTS) this.byEmail.delete(email);
-      return false;
-    }
-    if (opts.consume) this.byEmail.delete(email);
-    return true;
+    // 尝试次数/作废都要落盘：重启后不能把「已用掉或已封顶」的码复活。
+    this.persist();
+    return ok;
   }
 
   /** 验证通过后作废（一次性语义；配合 verify({consume:false}) 使用）。 */
   consume(rawEmail: string): void {
     this.byEmail.delete(EmailOtpService.normalize(rawEmail));
+    this.persist();
   }
 
   /** 测试钩子：直读当前码（仅供单测/探针，生产路由不暴露）。 */

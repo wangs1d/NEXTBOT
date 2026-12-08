@@ -4,8 +4,8 @@ import "package:flutter/material.dart";
 
 import "mobile_theme.dart";
 
-/// 顶栏文字字体：与侧边栏统一使用 HarmonyOS Sans SC。
-const String kMobileTopBarFontFamily = "HarmonyOS Sans SC";
+/// 顶栏文字字体：与应用全局统一 MiSans。
+const String kMobileTopBarFontFamily = "MiSans";
 
 /// 手机端顶栏 agent 名字（独立组件，带框胶囊）。
 ///

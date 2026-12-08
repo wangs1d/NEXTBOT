@@ -52,7 +52,10 @@ class CameraGuidanceController extends ChangeNotifier {
       status: CameraGuidanceStatus.initializing,
       stepCount: plan?.steps.length ?? 1,
       targetRect: first?.targetRect ?? CameraGuidanceState.defaultTargetRect,
-      showTargetGuide: first != null,
+      // The aim ring is part of the assisted camera itself, not something
+      // that waits for a detection: the user must see the target before
+      // anything is recognised, otherwise the feature looks unwired.
+      showTargetGuide: true,
     );
   }
 
@@ -96,22 +99,41 @@ class CameraGuidanceController extends ChangeNotifier {
   PhotoScene? _candidateScene;
   DateTime? _candidateSceneAt;
   double _motion = 0;
+  DateTime? _movingSince;
   bool _zoomAdjusting = false;
   int _generation = 0;
   Duration _adaptiveInterval = Duration.zero;
   DateTime? _lastResultAt;
   Timer? _watchdog;
   Rect? _smoothedRect;
+
+  /// The ring's centre, locked after a few confirmed subject frames. It is
+  /// deliberately held across scene re-classification: a point the user is
+  /// aiming at must not move just because the classifier changed its mind.
+  Rect? _lockedTarget;
+  CompositionKind? _lockedKind;
+  String _lockedTitle = "";
+  int _subjectFrames = 0;
+
+  /// Lock on the first subject frame. Waiting for three frames let the ring
+  /// hop between scene compositions while the user was already aiming; a
+  /// point that appears once and then never moves is what "aim here" means.
+  static const int _lockFrames = 1;
+
   bool mirrorPreview = false;
-  bool get isDeviceMoving => _motion >= 0.35;
+
+  /// Smoothed gyro motion, 0..1. A single sample never decides anything: hand
+  /// tremor produces spikes, and gating the shutter on those spikes is what
+  /// made the assisted shot unfireable.
+  static const double _motionCutoff = 0.45;
+  static const Duration _motionHold = Duration(milliseconds: 200);
+
+  bool get isDeviceMoving => _motion >= _motionCutoff;
 
   /// Preview surface size, in logical pixels. The alignment test and the drawn
   /// ring share this, so "inside the ring" and "aligned" are the same thing.
   Size viewport = Size.zero;
 
-  /// A subject has been seen at least once this scene: the guide stays on
-  /// screen from then on, even through dropped frames.
-  bool _anchored = false;
   bool _wasAligned = false;
   bool _stale = false;
   bool _zoomBusy = false;
@@ -142,10 +164,20 @@ class CameraGuidanceController extends ChangeNotifier {
 
   void submitMotion(double value) {
     if (_disposed || !value.isFinite) return;
-    _motion = value.clamp(0.0, 1.0);
-    if (isDeviceMoving &&
-        (_state.guidanceReady ||
-            _state.status == CameraGuidanceStatus.aligned)) {
+    final double sample = value.clamp(0.0, 1.0);
+    // Exponential smoothing: one accelerometer spike is noise, not a shake.
+    _motion = _motion == 0 ? sample : _motion * 0.65 + sample * 0.35;
+    final DateTime now = _now();
+    if (!isDeviceMoving) {
+      _movingSince = null;
+      return;
+    }
+    // Even a real shake has to persist before it cancels a hold. A user
+    // holding a phone is never perfectly still at the gyro's resolution.
+    _movingSince ??= now;
+    if (now.difference(_movingSince!) < _motionHold) return;
+    if (_state.guidanceReady ||
+        _state.status == CameraGuidanceStatus.aligned) {
       stabilityTracker.reset();
       _setState(_state.copyWith(
           status: CameraGuidanceStatus.moving, stabilityProgress: 0));
@@ -166,12 +198,16 @@ class CameraGuidanceController extends ChangeNotifier {
     if (_disposed) return;
     _generation++;
     _smoothedRect = null;
+    _lockedTarget = null;
+    _lockedKind = null;
+    _lockedTitle = "";
+    _subjectFrames = 0;
     _lastSubjectSeenAt = null;
     _lastResultAt = null;
     _lastAnalyzedAt = null;
     _zoomAdjusting = false;
-    _anchored = false;
     _wasAligned = false;
+    _movingSince = null;
     _stale = false;
     _zoomBusy = false;
     _sceneType = PhotoScene.unknown;
@@ -191,7 +227,7 @@ class CameraGuidanceController extends ChangeNotifier {
         compositionTitle: "正在观察画面",
         clearScene: true,
         clearPose: true,
-        showTargetGuide: currentStep != null,
+        showTargetGuide: true,
         zoomAdjusting: false,
         stabilityProgress: 0,
         compositionCandidates: _candidates,
@@ -239,6 +275,12 @@ class CameraGuidanceController extends ChangeNotifier {
         break;
       }
     }
+    // A deliberate pick re-locks the ring on that framing; handing the choice
+    // back to the camera releases the lock so the next clean frame can take it.
+    _lockedTarget = kind == null ? null : picked?.rect;
+    _lockedKind = picked?.kind;
+    _lockedTitle = picked?.title ?? "";
+    _subjectFrames = 0;
     _setState(_state.copyWith(
       selectedComposition: kind,
       clearSelectedComposition: kind == null,
@@ -267,8 +309,10 @@ class CameraGuidanceController extends ChangeNotifier {
     _watchdog ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
       if (isActivelyGuiding &&
           _lastResultAt != null &&
+          // Mid-range phones can spend close to a second per inference; a
+          // 1s watchdog tripped on them constantly and killed the countdown.
           _now().difference(_lastResultAt!) >
-              const Duration(milliseconds: 1000) &&
+              const Duration(milliseconds: 1500) &&
           _state.detection != null) {
         _lastResultAt = null;
         // Quiet is not wrong. Mark the guide stale and keep the target where
@@ -318,8 +362,10 @@ class CameraGuidanceController extends ChangeNotifier {
     try {
       VisionDetection? detection = await visionEngine.analyze(frame);
       if (_disposed || generation != _generation) return;
-      if (latency.elapsedMilliseconds > 900) {
-        resetTracking();
+      if (latency.elapsedMilliseconds > 1500) {
+        // A slow frame is not a reason to wipe the ring: resetting here on
+        // mid-range phones tore the guide down every few seconds and made the
+        // target look like it kept moving. Drop this result, keep the lock.
         return;
       }
       final DateTime now = _now();
@@ -335,15 +381,19 @@ class CameraGuidanceController extends ChangeNotifier {
         _lastSubjectSeenAt = now;
       } else if (_lastSubjectSeenAt != null &&
           now.difference(_lastSubjectSeenAt!) < subjectHoldWindow) {
-        // A single dropped detection frame must not flip the advice. Hold the
-        // previous coaching for a short window while the model re-acquires.
-        stabilityTracker.reset();
-        _setState(_state.copyWith(
-            status: CameraGuidanceStatus.recognizing,
-            trackingFresh: false,
-            stabilityProgress: 0));
+        // A single dropped detection frame must not flip the advice, and it
+        // must not throw away the hold either: the ring and the dot stay where
+        // the user last saw them, only freshness is suspended.
+        _setState(_state.copyWith(trackingFresh: false));
         return;
       } else {
+        // The miss outlived the hold window. Progress dies with it, but the
+        // ring does not. The ring is the point the user was told to aim at;
+        // dropping detection for a moment must never relocate it, which is
+        // exactly what made the target look like it kept moving.
+        if (_lastSubjectSeenAt != null) {
+          stabilityTracker.reset();
+        }
         _lastSubjectSeenAt = null;
       }
 
@@ -372,19 +422,38 @@ class CameraGuidanceController extends ChangeNotifier {
                 ? PhotoScene.object
                 : _sceneType;
       }
+      if (hasSubject &&
+          (observed == PhotoScene.landscape ||
+              observed == PhotoScene.architecture)) {
+        // The classifier is reading the background behind a tracked subject.
+        // Following it would hide the ring and drop the trigger mid-aim. Keep
+        // the subject scene we are already coaching; if the session was still
+        // a landscape shot, the person in frame turns it into a subject shot.
+        observed = _sceneType == PhotoScene.landscape ||
+                _sceneType == PhotoScene.architecture ||
+                _sceneType == PhotoScene.unknown
+            ? (detection.pose != null ? PhotoScene.portrait : PhotoScene.object)
+            : _sceneType;
+      }
       if (observed != _sceneType) {
+        // Once a target is locked the advice may change with the scene, but
+        // the ring stays where the user was told to aim. Re-deriving it on
+        // every re-classification is what made the point "keep moving".
+        final bool lockHeld = _lockedTarget != null;
         if (_sceneType == PhotoScene.unknown ||
             _candidateScene == observed &&
                 now.difference(_candidateSceneAt!) >=
                     const Duration(milliseconds: 650)) {
           _sceneType = observed;
-          _composition.reset();
-          _smoothedRect = null;
-          stabilityTracker.reset();
           _candidateScene = null;
-          // A framing chosen for a person means nothing once the frame holds
-          // food: the choice belongs to the scene it was made for.
-          _selectedComposition = null;
+          if (!lockHeld) {
+            _composition.reset();
+            _smoothedRect = null;
+            stabilityTracker.reset();
+            // A framing chosen for a person means nothing once the frame holds
+            // food: the choice belongs to the scene it was made for.
+            _selectedComposition = null;
+          }
         } else if (_candidateScene != observed) {
           _candidateScene = observed;
           _candidateSceneAt = now;
@@ -393,12 +462,19 @@ class CameraGuidanceController extends ChangeNotifier {
         _candidateScene = null;
       }
       if (hasSubject) {
-        _anchored = true;
         final Rect raw = detection.subjectRect!;
-        _smoothedRect = _smoothedRect == null ||
-                (raw.center - _smoothedRect!.center).distance > 0.3
-            ? raw
-            : Rect.lerp(_smoothedRect, raw, _zoomAdjusting ? 0.7 : 0.45);
+        if (_smoothedRect == null ||
+            (raw.center - _smoothedRect!.center).distance > 0.3) {
+          _smoothedRect = raw;
+        } else {
+          // Near the target, damp harder: the model's per-frame jitter is what
+          // kept nudging the dot across the ring boundary.
+          final bool nearTarget =
+              (raw.center - _state.targetRect.center).distance < 0.10;
+          final double weight =
+              _zoomAdjusting ? 0.7 : (nearTarget ? 0.30 : 0.45);
+          _smoothedRect = Rect.lerp(_smoothedRect, raw, weight);
+        }
         detection = detection.withRect(_smoothedRect);
       } else {
         _smoothedRect = null;
@@ -427,11 +503,51 @@ class CameraGuidanceController extends ChangeNotifier {
         }
       }
       // A picked framing wins over the automatic one; a plan step still wins
-      // over both, because the agent asked for that exact frame.
-      final Rect target =
-          step?.targetRect ?? picked?.rect ?? composition.rect;
-      final String compositionTitle =
-          step == null ? picked?.title ?? composition.title : composition.title;
+      // over both, because the agent asked for that exact frame. Otherwise the
+      // target is locked once and then held: the ring is a fixed point in the
+      // picture, which is what makes "aim there and hold" learnable.
+      final Rect? pickedRect = picked?.rect;
+      final Rect automatic = composition.rect;
+      if (step != null) {
+        _lockedTarget = step.targetRect;
+        _lockedKind = null;
+        _lockedTitle = composition.title;
+        _subjectFrames = 0;
+      } else if (pickedRect != null) {
+        _lockedTarget = pickedRect;
+        _lockedKind = picked?.kind;
+        _lockedTitle = picked?.title ?? composition.title;
+        _subjectFrames = 0;
+      } else if (_lockedTarget == null && hasSubject) {
+        // Lock on subject presence, not on the scene label: waiting for the
+        // classifier to settle let the ring wander for the first second, which
+        // is exactly when the user starts aiming. A centred point locked early
+        // is better than a clever point that moves.
+        _subjectFrames += 1;
+        if (_subjectFrames >= _lockFrames) {
+          _lockedTarget = automatic;
+          _lockedKind = composition.kind;
+          _lockedTitle = composition.title;
+        }
+      } else if (_lockedTarget == null &&
+          !hasSubject &&
+          observed == _sceneType &&
+          (_sceneType == PhotoScene.landscape ||
+              _sceneType == PhotoScene.architecture)) {
+        // Scenery has no subject box to lock on, so the ring is pinned the
+        // first time the scene is confirmed. The slow classifier changing its
+        // mind later must not relocate it.
+        _lockedTarget = automatic;
+        _lockedKind = composition.kind;
+        _lockedTitle = composition.title;
+      }
+      final Rect target = _lockedTarget ?? automatic;
+      final String compositionTitle = step == null
+          ? (picked?.title ??
+              (_lockedTarget != null && _lockedTitle.isNotEmpty
+                  ? _lockedTitle
+                  : composition.title))
+          : composition.title;
       final PhotoScene requiredScene =
           PhotoSceneLabels.fromLabel(step?.subjectType ?? "");
       final bool validSubject = hasSubject &&
@@ -455,7 +571,7 @@ class CameraGuidanceController extends ChangeNotifier {
         viewport: viewport == Size.zero ? null : viewport,
         wasAligned: _wasAligned,
       );
-      _wasAligned = result.isAligned;
+      _wasAligned = result.withinRing;
       final Rect? frameRect =
           AutoFrame.rectFor(_sceneType, hasSubject ? detection.subjectRect : null);
       final PoseGuidanceResult? pose = step == null
@@ -469,16 +585,16 @@ class CameraGuidanceController extends ChangeNotifier {
         detection.sceneSignals,
         subjectCentric: observed == PhotoScene.portrait,
       );
-      final bool sceneAligned = scene == null;
-      final bool poseAligned = pose?.isMatched ?? true;
-      final bool sceneConfirmed = observed == _sceneType;
-      final bool fullyAligned = sceneConfirmed &&
-          (validSubject || sceneOnly) &&
-          result.isAligned &&
-          sceneAligned &&
-          poseAligned &&
-          _motion < 0.35 &&
-          !_zoomAdjusting;
+      // The assisted-photo trigger is one geometric fact: the subject dot is
+      // inside the target ring. Size, horizon, pose and exposure stay visible
+      // as advice, but none of them can hold the shutter hostage — that was
+      // the over-constrained gate that never opened.
+      final bool ringAligned =
+          sceneOnly ? result.withinRing : validSubject && result.withinRing;
+      // The scene label is advice, not a gate: the target ring is already
+      // locked, so a classifier changing its mind must not stall the shutter.
+      final bool fullyAligned =
+          ringAligned && _motion < _motionCutoff && !_zoomAdjusting;
       final bool stable = _zoomBusy && !fullyAligned
           // Hold the progress while the camera changes focal length; only a
           // real frame problem is allowed to reset it.
@@ -523,17 +639,19 @@ class CameraGuidanceController extends ChangeNotifier {
         selectedComposition: _selectedComposition,
         clearSelectedComposition: _selectedComposition == null,
         activeCompositionKind: step == null
-            ? (picked?.kind ?? composition.kind)
+            ? (picked?.kind ?? _lockedKind)
             : null,
-        showTargetGuide: step != null || _anchored || sceneOnly,
-        trackingFresh: sceneConfirmed && (validSubject || sceneOnly),
+        showTargetGuide: true,
+        trackingFresh: validSubject || sceneOnly,
         zoomAdjusting: _zoomAdjusting,
         horizonRadians: horizon,
         frameRect: frameRect,
         clearFrameRect: frameRect == null,
         stale: _stale,
         zoomSettling: _zoomBusy,
-        stabilityProgress: fullyAligned
+        // While the hold survives a noisy frame, the arc keeps filling instead
+        // of snapping back to a hint's progress.
+        stabilityProgress: stable || fullyAligned
             ? stabilityTracker.progressAt(now)
             : scene?.progress ?? pose?.progress ?? result.progress,
       ));
@@ -563,7 +681,7 @@ class CameraGuidanceController extends ChangeNotifier {
     // Exposure and shake apply to any frame, with or without a subject, so
     // recognition keeps coaching the user instead of waiting for a person.
     if (scene != null) return scene.message;
-    if (_motion >= 0.35) return "先稳住手机";
+    if (isDeviceMoving) return "先稳住手机";
     if (_zoomAdjusting) return "正在自动调整取景范围";
     if (!hasSubject) return null;
     if (pose != null && !pose.isMatched) return pose.message;
@@ -609,6 +727,11 @@ class CameraGuidanceController extends ChangeNotifier {
     await Future<void>.delayed(const Duration(milliseconds: 520));
     if (_disposed) return;
     stabilityTracker.reset();
+    // The shot is done, so the next framing starts from a clean lock.
+    _lockedTarget = null;
+    _lockedKind = null;
+    _lockedTitle = "";
+    _subjectFrames = 0;
     if (currentStep != null && !isLastStep) {
       final int next = _state.stepIndex + 1;
       _setState(_state.copyWith(

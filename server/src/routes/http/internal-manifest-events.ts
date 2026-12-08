@@ -31,8 +31,9 @@ const CONFIG_DIR = join(process.cwd(), "config");
 /** 订阅端传口令的头（与 services/client-update-pusher.ts 同一常量）。 */
 export const MANIFEST_EVENT_TOKEN_HEADER = "x-manifest-event-token";
 const MANIFEST_FILE_RE = /^client-manifest(?:\.([a-z0-9-]+))?\.json$/;
-/** 订阅建立时全量推送的清单集合：主清单（edition=null）+ 已知分发版 */
-const KNOWN_EDITIONS: (string | null)[] = [null, "cloud", "oss"];
+/** 订阅建立时全量推送的清单集合：主清单（edition=null）+ 已知分发版/平台。
+ *  android 是平台清单（client-manifest.android.json），订阅侧按移动端连接下发。 */
+const KNOWN_EDITIONS: (string | null)[] = [null, "cloud", "oss", "android"];
 const DEBOUNCE_MS = 300;
 const PING_INTERVAL_MS = 30_000;
 

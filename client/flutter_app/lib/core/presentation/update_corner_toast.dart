@@ -3,6 +3,7 @@ import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
 
+import "../services/client_update_checker.dart";
 import "../services/client_update_installer.dart";
 import "client_update_flow_view.dart";
 
@@ -35,10 +36,14 @@ class _CornerToastSpec {
   const _CornerToastSpec({
     required this.latestVersion,
     required this.downloadUrl,
+    this.manifest,
   });
 
   final String latestVersion;
   final String downloadUrl;
+
+  /// 携带差量补丁/校验值的清单（null = 只走全量）
+  final ClientManifest? manifest;
 }
 
 class UpdateCornerToast {
@@ -50,6 +55,7 @@ class UpdateCornerToast {
   static void showUpdate({
     required String latestVersion,
     required String downloadUrl,
+    ClientManifest? manifest,
   }) {
     final _CornerToastSpec? current = _cornerToastController.value;
     final bool sameVersion =
@@ -57,9 +63,14 @@ class UpdateCornerToast {
     _cornerToastController.value = _CornerToastSpec(
       latestVersion: latestVersion,
       downloadUrl: downloadUrl,
+      manifest: manifest,
     );
     if (sameVersion) return; // 重推不打断进行中的共享下载
-    sharedUpdateFlow(downloadUrl: downloadUrl, version: latestVersion);
+    sharedUpdateFlow(
+      downloadUrl: downloadUrl,
+      version: latestVersion,
+      manifest: manifest,
+    );
     ensureSharedUpdateDownloading();
   }
 
@@ -195,6 +206,7 @@ class _CornerToastState extends State<_CornerToast>
     sharedUpdateFlow(
       downloadUrl: widget.spec.downloadUrl,
       version: widget.spec.latestVersion,
+      manifest: widget.spec.manifest,
     );
     ensureSharedUpdateDownloading();
     setState(() {});
@@ -277,6 +289,11 @@ class _CornerToastState extends State<_CornerToast>
       ClientUpdatePhase.downloading => _row(
           "新版本 ${widget.spec.latestVersion}",
           _progressChip(flow!, ink),
+          ink,
+        ),
+      ClientUpdatePhase.applying => _row(
+          "正在合成新版本",
+          _actionButton("合成中…", btnBg, btnFg, onTap: null),
           ink,
         ),
       ClientUpdatePhase.downloaded => _row(

@@ -1,3 +1,4 @@
+import "dart:math" as math;
 import "dart:typed_data";
 
 import "package:flutter/material.dart";
@@ -27,10 +28,16 @@ class CameraGuidanceOverlay extends StatefulWidget {
 }
 
 class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _animation = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 180))
     ..value = 1;
+
+  /// Drives the ring's conic gradient. 8s per turn reads as a slow shimmer,
+  /// not a spinner, and the ticker stops whenever no reticle is on screen.
+  late final AnimationController _ringSpin = AnimationController(
+      vsync: this, duration: const Duration(seconds: 8));
+
   Rect? _fromSubject;
   late Rect _fromTarget = widget.state.targetRect;
   double _fromProgress = 0;
@@ -44,6 +51,20 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
       (widget.state.stabilityProgress - _fromProgress) * _animation.value;
 
   @override
+  void initState() {
+    super.initState();
+    _syncSpin();
+  }
+
+  void _syncSpin() {
+    if (widget.state.showTargetGuide) {
+      if (!_ringSpin.isAnimating) _ringSpin.repeat();
+    } else if (_ringSpin.isAnimating) {
+      _ringSpin.stop();
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant CameraGuidanceOverlay oldWidget) {
     final double t = _animation.value;
     _fromSubject =
@@ -53,6 +74,7 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
     _fromProgress += (oldWidget.state.stabilityProgress - _fromProgress) * t;
     super.didUpdateWidget(oldWidget);
     _animation.forward(from: 0);
+    _syncSpin();
   }
 
   @override
@@ -73,14 +95,15 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
             ),
           RepaintBoundary(
               child: AnimatedBuilder(
-                  animation: _animation,
+                  animation: Listenable.merge(<Listenable>[_animation, _ringSpin]),
                   builder: (_, __) => CustomPaint(
                       painter: CameraGuidancePainter(
                           state: widget.state,
                           subjectRect: _subject,
                           targetRect: _target,
                           progress: _progress,
-                          template: widget.template)))),
+                          template: widget.template,
+                          ringPhase: _ringSpin.value * 2 * math.pi)))),
         ],
       ),
     );
@@ -88,6 +111,7 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
 
   @override
   void dispose() {
+    _ringSpin.dispose();
     _animation.dispose();
     super.dispose();
   }

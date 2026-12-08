@@ -72,7 +72,7 @@ void main() {
   const VisionDetection food =
       VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food);
 
-  test("honors plan stability duration and removes readiness on a missed frame",
+  test("honors plan stability duration and forgives a brief missed frame",
       () async {
     DateTime clock = DateTime(2026);
     final CameraGuidanceController controller = CameraGuidanceController(
@@ -84,8 +84,14 @@ void main() {
               subjectType: "food",
               requiredStableMs: 1200)
         ]),
-        visionEngine: _SequenceVisionEngine(
-            <VisionDetection>[food, food, food, VisionDetection.lost, food]),
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[
+          food,
+          food,
+          food,
+          VisionDetection.lost,
+          VisionDetection.lost,
+          food
+        ]),
         analysisInterval: Duration.zero,
         now: () => clock);
     await controller.initialize();
@@ -100,11 +106,15 @@ void main() {
     expect(controller.state.guidanceReady, isFalse);
     await frameAt(1201);
     expect(controller.state.guidanceReady, isTrue);
+    // One dropped detection frame inside the subject hold window must not
+    // restart the 1.2s hold from zero: the ring and dot are still where the
+    // user left them, only freshness is suspended.
     await frameAt(1250);
-    expect(controller.state.guidanceReady, isFalse);
+    expect(controller.state.guidanceReady, isTrue);
     expect(controller.state.trackingFresh, isFalse);
     expect(controller.state.canCapture, isTrue);
-    await frameAt(1300);
+    // The miss outlived the hold window, so readiness is gone for real.
+    await frameAt(1800);
     expect(controller.state.guidanceReady, isFalse);
     expect(controller.state.stabilityProgress, 0);
     controller.dispose();
@@ -156,13 +166,78 @@ void main() {
     expect(controller.state.sceneType, PhotoScene.portrait);
     await frameAt(100);
     expect(controller.state.sceneType, PhotoScene.portrait);
-    expect(controller.state.trackingFresh, isFalse);
+    // The subject is still tracked while the scene label is being re-judged;
+    // dimming the dot here is what made the guide look unstable.
+    expect(controller.state.trackingFresh, isTrue);
     await frameAt(500);
     expect(controller.state.sceneType, PhotoScene.portrait);
+    final Rect locked = controller.state.targetRect;
     await frameAt(800);
     expect(controller.state.sceneType, PhotoScene.food);
-    expect(controller.state.targetRect, foodTarget);
+    // A re-classified scene must not move the ring the user is aiming at.
+    expect(controller.state.targetRect, locked);
     expect(controller.state.trackingFresh, isTrue);
+    controller.dispose();
+  });
+
+  test("a background scenery label cannot hide a tracked subject's guide",
+      () async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[
+          const VisionDetection(
+              subjectRect: foodTarget, scene: PhotoScene.portrait),
+          const VisionDetection(
+              subjectRect: foodTarget, scene: PhotoScene.landscape),
+          const VisionDetection(
+              subjectRect: foodTarget, scene: PhotoScene.landscape),
+          const VisionDetection(
+              subjectRect: foodTarget, scene: PhotoScene.landscape),
+        ]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    Future<void> frameAt(int ms) async {
+      clock = DateTime(2026).add(Duration(milliseconds: ms));
+      controller.submitFrame(_testFrame());
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await frameAt(0);
+    await frameAt(400);
+    await frameAt(900);
+    // The ring must not vanish because the classifier read the sky.
+    expect(controller.state.sceneType, PhotoScene.portrait);
+    expect(controller.state.showTargetGuide, isTrue);
+    controller.dispose();
+  });
+
+  test("a dropped subject never relocates the locked ring", () async {
+    DateTime clock = DateTime(2026);
+    final CameraGuidanceController controller = CameraGuidanceController(
+        visionEngine: _SequenceVisionEngine(<VisionDetection>[
+          const VisionDetection(
+              subjectRect: Rect.fromLTWH(.3, .2, .4, .6),
+              scene: PhotoScene.portrait),
+          VisionDetection.lost,
+          VisionDetection.lost,
+        ]),
+        analysisInterval: Duration.zero,
+        now: () => clock);
+    await controller.initialize();
+    Future<void> frameAt(int ms) async {
+      clock = DateTime(2026).add(Duration(milliseconds: ms));
+      controller.submitFrame(_testFrame());
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await frameAt(0);
+    final Rect locked = controller.state.targetRect;
+    // Well past the 500ms subject hold window the detection is gone...
+    await frameAt(1200);
+    expect(controller.state.detection?.hasSubject, isFalse);
+    // ...but the ring is still the point the user was told to aim at.
+    expect(controller.state.targetRect, locked);
     controller.dispose();
   });
 
@@ -198,9 +273,15 @@ void main() {
     controller.submitFrame(_testFrame());
     await tester.pump();
     expect(controller.state.guidanceReady, isTrue);
+    // One gyro spike is hand tremor. The shake has to persist before it
+    // cancels an otherwise still frame.
+    controller.submitMotion(.8);
+    expect(controller.state.guidanceReady, isTrue,
+        reason: "a single motion sample is not a shake yet");
+    clock = clock.add(const Duration(milliseconds: 250));
     controller.submitMotion(.8);
     expect(controller.state.guidanceReady, isFalse,
-        reason: "motion must invalidate readiness immediately");
+        reason: "sustained motion must invalidate readiness");
     clock = clock.add(const Duration(seconds: 2));
     await tester.pump(const Duration(milliseconds: 250));
     // A quiet stream is not a wrong frame: the guide goes stale but the target

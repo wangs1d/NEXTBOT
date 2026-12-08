@@ -67,5 +67,29 @@ void main() {
 
     expect(result.direction, GuidanceDirection.findSubject);
     expect(result.message, "把人物放进画面");
+    expect(result.withinRing, isFalse);
+  });
+
+  test("the ring is the trigger even when the subject is still small", () {
+    // Centred dot, wrong distance. The assisted-photo flow fires on the ring,
+    // while the size advice stays purely advisory.
+    final AlignmentResult result = engine.evaluate(
+      target: target,
+      subject: const Rect.fromLTWH(0.43, 0.36, 0.12, 0.24),
+      viewport: const Size(390, 844),
+    );
+
+    expect(result.withinRing, isTrue);
+    expect(result.isAligned, isFalse);
+  });
+
+  test("a dot outside the ring is not a trigger", () {
+    final AlignmentResult result = engine.evaluate(
+      target: target,
+      subject: const Rect.fromLTWH(0.08, 0.20, 0.40, 0.60),
+      viewport: const Size(390, 844),
+    );
+
+    expect(result.withinRing, isFalse);
   });
 }

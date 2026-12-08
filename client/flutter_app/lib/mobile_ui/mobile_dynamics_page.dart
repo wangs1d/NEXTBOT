@@ -16,16 +16,20 @@ import "../core/services/nb_http.dart";
 import "../core/services/user_settings_store.dart";
 import "../core/services/ws_event_router.dart";
 
-/// 手机端「动态」页：快递 / 账单 / 邮件 / 短信 / 订阅五类聚合卡的统一入口。
+/// 手机端「动态」页：快递/物流、账单、邮件、短信、订阅五类聚合卡的统一入口。
 ///
 /// 每类全页只有一张聚合卡（卡面轮播类内数据）；顶部两个等宽槽位与信息流
 /// 严格互斥——卡进槽后信息流整块消失，被挤出的卡回落信息流且不再被自动
 /// 补位填回。顺序、置顶与排除项保存在本机。
 class MobileDynamicsPage extends StatefulWidget {
-  const MobileDynamicsPage({super.key, this.client});
+  const MobileDynamicsPage({super.key, this.client, this.isActive});
 
   /// 注入 http client(测试用)。
   final http.Client? client;
+
+  /// 本页是否处于前台可见（主壳 IndexedStack 切 tab 时判定）。
+  /// 空闲静默刷新只在前台可见时触发，后台保活不空转拉取。
+  final bool Function()? isActive;
 
   @override
   State<MobileDynamicsPage> createState() => MobileDynamicsPageState();
@@ -47,6 +51,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   /// 不必等用户手动切 tab 或下一次 30 分钟定时同步。
   WsBusSubscription? _phoneDataSub;
 
+  /// 空闲静默刷新：最后一次交互后静置一段时间才重拉（不打扰阅读/拖拽）。
+  Timer? _idleRefreshTimer;
+
+  /// 正在拉取：合并并发刷新（tab 切换、同步事件、空闲定时可能同时触发）。
+  bool _fetching = false;
+
   /// true = 有卡片正在被长按拖拽。轮播在拖拽期间暂停自动翻页，
   /// 松手恢复——既保证拖拽不被翻页打断，也让 FakeAsync 测试时序确定。
   final ValueNotifier<bool> _dragPause = ValueNotifier<bool>(false);
@@ -66,6 +76,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     super.initState();
     unawaited(_loadLayout());
     unawaited(_load());
+    _scheduleIdleRefresh();
     _phoneDataSub = WsEventRouter.instance.subscribe(
       module: "mobile_dynamics",
       types: const <String>{"phone.data.updated"},
@@ -78,10 +89,33 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
   @override
   void dispose() {
+    _idleRefreshTimer?.cancel();
     _phoneDataSub?.cancel();
     _dragPause.dispose();
     _slotDrag.dispose();
     super.dispose();
+  }
+
+  /// 空闲静默刷新：每次交互后重新计时，静置 2 分钟才重拉一次。
+  /// 只在页面前台可见、应用前台、且没有拖拽/拉取中的时候执行；
+  /// 测试环境（FLUTTER_TEST）不挂定时器，避免 pending timer 断言。
+  void _scheduleIdleRefresh() {
+    _idleRefreshTimer?.cancel();
+    if (Platform.environment.containsKey("FLUTTER_TEST")) return;
+    _idleRefreshTimer = Timer(const Duration(minutes: 2), () {
+      if (!mounted) return;
+      final AppLifecycleState? lifecycle = WidgetsBinding.instance.lifecycleState;
+      final bool foreground =
+          lifecycle == null || lifecycle == AppLifecycleState.resumed;
+      final bool mayRefresh = !_loading &&
+          !_fetching &&
+          !_dragPause.value &&
+          !_slotDrag.value &&
+          foreground &&
+          (widget.isActive?.call() ?? false);
+      if (mayRefresh) unawaited(_load(silent: true));
+      _scheduleIdleRefresh();
+    });
   }
 
   /// 主壳切到本 tab 时触发重拉（IndexedStack 保活下 initState 只走一次）。
@@ -119,6 +153,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   Future<void> _fetch({required bool silent}) async {
+    if (_fetching) return;
+    _fetching = true;
     try {
       final Uri uri = Uri.parse(
           "${ApiConfig.httpBase}/api/dynamics?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
@@ -149,6 +185,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         _error = e.toString();
         _loading = false;
       });
+    } finally {
+      _fetching = false;
     }
   }
 
@@ -222,7 +260,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     _autoExcluded = _autoExcluded.intersection(validIds);
   }
 
-  // —— 一类一卡：快递 / 账单 / 邮件各只有一张聚合卡 ——
+  // —— 一类一卡：快递/物流、账单、邮件、短信、订阅各只有一张聚合卡 ——
 
   /// 已取件（服务端 `resolve()` 打的标记）：件已经拿走，不该再显示取件码，
   /// 也不该被算进「待取 N 件」。列表里仍保留它当历史（服务端 recent 故意不删），
@@ -243,6 +281,47 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         return ((b["occurredAt"] as num?) ?? 0)
             .compareTo((a["occurredAt"] as num?) ?? 0);
       });
+  }
+
+  /// 快递台账 + 购物/物流通知 → 同一张「快递/物流」卡。
+  /// 通知归一成台账形状（occurredAt/pickupCode/resolvedAt/carrier），后续面板、
+  /// 排序、优先级只面对一种数据形状。
+  static List<Map<String, dynamic>> _mergeLogistics(
+    List<Map<String, dynamic>> parcels,
+    List<Map<String, dynamic>> shopping,
+  ) {
+    final List<Map<String, dynamic>> merged = <Map<String, dynamic>>[
+      for (final Map<String, dynamic> p in parcels)
+        <String, dynamic>{...p, "kind": "parcel"},
+      for (final Map<String, dynamic> s in shopping)
+        <String, dynamic>{
+          "kind": "notification",
+          "title": s["title"]?.toString() ?? "物流通知",
+          "excerpt": s["text"]?.toString() ?? "",
+          "carrier": s["platform"]?.toString() ?? "",
+          "trackingNo": null,
+          "pickupCode": null,
+          "resolvedAt": null,
+          "occurredAt": (s["at"] as num?)?.toInt() ?? 0,
+        },
+    ];
+    return _sortParcels(merged);
+  }
+
+  /// 快递/物流详情页单条摘要：来源 / 正文 / 取件码 / 单号拼一行。
+  static String _logisticsSummary(Map<String, dynamic> item) {
+    final String carrier = item["carrier"]?.toString() ?? "";
+    final String excerpt =
+        (item["excerpt"] ?? item["text"] ?? "").toString().trim();
+    final String pickup = item["pickupCode"]?.toString() ?? "";
+    final String tracking = item["trackingNo"]?.toString() ?? "";
+    final String joined = <String>[
+      if (carrier.isNotEmpty) carrier,
+      if (excerpt.isNotEmpty) excerpt,
+      if (pickup.isNotEmpty && !isResolved(item)) "取件码 $pickup",
+      if (tracking.isNotEmpty) "单号 $tracking",
+    ].join(" · ");
+    return joined.length > 200 ? "${joined.substring(0, 200)}…" : joined;
   }
 
   static List<Map<String, dynamic>> _sortBills(
@@ -324,15 +403,19 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     final int now = DateTime.now().millisecondsSinceEpoch;
     final List<_DynamicsCard> cards = <_DynamicsCard>[];
 
-    final List<Map<String, dynamic>> parcels =
-        _sortParcels(_listOf("parcels", "recent"));
-    if (parcels.isNotEmpty) {
+    // 快递/物流：台账条目与手机通知派生的购物/物流通知合并成一张卡。
+    // 服务端已按取件码/运单号去过重，这里只做形状归一 + 排序。
+    final List<Map<String, dynamic>> logistics = _mergeLogistics(
+      _listOf("parcels", "recent"),
+      sortMailByNewest(_listOf("shopping", "recent")),
+    );
+    if (logistics.isNotEmpty) {
       cards.add(_DynamicsCard(
         id: "parcel",
         kind: _DynamicsKind.parcel,
-        items: parcels,
-        timestamp: _maxTime(parcels, "occurredAt"),
-        priority: _maxPriority(_DynamicsKind.parcel, parcels, now),
+        items: logistics,
+        timestamp: _maxTime(logistics, "occurredAt"),
+        priority: _maxPriority(_DynamicsKind.parcel, logistics, now),
       ));
     }
 
@@ -552,17 +635,22 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
-    return Scaffold(
-      backgroundColor: p.background,
-      appBar: _GlassAppBar(title: "动态"),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-          : _error != null
-              ? _buildError(p)
-              : RefreshIndicator(
-                  onRefresh: () => _load(silent: true),
-                  child: _buildBody(p),
-                ),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      // 任何触摸都重置空闲计时：用户还在操作时不重拉，静置后才静默刷新。
+      onPointerDown: (_) => _scheduleIdleRefresh(),
+      child: Scaffold(
+        backgroundColor: p.background,
+        appBar: _GlassAppBar(title: "动态"),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+            : _error != null
+                ? _buildError(p)
+                : RefreshIndicator(
+                    onRefresh: () => _load(silent: true),
+                    child: _buildBody(p),
+                  ),
+      ),
     );
   }
 
@@ -757,15 +845,17 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   Widget _buildTopDraggable(_DynamicsCard card, int slot, double width) {
     final _MonthlyView? monthly =
         _monthly == null ? null : _MonthlyView(_monthly!);
-    final VoidCallback? onTap = switch (card.kind) {
+    final VoidCallback onTap = switch (card.kind) {
       _DynamicsKind.mail => () => _openMailDetail(context, card.items),
       _DynamicsKind.sms =>
         () => _openSmsDetail(context, card.items),
+      // 快递/物流卡：详细内容（台账 + 通知）都在点进来的详情页里看。
+      _DynamicsKind.parcel =>
+        () => _openLogisticsDetail(context, card.items),
       // 账单卡（空/非空同路）：点进账单内容页，导入 CSV / 连邮箱都在页内做，
       // 卡面不放操作（2026-12-02 用户要求「操作进内容页，不放卡片表面」）。
       _DynamicsKind.bill => () => _openBillsPage(context),
       _DynamicsKind.subscription => () => _openSubscriptions(context),
-      _DynamicsKind.parcel => null,
     };
     final Widget child = _TopCard(
       card: card,
@@ -795,16 +885,14 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         height: 126,
       ),
       childWhenDragging: _dragPlaceholder(context, child),
-      child: onTap != null
-          ? Material(
-              color: Colors.transparent,
-              child: InkWell(
-                onTap: onTap,
-                borderRadius: BorderRadius.circular(14),
-                child: child,
-              ),
-            )
-          : child,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: child,
+        ),
+      ),
     );
   }
 
@@ -818,11 +906,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             icon: Icons.local_shipping_outlined,
             cap: _parcelCap(card),
             pages: <Widget>[
-              for (final Map<String, dynamic> item in card.items)
+              for (final Map<String, dynamic> item in card.items.take(8))
                 _ParcelPanel(item: item),
             ],
             pageHeight: 48,
             pause: _dragPause,
+            onTap: () => _openLogisticsDetail(context, card.items),
           ),
         _DynamicsKind.bill => _AggregateCard(
             icon: Icons.receipt_outlined,
@@ -910,7 +999,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
             (e["pickupCode"]?.toString() ?? "").isNotEmpty &&
             !isResolved(e))
         .length;
-    return awaiting > 0 ? "快递 · $awaiting 件待取" : "快递";
+    if (awaiting > 0) return "快递/物流 · $awaiting 件待取";
+    return "快递/物流 · ${card.items.length} 条动态";
   }
 
   /// 账单聚合卡轮播页：合计 / 订阅续费 / Top 类目 / 最大单笔（无月结退回最新一笔）。
@@ -1183,6 +1273,30 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
           builder: (_) => MobileMailDetailPage(
             items: MobileDynamicsPageState.sortMailByNewest(items),
             title: "短信要事",
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 点快递/物流卡 → 全屏列表：快递台账 + 购物/物流通知合并展示。
+  /// 入口顺序沿用卡面（待取件优先、其余新→旧），正文摘要与取件码都在这里看。
+  void _openLogisticsDetail(
+      BuildContext context, List<Map<String, dynamic>> items) {
+    final List<Map<String, dynamic>> rows = <Map<String, dynamic>>[
+      for (final Map<String, dynamic> item in items)
+        <String, dynamic>{
+          "title": item["title"]?.toString() ?? "物流动态",
+          "text": MobileDynamicsPageState._logisticsSummary(item),
+          "at": ((item["occurredAt"] as num?) ?? 0).toInt(),
+        },
+    ];
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => MobileMailDetailPage(
+            items: rows,
+            title: "快递/物流",
           ),
         ),
       ),
@@ -2243,7 +2357,7 @@ class _TopCard extends StatelessWidget {
   final ValueListenable<bool>? pause;
 
   static const Map<_DynamicsKind, String> _labels = <_DynamicsKind, String>{
-    _DynamicsKind.parcel: "快递",
+    _DynamicsKind.parcel: "快递/物流",
     _DynamicsKind.bill: "账单",
     _DynamicsKind.mail: "邮件",
     _DynamicsKind.sms: "短信",

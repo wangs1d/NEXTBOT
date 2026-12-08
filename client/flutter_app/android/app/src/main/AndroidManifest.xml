@@ -75,6 +75,11 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
 
+    <!-- 自分发 APK 应用内更新（2026-12-08）：下载完成后把 APK 交系统安装器。
+         Android 8+ 还需要用户在系统设置里为本应用打开「安装未知应用」，由
+         ApkInstallPlugin 在拉起安装器前检查并跳授权页。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+
     <application
         android:label="NEXTBOT"
         android:name="${applicationName}"
