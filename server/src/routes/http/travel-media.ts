@@ -8,6 +8,10 @@ import type { PlanningService } from "../../skills/travel-planning/travel-planni
 const poiBodySchema = z.object({
   name: z.string().min(1).max(120),
   type: z.enum(["attraction", "hotel", "restaurant"]),
+  /** 所属目的地：参与 poiKey，避免同名 POI（如「国家博物馆」）跨城市串图 */
+  destination: z.string().min(1).max(80).optional(),
+  /** 英文规范名（Wikidata en label）：图搜用 */
+  nameEn: z.string().min(1).max(160).optional(),
   latitude: z.coerce.number().finite().optional(),
   longitude: z.coerce.number().finite().optional(),
 });
@@ -80,8 +84,8 @@ export function registerTravelMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { name, type, latitude, longitude } = parsed.data;
-    const entry = travelMediaStore.get(type, name);
+    const { name, type, destination, latitude, longitude } = parsed.data;
+    const entry = travelMediaStore.get(type, name, destination);
     if (!entry) return { ok: true, exists: false, aggregate: null };
     return {
       ok: true,
@@ -89,10 +93,11 @@ export function registerTravelMediaRoutes(
       poiKey: entry.poiKey,
       name: entry.name,
       type: entry.type,
+      destination: entry.destination,
       latitude: entry.latitude ?? latitude,
       longitude: entry.longitude ?? longitude,
       images: entry.images,
-      aggregate: travelMediaStore.aggregate(type, name),
+      aggregate: travelMediaStore.aggregate(type, name, destination),
     };
   });
 
@@ -102,15 +107,16 @@ export function registerTravelMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { name, type, latitude, longitude, ...img } = parsed.data;
+    const { name, type, destination, latitude, longitude, ...img } = parsed.data;
     const result = travelMediaStore.addImage(
       type,
       name,
       img,
       latitude !== undefined && longitude !== undefined ? { latitude, longitude } : undefined,
+      destination,
     );
     if (!result.ok) return reply.code(400).send(result);
-    return { ok: true, image: result.image, aggregate: travelMediaStore.aggregate(type, name) };
+    return { ok: true, image: result.image, aggregate: travelMediaStore.aggregate(type, name, destination) };
   });
 
   // ======================== 管理端：更新 / 删除 / 回填 ========================
@@ -121,10 +127,10 @@ export function registerTravelMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { name, type, url, ...patch } = parsed.data;
-    const updated = travelMediaStore.updateImage(type, name, url, patch);
+    const { name, type, destination, url, ...patch } = parsed.data;
+    const updated = travelMediaStore.updateImage(type, name, url, patch, destination);
     if (!updated) return reply.code(404).send({ ok: false, error: "图片不存在" });
-    return { ok: true, aggregate: travelMediaStore.aggregate(type, name) };
+    return { ok: true, aggregate: travelMediaStore.aggregate(type, name, destination) };
   });
 
   /** 删除图片（本地 assets 文件一并清理） */
@@ -133,10 +139,10 @@ export function registerTravelMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { name, type, url } = parsed.data;
-    const removed = travelMediaStore.removeImage(type, name, url);
+    const { name, type, destination, url } = parsed.data;
+    const removed = travelMediaStore.removeImage(type, name, url, destination);
     if (!removed) return reply.code(404).send({ ok: false, error: "图片不存在" });
-    return { ok: true, aggregate: travelMediaStore.aggregate(type, name) };
+    return { ok: true, aggregate: travelMediaStore.aggregate(type, name, destination) };
   });
 
   /** 手动补全单个 POI 的照片（自动回填关闭时的替代路径；视频/评论能力已下线） */
@@ -148,19 +154,21 @@ export function registerTravelMediaRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { name, type, latitude, longitude } = parsed.data;
+    const { name, type, destination, nameEn, latitude, longitude } = parsed.data;
     try {
       const added = await deps.travelPlanningService.backfillMediaForPoi(
         name,
         type,
         latitude,
         longitude,
+        destination,
+        nameEn,
       );
       return {
         ok: true,
         filled: added.images,
         added,
-        aggregate: travelMediaStore.aggregate(type, name),
+        aggregate: travelMediaStore.aggregate(type, name, destination),
       };
     } catch (err) {
       return reply.code(502).send({

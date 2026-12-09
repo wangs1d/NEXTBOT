@@ -120,6 +120,10 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 待发送的相册图帧（「+」选入，随下一条消息一起发出）。
   final List<VisionWireFrame> _pendingFrames = <VisionWireFrame>[];
 
+  /// 已挂到输入框的技能（显式技能调用）：非 null 时随下一条消息发送
+  /// forcedSkills，服务端强制该技能执行；不选则按普通轮处理。
+  MobileSkillOption? _forcedSkill;
+
   /// 已发消息的气泡缩略图字节（messageId → 原图字节，仅内存态供展示）。
   final Map<String, List<Uint8List>> _sentImageBytes =
       <String, List<Uint8List>>{};
@@ -147,6 +151,24 @@ class _MobileChatPageState extends State<MobileChatPage> {
 
   bool _canSendNow() =>
       _input.text.trim().isNotEmpty || _pendingFrames.isNotEmpty;
+
+  /// 技能选择器：题目点选（显式技能调用）。只列本地已内置的技能，
+  /// 选中后挂到输入框，发送时随消息带 forcedSkills。
+  Future<void> _showSkillPicker() async {
+    _composerFocus.unfocus();
+    final MobileSkillOption? picked = await showModalBottomSheet<MobileSkillOption>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext sheetContext) => _MobileSkillSheet(
+        selected: _forcedSkill,
+        options: kMobileSkills,
+      ),
+    );
+    if (!mounted) return;
+    // 返回 null 表示取消；返回空值选项（哨兵）表示清除。
+    if (picked == null) return;
+    setState(() => _forcedSkill = picked.toolName.isEmpty ? null : picked);
+  }
 
   @override
   void didUpdateWidget(MobileChatPage oldWidget) {
@@ -346,6 +368,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     final List<VisionWireFrame>? frames = await MobileAttachPanel.show(
       context,
       onCall: _callAgent,
+      onSkill: _showSkillPicker,
       agentName: (AgentNameStore.instance.name.value ?? widget.agentName ?? "")
           .trim(),
     );
@@ -389,8 +412,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (text.trim().isEmpty && frames == null) return;
     // 规划会话请求进行中：先等这轮回执，避免用户连发把节奏打乱。
     if (_controller.planFlow?.busy == true) return;
-    final String? messageId =
-        await _controller.send(text, visionFrames: frames);
+    final MobileSkillOption? skill = _forcedSkill;
+    final String? messageId = await _controller.send(
+      text,
+      visionFrames: frames,
+      forcedSkills: skill == null ? null : <String>[skill.toolName],
+    );
     _input.clear();
     if (messageId == null) {
       // 未发出(未连接)：文字输入保留清空行为与旧版一致，图帧留在待发送区
@@ -399,6 +426,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
       }
       return;
     }
+    // 技能是持续选择（勾选态）：发出后保留在输入栏，后续追问继续走同一技能；
+    // 用户点胶囊上的 × 才恢复普通轮。
     if (frames != null) {
       final List<Uint8List> bytes = <Uint8List>[
         for (final VisionWireFrame f in frames) Uint8List.fromList(f.bytes),
@@ -1870,6 +1899,11 @@ class _MobileChatPageState extends State<MobileChatPage> {
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
                 _buildAttachButton(p),
+                if (_forcedSkill != null)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: _buildSkillPill(p, _forcedSkill!),
+                  ),
                 Expanded(
                   child: TextField(
                     controller: _input,
@@ -1902,6 +1936,43 @@ class _MobileChatPageState extends State<MobileChatPage> {
                 ),
                 _buildSendButton(p),
               ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 输入框前方的技能小框：简洁短名 + ×（点 × 取消）。
+  Widget _buildSkillPill(MobilePalette p, MobileSkillOption skill) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      key: const ValueKey("mobile-forced-skill-pill"),
+      padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: (dark ? Colors.white : p.accent).withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(
+          color: (dark ? Colors.white : p.accent).withValues(alpha: 0.24),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            skill.shortLabel,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: dark ? Colors.white : p.accent,
+            ),
+          ),
+          const SizedBox(width: 2),
+          GestureDetector(
+            onTap: () => setState(() => _forcedSkill = null),
+            child: Icon(
+              Icons.close,
+              size: 13,
+              color: dark ? Colors.white70 : p.accent,
             ),
           ),
         ],
@@ -2286,6 +2357,148 @@ class _AssistantBody extends StatelessWidget {
             child: buildPendingMediaCards(m.pendingMediaCards!, cs),
           ),
       ],
+    );
+  }
+}
+
+/// 手机端可显式选择的技能（本地内置清单：工具名与 server SkillManager 一致）。
+class MobileSkillOption {
+  const MobileSkillOption({
+    required this.toolName,
+    required this.label,
+    required this.shortLabel,
+    required this.hint,
+    required this.icon,
+  });
+
+  /// 对应服务端技能工具名；空串表示「不使用技能」（清除选择）。
+  final String toolName;
+  final String label;
+
+  /// 输入框前方小框里显示的简洁短名。
+  final String shortLabel;
+  final String hint;
+  final IconData icon;
+}
+
+const List<MobileSkillOption> kMobileSkills = <MobileSkillOption>[
+  MobileSkillOption(
+    toolName: "",
+    label: "不使用技能",
+    shortLabel: "普通对话",
+    hint: "普通对话，按轻量方式直接回答",
+    icon: Icons.chat_bubble_outline_rounded,
+  ),
+  MobileSkillOption(
+    toolName: "travel.plan-itinerary",
+    label: "旅游行程规划",
+    shortLabel: "旅游规划",
+    hint: "勾选后持续生效；点输入框前方小框的 × 取消",
+    icon: Icons.travel_explore_rounded,
+  ),
+];
+
+/// 技能选择底部面板：点选即挂到输入框，发送时带 forcedSkills。
+class _MobileSkillSheet extends StatelessWidget {
+  const _MobileSkillSheet({required this.options, this.selected});
+
+  final List<MobileSkillOption> options;
+  final MobileSkillOption? selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final Color sheetBg = dark ? const Color(0xFF151515) : Colors.white;
+    final Color titleColor = dark ? Colors.white : Colors.black87;
+    final Color subColor = dark ? const Color(0xFF9A9A9A) : Colors.black54;
+    final Color divider = dark ? const Color(0xFF262626) : const Color(0xFFEEEEEE);
+
+    return Container(
+      decoration: BoxDecoration(
+        color: sheetBg,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              width: 36,
+              height: 4,
+              margin: const EdgeInsets.only(top: 10, bottom: 12),
+              decoration: BoxDecoration(
+                color: dark ? const Color(0xFF4A4A4A) : const Color(0xFFDDDDDD),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Row(
+                children: <Widget>[
+                  Text(
+                    "选择要用的技能",
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: titleColor,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    "本轮生效",
+                    style: TextStyle(fontSize: 11, color: subColor),
+                  ),
+                ],
+              ),
+            ),
+            for (final MobileSkillOption option in options)
+              InkWell(
+                onTap: () => Navigator.of(context).pop(option),
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: divider, width: 0.6)),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: (dark ? Colors.white : Colors.black)
+                              .withValues(alpha: 0.06),
+                        ),
+                        child: Icon(option.icon, size: 20, color: titleColor),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              option.label,
+                              style: TextStyle(fontSize: 14, color: titleColor),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              option.hint,
+                              style: TextStyle(fontSize: 11.5, color: subColor),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if ((selected?.toolName ?? "") == option.toolName)
+                        Icon(Icons.check_circle, size: 20, color: titleColor),
+                    ],
+                  ),
+                ),
+              ),
+            const SizedBox(height: 6),
+          ],
+        ),
+      ),
     );
   }
 }

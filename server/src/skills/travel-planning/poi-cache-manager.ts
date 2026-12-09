@@ -43,6 +43,8 @@ export interface CacheEntry {
 export interface RawPOI {
   id: string;
   name: string;
+  /** 英文规范名（Wikidata en label）：下游图搜/视频检索用，避免中文通用名跨城串图 */
+  nameEn?: string;
   latitude: number;
   longitude: number;
   address: string;

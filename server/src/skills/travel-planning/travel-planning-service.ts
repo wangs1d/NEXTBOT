@@ -29,7 +29,7 @@ import { pricingService, formatQuotePriceInfo, type MemberTier, type PriceQuote,
 import { travelMediaStore, type PoiMediaType } from './travel-media-store.js';
 import { fetchBingPhotoUrls } from './bing-photos.js';
 import { fetchStockPhotoUrls } from './stock-photos.js';
-import { WIKI_BLOCKED_PATTERNS, STOCK_WATERMARK_HOST_SUFFIXES, isStockWatermarkHost } from './image-url-filters.js';
+import { WIKI_BLOCKED_PATTERNS, isCleanImageUrl } from './image-url-filters.js';
 import {
   destinationCoverStore,
   destinationCoverKey,
@@ -348,6 +348,8 @@ export interface ItineraryItem {
   poiId?: string;
   type: 'hotel' | 'attraction' | 'restaurant';
   name: string;
+  /** 英文规范名（Wikidata en label）：下游图搜/视频检索用，缺失则用 name */
+  nameEn?: string;
   description: string;
   startTime: string;
   endTime?: string;
@@ -500,6 +502,34 @@ function imageQualifierFor(type: string, poiName: string): string | undefined {
   if (!row) return undefined;
   const label = row[1];
   return (poiName || '').includes(label) ? undefined : label;
+}
+
+/**
+ * POI 图搜查询词（2026-12-09 上下游对称修复）：
+ * 目的地必须参与查询，否则景区同名 POI 会被最出名的那一个抢走——
+ * 「国家博物馆 景点」实测返回北京中国国家博物馆，「Medhu Ziyaaraiy 景点」
+ * 返回北京世界公园，整批图片与马尔代夫行程完全无关。
+ */
+function buildPoiImageQuery(
+  destination: string | undefined,
+  poiName: string,
+  qualifier?: string,
+  nameEn?: string,
+): string {
+  const name = (poiName || '').replace(/[()（）·•・]/g, ' ').replace(/\s+/g, ' ').trim();
+  const dest = (destination || '').replace(/\s+/g, '').trim();
+  // 境外 POI 优先用英文规范名（Wikidata en label）：中文通用名（「国家博物馆」）
+  // 在任何中文图搜里都会被本国同名地标抢走，加目的地也压不住。
+  const en = (nameEn || '').replace(/\s+/g, ' ').trim();
+  if (dest && dest !== '未指定' && !knowledgeBase.isDomesticDestination(dest) && en) {
+    // 英文规范名自身即可唯一锚定；再拼中文类别词（「景点」）反而会污染英文检索
+    return en;
+  }
+  const parts: string[] = [];
+  if (dest && dest !== '未指定' && !name.includes(dest)) parts.push(dest);
+  if (name) parts.push(name);
+  if (qualifier) parts.push(qualifier);
+  return parts.join(' ');
 }
 
 /**
@@ -826,6 +856,8 @@ export interface GuideAnchor {
  */
 export interface GuideCandidate {
   name: string;
+  /** 英文规范名（Wikidata en label）：图搜用，展示仍用 name */
+  nameEn?: string;
   /** 真实评分（高德 biz_ext.rating / 飞猪住客评分）；未取到不下发 */
   rating?: number;
   address: string;
@@ -1560,13 +1592,14 @@ export class PlanningService {
           poi,
           cand: {
             name: poi.name,
+            nameEn: poi.nameEn,
             // 高德没给评分时不再兜底成 4.0：没有真数就没有这条指标
             ...(Number.isFinite(rating) && rating > 0 ? { rating } : {}),
             address: typeof poi.address === 'string' ? poi.address : '',
             tags: Array.isArray(poi.tags) ? poi.tags : [],
             latitude: poi.latitude,
             longitude: poi.longitude,
-            photos: travelMediaStore.imageUrls(cat.type, poi.name).slice(0, 3),
+            photos: travelMediaStore.imageUrls(cat.type, poi.name, undefined, dest.destination).slice(0, 3),
             intro: this._guideIntro(poi, cat.key),
             ...(poi.socialHeat ? { heat: { level: poi.socialHeat.level, ...(poi.socialHeat.source ? { source: poi.socialHeat.source } : {}) } } : {}),
             ...(favorite ? { favorite: true } : {}),
@@ -1584,7 +1617,12 @@ export class PlanningService {
         const job = missing[cursor++];
         try {
           const need = 3 - job.cand.photos.length;
-          const urls = await fetchBingPhotoUrls(job.cand.name, need);
+          const urls = await this.fetchReachableImages(
+            job.cand.name,
+            imageQualifierFor(job.type, job.cand.name),
+            dest.destination,
+            job.cand.nameEn,
+          );
           if (urls.length) {
             await travelMediaStore.localizeAndAttach(
               job.type,
@@ -1593,8 +1631,12 @@ export class PlanningService {
               job.cand.latitude != null && job.cand.longitude != null
                 ? { latitude: Number(job.cand.latitude), longitude: Number(job.cand.longitude) }
                 : undefined,
+              undefined,
+              dest.destination,
             );
-            job.cand.photos = travelMediaStore.imageUrls(job.type, job.cand.name).slice(0, 3);
+            job.cand.photos = travelMediaStore
+              .imageUrls(job.type, job.cand.name, undefined, dest.destination)
+              .slice(0, 3);
           }
         } catch (e) {
           console.log(`[PlanningService] 种草候选补图失败 ${job.cand.name}: ${e instanceof Error ? e.message : String(e)}`);
@@ -2171,7 +2213,15 @@ export class PlanningService {
     };
     const [fromC, toC] = await Promise.all([resolve(from), resolve(to)]);
 
-    // 优先用 OSRM 真实路网（免费、无需 key）；请求失败/超时自动降级直线估算
+    // 国内首选高德真实路网（含实时路况），其次 OSRM（免费、无需 key），
+    // 都拿不到才允许直线估算（估价腿，展示侧要印「约」）
+    const viaAmap = await this.amapTransport(
+      fromC.latitude, fromC.longitude, toC.latitude, toC.longitude,
+    );
+    if (viaAmap) {
+      console.log(`[PlanningService] 高德路网路线: ${viaAmap.distanceKm.toFixed(1)}km / ${viaAmap.durationMin}min`);
+      return viaAmap;
+    }
     const viaOSRM = await this.osrmRoute(
       fromC.latitude, fromC.longitude, toC.latitude, toC.longitude,
     );
@@ -4928,13 +4978,14 @@ export class PlanningService {
     extraImagesByPoiId?: Map<string, string[]>,
   ): {
     imageMap: Map<string, string[]>;
-    missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; latitude: number; longitude: number }>;
+    missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; nameEn?: string; latitude: number; longitude: number }>;
   } {
     // 收集所有唯一 POI（含坐标，去重）
     const poiSet = new Map<string, {
       poiId?: string;
       type: ItineraryItem['type'];
       name: string;
+      nameEn?: string;
       lat: number;
       lon: number;
     }>();
@@ -4946,6 +4997,7 @@ export class PlanningService {
             poiId: item.poiId,
             type: item.type,
             name: item.name,
+            nameEn: item.nameEn,
             lat: item.latitude,
             lon: item.longitude,
           });
@@ -4954,12 +5006,14 @@ export class PlanningService {
     }
 
     const imageMap = new Map<string, string[]>();
-    const missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; latitude: number; longitude: number }> = [];
+    const missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; nameEn?: string; latitude: number; longitude: number }> = [];
 
     for (const [key, info] of poiSet) {
       // 1. 媒体库：本地上传/精选优先，其次历史回填图
-      let images = travelMediaStore.imageUrls(info.type, info.name, 'user');
-      if (images.length === 0) images = travelMediaStore.imageUrls(info.type, info.name, 'wikimedia');
+      let images = travelMediaStore.imageUrls(info.type, info.name, 'user', entry?.destination);
+      if (images.length === 0) {
+        images = travelMediaStore.imageUrls(info.type, info.name, 'wikimedia', entry?.destination);
+      }
       // 2. POI 缓存中已落盘的回填图（旧数据兜底）
       if (images.length === 0 && info.poiId) {
         images = this.findCachedPOIImages(entry, info.type, info.poiId);
@@ -4976,6 +5030,7 @@ export class PlanningService {
           poiId: info.poiId,
           type: info.type,
           name: info.name,
+          nameEn: info.nameEn,
           latitude: info.lat,
           longitude: info.lon,
         });
@@ -5005,27 +5060,32 @@ export class PlanningService {
     type: ItineraryItem['type'],
     latitude?: number,
     longitude?: number,
+    destination?: string,
+    nameEn?: string,
   ): Promise<{ images: number; videos: number; reviews: number }> {
     const coords =
       latitude !== undefined && longitude !== undefined ? { latitude, longitude } : undefined;
-    const before = travelMediaStore.aggregate(type, name);
+    const before = travelMediaStore.aggregate(type, name, destination);
 
     if (!before || before.imageCount === 0) {
-      let fetched = await this.fetchSingleWithRetry(name, type, latitude, longitude);
+      let fetched = await this.fetchSingleWithRetry(name, type, latitude, longitude, destination, nameEn);
       if (fetched.length === 0) {
-        // 长尾 POI 高清图库图（Unsplash/Pexels）；此处无目的地上下文，走类别词
-        fetched = await this.fetchStockImagesFor(type, name);
+        // 长尾 POI 高清图库图（Unsplash/Pexels）：目的地+类别词
+        fetched = await this.fetchStockImagesFor(type, name, destination);
       }
       if (fetched.length === 0) {
-        // 图库也没命中才落必应兜底
+        // 图库也没命中才落必应兜底（带目的地/英文规范名，避免同名 POI 串城）
         try {
-          fetched = await fetchBingPhotoUrls(name, 3);
+          fetched = await fetchBingPhotoUrls(
+            buildPoiImageQuery(destination, name, imageQualifierFor(type, name), nameEn),
+            3,
+          );
         } catch {
           fetched = [];
         }
       }
       if (fetched.length > 0) {
-        const localized = await travelMediaStore.localizeAndAttach(type, name, fetched, coords);
+        const localized = await travelMediaStore.localizeAndAttach(type, name, fetched, coords, undefined, destination);
         return { images: localized.length, videos: 0, reviews: 0 };
       }
     }
@@ -5039,7 +5099,7 @@ export class PlanningService {
    */
   private backfillInFlight = new Set<string>();
   private backfillMediaBackground(
-    missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; latitude: number; longitude: number }>,
+    missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; nameEn?: string; latitude: number; longitude: number }>,
     entry: CacheEntry | null,
   ): void {
     const tag = entry?.destination ?? 'unknown';
@@ -5062,18 +5122,21 @@ export class PlanningService {
           try {
             // 三类媒体各自判断「缺不缺」、互不阻塞：缺图补图、缺视频抓视频、
             // 缺评论抓口碑。任一失败只影响自己那一项，不牵连其余。
-            const agg = travelMediaStore.aggregate(info.type, info.name);
+            const agg = travelMediaStore.aggregate(info.type, info.name, entry?.destination);
 
             if (!agg || agg.imageCount === 0) {
-              let fetched = await this.fetchSingleWithRetry(info.name, info.type, info.latitude, info.longitude);
+              let fetched = await this.fetchSingleWithRetry(info.name, info.type, info.latitude, info.longitude, entry?.destination, info.nameEn);
               if (fetched.length === 0) {
                 // 长尾 POI 高清图库图（Unsplash/Pexels）：目的地+类别词，专业摄影图
                 fetched = await this.fetchStockImagesFor(info.type, info.name, entry?.destination);
               }
               if (fetched.length === 0) {
-                // 图库也没命中（目的地冷门/接口不可达）才落必应兜底
+                // 图库也没命中（目的地冷门/接口不可达）才落必应兜底（带目的地/英文名）
                 try {
-                  fetched = await fetchBingPhotoUrls(info.name, 3);
+                  fetched = await fetchBingPhotoUrls(
+                    buildPoiImageQuery(entry?.destination, info.name, imageQualifierFor(info.type, info.name), info.nameEn),
+                    3,
+                  );
                 } catch {
                   fetched = [];
                 }
@@ -5081,7 +5144,14 @@ export class PlanningService {
               if (fetched.length > 0) {
                 // 先落地本机（内容寻址去重）再回写 POI 缓存：这样载荷里带的就是本地
                 // 资产路径，前端不再依赖第三方图床，弱网/离线也能出图。
-                const localized = await travelMediaStore.localizeAndAttach(info.type, info.name, fetched, coords);
+                const localized = await travelMediaStore.localizeAndAttach(
+                  info.type,
+                  info.name,
+                  fetched,
+                  coords,
+                  undefined,
+                  entry?.destination,
+                );
                 // 同步写回 POI 缓存（请求路径内的旧数据兜底层）
                 if (entry && info.poiId) {
                   poiCache.updatePOIImages(entry.destination, info.type, info.poiId, localized);
@@ -5107,14 +5177,27 @@ export class PlanningService {
     poiName: string,
     destination?: string,
   ): Promise<string[]> {
+    const query = stockQueryFor(type, poiName, destination);
     try {
-      const hits = await fetchStockPhotoUrls(stockQueryFor(type, poiName, destination), 3);
+      const hits = await fetchStockPhotoUrls(query, 3);
       if (hits.length > 0) return hits;
-      // 图库对「目的地+类别」都空（接口失败/超冷门）就不硬凑，交必应
-      return [];
-    } catch {
-      return [];
+    } catch { /* 图库源不可用，走下方端口兜底 */ }
+    // 2026-12-09 实测：Pexels 无 key（401）、Unsplash napi 403，图库源整条链路
+    // 返回空，调用方只能落到裸必应。这里把同一个「目的地+类别」查询词交给已经
+    // 可用的图片搜索端口，至少保证配图真实、清晰、与目的地对齐。
+    if (this.imageSearch) {
+      try {
+        const viaPort = await this.imageSearch.searchImages(query, 3);
+        const clean = (viaPort ?? []).filter(
+          (u) => typeof u === 'string' && /^https?:/i.test(u) && isCleanImageUrl(u),
+        );
+        if (clean.length > 0) {
+          console.log(`[StockPhotos] 图库源不可用，图片搜索端口补位 "${query}": ${clean.length} 张`);
+          return clean.slice(0, 3);
+        }
+      } catch { /* 端口失败则交调用方继续兜底 */ }
     }
+    return [];
   }
 
   /**
@@ -5126,11 +5209,13 @@ export class PlanningService {
     type: string,
     lat?: number,
     lon?: number,
+    destination?: string,
+    nameEn?: string,
   ): Promise<string[]> {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const images = await this.fetchRealImages(poiName, type, lat, lon);
+        const images = await this.fetchRealImages(poiName, type, lat, lon, destination, nameEn);
         if (images.length > 0) return images;
       } catch (err) {
         lastErr = err;
@@ -5217,6 +5302,7 @@ export class PlanningService {
       poiId: poi.id,
       type,
       name: poi.name,
+      nameEn: poi.nameEn,
       description: this.generateDescription(poi, type, preferences),
       startTime,
       endTime,
@@ -5572,16 +5658,19 @@ export class PlanningService {
    * 10~12s 超时才返回空，必应 0.55s。返回空数组表示两个可达源都没拿到图，
    * 由调用方决定是否再试 Wikimedia（兜底）。
    */
-  private async fetchReachableImages(poiName: string, qualifier?: string): Promise<string[]> {
-    const query =
-      [poiName.replace(/[()（）·•・]/g, ' ').replace(/\s+/g, ' ').trim(), qualifier?.trim()]
-        .filter(Boolean)
-        .join(' ');
-    if (!poiName.replace(/[()（）·•・]/g, ' ').trim()) return [];
+  private async fetchReachableImages(
+    poiName: string,
+    qualifier?: string,
+    destination?: string,
+    nameEn?: string,
+  ): Promise<string[]> {
+    const query = buildPoiImageQuery(destination, poiName, qualifier, nameEn);
+    if (!(poiName || '').replace(/[()（）·•・]/g, ' ').trim()) return [];
     if (this.imageSearch) {
       try {
         const viaPort = await this.imageSearch.searchImages(query, BING_MAX_IMAGES);
-        const clean = (viaPort ?? []).filter((u) => typeof u === 'string' && /^https?:/i.test(u));
+        // 端口结果此前只校验协议，水印站/图标类 URL 全放行；与必应分支共用同一道净化
+        const clean = (viaPort ?? []).filter((u) => typeof u === 'string' && /^https?:/i.test(u) && isCleanImageUrl(u));
         if (clean.length > 0) {
           console.log(`[ImageSearch] ${query}: 搜索端口命中 ${clean.length} 张`);
           return clean.slice(0, BING_MAX_IMAGES);
@@ -5617,10 +5706,7 @@ export class PlanningService {
         const u = m[1];
         if (!u || urls.includes(u)) continue;
         // 与 Wikimedia 同口径的脏图过滤（图标/地图/logo/水印占位等）
-        const tail = u.split('/').pop() ?? '';
-        if (WIKI_BLOCKED_PATTERNS.some((p) => p.test(tail))) continue;
-        // 图库水印站：预览图烙站标，一律不入候选
-        if (isStockWatermarkHost(u)) continue;
+        if (!isCleanImageUrl(u)) continue;
         urls.push(u);
         if (urls.length >= limit) break;
       }
@@ -5670,7 +5756,14 @@ export class PlanningService {
    *    - 名称白名单：必须包含 POI 名关键词（中文或英文/拼音）
    *    - GPS 校验（如有 EXIF GPS，必须在 POI 50km 范围内）
    */
-  private async fetchRealImages(poiName: string, type: string, lat?: number, lon?: number): Promise<string[]> {
+  private async fetchRealImages(
+    poiName: string,
+    type: string,
+    lat?: number,
+    lon?: number,
+    destination?: string,
+    nameEn?: string,
+  ): Promise<string[]> {
     if (!poiName) return [];
 
     const MIN_WIDTH = WIKI_MIN_WIDTH;
@@ -5678,6 +5771,13 @@ export class PlanningService {
     const MAX_RADIUS_KM = WIKI_GPS_MAX_RADIUS_KM;
     const poiNameClean = poiName.replace(/[()（）·•・]/g, '').trim();
     const poiNameHasCJK = /[\u4e00-\u9fa5]/.test(poiNameClean);
+    const nameEnClean = (nameEn ?? '').replace(/[()（）·•・]/g, '').trim();
+    // 文本检索同样要带目的地：坐标锚定（geosearch）不受影响，纯文本路必须自证归属
+    const destClean = (destination ?? '').replace(/\s+/g, '').trim();
+    const textQuery =
+      destClean && destClean !== '未指定' && !poiNameClean.includes(destClean)
+        ? `${destClean} ${nameEnClean || poiNameClean}`
+        : nameEnClean || poiNameClean;
 
     const isBlocked = (filename: string): boolean =>
       WIKI_BLOCKED_PATTERNS.some(p => p.test(filename));
@@ -5725,7 +5825,10 @@ export class PlanningService {
 
       // 3. 名称相似度（至少 30% 字符重合；地理候选跨语言时豁免）
       const nameInTitle = extractNameFromTitle(fileTitle);
-      const sim = similarity(poiNameClean, nameInTitle);
+      const sim = Math.max(
+        similarity(poiNameClean, nameInTitle),
+        nameEnClean ? similarity(nameEnClean, nameInTitle) : 0,
+      );
       const titleHasCJK = /[\u4e00-\u9fa5]/.test(nameInTitle);
       const crossLanguage = poiNameHasCJK && !titleHasCJK;
       if (sim < 0.3 && !(fromGeo && crossLanguage)) return false;
@@ -5752,7 +5855,7 @@ export class PlanningService {
       // ===== 阶段0：可达源优先（实测连通性决定顺序，不是"哪个源更权威"）=====
       // Wikimedia 在本机网络下每次都要白等 10~12s 超时，放前面等于让每个 POI
       // 先付一轮罚金；必应图片实测 0.55s。宿主注入的搜索端口优先于内置抓取。
-      const reachable = await this.fetchReachableImages(poiName, imageQualifierFor(type, poiName));
+      const reachable = await this.fetchReachableImages(poiName, imageQualifierFor(type, poiName), destination, nameEn);
       if (reachable.length > 0) return reachable;
 
       // Wikimedia 是兜底源：不可达时直接跳过，别让每个 POI 都先付一轮超时罚金
@@ -5775,14 +5878,14 @@ export class PlanningService {
           if (validImages.length >= 2) return validImages;
           // 不够则继续尝试
           if (validImages.length === 1) {
-            const stage2 = await this.wikimediaTextSearch(poiName, lat, lon, validateImage);
+            const stage2 = await this.wikimediaTextSearch(textQuery, lat, lon, validateImage);
             return [...validImages, ...stage2].slice(0, 4);
           }
         }
       }
 
       // ===== 阶段2：Wikimedia 文本搜索 + 坐标校验 =====
-      const textResults = await this.wikimediaTextSearch(poiName, lat, lon, validateImage);
+      const textResults = await this.wikimediaTextSearch(textQuery, lat, lon, validateImage);
       if (textResults.length > 0) return textResults;
 
       // 阶段3 全部失败，返回空数组（前端将回退到地标通用图）
@@ -6241,7 +6344,9 @@ export class PlanningService {
   ): CoverPoolRecord | null {
     for (const item of destinationCoverStore.listPool(destination)) {
       if (avoidUrls.has(item.url)) continue;
-      // 命中目录级升级映射的图会被 302 回主封面，当作不可用
+      // 存量池可能混入图库水印站/图标类图（马尔代夫池实测摄图网水印图）：读取时剔掉，
+      // 不再当封面；新图入库前也会被同一道过滤器拦下。
+      if (item.originUrl && !isCleanImageUrl(item.originUrl)) continue;
       if (destinationCoverStore.resolveSuperseded(item.url)) continue;
       const hash = item.sha256 ?? this.localAssetHash(item.url);
       if (hash && avoidHashes.has(hash)) continue;
@@ -6315,6 +6420,7 @@ export class PlanningService {
           if (added >= target - existing.length) return;
           if (Date.now() - t0 > deadline) return;
           const candidate = ordered[idx]!;
+          if (!isCleanImageUrl(candidate)) continue;
           if (existingOrigins.has(candidate)) continue;
           if (destinationCoverStore.poolOrigins(destName).has(candidate)) continue;
 
@@ -6372,7 +6478,7 @@ export class PlanningService {
     avoidHashes: Set<string>,
   ): string | null {
     for (const name of attractionNames) {
-      const entry = travelMediaStore.get('attraction', name);
+      const entry = travelMediaStore.get('attraction', name, destName);
       for (const img of entry?.images ?? []) {
         const url = img.url?.trim();
         if (!url || !url.startsWith('/travel/media/assets/')) continue;
@@ -6568,10 +6674,10 @@ export class PlanningService {
     const out: string[] = [];
     for (const q of queries) {
       if (out.length >= 6) break;
-      // 端口结果统一过滤（图库水印站拦掉 + 去重）
+      // 端口结果统一过滤（水印站 + 图标/地图类文件名 + 去重）
       const pushable = (u: unknown): u is string =>
         typeof u === 'string' && /^https?:/i.test(u)
-        && !isStockWatermarkHost(u) && !out.includes(u);
+        && isCleanImageUrl(u) && !out.includes(u);
       // 端口优先但限时 4.5s 竞速（上游搜索 API 慢/挂起不让整链陪葬）；
       // 必应兜底按「过滤后为空」而非「原始为空」判定——端口返回纯图库
       // 水印站时全被拦掉，曾硬吃空结果致生产池子空转（贵阳实证）

@@ -36,19 +36,20 @@ type PoiType = (typeof POI_TYPES)[number];
  */
 export function decoratePlanWithMedia<
   P extends {
+    destination?: string;
     days: Array<{ items: Array<{ type: string; name: string; images?: string[] }> }>;
   },
 >(
   plan: P,
-  imageUrls: (type: string, name: string) => string[] = (t, n) =>
-    travelMediaStore.imageUrls(t as PoiMediaType, n),
+  imageUrls: (type: string, name: string, destination?: string) => string[] = (t, n, d) =>
+    travelMediaStore.imageUrls(t as PoiMediaType, n, undefined, d),
 ): P {
   let touched = false;
   const days = plan.days.map((day) => ({
     ...day,
     items: day.items.map((item) => {
       if (item.images?.length) return item;
-      const urls = imageUrls(item.type, item.name);
+      const urls = imageUrls(item.type, item.name, plan.destination);
       if (!urls.length) return item;
       touched = true;
       return { ...item, images: urls };

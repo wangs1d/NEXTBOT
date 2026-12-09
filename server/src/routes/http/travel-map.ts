@@ -18,6 +18,7 @@ import { travelMemoir } from "../../services/travel-memoir-service.js";
 import { resolveActorId } from "../../agent/actor-id.js";
 import { getBookingConfig } from "../../services/booking/booking-config.js";
 import { AmapRestaurantProvider } from "../../services/booking/providers/amap-restaurant-provider.js";
+import { amapRouteGeometry } from "../../services/route-duration-service.js";
 
 /**
  * 行程规划浏览器页面路由（「行程卡 → 进入界面」链路）。
@@ -184,6 +185,8 @@ interface RouteLegResult {
   mode: RouteProfile;
   distanceKm: number;
   durationMin: number;
+  /** 真实几何来源：国内高德 / 境外或高德失败时的 OSRM */
+  source: "amap" | "osrm";
   /** GeoJSON LineString 坐标：[lng, lat] */
   coordinates: Array<[number, number]>;
 }
@@ -237,11 +240,14 @@ function readRouteDisk(key: string): { leg: Omit<RouteLegResult, "index">; at: n
     const file = routeDiskPathOf(key);
     if (!existsSync(file)) return null;
     const parsed = JSON.parse(readFileSync(file, "utf-8")) as {
-      leg?: Omit<RouteLegResult, "index">;
+      leg?: Omit<RouteLegResult, "index"> & { source?: "amap" | "osrm" };
       createdAt?: number;
     };
     if (!parsed.leg || !parsed.createdAt) return null;
-    return { leg: parsed.leg, at: parsed.createdAt };
+    // 旧缓存（2026-12 前）没有 source 字段，OSRM 时代的数据一律标 osrm
+    const leg = parsed.leg;
+    leg.source = leg.source === "amap" ? "amap" : "osrm";
+    return { leg, at: parsed.createdAt };
   } catch {
     return null;
   }
@@ -298,6 +304,38 @@ function pickRouteProfile(a: RouteLatLng, b: RouteLatLng): RouteProfile {
   return "drive";
 }
 
+/** 命中后的统一入库：内存 + 磁盘（两处都带 source，前端据此标注数据来源） */
+function rememberRouteLeg(key: string, leg: Omit<RouteLegResult, "index">): void {
+  const now = Date.now();
+  ROUTE_LEG_CACHE.set(key, { at: now, leg });
+  if (ROUTE_LEG_CACHE.size > 512) {
+    const oldest = ROUTE_LEG_CACHE.keys().next().value;
+    if (oldest != null) ROUTE_LEG_CACHE.delete(oldest);
+  }
+  writeRouteDisk(key, leg);
+}
+
+/** 高德真实折线（国内、有 key 时）：几何是 GCJ-02 转回 WGS-84 的，可直接画 */
+async function fetchAmapRouteLeg(
+  from: RouteLatLng,
+  to: RouteLatLng,
+  profile: RouteProfile,
+): Promise<Omit<RouteLegResult, "index"> | null> {
+  const g = await amapRouteGeometry(
+    { latitude: from.lat, longitude: from.lng },
+    { latitude: to.lat, longitude: to.lng },
+    profile,
+  );
+  if (!g || g.coordinates.length < 2) return null;
+  return {
+    mode: profile,
+    distanceKm: g.distanceKm,
+    durationMin: g.durationMin,
+    source: "amap",
+    coordinates: g.coordinates,
+  };
+}
+
 /** 单段真实路网几何（失败返回 null，由调用方决定降级） */
 async function fetchRouteLeg(
   from: RouteLatLng,
@@ -316,17 +354,20 @@ async function fetchRouteLeg(
     return disk.leg;
   }
 
-  if (now < routeCircuitOpenUntil) return null;
+  // 国内真实路网首选高德（无 key/境外/失败时返回 null，继续走 OSRM）。
+  // 放在 OSRM 熔断判断之前：OSRM 不可用时高德仍应照常出真实折线。
+  const amapLeg = await fetchAmapRouteLeg(from, to, profile);
+  if (amapLeg) {
+    rememberRouteLeg(key, amapLeg);
+    return amapLeg;
+  }
+
+  if (Date.now() < routeCircuitOpenUntil) return null;
 
   const leg = await fetchRouteLegUpstream(from, to, profile);
   if (leg) {
     routeConsecutiveFailures = 0;
-    ROUTE_LEG_CACHE.set(key, { at: now, leg });
-    if (ROUTE_LEG_CACHE.size > 512) {
-      const oldest = ROUTE_LEG_CACHE.keys().next().value;
-      if (oldest != null) ROUTE_LEG_CACHE.delete(oldest);
-    }
-    writeRouteDisk(key, leg);
+    rememberRouteLeg(key, leg);
     return leg;
   }
 
@@ -375,6 +416,7 @@ async function fetchRouteLegUpstream(
               mode: profile,
               distanceKm: Math.round(((r.distance ?? 0) / 1000) * 10) / 10,
               durationMin: Math.max(1, Math.round((r.duration ?? 0) / 60)),
+              source: "osrm",
               coordinates: coords,
             };
           }
@@ -735,12 +777,14 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
       return leg ? { index: i, ...leg } : null;
     });
     const resolved = legs.filter((l): l is RouteLegResult => l !== null);
+    const sources = new Set(resolved.map((l) => l.source));
+    const source = sources.size === 0 ? "none" : sources.size === 1 ? [...sources][0]! : "mixed";
 
     // 结果按坐标缓存得比页面短一点：路线本身可缓存，但别让 CDN/中间层长期持有
     reply.header("Cache-Control", "private, max-age=300");
     return reply.send({
       ok: resolved.length > 0,
-      source: "osrm",
+      source,
       total: pairs.length,
       resolved: resolved.length,
       legs: resolved,
@@ -1178,8 +1222,10 @@ export function registerPoiDetailsRoute(
 ): void {
   loadPoiCacheDisk();
   app.get("/travel-poi/details", async (req, reply) => {
-    const q = req.query as { name?: string; lat?: string; lng?: string; type?: string; photos?: string };
+    const q = req.query as { name?: string; lat?: string; lng?: string; type?: string; photos?: string; dest?: string; en?: string };
     const name = (q.name ?? "").trim();
+    const dest = (q.dest ?? "").trim();
+    const nameEn = (q.en ?? "").trim();
     const lat = Number(q.lat);
     const lng = Number(q.lng);
     if (!name) return reply.code(400).send({ error: "name is required" });
@@ -1210,7 +1256,11 @@ export function registerPoiDetailsRoute(
     // 「同兴山庄」配出停车场）。名称已含该词时不重复拼。
     const typeLabel =
       mediaType === "hotel" ? "酒店" : mediaType === "restaurant" ? "美食" : "景点";
-    const photoQuery = name.includes(typeLabel) ? name : `${name} ${typeLabel}`;
+    const basePhotoQuery = name.includes(typeLabel) ? name : `${name} ${typeLabel}`;
+    // 目的地参与查询：同名 POI（「国家博物馆」）不加目的地会搜出北京那一家，
+    // 属于上游用户目的地与下游图搜查询词不对称的直接后果。境外 POI 有英文
+    // 规范名时优先用它（中文通用名在图搜里永远被本国地标抢走）。
+    const photoQuery = nameEn || (dest && !basePhotoQuery.includes(dest) ? `${dest} ${basePhotoQuery}` : basePhotoQuery);
     // 照片主源（2026-10-15 定调：高德实拍图退役，配图统一走 web 图搜）：
     // 1) agent 的 search image 端口（search-api 优先、cn.bing.com 兜底，带来源闸，
     //    与规划配图 fetchRealImages 同底座）。查询词带类型限定词（「景点/酒店/
@@ -1243,8 +1293,10 @@ export function registerPoiDetailsRoute(
                 name,
                 urls.slice(0, 1),
                 coords,
+                undefined,
+                dest || undefined,
               );
-              first = localized[0] ?? travelMediaStore.imageUrls(mediaType, name)[0] ?? first;
+              first = localized[0] ?? travelMediaStore.imageUrls(mediaType, name, undefined, dest || undefined)[0] ?? first;
             } catch {
               /* 本地化失败 → 保持外链，与从前一致 */
             }

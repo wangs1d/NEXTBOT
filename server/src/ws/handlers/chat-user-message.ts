@@ -611,6 +611,7 @@ export async function handleChatUserMessageEvent(
     clientIp: data.clientIp || ctx.clientIp,
     clientLocation: data.clientLocation,
     deviceClass: ctx.deviceClass,
+    forcedSkills: data.forcedSkills,
     interruptedContext: (data as { interruptedContext?: string }).interruptedContext,
     originalMessageId: data.messageId,
     userId: data.userId ?? msgActor,
@@ -1294,6 +1295,7 @@ async function processBatchedMessage(
       clientIp: batched.clientIp,
       clientLocation: batched.clientLocation,
       deviceClass: batched.deviceClass,
+      ...(batched.forcedSkills?.length ? { forcedSkills: batched.forcedSkills } : {}),
       ...(batched.visionFrames?.length ? { visionFrames: batched.visionFrames } : {}),
       interruptedContext: batched.interruptedContext,
       sessionId: typeof batched.sessionId === "string" ? batched.sessionId : undefined,
@@ -1907,7 +1909,14 @@ async function processBatchedMessage(
     // 缺省（路由失败）保持旧行为：双闸检测自身误报率低，不因路由抖动丢卡。
     const routeDecision = await decisionPromise.catch(() => undefined);
     const routeUnderstanding = routeDecision?.understanding;
+    // 显式技能调用（2026-12-09）：手写行程兜底只在用户本轮点名了旅游规划技能时
+    // 生效。未点名时「周末周边」这类轻量行程按普通 markdown 交付，不再被强制
+    // 升级成完整行程卡——是否走重技能由用户选择，不由内容猜测。
+    const forcedTravelSelected = (batched.forcedSkills ?? []).some(
+      (s) => s === "travel.plan-itinerary" || s.startsWith("travel."),
+    );
     if (
+      forcedTravelSelected &&
       !executedTravelPlanAttempted &&
       !travelReceiptResolution.toolName &&
       routeUnderstanding?.travelQuery !== false &&

@@ -232,6 +232,8 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   // 内容极短（"对方情绪：偏低"），只报事实不给行为指令。
   if (m.emotionState) dynamicContext.push(`【当下情绪】\n${m.emotionState}`);
   if (m.semanticIntent) dynamicContext.push(`【意图理解】\n${m.semanticIntent}`);
+  // 用户显式选择的技能：本轮硬指令，优先级高于模型自行判断
+  if (m.forcedSkillDirective) dynamicContext.push(m.forcedSkillDirective);
   // 本轮寻址（2026-09-29 P0-1）：用户最新消息命中的理解话题/事实字段清单。
   // 理解档案/事实块本体在稳定层渲染为字节稳定版（不带逐条寻址标记），命中
   // 信息由此块沉底承载——标记位置从稳定层挪到动态层，前缀缓存不再逐轮断裂。

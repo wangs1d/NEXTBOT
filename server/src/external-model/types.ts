@@ -232,6 +232,11 @@ export type AgentPromptMemoryContext = {
    */
   semanticIntent?: string;
   /**
+   * 本轮指定技能指令块：用户显式选择技能时注入，要求模型必须调用对应工具，
+   * 不得手写结果或改用其它路径。普通轮缺省（零注入）。
+   */
+  forcedSkillDirective?: string;
+  /**
    * 用户兴趣关注列表（InterestWatcher 接线）：agent 在 system 中看到用户
    * 长期关注的人/事/物（【用户兴趣关注列表】块），话题接得住，且提示用
    * interest.manage 工具维护。无列表时不注入（零开销）。

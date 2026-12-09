@@ -1926,8 +1926,8 @@ export async function createAppServices(
 
   // 旅行数据维护：把媒体补全能力（照片+视频+评论）接进维护服务，
   // 并在启动后延迟跑一次存量图片本地化（把历史遗留的第三方外链抓成本机资产）。
-  travelDataRefresh.setMediaFetcher((name, type, lat, lon) =>
-    travelPlanningService.backfillMediaForPoi(name, type, lat, lon),
+  travelDataRefresh.setMediaFetcher((name, type, lat, lon, destination, nameEn) =>
+    travelPlanningService.backfillMediaForPoi(name, type, lat, lon, destination, nameEn),
   );
   travelDataRefresh.scheduleStartupLocalize();
   // 存量行程封面分流：同目的地多份行程不再共用一张卡面图（启动后延迟跑一次）

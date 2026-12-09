@@ -387,6 +387,11 @@ export type BuildPromptContextInput = {
    */
   semanticIntent?: string;
   /**
+   * 用户显式选择的技能（工具名）。非空时注入【本轮指定技能】硬指令块，
+   * 要求模型必须调用对应工具；普通轮缺省。
+   */
+  forcedSkills?: string[];
+  /**
    * 本轮车道（agent-core 路由结果）：顺嘴搭车块只允许进对话面（chat），
    * 任务面交付形态单一、旁注会污染结构化输出，故按车道门控。
    */
@@ -940,6 +945,9 @@ export class PromptContextBuilder {
       // 仍经 KV memory_commitments / memory_open_loops 与 epitome 条目注入。
       ...(conversationTimeline ? { conversationTimeline } : {}),
       ...(input.semanticIntent ? { semanticIntent: input.semanticIntent } : {}),
+      ...(input.forcedSkills?.length
+        ? { forcedSkillDirective: this.buildForcedSkillDirective(input.forcedSkills) }
+        : {}),
       // 2026-08-20 修复「对话面第二句说没拿到定位」：
       // 此前 assembleMemory 只用 input.userLocation 提取时区给 currentTime,从未把它
       // 写进 promptMemory。LLM 在对话面查天气/位置类问题时,系统 prompt 缺失
@@ -1089,6 +1097,21 @@ export class PromptContextBuilder {
   }
 
   /**
+   * 用户显式选择的技能指令块：把「必须用这个技能」从模型自觉变成本轮硬约束。
+   * 技能显示名取自 SkillManager，缺失时回退工具名（不阻断执行）。
+   */
+  private buildForcedSkillDirective(forcedSkills: readonly string[]): string {
+    const labels = forcedSkills.map(
+      (name) => this.deps.skillManager?.get(name)?.displayName ?? name,
+    );
+    return (
+      `【本轮指定技能】\n用户已在输入区显式选择：${labels.join("、")}。` +
+      "本轮必须调用对应工具完成，不得自行手写结果、不得跳过工具或改用其它路径替代；" +
+      "工具回执是唯一事实源。"
+    );
+  }
+
+  /**
    * 构建可复用技能轻量索引（Level 0 渐进式召回）。
    *
    * 参考 skill_index 设计：只注入 name + description + skillType + tags 的
@@ -1198,6 +1221,7 @@ export class PromptContextBuilder {
       Boolean(memory.travelState) ||
       Boolean(memory.toolPlan) ||
       Boolean(memory.skillIndex) ||
+      Boolean(memory.forcedSkillDirective) ||
       Boolean(memory.currentTime) ||
       Boolean(memory.deviceEnvironment) ||
       Boolean(memory.clientSurfaces) ||

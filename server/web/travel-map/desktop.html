@@ -442,7 +442,7 @@ img{display:block;width:100%;height:100%;object-fit:cover}
             <div class="map-legend" id="mapLegend"></div>
             <div id="map"></div>
             <div class="map-mark" id="mapMark"></div>
-            <div class="map-attrib">© OpenStreetMap · OpenFreeMap</div>
+            <div class="map-attrib">© OpenStreetMap · OpenFreeMap · 地形 AW3D30 (JAXA)</div>
             <div class="map-loading" id="mapLoading">底图加载中…</div>
           </div>
         </div>
@@ -1032,7 +1032,8 @@ function ensureMap(cb){
   var map=new maplibregl.Map({
     container:$('map'),style:mapStyleUrl(),
     center:c,zoom:mapState.center?12:11,
-    attributionControl:false,dragRotate:false,pitchWithRotate:false
+    // 3D：默认 55° 俯仰 + 可旋转/仰俯；地形与楼体由服务端样式注入
+    attributionControl:false,pitch:55,maxPitch:85,dragRotate:true,pitchWithRotate:true
   });
   // 缩放交互（2026-10-15 二次定调）：滚轮缩放根因在 webview_windows 插件原生
   // SendScroll 把 WHEEL 事件坐标硬编码 (0,0)——已 fork 修复改用光标实时位置，
@@ -1087,10 +1088,10 @@ function addRouteLayers(){
     filter:['==',['get','state'],'todo'],layout:cap,
     paint:{'line-color':'#ffffff','line-width':1.6,'line-opacity':.15,'line-dasharray':[1.2,2.2]}});
   map.addLayer({id:'route-glow',type:'line',source:ROUTE_SRC,
-    filter:['==',['get','state'],'linked'],layout:cap,
+    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],true]],layout:cap,
     paint:{'line-color':'#ffffff','line-width':14,'line-opacity':.10,'line-blur':7}});
   map.addLayer({id:'route-line',type:'line',source:ROUTE_SRC,
-    filter:['==',['get','state'],'linked'],layout:cap,
+    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],true]],layout:cap,
     paint:{'line-color':'#ffffff','line-width':3.4,'line-opacity':.97}});
   // 直线降级段：细虚线，与真实路网一眼可分
   map.addLayer({id:'route-straight',type:'line',source:ROUTE_SRC,
@@ -1100,7 +1101,7 @@ function addRouteLayers(){
     paint:{'line-color':'#ffffff','line-width':3.4,'line-opacity':1}});
   // 连完后的流光：白虚线循环推进（复刻旧行程页的流光语言）
   map.addLayer({id:'route-flow',type:'line',source:ROUTE_SRC,
-    filter:['==',['get','state'],'linked'],layout:cap,
+    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],true]],layout:cap,
     paint:{'line-color':'#ffffff','line-width':2.2,'line-opacity':0,'line-dasharray':DASH_SEQ[0]}});
 }
 function updateFlow(on){
@@ -1263,9 +1264,12 @@ function updateLegend(list,total){
   var km=0,min=0;
   list.forEach(function(l){km+=Number(l.distanceKm)||0;min+=Number(l.durationMin)||0;});
   var missing=(total||0)-list.length;
+  var amap=list.filter(function(l){return l.source==='amap';}).length;
+  var osrm=list.filter(function(l){return l.source==='osrm';}).length;
+  var srcTxt=amap&&!osrm?'真实路网 · 高德':(osrm&&!amap?'真实路网 · OSM':'真实路网 · 高德/OSM');
   el.innerHTML='<span>当天路线</span><span class="sep"></span><b>'+km.toFixed(1)+' km</b>'+
     '<span class="sep"></span><b>'+t2s(min)+'</b><span class="sep"></span>'+
-    (missing>0?'<span class="warn">'+missing+' 段未接路网 · 按直线</span>':'<span>真实路网 · OSM</span>');
+    (missing>0?'<span class="warn">'+missing+' 段未接路网 · 按直线</span>':'<span>'+srcTxt+'</span>');
   el.className='map-legend on';
 }
 /** 取当天真实路网（带同日去重：切天/切站不重复打外网） */
@@ -1309,8 +1313,14 @@ function playRoute(items,seq,list,key){
   function nextLeg(){
     if(i>=seq.length-1){commitRoute(seq,by,seq.length-1);updateFlow(true);return;}
     var leg=by[i];
-    var coords=leg?leg.coordinates:[[seq[i].lng,seq[i].lat],[seq[i+1].lng,seq[i+1].lat]];
-    growLeg(coords,function(){
+    // 该段没有真实路网：不画「生长中的实线」（那是假装路网），只推进到虚线示意
+    if(!leg){
+      i++;
+      commitRoute(seq,by,i);
+      mapState.tick=setTimeout(nextLeg,120);
+      return;
+    }
+    growLeg(leg.coordinates,function(){
       i++;
       commitRoute(seq,by,i);
       mapState.tick=setTimeout(nextLeg,260);
@@ -1509,6 +1519,8 @@ function enrichLive(sp){
   var base=apiBase();
   if(!base)return;
   var qs='name='+encodeURIComponent(sp.n)+'&photos=1';
+  if(typeof META!=='undefined'&&META&&META.city)qs+='&dest='+encodeURIComponent(META.city);
+  if(sp.en)qs+='&en='+encodeURIComponent(sp.en);
   if(sp.t)qs+='&type='+encodeURIComponent(sp.t);
   if(sp.loc)qs+='&lat='+sp.loc.lat+'&lng='+sp.loc.lng;
   fetch(base+'/travel-poi/details?'+qs,{headers:{Accept:'application/json'}})

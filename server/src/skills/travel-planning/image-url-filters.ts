@@ -20,6 +20,7 @@ export const WIKI_BLOCKED_PATTERNS = [
 // 是仅存的画质过滤（与 WIKI_BLOCKED_PATTERNS 文件名黑名单同族）。
 export const STOCK_WATERMARK_HOST_SUFFIXES = [
   '699pic.com',      // 摄图网（贵阳封面实测水印）
+  'shetu66.com',     // 摄图网图床（马尔代夫封面试选池实测水印图来源）
   'nipic.com',       // 我图网
   'vcg.com',         // 视觉中国
   'gettyimages.com', // Getty
@@ -29,6 +30,13 @@ export const STOCK_WATERMARK_HOST_SUFFIXES = [
   '818ps.com',       // 稿定旗下
   'photophoto.cn',   // 图行天下
   'quanjing.com',    // 全景网
+  '58pic.com',       // 千图网
+  '16pic.com',       // 六图网
+  'tukuppt.com',     // 熊猫办公
+  '51miz.com',       // 觅知网
+  'ooopic.com',      // 我图网
+  '90sheji.com',     // 90设计
+  'zhituad.com',     // 智图网
 ] as const;
 
 export function isStockWatermarkHost(url: string): boolean {

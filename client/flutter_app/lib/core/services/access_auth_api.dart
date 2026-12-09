@@ -13,16 +13,22 @@ class AccessAuthResult<T> {
     required this.ok,
     this.value,
     this.error,
+    this.authInvalid = false,
   });
 
   final bool ok;
   final T? value;
   final String? error;
 
+  /// 失败是否属于「服务端明确判定凭据不可用」（401 / 凭据不存在 / 超续期
+  /// 宽限期）。只有它才允许清本地凭据回登录页；网络超时、5xx、断网都不算，
+  /// 否则弱网下会把好凭据误删成「一登录就掉线」。
+  final bool authInvalid;
+
   factory AccessAuthResult.success(T value) =>
       AccessAuthResult._(ok: true, value: value);
-  factory AccessAuthResult.failure(String error) =>
-      AccessAuthResult._(ok: false, error: error);
+  factory AccessAuthResult.failure(String error, {bool authInvalid = false}) =>
+      AccessAuthResult._(ok: false, error: error, authInvalid: authInvalid);
 }
 
 /// 鉴权开关状态（GET /api/auth/status）。
@@ -290,7 +296,7 @@ class AccessAuthApi {
   Future<AccessAuthResult<bool>> _refreshOnce() async {
     final String? current = AccessCredentialStore.instance.token;
     if (current == null || current.isEmpty) {
-      return AccessAuthResult.failure("本机没有可用凭据");
+      return AccessAuthResult.failure("本机没有可用凭据", authInvalid: true);
     }
     try {
       // 401 最多重试两次（短退避）：服务端轮换有 60s 重叠窗口，但后端若在
@@ -332,6 +338,9 @@ class AccessAuthApi {
         if (res.statusCode != 401 || attempt == maxAttempts - 1) {
           return AccessAuthResult.failure(
             data["error"]?.toString() ?? "续期失败: ${res.statusCode}",
+            // 401 是唯一能证明「这份凭据服务端不认」的状态码；5xx/403 等
+            // 服务端故障不能当成登录失效。
+            authInvalid: res.statusCode == 401,
           );
         }
         await Future<void>.delayed(Duration(milliseconds: 250 * (attempt + 1)));

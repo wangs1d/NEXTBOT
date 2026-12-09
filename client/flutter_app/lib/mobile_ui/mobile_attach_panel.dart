@@ -16,8 +16,9 @@ import "mobile_theme.dart";
 ///
 /// 结构（对齐设计稿）：
 /// - 顶部拖拽把手
-/// - 一排五个功能入口：拍照 / 相册 / 辅助拍照 / 本地文件 / 打电话
-///   （辅助拍照只存相册不进聊天；拍给 Agent 的照片走「拍照」）
+/// - 一排功能入口：拍照 / 相册 / 辅助拍照 / 技能 / 打电话
+///   （辅助拍照只存相册不进聊天；拍给 Agent 的照片走「拍照」；
+///    「技能」关闭面板后由外层拉起技能选择弹窗）
 /// - 下面直接铺最近相册九宫格（右下角选择圈）
 ///
 /// 交互（2026-11-19 起，对齐主流相册勾选）：
@@ -26,16 +27,20 @@ import "mobile_theme.dart";
 ///   由调用方让用户配文字后一并发送，面板只负责选图
 ///
 /// 返回 `List<VisionWireFrame>`（空列表代表取消）；打电话项通过
-/// [onCall] 回调外部处理，面板本身不 pop。
+/// [onCall] 回调外部处理，技能项通过 [onSkill] 回调外部拉起选择弹窗。
 class MobileAttachPanel extends StatefulWidget {
   const MobileAttachPanel({
     super.key,
     required this.onCall,
+    required this.onSkill,
     this.agentName,
   });
 
   /// 点「打电话」时回调，由外层决定拉起哪个通话入口。
   final VoidCallback onCall;
+
+  /// 点「技能」时回调：面板先关闭，再由外层从底部拉起技能选择弹窗。
+  final VoidCallback onSkill;
 
   /// 用户为 Agent 设置的名字；空串时由引导页回退到占位名 Agent。
   final String? agentName;
@@ -43,6 +48,7 @@ class MobileAttachPanel extends StatefulWidget {
   static Future<List<VisionWireFrame>?> show(
     BuildContext context, {
     required VoidCallback onCall,
+    required VoidCallback onSkill,
     String? agentName,
   }) {
     return showModalBottomSheet<List<VisionWireFrame>>(
@@ -51,7 +57,7 @@ class MobileAttachPanel extends StatefulWidget {
       backgroundColor: Colors.transparent,
       barrierColor: Colors.black54,
       builder: (BuildContext sheetContext) =>
-          MobileAttachPanel(onCall: onCall, agentName: agentName),
+          MobileAttachPanel(onCall: onCall, onSkill: onSkill, agentName: agentName),
     );
   }
 
@@ -165,12 +171,8 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     Navigator.of(context).pop(frames);
   }
 
-  /// 「本地文件」：走系统文件管理器（非相册），从任意目录选图片文件。
-  Future<void> _pickLocalFile() async {
-    final VisionWireFrame? frame = await pickLocalFileVisionWireFrame();
-    if (!mounted || frame == null) return;
-    Navigator.of(context).pop(<VisionWireFrame>[frame]);
-  }
+  /// 「本地文件」入口已下线（2026-12-09）：手机端附件面板只保留拍照/相册/
+  /// 辅助拍照/打电话，避免与技能入口抢占输入栏空间。
 
   @override
   Widget build(BuildContext context) {
@@ -243,11 +245,18 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                     onTap: _takeGuidedPhoto,
                   ),
                   _actionTile(
-                    icon: Icons.folder_outlined,
-                    label: "本地文件",
+                    icon: Icons.auto_awesome_outlined,
+                    label: "技能",
                     color: iconColor,
                     labelColor: labelColor,
-                    onTap: _pickLocalFile,
+                    onTap: () {
+                      final VoidCallback openSkills = widget.onSkill;
+                      Navigator.of(context).pop(<VisionWireFrame>[]);
+                      // 等附件面板退场后再拉起技能弹窗，避免两个底部弹窗抢动画。
+                      WidgetsBinding.instance.addPostFrameCallback(
+                        (_) => openSkills(),
+                      );
+                    },
                   ),
                   _actionTile(
                     icon: Icons.phone_outlined,

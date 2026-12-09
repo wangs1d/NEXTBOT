@@ -15,9 +15,10 @@ import { PlanningService } from "../src/skills/travel-planning/travel-planning-s
  */
 
 type ImageProbe = {
-  fetchRealImages(name: string, type: string, lat?: number, lon?: number): Promise<string[]>;
+  fetchRealImages(name: string, type: string, lat?: number, lon?: number, destination?: string, nameEn?: string): Promise<string[]>;
   fetchBingImages(query: string, limit?: number): Promise<string[]>;
-  fetchReachableImages(name: string): Promise<string[]>;
+  fetchReachableImages(name: string, qualifier?: string, destination?: string): Promise<string[]>;
+  fetchStockImagesFor(type: string, name: string, destination?: string): Promise<string[]>;
   wikiImagesReachable(): Promise<boolean>;
 };
 
@@ -37,8 +38,63 @@ test("配图走注入的搜索端口（不再依赖 Wikimedia）", async () => {
   assert.deepEqual(queries, ["楼外楼 美食"], "查询词=地名+类型限定词（2026-10-15：裸名图搜会配出不相关实拍）");
 });
 
-test("端口返回空时降级到内置必应抓取", async () => {
-  const svc = new PlanningService(undefined, { searchImages: async () => [] });
+test("目的地参与图搜查询词：同名 POI 不再串城（马尔代夫国家博物馆≠北京）", async () => {
+  const queries: string[] = [];
+  const svc = new PlanningService(undefined, {
+    searchImages: async (query) => {
+      queries.push(query);
+      return ["https://cdn.example.com/museum.jpg"];
+    },
+  });
+  await asProbe(svc).fetchRealImages("国家博物馆", "attraction", 4.177, 73.51, "马尔代夫");
+  assert.deepEqual(queries, ["马尔代夫 国家博物馆 景点"]);
+});
+
+test("境外 POI 有英文规范名时优先英文图搜（中文通用名会被本国地标抢走）", async () => {
+  const queries: string[] = [];
+  const svc = new PlanningService(undefined, {
+    searchImages: async (query) => {
+      queries.push(query);
+      return ["https://cdn.example.com/museum-maldives.jpg"];
+    },
+  });
+  await asProbe(svc).fetchRealImages(
+    "国家博物馆",
+    "attraction",
+    4.177,
+    73.51,
+    "马尔代夫",
+    "National Museum of Maldives",
+  );
+  assert.deepEqual(queries, ["National Museum of Maldives"]);
+});
+
+test("图库源不可用时用图片搜索端口按「目的地+类别」补位", async () => {
+  const queries: string[] = [];
+  const svc = new PlanningService(undefined, {
+    searchImages: async (query) => {
+      queries.push(query);
+      return ["https://cdn.example.com/maldives-resort.jpg"];
+    },
+  });
+  const urls = await asProbe(svc).fetchStockImagesFor("hotel", "索尼娃贾尼", "马尔代夫");
+  assert.deepEqual(urls, ["https://cdn.example.com/maldives-resort.jpg"]);
+  assert.match(queries[0] ?? "", /马尔代夫/);
+});
+
+test("图搜端口返回的水印站/图标类 URL 被过滤", async () => {
+  const svc = new PlanningService(undefined, {
+    searchImages: async () => [
+      "https://img.shetu66.com/watermarked.png",
+      "https://cdn.example.com/icon-logo.png",
+      "https://cdn.example.com/real-photo.jpg",
+    ],
+  });
+  const imgs = await asProbe(svc).fetchRealImages("苏丹公园", "attraction", 4.17, 73.51, "马尔代夫");
+  assert.deepEqual(imgs, ["https://cdn.example.com/real-photo.jpg"]);
+});
+
+test("端口返回空时降级到内置必应抓取", async () => {  const svc = new PlanningService(undefined, { searchImages: async () => [] });
   const probe = asProbe(svc);
   probe.fetchBingImages = async () => ["https://cdn.example.com/bing.jpg"];
   const imgs = await probe.fetchRealImages("西湖", "attraction", 30.2489, 120.1492);

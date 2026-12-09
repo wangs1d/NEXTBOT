@@ -1463,15 +1463,18 @@ class MobileChatController extends ChangeNotifier {
   /// [_flushPendingUserMessages] 按序补发。服务端按 messageId 幂等去重，
   /// 补发重复无害。
   Future<String?> send(String raw,
-      {List<VisionWireFrame>? visionFrames}) async {
+      {List<VisionWireFrame>? visionFrames, List<String>? forcedSkills}) async {
     final String text = raw.trim();
     final bool hasFrames = visionFrames != null && visionFrames.isNotEmpty;
+    final bool hasForcedSkills = forcedSkills != null && forcedSkills.isNotEmpty;
     if (text.isEmpty && !hasFrames) return null;
     // 新消息一发出就撤掉旧轮次的接续建议（过期会诱导误点）。
     _clearStaleFollowUps();
     // 旅游规划（2026-11-14 手机端根修）：命中规划意图或已在规划会话中，
     // 直接在当前聊天流里推进 plan-session 问答流，不跳转规划页、不发 WS。
-    if (!hasFrames && !isSideChatActive) {
+    // 显式技能调用（2026-12-09）：用户已点名技能时不走本地 plan 流，改为把
+    // forcedSkills 发到服务端，由服务端强制该技能执行。
+    if (!hasFrames && !hasForcedSkills && !isSideChatActive) {
       final TravelPlanFlowController? flow = _planFlow;
       if (flow != null && !flow.completed) {
         if (flow.busy) return null;
@@ -1515,6 +1518,10 @@ class MobileChatController extends ChangeNotifier {
     if (hasFrames) {
       payload["visionFrames"] =
           visionFrames.map((VisionWireFrame f) => f.toJson()).toList();
+    }
+    if (hasForcedSkills) {
+      // 显式技能调用：服务端据此强制工具可见并注入本轮指定技能指令。
+      payload["forcedSkills"] = forcedSkills;
     }
     messages.add(userMsg);
     _settleNameCards();

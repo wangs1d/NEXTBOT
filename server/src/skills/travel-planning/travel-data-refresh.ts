@@ -50,6 +50,8 @@ export type PoiMediaFetcher = (
   type: PoiMediaType,
   latitude?: number,
   longitude?: number,
+  destination?: string,
+  nameEn?: string,
 ) => Promise<{ images: number; videos: number; reviews: number }>;
 
 /** 一次补全任务新增的媒体数量
@@ -98,7 +100,12 @@ class TravelDataRefreshService {
         const head = travelPoiDb.getMediaPoi(key);
         if (!head) continue;
         try {
-          const r = await travelMediaStore.materializeEntryImages(head.type as PoiMediaType, head.name);
+          const r = await travelMediaStore.materializeEntryImages(
+            head.type as PoiMediaType,
+            head.name,
+            undefined,
+            head.destination ?? undefined,
+          );
           if (r.checked > 0) summary.scannedPois++;
           summary.checkedImages += r.checked;
           summary.localizedImages += r.localized;
@@ -145,12 +152,19 @@ class TravelDataRefreshService {
         const idx = cursor++;
         if (idx >= targets.length) return;
         const poi = targets[idx]!;
+        let nameEn: string | undefined;
+        try {
+          const payload = poi.payload_json ? (JSON.parse(poi.payload_json) as { nameEn?: string }) : undefined;
+          nameEn = payload?.nameEn;
+        } catch { /* 旧数据 payload 异常时退回中文名检索 */ }
         try {
           const r = await fetcher(
             poi.name,
             poi.type as PoiMediaType,
             poi.latitude ?? undefined,
             poi.longitude ?? undefined,
+            city.destination,
+            nameEn,
           );
           added.images += r.images;
           if (r.images > 0) filled++;

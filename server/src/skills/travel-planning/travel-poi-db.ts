@@ -49,6 +49,8 @@ export interface DbMediaPoiRow {
   poi_key: string;
   type: string;
   name: string;
+  /** 所属目的地（2026-12-09：同名 POI 跨城市隔离） */
+  destination: string | null;
   latitude: number | null;
   longitude: number | null;
   updated_at: string;
@@ -121,6 +123,7 @@ class TravelPoiDb {
         poi_key TEXT PRIMARY KEY,
         type TEXT NOT NULL,
         name TEXT NOT NULL,
+        destination TEXT,
         latitude REAL,
         longitude REAL,
         updated_at TEXT NOT NULL
@@ -135,6 +138,11 @@ class TravelPoiDb {
       );
       CREATE INDEX IF NOT EXISTS idx_media_poi ON media(poi_key);
     `);
+    // 旧库补列：media_pois 早期没有 destination（同名 POI 跨城市串图根因）
+    const cols = this.db.prepare('PRAGMA table_info(media_pois)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'destination')) {
+      this.db.exec('ALTER TABLE media_pois ADD COLUMN destination TEXT;');
+    }
   }
 
   // ======================== 通用访问 ========================
@@ -353,6 +361,7 @@ class TravelPoiDb {
     poiKey: string;
     type: string;
     name: string;
+    destination?: string;
     latitude?: number;
     longitude?: number;
   }): void {
@@ -360,12 +369,12 @@ class TravelPoiDb {
     const existing = this.getMediaPoi(row.poiKey);
     if (existing) {
       this.db
-        .prepare('UPDATE media_pois SET latitude = COALESCE(?, latitude), longitude = COALESCE(?, longitude), updated_at = ? WHERE poi_key = ?')
-        .run(row.latitude ?? null, row.longitude ?? null, now, row.poiKey);
+        .prepare('UPDATE media_pois SET latitude = COALESCE(?, latitude), longitude = COALESCE(?, longitude), destination = COALESCE(?, destination), updated_at = ? WHERE poi_key = ?')
+        .run(row.latitude ?? null, row.longitude ?? null, row.destination ?? null, now, row.poiKey);
     } else {
       this.db
-        .prepare('INSERT INTO media_pois (poi_key, type, name, latitude, longitude, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(row.poiKey, row.type, row.name, row.latitude ?? null, row.longitude ?? null, now);
+        .prepare('INSERT INTO media_pois (poi_key, type, name, destination, latitude, longitude, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(row.poiKey, row.type, row.name, row.destination ?? null, row.latitude ?? null, row.longitude ?? null, now);
     }
   }
 

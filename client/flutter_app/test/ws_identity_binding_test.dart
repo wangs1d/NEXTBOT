@@ -34,12 +34,16 @@ class _Harness {
   /// 对每条 `session.init` 回的错误码（模拟服务端身份拒收）。
   String? rejectInitCode;
 
+  /// 首条 `session.init` 后按「凭据失效」关闭连接（1008 token_expired）。
+  /// 只关第一次：续期换新 token 后的第二次握手应被放行。
+  bool rejectFirstInitAsTokenExpired = false;
+
   List<String> get types =>
       frames.map((Map<String, dynamic> f) => f["type"].toString()).toList();
 
   Map<String, dynamic> payloadOf(Map<String, dynamic> frame) {
     final Object? p = frame["payload"];
-    return p is Map ? Map<String, dynamic>.from(p as Map) : <String, dynamic>{};
+    return p is Map ? Map<String, dynamic>.from(p) : <String, dynamic>{};
   }
 
   Iterable<Map<String, dynamic>> ofType(String type) =>
@@ -69,7 +73,26 @@ Future<_Harness> _startServer() async {
       } catch (_) {
         return;
       }
-      harness.frames.add(event!);
+      harness.frames.add(event);
+      if (event["type"] == "session.init" &&
+          harness.rejectFirstInitAsTokenExpired) {
+        // 只失效第一次：服务端发完 TOKEN_INVALID 立刻 1008 关闭（真实行为）。
+        harness.rejectFirstInitAsTokenExpired = false;
+        ws.add(jsonEncode(<String, dynamic>{
+          "type": "error.event",
+          "payload": <String, dynamic>{
+            "code": "TOKEN_INVALID",
+            "message": "本机访问凭据已失效，请重新登录",
+          },
+        }));
+        unawaited(
+          Future<void>.delayed(
+            const Duration(milliseconds: 20),
+            () => ws.close(1008, "token_expired"),
+          ),
+        );
+        return;
+      }
       if (event["type"] == "session.init" && harness.rejectInitCode != null) {
         ws.add(jsonEncode(<String, dynamic>{
           "type": "error.event",
@@ -110,12 +133,17 @@ Future<void> _waitFor(
   }
 }
 
-WsChatService _service(String url) => WsChatService(
+WsChatService _service(
+  String url, {
+  Future<AccessAuthResult<bool>> Function()? refresh,
+}) =>
+    WsChatService(
       url: url,
       heartbeatInterval: const Duration(seconds: 30),
       heartbeatTimeout: const Duration(seconds: 60),
       probeGrace: const Duration(seconds: 10),
       connectTimeout: const Duration(seconds: 3),
+      credentialRefresher: refresh,
     );
 
 Map<String, dynamic> _chatPayload(String messageId) => <String, dynamic>{
@@ -340,5 +368,125 @@ void main() {
     final WsChatService service = _service("ws://127.0.0.1:1/ws");
     addTearDown(() => service.close());
     expect(service.reannounceSessionInit(), isFalse);
+  });
+
+  test("服务端 1008 token_expired：先续期再用新 token 重连，不拿旧 token 自旋", () async {
+    ApiConfig.runtimeUserId = "owner@example.com";
+    await AccessCredentialStore.instance.save(
+      const AccessDeviceBinding(
+        token: "stale-token",
+        userId: "owner@example.com",
+      ),
+    );
+    final _Harness server = await _startServer();
+    server.rejectFirstInitAsTokenExpired = true;
+    int refreshCalls = 0;
+    final WsChatService service = _service(
+      server.url,
+      refresh: () async {
+        refreshCalls += 1;
+        // 服务端续期成功：落盘新 token（测试环境无 path_provider，内存态生效）。
+        await AccessCredentialStore.instance.save(
+          const AccessDeviceBinding(
+            token: "fresh-token",
+            userId: "owner@example.com",
+          ),
+        );
+        return AccessAuthResult.success(true);
+      },
+    );
+    final List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
+    final StreamSubscription<Map<String, dynamic>> sub =
+        service.events.listen(events.add);
+    addTearDown(() async {
+      await sub.cancel();
+      await service.close();
+      await server.close();
+      await AccessCredentialStore.instance.clear();
+    });
+
+    service.connect();
+    // 首次握手一定会被服务端踢掉，真正的「连上」发生在续期后的第二次握手。
+    await _waitFor(
+      () => server.ofType("session.init").length >= 2,
+      timeout: const Duration(seconds: 10),
+    );
+    await _waitFor(
+      () => service.isConnected,
+      timeout: const Duration(seconds: 10),
+    );
+
+    expect(refreshCalls, 1, reason: "收到 1008/TOKEN_INVALID 必须先续期");
+    expect(
+      server.ofType("session.init").length,
+      2,
+      reason: "续期成功只应重连一次，不能拿同一枚旧 token 反复敲门",
+    );
+    expect(
+      server.payloadOf(server.ofType("session.init").last)["token"],
+      "fresh-token",
+      reason: "重连必须使用续期后的新 token",
+    );
+    expect(
+      events.any((Map<String, dynamic> e) => e["type"] == "ws_auth_expired"),
+      isFalse,
+      reason: "续期成功不应把用户踢回登录页",
+    );
+  });
+
+  test("续期被服务端 401 拒绝：清凭据、发一次 ws_auth_expired 并停止自动重连", () async {
+    ApiConfig.runtimeUserId = "owner@example.com";
+    await AccessCredentialStore.instance.save(
+      const AccessDeviceBinding(
+        token: "revoked-token",
+        userId: "owner@example.com",
+      ),
+    );
+    final _Harness server = await _startServer();
+    server.rejectFirstInitAsTokenExpired = true;
+    int refreshCalls = 0;
+    final WsChatService service = _service(
+      server.url,
+      refresh: () async {
+        refreshCalls += 1;
+        return AccessAuthResult.failure(
+          "本机访问凭据已失效，请重新登录",
+          authInvalid: true,
+        );
+      },
+    );
+    final List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
+    final StreamSubscription<Map<String, dynamic>> sub =
+        service.events.listen(events.add);
+    addTearDown(() async {
+      await sub.cancel();
+      await service.close();
+      await server.close();
+      await AccessCredentialStore.instance.clear();
+    });
+
+    service.connect();
+    await _waitFor(
+      () => events.any((Map<String, dynamic> e) => e["type"] == "ws_auth_expired"),
+      timeout: const Duration(seconds: 10),
+    );
+
+    expect(refreshCalls, 1, reason: "续期只应发起一次，不能拿旧 token 自旋");
+    expect(AccessCredentialStore.instance.hasCredentials, isFalse);
+    expect(
+      events
+          .where((Map<String, dynamic> e) => e["type"] == "ws_auth_expired")
+          .length,
+      1,
+      reason: "终止事件只发一次，避免 UI 反复弹登录失效",
+    );
+
+    // 已进入终止态：不允许再排重连（否则就是「连接断开，正在自动重连…」死循环）。
+    await Future<void>.delayed(const Duration(milliseconds: 2500));
+    expect(
+      server.ofType("session.init").length,
+      1,
+      reason: "凭据已废时必须停止自动重连，等用户重新登录",
+    );
   });
 }

@@ -2175,20 +2175,22 @@ class _BillMiniPanel extends StatelessWidget {
   }
 }
 
-/// 邮件卡卡面：平铺最近几封要事，每封一行「标题 + 内容摘要 + 时间」。
-/// 「几个」指同屏并列多封而不是轮播一封；完整内容点卡进详情页看。
+/// 邮件卡卡面：按 markdown 有序列表样式平铺最近几封要事，
+/// 每封一行「序号 + 标题 + 内容摘要 + 时间」（如 `1. 标题 摘要`）。
+/// 同屏并列展示最近 3 封而不是轮播一封；完整内容点卡进详情页看。
 ///
 /// 高度自适应（2026-12-07 溢出根修）：槽位卡给面板的高度随屏高/窗口变化
 /// （测试窗 600 高时只剩 65px，3 行放不下 → RenderFlex 溢出 7px 崩树）。
-/// 行高改为固定口径（正文 12.5 × 1.35 ≈ 17 + 行距 6），按可用高度只渲染
-/// 放得下的行数——最新一封永远在第一行，永不溢出。
+/// 行高改为固定口径（正文 12.5 × 1.35 ≈ 17 + 行距 5），按可用高度只渲染
+/// 放得下的行数——最新一封永远在第一行，永不溢出。收紧后最小槽位也稳定 3 条。
 class _MailStackPanel extends StatelessWidget {
   const _MailStackPanel({required this.items});
 
   final List<Map<String, dynamic>> items;
 
-  /// 单行固定口径：标题行 17px + 行距 6px。
-  static const double _rowExtent = 17 + 6;
+  /// 单行固定口径：标题行 17px + 行距 5px。
+  /// 收紧行距是为了在槽位卡最小可用高度（≈65px）下也稳定放满 3 条。
+  static const double _rowExtent = 17 + 5;
 
   @override
   Widget build(BuildContext context) {
@@ -2197,7 +2199,7 @@ class _MailStackPanel extends StatelessWidget {
       builder: (BuildContext context, BoxConstraints constraints) {
         final double h = constraints.maxHeight;
         final int maxRows = h.isFinite
-            ? ((h + 6) ~/ _rowExtent).clamp(0, items.length)
+            ? ((h + 5) ~/ _rowExtent).clamp(0, items.length)
             : items.length;
         final List<Map<String, dynamic>> shown =
             items.take(maxRows).toList(growable: false);
@@ -2209,10 +2211,23 @@ class _MailStackPanel extends StatelessWidget {
               Padding(
                 // 行距只在行与行之间，末行不占——配合 _rowExtent 口径整除。
                 padding: EdgeInsets.only(
-                  bottom: i == shown.length - 1 ? 0 : 6,
+                  bottom: i == shown.length - 1 ? 0 : 5,
                 ),
                 child: Row(
                   children: <Widget>[
+                    // markdown 有序列表标记（1. / 2. / 3.）：固定窄列，正文对齐。
+                    SizedBox(
+                      width: 16,
+                      child: Text(
+                        "${i + 1}.",
+                        style: TextStyle(
+                          color: p.textMuted,
+                          fontSize: 11.5,
+                          height: 1.35,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
                     Expanded(
                       child: Text.rich(
                         TextSpan(

@@ -16,10 +16,12 @@
  * 热下发与测试注入无需重载模块。
  */
 import { wgs84ToGcj02 } from "./reverse-geocode-service.js";
+import { gcj02ToWgs84 } from "../skills/travel-planning/coord-transform.js";
 
 const AMAP_GEO_BASE = "https://restapi.amap.com/v3/geocode/geo";
 const AMAP_DRIVING_BASE = "https://restapi.amap.com/v3/direction/driving";
 const AMAP_WALKING_BASE = "https://restapi.amap.com/v3/direction/walking";
+const AMAP_BICYCLING_BASE = "https://restapi.amap.com/v4/direction/bicycling";
 const AMAP_TIMEOUT_MS = 8_000;
 
 export type RouteEstimateSource = "amap" | "osrm";
@@ -156,6 +158,116 @@ export async function amapWalkingRoute(
   destination: string,
 ): Promise<AmapRouteMinutes> {
   return amapDirection(AMAP_WALKING_BASE, origin, destination);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 真实路网几何（高德路径规划折线）
+//
+// 地图上的路线必须是真实道路几何，不能用两个 POI 直接连线。国内有
+// AMAP_WEB_KEY 时优先走高德（driving / walking / bicycling），拿真实
+// 折线并统一转回 WGS-84 供 MapLibre（OSM 底图）绘制；境外/无 key/失败
+// 由调用方回落 OSRM。高德只覆盖中国大陆，边界外直接返回 null。
+// ═══════════════════════════════════════════════════════════════════
+
+export type RouteGeometryMode = "walk" | "bike" | "drive";
+
+export type AmapRouteGeometry = {
+  distanceKm: number;
+  durationMin: number;
+  /** 真实路网折线，WGS-84 [lng, lat] */
+  coordinates: Array<[number, number]>;
+};
+
+/** 是否在中国大陆范围（与 coord-transform 的 outOfChina 同口径） */
+export function isInChinaRoute(lat: number, lng: number): boolean {
+  return lat >= 0.8293 && lat <= 55.8271 && lng >= 72.004 && lng <= 137.8347;
+}
+
+/** 高德折线是 GCJ-02 的 "lng,lat;lng,lat"，按顺序转 WGS-84 后去重 */
+function parseAmapPolylineToWgs(raw: string | undefined): Array<[number, number]> {
+  if (!raw) return [];
+  const out: Array<[number, number]> = [];
+  for (const part of raw.split(";")) {
+    const [lngS, latS] = part.split(",");
+    const lng = Number(lngS);
+    const lat = Number(latS);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    const wgs = gcj02ToWgs84(lat, lng);
+    const prev = out[out.length - 1];
+    if (prev && Math.abs(prev[0] - wgs.longitude) < 1e-7 && Math.abs(prev[1] - wgs.latitude) < 1e-7) {
+      continue;
+    }
+    out.push([wgs.longitude, wgs.latitude]);
+  }
+  return out;
+}
+
+/**
+ * 高德真实路网几何：起终点（WGS-84）→ GCJ-02 请求高德 → 折线转回 WGS-84。
+ * 无 key / 境外 / 无路由 / 失败一律返回 null，绝不编造几何。
+ */
+export async function amapRouteGeometry(
+  from: GeoPoint,
+  to: GeoPoint,
+  mode: RouteGeometryMode,
+): Promise<AmapRouteGeometry | null> {
+  const key = process.env.AMAP_WEB_KEY || "";
+  if (!key) return null;
+  if (!isInChinaRoute(from.latitude, from.longitude) || !isInChinaRoute(to.latitude, to.longitude)) {
+    return null;
+  }
+  const origin = pointToAmapLocation(from, "wgs84");
+  const destination = pointToAmapLocation(to, "wgs84");
+
+  try {
+    if (mode === "bike") {
+      // 高德骑行是 v4 接口，响应体在 data.paths[] 下
+      const params = new URLSearchParams({ key, origin, destination });
+      const res = await fetch(`${AMAP_BICYCLING_BASE}?${params}`, {
+        signal: AbortSignal.timeout(AMAP_TIMEOUT_MS),
+      });
+      const json = (await res.json()) as {
+        errcode?: number;
+        data?: { paths?: Array<{ distance?: number; duration?: number; steps?: Array<{ polyline?: string }> }> };
+      };
+      const path = json.data?.paths?.[0];
+      if (json.errcode !== 0 || !path) return null;
+      const coordinates = (path.steps ?? []).flatMap((s) => parseAmapPolylineToWgs(s.polyline));
+      if (coordinates.length < 2) return null;
+      return {
+        distanceKm: Math.round(((path.distance ?? 0) / 1000) * 10) / 10,
+        durationMin: Math.max(1, Math.round((path.duration ?? 0) / 60)),
+        coordinates,
+      };
+    }
+
+    const base = mode === "walk" ? AMAP_WALKING_BASE : AMAP_DRIVING_BASE;
+    const params = new URLSearchParams({
+      key,
+      origin,
+      destination,
+      extensions: "base",
+      ...(mode === "drive" ? { strategy: "2" } : {}),
+    });
+    const res = await fetch(`${base}?${params}`, { signal: AbortSignal.timeout(AMAP_TIMEOUT_MS) });
+    const json = (await res.json()) as {
+      status?: string;
+      route?: {
+        paths?: Array<{ distance?: number; duration?: number; steps?: Array<{ polyline?: string }> }>;
+      };
+    };
+    const path = json.route?.paths?.[0];
+    if (json.status !== "1" || !path) return null;
+    const coordinates = (path.steps ?? []).flatMap((s) => parseAmapPolylineToWgs(s.polyline));
+    if (coordinates.length < 2) return null;
+    return {
+      distanceKm: Math.round(((path.distance ?? 0) / 1000) * 10) / 10,
+      durationMin: Math.max(1, Math.round((path.duration ?? 0) / 60)),
+      coordinates,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export type TravelEstimate = {

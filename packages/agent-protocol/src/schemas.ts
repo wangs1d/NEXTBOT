@@ -51,6 +51,12 @@ export const userMessageSchema = z
     durationMs: z.number().int().positive().max(120000).optional(),
     /** 客户端采集的波形数据（16-32 段归一化音量 0.0-1.0），用于气泡渲染 */
     waveform: z.array(z.number().min(0).max(1)).max(64).optional(),
+    /**
+     * 用户显式选择的技能（工具名，如 travel.plan-itinerary）。
+     * 有值即「本轮点名执行」：服务端强制该工具可见并注入指定技能指令，
+     * 不再由模型按语义自行决定是否使用。缺省表示普通轮。
+     */
+    forcedSkills: z.array(z.string().min(1).max(120)).max(4).optional(),
   })
   .superRefine((data, ctx) => {
     const hasText = data.text.trim().length > 0;

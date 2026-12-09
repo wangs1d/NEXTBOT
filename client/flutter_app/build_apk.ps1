@@ -23,7 +23,10 @@ param(
   [switch] $Lan,
   # 差量补丁：传上一版 APK 路径，构建完自动生成「上一版 → 本版」补丁并打印
   # 可直接粘进 client-manifest.android.json 的 JSON 片段（见下方生成步骤）
-  [string] $BaseApk = ""
+  [string] $BaseApk = "",
+  # 模拟器构建：额外带上原生 x86_64（产物另存 NEXTBOT-emulator.apk，不覆盖分发包）。
+  # 不带这个开关时模拟器会走 ARM 转译层，TLS 握手慢到触发建连超时。
+  [switch] $Emulator
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,13 +81,26 @@ if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
 # --no-version-check：跳过 flutter 启动时的 `git log` 版本新鲜度检查。
 # 该检查纯属提示用途；在管道资源紧张的机器上它会直接让 flutter 崩掉
 # （ProcessException: 所有的管道范例都在使用中 / OS error 231），构建跑不起来。
-# --target-platform：只打真机在用的两个 ABI（arm64 主力 + arm 老机型）。
+# --target-platform：默认只打真机在用的两个 ABI（arm64 主力 + arm 老机型）。
 # Flutter 默认会额外塞 x86_64（仅模拟器可用，占 ~62MB）——它是本包体积的
-# 头号冗余，直接不打。桌面分发仍是单个 APK，不分包。
+# 头号冗余，分发包不打。桌面分发仍是单个 APK，不分包。
+# -Emulator：额外带 x86_64（模拟器原生），产物另存 NEXTBOT-emulator.apk，
+# 避免把模拟器专用大包当成对外分发包。
+$targetPlatforms = if ($Emulator) {
+  "android-arm,android-arm64,android-x64"
+} else {
+  "android-arm,android-arm64"
+}
+if ($Emulator) {
+  $env:NEXTBOT_INCLUDE_X64 = "1"
+  Write-Host "模拟器构建：包含原生 x86_64（产物为 NEXTBOT-emulator.apk）" -ForegroundColor Cyan
+} else {
+  Remove-Item Env:\NEXTBOT_INCLUDE_X64 -ErrorAction SilentlyContinue
+}
 $buildArgs = @(
   "--no-version-check",
   "--suppress-analytics",
-  "--target-platform", "android-arm,android-arm64",
+  "--target-platform", $targetPlatforms,
   "--dart-define", "HTTP_BASE=$HttpBase",
   "--dart-define", "CONTROL_PLANE_URL=$ControlPlaneUrl",
   "--dart-define", "PAI_EDITION=$Edition"
@@ -156,7 +172,8 @@ if ($LASTEXITCODE -ne 0) {
 $src = Join-Path $PSScriptRoot "build\app\outputs\flutter-apk\app-release.apk"
 if (-not (Test-Path $src)) { throw "构建产物不存在: $src" }
 
-$dst = Join-Path ([Environment]::GetFolderPath("Desktop")) "NEXTBOT.apk"
+$apkName = if ($Emulator) { "NEXTBOT-emulator.apk" } else { "NEXTBOT.apk" }
+$dst = Join-Path ([Environment]::GetFolderPath("Desktop")) $apkName
 Copy-Item $src $dst -Force
 
 Write-Host ""

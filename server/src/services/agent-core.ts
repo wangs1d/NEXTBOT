@@ -299,6 +299,11 @@ export type HandleUserMessageOptions = {
    * 手机端回复要短、不引导桌面操作；缺省不注入（程序化调用方/旧客户端）。
    */
   deviceClass?: "desktop" | "mobile";
+  /**
+   * 用户显式选择的技能（工具名数组）。有值时本轮为「点名执行」：对应工具强制
+   * 进入可见集，并注入本轮指定技能指令；为空表示普通轮（由模型自行决定）。
+   */
+  forcedSkills?: string[];
   visionFrames?: VisionFrame[];
   onAgentPhaseStatus?: (line: string) => void;
   /** plan_execute 计划生成后回调（v2 分阶段对话交互） */
@@ -1262,6 +1267,7 @@ if (route.plane === "task") {
         cognitiveToolPlan,
         referentLines,
         webSearchForbidden,
+        forcedSkills: opts?.forcedSkills,
       });
 
       const standardDuration = Date.now() - standardStartTime;
@@ -1316,6 +1322,7 @@ if (route.plane === "task") {
             cognitiveUserPattern,
             cognitiveToolPlan,
             referentLines,
+            forcedSkills: opts?.forcedSkills,
           });
         } catch (retryErr) {
           // 降级也失败：不再用 apology 兜底文案，尝试一次最小化 LLM 调用生成回复
@@ -1913,6 +1920,8 @@ if (route.plane === "task") {
       specEvidence?: Promise<string | null>;
       /** 显式禁网轮（2026-09-23）：跳过证据注入、剥离联网工具、注入禁网说明。 */
       webSearchForbidden?: boolean;
+      /** 用户显式选择的技能（工具名）：强制可见 + 本轮指定技能指令。 */
+      forcedSkills?: string[];
       /** ephemeral 执行（后台任务派发用）：不自动落 thread，由派发方显式并入 */
       ephemeralTurn?: boolean;
       /**
@@ -2112,11 +2121,23 @@ if (route.plane === "task") {
         return pinned ? [pinned] : [];
       })();
       const preloadTools = buildDomainPreloadTools(text, corpusLane, coreNames);
+      // 显式技能调用（2026-12-09）：用户点名的技能工具强制进本轮可见集（全量
+      // schema），不再依赖 BM25 域预载或模型自行 tool_discover——「点名了就必须
+      // 在手上」是结构性保证，而不是概率召回。
+      const forcedSkillTools = (() => {
+        const wanted = new Set(ctx.forcedSkills ?? []);
+        if (wanted.size === 0) return [] as ChatCompletionTool[];
+        return corpusLane.filter(
+          (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
+        );
+      })();
       return {
         toolExposureProfile: "explicit" as const,
         chatToolsBuiltin: dedupeToolsByName([
           ...coreFiltered,
           ...mediaPinnedTools,
+          // 显式指定技能优先于预载：点名工具必须在可见集
+          ...forcedSkillTools,
           // 域预载（2026-10-09 L1）
           ...preloadTools,
           // 晋升常驻（2026-10-09 L4）：该 actor 近窗真实成功调用 ≥3 次的延迟工具
@@ -2128,11 +2149,11 @@ if (route.plane === "task") {
         // 「本轮才被召回到」的工具都必须显式声明为可增长项，否则冻结会把它们
         // 静默吃掉（事故现场：预载注入的 4 个工具全部未进可见集，turn-trace 里
         // recallInjectedNames 却仍记为「已注入」，转化率统计一并失真）。
-        // 三类都算：确定性模态 pin / 域预载 / 晋升。
+        // 三类都算：确定性模态 pin / 显式技能 / 域预载 / 晋升。
         ...((): { toolFaceGrowNames?: string[] } => {
           const growNames = [
             ...new Set(
-              [...mediaPinnedTools, ...preloadTools, ...promotedTools]
+              [...mediaPinnedTools, ...forcedSkillTools, ...preloadTools, ...promotedTools]
                 .map((t) => (t.type === "function" ? t.function?.name ?? "" : ""))
                 .filter(Boolean),
             ),
@@ -2177,6 +2198,7 @@ if (route.plane === "task") {
             // 单一调用点在 chat 车道分支（isChatLane），plane 固定 chat：
             // 顺嘴搭车块按车道门控只进对话面
             plane: "chat",
+            forcedSkills: ctx.forcedSkills,
           }) ?? {}),
           // 前台工具暴露（2026-09-19 静态双车道改造）：
           // - 静态架构（默认）：chat Core 静态常驻（感知只读 + 单步轻动作 +
@@ -2222,6 +2244,7 @@ if (route.plane === "task") {
             onToolLoopAfterBatch: onBatchFromCaller,
             userPattern: ctx.cognitiveUserPattern,
             toolPlan: ctx.cognitiveToolPlan,
+            forcedSkills: ctx.forcedSkills,
           }) ?? {}),
           toolExposureProfile,
           toolRankingHint,
@@ -2536,8 +2559,16 @@ if (route.plane === "task") {
           // 被长描述族占走，benchmark 三条实证 miss），轻动作/感知工具确定性
           // 常驻；与预载/晋升重名由下方去重收敛。
           const lightTools = buildTaskLaneRouterFirstLightTools(corpusSafe);
+          // 显式技能调用（2026-12-09）：点名技能在任务面同样强制可见。
+          const forcedSkillTools = (() => {
+            const wanted = new Set(ctx.forcedSkills ?? []);
+            if (wanted.size === 0) return [] as ChatCompletionTool[];
+            return corpusSafe.filter(
+              (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
+            );
+          })();
           const preloadNames = new Set(
-            [...domainPreload, ...travelForcePreload, ...lightTools]
+            [...domainPreload, ...travelForcePreload, ...lightTools, ...forcedSkillTools]
               .map((d) => (d.type === "function" ? d.function?.name : "") ?? "")
               .filter(Boolean),
           );
@@ -2548,6 +2579,7 @@ if (route.plane === "task") {
             chatToolsBuiltin: dedupeToolsByName([
               ...domainPreload,
               ...travelForcePreload,
+              ...forcedSkillTools,
               ...lightTools,
               ...buildPromotedChatTools(corpusSafe, preloadNames),
             ]),
@@ -2581,10 +2613,18 @@ if (route.plane === "task") {
           : toolsMatchingCapabilityBeam(corpus, ctx.turnPlan?.capabilities).filter(
               (d) => d.type !== "function" || !coreNames.has(d.function?.name ?? ""),
             );
+        // 显式技能调用（2026-12-09）：点名技能不进预算降级，强制可见。
+        const forcedSkillTools = (() => {
+          const wanted = new Set(ctx.forcedSkills ?? []);
+          if (wanted.size === 0) return [] as ChatCompletionTool[];
+          return corpus.filter(
+            (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
+          );
+        })();
         execStreamOpts = {
           ...streamOpts,
           toolExposureProfile: "explicit",
-          chatToolsBuiltin: [...coreFiltered, ...beam],
+          chatToolsBuiltin: dedupeToolsByName([...coreFiltered, ...forcedSkillTools, ...beam]),
           // 全量语料进延迟目录（prepareToolsWithToolSearch 会按可见集自动去重）
           chatToolsExtra: webForbidden ? filterWebSearchTools(corpus) : corpus,
         };

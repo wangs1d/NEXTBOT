@@ -67,6 +67,8 @@ export interface PoiMediaEntry {
   poiKey: string;
   type: PoiMediaType;
   name: string;
+  /** 所属目的地（有值时参与 poiKey，避免「国家博物馆」这类同名 POI 跨城市串图） */
+  destination?: string;
   latitude?: number;
   longitude?: number;
   images: MediaImage[];
@@ -149,9 +151,26 @@ function normalizeName(name: string): string {
     .trim();
 }
 
-/** poiKey：type:归一化名（确定性，供路由/存储对齐） */
-export function poiKeyOf(type: PoiMediaType, name: string): string {
-  return `${type}:${normalizeName(name)}`;
+/** 目的地归一：忽略大小写/括号注记/空白，剥尾部行政区划后缀（「杭州市」≈「杭州」） */
+function normalizeDestination(destination: string | undefined): string {
+  return (destination ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[（(].*?[)）]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/(特别行政区|自治州|地区|市|县|盟)$/, '');
+}
+
+/**
+ * poiKey：type[:目的地]:归一化名（确定性，供路由/存储对齐）。
+ *
+ * 目的地参与 key 是 2026-12-09 的对称性修复：此前 key 只有 type+名称，
+ * 「国家博物馆」在北京与马尔代夫共用同一条媒体记录，马尔代夫行程会直接读到
+ * 北京的博物馆照片。调用方拿得到目的地时必须传入；拿不到时保持旧 key 兼容。
+ */
+export function poiKeyOf(type: PoiMediaType, name: string, destination?: string): string {
+  const dest = normalizeDestination(destination);
+  return dest ? `${type}:${dest}:${normalizeName(name)}` : `${type}:${normalizeName(name)}`;
 }
 
 /** poiKey → 确定性文件名（slug + 8位hash，避免中文/特殊字符进路径） */
@@ -178,8 +197,8 @@ class TravelMediaStore {
   }
 
   /** 读取 POI 媒体（不存在返回 null，不落盘创建） */
-  get(type: PoiMediaType, name: string): PoiMediaEntry | null {
-    const key = poiKeyOf(type, name);
+  get(type: PoiMediaType, name: string, destination?: string): PoiMediaEntry | null {
+    const key = poiKeyOf(type, name, destination);
     const hit = this.mem.get(key);
     if (hit) return hit;
     const loaded = this.loadFromStore(key);
@@ -192,14 +211,19 @@ class TravelMediaStore {
    * 与 get() 的区别：get() 会把整个 entry（含元数据）读进内存缓存，
    * 装配时只需要 url 字符串。
    */
-  imageUrls(type: PoiMediaType, name: string, source?: MediaImage['source']): string[] {
-    const images = this.get(type, name)?.images ?? [];
+  imageUrls(
+    type: PoiMediaType,
+    name: string,
+    source?: MediaImage['source'],
+    destination?: string,
+  ): string[] {
+    const images = this.get(type, name, destination)?.images ?? [];
     return (source ? images.filter((i) => i.source === source) : images).map((i) => i.url);
   }
 
   /** 聚合统计（供排序/前端徽标，无媒体时返回 null） */
-  aggregate(type: PoiMediaType, name: string): PoiMediaAggregate | null {
-    const entry = this.get(type, name);
+  aggregate(type: PoiMediaType, name: string, destination?: string): PoiMediaAggregate | null {
+    const entry = this.get(type, name, destination);
     if (!entry) return null;
     const rated: Array<MediaReview & { rating: number }> = [];
     const ratingAvg = rated.length
@@ -221,16 +245,17 @@ class TravelMediaStore {
     name: string,
     input: { url?: string; dataUrl?: string; source?: MediaImage['source']; uploader?: string; takenAt?: string },
     coords?: { latitude: number; longitude: number },
+    destination?: string,
   ): { ok: boolean; image?: MediaImage; error?: string } {
     let url = input.url?.trim() || '';
     if (!url && input.dataUrl) {
-      const saved = this.saveDataUrl(type, name, input.dataUrl);
+      const saved = this.saveDataUrl(type, name, input.dataUrl, destination);
       if (!saved.ok) return { ok: false, error: saved.error };
       url = saved.url!;
     }
     if (!url) return { ok: false, error: '缺少 url 或 dataUrl' };
 
-    const entry = this.getOrCreate(type, name, coords);
+    const entry = this.getOrCreate(type, name, coords, destination);
     const image: MediaImage = {
       url,
       source: input.source ?? 'user',
@@ -253,9 +278,10 @@ class TravelMediaStore {
     name: string,
     urls: string[],
     coords?: { latitude: number; longitude: number },
+    destination?: string,
   ): void {
     if (!urls.length) return;
-    const entry = this.getOrCreate(type, name, coords);
+    const entry = this.getOrCreate(type, name, coords, destination);
     const existing = new Set(entry.images.map((i) => i.url));
     for (const url of urls) {
       if (existing.has(url)) continue;
@@ -269,8 +295,13 @@ class TravelMediaStore {
 
   // ======================== 内部 ========================
 
-  private getOrCreate(type: PoiMediaType, name: string, coords?: { latitude: number; longitude: number }): PoiMediaEntry {
-    const key = poiKeyOf(type, name);
+  private getOrCreate(
+    type: PoiMediaType,
+    name: string,
+    coords?: { latitude: number; longitude: number },
+    destination?: string,
+  ): PoiMediaEntry {
+    const key = poiKeyOf(type, name, destination);
     let entry: PoiMediaEntry | null | undefined = this.mem.get(key);
     if (!entry) {
       entry = this.loadFromStore(key);
@@ -280,12 +311,14 @@ class TravelMediaStore {
         poiKey: key,
         type,
         name,
+        destination: normalizeDestination(destination) || undefined,
         latitude: coords?.latitude,
         longitude: coords?.longitude,
         images: [],
         updatedAt: new Date().toISOString(),
       };
     }
+    if (destination) entry.destination = normalizeDestination(destination) || undefined;
     if (coords) {
       entry.latitude = coords.latitude;
       entry.longitude = coords.longitude;
@@ -300,8 +333,9 @@ class TravelMediaStore {
     name: string,
     url: string,
     patch: { source?: MediaImage['source']; takenAt?: string; uploader?: string },
+    destination?: string,
   ): MediaImage | null {
-    const entry = this.get(type, name);
+    const entry = this.get(type, name, destination);
     const img = entry?.images.find((i) => i.url === url);
     if (!entry || !img) return null;
     if (patch.source !== undefined) img.source = patch.source;
@@ -313,8 +347,8 @@ class TravelMediaStore {
   }
 
   /** 删除图片（本机资产文件一并清理）。返回是否命中。 */
-  removeImage(type: PoiMediaType, name: string, url: string): boolean {
-    const entry = this.get(type, name);
+  removeImage(type: PoiMediaType, name: string, url: string, destination?: string): boolean {
+    const entry = this.get(type, name, destination);
     if (!entry) return false;
     const before = entry.images.length;
     entry.images = entry.images.filter((i) => i.url !== url);
@@ -357,7 +391,12 @@ class TravelMediaStore {
     });
   }
 
-  private saveDataUrl(type: PoiMediaType, name: string, dataUrl: string): { ok: boolean; url?: string; error?: string } {
+  private saveDataUrl(
+    type: PoiMediaType,
+    name: string,
+    dataUrl: string,
+    destination?: string,
+  ): { ok: boolean; url?: string; error?: string } {
     const m = /^data:(image\/(png|jpe?g|webp|gif));base64,(.+)$/i.exec(dataUrl.trim());
     if (!m) return { ok: false, error: 'dataUrl 需为 image/png|jpeg|webp|gif 的 base64 编码' };
     const ext = m[1]!.includes('jpeg') || m[1]!.includes('jpg') ? 'jpg' : m[1]!.toLowerCase().split('/')[1]!.replace('jpeg', 'jpg');
@@ -370,7 +409,7 @@ class TravelMediaStore {
     if (buf.length === 0) return { ok: false, error: '图片内容为空' };
     if (buf.length > 10 * 1024 * 1024) return { ok: false, error: '图片超过 10MB 上限' };
 
-    const dirName = fileNameFor(poiKeyOf(type, name));
+    const dirName = fileNameFor(poiKeyOf(type, name, destination));
     const dir = path.join(this.assetsRoot, dirName);
     this.ensureDir(dir);
     const fileName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
@@ -424,9 +463,10 @@ class TravelMediaStore {
     urls: string[],
     coords?: { latitude: number; longitude: number },
     timeoutMs = 12_000,
+    destination?: string,
   ): Promise<string[]> {
     if (!urls.length) return [];
-    const entry = this.getOrCreate(type, name, coords);
+    const entry = this.getOrCreate(type, name, coords, destination);
     const known = new Set<string>();
     for (const i of entry.images) {
       known.add(i.url);
@@ -472,8 +512,9 @@ class TravelMediaStore {
     type: PoiMediaType,
     name: string,
     timeoutMs = 12_000,
+    destination?: string,
   ): Promise<{ checked: number; localized: number; failed: number }> {
-    const entry = this.get(type, name);
+    const entry = this.get(type, name, destination);
     let checked = 0;
     let localized = 0;
     let failed = 0;
@@ -666,6 +707,7 @@ class TravelMediaStore {
       poiKey,
       type: head.type as PoiMediaType,
       name: head.name,
+      destination: head.destination ?? undefined,
       latitude: head.latitude ?? undefined,
       longitude: head.longitude ?? undefined,
       images: [],
@@ -688,6 +730,7 @@ class TravelMediaStore {
         poiKey: entry.poiKey,
         type: entry.type,
         name: entry.name,
+        destination: entry.destination,
         latitude: entry.latitude,
         longitude: entry.longitude,
       });

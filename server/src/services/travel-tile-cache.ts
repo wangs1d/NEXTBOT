@@ -8,7 +8,8 @@
  *   - 后续请求毫秒级本地命中；过期条目先回旧数据再后台刷新（SWR）
  *   - 规划完成后预取目的地城市级 + POI 周边瓦片，用户打开地图前已热
  *
- * 安全：只代理白名单域名（tiles.openfreemap.org / arcgisonline.com），不是开放代理。
+ * 安全：只代理白名单域名（tiles.openfreemap.org / arcgisonline.com /
+ * demotiles.maplibre.org 地形高程），不是开放代理。
  *
  * 2026-10-25 上游变更：CARTO 免费底图开始强制 API key，未授权瓦片只返回
  * 「API KEY REQUIRED」水印（地图一片黑）。底图改接 OpenFreeMap：免费、无 key、
@@ -20,7 +21,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 /** 上游域名白名单（后缀匹配） */
-const ALLOWED_HOST_SUFFIXES = ["tiles.openfreemap.org", "arcgisonline.com"];
+const ALLOWED_HOST_SUFFIXES = [
+  "tiles.openfreemap.org",
+  "arcgisonline.com",
+  // 3D 地形高程（MapLibre 官方 DEM，JAXA AW3D30，无需 key），经本地代理缓存
+  "demotiles.maplibre.org",
+];
 
 /** OpenFreeMap 暗色矢量样式（免费、无需 key；瓦片路径按日期版本化） */
 const OPENFREEMAP_DARK_STYLE_URL = "https://tiles.openfreemap.org/styles/dark";
@@ -288,12 +294,19 @@ class TravelTileCache {
     const res = await this.fetch(OPENFREEMAP_DARK_STYLE_URL);
     if (!res.ok) return { ok: false, body: "", contentType: "application/json" };
     let style: {
+      sources?: Record<string, { type?: string; [key: string]: unknown }>;
       layers?: Array<{
         id?: string;
         type?: string;
+        source?: string;
+        "source-layer"?: string;
+        minzoom?: number;
         layout?: Record<string, unknown>;
         paint?: Record<string, unknown>;
+        [key: string]: unknown;
       }>;
+      terrain?: { source: string; exaggeration?: number };
+      light?: Record<string, unknown>;
     };
     try {
       style = JSON.parse(res.body.toString("utf-8")) as typeof style;
@@ -324,11 +337,111 @@ class TravelTileCache {
       if (!("text-field" in layer.layout)) continue;
       layer.layout["text-field"] = cnName;
     }
+
+    this.inject3dLayers(style);
     return {
       ok: true,
       body: this.rewriteWhitelistedUrls(JSON.stringify(style), origin),
       contentType: "application/json",
     };
+  }
+  /**
+   * 给底图样式注入 3D：地形高程 + 建筑体块 + 天空。
+   *
+   * 页面只管把相机压到 pitch（俯仰角），这里保证「压下去之后有东西可看」：
+   *   - terrain：MapLibre 官方 DEM（JAXA AW3D30，无需 key），经本机代理缓存；
+   *     山地/海岸线不再是平的，路线也随地形起伏。
+   *   - fill-extrusion：用 OpenFreeMap 矢量瓦片的 building 层（OpenMapTiles
+   *     schema，带 render_height/render_min_height），按真实楼高拉起体块。
+   *   - sky：暗色天空与雾，避免压低镜头后背景露出纯黑。
+   * 任一部分的数据源缺失时静默跳过（例如上游样式没有 openmaptiles 源）。
+   */
+  private inject3dLayers(style: {
+    sources?: Record<string, { type?: string; [key: string]: unknown }>;
+    layers?: Array<{
+      id?: string;
+      type?: string;
+      source?: string;
+      "source-layer"?: string;
+      minzoom?: number;
+      [key: string]: unknown;
+    }>;
+    terrain?: { source: string; exaggeration?: number };
+    light?: Record<string, unknown>;
+  }): void {
+    style.sources = style.sources ?? {};
+    style.layers = style.layers ?? [];
+
+    const terrainId = "travel-terrain-dem";
+    if (!style.sources[terrainId]) {
+      style.sources[terrainId] = {
+        type: "raster-dem",
+        tiles: ["https://demotiles.maplibre.org/terrain-tiles/{z}/{x}/{y}.png"],
+        tileSize: 256,
+        maxzoom: 12,
+        encoding: "mapbox",
+        attribution: "AW3D30 (JAXA)",
+      };
+    }
+    if (!style.terrain) {
+      style.terrain = { source: terrainId, exaggeration: 1.15 };
+    }
+
+    const vectorSource = Object.keys(style.sources).find(
+      (id) => style.sources![id]?.type === "vector",
+    );
+    if (vectorSource && !style.layers.some((l) => l.id === "travel-3d-buildings")) {
+      const buildingLayer = {
+        id: "travel-3d-buildings",
+        type: "fill-extrusion",
+        source: vectorSource,
+        "source-layer": "building",
+        minzoom: 13,
+        filter: ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
+        paint: {
+          "fill-extrusion-color": [
+            "interpolate",
+            ["linear"],
+            ["coalesce", ["get", "render_height"], 0],
+            0,
+            "#20242D",
+            60,
+            "#2A3040",
+            150,
+            "#39425A",
+          ],
+          "fill-extrusion-height": [
+            "coalesce",
+            ["get", "render_height"],
+            ["*", ["coalesce", ["get", "building:levels"], 3], 3],
+          ],
+          "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
+          "fill-extrusion-opacity": 0.85,
+        },
+      };
+      // 插在所有符号（文字/图标）层之前：楼体挡住地面道路，但地名仍浮在最上层
+      const firstSymbol = style.layers.findIndex((l) => l.type === "symbol");
+      style.layers.splice(firstSymbol >= 0 ? firstSymbol : style.layers.length, 0, buildingLayer);
+    }
+
+    if (!style.layers.some((l) => l.type === "sky")) {
+      style.layers.push({
+        id: "travel-sky",
+        type: "sky",
+        paint: {
+          "sky-color": "#0A1620",
+          "horizon-color": "#1A2733",
+          "sky-horizon-blend": 0.6,
+          "horizon-fog-blur": 0.8,
+          "fog-color": "#0B0C0E",
+          "fog-ground-blend": 0.5,
+        },
+      });
+    }
+
+    if (!style.light) {
+      style.light = { anchor: "viewport", color: "#FFFFFF", intensity: 0.35, position: [1.15, 210, 30] };
+    }
   }
   /**
    * 从已代理的样式里提取需要预热的资源。

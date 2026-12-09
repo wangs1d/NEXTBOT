@@ -50,7 +50,7 @@ const ATTRACTION_CLASSES = [
 function buildAroundQuery(lon: number, lat: number, radiusKm: number, limit: number): string {
   const classUnion = ATTRACTION_CLASSES.map((c) => `{ ?item wdt:P31/wdt:P279* ${c} }`).join(' union ');
   return `
-SELECT ?item ?itemLabel ?coord ?sitelinks WHERE {
+SELECT ?item ?itemLabel ?itemLabelEn ?coord ?sitelinks WHERE {
   SERVICE wikibase:around {
     ?item wdt:P625 ?coord .
     bd:serviceParam wikibase:center "Point(${lon} ${lat})"^^geo:wktLiteral .
@@ -59,6 +59,7 @@ SELECT ?item ?itemLabel ?coord ?sitelinks WHERE {
   ${classUnion}
   ?item wikibase:sitelinks ?sitelinks .
   FILTER(?sitelinks >= 3)
+  OPTIONAL { ?item rdfs:label ?itemLabelEn . FILTER(lang(?itemLabelEn) = "en") }
   SERVICE wikibase:label { bd:serviceParam wikibase:language "zh,en". }
 }
 ORDER BY DESC(?sitelinks)
@@ -118,9 +119,13 @@ function parseWikidataResponse(
     const lat = parseFloat(m[2]!);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
     const qid = (row.item?.value ?? '').split('/').pop() ?? name;
+    // 英文规范名（如「国家博物馆」→ National Museum of Maldives）：
+    // 下游图搜/视频检索用它，避免中文通用名跨城串图（马尔代夫实测搜到北京那家）
+    const nameEn = (row.itemLabelEn?.value ?? '').trim();
     pois.push({
       id: `wd-${qid}`,
       name,
+      nameEn: nameEn && nameEn !== name && !/^Q\d+$/.test(nameEn) ? nameEn : undefined,
       latitude: lat,
       longitude: lon,
       address: name,

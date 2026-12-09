@@ -135,12 +135,6 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     }
   }
 
-  /// 顶部主动刷新：手机直读优先，已连邮箱再补一轮收据扫描。
-  Future<void> _rescanAll() async {
-    await _scanPhone();
-    if (_mailConnected) await _scanMail();
-  }
-
   /// 让服务端扫描邮箱并自动发现订阅（POST scan-mail），成功后重拉列表。
   /// 未绑定邮箱/部署侧停用时静默失败：空态会引导去连接邮箱，不弹错误打扰。
   Future<void> _scanMail() async {
@@ -171,6 +165,77 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     if (_items.isEmpty && _mailConnected) {
       await _scanMail();
     }
+  }
+
+  /// 统一「添加订阅」入口：自动读取优先，文件导入兜底。
+  /// 主流订阅工具都是单一添加入口聚合所有来源，而不是把扫描/导入拆成多个图标。
+  Future<void> _showAddSheet() async {
+    if (_busy) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (BuildContext sheetContext) {
+        final MobilePalette p = MobileTheme.of(sheetContext);
+        void closeThen(VoidCallback action) {
+          Navigator.of(sheetContext).pop();
+          action();
+        }
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  "添加订阅",
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  "自动读取优先，也可以导入账单文件",
+                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                ),
+                const SizedBox(height: 10),
+                _AddOption(
+                  icon: Icons.sms_outlined,
+                  title: "扫描本机会员短信",
+                  subtitle: _phoneConnected
+                      ? "手机已连接 · 自动识别会员/续费短信"
+                      : "连接手机后自动读取，无需翻历史",
+                  onTap: () => closeThen(
+                      _phoneConnected ? _scanPhone : _openCapabilities),
+                ),
+                _AddOption(
+                  icon: Icons.mail_outline,
+                  title: _mailConnected ? "扫描邮箱收据" : "连接邮箱",
+                  subtitle: _mailConnected
+                      ? "邮箱已连接 · 自动发现收据类订阅"
+                      : "连接后自动发现收据订阅",
+                  onTap: () =>
+                      closeThen(_mailConnected ? _scanMail : _openCapabilities),
+                ),
+                _AddOption(
+                  icon: Icons.upload_file_outlined,
+                  title: "导入支付宝/微信账单",
+                  subtitle: "选择账单导出的 CSV 文件",
+                  onTap: () => closeThen(_importCsv),
+                ),
+                SizedBox(height: MediaQuery.of(sheetContext).padding.bottom + 4),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _load() async {
@@ -335,11 +400,19 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: p.background,
-      appBar: _GlassBar(
-        title: "我的订阅",
-        onScan: _rescanAll,
-        onImport: _importCsv,
-      ),
+      appBar: _GlassBar(title: "我的订阅"),
+      floatingActionButton: _loading || _error != null
+          ? null
+          : FloatingActionButton(
+              tooltip: "添加订阅",
+              onPressed: _busy ? null : _showAddSheet,
+              backgroundColor: p.accent,
+              foregroundColor: p.onAccent,
+              elevation: 0,
+              highlightElevation: 0,
+              shape: const CircleBorder(),
+              child: const Icon(Icons.add, size: 26),
+            ),
       body: _loading
           ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
           : _error != null
@@ -352,7 +425,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                         onRefresh: _load,
                         child: ListView(
                           physics: const AlwaysScrollableScrollPhysics(),
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
                           children: <Widget>[
                             _buildSummary(p),
                             if (_candidates.isNotEmpty) ...<Widget>[
@@ -874,8 +947,8 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
               backgroundColor: p.accent,
               foregroundColor: p.onAccent,
             ),
-            onPressed: _busy ? null : () => _scanPhone(),
-            child: const Text("扫描本机会员短信"),
+            onPressed: _busy ? null : () => _showAddSheet(),
+            child: const Text("添加订阅"),
           ),
           const SizedBox(height: 8),
           TextButton(
@@ -981,13 +1054,11 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
 
 // ─── 部件 ──────────────────────────────────────────────────────
 
-/// 玻璃 AppBar：与动态页同款磨砂底，右侧「导入账单」与「扫描邮箱订阅」。
+/// 玻璃 AppBar：与动态页同款磨砂底，只保留标题，添加入口统一收进右下角按钮。
 class _GlassBar extends StatelessWidget implements PreferredSizeWidget {
-  const _GlassBar({required this.title, this.onScan, this.onImport});
+  const _GlassBar({required this.title});
 
   final String title;
-  final VoidCallback? onScan;
-  final VoidCallback? onImport;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -1004,20 +1075,6 @@ class _GlassBar extends StatelessWidget implements PreferredSizeWidget {
       surfaceTintColor: Colors.transparent,
       centerTitle: true,
       title: Text(title),
-      actions: <Widget>[
-        if (onImport != null)
-          IconButton(
-            tooltip: "导入账单文件",
-            icon: const Icon(Icons.upload_file_outlined, size: 21),
-            onPressed: onImport,
-          ),
-        if (onScan != null)
-          IconButton(
-            tooltip: "扫描邮箱订阅",
-            icon: const Icon(Icons.radar, size: 21),
-            onPressed: onScan,
-          ),
-      ],
       flexibleSpace: ClipRect(
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
@@ -1190,6 +1247,53 @@ class _SubRow extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 「添加订阅」弹窗里的一个来源选项。
+class _AddOption extends StatelessWidget {
+  const _AddOption({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: Container(
+        width: 36,
+        height: 36,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: p.innerFieldBackground,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Icon(icon, size: 19, color: p.textPrimary),
+      ),
+      title: Text(
+        title,
+        style: TextStyle(
+          color: p.textPrimary,
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+      subtitle: Text(
+        subtitle,
+        style: TextStyle(color: p.textMuted, fontSize: 11),
+      ),
+      trailing: Icon(Icons.chevron_right, size: 18, color: p.textMuted),
+      onTap: onTap,
     );
   }
 }

@@ -93,13 +93,6 @@ android {
         // 高德定位 key 注入 manifest（见文件顶部的 amapApiKey 解析）。
         manifestPlaceholders["amapApiKey"] = amapApiKey
 
-        // 只打真机在用的 ABI（2026-12-08）。flutter --target-platform 只影响
-        // 引擎与 Dart AOT 产物；flutter_webrtc 等插件自带的 jniLibs 仍会全 ABI
-        // 打包（x86_64 的 libjingle_peerconnection_so.so 约 15MB，只有模拟器用得上），
-        // 必须在 Gradle 层裁掉。
-        ndk {
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
-        }
     }
 
     // NextBot 正式签名（2026-10-13）：nextbot-release.jks 与华为 AGC 登记的
@@ -118,6 +111,24 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("nextbot")
+            // 只打真机在用的 ABI（2026-12-08）：flutter --target-platform 只影响引擎
+            // 与 Dart AOT 产物，flutter_webrtc 等插件自带 jniLibs 仍会全 ABI 打包
+            // （x86_64 的 libjingle_peerconnection_so.so 约 15MB，只有模拟器用得上），
+            // 必须在 Gradle 层裁掉。裁剪只针对对外分发的 release 包——放在
+            // defaultConfig 会连模拟器调试用的 x86_64 一起裁掉，debug 包将缺少
+            // libflutter.so，安装后启动即 MissingLibraryException（2026-12-09 实测）。
+            // -Emulator 打包（build_apk.ps1 -Emulator）会置 NEXTBOT_INCLUDE_X64=1：
+            // 模拟器是 x86_64，缺这个 ABI 时只能跑 ARM 翻译层，TLS 握手慢一个量级，
+            // 正好撞上建连超时，表现为「一直正在连接服务器」（2026-12-09 根修）。
+            val includeEmulatorAbi =
+                System.getenv("NEXTBOT_INCLUDE_X64") == "1"
+            ndk {
+                abiFilters += if (includeEmulatorAbi) {
+                    listOf("armeabi-v7a", "arm64-v8a", "x86_64")
+                } else {
+                    listOf("armeabi-v7a", "arm64-v8a")
+                }
+            }
             // R8：此前只声明 proguardFiles 却没开 minify，规则从未生效。
             // 开启后 DEX 会被压缩/改名；HMS、JNI 的 keep 规则见 proguard-rules.pro。
             // isShrinkResources 暂不开启：Flutter 插件资源误删风险高于体积收益，待 release 冒烟后再评估。

@@ -26,10 +26,19 @@ class WsChatService {
     Duration heartbeatInterval = const Duration(seconds: 20),
     Duration heartbeatTimeout = const Duration(seconds: 75),
     Duration probeGrace = const Duration(seconds: 10),
-    Duration connectTimeout = const Duration(seconds: 12),
+    // 建连超时必须是「整段 TCP+TLS+Upgrade」的容忍上限，而不是单个包的空闲
+    // 阈值。12s 在模拟器/弱网/TLS 全握手时会小于真实握手耗时（实测 6~20s），
+    // 超时即掐断正在进行的握手、退避后从零再握——形成「永远连不上」的活锁
+    // （2026-12-09 根修）。主流长连接客户端普遍取 30~60s；衔接靠心跳判死，
+    // 不靠建连超时。
+    Duration connectTimeout = const Duration(seconds: 30),
     Duration ackTimeout = const Duration(seconds: 8),
     Duration resumeProbeGrace = const Duration(seconds: 3),
-  })  : _heartbeatInterval = heartbeatInterval,
+    // 凭据续期入口。默认走真实 HTTP；测试注入桩，避免状态机单测被网络/端口
+    // 绑定（桌面端 httpBase 被强制到 127.0.0.1:3000）掣肘。
+    Future<AccessAuthResult<bool>> Function()? credentialRefresher,
+  })  : _credentialRefresher = credentialRefresher,
+        _heartbeatInterval = heartbeatInterval,
         _heartbeatTimeout = heartbeatTimeout,
         _probeGrace = probeGrace,
         _connectTimeout = connectTimeout,
@@ -59,6 +68,7 @@ class WsChatService {
   static const Duration _maxReconnectDelay = Duration(seconds: 30);
   final Duration _heartbeatInterval;
   final Duration _heartbeatTimeout;
+  final Future<AccessAuthResult<bool>> Function()? _credentialRefresher;
   static const Duration _minHealthyConnectionDuration = Duration(seconds: 12);
 
   /// 建连超时：`channel.ready` 长期 pending（半开握手/网络抖动）时主动判死
@@ -152,13 +162,16 @@ class WsChatService {
   /// 「已上报身份 == 当前生效身份」，不一致就先补发一次 session.init。
   String? _announcedActorId;
 
-  /// 续期进行中标记：服务端 TOKEN_INVALID 可能连发两帧，重复续期会互相顶掉。
-  bool _tokenRefreshInFlight = false;
+  /// 续期单飞任务：服务端 `TOKEN_INVALID` 与 1008 关闭可能同时到达，
+  /// 重复续期会拿同一枚旧 token 互相顶掉，必须共用同一个 Future。
+  Future<void>? _authRefreshTask;
 
-  /// 连续续期失败次数。单次失败（后端切换/重叠窗口竞态）不足以判定登录失效，
-  /// 连续多次仍失败才清凭据回登录页——避免「登录后没多久自己退出」。
-  int _authRefreshFailures = 0;
-  static const int _maxAuthRefreshFailures = 3;
+  /// 服务端已明确判定本机凭据不可用（失效/超续期宽限期）。
+  ///
+  /// 置位后**停止自动重连**：继续拿同一份废凭据敲门只会不断收到 1008 关闭，
+  /// 表现就是「连接断开，正在自动重连…」永久循环（2026-12-09 根修）。
+  /// 重新登录后由 [connect] / [retryConnect] 复位。
+  bool _authExpired = false;
 
   /// 服务端 ack 事件名：三者的 payload 都带客户端 messageId（done 走 traceId）。
   static const Set<String> _chatAckEventTypes = <String>{
@@ -176,6 +189,8 @@ class WsChatService {
 
   void connect() {
     _manualClose = false;
+    // 重新登录后再次发起连接：清掉上一次的「凭据已废」终止态，允许重试。
+    _authExpired = false;
     if (_isConnecting || _isConnected) return;
     // 临期凭据在后台换新，不阻塞建连：当前 token 还在有效期内，建连能用；
     // 换完下次重连（或 401 兜底）就用新凭据，用户不会在某个时间点突然被踢。
@@ -188,6 +203,7 @@ class WsChatService {
   /// 放弃重连计数后再次尝试（例如用户从设置页手动重连）。
   void retryConnect() {
     _manualClose = false;
+    _authExpired = false;
     _reconnectAttempts = 0;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -352,7 +368,7 @@ class WsChatService {
           });
           // session.init 必须先于补发队列：重连补发的 chat.user_message 若抢在
           // session.init 之前到达，服务端会归错车道。
-          _authRefreshFailures = 0; // 连上了说明凭据仍可用，重置失败计数
+          _authExpired = false; // 连上了说明凭据仍可用，解除鉴权终止态
           onConnected?.call();
           _flushPendingOutbound();
         }).catchError((Object _) {
@@ -366,7 +382,9 @@ class WsChatService {
       _connectTimer?.cancel();
       _connectTimer = Timer(_connectTimeout, () {
         if (!identical(_channel, channel) || _isConnected) return;
-        debugPrint("[ws] connect timeout > ${_connectTimeout.inSeconds}s");
+        debugPrint(
+          "[ws] connect timeout > ${_connectTimeout.inSeconds}s url=$url",
+        );
         _handleDisconnect(channel);
       });
     } catch (e) {
@@ -480,35 +498,10 @@ class WsChatService {
     final String code = rawPayload["code"]?.toString() ?? "";
     if (code == "TOKEN_INVALID") {
       // 凭据过期 ≠ 登录失效。先拿旧凭据换新（服务端允许过期未超宽限期的
-      // token 续期），成功就静默重绑，用户看不到任何提示；只有续期也失败
-      // （被吊销/超宽限期）才回登录门禁。
-      if (_tokenRefreshInFlight) return;
-      _tokenRefreshInFlight = true;
-      unawaited(() async {
-        try {
-          final AccessAuthResult<bool> r = await AccessAuthApi().refresh();
-          if (r.ok) {
-            _authRefreshFailures = 0;
-            debugPrint("[ws] access token refreshed, re-announcing identity");
-            _announcedActorId = null;
-            _sendSessionInit();
-            return;
-          }
-        } catch (e) {
-          debugPrint("[ws] token refresh failed: $e");
-        } finally {
-          _tokenRefreshInFlight = false;
-        }
-        _authRefreshFailures += 1;
-        if (_authRefreshFailures < _maxAuthRefreshFailures) {
-          // 一次失败先静默重试：此时凭据仍在，连接层会自行重连再问一次。
-          // 直接 _expireCredentials 会把「瞬时 401」放大成用户可见的退出。
-          debugPrint("[ws] token refresh failed ($_authRefreshFailures/$_maxAuthRefreshFailures), keep credentials");
-          return;
-        }
-        _authRefreshFailures = 0;
-        _expireCredentials(rawPayload["message"]?.toString());
-      }());
+      // token 续期），成功就用新 token 重建连接；只有服务端**明确**判定
+      // 凭据已废（401/超宽限期）才清凭据回登录门禁。
+      // 续期与关闭事件共用同一个单飞任务，见 [_beginAuthRefresh]。
+      _beginAuthRefresh();
       return;
     }
     if (code == "IDENTITY_REQUIRED" || code == "AUTH_REQUIRED") {
@@ -533,14 +526,60 @@ class WsChatService {
     _flushPendingOutbound();
   }
 
+  /// 凭据续期入口（单飞）。
+  ///
+  /// 触发源有两个，且服务端发完 `TOKEN_INVALID` 会**立刻**关连接，两条路径
+  /// 几乎同时到达：
+  ///   1. `error.event / TOKEN_INVALID` 业务帧；
+  ///   2. `ws.close(1008, "token_expired")`（见 [_handleDisconnect]）。
+  /// 必须共用同一个续期任务，否则会拿同一枚旧 token 并发续期、互相顶掉。
+  void _beginAuthRefresh() {
+    if (_authRefreshTask != null) return;
+    _authRefreshTask = _runAuthRefresh();
+  }
+
+  Future<void> _runAuthRefresh() async {
+    try {
+      final AccessAuthResult<bool> r = await (_credentialRefresher ??
+          () => AccessAuthApi().refresh())();
+      if (r.ok) {
+        debugPrint("[ws] access token refreshed, reconnecting with new credential");
+        _announcedActorId = null;
+        // 旧连接此刻通常已被服务端 1008 关掉。若还没关，直接在新连接上重报
+        // 身份是无效的（对端马上就会断），统一走「换新 token 重连」。
+        retryConnect();
+        return;
+      }
+      if (r.authInvalid) {
+        // 服务端明确说这份凭据彻底不能用了（吊销/超宽限期）。再重连一万次
+        // 结果都一样，清凭据并停在登录门禁，而不是无限「断开/重连」。
+        _expireCredentials(r.error);
+        return;
+      }
+      // 网络类失败：凭据本身未必坏了，绝不能清。按退避继续重连，下一次
+      // 收到 TOKEN_INVALID 再续期。
+      debugPrint("[ws] token refresh skipped (network): ${r.error}");
+      _handleConnectionError();
+    } finally {
+      _authRefreshTask = null;
+    }
+  }
+
   /// 凭据彻底不可用：清掉本机凭据并通知上层回登录门禁。
   ///
-  /// 只有在「续期也失败」或「本来就无凭据却自报账号」时才走到这里。留着旧
-  /// 凭据不删的话，每次重连都会带着同一份脏身份再被拒一次，永远绑不上。
+  /// 只有在「服务端明确判定续期失败」或「本来就无凭据却自报账号」时才走到
+  /// 这里。留着旧凭据不删的话，每次重连都会带着同一份脏身份再被拒一次，
+  /// 永远绑不上。
   void _expireCredentials(String? message) {
+    if (_authExpired) return;
+    // 终止态：把已排队的重连计时器一起停掉，否则这里清完凭据、计时器又把
+    // 连接拉起来，就是用户看到的「连接断开，正在自动重连…」死循环。
+    _authExpired = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _announcedActorId = null;
     unawaited(AccessCredentialStore.instance.clear());
-    debugPrint("[ws] credentials cleared, requiring re-login");
+    debugPrint("[ws] credentials cleared, auto-reconnect stopped, requiring re-login");
     _emitEvent(<String, dynamic>{
       "type": "ws_auth_expired",
       "payload": <String, dynamic>{
@@ -592,6 +631,13 @@ class WsChatService {
         closeReason.contains("shutdown")) {
       _serverRestartSignaled = true;
     }
+    // 服务端鉴权拒收：1008 + token_expired / token_invalid / identity_required。
+    // 这类关闭与网络抖动无关，原样重连只会被同一规则再关一次，必须先续期
+    // （或判定凭据已废回登录），绝不能让 [_handleConnectionError] 直接排重连。
+    final bool authRejected = closeCode == 1008 &&
+        (closeReason.contains("token") ||
+            closeReason.contains("identity") ||
+            closeReason.contains("auth"));
     _stopHeartbeat();
     unawaited(_subscription?.cancel());
     _subscription = null;
@@ -599,6 +645,11 @@ class WsChatService {
     _requeueChatInFlight();
     _notifyDisconnected();
     if (_manualClose) return;
+    if (_authExpired) return;
+    if (authRejected) {
+      _beginAuthRefresh();
+      return;
+    }
     _handleConnectionError();
   }
 
@@ -790,6 +841,9 @@ class WsChatService {
     // 无限重连（2026-11-10）：退避封顶 30s 后循环重试直到连上，绝不停止调度。
     // connection_error 只作为诊断事件发一次（跨过 10 次阈值时），供 UI 提示
     // 「网络不稳定」，但连接层绝不停手。
+    // 唯一例外是鉴权终止态：凭据已被服务端判定不可用，重连只会被同样拒收，
+    // 重试到天荒地老也没用（2026-12-09「连接断开，正在自动重连…」死循环根修）。
+    if (_authExpired) return;
     if (_isConnecting) return;
     if (_reconnectTimer != null) return;
     _reconnectAttempts++;
