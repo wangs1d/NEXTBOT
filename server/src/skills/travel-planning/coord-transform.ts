@@ -15,14 +15,16 @@
  * 这里是带逆向转换的完整实现，供规划链路统一使用。
  */
 
+import { isInChinaGcjZone } from '../../services/china-gcj-zone.js';
+
 interface LatLng {
   latitude: number;
   longitude: number;
 }
 
-/** 中国大陆大致包围盒（粗判，境外坐标原样返回——加密只在境内生效） */
+/** 是否在 GCJ-02 生效范围（中国大陆/港澳）；境外一律按 WGS-84 原样处理 */
 function outOfChina(lat: number, lon: number): boolean {
-  return lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271;
+  return !isInChinaGcjZone(lat, lon);
 }
 
 function transformLat(x: number, y: number): number {

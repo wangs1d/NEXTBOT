@@ -2,10 +2,14 @@ import "package:flutter/painting.dart";
 
 import "alignment_engine.dart";
 import "composition_candidates.dart";
+import "guide_geometry.dart";
 import "pose_guidance.dart";
 import "scene_guidance.dart";
 import "vision/vision_detection.dart";
 import "auto_composition.dart";
+
+/// 引导流程所处的阶段。框只在 framing/zooming 显示，环在 aligning/locked 接管。
+enum GuidePhase { recognizing, framing, zooming, aligning, locked }
 
 enum CameraGuidanceStatus {
   initializing,
@@ -44,6 +48,10 @@ class CameraGuidanceState {
     this.frameRect,
     this.stale = false,
     this.zoomSettling = false,
+    this.anchor,
+    this.subjectPoint,
+    this.subjectOpacity = 0,
+    this.phase = GuidePhase.recognizing,
   });
 
   /// Framing rule used when no plan is driving the session.
@@ -109,6 +117,18 @@ class CameraGuidanceState {
   /// The camera is walking the zoom towards [frameRect].
   final bool zoomSettling;
 
+  /// 固定目标锚点。环只由它决定，检测结果不许改它。
+  final GuideAnchor? anchor;
+
+  /// 滤波后的主体中心（归一化）。环固定，点跟随主体。
+  final Offset? subjectPoint;
+
+  /// 主体点的可见度，0..1。丢检时按时间衰减，而不是让环消失。
+  final double subjectOpacity;
+
+  /// 当前引导阶段。
+  final GuidePhase phase;
+
   /// A lighting or shake problem bad enough to wreck the shot. This is the
   /// only thing the UI paints red.
   bool get hasRuinedShotWarning => scene?.severity == SceneSeverity.ruinsShot;
@@ -172,6 +192,12 @@ class CameraGuidanceState {
     bool clearFrameRect = false,
     bool? stale,
     bool? zoomSettling,
+    GuideAnchor? anchor,
+    bool clearAnchor = false,
+    Offset? subjectPoint,
+    bool clearSubjectPoint = false,
+    double? subjectOpacity,
+    GuidePhase? phase,
   }) {
     return CameraGuidanceState(
       status: status ?? this.status,
@@ -202,6 +228,11 @@ class CameraGuidanceState {
       frameRect: clearFrameRect ? null : frameRect ?? this.frameRect,
       stale: stale ?? this.stale,
       zoomSettling: zoomSettling ?? this.zoomSettling,
+      anchor: clearAnchor ? null : anchor ?? this.anchor,
+      subjectPoint:
+          clearSubjectPoint ? null : subjectPoint ?? this.subjectPoint,
+      subjectOpacity: subjectOpacity ?? this.subjectOpacity,
+      phase: phase ?? this.phase,
     );
   }
 }

@@ -9,6 +9,8 @@ import "../chat/media_disk_cache.dart";
 import "album_bursts_page.dart";
 import "album_cleanup_page.dart";
 import "album_sources.dart";
+import "grading_sheet.dart";
+import "recrop_sheet.dart";
 
 /// 相册（2026-12-08）。
 ///
@@ -507,6 +509,61 @@ class _AlbumViewerState extends State<_AlbumViewer> {
   late int _index;
   bool _zoomed = false;
   bool _deleting = false;
+  bool _editing = false;
+
+  AlbumItem? get _current => widget.items.isEmpty
+      ? null
+      : widget.items[_index.clamp(0, widget.items.length - 1).toInt()];
+
+  /// Reads the current photo once for an editing sheet. The viewer usually
+  /// holds a 2048px preview, which is the right size for both re-crop and
+  /// grading previews.
+  Future<Uint8List?> _currentBytes() async {
+    final AlbumItem? item = _current;
+    if (item?.fullBytes == null) return null;
+    return item!.fullBytes!();
+  }
+
+  Future<void> _openRecrop() async {
+    if (_editing) return;
+    final Uint8List? bytes = await _currentBytes();
+    if (!mounted) return;
+    if (bytes == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("这张照片暂时无法读取")),
+      );
+      return;
+    }
+    setState(() => _editing = true);
+    await RecropSheet.show(context, bytes: bytes);
+    if (mounted) setState(() => _editing = false);
+  }
+
+  Future<void> _openGrading() async {
+    if (_editing) return;
+    final AlbumItem? item = _current;
+    final Uint8List? bytes = await _currentBytes();
+    if (!mounted) return;
+    if (bytes == null || item == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("这张照片暂时无法读取")),
+      );
+      return;
+    }
+    setState(() => _editing = true);
+    final bool changed = await GradingSheet.show(
+      context,
+      bytes: bytes,
+      photoKey: item.id,
+    );
+    if (!mounted) return;
+    setState(() => _editing = false);
+    if (changed) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("调色参数已保存，原图未修改")),
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -657,6 +714,26 @@ class _AlbumViewerState extends State<_AlbumViewer> {
                           ),
                         ),
                       ),
+                      if (current?.fullBytes != null) ...<Widget>[
+                        IconButton(
+                          tooltip: "重新构图",
+                          onPressed: _editing ? null : _openRecrop,
+                          icon: const Icon(
+                            Icons.crop_rounded,
+                            color: Colors.white,
+                            size: 21,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: "七轴调色",
+                          onPressed: _editing ? null : _openGrading,
+                          icon: const Icon(
+                            Icons.tune_rounded,
+                            color: Colors.white,
+                            size: 21,
+                          ),
+                        ),
+                      ],
                       if (widget.source.canDelete)
                         _deleting
                             ? const Padding(

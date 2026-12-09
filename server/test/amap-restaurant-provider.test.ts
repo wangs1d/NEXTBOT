@@ -11,6 +11,7 @@ import test from "node:test";
 import { getBookingConfig } from "../src/services/booking/booking-config.js";
 import { AmapRestaurantProvider } from "../src/services/booking/providers/amap-restaurant-provider.js";
 import { SimulatedRestaurantProvider } from "../src/services/booking/providers/simulated-local-providers.js";
+import { wgs84ToGcj02 } from "../src/skills/travel-planning/coord-transform.js";
 import type {
   BookingOption,
   BookingProviderContext,
@@ -94,7 +95,9 @@ test("amap restaurant provider - 有定位走周边搜索并映射真实字段",
 
   const res = unwrapOk(await provider.search(query(), providerCtx()));
   assert.match(urls[0], /restapi\.amap\.com\/v3\/place\/around/);
-  assert.match(urls[0], /location=104\.9068%2C25\.0887/);
+  // 定位是 WGS-84，请求高德前必须转成 GCJ-02（否则门店定位整体偏 ~500m）
+  const gcj = wgs84ToGcj02(25.0887, 104.9068);
+  assert.equal(new URL(urls[0]!).searchParams.get("location"), `${gcj.longitude},${gcj.latitude}`);
   assert.match(urls[0], /keywords=%E8%87%AA%E5%8A%A9%E9%A4%90/);
   assert.match(urls[0], /radius=5000/);
   assert.match(String(res.note), /高德地图开放平台真实门店/);

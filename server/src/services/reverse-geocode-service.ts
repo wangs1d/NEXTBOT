@@ -3,6 +3,8 @@
  * 不使用 IP 地理库。
  */
 
+import { isInChinaGcjZone } from "./china-gcj-zone.js";
+
 export type ReverseGeocodeHit = {
   city: string;
   /** 区/县，如「红花岗区」 */
@@ -116,7 +118,7 @@ export function wgs84ToGcj02(lat: number, lon: number): { latitude: number; long
 }
 
 function outOfChina(lat: number, lon: number): boolean {
-  return lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271;
+  return !isInChinaGcjZone(lat, lon);
 }
 
 function transformLat(x: number, y: number): number {

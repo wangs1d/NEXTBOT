@@ -1,4 +1,5 @@
 import "dart:async";
+import "dart:math" as math;
 
 import "package:camera/camera.dart";
 import "package:flutter/foundation.dart";
@@ -10,9 +11,12 @@ import "auto_frame.dart";
 import "camera_guidance_plan.dart";
 import "camera_guidance_state.dart";
 import "composition_candidates.dart";
+import "guide_geometry.dart";
+import "photographer_profile.dart";
 import "pose_guidance.dart";
 import "scene_guidance.dart";
 import "stability_tracker.dart";
+import "subject_lock.dart";
 import "vision/mock_vision_engine.dart";
 import "vision/realtime_vision_engine.dart";
 import "vision/vision_detection.dart";
@@ -33,6 +37,7 @@ class CameraGuidanceController extends ChangeNotifier {
     StabilityTracker? stabilityTracker,
     SceneGuidanceEngine? sceneEngine,
     PoseGuidanceEngine? poseEngine,
+    PhotographerProfile? profile,
     DateTime Function()? now,
     this.analysisInterval = const Duration(milliseconds: 120),
     this.subjectHoldWindow = const Duration(milliseconds: 500),
@@ -44,6 +49,7 @@ class CameraGuidanceController extends ChangeNotifier {
         sceneEngine = sceneEngine ?? const SceneGuidanceEngine(),
         poseEngine = poseEngine ?? const PoseGuidanceEngine(),
         _now = now ?? DateTime.now {
+    _profile = profile ?? PhotographerProfiles.documentary;
     final CameraGuidanceStep? first =
         plan?.freeCapture == false && plan!.steps.isNotEmpty
             ? plan.steps.first
@@ -93,6 +99,7 @@ class CameraGuidanceController extends ChangeNotifier {
   bool _disposed = false;
   int _capturedCount = 0;
   final AutoComposition _composition = AutoComposition();
+  late PhotographerProfile _profile;
   CompositionKind? _selectedComposition;
   List<CompositionCandidate> _candidates = const <CompositionCandidate>[];
   PhotoScene _sceneType = PhotoScene.unknown;
@@ -115,11 +122,23 @@ class CameraGuidanceController extends ChangeNotifier {
   String _lockedTitle = "";
   int _subjectFrames = 0;
 
-  /// The ring's position on screen. It is anchored to the tracked subject, so
-  /// moving the phone drags the ring across the picture while the centre ball
-  /// stays fixed. Held across dropped frames so the user can keep searching
-  /// instead of losing the point.
-  Rect? _ringRect;
+  /// Legacy [CameraGuidanceState.ringRect], derived from the anchor so old
+  /// call sites keep working. The painter reads [anchor] directly.
+  Rect? get _ringRectFromAnchor => _anchor == null
+      ? null
+      : Rect.fromCircle(center: _anchor!.center, radius: 0);
+
+  /// The fixed aim point. Rebuilt only on deliberate events (first
+  /// recognition, composition pick, viewport change, lens change, subject
+  /// pick), never by a dropped frame or a scene re-classification.
+  GuideAnchor? _anchor;
+  final SubjectLock _subjectLock = SubjectLock();
+  final OneEuroFilter _dotFilter = OneEuroFilter();
+  Offset? _dot;
+  DateTime? _dotAt;
+  double _subjectOpacity = 0;
+  DateTime? _lastAnchorEventAt;
+  int _anchorEpoch = 0;
 
   /// Ignore scene/target churn for a moment after a shot. A small hand movement
   /// while the photo is being filed must not throw the user into a different
@@ -160,11 +179,92 @@ class CameraGuidanceController extends ChangeNotifier {
 
   void setViewport(Size size) {
     if (size.width < 1 || size.height < 1) return;
-    if ((size.width - viewport.width).abs() < 0.5 &&
-        (size.height - viewport.height).abs() < 0.5) {
+    if ((size.width - viewport.width).abs() < 1 &&
+        (size.height - viewport.height).abs() < 1) {
       return;
     }
     viewport = size;
+    // A real surface change moves the pixel-space ring; the anchor itself is
+    // fixed in normalized space, so keep it but bump its epoch so the zoom
+    // budget and dot filter re-arm. This runs during layout, so it must not
+    // notify listeners here.
+    final GuideAnchor? anchor = _anchor;
+    if (anchor != null) {
+      _anchorEpoch += 1;
+      _anchor = anchor.copyWith(epoch: _anchorEpoch);
+      _lastAnchorEventAt = _now();
+      _dotFilter.reset();
+      _dot = null;
+      _dotAt = null;
+      debugPrint("[guide] anchor#$_anchorEpoch rebuilt: viewport");
+    }
+  }
+
+  /// Rebuilds the fixed aim point. Only deliberate events may call this.
+  void _rebuildAnchor({
+    required Offset center,
+    required Rect frameRect,
+    required String reason,
+  }) {
+    _anchorEpoch += 1;
+    _anchor = GuideAnchor(
+      center: center,
+      radiusRatio: 0.075,
+      frameRect: frameRect,
+      epoch: _anchorEpoch,
+    );
+    final DateTime at = _now();
+    final int sinceLast =
+        _lastAnchorEventAt == null ? 0 : at.difference(_lastAnchorEventAt!).inMilliseconds;
+    _lastAnchorEventAt = at;
+    _dotFilter.reset();
+    _dot = null;
+    _dotAt = null;
+    debugPrint("[guide] anchor#$_anchorEpoch rebuilt: $reason (+${sinceLast}ms)");
+  }
+
+  /// The lens changed: the old anchor belongs to a different field of view.
+  /// Clear it so the first confirmed frame rebuilds it from scratch.
+  void onLensChanged() {
+    if (_disposed) return;
+    resetTracking();
+    debugPrint("[guide] anchor cleared: lens");
+  }
+
+  bool get isSubjectLocked => _subjectLock.isLocked;
+
+  /// Tap-to-lock. Returns true when the tap hit the tracked subject, so the
+  /// page can skip the focus gesture. Tapping the locked subject again
+  /// releases it.
+  bool lockSubjectAt(Offset localPoint, Size viewport) {
+    if (_disposed || viewport.width <= 0 || viewport.height <= 0) return false;
+    final Rect? subject = _state.detection?.subjectRect;
+    if (subject == null || subject.isEmpty) return false;
+    final Offset p = Offset(
+      localPoint.dx / viewport.width,
+      localPoint.dy / viewport.height,
+    );
+    final bool hit = subject.contains(p) ||
+        (p - subject.center).distance < 0.12;
+    if (!hit) return false;
+    if (_subjectLock.isLocked) {
+      _subjectLock.release();
+      debugPrint("[guide] lock released: subject");
+      return true;
+    }
+    _subjectLock.lock(subject);
+    _rebuildAnchor(
+      center: _anchor?.center ?? CameraGuidanceState.aimRect.center,
+      frameRect: _anchor?.frameRect ??
+          AutoFrame.targetRectFor(
+            scene: _sceneType,
+            anchor: CameraGuidanceState.aimRect.center,
+            heightScale: _profile.zoomBias,
+          ),
+      reason: "subject",
+    );
+    debugPrint("[guide] lock acquired: subject");
+    return true;
   }
 
   /// The camera is currently walking the zoom. Guidance progress is held, not
@@ -229,7 +329,14 @@ class CameraGuidanceController extends ChangeNotifier {
     _movingSince = null;
     _stale = false;
     _zoomBusy = false;
-    _ringRect = null;
+    _anchor = null;
+    _anchorEpoch = 0;
+    _lastAnchorEventAt = null;
+    _dot = null;
+    _dotAt = null;
+    _subjectOpacity = 0;
+    _dotFilter.reset();
+    _subjectLock.release();
     _captureSettledAt = null;
     _shownDirection = GuidanceDirection.none;
     _directionCandidate = GuidanceDirection.none;
@@ -252,6 +359,10 @@ class CameraGuidanceController extends ChangeNotifier {
         clearScene: true,
         clearPose: true,
         clearRingRect: true,
+        clearAnchor: true,
+        clearSubjectPoint: true,
+        subjectOpacity: 0,
+        phase: GuidePhase.recognizing,
         showTargetGuide: false,
         zoomAdjusting: false,
         stabilityProgress: 0,
@@ -285,6 +396,20 @@ class CameraGuidanceController extends ChangeNotifier {
   /// Framings that fit what is in the frame right now, never more than three.
   List<CompositionCandidate> get compositionCandidates => _candidates;
 
+  PhotographerProfile get profile => _profile;
+
+  /// Switch personality. Candidates are re-ranked immediately; the frame and
+  /// film defaults pick the new bias up on the next deliberate event, so the
+  /// aim point never jumps just because the user changed their mind about
+  /// style.
+  void setProfile(PhotographerProfile value) {
+    if (_disposed || value.id == _profile.id) return;
+    _profile = value;
+    _candidates = value.rankCandidates(_candidates);
+    _setState(_state.copyWith(compositionCandidates: _candidates));
+    debugPrint("[guide] profile: ${value.id}");
+  }
+
   CompositionKind? get selectedComposition => _selectedComposition;
 
   /// The user picks the framing; the camera never picks for them once they
@@ -306,6 +431,13 @@ class CameraGuidanceController extends ChangeNotifier {
     _lockedKind = picked?.kind;
     _lockedTitle = picked?.title ?? "";
     _subjectFrames = 0;
+    // A deliberate framing pick moves the aim point with the new composition.
+    // Handing the choice back to the camera re-centres on the default aim.
+    _rebuildAnchor(
+      center: picked?.rect.center ?? CameraGuidanceState.aimRect.center,
+      frameRect: picked?.rect ?? CameraGuidanceState.aimRect,
+      reason: "composition",
+    );
     _setState(_state.copyWith(
       selectedComposition: kind,
       clearSelectedComposition: kind == null,
@@ -399,27 +531,52 @@ class CameraGuidanceController extends ChangeNotifier {
         detection = detection.mirrored();
       }
 
-      final bool hasSubject = detection != null &&
+      bool hasSubject = detection != null &&
           detection.hasSubject &&
           detection.subjectRect != null;
+      // The tapped subject wins: while the lock holds, this frame's detector
+      // reading of a different subject is ignored. The lock releases itself
+      // only after two seconds of no match.
+      if (detection != null && _subjectLock.isLocked) {
+        final Rect? held = _subjectLock.track(
+          hasSubject ? <Rect>[detection.subjectRect!] : const <Rect>[],
+          now,
+        );
+        if (held != null) {
+          detection = detection.withRect(held);
+          hasSubject = true;
+        }
+      }
       if (hasSubject) {
         _lastSubjectSeenAt = now;
-      } else if (_lastSubjectSeenAt != null &&
-          now.difference(_lastSubjectSeenAt!) < subjectHoldWindow) {
-        // A single dropped detection frame must not flip the advice, and it
-        // must not throw away the hold either: the ring and the dot stay where
-        // the user last saw them, only freshness is suspended.
-        _setState(_state.copyWith(trackingFresh: false));
-        return;
-      } else {
-        // The miss outlived the hold window. Progress dies with it, but the
-        // ring does not. The ring is the point the user was told to aim at;
-        // dropping detection for a moment must never relocate it, which is
-        // exactly what made the target look like it kept moving.
-        if (_lastSubjectSeenAt != null) {
-          stabilityTracker.reset();
+        _subjectOpacity = 1;
+      } else if (_lastSubjectSeenAt != null) {
+        final Duration lostFor = now.difference(_lastSubjectSeenAt!);
+        if (lostFor < subjectHoldWindow) {
+          // A single dropped detection frame must not flip the advice, and it
+          // must not throw away the hold either: the anchor and dot stay where
+          // the user last saw them, only freshness is suspended.
+          _setState(_state.copyWith(
+            trackingFresh: false,
+            subjectOpacity: 1,
+          ));
+          return;
         }
-        _lastSubjectSeenAt = null;
+        // The miss outlived the hold window. Progress dies with it, but the
+        // anchor does not: it is the point the user was told to aim at.
+        stabilityTracker.reset();
+        // The dot fades instead of vanishing: 500ms–1.2s it dims but stays,
+        // past 1.2s it is dropped. The anchor is never touched here.
+        _subjectOpacity = lostFor < const Duration(milliseconds: 1200) ? 0.4 : 0;
+        if (_subjectOpacity == 0) {
+          _dot = null;
+          _dotAt = null;
+          _lastSubjectSeenAt = null;
+        }
+      } else {
+        _subjectOpacity = 0;
+        _dot = null;
+        _dotAt = null;
       }
 
       if (detection == null) {
@@ -431,6 +588,9 @@ class CameraGuidanceController extends ChangeNotifier {
           clearDetection: true,
           trackingFresh: false,
           stale: true,
+          subjectPoint: _dot,
+          clearSubjectPoint: _dot == null,
+          subjectOpacity: _subjectOpacity,
         ));
         return;
       }
@@ -488,6 +648,25 @@ class CameraGuidanceController extends ChangeNotifier {
       } else {
         _candidateScene = null;
       }
+      // The aim point is created once, when there is finally something to aim
+      // at: a tracked subject, or a confirmed scenery frame. Everything after
+      // this only moves the dot, never the anchor.
+      if (_anchor == null &&
+          (hasSubject ||
+              _sceneType == PhotoScene.landscape ||
+              _sceneType == PhotoScene.architecture)) {
+        _rebuildAnchor(
+          center: CameraGuidanceState.aimRect.center,
+          frameRect: AutoFrame.targetRectFor(
+            scene: _sceneType,
+            anchor: CameraGuidanceState.aimRect.center,
+            fullBody: detection.pose?["leftAnkle"] != null ||
+                detection.pose?["rightAnkle"] != null,
+            heightScale: _profile.zoomBias,
+          ),
+          reason: "scene",
+        );
+      }
       if (hasSubject) {
         final Rect raw = detection.subjectRect!;
         if (_smoothedRect == null ||
@@ -503,19 +682,41 @@ class CameraGuidanceController extends ChangeNotifier {
           _smoothedRect = Rect.lerp(_smoothedRect, raw, weight);
         }
         detection = detection.withRect(_smoothedRect);
-        // The ring is the subject's projection on screen: panning the phone
-        // slides it across the picture while the centre ball stays fixed.
-        _ringRect = _smoothedRect;
+        // The ring never moves; only the subject dot does. One-euro smoothing
+        // kills hand tremor jitter, then a dead zone and a speed limit keep the
+        // dot from twitching across the ring boundary.
+        final Offset subjectCenter = _smoothedRect!.center;
+        final DateTime dotNow = _now();
+        // A real re-acquisition (subject jumped across the frame) must not be
+        // crawled towards: reset the filter and place the dot where it is.
+        if (_dot == null || (subjectCenter - _dot!).distance > 0.3) {
+          _dotFilter.reset();
+          _dot = subjectCenter;
+          _dotAt = dotNow;
+        } else {
+          final double dt =
+              dotNow.difference(_dotAt!).inMicroseconds / 1e6;
+          Offset next = _dotFilter.filter(subjectCenter, dt);
+          if (_dot != null && (next - _dot!).distance < 0.0025) {
+            next = _dot!;
+          }
+          if (_dot != null && (next - _dot!).distance > 0.02) {
+            final Offset delta = next - _dot!;
+            next = _dot! + delta / delta.distance * 0.02;
+          }
+          // Magnetic snap: once the dot is basically on the anchor, sit
+          // exactly on it so a held shot reads as locked, not trembling.
+          final double snapRadius = (_anchor?.radiusRatio ?? 0.075) * 0.9;
+          if (_anchor != null &&
+              (next - _anchor!.center).distance <= snapRadius) {
+            next = _anchor!.center;
+          }
+          _dot = next;
+          _dotAt = dotNow;
+        }
       } else {
         _smoothedRect = null;
-        if (_sceneType == PhotoScene.landscape ||
-            _sceneType == PhotoScene.architecture) {
-          // Scenery has no subject to anchor on; keep the ring on the reticle
-          // and let a level horizon be the thing the user can actually fix.
-          _ringRect = CameraGuidanceState.aimRect;
-        }
-        // Otherwise hold the last anchor: a dropped frame must not make the
-        // ring the user is chasing vanish.
+        // Keep the last dot at its decayed opacity; the anchor stays put.
       }
 
       // Accelerometer roll is the only reliable horizon source: the pose
@@ -528,11 +729,11 @@ class CameraGuidanceController extends ChangeNotifier {
           _composition.target(_sceneType, detection);
       final bool fullBody = detection.pose?["leftAnkle"] != null ||
           detection.pose?["rightAnkle"] != null;
-      _candidates = CompositionCandidates.forScene(
+      _candidates = _profile.rankCandidates(CompositionCandidates.forScene(
         _sceneType,
         fullBody: fullBody,
         subjectCenterX: detection.subjectRect?.center.dx ?? 0.5,
-      );
+      ));
       CompositionCandidate? picked;
       for (final CompositionCandidate candidate in _candidates) {
         if (candidate.kind == _selectedComposition) {
@@ -602,9 +803,19 @@ class CameraGuidanceController extends ChangeNotifier {
       // The user aims the fixed centre ball at the ring, so the geometric fact
       // that matters is "how far is the subject's centre from the middle of
       // the screen". Size is handled by the auto-zoom and never competes.
+      // The dot is the filtered subject centre; the ring is the fixed anchor.
+      // The judgement uses the anchor's target rect, never the detection box,
+      // so it cannot drift with per-frame inference noise.
+      final Rect? dotRect = validSubject && _dot != null
+          ? Rect.fromCenter(
+              center: _dot!,
+              width: detection.subjectRect!.width,
+              height: detection.subjectRect!.height,
+            )
+          : null;
       final AlignmentResult rawResult = alignmentEngine.evaluate(
-        target: CameraGuidanceState.aimRect,
-        subject: validSubject ? detection.subjectRect : null,
+        target: _anchor?.frameRect ?? CameraGuidanceState.defaultTargetRect,
+        subject: dotRect,
         horizonRadians: horizon,
         requireSubject: !sceneOnly,
         subjectMissingMessage: "移动手机，寻找彩色圆环",
@@ -612,11 +823,31 @@ class CameraGuidanceController extends ChangeNotifier {
         viewport: viewport == Size.zero ? null : viewport,
         wasAligned: _wasAligned,
       );
+      // A zoom step is not the user's mistake: freeze every "inside the ring"
+      // verdict while the camera changes focal length.
+      final AlignmentResult effective = _zoomBusy
+          ? const AlignmentResult(
+              isAligned: false,
+              withinRing: false,
+              direction: GuidanceDirection.none,
+              message: "正在调整焦段",
+              progress: 0,
+            )
+          : rawResult;
       final AlignmentResult result =
-          rawResult.withDirection(_smoothedDirection(rawResult.direction, now));
+          effective.withDirection(_smoothedDirection(effective.direction, now));
       _wasAligned = result.withinRing;
-      final Rect? frameRect = AutoFrame.rectFor(
-          _sceneType, hasSubject ? detection.subjectRect : null);
+      // The recommended frame is fixed at the anchor; it never follows the
+      // subject's per-frame box.
+      final Rect? frameRect = _anchor?.frameRect;
+      final double? fillRatio = validSubject &&
+              _anchor != null &&
+              detection.subjectRect != null
+          ? math.min(
+              detection.subjectRect!.height / _anchor!.frameRect.height,
+              detection.subjectRect!.width / _anchor!.frameRect.width,
+            )
+          : null;
       final PoseGuidanceResult? pose = step == null
           ? null
           : poseEngine.evaluate(
@@ -656,6 +887,23 @@ class CameraGuidanceController extends ChangeNotifier {
       } else {
         status = CameraGuidanceStatus.moving;
       }
+      // First stage shows the recommended frame; once the subject fills it (or
+      // is already aligned) the ring takes over. While the lens walks, the
+      // frame stays visible as "the camera is still framing".
+      final GuidePhase phase;
+      if (_anchor == null) {
+        phase = GuidePhase.recognizing;
+      } else if (_zoomBusy) {
+        phase = GuidePhase.zooming;
+      } else if (status == CameraGuidanceStatus.ready) {
+        phase = GuidePhase.locked;
+      } else if (fullyAligned ||
+          !hasSubject ||
+          (fillRatio != null && (fillRatio - 1).abs() <= 0.12)) {
+        phase = GuidePhase.aligning;
+      } else {
+        phase = GuidePhase.framing;
+      }
       _updateHint(
         _hintFor(
           result: result,
@@ -682,8 +930,8 @@ class CameraGuidanceController extends ChangeNotifier {
         clearSelectedComposition: _selectedComposition == null,
         activeCompositionKind:
             step == null ? (picked?.kind ?? _lockedKind) : null,
-        ringRect: _ringRect,
-        showTargetGuide: _ringRect != null,
+        ringRect: _ringRectFromAnchor,
+        showTargetGuide: _anchor != null,
         trackingFresh: validSubject || sceneOnly,
         zoomAdjusting: _zoomAdjusting,
         horizonRadians: horizon,
@@ -691,11 +939,19 @@ class CameraGuidanceController extends ChangeNotifier {
         clearFrameRect: frameRect == null,
         stale: _stale,
         zoomSettling: _zoomBusy,
+        anchor: _anchor,
+        clearAnchor: _anchor == null,
+        subjectPoint: _dot,
+        clearSubjectPoint: _dot == null,
+        subjectOpacity: _subjectOpacity,
+        phase: phase,
         // While the hold survives a noisy frame, the arc keeps filling instead
         // of snapping back to a hint's progress.
-        stabilityProgress: stable || fullyAligned
-            ? stabilityTracker.progressAt(now)
-            : scene?.progress ?? pose?.progress ?? result.progress,
+        stabilityProgress: _zoomBusy
+            ? 0
+            : stable || fullyAligned
+                ? stabilityTracker.progressAt(now)
+                : scene?.progress ?? pose?.progress ?? result.progress,
       ));
     } catch (_) {
       if (!_disposed) resetTracking();

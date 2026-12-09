@@ -17,6 +17,7 @@
  */
 import { wgs84ToGcj02 } from "./reverse-geocode-service.js";
 import { gcj02ToWgs84 } from "../skills/travel-planning/coord-transform.js";
+import { isInChinaGcjZone } from "./china-gcj-zone.js";
 
 const AMAP_GEO_BASE = "https://restapi.amap.com/v3/geocode/geo";
 const AMAP_DRIVING_BASE = "https://restapi.amap.com/v3/direction/driving";
@@ -180,7 +181,7 @@ export type AmapRouteGeometry = {
 
 /** 是否在中国大陆范围（与 coord-transform 的 outOfChina 同口径） */
 export function isInChinaRoute(lat: number, lng: number): boolean {
-  return lat >= 0.8293 && lat <= 55.8271 && lng >= 72.004 && lng <= 137.8347;
+  return isInChinaGcjZone(lat, lng);
 }
 
 /** 高德折线是 GCJ-02 的 "lng,lat;lng,lat"，按顺序转 WGS-84 后去重 */

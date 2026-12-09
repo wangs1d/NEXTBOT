@@ -153,7 +153,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
       _input.text.trim().isNotEmpty || _pendingFrames.isNotEmpty;
 
   /// 技能选择器：题目点选（显式技能调用）。只列本地已内置的技能，
-  /// 选中后挂到输入框，发送时随消息带 forcedSkills。
+  /// 选中后挂到输入框，发送时随本条消息带 forcedSkills 强制服务端执行该技能；
+  /// 发出后自动清除，不会留在输入框里。
   Future<void> _showSkillPicker() async {
     _composerFocus.unfocus();
     final MobileSkillOption? picked = await showModalBottomSheet<MobileSkillOption>(
@@ -165,9 +166,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       ),
     );
     if (!mounted) return;
-    // 返回 null 表示取消；返回空值选项（哨兵）表示清除。
+    // 返回 null 表示取消；选中项直接挂到输入框。
     if (picked == null) return;
-    setState(() => _forcedSkill = picked.toolName.isEmpty ? null : picked);
+    setState(() => _forcedSkill = picked);
   }
 
   @override
@@ -426,8 +427,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       }
       return;
     }
-    // 技能是持续选择（勾选态）：发出后保留在输入栏，后续追问继续走同一技能；
-    // 用户点胶囊上的 × 才恢复普通轮。
+    // 技能一次性绑定：已随本条消息发给服务端强制执行，发送后立即清掉胶囊，
+    // 下一条恢复普通轮（想再用需要重新选择）。
+    if (mounted) setState(() => _forcedSkill = null);
     if (frames != null) {
       final List<Uint8List> bytes = <Uint8List>[
         for (final VisionWireFrame f in frames) Uint8List.fromList(f.bytes),
@@ -1943,7 +1945,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 输入框前方的技能小框：简洁短名 + ×（点 × 取消）。
+  /// 输入框前方的技能小框：技能名 + ×（点 × 取消）。
   Widget _buildSkillPill(MobilePalette p, MobileSkillOption skill) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     return Container(
@@ -1960,7 +1962,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Text(
-            skill.shortLabel,
+            skill.label,
             style: TextStyle(
               fontSize: 11.5,
               color: dark ? Colors.white : p.accent,
@@ -2366,34 +2368,19 @@ class MobileSkillOption {
   const MobileSkillOption({
     required this.toolName,
     required this.label,
-    required this.shortLabel,
-    required this.hint,
     required this.icon,
   });
 
-  /// 对应服务端技能工具名；空串表示「不使用技能」（清除选择）。
+  /// 对应服务端技能工具名。
   final String toolName;
   final String label;
-
-  /// 输入框前方小框里显示的简洁短名。
-  final String shortLabel;
-  final String hint;
   final IconData icon;
 }
 
 const List<MobileSkillOption> kMobileSkills = <MobileSkillOption>[
   MobileSkillOption(
-    toolName: "",
-    label: "不使用技能",
-    shortLabel: "普通对话",
-    hint: "普通对话，按轻量方式直接回答",
-    icon: Icons.chat_bubble_outline_rounded,
-  ),
-  MobileSkillOption(
     toolName: "travel.plan-itinerary",
     label: "旅游行程规划",
-    shortLabel: "旅游规划",
-    hint: "勾选后持续生效；点输入框前方小框的 × 取消",
     icon: Icons.travel_explore_rounded,
   ),
 ];
@@ -2410,7 +2397,6 @@ class _MobileSkillSheet extends StatelessWidget {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     final Color sheetBg = dark ? const Color(0xFF151515) : Colors.white;
     final Color titleColor = dark ? Colors.white : Colors.black87;
-    final Color subColor = dark ? const Color(0xFF9A9A9A) : Colors.black54;
     final Color divider = dark ? const Color(0xFF262626) : const Color(0xFFEEEEEE);
 
     return Container(
@@ -2444,11 +2430,6 @@ class _MobileSkillSheet extends StatelessWidget {
                       color: titleColor,
                     ),
                   ),
-                  const Spacer(),
-                  Text(
-                    "本轮生效",
-                    style: TextStyle(fontSize: 11, color: subColor),
-                  ),
                 ],
               ),
             ),
@@ -2474,19 +2455,9 @@ class _MobileSkillSheet extends StatelessWidget {
                       ),
                       const SizedBox(width: 12),
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              option.label,
-                              style: TextStyle(fontSize: 14, color: titleColor),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              option.hint,
-                              style: TextStyle(fontSize: 11.5, color: subColor),
-                            ),
-                          ],
+                        child: Text(
+                          option.label,
+                          style: TextStyle(fontSize: 14, color: titleColor),
                         ),
                       ),
                       if ((selected?.toolName ?? "") == option.toolName)

@@ -7,6 +7,10 @@
  * @see https://lbs.amap.com/api/webservice/guide/api/weatherinfo
  */
 
+import { gcj02ToWgs84 } from "../skills/travel-planning/coord-transform.js";
+import { wgs84ToGcj02 } from "./reverse-geocode-service.js";
+import { isInChinaGcjZone } from "./china-gcj-zone.js";
+
 export type WeatherBrief = {
   source: "open-meteo" | "amap";
   latitude: number;
@@ -197,7 +201,7 @@ function amapNumber(...values: Array<string | undefined>): number | null {
 
 /** 高德天气只覆盖国内；海外坐标直接走 Open-Meteo */
 function isInsideChinaBounds(latitude: number, longitude: number): boolean {
-  return longitude >= 72.004 && longitude <= 137.8347 && latitude >= 0.8293 && latitude <= 55.8271;
+  return isInChinaGcjZone(latitude, longitude);
 }
 
 /** 降水集中时段：雨最集中的钟点段，只有整天概率时用户无法决定几点出门 */
@@ -384,8 +388,8 @@ export async function geocodeCity(name: string): Promise<GeocodeHit | null> {
   // 1) 高德 Web 服务优先（2026-11-13）：Open-Meteo 地理编码的中文检索不可靠——
   //    裸词「北海」首命中马来西亚槟城同名镇、「兴义市」直接查空；且 geocoding-api
   //    域名国内网络不稳（实测 fetch failed）。高德对中文城市名一次命中，且 key 已配
-  //    （AMAP_WEB_KEY，与 geo-tools 同源）。坐标为 GCJ-02，城市级天气对几百米偏差
-  //    不敏感，不再做 WGS-84 换算。
+  //    （AMAP_WEB_KEY，与 geo-tools 同源）。高德返回 GCJ-02，出边界即转 WGS-84：
+  //    本函数的坐标会被直接喂给 Open-Meteo（WGS-84）与全项目内部链路。
   const amapKey = (process.env.AMAP_WEB_KEY ?? "").trim();
   if (amapKey) {
     try {
@@ -414,10 +418,11 @@ export async function geocodeCity(name: string): Promise<GeocodeHit | null> {
             Array.isArray(v) ? (v[0] ?? "") : (v ?? "");
           const province = pick(hit?.province);
           const city = pick(hit?.city) || province;
+          const wgs = gcj02ToWgs84(lat, lng);
           return {
             name: city || hit?.formatted_address || trimmed,
-            latitude: lat,
-            longitude: lng,
+            latitude: wgs.latitude,
+            longitude: wgs.longitude,
             country: hit?.country,
             admin1: province,
           };
@@ -463,9 +468,11 @@ export class WeatherService {
     const cached = this.amapAdcodeCache.get(cacheKey);
     if (cached && Date.now() - cached.at <= 30 * 60_000) return cached.adcode;
 
+    // 内部坐标一律 WGS-84；高德 regeo 只认 GCJ-02，出边界前临时转换
+    const gcj = wgs84ToGcj02(latitude, longitude);
     const url = `https://restapi.amap.com/v3/geocode/regeo?key=${encodeURIComponent(
       key,
-    )}&location=${longitude},${latitude}&extensions=base`;
+    )}&location=${gcj.longitude},${gcj.latitude}&extensions=base`;
     const res = await fetch(url, {
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(8_000),

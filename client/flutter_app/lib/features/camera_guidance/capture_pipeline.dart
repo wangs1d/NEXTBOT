@@ -25,6 +25,7 @@ class PendingShot {
     required this.verdict,
     required this.sceneType,
     required this.compositionTitle,
+    this.retouch = false,
   });
 
   final String id;
@@ -36,6 +37,9 @@ class PendingShot {
   final String verdict;
   final String sceneType;
   final String compositionTitle;
+
+  /// Optional local portrait retouch, frozen with the shutter.
+  final bool retouch;
 
   final ValueNotifier<ShotPhase> phase =
       ValueNotifier<ShotPhase>(ShotPhase.queued);
@@ -93,6 +97,7 @@ class CapturePipeline {
     required String verdict,
     required String sceneType,
     required String compositionTitle,
+    bool retouch = false,
   }) async {
     _sequence += 1;
     final String fileName = nextShotFileName(sequence: _sequence);
@@ -106,6 +111,7 @@ class CapturePipeline {
       verdict: verdict,
       sceneType: sceneType,
       compositionTitle: compositionTitle,
+      retouch: retouch,
     );
     final File? staged = await _stagingFile(fileName);
     if (staged != null) {
@@ -138,7 +144,7 @@ class CapturePipeline {
     try {
       shot.phase.value = ShotPhase.grading;
       Uint8List output = shot.bytes;
-      if (!shot.look.isIdentity) {
+      if (!shot.look.isIdentity || shot.retouch) {
         // One 12MP decode at a time, process-wide.
         final Future<void> previous = _gradeGate ?? Future<void>.value();
         final Completer<void> gate = Completer<void>();
@@ -150,6 +156,8 @@ class CapturePipeline {
             adjustments: shot.look.adjustments,
             pivot: shot.look.pivot,
             straightenRadians: shot.straightenRadians,
+            film: shot.look.settings,
+            retouch: shot.retouch,
           );
           if (graded != null) output = graded.bytes;
         } finally {

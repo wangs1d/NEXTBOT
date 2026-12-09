@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { getDataDir } from "../../../config/data-dir.js";
-import { gcj02ToWgs84 } from "../../../skills/travel-planning/coord-transform.js";
+import { gcj02ToWgs84, wgs84ToGcj02 } from "../../../skills/travel-planning/coord-transform.js";
 import type { ClientLocationWire } from "../../../types/client-location.js";
 import type { BookingConfig } from "../booking-config.js";
 import type {
@@ -142,9 +142,11 @@ export class AmapRestaurantProvider implements BookingProvider {
     let pois = this.cacheGet(cacheKey);
     let fromCache = pois !== null;
     if (pois === null) {
+      // 内部定位一律 WGS-84；高德 around 只认 GCJ-02，出边界前临时转换
+      const gcjCenter = center ? wgs84ToGcj02(center.latitude, center.longitude) : null;
       const url = center
         ? `${AROUND_URL}?key=${encodeURIComponent(this.webKey)}` +
-          `&location=${encodeURIComponent(`${center.longitude},${center.latitude}`)}` +
+          `&location=${encodeURIComponent(`${gcjCenter!.longitude},${gcjCenter!.latitude}`)}` +
           `&radius=${radius}&offset=${RESULT_LIMIT}&page=1&extensions=all` +
           `&keywords=${encodeURIComponent(keywords)}`
         : `${TEXT_URL}?key=${encodeURIComponent(this.webKey)}` +

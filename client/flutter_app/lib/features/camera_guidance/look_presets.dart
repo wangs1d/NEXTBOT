@@ -1,5 +1,6 @@
 import "dart:math" as math;
 
+import "film_lut.dart";
 import "photo_auto_enhance.dart";
 
 /// A film look the camera can bake into the live preview and into the saved
@@ -19,6 +20,11 @@ class FilmLook {
     this.contrastScale = 1,
     this.saturationScale = 1,
     this.warmthShift = 0,
+    this.toneCurve = 0,
+    this.lutStrength = 0,
+    this.grain = 0,
+    this.halation = 0,
+    this.vignette = 0,
   });
 
   /// Stable id persisted across sessions.
@@ -38,6 +44,18 @@ class FilmLook {
   final double contrastScale;
   final double saturationScale;
   final double warmthShift;
+
+  /// Fixed filmic toe/shoulder baked into the stock's 3D LUT. Kept separate
+  /// from the per-frame contrast so the two never double-apply.
+  final double toneCurve;
+
+  /// Channel crosstalk of the stock's LUT, 0..0.2.
+  final double lutStrength;
+
+  /// Film texture, all 0..1 and previewed on the viewfinder.
+  final double grain;
+  final double halation;
+  final double vignette;
 
   bool get isOriginal => id == "original";
 
@@ -87,6 +105,11 @@ abstract final class FilmLooks {
     contrastScale: 0.96,
     saturationScale: 0.95,
     warmthShift: 0.035,
+    toneCurve: 0.10,
+    lutStrength: 0.06,
+    grain: 0.35,
+    halation: 0.18,
+    vignette: 0.08,
   );
 
   static const FilmLook cc = FilmLook(
@@ -97,6 +120,11 @@ abstract final class FilmLooks {
     contrastScale: 1.12,
     saturationScale: 1.06,
     warmthShift: -0.012,
+    toneCurve: 0.06,
+    lutStrength: 0.04,
+    grain: 0.22,
+    halation: 0.10,
+    vignette: 0.06,
   );
 
   static const FilmLook cn = FilmLook(
@@ -107,6 +135,11 @@ abstract final class FilmLooks {
     contrastScale: 1.06,
     saturationScale: 1.02,
     warmthShift: -0.032,
+    toneCurve: 0.08,
+    lutStrength: 0.05,
+    grain: 0.18,
+    halation: 0.12,
+    vignette: 0.12,
   );
 
   static const FilmLook portra400 = FilmLook(
@@ -117,6 +150,11 @@ abstract final class FilmLooks {
     contrastScale: 0.94,
     saturationScale: 0.98,
     warmthShift: 0.025,
+    toneCurve: 0.07,
+    lutStrength: 0.04,
+    grain: 0.16,
+    halation: 0.10,
+    vignette: 0.05,
   );
 
   static const FilmLook gold200 = FilmLook(
@@ -127,6 +165,11 @@ abstract final class FilmLooks {
     contrastScale: 1.04,
     saturationScale: 1.12,
     warmthShift: 0.045,
+    toneCurve: 0.08,
+    lutStrength: 0.05,
+    grain: 0.25,
+    halation: 0.15,
+    vignette: 0.08,
   );
 
   static const FilmLook mono = FilmLook(
@@ -136,6 +179,11 @@ abstract final class FilmLooks {
     descriptor: "高反差",
     basePreset: PhotoPreset.mono,
     contrastScale: 1.08,
+    toneCurve: 0.12,
+    lutStrength: 0.02,
+    grain: 0.40,
+    halation: 0.05,
+    vignette: 0.10,
   );
 
   static const List<FilmLook> all = <FilmLook>[
@@ -163,6 +211,7 @@ class LookSnapshot {
     required this.look,
     required this.adjustments,
     required this.pivot,
+    this.settings = FilmRenderSettings.none,
   });
 
   final FilmLook look;
@@ -171,7 +220,21 @@ class LookSnapshot {
   /// Luma the contrast is expanded around; the frame's own mean in 0..1.
   final double pivot;
 
-  bool get isIdentity => look.isOriginal || adjustments.isIdentity;
+  /// Film texture (LUT/grain/halation/vignette) frozen at the shutter.
+  final FilmRenderSettings settings;
+
+  bool get isIdentity =>
+      settings.isIdentity && (look.isOriginal || adjustments.isIdentity);
+
+  /// The matrix the live preview uses: the stock's LUT approximation followed
+  /// by the same per-frame adjustments the capture pipeline applies.
+  List<double> get previewMatrix {
+    if (settings.lutId == null) return matrix;
+    return composeColorMatrices(
+      matrix,
+      FilmLut.forId(settings.lutId!).approximateMatrix(),
+    );
+  }
 
   /// 4x5 colour matrix for `ColorFilter.matrix`, in the 0..255 offset scale.
   ///

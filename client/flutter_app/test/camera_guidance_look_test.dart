@@ -111,6 +111,8 @@ void main() {
         final double? next = AutoFrame.nextZoom(
           scene: PhotoScene.portrait,
           subject: subject,
+          frame: const Rect.fromLTWH(0.23, 0.308, 0.54, 0.62),
+          anchor: const Offset(0.5, 0.618),
           current: zoom,
           min: 1,
           max: 6,
@@ -129,11 +131,13 @@ void main() {
     });
 
     test("already filling the frame asks for no zoom", () {
-      const Rect subject = Rect.fromLTWH(0.30, 0.20, 0.40, 0.62);
+      const Rect subject = Rect.fromLTWH(0.23, 0.308, 0.54, 0.62);
       expect(
         AutoFrame.nextZoom(
           scene: PhotoScene.portrait,
           subject: subject,
+          frame: subject,
+          anchor: const Offset(0.5, 0.618),
           current: 1,
           min: 1,
           max: 6,

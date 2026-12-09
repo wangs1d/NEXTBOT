@@ -17,6 +17,12 @@ const POI_CACHE_TTL_MS =
     ? Number(process.env.POI_CACHE_TTL_MS)
     : 7 * 24 * 60 * 60 * 1000;
 
+/** 单目的地缓存坐标契约版本：中心坐标与 POI 一律 WGS-84。
+ *  旧版本中心存的是高德 GCJ-02（POI 已转 WGS），混用会让地图/距离整体偏
+ *  300~700 米；没有该标记的老缓存直接丢弃重建（宁缺毋滥，不猜测坐标系）。 */
+const CACHE_COORD_SYSTEM = 'wgs84';
+const coordMarkerKey = (slug: string): string => `coord_system:${slug}`;
+
 /** 单个目的地的缓存条目 */
 export interface CacheEntry {
   /** 目的地名称 */
@@ -42,6 +48,8 @@ export interface CacheEntry {
 /** 原始POI数据结构 */
 export interface RawPOI {
   id: string;
+  /** 数据源原始 ID（高德 poi id；回落/国际源可缺省） */
+  poiId?: string;
   name: string;
   /** 英文规范名（Wikidata en label）：下游图搜/视频检索用，避免中文通用名跨城串图 */
   nameEn?: string;
@@ -49,6 +57,12 @@ export interface RawPOI {
   longitude: number;
   address: string;
   type: string;
+  /** 数据源给出的城市名（高德 cityname）：落位校验与下游图搜隔离用 */
+  city?: string;
+  /** 行政区划编码（高德 adcode） */
+  adcode?: string;
+  /** 数据源标记（amap / amap-around / knowledge / fsq / osm …） */
+  source?: string;
   rating?: number;
   tags?: string[];
   /** 已抓取的真实图片（POI 稳定属性，随缓存落盘，行程规划直接复用） */
@@ -90,7 +104,29 @@ export class POICacheManager {
     // 权威源、可查询、可审计（每次写入带 created_at/updated_at，刷新服务据此
     // 决定刷谁）。旧 JSON 由 travelPoiDb 构造时一次性导入、目录改名 *.migrated
     // 保留（可回滚），因此这里不再扫文件。
+    this.purgeIncompatibleCoords();
     this.restoreFromStore();
+  }
+
+  /**
+   * 清理坐标契约不兼容的旧缓存（中心为 GCJ-02 且无标记）。
+   * 只删 cities/pois，不动媒体库；下次请求会按统一契约重建。
+   */
+  private purgeIncompatibleCoords(): void {
+    try {
+      let purged = 0;
+      for (const city of travelPoiDb.listCities()) {
+        if (travelPoiDb.getMeta(coordMarkerKey(city.slug)) !== CACHE_COORD_SYSTEM) {
+          travelPoiDb.deleteCity(city.slug);
+          purged++;
+        }
+      }
+      if (purged > 0) {
+        console.log(`[POICache] 清理 ${purged} 个旧坐标契约缓存（将按 WGS-84 重建）`);
+      }
+    } catch (err) {
+      console.warn('[POICache] 旧坐标缓存清理失败:', err instanceof Error ? err.message : err);
+    }
   }
 
   // ======================== 公共接口 ========================
@@ -151,7 +187,8 @@ export class POICacheManager {
     const key = this.normalizeKey(destination);
     if (this.memoryCache.has(key)) return true;
     try {
-      return travelPoiDb.getCity(key) != null;
+      return travelPoiDb.getCity(key) != null &&
+        travelPoiDb.getMeta(coordMarkerKey(key)) === CACHE_COORD_SYSTEM;
     } catch {
       return false;
     }
@@ -321,6 +358,7 @@ export class POICacheManager {
         accessCount: entry.accessCount,
       });
       travelPoiDb.replacePois(key, this.toPoiRows(entry));
+      travelPoiDb.setMeta(coordMarkerKey(key), CACHE_COORD_SYSTEM);
     } catch (err) {
       // 写库失败不影响本次请求：内存里仍有数据，只是重启后会丢
       console.warn(`[POICache] 写库失败（内存仍可用）: ${key}`, err instanceof Error ? err.message : err);
@@ -373,6 +411,12 @@ export class POICacheManager {
     try {
       const city = travelPoiDb.getCity(key);
       if (!city) return null;
+      // 坐标契约不兼容（旧版中心为 GCJ-02）→ 丢弃并按 WGS-84 重建
+      if (travelPoiDb.getMeta(coordMarkerKey(key)) !== CACHE_COORD_SYSTEM) {
+        console.warn(`[POICache] 「${city.destination}」缓存坐标契约过旧，丢弃重建`);
+        travelPoiDb.deleteCity(key);
+        return null;
+      }
       const rows = travelPoiDb.listPois(key);
       if (rows.length === 0) return null;
 

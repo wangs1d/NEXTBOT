@@ -43,7 +43,7 @@ import OpenAI from 'openai';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { WeatherService, type WeatherBrief } from '../../services/weather-service.js';
-import { amapDrivingRoute, amapWalkingRoute } from '../../services/route-duration-service.js';
+import { amapDrivingRoute, amapWalkingRoute, isInChinaRoute } from '../../services/route-duration-service.js';
 import { knowledgeBase } from './knowledge-base.js';
 import { extractDays, extractDestination, extractPreferences } from './intent-parser.js';
 import { addDaysISO, daysFromToday, isValidISODate, localTodayISO } from './travel-date.js';
@@ -58,6 +58,12 @@ import {
 } from './travel-live-pricing.js';
 import { emitTravelProgress } from './travel-progress-bus.js';
 import { gcj02ToWgs84 } from './coord-transform.js';
+import {
+  normalizePlaceQuery,
+  pickBestPlaceCandidate,
+  isLandmarkPoiType,
+  validatePoiPlacement,
+} from './place-resolver.js';
 import { auditChatCompletion } from "../../services/llm-token-audit.js";
 
 /** 编排阶段的交通腿结果（OSRM 或 haversine 估算） */
@@ -752,6 +758,29 @@ const AMAP_POI_TYPES: Record<string, string> = {
   restaurant: '050000',
 };
 
+/**
+ * 目的地位置后缀剥离：「外滩附近」→「外滩」、「西湖周边」→「西湖」。
+ * 这层后缀只表达范围，不参与地名解析；带着它做地理编码/城市名提取，
+ * 高德会把整串当城市名（无效），进而忽略 city 参数返回全国 POI。
+ */
+function stripDestinationSuffix(name: string): string {
+  return normalizePlaceQuery(name);
+}
+
+/** 省级/地州级行政区（高德 city 参数可直接收，但检索范围是整片区域而非单城） */
+const ADMIN_PROVINCE_NAMES = new Set([
+  '北京', '上海', '天津', '重庆',
+  '河北', '山西', '辽宁', '吉林', '黑龙江', '江苏', '浙江', '安徽', '福建', '江西',
+  '山东', '河南', '湖北', '湖南', '广东', '海南', '四川', '贵州', '云南', '陕西',
+  '甘肃', '青海', '台湾', '内蒙古', '广西', '西藏', '宁夏', '新疆', '香港', '澳门',
+]);
+
+function isAdminRegionName(name: string): boolean {
+  const n = name.trim();
+  if (!n) return false;
+  return ADMIN_PROVINCE_NAMES.has(n) || /(?:省|自治区|特别行政区|自治州|地区|盟)$/.test(n);
+}
+
 // ======================== 排序/评分权重配置 ========================
 
 /**
@@ -894,6 +923,9 @@ export class PlanningService {
 
   /** 同目的地并发搜索去重：key → in-flight Promise（防缓存击穿打出 N 份外网请求） */
   private inFlightSearches = new Map<string, Promise<CacheEntry>>();
+
+  /** 城市中心坐标缓存（判断「目的地是城市还是远郊景区」用，进程内复用） */
+  private cityCenterCache = new Map<string, Coordinates>();
 
   /**
    * Wikimedia 可达性探测缓存。
@@ -1073,6 +1105,28 @@ export class PlanningService {
     // 2. 查缓存
     let cacheEntry = poiCache.get(normalizedDest);
     let fromCache = !!cacheEntry;
+
+    // 旧缓存可能建立在错误中心上（「外滩」曾被解析到惠州同名村庄，整城 POI 全错）。
+    // 用当前权威坐标复核：中心偏差 >30km 直接判脏、清缓存并重建。
+    if (cacheEntry) {
+      const authoritative = await this.geocode(destName).catch(() => null);
+      if (
+        authoritative &&
+        this.haversineKm(
+          cacheEntry.center.latitude,
+          cacheEntry.center.longitude,
+          authoritative.center.latitude,
+          authoritative.center.longitude,
+        ) > 30
+      ) {
+        console.warn(
+          `[PlanningService] 「${destName}」缓存中心与权威坐标偏差过大，清除旧缓存并重建 POI`,
+        );
+        poiCache.invalidate(normalizedDest);
+        cacheEntry = null;
+        fromCache = false;
+      }
+    }
 
     if (!cacheEntry) {
       // 3. 缓存未命中 → 实时搜索
@@ -2672,8 +2726,12 @@ export class PlanningService {
     const center = geoResult.center;
     console.log(`[PlanningService] 地理编码成功: [${center.longitude}, ${center.latitude}]`);
 
-    // Step 2: 根据国内外分流选择数据源
-    const domestic = isDomesticDestination(destName);
+    // Step 2: 根据国内外分流选择数据源。
+    // 字符串关键词可能漏判地标名（「外滩」不在城市词表里），此时以高德已定位到
+    // 国内坐标为准——否则会拿高德中心点去搜 Foursquare/Overpass，整城结果跑偏。
+    const domestic =
+      isDomesticDestination(destName) ||
+      (geoResult.amap === true && isInChinaRoute(center.latitude, center.longitude));
     let attractions: RawPOI[], hotels: RawPOI[], restaurants: RawPOI[];
 
     // 国外分支的知识库兜底可能在下方分支内置位，声明须在分支前
@@ -2911,14 +2969,146 @@ export class PlanningService {
   // ======================== OpenStreetMap API 调用 ========================
 
   /**
+   * 高德 POI 权威地标查询（2026-12-09）。
+   *
+   * 高德 geocode 对「外滩」这类地标会命中同名村庄（实测：惠州市惠城区外滩村），
+   * 而 place/text 的排序结果里第一名就是上海黄浦区的外滩（风景名胜）。
+   * 只有「名称完全一致 + 类型属于风景名胜/旅游景点/博物馆」才采信，
+   * 避免把「上海虹桥站」这类同名交通设施当成城市中心。
+   */
+  private async lookupAmapLandmark(
+    query: string,
+  ): Promise<{ center: Coordinates; displayName: string; city?: string } | null> {
+    if (!AMAP_KEY) return null;
+    const name = stripDestinationSuffix(query);
+    // 高德只覆盖国内；纯外文地名直接跳过，省一次请求
+    if (!name || !/[\u4e00-\u9fa5]/.test(name)) return null;
+    try {
+      const url = `${AMAP_POI_BASE}?key=${AMAP_KEY}` +
+        `&keywords=${encodeURIComponent(name)}&offset=10&page=1&extensions=base`;
+      const res = await amapThrottledFetch(url);
+      if (!res.ok) return null;
+      const j = (await res.json()) as {
+        status?: string;
+        pois?: Array<{
+          name?: string;
+          location?: string;
+          type?: string;
+          cityname?: string;
+          adname?: string;
+        }>;
+      };
+      if (j.status !== '1' || !Array.isArray(j.pois)) return null;
+      // 只在地标类候选里挑（风景名胜/旅游景点/博物馆）：同名村庄、住宅区、
+      // 「外滩新村」这类绝不能当成城市锚点。
+      const landmarks = j.pois.filter((p) => isLandmarkPoiType(p.type));
+      const picked = pickBestPlaceCandidate(name, landmarks);
+      if (!picked) return null;
+      const hit = picked.candidate;
+      const [lng, lat] = (hit.location ?? '').split(',').map(Number);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+      // 高德坐标 GCJ-02 → 内部统一 WGS-84
+      const wgs = gcj02ToWgs84(lat, lng);
+      const displayName = `${hit.cityname ?? ''}${hit.adname ?? ''}${hit.name ?? name}`;
+      console.log(
+        `[Geocode] 高德地标权威命中: ${displayName} [${lng},${lat}] → WGS[${wgs.longitude.toFixed(6)},${wgs.latitude.toFixed(6)}]`,
+      );
+      return {
+        center: { latitude: wgs.latitude, longitude: wgs.longitude },
+        displayName,
+        city: hit.cityname,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 中心点逆地理 → 真实城市名（高德 city 参数用，避免拿地标名当城市名） */
+  private async reverseGeocodeCity(center: Coordinates): Promise<string | null> {
+    if (!AMAP_KEY) return null;
+    try {
+      // 内部坐标是 WGS-84；高德 regeo 只认 GCJ-02
+      const gcj = wgs84ToGcj02(center.latitude, center.longitude);
+      const url = `https://restapi.amap.com/v3/geocode/regeo?key=${AMAP_KEY}` +
+        `&location=${gcj.longitude},${gcj.latitude}&extensions=base`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      const j = (await res.json()) as {
+        status?: string;
+        regeocode?: { addressComponent?: { city?: unknown; province?: unknown } };
+      };
+      if (j.status !== '1' || !j.regeocode) return null;
+      const comp = j.regeocode.addressComponent ?? {};
+      const pick = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+      return pick(comp.city) || pick(comp.province) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 高德检索的 city 参数（关键）：必须是高德认识的城市名。
+   * 旧实现直接把「外滩/外滩附近」当 city 传，高德判为无效城市后**忽略限定**
+   * 返回全国 POI（实测第一条是丽江酒店），整份行程因此排到完全无关的城市。
+   */
+  private async resolveAmapCity(destName: string, center: Coordinates): Promise<string> {
+    const cleaned = stripDestinationSuffix(destName) || destName.trim();
+    // 省/自治区/自治州：用户要的就是整片区域，保留原行政区名作为 city
+    if (isAdminRegionName(cleaned)) return this.extractCityName(cleaned);
+    // 城市/地标：用中心点逆地理拿真实城市名；拿不到再退回字符串推断
+    const city = await this.reverseGeocodeCity(center);
+    return city || this.extractCityName(cleaned);
+  }
+
+  /**
+   * 城市中心坐标（WGS-84）。用于判断「中心点离它所属城市有多远」：
+   *   - 近（<40km）→ 城市游：按城市检索，返回全城地标；
+   *   - 远（如泸沽湖距丽江市区 ~100km）→ 远郊景区游：按中心周边检索，
+   *     否则按城市检索会把「丽江古城/玉龙雪山」当成泸沽湖的行程。
+   * 失败返回 null（调用方按城市游处理，保持既有行为）。
+   */
+  private async geocodeCityCenter(cityName: string): Promise<Coordinates | null> {
+    const key = cityName.trim();
+    if (!key) return null;
+    const cached = this.cityCenterCache.get(key);
+    if (cached) return cached;
+    const known = this.findKnownCoordinates(key);
+    if (known) {
+      this.cityCenterCache.set(key, known.center);
+      return known.center;
+    }
+    if (!AMAP_KEY) return null;
+    try {
+      const url = `https://restapi.amap.com/v3/geocode/geo?key=${AMAP_KEY}` +
+        `&address=${encodeURIComponent(key)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      const j = (await res.json()) as {
+        status?: string;
+        geocodes?: Array<{ location?: string; level?: string }>;
+      };
+      const loc = j.geocodes?.[0]?.location;
+      if (j.status !== '1' || !loc || !loc.includes(',')) return null;
+      const [lng, lat] = loc.split(',').map(Number);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+      const wgs = gcj02ToWgs84(lat, lng);
+      const center = { latitude: wgs.latitude, longitude: wgs.longitude };
+      this.cityCenterCache.set(key, center);
+      return center;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Nominatim 地理编码：地名 → 经纬度
    */
-  private async geocode(query: string): Promise<{ center: Coordinates; displayName: string }> {
+  private async geocode(query: string): Promise<{ center: Coordinates; displayName: string; amap?: boolean }> {
+    // 「外滩附近」这类带范围的写法先剥后缀，否则会被整串当成地名/城市名
+    const cleanQuery = stripDestinationSuffix(query) || query;
     // 0. 本地已知坐标表最优先：人工校准的坐标比任何 geocoder 的首个命中可信，
     //    且毫秒级返回。已有目的地（热门国内外城市全覆盖）绝不让 geocoder 抢答——
     //    「巴厘岛」曾被高德地理编码解析到西安市未央区同名小区（level=住宅区，
     //    2026-10-26 实锤），整城 POI 检索围着西安北站转，缓存被污染成西安数据。
-    const knownFirst = this.findKnownCoordinates(query);
+    const knownFirst = this.findKnownCoordinates(cleanQuery);
     if (knownFirst) {
       console.log(
         `[OSM] 使用本地坐标: ${knownFirst.name} [${knownFirst.center.longitude}, ${knownFirst.center.latitude}]`,
@@ -2928,29 +3118,56 @@ export class PlanningService {
 
     // 高德地理编码其次（有 key 时）：国内网络下 Nominatim/Photon 都不稳，
     // 冷门目的地（泸沽湖等，不在坐标表内）曾因 geocode 失败整城检索失败
-    // （2026-10-25 实测）。高德坐标系 GCJ-02，与 POI 检索同源，无需转换。
+    // （2026-10-25 实测）。高德返回 GCJ-02，出边界即转 WGS-84，保证中心与
+    // POI/地图/算路同为 WGS-84。
     // 注意高德只懂国内：其结果落在国内属预期（含漏判为国外的国内冷门地名），
     // 真国外目的地由上方坐标表兜住，不在此分支。
     if (AMAP_KEY) {
       try {
-        const url = `https://restapi.amap.com/v3/geocode/geo?key=${AMAP_KEY}&address=${encodeURIComponent(query)}`;
+        // 2026-12-09 事故修复：「外滩」经高德 geocode 返回惠州惠城区的同名村庄
+        // （level=村庄），用它做中心后 POI 检索整城跑偏。地标类地名先问高德
+        // 自己的 POI 搜索：存在同名风景名胜且与 geocode 结果相距 >25km 时，
+        // 以 POI 坐标为准（「外滩」→ 上海黄浦区外滩）。
+        const landmark = await this.lookupAmapLandmark(cleanQuery);
+        const url = `https://restapi.amap.com/v3/geocode/geo?key=${AMAP_KEY}&address=${encodeURIComponent(cleanQuery)}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
         const j = await res.json() as { status?: string; geocodes?: Array<{ location?: string; formatted_address?: string }> };
         const loc = j.geocodes?.[0]?.location;
         if (j.status === '1' && loc && loc.includes(',')) {
           const [lng, lat] = loc.split(',').map(Number);
           if (Number.isFinite(lat) && Number.isFinite(lng)) {
-            return { center: { latitude: lat, longitude: lng }, displayName: j.geocodes?.[0]?.formatted_address ?? query };
+            const wgs = gcj02ToWgs84(lat, lng);
+            if (
+              landmark &&
+              this.haversineKm(
+                wgs.latitude,
+                wgs.longitude,
+                landmark.center.latitude,
+                landmark.center.longitude,
+              ) > 25
+            ) {
+              console.warn(
+                `[Geocode] 「${cleanQuery}」geocode=${lat.toFixed(4)},${lng.toFixed(4)} 与同名地标` +
+                `（${landmark.displayName}）相距过远，采用高德 POI 权威坐标`,
+              );
+              return { ...landmark, amap: true };
+            }
+            return {
+              center: { latitude: wgs.latitude, longitude: wgs.longitude },
+              displayName: j.geocodes?.[0]?.formatted_address ?? cleanQuery,
+              amap: true,
+            };
           }
         }
+        if (landmark) return { ...landmark, amap: true };
       } catch (e) {
-        console.warn('[Geocode] 高德地理编码失败(' + query + '):', e instanceof Error ? e.message : String(e));
+        console.warn('[Geocode] 高德地理编码失败(' + cleanQuery + '):', e instanceof Error ? e.message : String(e));
       }
     }
     // 提速优化：先查本地已知坐标表。命中则毫秒级返回，跳过 Nominatim 网络请求。
     // 绝大多数热门/常见目的地都命中本地表，首询可省掉最长 20s 的地理编码网络等待，
     // 只有冷门目的地才回落到 Nominatim 兜底。
-    const knownLocal = this.findKnownCoordinates(query);
+    const knownLocal = this.findKnownCoordinates(cleanQuery);
     if (knownLocal) {
       console.log(
         `[OSM] 使用本地坐标: ${knownLocal.name} [${knownLocal.center.longitude}, ${knownLocal.center.latitude}]`,
@@ -2959,7 +3176,7 @@ export class PlanningService {
     }
 
     const url = `${OSM_NOMINATIM_BASE}?` +
-      `q=${encodeURIComponent(query)}&format=json&limit=3&addressdetails=1&accept-language=zh`;
+      `q=${encodeURIComponent(cleanQuery)}&format=json&limit=3&addressdetails=1&accept-language=zh`;
 
     try {
       const res = await fetch(url, {
@@ -2972,7 +3189,7 @@ export class PlanningService {
       if (data && data.length > 0) {
         // 多候选择优：歧义地名（如「大理」可能命中乡镇/小区）取第一个会定错位。
         // 优先行政中心类结果（city/town/municipality），同类中取 importance 最高者。
-        const item = pickBestNominatim(data, query);
+        const item = pickBestNominatim(data, cleanQuery);
         if (item) {
           const lat = parseFloat(String(item.lat));
           const lon = parseFloat(String(item.lon));
@@ -2984,8 +3201,8 @@ export class PlanningService {
           // 20 多公里」，真实值 0.16km）。
           // 这里用高德逆地理反查该坐标：地址里必须出现查询名里的地名片段，
           // 否则判定为「撞名/脏数据」，拒绝这个坐标。
-          const verified = await this.verifyGeocodedCenter(lat, lon, query);
-          const drift = await this.verifyCenterAgainstAmap(lat, lon, query);
+          const verified = await this.verifyGeocodedCenter(lat, lon, cleanQuery);
+          const drift = await this.verifyCenterAgainstAmap(lat, lon, cleanQuery);
           if (!verified.ok || !drift.ok) {
             console.warn(
               `[OSM] 地理编码结果未通过校验(${query} → ${lat},${lon}: ` +
@@ -3013,17 +3230,17 @@ export class PlanningService {
         return { center: known.center, displayName: known.name };
       }
       // 备用 geocoder：知识库未收录的冷门地名才走 Photon
-      const photon = await this.geocodeByPhoton(query);
+      const photon = await this.geocodeByPhoton(cleanQuery);
       if (photon) {
         const verified = await this.verifyGeocodedCenter(
           photon.center.latitude,
           photon.center.longitude,
-          query,
+          cleanQuery,
         );
         const drift = await this.verifyCenterAgainstAmap(
           photon.center.latitude,
           photon.center.longitude,
-          query,
+          cleanQuery,
         );
         if (verified.ok && drift.ok) {
           console.log(`[OSM] Photon 备用命中: ${photon.displayName} [${photon.center.longitude}, ${photon.center.latitude}]`);
@@ -3067,8 +3284,10 @@ export class PlanningService {
     if (segments.length === 0) return { ok: true, reason: "no-chinese-segment" };
 
     try {
+      // 候选点（Nominatim/Photon）是 WGS-84，高德 regeo 只认 GCJ-02
+      const gcj = wgs84ToGcj02(lat, lon);
       const url = `https://restapi.amap.com/v3/geocode/regeo?key=${AMAP_KEY}` +
-        `&location=${lon},${lat}&extensions=base&output=JSON`;
+        `&location=${gcj.longitude},${gcj.latitude}&extensions=base&output=JSON`;
       const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
       const j = await res.json() as {
         status?: string;
@@ -3140,27 +3359,13 @@ export class PlanningService {
       if (!Number.isFinite(refLat) || !Number.isFinite(refLng)) {
         return { ok: true, reason: "amap-geocode-parse-failed" };
       }
-      // 高德 geocode 与 Nominatim/Photon 都是「同一地点」的候选表示，
-      // 但坐标系可能不同（高德 GCJ-02 / OSM WGS-84）。这里对候选点做
-      // 坐标系兜底：若两者距离落在国内 GCJ-02 偏移量级内，说明候选点其实是
-      // WGS-84，先转换再比，避免「坐标系差异」被误判成「地点差异」。
-      const candidates = [lat, lon];
-      let best = haversineMeters(
+      // 高德 geocode 返回 GCJ-02；候选点（Nominatim/Photon）是 WGS-84。
+      // 统一转成 WGS-84 再比距离，避免把 ~500m 的坐标系偏移误判成地点差异。
+      const refWgs = gcj02ToWgs84(refLat, refLng);
+      const best = haversineMeters(
         { latitude: lat, longitude: lon },
-        { latitude: refLat, longitude: refLng },
+        { latitude: refWgs.latitude, longitude: refWgs.longitude },
       );
-      // 用 GCJ-02 反算的候选点再试一次（WGS-84 → GCJ-02 后距离会显著缩小）
-      const shifted = wgs84ToGcj02(lat, lon);
-      const shiftedDist = haversineMeters(
-        { latitude: shifted.latitude, longitude: shifted.longitude },
-        { latitude: refLat, longitude: refLng },
-      );
-      if (shiftedDist < best) {
-        best = shiftedDist;
-        candidates[0] = shifted.latitude;
-        candidates[1] = shifted.longitude;
-      }
-      void candidates;
       if (best > CENTER_DRIFT_TOLERANCE_METERS) {
         return {
           ok: false,
@@ -3289,10 +3494,17 @@ export class PlanningService {
    */
   private async searchCafePool(center: Coordinates, destName: string): Promise<RawPOI[]> {
     try {
-      if (isDomesticDestination(destName)) {
-        const cityHint = this.extractCityName(destName);
+      // 与主链路同口径：地标名（「外滩」）可能不在国内关键词表里，但中心点
+      // 已落在国内时仍走高德，避免用国外源搜出一批无关咖啡馆
+      if (isDomesticDestination(destName) || isInChinaRoute(center.latitude, center.longitude)) {
+        // 与主链路同口径：地标名（「外滩」）可能不在国内关键词表里，但中心点
+        // 已落在国内时仍走高德，避免用国外源搜出一批无关咖啡馆
+        const cityHint = await this.resolveAmapCity(destName, center);
         // 浅池：每天至多 1 次茶歇 × 5 天 = 5，10 个留足余量
-        const list = await this.amapSearchPOI('咖啡厅|咖啡馆|茶馆|茶室|甜品', cityHint, 'restaurant', 10, 1);
+        const list = await this.amapSearchPOI('咖啡厅|咖啡馆|茶馆|茶室|甜品', cityHint, 'restaurant', 10, 1, {
+          center,
+          maxDistanceKm: 60,
+        });
         return list.filter(p => isPlausiblePoiName(p.name));
       }
       return await this.searchCafes(center);
@@ -3310,11 +3522,12 @@ export class PlanningService {
    * 文档: https://lbs.amap.com/api/webservice/guide/api/search
    */
   private async amapSearchPOI(
-    keywords: string,
+    keywords: string | undefined,
     city: string,
     poiType: 'attraction' | 'hotel' | 'restaurant',
     limit: number = 10,
-    pages: number = 1
+    pages: number = 1,
+    scope?: { center?: Coordinates; maxDistanceKm?: number },
   ): Promise<RawPOI[]> {
     if (!AMAP_KEY) {
       console.warn('[Amap] 未配置 AMAP_WEB_KEY，跳过高德搜索');
@@ -3333,6 +3546,7 @@ export class PlanningService {
       pname?: string;
       cityname?: string;
       adname?: string;
+      adcode?: string;
       rating?: string;
       cost?: string;
       /** extensions=all 返回的实拍图（title/url）——规划条目真实照片的第一手来源 */
@@ -3345,17 +3559,21 @@ export class PlanningService {
     for (let page = 1; page <= pages; page++) {
       const params = new URLSearchParams({
         key: AMAP_KEY,
-        keywords,
         city,
         types: typeCode,
         output: 'json',
         offset: '25',
         page: String(page),
+        citylimit: 'true', // 城市无效时高德会忽略 city 返回全国结果，citylimit 再兜一层
         extensions: 'all', // 深度信息：biz_ext.rating/cost（base 档两者皆缺）；photos 已不消费（2026-10-15 高德图退役）
       });
+      // 不传 keywords = 按分类检索：高德按 POI 权重返回城市里的地标级结果
+      // （上海顺序实测：外滩→迪士尼→东方明珠）。旧的关键词汤（旅游景点|公园|…）
+      // 会让排序被「公园」等通用词带偏，前 25 条全是郊野公园。
+      if (keywords) params.set('keywords', keywords);
 
       const url = `${AMAP_POI_BASE}?${params.toString()}`;
-      console.log(`[Amap] 搜索${poiType}: keywords="${keywords}", city="${city}", page=${page}`);
+      console.log(`[Amap] 搜索${poiType}: keywords="${keywords || '(按分类)'}", city="${city}", page=${page}`);
 
       try {
         // 单页请求：走全局节流队列；CUQPS 限流退避后原参重试一次
@@ -3392,7 +3610,7 @@ export class PlanningService {
     console.log(`[Amap] 找到 ${collected.length} 个${poiType} (共${pages}页)`);
 
     // limit 同时约束总池深（单页 offset=25 时 push 后才检查翻页，需显式截断）
-    return collected.slice(0, limit).flatMap((poi, idx): RawPOI[] => {
+    const mapped = collected.slice(0, limit).flatMap((poi, idx): RawPOI[] => {
       const parts = (poi.location || ',').split(',').map(Number);
       const lon: number = parts[0] ?? 0;
       const lat: number = parts[1] ?? 0;
@@ -3413,11 +3631,15 @@ export class PlanningService {
         : (poi.rating ? parseFloat(poi.rating) : NaN);
       return [{
         id: `amap-${poi.id || idx}`,
+        poiId: poi.id,
         name,
         latitude: Number.isFinite(wgs.latitude) ? wgs.latitude : 0,
         longitude: Number.isFinite(wgs.longitude) ? wgs.longitude : 0,
         address: poi.address || `${poi.cityname || ''}${poi.adname || ''}${name}`,
         type: poiType,
+        city: poi.cityname || undefined,
+        adcode: poi.adcode || undefined,
+        source: 'amap' as const,
         rating: Number.isFinite(amapRating) && amapRating > 0 ? amapRating : undefined,
         tags: [
           poi.type || poiType,
@@ -3429,13 +3651,38 @@ export class PlanningService {
         images: [],
         raw: { ...poi, source: 'amap', coordSystem: 'wgs84 (converted from gcj02)' },
       }];
-    }).filter(poi =>
-      poi.latitude !== 0
-      && Number.isFinite(poi.latitude)
-      && Number.isFinite(poi.longitude)
+    });
+
+    // 统一落位校验（对所有数据源同口径）：名称可信 + 城市一致 + 距离合理。
+    // 这一步是「地点错」的最后一道闸：city 参数失效时高德会返回全国 POI，
+    // 名称闸只能滤掉机构名，城市/距离校验才能把跨城结果挡在缓存之外。
+    const strictCity = city && !isAdminRegionName(city) ? city : undefined;
+    const kept = mapped.filter((poi) => {
+      if (!(poi.latitude !== 0 && Number.isFinite(poi.latitude) && Number.isFinite(poi.longitude))) {
+        return false;
+      }
       // 高德 keywords 检索会带出挂错类目的机构/地名（「河滨公园居委会」实证），统一过名称闸
-      && isPlausiblePoiName(poi.name),
-    );
+      if (!isPlausiblePoiName(poi.name)) return false;
+      const verdict = validatePoiPlacement(
+        { name: poi.name, city: poi.city, latitude: poi.latitude, longitude: poi.longitude },
+        {
+          city: strictCity,
+          center: scope?.center,
+          // 有明确城市归属时不做距离淘汰（大城市远郊/海岛也在同城）；
+          // 城市字段缺失才用距离兜底识别「city 失效返回全国结果」。
+          maxDistanceKm: poi.city ? undefined : scope?.maxDistanceKm,
+        },
+      );
+      if (!verdict.ok) {
+        console.warn(`[Amap] 丢弃不可信 POI「${poi.name}」: ${verdict.reason}`);
+        return false;
+      }
+      return true;
+    });
+    if (kept.length < mapped.length) {
+      console.log(`[Amap] 落位校验: ${kept.length}/${mapped.length} 条通过（城市="${city}"）`);
+    }
+    return kept;
   }
 
   /**
@@ -3450,16 +3697,57 @@ export class PlanningService {
     hotels: RawPOI[];
     restaurants: RawPOI[];
   }> {
-    // 用城市名作为搜索关键词和城市限定
-    const cityHint = this.extractCityName(destName);
+    // city 必须是高德认识的城市名：「外滩」当城市名会失效并返回全国 POI
+    const cityHint = await this.resolveAmapCity(destName, center);
+    console.log(`[Amap] 检索城市限定: "${cityHint}"（目的地「${destName}」）`);
+
+    // 目的地 vs 城市的距离决定检索半径（通用分流，不针对单个地名）：
+    //   外滩/西湖/故宫 离城市中心 <40km → 城市游，按城市取全城地标；
+    //   泸沽湖/千户苗寨 离所属市区 >40km → 远郊景区游，按中心周边取，
+    //   否则「泸沽湖」会排进丽江古城/玉龙雪山这类 100km 外的城市景点。
+    const cityCenter = await this.geocodeCityCenter(cityHint);
+    const kmToCity = cityCenter
+      ? this.haversineKm(center.latitude, center.longitude, cityCenter.latitude, cityCenter.longitude)
+      : 0;
+    if (kmToCity > 40) {
+      const [a2, h2, r2] = await Promise.all([
+        this.amapAroundPOI(center, 'attraction', 25),
+        this.amapAroundPOI(center, 'hotel', 12),
+        this.amapAroundPOI(center, 'restaurant', 20),
+      ]);
+      if (a2.length > 0) {
+        console.warn(
+          `[Amap] 「${destName}」距 ${cityHint} 中心 ${kmToCity.toFixed(0)}km，按远郊景区周边检索` +
+          `（景点${a2.length} 酒店${h2.length} 餐厅${r2.length}）`,
+        );
+        return { attractions: a2, hotels: h2, restaurants: r2 };
+      }
+      console.warn(`[Amap] 远郊景区周边检索无景点，回落城市检索（${cityHint}）`);
+    }
+
+    // 落位校验半径：城市级宽松 200km、省级 800km。只用来挡住「city 失效返回全国
+    // 结果」这类量级错误，不干扰同城内远郊/海岛的正常结果。
+    const maxDistanceKm = isAdminRegionName(cityHint) ? 800 : 200;
+    const scope = { center, maxDistanceKm };
+
+    // 景点按分类取（不传 keywords）：高德按 POI 权重返回城市地标级景点，
+    // 比「旅游景点|公园|…」关键词汤更贴近用户预期；分类检索为空才回落关键词。
+    const attractionsTask = (async (): Promise<RawPOI[]> => {
+      const byType = await this.amapSearchPOI(undefined, cityHint, 'attraction', 25, 1, scope);
+      if (byType.length > 0) return byType;
+      console.warn('[Amap] 分类景点检索为空，回落关键词检索');
+      return this.amapSearchPOI(
+        '旅游景点|景点|景区|公园|名胜|古迹|博物馆|古镇|古城|寺庙|海滩|雪山|湖泊',
+        cityHint, 'attraction', 25, 1, scope,
+      );
+    })();
 
     const [attractions, hotels, restaurants] = await Promise.all([
-      // 景点：风景名胜 + 知名景点关键词；25 条覆盖 5 天 × intensive 4 景/天的编排上限
-      this.amapSearchPOI('旅游景点|景点|景区|公园|名胜|古迹|博物馆|古镇|古城|寺庙|海滩|雪山|湖泊', cityHint, 'attraction', 25, 1),
+      attractionsTask,
       // 酒店：主酒店优选（质心距离+评分）12 个候选足够
-      this.amapSearchPOI('酒店|宾馆|民宿|客栈|度假村|旅馆', cityHint, 'hotel', 12, 1),
+      this.amapSearchPOI('酒店|宾馆|民宿|客栈|度假村|旅馆', cityHint, 'hotel', 12, 1, scope),
       // 餐厅：每天午+晚两餐 × 5 天 = 10 餐，20 个留去重余量
-      this.amapSearchPOI('餐厅|美食|饭店|小吃|火锅|烧烤|咖啡|茶馆|特色菜|当地菜', cityHint, 'restaurant', 20, 1),
+      this.amapSearchPOI('餐厅|美食|饭店|小吃|火锅|烧烤|咖啡|茶馆|特色菜|当地菜', cityHint, 'restaurant', 20, 1, scope),
     ]);
 
     // 自然地名（泸沽湖/西江千户苗寨等）extractCityName 推不出有效城市 →
@@ -3467,11 +3755,10 @@ export class PlanningService {
     // 不需要 city），行程场景本来就以中心周边为半径。
     if (attractions.length === 0 && hotels.length === 0 && restaurants.length === 0) {
       console.warn(`[PlanningService] 文本搜索空（city="${cityHint}" 疑似无效），改坐标周边搜索...`);
-      const loc = `${center.longitude},${center.latitude}`;
       const [a2, h2, r2] = await Promise.all([
-        this.amapAroundPOI(loc, 'attraction', 25),
-        this.amapAroundPOI(loc, 'hotel', 12),
-        this.amapAroundPOI(loc, 'restaurant', 20),
+        this.amapAroundPOI(center, 'attraction', 25),
+        this.amapAroundPOI(center, 'hotel', 12),
+        this.amapAroundPOI(center, 'restaurant', 20),
       ]);
       return { attractions: a2, hotels: h2, restaurants: r2 };
     }
@@ -3483,7 +3770,7 @@ export class PlanningService {
    * 本 key 的 around 接口 type 参数不生效（实测传任何分类码都返回全类），
    * 改用 keywords 搜索 + POI type 字段白名单双重过滤保证分类纯净。 */
   private async amapAroundPOI(
-    location: string,
+    center: Coordinates,
     type: 'attraction' | 'hotel' | 'restaurant',
     limit: number,
   ): Promise<RawPOI[]> {
@@ -3497,6 +3784,9 @@ export class PlanningService {
       hotel: /住宿|酒店|宾馆/,
       restaurant: /餐饮/,
     };
+    // 内部中心点是 WGS-84；高德 around 只认 GCJ-02
+    const gcjCenter = wgs84ToGcj02(center.latitude, center.longitude);
+    const location = `${gcjCenter.longitude},${gcjCenter.latitude}`;
     const url =
       `${AMAP_POI_BASE.replace('/place/text', '/place/around')}?key=${AMAP_KEY}` +
       `&location=${encodeURIComponent(location)}&radius=50000&offset=25` +
@@ -3515,11 +3805,15 @@ export class PlanningService {
         const wgs = gcj02ToWgs84(lat, lng);
         rows.push({
           id: `amap-${poi.id || `around-${idx}`}`,
+          poiId: String(poi.id ?? ''),
           name: String(poi.name ?? ''),
           latitude: wgs.latitude,
           longitude: wgs.longitude,
           address: Array.isArray(poi.address) ? String(poi.address[0] ?? '') : String(poi.address ?? ''),
           type,
+          city: typeof poi.cityname === 'string' ? poi.cityname : undefined,
+          adcode: typeof poi.adcode === 'string' ? poi.adcode : undefined,
+          source: 'amap-around' as const,
           rating: Number((poi as { biz_ext?: { rating?: unknown } }).biz_ext?.rating) || undefined,
           tags: String(poi.type ?? '').split(';').filter(Boolean),
           raw: { ...poi, source: 'amap-around', coordSystem: 'wgs84 (converted from gcj02)' },
@@ -3529,9 +3823,16 @@ export class PlanningService {
       // （杂项的正身分别在 hotel/restaurant 类）
       const NAME_BAD = /酒店|宾馆|民宿|客栈|美宿|旅馆|度假村|餐厅|餐馆|川菜|火锅|烧烤|汤锅|粉面|写真|旅拍|摄影|工作室|菜馆|厨房|饭店/;
       const filtered = rows.filter((r) => {
+        if (!isPlausiblePoiName(r.name)) return false;
         if (NAME_BAD.test(r.name) && type !== 'hotel') return false;
         if (type === 'hotel' && !/酒店|民宿|客栈|宾馆|旅馆/.test(r.name)) return false;
-        return TYPE_OK[type].test((r.tags ?? []).join(';'));
+        if (!TYPE_OK[type].test((r.tags ?? []).join(';'))) return false;
+        // around 本身半径 50km，这里再校验一次到中心的距离，挡住接口异常返回的远点
+        const verdict = validatePoiPlacement(
+          { name: r.name, latitude: r.latitude, longitude: r.longitude },
+          { center, maxDistanceKm: 55 },
+        );
+        return verdict.ok;
       });
       console.log(`[Amap] around(${type}) 命中 ${filtered.length}/${rows.length} 条 @${location}`);
       return filtered;
@@ -3567,7 +3868,11 @@ export class PlanningService {
     if (!isDomesticDestination(destName)) return null;
     const keywords = focus === 'airport' ? '机场' : '火车站|高铁站|动车站';
     try {
-      const list = await this.amapSearchPOI(keywords, this.extractCityName(destName), 'attraction', 6, 1);
+      const cityHint = await this.resolveAmapCity(destName, center);
+      const list = await this.amapSearchPOI(keywords, cityHint, 'attraction', 6, 1, {
+        center,
+        maxDistanceKm: 200,
+      });
       const named = list.filter((p) => (focus === 'airport' ? /机场/i.test(p.name) : /(火车站|高铁站|动车站|站)/.test(p.name)));
       // 多个枢纽（如「成都站/成都东站」）取离目的地中心最近的：那是行程真正的落位点
       let best = named[0];

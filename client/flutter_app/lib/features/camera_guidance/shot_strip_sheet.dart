@@ -3,6 +3,7 @@ import "dart:typed_data";
 
 import "package:flutter/material.dart";
 
+import "film_lut.dart";
 import "look_presets.dart";
 import "photo_auto_enhance.dart";
 import "photo_saver.dart";
@@ -189,6 +190,7 @@ class _ShotLookSheetState extends State<ShotLookSheet> {
       source,
       adjustments: look.adjustmentsFor(neutral),
       pivot: 0.5,
+      film: FilmRenderSettings.fromLook(look),
     );
     if (graded == null) {
       if (mounted) {

@@ -3,6 +3,9 @@ import "dart:math" as math;
 import "package:flutter/foundation.dart";
 import "package:image/image.dart" as img;
 
+import "film_lut.dart";
+import "portrait_retouch.dart";
+
 /// Measured properties of a decoded frame. All values are normalized to 0..1
 /// so thresholds stay readable and platform independent.
 class PhotoAnalysis {
@@ -366,21 +369,34 @@ Future<GradedPhoto?> gradePhotoBytes(
 }
 
 class _LookGradeRequest {
-  const _LookGradeRequest(
-      this.bytes, this.adjustments, this.pivot, this.straighten, this.quality);
+  const _LookGradeRequest(this.bytes, this.adjustments, this.pivot,
+      this.straighten, this.quality, this.film, this.retouch);
 
   final Uint8List bytes;
   final PhotoAdjustments adjustments;
   final double pivot;
   final double straighten;
   final int quality;
+  final FilmRenderSettings? film;
+  final bool retouch;
 }
 
 GradedPhoto? _gradeLookTask(_LookGradeRequest request) {
   final img.Image? decoded = img.decodeImage(request.bytes);
   if (decoded == null) return null;
-  final img.Image graded =
-      PhotoAutoEnhance.apply(decoded, request.adjustments, pivot: request.pivot);
+  final FilmRenderSettings? film = request.film;
+  final img.Image withFilm = film == null || film.isIdentity
+      ? decoded
+      : FilmRenderer.render(decoded, film);
+  img.Image finished =
+      PhotoAutoEnhance.apply(withFilm, request.adjustments, pivot: request.pivot);
+  if (request.retouch) {
+    // Optional local retouch. A null result means "keep what we have"; the
+    // shot is never lost because the retouch could not run.
+    final img.Image? retouched = PortraitRetouch.apply(finished);
+    if (retouched != null) finished = retouched;
+  }
+  final img.Image graded = finished;
   final img.Image upright =
       PhotoAutoEnhance.straighten(graded, request.straighten);
   final Uint8List encoded = img.encodeJpg(upright, quality: request.quality);
@@ -410,11 +426,13 @@ Future<GradedPhoto?> gradePhotoWithLook(
   required double pivot,
   double straightenRadians = 0,
   int jpegQuality = 90,
+  FilmRenderSettings? film,
+  bool retouch = false,
 }) {
   if (bytes.isEmpty) return Future<GradedPhoto?>.value();
   return compute(
     _gradeLookTask,
-    _LookGradeRequest(
-        bytes, adjustments, pivot, straightenRadians, jpegQuality),
+    _LookGradeRequest(bytes, adjustments, pivot, straightenRadians, jpegQuality,
+        film, retouch),
   );
 }
