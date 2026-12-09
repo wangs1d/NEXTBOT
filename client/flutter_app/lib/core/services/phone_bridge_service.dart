@@ -146,16 +146,17 @@ class PhoneBridgeService {
     _writePref = write;
   }
 
-  /// 启动时恢复开关状态：默认启用（Android）。读偏好失败按启用处理。
+  /// 启动时恢复开关状态：用户点过一次「连接」后即持久化，之后自动恢复；
+  /// 从未选择过时，以已授予的短信/通话权限视为已授权（权限本身来自用户点击）。
   Future<void> restoreAndStart() async {
-    bool enabled = true;
+    bool? saved;
     final reader = _readPref;
     if (reader != null) {
       try {
-        final dynamic saved = await reader(_prefKeyEnabled);
-        if (saved is bool) enabled = saved;
+        final dynamic value = await reader(_prefKeyEnabled);
+        if (value is bool) saved = value;
       } catch (_) {
-        // 读不到偏好按默认开启处理
+        // 读不到偏好按「未选择」处理
       }
       try {
         final dynamic locSaved = await reader(_prefKeyLocReport);
@@ -164,12 +165,22 @@ class PhoneBridgeService {
         // 定位回传默认关闭
       }
     }
+    final bool enabled = saved ?? await _hasLocalDataGrant();
     _enabled = enabled;
     if (_enabled) {
       start();
     } else {
       status.value = PhoneBridgeStatus.disabled;
     }
+  }
+
+  /// 本机是否已授予短信/通话记录权限：授予即代表用户在能力页点过「连接」。
+  Future<bool> _hasLocalDataGrant() async {
+    final List<bool> granted = await Future.wait(<Future<bool>>[
+      SmsAccessService.instance.isGranted().catchError((_) => false),
+      CallLogAccessService.instance.isGranted().catchError((_) => false),
+    ]);
+    return granted[0] || granted[1];
   }
 
   /// 用户在设置页开启：持久化 + 立即连接。

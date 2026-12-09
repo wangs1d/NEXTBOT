@@ -77,10 +77,13 @@ class MobilePushRegistrar {
       actorId: actorId,
       httpBase: ApiConfig.httpBase,
     ));
-    if (_registeredForActor == actorId) return;
-    final String diagActor = actorId.isEmpty ? "(empty)" : actorId;
-    // 本设备已判定无 HMS Core / 无权限：直接跳过，不发起也不上报（进程内记忆）
     if (_hmsPermanentlyUnavailable.isNotEmpty) return;
+    // 注意：这里**不能**按 actor 提前 return（2026-12-09 R4）。HMS token 可能在
+    // 后台轮换（PushTokenService.onNewToken 只更新原生缓存），若提前返回，回前台/
+    // WS 重连都不会重新上报新 token，服务端会一直拿旧 token 推失败。改为每次
+    // 取一次 token（命中原生缓存的快路径，无网络），由下方
+    // `_registeredToken == token` 决定是否真的 POST。
+    final String diagActor = actorId.isEmpty ? "(empty)" : actorId;
 
     // HMS 首次取 token 可能需要与华为后端握手较久：退避序列 4/8/12...60s，
     // 全窗口约 5.5 分钟；仍未就绪则等下次 WS 重连/回前台再补（见 main.dart）。
@@ -99,7 +102,8 @@ class MobilePushRegistrar {
         final String provider = raw["provider"]?.toString() ?? "huawei";
         // 原生侧无 AGC 配置：整体通道未启用——重试无意义，跳出后上报诊断
         if (raw["configured"] != true) {
-          lastErr = "native configured=false (no agconnect config / HMS unavailable)";
+          lastErr =
+              "state=not_configured: native configured=false (no agconnect config / HMS unavailable)";
           debugPrint("[mobile-push] provider=$provider not configured, skip");
           break;
         }
@@ -128,7 +132,7 @@ class MobilePushRegistrar {
             debugPrint("[mobile-push] token registered (provider=$provider)");
             return;
           }
-          lastErr = "register HTTP ${response.statusCode}";
+          lastErr = "state=http_error: register HTTP ${response.statusCode}";
           debugPrint("[mobile-push] register failed: $lastErr");
         } else {
           // 设备侧根本没有 HMS Core（非华为/荣耀设备）：907135003 = SDK 连不上
@@ -138,19 +142,22 @@ class MobilePushRegistrar {
           // 本进程内不再重试（WS 重连也不再触发），只留一条诊断上报。
           if (lastErr.contains("907135003")) {
             _hmsPermanentlyUnavailable.add("907135003");
+            lastErr = "state=permanent_unavailable: 907135003 (no HMS Core / no Push API access)";
             debugPrint("[mobile-push] HMS Push API 不可用（907135003），本进程不再重试");
             break;
           }
           if (lastErr.contains("907122054")) {
             _hmsPermanentlyUnavailable.add("907122054");
+            lastErr = "state=permanent_unavailable: 907122054 (HMS Core missing/outdated)";
             debugPrint("[mobile-push] HMS Core 缺失/版本过低（907122054），本进程不再重试");
             break;
           }
+          lastErr = "state=pending: registrationID not ready (attempt $attempt)";
           debugPrint("[mobile-push] registrationID pending (attempt $attempt)");
         }
       } catch (e) {
         // 原生侧异常 / 无网络：退避后重试，最终放弃不影响 App 其他功能
-        lastErr = "client: $e";
+        lastErr = "state=exception: client: $e";
         debugPrint("[mobile-push] register unavailable: $e");
       }
       if (attempt < maxAttempts) {

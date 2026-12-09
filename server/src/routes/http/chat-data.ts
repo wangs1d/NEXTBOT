@@ -132,7 +132,7 @@ export function registerChatDataRoutes(
    *   换设备/清数据后也能回全量。客户端按 clientMessageId + 用户原文锚去重，
    *   与线程口径的回填走同一套合并逻辑。
    */
-  app.get<{ Querystring: { userId?: string; sessionId?: string; limit?: string; full?: string } }>(
+  app.get<{ Querystring: { userId?: string; sessionId?: string; limit?: string; full?: string; since?: string } }>(
     "/api/chat-data/history",
     async (request, reply) => {
       const query = request.query ?? {};
@@ -149,6 +149,11 @@ export function registerChatDataRoutes(
       const limitRaw = Number.parseInt(query.limit ?? "", 10);
       const limit =
         Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 200;
+      // 增量游标（2026-12-09 write-ahead 归链配套）：since=epoch ms，
+      // 只回传 ts 严格大于它的轮次。客户端回前台/点通知走增量，冷启动或
+      // 换设备（本地无游标）才不带 since 全量。客户端自带少量重叠窗口去重。
+      const sinceRaw = Number.parseInt(query.since ?? "", 10);
+      const sinceMs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : null;
 
       // 旁聊线程历史（2026-11-07）：sessionId 必须属于当前 actor 的 `side:` 会话。
       // 旁聊是独立线程，没有 WAL 全量转录——只读该线程最近一段即可（full 忽略）。
@@ -175,6 +180,7 @@ export function registerChatDataRoutes(
           bubbles?: Array<{ id: string; text: string }>;
         }> = [];
         for (const turn of turns) {
+          if (sinceMs !== null && (turn.ts ?? 0) <= sinceMs) continue;
           // 用户轮只要“有文字或有图”就必须下发：纯图轮（文字被视觉管线
           // 置空）只靠 userImageUrls 承载内容，按文字判空会把整条用户
           // 消息连图一起丢掉。
@@ -248,12 +254,20 @@ export function registerChatDataRoutes(
             messages.push(assistantItem);
           }
         }
+        const sliced = messages.slice(-limit);
+        // 游标只推进到本次真正回传的最后一条：既不跳过中间轮次，也不因
+        // 截断（limit）而把更早的增量误标为已同步。
+        const nextSince =
+          sliced.length > 0
+            ? Math.max(...sliced.map((m) => m.ts ?? 0))
+            : sinceMs;
         return {
           ok: true,
           actorId,
           sessionId: actorId,
           source: "wal",
-          messages: messages.slice(-limit),
+          messages: sliced,
+          nextSince,
         };
       }
 

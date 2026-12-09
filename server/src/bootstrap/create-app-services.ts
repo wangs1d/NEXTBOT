@@ -148,6 +148,7 @@ import { IngestService } from "../services/ingest-service.js";
 import { createIngestVisionExtract } from "../services/ingest-vision.js";
 import { EveningDigestScheduler } from "../services/evening-digest-scheduler.js";
 import { getTurnWalService } from "../services/turn-wal-service.js";
+import { appendProactiveTranscriptTurn } from "../services/proactive-transcript.js";
 import { registerPreviewDigestSource } from "../services/tomorrow-preview-bridge.js";
 import { LifeRhythmEngine } from "../rhythm/engine.js";
 import { RhythmProfileStore } from "../rhythm/profile-store.js";
@@ -1312,8 +1313,8 @@ export async function createAppServices(
       );
       if (payload.phoneBridgeOnline) {
         // 同步完成后告知客户端刷新「动态」页（2026-12-03）：用户刚授权短信时，
-        // 服务端 register → syncActor 拉到数据，短信卡不必等切 tab 或下一次
-        // 30 分钟定时同步才出现。事件走聊天 WS，客户端动态页订阅后静默重拉。
+        // 服务端 register → syncActor 拉到数据，短信卡不必等切 tab 才出现。
+        // 事件走聊天 WS，客户端动态页订阅后静默重拉（hook 驱动，无定时轮询）。
         void phoneDataServiceRef
           ?.syncActor(actorId)
           .then(() => {
@@ -1591,6 +1592,23 @@ export async function createAppServices(
     // 到点只做投递（2026-12-06）：把 LLM 从投递链摘出去，避免最长 8s 的润色把
     // 「提前 30 分钟」的提醒拖到不合时宜的时刻。
     const outboundMessage = displayMessage;
+    // ── Write-ahead 留痕（2026-12-09 架构定调）────────────────────────────
+    // 到点提醒和对话回复、主动消息走**同一条**写前留痕链：先把正文写进 turn
+    // WAL，再发 WS / 厂商推送。推送只是通知渠道，WAL 才是「消息已存在」的
+    // 唯一真相源——客户端点通知、回前台、重连都按同一个 messageId 从 WAL
+    // 回填，因此任何一次投递失败/丢帧都不会让消息从历史里消失。
+    // 预告档（preReminder）不落对话流，不在此列。
+    const reminderDeliveryId = preReminder
+      ? ""
+      : reminderStableMessageId(task.taskId, firedAtIso, false);
+    if (!preReminder && reminderDeliveryId) {
+      appendProactiveTranscriptTurn({
+        actorId: task.sessionId,
+        messageId: reminderDeliveryId,
+        text: outboundMessage,
+        ts: Number.isFinite(Date.parse(firedAtIso)) ? Date.parse(firedAtIso) : undefined,
+      });
+    }
     const wsDelivered = wsConnectionRegistry.trySend(
       task.sessionId,
       JSON.stringify({
@@ -1665,14 +1683,12 @@ export async function createAppServices(
       // kind=schedule_reminder 供客户端跳过重复横幅（reminder_fired 已弹过）。
       if (preReminder !== true) {
         const reminderRunAt = firedAtIso;
-        // 通知 id 与刚才的 schedule.reminder_fired 完全一致（同一稳定键）：
-        // 手机端两次 show 命中同一个系统通知 id，后到的气泡版本（带按钮）
-        // 原地替换前一条，而不是并排弹两条内容相同的横幅。
-        const reminderDeliveryId = reminderStableMessageId(task.taskId, reminderRunAt, false);
+        // reminderDeliveryId 已在上方 write-ahead 留痕时按同一稳定键算好：
+        // WS 横幅、WAL 留底、对话气泡、系统通知 id 四者同一 messageId。
         const reminderPayload: Record<string, unknown> = {
           deliveryId: reminderDeliveryId,
           // 稳定 messageId：与触发身份绑定，客户端按 (sessionId, messageId) upsert 去重。
-          messageId: reminderStableMessageId(task.taskId, reminderRunAt, false),
+          messageId: reminderDeliveryId,
           title: eventTitle,
           text: outboundMessage,
           importance: "normal",

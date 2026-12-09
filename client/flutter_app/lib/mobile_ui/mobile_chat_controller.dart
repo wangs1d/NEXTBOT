@@ -188,6 +188,12 @@ class MobileChatController extends ChangeNotifier {
   /// 服务端线程历史拉取去重闸（每个线程只拉一次）。
   final Set<String> _serverHistoryPulled = <String>{};
 
+  /// 主会话 WAL 增量游标在本地 store 的键（按 actor 隔离）。
+  String get _walCursorPrefKey => "chat_wal_since:${ApiConfig.effectiveActorId}";
+
+  /// 增量拉取的重叠窗口：容忍 WAL 乱序追加与时钟偏差。
+  static const int _walCursorOverlapMs = 5 * 60 * 1000;
+
   /// 本地历史是否已加载完（2026-11-24「每次进 App 同一张卡重复弹」根修）。
   ///
   /// WS 在构造函数里就 connect，补投事件常常**先于**本地历史加载到达；此前
@@ -1121,19 +1127,39 @@ class MobileChatController extends ChangeNotifier {
     }
   }
 
-  /// 服务端线程历史拉取：主会话走 WAL 全量（`full=1`），旁聊走 `sessionId=`
+  /// 服务端线程历史拉取：主会话走 WAL（`full=1`），旁聊走 `sessionId=`
   /// 指定的独立线程（服务端只读该线程最近一段）。按 user 锚去重后落本地。
   Future<int> _pullServerHistoryFor(String key) async {
     if (_serverHistoryPulled.contains(key)) return 0;
     _serverHistoryPulled.add(key);
     final bool isSide = key.startsWith("side:");
     try {
+      // 增量游标（2026-12-09 write-ahead 归链配套）：主会话本地持久化上次
+      // 同步到的 ts，回前台/点通知只拉增量；无游标（冷启动/换设备/清数据）
+      // 才全量。回退 5 分钟重叠窗口，容忍 WAL 乱序追加（如提醒按触发时刻
+      // 回填）与时钟偏差，重复由合并层按 messageId/原文去重。
+      int cursorPrev = 0;
+      int? sinceMs;
+      if (!isSide) {
+        final Object? rawCursor = await _store.getPreference(_walCursorPrefKey);
+        final int? cursor = rawCursor is int
+            ? rawCursor
+            : rawCursor is num
+                ? rawCursor.toInt()
+                : int.tryParse(rawCursor?.toString() ?? "");
+        if (cursor != null && cursor > 0) {
+          cursorPrev = cursor;
+          sinceMs = cursor - _walCursorOverlapMs;
+          if (sinceMs < 0) sinceMs = 0;
+        }
+      }
       final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
           .replace(queryParameters: <String, String>{
         "userId": ApiConfig.effectiveActorId,
         // 2026-11-22 全量同步：文本极小，放开上限让换设备/清数据后能翻全部历史。
         "limit": "200",
         if (isSide) "sessionId": key else "full": "1",
+        if (!isSide && sinceMs != null) "since": "$sinceMs",
       });
       final http.Response res = await NbHttp.get(uri,
               headers: AccessCredentialStore.instance.authHeaders)
@@ -1161,6 +1187,18 @@ class MobileChatController extends ChangeNotifier {
         return 0;
       }
       final List<dynamic> raw = body["messages"] as List<dynamic>? ?? const [];
+      // 推进增量游标：只前进不回退（服务端返回本次真正回传的最后一条 ts）。
+      if (!isSide) {
+        final Object? nextRaw = body["nextSince"];
+        final int? nextSince = nextRaw is int
+            ? nextRaw
+            : nextRaw is num
+                ? nextRaw.toInt()
+                : int.tryParse(nextRaw?.toString() ?? "");
+        if (nextSince != null && nextSince > cursorPrev) {
+          await _store.savePreference(_walCursorPrefKey, nextSince);
+        }
+      }
       // 载荷解析走共享纯函数（2026-11-13）：与桌面端 main.dart 同一份实现，
       // 真·分绿泡轮逐泡建消息，重装后历史形态与当轮实时一致。
       final ParsedServerHistory parsed = parseServerHistoryMessages(
@@ -1202,7 +1240,63 @@ class MobileChatController extends ChangeNotifier {
         _applyCardUpdate(card);
       }
     }
+    // 权威消息已合入：移除点通知时先落的临时气泡（同源 messageId 已存在才移）。
+    _dropProvisionalMessages();
     return backfilled;
+  }
+
+  /// 统一「推送 → 对话历史」入口（2026-12-09 用户定调）：
+  /// 点通知 / 回前台时强制做一次服务端 WAL 对账，保证**所有推送过的内容**都能
+  /// 从历史里被拉出来——即使厂商推送是通知型（原生透传队列为空）、透传丢帧、
+  /// 或进程被杀时队列已被系统取走。
+  ///
+  /// 服务端已把每条主动内容写进 turn WAL（proactive-pipeline.recordSpoken /
+  /// offline-event-pusher 的 appendProactiveTranscriptTurn），所以 WAL 是
+  /// 「推送必达历史」的唯一兜底真相源。原生透传队列是第二条来源，由调用方
+  /// 先 `_drainPushedInbox` 写穿；两条来源在 [_mergeServerTurnsFor] /
+  /// [ingestPushedMessages] 里按 messageId / 正文去重，不会双份。
+  Future<void> syncPushedHistory() async {
+    // 强制清闸：首启拉过一次后闸会一直挡着，点通知时的对账不能再被它吞掉。
+    _serverHistoryPulled.remove(_mainSessionKey);
+    await _pullServerHistory();
+  }
+
+  /// 点通知即时落流（2026-12-09 R3「点开即见」）：通知载荷自带稳定 messageId
+  /// 与正文，先本地幂等 upsert 一条临时气泡立即渲染，不等网络；随后
+  /// [syncPushedHistory] 增量对账拉到权威消息（含卡片/按钮）后，临时气泡由
+  /// [_dropProvisionalMessages] 原地替换。临时气泡只存内存、不落盘，避免
+  /// 对账失败时把残缺形态固化进历史。
+  void upsertFromPushPayload(Map<String, dynamic> data) {
+    final String mid =
+        data["messageId"]?.toString() ?? data["deliveryId"]?.toString() ?? "";
+    final String text = data["body"]?.toString().trim() ?? "";
+    if (mid.isEmpty || text.isEmpty) return;
+    final String provisionalId = "pending-push-$mid";
+    if (_mainThreadMessages.any((ChatMessage m) =>
+        m.messageId == mid || m.messageId == provisionalId)) {
+      return;
+    }
+    _mainThreadMessages.add(ChatMessage(
+      messageId: provisionalId,
+      sessionId: _mainSessionKey,
+      role: "assistant",
+      text: text,
+      timestamp: DateTime.now(),
+    ));
+    notifyListeners();
+  }
+
+  /// 权威消息到达后移除对应临时气泡（只移「已有同源 messageId」的，避免
+  /// 对账没拉到就提前消失）。
+  void _dropProvisionalMessages() {
+    const String prefix = "pending-push-";
+    final Set<String> ids =
+        _mainThreadMessages.map((ChatMessage m) => m.messageId).toSet();
+    final int before = _mainThreadMessages.length;
+    _mainThreadMessages.removeWhere((ChatMessage m) =>
+        m.messageId.startsWith(prefix) &&
+        ids.contains(m.messageId.substring(prefix.length)));
+    if (_mainThreadMessages.length != before) notifyListeners();
   }
 
   /// 重连对账：补拉服务端历史并回填漏掉的轮次；App 在后台时把漏收的
@@ -1211,13 +1305,11 @@ class MobileChatController extends ChangeNotifier {
     final int backfilled = await _pullServerHistory();
     if (backfilled <= 0) return;
     debugPrint("[MobileChatController] 重连对账回填 $backfilled 条漏收消息");
-    if (!_appBackgrounded) return;
     final List<ChatMessage> list =
         _sessionMessages[_mainSessionKey] ?? const <ChatMessage>[];
     for (final ChatMessage m in list.reversed) {
       if (m.role == "assistant" && m.text.trim().isNotEmpty) {
-        unawaited(
-            LocalNotificationService.show(title: "有新消息", body: m.text.trim()));
+        _notifyIfBackgrounded(title: "有新消息", body: m.text.trim());
         break;
       }
     }
@@ -1910,28 +2002,25 @@ class MobileChatController extends ChangeNotifier {
         // 通知都在这里完成（桌面端由根分发器处理，见归属表）。
         _playEventTts(payload);
         _appendVoiceProactiveBubble(payload);
-        if (_appBackgrounded) {
-          final String vt = payload["text"]?.toString() ?? "";
-          if (vt.trim().isNotEmpty) {
-            unawaited(LocalNotificationService.show(
-                title: payload["title"]?.toString() ?? "Agent 语音联系", body: vt));
-          }
-        }
+        _notifyIfBackgrounded(
+          title: payload["title"]?.toString() ?? "Agent 语音联系",
+          body: payload["text"]?.toString() ?? "",
+          messageId: payload["messageId"]?.toString(),
+          payload: payload,
+        );
       case "agent.voice.alarm":
         // 语音提醒：同上（唯一 owner）——先落对话流，后台再补系统横幅。
         _playEventTts(payload);
         _appendVoiceProactiveBubble(payload);
-        if (_appBackgrounded) {
-          final String vt = payload["text"]?.toString() ?? "";
-          if (vt.trim().isNotEmpty) {
-            final String vTitle = payload["title"]?.toString() ?? "语音提醒";
-            unawaited(LocalNotificationService.show(
-                title: payload["priority"]?.toString() == "urgent"
-                    ? "[紧急] $vTitle"
-                    : vTitle,
-                body: vt));
-          }
-        }
+        final String vTitle = payload["title"]?.toString() ?? "语音提醒";
+        _notifyIfBackgrounded(
+          title: payload["priority"]?.toString() == "urgent"
+              ? "[紧急] $vTitle"
+              : vTitle,
+          body: payload["text"]?.toString() ?? "",
+          messageId: payload["messageId"]?.toString(),
+          payload: payload,
+        );
       case "agent.voice.speak":
         // 底层 voice.speak 工具触发的即时播报：轻量事件，只出声不建卡。
         _playEventTts(payload);
@@ -2259,6 +2348,38 @@ class MobileChatController extends ChangeNotifier {
         (AmbientFeedsController.instance.isMobile ? "mobile" : "desktop");
   }
 
+  /// 唯一的后台系统通知出口（2026-12-09 架构定调「归链」）。
+  ///
+  /// 所有主动内容都先把消息落进线程，再调用本方法触达；`是否前台` / `是否归属
+  /// 本机` 的判定只在这里做，各 handler 不再各写一份 `if (_appBackgrounded)`——
+  /// 新增推送类型只要走「落线程 → 本方法」，结构上就不可能漏判或前台误弹。
+  void _notifyIfBackgrounded({
+    required String title,
+    required String body,
+    String? deliveryId,
+    String? intentId,
+    String? messageId,
+    String? notificationKey,
+    List<NotifyAction> actions = const <NotifyAction>[],
+    String? why,
+    Map<String, dynamic>? payload,
+  }) {
+    if (!_appBackgrounded) return;
+    // 多端归属：服务端指定只归另一端时，本机静默落线程不弹横幅。
+    if (payload != null && _bannerOnOtherDevice(payload)) return;
+    if (body.trim().isEmpty) return;
+    unawaited(LocalNotificationService.show(
+      title: title,
+      body: body,
+      deliveryId: deliveryId,
+      intentId: intentId,
+      messageId: messageId,
+      notificationKey: notificationKey,
+      actions: actions,
+      why: why,
+    ));
+  }
+
   /// 提醒升级链 popup 级（reminder_popup）→ 对话流文本气泡（真实消息持久化）。
   /// 后台时补系统通知触达；落流即已触达，自动回传 attention ack 让服务端
   /// 升级链收敛——升级链此后只在投递失败（离线/杀进程）时逐级升级。
@@ -2267,12 +2388,6 @@ class MobileChatController extends ChangeNotifier {
     final String message = payload["message"]?.toString() ?? "";
     final String priority = payload["priority"]?.toString() ?? "normal";
     final String attentionId = payload["attentionId"]?.toString() ?? "";
-    if (_appBackgrounded) {
-      unawaited(LocalNotificationService.show(
-        title: priority == "urgent" ? "[紧急] $title" : title,
-        body: message,
-      ));
-    }
     if (attentionId.isNotEmpty) {
       unawaited(() async {
         try {
@@ -2297,6 +2412,14 @@ class MobileChatController extends ChangeNotifier {
     _mainThreadMessages.add(reminder);
     _persist(reminder);
     notifyListeners();
+    // 先落泡再弹横幅（唯一出口负责前台/归属端判定）。
+    _notifyIfBackgrounded(
+      title: priority == "urgent" ? "[紧急] $title" : title,
+      body: message,
+      messageId: payload["messageId"]?.toString() ??
+          payload["deliveryId"]?.toString(),
+      payload: payload,
+    );
   }
 
   /// 睡前提醒（evening.digest）→ 对话流专属卡片。
@@ -2361,12 +2484,13 @@ class MobileChatController extends ChangeNotifier {
     // 命中；旧帧由 ts 新鲜度（120s）挡住，不弹过期横幅。同 messageId 去重
     // / 升级路径已在上方 return，天然只对首投弹一次。
     final bool fresh = DateTime.now().millisecondsSinceEpoch - tsMs < 120000;
-    if (_appBackgrounded && fresh) {
-      unawaited(LocalNotificationService.show(
+    if (fresh) {
+      _notifyIfBackgrounded(
         title: "明日速览",
         body: text.trim(),
         deliveryId: messageId,
-      ));
+        messageId: messageId,
+      );
     }
   }
 
@@ -2602,26 +2726,11 @@ class MobileChatController extends ChangeNotifier {
     final String intentId = intent?["intentId"]?.toString() ?? "";
     // 2026-12-03 用户定调：主动消息只作为一条普通对话消息落在对话流里，
     // 不再根据补投载荷弹决策半屏页；动作按钮由气泡内联渲染，点通知只回对话。
-    if (_appBackgrounded &&
-        !isReplay &&
-        !_bannerOnOtherDevice(payload) &&
-        text.trim().isNotEmpty) {
-      // 手机后台（类微信常在线）：系统通知触达，点开回前台看气泡
-      unawaited(LocalNotificationService.show(
-        title: title,
-        body: text,
-        deliveryId: deliveryId.isEmpty ? null : deliveryId,
-        intentId: intentId.isEmpty ? null : intentId,
-        // 到点提醒的横幅已用 deliveryId 弹过一次（无按钮）；这条带按钮的
-        // 对话气泡必须命中同一个系统通知 id，否则会并排出现两条。
-        notificationKey: (payload["kind"]?.toString() ?? "") == "schedule_reminder" &&
-                deliveryId.isNotEmpty
-            ? deliveryId
-            : null,
-        actions: actions,
-        why: why.isEmpty ? null : why,
-      ));
-    }
+    //
+    // 系统通知的时机（2026-12-09 用户定调，类微信）：必须与气泡落流在**同一个
+    // 处理点**——先落泡、写完本地历史，再弹横幅。前台（任何页面）一律不弹；
+    // 只有后台/锁屏/被杀才弹。通知在下方气泡落位之后统一发出（见文件末尾），
+    // 不再放在这里提前弹，杜绝「对话里已有、横幅后到」。
     // §4.3 步骤 3：用户在通知栏回的那一句话，作为**一条**用户气泡落进主会话。
     // 服务端唯一写入端是 runChatTurnForActor（一次性 token 幂等 + turn 级幂等），
     // 客户端绝不替它再发一遍 chat.user_message / chat.user_action——那条转写路
@@ -2694,6 +2803,27 @@ class MobileChatController extends ChangeNotifier {
     _mainThreadMessages.add(proactive);
     _persist(proactive);
     notifyListeners();
+    // 气泡已落流、已写本地历史，此刻再弹系统通知：通知响起时这条消息一定
+    // 已在会话里（点进来看得到）。只后台弹；前台任何页面都不弹。
+    // 补投（isReplay）不弹——推送送达时已经弹过一次；非横幅归属端不弹。
+    if (!isReplay) {
+      _notifyIfBackgrounded(
+        title: title,
+        body: text,
+        deliveryId: deliveryId.isEmpty ? null : deliveryId,
+        intentId: intentId.isEmpty ? null : intentId,
+        messageId: serverMessageId.isNotEmpty ? serverMessageId : null,
+        // 到点提醒若已由预告/其它通道弹过，命中同一个系统通知 id 原地刷新。
+        notificationKey:
+            (payload["kind"]?.toString() ?? "") == "schedule_reminder" &&
+                    deliveryId.isNotEmpty
+                ? deliveryId
+                : null,
+        actions: actions,
+        why: why.isEmpty ? null : why,
+        payload: payload,
+      );
+    }
   }
 
   /// 比价登录自动闭环结果卡（agent.shopping_auto_ready，2026-11-21）。
@@ -2727,13 +2857,12 @@ class MobileChatController extends ChangeNotifier {
     // 后台触达（2026-12-06）：比价登录自动闭环是用户主动发起的长流程，
     // 结果卡到达时 App 多半在后台。此前只落对话流、不弹系统通知，用户
     // 不知道已经比完了。
-    if (_appBackgrounded && text.trim().isNotEmpty) {
-      unawaited(LocalNotificationService.show(
-        title: payload["title"]?.toString() ?? "比价好了",
-        body: text.trim(),
-        deliveryId: "shopping-$serverMessageId",
-      ));
-    }
+    _notifyIfBackgrounded(
+      title: payload["title"]?.toString() ?? "比价好了",
+      body: text.trim(),
+      deliveryId: "shopping-$serverMessageId",
+      messageId: serverMessageId,
+    );
   }
 
   /// 语音条落地（agent.voice.message，与桌面 main.dart:2244 同构）。
@@ -2788,14 +2917,14 @@ class MobileChatController extends ChangeNotifier {
     notifyListeners();
     // 后台触达（2026-12-06）：语音条此前只落对话流，App 在后台时用户完全
     // 感知不到「Agent 发来一条语音」。后台补一条系统通知，正文用转写文本。
-    final String notifyBody = transcript.trim().isNotEmpty ? transcript.trim() : text.trim();
-    if (_appBackgrounded && notifyBody.isNotEmpty) {
-      unawaited(LocalNotificationService.show(
-        title: "语音消息",
-        body: notifyBody,
-        deliveryId: "voice-$messageId",
-      ));
-    }
+    final String notifyBody =
+        transcript.trim().isNotEmpty ? transcript.trim() : text.trim();
+    _notifyIfBackgrounded(
+      title: "语音消息",
+      body: notifyBody,
+      deliveryId: "voice-$messageId",
+      messageId: messageId,
+    );
   }
 
   /// 执行一个「拍板」动作（2026-11-13「通知即界面」）。
@@ -2909,12 +3038,6 @@ class MobileChatController extends ChangeNotifier {
     final String from = segment["from"]?.toString() ?? "";
     final String to = segment["to"]?.toString() ?? "";
     if (message.trim().isEmpty && from.isEmpty && to.isEmpty) return;
-    if (_appBackgrounded) {
-      unawaited(LocalNotificationService.show(
-        title: "接驳提醒",
-        body: message,
-      ));
-    }
     _mainThreadMessages.add(ChatMessage(
       messageId: "transfer-reminder-${DateTime.now().microsecondsSinceEpoch}",
       sessionId: _mainSessionKey,
@@ -2935,6 +3058,12 @@ class MobileChatController extends ChangeNotifier {
       },
     ));
     notifyListeners();
+    // 先落卡再弹横幅（唯一出口负责前台判定）。
+    _notifyIfBackgrounded(
+      title: "接驳提醒",
+      body: message,
+      payload: payload,
+    );
   }
 
   /// 接驳确认卡按钮回调（MobileChatPage 调用）：以用户身份经现有 [send]
@@ -3433,32 +3562,32 @@ class MobileChatController extends ChangeNotifier {
     // ——系统通知弹横幅（类微信会话新消息）。卡片轮正文为空不通知；
     // 主动消息/提醒有各自通知通道，这里只管「对话轮的回复」。
     // notifyOn 归属端（2026-11-26）：主动/通知回复的 done 也可能带它，非归属端不弹。
-    if (_appBackgrounded && !_bannerOnOtherDevice(payload)) {
-      String notifyText =
-          stripAssistantProtocolFrames(payload["finalText"]?.toString() ?? "")
-              .trim();
-      if (notifyText.isEmpty) {
-        final List<Map<String, dynamic>> bgBubbles =
-            _parseStructuredList(payload, "bubbles") ??
-                const <Map<String, dynamic>>[];
-        notifyText = bgBubbles
-            .map((b) => b["text"]?.toString() ?? "")
-            .where((t2) => t2.trim().isNotEmpty)
-            .join("\n")
+    String notifyText =
+        stripAssistantProtocolFrames(payload["finalText"]?.toString() ?? "")
             .trim();
-      }
-      if (notifyText.isNotEmpty) {
-        final String trimmed = notifyText.length > 120
-            ? "${notifyText.substring(0, 120)}…"
-            : notifyText;
-        unawaited(LocalNotificationService.show(
-          title: payload["proactiveTitle"]?.toString() ?? "Agent",
-          body: trimmed,
-          deliveryId: payload["deliveryId"]?.toString(),
-          actions: _proactiveActionsOf(payload) ?? const <NotifyAction>[],
-          why: payload["why"]?.toString(),
-        ));
-      }
+    if (notifyText.isEmpty) {
+      final List<Map<String, dynamic>> bgBubbles =
+          _parseStructuredList(payload, "bubbles") ??
+              const <Map<String, dynamic>>[];
+      notifyText = bgBubbles
+          .map((b) => b["text"]?.toString() ?? "")
+          .where((t2) => t2.trim().isNotEmpty)
+          .join("\n")
+          .trim();
+    }
+    if (notifyText.isNotEmpty) {
+      final String trimmed = notifyText.length > 120
+          ? "${notifyText.substring(0, 120)}…"
+          : notifyText;
+      _notifyIfBackgrounded(
+        title: payload["proactiveTitle"]?.toString() ?? "Agent",
+        body: trimmed,
+        deliveryId: payload["deliveryId"]?.toString(),
+        messageId: payload["messageId"]?.toString(),
+        actions: _proactiveActionsOf(payload) ?? const <NotifyAction>[],
+        why: payload["why"]?.toString(),
+        payload: payload,
+      );
     }
     // 真·分绿泡：带 bubbles 对账数组的轮次按泡收口（不走单泡 finalText 替换）
     final List<Map<String, dynamic>>? bubbles =

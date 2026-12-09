@@ -7,8 +7,10 @@
  * 对话流，用户看到的全是「已经发过的兜底」。
  *
  * 现在：手机系统推送已接入并作为**唯一**送达通道。到点手机不在线 → 直接推，
- * 成功即完成，失败即丢弃——不入队、不重连补投、不重试。副作用是推送失败时
- * 那条提醒横幅和对话流都没有；这是用户明确接受的取舍（三条兜底全删）。
+ * 成功即完成，失败即丢弃——不入队、不重连补投、不重试。
+ * 2026-12-09 修订：触发时已在同一处理点做 write-ahead（turn WAL），所以推送失败
+ * 只影响「横幅是否弹出」，提醒正文仍在对话历史里，客户端回前台/点通知可按
+ * messageId 从 WAL 回填——不再是「横幅和对话流都没有」。
  *
  * 保留 reminderStableMessageId：手机在线直投的消息仍需要稳定 id，客户端按
  * (sessionId, messageId) upsert 本地历史（在线直投本身只到一次，不需要补投）。
@@ -34,6 +36,8 @@ export type ReminderPushDeps = {
     deliveryId: string;
     /** 透传写穿本地对话的稳定 id（同一条提醒多次尝试只落一条） */
     stableKey?: string;
+    /** 触发时已 write-ahead 留痕时置 true，避免推送出口重复写 WAL */
+    skipChatMirror?: boolean;
   }) => Promise<{ ok: boolean; provider?: string; reason?: string }>;
   now?: () => number;
 };
@@ -62,6 +66,9 @@ export async function pushReminderDirectly(
     deliveryId,
     // 透传写穿本地对话的稳定 id：同一条提醒只落一条（与落流那条消息同一口径）
     stableKey: reminderStableMessageId(input.taskId, input.runAt, input.preReminder),
+    // 对话留痕不在这里写：提醒触发时已在同一处理点做过 write-ahead（turn WAL）。
+    // 这里只是「手机不在场」的推送渠道，再写一次会留下两条 WAL 同一提醒。
+    skipChatMirror: true,
   });
   if (!result.ok) {
     console.log(

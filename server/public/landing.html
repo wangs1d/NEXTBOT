@@ -343,35 +343,6 @@
             background: linear-gradient(90deg, rgba(255,255,255,0.85), rgba(255,255,255,0.15));
         }
 
-        /* 导航链接 */
-        .nav-links {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            padding: 4px;
-            border-radius: 100px;
-            background: rgba(255, 255, 255, 0.035);
-            border: 1px solid rgba(255, 255, 255, 0.06);
-        }
-
-        .nav-links a {
-            color: var(--text-secondary);
-            text-decoration: none;
-            font-size: 13px;
-            font-weight: 500;
-            padding: 8px 16px;
-            border-radius: 100px;
-            transition: all var(--transition-normal);
-            position: relative;
-            letter-spacing: 0.01em;
-        }
-
-        .nav-links a:hover {
-            color: var(--text-primary);
-            background: rgba(255, 255, 255, 0.09);
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
-        }
-
         /* 导航下载按钮 */
         .nav-download {
             display: inline-flex;
@@ -585,9 +556,12 @@
 
         .cta-card {
             width: 100%;
-            max-width: 720px;
+            max-width: 880px;
             margin: 0 auto;
-            padding: 84px 64px;
+            padding: 72px 56px;
+            display: flex;
+            align-items: center;
+            gap: 36px;
             background: linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.022) 100%);
             border-radius: var(--radius-xl);
             border: 1px solid rgba(255, 255, 255, 0.13);
@@ -648,6 +622,13 @@
             50% { opacity: 1; }
         }
 
+        .cta-main {
+            flex: 1;
+            min-width: 0;
+            position: relative;
+            z-index: 1;
+        }
+
         .cta-quote {
             font-size: clamp(26px, 4vw, 40px);
             margin-bottom: 22px;
@@ -702,7 +683,7 @@
             line-height: 1.7;
             color: var(--text-secondary);
         }
-        .cta-result .r-dl {
+        .cta-result .r-join {
             margin-top: 14px;
             display: inline-flex;
             align-items: center;
@@ -716,13 +697,6 @@
             text-decoration: none;
             box-shadow: 0 8px 24px rgba(255, 255, 255, 0.14);
         }
-        .cta-result .r-steps {
-            margin-top: 12px;
-            font-size: 12.5px;
-            line-height: 1.9;
-            color: var(--text-tertiary);
-        }
-        .cta-result .r-steps b { color: var(--text-secondary); font-weight: 600; }
 
         .cta-input {
             flex: 1;
@@ -805,6 +779,140 @@
             z-index: 1;
         }
 
+        /* 卡片右侧的微信群小卡片 */
+        .qr-widget {
+            width: 172px;
+            flex-shrink: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+            padding: 14px 14px 16px;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 20px;
+            color: var(--text-primary);
+            font-family: inherit;
+            cursor: pointer;
+            position: relative;
+            z-index: 1;
+            transition: all var(--transition-normal);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+        }
+
+        .qr-widget:hover {
+            transform: translateY(-3px);
+            background: rgba(255, 255, 255, 0.08);
+            border-color: rgba(255, 255, 255, 0.24);
+            box-shadow: 0 18px 42px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+        }
+
+        .qr-widget-img {
+            display: block;
+            width: 100%;
+            height: auto;
+            border-radius: 10px;
+            background: #fff;
+        }
+
+        .qr-widget-text {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .qr-widget-title {
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 0.01em;
+        }
+
+        .qr-widget-hint {
+            font-size: 11px;
+            color: var(--text-tertiary);
+        }
+
+        /* 二维码放大弹层 */
+        .qr-modal {
+            position: fixed;
+            inset: 0;
+            z-index: 200;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            background: rgba(0, 0, 0, 0.72);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+        }
+
+        .qr-modal.open {
+            display: flex;
+            animation: qr-modal-in 0.24s var(--ease-smooth);
+        }
+
+        @keyframes qr-modal-in {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+
+        .qr-modal-card {
+            position: relative;
+            width: 380px;
+            max-width: 100%;
+            padding: 30px 26px 24px;
+            text-align: center;
+            background: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            border-radius: 26px;
+            box-shadow: 0 40px 100px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+        }
+
+        .qr-modal-img {
+            display: block;
+            width: 280px;
+            max-width: 100%;
+            margin: 0 auto 16px;
+            border-radius: 14px;
+            background: #fff;
+        }
+
+        .qr-modal-title {
+            font-size: 16px;
+            font-weight: 700;
+            margin-bottom: 8px;
+        }
+
+        .qr-modal-hint {
+            font-size: 12.5px;
+            line-height: 1.7;
+            color: var(--text-secondary);
+        }
+
+        .qr-modal-close {
+            position: absolute;
+            top: 12px;
+            right: 14px;
+            width: 32px;
+            height: 32px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: none;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.1);
+            color: var(--text-primary);
+            font-size: 18px;
+            line-height: 1;
+            cursor: pointer;
+            transition: background var(--transition-fast);
+        }
+
+        .qr-modal-close:hover {
+            background: rgba(255, 255, 255, 0.2);
+        }
+
         /* 响应式 */
         @media (max-width: 900px) {
             .nav {
@@ -816,10 +924,6 @@
             .nav.scrolled {
                 top: 8px;
                 padding: 8px 10px 8px 14px;
-            }
-
-            .nav-links {
-                display: none;
             }
 
             .features {
@@ -844,8 +948,29 @@
             }
 
             .cta-card {
-                padding: 56px 26px;
+                flex-direction: column;
+                padding: 48px 26px;
                 border-radius: var(--radius-lg);
+                gap: 26px;
+            }
+
+            .qr-widget {
+                width: 100%;
+                max-width: 360px;
+                flex-direction: row;
+                align-items: center;
+                text-align: left;
+                padding: 12px;
+                gap: 12px;
+            }
+
+            .qr-widget-img {
+                width: 88px;
+                flex-shrink: 0;
+            }
+
+            .qr-widget-text {
+                align-items: flex-start;
             }
         }
 
@@ -906,11 +1031,8 @@
         <a href="#cta" class="logo">
             <span class="logo-text"><span class="next">Next</span><span class="bot">Bot</span></span>
         </a>
-        <div class="nav-links">
-            <a href="#top">首页</a>
-            <a href="/recharge">额度充值</a>
-        </div>
-        <a href="#cta" class="nav-download">
+        <!-- 下载按钮暂时隐藏：内测安装包改为微信群内分发 -->
+        <a href="#cta" class="nav-download" style="display:none">
             <svg viewBox="0 0 24 24">
                 <path d="M12 3v12M7 11l5 5 5-5M4 21h16"/>
             </svg>
@@ -923,26 +1045,31 @@
         <!-- 预约 -->
         <section class="cta-section" id="cta">
             <div class="cta-card reveal">
-                <p class="cta-quote en-quote-large">At your service.</p>
-                <p class="cta-title">它已经准备好，等您开口</p>
+                <div class="cta-main">
+                    <p class="cta-quote en-quote-large">At your service.</p>
+                    <p class="cta-title">它已经准备好，等您开口</p>
 
-                <div class="cta-input-group">
-                    <input type="email" class="cta-input" id="ctaEmail" placeholder="留下邮箱，第一时间通知您" autocomplete="email">
-                    <button class="cta-button" id="ctaBtn">通知我</button>
-                </div>
-
-                <div class="cta-result" id="ctaResult">
-                    <div class="r-state" id="ctaState"></div>
-                    <div class="r-desc" id="ctaDesc" style="display:none"></div>
-                    <a class="r-dl" id="ctaDl" style="display:none" download>↓ 下载安装包（Windows）</a>
-                    <div class="r-steps" id="ctaSteps" style="display:none">
-                        <b>1</b>. 下载并安装，桌面出现 NEXTBOT 图标<br>
-                        <b>2</b>. 打开应用，点「立即登录」<br>
-                        <b>3</b>. 用<b>本页同一邮箱</b>完成登录即可开始使用
+                    <div class="cta-input-group">
+                        <input type="email" class="cta-input" id="ctaEmail" placeholder="留下邮箱，第一时间通知您" autocomplete="email">
+                        <button class="cta-button" id="ctaBtn">通知我</button>
                     </div>
+
+                    <div class="cta-result" id="ctaResult">
+                        <div class="r-state" id="ctaState"></div>
+                        <div class="r-desc" id="ctaDesc" style="display:none"></div>
+                        <a class="r-join" id="ctaJoin" role="button" tabindex="0" style="display:none">查看内测群二维码 →</a>
+                    </div>
+
+                    <div class="cta-note">内测名额有限</div>
                 </div>
 
-                <div class="cta-note">内测名额有限 · 桌面端免费，额度充值按量扣费</div>
+                <button class="qr-widget" id="qrWidget" type="button" aria-label="查看内测微信群二维码">
+                    <img class="qr-widget-img" src="/assets/wechat-qr.jpg" alt="内测微信群二维码">
+                    <span class="qr-widget-text">
+                        <span class="qr-widget-title">扫码加内测群</span>
+                        <span class="qr-widget-hint">微信备注「内测」</span>
+                    </span>
+                </button>
             </div>
         </section>
 
@@ -988,6 +1115,16 @@
                 </div>
             </div>
         </section>
+    </div>
+
+    <!-- 二维码放大弹层 -->
+    <div class="qr-modal" id="qrModal" aria-hidden="true">
+        <div class="qr-modal-card" role="dialog" aria-modal="true" aria-label="内测微信群二维码">
+            <button class="qr-modal-close" id="qrModalClose" type="button" aria-label="关闭">×</button>
+            <img class="qr-modal-img" src="/assets/wechat-qr.jpg" alt="内测微信群二维码">
+            <p class="qr-modal-title">扫码添加微信进内测群</p>
+            <p class="qr-modal-hint">添加时请备注「内测」，通过后拉你进内测微信群，安装包在群内发布。</p>
+        </div>
     </div>
 
     <script>
@@ -1040,18 +1177,17 @@
 
         // 预约按钮：接真实注册/候补流程
         // 直注 /accounts/register → 闸外 403 自动转候补 /accounts/beta/apply；
-        // 通过者就地亮出安装包下载（地址取自发版 manifest，改版自动跟随）。
+        // 安装包改为内测微信群内分发，本页只做资格判定与进群引导。
         (function () {
             const btn = document.getElementById('ctaBtn');
             const input = document.getElementById('ctaEmail');
             const panel = document.getElementById('ctaResult');
             const stateEl = document.getElementById('ctaState');
             const descEl = document.getElementById('ctaDesc');
-            const dl = document.getElementById('ctaDl');
-            const steps = document.getElementById('ctaSteps');
+            const joinEl = document.getElementById('ctaJoin');
             const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-            function showResult(kind, title, desc, downloadUrl) {
+            function showResult(kind, title, desc, showJoin) {
                 stateEl.textContent = title;
                 stateEl.className = 'r-state' + (kind === 'ok' ? ' ok' : kind === 'bad' ? ' bad' : '');
                 if (desc) {
@@ -1060,29 +1196,12 @@
                 } else {
                     descEl.style.display = 'none';
                 }
-                if (downloadUrl) {
-                    dl.href = downloadUrl;
-                    dl.style.display = 'inline-flex';
-                    steps.style.display = 'block';
-                } else {
-                    dl.style.display = 'none';
-                    steps.style.display = 'none';
-                }
+                joinEl.style.display = showJoin ? 'inline-flex' : 'none';
                 panel.style.display = 'block';
             }
 
-            async function fetchInstallerUrl() {
-                try {
-                    const m = await fetch('/api/client/manifest').then(r => r.json());
-                    return (m && m.url) || '';
-                } catch (e) {
-                    return '';
-                }
-            }
-
-            async function showApproved() {
-                const url = await fetchInstallerUrl();
-                showResult('ok', '✓ 您已在内测名单', url ? '' : '安装包整理中，请稍后再来。', url || null);
+            function showApproved() {
+                showResult('ok', '✓ 您已在内测名单', '扫码添加微信并备注「内测」，拉你进内测群领取安装包。', true);
             }
 
             async function submit() {
@@ -1107,9 +1226,9 @@
                     const data = await res.json().catch(() => ({}));
                     const message = (data && data.message) || '';
                     if ((res.status === 200 && data.ok) || message.indexOf('已存在') >= 0) {
-                        await showApproved();
+                        showApproved();
                     } else if (res.status === 403) {
-                        // 不在名单：转入候补队列（后台审批后回本页查询即可下载）
+                        // 不在名单：转入候补队列（后台审批后请扫码进群领取安装包）
                         const ap = await fetch('/accounts/beta/apply', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
@@ -1117,10 +1236,10 @@
                         }).then(r => r.json()).catch(() => null);
                         if (ap && ap.ok) {
                             if (ap.status === 'approved') {
-                                await showApproved();
+                                showApproved();
                             } else {
                                 showResult('', '已加入内测候补名单',
-                                    '管理员通过后即可下载。届时回到本页输入同一邮箱，即可获取安装包。');
+                                    '管理员通过后请扫码添加微信（备注「内测」），进群领取安装包。', true);
                             }
                         } else {
                             showResult('bad', (ap && ap.message) || '提交失败，请稍后重试');
@@ -1139,6 +1258,43 @@
             btn.addEventListener('click', submit);
             input.addEventListener('keydown', function (e) {
                 if (e.key === 'Enter') submit();
+            });
+        })();
+
+        // 二维码小卡片：点击放大，点击遮罩/关闭按钮/Esc 收起
+        (function () {
+            const modal = document.getElementById('qrModal');
+            const widget = document.getElementById('qrWidget');
+            const closeBtn = document.getElementById('qrModalClose');
+            const joinLink = document.getElementById('ctaJoin');
+            if (!modal || !widget) return;
+
+            function openModal() {
+                modal.classList.add('open');
+                modal.setAttribute('aria-hidden', 'false');
+            }
+
+            function closeModal() {
+                modal.classList.remove('open');
+                modal.setAttribute('aria-hidden', 'true');
+            }
+
+            widget.addEventListener('click', openModal);
+            if (joinLink) {
+                joinLink.addEventListener('click', openModal);
+                joinLink.addEventListener('keydown', function (e) {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openModal();
+                    }
+                });
+            }
+            if (closeBtn) closeBtn.addEventListener('click', closeModal);
+            modal.addEventListener('click', function (e) {
+                if (e.target === modal) closeModal();
+            });
+            document.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape' && modal.classList.contains('open')) closeModal();
             });
         })();
 

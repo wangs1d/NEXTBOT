@@ -79,10 +79,6 @@ class AmbientFeedsController {
   /// 是否处于手机后台（类微信常在线分流：后台走系统通知）。
   bool Function()? isAppBackgrounded;
 
-  /// 用户是否正停留在对话页（2026-11-04 微信同款定调：正在会话里就不发
-  /// 系统通知——气泡即将落进对话流，视内可见；不在对话页才走 Android 通知）。
-  bool Function()? isChatTabActive;
-
   /// 站内信未读角标 +1 并喂岛（State 持 _inboxUnread 镜像供侧栏 widget）。
   void Function()? bumpInboxUnread;
 
@@ -127,8 +123,8 @@ class AmbientFeedsController {
   ///     走灵动岛 attention 默认档（约 6s 收回）——「灵动岛 = 预告」；
   ///   - 到点提醒（preReminder != true）：灵动岛长驻留档（约 30s，点击胶囊
   ///     提前收口并打开日程页），提示音由 attention 档自带；
-  ///   - 移动端一律走 Android 系统通知（2026-11-04 定调：应用内顶部弹窗
-  ///     已删除；正停在对话页时跳过——气泡落流视内可见）。
+  ///   - 移动端：前台一律不弹系统通知；到点档由 chat 控制器随气泡落流同点
+  ///     通知，预告档由本控制器在后台补横幅（2026-12-09 用户定调）。
   Future<void> onScheduleReminderFired(Map<String, dynamic> payload) async {
     try {
       // 2026-10-19 定调：提醒只说事本身，全通道不再带「标题 · 说明」前缀
@@ -145,18 +141,19 @@ class AmbientFeedsController {
       final bool isPreReminder = payload["preReminder"] == true;
 
       if (isMobile) {
-        // 应用内顶部弹窗已删除（2026-11-04 定调）：到点触达统一走 Android
-        // 系统通知（微信同款——前台也发，横幅呈现交给系统）。正停在对话页
-        // 时跳过：到点气泡经 schedule_reminder 主动消息即刻落进对话流，
-        // 视内可见无需再通知。
-        // 单文案制：标题即全部内容，body 留空避免系统通知里自我重复。
-        // 2026-11-10 修复：正停在对话页但 App 已切后台时，「气泡落流」用户
-        // 根本看不见（进程可能被冻结后恢复，视内早已不可见）——后台一律发
-        // 系统通知；前台保持原跳过逻辑（对话页视内可见，无需通知）。
-        if (!(isChatTabActive?.call() ?? false) || _backgrounded) {
-          // 通知 id 与服务端随后定向手机的对话气泡一致（同一条提醒共用一个
-          // deliveryId）：两条 show 命中同一个系统通知，气泡那条原地替换横幅，
-          // 不会并排出现两条相同提醒。
+        // 2026-12-09 用户定调：前台一律不弹系统通知（App 在前台任何页面都不
+        // 弹，消息照常落线程）；只有后台/锁屏/被杀才弹。
+        //
+        // 到点档（非预告）不在本控制器发通知：它与服务端随后定向手机的
+        // agent.proactive_message(schedule_reminder) 是同一件事，通知必须和
+        // 气泡落流在**同一个处理点**。此前两条独立异步链+本模块串行信箱
+        // （可能被 syncSchedule 的 HTTP 拖住）造成「对话里先有、横幅后到」。
+        // 现在由 MobileChatController._handleProactiveMessageEvent 在落泡后
+        // 弹出，同一 deliveryId 只响一次。
+        //
+        // 预告档没有对话气泡（服务端只为到点档补流），仍由这里补横幅，且仅
+        // 后台。单文案制：标题即全部内容，body 留空避免自我重复。
+        if (isPreReminder && _backgrounded) {
           unawaited(LocalNotificationService.show(
             title: text,
             body: "",
@@ -233,7 +230,7 @@ class AmbientFeedsController {
   Future<void> onWeatherBrief(Map<String, dynamic> payload) async {
     final String message = payload["message"]?.toString().trim() ?? "";
     if (message.isEmpty) return;
-    if (isMobile) {
+    if (isMobile && _backgrounded) {
       final String taskId = payload["taskId"]?.toString() ?? "";
       unawaited(LocalNotificationService.show(
         title: payload["title"]?.toString() ?? "天气简报",

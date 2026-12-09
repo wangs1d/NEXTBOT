@@ -32,6 +32,31 @@ export function registerAccountWebRoutes(
     }
   });
 
+  // 官网静态图片（微信群二维码等）：仅允许 public/assets 下的普通文件名，
+  // 正则挡掉路径穿越；图片不常变，给一天缓存。
+  app.get<{ Params: { file: string } }>("/assets/:file", async (request, reply) => {
+    const file = request.params.file;
+    if (!/^[A-Za-z0-9._-]+$/.test(file)) {
+      return reply.code(404).send({ ok: false, message: "not found" });
+    }
+    const ext = file.slice(file.lastIndexOf(".") + 1).toLowerCase();
+    const type =
+      ext === "jpg" || ext === "jpeg" ? "image/jpeg" :
+      ext === "png" ? "image/png" :
+      ext === "webp" ? "image/webp" :
+      ext === "gif" ? "image/gif" :
+      ext === "svg" ? "image/svg+xml" : "";
+    if (!type) {
+      return reply.code(404).send({ ok: false, message: "not found" });
+    }
+    try {
+      const buf = await readFile(join(process.cwd(), "public", "assets", file));
+      return reply.type(type).header("Cache-Control", "public, max-age=86400").send(buf);
+    } catch {
+      return reply.code(404).send({ ok: false, message: "not found" });
+    }
+  });
+
   app.get("/accounts/web", async (_request, reply) => {
     reply.type("text/html; charset=utf-8").send(renderAccountWebPage(Boolean(opts.otpEnabled)));
   });
@@ -394,8 +419,6 @@ function renderBetaApplyPage(): string {
   .panel { margin-top: 22px; border-top: 1px solid #232323; padding-top: 20px; display: none; }
   .panel .state { font-size: 15px; font-weight: 600; color: #F2F2F2; }
   .panel .desc { margin-top: 8px; font-size: 13px; line-height: 1.7; color: #9B9B9B; }
-  .panel .steps { margin-top: 12px; font-size: 13px; line-height: 1.9; color: #9B9B9B; }
-  .panel .steps b { color: #F2F2F2; font-weight: 600; }
   #msg { margin-top: 14px; font-size: 12px; line-height: 1.5; color: #9B9B9B; min-height: 18px; }
   #msg.err { color: #F2604E; }
   #msg.ok { color: #F2F2F2; }
@@ -405,7 +428,7 @@ function renderBetaApplyPage(): string {
   <div class="card">
     <div class="brand">NEXTBOT</div>
     <h1>申请 NEXTBOT 内测</h1>
-    <p class="sub">填邮箱排队，管理员通过后回到本页查询即可下载安装包。已通过的用户用同一邮箱在桌面端登录即可。</p>
+    <p class="sub">填邮箱排队，管理员通过后回到本页查询即可。安装包在内测微信群内发布，请前往官网首页扫码添加微信进群。</p>
     <form id="f">
       <label for="email">邮箱</label>
       <input id="email" type="email" placeholder="you@example.com" autofocus>
@@ -416,12 +439,7 @@ function renderBetaApplyPage(): string {
     <div class="panel" id="panel">
       <div class="state" id="state"></div>
       <div class="desc" id="desc"></div>
-      <a id="dl" class="dl" style="display:none" download>下载安装包（Windows）</a>
-      <div class="steps" id="steps" style="display:none">
-        <b>1</b>. 下载并安装（无弹窗广告，装完桌面出现 NEXTBOT 图标）<br>
-        <b>2</b>. 打开应用，点「立即登录」<br>
-        <b>3</b>. 用<b>本页同一邮箱</b>完成登录即可开始使用
-      </div>
+      <a id="goHome" class="dl" href="/" style="display:none">前往官网扫码添加微信进群</a>
       <button id="reapply" style="display:none">重新申请</button>
     </div>
     <p id="msg"></p>
@@ -432,8 +450,7 @@ function renderBetaApplyPage(): string {
     var panel = document.getElementById("panel");
     var stateEl = document.getElementById("state");
     var descEl = document.getElementById("desc");
-    var dl = document.getElementById("dl");
-    var steps = document.getElementById("steps");
+    var goHome = document.getElementById("goHome");
     var reapplyBtn = document.getElementById("reapply");
     var emailInput = document.getElementById("email");
     var noteInput = document.getElementById("note");
@@ -451,8 +468,7 @@ function renderBetaApplyPage(): string {
 
     function hidePanel() {
       panel.style.display = "none";
-      dl.style.display = "none";
-      steps.style.display = "none";
+      goHome.style.display = "none";
       reapplyBtn.style.display = "none";
     }
 
@@ -461,15 +477,11 @@ function renderBetaApplyPage(): string {
       var status = data.status;
       if (status === "approved") {
         stateEl.textContent = "✓ 已通过";
-        descEl.textContent = "您的邮箱已在内测名单内，按下面三步开始使用：";
-        if (data.downloadUrl) {
-          dl.href = data.downloadUrl;
-          dl.style.display = "flex";
-        }
-        steps.style.display = "block";
+        descEl.textContent = "您的邮箱已在内测名单内，请前往官网首页扫码添加微信（备注「内测」），拉你进内测微信群领取安装包。";
+        goHome.style.display = "flex";
       } else if (status === "pending") {
         stateEl.textContent = "已进入候选名单";
-        descEl.textContent = "管理员通过后，回到本页再点一次「申请 / 查询进度」即可获取安装包。";
+        descEl.textContent = "管理员通过后，回到本页再点一次「申请 / 查询进度」即可确认；也可直接前往官网首页扫码添加微信。";
       } else if (status === "rejected") {
         stateEl.textContent = "本次未通过";
         descEl.textContent = "如有疑问可联系管理员；也可以修改备注后重新申请。";

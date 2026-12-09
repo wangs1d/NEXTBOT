@@ -308,7 +308,6 @@ class MobileHomePageState extends State<MobileHomePage>
     // 单例端口随主壳销毁清空，防悬挂闭包引用已 dispose 的 context
     final AmbientFeedsController c = AmbientFeedsController.instance;
     c.isAppBackgrounded = null;
-    c.isChatTabActive = null;
     c.syncSchedule = null;
     _drawerAnim.dispose();
     _sideEnterAnim.dispose();
@@ -334,15 +333,12 @@ class MobileHomePageState extends State<MobileHomePage>
   }
 
   /// 装配环境信息流编排层端口（与桌面端 main.dart 同构）：
-  /// 前后台判定、对话页停留判定、日程页刷新。系统通知由
-  /// LocalNotificationService 承接（main.dart 启动时 init）。
+  /// 前后台判定、日程页刷新。系统通知由 LocalNotificationService 承接
+  /// （main.dart 启动时 init）。前台一律不弹系统通知（2026-12-09 用户定调），
+  /// 所以只需要「是否后台」一个判定，不再区分停在哪个 tab。
   void _wireAmbientFeeds() {
     final AmbientFeedsController c = AmbientFeedsController.instance;
     c.isAppBackgrounded = () => _appBackgrounded;
-    // 对话页停留判定（2026-11-04 微信同款）：正在对话 tab 就不发系统通知。
-    // 2026-11-12 修订：主动消息只落主会话线程——停在旁聊里等于「主线程的
-    // 气泡看不见」，必须照发系统通知，否则提醒静默丢失。
-    c.isChatTabActive = () => _tabIndex == 0 && !_chatController.isSideChatActive;
     c.syncSchedule = () async {
       _scheduleKey.currentState?.refresh();
     };

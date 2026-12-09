@@ -1094,9 +1094,14 @@ class _PrivateAiAppState extends State<PrivateAiApp>
               defaultTargetPlatform == TargetPlatform.iOS)) {
         unawaited(MobilePushRegistrar.registerIfNeeded());
       }
-      // 透传写穿（2026-11-25）：HMS 透传消息在 App 被杀/后台时已落到原生队列，
-      // 回前台立即取件落进本地对话——不用点通知，打开 App 就能看到。
-      unawaited(_drainPushedInbox());
+      // 透传写穿 + 强制历史对账（2026-12-09 统一「推送 → 历史」入口）：
+      // 原生队列负责数据型透传，WAL 负责通知型推送/丢帧/队列已被取走的情况，
+      // 两条来源都并进同一条主线程，任何推送都不会只弹通知不进对话。
+      unawaited(() async {
+        await _drainPushedInbox();
+        final MobileChatController? chat = _mobileChatController;
+        if (chat != null) await chat.syncPushedHistory();
+      }());
     }
     if (state == AppLifecycleState.detached) {
       _writeCrashLog("[EXIT]", "app detached (window closed)");
@@ -1194,9 +1199,16 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 通知正文被点（不是按钮）= 回到对话界面看这条消息（2026-12-03 用户定调：
     // 主动内容一律先落在对话流里，点通知只负责把用户带回那条消息，不再弹任何
     // 底部半屏页；进程被杀时原生透传队列也会在进主壳时写回对话）。
-    LocalNotificationService.onOpenChat = () {
-      _applyWidgetRoute("chat");
-      unawaited(_drainPushedInbox());
+    LocalNotificationService.onOpenChat = (Map<String, dynamic> data) {
+      // 2026-12-09 R3「点开即见」：先用通知载荷在本地幂等落一条临时气泡，
+      // 立即渲染；再取件 + 增量 WAL 对账，权威内容到达后原地替换临时气泡。
+      _mobileChatController?.upsertFromPushPayload(data);
+      unawaited(() async {
+        await _drainPushedInbox();
+        _applyWidgetRoute("chat");
+        final MobileChatController? chat = _mobileChatController;
+        if (chat != null) await chat.syncPushedHistory();
+      }());
     };
     try {
       await _store.init();
@@ -6418,9 +6430,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 看那条消息，不再拉取意图弹底部半屏页；进程被杀时原生透传队列会在进主壳时
   /// 写回对话，动作按钮就挂在气泡上。
   void _handlePushOpen(String intentId, String deliveryId) {
-    // 服务端深链已带 route=chat；旧服务端/参数丢失时这里兜一次
-    _applyWidgetRoute("chat");
-    unawaited(_drainPushedInbox());
+    // 2026-12-09 用户定调：先取件落流再导航（点通知进来时消息必须在会话里）；
+    // 导航后强制一次 WAL 对账，覆盖原生队列为空（通知型推送/丢帧）的情况。
+    // 服务端深链已带 route=chat；旧服务端/参数丢失时这里兜一次。
+    unawaited(() async {
+      await _drainPushedInbox();
+      _applyWidgetRoute("chat");
+      final MobileChatController? chat = _mobileChatController;
+      if (chat != null) await chat.syncPushedHistory();
+    }());
   }
 
   /// 注册门禁页：与独立预览窗口同款深色整页（页面自带自绘标题栏与

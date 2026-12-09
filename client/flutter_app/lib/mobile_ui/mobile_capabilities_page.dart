@@ -48,6 +48,9 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   bool _smsBusy = false;
   bool _callBusy = false;
 
+  /// 用户点了「连接」但被永久拒绝、已跳系统设置：返回后补做桥接持久化。
+  bool _bridgeAwaitingGrant = false;
+
   /// 闹钟权限（精确闹钟调度权）：platform 不支持时卡片显示「无需授权」。
   bool _alarmSupported = false;
   bool _alarmGranted = false;
@@ -114,6 +117,11 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _ready = true;
     });
     if (alarmJustGranted) unawaited(AlarmEngine.instance.rescheduleAll());
+    // 用户点了「连接」→ 跳系统设置授权 → 返回后在这里补做持久化，不需要再点一次。
+    if (_bridgeAwaitingGrant && (local[0] || local[2])) {
+      _bridgeAwaitingGrant = false;
+      unawaited(PhoneBridgeService.instance.enable());
+    }
     // 闹钟授权状态进统一设置意图（recordIntent 内部按变化去重，不会反复落盘）；
     // 闹钟是系统特殊权限弹不出授权窗，重装后只能靠能力页指引，但意图仍要记。
     unawaited(
@@ -171,10 +179,15 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _smsGranted = ok;
       _smsForever = forever;
     });
+    // 点过「连接」即视为持久授权：桥接开关落盘，后续启动自动恢复
+    if (ok) unawaited(PhoneBridgeService.instance.enable());
     // 永久拒绝后再弹窗无效，只能去系统设置
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
     unawaited(CapabilityRestoreService.instance.recordIntent("sms", connected: ok));
-    if (!ok && forever) await SmsAccessService.instance.openSettings();
+    if (!ok && forever) {
+      _bridgeAwaitingGrant = true;
+      await SmsAccessService.instance.openSettings();
+    }
   }
 
   Future<void> _connectCallLog() async {
@@ -189,9 +202,13 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _callGranted = ok;
       _callForever = forever;
     });
-    if (!ok && forever) await CallLogAccessService.instance.openSettings();
+    if (ok) unawaited(PhoneBridgeService.instance.enable());
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
     unawaited(CapabilityRestoreService.instance.recordIntent("call_log", connected: ok));
+    if (!ok && forever) {
+      _bridgeAwaitingGrant = true;
+      await CallLogAccessService.instance.openSettings();
+    }
   }
 
   /// 闹钟授权：精确闹钟是系统特殊权限，无法用运行时弹窗申请，只能跳系统
@@ -236,25 +253,34 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     if (ok && st.isNotEmpty) {
       MobilePageCache.instance.write("mail-watch-status", st);
     }
+    final bool notPersisted = saved["persisted"] == false;
+    final bool mailConnected =
+        st["configured"] == true && st["enabled"] != false;
+    final bool mailRunning = st["running"] == true;
     setState(() {
       _mailSaving = false;
       _mailReady = true;
       if (st.isNotEmpty) _mailStatus = st;
       _mailMessageError = !ok;
       _mailMessage = ok
-          ? (status["running"] == true ? "已接通，正在盯邮箱" : "授权码已保存，等待接通")
+          ? (notPersisted
+              ? "已接通，但未持久化：服务端没配主密钥，重启后需重填"
+              : (mailRunning ? "已接通，正在盯邮箱" : "邮箱已连接，新邮件会实时同步"))
           : (saved["error"]?.toString() ?? "保存失败");
       if (ok) _mailPass.clear();
-    if (ok && st["running"] == true) {
+    });
+    if (ok && mailConnected) {
       // 邮箱凭据在服务端本就跨安装存活，记意图只为状态页口径统一
       unawaited(CapabilityRestoreService.instance.recordIntent("mail", connected: true));
     }
-    });
   }
 
   String get _mailUser => (_mailStatus["user"] ?? "").toString();
 
-  bool get _mailRunning => _mailStatus["running"] == true;
+  /// 已连接 = 授权码已绑定（configured），而不是盯梢进程是否在跑：
+  /// 部署侧盯梢开关不该让「已连接」回显消失（与订阅页口径一致）。
+  bool get _mailConnected =>
+      _mailStatus["configured"] == true && _mailStatus["enabled"] != false;
 
   @override
   Widget build(BuildContext context) {
@@ -344,12 +370,14 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
             icon: Icons.mail_outline,
             iconColor: p.link,
             title: "邮箱",
-            desc: _mailRunning && _mailUser.isNotEmpty
-                ? _mailUser
+            desc: _mailConnected
+                ? (_mailUser.isNotEmpty
+                    ? _mailUser
+                    : "邮箱已连接，新邮件会实时同步到动态")
                 : "连接邮箱，帮你盯重要邮件",
             trailing: _trailing(
               p,
-              granted: _mailRunning,
+              granted: _mailConnected,
               busy: false,
               loading: !_mailReady,
               onTap: () => setState(() => _mailExpanded = !_mailExpanded),

@@ -71,6 +71,8 @@ class _SettingsPageState extends State<SettingsPage>
   // —— 短信读取权限（READ_SMS；Agent「看我的短信」工具的前置条件） ——
   bool _smsGranted = false;
   bool _smsPermanentlyDenied = false;
+  /// 点了「读取短信」但被永久拒绝、已跳系统设置：返回后补开桥接，不需要再点一次。
+  bool _smsBridgePending = false;
 
   // —— 模型分区 ——
   // 模型接入 UI/收集/测试全部在 ModelProviderCard（与首启向导共用），这里只存
@@ -1056,6 +1058,11 @@ class _SettingsPageState extends State<SettingsPage>
         _smsGranted = smsGranted;
         _smsPermanentlyDenied = smsForever;
       });
+      // 从系统设置授权回来：补开并持久化桥接，服务端随即收到授权状态。
+      if (_smsBridgePending && smsGranted) {
+        _smsBridgePending = false;
+        unawaited(PhoneBridgeService.instance.enable());
+      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -1074,11 +1081,14 @@ class _SettingsPageState extends State<SettingsPage>
       _smsGranted = ok;
       _smsPermanentlyDenied = forever;
     });
+    // 授权成功即持久化桥接连接，之后启动自动恢复，服务端在桥接时报授权状态。
+    if (ok) unawaited(PhoneBridgeService.instance.enable());
     // 授权状态变更立即上报服务端（register），服务端随即拉一次短信；
     // 同步完成后会推统一的 dynamics.updated，动态页的短信卡无需手动刷新。
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
     if (!ok && forever) {
-      // 再 request 也不会弹窗了，只能去系统设置
+      // 再 request 也不会弹窗了，只能去系统设置；返回后由 _refreshCaptureState 补开
+      _smsBridgePending = true;
       await SmsAccessService.instance.openSettings();
     }
   }

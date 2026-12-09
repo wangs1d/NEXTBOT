@@ -18,8 +18,9 @@ export "../models/notify_action.dart";
 /// 通知 id 统一口径（2026-11-13）——见 notification_id.dart（与服务端逐字对齐）。
 ///
 /// 移动端系统通知（类微信常在线提醒的最后一环）：
-/// App 在后台/锁屏时收到 WS 主动消息与日程提醒，用系统通知触达——通知即弹窗，
-/// 点开回前台并按 deliveryId 回传 outcome。App 在前台时仍走应用内弹窗，不重复打扰。
+/// App 在后台/锁屏/进程被杀时收到 WS 主动消息与日程提醒，用系统通知触达——
+/// 通知即弹窗，点开回前台并按 deliveryId 回传 outcome。App 在前台时**一律不弹**
+/// 系统通知（任何页面都不弹），消息照常落对话线程即可（2026-12-09 用户定调）。
 /// 仅 Android/iOS 生效（Windows 桌面通知卡见 GlassNotify 应用内玻璃卡）。
 ///
 /// 2026-11-13「通知即界面」：通知可以**带按钮**——按钮背后是一个签了名的一次性
@@ -38,9 +39,9 @@ class LocalNotificationService {
   /// （2026-12-03 用户定调：主动内容一律先落对话流，点通知只做导航，
   /// 不再弹任何底部半屏页）。
   ///
-  /// 为什么要有这个回调而不是在通知服务里直接导航：本服务是**无界面层**的
-  /// （还要被后台 isolate 复用），拿不到 BuildContext；导航必须由主壳做。
-  static void Function()? onOpenChat;
+  /// 2026-12-09：回调带上通知载荷（messageId/正文），主壳据此先本地幂等
+  /// upsert 一条气泡立即渲染，再做后台增量对账——「点开即见」，不必等网络。
+  static void Function(Map<String, dynamic> data)? onOpenChat;
 
   /// 测试注入口（2026-12-02）：非空时 [show] 直接委托给它，不再走插件。
   /// 单测用它记录调用（标题/正文/deliveryId）断言后台横幅行为。
@@ -200,7 +201,7 @@ class LocalNotificationService {
         props: const <String, Object>{"surface": "notification"});
     // 点通知只负责把用户带回对话界面（2026-12-03 用户定调）：这条内容已经在
     // 对话流里，动作按钮也挂在气泡上，不再额外弹底部半屏页。
-    onOpenChat?.call();
+    onOpenChat?.call(data);
   }
 
   static Future<void> show({
@@ -208,6 +209,9 @@ class LocalNotificationService {
     required String body,
     String? deliveryId,
     String? intentId,
+    /// 对话气泡的稳定 messageId（2026-12-09）：点通知时按它在本地幂等
+    /// upsert 一条气泡立即渲染，随后增量 WAL 对账补全结构化内容。
+    String? messageId,
     List<NotifyAction> actions = const <NotifyAction>[],
     // 「为什么是现在」一句话（§3.10，服务端 explainTiming 产出）：进通知的
     // 副题行（subText），同一条 proactive 渠道、不新建渠道；缺省不带不动通知形态。
@@ -310,6 +314,7 @@ class LocalNotificationService {
     final Map<String, dynamic> payloadMap = <String, dynamic>{
       if (deliveryId != null && deliveryId.isNotEmpty) "deliveryId": deliveryId,
       if (intentId != null && intentId.isNotEmpty) "intentId": intentId,
+      if (messageId != null && messageId.isNotEmpty) "messageId": messageId,
       // 标题/正文一起进载荷：NotificationResponse 只回传 payload，拿不到通知
       // 本身的 title/body；点开时按 deliveryId 回传 outcome、按该载荷回到对话。
       "title": title,

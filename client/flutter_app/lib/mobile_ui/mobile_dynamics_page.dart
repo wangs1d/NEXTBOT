@@ -53,9 +53,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   bool _pinsTouched = false;
   Set<String> _autoExcluded = <String>{};
 
-  /// 手机数据同步完成（如刚授权短信）→ 静默重拉，短信卡立即出现，
-  /// 不必等用户手动切 tab 或下一次 30 分钟定时同步。
+  /// 手机数据同步完成（如刚授权短信）→ 静默重拉，短信卡立即出现。
   WsBusSubscription? _phoneDataSub;
+
+  /// WS 连接态：断线期间 dynamics.updated 可能丢失，重连成功后补拉一次对账。
+  WsBusSubscription? _wsStateSub;
+  bool _wsSawDisconnect = false;
 
   /// 空闲静默刷新：最后一次交互后静置一段时间才重拉（不打扰阅读/拖拽）。
   Timer? _idleRefreshTimer;
@@ -91,12 +94,31 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         unawaited(_load(silent: true));
       },
     );
+    // 重连对账（push + reconcile 的标准兜底）：断线期间的事件是丢的，
+    // 连接恢复后静默补拉一次。首次连接的补投只更新状态，不重复请求。
+    _wsStateSub = WsEventRouter.instance.subscribe(
+      module: "mobile_dynamics.connection",
+      types: const <String>{"ws_connected", "ws_disconnected"},
+      onEvent: (Map<String, dynamic> event) {
+        final String type = event["type"]?.toString() ?? "";
+        if (type == "ws_disconnected") {
+          _wsSawDisconnect = true;
+          return;
+        }
+        if (type == "ws_connected" && _wsSawDisconnect) {
+          _wsSawDisconnect = false;
+          if (!mounted) return;
+          unawaited(_load(silent: true));
+        }
+      },
+    );
   }
 
   @override
   void dispose() {
     _idleRefreshTimer?.cancel();
     _phoneDataSub?.cancel();
+    _wsStateSub?.cancel();
     _dragPause.dispose();
     _slotDrag.dispose();
     super.dispose();
