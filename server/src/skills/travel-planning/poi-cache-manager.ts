@@ -61,7 +61,7 @@ export interface RawPOI {
   city?: string;
   /** 行政区划编码（高德 adcode） */
   adcode?: string;
-  /** 数据源标记（amap / amap-around / knowledge / fsq / osm …） */
+  /** 数据源标记（amap / amap-around / knowledge / wikidata / osm …） */
   source?: string;
   rating?: number;
   tags?: string[];

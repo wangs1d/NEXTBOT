@@ -560,9 +560,10 @@ import { registerFeeder } from "../proactivity/sensors/kernel.js";
 import type { ScreenFocusKind, Signal } from "../proactivity/sensors/types.js";
 import { ScreenFocusSensor } from "../rhythm/sensors/screen-focus-sensor.js";
 // 外部信源收编（2026-10-10）：邮件/日历/财务 → ProactiveSensor 适配器
-import { MailSensor } from "../proactivity/sensors/mail-sensor.js";
+import { buildMailSignal } from "../proactivity/sensors/mail-signal.js";
 import { IcsSensor } from "../proactivity/sensors/ics-sensor.js";
 import { FinanceSensor } from "../proactivity/sensors/finance-sensor.js";
+import { PhoneDataFallbackSensor } from "../proactivity/sensors/phone-data-fallback-sensor.js";
 import { SourceStore, sourceStoreRoot } from "../proactivity/source-store.js";
 import { ArbiterV2, interruptCost } from "../proactivity/arbiter-v2.js";
 import { ReachDecisionService } from "../proactivity/reach-decision-service.js";
@@ -1430,7 +1431,16 @@ export async function createAppServices(
    */
   const pushTodayBoardRef: { current: ((actorId: string) => void) | null } = { current: null };
 
+  /**
+   * 日程传感器唤醒（2026-12-10 定稿：事件驱动为主 + 24h 低频兜底）。
+   * sensorKernel 在装配后段才创建，这里晚绑定；任务一变就唤醒传感器立即采集，
+   * 不必等 24h 兜底窗口。所有变更口径已由 setTaskChangeHandler 统一覆盖。
+   */
+  const wakeScheduleSensorRef: { current: (() => void) | null } = { current: null };
+
   scheduleTaskService.setTaskChangeHandler(async (action, task) => {
+    // 事件驱动：日程任何变更立即唤醒传感器重采（新建/改期秒级进世界板，临会提醒不漏）
+    wakeScheduleSensorRef.current?.();
     notifyScheduleTasksChanged(
       wsConnectionRegistry,
       action === "deleted"
@@ -5858,6 +5868,8 @@ export async function createAppServices(
   });
   const sensorKernel = proactivitySensors.kernel;
   const scheduleSensor = proactivitySensors.scheduleSensor;
+  // 绑定日程变更唤醒钩子（handler 在前段已注册，kernel 此刻才就绪）
+  wakeScheduleSensorRef.current = () => { sensorKernel.wake(scheduleSensor.id); };
   const goalFeeder = proactivitySensors.goalFeeder;
   /** 入站消息 feeder（MessageHub onInbound 推送） */
   const messageFeeder = proactivitySensors.messageFeeder;
@@ -5867,6 +5879,16 @@ export async function createAppServices(
   // 屏幕状态条件化信号源：内核 signals 日志（落盘持久，重启不丢；最近 600 条覆盖数日窗口）
   screenSignalSourceRef = () => sensorKernel.recentLog(600);
   proactivitySensors.start();
+  // 单源回退开关（原定义在邮件/ICS/财务传感器注册处，2026-12-10 随邮件 feeder 前移）
+  const sensorFabricDisabled = (name: string) => process.env[`SENSOR_FABRIC_${name}`] === "0";
+  // 邮件内容流 feeder（2026-12-10 统一收编，替代 MailSensor 轮询回放）：MailWatch
+  // onNewMessage（IDLE 实时 + IMAP 轮询补拉共用 handleIncoming，每封恰好一次）在
+  // 票务识别后 emit → 信号桥 → 情报链 + SourceStore。实时性严格更优（同步分发，
+  // 无 2~15min 轮询延迟）；「轮询兜底」由 MailWatch 自身的 IMAP 轮询承担。
+  // 单源回退：SENSOR_FABRIC_MAIL=0 不注册，邮件不进传感层（历史开关语义保留）。
+  const emitMailWatch = sensorFabricDisabled("MAIL")
+    ? null
+    : registerFeeder(sensorKernel, "mail_watch", "mail");
 
   // 天气一行话缓存（30min 刷新，按 actor 分桶）：规则 tick 按用户读自己的那一行，
   // 多租户下不能共用"最近交互用户"的天气。只刷新 24h 内有交互的用户，避免云端
@@ -6718,7 +6740,7 @@ export async function createAppServices(
     // 邮件链即使填了授权码也会「running=true 但空转」（2026-10-01 补接线）。
     // cfg 由 service 每轮传入（含运行时 applyPass 设置的授权码）。
     clientFactory: (cfg) => createImapflowClient(cfg),
-    onNewMessage: (mail) => {
+    onNewMessage: (mail, classification) => {
       // 财务实时入账：账单/支付类邮件直接喂给财务抽取链路（fire-and-forget，
       // 失败只记日志不打断盯梢；是否真有交易由 ingestText 的 LLM 抽取如实判断）
       if (isBillRelatedMail({ from: mail.from, subject: mail.subject, text: mail.textSnippet ?? "" })) {
@@ -6752,19 +6774,15 @@ export async function createAppServices(
         } catch (e) {
           app.log.warn(`[mail-watch] 票务邮件日程提取失败（忽略）: ${e instanceof Error ? e.message : String(e)}`);
         }
-        // 非营销邮件统一交情报链路：模型自己判断这件邮件值不值得说、什么时候说。
-        // 票务已由日程桥接管时跳过当场提醒（按事件时间排），邮件本身仍进 message-hub。
-        if (suppressMailInterrupt(ticketReport)) return;
-        intelService.ingestMail({
-          actorId: mail.actorId,
-          subject: mail.subject,
-          textSnippet: mail.textSnippet,
-          from: mail.from,
-          date: mail.date,
-          ...(mail.messageId || mail.uid !== undefined
-            ? { messageId: mail.messageId ?? `uid:${mail.uid}` }
-            : {}),
-        });
+        // 邮件情报入口统一收编（2026-12-10）：不再直调 intelService.ingestMail，与
+        // 短信/通话一样走「内核 feeder → 信号桥 → 情报链」唯一链路（闸口/去重/
+        // 墓碑/统一管道全共用）。票务已由日程桥接管的邮件仍进 SourceStore 检索，
+        // 但带 intelSkip 免进情报判断——提醒由日程策略层按事件时间排，防两头说。
+        emitMailWatch?.(
+          buildMailSignal(mail, classification.importance, {
+            intelSkip: suppressMailInterrupt(ticketReport),
+          }),
+        );
       })();
       // 动态页事件驱动刷新：IDLE 收到的新邮件已落 sourceStore，广播后客户端立即重拉，
       // 不再依赖页面 2 分钟空闲刷新。广播失败不影响邮件处理主链路。
@@ -7152,10 +7170,6 @@ export async function createAppServices(
   // 顺嘴搭车出口接入共享发现层（2026-10-19 二期）：取货织入时也走同一道 composeBeforeOpen
   // （读走同主题他人发现并预留，不拼旁注）+ 取走即说出地结算预留。晚绑定：hub 早于 discovery 构造。
   proactivityHub.setDiscovery(discovery);
-  const sensorFabricDisabled = (name: string) => process.env[`SENSOR_FABRIC_${name}`] === "0";
-  if (!sensorFabricDisabled("MAIL")) {
-    sensorKernel.register(new MailSensor({ fetchNewSince: (since) => mailWatch.fetchNewSince(since) }));
-  }
   if (!sensorFabricDisabled("ICS")) {
     sensorKernel.register(new IcsSensor({ fetchEventsSince: (since) => icsSubscriptionService.fetchEventsSince(since) }));
   }
@@ -7171,6 +7185,17 @@ export async function createAppServices(
             .map((a) => a.actorId);
         },
       ),
+    );
+  }
+  // 手机授权源 24h 低频兜底（2026-12-10）：事件驱动（phone.data.changed / 上线
+  // onSync）为主，这里只兜底事件丢失/重启场景。触发的是与事件驱动同一个
+  // syncKind 入口 → SourceStore → feeder → 信号桥 → 情报链，无旁路、无双投。
+  if (!sensorFabricDisabled("PHONE_FALLBACK")) {
+    sensorKernel.register(
+      new PhoneDataFallbackSensor({
+        syncKind: (actorId, kind) => phoneDataService.syncKind(actorId, kind),
+        onlineActorIds: () => phoneBridgeCoordinator.onlineActorIds(),
+      }),
     );
   }
   // 内核 → SourceStore：所有信号（内线 + 外线）统一汇聚进"自己的数据库"
@@ -7416,6 +7441,8 @@ export async function createAppServices(
   async function pushWithChatMirror(input: PushInput): Promise<PushAttemptResult> {
     const result = await proactivePushService.push(input);
     if (!result.ok) return result;
+    // 幂等命中（同一件事已推过）→ 正文上一次已经写过线程/WAL，这里绝不重复落。
+    if (result.deduped) return result;
     if (
       input.skipChatMirror ||
       input.silent ||
@@ -8240,6 +8267,11 @@ export async function createAppServices(
     submit: (p) => proactivePipeline.submitProposal(p),
     review: (prompt, actorId) => completeProactiveReview(prompt, actorId),
     revision: proactiveMemoryRevision,
+    // 评审成稿真正投递后写回 intel 墓碑（Muse 范式的说出即结算）。此前批量评审
+    // 只把面板条目标成 batched，投递成功不写墓碑→同一事件重来时反复评审反复推送。
+    onDelivered: (entryIds, message) => {
+      intelService.markReviewedDelivered(entryIds, message);
+    },
     eligible: (p) => {
       if (!isProactiveEvidenceAllowed(p) || proactivitySuppressionStore.isSuppressed(p.actorId, p.kind, p.summary).suppressed) return false;
       if (p.source === "pulse_schedule" && p.detail?.taskId) {

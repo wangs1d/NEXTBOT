@@ -58,6 +58,7 @@ import type { WatchTaskStore } from "./branches/watch-tasks.js";
 import type { ExternalChatProvider } from "../external-model/index.js";
 import type { ProactiveProposal } from "./pipeline-types.js";
 import { isPulseTaskCandidate } from "./agent-pulse.js";
+import { firstDisplayCopy } from "../services/reminder-copy.js";
 
 // ── 依赖契约 ──────────────────────────────────────────────────────────────
 
@@ -124,11 +125,10 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
       return scheduleTasks
         .listTasksBySession(actorId)
         .filter((t) => t.status !== "cancelled")
-        // 展示名回退：提醒类任务多由工具建，只有 shortTitle/description（title 为空）。
-        // 此前只取 title，主动性审阅拿到的是「18:00 」这种无事项的空行，只能从最近
-        // 对话里猜事项，于是编出了「六点整健身和游泳撞一块了」（2026-11-01）。
+        // 展示名回退统一走 reminder-copy 的清洗口：占位词（undefined/null）视为缺失，
+        // 避免日程信号把「undefined」当成事项喂给评审模型（2026-12-10 根修）。
         .map((t) => ({
-          title: (t.title || t.shortTitle || t.reminderMessage || t.description || "").trim(),
+          title: firstDisplayCopy(t.title, t.shortTitle, t.reminderMessage, t.description) ?? "",
           runAt: t.nextRunAt ?? t.runAt,
         }))
         .filter((t) => {
@@ -154,8 +154,6 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
       const dayStart = new Date(now);
       dayStart.setHours(0, 0, 0, 0);
       const horizon = now + 24 * 3600_000;
-      const pick = (v: string | null | undefined): string =>
-        (v ?? "").trim();
       return scheduleTasks
         .listTasksBySession(actorId, {
           from: dayStart.toISOString(),
@@ -167,7 +165,7 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
           const single = t.recurrence === "none" && !t.cronExpression;
           // 单次任务用原始计划时刻（runAt 不随完成变化）；周期用下一次实例
           const at = Date.parse(single ? t.runAt : (t.nextRunAt ?? t.runAt));
-          const title = pick(t.title) || pick(t.shortTitle) || pick(t.description);
+          const title = firstDisplayCopy(t.title, t.shortTitle, t.description);
           if (!title || !Number.isFinite(at) || at < dayStart.getTime() || at > horizon) return null;
           return {
             taskId: t.taskId,

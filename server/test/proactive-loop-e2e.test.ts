@@ -10,7 +10,7 @@ import { AgentPulseService } from "../src/proactivity/agent-pulse.js";
 import { buildSharedContext, presenceText } from "../src/proactivity/context-snapshot.js";
 import { intelTierFor } from "../src/proactivity/intel/intel-tier.js";
 import { IcsSensor } from "../src/proactivity/sensors/ics-sensor.js";
-import { MailSensor } from "../src/proactivity/sensors/mail-sensor.js";
+import { buildMailSignal } from "../src/proactivity/sensors/mail-signal.js";
 import { SourceStore } from "../src/proactivity/source-store.js";
 import type { ProactiveProposal } from "../src/proactivity/pipeline-types.js";
 
@@ -22,22 +22,18 @@ test("e2e：机票邮件 + 日历行程 → 一条事件；pulse 带着同一份
   try {
     const store = new SourceStore({ dataPath: dir, nowFn: () => T0, disablePersist: true, env: {} });
 
-    // ① 真实适配器产出信号（只有 IMAP/ICS 读口是桩）
-    const mail = new MailSensor({
-      fetchNewSince: () => [
-        {
-          uid: 9001,
-          importance: "high",
-          mail: {
-            actorId: "u1",
-            from: "携程 <trip@ctrip.com>",
-            subject: "机票行程确认 CA1234 12月30日 北京-三亚",
-            date: new Date(T0).toISOString(),
-            textSnippet: "12月30日 CA1234 北京-三亚，值机请提前 2 小时",
-          },
-        },
-      ],
-    });
+    // ① 真实信号构造（2026-12-10 统一收编：MailWatch onNewMessage → buildMailSignal）
+    const mailSignal = buildMailSignal(
+      {
+        actorId: "u1",
+        from: "携程 <trip@ctrip.com>",
+        subject: "机票行程确认 CA1234 12月30日 北京-三亚",
+        date: new Date(T0).toISOString(),
+        textSnippet: "12月30日 CA1234 北京-三亚，值机请提前 2 小时",
+        uid: 9001,
+      },
+      "high",
+    );
     const ics = new IcsSensor({
       fetchEventsSince: () => [
         {
@@ -51,7 +47,7 @@ test("e2e：机票邮件 + 日历行程 → 一条事件；pulse 带着同一份
         },
       ],
     });
-    store.feedAll(mail.collect(0));
+    store.feedAll([mailSignal]);
     store.feedAll(ics.collect(0));
 
     // ② 跨源汇聚：一件事只存一条，来源都在 refs 里

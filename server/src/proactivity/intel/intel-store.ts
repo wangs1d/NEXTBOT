@@ -215,6 +215,30 @@ export class IntelStore {
     return e;
   }
 
+  /**
+   * 评审车道投递成功回执：把本批采用的 intel 条目按「已说」结算。
+   * enqueueFinding 移交时只标 batched（注释见 markHandedOff：移交≠投递），不写墓碑、
+   * 不删面板；若投递后不在这里补上，同一事件在服务重启/指纹 LRU 淘汰后重来时，
+   * ingest 的墓碑检查会被「条目仍在面板」短路，version+1 打回 new → 再评审 → 再推送。
+   * 这是 Muse「说出即从面板删除、只留 history + tombstone」在评审车道上的对应实现。
+   */
+  markReviewedDelivered(ids: readonly string[], message: string, at = this.nowFn()): number {
+    let settled = 0;
+    for (const id of ids) {
+      const e = this.items.get(id);
+      if (!e) continue;
+      this.pushHistory({
+        id: e.id, eventKey: e.eventKey, actorId: e.actorId, source: e.source,
+        brief: e.brief, message, at,
+      });
+      this.pushTombstone({ eventKey: e.eventKey, topic: e.brief, message, at });
+      this.items.delete(id);
+      settled += 1;
+    }
+    if (settled) this.flush();
+    return settled;
+  }
+
   /** 用户已经回应（工具侧显式确认或后续对话证实），已发未确认可以关闭 */
   acknowledge(id: string): boolean {
     const e = this.items.get(id);

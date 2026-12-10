@@ -51,6 +51,13 @@ if (-not $SkipPackage) {
   $packList = @(
     'package.json', 'package-lock.json',
     'server/dist', 'server/package.json', 'server/config', 'server/.env', 'server/public',
+    # server/data/travel-knowledge：旅行知识库种子（坐标表/目的地/POI 兜底）。
+    # 2026-12-10 马尔代夫事故根因之一：清单从未带过它，线上四份 JSON 全空载 →
+    # 已知坐标表失效 → 高德把「马尔代夫」解析到河北，POI 全错。
+    'server/data/travel-knowledge',
+    # server/data/geo：国内国家多边形边界（Natural Earth 10m 抽取，约 280KB）。
+    # 国内外分流已改为多边形点包含判定，漏打包会回落到矩形围栏（边界地带不严谨）。
+    'server/data/geo',
     # server/web：运行期读取的自包含网页（webpay 收银台、叫车卡 3D 地图 picker.html）。
     # 路由按 serverRoot()/web/ 读文件，不随 dist 编译——漏打包线上就是 404。
     'server/web',

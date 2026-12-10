@@ -17,15 +17,15 @@
 //       → wsConnectionRegistry.trySend(ScheduleReminderFired)  ← 生产：create-app-services.ts:1019
 //       → 离线则转管道离线必达（create-app-services.ts:1044 / 6017）          ← 真实提醒用户
 //
-// 并行支路：同一封邮件也进统一采集库 + 世界板（MailSensor → SensorKernel → SourceStore/WorldBoard）。
+// 并行支路：同一封邮件也进统一采集库 + 世界板（mail_watch feeder → SensorKernel → SourceStore/WorldBoard）。
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { MailSensor } from "../src/proactivity/sensors/mail-sensor.js";
-import { SensorKernel } from "../src/proactivity/sensors/kernel.js";
+import { SensorKernel, registerFeeder } from "../src/proactivity/sensors/kernel.js";
+import { buildMailSignal } from "../src/proactivity/sensors/mail-signal.js";
 import { SourceStore } from "../src/proactivity/source-store.js";
 import { WorldBoard, bridgeSensorKernelToBoard } from "../src/proactivity/world-board.js";
 import type { ProactiveIntent } from "../src/proactivity/proactivity-types.js";
@@ -117,14 +117,20 @@ function makeHarness() {
     now: () => new Date(clock.t),
   });
 
-  // 并行支路：统一采集库 + 世界板（生产：SENSOR_FABRIC_MAIL 注册 + 两条 onSignal 订阅）
+  // 并行支路：统一采集库 + 世界板（生产：mail_watch feeder 注册 + 两条 onSignal 订阅）
   const board = new WorldBoard({ nowFn: () => clock.t });
   const kernel = new SensorKernel({ dataPath: dir, nowFn: () => clock.t, disablePersist: true });
   const store = new SourceStore({ dataPath: dir, nowFn: () => clock.t, disablePersist: true });
   bridgeSensorKernelToBoard(kernel, board, ACTOR);
   kernel.onSignal((s) => store.feed(s));
   const mailRows: MailRow[] = [];
-  kernel.register(new MailSensor({ fetchNewSince: () => mailRows }));
+  /** 生产同款 feeder 路径：MailWatch onNewMessage 在票务识别后 emit（2026-12-10 统一收编） */
+  const emitMail = registerFeeder(kernel, "mail_watch", "mail");
+  const flushMailRows = () => {
+    for (const row of mailRows.splice(0)) {
+      emitMail(buildMailSignal({ ...row.mail, uid: row.uid }, row.importance));
+    }
+  };
 
   return {
     dir,
@@ -139,6 +145,7 @@ function makeHarness() {
     store,
     kernel,
     mailRows,
+    flushMailRows,
     setOnline: (v: boolean) => {
       wsOnline = v;
     },
@@ -286,7 +293,7 @@ test("T5 并行支路：邮件的 mail 信号同时进统一库与世界板", as
       },
       importance: "high",
     });
-    await h.kernel.pollOnce();
+    h.flushMailRows();
 
     assert.equal(h.store.stats().streams.mail, 1, `邮件应进统一库：${JSON.stringify(h.store.stats().streams)}`);
     const unread = h.board.read<unknown[]>(ACTOR, "current", "unreadRecent");

@@ -292,3 +292,119 @@ test("Intel 原始来源按用户隔离：同事件只合并本人，无独立 j
   assert.equal(service.store.get(a.id)?.version, 1);
   assert.deepEqual(batches, ["a", "b"]);
 });
+
+test("评审投递成功写回 intel 墓碑：同一事件重来不再入板不再推送", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "intel-review-dedup-"));
+  const clock = { value: T0 };
+  const enqueued: string[] = [];
+  let evaluator!: BriefingEvaluator;
+  const intel = new IntelService({
+    dataPath: dir, nowFn: () => clock.value, autoTicker: false, batchDelayMs: 60_000,
+    presence: { getPresence: () => "active" }, inConversation: () => false, actors: () => [],
+    judge: async () => { throw new Error("unexpected judge"); },
+    compose: async () => { throw new Error("unexpected compose"); },
+    deliver: async () => { throw new Error("unexpected deliver"); },
+    enqueueFinding: (entry) => {
+      enqueued.push(entry.id);
+      evaluator.intakeProposal({
+        proposalId: `intel:${entry.id}:${entry.version}`, actorId: entry.actorId, kind: "intel",
+        tier: "social", importance: "medium", dedupKey: `intel:${entry.id}`,
+        sourceKey: `intel:${entry.id}`, sourceVersion: entry.version,
+        title: entry.raw.title, summary: entry.detail || entry.brief, evidence: entry.refs,
+        createdAt: entry.receivedAt, originAt: entry.receivedAt, source: "intel_service",
+      });
+      return true;
+    },
+  });
+  evaluator = new BriefingEvaluator({
+    now: () => clock.value, windowMsOf: () => 0,
+    revision: () => "v1",
+    context: async () => ({ revision: "v1", memories: [], current: {} }),
+    submit: (p) => {
+      // 模拟统一管道投递成功 → onReviewReceipt → receipt
+      evaluator.receipt(p, "delivered");
+      return { proposal: p, verdict: "delivered", reasonChain: [] };
+    },
+    review: async (prompt) => {
+      const input = JSON.parse(prompt.split("\n").at(-1)!) as { findings: Array<{ id: string }> };
+      const used = input.findings.map((f) => f.id);
+      return JSON.stringify({
+        message: used.length ? "王哥，会议改到明天下午三点。" : "",
+        usedFindingIds: used, usedMemoryIds: [],
+        dispositions: Object.fromEntries(input.findings.map((f) => [f.id, "selected"])),
+      });
+    },
+    onDelivered: (ids, message) => { intel.markReviewedDelivered(ids, message); },
+  });
+  t.after(async () => { intel.stop(); await evaluator.stop(); rmSync(dir, { recursive: true, force: true }); });
+
+  const raw = { actorId: "u1", source: "email", externalId: "evt-1", title: "会议变更", text: "会议改到明天三点" };
+  const first = intel.ingest(raw)!;
+  assert.ok(first);
+  await intel.evaluate("u1");
+  assert.deepEqual(enqueued, [first.id]);
+  assert.equal(intel.store.get(first.id)?.state, "batched");
+
+  await evaluator.flush(clock.value);
+  // 投递成功回执后：intel 条目移出面板、写历史与墓碑（Muse 范式）
+  assert.equal(intel.store.get(first.id), undefined);
+  assert.equal(intel.store.historyFor().length, 1);
+  assert.ok(intel.store.wasSaid(first.eventKey));
+
+  // 同一事件重来：入口墓碑直接挡住，不再入板、不再评审推送
+  assert.equal(intel.ingest(raw), null);
+  await intel.evaluate("u1");
+  assert.deepEqual(enqueued, [first.id]);
+});
+
+test("评审推送键锚定事实源：跨实例/新批次重新评审同一事件仍得同一 dedupKey", async (t) => {
+  // 缺口回归：batch.id 是 randomUUID，若推送键用它，进程重启卡在投递与回执之间、
+  // 或墓碑回写失败后同事件重评审，会生成新键 → 系统推送账本挡不住 → 重复弹窗。
+  // 现在键锚在 used finding id 上（同一 sourceKey+version 跨实例恒定）。
+  const dir = mkdtempSync(join(tmpdir(), "review-key-stable-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const submitted: string[] = [];
+
+  // 两次独立实例模拟「重启后新批次」：同一 sourceKey+version → finding id 相同
+  for (let round = 0; round < 2; round++) {
+    const clock = { value: T0 };
+    const evaluator = new BriefingEvaluator({
+      path: join(dir, `briefings-${round}.json`), now: () => clock.value, windowMsOf: () => 0,
+      revision: () => "v1", context: async () => ({ revision: "v1", memories: [], current: {} }),
+      submit: (p) => { submitted.push(p.dedupKey); return { proposal: p, verdict: "delivered", reasonChain: [] }; },
+      review: async (prompt) => {
+        const input = JSON.parse(prompt.split("\n").at(-1)!) as { findings: Array<{ id: string }> };
+        return JSON.stringify({
+          message: "王哥，会议改到明天下午三点。",
+          usedFindingIds: input.findings.map((f) => f.id), usedMemoryIds: [],
+          dispositions: Object.fromEntries(input.findings.map((f) => [f.id, "selected"])),
+        });
+      },
+    });
+    evaluator.intakeProposal(fact({ dedupKey: "mail:stable-1", sourceKey: "mail:stable-1", sourceVersion: 1 }));
+    await evaluator.flush(clock.value);
+    await evaluator.stop();
+  }
+
+  assert.equal(submitted.length, 2);
+  assert.equal(submitted[0], submitted[1], "同事实源跨实例评审须得同一推送键，账本才能挡住重复弹窗");
+  assert.match(submitted[0]!, /^review:u1:/);
+
+  // 事实合法更新（新 version）→ finding id 变 → 键变，必须允许再推（不能误挡新进展）
+  const clock3 = { value: T0 };
+  const ev3 = new BriefingEvaluator({
+    path: join(dir, "briefings-3.json"), now: () => clock3.value, windowMsOf: () => 0,
+    revision: () => "v1", context: async () => ({ revision: "v1", memories: [], current: {} }),
+    submit: (p) => { submitted.push(p.dedupKey); return { proposal: p, verdict: "delivered", reasonChain: [] }; },
+    review: async (prompt) => {
+      const input = JSON.parse(prompt.split("\n").at(-1)!) as { findings: Array<{ id: string }> };
+      return JSON.stringify({ message: "会议改到周六",
+        usedFindingIds: input.findings.map((f) => f.id), usedMemoryIds: [],
+        dispositions: Object.fromEntries(input.findings.map((f) => [f.id, "selected"])) });
+    },
+  });
+  ev3.intakeProposal(fact({ dedupKey: "mail:stable-1", sourceKey: "mail:stable-1", sourceVersion: 2, summary: "会议改到周六" }));
+  await ev3.flush(clock3.value); await ev3.stop();
+  assert.equal(submitted.length, 3);
+  assert.notEqual(submitted[2], submitted[0], "事实更新须得新键，允许再推");
+});

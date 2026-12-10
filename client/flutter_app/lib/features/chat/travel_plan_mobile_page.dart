@@ -1,17 +1,22 @@
 import "dart:async" show Timer, unawaited;
 import "dart:convert";
+import "dart:io" show Platform;
 import "dart:math" as math;
 import "dart:ui" show PathMetric;
 
+import "package:flutter/foundation.dart" show Factory, kIsWeb;
+import "package:flutter/gestures.dart";
 import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 import "package:flutter_map/flutter_map.dart";
 import "package:http/http.dart" as http;
 import "package:latlong2/latlong.dart" as ll;
 import "package:url_launcher/url_launcher.dart";
+import "package:webview_flutter/webview_flutter.dart";
 import "../../core/services/nb_http.dart";
 
 import "../../core/config/api_config.dart";
+import "../../core/config/media_url.dart";
 import "media_disk_cache.dart";
 import "travel_ask_launcher.dart";
 import "travel_plan_models.dart";
@@ -446,6 +451,10 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
     // 现在 initState 即把全部实拍/封面推进磁盘缓存（有界并发落盘），
     // 渲染端统一走 CachedMediaImage：首次进入边下边看，再次进入秒开。
     _warmPlanImages(_plan);
+    // 底图预加载（2026-12-10）：接入服务端统一预热入口 /travel-basemap/warm
+    // （与桌面行程页、规划完成时同一条链路）。进页即把矢量瓦片/卫星/3D 地形
+    // 落进服务端磁盘缓存，点开地图时不再等冷启动；失败静默不影响行程。
+    unawaited(_warmBasemap(_plan));
     if (_hasPlanId) {
       // 进度恢复（跨端共享「已走/当前站」）
       unawaited(_restoreProgress());
@@ -466,6 +475,38 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
       for (final TravelPlanDay day in plan.days)
         for (final TravelDayEntry e in day.entries) ...e.images,
     ]);
+  }
+
+  /// 底图预热：只发坐标，不发整份载荷（与 desktop.html warmBasemap 同口径）。
+  /// 服务端把城市级矢量瓦片、POI 周边卫星瓦片与 3D 地形高程写进本地缓存。
+  Future<void> _warmBasemap(TravelPlanData plan) async {
+    final List<Map<String, double>> pois = <Map<String, double>>[
+      for (final TravelPlanDay day in plan.days)
+        for (final TravelDayEntry e in day.entries)
+          if (e.latitude != null && e.longitude != null)
+            <String, double>{
+              "latitude": e.latitude!,
+              "longitude": e.longitude!,
+            },
+    ];
+    final double? clat = plan.centerLatitude;
+    final double? clng = plan.centerLongitude;
+    if (pois.isEmpty && (clat == null || clng == null)) return;
+    try {
+      await NbHttp.post(
+        Uri.parse("${ApiConfig.httpBase}/travel-basemap/warm"),
+        headers: const <String, String>{"content-type": "application/json"},
+        body: jsonEncode(<String, dynamic>{
+          if (clat != null && clng != null)
+            "center": <String, double>{"latitude": clat, "longitude": clng},
+          "days": <Map<String, dynamic>>[
+            <String, dynamic>{"entries": pois.take(40).toList()},
+          ],
+        }),
+      ).timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // 预热失败不影响行程主链路
+    }
   }
 
   @override
@@ -972,6 +1013,8 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
                       dayName: widget.plan.title.isEmpty
                           ? _curDay.name
                           : widget.plan.title,
+                      planId: _plan.planId,
+                      day: _day,
                       stops: _curDay.stops,
                       cur: _safeCur,
                       active: _mapOpen,
@@ -1960,6 +2003,8 @@ class _SheetRow extends StatelessWidget {
 class _RouteMapOverlay extends StatefulWidget {
   const _RouteMapOverlay({
     required this.dayName,
+    required this.planId,
+    required this.day,
     required this.stops,
     required this.cur,
     required this.active,
@@ -1969,6 +2014,13 @@ class _RouteMapOverlay extends StatefulWidget {
   });
 
   final String dayName;
+
+  /// 服务端行程 id：非空且移动端时地图走 WebView 3D（/travel-map/mobile?mapOnly=1）
+  final String planId;
+
+  /// 当前天序号：内嵌 3D 页按它落到对应天
+  final int day;
+
   final List<_Stop> stops;
   final int cur;
 
@@ -2123,6 +2175,8 @@ class _RouteMapOverlayState extends State<_RouteMapOverlay>
                 // 坐标不足 → 手绘画布（环形兜底），不把假布局画在真地图上。
                 child: _hasRealGeo
                     ? _RealMapPane(
+                        planId: widget.planId,
+                        day: widget.day,
                         stops: widget.stops,
                         cur: widget.cur,
                         onPick: widget.onPick,
@@ -2233,8 +2287,71 @@ class _RouteMapOverlayState extends State<_RouteMapOverlay>
 ///   `{z}/{y}/{x}` 路径顺序天然对齐，服务端无需为手机端做任何改动）。
 ///
 /// 至少两站带真实坐标才有意义；坐标不足时调用方回落手绘画布。
-class _RealMapPane extends StatelessWidget {
+/// 地图面板入口（2026-12-10）：移动端 + 服务端行程 id 时走 WebView 3D
+/// （/travel-map/mobile?mapOnly=1，MapLibre 俯仰 50° + DEM 地形 + 楼体，
+/// 与桌面端同一份底图/路线数据）；WebView 不可用或页面 12s 未就绪时回落
+/// 下方 [_FlutterMapPane]（flutter_map 2D，离线也可用）。
+class _RealMapPane extends StatefulWidget {
   const _RealMapPane({
+    required this.planId,
+    required this.day,
+    required this.stops,
+    required this.cur,
+    required this.onPick,
+    this.restaurants = const <RouteRestaurantPoi>[],
+    this.selectedRestaurant,
+    this.onPickRestaurant,
+  });
+
+  final String planId;
+  final int day;
+  final List<_Stop> stops;
+  final int cur;
+  final ValueChanged<int> onPick;
+  final List<RouteRestaurantPoi> restaurants;
+  final int? selectedRestaurant;
+  final ValueChanged<int?>? onPickRestaurant;
+
+  @override
+  State<_RealMapPane> createState() => _RealMapPaneState();
+}
+
+class _RealMapPaneState extends State<_RealMapPane> {
+  /// WebView 失败一次后本页不再重试，避免每次重建都白等 12s。
+  bool _webFailed = false;
+
+  bool get _useWeb =>
+      !_webFailed &&
+      widget.planId.isNotEmpty &&
+      !kIsWeb &&
+      (Platform.isAndroid || Platform.isIOS);
+
+  @override
+  Widget build(BuildContext context) {
+    if (_useWeb) {
+      return _TravelMap3dWebView(
+        planId: widget.planId,
+        day: widget.day,
+        cur: widget.cur,
+        onPick: widget.onPick,
+        onFailed: () {
+          if (mounted) setState(() => _webFailed = true);
+        },
+      );
+    }
+    return _FlutterMapPane(
+      stops: widget.stops,
+      cur: widget.cur,
+      onPick: widget.onPick,
+      restaurants: widget.restaurants,
+      selectedRestaurant: widget.selectedRestaurant,
+      onPickRestaurant: widget.onPickRestaurant,
+    );
+  }
+}
+
+class _FlutterMapPane extends StatelessWidget {
+  const _FlutterMapPane({
     required this.stops,
     required this.cur,
     required this.onPick,
@@ -2390,6 +2507,197 @@ class _RealMapPane extends StatelessWidget {
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 行程地图 3D（WebView 内嵌服务端 /travel-map/mobile?mapOnly=1）。
+///
+/// 与叫车卡 RideMap3dView 同一套降级契约：12s 内页面未回 planLoaded 或
+/// WebView 不可用 → onFailed（父层回落 flutter_map 2D），绝不把灰屏留在页面上。
+/// 桥协议（页面 → Flutter，window.TravelMapBridge）：
+///   {event:"planLoaded",days}                       行程已载入（页面已切到 ?day=）
+///   {event:"mapReady"}                              MapLibre 首帧完成（3D 成立）
+///   {event:"pickStop",index}                        点站点标记（原生切站）
+class _TravelMap3dWebView extends StatefulWidget {
+  const _TravelMap3dWebView({
+    required this.planId,
+    required this.day,
+    required this.cur,
+    required this.onPick,
+    required this.onFailed,
+  });
+
+  final String planId;
+  final int day;
+  final int cur;
+  final ValueChanged<int> onPick;
+  final VoidCallback onFailed;
+
+  @override
+  State<_TravelMap3dWebView> createState() => _TravelMap3dWebViewState();
+}
+
+class _TravelMap3dWebViewState extends State<_TravelMap3dWebView> {
+  static const Duration _readyTimeout = Duration(seconds: 12);
+
+  WebViewController? _web;
+  Timer? _watchdog;
+  bool _ready = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TravelMap3dWebView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.planId != widget.planId) {
+      _start();
+      return;
+    }
+    if (_ready && (oldWidget.day != widget.day || oldWidget.cur != widget.cur)) {
+      _syncView();
+    }
+  }
+
+  @override
+  void dispose() {
+    _watchdog?.cancel();
+    super.dispose();
+  }
+
+  void _fail() {
+    if (_failed || !mounted) return;
+    _failed = true;
+    _watchdog?.cancel();
+    widget.onFailed();
+  }
+
+  void _start() {
+    _watchdog?.cancel();
+    _ready = false;
+    _watchdog = Timer(_readyTimeout, () {
+      if (!_ready) {
+        debugPrint("[TravelMap3d] ${_readyTimeout.inSeconds}s 内未就绪，回落 flutter_map");
+        _fail();
+      }
+    });
+    final String url = MediaUrl.webViewPageUrl(
+      "${ApiConfig.httpBase}/travel-map/mobile",
+      query: <String, String>{
+        "planId": widget.planId,
+        "mapOnly": "1",
+        "day": "${widget.day}",
+      },
+    );
+    final WebViewController web = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(_T.screen)
+      ..addJavaScriptChannel(
+        "TravelMapBridge",
+        onMessageReceived: (JavaScriptMessage message) =>
+            _onBridge(message.message),
+      )
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onNavigationRequest: (NavigationRequest request) =>
+              _allowNavigation(request.url)
+                  ? NavigationDecision.navigate
+                  : NavigationDecision.prevent,
+        ),
+      )
+      ..loadRequest(Uri.parse(url));
+    _web = web;
+  }
+
+  /// 地图页只允许本站资源（底图瓦片走 /travel-basemap 同源代理）
+  bool _allowNavigation(String raw) {
+    if (raw == "about:blank" || raw.isEmpty) return true;
+    final Uri? uri = Uri.tryParse(raw);
+    if (uri == null) return false;
+    if (uri.scheme == "data" || uri.scheme == "blob") return true;
+    final Uri? base = Uri.tryParse(ApiConfig.httpBase);
+    return base != null && uri.host == base.host;
+  }
+
+  void _onBridge(String raw) {
+    if (!mounted) return;
+    Map<String, dynamic> msg;
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      msg = <String, dynamic>{
+        for (final MapEntry<Object?, Object?> e in decoded.entries)
+          e.key.toString(): e.value,
+      };
+    } catch (_) {
+      return;
+    }
+    switch (msg["event"]) {
+      case "planLoaded":
+        _watchdog?.cancel();
+        if (!_ready) setState(() => _ready = true);
+        _syncView();
+        break;
+      case "mapReady":
+        debugPrint("[TravelMap3d] MapLibre ready（3D 底图已挂载）");
+        break;
+      case "pickStop":
+        final int? i =
+            msg["index"] is num ? (msg["index"] as num).toInt() : null;
+        if (i != null) widget.onPick(i);
+        break;
+    }
+  }
+
+  /// 原生侧天/站变化 → 页面同步（showDay 会重置到首站，随后 focusStop 纠正）
+  void _syncView() {
+    final WebViewController? web = _web;
+    if (web == null || !_ready) return;
+    unawaited(web.runJavaScript(
+      "window.__travelPanel && window.__travelPanel.showDay(${widget.day});"
+      "window.__travelPanel && window.__travelPanel.focusStop(${widget.cur});",
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final WebViewController? web = _web;
+    if (web == null || _failed) return const ColoredBox(color: _T.screen);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          AnimatedOpacity(
+            opacity: _ready ? 1 : 0,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            child: WebViewWidget(
+              controller: web,
+              // 地图要自己吃拖动/双指缩放/旋转手势，不能被外层滚动接管
+              gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
+                Factory<OneSequenceGestureRecognizer>(
+                    () => EagerGestureRecognizer()),
+              },
+            ),
+          ),
+          if (!_ready)
+            const ColoredBox(
+              color: _T.screen,
+              child: Center(
+                child: Text(
+                  "正在加载 3D 地图…",
+                  style: TextStyle(fontSize: 11, color: _T.t3),
+                ),
+              ),
+            ),
         ],
       ),
     );

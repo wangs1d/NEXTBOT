@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -223,6 +223,67 @@ test("placeholder copy (undefined/null/NaN) is treated as missing at the write g
   });
 });
 
+test("placeholder description is dropped at the write gate", async () => {
+  await withTempScheduleFile(async (service) => {
+    const task = await service.createTask({
+      sessionId: "session-placeholder-description",
+      description: "undefined",
+      kind: "reminder",
+      runAt: "2099-01-02T09:00:00",
+      recurrence: "none",
+      timezone: "Asia/Shanghai",
+    });
+    assert.equal(task.description, "");
+  });
+});
+
+test("legacy placeholder copy in persisted tasks is sanitized on load and written back", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-task-legacy-"));
+  const prev = process.env.SCHEDULE_TASKS_FILE;
+  const filePath = join(dir, "schedule-tasks.json");
+  process.env.SCHEDULE_TASKS_FILE = filePath;
+  try {
+    await writeFile(
+      filePath,
+      JSON.stringify({
+        tasks: [
+          {
+            taskId: "legacy-placeholder",
+            sessionId: "session-legacy",
+            title: "undefined",
+            shortTitle: "null",
+            description: "NaN",
+            reminderMessage: "undefined",
+            kind: "reminder",
+            recurrence: "none",
+            timezone: "Asia/Shanghai",
+            runAt: "2099-01-01T09:00:00.000Z",
+            nextRunAt: "2099-01-01T09:00:00.000Z",
+          },
+        ],
+        runs: [],
+      }),
+      "utf8",
+    );
+    const service = new ScheduleTaskService();
+    await service.load();
+    const task = service.getTask("legacy-placeholder");
+    assert.ok(task);
+    assert.equal(task.title, undefined);
+    assert.equal(task.shortTitle, undefined);
+    assert.equal(task.description, "");
+    assert.equal(task.reminderMessage, undefined);
+
+    const persisted = JSON.parse(await readFile(filePath, "utf8"));
+    assert.equal("title" in persisted.tasks[0], false);
+    assert.equal(persisted.tasks[0].description, "");
+  } finally {
+    if (prev == null) delete process.env.SCHEDULE_TASKS_FILE;
+    else process.env.SCHEDULE_TASKS_FILE = prev;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("keeps clean friendly copy and non-manual source copy untouched", async () => {
   await withTempScheduleFile(async (service) => {
     const task = await service.createTask({
@@ -369,4 +430,29 @@ test("listTaskViewsBySession expands every occurrence in window (cron except Mon
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("updateTask 写入占位词不覆盖原展示文案", async () => {
+  await withTempScheduleFile(async (service) => {
+    const task = await service.createTask({
+      sessionId: "session-placeholder",
+      title: "牙医复诊",
+      description: "牙医复诊",
+      kind: "reminder",
+      runAt: "2099-01-01T08:30:00",
+      recurrence: "none",
+      timezone: "Asia/Shanghai",
+      reminderMessage: "牙医复诊",
+    });
+    const updated = await service.updateTask(task.taskId, {
+      title: "undefined",
+      shortTitle: "null",
+      description: "undefined",
+      reminderMessage: "NaN",
+    });
+    assert.equal(updated.title, "牙医复诊");
+    assert.equal(updated.shortTitle, undefined);
+    assert.equal(updated.description, "牙医复诊");
+    assert.equal(updated.reminderMessage, "牙医复诊");
+  });
 });

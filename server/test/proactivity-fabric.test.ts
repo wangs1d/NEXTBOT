@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { SensorKernel, registerFeeder } from "../src/proactivity/sensors/kernel.js";
-import { ScheduleSensor } from "../src/proactivity/sensors/schedule-sensor.js";
+import { ScheduleSensor, SCHEDULE_POLL_MS } from "../src/proactivity/sensors/schedule-sensor.js";
 import { WorldBoard } from "../src/proactivity/world-board.js";
 import { MappingExecutor, type AttentionEvent } from "../src/proactivity/mapping-executor.js";
 import { buildBoardRules } from "../src/proactivity/mapping-rules.js";
@@ -97,6 +97,43 @@ test("ScheduleSensor: 只在 24h 日程集变化时产出，nextEventMin 可读"
   // 日程变了：产出
   task.runAt += 3600_000;
   assert.equal(sensor.collect(0).length, 1);
+});
+
+test("ScheduleSensor: 定时兜底间隔为 24h（事件驱动唤醒为主，不再 5min 空转）", () => {
+  // 2026-12-10 定稿：日程变更走 setTaskChangeHandler → kernel.wake 立即采集，
+  // 定时轮询只兜底唤醒漏掉的场景，间隔必须是 24h 量级而非分钟级。
+  const configured = Number(process.env.SCHEDULE_SCAN_INTERVAL_MS);
+  const expected = configured > 0 ? configured : 24 * 3600_000;
+  assert.equal(SCHEDULE_POLL_MS, expected);
+  assert.ok(SCHEDULE_POLL_MS >= 3600_000, "兜底间隔不得短于 1 小时");
+  const sensor = new ScheduleSensor({ listTasks: () => [] });
+  assert.equal(sensor.pollIntervalMs, expected);
+});
+
+test("ScheduleSensor: 标题为空/占位词不产出 undefined 信号，回退链生效", () => {
+  const clock = new MockClock();
+  const base = { runAt: clock.t + 30 * 60_000, status: "active", sessionId: "u@x" };
+  const dirty = new ScheduleSensor({
+    listTasks: () => [
+      { ...base, taskId: "a", title: undefined, shortTitle: undefined, reminderMessage: "undefined", description: "undefined" },
+      { ...base, taskId: "b", title: "undefined" },
+    ] as never[],
+    nowFn: () => clock.t,
+  });
+  const dirtySignals = dirty.collect(0);
+  assert.equal(dirtySignals.length, 0);
+  assert.equal(dirty.latest(), null);
+
+  const fallback = new ScheduleSensor({
+    listTasks: () => [
+      { ...base, taskId: "c", title: "undefined", shortTitle: "牙医复诊" },
+    ] as never[],
+    nowFn: () => clock.t,
+  });
+  const [signal] = fallback.collect(0);
+  assert.equal(signal?.delta?.includes("undefined"), false);
+  assert.match(signal?.delta ?? "", /牙医复诊/);
+  assert.equal((signal?.payload as { nextTitle?: string } | undefined)?.nextTitle, "牙医复诊");
 });
 
 // ─── L2 状态板 + 映射规则 ───

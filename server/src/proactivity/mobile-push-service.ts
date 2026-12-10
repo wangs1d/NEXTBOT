@@ -11,9 +11,11 @@
 //
 // 设备 token 注册表：data/proactivity/push-tokens.json（客户端启动时经
 // POST /api/proactivity/push/register 上报 actorId + provider + token）。
+import { dirname, join } from "node:path";
 import { readJson, writeJson } from "./persist-file.js";
 import { notificationIdFor } from "./notification-id.js";
 import type { ClientActionIntent } from "./action-intent-service.js";
+import { PushDeliveryLedger, pushDedupeKey } from "./push-delivery-ledger.js";
 
 export type PushInput = {
   actorId: string;
@@ -84,7 +86,8 @@ export function buildNotificationClickIntent(input: PushInput): string {
   return `intent://push#Intent;scheme=nextbot;package=${pkg};${extras.join(";")};end`;
 }
 
-export type PushAttemptResult = { ok: boolean; provider: string; reason?: string };
+/** deduped=true 表示被幂等账本短路、没有真的打厂商通道（调用方据此跳过镜像写穿）。 */
+export type PushAttemptResult = { ok: boolean; provider: string; reason?: string; deduped?: boolean };
 
 export type PushTarget = { provider: string; token?: string };
 
@@ -526,14 +529,33 @@ export class HuaweiPushProvider implements PushProvider {
 
 type PersistedTokens = Record<string, PushTokenEntry[]>;
 
-export type MobilePushDeps = { registryPath: string; env?: NodeJS.ProcessEnv; providers?: PushProvider[] };
+export type MobilePushDeps = {
+  registryPath: string;
+  env?: NodeJS.ProcessEnv;
+  providers?: PushProvider[];
+  /** 推送幂等账本落盘路径；缺省同目录下 push-delivery-ledger.json */
+  dedupePath?: string;
+  dedupeTtlMs?: number;
+  now?: () => number;
+};
 
 export class MobilePushService {
   private readonly providers: PushProvider[];
   private readonly tokens: Map<string, PushTokenEntry[]> = new Map();
+  private readonly ledger: PushDeliveryLedger;
+  /** 同语义键的并发 push 合并到同一在途 Promise，防「同键两个并发各推一次」。 */
+  private readonly inFlight = new Map<string, Promise<PushAttemptResult>>();
   private dirty = false;
 
   constructor(private readonly deps: MobilePushDeps) {
+    const dedupePath =
+      deps.dedupePath ??
+      join(dirname(deps.registryPath), "push-delivery-ledger.json");
+    this.ledger = new PushDeliveryLedger({
+      statePath: dedupePath,
+      ttlMs: deps.dedupeTtlMs,
+      now: deps.now,
+    });
     // 极光 2026-10-15 短暂重接后再次移除（用户定调）：小米厂商通道需应用上架 +
     // 企业开发者账号，当前不具备。JPushProvider 类保留仅供参考，不再进激活列表。
     const envProviders = [HuaweiPushProvider.fromEnv(deps.env), BarkProvider.fromEnv(deps.env), WebhookPushProvider.fromEnv(deps.env)].filter(
@@ -625,6 +647,11 @@ export class MobilePushService {
     return [...this.tokens.entries()];
   }
 
+  /** 幂等账本在账条目数（诊断：核对同一件事是否已被判重、不会二次推送）。 */
+  dedupeSize(): number {
+    return this.ledger.size();
+  }
+
   /** 该 actor 是否有可用推送通道（存在注册条目 且 对应 provider 已配置） */
   hasChannel(actorId: string): boolean {
     return this.listByActor(actorId).some((e) => this.providers.some((p) => p.name === e.provider && p.isConfigured()));
@@ -634,8 +661,30 @@ export class MobilePushService {
     return this.providers.filter((p) => p.isConfigured()).map((p) => p.name);
   }
 
-  /** 推送到该 actor 的全部设备：按注册条目逐个尝试，任一成功即止 */
+  /**
+   * 推送到该 actor 的全部设备：按注册条目逐个尝试，任一成功即止。
+   *
+   * 幂等汇聚点（2026-12-10）：所有系统推送出口都过这里，按 stableKey ?? deliveryId
+   * 去重——推过的语义键直接短路，不再打厂商通道（双弹窗的根因就是这层零去重）。
+   *   - 只在受理成功后记账，失败不记 → 保留退避重试语义；
+   *   - 同键并发合并到同一在途 Promise → 两次同时到达也只推一次；
+   *   - 判重返回 deduped=true，调用方据此跳过对话镜像写穿（同一句不落两条）。
+   */
   async push(input: PushInput): Promise<PushAttemptResult> {
+    const key = pushDedupeKey(input);
+    if (this.ledger.wasPushed(key)) return { ok: true, provider: "dedup", deduped: true };
+    const running = this.inFlight.get(key);
+    if (running) return running;
+    const task = this.pushOnce(input, key);
+    this.inFlight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  private async pushOnce(input: PushInput, key: string): Promise<PushAttemptResult> {
     const entries = this.listByActor(input.actorId).filter((e) => this.providers.some((p) => p.name === e.provider && p.isConfigured()));
     if (entries.length === 0) return { ok: false, provider: "none", reason: "no_registered_token" };
     let lastReason = "all_failed";
@@ -643,7 +692,10 @@ export class MobilePushService {
       const provider = this.providers.find((p) => p.name === entry.provider)!;
       try {
         const result = await provider.push({ provider: entry.provider, token: entry.token }, input);
-        if (result.ok) return { ok: true, provider: provider.name };
+        if (result.ok) {
+          this.ledger.markPushed(key);
+          return { ok: true, provider: provider.name };
+        }
         lastReason = result.reason ?? "provider_failed";
       } catch (err) {
         lastReason = `${provider.name} 异常: ${err}`;

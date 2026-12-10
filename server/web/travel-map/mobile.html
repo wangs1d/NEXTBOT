@@ -50,6 +50,16 @@ img{display:block;width:100%;height:100%;object-fit:cover}
 #mapView{transform:translateX(100%);opacity:.4;z-index:40}
 #mapView.open{transform:none;opacity:1}
 
+/* ===== ?mapOnly=1：只留 3D 地图（Flutter 行程页 WebView 内嵌用） =====
+   原生页自带站点卡/时间轴，这里只供地图画布；关掉所有入口视图与浮层，
+   地图铺满，站点点击经 TravelMapBridge 回传原生（见 notifyNative）。 */
+body.map-only #home,body.map-only #detailView,body.map-only #sheet{display:none!important}
+body.map-only .app{max-width:none}
+body.map-only #mapView{transform:none!important;opacity:1;z-index:60}
+body.map-only .map-top,body.map-only .map-bottom{display:none!important}
+body.map-only .map-svg-wrap{margin:0;border-radius:0}
+body.map-only .empty{z-index:70}
+
 /* ===== 顶栏 ===== */
 .top{padding:calc(12px + env(safe-area-inset-top)) 24px 0;flex:0 0 auto}
 .top-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -943,6 +953,7 @@ function tryMapRender(items) {
       $('mapAttrib').textContent = '© OpenStreetMap · OpenFreeMap · 地形 AW3D30 (JAXA)';
       if (PLAN) { renderMap(); if (state.view === 'detail') renderDetail(); }
       if (navSession) syncNavLeg();   // 页面重载恢复会话时，refreshNav 先于地图就绪 → 此处补画当前段
+      if (MAP_ONLY) notifyNative({ event: 'mapReady' });
     });
     MMAP.on('error', function () { /* 底图源抖动：静默，SVG 兜底已可见 */ });
     // 超时兜底：3.2s 未起来就固定回落 SVG，不再无限等待
@@ -1045,7 +1056,7 @@ function drawPlanLines(pts, geoms) {
       if (!real) missing++;
       feats.push({
         type: 'Feature', properties: { done: k < state.cur, real: real },
-        geometry: { type: 'LineString', coordinates: (real ? geoms[k] : [[pts[k].lng, pts[k].lat], [pts[k + 1].lng, pts[k + 1].lat]])
+        geometry: { type: 'LineString', coordinates: (real ? geoms[k] : [[pts[k].lng, pts[k].lat], [pts[k + 1].lng, pts[k + 1].lat]]) }
       });
     }
   }
@@ -1072,7 +1083,10 @@ function drawMapItems(items) {
     el.className = 'poi-m ' + (i === state.cur ? 'now' : (i < state.cur ? 'done' : ''));
     el.innerHTML = '<span class="p-dot">' + ((it.rest || it.kind === 'stay') ? '•' : num) + '</span>' +
       '<span class="p-l">' + esc(it.name.split(' · ')[0]) + '</span>';
-    el.addEventListener('click', function () { state.cur = i; render(); });
+    el.addEventListener('click', function () {
+      state.cur = i; render();
+      if (MAP_ONLY) notifyNative({ event: 'pickStop', index: i });
+    });
     MKRS.push(new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat([it.loc.lng, it.loc.lat]).addTo(MMAP));
     bounds.extend([it.loc.lng, it.loc.lat]);
   });
@@ -1336,6 +1350,24 @@ function notifyHost(payload) {
       return;
     }
   } catch (e) { /* 浏览器形态：无宿主，纯本地 */ }
+}
+
+/* ══════════════════ 仅地图模式 + 原生桥（?mapOnly=1） ══════════════════
+   Flutter 行程页（_TravelMap3dWebView）内嵌本页时只取 3D 地图画布：
+   - 原生页自带时间轴/站点卡，本页隐藏首页/详情/抽屉，地图铺满；
+   - 就绪与站点点击经 TravelMapBridge 回传原生（浏览器直开时静默）。 */
+var MAP_ONLY = /[?&]mapOnly=1/.test(location.search);
+var MAP_ONLY_DAY = (function () {
+  var m = /[?&]day=(\d+)/.exec(location.search);
+  return m ? +m[1] : null;
+})();
+function notifyNative(payload) {
+  try {
+    if (window.TravelMapBridge && window.TravelMapBridge.postMessage) {
+      window.TravelMapBridge.postMessage(JSON.stringify(payload));
+      return;
+    }
+  } catch (e) { /* 无原生宿主 */ }
 }
 
 /* ══════════════════ 导航（页内 · 手机端通用导航能力，旅游规划首个使用方） ══════════════════
@@ -1629,6 +1661,15 @@ function applyPlan(raw, msg) {
   }
   render();
   if (state.view === 'detail') { $('detailView').classList.add('open'); renderDetail(); }
+  // 仅地图模式：原生页可能停在非首日（?day=），载入后直接落到对应天并铺满地图
+  if (MAP_ONLY) {
+    if (MAP_ONLY_DAY != null && MAP_ONLY_DAY < PLAN.days.length) {
+      state.day = MAP_ONLY_DAY;
+      render();
+    }
+    setView('map');
+    notifyNative({ event: 'planLoaded', days: PLAN.days.length });
+  }
   if (msg) {
     $('bubbleText').innerHTML = msg;
     $('bubble').classList.add('show');
@@ -1655,6 +1696,13 @@ window.__travelPanel = {
     try { if (MMAP && MMAP_STATE === 'ready') MMAP.flyTo({ center: [Number(lng), Number(lat)], zoom: zoom == null ? 16 : Number(zoom) }); } catch (e) { /* noop */ }
   },
   showDay: function (i) { state.day = clamp(Number(i) || 0, 0, PLAN ? PLAN.days.length - 1 : 0); state.cur = 0; render(); },
+  /** 原生侧切站（?mapOnly=1 内嵌）：只改当前站高亮，不跳详情 */
+  focusStop: function (i) {
+    if (!PLAN) return;
+    var n = curStops().length;
+    state.cur = clamp(Number(i) || 0, 0, Math.max(0, n - 1));
+    render();
+  },
   openStop: function (id) { var l = curStops().concat(curAlts()); for (var i = 0; i < l.length; i++) if (l[i].id === id) { state.cur = i; setView('detail'); return; } }
 };
 
@@ -1706,6 +1754,7 @@ function loadPlanById(id, attempt) {
 }
 
 (function boot() {
+  if (MAP_ONLY) document.body.classList.add('map-only');
   var pm = /[?&]planId=([A-Za-z0-9_-]+)/.exec(location.search);
   var m = /[?&]id=([A-Za-z0-9]+)/.exec(location.search);
   var hostMode = /[?&]host=1/.test(location.search);

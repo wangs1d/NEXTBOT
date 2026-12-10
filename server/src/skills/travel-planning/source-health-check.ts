@@ -1,20 +1,17 @@
 /**
  * 旅游 POI / 地理编码数据源启动自检（2026-10-27，根治「静默降级」类事故）。
  *
- * 根因复盘（10-15 → 10-27 事故链，为什么「之前是好的，现在问题扎堆」）：
- *   1. 10-15 大重构删除 Overpass、把国际 POI 实时性全部押在 Foursquare 上，
- *      但 FSQ_API_KEY 至今为空（当日档案原话「仅待用户配置对应API密钥即可上线
- *      实测」）——国际实时发现从那天起就没活过，所有国际行程一直在降级路径硬撑；
- *   2. 地理编码侧 Nominatim 大陆网络不可达，高德兜底会拿国内同名地点冒充国际
- *      地名（巴厘岛=西安小区）→ 10-26 污染事故；
- *   3. 10-26 出发地自动定位只做了被动读缓存，客户端没上报过就一直反问；
- *   4. 以上每次降级全是静默的：无 key 跳过、失败返回空、无任何启动期告警，
- *      问题积累一周到用户侧集中爆发。
- * 根治：启动时并行探活全部外部源 + 校验配置，一张健康表当场输出；缺配置/
- *   不可达大声告警并给修复指引。本模块只观测不干预请求链路行为。
+ * 当前数据源分工（2026-12-10 收敛）：
+ *   1. POI 国内：高德（AMAP_WEB_KEY）；
+ *   2. POI 国外：Wikidata 免 key（景点/酒店/餐厅/咖啡）；
+ *   3. 地理编码兜底：Nominatim（冷门国际地名；失败还有 Photon）。
+ * 历史上曾接过 OSM Overpass、Foursquare，均因镜像不可用/无法注册而下线。
+ *
+ * 为什么需要自检：以上每次降级如果是静默的（无 key 跳过、失败返回空、
+ * 无任何启动期告警），问题会积累到用户侧集中爆发。启动时并行探活全部
+ * 外部源 + 校验配置，一张健康表当场输出；缺配置/不可达大声告警并给修复
+ * 指引。本模块只观测不干预请求链路行为。
  */
-
-import { isFoursquareConfigured } from "./foursquare-service.js";
 
 type SourceStatus = "ok" | "degraded" | "down" | "unconfigured";
 
@@ -52,19 +49,6 @@ async function runTravelSourceHealthCheck(): Promise<SourceCheck[]> {
       return { name: "高德 AMap", role: "国内 POI + 国内地理编码", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `HTTP ${r.http} ${r.note}` };
     })(),
     (async (): Promise<SourceCheck> => {
-      if (!isFoursquareConfigured()) {
-        return {
-          name: "Foursquare",
-          role: "国际 POI 主源（含酒店/餐厅）",
-          status: "unconfigured",
-          detail: "FSQ_API_KEY 为空——10-15 上线以来一直未配置，国际实时发现从未生效",
-          fix: "https://developer.foursquare.com 免费注册取 key → server/.env 填 FSQ_API_KEY= → 重启",
-        };
-      }
-      const r = await probe("https://api.foursquare.com/v3/places/search?ll=35.68,139.65&limit=1", { Accept: "application/json", Authorization: (process.env.FSQ_API_KEY || "").trim() });
-      return { name: "Foursquare", role: "国际 POI 主源（含酒店/餐厅）", status: r.http === 401 || r.http === 403 ? "down" : r.ok ? "ok" : "degraded", detail: `HTTP ${r.http} ${r.note}${r.http === 401 ? "（key 无效或超额）" : ""}` };
-    })(),
-    (async (): Promise<SourceCheck> => {
       // wikimedia 对大陆网络时通时断（2026-10-27 实测：上午通、午间超时、傍晚通），
       // 与运行链路一致地重试一次，避免把网络波动误报成源挂了
       let r = await probe("https://query.wikidata.org/sparql?format=json&query=" + encodeURIComponent("ASK {}"), { Accept: "application/sparql-results+json" });
@@ -72,11 +56,7 @@ async function runTravelSourceHealthCheck(): Promise<SourceCheck[]> {
         await new Promise((res) => setTimeout(res, 1_200));
         r = await probe("https://query.wikidata.org/sparql?format=json&query=" + encodeURIComponent("ASK {}"), { Accept: "application/sparql-results+json" });
       }
-      return { name: "Wikidata", role: "国际景点免 key 实时发现", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `波动不可达（${r.note}）——运行链路会重试并自动降级知识库` };
-    })(),
-    (async (): Promise<SourceCheck> => {
-      const r = await probe("https://overpass-api.de/api/status");
-      return { name: "OSM Overpass", role: "国际 POI 免 key 兜底（酒店/餐厅）", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `不可达（${r.note}）——大陆网络常态，熔断后自动降级` };
+      return { name: "Wikidata", role: "国际 POI 免 key 实时发现（景点/酒店/餐厅）", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `波动不可达（${r.note}）——运行链路会重试并自动降级知识库` };
     })(),
     (async (): Promise<SourceCheck> => {
       const r = await probe("https://nominatim.openstreetmap.org/search?q=bali&format=json&limit=1");
@@ -106,11 +86,10 @@ export async function logTravelSourceHealth(): Promise<void> {
       console.log(`[travel-source-health] 数据源全部健康:\n${renderSourceHealthReport(checks)}`);
       return;
     }
-    const intlDead = bad.some((c) => c.name === "Foursquare" && c.status === "unconfigured") &&
-      bad.some((c) => c.name === "Wikidata" && c.status === "down");
+    const intlDead = bad.some((c) => c.name === "Wikidata" && c.status === "down");
     console.warn(
       `[travel-source-health] ${checks.length - bad.length}/${checks.length} 数据源健康，${bad.length} 项降级:\n${renderSourceHealthReport(checks)}` +
-        (intlDead ? "\n[travel-source-health] ⚠️ 国际实时 POI 链路整体失效，国际行程将降级知识库/报错——按上方修复指引配置后重启！" : ""),
+        (intlDead ? "\n[travel-source-health] ⚠️ 国际 POI 实时源不可达，国际行程将降级知识库/报错。" : ""),
     );
   } catch (err) {
     console.warn(`[travel-source-health] 自检失败（不影响服务）: ${err instanceof Error ? err.message : String(err)}`);

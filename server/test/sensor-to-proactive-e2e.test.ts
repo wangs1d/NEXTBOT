@@ -2,7 +2,7 @@
 //
 // 目的：验证用户要求的完整链路——「外部数据扫进统一数据库 → 再看是否需要主动发起对话」。
 // 本测试用**真实组件**串起生产同款接线（只用桩替代外部 IO）：
-//   桩读端口 → MailSensor / IcsSensor / FinanceSensor
+//   桩读端口 → mail feeder / IcsSensor / FinanceSensor
 //     → SensorKernel（调度/去重/水位/熔断）
 //     → bridgeSensorKernelToBoard（生产同款入板函数）+ SourceStore（统一库）
 //     → MappingExecutor + buildBoardRules（真实规则表）
@@ -25,8 +25,8 @@ import { ProactivePipeline } from "../src/proactivity/proactive-pipeline.js";
 import { SourceStore } from "../src/proactivity/source-store.js";
 import { FinanceSensor } from "../src/proactivity/sensors/finance-sensor.js";
 import { IcsSensor } from "../src/proactivity/sensors/ics-sensor.js";
-import { SensorKernel } from "../src/proactivity/sensors/kernel.js";
-import { MailSensor } from "../src/proactivity/sensors/mail-sensor.js";
+import { SensorKernel, registerFeeder } from "../src/proactivity/sensors/kernel.js";
+import { buildMailSignal } from "../src/proactivity/sensors/mail-signal.js";
 import { WorldBoard, bridgeSensorKernelToBoard } from "../src/proactivity/world-board.js";
 
 /** 固定时钟：14:00（避开静默时段与 digest/morning 节拍，便于断言单一来源） */
@@ -69,10 +69,13 @@ function makeHarness() {
   kernel.onSignal((s) => store.feed(s));
 
   // ── 外部信源桩（只替代 IO，形状与真实服务读端口一致）──
+  // 邮件走生产同款 feeder 路径（2026-12-10 统一收编）：push 行 → poll 时经
+  // kernel.emit("mail_watch", buildMailSignal(...)) 进内核（onNewMessage 同款）
   const mailRows: MailRow[] = [];
   const icsRows: IcsRow[] = [];
   const txRows: TxRow[] = [];
-  kernel.register(new MailSensor({ fetchNewSince: () => mailRows }));
+  // 邮件 feeder 槽位（生产同款，2026-12-10 统一收编）
+  const emitMail = registerFeeder(kernel, "mail_watch", "mail");
   kernel.register(new IcsSensor({ fetchEventsSince: () => icsRows }));
   kernel.register(new FinanceSensor({ getTransactions: () => txRows }, () => [ACTOR]));
 
@@ -149,6 +152,10 @@ function makeHarness() {
   });
 
   const poll = async () => {
+    // 邮件 feeder：MailWatch onNewMessage（生产）在票务识别后 emit；测试桩在 poll 时 flush
+    for (const row of mailRows.splice(0)) {
+      emitMail(buildMailSignal({ ...row.mail, uid: row.uid }, row.importance));
+    }
     await kernel.pollOnce();
   };
   const tick = () => executor.tickActor(ACTOR, clock.t);

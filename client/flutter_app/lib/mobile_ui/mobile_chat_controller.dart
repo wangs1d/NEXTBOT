@@ -1430,10 +1430,77 @@ class MobileChatController extends ChangeNotifier {
       _persist(m);
     }
 
+    // 历史补卡（2026-12-10）：本地已存在该轮用户消息时，旧实现直接 continue，
+    // 服务端 assistantText 里的卡片标记再也进不来。旁聊重启后本地若只存了
+    // 正文（旧版 replyBlocks 未落盘），卡片就永久消失。这里在「本地该轮没有
+    // 任何结构化卡块」时，把服务端卡标记补到末条助手正文并落盘。
+    final RegExp cardBlockRe =
+        RegExp(r"\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]");
+
+    List<ChatMessage> localTurnOf(ChatMessage anchor) {
+      final int start = target.indexWhere(
+        (m) => m.role == "user" && m.text.trim() == anchor.text.trim(),
+      );
+      if (start < 0) return const <ChatMessage>[];
+      int end = target.indexWhere((m) => m.role == "user", start + 1);
+      if (end < 0) end = target.length;
+      return target.sublist(start, end);
+    }
+
+    bool repairTurnCards(List<ChatMessage> turn) {
+      if (turn.isEmpty || turn.first.role != "user") return false;
+      final List<String> incomingBlocks = <String>[];
+      for (final ChatMessage m in turn) {
+        if (m.role != "assistant") continue;
+        for (final RegExpMatch match in cardBlockRe.allMatches(m.text)) {
+          final String block = match.group(0)?.trim() ?? "";
+          if (block.isNotEmpty) incomingBlocks.add(block);
+        }
+      }
+      if (incomingBlocks.isEmpty) return false;
+      final List<ChatMessage> localTurn = localTurnOf(turn.first);
+      final List<ChatMessage> localAssistants = localTurn
+          .where((m) => m.role == "assistant" && m.text.trim().isNotEmpty)
+          .toList();
+      if (localAssistants.isEmpty) {
+        // 本地只剩用户泡：整条助手回复（含卡）补插
+        bool inserted = false;
+        for (final ChatMessage m in turn) {
+          if (m.role != "assistant" || m.text.trim().isEmpty) continue;
+          insertByTimestamp(m);
+          inserted = true;
+        }
+        return inserted;
+      }
+      // 已有结构化卡块（信封/渲染/旧帧）说明卡没丢，不能重复补
+      final bool hasStructuredCards = localAssistants.any(
+        (m) =>
+            (m.envelopeBlocks?.isNotEmpty ?? false) ||
+            (m.replyBlocks?.isNotEmpty ?? false) ||
+            (m.renderBlocks?.isNotEmpty ?? false),
+      );
+      if (hasStructuredCards) return false;
+      final String localText = localAssistants.map((m) => m.text).join("\n");
+      final List<String> missing =
+          incomingBlocks.where((b) => !localText.contains(b)).toList();
+      if (missing.isEmpty) return false;
+      final ChatMessage last = localAssistants.last;
+      final int idx = target.indexWhere((m) => m.messageId == last.messageId);
+      if (idx < 0) return false;
+      final ChatMessage updated =
+          last.copyWith(text: "${last.text}\n\n${missing.join("\n\n")}");
+      target[idx] = updated;
+      _persist(updated);
+      return true;
+    }
+
     bool mutated = false;
     int insertedCount = 0;
     for (final List<ChatMessage> turn in turns) {
-      if (turnExistsLocally(turn)) continue;
+      if (turnExistsLocally(turn)) {
+        if (repairTurnCards(turn)) mutated = true;
+        continue;
+      }
       for (final ChatMessage m in turn) {
         if (m.role == "assistant" && assistantKnown(m)) continue;
         if (m.role == "assistant" && m.text.trim().isNotEmpty) {

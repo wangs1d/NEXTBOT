@@ -6,11 +6,10 @@
  * 数据流：
  *   用户输入 → 解析目的地/天数 → 查缓存 → 命中?直接返回 : 调POI源搜索→存缓存→返回
  *
- * API来源（2026-10-27：国际实时发现 Foursquare 优先 + Overpass 兜实时）：
+ * API来源：
  *   - 高德 v3 place/text: 国内 POI 搜索（景点/酒店/餐厅/咖啡茶馆，extensions=all 带实拍图）
- *   - Foursquare Places v3: 国际 POI 主源（按类别 ID 分池，rating 平台校验，需 FSQ_API_KEY）
- *   - OSM Overpass: 国际免 key 实时发现源（未配 FSQ key / 空结果时生效，见 overpass-service.ts）
- *   - Nominatim: 仅地理编码（地名→坐标）
+ *   - Wikidata: 国际 POI 免 key 实时源（景点/酒店/餐厅/咖啡，见 wikidata-service.ts）
+ *   - Nominatim / Photon: 仅地理编码（地名→坐标），不作为 POI 源
  *
  * 缓存：POICacheManager（文件持久化 + 内存加速，全局共享）
  */
@@ -21,9 +20,7 @@ import type { Coordinates, AgentTrace } from './types.js';
 import type { TravelPersona } from '../../services/user-personalization/user-personalization-service.js';
 import https from 'node:https';
 import { poiCache, type CacheEntry, type RawPOI } from './poi-cache-manager.js';
-import { searchFoursquarePois, isFoursquareConfigured } from './foursquare-service.js';
-import { searchOverpassPois } from './overpass-service.js';
-import { searchWikidataAttractions } from './wikidata-service.js';
+import { searchWikidataPois, lookupPlaceByLabel, isChinaCountryQid } from './wikidata-service.js';
 import { isPlausiblePoiName } from './poi-name-filter.js';
 import { pricingService, formatQuotePriceInfo, type MemberTier, type PriceQuote, type BoundPlatform, type PricingContext } from './pricing-service.js';
 import { travelMediaStore, type PoiMediaType } from './travel-media-store.js';
@@ -44,6 +41,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { WeatherService, type WeatherBrief } from '../../services/weather-service.js';
 import { amapDrivingRoute, amapWalkingRoute, isInChinaRoute } from '../../services/route-duration-service.js';
+import { isDomesticCoordinate } from '../../services/country-polygons.js';
 import { knowledgeBase } from './knowledge-base.js';
 import { extractDays, extractDestination, extractPreferences } from './intent-parser.js';
 import { addDaysISO, daysFromToday, isValidISODate, localTodayISO } from './travel-date.js';
@@ -490,7 +488,7 @@ export interface POISummary {
 // ======================== OpenStreetMap / 高德地图 配置 ========================
 
 // POI 名称可信度过滤（真实数据保证）：抽出至 poi-name-filter.ts，
-// 与 Overpass 实时发现源（overpass-service.ts）共用同一份黑名单。
+// 与各 POI 数据源共用同一份黑名单。
 
 /**
  * 配图查询限定词：给图搜补一个类型词（「同兴山庄 酒店」「黄鹤楼 景点」）。
@@ -614,9 +612,8 @@ const PHOTON_GEOCODE_BASE = 'https://photon.komoot.io/api';
 const GEOCODE_REQUEST_TIMEOUT_MS = 8000;
 const PHOTON_REQUEST_TIMEOUT_MS = 6000;
 // POI 源（2026-10-27 起）：国内 → 高德（AMAP_WEB_KEY）；
-// 国际 → Foursquare（FSQ_API_KEY）优先；未配 key / 空结果时：景点走 Wikidata
-// 免 key 实时发现（wikidata-service.ts，大陆网络实测可达），酒店/餐厅走 Overpass
-//（overpass-service.ts，大陆网络下镜像常挂，熔断后快速降级）；实时源全挂才
+// 国际 → Wikidata 免 key 实时发现（wikidata-service.ts，大陆网络实测可达），
+// 仅覆盖景点；酒店/餐厅无可靠免 key 源，由知识库兜底、缺失时如实为空；实时源全挂才
 // 回退知识库真实 POI，绝不合成占位。
 const USER_AGENT = 'TravelPlanner3D/1.0 (Educational Project)';
 
@@ -2728,10 +2725,24 @@ export class PlanningService {
 
     // Step 2: 根据国内外分流选择数据源。
     // 字符串关键词可能漏判地标名（「外滩」不在城市词表里），此时以高德已定位到
-    // 国内坐标为准——否则会拿高德中心点去搜 Foursquare/Overpass，整城结果跑偏。
-    const domestic =
-      isDomesticDestination(destName) ||
-      (geoResult.amap === true && isInChinaRoute(center.latitude, center.longitude));
+    // 国内坐标为准——否则会拿高德中心点去搜 Wikidata，整城结果跑偏。
+    // 反向铁律（2026-12-10 马尔代夫事故）：已知坐标表里明确是国外的目的地，
+    // 绝不能被高德的「同名国内地点」抢答成国内——高德把「马尔代夫」地理编码
+    // 到河北保定王快水库，结果整份行程排成灵山聚龙洞/北岳庙/虎山风景区。
+    const knownDest = knowledgeBase.findKnownCoordinates(destName);
+    const knownDestIsForeign = knownDest
+      ? !isInChinaRoute(knownDest.center.latitude, knownDest.center.longitude)
+      : false;
+    // 以「中心点是否落在国内」作为国内外主信号，而不是 Wikidata 的 P17：
+    // 中国直辖市/区县实体的 P17 常指向自身行政区（实测「上海市」→ Q13426199），
+    // 用国家 QID 会把国内城市误判成国外。中心点已由 QLever/高德解析并校验，
+    // 坐标归属是稳定、可验证的信号；已知坐标表只用来否决被误判的国外地名。
+    // 判定顺序（2026-12-10）：真实国家多边形（Natural Earth）优先，边界地带
+    // 比矩形围栏严谨；多边形数据缺失时才回落 GCJ 矩形围栏。
+    const polygonDomestic = isDomesticCoordinate(center.latitude, center.longitude);
+    const domestic = knownDestIsForeign
+      ? false
+      : (polygonDomestic ?? isInChinaRoute(center.latitude, center.longitude));
     let attractions: RawPOI[], hotels: RawPOI[], restaurants: RawPOI[];
 
     // 国外分支的知识库兜底可能在下方分支内置位，声明须在分支前
@@ -2745,29 +2756,7 @@ export class PlanningService {
       hotels = amapResult.hotels;
       restaurants = amapResult.restaurants;
 
-      // 高德无结果（key 缺失/接口异常）时降级到 Foursquare（全球覆盖，国内主干城市亦有数据）
-      if (attractions.length === 0 && hotels.length === 0 && restaurants.length === 0) {
-        console.warn(`[PlanningService] 高德无结果，尝试Foursquare降级...`);
-        const fsqResult = await this.searchWithFoursquare(center, destName);
-        attractions = fsqResult.attractions;
-        hotels = fsqResult.hotels;
-        restaurants = fsqResult.restaurants;
-      }
-    } else {
-      // ===== 国外：Foursquare Places API =====
-      console.log(`[PlanningService] 检测到国外目的地，使用Foursquare API`);
-      const fsqResult = await this.searchWithFoursquare(center, destName);
-      attractions = fsqResult.attractions;
-      hotels = fsqResult.hotels;
-      restaurants = fsqResult.restaurants;
-
-      // 国内冷门地名（泸沽湖/西江千户苗寨等）会被 domestic-keywords 漏判为
-      // 国际；Foursquare 无 key/无结果时才回落高德（能搜到即按国内处理）——
-      // 与 domestic 分支的「高德无结果降级 Foursquare」对称。
-      // 顺序铁律：知识库命中必须先于高德回落。高德只懂国内，若坐标已被
-      // 同名碰撞污染（「巴厘岛」geocode 到西安未央区同名小区，2026-10-26），
-      // 高德回落会把错误坐标周边的国内 POI 整批灌进国外目的地并落缓存；
-      // 知识库存的是真实国外 POI，命中即用、跳过高德。
+      // 高德无结果（key 缺失/接口异常）时降级到知识库真实 POI
       if (attractions.length === 0 && hotels.length === 0 && restaurants.length === 0) {
         const known = this.knownPoiFallback(destName);
         if (known) {
@@ -2775,8 +2764,37 @@ export class PlanningService {
           hotels = known.hotels;
           restaurants = known.restaurants;
           knowledgeFallback = true;
+        }
+      }
+    } else {
+      // ===== 国外：Wikidata 免 key 全品类（景点/酒店/餐厅） + 知识库兜底 =====
+      // 无 FSQ 后 Wikidata 是唯一免 key 的国外实时源；覆盖不均（马尔代夫餐厅
+      // 为 0），缺的类目由知识库兜底，仍没有就如实为空，不编造。
+      console.log(`[PlanningService] 检测到国外目的地，使用 Wikidata 免 key POI 源`);
+      const [a, h, r] = await Promise.all([
+        this.searchAttractions(center, destName),
+        this.searchHotels(center, destName),
+        this.searchRestaurants(center, destName),
+      ]);
+      attractions = a;
+      hotels = h;
+      restaurants = r;
+
+      // 国内冷门地名（泸沽湖/西江千户苗寨等）会被 domestic-keywords 漏判为
+      // 国际；Wikidata 无景点时才回落高德（能搜到即按国内处理）。
+      // 顺序铁律：知识库命中必须先于高德回落。高德只懂国内，若坐标已被
+      // 同名碰撞污染（「巴厘岛」geocode 到西安未央区同名小区，2026-10-26），
+      // 高德回落会把错误坐标周边的国内 POI 整批灌进国外目的地并落缓存；
+      // 知识库存的是真实国外 POI，命中即用、跳过高德。
+      if (attractions.length === 0) {
+        const known = this.knownPoiFallback(destName);
+        if (known) {
+          attractions = known.attractions;
+          hotels = known.hotels;
+          restaurants = known.restaurants;
+          knowledgeFallback = true;
         } else if (AMAP_KEY) {
-          console.warn(`[PlanningService] Foursquare 无结果且知识库未命中，回落高德搜索（可能是漏判的国内目的地）...`);
+          console.warn(`[PlanningService] Wikidata 无景点且知识库未命中，回落高德搜索（可能是漏判的国内目的地）...`);
           const amapResult = await this.searchWithAmap(center, destName);
           attractions = amapResult.attractions;
           hotels = amapResult.hotels;
@@ -2793,9 +2811,10 @@ export class PlanningService {
     const needHotels = 10;
     const needRestaurants = Math.min(24, dayCount * 2 + 4);
     if (
-      attractions.length < needAttractions ||
-      hotels.length < needHotels ||
-      restaurants.length < needRestaurants
+      !domestic &&
+      (attractions.length < needAttractions ||
+        hotels.length < needHotels ||
+        restaurants.length < needRestaurants)
     ) {
       const WIDE_RADIUS = 60000;
       const needAttr = attractions.length < needAttractions;
@@ -2829,7 +2848,7 @@ export class PlanningService {
 
     console.log(
       `[PlanningService] 搜索完成: 景点${attractions.length} 酒店${hotels.length} 餐厅${restaurants.length}` +
-      ` (数据源: ${domestic ? '高德' : 'Foursquare'})`
+      ` (数据源: ${domestic ? '高德' : 'Wikidata/知识库'})`
     );
 
     // Step 2.5: 类别缺口补齐（鲁棒性）：任一类别为空而知名库有该类别数据时，
@@ -2898,40 +2917,6 @@ export class PlanningService {
     const entry = poiCache.set(destName, { attractions, hotels, restaurants }, center);
 
     return entry;
-  }
-
-  /**
-   * 通过 Foursquare 搜索 POI（国外/备选数据源）
-   */
-  private async searchWithFoursquare(center: Coordinates, destName: string): Promise<{
-    attractions: RawPOI[];
-    hotels: RawPOI[];
-    restaurants: RawPOI[];
-  }> {
-    let [attractions, hotels, restaurants] = await Promise.all([
-      this.searchAttractions(center, destName),
-      this.searchHotels(center, destName),
-      this.searchRestaurants(center, destName),
-    ]);
-
-    // 空类别重试：接口存在瞬时 429/超时，单轮全挂时其余类别往往成功——
-    // 部分缺失的行程比全空更糟（Step 2.5 只兜全空场景）。
-    // 仅对空类别补一轮串行重试，非空类别不重复消耗 API 配额。
-    if (attractions.length === 0 || hotels.length === 0 || restaurants.length === 0) {
-      console.warn(
-        `[PlanningService] Foursquare 部分类别为空(景点${attractions.length}/酒店${hotels.length}/餐厅${restaurants.length})，空类别重试一轮...`,
-      );
-      const [a2, h2, r2] = await Promise.all([
-        attractions.length === 0 ? this.searchAttractions(center, destName) : Promise.resolve<RawPOI[]>([]),
-        hotels.length === 0 ? this.searchHotels(center, destName) : Promise.resolve<RawPOI[]>([]),
-        restaurants.length === 0 ? this.searchRestaurants(center, destName) : Promise.resolve<RawPOI[]>([]),
-      ]);
-      if (attractions.length === 0) attractions = a2;
-      if (hotels.length === 0) hotels = h2;
-      if (restaurants.length === 0) restaurants = r2;
-    }
-
-    return { attractions, hotels, restaurants };
   }
 
   /**
@@ -3101,7 +3086,7 @@ export class PlanningService {
   /**
    * Nominatim 地理编码：地名 → 经纬度
    */
-  private async geocode(query: string): Promise<{ center: Coordinates; displayName: string; amap?: boolean }> {
+  private async geocode(query: string): Promise<{ center: Coordinates; displayName: string; amap?: boolean; countryQid?: string }> {
     // 「外滩附近」这类带范围的写法先剥后缀，否则会被整串当成地名/城市名
     const cleanQuery = stripDestinationSuffix(query) || query;
     // 0. 本地已知坐标表最优先：人工校准的坐标比任何 geocoder 的首个命中可信，
@@ -3114,6 +3099,19 @@ export class PlanningService {
         `[OSM] 使用本地坐标: ${knownFirst.name} [${knownFirst.center.longitude}, ${knownFirst.center.latitude}]`,
       );
       return { center: knownFirst.center, displayName: knownFirst.name };
+    }
+
+    // 0.5 通用地名解析：QLever 的 Wikidata 标签索引（中/英 + 行政后缀变体）。
+    // 坐标表只是缓存，不再靠人工扩充来保证国外地名正确。明确属于国外的地名
+    // 直接采用 QLever 坐标，绝不再让高德按同名国内地点抢答（2026-12-10
+    // 「马尔代夫 → 河北王快水库」事故）。QLever 不可达时静默走原链路。
+    const gaz = await lookupPlaceByLabel(cleanQuery);
+    if (gaz?.countryQid && !isChinaCountryQid(gaz.countryQid)) {
+      console.log(
+        `[Geocode] QLever 地名命中: ${cleanQuery} → ${gaz.countryQid} ` +
+        `[${gaz.center.longitude}, ${gaz.center.latitude}]`,
+      );
+      return { center: gaz.center, displayName: cleanQuery, countryQid: gaz.countryQid };
     }
 
     // 高德地理编码其次（有 key 时）：国内网络下 Nominatim/Photon 都不稳，
@@ -3150,19 +3148,40 @@ export class PlanningService {
                 `[Geocode] 「${cleanQuery}」geocode=${lat.toFixed(4)},${lng.toFixed(4)} 与同名地标` +
                 `（${landmark.displayName}）相距过远，采用高德 POI 权威坐标`,
               );
-              return { ...landmark, amap: true };
+              return { ...landmark, amap: true, countryQid: gaz?.countryQid };
+            }
+            const amapCenter = { latitude: wgs.latitude, longitude: wgs.longitude };
+            // QLever 已给出国内坐标时，高德若偏出 300km 视为同名误命中，改用 QLever
+            if (gaz) {
+              const driftKm = this.haversineKm(
+                amapCenter.latitude,
+                amapCenter.longitude,
+                gaz.center.latitude,
+                gaz.center.longitude,
+              );
+              if (driftKm > 300) {
+                console.warn(
+                  `[Geocode] 「${cleanQuery}」高德与 QLever 相距 ${driftKm.toFixed(0)}km，采用 QLever 坐标`,
+                );
+                return { center: gaz.center, displayName: cleanQuery, countryQid: gaz.countryQid };
+              }
             }
             return {
-              center: { latitude: wgs.latitude, longitude: wgs.longitude },
+              center: amapCenter,
               displayName: j.geocodes?.[0]?.formatted_address ?? cleanQuery,
               amap: true,
+              countryQid: gaz?.countryQid,
             };
           }
         }
-        if (landmark) return { ...landmark, amap: true };
+        if (landmark) return { ...landmark, amap: true, countryQid: gaz?.countryQid };
       } catch (e) {
         console.warn('[Geocode] 高德地理编码失败(' + cleanQuery + '):', e instanceof Error ? e.message : String(e));
       }
+    }
+    // 高德不可用/无结果时，QLever 已解析出的国内坐标就是最可靠的锚点
+    if (gaz) {
+      return { center: gaz.center, displayName: cleanQuery, countryQid: gaz.countryQid };
     }
     // 提速优化：先查本地已知坐标表。命中则毫秒级返回，跳过 Nominatim 网络请求。
     // 绝大多数热门/常见目的地都命中本地表，首询可省掉最长 20s 的地理编码网络等待，
@@ -3425,78 +3444,56 @@ export class PlanningService {
     return knowledgeBase.findKnownCoordinates(query);
   }
 
-  // ======================== 国际 POI 实时发现（Foursquare 优先 + Wikidata/Overpass 兜实时） ========================
+  // ======================== 国际 POI 实时发现（Wikidata 免 key，全品类） ========================
 
   /**
-   * 国际目的地单类目实时发现：Foursquare（消费级数据，需 key）优先；
-   * 景点类在无 key / 空结果时走 Wikidata 免 key 实时发现（大陆网络实测可达，
-   * 见 wikidata-service.ts）；酒店/餐厅 Wikidata 无此类数据，直接 Overpass。
-   * 顺序铁律：实时源必须先于知识库——「景点先查清当地真有什么」，
+   * 国际 POI 实时发现：Wikidata 免 key（大陆网络实测可达，见 wikidata-service.ts）。
+   * 景点/酒店/餐厅/咖啡都走 P31 类目检索；覆盖不均但都是真实地点（马尔代夫
+   * 50km 内 40 家酒店、曼谷 628 家酒店/25 家餐厅），拿不到就如实为空。
+   * 顺序铁律：实时源必须先于知识库——「先查清当地真有什么」，
    * 知识库只兜实时源全挂的最后场景（2026-10-26 巴厘岛事故诉求）。
    */
   private async searchIntlPoi(
     center: Coordinates,
     kind: 'attraction' | 'hotel' | 'restaurant' | 'cafe',
     radius: number,
-    fsqLimit: number,
-    overpassLimit: number,
+    limit: number,
   ): Promise<RawPOI[]> {
-    if (isFoursquareConfigured()) {
-      try {
-        const fsq = await searchFoursquarePois(center, kind, radius, fsqLimit);
-        const filtered = fsq.filter(p => isPlausiblePoiName(p.name));
-        if (filtered.length > 0) return filtered;
-        console.warn(`[IntlPOI] Foursquare ${kind} 空结果，回落免 key 实时源…`);
-      } catch (err) {
-        console.warn(`[IntlPOI] Foursquare ${kind} 失败，回落免 key 实时源: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-    if (kind === 'attraction') {
-      const wd = await searchWikidataAttractions(center, Math.round(radius / 1000), overpassLimit);
-      if (wd.length > 0) return wd;
-      console.warn(`[IntlPOI] Wikidata 景点空结果，回落 Overpass…`);
-    }
-    return searchOverpassPois(center, kind, radius, overpassLimit);
+    const wd = await searchWikidataPois(center, kind, Math.round(radius / 1000), limit);
+    const maxLength = kind === 'hotel' ? 60 : kind === 'restaurant' ? 50 : 30;
+    return wd.filter(p => isPlausiblePoiName(p.name, { maxLength }));
   }
 
-  /**
-   * Foursquare 搜索景点（替代 Overpass：消费级场馆数据，名称/分类/照片经平台校验）
-   * 浅池口径与国内高德对齐（2026-10-15）：25 条覆盖 5 天 × intensive 4 景/天编排上限
-   */
+  /** 国际景点：Wikidata 免 key（30 条覆盖 5 天 × intensive 4 景/天编排上限） */
   private async searchAttractions(center: Coordinates, _cityHint: string, radius = 25000): Promise<RawPOI[]> {
-    return this.searchIntlPoi(center, 'attraction', radius, 25, 30);
+    return this.searchIntlPoi(center, 'attraction', radius, 30);
   }
 
-  /**
-   * Foursquare 搜索酒店（类别 19012 覆盖 Hotel 全型；民宿/客栈国际场景以类别名为准）
-   */
+  /** 国际酒店：Wikidata 免 key（12 条覆盖 5 晚住宿 + 去重余量） */
   private async searchHotels(center: Coordinates, _cityHint: string, radius = 25000): Promise<RawPOI[]> {
-    return this.searchIntlPoi(center, 'hotel', radius, 12, 14);
+    return this.searchIntlPoi(center, 'hotel', radius, 12);
   }
 
-  /**
-   * Foursquare 搜索餐厅（类别 13065 Restaurant；每天午+晚两餐 × 5 天 = 10 餐，20 个留去重余量）
-   */
+  /** 国际餐厅：Wikidata 免 key（每天午+晚两餐 × 5 天 = 10 餐，20 个留去重余量） */
   private async searchRestaurants(center: Coordinates, _cityHint: string, radius = 20000): Promise<RawPOI[]> {
-    return this.searchIntlPoi(center, 'restaurant', radius, 20, 24);
+    return this.searchIntlPoi(center, 'restaurant', radius, 20);
   }
 
-  /**
-   * Foursquare 搜索咖啡厅/茶座（茶歇/午休条目专用，见 buildDaysFast 茶歇编排）
-   */
+  /** 国际咖啡/茶座：Wikidata 免 key（覆盖很少，拿不到就走酒店/餐厅茶歇兜底） */
   private async searchCafes(center: Coordinates, radius = 15000): Promise<RawPOI[]> {
-    return this.searchIntlPoi(center, 'cafe', radius, 10, 10);
+    return this.searchIntlPoi(center, 'cafe', radius, 10);
   }
 
   /**
    * 茶歇候选池（国内外分流）：国内走高德咖啡/茶馆（050000 餐饮服务下），
-   * 国际走 Foursquare Coffee Shop。规划编排用，不进 POI 主缓存（量小、随行随搜）。
+   * 国际走 Wikidata 咖啡类目。规划编排用，不进 POI 主缓存（量小、随行随搜）。
    */
   private async searchCafePool(center: Coordinates, destName: string): Promise<RawPOI[]> {
     try {
       // 与主链路同口径：地标名（「外滩」）可能不在国内关键词表里，但中心点
       // 已落在国内时仍走高德，避免用国外源搜出一批无关咖啡馆
-      if (isDomesticDestination(destName) || isInChinaRoute(center.latitude, center.longitude)) {
+      const cafeDomestic = isDomesticCoordinate(center.latitude, center.longitude);
+      if (isDomesticDestination(destName) || (cafeDomestic ?? isInChinaRoute(center.latitude, center.longitude))) {
         // 与主链路同口径：地标名（「外滩」）可能不在国内关键词表里，但中心点
         // 已落在国内时仍走高德，避免用国外源搜出一批无关咖啡馆
         const cityHint = await this.resolveAmapCity(destName, center);

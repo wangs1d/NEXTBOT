@@ -2,8 +2,8 @@
  * POI 名称可信度过滤（真实数据保证）：
  * OSM/高德会返回大量非旅游 POI（事故多发段、公厕、停车场、收费站、施工段…），
  * 这类名称混进行程会直接毁掉整份规划的可信度。命中黑名单的一律丢弃。
- * 2026-10-27 从 travel-planning-service 抽出独立模块：Overpass 实时发现源
- * （overpass-service.ts）与主服务共用同一份黑名单，避免两处漂移。
+ * 2026-10-27 从 travel-planning-service 抽出独立模块：各 POI 数据源与主服务
+ * 共用同一份黑名单，避免多处漂移。
  */
 const POI_NAME_BLACKLIST = [
   '事故', '公厕', '厕所', '洗手间', '停车场', '收费站', '加油', '充电桩',
@@ -18,9 +18,15 @@ const POI_NAME_BLACKLIST = [
   '服务区', '养护站', '道班房', '门禁', '值班室',
 ];
 
-export function isPlausiblePoiName(name: string): boolean {
+export function isPlausiblePoiName(
+  name: string,
+  opts: { maxLength?: number } = {},
+): boolean {
   const n = (name || '').trim();
-  if (n.length < 2 || n.length > 30) return false;
+  // 酒店/国际连锁的全名经常超过 30 字符（如 SAii Lagoon Maldives, Curio
+  // Collection by Hilton），默认上限只服务于景点；调用方按类目放宽。
+  const maxLength = opts.maxLength ?? 30;
+  if (n.length < 2 || n.length > maxLength) return false;
   if (POI_NAME_BLACKLIST.some((bad) => n.includes(bad))) return false;
   // 纯数字/纯符号名（如「1号」「①」）对行程毫无意义
   if (!/[\u4e00-\u9fa5A-Za-z]/.test(n)) return false;

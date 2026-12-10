@@ -4,9 +4,20 @@
 // 与上次快照比对，变化才产出 Signal（payload.nextEventMin 供仲裁层直读）。
 // 零 LLM；临近日程的分档事件由评估器链（meeting_soon）承接，这里只管状态追踪。
 import type { ScheduleTaskRecord } from "../../services/schedule-task-service.js";
+import { firstDisplayCopy } from "../../services/reminder-copy.js";
 import type { ProactiveSensor, Signal } from "./types.js";
 
-export const SCHEDULE_POLL_MS = 5 * 60_000;
+/**
+ * 定时兜底间隔（2026-12-10 定稿）：日程扫描改为「事件驱动为主 + 低频兜底」。
+ * 日程增删改/完成/取消/实例例外/周期推进都会经 ScheduleTaskService 的
+ * setTaskChangeHandler → kernel.wake("schedule_upcoming") 立即唤醒采集；
+ * 这个 24h 间隔只兜底唤醒漏掉的场景（进程重启、数据文件被外部直改）。
+ * env SCHEDULE_SCAN_INTERVAL_MS 可覆写（>0 生效），便于灰度与测试。
+ */
+export const SCHEDULE_POLL_MS =
+  Number(process.env.SCHEDULE_SCAN_INTERVAL_MS) > 0
+    ? Number(process.env.SCHEDULE_SCAN_INTERVAL_MS)
+    : 24 * 3600_000;
 
 export type ScheduleSensorOptions = {
   listTasks: () => ScheduleTaskRecord[];
@@ -66,16 +77,26 @@ export class ScheduleSensor implements ProactiveSensor {
   }
 
   private collectGroup(actorId: string, tasks: ScheduleTaskRecord[], now: number): Signal | null {
-    const upcoming = tasks
+    const titled = tasks
       .map((t) => {
         // **重复任务（weekly/daily）必须读 nextRunAt**：runAt 是首次触发时刻，
         // 第一次响过之后它就成了过去，用 runAt 会让"每周三的课"在第二周起
         // 从世界板上彻底消失（meeting_soon 再也不认它）。
         const raw = t.nextRunAt ?? t.runAt;
         const runAt = typeof raw === "number" ? raw : Date.parse(String(raw));
-        return Number.isFinite(runAt) ? { title: t.title, runAt } : null;
+        // 根修：标题所有来源都过同一个清洗/回退口。缺标题的任务直接不产信号——
+        // 绝不能把 undefined/null 插值进 delta 再喂给主动消息评审。
+        const title = firstDisplayCopy(t.title, t.shortTitle, t.reminderMessage, t.description);
+        return Number.isFinite(runAt) && title ? { title, runAt } : null;
       })
-      .filter((v): v is { title: string; runAt: number } => v !== null)
+      .filter((v): v is { title: string; runAt: number } => v !== null);
+    // 有任务但一个可用标题都没有：既不报「undefined」，也不谎报「未来 24 小时没有日程」。
+    if (tasks.length > 0 && titled.length === 0) {
+      this.lastNextByActor.delete(actorId);
+      this.lastFpByActor.delete(actorId);
+      return null;
+    }
+    const upcoming = titled
       .filter((v) => v.runAt > now)
       .sort((a, b) => a.runAt - b.runAt);
 

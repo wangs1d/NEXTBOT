@@ -196,26 +196,6 @@ export class IntelService {
     return stored;
   }
 
-  /** 邮件入口（营销过滤在 MailWatch 侧；这里统一走闸口与面板） */
-  ingestMail(mail: {
-    actorId: string;
-    subject: string;
-    textSnippet?: string;
-    from?: string;
-    date?: string;
-    messageId?: string;
-  }): IntelEntry | null {
-    return this.ingest({
-      actorId: mail.actorId,
-      source: "email",
-      title: mail.subject || "(无主题)",
-      text: mail.textSnippet ?? "",
-      ...(mail.from ? { from: mail.from } : {}),
-      ...(mail.date ? { date: mail.date } : {}),
-      ...(mail.messageId ? { externalId: mail.messageId } : {}),
-    });
-  }
-
   /** 立即处理某用户；结论为 now 的当轮成稿并投递 */
   async evaluate(actorId: string): Promise<void> {
     if (this.busy.has(actorId)) {
@@ -257,6 +237,15 @@ export class IntelService {
         console.log(`[IntelService] 巡检失败（忽略）actor=${actorId}: ${err}`);
       }
     }
+  }
+
+  /**
+   * 评审车道投递成功回执（对标 Muse 的说出即结算）：
+   * 批量评审成稿经统一管道真正投递后，把该批采用的 intel 来源条目写 history +
+   * tombstone 并从面板删除。不做这一步，同一事件重来时墓碑去重会被 batched 条目短路。
+   */
+  markReviewedDelivered(ids: readonly string[], message: string, at = this.nowFn()): number {
+    return this.store.markReviewedDelivered(ids, message, at);
   }
 
   /** 用户已回应某条「已发未确认」 */

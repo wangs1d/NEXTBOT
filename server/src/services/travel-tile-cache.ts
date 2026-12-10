@@ -517,6 +517,19 @@ class TravelTileCache {
         collectTileUrls(ESRI_RASTER_TEMPLATES, p.latitude, p.longitude, z, 1, urls);
       }
     }
+    // 3.5 3D 地形高程：DEM 源 maxzoom 为 12，城市视野放大后实际就取 z12。
+    //     中心 3×3（约 30km 见方）+ 低缩放各补一格，倾斜视角抬起来就有地形，
+    //     不必再为高程等一轮境外回源。
+    for (const z of [7, 9, 10, 11, 12]) {
+      collectTileUrls(
+        TERRAIN_DEM_TEMPLATES,
+        center.latitude,
+        center.longitude,
+        z,
+        z === 12 ? 1 : 0,
+        urls,
+      );
+    }
 
     const list = [...urls].slice(0, WARM_TILE_BUDGET);
     let fetched = 0;
@@ -682,6 +695,12 @@ function isVectorTileTemplate(url: string): boolean {
 /** Esri 卫星瓦片模板（与 panel.html satelliteStyle 一致） */
 const ESRI_RASTER_TEMPLATES = [
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+];
+
+/** 3D 地形高程瓦片模板（与样式注入的 travel-terrain-dem 同源）。
+ *  3D 首开时地形网格是最后到达的一层，不预热就总要等一轮境外回源。 */
+const TERRAIN_DEM_TEMPLATES = [
+  "https://demotiles.maplibre.org/terrain-tiles/{z}/{x}/{y}.png",
 ];
 
 /** 经纬度 + 缩放 → 周边半径 radius 格瓦片的绝对 URL 集合 */

@@ -7,11 +7,14 @@
 //   ② 轮询注册表（poll 型）：无传感器的内容源（RSS/订阅页/外部 API…）运行时
 //      registerSource({ id, cadenceMs, poll }) 即接入，同一套闸口与判断。
 //
-// 已有自己开口链路的流**不进桥**（否则双投）：mail(MailWatch→ingestMail)、
-// bill_parcel(billParcelIngest)、interest(InterestWatcher)、message(message-watch-
-// trigger)、finding(共享发现层)。桥的默认白名单只收"只进库不开口"的内容流。
+// 已有自己开口链路的流**不进桥**（否则双投）：bill_parcel(billParcelIngest)、
+// interest(InterestWatcher)、message(message-watch-trigger)、finding(共享发现层)。
+// 桥的默认白名单只收"只进库不开口"的内容流。
 // 高频状态流（screen/rhythm/presence/conversation/clipboard/device/location）是
 // 状态不是内容，也不进桥。
+// 2026-12-10 邮件统一收编：mail 不再是排他流——MailSensor 轮询回放与
+// ingestMail 直调均已删除，MailWatch onNewMessage 经 mail_watch feeder 进桥，
+// 与短信/通话同一条链路；票务/日程类邮件带 payload.intelSkip 免进情报判断。
 //
 // 防洪：桥侧不设判断（判断是 intel 的职责），只设每流每小时入板上限——传感器
 // 故障刷屏时面板不至于被灌爆。去重与墓碑由 intelService 的 eventKey/指纹承担。
@@ -32,6 +35,10 @@ export const DEFAULT_BRIDGE_STREAMS: readonly string[] = [
   // 高价值短信（2026-12-08）：账单/快递走 bill_parcel 直报、票务/预约走日程桥，
   // 只有「有用但提取不出结构化条目」的短信才从这里进判断池，因此不会双投。
   "sms",
+  // 邮件（2026-12-10 统一收编）：MailWatch onNewMessage（IDLE 实时 + IMAP 轮询
+  // 补拉共用 handleIncoming，每封恰好一次）→ mail_watch feeder 进桥。票务/日程
+  // 类邮件由日程桥接管，信号带 payload.intelSkip 免进情报判断（防双投）。
+  "mail",
 ];
 
 /** 单流每小时入板上限：传感器故障刷屏时保护判断池 */
@@ -43,6 +50,7 @@ export type IntelBridgeStats = {
   skippedLowSalience: number;
   skippedNoDelta: number;
   skippedNoActor: number;
+  skippedIntelSkip: number;
   capped: number;
   failed: number;
   lastBridgedAt: number | null;
@@ -71,6 +79,7 @@ export function bridgeSensorKernelToIntel(
     skippedLowSalience: 0,
     skippedNoDelta: 0,
     skippedNoActor: 0,
+    skippedIntelSkip: 0,
     capped: 0,
     failed: 0,
     lastBridgedAt: null,
@@ -94,6 +103,13 @@ export function bridgeSensorKernelToIntel(
       stats.skippedNoActor += 1;
       return;
     }
+    const payload = signal.payload ?? {};
+    // intelSkip（2026-12-10）：信号仍进 SourceStore 检索，但免进情报判断——
+    // 票务/日程类邮件已由日程桥接管（提醒按事件时间排），防同一件事两头说。
+    if (payload.intelSkip === true) {
+      stats.skippedIntelSkip += 1;
+      return;
+    }
     // 每流每小时上限（滚动窗口）
     const now = signal.at || Date.now();
     const window = (recent.get(signal.stream) ?? []).filter((t) => now - t < 3600_000);
@@ -105,7 +121,6 @@ export function bridgeSensorKernelToIntel(
     window.push(now);
     recent.set(signal.stream, window);
 
-    const payload = signal.payload ?? {};
     const title =
       (typeof payload.title === "string" && payload.title.trim()) ||
       delta.slice(0, 60);

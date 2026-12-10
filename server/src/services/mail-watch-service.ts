@@ -1748,15 +1748,16 @@ export class MailWatchService {
         this.log("warn", `账单/快递识别失败（忽略）：${errorMessage(e)}`);
       }
     }
-    // 收编读取口：把处理结果留在环形缓冲，供 SensorKernel 的 MailSensor 拉取
+    // 处理结果留在环形缓冲，供只读工具（mail.recent 等）按需读取；
+    // 传感层不再从这里回放（2026-12-10 邮件统一收编：onNewMessage 即事件驱动 feeder）
     this.rememberRecent(mail, classification.importance);
     return classification;
   }
 
   /**
-   * 只读取数口（2026-10-10 外部信源收编）：返回 `since` 以来**已处理**的邮件。
-   * 不发起新的 IMAP 连接——直接从处理环形缓冲取；内核仅做形状转换。
-   * 供 `MailSensor.collect()` 调用；未启用邮箱时返回空数组（不抛错）。
+   * 只读取数口（2026-10-10）：返回 `since` 以来**已处理**的邮件。
+   * 不发起新的 IMAP 连接——直接从处理环形缓冲取。供只读工具（mail.recent 等）
+   * 调用；未启用邮箱时返回空数组（不抛错）。
    */
   fetchNewSince(since: number): Array<{ uid: number; at: number; mail: IncomingMail; importance: string }> {
     return this.recentMails

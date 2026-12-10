@@ -44,25 +44,27 @@ function sig(partial: Partial<Signal> = {}): Signal {
 
 // ─── ① 信号桥 ───
 
-test("bridge: 白名单外的流/空 delta/无归属 全部过滤并计数（low 显著度不再预筛）", () => {
+test("bridge: 白名单外的流/空 delta/无归属/intelSkip 全部过滤并计数（low 显著度不再预筛）", () => {
   const kernel = new FakeKernel();
   const ingested: IntelIngestInput[] = [];
   const bridge = bridgeSensorKernelToIntel(kernel, { ingest: (i) => ingested.push(i) });
 
   kernel.emit(sig({ stream: "screen" }));      // 状态流，不在白名单
-  kernel.emit(sig({ stream: "mail" }));        // 已有开口链路，不在白名单
   kernel.emit(sig({ salience: "low" }));       // 2026-12-05 定调：low 也交给评审模型
   kernel.emit(sig({ delta: "  " }));           // 空描述
   kernel.emit(sig({ actorId: undefined }));    // 无归属
+  kernel.emit(sig({ payload: { intelSkip: true } })); // 票务/日程类邮件：进库不进情报
   kernel.emit(sig());                          // 有效信号
   const s = bridge.stats();
   assert.equal(ingested.length, 2);
   assert.equal(s.bridged, 2);
-  assert.equal(s.skippedStream, 2);
+  assert.equal(s.skippedStream, 1);
   assert.equal(s.skippedLowSalience, 0);
   assert.equal(s.skippedNoDelta, 1);
   assert.equal(s.skippedNoActor, 1);
+  assert.equal(s.skippedIntelSkip, 1, "intelSkip 不占每小时入板额度");
   assert.ok(DEFAULT_BRIDGE_STREAMS.includes("finance"));
+  assert.ok(DEFAULT_BRIDGE_STREAMS.includes("mail"), "2026-12-10 邮件统一收编进桥");
 });
 
 test("bridge: 入板形状 source=sensor:<stream>，externalId=签名，eventKey/from/title 透传", () => {

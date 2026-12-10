@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { SensorKernel } from "../src/proactivity/sensors/kernel.js";
-import { MailSensor } from "../src/proactivity/sensors/mail-sensor.js";
+import { buildMailSignal } from "../src/proactivity/sensors/mail-signal.js";
 import { IcsSensor } from "../src/proactivity/sensors/ics-sensor.js";
 import { FinanceSensor } from "../src/proactivity/sensors/finance-sensor.js";
 import { SourceStore, dateKey, extractEntities, readPartition } from "../src/proactivity/source-store.js";
@@ -19,50 +19,40 @@ function tmpDir(): string {
 
 // ─── 适配器形状转换 ───
 
-test("MailSensor: 新邮件 → mail 流 Signal（含跨源实体候选）", () => {
+test("buildMailSignal: 新邮件 → mail 流 Signal（含跨源实体候选 + 情报标题）", () => {
   const clock = 1_700_000_000_000;
-  const sensor = new MailSensor({
-    fetchNewSince: (since) =>
-      [
-        { uid: 101, importance: "high", mail: { actorId: "u1", from: "张总 <boss@corp.com>", subject: "合同确认", date: new Date(clock + 1000).toISOString() } },
-        { uid: 99, importance: "low", mail: { actorId: "u1", from: "old@x.com", subject: "旧信", date: new Date(clock - 5000).toISOString() } },
-      ].filter((m) => (m.mail.date ? Date.parse(m.mail.date) : 0) > since),
-  });
-  const signals = sensor.collect(clock);
-  assert.equal(signals.length, 1, "只取 since 之后的");
-  const s = signals[0];
+  const s = buildMailSignal(
+    { actorId: "u1", from: "张总 <boss@corp.com>", subject: "合同确认", uid: 101, date: new Date(clock + 1000).toISOString() },
+    "high",
+  );
   assert.equal(s.stream, "mail");
   assert.equal(s.actorId, "u1", "信号必须带上归属，否则进共享桶串台");
   assert.equal(s.salience, "high", "high 分级 → high 显著度");
   assert.equal(s.fingerprint, "mail:u1:101", "uid 稳定指纹（按归属切分）");
   assert.match(s.delta ?? "", /合同确认/);
+  assert.equal(s.payload?.title, "合同确认", "信号桥取 title 作情报条目标题");
   const entities = s.payload?.entities as string[];
   assert.ok(entities.includes("张总"), `发件人入实体候选: ${entities}`);
   assert.ok(entities.some((e) => e.includes("corp")), `域名入实体候选: ${entities}`);
 });
 
-test("MailSensor: UID 是一只邮箱内的编号——同一 uid 在两个账号下不得互相去重", () => {
-  const sensor = new MailSensor({
-    fetchNewSince: () => [
-      { uid: 101, importance: "normal", mail: { actorId: "a@qq.com", from: "code@x.com", subject: "A 的验证码", date: "2026-10-01T00:00:00.000Z" } },
-      { uid: 101, importance: "normal", mail: { actorId: "b@qq.com", from: "code@x.com", subject: "B 的验证码", date: "2026-10-01T00:00:00.000Z" } },
-    ],
-  });
-  const signals = sensor.collect(0);
-  assert.equal(signals.length, 2, "两个邮箱各自的第 101 封是两封不同的信，都得采");
-  assert.equal(signals[0].fingerprint, "mail:a@qq.com:101");
-  assert.notEqual(signals[0].fingerprint, signals[1].fingerprint, "按归属切分指纹，不互相顶掉");
+test("buildMailSignal: UID 是一只邮箱内的编号——同一 uid 在两个账号下不得互相去重", () => {
+  const a = buildMailSignal({ actorId: "a@qq.com", from: "code@x.com", subject: "A 的验证码", uid: 101, date: "2026-10-01T00:00:00.000Z" }, "normal");
+  const b = buildMailSignal({ actorId: "b@qq.com", from: "code@x.com", subject: "B 的验证码", uid: 101, date: "2026-10-01T00:00:00.000Z" }, "normal");
+  assert.equal(a.fingerprint, "mail:a@qq.com:101");
+  assert.notEqual(a.fingerprint, b.fingerprint, "按归属切分指纹，不互相顶掉");
 });
 
-test("MailSensor: 无 uid 时退 actor|from|subject|date 指纹（不撞键）", () => {
-  const sensor = new MailSensor({
-    fetchNewSince: () => [
-      { uid: -1, importance: "medium", mail: { actorId: "u1", from: "a@b.com", subject: "S", date: "2026-10-01T00:00:00.000Z" } },
-    ],
-  });
-  const s = sensor.collect(0)[0];
+test("buildMailSignal: 无 uid 时退 actor|from|subject|date 指纹（不撞键）；intelSkip 进 payload", () => {
+  const s = buildMailSignal(
+    { actorId: "u1", from: "a@b.com", subject: "S", date: "2026-10-01T00:00:00.000Z" },
+    "medium",
+    { intelSkip: true },
+  );
   assert.equal(s.salience, "medium");
   assert.match(s.fingerprint, /^mail:u1:a@b\.com\|S\|/);
+  assert.equal(s.payload?.intelSkip, true, "票务/日程类邮件由信号桥免进情报判断");
+  assert.match(String(s.eventKey), /^mail-thread:u1:s:/, "无可核验锚点时退线程键");
 });
 
 test("IcsSensor: 事件 → schedule 流 Signal（地点入实体，临会显著度升高，按归属切分指纹）", () => {

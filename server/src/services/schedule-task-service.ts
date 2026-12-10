@@ -6,7 +6,12 @@ import { isIP } from "net";
 import { dirname, join } from "path";
 
 import { buildReminderPolicy, type ScheduleHabitHints, type SchedulePreReminder } from "./schedule-reminder-policy.js";
-import { extractReminderSubject, isEchoLikeReminderCopy, isPlaceholderCopy } from "./reminder-copy.js";
+import {
+  cleanDisplayText,
+  extractReminderSubject,
+  isEchoLikeReminderCopy,
+  isPlaceholderCopy,
+} from "./reminder-copy.js";
 import type { RouteEstimate } from "./route-duration-service.js";
 import { expandTaskOccurrenceTimes } from "./schedule-recurrence-expand.js";
 import {
@@ -325,12 +330,6 @@ export type ScheduleTaskServiceOptions = {
  * 超长短标题即视为解析污染。2026-11-25 用户定调：文案只由模型写，回声污染
  * 一律置空（展示端落中性字段），不再用模板重新包装口吻。
  */
-/** 展示字段清洗：空白与占位词（undefined/null/NaN）一律视为缺失。 */
-function cleanDisplayText(value: string | undefined): string | undefined {
-  const s = value?.trim() ?? "";
-  return !s || isPlaceholderCopy(s) ? undefined : s;
-}
-
 function normalizeReminderDisplayCopy(
   kind: ScheduleTaskKind,
   shortTitle: string | undefined,
@@ -503,6 +502,11 @@ export class ScheduleTaskService {
               task[field] = undefined;
               sanitizedCopy = true;
             }
+          }
+          // description 是必填字符串，存量占位词置空而不是 undefined
+          if (isPlaceholderCopy(task.description)) {
+            task.description = "";
+            sanitizedCopy = true;
           }
           // 老数据没有 rule：按 runAt + 枚举补一条 RRULE（确定性换算，不算"猜"）。
           // 补完统一落盘一次，之后的读写只有 rule 一个真源。
@@ -1060,7 +1064,8 @@ export class ScheduleTaskService {
       sessionId: input.sessionId,
       title: cleanDisplayText(input.title),
       shortTitle: copy.shortTitle,
-      description: input.description.trim(),
+      // description 同样在展示回退链里，占位词不能落库（否则传感器/规则板读到「undefined」）
+      description: cleanDisplayText(input.description) ?? "",
       kind: input.kind,
       category: input.category,
       recurrence: schedule.recurrence,
@@ -1149,9 +1154,10 @@ export class ScheduleTaskService {
     }
     const next: ScheduleTaskRecord = {
       ...task,
-      title: input.title?.trim() || task.title,
-      shortTitle: input.shortTitle?.trim() || task.shortTitle,
-      description: input.description?.trim() || task.description,
+      // 落库闸口同 create/load：占位词不能借 update 绕回展示面
+      title: cleanDisplayText(input.title) ?? task.title,
+      shortTitle: cleanDisplayText(input.shortTitle) ?? task.shortTitle,
+      description: cleanDisplayText(input.description) ?? task.description,
       category: input.category ?? task.category,
       recurrence: input.recurrence ?? task.recurrence,
       timezone: input.timezone?.trim() || task.timezone,
@@ -1163,7 +1169,7 @@ export class ScheduleTaskService {
         input.webhookToken === undefined
           ? task.webhookToken
           : this.normalizeWebhookToken(input.webhookToken ?? undefined),
-      reminderMessage: input.reminderMessage?.trim() || task.reminderMessage,
+      reminderMessage: cleanDisplayText(input.reminderMessage) ?? task.reminderMessage,
       action: input.action ?? task.action,
       agentTask: input.agentTask ?? task.agentTask,
       durationMinutes:

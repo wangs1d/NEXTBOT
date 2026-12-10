@@ -1,6 +1,6 @@
 import type { ArbitrationDecision, ProactiveProposal, ProactiveImportance } from "./pipeline-types.js";
 import { readJson } from "./persist-file.js";
-import { ProactiveReviewStore, type ReviewFinding, type ReviewBatch, type FindingDisposition } from "./review-store.js";
+import { ProactiveReviewStore, reviewHash, type ReviewFinding, type ReviewBatch, type FindingDisposition } from "./review-store.js";
 
 export type BriefingItem = {
   actorId: string; kind: string; title: string; summary: string; importance: ProactiveImportance;
@@ -25,6 +25,13 @@ export type BriefingEvaluatorDeps = {
   context?: (actorId: string, findings: ReviewFinding[]) => Promise<ProactiveReviewContext>;
   revision?: (actorId: string) => string;
   eligible?: (p: ProactiveProposal) => boolean;
+  /**
+   * 真正投递成功后的来源结算（2026-12-10 重复推送根修）：
+   * 参数是本批实际采用（usedFindingIds）的 intel 面板条目 id + 成稿文案。
+   * 由 bootstrap 接到 intelService.markReviewedDelivered 写墓碑、把条目移出面板，
+   * 恢复「说过一次不再说」的去重（评审车道此前只标 batched，从不写墓碑）。
+   */
+  onDelivered?: (entryIds: string[], message: string) => void;
   onIdeaItem?: (item: BriefingItem) => void;
   resolveTopic?: (item: BriefingItem) => string | undefined;
   /** Kept for older callers; new versions are reviewed instead of discarded by a topic-wide cooldown. */
@@ -118,7 +125,23 @@ export class BriefingEvaluator {
         !this.store.blocked(f.actorId, f.proposal) && (this.deps.eligible?.(f.proposal) ?? true)));
   }
   receipt(p: ProactiveProposal, state: "delivered" | "dropped"): void {
-    if (p.reviewedBatchId) this.store.receipt(p.reviewedBatchId, state);
+    if (!p.reviewedBatchId) return;
+    // 必须在 store.receipt 改状态前取：selected() 只返回 state='selected' 的 finding。
+    // 只结算真正采用且来自 intel 面板的条目（sourceKey 形如 intel:<entryId>）。
+    if (state === "delivered" && this.deps.onDelivered) {
+      const entryIds = this.store.selected(p.reviewedBatchId)
+        .map((f) => f.proposal.sourceKey ?? "")
+        .filter((key) => key.startsWith("intel:"))
+        .map((key) => key.slice("intel:".length));
+      if (entryIds.length) {
+        try {
+          this.deps.onDelivered(entryIds, String(p.directText ?? p.summary ?? p.title ?? ""));
+        } catch (err) {
+          console.warn(`[Briefing] 来源结算失败（忽略，不影响已投递）: ${err}`);
+        }
+      }
+    }
+    this.store.receipt(p.reviewedBatchId, state);
   }
   async flush(now = this.deps.now()): Promise<void> {
     if (this.stopped) return;
@@ -167,10 +190,16 @@ export class BriefingEvaluator {
       const used = batch.findings.filter((f) => output.usedFindingIds.includes(f.id));
       const action = used.find((f) => f.id === output.actionFindingId)?.proposal;
       const importance = used.reduce<ProactiveImportance>((rank, f) => RANK[f.proposal.importance] < RANK[rank] ? f.proposal.importance : rank, "low");
+      // 推送幂等键必须锚在事实源而非批次实例（2026-12-10）：batch.id 是 randomUUID，
+      // 每次评审都新生成——若上一轮 intel 墓碑回写失败（进程重启卡在投递与回执之间），
+      // 同一件事会生成新 batch → 新 dedupKey → 系统推送账本挡不住、再次弹窗。
+      // 用实际采用 finding 的 id（= reviewHash[actorId, sourceKey, sourceVersion]）派生：
+      // 同一事实源+版本恒定（挡重复），事实合法更新则 finding id 变（允许再推）。
+      const evidenceKey = `review:${actorId}:${reviewHash([...used.map((f) => f.id)].sort())}`;
       const proposal: ProactiveProposal | undefined = output.message ? {
         proposalId: `p_${batch.id}`, actorId, kind: action?.kind ?? "briefing",
         tier: used.some((f) => f.proposal.tier === "must") ? "must" : "social", importance,
-        dedupKey: `review:${actorId}:${batch.id}`, topicId: `review:${batch.id}`,
+        dedupKey: evidenceKey, topicId: evidenceKey,
         topicIds: [...new Set(used.flatMap((f) => f.proposal.topicId ? [f.proposal.topicId] : []))],
         topicReports: used.flatMap((f) => f.proposal.topicId ? [{ topicId: f.proposal.topicId, summary: f.proposal.summary }] : []),
         title: "", summary: output.message, directText: output.message,

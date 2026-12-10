@@ -724,6 +724,8 @@ export function registerProactivityPipelineRoutes(
       ok: true,
       configuredProviders: pushService.configuredProviders(),
       tokens: pushService.listAll().map(([actorId, entries]) => ({ actorId, count: entries.length, providers: entries.map((e) => e.provider) })),
+      // 推送幂等账本（2026-12-10）：在账的语义键数量，核对同一件事是否被判重、不再二次推送。
+      dedupe: { inLedger: pushService.dedupeSize() },
       // 统一离线推送目录（2026-12-07）：所有可离线触达的消息类型登记处（单一事实源
       // offline-push-catalog.ts）——新增类型去目录加条目，这里自动可见。
       catalog: describeOfflinePushCatalog(),

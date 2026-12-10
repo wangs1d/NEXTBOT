@@ -590,3 +590,120 @@ test("pipeline: WS 竞态失败也触发离线推送升级", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ─── 系统推送幂等账本（统一汇聚点，2026-12-10）───
+
+test("push 幂等：同一 stableKey 只真推一次，第二次短路返回 deduped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "push-dedupe-"));
+  try {
+    let calls = 0;
+    const counting = {
+      name: "counting",
+      isConfigured: () => true,
+      push: async () => { calls++; return { ok: true }; },
+    };
+    const service = new MobilePushService({
+      registryPath: join(dir, "tokens.json"),
+      providers: [counting],
+      dedupePath: join(dir, "ledger.json"),
+    });
+    service.register("user-a", { provider: "counting", token: "t1" });
+    const input = (deliveryId: string) => ({
+      actorId: "user-a", title: "t", body: "b", importance: "high",
+      kind: "schedule_reminder", deliveryId, stableKey: "reminder-task-1:run",
+    });
+
+    const first = await service.push(input("dp_random_1"));
+    assert.equal(first.ok, true);
+    assert.equal(first.deduped, undefined, "首次真推，不标记 deduped");
+    assert.equal(calls, 1);
+
+    // 同一语义键、不同（随机）deliveryId —— 到点提醒触发两次的实况
+    const second = await service.push(input("dp_random_2"));
+    assert.equal(second.ok, true);
+    assert.equal(second.deduped, true, "第二次被幂等短路");
+    assert.equal(second.provider, "dedup");
+    assert.equal(calls, 1, "厂商通道只被调用一次");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("push 幂等：不同 stableKey 各推一次；失败不记账可重试；跨实例持久化", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "push-dedupe-"));
+  try {
+    const ledgerPath = join(dir, "ledger.json");
+    let calls = 0;
+    let failNext = false;
+    const counting = {
+      name: "counting",
+      isConfigured: () => true,
+      push: async () => { calls++; if (failNext) { failNext = false; return { ok: false, reason: "503" }; } return { ok: true }; },
+    };
+    const service = new MobilePushService({
+      registryPath: join(dir, "tokens.json"),
+      providers: [counting],
+      dedupePath: ledgerPath,
+    });
+    service.register("user-a", { provider: "counting", token: "t1" });
+    const base = { actorId: "user-a", title: "t", body: "b", importance: "high", kind: "k" };
+
+    // 失败不记账 → 重试真推
+    failNext = true;
+    const failed = await service.push({ ...base, deliveryId: "d-fail", stableKey: "key-fail" });
+    assert.equal(failed.ok, false);
+    const retried = await service.push({ ...base, deliveryId: "d-fail-2", stableKey: "key-fail" });
+    assert.equal(retried.ok, true);
+    assert.equal(retried.deduped, undefined, "失败后的重试仍是真推");
+    assert.equal(calls, 2);
+
+    // 不同 stableKey 互不影响
+    await service.push({ ...base, deliveryId: "d-other", stableKey: "key-other" });
+    assert.equal(calls, 3);
+
+    // 重启后的新实例仍认旧账（磁盘持久化）
+    const restarted = new MobilePushService({
+      registryPath: join(dir, "tokens.json"),
+      providers: [counting],
+      dedupePath: ledgerPath,
+    });
+    const afterRestart = await restarted.push({ ...base, deliveryId: "d-fail-3", stableKey: "key-fail" });
+    assert.equal(afterRestart.ok, true);
+    assert.equal(afterRestart.deduped, true, "重启后同一语义键仍被短路");
+    assert.equal(calls, 3, "重启后没有再打厂商通道");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("push 幂等：同键并发合并为一次厂商调用", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "push-dedupe-"));
+  try {
+    let calls = 0;
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((r) => { release = r; });
+    const counting = {
+      name: "counting",
+      isConfigured: () => true,
+      push: async () => { calls++; await gate; return { ok: true }; },
+    };
+    const service = new MobilePushService({
+      registryPath: join(dir, "tokens.json"),
+      providers: [counting],
+      dedupePath: join(dir, "ledger.json"),
+    });
+    service.register("user-a", { provider: "counting", token: "t1" });
+    const input = { actorId: "user-a", title: "t", body: "b", importance: "high", kind: "k", deliveryId: "d1", stableKey: "same-key" };
+
+    const p1 = service.push(input);
+    const p2 = service.push({ ...input, deliveryId: "d2" });
+    assert.ok(release);
+    release!();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(calls, 1, "并发同键只打一次厂商通道");
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true, "第二个并发调用复用同一在途结果，视为送达");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -10,7 +10,7 @@ import {
   NavigationSessionError,
   type NavSessionView,
 } from "../../services/navigation/navigation-session-service.js";
-import { fetchText, fetchBingPhotoUrls } from "../../skills/travel-planning/bing-photos.js";
+import { fetchBingPhotoUrls } from "../../skills/travel-planning/bing-photos.js";
 import { travelMediaStore, type PoiMediaType } from "../../skills/travel-planning/travel-media-store.js";
 import { poiCache as poiCacheStore } from "../../skills/travel-planning/poi-cache-manager.js";
 import { travelPlanStore } from "../../skills/travel-planning/travel-plan-store.js";
@@ -1075,15 +1075,13 @@ async function geocodeStationName(name: string): Promise<StationCoord | null> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// POI 实况补全：地点实拍照片 / 联系电话 / 官网 / 营业时间。
+// POI 实况补全：地点实拍照片。
 //
-// 数据源（全部真实公开数据，无需 API Key；经本机网络连通性实测选择）：
+// 数据源（真实公开数据，无需 API Key）：
 // - 必应图片 async 接口 → 该地点的真实照片（国内可达）
-// - Overpass API（OSM）→ 真实电话/官网/营业时间（kumi.systems 优先、
-//   overpass-api.de / osm.ch 兜底；主站对高频请求返回 429。镜像选择见 fetchOverpass
-//   注释——2026-10-12 移除了实测挂死的 maps.mail.ru）
-// 维基百科/Nominatim 在当前网络环境不可达，不使用。各源独立容错，
-// 服务端内存缓存 24h。
+// 2026-12-10：按要求下线 OSM Overpass 电话/官网/营业时间补全（公共镜像对本机
+// IP 永久封禁、其余镜像 500/超时，实测已不可用）。各源独立容错，服务端内存
+// 缓存 7 天。
 // ═══════════════════════════════════════════════════════════════════
 
 interface PoiLiveDetails {
@@ -1134,82 +1132,6 @@ function savePoiCacheDisk(): void {
   }, 2000);
 }
 
-interface OverpassElement {
-  type: string;
-  tags?: Record<string, string>;
-  center?: { lat: number; lon: number };
-}
-
-/**
- * Overpass 多镜像容错（GET 方式）。**顺序**回退，故首个镜像的「最坏耗时」= 每次调用
- * 的固定罚金。
- *
- * 2026-10-12：原首位是 maps.mail.ru（理由「主站高频限流」），但它从本网连得上却不
- * 回包——实测同一 Overpass 查询 http=000 / 22.0s 挂死，而 kumi.systems 2.2s、
- * osm.ch 2.0s 均 200。顺序回退下把死镜像放首位 = 每个 POI 的实地标注（电话/官网/
- * 营业时间）都要先白等 25s 再降级。改为「先放实测健康且非主站限流」的 kumi，
- * 主站与另一健康镜像顺位兜底；mail.ru 已移除。
- */
-async function fetchOverpass(query: string): Promise<OverpassElement[]> {
-  const mirrors = [
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
-  ];
-  let lastErr: unknown = null;
-  for (const mirror of mirrors) {
-    try {
-      const text = await fetchText(`${mirror}?data=${encodeURIComponent(query)}`, 25000);
-      const data = JSON.parse(text) as { elements?: OverpassElement[] };
-      return data.elements ?? [];
-    } catch (e: unknown) {
-      lastErr = e;
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error("overpass failed");
-}
-
-/** OSM 实地标注 → 电话/官网/营业时间（宽查询拉取周边命名要素，代码侧名称匹配） */
-async function fetchOsmContact(
-  name: string,
-  lat: number,
-  lng: number,
-): Promise<PoiLiveDetails["contact"]> {
-  const query =
-    `[out:json][timeout:25];(node(around:1200,${lat},${lng})["name"];way(around:1200,${lat},${lng})["name"];);` +
-    `out tags center 1200;`;
-  const elements = await fetchOverpass(query);
-  const norm = (s: string) => s.replace(/\s+/g, "").toLowerCase();
-  const target = norm(name);
-
-  let best: { tags: Record<string, string>; score: number } | null = null;
-  for (const el of elements) {
-    const tags = el.tags ?? {};
-    const elName = norm(tags.name ?? "");
-    if (!elName) continue;
-    let score = 0;
-    if (elName === target) score = 100;
-    else if (elName.includes(target) || target.includes(elName)) score = 60;
-    else continue;
-    // 信息越全越优先
-    if (tags.phone || tags["contact:phone"]) score += 10;
-    if (tags.website || tags["contact:website"]) score += 8;
-    if (tags.opening_hours) score += 5;
-    if (!best || score > best.score) best = { tags, score };
-  }
-  if (!best) return undefined;
-  const t = best.tags;
-  const contact: PoiLiveDetails["contact"] = {};
-  const phone = t.phone ?? t["contact:phone"];
-  const website = t.website ?? t["contact:website"];
-  if (phone) contact.phone = phone;
-  if (website) contact.website = website;
-  if (t.opening_hours) contact.hours = t.opening_hours;
-  const addrParts = [t["addr:street"], t["addr:housenumber"], t["addr:city"]].filter(Boolean);
-  if (addrParts.length) contact.address = addrParts.join(" ");
-  return Object.keys(contact).length ? contact : undefined;
-}
-
 /**
  * 2026-10-15：高德实拍图整批退役（商家门脸/位置示意图观感差），原
  * fetchAmapPoiPhotos 已删除，POI 配图统一走 web 图搜（search image 端口
@@ -1248,9 +1170,8 @@ export function registerPoiDetailsRoute(
 
     const result: PoiLiveDetails = {};
     const errors: string[] = [];
-    // photos=1 快速通道（桌面页专用）：只要照片，不等 Overpass 电话/官网——
-    // 那路 25s 超时×3 镜像的顺序回退会把照片展示一起拖住，而桌面页根本
-    // 不消费 contact。桌面页 enrichLive 已带 photos=1。
+    // photos=1 快速通道（桌面页专用）：只要照片，不再等待任何附加补全——
+    // 桌面页不消费电话/官网等字段，避免慢源拖住照片展示。
     const photosOnly = q.photos === "1";
     // 配图限定词：通用名 POI 不补类型词时图搜会返回不相关实拍（用户实测：
     // 「同兴山庄」配出停车场）。名称已含该词时不重复拼。
@@ -1306,15 +1227,6 @@ export function registerPoiDetailsRoute(
         .catch((e: unknown) => {
           errors.push(`photos: ${e instanceof Error ? e.message : e}`);
         }),
-      !photosOnly && Number.isFinite(lat) && Number.isFinite(lng)
-        ? fetchOsmContact(name, lat, lng)
-            .then((contact) => {
-              result.contact = contact;
-            })
-            .catch((e: unknown) => {
-              errors.push(`osm: ${e instanceof Error ? e.message : e}`);
-            })
-        : Promise.resolve(),
     ];
     await Promise.all(tasks);
     if (errors.length) result.errors = errors;

@@ -643,6 +643,9 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       mediaCards: message.mediaCards,
       summaryCard: message.summaryCard,
       renderBlocks: message.renderBlocks,
+      // 旧帧链（blocks）也落盘：旅行简报卡/交互卡部分版本只走 replyBlocks，
+      // 不持久化会导致「当轮有卡、重开线程卡消失」（2026-12-10 复查）。
+      replyBlocks: message.replyBlocks,
       envelopeBlocks: message.envelopeBlocks,
       eveningDigest: message.eveningDigest,
       // 「为什么是现在」一句话（§3.10）：随气泡落盘，重启后长按仍可解释。

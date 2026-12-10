@@ -1246,7 +1246,10 @@ export class ProactivePipeline {
         importance: p.importance,
         kind: p.kind,
         deliveryId,
-        stableKey: `cover:${p.dedupKey}`,
+        // 幂等键与离线必达、评审车道统一为提案身份（2026-12-10）：此前加 cover:
+        // 前缀会让同一提案经「桌面收到→灰区补推」与「全端离线→必达推送」各算一个
+        // 键、各推一次，就是用户看到的两个一模一样弹窗。同一件事只准推一次。
+        stableKey: p.dedupKey,
         // 灰区补推：正文已在 dispatch 时写回对话线程（WAL 由本方法下方补写）
         skipChatMirror: true,
       })

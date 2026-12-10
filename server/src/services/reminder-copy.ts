@@ -106,6 +106,25 @@ export function isPlaceholderCopy(text: string | undefined): boolean {
   return !!s && PLACEHOLDER_COPY_RE.test(s);
 }
 
+/**
+ * 展示文案唯一清洗口：空白与占位词（undefined/null/NaN…）一律视为缺失。
+ * 落库、加载、传感器、规则板都走这里——任何读取侧都不该再自己拼 `「${title}」`，
+ * 否则空标题会被插值成字面量 undefined 送进主动消息评审。
+ */
+export function cleanDisplayText(value: string | undefined): string | undefined {
+  const s = value?.trim() ?? "";
+  return !s || isPlaceholderCopy(s) ? undefined : s;
+}
+
+/** 展示名回退链：按给定顺序取第一个可用文案，全脏则返回 undefined（调用方决定跳过）。 */
+export function firstDisplayCopy(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const clean = cleanDisplayText(value);
+    if (clean) return clean;
+  }
+  return undefined;
+}
+
 // ───────────────────── 回声判定（模型输出契约） ─────────────────────
 
 /**
