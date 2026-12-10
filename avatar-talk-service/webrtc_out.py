@@ -1,16 +1,14 @@
-"""WebRTC 视频出口（替换 /ws 的逐帧 JPEG 下行）。
+"""WebRTC 视频出口（唯一视频下行）。
 
-为什么需要：
-`/ws` 每帧发一张 960×1280 JPEG（约 32KB × 25fps ≈ 6.4Mbps/连接），带宽随
-在线客户端线性放大，服务端每帧还要付一次 JPEG 编码。这里把同一批已渲染帧
-改走 H.264/WebRTC（约 1.7Mbps，带帧间压缩），并复用 aiortc 的 RTP 打包。
+渲染管线直出原始 RGB 帧（np.ndarray），本模块把「最新一帧」转成
+av.VideoFrame 交给 aiortc 的 H.264 编码。全程不做 JPEG 编解码。
 
 设计要点：
-- **不做二次渲染**：帧源就是现有管线产出的 JPEG（空闲池 / 说话帧），本模块
-  只做「解码 → 合成幕布 → 编码」，不占 GPU，跑在独立线程。
-- **真透明**：WebRTC 视频不带 alpha。服务端用人物蒙版把背景合成成纯绿幕，
-  客户端（Flutter）用 ColorFilter 抠像后得到真正的透明人物；浏览器页面
-  仍可继续用静态蒙版 dstIn，绿幕只出现在被裁掉的区域。
+- **零图片编码**：渲染链（说话帧 / 空闲池）产出就是 RGB ndarray，这里只做
+  等比缩放 + `VideoFrame.from_ndarray`，不再解码 JPEG。
+- **真透明**：WebRTC 视频不带 alpha。人物 alpha 由服务端注册时算好并缓存的
+  静态蒙版（`/api/avatar/mask`）提供，客户端（Flutter / 浏览器）用它做
+  dstIn 抠像；视频本身不合成绿幕，避免 H.264 4:2:0 在轮廓上留绿边。
 - **信号**：`POST /api/webrtc/offer` 一次性交换 SDP（非 trickle ICE）。
   局域网直连，host candidate 足够，不需要 STUN/TURN。
 """
@@ -18,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import traceback
 from fractions import Fraction
@@ -29,12 +28,12 @@ from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamTrack
 import aiortc.codecs.h264 as _aiortc_h264
 
-# 视频输出尺寸：渲染帧本身是 decoder 的方形裁剪区（512×512），按原比例缩放、
-# 长边不超过 720（H.264 level 3.1 的宏块上限内）。不做非等比拉伸——那会把
-# 人物压扁，旧 JPEG 通路靠客户端 cover 裁切保比例，这里同样只等比缩放。
+# 视频输出尺寸：渲染帧本身可能很大（960×1280 头像），按原比例缩到长边
+# 不超过 720（H.264 level 3.1 的宏块上限内）。不做非等比拉伸——那会把
+# 人物压扁；客户端再按容器 cover 裁切。
 VIDEO_MAX_SIDE = 720
 VIDEO_FPS = 25
-# 1.7Mbps：画质与带宽的折中（原 JPEG 约 6.4Mbps）；B 帧关闭、零延迟。
+# 1.7Mbps：画质与带宽的折中；B 帧关闭、零延迟。
 VIDEO_BITRATE = 1_700_000
 # 背景填充色（与客户端面板深底同款，RGB）：只在「还没有任何帧」时铺底。
 KEY_RGB = (14, 14, 16)
@@ -47,38 +46,75 @@ except Exception:  # noqa: BLE001
     pass
 
 
+def fit_video_size(width: int, height: int) -> tuple[int, int]:
+    """等比缩到长边 ≤ VIDEO_MAX_SIDE，宽高取偶数（H.264 宏块对齐）。"""
+    scale = min(1.0, float(VIDEO_MAX_SIDE) / float(max(width, height, 1)))
+    tw = max(2, int(round(width * scale / 2.0)) * 2)
+    th = max(2, int(round(height * scale / 2.0)) * 2)
+    return tw, th
+
+
+def prepare_video_frame(frame_rgb: np.ndarray,
+                        size: tuple[int, int] | None = None) -> np.ndarray:
+    """原始 RGB 帧 → 视频输出尺寸的连续 RGB 数组（纯缩放，无编解码）。"""
+    h, w = frame_rgb.shape[:2]
+    tw, th = size or fit_video_size(w, h)
+    if (tw, th) != (w, h):
+        frame_rgb = cv2.resize(frame_rgb, (tw, th), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(frame_rgb)
+
+
 class MediaHub:
     """最新一帧的广播点：推帧管线 publish，WebRTC 轨道按需取最新帧。
 
     只保留「最新」是刻意的：WebRTC 侧掉帧由 RTP 自己处理，队列积压只会
-    让口型越来越迟；与旧 JPEG 客户端「只追最新」的策略一致。
+    让口型越来越迟。
     """
 
     def __init__(self) -> None:
         self._seq = 0
-        self._jpeg: bytes | None = None
-        self._idle = True
+        self._frame: np.ndarray | None = None
         self._key: tuple[int, int, int] | None = None
         self._subscribers = 0
         self._waiters: list[asyncio.Future] = []
+        # 视频输出尺寸的帧只准备一次，多个 peer 共享（见 prepared）。
+        self._prepared_seq = -1
+        self._prepared: np.ndarray | None = None
+        self._prep_lock = threading.Lock()
 
     # ── 供推帧管线调用（事件循环线程）──
-    def publish(self, utterance_id: int, idx: int, ts_ms: int, jpeg: bytes) -> None:
+    def publish(self, utterance_id: int, idx: int, ts_ms: int,
+                frame: np.ndarray) -> None:
         key = (utterance_id, idx, ts_ms)
         if key == self._key:
             return          # 多客户端重复下发同一帧：只记一次
         self._key = key
         self._seq += 1
-        self._jpeg = jpeg
-        self._idle = utterance_id == 0 or ts_ms == 0xFFFF
+        self._frame = frame
         if self._waiters:
             for fut in self._waiters:
                 if not fut.done():
                     fut.set_result(self._seq)
             self._waiters.clear()
 
-    def latest(self) -> tuple[int, bytes | None]:
-        return self._seq, self._jpeg
+    def latest(self) -> tuple[int, np.ndarray | None]:
+        return self._seq, self._frame
+
+    def prepared(self) -> tuple[int, np.ndarray | None]:
+        """返回（当前 seq，已缩到视频输出尺寸的 RGB 帧）。
+
+        多个 peer 的轨道共用这一次缩放：同一帧只 resize 一次，
+        后续 peer 直接拿缓存；新帧到来时才重算（懒转换，没人看的帧不花 CPU）。
+        """
+        with self._prep_lock:
+            if self._frame is None:
+                return self._seq, None
+            if self._prepared_seq != self._seq:
+                h, w = self._frame.shape[:2]
+                self._prepared = prepare_video_frame(
+                    self._frame, fit_video_size(w, h))
+                self._prepared_seq = self._seq
+            return self._prepared_seq, self._prepared
 
     # ── 供 WebRTC 轨道使用 ──
     def add_subscriber(self) -> None:
@@ -106,10 +142,10 @@ class MediaHub:
 
 
 class _AvatarVideoTrack(MediaStreamTrack):
-    """把 MediaHub 的最新 JPEG 转成 H.264 可用的 av.VideoFrame，恒定 25fps。
+    """把 MediaHub 的最新原始帧转成 av.VideoFrame，恒定 25fps。
 
-    渲染管线本身约 10fps（单帧 100ms），这里按 25fps 重复最新帧，保持
-    RTP 时间轴连续——重复帧被编码器压成极小的 P 帧，几乎不占带宽。
+    渲染管线本身可能低于 25fps（单帧 40~100ms），这里按 25fps 重复最新帧，
+    保持 RTP 时间轴连续——重复帧被编码器压成极小的 P 帧，几乎不占带宽。
     """
 
     kind = "video"
@@ -124,25 +160,12 @@ class _AvatarVideoTrack(MediaStreamTrack):
         self._convert_ms = 0.0
         self._convert_count = 0
 
-    # 在 executor 里跑：解码 + 缩放 + 幕布合成（约 8~12ms）
-    def _convert(self, jpeg: bytes) -> av.VideoFrame:
+    # 在 executor 里跑：取共享缩放帧 + RGB 直转 VideoFrame
+    def _convert(self) -> tuple[int, av.VideoFrame | None]:
         t0 = time.monotonic()
-        arr = np.frombuffer(jpeg, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise ValueError("bad jpeg")
-        h, w = bgr.shape[:2]
-        scale = min(1.0, float(VIDEO_MAX_SIDE) / float(max(h, w)))
-        tw = max(2, int(round(w * scale / 2.0)) * 2)
-        th = max(2, int(round(h * scale / 2.0)) * 2)
-        if (tw, th) != (w, h):
-            bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
-
-        # 不做任何前景/背景合成：视频只负责「会动的画面」，透明由客户端用
-        # 服务端一次算好并缓存的静态蒙版（/api/avatar/mask）做 dstIn 抠像。
-        # 早期版本在服务端合成绿幕再让客户端色键，H.264 色度下采样会在人物
-        # 边缘留一圈绿边；蒙版路线与旧 JPEG 通路的观感完全一致。
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        seq, rgb = self._hub.prepared()
+        if rgb is None:
+            return seq, None
         frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
         self._convert_ms += (time.monotonic() - t0) * 1000.0
         self._convert_count += 1
@@ -151,7 +174,7 @@ class _AvatarVideoTrack(MediaStreamTrack):
                   flush=True)
             self._convert_ms = 0.0
             self._convert_count = 0
-        return frame
+        return seq, frame
 
     async def recv(self) -> av.VideoFrame:
         loop = asyncio.get_running_loop()
@@ -164,11 +187,13 @@ class _AvatarVideoTrack(MediaStreamTrack):
         await self._hub.wait_change(self._seq, 0.5 / VIDEO_FPS)
         self._n += 1
 
-        seq, jpeg = self._hub.latest()
-        if jpeg is not None and seq != self._seq:
+        seq, has_frame = self._hub.latest()
+        if has_frame is not None and seq != self._seq:
             try:
-                self._frame = await loop.run_in_executor(None, self._convert, jpeg)
-                self._seq = seq
+                seq, frame = await loop.run_in_executor(None, self._convert)
+                if frame is not None:
+                    self._frame = frame
+                    self._seq = seq
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
         if self._frame is None:

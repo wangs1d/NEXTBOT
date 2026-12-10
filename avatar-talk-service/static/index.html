@@ -34,6 +34,11 @@
     box-shadow: 0 8px 34px rgba(59,130,246,.28);
   }
   #view { width: 100%; height: 100%; display: block; }
+  /* WebRTC 视频源：只用来解码，画面由 drawLoop 画到 canvas（含蒙版抠像） */
+  .rtc-video {
+    position: absolute; left: 0; top: 0; width: 1px; height: 1px;
+    opacity: 0; pointer-events: none;
+  }
   .stage.wide { width: 360px; height: 480px; }
   .nametag-row { margin-top: 8px; display: flex; align-items: center; gap: 8px; }
   .nametag {
@@ -108,6 +113,7 @@
   <header>
     <div class="stage idle" id="stage">
       <canvas id="view" width="480" height="640"></canvas>
+      <video id="rtcVideo" class="rtc-video" autoplay playsinline muted></video>
       <div class="upload-overlay" id="uploadOverlay" hidden>
         <div class="upload-box">
           <div class="upload-text" id="uploadText" hidden></div>
@@ -142,9 +148,9 @@
 
   const view = document.getElementById('view');
   // 必须是 alpha:true：人物抠图靠 destination-in 把人物之外的像素擦成透明，
-  // 一旦画布没有 alpha 通道（alpha:false），擦掉的部分会被画成黑底，抠图
-  // 在页面上等于完全没生效（手机/桌面 WebView 的 mini、detail 都是这页）。
+  // 一旦画布没有 alpha 通道（alpha:false），擦掉的部分会被画成黑底。
   const ctx = view.getContext('2d', { alpha: true, desynchronized: true });
+  const rtcVideo = document.getElementById('rtcVideo');
   const stage = document.getElementById('stage');
   const statusEl = document.getElementById('status');
   const chat = document.getElementById('chat');
@@ -158,15 +164,12 @@
   const fpsHint = document.getElementById('fpsHint');
 
   // ── 画布位图尺寸 = 容器显示尺寸（关键：canvas 不支持 object-fit）──
-  // 以前固定 480×640 位图，靠 CSS 铺满容器。容器宽高比不等于 3:4 时，
-  // 浏览器会把位图**直接拉伸**（手机全屏约 0.55 比例 → 横向压缩 1.36 倍，
-  // 人脸被拉长变窄，这是「脸很奇怪」的直接原因）。改成随容器尺寸重设位图，
-  // 再由 drawBitmap 的 cover 逻辑裁切，任何容器比例下人物比例都正确。
-  let lastBitmap = null;                // 最近一帧位图：resize 后按新尺寸重绘
+  // 固定位图靠 CSS 铺满会把脸拉伸；改成随容器尺寸重设位图，再由 drawVideo
+  // 的 cover 逻辑裁切，任何容器比例下人物比例都正确。
   let S = 480;                          // 画布宽（CSS 像素 × dpr，封顶）
   let SH = 640;                         // 画布高
   const DPR = Math.min(window.devicePixelRatio || 1, 2);
-  const MAX_SIDE = 900;                 // 位图长边上限：再大只是浪费解码/绘制
+  const MAX_SIDE = 900;                 // 位图长边上限
 
   function syncCanvasSize() {
     const cw = view.clientWidth || 0;
@@ -187,8 +190,7 @@
     return true;
   }
 
-  // mini 模式（圆形头像）保持方形画布：圆形裁切下 3:4 只会被切掉上下，
-  // 方形位图 = 容器比例，最省事也最清晰。
+  // mini 模式（圆形头像）保持方形画布
   if (miniMode) {
     S = 480;
     SH = 480;
@@ -200,47 +202,28 @@
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // 容器尺寸变化（旋转/分屏/键盘弹出/WebView 首帧）→ 重设位图并重绘
   if (typeof ResizeObserver !== 'undefined') {
     try {
-      new ResizeObserver(() => {
-        if (syncCanvasSize()) {
-          clearStage();
-          if (lastBitmap) drawBitmap(lastBitmap);
-        }
-      }).observe(view);
+      new ResizeObserver(() => { syncCanvasSize(); }).observe(view);
     } catch (e) { /* 老 WebView 没有 ResizeObserver 时退回 resize 事件 */ }
   }
-  window.addEventListener('resize', () => {
-    if (syncCanvasSize()) {
-      clearStage();
-      if (lastBitmap) drawBitmap(lastBitmap);
-    }
-  });
-  let SERVER_FPS = 15;
-  let prebufferN = 10;
-  let streamEvery = 1;   // 服务端说话抽帧档：输出帧间隔 = every × 帧时长
+  window.addEventListener('resize', syncCanvasSize);
 
+  let SERVER_FPS = 25;
   let ws = null;
+  let pc = null;
   let paused = miniMode;
   let listening = false;   // 倾听态：宿主（Flutter/页面）经 __avatar.setListening 控制
   let reconnectTimer = 0;
-  let playing = false;
+  let rtcRetry = 0;
   let speaking = false;
-  let frames = new Map();               // frameIdx -> {ts, bmp}
-  let frameOrder = [];                  // 按 ts 排序的 frameIdx
-  let lastDrawn = -1;
-  let lastDrawnTs = 0;   // 最近绘制帧的运动轴 ts（算真实口型滞后用）
-  let inflightFrames = 0;               // 正在解码、还没进 frames 的帧数
-  let rafId = 0;
+  let playing = false;
+  let allReceived = false;              // 服务端 speak_end 已到：音频再播完就收尾
 
   // ── 会话状态（服务端 FSM 权威，本端镜像）──
-  // 服务端对话状态机 idle/listening/thinking/speaking 的状态快照经
-  // state_changed 推送；flush 携带被打断的 utterance_id，晚于它的旧会话
-  // 帧/音频全部丢弃（barge-in 治理）。
   let fsmState = 'idle';
-  let blockedUtt = 0;                   // 已 flush 的会话号：<= 它的说话帧/音频丢弃
-  let curUtt = 0;                       // 当前正在接收的说话会话号
+  let blockedUtt = 0;                   // 已 flush 的会话号：<= 它的音频丢弃
+  let curUtt = 0;
   const FSM_STATUS = {
     idle: '就绪',
     listening: '倾听中…',
@@ -250,31 +233,16 @@
 
   // ── 音频：WebAudio 统一时间轴 ──
   // 服务端按句下发 PCM（每句带 offset_ms），这里按绝对时间背靠背调度，
-  // 所有句共用 baseAt 这一个时间原点，画面也用它取帧，句与句之间不会漂。
+  // 所有句共用 baseAt 这一个时间原点。画面由 WebRTC 连续推流，不再需要
+  // 帧缓冲/音频背压。
   let actx = null;
   let baseAt = 0;                       // 全局时间轴 0 对应的 actx.currentTime（0=未开始）
   let chunks = [];                      // {index, offsetMs, buf, scheduled}
   let sources = [];                     // 已调度的 BufferSource
   let audioTotalMs = 0;
-  let firstChunkDurMs = 0;              // 首句音频时长（判断首句画面是否已烘够）
-  let bufferedUntilMs = 0;              // 已收到的说话帧覆盖到的时间点
-  let allReceived = false;
-  let audioBackpressure = false;
-  let audioPausePending = false;
-  let audioResumePending = false;
-  let avPauseStartedAt = 0;
-  // 音频背压阈值：帧断供时暂停音频等画面，但恢复阈值不能太高——
-  // 700ms 意味着每断一次就硬停 0.7s（长句实测单次停 3s，用户听到的是
-  // 说话中间突然卡住）。450ms 已够覆盖一个窗口级断档，停顿时长明显更短。
-  const AV_LOW_BUFFER_MS = 180;
-  const AV_RESUME_BUFFER_MS = 450;
 
   // ── 埋点 ──
-  const tele = {
-    sendAt: 0, speakAt: 0, firstFrameAt: 0, ttsMs: 0,
-    drawn: 0, driftSum: 0, maxDrift: 0, late: 0, lateAudio: 0,
-    avPauses: 0, avPausedMs: 0,
-  };
+  const tele = { sendAt: 0, speakAt: 0, firstChunkAt: 0, ttsMs: 0 };
   function sendTelemetry(kind, data) {
     const rec = Object.assign({ src: 'client', kind, t: Date.now() }, data || {});
     try {
@@ -297,36 +265,14 @@
   }
   clearStage();
 
-  // barge-in 收尾：只复位舞台状态类，不清画布（空闲帧会立刻接管画面）
+  // barge-in 收尾：只复位舞台状态类，画面由视频流继续接管
   function clearSpeechStage() {
     stage.classList.add('idle');
     stage.classList.remove('speaking');
     sendBtn.disabled = false;
   }
 
-  function drawBitmap(bmp) {
-    // cover：保持原比例、居中裁剪到画布（避免非 3:4 素材被拉伸变形）
-    lastBitmap = bmp;
-    const iw = bmp.width || 0;
-    const ih = bmp.height || 0;
-    if (!iw || !ih) return;
-    const scale = Math.max(S / iw, SH / ih);
-    const dw = iw * scale;
-    const dh = ih * scale;
-    const dx = (S - dw) / 2;
-    const dy = (SH - dh) / 2;
-    ctx.drawImage(bmp, dx, dy, dw, dh);
-    // 人物蒙版（背景透明化）：destination-in 抠掉人物羽化边缘外的一切。
-    // 源图背景已在服务端内存抠像时替换为中性色，头动的位移容差带
-    // 露出的也是同色，与底色融为一体。
-    if (maskImg) {
-      ctx.globalCompositeOperation = 'destination-in';
-      ctx.drawImage(maskImg, dx, dy, dw, dh);
-      ctx.globalCompositeOperation = 'source-over';
-    }
-  }
-
-  // 人物 alpha 蒙版：按 ready/avatar_changed 的 mask_rev 增量拉一次
+  // ── 人物 alpha 蒙版：按 ready/avatar_changed 的 mask_rev 增量拉一次 ──
   let maskImg = null;
   let maskRev = -1;
   async function fetchMask(rev) {
@@ -340,108 +286,57 @@
     } catch (e) { /* 蒙版不可用：保持不透明 */ }
   }
 
-  function drawFrame(bmp) {
-    drawBitmap(bmp);
+  // ── 视频绘制：WebRTC 流 → canvas（cover + dstIn 抠像）──
+  // 只在「真的有新视频帧」时重绘，不再 60fps 空转画同一张 25fps 画面。
+  function drawVideo() {
+    if (rtcVideo.readyState < 2) return;
+    const iw = rtcVideo.videoWidth;
+    const ih = rtcVideo.videoHeight;
+    if (!iw || !ih) return;
+    // cover：保持原比例、居中裁剪到画布
+    const scale = Math.max(S / iw, SH / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    const dx = (S - dw) / 2;
+    const dy = (SH - dh) / 2;
+    if (miniMode) {
+      ctx.clearRect(0, 0, S, SH);
+    } else {
+      ctx.fillStyle = '#dcdce2';
+      ctx.fillRect(0, 0, S, SH);
+    }
+    ctx.drawImage(rtcVideo, dx, dy, dw, dh);
+    // 人物外的像素擦成透明（与旧帧流 destination-in 完全一致）
+    if (maskImg) {
+      ctx.globalCompositeOperation = 'destination-in';
+      ctx.drawImage(maskImg, dx, dy, dw, dh);
+      ctx.globalCompositeOperation = 'source-over';
+    }
   }
 
-  // ── 帧调度：按 WebAudio 统一时间轴取帧 ──
-  function maxFrameIdx() {
-    let m = -1;
-    for (const k of frames.keys()) if (k > m) m = k;
-    return m;
+  function startVideoLoop() {
+    // Chrome/Safari 支持按视频帧回调；老 WebView 退回 rAF。
+    if (typeof rtcVideo.requestVideoFrameCallback === 'function') {
+      const onFrame = () => {
+        drawVideo();
+        rtcVideo.requestVideoFrameCallback(onFrame);
+      };
+      rtcVideo.requestVideoFrameCallback(onFrame);
+    } else {
+      const onFrame = () => {
+        requestAnimationFrame(onFrame);
+        drawVideo();
+      };
+      requestAnimationFrame(onFrame);
+    }
   }
+  startVideoLoop();
+  // 音频收尾与画面无关的低频检查（RTC 断流时也能正常结束说话态）
+  setInterval(checkAudioDone, 200);
 
-  function updateAudioBackpressure(tms) {
-    if (!playing || !actx || actx.state === 'closed') return;
-    const bufferMs = bufferedUntilMs - tms;
-    if (audioBackpressure) {
-      if (!audioResumePending && actx.state === 'suspended' &&
-          ((allReceived && inflightFrames === 0) || bufferMs >= AV_RESUME_BUFFER_MS)) {
-        audioResumePending = true;
-        actx.resume().then(() => {
-          if (audioBackpressure) {
-            const pausedMs = performance.now() - avPauseStartedAt;
-            tele.avPausedMs += pausedMs;
-            sendTelemetry('av_resume', {
-              audio_ms: Math.round((actx.currentTime - baseAt) * 1000),
-              paused_ms: Math.round(pausedMs),
-            });
-            audioBackpressure = false;
-          }
-          audioResumePending = false;
-        }).catch(() => { audioResumePending = false; });
-      }
-      return;
-    }
-    if (allReceived || audioPausePending || actx.state !== 'running' ||
-        bufferMs >= AV_LOW_BUFFER_MS) return;
-    audioPausePending = true;
-    actx.suspend().then(() => {
-      audioPausePending = false;
-      if (!playing) return;
-      if (allReceived && inflightFrames === 0) {
-        actx.resume().catch(() => {});
-        return;
-      }
-      audioBackpressure = true;
-      tele.avPauses++;
-      avPauseStartedAt = performance.now();
-      sendTelemetry('av_pause', {
-        audio_ms: Math.round(tms),
-        buffer_ms: Math.round(bufferMs),
-      });
-    }).catch(() => { audioPausePending = false; });
-  }
+  function setStatus(t) { statusEl.textContent = t; }
 
-  function tick() {
-    rafId = requestAnimationFrame(tick);
-    if (!playing || !baseAt || frameOrder.length === 0) return;
-
-    // 全局时间轴：所有分句的 PCM 都排在这条轴上，画面也按它取帧
-    const tms = (actx.currentTime - baseAt) * 1000;
-    updateAudioBackpressure(tms);
-
-    // 取时间戳最接近音频时钟的一帧；提前 tolerance 选下一帧会让口型系统性超前。
-    // 不用二分：createImageBitmap 是异步的，帧到达顺序可能乱序。
-    // tolerance 必须覆盖「半个输出帧间隔」：抽帧档 every>1 时输出帧 ts 间隔是
-    // every×帧时长，若窗口只有单帧时长的 28ms，取帧时机会系统性偏移，甚至
-    // 音频时钟扫过帧间隙时画面停滞——同步锚点仍是音频时钟，只是窗口放宽。
-    const outFrameMs = streamEvery * 1000 / (SERVER_FPS || 25);
-    const tolerance = Math.max(1000 / (SERVER_FPS || 25) / 2 + 8,
-                               outFrameMs / 2 + 8);
-    let pick = -1;
-    let bestDist = Infinity;
-    for (let i = 0; i < frameOrder.length; i++) {
-      const f = frames.get(frameOrder[i]);
-      if (!f) continue;
-      const dist = Math.abs(f.ts - tms);
-      if (dist <= tolerance && dist < bestDist) {
-        bestDist = dist;
-        pick = frameOrder[i];
-      }
-    }
-    if (pick >= 0 && pick !== lastDrawn) {
-      lastDrawn = pick;
-      const fr = frames.get(pick);
-      lastDrawnTs = fr.ts;
-      drawFrame(fr.bmp);
-      // 埋点：本帧对应时刻与播放时钟的偏差（正=画面落后音频）
-      if (playing) {
-        const drift = tms - fr.ts;
-        tele.drawn++;
-        tele.driftSum += drift;
-        if (drift > tele.maxDrift) tele.maxDrift = drift;
-      }
-    }
-
-    // 收句完成：帧已收全（且没有还在解码的帧）并且画到最后一帧
-    if (allReceived && inflightFrames === 0 && lastDrawn >= maxFrameIdx()) {
-      finishPlayback(); return;
-    }
-    // 兜底：帧丢失时不要永远卡在说话态
-    if (allReceived && tms > audioTotalMs + 1500) finishPlayback();
-  }
-
+  // ── 音频调度 ──
   function ensureAudio() {
     if (!actx) {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -465,30 +360,22 @@
       if (v >= 0x8000) v -= 0x10000;
       ch[i] = v / 32768;
     }
+    if (!tele.firstChunkAt) tele.firstChunkAt = performance.now();
     chunks.push({ index, offsetMs, buf, scheduled: false });
     audioTotalMs = Math.max(audioTotalMs, offsetMs + buf.duration * 1000);
     scheduleAudio();
   }
 
-  // 把还没排队的句子排进 WebAudio；统一时间原点在第一帧缓冲够时确定
-  function scheduleAudio(force) {
-    if (!actx) return;
-    if (!chunks.length) return;
+  // 把还没排队的句子排进 WebAudio；统一时间原点在首块音频到达时确定。
+  // 视频是连续流，无需等画面帧凑够预缓冲。
+  function scheduleAudio() {
+    if (!actx || !chunks.length) return;
     if (!baseAt) {
-      const frameMs = 1000 / (SERVER_FPS || 14);
-      // 正常情况下凑够预缓冲再开播；但如果首句本身很短（帧数不到预缓冲），
-      // 只要首句画面已经全部渲染出来就直接开播，不然要等整段回复渲染完才出声。
-      const covered = firstChunkDurMs > 0 &&
-        bufferedUntilMs >= firstChunkDurMs - frameMs * 2;
-      const need = force ? 1 : prebufferN;
-      if (frames.size < need && !covered) return;
-      // 留 60ms 调度余量，保证第一句不是"已经迟了"才被 start
-      baseAt = actx.currentTime + 0.06;
+      baseAt = actx.currentTime + 0.06;   // 留 60ms 调度余量
       playing = true;
       beginRender();
       sendTelemetry('playback_start', {
         tts_ms: tele.ttsMs,
-        prebuffer: prebufferN,
         audio_ms: Math.round(audioTotalMs),
       });
     }
@@ -496,7 +383,6 @@
       if (c.scheduled) continue;
       const target = baseAt + c.offsetMs / 1000;
       const when = Math.max(target, actx.currentTime + 0.01);
-      if (when - target > 0.06) tele.lateAudio++;
       const src = actx.createBufferSource();
       src.buffer = c.buf;
       src.connect(actx.destination);
@@ -506,18 +392,45 @@
     }
   }
 
-  // 音频已排上 + 帧缓冲足够，两个条件都满足才真正开始
-  // force=true：数据已经收全但帧数不足预缓冲（很短的句子），直接开播
-  function tryStart(force) {
-    if (!speaking) return;
-    scheduleAudio(force);
-  }
-
   function beginRender() {
     stage.classList.remove('idle');
     stage.classList.add('speaking');
     setStatus('说话中…');
-    if (!rafId) tick();
+  }
+
+  // 视频流不结束（空闲也在推），播放结束以「服务端说完了 + 音频播完」为准
+  function checkAudioDone() {
+    if (!speaking || !playing || !allReceived || !actx || !baseAt) return;
+    const tms = (actx.currentTime - baseAt) * 1000;
+    if (tms >= audioTotalMs + 300) finishPlayback();
+  }
+
+  function resetSpeech() {
+    for (const s of sources) { try { s.stop(); } catch (e) { /* 已结束 */ } }
+    sources = [];
+    chunks = [];
+    baseAt = 0;
+    audioTotalMs = 0;
+    playing = false;
+    speaking = false;
+    allReceived = false;
+  }
+
+  function finishPlayback() {
+    if (!speaking) return;
+    speaking = false;
+    playing = false;
+    allReceived = false;
+    for (const s of sources) { try { s.stop(); } catch (e) { /* 已播完 */ } }
+    sources = [];
+    stage.classList.add('idle');
+    stage.classList.remove('speaking');
+    sendBtn.disabled = false;
+    setStatus(FSM_STATUS[fsmState] || '就绪');
+    sendTelemetry('playback_end', {
+      tts_ms: tele.ttsMs,
+      audio_s: Math.round(audioTotalMs) / 1000,
+    });
   }
 
   // ── 消息 ──
@@ -529,35 +442,101 @@
     chat.scrollTop = chat.scrollHeight;
   }
 
-  function setStatus(t) { statusEl.textContent = t; }
-
-  function resetSpeech() {
-    for (const s of sources) { try { s.stop(); } catch (e) { /* 已结束 */ } }
-    sources = [];
-    chunks = [];
-    baseAt = 0;
-    audioTotalMs = 0;
-    firstChunkDurMs = 0;
-    bufferedUntilMs = 0;
-    for (const v of frames.values()) v.bmp.close && v.bmp.close();
-    frames.clear();
-    frameOrder = [];
-    lastDrawn = -1;
-    lastDrawnTs = 0;
-    playing = false;
-    speaking = false;
-    allReceived = false;
-    audioBackpressure = false;
-    audioPausePending = false;
-    audioResumePending = false;
-    avPauseStartedAt = 0;
-    cancelAnimationFrame(rafId); rafId = 0;
+  // ── WebRTC 视频（H.264 over RTP，唯一视频下行）──
+  function closeRtc() {
+    clearTimeout(rtcRetry);
+    rtcRetry = 0;
+    if (rtcVideo.srcObject) {
+      try {
+        const tracks = rtcVideo.srcObject.getTracks();
+        for (const t of tracks) t.stop();
+      } catch (e) { /* ignore */ }
+      rtcVideo.srcObject = null;
+    }
+    const p = pc;
+    pc = null;
+    if (p) { try { p.close(); } catch (e) { /* ignore */ } }
   }
 
-  // ── WebSocket ──
+  function waitIce(p) {
+    return new Promise((resolve) => {
+      if (p.iceGatheringState === 'complete') { resolve(); return; }
+      let done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        p.removeEventListener('icegatheringstatechange', onChange);
+        resolve();
+      }
+      function onChange() {
+        if (p.iceGatheringState === 'complete') finish();
+      }
+      p.addEventListener('icegatheringstatechange', onChange);
+      setTimeout(finish, 3000);
+    });
+  }
+
+  function scheduleRtcRetry() {
+    if (paused) return;
+    const p = pc;
+    pc = null;
+    if (p) { try { p.close(); } catch (e) { /* ignore */ } }
+    clearTimeout(rtcRetry);
+    rtcRetry = setTimeout(() => { rtcRetry = 0; connectRtc(); }, 1500);
+  }
+
+  async function connectRtc() {
+    if (paused || pc) return;
+    let p = null;
+    try {
+      p = new RTCPeerConnection({ iceServers: [] });
+      pc = p;
+      p.addTransceiver('video', { direction: 'recvonly' });
+      p.ontrack = (ev) => {
+        if (p !== pc) return;
+        if (ev.streams && ev.streams[0]) {
+          rtcVideo.srcObject = ev.streams[0];
+        } else {
+          const ms = new MediaStream();
+          ms.addTrack(ev.track);
+          rtcVideo.srcObject = ms;
+        }
+        rtcVideo.play().catch(() => {});
+      };
+      p.onconnectionstatechange = () => {
+        if (p !== pc) return;
+        if (['failed', 'closed', 'disconnected'].includes(p.connectionState)) {
+          scheduleRtcRetry();
+        }
+      };
+      const offer = await p.createOffer();
+      await p.setLocalDescription(offer);
+      await waitIce(p);
+      if (p !== pc) return;
+      const res = await fetch('/api/webrtc/offer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sdp: p.localDescription.sdp, type: 'offer' }),
+      });
+      if (!res.ok) throw new Error('offer ' + res.status);
+      const ans = await res.json();
+      if (p !== pc) return;
+      await p.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
+    } catch (err) {
+      console.warn('[rtc] 建连失败', err);
+      if (p !== null && p === pc) {
+        pc = null;
+        try { p.close(); } catch (e) { /* ignore */ }
+      }
+      scheduleRtcRetry();
+    }
+  }
+
+  // ── 控制面 WebSocket（只走 JSON）──
   function disconnect() {
     clearTimeout(reconnectTimer);
     reconnectTimer = 0;
+    closeRtc();
     if (!ws) return;
     const old = ws;
     ws = null;
@@ -574,12 +553,13 @@
 
     socket.onopen = () => {
       setStatus('就绪');
-      // 重连后服务端状态会丢，重发当前倾听态
       if (listening && ws) ws.send(JSON.stringify({ type: 'listening', active: true }));
+      connectRtc();
     };
     socket.onclose = () => {
       if (ws !== socket) return;
       ws = null;
+      closeRtc();
       resetSpeech();
       if (paused) return;
       setStatus('连接断开，正在重连…');
@@ -587,181 +567,70 @@
     };
     socket.onerror = () => setStatus('连接异常');
 
-    socket.onmessage = async (ev) => {
+    socket.onmessage = (ev) => {
       if (paused || ws !== socket) return;
-      if (typeof ev.data === 'string') {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'ready') {
-          prebufferN = msg.prebuffer || 10;
-          if (msg.fps) {
-            SERVER_FPS = msg.fps;
-            fpsHint.textContent = `本地 GPU 实时驱动 · 约 ${msg.fps}fps`;
-          }
-          if (msg.mask_rev !== undefined && msg.mask_rev !== maskRev) {
-            fetchMask(msg.mask_rev);
-          }
-          // 状态快照对齐：重连后直接采用服务端当前状态
-          if (msg.state) fsmState = msg.state;
-          blockedUtt = 0;
-          setStatus(FSM_STATUS[fsmState] || '就绪');
-        } else if (msg.type === 'state_changed') {
-          // 服务端 FSM 转移：镜像状态驱动状态条（画面本身仍由帧流驱动）
-          fsmState = msg.state || fsmState;
-          setStatus(FSM_STATUS[fsmState] || '就绪');
-        } else if (msg.type === 'flush') {
-          // barge-in：被打断会话的晚到音频/帧全部作废，立即停住旧语音
-          const flushed = msg.utterance_id || 0;
-          if (flushed > blockedUtt) {
-            blockedUtt = flushed;
-            resetSpeech();
-            clearSpeechStage();
-          }
-        } else if (msg.type === 'speak_start') {
-          const utt = msg.utterance_id || 0;
-          if (utt && utt <= blockedUtt) return;   // 已被打断的旧会话
+      if (typeof ev.data !== 'string') return;   // 视频走 WebRTC，不再有二进制帧
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+
+      if (msg.type === 'ready') {
+        if (msg.fps) {
+          SERVER_FPS = msg.fps;
+          fpsHint.textContent = `本地 GPU 实时驱动 · 约 ${msg.fps}fps`;
+        }
+        if (msg.mask_rev !== undefined && msg.mask_rev !== maskRev) {
+          fetchMask(msg.mask_rev);
+        }
+        if (msg.state) fsmState = msg.state;
+        blockedUtt = 0;
+        setStatus(FSM_STATUS[fsmState] || '就绪');
+      } else if (msg.type === 'state_changed') {
+        fsmState = msg.state || fsmState;
+        if (!playing) setStatus(FSM_STATUS[fsmState] || '就绪');
+      } else if (msg.type === 'flush') {
+        // barge-in：被打断会话的晚到音频全部作废
+        const flushed = msg.utterance_id || 0;
+        if (flushed > blockedUtt) {
+          blockedUtt = flushed;
           resetSpeech();
-          curUtt = utt;
-          speaking = true;
-          prebufferN = msg.prebuffer || 8;
-          streamEvery = msg.every || 1;
-          // 重置埋点
-          tele.speakAt = performance.now();
-          tele.firstFrameAt = 0;
-          tele.ttsMs = msg.tts_ms || 0;
-          tele.drawn = 0; tele.driftSum = 0; tele.maxDrift = 0;
-          tele.late = 0; tele.lateAudio = 0;
-          tele.avPauses = 0; tele.avPausedMs = 0;
-          ensureAudio();
-          // 首句音频：合成完就下发，不等后面几句
-          firstChunkDurMs = msg.dur_ms || 0;
-          queuePcm(msg.index || 0, msg.offset_ms || 0, msg.audio);
-          setStatus(`首句合成完成 (${msg.tts_ms}ms)，缓冲中…`);
-        } else if (msg.type === 'speak_chunk') {
-          // 后续句子：播放期间陆续到达，直接排进同一条时间轴
-          if (!speaking) return;
-          const utt = msg.utterance_id || 0;
-          if (utt && curUtt && utt !== curUtt) return;   // 非当前会话（过期）
-          queuePcm(msg.index || 0, msg.offset_ms || 0, msg.audio);
-        } else if (msg.type === 'avatar_changed') {
-          if (msg.mask_rev !== undefined) fetchMask(msg.mask_rev);
-          // 服务端热切换完成：清掉旧头像残留帧，等待下一帧模型输出
-          resetSpeech();
-          clearStage();
-        } else if (msg.type === 'speak_end') {
-          const utt = msg.utterance_id || 0;
-          if (utt && curUtt && utt !== curUtt) return;   // 旧会话的结束信号
-          // 整段回复的帧（含收势帧）已经全部发完
-          allReceived = true;
-          setStatus(playing ? '说话中…' : (FSM_STATUS[fsmState] || '就绪'));
-          // 很短的句子可能帧数不足预缓冲：数据已收全就直接开播
-          tryStart(true);
-          if (!playing && frames.size === 0) finishPlayback();
-        } else if (msg.type === 'error') {
-          addMsg('sys', msg.message);
-          setStatus('出错');
-          sendBtn.disabled = false;
-          speaking = false;
-          playing = false;
-          allReceived = false;
-          stage.classList.add('idle'); stage.classList.remove('speaking');
+          clearSpeechStage();
         }
-        return;
-      }
-
-      // 二进制帧 v2：<uint32 utterance_id><uint32 idx><uint32 ts> + jpeg（12 字节头）
-      // utterance_id=0 为空闲帧；ts==0xFFFF 为空闲标记（与 v1 语义一致）
-      inflightFrames++;
-      const buf = await ev.data.arrayBuffer();
-      const dv = new DataView(buf);
-      const utt = dv.getUint32(0, true);
-      const idx = dv.getUint32(4, true);
-      const ts = dv.getUint32(8, true);
-      const bmp = await createImageBitmap(new Blob([buf.slice(12)], { type: 'image/jpeg' }));
-      inflightFrames--;
-      if (paused || ws !== socket) {
-        if (bmp.close) bmp.close();
-        return;
-      }
-
-      // 空闲微动帧：直接显示，不进同步队列
-      if (utt === 0 || ts === 0xFFFF) {
-        if (!playing) {
-          drawFrame(bmp);
-        }
-        if (bmp.close) bmp.close();
-        return;
-      }
-
-      // barge-in 治理：被打断会话的晚到帧直接丢弃（flush 已广播过会话号）
-      if (utt <= blockedUtt) {
-        if (bmp.close) bmp.close();
-        return;
-      }
-
-      frames.set(idx, { ts, bmp });
-      frameOrder.push(idx);
-      const frameMs = 1000 / (SERVER_FPS || 14);
-      if (ts + frameMs > bufferedUntilMs) bufferedUntilMs = ts + frameMs;
-
-      // 埋点：首个说话帧到达耗时 + 迟到帧（到达时音频已播过该时刻）
-      if (!tele.firstFrameAt) tele.firstFrameAt = performance.now();
-      if (playing && baseAt && actx) {
-        const tms = (actx.currentTime - baseAt) * 1000;
-        if (ts < tms - 120) tele.late++;
-      }
-
-      // 首帧不在到达时抢画，由播放时钟在 tick 中显示，避免预缓冲期间闪跳。
-
-      if (!playing) {
-        if (frames.size >= prebufferN) {
-          setStatus('说话中…');
-        }
-        tryStart();
+      } else if (msg.type === 'speak_start') {
+        const utt = msg.utterance_id || 0;
+        if (utt && utt <= blockedUtt) return;   // 已被打断的旧会话
+        resetSpeech();
+        curUtt = utt;
+        speaking = true;
+        tele.speakAt = performance.now();
+        tele.firstChunkAt = 0;
+        tele.ttsMs = msg.tts_ms || 0;
+        ensureAudio();
+        queuePcm(msg.index || 0, msg.offset_ms || 0, msg.audio);
+        setStatus(`首句合成完成 (${msg.tts_ms}ms)`);
+      } else if (msg.type === 'speak_chunk') {
+        if (!speaking) return;
+        const utt = msg.utterance_id || 0;
+        if (utt && curUtt && utt !== curUtt) return;   // 非当前会话（过期）
+        queuePcm(msg.index || 0, msg.offset_ms || 0, msg.audio);
+      } else if (msg.type === 'avatar_changed') {
+        if (msg.mask_rev !== undefined) fetchMask(msg.mask_rev);
+        // 服务端热切换完成：清掉旧头像残留，等待 RTC 推上新画面
+        resetSpeech();
+        clearStage();
+        clearSpeechStage();
+      } else if (msg.type === 'speak_end') {
+        const utt = msg.utterance_id || 0;
+        if (utt && curUtt && utt !== curUtt) return;
+        // 音频全部下发完毕：剩余音频播完后由 checkAudioDone 收尾
+        allReceived = true;
+        if (!playing) finishPlayback();
+      } else if (msg.type === 'error') {
+        addMsg('sys', msg.message);
+        setStatus('出错');
+        resetSpeech();
+        clearSpeechStage();
       }
     };
-  }
-
-  // 收句完成：画面已经播到最后一帧，这时才切回空闲
-  function finishPlayback() {
-    if (!playing && !speaking) return;
-    playing = false;
-    allReceived = false;
-    speaking = false;          // 必须复位，否则之后一直判定为"还在说话"、发不出下一句
-    for (const s of sources) { try { s.stop(); } catch (e) { /* 已播完 */ } }
-    sources = [];
-    setStatus('就绪');
-    stage.classList.add('idle');
-    stage.classList.remove('speaking');
-    sendBtn.disabled = false;
-    if (audioBackpressure && avPauseStartedAt) {
-      tele.avPausedMs += performance.now() - avPauseStartedAt;
-      audioBackpressure = false;
-    }
-
-    // 埋点：本次播放的真实表现
-    // final_lag_ms：收尾瞬间「音频时钟 − 当前画面帧 ts」= 真实口型滞后
-    // （drift 只统计换帧瞬间，画面停滞期的滞后在这里才暴露）。
-    const lagNow = (actx && baseAt) ? (actx.currentTime - baseAt) * 1000 : 0;
-    const dur = audioTotalMs / 1000;
-    sendTelemetry('playback_end', {
-      tts_ms: tele.ttsMs,
-      audio_s: Math.round(audioTotalMs) / 1000,
-      final_lag_ms: Math.max(0, Math.round(lagNow - lastDrawnTs)),
-      send_to_first_ms: (tele.firstFrameAt && tele.sendAt)
-        ? Math.round(tele.firstFrameAt - tele.sendAt) : null,
-      first_frame_ms: (tele.firstFrameAt && tele.speakAt)
-        ? Math.round(tele.firstFrameAt - tele.speakAt) : null,
-      drawn: tele.drawn,
-      disp_fps: dur > 0 ? Math.round(tele.drawn / dur * 10) / 10 : null,
-      drift_avg_ms: tele.drawn ? Math.round(tele.driftSum / tele.drawn) : null,
-      drift_max_ms: Math.round(tele.maxDrift),
-      late_frames: tele.late,
-      late_audio_chunks: tele.lateAudio,
-      av_pauses: tele.avPauses,
-      av_paused_ms: Math.round(tele.avPausedMs),
-      prebuffer: prebufferN,
-      server_fps: SERVER_FPS,
-    });
   }
 
   // ── 发送 ──
@@ -773,8 +642,7 @@
       addMsg('sys', '还没连上服务，请稍候再试');
       return;
     }
-    // 说话中发送 = barge-in：服务端协作打断在播语音（flush 旧会话），
-    // 这里不再拦截；音频解锁仍要在用户手势内完成。
+    // 说话中发送 = barge-in：服务端协作打断在播语音（flush 旧会话）。
 
     addMsg('me', text);
     tele.sendAt = performance.now();
@@ -833,7 +701,7 @@
       for (;;) {
         await new Promise(r => setTimeout(r, 400));
         const s = await (await fetch('/api/avatar/status/' + job, { cache: 'no-store' })).json();
-        showUpload('', s.progress || 15);   // 主流做法：过程只走进度条，不冒技术文案
+        showUpload('', s.progress || 15);   // 过程只走进度条，不冒技术文案
         if (s.state === 'ready') {
           hideUpload();
           clearStage();
@@ -866,9 +734,8 @@
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   });
 
-  // ── 打字驱动聆听态：用户开始输入 → 数字人注视镜头倾听（点头/关注表情）──
-  // 说话中不发送（打字不该触发 barge-in，barge-in 只属于语音链路）；
-  // 停止输入 4s 或发送后自动退出倾听。
+  // ── 打字驱动聆听态：用户开始输入 → 数字人注视镜头倾听 ──
+  // 说话中不发送（打字不该触发 barge-in）；停止输入 4s 或发送后自动退出倾听。
   let typingReaper = 0;
   input.addEventListener('input', () => {
     if (!speaking && !playing && !listening && ws &&

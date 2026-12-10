@@ -4,7 +4,7 @@
 1. LMDM 扩散按 25fps 生成运动序列（保证口型准确）
 2. 运动与渲染都按官方 25fps 时间轴输出，保证口型同步不落后
 3. warp 走官方 FP32 + autocast，decoder 走半精度，两者直通 CUDA Graph 输出模型画面
-4. 对外暴露推流式接口：喂音频 → 逐帧吐 (帧序号, 时间戳, JPEG)
+4. 对外暴露推流式接口：喂音频 → 逐帧吐 (帧序号, 时间戳, RGB 原始帧)
 
 依赖 D:\\Ditto\\repo 的 core 代码与 D:\\Ditto\\checkpoints 权重。
 """
@@ -757,7 +757,6 @@ class DittoEngine:
         smooth_k: int = 1,
         emo=4,               # 中性为底；实际使用官方 cfg 的情绪序列
         use_graph: bool = True,
-        jpeg_quality: int = 82,
         dec_size: int = 64,
     ):
         torch.backends.cudnn.benchmark = True
@@ -805,7 +804,6 @@ class DittoEngine:
         _t_net = time.time()
         _log(f"[骨架] 六个网络构造 {_t_net - _t_cfg:.1f}s（累计 {_t_net - t0:.1f}s）")
 
-        self.jpeg_quality = jpeg_quality
         self.dec_size = dec_size
         self.dtype = torch.float32
         self.decoder_dtype = torch.float16
@@ -2619,15 +2617,6 @@ class DittoEngine:
             else:
                 out = self._forward_gpu(xs_t, xd_t)
         return out.permute(0, 2, 3, 1)[0].cpu().numpy()
-
-    def encode_jpeg(self, frame_rgb: np.ndarray) -> bytes:
-        ok, buf = cv2.imencode(
-            ".jpg", cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR),
-            [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality],
-        )
-        if not ok:
-            raise RuntimeError("JPEG 编码失败")
-        return buf.tobytes()
 
     def end_speech(self):
         """一句说完：解除本句的表情锚点，空闲帧从中性重新起算。"""

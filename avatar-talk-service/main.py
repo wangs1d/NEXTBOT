@@ -1,11 +1,12 @@
 """Ditto 实时数字人服务。
 
-与一期的区别：不再生成整段视频，而是 WebSocket 逐帧推流 + 浏览器实时播放，
+与一期的区别：不再生成整段视频，而是逐帧渲染 + WebRTC 实时推流，
 实现「边说边动」的实时互动（类 Muse 体验）。
 
 接口：
 - GET  /            网页
-- WS   /ws          对话（发文本，收音频地址 + 逐帧 JPEG）
+- WS   /ws          控制面（发文本，收音频 PCM / 状态；视频走 WebRTC）
+- POST /api/webrtc/offer  WebRTC 信令（视频下行）
 - GET  /audio/*     TTS 音频
 - GET  /api/health  健康检查（引擎状态）
 
@@ -17,7 +18,6 @@ import base64
 import json
 import os
 import random
-import struct
 import sys
 import threading
 import time
@@ -38,7 +38,7 @@ sys.path.insert(0, str(SERVICE_DIR / "engine"))
 from tts import split_speech_chunks, synth_sentence  # noqa: E402
 import tts  # noqa: E402
 import websockets  # noqa: E402
-from webrtc_out import MediaHub, WebRTCOut  # noqa: E402
+from webrtc_out import MediaHub, WebRTCOut, fit_video_size  # noqa: E402
 
 STATIC_DIR = SERVICE_DIR / "static"
 AUDIO_DIR = SERVICE_DIR / "data" / "tts"
@@ -120,7 +120,8 @@ _reload_busy = False             # 是否有上传/重建正在进行
 IDLE_TASK = None                 # 全局空闲推帧任务
 IDLE_T0 = time.monotonic()       # 空闲微动时间基准（跨连接连续，头姿相位不跳变）
 
-# WebRTC 视频出口：所有推帧管线把 JPEG 发布到这里，RTP 侧只取最新帧。
+# WebRTC 视频出口：所有推帧管线把渲染出的原始 RGB 帧发布到这里，RTP 侧
+# 只取最新帧编码成 H.264。服务端全程不做 JPEG 编解码。
 # 透明由客户端用 `/api/avatar/mask`（注册时算好并缓存）做 dstIn 抠像，
 # 视频本身不做绿幕合成——避免 H.264 4:2:0 在轮廓上留绿边。
 MEDIA_HUB = MediaHub()
@@ -128,13 +129,12 @@ WEBRTC_OUT = WebRTCOut(MEDIA_HUB)
 
 
 class ClientConn:
-    """单连接媒体出口（MediaSink 接缝）：所有 JSON / 帧下发都走这里。
+    """单连接控制面（JSON 收发）。
 
-    以后接 WebRTC 等新传输时，按同样的 send_json / send_frame 表面换实现即可，
-    推帧循环（空闲池 / 说话管线）不感知传输。
+    视频不再走本连接：渲染帧只发布到 MediaHub，由 WebRTC 轨道编码下行；
+    这里只承担状态/音频等 JSON 消息。
 
-    失败语义：超时 ≠ 死亡（写可能已完成，只是慢——广播方按返回值摘除慢
-    连接即可，说话管线不能因一次超时就放弃整段语音）；只有硬错误
+    失败语义：超时 ≠ 死亡（写可能已完成，只是慢）；只有硬错误
     （连接关闭/重置）才标记 alive=False。
     """
 
@@ -142,9 +142,6 @@ class ClientConn:
         self.ws = ws
         self.lock = asyncio.Lock()
         self.alive = True
-        # WebRTC 客户端仍用 /ws 收 JSON 控制消息，但视频走 RTP：
-        # 置 False 后不再参与逐帧 JPEG 广播（否则带宽一个字都没省）。
-        self.frames_enabled = True
 
     async def _send(self, send_coro, timeout: float) -> bool:
         async def _do():
@@ -164,29 +161,10 @@ class ClientConn:
         return await self._send(
             lambda: self.ws.send_json(data), timeout)
 
-    async def send_frame(self, header: bytes, jpeg: bytes,
-                         timeout: float = 3.0) -> bool:
-        return await self._send(
-            lambda: self.ws.send_bytes(header + jpeg), timeout)
 
+CLIENTS: dict[WebSocket, ClientConn] = {}  # 在线控制连接（状态广播）
 
-CLIENTS: dict[WebSocket, ClientConn] = {}  # 在线连接（空闲帧广播 / 头像切换广播）
-
-
-def _frame_header(utterance_id: int, idx: int, ts_ms: int) -> bytes:
-    """二进制帧头 v2：<u32 utterance_id><u32 idx><u32 ts>，共 12 字节。
-
-    utterance_id=0 是空闲帧；ts==0xFFFF 保留为空闲帧标记（与 v1 语义一致）。
-    v1 的 6 字节 <u32 idx><u16 ts> 时间戳 65.5s 回绕且无会话号，barge-in
-    后客户端无法识别旧语句晚到帧——升级为 32 位时间戳 + 会话号。
-    """
-    return struct.pack("<III",
-                       utterance_id & 0xFFFFFFFF,
-                       idx & 0x7FFFFFFF,
-                       ts_ms & 0xFFFFFFFF)
-
-
-IDLE_TS = 0xFFFF          # 空闲帧标记（帧头 ts 字段，v1/v2 语义相同）
+IDLE_TS = 0xFFFF          # 空闲帧标记（仅用于 MediaHub 的去重键）
 
 # 自适应说话抽帧：本机（4060 Laptop）单帧推理 ~100ms（热节流 ~173ms），
 # 撑不起 25fps 播放——帧产出跟不上时客户端长时间静止等帧（比口型低帧率
@@ -485,9 +463,7 @@ def _new_engine(avatar: str | None):
         # 的 GESTURE_* 常量）。0 关闭手势层。2D 单图驱动下大手势放大同样会
         # 拉出 2D 伪影，默认收敛到 0.6（原 1.0；AVATAR_GESTURE_GAIN 可调回）。
         gesture_gain=_env_float("AVATAR_GESTURE_GAIN", 0.6),
-        # q82 会把牙缝/唇缘压糊（嘴部特写可见块状），q88 基本无损且编码
-        # 耗时相同（JPEG 在独立线程池流水，不占渲染预算）。
-        dec_size=64, jpeg_quality=_env_int("AVATAR_JPEG_QUALITY", 88),
+        dec_size=64,
     )
     return eng
 
@@ -583,7 +559,7 @@ async def _reload_avatar_job(job_id: str):
     头像完全内存化：原图字节取自 UPLOAD_PENDING，临时文件加载完即删；
     磁盘不保存任何头像图片（用户要求），服务重启后空载、等重新上传。
     """
-    global _reload_busy, ENGINE, SKELETON, HANDOFF_JPEG
+    global _reload_busy, ENGINE, SKELETON, HANDOFF_FRAME
     job = JOBS[job_id]
     loop = asyncio.get_running_loop()
     cold = ENGINE is None
@@ -636,10 +612,10 @@ async def _reload_avatar_job(job_id: str):
         })
         _reset_idle_pool()
         # 旧头像的交接帧绝不许淡入新人的画面（换头像重影的来源之一）：
-        # HANDOFF_JPEG 若还留着旧人最后一帧，新池烘焙完成后第一次建
+        # HANDOFF_FRAME 若还留着旧人最后一帧，新池烘焙完成后第一次建
         # _PoolPlayer 会拿它做 0.45s 交叉淡化 → 两个人像叠影。这里随池
         # 一起作废，重连后的第一帧就是干净的新人画面。
-        HANDOFF_JPEG = None
+        HANDOFF_FRAME = None
         if cold:
             # warmup 不再挡 ready：头像与首帧先出去，预热在后台补。
             # 旧实现里这一等 ~20s 全落在用户看空屏的关键路径上。
@@ -691,7 +667,7 @@ def _render_worker(ev_loop, queue, wav_path: str, motion_fps: int, render_fps: i
                    first: bool = True, last: bool = True,
                    precomputed_motions=None, motion_ready: threading.Event | None = None,
                    every: int = 1):
-    """在独立线程里跑引擎：音频 → 运动 → 渲染 → JPEG → 事件循环队列。
+    """在独立线程里跑引擎：音频 → 运动 → 渲染 → 原始帧 → 事件循环队列。
 
     抽帧按「输出帧号」驱动，保证每帧时间戳严格等于 i/render_fps，
     否则会累积系统性偏移，导致口型整体跑偏。
@@ -725,7 +701,6 @@ def _render_worker(ev_loop, queue, wav_path: str, motion_fps: int, render_fps: i
     first_frame_at = None
     t_first_motion = None
     t_infer = 0.0      # 引擎单帧推理（stitch + warp/decoder）
-    t_enc = 0.0        # JPEG 编码
     n_rendered = 0
 
     failed = True
@@ -770,68 +745,36 @@ def _render_worker(ev_loop, queue, wav_path: str, motion_fps: int, render_fps: i
         producer = threading.Thread(target=produce_motions, daemon=True)
         producer.start()
 
-        from concurrent.futures import ThreadPoolExecutor
+        while True:
+            item = motion_q.get()
+            if item is None:
+                break
+            idx, x_d_info = item
+            if t_first_motion is None:
+                t_first_motion = time.monotonic() - t_motion
+            out_i = plan.get(idx)
+            if out_i is None:
+                continue
+            if every > 1 and out_i % every \
+                    and not ENGINE.blink_active(motion_base + idx):
+                continue   # 自适应抽帧：跳帧不渲染；眨眼相位帧强制渲染 换播放节奏
+            if energy is not None and idx < len(energy):
+                x_d_info["_ges"] = (float(energy[idx]), idx / MOTION_FPS)
 
-        with ThreadPoolExecutor(max_workers=1) as jpeg_pool:
-            pending_jpeg = None
+            t_r = time.monotonic()
+            # 头部/表情全部走 LMDM + 官方 ctrl 通路，不叠加额外的句首/句尾表情淡变
+            frame = ENGINE.render_frame(x_d_info, motion_idx=motion_base + idx)
+            t_infer += time.monotonic() - t_r
+            _note_cost((time.monotonic() - t_r) * 1000)
+            n_rendered += 1
 
-            def encode_frame(frame):
-                nonlocal t_enc
-                t_enc_start = time.monotonic()
-                jpeg = ENGINE.encode_jpeg(frame)
-                t_enc += time.monotonic() - t_enc_start
-                return jpeg
-
-            def emit_frame(frame, out_i):
-                nonlocal pending_jpeg
-                if pending_jpeg is not None:
-                    previous, previous_i = pending_jpeg
-                    jpeg = previous.result()
-                    ts_ms = ts_base_ms + int(round(previous_i * 1000 / render_fps))
-                    asyncio.run_coroutine_threadsafe(
-                        queue.put(("frame", idx_base + previous_i, ts_ms, jpeg)), ev_loop
-                    )
-                pending_jpeg = (jpeg_pool.submit(encode_frame, frame), out_i)
-
-            def flush_jpeg():
-                nonlocal pending_jpeg
-                if pending_jpeg is not None:
-                    future, out_i = pending_jpeg
-                    jpeg = future.result()
-                    ts_ms = ts_base_ms + int(round(out_i * 1000 / render_fps))
-                    asyncio.run_coroutine_threadsafe(
-                        queue.put(("frame", idx_base + out_i, ts_ms, jpeg)), ev_loop
-                    )
-                    pending_jpeg = None
-
-            while True:
-                item = motion_q.get()
-                if item is None:
-                    break
-                idx, x_d_info = item
-                if t_first_motion is None:
-                    t_first_motion = time.monotonic() - t_motion
-                out_i = plan.get(idx)
-                if out_i is None:
-                    continue
-                if every > 1 and out_i % every \
-                        and not ENGINE.blink_active(motion_base + idx):
-                    continue   # 自适应抽帧：跳帧不渲染；眨眼相位帧强制渲染 换播放节奏
-                if energy is not None and idx < len(energy):
-                    x_d_info["_ges"] = (float(energy[idx]), idx / MOTION_FPS)
-
-                t_r = time.monotonic()
-                # 头部/表情全部走 LMDM + 官方 ctrl 通路，不叠加额外的句首/句尾表情淡变
-                frame = ENGINE.render_frame(x_d_info, motion_idx=motion_base + idx)
-                t_infer += time.monotonic() - t_r
-                _note_cost((time.monotonic() - t_r) * 1000)
-                n_rendered += 1
-
-                if first_frame_at is None:
-                    first_frame_at = time.monotonic() - t_start
-                emit_frame(frame, out_i)
-
-            flush_jpeg()
+            if first_frame_at is None:
+                first_frame_at = time.monotonic() - t_start
+            # 原始 RGB 帧直接进事件循环（WebRTC 侧统一转 VideoFrame）
+            ts_ms = ts_base_ms + int(round(out_i * 1000 / render_fps))
+            asyncio.run_coroutine_threadsafe(
+                queue.put(("frame", idx_base + out_i, ts_ms, frame)), ev_loop
+            )
 
         producer.join(timeout=2.0)
         if motion_errors:
@@ -849,20 +792,17 @@ def _render_worker(ev_loop, queue, wav_path: str, motion_fps: int, render_fps: i
             for k in range(TAIL_FRAMES):
                 tt = time.monotonic() - IDLE_T0
                 frame = ENGINE.render_idle(tt)
-                jpeg = ENGINE.encode_jpeg(frame)
                 ts_ms = ts_base_ms + int(round((n_out + k) * 1000 / render_fps))
                 asyncio.run_coroutine_threadsafe(
-                    queue.put(("frame", idx_base + n_out + k, ts_ms, jpeg)), ev_loop
+                    queue.put(("frame", idx_base + n_out + k, ts_ms, frame)), ev_loop
                 )
 
         total = time.monotonic() - t_start
         failed = False
-        render_avg = (t_infer + t_enc) / max(n_rendered, 1) * 1000
+        render_avg = t_infer / max(n_rendered, 1) * 1000
         print(
             f"[render] 读音频 {t_load:.2f}s | 运动算完 {t_first_motion:.2f}s | 首帧 {first_frame_at:.2f}s "
             f"| {n_rendered} 帧 共 {total:.2f}s | 渲染均 {render_avg:.1f}ms "
-            f"(推理 {t_infer / max(n_rendered, 1) * 1000:.1f}"
-            f" | 编码 {t_enc / max(n_rendered, 1) * 1000:.1f}) "
             f"| 实时比 {total / max(dur, 0.01):.2f}x",
             flush=True,
         )
@@ -903,18 +843,18 @@ def _stream_motion_step(stream, pcm24: bytes | None, first: bool = False):
 
 
 def _stream_render_one(x_d_info, idx: int):
-    """executor 内执行：单帧渲染 + JPEG 编码。逐帧下发用，不攒批。"""
+    """executor 内执行：单帧渲染（原始 RGB 帧）。逐帧下发用，不攒批。"""
     t0 = time.monotonic()
     frame = ENGINE.render_frame(x_d_info, motion_idx=idx)
     _note_cost((time.monotonic() - t0) * 1000)
-    return idx, ENGINE.encode_jpeg(frame)
+    return idx, frame
 
 
 def _stream_idle_one(n_out: int):
     """executor 内执行：收势帧一帧（空闲渲染器、全局时间基）。"""
     tt = time.monotonic() - IDLE_T0
     frame = ENGINE.render_idle(tt)
-    return n_out, ENGINE.encode_jpeg(frame)
+    return n_out, frame
 
 
 async def _collect_append_batch() -> tuple[list[str], bool]:
@@ -982,7 +922,7 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
     spoke = False
     n_frames = 0
     cancelled = False
-    last_tail_jpeg: bytes | None = None
+    last_tail_frame: np.ndarray | None = None
     # 流式音频限速：音频领先已渲染画面的上限（ms），见 audio 分支。
     # 这个值 = 口型相对声音的最大滞后量：pace 放行音频时，音频时钟最多
     # 超前画面这么久。要「确保音画同步」就得把它压在人眼无感范围
@@ -1061,7 +1001,7 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
                                             and not ENGINE.blink_active(idx):
                                         continue   # 抽帧跳帧；眨眼相位帧强制渲染
                                                     #（欠采样会把半闭态拉长到 120ms+）
-                                    idx, jpeg = await loop.run_in_executor(
+                                    idx, frame = await loop.run_in_executor(
                                         None, _stream_render_one, x_d_info, idx)
                                     if SPEAK_CANCEL.is_set():
                                         cancelled = True
@@ -1069,10 +1009,7 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
                                     n_frames += 1
                                     rendered_frames += 1
                                     _ts = int(round(idx * 1000 / RENDER_FPS))
-                                    MEDIA_HUB.publish(utt, idx, _ts, jpeg)
-                                    await conn.send_frame(
-                                        _frame_header(utt, idx, _ts),
-                                        jpeg, 3.0)
+                                    MEDIA_HUB.publish(utt, idx, _ts, frame)
                                 if cancelled:
                                     break
                                 if spoke and chunk_index > 0:
@@ -1158,31 +1095,21 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
                                         and not ENGINE.blink_active(idx):
                                     continue   # 尾窗同样按档抽帧（曾漏过滤），
                                                # 眨眼相位帧强制渲染
-                                idx, jpeg = await loop.run_in_executor(
+                                idx, frame = await loop.run_in_executor(
                                     None, _stream_render_one, x_d_info, idx)
                                 MEDIA_HUB.publish(
-                                    utt, idx, int(round(idx * 1000 / RENDER_FPS)), jpeg)
-                                await conn.send_frame(
-                                    _frame_header(
-                                        utt, idx,
-                                        int(round(idx * 1000 / RENDER_FPS))),
-                                    jpeg, 3.0)
+                                    utt, idx, int(round(idx * 1000 / RENDER_FPS)), frame)
                             await loop.run_in_executor(None, ENGINE.end_speech)
                             n_out = (motions[-1][0] + 1) if motions else 0
                             for k in range(TAIL_FRAMES):
-                                n_k, jpeg = await loop.run_in_executor(
+                                n_k, frame = await loop.run_in_executor(
                                     None, _stream_idle_one, n_out + k)
                                 MEDIA_HUB.publish(
-                                    utt, n_k, int(round(n_k * 1000 / RENDER_FPS)), jpeg)
-                                await conn.send_frame(
-                                    _frame_header(
-                                        utt, n_k,
-                                        int(round(n_k * 1000 / RENDER_FPS))),
-                                    jpeg, 3.0)
-                                last_tail_jpeg = jpeg
+                                    utt, n_k, int(round(n_k * 1000 / RENDER_FPS)), frame)
+                                last_tail_frame = frame
                             # 收势最后一帧交给空闲池做交接淡化（说完→空闲无缝）
-                            global HANDOFF_JPEG
-                            HANDOFF_JPEG = last_tail_jpeg
+                            global HANDOFF_FRAME
+                            HANDOFF_FRAME = last_tail_frame
                             await conn.send_json({"type": "speak_end",
                                                   "total_ms": offset_ms,
                                                   "utterance_id": utt})
@@ -1234,87 +1161,118 @@ async def _speak_streaming(conn: "ClientConn", text: str, utt: int,
 # 25fps 时 GPU 常驻 ~94%）。烘焙一段连续空闲帧常驻内存后，空闲态 GPU 归零；
 # listening/thinking/说话仍走实时渲染（它们需要状态专属微动）。
 # 循环感用「随机片段跳转 + 像素级交叉淡化」消除——与引擎微表情库同款节奏，
-# 淡化只在跳转/交接的 0.35~0.7s 内发生（decode+blend+encode ~25ms，纯 CPU）。
+# 淡化只在跳转/交接的 0.35~0.7s 内发生（blend ~5ms，纯 CPU）。
 #
+# 现在池里存的是原始 RGB 帧而不是 JPEG：帧先缩到 WebRTC 视频输出尺寸
+# （长边 ≤720），再按 AVATAR_IDLE_POOL_MB 做内存封顶。全尺寸原始帧
+# （960×1280×3 ≈ 3.7MB）在 40s×25fps 下要 3.7GB，无法常驻。
 POOL_SEC = _env_int("AVATAR_IDLE_POOL_SEC", 40)
-POOL_TARGET = POOL_SEC * RENDER_FPS if POOL_SEC > 0 else 0
+POOL_MAX_MB = _env_int("AVATAR_IDLE_POOL_MB", 320)
 POOL_FADE_MIN_S, POOL_FADE_MAX_S = 0.35, 0.7
-HANDOFF_JPEG: bytes | None = None   # 上一状态的最后一帧：交给池播放器淡出衔接
+HANDOFF_FRAME: np.ndarray | None = None   # 上一状态的最后一帧：交给池播放器淡出衔接
+
+
+def _pool_target_frames() -> int:
+    """池目标帧数：POOL_SEC 与内存预算双重封顶（帧按视频输出尺寸存储）。"""
+    if POOL_SEC <= 0 or ENGINE is None:
+        return 0
+    vw, vh = fit_video_size(*ENGINE.avatar_size)
+    per_frame = max(1, vw * vh * 3)
+    cap = (POOL_MAX_MB * 1024 * 1024) // per_frame
+    return max(0, min(POOL_SEC * RENDER_FPS, cap))
+
+
+def _pool_frame(frame: np.ndarray) -> np.ndarray:
+    """原始帧缩到视频输出尺寸再入池：池内存与 WebRTC 下行分辨率一致。"""
+    h, w = frame.shape[:2]
+    tw, th = fit_video_size(w, h)
+    if (tw, th) == (w, h):
+        return frame
+    return cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
 
 
 class _IdlePool:
-    def __init__(self, jpegs: list[bytes], fps_actual: float):
-        self.jpegs = jpegs
-        self.n = len(jpegs)
-        # 实际采样帧率：编码慢的机器上实渲只有 ~10fps，池必须按采集率
+    def __init__(self, frames: list[np.ndarray], fps_actual: float):
+        self.frames = frames
+        self.n = len(frames)
+        # 实际采样帧率：渲染慢的机器上实渲只有 ~10fps，池必须按采集率
         # 回放才是真实时间速度——按标称 RENDER_FPS 回放会把动作加速
         # n 倍（实测本机 1000 帧采了 99.5s，按 25fps 播 = 2.5x 快进）。
         self.fps = max(6.0, min(30.0, fps_actual))
 
 
 IDLE_POOL: _IdlePool | None = None
-IDLE_POOL_FRAMES: list[bytes] = []   # 攒帧中的池（空闲实渲边播边录，攒满即转正）
-IDLE_POOL_T0 = 0.0                   # 攒帧起始时间（算实际采样率用）
+IDLE_POOL_FRAMES: list[np.ndarray] = []   # 攒帧中的池（空闲实渲边播边录，攒满即转正）
+IDLE_POOL_T0 = 0.0                        # 攒帧起始时间（算实际采样率用）
 
 
-def _pool_record(jpeg: bytes):
+def _pool_record(frame: np.ndarray):
     """把空闲实渲帧录进池：零额外 GPU 成本（帧本来就要渲染）。
 
     只在纯 idle 态录（listening/thinking 的状态专属微动不进池），且调用方
     只送凉态帧（渲染 <130ms，热节流期的慢帧不进池，保证池内采样率均匀）。
-    攒满 POOL_TARGET 转正为播放池，之后空闲态 GPU 归零；池内容跨空闲
-    会话累积——分段采样 + 交叉淡化不关心段间空档。
+    攒满目标帧数转正为播放池，之后空闲态 GPU 归零；池内容跨空闲会话累积
+    ——分段采样 + 交叉淡化不关心段间空档。
     """
     global IDLE_POOL, IDLE_POOL_T0
-    if POOL_TARGET <= 0 or IDLE_POOL is not None or FSM.state != "idle":
+    target = _pool_target_frames()
+    if target <= 0 or IDLE_POOL is not None or FSM.state != "idle":
         return
     if not IDLE_POOL_FRAMES:
         IDLE_POOL_T0 = time.monotonic()
-    IDLE_POOL_FRAMES.append(jpeg)
-    if len(IDLE_POOL_FRAMES) >= POOL_TARGET:
+    IDLE_POOL_FRAMES.append(_pool_frame(frame))
+    if len(IDLE_POOL_FRAMES) >= target:
         span = max(1e-3, time.monotonic() - IDLE_POOL_T0)
         fps_actual = len(IDLE_POOL_FRAMES) / span
         IDLE_POOL = _IdlePool(IDLE_POOL_FRAMES, fps_actual)
+        mb = sum(f.nbytes for f in IDLE_POOL_FRAMES) / (1024 * 1024)
         _telemetry({"src": "server", "kind": "idle_pool_ready",
                     "frames": len(IDLE_POOL_FRAMES),
                     "capture_fps": round(fps_actual, 2),
-                    "sec": round(len(IDLE_POOL_FRAMES) / fps_actual, 1)})
+                    "sec": round(len(IDLE_POOL_FRAMES) / fps_actual, 1),
+                    "mb": round(mb, 1)})
         print(f"[idle] 预烘焙池就绪 {len(IDLE_POOL_FRAMES)} 帧"
-              f"（采集 {fps_actual:.1f}fps ≈ {len(IDLE_POOL_FRAMES) / fps_actual:.0f}s 内容），"
-              f"按采集率回放，空闲态 GPU 归零", flush=True)
+              f"（采集 {fps_actual:.1f}fps ≈ {len(IDLE_POOL_FRAMES) / fps_actual:.0f}s 内容，"
+              f"{mb:.0f}MB），按采集率回放，空闲态 GPU 归零", flush=True)
 
 
-def _blend_jpegs(ja: bytes, jb: bytes, w: float) -> bytes:
-    """像素级交叉淡化两张 JPEG（w = 新帧权重）。解码失败回退新帧。"""
-    a = cv2.imdecode(np.frombuffer(ja, np.uint8), cv2.IMREAD_COLOR)
-    b = cv2.imdecode(np.frombuffer(jb, np.uint8), cv2.IMREAD_COLOR)
-    if a is None:
-        return jb
-    if b is None:
-        return ja
-    mixed = cv2.addWeighted(a, 1.0 - w, b, w, 0.0)
-    q = int(getattr(ENGINE, "jpeg_quality", 88))
-    ok, buf = cv2.imencode(".jpg", mixed, [cv2.IMWRITE_JPEG_QUALITY, q])
-    return buf.tobytes() if ok else jb
+def _blend_frames(fa: np.ndarray | None, fb: np.ndarray | None,
+                  w: float) -> np.ndarray | None:
+    """像素级交叉淡化两张原始帧（w = 新帧权重）。"""
+    if fa is None:
+        return fb
+    if fb is None:
+        return fa
+    if fa.shape != fb.shape:
+        fb = cv2.resize(fb, (fa.shape[1], fa.shape[0]),
+                        interpolation=cv2.INTER_AREA)
+    return cv2.addWeighted(fa, 1.0 - w, fb, w, 0.0)
 
 
 class _PoolPlayer:
     """池播放器：随机片段推进，跳转与交接都做交叉淡化。
 
-    单线程使用（空闲推帧的 executor 内逐 tick 调用 next_jpeg），内部状态
+    单线程使用（空闲推帧的 executor 内逐 tick 调用 next_frame），内部状态
     不加锁。节拍按池的实际采集帧率（pool.fps）——内容里动作的「真实时间」
     是按采集率录的。from 为静态交接帧（handoff）时 from 侧不前进；池内
     跳转时两侧同步前进（与引擎 _idle_bank_frame 的节奏一致）。
     """
 
-    def __init__(self, pool: _IdlePool, handoff: bytes | None = None):
-        self.jpegs = pool.jpegs
+    def __init__(self, pool: _IdlePool, handoff: np.ndarray | None = None):
+        self.frames = pool.frames
         self.n = pool.n
         self.fps = pool.fps
         self.cur = random.randrange(self.n)
         self.jump_at = random.uniform(POOL_FADE_MIN_S * 4, 5.5) * self.fps
-        self.fade_from: bytes | None = handoff   # 静态交接帧（None=无淡化）
-        self.fade_pos = 0.0                      # from 为池内片段时的读位置
+        if handoff is not None:
+            # 交接帧可能是全尺寸渲染帧：先缩到池帧尺寸才能逐像素混合
+            h, w = handoff.shape[:2]
+            ph, pw = self.frames[0].shape[:2]
+            if (w, h) != (pw, ph):
+                handoff = cv2.resize(handoff, (pw, ph),
+                                     interpolation=cv2.INTER_AREA)
+        self.fade_from: np.ndarray | None = handoff   # 静态交接帧（None=无淡化）
+        self.fade_pos = 0.0                           # from 为池内片段时的读位置
         self.fade_static = handoff is not None
         self.fade_i = 0
         self.fade_dur = int(0.45 * self.fps)
@@ -1327,18 +1285,18 @@ class _PoolPlayer:
                             * self.fps)
         self.jump_at = random.uniform(2.5, 5.5) * self.fps
 
-    def next_jpeg(self) -> bytes:
-        cur_jpeg = self.jpegs[self.cur]
+    def next_frame(self) -> np.ndarray:
+        cur_frame = self.frames[self.cur]
         if self.fade_from is not None:
             # 淡化中：from 侧同步读（静态交接帧则保持同一张），权重缓动
             w = self.fade_i / max(self.fade_dur, 1)
             w = w * w * (3 - 2 * w)
             if self.fade_static:
-                from_jpeg = self.fade_from
+                from_frame = self.fade_from
             else:
-                from_jpeg = self.jpegs[int(self.fade_pos) % self.n]
+                from_frame = self.frames[int(self.fade_pos) % self.n]
                 self.fade_pos += 1.0
-            out = _blend_jpegs(from_jpeg, cur_jpeg, w)
+            out = _blend_frames(from_frame, cur_frame, w)
             self.fade_i += 1
             if self.fade_i >= self.fade_dur:
                 self.fade_from = None
@@ -1348,7 +1306,7 @@ class _PoolPlayer:
             # 到跳转节拍或临近池尾：淡到新随机片段（池尾跳转避免硬回绕接缝）
             self._start_fade(False, float(self.cur))
         self._advance()
-        return cur_jpeg
+        return cur_frame
 
     def tick_due(self) -> bool:
         return self.jump_at <= 0
@@ -1392,46 +1350,47 @@ def _idle_busy() -> bool:
 
 
 async def _idle_loop():
-    """全局空闲推帧：只渲染一份并广播给所有连接。
+    """全局空闲推帧：只渲染一份并发布给 WebRTC 出口。
 
     帧来源按 FSM 状态分流：idle 且池就绪 → 预烘焙池（GPU 零推理）；
     listening/thinking（或池未就绪）或空闲行为进行中 → 引擎实时
     render_idle（引擎按自身 listening/thinking 标志渲染对应微动，切换连续）。
     speaking 期间整条循环让位（TALKING_ANY）。说话结束/状态切回 idle 时用
-    HANDOFF_JPEG 或最后一帧实渲做交接淡化，状态之间无跳变。
+    HANDOFF_FRAME 或最后一帧实渲做交接淡化，状态之间无跳变。
     """
     loop = asyncio.get_running_loop()
-    global HANDOFF_JPEG
+    global HANDOFF_FRAME
     idx = 0
     render_ms = 0.0
     n_log = 0
     t_log = time.monotonic()
-    prepared_jpeg = None
+    prepared_frame = None
     player: _PoolPlayer | None = None
     player_pool: _IdlePool | None = None
     pool_next_t0 = time.monotonic()   # 池播放节拍基准（实渲靠渲染耗时自然限速，池要显式）
 
-    def render_idle_jpeg(tt):
+    def render_idle_frame(tt):
         t0 = time.monotonic()
         frame = ENGINE.render_idle(tt)
-        jpeg = ENGINE.encode_jpeg(frame)
         # 边播边录：纯 idle 实渲帧顺手进池，攒满转正后空闲态 GPU 归零。
         # 只收「凉态帧」（渲染 <130ms）：GPU 热节流期的慢帧不进池——池内容
         # 采样率不均匀会让回放忽快忽慢（热期 6fps / 凉期 10fps 混在一池，
         # 按 mean 率回放时热段被加速、凉段被减速）。
         cost = (time.monotonic() - t0) * 1000
         if cost <= 130.0:
-            _pool_record(jpeg)
-        return jpeg
+            _pool_record(frame)
+        return frame
 
     def pool_next():
-        return player.next_jpeg()
+        return player.next_frame()
 
     while True:
         try:
+            # 视频唯一出口是 WebRTC：没有 RTC 订阅者时没人看画面，空闲帧
+            # 一帧都不该渲染（只有控制 WS 连接、RTC 失败/后台时 GPU 归零）。
             if ENGINE is None or RELOADING.is_set() or TALKING_ANY.is_set() \
-                    or (not CLIENTS and not MEDIA_HUB.has_subscribers()):
-                prepared_jpeg = None
+                    or not MEDIA_HUB.has_subscribers():
+                prepared_frame = None
                 player = None
                 player_pool = None
                 await asyncio.sleep(0.1)
@@ -1440,8 +1399,8 @@ async def _idle_loop():
             t_frame = time.monotonic()
             async with GPU_LOCK:
                 if RELOADING.is_set() or TALKING_ANY.is_set() \
-                        or (not CLIENTS and not MEDIA_HUB.has_subscribers()):
-                    prepared_jpeg = None
+                        or not MEDIA_HUB.has_subscribers():
+                    prepared_frame = None
                     continue
                 try:
                     # 池播放仅在纯 idle 态；listening/thinking 走实时微动。
@@ -1451,10 +1410,10 @@ async def _idle_loop():
                             else None)
                     if pool is not None and (player is None or player_pool is not pool):
                         # 状态交接：说话收势帧 → listening/thinking 最后实渲帧 → 池，淡化衔接
-                        handoff = HANDOFF_JPEG
+                        handoff = HANDOFF_FRAME
                         if handoff is None and player is None:
-                            handoff = prepared_jpeg
-                        HANDOFF_JPEG = None   # 交接帧只消费一次
+                            handoff = prepared_frame
+                        HANDOFF_FRAME = None   # 交接帧只消费一次
                         player = _PoolPlayer(pool, handoff)
                         player_pool = pool
                     elif pool is None:
@@ -1462,49 +1421,23 @@ async def _idle_loop():
                         player = None
                         player_pool = None
 
-                    if prepared_jpeg is None:
+                    if prepared_frame is None:
                         if player is not None:
-                            prepared_jpeg = await loop.run_in_executor(None, pool_next)
+                            prepared_frame = await loop.run_in_executor(None, pool_next)
                         else:
-                            prepared_jpeg = await loop.run_in_executor(
-                                None, render_idle_jpeg, t_frame - IDLE_T0
+                            prepared_frame = await loop.run_in_executor(
+                                None, render_idle_frame, t_frame - IDLE_T0
                             )
-                    # 下一帧在发送当前帧时并行准备，隐藏网络与事件循环调度开销。
+                    # 下一帧在发布当前帧时并行准备，隐藏事件循环调度开销。
                     if player is not None:
-                        next_jpeg = loop.run_in_executor(None, pool_next)
+                        next_frame = loop.run_in_executor(None, pool_next)
                     else:
-                        next_jpeg = loop.run_in_executor(
-                            None, render_idle_jpeg, time.monotonic() - IDLE_T0
+                        next_frame = loop.run_in_executor(
+                            None, render_idle_frame, time.monotonic() - IDLE_T0
                         )
-                    header = _frame_header(0, idx, IDLE_TS)
-                    # WebRTC 出口：与 WS 广播解耦，即使没有 WS 客户端，
+                    # WebRTC 出口：与 WS 控制连接解耦，即使没有控制连接，
                     # 只要有 WebRTC peer 也照样产出（帧源只此一份）。
-                    MEDIA_HUB.publish(0, idx, IDLE_TS, prepared_jpeg)
-                    # 并发广播：一个卡死的连接最多拖住自己的 1.5s 超时，
-                    # 不能串行拖累其他连接的帧节奏（串行时一个僵尸连接
-                    # 会把全局推帧拖到 0.3fps）
-                    targets = [(ws, conn) for ws, conn in list(CLIENTS.items())
-                               if conn is not None and conn.frames_enabled]
-                    if targets:
-                        results = await asyncio.gather(
-                            *(conn.send_frame(header, prepared_jpeg, 1.5)
-                              for _, conn in targets))
-                        dropped = False
-                        for (ws, _conn), ok in zip(targets, results):
-                            if not ok:
-                                CLIENTS.pop(ws, None)
-                                dropped = True
-                                # 摘除的同时主动关连接：让客户端立刻感知断线
-                                # 并干净重连（重连即拿 ready 状态快照），而不是
-                                # 半死不活地丢尽后续广播（后台节流的读端常见）
-                                async def _close_late(w=ws):
-                                    try:
-                                        await asyncio.wait_for(w.close(), 1.0)
-                                    except Exception:  # noqa: BLE001
-                                        pass
-                                asyncio.ensure_future(_close_late())
-                        if dropped:
-                            print("[idle] 丢弃无响应的连接", flush=True)
+                    MEDIA_HUB.publish(0, idx, IDLE_TS, prepared_frame)
                     if player is not None:
                         # 池播放按采集率节拍（pool.fps）：不渲染就没有自然
                         # 耗时，裸跑会狂发帧白耗带宽；用标称 fps 会加速动作
@@ -1513,9 +1446,9 @@ async def _idle_loop():
                         if delta > 0:
                             await asyncio.sleep(delta)
                         pool_next_t0 = time.monotonic()
-                    prepared_jpeg = await next_jpeg
+                    prepared_frame = await next_frame
                 except Exception:  # noqa: BLE001
-                    prepared_jpeg = None
+                    prepared_frame = None
                     traceback.print_exc()
                     await asyncio.sleep(0.5)
                     continue
@@ -1530,7 +1463,7 @@ async def _idle_loop():
                       f"| 目标 {IDLE_FPS}fps | 来源 {src} | 状态 {FSM.state}", flush=True)
                 render_ms, n_log, t_log = 0.0, 0, now
         except Exception:  # noqa: BLE001
-            prepared_jpeg = None
+            prepared_frame = None
             player = None
             player_pool = None
             # 任何意外都不能让推帧循环退出
@@ -1737,7 +1670,7 @@ async def _speak_classic(conn: "ClientConn", text: str, utt: int, voice: str,
     idx_base = 0
     precomputed_motions = None
     cancelled = False
-    last_jpeg: bytes | None = None
+    last_frame: np.ndarray | None = None
 
     try:
         # 和空闲推帧共用 GPU_LOCK：空闲帧和说话帧都会 replay 同一条 CUDA Graph，
@@ -1752,7 +1685,9 @@ async def _speak_classic(conn: "ClientConn", text: str, utt: int, voice: str,
                 # 流式会话句数动态增长，不能用初始 len(sentences) 判定；
                 # 合成任务只在哨兵/超时后才 done，done 且 synth_q 排空 = 真没了。
                 last = synth_task.done() and synth_q.empty()
-                q: asyncio.Queue = asyncio.Queue(maxsize=256)
+                # 原始帧每帧约 3.7MB（960×1280），队列只留少量缓冲即可：
+                # 消费端（发布到 MediaHub）几乎不耗时，306 帧积压会吃掉 1GB+ 内存。
+                q: asyncio.Queue = asyncio.Queue(maxsize=8)
                 motion_base = int(round(ts_base * MOTION_FPS / 1000))
                 motion_ready = threading.Event()
                 task = loop.run_in_executor(
@@ -1776,15 +1711,10 @@ async def _speak_classic(conn: "ClientConn", text: str, utt: int, voice: str,
                                               "utterance_id": utt})
                         continue
 
-                    _, frame_idx, ts_ms, jpeg = item
-                    last_jpeg = jpeg
-                    MEDIA_HUB.publish(utt, frame_idx, ts_ms, jpeg)
-                    if not cancelled:
-                        # 取消后只排水不发帧；客户端按 flush 已丢旧会话
-                        if not await conn.send_frame(
-                            _frame_header(utt, frame_idx, ts_ms), jpeg, 3.0
-                        ):
-                            raise RuntimeError("客户端断开，中止本次语音")
+                    _, frame_idx, ts_ms, frame = item
+                    last_frame = frame
+                    MEDIA_HUB.publish(utt, frame_idx, ts_ms, frame)
+                    # 取消后只排水：客户端按 flush 已丢旧会话
                 await task
 
                 if cancelled:
@@ -1827,10 +1757,10 @@ async def _speak_classic(conn: "ClientConn", text: str, utt: int, voice: str,
         TALKING_ANY.clear()
 
     if not cancelled:
-        if last_jpeg is not None:
+        if last_frame is not None:
             # 收势最后一帧交给空闲池做交接淡化（说完→空闲无缝）
-            global HANDOFF_JPEG
-            HANDOFF_JPEG = last_jpeg
+            global HANDOFF_FRAME
+            HANDOFF_FRAME = last_frame
         await conn.send_json({"type": "speak_end", "total_ms": ts_base,
                               "utterance_id": utt})
     else:
@@ -1862,8 +1792,7 @@ async def ws_endpoint(sock: WebSocket):
     })
 
     conn = ClientConn(sock)
-    # ?media=rtc：客户端视频走 WebRTC，本连接只做控制面，不再收逐帧 JPEG。
-    conn.frames_enabled = (sock.query_params.get("media") or "") != "rtc"
+    # 视频走 WebRTC，本连接只做控制面（JSON）
     CLIENTS[sock] = conn
 
     try:
@@ -1874,7 +1803,7 @@ async def ws_endpoint(sock: WebSocket):
                 if not isinstance(msg, dict):
                     continue
             except ValueError:
-                # 空帧/坏帧不能撕掉整条连接（推帧还要继续）
+                # 空帧/坏帧不能撕掉整条连接
                 continue
             mtype = msg.get("type")
 
@@ -1959,7 +1888,12 @@ async def ws_endpoint(sock: WebSocket):
             pass
     finally:
         CLIENTS.pop(sock, None)
-        SPEAK_TASKS.pop(sock, None)
+        conn.alive = False
+        task = SPEAK_TASKS.pop(sock, None)
+        # 不再靠「逐帧下行失败」发现断线：本连接在跑的语音要在此协作停下，
+        # 否则客户端已走、GPU 还在为幽灵会话渲染整段回复。
+        if task is not None and not task.done() and RUNNING_SPEECH is task:
+            SPEAK_CANCEL.set()
 
 
 @app.get("/api/health")
@@ -2014,7 +1948,7 @@ async def telemetry_ingest(payload: dict):
 async def webrtc_offer(payload: dict):
     """WebRTC 信令：SDP offer → answer（非 trickle，局域网直连）。
 
-    视频出口替代 /ws 的逐帧 JPEG 下行；/ws 仍保留（控制消息 + 兼容回退）。
+    视频唯一出口（H.264 over RTP）；/ws 只做控制消息。
     """
     if ENGINE is None:
         raise HTTPException(status_code=503, detail="引擎未就绪")
@@ -2042,7 +1976,7 @@ async def avatar_mask():
 
     客户端按 ready/avatar_changed 里的 mask_rev 增量拉取一次，
     之后用 BlendMode.dstIn（Flutter）/ canvas destination-in（浏览器）
-    给 JPEG 帧流抠背景。蒙版不可用时 404，客户端保持不透明（同旧行为）。
+    给视频画面抠背景。蒙版不可用时 404，客户端保持不透明（同旧行为）。
     """
     if ENGINE is None or ENGINE.mask_png is None:
         raise HTTPException(status_code=404, detail="mask unavailable")
