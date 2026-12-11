@@ -18,7 +18,6 @@ import "../../core/services/nb_http.dart";
 import "../../core/config/api_config.dart";
 import "../../core/config/media_url.dart";
 import "media_disk_cache.dart";
-import "travel_ask_launcher.dart";
 import "travel_plan_models.dart";
 
 // ═══════════════════════════════════════════════════════════════════
@@ -32,7 +31,7 @@ import "travel_plan_models.dart";
 //   坐标用坐标归一化布点，无坐标回落环形布点，与设计稿 SVG 回落同款）；
 // - 全程抽屉：78% 上滑，Day 切换 + 时间轴列表；
 // - 站点详情：大图头图 + 时间档 + 事实 chip + 安排理由 + 介绍/贴士/
-//   实用信息 + 到达·下一站动线 + 本日站点 chips。
+//   实用信息 + 到达·下一站动线。
 //
 // 视觉令牌（设计稿 :root）：底 #0B0C0E / 卡 #17191F / 卡2 #1F222A，
 // 正文 #F5F3EE / 次 #9A9FA9 / 弱 #626873，唯一强调色琥珀 #F5A552，
@@ -233,6 +232,53 @@ Future<List<RouteRestaurantPoi>> fetchRouteRestaurants(
     return out;
   } catch (_) {
     return const <RouteRestaurantPoi>[];
+  }
+}
+
+/// GET /travel-route — 站点序列的真实路网折线（高德/OSRM，WGS84）。
+///
+/// 返回 leg 序号 → 该段折线点列；某段服务端没解析出来就不进表，
+/// 地图上该段画直线兜底。失败一律返回空表：地图少画真实路网，
+/// 不能弹错打断行程主链路。
+Future<Map<int, List<ll.LatLng>>> fetchTravelRouteLegs(
+  List<({double lat, double lng})> points,
+) async {
+  if (points.length < 2) return const <int, List<ll.LatLng>>{};
+  final String stops = points
+      .map((({double lat, double lng}) p) =>
+          "${p.lat.toStringAsFixed(6)},${p.lng.toStringAsFixed(6)}")
+      .join(";");
+  try {
+    final Uri uri =
+        Uri.parse("${ApiConfig.httpBase}/travel-route").replace(
+      queryParameters: <String, String>{"stops": stops},
+    );
+    final http.Response resp =
+        await NbHttp.get(uri).timeout(const Duration(seconds: 12));
+    if (resp.statusCode != 200) return const <int, List<ll.LatLng>>{};
+    final Object? decoded = jsonDecode(resp.body);
+    final Object? raw = decoded is Map<String, dynamic> ? decoded["legs"] : null;
+    if (raw is! List) return const <int, List<ll.LatLng>>{};
+    final Map<int, List<ll.LatLng>> out = <int, List<ll.LatLng>>{};
+    for (final Object? leg in raw) {
+      if (leg is! Map<String, dynamic>) continue;
+      final int? index = (leg["index"] as num?)?.toInt();
+      final Object? coords = leg["coordinates"];
+      if (index == null || coords is! List || coords.isEmpty) continue;
+      final List<ll.LatLng> pts = <ll.LatLng>[
+        // GeoJSON LineString：[lng, lat]
+        for (final Object? c in coords)
+          if (c is List && c.length >= 2)
+            ll.LatLng(
+              (c[1] as num).toDouble(),
+              (c[0] as num).toDouble(),
+            ),
+      ];
+      if (pts.length >= 2) out[index] = pts;
+    }
+    return out;
+  } catch (_) {
+    return const <int, List<ll.LatLng>>{};
   }
 }
 
@@ -451,10 +497,6 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
     // 现在 initState 即把全部实拍/封面推进磁盘缓存（有界并发落盘），
     // 渲染端统一走 CachedMediaImage：首次进入边下边看，再次进入秒开。
     _warmPlanImages(_plan);
-    // 底图预加载（2026-12-10）：接入服务端统一预热入口 /travel-basemap/warm
-    // （与桌面行程页、规划完成时同一条链路）。进页即把矢量瓦片/卫星/3D 地形
-    // 落进服务端磁盘缓存，点开地图时不再等冷启动；失败静默不影响行程。
-    unawaited(_warmBasemap(_plan));
     if (_hasPlanId) {
       // 进度恢复（跨端共享「已走/当前站」）
       unawaited(_restoreProgress());
@@ -475,38 +517,6 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
       for (final TravelPlanDay day in plan.days)
         for (final TravelDayEntry e in day.entries) ...e.images,
     ]);
-  }
-
-  /// 底图预热：只发坐标，不发整份载荷（与 desktop.html warmBasemap 同口径）。
-  /// 服务端把城市级矢量瓦片、POI 周边卫星瓦片与 3D 地形高程写进本地缓存。
-  Future<void> _warmBasemap(TravelPlanData plan) async {
-    final List<Map<String, double>> pois = <Map<String, double>>[
-      for (final TravelPlanDay day in plan.days)
-        for (final TravelDayEntry e in day.entries)
-          if (e.latitude != null && e.longitude != null)
-            <String, double>{
-              "latitude": e.latitude!,
-              "longitude": e.longitude!,
-            },
-    ];
-    final double? clat = plan.centerLatitude;
-    final double? clng = plan.centerLongitude;
-    if (pois.isEmpty && (clat == null || clng == null)) return;
-    try {
-      await NbHttp.post(
-        Uri.parse("${ApiConfig.httpBase}/travel-basemap/warm"),
-        headers: const <String, String>{"content-type": "application/json"},
-        body: jsonEncode(<String, dynamic>{
-          if (clat != null && clng != null)
-            "center": <String, double>{"latitude": clat, "longitude": clng},
-          "days": <Map<String, dynamic>>[
-            <String, dynamic>{"entries": pois.take(40).toList()},
-          ],
-        }),
-      ).timeout(const Duration(seconds: 10));
-    } catch (_) {
-      // 预热失败不影响行程主链路
-    }
   }
 
   @override
@@ -692,7 +702,7 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
     }
   }
 
-  // ── 对话闭环：提意见换一个 / 问 Agent / 加回备选 ─────────────────
+  // ── 对话闭环：加回备选 ──────────────────────────────────────────
 
   /// 「现在就去」：把 Agent 收起的备选站排进当天（复用新增条目 + 局部重排）
   Future<void> _addAltToDay(TravelPoi alt) async {
@@ -729,118 +739,6 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
     }
   }
 
-  /// 「跟 Agent 提意见」：预设 + 自由输入 → 换一换（原类型同类 POI + 局部重排）
-  Future<void> _commentStop() async {
-    final _Stop? stop = _curStop;
-    if (stop == null) return;
-    if (!_hasPlanId) {
-      _toast("文本兜底行程暂不支持换一换");
-      return;
-    }
-    final String? comment = await _showCommentDialog(stop.name);
-    if (comment == null || comment.trim().isEmpty || !mounted) return;
-    try {
-      final http.Response resp = await NbHttp.post(
-        Uri.parse(
-            "${ApiConfig.httpBase}/travel/plans/${_plan.planId}/days/$_day/items/$_safeCur/comment"),
-        headers: <String, String>{
-          "content-type": "application/json",
-          "if-match": "${_plan.version ?? 0}",
-        },
-        body: jsonEncode(<String, String>{"comment": comment.trim()}),
-      )
-          .timeout(const Duration(seconds: 25));
-      if (!mounted) return;
-      if (resp.statusCode == 200) {
-        final Object? raw = jsonDecode(resp.body);
-        if (raw is Map<String, dynamic>) {
-          _applyUpdatedPlan(TravelPlanData.fromPlanJson(raw));
-        }
-        _toast("已按你的意见换好 · 时间锚点不动");
-      } else if (resp.statusCode == 404) {
-        _toast("附近没找到可替换的同类地点，换个说法试试");
-      } else if (resp.statusCode == 409) {
-        _toast("行程刚被更新过，已刷新，请再试一次");
-        unawaited(_refreshFromStore());
-      } else {
-        _toast("换一换失败（HTTP ${resp.statusCode}）");
-      }
-    } catch (_) {
-      _toast("换一换失败 · 网络异常");
-    }
-  }
-
-  Future<String?> _showCommentDialog(String stopName) {
-    final TextEditingController ctrl = TextEditingController();
-    const List<String> presets = <String>[
-      "太贵了，换个实惠的",
-      "想换个人少安静的",
-      "换成更有本地特色的",
-    ];
-    return showDialog<String>(
-      context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        backgroundColor: _T.card,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Text("跟 Agent 说 · $stopName",
-            style: const TextStyle(fontSize: 15, color: _T.txt)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                for (final String p in presets)
-                  ActionChip(
-                    backgroundColor: _T.card2,
-                    side: const BorderSide(color: _T.line),
-                    label: Text(p,
-                        style: const TextStyle(fontSize: 11, color: _T.t2)),
-                    onPressed: () => Navigator.of(ctx).pop(p),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: ctrl,
-              maxLength: 200,
-              maxLines: 2,
-              style: const TextStyle(color: _T.txt, fontSize: 13),
-              decoration: InputDecoration(
-                hintText: "或者自己说，例如「想吃本地菜」",
-                hintStyle: const TextStyle(color: _T.t3, fontSize: 12),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: _T.line),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: _T.amberLine),
-                ),
-              ),
-            ),
-          ],
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text("取消", style: TextStyle(color: _T.t2)),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: _T.amber,
-              foregroundColor: const Color(0xFF201407),
-            ),
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: const Text("让 Agent 换"),
-          ),
-        ],
-      ),
-    );
-  }
-
   void _openSheet() {
     if (_days.isEmpty || _curDay.stops.isEmpty) return;
     final List<TravelPoi> alts = _alts;
@@ -869,11 +767,10 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
   void _openDetail({int? index}) {
     if (_curDay.stops.isEmpty) return;
     final int i = (index ?? _safeCur).clamp(0, _curDay.stops.length - 1);
-    // 详情页的 stopIndex 与提意见/加站的索引必须指向同一站：
+    // 详情页的 stopIndex 必须与当前站指向同一站：
     // 快速横滑后立刻点卡片时 onPageChanged 可能还没落定，这里对齐一次
     // （只动 _cur，不上报进度——用户还没确认到站）。
     if (i != _cur) setState(() => _cur = i);
-    final _Stop stop = _curDay.stops[i];
     Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (BuildContext context) => _StopDetailPage(
@@ -887,15 +784,6 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
           onPickStop: (int d, int s) {
             Navigator.of(context).pop(); // 回主页
             _setStop(d, s);
-          },
-          onAskAgent: () {
-            Navigator.of(context).pop();
-            TravelAskLauncher.ask(
-                "关于行程「${_plan.title}」${_curDay.name}的「${stop.name}」（${stop.timeText}）：");
-          },
-          onComment: () {
-            Navigator.of(context).pop();
-            unawaited(_commentStop());
           },
         ),
       ),
@@ -2288,7 +2176,7 @@ class _RouteMapOverlayState extends State<_RouteMapOverlay>
 ///
 /// 至少两站带真实坐标才有意义；坐标不足时调用方回落手绘画布。
 /// 地图面板入口（2026-12-10）：移动端 + 服务端行程 id 时走 WebView 3D
-/// （/travel-map/mobile?mapOnly=1，MapLibre 俯仰 50° + DEM 地形 + 楼体，
+/// （/travel-map/mobile?mapOnly=1，高德 JS SDK 俯仰 50° + 楼体，
 /// 与桌面端同一份底图/路线数据）；WebView 不可用或页面 12s 未就绪时回落
 /// 下方 [_FlutterMapPane]（flutter_map 2D，离线也可用）。
 class _RealMapPane extends StatefulWidget {
@@ -2350,7 +2238,7 @@ class _RealMapPaneState extends State<_RealMapPane> {
   }
 }
 
-class _FlutterMapPane extends StatelessWidget {
+class _FlutterMapPane extends StatefulWidget {
   const _FlutterMapPane({
     required this.stops,
     required this.cur,
@@ -2370,6 +2258,60 @@ class _FlutterMapPane extends StatelessWidget {
   final int? selectedRestaurant;
   final ValueChanged<int?>? onPickRestaurant;
 
+  @override
+  State<_FlutterMapPane> createState() => _FlutterMapPaneState();
+}
+
+class _FlutterMapPaneState extends State<_FlutterMapPane> {
+  /// leg 序号 → 服务端真实路网折线（WGS84，高德/OSRM）。
+  /// 未命中的 leg 画直线兜底；键不连续属正常（个别段解析失败）。
+  Map<int, List<ll.LatLng>> _legs = const <int, List<ll.LatLng>>{};
+
+  /// 已请求的站点签名：Day 切换/编辑后站点变化才重新拉路网
+  String? _routeKey;
+
+  /// 带坐标站点的签名（请求与变化检测共用）
+  static String _keyOf(List<_Stop> stops) => <String>[
+        for (final _Stop s in stops)
+          if (s.latitude != null && s.longitude != null)
+            "${s.latitude!.toStringAsFixed(6)},${s.longitude!.toStringAsFixed(6)}",
+      ].join(";");
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRoute();
+  }
+
+  @override
+  void didUpdateWidget(covariant _FlutterMapPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_keyOf(oldWidget.stops) != _keyOf(widget.stops)) _loadRoute();
+  }
+
+  Future<void> _loadRoute() async {
+    final String key = _keyOf(widget.stops);
+    final List<({double lat, double lng})> points =
+        <({double lat, double lng})>[
+      for (final _Stop s in widget.stops)
+        if (s.latitude != null && s.longitude != null)
+          (lat: s.latitude!, lng: s.longitude!),
+    ];
+    if (points.length < 2 || _routeKey == key) return;
+    _routeKey = key;
+    final Map<int, List<ll.LatLng>> legs = await fetchTravelRouteLegs(points);
+    if (!mounted) return;
+    setState(() => _legs = legs);
+  }
+
+  /// 原字段名在 State 里继续可用（widget 字段的转发 getter）
+  List<_Stop> get stops => widget.stops;
+  int get cur => widget.cur;
+  ValueChanged<int> get onPick => widget.onPick;
+  List<RouteRestaurantPoi> get restaurants => widget.restaurants;
+  int? get selectedRestaurant => widget.selectedRestaurant;
+  ValueChanged<int?>? get onPickRestaurant => widget.onPickRestaurant;
+
   /// 服务端代理瓦片模板：u= 上游 URL（令牌保留原样），z/x/y 由 flutter_map
   /// 填进 query，服务端再替换进上游路径。
   static String _tileTemplate() {
@@ -2379,14 +2321,28 @@ class _FlutterMapPane extends StatelessWidget {
     return "${ApiConfig.httpBase}/travel-basemap/fetch?u=$esri&z={z}&x={x}&y={y}";
   }
 
-  /// 站点顺序连线（跳过无坐标站，保持相对顺序）
-  List<List<ll.LatLng>> get _routeLines {
-    final List<ll.LatLng> pts = <ll.LatLng>[
+  /// 站点顺序连线：有真实路网的段画折线，没解析出来的段直线兜底
+  /// （跳过无坐标站，保持相对顺序）
+  List<Polyline> get _routePolylines {
+    final List<_Stop> withCoord = <_Stop>[
       for (final _Stop s in stops)
-        if (s.latitude != null && s.longitude != null)
-          ll.LatLng(s.latitude!, s.longitude!),
+        if (s.latitude != null && s.longitude != null) s,
     ];
-    return pts.length >= 2 ? <List<ll.LatLng>>[pts] : const <List<ll.LatLng>>[];
+    final List<Polyline> out = <Polyline>[];
+    for (int i = 0; i + 1 < withCoord.length; i++) {
+      final List<ll.LatLng>? real = _legs[i];
+      out.add(Polyline(
+        points: real ??
+            <ll.LatLng>[
+              ll.LatLng(withCoord[i].latitude!, withCoord[i].longitude!),
+              ll.LatLng(
+                  withCoord[i + 1].latitude!, withCoord[i + 1].longitude!),
+            ],
+        strokeWidth: real != null ? 3.4 : 2.4,
+        color: _T.amber.withValues(alpha: real != null ? 0.85 : 0.42),
+      ));
+    }
+    return out;
   }
 
   @override
@@ -2444,14 +2400,7 @@ class _FlutterMapPane extends StatelessWidget {
                 panBuffer: 1,
               ),
               PolylineLayer(
-                polylines: <Polyline>[
-                  for (final List<ll.LatLng> line in _routeLines)
-                    Polyline(
-                      points: line,
-                      strokeWidth: 3.2,
-                      color: _T.amber.withValues(alpha: 0.75),
-                    ),
-                ],
+                polylines: _routePolylines,
               ),
               MarkerLayer(
                 markers: <Marker>[
@@ -2519,7 +2468,7 @@ class _FlutterMapPane extends StatelessWidget {
 /// WebView 不可用 → onFailed（父层回落 flutter_map 2D），绝不把灰屏留在页面上。
 /// 桥协议（页面 → Flutter，window.TravelMapBridge）：
 ///   {event:"planLoaded",days}                       行程已载入（页面已切到 ?day=）
-///   {event:"mapReady"}                              MapLibre 首帧完成（3D 成立）
+///   {event:"mapReady"}                              SDK 首帧完成（3D 成立）
 ///   {event:"pickStop",index}                        点站点标记（原生切站）
 class _TravelMap3dWebView extends StatefulWidget {
   const _TravelMap3dWebView({
@@ -2646,7 +2595,7 @@ class _TravelMap3dWebViewState extends State<_TravelMap3dWebView> {
         _syncView();
         break;
       case "mapReady":
-        debugPrint("[TravelMap3d] MapLibre ready（3D 底图已挂载）");
+        debugPrint("[TravelMap3d] AMap ready（3D 底图已挂载）");
         break;
       case "pickStop":
         final int? i =
@@ -3381,7 +3330,7 @@ class _StopHeaderGalleryState extends State<_StopHeaderGallery> {
 }
 
 // 站点详情页：大图头图 + 时间档 + 事实 chip + 安排理由 + 介绍/贴士/
-// 实用信息 + 到达·下一站动线 + 本日站点 chips
+// 实用信息 + 到达·下一站动线
 // ═══════════════════════════════════════════════════════════════════
 
 class _StopDetailPage extends StatelessWidget {
@@ -3391,8 +3340,6 @@ class _StopDetailPage extends StatelessWidget {
     required this.dayIndex,
     required this.stopIndex,
     required this.onPickStop,
-    required this.onAskAgent,
-    required this.onComment,
   });
 
   final String destination;
@@ -3400,12 +3347,6 @@ class _StopDetailPage extends StatelessWidget {
   final int dayIndex;
   final int stopIndex;
   final void Function(int day, int stop) onPickStop;
-
-  /// 「问 Agent」：回聊天并预填带本站上下文的问题
-  final VoidCallback onAskAgent;
-
-  /// 「跟 Agent 提意见」：换一换（同类 POI + 局部重排）
-  final VoidCallback onComment;
 
   @override
   Widget build(BuildContext context) {
@@ -3551,94 +3492,6 @@ class _StopDetailPage extends StatelessWidget {
                   const _SecHeader("到达 · 下一站"),
                   const SizedBox(height: 10),
                   _ArriveFlow(stop: stop, next: next),
-                  // 对话闭环入口：让 Agent 换掉这一站 / 就这一站继续问
-                  const SizedBox(height: 14),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: _DetailGhostButton(
-                          icon: Icons.sync_alt_rounded,
-                          label: "跟 Agent 提意见",
-                          onTap: onComment,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _DetailGhostButton(
-                          icon: Icons.forum_outlined,
-                          label: "问 Agent",
-                          onTap: onAskAgent,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (day.stops.length > 1) ...<Widget>[
-                    const SizedBox(height: 22),
-                    const _SecHeader("本日站点"),
-                    const SizedBox(height: 10),
-                    // 上一站/下一站固定入口：此前切站只有底部 chips 可点，
-                    // 用户进详情页看到的是「死路」——不知道还能换站。
-                    Row(
-                      children: <Widget>[
-                        if (stopIndex > 0)
-                          Expanded(
-                            child: _DetailGhostButton(
-                              icon: Icons.chevron_left_rounded,
-                              label: "上一站",
-                              onTap: () => onPickStop(dayIndex, stopIndex - 1),
-                            ),
-                          )
-                        else
-                          const Spacer(),
-                        const SizedBox(width: 10),
-                        if (stopIndex + 1 < day.stops.length)
-                          Expanded(
-                            child: _DetailGhostButton(
-                              icon: Icons.chevron_right_rounded,
-                              label: "下一站",
-                              onTap: () => onPickStop(dayIndex, stopIndex + 1),
-                            ),
-                          )
-                        else
-                          const Spacer(),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: <Widget>[
-                        for (int i = 0; i < day.stops.length; i++)
-                          GestureDetector(
-                            onTap: () => onPickStop(dayIndex, i),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 13, vertical: 8),
-                              decoration: BoxDecoration(
-                                color: i == stopIndex ? _T.amber : _T.card,
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(
-                                    color: i == stopIndex ? _T.amber : _T.line),
-                              ),
-                              child: Text(
-                                "${_t2s(day.stops[i].start)} ${day.stops[i].name}",
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: i == stopIndex
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                  color: i == stopIndex
-                                      ? const Color(0xFF201407)
-                                      : _T.t2,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
                 ],
               ),
             ),
@@ -3836,54 +3689,6 @@ class _InfoCard extends StatelessWidget {
             ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-/// 详情页幽灵按钮（提意见 / 问 Agent）
-class _DetailGhostButton extends StatelessWidget {
-  const _DetailGhostButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: _T.card,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Container(
-          height: 46,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: _T.line),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              Icon(icon, size: 15, color: _T.t2),
-              const SizedBox(width: 7),
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12.5, color: _T.t2),
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

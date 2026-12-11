@@ -56,11 +56,11 @@ async function runTravelSourceHealthCheck(): Promise<SourceCheck[]> {
         await new Promise((res) => setTimeout(res, 1_200));
         r = await probe("https://query.wikidata.org/sparql?format=json&query=" + encodeURIComponent("ASK {}"), { Accept: "application/sparql-results+json" });
       }
-      return { name: "Wikidata", role: "国际 POI 免 key 实时发现（景点/酒店/餐厅）", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `波动不可达（${r.note}）——运行链路会重试并自动降级知识库` };
+      return { name: "Wikidata", role: "国际 POI 免 key 实时发现（景点/酒店/餐厅）", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `波动不可达（${r.note}）——运行链路会重试，仍不可达则国际规划报错` };
     })(),
     (async (): Promise<SourceCheck> => {
       const r = await probe("https://nominatim.openstreetmap.org/search?q=bali&format=json&limit=1");
-      return { name: "Nominatim", role: "国际地理编码（未知国际地名）", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `不可达（${r.note}）——未知国际地名地理编码仅剩坐标表与 Photon` };
+      return { name: "Nominatim", role: "国际地理编码（未知国际地名）", status: r.ok ? "ok" : "down", detail: r.ok ? `HTTP ${r.http} ${r.note}` : `不可达（${r.note}）——未知国际地名地理编码仅剩 Photon` };
     })(),
   ]);
   return checks;
@@ -77,6 +77,14 @@ function renderSourceHealthReport(checks: SourceCheck[]): string {
   return lines.join("\n");
 }
 
+/** 探活结果（健康端点 /travel-map/source-health 直接吐给前端/运维） */
+export type { SourceCheck, SourceStatus };
+
+/** 执行一次全量探活，返回结构化健康表（不打印） */
+export async function getTravelSourceHealth(): Promise<SourceCheck[]> {
+  return runTravelSourceHealthCheck();
+}
+
 /** 启动期执行：打一张表，缺配置的情况升级为 console.warn 告警（不阻塞启动） */
 export async function logTravelSourceHealth(): Promise<void> {
   try {
@@ -89,7 +97,7 @@ export async function logTravelSourceHealth(): Promise<void> {
     const intlDead = bad.some((c) => c.name === "Wikidata" && c.status === "down");
     console.warn(
       `[travel-source-health] ${checks.length - bad.length}/${checks.length} 数据源健康，${bad.length} 项降级:\n${renderSourceHealthReport(checks)}` +
-        (intlDead ? "\n[travel-source-health] ⚠️ 国际 POI 实时源不可达，国际行程将降级知识库/报错。" : ""),
+        (intlDead ? "\n[travel-source-health] ⚠️ 国际 POI 实时源不可达，国际行程将诚实报错。" : ""),
     );
   } catch (err) {
     console.warn(`[travel-source-health] 自检失败（不影响服务）: ${err instanceof Error ? err.message : String(err)}`);

@@ -137,6 +137,213 @@ function median(values: number[]): number {
   return s[Math.floor((s.length - 1) / 2)];
 }
 
+// ── 功能偏好展示口径（管理台统一中文） ──
+// 内部机制调用不算用户实际用到的功能：tool_search/tool_discover/tool_describe
+// 是延迟工具目录的发现/检索桥，obs_recall 是每轮被折叠工具输出的原文读回
+// （模型自用管线，见 tools/exposure/residency.ts），均不计入 featurePrefs
+// 与 featureUses KPI（2026-12-10 用户确认，同口径含记忆召回）。
+const FEATURE_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
+  "tool_search",
+  "tool_discover",
+  "tool_describe",
+  "obs_recall",
+]);
+
+/** 内部工具名前缀 → 中文显示名。specific 在前、family 在后（顺序即优先级）；
+ *  同质能力共用同一中文名即自动合并计数（web_search/web_fetch/search_web → 搜索）。
+ *  未入表的名字保留原名展示，不丢数据。 */
+const FEATURE_LABEL_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+  // ── 联网检索 / 内容（搜索与读页同质，合并为「搜索」）──
+  ["web_search", "搜索"],
+  ["search_web", "搜索"],
+  ["web_fetch", "搜索"],
+  ["fetch_web", "搜索"],
+  ["fetch_page", "搜索"],
+  ["info.inspect_webpage", "搜索"],
+  ["info.navigate_site", "浏览器"],
+  ["deep_search", "深度检索"],
+  ["internet.research", "深度检索"],
+  ["internet.", "搜索"],
+  ["hot_rankings", "热榜"],
+  ["search_images", "图片搜索"],
+  ["image.generate", "生成图片"],
+  ["image.", "图片"],
+  ["search_videos", "视频搜索"],
+  ["video.grab", "视频保存"],
+  ["video.", "视频"],
+  ["http.request", "数据获取"],
+  ["browser.", "浏览器"],
+  ["browser", "浏览器"],
+  // ── 购物 / 财务 ──
+  ["shopping.order.search", "找商品"],
+  ["shopping.compare", "购物比价"],
+  ["shopping.order", "购物下单"],
+  ["shopping.pay", "购物支付"],
+  ["shopping.suggest", "购物推荐"],
+  ["shopping.", "购物"],
+  ["finance.analyze", "账单分析"],
+  ["finance.", "账单"],
+  ["finance_deep", "深度账单分析"],
+  // ── 日程 / 提醒 / 定位 ──
+  ["calendar", "日程"],
+  ["reminder.", "提醒"],
+  ["clock.", "定位"],
+  ["geofence.", "到点提醒"],
+  ["watch.track", "盯办"],
+  // ── 任务 / 委派 ──
+  ["task_plan", "任务规划"],
+  ["plan.", "任务规划"],
+  ["background_task", "后台任务"],
+  ["task.dispatch", "后台任务"],
+  ["task.cancel", "任务取消"],
+  ["task.status", "任务查询"],
+  ["task.", "任务"],
+  ["master.invoke_sub_agent", "子代理"],
+  ["aip.dispatch", "子代理"],
+  ["aip.", "子代理"],
+  ["agent.tasks.list", "任务清单"],
+  ["agent.query_capabilities", "能力自查"],
+  ["agent.", "Agent"],
+  ["goal.plan.", "目标拆解"],
+  ["goal_planning", "目标拆解"],
+  ["goal.", "目标"],
+  // ── 语音 / 媒体 ──
+  ["voice.speak", "语音播报"],
+  ["voice.send_message", "发送语音"],
+  ["voice.transcribe", "语音转写"],
+  ["voice.", "语音"],
+  ["media.search", "媒体搜索"],
+  ["media.", "媒体播放"],
+  ["media_music", "音乐播放"],
+  // ── 手机 / 通话 ──
+  ["phone_call.start", "打电话"],
+  ["phone_call.prepare", "准备通话"],
+  ["phone_call.", "通话"],
+  ["phone.call_user", "打电话"],
+  ["phone.dial", "打电话"],
+  ["phone.camera_capture", "手机拍照"],
+  ["phone.screen_record", "手机录屏"],
+  ["phone.locate", "手机定位"],
+  ["phone.", "手机操作"],
+  // ── 消息 / 社交 ──
+  ["email.send", "发邮件"],
+  ["email.", "邮件"],
+  ["sms.send", "发短信"],
+  ["sms.", "短信"],
+  ["social.post", "发动态"],
+  ["social.", "社交动态"],
+  ["world.link", "好友互动"],
+  ["world.gomoku", "五子棋"],
+  ["world.status", "好友在线"],
+  ["world.", "好友互动"],
+  // ── 记忆 / 感知（obs_recall 除外：内部机制调用）──
+  ["memory_governance", "记忆整理"],
+  ["memory.", "记忆"],
+  ["brain.observe_user", "观察用户"],
+  ["brain.look", "看周围"],
+  ["brain.listen", "听周围"],
+  ["brain.", "感知"],
+  ["perception.", "感知"],
+  ["body.", "身体状态"],
+  // ── 生活服务 ──
+  ["ride_hailing.quote", "打车询价"],
+  ["ride_hailing.", "打车"],
+  ["restaurant.search", "找餐厅"],
+  ["restaurant.book", "订座"],
+  ["restaurant.", "订餐订座"],
+  ["home_service.search", "找家政"],
+  ["home_service.", "家政"],
+  ["travel_booking.search", "查行程"],
+  ["travel_booking.", "行程预订"],
+  ["travel_booking", "行程预订"],
+  ["travel.", "行程规划"],
+  ["travel", "行程规划"],
+  ["life.manage", "生活管理"],
+  ["interest.manage", "喜好管理"],
+  ["interest.", "喜好管理"],
+  ["device.", "设备连接"],
+  ["weather.", "天气"],
+  // ── 文件 / 代码 / 技能 ──
+  ["file.parse", "读文件"],
+  ["file_doc", "文件"],
+  ["file.", "文件"],
+  ["code.run", "跑代码"],
+  ["code.shell", "跑命令"],
+  ["code_sandbox", "代码沙箱"],
+  ["code.", "代码"],
+  ["skill.manage", "技能管理"],
+  ["skill.", "技能"],
+  // ── 其他 ──
+  ["notes_create", "笔记"],
+  ["profile.", "资料"],
+  ["proactivity.", "主动服务"],
+  ["mcp.", "MCP 工具"],
+  // ── 裸名兜底：放最后，只在前面的具体前缀都没命中时才生效 ──
+  ["agent_browser", "浏览器"],
+  ["shared_browser", "浏览器"],
+  ["search", "搜索"],
+  ["shopping", "购物"],
+  ["finance", "账单"],
+  ["reminder", "提醒"],
+  ["clock", "定位"],
+  ["geofence", "到点提醒"],
+  ["task", "任务"],
+  ["master_invoke_sub_agent", "子代理"],
+  ["aip", "子代理"],
+  ["agent", "Agent"],
+  ["voice", "语音"],
+  ["media", "媒体播放"],
+  ["phone_call", "通话"],
+  ["phone", "手机操作"],
+  ["email", "邮件"],
+  ["sms", "短信"],
+  ["social", "社交动态"],
+  ["world", "好友互动"],
+  ["memory", "记忆"],
+  ["brain", "感知"],
+  ["perception", "感知"],
+  ["body", "身体状态"],
+  ["ride_hailing", "打车"],
+  ["restaurant", "订餐订座"],
+  ["home_service", "家政"],
+  ["life", "生活管理"],
+  ["interest", "喜好管理"],
+  ["device", "设备连接"],
+  ["weather", "天气"],
+  ["place", "地点"],
+  ["file", "文件"],
+  ["code", "代码"],
+  ["skill", "技能"],
+  ["image", "图片"],
+  ["picture", "图片"],
+  ["video", "视频"],
+  ["goal", "目标"],
+  ["plan", "任务规划"],
+  ["profile", "资料"],
+  ["proactivity", "主动服务"],
+];
+
+/** 前缀匹配统一把点号归一成下划线：同一工具历史上存在两种写法
+ *  （voice.send_message ≡ voice_send_message），避免因写法差异分裂成两条。 */
+function featureKey(name: string): string {
+  return name.toLowerCase().replace(/\./g, "_");
+}
+
+const FEATURE_LABELS: ReadonlyArray<readonly [string, string]> = FEATURE_LABEL_ENTRIES.map(
+  ([prefix, label]) => [featureKey(prefix), label] as const,
+);
+
+/** 功能名 → 中文显示名。内部机制调用返回 null（调用方跳过不计数）；
+ *  未入表返回原名。 */
+function featureLabel(raw: string): string | null {
+  const key = featureKey(raw);
+  if (FEATURE_EXCLUDED_KEYS.has(key)) return null;
+  for (const [prefix, label] of FEATURE_LABELS) {
+    if (key.startsWith(prefix)) return label;
+  }
+  return raw;
+}
+
 export class UsageAnalyticsStore {
   private db: SqliteDatabase | null = null;
   private now: () => number;
@@ -305,11 +512,13 @@ export class UsageAnalyticsStore {
       return { day, avg: u ? round1(ds.reduce((a, b) => a + b, 0) / u / 60000) : 0, median: round1(median(ds) / 60000) };
     });
 
-    // 功能偏好：feature_use.props.feature
+    // 功能偏好：feature_use.props.feature（中文显示名 + 同质合并 + 剔除内部机制调用）
     const featureCount = new Map<string, number>();
     for (const e of all) {
       if (e.event !== "feature_use") continue;
-      const f = String(JSON.parse(e.props_json || "{}").feature || "").trim();
+      const raw = String(JSON.parse(e.props_json || "{}").feature || "").trim();
+      if (!raw) continue;
+      const f = featureLabel(raw);
       if (!f) continue;
       featureCount.set(f, (featureCount.get(f) ?? 0) + 1);
     }
@@ -383,7 +592,9 @@ export class UsageAnalyticsStore {
       const k = userKey(e);
       const cur = byUser.get(k);
       if (!cur) continue;
-      const f = String(JSON.parse(e.props_json || "{}").feature || "").trim();
+      const raw = String(JSON.parse(e.props_json || "{}").feature || "").trim();
+      if (!raw) continue;
+      const f = featureLabel(raw);
       if (f) cur.features.set(f, (cur.features.get(f) ?? 0) + 1);
     }
     out.topUsers = [...byUser.entries()]

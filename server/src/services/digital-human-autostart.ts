@@ -273,7 +273,12 @@ function pickPython(): string | null {
   ].filter(Boolean);
   for (const p of candidates) {
     try {
-      if (fs.existsSync(p)) return p;
+      if (fs.existsSync(p)) {
+        // 相对值（如打包态 .env 烤的 python-env\python.exe）按 node 进程 cwd
+        // （= runtime 根）解析成绝对路径：下游 VBS/直接 spawn 的 cwd 是
+        // SERVICE_DIR（服务目录），带着相对值过去必然「系统找不到指定的路径」。
+        return path.resolve(p);
+      }
     } catch {
       /* 路径不可达，跳过 */
     }

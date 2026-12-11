@@ -24,7 +24,6 @@ import { searchWikidataPois, lookupPlaceByLabel, isChinaCountryQid } from './wik
 import { isPlausiblePoiName } from './poi-name-filter.js';
 import { pricingService, formatQuotePriceInfo, type MemberTier, type PriceQuote, type BoundPlatform, type PricingContext } from './pricing-service.js';
 import { travelMediaStore, type PoiMediaType } from './travel-media-store.js';
-import { fetchBingPhotoUrls } from './bing-photos.js';
 import { fetchStockPhotoUrls } from './stock-photos.js';
 import { WIKI_BLOCKED_PATTERNS, isCleanImageUrl } from './image-url-filters.js';
 import {
@@ -52,6 +51,7 @@ import {
   lookupAttractionPrice,
   lookupHotelPrice,
   lookupTransportPrice,
+  lookupFlyaiHotAttractions,
   restaurantCostOf,
 } from './travel-live-pricing.js';
 import { emitTravelProgress } from './travel-progress-bus.js';
@@ -447,6 +447,9 @@ export interface PlanningResult {
     warnings: string[];
     /** 未取到实时价、标「待核价」的条目数（不计入合计） */
     pendingItems?: number;
+    /** 分项合计（酒店已乘晚数）：住宿行/门票行按它展示，避免酒店条目出清后
+     *  会话预算把住宿显示成 ¥0（总额里其实已含房费）。 */
+    breakdown?: { hotel: number; tickets: number; food: number };
     /** 往返大交通实时价（已计入合计；单人；viaHub=无直飞时的转机经停枢纽） */
     transport?: { amount: number; label: string; note: string; viaHub?: string };
   };
@@ -455,12 +458,13 @@ export interface PlanningResult {
   weather?: string;
   /**
    * 目的地代表性封面（行程卡海报区背景）：目的地本身的形象照，非任何单个
-   * POI 的照片。解析链见 resolveDestinationCover（维基百科条目主图优先）。
+   * POI 的照片。解析链见 resolveDestinationCover（图库 → 图片搜索端口补库 →
+   * 景点实拍；2026-12-10 维基家族整链退役）。
    * 解析失败缺省 undefined —— 海报退回条目实拍/渐变兜底，不放占位图。
    */
   coverImage?: string;
-  /** 数据可信度：real=实时API数据 / knowledge=知识库真实POI / synthetic=离线合成占位（前端需明示用户） */
-  dataQuality?: "real" | "knowledge" | "synthetic";
+  /** 数据可信度：real=实时API数据 / synthetic=离线合成占位（前端需明示用户） */
+  dataQuality?: "real" | "synthetic";
   /**
    * 核实闸结果（travel 主线 F3）：逐站开放时间/闭馆日/停止入场/预约/密度核查。
    * 建议闸不是硬拦截——冲突如实列出，改不改由用户决定（桌面端在站点上打徽章）。
@@ -519,13 +523,14 @@ function buildPoiImageQuery(
   poiName: string,
   qualifier?: string,
   nameEn?: string,
+  domestic = false,
 ): string {
   const name = (poiName || '').replace(/[()（）·•・]/g, ' ').replace(/\s+/g, ' ').trim();
   const dest = (destination || '').replace(/\s+/g, '').trim();
   // 境外 POI 优先用英文规范名（Wikidata en label）：中文通用名（「国家博物馆」）
   // 在任何中文图搜里都会被本国同名地标抢走，加目的地也压不住。
   const en = (nameEn || '').replace(/\s+/g, ' ').trim();
-  if (dest && dest !== '未指定' && !knowledgeBase.isDomesticDestination(dest) && en) {
+  if (dest && dest !== '未指定' && !domestic && en) {
     // 英文规范名自身即可唯一锚定；再拼中文类别词（「景点」）反而会污染英文检索
     return en;
   }
@@ -562,22 +567,11 @@ const OSM_NOMINATIM_BASE = 'https://nominatim.openstreetmap.org/search';
 
 // ===== Wikimedia 图片搜索配置 =====
 // 文件名黑名单 WIKI_BLOCKED_PATTERNS 与图库水印站黑名单
-// STOCK_WATERMARK_HOST_SUFFIXES / isStockWatermarkHost 共享自
-// image-url-filters.ts（2026-12-02 抽出：必应回填链路 bing-photos.ts 同用）。
+// STOCK_WATERMARK_HOST_SUFFIXES / isStockWatermarkHost 共享自 image-url-filters.ts。
 const WIKI_MIN_WIDTH = 640;
 const WIKI_MIN_HEIGHT = 480;
 const WIKI_GPS_MAX_RADIUS_KM = 50; // EXIF GPS 校验半径
 
-// ===== 必应图片搜索（2026-10-12 起为 POI 配图的主源）=====
-// 为什么是必应而不是 Wikimedia：本机网络下 commons.wikimedia.org 与
-// zh.wikipedia.org 实测 http=000（10~12s 超时），配图链路因此只有 3.4% 覆盖率；
-// cn.bing.com/images/async 实测 200 / 0.55s。Wikimedia 保留为兜底（网络恢复时可用）。
-const BING_IMAGES_BASE = 'https://cn.bing.com/images/async';
-const BING_IMAGES_TIMEOUT_MS = 6000;
-/** 必应图片要浏览器 UA（默认 UA 会被拒）；候选尺寸无法从列表页拿，
-    宽高校验留到下载落地时做（见 P2 照片本地化）。 */
-const BING_IMAGES_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 /** 一次抓取的候选上限（多图轮播够用；过多会拖慢后台回填） */
 const BING_MAX_IMAGES = 4;
 /** Wikimedia 可达性探测：单次上限 3s、结果缓存 10 分钟（与熔断窗口同宽） */
@@ -595,7 +589,7 @@ const COVER_VLM_SIDECAR_BASE_URL = 'https://api.siliconflow.cn/v1';
 const COVER_VLM_SIDECAR_MODEL =
   process.env.TRAVEL_COVER_VLM_MODEL || 'Qwen/Qwen3-VL-8B-Instruct';
 
-/** 图片搜索端口：宿主可注入既有搜索服务；未注入时服务内部走必应直抓 */
+/** 图片搜索端口：宿主可注入既有搜索服务（SearchApi→Bing + VLM 重排）；未注入时配图链直接落空 */
 export interface TravelImageSearchPort {
   /** 按查询词取真实图片 URL（返回空数组表示无结果，不抛错） */
   searchImages(query: string, limit?: number): Promise<string[]>;
@@ -612,9 +606,8 @@ const PHOTON_GEOCODE_BASE = 'https://photon.komoot.io/api';
 const GEOCODE_REQUEST_TIMEOUT_MS = 8000;
 const PHOTON_REQUEST_TIMEOUT_MS = 6000;
 // POI 源（2026-10-27 起）：国内 → 高德（AMAP_WEB_KEY）；
-// 国际 → Wikidata 免 key 实时发现（wikidata-service.ts，大陆网络实测可达），
-// 仅覆盖景点；酒店/餐厅无可靠免 key 源，由知识库兜底、缺失时如实为空；实时源全挂才
-// 回退知识库真实 POI，绝不合成占位。
+// 国际 → Wikidata 免 key 实时发现（wikidata-service.ts，大陆网络实测可达）。
+// 缺失品类如实为空，绝不合成占位；实时源全挂即抛错诚实失败（2026-12-10 知识库兜底退役）。
 const USER_AGENT = 'TravelPlanner3D/1.0 (Educational Project)';
 
 /**
@@ -705,11 +698,18 @@ function amapThrottledFetch(url: string): Promise<Response> {
 const AMAP_CUQPS_BACKOFF_MS = 1200;
 
 /**
- * 判断目的地是否为国内（中国大陆）
- * 基于已知国内城市列表 + 省份关键词判断
+ * 坐标国内外判定：多边形主信号 + 矩形围栏救海岸线/海岛漏判。
+ *
+ * 2026-12-11 厦门事故：厦门岛 [24.48,118.08] 落在 Natural Earth 简化 admin0
+ * 多边形外（海岸/海岛精度漏判），isDomesticCoordinate 返回 false。旧口径
+ * `polygon ?? rect` 只在 null（数据缺失）时回落矩形，false 不回落 → 厦门被判
+ * 国外 → 走 Wikidata POI（429）+ Wikimedia 图（不可达），而非高德 POI + 高德
+ * 实拍图。改为：多边形 true 即国内；false/null 一律回落矩形围栏（产品口径
+ * 「宁可判国内，也不让境内 POI 走国外源」）。矩形对边境的误纳仍由主链路的
+ * Wikidata gazetteer 否决兜住（马尔代夫事故路径不受影响）。
  */
-function isDomesticDestination(destName: string): boolean {
-  return knowledgeBase.isDomesticDestination(destName);
+function isDomesticPoint(lat: number, lon: number): boolean {
+  return isDomesticCoordinate(lat, lon) === true || isInChinaRoute(lat, lon);
 }
 
 /**
@@ -905,6 +905,10 @@ export interface GuideCandidate {
   heat?: { level: 'hot' | 'mid'; source?: string };
   /** 用户自己收藏过（本机收藏库，不是舆论计数） */
   favorite?: boolean;
+  /** 飞猪热门榜命中：榜单名次原文（如「四川亲子景点榜第1名」），排序加权的来源标注 */
+  hotRank?: string;
+  /** 景区等级（4/5 = 4A/5A，飞猪榜单侧数据） */
+  poiLevel?: number;
 }
 
 export class PlanningService {
@@ -936,7 +940,7 @@ export class PlanningService {
 
   /**
    * @param weatherService 可选天气服务（未注入则跳过天气感知，按中性天气排程）
-   * @param imageSearch 可选图片搜索端口（未注入时走内置必应图片抓取）
+   * @param imageSearch 可选图片搜索端口（未注入时端口级落空，直接走国内高德/国外 Wikimedia 兜底）
    * @param heatEnricher 可选社交热度回填器（未注入则跳过网红/出片属性回填）
    *
    * 2026-10-12：原第三/四个构造参数（videoSearch / reviewSearch）随视频能力下线移除。
@@ -1044,11 +1048,11 @@ export class PlanningService {
     });
   }
 
-  /** 由 POI raw.source 推导数据可信度（缓存命中同样适用：raw 随缓存落盘） */
-  private deriveDataQuality(data: CacheEntry['data']): 'real' | 'knowledge' | 'synthetic' {
+  /** 由 POI raw.source 推导数据可信度（缓存命中同样适用：raw 随缓存落盘）。
+   *  2026-12-10 知识库兜底退役后只有 real/synthetic 两态。 */
+  private deriveDataQuality(data: CacheEntry['data']): 'real' | 'synthetic' {
     const all = [...data.attractions, ...data.hotels, ...data.restaurants];
     if (all.some((p) => p.raw?.source === 'fallback')) return 'synthetic';
-    if (all.some((p) => p.raw?.source === 'known-poi-db')) return 'knowledge';
     return 'real';
   }
 
@@ -1162,9 +1166,20 @@ export class PlanningService {
 
     // 3.6 天气感知：Day1 实况（结果摘要/兜底）+ 逐日预报（每天按当天天气排程；
     // 2026-10-15 根修——旧实现只拉当天逐小时，多天行程 Day2+ 全用 Day1 天气分槽）。
-    // 失败降级为中性天气，不阻塞规划。
-    const weatherCtx = await this.fetchDestinationWeather(cacheEntry.center, destName);
-    const perDayWeather = await this.fetchPerDayWeather(cacheEntry.center, destName, startDate, dayCount);
+    // 失败降级为中性天气，不阻塞规划。两组天气请求相互独立，并发拉取；
+    // 茶歇候选池、心愿点补搜也在此处一并起跑（心愿点补搜在行程缓存命中时
+    // 不 await，直接返回避免白搜；未命中路径在用点处 await）。
+    const cafePoolPromise = this.searchCafePool(cacheEntry.center, destName);
+    const wishSupplementPromise = this.searchWishlistPois(
+      preferences,
+      { attractions: cacheEntry.data.attractions, restaurants: cacheEntry.data.restaurants, hotels: cacheEntry.data.hotels },
+      destName,
+      cacheEntry.center,
+    );
+    const [weatherCtx, perDayWeather] = await Promise.all([
+      this.fetchDestinationWeather(cacheEntry.center, destName),
+      this.fetchPerDayWeather(cacheEntry.center, destName, startDate, dayCount),
+    ]);
     // 排序聚合语境：任一天有雨/高温即整体修正室内外偏好（只排序不删除，保守不逐日翻烧饼）
     const rankedWeatherCtx: TripWeatherCtx = (() => {
       const ctxs = perDayWeather.map(d => d?.ctx).filter((c): c is TripWeatherCtx => !!c);
@@ -1182,10 +1197,8 @@ export class PlanningService {
         isColdDay: base.isColdDay || ctxs.some(c => c.isColdDay),
       };
     })();
-    // 茶歇候选池（咖啡/茶馆）与主链路并行搜索，buildDaysFast 消费
-    const cafePoolPromise = this.searchCafePool(cacheEntry.center, destName);
-
     // 3.6 语义属性打标（室内/室外/夜景/夜间专属，幂等，兼容旧缓存无标签数据）
+    // 茶歇候选池（咖啡/茶馆）已在上方与天气并发起跑，buildDaysFast 消费
     this.enrichPoiAttributes(cacheEntry.data.attractions);
     this.enrichPoiAttributes(cacheEntry.data.hotels);
     this.enrichPoiAttributes(cacheEntry.data.restaurants);
@@ -1255,12 +1268,9 @@ export class PlanningService {
       return reused;
     }
 
-    // 6. 心愿点补搜：点名地点没进候选池时定向搜索补上（用户点名的必须能排进去）
-    const wishSupplement = await this.searchWishlistPois(
-      preferences,
-      { attractions: cacheEntry.data.attractions, restaurants: cacheEntry.data.restaurants, hotels: cacheEntry.data.hotels },
-      destName,
-    );
+    // 6. 心愿点补搜：点名地点没进候选池时定向搜索补上（用户点名的必须能排进去）；
+    // 已与天气并发起跑，此处只等结果
+    const wishSupplement = await wishSupplementPromise;
 
     // 6.5 依据偏好+天气对POI排序/筛选（只排序不删除，保留回退池）
     const ranked = this.rankPOIsByPreferences(
@@ -1464,7 +1474,7 @@ export class PlanningService {
 
   /**
    * Skill 只读入口：搜索目的地 POI（景点/酒店/餐厅）。
-   * 走缓存优先 → 网络实时搜索 → 内置知识库真实POI兜底（无合成占位），返回扁平 POI 摘要列表。
+   * 走缓存优先 → 网络实时搜索（国内高德 / 国外 Wikidata），返回扁平 POI 摘要列表。
    */
   /**
    * 规划前种草候选（选择卡数据源）：景点/住宿两类 POI 按真实信号排前列并带实拍图。
@@ -1549,6 +1559,8 @@ export class PlanningService {
     const dayN = Number(opts.days) > 0 ? Math.floor(Number(opts.days)) : 3;
     const dayBasedPer = Math.min(16, Math.max(6, dayN * 2 + 4));
     const perCat = Math.min(16, Math.max(6, Math.floor(per) || dayBasedPer));
+    // 飞猪热门榜与 POI 搜索并发起跑：热门加权、官图种子、实价预填都吃它（30 分钟缓存）
+    const hotListPromise = lookupFlyaiHotAttractions(destination, 12);
     const dest = await this.searchDestination(destination);
     const favKeys = this.favoriteKeysForActor(opts.actorId);
     // 排序键只用真实信号，缺失一律沉底，末位用原始搜索序（同输入必同序，不抖）。
@@ -1563,6 +1575,27 @@ export class PlanningService {
     const hints = opts.profileHints ?? {};
     const dislikeNames = new Set(hints.dislikeNames ?? []);
     const dislikeTags = hints.dislikeTags ?? [];
+    // 飞猪热门榜（与 searchDestination 并发拉取，此处只等结果）：
+    // 平台榜单热度是最强的「热门」信号，压过本地评分/社媒热度
+    const hotList = await hotListPromise;
+    const normPoiName = (s: string) =>
+      s.toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
+    const hotByName = new Map<string, (typeof hotList)[number]>();
+    for (const h of hotList) {
+      const n = normPoiName(h.name);
+      if (n) hotByName.set(n, h);
+    }
+    /** AMap POI 名 ↔ 飞猪榜单名的模糊对齐（「成都武侯祠博物馆」↔「武侯祠」） */
+    const hotHit = (p: RawPOI): (typeof hotList)[number] | null => {
+      const n = normPoiName(p.name);
+      if (!n) return null;
+      const exact = hotByName.get(n);
+      if (exact) return exact;
+      for (const [k, h] of hotByName) {
+        if ((k.length >= 4 && n.includes(k)) || (n.length >= 4 && k.includes(n))) return h;
+      }
+      return null;
+    };
     const guideScore = (p: RawPOI) => {
       const hay = `${p.name} ${(p.tags || []).join(' ')}`.toLowerCase();
       let s = Math.max(ratingRank(p), 0) + heatRank(p) * 0.5;
@@ -1571,24 +1604,54 @@ export class PlanningService {
       if (dislikeTags.some((t) => t && hay.includes(t.toLowerCase()))) s += SCORING.attraction.dislikeTag;
       if (hints.photoDriven && (p.photo?.spot || p.socialHeat?.level === 'hot')) s += SCORING.attraction.photoBoost;
       if (hints.experienceDriven && SCORING.experienceTagRe.test(hay)) s += SCORING.attraction.experienceBoost;
+      // 热门榜命中加权：榜单名次越靠前加得越多，5A/4A 等级再吃一小笔
+      const hot = hotHit(p);
+      if (hot) {
+        const rankNo = Number(/第(\d+)名/.exec(hot.rankLabel)?.[1] ?? NaN);
+        const rankBonus = Number.isFinite(rankNo) ? Math.max(0, 1 - rankNo * 0.1) : 0.5;
+        s += 3 + rankBonus + (hot.poiLevel ? hot.poiLevel * 0.2 : 0);
+      }
       return s;
     };
     /**
-     * 景点段「热门优先 + 少量小众冗余」：热门层按画像分吃掉主位并置顶，
-     * 小众层只占固定 ≤4 条冗余位（用户定调 2026-10-27：热门的优先，留几条
-     * 冗余供多元化选择），从剩余池按「商圈/区县不重复 + 离已选直线 ≥2km」
-     * 挑分散项垫尾。约束太紧补不满时按分补位。
+     * 景点段候选（2026-12-10 用户定调：直接从飞猪热门榜按 listRank 名次找对应景点）：
+     * 热门层 = 榜单全量按名次排列——池内命中复用 POI 元数据成卡，池外条目用榜单
+     * 自带坐标/票价/简介/官图直出；榜单没覆盖满（flyai 掉线/境外无榜单）时按
+     * 本地分数从池内补位。小众层沿用原规则（≤4 条：商圈/区县不重复 +
+     * 离已选直线 ≥2km）垫尾。约束太紧补不满时按分补位。
      */
-    const takeDiverseView = (): { list: RawPOI[]; nicheCount: number } => {
+    const takeDiverseView = (): {
+      hot: Array<{ h: (typeof hotList)[number] | null; poi: RawPOI | null }>;
+      niche: RawPOI[];
+      nicheCount: number;
+    } => {
       const scored = dest.attractions
         .map((p, idx) => ({ p, idx, s: guideScore(p) }))
         .sort((a, b) => b.s - a.s || a.idx - b.idx);
       const nicheSlots = Math.min(4, Math.floor(perCat * 0.4));
-      const popularN = Math.min(perCat - nicheSlots, scored.length);
-      const picked = scored.slice(0, popularN);
-      const nicheWant = Math.min(nicheSlots, scored.length - popularN);
-      const bizOf = (x: { p: RawPOI }) => {
-        const raw = x.p.raw as Record<string, unknown> | undefined;
+      const popularN = Math.min(perCat - nicheSlots, Math.max(scored.length, hotList.length));
+      const rankNo = (h: (typeof hotList)[number]) =>
+        Number(/第(\d+)名/.exec(h.rankLabel)?.[1] ?? NaN);
+      const ordered = [...hotList].sort((a, b) => (rankNo(a) || 99) - (rankNo(b) || 99));
+      const takenPois = new Set<string>();
+      const hot: Array<{ h: (typeof hotList)[number] | null; poi: RawPOI | null }> = [];
+      // 榜单层：池内命中 → 复用 POI；池外条目必须有坐标才能成卡（缺坐标进不了地图/行程）
+      for (const h of ordered) {
+        if (hot.length >= popularN) break;
+        const poi = dest.attractions.find((p) => !takenPois.has(p.name) && hotHit(p) === h) ?? null;
+        if (poi) takenPois.add(poi.name);
+        if (poi || (h.latitude != null && h.longitude != null)) hot.push({ h, poi });
+      }
+      for (const x of scored) {
+        if (hot.length >= popularN) break;
+        if (takenPois.has(x.p.name)) continue;
+        hot.push({ h: hotHit(x.p), poi: x.p });
+        takenPois.add(x.p.name);
+      }
+      const poiOf = (x: { poi: RawPOI | null }): RawPOI | null => x.poi;
+      const hotPois = hot.map(poiOf).filter((p): p is RawPOI => !!p);
+      const bizOf = (p: RawPOI) => {
+        const raw = p.raw as Record<string, unknown> | undefined;
         return (
           (typeof raw?.business_area === 'string' && raw.business_area.trim()) ||
           (typeof raw?.adname === 'string' && raw.adname.trim()) ||
@@ -1597,17 +1660,18 @@ export class PlanningService {
       };
       const kmBetween = (a: RawPOI, b: RawPOI) =>
         this.haversineKm(a.latitude, a.longitude, b.latitude, b.longitude);
-      const pickedBiz = new Set(picked.map(bizOf).filter(Boolean));
-      const pickedPois = picked.map((x) => x.p);
+      const pickedBiz = new Set(hotPois.map(bizOf).filter(Boolean));
+      const nicheWant = Math.min(nicheSlots, scored.length);
       const niche: typeof scored = [];
       const deferred: typeof scored = [];
-      for (const cand of scored.slice(popularN)) {
+      for (const cand of scored) {
         if (niche.length >= nicheWant) break;
-        const biz = bizOf(cand);
-        const farEnough = [...pickedPois, ...niche.map((x) => x.p)].every(
+        if (takenPois.has(cand.p.name)) continue;
+        const biz = bizOf(cand.p);
+        const farEnough = [...hotPois, ...niche.map((x) => x.p)].every(
           (q) => kmBetween(cand.p, q) >= 2,
         );
-        const bizFree = !biz || (!pickedBiz.has(biz) && !niche.some((x) => bizOf(x) === biz));
+        const bizFree = !biz || (!pickedBiz.has(biz) && !niche.some((x) => bizOf(x.p) === biz));
         if (farEnough && bizFree) {
           niche.push(cand);
           if (biz) pickedBiz.add(biz);
@@ -1619,46 +1683,80 @@ export class PlanningService {
         if (niche.length >= nicheWant) break;
         niche.push(cand);
       }
-      return { list: [...picked, ...niche].map((x) => x.p), nicheCount: niche.length };
+      return { hot, niche: niche.map((x) => x.p), nicheCount: niche.length };
     };
     const viewTake = takeDiverseView();
     // 2026-11-14 用户定稿：种草只选游玩地点，不再把住宿混进筛选卡
     // （住宿已在预订卡按真实房价选过）。
-    const cats: Array<{ key: 'view' | 'stay'; type: PoiMediaType; list: RawPOI[] }> = [
-      { key: 'view', type: 'attraction', list: viewTake.list },
-    ];
+    type HotAttraction = (typeof hotList)[number];
     const jobs: Array<{
-      cat: 'view' | 'stay';
       type: PoiMediaType;
-      poi: RawPOI;
+      poi: RawPOI | null;
       cand: GuideCandidate;
+      hot: HotAttraction | null;
+      /** 榜单直出且票价已在构建时预填：价格池跳过，不再重复查 */
+      pricePrefilled?: boolean;
     }> = [];
-    for (const cat of cats) {
-      for (const poi of cat.list) {
-        const rating = Number(poi.rating);
-        const favorite = favRank(poi, cat.type as 'attraction' | 'hotel' | 'restaurant') === 1;
-        jobs.push({
-          cat: cat.key,
-          type: cat.type,
-          poi,
-          cand: {
-            name: poi.name,
-            nameEn: poi.nameEn,
-            // 高德没给评分时不再兜底成 4.0：没有真数就没有这条指标
-            ...(Number.isFinite(rating) && rating > 0 ? { rating } : {}),
-            address: typeof poi.address === 'string' ? poi.address : '',
-            tags: Array.isArray(poi.tags) ? poi.tags : [],
-            latitude: poi.latitude,
-            longitude: poi.longitude,
-            photos: travelMediaStore.imageUrls(cat.type, poi.name, undefined, dest.destination).slice(0, 3),
-            intro: this._guideIntro(poi, cat.key),
-            ...(poi.socialHeat ? { heat: { level: poi.socialHeat.level, ...(poi.socialHeat.source ? { source: poi.socialHeat.source } : {}) } } : {}),
-            ...(favorite ? { favorite: true } : {}),
-            metrics: [],
-          },
-        });
+    const pushPoolJob = (poi: RawPOI, hot: HotAttraction | null): void => {
+      const rating = Number(poi.rating);
+      const favorite = favRank(poi, 'attraction') === 1;
+      jobs.push({
+        type: 'attraction',
+        poi,
+        hot,
+        cand: {
+          name: poi.name,
+          nameEn: poi.nameEn,
+          // 高德没给评分时不再兜底成 4.0：没有真数就没有这条指标
+          ...(Number.isFinite(rating) && rating > 0 ? { rating } : {}),
+          address: typeof poi.address === 'string' ? poi.address : '',
+          tags: Array.isArray(poi.tags) ? poi.tags : [],
+          latitude: poi.latitude,
+          longitude: poi.longitude,
+          photos: travelMediaStore.imageUrls('attraction', poi.name, undefined, dest.destination).slice(0, 3),
+          intro: this._guideIntro(poi, 'view'),
+          ...(poi.socialHeat ? { heat: { level: poi.socialHeat.level, ...(poi.socialHeat.source ? { source: poi.socialHeat.source } : {}) } } : {}),
+          ...(favorite ? { favorite: true } : {}),
+          ...(hot?.rankLabel ? { hotRank: hot.rankLabel } : {}),
+          ...(hot?.poiLevel ? { poiLevel: hot.poiLevel } : {}),
+          metrics: [],
+        },
+      });
+    };
+    // 榜单层在前（按 listRank 名次）：池内命中复用 POI 元数据，池外用榜单数据直出
+    for (const entry of viewTake.hot) {
+      if (entry.poi) {
+        pushPoolJob(entry.poi, entry.h);
+        continue;
       }
+      const h = entry.h!;
+      jobs.push({
+        type: 'attraction',
+        poi: null,
+        hot: h,
+        ...(h.price != null ? { pricePrefilled: true } : {}),
+        cand: {
+          name: h.name,
+          address: '',
+          tags: [],
+          latitude: h.latitude ?? undefined,
+          longitude: h.longitude ?? undefined,
+          photos: [],
+          intro: h.description?.slice(0, 180),
+          ...(h.price != null
+            ? {
+                price: h.price,
+                pricePending: false,
+                priceNote: h.price === 0 ? '免费景点' : '飞猪实时票价，以下单页为准',
+              }
+            : {}),
+          ...(h.rankLabel ? { hotRank: h.rankLabel } : {}),
+          ...(h.poiLevel ? { poiLevel: h.poiLevel } : {}),
+          metrics: [],
+        },
+      });
     }
+    for (const poi of viewTake.niche) pushPoolJob(poi, hotHit(poi));
     // 缺图的补抓（并发 6；单点失败不影响整体）：补到 3 张为止，
     // 卡面每行按「错落三图」排版，只有 1 张的行会显得空。
     const missing = jobs.filter((j) => j.cand.photos.length < 3);
@@ -1673,6 +1771,8 @@ export class PlanningService {
             imageQualifierFor(job.type, job.cand.name),
             dest.destination,
             job.cand.nameEn,
+            job.cand.latitude != null ? Number(job.cand.latitude) : undefined,
+            job.cand.longitude != null ? Number(job.cand.longitude) : undefined,
           );
           if (urls.length) {
             await travelMediaStore.localizeAndAttach(
@@ -1694,41 +1794,68 @@ export class PlanningService {
         }
       }
     });
-    await Promise.all(workers);
+    // 飞猪官图种子入库（curated 级，压过历史 web 图）：与补图/查价池并发
+    const seedJobs = jobs.filter((j) => !!j.hot?.mainPic);
+    let seedCursor = 0;
+    const seedWorkers = Array.from({ length: Math.min(4, seedJobs.length) }, async () => {
+      while (seedCursor < seedJobs.length) {
+        const job = seedJobs[seedCursor++]!;
+        const pic = job.hot?.mainPic;
+        if (!pic) continue;
+        try {
+          await travelMediaStore.localizeAndAttach(
+            job.type,
+            job.cand.name,
+            [pic],
+            job.cand.latitude != null && job.cand.longitude != null
+              ? { latitude: Number(job.cand.latitude), longitude: Number(job.cand.longitude) }
+              : undefined,
+            undefined,
+            dest.destination,
+            'curated',
+          );
+        } catch { /* 官图入库失败不影响主链路 */ }
+      }
+    });
 
-    // 实时价 + 官方简介：景点走飞猪门票、酒店走飞猪房价。
-    // 与补图并发（4 路），单点失败只让该项「待核价」，不影响整卡。
+    // 实时价 + 官方简介：景点走飞猪门票（榜单已带回实价的直接预填，省一次
+    // CLI 往返）。与补图/官图三池并发（补图 6 路 + 官图 4 路 + 价格 4 路），
+    // 单点失败只让该项「待核价」。
     let priceCursor = 0;
     const priceWorkers = Array.from({ length: Math.min(4, jobs.length) }, async () => {
       while (priceCursor < jobs.length) {
         const job = jobs[priceCursor++]!;
-        const { poi, cand, type } = job;
+        const { cand } = job;
         try {
-          if (type === 'attraction') {
-            const live = await lookupAttractionPrice(poi.name, dest.destination);
-            cand.price = live.amount;
-            cand.pricePending = live.amount == null;
-            cand.priceNote = live.note;
-            if (live.description) cand.intro = live.description.slice(0, 180);
-          } else {
-            const live = await lookupHotelPrice(poi.name, dest.destination, {
-              tier: this._hotelTierOfPoi(poi),
-            });
-            if (live?.kind === 'exact') {
-              cand.price = live.amount;
-              cand.pricePending = false;
-              cand.priceNote = live.note;
-              // 飞猪住客评分比高德的酒店分更对得上「住这家的人怎么看」
-              if (live.rating) cand.rating = live.rating;
-            } else {
-              // 中位数不是本店报价：种草行上不放数字，也不参与任何合计
-              cand.price = null;
-              cand.pricePending = true;
-              cand.priceNote =
-                live?.kind === 'market'
-                  ? `未取到本店报价（同城同档 ${live.sampleSize} 家中位数只作预算参考，不当作它家价）`
-                  : '未取到本店报价，待核价';
-            }
+          if (job.pricePrefilled) continue;
+          const hot = job.hot;
+          if (hot?.price != null) {
+            // 热门榜已带回实价（与逐点查价同源 ticketInfo）：直接预填
+            cand.price = hot.price;
+            cand.pricePending = false;
+            cand.priceNote = hot.price === 0 ? '免费景点' : '飞猪实时票价，以下单页为准';
+            if (hot.description) cand.intro = hot.description.slice(0, 180);
+            continue;
+          }
+          const live = await lookupAttractionPrice(cand.name, dest.destination);
+          cand.price = live.amount;
+          cand.pricePending = live.amount == null;
+          cand.priceNote = live.note;
+          if (live.description) cand.intro = live.description.slice(0, 180);
+          if (live.mainPic) {
+            await travelMediaStore
+              .localizeAndAttach(
+                'attraction',
+                cand.name,
+                [live.mainPic],
+                cand.latitude != null && cand.longitude != null
+                  ? { latitude: Number(cand.latitude), longitude: Number(cand.longitude) }
+                  : undefined,
+                undefined,
+                dest.destination,
+                'curated',
+              )
+              .catch(() => undefined);
           }
         } catch {
           cand.price = null;
@@ -1737,10 +1864,17 @@ export class PlanningService {
         }
       }
     });
-    await Promise.all(priceWorkers);
+    // 三池收敛后统一刷新卡面照片：官图（curated）按优先级排前，「错落三图」生效
+    await Promise.all([...workers, ...seedWorkers, ...priceWorkers]);
+    for (const j of jobs) {
+      j.cand.photos = travelMediaStore
+        .imageUrls(j.type, j.cand.name, undefined, dest.destination)
+        .slice(0, 3);
+    }
 
     const out: Record<'view' | 'stay', GuideCandidate[]> = { view: [], stay: [] };
-    for (const j of jobs) out[j.cat].push(j.cand);
+    // jobs 已按「榜单名次 → 小众垫尾」的最终展示序构建，原序即输出序
+    out.view = jobs.map((j) => j.cand);
 
     // 住宿落位锚点：用户原话 → 本屏首选景点 → 目的地中心 → 不下发。
     const stayAnchor = await this._guideStayAnchor(
@@ -1937,8 +2071,10 @@ export class PlanningService {
     const rated = list.filter((i) => i.rating != null).length;
     const heated = list.filter((i) => i.heat).length;
     const faved = list.filter((i) => i.favorite).length;
+    const hot = list.filter((i) => i.hotRank).length;
     const parts: string[] = [];
     if (faved) parts.push('你收藏过的排最前');
+    if (hot) parts.push(`${hot} 条按飞猪热门榜名次排列`);
     if (distanceLed && anchor) parts.push(`再按离${anchor.label}近`);
     parts.push(
       rated
@@ -1971,27 +2107,10 @@ export class PlanningService {
         // 过期后台刷新：当前请求继续用旧数据，不阻塞
         this.refreshStaleCacheInBackground(destName, cacheEntry);
       }
-    } catch {
-      // 网络/地理编码失败时降级到内置知识库（真实地点）；
-      // 知识库也未命中 → 抛错诚实失败，绝不编造 0,0 占位中心
-      const known = this.findKnownPOIs(destName);
-      const knownCenter = this.findKnownCoordinates(destName)?.center;
-      if (!known && !knownCenter) {
-        throw new Error(`目的地「${destName}」实时搜索失败且无本地知识库数据，请稍后重试`);
-      }
-      cacheEntry = {
-        destination: destName,
-        queryKey: normalizedDest,
-        data: {
-          attractions: known?.attractions ?? [],
-          hotels: known?.hotels ?? [],
-          restaurants: known?.restaurants ?? [],
-        },
-        center: knownCenter ?? { latitude: 0, longitude: 0 },
-        createdAt: new Date().toISOString(),
-        lastAccessedAt: new Date().toISOString(),
-        accessCount: 0,
-      };
+    } catch (err) {
+      // 2026-12-10 知识库降级退役：实时搜索失败即诚实失败，绝不编造 0,0 占位中心
+      console.warn(`[PlanningService] searchDestination 实时搜索失败(${destName}):`, err instanceof Error ? err.message : String(err));
+      throw new Error(`目的地「${destName}」实时 POI 搜索失败，请稍后重试`);
     }
     return {
       destination: destName,
@@ -2191,7 +2310,7 @@ export class PlanningService {
 
   /**
    * 公开入口：搜索目的地指定类型 POI（行程面板「单项编辑器」备选搜索）。
-   * 走 searchDestination 的缓存/网络/知识库全链路，可按关键词粗滤名称/标签，
+   * 走 searchDestination 的缓存/实时网络全链路，可按关键词粗滤名称/标签，
    * 逐条用 PricingService 报价生成 priceInfo，最多返回 limit 条。
    */
   async searchPois(
@@ -2434,20 +2553,75 @@ export class PlanningService {
     const attractionList = [...attractionNames].slice(0, 12);
     const hotelList = [...hotelNames].slice(0, 4);
 
+    // 逐关键字门票查询可能被飞猪风控整体 403（城市榜检索不受影响）。失败时
+    // 回落到同一份城市热门榜里已带的实时票价，避免整趟门票全部「待核价」。
+    const hotListPromise = attractionList.length
+      ? lookupFlyaiHotAttractions(destination, 12).catch(() => [])
+      : Promise.resolve([] as Awaited<ReturnType<typeof lookupFlyaiHotAttractions>>);
+
+    // 往返大交通实价与门票/房价池并发（互不依赖）：串行等是冷启动耗时大头之一
+    const transportPromise: Promise<{ amount: number; label: string; note: string; viaHub?: string } | null> =
+      opts.selectedTransport
+        ? // 预订卡用户已选定班次：预算直接用所选实价，不再现查（label 已含车次/航班号）
+          Promise.resolve({
+            amount: opts.selectedTransport.amount,
+            label: opts.selectedTransport.label,
+            note: opts.selectedTransport.note ?? '',
+            ...(opts.selectedTransport.viaHub ? { viaHub: opts.selectedTransport.viaHub } : {}),
+          })
+        : opts.origin
+          ? lookupTransportPrice({
+              origin: opts.origin,
+              originRegion: opts.originRegion,
+              destination,
+              startDate,
+              endDate,
+            })
+              .then((t) => (t ? { amount: t.amount, label: t.label, note: t.note, ...(t.viaHub ? { viaHub: t.viaHub } : {}) } : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+
     const tasks: Array<() => Promise<void>> = [
       ...attractionList.map((name) => async () => {
-        attractionPrices.set(name, await lookupAttractionPrice(name, destination));
+        const live = await lookupAttractionPrice(name, destination);
+        attractionPrices.set(name, live);
+        // 官图种子（curated 级）后台入库：本轮装配已过，下一轮规划/详情页直接吃本地资产
+        if (live.mainPic) {
+          const poi = poiByName.get(name);
+          void travelMediaStore
+            .localizeAndAttach(
+              'attraction',
+              name,
+              [live.mainPic],
+              poi ? { latitude: poi.latitude, longitude: poi.longitude } : undefined,
+              undefined,
+              destination,
+              'curated',
+            )
+            .catch(() => undefined);
+        }
       }),
       ...hotelList.map((name) => async () => {
         const poi = poiByName.get(name);
-        hotelPrices.set(
-          name,
-          await lookupHotelPrice(name, destination, {
-            tier: poi ? this._hotelTierOfPoi(poi) : 'mid',
-            checkIn: startDate,
-            checkOut,
-          }),
-        );
+        const live = await lookupHotelPrice(name, destination, {
+          tier: poi ? this._hotelTierOfPoi(poi) : 'mid',
+          checkIn: startDate,
+          checkOut,
+        });
+        hotelPrices.set(name, live);
+        if (live?.kind === 'exact' && live.mainPic) {
+          void travelMediaStore
+            .localizeAndAttach(
+              'hotel',
+              name,
+              [live.mainPic],
+              poi ? { latitude: poi.latitude, longitude: poi.longitude } : undefined,
+              undefined,
+              destination,
+              'curated',
+            )
+            .catch(() => undefined);
+        }
       }),
     ];
     let cursor = 0;
@@ -2459,6 +2633,20 @@ export class PlanningService {
 
     // 同一 POI 可能在多天出现，待核价按「类型+名称」去重计数（不重复吓用户）
     const pendingKeys = new Set<string>();
+    const hotList = await hotListPromise;
+    const normPoi = (s: string) =>
+      (s || '').toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
+    const hotByName = new Map(hotList.filter((h) => h.price != null).map((h) => [normPoi(h.name), h]));
+    const hotPriceOf = (name: string) => {
+      const n = normPoi(name);
+      if (!n) return null;
+      const exact = hotByName.get(n);
+      if (exact) return exact;
+      for (const [k, h] of hotByName) {
+        if ((k.length >= 3 && n.includes(k)) || (n.length >= 3 && k.includes(n))) return h;
+      }
+      return null;
+    };
     let marketHotels = 0;
     for (const day of days) {
       for (const it of day.items) {
@@ -2496,9 +2684,17 @@ export class PlanningService {
           }
         } else if (it.type === 'attraction') {
           const live = attractionPrices.get(it.name);
+          const hot = live?.amount == null ? hotPriceOf(it.name) : null;
           if (live && live.amount != null) {
             const q = pricingService.quoteLivePrice(live.amount, 'attraction', it.name, ctx, {
               note: live.note,
+            });
+            it.priceQuote = q;
+            it.priceInfo = this._formatPriceInfo(q);
+            it.ticketPrice = q.finalPrice;
+          } else if (hot && hot.price != null) {
+            const q = pricingService.quoteLivePrice(hot.price, 'attraction', it.name, ctx, {
+              note: hot.price === 0 ? '免费景点' : '飞猪榜单实时票价，以下单页为准',
             });
             it.priceQuote = q;
             it.priceInfo = this._formatPriceInfo(q);
@@ -2539,25 +2735,7 @@ export class PlanningService {
       }
     }
 
-    let transport: { amount: number; label: string; note: string; viaHub?: string } | null = null;
-    if (opts.selectedTransport) {
-      // 预订卡用户已选定班次：预算直接用所选实价，不再现查（label 已含车次/航班号）
-      transport = {
-        amount: opts.selectedTransport.amount,
-        label: opts.selectedTransport.label,
-        note: opts.selectedTransport.note ?? '',
-        ...(opts.selectedTransport.viaHub ? { viaHub: opts.selectedTransport.viaHub } : {}),
-      };
-    } else if (opts.origin) {
-      const t = await lookupTransportPrice({
-        origin: opts.origin,
-        originRegion: opts.originRegion,
-        destination,
-        startDate,
-        endDate,
-      });
-      if (t) transport = { amount: t.amount, label: t.label, note: t.note, ...(t.viaHub ? { viaHub: t.viaHub } : {}) };
-    }
+    let transport = await transportPromise;
 
     return { pending: pendingKeys.size, marketHotels, transport };
   }
@@ -2575,6 +2753,7 @@ export class PlanningService {
     },
   ): PlanningResult['pricingSummary'] {
     let totalOriginal = 0, totalFinal = 0;
+    let hotelFinal = 0, ticketFinal = 0, foodFinal = 0;
     const warnings: string[] = [];
     const nightCount = Math.max(1, days.length - 1);
 
@@ -2596,15 +2775,18 @@ export class PlanningService {
           // hotel: 价格只算一次（取首次），qty = nightCount
           if (hotelQuotes.length === 0) {
             hotelQuotes.push(quote);
+            hotelFinal += quote.finalPrice * nightCount;
             totalOriginal += quote.originalPrice * nightCount;
             totalFinal += quote.finalPrice * nightCount;
           }
         } else if (it.type === 'attraction') {
           attractionQuotes.push(quote);
+          ticketFinal += quote.finalPrice;
           totalOriginal += quote.originalPrice;
           totalFinal += quote.finalPrice;
         } else if (it.type === 'restaurant') {
           restaurantQuotes.push(quote);
+          foodFinal += quote.finalPrice;
           totalOriginal += quote.originalPrice;
           totalFinal += quote.finalPrice;
         }
@@ -2660,6 +2842,7 @@ export class PlanningService {
       pricingMode: mode,
       warnings,
       pendingItems: pendingTotal,
+      breakdown: { hotel: Math.round(hotelFinal), tickets: Math.round(ticketFinal), food: Math.round(foodFinal) },
       ...(live?.transport ? { transport: live.transport } : {}),
     };
   }
@@ -2724,52 +2907,35 @@ export class PlanningService {
     console.log(`[PlanningService] 地理编码成功: [${center.longitude}, ${center.latitude}]`);
 
     // Step 2: 根据国内外分流选择数据源。
-    // 字符串关键词可能漏判地标名（「外滩」不在城市词表里），此时以高德已定位到
-    // 国内坐标为准——否则会拿高德中心点去搜 Wikidata，整城结果跑偏。
-    // 反向铁律（2026-12-10 马尔代夫事故）：已知坐标表里明确是国外的目的地，
-    // 绝不能被高德的「同名国内地点」抢答成国内——高德把「马尔代夫」地理编码
-    // 到河北保定王快水库，结果整份行程排成灵山聚龙洞/北岳庙/虎山风景区。
-    const knownDest = knowledgeBase.findKnownCoordinates(destName);
-    const knownDestIsForeign = knownDest
-      ? !isInChinaRoute(knownDest.center.latitude, knownDest.center.longitude)
-      : false;
-    // 以「中心点是否落在国内」作为国内外主信号，而不是 Wikidata 的 P17：
-    // 中国直辖市/区县实体的 P17 常指向自身行政区（实测「上海市」→ Q13426199），
-    // 用国家 QID 会把国内城市误判成国外。中心点已由 QLever/高德解析并校验，
-    // 坐标归属是稳定、可验证的信号；已知坐标表只用来否决被误判的国外地名。
-    // 判定顺序（2026-12-10）：真实国家多边形（Natural Earth）优先，边界地带
-    // 比矩形围栏严谨；多边形数据缺失时才回落 GCJ 矩形围栏。
-    const polygonDomestic = isDomesticCoordinate(center.latitude, center.longitude);
-    const domestic = knownDestIsForeign
-      ? false
-      : (polygonDomestic ?? isInChinaRoute(center.latitude, center.longitude));
+    // 以「中心点是否落在国内」作为国内外主信号（真实国家多边形优先，矩形围栏兜底）。
+    // 国外否决（2026-12-10 马尔代夫事故，知识库坐标表退役后由 Wikidata 实时接管）：
+    // 高德会把「马尔代夫」地理编码到河北保定同名水库——坐标落在国内多边形内但
+    // 目的地明明是国外。用 Wikidata 行政区划 gazetteer（真实源）做否决：命中实体
+    // 且所属国家 ≠ 中国 → 强制走国外分支。不再靠关键词表跳过——坐标判定国内的
+    // 订单一律查一次真实源否决（动态、不依赖名单）。
+    let domestic = isDomesticPoint(center.latitude, center.longitude);
+    if (domestic) {
+      const gaz = await lookupPlaceByLabel(destName).catch(() => null);
+      if (gaz?.countryQid && !isChinaCountryQid(gaz.countryQid)) {
+        console.warn(
+          `[PlanningService] Wikidata 判定「${destName}」位于境外（${gaz.countryQid}），高德同名地点否决，按国外规划`,
+        );
+        domestic = false;
+      }
+    }
     let attractions: RawPOI[], hotels: RawPOI[], restaurants: RawPOI[];
 
-    // 国外分支的知识库兜底可能在下方分支内置位，声明须在分支前
-    let knowledgeFallback = false;
-
     if (domestic) {
-      // ===== 国内：高德地图 POI 搜索 =====
+      // ===== 国内：高德地图 POI 搜索（真实源强制，失败诚实报错，无本地兜底）=====
       console.log(`[PlanningService] 检测到国内目的地，使用高德地图API`);
       const amapResult = await this.searchWithAmap(center, destName);
       attractions = amapResult.attractions;
       hotels = amapResult.hotels;
       restaurants = amapResult.restaurants;
-
-      // 高德无结果（key 缺失/接口异常）时降级到知识库真实 POI
-      if (attractions.length === 0 && hotels.length === 0 && restaurants.length === 0) {
-        const known = this.knownPoiFallback(destName);
-        if (known) {
-          attractions = known.attractions;
-          hotels = known.hotels;
-          restaurants = known.restaurants;
-          knowledgeFallback = true;
-        }
-      }
     } else {
-      // ===== 国外：Wikidata 免 key 全品类（景点/酒店/餐厅） + 知识库兜底 =====
+      // ===== 国外：Wikidata 免 key 全品类（景点/酒店/餐厅）=====
       // 无 FSQ 后 Wikidata 是唯一免 key 的国外实时源；覆盖不均（马尔代夫餐厅
-      // 为 0），缺的类目由知识库兜底，仍没有就如实为空，不编造。
+      // 为 0），缺的类目如实为空，不编造。
       console.log(`[PlanningService] 检测到国外目的地，使用 Wikidata 免 key POI 源`);
       const [a, h, r] = await Promise.all([
         this.searchAttractions(center, destName),
@@ -2780,26 +2946,15 @@ export class PlanningService {
       hotels = h;
       restaurants = r;
 
-      // 国内冷门地名（泸沽湖/西江千户苗寨等）会被 domestic-keywords 漏判为
-      // 国际；Wikidata 无景点时才回落高德（能搜到即按国内处理）。
-      // 顺序铁律：知识库命中必须先于高德回落。高德只懂国内，若坐标已被
-      // 同名碰撞污染（「巴厘岛」geocode 到西安未央区同名小区，2026-10-26），
-      // 高德回落会把错误坐标周边的国内 POI 整批灌进国外目的地并落缓存；
-      // 知识库存的是真实国外 POI，命中即用、跳过高德。
-      if (attractions.length === 0) {
-        const known = this.knownPoiFallback(destName);
-        if (known) {
-          attractions = known.attractions;
-          hotels = known.hotels;
-          restaurants = known.restaurants;
-          knowledgeFallback = true;
-        } else if (AMAP_KEY) {
-          console.warn(`[PlanningService] Wikidata 无景点且知识库未命中，回落高德搜索（可能是漏判的国内目的地）...`);
-          const amapResult = await this.searchWithAmap(center, destName);
-          attractions = amapResult.attractions;
-          hotels = amapResult.hotels;
-          restaurants = amapResult.restaurants;
-        }
+      // 国内冷门地名（泸沽湖/西江千户苗寨等）会被漏判为国际；Wikidata 无景点时
+      // 回落高德（能搜到即按国内处理）。高德只懂国内，若坐标已被同名碰撞污染，
+      // 空结果会让下游诚实报错而不是灌进错误数据，可接受。
+      if (attractions.length === 0 && AMAP_KEY) {
+        console.warn(`[PlanningService] Wikidata 无景点，回落高德搜索（可能是漏判的国内目的地）...`);
+        const amapResult = await this.searchWithAmap(center, destName);
+        attractions = amapResult.attractions;
+        hotels = amapResult.hotels;
+        restaurants = amapResult.restaurants;
       }
     }
 
@@ -2848,59 +3003,23 @@ export class PlanningService {
 
     console.log(
       `[PlanningService] 搜索完成: 景点${attractions.length} 酒店${hotels.length} 餐厅${restaurants.length}` +
-      ` (数据源: ${domestic ? '高德' : 'Wikidata/知识库'})`
+      ` (数据源: ${domestic ? '高德' : 'Wikidata'})`
     );
 
-    // Step 2.5: 类别缺口补齐（鲁棒性）：任一类别为空而知名库有该类别数据时，
-    // 用知识库真实 POI 补齐。避免「酒店有、景点/餐厅空」的部分搜索结果被缓存
-    // 永久污染该目的地（缓存命中后直接编排出 0 个景点/餐厅的残缺行程）。
-    if (attractions.length === 0 || hotels.length === 0 || restaurants.length === 0) {
-      const known = this.findKnownPOIs(destName);
-      if (known) {
-        if (attractions.length === 0 && known.attractions.length > 0) {
-          console.log(`[PlanningService] 景点结果为空，用知名库补齐 ${known.attractions.length} 个`);
-          attractions = known.attractions;
-        }
-        if (hotels.length === 0 && known.hotels.length > 0) {
-          console.log(`[PlanningService] 酒店结果为空，用知名库补齐 ${known.hotels.length} 个`);
-          hotels = known.hotels;
-        }
-        if (restaurants.length === 0 && known.restaurants.length > 0) {
-          console.log(`[PlanningService] 餐厅结果为空，用知名库补齐 ${known.restaurants.length} 个`);
-          restaurants = known.restaurants;
-        }
-      }
-    }
-
-    // Step 3: 所有 API 都返回空结果时，只回退到知识库真实地点；
-    // 知识库也未命中 → 抛错诚实失败，绝不生成合成占位行程。
+    // Step 3: 所有实时源都返回空 → 抛错诚实失败（2026-12-10 知识库兜底退役）：
+    // 绝不生成本地数据撑起的行程，绝不合成占位。
     if (attractions.length === 0 && hotels.length === 0 && restaurants.length === 0) {
-      console.warn(`[PlanningService] 所有API均无结果，尝试知识库真实POI兜底`);
-      this.reportProgress(sessionId, 'search', '实时搜索暂不可用，正在改用内置真实地点库…');
-      const known = this.knownPoiFallback(destName);
-      if (known) {
-        attractions = known.attractions;
-        hotels = known.hotels;
-        restaurants = known.restaurants;
-        knowledgeFallback = true;
-      } else {
-        throw new Error(
-          `目的地「${destName}」的实时数据暂不可用（POI 搜索无结果且无本地知识库），已拒绝生成估算行程；请稍后重试或换个目的地表达`,
-        );
-      }
+      throw new Error(
+        `目的地「${destName}」的实时 POI 搜索无结果（高德/Wikidata 均未命中），已拒绝生成行程；请稍后重试或换个目的地表达`,
+      );
     }
 
     // Step 4: 写入缓存（内存+文件持久化，全局共享）。
-    // 知识库兜底与空结果都不落缓存：一次网络故障降级的数据不应在 TTL 内
-    // 阻止后续重试拿到实时数据。
-    // 「景点+餐厅双空、只有酒店」的残缺结果同样不缓存：这正是 2026-10-11
-    // 「新疆行程只有酒店」事故的污染源——注释声称防部分污染，实际条件漏了
-    // 「KB 未命中时部分空照样落盘」，7 天 TTL 内该目的地的行程一直是残缺版。
+    // 「景点+餐厅双空、只有酒店」的残缺结果不缓存：这正是 2026-10-11
+    // 「新疆行程只有酒店」事故的污染源，7 天 TTL 内该目的地的行程一直是残缺版。
     const coreCategoriesEmpty = attractions.length === 0 && restaurants.length === 0;
-    if (knowledgeFallback || coreCategoriesEmpty || (attractions.length === 0 && hotels.length === 0 && restaurants.length === 0)) {
-      console.warn(
-        `[PlanningService] 跳过 POI 缓存写入（${knowledgeFallback ? "知识库兜底" : coreCategoriesEmpty ? "核心类别（景点+餐厅）全空，防残缺结果污染" : "空结果"} 不缓存）`,
-      );
+    if (coreCategoriesEmpty) {
+      console.warn(`[PlanningService] 跳过 POI 缓存写入（核心类别（景点+餐厅）全空，防残缺结果污染）`);
       return {
         destination: destName,
         queryKey: normalizedKey,
@@ -2920,36 +3039,9 @@ export class PlanningService {
   }
 
   /**
-   * 真实数据兜底：仅回退到知识库中的真实地点（名称/坐标可在高德/Google Maps 查到）。
-   * 历史版本在此处用 Math.random 生成「当地中心景区」等合成占位 POI——那是在向用户
-   * 提供编造数据，已彻底移除。知识库未命中时返回 null，由调用方诚实失败（不落缓存、
-   * 不生成行程），用户会收到明确的重试提示而不是一份假行程。
+   * 真实数据保证（2026-12-10 知识库 POI 兜底退役）：实时源失败即诚实失败，
+   * 绝不回退到本地地点表撑行程、绝不合成占位。
    */
-  private knownPoiFallback(destName: string): {
-    attractions: RawPOI[];
-    hotels: RawPOI[];
-    restaurants: RawPOI[];
-  } | null {
-    const known = this.findKnownPOIs(destName);
-    if (known) {
-      console.log(`[PlanningService] 使用${destName}的知识库真实POI数据（非实时，已标注 dataQuality=knowledge）`);
-      return known;
-    }
-    return null;
-  }
-
-  /**
-   * 知名目的地真实POI数据库
-   * 所有名称均为真实存在的地点，可在高德/Google Maps上搜索到
-   * 包含近似坐标（用于地图展示）
-   */
-  private findKnownPOIs(destName: string): {
-    attractions: RawPOI[];
-    hotels: RawPOI[];
-    restaurants: RawPOI[];
-  } | null {
-    return knowledgeBase.findKnownPOIs(destName);
-  }
 
   // ======================== OpenStreetMap API 调用 ========================
 
@@ -3056,11 +3148,6 @@ export class PlanningService {
     if (!key) return null;
     const cached = this.cityCenterCache.get(key);
     if (cached) return cached;
-    const known = this.findKnownCoordinates(key);
-    if (known) {
-      this.cityCenterCache.set(key, known.center);
-      return known.center;
-    }
     if (!AMAP_KEY) return null;
     try {
       const url = `https://restapi.amap.com/v3/geocode/geo?key=${AMAP_KEY}` +
@@ -3089,17 +3176,10 @@ export class PlanningService {
   private async geocode(query: string): Promise<{ center: Coordinates; displayName: string; amap?: boolean; countryQid?: string }> {
     // 「外滩附近」这类带范围的写法先剥后缀，否则会被整串当成地名/城市名
     const cleanQuery = stripDestinationSuffix(query) || query;
-    // 0. 本地已知坐标表最优先：人工校准的坐标比任何 geocoder 的首个命中可信，
-    //    且毫秒级返回。已有目的地（热门国内外城市全覆盖）绝不让 geocoder 抢答——
-    //    「巴厘岛」曾被高德地理编码解析到西安市未央区同名小区（level=住宅区，
-    //    2026-10-26 实锤），整城 POI 检索围着西安北站转，缓存被污染成西安数据。
-    const knownFirst = this.findKnownCoordinates(cleanQuery);
-    if (knownFirst) {
-      console.log(
-        `[OSM] 使用本地坐标: ${knownFirst.name} [${knownFirst.center.longitude}, ${knownFirst.center.latitude}]`,
-      );
-      return { center: knownFirst.center, displayName: knownFirst.name };
-    }
+    // 0. Wikidata gazetteer 实时优先（2026-12-10 本地坐标表退役）：行政区划实体
+    //    的中心坐标由 QLever 实时给出并带 6h 缓存，与本地表同级的可信度且不依赖
+    //    人工维护。「巴厘岛」类同名碰撞由 gazetteer 的行政级别打分 + 下游
+    //    verifyGeocodedCenter 拦截。
 
     // 0.5 通用地名解析：QLever 的 Wikidata 标签索引（中/英 + 行政后缀变体）。
     // 坐标表只是缓存，不再靠人工扩充来保证国外地名正确。明确属于国外的地名
@@ -3183,16 +3263,6 @@ export class PlanningService {
     if (gaz) {
       return { center: gaz.center, displayName: cleanQuery, countryQid: gaz.countryQid };
     }
-    // 提速优化：先查本地已知坐标表。命中则毫秒级返回，跳过 Nominatim 网络请求。
-    // 绝大多数热门/常见目的地都命中本地表，首询可省掉最长 20s 的地理编码网络等待，
-    // 只有冷门目的地才回落到 Nominatim 兜底。
-    const knownLocal = this.findKnownCoordinates(cleanQuery);
-    if (knownLocal) {
-      console.log(
-        `[OSM] 使用本地坐标: ${knownLocal.name} [${knownLocal.center.longitude}, ${knownLocal.center.latitude}]`,
-      );
-      return { center: knownLocal.center, displayName: knownLocal.name };
-    }
 
     const url = `${OSM_NOMINATIM_BASE}?` +
       `q=${encodeURIComponent(cleanQuery)}&format=json&limit=3&addressdetails=1&accept-language=zh`;
@@ -3240,15 +3310,7 @@ export class PlanningService {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[OSM] 地理编码失败(${query}):`, msg);
-      // 知识库坐标兜底优先于 Photon：人工校对过的坐标比互联网 geocoder 的
-      // 第一个命中可信——「巴厘岛」曾被 Photon 定位到宿迁的「巴厘岛假日酒店」
-      // （2026-10-25），整条 POI 检索建立在错误坐标上。
-      const known = this.findKnownCoordinates(query);
-      if (known) {
-        console.log(`[OSM] 使用已知坐标: ${known.name} [${known.center.longitude}, ${known.center.latitude}]`);
-        return { center: known.center, displayName: known.name };
-      }
-      // 备用 geocoder：知识库未收录的冷门地名才走 Photon
+      // 备用 geocoder（2026-12-10 知识库坐标兜底退役）：冷门地名走 Photon
       const photon = await this.geocodeByPhoton(cleanQuery);
       if (photon) {
         const verified = await this.verifyGeocodedCenter(
@@ -3436,22 +3498,13 @@ export class PlanningService {
     }
   }
 
-  /**
-   * 已知目的地坐标表（当OSM地理编码不可用时的兜底）
-   * 覆盖国内外热门旅游目的地
-   */
-  private findKnownCoordinates(query: string): { name: string; center: Coordinates } | null {
-    return knowledgeBase.findKnownCoordinates(query);
-  }
-
   // ======================== 国际 POI 实时发现（Wikidata 免 key，全品类） ========================
 
   /**
    * 国际 POI 实时发现：Wikidata 免 key（大陆网络实测可达，见 wikidata-service.ts）。
    * 景点/酒店/餐厅/咖啡都走 P31 类目检索；覆盖不均但都是真实地点（马尔代夫
-   * 50km 内 40 家酒店、曼谷 628 家酒店/25 家餐厅），拿不到就如实为空。
-   * 顺序铁律：实时源必须先于知识库——「先查清当地真有什么」，
-   * 知识库只兜实时源全挂的最后场景（2026-10-26 巴厘岛事故诉求）。
+   * 50km 内 40 家酒店、曼谷 628 家酒店/25 家餐厅），拿不到就如实为空，
+   * 全空时上游抛错诚实失败（2026-12-10 知识库兜底退役）。
    */
   private async searchIntlPoi(
     center: Coordinates,
@@ -3490,12 +3543,8 @@ export class PlanningService {
    */
   private async searchCafePool(center: Coordinates, destName: string): Promise<RawPOI[]> {
     try {
-      // 与主链路同口径：地标名（「外滩」）可能不在国内关键词表里，但中心点
-      // 已落在国内时仍走高德，避免用国外源搜出一批无关咖啡馆
-      const cafeDomestic = isDomesticCoordinate(center.latitude, center.longitude);
-      if (isDomesticDestination(destName) || (cafeDomestic ?? isInChinaRoute(center.latitude, center.longitude))) {
-        // 与主链路同口径：地标名（「外滩」）可能不在国内关键词表里，但中心点
-        // 已落在国内时仍走高德，避免用国外源搜出一批无关咖啡馆
+      // 坐标即事实：中心点落在国内就走高德，避免用国外源搜出一批无关咖啡馆
+      if (isDomesticPoint(center.latitude, center.longitude)) {
         const cityHint = await this.resolveAmapCity(destName, center);
         // 浅池：每天至多 1 次茶歇 × 5 天 = 5，10 个留足余量
         const list = await this.amapSearchPOI('咖啡厅|咖啡馆|茶馆|茶室|甜品', cityHint, 'restaurant', 10, 1, {
@@ -3562,7 +3611,7 @@ export class PlanningService {
         offset: '25',
         page: String(page),
         citylimit: 'true', // 城市无效时高德会忽略 city 返回全国结果，citylimit 再兜一层
-        extensions: 'all', // 深度信息：biz_ext.rating/cost（base 档两者皆缺）；photos 已不消费（2026-10-15 高德图退役）
+        extensions: 'all', // 深度信息：biz_ext.rating/cost（base 档两者皆缺）；photos 供国内兜底（fetchAmapPoiPhotos 单独取，不随搜索种子）
       });
       // 不传 keywords = 按分类检索：高德按 POI 权重返回城市里的地标级结果
       // （上海顺序实测：外滩→迪士尼→东方明珠）。旧的关键词汤（旅游景点|公园|…）
@@ -3620,9 +3669,9 @@ export class PlanningService {
       const wgs = gcj02ToWgs84(lat, lon);
       // 评分优先 biz_ext.rating（all 档才有），base 档的顶层 rating 仅兜底。
       // 两档都没给就是没有——不兜底成 4.0，假评分会流到卡面指标与排序里。
-      // 实拍图不再随搜索种子（2026-10-15 定调：高德实拍=商家门脸/位置示意图，
-      // 观感差整批退役），POI 一律无图进装配 → missing → 后台 web 图搜回填
-      // （search image 端口 → 必应，见 fetchRealImages）。
+      // 实拍图不随搜索种子（2026-10-15 定调：避免门脸/示意图污染首批卡面），
+      // POI 一律无图进装配 → missing → 后台回填：搜索端口 → 国内高德实拍 /
+      // 国外 Wikimedia（见 fetchRealImages）。
       const amapRating = poi.biz_ext?.rating
         ? parseFloat(poi.biz_ext.rating)
         : (poi.rating ? parseFloat(poi.rating) : NaN);
@@ -3862,7 +3911,7 @@ export class PlanningService {
       if (!hit) return null;
       return { label: hit.name, latitude: hit.latitude, longitude: hit.longitude };
     }
-    if (!isDomesticDestination(destName)) return null;
+    if (!isDomesticPoint(center.latitude, center.longitude)) return null;
     const keywords = focus === 'airport' ? '机场' : '火车站|高铁站|动车站';
     try {
       const cityHint = await this.resolveAmapCity(destName, center);
@@ -3902,6 +3951,7 @@ export class PlanningService {
     prefs: TripPreferences,
     pool: { attractions: RawPOI[]; restaurants: RawPOI[]; hotels: RawPOI[] },
     destName: string,
+    center: Coordinates,
   ): Promise<{
     attractions: RawPOI[];
     restaurants: RawPOI[];
@@ -3928,12 +3978,19 @@ export class PlanningService {
     const missing = wanted.filter((w) => !alreadyIn(w));
     if (missing.length === 0) return { attractions: [], restaurants: [], hotels: [], missed: [] };
 
-    if (!isDomesticDestination(destName)) {
+    if (!isDomesticPoint(center.latitude, center.longitude)) {
       console.log(`[PlanningService] 心愿点未命中候选池（国际目的地无关键词补搜接口）: ${missing.map((m) => m.name).join('、')}`);
       return { attractions: [], restaurants: [], hotels: [], missed: missing };
     }
 
     const cityHint = this.extractCityName(destName);
+    // 高德关键词检索对部分景区收录不上（如「亚特兰蒂斯水世界」），而这些
+    // 恰好常是用户从飞猪热门榜勾选的（榜单有坐标/票价/简介）。兜底用同一份
+    // 热门榜按名对齐，保证「用户勾过的地方」真能进池，而不是静默丢掉。
+    const hotList =
+      missing.some((w) => w.type === 'attraction')
+        ? await lookupFlyaiHotAttractions(destName, 12).catch(() => [])
+        : [];
     const found = await Promise.all(
       missing.map(async (w) => {
         try {
@@ -3941,10 +3998,31 @@ export class PlanningService {
           // 只接受名称真正对得上的结果：关键词检索会带出同名机构/分店，
           // 拿「附近」的杂项冒充用户点名的地点，比排不进去更糟
           const hit = list.find((p) => wishNameMatch(p.name, w.name));
-          return hit ? { ...hit, tags: [...(hit.tags ?? []), '心愿点'] } : null;
-        } catch {
-          return null;
+          if (hit) return { ...hit, tags: [...(hit.tags ?? []), '心愿点'] };
+        } catch { /* 高德失败继续走飞猪热门榜兜底 */ }
+        if (w.type === 'attraction') {
+          const h = hotList.find(
+            (x) =>
+              wishNameMatch(x.name, w.name) &&
+              Number.isFinite(x.latitude) &&
+              Number.isFinite(x.longitude),
+          );
+          if (h) {
+            const poi: RawPOI = {
+              id: `flyai-hot-${h.name}`,
+              name: h.name,
+              latitude: h.latitude!,
+              longitude: h.longitude!,
+              address: '',
+              type: 'attraction',
+              source: 'flyai-hot',
+              tags: ['心愿点', '飞猪热门榜'],
+              ...(h.description ? { raw: { description: h.description } } : {}),
+            };
+            return poi;
+          }
         }
+        return null;
       }),
     );
     const attractions: RawPOI[] = [];
@@ -5311,8 +5389,15 @@ export class PlanningService {
     const missing: Array<{ poiId?: string; type: ItineraryItem['type']; name: string; nameEn?: string; latitude: number; longitude: number }> = [];
 
     for (const [key, info] of poiSet) {
-      // 1. 媒体库：本地上传/精选优先，其次历史回填图
+      // 1. 媒体库按来源档逐级读：本地上传 → 飞猪官图(curated) → 端口/高德回填(web)
+      //    → wikimedia。只认 user/wikimedia 会让 2026-12-10 新链写入的图全部不可见。
       let images = travelMediaStore.imageUrls(info.type, info.name, 'user', entry?.destination);
+      if (images.length === 0) {
+        images = travelMediaStore.imageUrls(info.type, info.name, 'curated', entry?.destination);
+      }
+      if (images.length === 0) {
+        images = travelMediaStore.imageUrls(info.type, info.name, 'web', entry?.destination);
+      }
       if (images.length === 0) {
         images = travelMediaStore.imageUrls(info.type, info.name, 'wikimedia', entry?.destination);
       }
@@ -5370,21 +5455,11 @@ export class PlanningService {
     const before = travelMediaStore.aggregate(type, name, destination);
 
     if (!before || before.imageCount === 0) {
+      // 统一图源链（2026-12-10）：端口 → 国内高德实拍 / 国外 Wikimedia
       let fetched = await this.fetchSingleWithRetry(name, type, latitude, longitude, destination, nameEn);
       if (fetched.length === 0) {
         // 长尾 POI 高清图库图（Unsplash/Pexels）：目的地+类别词
         fetched = await this.fetchStockImagesFor(type, name, destination);
-      }
-      if (fetched.length === 0) {
-        // 图库也没命中才落必应兜底（带目的地/英文规范名，避免同名 POI 串城）
-        try {
-          fetched = await fetchBingPhotoUrls(
-            buildPoiImageQuery(destination, name, imageQualifierFor(type, name), nameEn),
-            3,
-          );
-        } catch {
-          fetched = [];
-        }
       }
       if (fetched.length > 0) {
         const localized = await travelMediaStore.localizeAndAttach(type, name, fetched, coords, undefined, destination);
@@ -5427,21 +5502,11 @@ export class PlanningService {
             const agg = travelMediaStore.aggregate(info.type, info.name, entry?.destination);
 
             if (!agg || agg.imageCount === 0) {
+              // 统一图源链（2026-12-10）：端口 → 国内高德实拍 / 国外 Wikimedia
               let fetched = await this.fetchSingleWithRetry(info.name, info.type, info.latitude, info.longitude, entry?.destination, info.nameEn);
               if (fetched.length === 0) {
                 // 长尾 POI 高清图库图（Unsplash/Pexels）：目的地+类别词，专业摄影图
                 fetched = await this.fetchStockImagesFor(info.type, info.name, entry?.destination);
-              }
-              if (fetched.length === 0) {
-                // 图库也没命中（目的地冷门/接口不可达）才落必应兜底（带目的地/英文名）
-                try {
-                  fetched = await fetchBingPhotoUrls(
-                    buildPoiImageQuery(entry?.destination, info.name, imageQualifierFor(info.type, info.name), info.nameEn),
-                    3,
-                  );
-                } catch {
-                  fetched = [];
-                }
               }
               if (fetched.length > 0) {
                 // 先落地本机（内容寻址去重）再回写 POI 缓存：这样载荷里带的就是本地
@@ -5472,7 +5537,7 @@ export class PlanningService {
   /**
    * 图库高清图（Unsplash/Pexels，2026-12-02 接入）：长尾 POI 的质量主力源。
    * 查询词 = 目的地 + 类别词（图库站不收录具体小 POI，专名搜索必空）；
-   * 失败静默为空，由调用方继续走必应兜底。
+   * 失败静默为空，由调用方继续走国内高德/国外 Wikimedia 兜底。
    */
   private async fetchStockImagesFor(
     type: string,
@@ -5954,68 +6019,35 @@ export class PlanningService {
   }
 
   /**
-   * 可达源配图：宿主注入的搜索端口优先，否则内置必应图片抓取。
+   * 可达源配图：宿主注入的搜索端口（search-api/上游聚合）。
    *
-   * 顺序与"权威性"无关，只跟实测连通性有关：Wikimedia 在本机网络下要白等
-   * 10~12s 超时才返回空，必应 0.55s。返回空数组表示两个可达源都没拿到图，
-   * 由调用方决定是否再试 Wikimedia（兜底）。
+   * 2026-12-10 必应直抓退役（用户定调：图源统一 + 质量升级）：链路收敛为
+   * 飞猪官图（curated 种子）→ 搜索端口 → Wikimedia 兜底。返回空数组表示
+   * 端口没拿到图，由调用方决定是否再试 Wikimedia（兜底）。
    */
   private async fetchReachableImages(
     poiName: string,
     qualifier?: string,
     destination?: string,
     nameEn?: string,
+    lat?: number,
+    lon?: number,
   ): Promise<string[]> {
-    const query = buildPoiImageQuery(destination, poiName, qualifier, nameEn);
+    const domestic = lat != null && lon != null && isDomesticPoint(lat, lon);
+    const query = buildPoiImageQuery(destination, poiName, qualifier, nameEn, domestic);
     if (!(poiName || '').replace(/[()（）·•・]/g, ' ').trim()) return [];
     if (this.imageSearch) {
       try {
         const viaPort = await this.imageSearch.searchImages(query, BING_MAX_IMAGES);
-        // 端口结果此前只校验协议，水印站/图标类 URL 全放行；与必应分支共用同一道净化
+        // 端口结果此前只校验协议，水印站/图标类 URL 全放行；与原必应分支共用同一道净化
         const clean = (viaPort ?? []).filter((u) => typeof u === 'string' && /^https?:/i.test(u) && isCleanImageUrl(u));
         if (clean.length > 0) {
           console.log(`[ImageSearch] ${query}: 搜索端口命中 ${clean.length} 张`);
           return clean.slice(0, BING_MAX_IMAGES);
         }
-      } catch { /* 端口失败：降级到内置抓取 */ }
+      } catch { /* 端口失败：交调用方走 Wikimedia 兜底 */ }
     }
-    const bing = await this.fetchBingImages(query);
-    if (bing.length > 0) {
-      console.log(`[ImageSearch] ${query}: 必应命中 ${bing.length} 张`);
-    }
-    return bing;
-  }
-
-  /**
-   * 必应图片抓取（POI 配图主源）。
-   *
-   * 只做「取候选 URL」这一件事：列表页拿不到尺寸元数据，宽高校验与落地留存
-   * 交给下载阶段（照片本地化）——不在这一步臆造过滤条件。
-   */
-  private async fetchBingImages(query: string, limit = BING_MAX_IMAGES): Promise<string[]> {
-    try {
-      const url =
-        `${BING_IMAGES_BASE}?q=${encodeURIComponent(query)}` +
-        `&first=0&count=${Math.max(8, limit * 2)}&mmasync=1`;
-      const res = await fetch(url, {
-        headers: { 'User-Agent': BING_IMAGES_UA, Accept: 'text/html' },
-        signal: AbortSignal.timeout(BING_IMAGES_TIMEOUT_MS),
-      });
-      if (!res.ok) return [];
-      const html = (await res.text()).replace(/&quot;/g, '"');
-      const urls: string[] = [];
-      for (const m of html.matchAll(/"murl":"(https?:\/\/[^"]+)"/g)) {
-        const u = m[1];
-        if (!u || urls.includes(u)) continue;
-        // 与 Wikimedia 同口径的脏图过滤（图标/地图/logo/水印占位等）
-        if (!isCleanImageUrl(u)) continue;
-        urls.push(u);
-        if (urls.length >= limit) break;
-      }
-      return urls;
-    } catch {
-      return []; // 抓取失败不抛：调用方还有 Wikimedia 兜底与前端渐变兜底
-    }
+    return [];
   }
 
   /**
@@ -6045,13 +6077,73 @@ export class PlanningService {
   }
 
   /**
+   * 高德 POI 实拍（国内兜底，2026-12-10 恢复）：搜索端口落空时用
+   * v3 place/text extensions=all 的 photos（商家/游客实拍）补位。
+   * 命中判定 = 名称互含 + 坐标 ≤15km（lat/lon 是 POI 自身坐标，同一地点
+   * 距离应极小；主要防同名不同城）。失败/未命中返回空，不抛错。
+   */
+  private async fetchAmapPoiPhotos(
+    poiName: string,
+    lat?: number,
+    lon?: number,
+  ): Promise<string[]> {
+    if (!AMAP_KEY) return [];
+    const name = poiName.replace(/[（(].*?[)）]/g, '').trim();
+    if (!name || !/[\u4e00-\u9fa5]/.test(name)) return [];
+    try {
+      const params = new URLSearchParams({
+        key: AMAP_KEY,
+        keywords: name,
+        offset: '10',
+        page: '1',
+        output: 'json',
+        extensions: 'all', // photos 只在 all 档返回
+      });
+      const res = await amapThrottledFetch(`${AMAP_POI_BASE}?${params.toString()}`);
+      if (!res.ok) return [];
+      const j = (await res.json()) as {
+        status?: string;
+        pois?: Array<{
+          name?: string;
+          location?: string;
+          photos?: Array<{ title?: string; url?: string }>;
+        }>;
+      };
+      if (j.status !== '1' || !Array.isArray(j.pois)) return [];
+      let best: (typeof j.pois)[number] | null = null;
+      for (const p of j.pois) {
+        const pn = (p.name || '').trim();
+        if (!pn) continue;
+        if (!pn.includes(name) && !name.includes(pn)) continue;
+        if (lat != null && lon != null && p.location) {
+          const [lngC, latC] = p.location.split(',').map(Number);
+          if (Number.isFinite(latC) && Number.isFinite(lngC)) {
+            // 高德返回 GCJ-02，与内部 WGS-84 坐标比对前先转换
+            const wgs = gcj02ToWgs84(latC, lngC);
+            if (this.haversineKm(lat, lon, wgs.latitude, wgs.longitude) > 15) continue;
+          }
+        }
+        best = p;
+        break;
+      }
+      if (!best) return [];
+      const urls = (best.photos ?? [])
+        .map((p) => (p.url ?? '').trim())
+        .filter((u) => /^https?:/i.test(u));
+      return [...new Set(urls)].slice(0, 4);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * 获取 POI 的真实图片（多重地理+名称校验，确保图片对应真实地点）
    *
    * 三阶段策略（从最准确到兜底）：
-   * 1. **Wikimedia geosearch**：在 POI 坐标 1km 范围内搜索带图片的 Wiki 实体
-   *    → 准确度最高（按地理位置过滤）
-   * 2. **Wikimedia 文本搜索 + 名称匹配**：搜 "POI名 + 城市" 再校验图片元数据
-   *    → 兜底策略，确保热门 POI 也能找到
+   * 1. **搜索端口**：宿主注入的图片搜索（SearchApi→Bing + VLM 重排），质量最高
+   * 2. **国内 = 高德实拍 / 国外 = Wikimedia geosearch → 文本搜索**：
+   *    geosearch 在 POI 坐标 1.5km 范围内搜索带图片的 Wiki 实体（准确度最高），
+   *    文本搜索 + 名称匹配兜底
    * 3. **过滤规则**：
    *    - 最小尺寸 640x480（排除图标/标记/小图）
    *    - 文件名黑名单：map、icon、logo、flag、pin、marker、symbol、svg
@@ -6157,8 +6249,19 @@ export class PlanningService {
       // ===== 阶段0：可达源优先（实测连通性决定顺序，不是"哪个源更权威"）=====
       // Wikimedia 在本机网络下每次都要白等 10~12s 超时，放前面等于让每个 POI
       // 先付一轮罚金；必应图片实测 0.55s。宿主注入的搜索端口优先于内置抓取。
-      const reachable = await this.fetchReachableImages(poiName, imageQualifierFor(type, poiName), destination, nameEn);
+      const reachable = await this.fetchReachableImages(poiName, imageQualifierFor(type, poiName), destination, nameEn, lat, lon);
       if (reachable.length > 0) return reachable;
+
+      // Wikimedia 只做国外（2026-12-10 用户定调）：国内 POI 的兜底换回高德实拍
+      // （v3 place/text extensions=all 的 photos，商家/游客实拍），先经搜索端口
+      // ——端口图质量更高（用户确认），高德只补位。
+      if (lat != null && lon != null && isDomesticPoint(lat, lon)) {
+        const amapPhotos = await this.fetchAmapPoiPhotos(poiName, lat, lon);
+        if (amapPhotos.length > 0) {
+          console.log(`[ImageSearch] ${poiName}: 高德实拍兜底 ${amapPhotos.length} 张`);
+        }
+        return amapPhotos;
+      }
 
       // Wikimedia 是兜底源：不可达时直接跳过，别让每个 POI 都先付一轮超时罚金
       if (!(await this.wikiImagesReachable())) {
@@ -6478,7 +6581,6 @@ export class PlanningService {
       const plan = travelPlanStore.findByDestination(dest);
       await this.fillDestinationPool(
         dest,
-        plan?.center,
         plan ? this.attractionNamesOf(plan) : [],
         PlanningService.COVER_POOL_TARGET,
       );
@@ -6558,7 +6660,7 @@ export class PlanningService {
     const pooled = this.pickPooledCover(destName, avoid, avoidHashes);
     if (pooled) {
       this.ensureCanonicalFromPool(destName, pooled);
-      this.maybeWarmPoolInBackground(destName, center, attractionNames);
+      this.maybeWarmPoolInBackground(destName, attractionNames);
       return pooled.url;
     }
 
@@ -6574,7 +6676,7 @@ export class PlanningService {
           existing.length + PlanningService.COVER_POOL_GROW_STEP,
         );
     const t0 = Date.now();
-    const added = await this.fillDestinationPool(destName, center, attractionNames, target);
+    const added = await this.fillDestinationPool(destName, attractionNames, target);
     if (added > 0) {
       const after = this.pickPooledCover(destName, avoid, avoidHashes);
       if (after) {
@@ -6583,7 +6685,6 @@ export class PlanningService {
           // 首张已可用：剩余图库异步补齐，不拖慢本次规划
           void this.fillDestinationPool(
             destName,
-            center,
             attractionNames,
             PlanningService.COVER_POOL_TARGET,
           );
@@ -6612,7 +6713,6 @@ export class PlanningService {
   /** 图库不满时后台补齐（失败 1 小时内不重复触发；不阻塞当前规划） */
   private maybeWarmPoolInBackground(
     destName: string,
-    center: Coordinates | undefined,
     attractionNames: string[],
   ): void {
     if (destinationCoverStore.listPool(destName).length >= PlanningService.COVER_POOL_TARGET) return;
@@ -6622,7 +6722,6 @@ export class PlanningService {
     this.poolWarmAt.set(key, Date.now());
     void this.fillDestinationPool(
       destName,
-      center,
       attractionNames,
       PlanningService.COVER_POOL_TARGET,
     );
@@ -6663,14 +6762,13 @@ export class PlanningService {
    */
   private async fillDestinationPool(
     destName: string,
-    center: Coordinates | undefined,
     attractionNames: string[],
     target: number,
   ): Promise<number> {
     const key = destinationCoverKey(destName);
     const running = this.poolFillInFlight.get(key);
     if (running) return running;
-    const task = this.doFillDestinationPool(destName, center, attractionNames, target)
+    const task = this.doFillDestinationPool(destName, attractionNames, target)
       .finally(() => this.poolFillInFlight.delete(key));
     this.poolFillInFlight.set(key, task);
     return task;
@@ -6678,7 +6776,6 @@ export class PlanningService {
 
   private async doFillDestinationPool(
     destName: string,
-    center: Coordinates | undefined,
     attractionNames: string[],
     target: number,
   ): Promise<number> {
@@ -6695,7 +6792,7 @@ export class PlanningService {
       }
 
       // 候选池（进程内 12h 复用）
-      const pool = await this.collectCoverCandidatesCached(destName, center, attractionNames, () =>
+      const pool = await this.collectCoverCandidatesCached(destName, attractionNames, () =>
         Math.max(2_000, deadline - (Date.now() - t0)));
       const candidates = pool.urls.filter((u) => !!u && !existingOrigins.has(u));
       if (candidates.length === 0) return 0;
@@ -6735,9 +6832,7 @@ export class PlanningService {
           }
           const vlmIdx = vlmOrder ? vlmOrder.indexOf(candidate) : -1;
           const source: DestinationCoverSource =
-            vlmIdx >= 0 && vlmIdx < 3
-              ? 'vlm-pick'
-              : (candidate === ranked[0] ? 'wikipedia-lead' : 'wikimedia');
+            vlmIdx >= 0 && vlmIdx < 3 ? 'vlm-pick' : 'web-search';
           const ok = destinationCoverStore.addToPool(destName, {
             url,
             originUrl: candidate,
@@ -6802,7 +6897,6 @@ export class PlanningService {
   /** 候选池缓存：命中直接复用（同一目的地的第二次及以后规划不重复打外网） */
   private async collectCoverCandidatesCached(
     destName: string,
-    center: Coordinates | undefined,
     attractionNames: string[],
     remaining: () => number,
   ): Promise<{ urls: string[]; webHits: string[] }> {
@@ -6811,7 +6905,7 @@ export class PlanningService {
     if (hit && Date.now() - hit.ts < PlanningService.COVER_POOL_TTL_MS) {
       return { urls: [...hit.urls], webHits: [...hit.webHits] };
     }
-    const pool = await this.collectCoverCandidates(destName, center, attractionNames, remaining);
+    const pool = await this.collectCoverCandidates(destName, attractionNames, remaining);
     if (pool.urls.length > 0) {
       this.coverPoolCache.set(key, { urls: [...pool.urls], webHits: [...pool.webHits], ts: Date.now() });
       if (this.coverPoolCache.size > 32) {
@@ -6869,58 +6963,38 @@ export class PlanningService {
 
 
   /**
-   * 封面候选池：百科主图（zh/en 全收）+ Wikidata P18 + 地理锚定/文本搜索 +
-   * 风景向搜索 + 网搜风景（search-api/必应），全部并行发起，各自带独立超时
+   * 封面候选池（2026-12-10 维基家族整链退役）：只走宿主图片搜索端口——
+   * 「目的地 风景/旅游」网搜 + 招牌景点名网搜，全部并行发起，各自带独立超时
    * （慢源不拖垮快源），去重后截断到 maxCandidates。
+   * 维基百科条目主图 / Wikidata P18 / Commons geosearch·文本搜索不再参与封面
+   * （用户定调：图源统一 + 封面去图库站）。
    *
-   * 返回 urls（候选池，招牌景点与网搜风景优先桶在前）与 webHits（网搜风景
-   * 命中——供视觉终审名单补位，见 resolveDestinationCover）。
+   * 返回 urls（候选池）与 webHits（网搜风景命中——供视觉终审名单补位，
+   * 见 resolveDestinationCover）。
    */
   private async collectCoverCandidates(
     destName: string,
-    center: Coordinates | undefined,
     attractionNames: string[],
     remaining: () => number,
     maxCandidates = 16,
   ): Promise<{ urls: string[]; webHits: string[] }> {
     const clean = destName.replace(/[（(].*?[)）]/g, '').trim() || destName;
-    const plausible: (info: any, title: string) => boolean = (info, title) =>
-      this.isPlausibleWikiPhoto(info, title);
     // 行程招牌景点名搜索（2026-09-28 用户反馈「大理应该是洱海」）：目的地级
-    // 搜索词（「大理 风景」）在 Commons 命中质量不稳定，而行程排序前几的
-    // 景点名（洱海/崇圣寺三塔）搜出来的必然是该景点本身——这是把「用户要的
-    // 画面」确定性拉进候选池的最短路径。
+    // 搜索词在图库站命中质量不稳定，而行程排序前几的景点名（洱海/崇圣寺三塔）
+    // 搜出来的必然是该景点本身——把「用户要的画面」确定性拉进候选池的最短路径。
     const attractionTasks: Array<Promise<string[]>> = [
-      // 网搜风景候选（2026-10-15「贵阳封面是张灰暗岩刻」）：Wikimedia 家族对
-      // 国内目的地常只有行政区划/岩刻/街景类照片，风景覆盖率低；上游图片
-      // 搜索按「{目的地} 风景」拿到的必然是旅游风景照，与招牌景点同级进
-      // 优先桶。URL 无 host 限制风险：终选封面经 saveRemoteAsset 落盘本机，
-      // 客户端只接触本机资产路径。
+      // 网搜风景候选（2026-10-15「贵阳封面是张灰暗岩刻」）：按「{目的地} 风景」
+      // 拿旅游风景照，与招牌景点同级进优先桶。URL 无 host 限制风险：终选封面
+      // 经 saveRemoteAsset 落盘本机，客户端只接触本机资产路径。
       this.coverWebSearchCandidates(clean),
       ...attractionNames
         .filter((n) => n && n.trim() && n.trim() !== clean)
         .slice(0, 3)
-        .map((name) => this.wikimediaTextSearch(name.trim(), undefined, undefined, plausible).then((u) => u.slice(0, 2))),
+        .map((name) => this.portImageSearch(`${clean} ${name.trim()}`, 2)),
     ];
-    const tasks: Array<Promise<string[]>> = [
-      this.wikipediaLeadImages(destName),
-      this.wikidataLeadImage(destName).then((u) => (u ? [u] : [])),
-      this.fetchDestinationCover(destName, center),
-      // 条目内配图（en 大理市条目里有洱海/崇圣寺三塔类形象照，常优于条目主图）
-      this.fetchImagesFromWikiArticles([clean, `${clean} City`].filter(Boolean), plausible),
-      // 风景向文本搜索：无景点名可用时的泛化兜底（有招牌景点名时冗余且浪费节流预算）
-      ...(attractionNames.length > 0
-        ? []
-        : [
-            this.wikimediaTextSearch(`${clean} 风景`, undefined, undefined, plausible).then((u) => u.slice(0, 3)),
-            this.wikimediaTextSearch(`${clean} scenery`, undefined, undefined, plausible).then((u) => u.slice(0, 3)),
-          ]),
-      ...attractionTasks,
-    ];
+    const tasks = attractionTasks;
     // 网搜风景任务在 attractionTasks[0]（tasks 中的下标据此推算）
     const webSearchIdx = tasks.length - attractionTasks.length;
-    // 错峰起跑（每路 +300ms）：Wikimedia 对同 IP 并发突发节流（实测 9 路齐发
-    // 全被掐空、单发正常），串行化起跑换取稳定返回
     const settled = await Promise.allSettled(
       tasks.map((p, i) =>
         this.raceDeadline(
@@ -6966,10 +7040,23 @@ export class PlanningService {
     };
   }
 
+  /** 宿主图片搜索端口直查（封面招牌景点名用）；无端口/失败返回空 */
+  private async portImageSearch(query: string, limit: number): Promise<string[]> {
+    if (!this.imageSearch) return [];
+    try {
+      const urls = await this.imageSearch.searchImages(query, limit);
+      return (urls ?? []).filter(
+        (u) => typeof u === 'string' && /^https?:/i.test(u) && isCleanImageUrl(u),
+      );
+    } catch {
+      return [];
+    }
+  }
+
   /**
    * 网搜风景候选（2026-10-15）：封面候选池的网搜补充源。宿主注入的图片
-   * 搜索端口优先（search-api/上游聚合），无结果回退内置必应直抓；两组查询
-   * 词串行补量，上限 6 张。返回空数组表示无结果，绝不抛出。
+   * 搜索端口（search-api/上游聚合）。两组查询词串行补量，上限 6 张。
+   * 返回空数组表示无结果，绝不抛出。
    */
   private async coverWebSearchCandidates(destName: string): Promise<string[]> {
     const queries = [`${destName} 风景`, `${destName} 旅游`];
@@ -6980,9 +7067,7 @@ export class PlanningService {
       const pushable = (u: unknown): u is string =>
         typeof u === 'string' && /^https?:/i.test(u)
         && isCleanImageUrl(u) && !out.includes(u);
-      // 端口优先但限时 4.5s 竞速（上游搜索 API 慢/挂起不让整链陪葬）；
-      // 必应兜底按「过滤后为空」而非「原始为空」判定——端口返回纯图库
-      // 水印站时全被拦掉，曾硬吃空结果致生产池子空转（贵阳实证）
+      // 端口限时 4.5s 竞速（上游搜索 API 慢/挂起不让整链陪葬）
       let portUrls: string[] = [];
       if (this.imageSearch) {
         portUrls = await Promise.race([
@@ -6990,13 +7075,7 @@ export class PlanningService {
           new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 4_500)),
         ]) ?? [];
       }
-      let urls: string[] = portUrls.filter(pushable);
-      if (urls.length === 0) {
-        try {
-          urls = (await this.fetchBingImages(q, 6)).filter(pushable);
-        } catch { urls = []; }
-      }
-      out.push(...urls);
+      out.push(...portUrls.filter(pushable));
     }
     return out.slice(0, 6);
   }
@@ -7165,163 +7244,6 @@ export class PlanningService {
       return await Promise.race([p, timeout]);
     } finally {
       clearTimeout(timer);
-    }
-  }
-
-  /**
-   * 维基百科条目主图（prop=pageimages）：百科为条目选定的代表性照片。
-   * zh/en 两库并行查询（zh 命中优先——与用户语言一致；重定向自动跟随，
-   * 「杭州市」也能命中「杭州」条目）；文件名过黑名单（旗/图/徽标），
-   * 返回 1200px 缩略图（海报展示尺寸，避免原图数 MB 的加载开销）。
-   */
-  private async wikipediaLeadImage(destName: string): Promise<string | null> {
-    const both = await this.wikipediaLeadImages(destName);
-    return both[0] ?? null;
-  }
-
-  /** 双库条目主图全收（封面候选池用）：zh/en 各自的主图都进池，供预排序+终审挑选 */
-  private async wikipediaLeadImages(destName: string): Promise<string[]> {
-    const clean = destName.replace(/[（(].*?[)）]/g, '').trim();
-    if (!clean) return [];
-    const attempts = await Promise.allSettled(
-      ['zh.wikipedia.org', 'en.wikipedia.org'].map((host) => this.pageImageThumb(host, clean)),
-    );
-    const urls: string[] = [];
-    for (const r of attempts) {
-      if (r.status === 'fulfilled' && r.value && !urls.includes(r.value)) urls.push(r.value);
-    }
-    return urls;
-  }
-
-  /** 单库 pageimages 查询：返回条目主图 1200px 缩略图，未命中/出错返回 null */
-  private async pageImageThumb(host: string, title: string): Promise<string | null> {    const params = new URLSearchParams({
-      action: 'query',
-      titles: title,
-      redirects: '1',
-      prop: 'pageimages',
-      piprop: 'thumbnail|name',
-      pithumbsize: '1200',
-      format: 'json',
-      origin: '*',
-    });
-    const data = await this.wikimediaJson(`https://${host}/w/api.php?${params.toString()}`, 4000) as {
-      query?: { pages?: Record<string, { pageimage?: string; thumbnail?: { source?: string; width?: number; height?: number } }> };
-    } | null;
-    if (!data) return null;
-    for (const page of Object.values(data.query?.pages || {})) {
-      const fileTitle = page.pageimage;
-      const thumb = page.thumbnail;
-      if (!fileTitle || !thumb?.source) continue;
-      if (WIKI_BLOCKED_PATTERNS.some((p) => p.test(fileTitle))) continue;
-      // 主图过小（低于条目配图门槛）多为杂项插图而非形象照，弃用
-      const w = thumb.width || 0;
-      if (w > 0 && w < WIKI_MIN_WIDTH) continue;
-      return thumb.source;
-    }
-    return null;
-  }
-
-  /**
-   * Wikidata P18「图像」：维基数据给实体登记的代表性图片（与百科条目主图
-   * 同源）。zhwiki/enwiki 两站并行查实体；P18 只是文件名，真实 URL 与尺寸
-   * 校验走 Commons imageinfo（1200px 缩略图）。国内网络 wikipedia 主站常被
-   * 阻断而 wikidata/commons 可达，此层是「百科形象照」在该环境下的主通道。
-   *
-   * 注意 wbgetentities 不跟重定向，且中文条目名常带行政后缀（杭州→杭州市、
-   * 东京→东京都），故按「原名/市/都/县」变体批量查；用户给的名字本身可能
-   * 就是完整条目名（千岛湖/故宫），原名永远在候选里。
-   */
-  private async wikidataLeadImage(destName: string): Promise<string | null> {
-    const clean = destName.replace(/[（(].*?[)）]/g, '').trim();
-    if (!clean) return null;
-    const zhVariants = Array.from(new Set([clean, `${clean}市`, `${clean}都`, `${clean}县`])).join('|');
-    const fetchP18 = async (site: string, titles: string): Promise<string | null> => {
-      const params = new URLSearchParams({
-        action: 'wbgetentities',
-        sites: site,
-        titles,
-        props: 'claims',
-        format: 'json',
-        origin: '*',
-      });
-      const data = await this.wikimediaJson(`https://www.wikidata.org/w/api.php?${params.toString()}`, 4000) as {
-        entities?: Record<string, { claims?: Record<string, Array<{ mainsnak?: { datavalue?: { value?: unknown } } }>> }>;
-      } | null;
-      if (!data) return null;
-      for (const entity of Object.values(data.entities || {})) {
-        // 未命中的标题返回 -1 行（无 claims），自然跳过
-        const raw = entity?.claims?.P18?.[0]?.mainsnak?.datavalue?.value;
-        if (typeof raw !== 'string' || !raw.trim()) continue;
-        const file = raw.trim().replace(/^File:/i, '');
-        if (!file || WIKI_BLOCKED_PATTERNS.some((p) => p.test(file))) continue;
-        const urls = await this.fetchImageUrlsByTitles([`File:${file}`], (info) => {
-          const w = info?.width || 0;
-          const h = info?.height || 0;
-          if (w > 0 && h > 0 && (w < WIKI_MIN_WIDTH || h < WIKI_MIN_HEIGHT)) return false;
-          return true;
-        });
-        if (urls.length > 0) return urls[0]!;
-      }
-      return null;
-    };
-    const attempts = await Promise.allSettled([
-      fetchP18('zhwiki', zhVariants),
-      fetchP18('enwiki', clean),
-    ]);
-    for (const r of attempts) {
-      if (r.status === 'fulfilled' && r.value) return r.value;
-    }
-    return null;
-  }
-
-  /**
-   * 宽松照片校验（封面/POI 共用）：黑名单（旗/图/徽标/地图）+ 文件类型 +
-   * 最小尺寸。文件类型闸拒绝 PDF/DJVU/SVG 等文档渲染页（Commons 文本搜索
-   * 常把「规划.pdf」一类文件当图片返回，其 imageinfo 有尺寸、能骗过旧闸）。
-   */
-  private isPlausibleWikiPhoto(info: any, fileTitle: string): boolean {
-    const filename = fileTitle.replace(/^File:/i, '');
-    if (WIKI_BLOCKED_PATTERNS.some(p => p.test(filename))) return false;
-    // 文档/非照片类型：PDF、SVG 矢量、DJVU、音频视频、图纸
-    if (/\.(pdf|djvu|svg|tif|tiff|webm|ogv|oga|mid|wav|mp3|xcf)$/i.test(filename)) return false;
-    // Commons 文档缩略 URL 形如 .../page1-960px-xxx.pdf.jpg，扩展名伪装成 jpg
-    if (/page\d+-\d+px-.*\.(pdf|djvu)/i.test(filename)) return false;
-    const w = info?.width || 0;
-    const h = info?.height || 0;
-    if (w > 0 && h > 0 && (w < WIKI_MIN_WIDTH || h < WIKI_MIN_HEIGHT)) return false;
-    return true;
-  }
-
-  /**
-   * 目的地封面：以目的地中心为锚的宽松抓取（条目配图优先，Commons 文本搜索兜底）。
-   * 仅做 黑名单 + 最小尺寸 过滤——候选已地理锚定，且常为跨语言名称，不做名称相似度门槛。
-   * 供 resolveDestinationCover 的第 3 优先级（百科形象照未命中时的实拍兜底）。
-   */
-  private async fetchDestinationCover(destName: string, center?: Coordinates): Promise<string[]> {
-    if (!center) return [];
-    const t0 = Date.now();
-    const permissive: (info: any, fileTitle: string) => boolean = (info, fileTitle) =>
-      this.isPlausibleWikiPhoto(info, fileTitle);
-    try {
-      // 文本搜索与地理搜索并发起跑：地理链路（en.wikipedia geosearch → 条目配图）
-      // 在 wikipedia 主站被阻断的网络里要耗满超时，串行等待会把文本搜索挤出
-      // 截止预算；地理结果命中时优先用（坐标锚定更强），否则用文本结果。
-      const textPromise = this.wikimediaTextSearch(destName, center.latitude, center.longitude, permissive);
-      let images: string[] = [];
-      const articles = await this.wikimediaGeosearch(destName, center.latitude, center.longitude, 8000);
-      if (articles.length > 0) {
-        images = await this.fetchImagesFromWikiArticles(articles, permissive);
-      }
-      if (images.length === 0) {
-        images = await textPromise;
-      }
-      console.log(
-        `[ImageSearch] 目的地封面「${destName}」: ${images.length} 张 (${Date.now() - t0}ms)`,
-      );
-      return images.slice(0, 6);
-    } catch (err) {
-      console.warn(`[ImageSearch] 目的地封面「${destName}」失败:`, err instanceof Error ? err.message : err);
-      return [];
     }
   }
 

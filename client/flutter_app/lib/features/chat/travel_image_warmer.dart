@@ -4,6 +4,7 @@ import "dart:io" show File;
 import "package:flutter/painting.dart";
 
 import "media_disk_cache.dart";
+import "travel_plan_models.dart" show resolveTravelMediaUrl;
 
 /// 行程图预热器：行程数据到手即并发预取（封面优先、条目实拍跟随），
 /// 卡片海报/画廊/面板打开时全部命中内存缓存——打开即见，不闪渐变占位。
@@ -23,13 +24,17 @@ abstract final class TravelImageWarmer {
   /// 单图预取超时。
   static const Duration _timeout = Duration(seconds: 20);
 
-  /// 预热一组图（URL 需已完成 resolveTravelMediaUrl 归一）。同步入队、
-  /// 异步执行，永不抛异常。
+  /// 预热一组图。入参允许未归一的载荷 URL（相对路径 /travel/media/assets/...
+  /// 在这里走 resolveTravelMediaUrl 补齐——规划链本地化后的图都是相对路径，
+  /// 只认 http 会把它们整批跳过，预热形同虚设）。同步入队、异步执行，永不抛异常。
   static void warm(List<String> urls) {
-    final List<String> pending = <String>[
-      for (final String u in urls)
-        if (u.startsWith("http") && _warmed.add(u)) u,
-    ];
+    final List<String> pending = <String>[];
+    for (final String raw in urls) {
+      final String u = raw.trim();
+      if (u.isEmpty) continue;
+      final String resolved = u.startsWith("http") ? u : resolveTravelMediaUrl(u);
+      if (_warmed.add(resolved)) pending.add(resolved);
+    }
     if (pending.isEmpty) return;
     const ImageConfiguration config = ImageConfiguration.empty;
     int cursor = 0;

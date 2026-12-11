@@ -97,20 +97,39 @@ test("时长：人均=总时长/去重用户，次均会话数按 session 去重
   assert.equal(s.kpi.medianDurationMin, 20);
 });
 
-test("功能偏好：按 feature 计数降序 Top，未登记 feature 名为空不计数", () => {
+test("功能偏好：中文显示名 + 同质合并（web_search/web_fetch→搜索）+ 剔除内部机制调用", () => {
   const store = new UsageAnalyticsStore({ now: () => NOW, dbPath: path.join(tmpDir, "feat.db") });
   store.ingest([
     makeEvent({ event: "feature_use", props: { feature: "weather" } }),
     makeEvent({ event: "feature_use", props: { feature: "weather" } }),
-    makeEvent({ event: "feature_use", props: { feature: "search" } }),
+    makeEvent({ event: "feature_use", props: { feature: "web_search" } }),
+    makeEvent({ event: "feature_use", props: { feature: "web_fetch" } }),
+    makeEvent({ event: "feature_use", props: { feature: "search_web" } }),
+    makeEvent({ event: "feature_use", props: { feature: "voice_send_message" } }),
+    // 内部机制调用：延迟目录发现 + 记忆召回，不计入
+    makeEvent({ event: "feature_use", props: { feature: "tool_discover" } }),
+    makeEvent({ event: "feature_use", props: { feature: "obs_recall" } }),
     makeEvent({ event: "feature_use", props: {} }),
   ]);
   const s = store.summary();
-  assert.equal(s.kpi.featureUses, 3); // 空 feature 不计
+  assert.equal(s.kpi.featureUses, 6); // 内部机制调用与空 feature 不计
   assert.deepEqual(s.featurePrefs, [
-    { name: "weather", count: 2 },
-    { name: "search", count: 1 },
+    { name: "搜索", count: 3 }, // web_search + web_fetch + search_web 同质合并
+    { name: "天气", count: 2 },
+    { name: "发送语音", count: 1 }, // 点号/下划线写法归一
   ]);
+});
+
+test("活跃用户 Top：topFeature 与功能偏好同口径（中文 + 合并 + 剔除）", () => {
+  const store = new UsageAnalyticsStore({ now: () => NOW, dbPath: path.join(tmpDir, "topfeat.db") });
+  store.ingest([
+    makeEvent({ event: "feature_use", actorId: "u9", sessionId: "f1", props: { feature: "web_search" } }),
+    makeEvent({ event: "feature_use", actorId: "u9", sessionId: "f1", props: { feature: "web_fetch" } }),
+    makeEvent({ event: "feature_use", actorId: "u9", sessionId: "f1", props: { feature: "tool_discover" } }),
+    makeEvent({ event: "session_end", actorId: "u9", sessionId: "f1", props: { durationMs: 60_000 } }),
+  ]);
+  const s = store.summary();
+  assert.equal(s.topUsers[0]?.topFeature, "搜索");
 });
 
 test("留存：严格 Classic，第 N 日活跃才计入，未到观察日返回 null 而非伪造", () => {

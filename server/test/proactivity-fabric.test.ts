@@ -92,6 +92,9 @@ test("ScheduleSensor: 只在 24h 日程集变化时产出，nextEventMin 可读"
   const first = sensor.collect(0);
   assert.equal(first.length, 1);
   assert.equal(sensor.latest()?.min, 30);
+  // 日程状态信号只驱动世界板/临会段，不进情报评审（否则提醒响完会把下一周期
+  // 当成新发现再说一遍，见 schedule-sensor 文件头）。
+  assert.equal(first[0].payload?.intelSkip, true);
   // 日程没变：不产出
   assert.equal(sensor.collect(0).length, 0);
   // 日程变了：产出

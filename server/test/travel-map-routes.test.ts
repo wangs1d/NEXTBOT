@@ -90,27 +90,36 @@ test("GET /travel-map 按 UA 分流：桌面 → 双栏页，手机 → 竖屏�
 });
 
 // ═══════════════════════════════════════════════════════════════════
-// 路线地图的真实数据链路（2026-10-12：桌面行程页从「示意底图」换成
-// MapLibre 真实底图 + /travel-route 真实路网）
+// 路线地图的真实数据链路（2026-12-10：地图引擎从 MapLibre 自定义栈统一到
+// 高德 JS SDK 本体——与叫车卡 picker.html 同一引擎，用户定调「统一一下」）
 // ═══════════════════════════════════════════════════════════════════
 
-test("桌面页接入真实地图：MapLibre 资源 + 真实路线/标记/白线动画", async () => {
+test("桌面页接入真实地图：高德 SDK 注入 + 真实路线/标记/白线动画", async () => {
   const app = buildApp();
   const res = await app.inject({ method: "GET", url: "/travel-map/desktop" });
   const html = res.body;
-  // 底图引擎与瓦片代理（本地 vendor 内联；CDN 标签缺失时不替换，直接报错更好）
-  assert.ok(html.includes("maplibre-gl"), "必须引入 MapLibre（真实矢量底图）");
-  assert.ok(html.includes("/travel-basemap/style/dark"), "底图样式走本机代理（磁盘缓存）");
+  // 地图引擎：高德 JS SDK，key/密钥由服务端注入（buildPageHtml 占位替换）
+  assert.ok(html.includes("webapi.amap.com/maps"), "必须用高德 JS SDK（与叫车卡同引擎）");
+  assert.ok(html.includes("_AMapSecurityConfig"), "安全密钥必须在 SDK 加载前声明");
+  assert.ok(!html.includes("__AMAP_JS_KEY__"), "key 占位符必须被服务端替换");
+  assert.ok(!html.includes("__AMAP_SECURITY_JSON__"), "密钥占位符必须被服务端替换");
+  // 回归锁：注入占位符不能出现在页面变量名里（replaceAll 是全文替换——曾把
+  // window.<变量名> 连变量带值一起换掉，脚本块语法错误、地图永不初始化）
+  assert.match(html, /window\.AMAP_KEY_READY = (true|false);/, "key 探测标志注入为布尔字面量");
+  assert.ok(!html.includes("__AMAP_HAS_KEY__"), "注入后不得残留占位符字样");
+  // MapLibre 自定义栈（vendor 内联 / 矢量样式代理 / 地形注入）整链退役
+  assert.ok(!html.includes("maplibregl"), "MapLibre 引擎已退役");
+  assert.ok(!html.includes("/travel-basemap/style/dark"), "OpenFreeMap 样式代理已下线");
+  assert.ok(html.includes("amap://styles/dark"), "底图走高德官方暗色样式");
   // 真实数据：POI 按经纬度落点 + 真实路网路线
-  assert.ok(html.includes("maplibregl.Marker"), "站点必须按真实经纬度打点");
+  assert.ok(html.includes("new AMap.Marker"), "站点必须按真实经纬度打点");
   assert.ok(html.includes("/travel-route?"), "路线几何取真实路网而非直线估算");
   assert.ok(html.includes("growLeg"), "首次打开要逐段生长（白线依次连接）");
+  assert.ok(html.includes("wgs2gcj"), "WGS-84 载荷/路网坐标必须转 GCJ-02 后上图");
   // 不能再回到「示意底图」：SVG 投影与水系底图是上一版实现
   assert.ok(!html.includes("mapBase"), "示意底图（mapBase）已下线");
   assert.ok(!html.includes("projectDay"), "SVG 投影（projectDay）已下线");
   assert.ok(!html.includes('id="mapSvg"'), "SVG 地图容器已下线");
-  // 依序动画的判据：连线分「已连接/轨道」两态，只用白色
-  assert.ok(html.includes("route-track") && html.includes("route-line"));
   await app.close();
 });
 
@@ -120,25 +129,5 @@ test("GET /travel-route 参数校验：不足两点返回 400", async () => {
   assert.equal(bad.statusCode, 400);
   const empty = await app.inject({ method: "GET", url: "/travel-route" });
   assert.equal(empty.statusCode, 400);
-  await app.close();
-});
-
-test("POST /travel-basemap/warm 只需要坐标；无形载荷返回 400", async () => {
-  const app = buildApp();
-  // 不带坐标 → 服务端直接返回（不发外网请求），测试保持离线可跑
-  const ok = await app.inject({
-    method: "POST",
-    url: "/travel-basemap/warm",
-    payload: { days: [] },
-  });
-  assert.equal(ok.statusCode, 200);
-  assert.equal(ok.json().ok, true);
-  const bad = await app.inject({
-    method: "POST",
-    url: "/travel-basemap/warm",
-    headers: { "content-type": "application/json" },
-    payload: "null",
-  });
-  assert.equal(bad.statusCode, 400);
   await app.close();
 });

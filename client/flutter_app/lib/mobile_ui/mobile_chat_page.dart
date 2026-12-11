@@ -14,6 +14,7 @@ import "../core/services/agent_name_store.dart";
 import "../core/services/side_chat_api.dart";
 import "../core/theme/app_typography.dart";
 import "../core/utils/agent_result_parser.dart";
+import "../core/vision/pick_gallery_vision.dart";
 import "../core/vision/vision_user_limits.dart";
 import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/agent_action_choice_card.dart";
@@ -117,7 +118,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// agent 对用户的称呼（画像事实 field=称呼，空串 = 取不到时不带称呼）。
   String _appellation = "";
 
-  /// 待发送的相册图帧（「+」选入，随下一条消息一起发出）。
+  /// 待发送的图帧（相机直拍或「+」选入，随下一条消息一起发出）。
   final List<VisionWireFrame> _pendingFrames = <VisionWireFrame>[];
 
   /// 已挂到输入框的技能（显式技能调用）：非 null 时随下一条消息发送
@@ -361,7 +362,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
-  /// 点输入框左侧「+」：弹底部附件面板（拍照/相册/本地文件/打电话 + 相册网格）。
+  /// 点输入框右侧「+」：弹底部附件面板（相册/辅助拍照/打电话 + 相册网格）。
   /// 面板返回的照片**不直接发送**（2026-11-19 用户定）：进输入框上方的待发送
   /// 预览条，用户配完文字再按发送键一起发出；纯图也可直接按发送。
   Future<void> _showAttachPanel() async {
@@ -382,6 +383,21 @@ class _MobileChatPageState extends State<MobileChatPage> {
       _canSend = _canSendNow();
     });
     // 选完图聚焦输入框，引导用户接着输入文字。
+    FocusScope.of(context).requestFocus(_composerFocus);
+  }
+
+  /// 输入框左侧相机直拍（2026-12-10 从「+」面板移出）：拉起系统相机拍一张，
+  /// 与面板选图同一条待发送预览链路——不直接发，配完文字再按发送。
+  Future<void> _takePhotoDirect() async {
+    _composerFocus.unfocus();
+    final VisionWireFrame? frame = await pickCameraVisionWireFrame();
+    if (frame == null || !mounted) return;
+    setState(() {
+      if (_pendingFrames.length < kAgentUserVisionMaxFrames) {
+        _pendingFrames.add(frame);
+      }
+      _canSend = _canSendNow();
+    });
     FocusScope.of(context).requestFocus(_composerFocus);
   }
 
@@ -1900,7 +1916,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
-                _buildAttachButton(p),
+                _buildCameraButton(p),
                 if (_forcedSkill != null)
                   Padding(
                     padding: const EdgeInsets.only(left: 6),
@@ -1931,12 +1947,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
                             : p.textMuted,
                         fontSize: 13.5,
                       ),
-                      // 文案整体右移一点，和左侧「+」按钮留出呼吸距离。
+                      // 文案两侧留呼吸距离：左与相机钮、右与发送/「+」钮。
                       contentPadding: const EdgeInsets.fromLTRB(10, 13, 4, 13),
                     ),
                   ),
                 ),
-                _buildSendButton(p),
+                _buildComposerRightSlot(p),
               ],
             ),
           ),
@@ -1982,11 +1998,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 输入卡左侧「+」按钮：点开底部附件面板(拍照/相册/本地文件/打电话 + 相册网格)。
-  Widget _buildAttachButton(MobilePalette p) {
+  /// 输入卡左侧相机直拍按钮（2026-12-10 对齐参考图布局）：拍照从「+」面板
+  /// 移出常驻最左，「+」移到最右。点击直接拉起系统相机，进待发送预览条。
+  Widget _buildCameraButton(MobilePalette p) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: _showAttachPanel,
+      onTap: _takePhotoDirect,
       child: Container(
         width: 40,
         height: 40,
@@ -2002,11 +2019,41 @@ class _MobileChatPageState extends State<MobileChatPage> {
           ),
         ),
         child: Icon(
-          Icons.add_rounded,
+          Icons.photo_camera_outlined,
           size: 19,
           color: Theme.of(context).brightness == Brightness.dark
               ? const Color(0xFFB9BCC5)
               : p.textSecondary,
+        ),
+      ),
+    );
+  }
+
+  /// 最右槽位常态「+」按钮：点开底部附件面板(相册/辅助拍照/打电话 + 相册网格)；
+  /// 拍照已移出到输入卡左侧独立按钮（2026-12-10）。
+  Widget _buildAttachButton(MobilePalette p, {Key? key, required bool dark}) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: _showAttachPanel,
+      child: Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: dark
+              ? Colors.white.withValues(alpha: 0.07)
+              : p.surface.withValues(alpha: 0.55),
+          border: Border.all(
+            color: dark
+                ? Colors.white.withValues(alpha: 0.07)
+                : p.divider.withValues(alpha: 0.6),
+          ),
+        ),
+        child: Icon(
+          Icons.add_rounded,
+          size: 19,
+          color: dark ? const Color(0xFFB9BCC5) : p.textSecondary,
         ),
       ),
     );
@@ -2059,18 +2106,47 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  Widget _buildSendButton(MobilePalette p) {
-    final bool enabled = _canSend;
+  /// 输入卡最右槽位（2026-12-10 微信式替换）：平时是「+」按钮；输入框有
+  /// 文字或有待发图帧（[_canSend]）时，发送键在同一位置淡入顶替，「+」让位。
+  /// 清空输入后「+」淡回，附件入口不会在有内容时被遮挡。
+  Widget _buildComposerRightSlot(MobilePalette p) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    // 参考图 02：深色下发送键恒定「白底黑箭头」（空输入时也保持白钮，
-    // 仅点击不生效），不再退成灰色块，保证输入胶囊的视觉重心一致。
-    final Color bg = dark ? Colors.white : (enabled ? p.accent : p.divider);
-    final Color fg =
-        dark ? Colors.black : (enabled ? p.onAccent : p.textSecondary);
-    return GestureDetector(
-      onTap: enabled ? _send : null,
-      child: AnimatedContainer(
+    return Padding(
+      padding: const EdgeInsets.only(left: 6),
+      child: AnimatedSwitcher(
         duration: const Duration(milliseconds: 160),
+        transitionBuilder: (Widget child, Animation<double> a) =>
+            FadeTransition(
+          opacity: a,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.85, end: 1).animate(a),
+            child: child,
+          ),
+        ),
+        child: _canSend
+            ? _buildSendButton(
+                p,
+                key: const ValueKey("composer-right-send"),
+                dark: dark,
+              )
+            : _buildAttachButton(
+                p,
+                key: const ValueKey("composer-right-plus"),
+                dark: dark,
+              ),
+      ),
+    );
+  }
+
+  /// 发送键：只在 [_canSend] 时于最右槽位显现（不再常驻），点击恒可发送。
+  Widget _buildSendButton(MobilePalette p, {Key? key, required bool dark}) {
+    // 深浅色沿用参考图 02 的恒定底色：深色白底黑箭头 / 浅色主题色白箭头。
+    final Color bg = dark ? Colors.white : p.accent;
+    final Color fg = dark ? Colors.black : p.onAccent;
+    return GestureDetector(
+      key: key,
+      onTap: _send,
+      child: Container(
         width: 40,
         height: 40,
         decoration: BoxDecoration(shape: BoxShape.circle, color: bg),

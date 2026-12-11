@@ -561,7 +561,8 @@ async function orchestrateTurn(session: PlanSession): Promise<Orchestration | nu
     '"question":{"id":"维度id","stage":"2-4字阶段名","title":"口语问题","multi":false,' +
     '"options":["选项"],"placeholder":"可选自由输入占位","allowNote":false}|null}\n' +
     "硬规则：\n" +
-    "1. updates 只填本轮用户消息里新增或明确修改的信息；未提及一律 null，禁止编造。「5、6天」这类未定的模糊表达不填 days。\n" +
+    "0. 本轮用户原话是最高权威：【当前已知】/【已确认问答】只用于决定「不再追问」，绝不能当作用户不改主意的证据。用户点名了目的地/天数/日期（包括换目的地——如「不去贵阳了，帮我规划去厦门」「帮我规划去厦门玩的行程」这类与已知不同的新城市），必须把新值写进 updates 对应字段，并在 say 里自然确认（「好，这次按厦门来」）；只有用户本轮没提到的字段才填 null，禁止编造。\n" +
+    "1. updates 只填本轮用户消息里新增或明确修改的信息；「5、6天」这类未定的模糊表达不填 days。\n" +
     "2. 用户在消息里直接交代或修改的维度写进 answerUpdates（覆盖旧值）；点选回答已自动记录，不必重复写。\n" +
     "3. 【已确认问答】和对话历史里出现过的信息一律视为已知：绝不再问、say 里不反问。「随便/都行/到地再说」也算已确认，不再问该维度。\n" +
     "4. question 只问规划行程确实需要、且目前还不知道的信息。目的地未定时 question=null，用 say 文字问去哪儿；天数/日期未定时优先问它。\n" +
@@ -1581,10 +1582,18 @@ function mergedWishlists(session: PlanSession): {
   };
 }
 
+
 /**
  * 统一轮处理（消息轮 / 点选轮同一链路）：编排器产出回应 + 下一张问题
  * 卡 + ready 判定，护栏过滤违规问题。天气卡不在这里穿插，挪到出最终
  * 方案（approve）那一轮末尾。
+ *
+ * 内容 → 结构化参数（目的地/天数/日期）的转化**只由编排器（LLM）负责**：
+ * 会话层不做正则嗅探、不做地名提取——任何「绕过大脑」的消息吞没（extras
+ * 阶段吞进心愿清单、guide 阶段吞进备注）都会把「帮我规划去厦门」变成
+ * 旧目的地贵阳的备注，2026-12-10 事故即此形态。所以每条非琐碎消息都
+ * 必须先过编排器；确定性代码只做**状态失效**（目的地变了清空旧候选），
+ * 不做内容理解。
  */
 async function runTurn(
   session: PlanSession,
@@ -1724,6 +1733,34 @@ async function runTurn(
     };
   }
 
+  // 补充阶段（大脑已裁决本轮）：目的地没换且信息已齐 → 按心愿补充收尾；
+  // 换了城上面已清空 awaitingExtras 走重开筛选；编排器认为还缺信息则
+  // 落到下面的 gathering 出问题卡。
+  if (ready && session.awaitingExtras) {
+    const lastUser =
+      [...session.history].reverse().find((h) => h.role === "user")?.content ?? "";
+    const added = recordExtras(session, {
+      view: extractWishlist(lastUser, session.destination),
+      note: lastUser,
+    });
+    session.awaitingExtras = false;
+    session.ready = true;
+    const say2 = added.length
+      ? `加上 ${added.slice(0, 6).join("、")}，我去核实时价、排行程和预算。`
+      : "好，就按勾选的来，我先算一版实时预算。";
+    session.history.push({ role: "assistant", content: say2.slice(0, 200) });
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "ready",
+      say: say2,
+      cards: cards.filter((c) => c.type !== "choice"),
+      draft: null,
+      budget: null,
+      dossier: buildDossier(session, "ready"),
+    } satisfies PlanSessionTurn;
+  }
+
   session.ready = ready;
   session.history.push({
     role: "assistant",
@@ -1842,24 +1879,32 @@ function buildBudget(result: PlanningResult, session: PlanSession): PlanSessionB
   let hotel = 0;
   let tickets = 0;
   let food = 0;
-  let hotelSeen = false;
-  for (const day of result.days) {
-    for (const item of day.items) {
-      const quote = item.priceQuote;
-      if (!quote) continue;
-      if (item.type === "hotel") {
-        if (!hotelSeen) {
-          hotel += quote.finalPrice * nights;
-          hotelSeen = true;
+  // 优先用定价阶段的分项合计：酒店条目在出清后已不在 day.items 里，
+  // 从列表回算是 0，会把「住宿」显示成 ¥0（总额里其实已含房费）。
+  const pricing = result.pricingSummary;
+  if (pricing?.breakdown) {
+    hotel = pricing.breakdown.hotel;
+    tickets = pricing.breakdown.tickets;
+    food = pricing.breakdown.food;
+  } else {
+    let hotelSeen = false;
+    for (const day of result.days) {
+      for (const item of day.items) {
+        const quote = item.priceQuote;
+        if (!quote) continue;
+        if (item.type === "hotel") {
+          if (!hotelSeen) {
+            hotel += quote.finalPrice * nights;
+            hotelSeen = true;
+          }
+        } else if (item.type === "attraction") {
+          tickets += quote.finalPrice;
+        } else if (item.type === "restaurant") {
+          food += quote.finalPrice;
         }
-      } else if (item.type === "attraction") {
-        tickets += quote.finalPrice;
-      } else if (item.type === "restaurant") {
-        food += quote.finalPrice;
       }
     }
   }
-  const pricing = result.pricingSummary;
   const total = pricing?.totalFinal ?? hotel + tickets + food;
   const transport = pricing?.transport;
   return {
@@ -2321,34 +2366,30 @@ export function registerTravelPlanSessionRoutes(
     if (asMessage.success) {
       const message = asMessage.data.message.trim();
       session.history.push({ role: "user", content: message.slice(0, 600) });
-      // 补充阶段：用户不用卡、直接说「还想加 XX」也照收（不走编排器，避免又把话题拉回追问）。
+      // 补充阶段只有「就这样/没有了」类跳过短语走快捷收尾；其余消息一律
+      // 先过编排器（大脑）——可能是换目的地/改需求，直接吞进心愿清单会把
+      // 「帮我规划去厦门」变成旧目的地贵阳的心愿备注（2026-12-10 事故）。
+      // runTurn 里目的地变化会自动作废旧候选、重开筛选。
       if (session.awaitingExtras) {
         const skip = /^(没有|没了|不用|不补|就这样|直接|开始|算吧|可以了|没有其他)/.test(message);
-        const added = skip
-          ? []
-          : recordExtras(session, {
-              view: extractWishlist(message, session.destination),
-              note: message,
-            });
-        session.awaitingExtras = false;
-        session.ready = true;
-        const say =
-          added.length > 0
-            ? `加上 ${added.slice(0, 6).join("、")}，我去核实时价、排行程和预算。`
-            : "好，就按勾选的来，我先算一版实时预算。";
-        session.history.push({ role: "assistant", content: say });
-        session.updatedAt = Date.now();
-        saveSession(session);
-        return {
-          ok: true,
-          sessionId: session.id,
-          state: "ready",
-          say,
-          cards: [] as PlanSessionCard[],
-          draft: null,
-          budget: null,
-          dossier: buildDossier(session, "ready"),
-        } satisfies PlanSessionTurn;
+        if (skip) {
+          session.awaitingExtras = false;
+          session.ready = true;
+          const say = "好，就按勾选的来，我先算一版实时预算。";
+          session.history.push({ role: "assistant", content: say });
+          session.updatedAt = Date.now();
+          saveSession(session);
+          return {
+            ok: true,
+            sessionId: session.id,
+            state: "ready",
+            say,
+            cards: [] as PlanSessionCard[],
+            draft: null,
+            budget: null,
+            dossier: buildDossier(session, "ready"),
+          } satisfies PlanSessionTurn;
+        }
       }
       const turn = await runTurn(session, deps.travelPlanningService);
       session.updatedAt = Date.now();

@@ -11,9 +11,12 @@
  *       REMINDER_SHOTS=1 node scripts/build-reminder-live-preview.mjs
  */
 import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
-const ROOT = "D:/ws-project/Private-Agent";
+// 仓库根从脚本位置推导（scripts\..），不再写死某台机器上的绝对路径
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..").replace(/\\/g, "/");
 const DIR = `${ROOT}/docs/design/mobile-reminder`;
 const CHROME = "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const evidence = JSON.parse(readFileSync(`${DIR}/live-evidence.json`, "utf8"));

@@ -6,13 +6,16 @@ import "../../core/config/media_url.dart";
 import "../../core/services/nb_http.dart";
 import "../../core/utils/agent_result_parser.dart";
 
-/// 行程链路远程图床域（Wikimedia 家族）：这些域在国内网络直连不可达
-/// （Flutter Image.network 不走系统代理，IPv4 被墙），统一重写到本机
-/// server 的 /travel/media/remote 代理——服务端双路抓取落盘后本机直出。
+/// 行程链路远程图床域：Wikimedia 家族（国内直连不可达）+ 高德实拍域
+/// （2026-12-10 国内兜底=高德实拍，aos-comment/store.is 图床有防盗链）。
+/// 这些域统一重写到本机 server 的 /travel/media/remote 代理——服务端双路
+/// 抓取落盘后本机直出。
 const List<String> _remoteImageHostSuffixes = <String>[
   "wikimedia.org",
   "wikipedia.org",
   "wikidata.org",
+  "amap.com",
+  "autonavi.com",
 ];
 
 bool _isBlockedRemoteImageHost(String url) {

@@ -6,7 +6,6 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0B0C0E">
 <title>行程 · 会自己调速的旅行 Agent</title>
-<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
 <style>
 /* ============================================================================
    移动端行程页（一屏一站）。与 panel.html（桌面双栏）同路由域，按 UA 分流。
@@ -17,8 +16,9 @@
      · ?host=1          —— 由宿主桥 window.__travelPanel.loadPlan 注入
    - 站点无自带图时按需向 /travel-poi/details 取真实实拍与维基简介补全（取不到保持占位）
    - 实时信号由 Agent 侧感知后经桥 window.__travelPanel.applySignal 推入，页面无手动上报
-   - 地图：MapLibre（本地 vendor 内联）+ /travel-basemap/style/dark 本地瓦片代理，
-     无坐标时回落 SVG 弹性动线（弱网/离线也秒开）
+   - 地图：高德 JS SDK 本体（与叫车卡 picker.html 同款注入方式，key 服务端替换），
+     载荷/路网坐标均为 WGS-84，展示前统一转 GCJ-02；无坐标时回落 SVG 弹性动线
+     （弱网/离线也秒开）
    - 前端只呈现：时间锚点/取舍排序由 Agent 侧决定，页面不自行改动已锚定时间
    ========================================================================== */
 :root{
@@ -495,7 +495,10 @@ body.map-only .empty{z-index:70}
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<!-- 高德 JS SDK：安全密钥必须在脚本加载前声明（与 ride-map/picker.html 同款）；
+     key/密钥由服务端 buildPageHtml 替换，__AMAP_HAS_KEY__ 为 false（未配置 key）时页面降级示意地图 -->
+<script>window.AMAP_KEY_READY = __AMAP_HAS_KEY__; window._AMapSecurityConfig = { securityJsCode: __AMAP_SECURITY_JSON__ };</script>
+<script src="https://webapi.amap.com/maps?v=2.0&key=__AMAP_JS_KEY__"></script>
 <script>
 "use strict";
 /* ══════════════════════════════════════════════════════════════════════════════
@@ -914,9 +917,59 @@ function setImage(img, holder, url) {
   }
 }
 
-/* ══════════════════ 渲染：全屏地图 ══════════════════ */
+/* ══════════════════ 渲染：全屏地图（高德 JS SDK） ══════════════════ */
 var MMAP = null, MMAP_STATE = 'idle', MMAP_SEQ = 0, MKRS = [];
-var ROUTE_SRC = 'plan-route';
+var ROUTE_PLS = [];   // 当前路线线段（done 实线 / todo 虚线 / 缺路网灰色示意）
+
+/* WGS-84 → GCJ-02：载荷与 /travel-route 路网坐标都是 WGS-84，高德底图要 GCJ-02。
+   中国大陆围栏外原样返回（境外行程无偏移问题）。 */
+var GCJ_A = 6378245, GCJ_EE = 0.00669342162296594323;
+function gcjTransformLat(x, y) {
+  var ret = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+  ret += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+  ret += (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3;
+  ret += (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3;
+  return ret;
+}
+function gcjTransformLng(x, y) {
+  var ret = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+  ret += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+  ret += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
+  ret += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3;
+  return ret;
+}
+function wgs2gcj(lng, lat) {
+  if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) return [lng, lat];
+  var dLat = gcjTransformLat(lng - 105, lat - 35), dLng = gcjTransformLng(lng - 105, lat - 35);
+  var radLat = lat / 180 * Math.PI, magic = Math.sin(radLat);
+  magic = 1 - GCJ_EE * magic * magic;
+  var sqrtMagic = Math.sqrt(magic);
+  dLat = (dLat * 180) / ((GCJ_A * (1 - GCJ_EE)) / (magic * sqrtMagic) * Math.PI);
+  dLng = (dLng * 180) / (GCJ_A / sqrtMagic * Math.cos(radLat) * Math.PI);
+  return [lng + dLng, lat + dLat];
+}
+
+/** 缩放取景：按 web 墨卡托手动解「bbox 塞进可用视口」的最大缩放与中心
+ *  （setFitView 的 avoid 边距数组顺序文档不明，不对称留白自己算更稳）。 */
+function mercY(lat){var r=lat*Math.PI/180;return(1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2;}
+function fitBoundsPad(pts,padT,padR,padB,padL,maxZoom,dur){
+  if(!MMAP)return;
+  if(!pts||!pts.length)return;
+  if(pts.length===1){
+    try{MMAP.setZoomAndCenter(16,wgs2gcj(pts[0].lng,pts[0].lat),false,dur||0);}catch(e){/* noop */}
+    return;
+  }
+  var el=$('mlDiv'),vw=Math.max(60,(el.clientWidth||360)-padL-padR),vh=Math.max(60,(el.clientHeight||640)-padT-padB);
+  var minLng=Infinity,maxLng=-Infinity,minLat=Infinity,maxLat=-Infinity;
+  pts.forEach(function(p){minLng=Math.min(minLng,p.lng);maxLng=Math.max(maxLng,p.lng);
+    minLat=Math.min(minLat,p.lat);maxLat=Math.max(maxLat,p.lat);});
+  var spanX=Math.max((maxLng-minLng)/360,1e-9);
+  var spanY=Math.max(mercY(minLat)-mercY(maxLat),1e-9);
+  var zx=Math.log(vw/(256*spanX))/Math.LN2;
+  var zy=Math.log(vh/(256*spanY))/Math.LN2;
+  var z=Math.min(zx,zy,maxZoom||17);
+  try{MMAP.setZoomAndCenter(z,wgs2gcj((minLng+maxLng)/2,(minLat+maxLat)/2),false,dur||0);}catch(e){/* noop */}
+}
 
 function renderMap() {
   var items = curStops();
@@ -927,11 +980,9 @@ function renderMap() {
   renderSvgMap(items);
 }
 
-/** 真实地图：MapLibre + 本地瓦片代理。未就绪时返回 false 让 SVG 先顶上 */
+/** 真实地图：高德 JS SDK（与叫车卡 picker.html 同款）。未就绪时返回 false 让 SVG 先顶上 */
 function tryMapRender(items) {
-  if (!window.maplibregl) return false;
-  var base = apiBase();
-  if (base === '') return false;
+  if (!window.AMap || !window.AMAP_KEY_READY) return false;
   var hasCoord = items.some(function (it) { return it.loc; });
   if (!hasCoord) return false;
   if (MMAP_STATE === 'failed') return false;
@@ -939,131 +990,69 @@ function tryMapRender(items) {
   if (MMAP_STATE === 'loading') return false;
   MMAP_STATE = 'loading';
   try {
-    MMAP = new maplibregl.Map({
-      container: 'mlDiv',
-      style: base + '/travel-basemap/style/dark',
-      center: [PLAN.centerLng != null ? PLAN.centerLng : items[0].loc.lng, PLAN.centerLat != null ? PLAN.centerLat : items[0].loc.lat],
+    var first = items[0].loc;
+    MMAP = new AMap.Map('mlDiv', {
+      viewMode: '3D', pitch: 50, rotation: 0,
       zoom: 13,
-      // 3D：默认 50° 俯仰 + 双指可旋转/仰俯；地形与楼体由服务端样式注入
-      pitch: 50, maxPitch: 85, dragRotate: true, pitchWithRotate: true,
-      attributionControl: false
+      center: wgs2gcj(PLAN.centerLng != null ? PLAN.centerLng : first.lng, PLAN.centerLat != null ? PLAN.centerLat : first.lat),
+      mapStyle: 'amap://styles/dark',
+      features: ['bg', 'road', 'building', 'point'],
+      showLabel: true, showIndoorMap: false,
+      zooms: [3, 20], resizeEnable: true,
+      rotateEnable: true, pitchEnable: true
     });
-    MMAP.on('load', function () {
+    MMAP.on('complete', function () {
       MMAP_STATE = 'ready';
-      $('mapAttrib').textContent = '© OpenStreetMap · OpenFreeMap · 地形 AW3D30 (JAXA)';
+      $('mapAttrib').textContent = '© 高德地图';
       if (PLAN) { renderMap(); if (state.view === 'detail') renderDetail(); }
       if (navSession) syncNavLeg();   // 页面重载恢复会话时，refreshNav 先于地图就绪 → 此处补画当前段
       if (MAP_ONLY) notifyNative({ event: 'mapReady' });
     });
-    MMAP.on('error', function () { /* 底图源抖动：静默，SVG 兜底已可见 */ });
-    // 超时兜底：3.2s 未起来就固定回落 SVG，不再无限等待
-    setTimeout(function () { if (MMAP_STATE === 'loading') MMAP_STATE = 'failed'; }, 3200);
+    // 超时兜底：SDK 走 CDN，弱网下留 8s（原生 WebView 自身的放弃线是 12s）
+    setTimeout(function () { if (MMAP_STATE === 'loading') MMAP_STATE = 'failed'; }, 8000);
   } catch (e) { MMAP_STATE = 'failed'; return false; }
   return false;
 }
 
-/** 清掉站点标记（路线图层常驻，只 setData 更新） */
+/** 清掉站点标记与路线线段 */
 function clearMapItems() {
-  MKRS.forEach(function (m) { try { m.remove(); } catch (e) { /* noop */ } });
+  MKRS.forEach(function (m) { try { MMAP.remove(m); } catch (e) { /* noop */ } });
   MKRS = [];
+  ROUTE_PLS.forEach(function (p) { try { MMAP.remove(p); } catch (e) { /* noop */ } });
+  ROUTE_PLS = [];
 }
 
-/** 路线图层：单一 GeoJSON source + 两条 layer（已走实线 / 未走虚线，按 done 过滤）。
- *  只建一次、之后 setData 更新。注意 line-cap/line-join 属 layout（放 paint 里会
- *  被 MapLibre 样式校验静默丢弃——不抛错、图层无声失效）。 */
-function ensureRouteLayers() {
-  if (!MMAP || MMAP.getSource(ROUTE_SRC)) return;
-  var specs = [
-    {
-      id: 'plan-route-todo', filter: ['all', ['==', ['get', 'done'], false], ['==', ['get', 'real'], true]],
-      layout: { 'line-cap': 'butt', 'line-join': 'round' },
-      paint: { 'line-color': '#F5A552', 'line-width': 3.4, 'line-opacity': 0.5, 'line-dasharray': [0.8, 2.2] }
-    },
-    {
-      id: 'plan-route-done', filter: ['all', ['==', ['get', 'done'], true], ['==', ['get', 'real'], true]],
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#F5A552', 'line-width': 4.4, 'line-opacity': 0.95 }
-    },
-    // 真实路网缺失的段：细虚线灰线，明确是「示意」而不是可走的路线
-    {
-      id: 'plan-route-straight', filter: ['==', ['get', 'real'], false],
-      layout: { 'line-cap': 'butt', 'line-join': 'round' },
-      paint: { 'line-color': '#9A9FA9', 'line-width': 2, 'line-opacity': 0.55, 'line-dasharray': [1, 2.4] }
-    }
-  ];
-  try {
-    MMAP.addSource(ROUTE_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-  } catch (e) { /* source 已存在：继续补 layer */ }
-  var attempt = 0;
-  var addAll = function () {
-    if (!MMAP) return;
-    specs.forEach(function (s) {
-      if (MMAP.getLayer(s.id)) return;
-      try {
-        MMAP.addLayer({ id: s.id, type: 'line', source: ROUTE_SRC, filter: s.filter, layout: s.layout, paint: s.paint });
-      } catch (e) { console.warn('[travel-mobile] 路线图层 addLayer 异常', s.id, e); }
-    });
-    if (!MMAP.getLayer('plan-route-todo')) {
-      // style 变更队列竞态 → 下一帧补建；补 3 次仍无 → 多半是样式属性归属写错
-      // （如 line-cap/line-join 写进 paint），MapLibre 会校验静默丢图层
-      if (attempt++ < 3) setTimeout(addAll, 160);
-      else console.warn('[travel-mobile] 路线图层未挂载：检查 addLayer 的 layout/paint 属性归属');
-    }
-  };
-  addAll();
-}
-
-/** 行程路线段几何缓存（真实路网优先，缺段直线），配合 planRouteKey 去重 */
-var planRouteKey = '', planGeoms = null;
-
-function updateRouteData(items) {
-  var pts = [];
-  for (var k = 0; k < items.length; k++) if (items[k].loc) pts.push(items[k].loc);
-  if (pts.length < 2) return;
-  var key = pts.map(function (p) { return p.lat.toFixed(4) + ',' + p.lng.toFixed(4); }).join(';');
-  if (key === planRouteKey) { drawPlanLines(pts, planGeoms); return; }   // 站点没变：只刷 done 染色
-  planRouteKey = key; planGeoms = null;
-  drawPlanLines(pts, null);   // 真实路网回来前不画线（不拿两点直线冒充路线）
-  var base = apiBase();
-  if (!base) return;
-  fetch(base + '/travel-route?stops=' + pts.map(function (p) { return p.lat + ',' + p.lng; }).join(';'), { headers: { Accept: 'application/json' } })
-    .then(function (r) { return r.ok ? r.json() : null; })
-    .then(function (j) {
-      if (key !== planRouteKey || MMAP_STATE !== 'ready') return;   // 已切天/换载：丢弃迟到结果
-      var byIdx = {};
-      ((j && j.legs) || []).forEach(function (l) { if (l && l.index != null && l.coordinates) byIdx[l.index] = l.coordinates; });
-      planGeoms = [];
-      for (var k = 0; k < pts.length - 1; k++) planGeoms.push(byIdx[k] || null);   // 缺段 null → 虚线示意
-      drawPlanLines(pts, planGeoms);
-    })
-    .catch(function () {
-      if (key !== planRouteKey) return;
-      planGeoms = [];   // 请求失败：按缺段处理，明确标虚线示意
-      for (var k = 0; k < pts.length - 1; k++) planGeoms.push(null);
-      drawPlanLines(pts, planGeoms);
-    });
-}
-
+/** 一段一线：已走实线琥珀（带方向箭头）/ 未走虚线琥珀；真实路网缺失的段
+ *  细虚线灰线，明确是「示意」而不是可走的路线 */
 function drawPlanLines(pts, geoms) {
-  var src = null;
-  try { src = MMAP.getSource(ROUTE_SRC); } catch (e) { src = null; }
-  if (!src) return;
-  var feats = [], missing = 0;
+  if (!MMAP || MMAP_STATE !== 'ready') return;
+  ROUTE_PLS.forEach(function (p) { try { MMAP.remove(p); } catch (e) { /* noop */ } });
+  ROUTE_PLS = [];
+  var missing = 0;
   // geoms === null：路线请求还没回来，先不画任何线（宁缺毋滥，不用直线冒充）
   if (geoms !== null) {
     for (var k = 0; k < pts.length - 1; k++) {
       var real = !!(geoms && geoms[k]);
       if (!real) missing++;
-      feats.push({
-        type: 'Feature', properties: { done: k < state.cur, real: real },
-        geometry: { type: 'LineString', coordinates: (real ? geoms[k] : [[pts[k].lng, pts[k].lat], [pts[k + 1].lng, pts[k + 1].lat]]) }
-      });
+      var line = null;
+      if (real) {
+        var path = geoms[k].map(function (c) { return wgs2gcj(c[0], c[1]); });
+        line = (k < state.cur)
+          ? new AMap.Polyline({ path: path, strokeColor: '#F5A552', strokeWeight: 4.4, strokeOpacity: 0.95, lineJoin: 'round', lineCap: 'round', showDir: true, zIndex: 50 })
+          : new AMap.Polyline({ path: path, strokeColor: '#F5A552', strokeWeight: 3.4, strokeOpacity: 0.5, strokeStyle: 'dashed', strokeDasharray: [8, 6], lineJoin: 'round', lineCap: 'butt', zIndex: 48 });
+      } else {
+        line = new AMap.Polyline({
+          path: [wgs2gcj(pts[k].lng, pts[k].lat), wgs2gcj(pts[k + 1].lng, pts[k + 1].lat)],
+          strokeColor: '#9A9FA9', strokeWeight: 2, strokeOpacity: 0.55,
+          strokeStyle: 'dashed', strokeDasharray: [4, 6], lineCap: 'butt', zIndex: 46
+        });
+      }
+      try { MMAP.add(line); ROUTE_PLS.push(line); } catch (e) { /* noop */ }
     }
   }
-  try { src.setData({ type: 'FeatureCollection', features: feats }); } catch (e) { /* noop */ }
   var at = $('mapAttrib');
   if (at) {
-    var baseTxt = '© OpenStreetMap · OpenFreeMap · 地形 AW3D30 (JAXA)';
+    var baseTxt = '© 高德地图';
     at.textContent = geoms === null ? baseTxt
       : baseTxt + (missing > 0 ? ' · ' + missing + ' 段未接路网（虚线示意）' : ' · 真实路网');
   }
@@ -1073,9 +1062,8 @@ function drawMapItems(items) {
   if (!MMAP || MMAP_STATE !== 'ready') return;
   var seq = ++MMAP_SEQ;
   clearMapItems();
-  ensureRouteLayers();
   updateRouteData(items);
-  var bounds = new maplibregl.LngLatBounds(), num = 0;
+  var overlays = [], pts = [], num = 0;
   items.forEach(function (it, i) {
     if (!it.loc) return;
     if (it.kind !== 'stay') num++;
@@ -1083,16 +1071,21 @@ function drawMapItems(items) {
     el.className = 'poi-m ' + (i === state.cur ? 'now' : (i < state.cur ? 'done' : ''));
     el.innerHTML = '<span class="p-dot">' + ((it.rest || it.kind === 'stay') ? '•' : num) + '</span>' +
       '<span class="p-l">' + esc(it.name.split(' · ')[0]) + '</span>';
-    el.addEventListener('click', function () {
+    var mk = new AMap.Marker({
+      position: wgs2gcj(it.loc.lng, it.loc.lat),
+      content: el, anchor: 'bottom-center', zIndex: 110
+    });
+    mk.on('click', function () {
       state.cur = i; render();
       if (MAP_ONLY) notifyNative({ event: 'pickStop', index: i });
     });
-    MKRS.push(new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat([it.loc.lng, it.loc.lat]).addTo(MMAP));
-    bounds.extend([it.loc.lng, it.loc.lat]);
+    MKRS.push(mk);
+    try { MMAP.add(mk); overlays.push(mk); } catch (e) { /* noop */ }
+    pts.push({ lng: it.loc.lng, lat: it.loc.lat });
   });
   setTimeout(function () {
-    if (seq !== MMAP_SEQ) return;
-    try { if (!bounds.isEmpty()) MMAP.fitBounds(bounds, { padding: { top: 70, bottom: 110, left: 70, right: 70 }, duration: 0 }); } catch (e) { /* noop */ }
+    if (seq !== MMAP_SEQ || !pts.length) return;
+    fitBoundsPad(pts, 70, 70, 110, 70, 17, 0);
   }, 120);
 }
 
@@ -1381,7 +1374,6 @@ var navWatchId = null;      // GPS watch 句柄
 var navUserPos = null;      // 最新定位 {lat,lng}（首段路线起点）
 var navPuck = null;         // 地图上的位置点 marker
 var navLegSeq = 0;          // 段切换序号：丢弃迟到的路线响应
-var NAV_SRC = 'nav-route';
 
 /** 当日可导航站点（有坐标、非交通行段） */
 function navStops() {
@@ -1413,28 +1405,24 @@ function navProfile() {
   var m = navSession && navSession.mode;
   return m === 'walking' ? 'walk' : (m === 'cycling' ? 'bike' : 'drive');
 }
-/** 导航路线图层：当前段精确路线（盖在行程琥珀线上）。只建一次，之后 setData 更新 */
-function ensureNavLayers() {
-  if (!MMAP || MMAP.getSource(NAV_SRC)) return;
-  try {
-    MMAP.addSource(NAV_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    MMAP.addLayer({
-      id: 'nav-route-line', type: 'line', source: NAV_SRC,
-      layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': '#4EA1FF', 'line-width': 5.2, 'line-opacity': 0.95 }
-    });
-  } catch (e) { console.warn('[travel-mobile] 导航路线图层建立失败', e); }
-}
+/** 导航路线：当前段精确路线折线（盖在行程琥珀线上）。单实例，setPath 更新 */
+var NAV_PL = null;
 function setNavLine(coords) {
   if (!MMAP || MMAP_STATE !== 'ready') return;
-  ensureNavLayers();
-  var src = null;
-  try { src = MMAP.getSource(NAV_SRC); } catch (e) { src = null; }
-  if (!src) return;
-  var feats = coords && coords.length > 1
-    ? [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } }]
-    : [];
-  try { src.setData({ type: 'FeatureCollection', features: feats }); } catch (e) { /* noop */ }
+  var path = (coords && coords.length > 1) ? coords.map(function (c) { return wgs2gcj(c[0], c[1]); }) : null;
+  if (!path) {
+    if (NAV_PL) { try { MMAP.remove(NAV_PL); } catch (e) { /* noop */ } NAV_PL = null; }
+    return;
+  }
+  if (!NAV_PL) {
+    NAV_PL = new AMap.Polyline({
+      path: path, strokeColor: '#4EA1FF', strokeWeight: 5.2, strokeOpacity: 0.95,
+      lineJoin: 'round', lineCap: 'round', showDir: true, zIndex: 60
+    });
+    try { MMAP.add(NAV_PL); } catch (e) { /* noop */ }
+  } else {
+    try { NAV_PL.setPath(path); } catch (e) { /* noop */ }
+  }
 }
 /** 两点球面距离（km）——定位合理性校验用 */
 function haversineKm(a, b) {
@@ -1456,7 +1444,7 @@ function syncNavLeg() {
   var seq = ++navLegSeq;
   if (!from) {
     setNavLine(null);
-    try { MMAP.flyTo({ center: [cur.lng, cur.lat], zoom: 16, duration: 600 }); } catch (e) { /* noop */ }
+    try { MMAP.setZoomAndCenter(16, wgs2gcj(cur.lng, cur.lat), false, 600); } catch (e) { /* noop */ }
     return;
   }
   var base = apiBase();
@@ -1470,11 +1458,7 @@ function syncNavLeg() {
       var coords = (leg && leg.coordinates && leg.coordinates.length > 1) ? leg.coordinates : null;
       setNavLine(coords);   // 取不到真实路网就不画：不用两点直线冒充导航路线
       if (!coords) return;
-      try {
-        var b = new maplibregl.LngLatBounds();
-        coords.forEach(function (c) { b.extend(c); });
-        MMAP.fitBounds(b, { padding: { top: 150, bottom: 210, left: 70, right: 70 }, duration: 700, maxZoom: 16.5 });
-      } catch (e) { /* noop */ }
+      fitBoundsPad(coords.map(function (c) { return { lng: c[0], lat: c[1] }; }), 150, 70, 210, 70, 16.5, 700);
     })
     .catch(function () {
       if (seq !== navLegSeq) return;
@@ -1491,9 +1475,10 @@ function startNavWatch() {
     if (!navPuck) {
       var el = document.createElement('div');
       el.className = 'nav-puck';
-      navPuck = new maplibregl.Marker({ element: el }).setLngLat([navUserPos.lng, navUserPos.lat]).addTo(MMAP);
+      navPuck = new AMap.Marker({ position: wgs2gcj(navUserPos.lng, navUserPos.lat), content: el, anchor: 'center', zIndex: 130 });
+      try { MMAP.add(navPuck); } catch (e) { /* noop */ }
     } else {
-      try { navPuck.setLngLat([navUserPos.lng, navUserPos.lat]); } catch (e) { /* noop */ }
+      try { navPuck.setPosition(wgs2gcj(navUserPos.lng, navUserPos.lat)); } catch (e) { /* noop */ }
     }
     // 首回调补画：syncNavLeg 先于 GPS 就位执行时首段起点缺失，定位到手后补一次
     if (first && navSession && navSession.phase === 'going') syncNavLeg();
@@ -1503,7 +1488,7 @@ function startNavWatch() {
 function stopNavWatch() {
   if (navWatchId != null && navigator.geolocation) navigator.geolocation.clearWatch(navWatchId);
   navWatchId = null;
-  if (navPuck) { try { navPuck.remove(); } catch (e) { /* noop */ } navPuck = null; }
+  if (navPuck) { try { MMAP.remove(navPuck); } catch (e) { /* noop */ } navPuck = null; }
 }
 /** 会话结束清理：停 GPS、清路线层（Dock 收尾由 renderNav 处理） */
 function cleanupNav() {
@@ -1693,7 +1678,7 @@ window.__travelPanel = {
   setTheme: function () { /* 移动页固定深色令牌；保留 API 兼容 */ },
   setDefaultCenter: function () { /* 中心随载荷 center 走 */ },
   flyTo: function (lat, lng, zoom) {
-    try { if (MMAP && MMAP_STATE === 'ready') MMAP.flyTo({ center: [Number(lng), Number(lat)], zoom: zoom == null ? 16 : Number(zoom) }); } catch (e) { /* noop */ }
+    try { if (MMAP && MMAP_STATE === 'ready') MMAP.setZoomAndCenter(zoom == null ? 16 : Number(zoom), wgs2gcj(Number(lng), Number(lat)), false, 600); } catch (e) { /* noop */ }
   },
   showDay: function (i) { state.day = clamp(Number(i) || 0, 0, PLAN ? PLAN.days.length - 1 : 0); state.cur = 0; render(); },
   /** 原生侧切站（?mapOnly=1 内嵌）：只改当前站高亮，不跳详情 */

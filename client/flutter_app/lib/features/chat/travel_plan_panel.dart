@@ -1,13 +1,10 @@
 import "dart:async";
 
 import "package:flutter/material.dart";
-import "package:url_launcher/url_launcher.dart";
 import "package:webview_windows/webview_windows.dart";
 
 import "../../core/theme/app_theme.dart";
 import "../../core/utils/agent_result_parser.dart";
-import "intelligent_route_planner.dart";
-import "travel_map_controller.dart";
 import "travel_plan_models.dart";
 import "travel_web_panel_controller.dart";
 import "travel_web_panel_host.dart";
@@ -15,9 +12,13 @@ import "travel_web_panel_host.dart";
 // ═══════════════════════════════════════════════════════════════════
 // 行程规划界面（整页 WebView 面板）。
 //
-// 整页 WebView 承载面板（地图 + 天数栏 + 详情卡 + 路线卡同一网页，
+// 整页 WebView 承载面板（地图 + 天数栏 + 详情卡同一网页，
 // 经 TravelWebPanelController 桥接）。行程规划的完整界面已迁移至
 // server 的 /travel-map 浏览器页面；此处仅为应用内兜底壳。
+//
+// 桥接只剩真实事件：ready / close / 窗口动作（desktop.html 只发这三种）。
+// 旧的路线规划桥（planRoute/drawRoute/showRouteCard）已随网页端自算
+// 路网（/travel-route）退役删除。
 // ═══════════════════════════════════════════════════════════════════
 
 
@@ -93,15 +94,6 @@ class _WebTravelPanelState extends State<_WebTravelPanel> {
   /// 打开面板 / 进出全屏复用同一纹理，地图不再重新加载。
   TravelWebPanelController get _controller => TravelWebPanelHost.instance.controller;
 
-  /// 全屏路由打开期间置真：卸载本挂载点的 Webview，让全屏页独占渲染同一纹理
-  ///（同一控制器的 Webview 多处同时挂载会导致输入事件双发）。
-  bool _fullscreenOpen = false;
-
-  // 智能路线规划仍在 Dart 侧（单一事实源），结果经桥接下发网页渲染
-  final IntelligentRoutePlanner _planner = IntelligentRoutePlanner();
-  TravelPreferences _prefs = const TravelPreferences();
-  List<RouteWaypoint> _lastWaypoints = const <RouteWaypoint>[];
-
   @override
   void initState() {
     super.initState();
@@ -135,12 +127,7 @@ class _WebTravelPanelState extends State<_WebTravelPanel> {
   void _bindController() {
     final TravelWebPanelController c = _controller;
     c.onReady = _onWebReady;
-    c.onPlanRoute = _planRoute;
-    c.onSwitchRouteMode = _switchTransportMode;
-    c.onHideRouteCard = _clearRoute;
-    c.onOpenUrl = _launchExternal;
     c.onClose = () => widget.onClose?.call();
-    c.onFullscreen = _openFullscreen;
     c.onWindowAction = widget.onWindowAction;
   }
 
@@ -149,11 +136,6 @@ class _WebTravelPanelState extends State<_WebTravelPanel> {
   void _unbindController() {
     final TravelWebPanelController c = _controller;
     if (c.onReady == _onWebReady) c.onReady = null;
-    if (c.onPlanRoute == _planRoute) c.onPlanRoute = null;
-    if (c.onSwitchRouteMode == _switchTransportMode) c.onSwitchRouteMode = null;
-    if (c.onHideRouteCard == _clearRoute) c.onHideRouteCard = null;
-    if (c.onOpenUrl == _launchExternal) c.onOpenUrl = null;
-    if (c.onFullscreen == _openFullscreen) c.onFullscreen = null;
     // onWindowAction 来自宿主（tearoff 由下一个挂载点覆盖），此处不动
   }
 
@@ -170,171 +152,8 @@ class _WebTravelPanelState extends State<_WebTravelPanel> {
     _pushPlan();
   }
 
-  // ── 全屏 / 外链 ──────────────────────────────────────────────────
-  Future<void> _openFullscreen() async {
-    // 全屏页复用同一共享 WebView 纹理（不重新加载地图）；
-    // 先卸载本挂载点避免同一控制器被双份转发输入事件
-    setState(() => _fullscreenOpen = true);
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (BuildContext context) => TravelPlanFullscreenPage.fromPlan(
-          plan: widget.plan,
-        ),
-      ),
-    );
-    if (!mounted) return;
-    _bindController(); // 全屏页挂载点曾覆盖回调，返回后夺回
-    _pushPlan();       // 恢复面板态载荷（隐藏网页内全屏按钮等）
-    setState(() => _fullscreenOpen = false);
-  }
-
-  Future<void> _launchExternal(String url) async {
-    if (url.isEmpty) return;
-    final Uri? uri = Uri.tryParse(url);
-    if (uri == null) return;
-    try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    } catch (_) {
-      _toast("无法打开外部链接", error: true);
-    }
-  }
-
-  void _toast(String msg, {bool error = false}) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(msg, style: const TextStyle(fontSize: 12)),
-        backgroundColor: error ? Theme.of(context).colorScheme.error : null,
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
-
-  // ═════════════════════════════════════════════════════════════════
-  // 智能路线规划（Dart 计算 → 网页渲染）
-  // ═════════════════════════════════════════════════════════════════
-
-  void _planRoute(int dayIndex) {
-    final int d = dayIndex.clamp(0, _plan.days.length - 1);
-    final List<RouteWaypoint> waypoints = <RouteWaypoint>[
-      for (final TravelDayEntry e in _plan.days[d].entries)
-        if (e.latitude != null && e.longitude != null && e.kind != TravelEntryKind.transport)
-          RouteWaypoint(
-              name: e.title,
-              latitude: e.latitude!,
-              longitude: e.longitude!,
-              type: e.type),
-    ];
-    if (waypoints.length < 2) {
-      _toast("当天可规划路线的地点不足（至少 2 个带坐标的行程点）", error: true);
-      return;
-    }
-    _lastWaypoints = waypoints;
-    _applyRoute(_planner.planIntelligentRoute(waypoints, _prefs));
-  }
-
-  void _switchTransportMode(String mode) {
-    _prefs = TravelPreferences(
-      sceneryPreference: _prefs.sceneryPreference,
-      transportMode: mode,
-      departureTime: _prefs.departureTime,
-      budgetLevel: _prefs.budgetLevel,
-      physicalEffort: _prefs.physicalEffort,
-      avoidCrowds: _prefs.avoidCrowds,
-      prioritizeSpeed: _prefs.prioritizeSpeed,
-    );
-    if (_lastWaypoints.length >= 2) {
-      _applyRoute(_planner.planIntelligentRoute(_lastWaypoints, _prefs));
-    }
-  }
-
-  void _applyRoute(SmartRouteResult result) {
-    _controller.drawRoute(<TravelRouteSegment>[
-      for (final SmartRouteSegment seg in result.segments)
-        TravelRouteSegment(
-          mode: _mapModeOf(seg.transportMode),
-          points: <TravelMapPoint>[
-            TravelMapPoint(latitude: seg.fromLatitude, longitude: seg.fromLongitude),
-            TravelMapPoint(latitude: seg.toLatitude, longitude: seg.toLongitude),
-          ],
-          fromName: seg.fromName,
-          toName: seg.toName,
-        ),
-    ]);
-    _controller.showRouteCard(_routeCardPayload(result));
-  }
-
-  void _clearRoute() {
-    _lastWaypoints = const <RouteWaypoint>[];
-    _controller.clearRoute();
-  }
-
-  static String _mapModeOf(String mode) {
-    switch (mode) {
-      case "public_transit":
-        return "transit";
-      case "walking":
-        return "walking";
-      case "cycling":
-        return "cycling";
-      case "taxi":
-        return "taxi";
-      default:
-        return "driving"; // driving / rental_car
-    }
-  }
-
-  static String _modeName(String mode) {
-    const Map<String, String> names = <String, String>{
-      "driving": "驾车",
-      "rental_car": "租车",
-      "taxi": "网约车",
-      "public_transit": "公交",
-      "cycling": "骑行",
-      "walking": "步行",
-    };
-    return names[mode] ?? mode;
-  }
-
-  Map<String, dynamic> _routeCardPayload(SmartRouteResult route) {
-    return TravelWebPanelPayload.routeCard(
-      totalDistanceText: route.totalDistanceText,
-      totalDurationText: route.totalDurationText,
-      averageCrowdIndex: route.averageCrowdIndex,
-      optimizationScore: route.optimizationScore,
-      assessment: route.assessment,
-      segments: <Map<String, dynamic>>[
-        for (final SmartRouteSegment seg in route.segments)
-          <String, dynamic>{
-            "instruction": seg.instruction,
-            "distanceText": "${(seg.distanceMeters / 1000).toStringAsFixed(1)}km",
-            "durationMinutes": seg.durationMinutes,
-          },
-      ],
-      warnings: <Map<String, dynamic>>[
-        for (final SmartRouteWarning w in route.warnings)
-          <String, dynamic>{"message": w.message, "severity": w.severity},
-      ],
-      alternatives: <Map<String, dynamic>>[
-        for (final TransportRecommendation alt
-            in route.segments.firstOrNull?.alternatives ?? const <TransportRecommendation>[])
-          <String, dynamic>{
-            "mode": alt.mode,
-            "label": _modeName(alt.mode),
-            "reason": alt.reason,
-          },
-      ],
-      links: route.serviceLinks(),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    // 全屏覆盖期间以深色占位（本挂载点的 Webview 已卸载，共享纹理由全屏页渲染）
-    if (_fullscreenOpen) {
-      return const ColoredBox(color: Color(0xFF0B1220));
-    }
     return const _WebPanelView();
   }
 }

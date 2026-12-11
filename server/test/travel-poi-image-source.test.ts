@@ -4,25 +4,37 @@ import assert from "node:assert/strict";
 import { PlanningService } from "../src/skills/travel-planning/travel-planning-service.js";
 
 /**
- * POI 配图源链路（2026-10-12 修复）。
+ * POI 配图源链路（2026-10-12 修复；2026-12-10 必应直抓退役）。
  *
  * 背景：原链路只走 Wikimedia（geosearch + 文本搜索），而 commons/zh.wikipedia
  * 在本机网络下实测 http=000（每次 10~12s 超时）→ POI 配图覆盖率只有 3.4%，
  * 且后台回填是 3 并发 × 2 次重试，等于每个 POI 白烧 ~24s。
  *
- * 现在改为「可达源优先（宿主搜索端口 → 内置必应抓取）+ Wikimedia 兜底（带探测跳过）」。
- * 这几条测试把顺序与降级行为钉住，且全部离线可跑（外网调用被桩替换）。
+ * 现在链路收敛为「飞猪官图（curated 种子）→ 宿主搜索端口 → Wikimedia 兜底
+ * （带探测跳过，且只对国外 POI 开放——国内直接跳过）」，内置必应抓取整条退役
+ * （用户定调：图源统一 + 质量升级）。这几条测试把顺序与降级行为钉住，
+ * 且全部离线可跑（外网调用被桩替换）。
  */
 
 type ImageProbe = {
   fetchRealImages(name: string, type: string, lat?: number, lon?: number, destination?: string, nameEn?: string): Promise<string[]>;
-  fetchBingImages(query: string, limit?: number): Promise<string[]>;
-  fetchReachableImages(name: string, qualifier?: string, destination?: string): Promise<string[]>;
+  fetchReachableImages(name: string, qualifier?: string, destination?: string, nameEn?: string, lat?: number, lon?: number): Promise<string[]>;
   fetchStockImagesFor(type: string, name: string, destination?: string): Promise<string[]>;
+  fetchAmapPoiPhotos(name: string, lat?: number, lon?: number): Promise<string[]>;
   wikiImagesReachable(): Promise<boolean>;
 };
 
+/** Wikimedia 兜底桩：替换 geosearch/文章配图/文本搜索三个私有方法 */
+type WikiStub = {
+  wikiImagesReachable(): Promise<boolean>;
+  wikimediaGeosearch(name: string, lat: number, lon: number, r: number): Promise<string[]>;
+  fetchImagesFromWikiArticles(titles: string[], v: (i: unknown, t: string) => boolean): Promise<string[]>;
+  wikimediaTextSearch(q: string, lat?: number, lon?: number, v?: (i: unknown, t: string) => boolean): Promise<string[]>;
+};
+
 const asProbe = (svc: PlanningService): ImageProbe => svc as unknown as ImageProbe;
+const wikiStub = (svc: PlanningService, patch: Partial<WikiStub>): WikiStub =>
+  Object.assign(svc as unknown as WikiStub, patch);
 
 test("配图走注入的搜索端口（不再依赖 Wikimedia）", async () => {
   const queries: string[] = [];
@@ -94,34 +106,76 @@ test("图搜端口返回的水印站/图标类 URL 被过滤", async () => {
   assert.deepEqual(imgs, ["https://cdn.example.com/real-photo.jpg"]);
 });
 
-test("端口返回空时降级到内置必应抓取", async () => {  const svc = new PlanningService(undefined, { searchImages: async () => [] });
-  const probe = asProbe(svc);
-  probe.fetchBingImages = async () => ["https://cdn.example.com/bing.jpg"];
-  const imgs = await probe.fetchRealImages("西湖", "attraction", 30.2489, 120.1492);
-  assert.deepEqual(imgs, ["https://cdn.example.com/bing.jpg"]);
+test("端口返回空时降级到 Wikimedia 兜底（必应直抓已退役）", async () => {
+  const svc = new PlanningService(undefined, { searchImages: async () => [] });
+  wikiStub(svc, {
+    wikiImagesReachable: async () => true,
+    wikimediaGeosearch: async () => ["File:Sultan Park A.jpg", "File:Sultan Park B.jpg"],
+    fetchImagesFromWikiArticles: async () => [
+      "https://upload.wikimedia.org/sultan-park-a.jpg",
+      "https://upload.wikimedia.org/sultan-park-b.jpg",
+    ],
+  });
+  // 国外坐标（马尔代夫）：国内坐标会走「高德实拍兜底」分支（见下一条用例）
+  const imgs = await asProbe(svc).fetchRealImages("苏丹公园", "attraction", 4.174, 73.51);
+  assert.deepEqual(imgs, [
+    "https://upload.wikimedia.org/sultan-park-a.jpg",
+    "https://upload.wikimedia.org/sultan-park-b.jpg",
+  ]);
 });
 
-test("端口抛错不连累配图（降级而非中断）", async () => {
+test("端口抛错不连累配图（Wikimedia 兜底而非中断）", async () => {
   const svc = new PlanningService(undefined, {
     searchImages: async () => {
       throw new Error("search port down");
     },
   });
-  const probe = asProbe(svc);
-  let bingCalled = false;
-  probe.fetchBingImages = async () => {
-    bingCalled = true;
-    return ["https://cdn.example.com/fallback.jpg"];
-  };
-  const imgs = await probe.fetchRealImages("断桥残雪", "attraction", 30.2586, 120.1503);
-  assert.equal(imgs.length, 1);
-  assert.ok(bingCalled, "端口失败后必须走到内置必应抓取");
+  let wikiTouched = false;
+  wikiStub(svc, {
+    wikiImagesReachable: async () => {
+      wikiTouched = true;
+      return true;
+    },
+    wikimediaGeosearch: async () => ["File:SultanPark.jpg"],
+    fetchImagesFromWikiArticles: async () => ["https://upload.wikimedia.org/sultan-park.jpg"],
+    wikimediaTextSearch: async () => [],
+  });
+  const imgs = await asProbe(svc).fetchRealImages("苏丹公园", "attraction", 4.175, 73.509);
+  assert.ok(wikiTouched, "端口失败后必须落到 Wikimedia 兜底");
+  assert.deepEqual(imgs, ["https://upload.wikimedia.org/sultan-park.jpg"]);
 });
 
-test("两个可达源都没图 + Wikimedia 不可达 → 返回空数组且不抛错", async () => {
+test("端口落空（国内）→ 高德实拍兜底，不碰 Wikimedia", async () => {
+  const svc = new PlanningService(undefined, { searchImages: async () => [] });
+  let wikiTouched = false;
+  let amapQueried = "";
+  wikiStub(svc, {
+    wikiImagesReachable: async () => {
+      wikiTouched = true;
+      return true;
+    },
+  });
+  (svc as unknown as { fetchAmapPoiPhotos(n: string, la?: number, lo?: number): Promise<string[]> }).fetchAmapPoiPhotos =
+    async (n) => {
+      amapQueried = n;
+      return ["https://aos-comment.amap.com/2026img/real-photo.jpg"];
+    };
+  const imgs = await asProbe(svc).fetchRealImages("西湖", "attraction", 30.2489, 120.1492, "杭州");
+  assert.deepEqual(imgs, ["https://aos-comment.amap.com/2026img/real-photo.jpg"]);
+  assert.equal(amapQueried, "西湖");
+  assert.ok(!wikiTouched, "国内目的地不进 Wikimedia（不探测不抓取）");
+});
+
+test("高德兜底也未命中（国内）→ 空数组且不抛错", async () => {
+  const svc = new PlanningService(undefined, { searchImages: async () => [] });
+  (svc as unknown as { fetchAmapPoiPhotos(): Promise<string[]> }).fetchAmapPoiPhotos = async () => [];
+  const imgs = await asProbe(svc).fetchRealImages("某冷门国内地点", "attraction", 30.0, 120.0, "杭州");
+  assert.deepEqual(imgs, []);
+});
+
+test("端口没图 + Wikimedia 不可达 → 返回空数组且不抛错", async () => {
   const svc = new PlanningService(undefined, { searchImages: async () => [] });
   const probe = asProbe(svc);
-  probe.fetchBingImages = async () => [];
   let wikimediaTouched = false;
   probe.wikiImagesReachable = async () => {
     wikimediaTouched = true;
@@ -129,7 +183,7 @@ test("两个可达源都没图 + Wikimedia 不可达 → 返回空数组且不�
   };
   const imgs = await probe.fetchRealImages("某冷门地点", "attraction", 1.5, 2.5);
   assert.deepEqual(imgs, []);
-  assert.ok(wikimediaTouched, "可达源落空后应问一次 Wikimedia 是否可用");
+  assert.ok(wikimediaTouched, "端口落空后应问一次 Wikimedia 是否可用");
 });
 
 test("Wikimedia 跳过判定带窗口缓存：同一窗口内只探测一次", async () => {

@@ -33,6 +33,8 @@ export interface LiveAttractionPrice {
   free: boolean;
   /** 飞猪返回的景点简介（真实文案，可直接展示） */
   description?: string;
+  /** 飞猪官方主图（alicdn 商品图，统一高质量图源的第一优先级） */
+  mainPic?: string;
   note: string;
 }
 
@@ -51,6 +53,8 @@ export type LiveHotelPrice =
       /** 飞猪住客评分（0-5，平台未返回时不填） */
       rating?: number;
       bookingUrl?: string;
+      /** 飞猪官方主图（alicdn 酒店列表图） */
+      mainPic?: string;
     }
   | {
       kind: "market";
@@ -151,6 +155,7 @@ export async function lookupAttractionPrice(
         res.items.find((it) => sameName(strOf(it, "name"), name)) ?? res.items[0];
       if (!match) return { amount: null, free: false, note: "飞猪未收录，待核价" };
       const description = strOf(match, "description") || undefined;
+      const mainPic = strOf(match, "mainPic") || undefined;
       const ticket = isRecord(match.ticketInfo) ? match.ticketInfo : null;
       const amount = ticket ? parsePriceCny(ticket.price) : NaN;
       if (Number.isFinite(amount) && amount >= 0) {
@@ -158,6 +163,7 @@ export async function lookupAttractionPrice(
           amount: Math.round(amount),
           free: amount === 0,
           ...(description ? { description } : {}),
+          ...(mainPic ? { mainPic } : {}),
           note: amount === 0 ? "免费景点" : "飞猪实时票价，以下单页为准",
         };
       }
@@ -166,6 +172,7 @@ export async function lookupAttractionPrice(
           amount: 0,
           free: true,
           ...(description ? { description } : {}),
+          ...(mainPic ? { mainPic } : {}),
           note: "免费景点",
         };
       }
@@ -174,6 +181,7 @@ export async function lookupAttractionPrice(
           amount: null,
           free: false,
           ...(description ? { description } : {}),
+          ...(mainPic ? { mainPic } : {}),
           note: "飞猪未公布票价，待核价",
         };
       }
@@ -181,11 +189,75 @@ export async function lookupAttractionPrice(
         amount: null,
         free: false,
         ...(description ? { description } : {}),
+        ...(mainPic ? { mainPic } : {}),
         note: "需购票但未取到实时价，待核价",
       };
     });
   } catch {
     return { amount: null, free: false, note: "实时票价查询失败，待核价" };
+  }
+}
+
+// ──────────────────────────── 目的地热门景点榜 ────────────────────────────
+
+export interface FlyaiHotAttraction {
+  name: string;
+  /** 榜单名+名次原文（如「四川亲子景点榜第1名」），可直接展示 */
+  rankLabel: string;
+  /** 景区等级（4/5 = 4A/5A），飞猪未返回即不填 */
+  poiLevel?: number;
+  /** 门票实价（元）；免费=0；未公布不填 */
+  price?: number;
+  /** 飞猪官方主图（统一高质量图源的第一优先级） */
+  mainPic?: string;
+  /** 官方简介（真实文案） */
+  description?: string;
+  latitude?: number;
+  longitude?: number;
+}
+
+/**
+ * 目的地热门景点榜（飞猪 search-poi 城市级榜单，免关键词）。
+ * 返回序即榜单热度序（平台按各维度榜单聚合）；30 分钟缓存。
+ * 种草选择卡的「热门优先」数据源 + 官图/实价的预填来源。
+ */
+export async function lookupFlyaiHotAttractions(
+  city: string,
+  limit = 12,
+): Promise<FlyaiHotAttraction[]> {
+  const key = `hot-list|${city}|${limit}`;
+  try {
+    return await cached(key, CACHE_TTL_MS.attraction, async () => {
+      const res = await callFlyAi(runner, ["search-poi", "--city-name", city]);
+      if ("error" in res) return [];
+      const out: FlyaiHotAttraction[] = [];
+      for (const item of res.items) {
+        const name = strOf(item, "name");
+        if (!name) continue;
+        const rankLabel = strOf(item, "listRank") || "";
+        const level = parsePriceCny(item.poiLevel);
+        const ticket = isRecord(item.ticketInfo) ? item.ticketInfo : null;
+        const price = ticket ? parsePriceCny(ticket.price) : NaN;
+        const status = strOf(item, "freePoiStatus").toUpperCase();
+        const lat = parsePriceCny(item.latitude);
+        const lon = parsePriceCny(item.longitude);
+        out.push({
+          name,
+          rankLabel,
+          ...(Number.isFinite(level) && level > 0 ? { poiLevel: Math.round(level) } : {}),
+          ...(Number.isFinite(price) && price >= 0 ? { price: Math.round(price) } : status === "FREE" ? { price: 0 } : {}),
+          ...(strOf(item, "mainPic") ? { mainPic: strOf(item, "mainPic") } : {}),
+          ...(strOf(item, "description") ? { description: strOf(item, "description") } : {}),
+          ...(Number.isFinite(lat) && Number.isFinite(lon) && lat !== 0 && lon !== 0
+            ? { latitude: lat, longitude: lon }
+            : {}),
+        });
+        if (out.length >= limit) break;
+      }
+      return out;
+    });
+  } catch {
+    return [];
   }
 }
 
@@ -204,6 +276,8 @@ interface HotelItem {
   /** 飞猪平台住客评分（0-5）；未返回即不填，绝不兜底成默认分 */
   rating?: number;
   bookingUrl?: string;
+  /** 飞猪官方主图（alicdn 酒店列表图） */
+  mainPic?: string;
 }
 
 async function searchHotels(
@@ -226,12 +300,14 @@ async function searchHotels(
       if (!name || !Number.isFinite(price) || price <= 0) continue;
       // rate 优先、score 兜底：与 flyai-quote-source 的酒店评分同一口径
       const rating = parsePriceCny(item.rate ?? item.score);
+      const mainPic = strOf(item, "mainPic") || undefined;
       out.push({
         name,
         price: Math.round(price),
         star: strOf(item, "star"),
         ...(Number.isFinite(rating) && rating > 0 ? { rating } : {}),
         bookingUrl: strOf(item, "detailUrl") || undefined,
+        ...(mainPic ? { mainPic } : {}),
       });
     }
     return out;
@@ -268,6 +344,7 @@ export async function lookupHotelPrice(
           note: "飞猪实时房价，以下单页为准",
           ...(hit.rating ? { rating: hit.rating } : {}),
           ...(hit.bookingUrl ? { bookingUrl: hit.bookingUrl } : {}),
+          ...(hit.mainPic ? { mainPic: hit.mainPic } : {}),
         };
       }
       const tier = opts.tier ?? "mid";

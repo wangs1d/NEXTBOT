@@ -46,7 +46,10 @@ test("嗅探：只有一个候选且形似出发地时仍返回它（宁可次�
   assert.equal(composeTravelPlanRequest("从成都出发").destination, "成都");
 });
 
-// ── 2. 技能入口的目的地守卫 ──────────────────────────────────
+// ── 2. 技能入口：destination 直接透传 agent 参数 ──────────────
+// 2026-12-11 agent-first：「技能入口目的地守卫」（用嗅探覆盖模型 destination）退役。
+// 内容→结构化由编排器承接，技能层不再做二次内容理解/改写；正确性由编排器 prompt
+// 规则 0（本轮原话最高权威）保证。
 
 type PlanningRequest = { input?: string; destination?: string; days?: number };
 
@@ -69,34 +72,24 @@ function planHandler() {
   };
 }
 
-test("守卫：模型把出发地当 destination 传进来时，以原话里的三亚为准", async () => {
+test("技能入口：destination 原样透传给规划引擎（代码不再用嗅探覆盖）", async () => {
   const h = planHandler();
   await h.run({ input: INCIDENT_TEXT, destination: "成都", days: 3 });
-  assert.equal(h.captured.length, 1);
-  assert.equal(h.captured[0].destination, "三亚", "原话字面证据应压过模型的二手转述");
+  assert.equal(
+    h.captured[0].destination,
+    "成都",
+    "agent 参数即权威；目的地纠偏由编排器负责，不在技能层改写",
+  );
 });
 
-test("守卫：模型与原话一致时不动；原话抽不出目的地时保留模型参数", async () => {
+test("技能入口：模型没传 destination 时不擅自注入（交由引擎兜底）", async () => {
   const h = planHandler();
-  await h.run({ input: INCIDENT_TEXT, destination: "三亚" });
-  assert.equal(h.captured[0].destination, "三亚");
-
-  await h.run({ input: "就按你想的排，帮我把行程定下来", destination: "大理" });
-  assert.equal(h.captured[1].destination, "大理", "纯指代轮不该被嗅探器改写");
-
-  await h.run({ input: INCIDENT_TEXT });
-  assert.equal(h.captured[2].destination, undefined, "模型没传时不擅自注入（沿用既有契约）");
+  await h.run({ input: INCIDENT_TEXT, days: 3 });
+  assert.equal(h.captured[0].destination, undefined);
 });
 
-test("守卫：同族写法（云南大理 vs 大理）不算冲突", async () => {
+test("技能入口：同族写法原样透传", async () => {
   const h = planHandler();
-  await h.run({ input: "规划云南大理4天", destination: "大理" });
+  await h.run({ input: "规划云南大理4天", destination: "大理", days: 4 });
   assert.equal(h.captured[0].destination, "大理");
-});
-
-test("守卫：非热门但字面干净的地名（兴义）也能压过出发地", async () => {
-  const h = planHandler();
-  await h.run({ input: "帮我规划兴义3天，从成都出发", destination: "成都" });
-  assert.equal(h.captured[0].destination, "兴义");
-  assert.equal(composeTravelPlanRequest("帮我规划兴义3天，从成都出发").destination, "兴义");
 });

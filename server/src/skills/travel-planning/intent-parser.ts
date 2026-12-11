@@ -2,71 +2,16 @@
  * 意图解析器（A1 拆分：自 travel-planning-service 抽出的纯函数模块）
  *
  * 职责：从用户自然语言中解析规划要素——目的地 / 天数 / 结构化偏好。
- * 三层优先级：用户原文 > 目的地常识（applyDestinationDefaults）> 系统默认。
+ * 优先级：用户原文/agent 结构化传参 > 系统默认（不再有目的地常识默认层）。
  * 无状态纯函数，可独立单测。
  */
 import type { TripPreferences } from "./travel-planning-service.js";
+import { composeTravelPlanRequest } from "../../agent/realtime-search-query.js";
 
 // ======================== 目的地解析 ========================
 
 /**
- * 已知热门目的地表（同时是「这个字符串像不像个目的地」的判据）。
- *
- * 抽地名的两条路径都可能吐出脏词（「就按你」「上海想」），下游拿它去覆盖模型参数
- * 之前必须过这张表——宁可漏判，不可把对的改成垃圾。
- */
-const KNOWN_DESTINATIONS = [
-  // 国内
-  '云南大理','大理','云南丽江','丽江','北京','上海','杭州','成都','西安','厦门','三亚',
-  '桂林','拉萨','青岛','重庆','南京','苏州','长沙','张家界','哈尔滨','武汉','广州',
-  '深圳','香港','澳门','台北','昆明','黄山','九寨沟','张家界','敦煌','乌镇','凤凰古城',
-  '平遥古城','周庄','西塘','千岛湖','普陀山','峨眉山','武夷山','泰山','华山','衡山',
-  '嵩山','恒山','五台山','长白山','天池','喀纳斯','吐鲁番','喀什','稻城亚丁','四姑娘山',
-  '莫干山','安吉','千岛湖','普陀山','雁荡山','天台山',
-  // 国外
-  '东京','大阪','京都','奈良','北海道','富士山','曼谷','清迈','普吉岛','苏梅岛',
-  '巴厘岛','新加坡','吉隆坡','马六甲','首尔','釜山','济州岛','巴黎','罗马','伦敦',
-  '纽约','悉尼','迪拜','伊斯坦布尔','开罗','马尔代夫','塞班岛','长滩岛','岘港',
-  '芽庄','富国岛','暹粒','斯里兰卡','马尔代夫','斐济','大溪地','塞舌尔','毛里求斯',
-  '布拉格','阿姆斯特丹','巴塞罗那','雅典','圣托里尼','威尼斯','佛罗伦萨',
-];
-
-/** 是否已知目的地名（精确匹配，供下游做「可信地名」闸门）。 */
-export function isKnownDestinationName(name: string | undefined): boolean {
-  if (!name) return false;
-  const n = name.trim();
-  return KNOWN_DESTINATIONS.includes(n);
-}
-
-/** 指代/意愿/规划动词/语气词——出现在「地名」里说明它是抽脏了的句子片段。 */
-const NON_DESTINATION_CHARS = /[我你他她它们这那哪怎什想要会能可帮请定排弄搞做办吧嘛呢吗啊]/;
-
-/**
- * 嗅探结果是否像可信地名：命中已知地名表，或是不含指代/动词/语气词的纯汉字短串。
- * 后者是为了小块目的地（兴义、婺源）不被误拒——它们不在表里，但字面干净。
- */
-export function looksLikeDestinationName(name: string | undefined): boolean {
-  if (!name) return false;
-  const n = name.trim();
-  if (n.length < 2 || n.length > 8) return false;
-  if (isKnownDestinationName(n)) return true;
-  return /^[\u4e00-\u9fff]+$/.test(n) && !NON_DESTINATION_CHARS.test(n);
-}
-
-/**
- * 出发地判定（2026-10-24 三亚/成都串味事故）：`从成都出发去三亚`、`成都到三亚`
- * 里的成都都是出发地。中文没有格标记，只能看紧邻的连接词。
- */
-function isDepartureMention(text: string, name: string, at: number): boolean {
-  const after = text.slice(at + name.length, at + name.length + 4).replace(/[^一-鿿]/g, "");
-  const before = text.slice(Math.max(0, at - 2), at).replace(/[^一-鿿]/g, "");
-  if (/^(出发|起飞|动身|到|去|飞)/.test(after)) return true;
-  return /(从|自|在)$/.test(before);
-}
-
-/**
- * 从用户输入中提取目的地名称
- * 支持丰富的中文表达模式，优先匹配已知热门目的地
+ * 从用户输入中提取目的地名称（全动态，无固定列表；agent 未给 destination 时的兜底）
  */
 export function extractDestination(input: string, explicitDest?: string): string {
   if (explicitDest && explicitDest.trim()) return explicitDest.trim();
@@ -83,23 +28,14 @@ export function extractDestination(input: string, explicitDest?: string): string
     .trim();
   const workText = cleanedText || text;
 
-  // ===== 策略1: 已知热门目的地优先匹配 =====
-  // 按**在原文中出现的位置**择优，不按列表顺序：旧实现取「列表里第一个命中的城市」，
-  // 于是「帮我规划三亚3天…从成都出发」被列表里排在三亚前面的成都抢走目的地
-  // （实测：整份行程按成都排站，用户点名的三亚两岛零命中）。
-  const sortedKnown = [...KNOWN_DESTINATIONS].sort((a, b) => b.length - a.length);
-  const hits: Array<{ name: string; at: number }> = [];
-  for (const dest of sortedKnown) {
-    const at = workText.indexOf(dest);
-    if (at >= 0) hits.push({ name: dest, at });
-  }
-  if (hits.length > 0) {
-    // 同位置取最长（「云南大理」优先于「大理」），再取最早出现且不是出发地的那个
-    hits.sort((a, b) => a.at - b.at || b.name.length - a.name.length);
-    const picked = hits.find((h) => !isDepartureMention(workText, h.name, h.at));
-    const dest = (picked ?? hits[0]).name;
-    console.log(`[PlanningService] 目的地命中已知列表: ${dest}`);
-    return dest;
+  // ===== 策略1: 动态抽词（2026-12-10 白名单退役）=====
+  // 与 agent 层 composeTravelPlanRequest 同口径：剥命令词/天数后取首个非出发地的
+  // CJK 串，出发地判定（从X出发/X到Y）内置其中。不再叠字符闸——内容理解交给编排器，
+  // 此处仅作 agent 未给 destination 时的兜底。
+  const sniffed = composeTravelPlanRequest(workText).destination;
+  if (sniffed) {
+    console.log(`[PlanningService] 动态抽取目的地: ${sniffed}`);
+    return sniffed;
   }
 
   // ===== 策略2: 正则模式匹配 =====
@@ -665,10 +601,7 @@ export function extractPreferences(
     }
   }
 
-  // —— 目的地常识层（用户没说就补） ——
-  if (destName) applyDestinationDefaults(destName, prefs);
-
-  // —— 用户画像层（UserFact travel_style 兜底；不覆盖原文/目的地层） ——
+  // —— 用户画像层（UserFact travel_style 兜底；不覆盖原文层） ——
   if (profileHints?.photoDriven && prefs.sources.photoDriven === 'default') {
     prefs.photoDriven = true; prefs.sources.photoDriven = 'profile';
   }
@@ -696,64 +629,4 @@ export function extractPreferences(
   }
 
   return prefs;
-}
-
-/**
- * 根据目的地常识补全偏好（用户没说时启用，但来源标为 destination）
- */
-function applyDestinationDefaults(destName: string, prefs: TripPreferences): void {
-  const n = destName.toLowerCase();
-
-  // 海岛/海滨 → 默认 seaside + pool
-  const islandKw = ['巴厘岛','bali','马尔代夫','maldives','普吉','phuket','三亚','沙巴','sabah',
-                   '长滩','boracay','沙美','苏梅','koh samui','岘港','danang','芽庄','nha trang',
-                   '宿务','cebu','长崎','冲绳','okinawa','济州','jeju','关岛','guam',
-                   '斐济','fiji','塞班','saipan','帕劳','palau','印尼','印度尼西亚','indonesia'];
-  if (islandKw.some(k => n.includes(k)) && prefs.sources.seaside === 'default') {
-    prefs.seaside = true; prefs.sources.seaside = 'destination';
-    if (prefs.sources.pool === 'default') { prefs.pool = true; prefs.sources.pool = 'destination'; }
-    if (prefs.sources.activityMix === 'default') { prefs.activityMix = 'mixed'; }
-  }
-
-  // 日本 → 美食/温泉/文化
-  if (/日本|japan|东京|大阪|京都|奈良|北海道|富士山/.test(n)) {
-    if (!prefs.cuisine) { prefs.cuisine = '日料'; prefs.sources.cuisine = 'destination'; }
-    if (prefs.sources.activityMix === 'default') { prefs.activityMix = 'culture'; prefs.sources.activityMix = 'destination'; }
-  }
-  // 韩国
-  if (/韩国|korea|首尔|釜山|济州/.test(n)) {
-    if (!prefs.cuisine) { prefs.cuisine = '韩餐'; prefs.sources.cuisine = 'destination'; }
-  }
-  // 泰国
-  if (/泰国|thailand|曼谷|清迈|普吉|苏梅/.test(n)) {
-    if (!prefs.cuisine) { prefs.cuisine = '泰餐'; prefs.sources.cuisine = 'destination'; }
-  }
-  // 东南亚综合
-  if (/越南|新加坡|马来西亚|印尼|菲律宾|柬埔寨/.test(n)) {
-    if (prefs.sources.activities === 'default') { prefs.activities = true; prefs.sources.activities = 'destination'; }
-  }
-
-  // 欧洲
-  if (/法国|巴黎|意大利|罗马|英国|伦敦|西班牙|巴塞罗那|德国|瑞士|荷兰|希腊|葡萄牙/.test(n)) {
-    if (prefs.sources.activityMix === 'default') { prefs.activityMix = 'culture'; prefs.sources.activityMix = 'destination'; }
-    if (prefs.sources.pace === 'default') { prefs.pace = 'balanced'; } // 步行多
-  }
-
-  // 阿联酋/迪拜 → 豪华
-  if (/迪拜|阿联酋|dubai|uae/.test(n) && prefs.sources.hotelTier === 'default') {
-    prefs.hotelTier = 'luxury'; prefs.sources.hotelTier = 'destination';
-  }
-
-  // 印度/尼泊尔/高原 → 节奏放松
-  if (/印度|尼泊尔|不丹|拉萨|西藏|秘鲁|玻利维亚|肯尼亚/.test(n)) {
-    if (prefs.sources.pace === 'default') { prefs.pace = 'relaxed'; prefs.sources.pace = 'destination'; }
-  }
-
-  // 带孩子常见目的地 → 默认亲子
-  if (/日本|东京|disney|迪士尼|新加坡|环球影城/.test(n) && prefs.sources.kids === 'default') {
-    // 仅当目的地含迪士尼/环球影城等亲子关键词
-    if (/迪士尼|环球影城|legoland|乐高/.test(n)) {
-      prefs.kids = true; prefs.sources.kids = 'destination';
-    }
-  }
 }

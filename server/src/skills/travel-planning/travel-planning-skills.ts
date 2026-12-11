@@ -1,7 +1,7 @@
 /**
  * 内置 Skill：旅游规划（travel.*）
  *
- * 来源：3D-Travel 项目的人工智能行程规划引擎（规则引擎 + POI 缓存 + 目的地知识库）
+ * 来源：3D-Travel 项目的人工智能行程规划引擎（规则引擎 + POI 缓存）
  * 被本项目 agent 直接接管：用户表达出行需求时，agent 调用以下 skill 完成规划。
  *
  * 能力组：
@@ -12,15 +12,15 @@
  *   - travel.get-itinerary    行程明细按需回查（冷层）
  *   - travel.edit-itinerary   聊天式行程编辑（删除/同类替换/字段微调）
  *
- * 数据流：缓存优先 → 网络实时搜索（高德/OSM，失败自动降级）→ 内置知识库/合成兜底。
+ * 数据流：缓存优先 → 网络实时搜索（国内高德 / 国外 Wikidata+OSM）；实时源无结果即诚实失败，
+ * 不再有本地知识库/合成 POI 兜底（2026-12-10 知识库退役）。
  */
 import type { SkillDefinition } from "../types.js";
 import type { PlanningService, PlannedDay, POISummary, TripPreferences } from "./travel-planning-service.js";
 import { travelItineraryStore } from "./travel-itinerary-store.js";
 import { travelPlanStore, type StoredTravelPlan } from "./travel-plan-store.js";
-import { travelTileCache } from "../../services/travel-tile-cache.js";
-import { composeTravelPlanRequest } from "../../agent/realtime-search-query.js";
-import { extractDays, extractOrigin, looksLikeDestinationName } from "./intent-parser.js";
+
+import { extractDays, extractOrigin } from "./intent-parser.js";
 import { resolveActorId } from "../../agent/actor-id.js";
 import { resolveOriginFromContext, resolveOriginPointFromContext } from "./travel-origin.js";
 import { estimateTravelTime, type TravelModeHint } from "../../services/route-duration-service.js";
@@ -287,9 +287,7 @@ function summarizeItinerary(result: unknown): Record<string, unknown> {
   const qualityNote =
     quality === "synthetic"
       ? "（注意：当前为离线合成占位数据，请在回复中明确告知用户这是估算结果，建议联网后重新规划）"
-      : quality === "knowledge"
-        ? "（注意：当前为内置知识库数据，景点/酒店为真实地点但非实时搜索结果，可顺带向用户说明）"
-        : "";
+      : "";
   return {
     ok: true,
     id: r.id,
@@ -386,29 +384,13 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       }
       // B3 偏好记忆：同目的地历史行程中用户表达过的偏好自动并入本次规划
       // （用户没重说也生效；跨目的地偏好不强并，避免旧旅程标签污染新需求）
-      const explicitDest =
-        typeof input.destination === "string" && input.destination.trim() ? input.destination.trim() : undefined;
-      // 目的地以**用户原话的字面证据**为准（2026-10-24 实测串味事故）：
-      // 「帮我规划三亚3天…从成都出发坐高铁…」这一轮模型把出发地成都填进了
-      // destination，整份行程按成都排站、用户点名的蜈支洲岛/西岛零命中——
-      // 而确定性嗅探对同一句原话给的是三亚。模型参数是二手转述，原话是一手证据。
-      // 只在两者都是地名且互不包含时覆盖（同族写法「云南大理」vs「大理」不动）。
-      // 嗅探器对纯指代轮也会吐出伪地名（「就按你想的排」→「就按你」），
-      // 覆盖前必须过可信地名闸门：宁可漏判，不可把对的改成垃圾。
-      const sniffedDest = composeTravelPlanRequest(rawInput).destination;
-      const destConflict =
-        looksLikeDestinationName(sniffedDest) &&
-        !!sniffedDest &&
-        !!explicitDest &&
-        sniffedDest !== explicitDest &&
-        !sniffedDest.includes(explicitDest) &&
-        !explicitDest.includes(sniffedDest);
-      const destName = destConflict ? sniffedDest : explicitDest;
-      if (destConflict) {
-        console.log(
-          `[travel.plan-itinerary] destination 以原话为准：模型传「${explicitDest}」→ 改用「${destName}」`,
-        );
-      }
+      // agent-first（2026-12-11）：目的地直接沿用 agent/编排器传参，代码不再用嗅探
+      // 覆盖（旧「原话闸」已退役）。缺失时交给规划引擎内部的 extractDestination 兜底
+      // （agent 优先、缺失才兜底）。会话链路的目的地正确性由编排器 prompt 规则 0 保证。
+      const destName =
+        typeof input.destination === "string" && input.destination.trim()
+          ? input.destination.trim()
+          : undefined;
       const userPrefs = Array.isArray(input.preferences)
         ? input.preferences.filter((p): p is string => typeof p === "string")
         : undefined;
@@ -485,19 +467,6 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
             : {}),
         });
         const quality = typeof result.dataQuality === "string" ? result.dataQuality : "real";
-        // 规划完成即预热底图瓦片（fire-and-forget）：用户点开行程地图时瓦片已在
-        // 本机缓存，弱网/离线也秒开。失败静默，不阻塞规划主流程。
-        try {
-          const warmPois = result.days
-            .flatMap((d) => d.items)
-            .filter((it) => Number.isFinite(it.latitude) && Number.isFinite(it.longitude))
-            .slice(0, 40)
-            .map((it) => ({ latitude: it.latitude, longitude: it.longitude }));
-          void travelTileCache
-            .warmDestination(result.center, warmPois)
-            .then((r) => console.log(`[Travel] 目的地瓦片预热完成: 新拉取${r.fetched} 已缓存${r.hitCache} 失败${r.failed}`))
-            .catch(() => { /* 预热失败不影响规划 */ });
-        } catch { /* 预热构建失败静默 */ }
         // 写入结构化行程数据桥：travel_itinerary 卡前端可直接消费，无需文本正则
         travelItineraryStore.set({
           toolName: "travel.plan-itinerary",

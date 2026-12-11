@@ -46,7 +46,6 @@ export interface TravelCapabilities {
   map: {
     tileCacheDir: string;
     tileCacheWarm: boolean;
-    styleUrl: string;
   };
   /** 本次结果在缓存里存在了多久（ms）；0 = 刚探测 */
   cacheAgeMs: number;
@@ -112,7 +111,6 @@ function probeMap(): TravelCapabilities["map"] {
   return {
     tileCacheDir: dir,
     tileCacheWarm: existsSync(dir),
-    styleUrl: "/travel-basemap/style/dark",
   };
 }
 

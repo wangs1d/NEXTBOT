@@ -49,10 +49,17 @@ const coverRefreshSchema = z.object({
 });
 
 /**
- * 远程图代理白名单：仅 Wikimedia 家族（thumb/upload/commons 图床、wikipedia、
- * wikidata）。行程链路的所有远程图 URL 都出自这三个域，收窄到零 SSRF 面。
+ * 远程图代理白名单：Wikimedia 家族（thumb/upload/commons 图床、wikipedia、
+ * wikidata）+ 高德实拍域（2026-12-10 国内兜底=高德实拍后，aos-comment/store.is
+ * 两类图床的 URL 会进入行程载荷，客户端直连会被防盗链拦）。
  */
-const REMOTE_IMAGE_HOST_SUFFIXES = ["wikimedia.org", "wikipedia.org", "wikidata.org"] as const;
+const REMOTE_IMAGE_HOST_SUFFIXES = [
+  "wikimedia.org",
+  "wikipedia.org",
+  "wikidata.org",
+  "amap.com",
+  "autonavi.com",
+] as const;
 
 function isAllowedRemoteImageHost(rawUrl: string): boolean {
   try {

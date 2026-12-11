@@ -464,6 +464,8 @@ class TravelMediaStore {
     coords?: { latitude: number; longitude: number },
     timeoutMs = 12_000,
     destination?: string,
+    /** 入库来源等级：curated（飞猪官图）压过 web（历史必应抓图）/wikimedia */
+    source: MediaImage['source'] = 'web',
   ): Promise<string[]> {
     if (!urls.length) return [];
     const entry = this.getOrCreate(type, name, coords, destination);
@@ -482,7 +484,7 @@ class TravelMediaStore {
           url: local.url,
           originUrl: raw,
           sha256: local.sha,
-          source: 'web',
+          source,
           createdAt: new Date().toISOString(),
         });
         known.add(local.url);
@@ -490,7 +492,7 @@ class TravelMediaStore {
         out.push(local.url);
       } else {
         // 下载失败（防盗链/死链）时保留外链：宁可加载失败也别把图整个丢掉
-        entry.images.push({ url: raw, source: 'web', createdAt: new Date().toISOString() });
+        entry.images.push({ url: raw, source, createdAt: new Date().toISOString() });
         known.add(raw);
         out.push(raw);
       }

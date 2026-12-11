@@ -3,6 +3,12 @@
 // 轮询 ScheduleTaskService 任务 → 按归属用户分组计算今日/下一个待运行任务 →
 // 与上次快照比对，变化才产出 Signal（payload.nextEventMin 供仲裁层直读）。
 // 零 LLM；临近日程的分档事件由评估器链（meeting_soon）承接，这里只管状态追踪。
+//
+// 信号带 payload.intelSkip：日程是「状态」不是「新内容」。它已经有两套开口链路——
+// 提醒策略层（提前量分段 + 到点提醒）与 meeting_soon；再作为情报进评审会被说成
+// 「有新发现」。典型事故：每天的游泳提醒到点响完，nextRunAt 推进到明天，本传感器
+// 立刻产出「最近的是「游泳」（1440 分钟后）」→ 情报评审把它当成新事件再讲一遍。
+// intelSkip 只挡情报判断，信号照常进世界板（nextEvent）与统一采集库。
 import type { ScheduleTaskRecord } from "../../services/schedule-task-service.js";
 import { firstDisplayCopy } from "../../services/reminder-copy.js";
 import type { ProactiveSensor, Signal } from "./types.js";
@@ -126,7 +132,14 @@ export class ScheduleSensor implements ProactiveSensor {
           ? `日程有变：最近的是「${next.title}」（${min <= 0 ? "马上" : `${min} 分钟后`}）`
           : `下一个日程：「${next.title}」（${min <= 0 ? "马上" : `${min} 分钟后`}）`
         : "未来 24 小时没有日程",
-      payload: { nextEventMin: next ? min : null, nextTitle: next?.title ?? "", nextRunAt: next?.runAt ?? null },
+      payload: {
+        nextEventMin: next ? min : null,
+        nextTitle: next?.title ?? "",
+        nextRunAt: next?.runAt ?? null,
+        // 状态追踪信号不进情报判断（见文件头）：否则提醒刚响完，下一周期会被
+        // 情报评审当成「新发现」再开口一次（还会带一个没有语境的「N 分钟后」）。
+        intelSkip: true,
+      },
     };
   }
 }

@@ -36,6 +36,9 @@ agent-world/dist/
 **/ephemeral/
 **/Pods/
 **/*.iml
+# Android 构建的机器相关配置：org.gradle.java.home 是各机器各自的 JDK 绝对路径
+# （本机 C:/Program Files/Java/jdk-17，另一台在 D:/jdk21/...），不入库，各机自行维护
+client/flutter_app/android/gradle.properties
 
 # Data directories (sensitive user data)
 server/data/
@@ -102,6 +105,7 @@ tmp/
 
 # 开机自启生成的启动器（含本机绝对路径，由 install-autostart.mjs 生成）
 scripts/autostart/autostart-launcher.vbs
+scripts/autostart/app-launcher.vbs
 
 # 操作截图/取证截图不入库（2026-10-03 定调）：只拦 AI 操作截图，应用资源/图标/头像等正常 PNG 不受任何限制。
 # 约定：操作截图统一存仓库根 shots/（整目录忽略）；根目录与 scripts/ 两个历史落点按位置兜底。
@@ -145,4 +149,10 @@ sphere-overlay-py/*shot*.png
 # 本地构建缓存与临时探针（2026-12-02 补）
 .tmp-build/
 scripts/tmp-*.ts
+
+# 写死了另一台电脑目录（D:\ws-project\Private-Agent）的一次性探针，不入库
+scratch/run_probe60.py
+scratch/breeze_key_probe.py
+scratch/minimax_stream_probe.py
+sphere-overlay-py/load_overlay_test.py
 

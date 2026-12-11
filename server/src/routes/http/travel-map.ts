@@ -5,15 +5,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { travelTileCache } from "../../services/travel-tile-cache.js";
+import { amapJsKey, amapJsSecurityCode } from "../../services/ride-map-config.js";
 import {
   navigationSessions,
   NavigationSessionError,
   type NavSessionView,
 } from "../../services/navigation/navigation-session-service.js";
-import { fetchBingPhotoUrls } from "../../skills/travel-planning/bing-photos.js";
 import { travelMediaStore, type PoiMediaType } from "../../skills/travel-planning/travel-media-store.js";
 import { poiCache as poiCacheStore } from "../../skills/travel-planning/poi-cache-manager.js";
 import { travelPlanStore } from "../../skills/travel-planning/travel-plan-store.js";
+import { getTravelSourceHealth } from "../../skills/travel-planning/source-health-check.js";
 import { travelMemoir } from "../../services/travel-memoir-service.js";
 import { resolveActorId } from "../../agent/actor-id.js";
 import { getBookingConfig } from "../../services/booking/booking-config.js";
@@ -80,12 +81,6 @@ function prunePlans(): void {
   }
 }
 
-/** MapLibre 本地内联（与客户端 travel_map_assets.dart 同款替换规则） */
-const MAPLIBRE_CSS_TAG =
-  '<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />';
-const MAPLIBRE_JS_TAG =
-  '<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>';
-
 /** 手机 UA 判定：决定 /travel-map 走竖屏版还是桌面版 */
 const MOBILE_UA_RE =
   /Android|webOS|iPhone|iPod|iPad|BlackBerry|IEMobile|Opera Mini|Mobile Safari|HarmonyOS|Windows Phone/i;
@@ -103,58 +98,23 @@ function wantsMobileView(req: FastifyRequest): boolean {
   return MOBILE_UA_RE.test(String(req.headers["user-agent"] ?? ""));
 }
 
-function buildPageHtml(fileName: string): string {
-  let html = readFileSync(join(webRoot, fileName), "utf8");
-  const cssPath = join(webRoot, "vendor", "maplibre-gl.css");
-  const jsPath = join(webRoot, "vendor", "maplibre-gl.js");
-  if (existsSync(cssPath) && existsSync(jsPath) && html.includes(MAPLIBRE_JS_TAG)) {
-    // 内联 script 的安全转义：内容里出现 "</script" 会提前终止脚本块
-    const css = readFileSync(cssPath, "utf8").replaceAll("</style", "<\\/style");
-    const js = readFileSync(jsPath, "utf8").replaceAll("</script", "<\\/script");
-    html = html
-      .replace(MAPLIBRE_CSS_TAG, `<style>\n${css}\n</style>`)
-      .replace(MAPLIBRE_JS_TAG, `<script>\n${js}\n</script>`);
-  }
-  return html;
+/** 注入 script 块内联 JSON 时防止 "</script" 提前收尾（与 ride-map.ts 同款）。 */
+function safeJsonString(value: string): string {
+  return JSON.stringify(value).replaceAll("</", "<\\/");
 }
 
-/** 从载荷提取中心 + POI 坐标，fire-and-forget 建目的地离线包（失败静默） */
-function warmTilesForPayload(payload: unknown): void {
-  try {
-    const p = payload as {
-      destination?: string;
-      center?: { latitude?: number; longitude?: number };
-      days?: Array<{ entries?: Array<{ latitude?: number; longitude?: number }> }>;
-    };
-    const center =
-      p.center && Number.isFinite(p.center.latitude) && Number.isFinite(p.center.longitude)
-        ? { latitude: Number(p.center.latitude), longitude: Number(p.center.longitude) }
-        : undefined;
-    const pois = (p.days ?? [])
-      .flatMap((d) => d.entries ?? [])
-      .filter((e) => Number.isFinite(e.latitude) && Number.isFinite(e.longitude))
-      .map((e) => ({ latitude: Number(e.latitude), longitude: Number(e.longitude) }));
-    if (!center && pois.length === 0) return;
-    const points = center ? [center, ...pois] : pois;
-
-    // 先做轻量预热（中心 + POI 周边，快）保证首屏不空白；
-    // 再后台建完整离线包（按行程范围整块覆盖 + 完整度结论，慢）保证离线可用。
-    void travelTileCache
-      .warmDestination(center ?? pois[0]!, pois)
-      .then((r) => console.log(`[TravelMap] 瓦片预热完成: 新拉取${r.fetched} 已缓存${r.hitCache} 失败${r.failed}`))
-      .catch(() => { /* 预热失败不影响主流程 */ });
-    if (p.destination) {
-      void travelTileCache
-        .packDestination(p.destination, points)
-        .then((pack) =>
-          console.log(
-            `[TravelMap] 离线包「${pack.destination}」: 共${pack.total} 已有${pack.ready} 新拉${pack.fetched} 失败${pack.failed}` +
-              ` → ${pack.complete ? "离线可用" : "有缺口（断网时这些格子空白）"}`,
-          ),
-        )
-        .catch(() => { /* 建包失败不影响主流程 */ });
-    }
-  } catch { /* 载荷形状异常时静默跳过 */ }
+/**
+ * 页面为自包含 HTML，地图引擎统一为高德 JS SDK（与叫车卡 picker.html 同款）。
+ * key 注入 script src 的 URL（encodeURIComponent），安全密钥注入 JS 字符串；
+ * __AMAP_HAS_KEY__ 告诉页面 key 是否配置了，未配置时页面降级到示意地图
+ * （占位符名字不能出现在页面变量名里——replaceAll 是全文替换）。
+ */
+function buildPageHtml(fileName: string): string {
+  const html = readFileSync(join(webRoot, fileName), "utf8");
+  return html
+    .replaceAll("__AMAP_JS_KEY__", encodeURIComponent(amapJsKey()))
+    .replaceAll("__AMAP_SECURITY_JSON__", safeJsonString(amapJsSecurityCode()))
+    .replaceAll("__AMAP_HAS_KEY__", amapJsKey() ? "true" : "false");
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -633,31 +593,15 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
 </script></body>`;
   });
 
-  // ══════════ 底图本地代理（瓦片/样式/字形经磁盘缓存，规划完成即预热）══════════
-
-  /** 请求来源绝对地址（worker 内无法解析相对路径，改写 URL 必须带 origin） */
-  const originOf = (req: FastifyRequest): string =>
-    `${req.protocol}://${req.headers.host ?? "127.0.0.1:3000"}`;
-
-  /** GET /travel-basemap/style/dark — OpenFreeMap 暗色矢量样式（内部 URL 已改写为本地代理） */
-  app.get("/travel-basemap/style/dark", async (req, reply) => {
-    const style = await travelTileCache.darkStyleProxied(originOf(req));
-    if (!style.ok) return reply.code(502).send({ error: "style upstream unavailable" });
-    reply.header("Cache-Control", "no-cache");
-    reply.type("application/json");
-    return style.body;
-  });
+  // ══════════ 底图本地代理（白名单上游资源经磁盘缓存 + SWR）══════════
 
   /** GET /travel-basemap/fetch?u= — 白名单上游资源代理（磁盘缓存 + SWR）。
-   *  变体路由 fetch.json / fetch.png：MapLibre 会把 sprite 的扩展名插到 query
-   *  之前（/fetch.json?u=...），这里把后缀补回上游 URL。
-   *  `@2x` 变体同理由 MapLibre 插在扩展名前（/fetch@2x.json?u=...）：缺这两条
-   *  路由时高分屏 sprite 会 404（控制台噪音 + symbol 图层无图标）。 */
-  const fetchHandler = (ext: string) => async (req: FastifyRequest, reply: FastifyReply) => {
+   *  现存唯一调用方是 Flutter 行程卡 2D 兜底地图（flutter_map）的 Esri 瓦片；
+   *  行程页本体已换高德 JS SDK，不再经此代理取样式/精灵。 */
+  const fetchHandler = async (req: FastifyRequest, reply: FastifyReply) => {
     const q = req.query as { u?: string; z?: string; x?: string; y?: string };
     let u = q.u ?? "";
     if (!u) return reply.code(400).type("text/plain").send("missing u");
-    if (ext && !/\.(json|png|webp)$/.test(u)) u += ext;
     // 兜底：若客户端未替换 {z}/{x}/{y} 令牌（留在 query 里），在此替换
     if (/\{z\}/.test(u)) {
       const z = q.z ?? "", x = q.x ?? "", y = q.y ?? "";
@@ -666,88 +610,24 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
     const res = await travelTileCache.fetch(u);
     if (!res.ok) return reply.code(res.status).type("text/plain").send(res.body.toString());
     reply.header("X-Tile-Cache", res.fromCache ? "hit" : "miss");
-    // 清单类 JSON（TileJSON / sprite.json）内容改写：tiles[] 若还是上游绝对地址，
-    // MapLibre worker 会绕过代理直连 CDN（国内网络下挂起 → 地图永远渲染不出）。
-    // 不能按 .json 后缀判断：OpenFreeMap 的 TileJSON 引用是无扩展名的 /planet。
-    if (res.contentType.includes("json")) {
-      // JSON 清单（style/tiles.json）内容会随改写行为升级：浏览器侧必须可失效，
-      // 服务端磁盘缓存兜底速度（ms 级）
-      reply.header("Cache-Control", "no-cache");
-      reply.type("application/json");
-      return reply.send(travelTileCache.rewriteWhitelistedUrls(res.body.toString("utf-8"), originOf(req)));
-    }
-    // 瓦片/精灵/字形二进制不可变：浏览器 + 服务端双层长缓存
+    // 瓦片二进制不可变：浏览器 + 服务端双层长缓存
     reply.header("Cache-Control", "public, max-age=86400");
     reply.type(res.contentType);
     return reply.send(res.body);
   };
-  app.get("/travel-basemap/fetch", fetchHandler(""));
-  app.get("/travel-basemap/fetch.json", fetchHandler(".json"));
-  app.get("/travel-basemap/fetch.png", fetchHandler(".png"));
-  app.get("/travel-basemap/fetch@2x.json", fetchHandler("@2x.json"));
-  app.get("/travel-basemap/fetch@2x.png", fetchHandler("@2x.png"));
+  app.get("/travel-basemap/fetch", fetchHandler);
 
   /** GET /travel-basemap/stats — 瓦片缓存诊断 */
   app.get("/travel-basemap/stats", async () => travelTileCache.stats());
 
-  /**
-   * GET /travel-basemap/offline — 已建的目的地离线包列表（覆盖范围 + 完整度）
-   * POST /travel-basemap/offline — 为目的地建/补离线包
-   *
-   * 离线包 = 按行程范围把底图瓦片备齐（概览层整块覆盖 + POI 周边细节层），
-   * 并给出「是否断网可用」的结论。瓦片本体仍在主缓存目录，清单只记覆盖与完整度。
-   * body 兼容行程载荷（{destination, center, days[].entries[]}）与显式 {points:[]}。
-   */
-  app.get("/travel-basemap/offline", async () => ({ packs: travelTileCache.listPacks() }));
-
-  app.post("/travel-basemap/offline", async (req: FastifyRequest, reply) => {
-    const body = req.body as unknown;
-    if (!body || typeof body !== "object") {
-      return reply.code(400).send({ error: "payload must be a JSON object" });
-    }
-    const p = body as {
-      destination?: string;
-      points?: Array<{ latitude?: number; longitude?: number }>;
-      center?: { latitude?: number; longitude?: number };
-      days?: Array<{ entries?: Array<{ latitude?: number; longitude?: number }> }>;
+  /** GET /travel-map/source-health — POI/地理编码实时源探活表（诊断页/运维用） */
+  app.get("/travel-map/source-health", async () => {
+    const checks = await getTravelSourceHealth();
+    return {
+      checkedAt: new Date().toISOString(),
+      healthy: checks.every((c) => c.status === "ok"),
+      checks,
     };
-    const destination = typeof p.destination === "string" ? p.destination.trim() : "";
-    if (!destination) return reply.code(400).send({ error: "destination is required" });
-
-    const points: Array<{ latitude: number; longitude: number }> = [];
-    const push = (latitude?: number, longitude?: number): void => {
-      const lat = Number(latitude);
-      const lng = Number(longitude);
-      if (Number.isFinite(lat) && Number.isFinite(lng) && !(lat === 0 && lng === 0)) {
-        points.push({ latitude: lat, longitude: lng });
-      }
-    };
-    for (const pt of p.points ?? []) push(pt.latitude, pt.longitude);
-    push(p.center?.latitude, p.center?.longitude);
-    for (const d of p.days ?? []) for (const e of d.entries ?? []) push(e.latitude, e.longitude);
-
-    if (points.length === 0) {
-      return reply.code(400).send({ error: "need at least one valid coordinate" });
-    }
-    const pack = await travelTileCache.packDestination(destination, points);
-    return reply.send({ ok: pack.complete, pack });
-  });
-
-  /**
-   * POST /travel-basemap/warm — 行程页在「今日」视图时提前把底图备好。
-   *
-   * 地图视图容器在展开前尺寸为 0，MapLibre 无法初始化，所以首次点开「路线」
-   * 会有几秒纯黑（首拉矢量样式 + sprite + 首屏瓦片）。这里让页面一拿到载荷
-   * 就把目的地中心与 POI 交给服务端，在后台走磁盘缓存预热；用户点开地图时
-   * 瓦片已在本地，几乎瞬开。fire-and-forget：不等预热结果就返回。
-   */
-  app.post("/travel-basemap/warm", async (req: FastifyRequest, reply) => {
-    const body = req.body as unknown;
-    if (!body || typeof body !== "object") {
-      return reply.code(400).send({ error: "payload must be a JSON object" });
-    }
-    warmTilesForPayload(body);
-    return reply.send({ ok: true });
   });
 
   /**
@@ -841,7 +721,7 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
     }
   });
 
-  /** POST /travel-plans — 桌面应用下发行程载荷，返回取数 id；顺带预热目的地瓦片 */
+  /** POST /travel-plans — 桌面应用下发行程载荷，返回取数 id */
   app.post("/travel-plans", async (req: FastifyRequest, reply) => {
     const body = req.body as unknown;
     if (!body || typeof body !== "object") {
@@ -850,7 +730,6 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
     prunePlans();
     const id = randomUUID().replace(/-/g, "").slice(0, 16);
     plans.set(id, { payload: body, createdAt: Date.now() });
-    warmTilesForPayload(body);
     return reply.send({ id, url: `/travel-map?id=${id}` });
   });
 
@@ -1182,21 +1061,20 @@ export function registerPoiDetailsRoute(
     // 属于上游用户目的地与下游图搜查询词不对称的直接后果。境外 POI 有英文
     // 规范名时优先用它（中文通用名在图搜里永远被本国地标抢走）。
     const photoQuery = nameEn || (dest && !basePhotoQuery.includes(dest) ? `${dest} ${basePhotoQuery}` : basePhotoQuery);
-    // 照片主源（2026-10-15 定调：高德实拍图退役，配图统一走 web 图搜）：
-    // 1) agent 的 search image 端口（search-api 优先、cn.bing.com 兜底，带来源闸，
-    //    与规划配图 fetchRealImages 同底座）。查询词带类型限定词（「景点/酒店/
-    //    美食」），通用名 POI 裸名图搜会配出不相关实拍。
-    // 2) 端口未注入/失败时必应直抓。
+    // 照片主源（2026-12-10 定调：必应直抓全链路退役，图源统一收敛）：
+    // agent 的 search image 端口（search-api 优先，带来源闸，与规划配图
+    // fetchRealImages 同底座）。查询词带类型限定词（「景点/酒店/美食」），
+    // 通用名 POI 裸名图搜会配出不相关实拍。端口未注入/失败时返回空，
+    // 前端走渐变兜底——不再回退裸必应抓图。
     const resolvePhotoUrls = async (): Promise<string[]> => {
       if (deps?.searchImages) {
         try {
-          const viaPort = await deps.searchImages(photoQuery, 4);
-          if (viaPort.length) return viaPort;
+          return await deps.searchImages(photoQuery, 4);
         } catch {
-          /* 端口失败 → 必应兜底 */
+          return [];
         }
       }
-      return fetchBingPhotoUrls(photoQuery);
+      return [];
     };
     const tasks = [
       resolvePhotoUrls()

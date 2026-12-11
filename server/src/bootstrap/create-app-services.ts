@@ -1,4 +1,5 @@
 import { getDataDir } from "../config/data-dir.js";
+import { resolvePublicBaseUrl } from "../payments/base-url.js";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
@@ -1895,7 +1896,7 @@ export async function createAppServices(
     financeIngestService,
   });
 
-  // 注册旅游规划内置Skills（承接 3D-Travel 项目能力：规则引擎行程生成 + POI 缓存 + 目的地知识库）
+  // 注册旅游规划内置Skills（承接 3D-Travel 项目能力：规则引擎行程生成 + POI 缓存）
   // 版本闸：开源版剔除 travel.* 技能族（服务本体保留构造——行程路由 deps / shutdown 仍引用）
   //
   // 配图主源接 upstreamSearchService（API 优先、cn.bing.com 兜底、结果转存本地 PNG）：
@@ -1922,11 +1923,16 @@ export async function createAppServices(
     },
   });
   const travelPlanningService = new TravelPlanningService(weatherService, {
+    // 端口产物是本机落盘图（/agent/images/... 相对路径）。规划链所有消费点都要求
+    // http(s) 绝对 URL（fetchStockImagesFor / fetchReachableImages / 封面候选过滤），
+    // 相对路径会被整链丢弃——2026-12-10 卡片无图主因。这里补上本机对外基址。
     searchImages: async (query, limit) => {
       const res = await upstreamSearchService.searchImages(query, limit ?? 4, "shared-travel-img");
+      const base = resolvePublicBaseUrl().replace(/\/+$/, "");
       return res.items
         .map((it) => it.mediaUrl)
-        .filter((u): u is string => Boolean(u));
+        .filter((u): u is string => Boolean(u))
+        .map((u) => (/^https?:/i.test(u) ? u : `${base}${u.startsWith("/") ? "" : "/"}${u}`));
     },
   }, travelHeatEnricher);
   // 2026-10-12 用户决定下线 POI 视频能力，评论的数据来源是视频评论区（无视频即无评论），

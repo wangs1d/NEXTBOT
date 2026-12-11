@@ -4,11 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>行迹 · 桌面端 — 会自己调速的旅行 Agent</title>
-<!-- 真实地图底图引擎：MapLibre GL（矢量底图走本机 /travel-basemap 代理与磁盘缓存）。
-     服务端 buildPageHtml 命中下面这两行时会把它们替换成 server/web/travel-map/vendor/
-     的本地内联副本；vendor 缺失时保留 CDN 引用（弱网/离线由瓦片代理兜底）。 -->
-<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
-<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<!-- 真实地图引擎：高德 JS SDK 本体（与叫车卡 picker.html 同款注入方式）。
+     key/安全密钥由服务端 buildPageHtml 替换；__AMAP_HAS_KEY__ 为 false（未配置 key）时页面降级示意地图。 -->
+<script>window.AMAP_KEY_READY = __AMAP_HAS_KEY__; window._AMapSecurityConfig = { securityJsCode: __AMAP_SECURITY_JSON__ };</script>
+<script src="https://webapi.amap.com/maps?v=2.0&key=__AMAP_JS_KEY__"></script>
 <!-- 字体走设计稿同源 CDN（离线时自动回落到系统字体栈，不阻塞渲染）。
      另有 MapLibre 底图引擎外链（见下），服务端会把两者之外的资源都留在本机：
      底图瓦片/精灵/字形全部经 /travel-basemap 代理 + 磁盘缓存。 -->
@@ -181,11 +180,9 @@ img{display:block;width:100%;height:100%;object-fit:cover}
 .bubble p b{color:var(--txt);font-weight:600}
 .bubble .undo{flex:0 0 auto;align-self:center;color:var(--amber);font-size:11.5px;border:1px solid var(--amberLine);padding:5px 12px;border-radius:999px;white-space:nowrap}
 
-/* 地图视图（真实底图 MapLibre；底图瓦片走本机 /travel-basemap 代理 + 磁盘缓存） */
+/* 地图视图（真实底图：高德 JS SDK 暗色样式，amap://styles/dark） */
 .map-wrap{flex:1;border-radius:14px;overflow:hidden;position:relative;background:#0D0F13}
 #map{position:absolute;inset:0}
-.maplibregl-ctrl-attrib{display:none!important}
-.maplibregl-canvas:focus{outline:none}
 .map-back{position:absolute;top:14px;left:14px;z-index:5;display:flex;align-items:center;gap:7px;font-size:12px;color:var(--txt);background:rgba(16,17,21,.75);backdrop-filter:blur(10px);border:1px solid var(--line2);padding:8px 14px;border-radius:999px}
 .map-back svg{width:14px;height:14px}
 /* 目的地水印：复刻设计稿的 alab（原示意底图上的「西 子 湖 面」）。
@@ -442,7 +439,7 @@ img{display:block;width:100%;height:100%;object-fit:cover}
             <div class="map-legend" id="mapLegend"></div>
             <div id="map"></div>
             <div class="map-mark" id="mapMark"></div>
-            <div class="map-attrib">© OpenStreetMap · OpenFreeMap · 地形 AW3D30 (JAXA)</div>
+            <div class="map-attrib">© 高德地图</div>
             <div class="map-loading" id="mapLoading">底图加载中…</div>
           </div>
         </div>
@@ -903,7 +900,7 @@ function refreshStopMedia(sp){
 }
 /* ── 地图：站点 3 图气泡卡（悬停临时看 / 点击固定；平时不占屏） ── */
 var bubbleMarker=null,bubbleMode='none',bubbleIdx=-1,bubbleHideTimer=0;
-function removeBubble(){if(bubbleMarker){try{bubbleMarker.remove();}catch(e){/* ignore */}}bubbleMarker=null;}
+function removeBubble(){if(bubbleMarker){try{mapState.map.remove(bubbleMarker);}catch(e){/* ignore */}}bubbleMarker=null;}
 function hideBubbleNow(){cancelHideBubble();bubbleMode='none';bubbleIdx=-1;removeBubble();}
 function cancelHideBubble(){if(bubbleHideTimer){clearTimeout(bubbleHideTimer);bubbleHideTimer=0;}}
 /** idx 站点大卡：sticky=true 点击固定（切站/悬停他站才换）；false 悬停临时看。 */
@@ -945,107 +942,110 @@ function placeBubbleByIdx(items,idx){
   el.addEventListener('click',function(e){e.stopPropagation();switchView('now');});
   // 屏幕右侧 1/3 的站点气泡往左弹；视野下缘的站点气泡改从 pin 上方弹出，
   // 避免被地图容器（overflow:hidden）裁掉
-  var pt=map.project([it.sp.loc.lng,it.sp.loc.lat]);
-  var cw=map.getCanvas().clientWidth,ch=map.getCanvas().clientHeight;
+  var g=wgs2gcj(it.sp.loc.lng,it.sp.loc.lat);
+  var pt=map.lngLatToContainer(g);
+  var cw=map.getContainer().clientWidth,ch=map.getContainer().clientHeight;
   var flip=pt.x>cw-290,below=pt.y>ch-250,anchor,offset;
   if(below){anchor=flip?'bottom-right':'bottom-left';offset=flip?[-14,-16]:[14,-16];}
-  else{anchor=flip?'right':'left';offset=flip?[-16,16]:[16,16];}
-  bubbleMarker=new maplibregl.Marker({element:el,anchor:anchor,offset:offset,closeOnClick:false})
-    .setLngLat([it.sp.loc.lng,it.sp.loc.lat]).addTo(map);
+  else{anchor=flip?'middle-right':'middle-left';offset=flip?[-16,16]:[16,16];}
+  bubbleMarker=new AMap.Marker({content:el,position:g,anchor:anchor,
+    offset:new AMap.Pixel(offset[0],offset[1]),zIndex:140});
+  map.add(bubbleMarker);
 }
-
 /* * ═══════════════════════════════════════════════════════════════════
-   真实地图（MapLibre GL）
+   真实地图（高德 JS SDK 本体，与叫车卡 picker.html 同一引擎）
    ═══════════════════════════════════════════════════════════════════
-   底图：OpenFreeMap 暗色矢量（免费、无 key），走本机 /travel-basemap 代理
-        （磁盘缓存 + 规划完成即预热）。
+   底图：amap://styles/dark（官方暗色样式），key/安全密钥服务端注入。
+   坐标：载荷与 /travel-route 路网几何都是 WGS-84，展示前统一转 GCJ-02
+        （中国大陆围栏外原样返回，境外行程无偏移）。
    站点：当天行程 POI 按真实经纬度落点（编号 + 名称，点击切站）。
-   路线：GET /travel-route（OSRM 开放路网，按段选步行/骑行/驾车）取真实几何；
-        首次打开该天时白线「依次连接」——逐段生长，连完转流光。
+   路线：GET /travel-route 取真实路网几何；首次打开该天时白线「依次连接」
+        ——逐段生长（Polyline.setPath 逐帧截断）。
    降级：无坐标的站不上图；某段取不到路网几何 → 该段用直线连并在图例里明示
         「N 段未接路网」，不静默丢段、不假装是真路。 */
-var MAP_STYLE_PATH='/travel-basemap/style/dark';
-var MAP_STYLE_FALLBACK='https://tiles.openfreemap.org/styles/dark';
-var ROUTE_SRC='travel-route';
-var LEG_SRC='travel-leg';
-var DASH_SEQ=[[0,4,3],[.5,4,2.5],[1,4,2],[1.5,4,1.5],[2,4,1],[2.5,4,.5],[3,4,0],
-  [0,.5,3,3.5],[0,1,3,3],[0,1.5,3,2.5],[0,2,3,2],[0,2.5,3,1.5],[0,3,3,1],[0,3.5,3,.5]];
 var mapState={map:null,loading:false,ready:false,markers:[],poisKey:'',routeKey:'',
-  played:{},raf:0,tick:0,flowTick:0,center:null};
+  played:{},raf:0,tick:0,routePls:[],legPl:null,center:null};
 var MODE_OF_PROFILE={walk:'walk',bike:'bike',drive:'taxi'};
 
-function emptyFC(){return{type:'FeatureCollection',features:[]};}
 function escHtml(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
   return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
-function mapStyleUrl(){
-  var base=apiBase();
-  return base?base+MAP_STYLE_PATH:MAP_STYLE_FALLBACK;
+
+/* WGS-84 → GCJ-02：载荷与路网坐标都是 WGS-84，高德底图要 GCJ-02。
+   中国大陆围栏外原样返回（境外行程无偏移问题）。 */
+var GCJ_A=6378245,GCJ_EE=0.00669342162296594323;
+function gcjTransformLat(x,y){
+  var ret=-100+2*x+3*y+0.2*y*y+0.1*x*y+0.2*Math.sqrt(Math.abs(x));
+  ret+=(20*Math.sin(6*x*Math.PI)+20*Math.sin(2*x*Math.PI))*2/3;
+  ret+=(20*Math.sin(y*Math.PI)+40*Math.sin(y/3*Math.PI))*2/3;
+  ret+=(160*Math.sin(y/12*Math.PI)+320*Math.sin(y*Math.PI/30))*2/3;
+  return ret;
 }
-/** 底图调色（只改 paint/layout，不动几何与数据）。
- *
- * OpenFreeMap dark 的水域是 rgb(27,27,29)、陆地/背景是 rgb(12,12,12) ——
- * 两个深色贴在一起，西湖这种大水面在屏幕上就是"一片黑"，看不出是在湖边；
- * 湖名默认还是近黑字压深灰水，几乎读不出。行程地图的第一职责是让人一眼认出
- * "这是哪"，所以：水域提成偏青的湖色（与页面 jade 令牌同族）、湖名放大提亮、
- * 路名与社区名略微提亮/压暗分层。
- * 图层 id 仍按 Carto 旧 id 保留兜底：直连上游样式（MAP_STYLE_FALLBACK）与
- * 本机代理样式都走同一套调色。 */
-function tuneBasemap(map){
-  var setP=function(id,prop,val){try{if(map.getLayer(id))map.setPaintProperty(id,prop,val);}catch(e){/* 样式版本差异：忽略 */}};
-  var setL=function(id,prop,val){try{if(map.getLayer(id))map.setLayoutProperty(id,prop,val);}catch(e){/* ignore */}};
-  // 水：近黑 → 湖青（水岸阴影只在旧 Carto 样式里存在，没有就跳过）
-  setP('water','fill-color','#17414F');
-  setP('water_shadow','fill-color','#07161C');
-  // 湖名/水域名：默认是近黑字，压深水上等于隐形；提亮 + 加大 + 深描边
-  setP('water_name','text-color','rgba(168,206,216,1)');
-  setP('water_name','text-halo-color','#05202A');
-  setP('water_name','text-halo-width',1.6);
-  setL('water_name','text-size',['interpolate',['linear'],['zoom'],8,10,12,13,13,15,16,17]);
-  setP('watername_lake','text-color','rgba(168,206,216,1)');
-  setP('watername_lake','text-halo-color','#05202A');
-  setP('watername_lake','text-halo-width',1.6);
-  setL('watername_lake','text-size',['interpolate',['linear'],['zoom'],8,10,12,13,13,15,16,17]);
-  // 路名：上游 dark 是深灰字压近黑底，远看等于没有；提到可读又不过亮
-  setP('highway_name_other','text-color','rgba(132,132,132,1)');
-  // 社区/郊区名：略压暗，把注意力让给站点标签与湖名
-  ['place_suburb','place_other','place_village','place_town'].forEach(function(id){
-    setP(id,'text-color','rgba(118,124,134,1)');
-  });
-  // 中文行程配中文地名：上游按「拼音 + 本地名」两行输出，这里统一成本地名优先。
-  // 走本机代理时服务端已改写，这段是直连上游样式（无 apiBase）时的兜底。
-  var CN_NAME_FIELD=['coalesce',['get','name:zh'],['get','name'],['get','name:en']];
-  var layers=(map.getStyle()||{}).layers||[];
-  layers.forEach(function(l){
-    if(l.type!=='symbol')return;
-    var isNameLayer=/^(place_|water_name$|watername_|roadname_|highway_name_)/.test(l.id);
-    if(!isNameLayer||/motorway/.test(l.id))return;   // 高速层是路号（ref），不换
-    try{map.setLayoutProperty(l.id,'text-field',CN_NAME_FIELD);}catch(e){/* ignore */}
-  });
+function gcjTransformLng(x,y){
+  var ret=300+x+2*y+0.1*x*x+0.1*x*y+0.1*Math.sqrt(Math.abs(x));
+  ret+=(20*Math.sin(6*x*Math.PI)+20*Math.sin(2*x*Math.PI))*2/3;
+  ret+=(20*Math.sin(x*Math.PI)+40*Math.sin(x/3*Math.PI))*2/3;
+  ret+=(150*Math.sin(x/12*Math.PI)+300*Math.sin(x/30*Math.PI))*2/3;
+  return ret;
 }
-/** 地图容器可见后再初始化：.view-map 未展开时容器尺寸为 0，MapLibre 会把视口算错。 */
+function wgs2gcj(lng,lat){
+  if(lng<72.004||lng>137.8347||lat<0.8293||lat>55.8271)return[lng,lat];
+  var dLat=gcjTransformLat(lng-105,lat-35),dLng=gcjTransformLng(lng-105,lat-35);
+  var radLat=lat/180*Math.PI,magic=Math.sin(radLat);
+  magic=1-GCJ_EE*magic*magic;
+  var sqrtMagic=Math.sqrt(magic);
+  dLat=(dLat*180)/((GCJ_A*(1-GCJ_EE))/(magic*sqrtMagic)*Math.PI);
+  dLng=(dLng*180)/(GCJ_A/sqrtMagic*Math.cos(radLat)*Math.PI);
+  return[lng+dLng,lat+dLat];
+}
+
+/** 缩放取景：按 web 墨卡托手动解「bbox 塞进可用视口」的最大缩放与中心。
+ *  不用 setFitView：其 avoid 边距数组的顺序官方文档未明说，不对称留白
+ *  （右栏 290px、底部气泡让位）不可靠，自己算确定性最强。 */
+function mercY(lat){var r=lat*Math.PI/180;return(1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2;}
+function fitBoundsPad(pts,padT,padR,padB,padL,maxZoom,dur){
+  var map=mapState.map;if(!map)return;
+  if(!pts||!pts.length){
+    if(mapState.center)map.setZoomAndCenter(12,wgs2gcj(mapState.center.lng,mapState.center.lat),false,dur||650);
+    return;
+  }
+  if(pts.length===1){
+    map.setZoomAndCenter(14.5,wgs2gcj(pts[0].lng,pts[0].lat),false,dur||650);
+    return;
+  }
+  var el=$('map'),vw=Math.max(60,(el.clientWidth||900)-padL-padR),vh=Math.max(60,(el.clientHeight||620)-padT-padB);
+  var minLng=Infinity,maxLng=-Infinity,minLat=Infinity,maxLat=-Infinity;
+  pts.forEach(function(p){minLng=Math.min(minLng,p.lng);maxLng=Math.max(maxLng,p.lng);
+    minLat=Math.min(minLat,p.lat);maxLat=Math.max(maxLat,p.lat);});
+  var spanX=Math.max((maxLng-minLng)/360,1e-9);
+  var spanY=Math.max(mercY(minLat)-mercY(maxLat),1e-9);
+  var zx=Math.log(vw/(256*spanX))/Math.LN2;
+  var zy=Math.log(vh/(256*spanY))/Math.LN2;
+  var z=Math.min(zx,zy,maxZoom||15.5);
+  map.setZoomAndCenter(z,wgs2gcj((minLng+maxLng)/2,(minLat+maxLat)/2),false,dur||650);
+}
+
+/** 地图容器可见后再初始化：.view-map 未展开时容器尺寸为 0，SDK 会把视口算错。 */
 function ensureMap(cb){
   if(mapState.map){cb&&cb();return;}
   if(mapState.loading)return;
-  if(!window.maplibregl){console.warn('[map] MapLibre 未加载');return;}
+  if(!window.AMap||!window.AMAP_KEY_READY){console.warn('[map] 高德 SDK 未加载或未配置 AMAP_JS_KEY');return;}
   mapState.loading=true;
-  var c=mapState.center?[mapState.center.lng,mapState.center.lat]:[100.1595,25.6904];
-  var map=new maplibregl.Map({
-    container:$('map'),style:mapStyleUrl(),
-    center:c,zoom:mapState.center?12:11,
-    // 3D：默认 55° 俯仰 + 可旋转/仰俯；地形与楼体由服务端样式注入
-    attributionControl:false,pitch:55,maxPitch:85,dragRotate:true,pitchWithRotate:true
+  var c=mapState.center?wgs2gcj(mapState.center.lng,mapState.center.lat):wgs2gcj(100.1595,25.6904);
+  var map=new AMap.Map('map',{
+    viewMode:'3D',pitch:55,rotation:0,
+    zoom:mapState.center?12:11,center:c,
+    mapStyle:'amap://styles/dark',
+    features:['bg','road','building','point'],
+    showLabel:true,showIndoorMap:false,
+    zooms:[3,20],resizeEnable:true,
+    rotateEnable:true,pitchEnable:true
   });
-  // 缩放交互（2026-10-15 二次定调）：滚轮缩放根因在 webview_windows 插件原生
-  // SendScroll 把 WHEEL 事件坐标硬编码 (0,0)——已 fork 修复改用光标实时位置，
-  // 页面内 +/- 按钮不再需要（用户要求删除），按 MapLibre 默认滚轮/拖拽交互。
   mapState.map=map;
-  map.on('load',function(){
+  map.on('complete',function(){
     mapState.ready=true;mapState.loading=false;
     // 离屏 boot 容器功成身退（视图仍隐藏时收回 display:none；已展开则保留 .open 布局）
     var vm=$('viewMap');
     if(vm&&!vm.classList.contains('open'))vm.classList.remove('boot');
-    tuneBasemap(map);
-    addRouteLayers();
     // 视野挪动后固定卡可能被甩出屏幕边缘：停稳后按当前位置重新选边
     // （悬停卡不重摆——鼠标没动就不会再触发 enter/leave，重摆会变成收不掉的孤儿）
     map.on('moveend',function(){
@@ -1053,21 +1053,18 @@ function ensureMap(cb){
     });
     if(state.view==='map')renderMap(replan().items);
     cb&&cb();
-    // 占位要在「首屏瓦片真的画出来」之后撤：`load` 只代表样式就绪，
-    // 此时底图仍是黑的。idle 在所有可见瓦片到位后触发，离线时用超时兜底。
+    // complete = 首屏瓦片已真的画出来；9s 兜底防极端网络下 complete 迟迟不来
     var off=function(){var ld=$('mapLoading');if(ld)ld.classList.add('off');};
-    map.once('idle',off);
+    setTimeout(off,400);
     setTimeout(off,9000);
   });
-  map.on('error',function(e){console.warn('[map]',e&&e.error&&e.error.message);});
 }
-/** 载荷到手就离屏建图（用户还在「今日」视图的这几秒里把 MapLibre 全链路建完）：
-    样式请求、精灵、首屏瓦片、WebGL 上下文都不占用户等待时间，切「路线」视图
-    从「建图+拉样式+等瓦片」变成一次 resize+贴标记。 */
+/** 载荷到手就离屏建图（用户还在「今日」视图的这几秒里把 SDK 全链路建完）：
+    首屏瓦片、WebGL 上下文都不占用户等待时间，切「路线」视图变成一次贴标记。 */
 function bootMapEarly(){
   if(mapState.map||mapState.loading)return;
   var vm=$('viewMap');
-  if(!vm||!window.maplibregl)return;
+  if(!vm||!window.AMap||!window.AMAP_KEY_READY)return;
   // 没有任何可用坐标时建图无意义（会停在默认中心）
   var hasCoord=!!mapState.center;
   if(!hasCoord){
@@ -1077,52 +1074,44 @@ function bootMapEarly(){
   vm.classList.add('boot');
   ensureMap();
 }
-/** 路线图层组：轨道（未连接）/ 已连接白线 + 外发光 / 直线降级 / 生长中的当前段 / 流光 */
-function addRouteLayers(){
-  var map=mapState.map;
-  if(!map||map.getSource(ROUTE_SRC))return;
-  map.addSource(ROUTE_SRC,{type:'geojson',data:emptyFC()});
-  map.addSource(LEG_SRC,{type:'geojson',data:emptyFC()});
-  var cap={ 'line-cap':'round','line-join':'round' };
-  map.addLayer({id:'route-track',type:'line',source:ROUTE_SRC,
-    filter:['==',['get','state'],'todo'],layout:cap,
-    paint:{'line-color':'#ffffff','line-width':1.6,'line-opacity':.15,'line-dasharray':[1.2,2.2]}});
-  map.addLayer({id:'route-glow',type:'line',source:ROUTE_SRC,
-    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],true]],layout:cap,
-    paint:{'line-color':'#ffffff','line-width':14,'line-opacity':.10,'line-blur':7}});
-  map.addLayer({id:'route-line',type:'line',source:ROUTE_SRC,
-    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],true]],layout:cap,
-    paint:{'line-color':'#ffffff','line-width':3.4,'line-opacity':.97}});
-  // 直线降级段：细虚线，与真实路网一眼可分
-  map.addLayer({id:'route-straight',type:'line',source:ROUTE_SRC,
-    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],false]],layout:cap,
-    paint:{'line-color':'#ffffff','line-width':2,'line-opacity':.62,'line-dasharray':[1,2.4]}});
-  map.addLayer({id:'route-leg',type:'line',source:LEG_SRC,layout:cap,
-    paint:{'line-color':'#ffffff','line-width':3.4,'line-opacity':1}});
-  // 连完后的流光：白虚线循环推进（复刻旧行程页的流光语言）
-  map.addLayer({id:'route-flow',type:'line',source:ROUTE_SRC,
-    filter:['all',['==',['get','state'],'linked'],['==',['get','real'],true]],layout:cap,
-    paint:{'line-color':'#ffffff','line-width':2.2,'line-opacity':0,'line-dasharray':DASH_SEQ[0]}});
+/** 清掉路线折线（站点标记单独管理） */
+function clearRoutePls(){
+  mapState.routePls.forEach(function(p){try{mapState.map.remove(p);}catch(e){/* ignore */}});
+  mapState.routePls=[];
 }
-function updateFlow(on){
+/** 提交「前 linkedCount 段已连接」的路线形态（其余为暗轨道）。
+ *  一段一线：已连接真实路网=宽白实线+底部一层低透明宽线模拟外发光（带方向）；
+ *  已连接但缺路网=细虚线直线示意；未连接=更暗的细虚线轨道。 */
+function commitRoute(seq,by,linkedCount){
   var map=mapState.map;
-  if(mapState.flowTick){clearInterval(mapState.flowTick);mapState.flowTick=0;}
-  if(!map)return;
-  try{map.setPaintProperty('route-flow','line-opacity',on?.85:0);}catch(e){/* 图层未就绪 */}
-  if(!on)return;
-  var idx=0;
-  mapState.flowTick=setInterval(function(){
-    var m=mapState.map;
-    if(!m||!m.getLayer('route-flow'))return;
-    idx=(idx+1)%DASH_SEQ.length;
-    try{m.setPaintProperty('route-flow','line-dasharray',DASH_SEQ[idx]);}catch(e){/* ignore */}
-  },90);
+  if(!map||!mapState.ready)return;
+  clearRoutePls();
+  for(var i=0;i+1<seq.length;i++){
+    var leg=by[i],real=!!leg;
+    var geom=real?leg.coordinates:[[seq[i].lng,seq[i].lat],[seq[i+1].lng,seq[i+1].lat]];
+    var path=geom.map(function(c){return wgs2gcj(c[0],c[1]);});
+    var linked=i<linkedCount;
+    var pl;
+    if(linked&&real){
+      pl=new AMap.Polyline({path:path,strokeColor:'#ffffff',strokeWeight:12,strokeOpacity:.10,
+        lineJoin:'round',lineCap:'round',zIndex:60});
+      map.add(pl);mapState.routePls.push(pl);
+      pl=new AMap.Polyline({path:path,strokeColor:'#ffffff',strokeWeight:3.4,strokeOpacity:.97,
+        lineJoin:'round',lineCap:'round',showDir:true,zIndex:62});
+    }else if(linked){
+      pl=new AMap.Polyline({path:path,strokeColor:'#ffffff',strokeWeight:2,strokeOpacity:.62,
+        strokeStyle:'dashed',strokeDasharray:[3,7],lineJoin:'round',lineCap:'butt',zIndex:61});
+    }else{
+      pl=new AMap.Polyline({path:path,strokeColor:'#ffffff',strokeWeight:1.6,strokeOpacity:.15,
+        strokeStyle:'dashed',strokeDasharray:[4,8],lineJoin:'round',lineCap:'butt',zIndex:58});
+    }
+    map.add(pl);mapState.routePls.push(pl);
+  }
 }
 function clearAnim(){
   if(mapState.raf){cancelAnimationFrame(mapState.raf);mapState.raf=0;}
   if(mapState.tick){clearTimeout(mapState.tick);mapState.tick=0;}
-  var src=mapState.map&&mapState.map.getSource(LEG_SRC);
-  if(src)src.setData(emptyFC());
+  if(mapState.legPl){try{mapState.map.remove(mapState.legPl);}catch(e){/* ignore */}mapState.legPl=null;}
 }
 /* ── 站点标记 ── */
 function poiEl(it,i,num){
@@ -1145,21 +1134,22 @@ function poiEl(it,i,num){
 }
 function renderMapPois(items){
   var map=mapState.map;
-  mapState.markers.forEach(function(m){try{m.remove();}catch(e){/* ignore */}});
+  mapState.markers.forEach(function(m){try{map.remove(m);}catch(e){/* ignore */}});
   mapState.markers=[];
   var num=0;
   items.forEach(function(it,i){
     var loc=it.sp.loc;
     if(it.sp.k!=='stay')num++;
     if(!loc)return;
-    var m=new maplibregl.Marker({element:poiEl(it,i,num),anchor:'center'})
-      .setLngLat([loc.lng,loc.lat]).addTo(map);
+    var m=new AMap.Marker({position:wgs2gcj(loc.lng,loc.lat),content:poiEl(it,i,num),
+      anchor:'center',zIndex:120});
+    map.add(m);
     mapState.markers.push(m);
   });
 }
 function updatePoiActive(){
   mapState.markers.forEach(function(m){
-    var el=m.getElement(),i=+el.dataset.i;
+    var el=m.getContent(),i=+el.dataset.i;
     el.classList.toggle('now',i===state.cur);
     el.classList.toggle('done',i<state.cur);
   });
@@ -1196,54 +1186,32 @@ function sliceAt(coords,ratio){
 function legsByIndex(list){
   var by={};(list||[]).forEach(function(l){by[l.index]=l;});return by;
 }
-/** 提交「前 linkedCount 段已连接」的路网形态（其余为暗轨道） */
-function commitRoute(seq,by,linkedCount){
-  var map=mapState.map;
-  if(!map||!map.getSource(ROUTE_SRC))return;
-  var features=[];
-  for(var i=0;i+1<seq.length;i++){
-    var leg=by[i],real=!!leg;
-    var geom=real?leg.coordinates:[[seq[i].lng,seq[i].lat],[seq[i+1].lng,seq[i+1].lat]];
-    features.push({type:'Feature',
-      properties:{state:i<linkedCount?'linked':'todo',real:real,mode:real?leg.mode:'straight'},
-      geometry:{type:'LineString',coordinates:geom}});
-  }
-  map.getSource(ROUTE_SRC).setData({type:'FeatureCollection',features:features});
-}
-/** 单段生长：按 ~16ms 一帧逐帧截断几何（MapLibre GL 没有 line-dashoffset，
-    逐帧 setData 是兼容性最好的生长实现，段短、帧数少，开销可忽略）。 */
+/** 单段生长：按 ~16ms 一帧逐帧截断几何（setPath 逐帧推进），段短、帧数少，开销可忽略。 */
 function growLeg(coords,done){
-  var src=mapState.map&&mapState.map.getSource(LEG_SRC);
-  if(!src){done();return;}
+  var map=mapState.map;
+  if(!map||!mapState.ready){done();return;}
+  var path=coords.map(function(c){return wgs2gcj(c[0],c[1]);});
   var dur=clamp(coords.length*26,520,1800);
   var steps=Math.max(12,Math.round(dur/16)),n=0;
+  var pl=new AMap.Polyline({path:[path[0],path[0]],strokeColor:'#ffffff',strokeWeight:3.4,
+    strokeOpacity:1,lineJoin:'round',lineCap:'round',zIndex:63});
+  mapState.legPl=pl;
+  map.add(pl);
   (function frame(){
     n++;
     var r=Math.min(1,n/steps);
-    src.setData({type:'FeatureCollection',features:[
-      {type:'Feature',properties:{},geometry:{type:'LineString',coordinates:sliceAt(coords,r)}}]});
+    try{pl.setPath(sliceAt(path,r));}catch(e){/* ignore */}
     if(r<1){mapState.raf=requestAnimationFrame(frame);}
-    else{mapState.raf=0;done();}
+    else{
+      mapState.raf=0;
+      if(mapState.legPl===pl){try{map.remove(pl);}catch(e){/* ignore */}mapState.legPl=null;}
+      done();
+    }
   })();
 }
 function fitToSeq(seq,animate){
-  var map=mapState.map;
-  if(!map)return;
-  var opts={duration:animate===false?0:650};
-  // 没有任何可用站点坐标：退回载荷给的行程中心（目的地），别停在一个不相干的地方
-  if(!seq||!seq.length){
-    if(mapState.center)map.easeTo({center:[mapState.center.lng,mapState.center.lat],zoom:12,duration:opts.duration});
-    return;
-  }
-  if(seq.length===1){
-    map.easeTo({center:[seq[0].lng,seq[0].lat],zoom:14.5,duration:opts.duration});
-    return;
-  }
-  var b=new maplibregl.LngLatBounds();
-  seq.forEach(function(p){b.extend([p.lng,p.lat]);});
-  // 底部留白给下缘站点的气泡卡让位（气泡从 pin 上方弹出时需要余量）
-  map.fitBounds(b,{padding:{top:80,bottom:120,left:120,right:290},
-    duration:opts.duration,maxZoom:15.5});
+  var dur=animate===false?0:650;
+  fitBoundsPad(seq,80,290,120,120,15.5,dur);
 }
 /** 真实腿回填：底部「下一站」与右栏的交通耗时换成路网实测，而不是 haversine 估算 */
 function applyRealLegs(items,by,seq){
@@ -1293,7 +1261,6 @@ function loadDayRoute(items,seq){
 function playRoute(items,seq,list,key){
   var by=legsByIndex(list);
   clearAnim();
-  updateFlow(false);
   commitRoute(seq,by,0);
   updateLegend(list,seq.length-1);
   applyRealLegs(items,by,seq);
@@ -1303,7 +1270,6 @@ function playRoute(items,seq,list,key){
   if(seq.length>1)render();
   if(mapState.played[key]){
     commitRoute(seq,by,seq.length-1);
-    updateFlow(true);
     return;
   }
   mapState.played[key]=true;
@@ -1311,7 +1277,7 @@ function playRoute(items,seq,list,key){
   // 否则「地图在缩放的同时线在长」，两头都看不清。
   var i=0;
   function nextLeg(){
-    if(i>=seq.length-1){commitRoute(seq,by,seq.length-1);updateFlow(true);return;}
+    if(i>=seq.length-1){commitRoute(seq,by,seq.length-1);return;}
     var leg=by[i];
     // 该段没有真实路网：不画「生长中的实线」（那是假装路网），只推进到虚线示意
     if(!leg){
@@ -1388,11 +1354,8 @@ function switchView(v){
   }
   Array.prototype.forEach.call(document.querySelectorAll('.side-ic'),function(x){x.classList.toggle('on',x.dataset.view===v);});
   if(v==='map'){
-    // 容器刚从 display:none 恢复：等一帧拿到真实尺寸，再让 MapLibre 重算视口
-    requestAnimationFrame(function(){
-      if(mapState.map)mapState.map.resize();
-      renderMap(replan().items);
-    });
+    // 容器刚从 display:none 恢复：等一帧拿到真实尺寸再取景（SDK resizeEnable 自适应尺寸）
+    requestAnimationFrame(function(){renderMap(replan().items);});
   }
   return true;
 }
@@ -1800,35 +1763,12 @@ var DATA_READY=!HOST_MODE;
 /** 换载时把地图侧状态清干净：旧站的 marker / 路线 / 图例 / 播放记录都不能残留。 */
 function resetMapState(){
   mapState.poisKey='';mapState.routeKey='';mapState.played={};
-  clearAnim();updateFlow(false);
-  mapState.markers.forEach(function(m){try{m.remove();}catch(e){/* ignore */}});
+  clearAnim();
+  mapState.markers.forEach(function(m){try{mapState.map.remove(m);}catch(e){/* ignore */}});
   mapState.markers=[];
-  var src=mapState.map&&mapState.map.getSource(ROUTE_SRC);
-  if(src)src.setData(emptyFC());
+  clearRoutePls();
   var el=$('mapLegend');if(el){el.className='map-legend';el.innerHTML='';}
   removeBubble();
-}
-/** 提前让服务端把目的地底图落到磁盘缓存：用户还在「今日」视图的这几秒里，
-    后台已把矢量样式/精灵/首屏瓦片备好，点开「路线」几乎瞬开（不再几秒黑屏）。
-    只发坐标，不发整份载荷（体量小、语义清楚）。 */
-function warmBasemap(raw){
-  var base=apiBase();
-  if(!base||!raw)return;
-  var pois=[];
-  (raw.days||[]).forEach(function(d){
-    (d.entries||d.items||[]).forEach(function(e){
-      var p=validLatLng(e.latitude,e.longitude);
-      if(p)pois.push({latitude:p.lat,longitude:p.lng});
-    });
-  });
-  var center=raw.center?validLatLng(raw.center.latitude,raw.center.longitude):null;
-  if(!pois.length&&!center)return;
-  try{
-    fetch(base+'/travel-basemap/warm',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({center:center,days:[{entries:pois}]})
-    }).catch(function(){/* 预热失败不影响主流程 */});
-  }catch(e){/* fetch 不可用：忽略 */}
 }
 window.__travelPanel={
   loadPlan:function(payload){
@@ -1840,7 +1780,6 @@ window.__travelPanel={
     mapState.center=payload&&payload.center
       ?validLatLng(payload.center.latitude,payload.center.longitude):null;
     resetMapState();
-    warmBasemap(payload);
     bootMapEarly();
     render();
     // 全量照片预热：render 已预热当前天（当前站经 setImg 最先在载），
@@ -1904,10 +1843,6 @@ render();
     .catch(function(){/* 取不到：保持当前展示，不打断演示态 */});
 })();
 
-// 窗口尺寸变化：MapLibre 需要显式 resize 才会重算画布与视口（不会自动跟随容器）
-window.addEventListener('resize',function(){
-  if(state.view==='map'&&mapState.map)mapState.map.resize();
-});
 notifyHost({event:'ready'});
 </script>
 </body>

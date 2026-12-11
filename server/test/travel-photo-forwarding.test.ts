@@ -1,43 +1,16 @@
 /**
  * 补图前移（照片链路提速）单测：
- * ① 必应图片 murl 解析（bing-photos.parseBingMurls）
- * ② 行程读取时媒体库带图（travel-plan.decoratePlanWithMedia）
+ * ① 行程读取时媒体库带图（travel-plan.decoratePlanWithMedia）
+ *
+ * 2026-12-10 必应直抓全链路退役（图源统一：飞猪官图 → 搜索端口 → Wikimedia），
+ * bing-photos.ts 及其 murl 解析单测随之删除；本文件保留②的读取路径测试。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { parseBingMurls } from '../src/skills/travel-planning/bing-photos.js';
 import { decoratePlanWithMedia } from '../src/routes/http/travel-plan.js';
 
-// ─── ① 必应 murl 解析 ───
-
-test('parseBingMurls: 提取 &quot; 转义的 murl 直链', () => {
-  const html =
-    `{"murl":"https://img.example.com/a.jpg","purl":"x"}`.replace(/"/g, '&quot;') +
-    `,` +
-    `{"murl":"https://img.example.com/b.png","purl":"y"}`.replace(/"/g, '&quot;');
-  assert.deepEqual(parseBingMurls(html), [
-    'https://img.example.com/a.jpg',
-    'https://img.example.com/b.png',
-  ]);
-});
-
-test('parseBingMurls: 去重 + limit 截断 + 丢弃非 http', () => {
-  const raw = [
-    'https://x.com/1.jpg',
-    'https://x.com/1.jpg', // 重复
-    'https://x.com/2.jpg',
-    'https://x.com/3.jpg',
-  ];
-  const html = raw.map((u) => `&quot;murl&quot;:&quot;${u}&quot;`).join(',') + `,&quot;murl&quot;:&quot;ftp://bad&quot;`;
-  assert.deepEqual(parseBingMurls(html, 2), ['https://x.com/1.jpg', 'https://x.com/2.jpg']);
-});
-
-test('parseBingMurls: 空输入返回空数组', () => {
-  assert.deepEqual(parseBingMurls('<html></html>'), []);
-});
-
-// ─── ② 读取路径媒体库带图 ───
+// ─── 读取路径媒体库带图 ───
 
 function planFixture() {
   return {
