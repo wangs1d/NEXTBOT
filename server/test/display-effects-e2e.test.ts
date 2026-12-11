@@ -258,7 +258,7 @@ test("travel: 规划行程 → travel_itinerary 卡", () => {
             date: "2026-09-20",
             items: [
               { type: "attraction", name: "洱海生态廊道", startTime: "09:30" },
-              { type: "food", name: "喜洲破酥粑粑", startTime: "12:00" },
+              { type: "attraction", name: "喜洲古镇", startTime: "14:00" },
             ],
           },
           {

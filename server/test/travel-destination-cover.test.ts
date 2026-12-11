@@ -1,16 +1,15 @@
 /**
  * 目的地代表性封面单测（无外部网络）：
  *
- * 行程卡海报背景的保证链（2026-12-10 维基家族整链退役）：
- * 本地图库 → 图片搜索端口补库（web-search / vlm-pick）→ 招牌景点实拍 →
- * 旧主封面 → 失败返回 undefined（诚实降级，不放与目的地不符的图）。
- * 维基百科条目主图 / Wikidata P18 / Commons geosearch·文本搜索不再参与封面，
- * 对应单测随方法删除。
+ * 行程卡海报背景的保证链（2026-12-11 用户定调）：
+ * 本地图库 → 媒体库官图候选（飞猪 curated 优先，缺图时一次兜底补图，
+ * 国内高德/国外 Wikimedia）→ 招牌景点实拍 → 旧主封面 → 失败返回 undefined
+ * （诚实降级，不放与目的地不符的图）。旅游卡片不再使用图片搜索端口。
  *
  * 覆盖：
  *   - 封面缓存库：名称归一化命中（杭州市≈杭州）、落盘持久化、空 URL 拒绝；
- *   - resolveDestinationCover：端口候选命中写缓存（二次调用零请求）、全链
- *     失败返回 undefined 且不写缓存。
+ *   - resolveDestinationCover：媒体库候选命中写缓存（二次调用零请求）、
+ *     全链失败返回 undefined 且不写缓存。
  *
  * fetch 全部替换为本地桩。
  */
@@ -27,6 +26,9 @@ process.env.TRAVEL_MEDIA_STORE_DIR = coverDir;
 
 const { destinationCoverStore } = await import(
   "../src/skills/travel-planning/travel-destination-cover-store.js"
+);
+const { travelMediaStore } = await import(
+  "../src/skills/travel-planning/travel-media-store.js"
 );
 const { PlanningService } = await import(
   "../src/skills/travel-planning/travel-planning-service.js"
@@ -62,10 +64,15 @@ const service = new PlanningService();
 const resolveCoverOn = (
   svc: PlanningService,
   dest: string,
+  attractionNames: string[] = [],
 ): Promise<string | undefined> =>
   (svc as unknown as {
-    resolveDestinationCover(d: string): Promise<string | undefined>;
-  }).resolveDestinationCover(dest, { latitude: 30.25, longitude: 120.17 });
+    resolveDestinationCover(
+      d: string,
+      c: { latitude: number; longitude: number },
+      names: string[],
+    ): Promise<string | undefined>;
+  }).resolveDestinationCover(dest, { latitude: 30.25, longitude: 120.17 }, attractionNames);
 
 // ==================== 封面缓存库 ====================
 
@@ -102,10 +109,15 @@ describe("destinationCoverStore (封面缓存)", () => {
 // ==================== 封面解析主链 ====================
 
 describe("resolveDestinationCover (解析主链)", () => {
-  it("端口候选命中：封面入库并返回（维基家族退役后唯一外源是搜索端口）", async () => {
-    const portService = new PlanningService(undefined, {
-      searchImages: async () => ["https://cdn.example.com/hangzhou-panorama.jpg"],
-    });
+  it("媒体库官图命中：封面入库并返回（旅游卡片不再用图搜端口）", async () => {
+    const dest = "杭州封面媒体库测试";
+    travelMediaStore.addImage(
+      "attraction",
+      "西湖媒体库测试",
+      { url: "https://cdn.example.com/hangzhou-panorama.jpg", source: "curated" },
+      { latitude: 30.25, longitude: 120.17 },
+      dest,
+    );
     installStub(async (url) => {
       if (url.startsWith("https://cdn.example.com/")) {
         // 远端图下载失败 → saveRemoteAsset 返回 null，按原始 URL 入库
@@ -113,15 +125,16 @@ describe("resolveDestinationCover (解析主链)", () => {
       }
       throw new Error(`不应发起其它请求: ${url}`);
     });
-    const url = await resolveCoverOn(portService, "杭州封面端口测试");
+    const svc = new PlanningService();
+    const url = await resolveCoverOn(svc, dest, ["西湖媒体库测试"]);
     assert.equal(url, "https://cdn.example.com/hangzhou-panorama.jpg");
-    assert.equal(destinationCoverStore.get("杭州封面端口测试")?.url, url);
+    assert.equal(destinationCoverStore.get(dest)?.url, url);
 
     // 二次调用零网络：图库已入库，直接本地挑图
     installStub(async (url) => {
       throw new Error(`缓存命中不应再发请求: ${url}`);
     });
-    assert.equal(await resolveCoverOn(portService, "杭州封面端口测试"), url);
+    assert.equal(await resolveCoverOn(svc, dest, ["西湖媒体库测试"]), url);
   });
 
   it("全链未命中：返回 undefined 且不写缓存（诚实降级，不放不符图）", async () => {

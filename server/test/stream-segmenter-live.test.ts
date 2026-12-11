@@ -272,6 +272,22 @@ test("分泡：泡数封顶，超出内容以 continue 并入末泡", async () =
   assert.ok(bubbles[2].text.includes("第三句"), "超出内容并入末泡");
 });
 
+test("分泡：默认不封顶——长回复全部独立成泡，不再在第 4 泡合并剩余内容（2026-12-11 用户定稿）", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  const lines = [1, 2, 3, 4, 5, 6].map(
+    (i) => `第${i}条消息内容足够长可以单独成泡。`,
+  );
+  seg.feed(lines.join("\n"));
+  await seg.chain;
+  await seg.flushFinal();
+  assert.equal(bubbles.length, 6, `应 6 个独立泡（实际 ${bubbles.length}）`);
+  assert.ok(
+    bubbles.every((b) => b.bubble === "new"),
+    "全部为 new 泡，不得出现 continue 合并末泡",
+  );
+  assert.deepEqual(bubbles.map((b) => b.text), lines);
+});
+
 test("分泡：泡间停顿真实生效且只发生在泡与泡之间", async () => {
   const { seg, bubbles } = createBubbleRecorder({
     bubbleGapMinMs: 40,

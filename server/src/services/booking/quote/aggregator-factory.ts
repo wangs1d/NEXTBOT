@@ -1,5 +1,5 @@
 /**
- * 报价聚合器工厂：组装默认源集（local 保底 + 飞猪 FlyAI 实时源 + 可选浏览器代查源）。
+ * 报价聚合器工厂：组装默认源集（local 保底 + 飞猪 FlyAI 酒店/机票/火车票实时源 + 可选浏览器代查源）。
  *
  * bootstrap 调用一次，注入 TravelTicketProvider。源可用性由各自 fetch 内部判定
  * （flyai CLI 未装 / Playwright 未装都如实返回错误，聚合器如实汇总），故这里无条件挂载。
@@ -12,6 +12,7 @@ import { LocalQuoteSource } from "./local-quote-source.js";
 import {
   createFlyAiHotelSource,
   createFlyAiFlightSource,
+  createFlyAiTrainSource,
   createDefaultFlyAiRunner,
   type FlyAiRunner,
 } from "./flyai-quote-source.js";
@@ -39,6 +40,7 @@ export function buildDefaultQuoteSources(deps: BuildQuoteAggregatorDeps): QuoteS
     new LocalQuoteSource(),
     createFlyAiHotelSource(flyai),
     createFlyAiFlightSource(flyai),
+    createFlyAiTrainSource(flyai),
   ];
   if (deps.browserRunner) sources.push(createCtripFlightSource(deps.browserRunner));
   if (deps.sharedBrowserRunner) {

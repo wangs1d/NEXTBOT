@@ -85,7 +85,9 @@ export function diagnoseRegisteredCardPayload(
 ): string | null {
   if (!payload || typeof payload !== "object") return "payload 缺失";
   const cardType = payload.cardType;
-  if (typeof cardType !== "string" || !cardType.trim()) return "cardType 缺失或非字符串";
+  // 空串是通用列表卡的既定协议（客户端 cardType 为空走通用卡），不是缺陷；
+  // 只有「缺失 / 非字符串」才拒绝，避免把酒店/票务报价卡静默丢掉。
+  if (typeof cardType !== "string") return "cardType 缺失或非字符串";
   if (!Array.isArray(payload.items) || payload.items.length === 0) return "items 缺失或为空";
   return null;
 }

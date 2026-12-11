@@ -5,7 +5,7 @@
  * 被本项目 agent 直接接管：用户表达出行需求时，agent 调用以下 skill 完成规划。
  *
  * 能力组：
- *   - travel.plan-itinerary   主入口：生成完整行程（按天拆分景点/酒店/餐厅/交通/价格）
+ *   - travel.plan-itinerary   主入口：生成完整行程（按天拆分景点/酒店/交通/价格，餐饮不进行程）
  *   - travel.search-poi       浏览目的地 POI（景点/酒店/餐厅）
  *   - travel.destination-info 目的地实用信息（签证/货币/最佳季节/应急等）
  *   - travel.compute-route    两点间交通计算
@@ -22,7 +22,13 @@ import { travelPlanStore, type StoredTravelPlan } from "./travel-plan-store.js";
 
 import { extractDays, extractOrigin } from "./intent-parser.js";
 import { resolveActorId } from "../../agent/actor-id.js";
-import { resolveOriginFromContext, resolveOriginPointFromContext } from "./travel-origin.js";
+import { resolveOriginFromContext, resolveOriginFromLocation, resolveOriginPointFromContext } from "./travel-origin.js";
+import {
+  decideOrigin,
+  loadTravelContext,
+  mergeTravelContext,
+  saveTravelContext,
+} from "./travel-context.js";
 import { estimateTravelTime, type TravelModeHint } from "../../services/route-duration-service.js";
 import {
   pricingService,
@@ -331,14 +337,15 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       version: "1.0.0",
       displayName: "生成旅游行程规划",
       description:
-        "根据用户的目的地、天数与偏好生成完整结构化行程：按天拆分景点/酒店/餐厅，含时间安排、交通衔接、建议游览时长、小贴士、预订提示与价格汇总。" +
-        "【强制调用】凡回复要给出具体行程安排（按天/按时段列景点、交通、餐厅的表格或清单），必须先调用本工具生成行程卡，" +
+        "根据用户的目的地、天数与偏好生成完整结构化行程：按天拆分景点/酒店（餐饮不进行程，吃由专门的美食卡承接），含时间安排、交通衔接、建议游览时长、小贴士、预订提示与价格汇总。" +
+        "【流程第二段】本工具是「规划行程」技能的第二段：用户还没在本轮对话里完成景点/住宿选择时，先调用 travel.destination-guide 出可勾选的选择卡并等待回传，本轮不要调用本工具、不要直接生成最终行程（用户明确说「不用挑、直接排」或已经在上一轮勾选回传时除外）。" +
+        "【强制调用】凡回复要给出具体行程安排（按天/按时段列景点、交通的表格或清单），必须先调用本工具生成行程卡，" +
         "严禁不调工具自己手写逐日行程——系统会把结构化行程卡附在回复末尾（可点开看地图与逐日明细），手写文本没有这张卡。" +
         "触发表达包括但不限于「帮我规划去X的行程」「去X玩几天怎么安排」「X旅游攻略」「X自由行」「周末附近游玩」「十一去北京玩有什么攻略」「去大理玩三天怎么安排」「带娃去哪玩」；" +
         "规划对话进行中用户只回复目的地名称（如单独发「兴义」）或天数/偏好时，同样视为规划请求，必须调用。" +
-        "travel.destination-guide 产出的景点/酒店/餐厅候选可直接作为 wishlist/foodWishlist/stayWishlist 传入本工具；用户已在对话里点名的清单无需再走候选。天数（days）是本工具的必需前提：用户没给、也无法从需求里解析出来时，本工具会返回需要确认的缺口（不自行假定天数），拿到答案后再调用。参数：input 为自然语言需求（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination 可显式指定目的地；days 指定天数；preferences 为偏好标签数组。" +
-        "用户点名了具体地方或餐厅/酒店时，务必同时用 wishlist / foodWishlist / stayWishlist 传入名字数组——工具会保证点名点排进日程" +
-        "（候选池没有的会定向补搜，补不到会在回执里如实标注）；说了出发地/出发日期/同行人/住宿落位（靠海·近机场·近车站·近某景点·市中心）" +
+        "travel.destination-guide 产出的景点/住宿候选可直接作为 wishlist/stayWishlist 传入本工具；用户已在对话里点名的清单无需再走候选。天数（days）是本工具的必需前提：用户没给、也无法从需求里解析出来时，本工具会返回需要确认的缺口（不自行假定天数），拿到答案后再调用。参数：input 为自然语言需求（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination 可显式指定目的地；days 指定天数；preferences 为偏好标签数组。" +
+        "用户点名了具体景点或酒店时，务必同时用 wishlist / stayWishlist 传入名字数组——工具会保证点名点排进日程" +
+        "（候选池没有的会定向补搜，补不到会在回执里如实标注）；餐饮不进行程，foodWishlist 参数仍接收但不排程，用户问吃的时候说明会另出专门的美食卡；说了出发地/出发日期/同行人/住宿落位（靠海·近机场·近车站·近某景点·市中心）" +
         "时，用 origin / startDate / party / hotelFocus(+hotelFocusRef) 显式传入，别只写在 input 里靠正则猜。" +
         "用户没说出发地时，服务端按用户实时定位补默认出发地并在回执里标注「按定位」（无直飞时自动给枢纽转机方案并标注经停）。出发地属于可后补信息，不必因它阻塞规划；仅当用户主动想改/追问出发地时才与其确认。" +
         "若 input 已含目的地/天数/偏好则无需重复传参。生成后可配合 travel.destination-info 补充签证/货币等实用信息。" +
@@ -355,10 +362,11 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         { name: "startDate", type: "string", required: false, description: "出发日 YYYY-MM-DD；未传按今天起排" },
         { name: "party", type: "string", required: false, enum: ["solo", "solo_female", "couple", "family", "friends"], description: "同行人构成（安全/节奏/住宿取向的判据）" },
         { name: "wishlist", type: "array", required: false, description: "用户点名的景点（必须排进日程；候选池没有的会自动定向补搜，补不到在回执里如实标注）" },
-        { name: "foodWishlist", type: "array", required: false, description: "用户点名的餐厅（排进对应餐次）" },
+        { name: "foodWishlist", type: "array", required: false, description: "用户点名的餐厅（兼容入参；行程不含餐饮，仅记录，不排程）" },
         { name: "stayWishlist", type: "array", required: false, description: "用户点名的酒店/民宿（排序置顶 + 定向补搜；种草卡勾选回传）" },
         { name: "hotelFocus", type: "string", required: false, enum: ["seaside", "airport", "station", "attraction", "downtown"], description: "住宿落位诉求：靠海/近机场/近车站/近某景点/市中心" },
         { name: "hotelFocusRef", type: "string", required: false, description: "hotelFocus=attraction 时的参照景点名" },
+        { name: "region", type: "string", required: false, enum: ["domestic", "overseas"], description: "目的地属于国内还是境外。你能从用户目的地直接判断时显式传入（如 马尔代夫=overseas、成都=domestic）；缺省由地名解析决定，解析结果优先于本参数" },
       ],
       outputSchema: {
         ok: "是否成功",
@@ -428,11 +436,70 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         // 城市作默认出发地（简报卡如实标「按定位」），不再反问「从哪个城市出发」。
         // 用户定位在兴义这类无直飞城市时，计价层会自动给枢纽转机方案。
         const slots = planSlotsFromToolInput(input);
+        const regionRaw = typeof input.region === "string" ? input.region.trim() : "";
+        const region = (["domestic", "overseas"] as const).find((r) => r === regionRaw);
         let originRegion: string | undefined;
-        if (!slots.origin && !extractOrigin(rawInput, destName)) {
+        // 写回单一事实源时沿用来路：定位兜底不能被下一轮改标成「用户确认」
+        let originSourceForSave: "user" | "located" | undefined;
+        // 出发地的单一事实源（2026-12-11 根修，兴义↔新沂事故）：本轮输入与已确认/
+        // 定位出发地冲突时，不由模型悄悄改口，先出确认卡。语音输入把同音城市转写错
+        // （兴义→新沂）时，这里就是唯一能拦住「前后两轮各说一个城市」的闸口。
+        const ctxActor = resolveActorId(execContext);
+        const travelCtxState = loadTravelContext(ctxActor, execContext?.sessionId);
+        const statedOrigin = slots.origin ?? extractOrigin(rawInput, destName);
+        // 只在本轮已给出出发地时才读一次定位（定位缓存命中零网络，且不主动要 GPS——
+        // 用户既已明说，就不该为核对多等 12s；缓存缺失则跳过冲突核对）。
+        let locatedCity: string | undefined;
+        let locatedRegion: string | undefined;
+        if (statedOrigin) {
+          const loc = execContext?.clientLocation ?? execContext?.getLastKnownLocation?.();
+          if (loc) {
+            const resolved = await resolveOriginFromLocation(loc).catch(() => null);
+            locatedCity = resolved?.city;
+            locatedRegion = resolved?.region;
+          }
+        }
+        const decision = decideOrigin({
+          state: travelCtxState,
+          stated: statedOrigin,
+          located: locatedCity,
+        });
+        if (decision.kind === "confirm") {
+          saveTravelContext(ctxActor, execContext?.sessionId, {
+            ...(travelCtxState ?? { updatedAt: 0 }),
+            pendingOrigin: { proposed: decision.proposed, existing: decision.existing, at: Date.now() },
+          });
+          return {
+            ok: false,
+            needInput: [
+              {
+                key: "origin",
+                title: `从${decision.existing}还是${decision.proposed}出发？`,
+                hint: `已确认/定位在${decision.existing}；你说的${decision.proposed}是另一个城市，确认一下再排`,
+                options: [
+                  { value: decision.existing, label: decision.existing },
+                  { value: decision.proposed, label: decision.proposed },
+                ],
+              },
+            ],
+            error:
+              `出发地冲突：已确认/定位在${decision.existing}，本轮输入是${decision.proposed}。` +
+              "先用确认卡问清用户按哪个出发，拿到答复后再调用本工具；不要自行替换城市。",
+          };
+        }
+        if (decision.kind === "resolved") {
+          slots.origin = decision.origin;
+          originSourceForSave = decision.source;
+          saveTravelContext(ctxActor, execContext?.sessionId, decision.state);
+          if (decision.source === "located") {
+            originRegion = locatedRegion || undefined;
+            console.log(`[travel.plan-itinerary] 出发地按定位兜底：${decision.origin}（${originRegion || "未知省份"}）`);
+          }
+        } else if (!statedOrigin) {
           const located = await resolveOriginFromContext(execContext);
           if (located) {
             slots.origin = located.city;
+            originSourceForSave = "located";
             originRegion = located.region || undefined;
             console.log(`[travel.plan-itinerary] 出发地按定位兜底：${located.city}（${located.region || "未知省份"}）`);
           }
@@ -453,6 +520,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           destination: destName,
           days: typeof input.days === "number" && input.days > 0 ? input.days : undefined,
           preferences: mergedPrefs.length > 0 ? mergedPrefs : undefined,
+          ...(region ? { region } : {}),
           ...(avoidCoverUrls.length > 0 ? { avoidCoverUrls } : {}),
           // 规划主线 F0：结构化槽位（模型从对话里对齐/简报卡回传），优先级高于原文正则
           ...slots,
@@ -465,6 +533,16 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
             profileHints.persona)
             ? { profileHints }
             : {}),
+        });
+        // 行程生成成功 = 出发地/目的地/日期已定：写回单一事实源，后续轮次和
+        // system prompt 状态块读同一份，模型不再从定位/记忆/旧话里重新拼。
+        mergeTravelContext(ctxActor, execContext?.sessionId, {
+          ...(slots.origin ? { origin: slots.origin, originSource: originSourceForSave ?? "user" } : {}),
+          destination: result.destination,
+          ...(result.startDate ? { startDate: result.startDate } : {}),
+          ...(result.endDate ? { endDate: result.endDate } : {}),
+          days: result.days.length,
+          clearPendingOrigin: true,
         });
         const quality = typeof result.dataQuality === "string" ? result.dataQuality : "real";
         // 写入结构化行程数据桥：travel_itinerary 卡前端可直接消费，无需文本正则
@@ -489,7 +567,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           // 旅行人格分型徽章（travel 双端③）：有分型才透传，前端无值隐藏
           ...(result.preferences?.persona ? { persona: result.preferences.persona } : {}),
           days: mapDaysToStored(result.days),
-          // 候选 POI 池：全量酒店/餐厅/景点摘要（含未排入日程的备选），前端地图一并展示
+          // 候选 POI 池：景点/酒店摘要（含未排入日程的备选），前端地图一并展示
           pois: mapPoisToStored(result.pois),
         });
         // 冷层落盘：完整明细按 planId 持久化，供跨轮/跨重启的 travel.get-itinerary
@@ -634,7 +712,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       description:
         "规划前给用户出「种草选择卡」：景点/住宿两类候选，条数按游玩天数动态（每天 2 条 + 4 条多样化冗余位，1~6 天及以上对应 6~16 条），景点段热门优先置顶、尾部只补 ≤4 条小众分散项（按商圈与位置错开的好玩但没那么热门的选项），住宿按评分取前列，每条带实拍图（本地媒体库缓存，未命中自动抓取）与推荐度（评分换算）。" +
         "候选已按用户画像个性化（收藏置顶、「不感兴趣」负反馈降权、出片/体验向加分），不同用户看到的不一样的榜单。" +
-        "【规划前第一卡】用户表达开放出行意图（「我想去大理玩」「想去成都耍」这类没带具体清单的想法）时必须先调本工具，不要直接生成行程——把候选整理成可勾选的种草选择卡（系统自动附卡），用户确认后再调 travel.plan-itinerary。用户已点名具体清单（「去大理玩洱海和喜洲」）或明确要求直接出行程时才跳过本工具。" +
+        "【流程第一卡】只要用户要你做行程规划（「帮我规划去成都五天」「三亚4天想挑热门景点」「我想去大理玩」等，有没有「规划」这个词都算），本工具就是流程第一步：先出可勾选的种草选择卡（系统自动附卡），等用户勾选回传后再调 travel.plan-itinerary。用户点名了部分景点也照常出卡，其余候选仍可挑；只有当用户明确说「不用挑、直接排」时才跳过。本卡出完即停，禁止同一轮接着生成最终行程。" +
         "用户选定后：选中的景点传 travel.plan-itinerary 的 wishlist、住宿传 stayWishlist，再生成正式行程。" +
         "餐饮不在候选里（吃由用户自己在地图上决定）。" +
         "用户不想挑就按返回数组的既有顺序代选并说明一句，不要反复追问。候选与实拍图来自真实地点库与图库抓取，不是榜单编造；每行的 metrics 只放真实取到的数（评分/报价/距离），拿不到就没有这条。",
@@ -653,6 +731,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
             "用户原话里的住宿落位诉求：seaside/airport/station/attraction/downtown（如「住得离洱海近点」=attraction+洱海）。传了才按离参照点重排住宿段。",
         },
         { name: "hotelFocusRef", type: "string", required: false, description: "落位参照点名称（hotelFocus=attraction 时必填）" },
+        { name: "region", type: "string", required: false, enum: ["domestic", "overseas"], description: "目的地属于国内还是境外。你能从用户目的地直接判断时显式传入（如 马尔代夫=overseas、成都=domestic）；缺省由地名解析决定，解析结果优先于本参数" },
       ],
       outputSchema: {
         ok: "是否成功",
@@ -680,8 +759,11 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         // 画像静默注入（与 plan-itinerary 同源）：负反馈降权、出片/体验向加分，
         // 让「选一选」按用户情况个性化；查不到画像就不传，卡面退回热门序。
         const profileHints = getUserTravelProfile?.(execContext?.sessionId);
+        const regionRaw = typeof input.region === "string" ? input.region.trim() : "";
+        const region = (["domestic", "overseas"] as const).find((r) => r === regionRaw);
         const g = await travelPlanningService.buildDestinationGuide(destination, per, {
           ...(days ? { days } : {}),
+          ...(region ? { region } : {}),
           ...(hotelFocus ? { hotelFocus } : {}),
           ...(hotelFocus && typeof input.hotelFocusRef === "string"
             ? { hotelFocusRef: input.hotelFocusRef.trim() }
@@ -1021,9 +1103,9 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       displayName: "编辑已有行程",
       description:
         "对已生成的行程做单条目修改，支持四种动作：" +
-        "add（添加条目，如「第二天帮我加个博物馆」「把这家餐厅加到晚餐」，按名称/关键词定位 POI 后插入并重排当天时间）、" +
+        "add（添加条目，如「第二天帮我加个博物馆」，按名称/关键词定位 POI 后插入并重排当天时间；行程不含餐饮，不能添加餐厅）、" +
         "remove（删除条目，如「第二天太赶了去掉一个景点」）、" +
-        "replace（同类替换条目，可带意见，如「这个餐厅换成安静点的」，按坐标找同类替代并重新计价）、" +
+        "replace（同类替换条目，可带意见，如「这个景点换成安静点的」，按坐标找同类替代并重新计价）、" +
         "update（修改名称/时间/地址等字段）。" +
         "定位参数 day/item 均从 1 起，可用 travel.get-itinerary 的 days[].day 与 items[].index。" +
         "version 建议传上一次回执中的行程版本号：若行程刚被用户在面板上改过会返回冲突错误，此时应告知用户。" +
@@ -1036,7 +1118,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         { name: "action", type: "string", required: true, enum: ["add", "remove", "replace", "update"], description: "动作：add=添加 / remove=删除 / replace=同类替换 / update=修改字段" },
         { name: "day", type: "number", required: true, description: "天序号（1 起，对应 get-itinerary 的 day）" },
         { name: "item", type: "number", required: false, description: "条目序号（1 起，add 不需要；其余动作为必填，对应 get-itinerary 的 items[].index）" },
-        { name: "type", type: "string", required: false, enum: ["attraction", "hotel", "restaurant"], description: "add 时的条目类型（景点/酒店/餐厅）" },
+        { name: "type", type: "string", required: false, enum: ["attraction", "hotel"], description: "add 时的条目类型（景点/酒店）" },
         { name: "name", type: "string", required: false, description: "add 时的地点名称或关键词（如「博物馆」「海底捞」），引擎自动定位 POI" },
         { name: "version", type: "number", required: false, description: "乐观锁版本号：传本次会话中见到的行程 version（规划/get-itinerary/编辑回执均返回），不一致时返回冲突错误" },
         { name: "comment", type: "string", required: false, description: "replace 时的替换意见（如「想要海景」「安静一点」）" },
@@ -1092,15 +1174,18 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           return { ok: false, error: `定位失败：行程只有 ${plan.days.length} 天，没有第 ${dayIdx + 1} 天` };
         }
         const type = typeof input.type === "string" ? input.type.trim() : "";
-        if (!(["attraction", "hotel", "restaurant"] as const).includes(type as "attraction")) {
-          return { ok: false, error: "add 需要有效参数 type：attraction/hotel/restaurant" };
+        if (type === "restaurant") {
+          return { ok: false, error: "行程不含餐饮，不能添加餐厅条目", hint: "餐饮由专门的美食卡承接；行程里只排景点/酒店" };
+        }
+        if (!(["attraction", "hotel"] as const).includes(type as "attraction")) {
+          return { ok: false, error: "add 需要有效参数 type：attraction/hotel" };
         }
         const nameOrKeyword = typeof input.name === "string" ? input.name.trim() : "";
         if (!nameOrKeyword) {
-          return { ok: false, error: "add 需要有效参数 name：地点名称或关键词（如「博物馆」「海底捞」）" };
+          return { ok: false, error: "add 需要有效参数 name：地点名称或关键词（如「博物馆」「市中心酒店」）" };
         }
-        const poiType = type as "attraction" | "hotel" | "restaurant";
-        const typeLabel = poiType === "attraction" ? "景点" : poiType === "hotel" ? "酒店" : "餐厅";
+        const poiType = type as "attraction" | "hotel";
+        const typeLabel = poiType === "attraction" ? "景点" : "酒店";
         let candidates: Awaited<ReturnType<typeof travelPlanningService.searchPois>> = [];
         try {
           candidates = await travelPlanningService.searchPois(plan.destination, poiType, nameOrKeyword, 5);
@@ -1128,7 +1213,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         day.items.push({
           type: poiType,
           name: poi.name,
-          // 占位时刻：局部重排会按新坐标与当天时钟重算（追加的餐厅按晚餐锚定）
+          // 占位时刻：局部重排会按新坐标与当天时钟重算
           startTime: "19:00",
           latitude: poi.latitude,
           longitude: poi.longitude,
@@ -1170,11 +1255,11 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           }
         } else if (action === "replace") {
           const comment = typeof input.comment === "string" ? input.comment.trim() : "";
-          if (!(["attraction", "hotel", "restaurant"] as const).includes(item.type as "attraction")) {
+          if (!(["attraction", "hotel"] as const).includes(item.type as "attraction")) {
             return { ok: false, error: `该条目类型（${item.type}）不支持替换` };
           }
           const poi = await travelPlanningService.findAlternativePoi(
-            item.type as "attraction" | "hotel" | "restaurant",
+            item.type as "attraction" | "hotel",
             item.latitude,
             item.longitude,
             item.name,
@@ -1183,7 +1268,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           if (!poi) {
             return { ok: false, error: "未找到可替换的同类地点（附近搜索无结果），可稍后重试或改用 update 直接修改" };
           }
-          const type = item.type as "attraction" | "hotel" | "restaurant";
+          const type = item.type as "attraction" | "hotel";
           const quote = quoteByType(pricingService, poi.name, poi.tags || [], type, plan.destination);
           day!.items[itemIdx] = {
             ...item,

@@ -1666,6 +1666,17 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           if (typeof actPl.userId === "string" && actPl.userId.trim()) {
             userMessagePayload.userId = actPl.userId.trim();
           }
+          // 卡片可声明「回传轮继续强制的技能」（如旅游种草卡确认后必须继续
+          // travel.plan-itinerary）：点按钮产生的消息没有输入区胶囊，不带上
+          // 强制项就会退化成手写行程，且确定性补卡因本轮未点名而不触发。
+          const carriedForcedSkills = Array.isArray(actionPayload.forcedSkills)
+            ? actionPayload.forcedSkills
+                .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+                .map((s) => s.trim())
+            : [];
+          if (carriedForcedSkills.length > 0) {
+            userMessagePayload.forcedSkills = carriedForcedSkills;
+          }
           // 在 payload 中标记「来源是卡片按钮」,供下游 handler / 记忆 / 审计使用。
           userMessagePayload.cardAction = {
             cardId,

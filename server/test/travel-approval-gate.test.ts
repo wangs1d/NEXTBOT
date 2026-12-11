@@ -8,8 +8,8 @@ import path from "node:path";
  * 满意门（travel 主线 F5，预订后置）。
  *
  * 用户拍板的顺序是「规划好 → 用户满意 → 才谈预订」。这条顺序不能只写在
- * 提示词里靠模型自觉：拦点放在预订工具入口，定稿放在显式动作上，
- * 于是「刚排完就顺手下单」会被工具层拒绝，而不是靠运气。
+ * 提示词里靠模型自觉：拦点放在**下单**工具入口（只读报价放行，2026-12-11 收窄），
+ * 定稿放在显式动作上，于是「刚排完就顺手下单」会被工具层拒绝，而不是靠运气。
  */
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "travel-approval-test-"));
@@ -21,7 +21,7 @@ const CTX = { userId: TEST_ACTOR, sessionId: TEST_ACTOR } as never;
 const { travelPlanStore } = await import(
   "../src/skills/travel-planning/travel-plan-store.js"
 );
-const { satisfactionGate } = await import(
+const { satisfactionGate, createTravelSearchHandler } = await import(
   "../src/tools/capability-modules/travel-booking/handlers.js"
 );
 const { createTravelPlanningBuiltinSkills } = await import(
@@ -74,7 +74,7 @@ test("没规划过这个城市：预订照走，不拦（满意门不是无差�
   assert.equal(satisfactionGate({ type: "hotel", city: "拉萨" }, CTX), null);
 });
 
-test("刚规划过且没定稿：报价与下单一起拦下，并点名定稿工具", () => {
+test("刚规划过且没定稿：满意门判定给出待确认回执，下单入口消费它", () => {
   savePlan("plan-gate-1", "西昌");
   const gate = satisfactionGate({ type: "hotel", city: "西昌", checkInDate: "2026-11-02" }, CTX);
   assert.ok(gate);
@@ -93,6 +93,22 @@ test("刚规划过且没定稿：报价与下单一起拦下，并点名定稿�
     CTX,
   );
   assert.equal(bookGate?.needApproval, true);
+});
+
+test("只读报价不受满意门限制：刚规划过也先出实价，拦点只在下单", async () => {
+  savePlan("plan-gate-search", "康定");
+  let searched = 0;
+  const handler = createTravelSearchHandler({
+    search: async () => {
+      searched += 1;
+      return { ok: true, summary: "报价结果" };
+    },
+  } as never);
+  const out = (await handler({ type: "hotel", city: "康定", checkInDate: "2026-11-02" }, CTX)) as {
+    ok?: boolean;
+  };
+  assert.equal(out.ok, true);
+  assert.equal(searched, 1, "search 应直通报价服务，不经过满意门");
 });
 
 test("酒店没填 city 时用 to 兜底判定（目的地就是 to）", () => {

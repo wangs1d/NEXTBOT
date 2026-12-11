@@ -2127,6 +2127,10 @@ if (route.plane === "task") {
       const forcedSkillTools = (() => {
         const wanted = new Set(ctx.forcedSkills ?? []);
         if (wanted.size === 0) return [] as ChatCompletionTool[];
+        // 旅游规划是两段式：第一段由 travel.destination-guide 出景点/住宿选择卡。
+        // 点名 plan-itinerary 时若不把 guide 一起放进可见集，指令要求它调用一个
+        // 模型手里没有的工具，模型只能跳过工具手写行程（2026-12-11 真机）。
+        if (wanted.has("travel.plan-itinerary")) wanted.add("travel.destination-guide");
         return corpusLane.filter(
           (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
         );

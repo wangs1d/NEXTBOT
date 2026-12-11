@@ -121,6 +121,7 @@ export function normalizeReplyCardLayout(text: string): string {
   const genericCards: string[] = [];
   const reminderCards: string[] = [];
   const travelCards: string[] = [];
+  const hotelSelectCards: string[] = [];
   const briefCards: string[] = [];
   let cursor = 0;
   while (true) {
@@ -142,6 +143,10 @@ export function normalizeReplyCardLayout(text: string): string {
     if (!card || typeof card !== "object" || Array.isArray(card)) return source;
     if ((card as Record<string, unknown>).cardType === "travel_itinerary") {
       travelCards.push(rawBlock);
+    } else if ((card as Record<string, unknown>).cardType === "travel_hotel_select") {
+      // 住宿选择卡紧跟行程卡（用户定稿顺序：行程 → 选酒店），
+      // 落到 genericCards 会被提到正文前，变成先出卡再说话。
+      hotelSelectCards.push(rawBlock);
     } else if ((card as Record<string, unknown>).cardType === "reminder_confirm") {
       // 提醒确认卡是「对话说完之后的凭据」（2026-11-07 定稿）：走 genericCards
       // 会被提到正文前，变成先出卡再说话，与参考图和用户拍板相反。
@@ -156,9 +161,20 @@ export function normalizeReplyCardLayout(text: string): string {
   }
   const tail = source.slice(cursor).trim();
   if (tail) proseSegments.push(tail);
-  if (genericCards.length + reminderCards.length + travelCards.length + briefCards.length === 0) return source;
+  if (genericCards.length + reminderCards.length + travelCards.length + hotelSelectCards.length + briefCards.length === 0) {
+    return source;
+  }
 
-  return [...genericCards, ...proseSegments, ...reminderCards, ...travelCards, ...briefCards].join("\n\n").trim();
+  return [
+    ...genericCards,
+    ...proseSegments,
+    ...reminderCards,
+    ...travelCards,
+    ...hotelSelectCards,
+    ...briefCards,
+  ]
+    .join("\n\n")
+    .trim();
 }
 
 /**

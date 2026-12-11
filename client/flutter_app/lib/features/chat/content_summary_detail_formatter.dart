@@ -83,6 +83,21 @@ MarkdownTableCellData parseMarkdownTableCell(String raw) {
   );
 }
 
+/// 列宽测量用的纯文本：剥掉行内 markdown 记号（加粗/链接/代码等），
+/// 只保留用户实际会看到的字符宽度。
+String _plainTableText(String raw) {
+  String text = raw;
+  text = text.replaceAllMapped(
+    RegExp(r"!?\[([^\]]*)\]\([^)]*\)"),
+    (Match m) => m.group(1) ?? "",
+  );
+  text = text.replaceAll(RegExp(r"\*\*(.+?)\*\*"), r"$1");
+  text = text.replaceAll(RegExp(r"~~(.+?)~~"), r"$1");
+  text = text.replaceAll(RegExp(r"`([^`]+)`"), r"$1");
+  text = text.replaceAll(RegExp(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"), r"$1");
+  return text.trim();
+}
+
 /// 内容区分隔线（HR / 导语后分隔）的唯一来源。
 /// 此前 HR、导语后、dividerTheme 三处三种透明度/粗细，同屏不一致。
 Widget buildContentDivider(ColorScheme cs) {
@@ -1072,6 +1087,21 @@ class _BlockquoteWidget extends StatelessWidget {
   }
 }
 
+/// 表格网格中已落位的单元格：起始列、跨列跨度与所在行的样式归属。
+class _PlacedTableCell {
+  const _PlacedTableCell({
+    required this.colIndex,
+    required this.cell,
+    required this.isHeader,
+    required this.isLastRow,
+  });
+
+  final int colIndex;
+  final MarkdownTableCellData cell;
+  final bool isHeader;
+  final bool isLastRow;
+}
+
 class MarkdownTableWidget extends StatelessWidget {
   const MarkdownTableWidget({
     super.key,
@@ -1127,103 +1157,150 @@ class MarkdownTableWidget extends StatelessWidget {
     );
     // Cap columnCount to prevent unbounded layout overflow from malformed markdown tables.
     columnCount = columnCount.clamp(0, 20);
+    if (columnCount == 0) return const SizedBox.shrink();
 
     final List<List<bool>> occupied = List<List<bool>>.generate(
       allRows.length + 4,
       (_) => List<bool>.filled(columnCount + 4, false),
     );
 
-    final List<Widget> tableRows = <Widget>[];
-
+    // 第一遍：按网格落位（rowspan 占位、colspan 跨列），记录单元格起始列。
+    final List<List<_PlacedTableCell>> placedRows = <List<_PlacedTableCell>>[];
     for (int rowIndex = 0; rowIndex < allRows.length; rowIndex++) {
       final List<MarkdownTableCellData> row = allRows[rowIndex];
       final bool isHeader = headerCells != null && rowIndex == 0;
-      // 扁平表格：单元格不再画四周全框（相邻单元格双线叠印发闷），
-      // 只留横向分隔线；纵向靠列距与表头底色分区，外框由容器提供。
       final bool isLastRow = rowIndex == allRows.length - 1;
-      final List<Widget> cells = <Widget>[];
+      final List<_PlacedTableCell> placed = <_PlacedTableCell>[];
       int colIndex = 0;
-
       for (final MarkdownTableCellData cell in row) {
         while (colIndex < columnCount && occupied[rowIndex][colIndex]) {
           colIndex++;
         }
         if (colIndex >= columnCount) break;
-
-        if (cell.skip) {
-          continue;
-        }
-
+        if (cell.skip) continue;
         for (int r = 0; r < cell.rowspan; r++) {
           for (int c = 0; c < cell.colspan; c++) {
             occupied[rowIndex + r][colIndex + c] = true;
           }
         }
+        placed.add(_PlacedTableCell(
+          colIndex: colIndex,
+          cell: cell,
+          isHeader: isHeader,
+          isLastRow: isLastRow,
+        ));
+        colIndex += cell.colspan;
+      }
+      placedRows.add(placed);
+    }
 
-        // 表格正文在 bodySmall 基础上上调一档到 secondary（13），
-        // 12 在桌面端密度下偏小，阅读费劲。
-        final TextStyle cellStyle = textTheme.bodySmall!.copyWith(
+    // 表格正文在 bodySmall 基础上上调一档到 secondary（13），
+    // 12 在桌面端密度下偏小，阅读费劲。
+    TextStyle cellStyleFor(bool isHeader) => textTheme.bodySmall!.copyWith(
           fontSize: AppTypography.secondary,
           color: cs.onSurface,
           height: AppTypography.compactLineHeight,
           fontWeight: isHeader ? FontWeight.w700 : FontWeight.w400,
         );
 
-        cells.add(
-          Expanded(
-            flex: cell.colspan,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: isHeader
-                    ? cs.primaryContainer.withValues(alpha: 0.28)
-                    : null,
-                border: isLastRow
-                    ? null
-                    : Border(
-                        bottom: BorderSide(
-                          color: isHeader
-                              ? cs.primary.withValues(alpha: 0.35)
-                              : cs.outline.withValues(alpha: 0.14),
-                          width: isHeader ? 1.2 : 1,
-                        ),
-                      ),
-              ),
-              child: buildInlineMarkdownText(
-                cell.text,
-                isHeader ? cellStyle.copyWith(color: cs.primary) : cellStyle,
-                cs: cs,
-              ),
-            ),
-          ),
-        );
-
-        colIndex += cell.colspan;
-      }
-
-      tableRows.add(IntrinsicHeight(
-          child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: cells)));
-    }
-
-    // 一律压回容器宽内平铺（2026-10-12）：此前 maxWidth=列数*140，天气等
-    // 3-4 列数据表在手机端必然超宽 → 横向滑动才能看全。单元格文本自动
-    // 换行后表格恒与容器等宽，所有数据一屏展示；横向滚动仅保留为极端
-    // 场景（不可断行的长 token 溢出）的安全阀，正常内容不会触发。
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints box) {
         final double availableWidth =
             box.maxWidth.isFinite ? box.maxWidth : 280.0;
+
+        // 列宽按单元格内容量（单行文字宽 + 内边距，超宽时封顶换行）。
+        // 2026-12-11 用户定稿：表格内容超出卡宽时横向滑动查看，不再把
+        // 每一列压回屏宽导致单元格竖直膨胀；装得下时仍与卡宽齐平。
+        final double maxCellWidth = math.max(150.0, availableWidth * 0.45);
+        final TextScaler textScaler = MediaQuery.textScalerOf(context);
+        final List<double> columnWidths =
+            List<double>.filled(columnCount, 44.0);
+        for (final List<_PlacedTableCell> placedRow in placedRows) {
+          for (final _PlacedTableCell p in placedRow) {
+            final TextPainter painter = TextPainter(
+              text: TextSpan(
+                text: _plainTableText(p.cell.text),
+                style: cellStyleFor(p.isHeader),
+              ),
+              textDirection: TextDirection.ltr,
+              textScaler: textScaler,
+              maxLines: 1,
+            )..layout();
+            final double measured = painter.width + 20;
+            painter.dispose();
+            final double perColumn =
+                math.min(measured, maxCellWidth) / p.cell.colspan;
+            for (int c = p.colIndex; c < p.colIndex + p.cell.colspan; c++) {
+              if (perColumn > columnWidths[c]) columnWidths[c] = perColumn;
+            }
+          }
+        }
+        final double naturalWidth = columnWidths.fold<double>(
+          0.0,
+          (double acc, double width) => acc + width,
+        );
+        // 装得下 → 与卡宽齐平；装不下 → 保持内容列宽，横向滑动查看。
+        final double contentWidth =
+            naturalWidth > availableWidth ? naturalWidth : availableWidth;
+        final List<int> columnFlex = columnWidths
+            .map((double width) => math.max(1, (width * 10).round()))
+            .toList(growable: false);
+
+        final List<Widget> tableRows = <Widget>[];
+        for (final List<_PlacedTableCell> placedRow in placedRows) {
+          final List<Widget> cells = <Widget>[];
+          for (final _PlacedTableCell p in placedRow) {
+            int cellFlex = 0;
+            for (int c = p.colIndex; c < p.colIndex + p.cell.colspan; c++) {
+              cellFlex += columnFlex[c];
+            }
+            final TextStyle style = cellStyleFor(p.isHeader);
+            // 扁平表格：单元格不画四周全框（相邻双线叠印发闷），只留横向
+            // 分隔线；纵向靠列距与表头底色分区，外框由容器提供。
+            cells.add(
+              Expanded(
+                flex: cellFlex,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: p.isHeader
+                        ? cs.primaryContainer.withValues(alpha: 0.28)
+                        : null,
+                    border: p.isLastRow
+                        ? null
+                        : Border(
+                            bottom: BorderSide(
+                              color: p.isHeader
+                                  ? cs.primary.withValues(alpha: 0.35)
+                                  : cs.outline.withValues(alpha: 0.14),
+                              width: p.isHeader ? 1.2 : 1,
+                            ),
+                          ),
+                  ),
+                  child: buildInlineMarkdownText(
+                    p.cell.text,
+                    p.isHeader ? style.copyWith(color: cs.primary) : style,
+                    cs: cs,
+                  ),
+                ),
+              ),
+            );
+          }
+          tableRows.add(IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: cells,
+            ),
+          ));
+        }
+
         final Widget tableBody = ClipRRect(
           borderRadius: BorderRadius.circular(showCardHeader ? 0 : 10),
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: math.min(280.0, availableWidth),
-                maxWidth: availableWidth,
-              ),
+            child: SizedBox(
+              width: contentWidth,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: tableRows,

@@ -9,6 +9,8 @@
 /// 供调用方做「同文分泡是刻意形态、不互相吞并」的去重口径调整。
 library;
 
+import "dart:convert";
+
 import "../models/chat_models.dart";
 import "assistant_text_sanitizer.dart";
 
@@ -63,6 +65,24 @@ String extractCardMarkerBlocks(String text) {
       .join("\n\n");
 }
 
+/// 结构化卡数组（服务端中途推卡 summaryCard 之外的类型）→ 卡片标记块。
+///
+/// 历史回填只认正文标记/结构化字段；中途推卡（购物登录、支付扫码等）没有
+/// 正文标记，重装/重启后只能靠这里按原 card JSON 重建标记，交给既有渲染层。
+String cardMarkerBlocksFromCards(Object? rawCards) {
+  if (rawCards is! List<dynamic>) return "";
+  final List<String> blocks = <String>[];
+  for (final Object? raw in rawCards) {
+    if (raw is! Map) continue;
+    final Map<String, dynamic> card = Map<String, dynamic>.from(raw);
+    if (card.isEmpty) continue;
+    blocks.add(
+      "[AGENT_RESULT_CARD_START]\n${jsonEncode(card)}\n[AGENT_RESULT_CARD_END]",
+    );
+  }
+  return blocks.join("\n\n");
+}
+
 ParsedServerHistory parseServerHistoryMessages({
   required List<dynamic> raw,
   required String sessionKey,
@@ -108,6 +128,15 @@ ParsedServerHistory parseServerHistoryMessages({
             ?.whereType<Map<dynamic, dynamic>>()
             .map((Map<dynamic, dynamic> c) => Map<String, dynamic>.from(c))
             .toList();
+    // 摘要卡 / 中途推卡回填（2026-12-11 卡片历史统一）：服务端把出口的
+    // side-channel 卡随历史下发，重装/重启后与当轮形态一致。
+    final Map<String, dynamic>? summaryCard =
+        role == "assistant" && item["summaryCard"] is Map
+            ? Map<String, dynamic>.from(item["summaryCard"] as Map)
+            : null;
+    final String pushedCardMarkers = role == "assistant"
+        ? cardMarkerBlocksFromCards(item["pushedCards"])
+        : "";
     // 用户照片回填（2026-11-18）：服务端 WAL 透传本轮 userImageUrls，
     // 重装/换设备后按真实缩略图重建用户泡，替换旧的「配图 ×N」文案。
     final List<String> userImageUrls = role == "user"
@@ -136,9 +165,16 @@ ParsedServerHistory parseServerHistoryMessages({
     final bool hasPayload = role == "assistant"
         ? ((mediaCards?.isNotEmpty ?? false) ||
             hasEveningDigest ||
+            summaryCard != null ||
+            pushedCardMarkers.isNotEmpty ||
             bubblesText.isNotEmpty)
         : userImageUrls.isNotEmpty;
-    final String resolvedText = text.isNotEmpty ? text : bubblesText;
+    final String resolvedTextBase = text.isNotEmpty ? text : bubblesText;
+    final String resolvedText = pushedCardMarkers.isEmpty
+        ? resolvedTextBase
+        : (resolvedTextBase.isEmpty
+            ? pushedCardMarkers
+            : "$resolvedTextBase\n\n$pushedCardMarkers");
     if (resolvedText.isEmpty && !hasPayload) continue;
     final int attachmentCount = userImageUrls.isNotEmpty
         ? userImageUrls.length
@@ -149,8 +185,11 @@ ParsedServerHistory parseServerHistoryMessages({
     // assistantText 整段丢弃 →「当轮有天气卡、重开历史卡消失」。此处从
     // assistantText 提取卡标记块挂到末泡正文（与实时路径卡挂末泡同构），
     // 渲染层的标记解析会照常重建卡片。
-    final String cardMarkerBlocks =
-        role == "assistant" ? extractCardMarkerBlocks(text) : "";
+    final String cardMarkerBlocks = role == "assistant"
+        ? <String>[extractCardMarkerBlocks(text), pushedCardMarkers]
+            .where((String b) => b.isNotEmpty)
+            .join("\n\n")
+        : "";
     if (histBubbles != null && histBubbles.length > 1) {
       for (int j = 0; j < histBubbles.length; j++) {
         String bubbleText = stripAssistantProtocolFrames(
@@ -173,6 +212,7 @@ ParsedServerHistory parseServerHistoryMessages({
           timestamp: ts.add(Duration(milliseconds: j)),
           // 媒体卡挂末泡（与实时路径媒体挂在当前流式末泡同构）
           mediaCards: j == histBubbles.length - 1 ? mediaCards : null,
+          summaryCard: j == histBubbles.length - 1 ? summaryCard : null,
         ));
         fromBubbles.add(true);
         turnIndexOf.add(turnIndex);
@@ -191,6 +231,7 @@ ParsedServerHistory parseServerHistoryMessages({
           (mediaCards != null && mediaCards.isNotEmpty) ? mediaCards : null,
       contentType: hasEveningDigest ? "evening_digest" : "text",
       eveningDigest: eveningDigest,
+      summaryCard: summaryCard,
     ));
     fromBubbles.add(false);
     turnIndexOf.add(turnIndex);

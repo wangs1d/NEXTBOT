@@ -33,7 +33,7 @@ class TravelPalette {
   /// 次强调：酒店 / 成功 / 正向状态。
   final Color green;
 
-  /// 次强调：餐厅 / 价格 / 提醒。
+  /// 次强调：价格 / 提醒。
   final Color orange;
 
   /// 次强调：交通 / 信息。

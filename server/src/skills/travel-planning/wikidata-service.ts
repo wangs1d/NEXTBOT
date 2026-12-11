@@ -360,12 +360,18 @@ function parseGazetteerHit(
 /** QLever 限流冷却：命中 429 后 10 分钟内不再发起地名查询，避免打满共享预算 */
 let gazetteerCooldownUntil = 0;
 
+interface GazetteerFetchResult {
+  hit: PlaceGazetteerHit | null;
+  /** 服务侧不可用（429/HTTP 错误/网络异常）——与「查无此地」严格区分 */
+  unavailable: boolean;
+}
+
 async function fetchGazetteerLabel(
   label: string,
   lang: string,
   name: string,
-): Promise<PlaceGazetteerHit | null> {
-  if (Date.now() < gazetteerCooldownUntil) return null;
+): Promise<GazetteerFetchResult> {
+  if (Date.now() < gazetteerCooldownUntil) return { hit: null, unavailable: true };
   try {
     const res = await fetch(
       `${SPARQL_ENDPOINT}?format=json&query=${encodeURIComponent(buildGazetteerQuery(label, lang))}`,
@@ -376,34 +382,44 @@ async function fetchGazetteerLabel(
     );
     if (res.status === 429) {
       gazetteerCooldownUntil = Date.now() + 10 * 60 * 1000;
-      console.warn('[QLever] 地名解析触发限流，暂停 10 分钟（期间走原有 geocoder 链）');
-      return null;
+      console.warn('[QLever] 地名解析触发限流，暂停 10 分钟（期间走国别闸 + 原有 geocoder 链）');
+      return { hit: null, unavailable: true };
     }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       console.warn(`[QLever] 地名解析 HTTP ${res.status}: ${body.slice(0, 200)}`);
-      return null;
+      return { hit: null, unavailable: true };
     }
-    return parseGazetteerHit(await res.json(), name);
+    return { hit: parseGazetteerHit(await res.json(), name), unavailable: false };
   } catch {
-    return null;
+    return { hit: null, unavailable: true };
   }
 }
 
+export interface GazetteerLookupResult {
+  hit: PlaceGazetteerHit | null;
+  /** QLever 不可用（限流/宕机/网络异常）——此时「无命中」不代表地名不存在 */
+  unavailable: boolean;
+}
+
 /**
- * 通用地名解析：按 Wikidata 标签实时查中心坐标（中/英 + 行政后缀）。
+ * 通用地名解析（带可用性标记）：按 Wikidata 标签实时查中心坐标（中/英 + 行政后缀）。
  * 逐条精确查询而非大 UNION，避免打满 QLever 查询时间预算；命中即停。
- * QLever 不可达/限流返回 null，由调用方走原有 geocoder 链。
+ *
+ * 2026-12-11 修正：仅把「服务正常但确实没查到」负缓存 6h；429/HTTP 错误/网络异常
+ * 不写缓存并标记 unavailable，避免把限流窗口内的一次失败烤成 6 小时「查无此地」。
  */
-export async function lookupPlaceByLabel(raw: string): Promise<PlaceGazetteerHit | null> {
+export async function lookupPlaceByLabelDetailed(raw: string): Promise<GazetteerLookupResult> {
   const q = (raw || '')
     .replace(/[^\p{L}\p{N}\s'’\-·.]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!q) return null;
+  if (!q) return { hit: null, unavailable: false };
   const key = q.toLowerCase();
   const cached = gazetteerCache.get(key);
-  if (cached && Date.now() - cached.ts < GAZETTEER_CACHE_TTL_MS) return cached.hit;
+  if (cached && Date.now() - cached.ts < GAZETTEER_CACHE_TTL_MS) {
+    return { hit: cached.hit, unavailable: false };
+  }
 
   const isCjk = /[\u3400-\u9fff]/.test(q);
   // 先原名（国家/岛屿/湖泊多能直接命中），再语言变体；弱命中才补「市」，
@@ -417,23 +433,128 @@ export async function lookupPlaceByLabel(raw: string): Promise<PlaceGazetteerHit
     : [[q, 'en']];
 
   const deadline = Date.now() + 10_000;
-  let hit: PlaceGazetteerHit | null = null;
+  const state: { hit: PlaceGazetteerHit | null } = { hit: null };
+  let anyAvailable = false;
+  const merge = (r: GazetteerFetchResult): void => {
+    if (!r.unavailable) anyAvailable = true;
+    if (r.hit && (!state.hit || r.hit.score > state.hit.score)) state.hit = r.hit;
+  };
   for (const [label, lang] of attempts) {
     if (Date.now() >= deadline) break;
-    const candidate = await fetchGazetteerLabel(label, lang, q);
-    if (candidate && (!hit || candidate.score > hit.score)) hit = candidate;
-    if (hit && hit.score >= 90) break; // 国家/首都/城市级别，已足够可信
+    merge(await fetchGazetteerLabel(label, lang, q));
+    if (state.hit && state.hit.score >= 90) break; // 国家/首都/城市级别，已足够可信
   }
   // 「上海」这类实体标签是「上海市」，原名只命中小岛/同名地物；城市级补查一次
-  if (isCjk && (!hit || hit.score < 90) && Date.now() < deadline) {
-    const cityHit = await fetchGazetteerLabel(`${q}市`, 'zh', q);
-    if (cityHit && (!hit || cityHit.score > hit.score)) hit = cityHit;
+  if (isCjk && (!state.hit || state.hit.score < 90) && Date.now() < deadline) {
+    merge(await fetchGazetteerLabel(`${q}市`, 'zh', q));
   }
+  const hit = state.hit;
+
+  // 服务全程不可用且没拿到命中：不写负缓存，交给调用方的国别闸
+  if (!anyAvailable && !hit) return { hit: null, unavailable: true };
 
   if (gazetteerCache.size >= GAZETTEER_CACHE_MAX) {
     const oldest = gazetteerCache.keys().next().value as string | undefined;
     if (oldest) gazetteerCache.delete(oldest);
   }
   gazetteerCache.set(key, { ts: Date.now(), hit });
+  return { hit, unavailable: false };
+}
+
+// ==================== 备用地名源：Open-Meteo（GeoNames）国别闸 ====================
+//
+// 背景（2026-12-11 马尔代夫事故复盘）：海外/国内判定原先只依赖 QLever；QLever 公共
+// 端点共享查询预算，429 熔断期间回退链没有任何国家校验，高德会把海外地名解析成
+// 同名国内地点（马尔代夫 → 河北保定），整城 POI 检索跑偏。这里接入 Open-Meteo
+// geocoding（GeoNames 数据，实测本机可达，天气服务已在用）作为第二国别信号：
+// QLever 不可用时若它明确返回境外国家，就直接采用其坐标，绝不让高德抢答。
+
+export interface OpenMeteoPlaceHit {
+  name: string;
+  center: { latitude: number; longitude: number };
+  countryCode?: string;
+  featureCode?: string;
+  score: number;
+}
+
+const OPEN_METEO_FEATURE_SCORES: Record<string, number> = {
+  PCLI: 120, // 国家
+  PCL: 115, // 政治实体
+  PPLC: 118, // 首都
+  PPLA: 100, // 一级行政区首府
+  ADM1: 90, // 一级行政区
+  PPLA2: 85,
+  ADM2: 75,
+  ISL: 80, // 岛屿
+  LK: 75, // 湖泊
+  PPL: 60, // 城镇
+};
+
+const openMeteoCache = new Map<string, { ts: number; hit: OpenMeteoPlaceHit | null }>();
+const OPEN_METEO_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const OPEN_METEO_CACHE_MAX = 500;
+
+export async function lookupPlaceOpenMeteo(raw: string): Promise<OpenMeteoPlaceHit | null> {
+  const q = (raw || '').replace(/\s+/g, ' ').trim();
+  if (!q) return null;
+  const key = q.toLowerCase();
+  const cached = openMeteoCache.get(key);
+  if (cached && Date.now() - cached.ts < OPEN_METEO_CACHE_TTL_MS) return cached.hit;
+
+  let hit: OpenMeteoPlaceHit | null = null;
+  try {
+    const url =
+      'https://geocoding-api.open-meteo.com/v1/search' +
+      `?name=${encodeURIComponent(q)}&count=5&language=zh&format=json`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': USER_AGENT },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (res.ok) {
+      const j = (await res.json()) as {
+        results?: Array<{
+          name?: string;
+          latitude?: number;
+          longitude?: number;
+          country_code?: string;
+          feature_code?: string;
+          population?: number;
+        }>;
+      };
+      for (const item of j.results ?? []) {
+        const lat = Number(item.latitude);
+        const lon = Number(item.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const feature = (item.feature_code ?? '').toUpperCase();
+        const score =
+          (OPEN_METEO_FEATURE_SCORES[feature] ?? 40) +
+          Math.min(Math.log10((Number(item.population) || 0) + 1), 7);
+        if (!hit || score > hit.score) {
+          hit = {
+            name: item.name ?? q,
+            center: { latitude: lat, longitude: lon },
+            ...(item.country_code ? { countryCode: item.country_code.toUpperCase() } : {}),
+            ...(feature ? { featureCode: feature } : {}),
+            score,
+          };
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (openMeteoCache.size >= OPEN_METEO_CACHE_MAX) {
+    const oldest = openMeteoCache.keys().next().value as string | undefined;
+    if (oldest) openMeteoCache.delete(oldest);
+  }
+  openMeteoCache.set(key, { ts: Date.now(), hit });
   return hit;
+}
+
+/** 测试钩子：清空地名解析缓存与限流冷却（只给单测用） */
+export function resetGazetteerStateForTests(): void {
+  gazetteerCache.clear();
+  gazetteerCooldownUntil = 0;
+  openMeteoCache.clear();
 }

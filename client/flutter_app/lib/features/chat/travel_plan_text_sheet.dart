@@ -580,8 +580,6 @@ class _TextPlanSheet extends StatelessWidget {
           _chip(Icons.calendar_month_outlined,
               "${plan.days.length} 天${nights > 0 ? " $nights 晚" : ""}"),
         if (_stopCount > 0) _chip(Icons.route_outlined, "共 $_stopCount 站"),
-        if (plan.weather.trim().isNotEmpty)
-          _chip(Icons.cloud_outlined, plan.weather.trim(), maxWidth: 210),
       ],
     );
   }
@@ -658,7 +656,6 @@ class _TextPlanSheet extends StatelessWidget {
     final String date = _fmtDate(day.date);
     final String meta = <String>[
       if (dd != null && dd.theme.isNotEmpty) dd.theme,
-      if (dd != null && dd.weather.isNotEmpty) dd.weather,
     ].join(" · ");
     return Container(
       margin: const EdgeInsets.only(bottom: 14),

@@ -31,6 +31,11 @@ import {
   tagUserMessageClientId,
 } from "./chat-thread-client-id.js";
 import {
+  attachPresentationToThreadTurn,
+  stripPersistedPresentationField,
+  type ThreadPresentationSnapshot,
+} from "./chat-thread-presentation.js";
+import {
   compactValidChatMessages,
   repairKimiAssistantToolCallReasoning,
   sanitizeToolCallMessageChain,
@@ -662,7 +667,9 @@ export function buildTimestampFreeLlmView(
     // 内部元数据先剥掉：它既不参与时间轴，也不该出现在发往 LLM 的正文里。
     // P1：时间戳 metadata（__ts）同样只属于线程内部——但时间轴要用它，先取再剥。
     const metaDate = readMessageTimestampMeta(raw);
-    const msg = stripPersistedTsField(stripPersistedClientIdField(raw));
+    const msg = stripPersistedPresentationField(
+      stripPersistedTsField(stripPersistedClientIdField(raw)),
+    );
     // P0-B：system 形态的 recap 同样走视图加工（年龄标注 + 时间锚提示）——
     // 它不参与时间轴、不参与时间戳剥离，但绝不能因为换了角色就丢掉视图加工。
     if (msg.role === "system" && typeof msg.content === "string") {
@@ -2217,13 +2224,31 @@ export class ChatThreadStore {
     return mergedBody;
   }
 
+  /**
+   * 本轮出口定稿的呈现快照挂到线程 assistant 消息（2026-12-11 卡片历史统一）。
+   *
+   * 线程正文是模型原文，确定性卡片/摘要卡/中途推卡都在出口才附加；侧聊历史
+   * 与线程回放只读线程 → 这些卡片「当轮可见、重启即无」。快照作为线程内部
+   * metadata 落盘（LLM 视图会剥掉），历史接口据此按原形态重建。
+   */
+  attachPresentation(
+    sessionId: string,
+    clientMessageId: string | undefined,
+    snapshot: ThreadPresentationSnapshot,
+  ): boolean {
+    const msgs = this.history.get(sessionId);
+    if (!msgs) return false;
+    if (!attachPresentationToThreadTurn(msgs, clientMessageId, snapshot)) return false;
+    this.persistence?.scheduleSave(sessionId, msgs);
+    return true;
+  }
+
   appendAssistantFollowup(
     sessionId: string,
     clientMessageId: string | undefined,
     text: string,
     maxThreadMessages?: number,
-  ): string | null {
-    const trimmed = text.trim();
+  ): string | null {    const trimmed = text.trim();
     if (!trimmed) return null;
     // 主动消息留痕（2026-12-03）：进程刚重启 / 该会话本进程还没聊过时，线程只在
     // 持久层——只查内存会让「Agent 说过什么」在重启后彻底消失（用户实感：追问它

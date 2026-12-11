@@ -1,0 +1,68 @@
+{
+  "title": "住哪",
+  "items": [
+    {
+      "type": "num",
+      "text": "三亚海棠湾七月冲浪美宿 · 4 分 · ¥76/晚"
+    },
+    {
+      "type": "num",
+      "text": "三亚醒舍艺术民宿(海棠湾店) · 4 分 · ¥98/晚"
+    },
+    {
+      "type": "num",
+      "text": "三亚戛纳时光海景公寓(大东海店) · 4 分 · ¥98/晚"
+    }
+  ],
+  "footer": "房型与含税价来自飞猪，以下单页实价为准",
+  "cardType": "travel_hotel_select",
+  "extra": {
+    "hotelSelect": {
+      "destination": "三亚",
+      "checkIn": "2026-12-20",
+      "checkOut": "2026-12-23",
+      "nights": 3,
+      "dateLabel": "12月20日入住 · 12月23日退房 · 3 晚",
+      "pricePending": false,
+      "note": "房型与含税价来自飞猪，以下单页实价为准",
+      "hotels": [
+        {
+          "name": "三亚海棠湾七月冲浪美宿",
+          "image": "https://img.alicdn.com/imgextra/i1/6000000006688/O1CN01n4PkB31zHA1HVWzjy_!!6000000006688-2-hotel.png",
+          "rating": 4,
+          "star": "舒适型",
+          "address": "海棠藤海社区东村72号",
+          "latitude": 18.27217,
+          "longitude": 109.7306,
+          "nightly": 76,
+          "total": 228,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F15LQdl"
+        },
+        {
+          "name": "三亚醒舍艺术民宿(海棠湾店)",
+          "image": "https://img.alicdn.com/imgextra/i2/6000000001044/O1CN01jVLXLn1JaC8R8AGhG_!!6000000001044-0-hotel.jpg",
+          "rating": 4,
+          "star": "舒适型",
+          "address": "海南省三亚市海棠区藤桥镇营头村路口藤桥市场旁",
+          "latitude": 18.400847,
+          "longitude": 109.754382,
+          "nightly": 98,
+          "total": 294,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F414ZOa"
+        },
+        {
+          "name": "三亚戛纳时光海景公寓(大东海店)",
+          "image": "https://img.alicdn.com/imgextra/i4/O1CN01V6TjX9qi1bG24uLA_!!4611686018427380448-0-fliggy_content_upload_image.jpg",
+          "rating": 4,
+          "star": "舒适型",
+          "address": "海花路金茂海景花园2号楼A单元702",
+          "latitude": 18.222816,
+          "longitude": 109.520355,
+          "nightly": 98,
+          "total": 294,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F1rgxiY"
+        }
+      ]
+    }
+  }
+}

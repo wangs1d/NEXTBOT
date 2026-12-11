@@ -185,16 +185,27 @@ describe("通用工具卡：零预选 + 不编推荐度", () => {
     fromCache: true,
   };
 
-  it("extra.guide 每条 picked=false，住宿段带锚点与真实排序说明", () => {
+  it("extra.guide 只下发景点段，住宿不混进景点选择卡", () => {
     const card = buildToolCard("travel.destination-guide", fakeResult);
     assert.ok(card, "卡构造器不应抛错");
     const guide = (card!.extra as { guide: { cats: Array<Record<string, unknown>> } }).guide;
     const items = guide.cats.flatMap((c) => c.items as Array<Record<string, unknown>>);
-    assert.equal(items.length, 3);
+    assert.equal(items.length, 2);
     assert.equal(items.every((i) => i.picked === false), true, "服务端不得替用户预选");
-    const stay = guide.cats.find((c) => c.key === "stay")!;
-    assert.equal((stay.anchor as { label: string }).label, "洱海");
-    assert.equal(stay.sortNote, "这一屏没取到评分，按搜索原序");
+    assert.equal(guide.cats.some((c) => c.key === "stay"), false, "住宿段必须由住宿卡单独出");
+  });
+
+  it("确认按钮回传轮继续强制旅游规划技能（否则会退化成手写行程）", () => {
+    const card = buildToolCard("travel.destination-guide", fakeResult);
+    const actions = (card!.actions ?? []) as Array<{ id: string; payload?: { forcedSkills?: string[] } }>;
+    assert.deepEqual(
+      actions.find((a) => a.id === "select_confirm")?.payload?.forcedSkills,
+      ["travel.plan-itinerary"],
+    );
+    assert.deepEqual(
+      actions.find((a) => a.id === "select_delegate")?.payload?.forcedSkills,
+      ["travel.plan-itinerary"],
+    );
   });
 
   it("平铺兜底文案不含「推荐 N%」，footer 不再宣称已预选", () => {

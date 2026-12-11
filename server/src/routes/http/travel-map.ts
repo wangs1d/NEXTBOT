@@ -17,8 +17,6 @@ import { travelPlanStore } from "../../skills/travel-planning/travel-plan-store.
 import { getTravelSourceHealth } from "../../skills/travel-planning/source-health-check.js";
 import { travelMemoir } from "../../services/travel-memoir-service.js";
 import { resolveActorId } from "../../agent/actor-id.js";
-import { getBookingConfig } from "../../services/booking/booking-config.js";
-import { AmapRestaurantProvider } from "../../services/booking/providers/amap-restaurant-provider.js";
 import { amapRouteGeometry } from "../../services/route-duration-service.js";
 
 /**
@@ -420,103 +418,6 @@ async function routeMapLimit<T, R>(
   return out;
 }
 
-// ═══════════════════════════════════════════════════════════════════
-// 沿线高分餐厅（只看不排：不进行程、不占预算，路过想吃时点开参考）
-//
-// 数据源复用 booking 域的高德餐厅 Provider（真实门店 + 真实评分/人均/地址），
-// 对当天每个站点做周边检索（关键词「美食」，半径 max(radius,1000) 保住候选），
-// 合并去重后只留 rating ≥ 4.5 的店；评分缺失直接丢弃，宁缺毋滥。
-// 「沿线路程」用「到最近站点的直线距离」近似（不编造路网里程）。
-// 任何一步失败都返回空列表，绝不 500。
-// ═══════════════════════════════════════════════════════════════════
-
-interface RouteRestaurantPoi {
-  id: string;
-  name: string;
-  rating: number;
-  /** 人均（元）；平台没给就是 null */
-  cost: number | null;
-  /** 到最近站点的直线距离（米），沿线距离的近似口径 */
-  distanceM: number;
-  lat: number;
-  lng: number;
-  address: string;
-  /** 最近站点在 points 里的下标 */
-  stopIndex: number;
-}
-
-const ROUTE_RESTAURANT_CACHE_TTL_MS = 30 * 60 * 1000;
-const routeRestaurantCache = new Map<
-  string,
-  { at: number; pois: RouteRestaurantPoi[] }
->();
-const routeRestaurantProvider = new AmapRestaurantProvider(getBookingConfig());
-
-async function searchRouteRestaurants(
-  stops: RouteLatLng[],
-  radius: number,
-  limit: number,
-): Promise<RouteRestaurantPoi[]> {
-  if (!routeRestaurantProvider.availability().ok) return [];
-  const searchRadius = Math.max(radius, 1000);
-
-  const batches = await routeMapLimit(stops, 3, async (stop) => {
-    const res = await routeRestaurantProvider.search(
-      {
-        domain: "restaurant",
-        location: { latitude: stop.lat, longitude: stop.lng },
-        params: { query: "美食", covers: 2, radiusM: searchRadius },
-      },
-      { actorId: "travel-map" },
-    );
-    return res.ok ? res.options : [];
-  });
-
-  const merged = new Map<string, RouteRestaurantPoi>();
-  for (const option of batches.flat()) {
-    const extra = option.extra ?? {};
-    const id = typeof extra.amapPoiId === "string" ? extra.amapPoiId.trim() : "";
-    const name = typeof extra.name === "string" ? extra.name.trim() : "";
-    const rating = extra.rating;
-    const lat = extra.latitude;
-    const lng = extra.longitude;
-    if (!id || !name || merged.has(id)) continue;
-    if (typeof rating !== "number" || !Number.isFinite(rating) || rating < 4.5) continue;
-    if (typeof lat !== "number" || typeof lng !== "number") continue;
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-
-    let nearestIndex = -1;
-    let nearestM = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < stops.length; i++) {
-      const d = routeHaversineKm(stops[i]!, { lat, lng }) * 1000;
-      if (d < nearestM) {
-        nearestM = d;
-        nearestIndex = i;
-      }
-    }
-    if (nearestIndex < 0 || !Number.isFinite(nearestM) || nearestM > radius) continue;
-
-    merged.set(id, {
-      id,
-      name,
-      rating: Math.round(rating * 10) / 10,
-      cost:
-        typeof extra.perCapita === "number" && extra.perCapita > 0
-          ? Math.round(extra.perCapita)
-          : null,
-      distanceM: Math.round(nearestM),
-      lat,
-      lng,
-      address: typeof extra.address === "string" ? extra.address.trim() : "",
-      stopIndex: nearestIndex,
-    });
-  }
-
-  return [...merged.values()]
-    .sort((a, b) => b.rating - a.rating || a.distanceM - b.distanceM)
-    .slice(0, limit);
-}
-
 export function registerTravelMapRoutes(app: FastifyInstance): void {
   /** GET /travel-map — 行程规划页面（自包含 HTML；按 UA 分流手机竖屏版/桌面双栏版） */
   app.get("/travel-map", async (req, reply) => {
@@ -669,56 +570,6 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
       resolved: resolved.length,
       legs: resolved,
     });
-  });
-
-  /**
-   * GET /travel-map/restaurants?points=lat,lng;...&radius=800&limit=6
-   * — 当天路线沿线的高分餐厅参考（不进行程、不占预算）。
-   *
-   * 只返回真实评分 ≥ 4.5 的门店；评分缺失/检索失败一律不给。
-   * `distanceM` 是到最近站点的直线距离（沿线路程的近似口径）。
-   */
-  app.get("/travel-map/restaurants", async (req, reply) => {
-    reply.header("Cache-Control", "private, max-age=300");
-    const q = req.query as { points?: string; radius?: string; limit?: string };
-    try {
-      const points = parseRouteStops(String(q.points ?? ""));
-      if (points.length === 0) {
-        return reply.code(400).send({ error: "need points (lat,lng;lat,lng;...)" });
-      }
-      const radiusRaw = Number(q.radius);
-      const radius =
-        Number.isFinite(radiusRaw) && radiusRaw > 0
-          ? Math.min(Math.round(radiusRaw), 2000)
-          : 800;
-      const limitRaw = Number(q.limit);
-      const limit =
-        Number.isFinite(limitRaw) && limitRaw > 0
-          ? Math.min(Math.round(limitRaw), 12)
-          : 6;
-
-      const cacheKey =
-        points
-          .map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
-          .sort()
-          .join(";") + `|${radius}|${limit}`;
-      const now = Date.now();
-      const hit = routeRestaurantCache.get(cacheKey);
-      if (hit && now - hit.at < ROUTE_RESTAURANT_CACHE_TTL_MS) {
-        return reply.send({ pois: hit.pois });
-      }
-
-      const pois = await searchRouteRestaurants(points, radius, limit);
-      routeRestaurantCache.set(cacheKey, { at: now, pois });
-      if (routeRestaurantCache.size > 64) {
-        const oldest = routeRestaurantCache.keys().next().value;
-        if (oldest != null) routeRestaurantCache.delete(oldest);
-      }
-      return reply.send({ pois });
-    } catch {
-      // 任何一步失败都静默空列表：地图上少一行参考，不影响行程主链路
-      return reply.send({ pois: [] });
-    }
   });
 
   /** POST /travel-plans — 桌面应用下发行程载荷，返回取数 id */
@@ -956,8 +807,9 @@ async function geocodeStationName(name: string): Promise<StationCoord | null> {
 // ═══════════════════════════════════════════════════════════════════
 // POI 实况补全：地点实拍照片。
 //
-// 数据源（真实公开数据，无需 API Key）：
-// - 必应图片 async 接口 → 该地点的真实照片（国内可达）
+// 数据源：媒体库（飞猪官图 curated 优先）；媒体库无图时触发一次兜底补图
+// （国内高德实拍 / 国外 Wikimedia，服务内含 24h 失败节流）。
+// 2026-12-11：图片搜索端口与旅游链路解耦，端口只服务日常 search_images 工具。
 // 2026-12-10：按要求下线 OSM Overpass 电话/官网/营业时间补全（公共镜像对本机
 // IP 永久封禁、其余镜像 500/超时，实测已不可用）。各源独立容错，服务端内存
 // 缓存 7 天。
@@ -1012,14 +864,23 @@ function savePoiCacheDisk(): void {
 }
 
 /**
- * 2026-10-15：高德实拍图整批退役（商家门脸/位置示意图观感差），原
- * fetchAmapPoiPhotos 已删除，POI 配图统一走 web 图搜（search image 端口
- * → 必应直抓），与规划链 fetchRealImages 同底座。
+ * 2026-12-11：POI 详情页配图不用图搜端口（用户定调：端口只服务日常
+ * search_images 工具）。主源 = 媒体库里的飞猪官图（curated 优先），
+ * 媒体库无图时才触发一次兜底补图（国内高德实拍 / 国外 Wikimedia，
+ * 带 24h 失败节流）。
  */
-
 export function registerPoiDetailsRoute(
   app: FastifyInstance,
-  deps?: { searchImages?: (query: string, limit?: number) => Promise<string[]> },
+  deps?: {
+    backfillPoiPhotos?: (
+      name: string,
+      type: "attraction" | "hotel" | "restaurant",
+      latitude?: number,
+      longitude?: number,
+      destination?: string,
+      nameEn?: string,
+    ) => Promise<unknown>;
+  },
 ): void {
   loadPoiCacheDisk();
   app.get("/travel-poi/details", async (req, reply) => {
@@ -1038,9 +899,9 @@ export function registerPoiDetailsRoute(
     const coords =
       Number.isFinite(lat) && Number.isFinite(lng) ? { latitude: lat, longitude: lng } : undefined;
 
-    // v2（2026-10-15）：高德实拍图退役、配图改走 web 图搜——旧 v1 磁盘缓存里
-    // 烤着高德图 URL，升版本号让旧条目自然过期，不做迁移。
-    const cacheKey = `v2:${name}@${Number.isFinite(lat) ? lat.toFixed(4) : ""},${Number.isFinite(lng) ? lng.toFixed(4) : ""}`;
+    // v3（2026-12-11）：配图主源改为媒体库官图 + 兜底补图，旧 v2 缓存里
+    // 烤着图搜端口（必应）回填的 URL，升版本号让其自然过期，不做迁移。
+    const cacheKey = `v3:${name}@${Number.isFinite(lat) ? lat.toFixed(4) : ""},${Number.isFinite(lng) ? lng.toFixed(4) : ""}`;
     const hit = poiCache.get(cacheKey);
     const now = Date.now();
     if (hit && now - hit.at < POI_CACHE_TTL_MS) {
@@ -1052,55 +913,32 @@ export function registerPoiDetailsRoute(
     // photos=1 快速通道（桌面页专用）：只要照片，不再等待任何附加补全——
     // 桌面页不消费电话/官网等字段，避免慢源拖住照片展示。
     const photosOnly = q.photos === "1";
-    // 配图限定词：通用名 POI 不补类型词时图搜会返回不相关实拍（用户实测：
-    // 「同兴山庄」配出停车场）。名称已含该词时不重复拼。
-    const typeLabel =
-      mediaType === "hotel" ? "酒店" : mediaType === "restaurant" ? "美食" : "景点";
-    const basePhotoQuery = name.includes(typeLabel) ? name : `${name} ${typeLabel}`;
-    // 目的地参与查询：同名 POI（「国家博物馆」）不加目的地会搜出北京那一家，
-    // 属于上游用户目的地与下游图搜查询词不对称的直接后果。境外 POI 有英文
-    // 规范名时优先用它（中文通用名在图搜里永远被本国地标抢走）。
-    const photoQuery = nameEn || (dest && !basePhotoQuery.includes(dest) ? `${dest} ${basePhotoQuery}` : basePhotoQuery);
-    // 照片主源（2026-12-10 定调：必应直抓全链路退役，图源统一收敛）：
-    // agent 的 search image 端口（search-api 优先，带来源闸，与规划配图
-    // fetchRealImages 同底座）。查询词带类型限定词（「景点/酒店/美食」），
-    // 通用名 POI 裸名图搜会配出不相关实拍。端口未注入/失败时返回空，
-    // 前端走渐变兜底——不再回退裸必应抓图。
     const resolvePhotoUrls = async (): Promise<string[]> => {
-      if (deps?.searchImages) {
-        try {
-          return await deps.searchImages(photoQuery, 4);
-        } catch {
-          return [];
-        }
+      if (!mediaType) return [];
+      const readLibrary = () =>
+        travelMediaStore.imageUrls(mediaType, name, undefined, dest || undefined).slice(0, 4);
+      const urls = readLibrary();
+      if (urls.length > 0) return urls;
+      // 媒体库无图 → 兜底补图一次（节流在服务内，不每轮抓）
+      if (!deps?.backfillPoiPhotos) return [];
+      try {
+        await deps.backfillPoiPhotos(
+          name,
+          mediaType,
+          coords?.latitude,
+          coords?.longitude,
+          dest || undefined,
+          nameEn || undefined,
+        );
+      } catch {
+        return [];
       }
-      return [];
+      return readLibrary();
     };
     const tasks = [
       resolvePhotoUrls()
-        .then(async (urls) => {
-          if (!urls.length) return;
-          let first = urls[0]!;
-          if (mediaType) {
-            // 补图前移：首图落地本机资产（内容寻址、immutable 盘存）再返回——
-            // 页面补图拿到的是 /travel/media/assets 本地路径而非任意外站图床直链，
-            // 弱网也能秒出；顺手种进媒体库，后续行程装配/读取零抓取。
-            // 下载失败时 localizeAndAttach 保留外链兜底，行为与从前一致。
-            try {
-              const localized = await travelMediaStore.localizeAndAttach(
-                mediaType,
-                name,
-                urls.slice(0, 1),
-                coords,
-                undefined,
-                dest || undefined,
-              );
-              first = localized[0] ?? travelMediaStore.imageUrls(mediaType, name, undefined, dest || undefined)[0] ?? first;
-            } catch {
-              /* 本地化失败 → 保持外链，与从前一致 */
-            }
-          }
-          result.photos = [first, ...urls.slice(1)].map((full) => ({ thumb: full, full }));
+        .then((urls) => {
+          if (urls.length > 0) result.photos = urls.map((full) => ({ thumb: full, full }));
         })
         .catch((e: unknown) => {
           errors.push(`photos: ${e instanceof Error ? e.message : e}`);

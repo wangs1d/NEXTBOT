@@ -223,14 +223,16 @@ fi
 # npm ci never installs it, so a rebuilt box silently loses realtime quotes
 # and every price degrades to "pending check" with no visible cause.
 # Same class of gap as Chromium (also absent here by design of npm-only deploy).
-if ! command -v flyai >/dev/null 2>&1; then
+# 反引号转义 `$(` 与 `${}`：这里必须由 bash 求值，不能让 PowerShell 在
+# 可展开 here-string 里插值（PS 5.1 会因 `$(...)` 内的 || 直接解析失败）。
+# 部署 shell 的 PATH 不含 npm 全局 bin（2026-12-11 实测 CLI 实际在
+# /usr/local/lib/nodejs/<ver>/bin 下），只用 command -v 会把已装的 CLI
+# 判成未安装：既重复安装，又把不存在的 /usr/local/bin/flyai 写进 FLYAI_BIN。
+NPM_PREFIX=`$(npm prefix -g 2>/dev/null || true)
+if ! command -v flyai >/dev/null 2>&1 && [ ! -x "`${NPM_PREFIX:-/usr/local}/bin/flyai" ]; then
   npm i -g @fly-ai/flyai-cli 2>&1 | tail -2
 fi
-# 反引号转义 `$(` 与 `${}`：这里必须由 bash 求值，不能让 PowerShell 在
-# 可展开 here-string 里插值——PS 5.1 还会因 `$(...)` 内的 || 直接解析失败
-# （2026-11-10 修复：此前该行导致整个脚本在 5.1 下无法解析；PS7 下即使能跑，
-# 也会被 PS 端插值成空值，FLYAI_BIN 静默失效）。
-FLYAI_BIN_PATH=`$(command -v flyai || echo /usr/local/bin/flyai)
+FLYAI_BIN_PATH=`$(command -v flyai 2>/dev/null || echo "`${NPM_PREFIX:-/usr/local}/bin/flyai")
 cat > /etc/systemd/system/nextbot.service <<UNIT
 [Unit]
 Description=Nextbot runtime (manifest + platform API)

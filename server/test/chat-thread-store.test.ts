@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { ChatThreadStore, trimPreservingToolPairs } from "../src/external-model/chat-thread-store.js";
+import { ChatThreadStore, buildTimestampFreeLlmView, trimPreservingToolPairs } from "../src/external-model/chat-thread-store.js";
+import { readThreadPresentation } from "../src/external-model/chat-thread-presentation.js";
 
 function buildStoreWithTurns(turns: number, maxThreadMessages?: number): ChatThreadStore {
   const store = new ChatThreadStore(null);
@@ -518,4 +519,60 @@ test("appendAssistantFollowup：同文不重复入线程（WS 直投 + 系统推
   store.appendAssistantFollowup(sid, undefined, "外面下雨了，带伞");
   const after = store.thread(sid, "");
   assert.equal(after.filter((m) => m.role === "assistant").length, 2);
+});
+
+// ── 呈现快照（2026-12-11 卡片历史统一）──
+test("attachPresentation：按 clientMessageId 挂到本轮 assistant，且不进 LLM 视图", () => {
+  const store = new ChatThreadStore(null);
+  const sid = "presentation-attach";
+  store.appendTurn(
+    sid,
+    "system",
+    { text: "帮我规划三亚" },
+    "模型原文",
+    undefined,
+    undefined,
+    "msg-plan-1",
+  );
+  const ok = store.attachPresentation(sid, "msg-plan-1", {
+    text: "正文\n[AGENT_RESULT_CARD_START]\n{\"cardType\":\"travel_itinerary\"}\n[AGENT_RESULT_CARD_END]",
+    mediaCards: [{ type: "image", url: "/agent/images/a.png" }],
+    summaryCard: { title: "摘要卡" },
+  });
+  assert.equal(ok, true);
+
+  const thread = store.thread(sid, "system");
+  const assistant = thread.find((m) => m.role === "assistant");
+  assert.ok(assistant);
+  const snapshot = readThreadPresentation(assistant);
+  assert.ok(snapshot, "assistant 消息上应带呈现快照");
+  assert.match(String(snapshot?.text), /AGENT_RESULT_CARD_START/);
+  assert.equal(snapshot?.summaryCard?.title, "摘要卡");
+
+  const llmView = buildTimestampFreeLlmView(thread);
+  const serialized = JSON.stringify(llmView.messages);
+  assert.ok(!serialized.includes("__presentation"), "LLM 视图不得携带呈现快照");
+  assert.ok(!serialized.includes("摘要卡"), "呈现快照内容不得漏进 LLM 上下文");
+});
+
+test("attachPresentation：只挂本轮，不影响上一轮", () => {
+  const store = new ChatThreadStore(null);
+  const sid = "presentation-scope";
+  store.appendTurn(sid, "system", { text: "第一轮" }, "回复一", undefined, undefined, "m-1");
+  store.appendTurn(sid, "system", { text: "第二轮" }, "回复二", undefined, undefined, "m-2");
+  store.attachPresentation(sid, "m-2", { text: "第二轮定稿" });
+
+  const assistants = store.thread(sid, "system").filter((m) => m.role === "assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(assistants[0] ? readThreadPresentation(assistants[0]) : null, null);
+  assert.equal(assistants[1] ? readThreadPresentation(assistants[1])?.text : null, "第二轮定稿");
+});
+
+test("attachPresentation：未知 clientMessageId 不误挂到上一轮", () => {
+  const store = new ChatThreadStore(null);
+  const sid = "presentation-miss";
+  store.appendTurn(sid, "system", { text: "唯一一轮" }, "回复", undefined, undefined, "m-1");
+  assert.equal(store.attachPresentation(sid, "m-missing", { text: "不该落上" }), false);
+  const assistant = store.thread(sid, "system").find((m) => m.role === "assistant");
+  assert.equal(assistant ? readThreadPresentation(assistant) : null, null);
 });

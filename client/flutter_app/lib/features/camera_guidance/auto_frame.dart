@@ -19,6 +19,19 @@ class FrameOccupancy {
 }
 
 abstract final class AutoFrame {
+  /// 合影的目标占空比。两人并排时画面几乎被两人的高度占满，宽度也接近整个
+  /// 取景面；再多的人只是把框拉宽，高度不再变。
+  static const FrameOccupancy groupOccupancy = FrameOccupancy(0.78, 0.62);
+
+  /// 合影人数对应的目标占空比：人数越多，框越宽。
+  static FrameOccupancy occupancyForGroup(int groupCount) {
+    final int n = groupCount < 2 ? 2 : groupCount;
+    return FrameOccupancy(
+      (groupOccupancy.width + (n - 2) * 0.08).clamp(0.10, 0.94).toDouble(),
+      groupOccupancy.height,
+    );
+  }
+
   /// 各场景的目标占空比。全身与合影是例外，不跟随场景默认值。
   static FrameOccupancy occupancyFor(
     PhotoScene scene, {
@@ -28,7 +41,7 @@ abstract final class AutoFrame {
   }) {
     final FrameOccupancy raw;
     if (groupCount >= 2) {
-      raw = const FrameOccupancy(0.78, 0.62);
+      raw = occupancyForGroup(groupCount);
     } else {
       raw = switch (scene) {
         PhotoScene.portrait => fullBody
@@ -177,6 +190,108 @@ abstract final class AutoFrame {
     if ((next - desired).abs() < 0.05) next = desired;
     if ((next - current).abs() < 0.02) return null;
     return next;
+  }
+
+  /// 用户能点选的固定焦段（设备支持的都算）。
+  static List<double> zoomStops({required double min, required double max}) =>
+      <double>[
+        if (min <= 0.65) 0.5,
+        if (max >= 0.9) 1,
+        if (max >= 1.9) 2,
+        if (max >= 2.9) 3,
+      ];
+
+  /// 目标焦段吸附到最近的固定档，**且宁可偏小**。
+  ///
+  /// 系统相机的数字倍率落在两档之间时，界面显示靠近的那一档但取景并没有
+  /// 跟着变，于是"2×"的标签下面是一个没对准的画面。自动变焦只吸到用户
+  /// 点得到的那几档上，画面和胶囊就永远对得上；偏小一点宁可拍松，也不
+  /// 为了填满框把人裁掉。
+  static double snapZoom(
+    double desired, {
+    required double min,
+    required double max,
+  }) {
+    final double clamped = desired.clamp(min, max);
+    double best = clamped;
+    for (final double stop in zoomStops(min: min, max: max)) {
+      if (stop <= clamped + 0.001) best = stop;
+    }
+    return best;
+  }
+
+  /// 一次变焦拆成的步数和总时长。一步到位画面会"跳"；手机相机的平滑变焦
+  /// 由平台决定，App 自己把一次变焦走成一小段动画。
+  static const int zoomSteps = 12;
+  static const Duration zoomDuration = Duration(milliseconds: 350);
+
+  /// 从 [from] 走到 [to] 的步序列（不含 from，最后一项就是 to）。
+  ///
+  /// 用三次贝塞尔在 log2 空间插值：倍率是等比量，线性插 1→3 前快后慢，
+  /// 镜头看起来像被拽了一下；log 空间里两头缓、中间快，才像手机相机
+  /// 自己的推镜。
+  static List<double> zoomStepsBetween(
+    double from,
+    double to, {
+    int steps = zoomSteps,
+  }) {
+    if (!from.isFinite || !to.isFinite || from <= 0 || to <= 0) {
+      return <double>[to];
+    }
+    if ((from - to).abs() < 0.001) return <double>[to];
+    final double a = math.log(from) / math.ln2;
+    final double b = math.log(to) / math.ln2;
+    final List<double> out = <double>[];
+    for (int i = 1; i <= steps; i++) {
+      final double t = i / steps;
+      final double u = 1 - t;
+      final double ease =
+          3 * u * u * t * 0.25 + 3 * u * t * t * 0.65 + t * t * t;
+      out.add(math.pow(2, a + (b - a) * ease).toDouble());
+    }
+    // 最后一步必须是精确目标，否则镜头永远停在离目标一丁点的地方。
+    out[out.length - 1] = to;
+    return out;
+  }
+
+  /// 变焦落地后主体会有多大：镜头正在走时检测画面还是旧的，拿它判断
+  /// "档位够不够"必然错一档，所以用几何预测。
+  static double projectedSpan(
+    double span,
+    double spanKnownAtZoom,
+    double targetZoom,
+  ) {
+    if (span <= 0 || spanKnownAtZoom <= 0 || targetZoom <= 0) return 0;
+    return span * targetZoom / spanKnownAtZoom;
+  }
+
+  /// 主体大小（鼻尖→髋部，归一化）对应的目标焦段，吸附到固定档。
+  ///
+  /// 鼻尖到髋部约占身高的 45%，而场景占空比是"身高 ÷ 框高"，所以拿
+  /// 2 × 框高作为人物该占的画面比例。返回的总是设备支持的固定档，所以
+  /// 可能比"刚好填满"小一点——这正是要的：宁可拍松，不裁到人。
+  static double? targetZoomFor({
+    required PhotoScene scene,
+    required double span,
+    required double current,
+    required double min,
+    required double max,
+    bool fullBody = false,
+    int groupCount = 1,
+    double heightScale = 1.0,
+  }) {
+    if (span <= 0 || current <= 0) return null;
+    final FrameOccupancy o = occupancyFor(
+      scene,
+      fullBody: fullBody,
+      groupCount: groupCount,
+      heightScale: heightScale,
+    );
+    final double wanted = (2 * o.height).clamp(0.2, 0.95);
+    final double desired =
+        current * wanted / span;
+    if (!desired.isFinite) return null;
+    return snapZoom(desired, min: min, max: max);
   }
 }
 

@@ -35,7 +35,7 @@ function mkPoi(
   name: string,
   lat: number,
   lon: number,
-  type: "attraction" | "hotel" | "restaurant" = "attraction",
+  type: "attraction" | "hotel" = "attraction",
 ): RawPOI {
   poiSeq++;
   return {
@@ -67,22 +67,6 @@ function attractionGrid(n: number, spreadDeg = 0.05): RawPOI[] {
         CENTER.latitude + (r / Math.max(1, side - 1)) * spreadDeg,
         CENTER.longitude + (c / Math.max(1, side - 1)) * spreadDeg,
         "attraction",
-      ),
-    );
-  }
-  return out;
-}
-
-function restaurantRing(n: number): RawPOI[] {
-  const out: RawPOI[] = [];
-  for (let i = 0; i < n; i++) {
-    const ang = (2 * Math.PI * i) / Math.max(1, n);
-    out.push(
-      mkPoi(
-        `餐厅${i + 1}`,
-        CENTER.latitude + 0.005 * Math.cos(ang),
-        CENTER.longitude + 0.005 * Math.sin(ang),
-        "restaurant",
       ),
     );
   }
@@ -128,12 +112,8 @@ function attrCount(day: { items: Array<{ type: string }> }): number {
   return day.items.filter((it) => it.type === "attraction").length;
 }
 
-function mealNames(day: { items: Array<{ type: string; name: string }> }): {
-  lunch: boolean;
-  dinner: boolean;
-} {
-  const rests = day.items.filter((it) => it.type === "restaurant");
-  return { lunch: rests.length >= 1, dinner: rests.length >= 2 };
+function restaurantCount(day: { items: Array<{ type: string }> }): number {
+  return day.items.filter((it) => it.type === "restaurant").length;
 }
 
 // ==================== 坐标转换 ====================
@@ -193,29 +173,27 @@ describe("pickBestNominatim (位置准确性)", () => {
 
 // ==================== 调度器：每日真实安排 ====================
 
+const HOTEL = () => mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel");
+
 describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
-  it("3 天行程 × 24 景点：每天有景点、午晚餐齐全", async () => {
+  it("3 天行程 × 24 景点：每天有景点、行程不含餐饮", async () => {
     const { days } = await buildDays(
       service,
       3,
       "2026-09-15",
       attractionGrid(24),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(12),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [], // perDayWeather：空数组 = 无逐日天气（不触发天气分槽/暴雨降档）
-      [], // cafes：空数组 = 无茶歇候选池
+      [], // perDayWeather：空数组 = 无逐日天气
     );
     assert.equal(days.length, 3);
     for (let i = 0; i < 3; i++) {
       const day = days[i];
       assert.ok(attrCount(day) >= 1, `Day${i + 1} 应至少有 1 个景点，实际 ${attrCount(day)}`);
-      const meals = mealNames(day);
-      assert.ok(meals.lunch, `Day${i + 1} 缺午餐`);
-      assert.ok(meals.dinner, `Day${i + 1} 缺晚餐`);
+      assert.equal(restaurantCount(day), 0, `Day${i + 1} 不应有餐厅条目`);
     }
     // 景点总量应尽量铺满（而非集中在前一天后被丢弃）
     const total = days.reduce((n, d) => n + attrCount(d), 0);
@@ -232,14 +210,12 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
       3,
       "2026-09-15",
       attractionGrid(18, 0.02),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(10),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [], // perDayWeather：空数组 = 无逐日天气（不触发天气分槽/暴雨降档）
-      [], // cafes：空数组 = 无茶歇候选池
+      [],
     );
     const counts = days.map(attrCount);
     const total = counts.reduce((a, b) => a + b, 0);
@@ -258,13 +234,11 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
       3,
       "2026-09-15",
       attractionGrid(18, 0.02),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(10),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [],
       [],
     );
     const names = days.flatMap((d: { items: Array<{ type: string; name: string }> }) =>
@@ -289,13 +263,11 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
       2,
       "2026-09-15",
       [...near, ...far],
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(6),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [],
       [],
     );
     const scheduled = days.flatMap((d: { items: Array<{ type: string; name: string }> }) =>
@@ -314,13 +286,11 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
       3,
       "2026-09-15",
       attractionGrid(9),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(8),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [],
       [],
     );
     for (let i = 1; i < days.length; i++) {
@@ -340,50 +310,44 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
       5,
       "2026-09-15",
       attractionGrid(12),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(10),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [], // perDayWeather：空数组 = 无逐日天气（不触发天气分槽/暴雨降档）
-      [], // cafes：空数组 = 无茶歇候选池
+      [],
     );
     assert.equal(days.length, 5);
     for (let i = 0; i < 5; i++) {
       const day = days[i];
       assert.ok(
         day.items.length >= 1,
-        `Day${i + 1} 不能是空天（至少有酒店/餐食锚点）`,
+        `Day${i + 1} 不能是空天（至少有住宿锚点）`,
       );
-      const meals = mealNames(day);
-      assert.ok(meals.lunch && meals.dinner, `Day${i + 1} 午晚餐应齐全`);
+      assert.equal(restaurantCount(day), 0, `Day${i + 1} 不应有餐厅条目`);
       if (i < 4) {
         assert.ok(attrCount(day) >= 1, `Day${i + 1} 池子可覆盖时应至少 1 个景点，实际 ${attrCount(day)}`);
       }
     }
   });
 
-  it("极端：1 个景点 3 天 —— 无景点天也有餐食与住宿锚点，不是空白页", async () => {
+  it("极端：1 个景点 3 天 —— 无景点天也有住宿锚点，不是空白页", async () => {
     const { days } = await buildDays(
       service,
       3,
       "2026-09-15",
       [mkPoi("唯一景点", CENTER.latitude + 0.01, CENTER.longitude + 0.01, "attraction")],
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(4),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [], // perDayWeather：空数组 = 无逐日天气（不触发天气分槽/暴雨降档）
-      [], // cafes：空数组 = 无茶歇候选池
+      [],
     );
     for (let i = 0; i < 3; i++) {
       const day = days[i];
-      assert.ok(day.items.length >= 3, `Day${i + 1} 至少有 午餐+晚餐+酒店锚点，实际 ${day.items.length}`);
-      const meals = mealNames(day);
-      assert.ok(meals.lunch && meals.dinner, `Day${i + 1} 无景点也应午晚餐齐全`);
+      assert.ok(day.items.length >= 1, `Day${i + 1} 至少有住宿锚点，实际 ${day.items.length}`);
+      assert.equal(restaurantCount(day), 0, `Day${i + 1} 不应有餐厅条目`);
       assert.ok(
         day.items.some((it: { type: string }) => it.type === "hotel"),
         `Day${i + 1} 应有住宿锚点`,
@@ -397,14 +361,12 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
       3,
       "2026-09-15",
       attractionGrid(15),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(9),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [], // perDayWeather：空数组 = 无逐日天气（不触发天气分槽/暴雨降档）
-      [], // cafes：空数组 = 无茶歇候选池
+      [],
     );
     for (let i = 0; i < days.length; i++) {
       const times = days[i]!.items.map((it: { startTime: string }) => it.startTime);
@@ -420,55 +382,30 @@ describe("buildDaysFast 每日完整性 (真实逐日规划)", () => {
     }
   });
 
-  it("0 景点池：所有天仍有完整餐食 + 住宿锚点（诚实降级不空白）", async () => {
+  it("0 景点池：所有天仍有住宿锚点 + 无餐饮（诚实降级不空白）", async () => {
     const { days } = await buildDays(
       service,
       2,
       "2026-09-15",
       [],
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(6),
+      [HOTEL()],
       CENTER,
       PREFERENCES,
       TRAVEL_INFO,
       PRICING_CTX,
-      [], // perDayWeather：空数组 = 无逐日天气（不触发天气分槽/暴雨降档）
-      [], // cafes：空数组 = 无茶歇候选池
+      [],
     );
     assert.equal(days.length, 2);
     for (let i = 0; i < 2; i++) {
-      const meals = mealNames(days[i]!);
-      assert.ok(meals.lunch && meals.dinner, `Day${i + 1} 午晚餐应齐全`);
+      assert.equal(restaurantCount(days[i]!), 0, `Day${i + 1} 不应有餐厅条目`);
       assert.ok(days[i]!.items.some((it: { type: string }) => it.type === "hotel"));
     }
   });
 });
 
-// ==================== 逐日天气 × 吃玩休息节奏 ====================
+// ==================== 逐日天气分槽 ====================
 
-/** 构造逐日天气包（TripDayWeather 结构对齐 travel-planning-service 内部定义，不经网络） */
-function mkDayWx(opts: {
-  morningRainy?: boolean;
-  afternoonRainy?: boolean;
-  afternoonHot?: boolean;
-  summary?: string;
-}) {
-  const slot = (rainy: boolean, hot: boolean) => ({ rainy, hot, cold: false, precipPct: rainy ? 85 : 10 });
-  return {
-    ctx: {
-      morning: slot(opts.morningRainy ?? false, false),
-      afternoon: slot(opts.afternoonRainy ?? false, opts.afternoonHot ?? false),
-      evening: slot(false, false),
-      isRainyDay: !!(opts.morningRainy || opts.afternoonRainy),
-      isHotDay: !!opts.afternoonHot,
-      isColdDay: false,
-      summary: opts.summary ?? "",
-    },
-    summary: opts.summary,
-  } as any;
-}
-
-describe("逐日天气分槽与茶歇 (吃玩休息)", () => {
+describe("逐日天气分槽", () => {
   it("foldHourlyToCtx：下午下雨行折叠出 afternoon.rainy，上午不受影响", () => {
     const rows = [
       { hour: "09:00", temperatureC: 20, weatherCode: 0 },
@@ -483,7 +420,7 @@ describe("逐日天气分槽与茶歇 (吃玩休息)", () => {
     assert.equal(ctx.isRainyDay, true);
   });
 
-  it("foldHourlyToCtx：下午 ≥32°C 折叠出 afternoon.hot（触发茶歇避暑）", () => {
+  it("foldHourlyToCtx：下午 ≥32°C 折叠出 afternoon.hot", () => {
     const rows = [
       { hour: "09:00", temperatureC: 28, weatherCode: 0 },
       { hour: "13:00", temperatureC: 35, weatherCode: 0 },
@@ -493,80 +430,6 @@ describe("逐日天气分槽与茶歇 (吃玩休息)", () => {
     assert.equal(ctx.afternoon.hot, true);
     assert.equal(ctx.isHotDay, true);
     assert.equal(ctx.afternoon.rainy, false);
-  });
-
-  it("雨天下午 + 咖啡池：当天必排茶歇，tips 带避雨说明", async () => {
-    const cafes = [mkPoi("咖啡馆A", CENTER.latitude + 0.01, CENTER.longitude, "restaurant")];
-    const { days } = await buildDays(
-      service,
-      2,
-      "2026-09-15",
-      attractionGrid(8),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(6),
-      CENTER,
-      PREFERENCES,
-      TRAVEL_INFO,
-      PRICING_CTX,
-      [mkDayWx({ afternoonRainy: true, summary: "小雨，18–24°C" }), mkDayWx({ afternoonRainy: true, summary: "小雨" })],
-      cafes,
-    );
-    for (let i = 0; i < days.length; i++) {
-      const day = days[i];
-      const tea = day.items.find(
-        (it: { tips?: string[] }) => it.tips?.some((t) => t.includes("茶歇")),
-      );
-      assert.ok(tea, `Day${i + 1} 雨天下午应排茶歇`);
-      assert.ok(
-        tea.tips.some((t: string) => t.includes("避雨")),
-        "茶歇 tips 应说明避雨原因",
-      );
-      assert.equal(day.dayWeather, i === 0 ? "小雨，18–24°C" : "小雨", "dayWeather 应携带逐日摘要");
-    }
-  });
-
-  it("晴天 intensive 节奏：不排茶歇（茶歇仅 hot/rainy 必排或 relaxed 可排）", async () => {
-    const cafes = [mkPoi("咖啡馆B", CENTER.latitude + 0.01, CENTER.longitude, "restaurant")];
-    const { days } = await buildDays(
-      service,
-      1,
-      "2026-09-15",
-      attractionGrid(6),
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(6),
-      CENTER,
-      { ...PREFERENCES, pace: "intensive" },
-      TRAVEL_INFO,
-      PRICING_CTX,
-      [mkDayWx({})],
-      cafes,
-    );
-    const tea = days[0]!.items.find((it: { tips?: string[] }) =>
-      it.tips?.some((t) => t.includes("茶歇")),
-    );
-    assert.ok(!tea, "晴天 intensive 不应排茶歇");
-  });
-
-  it("雨天空景点池：茶歇锚定主酒店照排（每天不空白）", async () => {
-    const cafes = [mkPoi("咖啡馆C", CENTER.latitude + 0.005, CENTER.longitude + 0.005, "restaurant")];
-    const { days } = await buildDays(
-      service,
-      1,
-      "2026-09-15",
-      [],
-      [mkPoi("酒店1", CENTER.latitude, CENTER.longitude, "hotel")],
-      restaurantRing(4),
-      CENTER,
-      PREFERENCES,
-      TRAVEL_INFO,
-      PRICING_CTX,
-      [mkDayWx({ afternoonRainy: true })],
-      cafes,
-    );
-    const tea = days[0]!.items.find((it: { tips?: string[] }) =>
-      it.tips?.some((t) => t.includes("茶歇")),
-    );
-    assert.ok(tea, "无景点时雨天茶歇仍应排（锚定酒店）");
   });
 });
 
@@ -587,43 +450,7 @@ describe("pickPrimaryHotel (住宿锚定)", () => {
   });
 });
 
-// ==================== 雨天室内餐厅优先 ====================
-
-describe("pickRestaurantOnRoute indoorHint (雨天室内)", () => {
-  const prefs = PREFERENCES;
-  const usedIds = new Set<string>();
-
-  it("传 'indoor' 时，稍远但带 indoor 标签的餐厅胜过更近的室外餐厅", () => {
-    const nearOutdoor = mkPoi("路边摊", CENTER.latitude + 0.01, CENTER.longitude, "restaurant");
-    const farIndoor = mkPoi("商场餐厅", CENTER.latitude + 0.05, CENTER.longitude, "restaurant");
-    farIndoor.tags = ["indoor"];
-    const picked = (service as any).pickRestaurantOnRoute(
-      [nearOutdoor, farIndoor], CENTER.latitude, CENTER.longitude, usedIds, prefs, undefined, "indoor",
-    );
-    assert.equal(picked?.name, "商场餐厅", "雨天应优先室内餐厅");
-  });
-
-  it("不传 indoorHint（晴天）时，距离近的餐厅照常胜出", () => {
-    const nearOutdoor = mkPoi("路边摊2", CENTER.latitude + 0.01, CENTER.longitude, "restaurant");
-    const farIndoor = mkPoi("商场餐厅2", CENTER.latitude + 0.05, CENTER.longitude, "restaurant");
-    farIndoor.tags = ["indoor"];
-    const picked = (service as any).pickRestaurantOnRoute(
-      [nearOutdoor, farIndoor], CENTER.latitude, CENTER.longitude, new Set(), prefs, undefined,
-    );
-    assert.equal(picked?.name, "路边摊2", "晴天距离优先");
-  });
-
-  it("传 'indoor' 但候选全无 indoor 标签：自然回落距离优先", () => {
-    const near = mkPoi("近餐厅", CENTER.latitude + 0.01, CENTER.longitude, "restaurant");
-    const far = mkPoi("远餐厅", CENTER.latitude + 0.05, CENTER.longitude, "restaurant");
-    const picked = (service as any).pickRestaurantOnRoute(
-      [near, far], CENTER.latitude, CENTER.longitude, new Set(), prefs, undefined, "indoor",
-    );
-    assert.equal(picked?.name, "近餐厅");
-  });
-});
-
-// ==================== 茶歇图片直通 ====================
+// ==================== 图片直通 ====================
 
 describe("collectMediaForDays cafe 图源直通", () => {
   it("cafe 不在缓存三桶：extraImagesByPoiId 透传后进 imageMap，不再进 missing", () => {

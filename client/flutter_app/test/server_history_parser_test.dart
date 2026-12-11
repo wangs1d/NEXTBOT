@@ -14,6 +14,8 @@ Map<String, dynamic> _assistantItem({
   required String text,
   List<Map<String, dynamic>>? bubbles,
   List<Map<String, dynamic>>? mediaCards,
+  Map<String, dynamic>? summaryCard,
+  List<Map<String, dynamic>>? pushedCards,
   int ts = 1799900000000,
 }) =>
     <String, dynamic>{
@@ -22,6 +24,8 @@ Map<String, dynamic> _assistantItem({
       "ts": ts,
       if (bubbles != null) "bubbles": bubbles,
       if (mediaCards != null) "mediaCards": mediaCards,
+      if (summaryCard != null) "summaryCard": summaryCard,
+      if (pushedCards != null) "pushedCards": pushedCards,
     };
 
 void main() {
@@ -355,6 +359,67 @@ void main() {
         sessionKey: "actor-1",
       );
       expect(parsed.turnIndexOf, <int>[0, 1, 1]);
+    });
+  });
+
+  group("parseServerHistoryMessages：side-channel 卡回填（2026-12-11）", () {
+    test("summaryCard 落到 ChatMessage.summaryCard（正文为空也保留）", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          _assistantItem(
+            text: "",
+            summaryCard: <String, dynamic>{"title": "今日速览", "items": <String>["a"]},
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.length, 1);
+      expect(parsed.messages[0].summaryCard?["title"], "今日速览");
+    });
+
+    test("pushedCards 还原为卡片标记块，交给既有卡片渲染", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          _assistantItem(
+            text: "扫这个码",
+            pushedCards: <Map<String, dynamic>>[
+              <String, dynamic>{
+                "cardType": "shopping_login",
+                "title": "登录淘宝",
+              },
+            ],
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.length, 1);
+      final String text = parsed.messages[0].text;
+      expect(text.contains("[AGENT_RESULT_CARD_START]"), isTrue);
+      expect(text.contains("shopping_login"), isTrue);
+      expect(text.contains("[AGENT_RESULT_CARD_END]"), isTrue);
+    });
+
+    test("分泡轮：pushedCards 标记与 summaryCard 都挂末泡", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          _assistantItem(
+            text: "第一句\\n\\n第二句",
+            bubbles: <Map<String, dynamic>>[
+              <String, dynamic>{"id": "b1", "text": "第一句"},
+              <String, dynamic>{"id": "b2", "text": "第二句"},
+            ],
+            summaryCard: <String, dynamic>{"title": "摘要"},
+            pushedCards: <Map<String, dynamic>>[
+              <String, dynamic>{"cardType": "shopping_login"},
+            ],
+          ),
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.length, 2);
+      expect(parsed.messages[0].summaryCard, isNull);
+      expect(parsed.messages[1].summaryCard?["title"], "摘要");
+      expect(parsed.messages[1].text.contains("shopping_login"), isTrue);
     });
   });
 }

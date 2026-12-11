@@ -163,13 +163,12 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     registerTravelPlanSessionRoutes(app, deps);
     // 行程规划浏览器页面（行程卡 → 系统浏览器打开；见 travel-map.ts）
     registerTravelMapRoutes(app);
-    // POI 补图主源接 search image 端口（upstreamSearchService，与规划配图同底座）；
-    // 未装配时端点内自动回落必应直抓。
+    // POI 详情页配图：媒体库官图为主源，无图时触发一次兜底补图
+    // （国内高德 / 国外 Wikimedia；服务内 24h 失败节流，手动补图端点才 force）。
     registerPoiDetailsRoute(app, {
-      searchImages: async (query, limit) => {
-        const res = await deps.upstreamSearchService.searchImages(query, limit ?? 4, "shared-travel-img");
-        return res.items.map((it) => it.mediaUrl).filter((u): u is string => Boolean(u));
-      },
+      backfillPoiPhotos: (name, type, lat, lon, dest, nameEn) =>
+        deps.travelPlanningService?.backfillMediaForPoi(name, type, lat, lon, dest, nameEn) ??
+        Promise.resolve(null),
     });
     // 旅行数据维护（快照 + 主动刷新：存量图片本地化 / 按目的地补图）
     registerTravelDataRoutes(app);

@@ -120,11 +120,15 @@ class TravelLiveCover {
 /// 行程条目类型（决定右栏时间线图标 / 地图标记配色）。
 enum TravelEntryKind {
   attraction,
-  restaurant,
   hotel,
   transport,
   other,
 }
+
+/// 存量旧行程里的餐饮条目类型（新规划不再下发，解析时直接跳过）。
+bool _isMealType(String type) =>
+    const <String>{"restaurant", "cafe", "food"}
+        .contains(type.trim().toLowerCase());
 
 /// 从上一站到本站的真实车程（服务端 `transportFromPrev` 原样透传）。
 /// 拿不到真值时整条为 null——展示端不拿坐标估算冒充「打车 N 分」。
@@ -194,7 +198,7 @@ class TravelDayEntry {
   final String time;
   final String title;
 
-  /// 服务端原始类型串（attraction/hotel/restaurant/transport/...）。
+  /// 服务端原始类型串（attraction/hotel/transport/...）。
   final String type;
   final TravelEntryKind kind;
 
@@ -314,8 +318,6 @@ class TravelDayEntry {
         return TravelEntryKind.attraction;
       case "hotel":
         return TravelEntryKind.hotel;
-      case "restaurant":
-        return TravelEntryKind.restaurant;
       case "transport":
         return TravelEntryKind.transport;
       default:
@@ -362,57 +364,10 @@ class TravelPoi {
   }
 
   final String name;
-  final String type; // attraction | restaurant | hotel
+  final String type; // attraction | hotel
   final double? latitude;
   final double? longitude;
   final String address;
-}
-
-/// 沿线高分餐厅 POI（GET /travel-map/restaurants）。
-///
-/// 只含服务端真实检索到的门店：评分缺失/检索失败的不会出现在这里；
-/// [distanceM] 是到最近站点的直线距离（沿线路程的近似口径）。
-class RouteRestaurantPoi {
-  const RouteRestaurantPoi({
-    required this.id,
-    required this.name,
-    required this.rating,
-    required this.cost,
-    required this.distanceM,
-    required this.lat,
-    required this.lng,
-    required this.address,
-    required this.stopIndex,
-  });
-
-  factory RouteRestaurantPoi.fromJson(Map<String, dynamic> json) {
-    return RouteRestaurantPoi(
-      id: json["id"]?.toString() ?? "",
-      name: json["name"]?.toString() ?? "",
-      rating: (json["rating"] as num?)?.toDouble() ?? 0,
-      cost: (json["cost"] as num?)?.toInt(),
-      distanceM: (json["distanceM"] as num?)?.toInt() ?? 0,
-      lat: (json["lat"] as num?)?.toDouble() ?? 0,
-      lng: (json["lng"] as num?)?.toDouble() ?? 0,
-      address: json["address"]?.toString() ?? "",
-      stopIndex: (json["stopIndex"] as num?)?.toInt() ?? 0,
-    );
-  }
-
-  final String id;
-  final String name;
-  final double rating;
-
-  /// 人均（元）；平台没给就是 null，不估算。
-  final int? cost;
-
-  final int distanceM;
-  final double lat;
-  final double lng;
-  final String address;
-
-  /// 最近站点在当天 points 里的下标。
-  final int stopIndex;
 }
 
 /// 行程规划界面数据（优先来自服务端结构化 travelPlan，兜底从卡 items 文本启发式解析）。
@@ -519,9 +474,11 @@ class TravelPlanData {
           (rawDays[i] as Map<String, dynamic>?) ?? const <String, dynamic>{};
       final String date = rawDay["date"]?.toString() ?? "";
       final List<dynamic> rawItems = rawDay["items"] as List<dynamic>? ?? const <dynamic>[];
+      // 存量旧行程可能还烤着午餐/晚餐条目：新行程不含餐饮，统一跳过
       final List<TravelDayEntry> entries = <TravelDayEntry>[
         for (final dynamic raw in rawItems)
-          if (raw is Map<String, dynamic>) TravelDayEntry.fromJson(raw),
+          if (raw is Map<String, dynamic> && !_isMealType(raw["type"]?.toString() ?? ""))
+            TravelDayEntry.fromJson(raw),
       ];
       days.add(TravelPlanDay(
         label: date.isEmpty ? "Day ${i + 1}" : date,
@@ -547,7 +504,8 @@ class TravelPlanData {
       version: (tp["version"] as num?)?.toInt(),
       travelPois: <TravelPoi>[
         for (final dynamic p in (tp["pois"] as List<dynamic>? ?? const <dynamic>[]))
-          if (p is Map<String, dynamic>) TravelPoi.fromJson(p),
+          if (p is Map<String, dynamic> && !_isMealType(p["type"]?.toString() ?? ""))
+            TravelPoi.fromJson(p),
       ],
       packing: <String>[
         for (final dynamic p in (tp["packing"] as List<dynamic>? ?? const <dynamic>[]))
@@ -679,9 +637,6 @@ class TravelPlanData {
 
   static TravelEntryKind _inferKind(String title, String note) {
     final String t = "$title $note";
-    if (RegExp(r'餐|美食|火锅|小吃|面|馆|菜|咖啡|茶|早餐|午餐|晚餐|夜宵|外卖').hasMatch(t)) {
-      return TravelEntryKind.restaurant;
-    }
     if (RegExp(r'酒店|民宿|住宿|入住|旅馆|客栈|大厦|公寓').hasMatch(t)) {
       return TravelEntryKind.hotel;
     }

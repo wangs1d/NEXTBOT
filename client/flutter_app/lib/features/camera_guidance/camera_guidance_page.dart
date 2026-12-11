@@ -1,49 +1,49 @@
 import "dart:async";
 import "dart:math" as math;
-import "dart:ui" as ui;
 
 import "package:camera/camera.dart";
-import "package:flutter/material.dart";
 import "package:flutter/foundation.dart"
     show defaultTargetPlatform, TargetPlatform;
+import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 import "package:permission_handler/permission_handler.dart";
 import "package:photo_manager/photo_manager.dart";
 
-import "../../core/services/briefing_tts_api.dart";
-import "../../core/services/tts_player.dart";
 import "../../core/vision/pick_gallery_vision.dart";
 import "../../core/vision/vision_image_compress.dart";
 import "../../core/vision/vision_wire_frame.dart";
 import "../gallery/album_page.dart";
 import "../gallery/device_album_cache.dart";
-import "auto_frame.dart";
-import "capture_pipeline.dart";
-import "camera_guidance_controller.dart";
 import "auto_composition.dart";
+import "auto_frame.dart";
+import "burst_controller.dart";
 import "camera_coach_card.dart";
+import "camera_guidance_controller.dart";
 import "camera_guidance_overlay.dart";
 import "camera_guidance_plan.dart";
 import "camera_guidance_state.dart";
+import "camera_tone_controller.dart";
+import "camera_voice_coach.dart";
+import "camera_zoom_control.dart";
+import "capture_pipeline.dart";
 import "coaching_cue_card.dart";
 import "coaching_cues.dart";
 import "composition_candidates.dart";
 import "composition_sheet.dart";
 import "composition_templates.dart";
 import "film_drawer.dart";
-import "film_lut.dart";
 import "first_run_guide.dart";
-import "guide_geometry.dart";
 import "horizon_sensor.dart";
 import "look_hint_bubble.dart";
 import "look_presets.dart";
-import "photo_auto_enhance.dart";
+import "low_light_enhance.dart";
 import "photo_saver.dart";
 import "photo_score.dart";
 import "photographer_profile.dart";
 import "preview_coordinates.dart";
 import "scene_guidance.dart";
 import "shot_strip_sheet.dart";
+import "target_tracker.dart";
 import "vision/mediapipe_vision_engine.dart";
 import "vision/realtime_vision_engine.dart";
 
@@ -54,6 +54,10 @@ import "vision/realtime_vision_engine.dart";
 /// * Advice appears only while a subject is actually being photographed, one
 ///   line at a time, and disappears once the problem is solved.
 /// * Every shot is graded on device and saved to the phone's photo library.
+///
+/// 这一页只管相机本身、取景布局和接线。四件"按职责拆出去"的事各有自己的
+/// 文件：变焦（[CameraZoomControl]）、色调（[CameraToneController]）、连拍
+/// （[BurstController]）、口播（[VoiceCoach]）。
 class CameraGuidancePage extends StatefulWidget {
   const CameraGuidancePage({
     super.key,
@@ -94,8 +98,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   /// Agent-provided shooting plan present → the session was started by the
   /// Agent and the final shot is reported back (metadata only, never bytes).
-  /// A free guided session (no plan) is a camera for the user's own photos:
-  /// everything lands in the library and nothing is handed to the chat.
   bool get _isAgentSession => widget.plan != null;
 
   late final CameraGuidanceController _guidance;
@@ -132,27 +134,28 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   bool _capturing = false;
   bool _flash = false;
   bool _delivered = false;
-  double _zoom = 1;
-  bool _canZoom = true;
-  double _minZoom = 1;
-  double _maxZoom = 1;
-  bool _zoomBusy = false;
-  Completer<void>? _zoomSettled;
-  final AutoZoomPolicy _zoomPolicy = AutoZoomPolicy();
-  final ZoomConvergence _zoomConvergence = ZoomConvergence();
 
-  /// Identity of the framing the current zoom budget belongs to. The budget is
-  /// re-armed only when this changes; a dropped detection frame is not a new
-  /// framing and must not let the camera walk the zoom again.
-  String? _zoomKey;
-  Timer? _zoomTimer;
+  /// 变焦、色调、连拍、口播四个按职责拆出去的部分。
+  late final CameraZoomControl _zoom;
+  late final CameraToneController _tone;
+  late final BurstController _bursts;
+  final VoiceCoach _voice = VoiceCoach();
+
+  /// 自动焦段一次走完的取消令牌：换镜头、转屏、退出时 +1，正在走的那一份
+  /// 自己退出，而不是把剩下的步数走完。
+  int _zoomRun = 0;
+  bool _zoomRunning = false;
+
+  /// 最近一帧的灰度预览与取帧节流：风景里点选目标时以它为模板。
+  PatchImage? _grayFrame;
+  DateTime? _grayRequestAt;
+  bool _grayInFlight = false;
+  Offset? _pendingPick;
+  CameraImage? _latestStreamFrame;
+
   Timer? _recoveryTimer;
   DateTime? _lastReadyHaptic;
   bool _wasReady = false;
-
-  /// Pinch zoom: the gesture every phone user tries first.
-  double _pinchBase = 1;
-  DateTime? _manualZoomAt;
 
   Offset? _focusAt;
   double _exposureOffset = 0;
@@ -173,18 +176,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   bool _showCues = false;
   Timer? _lessonTimer;
 
-  /// The film look applied to the live preview and baked into the shot.
-  FilmLook _look = FilmLooks.natural;
-  double _lookStrength = 0.75;
-  /// 实时调色用的亮度基准。它每 200ms 左右就会变一次，但只影响预览的
-  /// 颜色矩阵，所以放在 ValueNotifier 里，让预览子树自己重建，而不是整页
-  /// setState（那会把相机预览、取景覆盖层一起卷进来重画）。
-  final ValueNotifier<double> _lookPivot = ValueNotifier<double>(0.5);
-  bool _lookChosen = false;
+  /// 当前这一场景的胶卷推荐（气泡）。推荐本身由 [_tone] 给，页面只负责
+  /// 5 秒后收起来。
   LookRecommendation? _recommendation;
   Timer? _bubbleTimer;
   bool _showFilmDrawer = false;
-  DateTime? _lastLookUpdate;
   PhotoScene _lookScene = PhotoScene.unknown;
 
   /// Switchable personality. It changes candidate order, frame tightness, the
@@ -198,51 +194,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// Three-step coaching, shown once and never again.
   bool _showGuide = false;
 
-  /// Held shutter. A burst is a burst of photos, not a judge of which is best:
-  /// every frame is kept and grouped by session, the way a camera rolls.
-  bool _bursting = false;
-  int _burstCount = 0;
-
-  /// Spoken coaching for assisted shoots (someone else holds the phone).
-  bool _voiceOn = false;
-  DateTime? _lastVoiceAt;
-
   /// Optional local portrait retouch. Default off: it is a deliberate choice,
   /// not something the camera does behind the user's back.
   bool _retouchOn = false;
-
-  /// A frame analysis good enough to drive the preview matrix. The numbers come
-  /// from the same 384px frame the vision pipeline already converts.
-  PhotoAnalysis get _liveAnalysis {
-    final SceneSignals? signals = _guidance.state.detection?.sceneSignals;
-    return PhotoAnalysis(
-      brightness: _lookPivot.value,
-      contrast: signals?.contrast ?? 0.2,
-      saturation: signals?.saturation ?? 0.3,
-      warmth: signals?.warmth ?? 0,
-      clippedHighlights: 0,
-    );
-  }
-
-  /// The numbers frozen when the shutter is pressed. Preview and saved bytes
-  /// are produced from this one object, so they cannot disagree.
-  LookSnapshot get _lookSnapshot {
-    final PhotoAnalysis analysis = _liveAnalysis;
-    final PhotoAdjustments raw = _look.adjustmentsFor(analysis);
-    final double s = _lookStrength.clamp(0.0, 1.0);
-    final PhotoAdjustments scaled = PhotoAdjustments(
-      exposure: 1 + (raw.exposure - 1) * s,
-      contrast: 1 + (raw.contrast - 1) * s,
-      saturation: 1 + (raw.saturation - 1) * s,
-      warmth: raw.warmth * s,
-    );
-    return LookSnapshot(
-      look: _look,
-      adjustments: scaled,
-      pivot: _lookPivot.value,
-      settings: FilmRenderSettings.fromLook(_look),
-    );
-  }
 
   /// The framing template under the subject: null follows the scene
   /// automatically, a value is the user's manual pick from the framing sheet.
@@ -256,22 +210,40 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   CompositionCandidate? _lesson;
   int? _lessonScore;
 
+  /// 按下快门那一刻冻结的补强计划。补强在保存之后才跑，读的是这一份。
+  LightingPlan _shotLighting = LightingPlan.none;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _referenceBytes = widget.referenceImageBytes;
-    _look = _profile.film;
+    _tone = CameraToneController(profile: _profile)
+      ..addListener(_onToneChanged);
     _guidance = CameraGuidanceController(
       plan: widget.plan,
       profile: _profile,
       visionEngine: widget.visionEngine ?? MediaPipeVisionEngine(),
     )..addListener(_onGuidanceChanged);
+    _zoom = CameraZoomControl(
+      camera: () => _camera,
+      guidance: _guidance,
+      busy: () => _capturing,
+    );
+    _bursts = BurstController(
+      shoot: _takePhoto,
+      canStart: () => _camera != null && _guidance.state.canCapture,
+      isCapturing: () => _capturing,
+      onStarted: () {
+        if (mounted) setState(() {});
+      },
+    )..addListener(_onBurstChanged);
+    _bursts.onFinished = (int total) {
+      if (mounted) _showToast("连拍 $total 张", "已按顺序存入相册");
+    };
     _horizon = HorizonSensor()..start();
     _rollSubscription = _horizon.rollRadians.listen(_guidance.submitDeviceRoll);
     _motionSubscription = _horizon.motion.listen(_guidance.submitMotion);
-    _zoomTimer = Timer.periodic(
-        const Duration(milliseconds: 80), (_) => unawaited(_tickAutoZoom()));
     // The coach layer waits for the first frame, otherwise it covers the
     // permission dialog that is already on screen.
     unawaited(Future<void>.delayed(const Duration(milliseconds: 700), () async {
@@ -293,6 +265,16 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _loadGalleryThumb,
     ));
     unawaited(_openCamera());
+  }
+
+  void _onBurstChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 色调控制器只在胶卷抽屉、推荐气泡、人设这类离散事件时通知；预览矩阵
+  /// 自己走 ValueNotifier，不经过这里。
+  void _onToneChanged() {
+    if (mounted) setState(() {});
   }
 
   /// Reads the latest photo straight from the system library so the corner
@@ -373,9 +355,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Future<void> _mountLens(CameraDescription description) async {
     final int epoch = _cameraEpoch;
     _guidance.resetTracking();
-    _zoomPolicy.reset();
-    _zoomConvergence.reset();
-    _zoomKey = null;
+    _cancelZoom();
     _guidance.mirrorPreview = defaultTargetPlatform != TargetPlatform.iOS &&
         description.lensDirection == CameraLensDirection.front;
     _streamOrientation = null;
@@ -387,12 +367,11 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       return;
     }
     try {
-      _minZoom = await camera.getMinZoomLevel();
-      _maxZoom = await camera.getMaxZoomLevel();
-      _zoom = 1.0.clamp(_minZoom, _maxZoom);
-      await camera.setZoomLevel(_zoom);
+      await _zoom.bindRange(camera);
+      _guidance.submitZoomRange(min: _zoom.minZoom, max: _zoom.maxZoom);
+      _guidance.submitZoomLevel(_zoom.zoom);
     } catch (_) {
-      _minZoom = _maxZoom = _zoom = 1;
+      // 拿不到倍率区间就当这台设备没有变焦：画面照常，只是不推镜。
     }
     if (!mounted || epoch != _cameraEpoch) {
       await camera.dispose();
@@ -400,7 +379,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }
     setState(() {
       _camera = camera;
-      _canZoom = _maxZoom - _minZoom > 0.01;
     });
     await _guidance.initialize();
     if (!mounted || !identical(camera, _camera)) return;
@@ -449,7 +427,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Future<void> _switchLens() async {
     if (_lenses.length < 2 || _capturing || _openingCamera) return;
     _guidance.onLensChanged();
-    _zoomPolicy.reset();
+    _cancelZoom();
     _openingCamera = true;
     final int epoch = ++_cameraEpoch;
     final int next = (_lensIndex + 1) % _lenses.length;
@@ -506,6 +484,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   void _submitFrame(CameraImage frame) {
     final FlutterCameraController? camera = _camera;
     if (camera == null || !mounted) return;
+    _latestStreamFrame = frame;
     final DeviceOrientation orientation =
         camera.value.lockedCaptureOrientation ?? camera.value.deviceOrientation;
     if (_streamOrientation != orientation) {
@@ -524,9 +503,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     if (_streamRotation != rotation) {
       _streamRotation = rotation;
       _guidance.resetTracking();
-      _zoomPolicy.reset();
-      _zoomConvergence.reset();
-      _zoomKey = null;
+      _cancelZoom();
       final RealtimeVisionEngine engine = _guidance.visionEngine;
       if (engine is MediaPipeVisionEngine) {
         engine.rotationDegrees = rotation;
@@ -538,7 +515,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   Future<void> _closeCamera() async {
     _cameraEpoch++;
-    _zoomPolicy.reset();
+    _cancelZoom();
     _guidance.resetTracking();
     final FlutterCameraController? camera = _camera;
     _camera = null;
@@ -589,111 +566,119 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     }
   }
 
-  Future<void> _setZoom(double value, {bool automatic = false}) async {
-    final FlutterCameraController? camera = _camera;
-    if (camera == null || !camera.value.isInitialized || _capturing) {
+  /// 自动焦段：领一次目标档位，在 350ms 里分 12 步走完，然后停止。
+  ///
+  /// 这里没有轮询。一份取景只算一次、只走一次；重新计算只有两种情况——
+  /// 主体丢失 1.5 秒后重新出现，或用户点"重新构图"。走完把结果回报给
+  /// 控制器，阶段交给对准环。
+  Future<void> _runAutoZoom() async {
+    if (!mounted || _zoomRunning || _camera == null) return;
+    final double? target = _guidance.takeZoomTarget();
+    if (target == null) return;
+    final int token = _guidance.zoomToken;
+    final int run = _zoomRun;
+    final double from = _zoom.zoom;
+    if ((target - from).abs() < 0.02) {
+      _guidance.onZoomApplied(token);
       return;
     }
-    if (_zoomBusy) return;
-    // The automatic loop never magnifies past 3x; manual taps keep whatever
-    // the device actually supports.
-    if (automatic && value > 3.0) return;
-    final double next = value.clamp(_minZoom, _maxZoom);
-    _zoomBusy = true;
-    _zoomSettled = Completer<void>();
-    _guidance.submitZoomBusy(true);
+    _zoomRunning = true;
     try {
-      await camera.setZoomLevel(next);
-      if (mounted && identical(camera, _camera)) {
-        _zoom = next;
+      final List<double> steps = AutoFrame.zoomStepsBetween(from, target);
+      final double stepMs =
+          AutoFrame.zoomDuration.inMilliseconds / (steps.length + 1);
+      for (final double step in steps) {
+        if (!mounted || token != _guidance.zoomToken || run != _zoomRun) {
+          return;
+        }
+        // 快门在手：变焦必须先落地，照片才和用户看到的一致。
+        await _zoom.setZoom(step, automatic: true);
+        _zoom.adopt(step);
+        _guidance.submitZoomLevel(step);
+        if (step == steps.last) break;
+        await Future<void>.delayed(
+          Duration(milliseconds: stepMs.round().clamp(1, 60)),
+        );
       }
-    } catch (_) {
-      _zoomPolicy.reset();
     } finally {
-      _zoomBusy = false;
-      _zoomSettled?.complete();
-      _zoomSettled = null;
-      _guidance.submitZoomBusy(false);
+      _zoomRunning = false;
+      if (mounted) {
+        setState(() {});
+        _guidance.onZoomApplied(token);
+      }
     }
   }
 
-  Future<void> _tickAutoZoom() async {
-    if (!mounted || _camera == null || _capturing || _zoomBusy) return;
-    final CameraGuidanceState state = _guidance.state;
-    if (!_guidance.isActivelyGuiding || !_canZoom || _showFilmDrawer) {
-      _guidance.setZoomAdjusting(false);
+  /// 停掉正在走的自动变焦（换镜头、转屏、关相机）。
+  void _cancelZoom() {
+    _zoomRun += 1;
+    _zoomRunning = false;
+    _guidance.onManualZoom();
+  }
+
+  /// 用户自己定了焦段（捏合或点胶囊）：本次构图内自动焦段不再启用。
+  void _takeZoomOver() {
+    _guidance.onManualZoom();
+  }
+
+  void _recompose() {
+    _guidance.recompose();
+    unawaited(HapticFeedback.selectionClick());
+    _showToast("重新构图", "镜头会重新算一次焦段");
+  }
+
+  /// 风景：点一下要拍的塔或亭子。[frame] 是这一帧灰度预览的引用，
+  /// 为了在点击的瞬间就能取模板，画面里优先用刚投递的那一帧。
+  void _pickSceneTarget(Offset local, Size surface) {
+    final double x = (local.dx / surface.width).clamp(0.0, 1.0);
+    final double y = (local.dy / surface.height).clamp(0.0, 1.0);
+    final PatchImage? frame = _grayFrame;
+    if (frame == null) {
+      _pendingPick = Offset(x, y);
+      _requestAnalysisFrame(force: true);
       return;
     }
-    final GuideAnchor? anchor = state.anchor;
-    if (anchor == null) {
-      _guidance.setZoomAdjusting(false);
-      return;
-    }
-    // The budget belongs to one framing target. It is re-armed exactly when
-    // the scene, the step or the anchor epoch changes — never on a dropped
-    // frame, a stale tick or a drawer open.
-    final String key =
-        "${state.sceneType.name}|${state.stepIndex}|${anchor.epoch}";
-    if (key != _zoomKey) {
-      _zoomKey = key;
-      _zoomConvergence.reset();
-      _guidance.setZoomCapped(false);
-    }
-    // A detection gap is not a new framing: stop nudging, keep the lock.
-    if (!state.trackingFresh || state.stale) {
-      _guidance.setZoomAdjusting(false);
-      return;
-    }
-    // Once the shot is locked, the focal length stays where it is.
-    if (state.phase == GuidePhase.locked ||
-        state.phase == GuidePhase.recognizing) {
-      _guidance.setZoomAdjusting(false);
-      return;
-    }
-    // A deliberate pinch wins for a few seconds; the camera only takes the
-    // zoom back once the user stops touching it.
+    _guidance.pickSceneTarget(Offset(x, y), frame);
+    unawaited(HapticFeedback.selectionClick());
+    _showToast("已框住这块画面", "转动手机，让准星落到它上面");
+  }
+
+  /// 风景里持续把最近一帧缩成灰度小图，喂给目标跟踪器。其他模式什么都不做：
+  /// 人像有骨架，不需要像素跟踪。
+  void _requestAnalysisFrame({bool force = false}) {
+    if (_grayInFlight && !force) return;
     final DateTime now = DateTime.now();
-    if (_manualZoomAt != null &&
-        now.difference(_manualZoomAt!) < const Duration(seconds: 3)) {
-      _guidance.setZoomAdjusting(false);
+    if (!force &&
+        _grayRequestAt != null &&
+        now.difference(_grayRequestAt!) < const Duration(milliseconds: 90)) {
       return;
     }
-    final Rect? subject = state.detection?.subjectRect;
-    final double? fill = AutoFrame.fillRatio(subject, anchor.frameRect);
-    // Feed the loop the measurement first: it decides whether the last
-    // command has landed yet and whether the lens is finally settled.
-    _zoomConvergence.observe(fill, now);
-    if (_zoomConvergence.converged) {
-      _guidance.setZoomAdjusting(false);
+    final FlutterCameraController? camera = _camera;
+    if (camera == null ||
+        !camera.value.isInitialized ||
+        !camera.value.isStreamingImages ||
+        _grayInFlight) {
       return;
     }
-    if (!_zoomConvergence.ready(now)) return;
-    final double? next = AutoFrame.nextZoom(
-      scene: state.sceneType,
-      subject: subject,
-      frame: anchor.frameRect,
-      anchor: anchor.center,
-      current: _zoom,
-      min: _minZoom,
-      max: _maxZoom,
-    );
-    if (next == null) {
-      // 镜头已经推到自动变焦上限，框却还是空的：这一步变焦真的做不到，
-      // 继续发命令只是让画面反复抽动，改为让用户自己走近。
-      final double ceiling = math.min(_maxZoom, AutoFrame.maxAutoZoom);
-      final bool capped = subject != null &&
-          fill != null &&
-          (subject.center - anchor.center).distance <= 0.30 &&
-          (fill - 1).abs() > AutoFrame.deadbandRatio &&
-          _zoom >= ceiling - 0.02;
-      _guidance.setZoomAdjusting(false);
-      _guidance.setZoomCapped(capped);
-      return;
-    }
-    _zoomConvergence.markCommand(now);
-    _guidance.setZoomCapped(false);
-    _guidance.setZoomAdjusting(true);
-    await _setZoom(next, automatic: true);
+    _grayRequestAt = now;
+    _grayInFlight = true;
+    unawaited(() async {
+      try {
+        // 图像流本来就是开着的：把最近一帧交给像素跟踪。不能停流再拍，
+        // 那会打断检测，而且平台不一定支持无快门取帧。
+        final CameraImage? image = _latestStreamFrame;
+        final PatchImage? frame =
+            image == null ? null : grayPatchFromCameraImage(image);
+        if (frame == null || !mounted) return;
+        _grayFrame = frame;
+        final Offset? pick = _pendingPick;
+        _pendingPick = null;
+        if (pick != null) _guidance.pickSceneTarget(pick, frame);
+        _guidance.submitFrameImage(frame);
+      } finally {
+        _grayInFlight = false;
+      }
+    }());
   }
 
   /// The shutter is never gated by coaching. Shoot, grade, file; if grading
@@ -707,29 +692,39 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       return;
     }
     _capturing = true;
-    _zoomPolicy.reset();
+    // 这一次取景的自动焦段到此为止；下一次取景再重新算。
     // Deliberately do NOT reset the zoom budget here. It belongs to the
     // framing target, and taking a picture is not a new target: re-arming it
     // made the lens walk right after the shot, which read as the picture
-    // jumping on its own. A real target change re-arms it via [_zoomKey].
-    // Freeze the look now: the photo must match what the user saw at this
-    // instant, even if the scene finishes changing while it is processed.
-    final LookSnapshot look = _lookSnapshot;
-    final double tilt = _horizon.isAvailable ? -(_horizon.roll ?? 0) : 0;
+    // jumping on its own.
     final CameraGuidanceState guided = _guidance.state;
     final SceneSignals? shotSignals = guided.detection?.sceneSignals;
+    // Freeze the look now: the photo must match what the user saw at this
+    // instant, even if the scene finishes changing while it is processed.
+    final LookSnapshot look = _tone.freeze(shotSignals);
+    final double tilt = _horizon.isAvailable ? -(_horizon.roll ?? 0) : 0;
+    // 暗光补强计划也在这里冻结：后台处理时不再读一次场景。
+    final LightingPlan lighting = LightingPlan.forFrame(
+      brightness: shotSignals?.brightness,
+      faceBrightness: shotSignals?.faceBrightness,
+    );
+    _shotLighting = lighting;
+    // 分数来自四维评分器（主体 / 构图 / 完整度 / 美感）；连拍择优用同一套
+    // 分，所以"这张多少分"和"连拍里哪张最好"是同一把尺子。
     final PhotoScore shotScore = PhotoScorer.score(PhotoScoreInput(
       alignmentProgress: guided.alignment?.progress ?? 0,
       stabilityProgress: guided.stabilityProgress,
       horizonRadians: guided.horizonRadians,
       brightness: shotSignals?.brightness ?? 0.5,
       backlit: shotSignals?.backlit ?? false,
+      aesthetic: _guidance.aesthetic?.total,
     ));
     setState(() => _flash = true);
     unawaited(HapticFeedback.mediumImpact());
     XFile? capture;
     try {
-      await _zoomSettled?.future;
+      // 快门拍到的必须是静止后的焦段：等挂起中的那条倍率命令落地。
+      await _zoom.settled;
       if (camera.value.isStreamingImages) {
         try {
           await camera.stopImageStream();
@@ -762,6 +757,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       compositionTitle:
           guided.selectedCandidate?.title ?? guided.compositionTitle,
       retouch: _retouchOn && guided.sceneType == PhotoScene.portrait,
+      lighting: _shotLighting,
     );
     if (!mounted) return;
     setState(() => _pending.add(shot));
@@ -846,6 +842,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _showShotStrip = true;
       _showFilmDrawer = false;
     });
+    _tone.setDrawerOpen(false);
   }
 
   /// Bottom-left corner is the library. In a free session it reviews this
@@ -912,28 +909,15 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       _speak("就是现在，按快门");
     }
     _wasReady = ready;
-    _syncLookPreview(state, now);
+    // 控制器算好了一份焦段：走一次，走完就停。这里不轮询、不重发。
+    if (state.zoomAdjusting && !_zoomRunning) {
+      unawaited(_runAutoZoom());
+    }
+    // 亮度基准只驱动预览子树，不经过整页 setState。
+    _tone.syncPreview(state, now: now);
     _syncLookRecommendation(state);
-  }
-
-  /// The preview runs on the same numbers the shot will use. Recomputing the
-  /// matrix at 4Hz is enough: colour does not need 60fps, and rebuilding the
-  /// camera preview every frame would fight the image stream.
-  void _syncLookPreview(CameraGuidanceState state, DateTime now) {
-    final double brightness =
-        state.detection?.sceneSignals?.brightness ?? _lookPivot.value;
-    if ((brightness - _lookPivot.value).abs() < 0.02 &&
-        (_lastLookUpdate == null ||
-            now.difference(_lastLookUpdate!) <
-                const Duration(milliseconds: 220))) {
-      return;
-    }
-    if (_lastLookUpdate != null &&
-        now.difference(_lastLookUpdate!) < const Duration(milliseconds: 220)) {
-      return;
-    }
-    _lastLookUpdate = now;
-    _lookPivot.value = brightness.clamp(0.05, 0.95);
+    // 风景里持续喂跟踪帧（节流在 _requestAnalysisFrame 里）。
+    if (state.mode == SceneMode.scenery) _requestAnalysisFrame();
   }
 
   /// One bubble per scene, only while the user has not picked a stock by hand.
@@ -941,28 +925,10 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     final PhotoScene scene = state.sceneType;
     if (scene == PhotoScene.unknown || scene == _lookScene) return;
     _lookScene = scene;
-    _recommendation = null;
     _bubbleTimer?.cancel();
-    if (_lookChosen || _showFilmDrawer) return;
-    final SceneSignals? signals = state.detection?.sceneSignals;
-    final LookRecommendation base = FilmRecommender.recommend(
-      sceneLabel: scene.label,
-      brightness: signals?.brightness ?? 0.5,
-      backlit: signals?.backlit ?? false,
-    );
-    // A profile that cares about this scene loads its own stock; the sentence
-    // is rewritten in that profile's voice.
-    final FilmLook look = _profile.preferredFilm(scene, fallback: base.look);
-    final LookRecommendation pick = LookRecommendation(
-      look: look,
-      reason: _profile.copy(
-        base.reason,
-        reason: look.id == _profile.filmId && look.id != base.look.id
-            ? "这是${_profile.name}模式的默认胶卷"
-            : null,
-      ),
-    );
+    final LookRecommendation? pick = _tone.recommendFor(scene, state);
     setState(() => _recommendation = pick);
+    if (pick == null) return;
     _bubbleTimer = Timer(const Duration(seconds: 5), () {
       if (mounted && _recommendation?.look.id == pick.look.id) {
         setState(() => _recommendation = null);
@@ -979,64 +945,25 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   }
 
   void _applyLook(FilmLook look, {required bool chosen}) {
-    setState(() {
-      _look = look;
-      _lookChosen = _lookChosen || chosen;
-    });
+    _tone.apply(look, chosen: chosen);
     _showToast(look.name, "已应用到画面");
   }
 
   /// Holding the shutter rolls frames. Every frame is kept: silently throwing
   /// away eight of nine photos is worse than no burst at all.
   Future<void> _stopBurst() async {
-    _bursting = false;
+    await _bursts.stop();
   }
 
   Future<void> _startBurst() async {
-    if (_bursting) return;
-    _bursting = true;
-    _burstCount = 0;
-    if (mounted) setState(() {});
-    while (_bursting && _burstCount < 10 && mounted) {
-      while (_capturing && mounted) {
-        await Future<void>.delayed(const Duration(milliseconds: 40));
-      }
-      if (!_bursting || !mounted) break;
-      await _takePhoto();
-      _burstCount += 1;
-      await Future<void>.delayed(const Duration(milliseconds: 220));
-    }
-    final int total = _burstCount;
-    _bursting = false;
-    _burstCount = 0;
-    if (!mounted) return;
-    setState(() {});
-    if (total > 1) _showToast("连拍 $total 张", "已按顺序存入相册");
+    await _bursts.start();
   }
 
   /// Speech only exists for the person being photographed. Every phrase is
   /// short, and a failed request simply means silence — the screen always
   /// says the same thing.
   void _speak(String text) {
-    if (!_voiceOn) return;
-    final DateTime now = DateTime.now();
-    if (_lastVoiceAt != null &&
-        now.difference(_lastVoiceAt!) < const Duration(milliseconds: 2200)) {
-      return;
-    }
-    _lastVoiceAt = now;
-    unawaited(() async {
-      try {
-        final String? audio = await BriefingTtsApi.fetchSpeech(
-          text,
-          timeout: const Duration(seconds: 4),
-        );
-        if (audio == null || audio.isEmpty || !mounted) return;
-        await TtsPlayer.instance.playFromBase64(audio);
-      } catch (_) {
-        // Silence is an acceptable outcome for a convenience feature.
-      }
-    }());
+    unawaited(_voice.speak(text));
   }
 
   @override
@@ -1130,9 +1057,18 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       final Size fitted =
           applyBoxFit(BoxFit.cover, frame, constraints.biggest).destination;
       // The alignment test must measure the same surface the overlay paints on
-      // — that is [fitted], not the cropped viewport. Passing the visible box
-      // made the drawn ring and the judgement ring two different circles.
+      // — that is [fitted], not the cropped viewport.
       _guidance.setViewport(fitted);
+      // 可见区域 = 相机画面上不被裁掉、也不被底部面板盖住的那一块。
+      final Rect visible = visibleViewfinder(
+        canvas: Offset.zero & constraints.biggest,
+        surface: fitted,
+        bottomInset: _showFilmDrawer
+            ? FilmDrawer.height
+            : (_showShotStrip ? ShotStripSheet.height : 0),
+      );
+      _guidance.submitVisibleRect(visible);
+      _requestAnalysisFrame();
       return Stack(
         fit: StackFit.expand,
         clipBehavior: Clip.hardEdge,
@@ -1146,11 +1082,13 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 onTapDown: (TapDownDetails d) {
                   if (_showFilmDrawer) {
                     setState(() => _showFilmDrawer = false);
+                    _tone.setDrawerOpen(false);
                     return;
                   }
-                  // A tap on the tracked subject locks it; an empty tap still
-                  // focuses, exactly like a system camera.
-                  if (_guidance.lockSubjectAt(d.localPosition, fitted)) {
+                  // 风景里点一下：以点击处那一小块画面为模板跟踪，它就成为
+                  // 彩色目标环。人像里点的是对焦，和系统相机一致。
+                  if (_guidance.state.mode == SceneMode.scenery) {
+                    _pickSceneTarget(d.localPosition, fitted);
                     return;
                   }
                   unawaited(_focusAtPoint(d.localPosition, fitted));
@@ -1158,17 +1096,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                 onDoubleTap: () =>
                     setState(() => _showCompositions = !_showCompositions),
                 onLongPress: () => setState(() => _showCues = !_showCues),
-                onScaleStart: (ScaleStartDetails d) {
-                  _pinchBase = _zoom;
-                },
+                onScaleStart: (ScaleStartDetails d) => _zoom.pinchStart(),
                 onScaleUpdate: (ScaleUpdateDetails d) {
-                  if (d.pointerCount < 2 || !_canZoom) return;
-                  _manualZoomAt = DateTime.now();
-                  final double next =
-                      (_pinchBase * d.scale).clamp(_minZoom, _maxZoom);
-                  if ((next - _zoom).abs() > 0.01) {
-                    unawaited(_setZoom(next));
-                  }
+                  if (d.pointerCount < 2 || !_zoom.canZoom) return;
+                  // 用户的捏合优先，而且一直优先：本次构图内自动焦段退出。
+                  _takeZoomOver();
+                  unawaited(_zoom.pinch(d).then((bool changed) {
+                    if (changed && mounted) setState(() {});
+                  }));
                 },
                 onVerticalDragUpdate: (DragUpdateDetails d) {
                   if (_focusAt != null) {
@@ -1176,14 +1111,16 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                   }
                 },
                 child: Stack(fit: StackFit.expand, children: <Widget>[
-                  _buildFilteredPreview(camera),
+                  // 实时胶卷：矩阵来自与成片同一个 LookSnapshot。
+                  _tone.buildPreview(camera.buildPreview()),
                   ListenableBuilder(
                       listenable: _guidance,
                       builder: (_, __) => CameraGuidanceOverlay(
                           state: _guidance.state,
                           referenceImageBytes: _referenceBytes,
                           template:
-                              _templateOverride ?? CompositionTemplate.auto)),
+                              _templateOverride ?? CompositionTemplate.auto,
+                          horizonY: _guidance.horizonLineY)),
                   _buildFocusIndicator(fitted),
                 ]),
               ),
@@ -1192,41 +1129,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         ],
       );
     });
-  }
-
-  /// The live film look. The matrix comes from the same [LookSnapshot] the
-  /// capture pipeline will use, so the saved photo matches this frame.
-  Widget _buildFilteredPreview(FlutterCameraController camera) {
-    final Widget preview = RepaintBoundary(child: camera.buildPreview());
-    // 只让这一小块跟着亮度基准重建：相机画面本身作为 child 原样复用。
-    return ValueListenableBuilder<double>(
-      valueListenable: _lookPivot,
-      child: preview,
-      builder: (_, __, Widget? child) {
-        final Widget source = child ?? preview;
-        final LookSnapshot snapshot = _lookSnapshot;
-        if (snapshot.isIdentity) return source;
-        final Widget graded = ColorFiltered(
-          colorFilter: ColorFilter.matrix(snapshot.previewMatrix),
-          child: source,
-        );
-        final FilmRenderSettings settings = snapshot.settings;
-        if (settings.grain <= 0 && settings.vignette <= 0) return graded;
-        return Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            graded,
-            if (settings.grain > 0)
-              _GrainOverlay(
-                intensity: settings.grain,
-                seed: _look.id.hashCode,
-              ),
-            if (settings.vignette > 0)
-              _VignetteOverlay(strength: settings.vignette),
-          ],
-        );
-      },
-    );
   }
 
   /// The camera reports its preview buffer in sensor order, which is landscape
@@ -1407,8 +1309,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  /// Three suggested looks, shown once per scene and gone after eight
-  /// seconds if nobody touches them.
   /// One bubble of film advice inside the viewfinder. It is the only piece of
   /// filter copy on screen; the stock itself is already in the picture.
   Widget _buildLookBubble() {
@@ -1437,14 +1337,15 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       bottom: 0,
       child: FilmDrawer(
         looks: FilmLooks.all,
-        current: _look,
-        strength: _lookStrength,
+        current: _tone.look,
+        strength: _tone.strength,
         onSelected: (FilmLook look) => _applyLook(look, chosen: true),
-        onStrength: (double value) {
-          setState(() => _lookStrength = value.clamp(0.0, 1.0));
-        },
+        onStrength: _tone.setStrength,
         onClear: () => _applyLook(FilmLooks.original, chosen: true),
-        onCollapse: () => setState(() => _showFilmDrawer = false),
+        onCollapse: () {
+          setState(() => _showFilmDrawer = false);
+          _tone.setDrawerOpen(false);
+        },
       ),
     );
   }
@@ -1479,6 +1380,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       horizonRadians: state.horizonRadians,
       brightness: signals?.brightness ?? 0.5,
       backlit: signals?.backlit ?? false,
+      aesthetic: _guidance.aesthetic?.total,
     ));
     _lessonTimer?.cancel();
     setState(() {
@@ -1500,7 +1402,15 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          _buildZoomCapsule(),
+          _zoom.buildCapsule(onManualPick: _takeZoomOver),
+          // 自动焦段只调一次：给了用户一个"再来一次"的出口，否则一旦
+          // 捏过、或者人物大小变了，本轮就再也等不到镜头动。
+          if (state.mode == SceneMode.subject &&
+              state.phase != GuidePhase.recognizing &&
+              (_zoom.canZoom || state.zoomCapped)) ...<Widget>[
+            const SizedBox(height: 6),
+            _buildRecomposeChip(),
+          ],
           const SizedBox(height: 10),
           SizedBox(
             height: 84,
@@ -1539,51 +1449,28 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
   }
 
-  /// The focal lengths the phone actually has, in the language phones use:
-  /// one capsule holding `1× 2× 3×`, the active one in white. The taps are
-  /// the labels themselves — three separate pills inside one pill reads as
-  /// three buttons competing instead of one control.
-  Widget _buildZoomCapsule() {
-    if (!_canZoom || _maxZoom <= 1.05) return const SizedBox.shrink();
-    final List<double> stops = <double>[
-      if (_minZoom <= 0.65) 0.5,
-      1,
-      if (_maxZoom >= 1.9) 2,
-      if (_maxZoom >= 2.9) 3,
-    ];
-    // Only an in-between value gets its own slot (the camera is mid-converge).
-    // When the lens sits on a real stop, repeating it is noise.
-    final bool between =
-        stops.every((double stop) => (_zoom - stop).abs() > 0.12);
-    // Frosted glass: the picture stays visible through the control, so the
-    // chips read as an overlay on the scene rather than a sticker on top of
-    // it. Same position phones converged on — centred just above the shutter.
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(14),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.14),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.30),
-              width: 0.8,
+  /// "重新构图"：焦段重新算一次。它和"主体丢失 1.5 秒后重新出现"是仅有的
+  /// 两个重新计算的机会——镜头不会自己来回找。
+  Widget _buildRecomposeChip() {
+    return GestureDetector(
+      onTap: _recompose,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.34),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.crop_free_rounded, color: Colors.white70, size: 12),
+            SizedBox(width: 5),
+            Text(
+              "重新构图",
+              style: TextStyle(color: Colors.white70, fontSize: 11),
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              for (final double stop in stops)
-                _ZoomChip(
-                  value: stop,
-                  active: (_zoom - stop).abs() < 0.08,
-                  onTap: () => unawaited(_setZoom(stop)),
-                ),
-              if (between) _ZoomChip(value: _zoom, active: true, onTap: () {}),
-            ],
-          ),
+          ],
         ),
       ),
     );
@@ -1616,10 +1503,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           : Colors.black.withValues(alpha: 0.38),
       shape: const CircleBorder(),
       child: InkWell(
-        onTap: () => setState(() {
-          _showFilmDrawer = !_showFilmDrawer;
-          _showShotStrip = false;
-        }),
+        onTap: () {
+          final bool next = !_showFilmDrawer;
+          setState(() {
+            _showFilmDrawer = next;
+            _showShotStrip = false;
+          });
+          _tone.setDrawerOpen(next);
+        },
         customBorder: const CircleBorder(),
         child: SizedBox(
           width: 42,
@@ -1627,7 +1518,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           child: Center(
             child: CustomPaint(
               size: const Size(20, 18),
-              painter: _FilterGlyphPainter(
+              painter: FilterGlyphPainter(
                 color: _showFilmDrawer ? Colors.black : Colors.white,
               ),
             ),
@@ -1670,20 +1561,17 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   void _cycleProfile() {
     final int index = PhotographerProfiles.all.indexOf(_profile);
-    final PhotographerProfile next = PhotographerProfiles
-        .all[(index + 1) % PhotographerProfiles.all.length];
+    final PhotographerProfile next =
+        PhotographerProfiles.all[(index + 1) % PhotographerProfiles.all.length];
     _applyProfile(next);
   }
 
   void _applyProfile(PhotographerProfile profile) {
     if (profile.id == _profile.id) return;
-    setState(() {
-      _profile = profile;
-      _look = profile.film;
-      _lookChosen = true;
-      _recommendation = null;
-    });
+    _profile = profile;
+    _recommendation = null;
     _bubbleTimer?.cancel();
+    _tone.setProfile(profile);
     _guidance.setProfile(profile);
     _showToast("${profile.name}模式", profile.tagline);
   }
@@ -1697,6 +1585,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           "${_profile.tagline}\n\n"
           "构图优先：${_profile.compositionBias.isEmpty ? "自动" : _profile.compositionBias.map(_compositionName).join(" → ")}\n"
           "默认胶卷：${_profile.film.name}\n"
+          "修图：${_profile.retouch.label}\n"
           "取景松紧：${_profile.zoomBias < 1 ? "留白更多" : "更紧凑"}\n"
           "提示语气：${_profile.copyTone == CopyTone.teach ? "解释原因" : "只说怎么做"}",
         ),
@@ -1720,6 +1609,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
         CompositionKind.skyRoom => "天空留白",
         CompositionKind.symmetry => "对称",
         CompositionKind.topDown => "俯拍",
+        CompositionKind.sideBySide => "并排",
       };
 
   /// Spoken coaching, only meaningful when the phone is handed to someone
@@ -1727,12 +1617,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Widget _buildVoiceButton() {
     if (!_isAgentSession) return const SizedBox.shrink();
     return _glassButton(
-      _voiceOn ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+      _voice.isOn ? Icons.volume_up_rounded : Icons.volume_off_rounded,
       () {
-        setState(() => _voiceOn = !_voiceOn);
-        if (_voiceOn) _speak("我在看着，按我说的摆就好");
+        final bool next = !_voice.isOn;
+        _voice.setEnabled(next);
+        setState(() {});
+        if (next) _speak("我在看着，按我说的摆就好");
       },
-      active: _voiceOn,
+      active: _voice.isOn,
       size: 42,
     );
   }
@@ -1863,14 +1755,10 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     final double progress = (state.stabilityProgress).clamp(0.0, 1.0);
     // The inner ring fills while the frame settles; once it closes the button
     // lights up. The shot itself is always a tap: no camera fires on its own.
+    final bool bursting = _bursts.isBursting;
     return GestureDetector(
       onTap: enabled ? () => unawaited(_takePhoto()) : null,
-      onLongPressStart: enabled
-          ? (_) {
-              unawaited(HapticFeedback.heavyImpact());
-              unawaited(_startBurst());
-            }
-          : null,
+      onLongPressStart: enabled ? (_) => unawaited(_startBurst()) : null,
       onLongPressEnd: enabled ? (_) => unawaited(_stopBurst()) : null,
       behavior: HitTestBehavior.opaque,
       child: SizedBox(
@@ -1893,12 +1781,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
               ),
             AnimatedContainer(
               duration: const Duration(milliseconds: 160),
-              width: _bursting ? 58 : 66,
-              height: _bursting ? 58 : 66,
+              width: bursting ? 58 : 66,
+              height: bursting ? 58 : 66,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 // A hollow ring, like a camera, not a button with an icon.
-                color: _bursting
+                color: bursting
                     ? Colors.white.withValues(alpha: 0.82)
                     : Colors.transparent,
                 border: Border.all(
@@ -1992,17 +1880,19 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     WidgetsBinding.instance.removeObserver(this);
     _focusTimer?.cancel();
     _toastTimer?.cancel();
-    _zoomTimer?.cancel();
-    _bursting = false;
+    _zoomRun += 1;
     _recoveryTimer?.cancel();
     _bubbleTimer?.cancel();
     _lessonTimer?.cancel();
     _pipeline.dispose();
+    _bursts.dispose();
     unawaited(_closeCamera());
     unawaited(_rollSubscription?.cancel());
     unawaited(_motionSubscription?.cancel());
     _horizon.dispose();
-    _lookPivot.dispose();
+    _tone
+      ..removeListener(_onToneChanged)
+      ..dispose();
     _guidance
       ..removeListener(_onGuidanceChanged)
       ..dispose();
@@ -2010,162 +1900,34 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   }
 }
 
+/// 取景面上真正看得见的那一块，坐标相对整幅相机画面 [surface]（0..1，
+/// 左上原点）。相机画面对 [canvas] 按 cover 铺满，上下会被裁掉；底部还会
+/// 被胶卷抽屉或底片条压住。准星画在这块可见区域的正中——不是整幅画面的
+/// 正中，否则在长屏手机上和用户眼睛看到的中心差出好几十像素。
+Rect visibleViewfinder({
+  required Rect canvas,
+  required Size surface,
+  double bottomInset = 0,
+}) {
+  if (canvas.isEmpty || surface.width <= 0 || surface.height <= 0) {
+    return const Rect.fromLTWH(0, 0, 1, 1);
+  }
+  final Rect placed = Rect.fromCenter(
+    center: canvas.center,
+    width: surface.width,
+    height: surface.height,
+  );
+  final Rect shown = placed.intersect(canvas);
+  if (shown.isEmpty) return const Rect.fromLTWH(0, 0, 1, 1);
+  final double bottom = math
+      .min(shown.bottom, canvas.bottom - bottomInset)
+      .clamp(shown.top, shown.bottom);
+  return Rect.fromLTRB(
+    (shown.left - placed.left) / placed.width,
+    (shown.top - placed.top) / placed.height,
+    (shown.right - placed.left) / placed.width,
+    (bottom - placed.top) / placed.height,
+  );
+}
+
 typedef FlutterCameraController = CameraController;
-
-/// One focal length inside the shared capsule: a label, not a button. The
-/// active stop is white and bold; the others are dimmed. No per-item
-/// background — the capsule around them is the only container.
-class _ZoomChip extends StatelessWidget {
-  const _ZoomChip({
-    required this.value,
-    required this.active,
-    required this.onTap,
-  });
-
-  final double value;
-  final bool active;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final String label = value == value.roundToDouble()
-        ? "${value.toInt()}×"
-        : "${value.toStringAsFixed(1)}×";
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: active ? Colors.white : Colors.white.withValues(alpha: 0.55),
-            fontSize: 12,
-            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-            letterSpacing: 0.2,
-            shadows: const <Shadow>[
-              Shadow(color: Color(0x73000000), blurRadius: 2),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Preview grain. Kept very light (≤6%) and deterministic, so it reads as film
-/// texture instead of video noise.
-class _GrainOverlay extends StatelessWidget {
-  const _GrainOverlay({required this.intensity, required this.seed});
-
-  final double intensity;
-  final int seed;
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: CustomPaint(
-        painter: _GrainPainter(
-          alpha: (intensity.clamp(0.0, 1.0) * 0.06),
-          seed: seed,
-        ),
-        size: Size.infinite,
-      ),
-    );
-  }
-}
-
-class _GrainPainter extends CustomPainter {
-  const _GrainPainter({required this.alpha, required this.seed});
-
-  final double alpha;
-  final int seed;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final math.Random random = math.Random(seed);
-    final Paint light = Paint()
-      ..color = Colors.white.withValues(alpha: alpha);
-    final Paint dark = Paint()
-      ..color = Colors.black.withValues(alpha: alpha * 0.85);
-    final int count = (size.width * size.height / 2400).clamp(300, 1600).toInt();
-    for (int i = 0; i < count; i += 1) {
-      final Offset point = Offset(
-        random.nextDouble() * size.width,
-        random.nextDouble() * size.height,
-      );
-      canvas.drawCircle(
-        point,
-        0.4 + random.nextDouble() * 0.8,
-        i.isEven ? light : dark,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _GrainPainter oldDelegate) =>
-      oldDelegate.alpha != alpha || oldDelegate.seed != seed;
-}
-
-/// Corner falloff, capped at 12% like the captured vignette.
-class _VignetteOverlay extends StatelessWidget {
-  const _VignetteOverlay({required this.strength});
-
-  final double strength;
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            radius: 0.78,
-            stops: const <double>[0.55, 1.0],
-            colors: <Color>[
-              const Color(0x00000000),
-              Colors.black.withValues(
-                alpha: (strength.clamp(0.0, 1.0) * 0.12),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The three overlapping circles every phone camera uses for "colour/filter".
-/// Drawn instead of picked from an icon font: the Material icon for this is a
-/// half-frame camera, which reads as "switch camera", not "choose a stock".
-class _FilterGlyphPainter extends CustomPainter {
-  const _FilterGlyphPainter({required this.color});
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final Paint fill = Paint()..style = PaintingStyle.fill;
-    // Three circles sharing a centre, the way iOS draws its filter button:
-    // small enough to overlap, so the glyph reads as one mark, not a cluster.
-    final double r = size.height * 0.27;
-    final Offset center = Offset(size.width / 2, size.height / 2);
-    final double orbit = r * 0.62;
-    fill.color = color.withValues(alpha: 0.45);
-    canvas.drawCircle(center + Offset(-orbit, -orbit * 0.72), r, fill);
-    fill.color = color.withValues(alpha: 0.65);
-    canvas.drawCircle(center + Offset(orbit, -orbit * 0.72), r, fill);
-    fill.color = color.withValues(alpha: 0.98);
-    canvas.drawCircle(center + Offset(0, orbit * 0.78), r, fill);
-    final Paint edge = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.2
-      ..color = color.withValues(alpha: 0.95);
-    canvas.drawCircle(center + Offset(0, orbit * 0.78), r, edge);
-  }
-
-  @override
-  bool shouldRepaint(covariant _FilterGlyphPainter oldDelegate) =>
-      oldDelegate.color != color;
-}

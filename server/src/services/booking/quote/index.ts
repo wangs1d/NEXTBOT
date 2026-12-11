@@ -25,11 +25,18 @@ export {
 export {
   createFlyAiHotelSource,
   createFlyAiFlightSource,
+  createFlyAiTrainSource,
   createDefaultFlyAiRunner,
   flyAiHotelSearchArgs,
+  flyaiCallStats,
   type FlyAiRunner,
   type FlyAiRunResult,
+  type FlyAiCallStats,
 } from "./flyai-quote-source.js";
+export {
+  clearFlyaiResponseCache,
+  flyaiCacheTtlMs,
+} from "./flyai-response-cache.js";
 export {
   createCtripFlightSource,
   parseCtripFlightText,

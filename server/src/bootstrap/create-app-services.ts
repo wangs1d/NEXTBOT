@@ -1,5 +1,4 @@
 import { getDataDir } from "../config/data-dir.js";
-import { resolvePublicBaseUrl } from "../payments/base-url.js";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
@@ -1259,7 +1258,7 @@ export async function createAppServices(
   // 初始化统一预订服务（方案 A：网约车/家政/餐厅共用编排——两阶段确认 +
   // 单笔/单日限额 + 订单落库；Provider 按 BOOKING_MODE 组装）。
   const bookingConfig = getBookingConfig();
-  // 实时报价比价抽象层：local 价格库保底 + 飞猪 FlyAI CLI 实时源（酒店/机票，
+  // 实时报价比价抽象层：local 价格库保底 + 飞猪 FlyAI CLI 实时源（酒店/机票/火车票，
   // 装 flyai CLI 即出价：npm i -g @fly-ai/flyai-cli）+ 浏览器代查源（携程机票）。
   // 源可用性由各自 fetch 内部判定（CLI 未装 / Playwright 未装都如实返回错误），
   // 聚合器汇总，故这里无条件挂载。
@@ -1943,19 +1942,10 @@ export async function createAppServices(
       return full;
     },
   });
-  const travelPlanningService = new TravelPlanningService(weatherService, {
-    // 端口产物是本机落盘图（/agent/images/... 相对路径）。规划链所有消费点都要求
-    // http(s) 绝对 URL（fetchStockImagesFor / fetchReachableImages / 封面候选过滤），
-    // 相对路径会被整链丢弃——2026-12-10 卡片无图主因。这里补上本机对外基址。
-    searchImages: async (query, limit) => {
-      const res = await upstreamSearchService.searchImages(query, limit ?? 4, "shared-travel-img");
-      const base = resolvePublicBaseUrl().replace(/\/+$/, "");
-      return res.items
-        .map((it) => it.mediaUrl)
-        .filter((u): u is string => Boolean(u))
-        .map((u) => (/^https?:/i.test(u) ? u : `${base}${u.startsWith("/") ? "" : "/"}${u}`));
-    },
-  }, travelHeatEnricher);
+  // 旅游卡片不用图片搜索端口（2026-12-11 用户定调）：配图主源是媒体库里的
+  // 飞猪官图，兜底只走国内高德实拍 / 国外 Wikimedia。搜索端口仅服务日常
+  // search_images 工具。这里只注入天气与热度依赖。
+  const travelPlanningService = new TravelPlanningService(weatherService, travelHeatEnricher);
   // 2026-10-12 用户决定下线 POI 视频能力，评论的数据来源是视频评论区（无视频即无评论），
   // 两者一并下线：searchVideos / searchReviews 端口、media 表的 video/review 行、
   // 桌面与手机端的渲染区块全部移除。媒体库只剩照片一类。
@@ -1964,7 +1954,7 @@ export async function createAppServices(
   // 旅行数据维护：把媒体补全能力（照片+视频+评论）接进维护服务，
   // 并在启动后延迟跑一次存量图片本地化（把历史遗留的第三方外链抓成本机资产）。
   travelDataRefresh.setMediaFetcher((name, type, lat, lon, destination, nameEn) =>
-    travelPlanningService.backfillMediaForPoi(name, type, lat, lon, destination, nameEn),
+    travelPlanningService.backfillMediaForPoi(name, type, lat, lon, destination, nameEn, true),
   );
   travelDataRefresh.scheduleStartupLocalize();
   // 存量行程封面分流：同目的地多份行程不再共用一张卡面图（启动后延迟跑一次）

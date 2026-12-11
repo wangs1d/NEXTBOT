@@ -1,6 +1,8 @@
 import "auto_composition.dart";
 import "composition_candidates.dart";
 import "look_presets.dart";
+import "photo_auto_enhance.dart";
+import "pose_guidance.dart";
 
 /// How the viewfinder talks to the user.
 ///
@@ -9,13 +11,99 @@ import "look_presets.dart";
 /// craft while the user shoots.
 enum CopyTone { brief, teach }
 
+/// 拍后修图的方向。风景要"通透"（压灰、提对比、干净的蓝），人像要"肤色
+/// 柔和"，纪实保持原样。它是人设的一部分：换人设，成片的调子也跟着换。
+class RetouchPreset {
+  const RetouchPreset({
+    required this.id,
+    required this.label,
+    this.exposure = 1,
+    this.contrast = 1,
+    this.saturation = 1,
+    this.warmth = 0,
+    this.clarity = 0,
+  });
+
+  final String id;
+  final String label;
+
+  /// 在胶卷基础上的增益（1 = 不变）。
+  final double exposure;
+  final double contrast;
+  final double saturation;
+
+  /// 冷暖，-1..1（0.03 大约是 8 个色阶的偏移）。
+  final double warmth;
+
+  /// 通透度，0..1：局部对比 + 去灰。0 = 不动。
+  final double clarity;
+
+  /// 把这一档修图叠到胶卷算出来的调整值上。
+  PhotoAdjustments apply(PhotoAdjustments base) => PhotoAdjustments(
+        exposure: (base.exposure * exposure).clamp(0.8, 1.55).toDouble(),
+        contrast: (base.contrast * contrast).clamp(0.85, 1.35).toDouble(),
+        saturation: (base.saturation * saturation).clamp(0.0, 1.45).toDouble(),
+        warmth: (base.warmth + warmth).clamp(-0.10, 0.10).toDouble(),
+      );
+}
+
+/// 一档修图的库。id 用来持久化，和胶卷的 id 一样。
+abstract final class RetouchPresets {
+  /// 原样：人设只给胶卷，不额外修。
+  static const RetouchPreset none = RetouchPreset(id: "none", label: "原样");
+
+  /// 通透：风景用。压一点高光、加中灰对比，天空更干净。
+  static const RetouchPreset clear = RetouchPreset(
+    id: "clear",
+    label: "通透",
+    exposure: 0.99,
+    contrast: 1.08,
+    saturation: 1.04,
+    warmth: -0.012,
+    clarity: 0.45,
+  );
+
+  /// 肤色柔和：人像用。略提亮，少加对比，保护肤色。
+  static const RetouchPreset skinSoft = RetouchPreset(
+    id: "skinSoft",
+    label: "肤色柔和",
+    exposure: 1.04,
+    contrast: 1.0,
+    saturation: 0.98,
+    warmth: 0.015,
+    clarity: 0.12,
+  );
+
+  /// 纪实：只按胶卷来，不动高光。
+  static const RetouchPreset faithful = RetouchPreset(
+    id: "faithful",
+    label: "原色",
+    clarity: 0.18,
+  );
+
+  static const List<RetouchPreset> all = <RetouchPreset>[
+    clear,
+    skinSoft,
+    faithful,
+    none,
+  ];
+
+  static RetouchPreset byId(String? id) {
+    for (final RetouchPreset preset in all) {
+      if (preset.id == id) return preset;
+    }
+    return none;
+  }
+}
+
 /// A switchable "photographer personality": the same camera, different
 /// defaults.
 ///
 /// A profile is not a skin. It changes real decisions: which framing is offered
-/// first, how tight the recommended frame is, which film stock is loaded, and
-/// how the coaching is phrased. Two profiles must produce visibly different
-/// behaviour on the same scene, otherwise switching is pointless.
+/// first, how tight the recommended frame is, which film stock is loaded, how
+/// the saved photo is retouched, which stances are coached, and how the
+/// coaching is phrased. Two profiles must produce visibly different behaviour
+/// on the same scene, otherwise switching is pointless.
 class PhotographerProfile {
   const PhotographerProfile({
     required this.id,
@@ -26,12 +114,15 @@ class PhotographerProfile {
     this.zoomBias = 1.0,
     required this.filmId,
     this.copyTone = CopyTone.brief,
+    this.retouchId = "none",
+    this.poseTemplates = const <PoseTemplateId>[],
+    this.wideAngleBias = 0,
   });
 
   /// Stable id used by persistence and tests.
   final String id;
 
-  /// Short label shown on the chip: "纪实" / "人像".
+  /// Short label shown on the chip: "纪实" / "人像" / "风景".
   final String name;
 
   /// One sentence shown when the profile is introduced.
@@ -53,8 +144,25 @@ class PhotographerProfile {
 
   final CopyTone copyTone;
 
+  /// 拍后修图的方向（[RetouchPresets] 的 id）。
+  final String retouchId;
+
+  /// 这个人设会提示的姿势模板。空表示不限（自由拍摄时按骨架自己猜）。
+  final List<PoseTemplateId> poseTemplates;
+
+  /// 广角倾向：≥ 0.5 时风景自动焦段会把镜头往广角端拉（0.5×/1×），
+  /// 不够宽时提示"往后退两步"。
+  final double wideAngleBias;
+
   /// Default stock for this profile.
   FilmLook get film => FilmLooks.byId(filmId);
+
+  /// 拍后修图的方向。
+  RetouchPreset get retouch => RetouchPresets.byId(retouchId);
+
+  /// 这个人设会不会提示这个姿势。
+  bool coachesPose(PoseTemplateId template) =>
+      poseTemplates.isEmpty || poseTemplates.contains(template);
 
   /// How much this profile cares about [scene], 0..1.
   double biasFor(PhotoScene scene) => (sceneBias[scene] ?? 0).clamp(0.0, 1.0);
@@ -137,6 +245,11 @@ abstract final class PhotographerProfiles {
     zoomBias: 0.94,
     filmId: "cc",
     copyTone: CopyTone.brief,
+    retouchId: "faithful",
+    poseTemplates: <PoseTemplateId>[
+      PoseTemplateId.naturalStanding,
+      PoseTemplateId.walking,
+    ],
   );
 
   /// Portrait: tighter frames, skin-first stock, coaching that explains why.
@@ -158,11 +271,47 @@ abstract final class PhotographerProfiles {
     zoomBias: 1.06,
     filmId: "portra400",
     copyTone: CopyTone.teach,
+    retouchId: "skinSoft",
+    poseTemplates: <PoseTemplateId>[
+      PoseTemplateId.naturalStanding,
+      PoseTemplateId.profile,
+      PoseTemplateId.lookingBack,
+      PoseTemplateId.chinRest,
+      PoseTemplateId.handsOnHips,
+      PoseTemplateId.leaningWall,
+    ],
+  );
+
+  /// 风景：对应 DOKA 里那位"先找地平线"的摄影师。优先三分地平线和对称，
+  /// 偏好广角，修图偏通透。
+  static const PhotographerProfile landscape = PhotographerProfile(
+    id: "landscape",
+    name: "风景",
+    tagline: "等光、端平、退远一点",
+    sceneBias: <PhotoScene, double>{
+      PhotoScene.landscape: 0.55,
+      PhotoScene.architecture: 0.35,
+      PhotoScene.plant: 0.20,
+    },
+    compositionBias: <CompositionKind>[
+      CompositionKind.thirds,
+      CompositionKind.symmetry,
+      CompositionKind.skyRoom,
+      CompositionKind.environment,
+    ],
+    zoomBias: 0.92,
+    filmId: "cc",
+    copyTone: CopyTone.teach,
+    retouchId: "clear",
+    wideAngleBias: 0.7,
+    // 风景不指点身体动作：有的是人站在景里，那是人像的事。
+    poseTemplates: <PoseTemplateId>[PoseTemplateId.naturalStanding],
   );
 
   static const List<PhotographerProfile> all = <PhotographerProfile>[
     documentary,
     portrait,
+    landscape,
   ];
 
   static PhotographerProfile byId(String? id) {

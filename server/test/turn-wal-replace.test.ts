@@ -141,3 +141,19 @@ test("userImageUrls 一并补写（2026-11-18）：无图轮不添字段，有�
   assert.deepEqual(replaced.userImageUrls, urls);
   assert.equal(replaced.userText, "帮我规划三亚2天", "其余字段不能被回写抹掉");
 });
+
+test("出口补写 summaryCard / pushedCards：随行落盘，历史可重建 side-channel 卡", () => {
+  const raw = line({});
+  const out = replaceAssistantTextInJsonl(raw, {
+    actorId: "a@x.com",
+    messageId: "msg-1",
+    assistantText: "定稿",
+    summaryCard: { title: "今日速览", items: ["a"] },
+    pushedCards: [{ type: "card", cardType: "shopping_login", cardId: "c-1" }],
+  });
+  assert.ok(out);
+  const replaced = JSON.parse((out ?? "").trim());
+  assert.equal(replaced.summaryCard.title, "今日速览");
+  assert.equal(replaced.pushedCards.length, 1);
+  assert.equal(replaced.pushedCards[0].cardType, "shopping_login");
+});

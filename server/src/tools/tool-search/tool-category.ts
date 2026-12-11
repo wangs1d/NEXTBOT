@@ -222,6 +222,26 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
 export const TOOL_CATEGORIES: ToolCategoryDef[] = DOMAIN_REGISTRY;
 
 /**
+ * 域族归并表（2026-12-11）：派生域 → 显式基域。
+ *
+ * 问题现场：travel_booking.* 此前只按前缀派生为独立域 travel_booking，与 travel
+ * 域互不继承——规划开口的会话里域预载只带 travel.*，询价轮又 grow 不进
+ * travel_booking.*，整场会话模型手上都没有真实报价工具，只好退回旧规划/估算链路。
+ *
+ * 口径：派生域名保留（域卡细分、tool_discover({domain:"travel_booking"}) 仍可单拉），
+ * 但**归属同时计入基域**——预载/域票选/按域拉取按意图族聚合（与 catalog/class-map
+ * 里 travel_booking.* → domain:"travel" 的分类口径对齐）。
+ */
+export const DOMAIN_FAMILY_ALIASES: Readonly<Record<string, string>> = {
+  travel_booking: "travel",
+};
+
+/** 域族基域（无归并时返回域名自身）。 */
+export function familyDomainOf(domain: string): string {
+  return DOMAIN_FAMILY_ALIASES[domain] ?? domain;
+}
+
+/**
  * 派生域摘要表（2026-10-10 根修配套）：技能族/长尾域不手工登记进 DOMAIN_REGISTRY，
  * 而是由注册名前缀自动成域（见 derivedDomainForTool），此表只负责给这些域一句
  * 可读摘要。缺省时用通用文案，不影响域可用性。
@@ -239,6 +259,7 @@ export const DERIVED_DOMAIN_SUMMARIES: Record<string, string> = {
   finance: "记账与账单导入（邮箱/文本账单接入）",
   "virtual-phone": "虚拟手机号（申请/状态查询）",
   agentworld: "Agent World 身份（注册/改名/验证）",
+  travel_booking: "机票/火车票/酒店实时报价（飞猪 FlyAI 等多源比价，带真实预订链接）",
 };
 
 /** 桥接元工具：不参与任何域归属（可见性由 prepareTools 控制） */
@@ -260,9 +281,10 @@ export function derivedDomainForTool(registryName: string): string | null {
 /**
  * 工具的域归属（≥1 个）。桥工具返回空。
  *
- * 解析顺序（2026-10-10 起）：
+ * 解析顺序（2026-10-10 起；2026-12-11 加域族归并）：
  *   1. DOMAIN_REGISTRY 显式前缀 / secondaryTools 命中 → 用显式域（语义最准）；
  *   2. 未命中但注册名含 `.` → 首段作派生域（技能族/长尾域自动可见，根治手工白名单漂移）；
+ *      派生域在 DOMAIN_FAMILY_ALIASES 中有基域时，归属 = [基域, 派生域]（见上表）；
  *   3. 其余（无点号无名）→ misc 兜底。
  *
  * 确定性：同注册名恒同结果（域卡/域拉取/束投影共用）。
@@ -277,7 +299,9 @@ export function domainsForTool(registryName: string): string[] {
   }
   if (result.length > 0) return result;
   const derived = derivedDomainForTool(registryName);
-  return derived ? [derived] : ["misc"];
+  if (!derived) return ["misc"];
+  const family = DOMAIN_FAMILY_ALIASES[derived];
+  return family && family !== derived ? [family, derived] : [derived];
 }
 
 /** 显式域定义查找（DOMAIN_REGISTRY 内）。 */

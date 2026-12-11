@@ -85,7 +85,19 @@ export interface PoiMediaAggregate {
 }
 
 /** 图片来源展示优先级：越大越优先 */
-const SOURCE_PRIORITY: Record<MediaImage['source'], number> = { user: 3, curated: 2, web: 1, wikimedia: 1 };
+// 飞猪官图（curated）永远排最前（2026-12-11 用户定调）：旅游卡片优先展示飞猪返回的
+// 官方主图，用户上传/兜底图只在其后补位。
+const SOURCE_PRIORITY: Record<MediaImage['source'], number> = { curated: 3, user: 2, web: 1, wikimedia: 1 };
+
+/**
+ * 旧图搜端口（必应/共享图床）产物判定：图片落在端口共享命名空间
+ * `/agent/images/shared-travel-img/`。旅游卡片自 2026-12-11 起不再使用
+ * 图搜端口，这类图只在展示层过滤（库内记录保留，不删数据）。
+ */
+export function isLegacyPortImage(url: string, originUrl?: string): boolean {
+  const marker = '/agent/images/shared-travel-img/';
+  return (url ?? '').includes(marker) || (originUrl ?? '').includes(marker);
+}
 
 /**
  * 下载出口的图片归一化（2026-10-12，为「安装包/磁盘体积」而加）。
@@ -210,6 +222,9 @@ class TravelMediaStore {
    * 只取展示 URL 列表（规划装配的热点路径；video/review 已下线，媒体只剩照片）。
    * 与 get() 的区别：get() 会把整个 entry（含元数据）读进内存缓存，
    * 装配时只需要 url 字符串。
+   *
+   * 旧图搜端口（必应/共享图床）产物在展示层过滤掉（2026-12-11 用户定调：
+   * 旅游卡片不再使用图片搜索端口）。记录保留在库里不删，只是不再下发。
    */
   imageUrls(
     type: PoiMediaType,
@@ -218,10 +233,13 @@ class TravelMediaStore {
     destination?: string,
   ): string[] {
     const images = this.get(type, name, destination)?.images ?? [];
-    return (source ? images.filter((i) => i.source === source) : images).map((i) => i.url);
+    return images
+      .filter((i) => !isLegacyPortImage(i.url, i.originUrl))
+      .filter((i) => !source || i.source === source)
+      .map((i) => i.url);
   }
 
-  /** 聚合统计（供排序/前端徽标，无媒体时返回 null） */
+  /** 聚合统计（供排序/前端徽标，无媒体时返回 null；计数与 imageUrls 同口径，不含旧端口图） */
   aggregate(type: PoiMediaType, name: string, destination?: string): PoiMediaAggregate | null {
     const entry = this.get(type, name, destination);
     if (!entry) return null;
@@ -229,12 +247,13 @@ class TravelMediaStore {
     const ratingAvg = rated.length
       ? rated.reduce((s, r) => s + r.rating, 0) / rated.length
       : 0;
+    const displayable = entry.images.filter((i) => !isLegacyPortImage(i.url, i.originUrl));
     return {
       ratingAvg,
       ratingCount: rated.length,
       reviewCount: 0,
-      imageCount: entry.images.length,
-      userImageCount: entry.images.filter((i) => i.source === 'user').length,
+      imageCount: displayable.length,
+      userImageCount: displayable.filter((i) => i.source === 'user').length,
       videoCount: 0,
     };
   }
@@ -382,7 +401,7 @@ class TravelMediaStore {
     return resolved.startsWith(this.assetsRoot + path.sep) ? resolved : null;
   }
 
-  /** 图片按来源优先级稳定排序（本地上传在前，同级按时间倒序） */
+  /** 图片按来源优先级稳定排序（飞猪官图在前，同级按时间倒序） */
   private sortImages(entry: PoiMediaEntry): void {
     entry.images.sort((a, b) => {
       const p = SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source];

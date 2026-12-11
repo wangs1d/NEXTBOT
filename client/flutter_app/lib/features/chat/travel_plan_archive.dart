@@ -1612,69 +1612,6 @@ class _RailError extends StatelessWidget {
 // 主区：Agent 驱动规划流
 // ═══════════════════════════════════════════════════════════════════
 
-/// 服务端卡片载荷：天气面板。
-class _WeatherCardData {
-  _WeatherCardData({
-    required this.title,
-    required this.sub,
-    required this.tip,
-    required this.days,
-  });
-
-  factory _WeatherCardData.fromJson(Map<String, dynamic> json) {
-    return _WeatherCardData(
-      title: json["title"]?.toString() ?? "目的地天气",
-      sub: json["sub"]?.toString() ?? "",
-      tip: json["tip"]?.toString() ?? "",
-      days: <_WeatherDay>[
-        for (final dynamic d in (json["days"] as List<dynamic>? ?? const <dynamic>[]))
-          if (d is Map<String, dynamic>)
-            _WeatherDay(
-              dateLabel: d["dateLabel"]?.toString() ?? "",
-              text: d["text"]?.toString() ?? "",
-              hi: (d["hi"] as num?)?.round() ?? 0,
-              lo: (d["lo"] as num?)?.round() ?? 0,
-            ),
-      ],
-    );
-  }
-
-  final String title;
-  final String sub;
-  final String tip;
-  final List<_WeatherDay> days;
-}
-
-class _WeatherDay {
-  const _WeatherDay({
-    required this.dateLabel,
-    required this.text,
-    required this.hi,
-    required this.lo,
-  });
-
-  final String dateLabel;
-  final String text;
-  final int hi;
-  final int lo;
-
-  IconData get icon {
-    if (text.contains("雷")) return Icons.thunderstorm_outlined;
-    if (text.contains("雨")) return Icons.umbrella_outlined;
-    if (text.contains("雪")) return Icons.ac_unit;
-    if (text.contains("雾") || text.contains("阴")) return Icons.cloud_outlined;
-    if (text.contains("云")) return Icons.cloud_outlined;
-    return Icons.wb_sunny_outlined;
-  }
-
-  Color iconColor(_StageColors c) {
-    if (text.contains("雨") || text.contains("雷")) return c.rainBlue;
-    if (text.contains("雪")) return c.rainBlue;
-    if (text.contains("晴")) return c.orange;
-    return c.muted;
-  }
-}
-
 /// 卡片顶部的进度摘要（已答/总数 + 已确认要点）。
 class _CardProgress {
   const _CardProgress({
@@ -2042,7 +1979,6 @@ class _DraftDayData {
     required this.items,
     this.date = "",
     this.theme = "",
-    this.weather = "",
     this.travelMin = 0,
   });
 
@@ -2052,7 +1988,6 @@ class _DraftDayData {
       stops: json["stops"]?.toString() ?? "",
       date: json["date"]?.toString() ?? "",
       theme: json["theme"]?.toString() ?? "",
-      weather: json["weather"]?.toString() ?? "",
       travelMin: (json["travelMin"] as num?)?.toInt() ?? 0,
       items: <_DraftStopData>[
         for (final dynamic i in (json["items"] as List<dynamic>? ?? const <dynamic>[]))
@@ -2065,7 +2000,6 @@ class _DraftDayData {
   final String stops;
   final String date;
   final String theme;
-  final String weather;
   final int travelMin;
   final List<_DraftStopData> items;
 }
@@ -2315,7 +2249,6 @@ class _DossierData {
 enum _FlowKind {
   user,
   say,
-  weather,
   choice,
   guide,
   wishlist,
@@ -2329,7 +2262,6 @@ class _FlowItem {
   _FlowItem._(
     this.kind, {
     this.text = "",
-    this.weather,
     this.choice,
     this.guide,
     this.wishlist,
@@ -2339,8 +2271,6 @@ class _FlowItem {
 
   factory _FlowItem.user(String text) => _FlowItem._(_FlowKind.user, text: text);
   factory _FlowItem.say(String text) => _FlowItem._(_FlowKind.say, text: text);
-  factory _FlowItem.weather(_WeatherCardData data) =>
-      _FlowItem._(_FlowKind.weather, weather: data);
   factory _FlowItem.choice(_ChoiceCardData data) =>
       _FlowItem._(_FlowKind.choice, choice: data);
   factory _FlowItem.guide(_GuideCardData data) =>
@@ -2359,7 +2289,6 @@ class _FlowItem {
   /// 全库自增序号：作为列表/卡片稳定 key，避免换卡重建时丢输入态。
   final int seq = _nextSeq++;
   static int _nextSeq = 0;
-  final _WeatherCardData? weather;
   final _ChoiceCardData? choice;
   final _GuideCardData? guide;
   final _WishlistCardData? wishlist;
@@ -2510,9 +2439,7 @@ class _TurnResult {
       cards: <Object>[
         for (final dynamic c in (json["cards"] as List<dynamic>? ?? const <dynamic>[]))
           if (c is Map<String, dynamic>)
-            if (c["type"] == "weather")
-              _WeatherCardData.fromJson(c)
-            else if (c["type"] == "choice")
+            if (c["type"] == "choice")
               _ChoiceCardData.fromJson(c)
             else if (c["type"] == "guide")
               _GuideCardData.fromJson(c)
@@ -2730,7 +2657,6 @@ class _PlanningStageState extends State<_PlanningStage> {
         "transport" => "去程改坐高铁",
         "picks" => "把都江堰换成乐山大佛",
         "stay" => "住宿换春熙路附近",
-        "food" => "加一家陈麻婆豆腐",
         _ => "第二天想去都江堰",
       };
 
@@ -3432,7 +3358,6 @@ IconData _stageIcon(String id) => switch (id) {
       "budget" => Icons.savings_outlined,
       "transport" => Icons.flight_takeoff_rounded,
       "hotel" => Icons.hotel_outlined,
-      "food" => Icons.restaurant_outlined,
       "party" => Icons.groups_outlined,
       "pace" => Icons.speed_rounded,
       _ => Icons.tune_rounded,
@@ -3451,7 +3376,6 @@ IconData _stageIcon(String id) => switch (id) {
 Color _budgetTint(String key, _StageColors c) => switch (key) {
       "hotel" => c.green,
       "ticket" => c.orange,
-      "food" => c.rainBlue,
       _ => c.accent,
     };
 
@@ -3857,96 +3781,6 @@ class _TypingDotsState extends State<_TypingDots>
             ),
         ],
       ),
-    );
-  }
-}
-
-/// 天气面板卡（只在规划流中出现）。
-class _WeatherPanel extends StatelessWidget {
-  const _WeatherPanel({required this.card, required this.colors});
-
-  final _WeatherCardData card;
-  final _StageColors colors;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: <Widget>[
-            for (final _WeatherDay d in card.days)
-              Container(
-                width: 168,
-                padding: const EdgeInsets.fromLTRB(11, 9, 11, 8),
-                decoration: BoxDecoration(
-                  color: colors.card2,
-                  border: Border.all(color: colors.borderSoft),
-                  borderRadius: BorderRadius.circular(11),
-                ),
-                child: Row(
-                  children: <Widget>[
-                    Icon(d.icon, size: 22, color: d.iconColor(colors)),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text("${d.dateLabel} · ${d.text}",
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: 10, color: colors.muted)),
-                          const SizedBox(height: 1),
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.baseline,
-                            textBaseline: TextBaseline.alphabetic,
-                            children: <Widget>[
-                              Text("${d.hi}°",
-                                  style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w700,
-                                      color: colors.text)),
-                              Text(" / ${d.lo}°",
-                                  style: TextStyle(
-                                      fontSize: 9.5, color: colors.muted)),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ),
-        if (card.tip.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Container(
-                  width: 3,
-                  height: 12,
-                  margin: const EdgeInsets.only(top: 3),
-                  decoration: BoxDecoration(
-                    color: colors.orange,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(card.tip,
-                      style:
-                          TextStyle(fontSize: 11.5, height: 1.5, color: colors.text2)),
-                ),
-              ],
-            ),
-          ),
-      ],
     );
   }
 }
@@ -5431,7 +5265,7 @@ class _ViewerArrow extends StatelessWidget {
   }
 }
 
-/// 筛选后的自选补充卡：景点/酒店/餐厅各一行自由输入，也可直接跳过。
+/// 筛选后的自选补充卡：景点/酒店各一行自由输入，也可直接跳过。
 class _WishlistAddCard extends StatefulWidget {
   const _WishlistAddCard({
     required this.card,
@@ -5669,7 +5503,7 @@ class _BudgetCard extends StatelessWidget {
                   items.any((_BudgetItemData i) =>
                           i.key == "transport" && i.amount != null)
                       ? "含往返大交通（单人）· 实时价"
-                      : "住宿 / 门票 / 餐饮合计",
+                      : "住宿 / 门票合计",
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 10.5, color: c.muted)),
@@ -5856,19 +5690,23 @@ class _DraftDetailCard extends StatelessWidget {
 /// 最终规划卡：沿用主对话行程卡的设计（封面海报 + 标题 + 主入口按钮）。
 /// 最终方案明细：逐日逐站的时刻、两站间交通、开放/预约、闭馆与排程核实。
 /// 这是「照着能走」的那一版方案，不只是跳去完整行程的入口。
-class _DraftPlanSection extends StatefulWidget {
+/// 最终方案明细：纯文字叙事版逐日行程（对齐手机端阅读稿式样）。
+/// 每天 = 「Day N | 主题」标题 + 一段段可直接读的文字，不再用表格/时间轴排布；
+/// 时刻、停留、交通、票价、开放/预约、核实提醒都融进句子里。
+class _DraftPlanSection extends StatelessWidget {
   const _DraftPlanSection({required this.draft, required this.colors});
 
   final _DraftData draft;
   final _StageColors colors;
 
-  @override
-  State<_DraftPlanSection> createState() => _DraftPlanSectionState();
-}
-
-class _DraftPlanSectionState extends State<_DraftPlanSection> {
-  /// 折叠的天（默认全展开：用户要的就是一眼看完的整体安排）。
-  final Set<int> _collapsed = <int>{};
+  static const List<String> _dayEmoji = <String>[
+    "🌅",
+    "🧭",
+    "🌊",
+    "🌇",
+    "🏮",
+    "✨",
+  ];
 
   static const List<String> _weekdays = <String>[
     "周一",
@@ -5889,11 +5727,64 @@ class _DraftPlanSectionState extends State<_DraftPlanSection> {
     return "$mm.$dd ${_weekdays[(d.weekday - 1).clamp(0, 6)]}";
   }
 
+  String _period(String time) {
+    final int h = int.tryParse(time.split(":").first) ?? 0;
+    if (h < 6) return "凌晨";
+    if (h < 9) return "早上";
+    if (h < 12) return "上午";
+    if (h < 14) return "中午";
+    if (h < 18) return "下午";
+    if (h < 22) return "晚上";
+    return "深夜";
+  }
+
+  String _durationText(int minutes) {
+    if (minutes < 60) return "$minutes 分钟";
+    final int h = minutes ~/ 60;
+    final int m = minutes % 60;
+    return m == 0 ? "$h 小时" : "$h 小时 $m 分";
+  }
+
+  String _distanceText(double km) =>
+      km >= 10 ? "${km.toStringAsFixed(0)} 公里" : "${km.toStringAsFixed(1)} 公里";
+
+  /// 单站 → 一段可直读的文字（交通/时刻/停留/票价/开放/预约/核实）。
+  String _stopParagraph(_DraftStopData s, {required bool first}) {
+    final bool isMeal = s.type == "restaurant";
+    final List<String> clauses = <String>[];
+    final _DraftLegData? leg = s.leg;
+    if (leg != null && leg.durationMin > 0) {
+      final String mode = leg.mode.isEmpty ? "出发" : leg.mode;
+      final String dist =
+          leg.distanceKm == null ? "" : "（${_distanceText(leg.distanceKm!)}）";
+      clauses.add("$mode约 ${leg.durationMin} 分钟$dist到${s.name}");
+      if (s.time.isNotEmpty) clauses.add("${s.time} ${isMeal ? "吃饭" : "开始"}");
+    } else if (first && s.time.isNotEmpty) {
+      clauses.add("${_period(s.time)} ${s.time} 先到${s.name}");
+    } else if (s.time.isNotEmpty) {
+      clauses.add("${_period(s.time)} ${s.time} ${isMeal ? "在${s.name}吃饭" : "去${s.name}"}");
+    } else {
+      clauses.add(isMeal ? "在${s.name}吃饭" : "去${s.name}");
+    }
+    if (!isMeal && (s.visitDuration ?? 0) > 0) {
+      clauses.add("逛 ${_durationText(s.visitDuration!)}");
+    }
+    final List<String> sentences = <String>["${clauses.join("，")}。"];
+    if (!isMeal && s.price.isNotEmpty) sentences.add("门票${s.price}。");
+    if (isMeal && s.price.isNotEmpty) sentences.add("人均${s.price}。");
+    if (s.openingHours.isNotEmpty) sentences.add("开放时间 ${s.openingHours}。");
+    if (s.booking.isNotEmpty) sentences.add("预约：${s.booking}。");
+    for (final String issue in s.issues) {
+      sentences.add("留意：$issue。");
+    }
+    return sentences.join("");
+  }
+
   @override
   Widget build(BuildContext context) {
-    final _StageColors c = widget.colors;
-    final _VerificationData? v = widget.draft.verification;
-    final List<_DraftDayData> days = widget.draft.days;
+    final _StageColors c = colors;
+    final _VerificationData? v = draft.verification;
+    final List<_DraftDayData> days = draft.days;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -5902,11 +5793,11 @@ class _DraftPlanSectionState extends State<_DraftPlanSection> {
         if (v != null && (v.summary.isNotEmpty || v.issues.isNotEmpty))
           const SizedBox(height: 8),
         for (int i = 0; i < days.length; i++) _buildDay(c, days[i], i),
-        if (widget.draft.wishlistMissed.isNotEmpty)
+        if (draft.wishlistMissed.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.only(top: 2),
+            padding: const EdgeInsets.only(top: 10),
             child: Text(
-              "没排进去：${widget.draft.wishlistMissed.join("、")}（候选池里没找到，可换个名字告诉我）",
+              "没排进去：${draft.wishlistMissed.join("、")}（候选池里没找到，可换个名字告诉我）",
               style: TextStyle(fontSize: 10.5, height: 1.4, color: c.orange),
             ),
           ),
@@ -6000,7 +5891,6 @@ class _DraftPlanSectionState extends State<_DraftPlanSection> {
   }
 
   Widget _buildDay(_StageColors c, _DraftDayData day, int index) {
-    final bool collapsed = _collapsed.contains(index);
     final List<_DraftStopData> stops = day.items
         .where((_DraftStopData s) => s.type != "hotel")
         .toList(growable: false);
@@ -6012,274 +5902,60 @@ class _DraftPlanSectionState extends State<_DraftPlanSection> {
       }
     }
     final String date = _dateLabel(day.date);
-    final String meta = <String>[
-      if (day.theme.isNotEmpty) day.theme,
-      if (day.weather.isNotEmpty) day.weather,
-    ].join(" · ");
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      decoration: BoxDecoration(
-        color: c.card2,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: c.borderSoft),
-      ),
+    final String title = day.theme.isEmpty
+        ? day.label
+        : "${day.label} | ${day.theme}";
+    final TextStyle prose = TextStyle(
+      fontSize: 14.5,
+      height: 1.78,
+      letterSpacing: 0.15,
+      color: c.text,
+    );
+    return Padding(
+      padding: EdgeInsets.only(top: index == 0 ? 2 : 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => setState(() {
-              if (collapsed) {
-                _collapsed.remove(index);
-              } else {
-                _collapsed.add(index);
-              }
-            }),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-              child: Row(
-                children: <Widget>[
-                  Text(
-                    day.label,
-                    style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: c.text),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  "${_dayEmoji[index % _dayEmoji.length]} $title",
+                  style: TextStyle(
+                    fontSize: 16.5,
+                    height: 1.35,
+                    fontWeight: FontWeight.w700,
+                    color: c.text,
                   ),
-                  if (date.isNotEmpty) ...<Widget>[
-                    const SizedBox(width: 7),
-                    Text(date,
-                        style: TextStyle(fontSize: 10.5, color: c.muted)),
-                  ],
-                  const Spacer(),
-                  Text(
-                    "${stops.length} 站 · 路上 ${day.travelMin} 分",
-                    style: TextStyle(fontSize: 10.5, color: c.muted),
-                  ),
-                  const SizedBox(width: 2),
-                  Icon(
-                    collapsed ? Icons.expand_more : Icons.expand_less,
-                    size: 16,
-                    color: c.muted,
-                  ),
-                ],
+                ),
               ),
-            ),
+              if (date.isNotEmpty) ...<Widget>[
+                const SizedBox(width: 8),
+                Text(date, style: TextStyle(fontSize: 10.5, color: c.muted)),
+              ],
+            ],
           ),
-          if (!collapsed)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  if (meta.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 7),
-                      child: Text(meta,
-                          style:
-                              TextStyle(fontSize: 10.5, color: c.text2)),
-                    ),
-                  if (hotel.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Row(
-                        children: <Widget>[
-                          Icon(Icons.hotel_outlined, size: 12, color: c.muted),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              "住 $hotel",
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style:
-                                  TextStyle(fontSize: 10.5, color: c.text2),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  if (stops.isEmpty)
-                    Text("当天以休整/自由活动为主",
-                        style: TextStyle(fontSize: 10.5, color: c.muted))
-                  else
-                    for (int i = 0; i < stops.length; i++)
-                      _buildStop(c, stops[i], last: i == stops.length - 1),
-                ],
+          const SizedBox(height: 8),
+          if (stops.isEmpty)
+            Text("当天以休整/自由活动为主。", style: prose)
+          else
+            for (int i = 0; i < stops.length; i++)
+              Padding(
+                padding: EdgeInsets.only(top: i == 0 ? 0 : 10),
+                child: Text(
+                  _stopParagraph(stops[i], first: i == 0),
+                  style: prose,
+                ),
               ),
+          if (hotel.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text("今晚入住 $hotel。", style: prose),
             ),
         ],
       ),
-    );
-  }
-
-  Widget _buildStop(_StageColors c, _DraftStopData stop, {required bool last}) {
-    final _DraftLegData? leg = stop.leg;
-    final String legText = leg == null
-        ? ""
-        : "${leg.mode.isEmpty ? "前往" : leg.mode} ${leg.durationMin} 分"
-            "${leg.distanceKm == null ? "" : " · ${leg.distanceKm! >= 10 ? leg.distanceKm!.toStringAsFixed(0) : leg.distanceKm!.toStringAsFixed(1)} km"}";
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        SizedBox(
-          width: 40,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              Text(stop.time,
-                  style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: c.text)),
-              if (stop.endTime.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 1),
-                  child: Text(stop.endTime,
-                      style: TextStyle(fontSize: 9.5, color: c.muted)),
-                ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                SizedBox(
-                  width: 8,
-                  child: Column(
-                    children: <Widget>[
-                      Container(
-                        width: 7,
-                        height: 7,
-                        margin: const EdgeInsets.only(top: 5),
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: c.accent,
-                        ),
-                      ),
-                      if (!last)
-                        Expanded(
-                          child: Container(width: 1, color: c.borderSoft),
-                        ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: last ? 0 : 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Text(
-                                stop.name,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.text),
-                              ),
-                            ),
-                            if (stop.price.isNotEmpty) ...<Widget>[
-                              const SizedBox(width: 6),
-                              Text(
-                                stop.price,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style:
-                                    TextStyle(fontSize: 10.5, color: c.text2),
-                              ),
-                            ],
-                          ],
-                        ),
-                        if (legText.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Row(
-                              children: <Widget>[
-                                Icon(Icons.route_outlined,
-                                    size: 11, color: c.muted),
-                                const SizedBox(width: 4),
-                                Expanded(
-                                  child: Text(legText,
-                                      style: TextStyle(
-                                          fontSize: 10, color: c.muted)),
-                                ),
-                              ],
-                            ),
-                          ),
-                        if (stop.openingHours.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 3),
-                            child: Text(
-                              "开放 ${stop.openingHours}",
-                              style: TextStyle(fontSize: 10, color: c.muted),
-                            ),
-                          ),
-                        if (stop.booking.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 5),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 7, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: c.orange.withValues(alpha: 0.08),
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(
-                                    color: c.orange.withValues(alpha: 0.25)),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Icon(Icons.event_available_outlined,
-                                      size: 11, color: c.orange),
-                                  const SizedBox(width: 4),
-                                  Flexible(
-                                    child: Text(stop.booking,
-                                        style: TextStyle(
-                                            fontSize: 10,
-                                            height: 1.4,
-                                            color: c.orange)),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        for (final String issue in stop.issues)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Icon(Icons.error_outline,
-                                    size: 11, color: c.orange),
-                                const SizedBox(width: 4),
-                                Expanded(
-                                  child: Text(issue,
-                                      style: TextStyle(
-                                          fontSize: 10,
-                                          height: 1.4,
-                                          color: c.orange)),
-                                ),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
     );
   }
 }
@@ -6657,7 +6333,6 @@ class _StageColors {
     required this.onAccent,
     required this.green,
     required this.orange,
-    required this.rainBlue,
     required this.shadow,
   });
 
@@ -6678,7 +6353,6 @@ class _StageColors {
   final Color onAccent;
   final Color green;
   final Color orange;
-  final Color rainBlue;
   final Color shadow;
 
   factory _StageColors.of(BuildContext context) {
@@ -6713,7 +6387,6 @@ class _StageColors {
       onAccent: t.onAccentBg,
       green: t.green,
       orange: t.orange,
-      rainBlue: warm ? const Color(0xFF4C7FA8) : const Color(0xFF7FB8D8),
       shadow: warm
           ? const Color(0x1A232833)
           : const Color(0x73000000),

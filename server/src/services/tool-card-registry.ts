@@ -209,8 +209,9 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
   /**
    * travel.destination-guide → travel_guide_select 卡（规划前种草选择卡）。
    *
-   * 数据源：buildDestinationGuide 的 {view[],stay[]}（真实信号排序、带实拍图）。
-   * 2026-11-07 食物改为用户自行决定，不进规划：种草卡不再下发 food 分类。
+   * 数据源：buildDestinationGuide 的 view[]（真实信号排序、带飞猪官图）。
+   * 2026-12-11 用户定稿：景点卡只放景点选择；住宿由行程后的
+   * travel_hotel_select 卡单独出（选完景点、排好行程再挑住处）。
    * - extra.guide 携带分类候选（多图+真数指标+排序依据），前端专用卡渲染可勾选网格；
    * - items 平铺兜底（旧客户端通用卡仍可渲染文字清单）；
    * - actions 走 AgentActionChoiceCard 同一回传链：确认按钮 label 由前端拼
@@ -221,15 +222,12 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
   "travel.destination-guide": (r) => {
     if (r.ok !== true) return null;
     const dest = str(r.destination) || "目的地";
-    const pickCat = (key: "view" | "stay"): Array<Record<string, unknown>> => {
-      const list = r[key];
-      return Array.isArray(list)
-        ? list.filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
-        : [];
-    };
-    const view = pickCat("view");
-    const stay = pickCat("stay");
-    if (!view.length && !stay.length) return null;
+    const view = Array.isArray(r.view)
+      ? r.view.filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      : [];
+    // 2026-12-11 用户定稿：景点选择卡只放景点。住宿由行程后的
+    // travel_hotel_select 卡单独出，不再混进这一张卡。
+    if (!view.length) return null;
     // 指标胶囊由服务端算好（label 是成品文案、source 是这条数的出处），这里只透传不加工
     const guideMetrics = (x: Record<string, unknown>) =>
       (Array.isArray(x.metrics) ? x.metrics : [])
@@ -245,7 +243,6 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
       picked: false,
     });
     const sortNotes = (r.sortNotes ?? {}) as Record<string, unknown>;
-    const stayAnchor = r.stayAnchor as Record<string, unknown> | null | undefined;
     const cats = [
       {
         key: "view",
@@ -253,31 +250,15 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
         items: view.map(guideItem),
         sortNote: str(sortNotes.view),
       },
-      {
-        key: "stay",
-        label: "住宿推荐",
-        items: stay.map(guideItem),
-        sortNote: str(sortNotes.stay),
-        ...(stayAnchor && str(stayAnchor.label)
-          ? {
-              anchor: {
-                id: str(stayAnchor.id) || "anchor",
-                label: str(stayAnchor.label),
-                why: str(stayAnchor.why),
-              },
-            }
-          : {}),
-      },
     ].filter((c) => c.items.length > 0);
     // 平铺兜底 items：旧客户端通用卡按文字清单渲染
-    const catOf: Record<string, string> = { view: "必玩", stay: "住宿" };
     const items: ToolCardItem[] = [];
     for (const c of cats) {
       for (const it of c.items as Array<ReturnType<typeof guideItem>>) {
         const firstMetric = it.metrics[0]?.label;
         items.push({
           type: "check",
-          text: `${catOf[c.key]} · ${it.name}${firstMetric ? `（${firstMetric}）` : ""}`,
+          text: `必玩 · ${it.name}${firstMetric ? `（${firstMetric}）` : ""}`,
           thumbnailUrl: it.photos[0],
           side: c.key,
           sideLabel: c.label,
@@ -285,7 +266,7 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
       }
     }
     return {
-      title: `🌿 ${dest} · 种草手册`,
+      title: `🌿 ${dest} · 景点挑选`,
       items,
       footer: `想去的打勾，不想要的勾掉 · 剩下的我按你的选择排行程`,
       cardType: "travel_guide_select",
@@ -294,12 +275,15 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
           id: "select_confirm",
           label: "就按勾选的去规划",
           variant: "primary",
-          payload: { multiSelect: true },
+          // 回传轮必须继续强制旅游规划技能：点按钮产生的 user_message 不带
+          // 输入区胶囊，丢了强制项后模型会手写行程、确定性补卡也因未点名而不跑。
+          payload: { multiSelect: true, forcedSkills: ["travel.plan-itinerary"] },
         },
         {
           id: "select_delegate",
           label: "全部交给你，直接规划",
           variant: "secondary",
+          payload: { forcedSkills: ["travel.plan-itinerary"] },
         },
       ],
       extra: {
@@ -310,7 +294,6 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
             label: c.label,
             items: c.items,
             sortNote: c.sortNote,
-            ...("anchor" in c ? { anchor: c.anchor } : {}),
           })),
         },
       },

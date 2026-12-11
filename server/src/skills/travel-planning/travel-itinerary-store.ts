@@ -48,7 +48,7 @@ export interface TravelItinerarySnapshot {
     items: StoredDayItem[];
   }>;
   /**
-   * 候选 POI 池（规划涉及的酒店/餐厅/景点全量摘要，含未排入日程的备选）。
+   * 候选 POI 池（规划涉及的景点/酒店摘要，含未排入日程的备选）。
    * 前端地图以 dayIndex=null 展示 → 默认全量显示、按天过滤时也常驻，满足
    * 「规划的酒店/吃饭/游玩地都要有 POI 展示」。
    */

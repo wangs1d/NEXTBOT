@@ -472,44 +472,37 @@ img{display:block;width:100%;height:100%;object-fit:cover}
    真实载荷缺失的字段（anchor 时间锚点 / duration 停留 / leg 交通）前端不臆造：
    时长按相邻时刻差与保守默认推，时间锚点留空（只有 Agent 侧能定语义）。 */
 var IMG={duanqiao:'https://aka.doubaocdn.com/s/YjhlfkeVgm',gushan:'https://aka.doubaocdn.com/s/BpOEpT1gzn',
-louwailou:'https://aka.doubaocdn.com/s/7H2JQ4NnlU',boat:'https://aka.doubaocdn.com/s/VKjn9EK4cO',
+boat:'https://aka.doubaocdn.com/s/VKjn9EK4cO',
 leifeng:'https://aka.doubaocdn.com/s/dPC3phFfBe',sudi:'https://aka.doubaocdn.com/s/zSryk7GuxV',
-hefang:'https://aka.doubaocdn.com/s/7x85cINjkE',lingyin:'https://aka.doubaocdn.com/s/SSmz729jv4',
-veggie:'https://aka.doubaocdn.com/s/rfsDswJgC9',teamuseum:'https://aka.doubaocdn.com/s/uNj54LZFyW',
+lingyin:'https://aka.doubaocdn.com/s/SSmz729jv4',
+teamuseum:'https://aka.doubaocdn.com/s/uNj54LZFyW',
 longjing:'https://aka.doubaocdn.com/s/idxVoEE0sQ',jiuxi:'https://aka.doubaocdn.com/s/vvASueQOVa',
-museum:'https://aka.doubaocdn.com/s/910L4gLppV',cafe:'https://aka.doubaocdn.com/s/uNj54LZFyW',
+museum:'https://aka.doubaocdn.com/s/910L4gLppV',
 hotel:'https://aka.doubaocdn.com/s/xiu7PH2DoS'};
 var DEMO={
 S:{
 hotel:{n:'湖滨精品酒店',k:'stay',tag:'出发',img:IMG.hotel,base:10,xy:[300,118],note:'退房寄存行李，沿北山街步行出发，今天单向环湖、不走回头路。'},
 duanqiao:{n:'断桥残雪',k:'sight',tag:'景点',img:IMG.duanqiao,imgs:[IMG.duanqiao,IMG.gushan,IMG.sudi],base:45,xy:[150,168],note:'清晨湖面最静，先占白堤这一段光，人少好拍。'},
-gushan:{n:'孤山 · 西泠印社',k:'sight',tag:'景点',img:IMG.gushan,imgs:[IMG.gushan,IMG.duanqiao,IMG.cafe],base:70,xy:[108,252],note:'沿白堤走到孤山，林间石阶与金石篆刻，慢慢走。'},
-louwailou:{n:'楼外楼',k:'food',tag:'午餐 · 已订 12:15',img:IMG.louwailou,imgs:[IMG.louwailou,IMG.veggie,IMG.hefang],base:80,anchor:735,book:'已预订临湖位',xy:[132,352],note:'时间锚点不动：西湖醋鱼、东坡肉，临湖位已为你留好。'},
+gushan:{n:'孤山 · 西泠印社',k:'sight',tag:'景点',img:IMG.gushan,imgs:[IMG.gushan,IMG.duanqiao,IMG.museum],base:70,xy:[108,252],note:'沿白堤走到孤山，林间石阶与金石篆刻，慢慢走。'},
 boat:{n:'游船渡湖 · 花港观鱼',k:'ride',tag:'游船',img:IMG.boat,base:65,xy:[252,432],note:'孤山码头上船，在水上看雷峰塔，最省力的一段。'},
 museum:{n:'浙江省博物馆',k:'indoor',tag:'室内 · 备选',img:IMG.museum,base:70,optional:true,xy:[168,306],note:'青瓷与良渚玉器，走得动或下雨时再进来。'},
-cafe:{n:'湖畔咖啡',k:'rest',tag:'歇脚',img:IMG.cafe,rest:true,base:30,xy:[372,336],note:'临窗湖景，喝杯手冲，节奏由你，想坐多久坐多久。'},
 leifeng:{n:'雷峰塔',k:'sight',tag:'景点',img:IMG.leifeng,imgs:[IMG.leifeng,IMG.sudi,IMG.boat],base:70,xy:[338,478],note:'傍晚光线最好，登塔看夕照，是今天的高光。'},
 sudi:{n:'苏堤追日落',k:'sight',tag:'日落 · 约18:05',img:IMG.sudi,imgs:[IMG.sudi,IMG.leifeng,IMG.duanqiao],base:60,anchor:1055,xy:[212,398],note:'时间锚点：18:05 落日，沿长堤往西走，光最好的十分钟。'},
-hefang:{n:'河坊街',k:'food',tag:'晚餐夜游',img:IMG.hefang,imgs:[IMG.hefang,IMG.louwailou,IMG.cafe],base:100,xy:[452,250],note:'灯笼老街，定胜糕、葱包桧，晚餐与夜游都在这。'},
 d2start:{n:'酒店出发进山',k:'stay',tag:'出发 · 已约车',img:IMG.hotel,base:10,xy:[468,92],note:'盘山路约 28 分钟，9:20 的车已叫好。'},
-lingyin:{n:'灵隐寺 · 飞来峰',k:'sight',tag:'景点 · 已预约',img:IMG.lingyin,imgs:[IMG.lingyin,IMG.veggie,IMG.longjing],base:120,book:'已实名预约',xy:[150,300],note:'趁上午人少先看飞来峰石窟，再进五大殿。'},
-veggie:{n:'灵隐素斋',k:'food',tag:'午餐',img:IMG.veggie,imgs:[IMG.veggie,IMG.louwailou,IMG.cafe],base:65,xy:[206,372],note:'素鹅、罗汉斋，寺旁小院，清幽。'},
+lingyin:{n:'灵隐寺 · 飞来峰',k:'sight',tag:'景点 · 已预约',img:IMG.lingyin,imgs:[IMG.lingyin,IMG.longjing,IMG.teamuseum],base:120,book:'已实名预约',xy:[150,300],note:'趁上午人少先看飞来峰石窟，再进五大殿。'},
 teamuseum:{n:'中国茶叶博物馆',k:'indoor',tag:'室内 · 备选',img:IMG.teamuseum,base:70,optional:true,xy:[256,472],note:'看龙井制茶史、坐下品茶，走得动或下雨时进来。'},
 longjing:{n:'龙井村 · 茶园',k:'sight',tag:'景点',img:IMG.longjing,imgs:[IMG.longjing,IMG.jiuxi,IMG.lingyin],base:90,xy:[312,548],note:'茶垄层层，到茶农家喝一杯明前龙井。'},
 jiuxi:{n:'九溪烟树',k:'sight',tag:'徒步',img:IMG.jiuxi,imgs:[IMG.jiuxi,IMG.longjing,IMG.teamuseum],base:110,xy:[312,668],note:'踩汀步沿溪下行，最出片但也最耗体力。'},
 d2back:{n:'返程回酒店',k:'stay',tag:'返程',img:IMG.hotel,base:20,xy:[468,92],note:'龙井村口上车，顺路送回湖滨。'}
 }};
-DEMO.ORDER={1:['hotel','duanqiao','gushan','louwailou','boat','museum','cafe','leifeng','sudi','hefang'],
-            2:['d2start','lingyin','veggie','teamuseum','longjing','jiuxi','d2back']};
+DEMO.ORDER={1:['hotel','duanqiao','gushan','museum','boat','leifeng','sudi'],
+            2:['d2start','lingyin','teamuseum','longjing','jiuxi','d2back']};
 DEMO.EDGE={
-'hotel->duanqiao':['walk',14,'1.1km'],'duanqiao->gushan':['walk',12,'900m'],'gushan->louwailou':['walk',6,'450m'],
-'gushan->museum':['walk',4,'300m'],'museum->louwailou':['walk',5,'400m'],'louwailou->boat':['boat',20,'渡湖含等船'],
-'louwailou->museum':['walk',7,'550m'],'museum->cafe':['taxi',8,'2.2km'],'boat->cafe':['taxi',8,'2.3km'],
-'boat->leifeng':['walk',9,'700m'],'cafe->leifeng':['walk',8,'600m'],'leifeng->sudi':['walk',8,'600m'],
-'sudi->hefang':['taxi',12,'3.4km'],'leifeng->hefang':['taxi',12,'3.6km'],'louwailou->leifeng':['taxi',10,'2.8km'],
-'cafe->hefang':['taxi',11,'3km'],'gushan->cafe':['taxi',9,'2.4km'],
-'d2start->lingyin':['taxi',28,'8.6km'],'lingyin->veggie':['walk',5,'350m'],'veggie->teamuseum':['taxi',12,'3.8km'],
-'veggie->longjing':['taxi',16,'5.2km'],'teamuseum->longjing':['walk',8,'600m'],'longjing->jiuxi':['hike',22,'1.6km'],
+'hotel->duanqiao':['walk',14,'1.1km'],'duanqiao->gushan':['walk',12,'900m'],
+'gushan->museum':['walk',4,'300m'],'museum->boat':['taxi',8,'2.2km'],
+'boat->leifeng':['walk',9,'700m'],'leifeng->sudi':['walk',8,'600m'],
+'d2start->lingyin':['taxi',28,'8.6km'],'lingyin->teamuseum':['taxi',12,'3.8km'],
+'teamuseum->longjing':['walk',8,'600m'],'longjing->jiuxi':['hike',22,'1.6km'],
 'jiuxi->d2back':['taxi',28,'9.2km'],'longjing->d2back':['taxi',25,'7.8km'],'lingyin->longjing':['taxi',18,'6km']};
 DEMO.DAYNAME={1:'西湖环湖线',2:'灵隐龙井山野线'};
 DEMO.META={city:'杭州',cityEn:'HANGZHOU',days:2,dates:['09/12','09/13'],title:'行迹 · 杭州 2 日'};
@@ -1580,8 +1573,8 @@ function normalizePlan(raw){
     })
   };
 }
-var KIND_BY_TYPE={attraction:'sight',restaurant:'food',hotel:'stay',transport:'ride',shopping:'sight',other:'sight',indoor:'indoor'};
-var TAG_BY_TYPE={attraction:'景点',restaurant:'餐饮',hotel:'住宿',transport:'交通',shopping:'逛街',indoor:'室内',other:'安排'};
+var KIND_BY_TYPE={attraction:'sight',hotel:'stay',transport:'ride',shopping:'sight',other:'sight',indoor:'indoor'};
+var TAG_BY_TYPE={attraction:'景点',hotel:'住宿',transport:'交通',shopping:'逛街',indoor:'室内',other:'安排'};
 var PERIOD_MIN={'凌晨':60,'清晨':360,'早上':420,'上午':540,'中午':720,'下午':840,'傍晚':1020,'晚上':1140,'夜里':1260};
 var LEG_SPEED={walk:75,bike:220,taxi:400};
 var EDGE_MAX_MIN=180;
@@ -1710,7 +1703,7 @@ function adaptPlan(raw){
   var S2={},ORDER2={},EDGE2={},DAYNAME2={},START2={},DATES=[];
   days.forEach(function(day,di){
     var key=di+1;
-    var entries=day.entries||[];
+    var entries=(day.entries||[]).filter(function(e){var t=str(e.type);return t!=='restaurant'&&t!=='cafe'&&t!=='food';});
     var stops=[],ids=[],minStart=null;
     entries.forEach(function(e,ei){
       var s=adaptStop(e,key,ei);

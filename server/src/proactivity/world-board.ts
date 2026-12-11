@@ -81,6 +81,14 @@ export class WorldBoard {
     this.markDirty(actorId, layer, key);
   }
 
+  /** 删除某层某 key：状态失效（如当天日程已无剩余）时撤下，而不是写空值 */
+  remove(actorId: string, layer: BoardLayerName, key: string): void {
+    const data = this.actors.get(actorId);
+    if (!data || !(key in data[layer])) return;
+    delete data[layer][key];
+    this.markDirty(actorId, layer, key);
+  }
+
   /** 订阅变更（诊断/E2E 等待用；fire-and-forget，不阻塞写入方） */
   onChange(listener: (actorId: string, layer: BoardLayerName, key: string) => void): () => void {
     this.listeners.add(listener);
@@ -137,6 +145,14 @@ export class WorldBoard {
         //  a) 任务集合快照（schedule-sensor）：nextRunAt + nextTitle
         //  b) 日历订阅事件（ics-sensor，2026-10-11 收编）：startMs + summary
         // 原来只认 a)，ICS 信号在此被**静默丢弃**——订阅日历永远驱动不了 meeting_soon。
+        // 2026-12-11：a) 新增 cleared——当天最后一条提醒响完后传感器只发清除信号，
+        // 这里把 nextEvent 撤下；不清的话 meeting_soon 会拿昨天的 runAt 算出一个
+        // 已不成立的「N 分钟后」。ICS 占用的同一键不误删（下一个 10min 轮询也会补回）。
+        if (payload.cleared === true) {
+          const prev = this.read<{ source?: string }>(actorId, "obligations", "nextEvent");
+          if (prev && prev.source !== "ics") this.remove(actorId, "obligations", "nextEvent");
+          break;
+        }
         const legacyRunAt = typeof payload.nextRunAt === "number" ? payload.nextRunAt : null;
         const legacyTitle = String(payload.nextTitle ?? "");
         if (legacyRunAt !== null && legacyTitle) {
@@ -155,7 +171,12 @@ export class WorldBoard {
           // 订阅一次可能送来多个事件：只在"更近的未来事件"时覆盖，避免远事件挤掉近事件
           const prev = this.read<{ runAt: number }>(actorId, "obligations", "nextEvent");
           if (!prev || startMs < prev.runAt) {
-            this.ingest(actorId, "obligations", "nextEvent", { title: summary, runAt: startMs, updatedAt: at });
+            this.ingest(actorId, "obligations", "nextEvent", {
+              title: summary,
+              runAt: startMs,
+              updatedAt: at,
+              source: "ics",
+            });
           }
         }
         break;

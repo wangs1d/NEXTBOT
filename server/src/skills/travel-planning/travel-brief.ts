@@ -90,12 +90,6 @@ const BUDGET_LABEL: Record<"low" | "mid" | "high", string> = {
   high: "高端档",
 };
 
-const DINING_LABEL: Record<"local" | "trendy" | "mixed", string> = {
-  local: "本地人常去的馆子",
-  trendy: "网红打卡店",
-  mixed: "本地与网红搭配",
-};
-
 const PARTY_LABEL: Record<NonNullable<TripPreferences["party"]>, string> = {
   solo: "一个人",
   solo_female: "女生独自",
@@ -357,11 +351,7 @@ export function briefAssumptions(brief: TravelBrief): AssumptionRow[] {
   push("party", "同行人", `${brief.party ?? "2 位成人"}${SUFFIX[brief.provenance.party] ?? ""}`);
   if (brief.budget) push("budget", "预算", `${BUDGET_LABEL[brief.budget]}${SUFFIX[brief.provenance.budget] ?? ""}`);
   if (brief.hotelFocus) push("hotelFocus", "住宿落位", `${brief.hotelFocus}${SUFFIX[brief.provenance.hotelFocus] ?? ""}`);
-  if (brief.diningStyle) {
-    push("diningStyle", "吃饭", `${DINING_LABEL[brief.diningStyle]}${SUFFIX[brief.provenance.diningStyle] ?? ""}`);
-  }
   if (brief.wishlist.length > 0) push("wishlist", "心愿点", brief.wishlist.join("、"));
-  if (brief.foodWishlist.length > 0) push("foodWishlist", "点名餐厅", brief.foodWishlist.join("、"));
 
   return rows.filter((r) => r.provenance !== "stated").slice(0, 6);
 }
@@ -458,8 +448,11 @@ export interface BriefCardPayload {
 export function buildBriefCardPayload(input: BriefCardInput): BriefCardPayload | null {
   const rows = briefAssumptions(input.brief);
   const issues = (input.issues ?? []).filter((i) => i.level !== "info" && i.message).slice(0, 4);
+  // 行程只收景点/住宿候选；餐饮不进行程（美食由专门的卡片承接）
   const candidates = (input.candidates ?? [])
-    .filter((c) => c.name && c.name.length >= 2 && c.name.length <= 20)
+    .filter((c) =>
+      c.name && c.name.length >= 2 && c.name.length <= 20 &&
+      c.type !== "restaurant" && c.type !== "cafe" && c.type !== "food")
     .slice(0, 3);
   const questions = briefOpenQuestions(input.brief, 2);
   if (rows.length === 0 && issues.length === 0 && candidates.length === 0 && questions.length === 0) {
@@ -476,13 +469,11 @@ export function buildBriefCardPayload(input: BriefCardInput): BriefCardPayload |
 
   const actions: BriefCardPayload["actions"] = [];
   for (const c of candidates) {
-    // 餐厅候选走吃饭槽位：点一下是「想吃这家」，不是「要去这个景点」
-    const isFood = c.type === "restaurant" || c.type === "cafe" || c.type === "food";
     actions.push({
-      id: `${isFood ? "foodWishlist" : "wishlist"}:${c.name}`,
-      label: isFood ? `想吃「${c.name}」，排进吃饭` : `把「${c.name}」排进行程`,
+      id: `wishlist:${c.name}`,
+      label: `把「${c.name}」排进行程`,
       variant: "secondary",
-      payload: isFood ? { foodWishlist: [c.name] } : { wishlist: [c.name] },
+      payload: { wishlist: [c.name] },
     });
   }
   // 满意门：定稿是「预订」的唯一入口，给一颗显式按钮（用户不必打字说「就这个」）

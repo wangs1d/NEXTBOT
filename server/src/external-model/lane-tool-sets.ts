@@ -19,6 +19,7 @@ import { firstSentence } from "../tools/tool-search/schema-slim.js";
 import { residentNamesForLane } from "../tools/exposure/residency.js";
 import {
   domainsForTool,
+  familyDomainOf,
   isExplicitDomain,
   toolInCapabilityDomains,
   toolsInDomain,
@@ -280,7 +281,11 @@ export function buildDomainPreloadTools(
     // 的习惯」显式只得 voice 1 个，补入 habit 后整族可见）。
     if (strongDomains.length < 2) {
       for (const domain of derivedDomainSignals(seg, corpus)) {
-        if (!strongDomains.includes(domain)) strongDomains.push(domain);
+        // 域族归并（2026-12-11）：族成员（travel_booking → travel）已由显式强域
+        // 覆盖时不重复占名额——族注入结果相同，别挤掉真正独立的第二意图域。
+        const family = familyDomainOf(domain);
+        if (strongDomains.includes(domain) || (family !== domain && strongDomains.includes(family))) continue;
+        strongDomains.push(domain);
         if (strongDomains.length >= 2) break;
       }
     }

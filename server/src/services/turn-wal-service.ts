@@ -50,6 +50,13 @@ export type TurnWalEntry = {
    * 旧行/非分泡轮缺省——客户端按无 bubbles 降级单泡，完全兼容。
    */
   bubbles?: Array<{ id: string; text: string }>;
+  /**
+   * 摘要卡（2026-12-11 卡片历史统一）：正文里的 ContentSummary 块在出口被
+   * 抽成 side-channel，WAL 不落的话重装/换设备后整张摘要卡消失。
+   */
+  summaryCard?: Record<string, unknown>;
+  /** 中途推送的结构化卡（购物登录/支付扫码等），供历史回填按原样重建。 */
+  pushedCards?: unknown[];
 };
 
 /**
@@ -114,6 +121,10 @@ export class TurnWalService {
      * BubbleTracker.snapshot 一并补写进 WAL 行，供跨端历史回填逐泡重建。
      */
     bubbles?: Array<{ id: string; text: string }>;
+    /** 出口定稿的摘要卡；有值时随行补写。 */
+    summaryCard?: Record<string, unknown>;
+    /** 中途推送的结构化卡；有值时随行补写。 */
+    pushedCards?: unknown[];
     now?: Date;
   }): Promise<boolean> {
     const target = entry.messageId.trim();
@@ -137,6 +148,10 @@ export class TurnWalService {
           ? { userImageUrls: entry.userImageUrls }
           : {}),
         ...(entry.bubbles && entry.bubbles.length > 0 ? { bubbles: entry.bubbles } : {}),
+        ...(entry.summaryCard ? { summaryCard: entry.summaryCard } : {}),
+        ...(entry.pushedCards && entry.pushedCards.length > 0
+          ? { pushedCards: entry.pushedCards }
+          : {}),
       });
       if (replaced == null) return false;
       // 整文件重写走临时文件 + rename，避免进程中断留下半截 JSONL
@@ -162,6 +177,8 @@ export function replaceAssistantTextInJsonl(
     mediaCards?: unknown[];
     bubbles?: Array<{ id: string; text: string }>;
     userImageUrls?: string[];
+    summaryCard?: Record<string, unknown>;
+    pushedCards?: unknown[];
   },
 ): string | null {
   let hit = false;
@@ -187,6 +204,10 @@ export function replaceAssistantTextInJsonl(
         ? { userImageUrls: entry.userImageUrls }
         : {}),
       ...(entry.bubbles && entry.bubbles.length > 0 ? { bubbles: entry.bubbles } : {}),
+      ...(entry.summaryCard ? { summaryCard: entry.summaryCard } : {}),
+      ...(entry.pushedCards && entry.pushedCards.length > 0
+        ? { pushedCards: entry.pushedCards }
+        : {}),
     });
   });
   return hit ? lines.join("\n") : null;

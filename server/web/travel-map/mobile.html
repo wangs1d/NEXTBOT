@@ -512,8 +512,8 @@ body.map-only .empty{z-index:70}
    - Agent 未提供的字段（建议停留 / 站间交通 / 时间锚点）由本层按坐标与相邻站
      保守估算，仅用于呈现；真实数值以 Agent 侧回填为准（回填即优先采用）。
    ══════════════════════════════════════════════════════════════════════════════ */
-var KIND_BY_TYPE = { attraction: 'sight', restaurant: 'food', hotel: 'stay', transport: 'ride' };
-var TAG_BY_TYPE  = { attraction: '景点', restaurant: '餐饮', hotel: '住宿', transport: '交通' };
+var KIND_BY_TYPE = { attraction: 'sight', hotel: 'stay', transport: 'ride' };
+var TAG_BY_TYPE  = { attraction: '景点', hotel: '住宿', transport: '交通' };
 var PERIOD_MIN = { '凌晨': 60, '清晨': 360, '早上': 420, '上午': 540, '中午': 720, '下午': 840, '傍晚': 1020, '晚上': 1140, '夜里': 1260 };
 var LEG_SPEED = { walk: 75, bike: 220, taxi: 400 };   // m/min
 
@@ -658,7 +658,7 @@ function normalizePlan(raw) {
       return {
         label: str(d.date) || ('Day ' + (i + 1)),
         subtitle: str(d.subtitle) || str(d.name),
-        entries: (d.items || []).map(function (it) {
+        entries: (d.items || []).filter(function (it) { var t = str(it.type); return t !== 'restaurant' && t !== 'cafe' && t !== 'food'; }).map(function (it) {
           var tp = it.transportFromPrev;
           var km = tp && tp.distanceKm != null ? Number(tp.distanceKm) : null;
           return {
@@ -702,7 +702,7 @@ function adaptPayload(raw) {
   raw = raw || {};
   var rawDays = raw.days || [];
   var days = rawDays.map(function (day, di) {
-    var entries = day.entries || [];
+    var entries = (day.entries || []).filter(function (e) { var t = str(e.type); return t !== 'restaurant' && t !== 'cafe' && t !== 'food'; });
     var stops = [], alts = [], prev = null;
     entries.forEach(function (e, ei) {
       var stop = adaptStop(e, di, ei, prev);

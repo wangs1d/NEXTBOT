@@ -32,6 +32,10 @@ type WalRawEntry = {
   bubbles?: Array<{ id?: unknown; text?: unknown }>;
   /** 出口补写的用户照片 URL（2026-11-18）；旧行/无图轮缺省。 */
   userImageUrls?: string[];
+  /** 出口定稿的摘要卡（2026-12-11）；旧行/无摘要轮缺省。 */
+  summaryCard?: Record<string, unknown>;
+  /** 出口中途推送的结构化卡（2026-12-11）；旧行缺省。 */
+  pushedCards?: unknown[];
 };
 
 export type WalTranscriptTurn = {
@@ -51,6 +55,10 @@ export type WalTranscriptTurn = {
    * 重建多条消息；旧行/塌缩/单泡轮缺省 → 客户端降级单泡（现状行为）。
    */
   bubbles?: Array<{ id: string; text: string }>;
+  /** 出口定稿的摘要卡（2026-12-11），供历史回填重建。 */
+  summaryCard?: Record<string, unknown>;
+  /** 出口中途推送的结构化卡（2026-12-11），供历史回填重建。 */
+  pushedCards?: unknown[];
 };
 
 /** 文件名即日期（YYYY-MM-DD.jsonl），字典序=时间序，倒序读最近的先。 */
@@ -231,7 +239,11 @@ export async function readActorTranscriptFromWal(
               typeof b.id === "string" &&
               typeof b.text === "string" &&
               b.text.trim().length > 0,
-          ));
+          )) ||
+        (entry.summaryCard !== undefined &&
+          entry.summaryCard !== null &&
+          typeof entry.summaryCard === "object") ||
+        (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0);
       if (!userText && !assistantText && !hasStructuredPayload) continue;
       const ts = entryTsMs(entry);
       const key = entry.messageId?.trim() || `${ts ?? name}:${userText.slice(0, 80)}`;
@@ -272,6 +284,16 @@ export async function readActorTranscriptFromWal(
           )
           .map((b) => ({ id: b.id, text: b.text }));
         if (cleanBubbles.length > 0) turn.bubbles = cleanBubbles;
+      }
+      if (
+        entry.summaryCard &&
+        typeof entry.summaryCard === "object" &&
+        !Array.isArray(entry.summaryCard)
+      ) {
+        turn.summaryCard = entry.summaryCard;
+      }
+      if (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) {
+        turn.pushedCards = entry.pushedCards;
       }
       byKey.set(key, turn);
     }

@@ -73,10 +73,13 @@ import {
   classifyTravelCardMissing,
   clampTravelLeadText,
   looksLikeHandwrittenItinerary,
+  resolveTravelPlan,
   resolveTravelReceipt,
   sniffItineraryDays,
   type ExecutedToolReceipt,
 } from "../../services/deterministic-card-chain.js";
+import { buildHotelSelectCard } from "../../skills/travel-planning/travel-hotel-select.js";
+import { buildRestaurantRecommendationText } from "../../skills/travel-planning/travel-restaurant-lookup.js";
 import { captionMediaCards, isImageCaptionEnabled } from "../../services/image-caption-service.js";
 import { stripDsmlToolCallMarkup } from "../../external-model/stream-chat-helpers.js";
 import {
@@ -678,6 +681,11 @@ async function processBatchedMessage(
   // turn 级事件载荷统一携带 threadId：客户端（手机端 2026-11-12 P1）按它把
   // chunk/done/status 等事件落回正确线程；老客户端忽略未知字段，零回归。
   const threadId = laneKey;
+  // 历史接口读取的线程键：主会话 = actorId（与 chat-data 的
+  // resolvePrimaryChatSessionId 同源），旁聊 = 自身 `side:` 线程键。
+  const presentationThreadKey = threadId.startsWith("side:")
+    ? threadId
+    : resolvePrimaryChatSessionId(msgActor);
   const isStale = (): boolean => messageBatchProcessor.isStaleTurn(laneKey, turn.generation);
 
   if (isStale()) return;
@@ -1975,6 +1983,18 @@ async function processBatchedMessage(
         // 不存在「补卡触发整段替换」的路径。
       }
     }
+    // 旅游两段式排布（2026-12-11）：本轮已出景点/住宿选择卡 → 挑选就是本轮的
+    // 交付站，行程属于下一站。即使模型同轮又调了 travel.plan-itinerary，也不把
+    // 行程卡/住宿卡挂到这一轮（卡面确认按钮携带 forcedSkills 进入下一轮生成）。
+    // 用「卡 builder 真能出卡」判断，避免候选为空、卡没发生时连行程也一起丢。
+    const guideCardThisTurn = executedRegistryToolResults.some(
+      (r) =>
+        r.toolName === "travel.destination-guide" &&
+        !!buildToolCard(r.toolName, r.result),
+    );
+    if (guideCardThisTurn) {
+      travelReceiptResolution = {};
+    }
     // 「接下来你可以」接续建议（NEXT_UP 协议）：从正文提取成独立 followups
     // 字段并从文本剥离——done 载荷与落库文本都不再含标记块（时机性内容不落
     // 历史；流式阶段已由 stream-marker-guard 扣下，用户全程看不到原始标记）。
@@ -2006,12 +2026,47 @@ async function processBatchedMessage(
     }
     // 行程回执在这里才最终裁决（直跑 / loop 捕获 / 冷层近窗回捞），所以行程卡
     // 在正文处理之后补附；其余卡已在 processAssistantText 里由决策层一并产出。
+    // 住宿选择卡数据来自飞猪实时列表；美食推荐不再出卡，改成行程正文里的一句
+    // 文字（高德真实餐馆）。两路并发查，单路失败只丢那一项，不拖垮交付。
+    let hotelSelectCard: Record<string, unknown> | undefined;
+    let foodText = "";
+    if (travelReceiptResolution.toolName === "travel.plan-itinerary") {
+      const plan = resolveTravelPlan(travelReceiptResolution.result, msgActor);
+      if (plan) {
+        const [hotel, restaurantText] = await Promise.allSettled([
+          buildHotelSelectCard({ plan }),
+          buildRestaurantRecommendationText(plan.destination),
+        ]);
+        if (hotel.status === "fulfilled") {
+          hotelSelectCard = hotel.value ?? undefined;
+        } else {
+          console.info(
+            `[travel-hotel] 住宿选择卡未附: ${
+              hotel.reason instanceof Error ? hotel.reason.message : String(hotel.reason)
+            }`,
+          );
+        }
+        if (restaurantText.status === "fulfilled") {
+          foodText = restaurantText.value ?? "";
+        } else {
+          console.info(
+            `[travel-food] 餐馆文字推荐未生成: ${
+              restaurantText.reason instanceof Error
+                ? restaurantText.reason.message
+                : String(restaurantText.reason)
+            }`,
+          );
+        }
+      }
+    }
+    if (isStale()) return;
     // 返回值同时带出本轮全部结构化卡载荷（与文本块同一份，供 cards 通道下发）。
     const cardResult = applyDeterministicCards({
       actorId: msgActor,
       text: finalText,
       travelToolName: travelReceiptResolution.toolName,
       travelResult: travelReceiptResolution.result,
+      hotelSelectCard,
       // 业务工具回执兜底补卡：processAssistantText 的 effect 捕获并非每轮都拿到
       // （实测同一句「比价」两次，一次出卡一次只剩 markdown 表格）。渲染层在这里
       // 用同一份回执再算一次，`applyCards` 按稳定业务身份去重（card-identity.ts，
@@ -2269,6 +2324,17 @@ async function processBatchedMessage(
       }
     }
 
+    // 美食推荐不再出卡：作为行程正文的一句，插在行程卡前，跟文字介绍一起出现。
+    // 插在 clamp 之后，避免被「行程简介最多两句」的收口截掉。
+    if (foodText.trim()) {
+      const cardIdx = finalText.indexOf("[AGENT_RESULT_CARD_START]");
+      if (cardIdx >= 0) {
+        finalText = `${finalText.slice(0, cardIdx).trimEnd()}\n\n${foodText.trim()}\n\n${finalText.slice(cardIdx)}`;
+      } else {
+        finalText = `${finalText.trimEnd()}\n\n${foodText.trim()}`;
+      }
+    }
+
     // 回写 WAL 定稿文本（2026-10-24）：WAL 在 turn-finalizer 落的是模型原文，
     // 这里的卡片附加与协议标记剥离都发生在它之后——不覆盖的话，聊天记录回放
     // 既没有行程卡，又会把 [RENDER_HINT]/[NEXT_UP_*] 当正文漏给用户。
@@ -2360,6 +2426,25 @@ async function processBatchedMessage(
     // 撤回轮（垃圾回收后账本清零）hasBubbles=false，done 回到普通单条收口。
     const bubbleLaneLive = bubbleTracker.hasBubbles;
 
+    // 呈现快照落线程（2026-12-11 卡片历史统一）：线程正文只是模型原文，
+    // 行程卡/摘要卡/中途推卡都在出口才附加——侧聊历史与线程回放只读线程。
+    // 快照只做历史回填，LLM 视图会剥掉，不影响上下文。
+    try {
+      getChatThreadStore().attachPresentation(presentationThreadKey, batched.originalMessageId, {
+        text: finalText,
+        ...(mediaCards.length > 0 ? { mediaCards } : {}),
+        ...(bubbleLaneLive ? { bubbles: bubbleTracker.snapshot } : {}),
+        ...(summaryCard ? { summaryCard } : {}),
+        ...(pushedCards.length > 0 ? { pushedCards } : {}),
+        ...(renderEnvelope.legacy.blocks ? { blocks: renderEnvelope.legacy.blocks } : {}),
+      });
+    } catch (err) {
+      console.warn(
+        "[chat] presentation snapshot attach failed:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+
     // 回写 WAL 定稿文本（2026-10-24）：WAL 在 turn-finalizer 落的是模型原文，
     // 出口的卡片附加与协议标记剥离都发生在它之后——不覆盖的话，聊天记录回放
     // 既没有行程卡，又会把 [RENDER_HINT]/[NEXT_UP_*] 当正文漏给用户。
@@ -2380,6 +2465,8 @@ async function processBatchedMessage(
           ? { userImageUrls: batched.userImageUrls }
           : {}),
         ...(bubbleLaneLive ? { bubbles: bubbleTracker.snapshot } : {}),
+        ...(summaryCard ? { summaryCard } : {}),
+        ...(pushedCards.length > 0 ? { pushedCards } : {}),
       })
       .catch(() => {});
 

@@ -2,14 +2,14 @@ import 'package:flutter/material.dart';
 
 import '../../core/utils/agent_result_parser.dart';
 import '../../core/utils/link_utils.dart';
-import 'media_disk_cache.dart';
+import 'travel_seed_place_card.dart';
 
 /// 规划前「种草选择卡」（travel.destination-guide 工具结果 →
-/// travel_guide_select 卡）：两分类候选（必玩/住宿）图文列表，
-/// 每条 = 名称 + 推荐率胶囊 + 一句介绍 + 错落三图；卡上只放服务端算好的
-/// 真数指标（评分/报价/距离/热度，没取到的就不出这条），勾选全部交给用户
-/// （服务端不预选），「确认选择」把分组结果作为用户消息回传（服务端把
-/// chat.user_action 转写为 user_message，LLM 按语义把选中项填
+/// travel_guide_select 卡）：两分类候选（必玩/住宿）。
+/// 景点段与规划流里共用同一版式：简短介绍 + 该地点三张实拍图 + 右上角圆形勾选；
+/// 卡上只放服务端算好的真数指标（评分/报价/距离/热度，没取到的就不出这条），
+/// 勾选全部交给用户（服务端不预选），「确认选择」把分组结果作为用户消息回传
+/// （服务端把 chat.user_action 转写为 user_message，LLM 按语义把选中项填
 /// wishlist / stayWishlist 再生成行程）。
 ///
 /// 数据在 [AgentResultData.extra]['guide']：
@@ -22,6 +22,7 @@ class TravelGuideSelectCard extends StatefulWidget {
     required this.data,
     required this.cs,
     this.onUserAction,
+    this.photoBuilder,
   });
 
   final AgentResultData data;
@@ -31,6 +32,9 @@ class TravelGuideSelectCard extends StatefulWidget {
   final void Function(AgentResultAction action, {required AgentResultData cardData})?
       onUserAction;
 
+  /// 设计稿/取证注入本地图（默认走线上磁盘缓存链路）。
+  final Widget Function(BuildContext context, String url)? photoBuilder;
+
   @override
   State<TravelGuideSelectCard> createState() => _TravelGuideSelectCardState();
 }
@@ -38,11 +42,6 @@ class TravelGuideSelectCard extends StatefulWidget {
 class _TravelGuideSelectCardState extends State<TravelGuideSelectCard> {
   /// 价格/推荐率的强调色（与行迹页 c.orange 同一支暖色）。
   static const Color _amber = Color(0xFFF5A552);
-
-  /// 三张照片的版式：宽度占比 / 高度 / 顶部错落偏移。
-  static const List<double> _photoWidth = <double>[0.315, 0.31, 0.30];
-  static const List<double> _photoHeight = <double>[104, 114, 92];
-  static const List<double> _photoTop = <double>[9, -3, 16];
 
   late final List<_GuideCat> _cats;
   late final Map<String, bool> _picked;
@@ -60,8 +59,9 @@ class _TravelGuideSelectCardState extends State<TravelGuideSelectCard> {
       for (final dynamic c in cats) {
         if (c is! Map<String, dynamic>) continue;
         final String key = c['key']?.toString() ?? '';
-        // 吃饭交给用户自己决定：餐饮段不再出卡。
-        if (key == 'food') continue;
+        // 景点选择卡只放景点：住宿等行程排好后再由住宿选择卡单独出，
+        // 餐饮由美食推荐卡承接，都不混进这一张卡。
+        if (key == 'food' || key == 'stay') continue;
         final List<_GuideEntry> entries = <_GuideEntry>[];
         final List<dynamic>? items = c['items'] as List<dynamic>?;
         if (items != null) {
@@ -222,7 +222,7 @@ class _TravelGuideSelectCardState extends State<TravelGuideSelectCard> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                '🌿 ${dest.isEmpty ? '目的' : dest} · 种草手册',
+                '🌿 ${dest.isEmpty ? '目的' : dest} · 景点挑选',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -337,161 +337,54 @@ class _TravelGuideSelectCardState extends State<TravelGuideSelectCard> {
     );
   }
 
-  /// 推荐率胶囊只认第一条非价格指标（评分/热度/距离/收藏）；取不到就不出胶囊。
-  _GuideMetricEntry? _rateOf(_GuideEntry e) {
-    for (final _GuideMetricEntry m in e.metrics) {
-      if (m.kind != 'price') return m;
-    }
-    return null;
-  }
-
+  /// 景点段与规划流同版式：介绍 + 三张实拍图 + 右上角圆选；真数指标放卡片下方。
   Widget _buildRow(ColorScheme cs, _GuideEntry e) {
     final bool picked = _picked[e.key] == true;
-    final _GuideMetricEntry? rate = _rateOf(e);
-    final List<_GuideMetricEntry> rest = <_GuideMetricEntry>[
-      for (final _GuideMetricEntry m in e.metrics)
-        if (!identical(m, rate)) m,
-    ];
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => setState(() => _picked[e.key] = !picked),
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: 14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                // 圆形勾选按钮：未选空圈，选中实心打勾。
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 140),
-                  curve: Curves.easeOut,
-                  width: 20,
-                  height: 20,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: picked ? cs.primary : Colors.transparent,
-                    border: Border.all(
-                      color: picked ? cs.primary : cs.outline,
-                      width: 1.5,
-                    ),
-                  ),
-                  child: picked
-                      ? Icon(Icons.check_rounded,
-                          size: 13, color: cs.onPrimary)
-                      : null,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Row(
-                    children: <Widget>[
-                      Flexible(
-                        child: Text(
-                          e.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w700,
-                            color: cs.onSurface,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 5),
-                      _buildInfoDot(cs, e),
-                    ],
-                  ),
-                ),
-                if (picked || rate != null) ...<Widget>[
-                  const SizedBox(width: 8),
-                  _buildRatePill(cs, selected: picked, rate: rate),
-                ],
+    final String intro = e.intro.trim();
+    final String text = intro.isEmpty
+        ? e.name
+        : (e.name.isEmpty || intro.startsWith(e.name))
+            ? intro
+            : "${e.name}：$intro";
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          TravelSeedPlaceCard(
+            place: TravelSeedPlace(
+              id: e.key,
+              name: e.name,
+              intro: text,
+              images: <String>[
+                for (final String p in e.photos.take(3))
+                  LinkUtils.resolveMediaUrlForHeaders(p),
               ],
             ),
-            if (e.intro.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 5, left: 28),
-                child: Text(
-                  e.intro,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.7,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            if (rest.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 3, left: 28),
-                child: _buildMetricsLine(cs, rest),
-              ),
-            _buildPhotos(cs, e, picked),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 小 i 圆标：悬停看这条数的出处（服务端给的 source）。
-  Widget _buildInfoDot(ColorScheme cs, _GuideEntry e) {
-    final List<String> sources = <String>[
-      for (final _GuideMetricEntry m in e.metrics)
-        if (m.source.isNotEmpty) m.source,
-    ];
-    return Tooltip(
-      message: sources.isEmpty ? '推荐依据来自真实指标' : sources.join('\n'),
-      waitDuration: const Duration(milliseconds: 500),
-      child: Container(
-        width: 12,
-        height: 12,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(color: cs.outlineVariant),
-        ),
-        child: Text(
-          'i',
-          style: TextStyle(
-            fontSize: 8,
-            height: 1,
-            fontWeight: FontWeight.w700,
-            color: cs.onSurfaceVariant,
+            selected: picked,
+            onChanged: (bool v) => setState(() => _picked[e.key] = v),
+            photoBuilder: widget.photoBuilder,
+            theme: TravelSeedCardTheme(
+              background: cs.surfaceContainerHigh,
+              text: cs.onSurface,
+              accent: cs.primary,
+              onAccent: cs.onPrimary,
+              border: cs.outlineVariant.withValues(alpha: .28),
+              photoFallback: cs.surfaceContainerHighest,
+              photoFallbackIcon: cs.outline,
+            ),
           ),
-        ),
+          if (e.metrics.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+              child: _buildMetricsLine(cs, e.metrics),
+            ),
+        ],
       ),
     );
   }
 
-  /// 推荐率胶囊：选中后整颗变主色「已选 ✓」。
-  Widget _buildRatePill(
-    ColorScheme cs, {
-    required bool selected,
-    _GuideMetricEntry? rate,
-  }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-      decoration: BoxDecoration(
-        color: selected ? cs.primary : cs.primary.withValues(alpha: .10),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: selected ? cs.primary : cs.primary.withValues(alpha: .26),
-        ),
-      ),
-      child: Text(
-        selected ? '已选 ✓' : '${rate!.label} ›',
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: selected ? cs.onPrimary : cs.onSurfaceVariant,
-        ),
-      ),
-    );
-  }
-
-  /// 指标行：除推荐率外拼一行灰字，价格用暖色提亮。
+  /// 指标行：真数拼一行灰字，价格用暖色提亮。
   Widget _buildMetricsLine(ColorScheme cs, List<_GuideMetricEntry> metrics) {
     final List<InlineSpan> spans = <InlineSpan>[];
     for (int i = 0; i < metrics.length; i++) {
@@ -515,61 +408,6 @@ class _TravelGuideSelectCardState extends State<TravelGuideSelectCard> {
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: const TextStyle(fontSize: 11.5, height: 1.4),
-    );
-  }
-
-  /// 错落三图：宽度按 31.5% / 31% / 30% 分配（扣掉间距后等比归一），
-  /// 高度与顶部偏移各不同；第一张选中加暖色描边 + 角标。
-  Widget _buildPhotos(ColorScheme cs, _GuideEntry e, bool picked) {
-    final List<String> photos = e.photos.take(3).toList();
-    final bool placeholder = photos.isEmpty;
-    final int count = placeholder ? 1 : photos.length;
-    return LayoutBuilder(
-      builder: (BuildContext _, BoxConstraints cons) {
-        const double gap = 8;
-        final double usable = cons.maxWidth - gap * (count - 1);
-        final double total = _photoWidth
-            .take(count)
-            .fold<double>(0, (double a, double b) => a + b);
-        final List<double> widths = <double>[
-          for (int i = 0; i < count; i++) usable * _photoWidth[i] / total,
-        ];
-        final List<double> lefts = <double>[];
-        double x = 0;
-        for (int i = 0; i < count; i++) {
-          lefts.add(x);
-          x += widths[i] + gap;
-        }
-        // 错落靠 Stack 定位实现：上去的那张 top 为负，不能用负 padding。
-        double height = 0;
-        for (int i = 0; i < count; i++) {
-          final double bottom = _photoTop[i] + _photoHeight[i];
-          if (bottom > height) height = bottom;
-        }
-        return Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: SizedBox(
-            height: height,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: <Widget>[
-                for (int i = 0; i < count; i++)
-                  Positioned(
-                    left: lefts[i],
-                    top: _photoTop[i],
-                    child: _GuidePhoto(
-                      url: placeholder ? '' : photos[i],
-                      cs: cs,
-                      width: widths[i],
-                      height: _photoHeight[i],
-                      selected: picked && i == 0,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
     );
   }
 
@@ -617,91 +455,6 @@ class _TravelGuideSelectCardState extends State<TravelGuideSelectCard> {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// 一张实拍图（无图时用主题渐变占位，不放任何假 URL）。
-class _GuidePhoto extends StatelessWidget {
-  const _GuidePhoto({
-    required this.url,
-    required this.cs,
-    required this.width,
-    required this.height,
-    required this.selected,
-  });
-
-  final String url;
-  final ColorScheme cs;
-  final double width;
-  final double height;
-  final bool selected;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: width,
-      height: height,
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: selected
-              ? cs.primary
-              : Colors.white.withValues(alpha: .09),
-          width: selected ? 1.5 : 1,
-        ),
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: <Color>[cs.surfaceContainerHighest, cs.surfaceContainerLow],
-        ),
-      ),
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          if (url.isEmpty)
-            Center(
-              child: Icon(
-                Icons.photo_outlined,
-                size: 18,
-                color: cs.outlineVariant,
-              ),
-            )
-          else
-            CachedMediaImage(
-              url: LinkUtils.resolveMediaUrlForHeaders(url),
-              fit: BoxFit.cover,
-              errorBuilder: (BuildContext _, Object __, StackTrace? ___) =>
-                  Center(
-                child: Icon(
-                  Icons.photo_outlined,
-                  size: 18,
-                  color: cs.outlineVariant,
-                ),
-              ),
-            ),
-          if (selected)
-            Positioned(
-              top: 6,
-              right: 6,
-              child: Container(
-                width: 17,
-                height: 17,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: cs.primary,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Icons.check_rounded,
-                  size: 11,
-                  color: cs.onPrimary,
-                ),
-              ),
-            ),
-        ],
-      ),
     );
   }
 }

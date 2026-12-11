@@ -100,11 +100,9 @@ class TravelPlanFlowController extends ChangeNotifier {
       _append(_FlowItem.draft(r.draft!));
       onPlanGenerated?.call();
     }
-    // 收尾补充卡（天气）放在最终方案之后，保证流程里它是最后一张卡。
+    // 收尾补充卡放在最终方案之后。
     for (final Object card in r.cards) {
-      if (card is _WeatherCardData) {
-        _append(_FlowItem.weather(card));
-      } else if (card is _ChoiceCardData) {
+      if (card is _ChoiceCardData) {
         _append(_FlowItem.choice(card));
       } else if (card is _GuideCardData) {
         _append(_FlowItem.guide(card));
@@ -330,7 +328,7 @@ class TravelPlanFlowController extends ChangeNotifier {
     if (ready) await generate();
   }
 
-  /// 自选补充：带上用户自己写的景点/酒店/餐厅（可为空=跳过），随后进入核价。
+  /// 自选补充：带上用户自己写的景点/酒店（可为空=跳过），随后进入核价。
   Future<void> submitExtras(
     _FlowItem item,
     Map<String, List<String>> extras,
@@ -464,7 +462,6 @@ class TravelPlanFlowController extends ChangeNotifier {
   static _FlowItem? _flowItemFromCard(Object? card) {
     if (card is! Map<String, dynamic>) return null;
     return switch (card["type"]?.toString()) {
-      "weather" => _FlowItem.weather(_WeatherCardData.fromJson(card)),
       "choice" => _FlowItem.choice(_ChoiceCardData.fromJson(card)),
       "guide" => _FlowItem.guide(_GuideCardData.fromJson(card)),
       "wishlist" => _FlowItem.wishlist(_WishlistCardData.fromJson(card)),

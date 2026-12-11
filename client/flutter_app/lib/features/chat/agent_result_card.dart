@@ -25,6 +25,7 @@ import "media_gallery.dart";
 import "reminder_confirm_card.dart";
 import "ride_hailing_card.dart";
 import "travel_guide_select_card.dart";
+import "travel_hotel_select_card.dart";
 import "travel_flight_card.dart";
 import "media_thumbnail.dart";
 
@@ -169,6 +170,19 @@ class AgentResultCard extends StatelessWidget {
             cs: cs,
             onUserAction: onUserAction,
           );
+        case "travel_hotel_select":
+          // 住宿选择卡（行程定稿后确定性附卡）：三选一摘要 + 详情整页。
+          // 同旅游家族 oss 纵深防御闸。
+          if (ApiConfig.isOssEdition) return const SizedBox.shrink();
+          return TravelHotelSelectCard(
+            data: data,
+            cs: cs,
+            onUserAction: onUserAction,
+          );
+        case "travel_food_select":
+          // 美食推荐卡已删除（2026-12-12 定稿）：美食推荐改为随行程正文一起
+          // 输出的文字，不再单独出卡。历史消息里落库的旧卡直接吞掉。
+          return const SizedBox.shrink();
         case "product_compare":
           // 注意：这是 shopping.suggest（开源保留）的二分化对比卡， oss 不闸
           return _ProductCompareCard(data: data, cs: cs);

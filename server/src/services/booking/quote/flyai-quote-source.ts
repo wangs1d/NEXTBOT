@@ -1,10 +1,10 @@
 /**
- * 飞猪 FlyAI 报价源：把飞猪官方 flyai CLI（search-hotel / search-flight）适配成 QuoteSource。
+ * 飞猪 FlyAI 报价源：把飞猪官方 flyai CLI（search-hotel / search-flight / search-train）适配成 QuoteSource。
  *
  * flyai 是飞猪 AI 开放平台的官方 CLI/skill（flyai.open.fliggy.com，npm: @fly-ai/flyai-cli），
- * 底层连飞猪 MCP API，覆盖酒店/机票等全品类实时查询，结果自带预订链接：
+ * 底层连飞猪 MCP API，覆盖酒店/机票/火车票等全品类实时查询，结果自带预订链接：
  *   - 酒店 itemList[].detailUrl（酒店详情/预订页）
- *   - 机票 itemList[].jumpUrl（订票跳转链接）
+ *   - 机票 / 火车票 itemList[].jumpUrl（订票跳转链接）
  * 无需 API Key 即可使用；安装：npm install -g @fly-ai/flyai-cli（或 FLYAI_BIN 指定路径）。
  *
  * 结构：FlyAiRunner 是最小执行依赖面（mock 测试注入桩，见 test/travel-booking-golden-path.test.ts）；
@@ -16,9 +16,10 @@
  */
 
 import { exec, execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readCachedFlyaiStdout, writeCachedFlyaiStdout } from "./flyai-response-cache.js";
 import type {
   QuoteRequest,
   QuoteSource,
@@ -88,31 +89,22 @@ function execOnce(cmd: string, args: string[], timeoutMs: number): Promise<ExecO
  * 文本匹配永远失败）。返回绝对路径；找不到返回 null。
  */
 export function resolveFlyAiBin(bin: string): string | null {
-  if (bin.includes("\\") || bin.includes("/")) {
-    return existsSync(bin) ? bin : null;
-  }
-  const exts =
+  const extList = (name: string): string[] =>
     process.platform === "win32"
-      ? /\.(cmd|bat|exe)$/i.test(bin)
+      ? /\.(cmd|bat|exe)$/i.test(name)
         ? [""]
         : [".cmd", ".exe", ""]
       : [""];
-  const dirs = (process.env.PATH ?? "")
-    .split(process.platform === "win32" ? ";" : ":")
-    .filter(Boolean);
-  const findIn = (list: string[]): string | null => {
+  const findIn = (list: string[], name: string): string | null => {
     for (const dir of list) {
       if (!dir) continue;
-      for (const ext of exts) {
-        const full = join(dir, bin + ext);
+      for (const ext of extList(name)) {
+        const full = join(dir, name + ext);
         if (existsSync(full)) return full;
       }
     }
     return null;
   };
-  const onPath = findIn(dirs);
-  if (onPath) return onPath;
-
   // 桌面应用从资源管理器启动时 PATH 往往不含 npm 全局目录（本机实测
   // D:\cache\npm-global 不在 PATH），只靠 PATH 会把已安装的 flyai 判成未安装。
   // 依次补：NPM_CONFIG_PREFIX → ~/.npmrc 的 prefix → 各平台默认全局目录。
@@ -133,16 +125,55 @@ export function resolveFlyAiBin(bin: string): string | null {
     if (appData) prefixDirs.push(join(appData, "npm"));
   } else {
     prefixDirs.push("/usr/local/bin", "/usr/local/lib/node_modules/.bin");
+    // Node 官方压缩包 / nvm 安装的全局 bin 不在 PATH 也不在上面的固定目录里
+    //（ECS 实测 flyai 在 /usr/local/lib/nodejs/<ver>/bin），逐个版本目录补进来。
+    for (const base of ["/usr/local/lib/nodejs", join(homedir(), ".nvm/versions/node")]) {
+      try {
+        for (const ver of readdirSync(base)) {
+          const bin = join(base, ver, "bin");
+          if (existsSync(bin)) prefixDirs.push(bin);
+        }
+      } catch {
+        /* 该发行方式不存在就走固定目录 */
+      }
+    }
   }
-  return findIn(prefixDirs);
+  const resolveByName = (name: string): string | null => {
+    const dirs = (process.env.PATH ?? "")
+      .split(process.platform === "win32" ? ";" : ":")
+      .filter(Boolean);
+    return findIn(dirs, name) ?? findIn(prefixDirs, name);
+  };
+  if (bin.includes("\\") || bin.includes("/")) {
+    if (existsSync(bin)) return bin;
+    // 显式路径失效（典型：服务端 FLYAI_BIN 写死 /usr/local/bin/flyai，
+    // 实际 npm 全局前缀在 Node 安装目录下）不能直接判未安装——按文件名
+    // 回退 PATH/全局前缀再找一次，否则明明装了就永久报「CLI 未安装」。
+    const base = bin.split(/[\\/]/).pop() ?? "";
+    return base ? resolveByName(base) : null;
+  }
+  return resolveByName(bin);
 }
 
 /** 默认 runner：调 PATH 里的 flyai（Windows 下 npm 全局 shim 是 flyai.cmd）。 */
 export function createDefaultFlyAiRunner(): FlyAiRunner {
   return async (args, timeoutMs = DEFAULT_TIMEOUT_MS) => {
+    const command = args[0] ?? "";
+    const startedAt = Date.now();
+    stats.calls += 1;
+    stats.byCommand[command] = (stats.byCommand[command] ?? 0) + 1;
+    // 第二层响应缓存：同一份「命令 + 参数」在 TTL 内不再 spawn CLI
+    const cached = readCachedFlyaiStdout(args);
+    if (cached != null) {
+      stats.cacheHits += 1;
+      traceFlyaiCall(command, args, startedAt, "hit");
+      return { ok: true, stdout: cached, stderr: "" };
+    }
     const bin = process.env.FLYAI_BIN?.trim() || "flyai";
     const cmd = resolveFlyAiBin(bin);
     if (!cmd) {
+      stats.errors += 1;
+      traceFlyaiCall(command, args, startedAt, "error", "CLI 未安装");
       return {
         ok: false,
         stdout: "",
@@ -151,14 +182,62 @@ export function createDefaultFlyAiRunner(): FlyAiRunner {
     }
     const r = await execOnce(cmd, args, timeoutMs);
     if (r.missing) {
+      stats.errors += 1;
+      traceFlyaiCall(command, args, startedAt, "error", "CLI 未安装");
       return {
         ok: false,
         stdout: "",
         stderr: "flyai CLI 未安装（npm install -g @fly-ai/flyai-cli，或用 FLYAI_BIN 指定可执行文件路径）",
       };
     }
+    // 只缓存成功信封：失败/空输出下次仍走真实请求
+    if (isCacheableStdout(r.stdout)) writeCachedFlyaiStdout(args, r.stdout);
+    else if (!r.stdout.trim()) stats.errors += 1;
+    traceFlyaiCall(command, args, startedAt, "ok", r.stderr.trim().slice(0, 80));
     return { ok: true, stdout: r.stdout, stderr: r.stderr };
   };
+}
+
+// ── 调用埋点：一眼看清「这次规划打了多少次飞猪」 ──
+
+export interface FlyAiCallStats {
+  /** 进程启动以来的总请求数（含缓存命中） */
+  calls: number;
+  /** 命中响应缓存、未出网的次数 */
+  cacheHits: number;
+  /** CLI 未安装 / 无输出的失败次数 */
+  errors: number;
+  /** 按命令拆分 */
+  byCommand: Record<string, number>;
+}
+
+const stats: FlyAiCallStats = { calls: 0, cacheHits: 0, errors: 0, byCommand: {} };
+
+/** 读取累计调用统计（缓存命中率、按命令分布），供健康检查/日志使用。 */
+export function flyaiCallStats(): FlyAiCallStats {
+  return { ...stats, byCommand: { ...stats.byCommand } };
+}
+
+function traceFlyaiCall(
+  command: string,
+  args: string[],
+  startedAt: number,
+  outcome: "hit" | "ok" | "error",
+  extra = "",
+): void {
+  // 默认开启：后台日志能直接按 [flyai] 统计调用次数；FLYAI_TRACE=0 关闭
+  if (process.env.FLYAI_TRACE === "0") return;
+  const query = args.slice(1).join(" ").slice(0, 120);
+  const suffix = extra ? ` (${extra})` : "";
+  console.log(`[flyai] ${command} ${query} ${Date.now() - startedAt}ms ${outcome}${suffix}`.trim());
+}
+
+/** 成功信封（status=0）才值得缓存；错误信封/非 JSON 一律不缓存。 */
+function isCacheableStdout(stdout: string): boolean {
+  const parsed = parseEnvelope(stdout);
+  if (!parsed.envelope) return false;
+  const status = parsed.envelope.status;
+  return status === undefined || status === 0;
 }
 
 // ── 返回 JSON 解析（flyai 顶层信封：{ data: { itemList }, message, systemMessage, status }） ──
@@ -325,19 +404,20 @@ export function createFlyAiHotelSource(runner: FlyAiRunner): QuoteSource {
   };
 }
 
-// ── 机票：flyai search-flight ──
+// ── 机票 / 火车票：flyai search-flight / search-train（同一信封与航段结构） ──
 
-export function createFlyAiFlightSource(runner: FlyAiRunner): QuoteSource {
-  const id = "flyai.flight";
+function createFlyAiJourneySource(runner: FlyAiRunner, type: "flight" | "train"): QuoteSource {
+  const id = `flyai.${type}`;
+  const cmd = type === "flight" ? "search-flight" : "search-train";
   return {
     id,
     label: SOURCE_LABEL,
-    supports: (t: QuoteType) => t === "flight",
+    supports: (t: QuoteType) => t === type,
     async fetch(req: QuoteRequest): Promise<QuoteSourceResult> {
       const from = (req.from || "").trim();
       const to = (req.to || "").trim();
       if (!from || !to) return { ok: true, quotes: [], note: `${SOURCE_LABEL} 不处理该查询（缺 from/to）` };
-      const args = ["search-flight", "--origin", from, "--destination", to, "--sort-type", "3"];
+      const args = [cmd, "--origin", from, "--destination", to, "--sort-type", "3"];
       const dep = (req.departTime ?? "").slice(0, 10);
       if (/^\d{4}-\d{2}-\d{2}$/.test(dep)) args.push("--dep-date", dep);
       if (req.code) args.push("--transport-no", req.code);
@@ -351,7 +431,7 @@ export function createFlyAiFlightSource(runner: FlyAiRunner): QuoteSource {
       const note = trial ? "飞猪体验模式报价（部分结果受限，以飞猪下单页实价为准）" : "飞猪实时报价，以飞猪下单页实价为准";
       const quotes: TravelQuote[] = [];
       for (const item of res.items) {
-        // 文档写 adultPrice，实机（1.0.6 实测）返回 ticketPrice——两个字段都试
+        // 文档写 adultPrice，实机（1.0.6 实测）机票返回 ticketPrice、火车票返回 price——全部试
         const price = parsePriceCny(item.adultPrice ?? item.ticketPrice ?? item.price);
         const journey = Array.isArray(item.journeys) && isRecord(item.journeys[0]) ? (item.journeys[0] as Record<string, unknown>) : null;
         const segs = journey && Array.isArray(journey.segments) ? journey.segments : [];
@@ -368,7 +448,7 @@ export function createFlyAiFlightSource(runner: FlyAiRunner): QuoteSource {
         quotes.push({
           source: id,
           sourceLabel: SOURCE_LABEL,
-          type: "flight",
+          type,
           code: codes.join(" / "),
           from: strOf(firstSeg, "depCityName") || from,
           to: strOf(lastSeg, "arrCityName") || to,
@@ -389,4 +469,12 @@ export function createFlyAiFlightSource(runner: FlyAiRunner): QuoteSource {
       return { ok: true, quotes, note: quotes.length > 0 ? undefined : `${SOURCE_LABEL} 本次未取到报价` };
     },
   };
+}
+
+export function createFlyAiFlightSource(runner: FlyAiRunner): QuoteSource {
+  return createFlyAiJourneySource(runner, "flight");
+}
+
+export function createFlyAiTrainSource(runner: FlyAiRunner): QuoteSource {
+  return createFlyAiJourneySource(runner, "train");
 }

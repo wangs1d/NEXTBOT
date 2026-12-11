@@ -26,7 +26,7 @@ const {
   containsTravelBriefCard,
 } = await import("../src/services/deterministic-card-chain.js");
 const { normalizeReplyCardLayout } = await import("../src/services/reply-envelope.js");
-const { extractWishlist, extractFoodWishlist } = await import(
+const { extractWishlist } = await import(
   "../src/skills/travel-planning/intent-parser.js"
 );
 
@@ -142,24 +142,22 @@ test("卡面摊开非亲口说的假设，并如实交代核实冲突与未落�
   assert.equal(card.cardKind, "travel_brief");
 });
 
-test("候选按钮取池子里没排上的真地点：景点排进行程、餐厅排进吃饭", () => {
+test("候选按钮取池子里没排上的真景点（行程不含餐饮）", () => {
   const block = buildTravelBriefCardBlock(plan() as never);
   assert.ok(block);
   const actions = parseCard(block!).actions as Array<{ id: string; label: string; payload: any }>;
   const wishlist = actions.find((a) => a.id.startsWith("wishlist:"));
   const food = actions.find((a) => a.id.startsWith("foodWishlist:"));
-  assert.ok(wishlist && /宽窄巷子/.test(wishlist.label), "高分未排点应成为一键心愿");
-  assert.ok(food && /陈麻婆豆腐/.test(food.label), "餐厅候选走吃饭槽位");
+  assert.ok(wishlist && /宽窄巷子/.test(wishlist.label), "高分未排景点应成为一键心愿");
+  assert.equal(food, undefined, "餐厅不再出简报候选按钮");
 });
 
 test("按钮文案下一轮能被同一套槽位抽取认出来（点了要真的改得动）", () => {
   const block = buildTravelBriefCardBlock(plan() as never);
   const actions = parseCard(block!).actions as Array<{ id: string; label: string }>;
   const spot = actions.find((a) => a.id.startsWith("wishlist:"))!;
-  const food = actions.find((a) => a.id.startsWith("foodWishlist:"))!;
   // 按钮 label 就是回传的「用户消息」，规划轮从原文抽槽位（intent-parser 兜底路径）
   assert.deepEqual(extractWishlist(spot.label, "成都"), ["宽窄巷子"]);
-  assert.deepEqual(extractFoodWishlist(food.label), ["陈麻婆豆腐"]);
 });
 
 // ==================== 版式 ====================

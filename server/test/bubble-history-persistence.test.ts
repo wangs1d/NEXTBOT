@@ -161,6 +161,9 @@ test("StreamSegmenter bubbleMode：maxBubbles 封顶后的多段残差并入末�
     bubbleGapMinMs: 1,
     bubbleGapMaxMs: 2,
     bubbleGapPerCharMs: 0,
+    // 本用例专测「封顶后尾部并入末泡」的空行折叠，显式设 4 泡复现该形态
+    // （默认已不设上限，见 stream-segmenter-live 的默认不封顶用例）。
+    maxBubbles: 4,
   });
 
   seg.feed(longMultiParagraphReply());

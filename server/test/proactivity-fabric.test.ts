@@ -82,7 +82,7 @@ test("SensorKernel: 连续失败熔断 + 半开恢复", async () => {
   assert.equal(kernel.health()[0].tripped, true);
 });
 
-test("ScheduleSensor: 只在 24h 日程集变化时产出，nextEventMin 可读", () => {
+test("ScheduleSensor: 只在当天日程集变化时产出，nextEventMin 可读", () => {
   const clock = new MockClock();
   const task = { title: "牙医复诊", runAt: clock.t + 30 * 60_000, status: "active" };
   const sensor = new ScheduleSensor({
@@ -102,7 +102,7 @@ test("ScheduleSensor: 只在 24h 日程集变化时产出，nextEventMin 可读"
   assert.equal(sensor.collect(0).length, 1);
 });
 
-test("ScheduleSensor: 定时兜底间隔为 24h（事件驱动唤醒为主，不再 5min 空转）", () => {
+test("ScheduleSensor: 定时兜底间隔为 24h 量级，实际唤醒卡到本地零点", () => {
   // 2026-12-10 定稿：日程变更走 setTaskChangeHandler → kernel.wake 立即采集，
   // 定时轮询只兜底唤醒漏掉的场景，间隔必须是 24h 量级而非分钟级。
   const configured = Number(process.env.SCHEDULE_SCAN_INTERVAL_MS);
@@ -111,6 +111,71 @@ test("ScheduleSensor: 定时兜底间隔为 24h（事件驱动唤醒为主，不
   assert.ok(SCHEDULE_POLL_MS >= 3600_000, "兜底间隔不得短于 1 小时");
   const sensor = new ScheduleSensor({ listTasks: () => [] });
   assert.equal(sensor.pollIntervalMs, expected);
+
+  // 2026-12-11：视野按当天切，跨天必须准点醒来把新的一天纳入。
+  // MockClock 默认 08:00 UTC = 16:00 Asia/Shanghai，距本地 24:00 还有 8h。
+  const clock = new MockClock();
+  const wake = new ScheduleSensor({ listTasks: () => [], nowFn: () => clock.t });
+  assert.equal(wake.nextIntervalMs(), Math.min(wake.pollIntervalMs, 8 * 3600_000 + 1000));
+});
+
+test("ScheduleSensor: 到点响完后只发无正文清除信号，不再报明天的「1440 分钟」", () => {
+  const clock = new MockClock(); // 16:00 Asia/Shanghai
+  const swim = { title: "去游泳", runAt: clock.t + 10 * 60_000, status: "active", sessionId: "u@x" };
+  const sensor = new ScheduleSensor({ listTasks: () => [swim] as never[], nowFn: () => clock.t });
+  const [first] = sensor.collect(0);
+  assert.match(first.delta ?? "", /去游泳/);
+  assert.equal(sensor.latest("u@x")?.min, 10);
+
+  // 到点响完：调度器把 nextRunAt 推进到明天同一时刻——那属于明天，不进今天视野
+  swim.runAt += 24 * 3600_000;
+  clock.advance(11 * 60_000);
+  const after = sensor.collect(0);
+  assert.equal(after.length, 1);
+  assert.equal(after[0].delta, undefined, "清除信号不得带任何用户可见正文");
+  assert.equal(after[0].payload?.cleared, true);
+  assert.equal(after[0].payload?.nextRunAt, null);
+  assert.equal(sensor.latest("u@x"), null, "今天已无剩余日程，不得再报明天的 N 分钟");
+  // 清除只发一次
+  assert.equal(sensor.collect(0).length, 0);
+});
+
+test("ScheduleSensor: 冷启动只有明天的日程 → 只发无正文清除信号", () => {
+  const clock = new MockClock(); // 16:00 Asia/Shanghai
+  const swim = { title: "去游泳", runAt: clock.t + 19 * 3600_000, status: "active", sessionId: "u@x" };
+  const sensor = new ScheduleSensor({ listTasks: () => [swim] as never[], nowFn: () => clock.t });
+  const out = sensor.collect(0);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].delta, undefined);
+  assert.equal(out[0].payload?.cleared, true);
+  assert.equal(sensor.latest("u@x"), null);
+});
+
+test("ScheduleSensor: 提前量按人话刻度——小时优先，不出现「854 分钟后」", () => {
+  const clock = new MockClock(); // 16:00 Asia/Shanghai
+  const task = { title: "牙医复诊", runAt: clock.t + 150 * 60_000, status: "active", sessionId: "u@x" };
+  const sensor = new ScheduleSensor({ listTasks: () => [task] as never[], nowFn: () => clock.t });
+  const [signal] = sensor.collect(0);
+  assert.match(signal.delta ?? "", /2 小时 30 分钟后/);
+  assert.doesNotMatch(signal.delta ?? "", /150 分钟/);
+});
+
+test("ScheduleSensor: 跨天后重新纳入新的一天，且按建新档而非「日程有变」播报", () => {
+  const clock = new MockClock();
+  const swim = { title: "去游泳", runAt: clock.t + 10 * 60_000, status: "active", sessionId: "u@x" };
+  const sensor = new ScheduleSensor({ listTasks: () => [swim] as never[], nowFn: () => clock.t });
+  sensor.collect(0);
+  // 到点响完 → 清除
+  swim.runAt += 24 * 3600_000;
+  clock.advance(11 * 60_000);
+  sensor.collect(0);
+  // 跨过本地零点：明天的那条成为今天的下一件
+  clock.t = Date.parse("2026-09-14T16:00:00Z"); // 次日 00:00 Asia/Shanghai
+  const [nextDay] = sensor.collect(0);
+  assert.ok(nextDay, "跨天后应重新产出");
+  assert.match(nextDay.delta ?? "", /下一个日程/);
+  assert.doesNotMatch(nextDay.delta ?? "", /日程有变/);
+  assert.equal(nextDay.payload?.dayScope, "today");
 });
 
 test("ScheduleSensor: 标题为空/占位词不产出 undefined 信号，回退链生效", () => {
@@ -190,6 +255,29 @@ test("映射规则: 传感信号入板（桥接映射）——meeting/unread/goa
   const kinds = events.map((e) => e.kind);
   assert.ok(kinds.includes("meeting_soon"), `临会提醒: ${kinds}`);
   assert.ok(kinds.includes("goal_ready"), `目标就绪: ${kinds}`);
+});
+
+test("状态板: 日程 day-clear 信号撤下 nextEvent，ICS 事件不被误删", () => {
+  const board = new WorldBoard();
+  const at = Date.now();
+  const sig = (payload: Record<string, unknown>): Signal => ({
+    stream: "schedule",
+    at: at + Math.random(),
+    fingerprint: `schedule:${Math.random()}`,
+    salience: "low",
+    payload,
+  });
+  board.ingestSignal(sig({ nextRunAt: at + 3600_000, nextTitle: "去游泳", dayScope: "today" }), "u@x");
+  assert.equal(board.read<{ title: string }>("u@x", "obligations", "nextEvent")?.title, "去游泳");
+  // 当天已无剩余：传感器只发清除信号，板上 nextEvent 必须撤下
+  board.ingestSignal(sig({ cleared: true, nextRunAt: null, nextTitle: "", dayScope: "today" }), "u@x");
+  assert.equal(board.read("u@x", "obligations", "nextEvent"), undefined);
+
+  // ICS 订阅事件占同一键：清除不得误删，等它自然过期
+  board.ingestSignal(sig({ startMs: at + 7200_000, summary: "评审会" }), "u@x");
+  assert.equal(board.read<{ source?: string }>("u@x", "obligations", "nextEvent")?.source, "ics");
+  board.ingestSignal(sig({ cleared: true }), "u@x");
+  assert.equal(board.read<{ title: string }>("u@x", "obligations", "nextEvent")?.title, "评审会");
 });
 
 // ─── L3 仲裁 ───

@@ -1,5 +1,7 @@
 import "dart:math" as math;
 
+import "aesthetic_score.dart";
+
 /// What the scorer knows about one frame. Everything here is already computed
 /// during guidance, so scoring a shot costs nothing extra.
 class PhotoScoreInput {
@@ -9,6 +11,7 @@ class PhotoScoreInput {
     this.horizonRadians = 0,
     this.brightness = 0.5,
     this.backlit = false,
+    this.aesthetic,
   });
 
   /// 0–1, how close the subject is to the coached framing.
@@ -20,6 +23,10 @@ class PhotoScoreInput {
   final double horizonRadians;
   final double brightness;
   final bool backlit;
+
+  /// 四维评分器给出的总分 0..100（主体 / 构图 / 完整度 / 美感）。给了它，
+  /// 构图分就不再是"离引导框有多近"，而是"画面本身好不好"。
+  final double? aesthetic;
 }
 
 /// A 0–100 score split into the parts the user can actually improve.
@@ -57,8 +64,19 @@ abstract final class PhotoScorer {
   static const int _levelWeight = 10;
 
   static PhotoScore score(PhotoScoreInput input) {
-    final int composition =
-        (input.alignmentProgress.clamp(0.0, 1.0) * _compositionWeight).round();
+    // 有没有四维分：有就按"画面本身"打构图分（主体 30 + 构图 30 + 完整度
+    // 20 + 美感 20 归一之后，构图这一项换成四维总分的水平），没有就退回
+    // "离引导框有多近"。两种口径都不会超过 _compositionWeight。
+    final int composition;
+    if (input.aesthetic != null) {
+      composition = (input.aesthetic!.clamp(0.0, 100.0) / 100 *
+              _compositionWeight)
+          .round();
+    } else {
+      composition =
+          (input.alignmentProgress.clamp(0.0, 1.0) * _compositionWeight)
+              .round();
+    }
     final int stability =
         (input.stabilityProgress.clamp(0.0, 1.0) * _stabilityWeight).round();
 
@@ -93,6 +111,22 @@ abstract final class PhotoScorer {
       verdict: verdict,
     );
   }
+
+  /// 从四维分得来的一次拍摄评分。连拍择优直接用它，界面上的"这一张多少分"
+  /// 也从这里来，两处不会出现两把尺子。
+  static PhotoScore fromAesthetic(
+    AestheticScore aesthetic, {
+    double stabilityProgress = 1,
+    double horizonRadians = 0,
+    bool backlit = false,
+  }) =>
+      score(PhotoScoreInput(
+        aesthetic: aesthetic.total,
+        stabilityProgress: stabilityProgress,
+        horizonRadians: horizonRadians,
+        brightness: 0.5,
+        backlit: backlit,
+      ));
 
   /// Scores a batch and returns indices from best to worst. Ties keep the
   /// original order so a burst stays readable.

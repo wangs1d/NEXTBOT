@@ -170,6 +170,7 @@ export function registerTravelMediaRoutes(
         longitude,
         destination,
         nameEn,
+        true, // 手动补图：绕过 24h 失败节流
       );
       return {
         ok: true,

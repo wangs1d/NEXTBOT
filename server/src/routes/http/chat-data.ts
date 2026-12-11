@@ -13,6 +13,7 @@ import {
 } from "../../external-model/chat-thread-store.js";
 import { readUserMessageClientId } from "../../external-model/chat-thread-client-id.js";
 import { readMessageTimestampMeta } from "../../external-model/chat-thread-ts-meta.js";
+import { readThreadPresentation } from "../../external-model/chat-thread-presentation.js";
 import { isRecapEchoText } from "../../external-model/chat-thread-store.js";
 import { readActorTranscript } from "../../services/wal-transcript.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
@@ -178,6 +179,8 @@ export function registerChatDataRoutes(
           mediaCards?: unknown[];
           eveningDigest?: Record<string, unknown>;
           bubbles?: Array<{ id: string; text: string }>;
+          summaryCard?: Record<string, unknown>;
+          pushedCards?: unknown[];
         }> = [];
         for (const turn of turns) {
           if (sinceMs !== null && (turn.ts ?? 0) <= sinceMs) continue;
@@ -212,7 +215,9 @@ export function registerChatDataRoutes(
           const hasAssistantPayload = Boolean(turn.assistantText) ||
             (Array.isArray(turn.mediaCards) && turn.mediaCards.length > 0) ||
             (Array.isArray(turn.bubbles) && turn.bubbles.length > 0) ||
-            Boolean(turn.eveningDigest);
+            Boolean(turn.eveningDigest) ||
+            Boolean(turn.summaryCard) ||
+            (Array.isArray(turn.pushedCards) && turn.pushedCards.length > 0);
           if (hasAssistantPayload) {
             const assistantItem: {
               role: "user" | "assistant";
@@ -222,6 +227,8 @@ export function registerChatDataRoutes(
               mediaCards?: unknown[];
               eveningDigest?: Record<string, unknown>;
               bubbles?: Array<{ id: string; text: string }>;
+              summaryCard?: Record<string, unknown>;
+              pushedCards?: unknown[];
             } = {
               role: "assistant",
               text: turn.assistantText
@@ -250,6 +257,10 @@ export function registerChatDataRoutes(
             // 旧行/塌缩/单泡轮缺省 → 客户端降级单泡，与升级前行为一致。
             if (turn.bubbles && turn.bubbles.length > 0) {
               assistantItem.bubbles = turn.bubbles;
+            }
+            if (turn.summaryCard) assistantItem.summaryCard = turn.summaryCard;
+            if (turn.pushedCards && turn.pushedCards.length > 0) {
+              assistantItem.pushedCards = turn.pushedCards;
             }
             messages.push(assistantItem);
           }
@@ -281,6 +292,11 @@ export function registerChatDataRoutes(
         text: string;
         ts: number | null;
         clientMessageId?: string;
+        mediaCards?: unknown[];
+        bubbles?: Array<{ id: string; text: string }>;
+        summaryCard?: Record<string, unknown>;
+        pushedCards?: unknown[];
+        blocks?: unknown[];
       }> = [];
       for (const msg of msgs) {
         if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
@@ -300,7 +316,15 @@ export function registerChatDataRoutes(
                   .join("\n")
               : "";
         const parsed = readMessageTimestampPrefix(content);
-        const text = (parsed?.rest ?? content).trim();
+        const threadText = (parsed?.rest ?? content).trim();
+        // 旁聊没有 WAL：卡片/媒体/摘要卡只存在于出口附着的呈现快照里。
+        // 只读正文会让侧聊里本已渲染的卡片在重启后整张消失（2026-12-11）。
+        const presentation =
+          msg.role === "assistant" ? readThreadPresentation(msg) : null;
+        const text =
+          msg.role === "assistant" && (presentation?.text ?? "").trim()
+            ? (presentation?.text ?? "").trim()
+            : threadText;
         if (!text || text.startsWith("[session-recap]")) continue;
         // recap 回显（无标签的摘要复述残体）不是对话气泡，不下发（2026-10-12）。
         if (isRecapEchoText(text)) continue;
@@ -313,14 +337,38 @@ export function registerChatDataRoutes(
           text: string;
           ts: number | null;
           clientMessageId?: string;
+          mediaCards?: unknown[];
+          bubbles?: Array<{ id: string; text: string }>;
+          summaryCard?: Record<string, unknown>;
+          pushedCards?: unknown[];
+          blocks?: unknown[];
         } = {
           role: msg.role,
-          text: text.slice(0, 8000),
+          // 旁聊正文同样要按卡片边界截断：行程卡 JSON 几十 KB，硬切 8000
+          // 会切出半截卡片标记，客户端解析失败 → 回放整张卡消失。
+          text:
+            msg.role === "assistant"
+              ? capAssistantTextForHistory(text)
+              : text.slice(0, 8000),
           ts: ts ? ts.getTime() : null,
         };
         if (msg.role === "user") {
           const clientId = readUserMessageClientId(msg);
           if (clientId) item.clientMessageId = clientId;
+        } else if (presentation) {
+          if (Array.isArray(presentation.mediaCards) && presentation.mediaCards.length > 0) {
+            item.mediaCards = presentation.mediaCards;
+          }
+          if (Array.isArray(presentation.bubbles) && presentation.bubbles.length > 0) {
+            item.bubbles = presentation.bubbles;
+          }
+          if (presentation.summaryCard) item.summaryCard = presentation.summaryCard;
+          if (Array.isArray(presentation.pushedCards) && presentation.pushedCards.length > 0) {
+            item.pushedCards = presentation.pushedCards;
+          }
+          if (Array.isArray(presentation.blocks) && presentation.blocks.length > 0) {
+            item.blocks = presentation.blocks;
+          }
         }
         messages.push(item);
       }

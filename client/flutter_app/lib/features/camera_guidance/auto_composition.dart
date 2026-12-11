@@ -4,6 +4,7 @@ import "package:flutter/painting.dart";
 
 import "composition_candidates.dart";
 import "vision/vision_detection.dart";
+import "auto_frame.dart";
 
 enum PhotoScene {
   unknown,
@@ -244,7 +245,14 @@ class AutoComposition {
     return locked;
   }
 
-  CompositionTarget target(PhotoScene scene, VisionDetection detection) {
+  CompositionTarget target(
+    PhotoScene scene,
+    VisionDetection detection, {
+    int peopleCount = 1,
+  }) {
+    if (peopleCount >= 2 && scene == PhotoScene.portrait) {
+      return _groupTarget(peopleCount);
+    }
     if (scene == PhotoScene.portrait) {
       _portraitCenter ??= (detection.subjectRect?.center.dx ?? 0.5) < 0.43
           ? 0.34
@@ -292,6 +300,20 @@ class AutoComposition {
           title: "主体构图 · 留出空间",
           kind: CompositionKind.center),
     };
+  }
+
+  /// 合影的自动目标：所有人并排，框的宽度按人数给，中心就是准星。
+  static CompositionTarget _groupTarget(int peopleCount) {
+    final FrameOccupancy occupancy = AutoFrame.occupancyForGroup(peopleCount);
+    return CompositionTarget(
+      rect: Rect.fromCenter(
+        center: const Offset(0.5, 0.49),
+        width: occupancy.width,
+        height: occupancy.height,
+      ),
+      title: peopleCount > 2 ? "$peopleCount 人合影 · 都在画面里" : "两人合影 · 并排入镜",
+      kind: CompositionKind.sideBySide,
+    );
   }
 }
 

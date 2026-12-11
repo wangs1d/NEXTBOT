@@ -94,9 +94,51 @@ const FLYAI_FLIGHT_JSON = {
   },
 };
 
+const FLYAI_TRAIN_JSON = {
+  status: 0,
+  message: "success",
+  systemMessage: "",
+  data: {
+    itemList: [
+      {
+        price: "553.00",
+        totalDuration: "268",
+        jumpUrl: "https://router.feizhu.com/multi/webview?trains=1",
+        journeys: [
+          {
+            journeyType: "直达",
+            totalDuration: "268",
+            segments: [
+              {
+                depCityName: "北京",
+                depStationName: "北京南",
+                depDateTime: "2026-10-01 08:00:00",
+                arrCityName: "上海",
+                arrStationName: "上海虹桥",
+                arrDateTime: "2026-10-01 12:28:00",
+                duration: "268",
+                transportType: "火车",
+                marketingTransportName: "复兴号",
+                marketingTransportNo: "G1",
+                seatClassName: "二等座",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+};
+
 const flyaiRunnerStub: FlyAiRunner = async (args) => {
   const payload =
-    args[0] === "search-hotel" ? FLYAI_HOTEL_JSON : args[0] === "search-flight" ? FLYAI_FLIGHT_JSON : null;
+    args[0] === "search-hotel"
+      ? FLYAI_HOTEL_JSON
+      : args[0] === "search-flight"
+        ? FLYAI_FLIGHT_JSON
+        : args[0] === "search-train"
+          ? FLYAI_TRAIN_JSON
+          : null;
   if (!payload) return { ok: false, stdout: "", stderr: `未知子命令 ${String(args[0])}` };
   return { ok: true, stdout: JSON.stringify(payload) };
 };
@@ -157,6 +199,21 @@ test("黄金链路②：机票——飞猪实时价 + 浏览器代查价 + 基�
   assert.ok(scraped.length >= 2, "浏览器源解析出 MU5107 与 HU7613");
   assert.equal(scraped[0].amountCny, 530, "最低 scraped 价排前");
   assert.ok(res.options.some((o) => (o.extra as Record<string, unknown>).priceSource === "estimated"));
+});
+
+test("黄金链路②b：火车票——飞猪 search-train 实时价（车次 + 坐席 + 预订链接）", async () => {
+  const provider = new TravelTicketProvider({ quoteAggregator: buildStubAggregator() });
+  const res = await provider.search(
+    { domain: "travel", params: { type: "train", from: "北京", to: "上海", departTime: "2026-10-01", seat: "二等座" } },
+    { actorId: "u-golden", location: null, toolContext: toolCtx },
+  );
+  assert.ok(res.ok);
+  const api = res.options.filter((o) => (o.extra as Record<string, unknown>).priceSource === "api");
+  assert.equal(api.length, 1, "flyai search-train 解析出 G1");
+  assert.equal(api[0].amountCny, 553, "火车票实时价 ¥553");
+  assert.equal((api[0].extra as Record<string, unknown>).code, "G1");
+  assert.match(api[0].title, /车次 G1 北京→上海 二等座/);
+  assert.match(String((api[0].extra as Record<string, unknown>).bookingUrl), /feizhu\.com/, "火车票选项带预订链接");
 });
 
 test("黄金链路③：酒店 search → 两阶段 book（flyai bookingUrl 作 cashierUrl）→ 支付 → 出票 → 退改工单", async () => {

@@ -705,7 +705,9 @@ export class PromptContextBuilder {
     // 行程状态热层：仅模型判定本轮在问行程/旅行时注入一行回执列表（目的地/日期/planId），
     // 完整明细不进上下文，由 travel.get-itinerary 按需回查（见 travel-prompt-snapshot.ts）
     const travelState =
-      turnUnderstanding?.travelQuery === true ? buildTravelStatePrompt(input.actorId) : undefined;
+      turnUnderstanding?.travelQuery === true
+        ? buildTravelStatePrompt(input.actorId, input.sessionId)
+        : undefined;
     const taskContext =
       config.memoryPrompt.taskContextInPrompt && userText
         ? compactPromptBlock(buildTaskContextPrompt(userText, turnUnderstanding), 320)

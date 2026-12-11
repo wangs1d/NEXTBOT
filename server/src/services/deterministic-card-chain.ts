@@ -264,7 +264,7 @@ export function containsTravelBriefCard(text: string): boolean {
 }
 
 /** 行程回执 → 冷层存档（回执只有 planId 时直读；冷层回捞路径已是全量 plan）。 */
-function resolveBriefPlan(result?: Record<string, unknown>, actorId?: string): StoredTravelPlan | null {
+export function resolveTravelPlan(result?: Record<string, unknown>, actorId?: string): StoredTravelPlan | null {
   if (!result) return null;
   const planId = typeof result.planId === "string" ? result.planId : "";
   if (planId) {
@@ -280,8 +280,8 @@ function resolveBriefPlan(result?: Record<string, unknown>, actorId?: string): S
 }
 
 /**
- * 候选心愿点：POI 池里有、这版没排上的真地点（优先高分景点 2 个 + 餐厅 1 个）。
- * 让用户点一下就有得改，而不是逼用户凭空想名字。
+ * 候选心愿点：POI 池里有、这版没排上的真景点（优先高分 3 个）。
+ * 让用户点一下就有得改，而不是逼用户凭空想名字。餐饮不进行程，不做候选。
  */
 function briefCandidates(plan: StoredTravelPlan): Array<{ name: string; type?: string }> {
   const placed = new Set<string>();
@@ -293,9 +293,11 @@ function briefCandidates(plan: StoredTravelPlan): Array<{ name: string; type?: s
   const pool = (plan.pois ?? []).filter((p) => p.name && !placed.has(p.name.trim()));
   const byRating = (a: { rating?: number }, b: { rating?: number }) =>
     (b.rating ?? 0) - (a.rating ?? 0);
-  const attractions = pool.filter((p) => p.type === "attraction").sort(byRating).slice(0, 2);
-  const foods = pool.filter((p) => p.type === "restaurant" || p.type === "cafe").sort(byRating).slice(0, 1);
-  return [...attractions, ...foods].map((p) => ({ name: p.name, type: p.type }));
+  return pool
+    .filter((p) => p.type === "attraction")
+    .sort(byRating)
+    .slice(0, 3)
+    .map((p) => ({ name: p.name, type: p.type }));
 }
 
 /** 简报卡块（无内容可说时返回 null）；调用方负责拼到正文末尾。 */
@@ -331,11 +333,25 @@ export function attachTravelBriefCard(
   actorId?: string,
 ): string {
   if (!containsTravelItineraryCard(text) || containsTravelBriefCard(text)) return text;
-  const plan = resolveBriefPlan(travelResult, actorId ?? (typeof travelResult?.actorId === "string" ? travelResult.actorId : undefined));
+  const plan = resolveTravelPlan(travelResult, actorId ?? (typeof travelResult?.actorId === "string" ? travelResult.actorId : undefined));
   if (!plan) return text;
   const block = buildTravelBriefCardBlock(plan);
   if (!block) return text;
   return `${text}\n\n${block}`;
+}
+
+/**
+ * 行程卡之后附住宿选择卡。只认「有行程卡 + 真酒店候选」的轮次；
+ * 酒店查询是异步的，由 handler 先构建好载荷再传入（查询慢/空 → 不附）。
+ */
+export function attachTravelHotelSelectCard(
+  text: string,
+  hotelSelectCard?: Record<string, unknown>,
+): string {
+  if (!hotelSelectCard) return text;
+  if (!containsTravelItineraryCard(text)) return text;
+  if (text.includes('"cardType":"travel_hotel_select"')) return text;
+  return `${text}\n\n[AGENT_RESULT_CARD_START]\n${JSON.stringify(hotelSelectCard)}\n[AGENT_RESULT_CARD_END]`;
 }
 
 export interface DeterministicCardChainInput {
@@ -346,6 +362,8 @@ export interface DeterministicCardChainInput {
   /** 行程：toolName + 已解析出完整 days 的回执（冷层回捞由 handler 完成后传入）。 */
   travelToolName?: string;
   travelResult?: Record<string, unknown>;
+  /** 住宿选择卡载荷（handler 异步查飞猪后构建；缺省不附）。 */
+  hotelSelectCard?: Record<string, unknown>;
   /** tool-loop 聚合的天气回执（按执行顺序）。 */
   weatherResults?: ReadonlyArray<ExecutedToolReceipt>;
   /** tool-loop 聚合的搜索回执（按执行顺序）。搜索不再出卡（2026-11-05 退役），
@@ -414,6 +432,7 @@ export function applyDeterministicCards(input: DeterministicCardChainInput): {
     "cards-only",
   );
   let text = attachTravelBriefCard(rendered.text, input.travelResult, input.actorId);
+  text = attachTravelHotelSelectCard(text, input.hotelSelectCard);
   return { text, cards: collectCardPayloads(text) };
 }
 

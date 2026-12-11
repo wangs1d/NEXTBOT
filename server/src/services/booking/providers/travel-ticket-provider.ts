@@ -110,18 +110,8 @@ export class TravelTicketProvider implements BookingProvider {
           note: agg.note,
         };
       }
-      // 直飞/单票中转都查不到（典型：兴义→马尔代夫，需要 3 段）→ 多程真实拼接，
-      // 让机票搜索结果也能出卡，而不是只丢一句「暂无票源」。
-      if (type === "flight") {
-        const chained = await this.searchFlightChains(params, query);
-        if (chained.length > 0) {
-          return {
-            ok: true,
-            options: chained,
-            note: "无直飞/单票中转，已按多段真实航班拼接；分段出票需自行衔接",
-          };
-        }
-      }
+      // 直飞/单票中转都查不到（典型：兴义→马尔代夫，需要 3 段）→ 由下面的
+      // searchTransport 走多程真实拼接（lookupTransportOptions 内部已含联程）。
       if (agg.ok) {
         return { ok: true, options: [], note: agg.note };
       }
@@ -236,43 +226,15 @@ export class TravelTicketProvider implements BookingProvider {
     };
   }
 
-  /**
-   * 机票多段联程兜底（2026-12-11）：聚合层只查「直飞 / 平台单票中转」，兴义→
-   * 马尔代夫这类需要 3 段的路线查不到。这里改走规划引擎的多程拼接（每段都
-   * 实查 flyai），把整条联程转成预订选项，机票搜索卡才有东西可展示。
-   * 分段出票、需自行衔接，卡面如实标注。
-   */
-  private async searchFlightChains(
-    params: Record<string, unknown>,
-    query: BookingSearchQuery,
-  ): Promise<BookingOption[]> {
-    const from = str(params, "from") || str(params, "fromStation") || str(params, "fromCity") || "";
-    const to = str(params, "to") || str(params, "toStation") || str(params, "toCity") || "";
-    const dep = str(params, "departTime") || query.scheduleAt || "";
-    if (!from || !to) return [];
-    try {
-      const { lookupTransportOptions } = await import(
-        "../../../skills/travel-planning/travel-live-pricing.js"
-      );
-      const res = await lookupTransportOptions({
-        origin: from,
-        destination: to,
-        startDate: /^\d{4}-\d{2}-\d{2}/.test(dep) ? dep.slice(0, 10) : undefined,
-        limit: 3,
-      });
-      return res.flights.map((f, i) => this.chainToOption(f, from, to, i));
-    } catch {
-      return [];
-    }
-  }
-
   /** 多段联程选项 → 预订选择项（extra.segments 带全量真实航段，卡面逐段展示）。 */
   private chainToOption(
     f: TransportOptionDetail,
     from: string,
     to: string,
     index: number,
+    type: "flight" | "train" = "flight",
   ): BookingOption {
+    const label = type === "flight" ? "航班" : "车次";
     const segs = f.segments ?? (f.outbound ? [f.outbound] : []);
     const first = segs[0];
     const last = segs[segs.length - 1];
@@ -280,7 +242,7 @@ export class TravelTicketProvider implements BookingProvider {
     return {
       id: `chain:${f.no ?? index}:${from}:${to}`.replace(/\s+/g, "_"),
       provider: this.key,
-      title: `航班 ${f.no ?? ""} ${from}→${to}`.replace(/\s+/g, " ").trim(),
+      title: `${label} ${f.no ?? ""} ${from}→${to}`.replace(/\s+/g, " ").trim(),
       description: [
         f.viaHub ? `经${f.viaHub}转机` : "",
         first?.depISO ? `出发 ${fmt(first.depISO)}` : "",
@@ -294,7 +256,7 @@ export class TravelTicketProvider implements BookingProvider {
       validUntil: null,
       scheduleAt: first?.depISO ?? null,
       extra: {
-        type: "flight",
+        type,
         code: f.no,
         from,
         to,
@@ -304,7 +266,8 @@ export class TravelTicketProvider implements BookingProvider {
         viaHub: f.viaHub,
         segments: segs,
         priceSource: "api",
-        priceNote: "多段联程为分开出票，需自行衔接，以下单页为准",
+        priceNote:
+          segs.length > 1 ? "多段联程为分开出票，需自行衔接，以下单页为准" : "实时班次，以下单页为准",
       },
     };
   }
@@ -365,30 +328,53 @@ export class TravelTicketProvider implements BookingProvider {
     });
   }
 
-  /** 机票 / 火车票：无实时报价 API 时按调用方基准价估算，如实标注。 */
-  private searchTransport(
+  /**
+   * 机票 / 火车票：有具体班次号时按基准价估算；只有出发地/目的地时实查飞猪班次
+   * 与票价；两条路都不成立时如实说明缺什么。
+   *
+   * 2026-12-11 事故：无 code 时这里直接报「缺少 code（航班号如 MU5107）」，模型把
+   * 它转述成「飞猪接口要求输入航班号」——实际按城市/日期查询可用，缺的只是兜底
+   * 映射。现在无班次号先走实时班次查询，不再把内部参数校验错误甩给用户。
+   */
+  private async searchTransport(
     type: "flight" | "train",
     params: Record<string, unknown>,
   ): Promise<BookingProviderResult<{ options: BookingOption[]; note?: string }>> {
     const code = str(params, "code") || str(params, type === "flight" ? "flightNo" : "trainNo");
-    if (!code) {
-      return Promise.resolve({
-        ok: false,
-        error: `缺少 code（${type === "flight" ? "航班号如 MU5107" : "车次如 G1027"}）`,
-        retryable: true,
-      });
-    }
     const from = str(params, "from") || str(params, "fromStation") || str(params, "fromCity");
     const to = str(params, "to") || str(params, "toStation") || str(params, "toCity");
     const departTime = str(params, "departTime") || "";
+    if (!code) {
+      if (from && to) {
+        const live = await this.searchLiveTransport(type, from, to, departTime);
+        if (live.length > 0) {
+          return {
+            ok: true,
+            options: live,
+            note: "实时班次与票价来自飞猪，以下单页为准",
+          };
+        }
+        return {
+          ok: false,
+          error: `未查到${from}→${to}的可售${type === "flight" ? "航班" : "车次"}：可换日期重试，或从邻近枢纽城市出发`,
+          retryable: true,
+        };
+      }
+      return {
+        ok: false,
+        error:
+          `缺少 from/to（出发地与目的地${type === "flight" ? "" : "或车站"}）或 code（${type === "flight" ? "航班号如 MU5107" : "车次如 G1027"}）`,
+        retryable: true,
+      };
+    }
     const seat = str(params, "seat") || str(params, "seatClass") || (type === "flight" ? "经济舱" : "二等座");
     const basePrice = numOrNull(params, "basePriceCny") ?? numOrNull(params, "price");
     if (basePrice == null) {
-      return Promise.resolve({
+      return {
         ok: false,
         error: "缺少 basePriceCny（查询时未接入实时报价，需要用户提供基准票价，或先用搜索确认价格）",
         retryable: true,
-      });
+      };
     }
     const label = type === "flight" ? "航班" : "车次";
     const option: BookingOption = {
@@ -398,6 +384,7 @@ export class TravelTicketProvider implements BookingProvider {
       description: [departTime ? `出发 ${departTime}` : "", "价格按你提供的基准价估算"].filter(Boolean).join("，"),
       amountCny: basePrice,
       currency: "CNY",
+      validUntil: null,
       scheduleAt: departTime || null,
       extra: {
         type,
@@ -409,11 +396,35 @@ export class TravelTicketProvider implements BookingProvider {
         priceSource: "estimated",
       },
     };
-    return Promise.resolve({
+    return {
       ok: true,
       options: [option],
       note: "票价为按基准价估算（未接实时报价 API），支付前会再向你确认金额",
-    });
+    };
+  }
+
+  /** 按城市/日期实查班次（飞猪），失败返回空数组，由调用方如实说明无票源。 */
+  private async searchLiveTransport(
+    type: "flight" | "train",
+    from: string,
+    to: string,
+    departTime: string,
+  ): Promise<BookingOption[]> {
+    try {
+      const { lookupTransportOptions } = await import(
+        "../../../skills/travel-planning/travel-live-pricing.js"
+      );
+      const res = await lookupTransportOptions({
+        origin: from,
+        destination: to,
+        startDate: /^\d{4}-\d{2}-\d{2}/.test(departTime) ? departTime.slice(0, 10) : undefined,
+        limit: 3,
+      });
+      const list = type === "flight" ? res.flights : res.trains;
+      return list.map((f, i) => this.chainToOption(f, from, to, i, type));
+    } catch {
+      return [];
+    }
   }
 
   async book(draft: BookingDraft): Promise<BookingProviderResult<BookingProviderBookPayload>> {

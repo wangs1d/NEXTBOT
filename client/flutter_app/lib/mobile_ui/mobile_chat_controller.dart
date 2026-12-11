@@ -26,6 +26,7 @@ import "../core/services/local_notification_service.dart";
 import "../core/services/local_notification_actions.dart";
 import "../core/services/ongoing_status_service.dart";
 import "../core/services/tts_player.dart";
+import "../core/services/travel_plan_session_store.dart";
 import "../core/services/ws_chat_service.dart";
 import "../core/services/ws_event_router.dart";
 import "../core/utils/agent_activity_label.dart";
@@ -242,7 +243,11 @@ class MobileChatController extends ChangeNotifier {
   TravelPlanFlowController? _planFlow;
   TravelPlanFlowController? get planFlow => _planFlow;
   bool get isPlanFlowActive => _planFlow != null && !_planFlow!.completed;
+  /// 当前内联规划流绑定的线程键（主会话或旁聊）。线程切换时据此释放/恢复，
+  /// 避免主线程的规划卡串进旁聊（2026-12-11：旁聊里点旅游技能也必须出卡）。
+  String? _planFlowLaneKey;
   int _planFlowRevision = 0;
+  bool _restoringPlanFlow = false;
 
   /// 内联规划流每次状态变化自增：聊天页据此保持贴底。
   int get planFlowRevision => _planFlowRevision;
@@ -251,11 +256,77 @@ class MobileChatController extends ChangeNotifier {
   void _startPlanFlow(String seed) {
     _planFlow?.removeListener(_onPlanFlowChanged);
     _planFlow?.dispose();
-    final TravelPlanFlowController flow = TravelPlanFlowController();
+    late final TravelPlanFlowController flow;
+    flow = TravelPlanFlowController(
+      onActiveChanged: (String? id) {
+        if (!identical(_planFlow, flow)) return;
+        _rememberPlanSession(id);
+      },
+    );
     flow.addListener(_onPlanFlowChanged);
     _planFlow = flow;
+    _planFlowLaneKey = _activeSessionKey;
     unawaited(flow.start(seed));
     notifyListeners();
+  }
+
+  /// 规划会话 id ↔ 当前线程绑定：重启/切回该线程时据此自动恢复内联规划流。
+  void _rememberPlanSession(String? sessionId) {
+    _rememberPlanSessionFor(_activeSessionKey, sessionId);
+  }
+
+  void _rememberPlanSessionFor(String laneKey, String? sessionId) {
+    if (sessionId == null || sessionId.isEmpty) {
+      unawaited(TravelPlanSessionStore.instance.clear(laneKey));
+    } else {
+      unawaited(TravelPlanSessionStore.instance.save(laneKey, sessionId));
+    }
+  }
+
+  /// 启动/重连时自动恢复上次未结束（或已出方案）的规划流。
+  ///
+  /// plan-session 本身由服务端落盘，客户端只补「哪条线程绑了哪个会话」。
+  /// 网络类失败保留绑定，等下次重连再试；会话不存在/过期才清绑定。
+  Future<void> _restorePlanFlowSession() async {
+    if (_disposed || _planFlow != null || _restoringPlanFlow) return;
+    _restoringPlanFlow = true;
+    final String laneKey = _activeSessionKey;
+    try {
+      final String? sessionId =
+          await TravelPlanSessionStore.instance.load(laneKey);
+      if (sessionId == null || _disposed || _planFlow != null) return;
+      if (_activeSessionKey != laneKey) return;
+      late final TravelPlanFlowController flow;
+      flow = TravelPlanFlowController(
+        onActiveChanged: (String? id) {
+          if (!identical(_planFlow, flow)) return;
+          _rememberPlanSessionFor(laneKey, id);
+        },
+      );
+      flow.addListener(_onPlanFlowChanged);
+      _planFlow = flow;
+      _planFlowLaneKey = laneKey;
+      notifyListeners();
+      try {
+        await flow.resume(sessionId);
+      } catch (e) {
+        if (!identical(_planFlow, flow)) return;
+        flow.removeListener(_onPlanFlowChanged);
+        flow.dispose();
+        _planFlow = null;
+        _planFlowLaneKey = null;
+        notifyListeners();
+        final String message = "$e";
+        final bool expired = message.contains("会话不存在") ||
+            message.contains("已过期") ||
+            message.contains("HTTP 404");
+        if (expired) {
+          await TravelPlanSessionStore.instance.clear(laneKey);
+        }
+      }
+    } finally {
+      _restoringPlanFlow = false;
+    }
   }
 
   void _onPlanFlowChanged() {
@@ -264,12 +335,17 @@ class MobileChatController extends ChangeNotifier {
   }
 
   /// 关闭内联规划流（「结束规划」/ 会话销毁）：聊天恢复普通发送。
+  ///
+  /// 用户主动结束 = 不再自动恢复；plan-session 数据仍在服务端规划档案里，
+  /// 可从规划页继续。
   void closePlanFlow() {
     final TravelPlanFlowController? flow = _planFlow;
     if (flow == null) return;
     flow.removeListener(_onPlanFlowChanged);
     flow.dispose();
     _planFlow = null;
+    _rememberPlanSessionFor(_planFlowLaneKey ?? _activeSessionKey, null);
+    _planFlowLaneKey = null;
     notifyListeners();
   }
 
@@ -568,6 +644,16 @@ class MobileChatController extends ChangeNotifier {
     _activeServerSessionId = serverSessionId;
     _activeSideSessionId = sideSessionId;
     _activeSideTitle = null;
+    // 内联规划流按线程绑定（2026-12-11）：切线程时把旧线程的流收起（绑定已
+    // 由 onActiveChanged 落库），目标线程的流由随后的 _loadSessionHistory 恢复。
+    final TravelPlanFlowController? flow = _planFlow;
+    if (flow != null && _planFlowLaneKey != key) {
+      flow.removeListener(_onPlanFlowChanged);
+      flow.dispose();
+      _planFlow = null;
+      _planFlowLaneKey = null;
+      unawaited(_restorePlanFlowSession());
+    }
     // 线程级运行态不再清（2026-11-12 P1）：各线程的流式占位 / 处理中标志
     // 随线程持久，切走再切回来 UI 状态无缝续显。旧服务端未带 threadId 的
     // 事件仍按 _threadKeyOf 退回激活线程，与旧行为一致。
@@ -814,6 +900,9 @@ class MobileChatController extends ChangeNotifier {
     _historyReady = true;
     _flushPendingReplays();
     unawaited(_pullServerHistory());
+    // 内联规划流恢复（2026-12-11）：本地历史与本机规划绑定就绪后，按
+    // sessionId 从服务端拉回整条问答流（含最终行程卡），重启不再丢卡。
+    unawaited(_restorePlanFlowSession());
   }
 
   /// 放行本地历史加载期间压住的补投事件（见 [_pendingReplays]）。
@@ -1537,19 +1626,27 @@ class MobileChatController extends ChangeNotifier {
     if (text.isEmpty && !hasFrames) return null;
     // 新消息一发出就撤掉旧轮次的接续建议（过期会诱导误点）。
     _clearStaleFollowUps();
-    // 旅游规划（2026-11-14 手机端根修）：命中规划意图或已在规划会话中，
-    // 直接在当前聊天流里推进 plan-session 问答流，不跳转规划页、不发 WS。
-    // 显式技能调用（2026-12-09）：用户已点名技能时不走本地 plan 流，改为把
-    // forcedSkills 发到服务端，由服务端强制该技能执行。
-    if (!hasFrames && !hasForcedSkills && !isSideChatActive) {
+    // 旅游规划技能（2026-12-11 用户定稿）：只有显式点选「旅游行程规划」技能
+    // 胶囊才进入 plan-session。该会话由 Agent 按用户每轮原话动态推进，景点/
+    // 住宿筛选卡只是流程中的一步，不是一次调用直出最终行程。
+    // 普通文字不做任何本地意图判定——是否在规划、下一步问什么，全部交给 Agent。
+    // 旁聊同样走规划流（2026-12-11 根修）：技能胶囊在旁聊里也点得到，若旁聊
+    // 绕过 plan-session，用户点名的技能会退化成自由 tool-loop，且后台不再出
+    // 种草/行程/住宿选择卡——正是「卡片没出来」的根因。规划流按线程绑定。
+    final bool forcedTravelPlan =
+        forcedSkills?.contains("travel.plan-itinerary") ?? false;
+    if (!hasFrames && (!hasForcedSkills || forcedTravelPlan)) {
       final TravelPlanFlowController? flow = _planFlow;
+      // 进行中的规划流接管所有普通消息（含出草案前的补充与调整）。
+      // 已出方案（completed）后不再拦截：此时用户可能聊别的，普通消息回到
+      // Agent 车道；要继续改行程由用户重新点选技能胶囊（forcedTravelPlan）开新流。
       if (flow != null && !flow.completed) {
         if (flow.busy) return null;
         _appendPlanUserMessage(text);
         unawaited(flow.sendContinuation(text));
         return "plan-${DateTime.now().microsecondsSinceEpoch}";
       }
-      if (_service.isConnected && looksLikeTravelPlanningIntent(text)) {
+      if (forcedTravelPlan && _service.isConnected) {
         // 已出过方案的旧流先收掉，再按新原话开一条新会话。
         if (_planFlow != null) closePlanFlow();
         _appendPlanUserMessage(text);
@@ -2005,6 +2102,8 @@ class MobileChatController extends ChangeNotifier {
         // 围栏事件流 + 积压补报（App 被杀期间系统围栏触发的事件在这里补交）
         ClientGeofenceService.listen(_handleGeofenceEvent);
         unawaited(_flushPendingGeofenceEvents());
+        // 启动时网络不可达导致规划流恢复失败 → 重连成功后再试一次。
+        unawaited(_restorePlanFlowSession());
         _clockWatchTimer ??= Timer.periodic(
           const Duration(minutes: 15),
           (_) => unawaited(_reportClockIfChanged()),
@@ -4082,36 +4181,6 @@ class MobileChatController extends ChangeNotifier {
     connection.dispose();
     super.dispose();
   }
-}
-
-/// 窄口径旅游规划意图（手机端内联规划会话的触发闸）。
-///
-/// 「规划/安排类动词」与「出行语境」同时命中才算；纯信息问询（几点、
-/// 门票、天气、怎么去）不接管，照旧走聊天流由 Agent 回答。口径与历史
-/// 交接入口一致，避免「帮我安排去医院」「记一下我的行程」误伤。
-bool looksLikeTravelPlanningIntent(String raw) {
-  final String s = raw.trim();
-  if (s.isEmpty || s.length > 120) return false;
-  if (RegExp(r"几点|门票|天气|怎么去|怎么走|在哪|多少钱|票价").hasMatch(s)) {
-    return false;
-  }
-  final bool plannerVerb = RegExp(
-    r"规划|计划|攻略|行程|路线|安排|排一?下|排个|制定|定制",
-  ).hasMatch(s);
-  // 「我想去X玩4天，要靠海/泳池/浮潜」这类开放出行意图：没有「规划/安排」
-  // 动词，但带了天数或明确诉求，同样属于规划——此前一律落到 Agent，Agent
-  // 不主动调种草工具时，手机端永远看不到「挑一挑」卡片（2026-12-11 反馈）。
-  final bool openIntent =
-      RegExp(r"(想|要|准备|打算)去[\u4e00-\u9fa5]{1,10}(玩|旅游|旅行|度假)").hasMatch(s) &&
-      (RegExp(r"[一二三四五六七八九十两\d]+\s*[天日]").hasMatch(s) ||
-          RegExp(r"靠海|海景|泳池|浮潜|潜水|亲子|美食|预算|酒店|民宿|出片|打卡").hasMatch(s));
-  if (!plannerVerb && !openIntent) return false;
-  return RegExp(
-    r"旅游|旅行|出游|出行|出去玩|自驾|景点|景区|"
-    r"去[\u4e00-\u9fa5]{1,10}(玩|旅游|旅行)|"
-    r"[\u4e00-\u9fa5]{1,10}玩[一二三四五六七两八九十字\d]+天|"
-    r"[\u4e00-\u9fa5]{1,10}[一二三四五六七两八九十字\d]+天",
-  ).hasMatch(s);
 }
 
 /// 连接态镜像的状态迁移（纯函数，回归锁：`test/mobile_connection_state_mirror_test.dart`）。

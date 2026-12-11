@@ -121,7 +121,7 @@ void main() {
     expect(tableRowWidth(tester), 600.0);
   });
 
-  testWidgets("表格宽度：列数多时也压回容器宽内平铺，横向滚动只作兜底", (
+  testWidgets("表格宽度：内容装得下时与容器等宽平铺", (
     WidgetTester tester,
   ) async {
     await pumpTableInWidth(
@@ -131,8 +131,44 @@ void main() {
           "| 1 | 2 | 3 | 4 | 5 | 6 |\n",
     );
 
-    // 单元格换行后表格恒与容器等宽（见 MarkdownTableWidget 的宽度契约）。
     expect(tableRowWidth(tester), 600.0);
+  });
+
+  testWidgets("表格宽度：内容超宽时按内容列宽横向滚动，不再压扁换行", (
+    WidgetTester tester,
+  ) async {
+    await pumpTableInWidth(
+      tester,
+      "| 时间段 | 行程安排 | 交通方式 | 注意事项 | 花费 |\n"
+          "|---|---|---|---|---|\n"
+          "| 上午九点 | 酒店早餐后前往码头集合乘船出海 | 接驳车加游船往返 | 记得带好防晒霜和晕船药 | 约两百元 |\n",
+    );
+
+    // 2026-12-11：列宽按内容排版，超出容器宽时交给横向滚动查看，
+    // 不再把每列压回容器宽导致单元格竖直膨胀。
+    expect(tableRowWidth(tester), greaterThan(600.0));
+  });
+
+  testWidgets("表格宽度：超宽表格可左右拖动查看", (WidgetTester tester) async {
+    await pumpTableInWidth(
+      tester,
+      "| 时间段 | 行程安排 | 交通方式 | 注意事项 | 花费 |\n"
+          "|---|---|---|---|---|\n"
+          "| 上午九点 | 酒店早餐后前往码头集合乘船出海 | 接驳车加游船往返 | 记得带好防晒霜和晕船药 | 约两百元 |\n",
+    );
+
+    final Finder scrollable = find
+        .descendant(
+          of: find.byType(MarkdownTableWidget),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final ScrollableState state = tester.state<ScrollableState>(scrollable);
+    expect(state.position.maxScrollExtent, greaterThan(0.0));
+
+    await tester.drag(scrollable, const Offset(-200, 0));
+    await tester.pumpAndSettle();
+    expect(state.position.pixels, greaterThan(0.0));
   });
 
 

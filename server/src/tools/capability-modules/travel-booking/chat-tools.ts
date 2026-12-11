@@ -12,7 +12,7 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
  *
  * 报价来源（QuoteAggregator 多源聚合，价格如实标注 priceSource）：
  *   - 本地价格库（保底，estimated/database/list）
- *   - 飞猪 FlyAI CLI（酒店+机票实时 api 价；安装 flyai CLI 后自动挂载，
+ *   - 飞猪 FlyAI CLI（酒店+机票+火车票实时 api 价；安装 flyai CLI 后自动挂载，
  *     报价选项 extra.bookingUrl 为飞猪预订链接，可直接作 book 的 cashierUrl）
  *   - 浏览器代查·携程机票（Playwright 可用时 scraped）
  *   - 飞猪·内置浏览器代查（flyai 体验模式价格脱敏时，用用户登录过的可见

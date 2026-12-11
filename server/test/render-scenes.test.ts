@@ -729,6 +729,11 @@ test("卡片落地：畸形 payload 可诊断，不再静默丢弃", () => {
     diagnoseRegisteredCardPayload({ cardType: "steps", items: [{ text: "A" }] }),
     null,
   );
+  // 空串是通用列表卡的既定协议（酒店/票务报价卡），不能被当成缺陷丢弃
+  assert.equal(
+    diagnoseRegisteredCardPayload({ cardType: "", items: [{ text: "A" }] }),
+    null,
+  );
 });
 
 test("双端契约：服务端 cardType 枚举必须有客户端分支（或显式豁免）", () => {

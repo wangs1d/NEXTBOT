@@ -90,21 +90,6 @@ Widget _buildPlanFlowItem({
       );
     case _FlowKind.typing:
       return _AgentBlock(name: agentLabel, colors: c, child: _TypingDots(colors: c));
-    case _FlowKind.weather:
-      final _WeatherCardData card = item.weather!;
-      return _AgentBlock(
-        name: agentLabel,
-        colors: c,
-        child: _StageCardShell(
-          colors: c,
-          icon: Icons.wb_sunny_outlined,
-          stage: card.title.isEmpty ? "目的地天气" : card.title,
-          trailing: card.sub.isEmpty
-              ? null
-              : Text(card.sub, style: TextStyle(fontSize: 10.5, color: c.muted)),
-          child: _WeatherPanel(card: card, colors: c),
-        ),
-      );
     case _FlowKind.choice:
       final _ChoiceCardData card = item.choice!;
       final _CardProgress? progress = card.progress;

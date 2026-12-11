@@ -15,9 +15,10 @@
  * 来源（由 TravelPlanningService 解析后写入）：
  *   vlm-pick       = 多候选经视觉模型终审选出（2026-09-28 起，见
  *                    PlanningService.resolveDestinationCover 的候选池+打分+终审）
- *   web-search     = 宿主图片搜索端口候选（2026-12-10 起：维基家族整链退役，
- *                    候选池只走端口网搜；wikipedia-lead/wikimedia 为退役前
- *                    落盘的历史值，仅存量记录仍在）
+ *   media-library  = 媒体库（飞猪官图 curated 优先 / 高德·Wikimedia 兜底图）
+ *                    的招牌景点照片（2026-12-11 起：旅游卡片不再用图片搜索端口）
+ *   web-search     = 退役前由宿主图片搜索端口补库落盘的存量值；
+ *                    wikipedia-lead/wikimedia 同理，仅历史记录仍在
  *
  * 旧图升级（supersede）：封面重新解析出更好的图时，把旧 URL/旧资产目录登记
  * 到升级映射；/travel/media/remote 与 /travel/media/assets 两个出口查映射后
@@ -34,7 +35,12 @@ import { getDataDir } from "../../config/data-dir.js";
 import fs from 'fs';
 import path from 'path';
 
-export type DestinationCoverSource = 'vlm-pick' | 'web-search' | 'wikipedia-lead' | 'wikimedia';
+export type DestinationCoverSource =
+  | 'vlm-pick'
+  | 'media-library'
+  | 'web-search'
+  | 'wikipedia-lead'
+  | 'wikimedia';
 
 export interface DestinationCover {
   url: string;

@@ -64,7 +64,11 @@ export type StreamSegmenterOptions = {
    *  每字毫秒数 × 可见字数 + 抖动，再夹在 min~max 之间。默认 22ms/字
    *  ——12 字短泡约 0.4s、30 字约 0.7s、长泡封顶 1.5s，像真人打字连发。 */
   bubbleGapPerCharMs?: number;
-  /** 气泡拆分模式：单轮气泡数上限，超出后剩余内容并入末气泡（防刷屏）。默认 4。 */
+  /**
+   * 气泡拆分模式：单轮气泡数上限（可选防刷屏阀），超出后剩余内容并入末气泡。
+   * 默认不限——2026-12-11 用户定稿：剩余内容必须继续成泡发完，不允许把第 4
+   * 泡之后的全部内容塞进同一泡。
+   */
   maxBubbles?: number;
 };
 
@@ -195,9 +199,9 @@ export class StreamSegmenter {
   private bubbleGapMaxMs: number;
   /** 气泡拆分模式：泡间停顿的每字毫秒数（按泡长动态）。 */
   private bubbleGapPerCharMs: number;
-  /** 气泡拆分模式：单轮气泡数上限，超出并入末泡。 */
+  /** 气泡拆分模式：单轮气泡数上限（默认 Infinity，即不限）。 */
   private maxBubbles: number;
-  /** 已推送的气泡数（气泡拆分模式重量上限）。 */
+  /** 已推送的气泡数。 */
   private bubbleCount = 0;
   /** 上一次切泡是否跨过了换行（换行 = 模型分条的边界）。
    *  flushFinal 据此把"换行之后剩下的尾句"当成新的一条消息独立成泡，
@@ -237,7 +241,7 @@ export class StreamSegmenter {
     this.bubbleGapMinMs = opts.bubbleGapMinMs ?? 400;
     this.bubbleGapMaxMs = opts.bubbleGapMaxMs ?? 1500;
     this.bubbleGapPerCharMs = opts.bubbleGapPerCharMs ?? 22;
-    this.maxBubbles = opts.maxBubbles ?? 4;
+    this.maxBubbles = opts.maxBubbles ?? Number.POSITIVE_INFINITY;
     // holdFirstSentence=false → 首句随到随发：interimDone 置位使首句按住逻辑
     // 全程短路（flushCompleteBlocks 不按住、dispatchSegment/flushFinal 走普通分支）
     this.interimDone = !this.holdFirstSentence;
@@ -408,8 +412,9 @@ export class StreamSegmenter {
    * - 泡尾/泡首剥悬挂逗号与空白（真人消息不以逗号开头/结尾）。
    * - 首泡之前零停顿（TTFT 不受影响），第 2 泡起按泡长动态停顿
    *   （bubblePauseMs：字多停久点 + 抖动，min~max 夹逼），末泡之后无停顿。
-   * - 超过 maxBubbles 后不再切泡，剩余内容留在缓冲，由 flushFinal 以
-   *   "continue" 并入末泡（防刷屏重量上限）。
+   * - 默认不设泡数上限，全部内容按句成泡发完；显式配置 maxBubbles 时，
+   *   超过上限后不再切泡，剩余内容留在缓冲，由 flushFinal 以 "continue"
+   *   并入末泡（防刷屏阀）。
    */
   /**
    * 泡间停顿（2026-11-06 用户定稿）：按**即将发出的这条泡**的可见字数动态

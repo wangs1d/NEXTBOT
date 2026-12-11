@@ -62,11 +62,11 @@ function buildItineraryJson(): string {
         date: "2026-08-31",
         items: [
           {
-            type: "restaurant",
-            name: "老城海鲜餐厅",
+            type: "attraction",
+            name: "老城海景步道",
             startTime: "2026-08-31T12:00:00",
             rating: 4.5,
-            priceInfo: "¥420",
+            priceInfo: "免费",
           },
         ],
       },

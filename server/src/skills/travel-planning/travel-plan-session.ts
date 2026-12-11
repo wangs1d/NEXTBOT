@@ -8,7 +8,6 @@ import {
   resolvePrimaryLlmClientConfig,
   bypassChatRequestExtras,
 } from "../../external-model/resolve-provider.js";
-import { geocodeCity } from "../../services/weather-service.js";
 import { travelPlanStore } from "./travel-plan-store.js";
 import type {
   GuideCandidate,
@@ -25,6 +24,7 @@ import {
 } from "./intent-parser.js";
 import { findReservationRule } from "./travel-poi-dossier.js";
 import { resolveOriginFromLocation } from "./travel-origin.js";
+import { sameCity } from "./travel-context.js";
 import { getDataDir } from "../../config/data-dir.js";
 import { sanitizeActorKey } from "../../agentic-memory/actor-key.js";
 import type { LocationCoordinator } from "../../services/location-coordinator.js";
@@ -63,15 +63,6 @@ function bindPlanSessionLocationCoordinator(coordinator: LocationCoordinator | n
 // ═══════════════════════════════════════════════════════════════════
 
 // ======================== 卡片 / 回执类型 ========================
-
-export type PlanSessionWeatherDay = {
-  /** 展示日期，如 "10-15 周四" */
-  dateLabel: string;
-  /** 天气文案（WMO 码中文） */
-  text: string;
-  hi: number;
-  lo: number;
-};
 
 /** 已确认的一问一答（编排器据此避免重复追问）。 */
 export type PlanSessionAnswer = {
@@ -169,13 +160,6 @@ export type PlanSessionCard =
       cats: PlanSessionGuideCat[];
     }
   | {
-      type: "weather";
-      title: string;
-      sub: string;
-      days: PlanSessionWeatherDay[];
-      tip: string;
-    }
-  | {
       /** 筛选卡之后的自选补充：直写非去不可的地方/酒店（可全部留空）。 */
       type: "wishlist";
       stage: string;
@@ -209,7 +193,7 @@ export type PlanSessionCard =
 
 /** 预算确认卡明细：金额来自真实报价，null 表示该类目尚未接入计价。 */
 export type PlanSessionBudgetItem = {
-  key: "transport" | "hotel" | "ticket" | "food";
+  key: "transport" | "hotel" | "ticket";
   label: string;
   amount: number | null;
   note?: string;
@@ -260,7 +244,6 @@ export type PlanSessionDraftDay = {
   stops: string;
   date?: string;
   theme?: string;
-  weather?: string;
   /** 当天在路上合计分钟数（含酒店出发与返回） */
   travelMin?: number;
   items: PlanSessionDraftStop[];
@@ -354,6 +337,11 @@ export type PlanSession = {
   originSource?: "located";
   /** 用户定位解析出的默认出发地（会话创建时从 LocationCoordinator 最近缓存被动读取；缓存为空时首轮回填会主动要一次 GPS） */
   locatedOrigin?: { city: string; region: string; locatedAt: number };
+  /**
+   * 待确认的出发地冲突（2026-12-11 兴义↔新沂事故）：用户输入的城市与已确认/
+   * 定位出发地不一致时，不悄悄改口，先出一张确认卡；用户点选后按答复定值。
+   */
+  pendingOriginConfirm?: { existing: string; proposed: string };
   /** 每会话至多主动向客户端要一次 GPS（防止每轮都等 12s 定位超时） */
   originLocateAttempted?: boolean;
   /** 用户原始诉求（generate 时并入规划 input，extractPreferences 继续生效） */
@@ -372,8 +360,6 @@ export type PlanSession = {
   /** 已算好、待用户确认的预算明细 */
   budget?: PlanSessionBudget;
   budgetApproved: boolean;
-  /** 天气面板只发一次（目的地明确后的那一轮） */
-  weatherSent: boolean;
   /** 种草筛选候选（首次信息齐时生成；目的地变化后重生成） */
   guide?: { destination: string; cats: PlanSessionGuideCat[] };
   guideSent: boolean;
@@ -789,6 +775,35 @@ function applyOriginAnswer(session: PlanSession): void {
 }
 
 /**
+ * 出发地确认卡已点选：只在答复能对上冲突的任一侧时定值，其它答复（如用户补充
+ * 说明）不猜，保留待确认状态等下一轮。
+ */
+export function applyOriginConfirmAnswer(session: PlanSession): void {  const pending = session.pendingOriginConfirm;
+  if (!pending) return;
+  const ans = session.answers.find((a) => a.id === "origin_confirm");
+  if (!ans) return;
+  const picked = normalizeOrigin(ans.answer);
+  if (!picked || /^(不想|不用|不要|随便|都行|先不选|到地再说)/.test(picked)) return;
+  if (sameCity(picked, pending.proposed)) {
+    session.origin = pending.proposed;
+    session.originSource = undefined;
+  } else if (sameCity(picked, pending.existing)) {
+    session.origin = pending.existing;
+    session.originSource =
+      session.locatedOrigin && sameCity(session.locatedOrigin.city, pending.existing)
+        ? "located"
+        : undefined;
+  } else {
+    return;
+  }
+  session.pendingOriginConfirm = undefined;
+  // 消费掉的确认答复不能留档：answers 是整会话累积的，留下的旧答复会在下一次
+  // 冲突出卡时被 applyOriginConfirmAnswer 当成「用户已点选」直接定值，等于用户
+  // 没确认就被静默改口。
+  session.answers = session.answers.filter((a) => a.id !== "origin_confirm");
+}
+
+/**
  * 出发地按定位兜底：编排器/正则都没拿到出发地时，用本 actor 的定位城市当默认出发地
  * （标 located，简报/预算如实标注）。两级来源都限定 session.actorId：
  *   1. 会话创建时被动读到的本 actor 最近定位缓存（locatedOrigin）；
@@ -954,144 +969,6 @@ async function fallbackTurn(
     draft: null,
     budget: null,
     dossier: buildDossier(session, ready ? "ready" : "gathering"),
-  };
-}
-
-// ======================== 天气面板（真实 Open-Meteo 逐日预报） ========================
-
-const WMO_TEXT: Record<number, string> = {
-  0: "晴", 1: "大部晴朗", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
-  51: "小毛毛雨", 53: "中毛毛雨", 55: "大毛毛雨", 61: "小雨", 63: "中雨",
-  65: "大雨", 66: "冻雨", 67: "强冻雨", 71: "小雪", 73: "中雪", 75: "大雪",
-  77: "雪粒", 80: "小阵雨", 81: "阵雨", 82: "强阵雨", 85: "小阵雪",
-  86: "阵雪", 95: "雷暴", 96: "雷暴伴冰雹", 99: "强雷暴伴冰雹",
-};
-
-const WEEKDAY_LABEL = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-
-type DailyForecast = {
-  date: string;
-  code: number;
-  hi: number;
-  lo: number;
-  rainPct: number;
-};
-
-/** 拉目的地 16 天内逐日预报（失败返回空数组，面板整体省略） */
-async function fetchDailyForecast(
-  destination: string,
-): Promise<{ label: string; days: DailyForecast[] } | null> {
-  try {
-    const geo = await geocodeCity(destination);
-    if (!geo) return null;
-    const params = new URLSearchParams({
-      latitude: String(geo.latitude),
-      longitude: String(geo.longitude),
-      timezone: "auto",
-      daily: ["weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_probability_max"].join(","),
-      forecast_days: "16",
-    });
-    const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params.toString()}`, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      daily?: {
-        time?: string[];
-        weather_code?: number[];
-        temperature_2m_max?: number[];
-        temperature_2m_min?: number[];
-        precipitation_probability_max?: Array<number | null>;
-      };
-    };
-    const d = data.daily;
-    if (!d?.time?.length) return null;
-    const days: DailyForecast[] = d.time.map((t, i) => ({
-      date: t,
-      code: d.weather_code?.[i] ?? 0,
-      hi: Math.round(d.temperature_2m_max?.[i] ?? 0),
-      lo: Math.round(d.temperature_2m_min?.[i] ?? 0),
-      rainPct: d.precipitation_probability_max?.[i] ?? 0,
-    }));
-    return { label: geo.name || destination, days };
-  } catch {
-    return null;
-  }
-}
-
-function dateLabelOf(date: string): string {
-  const d = new Date(`${date}T12:00:00`);
-  if (Number.isNaN(d.getTime())) return date.slice(5);
-  const two = (v: number): string => String(v).padStart(2, "0");
-  return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${WEEKDAY_LABEL[d.getDay()]}`;
-}
-
-/** 行程窗口内的预报日（起点越界时退化为未来 3 天） */
-function pickForecastDays(
-  days: DailyForecast[],
-  startDate?: string,
-  endDate?: string,
-): DailyForecast[] {
-  const today = new Date();
-  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-  let picked: DailyForecast[] = [];
-  if (startDate && startDate >= todayKey) {
-    picked = days.filter((d) => d.date >= startDate && (!endDate || d.date <= endDate));
-  }
-  if (picked.length === 0) picked = days.slice(0, 3);
-  return picked.slice(0, 5);
-}
-
-function buildWeatherTip(picked: DailyForecast[]): string {
-  const rainy = picked.find((d) => d.rainPct >= 40 || [61, 63, 65, 80, 81, 82, 95, 96, 99].includes(d.code));
-  const minLo = Math.min(...picked.map((d) => d.lo));
-  const span = Math.max(...picked.map((d) => d.hi)) - minLo;
-  const parts: string[] = [];
-  if (rainy) parts.push(`${rainy.date.slice(5)}有降水——那天排室内点位更稳`);
-  if (minLo <= 12) parts.push("早晚偏凉，带件薄外套");
-  if (span >= 12) parts.push("昼夜温差大，建议洋葱式穿脱");
-  if (parts.length === 0) parts.push("整体适宜出行，行程按户外点位编排");
-  return parts.join("；");
-}
-
-/** 规划流里是否出天气面板。2026-11-14 用户定稿：天气放流程最后，
- * 与最终方案同一轮下发（按已确定的游玩日期做预报）。 */
-const PLAN_SESSION_WEATHER_ENABLED = true;
-
-/** 目的地明确后只补一次天气面板（真实预报；失败静默省略，下轮不重复试）。
- * 2026-11-14 起改在「出最终方案」轮下发（用户定稿：天气放流程最后）。 */
-async function maybeWeatherCard(session: PlanSession): Promise<PlanSessionCard | null> {
-  if (!PLAN_SESSION_WEATHER_ENABLED) return null;
-  if (!session.destination || session.weatherSent) return null;
-  const card = await buildWeatherCard(
-    session.destination,
-    session.startDate,
-    session.endDate,
-  );
-  if (card) session.weatherSent = true;
-  return card;
-}
-
-async function buildWeatherCard(
-  destination: string,
-  startDate?: string,
-  endDate?: string,
-): Promise<PlanSessionCard | null> {
-  const forecast = await fetchDailyForecast(destination);
-  if (!forecast || forecast.days.length === 0) return null;
-  const picked = pickForecastDays(forecast.days, startDate, endDate);
-  return {
-    type: "weather",
-    title: `目的地天气 · ${forecast.label}`,
-    sub: picked.length > 0 ? `${picked[0]!.date.slice(5)} ~ ${picked[picked.length - 1]!.date.slice(5)}` : "",
-    days: picked.map((d) => ({
-      dateLabel: dateLabelOf(d.date),
-      text: WMO_TEXT[d.code] ?? "—",
-      hi: d.hi,
-      lo: d.lo,
-    })),
-    tip: buildWeatherTip(picked),
   };
 }
 
@@ -1680,18 +1557,47 @@ async function runTurn(
   const orch = await orchestrateTurn(session);
   if (!orch) return await fallbackTurn(session, service);
 
+  // 先落点选答复：出发地确认卡（origin_confirm）若已答，按答复定值再处理本轮更新，
+  // 否则下文会把它当成又一次「冲突」重复出卡。
+  applyOriginConfirmAnswer(session);
   const prevDestination = session.destination;
   if (orch.updates.destination) session.destination = orch.updates.destination;
-  if (orch.updates.origin) session.origin = normalizeOrigin(orch.updates.origin);
   if (orch.updates.days) session.days = orch.updates.days;
   if (orch.updates.startDate) session.startDate = orch.updates.startDate;
   if (orch.updates.endDate) session.endDate = orch.updates.endDate;
   deriveEndFromStart(session);
   applyAnswerUpdates(session, orch.answerUpdates);
+  // 出发地：与已确认/定位值冲突时不覆盖，出确认卡（2026-12-11 根修）。
+  // 语音输入把「兴义」转写成同音「新沂」时，用户下一轮听到的就是这张卡，
+  // 而不是模型自行改口后的一版错行程。
+  if (orch.updates.origin) {
+    const proposed = normalizeOrigin(orch.updates.origin);
+    const current = session.origin ?? session.locatedOrigin?.city;
+    if (!proposed) {
+      /* 空值忽略 */
+    } else if (!current || sameCity(current, proposed)) {
+      session.origin = proposed;
+      session.originSource = undefined;
+      session.pendingOriginConfirm = undefined;
+    } else if (session.pendingOriginConfirm) {
+      /* 已有待确认卡：保持原样，不重复出卡 */
+    } else {
+      // 新冲突：清掉上一张出发地确认卡的陈旧答复，只认本轮之后用户的操作。
+      session.answers = session.answers.filter((a) => a.id !== "origin_confirm");
+      session.pendingOriginConfirm = { existing: current, proposed };
+    }
+  }
   applyOriginAnswer(session);
 
   let ready = Boolean(session.destination) && orch.ready;
-  let say = await backfillOriginFromLocation(session, orch.say);
+  // 出发地冲突待确认时不接定位兜底（会把冲突值悄悄定成定位城市），也不往下排。
+  let say = session.pendingOriginConfirm
+    ? orch.say
+    : await backfillOriginFromLocation(session, orch.say);
+  if (session.pendingOriginConfirm) {
+    ready = false;
+    say = `出发地先对一下：我这边定位/已确认的是${session.pendingOriginConfirm.existing}，你说的是${session.pendingOriginConfirm.proposed}，按哪个走？`;
+  }
   // 目的地换了：旧候选和勾选全部作废，重新出一版筛选卡
   if (session.destination !== prevDestination) {
     session.guide = undefined;
@@ -1709,7 +1615,18 @@ async function runTurn(
   const cards: PlanSessionCard[] = [];
 
   const capReached = session.questionTurns >= MAX_QUESTION_TURNS;
-  const question = ready || capReached ? null : filterQuestion(session, orch.question);
+  const originConfirm = session.pendingOriginConfirm;
+  const question: NextQuestion | null = originConfirm
+    ? {
+        id: "origin_confirm",
+        stage: "gathering",
+        title: `从${originConfirm.existing}还是${originConfirm.proposed}出发？`,
+        multi: false,
+        options: [originConfirm.existing, originConfirm.proposed],
+      }
+    : ready || capReached
+      ? null
+      : filterQuestion(session, orch.question);
   if (question) {
     session.questionTurns += 1;
     session.pendingQuestion = { id: question.id, question: question.title };
@@ -1733,7 +1650,7 @@ async function runTurn(
   }
 
   // 追问轮数封顶：不再出卡，目的地在手就直接出方案，避免查户口循环。
-  if (!ready && capReached && session.destination) {
+  if (!ready && !originConfirm && capReached && session.destination) {
     ready = true;
     say = "该确认的都确认得差不多了，我先按现在这些信息出方案，不合适再调。";
     session.pendingQuestion = undefined;
@@ -1753,13 +1670,31 @@ async function runTurn(
         : "想去哪儿玩？";
   }
 
-  // 信息齐 → 生成全量候选，下发筛选卡（挑一挑）。候选失败不再静默跳过：
-  // guideMissed 为真时在最终回执正文里如实说明，用户不会「突然就出预算」。
+  // 信息齐 → 生成全量候选，下发筛选卡（挑一挑）。
+  // 流程排布（2026-12-11）：挑选是出预算前的必经一站。候选没取到时留在本段
+  // 如实说明并下一轮重试，绝不把 ready 放出去——否则客户端会立刻触发 /generate，
+  // 行程抢在选卡前送达（此前正是「候选异常 → 直接出预算」的路径）。
   let guideMissed = false;
   if (ready && service && !session.guideSent && !session.guideSelections) {
     const guideTurn = await tryGuideTurn(session, service, cards);
     if (guideTurn) return guideTurn;
     guideMissed = true;
+  }
+  if (guideMissed) {
+    const stuckSay = "这次没取到可勾选的景点/住宿候选，我还没去排行程。稍后再说一句，我就再查一次。";
+    session.pendingQuestion = undefined;
+    session.ready = false;
+    session.history.push({ role: "assistant", content: stuckSay });
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "gathering",
+      say: stuckSay,
+      cards: cards.filter((c) => c.type !== "choice"),
+      draft: null,
+      budget: null,
+      dossier: buildDossier(session, "gathering"),
+    };
   }
 
   // 分段筛选进行中、用户却先打了字：说的景点照收进补充心愿，再续发当前段的卡。
@@ -1816,9 +1751,6 @@ async function runTurn(
     } satisfies PlanSessionTurn;
   }
 
-  if (guideMissed) {
-    say = `${say}（这次的候选没取到，我先按口碑排序；想挑哪里直接说也行）`;
-  }
   session.ready = ready;
   session.history.push({
     role: "assistant",
@@ -1929,21 +1861,20 @@ function preferencesOf(session: PlanSession): string[] {
 }
 
 /**
- * 预算明细：与 _summarizePricing 同口径（住宿首条 × 晚数、门票/餐饮逐条累加）。
+ * 预算明细：与 _summarizePricing 同口径（住宿首条 × 晚数、门票逐条累加）。
  * 大交通（往返票）当前没有真实报价源，amount 置 null，由卡面如实标注。
+ * 餐饮不在行程与预算里（2026-12-11 用户定稿：吃由专门的美食卡承接）。
  */
 function buildBudget(result: PlanningResult, session: PlanSession): PlanSessionBudget {
   const nights = Math.max(1, result.days.length - 1);
   let hotel = 0;
   let tickets = 0;
-  let food = 0;
   // 优先用定价阶段的分项合计：酒店条目在出清后已不在 day.items 里，
   // 从列表回算是 0，会把「住宿」显示成 ¥0（总额里其实已含房费）。
   const pricing = result.pricingSummary;
   if (pricing?.breakdown) {
     hotel = pricing.breakdown.hotel;
     tickets = pricing.breakdown.tickets;
-    food = pricing.breakdown.food;
   } else {
     let hotelSeen = false;
     for (const day of result.days) {
@@ -1957,13 +1888,11 @@ function buildBudget(result: PlanningResult, session: PlanSession): PlanSessionB
           }
         } else if (item.type === "attraction") {
           tickets += quote.finalPrice;
-        } else if (item.type === "restaurant") {
-          food += quote.finalPrice;
         }
       }
     }
   }
-  const total = pricing?.totalFinal ?? hotel + tickets + food;
+  const total = pricing?.totalFinal ?? hotel + tickets;
   const transport = pricing?.transport;
   return {
     currency: pricing?.currency ?? "CNY",
@@ -1988,7 +1917,6 @@ function buildBudget(result: PlanningResult, session: PlanSession): PlanSessionB
           },
       { key: "hotel", label: "住宿", amount: hotel, note: `${nights} 晚 · 实时房价` },
       { key: "ticket", label: "门票", amount: tickets, note: "实时票价" },
-      { key: "food", label: "餐饮", amount: food, note: "按每日餐厅人均累计" },
     ],
     pricingMode: pricing?.pricingMode ?? "estimated",
     warnings: pricing?.warnings ?? [],
@@ -2063,7 +1991,6 @@ function buildDraftDays(result: PlanningResult): PlanSessionDraftDay[] {
       stops: day.items.slice(0, 6).map((it) => it.name).join(" → ") || "当日暂无安排",
       ...(day.date ? { date: day.date } : {}),
       ...(day.theme ? { theme: day.theme } : {}),
-      ...(day.dayWeather ? { weather: day.dayWeather } : {}),
       travelMin,
       items,
     };
@@ -2388,7 +2315,6 @@ export function registerTravelPlanSessionRoutes(
       questionTurns: 0,
       draft: null,
       budgetApproved: false,
-      weatherSent: false,
       guideSent: false,
       ...(locatedOrigin ? { locatedOrigin } : {}),
     };
@@ -2626,7 +2552,7 @@ export function registerTravelPlanSessionRoutes(
         ok: true,
         sessionId: session.id,
         state: "budget_ready",
-        say: `预算算好了：住宿/门票/餐饮${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}。确认后我再出最终方案。`,
+        say: `预算算好了：住宿/门票${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}。确认后我再出最终方案。`,
         cards: [] as PlanSessionCard[],
         draft: null,
         budget,
@@ -2654,16 +2580,12 @@ export function registerTravelPlanSessionRoutes(
     }
     session.budgetApproved = true;
     saveSession(session);
-    // 天气卡放到流程最后（2026-11-14 用户定稿）：出最终方案时按已确定的
-    // 游玩日期下发一张独立预报卡，不再在追问/筛选阶段前置。
-    const wx = await maybeWeatherCard(session);
-    if (wx) saveSession(session);
     return {
       ok: true,
       sessionId: session.id,
       state: "generated",
       say: "方案出好了：每站的时刻、两站间距离、开放与预约提醒都写在卡片里；想改随时告诉我。",
-      cards: wx ? [wx] : ([] as PlanSessionCard[]),
+      cards: [] as PlanSessionCard[],
       draft: session.draft,
       // 预算卡已在流程里展示过，这里只下发草案，避免客户端重复挂预算卡
       budget: null,

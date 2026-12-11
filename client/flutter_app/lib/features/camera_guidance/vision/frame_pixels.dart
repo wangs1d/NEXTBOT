@@ -30,7 +30,11 @@ class FramePixels {
     this.contrast = 0.2,
     this.saturation = 0.3,
     this.warmth = 0,
+    this.faceBrightness,
+    this.surroundBrightness,
+    this.rowLuminance = const <double>[],
   });
+
   final Uint8List rgba;
   final int width;
   final int height;
@@ -44,9 +48,64 @@ class FramePixels {
 
   /// Red minus blue cast, positive means warm.
   final double warmth;
+
+  /// 脸部区域（画面中上部中间那一块）的平均亮度，0..1。帧转换时顺带就
+  /// 算了，不额外扫一遍像素。
+  final double? faceBrightness;
+
+  /// 画面四周一圈的平均亮度，0..1。
+  final double? surroundBrightness;
+
+  /// 每一行的平均亮度（0..1，从上到下）。风景的"地平线在哪"靠它估计，
+  /// 转换时顺手累加，不额外扫一遍。
+  final List<double> rowLuminance;
+
+  /// 画面中央区域（脸所在的那一带）和四周相比暗了多少倍。
+  ///
+  /// 逆光的本质是光从背后照过来：背景比脸亮得多。用比值而不是绝对亮度，
+  /// 室内暖灯下脸和背景一起暗，那不是逆光。脸或四周没测到就是 null。
+  double? get faceContrastVsSurround {
+    final double? face = faceBrightness;
+    final double? around = surroundBrightness;
+    if (face == null || around == null) return null;
+    return around / math.max(face, 0.02);
+  }
 }
 
-FramePixels? convertCameraFrame(FrameInput input) {  if (input.width <= 0 ||
+/// 逐行平均亮度。风景的地平线判断要的是"屏幕上从上到下"的行，所以旋转
+/// 90°/270° 时（相机横着取景、手机竖着拿）要按通道重排行。旋转是正交的，
+/// 像素 luma 不变，只是分组换了。
+List<double> _rowMeans(
+  Float64List rowSum,
+  int width,
+  int height, {
+  required int rotation,
+}) {
+  final bool quarter = rotation == 90 || rotation == 270;
+  if (!quarter) {
+    return List<double>.generate(
+        height, (int y) => rowSum[y] / math.max(1, width) / 255,
+        growable: false);
+  }
+  // 旋转后的一行 = 原图的一列。差分数组在 O(像素数) 内算出每一列的和。
+  final Float64List columnDiff = Float64List(width + 1);
+  for (int y = 0; y < height; y++) {
+    final double row = rowSum[y] / math.max(1, width);
+    for (int x = 0; x < width; x++) {
+      columnDiff[x] += row;
+    }
+  }
+  final List<double> out = List<double>.filled(width, 0);
+  double running = 0;
+  for (int x = 0; x < width; x++) {
+    running += columnDiff[x];
+    out[x] = running / height / 255;
+  }
+  return rotation == 90 ? out : out.reversed.toList(growable: false);
+}
+
+FramePixels? convertCameraFrame(FrameInput input) {
+  if (input.width <= 0 ||
       input.height <= 0 ||
       (input.planes.length != 1 && input.planes.length != 3) ||
       input.rowStrides.length != input.planes.length ||
@@ -81,6 +140,24 @@ FramePixels? convertCameraFrame(FrameInput input) {  if (input.width <= 0 ||
   double lumaSqSum = 0;
   double satSum = 0;
   double warmthSum = 0;
+
+  // 逆光用的两个区域，都在"图像坐标系"里（旋转之前）：相机画面本来就按
+  // 竖屏方向给出，人物在哪儿由传感器决定，转不转都一样，所以这里不做旋转。
+  //   脸：画面中间、略偏上的一块（正对镜头的人脸就在这儿）；
+  //   四周：上下各 12% 和左右各 18% 的边缘。
+  final int faceLeft = (width * 0.32).floor();
+  final int faceRight = math.max(faceLeft + 1, (width * 0.68).ceil());
+  final int faceTop = (height * 0.08).floor();
+  final int faceBottom = math.max(faceTop + 1, (height * 0.44).ceil());
+  final int edgeX = math.max(1, (width * 0.18).round());
+  final int edgeY = math.max(1, (height * 0.12).round());
+  double faceSum = 0;
+  double surroundSum = 0;
+  int faceCount = 0;
+  int surroundCount = 0;
+  // 逐行（图像坐标）的亮度累加，风景地平线估计用。
+  final Float64List rowSum = Float64List(height);
+
   int read(int plane, int row, int column, [int channel = 0]) {
     final int index = row * input.rowStrides[plane] +
         column * input.pixelStrides[plane] +
@@ -123,6 +200,15 @@ FramePixels? convertCameraFrame(FrameInput input) {  if (input.width <= 0 ||
       final int minChannel = math.min(r, math.min(g, b));
       if (maxChannel > 0) satSum += (maxChannel - minChannel) / maxChannel;
       warmthSum += (r - b) / 255;
+      if (x >= faceLeft && x < faceRight && y >= faceTop && y < faceBottom) {
+        faceSum += luma;
+        faceCount += 1;
+      }
+      if (x < edgeX || x >= width - edgeX || y < edgeY || y >= height - edgeY) {
+        surroundSum += luma;
+        surroundCount += 1;
+      }
+      rowSum[y] += luma;
     }
   }
   final int count = math.max(1, width * height);
@@ -137,6 +223,13 @@ FramePixels? convertCameraFrame(FrameInput input) {  if (input.width <= 0 ||
     contrast: (math.sqrt(variance) / 255).clamp(0.0, 1.0),
     saturation: (satSum / count).clamp(0.0, 1.0),
     warmth: (warmthSum / count).clamp(-1.0, 1.0),
+    faceBrightness: faceCount == 0
+        ? null
+        : (faceSum / faceCount / 255).clamp(0.0, 1.0).toDouble(),
+    surroundBrightness: surroundCount == 0
+        ? null
+        : (surroundSum / surroundCount / 255).clamp(0.0, 1.0).toDouble(),
+    rowLuminance: _rowMeans(rowSum, width, height, rotation: rotation),
   );
 }
 

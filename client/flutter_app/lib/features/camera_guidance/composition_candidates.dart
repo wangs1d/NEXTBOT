@@ -1,6 +1,7 @@
 import "package:flutter/painting.dart";
 
 import "auto_composition.dart";
+import "auto_frame.dart";
 
 /// The framing rules the camera can coach. Each one is a plain rule a person
 /// can be told in one sentence; nothing here needs photography vocabulary.
@@ -14,6 +15,7 @@ enum CompositionKind {
   skyRoom,
   symmetry,
   topDown,
+  sideBySide,
 }
 
 /// One selectable framing: where the subject should sit, what it is called,
@@ -50,7 +52,12 @@ abstract final class CompositionCandidates {
     PhotoScene scene, {
     bool fullBody = false,
     double subjectCenterX = 0.5,
+    int peopleCount = 1,
   }) {
+    // 合影是另一套规则：两个人并排、居中对称，和单人"半身 / 三分"不是一回事。
+    if (peopleCount >= 2 && scene == PhotoScene.portrait) {
+      return _group(peopleCount);
+    }
     final double side = subjectCenterX < 0.43
         ? 0.34
         : subjectCenterX > 0.57
@@ -248,5 +255,48 @@ abstract final class CompositionCandidates {
         ],
     };
     return all.take(maxCandidates).toList(growable: false);
+  }
+
+  /// 合影：三个人以内给"并排 / 对称 / 人小景大"，更多人只留前两个——
+  /// 一排站不下时"退远一点"比"换个规则"更有用。
+  static List<CompositionCandidate> _group(int peopleCount) {
+    final FrameOccupancy occupancy = AutoFrame.occupancyForGroup(peopleCount);
+    const String note = "三个人以上时，中间的人可以稍微往前站一点";
+    return <CompositionCandidate>[
+      CompositionCandidate(
+        kind: CompositionKind.sideBySide,
+        title: "并排 · 都在画面里",
+        rect: Rect.fromCenter(
+          center: const Offset(0.5, 0.49),
+          width: occupancy.width,
+          height: occupancy.height,
+        ),
+        why: peopleCount > 2 ? "所有人都在同一高度并排站，谁也不被挡住。$note" : "两个人并排，肩线齐平，谁也不被对方挡住。",
+        moveHint: peopleCount > 2 ? "排成一排，左右留出边" : "让两个人并排站",
+      ),
+      CompositionCandidate(
+        kind: CompositionKind.symmetry,
+        title: "对称 · 两人居中",
+        rect: Rect.fromCenter(
+          center: const Offset(0.5, 0.49),
+          width: (occupancy.width - 0.10).clamp(0.30, 0.90).toDouble(),
+          height: occupancy.height,
+        ),
+        why: "两个人分在画面中线两侧，画面最稳。",
+        moveHint: "站到画面中线两边",
+      ),
+      if (peopleCount <= 3)
+        CompositionCandidate(
+          kind: CompositionKind.environment,
+          title: "人小景大",
+          rect: Rect.fromCenter(
+            center: const Offset(0.5, 0.52),
+            width: (occupancy.width - 0.22).clamp(0.30, 0.90).toDouble(),
+            height: 0.50,
+          ),
+          why: "人小、景大，适合旅行合影，背景也交代了在哪。",
+          moveHint: "退远一点，让环境进来",
+        ),
+    ].take(maxCandidates).toList(growable: false);
   }
 }

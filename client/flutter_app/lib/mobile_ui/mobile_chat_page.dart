@@ -154,8 +154,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       _input.text.trim().isNotEmpty || _pendingFrames.isNotEmpty;
 
   /// 技能选择器：题目点选（显式技能调用）。只列本地已内置的技能，
-  /// 选中后挂到输入框，发送时随本条消息带 forcedSkills 强制服务端执行该技能；
-  /// 发出后自动清除，不会留在输入框里。
+  /// 选中后挂到输入框，发送时随消息带 forcedSkills 强制服务端执行。
+  /// 旅游行程规划是整段会话技能（选景点→排行程→改酒店），胶囊跨轮保持到
+  /// 用户点 × 移除；其余技能仍是一次性绑定，发出后自动清除。
   Future<void> _showSkillPicker() async {
     _composerFocus.unfocus();
     final MobileSkillOption? picked = await showModalBottomSheet<MobileSkillOption>(
@@ -421,31 +422,58 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
+  /// 方案出完后收起常驻的旅游技能胶囊：规划流已结束，后续消息不该再带
+  /// forcedSkills 进规划车道（否则「聊点别的」会被当成新一轮规划吞掉）。
+  /// 想继续规划，重新点选胶囊即可。
+  void _syncTravelPillOnPlanFlow(TravelPlanFlowController? flow) {
+    if (flow == null || !flow.completed) return;
+    if (_forcedSkill?.toolName != "travel.plan-itinerary") return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_controller.planFlow?.completed != true) return;
+      if (_forcedSkill?.toolName != "travel.plan-itinerary") return;
+      setState(() => _forcedSkill = null);
+    });
+  }
+
   Future<void> _send() async {
     final String text = _input.text;
     final List<VisionWireFrame>? frames = _pendingFrames.isEmpty
         ? null
         : List<VisionWireFrame>.of(_pendingFrames);
     if (text.trim().isEmpty && frames == null) return;
-    // 规划会话请求进行中：先等这轮回执，避免用户连发把节奏打乱。
-    if (_controller.planFlow?.busy == true) return;
+    // 规划会话请求进行中：明确提示而不是静默吞掉（输入框内容保持不动）。
+    if (_controller.planFlow?.busy == true) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+            content: Text("上一步还在处理，请稍候再发"),
+            duration: Duration(seconds: 2)),
+      );
+      return;
+    }
     final MobileSkillOption? skill = _forcedSkill;
     final String? messageId = await _controller.send(
       text,
       visionFrames: frames,
       forcedSkills: skill == null ? null : <String>[skill.toolName],
     );
-    _input.clear();
     if (messageId == null) {
-      // 未发出(未连接)：文字输入保留清空行为与旧版一致，图帧留在待发送区
-      if (frames != null && mounted) {
-        setState(() => _canSend = _canSendNow());
+      // 未受理（如上一步仍在处理）：保留输入，绝不静默清空用户刚打的内容。
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(
+              content: Text("消息未发出，请稍候重试"),
+              duration: Duration(seconds: 2)),
+        );
       }
       return;
     }
-    // 技能一次性绑定：已随本条消息发给服务端强制执行，发送后立即清掉胶囊，
-    // 下一条恢复普通轮（想再用需要重新选择）。
-    if (mounted) setState(() => _forcedSkill = null);
+    _input.clear();
+    // 旅游规划整段会话生效：胶囊保留，后续消息继续携带 forcedSkills；
+    // 其余技能维持一次性绑定，发出即清（想再用重新选择）。
+    if (skill?.toolName != "travel.plan-itinerary" && mounted) {
+      setState(() => _forcedSkill = null);
+    }
     if (frames != null) {
       final List<Uint8List> bytes = <Uint8List>[
         for (final VisionWireFrame f in frames) Uint8List.fromList(f.bytes),
@@ -771,7 +799,10 @@ class _MobileChatPageState extends State<MobileChatPage> {
       messageIndexes.putIfAbsent(messages[i].messageId, () => i);
     }
     final TravelPlanFlowController? planFlow = _controller.planFlow;
+    // 规划流按线程绑定（2026-12-11 根修）：旁聊里点旅游技能同样要出卡，
+    // 不再对旁聊隐藏；跨线程串卡由 controller 的 lane 绑定挡住。
     final bool showPlanFlow = planFlow != null;
+    _syncTravelPillOnPlanFlow(planFlow);
     if (_controller.messages.isEmpty && !showPlanFlow) {
       return _buildEmpty(p);
     }

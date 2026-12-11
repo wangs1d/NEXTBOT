@@ -57,6 +57,10 @@ function travelParams(input: Record<string, unknown>): Record<string, unknown> {
  * 过、且那版还没定稿」：单独订酒店（没规划过）与改订已定稿行程都不拦，
  * 避免把闸门变成对所有预订的无差别阻拦。
  *
+ * 2026-12-11 收窄：只拦**下单**（book），不拦只读报价（search）——用户刚排完
+ * 行程问「那机票实际多少钱」是决策所需的信息，拦成「先确认满意」既答非所问，
+ * 也会逼模型绕回估算价。
+ *
  * @returns 需要用户先表态时返回阶段一拒绝回执；放行时返回 null。
  */
 export function satisfactionGate(
@@ -82,15 +86,13 @@ export function satisfactionGate(
   };
 }
 
-/** travel_booking.search —— 多源报价比价。 */
+/** travel_booking.search —— 多源报价比价（只读，不受满意门限制）。 */
 export function createTravelSearchHandler(service: BookingService): ToolHandler {
   return async (input: Record<string, unknown>, context: ToolContext) => {
     const type = str(input, "type");
     if (type !== "flight" && type !== "train" && type !== "hotel") {
       return { ok: false, error: "type 必须是 flight / train / hotel" };
     }
-    const gate = satisfactionGate(input, context);
-    if (gate) return gate;
     const params = travelParams(input);
     const city = str(input, "city") ?? (type === "hotel" ? str(input, "to") : undefined);
     const scheduleAt = type === "hotel" ? str(input, "checkInDate") : str(input, "departTime");
