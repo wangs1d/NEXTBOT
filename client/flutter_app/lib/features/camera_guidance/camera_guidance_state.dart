@@ -41,6 +41,7 @@ class CameraGuidanceState {
     this.compositionTitle = "正在观察画面",
     this.trackingFresh = false,
     this.zoomAdjusting = false,
+    this.zoomCapped = false,
     this.horizonRadians = 0,
     this.compositionCandidates = const <CompositionCandidate>[],
     this.selectedComposition,
@@ -57,10 +58,10 @@ class CameraGuidanceState {
   /// Framing rule used when no plan is driving the session.
   static const Rect defaultTargetRect = Rect.fromLTWH(0.29, 0.12, 0.42, 0.76);
 
-  /// The fixed reticle: on the vertical midline at the golden-ratio height,
-  /// matching the reference app's recommended portrait anchor. The ball never
-  /// moves; the subject's ring is steered onto it.
-  static const Rect aimRect = Rect.fromLTWH(0.29, 0.238, 0.42, 0.76);
+  /// The fixed reticle: exactly the middle of the viewfinder. The ring never
+  /// moves while the user aims — the subject dot is what travels, and the
+  /// dashed path points from that dot into this circle.
+  static const Rect aimRect = Rect.fromLTWH(0.29, 0.12, 0.42, 0.76);
 
   final CameraGuidanceStatus status;
 
@@ -91,6 +92,10 @@ class CameraGuidanceState {
   final String compositionTitle;
   final bool trackingFresh;
   final bool zoomAdjusting;
+
+  /// 镜头已经推到自动变焦的上限，目标框仍然填不满：靠变焦做不到，
+  /// 只能让用户走近。
+  final bool zoomCapped;
   final double horizonRadians;
 
   /// At most three framings that fit the current scene. Empty while the
@@ -182,6 +187,7 @@ class CameraGuidanceState {
     String? compositionTitle,
     bool? trackingFresh,
     bool? zoomAdjusting,
+    bool? zoomCapped,
     double? horizonRadians,
     List<CompositionCandidate>? compositionCandidates,
     CompositionKind? selectedComposition,
@@ -216,6 +222,7 @@ class CameraGuidanceState {
       compositionTitle: compositionTitle ?? this.compositionTitle,
       trackingFresh: trackingFresh ?? this.trackingFresh,
       zoomAdjusting: zoomAdjusting ?? this.zoomAdjusting,
+      zoomCapped: zoomCapped ?? this.zoomCapped,
       horizonRadians: horizonRadians ?? this.horizonRadians,
       compositionCandidates:
           compositionCandidates ?? this.compositionCandidates,

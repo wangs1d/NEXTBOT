@@ -329,7 +329,8 @@ export function registerIntentForProposal(
     kind: p.kind,
     title: opts.title,
     body: opts.body.slice(0, 300),
-    summary: p.summary?.slice(0, 160),
+    // 意图摘要跟随已经过出口闸的正文，不能回退到内部材料 summary
+    summary: (opts.body || opts.title || "").slice(0, 160),
     risk,
     actions,
     deliveryId: opts.deliveryId,

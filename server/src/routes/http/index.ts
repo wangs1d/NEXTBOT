@@ -87,6 +87,7 @@ import { registerLibraryRoutes } from "./library.js";
 import { registerDeviceRoutes } from "./device.js";
 import { registerAuthRoutes } from "./auth.js";
 import { registerApprovalRoutes } from "./approvals.js";
+import { registerSecurityRoutes } from "./security.js";
 import { registerActionIntentRoutes } from "./action-intents.js";
 import { registerInboxRoutes } from "./inbox.js";
 import { registerAttentionRoutes } from "./attention.js";
@@ -232,6 +233,13 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   if (!isOssEdition()) {
     registerPhoneBridgeRoutes(app, { phoneBridgeCoordinator: deps.phoneBridgeCoordinator });
     registerPhoneBridgeCaptureRoutes(app);
+  }
+  // 安全面（2026-12-11）：能力授权 / 出口审计 / 凭证元数据。出口策略未装配时不挂载。
+  if (deps.egressPolicy) {
+    registerSecurityRoutes(app, {
+      egressPolicy: deps.egressPolicy,
+      credentialBroker: deps.credentialBroker ?? null,
+    });
   }
   registerMultiAgentMonitorRoutes(app, {
     runtime: deps.runtime,

@@ -10,6 +10,7 @@ import type {
   BookingSearchQuery,
 } from "../booking-provider.js";
 import { pricingService, type PricingContext } from "../../../skills/travel-planning/pricing-service.js";
+import type { TransportOptionDetail } from "../../../skills/travel-planning/travel-live-pricing.js";
 import type { QuoteAggregator, QuoteRequest, TravelQuote } from "../quote/index.js";
 
 /**
@@ -102,12 +103,27 @@ export class TravelTicketProvider implements BookingProvider {
     if (this.quoteAggregator && ctx.toolContext) {
       const req = this.buildQuoteRequest(type, query, params);
       const agg = await this.quoteAggregator.aggregate(req, ctx.toolContext);
-      if (agg.ok) {
+      if (agg.ok && agg.quotes.length > 0) {
         return {
           ok: true,
           options: agg.quotes.map((q) => this.quoteToOption(q)),
           note: agg.note,
         };
+      }
+      // 直飞/单票中转都查不到（典型：兴义→马尔代夫，需要 3 段）→ 多程真实拼接，
+      // 让机票搜索结果也能出卡，而不是只丢一句「暂无票源」。
+      if (type === "flight") {
+        const chained = await this.searchFlightChains(params, query);
+        if (chained.length > 0) {
+          return {
+            ok: true,
+            options: chained,
+            note: "无直飞/单票中转，已按多段真实航班拼接；分段出票需自行衔接",
+          };
+        }
+      }
+      if (agg.ok) {
+        return { ok: true, options: [], note: agg.note };
       }
       // 聚合层无结果：如实回退（本地估算仍可能给出选项）
       const fallback =
@@ -216,6 +232,79 @@ export class TravelTicketProvider implements BookingProvider {
         bookingUrl: q.bookingUrl,
         mainPicUrl: q.mainPicUrl,
         rating: q.rating,
+      },
+    };
+  }
+
+  /**
+   * 机票多段联程兜底（2026-12-11）：聚合层只查「直飞 / 平台单票中转」，兴义→
+   * 马尔代夫这类需要 3 段的路线查不到。这里改走规划引擎的多程拼接（每段都
+   * 实查 flyai），把整条联程转成预订选项，机票搜索卡才有东西可展示。
+   * 分段出票、需自行衔接，卡面如实标注。
+   */
+  private async searchFlightChains(
+    params: Record<string, unknown>,
+    query: BookingSearchQuery,
+  ): Promise<BookingOption[]> {
+    const from = str(params, "from") || str(params, "fromStation") || str(params, "fromCity") || "";
+    const to = str(params, "to") || str(params, "toStation") || str(params, "toCity") || "";
+    const dep = str(params, "departTime") || query.scheduleAt || "";
+    if (!from || !to) return [];
+    try {
+      const { lookupTransportOptions } = await import(
+        "../../../skills/travel-planning/travel-live-pricing.js"
+      );
+      const res = await lookupTransportOptions({
+        origin: from,
+        destination: to,
+        startDate: /^\d{4}-\d{2}-\d{2}/.test(dep) ? dep.slice(0, 10) : undefined,
+        limit: 3,
+      });
+      return res.flights.map((f, i) => this.chainToOption(f, from, to, i));
+    } catch {
+      return [];
+    }
+  }
+
+  /** 多段联程选项 → 预订选择项（extra.segments 带全量真实航段，卡面逐段展示）。 */
+  private chainToOption(
+    f: TransportOptionDetail,
+    from: string,
+    to: string,
+    index: number,
+  ): BookingOption {
+    const segs = f.segments ?? (f.outbound ? [f.outbound] : []);
+    const first = segs[0];
+    const last = segs[segs.length - 1];
+    const fmt = (iso?: string): string => (iso ? iso.replace("T", " ").slice(0, 16) : "");
+    return {
+      id: `chain:${f.no ?? index}:${from}:${to}`.replace(/\s+/g, "_"),
+      provider: this.key,
+      title: `航班 ${f.no ?? ""} ${from}→${to}`.replace(/\s+/g, " ").trim(),
+      description: [
+        f.viaHub ? `经${f.viaHub}转机` : "",
+        first?.depISO ? `出发 ${fmt(first.depISO)}` : "",
+        last?.arrISO ? `到达 ${fmt(last.arrISO)}` : "",
+        segs.length > 1 ? "分段出票，需自行衔接" : "",
+      ]
+        .filter(Boolean)
+        .join("，"),
+      amountCny: f.amount ?? 0,
+      currency: "CNY",
+      validUntil: null,
+      scheduleAt: first?.depISO ?? null,
+      extra: {
+        type: "flight",
+        code: f.no,
+        from,
+        to,
+        departTime: fmt(first?.depISO),
+        arriveTime: fmt(last?.arrISO),
+        seat: first?.seat,
+        viaHub: f.viaHub,
+        segments: segs,
+        priceSource: "api",
+        priceNote: "多段联程为分开出票，需自行衔接，以下单页为准",
       },
     };
   }

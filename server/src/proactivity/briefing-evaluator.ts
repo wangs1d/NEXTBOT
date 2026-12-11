@@ -135,7 +135,7 @@ export class BriefingEvaluator {
         .map((key) => key.slice("intel:".length));
       if (entryIds.length) {
         try {
-          this.deps.onDelivered(entryIds, String(p.directText ?? p.summary ?? p.title ?? ""));
+          this.deps.onDelivered(entryIds, String(p.directText ?? p.title ?? ""));
         } catch (err) {
           console.warn(`[Briefing] 来源结算失败（忽略，不影响已投递）: ${err}`);
         }

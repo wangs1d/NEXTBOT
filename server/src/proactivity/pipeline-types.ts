@@ -54,6 +54,13 @@ export type ProactiveProposal = {
   /** 指纹去重键（如 schedule_upcoming:{taskId}:{runAt}）：待发区内同键合并 */
   dedupKey: string;
   title: string;
+  /**
+   * 内部事实材料（给话术层/评审层/诊断看）。
+   *
+   * **永远不能作为用户可见正文**：正文只认 `directText` 或 `title`，见
+   * `proactivity/user-facing-text.ts`。历史上离线推送用 `directText ?? summary`
+   * 取正文，导致「相关记忆：…」这类系统态素材原样弹到用户手机（2026-12）。
+   */
   summary: string;
   /** 触发证据（诊断接口展示"为什么提案"） */
   evidence: string[];

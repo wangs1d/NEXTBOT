@@ -48,19 +48,11 @@ function makeFabric(dir: string, wire: boolean): { kernel: SensorKernel; board: 
   const goalFeeder = registerFeeder(kernel, "goal_probe", "goal");
   const messageFeeder = registerFeeder(kernel, "message_probe", "message");
   const presenceFeeder = registerFeeder(kernel, "presence_probe", "presence");
-  const services = {
-    listTodayTasks: () => [{ title: "周会", runAt: Date.now() + 10 * 60_000 }],
-    weatherLine: () => null,
-    unreadSenders: () => [],
-    readyGoals: () => [],
-    interestLines: () => [],
-    recallMemory: () => [],
-  };
   const board = new WorldBoard({});
   if (wire) bridgeSensorKernelToBoard(kernel, board, () => "u1");
   const executor = new MappingExecutor({
     board,
-    rules: buildBoardRules(services),
+    rules: buildBoardRules(),
     defaultActorId: () => "u1",
   });
   const events: AttentionEvent[] = [];

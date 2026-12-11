@@ -21,11 +21,11 @@ class MockClock {
   }
 }
 
-function mkExecutor(clock: MockClock, ruleId: string, services: Parameters<typeof buildBoardRules>[0] = {}) {
+function mkExecutor(clock: MockClock, ruleId: string) {
   const board = new WorldBoard({ nowFn: () => clock.t });
   const executor = new MappingExecutor({
     board,
-    rules: buildBoardRules(services).filter((r) => r.id === ruleId),
+    rules: buildBoardRules().filter((r) => r.id === ruleId),
     defaultActorId: () => "u1",
     nowFn: () => clock.t,
   });
@@ -120,8 +120,7 @@ test("状态板: 桥接——无 actorId 信号落 defaultActorId；onChange 回
 
 test("映射规则: meeting_soon 60min 预告（social 档）与 15min alert 分档", async () => {
   const clock = new MockClock(Date.now());
-  const services = { listTodayTasks: () => [{ title: "评审会", runAt: clock.t + 50 * 60_000 }] };
-  const { board, events, tick } = mkExecutor(clock, "meeting_soon", services);
+  const { board, events, tick } = mkExecutor(clock, "meeting_soon");
   board.ingest("u1", "obligations", "nextEvent", { title: "评审会", runAt: clock.t + 50 * 60_000, updatedAt: clock.t });
   await tick();
   assert.equal(events.length, 1);

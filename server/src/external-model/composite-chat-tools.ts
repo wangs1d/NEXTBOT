@@ -223,10 +223,12 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       weather: {
         risk: "read_only",
         tool: "weather.get_local",
-        desc: "查天气，city 缺省按用户所在地；服务端自动读用户原话判定查哪一天（明天只回明天、后天只回后天），" +
-          "不会带回多套温度。days/focus 是可选兜底，通常不用传；仅主动任务无原话时才靠它们指定",
+        desc: "查天气。place=用户 query 里点名的地点（城市/区县/商场/小区/景点都行），按该地点查、不拿定位顶替；" +
+          "只有用户完全没提地点时才省略 place 走真实定位。city 仅同名地点消歧（如「大润发」+ city:'兴义'）。" +
+          "服务端自动读用户原话判定查哪一天（明天只回明天、后天只回后天），不会带回多套温度。" +
+          "days/focus 是可选兜底，通常不用传；仅主动任务无原话时才靠它们指定",
         keywords: ["天气", "气温", "下雨", "温度", "降温", "多少度", "空气质量"],
-        params: ["city", "days", "focus"],
+        params: ["place", "city", "days", "focus"],
       },
       quote: {
         tool: "market.quote",
@@ -240,14 +242,20 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       query: { type: "string", description: "检索词或问题" },
       queries: { type: "array", items: { type: "string" }, description: "images_batch 的多组检索词" },
       url: { type: "string", description: "parse_video 的视频页地址" },
-      // 2026-11-14 接线修复：字段名必须与底层执行器一致（weather.get_local 只认
-      // city/days）。此前这里声明的是 location，透传后被执行器静默丢弃——
+      // 2026-11-14 接线修复：字段名必须与底层执行器一致（weather.get_local 认
+      // place/city/days）。此前这里声明的是 location，透传后被执行器静默丢弃——
       // 「北海一周天气」实际查成了用户 GPS 所在地（兴义）。days 同理此前未声明，
       // 「未来一周」的天数传不进回执。
+      // 2026-12-11：地点统一走 place（任意地点），city 只作同名消歧。
+      place: {
+        type: "string",
+        description:
+          "weather 分支的地点：用户 query 里点名的城市/区县/商场/小区/景点（如「北海一周天气」→ place:'北海', days:7；「大润发天气」→ place:'大润发'）。完全没提地点才不传。",
+      },
       city: {
         type: "string",
         description:
-          "weather 分支的城市名：用户明确说了城市时才传（如「北海一周天气」→ city:'北海', days:7）；没说城市就不要传，缺省按用户真实所在地",
+          "weather 分支的同名地点消歧城市（可选）：如「大润发」全国几百家时传 city:'兴义'",
       },
       days: {
         type: "integer",
@@ -1266,7 +1274,8 @@ function adaptForwardInput(tool: string, input: Record<string, unknown>): Record
   };
   switch (tool) {
     case "weather.get_local":
-      return pickRename("location", "city") ?? input;
+      // 旧字段 location → place（2026-12-11 起地点统一走 place；city 只作消歧）
+      return pickRename("location", "place") ?? input;
     case "market.quote":
       return pickRename("symbol", "symbols") ?? input;
     case "search_images":

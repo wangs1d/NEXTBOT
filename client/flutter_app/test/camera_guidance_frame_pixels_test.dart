@@ -125,4 +125,28 @@ void main() {
             pixelStrides: <int>[])),
         isNull);
   });
+
+  test("常驻 worker 与同步转换给出完全一致的结果", () async {
+    final FrameInput input = FrameInput(
+        width: 2,
+        height: 2,
+        planes: <Uint8List>[
+          Uint8List.fromList(<int>[
+            0, 0, 255, 255, 0, 255, 0, 255, 99, 99, 99, 99,
+            255, 0, 0, 255, 255, 255, 255, 255, 99, 99, 99, 99,
+          ])
+        ],
+        rowStrides: <int>[12],
+        pixelStrides: <int>[4],
+        rotation: 90);
+    final FramePixels expected = convertCameraFrame(input)!;
+    final FramePixels? first = await FramePixelsWorker.instance.convert(input);
+    final FramePixels? second = await FramePixelsWorker.instance.convert(input);
+    expect(first, isNotNull);
+    expect(first!.rgba, expected.rgba);
+    expect(second, isNotNull);
+    expect(second!.rgba, expected.rgba);
+    expect(second.brightness, closeTo(expected.brightness, 1e-9));
+    expect(second.warmth, closeTo(expected.warmth, 1e-9));
+  });
 }

@@ -182,10 +182,11 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   /// 服务端任务记录 → 展示条目。时刻口径与后台一致：
   /// 已完成看 lastRunAt（实际执行时刻），未完成看 nextRunAt（下一次触发）。
   ///
-  /// 重复提醒（每天/每周/cron 等）由服务端在 `occurrences` 里给出窗口内**每一次**
-  /// 触发时刻，这里逐条展开——设置提醒的当下，未来每一天就都在日程表上，而不是
-  /// 只显示 nextRunAt 那一条、等到前一天才冒出下一条（2026-11-24）。
-  /// 旧缓存 / 老服务端无该字段时回退到单条口径，行为与改动前一致。
+  /// 重复提醒（每天/每周/cron 等）与一次性提醒同口径（2026-12-11）：服务端在
+  /// `occurrences` 里给出窗口内**每一次**触发时刻（含已经过去的），在
+  /// `firedOccurrences` 里给出其中已经响过的子集，这里逐条展开——到点后只把该条
+  /// 划线保留，绝不因为时间过去就消失；设置提醒的当下，未来每一天也都已经在表上。
+  /// 旧缓存 / 老服务端无这些字段时回退到单条口径，行为与改动前一致。
   List<_ScheduleEntry> _parse(
     List<Map<String, dynamic>> tasks,
     DateTime rangeFrom,
@@ -194,7 +195,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     for (final Map<String, dynamic> t in tasks) {
       final String status = t["status"]?.toString() ?? "active";
       if (status == "cancelled") continue;
-      final bool completed = status == "completed";
+      final bool taskCompleted = status == "completed";
       final String title = (t["shortTitle"] ??
               t["reminderMessage"] ??
               t["title"] ??
@@ -204,15 +205,26 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
           .trim();
       if (title.isEmpty) continue;
 
+      // 已响过的实例时刻（epoch ms）：服务端按 lastRunAt 界定的子集。
+      final Set<int> fired = <int>{};
+      final Object? rawFired = t["firedOccurrences"];
+      if (rawFired is List) {
+        for (final Object? raw in rawFired) {
+          if (raw is! String || raw.isEmpty) continue;
+          final DateTime? at = DateTime.tryParse(raw)?.toLocal();
+          if (at != null) fired.add(at.millisecondsSinceEpoch);
+        }
+      }
+
       final List<String> isos = <String>[];
       final Object? rawOccurrences = t["occurrences"];
-      if (!completed && rawOccurrences is List) {
+      if (rawOccurrences is List) {
         for (final Object? raw in rawOccurrences) {
           if (raw is String && raw.isNotEmpty) isos.add(raw);
         }
       }
       if (isos.isEmpty) {
-        final String? iso = completed
+        final String? iso = taskCompleted
             ? ((t["lastRunAt"] ?? t["runAt"]) as String?)
             : ((t["nextRunAt"] ?? t["runAt"]) as String?);
         if (iso != null && iso.isNotEmpty) isos.add(iso);
@@ -229,7 +241,9 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
           at: at,
           title: title,
           location: t["location"]?.toString(),
-          completed: completed,
+          // 已响过的实例划线；老服务端没有 firedOccurrences 时按任务级状态兜底。
+          completed: fired.contains(at.millisecondsSinceEpoch) ||
+              (taskCompleted && fired.isEmpty),
         ));
       }
     }

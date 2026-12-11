@@ -69,8 +69,8 @@ CameraImage _testFrame() => CameraImage.fromPlatformInterface(
     );
 
 void main() {
-  // Centred on the golden-ratio aim point used by the reversed interaction.
-  const Rect foodTarget = Rect.fromLTWH(.17, .368, .66, .50);
+  // 正中对准点：圆环就在画面几何中心，主体点朝它移动。
+  const Rect foodTarget = Rect.fromLTWH(.17, .25, .66, .50);
   const VisionDetection food =
       VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food);
 
@@ -249,13 +249,13 @@ void main() {
     final CameraGuidanceController controller = CameraGuidanceController(
         visionEngine: _SequenceVisionEngine(<VisionDetection>[
           const VisionDetection(
-              subjectRect: Rect.fromLTWH(-0.10, .318, .30, .60),
+              subjectRect: Rect.fromLTWH(-0.10, .20, .30, .60),
               scene: PhotoScene.portrait),
           const VisionDetection(
-              subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+              subjectRect: Rect.fromLTWH(.30, .20, .40, .60),
               scene: PhotoScene.portrait),
           const VisionDetection(
-              subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+              subjectRect: Rect.fromLTWH(.30, .20, .40, .60),
               scene: PhotoScene.portrait),
         ]),
         analysisInterval: Duration.zero,
@@ -281,7 +281,7 @@ void main() {
     await frameAt(800);
     // Subject is now under the centre reticle; the ball is inside the ring.
     expect(controller.state.ringRect!.center.dx, closeTo(.5, .001));
-    expect(controller.state.ringRect!.center.dy, closeTo(.618, .001));
+    expect(controller.state.ringRect!.center.dy, closeTo(.5, .001));
     expect(controller.state.alignment!.withinRing, isTrue);
     expect(controller.state.alignment!.direction, GuidanceDirection.none);
 
@@ -294,10 +294,10 @@ void main() {
       () async {
     DateTime clock = DateTime(2026);
     const VisionDetection portrait = VisionDetection(
-        subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+        subjectRect: Rect.fromLTWH(.30, .20, .40, .60),
         scene: PhotoScene.portrait);
     const VisionDetection food = VisionDetection(
-        subjectRect: Rect.fromLTWH(.30, .318, .40, .60),
+        subjectRect: Rect.fromLTWH(.30, .20, .40, .60),
         scene: PhotoScene.food);
     final CameraGuidanceController controller = CameraGuidanceController(
         visionEngine: _SequenceVisionEngine(

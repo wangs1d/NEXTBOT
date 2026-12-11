@@ -37,16 +37,18 @@ class CameraCoachCard extends StatelessWidget {
         ? state.errorMessage ?? "需要相机权限"
         : state.status == CameraGuidanceStatus.completed
             ? "本组拍摄已完成"
-            : state.zoomAdjusting
-                ? "正在自动调整取景"
-                : ready
-                    ? "就是现在，按快门"
-                    : hint ??
-                        (holding
-                            ? "小球进环了，保持住"
-                            : tracked
-                                ? "正在确认目标…"
-                                : "移动手机，寻找彩色圆环");
+            : ready
+                ? "就是现在，按快门"
+                : state.zoomCapped
+                    ? "再靠近一点，让主体填满取景框"
+                    : state.zoomAdjusting
+                        ? "正在自动调整取景"
+                        : hint ??
+                            (holding
+                                ? "小球进环了，保持住"
+                                : tracked
+                                    ? "正在确认目标…"
+                                    : "移动手机，寻找彩色圆环");
 
     final IconData icon = unavailable
         ? Icons.no_photography_outlined
@@ -54,9 +56,11 @@ class CameraCoachCard extends StatelessWidget {
             ? Icons.done_all_rounded
             : ready
                 ? Icons.check_rounded
-                : state.zoomAdjusting
-                    ? Icons.zoom_in_rounded
-                    : switch (state.alignment?.direction) {
+                : state.zoomCapped
+                    ? Icons.directions_walk_rounded
+                    : state.zoomAdjusting
+                        ? Icons.zoom_in_rounded
+                        : switch (state.alignment?.direction) {
                         GuidanceDirection.left => Icons.west_rounded,
                         GuidanceDirection.right => Icons.east_rounded,
                         GuidanceDirection.up => Icons.north_rounded,

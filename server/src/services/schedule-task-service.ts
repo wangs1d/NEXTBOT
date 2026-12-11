@@ -712,29 +712,40 @@ export class ScheduleTaskService {
   /**
    * 行程视图（手机端/桌面端日程渲染用）：任务本体 + 窗口内每一次触发时刻（ISO）。
    *
+   * 窗口内的实例**全部**返回，包括已经过去/已经响过的那些（2026-12-11 定调：
+   * 到点后卡片不该被删除，只划掉）。重复提醒与一次性提醒同口径——日程是「今天
+   * 发生过什么」的记录，不是待办队列，时间过了不能从当天页消失。
+   *
+   * `firedOccurrences` 给出其中已经触发过的子集：服务端没有逐次完成状态，以
+   * `lastRunAt`（最近一次真实触发时刻）为界，不晚于它的实例都算已响。
+   *
    * 返回浅拷贝，绝不把 occurrences 写回 byTaskId 里的记录——否则 persist() 会把
    * 派生字段落盘，污染存储与幂等签名。单次任务固定给一条（已完成看 lastRunAt）。
    */
   listTaskViewsBySession(
     sessionId: string,
     range?: { from?: string; to?: string },
-  ): Array<ScheduleTaskRecord & { occurrences: string[] }> {
+  ): Array<ScheduleTaskRecord & { occurrences: string[]; firedOccurrences: string[] }> {
     const now = this.now().getTime();
     const from = range?.from ? new Date(range.from).getTime() : now;
     const to = range?.to ? new Date(range.to).getTime() : now + 7 * 24 * 60 * 60 * 1000;
-    // 周期实例只渲染「还没到点」的那些：服务端没有逐次完成状态，把今早已经过去的
-    // 那一跳画成未完成待办会误导。窗口整体在过去（历史查询）时仍按 from 展开。
-    const expandFrom = to < now ? from : Math.max(from, now);
     return this.listTasksBySession(sessionId, range).map((task) => {
       const recurring = task.recurrence !== "none" || !!task.cronExpression?.trim();
       const occurrences = recurring
-        ? this.occurrenceTimesInRange(task, expandFrom, to).map((ms) => new Date(ms).toISOString())
+        ? this.occurrenceTimesInRange(task, from, to).map((ms) => new Date(ms).toISOString())
         : [
             task.status === "completed"
               ? (task.lastRunAt ?? task.runAt)
               : (task.nextRunAt ?? task.runAt),
           ];
-      return { ...task, occurrences };
+      const lastRunMs = Date.parse(task.lastRunAt ?? "");
+      const firedOccurrences = Number.isFinite(lastRunMs)
+        ? occurrences.filter((iso) => {
+            const at = Date.parse(iso);
+            return Number.isFinite(at) && at <= lastRunMs;
+          })
+        : [];
+      return { ...task, occurrences, firedOccurrences };
     });
   }
 

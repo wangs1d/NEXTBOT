@@ -492,7 +492,7 @@ ${input.recentHistory.length > 0 ? input.recentHistory.join("\n") : "(暂无历�
 - http.request {url, method?, headers?, body?, timeoutMs?}: **通用 HTTP 客户端**(GET/POST/PUT/DELETE 等),带 SSRF 防护。调外部 API/Webhook 用此工具
 - info.inspect_webpage {url}: 巡检网页,返回链接列表(便于继续导航)
 - info.navigate_site {startUrl, goalKeywords?}: 同站多页 BFS 爬取
-- weather.get_local {latitude?, longitude?, city?, days?, focus?}: 获取天气与穿衣建议（服务端按对话原话自动判定查哪天、回执只含那天；days=预报天数 1-16 仅主动任务无原话且要多日时传，缺省单日；focus='today'/'tomorrow' 同理为可选兜底）
+- weather.get_local {place?, city?, latitude?, longitude?, days?, focus?}: 获取天气与穿衣建议（place=任务里点名的地点：城市/区县/商场/小区/景点都行，按该地点查天气，不拿定位顶替；city 仅同名地点消歧；只有完全没提地点时才省略 place 走真实定位。服务端按对话原话自动判定查哪天、回执只含那天；days=预报天数 1-16 仅主动任务无原话且要多日时传，缺省单日；focus='today'/'tomorrow' 同理为可选兜底）
 
 ## 浏览器任务(浏览器子 Agent 执行)
 当任务需要"在网页上操作"(登录态/点按钮/填表单/翻页/动态渲染)时用一个工具:

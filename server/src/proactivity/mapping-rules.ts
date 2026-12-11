@@ -4,13 +4,16 @@
 // 世界状态板（分层"现在"），状态条件命中 → 模板直出正文（voice-templates，
 // 零 LLM）→ 产出事件交仲裁层。加场景=在 buildBoardRules 数组里加一行，不改执行器。
 //
+// 2026-12-11：规则只读状态板，不再消费 RuleServices（最后一个消费点 recallMemory
+// 已移除）。数据源装配保留在 module-factory，供 AgentPulse 聚合复用。
+//
 // 规则来源：原 builtin-evaluators 确定性场景整体迁移（语义一一对应，
 // 数据源从"信号缓冲窗口"换成"状态板字段"）：
 //   meeting_soon / digest_beat / goal_ready / sleep_boundary
 //   （away_return / work_marathon / unread_burst / spend_alert 已于 2026-11-19
 //    按用户拍板整体下线，见 proactivity/module.ts 的模块层说明；
 //    morning_brief 晨报已随早安卡下线删除，2026-12-02）
-import type { BoardRule, RuleServices } from "./mapping-executor.js";
+import type { BoardRule } from "./mapping-executor.js";
 
 type BoardView = Parameters<BoardRule["eval"]>[0]["board"];
 
@@ -27,7 +30,7 @@ type NextEvent = { title: string; runAt: number; updatedAt: number };
  * 构建全部映射规则。services 全部可选——缺哪个数据源就自动跳过对应段，
  * 系统在最小依赖下也能运行（真实使用的鲁棒性要求）。
  */
-export function buildBoardRules(services: RuleServices): BoardRule[] {
+export function buildBoardRules(): BoardRule[] {
   return [
     // 1. meeting_soon：临近日程双提前量（60min normal / 15min alert）
     {
@@ -52,7 +55,6 @@ export function buildBoardRules(services: RuleServices): BoardRule[] {
         const earlyMin = 60;
         if (min <= briefMin && !announced.has(`brief:${next.runAt}`)) {
           announced.set(`brief:${next.runAt}`, Date.now());
-          const memoryLines = services.recallMemory ? await services.recallMemory(ctx.actorId, title, 2) : [];
           out.push({
             kind: "meeting_soon",
             urgency: "alert",
@@ -61,8 +63,11 @@ export function buildBoardRules(services: RuleServices): BoardRule[] {
             tier: "must",
             importance: "high",
             title: `「${title}」${min} 分钟后开始`,
-            // 相关记忆作为素材喂 LLM 话术层（body 留空 → 管道 speak 兜底）
-            summary: memoryLines.length ? `相关记忆：${memoryLines.join("；")}` : "",
+            // summary 在无成稿时会直接作为离线推送正文发给用户（attemptOfflinePush /
+            // 灰区补推都用 `directText ?? summary`），所以这里只能写用户能看的话。
+            // 长期记忆曾以「相关记忆：…」塞进 summary，被原样弹到用户手机上（2026-12 实证）；
+            // 记忆背景由评审/话术层按权威记忆自行召回，不再借这条素材字段透传。
+            summary: `「${title}」${min} 分钟后开始。`,
             body: "",
             dedupKey: `meeting_brief:${next.runAt}`,
             salience: "high",

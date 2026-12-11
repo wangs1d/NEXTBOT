@@ -253,6 +253,52 @@ void main() {
     expect(find.text("1 件安排"), findsOneWidget);
   });
 
+  testWidgets("重复提醒到点后保留当天卡片并划线,未来实例不受影响", (WidgetTester tester) async {
+    // 2026-12-11 定调：重复提醒与一次性提醒同口径——时间过了不删卡片，只划线。
+    final DateTime now = DateTime(2026, 5, 20, 8, 30);
+    final DateTime todayAt = DateTime(2026, 5, 20, 8, 0);
+    final DateTime tomorrowAt = DateTime(2026, 5, 21, 7, 0);
+    await tester.pumpWidget(_wrap(
+      <Map<String, dynamic>>[
+        <String, dynamic>{
+          "taskId": "swim",
+          "shortTitle": "去游泳",
+          "runAt": _isoAt(todayAt),
+          "nextRunAt": _isoAt(tomorrowAt),
+          "lastRunAt": _isoAt(todayAt.add(const Duration(minutes: 1))),
+          "recurrence": "daily",
+          "status": "active",
+          "occurrences": <String>[
+            _isoAt(todayAt),
+            _isoAt(tomorrowAt),
+          ],
+          "firedOccurrences": <String>[
+            _isoAt(todayAt),
+          ],
+        },
+      ],
+      now: () => now,
+    ));
+    await tester.pumpAndSettle();
+
+    // 今天这一跳已经响过：卡片仍在，标题划线 + 对勾
+    expect(find.text("去游泳"), findsOneWidget);
+    expect(find.text("08:00"), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsOneWidget);
+    final Text title = tester.widget<Text>(find.text("去游泳"));
+    expect(title.style?.decoration, TextDecoration.lineThrough);
+    expect(find.text("1 件安排"), findsOneWidget);
+    // 已经响过的不再是「下一件」
+    expect(find.text("下一件"), findsNothing);
+
+    // 明天那一跳照常是未完成待办
+    await tester.tap(find.text(tomorrowAt.day.toString()));
+    await tester.pumpAndSettle();
+    expect(find.text("去游泳"), findsOneWidget);
+    expect(find.text("07:00"), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsNothing);
+  });
+
   testWidgets("refresh() 重拉:保活页在数据源变化后经外部触发拿到新条目", (WidgetTester tester) async {
     final DateTime now = DateTime.now();
     final DateTime todayAt = DateTime(now.year, now.month, now.day, 10, 0);

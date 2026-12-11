@@ -176,7 +176,10 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// The film look applied to the live preview and baked into the shot.
   FilmLook _look = FilmLooks.natural;
   double _lookStrength = 0.75;
-  double _lookPivot = 0.5;
+  /// 实时调色用的亮度基准。它每 200ms 左右就会变一次，但只影响预览的
+  /// 颜色矩阵，所以放在 ValueNotifier 里，让预览子树自己重建，而不是整页
+  /// setState（那会把相机预览、取景覆盖层一起卷进来重画）。
+  final ValueNotifier<double> _lookPivot = ValueNotifier<double>(0.5);
   bool _lookChosen = false;
   LookRecommendation? _recommendation;
   Timer? _bubbleTimer;
@@ -213,7 +216,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   PhotoAnalysis get _liveAnalysis {
     final SceneSignals? signals = _guidance.state.detection?.sceneSignals;
     return PhotoAnalysis(
-      brightness: _lookPivot,
+      brightness: _lookPivot.value,
       contrast: signals?.contrast ?? 0.2,
       saturation: signals?.saturation ?? 0.3,
       warmth: signals?.warmth ?? 0,
@@ -236,7 +239,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     return LookSnapshot(
       look: _look,
       adjustments: scaled,
-      pivot: _lookPivot,
+      pivot: _lookPivot.value,
       settings: FilmRenderSettings.fromLook(_look),
     );
   }
@@ -618,24 +621,33 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     if (!mounted || _camera == null || _capturing || _zoomBusy) return;
     final CameraGuidanceState state = _guidance.state;
     if (!_guidance.isActivelyGuiding || !_canZoom || _showFilmDrawer) {
+      _guidance.setZoomAdjusting(false);
       return;
     }
     final GuideAnchor? anchor = state.anchor;
-    if (anchor == null) return;
-    // The step budget belongs to one framing target. It is re-armed exactly
-    // when the scene, the step or the anchor epoch changes — never on a
-    // dropped frame, a stale tick or a drawer open.
+    if (anchor == null) {
+      _guidance.setZoomAdjusting(false);
+      return;
+    }
+    // The budget belongs to one framing target. It is re-armed exactly when
+    // the scene, the step or the anchor epoch changes — never on a dropped
+    // frame, a stale tick or a drawer open.
     final String key =
         "${state.sceneType.name}|${state.stepIndex}|${anchor.epoch}";
     if (key != _zoomKey) {
       _zoomKey = key;
       _zoomConvergence.reset();
+      _guidance.setZoomCapped(false);
     }
     // A detection gap is not a new framing: stop nudging, keep the lock.
-    if (!state.trackingFresh || state.stale) return;
+    if (!state.trackingFresh || state.stale) {
+      _guidance.setZoomAdjusting(false);
+      return;
+    }
     // Once the shot is locked, the focal length stays where it is.
     if (state.phase == GuidePhase.locked ||
         state.phase == GuidePhase.recognizing) {
+      _guidance.setZoomAdjusting(false);
       return;
     }
     // A deliberate pinch wins for a few seconds; the camera only takes the
@@ -643,25 +655,19 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     final DateTime now = DateTime.now();
     if (_manualZoomAt != null &&
         now.difference(_manualZoomAt!) < const Duration(seconds: 3)) {
+      _guidance.setZoomAdjusting(false);
       return;
     }
     final Rect? subject = state.detection?.subjectRect;
-    if (subject != null) {
-      final double fill = math.max(
-        subject.height / anchor.frameRect.height,
-        subject.width / anchor.frameRect.width,
-      );
-      // A finished round may re-arm once the user walked closer or stepped
-      // back far enough; a mild wobble never restarts the lens.
-      if (_zoomConvergence.finished &&
-          !_zoomConvergence.shouldRestart(fill: fill, now: now)) {
-        return;
-      }
-    } else if (_zoomConvergence.finished) {
+    final double? fill = AutoFrame.fillRatio(subject, anchor.frameRect);
+    // Feed the loop the measurement first: it decides whether the last
+    // command has landed yet and whether the lens is finally settled.
+    _zoomConvergence.observe(fill, now);
+    if (_zoomConvergence.converged) {
+      _guidance.setZoomAdjusting(false);
       return;
     }
-    final double? budget = _zoomConvergence.stepBudget(now);
-    if (budget == null) return;
+    if (!_zoomConvergence.ready(now)) return;
     final double? next = AutoFrame.nextZoom(
       scene: state.sceneType,
       subject: subject,
@@ -670,10 +676,23 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       current: _zoom,
       min: _minZoom,
       max: _maxZoom,
-      coarse: _zoomConvergence.isFirstStep,
     );
-    if (next == null || (next - _zoom).abs() < 0.02) return;
+    if (next == null) {
+      // 镜头已经推到自动变焦上限，框却还是空的：这一步变焦真的做不到，
+      // 继续发命令只是让画面反复抽动，改为让用户自己走近。
+      final double ceiling = math.min(_maxZoom, AutoFrame.maxAutoZoom);
+      final bool capped = subject != null &&
+          fill != null &&
+          (subject.center - anchor.center).distance <= 0.30 &&
+          (fill - 1).abs() > AutoFrame.deadbandRatio &&
+          _zoom >= ceiling - 0.02;
+      _guidance.setZoomAdjusting(false);
+      _guidance.setZoomCapped(capped);
+      return;
+    }
     _zoomConvergence.markCommand(now);
+    _guidance.setZoomCapped(false);
+    _guidance.setZoomAdjusting(true);
     await _setZoom(next, automatic: true);
   }
 
@@ -902,8 +921,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// camera preview every frame would fight the image stream.
   void _syncLookPreview(CameraGuidanceState state, DateTime now) {
     final double brightness =
-        state.detection?.sceneSignals?.brightness ?? _lookPivot;
-    if ((brightness - _lookPivot).abs() < 0.02 &&
+        state.detection?.sceneSignals?.brightness ?? _lookPivot.value;
+    if ((brightness - _lookPivot.value).abs() < 0.02 &&
         (_lastLookUpdate == null ||
             now.difference(_lastLookUpdate!) <
                 const Duration(milliseconds: 220))) {
@@ -914,7 +933,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
       return;
     }
     _lastLookUpdate = now;
-    setState(() => _lookPivot = brightness.clamp(0.05, 0.95));
+    _lookPivot.value = brightness.clamp(0.05, 0.95);
   }
 
   /// One bubble per scene, only while the user has not picked a stock by hand.
@@ -1179,26 +1198,34 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// capture pipeline will use, so the saved photo matches this frame.
   Widget _buildFilteredPreview(FlutterCameraController camera) {
     final Widget preview = RepaintBoundary(child: camera.buildPreview());
-    final LookSnapshot snapshot = _lookSnapshot;
-    if (snapshot.isIdentity) return preview;
-    final Widget graded = ColorFiltered(
-      colorFilter: ColorFilter.matrix(snapshot.previewMatrix),
+    // 只让这一小块跟着亮度基准重建：相机画面本身作为 child 原样复用。
+    return ValueListenableBuilder<double>(
+      valueListenable: _lookPivot,
       child: preview,
-    );
-    final FilmRenderSettings settings = snapshot.settings;
-    if (settings.grain <= 0 && settings.vignette <= 0) return graded;
-    return Stack(
-      fit: StackFit.expand,
-      children: <Widget>[
-        graded,
-        if (settings.grain > 0)
-          _GrainOverlay(
-            intensity: settings.grain,
-            seed: _look.id.hashCode,
-          ),
-        if (settings.vignette > 0)
-          _VignetteOverlay(strength: settings.vignette),
-      ],
+      builder: (_, __, Widget? child) {
+        final Widget source = child ?? preview;
+        final LookSnapshot snapshot = _lookSnapshot;
+        if (snapshot.isIdentity) return source;
+        final Widget graded = ColorFiltered(
+          colorFilter: ColorFilter.matrix(snapshot.previewMatrix),
+          child: source,
+        );
+        final FilmRenderSettings settings = snapshot.settings;
+        if (settings.grain <= 0 && settings.vignette <= 0) return graded;
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            graded,
+            if (settings.grain > 0)
+              _GrainOverlay(
+                intensity: settings.grain,
+                seed: _look.id.hashCode,
+              ),
+            if (settings.vignette > 0)
+              _VignetteOverlay(strength: settings.vignette),
+          ],
+        );
+      },
     );
   }
 
@@ -1975,6 +2002,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     unawaited(_rollSubscription?.cancel());
     unawaited(_motionSubscription?.cancel());
     _horizon.dispose();
+    _lookPivot.dispose();
     _guidance
       ..removeListener(_onGuidanceChanged)
       ..dispose();

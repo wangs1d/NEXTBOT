@@ -58,8 +58,12 @@ export type PulseAggregate = {
   tasks: PulseTask[];
   /** 未读消息发送者（MessageHub unreadCount>0 的对端） */
   unread: string[];
+  /** 未读事实身份（2026-12-11）：会话 + 来信时刻，供批次按事实去重（不再用日期桶） */
+  unreadFacts?: Array<{ name: string; at: number; conversationId: string }>;
   /** 预执行就绪的目标（答应过用户的事有结果了） */
   goals: string[];
+  /** 就绪目标事实身份（goalId + 版本），供批次按事实去重 */
+  goalFacts?: Array<{ id?: string; version?: string | number; title: string; body: string }>;
   /** 用户关注话题行 */
   interests: string[];
   /** 进行中目标的一句话上下文（感知 → 目标桥） */

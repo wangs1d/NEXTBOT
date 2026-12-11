@@ -20,6 +20,8 @@ import type { ProactiveProposal } from "./pipeline-types.js";
 import type { SpokenLedger } from "./spoken-ledger.js";
 import type { TopicState, TopicStore } from "./topic-store.js";
 import { createHash } from "node:crypto";
+import { isMaterialAsBody } from "./user-facing-text.js";
+import type { MessageOutbox, OutboxChannel } from "./message-outbox.js";
 
 /** 出口判定结果：一条提案此刻该「说」「等」「只记成想法」还是「丢掉」 */
 export type GateResult =
@@ -46,6 +48,11 @@ export type OutboundBrokerDeps = {
   topics: TopicStore;
   spoken: SpokenLedger;
   now: () => number;
+  /**
+   * 消息 outbox（2026-12-11）：先持久化消息行，再通知。未注入 = 回退旧行为
+   * （单测/老装配仍可跑，但生产必须注入）。
+   */
+  outbox?: MessageOutbox;
   /** 投递到在线设备（WS fan-out / 对话气泡）；失败 ok=false */
   deliverWs: (p: ProactiveProposal, text: string) => { ok: boolean; deliveryId?: string };
   /** 该 actor 有没有手机推送通道（决定「没送到」是补推还是直接挂起） */
@@ -128,6 +135,11 @@ export class OutboundBroker {
    */
   commit(p: ProactiveProposal, text: string): BrokerCommitResult {
     const body = String(text ?? "").trim();
+    // 事实/表达分离的最后一道闸：没有 directText 却把 summary 当正文送进来，
+    // 说明上游还在用「内部材料当话术」。宁可不发，也不把系统态素材弹给用户。
+    if (isMaterialAsBody(p, body)) {
+      return { ok: false, landed: true, reason: "material_not_rendered" };
+    }
     const g = this.gate(p, body);
     if (g.action === "drop") return { ok: false, landed: true, reason: g.reason, topicId: g.topic.topicId };
     if (g.action === "idea") {
@@ -137,14 +149,37 @@ export class OutboundBroker {
     if (g.action === "defer") return { ok: false, landed: false, reason: g.reason, topicId: g.topic.topicId };
 
     const { messageId, topic } = g;
-    const sent = this.deps.deliverWs(p, body);
+    // I1：先落消息行，再通知。通道拿到的正文就是这条消息的冻结文本。
+    const record = this.deps.outbox?.record({
+      messageId,
+      actorId: p.actorId,
+      topicId: topic.topicId,
+      kind: p.kind,
+      title: p.title,
+      text: body,
+      importance: p.importance,
+      proposalId: p.proposalId,
+      channel: "in_app",
+      createdAt: this.deps.now(),
+      ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+    });
+    const frozenBody = record?.text ?? body;
+    const sent = this.deps.deliverWs(p, frozenBody);
     if (!sent.ok && !this.deps.hasPushChannel(p.actorId)) {
       // 没有任何通道：不落幽灵历史（否则用户回来看到一条自己从没被通知过的消息）
       return { ok: false, landed: false, reason: "no_channel", messageId, topicId: topic.topicId };
     }
     // A configured push channel is not a receipt. A failed push must remain
     // retryable and must not create spoken/history records.
-    if (sent.ok) this.markCommitted(p, body, messageId, topic);
+    if (sent.ok) {
+      this.deps.outbox?.markDelivered(messageId, {
+        channel: "in_app",
+        ...(sent.deliveryId ? { deliveryId: sent.deliveryId } : {}),
+      });
+      this.markCommitted(p, frozenBody, messageId, topic);
+    } else {
+      this.deps.outbox?.markAttempt(messageId, "in_app", sent.deliveryId, "ws_unavailable");
+    }
     return {
       ok: sent.ok,
       landed: true,
@@ -156,14 +191,65 @@ export class OutboundBroker {
     };
   }
 
+  /**
+   * 给即将走系统推送的提案落消息行（I1）。返回冻结后的正文与身份；
+   * 推送通道必须用返回的 text，而不是再从 proposal 拼一次。
+   */
+  ensureMessage(
+    p: ProactiveProposal,
+    text: string,
+    channel: OutboxChannel,
+  ): { messageId: string; topicId: string; text: string } {
+    const body = String(text ?? "").trim();
+    const topic = this.resolveTopic(p, body);
+    const messageId = this.messageIdOf(p, body, topic.topicId);
+    const record = this.deps.outbox?.record({
+      messageId,
+      actorId: p.actorId,
+      topicId: topic.topicId,
+      kind: p.kind,
+      title: p.title,
+      text: body,
+      importance: p.importance,
+      proposalId: p.proposalId,
+      channel,
+      createdAt: this.deps.now(),
+      ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+    });
+    return { messageId, topicId: topic.topicId, text: record?.text ?? body };
+  }
+
+  /** 推送失败：记一次通道尝试（正文保持冻结，重试不换说法）。 */
+  notePushAttempt(p: ProactiveProposal, text: string, deliveryId: string, error: string): void {
+    const topic = this.resolveTopic(p, String(text ?? "").trim());
+    const messageId = this.messageIdOf(p, String(text ?? "").trim(), topic.topicId);
+    this.deps.outbox?.markAttempt(messageId, "mobile_push", deliveryId, error);
+  }
+
   /** 离线推送成功后的补记（与 commit 同一套账；已记过则只补通道侧事实） */
   markDelivered(p: ProactiveProposal, text: string): { messageId: string; topicId: string } {
     const body = String(text ?? "").trim();
     const topic = this.resolveTopic(p, body);
     const messageId = this.messageIdOf(p, body, topic.topicId);
-    const seen = this.deps.spoken.hasSpoken(p.actorId, messageId, body, this.deps.now(), undefined, topic.topicId);
+    if (isMaterialAsBody(p, body)) return { messageId, topicId: topic.topicId };
+    const record = this.deps.outbox?.record({
+      messageId,
+      actorId: p.actorId,
+      topicId: topic.topicId,
+      kind: p.kind,
+      title: p.title,
+      text: body,
+      importance: p.importance,
+      proposalId: p.proposalId,
+      channel: "mobile_push",
+      createdAt: this.deps.now(),
+      ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+    });
+    const frozenBody = record?.text ?? body;
+    this.deps.outbox?.markDelivered(messageId, { channel: "mobile_push" });
+    const seen = this.deps.spoken.hasSpoken(p.actorId, messageId, frozenBody, this.deps.now(), undefined, topic.topicId);
     if (!(seen.spoken && seen.reason === "same_key")) {
-      this.markCommitted(p, body, messageId, topic);
+      this.markCommitted(p, frozenBody, messageId, topic);
     }
     return { messageId, topicId: topic.topicId };
   }

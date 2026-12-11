@@ -141,11 +141,11 @@ test("ScheduleSensor: 标题为空/占位词不产出 undefined 信号，回退�
 
 // ─── L2 状态板 + 映射规则 ───
 
-function makeExecutor(clock: MockClock, services: Record<string, unknown> = {}, ruleId?: string) {
+function makeExecutor(clock: MockClock, ruleId?: string) {
   const board = new WorldBoard({ nowFn: () => clock.t });
   const executor = new MappingExecutor({
     board,
-    rules: buildBoardRules(services).filter((r) => !ruleId || r.id === ruleId),
+    rules: buildBoardRules().filter((r) => !ruleId || r.id === ruleId),
     defaultActorId: () => "user-1",
     nowFn: () => clock.t,
     tickIntervalMs: 60_000,
@@ -170,9 +170,7 @@ test("映射规则: 传感信号入板（桥接映射）——meeting/unread/goa
   const board = new WorldBoard({ nowFn: () => clock.t });
   const executor = new MappingExecutor({
     board,
-    rules: buildBoardRules({
-      listTodayTasks: () => [{ title: "周会", runAt: clock.t + 10 * 60_000 }],
-    }),
+    rules: buildBoardRules(),
     defaultActorId: () => "user-1",
     nowFn: () => clock.t,
   });
@@ -368,9 +366,6 @@ test("仲裁: 低成本直投 / 高成本挂起 / pause 后放行", () => {
 test("映射规则状态持久化: 去重指纹跨实例恢复（重启不重发回归）", async () => {
   const clock = new MockClock(MockClock.localAt(10, 0));
   const dir = tmpDir();
-  const services = {
-    listTodayTasks: () => [{ title: "周会", runAt: clock.t + 10 * 60_000 }],
-  };
   const mk = () => {
     const board = new WorldBoard({ dataPath: dir, nowFn: () => clock.t });
     board.ingestSignal(
@@ -379,7 +374,7 @@ test("映射规则状态持久化: 去重指纹跨实例恢复（重启不重发
     );
     const executor = new MappingExecutor({
       board,
-      rules: buildBoardRules(services).filter((r) => r.id === "meeting_soon"),
+      rules: buildBoardRules().filter((r) => r.id === "meeting_soon"),
       defaultActorId: () => "user-1",
       dataPath: dir,
       nowFn: () => clock.t,

@@ -4098,7 +4098,14 @@ bool looksLikeTravelPlanningIntent(String raw) {
   final bool plannerVerb = RegExp(
     r"规划|计划|攻略|行程|路线|安排|排一?下|排个|制定|定制",
   ).hasMatch(s);
-  if (!plannerVerb) return false;
+  // 「我想去X玩4天，要靠海/泳池/浮潜」这类开放出行意图：没有「规划/安排」
+  // 动词，但带了天数或明确诉求，同样属于规划——此前一律落到 Agent，Agent
+  // 不主动调种草工具时，手机端永远看不到「挑一挑」卡片（2026-12-11 反馈）。
+  final bool openIntent =
+      RegExp(r"(想|要|准备|打算)去[\u4e00-\u9fa5]{1,10}(玩|旅游|旅行|度假)").hasMatch(s) &&
+      (RegExp(r"[一二三四五六七八九十两\d]+\s*[天日]").hasMatch(s) ||
+          RegExp(r"靠海|海景|泳池|浮潜|潜水|亲子|美食|预算|酒店|民宿|出片|打卡").hasMatch(s));
+  if (!plannerVerb && !openIntent) return false;
   return RegExp(
     r"旅游|旅行|出游|出行|出去玩|自驾|景点|景区|"
     r"去[\u4e00-\u9fa5]{1,10}(玩|旅游|旅行)|"

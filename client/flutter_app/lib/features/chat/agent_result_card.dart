@@ -25,6 +25,7 @@ import "media_gallery.dart";
 import "reminder_confirm_card.dart";
 import "ride_hailing_card.dart";
 import "travel_guide_select_card.dart";
+import "travel_flight_card.dart";
 import "media_thumbnail.dart";
 
 /// extra 里的 Map → 客户端统一的 `Map<String, dynamic>`（键一律字符串）。
@@ -147,6 +148,14 @@ class AgentResultCard extends StatelessWidget {
           // 同旅游家族做 oss 纵深防御闸。
           if (ApiConfig.isOssEdition) return const SizedBox.shrink();
           return TravelGuideSelectCard(
+            data: data,
+            cs: cs,
+            onUserAction: onUserAction,
+          );
+        case "travel_flight":
+          // 航班卡（travel_booking.search 机票结果）：航司/时刻/票价/预订链接。
+          if (ApiConfig.isOssEdition) return const SizedBox.shrink();
+          return TravelFlightCard(
             data: data,
             cs: cs,
             onUserAction: onUserAction,

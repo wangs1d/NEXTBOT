@@ -432,6 +432,51 @@ test("listTaskViewsBySession expands every occurrence in window (cron except Mon
   }
 });
 
+/**
+ * 2026-12-11 定调：重复提醒与一次性提醒同口径——窗口内的实例全部返回（含已经过去
+ * 的那一跳），已经响过的用 firedOccurrences 标出，客户端据此划线而不是把卡片删掉。
+ */
+test("listTaskViewsBySession 保留已经过去的实例，并用 firedOccurrences 标出已响", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-views-fired-"));
+  // 可推进的时钟：本地 2026-05-20 06:00 建钟、07:01 触发
+  let nowMs = new Date("2026-05-19T22:00:00.000Z").getTime();
+  const service = new ScheduleTaskService({
+    now: () => new Date(nowMs),
+    persistPath: join(dir, "schedule-tasks.json"),
+  });
+  try {
+    const task = await service.createTask({
+      sessionId: "s-fired",
+      description: "去游泳",
+      shortTitle: "去游泳",
+      kind: "reminder",
+      reminderMessage: "该去游泳啦",
+      runAt: "2026-05-20T07:00:00",
+      recurrence: "daily",
+      timezone: "Asia/Shanghai",
+      source: "manual",
+    });
+    assert.equal(task.nextRunAt, "2026-05-19T23:00:00.000Z");
+
+    nowMs = new Date("2026-05-19T23:01:00.000Z").getTime();
+    await service.triggerNow(task.taskId);
+
+    const from = new Date("2026-05-19T16:00:00.000Z"); // 本地 5/20 00:00
+    const to = new Date(from.getTime() + 3 * 86_400_000);
+    const view = service.listTaskViewsBySession("s-fired", {
+      from: from.toISOString(),
+      to: to.toISOString(),
+    })[0]!;
+    // 今天已经响过的那一跳仍在窗口里（不因时间过去被删）
+    assert.equal(view.occurrences.includes("2026-05-19T23:00:00.000Z"), true);
+    assert.deepEqual(view.firedOccurrences, ["2026-05-19T23:00:00.000Z"]);
+    // 之后那一跳还没响，不能标成已完成
+    assert.equal(view.firedOccurrences.includes("2026-05-20T23:00:00.000Z"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("updateTask 写入占位词不覆盖原展示文案", async () => {
   await withTempScheduleFile(async (service) => {
     const task = await service.createTask({

@@ -1,7 +1,6 @@
 import "dart:async";
 
 import "package:camera/camera.dart";
-import "package:flutter/foundation.dart";
 import "package:flutter/painting.dart";
 import "package:mediapipe_vision/mediapipe_vision.dart";
 
@@ -105,19 +104,18 @@ class MediaPipeVisionEngine implements RealtimeVisionEngine {
       resetObservations();
     }
     final int generation = _generation;
-    final FramePixels? pixels = await compute(
-        convertCameraFrame,
-        FrameInput(
-          width: frame.width,
-          height: frame.height,
-          rotation: rotation,
-          planes: frame.planes.map((Plane p) => p.bytes).toList(),
-          rowStrides: frame.planes.map((Plane p) => p.bytesPerRow).toList(),
-          pixelStrides: frame.planes
-              .map((Plane p) =>
-                  p.bytesPerPixel ?? (frame.planes.length == 1 ? 4 : 1))
-              .toList(),
-        ));
+    final FramePixels? pixels =
+        await FramePixelsWorker.instance.convert(FrameInput(
+      width: frame.width,
+      height: frame.height,
+      rotation: rotation,
+      planes: frame.planes.map((Plane p) => p.bytes).toList(),
+      rowStrides: frame.planes.map((Plane p) => p.bytesPerRow).toList(),
+      pixelStrides: frame.planes
+          .map((Plane p) =>
+              p.bytesPerPixel ?? (frame.planes.length == 1 ? 4 : 1))
+          .toList(),
+    ));
     if (pixels == null || _disposed || generation != _generation) {
       return VisionDetection.lost;
     }

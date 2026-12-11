@@ -12,8 +12,7 @@
 //   · layer.start() / layer.stop()：生命周期
 //
 // 仍在 bootstrap 的部分（后续步骤再收）：worldBoard 构造与清板、传感器桥接、
-// agentPulse、触发器/分支/定时服务。数据源读的 weatherLineByActor / 晚绑定 ref
-// 也由 bootstrap 注入（它们有各自的写入方）。
+// agentPulse、触发器/分支/定时服务。晚绑定 ref 由 bootstrap 注入（它们有各自的写入方）。
 
 import { join } from "node:path";
 import type { MappingExecutor, RuleServices } from "./mapping-executor.js";
@@ -34,7 +33,6 @@ import type { ProactivityHub } from "./proactivity-hub.js";
 import type { WorldBoard } from "./world-board.js";
 import type { GoalBoard } from "./goal-board.js";
 import type { InterestWatcher } from "./interest-watcher.js";
-import type { BrainCenter } from "../brain/brain-center.js";
 import type { ScheduleTaskService } from "../services/schedule-task-service.js";
 import type { MessageHubService } from "../services/message-hub-service.js";
 import type { MessageHubInboundInput } from "../services/message-hub-service.js";
@@ -70,12 +68,9 @@ export interface RulesLayerDeps {
   defaultActorId: () => string | null;
   hub: ProactivityHub;
   scheduleTasks: ScheduleTaskService;
-  /** 天气一行话缓存（bootstrap 的天气轮询写入方持有） */
-  weatherLineByActor: Map<string, string | null>;
   messageHub: MessageHubService;
   goalBoard: GoalBoard;
   interestWatcher: InterestWatcher;
-  brainCenter: BrainCenter | null;
   /** 晚绑定容器（goalPlanner/discovery 在 bootstrap 后段创建后填充） */
   goalSignalBridgeRef: { current: GoalSignalBridge | null };
   discoveryRef: { current: DiscoveryLayer | null };
@@ -107,41 +102,13 @@ export interface ProactivityRulesLayer {
 function buildRuleServices(deps: RulesLayerDeps): RuleServices {
   const {
     scheduleTasks,
-    weatherLineByActor,
     messageHub,
     goalBoard,
     interestWatcher,
-    brainCenter,
     goalSignalBridgeRef,
     discoveryRef,
   } = deps;
   return {
-    // 按 actor 查（2026-10-23 跨账号泄漏根修）：listAllTasks() 是全库，规则按 actor
-    // tick 时会把别人的日程 / eval 账号的任务写进当前用户的明日速览与时间轴。
-    listTodayTasks: (actorId: string) => {
-      if (!actorId) return [];
-      const now = Date.now();
-      const horizon = now + 24 * 3600_000;
-      return scheduleTasks
-        .listTasksBySession(actorId)
-        .filter((t) => t.status !== "cancelled")
-        // 展示名回退统一走 reminder-copy 的清洗口：占位词（undefined/null）视为缺失，
-        // 避免日程信号把「undefined」当成事项喂给评审模型（2026-12-10 根修）。
-        .map((t) => ({
-          title: firstDisplayCopy(t.title, t.shortTitle, t.reminderMessage, t.description) ?? "",
-          runAt: t.nextRunAt ?? t.runAt,
-        }))
-        .filter((t) => {
-          const at = typeof t.runAt === "number" ? t.runAt : Date.parse(String(t.runAt));
-          return Number.isFinite(at) && at > now && at <= horizon;
-        })
-        .sort((a, b) => {
-          const at = (v: { runAt?: number | string }) =>
-            typeof v.runAt === "number" ? v.runAt : Date.parse(String(v.runAt));
-          return at(a) - at(b);
-        })
-        .slice(0, 6);
-    },
     // AgentPulse 材料（2026-11-23）：带 taskId 的今日安排，**含已过点/已完成的
     // 单次任务**——「周会材料过了吗」问的是已经发生的那件事，而单次任务执行后
     // 状态会被自动置 completed（提醒发过了 ≠ 人去了），只查未来任务永远问不到它。
@@ -181,34 +148,46 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
         .sort((a, b) => a.runAt - b.runAt)
         .slice(0, 8);
     },
-    // 天气一行话：按 tick 的 actor 读自己的缓存（全局单值会把 A 的天气说给 B）
-    weatherLine: (actorId: string) => weatherLineByActor.get(actorId) ?? null,
-    // 未读发件人（agent-pulse 审阅拼接）：MessageHub 会话表中该 actor unreadCount>0 的对端
+    // 未读发件人（agent-pulse 审阅拼接）：MessageHub 会话表中该 actor unreadCount>0 的对端。
+    // 只认**今天**还有来信的会话：服务端未读计数不会随用户在原 App 里读完而清零，
+    // 历史未读（如「阿里云计算」）会一直挂着，若不按天截断就会每天被当成新材料重推一遍。
+    // 带上会话 id + 来信时刻：主动评审据此用**事实身份**去重（新来信才是新事实），
+    // 不再用「当天日期」桶——日期桶会让同一条未读每天/每 8 小时重新变成新材料。
     unreadSenders: (actorId: string) => {
       if (!actorId) return [];
       try {
+        const dayStart = new Date();
+        dayStart.setHours(0, 0, 0, 0);
         return messageHub
           .listConversations(actorId, { limit: 20 })
           .filter((c) => c.unreadCount > 0)
-          .map((c) => c.participantName || c.title || String(c.platform))
+          .flatMap((c) => {
+            const at = Date.parse(String(c.lastMessageAt ?? ""));
+            if (!Number.isFinite(at) || at < dayStart.getTime()) return [];
+            return [{
+              name: c.participantName || c.title || String(c.platform),
+              at,
+              conversationId: c.conversationId,
+            }];
+          })
           .slice(0, 5);
       } catch {
         return [];
       }
     },
     readyGoals: (actorId: string) =>
-      goalBoard.readyTray(actorId).map((g) => ({ title: g.title, body: String(g.payload?.body ?? g.title) })),
+      goalBoard.readyTray(actorId).map((g) => ({
+        id: g.goalId,
+        version: g.readyAt ?? g.createdAt,
+        title: g.title,
+        body: String(g.payload?.body ?? g.title),
+      })),
     // 无数据返回空数组，不能回 [""]——空串会被下游当真实数据拼进正文
     // （2026-11-19 根修，agent-pulse 那条路径本就有 trim 过滤）
     interestLines: (actorId: string) => {
       if (!actorId) return [];
       const line = (interestWatcher.listForPrompt(actorId, 3) ?? "").trim();
       return line ? [line] : [];
-    },
-    recallMemory: async (actorId: string, query: string, limit: number) => {
-      if (!brainCenter || !actorId) return [];
-      const result = await brainCenter.recall(actorId, query, { domain: "episodic", limit });
-      return (result?.items ?? []).map((item) => item.content);
     },
     // 感知 → 目标桥（2026-10-10）+ 共享发现层读点（2026-10-19）：两者都晚绑定
     // （goalPlanner / sourceStore 在 bootstrap 后段创建）。规则文案据此从"碎片化场景"升级为
@@ -236,7 +215,7 @@ export function createProactivityRulesLayer(deps: RulesLayerDeps): ProactivityRu
   const services = buildRuleServices(deps);
   const executor: MappingExecutor = new MappingExecutorImpl({
     board: deps.board,
-    rules: buildBoardRules(services),
+    rules: buildBoardRules(),
     defaultActorId: deps.defaultActorId,
     // 规则私有状态 + 事件去重指纹落盘：重启不重发、马拉松计时不清零
     dataPath: deps.dataPath,
@@ -373,6 +352,8 @@ function attachDeliveryLayer(executor: MappingExecutor, deps: DeliveryLayerDeps,
               console.log(`[ArbiterV2] 通话异常（忽略）kind=${event.kind}: ${err}`);
             });
         } else if (proactivePipeline.usesBatchReview && event.importance !== "critical") {
+          // 普通事件交给批次 Agent 统一选题与成稿（intakeProposal 会剥掉 directText）。
+          // 必达事件的离线推送由管道用 title 兜底（用户可见），不再回退 summary。
           submit("");
         } else {
           void (async () => {

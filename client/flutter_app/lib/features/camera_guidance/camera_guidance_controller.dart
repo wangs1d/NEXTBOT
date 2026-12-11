@@ -1,5 +1,4 @@
 import "dart:async";
-import "dart:math" as math;
 
 import "package:camera/camera.dart";
 import "package:flutter/foundation.dart";
@@ -108,6 +107,7 @@ class CameraGuidanceController extends ChangeNotifier {
   double _motion = 0;
   DateTime? _movingSince;
   bool _zoomAdjusting = false;
+  bool _zoomCapped = false;
   int _generation = 0;
   Duration _adaptiveInterval = Duration.zero;
   DateTime? _lastResultAt;
@@ -313,6 +313,13 @@ class CameraGuidanceController extends ChangeNotifier {
         stabilityProgress: 0));
   }
 
+  /// 镜头已经到顶但框还没填满：不再空转变焦，改为让用户走近。
+  void setZoomCapped(bool value) {
+    if (_zoomCapped == value || _disposed) return;
+    _zoomCapped = value;
+    _setState(_state.copyWith(zoomCapped: value));
+  }
+
   void resetTracking() {
     if (_disposed) return;
     _generation++;
@@ -325,6 +332,7 @@ class CameraGuidanceController extends ChangeNotifier {
     _lastResultAt = null;
     _lastAnalyzedAt = null;
     _zoomAdjusting = false;
+    _zoomCapped = false;
     _wasAligned = false;
     _movingSince = null;
     _stale = false;
@@ -840,13 +848,10 @@ class CameraGuidanceController extends ChangeNotifier {
       // The recommended frame is fixed at the anchor; it never follows the
       // subject's per-frame box.
       final Rect? frameRect = _anchor?.frameRect;
-      final double? fillRatio = validSubject &&
-              _anchor != null &&
-              detection.subjectRect != null
-          ? math.min(
-              detection.subjectRect!.height / _anchor!.frameRect.height,
-              detection.subjectRect!.width / _anchor!.frameRect.width,
-            )
+      // 与推镜闭环用同一把尺子：宽、高里更"满"的那一维。用较松的一维
+      // 判定会让长宽比不同的主体永远进不了 aligning，框就一直挂在那。
+      final double? fillRatio = validSubject && _anchor != null
+          ? AutoFrame.fillRatio(detection.subjectRect, _anchor!.frameRect)
           : null;
       final PoseGuidanceResult? pose = step == null
           ? null
@@ -899,7 +904,8 @@ class CameraGuidanceController extends ChangeNotifier {
         phase = GuidePhase.locked;
       } else if (fullyAligned ||
           !hasSubject ||
-          (fillRatio != null && (fillRatio - 1).abs() <= 0.12)) {
+          (fillRatio != null &&
+              (fillRatio - 1).abs() <= AutoFrame.fillTolerance)) {
         phase = GuidePhase.aligning;
       } else {
         phase = GuidePhase.framing;
@@ -934,6 +940,7 @@ class CameraGuidanceController extends ChangeNotifier {
         showTargetGuide: _anchor != null,
         trackingFresh: validSubject || sceneOnly,
         zoomAdjusting: _zoomAdjusting,
+        zoomCapped: _zoomCapped,
         horizonRadians: horizon,
         frameRect: frameRect,
         clearFrameRect: frameRect == null,
@@ -1046,6 +1053,7 @@ class CameraGuidanceController extends ChangeNotifier {
     if (_disposed) return;
     _capturedCount += 1;
     _zoomAdjusting = false;
+    _zoomCapped = false;
     // The photo is still being filed for a moment. Treat that window as
     // "hands off": scene re-classification and target changes are ignored so a
     // tiny hand movement cannot throw the user into a different area.
@@ -1053,6 +1061,7 @@ class CameraGuidanceController extends ChangeNotifier {
     _setState(_state.copyWith(
       status: CameraGuidanceStatus.captured,
       zoomAdjusting: false,
+      zoomCapped: false,
       trackingFresh: false,
       stabilityProgress: 1,
     ));

@@ -126,8 +126,9 @@ void main() {
         height: o.height);
     final CameraGuidanceController controller = CameraGuidanceController(
       visionEngine: _SequenceVisionEngine(<VisionDetection>[
+        // 明显小于目标框：高度只占六成，镜头还要往里推。
         const VisionDetection(
-            subjectRect: Rect.fromLTWH(.30, .22, .40, .60),
+            subjectRect: Rect.fromLTWH(.35, .35, .20, .30),
             scene: PhotoScene.portrait),
         VisionDetection(subjectRect: matched, scene: PhotoScene.portrait),
       ]),

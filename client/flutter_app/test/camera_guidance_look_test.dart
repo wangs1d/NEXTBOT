@@ -1,5 +1,3 @@
-import "dart:typed_data";
-
 import "package:flutter/painting.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:image/image.dart" as img;
@@ -98,36 +96,45 @@ void main() {
       expect(AutoFrame.rectFor(PhotoScene.portrait, null), isNull);
     });
 
-    test("zoom walks in bounded steps and stops after three commands", () {
-      const Rect subject = Rect.fromLTWH(0.42, 0.40, 0.16, 0.20);
+    test("zoom walks in proportion until the frame is actually filled", () {
+      const Rect frame = Rect.fromLTWH(0.23, 0.308, 0.54, 0.62);
+      const Offset anchor = Offset(0.5, 0.618);
+      Rect subject = const Rect.fromLTWH(0.42, 0.40, 0.16, 0.20);
       double zoom = 1;
-      ZoomConvergence convergence = ZoomConvergence();
+      final ZoomConvergence convergence = ZoomConvergence();
       DateTime now = DateTime(2026);
       int commands = 0;
-      for (int i = 0; i < 10; i++) {
-        now = now.add(const Duration(milliseconds: 240));
-        final double? budget = convergence.stepBudget(now);
-        if (budget == null) continue;
+      for (int i = 0; i < 40; i++) {
+        now = now.add(const Duration(milliseconds: 80));
+        final double? ratio = AutoFrame.fillRatio(subject, frame);
+        convergence.observe(ratio, now);
+        if (convergence.converged) break;
+        if (!convergence.ready(now)) continue;
         final double? next = AutoFrame.nextZoom(
           scene: PhotoScene.portrait,
           subject: subject,
-          frame: const Rect.fromLTWH(0.23, 0.308, 0.54, 0.62),
-          anchor: const Offset(0.5, 0.618),
+          frame: frame,
+          anchor: anchor,
           current: zoom,
           min: 1,
           max: 6,
-          coarse: convergence.steps == 0,
         );
-        if (next == null) break;
-        expect((next - zoom).abs(), lessThanOrEqualTo(budget + 0.001));
+        if (next == null) continue;
+        // 真实镜头一动，画面里的主体立刻等比变化。
+        final double scale = next / zoom;
+        subject = Rect.fromCenter(
+          center: subject.center,
+          width: subject.width * scale,
+          height: subject.height * scale,
+        );
         zoom = next;
         convergence.markCommand(now);
         commands += 1;
       }
+      expect(convergence.converged, isTrue);
       expect(commands, lessThanOrEqualTo(3));
-      expect(convergence.finished, isTrue);
-      expect(zoom, greaterThan(1.0));
-      expect(zoom, lessThanOrEqualTo(3.0));
+      expect(AutoFrame.fillRatio(subject, frame)!, closeTo(1.0, 0.05));
+      expect(zoom, lessThanOrEqualTo(AutoFrame.maxAutoZoom));
     });
 
     test("already filling the frame asks for no zoom", () {
@@ -141,7 +148,6 @@ void main() {
           current: 1,
           min: 1,
           max: 6,
-          coarse: true,
         ),
         isNull,
       );

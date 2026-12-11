@@ -48,24 +48,12 @@ class CameraGuidancePainter extends CustomPainter {
     }
     final GuideAnchor? anchor = state.anchor;
     if (anchor == null) return;
-    if (frameAlpha > 0) {
-      canvas.saveLayer(
-        Offset.zero & size,
-        Paint()
-          ..color = Colors.white.withValues(alpha: frameAlpha.clamp(0.0, 1.0)),
-      );
-      _paintFrame(canvas, size, anchor);
-      canvas.restore();
-    }
-    if (ringAlpha > 0) {
-      canvas.saveLayer(
-        Offset.zero & size,
-        Paint()
-          ..color = Colors.white.withValues(alpha: ringAlpha.clamp(0.0, 1.0)),
-      );
-      _paintRing(canvas, size, anchor);
-      canvas.restore();
-    }
+    // 透明度直接烘进每条笔画，不再用整屏 saveLayer：一个全屏离屏图层
+    // 在 60fps 下是这页最贵的开销之一，而视觉差别只有重叠处的几个色阶。
+    final double frame = frameAlpha.clamp(0.0, 1.0);
+    if (frame > 0) _paintFrame(canvas, size, anchor, frame);
+    final double ring = ringAlpha.clamp(0.0, 1.0);
+    if (ring > 0) _paintRing(canvas, size, anchor, ring);
     // The subject dot is the user's own position, not part of either stage;
     // it stays visible throughout.
     _paintSubjectDot(canvas, size, anchor);
@@ -80,7 +68,7 @@ class CameraGuidancePainter extends CustomPainter {
 
   /// The recommended framing box: a rounded rect glowing in the scene's
   /// colours. Its centre is the anchor, so it never chases the subject box.
-  void _paintFrame(Canvas canvas, Size size, GuideAnchor anchor) {
+  void _paintFrame(Canvas canvas, Size size, GuideAnchor anchor, double alpha) {
     final Rect rect = _scaleRect(anchor.frameRect, size);
     const double radius = 32;
     final RRect rrect = RRect.fromRectAndRadius(rect, const Radius.circular(radius));
@@ -94,7 +82,7 @@ class CameraGuidancePainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 8
-        ..color = Colors.white.withValues(alpha: 0.12)
+        ..color = Colors.white.withValues(alpha: 0.12 * alpha)
         ..maskFilter = const MaskFilter.blur(BlurStyle.outer, 8),
     );
     // 2) inner dark edge keeps it readable over a bright sky
@@ -104,7 +92,7 @@ class CameraGuidancePainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1
-        ..color = Colors.black.withValues(alpha: 0.22),
+        ..color = Colors.black.withValues(alpha: 0.22 * alpha),
     );
     // 3) main stroke
     if (converged) {
@@ -113,12 +101,14 @@ class CameraGuidancePainter extends CustomPainter {
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2.5
-          ..color = const Color(0xFF9EF2DC),
+          ..color = const Color(0xFF9EF2DC).withValues(alpha: alpha),
       );
-      _paintFrameCorners(canvas, rect);
+      _paintFrameCorners(canvas, rect, alpha);
     } else {
       final Shader aura = SweepGradient(
-        colors: _frameAura,
+        colors: _frameAura
+            .map((Color c) => c.withValues(alpha: alpha))
+            .toList(growable: false),
         transform: const GradientRotation(-math.pi / 2),
       ).createShader(rect);
       canvas.drawRRect(
@@ -129,7 +119,7 @@ class CameraGuidancePainter extends CustomPainter {
           ..shader = aura,
       );
     }
-    _paintFrameLabel(canvas, rect);
+    _paintFrameLabel(canvas, rect, alpha);
   }
 
   static const List<Color> _frameAura = <Color>[
@@ -141,12 +131,12 @@ class CameraGuidancePainter extends CustomPainter {
   ];
 
   /// Four short arcs on the corners, the "locked" accent.
-  void _paintFrameCorners(Canvas canvas, Rect rect) {
+  void _paintFrameCorners(Canvas canvas, Rect rect, double alpha) {
     final Paint paint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 3
       ..strokeCap = StrokeCap.round
-      ..color = Colors.white.withValues(alpha: 0.85);
+      ..color = Colors.white.withValues(alpha: 0.85 * alpha);
     const double r = 32;
     const double sweep = 10 / r;
     final Rect topLeft = Rect.fromCircle(
@@ -163,19 +153,27 @@ class CameraGuidancePainter extends CustomPainter {
     canvas.drawArc(bottomRight, 0, sweep, false, paint);
   }
 
-  void _paintFrameLabel(Canvas canvas, Rect rect) {
-    final String label = state.sceneType.label;
-    final TextPainter painter = TextPainter(
-      text: TextSpan(
-        text: label,
-        style: TextStyle(
-          color: Colors.white.withValues(alpha: 0.92),
-          fontSize: 11,
-          fontWeight: FontWeight.w500,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
+  /// 文字排版是这里唯一真正“贵”的同步操作，而标签在取景阶段每帧都要画。
+  /// 按文案缓存 TextPainter，帧间只做一次 paint。
+  static final Map<String, TextPainter> _labelCache = <String, TextPainter>{};
+
+  static TextPainter _labelPainter(String text) =>
+      _labelCache.putIfAbsent(text, () {
+        return TextPainter(
+          text: TextSpan(
+            text: text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+      });
+
+  void _paintFrameLabel(Canvas canvas, Rect rect, double alpha) {
+    final TextPainter painter = _labelPainter(state.sceneType.label);
     final double width = painter.width + 18;
     const double height = 22;
     final RRect chip = RRect.fromRectAndRadius(
@@ -187,12 +185,18 @@ class CameraGuidancePainter extends CustomPainter {
       const Radius.circular(11),
     );
     canvas.drawRRect(
-        chip, Paint()..color = Colors.black.withValues(alpha: 0.55));
+        chip, Paint()..color = Colors.black.withValues(alpha: 0.55 * alpha));
+    // 只给这一小块做图层透明度，代价远低于整屏 saveLayer。
+    canvas.saveLayer(
+      chip.outerRect.inflate(1),
+      Paint()..color = Colors.white.withValues(alpha: alpha),
+    );
     painter.paint(
       canvas,
       Offset(chip.center.dx - painter.width / 2,
           chip.center.dy - painter.height / 2),
     );
+    canvas.restore();
   }
 
   /// Sizes are expressed against a 390pt-wide phone and then scaled, so a
@@ -227,7 +231,8 @@ class CameraGuidancePainter extends CustomPainter {
 
   /// A low-key dashed path from the subject dot to the ring: it turns "which
   /// way do I move?" into one visible line instead of a sentence.
-  void _paintDashedPath(Canvas canvas, Offset from, Offset to, double unit) {
+  void _paintDashedPath(
+      Canvas canvas, Offset from, Offset to, double unit, double alpha) {
     final Offset delta = to - from;
     final double total = delta.distance;
     if (total <= 0) return;
@@ -236,12 +241,12 @@ class CameraGuidancePainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.9 * unit
       ..strokeCap = StrokeCap.round
-      ..color = Colors.white.withValues(alpha: 0.55);
+      ..color = Colors.white.withValues(alpha: 0.55 * alpha);
     final Paint backing = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 3.4 * unit
       ..strokeCap = StrokeCap.round
-      ..color = Colors.black.withValues(alpha: 0.20);
+      ..color = Colors.black.withValues(alpha: 0.20 * alpha);
     final double dash = 7 * unit;
     final double gap = 6 * unit;
     double at = 0;
@@ -255,14 +260,16 @@ class CameraGuidancePainter extends CustomPainter {
     }
   }
 
-  void _paintRing(Canvas canvas, Size size, GuideAnchor anchor) {
+  void _paintRing(Canvas canvas, Size size, GuideAnchor anchor, double alpha) {
     final Offset ringCenter = _scalePoint(anchor.center, size);
     final double radius = anchor.radiusPx(size);
     final double unit = _unit(size);
     final bool found = state.targetFound;
     final Rect ringBounds = Rect.fromCircle(center: ringCenter, radius: radius);
     final Shader rainbow = SweepGradient(
-      colors: _ringColors,
+      colors: _ringColors
+          .map((Color c) => c.withValues(alpha: alpha))
+          .toList(growable: false),
       stops: _ringStops,
       transform: GradientRotation(-math.pi / 2 + ringPhase),
     ).createShader(ringBounds);
@@ -279,6 +286,7 @@ class CameraGuidancePainter extends CustomPainter {
           dot + direction * (6 * unit),
           ringCenter - direction * (radius + 5 * unit),
           unit,
+          alpha,
         );
       }
     }
@@ -291,7 +299,7 @@ class CameraGuidancePainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 5.4 * unit
-        ..color = Colors.black.withValues(alpha: 0.22),
+        ..color = Colors.black.withValues(alpha: 0.22 * alpha),
     );
 
     // The ring keeps its rainbow in every state: alignment is told by the
@@ -314,7 +322,7 @@ class CameraGuidancePainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2.4 * unit
           ..strokeCap = StrokeCap.round
-          ..color = const Color(0xFF9EF2DC),
+          ..color = const Color(0xFF9EF2DC).withValues(alpha: alpha),
       );
     }
   }

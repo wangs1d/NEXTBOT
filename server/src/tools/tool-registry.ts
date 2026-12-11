@@ -17,6 +17,15 @@ import type { ClientLocationWire } from "../types/client-location.js";
 import { recordToolExecution } from "./execution-metrics.js";
 import { resolveCompositeCall } from "../external-model/composite-chat-tools.js";
 import { shapeReceiptAtOutlet } from "./receipt-shaping.js";
+import { classifyToolRisk } from "../services/tool-risk.js";
+import type { EgressDecision, EgressRequest } from "../security/egress-policy.js";
+import type { CredentialBroker } from "../security/credential-broker.js";
+
+/** 工具执行边界的安全依赖（出口策略 + 凭证代理）；未装配 = 旧行为。 */
+export type ToolRegistrySecurity = {
+  egress?: { authorize(req: EgressRequest): EgressDecision };
+  credentials?: Pick<CredentialBroker, "resolveRefs">;
+};
 
 /** 工具执行中途推送给客户端的媒体卡（chat.media_ready cards 项的结构子集）。 */
 export type ToolMediaCard = {
@@ -153,6 +162,15 @@ export class ToolRegistry {
   private worldService?: WorldService | null;
   /** 工具执行成功通知器（装配层注入：消费类工具成功 → HookBus tool.executed） */
   private toolExecutedNotifier?: ToolExecutedNotifier;
+  /**
+   * 安全依赖（2026-12-11）：出口策略 + 凭证代理。未注入 = 完全旧行为，
+   * 单测与老装配不受影响；生产装配在 bootstrap 注入。
+   */
+  private security: ToolRegistrySecurity;
+
+  constructor(security: ToolRegistrySecurity = {}) {
+    this.security = security;
+  }
 
   /**
    * 注入工具执行成功通知器（Task 16 消费管家事件源）。
@@ -281,10 +299,42 @@ export class ToolRegistry {
       };
     }
 
+    const actorId = resolveActorId(context);
+    // 出口策略（Sentinel 式）：花钱/不可逆必须有用户授权；读与常规写放行。
+    if (this.security.egress) {
+      const action = typeof input.action === "string" ? input.action.trim() : undefined;
+      const decision = this.security.egress.authorize({
+        actorId,
+        tool: registryName,
+        ...(action ? { action } : {}),
+        ...(typeof input.url === "string" ? { target: input.url } : typeof input.target === "string" ? { target: input.target } : {}),
+        risk: classifyToolRisk(registryName, input),
+        sessionId: context.sessionId,
+      });
+      if (decision.action !== "allow") {
+        const label = action ? `${registryName}.${action}` : registryName;
+        return {
+          ok: false,
+          result: {
+            error:
+              decision.action === "ask"
+                ? `这个动作需要你确认：${label}。确认后我才会执行；也可以在设置里给它一次性/长期授权。`
+                : `安全策略拒绝了该动作：${label}（${decision.reason}）。`,
+            errorCode: UnifiedErrorCode.ToolDenied,
+            approvalRequired: decision.action === "ask",
+            reason: decision.reason,
+          },
+        };
+      }
+    }
+    // 凭证代理：模型只传 `$cred:connector:name` 引用，真实密钥在边界注入。
+    if (this.security.credentials && actorId) {
+      input = this.security.credentials.resolveRefs(input, actorId);
+    }
+
     // 优先尝试通过 Skill 管理器执行
     if (this.skillManager) {
       const manifest = this.skillManager.get(registryName);
-      const actorId = resolveActorId(context);
       if (
         manifest?.kind === "community" &&
         this.worldService &&

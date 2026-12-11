@@ -3,6 +3,7 @@ import { registerReceiptShaper } from "./receipt-shaping.js";
 import {
   buildClothingAdvice,
   geocodeCity,
+  resolveWeatherPlace,
   WeatherService,
   rainWindowSuffixText,
 } from "../services/weather-service.js";
@@ -148,30 +149,45 @@ export function registerWeatherTools(registry: ToolRegistry, weather: WeatherSer
     // 时区默认交给接口按坐标推导（auto）：服务端不用本机时区、不用出口 IP 的时区冒充
     // 用户所在时区——只有用户/客户端明确说了时区才覆盖。
     let timezone = String(input.timezone ?? "").trim() || "auto";
-    let city = input.city != null ? String(input.city).trim() : "";
+    // 地点语义（2026-12-11 用户定稿）：query 里点名什么地点就问那个地点的天气，
+    // 不拿设备定位去顶替、也不做「猜你在哪」的兜底智能。
+    //   place = 任意地点（城市/区县/商场/小区/景点，如「大润发」「三亚」「兴义市」）
+    //   city  = 同名 POI 的消歧城市（可选；旧调用只传 city 时它就是地点本身）
+    const placeInput = input.place != null ? String(input.place).trim() : "";
+    const cityHint = input.city != null ? String(input.city).trim() : "";
+    const place = placeInput || cityHint;
     let lat = input.latitude != null ? Number(input.latitude) : NaN;
     let lon = input.longitude != null ? Number(input.longitude) : NaN;
     let label = input.locationLabel != null ? String(input.locationLabel).trim() : "";
-    // 模型自报城市必须由「本轮原话」背书（2026-12-04 根治）。
-    // 实证：用户站在兴义（设备 GPS 25.063,104.892 已在上下文），模型把 city 填成
-    // 「上海」（线索来自几天前聊过的行程选项），天气卡就答了上海；而下面
-    // `if (!lat && !city)` 的短路让真实坐标一次都没被读过。
-    // 模型没有位置感知，city 只能是「用户点名了城市」的转述；用户没点名时一律丢弃，
-    // 让实时 GPS 分支接管。与 prompt「未点城市不要传 city」同口径，但不再靠模型自觉。
-    if (city && !userTextMentionsCity(context.userText, city)) {
-      console.log(
-        `[weather.get_local] 丢弃模型自报城市「${city}」：本轮原话未提该城市 → 改用设备定位`,
-      );
-      city = "";
-    }
     // 位置来源可观测（2026-10-08）：定位答错的排查日志——真机测试时看这行
-    // 就知道 agent 为什么答这个城市（实时GPS/兜底解析/用户显式城市）。
-    let locSource = city ? "explicit-city" : "unresolved";
+    // 就知道 agent 为什么答这个城市（query 地点/实时GPS/兜底解析）。
+    let locSource = place ? "explicit-place" : "unresolved";
     /** 位置龄期（毫秒）：仅 last-known 一级有值，用于如实标注「N 分钟前的定位」 */
     let locationAgeMs: number | null = null;
 
-    if ((!Number.isFinite(lat) || !Number.isFinite(lon)) && !city) {
-      // 用户未明确城市名：天气必须取「用户真实所在地」，禁止用训练数据臆测城市。
+    if ((!Number.isFinite(lat) || !Number.isFinite(lon)) && place) {
+      // 只按 query 给出的地点解析坐标。最近已知位置只用来给同名 POI 排序
+      //（「大润发」全国几百家），绝不反过来顶替用户说的地点。
+      const near = context.getLastKnownLocation?.();
+      const hit = await resolveWeatherPlace(place, {
+        ...(cityHint && cityHint !== place ? { cityHint } : {}),
+        ...(near && Number.isFinite(near.latitude) && Number.isFinite(near.longitude)
+          ? { near: { latitude: near.latitude, longitude: near.longitude } }
+          : {}),
+      });
+      if (!hit) {
+        return { ok: false, error: `无法解析地点：${place}（可以再补一个城市名消歧）` };
+      }
+      lat = hit.latitude;
+      lon = hit.longitude;
+      // 展示名以解析到的地点原名为准（POI 就显示 POI 名，不被模型/上层的
+      // locationLabel 覆盖成上一级城市）。
+      label = hit.label || label;
+      console.log(`[weather.get_local] 按 query 地点查天气：${place} → ${hit.name}`);
+    }
+
+    if ((!Number.isFinite(lat) || !Number.isFinite(lon)) && !place) {
+      // 用户没给任何地点：才查「用户真实所在地」，禁止用训练数据臆测城市。
       // 1) 优先按需实时位置：复用 LocationCoordinator 新鲜缓存（天气面板上报的定位），
       //    否则向客户端下发 agent.location_request 请求实时 GPS
       //    （仅 Agent 调用天气工具时产生一次 GPS 开销，不随每条消息携带）。
@@ -205,9 +221,14 @@ export function registerWeatherTools(registry: ToolRegistry, weather: WeatherSer
           lon = geo.longitude;
           if (!label) label = dedupLabel([geo.district, geo.city, geo.region, geo.country]);
         } else if (geo?.city) {
+          // 只有 IP 级城市：按城市名解析坐标（仍属于「定位用户」，不是 query 地点）
           locSource = "resolved-geo-city";
-          city = geo.city;
-          if (!label) label = dedupLabel([geo.city, geo.region, geo.country]);
+          const g = await geocodeCity(geo.city);
+          if (g) {
+            lat = g.latitude;
+            lon = g.longitude;
+            if (!label) label = [g.name, g.admin1, g.country].filter(Boolean).join(" · ");
+          }
         }
       }
 
@@ -231,26 +252,16 @@ export function registerWeatherTools(registry: ToolRegistry, weather: WeatherSer
       }
     }
 
-    if ((!Number.isFinite(lat) || !Number.isFinite(lon)) && city) {
-      const g = await geocodeCity(city);
-      if (!g) {
-        return { ok: false, error: `无法解析城市：${city}` };
-      }
-      lat = g.latitude;
-      lon = g.longitude;
-      label = [g.name, g.admin1, g.country].filter(Boolean).join(" · ");
-    }
-
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
       return {
         ok: false,
         error:
-          "没有拿到真实定位，也没有可解析的城市名。必须请用户提供城市或开启定位；禁止猜测用户所在城市或编造天气。",
+          "没有拿到地点坐标，也没有可用的真实定位。必须请用户提供地点（城市/商圈/地标名都行）或开启定位；禁止猜测地点或编造天气。",
       };
     }
 
     console.log(
-      `[weather.get_local] 位置来源=${locSource} 坐标=${lat.toFixed(4)},${lon.toFixed(4)} label=${label || "-"} city=${city || "-"}`,
+      `[weather.get_local] 位置来源=${locSource} 坐标=${lat.toFixed(4)},${lon.toFixed(4)} label=${label || "-"} place=${place || "-"}`,
     );
     // 查询范围由「用户原话」决定（2026-11-21 根治，权威意图源 = context.userText）：
     // 服务端确定性解析问的是哪天，覆盖模型填的 days/focus。模型漏传、复合路径丢参数

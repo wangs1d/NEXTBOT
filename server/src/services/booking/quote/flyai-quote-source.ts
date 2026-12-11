@@ -354,20 +354,27 @@ export function createFlyAiFlightSource(runner: FlyAiRunner): QuoteSource {
         // 文档写 adultPrice，实机（1.0.6 实测）返回 ticketPrice——两个字段都试
         const price = parsePriceCny(item.adultPrice ?? item.ticketPrice ?? item.price);
         const journey = Array.isArray(item.journeys) && isRecord(item.journeys[0]) ? (item.journeys[0] as Record<string, unknown>) : null;
-        const segments = journey && Array.isArray(journey.segments) ? journey.segments : [];
-        const seg = isRecord(segments[0]) ? (segments[0] as Record<string, unknown>) : null;
-        const code = strOf(seg, "marketingTransportNo");
-        if (!code || !Number.isFinite(price) || price <= 0) continue;
+        const segs = journey && Array.isArray(journey.segments) ? journey.segments : [];
+        // 飞猪会把中转 itinerary 的每一段都放进 segments[]：必须全读，
+        // 否则「上海→吉隆坡→马累」会被写成「上海→马累直飞」（2026-12-11）。
+        const legs = segs.filter(isRecord);
+        const firstSeg = legs[0];
+        const lastSeg = legs[legs.length - 1];
+        if (!firstSeg) continue;
+        const codes = legs
+          .map((s) => strOf(s, "marketingTransportNo"))
+          .filter(Boolean);
+        if (codes.length === 0 || !Number.isFinite(price) || price <= 0) continue;
         quotes.push({
           source: id,
           sourceLabel: SOURCE_LABEL,
           type: "flight",
-          code,
-          from: strOf(seg, "depCityName") || from,
-          to: strOf(seg, "arrCityName") || to,
-          departTime: strOf(seg, "depDateTime") || undefined,
-          arriveTime: strOf(seg, "arrDateTime") || undefined,
-          seat: strOf(seg, "seatClassName") || req.seat,
+          code: codes.join(" / "),
+          from: strOf(firstSeg, "depCityName") || from,
+          to: strOf(lastSeg, "arrCityName") || to,
+          departTime: strOf(firstSeg, "depDateTime") || undefined,
+          arriveTime: strOf(lastSeg, "arrDateTime") || undefined,
+          seat: strOf(firstSeg, "seatClassName") || req.seat,
           amountCny: Math.round(price),
           currency: "CNY",
           priceSource: "api",

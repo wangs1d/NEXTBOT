@@ -186,7 +186,7 @@ void main() {
 
   test("变焦期间 withinRing 恒为 false", () async {
     DateTime clock = DateTime(2026);
-    const Rect foodTarget = Rect.fromLTWH(.17, .368, .66, .50);
+    const Rect foodTarget = Rect.fromLTWH(.17, .25, .66, .50);
     final CameraGuidanceController controller = CameraGuidanceController(
       visionEngine: _SequenceVisionEngine(<VisionDetection>[
         const VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food),

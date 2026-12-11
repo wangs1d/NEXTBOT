@@ -23,6 +23,7 @@ import {
   type FlyAiRunner,
 } from "../../services/booking/quote/flyai-quote-source.js";
 import { transferHubCandidates } from "./travel-origin.js";
+import { geocodeCity } from "../../services/weather-service.js";
 
 export type LivePriceKind = "exact" | "market" | "free";
 
@@ -83,6 +84,12 @@ const CACHE_TTL_MS = {
   transport: 10 * 60_000,
   failure: 60_000,
 };
+
+/**
+ * 多程拼接的最小衔接缓冲（2026-12-11）：各段是分开查、分开出票，必须给
+ * 自转/取行李留时间。低于这个间隔的下一段不再选（宁可换更晚一班）。
+ */
+const MIN_CONNECTION_BUFFER_MS = 120 * 60_000;
 
 type CacheEntry<T> = { ts: number; value: T; ttl: number };
 const cache = new Map<string, CacheEntry<unknown>>();
@@ -402,6 +409,8 @@ interface TransportOption {
   viaHub?: string;
   /** 转机两段明细（拼进 note，如实标注） */
   legsNote?: string;
+  /** 该选项的真实航段（平台返回的 journeys[].segments 全量，含中转段） */
+  segments?: TransportLegDetail[];
 }
 
 async function searchTransportOption(
@@ -412,11 +421,27 @@ async function searchTransportOption(
   startDate?: string,
   endDate?: string,
   runnerFn: FlyAiRunner = runner,
+  /** 拼接多程时：只接受在该时刻之后起飞的班次（带最小衔接缓冲） */
+  opts: { afterISO?: string } = {},
 ): Promise<TransportOption | null> {
   const args = [cmd, "--origin", origin, "--destination", destination, "--sort-type", "3"];
-  if (startDate) args.push("--dep-date", startDate);
+  // 多程拼接时不能锁死某一天（上一段可能深夜到达，下一段要到次日才飞）：
+  // 改用日期区间，从「上一段到达日」起留 2 天窗口，再靠 opts.afterISO 精确过滤。
+  const afterDate = (opts.afterISO ?? "").slice(0, 10);
+  if (afterDate) {
+    const start = startDate && startDate > afterDate ? startDate : afterDate;
+    const end = new Date(Date.parse(`${start}T00:00:00Z`) + 2 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+    args.push("--dep-date-start", start, "--dep-date-end", end);
+  } else if (startDate) {
+    args.push("--dep-date", startDate);
+  }
   if (endDate) args.push("--back-date", endDate);
-  const key = `${mode}|${args.join("|")}`;
+  const key = `${mode}|${args.join("|")}|${opts.afterISO ?? ""}`;
+  const minDepMs = opts.afterISO
+    ? Date.parse(opts.afterISO) + MIN_CONNECTION_BUFFER_MS
+    : Number.NEGATIVE_INFINITY;
   return cached(key, CACHE_TTL_MS.transport, async () => {
     const res = await callFlyAi(runnerFn, args);
     if ("error" in res || res.items.length === 0) return null;
@@ -431,19 +456,34 @@ async function searchTransportOption(
       const journeys = Array.isArray(item.journeys) ? item.journeys : [];
       const first = isRecord(journeys[0]) ? journeys[0] : null;
       const segments = first && Array.isArray(first.segments) ? first.segments : [];
+      // 关键（2026-12-11）：飞猪会把「中转 itinerary」也塞进 segments[]，此前只读
+      // segments[0]，把「上海→吉隆坡→马累」误当成「上海→马累直飞」——中间航程
+      // 全被吞掉。这里解出全部航段，中转站同样来自真实数据。
+      const legs = segments
+        .map((s) => legDetailOf(isRecord(s) ? s : null))
+        .filter((l): l is TransportLegDetail => !!l);
       const seg = isRecord(segments[0]) ? segments[0] : null;
-      const durationMin = Number(strOf(first, "totalDuration") || strOf(seg, "duration")) || 0;
-      const code = strOf(seg, "marketingTransportNo");
-      const carrier = strOf(seg, "marketingTransportName");
+      const durationMin =
+        Number(strOf(first, "totalDuration") || strOf(seg, "duration")) || 0;
+      // 多程拼接：上一段到达后不足 2 小时的班次直接跳过（分开出票，需自转）
+      const depISO = legs[0]?.depISO;
+      if (Number.isFinite(minDepMs) && depISO && Date.parse(depISO) < minDepMs) continue;
+      const codes = legs.map((l) => l.no).filter((n): n is string => !!n);
+      const carriers = Array.from(new Set(legs.map((l) => l.carrier).filter((c): c is string => !!c)));
+      const viaCities = legs.slice(0, -1).map((l) => l.to).filter(Boolean);
       const label =
         mode === "flight"
-          ? `往返机票${code ? `（${carrier} ${code}）` : ""}`
-          : `往返火车票${code ? `（${code}）` : ""}`;
+          ? `往返机票${codes.length ? `（${carriers[0] ?? ""} ${codes.join(" / ")}）` : ""}${
+              viaCities.length ? ` 经${viaCities.join("、")}转机` : ""
+            }`
+          : `往返火车票${codes.length ? `（${codes.join(" / ")}）` : ""}`;
       const candidate: TransportOption = {
         mode,
         amount: Math.round(price),
         label,
         durationMin,
+        ...(viaCities.length ? { viaHub: viaCities.join("、") } : {}),
+        ...(legs.length ? { segments: legs } : {}),
       };
       if (!best || candidate.amount < best.amount) best = candidate;
     }
@@ -452,10 +492,15 @@ async function searchTransportOption(
 }
 
 /**
- * 无直飞时的转机方案：按枢纽候选（省会优先）并行查「出发地→枢纽」「枢纽→目的地」
- * 两段各自往返实价，两段都查到才成选项——绝不编造价格。耗时计 90 分钟候机估计。
+ * 多程中转（2026-12-11）：目的地没有直飞、单枢纽两段也拼不出票时（典型：
+ * 兴义→马尔代夫，需要 兴义→贵阳→上海→马累），继续拼「出发地→枢纽1→枢纽2
+ * →目的地」。每一段都走 flyai 实查，平台自己解析出的中转航段也一并展开；
+ * 查不到的段绝不编造，拼不齐就不出方案。
+ *
+ * 预算：枢纽候选 ≤4，第一跳可达枢纽取最便宜 2 个，第二跳每个再取最便宜 2 个，
+ * 最多约 16 次 CLI 调用；结果按 10 分钟缓存，重复规划不重复打接口。
  */
-async function lookupTransferOptions(args: {
+async function lookupMultiHopTransfers(args: {
   origin: string;
   destination: string;
   startDate?: string;
@@ -463,42 +508,83 @@ async function lookupTransferOptions(args: {
   originRegion?: string;
   runnerFn: FlyAiRunner;
 }): Promise<TransportOption[]> {
-  const hubs = transferHubCandidates(args.origin, args.originRegion);
+  // 缺省份时补一次地理编码：会话链路会带 originRegion，但预订/机票搜索
+  // 路径只有城市名。没有省份就选不到省会枢纽（兴义靠贵阳接全国）。
+  let region = (args.originRegion ?? "").trim();
+  if (!region) {
+    const geo = await geocodeCity(args.origin).catch(() => null);
+    region = (geo?.admin1 ?? "").trim();
+  }
+  const hubs = transferHubCandidates(args.origin, region, 4);
   if (hubs.length === 0) return [];
-  const results = await Promise.all(
-    hubs.map(async (hub): Promise<TransportOption | null> => {
-      const [leg1, leg2] = await Promise.all([
-        searchTransportOption(
-          "search-flight",
-          "flight",
-          args.origin,
-          hub,
-          args.startDate,
-          args.endDate,
-          args.runnerFn,
-        ).catch(() => null),
-        searchTransportOption(
-          "search-flight",
-          "flight",
-          hub,
-          args.destination,
-          args.startDate,
-          args.endDate,
-          args.runnerFn,
-        ).catch(() => null),
-      ]);
-      if (!leg1 || !leg2) return null;
-      return {
-        mode: "flight",
-        viaHub: hub,
-        amount: leg1.amount + leg2.amount,
-        label: `转机往返机票（经${hub}）`,
-        durationMin: leg1.durationMin + leg2.durationMin + 90,
-        legsNote: `${args.origin}—${hub} ${leg1.label.replace(/（.*?）/g, "")}、${hub}—${args.destination} ${leg2.label.replace(/（.*?）/g, "")}`,
-      };
-    }),
-  );
-  return results.filter((o): o is TransportOption => o !== null);
+  const search = (from: string, to: string, afterISO?: string) =>
+    searchTransportOption(
+      "search-flight",
+      "flight",
+      from,
+      to,
+      args.startDate,
+      args.endDate,
+      args.runnerFn,
+      afterISO ? { afterISO } : {},
+    ).catch(() => null);
+  /** 一段行程的最后到达时刻（多段中转取最后一段），用于下一段的最小衔接过滤。 */
+  const arrivalISO = (l: TransportOption): string | undefined => {
+    const segs = l.segments ?? [];
+    return segs.length > 0 ? segs[segs.length - 1]?.arrISO : undefined;
+  };
+  const build = (legs: TransportOption[], cities: string[]): TransportOption => ({
+    mode: "flight",
+    amount: legs.reduce((sum, l) => sum + l.amount, 0),
+    durationMin:
+      legs.reduce((sum, l) => sum + l.durationMin, 0) + Math.max(0, legs.length - 1) * 90,
+    ...(cities.length ? { viaHub: cities.join("、") } : {}),
+    label: `转机往返机票（经${cities.join("、")}）`,
+    // 逐段写清真实航段（含平台解析的中转段）：兴义→贵阳 GY7132；贵阳→上海 9C8886…
+    legsNote: legs
+      .map((l) => {
+        const segs = l.segments ?? [];
+        return segs.length > 0
+          ? segs.map((s) => `${s.from}→${s.to}${s.no ? ` ${s.no}` : ""}`).join(" / ")
+          : l.label.replace(/（.*?）/g, "").replace(/\s+/g, "");
+      })
+      .join("；"),
+    segments: legs.flatMap((l) => l.segments ?? []),
+  });
+
+  // 第一跳：只有真能飞到的枢纽才继续往下找。
+  // 串行发 CLI：flyai 在 Windows 上并发多进程时退出码/输出不稳定（实测 4 路
+  // 并发会整批拿不到结果），多程本来就是兜底路径，稳比快重要（结果有缓存）。
+  const firstLegs: Array<TransportOption | null> = [];
+  for (const h of hubs) {
+    firstLegs.push(await search(args.origin, h));
+  }
+  const hop1 = hubs
+    .map((hub, i) => ({ hub, leg: firstLegs[i] }))
+    .filter((x): x is { hub: string; leg: TransportOption } => !!x.leg)
+    .sort((a, b) => a.leg.amount - b.leg.amount)
+    .slice(0, 2);
+  const out: TransportOption[] = [];
+  for (const a of hop1) {
+    const afterFirst = arrivalISO(a.leg);
+    // 两段方案：出发地→枢纽→目的地（下一段必须接得上）
+    const direct2 = await search(a.hub, args.destination, afterFirst);
+    if (direct2) out.push(build([a.leg, direct2], [a.hub]));
+    // 三段方案：出发地→枢纽1→枢纽2→目的地
+    const secondLegs: Array<{ hub2: string; leg: TransportOption | null }> = [];
+    for (const h2 of hubs.filter((h) => h !== a.hub)) {
+      secondLegs.push({ hub2: h2, leg: await search(a.hub, h2, afterFirst) });
+    }
+    const hop2 = secondLegs
+      .filter((x): x is { hub2: string; leg: TransportOption } => !!x.leg)
+      .sort((x, y) => x.leg.amount - y.leg.amount)
+      .slice(0, 2);
+    for (const b of hop2) {
+      const last = await search(b.hub2, args.destination, arrivalISO(b.leg));
+      if (last) out.push(build([a.leg, b.leg, last], [a.hub, b.hub2]));
+    }
+  }
+  return out.sort((a, b) => a.amount - b.amount).slice(0, 3);
 }
 
 // ──────────────────────── 大交通多选项（预订选择卡，2026-10-27） ────────────────────────
@@ -507,6 +593,12 @@ async function lookupTransferOptions(args: {
 export interface TransportLegDetail {
   from: string;
   to: string;
+  /** 航班号/车次（如 9C6515 / G123） */
+  no?: string;
+  /** 航司/车型（春秋/复兴号） */
+  carrier?: string;
+  /** 舱位/席别（经济舱/二等座） */
+  seat?: string;
   /** 出发/到达日期（YYYY-MM-DD；与请求日期不一致时如实带出） */
   date?: string;
   /** 出发/到达时刻（HH:mm） */
@@ -533,6 +625,8 @@ export interface TransportOptionDetail {
   outbound?: TransportLegDetail;
   /** 返程（目的地 → 出发地；查了返程日期才有） */
   inbound?: TransportLegDetail;
+  /** 去程全部航段（平台返回的 segments[] 全量，含中转段；单段即直飞） */
+  segments?: TransportLegDetail[];
   /** 往返总价（单人）；null=平台未公布（体验模式脱敏），上层如实标「待核价」 */
   amount: number | null;
   /** 去程耗时（分钟） */
@@ -558,6 +652,9 @@ function legDetailOf(seg: Record<string, unknown> | null): TransportLegDetail | 
   return {
     from: strOf(seg, "depCityName") || fromStation,
     to: strOf(seg, "arrCityName") || toStation,
+    ...(strOf(seg, "marketingTransportNo") ? { no: strOf(seg, "marketingTransportNo") } : {}),
+    ...(strOf(seg, "marketingTransportName") ? { carrier: strOf(seg, "marketingTransportName") } : {}),
+    ...(strOf(seg, "seatClassName") ? { seat: strOf(seg, "seatClassName") } : {}),
     ...(depISO ? { date: depISO.slice(0, 10), depISO } : {}),
     ...(arrISO ? { arrISO } : {}),
     ...(depISO ? { dep: depISO.slice(11, 16) } : {}),
@@ -576,7 +673,11 @@ function transportDetailFromItem(
   const journeys = Array.isArray(item.journeys) ? item.journeys : [];
   const first = isRecord(journeys[0]) ? journeys[0] : null;
   const outSegs = first && Array.isArray(first.segments) ? first.segments : [];
-  const outbound = legDetailOf(isRecord(outSegs[0]) ? outSegs[0] : null);
+  // 全量去程航段（含中转）：单段=直飞，多段=平台已解析好的中转 itinerary。
+  const segments = outSegs
+    .map((s) => legDetailOf(isRecord(s) ? s : null))
+    .filter((l): l is TransportLegDetail => !!l);
+  const outbound = segments[0];
   if (!outbound) return null;
   const second = isRecord(journeys[1]) ? journeys[1] : null;
   const inSegs = second && Array.isArray(second.segments) ? second.segments : [];
@@ -587,8 +688,11 @@ function transportDetailFromItem(
       ? (item.ticketPrice ?? item.adultPrice ?? item.price)
       : (item.price ?? item.ticketPrice ?? item.adultPrice);
   const amount = parsePriceCny(priceRaw);
-  const no = strOf(firstSeg, "marketingTransportNo");
-  const carrier = strOf(firstSeg, "marketingTransportName");
+  const codes = segments.map((s) => s.no).filter((n): n is string => !!n);
+  const carriers = Array.from(new Set(segments.map((s) => s.carrier).filter((c): c is string => !!c)));
+  const viaCities = segments.slice(0, -1).map((s) => s.to).filter(Boolean);
+  const no = codes.join(" / ");
+  const carrier = carriers.join(" / ");
   const durationMin =
     Number(strOf(first, "totalDuration") || strOf(firstSeg, "duration")) || undefined;
   const bookingUrl = strOf(item, "jumpUrl") || undefined;
@@ -597,10 +701,12 @@ function transportDetailFromItem(
     ...(no ? { no } : {}),
     ...(carrier ? { carrier } : {}),
     outbound,
+    ...(segments.length > 1 ? { segments } : {}),
     ...(inbound ? { inbound } : {}),
     amount: Number.isFinite(amount) && amount > 0 ? Math.round(amount) : null,
     ...(durationMin && durationMin > 0 ? { durationMin } : {}),
     ...(bookingUrl ? { bookingUrl } : {}),
+    ...(viaCities.length ? { viaHub: viaCities.join("、") } : {}),
   };
 }
 
@@ -679,35 +785,30 @@ export async function lookupTransportOptions(args: {
       ),
     ]);
     if (flights.length === 0) {
-      const hubs = transferHubCandidates(origin, args.originRegion);
-      const transfers = await Promise.all(
-        hubs.map(async (hub): Promise<TransportOptionDetail | null> => {
-          const [leg1, leg2] = await Promise.all([
-            searchTransportOption("search-flight", "flight", origin, hub, args.startDate, args.endDate, runnerFn).catch(() => null),
-            searchTransportOption("search-flight", "flight", hub, destination, args.startDate, args.endDate, runnerFn).catch(() => null),
-          ]);
-          if (!leg1 || !leg2) return null;
-          // 两段都查到实价才合计；任一脱敏/缺失 → null（如实待核价）
-          const totalAmount =
-            leg1.amount != null && leg2.amount != null
-              ? leg1.amount + leg2.amount
-              : null;
-          return {
-            mode: "flight" as const,
-            amount: totalAmount,
-            ...(leg1.durationMin != null && leg2.durationMin != null
-              ? { durationMin: leg1.durationMin + leg2.durationMin + 90 }
-              : {}),
-            ...(args.startDate ? { outbound: { from: origin, to: destination, date: args.startDate } as TransportLegDetail } : {}),
-            viaHub: hub,
-          };
-        }),
-      );
-      const valid = transfers
-        .filter((t): t is TransportOptionDetail => t !== null && t.amount != null)
-        .sort((a, b) => (a.amount ?? 0) - (b.amount ?? 0))
-        .slice(0, 2);
-      flights.push(...valid);
+      // 平台直飞/单票中转都没有：按多程真实班次拼接（最多 3 段），每段带真实
+      // 航班号与时刻，中转城市来自数据本身，不编造。
+      const chains = await lookupMultiHopTransfers({
+        origin,
+        destination,
+        startDate: args.startDate,
+        endDate: args.endDate,
+        originRegion: args.originRegion,
+        runnerFn,
+      });
+      for (const chain of chains) {
+        const segs = chain.segments ?? [];
+        flights.push({
+          mode: "flight" as const,
+          amount: chain.amount,
+          ...(segs.length
+            ? { no: segs.map((s) => s.no).filter((n): n is string => !!n).join(" / ") }
+            : {}),
+          ...(segs[0] ? { outbound: segs[0] } : {}),
+          ...(segs.length > 1 ? { segments: segs } : {}),
+          ...(chain.durationMin ? { durationMin: chain.durationMin } : {}),
+          ...(chain.viaHub ? { viaHub: chain.viaHub } : {}),
+        });
+      }
     }
     return { flights: flights.slice(0, limit + 2), trains: trains.slice(0, limit) };
   } catch {
@@ -767,6 +868,8 @@ export async function lookupHotelOptions(args: {
   checkIn?: string;
   checkOut?: string;
   tier?: HotelTier;
+  /** 用户诉求关键词（如「海景」「泳池」「私人泳池」）：额外拉一组匹配酒店并入候选 */
+  keywords?: string;
   /** 卡面总条数上限（含勾选置顶），默认 5 */
   limit?: number;
 }): Promise<HotelOptionDetail[]> {
@@ -784,6 +887,7 @@ export async function lookupHotelOptions(args: {
       out.push(o);
     };
     const picks = (args.names ?? []).map((n) => n.trim()).filter(Boolean).slice(0, 3);
+    const kw = (args.keywords ?? "").trim();
     const lists = await Promise.all([
       ...picks.map((name) =>
         searchHotels(city, { keywords: name, checkIn: args.checkIn, checkOut: args.checkOut }),
@@ -793,6 +897,9 @@ export async function lookupHotelOptions(args: {
         checkIn: args.checkIn,
         checkOut: args.checkOut,
       }),
+      ...(kw
+        ? [searchHotels(city, { keywords: kw, checkIn: args.checkIn, checkOut: args.checkOut })]
+        : []),
     ]);
     picks.forEach((name, i) => {
       const hit = lists[i]?.find((h) => sameName(h.name, name));
@@ -805,9 +912,15 @@ export async function lookupHotelOptions(args: {
       } as Record<string, unknown>);
       if (opt) push({ ...opt, fromPicks: true });
     });
-    for (const it of lists[picks.length] ?? []) {
-      if (out.length >= limit) break;
-      push(hotelOptionFromItem({ ...it } as Record<string, unknown>));
+    // 档次池 + 诉求关键词池一起补齐：诉求命中项先入（用户说的「海景/泳池」优先）
+    const fillLists = kw
+      ? [lists[picks.length + 1], lists[picks.length]]
+      : [lists[picks.length]];
+    for (const list of fillLists) {
+      for (const it of list ?? []) {
+        if (out.length >= limit) break;
+        push(hotelOptionFromItem({ ...it } as Record<string, unknown>));
+      }
     }
     // 有实价的排前面，勾选置顶的永远最先
     return out
@@ -851,7 +964,7 @@ export async function lookupTransportPrice(args: {
     ]);
     let pool: TransportOption[] = [flight, train].filter((o): o is TransportOption => !!o);
     if (!flight) {
-      const transfers = await lookupTransferOptions({
+      const transfers = await lookupMultiHopTransfers({
         origin,
         destination,
         startDate: args.startDate,

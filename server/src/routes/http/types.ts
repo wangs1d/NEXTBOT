@@ -56,6 +56,8 @@ import type { BrainCenter } from "../../brain/index.js";
 import type { BodyCenter } from "../../body/index.js";
 import type { ReflexArc } from "../../body/reflex-arc.js";
 import type { ProactivitySuppressionStore } from "../../proactivity/suppression-store.js";
+import type { EgressPolicyService } from "../../security/egress-policy.js";
+import type { CredentialBroker } from "../../security/credential-broker.js";
 
 /** 各 HTTP 子域注册函数共用的依赖 */
 export type HttpRouteDeps = {
@@ -149,6 +151,10 @@ export type HttpRouteDeps = {
   }) => Promise<unknown>;
   /** 主动触达负反馈抑制表（Task 20 统一频控框架）；可选，未注入时抑制路由不挂载 */
   proactivitySuppressionStore?: ProactivitySuppressionStore;
+  /** 出口策略（2026-12-11，Sentinel 式）：授权/审计查询面；未注入时不挂载 */
+  egressPolicy?: EgressPolicyService;
+  /** 凭证保险箱（2026-12-11）：只暴露元数据，不返回明文；null=主密钥不可用 */
+  credentialBroker?: CredentialBroker | null;
   /** 统一主动性管道（docs/proactivity-architecture.md）；可选，未注入时诊断路由不挂载 */
   proactivePipeline?: import("../../proactivity/proactive-pipeline.js").ProactivePipeline | null;
   /** 手机信号 15 分钟聚合桶（§7.2）；可选，未注入时诊断不出 phoneSignals */

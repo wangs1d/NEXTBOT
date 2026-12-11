@@ -653,6 +653,10 @@ import { createOfflineEventPusher } from "../proactivity/offline-event-pusher.js
 import { AlarmClockService, buildWakeFallback } from "../services/alarm-clock/alarm-clock-service.js";
 import { registerAlarmRoutes } from "../routes/http/alarms.js";
 import { ProactivePipeline, IN_CONVERSATION_WINDOW_MS } from "../proactivity/proactive-pipeline.js";
+import { MessageOutbox } from "../proactivity/message-outbox.js";
+import { unreadFactId, goalFactId } from "../proactivity/fact-identity.js";
+import { EgressPolicyService } from "../security/egress-policy.js";
+import { CredentialBroker } from "../security/credential-broker.js";
 import { SilenceLog } from "../proactivity/silence-log.js";
 import { PendingConfirmationStore } from "../proactivity/pending-confirmation-store.js";
 import { PreferenceChangeTrigger } from "../proactivity/triggers/preference-change-trigger.js";
@@ -835,7 +839,24 @@ export async function createAppServices(
   const companionService = new CompanionService();
   const agentMemorySyncService = new AgentMemorySyncService();
   const unifiedIdempotencyService = new UnifiedIdempotencyService();
-  const toolRegistry = new ToolRegistry();
+  // ─── 安全边界（2026-12-11，Sentinel 式）───
+  // 出口策略：花钱/不可逆动作必须有用户侧能力授权，其余放行并审计。
+  // 凭证保险箱：真实密钥只在宿主侧注入，模型上下文只出现 `$cred:connector:name`。
+  const securityDataDir = join(getDataDir(), "security");
+  const egressPolicy = new EgressPolicyService({
+    grantsPath: join(securityDataDir, "capabilities.json"),
+    auditPath: join(securityDataDir, "egress-audit.ndjson"),
+  });
+  let credentialBroker: CredentialBroker | null = null;
+  try {
+    credentialBroker = new CredentialBroker({ dataDir: securityDataDir });
+  } catch (err) {
+    console.warn(`[Security] 凭证保险箱不可用（凭证代理禁用）: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const toolRegistry = new ToolRegistry({
+    egress: egressPolicy,
+    ...(credentialBroker ? { credentials: credentialBroker } : {}),
+  });
   const lifeSignalHubService = new LifeSignalHubService(
     join(getDataDir(), "life-signals.json"),
   );
@@ -5896,51 +5917,6 @@ export async function createAppServices(
     ? null
     : registerFeeder(sensorKernel, "mail_watch", "mail");
 
-  // 天气一行话缓存（30min 刷新，按 actor 分桶）：规则 tick 按用户读自己的那一行，
-  // 多租户下不能共用"最近交互用户"的天气。只刷新 24h 内有交互的用户，避免云端
-  // 为全量历史账号发天气请求。
-  const weatherLineByActor = new Map<string, string | null>();
-  const refreshWeatherLineFor = async (actorId: string): Promise<void> => {
-    try {
-      const prefs = weatherPrefsService.get(actorId);
-      const loc = prefs ?? (await weatherLocationProvider(actorId));
-      if (!loc?.latitude || !loc?.longitude) {
-        weatherLineByActor.set(actorId, null);
-        return;
-      }
-      const brief = await weatherService.getBrief(
-        loc.latitude,
-        loc.longitude,
-        // 时区只认定位带回来的值，没有就让接口按坐标推导（auto）；
-        // 绝不能用服务器 process.env.TZ 冒充用户所在时区。
-        loc.timezone || "auto",
-        loc.label,
-      );
-      weatherLineByActor.set(
-        actorId,
-        `${brief.weatherText}，${Math.round(brief.todayMinC)}-${Math.round(brief.todayMaxC)}°C${brief.peakRainPct >= 50 ? "，有雨记得带伞" : ""}`,
-      );
-    } catch {
-      weatherLineByActor.set(actorId, null);
-    }
-  };
-  const refreshWeatherLine = async (): Promise<void> => {
-    const cutoff = Date.now() - 24 * 3600_000;
-    const active = new Set(
-      proactivityHub
-        .exportActors()
-        .filter((a) => a.lastInteractionAt >= cutoff)
-        .map((a) => a.actorId),
-    );
-    for (const id of weatherLineByActor.keys()) {
-      if (!active.has(id)) weatherLineByActor.delete(id);
-    }
-    await Promise.all([...active].map((id) => refreshWeatherLineFor(id)));
-  };
-  void refreshWeatherLine();
-  const weatherTimer = setInterval(() => void refreshWeatherLine(), 30 * 60_000);
-  if (typeof weatherTimer.unref === "function") weatherTimer.unref();
-
   // 目标板（L4 预执行）：后台预执行结果经 goal 流进评估器
   const goalBoard = new GoalBoard({
     dataPath: proactivityFabricPath,
@@ -6177,11 +6153,9 @@ export async function createAppServices(
     defaultActorId: primaryActor,
     hub: proactivityHub,
     scheduleTasks: scheduleTaskService,
-    weatherLineByActor,
     messageHub: messageHubService,
     goalBoard,
     interestWatcher,
-    brainCenter,
     goalSignalBridgeRef,
     discoveryRef,
   });
@@ -6278,10 +6252,10 @@ export async function createAppServices(
           };
         })
         .filter((t): t is NonNullable<typeof t> => t !== null);
-      const unread = [
-        ...new Set(builtinServices.unreadSenders?.(actorId) ?? []),
-      ];
-      const goals = (builtinServices.readyGoals?.(actorId) ?? []).map((g) => g.title);
+      const unreadFacts = builtinServices.unreadSenders?.(actorId) ?? [];
+      const unread = [...new Set(unreadFacts.map((f) => f.name))];
+      const goalFacts = builtinServices.readyGoals?.(actorId) ?? [];
+      const goals = goalFacts.map((g) => g.title);
       const goalLine = builtinServices.activeGoalLine?.(actorId) ?? null;
       // 共享上下文（2026-11-25 接缝 2）：在场/屏幕/位置/活动/情绪/未闭环事/关注话题
       // 不再在这里各拼一份，改由 readSharedContext 统一归一——情报判断读的也是它。
@@ -6321,6 +6295,8 @@ export async function createAppServices(
         tasks,
         unread,
         goals,
+        unreadFacts,
+        goalFacts,
         interests: ctx.interests,
         goalLine,
         findings: ctx.findings,
@@ -6347,8 +6323,6 @@ export async function createAppServices(
     intakeAggregate: (actorId, aggregate, opportunity) => {
       const evaluator = briefingEvaluatorRef.current;
       if (!evaluator) throw new Error("proactive_batch_not_ready");
-      // 一天一版：同一件事每天最多再进一次评审，昨天的沉默不压到今天。
-      const dayKey = new Date(opportunity.at).toISOString().slice(0, 10);
       let intaken = 0;
       for (const f of aggregate.structuredFindings ?? []) {
         evaluator.intakeProposal({
@@ -6376,28 +6350,35 @@ export async function createAppServices(
       // 未读消息：只带发件人（不读正文，正文在消息中心由 Agent 按需查）。
       // 2026-12-05 修：批量评审只收结构化发现 + 逾期任务，未读/目标这类老 pulse 材料
       // 被静默丢弃——聚合认为"有材料"，评审队列却是空的，主动性于是退化成几乎不开口。
-      for (const sender of aggregate.unread.slice(0, 3)) {
-        const name = sender.trim();
+      // 2026-12-11：身份钉在「会话 + 来信时刻」这一条事实上，不再用当天日期桶。
+      for (const fact of (aggregate.unreadFacts ?? []).slice(0, 3)) {
+        const name = fact.name.trim();
         if (!name) continue;
+        const identity = unreadFactId(actorId, fact.conversationId, fact.at);
         evaluator.intakeProposal({
-          proposalId: `pulse_unread:${dayKey}:${name}`, actorId, kind: "pulse_unread", tier: "social", importance: "low",
-          dedupKey: `pulse_unread:${actorId}:${dayKey}:${name}`, sourceKey: `pulse_unread:${dayKey}:${name}`,
+          proposalId: `pulse_unread:${identity}`, actorId, kind: "pulse_unread", tier: "social", importance: "low",
+          dedupKey: identity,
+          sourceKey: `pulse_unread:${fact.conversationId}`, sourceVersion: fact.at,
           title: "", summary: `${name} 那边还有未读消息没看（只看到未读状态，没读正文，不要编内容）。`,
-          evidence: ["pulse_unread", `sender:${name}`], createdAt: opportunity.at,
-          originAt: opportunity.at, expiresAt: opportunity.at + 6 * 3600_000,
+          evidence: ["pulse_unread", `sender:${name}`, `conversation:${fact.conversationId}`],
+          createdAt: opportunity.at, originAt: fact.at, expiresAt: opportunity.at + 6 * 3600_000,
           source: "pulse_unread", subject: name,
         });
         intaken += 1;
       }
       // 目标板里已经备好的结果：用户点名要做的事做完了，值得告诉他。
-      for (const title of aggregate.goals.slice(0, 3)) {
-        const name = title.trim();
+      // 身份 = goalId + 结果版本；同一结果不会因为跨天重新变成新事实。
+      for (const fact of (aggregate.goalFacts ?? []).slice(0, 3)) {
+        const name = fact.title.trim();
         if (!name) continue;
+        const goalId = fact.id ?? name;
+        const identity = goalFactId(actorId, goalId, fact.version ?? name);
         evaluator.intakeProposal({
-          proposalId: `pulse_goal:${dayKey}:${name}`, actorId, kind: "pulse_goal", tier: "social", importance: "medium",
-          dedupKey: `pulse_goal:${actorId}:${dayKey}:${name}`, sourceKey: `pulse_goal:${dayKey}:${name}`,
+          proposalId: `pulse_goal:${identity}`, actorId, kind: "pulse_goal", tier: "social", importance: "medium",
+          dedupKey: identity,
+          sourceKey: `pulse_goal:${goalId}`, sourceVersion: fact.version ?? name,
           title: "", summary: `你之前交代的事有结果了：${name}`,
-          evidence: ["pulse_goal", `goal:${name}`], createdAt: opportunity.at,
+          evidence: ["pulse_goal", `goal:${goalId}`], createdAt: opportunity.at,
           originAt: opportunity.at, expiresAt: opportunity.at + 6 * 3600_000,
           source: "pulse_goal", subject: name,
         });
@@ -7008,12 +6989,17 @@ export async function createAppServices(
         return;
       }
       if (kind !== "sms") return;
-      // 短信两条后续链路的取数窗口不同：
+      // 短信三条后续链路的取数窗口不同：
       //   - 账单/快递：只吃最近 7 天新增（历史存量不该重复入账）；
       //   - 票务/预约：提前预订的短信可能早于 7 天，放宽到 30 天，真正过期的事件
-      //     由日程物化桥的时间闸拦掉（宁漏不误）。
+      //     由日程物化桥的时间闸拦掉（宁漏不误）；
+      //   - 情报判断：只吃**当天**来信。首次全量同步/外部改动重扫会带出几十天的
+      //     历史短信，旧短信（如云服务/运营商的未读提醒）会被当成新材料再推一遍。
       const billCutoff = Date.now() - 7 * 24 * 60 * 60_000;
       const scheduleCutoff = Date.now() - 30 * 24 * 60 * 60_000;
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const intelCutoff = todayStart.getTime();
       const scheduleDrafts: ReturnType<typeof extractSmsScheduleDrafts> = [];
       const intelSignals: Array<Parameters<typeof proactivitySensors.smsFeeder>[0]> = [];
       for (const signal of records) {
@@ -7056,8 +7042,9 @@ export async function createAppServices(
           }
           // ② 抽不出结构化条目、但确有生活信号的短信（到账/欠费/罚单/停电…），
           // 交给情报判断池：由模型决定现在说 / 稍后说 / 不说，不全量喂原始短信。
+          // 只收当天来信（见上方 intelCutoff）：历史短信不再回炉重判重推。
           const verdict = assessSmsUsefulness(text);
-          if (verdict.useful && verdict.reason === "life_signal") {
+          if (signal.at >= intelCutoff && verdict.useful && verdict.reason === "life_signal") {
             intelSignals.push({
               actorId,
               at: signal.at,
@@ -7430,6 +7417,12 @@ export async function createAppServices(
   // 纯规则零 LLM）→ 投递（全部在线设备 fan-out 直推，两端离线升级手机推送）→ outcome 回传自适应冷却。
   // 频控与 hub 共用 proactivityGovernor（单一预算口径）；known actor 状态随管道落盘重启恢复，
   // 重启后 hub 才能在用户开口前自主发起问候。
+  // 消息 outbox（2026-12-11，对齐 Muse「消息即历史」）：所有主动消息先落这条账，
+  // 再让各通道（WS/手机推送）读同一条冻结正文；通知只是消息的外壳。
+  // 放在推送服务之前：提醒/任务回执等直接推送也要先有消息行。
+  const proactiveMessageOutbox = new MessageOutbox(
+    join(getDataDir(), "proactivity", "outbox.json"),
+  );
   const proactivePushService = new MobilePushService({
     registryPath: join(getDataDir(), "proactivity", "push-tokens.json"),
   });
@@ -7445,8 +7438,32 @@ export async function createAppServices(
    *  - `task`：任务结果全文已由 appendTaskRecord 落线程（推送只是摘要）。
    */
   async function pushWithChatMirror(input: PushInput): Promise<PushAttemptResult> {
+    // I1：先落消息行，再通知。提醒/任务回执等直接推送也遵守同一条不变量。
+    const mirrorText = String(input.body ?? "").trim();
+    const shouldMirror =
+      !input.skipChatMirror && !input.silent && !input.event && input.kind !== "task" && input.kind !== "evening_digest" && !!mirrorText;
+    const outboxMessageId = `pm_push_${input.stableKey ?? input.deliveryId}`;
+    if (shouldMirror) {
+      proactiveMessageOutbox.record({
+        messageId: outboxMessageId,
+        actorId: input.actorId,
+        topicId: `push:${input.kind}`,
+        kind: input.kind,
+        title: input.title,
+        text: mirrorText,
+        importance:
+          input.importance === "critical" || input.importance === "high" || input.importance === "medium"
+            ? input.importance
+            : "low",
+        channel: "mobile_push",
+      });
+    }
     const result = await proactivePushService.push(input);
-    if (!result.ok) return result;
+    if (!result.ok) {
+      if (shouldMirror) proactiveMessageOutbox.markAttempt(outboxMessageId, "mobile_push", input.deliveryId, String(result.reason ?? ""));
+      return result;
+    }
+    if (shouldMirror) proactiveMessageOutbox.markDelivered(outboxMessageId, { channel: "mobile_push", deliveryId: input.deliveryId });
     // 幂等命中（同一件事已推过）→ 正文上一次已经写过线程/WAL，这里绝不重复落。
     if (result.deduped) return result;
     if (
@@ -7458,7 +7475,7 @@ export async function createAppServices(
     ) {
       return result;
     }
-    const text = String(input.body ?? "").trim();
+    const text = mirrorText;
     if (!text) return result;
     try {
       getChatThreadStore().appendAssistantFollowup(
@@ -8059,9 +8076,10 @@ export async function createAppServices(
   setHealthService(healthService);
   healthServiceRef.current = healthService;
   // 简报评估器（2026-12-03）：扫描类发现先攒批、一次评估、合成一条。用 ref 解循环依赖
-  // （管道 flush 时回调它，它提交时又要回管道）。
+  // （管道 flush 时回调它，它提交时又要回管道）。outbox 在推送服务处已创建，两者共用。
   const proactivePipeline = new ProactivePipeline({
     dataPath: join(getDataDir(), "proactivity"),
+    messageOutbox: proactiveMessageOutbox,
     // 扫描类发现的批量评估挂在既有 30s tick 上（不新增定时器）
     onFlush: (now) => briefingEvaluatorRef.current?.flush(now),
     batchIntake: (p) => {
@@ -8728,6 +8746,9 @@ export async function createAppServices(
 
   registerHttpRoutes(app, {
     pictureKits,
+    // 安全面（2026-12-11）：出口能力授权 / 审计 / 凭证元数据
+    egressPolicy,
+    credentialBroker,
     // 选点卡拖图重推候选（/api/ride/pickup-candidates）直接调滴图
     mcpClientService,
     toolRegistry,

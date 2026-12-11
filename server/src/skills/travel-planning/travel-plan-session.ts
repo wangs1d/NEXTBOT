@@ -904,7 +904,10 @@ function deriveEndFromStart(session: PlanSession): void {
  * 降级轮：正则抓目的地/天数/日期，只用文字问最关键的缺口，不出卡
  * （问题卡全部由编排器生成，没有编排器就没有卡）。
  */
-async function fallbackTurn(session: PlanSession): Promise<PlanSessionTurn> {
+async function fallbackTurn(
+  session: PlanSession,
+  service?: PlanningService,
+): Promise<PlanSessionTurn> {
   const lastUser =
     [...session.history].reverse().find((h) => h.role === "user")?.content ?? "";
   const destMatch =
@@ -934,6 +937,13 @@ async function fallbackTurn(session: PlanSession): Promise<PlanSessionTurn> {
       ? `${session.destination}好地方！打算玩几天？说天数或日期都行。`
       : "信息差不多齐了，我来出一版方案。";
   if (session.destination) say = await backfillOriginFromLocation(session, say);
+  // 降级轮（编排器不可用/超时）同样要进入「挑一挑」：此前这里只出 ready +
+  // 空卡，用户在手机端永远看不到挑选地点卡（2026-12-11 复测根因之一）。
+  if (ready && service && !session.guideSent && !session.guideSelections) {
+    const guideTurn = await tryGuideTurn(session, service, []);
+    if (guideTurn) return guideTurn;
+    say = `${say}（这次的候选没取到，我先按口碑排序；想挑哪里直接说也行）`;
+  }
   session.history.push({ role: "assistant", content: say });
   return {
     ok: true,
@@ -1342,10 +1352,8 @@ const GUIDE_LABELS: Record<"view" | "stay", string> = {
 };
 
 /** 两段筛选的先后顺序：先景点、再住宿，每段一张独立卡。 */
-// 2026-11-14 用户定稿：种草只选游玩地点；住宿已在预订卡用真实房价选过，
-// 不再在筛选阶段单独问住宿。
-const GUIDE_ORDER: Array<"view" | "stay"> = ["view"];
-
+// 2026-11-14 用户定稿：默认只选游玩地点（住宿已在预订卡用真实房价选过）。
+// 2026-12-11：用户本轮明确要「靠海 / 私人泳池」时，住宿段重新出现并排在景点之后。
 const GUIDE_SHORT_LABELS: Record<"view" | "stay", string> = {
   view: "景点",
   stay: "住宿",
@@ -1368,10 +1376,13 @@ const GUIDE_STAGE_INVITE: Record<"view" | "stay", string> = {
  */
 function pendingGuideStage(session: PlanSession): "view" | "stay" | null {
   if (!session.guideSent || !session.guide) return null;
-  for (const key of GUIDE_ORDER) {
-    const cat = session.guide.cats.find((c) => c.key === key);
-    if (!cat || cat.items.length === 0) continue;
-    if ((session.guideSelections?.[key]?.length ?? 0) === 0) return key;
+  // 按候选里实际存在的段依次检查（view 永远排在 stay 前，因为 buildGuideCandidates
+  // 按 view→stay 组装 cats）。此前只遍历 GUIDE_ORDER=["view"]：一旦景点段为空、
+  // 只剩住宿候选，pendingGuideStage 恒为 null → 整张筛选卡被静默跳过，用户
+  // 在手机端就「看不到挑一挑的卡片」，直接跳去预算（2026-12-11 复测确认）。
+  for (const cat of session.guide.cats) {
+    if (cat.items.length === 0) continue;
+    if ((session.guideSelections?.[cat.key]?.length ?? 0) === 0) return cat.key;
   }
   return null;
 }
@@ -1435,8 +1446,17 @@ async function buildGuideCandidates(
   try {
     // 落位诉求从用户原话里抽（「住得离兵马俑近点」）：抽到才按距离重排住宿段。
     const focus = extractHotelFocus(composePlanningInput(session));
+    // 本轮原文里的游玩/住宿诉求（靠海、私人泳池、浮潜、潜水方便…）必须参与
+    // 候选排序与住宿选型——此前只抽 hotelFocus，其余偏好全丢，用户说了半天
+    // 需求，卡片里看不出任何对应（2026-12-11 反馈）。
+    const prefs = extractPreferences(
+      composePlanningInput(session),
+      preferencesOf(session),
+      session.destination,
+    );
     const g = await service.buildDestinationGuide(session.destination, 6, {
       actorId: session.actorId,
+      prefs,
       ...(focus ? { hotelFocus: focus.focus, hotelFocusRef: focus.ref } : {}),
     });
     const toItems = (list: GuideCandidate[]): PlanSessionGuideItem[] =>
@@ -1482,6 +1502,59 @@ async function buildGuideCandidates(
     );
     return false;
   }
+}
+
+/**
+ * 从会话原话提炼一句需求回执，让用户看到「我说的话有被接住」。
+ * 只列真正影响本轮候选/住宿的诉求，没说到就不硬凑。
+ */
+function requirementPhrase(session: PlanSession): string {
+  const prefs = extractPreferences(
+    composePlanningInput(session),
+    preferencesOf(session),
+    session.destination,
+  );
+  const bits: string[] = [];
+  if (prefs.seaside) bits.push("靠海");
+  if (prefs.pool) bits.push("带泳池");
+  if (prefs.experienceDriven) bits.push("浮潜/潜水这类玩法");
+  return bits.length > 0 ? `按你说的${bits.join("、")}，` : "";
+}
+
+/**
+ * 信息齐后进入「挑一挑」的唯一入口（正常轮 / 编排器降级轮共用）。
+ *
+ * 候选生成成功且有可勾选的段 → 返回 guide_ready 回执；生成失败/候选为空
+ * 返回 null，由调用方如实告诉用户「这轮候选没取到、先按口碑排」，绝不
+ * 静默跳过（2026-12-11 复测：编排器 401 降级时直接出预算，卡片从未出现过）。
+ */
+async function tryGuideTurn(
+  session: PlanSession,
+  service: PlanningService | undefined,
+  cards: PlanSessionCard[],
+): Promise<PlanSessionTurn | null> {
+  if (!service || session.guideSent || session.guideSelections) return null;
+  const built = await buildGuideCandidates(session, service);
+  if (!built) return null;
+  session.guideSent = true;
+  session.ready = true;
+  session.pendingQuestion = undefined;
+  const stage = pendingGuideStage(session);
+  if (!stage) return null;
+  const guideCard = guideCardForStage(session, stage);
+  if (!guideCard) return null;
+  const guideSay = `${session.destination}的必玩景点整理好了。${requirementPhrase(session)}${GUIDE_STAGE_INVITE[stage]}`;
+  session.history.push({ role: "assistant", content: guideSay });
+  return {
+    ok: true,
+    sessionId: session.id,
+    state: "guide_ready",
+    say: guideSay,
+    cards: [...cards.filter((c) => c.type !== "choice"), guideCard],
+    draft: null,
+    budget: null,
+    dossier: buildDossier(session, "guide_ready"),
+  } satisfies PlanSessionTurn;
 }
 
 /** 筛选卡之后的自选补充卡：写名字即可，留空表示没有。 */
@@ -1605,7 +1678,7 @@ async function runTurn(
   session.budgetApproved = false;
 
   const orch = await orchestrateTurn(session);
-  if (!orch) return await fallbackTurn(session);
+  if (!orch) return await fallbackTurn(session, service);
 
   const prevDestination = session.destination;
   if (orch.updates.destination) session.destination = orch.updates.destination;
@@ -1680,31 +1753,13 @@ async function runTurn(
         : "想去哪儿玩？";
   }
 
-  // 信息齐 → 生成全量候选，下发景点筛选卡（2026-11-14 起只问游玩地点，
-  // 不做机票/高铁/酒店预订）。勾完进入补心愿，选中的地点作为心愿清单交给规划引擎。
+  // 信息齐 → 生成全量候选，下发筛选卡（挑一挑）。候选失败不再静默跳过：
+  // guideMissed 为真时在最终回执正文里如实说明，用户不会「突然就出预算」。
+  let guideMissed = false;
   if (ready && service && !session.guideSent && !session.guideSelections) {
-    const built = await buildGuideCandidates(session, service);
-    if (built) {
-      session.guideSent = true;
-      session.ready = true;
-      session.pendingQuestion = undefined;
-      const stage = pendingGuideStage(session);
-      const guideCard = stage ? guideCardForStage(session, stage) : null;
-      if (guideCard && stage) {
-        const guideSay = `${session.destination}的必玩景点整理好了。${GUIDE_STAGE_INVITE[stage]}`;
-        session.history.push({ role: "assistant", content: guideSay });
-        return {
-          ok: true,
-          sessionId: session.id,
-          state: "guide_ready",
-          say: guideSay,
-          cards: [...cards.filter((c) => c.type !== "choice"), guideCard],
-          draft: null,
-          budget: null,
-          dossier: buildDossier(session, "guide_ready"),
-        };
-      }
-    }
+    const guideTurn = await tryGuideTurn(session, service, cards);
+    if (guideTurn) return guideTurn;
+    guideMissed = true;
   }
 
   // 分段筛选进行中、用户却先打了字：说的景点照收进补充心愿，再续发当前段的卡。
@@ -1761,12 +1816,15 @@ async function runTurn(
     } satisfies PlanSessionTurn;
   }
 
+  if (guideMissed) {
+    say = `${say}（这次的候选没取到，我先按口碑排序；想挑哪里直接说也行）`;
+  }
   session.ready = ready;
   session.history.push({
     role: "assistant",
     content: (
       say + (session.pendingQuestion ? `（问题卡·${session.pendingQuestion.question}）` : "")
-    ).slice(0, 200),
+    ).slice(0, 220),
   });
 
   return {
@@ -2432,10 +2490,12 @@ export function registerTravelPlanSessionRoutes(
         // 「全部交给你」：剩余各段按推荐序代选（景点3/住宿2），直接进补心愿。
         const topN: Record<"view" | "stay", number> = { view: 3, stay: 2 };
         const selections = merged();
-        for (const key of GUIDE_ORDER) {
+        // 按候选里实际存在的段代选（含「靠海/泳池」诉求才出现的住宿段），
+        // 不能只遍历 GUIDE_ORDER=["view"]，否则住宿段永远空着。
+        for (const cat of session.guide.cats) {
+          const key = cat.key;
           if (selections[key].length > 0) continue;
-          const cat = session.guide.cats.find((c) => c.key === key);
-          if (cat && cat.items.length > 0) {
+          if (cat.items.length > 0) {
             selections[key] = cat.items.slice(0, topN[key]).map((i) => i.name);
           }
         }

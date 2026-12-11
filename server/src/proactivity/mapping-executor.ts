@@ -49,19 +49,12 @@ export type AttentionEvent = {
   actorId?: string;
 };
 
-/** 规则可消费的外部数据源（查询型程序数据：日程/承诺/天气/未读/兴趣/记忆） */
+/** AgentPulse 聚合用的数据源（规则本身只读状态板，不再消费这些查询） */
 export type RuleServices = {
   /**
-   * 今日日程（**按 actor 过滤**，2026-10-23 跨账号泄漏根修）。
-   * 旧签名 `() => …` 走的是全库查询，规则按 actor tick 时把别人的日程
-   * 显示给了当前用户（实测 eval 账号的日程出现在真实用户的时间轴里）。
-   */
-  listTodayTasks?: (actorId: string) => Array<{ title: string; runAt?: number | string }>;
-  /**
-   * AgentPulse 材料用日程（2026-11-23）：与 listTodayTasks 的差别是**带实体信息**
-   * ——taskId（领域动作的落点）、recurrence、状态，并且把「今天已过点、单次、
-   * 还没完成」的安排也纳入。主动消息问「还去吗」时，只有带上 taskId 才挂得上
-   * 「完成 / 改天」这类真按钮；否则只能回退成按了不改变状态的假按钮。
+   * AgentPulse 材料用日程（2026-11-23）：带 taskId（领域动作的落点）、recurrence、
+   * 状态，并且把「今天已过点、单次、还没完成」的安排也纳入。主动消息问「还去吗」
+   * 时，只有带上 taskId 才挂得上「完成 / 改天」这类真按钮。
    */
   listPulseTasks?: (actorId: string) => Array<{
     taskId: string;
@@ -73,11 +66,14 @@ export type RuleServices = {
     actionable?: boolean;
     overdue?: boolean;
   }>;
-  weatherLine?: (actorId: string) => string | null;
-  unreadSenders?: (actorId: string) => string[];
-  readyGoals?: (actorId: string) => Array<{ title: string; body: string }>;
+  /**
+   * 未读会话事实（2026-12-11）：带上会话 id 与来信时刻，供主动评审用**事实身份**
+   * 去重，而不是「当天日期」桶。`at` 是会话最后一条来信时间；新来信 = 新事实。
+   */
+  unreadSenders?: (actorId: string) => Array<{ name: string; at: number; conversationId: string }>;
+  /** 就绪目标：id/版本用于事实身份去重（缺省仍可用 title 兜底）。 */
+  readyGoals?: (actorId: string) => Array<{ id?: string; version?: string | number; title: string; body: string }>;
   interestLines?: (actorId: string) => string[];
-  recallMemory?: (actorId: string, query: string, limit: number) => Promise<string[]> | string[];
   /**
    * 感知 → 目标桥（2026-10-10）：某 actor 的"一句话目标上下文"（如
    * 「你还在推进「学英语」，下一步是「背 20 个词」」）。规则文案据此从

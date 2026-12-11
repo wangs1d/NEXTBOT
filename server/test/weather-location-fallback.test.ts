@@ -122,22 +122,50 @@ test("成功结果不进任何跨轮缓存：每次问天气都真正执行 hand
   assert.equal(calls, 2, "两轮都真正执行 handler，不得被跨轮结果缓存短路");
 });
 
-// ─── 模型自报城市必须有原话背书（2026-12-04 真机事故）─────────────────────
-// 用户站在兴义问「今天天气怎么样」，模型把 city 填成「上海」（线索来自几天前
-// 聊过的行程），旧实现里 city 非空就短路掉实时 GPS，天气卡答了上海。
+// ─── query 地点优先（2026-12-11 用户定稿）─────────────────────────────────
+// 天气按「query 里点名的地点」查：上传了地点（place；旧字段 city 兼容）就按该
+// 地点解析坐标，绝不再回退设备定位。只有完全没给地点时才走 GPS。
 
-test("原话没提城市时，模型自报的 city 一律丢弃，改用设备实时定位", async () => {
+test("上传了地点（旧字段 city 兼容）→ 按该地点查天气，不回退设备定位", async () => {
   const registry = buildRegistry();
+  let gpsCalls = 0;
   const { ok, result } = await registry.execute(
     "weather.get_local",
     { city: "上海" },
-    { ...BASE_CONTEXT, userText: "今天天气怎么样", requestLocation: async () => XINGYI },
+    {
+      ...BASE_CONTEXT,
+      userText: "今天天气怎么样",
+      requestLocation: async () => {
+        gpsCalls++;
+        return XINGYI;
+      },
+    },
   );
 
+  assert.equal(gpsCalls, 0, "给了地点就不该再请求设备定位");
   assert.equal(ok, true);
-  assert.equal(result.ok, true);
-  assert.match(String(result.locationLabel), /兴义市/, "必须以设备坐标所在地出天气");
-  assert.doesNotMatch(String(result.locationLabel), /上海/);
+  // 解析成败取决于外网；契约是「地点不能被设备定位顶替」，不是必须联网成功。
+  assert.doesNotMatch(String(result.locationLabel ?? ""), /兴义/, "地点不能被设备定位顶替");
+});
+
+test("给了 place（任意地点）同样不回退设备定位", async () => {
+  const registry = buildRegistry();
+  let gpsCalls = 0;
+  const { ok } = await registry.execute(
+    "weather.get_local",
+    { place: "大润发" },
+    {
+      ...BASE_CONTEXT,
+      userText: "大润发天气怎么样",
+      requestLocation: async () => {
+        gpsCalls++;
+        return XINGYI;
+      },
+    },
+  );
+  // 解析成败取决于外网；这里只锁「不得回退定位」这一契约。
+  assert.equal(gpsCalls, 0, "给了 place 就不该再请求设备定位");
+  assert.equal(typeof ok, "boolean");
 });
 
 test("原话点名了城市 → 尊重用户说的城市（模型转述成立）", async () => {

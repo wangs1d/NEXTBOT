@@ -118,7 +118,7 @@ function makeHarness() {
 
   const executor = new MappingExecutor({
     board,
-    rules: buildBoardRules({}),
+    rules: buildBoardRules(),
     defaultActorId: () => ACTOR,
     dataPath: dir,
     nowFn: () => clock.t,

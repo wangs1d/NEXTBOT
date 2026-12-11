@@ -52,6 +52,7 @@ import {
   lookupHotelPrice,
   lookupTransportPrice,
   lookupFlyaiHotAttractions,
+  lookupHotelOptions,
   restaurantCostOf,
 } from './travel-live-pricing.js';
 import { emitTravelProgress } from './travel-progress-bus.js';
@@ -1542,6 +1543,12 @@ export class PlanningService {
         dislikeTags?: string[];
         dislikeNames?: string[];
       };
+      /** 本轮用户原文偏好（extractPreferences 产物）：靠海/泳池/体验向等直接
+       *  参与景点排序与住宿选型，让「我说要浮潜」在卡面上有落点 */
+      prefs?: Pick<
+        TripPreferences,
+        'seaside' | 'pool' | 'experienceDriven' | 'activities' | 'kids' | 'hotelTier' | 'stayWishlist'
+      >;
     } = {},
   ): Promise<{
     destination: string;
@@ -1561,7 +1568,25 @@ export class PlanningService {
     const perCat = Math.min(16, Math.max(6, Math.floor(per) || dayBasedPer));
     // 飞猪热门榜与 POI 搜索并发起跑：热门加权、官图种子、实价预填都吃它（30 分钟缓存）
     const hotListPromise = lookupFlyaiHotAttractions(destination, 12);
-    const dest = await this.searchDestination(destination);
+    // POI 库整体不可用不能让筛选卡一起挂：热搜榜自带坐标/票价/简介，足够撑起
+    // 一张可勾选的景点卡。此前 searchDestination 抛错 → buildGuideCandidates
+    // catch → 整张卡静默消失（2026-12-11 复测）。
+    let dest: Awaited<ReturnType<PlanningService['searchDestination']>>;
+    try {
+      dest = await this.searchDestination(destination);
+    } catch (err) {
+      console.warn(
+        `[PlanningService] 种草候选 POI 搜索失败，改走飞猪热搜榜：${err instanceof Error ? err.message : String(err)}`,
+      );
+      dest = {
+        destination,
+        center: { latitude: 0, longitude: 0 },
+        attractions: [],
+        hotels: [],
+        restaurants: [],
+        fromCache: false,
+      };
+    }
     const favKeys = this.favoriteKeysForActor(opts.actorId);
     // 排序键只用真实信号，缺失一律沉底，末位用原始搜索序（同输入必同序，不抖）。
     const favRank = (p: RawPOI, type: 'attraction' | 'hotel' | 'restaurant') =>
@@ -1573,6 +1598,8 @@ export class PlanningService {
     // 画像信号（travel 双端②同源权重）：负反馈降权、出片/体验向加分。
     // 只影响「选一选」卡的入选排序，不删除（保留兜底池）。
     const hints = opts.profileHints ?? {};
+    /** 本轮原话偏好：靠海/泳池/体验向；没传就是空，排序完全退回热度+评分。 */
+    const prefs = opts.prefs;
     const dislikeNames = new Set(hints.dislikeNames ?? []);
     const dislikeTags = hints.dislikeTags ?? [];
     // 飞猪热门榜（与 searchDestination 并发拉取，此处只等结果）：
@@ -1604,6 +1631,14 @@ export class PlanningService {
       if (dislikeTags.some((t) => t && hay.includes(t.toLowerCase()))) s += SCORING.attraction.dislikeTag;
       if (hints.photoDriven && (p.photo?.spot || p.socialHeat?.level === 'hot')) s += SCORING.attraction.photoBoost;
       if (hints.experienceDriven && SCORING.experienceTagRe.test(hay)) s += SCORING.attraction.experienceBoost;
+      // 本轮原话偏好直接参与排序（此前只吃画像 hints，用户本轮说的靠海/浮潜全丢）
+      if (prefs?.experienceDriven && SCORING.experienceTagRe.test(hay)) s += SCORING.attraction.experienceBoost;
+      if (prefs?.seaside && /(海|滩|湾|岛|浮潜|潜水|冲浪|beach|bay|coast|seaside|ocean|reef)/i.test(hay)) {
+        s += SCORING.attraction.seaside;
+      }
+      if (prefs?.pool && /(泳池|游泳池|水上乐园|pool|swimming|water ?park)/i.test(hay)) {
+        s += SCORING.attraction.activities;
+      }
       // 热门榜命中加权：榜单名次越靠前加得越多，5A/4A 等级再吃一小笔
       const hot = hotHit(p);
       if (hot) {
@@ -1612,6 +1647,14 @@ export class PlanningService {
         s += 3 + rankBonus + (hot.poiLevel ? hot.poiLevel * 0.2 : 0);
       }
       return s;
+    };
+    /** 榜单条目对本轮诉求的匹配分（榜单本身只有名次，没有用户诉求维度）。 */
+    const hotReqScore = (h: (typeof hotList)[number]): number => {
+      const hay = `${h.name} ${h.description ?? ''}`.toLowerCase();
+      let v = 0;
+      if (prefs?.experienceDriven && SCORING.experienceTagRe.test(hay)) v += 2;
+      if (prefs?.seaside && /(海|滩|湾|岛|浮潜|潜水|冲浪|beach|bay|coast|reef)/i.test(hay)) v += 2;
+      return v;
     };
     /**
      * 景点段候选（2026-12-10 用户定调：直接从飞猪热门榜按 listRank 名次找对应景点）：
@@ -1632,7 +1675,11 @@ export class PlanningService {
       const popularN = Math.min(perCat - nicheSlots, Math.max(scored.length, hotList.length));
       const rankNo = (h: (typeof hotList)[number]) =>
         Number(/第(\d+)名/.exec(h.rankLabel)?.[1] ?? NaN);
-      const ordered = [...hotList].sort((a, b) => (rankNo(a) || 99) - (rankNo(b) || 99));
+      // 用户本轮点名的玩法优先（浮潜/潜水/海边），同分再按榜单名次——不然
+      // 说了半天诉求，榜单还是按平台热度原样排。
+      const ordered = [...hotList].sort(
+        (a, b) => hotReqScore(b) - hotReqScore(a) || (rankNo(a) || 99) - (rankNo(b) || 99),
+      );
       const takenPois = new Set<string>();
       const hot: Array<{ h: (typeof hotList)[number] | null; poi: RawPOI | null }> = [];
       // 榜单层：池内命中 → 复用 POI；池外条目必须有坐标才能成卡（缺坐标进不了地图/行程）
@@ -1875,6 +1922,43 @@ export class PlanningService {
     const out: Record<'view' | 'stay', GuideCandidate[]> = { view: [], stay: [] };
     // jobs 已按「榜单名次 → 小众垫尾」的最终展示序构建，原序即输出序
     out.view = jobs.map((j) => j.cand);
+
+    // 住宿段：默认不出（2026-11-14 定稿只挑游玩地点）；只有用户本轮明确说了
+    // 「靠海 / 私人泳池」这类住宿诉求时才给——用户点名了诉求就必须有落点，
+    // 否则卡片里完全看不出「我说的话被听见了」。候选走飞猪实时酒店，价与评分真实。
+    if (prefs && (prefs.seaside || prefs.pool)) {
+      const kw = [prefs.seaside ? '海景' : '', prefs.pool ? '泳池' : '']
+        .filter(Boolean)
+        .join(' ');
+      try {
+        const hotels = await lookupHotelOptions({
+          city: dest.destination,
+          keywords: kw,
+          limit: 6,
+        });
+        out.stay = hotels.map((h) => {
+          const media = travelMediaStore
+            .imageUrls('hotel', h.name, undefined, dest.destination)
+            .slice(0, 3);
+          return {
+            name: h.name,
+            address: h.address ?? '',
+            tags: [h.star ?? '', h.near ?? ''].filter(Boolean),
+            photos: h.image ? [h.image, ...media.filter((u) => u !== h.image)].slice(0, 3) : media,
+            intro: [h.near, h.star].filter(Boolean).join(' · '),
+            ...(h.rating != null ? { rating: h.rating } : {}),
+            ...(h.amount != null
+              ? { price: h.amount, pricePending: false, priceNote: '飞猪实时房价，以下单页为准' }
+              : { price: null, pricePending: true, priceNote: '实时房价待核价' }),
+            metrics: [],
+          } satisfies GuideCandidate;
+        });
+      } catch (e) {
+        console.warn(
+          `[PlanningService] 住宿候选（${kw}）获取失败: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+    }
 
     // 住宿落位锚点：用户原话 → 本屏首选景点 → 目的地中心 → 不下发。
     const stayAnchor = await this._guideStayAnchor(

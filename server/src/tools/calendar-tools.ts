@@ -804,7 +804,9 @@ export function registerCalendarTools(
         nextRunAt: t.nextRunAt,
         runAt: t.runAt,
         // 最近 5 次的真实时刻：用户说「这周三那次」时，occurrenceAt 从这里取值，
-        // 不要自己按星期推算（会撞上跳过/改期后的实例）。
+        // 不要自己按星期推算（会撞上跳过/改期后的实例）。行程视图现在也保留
+        // 已经过去的那几跳（见 listTaskViewsBySession），按 from/to 与 lastRunAt
+        // 判断已知/未知，别把已响过的当成未来安排。
         occurrences: t.occurrences.slice(0, 5),
         // 已完成的提醒（from 传过去时间才会出现在结果里）：lastRunAt 是其真实
         // 响过时刻，属于过去事件，据此回答「过了吗/几点响的」，别再当成未来安排。

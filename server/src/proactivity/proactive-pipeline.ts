@@ -16,6 +16,8 @@ import { ProposalStore } from "./proposal-store.js";
 import { SilenceLog } from "./silence-log.js";
 import { SpokenLedger } from "./spoken-ledger.js";
 import { mergeDistinctLines } from "./text-duplicate.js";
+import { resolveUserFacingText, isMaterialAsBody } from "./user-facing-text.js";
+import type { MessageOutbox } from "./message-outbox.js";
 import { TopicStore } from "./topic-store.js";
 import { OutboundBroker } from "./outbound-broker.js";
 import { CONFIRMATION_TTL_MS, type PendingConfirmation, PendingConfirmationStore } from "./pending-confirmation-store.js";
@@ -82,6 +84,11 @@ export type ProactivePipelineDeps = {
   confirmations?: PendingConfirmationStore;
   /** 提案级确认的批准动作（装配层定义：如承诺代催的落地行为 + 助手动态留痕） */
   onProposalApproved?: (p: ProactiveProposal) => void;
+  /**
+   * 消息 outbox（2026-12-11）：先持久化消息行，再通知。生产必须注入；
+   * 未注入 = 单测/老装配回退旧行为（不改变语义，只是少了持久化保证）。
+   */
+  messageOutbox?: MessageOutbox;
   /** 分级触达钩子：提案级 ask_first 登记后回调（装配层经 ReachRouter 投递+升级） */
   onPendingConfirmation?: (entry: PendingConfirmation) => void;
   /**
@@ -205,9 +212,10 @@ function mergeIntoSlotText(
   host: ProactiveProposal,
   rest: ProactiveProposal[],
 ): ProactiveProposal {
-  const bodyOf = (p: ProactiveProposal): string => String(p.directText ?? p.summary ?? "").trim();
+  // 合并只拼**用户可见正文**（directText/title），绝不把内部材料 summary 拼进来
+  const bodyOf = (p: ProactiveProposal): string => resolveUserFacingText(p);
   // 同一件事被两条链路各说一遍时，合并后仍会重复同一句——按内容去掉重复行
-  const lines = mergeDistinctLines([host, ...rest].map(bodyOf)) || host.summary;
+  const lines = mergeDistinctLines([host, ...rest].map(bodyOf)) || resolveUserFacingText(host);
   const fingerprints = [...new Set([host, ...rest].flatMap((p) => p.findingFingerprints ?? []))];
   const summary = lines;
   return {
@@ -258,6 +266,7 @@ export class ProactivePipeline {
       governor: deps.governor,
       topics: this.topics,
       spoken: this.spoken,
+      outbox: deps.messageOutbox,
       now: () => deps.nowFn?.() ?? Date.now(),
       deliverWs: (p, text) => {
         const result = deps.delivery.deliver(p, text as OpenedBody, p.title);
@@ -810,6 +819,10 @@ export class ProactivePipeline {
       // 事由账本（2026-12-03）：每件事上次什么时候说的、冷静期到哪天、攒了几条没说
       topics: this.topics.snapshot().slice(-60),
       batchReview: this.deps.reviewDiagnostics?.() ?? null,
+      // 消息 outbox（2026-12-11）：最近落库的消息行 + 状态，排查「通知里的正文哪来的」
+      outbox: this.deps.messageOutbox
+        ? { stats: this.deps.messageOutbox.stats(), recent: this.deps.messageOutbox.snapshot(30) }
+        : null,
     };
   }
 
@@ -874,9 +887,19 @@ export class ProactivePipeline {
     }
     if (this.pushesInFlight.has(p.dedupKey)) return;
     const push = this.deps.mobilePush;
+    // 推送正文只取用户可见文本（directText/title），绝不回退到内部材料 summary。
+    const resolvedText = resolveUserFacingText(p);
+    if (!resolvedText) {
+      this.store.take(p.dedupKey);
+      console.log(`[ProactivePipeline] 无用户可见正文，放弃离线推送 kind=${p.kind} actor=${p.actorId}`);
+      return;
+    }
 
     if (push && push.hasChannel(p.actorId)) {
       this.pushesInFlight.add(p.dedupKey);
+      // Outbox：先把消息行落库（正文冻结），推送只读这条消息的文本。
+      const persisted = this.broker.ensureMessage(p, resolvedText, "mobile_push");
+      const pushText = persisted.text;
       const deliveryId = p.reviewedBatchId ? `d_${p.reviewedBatchId}` : `dp_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
       // 「通知即界面」：离线推送同样签发动作意图。厂商通道渲染不出按钮（系统模板），
       // 但通知里带上 intentId → 点开进 App 能直接处理这个决策（降级路径同一套语义）。
@@ -887,7 +910,7 @@ export class ProactivePipeline {
         try {
           const intent = registerIntentForProposal(intentService, p, {
             title: p.title,
-            body: String(p.directText ?? p.summary),
+            body: pushText,
             deliveryId,
           });
           if (intent) {
@@ -905,7 +928,7 @@ export class ProactivePipeline {
           actorId: p.actorId,
           // 华为通道强制 title 非空（80100003 Illegal payload）
           title: p.title?.trim() || "提醒",
-          body: p.directText ?? p.summary ?? p.title ?? "点击查看详情",
+          body: pushText,
           importance: p.importance,
           kind: p.kind,
           deliveryId,
@@ -918,7 +941,8 @@ export class ProactivePipeline {
         })
         .then((result) => {
           if (!result.ok) {
-            this.handlePushFailure(p, deliveryId, String(result.reason ?? ""));
+            this.broker.notePushAttempt(p, pushText, deliveryId, String(result.reason ?? ""));
+            this.handlePushFailure(p, deliveryId, String(result.reason ?? ""), persisted.messageId);
             return;
           }
           // 送达：这时才出队消费（失败要留在待发区重试）
@@ -930,7 +954,7 @@ export class ProactivePipeline {
             this.deps.discovery.settle(p.findingFingerprints, "delivered");
           }
           // 推送成功 = 用户真的收到了这条：走统一出口补记（同一 messageId，不重复落历史）
-          this.broker.markDelivered(p, String(p.directText ?? p.summary ?? p.title ?? ""));
+          this.broker.markDelivered(p, pushText);
           this.deps.onReviewReceipt?.(p, "delivered");
           this.store.flush();
           if (!isEssentialProactive(p)) {
@@ -951,7 +975,7 @@ export class ProactivePipeline {
         })
         .catch((err) => {
           // 通道抛异常与「返回失败」同待遇：可重试，别静默吞掉
-          this.handlePushFailure(p, deliveryId, String(err));
+          this.handlePushFailure(p, deliveryId, String(err), persisted.messageId);
         }).finally(() => { this.pushesInFlight.delete(p.dedupKey); this.store.flush(); });
       this.trackPush(task);
       return;
@@ -976,7 +1000,12 @@ export class ProactivePipeline {
    * token 失效（80300002）重试同一个死 token 没有意义——直接丢，客户端重注册后
    * 新提案会走新 token。
    */
-  private handlePushFailure(p: ProactiveProposal, deliveryId: string, reason: string): void {
+  private handlePushFailure(
+    p: ProactiveProposal,
+    deliveryId: string,
+    reason: string,
+    messageId?: string,
+  ): void {
     const now = this.deps.nowFn?.() ?? Date.now();
     const attempts = (this.pushRetries.get(p.dedupKey) ?? 0) + 1;
     this.pushRetries.set(p.dedupKey, attempts);
@@ -1005,6 +1034,7 @@ export class ProactivePipeline {
     }
 
     // 超出重试窗口 / token 失效 / 次数用尽：如实丢弃并留痕（不制造"还在补"的假象）
+    if (messageId) this.deps.messageOutbox?.markFailed(messageId, reason || "push_failed");
     this.deps.onReviewReceipt?.(p, "dropped");
     this.store.take(p.dedupKey);
     this.pushRetries.delete(p.dedupKey);
@@ -1183,7 +1213,7 @@ export class ProactivePipeline {
     // 目标播报等）此前完全绕过频控——每来一个信号就一条。现在与管道共用 broker：
     // 重复内容直接不说；这件事在冷静期转「想法」；距上一条不够久则入队等窗口。
     // 用户自己的提醒/闹钟/critical 在 gate 内部豁免。
-    const body = String(p.directText ?? p.summary ?? "").trim();
+    const body = resolveUserFacingText(p);
     const g = this.broker.gate(p, body || p.title);
     if (g.action === "drop") {
       console.log(
@@ -1236,13 +1266,18 @@ export class ProactivePipeline {
     if (p.reviewedBatchId && p.reviewRevision && this.deps.validateReviewed?.(p) === false) return;
     const push = this.deps.mobilePush;
     if (!push || !push.hasChannel(p.actorId)) return;
+    const pushText = resolveUserFacingText(p);
+    if (!pushText) return;
+    // 灰区补推同样先落消息行：通知正文来自冻结消息，而不是重新拼 proposal
+    const persisted = this.broker.ensureMessage(p, pushText, "mobile_push");
+    const body = persisted.text;
     const clock = () => this.deps.nowFn?.() ?? Date.now();
     const deliveryId = p.reviewedBatchId ? `d_${p.reviewedBatchId}` : `dc_${clock().toString(36)}_${(this.pushSeq++).toString(36)}`;
     const task = push
       .push({
         actorId: p.actorId,
         title: p.title?.trim() || "提醒",
-        body: p.directText ?? p.summary ?? p.title ?? "点击查看详情",
+        body,
         importance: p.importance,
         kind: p.kind,
         deliveryId,
@@ -1286,7 +1321,7 @@ export class ProactivePipeline {
     // 已说过 / 这件事在冷静期 / 距上一条不够久 —— 三道闸只在 broker.gate 里实现一次，
     // 管道、直投车道、离线补推共用同一套语义。此前这三段逻辑散在本方法与 speakDirect
     // 两处，任何一条新链路都会漏掉其中一段。
-    const body = String(p.directText ?? p.summary ?? "").trim();
+    const body = resolveUserFacingText(p);
     const bypassGate = p.source === "topic_dismiss";
     const g = this.broker.gate(p, body || p.title, { bypassThrottle: bypassGate });
     if (g.action === "drop") {
@@ -1309,7 +1344,7 @@ export class ProactivePipeline {
     }
     if (g.action === "idea") {
       // 冷静期内又有新进展：不发消息、不丢弃——落「想法」面，等用户自己翻到
-      this.broker.landAsIdea({ ...p, topicId: g.topic.topicId }, body || p.summary, g.topic);
+      this.broker.landAsIdea({ ...p, topicId: g.topic.topicId }, body || p.title, g.topic);
       const decision: ArbitrationDecision = {
         proposal: { ...p, topicId: g.topic.topicId },
         verdict: "merged",

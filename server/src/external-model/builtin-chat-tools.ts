@@ -225,11 +225,12 @@ export const INFO_WEB_CHAT_TOOLS: ChatCompletionTool[] = [
     function: {
       name: "weather.get_local",
       description:
-        "获取当地天气与穿衣建议（Open-Meteo）。\n" +
+        "获取指定地点/当地的天气与穿衣建议（Open-Meteo + 高德）。\n" +
         "⚠️ 温度/体感/湿度/天气现象这类实时事实只能说本轮回执里的数：凭感觉、印象或旧对话里自己说过的值（哪怕是你上一轮亲口报的）都不算依据，用户质疑你之前报的温度时先调本工具重查，不要凭记忆确认。\n" +
-        "⚠️ 不要猜测用户所在城市——如果用户未明确说城市名，不要传 city/latitude/longitude，工具会自动获取用户真实位置。\n" +
-        "用户明确说了城市名时才传 city（如「上海天气」→ city:'上海'）。\n" +
-        "timezone 一般不要传：缺省 auto 由用户坐标推导当地时区（服务器时区与出口 IP 都不参与）。\n" +
+        "⚠️ 地点参数是「query 里点名的地点」，不是设备定位：用户说了哪个地点，就把那个地点原样传进 place——城市、区县、商场、小区、景点都可以（如「上海天气」→ place:'上海'；「大润发天气」→ place:'大润发'；正在规划行程时问目的地天气 → place:目的地）。工具只会按这个地点查天气，不会拿用户当前位置顶替。\n" +
+        "只有用户完全没说地点（如「明天天气怎么样」）时才不要传 place，工具才会取用户真实位置。\n" +
+        "city 仅用于同名地点消歧（可选）：如「大润发」全国几百家时，可同时传 city:'兴义' 指定城市。\n" +
+        "timezone 一般不要传：缺省 auto 由地点坐标推导当地时区（服务器时区与出口 IP 都不参与）。\n" +
         "服务端会自动读取用户本轮原话判断查哪一天，无需你纠结 days/focus——问明天就只回明天、问后天就只回后天，" +
         "绝不会出现卡片与正文各说一天的情况；同时按原话裁剪回执维度：点问温度/湿度/风/降雨时回执只含问到的项，正文只答问到的内容即可，概览类提问（天气怎么样）回执才是全量。下面两个参数只是可选兜底，通常不用传。\n" +
         "可选 days：预报天数 1-16，仅多日需求（未来一周/某几天）才需要，缺省单日。" +
@@ -247,7 +248,12 @@ export const INFO_WEB_CHAT_TOOLS: ChatCompletionTool[] = [
         properties: {
           latitude: { type: "number" },
           longitude: { type: "number" },
-          city: { type: "string", description: "城市名（与坐标二选一）" },
+          place: {
+            type: "string",
+            description:
+              "query 里点名的地点（城市/区县/商场/小区/景点都行，如「三亚」「大润发」）。用户没提地点才不传。",
+          },
+          city: { type: "string", description: "同名地点消歧用的城市名（可选，如「大润发」+ city:'兴义'）" },
           timezone: { type: "string" },
           locationLabel: { type: "string", description: "展示用地点名" },
           days: { type: "integer", description: "预报天数 1-16，仅多日需求才传；缺省单日。服务端已按用户原话自动判定，通常不用传" },

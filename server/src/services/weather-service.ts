@@ -445,6 +445,143 @@ export async function geocodeCity(name: string): Promise<GeocodeHit | null> {
   return hit;
 }
 
+/** 天气查询地点解析结果（不是设备定位：只代表 query 里点名的那个地点）。 */
+export type WeatherPlaceHit = {
+  /** 真实命中的地点名（如「大润发(兴义店)」） */
+  name: string;
+  latitude: number;
+  longitude: number;
+  /** 展示用地点串（名字 · 区/市） */
+  label: string;
+};
+
+/** 行政区后缀（判断「用户说的是城市/区县」还是「POI 名」）。 */
+const ADMIN_SUFFIX_RE = /(特别行政区|维吾尔自治区|壮族自治区|回族自治区|自治区|自治州|地区|盟|市|省|区|县|旗)$/u;
+
+function stripAdminSuffix(name: string): string {
+  return name.replace(ADMIN_SUFFIX_RE, "").trim();
+}
+
+/**
+ * POI 名 → 坐标（高德 place/text）：返回 POI 原名 + 区/市，不拿城市名顶替。
+ * 就近坐标只用于同名 POI 消歧（全国几百家大润发），不改变地点本身。
+ */
+async function lookupWeatherPoi(
+  place: string,
+  opts: { cityHint?: string; near?: { latitude: number; longitude: number } },
+): Promise<WeatherPlaceHit | null> {
+  const key = (process.env.AMAP_WEB_KEY ?? "").trim();
+  if (!key) return null;
+  try {
+    const params = new URLSearchParams({
+      key,
+      keywords: place,
+      offset: "5",
+      page: "1",
+      extensions: "base",
+    });
+    const hint = (opts.cityHint ?? "").trim();
+    if (hint) params.set("city", hint);
+    if (opts.near) {
+      const gcj = wgs84ToGcj02(opts.near.latitude, opts.near.longitude);
+      params.set("location", `${gcj.longitude},${gcj.latitude}`);
+      params.set("sortrule", "distance");
+    }
+    const res = await fetch(`https://restapi.amap.com/v3/place/text?${params.toString()}`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      status?: string;
+      pois?: Array<{
+        name?: string;
+        location?: string;
+        pname?: string | string[];
+        cityname?: string | string[];
+        adname?: string | string[];
+      }>;
+    };
+    const pois = (data.status === "1" ? data.pois : []) ?? [];
+    if (pois.length === 0) return null;
+    // 优先选「名字包含查询词」的那条（同名连锁店很多，第一条可能是别家分店）
+    const core = stripAdminSuffix(place).toLowerCase();
+    const poi =
+      pois.find((p) => {
+        const n = (p.name ?? "").toLowerCase();
+        return core && n.includes(core);
+      }) ?? pois[0];
+    const [lngText, latText] = (poi?.location ?? "").split(",");
+    const gcjLat = Number(latText);
+    const gcjLng = Number(lngText);
+    if (!Number.isFinite(gcjLat) || !Number.isFinite(gcjLng)) return null;
+    // place/text 返回 GCJ-02；内部链路统一 WGS-84
+    const wgs = gcj02ToWgs84(gcjLat, gcjLng);
+    const pick = (v: string | string[] | undefined): string =>
+      (Array.isArray(v) ? (v[0] ?? "") : (v ?? "")).trim();
+    const name = (poi?.name ?? "").trim() || place;
+    return {
+      name,
+      latitude: wgs.latitude,
+      longitude: wgs.longitude,
+      label: [name, pick(poi?.adname) || pick(poi?.cityname) || pick(poi?.pname)]
+        .filter(Boolean)
+        .join(" · "),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 地点名 → 天气坐标（2026-12-11 用户定稿）。
+ *
+ * 用户 query 里出现什么地点（城市/区县/商场/小区/景点），就按那个地点查天气，
+ * **展示用地点原名**（「蜈支洲岛」就显示蜈支洲岛，不退回「三亚市」）：
+ *   1) 明确的行政区（带市/区/县/省等后缀，或地理编码名与查询同名）→ 用地理编码坐标，
+ *      展示名用用户原词；
+ *   2) 其余（POI 名：大润发、蜈支洲岛、某某小区）→ 高德 place/text，取 POI 原名；
+ *   3) POI 查不到才退回地理编码坐标，展示名仍用用户原词，绝不换成上一级城市。
+ * 就近坐标只用于同名 POI 消歧，不顶替地点本身。坐标统一 WGS-84；解析不到返回 null。
+ */
+export async function resolveWeatherPlace(
+  place: string,
+  opts: { cityHint?: string; near?: { latitude: number; longitude: number } } = {},
+): Promise<WeatherPlaceHit | null> {
+  const trimmed = place.trim();
+  if (!trimmed) return null;
+
+  const geo = await geocodeCity(trimmed).catch(() => null);
+  const looksAdmin = ADMIN_SUFFIX_RE.test(trimmed);
+  const sameName =
+    !!geo && stripAdminSuffix(geo.name).toLowerCase() === stripAdminSuffix(trimmed).toLowerCase();
+  // 1) 行政区：坐标用地理编码，展示名用用户原词（「兴义市」不再显示成「黔西南州」）
+  if (geo && (looksAdmin || sameName)) {
+    const display = looksAdmin ? trimmed : geo.name;
+    return {
+      name: display,
+      latitude: geo.latitude,
+      longitude: geo.longitude,
+      label: [display, geo.admin1, geo.country].filter(Boolean).join(" · "),
+    };
+  }
+
+  // 2) POI：必须展示 POI 原名（「蜈支洲岛」「大润发(兴义店)」）
+  const poi = await lookupWeatherPoi(trimmed, opts);
+  if (poi) return poi;
+
+  // 3) POI 没查到：退回地理编码坐标，展示名仍用用户原词，不换成上级城市名
+  if (geo) {
+    return {
+      name: trimmed,
+      latitude: geo.latitude,
+      longitude: geo.longitude,
+      label: [trimmed, geo.admin1, geo.country].filter(Boolean).join(" · "),
+    };
+  }
+  return null;
+}
+
 export class WeatherService {
   /**
    * 短时结果缓存（2026-11-01）：天气是慢工具（Open-Meteo 实测 5s+），而同一轮

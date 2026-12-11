@@ -10,6 +10,7 @@ import "package:flutter/rendering.dart";
 import "package:flutter/services.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:nextbot/features/camera_guidance/auto_composition.dart";
+import "package:nextbot/features/camera_guidance/auto_frame.dart";
 import "package:nextbot/features/camera_guidance/camera_coach_card.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_overlay.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_page.dart";
@@ -215,7 +216,7 @@ void main() {
     });
   }
 
-  testWidgets("automatic zoom reaches the platform in small steps",
+  testWidgets("automatic zoom walks the lens to the framing box in proportion",
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -234,13 +235,15 @@ void main() {
     await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 520)));
     await tester.pump(const Duration(milliseconds: 80));
-    // Two-stage auto zoom: a coarse step (<=0.20) then fine steps (<=0.08),
-    // never a jump straight to the target focal length.
+    // 主体只占框的三分之一，目标约 1.8×：比例闭环一步就推到位，
+    // 但单步不会超过 maxStepFactor，也绝不越过 3× 的数字变焦上限。
     final List<double> zooms = camera.zooms;
+    expect(zooms, isNotEmpty);
     expect(zooms.last, greaterThan(1.0));
-    expect(zooms.last, lessThanOrEqualTo(1.30));
+    expect(zooms.last, lessThanOrEqualTo(AutoFrame.maxAutoZoom));
     for (int i = 1; i < zooms.length; i++) {
-      expect((zooms[i] - zooms[i - 1]).abs(), lessThanOrEqualTo(0.21));
+      expect(zooms[i] / zooms[i - 1],
+          lessThanOrEqualTo(AutoFrame.maxStepFactor + 0.001));
     }
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));

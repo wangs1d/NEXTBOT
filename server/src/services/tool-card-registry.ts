@@ -1016,7 +1016,10 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
   // 列表卡（cardType=""）手机端现成渲染，每行一个选项：价格 + 名称 + 价格来源
   // 如实标注（api/scraped/database/estimated），模拟报价必须带标记。
   // book 阶段仍由模型带着 optionId 走两阶段确认，卡不代点。
-  "travel_booking.search": buildBookingSearchCard,
+  // 机票单独出「航班卡」：航司/航班号/起降时刻/价格/预订链接结构化透出，
+  // 通用列表卡只有一行价格+标题，用户要的「真实时刻和票价」看不出来。
+  // 非机票结果（酒店/火车票）仍走通用报价卡。
+  "travel_booking.search": (r) => buildTravelFlightCard(r) ?? buildBookingSearchCard(r),
   // 叫车报价单独出「选择车型卡」：通用列表卡没有可点的车型入口，手机端
   // 报价只能看不能选（用户反馈）。卡内动作把 optionId + 起终点原样带回，
   // 由 card.action 的两阶段确认闭环，不再让用户打字「就选经济型」。
@@ -1253,6 +1256,80 @@ const BOOKING_PRICE_SOURCE_LABELS: Record<string, string> = {
   list: "价格库",
   estimated: "估算",
 };
+
+/** 机票时刻「2026-12-20 23:10:00」→「12-20 23:10」；解析失败原样返回。 */
+function shortFlightTime(v: string): string {
+  const m = /^\d{4}-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(v.trim());
+  return m ? `${m[1]}-${m[2]} ${m[3]}:${m[4]}` : v.trim();
+}
+
+/**
+ * travel_booking.search（机票）→ travel_flight 卡。
+ *
+ * 只处理 extra.type=flight 的选项：把航班号/航司/起降时刻/舱位/价格/预订链接
+ * 结构化进 extra.flights，手机端专用卡按行渲染（时刻→票价→来源）。
+ * 酒店/火车票结果返回 null 回落通用报价卡。
+ */
+function buildTravelFlightCard(r: Record<string, unknown>): ToolCardPayload | null {
+  const rawOptions = Array.isArray(r.options) ? r.options : [];
+  if (rawOptions.length === 0) return null;
+  const flights: Array<{
+    optionId: string;
+    code: string;
+    from: string;
+    to: string;
+    departTime: string;
+    arriveTime: string;
+    seat: string;
+    amountCny: number | null;
+    bookingUrl: string;
+    priceSource: string;
+    note: string;
+  }> = [];
+  for (const raw of rawOptions.slice(0, 8)) {
+    const o = (raw ?? {}) as Record<string, unknown>;
+    const extra = (o.extra ?? {}) as Record<string, unknown>;
+    if (str(extra.type) !== "flight") continue;
+    const code = str(extra.code);
+    if (!code) continue;
+    flights.push({
+      optionId: str(o.id),
+      code,
+      from: str(extra.from),
+      to: str(extra.to),
+      departTime: str(extra.departTime),
+      arriveTime: str(extra.arriveTime),
+      seat: str(extra.seat),
+      amountCny: num(o.amountCny),
+      bookingUrl: str(extra.bookingUrl),
+      priceSource: str(extra.priceSource),
+      note: str(extra.priceNote),
+    });
+  }
+  if (flights.length === 0) return null;
+  const items: ToolCardItem[] = flights.map((f) => {
+    const dep = f.departTime ? shortFlightTime(f.departTime) : "";
+    const arr = f.arriveTime ? shortFlightTime(f.arriveTime) : "";
+    const route = f.from && f.to ? `${f.from}→${f.to}` : "";
+    const timeText = dep || arr ? `${dep}${arr ? ` – ${arr}` : ""}` : "";
+    const priceText = f.amountCny != null && f.amountCny > 0 ? `¥${f.amountCny}` : "价格以平台为准";
+    const source = BOOKING_PRICE_SOURCE_LABELS[f.priceSource] ?? "";
+    return {
+      type: f.amountCny != null && f.amountCny > 0 ? "num" : "check",
+      text: [timeText, `${f.code}${route ? ` ${route}` : ""}`, f.seat, priceText, source ? `来源：${source}` : ""]
+        .filter(Boolean)
+        .join(" · "),
+    };
+  });
+  const providerLabel = str(r.providerLabel) || str(r.provider) || "飞猪 FlyAI";
+  return {
+    title: "✈️ 实时航班",
+    items,
+    footer: `来源：${providerLabel} · 价格以下单页实价为准 · 点航班可去飞猪预订`,
+    cardType: "travel_flight",
+    extra: { flights },
+  };
+}
 
 /** 预订族报价 → 通用列表卡（travel/ride/restaurant/home_service 四族共用）。 */
 function buildBookingSearchCard(r: Record<string, unknown>): ToolCardPayload | null {
