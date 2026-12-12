@@ -232,8 +232,9 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
           context,
           metadata: { highSignal: opts.highSignal, ...provenance },
         });
-        if (!nodeId) throw new Error("Graph declined approved memory");
-        await this.humanLikeMemory.flushPersistence();
+        // 无异常的 null 是图侧策略性拒绝，不是失败：跳过图侧、继续 Mem0 侧。
+        // 判成失败会进生命周期重试账本无限重放（哥帅吗毒丸事故，2026-12-13）。
+        if (nodeId) await this.humanLikeMemory.flushPersistence();
       } catch (err) {
         failed++;
         console.error("[NarrativeMemoryFacade] 海马体写入失败:", err);

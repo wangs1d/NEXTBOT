@@ -384,7 +384,12 @@ export class MemoryBridgeService {
         // （统一抽取产物一次落图+Mem0）。显式声明身份，契约才抓得到第三个。
         writer: "MemoryBridgeService",
       });
-      if (approvedText && !graphNodeId) graphFailed = true;
+      // 无异常的 null 是图的策略性拒绝（遗忘/停用等），不是失败——判成失败会
+      // 进生命周期重试账本无限重放（哥帅吗毒丸事故，2026-12-13）。真失败必抛
+      // 异常，走下方 catch。
+      if (approvedText && !graphNodeId) {
+        console.info("[memory-bridge] 认知图策略性拒绝该条写入（不视为失败，继续 Mem0 侧）");
+      }
       if (graphNodeId) await this.graph.flushPersistence?.();
     } catch (err) {
       graphFailed = true;

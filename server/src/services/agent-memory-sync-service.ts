@@ -58,7 +58,7 @@ export class AgentMemorySyncService {
   /**
    * 启动时治愈存量污染行（2026-10-23「新对话把上次对话算进去」根因收口）。
    *
-   * 写入侧的洞已在 {@link gateLtmWrite} 补上（新数据不再产生），但库里已有
+   * 写入侧已根修（2026-12-13）：记忆判断权收归模型，写入门只做清洗；但库里已有
    * `[11:15] Agent: …` 这类**无日期逐字对话行**与 `[RENDER_HINT]` 残留。
    * 读取侧（memory-line-hygiene）虽然已在注入前剔除，但脏行仍会影响导出、
    * 诊断与二次抽取。这里在加载时一次性清掉并落盘，与 chat-thread-persist

@@ -23,39 +23,43 @@ import {
   sanitizeMemoryLinesForPrompt,
 } from "../src/agent/memory-line-hygiene.js";
 
-/* ── A. 写入侧：门必须拦住"带时刻的逐字对话"与中文数字提醒回执 ───────── */
+/* ── A. 写入侧：门只做清洗不裁决，语义判断归模型（2026-12-13 根修）────
+ * 旧契约（硬规则黑名单拒绝）已废除：门与下游存储各自私设硬规则会在边界
+ * 区间打架（哥帅吗毒丸事故——被门放行却被图退回，生命周期账本永不收敛）。
+ * 现契约：门剥离时间标签/装饰标记/角色前缀后放行，该不该记由模型裁决；
+ * 读取侧净化（B 组）继续兜底存量脏行与注入视图。 */
 
-test("A1 带行首时刻的角色行一律拒绝（[11:15] Agent: … 事故形态）", () => {
-  const cases = [
-    "[11:15] Agent: 提醒已经设好了，一分钟后就会提醒你：该睡觉啦",
-    "[15:39] Agent: 你老婆啊，鞠婧祎",
-    "[17:36] 用户: 四分分钟后提醒我去游泳吧",
-    "[10:10] Agent: [RENDER_HINT:structured] > 王哥，照片这次没搜到，图库是空的",
-    "[2026/10/08 周四 22:07] 用户: 我好饿",
+test("A1 带行首时刻的角色行：门只清洗不拒绝（[11:15] Agent: … 事故形态）", () => {
+  const cases: Array<[string, string]> = [
+    ["[11:15] Agent: 提醒已经设好了，一分钟后就会提醒你：该睡觉啦", "提醒已经设好了，一分钟后就会提醒你：该睡觉啦"],
+    ["[15:39] Agent: 你老婆啊，鞠婧祎", "你老婆啊，鞠婧祎"],
+    ["[17:36] 用户: 四分分钟后提醒我去游泳吧", "四分分钟后提醒我去游泳吧"],
+    ["[2026/10/08 周四 22:07] 用户: 我好饿", "我好饿"],
   ];
-  for (const line of cases) {
+  for (const [line, expected] of cases) {
     const v = gateLtmWrite(line, "kv:summary");
-    assert.equal(v.admit, false, `应拒绝：${line}`);
-    assert.equal(v.cleaned, "", "拒绝项不得产出清洗文本");
+    assert.equal(v.admit, true, `应放行（清洗后交模型裁决）：${line}`);
+    assert.equal(v.cleaned, expected, `清洗结果：${line}`);
   }
 });
 
-test("A2 带 ISO 时间戳 + 角色前缀同样拒绝（摘要块抄回 LTM 的形态）", () => {
+test("A2 带 ISO 时间戳 + 角色前缀：清洗后放行（摘要块抄回的形态）", () => {
   const v = gateLtmWrite(
     "[2026-10-21T02:08:12.663Z] [topic:general] Agent: 知道了，我记一下",
     "kv:summary",
   );
-  assert.equal(v.admit, false);
+  assert.equal(v.admit, true);
+  assert.equal(v.cleaned, "知道了，我记一下");
 });
 
-test("A3 中文数字的一次性提醒回执拒绝（旧正则只认阿拉伯数字）", () => {
+test("A3 中文数字的一次性提醒回执：门不再拦（该不该记归模型裁决）", () => {
   for (const line of [
     "提醒已经设好了，一分钟后就会提醒你：该睡觉啦",
     "定好了，两分钟后就喊你",
     "半小时后提醒你开会",
   ]) {
     const v = gateLtmWrite(line, "kv:summary");
-    assert.equal(v.admit, false, `应拒绝：${line}`);
+    assert.equal(v.admit, true, `应放行：${line}`);
   }
 });
 
@@ -184,15 +188,16 @@ test("C1 AgentMemorySyncService 启动时清理存量污染行并写回", async 
 
 /* ── D. 客户端同步通道（daily-chat-sync → KV session_recap）────────── */
 
-test("D1 [客户端同步] 角色行（时间标签+标记+角色）被写入门拒绝", () => {
-  const cases = [
-    "[11:15] [客户端同步] Agent: 提醒已经设好了，一分钟后就会提醒你：该睡觉啦",
-    "[21:06] [客户端同步] 用户: 帮我搜几张刘浩存最近的照片",
-    "[09:30] [客户端同步] Agent: 来了王哥，图给你捞上来了",
+test("D1 [客户端同步] 角色行：门清洗后放行（判断归模型）", () => {
+  const cases: Array<[string, string]> = [
+    ["[11:15] [客户端同步] Agent: 提醒已经设好了，一分钟后就会提醒你：该睡觉啦", "提醒已经设好了，一分钟后就会提醒你：该睡觉啦"],
+    ["[21:06] [客户端同步] 用户: 帮我搜几张刘浩存最近的照片", "帮我搜几张刘浩存最近的照片"],
+    ["[09:30] [客户端同步] Agent: 来了王哥，图给你捞上来了", "来了王哥，图给你捞上来了"],
   ];
-  for (const line of cases) {
+  for (const [line, expected] of cases) {
     const v = gateLtmWrite(line, "kv:recap");
-    assert.equal(v.admit, false, `应拒绝：${line}`);
+    assert.equal(v.admit, true, `应放行（清洗后交模型裁决）：${line}`);
+    assert.equal(v.cleaned, expected, `清洗结果：${line}`);
   }
 });
 

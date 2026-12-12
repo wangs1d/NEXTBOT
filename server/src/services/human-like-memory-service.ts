@@ -762,7 +762,10 @@ export class HumanLikeMemoryService {
     assertMemoryWriter("cognition_graph", opts?.writer ?? "HumanLikeMemoryService");
     const start = Date.now();
     const summary = text.trim().replace(/\s+/g, " ");
-    if (!summary || summary.length < 6) return null;
+    // 准入裁决只归写入门（ltm-write-gate）：图是执行者，不得另设长度门槛。
+    // 此前这里的 <6 私门槛与门的 <4 底线在 [4,6) 区间打架，「哥帅吗？」被门放行
+    // 却被图退回，bridge 把退回判成硬失败，生命周期账本每分钟重放、永不收敛。
+    if (!summary) return null;
     const suppression = peekMemorySuppressionStore();
     const identityBlocked = () => [source, ...memorySourceRefs(opts?.metadata)].some((ref) => suppression?.isIdentityForgotten(actorId, "source", ref));
     if (identityBlocked()) return null;

@@ -134,9 +134,11 @@ export interface SharedContext {
  * 不直接接管 cognize/decide 的完整流程，而是提供共享能力：
  *  - gatherContext: 统一收集记忆/状态/能力，避免 cognize 和 ProactionCortex 各自召回
  *  - decidePassive: 规则驱动的被动决策（替代 LLM 路由）
- *  - generateMemoryWrites: 规则化生成记忆条目
  *  - inferActionFromRoute: 基于路由规则触发动作
  *  - persistMemory: 统一记忆写入
+ *
+ * 2026-12-13 根修：移除 generateMemoryWrites（规则化记忆生成）。记忆写入的
+ * 判断权归模型（整合队列/统一抽取），规则化生成是无判断的裸直写旁路。
  */
 export class DecisionHub {
   private ruleRouter: RuleRouter;
@@ -474,8 +476,12 @@ export class DecisionHub {
     // 7. 响应：始终为空字符串（由 streamCompletion 生成，避免幻觉）
     const response = "";
 
-    // 8. 规则化生成记忆条目
-    const memoryWrites = this.generateMemoryWrites(input, route, context);
+    // 8. 记忆写入：决策中枢不再规则化生成记忆条目（2026-12-13 根修）。
+    // 此前的规则生成是无模型判断的裸直写旁路——每轮把用户原话 slice(0,200)
+    // 无条件灌进长期记忆管线，「哥帅吗？」由此成为生命周期账本里永不收敛的
+    // 重放毒丸。对话衍生的记忆候选由 turn-lifecycle 统一交整合队列
+    // （回声过滤 → LLM 裁决 → supersession → 落库），判断权归模型。
+    const memoryWrites: MemoryItem[] = [];
 
     // 9. 基于路由规则触发动作
     const action = this.inferActionFromRoute(route, input);
@@ -506,67 +512,6 @@ export class DecisionHub {
       confidenceReason: route.reason,
       toolPlan,
     };
-  }
-
-  /**
-   * 规则化生成记忆写入条目。
-   * 基于路由结果 + 用户消息内容规则化生成，不让 LLM 自由发挥。
-   */
-  generateMemoryWrites(
-    input: CognitiveInput,
-    route: RuleRouteDecision,
-    _context: CognitiveContext,
-  ): MemoryItem[] {
-    const writes: MemoryItem[] = [];
-    const userText = input.text ?? "";
-    const now = new Date().toISOString();
-
-    // 路由 1：complex → 写入"任务委派"记忆
-    if (route.mode === "tool_loop") {
-      writes.push({
-        actorId: input.actorId,
-        kind: "procedure",
-        domain: "procedural",
-        content: `委派子 Agent 处理：${userText.slice(0, 200)}`,
-        importance: route.confidence >= 0.9 ? "high" : "medium",
-        metadata: { tags: ["delegation", route.agentType ?? "unknown"] },
-        source: "chat",
-        timestamp: now,
-      });
-    }
-
-    // 路由 2：complex + 紧急事务 → 写入"敏感操作"记忆
-    if (route.mode === "tool_loop" && route.confidence >= 0.9) {
-      writes.push({
-        actorId: input.actorId,
-        kind: "event",
-        domain: "episodic",
-        content: `敏感事务触发：${userText.slice(0, 200)}（confidence=${route.confidence}）`,
-        importance: "critical",
-        sensitivity: "personal",
-        metadata: { tags: ["urgent", "transaction"] },
-        source: "chat",
-        timestamp: now,
-      });
-    }
-
-    // 通用：写入对话上下文记忆（所有路由都写）。
-    // 2026-11-04 修正：正文只放用户原话。此前拼的 `（路由：xxx）` 协议后缀会被
-    // ltm-write-gate 的 TASK_STATE_RE（`（路由` 模式）整条拒掉——用户当轮陈述的
-    // 持久事实（"我领养了只猫叫煤球"）从未到达 Mem0/叙事抽取器，长期记忆
-    // "聊过但没存下"的总病根。路由信息已在 metadata.tags，无需进正文。
-    writes.push({
-      actorId: input.actorId,
-      kind: "event",
-      domain: "episodic",
-      content: userText.slice(0, 200),
-      importance: "medium",
-      metadata: { tags: ["conversation", route.mode] },
-      source: "chat",
-      timestamp: now,
-    });
-
-    return writes;
   }
 
   /**

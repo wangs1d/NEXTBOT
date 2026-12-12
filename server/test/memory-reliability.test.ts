@@ -65,15 +65,22 @@ test("reject plus side data executes commands without putting rejected raw text 
   } finally { fixture.bridge.close(); }
 });
 
-test("graph rejection or durable-commit failure never issues a successful receipt", async () => {
+test("graph policy decline commits without receipt-loop; graph throw still never issues a successful receipt", async () => {
   const fixture = bridgeFixture();
   try {
+    // 图无异常返回 null = 策略性拒绝（遗忘/停用等），不是失败——判失败会进
+    // 生命周期重试账本无限重放（「哥帅吗？」毒丸事故，2026-12-13）。
     fixture.graph.ingest = async () => null;
-    assert.equal((await fixture.bridge.writeUnified("actor", "event:1", "用户喜欢周末爬山", { context: "main", highSignal: true })).ok, false);
+    const declined = await fixture.bridge.writeUnified("actor", "event:1", "用户喜欢周末爬山", { context: "main", highSignal: true });
+    assert.equal(declined.ok, true);
+    assert.equal(declined.status, "committed");
+    assert.equal(fixture.bridge.hasRecentWrite("actor", "用户喜欢周末爬山"), true);
+    // 真失败（抛异常）仍然不能收到成功回执，且不落去重账本（用新文本绕开去重短路）
     fixture.graph.ingest = async () => "node";
     fixture.graph.flushPersistence = async () => { throw new Error("disk unavailable"); };
-    await assert.rejects(fixture.bridge.writeUnified("actor", "event:1", "用户喜欢周末爬山", { context: "main", highSignal: true }), /disk/);
-    assert.equal(fixture.bridge.hasRecentWrite("actor", "用户喜欢周末爬山"), false);
+    const other = "用户喜欢周末潜水";
+    await assert.rejects(fixture.bridge.writeUnified("actor", "event:2", other, { context: "main", highSignal: true }), /disk/);
+    assert.equal(fixture.bridge.hasRecentWrite("actor", other), false);
   } finally { fixture.bridge.close(); }
 });
 
