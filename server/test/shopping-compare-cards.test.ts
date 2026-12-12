@@ -29,6 +29,7 @@ import {
   recordShoppingDecisionPage,
 } from "../src/services/shopping-decision-store.js";
 import { registerShoppingDecisionRoutes } from "../src/routes/http/shopping-decision.js";
+import { installTestIdentity } from "./support/test-identity.js";
 
 /* ─────────────── 1. compare.prices builder ─────────────── */
 
@@ -589,7 +590,8 @@ test("决策页路由：POST /shopping/compare 只读触发（缺服务 503 / �
   assert.equal(s503.statusCode, 503);
   await appNoDeps.close();
 
-  // 带服务：透传 query/platforms/actorId 到 comparePrices，回执原样返回
+  // 带服务：透传 query/platforms 到 comparePrices，回执原样返回；
+  // 身份（2026-12-12）从请求凭据裁决，body.actorId 不再参与。
   const calls: Array<{ query: string; opts: Record<string, unknown>; ctx: unknown }> = [];
   const stubService = {
     comparePrices: async (ctx: unknown, query: string, opts: Record<string, unknown>) => {
@@ -599,6 +601,7 @@ test("决策页路由：POST /shopping/compare 只读触发（缺服务 503 / �
   } as unknown as ShoppingCompareService;
   const app = Fastify();
   registerShoppingDecisionRoutes(app, { shoppingCompareService: stubService });
+  installTestIdentity(app, "u1", "token");
   await app.ready();
 
   const missing = await app.inject({
@@ -611,7 +614,7 @@ test("决策页路由：POST /shopping/compare 只读触发（缺服务 503 / �
   const okRes = await app.inject({
     method: "POST",
     url: "/shopping/compare",
-    payload: { query: "iPhone 16 128G", platforms: ["jd", "taobao"], actorId: "u1", limit: 3 },
+    payload: { query: "iPhone 16 128G", platforms: ["jd", "taobao"], actorId: "someone-else", limit: 3 },
   });
   assert.equal(okRes.statusCode, 200);
   assert.equal(okRes.json().ok, true);
@@ -621,7 +624,7 @@ test("决策页路由：POST /shopping/compare 只读触发（缺服务 503 / �
   assert.deepEqual(opts.platforms, ["jd", "taobao"]);
   assert.equal(opts.limit, 3);
   const ctx = calls[0]!.ctx as { userId?: string };
-  assert.equal(ctx.userId, "u1");
+  assert.equal(ctx.userId, "u1", "归属恒为裁决身份，自报 actorId 被忽略");
 
   await app.close();
 });

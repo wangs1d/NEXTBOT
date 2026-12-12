@@ -1,6 +1,6 @@
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import {
   travelPlanStore,
   type StoredTravelPlan,
@@ -173,16 +173,12 @@ const bookingSchema = z.object({
  * travelPlanningService 未装配时所有端点返回 503（仿 not enabled 模式）。
  */
 /**
- * 请求归属 actor：query 优先、body 兜底（身份钉死由 access-auth 钩子负责）。
- * 皆空时 resolveActorId 归入 anonymous 桶——仍按 actor 分区，绝不回落到全局共享。
+ * 请求归属 actor（2026-12-12）：只认请求凭据的裁决结果，不再读 query/body
+ * 自报值——行程、收藏、分享码都是账号数据，冒充别人邮箱即可读写别人的行程。
+ * 身份不足时写好 401 并返回 null。
  */
-function actorIdOf(request: { query: unknown; body: unknown }): string {
-  const q = (request.query ?? {}) as { userId?: string; sessionId?: string };
-  const b = (request.body ?? {}) as { userId?: string; sessionId?: string };
-  return resolveActorId({
-    userId: q.userId ?? b.userId,
-    sessionId: (q.sessionId ?? b.sessionId) ?? "",
-  });
+function actorIdOf(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 export function registerTravelPlanRoutes(
@@ -279,7 +275,8 @@ export function registerTravelPlanRoutes(
     if (!requireService(reply)) return;
     // 动态数据（规划/编辑/视频回填后即时变化）：禁中间层缓存，浏览器每次验证
     reply.header("Cache-Control", "no-cache");
-    const actorId = actorIdOf(request);
+    const actorId = actorIdOf(request, reply);
+    if (!actorId) return;
     // 历史行程卡面图重复时换图（同步段优先，网络部分后台继续）
     void deps.travelPlanningService?.diversifyPlanCoversForActor?.(actorId);
     return { ok: true, plans: travelPlanStore.listSummariesForActor(actorId, 20) };
@@ -331,7 +328,9 @@ export function registerTravelPlanRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const plan = requirePlan(reply, actorIdOf(request), parsed.data.planId);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const plan = requirePlan(reply, __actor, parsed.data.planId);
     if (!plan) return;
     // 冷层权威数据源（视频回填/编辑后即时变化）：禁中间层缓存，浏览器每次验证
     reply.header("Cache-Control", "no-cache");
@@ -345,7 +344,9 @@ export function registerTravelPlanRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const removed = travelPlanStore.removeForActor(actorIdOf(request), parsed.data.planId);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const removed = travelPlanStore.removeForActor(__actor, parsed.data.planId);
     if (!removed) {
       return reply.code(404).send({ ok: false, error: `行程不存在：${parsed.data.planId}` });
     }
@@ -368,7 +369,9 @@ export function registerTravelPlanRoutes(
       if (!patch.success) {
         return reply.code(400).send({ ok: false, error: patch.error.flatten() });
       }
-      const plan = requirePlan(reply, actorIdOf(request), params.data.planId);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const plan = requirePlan(reply, __actor, params.data.planId);
       if (!plan) return;
       if (!checkVersion(reply, plan, request)) return;
       const item = requireItem(reply, plan, params.data.dayIndex, params.data.itemIndex);
@@ -398,7 +401,9 @@ export function registerTravelPlanRoutes(
       if (!params.success) {
         return reply.code(400).send({ ok: false, error: params.error.flatten() });
       }
-      const plan = requirePlan(reply, actorIdOf(request), params.data.planId);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const plan = requirePlan(reply, __actor, params.data.planId);
       if (!plan) return;
       if (!checkVersion(reply, plan, request)) return;
       const item = requireItem(reply, plan, params.data.dayIndex, params.data.itemIndex);
@@ -430,7 +435,9 @@ export function registerTravelPlanRoutes(
       if (!body.success) {
         return reply.code(400).send({ ok: false, error: body.error.flatten() });
       }
-      const plan = requirePlan(reply, actorIdOf(request), params.data.planId);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const plan = requirePlan(reply, __actor, params.data.planId);
       if (!plan) return;
       if (!checkVersion(reply, plan, request)) return;
       const day = plan.days[params.data.dayIndex];
@@ -503,7 +510,9 @@ export function registerTravelPlanRoutes(
       if (!body.success) {
         return reply.code(400).send({ ok: false, error: body.error.flatten() });
       }
-      const plan = requirePlan(reply, actorIdOf(request), params.data.planId);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const plan = requirePlan(reply, __actor, params.data.planId);
       if (!plan) return;
       if (!checkVersion(reply, plan, request)) return;
       const item = requireItem(reply, plan, params.data.dayIndex, params.data.itemIndex);
@@ -579,7 +588,8 @@ export function registerTravelPlanRoutes(
       if (!body.success) {
         return reply.code(400).send({ ok: false, error: body.error.flatten() });
       }
-      const actorId = actorIdOf(request);
+      const actorId = actorIdOf(request, reply);
+      if (!actorId) return;
       const ok = travelPlanStore.updateProgressForActor(
         actorId,
         parsed.data.planId,
@@ -603,7 +613,9 @@ export function registerTravelPlanRoutes(
       if (!parsed.success) {
         return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
       }
-      const plan = travelPlanStore.getForActor(actorIdOf(request), parsed.data.planId);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const plan = travelPlanStore.getForActor(__actor, parsed.data.planId);
       if (!plan) {
         return reply.code(404).send({ ok: false, error: "plan not found" });
       }
@@ -635,7 +647,9 @@ export function registerTravelPlanRoutes(
       if (!parsed.success) {
         return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
       }
-      const plan = requirePlan(reply, actorIdOf(request), parsed.data.planId);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const plan = requirePlan(reply, __actor, parsed.data.planId);
       if (!plan) return;
 
       const now = new Date();
@@ -706,7 +720,8 @@ export function registerTravelPlanRoutes(
       if (!parsedBody.success) {
         return reply.code(400).send({ ok: false, error: parsedBody.error.flatten() });
       }
-      const actorId = actorIdOf(request);
+      const actorId = actorIdOf(request, reply);
+      if (!actorId) return;
       const plan = requirePlan(reply, actorId, parsedParams.data.planId);
       if (!plan) return;
       if (!deps.userPersonalizationService) {
@@ -757,7 +772,9 @@ export function registerTravelPlanRoutes(
     if (!body.success) {
       return reply.code(400).send({ ok: false, error: body.error.flatten() });
     }
-    const plan = requirePlan(reply, actorIdOf(request), params.data.planId);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const plan = requirePlan(reply, __actor, params.data.planId);
     if (!plan) return;
 
     const ctx: PricingContext = {
@@ -821,10 +838,12 @@ export function registerTravelPlanRoutes(
   // ======================== 收藏同步（C5） ========================
 
   /** 收藏列表（本 actor，key 为「type:name」，与客户端本地收藏同键格式） */
-  app.get("/travel/favorites", async (request) => ({
-    ok: true,
-    favorites: travelFavoritesStore.list(actorIdOf(request)),
-  }));
+  app.get("/travel/favorites", async (request, reply) => {
+    const actorId = actorIdOf(request, reply);
+    if (!actorId) return;
+    if (!actorId) return;
+    return { ok: true, favorites: travelFavoritesStore.list(actorId) };
+  });
 
   /** 全量同步本 actor 收藏（客户端 toggle 后 fire-and-forget 调用） */
   app.post("/travel/favorites", async (request, reply) => {
@@ -832,7 +851,9 @@ export function registerTravelPlanRoutes(
     if (!body.success) {
       return reply.code(400).send({ ok: false, error: body.error.flatten() });
     }
-    const favorites = travelFavoritesStore.replaceAll(actorIdOf(request), body.data.favorites);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const favorites = travelFavoritesStore.replaceAll(__actor, body.data.favorites);
     return { ok: true, favorites };
   });
 
@@ -845,7 +866,9 @@ export function registerTravelPlanRoutes(
     if (!params.success) {
       return reply.code(400).send({ ok: false, error: params.error.flatten() });
     }
-    const plan = requirePlan(reply, actorIdOf(request), params.data.planId);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const plan = requirePlan(reply, __actor, params.data.planId);
     if (!plan) return;
     return { ok: true, shareCode: travelShareStore.codeFor(plan.planId) };
   });

@@ -18,9 +18,9 @@
 // 用户自有密钥改走 session.init 的 modelProvider 三元组（按 actor 加密落盘，
 // 见 external-model/actor-model-bindings.ts）。
 
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { isAccessAuthRequired } from "../../config/env.js";
 import { createExternalChatProviderFromEnv } from "../../external-model/index.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
@@ -56,24 +56,24 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
-/** 请求者身份：授权码/状态都要绑到人，云端缺身份会被周界钉死，单机形态由注册表按唯一账号认账。 */
-function requestActor(request: { query: unknown; body: unknown }): string {
-  const q = (request.query ?? {}) as { userId?: string; sessionId?: string };
-  const b = (request.body ?? {}) as { userId?: string; sessionId?: string };
-  return resolveActorId({
-    userId: q.userId ?? b.userId,
-    sessionId: q.sessionId ?? b.sessionId ?? "",
-  });
+/**
+ * 请求者身份（2026-12-12）：只认请求凭据的裁决结果，不再读 query/body 自报值。
+ * 授权码/状态都要绑到人——此前裸传别人邮箱能读到别人的 BYOK 与邮箱接入状态。
+ * 身份不足时写好 401 并返回 null。
+ */
+function requestActor(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceConfigRouteDeps): void {
   const sharedTenant = isAccessAuthRequired();
 
   // 状态查询：持久化配置 + 当前生效绑定（含部署机 env 直配的情形），密钥一律只回尾号
-  app.get("/api/service-config", async (request) => {
+  app.get("/api/service-config", async (request, reply) => {
     const persisted = await readServiceConfigFile();
     const binding = resolvePrimaryExternalModelBinding();
-    const actorId = requestActor(request);
+    const actorId = requestActor(request, reply);
+    if (!actorId) return;
     const byok = sharedTenant ? deps.actorByokStatus?.(actorId) ?? null : null;
     // 邮箱授权码是"这个人这个邮箱"的凭据：只回他自己那份状态，全文不下发。
     const mailStatus = deps.mailWatchStatus?.(actorId) as
@@ -224,7 +224,9 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
       if (!deps.mailWatchApplyPass) {
         return reply.code(503).send({ ok: false, error: "邮箱接入未接线：请改用 POST /api/mail-watch/pass" });
       }
-      mailResult = deps.mailWatchApplyPass({ actorId: requestActor(request), pass: legacyMailPass }) as Record<
+      const actorId = requestActor(request, reply);
+      if (!actorId) return;
+      mailResult = deps.mailWatchApplyPass({ actorId, pass: legacyMailPass }) as Record<
         string,
         unknown
       >;

@@ -103,10 +103,14 @@ class _Vision implements RealtimeVisionEngine {
   final Rect subject;
   @override
   Future<void> initialize() async {}
+  /// 每帧返回一个新对象，并带上人该有的属性：对准点（两眼中点）和大小。
+  /// 只有框没有对准点的检测在真机上不存在，控制器会把它当成"远处路人"忽略。
   @override
   Future<VisionDetection?> analyze(CameraImage frame) async => VisionDetection(
       subjectRect: scene == PhotoScene.landscape ? null : subject,
       hasSubject: scene != PhotoScene.landscape,
+      aimPoint: scene == PhotoScene.landscape ? null : subject.center - const Offset(0, .08),
+      subjectSpan: scene == PhotoScene.landscape ? null : subject.height * .45,
       scene: scene,
       confidence: .85);
   @override
@@ -225,26 +229,36 @@ void main() {
     await tester.pumpWidget(MaterialApp(
         home: CameraGuidancePage(
             visionEngine: _Vision(PhotoScene.portrait,
-                subject: const Rect.fromLTWH(.4, .4, .2, .2)))));
+                subject: const Rect.fromLTWH(.42, .30, .16, .26)))));
     await tester.pump();
     await tester.pump();
-    camera.emit();
-    await tester.pump();
+    // 镜头按框持续跟随：用真实节奏连续喂几帧，让它先量出大小、再推镜。
+    for (int i = 0; i < 4; i++) {
+      camera.emit();
+      await tester.pump();
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 160)));
+      await tester.pump();
+    }
+    // 页面在 350ms 里分 12 步走完，每步之间都有等待：分多轮推进，
+    // 让这些计时器真的跑完（单次 runAsync 推不动整段动画）。
+    for (int i = 0; i < 12 && camera.zooms.length < 12; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)));
+      await tester.pump(const Duration(milliseconds: 40));
+    }
     await tester.pump(const Duration(milliseconds: 80));
-    // The policy uses wall time across camera callbacks.
-    await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 520)));
-    await tester.pump(const Duration(milliseconds: 80));
-    // 主体只占框的三分之一，目标约 1.8×：比例闭环一步就推到位，
-    // 但单步不会超过 maxStepFactor，也绝不越过 3× 的数字变焦上限。
+    // 主体明显小于框：镜头应当把它推到最近的固定档上，且不超过 3×。
     final List<double> zooms = camera.zooms;
     expect(zooms, isNotEmpty);
     expect(zooms.last, greaterThan(1.0));
     expect(zooms.last, lessThanOrEqualTo(AutoFrame.maxAutoZoom));
-    for (int i = 1; i < zooms.length; i++) {
-      expect(zooms[i] / zooms[i - 1],
-          lessThanOrEqualTo(AutoFrame.maxStepFactor + 0.001));
-    }
+    // 一次取景只走一次：中途的步进是同一段动画，终点必须落在固定档位上。
+    final List<double> stops =
+        AutoFrame.zoomStops(min: 0.6, max: 5);
+    expect(
+        stops.any((double s) => (s - zooms.last).abs() < 0.05), isTrue,
+        reason: "自动焦段必须停在用户点得到的固定档上");
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
   });
@@ -268,13 +282,12 @@ void main() {
                   child: SizedBox(
                       width: 280, child: CameraCoachCard(state: state))))));
       await tester.pump(const Duration(milliseconds: 200));
+      // 镜头推焦时卡片照样说用户该做的那件事，不再出现"正在自动调整取景"
+      // ——那句话让人以为要等，而实际上什么都不用做。
       expect(
-          find.text(state.zoomAdjusting
-              ? "正在自动调整取景"
-              : state.guidanceReady
-                  ? "就是现在，按快门"
-                  : "移动手机，寻找彩色圆环"),
+          find.text(state.guidanceReady ? "就是现在，按快门" : "把手机转向想拍的人"),
           findsOneWidget);
+      expect(find.text("正在自动调整取景"), findsNothing);
       expect(tester.takeException(), isNull);
     }
   });

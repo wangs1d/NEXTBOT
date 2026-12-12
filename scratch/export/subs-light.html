@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=390">
+<title>我的订阅 · 导出</title>
+<style>
+  :root {
+    --bg: #121214;
+    --surface: rgba(255, 255, 255, 0.045);
+    --border: rgba(255, 255, 255, 0.08);
+    --divider: #26262b;
+    --text: #f2f2f4;
+    --text2: #9a9aa2;
+    --muted: #6c6c75;
+    --accent: #ffffff;
+    --on-accent: #000000;
+    --inner: #26262b;
+    --dim: 0.42;
+  }
+  html.light {
+    --bg: #f4f4f6;
+    --surface: rgba(255, 255, 255, 0.72);
+    --border: rgba(0, 0, 0, 0.07);
+    --divider: #ededef;
+    --text: #1a1a1c;
+    --text2: #70707a;
+    --muted: #a6a6af;
+    --accent: #000000;
+    --on-accent: #ffffff;
+    --inner: #f2f2f4;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { background: #121214; }
+  html.light { background: #f4f4f6; }
+  body {
+    font-family: "MiSans", -apple-system, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    color: var(--text);
+    transition: background 0.3s;
+  }
+  /* 无头截图在 500px 窗口渲染，内容固定 390px 居中，导出时精确裁出这一列 */
+  .wrap { width: 390px; margin: 0 auto; }
+  .statusbar {
+    height: 44px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 24px; font-size: 13px; font-weight: 600;
+  }
+  .statusbar .icons { display: flex; gap: 5px; align-items: center; }
+  .statusbar .dot { width: 15px; height: 8px; border: 1px solid var(--text2); border-radius: 2.5px; position: relative; opacity: .8; }
+  .statusbar .dot::after { content: ""; position: absolute; inset: 1.5px; right: 4px; background: var(--text); border-radius: 1px; }
+  .appbar {
+    height: 52px; display: flex; align-items: center; justify-content: center;
+    font-size: 16px; font-weight: 600; border-bottom: 1px solid var(--border); position: relative;
+  }
+  .appbar .back { position: absolute; left: 16px; font-size: 18px; color: var(--text2); }
+  .screen { padding: 12px 16px 20px; }
+
+  .glass {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 16px;
+  }
+  .summary { padding: 16px; }
+  .summary .caption-row { display: flex; align-items: baseline; gap: 8px; }
+  .summary .caption { font-size: 12px; color: var(--text2); }
+  .summary .window {
+    font-size: 10px; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 7px; padding: 1px 7px;
+  }
+  .big-row { display: flex; align-items: baseline; gap: 6px; margin-top: 6px; }
+  .big { font-size: 34px; font-weight: 600; letter-spacing: -0.5px; font-variant-numeric: tabular-nums; }
+  .big-suffix { font-size: 13px; color: var(--muted); }
+  .big-count { margin-left: auto; font-size: 12px; color: var(--text2); }
+  .split-row { margin-top: 6px; font-size: 11px; color: var(--text2); display: flex; align-items: center; gap: 6px; }
+  .split-row .done { color: var(--text); font-weight: 600; }
+  .split-row .sep { opacity: .5; color: var(--muted); }
+  .amort-line { margin-top: 4px; font-size: 11px; color: var(--muted); }
+  .amort-line .sep { opacity: .5; }
+  .seg { display: flex; gap: 8px; margin-top: 12px; }
+  .seg .chip {
+    flex: 1; height: 34px; border-radius: 10px;
+    border: 1px solid var(--border); background: transparent; color: var(--text2);
+    font-size: 13px; font-family: inherit;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .seg .chip.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+  .seg .chip .win { font-size: 10px; opacity: .65; margin-left: 3px; }
+
+  .upnext { margin-top: 10px; padding: 14px; }
+  .upnext .head { display: flex; align-items: baseline; justify-content: space-between; }
+  .upnext .head .t { font-size: 13px; font-weight: 600; }
+  .upnext .head .more { font-size: 11px; color: var(--muted); }
+  .uplist { margin-top: 8px; display: flex; flex-direction: column; }
+  .upitem { display: flex; align-items: center; gap: 10px; padding: 8px 0; }
+  .upitem + .upitem { border-top: 1px solid var(--border); }
+  .upitem .days { min-width: 52px; text-align: center; border-radius: 8px; padding: 5px 0; font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .upitem.urgent .days { background: var(--accent); color: var(--on-accent); }
+  .upitem:not(.urgent) .days { color: var(--text2); border: 1px solid var(--border); font-weight: 600; }
+  .upitem .n { font-size: 13px; font-weight: 600; }
+  .upitem .d { font-size: 10px; color: var(--muted); margin-top: 2px; }
+  .upitem .a { margin-left: auto; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .sec-label { font-size: 11px; color: var(--muted); margin: 18px 4px 8px; display: flex; justify-content: space-between; }
+  .row { padding: 12px 14px; margin-bottom: 8px; }
+  .row.dim { opacity: var(--dim); }
+  .row.dim .pill.solid { display: none; }
+  .row .r1 { display: flex; align-items: center; gap: 8px; }
+  .avatar {
+    width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0;
+    border: 1px solid var(--border); background: var(--inner);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; color: var(--text2);
+  }
+  .row .name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge {
+    font-size: 9px; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 1px 6px; white-space: nowrap; flex-shrink: 0;
+  }
+  .row .amt { margin-left: auto; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .row .amt small { font-size: 10px; font-weight: 400; color: var(--muted); }
+  .row .r2 { display: flex; align-items: center; margin-top: 7px; gap: 8px; padding-left: 34px; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 600; border-radius: 7px; padding: 2.5px 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .pill.solid { background: var(--accent); color: var(--on-accent); }
+  .pill.solid::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--on-accent); opacity: .85; }
+  .pill.past { border: 1px solid var(--border); color: var(--muted); }
+  .pill.past::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--muted); }
+  .row:not(.dim) .next-plain { display: none; }
+  .row [data-show] { display: none; }
+  body[data-view="month"] .pill[data-show="month"] { display: inline-flex; }
+  body[data-view="year"]  .pill[data-show="year"]  { display: inline-flex; }
+  body[data-view="week"]  .pill[data-show="week"]  { display: inline-flex; }
+
+  .cand { padding: 10px 14px; display: flex; align-items: center; gap: 10px; border-radius: 14px; }
+  .cand .ico { font-size: 15px; opacity: .7; }
+  .cand .t1 { font-size: 12px; font-weight: 600; }
+  .cand .t2 { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .cand .go { margin-left: auto; font-size: 12px; font-weight: 600; cursor: pointer; }
+</style>
+</head>
+<body data-view="month">
+
+  <div class="wrap">
+  <div class="statusbar">
+    <span>14:43</span>
+    <div class="icons"><span style="font-size:11px; opacity:.7">5G</span><span class="dot"></span></div>
+  </div>
+  <div class="appbar"><span class="back">‹</span>我的订阅</div>
+
+  <div class="screen">
+
+    <div class="glass summary">
+      <div class="caption-row">
+        <span class="caption" id="cap">本月实际扣款</span>
+        <span class="window" id="cap-window">12月1日 – 12月31日</span>
+      </div>
+      <div class="big-row">
+        <span class="big" id="big">¥367</span>
+        <span class="big-suffix" id="cap-suffix">本月</span>
+        <span class="big-count" id="cap-count">4 笔扣款</span>
+      </div>
+      <div class="split-row" id="split-row">
+        <span class="done">已扣 ¥25</span><span class="sep">·</span><span>还剩 ¥342 未扣</span>
+      </div>
+      <div class="amort-line">折算平均 ¥138.2/月<span class="sep">·</span>年付已摊进月成本，仅用于比较</div>
+      <div class="seg">
+        <span class="chip" data-view="week">周<span class="win">12/8–14</span></span>
+        <span class="chip on" data-view="month">月<span class="win">12月</span></span>
+        <span class="chip" data-view="year">年<span class="win">12个月</span></span>
+      </div>
+    </div>
+
+    <div class="glass upnext">
+      <div class="head">
+        <span class="t">即将扣款</span>
+        <span class="more">共 7 项 →</span>
+      </div>
+      <div class="uplist">
+        <div class="upitem urgent">
+          <span class="days">2 天后</span>
+          <div><div class="n">腾讯视频 VIP</div><div class="d">12月14日 · 周一</div></div>
+          <span class="a">¥25</span>
+        </div>
+        <div class="upitem">
+          <span class="days">13 天后</span>
+          <div><div class="n">百度网盘 超级会员</div><div class="d">12月25日 · ¥298/年</div></div>
+          <span class="a">¥298</span>
+        </div>
+        <div class="upitem">
+          <span class="days">16 天后</span>
+          <div><div class="n">知乎盐选会员</div><div class="d">12月28日</div></div>
+          <span class="a">¥19</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec-label"><span>全部订阅</span><span id="list-hint">白色标签 = 落在本月窗口</span></div>
+
+    <div class="glass row" data-in="week,month,year">
+      <div class="r1">
+        <span class="avatar">腾</span>
+        <span class="name">腾讯视频 VIP</span>
+        <span class="badge">手机识别</span>
+        <span class="amt">¥25 <small>/月</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill solid">2 天后 · 12月14日 ¥25</span>
+        <span class="next next-plain">下次扣款 12月14日</span>
+      </div>
+    </div>
+
+    <div class="glass row" data-in="month,year">
+      <div class="r1">
+        <span class="avatar">百</span>
+        <span class="name">百度网盘 超级会员</span>
+        <span class="badge">账单导入</span><span class="badge">年付</span>
+        <span class="amt">¥298 <small>/年</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill solid">13 天后 · 12月25日 ¥298</span>
+        <span class="next next-plain">下次扣款 12月25日</span>
+        <span style="margin-left:auto; font-size:10px; color:var(--muted)">≈24.5/月</span>
+      </div>
+    </div>
+
+    <div class="glass row" data-in="month,year">
+      <div class="r1">
+        <span class="avatar">知</span>
+        <span class="name">知乎盐选会员</span>
+        <span class="badge">邮件识别</span>
+        <span class="amt">¥19 <small>/月</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill solid">16 天后 · 12月28日 ¥19</span>
+        <span class="next next-plain">下次扣款 12月28日</span>
+      </div>
+    </div>
+
+    <div class="glass row" data-in="year">
+      <div class="r1">
+        <span class="avatar">网</span>
+        <span class="name">网易云音乐 黑胶VIP</span>
+        <span class="badge">手机识别</span>
+        <span class="amt">¥15 <small>/月</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill solid">21 天后 · 1月2日 ¥15</span>
+        <span class="next next-plain">下次扣款 1月2日</span>
+      </div>
+    </div>
+
+    <div class="glass row" data-in="month,year">
+      <div class="r1">
+        <span class="avatar">B</span>
+        <span class="name">哔哩哔哩 大会员</span>
+        <span class="badge">手机识别</span>
+        <span class="amt">¥25 <small>/月</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill past" data-show="month">12月2日已扣 ¥25</span>
+        <span class="pill solid" data-show="year">21 天后 · 1月2日 ¥25</span>
+        <span class="next next-plain">上次扣款 12月2日 · 下次 1月2日</span>
+      </div>
+    </div>
+
+    <div class="glass row" data-in="year">
+      <div class="r1">
+        <span class="avatar">美</span>
+        <span class="name">美团外卖会员</span>
+        <span class="badge">手机识别</span>
+        <span class="amt">¥15 <small>/月</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill solid">22 天后 · 1月3日 ¥15</span>
+        <span class="next next-plain">下次扣款 1月3日</span>
+      </div>
+    </div>
+
+    <div class="glass row" data-in="year">
+      <div class="r1">
+        <span class="avatar">W</span>
+        <span class="name">WPS 超级会员</span>
+        <span class="badge">手机识别</span><span class="badge">年付</span>
+        <span class="amt">¥179 <small>/年</small></span>
+      </div>
+      <div class="r2">
+        <span class="pill solid">90 天后 · 3月12日 ¥179</span>
+        <span class="next next-plain">下次扣款 3月12日</span>
+        <span style="margin-left:auto; font-size:10px; color:var(--muted)">≈14.7/月</span>
+      </div>
+    </div>
+
+    <div class="glass cand">
+      <span class="ico">◎</span>
+      <div>
+        <div class="t1">发现 2 个疑似订阅</div>
+        <div class="t2">来自邮箱/账单自动识别，确认后计入订阅</div>
+      </div>
+      <span class="go">去确认</span>
+    </div>
+
+  </div>
+  </div>
+
+<script>
+  const STATE = "light";
+  const DATA = {
+    week:  { cap: "本周实际扣款", suffix: "本周", total: "¥25",   count: "1 笔扣款",  window: "12月8日 – 12月14日", hint: "白色标签 = 落在本周窗口", split: ["已扣 ¥0", "还剩 ¥25 未扣"] },
+    month: { cap: "本月实际扣款", suffix: "本月", total: "¥367",  count: "4 笔扣款",  window: "12月1日 – 12月31日", hint: "白色标签 = 落在本月窗口", split: ["已扣 ¥25", "还剩 ¥342 未扣"] },
+    year:  { cap: "未来一年扣款", suffix: "未来 12 个月", total: "¥1,665", count: "62 笔扣款", window: "2026年12月 – 2027年11月", hint: "未来 12 个月的每一笔扣款", split: ["7 个订阅", "月付 5 · 年付 2"] },
+  };
+  const view = STATE === "light" ? "month" : STATE;
+  if (STATE === "light") document.documentElement.classList.add("light");
+  const d = DATA[view];
+  document.body.dataset.view = view;
+  document.getElementById("cap").textContent = d.cap;
+  document.getElementById("big").textContent = d.total;
+  document.getElementById("cap-window").textContent = d.window;
+  document.getElementById("cap-suffix").textContent = d.suffix;
+  document.getElementById("cap-count").textContent = d.count;
+  document.getElementById("list-hint").textContent = d.hint;
+  const sr = document.getElementById("split-row");
+  sr.innerHTML = "";
+  const done = document.createElement("span"); done.className = "done"; done.textContent = d.split[0];
+  const sep = document.createElement("span"); sep.className = "sep"; sep.textContent = "·";
+  const rest = document.createElement("span"); rest.textContent = d.split[1];
+  sr.append(done, sep, rest);
+  document.querySelectorAll(".seg .chip").forEach(c => c.classList.toggle("on", c.dataset.view === view));
+  document.querySelectorAll(".row[data-in]").forEach(r => r.classList.toggle("dim", !r.dataset.in.split(",").includes(view)));
+</script>
+</body>
+</html>

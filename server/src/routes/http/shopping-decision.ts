@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import type { ToolContext } from "../../tools/tool-registry.js";
 import type { ShoppingCompareService } from "../../services/shopping-compare-service.js";
 import { serverRoot } from "../../config/paths.js";
@@ -60,10 +61,10 @@ export function registerShoppingDecisionRoutes(
     const platforms = Array.isArray(body.platforms)
       ? body.platforms.filter((p): p is string => typeof p === "string")
       : undefined;
-    const actorId =
-      typeof body.actorId === "string" && body.actorId.trim()
-        ? body.actorId.trim()
-        : "http-direct";
+    // 身份（2026-12-12）：比价上下文归属从请求凭据裁决；body.actorId 不再参与
+    // （此前裸传别人邮箱即可用别人的身份跑比价、把结果记进别人的账）。
+    const actorId = requireActor(req, reply, { mode: "device" });
+    if (!actorId) return;
     const limit = typeof body.limit === "number" && Number.isFinite(body.limit)
       ? Math.max(1, Math.min(10, Math.floor(body.limit)))
       : undefined;

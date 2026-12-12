@@ -2,7 +2,6 @@ import "dart:async";
 import "dart:convert";
 import "dart:developer" as developer;
 import "dart:math" as math;
-import "dart:ui" show lerpDouble;
 
 import "package:flutter/foundation.dart";
 import "package:flutter/material.dart";
@@ -576,7 +575,7 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
 }
 
 // ============================================================
-// 动画面板：N 标识 + 居中白色进度条
+// 动画面板：品牌图标 + 居中白色进度条
 // ============================================================
 
 class _BootPane extends StatelessWidget {
@@ -596,15 +595,12 @@ class _BootPane extends StatelessWidget {
           duration: const Duration(milliseconds: 300),
           child: LayoutBuilder(
             builder: (BuildContext context, BoxConstraints constraints) {
-              final double markSize = math.min(constraints.biggest.height * 0.18, 120);
+              final double markSize = math.min(constraints.biggest.width * 0.42, 150);
               return Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: <Widget>[
-                  // N 标识：进度条上方一点
-                  CustomPaint(
-                    size: Size(markSize, markSize / 2),
-                    painter: _OnboardingMarkPainter(t: value),
-                  ),
+                  // 品牌图标：进度条上方一点
+                  _OnboardingMark(progress: value, width: markSize),
                   const SizedBox(height: 34),
                   // 居中白色进度条
                   SizedBox(
@@ -634,43 +630,23 @@ class _BootPane extends StatelessWidget {
   }
 }
 
-/// N 字标：随进度由暗到亮（描边 → 填充微光 → 完成时亮白），呼吸微动效。
-class _OnboardingMarkPainter extends CustomPainter {
-  _OnboardingMarkPainter({required this.t});
+/// 品牌图标：随进度由暗到亮，完成时亮白，带轻微呼吸。
+class _OnboardingMark extends StatelessWidget {
+  const _OnboardingMark({required this.progress, this.width = 96});
 
-  final double t;
+  final double progress;
+  final double width;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final Path path = buildNMarkOutlinePath();
-    final double u = size.width / 32;
-    canvas.save();
-    canvas.translate(size.width / 2, size.height / 2);
-    canvas.scale(u);
-    canvas.translate(-16, -8); // 盒子中心 (16,16)（含 y 0-32）对准绘制中心
-
-    // 呼吸：随时间的轻微信号（用 t 的整数哈希近似相位即可，无需动画器）
+  Widget build(BuildContext context) {
+    final double t = progress.clamp(0.0, 1.0);
     final double breathe = 0.045 * math.sin(t * math.pi);
-    final double fillAlpha = 0.10 + 0.80 * Curves.easeOutCubic.transform(t.clamp(0.0, 1.0)) + breathe;
-
-    canvas.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.fill
-        ..color = Colors.white.withValues(alpha: fillAlpha.clamp(0.0, 1.0)),
+    return BrandMark(
+      width: width,
+      opacity: (0.12 + 0.80 * Curves.easeOutCubic.transform(t) + breathe)
+          .clamp(0.0, 1.0),
     );
-    canvas.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.28
-        ..color = Colors.white.withValues(alpha: lerpDouble(0.45, 0.95, t.clamp(0.0, 1.0))!),
-    );
-    canvas.restore();
   }
-
-  @override
-  bool shouldRepaint(covariant _OnboardingMarkPainter oldDelegate) => oldDelegate.t != t;
 }
 
 class _StepIndicator extends StatelessWidget {
@@ -701,12 +677,7 @@ class _DoneMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: CustomPaint(
-        size: const Size(96, 48),
-        painter: _OnboardingMarkPainter(t: 1),
-      ),
-    );
+    return const Center(child: _OnboardingMark(progress: 1));
   }
 }
 

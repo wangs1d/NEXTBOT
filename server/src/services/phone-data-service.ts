@@ -199,10 +199,15 @@ export class PhoneDataService {
     }
     const lastMetadata = existing.find((s) => s.payload?.recordType === "permission" || s.payload?.recordType === "sync");
     const syncAt = Math.max(startedAt, (lastMetadata?.at ?? 0) + 1);
+    // granted 必须反映设备实时上报状态，不能写死 true（2026-12-12 排查教训：
+    // 手机上报 smsReadGranted=false 时心跳仍标 granted:true，误导排查整整一天）。
+    // 只有设备明确上报 granted（true）才记 true；老客户端未上报（undefined）记 false
+    // ——离线查询闸只认 recordType:"permission" 的显式拒绝记录，不受此影响。
+    const deviceGranted = this.bridge.getDeviceInfo(actorId)?.[permissionKey(kind)] === true;
     const syncSignal: Signal = {
       stream: kind, actorId, at: syncAt, salience: "low",
       fingerprint: `${kind}:sync:${actorId}:${syncAt}`,
-      payload: { recordType: "sync", complete, sinceMs, coverageSinceMs: incremental ? coverageSinceMs : retentionSince, granted: true, persisted },
+      payload: { recordType: "sync", complete, sinceMs, coverageSinceMs: incremental ? coverageSinceMs : retentionSince, granted: deviceGranted, persisted },
     };
     persisted = this.store.feed(syncSignal) && persisted;
     if (!persisted) syncSignal.payload!.persisted = false;
@@ -227,8 +232,13 @@ export class PhoneDataService {
       return { ok: false, error: "invalid_query", message: "limit 需为 1-200；since/until 需为合法时间且 since <= until" };
     }
     const knownGrant = this.bridge.getDeviceInfo(actorId)?.[permissionKey(kind)];
-    const priorPermission = this.cached(actorId, kind).find((s) => s.payload?.recordType === "permission" || s.payload?.recordType === "sync");
-    if (knownGrant === false || (!this.bridge.hasExecutor(actorId) && priorPermission?.payload?.granted === false)) {
+    // 拒绝闸语义（保持原行为）：取**最新一条**元数据（queryStream 按 at 降序），
+    // 只有当它是一条显式拒绝记录（recordPermissionDenied 专属）时才拒绝。
+    // 新的 sync 心跳会自然"洗掉"旧的拒绝（重新授权后恢复访问，见测试 9）；
+    // sync 心跳自身的 granted 现在反映设备真实上报（老客户端 undefined → false），
+    // 未知态不能当拒绝依据。
+    const priorMeta = this.cached(actorId, kind).find((s) => s.payload?.recordType === "permission" || s.payload?.recordType === "sync");
+    if (knownGrant === false || (!this.bridge.hasExecutor(actorId) && priorMeta?.payload?.recordType === "permission" && priorMeta?.payload?.granted === false)) {
       return { ok: false, error: `${kind}_permission_denied`, message: "请先在手机能力接入页授权；授权被撤销时不会继续读取历史缓存。" };
     }
     let refresh: PhoneBridgeResult = { ok: false, error: "phone bridge offline" };
@@ -242,8 +252,11 @@ export class PhoneDataService {
     }
     const cached = this.cached(actorId, kind);
     const sync = cached.find((s) => s.payload?.recordType === "sync");
-    const lastPermission = cached.find((s) => s.payload?.recordType === "permission" || s.payload?.recordType === "sync");
-    if (lastPermission?.payload?.granted === false) return { ok: false, error: `${kind}_permission_denied` };
+    // 同上：取最新一条元数据，只有显式拒绝记录才拒绝；新 sync 心跳洗掉旧拒绝。
+    const lastMeta = cached.find((s) => s.payload?.recordType === "permission" || s.payload?.recordType === "sync");
+    if (lastMeta?.payload?.recordType === "permission" && lastMeta?.payload?.granted === false) {
+      return { ok: false, error: `${kind}_permission_denied` };
+    }
     const live = Array.isArray(refresh.live) ? refresh.live as Signal[] : [];
     if (!refresh.ok && !sync && cached.length === 0) {
       return { ok: false, error: "phone_data_not_synced", cause: refresh.error, message: "后台尚无已同步记录，请在手机授权并上线后重试。" };

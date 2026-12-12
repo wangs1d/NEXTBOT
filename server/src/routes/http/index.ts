@@ -438,12 +438,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     subscriptionMailScan: deps.subscriptionMailScanService ?? null,
     subscriptionDeviceScan: deps.subscriptionDeviceScanService ?? null,
   });
-  // 今日看板（常驻通知 + 桌面小组件共用，2026-11-23 §5.2/§5.3）
-  registerTodayBoardRoutes(app, {
-    scheduleTasks: deps.scheduleTaskService,
-    ledger: deps.billParcelLedger ?? null,
-    intents: deps.proactivityBoardActions ?? null,
-  });
+  // 今日看板（常驻通知 + 桌面小组件共用；2026-12-12 起只出一句安心话）
+  registerTodayBoardRoutes(app);
   // Brain Center 路由（brainCenter 为 null 时端点返回 503 not enabled）
   registerBrainRoutes(app, deps);
   // Body Center 路由（bodyCenter 为 null 时端点返回 503 not enabled）

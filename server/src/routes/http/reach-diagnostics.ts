@@ -21,6 +21,8 @@ export function registerReachDiagnosticsRoutes(app: FastifyInstance, deps: HttpR
     return { ok: true, config };
   });
 
+  // 2026-12-12 复核：本端点走 `requireAdmin`（管理端鉴权），`?actorId=` 是
+  // **管理员**的筛选条件，不是身份来源——普通用户拿不到这个路由，所以保留原样。
   app.get("/api/admin/reach/diagnostics", { preHandler: requireAdmin }, async (req, reply) => {
     const q = req.query as { actorId?: string; kind?: string; action?: string; limit?: string };
     const rawLimit = q.limit ? Number.parseInt(q.limit, 10) : 50;

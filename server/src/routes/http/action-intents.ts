@@ -7,14 +7,17 @@
 // GET  /api/action-intents/:intentId 查一条意图的状态（回执/诊断用）
 //
 // 安全模型：
-//   · token = HMAC-SHA256 签名（见 action-intent-service.ts），不可伪造、不可猜
+//   · token = HMAC-SHA256 签名（见 action-intent-service.ts），不可伪造、不可猜；
+//     验签用 timingSafeEqual，且先比长度（2026-12-12 复核）
 //   · 过期即拒：通知可能被几小时后才看到，超期的按钮不执行（而不是静默作废）
 //   · 幂等：同一 action 连点两次只执行一次（第二次返回上次结果，不是错误）
-//   · 归属：请求带得出稳定身份时必须与意图归属一致；匿名/占位身份放行
-//     （本地单用户部署 + 后台 isolate 回调没有登录态，不能因此把按钮打死）
+//   · 归属（2026-12-12 收紧）：身份只从**已裁决**的请求凭据取（`actorOf`），
+//     不再读 body/query 自报的 userId/sessionId。有登录身份时，意图归属必须与
+//     之一致；无任何身份时（Android 后台 isolate 回调，确实没有登录态）才只凭
+//     一次性 HMAC token 授权——此前「自报匿名/占位即放行」等于把归属检查跳过。
 import type { FastifyInstance } from "fastify";
 
-import { isEphemeralActorId, resolveActorId } from "../../agent/actor-id.js";
+import { actorOf, isAccountRequest } from "../../http/request-actor.js";
 import type { ActionIntentService } from "../../proactivity/action-intent-service.js";
 
 export interface ActionIntentRouteDeps {
@@ -31,12 +34,15 @@ export function registerActionIntentRoutes(app: FastifyInstance, deps: ActionInt
     if (!token) return reply.code(400).send({ ok: false, error: "缺少 token" });
 
     const input = typeof body.input === "string" ? body.input : undefined;
-    const claimedActorId = resolveActorId({
-      userId: typeof body.userId === "string" ? body.userId : undefined,
-      sessionId: typeof body.sessionId === "string" ? body.sessionId : "",
-    });
-    // 请求带得出稳定身份且与意图归属不符 → 拒绝（token 外流到别人手里的防线）
-    if (!isEphemeralActorId(claimedActorId)) {
+    // 归属校验（2026-12-12）：身份只从**已裁决**的结果取；请求体自报的
+    // userId/sessionId 不再参与判断。此前「匿名/占位身份放行」——不带 body
+    // 身份就能跳过归属检查，token 一旦外流（通知镜像、日志）即被改归属执行。
+    // 现在：有 token 身份 → 必须与意图归属一致；无任何身份 → 只信 HMAC token
+    // 本身（后台 isolate 回调确实没有登录态，token 是它唯一的授权）。
+    const claimedActorId = isAccountRequest(request)
+      ? actorOf(request, { mode: "account" })
+      : null;
+    if (claimedActorId) {
       const intent = actionIntentService.get(decodeIntentIdFromToken(token));
       if (intent && intent.actorId !== claimedActorId) {
         return reply.code(403).send({ ok: false, error: "这个动作不属于当前账号" });
@@ -70,10 +76,12 @@ export function registerActionIntentRoutes(app: FastifyInstance, deps: ActionInt
     const { intentId } = request.params as { intentId: string };
     const intent = actionIntentService.get(intentId);
     if (!intent) return reply.code(404).send({ ok: false, error: "意图不存在或已清理" });
-    const query = request.query as { userId?: string; sessionId?: string };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
-    if (!isEphemeralActorId(actorId) && intent.actorId !== actorId) {
-      return reply.code(403).send({ ok: false, error: "这个动作不属于当前账号" });
+    // 归属：只认已裁决的身份（与 execute 同口径），查别人的意图一律 403。
+    if (isAccountRequest(request)) {
+      const actorId = actorOf(request, { mode: "account" });
+      if (intent.actorId !== actorId) {
+        return reply.code(403).send({ ok: false, error: "这个动作不属于当前账号" });
+      }
     }
     return {
       ok: true,

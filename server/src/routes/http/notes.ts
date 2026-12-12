@@ -13,9 +13,9 @@
  *   POST   /notes/:id/quiz           生成自测题
  *   POST   /notes/:id/schedule-review 创建复习提醒（落入 schedule）
  */
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor, sessionIdBelongsTo } from "../../http/request-actor.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
 import type { ScheduleTaskService } from "../../services/schedule-task-service.js";
 import {
@@ -33,21 +33,15 @@ import {
 } from "../../services/notes-ai.js";
 import type { NotesService } from "../../services/notes-service.js";
 
-/** 从鉴权钉死后的 query/body 解析调用者身份（缺省按 sessionId）。 */
-function actorOf(request: FastifyRequest, sessionId?: string, userId?: string): string {
-  const q = (request.query ?? {}) as Record<string, unknown>;
-  const b = (request.body ?? {}) as Record<string, unknown>;
-  const uid =
-    userId ??
-    (typeof q.userId === "string" ? q.userId : typeof b.userId === "string" ? b.userId : undefined);
-  const sid =
-    sessionId ??
-    (typeof q.sessionId === "string"
-      ? q.sessionId
-      : typeof b.sessionId === "string"
-        ? b.sessionId
-        : "");
-  return resolveActorId({ userId: uid, sessionId: sid });
+/**
+ * 调用者身份（2026-12-12）：只认请求凭据的裁决结果，不再读 query/body 的
+ * userId/sessionId。`sessionId` 从身份来源降级为**会话键**：它只用于定位
+ * 线程，且必须属于本人（sessionIdBelongsTo 校验）。
+ *
+ * 身份不足时写好 401 响应并返回 null，调用方 `if (!actorId) return;`。
+ */
+function actorOf(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 export function registerNotesRoutes(
@@ -61,14 +55,21 @@ export function registerNotesRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { sessionId, userId, category, tag, from, to, limit } = parsed.data;
-    const actorId = actorOf(request, sessionId, userId);
+    const { sessionId, category, tag, from, to, limit } = parsed.data;
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    // 会话键归属：结构性键（notes:<actor> 等）必须属于本人，否则按越权拒
+    if (sessionId && !sessionIdBelongsTo(sessionId, actorId)) {
+      return reply.code(403).send({ ok: false, error: "该会话不属于当前账号" });
+    }
     const notes = notesService.listNotes({ sessionId, actorId, category, tag, from, to, limit });
     return { ok: true, notes, count: notes.length };
   });
 
   app.get<{ Params: { id: string } }>("/notes/:id", async (request, reply) => {
-    const note = notesService.getNote(request.params.id, actorOf(request));
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    const note = notesService.getNote(request.params.id, actorId);
     if (!note) return reply.code(404).send({ ok: false, error: "笔记不存在" });
     return { ok: true, note };
   });
@@ -78,10 +79,15 @@ export function registerNotesRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    if (parsed.data.sessionId && !sessionIdBelongsTo(parsed.data.sessionId, actorId)) {
+      return reply.code(403).send({ ok: false, error: "该会话不属于当前账号" });
+    }
     try {
       const note = await notesService.createNote({
         ...parsed.data,
-        actorId: actorOf(request, parsed.data.sessionId, parsed.data.userId),
+        actorId,
       });
       return reply.code(201).send({ ok: true, note });
     } catch (e) {
@@ -95,8 +101,10 @@ export function registerNotesRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
     try {
-      const note = await notesService.updateNote(request.params.id, parsed.data, actorOf(request));
+      const note = await notesService.updateNote(request.params.id, parsed.data, actorId);
       return { ok: true, note };
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -106,8 +114,10 @@ export function registerNotesRoutes(
   });
 
   app.delete<{ Params: { id: string } }>("/notes/:id", async (request, reply) => {
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
     try {
-      const result = await notesService.deleteNote(request.params.id, actorOf(request));
+      const result = await notesService.deleteNote(request.params.id, actorId);
       return { ok: true, ...result };
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -121,19 +131,26 @@ export function registerNotesRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { sessionId, userId, query, topK, category } = parsed.data;
+    const { sessionId, query, topK, category } = parsed.data;
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    if (sessionId && !sessionIdBelongsTo(sessionId, actorId)) {
+      return reply.code(403).send({ ok: false, error: "该会话不属于当前账号" });
+    }
     const results = notesService.searchNotes(
       sessionId,
       query,
       topK,
       category,
-      actorOf(request, sessionId, userId),
+      actorId,
     );
     return { ok: true, query, results, count: results.length };
   });
 
   app.post<{ Params: { id: string } }>("/notes/:id/summarize", async (request, reply) => {
-    const note = notesService.getNote(request.params.id, actorOf(request));
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    const note = notesService.getNote(request.params.id, actorId);
     if (!note) return reply.code(404).send({ ok: false, error: "笔记不存在" });
     if (note.summary) {
       return { ok: true, note, summary: note.summary, cached: true };
@@ -145,7 +162,7 @@ export function registerNotesRoutes(
         note.title,
         note.content,
       );
-      const updated = await notesService.updateNote(note.id, { summary }, actorOf(request));
+      const updated = await notesService.updateNote(note.id, { summary }, actorId);
       return { ok: true, note: updated, summary, cached: false };
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -157,7 +174,9 @@ export function registerNotesRoutes(
     Params: { id: string };
     Body: { count?: number; persist?: boolean };
   }>("/notes/:id/flashcards", async (request, reply) => {
-    const note = notesService.getNote(request.params.id, actorOf(request));
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    const note = notesService.getNote(request.params.id, actorId);
     if (!note) return reply.code(404).send({ ok: false, error: "笔记不存在" });
     const count = Math.max(1, Math.min(20, Number(request.body?.count ?? 5)));
     const persist = request.body?.persist !== false;
@@ -170,7 +189,7 @@ export function registerNotesRoutes(
         count,
       );
       const updated = persist
-        ? await notesService.updateNote(note.id, { flashcards: cards }, actorOf(request))
+        ? await notesService.updateNote(note.id, { flashcards: cards }, actorId)
         : note;
       return { ok: true, note: updated, flashcards: cards };
     } catch (e) {
@@ -183,7 +202,9 @@ export function registerNotesRoutes(
     Params: { id: string };
     Body: { count?: number; persist?: boolean };
   }>("/notes/:id/quiz", async (request, reply) => {
-    const note = notesService.getNote(request.params.id, actorOf(request));
+    const actorId = actorOf(request, reply);
+    if (!actorId) return;
+    const note = notesService.getNote(request.params.id, actorId);
     if (!note) return reply.code(404).send({ ok: false, error: "笔记不存在" });
     const count = Math.max(1, Math.min(20, Number(request.body?.count ?? 3)));
     const persist = request.body?.persist !== false;
@@ -196,7 +217,7 @@ export function registerNotesRoutes(
         count,
       );
       const updated = persist
-        ? await notesService.updateNote(note.id, { quiz }, actorOf(request))
+        ? await notesService.updateNote(note.id, { quiz }, actorId)
         : note;
       return { ok: true, note: updated, quiz };
     } catch (e) {
@@ -208,14 +229,15 @@ export function registerNotesRoutes(
   app.post<{ Params: { id: string } }>(
     "/notes/:id/schedule-review",
     async (request, reply) => {
-      const note = notesService.getNote(request.params.id, actorOf(request));
+      const actorId = actorOf(request, reply);
+      if (!actorId) return;
+      const note = notesService.getNote(request.params.id, actorId);
       if (!note) return reply.code(404).send({ ok: false, error: "笔记不存在" });
       const parsed = notesScheduleReviewBodySchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
       }
-      const { sessionId, userId, runAt, timezone, recurrence, reminderMessage } = parsed.data;
-      const actorId = actorOf(request, sessionId, userId);
+      const { sessionId, runAt, timezone, recurrence, reminderMessage } = parsed.data;
       if (sessionId !== note.sessionId) {
         return reply.code(400).send({ ok: false, message: "sessionId 与笔记归属不一致" });
       }

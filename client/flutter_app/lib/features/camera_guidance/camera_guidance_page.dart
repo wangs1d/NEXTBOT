@@ -146,6 +146,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   int _zoomRun = 0;
   bool _zoomRunning = false;
 
+  /// 焦段胶囊高亮用：倍率变化时只刷新胶囊，不整页重建。
+  final ValueNotifier<double> _zoomNotifier = ValueNotifier<double>(1);
+
   /// 最近一帧的灰度预览与取帧节流：风景里点选目标时以它为模板。
   PatchImage? _grayFrame;
   DateTime? _grayRequestAt;
@@ -232,7 +235,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     );
     _bursts = BurstController(
       shoot: _takePhoto,
-      canStart: () => _camera != null && _guidance.state.canCapture,
+      canStart: () => _camera != null,
       isCapturing: () => _capturing,
       onStarted: () {
         if (mounted) setState(() {});
@@ -592,9 +595,16 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
           return;
         }
         // 快门在手：变焦必须先落地，照片才和用户看到的一致。
-        await _zoom.setZoom(step, automatic: true);
+        //
+        // 每一步都有硬上限：平台的 setZoomLevel 在个别机型上可能长时间不
+        // 回调，等它会让界面永远停在取景框上。DOKA 不会让界面卡住，所以
+        // 超时就当这一步已经落地，继续（或结束）这一段。
+        await _zoom
+            .setZoom(step, automatic: true)
+            .timeout(const Duration(milliseconds: 220), onTimeout: () {});
         _zoom.adopt(step);
-        _guidance.submitZoomLevel(step);
+        // 控制器要知道当前倍率：它用这个把人物大小换算成 1× 下的尺子。
+        _guidance.submitZoomLevel(_zoom.zoom);
         if (step == steps.last) break;
         await Future<void>.delayed(
           Duration(milliseconds: stepMs.round().clamp(1, 60)),
@@ -603,7 +613,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     } finally {
       _zoomRunning = false;
       if (mounted) {
-        setState(() {});
+        // 倍率胶囊靠 _zoomNotifier 自己刷新，预览子树不跟着重建。
+        _zoomNotifier.value = _zoom.zoom;
         _guidance.onZoomApplied(token);
       }
     }
@@ -685,10 +696,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   /// fails the untouched original still reaches the library.
   Future<void> _takePhoto() async {
     final FlutterCameraController? camera = _camera;
-    if (camera == null ||
-        !camera.value.isInitialized ||
-        _capturing ||
-        !_guidance.state.canCapture) {
+    // 快门不是判断的一部分：模型只负责判断和引导，按不按、什么时候按
+    // 由用户决定。这里只拦真正拍不了的情况（相机没开、正在拍上一张）。
+    if (camera == null || !camera.value.isInitialized || _capturing) {
       return;
     }
     _capturing = true;
@@ -916,19 +926,37 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     // 亮度基准只驱动预览子树，不经过整页 setState。
     _tone.syncPreview(state, now: now);
     _syncLookRecommendation(state);
+    _maybeShowRecommendation(state);
     // 风景里持续喂跟踪帧（节流在 _requestAnalysisFrame 里）。
     if (state.mode == SceneMode.scenery) _requestAnalysisFrame();
   }
 
   /// One bubble per scene, only while the user has not picked a stock by hand.
+  ///
+  /// 顶部同一时间只留一条主提示（DOKA 的原则）：胶卷推荐推迟到"已经对准"
+  /// 或者用户主动打开胶卷抽屉时才出现，不在取景中途抢注意力。
   void _syncLookRecommendation(CameraGuidanceState state) {
     final PhotoScene scene = state.sceneType;
     if (scene == PhotoScene.unknown || scene == _lookScene) return;
     _lookScene = scene;
     _bubbleTimer?.cancel();
     final LookRecommendation? pick = _tone.recommendFor(scene, state);
+    _pendingRecommendation = pick;
+    _maybeShowRecommendation(state);
+  }
+
+  LookRecommendation? _pendingRecommendation;
+
+  void _maybeShowRecommendation(CameraGuidanceState state) {
+    final LookRecommendation? pick = _pendingRecommendation;
+    if (pick == null || _recommendation != null) return;
+    // 只在"人身上有环、且已经对上"或者用户自己打开了胶卷时出现：
+    // 风景落下时 ringAligned 也为真（端平），但那时主提示更重要。
+    final bool calm =
+        _showFilmDrawer || (state.ringAligned && state.mode == SceneMode.subject);
+    if (!calm) return;
+    _pendingRecommendation = null;
     setState(() => _recommendation = pick);
-    if (pick == null) return;
     _bubbleTimer = Timer(const Duration(seconds: 5), () {
       if (mounted && _recommendation?.look.id == pick.look.id) {
         setState(() => _recommendation = null);
@@ -1016,12 +1044,15 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                   child: Center(
                     child: ListenableBuilder(
                         listenable: _guidance,
-                        builder: (_, __) => CameraCoachCard(
-                            state: _guidance.state,
-                            hint: _guidance.hintMessage == null
-                                ? null
-                                : _profile.copy(_guidance.hintMessage!),
-                            step: _stepText(_guidance.state))),
+                        builder: (_, __) {
+                          final String? raw = _guidance.hintMessage;
+                          final String? shown =
+                              raw == null ? null : _profile.copy(raw);
+                          return CameraCoachCard(
+                              state: _guidance.state,
+                              hint: shown,
+                              step: _stepText(_guidance.state));
+                        }),
                   ),
                 ),
                 _buildProfileChip(),
@@ -1111,8 +1142,12 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                   }
                 },
                 child: Stack(fit: StackFit.expand, children: <Widget>[
-                  // 实时胶卷：矩阵来自与成片同一个 LookSnapshot。
-                  _tone.buildPreview(camera.buildPreview()),
+                  // 相机纹理只在相机对象变化时重建；检测、变焦、提示都
+                  // 不碰它（UI 测试用 previewBuilds 计数钉住这条）。
+                  _PreviewLayer(
+                    camera: camera,
+                    tone: _tone,
+                  ),
                   ListenableBuilder(
                       listenable: _guidance,
                       builder: (_, __) => CameraGuidanceOverlay(
@@ -1749,7 +1784,6 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
   Widget _buildShutter(CameraGuidanceState state) {
     // Never disabled: a photo already being processed must not take the
     // shutter away. Only the camera API itself can briefly hold a tap.
-    final bool enabled = state.canCapture;
     final bool ready = state.guidanceReady;
     final bool holding = state.status == CameraGuidanceStatus.aligned;
     final double progress = (state.stabilityProgress).clamp(0.0, 1.0);
@@ -1757,9 +1791,9 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     // lights up. The shot itself is always a tap: no camera fires on its own.
     final bool bursting = _bursts.isBursting;
     return GestureDetector(
-      onTap: enabled ? () => unawaited(_takePhoto()) : null,
-      onLongPressStart: enabled ? (_) => unawaited(_startBurst()) : null,
-      onLongPressEnd: enabled ? (_) => unawaited(_stopBurst()) : null,
+      onTap: () => unawaited(_takePhoto()),
+      onLongPressStart: (_) => unawaited(_startBurst()),
+      onLongPressEnd: (_) => unawaited(_stopBurst()),
       behavior: HitTestBehavior.opaque,
       child: SizedBox(
         width: 88,
@@ -1790,9 +1824,7 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
                     ? Colors.white.withValues(alpha: 0.82)
                     : Colors.transparent,
                 border: Border.all(
-                  color: enabled
-                      ? Colors.white
-                      : Colors.white.withValues(alpha: 0.35),
+                  color: Colors.white,
                   width: ready ? 5 : 3.4,
                 ),
               ),
@@ -1931,3 +1963,31 @@ Rect visibleViewfinder({
 }
 
 typedef FlutterCameraController = CameraController;
+
+/// 相机预览层。只在 [camera] 变化时重建相机纹理；检测结果、变焦、提示、
+/// 卡片全部绕开它，靠各自的 ValueNotifier 重建自己那一小块。
+class _PreviewLayer extends StatefulWidget {
+  const _PreviewLayer({required this.camera, required this.tone});
+
+  final FlutterCameraController camera;
+  final CameraToneController tone;
+
+  @override
+  State<_PreviewLayer> createState() => _PreviewLayerState();
+}
+
+class _PreviewLayerState extends State<_PreviewLayer> {
+  Widget? _built;
+
+  @override
+  void didUpdateWidget(covariant _PreviewLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 换了相机对象才重新取纹理；同一台相机的其它变化一律复用。
+    if (!identical(oldWidget.camera, widget.camera)) _built = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _built ??= widget.tone.buildPreview(widget.camera.buildPreview());
+  }
+}

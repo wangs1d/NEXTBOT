@@ -26,6 +26,9 @@
          WAKE_LOCK/VIBRATE 响铃伴随振动；FOREGROUND_SERVICE_MEDIA_PLAYBACK 支撑响铃前台服务。 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+    <!-- 系统时钟写入（2026-12-12）：Agent 建钟时经 AlarmClock.ACTION_SET_ALARM 同步写一条进
+         系统时钟 App。这是受保护 intent——调用方不声明本权限，startActivity 直接 SecurityException。 -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
@@ -360,6 +363,11 @@
              否则语音叫醒的系统 TTS 降级会静默失败（2026-11-09） -->
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE"/>
+        </intent>
+        <!-- 系统时钟 App 可见性：writeToSystemClock 先 resolveActivity 探测 SET_ALARM
+             处理器，Android 11+ 不声明则探测恒 null、写入被静默跳过 -->
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM"/>
         </intent>
         <!-- 支付宝 App 支付（2026-11-19）：检测是否安装支付宝，并允许 alipays
              scheme 唤起原生收银台；未安装时客户端回退到浏览器 wap 收银台。 -->

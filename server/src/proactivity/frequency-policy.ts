@@ -86,9 +86,6 @@ const ESSENTIAL_KINDS = new Set<string>([
   "alarm_wake",
   "timer",
   "wake",
-  "meeting_soon",
-  "meeting_soon_early",
-  "meeting_early",
   // 用药：漏一颗是会出事的，不能被「今天聊够了」挤掉
   "medication",
   "medication_miss",

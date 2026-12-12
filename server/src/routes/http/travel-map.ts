@@ -16,7 +16,6 @@ import { poiCache as poiCacheStore } from "../../skills/travel-planning/poi-cach
 import { travelPlanStore } from "../../skills/travel-planning/travel-plan-store.js";
 import { getTravelSourceHealth } from "../../skills/travel-planning/source-health-check.js";
 import { travelMemoir } from "../../services/travel-memoir-service.js";
-import { resolveActorId } from "../../agent/actor-id.js";
 import { amapRouteGeometry } from "../../services/route-duration-service.js";
 
 /**

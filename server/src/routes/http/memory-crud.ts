@@ -1,14 +1,20 @@
 // HTTP 路由：记忆管理（记忆可见、可改、可纠错）
 //
-//   GET  /api/memory/items?actorId=&q=&limit=   列出某 actor 的长期记忆（可选关键词过滤）
-//   POST /api/memory/update      {actorId,id,content}   编辑一条记忆（mem0 原生 update，向量同步重建）
-//   POST /api/memory/delete      {actorId,id}           删除一条记忆（bridge 调和 + 强化侧表级联回收）
-//   GET  /api/memory/profile?actorId=            读取"我对用户的理解"（USER_PROFILE.md）
+//   GET  /api/memory/items?q=&limit=    列出请求者自己的长期记忆（可选关键词过滤）
+//   POST /api/memory/update      {id,content}   编辑一条记忆（mem0 原生 update，向量同步重建）
+//   POST /api/memory/delete      {id}           删除一条记忆（bridge 调和 + 强化侧表级联回收）
+//   GET  /api/memory/profile     读取"我对用户的理解"（USER_PROFILE.md）
+//
+// 身份（2026-12-12）：actorId 一律从请求凭据裁决（`requireActor`）。此前这些
+// 路由直接读 query/body 里的 actorId——周界开着时恰好被钉死，但只要走到公开面
+// 或 hook 没覆盖，裸传别人邮箱就能读、改、删别人的全部长期记忆。
+// 单条 memory id 还要过 `memoryEntryBelongsTo`：不能凭一个 id 改别人的条目。
 //
 // 编辑/删除后会失效记忆目录缓存（memory-inventory），保证下一轮召回即见最新。
 // 画像文件由 UserProfileAggregator 按轮次增量维护，这里仅提供只读视图。
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import { getAgenticMemoryRuntime, getMemoryComponents } from "../../agentic-memory/index.js";
 import { getMemorySuppressionStore } from "../../agentic-memory/memory-suppression.js";
 import { getMemoryLifecycleService } from "../../agentic-memory/memory-lifecycle-controller.js";
@@ -18,6 +24,36 @@ import { actorIdVariants } from "../../agentic-memory/actor-key.js";
 import { getGlobalMemoryInventory } from "../../brain/memory-inventory.js";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
+
+/**
+ * 这条记忆 id 是否属于 `actorId`（按 mem0 的 user_id 分区逐变体确认）。
+ *
+ * 读失败/查不到 → 视为不属于（fail-closed）：编辑和删除是破坏性操作，
+ * 宁可回 404 也不赌。MemoryIndex 没有按 id 单查，只能逐变体翻自己的分区
+ * （分区规模 = 单个用户的记忆条数，逐页翻到命中即停）。
+ */
+async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolean> {
+  const runtime = getAgenticMemoryRuntime();
+  if (!runtime?.memory) return false;
+  const PAGE = 500;
+  for (const variant of actorIdVariants(actorId)) {
+    try {
+      for (let offset = 0; ; offset += PAGE) {
+        const page = (await runtime.memory.getAll({
+          filters: { user_id: variant },
+          topK: PAGE,
+          offset,
+        })) as { results?: Mem0Record[] };
+        const rows = page.results ?? [];
+        if (rows.some((r) => r.id === id)) return true;
+        if (rows.length < PAGE) break;
+      }
+    } catch {
+      /* 逐变体查失败 → 继续；全失败即 false */
+    }
+  }
+  return false;
+}
 
 type Mem0Record = {
   id: string;
@@ -30,8 +66,10 @@ type Mem0Record = {
 export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   app.get("/api/memory/items", async (request, reply) => {
     const query = request.query as { actorId?: string; q?: string; limit?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    // 身份从请求凭据裁决（周界 hook），不再读 ?actorId=：此前裸传别人邮箱
+    // 就能读出别人的全部长期记忆条目。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const runtime = getAgenticMemoryRuntime();
     if (!runtime?.memory) {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用（检查 OPENAI_API_KEY / AGENT_AGENTIC_MEMORY_ENABLED）" });
@@ -73,16 +111,20 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
 
   app.post("/api/memory/update", async (request, reply) => {
     const body = (request.body ?? {}) as { actorId?: string; id?: string; content?: string };
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const id = String(body.id ?? "").trim();
     const content = String(body.content ?? "").trim();
-    if (!actorId || !id) return reply.code(400).send({ ok: false, error: "actorId and id required" });
+    if (!id) return reply.code(400).send({ ok: false, error: "id required" });
     if (!content) return reply.code(400).send({ ok: false, error: "content required（清空请直接删除）" });
     const runtime = getAgenticMemoryRuntime();
     if (!runtime?.memory) {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
     }
     try {
+      // 归属校验：只能改自己名下的记忆（mem0 按 user_id 分区，先确认这条 id 属于我）
+      const owned = await memoryEntryBelongsTo(actorId, id);
+      if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在" });
       await runtime.memory.update(id, content);
       getGlobalMemoryInventory()?.invalidate(actorId);
       return { ok: true, id };
@@ -96,14 +138,18 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
 
   app.post("/api/memory/delete", async (request, reply) => {
     const body = (request.body ?? {}) as { actorId?: string; id?: string };
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const id = String(body.id ?? "").trim();
-    if (!actorId || !id) return reply.code(400).send({ ok: false, error: "actorId and id required" });
+    if (!id) return reply.code(400).send({ ok: false, error: "id required" });
     const runtime = getAgenticMemoryRuntime();
     if (!runtime?.lifecycle) {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
     }
     try {
+      // 归属校验：不能凭一个 id 删掉别人的记忆
+      const owned = await memoryEntryBelongsTo(actorId, id);
+      if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
       const deleted = await runtime.lifecycle.deleteByIds([id]);
       if (deleted.length === 0) {
         return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
@@ -120,10 +166,11 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
 
   app.post("/api/memory/forget", async (request, reply) => {
     const body = (request.body ?? {}) as { actorId?: string; target?: string };
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const target = String(body.target ?? "").trim();
-    if (!actorId || target.length < 2) {
-      return reply.code(400).send({ ok: false, error: "actorId 与至少 2 个字符的 target 必填" });
+    if (target.length < 2) {
+      return reply.code(400).send({ ok: false, error: "至少 2 个字符的 target 必填" });
     }
     try {
       const result = await forgetMemoryTarget(actorId, target);
@@ -134,9 +181,8 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   });
 
   app.get("/api/memory/profile", async (request, reply) => {
-    const query = request.query as { actorId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     try {
       const markdown = await new UserProfileAggregator().readProfile(actorId);
       return { ok: true, actorId, markdown };
@@ -153,9 +199,8 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   // 现状 / 计划 / 历史三类，带来源与时间，供面板直接渲染。
 
   app.get("/api/memory/facts", async (request, reply) => {
-    const query = request.query as { actorId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const store = getMemoryComponents().factStore;
     if (!store) return reply.code(503).send({ ok: false, error: "结构化事实库未启用" });
     try {
@@ -182,9 +227,10 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
    */
   app.post("/api/memory/facts/forget/preview", async (request, reply) => {
     const body = request.body as { actorId?: string; field?: string };
-    const actorId = String(body?.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const field = String(body?.field ?? "").trim();
-    if (!actorId || !field) return reply.code(400).send({ ok: false, error: "actorId/field required" });
+    if (!field) return reply.code(400).send({ ok: false, error: "field required" });
     const store = getMemoryComponents().factStore;
     if (!store) return reply.code(503).send({ ok: false, error: "结构化事实库未启用" });
     const canonical = canonicalFactField(field);
@@ -200,9 +246,10 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
 
   /** 字段级遗忘：supersede 下线（历史保留），不是物理删除 */
   app.post("/api/memory/facts/forget", async (request, reply) => {    const body = request.body as { actorId?: string; field?: string };
-    const actorId = String(body?.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const field = String(body?.field ?? "").trim();
-    if (!actorId || !field) return reply.code(400).send({ ok: false, error: "actorId/field required" });
+    if (!field) return reply.code(400).send({ ok: false, error: "field required" });
     const store = getMemoryComponents().factStore;
     if (!store) return reply.code(503).send({ ok: false, error: "结构化事实库未启用" });
     const cleared = store.clearFact(actorId, field);
@@ -221,11 +268,12 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
       evidenceRef?: string;
       became?: "current" | "past";
     };
-    const actorId = String(body?.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const field = String(body?.field ?? "").trim();
     const evidenceRef = String(body?.evidenceRef ?? "").trim();
-    if (!actorId || !field || !evidenceRef) {
-      return reply.code(400).send({ ok: false, error: "actorId/field/evidenceRef required" });
+    if (!field || !evidenceRef) {
+      return reply.code(400).send({ ok: false, error: "field/evidenceRef required" });
     }
     const store = getMemoryComponents().factStore;
     if (!store) return reply.code(503).send({ ok: false, error: "结构化事实库未启用" });
@@ -241,9 +289,8 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   // 「我妹妹叫什么」「我和老王最近怎么样」这类问题的数据结构；用户可查看与删除。
 
   app.get("/api/memory/life", async (request, reply) => {
-    const query = request.query as { actorId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const store = getMemoryComponents().lifeModel;
     if (!store) return reply.code(503).send({ ok: false, error: "生活模型未启用" });
     try {
@@ -288,8 +335,8 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   /** 「忘掉这个人」：实体 + 边 + 轨迹 + 该实体名下事实 三清（隐私级物理删除）。 */
   app.post("/api/memory/life/forget", async (request, reply) => {
     const body = (request.body ?? {}) as { actorId?: string; entityId?: string; name?: string };
-    const actorId = String(body.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const store = getMemoryComponents().lifeModel;
     if (!store) return reply.code(503).send({ ok: false, error: "生活模型未启用" });
     const entityId = String(body.entityId ?? "").trim();
@@ -319,9 +366,8 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   });
 
   app.get("/api/memory/suppressions", async (request, reply) => {
-    const query = request.query as { actorId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return { ok: true, actorId, items: getMemorySuppressionStore()?.list(actorId) ?? [] };
   });
 
@@ -332,9 +378,10 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
       key?: string;
       reason?: string;
     };
-    const actorId = String(body?.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const key = String(body?.key ?? "").trim();
-    if (!actorId || !key) return reply.code(400).send({ ok: false, error: "actorId/key required" });
+    if (!key) return reply.code(400).send({ ok: false, error: "key required" });
     const store = getMemorySuppressionStore();
     if (!store) return reply.code(503).send({ ok: false, error: "抑制存储未启用" });
     const kind = body?.kind === "text" ? "text" : "field";
@@ -351,9 +398,10 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
 
   app.post("/api/memory/suppressions/remove", async (request, reply) => {
     const body = request.body as { actorId?: string; kind?: "field" | "text"; key?: string };
-    const actorId = String(body?.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const key = String(body?.key ?? "").trim();
-    if (!actorId || !key) return reply.code(400).send({ ok: false, error: "actorId/key required" });
+    if (!key) return reply.code(400).send({ ok: false, error: "key required" });
     const removed = getMemorySuppressionStore()?.remove(
       actorId,
       body?.kind === "text" ? "text" : "field",

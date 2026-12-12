@@ -1,6 +1,6 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { normalizeDialNumber } from "../../tools/phone-bridge-tools.js";
 import type { PhoneBridgeCoordinator } from "../../services/phone-bridge-coordinator.js";
 
@@ -28,14 +28,8 @@ const CLIENT_INVOKE_ACTIONS = new Set<string>([
 ]);
 
 /** 身份解析：兼容旧 `actorId` 直传，否则按 `userId → sessionId` 归一（与 /device 一致）。 */
-function actorFromQuery(data: {
-  actorId?: string;
-  userId?: string;
-  sessionId?: string;
-}): string {
-  const direct = (data.actorId ?? "").trim();
-  if (direct) return direct;
-  return resolveActorId({ userId: data.userId, sessionId: data.sessionId ?? "" });
+function actorFromQuery(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 /** 短信收件号码归一：仅保留数字与 `+`，长度 3–20 位（短号 106 等也放行）。 */
@@ -55,16 +49,18 @@ function asInt(value: unknown, fallback: number, min: number, max: number): numb
 export function registerPhoneBridgeRoutes(app: FastifyInstance, deps: PhoneBridgeHttpDeps): void {
   app.get<{
     Querystring: { actorId?: string; userId?: string; sessionId?: string };
-  }>("/phone-bridge", async (request) => {
-    const actorId = actorFromQuery(request.query);
+  }>("/phone-bridge", async (request, reply) => {
+    const actorId = actorFromQuery(request, reply);
+    if (!actorId) return;
     const payload = deps.phoneBridgeCoordinator.getSyncPayload(actorId);
     return { ok: true, ...payload };
   });
 
   app.get<{
     Querystring: { actorId?: string; userId?: string; sessionId?: string };
-  }>("/phone-bridge/status", async (request) => {
-    const actorId = actorFromQuery(request.query);
+  }>("/phone-bridge/status", async (request, reply) => {
+    const actorId = actorFromQuery(request, reply);
+    if (!actorId) return;
     const online = deps.phoneBridgeCoordinator.hasExecutor(actorId);
     const deviceInfo = deps.phoneBridgeCoordinator.getDeviceInfo(actorId);
     return { ok: true, phoneBridgeOnline: online, deviceInfo: deviceInfo ?? null };
@@ -90,7 +86,8 @@ export function registerPhoneBridgeRoutes(app: FastifyInstance, deps: PhoneBridg
     };
   }>("/phone-bridge/invoke", async (request, reply) => {
     const body = request.body ?? {};
-    const actorId = actorFromQuery(body);
+    const actorId = actorFromQuery(request, reply);
+    if (!actorId) return;
     if (!actorId || actorId === "anonymous") {
       return reply.code(400).send({ ok: false, error: "actorId required" });
     }

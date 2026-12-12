@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { parseProfileLines } from "../../brain/profile-lines-meta.js";
+import { requireActor } from "../../http/request-actor.js";
 import { UserProfileStore } from "../../services/user-personalization/user-profile-store.js";
 import { resolveHealthRhythm } from "../../services/health-rhythm-service.js";
 
@@ -10,12 +11,14 @@ import { resolveHealthRhythm } from "../../services/health-rhythm-service.js";
  * 的基本信息区收集身份线索 → resolveHealthRhythm 映射档位。认不出身份时
  * 返回保守默认，绝不把「上班族指南」硬套给所有人。
  * 护眼、喝水提醒均已删除，本接口只下发久坐参数。
+ *
+ * 身份（2026-12-12）：actorId 从请求凭据裁决，不再读 `?actorId=`——档案与画像
+ * 都是账号数据，裸传别人邮箱不能读。
  */
 export function registerHealthRhythmRoutes(app: FastifyInstance): void {
   app.get("/api/health/rhythm", async (request, reply) => {
-    const query = request.query as { actorId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
 
     // 身份线索收集：事实库档案字段优先（职业/公司/技术栈/身份类自定义字段），
     // 画像 markdown 基本信息区兜底（事实库未装配时唯一来源）。

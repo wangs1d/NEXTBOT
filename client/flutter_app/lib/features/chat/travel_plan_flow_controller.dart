@@ -101,25 +101,27 @@ class TravelPlanFlowController extends ChangeNotifier {
       onPlanGenerated?.call();
     }
     // 收尾补充卡放在最终方案之后。
+    // 2026-12-12：choice/wishlist 询问卡已删除（追问改文字），只追加
+    // guide/transport/hotel 三类卡，各自独立气泡。
     for (final Object card in r.cards) {
-      if (card is _ChoiceCardData) {
-        _append(_FlowItem.choice(card));
+      if (card is _TransportCardData) {
+        _append(_FlowItem.transport(card));
+      } else if (card is _HotelCardData) {
+        _append(_FlowItem.hotel(card));
       } else if (card is _GuideCardData) {
         _append(_FlowItem.guide(card));
-      } else if (card is _WishlistCardData) {
-        _append(_FlowItem.wishlist(card));
       }
     }
     if (r.state == "generated" || r.draft != null) _completed = true;
   }
 
-  /// 用户重新补充信息：未答的问题卡与上一版预算/最终方案都不再代表当前需求。
+  /// 用户重新补充信息：上一版预算/最终方案与挂起的卡都不再代表当前需求。
   void _dropStaleOutput() {
     _flow.removeWhere(
       (_FlowItem f) =>
-          f.kind == _FlowKind.choice ||
           f.kind == _FlowKind.guide ||
-          f.kind == _FlowKind.wishlist ||
+          f.kind == _FlowKind.transport ||
+          f.kind == _FlowKind.hotel ||
           f.kind == _FlowKind.budget ||
           f.kind == _FlowKind.draft,
     );
@@ -371,6 +373,91 @@ class TravelPlanFlowController extends ChangeNotifier {
     if (ready) await generate();
   }
 
+  /// 通用卡点选回传：交通/住宿卡的确认按钮走这里（cardId 原样回传）。
+  Future<void> _postCardTurn(
+    _FlowItem item,
+    String cardId,
+    List<String> values, {
+    String? note,
+  }) async {
+    final String? id = _sessionId;
+    if (id == null || _busy) return;
+    _flow.remove(item);
+    _dropStaleOutput();
+    _busy = true;
+    notifyListeners();
+    _append(_FlowItem.typing());
+    bool ready = false;
+    try {
+      final Map<String, dynamic>? decoded = await _post(
+        "/travel/plan-session/$id/turn",
+        <String, dynamic>{
+          "cardId": cardId,
+          "values": values,
+          if (note != null && note.trim().isNotEmpty) "note": note.trim(),
+        },
+        _turnTimeout,
+      );
+      final _TurnResult r = _TurnResult.fromJson(decoded ?? <String, dynamic>{});
+      _insertSayAndCards(r);
+      ready = r.state == "ready";
+    } catch (e) {
+      _recoverFromError(e);
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+    if (ready) await generate();
+  }
+
+  /// 交通卡点选：带选项下标回传，服务端记账后接着下发住宿卡。
+  Future<void> submitTransportPick(_FlowItem item, int index) =>
+      _postCardTurn(item, "transport_pick", <String>[index.toString()]);
+
+  /// 住宿卡「选这家」：酒店名走 values[0]。
+  Future<void> submitHotelPick(_FlowItem item, String hotelName) =>
+      _postCardTurn(item, "hotel_pick", <String>[hotelName]);
+
+  /// 住宿卡「先跳过」。
+  Future<void> submitHotelSkip(_FlowItem item) =>
+      _postCardTurn(item, "hotel_skip", const <String>[]);
+
+  /// 景点卡提交（chat 版 TravelGuideSelectCard 的回传链）：勾选结果或代选
+  /// 直接 POST /guide，随后服务端进入交通环节。
+  Future<void> submitGuideSelect(
+    _FlowItem item, {
+    required List<String> selectedView,
+    required bool delegate,
+  }) async {
+    final String? id = _sessionId;
+    if (id == null || _busy) return;
+    if (!delegate && selectedView.isEmpty) return;
+    _flow.remove(item);
+    _dropStaleOutput();
+    _busy = true;
+    notifyListeners();
+    _append(_FlowItem.typing());
+    bool ready = false;
+    try {
+      final Map<String, dynamic>? decoded = await _post(
+        "/travel/plan-session/$id/guide",
+        delegate
+            ? <String, dynamic>{"delegate": true}
+            : <String, dynamic>{"view": selectedView, "stay": const <String>[]},
+        _turnTimeout,
+      );
+      final _TurnResult r = _TurnResult.fromJson(decoded ?? <String, dynamic>{});
+      _insertSayAndCards(r);
+      ready = r.state == "ready";
+    } catch (e) {
+      _recoverFromError(e);
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+    if (ready) await generate();
+  }
+
   Future<void> generate() async {
     final String? id = _sessionId;
     if (id == null || _busy) return;
@@ -458,13 +545,13 @@ class TravelPlanFlowController extends ChangeNotifier {
               _FlowItem.say(h["content"].toString()),
       ];
 
-  /// 服务端恢复卡（guide/wishlist 等确定性重建的挂起卡）→ 流条目。
+  /// 服务端恢复卡（guide/transport/hotel 确定性重建的挂起卡）→ 流条目。
   static _FlowItem? _flowItemFromCard(Object? card) {
     if (card is! Map<String, dynamic>) return null;
     return switch (card["type"]?.toString()) {
-      "choice" => _FlowItem.choice(_ChoiceCardData.fromJson(card)),
       "guide" => _FlowItem.guide(_GuideCardData.fromJson(card)),
-      "wishlist" => _FlowItem.wishlist(_WishlistCardData.fromJson(card)),
+      "transport" => _FlowItem.transport(_TransportCardData.fromJson(card)),
+      "hotel" => _FlowItem.hotel(_HotelCardData.fromJson(card)),
       _ => null,
     };
   }
@@ -501,14 +588,8 @@ class TravelPlanFlowController extends ChangeNotifier {
         ..clear()
         ..addAll(restored);
       if (state == "generated" && draft != null) {
-        // 已出方案：预算卡标已确认 + 草案卡补回，档案栏口径与中断前一致
-        if (budget != null) {
-          budget.approved = true;
-          _flow.add(_FlowItem.budget(budget));
-        }
+        // 已出方案：草案卡补回。2026-12-12 预算卡删除，恢复流不再挂预算卡。
         _flow.add(_FlowItem.draft(draft));
-      } else if (state == "budget_ready" && budget != null) {
-        _flow.add(_FlowItem.budget(budget));
       }
       if (resumeCard != null) _flow.add(resumeCard);
       if (state == "gathering" && resumeCard == null) {

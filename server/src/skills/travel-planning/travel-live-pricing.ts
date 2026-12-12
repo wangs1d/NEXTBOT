@@ -22,6 +22,7 @@ import {
   strOf,
   type FlyAiRunner,
 } from "../../services/booking/quote/flyai-quote-source.js";
+import { currentFlyaiSession } from "../../services/booking/quote/flyai-response-cache.js";
 import { transferHubCandidates } from "./travel-origin.js";
 import { geocodeCity } from "../../services/weather-service.js";
 
@@ -80,10 +81,25 @@ export interface LiveTransportPrice {
 
 const runner = createDefaultFlyAiRunner();
 
+/**
+ * 进程内复用窗口（2026-12-12 用户定调：价格要实时）。
+ *
+ * 这里只负责「同一次规划/比价里对同一份数据的重复请求」去重（估价与选卡、
+ * 4 家酒店共享同档池，都发生在秒级），不承担跨请求的省钱职责：
+ *   - 酒店/交通：60 秒（超过就重新问飞猪，拿到最新价格与余票）
+ *   - 景点：10 分钟（门票价/简介/官图同一份响应，价格仍逐点实时查）
+ * 需要更严格时用 FLYAI_PRICE_CACHE_MS=0 关闭这层复用（只保留并发单飞）。
+ */
+function priceCacheMs(): number {
+  const override = Number(process.env.FLYAI_PRICE_CACHE_MS);
+  if (Number.isFinite(override) && override >= 0) return override;
+  return 60_000;
+}
+
 const CACHE_TTL_MS = {
-  attraction: 30 * 60_000,
-  hotel: 10 * 60_000,
-  transport: 10 * 60_000,
+  attraction: 10 * 60_000,
+  hotel: priceCacheMs(),
+  transport: priceCacheMs(),
   failure: 60_000,
 };
 
@@ -97,18 +113,30 @@ type CacheEntry<T> = { ts: number; value: T; ttl: number };
 const cache = new Map<string, CacheEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
 
+/**
+ * 进程内复用（2026-12-12 用户定调：缓存只在当前对话内有效）。
+ *
+ * 缓存 key 带当前对话标识，换对话/无对话上下文都不复用；TTL 到期即失效。
+ * 唯一保留的跨对话行为是「同一请求并发单飞」（inFlight）——同一时刻问同一份
+ * 数据合成一次出网，拿到的是刚刚的新数据，不存在陈旧问题。
+ */
 async function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T> {
-  const hit = cache.get(key) as CacheEntry<T> | undefined;
-  if (hit && Date.now() - hit.ts < hit.ttl) return hit.value;
+  const session = currentFlyaiSession();
+  const storeKey = session ? `${session}\u0002${key}` : "";
+  if (storeKey) {
+    const hit = cache.get(storeKey) as CacheEntry<T> | undefined;
+    if (hit && Date.now() - hit.ts < hit.ttl) return hit.value;
+  }
   const running = inFlight.get(key) as Promise<T> | undefined;
   if (running) return running;
   const task = fn()
     .then((value) => {
-      cache.set(key, { ts: Date.now(), value, ttl });
+      if (storeKey) cache.set(storeKey, { ts: Date.now(), value, ttl });
       return value;
     })
     .catch((err) => {
-      cache.set(key, { ts: Date.now(), value: null as unknown as T, ttl: CACHE_TTL_MS.failure });
+      // 失败短缓存保留（只为抑制坏掉时反复重试），不承载业务数据
+      cache.set(storeKey || key, { ts: Date.now(), value: null as unknown as T, ttl: CACHE_TTL_MS.failure });
       throw err;
     })
     .finally(() => {
@@ -1292,25 +1320,25 @@ async function lookupMultiHopTransfers(args: {
     const direct2 = await search(a.hub, args.destination, afterFirst);
     if (direct2) out.push(build([a.leg, direct2], [a.hub]));
   }
-  // 两段已经能出方案就不再穷举三段（三段只在「单枢纽接不上」时才需要）
-  if (out.length === 0) {
-    for (const a of hop1) {
+  // 第二轮：三段方案（出发地→枢纽1→枢纽2→目的地）。
+  // 已有两段方案时只对「最便宜的枢纽」展开：原来两个枢纽都穷举（最坏 16 次），
+  // 而更便宜的链通常就在最便宜枢纽这一支；两段全拼不出时才逐个枢纽全试。
+  const expandHops = out.length > 0 ? hop1.slice(0, 1) : hop1;
+  for (const a of expandHops) {
+    if (queries >= MULTIHOP_MAX_QUERIES || circuitOpen()) break;
+    const afterFirst = arrivalISO(a.leg);
+    const secondLegs: Array<{ hub2: string; leg: TransportOption | null }> = [];
+    for (const h2 of hubs.filter((h) => h !== a.hub)) {
       if (queries >= MULTIHOP_MAX_QUERIES || circuitOpen()) break;
-      const afterFirst = arrivalISO(a.leg);
-      // 第二轮：三段方案（出发地→枢纽1→枢纽2→目的地）
-      const secondLegs: Array<{ hub2: string; leg: TransportOption | null }> = [];
-      for (const h2 of hubs.filter((h) => h !== a.hub)) {
-        if (queries >= MULTIHOP_MAX_QUERIES || circuitOpen()) break;
-        secondLegs.push({ hub2: h2, leg: await search(a.hub, h2, afterFirst) });
-      }
-      const hop2 = secondLegs
-        .filter((x): x is { hub2: string; leg: TransportOption } => !!x.leg)
-        .sort((x, y) => x.leg.amount - y.leg.amount)
-        .slice(0, 2);
-      for (const b of hop2) {
-        const last = await search(b.hub2, args.destination, arrivalISO(b.leg));
-        if (last) out.push(build([a.leg, b.leg, last], [a.hub, b.hub2]));
-      }
+      secondLegs.push({ hub2: h2, leg: await search(a.hub, h2, afterFirst) });
+    }
+    const hop2 = secondLegs
+      .filter((x): x is { hub2: string; leg: TransportOption } => !!x.leg)
+      .sort((x, y) => x.leg.amount - y.leg.amount)
+      .slice(0, 2);
+    for (const b of hop2) {
+      const last = await search(b.hub2, args.destination, arrivalISO(b.leg));
+      if (last) out.push(build([a.leg, b.leg, last], [a.hub, b.hub2]));
     }
   }
   return out.sort((a, b) => a.amount - b.amount).slice(0, 3);

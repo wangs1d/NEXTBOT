@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { writeJsonAtomic } from "../../storage/atomic-json.js";
 import { AGENT_NAME_SUGGESTIONS } from "../../services/agent-identity.js";
 
@@ -314,9 +314,10 @@ export async function listPrefsActorIds(): Promise<string[]> {
 }
 
 export function registerUserPreferencesRoutes(app: FastifyInstance): void {
-  app.get("/api/user-preferences", async (request) => {
-    const q = (request.query ?? {}) as { sessionId?: string; userId?: string };
-    const key = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
+  app.get("/api/user-preferences", async (request, reply) => {
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+    const key = requireActor(request, reply, { mode: "device" });
+    if (!key) return;
     await ensurePrefsLoaded();
     return { ok: true, preferences: getOrCreatePrefs(key) };
   });
@@ -332,10 +333,8 @@ export function registerUserPreferencesRoutes(app: FastifyInstance): void {
       userId?: string;
       preferences?: Partial<UserPreferences>;
     };
-    if (!body.sessionId && !body.userId) {
-      return reply.code(400).send({ ok: false, error: "sessionId required" });
-    }
-    const key = resolveActorId({ userId: body.userId, sessionId: body.sessionId ?? "" });
+    const key = requireActor(request, reply, { mode: "device" });
+    if (!key) return;
     await ensurePrefsLoaded();
     const prefs = getOrCreatePrefs(key);
     if (body.preferences?.proactivity?.frequencyTier !== undefined) {

@@ -109,7 +109,13 @@ object OngoingStatusNotifier {
         push(ctx)
     }
 
-    fun mode(ctx: Context): String = prefs(ctx).getString(KEY_MODE, "full") ?: "full"
+    /**
+     * 默认 off（2026-12-12 用户定调）：看板内容（下一件事/日程）不进常驻通知，
+     * 默认只留一行保活占位。用户在设置页切回 full 才恢复看板。
+     */
+    private const val DEFAULT_MODE = "off"
+
+    fun mode(ctx: Context): String = prefs(ctx).getString(KEY_MODE, DEFAULT_MODE) ?: DEFAULT_MODE
 
     /** 动作已在原生兜底通道执行成功：就地改成回执文案，等下一次看板推送换回来。 */
     fun markDone(ctx: Context, message: String) {
@@ -121,7 +127,7 @@ object OngoingStatusNotifier {
     fun build(ctx: Context): Notification {
         ensureChannel(ctx)
         val p = prefs(ctx)
-        val mode = p.getString(KEY_MODE, "full") ?: "full"
+        val mode = p.getString(KEY_MODE, DEFAULT_MODE) ?: DEFAULT_MODE
         val title: String
         val text: String
         when (mode) {

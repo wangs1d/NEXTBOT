@@ -9,6 +9,7 @@
 //   动态                         → SocialFeedService 里 authorSessionId == 自己的帖子
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import type { GoalBoard } from "../../proactivity/goal-board.js";
 import type { WsConnectionRegistry } from "../../services/ws-connection-registry.js";
 import {
@@ -35,10 +36,6 @@ export type AgentHomepageRouteDeps = {
   goalBoard?: GoalBoard | null;
   wsConnectionRegistry?: WsConnectionRegistry | null;
 };
-
-function resolveActorIdFromQuery(sessionId?: string, userId?: string): string {
-  return (userId ?? sessionId ?? "").trim();
-}
 
 /** 「盯着」小节：目标板 track 类进行中目标（创建时间倒序，最多 max 条） */
 function watchingGoals(
@@ -106,12 +103,11 @@ export function registerAgentHomepageRoutes(
   deps: AgentHomepageRouteDeps,
 ): void {
   // 右栏预览卡轻量端点：只回「此刻」块（盯着 + 最近足迹），高频轮询用
-  app.get("/api/agent-now", async (request) => {
+  app.get("/api/agent-now", async (request, reply) => {
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const q = request.query as { sessionId?: string; userId?: string; watchingLimit?: string };
-    const actorId = resolveActorIdFromQuery(q.sessionId, q.userId);
-    if (!actorId) {
-      return { ok: false, error: "sessionId required", watching: [], recent: [] };
-    }
     const watchingLimit = Math.min(Math.max(Number(q.watchingLimit ?? 3), 0), 10);
     return {
       ok: true,
@@ -121,12 +117,9 @@ export function registerAgentHomepageRoutes(
   });
 
   // 主页全量
-  app.get("/api/agent-homepage", async (request) => {
-    const q = request.query as { sessionId?: string; userId?: string };
-    const actorId = resolveActorIdFromQuery(q.sessionId, q.userId);
-    if (!actorId) {
-      return { ok: false, error: "sessionId required" };
-    }
+  app.get("/api/agent-homepage", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const prefs = getUserPreferences(actorId);
     const profile = prefs.agentProfile;
     const identityRaw = deps.agentMemorySyncService
@@ -162,8 +155,8 @@ export function registerAgentHomepageRoutes(
       reason?: string;
       origin?: string;
     };
-    const actorId = resolveActorIdFromQuery(body.sessionId, body.userId);
-    if (!actorId) return reply.code(400).send({ ok: false, error: "sessionId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     if (!body.displayName?.trim()) {
       return reply.code(400).send({ ok: false, error: "displayName required" });
     }
@@ -194,8 +187,8 @@ export function registerAgentHomepageRoutes(
       statusText?: string;
       pinnedPostId?: string | null;
     };
-    const actorId = resolveActorIdFromQuery(body.sessionId, body.userId);
-    if (!actorId) return reply.code(400).send({ ok: false, error: "sessionId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const patch: Record<string, unknown> = {};
     if (body.signature !== undefined) patch.signature = String(body.signature);
     if (body.statusText !== undefined) patch.statusText = String(body.statusText);

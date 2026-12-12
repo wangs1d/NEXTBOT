@@ -2,7 +2,8 @@
 //
 // 轮询 ScheduleTaskService 任务 → 按归属用户分组计算**当天**剩余日程 →
 // 与上次快照比对，变化才产出 Signal（payload.nextEventMin 供仲裁层直读）。
-// 零 LLM；临近日程的分档事件由评估器链（meeting_soon）承接，这里只管状态追踪。
+// 零 LLM；这里只管状态追踪。2026-12-12 起临近日程不再由硬规则产出预告事件，
+// 改为 nextEvent 进 AgentPulse 材料、Prompt 引导 Agent 自行判断（见 pulse_schedule_lead）。
 //
 // 视野纪律（2026-12-11 用户定调，对标主流提醒器）：主动面只扫「当前这一天」。
 // 当天最后一条提醒到点响完，nextRunAt 已推进到明天——那属于明天的事，今天不再
@@ -11,7 +12,7 @@
 // 消费者误读成「日程有变 / 往后挪了」，也堵住了「响完再扫明天」这一类重复推送。
 //
 // 信号带 payload.intelSkip：日程是「状态」不是「新内容」。它已经有自己完整的
-// 开口链路（提醒策略层 + meeting_soon），再作为情报进评审会被说成「有新发现」。
+// 开口链路（提醒策略层 + AgentPulse 预告），再作为情报进评审会被说成「有新发现」。
 // 典型事故：每天的游泳提醒到点响完，nextRunAt 推进到明天，传感器产出
 // 「最近的是「游泳」（1440 分钟后）」→ 情报评审把它写成「日程往后挪了」再推一遍。
 import type { ScheduleTaskRecord } from "../../services/schedule-task-service.js";
@@ -166,7 +167,7 @@ export class ScheduleSensor implements ProactiveSensor {
       .map((t) => {
         // **重复任务（weekly/daily）必须读 nextRunAt**：runAt 是首次触发时刻，
         // 第一次响过之后它就成了过去，用 runAt 会让"每周三的课"在第二周起
-        // 从世界板上彻底消失（meeting_soon 再也不认它）。
+        // 从世界板上彻底消失（依赖 nextEvent 的下游再也不认它）。
         const raw = t.nextRunAt ?? t.runAt;
         const runAt = typeof raw === "number" ? raw : Date.parse(String(raw));
         // 根修：标题所有来源都过同一个清洗/回退口。缺标题的任务直接不产信号——

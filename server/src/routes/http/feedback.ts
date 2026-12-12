@@ -8,7 +8,8 @@ import type { Database as SqliteDatabase } from "better-sqlite3";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 
-import { ANONYMOUS_ACTOR_ID, resolveActorId } from "../../agent/actor-id.js";
+import { ANONYMOUS_ACTOR_ID } from "../../agent/actor-id.js";
+import { resolveRequestActor } from "../../http/request-actor.js";
 import { openSqlite } from "../../storage/sqlite.js";
 import { adminAudit, isAdminRequest } from "./admin-auth.js";
 import type { InboxService } from "../../services/inbox-service.js";
@@ -346,10 +347,11 @@ export function registerFeedbackRoutes(
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const body = parsed.data;
-    const actorId = resolveActorId({
-      userId: body.userId,
-      sessionId: body.sessionId ?? "",
-    });
+    // 身份（2026-12-12）：从请求凭据裁决（有就用），不再读 body 自报值。
+    const resolvedSubmitter = resolveRequestActor(request, { mode: "device" });
+    const actorId = resolvedSubmitter.ok
+      ? resolvedSubmitter.actorId
+      : ANONYMOUS_ACTOR_ID;
     const now = new Date().toISOString();
     const record: FeedbackRecord = {
       id: `fb_${randomUUID().slice(0, 8)}`,
@@ -376,13 +378,13 @@ export function registerFeedbackRoutes(
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const q = parsed.data;
-    // 带身份 = 客户端查自己的反馈，保持开放；不带身份 = 管理端全量列表，须鉴权。
+    // 带身份 = 客户端查自己的反馈；不带身份 = 管理端全量列表，须鉴权。
+    // 身份（2026-12-12）：只认请求凭据的裁决结果，不再读 query.actorId——
+    // 否则裸传别人邮箱即可列出别人提交的全部反馈。
+    const resolvedQueryActor = q.actorId ? resolveRequestActor(request, { mode: "device" }) : null;
     let actorId: string | undefined;
-    if (q.actorId) {
-      actorId = resolveActorId({
-        userId: q.userId,
-        sessionId: q.sessionId ?? "",
-      });
+    if (resolvedQueryActor?.ok) {
+      actorId = resolvedQueryActor.actorId;
     } else if (!isAdminRequest(request)) {
       return reply.code(401).send({ ok: false, message: "Unauthorized: invalid admin token" });
     }

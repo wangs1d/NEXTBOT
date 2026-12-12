@@ -35,18 +35,28 @@ export type PulseTask = {
   ref?: string;
   /** 今天已过点、单次、还没完成——最该问「还去吗 / 弄完了吗」的那一类 */
   overdue?: boolean;
+  /** 预告类事实：提醒里尚未过点的日程，只给标题+时刻、不挂按钮、不问"还去吗" */
+  leadOnly?: boolean;
   originAt?: number;
+  /**
+   * 粗粒度临近档（30 分钟一档，仅进材料指纹、不写进 Prompt 事实行）。
+   * 作用：让"日程从远到近"这件事刷新一次评审机会，使 Agent 能重新判断要不要预告；
+   * 它绝不是"到点该说什么"的规则，说不说、何时说、怎么说全由 Agent 自己决定。
+   * 2026-12-12：替代被删除的 meeting_soon 15min 硬规则的话术触发位。
+   */
+  leadTier?: number;
 };
 
 /**
- * 一条日程能不能进 AgentPulse 的「可拍板」材料（2026-11-24 用户实证）。
+ * 一条日程能不能进 AgentPulse 的「可拍板（还去吗 / 办完没）」材料（2026-11-24 用户实证）。
  *
- * 提醒（kind=reminder）和琐事（category=trivia）是**到点一次性触达**：发过就完了，
- * 没有「还去吗 / 办完没有 / 改天」的决策空间。把它们拼进材料，pulse 会把已经
- * 提醒过的游泳/喝水/睡觉再问一遍，还挂上决策按钮——用户原话「这个游泳本身设置
- * 的是提醒，为什么会进这个」。
+ * 提醒（kind=reminder）和琐事（category=trivia）**没有拍板空间**：到点一次性触达发过
+ * 就完了。把它们并进可拍板材料，pulse 会把已提醒过的游泳/喝水/睡觉再问一遍还挂按钮
+ * ——用户原话「这个游泳本身设置的是提醒，为什么会进这个」。
  *
- * 只放真正需要用户拍板的单次日程：kind=action/agent_task 等（行程、代办、承诺）。
+ * 2026-12-12：这条只管「可拍板」了。提醒类日程改由**预告事实**通道进材料（见
+ * module-factory 的 listPulseTasks）：只给 Agent 标题+计划时刻的原始事实，
+ * 不带按钮、不问「还去吗」，说不说/何时说由 Agent 自己判断。
  */
 export function isPulseTaskCandidate(t: { kind?: string; category?: string }): boolean {
   return t.kind !== "reminder" && t.category !== "trivia";

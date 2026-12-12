@@ -67,6 +67,13 @@ services:
       # 未设置时管理接口一律锁定（服务端不再提供默认口令）
       ADMIN_UPLOAD_TOKEN: ${ADMIN_UPLOAD_TOKEN:?请在 .env 中设置 ADMIN_UPLOAD_TOKEN（管理后台口令）}
       DOWNLOADS_DIR: /app/downloads
+      # ── 多租户云端隔离（必须）：设备自绑定鉴权 + 数据按 actor 隔离。
+      # 新用户模型 API 一律自带（BYOK-only，无绑定只会收到配置引导，不烧平台 key）；
+      # 搜索引擎等平台侧统一服务不受影响。刻意降级单机形态需显式设 ACCESS_AUTH_REQUIRED=0。
+      ACCESS_AUTH_REQUIRED: ${ACCESS_AUTH_REQUIRED:-1}
+      # 用户模型 key 按 actor 加密落盘的主密钥（AES-256-GCM，model-keys/<actor>.enc）。
+      # 未设置时 key 只驻内存：重启到客户端重连之间的主动轮次会跳过。务必在部署环境注入。
+      MODEL_KEY_SECRET: ${MODEL_KEY_SECRET:-}
       # ── LLM / 外部服务凭据透传（取值写在仓库根目录 .env）──
       # 镜像内没有 server/.env（.dockerignore 排除），不透传则容器健康但外部模型不可用。
       # 长尾变量（社交平台 token 等）按需自行追加；

@@ -3,7 +3,7 @@
  *
  * 端点：
  *   POST   /api/alarms                       创建（Header Idempotency-Key 可选，语义去重兜底）
- *   GET    /api/alarms?actorId=&status=      查询列表
+ *   GET    /api/alarms?status=               查询列表
  *   GET    /api/alarms/:id                   详情
  *   PATCH  /api/alarms/:id                   修改（时间/标签/贪睡/wakeMode/状态）
  *   DELETE /api/alarms/:id                   取消（软删 → canceled，跨设备同步停响）
@@ -15,8 +15,14 @@
  *   GET    /api/alarms/:id/triggers          触发台账
  *   POST   /api/reminders                    创建即时提醒（kind=reminder 薄壳）
  *   GET    /api/voice/health                 二阶段语音能力健康探测（客户端降级判定）
+ *
+ * 身份（2026-12-12）：actorId 一律从请求凭据裁决（`requireActor`），不再读
+ * query/body 自报值；**按 id 的操作**还要求该闹钟属于请求者本人——此前裸传
+ * 别人邮箱既能看别人的闹钟，也能按 id 取消/贪睡别人的闹钟。
  */
 import type { FastifyInstance } from "fastify";
+
+import { requireActor } from "../../http/request-actor.js";
 
 import type { AlarmClockService } from "../../services/alarm-clock/alarm-clock-service.js";
 import type { AlarmCreateInput } from "../../services/alarm-clock/alarm-store.js";
@@ -38,30 +44,34 @@ type CreateBody = {
   remindText?: string;
 };
 
-function resolveActor(query: unknown, body: unknown): string | null {
-  const q = (query ?? {}) as { actorId?: string; sessionId?: string };
-  const b = (body ?? {}) as { actorId?: string; sessionId?: string };
-  return b.actorId ?? q.actorId ?? b.sessionId ?? q.sessionId ?? null;
-}
-
 export function registerAlarmRoutes(
   app: FastifyInstance,
   deps: { alarmClockService: AlarmClockService | null },
 ): void {
   const service = deps.alarmClockService;
 
+  /** 按 id 取闹钟并校验归属；不属于本人一律当作不存在（404，不泄漏存在性）。 */
+  const ownedAlarm = (id: string, actorId: string) => {
+    const alarm = service?.getAlarm(id);
+    if (!alarm) return { found: false as const };
+    if (alarm.actorId !== actorId) return { found: false as const };
+    return { found: true as const, alarm };
+  };
+
   app.post<{ Body: CreateBody }>("/api/alarms", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
     const b = request.body;
-    if (!b?.actorId || !b?.label || !b?.fireAt) {
-      return reply.code(400).send({ ok: false, error: "actorId / label / fireAt 必填" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!b?.label || !b?.fireAt) {
+      return reply.code(400).send({ ok: false, error: "label / fireAt 必填" });
     }
     const fireMs = new Date(b.fireAt).getTime();
     if (!Number.isFinite(fireMs)) {
       return reply.code(400).send({ ok: false, error: "fireAt 不是合法的 ISO8601 时间" });
     }
     const input: AlarmCreateInput = {
-      actorId: b.actorId,
+      actorId,
       label: b.label,
       kind: b.kind ?? "alarm",
       fireAt: b.fireAt,
@@ -83,8 +93,8 @@ export function registerAlarmRoutes(
 
   app.get("/api/alarms", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
-    const actorId = resolveActor(request.query, null);
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId 必填" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const status = (request.query as { status?: string }).status;
     // 对账列表带预合成语音：客户端启动/重连时一次拉齐，本地精确闹钟即可离线播
     const alarms = service.listAlarmsPayload(actorId, status);
@@ -93,15 +103,21 @@ export function registerAlarmRoutes(
 
   app.get<{ Params: { id: string } }>("/api/alarms/:id", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
-    const alarm = service.getAlarm(request.params.id);
-    if (!alarm) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
-    return { ok: true, alarm: service.toPayload(alarm) };
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const owned = ownedAlarm(request.params.id, actorId);
+    if (!owned.found) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    return { ok: true, alarm: service.toPayload(owned.alarm) };
   });
 
   /** 单独取叫醒语音（客户端按需补拉，避免列表里重复携带大 base64） */
   app.get<{ Params: { id: string } }>("/api/alarms/:id/voice", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
-    if (!service.getAlarm(request.params.id)) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     return { ok: true, voice: service.getVoiceClip(request.params.id) };
   });
 
@@ -112,12 +128,21 @@ export function registerAlarmRoutes(
    */
   app.post<{ Params: { id: string } }>("/api/alarms/:id/voice/consume", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
-    if (!service.getAlarm(request.params.id)) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     return { ok: true, ...service.consumeVoiceClip(request.params.id) };
   });
 
   app.patch<{ Params: { id: string }; Body: Partial<CreateBody> }>("/api/alarms/:id", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     const alarm = service.updateAlarm(request.params.id, request.body as Partial<AlarmCreateInput>);
     if (!alarm) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
     return { ok: true, alarm: service.toPayload(alarm) };
@@ -125,6 +150,11 @@ export function registerAlarmRoutes(
 
   app.delete<{ Params: { id: string } }>("/api/alarms/:id", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     const alarm = service.cancelAlarm(request.params.id);
     if (!alarm) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
     return { ok: true, alarm };
@@ -132,6 +162,11 @@ export function registerAlarmRoutes(
 
   app.post<{ Params: { id: string }; Body: { minutes?: number } }>("/api/alarms/:id/snooze", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     const minutes = Number(request.body?.minutes ?? 5);
     if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 24 * 60) {
       return reply.code(400).send({ ok: false, error: "minutes 需在 (0, 1440] 内" });
@@ -143,6 +178,11 @@ export function registerAlarmRoutes(
 
   app.post<{ Params: { id: string } }>("/api/alarms/:id/dismiss", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     const alarm = service.dismissAlarm(request.params.id);
     if (!alarm) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
     return { ok: true, alarm };
@@ -153,13 +193,22 @@ export function registerAlarmRoutes(
     Body: { firedAtMs: number; via?: string; outcome?: string; snoozeCount?: number; actualChannel?: string };
   }>("/api/alarms/:id/trigger-callback", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     const result = service.reportTriggerCallback(request.params.id, request.body ?? { firedAtMs: Date.now() });
     return { ok: true, ...result };
   });
 
   app.get<{ Params: { id: string } }>("/api/alarms/:id/triggers", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
-    if (!service.getAlarm(request.params.id)) return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!ownedAlarm(request.params.id, actorId).found) {
+      return reply.code(404).send({ ok: false, error: "闹钟不存在" });
+    }
     return { ok: true, triggers: service.listTriggers(request.params.id) };
   });
 
@@ -167,11 +216,13 @@ export function registerAlarmRoutes(
   app.post<{ Body: CreateBody }>("/api/reminders", async (request, reply) => {
     if (!service) return reply.code(503).send({ ok: false, error: "alarm-clock service not enabled" });
     const b = request.body;
-    if (!b?.actorId || !b?.label || !b?.fireAt) {
-      return reply.code(400).send({ ok: false, error: "actorId / label / fireAt 必填" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    if (!b?.label || !b?.fireAt) {
+      return reply.code(400).send({ ok: false, error: "label / fireAt 必填" });
     }
     const { alarm, duplicate } = service.createAlarm({
-      actorId: b.actorId,
+      actorId,
       label: b.label,
       kind: "reminder",
       fireAt: b.fireAt,

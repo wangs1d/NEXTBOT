@@ -4,16 +4,17 @@
 //   （每条含 capabilityId，供客户端做「能力上新」检测）。抽样叠加按用户个性化：
 //   近 14 天真实用过的能力保底在场并出「回访版」文案（personalized=true），
 //   数据源为 habit-loop 工具执行观察；画像层按行为信号加权轮换。
-//   身份取 ?userId（ACCESS_AUTH_REQUIRED 开启时由周界 hook 钉死为 token
-//   归属用户，无法伪造）；无身份 = 完全不个性化，绝不混算其他用户数据。
+//   身份（2026-12-12）：从请求凭据裁决（`requireActor`），不再读 ?userId=；
+//   无合格身份 = 完全不个性化，绝不混算其他用户数据。
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import { getChatSuggestions } from "../../services/chat-suggestions-service.js";
 
 export function registerChatSuggestionRoutes(app: FastifyInstance): void {
-  app.get("/api/chat/suggestions", async (request) => {
-    const q = request.query as { userId?: string; sessionId?: string };
-    const actorId = (q.userId ?? q.sessionId ?? "").trim();
+  app.get("/api/chat/suggestions", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const { suggestions } = getChatSuggestions(new Date(), actorId);
     return {
       ok: true,

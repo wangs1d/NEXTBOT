@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import {
   isSideChatSessionId,
   isSideChatSessionIdForActor,
@@ -50,14 +50,10 @@ export function registerChatDataRoutes(
   app.post<{ Body: { userId?: string; sessionId?: string } }>(
     "/api/chat-data/clear-all",
     async (request, reply) => {
-      const body = request.body ?? {};
-      const actorId = resolveActorId({
-        userId: body.userId,
-        sessionId: body.sessionId ?? "",
-      });
-      if (!actorId) {
-        return reply.code(400).send({ ok: false, message: "missing userId or sessionId" });
-      }
+      // 身份（2026-12-12）：从请求凭据裁决，不再读 body 自报值——
+      // clear-all 会清空整份长期记忆，冒充别人的后果不可逆。
+      const actorId = requireActor(request, reply, { mode: "account" });
+      if (!actorId) return;
 
       const cleared = await clearAllMemoryForActor(actorId, deps);
 
@@ -82,13 +78,9 @@ export function registerChatDataRoutes(
     "/api/chat-data/delete-turn",
     async (request, reply) => {
       const body = request.body ?? {};
-      const actorId = resolveActorId({
-        userId: body.userId,
-        sessionId: body.sessionId ?? "",
-      });
-      if (!actorId) {
-        return reply.code(400).send({ ok: false, message: "missing userId or sessionId" });
-      }
+      // 身份（2026-12-12）：从请求凭据裁决，不再读 body 自报值。
+      const actorId = requireActor(request, reply, { mode: "account" });
+      if (!actorId) return;
       const messageId = body.messageId?.trim();
       if (!messageId) {
         return reply.code(400).send({ ok: false, message: "missing messageId" });
@@ -137,13 +129,10 @@ export function registerChatDataRoutes(
     "/api/chat-data/history",
     async (request, reply) => {
       const query = request.query ?? {};
-      const actorId = resolveActorId({
-        userId: query.userId,
-        sessionId: query.sessionId ?? "",
-      });
-      if (!actorId) {
-        return reply.code(400).send({ ok: false, message: "missing userId or sessionId" });
-      }
+      // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值——
+      // 回放别人邮箱等于把别人的聊天记录整段读走。
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       // 回放上限 200 条（2026-11-22 恢复）：全量文本历史保留在手机/电脑本地，
       // 服务端只回放最近 200 条（约 100 轮）+ WAL 90 天，控制 ECS 内存与读盘。
       // 换设备时云端只回填最近一段，更早历史仍在本机本地库。

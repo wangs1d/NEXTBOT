@@ -1,6 +1,6 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import {
   browserSessionActorBodySchema,
   browserSessionConsentBodySchema,
@@ -10,12 +10,12 @@ import {
 } from "../../schemas/api.js";
 import type { HttpRouteDeps } from "./types.js";
 
-function actorFromQuery(data: { userId?: string; sessionId?: string }): string {
-  return resolveActorId({ userId: data.userId, sessionId: data.sessionId ?? "" });
+function actorFromQuery(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
-function actorFromBody(data: { userId?: string; sessionId?: string }): string {
-  return resolveActorId({ userId: data.userId, sessionId: data.sessionId ?? "" });
+function actorFromBody(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 /** 用户本机导入 Cookie + 按站点授权 Agent 读价 */
@@ -49,7 +49,8 @@ export function registerBrowserSessionRoutes(app: FastifyInstance, deps: HttpRou
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = actorFromQuery(parsed.data);
+    const actorId = actorFromQuery(request, reply);
+    if (!actorId) return;
     const sites = await browserSessionService.listStatuses(actorId);
     return { ok: true, actorId, sites };
   });
@@ -59,7 +60,8 @@ export function registerBrowserSessionRoutes(app: FastifyInstance, deps: HttpRou
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = actorFromBody(parsed.data);
+    const actorId = actorFromBody(request, reply);
+    if (!actorId) return;
     try {
       const site = await browserSessionService.importCookies(
         actorId,
@@ -79,7 +81,8 @@ export function registerBrowserSessionRoutes(app: FastifyInstance, deps: HttpRou
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = actorFromBody(parsed.data);
+    const actorId = actorFromBody(request, reply);
+    if (!actorId) return;
     try {
       const site = await browserSessionService.setAgentAllowed(
         actorId,
@@ -98,7 +101,8 @@ export function registerBrowserSessionRoutes(app: FastifyInstance, deps: HttpRou
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = actorFromBody(parsed.data);
+    const actorId = actorFromBody(request, reply);
+    if (!actorId) return;
     try {
       await browserSessionService.revoke(actorId, parsed.data.siteId);
       return { ok: true };

@@ -95,7 +95,7 @@ function buildStaticSections(): CapabilitySection[] {
       domain: "calendar",
       lines: [
         "3️⃣ 日程：calendar（统一入口，action=create 提醒/日程/定时任务、list_tasks、update_task、delete_task、find_free_slots、batch_create）",
-        "   · 手机能力：phone（action=sms_list 查短信、call_log 查通话记录；支持后台历史、关键词和时间筛选，离线先查工具再回答）。phone（action=alarm_list/alarm_create/alarm_update/alarm_cancel/alarm_snooze/alarm_dismiss）管理本应用持久化闹钟；不是读取系统时钟 App 的全部闹钟。返回 deviceSync=requested 只代表已请求同步，不代表设备已确认。",
+        "   · 手机能力：phone（action=sms_list 查短信、call_log 查通话记录；支持后台历史、关键词和时间筛选，离线先查工具再回答）。phone（action=alarm_list/alarm_create/alarm_update/alarm_cancel/alarm_snooze/alarm_dismiss）管理本应用持久化闹钟；建钟时端上会同步写一条进系统时钟 App（名字带 NEXTBOT· 前缀，重复闹钟在系统时钟里自动循环）——但系统时钟条目是单向写入，改期/取消/贪睡只作用于本应用预约，提醒用户到时钟 App 手动删 NEXTBOT· 前缀的残留；仍不能读取系统时钟 App 里的全部闹钟。返回 deviceSync=requested 只代表已请求同步，不代表设备已确认。",
         "   · 用户明确要闹钟就用手机本地闹钟，优先用 phone（action=alarm_create）。如通过 calendar（action=create）兼建日程，必须传 alarmIntent=true 才会补建本地闹钟；不传会退化成普通日程提醒、只弹窗不响铃。纯提醒（开会/吃药等）不传。一次请求只选一条创建路径，避免重复建钟；手机是否已排上调度取决于授权和端侧同步，不得仅凭服务端创建成功保证到点响铃。",
       ],
     },

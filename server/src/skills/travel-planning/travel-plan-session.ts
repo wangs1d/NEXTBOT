@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import OpenAI from "openai";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 
 import {
   resolvePrimaryLlmClientConfig,
@@ -25,6 +25,11 @@ import {
 import { findReservationRule } from "./travel-poi-dossier.js";
 import { resolveOriginFromLocation } from "./travel-origin.js";
 import { sameCity } from "./travel-context.js";
+import {
+  lookupFlyaiFoodPicks,
+  lookupTransportOptions,
+} from "./travel-live-pricing.js";
+import { buildHotelSelectData } from "./travel-hotel-select.js";
 import { getDataDir } from "../../config/data-dir.js";
 import { sanitizeActorKey } from "../../agentic-memory/actor-key.js";
 import type { LocationCoordinator } from "../../services/location-coordinator.js";
@@ -189,7 +194,53 @@ export type PlanSessionCard =
       progress?: PlanSessionProgress;
       /** 选项 → 推断结论（目前只有同行人卡：选了就顺带定节奏） */
       infer?: Record<string, PlanSessionPaceInfer>;
+    }
+  | {
+      /**
+       * 交通选择卡（2026-12-12 定稿）：用户文字答复出行方式后，飞猪 CLI
+       * 按偏好查询的实价车次/航班，radio 单选。独立气泡，不与其它卡合框。
+       */
+      type: "transport";
+      stage: string;
+      title: string;
+      origin: string;
+      destination: string;
+      /** 出行日期标签（如「12月20日出发」），日期未知则不下发 */
+      dateLabel?: string;
+      options: PlanSessionTransportOption[];
+    }
+  | {
+      /**
+       * 住宿选择卡：交通定稿后下发，payload 与 chat 卡 travel_hotel_select
+       * 完全同构（cardType + extra.hotelSelect），客户端复用同一组件渲染，
+       * 行内「详情」入口直接进飞猪数据整页。
+       */
+      type: "hotel";
+      stage: string;
+      title: string;
+      payload: Record<string, unknown>;
     };
+
+/** 交通选择卡的单个报价行（飞猪实价；amount=null 时卡面如实标「待核价」）。 */
+export type PlanSessionTransportOption = {
+  mode: "train" | "flight";
+  /** 车次/航班号；多段中转用「 / 」拼接 */
+  no?: string;
+  /** 航司/车型 */
+  carrier?: string;
+  /** 席别/舱位（二等座/经济舱） */
+  seat?: string;
+  /** 出发时刻（HH:mm） */
+  depart?: string;
+  /** 到达时刻（HH:mm） */
+  arrive?: string;
+  /** 去程耗时（分钟） */
+  durationMin?: number;
+  /** 往返单人总价；null=平台未公布 */
+  amount: number | null;
+  /** 中转枢纽/多段说明 */
+  note?: string;
+};
 
 /** 预算确认卡明细：金额来自真实报价，null 表示该类目尚未接入计价。 */
 export type PlanSessionBudgetItem = {
@@ -292,6 +343,8 @@ export type PlanSessionTurn = {
     | "gathering"
     | "guide_ready"
     | "wishlist_ready"
+    | "transport_ready"
+    | "hotel_ready"
     | "ready"
     | "budget_ready"
     | "generated";
@@ -367,8 +420,21 @@ export type PlanSession = {
   guideSelections?: { view: string[]; stay: string[] };
   /** 筛选后用户自己补的地点/酒店（自由输入，与勾选合并后进入规划） */
   extras?: { view: string[]; stay: string[]; note?: string };
-  /** 已发出补充卡、还在等用户回（自由文本也当补充处理） */
+  /** 已发出补充卡、还在等用户回（自由文本也当补充处理；2026-12-12 起新会话不再发补充卡，仅旧会话兼容） */
   awaitingExtras?: boolean;
+  /**
+   * 已问过出行方式、还在等用户答复（2026-12-12 定稿：文字询问，不出选择卡）。
+   * 答复由编排器记成 transport 维度答案，随后按偏好查飞猪实价下发交通卡。
+   */
+  awaitingTransport?: boolean;
+  /** 用户已选的出行方式偏好（答案 → 枚举的确定性映射，同 budgetTierHintOf 口径） */
+  transportPref?: "train" | "flight" | "any";
+  /** 已下发交通卡、还在等点选（卡快照挂在会话上，刷新可恢复） */
+  pendingTransportCard?: PlanSessionCard;
+  /** 已下发住宿卡、还在等点选/跳过（payload 落盘，刷新可恢复） */
+  pendingHotelCard?: PlanSessionCard;
+  /** 住宿卡已下发、还在等点选/跳过（与 pendingHotelCard 同步置位，语义标记） */
+  awaitingHotel?: boolean;
 };
 
 /** 追问卡总数封顶：到顶后不再出卡，目的地在手就直接出方案。 */
@@ -1057,6 +1123,8 @@ const DOSSIER_ACTIVE_INDEX: Record<PlanSessionTurn["state"], number> = {
   gathering: 0,
   guide_ready: 1,
   wishlist_ready: 2,
+  transport_ready: 2,
+  hotel_ready: 3,
   ready: 3,
   budget_ready: 3,
   generated: 5,
@@ -1286,6 +1354,8 @@ function guideCardForStage(
  */
 function sessionStateLabel(session: PlanSession): PlanSessionTurn["state"] {
   if (session.budgetApproved) return "generated";
+  if (session.pendingHotelCard) return "hotel_ready";
+  if (session.pendingTransportCard) return "transport_ready";
   if (session.budget) return "budget_ready";
   if (session.awaitingExtras) return "wishlist_ready";
   if (session.ready && pendingGuideStage(session)) return "guide_ready";
@@ -1294,15 +1364,14 @@ function sessionStateLabel(session: PlanSession): PlanSessionTurn["state"] {
 }
 
 /**
- * 恢复用的「当前挂起卡」：筛选卡段 / 补心愿卡可以确定性重建；
- * choice 问题卡的选项不落盘（编排器每轮现生成），恢复不了 → 返回 null，
- * 客户端退化为「继续说一句」即可，下一轮回执自然带新卡。
+ * 恢复用的「当前挂起卡」：交通卡 / 住宿卡快照挂在会话上可确定性重建；
+ * 文字追问没有卡（2026-12-12 定稿），恢复后客户端退化成「继续说一句」。
  */
 function resumeCardFor(session: PlanSession): PlanSessionCard | null {
   if (session.budgetApproved) return null;
-  if (session.awaitingExtras) {
-    return buildWishlistCard(session.guideSelections ?? { view: [], stay: [] });
-  }
+  if (session.pendingHotelCard) return session.pendingHotelCard;
+  if (session.pendingTransportCard) return session.pendingTransportCard;
+  if (session.awaitingExtras) return null;
   if (session.ready) {
     const stage = pendingGuideStage(session);
     return stage ? guideCardForStage(session, stage) : null;
@@ -1345,30 +1414,17 @@ async function buildGuideCandidates(
         metrics: c.metrics,
         picked: false,
       }));
-    const allCats: PlanSessionGuideCat[] = [
-      {
-        key: "view",
-        label: GUIDE_LABELS.view,
-        items: toItems(g.view),
-        sortNote: g.sortNotes.view,
-      },
-      {
-        key: "stay",
-        label: GUIDE_LABELS.stay,
-        items: toItems(g.stay),
-        sortNote: g.sortNotes.stay,
-        ...(g.stayAnchor
-          ? {
-              anchor: {
-                id: g.stayAnchor.id,
-                label: g.stayAnchor.label,
-                why: g.stayAnchor.why,
-              },
-            }
-          : {}),
-      },
-    ];
-    const cats = allCats.filter((c) => c.items.length > 0);
+    // 2026-12-12 定稿：景点卡只放景点（住宿由交通定稿后的住宿卡单独出）。
+    const cats = (
+      [
+        {
+          key: "view",
+          label: GUIDE_LABELS.view,
+          items: toItems(g.view),
+          sortNote: g.sortNotes.view,
+        },
+      ] as PlanSessionGuideCat[]
+    ).filter((c) => c.items.length > 0);
     if (cats.length === 0) return false;
     session.guide = { destination: g.destination, cats };
     return true;
@@ -1420,7 +1476,25 @@ async function tryGuideTurn(
   if (!stage) return null;
   const guideCard = guideCardForStage(session, stage);
   if (!guideCard) return null;
-  const guideSay = `${session.destination}的必玩景点整理好了。${requirementPhrase(session)}${GUIDE_STAGE_INVITE[stage]}`;
+  // 文字版介绍先行（2026-12-12 定稿）：目的地概述 + 美食推荐写在文内，
+  // 都在景点卡之前送达；美食只进文字，不占行程与预算（2026-12-11 定稿）。
+  const days = effectiveDays(session);
+  const dest = session.destination;
+  let foodText = "";
+  try {
+    const picks = dest ? await lookupFlyaiFoodPicks(dest, 3) : [];
+    if (picks.length > 0) {
+      foodText = `先说吃的：${picks
+        .slice(0, 3)
+        .map((p) => p.name)
+        .join("、")}——这些都不占行程，想去随时说，我帮你导航。`;
+    }
+  } catch {
+    /* 美食查询失败不挡主链路 */
+  }
+  const guideSay =
+    `${session.destination}${days ? ` ${days} 天` : ""}的必玩景点整理好了。` +
+    `${requirementPhrase(session)}${foodText}${GUIDE_STAGE_INVITE[stage]}`;
   session.history.push({ role: "assistant", content: guideSay });
   return {
     ok: true,
@@ -1434,53 +1508,382 @@ async function tryGuideTurn(
   } satisfies PlanSessionTurn;
 }
 
-/** 筛选卡之后的自选补充卡：写名字即可，留空表示没有。 */
-function buildWishlistCard(
-  selections: { view: string[]; stay: string[] },
-): PlanSessionCard {
+// 补心愿卡已于 2026-12-12 删除（buildWishlistCard）：追问一律文字，不再出补充卡。
+
+/** 口语出行方式答案 → 偏好枚举（确定性小词表映射，同 budgetTierHintOf 口径）。 */
+export function transportPrefOf(
+  answer: string,
+): "train" | "flight" | "any" | null {
+  const v = (answer ?? "").trim();
+  if (/高铁|火车|动车|列车|铁路|坐车/.test(v)) return "train";
+  if (/飞机|航班|直飞|飞行|坐飞机|起飞/.test(v)) return "flight";
+  if (/都看|都行|都可以|随便|不限|无所谓|都要|两边/.test(v)) return "any";
+  return null;
+}
+
+/**
+ * 从已确认答案里找出行方式：优先 transport 维度 id；编排器改用其它 id 时
+ * 按问题措辞（交通/出行/怎么去）兜底，答案词表不匹配不误判。
+ */
+function transportAnswerOf(session: PlanSession): string | null {
+  const byId = session.answers.find((a) => a.id === "transport");
+  if (byId && transportPrefOf(byId.answer)) return byId.answer;
+  const byWording = session.answers.find(
+    (a) =>
+      a.id !== "transport" &&
+      /交通|出行|怎么去|高铁还是飞机/.test(a.question) &&
+      transportPrefOf(a.answer),
+  );
+  return byWording?.answer ?? null;
+}
+
+/** 飞猪报价 → 交通卡单行（时间/耗时/中转说明都来自平台字段，不编造）。 */
+function transportOptionOf(
+  t: import("./travel-live-pricing.js").TransportOptionDetail,
+): PlanSessionTransportOption {
+  const seg = t.segments?.[0] ?? t.outbound;
+  const transferNote = t.viaHub
+    ? `经${t.viaHub}转机`
+    : t.segments && t.segments.length > 1
+      ? `${t.segments.length} 段行程`
+      : undefined;
   return {
-    type: "wishlist",
-    stage: "再补一句",
-    title: "还有非去不可的地方吗？",
-    sub: "勾选已记下。想加景点或酒店，直接写名字（多个用顿号/逗号分隔）；没有就点跳过。",
-    selected: selections,
-    placeholders: {
-      view: "例如：都江堰、熊猫基地",
-      stay: "例如：太古里附近的酒店",
+    mode: t.mode,
+    ...(t.no ? { no: t.no } : {}),
+    ...(t.carrier ? { carrier: t.carrier } : {}),
+    ...(seg?.seat ? { seat: seg.seat } : {}),
+    ...(seg?.dep ? { depart: seg.dep } : {}),
+    ...(seg?.arr ? { arrive: seg.arr } : {}),
+    ...(t.durationMin ? { durationMin: t.durationMin } : {}),
+    amount: t.amount,
+    ...(transferNote ? { note: transferNote } : {}),
+  };
+}
+
+/**
+ * 出行方式偏好在手 → 飞猪查实价 → 下发交通选择卡。
+ * 信息没凑齐（缺出发地）返回 null，由调用方文字续问；查询为空也返回
+ * null 并如实告知（放行生成，订票时再比价）。
+ */
+async function tryTransportCardTurn(
+  session: PlanSession,
+  pref: "train" | "flight" | "any",
+): Promise<PlanSessionTurn | null> {
+  if (!session.origin || !session.destination) return null;
+  const prefLabel = pref === "train" ? "高铁/火车" : pref === "flight" ? "机票" : "高铁和机票";
+  let options: PlanSessionTransportOption[] = [];
+  try {
+    const { flights, trains } = await lookupTransportOptions({
+      origin: session.origin,
+      destination: session.destination,
+      ...(session.startDate ? { startDate: session.startDate } : {}),
+      ...(session.endDate ? { endDate: session.endDate } : {}),
+      limit: 3,
+    });
+    const pool =
+      pref === "train"
+        ? trains
+        : pref === "flight"
+          ? flights
+          : [...trains, ...flights];
+    options = pool.slice(0, 5).map(transportOptionOf);
+  } catch {
+    options = [];
+  }
+  session.awaitingTransport = false;
+  if (options.length === 0) {
+    // 规划卡先行（2026-12-12 定稿）：没查到实价不挡路，住宿接着挑，订票前再比。
+    const missSay = `${session.origin}到${session.destination}这会儿没查到合适的${prefLabel}实价，先接着挑住宿，出发前我再帮你比一次。`;
+    const hotelCard = await buildSessionHotelCard(session);
+    if (hotelCard) {
+      session.pendingHotelCard = hotelCard;
+      session.awaitingHotel = true;
+      session.history.push({ role: "assistant", content: missSay.slice(0, 200) });
+      return {
+        ok: true,
+        sessionId: session.id,
+        state: "hotel_ready",
+        say: missSay,
+        cards: [hotelCard],
+        draft: null,
+        budget: null,
+        dossier: buildDossier(session, "hotel_ready"),
+      } satisfies PlanSessionTurn;
+    }
+    session.history.push({ role: "assistant", content: missSay.slice(0, 200) });
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "generated",
+      say: missSay,
+      cards: [],
+      draft: null,
+      budget: null,
+      dossier: buildDossier(session, "generated"),
+    } satisfies PlanSessionTurn;
+  }
+  const dateLabel = session.startDate
+    ? `${session.startDate.slice(5).replace("-", ".")} 出发`
+    : undefined;
+  const card: PlanSessionCard = {
+    type: "transport",
+    stage: "大交通",
+    title: `${session.origin} → ${session.destination} · ${prefLabel}报价`,
+    origin: session.origin,
+    destination: session.destination,
+    ...(dateLabel ? { dateLabel } : {}),
+    options,
+  };
+  session.pendingTransportCard = card;
+  const say = `去${session.destination}的${prefLabel}实价拉好了（${session.origin}出发），选一班我就接着排住宿。`;
+  session.history.push({ role: "assistant", content: say.slice(0, 200) });
+  return {
+    ok: true,
+    sessionId: session.id,
+    state: "transport_ready",
+    say,
+    cards: [card],
+    draft: null,
+    budget: null,
+    dossier: buildDossier(session, "transport_ready"),
+  } satisfies PlanSessionTurn;
+}
+
+/** 交通卡点选回传 → 记账 + 下发住宿选择卡（查不到住宿就放行生成）。 */
+async function transportPickTurn(
+  session: PlanSession,
+  values: string[],
+): Promise<PlanSessionTurn> {
+  const pending = session.pendingTransportCard;
+  session.pendingTransportCard = undefined;
+  let label = "按你选的来";
+  const idx = Number(values[0]);
+  if (
+    pending &&
+    pending.type === "transport" &&
+    Number.isInteger(idx) &&
+    idx >= 0 &&
+    idx < pending.options.length
+  ) {
+    const opt = pending.options[idx]!;
+    label =
+      `${opt.mode === "train" ? "火车" : "机票"} ${opt.no ?? ""}`.trim() +
+      (opt.amount != null ? `，往返约 ¥${opt.amount}/人` : "");
+  }
+  session.answers = session.answers.filter((a) => a.id !== "transport_pick");
+  session.answers.push({
+    id: "transport_pick",
+    question: "大交通",
+    answer: label.slice(0, 80),
+  });
+  session.history.push({
+    role: "user",
+    content: `（点选）大交通：${label}`.slice(0, 200),
+  });
+
+  const hotelCard = await buildSessionHotelCard(session);
+  if (hotelCard) {
+    session.pendingHotelCard = hotelCard;
+    session.awaitingHotel = true;
+    const say = "交通定好了。住宿我按飞猪在售价挑了几家，点行内的「详情」能看整页，选中或跳过都行。";
+    session.history.push({ role: "assistant", content: say.slice(0, 200) });
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "hotel_ready",
+      say,
+      cards: [hotelCard],
+      draft: null,
+      budget: null,
+      dossier: buildDossier(session, "hotel_ready"),
+    } satisfies PlanSessionTurn;
+  }
+  session.awaitingHotel = false;
+  const say = "交通记下了。住宿日期还没定，我先按行程核价，住宿连在方案里一起出。";
+  session.history.push({ role: "assistant", content: say.slice(0, 200) });
+  return {
+    ok: true,
+    sessionId: session.id,
+    state: "ready",
+    say,
+    cards: [],
+    draft: null,
+    budget: null,
+    dossier: buildDossier(session, "ready"),
+  } satisfies PlanSessionTurn;
+}
+
+/** 住宿卡点选 / 跳过 → 记账 + 放行生成（state=ready，客户端自动 generate）。 */
+async function hotelPickTurn(
+  session: PlanSession,
+  cardId: string,
+  values: string[],
+  note?: string,
+): Promise<PlanSessionTurn> {
+  session.pendingHotelCard = undefined;
+  session.awaitingHotel = false;
+  const hotelName = (values[0] ?? "").trim() || (note ?? "").trim();
+  const answer =
+    cardId === "hotel_pick" && hotelName
+      ? hotelName.slice(0, 80)
+      : "先跳过，住宿连在行程里核价";
+  session.answers = session.answers.filter((a) => a.id !== "hotel_pick");
+  session.answers.push({ id: "hotel_pick", question: "住宿", answer });
+  session.history.push({
+    role: "user",
+    content: `（点选）住宿：${answer}`.slice(0, 200),
+  });
+  session.ready = false;
+  const say =
+    cardId === "hotel_pick"
+      ? `住宿就定${hotelName}，大交通和住宿都齐了。行程卡在上面，想调整随时说。`
+      : "好，住宿先跳过。行程卡在上面，想调整随时说。";
+  session.history.push({ role: "assistant", content: say.slice(0, 200) });
+  return {
+    ok: true,
+    sessionId: session.id,
+    state: "generated",
+    say,
+    cards: [],
+    draft: null,
+    budget: null,
+    dossier: buildDossier(session, "generated"),
+  } satisfies PlanSessionTurn;
+}
+
+/**
+ * 方案收尾轮（2026-12-12 定稿）：预算确认卡删除，generate 直接下发行程卡；
+ * 规划卡先行，交通/住宿的选择从这一轮才开始（文字问 → 飞猪实价 → 交通卡
+ * → 住宿卡）。偏好已知时交通卡随行程卡同轮到达。
+ */
+async function planFinishTurn(
+  session: PlanSession,
+  baseSay: string,
+): Promise<PlanSessionTurn> {
+  session.budgetApproved = true;
+  const transportAnswer = transportAnswerOf(session);
+  const pref =
+    session.transportPref ??
+    (transportAnswer ? transportPrefOf(transportAnswer) : null);
+  if (pref) {
+    session.transportPref = pref;
+    const transportTurn = await tryTransportCardTurn(session, pref);
+    if (transportTurn) {
+      saveSession(session);
+      return {
+        ...transportTurn,
+        say: `${baseSay}大交通实价也拉好了，选一班我就接着排住宿。`,
+        draft: session.draft,
+        verification: session.draft?.verification ?? null,
+      } satisfies PlanSessionTurn;
+    }
+    // 缺出发地等信息：文字问，下一轮 runTurn 的交通拦截接着推进。
+    session.awaitingTransport = true;
+    saveSession(session);
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "generated",
+      say: `${baseSay}接下来定大交通——从哪座城市出发、想坐高铁还是飞机（也可以说「都看看」）？说一句我就去拉实价。`,
+      cards: [],
+      draft: session.draft,
+      budget: null,
+      verification: session.draft?.verification ?? null,
+      dossier: buildDossier(session, "generated"),
+    } satisfies PlanSessionTurn;
+  }
+  session.awaitingTransport = true;
+  saveSession(session);
+  return {
+    ok: true,
+    sessionId: session.id,
+    state: "generated",
+    say: `${baseSay}接下来定大交通——想坐高铁还是飞机？也可以说「都看看」，我把实价都拉出来。`,
+    cards: [],
+    draft: session.draft,
+    budget: null,
+    verification: session.draft?.verification ?? null,
+    dossier: buildDossier(session, "generated"),
+  } satisfies PlanSessionTurn;
+}
+
+/**
+ * 景点定稿 → 住宿卡（飞猪在售候选）。日期未知不编日期，直接跳过住宿卡
+ * 放行生成（行程后的确定性附卡链会再出一次）。
+ */
+async function buildSessionHotelCard(
+  session: PlanSession,
+): Promise<PlanSessionCard | null> {
+  const city = session.destination?.trim();
+  const days = effectiveDays(session);
+  if (!city || !session.startDate || !days) return null;
+  const data = await buildHotelSelectData({
+    city,
+    checkIn: session.startDate,
+    nights: Math.max(1, days - 1),
+    timeoutMs: 6_000,
+  });
+  if (!data) return null;
+  return {
+    type: "hotel",
+    stage: "住宿挑选",
+    title: `${city} · 住宿挑选`,
+    payload: {
+      title: "住哪",
+      items: data.hotels.map((r) => ({
+        type: "num",
+        text: `${r.name}${r.rating != null ? ` · ${r.rating} 分` : ""} · ${
+          r.nightly != null ? `¥${r.nightly}/晚` : "待核价"
+        }`,
+      })),
+      footer: data.note,
+      cardType: "travel_hotel_select",
+      extra: { hotelSelect: data },
     },
   };
 }
 
-/** 两段筛选全部勾完：记账 + 进补心愿（endpoint 内使用，抽出来复用代选路径）。 */
-function finalizeGuideTurn(
+/**
+ * 景点筛选全部勾完：记账 → 直接放行生成。
+ * 2026-12-12 定稿：规划卡先行——交通/住宿的选择在行程卡出完之后才开始
+ * （approve 轮发起）；信息收集期已答过大交通的偏好先记下，届时直接拉实价。
+ */
+async function finalizeGuideTurn(
   session: PlanSession,
   selections: { view: string[]; stay: string[] },
   persist = false,
-): PlanSessionTurn {
+): Promise<PlanSessionTurn> {
   session.guideSelections = selections;
   session.extras = undefined;
-  session.awaitingExtras = true;
+  session.awaitingExtras = false;
+  session.awaitingTransport = false;
   session.ready = true;
   session.pendingQuestion = undefined;
   const parts: string[] = [];
   if (selections.view.length) parts.push(`必玩 ${selections.view.join("、")}`);
   if (selections.stay.length) parts.push(`住宿 ${selections.stay.join("、")}`);
-  const say = `就按这几处来排：${parts.join("；")}。还有非去不可、但不在列表里的地方吗？没有就直接算预算。`;
   session.history.push({ role: "user", content: `（筛选）${parts.join("；")}` });
-  session.history.push({ role: "assistant", content: say });
   session.answers = session.answers.filter((a) => a.id !== "guide");
   session.answers.push({ id: "guide", question: "想玩哪些", answer: parts.join("；") });
+
+  // 偏好已知（信息收集期编排器问过大交通）→ 先记下，行程卡出完直接拉实价。
+  const transportAnswer = transportAnswerOf(session);
+  const pref = transportAnswer ? transportPrefOf(transportAnswer) : null;
+  if (pref) session.transportPref = pref;
+
+  const say = `就按这几处来排：${parts.join("；")}。我去核实时价、排行程和预算。`;
+  session.history.push({ role: "assistant", content: say });
   if (persist) saveSession(session);
   return {
     ok: true,
     sessionId: session.id,
-    state: "wishlist_ready",
+    state: "ready",
     say,
-    cards: [buildWishlistCard(selections)],
+    cards: [],
     draft: null,
     budget: null,
-    dossier: buildDossier(session, "wishlist_ready"),
-  };
+    dossier: buildDossier(session, "ready"),
+  } satisfies PlanSessionTurn;
 }
 
 function uniqNames(list: Array<string | undefined>): string[] {
@@ -1550,9 +1953,13 @@ async function runTurn(
   service?: PlanningService,
 ): Promise<PlanSessionTurn> {
   // 新一轮信息进入：上一版预算/草案作废，重新对齐后由客户端再触发生成。
-  session.draft = null;
-  session.budget = undefined;
-  session.budgetApproved = false;
+  // 2026-12-12 定稿：交通/住宿选择在行程卡之后进行——这些定稿轮只补账，
+  // 不作废已出的规划卡。
+  if (!session.awaitingTransport && !session.pendingTransportCard && !session.pendingHotelCard) {
+    session.draft = null;
+    session.budget = undefined;
+    session.budgetApproved = false;
+  }
 
   const orch = await orchestrateTurn(session);
   if (!orch) return await fallbackTurn(session, service);
@@ -1605,6 +2012,63 @@ async function runTurn(
     session.guideSelections = undefined;
     session.extras = undefined;
     session.awaitingExtras = false;
+    session.awaitingTransport = false;
+    session.transportPref = undefined;
+    session.pendingTransportCard = undefined;
+    session.pendingHotelCard = undefined;
+    session.awaitingHotel = false;
+  }
+
+  // 交通卡已下发、用户却用文字回（没点按钮）：车次/航班号原样匹配就算点选，
+  // 不做语义理解——号码是平台字段，字符串对上即真。
+  if (session.pendingTransportCard && session.pendingTransportCard.type === "transport") {
+    const pendingCard = session.pendingTransportCard;
+    const lastUser =
+      [...session.history].reverse().find((h) => h.role === "user")?.content ?? "";
+    const pickIdx = pendingCard.options.findIndex(
+      (o) => o.no && o.no.length >= 3 && lastUser.includes(o.no),
+    );
+    if (pickIdx >= 0) {
+      session.pendingTransportCard = undefined;
+      const turn = await transportPickTurn(session, [String(pickIdx)]);
+      session.updatedAt = Date.now();
+      return turn;
+    }
+  }
+
+  // 交通方式阶段（2026-12-12 定稿）：文字问出行方式 → 答复 → 飞猪实价 →
+  // 交通选择卡 → 用户点选 → 住宿卡。偏好可能在本轮之前就已答过（编排器在
+  // 信息收集期问过大交通），那时勾完景点直接出交通卡，不再重复问。
+  if (session.awaitingTransport && session.destination) {
+    const transportAnswer = transportAnswerOf(session);
+    const pref = session.transportPref ?? (transportAnswer ? transportPrefOf(transportAnswer) : null);
+    if (pref) {
+      session.transportPref = pref;
+      const turn = await tryTransportCardTurn(session, pref);
+      if (turn) {
+        session.updatedAt = Date.now();
+        return turn;
+      }
+    }
+    // 信息没凑齐（缺出发地/偏好没听懂）：文字续问，不出卡、不放行生成。
+    // 行程卡已经出好，这里只补大交通的信息。
+    const miss: string[] = [];
+    if (!session.origin) miss.push("从哪座城市出发");
+    if (!pref) miss.push("想坐高铁还是飞机（也可以说「都看看」）");
+    const reask = `行程已经在上面了，大交通还差一点：${miss.join("，还有，")}。说一句我就去拉实价。`;
+    session.pendingQuestion = undefined;
+    session.ready = false;
+    session.history.push({ role: "assistant", content: reask });
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "gathering",
+      say: reask,
+      cards: [],
+      draft: null,
+      budget: null,
+      dossier: buildDossier(session, "gathering"),
+    } satisfies PlanSessionTurn;
   }
   // ready 却天数/日期两头空：判不住，降回 gathering 并文字补问天数。
   if (ready && effectiveDays(session) == null) {
@@ -1630,21 +2094,14 @@ async function runTurn(
   if (question) {
     session.questionTurns += 1;
     session.pendingQuestion = { id: question.id, question: question.title };
-    const infer = isPartyQuestion(question)
-      ? paceInferForOptions(question.options)
-      : undefined;
-    cards.push({
-      type: "choice",
-      id: question.id,
-      stage: question.stage,
-      title: question.title,
-      multi: question.multi,
-      options: question.options,
-      ...(question.placeholder ? { placeholder: question.placeholder } : {}),
-      ...(question.allowNote ? { allowNote: true } : {}),
-      ...(infer ? { infer } : {}),
-      progress: clampProgress(orch.progress, session),
-    });
+    // 2026-12-12 定稿：追问一律文字询问，不再出选择卡（含「几个人一起去」）。
+    // 题目与选项并进 say，由客户端按普通文本气泡渲染；答复照常进编排器。
+    const optionText =
+      question.options.length > 0
+        ? `（${question.options.slice(0, 4).join(" / ")}）`
+        : "";
+    const askText = `${question.title}${optionText}`;
+    say = say ? `${say}${askText}` : askText;
   } else {
     session.pendingQuestion = undefined;
   }
@@ -2169,14 +2626,13 @@ function requireService(
   return true;
 }
 
-/** 请求归属 actor：query 优先、body 兜底；两者皆空时 resolveActorId 归入 anonymous 桶（绝不全局）。 */
-function actorIdOf(request: FastifyRequest): string {
-  const q = (request.query ?? {}) as { userId?: string; sessionId?: string };
-  const b = (request.body ?? {}) as { userId?: string; sessionId?: string };
-  return resolveActorId({
-    userId: q.userId ?? b.userId,
-    sessionId: (q.sessionId ?? b.sessionId) ?? "",
-  });
+/**
+ * 请求归属 actor（2026-12-12）：只认请求凭据的裁决结果，不再读 query/body
+ * 自报值——规划会话按 actor 分区，冒充别人邮箱即可继续/查看别人的行程规划。
+ * 身份不足时写好 401 并返回 null。
+ */
+function actorIdOf(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 /** 规划会话摘要（GET /travel/plan-sessions 与资料库聚合共用，口径必须一致）。 */
@@ -2269,9 +2725,10 @@ export function registerTravelPlanSessionRoutes(
   }));
 
   // 历史规划会话列表（旅游界面「规划」tab 的历史对话入口）：只列本 actor 目录
-  app.get("/travel/plan-sessions", async (request) => {
+  app.get("/travel/plan-sessions", async (request, reply) => {
     const query = (request.query ?? {}) as { limit?: string };
-    const actorId = actorIdOf(request);
+    const actorId = actorIdOf(request, reply);
+    if (!actorId) return;
     const limit = Math.min(Math.max(Number(query.limit) || 30, 1), 100);
     return { ok: true, sessions: listPlanSessionSummaries(actorId, limit) };
   });
@@ -2284,7 +2741,8 @@ export function registerTravelPlanSessionRoutes(
       return reply.code(400).send({ ok: false, error: body.error.flatten() });
     }
     pruneSessions();
-    const actorId = actorIdOf(request);
+    const actorId = actorIdOf(request, reply);
+    if (!actorId) return;
     const message = body.data.message.trim();
     // 出发地被动兜底：只读本 actor 的最近定位缓存（getLastKnown），逆地理出城市
     // 存会话——编排器与回填据此用定位出发地，不再反问「从哪个城市出发」。
@@ -2330,7 +2788,9 @@ export function registerTravelPlanSessionRoutes(
   // 继续对话 / 点选回传
   app.post<{ Params: { id: string } }>("/travel/plan-session/:id/turn", async (request, reply) => {
     if (!requireService(deps, reply)) return;
-    const session = getSession(actorIdOf(request), request.params.id);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const session = getSession(__actor, request.params.id);
     if (!session) {
       return reply.code(404).send({ ok: false, error: "会话不存在或已过期，请重新发起" });
     }
@@ -2339,6 +2799,22 @@ export function registerTravelPlanSessionRoutes(
     const asChoice = choiceTurnSchema.safeParse(request.body);
     if (asChoice.success) {
       const { cardId, values, note } = asChoice.data;
+
+      // 交通卡点选 → 记账 + 拉住宿候选 → 住宿选择卡（2026-12-12 定稿顺序）。
+      if (cardId === "transport_pick") {
+        const turn = await transportPickTurn(session, values);
+        session.updatedAt = Date.now();
+        saveSession(session);
+        return turn;
+      }
+      // 住宿卡点选 / 跳过 → 记账 + 放行生成（客户端拿到 state=ready 自动 generate）。
+      if (cardId === "hotel_pick" || cardId === "hotel_skip") {
+        const turn = await hotelPickTurn(session, cardId, values, note);
+        session.updatedAt = Date.now();
+        saveSession(session);
+        return turn;
+      }
+
       recordChoiceAnswer(session, cardId, values, note);
       const turn = await runTurn(session, deps.travelPlanningService);
       session.updatedAt = Date.now();
@@ -2387,7 +2863,9 @@ export function registerTravelPlanSessionRoutes(
   app.post<{ Params: { id: string } }>(
     "/travel/plan-session/:id/guide",
     async (request, reply) => {
-      const session = getSession(actorIdOf(request), request.params.id);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const session = getSession(__actor, request.params.id);
       if (!session) {
         return reply.code(404).send({ ok: false, error: "会话不存在或已过期，请重新发起" });
       }
@@ -2425,7 +2903,7 @@ export function registerTravelPlanSessionRoutes(
             selections[key] = cat.items.slice(0, topN[key]).map((i) => i.name);
           }
         }
-        return finalizeGuideTurn(session, selections, true);
+        return await finalizeGuideTurn(session, selections, true);
       }
 
       const picks = pick(stage, body.data[stage]);
@@ -2456,7 +2934,7 @@ export function registerTravelPlanSessionRoutes(
           dossier: buildDossier(session, "guide_ready"),
         } satisfies PlanSessionTurn;
       }
-      return finalizeGuideTurn(session, session.guideSelections!, true);
+      return await finalizeGuideTurn(session, session.guideSelections!, true);
     },
   );
 
@@ -2467,7 +2945,9 @@ export function registerTravelPlanSessionRoutes(
   app.post<{ Params: { id: string } }>(
     "/travel/plan-session/:id/extras",
     async (request, reply) => {
-      const session = getSession(actorIdOf(request), request.params.id);
+      const __actor = actorIdOf(request, reply);
+      if (!__actor) return;
+      const session = getSession(__actor, request.params.id);
       if (!session) {
         return reply.code(404).send({ ok: false, error: "会话不存在或已过期，请重新发起" });
       }
@@ -2516,10 +2996,13 @@ export function registerTravelPlanSessionRoutes(
     },
   );
 
-  // 真实生成（与聊天 travel.plan-itinerary 同一引擎与冷层）
+  // 真实生成（与聊天 travel.plan-itinerary 同一引擎与冷层）。
+  // 2026-12-12 定稿：预算确认卡删除——直接下发最终方案，交通阶段同轮接续。
   app.post<{ Params: { id: string } }>("/travel/plan-session/:id/generate", async (request, reply) => {
     if (!requireService(deps, reply)) return;
-    const session = getSession(actorIdOf(request), request.params.id);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const session = getSession(__actor, request.params.id);
     if (!session) {
       return reply.code(404).send({ ok: false, error: "会话不存在或已过期，请重新发起" });
     }
@@ -2534,7 +3017,7 @@ export function registerTravelPlanSessionRoutes(
       const total = budget.total > 0 ? `¥${budget.total.toLocaleString("zh-CN")}` : "待核价";
       const transportItem = budget.items.find((i) => i.key === "transport");
       const transportAmount = transportItem?.amount;
-      // 无直飞按枢纽转机计价时，say 里直接点明（「经贵阳转机」），明细在预算卡 note
+      // 无直飞按枢纽转机计价时，say 里直接点明（「经贵阳转机」），明细在行程卡
       const viaHub =
         transportAmount != null
           ? /转机（经(.+?)）/.exec(transportItem?.label ?? "")?.[1]
@@ -2548,17 +3031,8 @@ export function registerTravelPlanSessionRoutes(
       const verifyNote = draft.verification?.summary
         ? `；${draft.verification.summary}已列进最终方案`
         : "";
-      return {
-        ok: true,
-        sessionId: session.id,
-        state: "budget_ready",
-        say: `预算算好了：住宿/门票${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}。确认后我再出最终方案。`,
-        cards: [] as PlanSessionCard[],
-        draft: null,
-        budget,
-        verification: draft.verification ?? null,
-        dossier: buildDossier(session, "budget_ready"),
-      } satisfies PlanSessionTurn;
+      const baseSay = `方案出好了：住宿/门票${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}，逐日明细都在行程卡里。`;
+      return await planFinishTurn(session, baseSay);
     } catch (err) {
       return reply.code(502).send({
         ok: false,
@@ -2568,9 +3042,12 @@ export function registerTravelPlanSessionRoutes(
     }
   });
 
-  // 预算确认：用户看过明细并同意后才下发最终草案
+  // 预算确认（兼容入口）：2026-12-12 起预算卡删除，generate 已直接出方案；
+  // 旧会话恢复在 budget_ready 时仍可走这里，逻辑与 planFinishTurn 同一口径。
   app.post<{ Params: { id: string } }>("/travel/plan-session/:id/approve", async (request, reply) => {
-    const session = getSession(actorIdOf(request), request.params.id);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const session = getSession(__actor, request.params.id);
     if (!session) {
       return reply.code(404).send({ ok: false, error: "会话不存在或已过期，请重新发起" });
     }
@@ -2578,26 +3055,18 @@ export function registerTravelPlanSessionRoutes(
     if (!session.draft || !session.budget) {
       return reply.code(400).send({ ok: false, error: "预算还没算好，先完成信息对齐" });
     }
-    session.budgetApproved = true;
-    saveSession(session);
-    return {
-      ok: true,
-      sessionId: session.id,
-      state: "generated",
-      say: "方案出好了：每站的时刻、两站间距离、开放与预约提醒都写在卡片里；想改随时告诉我。",
-      cards: [] as PlanSessionCard[],
-      draft: session.draft,
-      // 预算卡已在流程里展示过，这里只下发草案，避免客户端重复挂预算卡
-      budget: null,
-      verification: session.draft.verification ?? null,
-      dossier: buildDossier(session, "generated"),
-    } satisfies PlanSessionTurn;
+    return await planFinishTurn(
+      session,
+      "方案出好了：每站的时刻、两站间距离、开放与预约提醒都写在卡片里。",
+    );
   });
 
   // 会话状态（客户端刷新恢复 / 继续上次规划）：带 history 让客户端重建对话流，
   // dossier 整份快照、resumeCard 是当前挂起卡（choice 卡选项不落盘、重建不了时为 null）
   app.get<{ Params: { id: string } }>("/travel/plan-session/:id", async (request, reply) => {
-    const session = getSession(actorIdOf(request), request.params.id);
+    const __actor = actorIdOf(request, reply);
+    if (!__actor) return;
+    const session = getSession(__actor, request.params.id);
     if (!session) {
       return reply.code(404).send({ ok: false, error: "会话不存在或已过期" });
     }

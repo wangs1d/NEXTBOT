@@ -18,6 +18,7 @@ import { readJson, writeJson } from "../proactivity/persist-file.js";
 import type { BillParcelCategory } from "./bill-parcel-classifier.js";
 import type { BillParcelSource } from "./bill-parcel-ledger.js";
 import type { SubscriptionConfirmInput, SubscriptionRecord } from "./subscription-audit-service.js";
+import { normalizeMerchant } from "./subscription-audit-service.js";
 import { subscriptionChargeKey } from "./subscription-mail-extractor.js";
 import { extractSubscriptionFromSms, type SubscriptionSmsExtraction } from "./subscription-sms-extractor.js";
 
@@ -45,6 +46,11 @@ export interface SubscriptionDeviceLedger {
     actorId: string,
     input: SubscriptionConfirmInput,
   ): Promise<SubscriptionRecord | null>;
+  /**
+   * 用户左滑删掉的商户（归一化）——扫描落库前问一句，别再把它塞回台账。
+   * 可选：未实现时不拦（旧台账实现兼容）。
+   */
+  getDeletedMerchants?(actorId: string): Promise<Set<string>>;
 }
 
 /** 账单台账最小面（写「订阅续费」流水）。 */
@@ -209,6 +215,8 @@ export class SubscriptionDeviceScanService {
     const sinceMs = this.now() - this.lookbackDays * DAY_MS;
     const seen = new Set(state.seen);
     const importedIds = new Set<string>();
+    // 用户删过的商户照常记账单（那笔钱确实花了），但不再写回订阅台账
+    const deleted = (await this.deps.subscriptions.getDeletedMerchants?.(actorId)) ?? new Set<string>();
     let scanned = 0;
     let matched = 0;
     let cursor: unknown;
@@ -241,7 +249,12 @@ export class SubscriptionDeviceScanService {
         const seenKey = `${String(item.id ?? "")}|${extraction.chargedAt}`;
         if (seen.has(seenKey)) continue;
         try {
-          const record = await this.apply(actorId, extraction, body);
+          const record = await this.apply(
+            actorId,
+            extraction,
+            body,
+            deleted.has(normalizeMerchant(extraction.merchant)),
+          );
           if (record) importedIds.add(record.id);
           seen.add(seenKey);
         } catch (e) {
@@ -285,17 +298,21 @@ export class SubscriptionDeviceScanService {
     actorId: string,
     extraction: SubscriptionSmsExtraction,
     body: string,
+    skipLedger = false,
   ): Promise<SubscriptionRecord | null> {
     const nextRenewalDate = addDays(extraction.chargedAt, extraction.periodDays) ?? undefined;
-    const record = await this.deps.subscriptions.confirmSubscription(actorId, {
-      merchant: extraction.merchant,
-      amount: extraction.amount,
-      periodDays: extraction.periodDays,
-      source: "phone",
-      lastChargedAt: extraction.chargedAt,
-      ...(nextRenewalDate ? { nextRenewalDate } : {}),
-      note: `手机短信自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
-    });
+    // skipLedger：商户被用户删过 → 只记账单流水，不重建订阅记录
+    const record = skipLedger
+      ? null
+      : await this.deps.subscriptions.confirmSubscription(actorId, {
+          merchant: extraction.merchant,
+          amount: extraction.amount,
+          periodDays: extraction.periodDays,
+          source: "phone",
+          lastChargedAt: extraction.chargedAt,
+          ...(nextRenewalDate ? { nextRenewalDate } : {}),
+          note: `手机短信自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
+        });
     this.deps.ledger.add({
       category: "bill",
       source: "sms",

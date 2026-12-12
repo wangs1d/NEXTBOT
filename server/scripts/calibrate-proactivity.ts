@@ -88,8 +88,6 @@ kindReports.sort((a, b) => b.samples - a.samples);
 const eventKinds = new Map<string, number>();
 for (const e of eventsInWindow) eventKinds.set(e.kind, (eventKinds.get(e.kind) ?? 0) + 1);
 const expectedFabricKinds = [
-  "meeting_soon",
-  "meeting_soon_early",
   "away_return",
   "work_marathon",
   "unread_burst",

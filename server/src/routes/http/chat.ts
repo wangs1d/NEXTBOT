@@ -8,6 +8,7 @@ import {
   chatSkillsQuerySchema,
 } from "../../schemas/api.js";
 import { prefersChatWebHtml, readChatWebIndexHtml } from "./chat-web.js";
+import { requireActor, sessionIdBelongsTo } from "../../http/request-actor.js";
 import type { HttpRouteDeps } from "./types.js";
 import { ServerEventType } from "../../protocol.js";
 import { getChatThreadStore } from "../../external-model/chat-thread-store.js";
@@ -19,12 +20,6 @@ import {
 } from "../../services/reply-envelope.js";
 import { stripResidualRenderDeclarations } from "../../services/tool-result-processor.js";
 import { createStreamMarkerGuard } from "../../utils/stream-marker-guard.js";
-
-function resolveActorKey(q: Record<string, unknown> | undefined): string | undefined {
-  const userId = typeof q?.userId === "string" ? q.userId : undefined;
-  const sessionId = typeof q?.sessionId === "string" ? q.sessionId : undefined;
-  return userId?.trim() || sessionId?.trim() || undefined;
-}
 
 function buildToolsResponse(
   deps: Pick<HttpRouteDeps, "toolRegistry" | "skillManager" | "worldService">,
@@ -100,6 +95,10 @@ function buildSkillsLibraryResponse(
 /**
  * 聊天主域：工具/Skill 列表、入口元数据；WebSocket 仍为根路径 `/ws`。
  * 保留 `GET /tools` 与主域 `GET /chat/tools` 行为一致（兼容旧客户端）。
+ *
+ * 身份（2026-12-12）：actorKey 一律从请求凭据裁决（`requireActor`），不再读
+ * query/body 的 userId/sessionId。工具与技能可见性按账号过滤、编辑重答会把
+ * 消息推给同 actor 的 WS 连接——裸传别人邮箱等于替别人发言。
  */
 export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): void {
   const { toolRegistry, skillManager, worldService, scheduleIntentService } = deps;
@@ -120,25 +119,23 @@ export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     };
   });
 
-  app.get("/chat/tools", async (request) => {
-    const q = request.query as Record<string, unknown> | undefined;
-    return buildToolsResponse(toolsDeps, resolveActorKey(q));
+  app.get("/chat/tools", async (request, reply) => {
+    const actorKey = requireActor(request, reply, { mode: "device" });
+    if (!actorKey) return;
+    return buildToolsResponse(toolsDeps, actorKey);
   });
 
-  app.get("/tools", async (request) => {
-    const q = request.query as Record<string, unknown> | undefined;
-    return buildToolsResponse(toolsDeps, resolveActorKey(q));
+  app.get("/tools", async (request, reply) => {
+    const actorKey = requireActor(request, reply, { mode: "device" });
+    if (!actorKey) return;
+    return buildToolsResponse(toolsDeps, actorKey);
   });
 
   app.get("/chat/skills", async (request, reply) => {
-    const parsed = chatSkillsQuerySchema.safeParse(request.query ?? {});
-    if (!parsed.success) {
-      return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    }
-    const q = parsed.data;
-    const actorKey = q.userId?.trim() || q.sessionId?.trim();
+    const actorKey = requireActor(request, reply, { mode: "device" });
+    if (!actorKey) return;
     const libDeps = { skillManager, worldService };
-    return buildSkillsLibraryResponse(libDeps, actorKey || undefined);
+    return buildSkillsLibraryResponse(libDeps, actorKey);
   });
 
   app.patch("/chat/skills/enabled", async (request, reply) => {
@@ -146,19 +143,16 @@ export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { skillName, enabled, sessionId, userId } = parsed.data;
-    const actorKey = userId?.trim() || sessionId?.trim();
+    const { skillName, enabled } = parsed.data;
+    // 身份（2026-12-12）：社区技能归属校验必须用裁决身份，不能用自报 userId。
+    const actorKey = requireActor(request, reply, { mode: "device" });
+    if (!actorKey) return;
     const manifest = skillManager.get(skillName);
     if (!manifest) {
       return reply.code(404).send({ ok: false, message: "Skill 不存在" });
     }
     const kind = manifest.kind ?? "builtin";
     if (kind === "community") {
-      if (!actorKey) {
-        return reply
-          .code(400)
-          .send({ ok: false, message: "切换社区技能状态须带上 userId 或 sessionId" });
-      }
       const owned = new Set(worldService.getOrCreateRoom(actorKey, actorKey).ownedSkillIds);
       if (!owned.has(skillName)) {
         return reply.code(403).send({ ok: false, message: "未拥有该社区技能" });
@@ -206,8 +200,15 @@ export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { messageId, newText, sessionId, userId, agentAccessMode } = parsed.data;
-    const actorKey = userId?.trim() || sessionId.trim();
+    const { messageId, newText, sessionId, agentAccessMode } = parsed.data;
+    // 身份（2026-12-12）：编辑重答会把回复推给同 actor 的 WS 连接，
+    // 必须用裁决身份；自报的 userId/sessionId 不再参与。
+    const actorKey = requireActor(request, reply, { mode: "device" });
+    if (!actorKey) return;
+    // 会话键归属：结构性会话键（side:/notes:…）必须属于本人
+    if (!sessionIdBelongsTo(sessionId, actorKey)) {
+      return reply.code(403).send({ ok: false, message: "该会话不属于当前账号" });
+    }
 
     const { runtime, wsConnectionRegistry } = deps;
     if (!runtime) {
@@ -327,7 +328,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
       messageId,
       newText,
       sessionId,
-      userId: userId ?? null,
+      // 回显裁决后的身份（不是客户端自报值）
+      userId: actorKey,
       assistantMessageId,
     };
   });

@@ -40,30 +40,11 @@ test("把 summary 当正文会被识别为 material leak", () => {
   assert.equal(isMaterialAsBody({ ...p, directText: "正常正文" }, "相关记忆：用户下周去上海"), false);
 });
 
-test("临会规则不再把记忆塞进 summary，正文交给话术层/标题兜底", async () => {
+test("meeting_soon 硬规则已删除：日程预告不再产出模板事件", async () => {
+  // 2026-12-12：规则表里不再有 meeting_soon。预告事实走 AgentPulse 材料，
+  // 措辞由 Prompt 引导 Agent 自己组织，杜绝「X 分钟后开始」模板句。
   const rules = buildBoardRules();
-  const rule = rules.find((r) => r.id === "meeting_soon");
-  assert.ok(rule);
-  const now = new Date(T0);
-  const out = await rule.eval({
-    actorId: "u1",
-    now,
-    nowMs: T0,
-    board: {
-      obligations: {
-        nextEvent: { title: "周会", runAt: T0 + 10 * 60_000, updatedAt: T0 },
-      },
-    },
-    state: new Map(),
-  });
-  assert.equal(out.length, 1);
-  assert.ok(!String(out[0]!.summary).includes("相关记忆"), "summary 不能包含内部记忆标签");
-  assert.ok(String(out[0]!.summary).includes("周会"), "summary 仍是可读事实");
-  // 无成稿时离线推送回退 title（用户可见），不会把 summary 当正文
-  assert.equal(
-    resolveUserFacingText({ directText: undefined, summary: String(out[0]!.summary), title: String(out[0]!.title) }),
-    String(out[0]!.title),
-  );
+  assert.equal(rules.find((r) => r.id === "meeting_soon"), undefined);
 });
 
 function proposal(overrides: Partial<ProactiveProposal> = {}): ProactiveProposal {

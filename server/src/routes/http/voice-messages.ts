@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Multipart } from "@fastify/multipart";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import type { VoiceMessageService } from "../../services/voice-message-service.js";
 
 /** `@fastify/multipart` 注册后 `request.parts()` 可用。 */
@@ -69,7 +69,8 @@ export function registerVoiceMessageRoutes(
     if (!uploadBuf || uploadBuf.length === 0) {
       return reply.code(400).send({ ok: false, reason: "MISSING_FILE" });
     }
-    const actorId = resolveActorId({ userId: userId || undefined, sessionId: sessionId || "" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     if (!actorId) {
       return reply.code(400).send({ ok: false, reason: "MISSING_ACTOR" });
     }

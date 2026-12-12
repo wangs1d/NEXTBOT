@@ -19,7 +19,7 @@
  */
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { sideChatSessionId } from "../../agent/master-chat-session.js";
 import type { FileProcessingService } from "../../services/file-processing-service.js";
 import type { ImageGenerationService } from "../../services/image-generation-service.js";
@@ -72,10 +72,12 @@ export function registerLibraryRoutes(
     };
   },
 ): void {
-  app.get("/api/library/items", async (request) => {
+  app.get("/api/library/items", async (request, reply) => {
     const q = (request.query ?? {}) as { userId?: string; sessionId?: string; limit?: string };
-    const sessionId = typeof q.sessionId === "string" ? q.sessionId : "";
-    const actorId = resolveActorId({ userId: q.userId, sessionId });
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值——图库按 actor
+    // 分区落盘，裸传别人邮箱就能列出别人的产出文件与图片。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     // 历史行程卡面图重复时换图：同步段先消费本地图库里没被用过的图（本次响应即生效），
     // 需要新抓图的剩余部分在后台继续，不阻塞资料库打开。
     void deps.travelPlanningService?.diversifyPlanCoversForActor(actorId);

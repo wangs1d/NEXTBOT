@@ -276,8 +276,11 @@ export function registerAccessAuthHook(app: FastifyInstance, accessAuthService: 
     // 身份钉死：userId/actorId 一律取裁决结果；sessionId 只在「本身就是自报
     // 账号」时改写，结构性会话键（`side:`/`notes:`/`incognito:`/`master:` 等）
     // 必须原样保留——它们内部带账号邮箱，误改会把旁聊历史挤成主会话历史。
-    // actor 解析由 resolveActorId 优先读 userId，userId 钉死后 sessionId 里的
-    // 伪造值已经影响不到归属。
+    //
+    // 2026-12-12：改写 query/body 只是给**旧客户端**的兼容层，不再是安全边界。
+    // 路由自身已改为 `http/request-actor.ts` 的 `requireActor`，只读
+    // `request.accessIdentity`（下面这几行写入的裁决结果），不读参数。
+    // 所以即使某条路由漏进公开面、或 hook 没覆盖到，也不会把自报值当身份。
     pinIdentity(query, decision.actorId);
   });
 

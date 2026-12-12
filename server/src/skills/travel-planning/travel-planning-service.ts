@@ -2668,31 +2668,12 @@ export class PlanningService {
         }),
       );
     };
-    const hotelRun = runLimited(hotelTasks);
 
-    // 城市热门榜（与交通查询并发）：票价/简介/官图都在同一份响应里。
-    // 榜单能对上的景点直接吃榜单，只有榜单没收录的才逐点查一次——原来
-    // 每个景点各打一次 search-poi（最多 12 次），其中大多数是重复劳动。
-    const hotList = await hotListPromise;
-    const normPoi = (s: string) =>
-      (s || '').toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
-    const hotByName = new Map(hotList.filter((h) => h.price != null).map((h) => [normPoi(h.name), h]));
-    const hotPriceOf = (name: string) => {
-      const n = normPoi(name);
-      if (!n) return null;
-      const exact = hotByName.get(n);
-      if (exact) return exact;
-      for (const [k, h] of hotByName) {
-        if ((k.length >= 3 && n.includes(k)) || (n.length >= 3 && k.includes(n))) return h;
-      }
-      return null;
-    };
-    /** 单次规划为「榜单没收录」的景点补查的上限（其余按待核价如实标注）。 */
-    const MAX_LIVE_ATTRACTION_LOOKUPS = 4;
-    const liveLookupNames = attractionList
-      .filter((name) => hotPriceOf(name) == null)
-      .slice(0, MAX_LIVE_ATTRACTION_LOOKUPS);
-    const liveTasks: Array<() => Promise<void>> = liveLookupNames.map((name) => async () => {
+    // 景点票价仍逐点查：城市榜单实测只有少数条目带 ticketInfo.price，
+    // 逐点 search-poi 才是完整真实价源（含免费判定/官方简介/官图）。
+    // 不在这里做裁剪——真实票价优先于省调用；省调用靠缓存复用（同城同点
+    // 结果 6 小时内命中缓存，候选卡查过的这里直接命中，不再出网）。
+    const attractionTasks: Array<() => Promise<void>> = attractionList.map((name) => async () => {
       const live = await lookupAttractionPrice(name, destination);
       attractionPrices.set(name, live);
       // 官图种子（curated 级）后台入库：下一轮规划/详情页直接吃本地资产
@@ -2711,10 +2692,24 @@ export class PlanningService {
           .catch(() => undefined);
       }
     });
-    await Promise.all([hotelRun, runLimited(liveTasks)]);
+    await Promise.all([runLimited(hotelTasks), runLimited(attractionTasks)]);
 
     // 同一 POI 可能在多天出现，待核价按「类型+名称」去重计数（不重复吓用户）
     const pendingKeys = new Set<string>();
+    const hotList = await hotListPromise;
+    const normPoi = (s: string) =>
+      (s || '').toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
+    const hotByName = new Map(hotList.filter((h) => h.price != null).map((h) => [normPoi(h.name), h]));
+    const hotPriceOf = (name: string) => {
+      const n = normPoi(name);
+      if (!n) return null;
+      const exact = hotByName.get(n);
+      if (exact) return exact;
+      for (const [k, h] of hotByName) {
+        if ((k.length >= 3 && n.includes(k)) || (n.length >= 3 && k.includes(n))) return h;
+      }
+      return null;
+    };
     let marketHotels = 0;
     for (const day of days) {
       for (const it of day.items) {

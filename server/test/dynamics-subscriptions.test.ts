@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 动态页订阅路由测试（2026-12-01 订阅卡/管理页）：
  *
  *  1. GET /api/dynamics/subscriptions：confirmed 清单 + 月总额 + 下笔扣款 + 最近批次
@@ -18,6 +18,7 @@ import { afterEach, test } from "node:test";
 import { FinanceDeepService } from "../src/services/finance-deep-service.js";
 import { SubscriptionAuditService } from "../src/services/subscription-audit-service.js";
 import { registerDynamicsRoutes } from "../src/routes/http/dynamics.js";
+import { installTestIdentity } from "./support/test-identity.js";
 
 const ACTOR = "actor-dynamics-sub-test";
 const NOW = new Date("2026-12-01T12:00:00");
@@ -43,6 +44,8 @@ async function makeApp() {
     sourceStore: null,
     subscriptionAudit: audit,
   });
+  // 身份（2026-12-12）：路由不再读 body/query 自报值，改为从请求裁决结果取名。
+  installTestIdentity(app, ACTOR, "token");
   await app.ready();
   return app;
 }
@@ -87,7 +90,7 @@ test("手动添加 → GET 清单带来源/批次/月成本，月总额与下笔
 
     const list = await app.inject({
       method: "GET",
-      url: `/api/dynamics/subscriptions?userId=${encodeURIComponent(ACTOR)}`,
+      url: `/api/dynamics/subscriptions`,
     });
     const body = list.json() as Record<string, any>;
     assert.equal(body.ok, true);
@@ -103,7 +106,7 @@ test("手动添加 → GET 清单带来源/批次/月成本，月总额与下笔
     // 主聚合也有同形状区块（订阅卡数据源）
     const all = await app.inject({
       method: "GET",
-      url: `/api/dynamics?userId=${encodeURIComponent(ACTOR)}`,
+      url: `/api/dynamics`,
     });
     const allBody = all.json() as Record<string, any>;
     assert.equal(allBody.subscriptions.count, 1);
@@ -122,7 +125,7 @@ test("两条不同周期订阅：下次扣款近的排前，月总额按周期�
 
     const list = await app.inject({
       method: "GET",
-      url: `/api/dynamics/subscriptions?userId=${encodeURIComponent(ACTOR)}`,
+      url: `/api/dynamics/subscriptions`,
     });
     const sub = (list.json() as Record<string, any>).subscriptions;
     assert.equal(sub.next.merchant, "iCloud+", "下次扣款近的排前");
@@ -149,7 +152,7 @@ test("退订后从 confirmed 清单消失；update 对不存在的 id 404", asyn
 
     const list = await app.inject({
       method: "GET",
-      url: `/api/dynamics/subscriptions?userId=${encodeURIComponent(ACTOR)}`,
+      url: `/api/dynamics/subscriptions`,
     });
     assert.equal((list.json() as Record<string, any>).subscriptions.count, 0);
 
@@ -196,7 +199,7 @@ test("批量导入：坏条目跳过不失败；同商户 upsert 不重复", asy
 
     const list = await app.inject({
       method: "GET",
-      url: `/api/dynamics/subscriptions?userId=${encodeURIComponent(ACTOR)}`,
+      url: `/api/dynamics/subscriptions`,
     });
     assert.equal((list.json() as Record<string, any>).subscriptions.count, 1);
 
@@ -239,7 +242,7 @@ test("整批撤销：按 batchId 物理删除；重复撤销 404", async () => {
 
     const list = await app.inject({
       method: "GET",
-      url: `/api/dynamics/subscriptions?userId=${encodeURIComponent(ACTOR)}`,
+      url: `/api/dynamics/subscriptions`,
     });
     assert.equal((list.json() as Record<string, any>).subscriptions.count, 0);
 
@@ -260,7 +263,7 @@ test("手动添加对非法输入 400；台账未注入时订阅区块给空结�
     const bad = await app.inject({
       method: "POST",
       url: "/api/dynamics/subscriptions",
-      payload: { userId: ACTOR, merchant: "", amount: 10, periodDays: 30 },
+      payload: { merchant: "", amount: 10, periodDays: 30 },
     });
     assert.equal(bad.statusCode, 400);
 
@@ -268,11 +271,12 @@ test("手动添加对非法输入 400；台账未注入时订阅区块给空结�
     dirs.push(dir2);
     const bare = Fastify();
     registerDynamicsRoutes(bare, { billParcelLedger: null, sourceStore: null });
+    installTestIdentity(bare, ACTOR, "token");
     await bare.ready();
     try {
       const res = await bare.inject({
         method: "GET",
-        url: `/api/dynamics?userId=${encodeURIComponent(ACTOR)}`,
+        url: "/api/dynamics",
       });
       const body = res.json() as Record<string, any>;
       assert.equal(body.ok, true);
@@ -345,6 +349,85 @@ test("parse-csv：微信格式账单 → 规律扣款出建议，2 笔的标疑�
     assert.equal(badBody.ok, true, "非账单文件返回空建议而不是报错");
     assert.equal(badBody.platform, "unknown");
     assert.deepEqual(badBody.suggestions, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test("DELETE /subscriptions/:id：单条彻底删除，清单/月总额同步，重删 404", async () => {
+  const app = await makeApp();
+  try {
+    const keepId = await seedSub(app, "iCloud+", 21, 30, "2026-12-14");
+    const delId = await seedSub(app, "Netflix", 15.49, 30, "2026-12-05");
+
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/api/dynamics/subscriptions/${encodeURIComponent(delId)}`,
+    });
+    const delBody = del.json() as Record<string, any>;
+    assert.equal(del.statusCode, 200);
+    assert.equal(delBody.ok, true);
+    assert.equal(delBody.removed, 1);
+    assert.equal(delBody.record.merchant, "Netflix");
+
+    const list = await app.inject({
+      method: "GET",
+      url: `/api/dynamics/subscriptions`,
+    });
+    const sub = (list.json() as Record<string, any>).subscriptions;
+    assert.equal(sub.count, 1, "删掉的那条不在清单里了");
+    assert.equal(sub.items[0].id, keepId);
+    assert.equal(sub.monthlyTotal, 21, "月总额跟着回落");
+    assert.equal(sub.upcoming.length, 1);
+    assert.equal(sub.upcoming[0].merchant, "iCloud+");
+
+    // 动态页主聚合也是同一份数据
+    const all = await app.inject({
+      method: "GET",
+      url: `/api/dynamics`,
+    });
+    assert.equal((all.json() as Record<string, any>).subscriptions.count, 1);
+
+    // 再删一次：已经没了 → 404（客户端据此提示）
+    const again = await app.inject({
+      method: "DELETE",
+      url: `/api/dynamics/subscriptions/${encodeURIComponent(delId)}`,
+    });
+    assert.equal(again.statusCode, 404, "重复删除 404");
+
+    // 不该误伤 batch/undo 这类静态路由
+    const undo = await app.inject({
+      method: "POST",
+      url: "/api/dynamics/subscriptions/batch/undo",
+      payload: { userId: ACTOR, batchId: "no-such-batch" },
+    });
+    assert.equal(undo.statusCode, 404);
+  } finally {
+    await app.close();
+  }
+});
+
+test("DELETE /subscriptions/:id：台账未注入 503；坏 id 400", async () => {
+  const bare = Fastify();
+  registerDynamicsRoutes(bare, { billParcelLedger: null, sourceStore: null });
+  await bare.ready();
+  try {
+    const res = await bare.inject({
+      method: "DELETE",
+      url: `/api/dynamics/subscriptions/abc`,
+    });
+    assert.equal(res.statusCode, 503);
+  } finally {
+    await bare.close();
+  }
+
+  const app = await makeApp();
+  try {
+    const blank = await app.inject({
+      method: "DELETE",
+      url: `/api/dynamics/subscriptions/%20`,
+    });
+    assert.equal(blank.statusCode, 400, "空白 id 400");
   } finally {
     await app.close();
   }

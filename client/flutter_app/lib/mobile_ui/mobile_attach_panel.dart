@@ -17,8 +17,9 @@ import "mobile_theme.dart";
 /// 结构（对齐设计稿）：
 /// - 顶部拖拽把手
 /// - 一排功能入口：相册 / 辅助拍照 / 技能 / 打电话
-///   （辅助拍照只存相册不进聊天；「技能」关闭面板后由外层拉起技能选择弹窗；
-///    「拍照」已移出到输入栏左侧独立相机按钮，2026-12-10）
+///   （辅助拍照只存相册不进聊天，2026-12-12 起入口暂隐藏，开关见
+///    [MobileAttachPanel.showGuidedPhoto]；「技能」关闭面板后由外层拉起
+///    技能选择弹窗；「拍照」已移出到输入栏左侧独立相机按钮，2026-12-10）
 /// - 下面直接铺最近相册九宫格（右下角选择圈）
 ///
 /// 交互（2026-11-19 起，对齐主流相册勾选）：
@@ -44,6 +45,10 @@ class MobileAttachPanel extends StatefulWidget {
 
   /// 用户为 Agent 设置的名字；空串时由引导页回退到占位名 Agent。
   final String? agentName;
+
+  /// 「辅助拍照」入口开关（2026-12-12）：功能代码保留，仅不在面板露出。
+  /// 要恢复入口改回 true 即可。
+  static const bool showGuidedPhoto = false;
 
   static Future<List<VisionWireFrame>?> show(
     BuildContext context, {
@@ -153,6 +158,8 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
   /// 辅助拍照（2026-12-07 定稿）：只帮用户把照片拍好存进相册，不往聊天
   /// 待发送区带图；要发照片给 Agent 走「拍照」或相册选择。拍完收起面板回聊天。
   /// 对准只做引导，快门始终由用户按。
+  /// 入口暂隐藏（2026-12-12），仅面板开关关闭，本方法保留待恢复。
+  // ignore: unused_element
   Future<void> _takeGuidedPhoto() async {
     await CameraGuidancePage.show(context);
     if (!mounted) return;
@@ -224,13 +231,16 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                     labelColor: labelColor,
                     onTap: _pickFromSystemGallery,
                   ),
-                  _actionTile(
-                    icon: Icons.center_focus_strong_outlined,
-                    label: "辅助拍照",
-                    color: iconColor,
-                    labelColor: labelColor,
-                    onTap: _takeGuidedPhoto,
-                  ),
+                  // 辅助拍照入口暂隐藏（2026-12-12）：开关见
+                  // [MobileAttachPanel.showGuidedPhoto]。
+                  if (MobileAttachPanel.showGuidedPhoto)
+                    _actionTile(
+                      icon: Icons.center_focus_strong_outlined,
+                      label: "辅助拍照",
+                      color: iconColor,
+                      labelColor: labelColor,
+                      onTap: _takeGuidedPhoto,
+                    ),
                   _actionTile(
                     icon: Icons.auto_awesome_outlined,
                     label: "技能",

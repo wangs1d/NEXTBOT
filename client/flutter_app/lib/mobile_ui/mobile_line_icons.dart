@@ -2,9 +2,14 @@ import "package:flutter/material.dart";
 
 /// 手机端线性小图标：按参考图（24×24 viewBox、1.7 描边）1:1 绘制。
 ///
-/// 用在玻璃底栏的 4 个 tab 与旁聊列表行图标；Material 自带的
+/// 用在玻璃底栏的 tab 与旁聊列表行图标；Material 自带的
 /// chat_bubble / book 轮廓与参考图不一致（圆气泡 vs 方气泡），故自绘。
-enum MobileLineIconKind { chat, book, pulse, library }
+///
+/// ⚠️ 前 4 个顺序即底栏顺序（`MobileLineIconKind.values[i]`）：对话 / 日程 /
+/// 动态 / 资料库。【目标页暂隐藏 2026-12-12】：goal 移到末尾泊位（底栏循环只取
+/// 前 `_tabCount`=4 个，goal 不渲染）。恢复目标 tab 时把 goal 移回 library
+/// 之前，与 `WidgetNav.tabGoal = 3` 对齐。
+enum MobileLineIconKind { chat, book, pulse, library, goal }
 
 class MobileLineIcon extends StatelessWidget {
   const MobileLineIcon({
@@ -97,6 +102,17 @@ class _MobileLineIconPainter extends CustomPainter {
           ..lineTo(16.5, 12)
           ..lineTo(21, 12);
         canvas.drawPath(pulse, stroke);
+        break;
+      case MobileLineIconKind.goal:
+        // 「目标」tab 图标：一根旗杆 + 三角旗（旗面与杆同粗 1.7，与其余图标
+        // 观感一致）。选旗而非圆环/靶心：底栏尺寸下圆环会和「动态」的脉冲点
+        // 混淆，旗是「要到的地方」最直白的形状。
+        canvas.drawLine(const Offset(6, 4), const Offset(6, 20.5), stroke);
+        final Path flag = Path()
+          ..moveTo(6, 4.6)
+          ..lineTo(18.2, 8.4)
+          ..lineTo(6, 12.2);
+        canvas.drawPath(flag, stroke);
         break;
       case MobileLineIconKind.library:
         final Path folder = Path()

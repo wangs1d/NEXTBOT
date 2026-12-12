@@ -74,6 +74,11 @@ export type GoalRunnerDeps = {
 const DEFAULT_MIN_INTERVAL_MS = 10 * 60_000;
 /** 单轮最多推进的目标数 */
 const DEFAULT_MAX_PER_TICK = 3;
+/**
+ * 用户在目标页亲手改过步骤后，后台自动推进让出的时长（2026-12-12）。
+ * 30 分钟 ≈ 默认 tick 间隔：让出一轮，用户看到的顺序就是他排的顺序。
+ */
+const HUMAN_EDIT_PAUSE_MS = 30 * 60_000;
 
 export class GoalRunner {
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -169,8 +174,17 @@ export class GoalRunner {
     return { scanned, advanced, proposals };
   }
 
-  /** 推进单个计划：退避闸 → 间隔闸 → 按需检索 → advance() → 记账 → 决定要不要开口 */
+  /** 推进单个计划：退避闸 → 间隔闸 → 人工改动避让 → 按需检索 → advance() → 记账 → 决定要不要开口 */
   private advanceOne(goal: GoalRecord, actorId: string, now: number): { advanced: boolean; proposed: boolean } {
+    // 人工改动避让（2026-12-12 目标页）：用户刚在页面上改过步骤/重排，后台这一轮
+    // 不派发——否则他刚排好的顺序会被「下一步」直接推走，页面改完等于白改。
+    // 只避让「改完之后的一轮」，不是永久冻结：一次 tick 推一步的节奏下，
+    // 最多让出一次推进机会，过期后自动恢复（人也可以直接点「继续推进」不等）。
+    const editedAt = this.deps.goalPlanner.lastUserEditAt(goal);
+    if (editedAt > 0 && now - editedAt < HUMAN_EDIT_PAUSE_MS) {
+      this.log(`「${goal.title}」刚被你调整过，这一轮不自动推进`);
+      return { advanced: false, proposed: false };
+    }
     // 退避闸（2026-10-19）：连续失败 ≥2 或未到 nextEligibleAt 一律不推。
     // 冻结后由「卡住了」那条提案负责开口（见 blocked 分支），不是静默放弃。
     if (this.deps.goalBoard && !this.deps.goalBoard.isEligible(goal.goalId)) {

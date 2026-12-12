@@ -109,7 +109,9 @@ class OngoingStatusService {
 
   Future<String> mode() async {
     try {
-      return await _channel.invokeMethod<String>("getMode") ?? "full";
+      // 与原生 DEFAULT_MODE（off，2026-12-12）保持一致：getMode 失败时回退值必须
+      // 是原生真的会显示的那个模式，否则设置页回显和状态栏实况对不上。
+      return await _channel.invokeMethod<String>("getMode") ?? "off";
     } on Exception {
       return "full";
     }

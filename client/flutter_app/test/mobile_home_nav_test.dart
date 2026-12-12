@@ -24,11 +24,30 @@ void main() {
     expect(find.byType(MobileHomePage), findsOneWidget);
     // 底栏图标是自绘的 [MobileLineIcon]（CustomPaint，按参考图 1:1 画），
     // 不是 Material Icons —— 4 个 tab 恰好 4 个绘制件，选中态只换颜色不换图标。
+    // 【目标页暂隐藏 2026-12-12】：原 5 格回到 4 格，目标页暂不上线。
     expect(find.byType(MobileLineIcon), findsNWidgets(4));
     // 设置不占底栏（收进左侧抽屉左下角齿轮），底栏只有 4 格；
     // 图库也已退出一级 tab（收进桌面端常用工具），底栏不该再出现。
     expect(find.byIcon(Icons.settings_outlined), findsNothing);
     expect(find.text("图库"), findsNothing);
+  });
+
+  test("tab 顺序契约：图标数 == 底栏格数，目标页暂隐藏、资料库补位", () {
+    // 索引是跨文件的隐式契约（主壳 IndexedStack / WidgetNav / 底栏图标三处），
+    // 任一处插错位置都会让深链和点击落到隔壁页。这里用常量把它钉死。
+    // 【目标页暂隐藏 2026-12-12】：底栏取前 4 个（chat/book/pulse/library），
+    // goal 泊在枚举末尾不渲染；恢复时 goal 移回 library 之前、tabGoal=3。
+    expect(MobileLineIconKind.values.length, 5);
+    expect(MobileLineIconKind.values.take(4), <MobileLineIconKind>[
+      MobileLineIconKind.chat,
+      MobileLineIconKind.book,
+      MobileLineIconKind.pulse,
+      MobileLineIconKind.library,
+    ]);
+    expect(WidgetNav.tabLibrary, 3);
+    expect(WidgetNav.tabFor("goal"), isNull, reason: "目标页暂隐藏，深链只带 App 到前台");
+    expect(WidgetNav.tabFor("bill"), WidgetNav.tabDynamics);
+    expect(WidgetNav.tabFor("note"), isNull);
   });
 
   testWidgets("亮色外观主壳有不透明底色，聊天页不会透出引擎黑底", (WidgetTester tester) async {

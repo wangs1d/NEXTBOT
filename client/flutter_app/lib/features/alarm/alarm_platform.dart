@@ -51,6 +51,8 @@ class AlarmPlatform {
   /// [voiceText] 每次由当次上下文生成，音频也随之重新合成，不是预置录音；
   /// 云端 TTS 不可用时由系统 TextToSpeech 念这段话术，再兜底系统闹铃。
   /// [builtinVoice] 只用于 A/B 测试固定音色，指定时优先于云端 mp3。
+  /// [systemClockDays] = 系统时钟 EXTRA_DAYS（Calendar 常量 1=周日..7=周六），
+  /// 非空时原生层在建钟后同步把这条闹钟写进系统时钟 App（幂等记账，每条一次）。
   static Future<bool> scheduleNext({
     required String alarmId,
     required DateTime at,
@@ -58,6 +60,7 @@ class AlarmPlatform {
     String? ttsBase64,
     String? voiceText,
     String? builtinVoice,
+    List<int>? systemClockDays,
   }) async {
     if (_unavailable) return false;
     try {
@@ -68,6 +71,7 @@ class AlarmPlatform {
         if (ttsBase64 != null && ttsBase64.isNotEmpty) "ttsBase64": ttsBase64,
         if (voiceText != null && voiceText.isNotEmpty) "voiceText": voiceText,
         if (builtinVoice != null && builtinVoice.isNotEmpty) "builtinVoice": builtinVoice,
+        if (systemClockDays != null && systemClockDays.isNotEmpty) "days": systemClockDays,
       });
       return ok ?? false;
     } on MissingPluginException {

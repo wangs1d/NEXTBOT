@@ -48,6 +48,11 @@ interface PlanPayload {
   steps?: PlanStep[];
   /** 最近一次 replan 的原因 */
   lastReplanReason?: string;
+  /**
+   * 最近一次**人工**改动（2026-12-12 目标页）。只记用户在页面上亲手改的那次；
+   * 后台推进读它决定「自动 replan 还能不能越过人工安排」。
+   */
+  lastEdit?: { at: number; by: "user" };
   /** plan 建立时的会话（结果投递归属） */
   sessionId?: string;
   /** 命中的模板 id（成本报告按模板归因：哪类目标达成率高） */
@@ -57,6 +62,13 @@ interface PlanPayload {
    * goal.plan.list/create 输出给模型，让同类目标第二次的产出直接对上口径。
    */
   preferences?: string;
+  /**
+   * 验收通过时写进 ReadyTray 的投递正文（GoalBoard.setVerdict 合并进 payload）。
+   * 目标页的「上次汇报」读它——只读一处，不另建台账。
+   */
+  body?: string;
+  /** 投递正文的类型标记（plan_done 等），与 body 同时写入 */
+  bodyKind?: string;
 }
 
 export interface GoalPlannerDeps {
@@ -308,6 +320,78 @@ export class GoalPlanner {
   }
 
   /**
+   * 步骤级操作（2026-12-12 目标页）：用户在页面上完成 / 跳过 / 改某一步 / 重新打开。
+   *
+   * 与 {@link markStep} 的区别只在口径：这里只做**本步状态变更**，不顺手推进下一步、
+   * 也不接后台任务的取消——页面要的是「我改完再看」，推进由页面的「继续推进」
+   * （goal.plan.advance）显式触发。返回新的步骤快照供页面原地刷新。
+   */
+  setStepStatus(
+    goalId: string,
+    actorId: string,
+    stepId: string,
+    status: "todo" | "done" | "skipped" | "failed",
+    note?: string,
+  ): { ok: true; step: PlanStep } | { ok: false; error: string } {
+    const goal = this.getPlan(goalId, actorId);
+    if (!goal) return { ok: false, error: "计划不存在" };
+    const steps = this.stepsOf(goal);
+    const step = steps.find((s) => s.id === stepId);
+    if (!step) return { ok: false, error: `步骤不存在：${stepId}` };
+    // 正在跑的一步不接受手工改状态：后台任务的结果回来时会按 taskId 覆盖回去，
+    // 两边打架必然出现「我刚点完又跳回去了」。要么等它跑完，要么先在对话里取消。
+    if (step.status === "doing") {
+      return { ok: false, error: "这一步正在后台执行，等它跑完再改" };
+    }
+    if (status !== "todo" && step.taskId) this.pendingTasks.delete(step.taskId);
+    step.status = status;
+    if (note !== undefined) step.note = note.slice(0, 300);
+    step.updatedAt = Date.now();
+    this.persistSteps(goal, steps);
+    return { ok: true, step: { ...step } };
+  }
+
+  /** 单步改标题（目标页「改某一步」）：只改描述、保留原 id 与状态 */
+  editStepTitle(
+    goalId: string,
+    actorId: string,
+    stepId: string,
+    title: string,
+  ): { ok: true; step: PlanStep } | { ok: false; error: string } {
+    const goal = this.getPlan(goalId, actorId);
+    if (!goal) return { ok: false, error: "计划不存在" };
+    const cleaned = String(title ?? "").trim();
+    if (!cleaned) return { ok: false, error: "步骤描述不能为空" };
+    const steps = this.stepsOf(goal);
+    const step = steps.find((s) => s.id === stepId);
+    if (!step) return { ok: false, error: `步骤不存在：${stepId}` };
+    if (step.status === "doing") return { ok: false, error: "这一步正在后台执行，改不了" };
+    step.title = cleaned.slice(0, 200);
+    // 改了描述就要重判敏感分级与轻步骤标记：否则「把资料发给王总」被改出来仍是
+    // 创建时那条纯查询留下的 act_internal，外部动作就绕过了确认闸。
+    step.sensitivity = classifyTextSensitivity(step.title);
+    step.light = isLightStep(step.title);
+    step.updatedAt = Date.now();
+    this.persistSteps(goal, steps);
+    return { ok: true, step: { ...step } };
+  }
+
+  /** 人工重排入口（目标页）：与模型 replan 同一实现，只是标记来源为 user */
+  replanByUser(
+    goalId: string,
+    actorId: string,
+    newSteps: string[],
+    reason?: string,
+  ): { ok: true; goal: GoalRecord } | { ok: false; error: string } {
+    return this.replan(goalId, actorId, newSteps, reason ?? "你在目标页调整了步骤", "user");
+  }
+
+  /** 某计划最近一次人工改动的时刻（0 = 从未人工改过）；GoalRunner 自动重排据此避让 */
+  lastUserEditAt(goal: GoalRecord): number {
+    return (goal.payload as PlanPayload | undefined)?.lastEdit?.at ?? 0;
+  }
+
+  /**
    * 写一条步骤备注而不改状态（2026-10-19）：供 GoalRunner 的按需检索把
    * 查到的结果落回该步，让随后派发的任务带着「已经查到什么」继续，不重复搜。
    * 只对仍是 todo 的步骤生效（已被推进/完成则静默跳过）。
@@ -327,12 +411,17 @@ export class GoalPlanner {
   /**
    * 动态调整：替换未完成步骤（done/failed/skipped 保留存档），记录原因。
    * 正在做的一步若仍在新列表语义内由模型自己决定是否保留（本工具整体重排 todo 尾部）。
+   *
+   * `origin`（2026-12-12 目标页）：`"user"` = 用户在目标页亲手重排。人工改动后记
+   * `handEditedAt`，后台推进不再越过它自重排（见 GoalRunner.advanceOne）——
+   * 否则用户刚改完的步骤会被下一轮自动 replan 覆盖。
    */
   replan(
     goalId: string,
     actorId: string,
     newSteps: string[],
     reason?: string,
+    origin: "model" | "user" = "model",
   ): { ok: true; goal: GoalRecord } | { ok: false; error: string } {
     const goal = this.getPlan(goalId, actorId);
     if (!goal) return { ok: false, error: "计划不存在" };
@@ -361,6 +450,7 @@ export class GoalPlanner {
     const payload = goal.payload as PlanPayload;
     payload.steps = next;
     payload.lastReplanReason = (reason ?? "情况有变").slice(0, 200);
+    if (origin === "user") payload.lastEdit = { at: now, by: "user" };
     this.deps.goalBoard.markReadyTouch(goalId); // 触发一次 goal 信号（状态不变也刷新 fingerprint）
     this.persistSteps(goal, next);
     return { ok: true, goal };
@@ -577,7 +667,72 @@ export class GoalPlanner {
     // 直接复用 GoalBoard 的落盘/信号链路：markReadyTouch 刷一次存在信号
     this.deps.goalBoard.markReadyTouch(goal.goalId);
   }
+
+  /**
+   * 目标页详情（2026-12-12）：列表视图只给进度串，详情页要步骤骨架与「上次汇报到哪」。
+   *
+   * 只读、零副作用；plan 型才有 steps。**不外泄整个 payload**——那里有模板偏好、
+   * 会话 id、去重字段等内部结构，页面只需要步骤与最近一条进展说明。
+   */
+  detailOf(goalId: string, actorId: string): GoalDetail | null {
+    const goal = this.getPlan(goalId, actorId);
+    if (!goal) return null;
+    const payload = (goal.payload ?? {}) as PlanPayload;
+    const steps = this.stepsOf(goal);
+    // 「上次汇报」= 最近一条写给用户看的进展（完成正文或最近一次验收说明）
+    const lastReport =
+      typeof payload.body === "string" && payload.body.trim()
+        ? { text: payload.body.trim().slice(0, 500), at: goal.readyAt ?? goal.verifiedAt ?? 0 }
+        : goal.verdictNote
+          ? { text: goal.verdictNote, at: goal.verifiedAt ?? 0 }
+          : null;
+    return {
+      goalId: goal.goalId,
+      title: goal.title,
+      status: goal.status,
+      successCriteria: goal.successCriteria,
+      verdict: goal.verdict ?? null,
+      verdictNote: goal.verdictNote,
+      progress: this.progressLine(goal),
+      steps: steps.map((s, i) => ({
+        id: s.id,
+        index: i + 1,
+        title: s.title,
+        status: s.status,
+        sensitivity: s.sensitivity,
+        ...(s.note ? { note: s.note } : {}),
+        updatedAt: s.updatedAt,
+      })),
+      lastReplanReason: payload.lastReplanReason,
+      humanEditedAt: payload.lastEdit?.at ?? null,
+      lastReport,
+    };
+  }
 }
+
+/** 目标详情（目标页 / 详情页消费；字段显式声明，不外泄 payload） */
+export type GoalDetail = {
+  goalId: string;
+  title: string;
+  status: GoalRecord["status"];
+  successCriteria?: string;
+  verdict: "met" | "partial" | "failed" | null;
+  verdictNote?: string;
+  progress: string;
+  steps: Array<{
+    id: string;
+    index: number;
+    title: string;
+    status: PlanStepStatus;
+    sensitivity: ActionSensitivity;
+    note?: string;
+    updatedAt: number;
+  }>;
+  lastReplanReason?: string;
+  /** 用户上次亲手改这个计划的时刻（null = 没改过） */
+  humanEditedAt: number | null;
+  lastReport: { text: string; at: number } | null;
+};
 
 function lastStepAt(goal: GoalRecord): number {
   const steps = (goal.payload as PlanPayload | undefined)?.steps;

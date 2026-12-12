@@ -110,6 +110,10 @@ class VisionDetection {
   VisionDetection withRect(Rect? rect) => VisionDetection(
         subjectRect: rect,
         hasSubject: rect != null,
+        // 对准点（两眼中点）是人的属性，不是框的属性：一起带过去，
+        // 否则控制器收到的检测会丢掉"准星该对哪儿"。
+        aimPoint: aimPoint,
+        subjectSpan: subjectSpan,
         pose: pose,
         horizonRadians: horizonRadians,
         sceneSignals: sceneSignals,

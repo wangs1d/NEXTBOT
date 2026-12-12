@@ -42,6 +42,14 @@ class UserSettingsStore {
   /// 已完成磁盘加载的 actor（每个进程生命周期只读盘一次）。
   final Set<String> _loadedActors = <String>{};
 
+  /// 读盘超时的哨兵结果：与「文件不存在/设置为空」区分开。
+  ///
+  /// 超时绝不能被缓存成空态——否则本次进程 read 永远拿空（动态页布局
+  /// 读回来是默认），且首次 [_persist] 会拿空 map 把磁盘上真实的设置
+  /// （动态页布局、能力连接意图等全部 key）整个抹掉，真丢数据。
+  /// 超时后不写 [_mem]、不加 [_loadedActors]，下次 read/write 重新读盘自愈。
+  final Map<String, dynamic> _readDiskTimeout = <String, dynamic>{};
+
   /// 进行中的磁盘加载（并发 read/write 共用同一次，防二次加载覆盖首次写入）。
   final Map<String, Future<Map<String, dynamic>>> _loading = <String, Future<Map<String, dynamic>>>{};
 
@@ -132,11 +140,17 @@ class UserSettingsStore {
       actor,
       () => _readDisk(actor).timeout(
         const Duration(seconds: 1),
-        onTimeout: () => <String, dynamic>{},
+        onTimeout: () => _readDiskTimeout,
       ),
     );
     final Map<String, dynamic> loaded = await _loading[actor]!;
     _loading.remove(actor);
+    if (identical(loaded, _readDiskTimeout)) {
+      // 超时：不缓存空态、不标记已加载——下次 read/write 会重新读盘。
+      // 旧实现把空 map 写进 [_mem] 并标记已加载，等于把「磁盘上有数据」
+      // 永久误判成「磁盘上是空」，随后一次 write 就把真实文件覆盖掉。
+      return null;
+    }
     _loadedActors.add(actor);
     return _mem[actor] = loaded;
   }

@@ -1,15 +1,35 @@
 /**
- * 稳定用户标识：优先 WebSocket / 工具上下文中的 `userId`，否则回退 `sessionId`（兼容旧客户端）。
- * #8 隔离强化：`userId` / `sessionId` 均先 trim，纯空白视为缺失；两者皆空时回退到
- * 与 file-processing / voice-message 一致的身份哨兵 `anonymous`，避免返回空串导致
- * 无身份请求的记忆被收拢进同一 `""` 共享桶（跨请求串台）。
+ * 稳定用户标识：取**服务端已裁决**的上下文身份（WebSocket 连接上的
+ * `boundActorId` / 工具执行的 `ToolContext`），`userId` 优先，否则 `sessionId`。
+ *
+ * ⚠️ 这不是、也不能成为「从请求参数解析身份」的工具（2026-12-12 清理）：
+ * HTTP 路由一律用 `http/request-actor.ts` 的 `requireActor` / `actorOf`；
+ * 它们只读周界 hook 的裁决结果，绝不回读 query/body。
+ *
+ * 为了从类型上堵住误用，本函数只接受**工具上下文**形态的入参（见 `ToolActorCtx`），
+ * 传 `{ userId: query.userId }` 这类裸请求参数在编译期就会被拒。
+ *
+ * `userId` / `sessionId` 均先 trim，纯空白视为缺失；两者皆空时回退哨兵
+ * `anonymous`，避免返回空串导致无身份数据被收拢进同一 `""` 共享桶（跨请求串台）。
  */
 
 import { PLACEHOLDER_ACTOR_IDS } from "../ws/session-identity.js";
 
 export const ANONYMOUS_ACTOR_ID = "anonymous";
 
-export function resolveActorId(ctx: { userId?: string | undefined; sessionId: string }): string {
+/** 工具执行上下文里与身份相关的部分（允许缺失，便于测试构造）。 */
+export type ToolActorCtx = {
+  /** 服务端裁决后的主体（WS 连接身份 / 工具上下文 userId）。 */
+  readonly userId?: string | undefined;
+  /** 会话键：仅在 userId 缺失时作为退化主体。 */
+  readonly sessionId?: string | undefined;
+  /** 工具上下文常带显式 actorId（优先级高于 userId，见调用方）。 */
+  readonly actorId?: string | undefined;
+  /** 供调用方透传额外字段（如 clientLocation），本函数不读取。 */
+  readonly [extra: string]: unknown;
+};
+
+export function resolveActorId(ctx: ToolActorCtx): string {
   const u = ctx.userId?.trim();
   if (u) return u;
   const s = ctx.sessionId?.trim();

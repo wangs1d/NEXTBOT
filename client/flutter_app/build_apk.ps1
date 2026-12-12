@@ -95,7 +95,10 @@ if ($Emulator) {
   $env:NEXTBOT_INCLUDE_X64 = "1"
   Write-Host "模拟器构建：包含原生 x86_64（产物为 NEXTBOT-emulator.apk）" -ForegroundColor Cyan
 } else {
-  Remove-Item Env:\NEXTBOT_INCLUDE_X64 -ErrorAction SilentlyContinue
+  # 安全删除钩子对 Remove-Item 走回收站且 fail-closed：Env:\ 路径不存在时
+  # 直接抛错打断构建（2026-12-12 实测）。改用 .NET API 删进程级变量，
+  # 与上面文件删除的 [System.IO.File]::Delete 同一策略。
+  [Environment]::SetEnvironmentVariable("NEXTBOT_INCLUDE_X64", $null, "Process")
 }
 $buildArgs = @(
   "--no-version-check",

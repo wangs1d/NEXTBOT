@@ -7,12 +7,14 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Base64
 import android.util.Log
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -46,6 +48,8 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private const val CHANNEL = "nextbot/alarm_clock"
         private const val PREFS = "alarm_clock_prefs"
         private const val KEY_PENDING = "pending_alarms"
+        /** 已写入系统时钟的 alarmId 记账：单向 API，每条闹钟只写一次，防重排/贪睡/重启重复写入 */
+        private const val KEY_SYSTEM_SYNCED = "system_clock_synced"
         private const val FIRE_ACTION = "com.example.private_ai_app.alarm.FIRE"
         const val ACTION_SNOOZE = "com.example.private_ai_app.alarm.SNOOZE"
         const val ACTION_STOP = "com.example.private_ai_app.alarm.STOP"
@@ -199,6 +203,56 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return out
         }
 
+        /**
+         * 系统时钟写入（2026-12-12，用户拍板「Agent 定闹钟直接进系统时钟」）：
+         * AlarmClock.ACTION_SET_ALARM + EXTRA_SKIP_UI，Android 给助手类应用的原生建钟通道
+         * （Google Assistant 同款）。单向 API：写进去的条目读不到、改不了、删不掉——
+         * 所以每条 App 闹钟只写一次（system_clock_synced 记账，幂等）；重复闹钟靠
+         * EXTRA_DAYS 交给系统时钟自己循环，不再逐跳重写。
+         * 名字带 NEXTBOT· 前缀：用户取消 App 侧闹钟后，能一眼认出系统时钟里的残留手动删。
+         * [days] = java.util.Calendar 日常量（1=周日..7=周六），null/空 = 单次闹钟。
+         * 返回 true=已写入或此前已写过；false=无处理器/后台启动被系统拦（下次重排再试）。
+         */
+        fun writeToSystemClock(
+            ctx: Context,
+            alarmId: String,
+            epochMs: Long,
+            label: String,
+            days: List<Int>?,
+        ): Boolean {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val synced = (prefs.getStringSet(KEY_SYSTEM_SYNCED, null)?.toHashSet()) ?: HashSet()
+            if (synced.contains(alarmId)) return true
+            return try {
+                val cal = java.util.Calendar.getInstance().apply { timeInMillis = epochMs }
+                val hour = cal.get(java.util.Calendar.HOUR_OF_DAY)
+                val minute = cal.get(java.util.Calendar.MINUTE)
+                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, hour)
+                    putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, "NEXTBOT·$label".take(48))
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    if (!days.isNullOrEmpty()) {
+                        putExtra(AlarmClock.EXTRA_DAYS, ArrayList<Int>(days))
+                    }
+                }
+                if (intent.resolveActivity(ctx.packageManager) == null) {
+                    Log.w(TAG, "system clock write skipped: no SET_ALARM handler alarm=$alarmId")
+                    return false
+                }
+                ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                synced.add(alarmId)
+                prefs.edit().putStringSet(KEY_SYSTEM_SYNCED, synced).apply()
+                Log.i(TAG, "system clock write ok alarm=$alarmId at=${SimpleDateFormat(
+                    "HH:mm", Locale.getDefault(),
+                ).format(Date(epochMs))} days=$days")
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "system clock write failed alarm=$alarmId", e)
+                false
+            }
+        }
+
         /** 从持久化条目取语音文件路径（AlarmClockReceiver / 开机重建共用） */
         fun pendingTtsFile(ctx: Context, alarmId: String): String? = try {
             val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -315,12 +369,13 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val tts = call.argument<String>("ttsBase64")
                 val voiceText = call.argument<String>("voiceText")
                 val builtinVoice = call.argument<String>("builtinVoice")
+                val systemDays = call.argument<List<Int>>("days")
                 if (alarmId.isEmpty() || epochMs <= 0L) {
                     result.error("BAD_ARGS", "alarmId/epochMs required", null)
                     return
                 }
                 // Dart 侧契约是 invokeMethod<bool>：true=精确闹钟，false=降级窗口/桥不可用
-                result.success(scheduleExact(ctx, alarmId, epochMs, label, tts, voiceText, builtinVoice))
+                result.success(scheduleExact(ctx, alarmId, epochMs, label, tts, voiceText, builtinVoice, systemDays))
             }
             "cancel" -> {
                 cancelAlarm(ctx, call.argument<String>("alarmId") ?: "")
@@ -424,6 +479,7 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         ttsBase64: String?,
         voiceText: String? = null,
         builtinVoiceId: String? = null,
+        systemDays: List<Int>? = null,
     ): Boolean {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val script = voiceText?.takeIf { it.isNotBlank() } ?: pendingVoiceText(ctx, alarmId)
@@ -439,7 +495,7 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             ttsFile != null -> pendingVoiceSource(ctx, alarmId) ?: "unknown"
             else -> null
         }
-        persistPending(ctx, alarmId, epochMs, label, ttsFile, script, voiceSource)
+        persistPending(ctx, alarmId, epochMs, label, ttsFile, script, voiceSource, systemDays)
         val pi = alarmPendingIntent(ctx, alarmId, label, ttsFile, script)
         val exact = canScheduleExact(ctx)
         if (exact) {
@@ -462,6 +518,8 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // 云端音频已被本端安全接管（落盘 + 本地精确闹钟排好）→ 通知云端立即删掉那份缓存。
         // 只在本次确实落盘了云端 mp3 时回报；内置测试音色 / 开机重建不触发。
         if (cloudFile != null) ackVoiceConsumed(ctx, alarmId)
+        // 系统时钟写入（幂等记账，每条闹钟一次）：写失败不影响本地主路，下次重排再试
+        writeToSystemClock(ctx, alarmId, epochMs, label, systemDays)
         return exact
     }
 
@@ -519,6 +577,7 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         ttsFile: String?,
         voiceText: String? = null,
         voiceSource: String? = null,
+        systemDays: List<Int>? = null,
     ) {
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val map = readPending(prefs)
@@ -528,6 +587,8 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (!voiceText.isNullOrBlank()) entry.put("voiceText", voiceText)
         // 不传时沿用旧值：开机重建 / 只改状态不能把 cloud 标记抹成 unknown
         (voiceSource ?: previousSource)?.let { entry.put("voiceSource", it) }
+        // 系统时钟重复档（EXTRA_DAYS）：开机重建时 Dart 不在场，靠这条恢复写入参数
+        if (!systemDays.isNullOrEmpty()) entry.put("systemDays", JSONArray(systemDays))
         map.put(alarmId, entry)
         prefs.edit().putString(KEY_PENDING, map.toString()).apply()
     }
@@ -555,10 +616,13 @@ class AlarmClockPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val voiceText = entry.optString("voiceText", "").takeIf { it.isNotBlank() }
             val voiceSource = entry.optString("voiceSource", "").takeIf { it.isNotBlank() }
             val label = entry.optString("label", "")
-            scheduleExact(ctx, alarmId, epochMs, label, null, voiceText)
+            val systemDays = entry.optJSONArray("systemDays")?.let { arr ->
+                (0 until arr.length()).map { arr.getInt(it) }
+            }
+            scheduleExact(ctx, alarmId, epochMs, label, null, voiceText, null, systemDays)
             // scheduleExact 在无新 base64 时会沿用 pendingTtsFile，这里再兜一次防 JSONObject 覆盖丢字段
             if (ttsFile != null) {
-                persistPending(ctx, alarmId, epochMs, label, ttsFile, voiceText, voiceSource)
+                persistPending(ctx, alarmId, epochMs, label, ttsFile, voiceText, voiceSource, systemDays)
             }
         }
     }

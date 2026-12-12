@@ -1,15 +1,18 @@
 // 映射规则表（mapping-rules）—— 主动性场景的声明式清单（一条规则 = 一个场景）。
 //
-// 设计定稿（2026-09-24 用户拍板）：决策=程序对号入座。每条规则每分钟读一次
-// 世界状态板（分层"现在"），状态条件命中 → 模板直出正文（voice-templates，
-// 零 LLM）→ 产出事件交仲裁层。加场景=在 buildBoardRules 数组里加一行，不改执行器。
+// 设计定稿（2026-09-24 用户拍板）：决策=程序对号入座。每条规则读一次
+// 世界状态板（分层"现在"），状态条件命中 → 产出事件交仲裁层。
 //
 // 2026-12-11：规则只读状态板，不再消费 RuleServices（最后一个消费点 recallMemory
 // 已移除）。数据源装配保留在 module-factory，供 AgentPulse 聚合复用。
 //
+// 2026-12-12：meeting_soon 规则整体删除。日程预告不再由硬规则产出模板话术
+// （「X」N 分钟后开始），改为日程原始事实（标题 + 计划时刻）进 AgentPulse 材料，
+// 由 Prompt 引导 Agent 自己判断何时开口、怎么措辞。到点提醒走 ScheduleTaskService。
+//
 // 规则来源：原 builtin-evaluators 确定性场景整体迁移（语义一一对应，
 // 数据源从"信号缓冲窗口"换成"状态板字段"）：
-//   meeting_soon / digest_beat / goal_ready / sleep_boundary
+//   goal_ready / sleep_boundary
 //   （away_return / work_marathon / unread_burst / spend_alert 已于 2026-11-19
 //    按用户拍板整体下线，见 proactivity/module.ts 的模块层说明；
 //    morning_brief 晨报已随早安卡下线删除，2026-12-02）
@@ -23,8 +26,6 @@ function readField<T>(board: BoardView, layer: "obligations" | "current" | "sess
 
 /** 屏幕焦点板值 */
 type ScreenFocus = { kind: string; since: number; lastSeenAt: number };
-/** 日程板值 */
-type NextEvent = { title: string; runAt: number; updatedAt: number };
 
 /**
  * 构建全部映射规则。services 全部可选——缺哪个数据源就自动跳过对应段，
@@ -32,69 +33,7 @@ type NextEvent = { title: string; runAt: number; updatedAt: number };
  */
 export function buildBoardRules(): BoardRule[] {
   return [
-    // 1. meeting_soon：临近日程双提前量（60min normal / 15min alert）
-    {
-      id: "meeting_soon",
-      layers: ["obligations"],
-      async eval(ctx) {
-        const st = ctx.state;
-        const announced = (st.get("announced") as Map<string, number>) ?? new Map();
-        st.set("announced", announced);
-        const out: ReturnType<BoardRule["eval"]> = [];
-        const next = readField<NextEvent>(ctx.board, "obligations", "nextEvent");
-        if (!next) return out;
-        // 距会分钟数现场推导：板上是任务集合变化时刻的快照，以 runAt 为基准
-        // 换算当前剩余分钟才是活值
-        const min = Math.round((next.runAt - ctx.nowMs) / 60_000);
-        const title = next.title || "下一个安排";
-        if (min <= 0) return out;
-        // 过期清理（runAt 已过/已提醒超过一天的键）
-        for (const [k, v] of announced) if (next.runAt - v > 24 * 3600_000) announced.delete(k);
-
-        const briefMin = 15;
-        const earlyMin = 60;
-        if (min <= briefMin && !announced.has(`brief:${next.runAt}`)) {
-          announced.set(`brief:${next.runAt}`, Date.now());
-          out.push({
-            kind: "meeting_soon",
-            urgency: "alert",
-            proposalKind: "schedule_upcoming",
-            // must 层：临会提醒是用户点名要的事，必达且不占社交预算
-            tier: "must",
-            importance: "high",
-            title: `「${title}」${min} 分钟后开始`,
-            // summary 在无成稿时会直接作为离线推送正文发给用户（attemptOfflinePush /
-            // 灰区补推都用 `directText ?? summary`），所以这里只能写用户能看的话。
-            // 长期记忆曾以「相关记忆：…」塞进 summary，被原样弹到用户手机上（2026-12 实证）；
-            // 记忆背景由评审/话术层按权威记忆自行召回，不再借这条素材字段透传。
-            summary: `「${title}」${min} 分钟后开始。`,
-            body: "",
-            dedupKey: `meeting_brief:${next.runAt}`,
-            salience: "high",
-            expiresAt: next.runAt,
-          });
-          return out;
-        }
-        if (min > briefMin && min <= earlyMin && !announced.has(`early:${next.runAt}`)) {
-          announced.set(`early:${next.runAt}`, Date.now());
-          out.push({
-            kind: "meeting_soon_early",
-            urgency: "normal",
-            proposalKind: "meeting_early",
-            tier: "social",
-            importance: "low",
-            title: `「${title}」1 小时内开始`,
-            // body 留空 → 提案无 directText → 管道 speak 兜底（LLM 话术）
-            body: "",
-            dedupKey: `meeting_early:${next.runAt}`,
-            salience: "low",
-          });
-        }
-        return out;
-      },
-    },
-
-    // 2. goal_ready：预执行目标就绪 —— "哇"时刻的投递触发
+    // goal_ready：预执行目标就绪 —— "哇"时刻的投递触发
     {
       id: "goal_ready",
       layers: ["obligations"],

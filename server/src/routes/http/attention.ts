@@ -14,7 +14,7 @@
 // 那条路径内部会同步闭合注意力记录；本文件的 ack 只表达「用户已知悉」。
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import type { AttentionStore, AttentionUrgency, AttentionDecision } from "../../proactivity/attention-store.js";
 import type { ReachRouter } from "../../proactivity/reach-router.js";
 import type { AgentActivityStore } from "../../proactivity/activity-store.js";
@@ -32,9 +32,11 @@ export function registerAttentionRoutes(app: FastifyInstance, deps: AttentionRou
   const { attentionStore, reachRouter, activityStore } = deps;
 
   /** GET /api/attention：决策中心快照 */
-  app.get("/api/attention", async (request) => {
+  app.get("/api/attention", async (request, reply) => {
+    // 身份（2026-12-12）：从请求凭据裁决；limit 仍是普通查询参数。
     const query = request.query as { userId?: string; sessionId?: string; limit?: string };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const limit = Math.max(1, Math.min(100, Number.parseInt(query.limit ?? "", 10) || 50));
     const pending = attentionStore.listOpen(actorId);
     const doneToday = attentionStore
@@ -53,9 +55,8 @@ export function registerAttentionRoutes(app: FastifyInstance, deps: AttentionRou
   /** POST /api/attention/ack：ack 归一（升级链即停） */
   app.post("/api/attention/ack", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
-    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-    const actorId = resolveActorId({ userId, sessionId });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const via = typeof body.via === "string" ? body.via.trim() : "client";
     if (!id) return reply.code(400).send({ ok: false, error: "缺少 id" });
@@ -75,9 +76,8 @@ export function registerAttentionRoutes(app: FastifyInstance, deps: AttentionRou
    */
   app.post("/api/attention/reach", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
-    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-    const actorId = resolveActorId({ userId, sessionId });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const kind = typeof body.kind === "string" ? body.kind.trim() : "";
     const title = typeof body.title === "string" ? body.title.trim() : "";
     const summary = typeof body.summary === "string" ? body.summary.trim() : "";

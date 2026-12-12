@@ -72,11 +72,6 @@ export type NotificationExecutorDeps = {
     recordAcknowledgedByTask(taskId: string, via: string): number;
   } | null;
   /**
-   * 业务状态变化通知（2026-11-23 需求 §5.2）：领域按钮改完台账后回调，
-   * 装配层据此刷新常驻通知与桌面小组件——「在通知上点已取件，3 秒内卡片同步」。
-   * 日程类动作不用它：任务变更本身已走 setTaskChangeHandler 推送，再推一次就是重帧。
-   */
-  onBusinessChange?: (actorId: string) => void;
   /**
    * 「回复」闭环的两个端口（2026-11-29 §4.3）。本模块不认识 runtime，也不认识
    * WebSocket——落用户消息与推送应答的具体通道由装配层注入：
@@ -160,21 +155,13 @@ export function registerNotificationActionExecutors(
   actionIntents: ActionIntentService,
   deps: NotificationExecutorDeps,
 ): void {
-  const { pipeline, ledger, schedule, onBusinessChange, reminderDeliveryLedger } = deps;
+  const { pipeline, ledger, schedule, reminderDeliveryLedger } = deps;
 
   /** 领域动作成功后的统一正反馈：这条主动消息有用（频控回升 + hook 回灌） */
   const noteAccepted = (deliveryId: string | undefined, ref?: string): void => {
     if (deliveryId) pipeline?.recordOutcome(deliveryId, "accepted", ref ? { ref } : undefined);
   };
 
-  /** 业务状态已变 → 通知装配层刷新常驻通知/小组件（失败不该拖垮动作回执） */
-  const changed = (actorId: string): void => {
-    try {
-      onBusinessChange?.(actorId);
-    } catch {
-      /* 看板刷新失败不影响按钮回执 */
-    }
-  };
 
   /** 收下：告诉系统「这条有用」（频控回升），不给任何副作用 */
   actionIntents.registerExecutor(NOTIFY_ACTION.acknowledge, ({ intent, action }) => {
@@ -238,7 +225,6 @@ export function registerNotificationActionExecutors(
     const entry = ledger.resolve(ref, intent.actorId);
     if (!entry) return { ok: false, message: "这个快递已经不在记录里了" };
     noteAccepted(intent.deliveryId);
-    changed(intent.actorId);
     return { ok: true, message: "好，划掉了", detail: { ref, resolved: true } };
   });
 
@@ -250,7 +236,6 @@ export function registerNotificationActionExecutors(
     const entry = ledger.resolve(ref, intent.actorId);
     if (!entry) return { ok: false, message: "这笔账单已经不在记录里了" };
     noteAccepted(intent.deliveryId);
-    changed(intent.actorId);
     return { ok: true, message: "记下了", detail: { ref, resolved: true } };
   });
 

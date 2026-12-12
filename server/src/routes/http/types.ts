@@ -162,7 +162,6 @@ export type HttpRouteDeps = {
   /** 在场服务：原生后台心跳入口（App 没打开也能判断手机是否在线） */
   proactivityPresence?: import("../../proactivity/presence-service.js").PresenceService | null;
   /** 看板「完成」按钮凭据签发器（§5.2，与 WS 推送同一实例，小组件复用同一枚 token） */
-  proactivityBoardActions?: import("../../proactivity/board-complete-actions.js").BoardCompleteActions | null;
   /** 移动端推送通道（离线必达升级）；可选，未注入时推送注册路由禁用 */
   proactivePushService?: import("../../proactivity/mobile-push-service.js").MobilePushService | null;
   /**

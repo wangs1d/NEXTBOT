@@ -1,12 +1,14 @@
 # Regenerate Android launcher icons from the desktop app icon.
 # Source of truth: windows\runner\resources\app_icon.ico (256x256 PNG frame).
 #
-# Key point (2026-11-29): the desktop icon's glyph is NOT bbox-centered - the
-# lightning slash extends to the top-right, so centering by the full glyph bbox
-# pushes the "N" left and down (looked off-center for many builds). We instead
-# center the thick "N" body (eroded mask bbox) and compose the icon ourselves:
+# 2026-12-12: app icon switched from the old "N + lightning" mark to the
+# symmetric glowing trident (Ws.png). The old erosion trick below existed only
+# because the lightning slash skewed the "N" bbox; for a symmetric glyph it
+# would push the mark off-center. We now center the full glyph bbox directly
+# and size it to fill ~60% (adaptive) / ~72% (legacy) of the canvas, matching
+# the icons authored from source. Compose ourselves:
 #   legacy  : rounded black square background + centered glyph
-#   adaptive: transparent canvas + centered glyph (safe zone friendly)
+#   adaptive: transparent canvas + centered glyph (inside the 66dp safe zone)
 # Keep this file ASCII-only (Windows PowerShell 5.1 encoding safety).
 param(
   [string] $IconPath = ""
@@ -93,45 +95,12 @@ $gboxY = $minY
 $gwUsed = $maxX - $minX + 1
 $ghUsed = $maxY - $minY + 1
 
-# Erode the coarse mask (3x3) so the thin lightning slash drops out and only
-# the thick "N" body remains; use that body's bbox as the visual center.
-$eroded = New-Object 'bool[]' ($cellsX * $cellsY)
-for ($cy = 1; $cy -lt $cellsY - 1; $cy++) {
-  for ($cx = 1; $cx -lt $cellsX - 1; $cx++) {
-    $all = $true
-    for ($oy = -1; $oy -le 1 -and $all; $oy++) {
-      for ($ox = -1; $ox -le 1; $ox++) {
-        if (-not $pool[($cy + $oy) * $cellsX + ($cx + $ox)]) { $all = $false; break }
-      }
-    }
-    if ($all) { $eroded[$cy * $cellsX + $cx] = $true }
-  }
-}
-$bMinX = $gw
-$bMinY = $gh
-$bMaxX = -1
-$bMaxY = -1
-for ($cy = 0; $cy -lt $cellsY; $cy++) {
-  for ($cx = 0; $cx -lt $cellsX; $cx++) {
-    if (-not $eroded[$cy * $cellsX + $cx]) { continue }
-    $px = $cx * $cell
-    $py = $cy * $cell
-    if ($px -lt $bMinX) { $bMinX = $px }
-    if ($py -lt $bMinY) { $bMinY = $py }
-    if (($px + $cell - 1) -gt $bMaxX) { $bMaxX = $px + $cell - 1 }
-    if (($py + $cell - 1) -gt $bMaxY) { $bMaxY = $py + $cell - 1 }
-  }
-}
-if ($bMaxX -lt 0) {
-  # Fallback: no thick body found, center the whole glyph bbox.
-  $bMinX = $gboxX
-  $bMinY = $gboxY
-  $bMaxX = $maxX
-  $bMaxY = $maxY
-}
-$bodyCX = ($bMinX + $bMaxX) / 2.0
-$bodyCY = ($bMinY + $bMaxY) / 2.0
-$bodyW = [Math]::Max(1.0, ($bMaxX - $bMinX + 1.0))
+# 2026-12-12: symmetric trident glyph -> center the full glyph bbox directly.
+# (Old builds eroded a coarse mask to isolate the thick "N" body; that logic is
+#  intentionally removed because it is meaningless for a symmetric mark.)
+$bodyCX = ($minX + $maxX) / 2.0
+$bodyCY = ($minY + $maxY) / 2.0
+$bodyW = [Math]::Max(1.0, [double]$gwUsed)
 $anchorX = $bodyCX - $gboxX
 $anchorY = $bodyCY - $gboxY
 
@@ -181,10 +150,8 @@ foreach ($k in $legacy.Keys) {
   $g.FillPath($brush, $path)
   $brush.Dispose()
   $path.Dispose()
-  # 2026-12-01: shrink the N (0.62 -> 0.56 -> 0.42). Adaptive icon foreground
-  # is the real lever: only the center 72dp of the 108dp canvas is visible on
-  # the launcher, so the N must sit inside the 66dp safe zone with clear margin.
-  Draw-Glyph $g $s 0.42
+  # Trident legacy icon: glyph fills ~72% of the square, centered.
+  Draw-Glyph $g $s 0.72
   $g.Dispose()
   $outDir = Join-Path $resRoot $k
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -208,11 +175,9 @@ foreach ($k in $fg.Keys) {
   $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
   $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
   $g.Clear([System.Drawing.Color]::Transparent)
-  # 2026-12-01: shrink the N to fit the 66dp safe zone (0.60 -> 0.54 -> 0.40).
-  # The launcher crops the outer 18dp of this 108dp canvas; 0.40 puts the N at
-  # ~50dp wide, leaving a visible margin inside the mask (0.54 was 66.8dp,
-  # i.e. still touching the safe-zone edge -> looked unshrunk on the desktop).
-  Draw-Glyph $g $s 0.40
+  # Trident fills ~60% of the 108dp canvas -> ~65dp wide, inside the 66dp
+  # safe zone with clear margin. Round/roundrect OEM masks keep both tips.
+  Draw-Glyph $g $s 0.60
   $g.Dispose()
   $outDir = Join-Path $resRoot $k
   New-Item -ItemType Directory -Force -Path $outDir | Out-Null

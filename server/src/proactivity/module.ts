@@ -109,7 +109,8 @@ export function registerBuiltinProactiveSources(): void {
   const S = (d: ProactiveSourceDescriptor) => registerProactiveSource(d);
 
   // ── 一、世界板映射规则（mapping-rules.ts，每分钟读状态板，零 LLM）──
-  S({ id: "meeting_soon", layer: "board_rule", kinds: ["schedule_upcoming", "meeting_early"], trigger: "日程临近：60min 预告 + 15min 临近双档", cooldown: "每档每次日程 1 次" });
+  // 2026-12-12：meeting_soon 硬规则删除——日程预告改由 pulse_schedule_lead 事实
+  // 进 AgentPulse 材料、Prompt 引导 Agent 自行判断与组织语言。
   S({ id: "goal_ready", layer: "board_rule", kinds: ["life_reminder"], trigger: "预执行目标就绪进入 readyTray（「哇」时刻）", cooldown: "每目标 1 次" });
   S({ id: "sleep_boundary", layer: "board_rule", kinds: ["sleep_care"], trigger: "23 点屏幕仍活跃（节律关怀），当晚过期", cooldown: "每晚最多 1 次" });
 

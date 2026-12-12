@@ -113,8 +113,13 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
     // 单次任务**——「周会材料过了吗」问的是已经发生的那件事，而单次任务执行后
     // 状态会被自动置 completed（提醒发过了 ≠ 人去了），只查未来任务永远问不到它。
     // 可拍板 = 单次且未取消：completeTask 幂等、snoozeTask 能把 completed 重新激活。
-    // 2026-11-24 过滤：提醒（kind=reminder）/琐事（trivia）不进材料——它们只是
-    // 到点触达，不是承诺；否则游泳/喝水/睡觉会被 pulse 再问一遍「还去吗」。
+    //
+    // 2026-12-12 重构（用户拍板：不要硬规则、只让 Prompt 引导 Agent）：
+    // 提醒/琐事不再一刀切挡在外面，而是分两路——
+    //   · 未过点的提醒 → 作为「预告事实」进材料（leadOnly=true）：只给标题+计划时刻，
+    //     不挂按钮、不问「还去吗」；说不说、提前多久说、怎么说全由 Agent 判断。
+    //   · 已过点的提醒/琐事 → 仍挡在「还去吗」材料外（延续 11-24 实证：游泳本身是
+    //     提醒，不该被 pulse 反过来追问办完没）。
     listPulseTasks: (actorId: string) => {
       if (!actorId) return [];
       const now = Date.now();
@@ -127,21 +132,29 @@ function buildRuleServices(deps: RulesLayerDeps): RuleServices {
           to: new Date(horizon).toISOString(),
         })
         .filter((t) => t.status !== "cancelled")
-        .filter((t) => isPulseTaskCandidate(t))
         .map((t) => {
           const single = t.recurrence === "none" && !t.cronExpression;
           // 单次任务用原始计划时刻（runAt 不随完成变化）；周期用下一次实例
           const at = Date.parse(single ? t.runAt : (t.nextRunAt ?? t.runAt));
           const title = firstDisplayCopy(t.title, t.shortTitle, t.description);
           if (!title || !Number.isFinite(at) || at < dayStart.getTime() || at > horizon) return null;
+          const overdue = at < now;
+          const standardCandidate = isPulseTaskCandidate(t);
+          // 提醒/琐事：仅未过点的作为预告事实放行；已过点仍挡掉，避免"还去吗"
+          if (!standardCandidate && overdue) return null;
+          const leadOnly = !standardCandidate;
           return {
             taskId: t.taskId,
             title,
             runAt: at,
             recurrence: t.recurrence,
             status: t.status,
-            actionable: single && (t.status === "active" || t.status === "completed"),
-            overdue: at < now,
+            // 预告事实不挂按钮：到点提醒由 ScheduleTaskService 负责，无需"还去吗"
+            actionable: !leadOnly && single && (t.status === "active" || t.status === "completed"),
+            overdue,
+            leadOnly,
+            // 30 分钟一档：只让"从远到近"刷新评审机会，不写进 Prompt 事实行
+            leadTier: Math.floor((at - now) / (30 * 60_000)),
           };
         })
         .filter((t): t is NonNullable<typeof t> => t !== null)

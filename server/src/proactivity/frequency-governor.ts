@@ -27,7 +27,6 @@ const DEFAULT_KIND_COOLDOWN_MS: Record<string, number> = {
   life_reminder: 4 * 60 * 60 * 1000,    // 生活提醒（重要日子/预算超支/节律提醒等）：4h 冷却
   monthly_report: 24 * 60 * 60 * 1000,  // 月度报告（消费月报等）：每日最多 1 次
   // ── 评估器场景独立档（一个场景一个 kind，避免与生活提醒互相挤占冷却）──
-  meeting_early: 4 * 60 * 60 * 1000,    // 临会预告（1h 档）：4h 冷却（与 15min 档独立）
   sleep_care: 20 * 60 * 60 * 1000,      // 深夜睡眠关怀：每晚最多一次
   // ── 位置场景（方案 D）──
   location_arrival: 6 * 60 * 60 * 1000, // 到达常去地点问候：同地点 6h 一次（别每次到家都唠叨）

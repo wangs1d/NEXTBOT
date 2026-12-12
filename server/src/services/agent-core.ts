@@ -163,6 +163,7 @@ import { getPromotedToolNames } from "../tools/tool-search/tool-promotion.js";
 import { toolsInDomain } from "../tools/tool-search/tool-category.js";
 import { getBuiltinAgentChatTools } from "../external-model/openai-compatible-tool-loop.js";
 import { describeMemoryAge, semanticFingerprint } from "./memory-record-utils.js";
+import { isAccessAuthRequired } from "../config/env.js";
 
 /** 记忆 domain → 注入 prompt 时的中文类型标签（分类显性化，P4）。 */
 const MEMORY_DOMAIN_LABELS: Record<string, string> = {
@@ -486,7 +487,10 @@ export class AgentCore {
   private chatProviderFor(actorId: string): ExternalChatProvider | null {
     this.chatResolver ??= createChatProviderResolver({
       bindings: () => this.actorModelBindings,
-      fallback: () => this.externalChat,
+      // 多租户云端（ACCESS_AUTH_REQUIRED=1）：模型一律用用户自己的 key（BYOK），
+      // 无绑定 → null（轮次吃「模型服务还没配置好」引导文案），绝不烧平台 key。
+      // 平台 key 只留给搜索引擎这类平台侧统一服务；单机形态才允许装机回落。
+      fallback: () => (isAccessAuthRequired() ? null : this.externalChat),
     });
     return this.chatResolver(actorId);
   }

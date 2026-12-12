@@ -7,7 +7,9 @@
  *   1. 该 actor 有 BYOK 绑定且可用 → 用用户的 key（钱是他的额度，话是他的嗓子）；
  *   2. 有绑定却取不出（主密钥轮换 / 密文损坏）→ 返回 null，**不许**回落平台
  *      顶上：钱是他的额度，宁可这一轮明确跑不了；
- *   3. 无绑定 → 回落运营方 / 装机 provider。
+ *   3. 无绑定 → 回落运营方 / 装机 provider（仅单机形态；多租户云端
+ *      ACCESS_AUTH_REQUIRED=1 时调用方必须让 fallback 返回 null——模型 BYOK-only，
+ *      平台 key 只留给搜索引擎等平台侧统一服务，不烧在用户轮上）。
  *
  * 历史分裂（已修）：用户轮走 agent-core.chatProviderFor（BYOK 优先），情报判定 /
  * 成稿 / 主动开口 / 分支浓缩各拿全局 externalChat（平台 key）——用户 App 里选

@@ -348,6 +348,7 @@ import { createCameraAdapterFactory } from "../device-bus/adapters/camera-adapte
 import { DevicePairingService } from "../services/device-pairing-service.js";
 import { AccessAuthService } from "../services/access-auth-service.js";
 import { registerAccessAuthHook } from "../routes/http/auth.js";
+import { ActorResolutionError } from "../http/request-actor.js";
 import { ApprovalInboxService, isSpendConfirmation } from "../services/approval-inbox-service.js";
 import { registerWeatherTools } from "../tools/weather-tools.js";
 import { registerGeoTools } from "../tools/geo-tools.js";
@@ -620,8 +621,6 @@ import { ProactiveCaller, type CallOutcome } from "../proactivity/proactive-call
 import { fabricSelftest } from "../proactivity/selftest.js";
 import { CostCalibrator } from "../proactivity/cost-calibrator.js";
 import { subscribeProactiveOutcomeFanout } from "../proactivity/outcome-fanout.js";
-import { buildTodayBoard } from "../services/today-board.js";
-import { BoardCompleteActions } from "../proactivity/board-complete-actions.js";
 import { ScheduleAssertionStore } from "../proactivity/branches/schedule-assertion-store.js";
 import { WatchTaskStore } from "../proactivity/branches/watch-tasks.js";
 import { IntelService } from "../proactivity/intel/intel-service.js";
@@ -1447,12 +1446,6 @@ export async function createAppServices(
     | undefined;
 
   /**
-   * 今日看板推送（常驻通知 + 桌面小组件，需求 §5.2「投递单元变化即更新」）。
-   * 晚绑定：billParcelLedger 在装配后段才创建，日程变更处理器在前段就要挂上。
-   */
-  const pushTodayBoardRef: { current: ((actorId: string) => void) | null } = { current: null };
-
-  /**
    * 日程传感器唤醒（2026-12-10 定稿：事件驱动为主 + 24h 低频兜底）。
    * sensorKernel 在装配后段才创建，这里晚绑定；任务一变就唤醒传感器立即采集，
    * 不必等 24h 兜底窗口。所有变更口径已由 setTaskChangeHandler 统一覆盖。
@@ -1472,8 +1465,6 @@ export async function createAppServices(
     if (task.kind === "reminder" && task.status === "active" && task.preReminders?.length) {
       void polishPreRemindersForTask(task.taskId);
     }
-    // 任务一有增减，状态栏那条常驻通知就得跟着换（下一件事变了）
-    pushTodayBoardRef.current?.(task.sessionId);
     // 待办权威源写路径（2026-11-12 根修）：此前 commitments 表只读不写，
     // 【待办与承诺】块恒空——提醒在对话面只有 scheduleSnapshot 一条命。
     // created/active → upsert；completed → fulfilled；cancelled/failed/deleted → cancelled。
@@ -2765,12 +2756,18 @@ export async function createAppServices(
     }
   }
   const platformChatProvider = createExternalChatProviderFromEnv();
-  if (isAccessAuthRequired() && !platformChatProvider) {
-    // 启动期就把「平台没配模型」暴露出来，别等用户报「配了却说没配置好」。
+  if (isAccessAuthRequired()) {
+    // 多租户云端定调（2026-12-12）：模型调用 BYOK-only——平台 key 不再兜底用户轮，
+    // 只留给搜索引擎等平台侧统一服务。未绑定 key 的用户轮次吃配置引导文案，
+    // 这是有意行为，不再是故障。
+    console.log(
+      "[PlatformModel] 多租户云端模式：用户模型调用一律 BYOK-only（无绑定 → 引导用户去「设置 → 模型」配置），" +
+        "平台模型 provider 不参与用户轮兜底；搜索引擎等平台侧服务不受影响。",
+    );
+  } else if (!platformChatProvider) {
+    // 单机形态：装机 key 本来就是机主自填的，缺了才真的要报。
     console.warn(
-      "[PlatformModel] 多租户云端没有可用的平台默认模型 provider：未绑定 BYOK 的用户每轮都会收到「模型服务还没配置好」。" +
-        "要平台兜底请在 server/.env 显式配 EXTERNAL_MODEL_PROVIDER=openai 与 OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_MODEL；" +
-        "若刻意要求用户全部自带 key，可忽略本告警（但兜底文案应改成明确的引导流程）。",
+      "[PlatformModel] 单机形态没有可用的模型 provider：请显式配 EXTERNAL_MODEL_PROVIDER=openai 与 OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_MODEL。",
     );
   }
   const externalChatHost = new MutableExternalChatProvider(platformChatProvider);
@@ -2833,7 +2830,11 @@ export async function createAppServices(
   // 专模（embedding/TTS/识图 VLM/图像生成/语音对话）不走此出口，各自单配。
   const resolveChatProvider = createChatProviderResolver({
     bindings: () => actorModelBindings,
-    fallback: () => (externalChat?.isEnabled() ? externalChat : null),
+    // 多租户云端（ACCESS_AUTH_REQUIRED=1）：模型调用 BYOK-only，无绑定回落 null
+    // （轮次吃配置引导文案）；平台 key 只服务搜索引擎等平台侧统一服务。
+    // 单机形态保持装机回落（那份 key 本来就是机主自己填的）。
+    fallback: () =>
+      !isAccessAuthRequired() && externalChat?.isEnabled() ? externalChat : null,
   });
   console.log(describeProactivityModelPins());
   // 同一条 BYOK 判定、不同回落策略：平台回落时每次新建实例（不共享 externalChat 的
@@ -2841,7 +2842,9 @@ export async function createAppServices(
   // （BYOK 用户走自己的 key），不改变平台路径的既有行为。
   const resolveIsolatedChatProvider = createChatProviderResolver({
     bindings: () => actorModelBindings,
-    fallback: () => createExternalChatProviderFromEnv(),
+    // 与 resolveChatProvider 同一条多租户口径：ACCESS_AUTH_REQUIRED=1 时 BYOK-only。
+    fallback: () =>
+      isAccessAuthRequired() ? null : createExternalChatProviderFromEnv(),
   });
   // 主动话术生成器（内容型场景：行程变化/消息来临 → LLM 主动回复；模板兜底）。
   // 用量纪律：每日熔断 PROACTIVITY_MAX_PHRASE_PER_DAY（默认 30），PROACTIVITY_PHRASE_LLM=0 关闭。
@@ -6236,9 +6239,14 @@ export async function createAppServices(
             at: hhmm,
             originAt: at,
             title: t.title,
-            // 只有「单次、未取消」才有可落点的领域动作；周期日程不挂按钮
+            // 只有「单次、未取消」才有可落点的领域动作；周期日程/预告事实不挂按钮
             ...(t.actionable ? { ref: t.taskId } : {}),
             ...(t.overdue ? { overdue: true } : {}),
+            // 预告类事实（提醒类日程未过点）：只报"标题 + 计划时刻"，措辞由 Agent 组织
+            ...(t.leadOnly ? { leadOnly: true } : {}),
+            // 30 分钟临近档：进材料指纹（pulseSignature 序列化整个 tasks），
+            // 让"日程从远到近"刷新一次评审机会；不写进 Prompt 事实行，不是话术规则
+            ...(typeof t.leadTier === "number" ? { leadTier: t.leadTier } : {}),
           };
         })
         .filter((t): t is NonNullable<typeof t> => t !== null);
@@ -6334,6 +6342,31 @@ export async function createAppServices(
           evidence: [`schedule:${current.taskId}`], createdAt: opportunity.at, originAt: task.originAt,
           source: "pulse_schedule", detail: { taskId: current.taskId },
           notifyOptions: [{ action: "schedule_complete", label: "已完成", ref: current.taskId }, { action: "schedule_snooze", label: "稍后提醒", ref: current.taskId }],
+        });
+        intaken += 1;
+      }
+      // 日程预告事实（2026-12-12，用户拍板「不要硬规则，只让 Prompt 引导 Agent」）：
+      // 提醒类日程里尚未过点的，作为**原始事实**进评审——只有标题 + 计划时刻，
+      // 绝不写「N 分钟后开始」这类模板话术；说不说、提前多久说、怎么措辞全交给 Agent。
+      // 去重：sourceKey 钉在「日程 + 当天」，sourceVersion 钉在 30 分钟临近档——
+      // 同一档只入队一条（挡重复推送），跨档才刷新评审机会（给 Agent 重新判断的窗口）。
+      for (const task of aggregate.tasks) {
+        if (!task.leadOnly || task.overdue || !task.originAt || typeof task.leadTier !== "number") continue;
+        const localDay = new Date(task.originAt).toISOString().slice(0, 10);
+        const leadKey = `schedule_lead:${task.title}:${localDay}`;
+        evaluator.intakeProposal({
+          proposalId: `pulse_lead:${leadKey}:${task.leadTier}`,
+          actorId, kind: "pulse_schedule_lead", tier: "social", importance: "medium",
+          dedupKey: leadKey, sourceKey: leadKey, sourceVersion: task.leadTier,
+          title: "",
+          // 纯事实素材：标题 + 计划时刻。说不说、何时说、怎么说全交给 Agent，
+          // 人格/记忆/语气由统一评审路线（persona + memories）自带，不加教学式约束。
+          summary: `今天的安排：「${task.title}」计划 ${task.at}。`,
+          evidence: ["pulse_schedule_lead", `lead:${leadKey}`],
+          createdAt: opportunity.at, originAt: task.originAt,
+          // 过点即失效：过了计划时刻就不再预告（到点提醒由 ScheduleTaskService 负责）
+          expiresAt: task.originAt,
+          source: "pulse_schedule_lead", subject: task.title,
         });
         intaken += 1;
       }
@@ -8380,31 +8413,12 @@ export async function createAppServices(
   // 通知栏动作执行器（2026-11-13）：把 actionId 接到真实管道能力上——
   // 每个按钮按下去都必须真的改变某个状态，否则就是骗人的按钮。
   // 2026-11-23 通知闭环 M1：领域动作（已取件 / 已处理 / 日程完成 / 推迟）接到台账与日程服务。
-  // 今日看板推送（需求 §5.2）：常驻通知与小组件的内容由服务端算好后直推，
-  // 手机不需要为了刷一行状态栏文字去轮询接口。
-  // 「完成」按钮的凭据经看板一起下发——按下去走的就是通知栏按钮那条既有执行链路
-  // （schedule.complete 执行器自己核对任务归属），常驻通知不另开一套权限。
-  const boardCompleteActions = new BoardCompleteActions(actionIntentService);
-  const todayBoardDeps = {
-    scheduleTasks: scheduleTaskService,
-    ledger: billParcelLedger,
-    intents: boardCompleteActions,
-  };
-  const pushTodayBoard = (actorId: string): void => {
-    try {
-      const board = buildTodayBoard(todayBoardDeps, actorId);
-      wsConnectionRegistry.trySend(actorId, JSON.stringify({ type: "agent.today_board", payload: board }));
-    } catch (err) {
-      console.log(`[today-board] 看板推送失败 actor=${actorId}: ${err}`);
-    }
-  };
-  pushTodayBoardRef.current = pushTodayBoard;
+  // （今日看板推送链路已于 2026-12-12 随看板三档内容一并删除。）
   registerNotificationActionExecutors(actionIntentService, {
     pipeline: proactivePipeline,
     ledger: billParcelLedger,
     schedule: scheduleTaskService,
     reminderDeliveryLedger,
-    onBusinessChange: (actorId) => pushTodayBoard(actorId),
     // §4.3「回复」闭环（2026-11-29）：通知栏输入框里的一句话落成主会话一个 user
     // turn 并跑一轮 agent，应答再用**同一条通知**原地更新。
     // 落流复用 runChatTurnForActor —— 与 WS chat.user_message 同一个 AgentCore
@@ -8601,7 +8615,7 @@ export async function createAppServices(
       );
   };
   console.log(
-    "[Bootstrap] 统一主动性管道已装配（提案→仲裁→投递→反馈 + known actor 持久化；临会提醒由 meeting_soon 评估器统一承担）",
+    "[Bootstrap] 统一主动性管道已装配（提案→仲裁→投递→反馈 + known actor 持久化；日程预告由 AgentPulse 材料 + Prompt 引导 Agent 自行判断）",
   );
   // 任务状态可查询："我还有什么待办" → agent.tasks.list 工具（只读查
   // agent-task-store，确定性状态列表，LLM 只负责措辞）
@@ -8681,6 +8695,19 @@ export async function createAppServices(
   // 「自报邮箱能不能冒充账号」——那一条永远拒绝。
   registerAccessAuthHook(app, accessAuthService);
 
+  // 身份不足时 `actorOf()` 抛 ActorResolutionError（路由内部深处取身份、
+  // 没有 reply 可用）；在这里统一转成 401/403 JSON，而不是落到默认的 500。
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof ActorResolutionError) {
+      return reply.code(error.status).send({
+        ok: false,
+        code: error.code,
+        error: error.message,
+      });
+    }
+    throw error;
+  });
+
   // ─── 闹钟/即时提醒（docs/mobile-agent-reminder-alarm-design.md）───
   // 触发主路在客户端本地（Android 精确闹钟 / iOS 本地通知）；服务端负责落库、
   // 跨设备同步（alarm.sync）与到点兜底触发（alarm.trigger）。
@@ -8757,7 +8784,6 @@ export async function createAppServices(
     proactivePipeline,
     proactivityPhoneBuckets: phoneSignalBuckets,
     proactivityPresence,
-    proactivityBoardActions: boardCompleteActions,
     // 简报用户称呼第一事实源（与调度推送路径同源）
     factStore: structuredFactStore ?? undefined,
     proactivePushService,
@@ -8906,6 +8932,122 @@ export async function createAppServices(
           if (fps.length > 0) discovery.settle(fps, "dropped");
         }
         return removed;
+      },
+
+      // ─── 目标页（2026-12-12，对齐 Muse Goals / Ideas）───
+      // 详情：步骤骨架 + 达成判据 + 上次汇报。只读，零副作用。
+      goalDetail: (actorId: string, goalId: string) => goalPlanner.detailOf(goalId, actorId),
+      // 步骤操作：与对话里的 goal.plan.* 工具同一实现（GoalPlanner），页面与对话
+      // 改的是同一份数据。差异只在「改完不顺手推进下一步」——推进由用户点
+      // 「继续推进」（goal.plan.advance）显式触发，页面才不会有「点跳过反而开始跑下一步」。
+      goalStepAction: (
+        actorId: string,
+        goalId: string,
+        action: {
+          op: "done" | "skip" | "reopen" | "fail" | "edit" | "replan";
+          stepId?: string;
+          title?: string;
+          note?: string;
+          steps?: string[];
+        },
+      ) => {
+        let result: { ok: boolean; error?: string; step?: unknown };
+        switch (action.op) {
+          case "done":
+            result = goalPlanner.setStepStatus(goalId, actorId, action.stepId!, "done", action.note);
+            break;
+          case "skip":
+            result = goalPlanner.setStepStatus(goalId, actorId, action.stepId!, "skipped", action.note);
+            break;
+          case "reopen":
+            result = goalPlanner.setStepStatus(goalId, actorId, action.stepId!, "todo");
+            break;
+          case "fail":
+            result = goalPlanner.setStepStatus(goalId, actorId, action.stepId!, "failed", action.note);
+            break;
+          case "edit":
+            result = goalPlanner.editStepTitle(goalId, actorId, action.stepId!, action.title ?? "");
+            break;
+          case "replan":
+            result = goalPlanner.replanByUser(goalId, actorId, action.steps ?? []);
+            break;
+          default:
+            return { ok: false, error: `不支持的操作：${String(action.op)}` };
+        }
+        if (!result.ok) return result;
+        // 统一回「改完之后的详情」：页面一次请求就能刷新整页，不用再拉一次。
+        return { ok: true, detail: goalPlanner.detailOf(goalId, actorId) };
+      },
+      // 「继续推进」（2026-12-12 目标详情页）：与对话里说「继续」等价。
+      // 不带 confirmExternal —— 外部步骤（下单/发送/支付）仍只能在对话里确认后放行。
+      goalAdvance: (actorId: string, goalId: string) => {
+        const outcome = goalPlanner.advance(goalId, actorId);
+        if (!outcome.ok) return { ok: false as const, error: outcome.error };
+        switch (outcome.action) {
+          case "dispatched":
+          case "already_doing":
+          case "finished":
+          case "awaiting_confirm":
+            return { ok: true as const, outcome: outcome.action };
+          case "blocked":
+            return { ok: true as const, outcome: "blocked", reason: outcome.reason };
+          default:
+            return { ok: true as const, outcome: "unknown" };
+        }
+      },
+      // 一键派发（2026-12-12，对齐 Muse Ideas 的「让它去办」）：把一段自由文本
+      // 直接交给后台 agent 执行。
+      //
+      // 为什么复用 dispatchBackgroundTask 而不是另起执行链：预算闸（
+      // isSessionBudgetExceeded/isDailyBudgetExceeded）、A3 并发闸、TaskHub 台账、
+      // 结果回灌对话（appendTaskRecord + WS 推送）、离线推送、「首轮未收尾升级重跑」
+      // 全在那条链上——另起一条就等于把这五件事都漏掉一件。
+      //
+      // 与对话轮的唯一差别是**没有外部轮上下文**：ephemeral 执行 msgs=[] 不读
+      // thread，所以这里显式把「这是用户从目标页发起的委托」写进 goal，让执行侧
+      // 知道来路、知道该直接办而不是反问「你想让我做什么」。
+      goalDelegate: (actorId: string, text: string, opts?: { source?: string }) => {
+        const goal = [
+          text,
+          "",
+          "[来源] 用户在「目标」页点了「让它去办」，这是从想法直接委托给你的任务。",
+          "直接动手办，能办完就给结果；确实缺关键信息（日期/地址/账号）才简短问一句，不要泛泛反问。",
+        ].join("\n");
+        const taskId = agentCore.dispatchBackgroundTask(actorId, {
+          goal,
+          source: opts?.source ?? "idea_delegate",
+          // 完整通道起步：这类委托通常要真去查/去办，快车道的桥工具两跳召回
+          // 容易退化成「口头编结果」（2026-09-09 同款结论，路由派发恒为 true）。
+          fullChannel: true,
+          auditStage: "idea_delegate",
+        });
+        if (!taskId) {
+          return {
+            ok: false as const,
+            error: "任务没派出去：额度已用完或后台通道不可用，稍后再试",
+          };
+        }
+        return {
+          ok: true as const,
+          taskId,
+          message: "已经接下，办好会告诉你",
+        };
+      },
+
+      // 想法：冷静期内被压下的进展（装配层 onIdea / onIdeaItem 落的 idea.* 台账）。
+      goalIdeas: (actorId: string, limit = 20) => {
+        const items = agentActivityStore
+          .list(actorId, 200)
+          .filter((a) => a.kind.startsWith("idea."))
+          .slice(0, limit)
+          .map((a) => ({
+            id: a.id,
+            title: a.summary || a.title,
+            kind: a.kind.slice("idea.".length) || "note",
+            createdAt: a.createdAt,
+            readAt: a.readAt,
+          }));
+        return { ideas: items, unread: items.filter((i) => i.readAt == null).length };
       },
       calibration: () => costCalibrator.snapshot(),
       evaluatorProbes: () => mappingExecutor.probes(),

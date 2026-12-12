@@ -335,7 +335,7 @@ class MobileGoalsPageState extends State<MobileGoalsPage> {
           )
         else
           for (final Map<String, dynamic> item in shown)
-            _SwipeToDeleteCard(
+            SwipeToDeleteGoalCard(
               p: p,
               item: item,
               open: _openSwipeId == item["id"]?.toString(),
@@ -356,14 +356,19 @@ class MobileGoalsPageState extends State<MobileGoalsPage> {
 /// 受限左滑删除卡（2026-11-07 用户拍板）：卡片本体基本不动，左滑只露出右侧
 /// 一小块红色删除钮（[actionWidth] 宽），点按钮才走确认弹窗 + 服务端删除。
 /// 不再是 Dismissible 整卡滑走式——卡片不消失，松手停在「露钮」或「复位」。
-class _SwipeToDeleteCard extends StatefulWidget {
-  const _SwipeToDeleteCard({
+///
+/// 公开导出（2026-12-12）：「目标」tab 与旧目标页共用同一套左滑交互，删除回调
+/// 由外层注入（两处各自决定删完怎么刷新自己的列表）。
+class SwipeToDeleteGoalCard extends StatefulWidget {
+  const SwipeToDeleteGoalCard({
+    super.key,
     required this.p,
     required this.item,
     required this.open,
     required this.onOpen,
     required this.onClose,
-    required this.onDelete,
+    this.onDelete,
+    this.onTap,
   });
 
   final MobilePalette p;
@@ -371,16 +376,21 @@ class _SwipeToDeleteCard extends StatefulWidget {
   final bool open;
   final VoidCallback onOpen;
   final VoidCallback onClose;
-  final Future<bool> Function() onDelete;
+
+  /// 点删除钮（内部已走确认弹窗）；null = 不提供删除入口。
+  final Future<bool> Function()? onDelete;
+
+  /// 点卡片本体（滑开态下改为一键收起，不会误触）。
+  final VoidCallback? onTap;
 
   /// 露出的删除钮宽度（卡片左移上限）。
   static const double actionWidth = 76;
 
   @override
-  State<_SwipeToDeleteCard> createState() => _SwipeToDeleteCardState();
+  State<SwipeToDeleteGoalCard> createState() => _SwipeToDeleteGoalCardState();
 }
 
-class _SwipeToDeleteCardState extends State<_SwipeToDeleteCard>
+class _SwipeToDeleteGoalCardState extends State<SwipeToDeleteGoalCard>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
@@ -390,10 +400,10 @@ class _SwipeToDeleteCardState extends State<_SwipeToDeleteCard>
   bool _dragging = false;
 
   /// 当前位移：value 1 = 完全滑开（-actionWidth）。
-  double get _dx => -_SwipeToDeleteCard.actionWidth * _ctrl.value;
+  double get _dx => -SwipeToDeleteGoalCard.actionWidth * _ctrl.value;
 
   @override
-  void didUpdateWidget(covariant _SwipeToDeleteCard oldWidget) {
+  void didUpdateWidget(covariant SwipeToDeleteGoalCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     // 页级单开：另一张卡被滑开时本卡收到 open=false，动画收回。
     if (!widget.open && oldWidget.open && !_dragging) {
@@ -410,7 +420,7 @@ class _SwipeToDeleteCardState extends State<_SwipeToDeleteCard>
   void _onDragUpdate(DragUpdateDetails d) {
     _dragging = true;
     // 手指左移（delta.dx<0）→ 露钮 → value 增大。
-    _ctrl.value = (_ctrl.value - d.delta.dx / _SwipeToDeleteCard.actionWidth)
+    _ctrl.value = (_ctrl.value - d.delta.dx / SwipeToDeleteGoalCard.actionWidth)
         .clamp(0.0, 1.0);
   }
 
@@ -428,7 +438,12 @@ class _SwipeToDeleteCardState extends State<_SwipeToDeleteCard>
   }
 
   Future<void> _handleDeleteTap() async {
-    final bool deleted = await widget.onDelete();
+    final Future<bool> Function()? del = widget.onDelete;
+    if (del == null) {
+      _ctrl.reverse();
+      return;
+    }
+    final bool deleted = await del();
     if (!mounted) return;
     // 未删（取消确认 / 接口失败）：收起滑动态；已删则卡片随列表项移除。
     if (!deleted) _ctrl.reverse();
@@ -439,35 +454,36 @@ class _SwipeToDeleteCardState extends State<_SwipeToDeleteCard>
     return Stack(
       children: [
         // 底层：右侧红色删除钮（与卡片同外边距 right 16 / top 10）。
-        Positioned(
-          right: 16,
-          top: 10,
-          bottom: 0,
-          width: _SwipeToDeleteCard.actionWidth,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _handleDeleteTap,
-            child: Container(
-              decoration: BoxDecoration(
-                color: const Color(0xFFE5484D),
-                borderRadius: BorderRadius.circular(16),
-              ),
-              alignment: Alignment.center,
-              child: const Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: <Widget>[
-                  Icon(Icons.delete_outline_rounded,
-                      color: Colors.white, size: 22),
-                  SizedBox(height: 2),
-                  Text(
-                    "删除",
-                    style: TextStyle(color: Colors.white, fontSize: 11),
-                  ),
-                ],
+        if (widget.onDelete != null)
+          Positioned(
+            right: 16,
+            top: 10,
+            bottom: 0,
+            width: SwipeToDeleteGoalCard.actionWidth,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _handleDeleteTap,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE5484D),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                alignment: Alignment.center,
+                child: const Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    Icon(Icons.delete_outline_rounded,
+                        color: Colors.white, size: 22),
+                    SizedBox(height: 2),
+                    Text(
+                      "删除",
+                      style: TextStyle(color: Colors.white, fontSize: 11),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
         // 顶层：卡片本体，跟随手势水平位移（上限 = 钮宽）。
         AnimatedBuilder(
           animation: _ctrl,
@@ -480,10 +496,14 @@ class _SwipeToDeleteCardState extends State<_SwipeToDeleteCard>
             onHorizontalDragUpdate: _onDragUpdate,
             onHorizontalDragEnd: _onDragEnd,
             onTap: () {
-              // 滑开态下点卡片本体 = 收起。
-              if (_ctrl.value > 0) widget.onClose();
+              // 滑开态下点卡片本体 = 收起；否则交给外部（下钻详情）。
+              if (_ctrl.value > 0) {
+                widget.onClose();
+              } else {
+                widget.onTap?.call();
+              }
             },
-            child: _GoalCard(p: widget.p, item: widget.item),
+            child: GoalCard(p: widget.p, item: widget.item),
           ),
         ),
       ],
@@ -549,11 +569,24 @@ class _FilterChip extends StatelessWidget {
   }
 }
 
-class _GoalCard extends StatelessWidget {
-  const _GoalCard({required this.p, required this.item});
+/// 目标卡（watching / preexec / plan 通用）：kind 徽标 + 状态 + 进度条 + 当前步 +
+/// 达成判据 + 待拍板徽标。
+///
+/// 公开导出（2026-12-12）：新的「目标」tab 复用它渲染同一份数据，避免两套卡片
+/// 样式各自漂移。左滑删除与点击由外层 [GoalCardList] 负责。
+class GoalCard extends StatelessWidget {
+  const GoalCard({
+    super.key,
+    required this.p,
+    required this.item,
+    this.onTap,
+  });
 
   final MobilePalette p;
   final Map<String, dynamic> item;
+
+  /// 点击卡片（null = 不可点，旧行为）。目标 tab 用它下钻到步骤详情。
+  final VoidCallback? onTap;
 
   static const Map<String, String> _kindLabels = <String, String>{
     "track": "跟踪",
@@ -608,17 +641,20 @@ class _GoalCard extends StatelessWidget {
     final (int, int)? fraction = _parseFraction(progress);
     final String? step = _currentStep(progress);
 
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: needsUser
-            ? Border.all(color: p.accent.withValues(alpha: 0.35))
-            : null,
-      ),
-      child: Column(
+    return GestureDetector(
+      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: needsUser
+              ? Border.all(color: p.accent.withValues(alpha: 0.35))
+              : null,
+        ),
+        child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
@@ -740,7 +776,114 @@ class _GoalCard extends StatelessWidget {
             ),
           ],
         ],
+        ),
       ),
+    );
+  }
+}
+
+/// 可复用的目标卡列表（2026-12-12）：「目标」tab 与旧的独立目标页共用。
+///
+/// 左滑删除的交互与样式全部沿用 [SwipeToDeleteGoalCard]（卡片不消失，松手停在
+/// 「露钮」或「复位」），点卡片走 [onTap]——目标 tab 传它下钻详情页。
+class GoalCardList extends StatefulWidget {
+  const GoalCardList({
+    super.key,
+    required this.items,
+    this.onTap,
+  });
+
+  final List<Map<String, dynamic>> items;
+
+  /// 点击某张卡（null = 不可点）。
+  final void Function(Map<String, dynamic> item)? onTap;
+
+  @override
+  State<GoalCardList> createState() => _GoalCardListState();
+}
+
+class _GoalCardListState extends State<GoalCardList> {
+  /// 当前处于「滑开露出删除钮」状态的卡片 id（同时只允许一张）。
+  String? _openSwipeId;
+
+  /// 本地已删掉的 id：服务端删成功后立刻从列表消失（父级重拉前也不闪回来）。
+  final Set<String> _removed = <String>{};
+
+  /// 确认后调服务端彻底删除（goals.json 同步落盘）。
+  Future<bool> _confirmDelete(Map<String, dynamic> item) async {
+    final String id = item["id"]?.toString() ?? "";
+    if (id.isEmpty) return false;
+    final String title = item["title"]?.toString() ?? "该目标";
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text("删除目标"),
+        content: Text("「$title」将被彻底删除，不可恢复。"),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text("取消"),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: TextButton.styleFrom(foregroundColor: const Color(0xFFE5484D)),
+            child: const Text("删除"),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return false;
+    try {
+      final Uri uri = Uri.parse(
+          "${ApiConfig.httpBase}/api/proactivity/goals/${Uri.encodeQueryComponent(id)}"
+          "?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
+      final http.Response res =
+          await NbHttp.delete(uri).timeout(const Duration(seconds: 20));
+      final Map<String, dynamic> body =
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      if (res.statusCode == 200 && body["ok"] == true) {
+        if (mounted) setState(() => _removed.add(id));
+        return true;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(body["error"]?.toString() ?? "删除失败(${res.statusCode})"),
+        ));
+      }
+      return false;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text("删除失败：$e")));
+      }
+      return false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    final List<Map<String, dynamic>> shown = widget.items
+        .where((Map<String, dynamic> i) => !_removed.contains(i["id"]?.toString()))
+        .toList(growable: false);
+    return ListView(
+      padding: const EdgeInsets.only(top: 2, bottom: 32),
+      children: <Widget>[
+        for (final Map<String, dynamic> item in shown)
+          SwipeToDeleteGoalCard(
+            p: p,
+            item: item,
+            open: _openSwipeId == item["id"]?.toString(),
+            onTap: widget.onTap == null ? null : () => widget.onTap!(item),
+            onOpen: () => setState(() => _openSwipeId = item["id"]?.toString()),
+            onClose: () {
+              if (_openSwipeId == item["id"]?.toString()) {
+                setState(() => _openSwipeId = null);
+              }
+            },
+            onDelete: () => _confirmDelete(item),
+          ),
+      ],
     );
   }
 }

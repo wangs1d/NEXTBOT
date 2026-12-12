@@ -65,6 +65,13 @@ export type RuleServices = {
     /** 单次、未完成：可挂 schedule_complete / schedule_snooze */
     actionable?: boolean;
     overdue?: boolean;
+    /**
+     * 预告类事实（2026-12-12）：提醒/琐事里尚未过点的日程，只作为原始事实给 Agent
+     * 判断要不要提前说一句，不挂按钮、不进「还去吗」。到点提醒由 ScheduleTaskService 负责。
+     */
+    leadOnly?: boolean;
+    /** 30 分钟临近档，只进材料指纹、不写进 Prompt 事实行 */
+    leadTier?: number;
   }>;
   /**
    * 未读会话事实（2026-12-11）：带上会话 id 与来信时刻，供主动评审用**事实身份**
@@ -96,7 +103,7 @@ export type RuleContext = {
 };
 
 /** 规则产出（执行器补 id/at/kind 后成为 AttentionEvent；kind 缺省用规则 id，
- *  一个规则可产出多个诊断 kind，如 meeting_soon / meeting_soon_early） */
+ *  一个规则可产出多个诊断 kind） */
 export type RuleOutcome = Omit<AttentionEvent, "id" | "at" | "actorId"> & { kind?: string };
 
 /** 一条映射规则 = 一个场景（加场景=加一行，不改执行器） */

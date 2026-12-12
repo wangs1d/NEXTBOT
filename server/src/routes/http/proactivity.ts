@@ -9,11 +9,11 @@
 // GET  /api/proactivity/push/status —— 已配置 provider、各 actor token 概览 + 统一离线推送目录。
 // POST /api/proactivity/push/test —— 给指定 actor 发一条测试推送（验证通道连通）。
 import { getDataDir } from "../../config/data-dir.js";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor, resolveRequestActor } from "../../http/request-actor.js";
 import { describeOfflinePushCatalog } from "../../proactivity/offline-push-catalog.js";
 import type { MailboxAccountInput } from "../../services/mail-watch-registry.js";
 import type { ProactivePipeline } from "../../proactivity/proactive-pipeline.js";
@@ -91,6 +91,53 @@ export type ProactivityFabricDeps = {
    * 归属校验在 GoalBoard.remove 内做（actorId 不符返回 false），删不了别人的目标。
    */
   goalRemove?: (actorId: string, goalId: string) => boolean;
+  /**
+   * 目标详情（2026-12-12 目标页）：步骤骨架 + 达成判据 + 上次汇报。
+   * 返回 null = 该 actor 名下没有这个 plan（调用方回 404）。
+   */
+  goalDetail?: (actorId: string, goalId: string) => unknown | null;
+  /**
+   * 目标页的步骤级操作（2026-12-12）：done/skip/reopen/edit/replan。
+   * 与对话里的 goal.plan.* 工具同一实现，只是不顺手推进下一步——
+   * 页面改完由用户自己点「继续推进」（goal.plan.advance）。
+   */
+  goalStepAction?: (
+    actorId: string,
+    goalId: string,
+    action: {
+      op: "done" | "skip" | "reopen" | "fail" | "edit" | "replan";
+      stepId?: string;
+      title?: string;
+      note?: string;
+      steps?: string[];
+    },
+  ) => { ok: boolean; error?: string; [k: string]: unknown };
+  /**
+   * 「想法」列表（2026-12-12，对齐 Muse Ideas）：冷静期内被压下的进展。
+   * 数据源是助手动态台账里 kind 以 `idea.` 开头的条目。
+   */
+  goalIdeas?: (actorId: string, limit?: number) => unknown;
+  /**
+   * 目标页的「继续推进」（2026-12-12）：等价于对话里说「继续」——
+   * 把下一步派给后台执行。返回 outcome（dispatched/awaiting_confirm/…）。
+   */
+  goalAdvance?: (
+    actorId: string,
+    goalId: string,
+  ) => { ok: boolean; error?: string; outcome?: string; reason?: string };
+  /**
+   * 自由文本委托（2026-12-12，Muse Ideas 的「让它去办」）：把一段自然语言
+   * 直接派给后台 agent 执行，不等用户回对话面再发一遍。
+   *
+   * 与对话轮的区别只在**入口**：执行体仍是 `dispatchBackgroundTask`
+   * （同一套预算闸 / 并发闸 / 结果回灌 / 失败兜底），不是新造一条执行链。
+   * 文本来自用户可见的「想法」，不信任额外参数——actorId 由路由层从身份取。
+   */
+  goalDelegate?: (
+    actorId: string,
+    text: string,
+    opts?: { source?: string },
+  ) => { ok: boolean; error?: string; taskId?: string; message?: string };
   /** 节律采样链健康（睡眠/桌面/屏幕条件化传感器是否还在产出观察） */
   rhythmHealth?: () => unknown;
   /** 当前仲裁快照 + 预览裁决（L3） */
@@ -205,12 +252,13 @@ export function registerProactivityPipelineRoutes(
   });
 
   // ─── 盯梢任务面板（2026-10-22 Muse 对齐件）───
-  // GET  /api/proactivity/watch-tasks?actorId= —— 列表（创建走对话内 watch.track 工具）
+  // GET  /api/proactivity/watch-tasks —— 列表（创建走对话内 watch.track 工具）
   // POST /api/proactivity/watch-tasks/config —— remove / pause / resume
-  app.get("/api/proactivity/watch-tasks", async (request) => {
+  app.get("/api/proactivity/watch-tasks", async (request, reply) => {
     if (!deps.fabric?.watchTasks) return { ok: false, error: "盯梢任务面未装配" };
-    const q = request.query as { actorId?: string };
-    return { ok: true, ...(deps.fabric.watchTasks(q.actorId?.trim() || undefined) as Record<string, unknown>) };
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    return { ok: true, ...(deps.fabric.watchTasks(actorId) as Record<string, unknown>) };
   });
 
   app.post("/api/proactivity/watch-tasks/config", async (request, reply) => {
@@ -219,9 +267,10 @@ export function registerProactivityPipelineRoutes(
     }
     const body = (request.body ?? {}) as { id?: string; actorId?: string; action?: string };
     const id = String(body.id ?? "").trim();
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const action = String(body.action ?? "").trim();
-    if (!id || !actorId) return reply.code(400).send({ ok: false, error: "id / actorId required" });
+    if (!id) return reply.code(400).send({ ok: false, error: "id required" });
     if (action === "remove") return deps.fabric.watchTaskRemove(actorId, id);
     if (action === "pause") return deps.fabric.watchTaskSetActive(actorId, id, false);
     if (action === "resume") return deps.fabric.watchTaskSetActive(actorId, id, true);
@@ -232,14 +281,13 @@ export function registerProactivityPipelineRoutes(
   // 一台服务器服务多人时，别人的邮箱地址、授权码有没有配、轮询成败都不是可读项。
   // 这两个路由只依赖 fabric 与注册表，故放在 pipeline 守卫之前：主动管道没装时，
   // 用户也得能把授权码填进来（邮箱接入不该被主动提醒开关联动掉）。
-  app.get("/api/mail-watch/status", async (request) => {
+  app.get("/api/mail-watch/status", async (request, reply) => {
     const status = deps.fabric?.mailWatchStatus;
     if (!status) return { ok: false, error: "mailWatchStatus not wired" };
-    const q = request.query as { userId?: string; sessionId?: string; actorId?: string };
-    // 身份优先取请求主体（开启鉴权时已被周界钉死），显式 actorId 只作开发期诊断兜底
-    const fromRequest = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
-    const actorId = fromRequest !== "anonymous" ? fromRequest : (q.actorId?.trim() ?? "");
-    if (!actorId) return { ok: false, error: "缺少账号身份：邮箱盯梢状态按用户隔离，不接受无身份的查询" };
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query.userId/actorId——
+    // 邮箱地址、授权码是否已配、轮询成败都是账号级数据。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return { ok: true, actorId, status: status(actorId) };
   });
 
@@ -253,12 +301,8 @@ export function registerProactivityPipelineRoutes(
     const body = (request.body ?? {}) as Record<string, unknown>;
     const pass = String(body.pass ?? "").trim();
     if (!pass) return reply.code(400).send({ ok: false, error: "pass required" });
-    const fromRequest = resolveActorId({
-      userId: typeof body.userId === "string" ? body.userId : undefined,
-      sessionId: typeof body.sessionId === "string" ? body.sessionId : "",
-    });
-    const actorId = fromRequest !== "anonymous" ? fromRequest : String(body.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "缺少账号身份：授权码要绑到具体用户" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result = saveAccount({
       actorId,
       pass,
@@ -273,17 +317,16 @@ export function registerProactivityPipelineRoutes(
 
   // ─── Goal 成本-产出 / 夜间内省（2026-10-19）───
   // 放在 pipeline 守卫之前：成本面与内省是否可用，不该取决于主动性管道装没装。
-  app.get("/api/proactivity/goals/cost", async (request) => {
+  app.get("/api/proactivity/goals/cost", async (request, reply) => {
     if (!deps.fabric?.goalCost) return { ok: false, error: "goal 成本面未装配" };
-    const q = request.query as { actorId?: string };
-    const actorId = q.actorId?.trim() || undefined;
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return { ok: true, report: deps.fabric.goalCost(actorId) };
   });
 
   app.get("/api/proactivity/goals/introspect", async (request, reply) => {
-    const q = request.query as { actorId?: string };
-    const actorId = q.actorId?.trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     if (!deps.fabric?.goalIntrospect) return { ok: false, error: "goal 内省未装配" };
     return { ok: true, actorId, findings: deps.fabric.goalIntrospect(actorId) };
   });
@@ -291,9 +334,9 @@ export function registerProactivityPipelineRoutes(
   // 在办事项统一视图（2026-10-19）：goal（goals.json）+ 承诺（SQLite）只读合并，
   // 前端「在办目标」面板与干预入口共用一个口子。
   app.get("/api/proactivity/goals/view", async (request, reply) => {
-    const q = request.query as { actorId?: string; includeDone?: string };
-    const actorId = q.actorId?.trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const q = request.query as { includeDone?: string };
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     if (!deps.fabric?.goalView) return { ok: false, error: "在办视图未装配" };
     return {
       ok: true,
@@ -306,9 +349,8 @@ export function registerProactivityPipelineRoutes(
   // actorId 归属校验 + goals.json 落盘；不存在/非本人 → 404。
   app.delete("/api/proactivity/goals/:goalId", async (request, reply) => {
     const { goalId } = request.params as { goalId: string };
-    const q = request.query as { actorId?: string };
-    const actorId = q.actorId?.trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     if (!deps.fabric?.goalRemove) return { ok: false, error: "目标删除未装配" };
     const removed = deps.fabric.goalRemove(actorId, goalId);
     if (!removed) {
@@ -316,6 +358,137 @@ export function registerProactivityPipelineRoutes(
     }
     return { ok: true, goalId };
   });
+
+  // ─── 目标页：详情 / 步骤操作 / 想法（2026-12-12，对齐 Muse Goals + Ideas）───
+  //
+  // 身份口径（2026-12-12 收紧）：actorId 由 `requireActor` 从请求凭据裁决，
+  // **不再读 query.userId/actorId**。此前这组路由依赖「周界 hook 会把 query
+  // 钉死」这个外部前提——一旦路由落到公开面或 hook 没覆盖，裸传别人邮箱就能
+  // 改别人的目标（写操作）。现在身份来源只有一个，路由自己不看客户端参数。
+  //
+  // 用法：`const actorId = requireActor(request, reply, { mode: "device" });`
+  //       `if (!actorId) return;`  ← 不合格时错误响应已经写好
+  const actorOfGoals = (request: FastifyRequest, reply: FastifyReply): string | null =>
+    requireActor(request, reply, { mode: "device" });
+
+  // 「想法」：冷静期里被压下的进展（对齐 Muse Ideas 的独立阅读面）。
+  // 只读；不打扰用户，但用户能看见、能点「让它去办」。
+  // 必须注册在 `/goals/:goalId` **之前**：Find-my-way 不做静态优先，
+  // 后注册的 `/goals/:goalId` 会把 `/goals/ideas` 吃成 goalId="ideas"。
+  app.get("/api/proactivity/goals/ideas", async (request, reply) => {
+    const actorId = actorOfGoals(request, reply);
+    if (!actorId) return;
+    if (!deps.fabric?.goalIdeas) return { ok: false, error: "想法面未装配" };
+    const q = request.query as { limit?: string };
+    const limit = Math.max(1, Math.min(50, Number(q.limit) > 0 ? Number(q.limit) : 20));
+    return { ok: true, actorId, ...(deps.fabric.goalIdeas(actorId, limit) as object) };
+  });
+
+  // 「继续推进」（2026-12-12 目标详情页）：等价于对话里说「继续」。
+  // 注意**不带** confirmExternal：外部操作步骤的放行只能在对话里明确同意后
+  // 由模型带 confirmExternal=true 调 —— 页面上「继续」不代表同意下单付款。
+  app.post("/api/proactivity/goals/advance", async (request, reply) => {
+    const actorId = actorOfGoals(request, reply);
+    if (!actorId) return;
+    if (!deps.fabric?.goalAdvance) return { ok: false, error: "目标推进未装配" };
+    const body = (request.body ?? {}) as { goalId?: string };
+    const goalId = String(body.goalId ?? "").trim();
+    if (!goalId) return reply.code(400).send({ ok: false, error: "缺少 goalId" });
+    const result = deps.fabric.goalAdvance(actorId, goalId);
+    if (!result.ok) {
+      const notFound = /不存在/.test(result.error ?? "");
+      return reply.code(notFound ? 404 : 400).send(result);
+    }
+    return { ...result, actorId };
+  });
+
+  // 一键派发（2026-12-12）：把「想法」原文直接交给后台 agent 办，不用回对话面。
+  //
+  // 与「继续推进」的区别：advance 推的是已有计划里的下一步；delegate 收的是
+  // 自由文本，由后台 agent 自己判断是建目标、派任务还是直接查一下。
+  // 身份同样取 user 身份钉死后的 query.userId，客户端给的 text 是唯一输入。
+  app.post("/api/proactivity/goals/delegate", async (request, reply) => {
+    const actorId = actorOfGoals(request, reply);
+    if (!actorId) return;
+    if (!deps.fabric?.goalDelegate) return { ok: false, error: "委托通道未装配" };
+    const body = (request.body ?? {}) as { text?: string; source?: string };
+    const text = String(body.text ?? "").trim();
+    if (!text) return reply.code(400).send({ ok: false, error: "委托内容为空" });
+    // 上限与 task.dispatch 的 goal 上限一致（4000）：再长说明用户在粘整篇文章，
+    // 那不是「一句话让它去办」，应该走对话面带着完整上下文。
+    if (text.length > 4000) {
+      return reply.code(400).send({ ok: false, error: "委托内容太长（上限 4000 字符）" });
+    }
+    const result = deps.fabric.goalDelegate(actorId, text, {
+      source: String(body.source ?? "idea_delegate").slice(0, 40),
+    });
+    if (!result.ok) {
+      // 预算/并发闸拒绝不是用户输入错误，用 429 让客户端知道「等会儿再点」
+      const busy = /预算|额度|并发|繁忙|budget|quota|busy/i.test(result.error ?? "");
+      return reply.code(busy ? 429 : 400).send(result);
+    }
+    return { ...result, actorId };
+  });
+
+  app.get("/api/proactivity/goals/:goalId", async (request, reply) => {
+    const { goalId } = request.params as { goalId: string };
+    const actorId = actorOfGoals(request, reply);
+    if (!actorId) return;
+    if (!deps.fabric?.goalDetail) return { ok: false, error: "目标详情未装配" };
+    const detail = deps.fabric.goalDetail(actorId, goalId);
+    if (!detail) return reply.code(404).send({ ok: false, error: "目标不存在或不属于当前账号" });
+    return { ok: true, actorId, detail };
+  });
+
+  // 步骤级操作：done / skip / reopen / fail / edit（改某一步）/ replan（整体重排）。
+  // 与 goal.plan.* 工具同一实现——页面与对话改的是同一份数据，不会出现两套真相。
+  app.post("/api/proactivity/goals/:goalId/steps", async (request, reply) => {
+    const { goalId } = request.params as { goalId: string };
+    const actorId = actorOfGoals(request, reply);
+    if (!actorId) return;
+    if (!deps.fabric?.goalStepAction) return { ok: false, error: "目标步骤操作未装配" };
+    const body = (request.body ?? {}) as {
+      op?: string;
+      stepId?: string;
+      title?: string;
+      note?: string;
+      steps?: unknown;
+    };
+    const op = String(body.op ?? "").trim();
+    const allowed = ["done", "skip", "reopen", "fail", "edit", "replan"] as const;
+    if (!(allowed as readonly string[]).includes(op)) {
+      return reply.code(400).send({ ok: false, error: `不支持的操作：${op || "(空)"}` });
+    }
+    const steps = Array.isArray(body.steps)
+      ? body.steps.filter((s): s is string => typeof s === "string")
+      : undefined;
+    if (op !== "replan" && !String(body.stepId ?? "").trim()) {
+      return reply.code(400).send({ ok: false, error: "缺少 stepId" });
+    }
+    if (op === "edit" && !String(body.title ?? "").trim()) {
+      return reply.code(400).send({ ok: false, error: "缺少新的步骤描述" });
+    }
+    if (op === "replan" && (!steps || steps.length === 0)) {
+      return reply.code(400).send({ ok: false, error: "重排需要给出新的步骤列表" });
+    }
+    const result = deps.fabric.goalStepAction(actorId, goalId, {
+      op: op as "done" | "skip" | "reopen" | "fail" | "edit" | "replan",
+      ...(body.stepId ? { stepId: String(body.stepId) } : {}),
+      ...(body.title ? { title: String(body.title) } : {}),
+      ...(body.note ? { note: String(body.note) } : {}),
+      ...(steps ? { steps } : {}),
+    });
+    if (!result.ok) {
+      // 「计划不存在 / 步骤不存在」是归属或输入问题 → 404；其余按 400 回
+      const notFound = /不存在/.test(result.error ?? "");
+      return reply.code(notFound ? 404 : 400).send(result);
+    }
+    return { ...result, actorId };
+  });
+
+  // 「想法」：冷静期里被压下的进展（对齐 Muse Ideas 的独立阅读面）。
+  // 只读；不打扰用户，但用户能看见、能点「让它去办」。
+  // ⚠️ 这一条已在上面 `/goals/:goalId` 之前注册过，此处不再重复注册。
 
   if (!pipeline) return;
 
@@ -398,14 +571,19 @@ export function registerProactivityPipelineRoutes(
       });
     }
     const deliveryId = String(body.deliveryId ?? "").trim();
-    let actorId = String(body.actorId ?? "").trim();
+    // 身份（2026-12-12）：归属恒为请求者本人；body.actorId 不再参与。
+    // 有 deliveryId 时以投递记录核对归属，防止拿别人的 deliveryId 改别人频控。
+    let actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     let kind = String(body.kind ?? "").trim();
     if (deliveryId) {
       const record = pipeline.describeDelivery(deliveryId);
       if (!record) {
         return reply.code(404).send({ ok: false, error: "deliveryId not found" });
       }
-      actorId = actorId || record.actorId;
+      if (record.actorId && record.actorId !== actorId) {
+        return reply.code(403).send({ ok: false, error: "这条投递不属于当前账号" });
+      }
       kind = kind || record.kind;
     }
     if (!kind) return reply.code(400).send({ ok: false, error: "kind required（或提供 deliveryId）" });
@@ -513,12 +691,10 @@ export function registerProactivityPipelineRoutes(
 
   // P3 自诊断（2026-10-01）：「主动性到底干没干活 / 为什么没说话」——
   // 按 actor 输出活跃判定、状态板当下层、事件/提案/投递计数与最近痕迹。
-  app.get("/api/proactivity/why-silent", async (request) => {
+  app.get("/api/proactivity/why-silent", async (request, reply) => {
     if (!deps.fabric?.whySilent) return { ok: false, error: "whySilent not wired" };
-    const q = request.query as { actorId?: string; userId?: string; sessionId?: string };
-    // 身份优先取请求主体（开启鉴权时已被周界钉死），显式 actorId 只作开发期诊断兜底
-    const fromRequest = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
-    const actorId = fromRequest !== "anonymous" ? fromRequest : (q.actorId?.trim() || undefined);
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return {
       ok: true,
       ...(deps.fabric.whySilent(actorId) as Record<string, unknown>),
@@ -558,11 +734,12 @@ export function registerProactivityPipelineRoutes(
       ].join("\r\n"),
       "utf8",
     );
-    const fromRequest = resolveActorId({ userId: body.userId, sessionId: body.sessionId ?? "" });
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 body.actorId——
+    // 这会把模拟邮件注入到**别人**的反应链与消息中心里。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const classification = await inject({
-      // 有请求主体就用主体（鉴权开启时已钉死），否则退回显式 actorId（开发期诊断）
-      actorId:
-        fromRequest !== "anonymous" ? fromRequest : (body.actorId?.trim() || undefined),
+      actorId,
       from: body.from,
       subject: body.subject,
       text: body.text ?? "",
@@ -590,20 +767,24 @@ export function registerProactivityPipelineRoutes(
   });
 
   // POST /api/proactivity/device-signal —— 物理设备/第三方内容信号统一上行入口
-  // （Flutter 端 WS 复用同一 payload 结构；家居网关/脚本/第三方直接 POST）
-  // 2026-12-01 扩展（统一入口军规）：body 可带 `stream`（缺省 device）与 `delta`
+  // 第三方内容源上行（2026-12-01）：body 可带 `stream`（缺省 device）与 `delta`
   // （状态变化的自然语言描述）——带 delta 的内容类信号（finance/schedule/file/
   // shopping/weather/call_log 白名单）经内核信号桥自动进情报面板做 LLM 分诊，
   // 值得说的走统一管道主动开口。这是第三方内容源动态接入的唯一上行口。
+  //
+  // 身份（2026-12-12）：归属从请求凭据裁决，body.actorId 不再参与——否则
+  // 任何人都能往别人的主动管道里灌信号（进而让 Agent 对别人开口）。
+  // 家居网关/脚本这类没有用户凭证的机器源，请用 `inst_…` 设备标识或设备 token。
   app.post("/api/proactivity/device-signal", async (request, reply) => {
     const emit = deps.fabric?.emitDeviceSignal;
     if (!emit) return reply.code(503).send({ ok: false, error: "fabric not wired" });
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const sensorId = String(body.sensorId ?? "").trim();
     const kind = String(body.kind ?? "").trim();
-    if (!actorId || !sensorId || !kind) {
-      return reply.code(400).send({ ok: false, error: "actorId / sensorId / kind required" });
+    if (!sensorId || !kind) {
+      return reply.code(400).send({ ok: false, error: "sensorId / kind required" });
     }
     const delta = typeof body.delta === "string" && body.delta.trim() ? body.delta.trim() : undefined;
     const stream = typeof body.stream === "string" && body.stream.trim() ? body.stream.trim() : "device";
@@ -637,10 +818,13 @@ export function registerProactivityPipelineRoutes(
   app.post("/api/proactivity/push/register", async (request, reply) => {
     if (!pushService) return reply.code(503).send({ ok: false, error: "push service not wired" });
     const body = (request.body ?? {}) as { actorId?: string; provider?: string; token?: string; deviceId?: string; err?: string };
-    const actorId = String(body.actorId ?? "").trim();
     const provider = String(body.provider ?? "").trim();
+    // 身份（2026-12-12）：归属从请求凭据裁决。token 缺失时的诊断留痕用
+    // 「裁决身份 or 自报值」——这只是日志，不参与任何数据归属。
+    const resolved = resolveRequestActor(request, { mode: "device" });
+    const actorId = resolved.ok ? resolved.actorId : String(body.actorId ?? "").trim();
     // 设备侧诊断（2026-10-14）：token 拿不到时客户端把 HMS 报错带上来落日志，
-    // 便于远程定位（无 token 不进注册表；放在 actorId 校验之前——未登录时
+    // 便于远程定位（无 token 不进注册表；放在身份校验之前——未登录时
     // actorId 可能为空，同样要留痕）
     if (!body.token?.trim()) {
       const errText = String(body.err ?? "token missing").slice(0, 300);
@@ -666,7 +850,9 @@ export function registerProactivityPipelineRoutes(
       }
       return { ok: false, logged: now - lastSeen >= PUSH_ERR_DEDUP_MS, error: "token missing (diag logged)" };
     }
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    if (!resolved.ok) {
+      return reply.code(resolved.status).send({ ok: false, code: resolved.code, error: "身份不足：注册推送 token 需要有效身份" });
+    }
     if (!ALLOWED_PUSH_PROVIDERS.has(provider)) {
       return reply.code(400).send({
         ok: false,
@@ -680,20 +866,39 @@ export function registerProactivityPipelineRoutes(
   /**
    * 原生后台心跳（2026-12-03）：Android 前台服务在 App 没打开时，用系统 API 读
    * 亮屏/锁屏/通话/勿扰/充电，直连 HTTP 上报。它不建立 WS，只回答「手机还在不在」。
-   * 鉴权：优先用已注册的 push token 比对（同一台设备注册过的 token）；
-   * 没有注册 token 的旧设备退化为无凭证心跳——它只能影响在场判断，拿不到任何数据。
+   *
+   * 鉴权（2026-12-12）：本路由在周界公开面白名单里（后台 isolate 没有设备 token），
+   * 所以**不能**用 `requireActor`。身份改为显式偏好：
+   *   1. 有裁决身份（App 在前台带 token 时）→ 用裁决身份；
+   *   2. 否则用 body.actorId，但**必须**附带与该 actor 已注册匹配的 push token。
+   * 匹配不上的请求只留痕、不写在场状态——它拿不到任何数据，也影响不了别人的判定。
    */
   app.post("/api/proactivity/phone-presence", async (request, reply) => {
     if (!deps.presence) return reply.code(503).send({ ok: false, error: "presence not wired" });
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const actorId = String(body.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const resolved = resolveRequestActor(request, { mode: "device" });
+    const claimedActor = String(body.actorId ?? "").trim();
+    if (!resolved.ok && !claimedActor) {
+      return reply.code(400).send({ ok: false, error: "actorId required" });
+    }
     if (pushService) {
-      const entries = pushService.listByActor(actorId);
+      const entries = pushService.listByActor(resolved.ok ? resolved.actorId : claimedActor);
       const token = String(body.pushToken ?? body.token ?? "").trim();
       if (entries.length > 0 && (!token || !entries.some((e) => e.token === token))) {
         return reply.code(401).send({ ok: false, error: "push token mismatch" });
       }
+    }
+    // 归属：有裁决身份就用它；没有则要求该 actor 确有注册的推送通道
+    // （即「这台设备确实登记在这个账号名下」），否则不写在场状态。
+    let actorId: string;
+    if (resolved.ok) {
+      actorId = resolved.actorId;
+    } else {
+      const entries = pushService?.listByActor(claimedActor) ?? [];
+      if (entries.length === 0) {
+        return reply.code(401).send({ ok: false, error: "需要设备凭据或已注册的推送 token" });
+      }
+      actorId = claimedActor;
     }
     const rawState =
       body.state && typeof body.state === "object"
@@ -709,11 +914,11 @@ export function registerProactivityPipelineRoutes(
     return { ok: true, actorId, online: true };
   });
 
-  app.delete("/api/proactivity/push/register", async (request) => {
+  app.delete("/api/proactivity/push/register", async (request, reply) => {
     if (!pushService) return { ok: false, error: "push service not wired" };
     const body = (request.body ?? {}) as { actorId?: string; provider?: string; token?: string };
-    const actorId = String(body.actorId ?? "").trim();
-    if (!actorId) return { ok: false, error: "actorId required" };
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const entries = pushService.unregister(actorId, String(body.provider ?? "").trim(), body.token?.trim() || undefined);
     return { ok: true, actorId, entries };
   });
@@ -734,9 +939,10 @@ export function registerProactivityPipelineRoutes(
 
   app.post("/api/proactivity/push/test", async (request, reply) => {
     if (!pushService) return reply.code(503).send({ ok: false, error: "push service not wired" });
-    const body = (request.body ?? {}) as { actorId?: string };
-    const actorId = String(body.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    // 身份（2026-12-12）：只能给自己发测试推送（body.actorId 不再参与）——
+    // 否则任何人都能对别人手机刷通知。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     if (!pushService.hasChannel(actorId)) {
       return reply.code(409).send({
         ok: false,
@@ -762,9 +968,9 @@ export function registerProactivityPipelineRoutes(
   //   若设备不在线，仲裁会改判 deferred——如实返回 verdict，不假装已送达。
   app.post("/api/proactivity/notify/test", async (request, reply) => {
     if (!pipeline) return reply.code(503).send({ ok: false, error: "pipeline not wired" });
-    const body = (request.body ?? {}) as { actorId?: string };
-    const actorId = String(body.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    // 身份（2026-12-12）：只能给自己投递自检通知。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const now = Date.now();
     const decision = pipeline.submitProposal({
       proposalId: `notify_test_${now.toString(36)}`,
@@ -804,17 +1010,19 @@ export function registerAutonomyRoutes(
 ): void {
   if (!deps.autonomySettings) return;
 
-  app.get("/api/autonomy", async (request) => {
-    const query = request.query as { userId?: string; sessionId?: string };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+  app.get("/api/autonomy", async (request, reply) => {
+    // 身份（2026-12-12）：从请求凭据裁决——自主级别与勿扰设置是账号级偏好，
+    // 裸传别人邮箱不能读，更不能改（改别人的勿扰 = 关掉别人的打扰保护）。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const settings = deps.autonomySettings!.get(actorId);
     return { ok: true, actorId, ...settings };
   });
 
   app.put("/api/autonomy", async (request, reply) => {
     const body = (request.body ?? {}) as { userId?: string; sessionId?: string; level?: number; dndUntil?: number };
-    const actorId = resolveActorId({ userId: body.userId ?? "", sessionId: body.sessionId ?? "" });
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     let settings: { level: number; dndUntil: number } = deps.autonomySettings!.get(actorId);
     if (body.level !== undefined) {
       const level = Number(body.level);

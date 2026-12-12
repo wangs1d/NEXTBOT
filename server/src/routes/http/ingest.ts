@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import type { IcsSubscriptionService } from "../../services/ics-subscription-service.js";
 import type { IngestService } from "../../services/ingest-service.js";
 import type { IngestPayload } from "../../services/ingest-types.js";
@@ -100,10 +100,8 @@ export function registerIngestRoutes(
         .send({ ok: false, message: "没有收到内容：text / fileBase64 / imageBase64 至少给一个" });
     }
 
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result = await ingestService.preview({
       actorId,
       sessionId: parsed.data.sessionId,
@@ -129,10 +127,8 @@ export function registerIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result = await ingestService.commit({
       actorId,
       draftId: parsed.data.draftId,
@@ -153,10 +149,8 @@ export function registerIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const { items, updatedAt } = ingestService.list(actorId);
     return { ok: true, actorId, updatedAt, count: items.length, items };
   });
@@ -169,10 +163,8 @@ export function registerIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result = await ingestService.remove({ actorId, keys: parsed.data.keys });
     return { ok: true, actorId, ...result };
   });
@@ -200,10 +192,8 @@ export function registerIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     // 订阅链接常带只读 token，属于账号私有数据：只列本账号名下的源
     return { ok: true, actorId, ...ics.status(actorId) };
   });
@@ -217,10 +207,8 @@ export function registerIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result = await ics.addFeed({
       name: parsed.data.name,
       url: parsed.data.url,
@@ -241,10 +229,8 @@ export function registerIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result = ics.removeFeed(parsed.data.name, actorId);
     if (!result.ok) {
       return reply.code(400).send({ ok: false, message: result.error });

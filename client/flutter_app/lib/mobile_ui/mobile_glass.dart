@@ -127,30 +127,3 @@ class MobileGlassBackdrop extends StatelessWidget {
     );
   }
 }
-
-/// 局部垫光：给一块区域加同样的竖向提亮（列表页滚动区之外用不到，
-/// 留作局部容器用）。没有形状——这也是它和旧径向版本的唯一区别。
-class MobileGlassHalo extends StatelessWidget {
-  const MobileGlassHalo({super.key, required this.dark});
-
-  final bool dark;
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: <Color>[
-              Colors.white.withValues(alpha: dark ? 0.05 : 0.45),
-              Colors.white.withValues(alpha: 0),
-            ],
-            stops: const <double>[0, 0.5],
-          ),
-        ),
-      ),
-    );
-  }
-}

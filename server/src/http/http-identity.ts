@@ -1,10 +1,14 @@
 /**
  * HTTP 侧身份裁决（与 WS 侧 `ws/session-identity.ts` 同一套规则）。
  *
- * 历史问题：WS 通道已经做成「账号身份必须由 token 证明」，但 HTTP 路由仍在
- * 53 处各自 `resolveActorId({ userId: query.userId, ... })`——任何人只要把
- * `?userId=` 换成别人的邮箱，就能读到别人的记忆、日程、钱包。HTTP 比 WS 更
- * 危险，因为它的入口多、参数多、没人盯着。
+ * 历史问题：WS 通道已经做成「账号身份必须由 token 证明」，但 HTTP 路由各自
+ * 从请求参数解析身份——任何人只要把 `?userId=` 换成别人的邮箱，就能读到别人的
+ * 记忆、日程、钱包。HTTP 比 WS 更危险，因为它的入口多、参数多、没人盯着。
+ *
+ * 现状（2026-12-12 完成）：路由不再自行解析身份，统一走
+ * `http/request-actor.ts` 的 `requireActor` / `actorOf`，只读本模块的裁决结果
+ * （由周界 hook 写入 `request.accessIdentity`）。「从 query/body 读身份」的
+ * 旧方式已删除。
  *
  * 本模块不碰 Fastify 对象，只做纯判定，便于单测穷举各种入口组合；真正的
  * 取 token / 改写 query & body 在 `routes/http/auth.ts` 的周界 hook 里做。

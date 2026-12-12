@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { requireActor } from "../../http/request-actor.js";
 import { getNightlyMemoryTaskService } from "../../services/nightly-memory-task-service.js";
 import { getDailyChatSyncService } from "../../services/daily-chat-sync-service.js";
 import type { ChatSyncRecord } from "../../services/daily-chat-sync-service.js";
@@ -165,7 +166,9 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
       });
     }
 
-    const actorId = request.query.actorId;
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 ?actorId=。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return syncService.getSyncStatus(actorId);
   });
 

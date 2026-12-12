@@ -118,18 +118,19 @@ test("状态板: 桥接——无 actorId 信号落 defaultActorId；onChange 回
 
 // ── 规则补充场景 ──
 
-test("映射规则: meeting_soon 60min 预告（social 档）与 15min alert 分档", async () => {
+test("映射规则: meeting_soon 硬规则已删除，日程预告交给 AgentPulse 材料", async () => {
+  // 用户 2026-12-12 拍板：不要硬规则模板句，只让 Prompt 引导 Agent。
+  // 规则表里不再有 meeting_soon；日程临近即使写进世界板，也不产任何事件。
+  assert.equal(
+    buildBoardRules().find((r) => r.id === "meeting_soon"),
+    undefined,
+    "meeting_soon 规则必须已从表中移除",
+  );
   const clock = new MockClock(Date.now());
   const { board, events, tick } = mkExecutor(clock, "meeting_soon");
-  board.ingest("u1", "obligations", "nextEvent", { title: "评审会", runAt: clock.t + 50 * 60_000, updatedAt: clock.t });
+  board.ingest("u1", "obligations", "nextEvent", { title: "去游泳", runAt: clock.t + 10 * 60_000, updatedAt: clock.t });
   await tick();
-  assert.equal(events.length, 1);
-  assert.equal(events[0].kind, "meeting_soon_early", "50min → 提前量档");
-  assert.equal(events[0].tier, "social");
-  // 60s 内重复 tick 不重发（规则内 announced 状态）
-  clock.advance(60_000);
-  await tick();
-  assert.equal(events.length, 1);
+  assert.equal(events.length, 0, "15min 内也不得再由硬规则产出预告事件");
 });
 
 test("映射规则: sleep_boundary —— 23 点屏幕活跃触发一次且带过期", async () => {

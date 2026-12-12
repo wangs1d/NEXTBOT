@@ -1,74 +1,63 @@
 /**
- * 飞猪 FlyAI 响应缓存（跨进程 / 跨端共享）
+ * 飞猪 FlyAI 响应缓存（**仅在当前对话内有效**，2026-12-12 用户定调）
  *
  * 背景：flyai CLI 没有批量命令、也没有常驻服务模式，每条命令都是一次独立进程 +
  * 一次 MCP streamable_http 会话（本机实测：城市景点榜 1.5s、城市酒店池 3.9s）。
- * 而一次规划里同一份数据会被反复问：候选卡、行程核价、住宿卡、订票比价。
- * 原来的缓存只在进程内（TTL 10~30 分钟），服务一重启、或手机端与电脑端分别
- * 规划，同一份榜单就要重新出网。
+ * 同一次规划里同一份数据会被反复问：候选卡、行程核价、住宿卡、订票比价。
  *
- * 这里做第二层缓存，落在 SQLite（跨进程/跨端/跨重启共享）：
- *   L1 进程内 Map（命中不碰磁盘）
- *   L2 data/flyai-cache.db（key = 命令 + 参数原文）
+ * 作用域边界（重要）：
+ *   - 只在**当前对话（chat 轮次/线程）**内复用，key 带会话标识；
+ *   - 不落盘、不跨进程、不跨重启，也不跨对话共享；
+ *   - 会话外（没有会话上下文，如后台任务/HTTP 直连）一律**不缓存**，每次实时问；
+ *   - TTL 到期即删（惰性清理），不做长期存储。
+ * 这样「同一次规划内不重复打接口」和「换个对话必拿最新数据」两件事都不冲突。
  *
- * TTL 按品类给，不搞一刀切：
- *   - 榜单/图文类（search-poi、keyword-search）：变化慢，6 小时
- *   - 价格/班次类（search-hotel、search-flight、search-train）：15 分钟
- *   - 其余 10 分钟
- * 只缓存 status=0 的成功信封；错误一律不缓存，下次仍走真实请求。
+ * TTL（会话内）：
+ *   - 酒店/机票/火车（价格、余票）：5 分钟
+ *   - 景点检索 search-poi（门票价/简介/官图同一份响应）：10 分钟
+ *   - 图文商品 keyword-search：30 分钟
+ *   - 空结果：最多 1 分钟（平台瞬时抽风不能被当成长时间事实）
  *
- * 关闭：FLYAI_CACHE=0；库路径：FLYAI_CACHE_DB（默认 getDataDir()/flyai-cache.db）。
+ * 关闭：FLYAI_CACHE=0；TTL 覆盖：FLYAI_CACHE_TTL_MS（毫秒）。
  */
 
-import path from "node:path";
-import { createRequire } from "node:module";
-import { mkdirSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 
-import { getDataDir } from "../../../config/data-dir.js";
-
-/**
- * 最小 SQLite 依赖面（node:sqlite 的 DatabaseSync 结构子集）。
- * 用运行时 require 而不是静态 import：老 Node 没有 node:sqlite 时只降级缓存，
- * 不能让整个报价链路跟着崩。
- */
-interface SqliteStatement {
-  get(...params: unknown[]): unknown;
-  run(...params: unknown[]): unknown;
-}
-interface SqliteConnection {
-  exec(sql: string): void;
-  prepare(sql: string): SqliteStatement;
-}
-
-interface CacheEntry {
+export interface FlyaiCacheEntry {
   stdout: string;
   expiresAt: number;
 }
 
-/** 进程内 L1（最多保留 MAX_MEMORY_ENTRIES 条，超出淘汰最早写入的）。 */
-const memory = new Map<string, CacheEntry>();
-const MAX_MEMORY_ENTRIES = 512;
-/** 单条响应上限：超过就不落库，避免一条大 JSON 把库撑爆。 */
-const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
-/** 落库行保留 7 天后清理（过期行本来就取不到，只是别让库无限长）。 */
-const PRUNE_AFTER_MS = 7 * 24 * 60 * 60_000;
-const PRUNE_INTERVAL_MS = 60 * 60_000;
-
 const TTL_BY_COMMAND: Record<string, number> = {
-  "search-poi": 6 * 60 * 60_000,
-  "keyword-search": 6 * 60 * 60_000,
-  "fliggy-fast-search": 6 * 60 * 60_000,
-  "search-hotel": 15 * 60_000,
-  "search-hotels": 15 * 60_000,
-  "search-flight": 15 * 60_000,
-  "search-train": 15 * 60_000,
+  "search-hotel": 5 * 60_000,
+  "search-hotels": 5 * 60_000,
+  "search-flight": 5 * 60_000,
+  "search-train": 5 * 60_000,
+  "search-poi": 10 * 60_000,
+  "keyword-search": 30 * 60_000,
+  "fliggy-fast-search": 30 * 60_000,
   "ai-search": 30 * 60_000,
 };
-const DEFAULT_TTL_MS = 10 * 60_000;
+const DEFAULT_TTL_MS = 5 * 60_000;
+/** 空结果最多留 1 分钟：瞬时抽风不能被当成「这段时间真的没票」。 */
+const EMPTY_RESULT_TTL_MS = 60_000;
+/** 进程内条目上限，超出淘汰最早写入的。 */
+const MAX_ENTRIES = 512;
 
-let db: SqliteConnection | null = null;
-let dbUnavailable = false;
-let lastPruneAt = 0;
+const cache = new Map<string, FlyaiCacheEntry>();
+
+// ── 会话作用域：缓存只在「当前对话」内可见 ──
+const sessionScope = new AsyncLocalStorage<string>();
+
+/** 在一次对话/轮次的处理链路上建立缓存作用域（key 建议：chat:<sessionId>）。 */
+export function runWithFlyaiSession<T>(sessionKey: string, fn: () => T): T {
+  return sessionScope.run(sessionKey, fn);
+}
+
+/** 当前对话标识；无上下文返回 undefined（此时不做任何缓存）。 */
+export function currentFlyaiSession(): string | undefined {
+  return sessionScope.getStore();
+}
 
 function cacheDisabled(): boolean {
   return process.env.FLYAI_CACHE === "0";
@@ -81,118 +70,72 @@ export function flyaiCacheTtlMs(args: string[]): number {
   return TTL_BY_COMMAND[args[0] ?? ""] ?? DEFAULT_TTL_MS;
 }
 
-function cacheKey(args: string[]): string {
+function cacheKey(session: string, args: string[]): string {
   // \u0001 不会出现在命令行参数里，用它拼键避免「a b|c」与「a|b c」撞键
-  return args.join("\u0001");
+  return `${session}\u0002${args.join("\u0001")}`;
 }
 
-function database(): SqliteConnection | null {
-  if (db) return db;
-  if (dbUnavailable || cacheDisabled()) return null;
+/** 响应里的真实条目数（0 = 平台没给数据，不是「真的没有」）。 */
+function itemCountOf(stdout: string): number {
   try {
-    // Node ≥22 内置 node:sqlite（与 travel-poi-db 同一引擎），不引原生依赖
-    const require = createRequire(import.meta.url);
-    const { DatabaseSync } = require("node:sqlite") as {
-      DatabaseSync: new (file: string) => SqliteConnection;
-    };
-    const file = process.env.FLYAI_CACHE_DB?.trim() || path.join(getDataDir(), "flyai-cache.db");
-    mkdirSync(path.dirname(file), { recursive: true });
-    const conn = new DatabaseSync(file);
-    conn.exec("PRAGMA journal_mode = WAL;");
-    conn.exec("PRAGMA busy_timeout = 2000;");
-    conn.exec(
-      `CREATE TABLE IF NOT EXISTS flyai_cache (
-         key TEXT PRIMARY KEY,
-         stdout TEXT NOT NULL,
-         created_at INTEGER NOT NULL
-       );`,
-    );
-    conn.exec("CREATE INDEX IF NOT EXISTS idx_flyai_cache_created ON flyai_cache(created_at);");
-    db = conn;
-    return db;
-  } catch (err) {
-    dbUnavailable = true;
-    console.warn(
-      `[flyai] 响应缓存库不可用，降级为进程内缓存: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return null;
+    const envelope = JSON.parse(stdout) as { data?: { itemList?: unknown } | null };
+    const list = envelope?.data?.itemList;
+    return Array.isArray(list) ? list.length : 0;
+  } catch {
+    return 0;
   }
 }
 
-function rememberInMemory(key: string, stdout: string, expiresAt: number): void {
-  if (memory.size >= MAX_MEMORY_ENTRIES) {
-    const oldest = memory.keys().next();
-    if (!oldest.done) memory.delete(oldest.value);
+function pruneIfDue(now: number): void {
+  if (cache.size <= MAX_ENTRIES) return;
+  for (const [key, entry] of cache) {
+    if (entry.expiresAt <= now) cache.delete(key);
   }
-  memory.set(key, { stdout, expiresAt });
+  // 仍然超限：按插入顺序淘汰，直到回到上限内
+  while (cache.size > MAX_ENTRIES) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
 }
 
-/** 读缓存；未命中/已过期返回 null（过期行留给定期清理，不在读路径上做写）。 */
+/** 读缓存；无会话上下文/未命中/已过期一律返回 null。 */
 export function readCachedFlyaiStdout(args: string[]): string | null {
   if (cacheDisabled()) return null;
-  const key = cacheKey(args);
+  const session = sessionScope.getStore();
+  if (!session) return null;
+  const key = cacheKey(session, args);
   const now = Date.now();
-  const hit = memory.get(key);
-  if (hit) {
-    if (hit.expiresAt > now) return hit.stdout;
-    memory.delete(key);
-  }
-  const conn = database();
-  if (!conn) return null;
-  try {
-    const row = conn
-      .prepare("SELECT stdout, created_at FROM flyai_cache WHERE key = ?")
-      .get(key) as { stdout: string; created_at: number } | undefined;
-    if (!row) return null;
-    const expiresAt = row.created_at + flyaiCacheTtlMs(args);
-    if (expiresAt <= now) return null;
-    rememberInMemory(key, row.stdout, expiresAt);
-    return row.stdout;
-  } catch {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= now) {
+    cache.delete(key);
     return null;
   }
+  return hit.stdout;
 }
 
-/** 写缓存（L1 + L2）。落库失败不影响主链路，内存层仍然生效。 */
+/** 写缓存（仅会话内）。 */
 export function writeCachedFlyaiStdout(args: string[], stdout: string): void {
   if (cacheDisabled() || !stdout) return;
-  if (Buffer.byteLength(stdout, "utf-8") > MAX_STDOUT_BYTES) return;
-  const key = cacheKey(args);
-  rememberInMemory(key, stdout, Date.now() + flyaiCacheTtlMs(args));
-  const conn = database();
-  if (!conn) return;
-  try {
-    conn
-      .prepare(
-        `INSERT INTO flyai_cache (key, stdout, created_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET stdout = excluded.stdout, created_at = excluded.created_at`,
-      )
-      .run(key, stdout, Date.now());
-    pruneIfDue(conn);
-  } catch {
-    /* 落库失败忽略：缓存是加速手段，不能影响查询结果 */
-  }
-}
-
-function pruneIfDue(conn: SqliteConnection): void {
+  const session = sessionScope.getStore();
+  if (!session) return;
+  const baseTtl = flyaiCacheTtlMs(args);
+  const ttl = itemCountOf(stdout) > 0 ? baseTtl : Math.min(baseTtl, EMPTY_RESULT_TTL_MS);
   const now = Date.now();
-  if (now - lastPruneAt < PRUNE_INTERVAL_MS) return;
-  lastPruneAt = now;
-  try {
-    conn.prepare("DELETE FROM flyai_cache WHERE created_at < ?").run(now - PRUNE_AFTER_MS);
-  } catch {
-    /* 清理失败忽略 */
-  }
+  cache.set(cacheKey(session, args), { stdout, expiresAt: now + ttl });
+  pruneIfDue(now);
 }
 
-/** 测试/运维用：清空两层缓存。 */
+/** 测试/运维用：清空当前进程内的会话缓存。 */
 export function clearFlyaiResponseCache(): void {
-  memory.clear();
-  const conn = database();
-  if (!conn) return;
-  try {
-    conn.prepare("DELETE FROM flyai_cache").run();
-  } catch {
-    /* 忽略 */
+  cache.clear();
+}
+
+/** 结束会话时的显式清理（按会话前缀删，避免长对话把内存留到进程结束）。 */
+export function dropFlyaiSessionCache(sessionKey: string): void {
+  const prefix = `${sessionKey}\u0002`;
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) cache.delete(key);
   }
 }

@@ -86,7 +86,8 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
     value: _isRingStage(widget.state.phase) ? 1 : 0,
   );
 
-  /// 环刚制造出来时的一次淡入，避免从无到有地"跳"出来。
+  /// 环刚制造出来时的一次淡入，避免从无到有地"跳"出来。挂载时环已经在
+  /// 屏幕上（例如热重载、页面重建）就从 1 开始，否则环会一直是透明的。
   late final AnimationController _appear = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 160),
@@ -112,6 +113,9 @@ class _CameraGuidanceOverlayState extends State<CameraGuidanceOverlay>
       _appear.forward(from: 0);
     } else if (!hasRing && hadRing) {
       _appear.value = 0;
+    } else if (hasRing && _appear.value < 0.01) {
+      // 兜底：环在，但淡入控制器还停在 0（首帧检测晚于 ok 阶段切换）。
+      _appear.value = 1;
     }
     final bool wasOn = _isRingStage(oldWidget.state.phase);
     final bool on = _isRingStage(widget.state.phase);

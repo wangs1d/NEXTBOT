@@ -11,7 +11,7 @@
 // 校验为手动白名单（与 catalog.ts 一致，本仓库 HTTP 层未统一挂 schema 校验）。
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import type { ApprovalInboxService, ApprovalSource } from "../../services/approval-inbox-service.js";
 
 const APPROVAL_DECISIONS: ReadonlySet<string> = new Set(["approve", "decline"]);
@@ -25,9 +25,10 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
   const { approvalInboxService } = deps;
 
   /** GET /api/approvals：收件箱快照（待确认 + 主动动态） */
-  app.get("/api/approvals", async (request) => {
-    const query = request.query as { userId?: string; sessionId?: string };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+  app.get("/api/approvals", async (request, reply) => {
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const snapshot = await approvalInboxService.list(actorId);
     return {
       ok: true,
@@ -40,9 +41,10 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
   /** POST /api/approvals/resolve：批准 / 拒绝一条花钱类待确认 */
   app.post("/api/approvals/resolve", async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
-    const userId = typeof body.userId === "string" ? body.userId.trim() : "";
-    const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-    const actorId = resolveActorId({ userId, sessionId });
+    // 身份（2026-12-12）：批准/拒绝 = 花钱放行，归属必须是裁决身份——
+    // 否则裸传别人邮箱就能替别人批准付款。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const source = typeof body.source === "string" ? body.source.trim() : "";
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const decision = typeof body.decision === "string" ? body.decision.trim() : "";

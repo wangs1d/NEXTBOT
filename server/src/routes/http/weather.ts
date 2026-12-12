@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import {
   weatherCurrentQuerySchema,
   weatherLinkTaskBodySchema,
@@ -29,8 +29,10 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { sessionId, userId, taskId } = parsed.data;
-    const actorId = resolveActorId({ userId, sessionId });
+    const { taskId } = parsed.data;
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 body 自报值。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const task = scheduleTaskService.getTask(taskId);
     if (!task || task.sessionId !== actorId || task.kind !== "weather_brief") {
       return reply.code(400).send({ ok: false, message: "任务不存在或类型不是天气简报" });
@@ -90,7 +92,8 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const key = resolveActorId({ userId: parsed.data.userId, sessionId: parsed.data.sessionId });
+    const key = requireActor(request, reply, { mode: "device" });
+    if (!key) return;
     const prefs = weatherPrefsService.get(key);
     return { ok: true, prefs: prefs ?? null };
   });
@@ -101,8 +104,9 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const body = parsed.data;
-    // 存储键按用户（偏好属于人，不属于某个对话线程）
-    const ownerId = resolveActorId({ userId: body.userId, sessionId: body.sessionId });
+    // 存储键按用户（偏好属于人，不属于某个对话线程）；身份从凭据裁决。
+    const ownerId = requireActor(request, reply, { mode: "device" });
+    if (!ownerId) return;
     // 客户端没给时区就存空（取数时按坐标推导），不写死 Asia/Shanghai 冒充用户所在时区
     const tz = body.timezone?.trim() ?? "";
     const prev = weatherPrefsService.get(ownerId);

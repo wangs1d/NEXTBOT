@@ -285,6 +285,47 @@ export class SubscriptionAuditService {
     return this.deps.financeDeepService.getDataRoot();
   }
 
+  /** 删除墓碑文件：用户左滑删掉的商户名（归一化后），挡住自动扫描重新识别。 */
+  private deletedFile(actorId: string): string {
+    return join(this.dataRoot(), actorId, "subscriptions-deleted.json");
+  }
+
+  /** 内存态墓碑缓存：actorId → 归一化商户名集合 */
+  private readonly deletedStores = new Map<string, Set<string>>();
+
+  private async loadDeletedMerchants(actorId: string): Promise<Set<string>> {
+    const cached = this.deletedStores.get(actorId);
+    // 连空集也缓存（三态：undefined=未加载），否则每次都白读一次盘
+    if (cached) return cached;
+    let merchants: string[] = [];
+    try {
+      const raw = await readFile(this.deletedFile(actorId), "utf8");
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        merchants = parsed.filter((v): v is string => typeof v === "string" && v.trim() !== "");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes("ENOENT")) {
+        console.error(`[SubscriptionAudit] load tombstones ${actorId} failed:`, error);
+      }
+    }
+    const set = new Set(merchants.map((m) => normalizeMerchant(m)).filter((m) => m !== ""));
+    this.deletedStores.set(actorId, set);
+    return set;
+  }
+
+  private async saveDeletedMerchants(actorId: string, merchants: Set<string>): Promise<void> {
+    this.deletedStores.set(actorId, merchants);
+    const dir = join(this.dataRoot(), actorId);
+    try {
+      await mkdir(dir, { recursive: true });
+      await writeFile(this.deletedFile(actorId), JSON.stringify([...merchants], null, 2), "utf8");
+    } catch (error) {
+      console.error(`[SubscriptionAudit] save tombstones ${actorId} failed:`, error);
+    }
+  }
+
   private normalizeRecords(input: unknown[]): SubscriptionRecord[] {
     return input
       .filter((item) => item && typeof item === "object")
@@ -359,6 +400,8 @@ export class SubscriptionAuditService {
         .filter((r) => r.status === "confirmed" || r.status === "cancelled" || r.status === "ignored")
         .map((r) => normalizeMerchant(r.merchant)),
     );
+    // 用户左滑删过的商户也算「已定案」：账本里的规律扣款还在，但别再拉回来
+    for (const m of await this.loadDeletedMerchants(actorId)) settledMerchants.add(m);
 
     // 按归一化商户分组（仅支出且带商户名的交易）；display 保留原始名供展示
     const groups = new Map<
@@ -501,6 +544,13 @@ export class SubscriptionAuditService {
     if (input.lastChargedAt) record.lastChargedAt = input.lastChargedAt;
     record.updatedAt = nowIso;
     await this.saveRecords(actorId, records);
+    // 用户重新登记了这个商户 → 解除删除墓碑（别再拦着自动扫描）。
+    // 用 finalKey：只带 subscriptionId 的确认在这里才拿到商户名。
+    const finalKey = normalizeMerchant(finalMerchant);
+    if (finalKey) {
+      const blocked = await this.loadDeletedMerchants(actorId);
+      if (blocked.delete(finalKey)) await this.saveDeletedMerchants(actorId, blocked);
+    }
     return record;
   }
 
@@ -543,6 +593,55 @@ export class SubscriptionAuditService {
     const removed = records.length - kept.length;
     if (removed > 0) await this.saveRecords(actorId, kept);
     return removed;
+  }
+
+  /**
+   * 单条彻底删除（订阅管理页左滑删除，2026-12-12）。
+   *
+   * 与 [removeBatch] 同一口径：物理删除，不进省钱统计（cancelled 只留给真退订）。
+   * 与「已退订 / 不是订阅」的区别：那两者是软状态，记录还在、还会继续占位；
+   * 这里是用户明确要求「这条数据别留了」。
+   *
+   * 删除后该商户的归一化名进墓碑（`subscriptions-deleted.json`）——否则下一轮
+   * refreshCandidates / scan-phone / scan-mail 会按账本规律重新识别出同一条，
+   * 用户会看到「删了又冒出来」。墓碑在重新确认同商户订阅（[confirmSubscription]）
+   * 时解除。
+   *
+   * @returns 被删的记录；id 不存在时 null
+   */
+  async removeSubscription(
+    actorId: string,
+    subscriptionId: string,
+  ): Promise<SubscriptionRecord | null> {
+    const id = String(subscriptionId ?? "").trim();
+    if (!id) return null;
+    const records = await this.loadRecords(actorId);
+    const index = records.findIndex((r) => r.id === id);
+    if (index < 0) return null;
+    const [removed] = records.splice(index, 1);
+    const blocked = await this.loadDeletedMerchants(actorId);
+    const key = normalizeMerchant(removed.merchant);
+    if (key) {
+      blocked.add(key);
+      await this.saveDeletedMerchants(actorId, blocked);
+    }
+    await this.saveRecords(actorId, records);
+    return removed;
+  }
+
+  /**
+   * 该商户是否被用户删除过（扫描类导入前先问一句，别再把它塞回台账）。
+   * 供邮箱/手机扫描服务在落库前过滤。
+   */
+  async isMerchantDeleted(actorId: string, merchant: string): Promise<boolean> {
+    const key = normalizeMerchant(String(merchant ?? ""));
+    if (!key) return false;
+    return (await this.loadDeletedMerchants(actorId)).has(key);
+  }
+
+  /** 批量版 [isMerchantDeleted]：一次读盘，扫描循环里用这个。 */
+  async getDeletedMerchants(actorId: string): Promise<Set<string>> {
+    return new Set(await this.loadDeletedMerchants(actorId));
   }
 
   /** 更新状态 / 使用记录。 */

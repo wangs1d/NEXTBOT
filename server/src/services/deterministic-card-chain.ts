@@ -431,7 +431,9 @@ export function applyDeterministicCards(input: DeterministicCardChainInput): {
     },
     "cards-only",
   );
-  let text = attachTravelBriefCard(rendered.text, input.travelResult, input.actorId);
+  // 简报卡（travel_brief）已于 2026-12-12 按用户定稿删除：行程卡直接收尾，
+  // 不再附「行程速览」。attachTravelBriefCard 保留导出仅为兼容旧测试。
+  let text = rendered.text;
   text = attachTravelHotelSelectCard(text, input.hotelSelectCard);
   return { text, cards: collectCardPayloads(text) };
 }

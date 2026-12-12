@@ -1,6 +1,6 @@
 import "dart:async" show Timer, unawaited;
 import "dart:convert";
-import "dart:io" show File, Platform, Process;
+import "dart:io" show Directory, File, Platform, Process;
 import "dart:math" as math;
 import "dart:typed_data" show ByteData;
 import "dart:ui" as ui show Image, ImageByteFormat;
@@ -20,11 +20,15 @@ import "package:http/http.dart" as http;
 import "../../core/services/nb_http.dart";
 
 import "../../core/config/api_config.dart";
+import "../../core/services/gallery_saver.dart";
 import "../../core/theme/app_theme.dart";
+import "../../core/utils/agent_result_parser.dart";
 import "../../core/utils/link_utils.dart";
 import "../../widgets/app_window_titlebar.dart";
 import "media_disk_cache.dart";
 import "travel_image_warmer.dart";
+import "travel_guide_select_card.dart";
+import "travel_hotel_select_card.dart";
 import "travel_plan_mobile_page.dart";
 import "travel_seed_place_card.dart";
 import "travel_plan_models.dart";
@@ -1717,6 +1721,120 @@ class _ChoiceCardData {
   final Map<String, _ChoiceInferData> infer;
 }
 
+/// 交通选择卡报价行（2026-12-12 定稿）：服务端飞猪实价，amount=null 标「待核价」。
+class _TransportOptionData {
+  _TransportOptionData({
+    required this.mode,
+    required this.amount,
+    this.no = "",
+    this.carrier = "",
+    this.seat = "",
+    this.depart = "",
+    this.arrive = "",
+    this.durationMin,
+    this.note = "",
+  });
+
+  factory _TransportOptionData.fromJson(Map<String, dynamic> json) {
+    return _TransportOptionData(
+      mode: json["mode"]?.toString() == "flight" ? "flight" : "train",
+      no: json["no"]?.toString() ?? "",
+      carrier: json["carrier"]?.toString() ?? "",
+      seat: json["seat"]?.toString() ?? "",
+      depart: json["depart"]?.toString() ?? "",
+      arrive: json["arrive"]?.toString() ?? "",
+      durationMin: (json["durationMin"] as num?)?.toInt(),
+      amount: json["amount"] is num ? (json["amount"] as num).toDouble() : null,
+      note: json["note"]?.toString() ?? "",
+    );
+  }
+
+  final String mode; // "train" | "flight"
+  final String no;
+  final String carrier;
+  final String seat;
+  final String depart;
+  final String arrive;
+  final int? durationMin;
+  final double? amount;
+  final String note;
+
+  String get modeLabel => mode == "flight" ? "机票" : "火车";
+}
+
+/// 交通选择卡（规划流独立气泡）：radio 单选 + 确认，数据来自飞猪实价。
+class _TransportCardData {
+  _TransportCardData({
+    required this.title,
+    required this.stage,
+    required this.origin,
+    required this.destination,
+    required this.dateLabel,
+    required this.options,
+  });
+
+  factory _TransportCardData.fromJson(Map<String, dynamic> json) {
+    return _TransportCardData(
+      title: json["title"]?.toString() ?? "",
+      stage: json["stage"]?.toString() ?? "",
+      origin: json["origin"]?.toString() ?? "",
+      destination: json["destination"]?.toString() ?? "",
+      dateLabel: json["dateLabel"]?.toString() ?? "",
+      options: <_TransportOptionData>[
+        for (final dynamic o
+            in (json["options"] as List<dynamic>? ?? const <dynamic>[]))
+          if (o is Map<String, dynamic>) _TransportOptionData.fromJson(o),
+      ],
+    );
+  }
+
+  final String title;
+  final String stage;
+  final String origin;
+  final String destination;
+  final String dateLabel;
+  final List<_TransportOptionData> options;
+}
+
+/// 住宿选择卡（规划流）：payload 与 chat 卡 travel_hotel_select 同构，
+/// 复用 TravelHotelSelectCard 渲染，「详情」入口直接进飞猪数据整页。
+class _HotelCardData {
+  _HotelCardData({required this.title, required this.payload});
+
+  factory _HotelCardData.fromJson(Map<String, dynamic> json) {
+    return _HotelCardData(
+      title: json["title"]?.toString() ?? "",
+      payload: json["payload"] is Map<String, dynamic>
+          ? json["payload"] as Map<String, dynamic>
+          : const <String, dynamic>{},
+    );
+  }
+
+  final String title;
+  final Map<String, dynamic> payload;
+
+  /// chat 卡组件所需的 AgentResultData（cardType + extra.hotelSelect）。
+  AgentResultData toAgentResult() {
+    return AgentResultData(
+      title: (payload["title"] ?? title).toString(),
+      footer: payload["footer"]?.toString() ?? "",
+      cardType: payload["cardType"]?.toString() ?? "travel_hotel_select",
+      extra: payload["extra"] is Map<String, dynamic>
+          ? payload["extra"] as Map<String, dynamic>
+          : null,
+      items: <AgentResultItem>[
+        for (final dynamic it
+            in (payload["items"] as List<dynamic>? ?? const <dynamic>[]))
+          if (it is Map<String, dynamic>)
+            AgentResultItem(
+              type: it["type"]?.toString() ?? "num",
+              text: it["text"]?.toString() ?? "",
+            ),
+      ],
+    );
+  }
+}
+
 /// 卡面指标胶囊：label 是服务端算好的成品文案，source 是这条数的出处。
 /// 客户端原样渲染，不做任何换算或补数。
 class _GuideMetricData {
@@ -2246,12 +2364,15 @@ class _DossierData {
 }
 
 /// 对话流条目。
+/// 2026-12-12：choice/wishlist 询问卡删除（追问改文字），新增 transport/hotel。
 enum _FlowKind {
   user,
   say,
   choice,
   guide,
   wishlist,
+  transport,
+  hotel,
   typing,
   budget,
   draft,
@@ -2265,6 +2386,8 @@ class _FlowItem {
     this.choice,
     this.guide,
     this.wishlist,
+    this.transport,
+    this.hotel,
     this.budget,
     this.draft,
   });
@@ -2277,6 +2400,10 @@ class _FlowItem {
       _FlowItem._(_FlowKind.guide, guide: data);
   factory _FlowItem.wishlist(_WishlistCardData data) =>
       _FlowItem._(_FlowKind.wishlist, wishlist: data);
+  factory _FlowItem.transport(_TransportCardData data) =>
+      _FlowItem._(_FlowKind.transport, transport: data);
+  factory _FlowItem.hotel(_HotelCardData data) =>
+      _FlowItem._(_FlowKind.hotel, hotel: data);
   factory _FlowItem.typing() => _FlowItem._(_FlowKind.typing);
   factory _FlowItem.budget(_BudgetData data) =>
       _FlowItem._(_FlowKind.budget, budget: data);
@@ -2292,6 +2419,8 @@ class _FlowItem {
   final _ChoiceCardData? choice;
   final _GuideCardData? guide;
   final _WishlistCardData? wishlist;
+  final _TransportCardData? transport;
+  final _HotelCardData? hotel;
   final _BudgetData? budget;
   final _DraftData? draft;
 }
@@ -2439,12 +2568,12 @@ class _TurnResult {
       cards: <Object>[
         for (final dynamic c in (json["cards"] as List<dynamic>? ?? const <dynamic>[]))
           if (c is Map<String, dynamic>)
-            if (c["type"] == "choice")
-              _ChoiceCardData.fromJson(c)
-            else if (c["type"] == "guide")
+            if (c["type"] == "guide")
               _GuideCardData.fromJson(c)
-            else if (c["type"] == "wishlist")
-              _WishlistCardData.fromJson(c),
+            else if (c["type"] == "transport")
+              _TransportCardData.fromJson(c)
+            else if (c["type"] == "hotel")
+              _HotelCardData.fromJson(c),
       ],
       budget: json["budget"] is Map<String, dynamic>
           ? _BudgetData.fromJson(json["budget"] as Map<String, dynamic>)
@@ -5667,8 +5796,10 @@ class _DraftDetailCard extends StatelessWidget {
           Divider(height: 1, color: cs.outline.withValues(alpha: 0.14)),
           const SizedBox(height: 6),
           TextButton.icon(
+            // 2026-12-12 定稿：存图分享一键直存相册，无预览/分享中间步骤
+            // （桌面端无系统相册，维持选目录落盘的预览对话框）。
             onPressed: () =>
-                unawaited(_showTravelPlanTextSheet(context, draft: draft)),
+                unawaited(_saveTravelPlanImageDirect(context, draft: draft)),
             style: TextButton.styleFrom(
               foregroundColor: colors.text2,
               padding:
@@ -5677,7 +5808,7 @@ class _DraftDetailCard extends StatelessWidget {
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
             icon: const Icon(Icons.ios_share, size: 13.5),
-            label: const Text("文字版 · 存图分享",
+            label: const Text("存图分享 · 直接进相册",
                 style:
                     TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
           ),

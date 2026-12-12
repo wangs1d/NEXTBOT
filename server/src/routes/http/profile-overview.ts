@@ -15,7 +15,7 @@
 // 本接口不提供任何写路径。
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireAccountActor } from "../../http/request-actor.js";
 import { getPresenceFootprintStore } from "../../rhythm/presence-footprint-store.js";
 import type { AuditEntry } from "../../proactivity/audit-timeline.js";
 import type { GoalRecord } from "../../proactivity/goal-board.js";
@@ -923,18 +923,17 @@ export function registerProfileOverviewRoutes(
   app: FastifyInstance,
   deps: ProfileOverviewRouteDeps,
 ): void {
-  app.get("/api/profile/overview", async (request) => {
+  app.get("/api/profile/overview", async (request, reply) => {
     const q = request.query as {
       userId?: string;
       sessionId?: string;
       actorId?: string;
       days?: string;
     };
-    // 身份一律取周界裁决后的结果（auth hook 已把 query.userId 钉死成本人）
-    const actorId = resolveActorId({
-      userId: q.userId ?? request.accessIdentity?.actorId,
-      sessionId: q.sessionId ?? "",
-    });
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值——
+    // 画像总览涵盖事实/理解/生活模型，是账号级隐私面。
+    const actorId = requireAccountActor(request, reply);
+    if (!actorId) return;
     const recentDays = Math.max(1, Math.min(30, Number.parseInt(q.days ?? "7", 10) || 7));
     const now = Date.now();
 

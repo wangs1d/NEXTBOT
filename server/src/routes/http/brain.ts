@@ -1,5 +1,6 @@
 // Agent Brain Center —— HTTP 路由
 import type { FastifyInstance } from "fastify";
+import { requireActor } from "../../http/request-actor.js";
 import type { HttpRouteDeps } from "./types.js";
 import type {
   BrainSignalInput,
@@ -10,26 +11,33 @@ import type {
 import type { MemoryFeedbackOutcome } from "../../brain/memory-strength-model.js";
 
 /**
- * `body.actorId` 会被周界 hook 钉成裁决身份（防冒充）。调试/运维需要指定
- * 别的 actor 时，用显式业务字段 `targetActorId`——它不参与身份裁决，只是
- * 这些内部接口的执行目标。请求本身仍须过 token/周界。
+ * Brain 内部接口的 actor 解析（2026-12-12 收紧）。
+ *
+ * 原来的口径是「`body.actorId` 会被周界 hook 钉成裁决身份」，也就是安全依赖
+ * 外部的 query/body 改写。现在身份由 `requireActor` 单独取（见各路由），
+ * 这里只保留**显式运维字段** `targetActorId`：
+ *   - 普通登录账号传入的 `targetActorId` 被忽略（只能操作自己）；
+ *   - 只有 `INSTANCE_TARGET_ACTOR=1` 的运维部署才认它（内部推理/压测）。
+ * `body.actorId` 一律不再参与——它曾经是「没传 targetActorId 时的兜底」，
+ * 等于给冒充留了一个口子。
  */
-function requestedActor(body: Record<string, unknown>): string {
-  return String(body.targetActorId ?? body.actorId ?? "").trim();
+function requestedActor(body: Record<string, unknown>, actorId: string): string {
+  const target = String(body.targetActorId ?? "").trim();
+  if (target && process.env.INSTANCE_TARGET_ACTOR === "1") return target;
+  return actorId;
 }
 
-function optionalRequestedActor(body: Record<string, unknown>): string | undefined {
-  const raw = body.targetActorId ?? body.actorId;
-  return raw != null ? String(raw) : undefined;
+function optionalRequestedActor(body: Record<string, unknown>, actorId: string): string {
+  return requestedActor(body, actorId);
 }
 
 /**
  * 从请求体构建 Brain 信号输入（用于 /brain/proactive/test）。
  * 校验必填字段，组装为 BrainSignalInput。
  */
-function buildSignal(body: Record<string, unknown>): BrainSignalInput {
-  const actorId = requestedActor(body);
-  if (!actorId) throw new Error("actorId is required");
+function buildSignal(body: Record<string, unknown>, actorId: string): BrainSignalInput {
+  const resolved = requestedActor(body, actorId);
+  if (!resolved) throw new Error("actorId is required");
   const kind = String(body.kind ?? "").trim();
   if (!kind) throw new Error("kind is required");
   const title = String(body.title ?? "").trim();
@@ -43,7 +51,7 @@ function buildSignal(body: Record<string, unknown>): BrainSignalInput {
     body.metadata && typeof body.metadata === "object"
       ? (body.metadata as Record<string, unknown>)
       : undefined;
-  return { actorId, kind, title, summary, importance, metadata };
+  return { actorId: resolved, kind, title, summary, importance, metadata };
 }
 
 /**
@@ -107,7 +115,10 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
       if (!deps.brainCenter) {
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
-      const signal = buildSignal((request.body ?? {}) as Record<string, unknown>);
+      const signal = buildSignal(
+        (request.body ?? {}) as Record<string, unknown>,
+        requireActor(request, reply, { mode: "device" }) ?? "",
+      );
       const decision = await deps.brainCenter.decide(signal);
       return reply.send({ ok: true, decision });
     } catch (error) {
@@ -151,8 +162,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
       const body = (request.body ?? {}) as Record<string, unknown>;
-      const actorId = requestedActor(body);
-      if (!actorId) throw new Error("actorId is required");
+      const actorId = requestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const itemBody = body.item as
         | {
             content?: string;
@@ -191,8 +202,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
       const body = (request.body ?? {}) as Record<string, unknown>;
-      const actorId = requestedActor(body);
-      if (!actorId) throw new Error("actorId is required");
+      const actorId = requestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const query = String(body.query ?? "").trim();
       if (!query) throw new Error("query is required");
       const domain = body.domain as MemoryDomainKind | undefined;
@@ -212,8 +223,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
       const body = (request.body ?? {}) as Record<string, unknown>;
-      const actorId = requestedActor(body);
-      if (!actorId) throw new Error("actorId is required");
+      const actorId = requestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const content = String(body.content ?? "").trim();
       if (!content) throw new Error("content is required");
       const outcome = String(body.outcome ?? "").trim() as MemoryFeedbackOutcome;
@@ -235,8 +246,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
       const body = (request.body ?? {}) as Record<string, unknown>;
-      const actorId = requestedActor(body);
-      if (!actorId) throw new Error("actorId is required");
+      const actorId = requestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const result = deps.brainCenter.diagnoseContinuity(actorId);
       return reply.send({ ok: true, result });
     } catch (error) {
@@ -260,7 +271,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
         body.data && typeof body.data === "object"
           ? (body.data as Record<string, unknown>)
           : {};
-      const actorId = optionalRequestedActor(body);
+      const actorId = optionalRequestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const source = body.source != null ? String(body.source) : undefined;
       const result = deps.brainCenter.fire(type, data, { actorId, source });
       if (result.error) {
@@ -343,7 +355,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
       const body = (request.body ?? {}) as Record<string, unknown>;
       const goal = String(body.goal ?? "").trim();
       if (!goal) throw new Error("goal is required");
-      const actorId = optionalRequestedActor(body);
+      const actorId = optionalRequestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const maxSteps = body.maxSteps != null ? Number(body.maxSteps) : undefined;
       const result = await deps.brainCenter.plan(goal, { actorId, maxSteps });
       return reply.send({ ok: true, result });
@@ -362,7 +375,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
       const body = (request.body ?? {}) as Record<string, unknown>;
       const userMessage = String(body.userMessage ?? "").trim();
       if (!userMessage) throw new Error("userMessage is required");
-      const actorId = optionalRequestedActor(body);
+      const actorId = optionalRequestedActor(body, requireActor(request, reply, { mode: "device" }) ?? "");
+      if (!actorId) return;
       const result = deps.brainCenter.routeSystem(userMessage, { actorId });
       return reply.send({ ok: true, result });
     } catch (error) {

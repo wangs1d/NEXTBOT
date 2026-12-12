@@ -23,6 +23,8 @@ import "mobile_capabilities_page.dart";
 import "mobile_chat_controller.dart";
 import "mobile_chat_page.dart";
 import "mobile_dynamics_page.dart";
+// 【目标页暂隐藏 2026-12-12】先不上线，恢复时反注释本行
+// import "mobile_goal_mode_page.dart";
 import "mobile_library_page.dart";
 import "mobile_line_icons.dart";
 import "mobile_profile_page.dart";
@@ -38,16 +40,22 @@ import "startup_media_prefetch.dart";
 /// （ShareIntakeStore → ShareIntakeService.take）交到 Dart，这里只回答一件事：
 /// **这个路由值该落到主壳哪个 tab**。纯映射、无副作用，所以能单测。
 ///
-/// 刻意不新建路由名/页面：App 只有主壳那 4 个 tab，账单与待取件本来就是动态页里
-/// 的两个区块（`MobileDynamicsPage` 同屏上下排布，没有分节锚点），所以 bill 与
-/// parcel 都落 tab 2 —— 与 PRD 里「账单/快递区块」是同一屏。
+/// 刻意不新建路由名/页面：账单与待取件本来就是动态页里的两个区块
+/// （`MobileDynamicsPage` 同屏上下排布，没有分节锚点），所以 bill 与 parcel
+/// 都落动态 tab —— 与 PRD 里「账单/快递区块」是同一屏。
 /// note 不在表里：它是「记一下」，弹半屏速记卡，走 entry 那条队，不该切页。
 class WidgetNav {
   WidgetNav._();
 
+  /// ⚠️ 与 `MobileHomePage` 的 IndexedStack 顺序严格对齐：
+  /// 0 对话 / 1 日程 / 2 动态 / 3 资料库。
+  /// 【目标页暂隐藏 2026-12-12】原顺序为 0 对话 / 1 日程 / 2 动态 / 3 目标 / 4 资料库，
+  /// 恢复时改回 `tabLibrary = 4` 并反注释 `tabGoal = 3`、各处【目标页暂隐藏】标记。
+  /// 改顺序必须同步改这里与 `MobileLineIconKind.values`，否则小组件深链会落到隔壁页。
   static const int tabChat = 0;
   static const int tabSchedule = 1;
   static const int tabDynamics = 2;
+  // 【目标页暂隐藏 2026-12-12】static const int tabGoal = 3;
   static const int tabLibrary = 3;
 
   /// 路由值 → tab 下标；不在表里的（含 note / 空 / 未来新值）一律返回 null，
@@ -65,6 +73,10 @@ class WidgetNav {
       case "parcel":
         // 4×2 的「今天到期」「待取件」两行：动态页的账单区块 / 快递区块
         return tabDynamics;
+      case "goal":
+        // 【目标页暂隐藏 2026-12-12】目标里程碑那一行：页面已摘出底栏，
+        // 深链只把 App 带到前台（与 note 同口径），不落到隔壁页。
+        return null;
       case "note":
       default:
         return null;
@@ -103,12 +115,15 @@ class WidgetNavGate {
 /// - 日程为手机专属「行程表」[MobileSchedulePage]：一天一页 + 顶部日期条跳转，只读展示未来 30 天
 /// - 动态为外部世界观察的聚合 [MobileDynamicsPage]（账单/快递/邮件要事，服务端 /api/dynamics 单源）；
 ///   提醒与待办不在这一页——它们的展示面是日程 tab
+/// - 【目标页暂隐藏 2026-12-12】原第 4 格为「目标模式」[MobileGoalModePage]
+///   （目标/想法/活动三区，目标可下钻到步骤级操作），先不上线，代码全部保留，
+///   恢复时搜「目标页暂隐藏」逐处反注释
 /// - 资料库为产出物归档 [MobileLibraryPage]（文件/笔记/行程规划，服务端聚合）
 /// - 「设置」不再占 tab；抽屉左下角齿轮 → [MobileProfilePage]（简报/邮箱/设备/审批/模型服务等）
-/// - 底栏为 4 tab 玻璃胶囊（54px 高、左右 8px、圆角 27，选中 34px 圆环）
-/// - 左上角汉堡键打开 288px 抽屉：主界面整体右移、右侧留 32px 缝隙（等价于主界面右移只剩左条）
+/// - 底栏为 4 tab 玻璃胶囊（60px 高、左右 10px、圆角 30，选中仅图标变亮）
+/// - 左上角汉堡键打开抽屉：主界面整体右移、右侧留窄缝
 /// - 各 tab 惰性构建 + IndexedStack 保活；启动空闲期后台错峰预构建其余
-///   3 个 tab（2026-11-13），点击时零构建零请求秒进
+///   3 个 tab，点击时零构建零请求秒进
 class MobileHomePage extends StatefulWidget {
   const MobileHomePage({
     super.key,
@@ -187,18 +202,25 @@ class MobileHomePageState extends State<MobileHomePage>
   /// 目标页 / 资料库页句柄：同日程页口径，切 tab 时触发重拉。
   final GlobalKey<MobileDynamicsPageState> _dynamicsKey =
       GlobalKey<MobileDynamicsPageState>();
+  // 【目标页暂隐藏 2026-12-12】final GlobalKey<MobileGoalModePageState> _goalModeKey =
+  //     GlobalKey<MobileGoalModePageState>();
   final GlobalKey<MobileLibraryPageState> _libraryKey =
       GlobalKey<MobileLibraryPageState>();
 
+  /// 底栏 tab 数（2026-12-12 目标页暂隐藏：由 5 回到 4，资料库回到第 4 格）。
+  /// **唯一的格子数事实源**：_tabCache / 底栏循环 / 索引钳制都读它，
+  /// 再加 tab 只改这一个数字 + [WidgetNav] + `MobileLineIconKind`。
+  static const int _tabCount = 4;
+
   /// 惰性构建缓存:首次切到某 tab 才构建其页面,之后保活。
   final List<Widget?> _tabCache =
-      List<Widget?>.filled(4, null, growable: false);
+      List<Widget?>.filled(_tabCount, null, growable: false);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _tabIndex = widget.initialTabIndex.clamp(0, 3);
+    _tabIndex = widget.initialTabIndex.clamp(0, _tabCount - 1);
     _drawerAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -344,9 +366,9 @@ class MobileHomePageState extends State<MobileHomePage>
     };
   }
 
-  /// 切到指定 tab(0=对话 1=日程 2=动态 3=资料库;供行程表空态跳回对话页等跨页联动)。
+  /// 切到指定 tab（0=对话 1=日程 2=动态 3=资料库；供行程表空态跳回对话页等跨页联动）。
   void goToTab(int index) {
-    if (index < 0 || index > 3) return;
+    if (index < 0 || index >= _tabCount) return;
     _switchTab(index);
   }
 
@@ -355,17 +377,21 @@ class MobileHomePageState extends State<MobileHomePage>
 
   void _switchTab(int index) {
     // 首次进入走页面 initState 的 _load（避免双拉）；已构建过的页面才补一次重拉。
-    final bool scheduleAlreadyBuilt = _tabCache[1] != null;
-    final bool dynamicsAlreadyBuilt = _tabCache[2] != null;
-    final bool libraryAlreadyBuilt = _tabCache[3] != null;
+    final bool scheduleAlreadyBuilt = _tabCache[WidgetNav.tabSchedule] != null;
+    final bool dynamicsAlreadyBuilt = _tabCache[WidgetNav.tabDynamics] != null;
+    // 【目标页暂隐藏 2026-12-12】final bool goalAlreadyBuilt = _tabCache[WidgetNav.tabGoal] != null;
+    final bool libraryAlreadyBuilt = _tabCache[WidgetNav.tabLibrary] != null;
     setState(() => _tabIndex = index);
-    if (index == 1 && scheduleAlreadyBuilt) {
+    if (index == WidgetNav.tabSchedule && scheduleAlreadyBuilt) {
       _scheduleKey.currentState?.refresh();
-    } else if (index == 2 && dynamicsAlreadyBuilt) {
+    } else if (index == WidgetNav.tabDynamics && dynamicsAlreadyBuilt) {
       _dynamicsKey.currentState?.refresh();
-    } else if (index == 3 && libraryAlreadyBuilt) {
+    } else if (index == WidgetNav.tabLibrary && libraryAlreadyBuilt) {
       _libraryKey.currentState?.refresh();
     }
+    // 【目标页暂隐藏 2026-12-12】恢复时在上一分支前补回：
+    // } else if (index == WidgetNav.tabGoal && goalAlreadyBuilt) {
+    //   _goalModeKey.currentState?.refresh();
   }
 
   @override
@@ -752,16 +778,16 @@ class MobileHomePageState extends State<MobileHomePage>
   }
 
   List<Widget> _buildTabs() {
-    // 真·惰性（2026-11-12 修正）：此前这个循环对 0..3 全量赋值，首帧就把
-    // 日程/目标/资料库三页一起建起来 → 冷启动同时发 4 个请求抢带宽，首屏
+    // 真·惰性（2026-11-12 修正）：此前这个循环对全部下标赋值，首帧就把
+    // 日程/动态/资料库一起建起来 → 冷启动同时发 4 个请求抢带宽，首屏
     // 反而更慢（与注释声称的「未访问过的 tab 不发请求」相反）。
     // 现在只保「对话页常驻 + 当前 tab」，其余留空占位，切过去时才建。
     final List<Widget> tabs = <Widget>[];
-    for (int i = 0; i < 4; i++) {
-      final bool needed = i == 0 || i == _tabIndex;
+    for (int i = 0; i < _tabCount; i++) {
+      final bool needed = i == WidgetNav.tabChat || i == _tabIndex;
       if (_tabCache[i] == null && needed) {
-        _tabCache[i] = i == 0
-            ? _buildTab(0) // 对话页：从物理顶端铺满，不包顶部 SafeArea
+        _tabCache[i] = i == WidgetNav.tabChat
+            ? _buildTab(WidgetNav.tabChat) // 对话页：从物理顶端铺满，不包顶部 SafeArea
             : _wrapNonChatTab(i);
       }
       // TickerMode 门控（2026-12-07 流畅度）：IndexedStack 不会自动静音离屏
@@ -777,36 +803,44 @@ class MobileHomePageState extends State<MobileHomePage>
 
   Widget _buildTab(int index) {
     switch (index) {
-      case 0:
+      case WidgetNav.tabChat:
         return MobileChatPage(
           controller: _chatController,
           agentName: widget.agentName,
           onOpenSidebar: _openSidebar,
         );
-      case 1:
+      case WidgetNav.tabSchedule:
         return MobileSchedulePage(
           key: _scheduleKey,
           scheduleApi: _scheduleApi,
           sessionId: ApiConfig.effectiveActorId,
-          onGoToChat: () => goToTab(0),
+          onGoToChat: () => goToTab(WidgetNav.tabChat),
         );
-      case 2:
+      case WidgetNav.tabDynamics:
         return MobileDynamicsPage(
           key: _dynamicsKey,
           // 前台可见判定：空闲静默刷新只在本 tab 真正显示时执行。
-          isActive: () => _tabIndex == 2,
+          isActive: () => _tabIndex == WidgetNav.tabDynamics,
         );
-      case 3:
+      // 【目标页暂隐藏 2026-12-12】恢复时在此处（tabDynamics 与 tabLibrary 之间）补回：
+      // case WidgetNav.tabGoal:
+      //   return MobileGoalModePage(
+      //     key: _goalModeKey,
+      //     // 「新建目标」跳回对话 tab 交代（目标由模型拆步建档，页面上不另造一套建目标表单）
+      //     onCreateGoal: () => goToTab(WidgetNav.tabChat),
+      //     isActive: () => _tabIndex == WidgetNav.tabGoal,
+      //   );
+      case WidgetNav.tabLibrary:
         return MobileLibraryPage(key: _libraryKey);
     }
     return const SizedBox.shrink();
   }
 
-  /// 启动空闲期预构建其余 3 个 tab（2026-11-13 卡顿根治）：
+  /// 启动空闲期预构建其余 3 个 tab（2026-11-13 卡顿根治；2026-12-12 目标页隐藏后 4→3）：
   /// 此前「惰性构建」把整页 widget 树构建 + 首次数据拉取全压在用户点击的
   /// 那一帧——先同步建 30 天 PageView/列表（卡一下），再等网络转圈才进得去。
   /// 现在首屏让路 2.5s 后，后台**一次一个**错峰预构建（构建即触发各页自己的
-  /// initState 数据拉取：目标/资料库读启动期热好的页面缓存，日程带 SWR 缓存
+  /// initState 数据拉取：资料库读启动期热好的页面缓存，日程带 SWR 缓存
   /// 拉网络），用户点击时 IndexedStack 只切 index：零构建、零请求、秒进。
   /// 错峰 900ms 是为了不和对话页的 WS/历史消息请求抢带宽（保留惰性构建的
   /// 原始动机），且单次构建的 10~30ms 不与首屏帧重叠。
@@ -816,7 +850,8 @@ class MobileHomePageState extends State<MobileHomePage>
   Future<void> _prewarmRemainingTabs() async {
     if (Platform.environment.containsKey("FLUTTER_TEST")) return;
     await Future<void>.delayed(const Duration(milliseconds: 2500));
-    for (final int i in <int>[1, 2, 3]) {
+    for (int i = 0; i < _tabCount; i++) {
+      if (i == WidgetNav.tabChat) continue; // 对话页首帧已建
       if (!mounted) return;
       if (_tabCache[i] == null) {
         setState(() {
@@ -840,8 +875,9 @@ class MobileHomePageState extends State<MobileHomePage>
         ),
       );
 
-  /// 玻璃 tab 栏（2026-11-07 参考图定稿）：60px 高、左右 10px、底部 9px、
-  /// 圆角 30；4 个等宽热区，选中仅图标变亮（无圆底）。
+  /// 玻璃 tab 栏（2026-11-07 参考图定稿；2026-12-12 目标页暂隐藏：5 格回到 4 格）：
+  /// 60px 高、左右 10px、底部 9px、圆角 30；N 个等宽热区，选中仅图标变亮（无圆底）。
+  /// 格数由 [_tabCount] 与 `MobileLineIconKind.values` 共同决定，两者必须等长。
   Widget _buildBottomBar(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final bool dark = Theme.of(context).brightness == Brightness.dark;
@@ -916,7 +952,7 @@ class MobileHomePageState extends State<MobileHomePage>
                       },
                       child: Row(
                         children: <Widget>[
-                          for (int i = 0; i < 4; i++)
+                          for (int i = 0; i < _tabCount; i++)
                             Expanded(
                               child: _TabItem(
                                 kind: MobileLineIconKind.values[i],
@@ -930,7 +966,7 @@ class MobileHomePageState extends State<MobileHomePage>
                     )
                   : Row(
                       children: <Widget>[
-                        for (int i = 0; i < 4; i++)
+                        for (int i = 0; i < _tabCount; i++)
                           Expanded(
                             child: _TabItem(
                               kind: MobileLineIconKind.values[i],

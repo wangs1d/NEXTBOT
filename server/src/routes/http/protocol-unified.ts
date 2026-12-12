@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import type { AgentMemorySyncService } from "../../services/agent-memory-sync-service.js";
 import type { ComputeQuotaService } from "../../services/compute-quota-service.js";
 
@@ -8,24 +9,22 @@ export type UnifiedProtocolRouteDeps = {
   agentMemorySyncService: AgentMemorySyncService;
 };
 
+/**
+ * 统一协议自省面（配额 / 记忆快照）。
+ *
+ * 身份（2026-12-12）：actorId 从请求凭据裁决。此前读 `?userId=`/`?sessionId=`，
+ * 裸传别人邮箱就能读到别人的配额与记忆快照。`keys` 只是筛选条件，仍从 query 取。
+ */
 export function registerUnifiedProtocolRoutes(app: FastifyInstance, deps: UnifiedProtocolRouteDeps): void {
   app.get("/protocol/unified/quota", async (request, reply) => {
-    const q = request.query as { userId?: string; sessionId?: string };
-    const actorId = String(q.userId ?? "").trim() || String(q.sessionId ?? "").trim();
-    if (!actorId) {
-      return reply.status(400).send({ ok: false, reason: "userId_or_sessionId_required" });
-    }
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return { ok: true, ...deps.computeQuotaService.getState(actorId) };
   });
 
   app.get("/protocol/unified/memory", async (request, reply) => {
-    const q = request.query as { userId?: string; sessionId?: string };
-    const userId = String(q.userId ?? "").trim();
-    const sessionId = String(q.sessionId ?? "").trim();
-    const actorId = userId || sessionId;
-    if (!actorId) {
-      return reply.status(400).send({ ok: false, reason: "userId_or_sessionId_required" });
-    }
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const keysRaw = (request.query as { keys?: string }).keys;
     const keys =
       typeof keysRaw === "string" && keysRaw.length > 0

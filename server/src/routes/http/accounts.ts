@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 
 import { getAgentMailInboundSecret } from "../../config/mail.js";
 import {
@@ -15,13 +15,32 @@ import {
 } from "../../schemas/api.js";
 import { readClientManifest } from "./client-manifest.js";
 import type { HttpRouteDeps } from "./types.js";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { declaredActorOf, resolveRequestActor } from "../../http/request-actor.js";
 import type { EmailOtpService } from "../../services/email-otp-service.js";
 import type { EmailSmsService } from "../../services/email-sms-service.js";
 import type { OtpIssueResult } from "../../services/email-otp-service.js";
 
-function accountActorFromBody(data: { userId?: string; sessionId?: string }): string {
-  return normalizeEmailLikeActor(resolveActorId({ userId: data.userId, sessionId: data.sessionId ?? "" }));
+/**
+ * 注册/登录链路的账号主体。
+ *
+ * 2026-12-12 复核（**有意例外，不再是「旧方式」**）：这六条路由是
+ * `/accounts/register`、`/accounts/login`、`register/email/start|pending|verify`、
+ * `/accounts/me`——按设计就是「还没有 token 的人」在声称自己是哪个邮箱，
+ * 归属由**邮箱验证码（OTP）**证明；`/accounts/me` 只回「这个邮箱注册过吗」。
+ * 它们不读任何已有账号数据，所以自报邮箱不构成越权。
+ *
+ * 取值顺序：已裁决身份（设备 token / inst_ 设备）优先 → 否则用声明的邮箱。
+ * 不再经过 `resolveActorId`：那个函数把「客户端说的」和「服务端认的」混成
+ * 一个值，调用方无从分辨；这里两步是分开写的。
+ */
+function accountActorFromBody(
+  request: FastifyRequest,
+  data: { userId?: string; sessionId?: string },
+): string | null {
+  const judged = resolveRequestActor(request, { mode: "device" });
+  if (judged.ok) return normalizeEmailLikeActor(judged.actorId);
+  const declared = declaredActorOf(data.userId, data.sessionId);
+  return declared ? normalizeEmailLikeActor(declared) : null;
 }
 
 /**
@@ -197,7 +216,11 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const { displayName } = parsed.data;
-    const actorId = accountActorFromBody(parsed.data);
+    const actorId = accountActorFromBody(request, parsed.data);
+    if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
+    // 官网落地页内测预约：只收邮箱做名单登记，不走 OTP 验证码（验证码只属
+    // 于 APK/桌面端登录链路），也不签发任何登录凭据（免码通道绝不发 token）。
+    const landingSignup = parsed.data.channel === "landing";
     // email 字段同样归一：账号名单里同一邮箱只有一种写法
     const email = parsed.data.email ? normalizeEmailLikeActor(parsed.data.email) : undefined;
     const alreadyRegistered = agentAccountService.getByActorId(actorId);
@@ -233,7 +256,9 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     // 白名单闸同口径，保障客户端启动自注册）。已注册主体不带码的重复注册
     // 维持原「已存在」幂等语义（客户端视作登录成功；该响应不携带任何会话/
     // 数据，无越权面）。验证码验证通过即一次性作废（防重放）。
-    if (isEmailOtpEnforced(deps) && emailOtpService && actorId.includes("@")) {
+    // 官网落地页（landingSignup）豁免：内测预约只收邮箱，验证码属于客户端
+    // 登录链路；兜底是内测白名单闸 + 候补审批，且该通道不签发登录凭据。
+    if (!landingSignup && isEmailOtpEnforced(deps) && emailOtpService && actorId.includes("@")) {
       const code = parsed.data.otpCode?.trim() ?? "";
       if (!code) {
         if (agentAccountService.getByActorId(actorId)) {
@@ -254,7 +279,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       return {
         ok: true,
         account,
-        ...(await issueAccountCredential(actorId, parsed.data)),
+        // 免码的官网预约通道不签发凭据：没有验过邮箱所有权，绝不发 token。
+        ...(landingSignup ? {} : await issueAccountCredential(actorId, parsed.data)),
       };
     } catch (e) {
       // 「已存在」报错即重复登录（客户端按登录成功处理）：顺手记一次活跃。
@@ -264,7 +290,7 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       const message = e instanceof Error ? e.message : String(e);
       return reply
         .code(400)
-        .send({ ok: false, message, ...(await issueAccountCredential(actorId, parsed.data)) });
+        .send({ ok: false, message, ...(landingSignup ? {} : await issueAccountCredential(actorId, parsed.data)) });
     }
   });
 
@@ -285,7 +311,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, message: "请输入有效的邮箱地址" });
     }
-    const actorId = accountActorFromBody(parsed.data);
+    const actorId = accountActorFromBody(request, parsed.data);
+    if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
     const account = agentAccountService.getByActorId(actorId);
     if (!account) {
       return reply.code(404).send({
@@ -389,7 +416,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const { displayName } = parsed.data;
-    const actorId = accountActorFromBody(parsed.data);
+    const actorId = accountActorFromBody(request, parsed.data);
+    if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
     if (agentAccountService.getByActorId(actorId)) {
       return reply.code(400).send({ ok: false, message: "该用户已存在 Agent 账号" });
     }
@@ -417,7 +445,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = accountActorFromBody(parsed.data);
+    const actorId = accountActorFromBody(request, parsed.data);
+    if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
     const p = emailRegistrationService.getPending(actorId);
     if (!p) {
       return { ok: true, pending: null };
@@ -466,7 +495,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const { code } = parsed.data;
-    const actorId = accountActorFromBody(parsed.data);
+    const actorId = accountActorFromBody(request, parsed.data);
+    if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
     if (agentAccountService.getByActorId(actorId)) {
       return reply.code(400).send({ ok: false, message: "该用户已存在 Agent 账号" });
     }
@@ -486,7 +516,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = accountActorFromBody(parsed.data);
+    const actorId = accountActorFromBody(request, parsed.data);
+    if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
     const acc = agentAccountService.getByActorId(actorId);
     if (!acc) {
       return reply.code(404).send({ ok: false, registered: false });

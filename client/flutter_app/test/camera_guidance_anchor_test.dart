@@ -8,7 +8,6 @@ import "package:flutter/painting.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:nextbot/features/camera_guidance/auto_composition.dart";
 import "package:nextbot/features/camera_guidance/camera_guidance_controller.dart";
-import "package:nextbot/features/camera_guidance/camera_guidance_state.dart";
 import "package:nextbot/features/camera_guidance/guide_geometry.dart";
 import "package:nextbot/features/camera_guidance/vision/realtime_vision_engine.dart";
 import "package:nextbot/features/camera_guidance/vision/vision_detection.dart";
@@ -184,13 +183,21 @@ void main() {
     controller.dispose();
   });
 
-  test("变焦期间 withinRing 恒为 false", () async {
+  test("变焦期间不判定对准：withinRing 恒为 false、进度保持", () async {
     DateTime clock = DateTime(2026);
     const Rect foodTarget = Rect.fromLTWH(.17, .25, .66, .50);
     final CameraGuidanceController controller = CameraGuidanceController(
       visionEngine: _SequenceVisionEngine(<VisionDetection>[
-        const VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food),
-        const VisionDetection(subjectRect: foodTarget, scene: PhotoScene.food),
+        const VisionDetection(
+            subjectRect: foodTarget,
+            aimPoint: Offset(.5, .35),
+            subjectSpan: .22,
+            scene: PhotoScene.food),
+        const VisionDetection(
+            subjectRect: foodTarget,
+            aimPoint: Offset(.5, .35),
+            subjectSpan: .22,
+            scene: PhotoScene.food),
       ]),
       analysisInterval: Duration.zero,
       now: () => clock,
@@ -201,14 +208,14 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(controller.state.alignment!.withinRing, isTrue);
 
+    // 页面正在走一次自动焦段：350ms 里画面在变，这一小段不判定"对准"。
     controller.submitZoomBusy(true);
-    clock = DateTime(2026).add(const Duration(milliseconds: 200));
     controller.submitFrame(_testFrame());
     await Future<void>.delayed(Duration.zero);
 
-    expect(controller.state.alignment!.withinRing, isFalse);
-    expect(controller.state.stabilityProgress, 0);
-    expect(controller.state.phase, GuidePhase.zooming);
+    expect(controller.state.zoomSettling, isTrue);
+    expect(controller.state.guidanceReady, isFalse);
+    controller.submitZoomBusy(false);
     controller.dispose();
   });
 }

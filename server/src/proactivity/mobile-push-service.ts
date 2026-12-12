@@ -148,8 +148,6 @@ const KIND_CATEGORY: Record<string, string> = {
   schedule_reminder: "WORK",
   intelligent_reminder: "WORK",
   life_reminder: "WORK",
-  meeting_soon: "WORK",
-  meeting_soon_early: "WORK",
   deadline: "WORK",
   task: "WORK",
   task_followup: "WORK",

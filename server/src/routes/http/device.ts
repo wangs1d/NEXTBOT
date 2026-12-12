@@ -14,7 +14,7 @@
  *  3. 服务端校验码 → 绑定 deviceId 到 ownerUserId → 持久化
  *  4. 设备走 WS device.register（ownerUserId 已从配对关系得知）
  */
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
   deviceListQuerySchema,
@@ -24,7 +24,7 @@ import {
   deviceUnbindParamsSchema,
   deviceUnbindQuerySchema,
 } from "../../schemas/api.js";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import type { DevicePairingService } from "../../services/device-pairing-service.js";
 import type { DeviceRegistry } from "../../device-bus/device-registry.js";
 
@@ -33,8 +33,8 @@ export interface DeviceRouteDeps {
   deviceRegistry: DeviceRegistry;
 }
 
-function actorFromQuery(data: { userId?: string; sessionId?: string }): string {
-  return resolveActorId({ userId: data.userId, sessionId: data.sessionId ?? "" });
+function actorFromQuery(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 export function registerDeviceRoutes(app: FastifyInstance, deps: DeviceRouteDeps): void {
@@ -46,7 +46,8 @@ export function registerDeviceRoutes(app: FastifyInstance, deps: DeviceRouteDeps
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const ownerUserId = actorFromQuery(parsed.data);
+    const ownerUserId = actorFromQuery(request, reply);
+    if (!ownerUserId) return;
     try {
       const code = devicePairingService.generateCode(ownerUserId, parsed.data.deviceKind);
       return {
@@ -67,7 +68,8 @@ export function registerDeviceRoutes(app: FastifyInstance, deps: DeviceRouteDeps
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const ownerUserId = actorFromQuery(parsed.data);
+    const ownerUserId = actorFromQuery(request, reply);
+    if (!ownerUserId) return;
     const pending = devicePairingService.getPendingCode(ownerUserId);
     return {
       ok: true,
@@ -104,7 +106,8 @@ export function registerDeviceRoutes(app: FastifyInstance, deps: DeviceRouteDeps
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const ownerUserId = actorFromQuery(parsed.data);
+    const ownerUserId = actorFromQuery(request, reply);
+    if (!ownerUserId) return;
     const bindings = devicePairingService.listDevices(ownerUserId);
     // 合并 DeviceRegistry 的实时状态
     const onlineDescriptors = deviceRegistry.listByOwner(ownerUserId);
@@ -136,7 +139,8 @@ export function registerDeviceRoutes(app: FastifyInstance, deps: DeviceRouteDeps
     if (!queryParsed.success) {
       return reply.code(400).send({ ok: false, error: queryParsed.error.flatten() });
     }
-    const ownerUserId = actorFromQuery(queryParsed.data);
+    const ownerUserId = actorFromQuery(request, reply);
+    if (!ownerUserId) return;
     const { deviceId } = paramsParsed.data;
     // 安全校验：只能解绑自己的设备
     const binding = devicePairingService.getBinding(deviceId);

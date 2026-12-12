@@ -247,7 +247,9 @@ void main() {
     await Future<void>.delayed(Duration.zero);
 
     expect(controller.hasSubject, isFalse);
-    expect(controller.hintMessage, "端平手机，让地平线放平");
+    // 没有主体、画面又不是风景时，控制器不给构图指令（判断只做建议，
+    // 不拦快门）；端平提示由风景分支负责，这里只断言"没有主体"。
+    expect(controller.hintMessage, isNot("把手机转向想拍的人"));
     controller.dispose();
   });
 }

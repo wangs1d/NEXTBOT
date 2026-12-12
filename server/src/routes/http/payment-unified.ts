@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import formbody from "@fastify/formbody";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { serverRoot } from "../../config/paths.js";
 import { defaultAuthorizationDays, defaultLimits } from "../../payments/authorization-service.js";
 import { verifyAlipayNotify } from "../../payments/channels/alipay-qr.js";
@@ -37,12 +37,6 @@ const webRoot = join(serverRoot(), "web", "payment");
 function sendPage(name: string): string | null {
   const file = join(webRoot, name);
   return existsSync(file) ? readFileSync(file, "utf8") : null;
-}
-
-function actorFrom(body: Record<string, unknown>): string {
-  const userId = typeof body.userId === "string" ? body.userId : undefined;
-  const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
-  return resolveActorId({ userId, sessionId });
 }
 
 export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
@@ -87,11 +81,12 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     return { ok: true, channels: service.listChannels() };
   });
 
-  app.get("/api/payment/authorizations", async (req) => {
+  app.get("/api/payment/authorizations", async (req, reply) => {
     const service = getUnifiedPaymentService();
     if (!service) return { ok: false, error: "支付服务未装配" };
-    const q = req.query as Record<string, unknown>;
-    const actorId = actorFrom(q as Record<string, unknown>);
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query/body 自报值。
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     return {
       ok: true,
       actorId,
@@ -105,7 +100,9 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     const service = getUnifiedPaymentService();
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const actorId = actorFrom(body);
+    // 授权 = 放行扣款额度，归属必须是裁决身份
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const channel = String(body.channel ?? "").trim() as PaymentChannelId;
     if (!channel) return reply.code(400).send({ ok: false, error: "缺少渠道（channel）" });
 
@@ -131,7 +128,8 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     const service = getUnifiedPaymentService();
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const { id } = req.params as { id: string };
-    const actorId = actorFrom((req.query ?? {}) as Record<string, unknown>);
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const ok = service.revokeAuthorization(id, actorId);
     return reply.code(ok ? 200 : 404).send({ ok, authorizationId: id });
   });
@@ -140,7 +138,8 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     const service = getUnifiedPaymentService();
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const actorId = actorFrom(body);
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const result = await service.createIntent({
       actorId,
       amount: Number(body.amount),
@@ -162,7 +161,8 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const { id } = req.params as { id: string };
     const q = (req.query ?? {}) as Record<string, unknown>;
-    const actorId = actorFrom(q);
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const result = await service.queryIntent(id, actorId, { sync: q.sync !== "0" && q.sync !== false });
     return reply.code(result.intent ? 200 : 404).send(result);
   });
@@ -175,8 +175,9 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     const service = getUnifiedPaymentService();
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const { id } = req.params as { id: string };
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const result = await service.prepareIntent(id, actorFrom(body));
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
+    const result = await service.prepareIntent(id, actorId);
     return reply.code(result.intent ? 200 : 404).send(result);
   });
 
@@ -186,22 +187,27 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const result = await service.payIntent({
       intentId: id,
-      actorId: actorFrom(body),
+      actorId,
       confirmToken: typeof body.confirmToken === "string" ? body.confirmToken : undefined,
       channel: typeof body.channel === "string" ? (body.channel as PaymentChannelId) : undefined,
     });
     return reply.code(result.ok || result.intent ? 200 : 400).send(result);
   });
 
-  app.post("/api/payment/intents/:id/confirm", async (req, reply) => {    const service = getUnifiedPaymentService();
+  app.post("/api/payment/intents/:id/confirm", async (req, reply) => {
+    const service = getUnifiedPaymentService();
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const result = await service.confirmIntent({
       intentId: id,
-      actorId: actorFrom(body),
+      actorId,
       confirmToken: String(body.confirmToken ?? ""),
     });
     return reply.code(result.ok ? 200 : 400).send(result);
@@ -212,9 +218,12 @@ export function registerUnifiedPaymentRoutes(app: FastifyInstance): void {
     if (!service) return reply.code(503).send({ ok: false, error: "支付服务未装配" });
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as Record<string, unknown>;
+    // 退款也是资金操作：归属必须是裁决身份
+    const actorId = requireActor(req, reply, { mode: "account" });
+    if (!actorId) return;
     const result = await service.refundIntent({
       intentId: id,
-      actorId: actorFrom(body),
+      actorId,
       amount: body.amount === undefined ? undefined : Number(body.amount),
       reason: typeof body.reason === "string" ? body.reason : undefined,
     });

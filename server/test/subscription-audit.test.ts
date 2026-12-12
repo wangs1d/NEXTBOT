@@ -416,3 +416,68 @@ test("取消订阅持久化：新实例从磁盘读回退订元数据与省钱�
   assert.equal(summary.items[0].method, "guide");
   await rm(dir, { recursive: true, force: true });
 });
+
+// ─── 单条彻底删除（订阅管理页左滑删除，2026-12-12）───────────────
+
+test("removeSubscription：物理删除、不进省钱统计，id 不存在返回 null", async () => {
+  const { finance, audit } = await makeFixture();
+  const keep = await audit.confirmSubscription(ACTOR, {
+    merchant: "iCloud",
+    amount: 6,
+    periodDays: 30,
+  });
+  const del = await audit.confirmSubscription(ACTOR, {
+    merchant: "Netflix",
+    amount: 45,
+    periodDays: 30,
+  });
+
+  const removed = await audit.removeSubscription(ACTOR, del!.id);
+  assert.equal(removed?.merchant, "Netflix");
+
+  const list = await audit.listSubscriptions(ACTOR);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, keep!.id, "只删目标那条");
+
+  // 与「已退订」区分：删除不是退订，不能进省钱统计
+  const summary = await audit.getSavingsSummary(ACTOR);
+  assert.equal(summary.cancelledCount, 0);
+  assert.equal(summary.savedMonthly, 0);
+
+  assert.equal(await audit.removeSubscription(ACTOR, "no-such-id"), null);
+  assert.equal(await audit.removeSubscription(ACTOR, "   "), null);
+
+  // 落盘：同一个数据根的新实例读不到这条
+  const audit2 = new SubscriptionAuditService({ financeDeepService: finance, now });
+  const list2 = await audit2.listSubscriptions(ACTOR);
+  assert.equal(list2.length, 1);
+  assert.equal(list2[0].id, keep!.id);
+});
+
+test("removeSubscription：删过的商户不会被账本规律扫描重新识别出来", async () => {
+  const { finance, audit } = await makeFixture();
+  await finance.importTransactions(ACTOR, [
+    { id: "d1", date: dayOffset(62), amount: 25, type: "expense", category: "娱乐", merchant: "B站大会员" },
+    { id: "d2", date: dayOffset(32), amount: 25, type: "expense", category: "娱乐", merchant: "B站大会员" },
+    { id: "d3", date: dayOffset(2), amount: 25, type: "expense", category: "娱乐", merchant: "B站大会员" },
+  ]);
+  await audit.refreshCandidates(ACTOR);
+  const [candidate] = await audit.listSubscriptions(ACTOR);
+  const confirmed = await audit.confirmSubscription(ACTOR, { subscriptionId: candidate!.id });
+  assert.equal(confirmed?.status, "confirmed");
+
+  await audit.removeSubscription(ACTOR, confirmed!.id);
+  assert.equal(await audit.refreshCandidates(ACTOR), 0, "账本里的规律扣款还在，但不再出候选");
+  assert.equal((await audit.listSubscriptions(ACTOR)).length, 0);
+  assert.equal(await audit.isMerchantDeleted(ACTOR, "b站大会员"), true, "归一化后仍命中");
+
+  // 用户重新登记同商户 → 墓碑解除，自动扫描可以再认回来
+  await audit.confirmSubscription(ACTOR, { merchant: "B站大会员", amount: 25, periodDays: 30 });
+  assert.equal(await audit.isMerchantDeleted(ACTOR, "B站大会员"), false);
+
+  // 墓碑落盘：新实例照样拦得住
+  await audit.removeSubscription(ACTOR, (await audit.listSubscriptions(ACTOR))[0].id);
+  const fresh = new SubscriptionAuditService({ financeDeepService: finance, now });
+  assert.equal(await fresh.isMerchantDeleted(ACTOR, "B站大会员"), true);
+  assert.equal(await fresh.refreshCandidates(ACTOR), 0);
+});

@@ -2,7 +2,7 @@ import { appendFileSync } from "node:fs";
 
 import type { RuntimeFacade } from "../../runtime/runtime-facade.js";
 import type { AuditService } from "../../services/audit-service.js";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { declaredActorOf } from "../../http/request-actor.js";
 import { getTaskPlanStore, isHandoffDoneReply, taskPlanKey } from "../../agent/task-plan-store.js";
 import { buildPlanContinuationDecision } from "../../agent/task-router.js";
 import { dialogStateStore } from "../../agent/dialog-state.js";
@@ -18,6 +18,7 @@ import { createStreamMarkerGuard } from "../../utils/stream-marker-guard.js";
 import { wireToolExecuted, wireToolExecuteStart } from "../chat-tool-wire.js";
 import { sendDroppable } from "../backpressure.js";
 import { subscribeTravelProgress } from "../../skills/travel-planning/travel-progress-bus.js";
+import { runWithFlyaiSession } from "../../services/booking/quote/flyai-response-cache.js";
 import { getTurnWalService } from "../../services/turn-wal-service.js";
 import { resolvePreviewPayloads } from "../../services/tomorrow-preview-bridge.js";
 import { updateEventAnswerSafely } from "../../agentic-memory/event-store.js";
@@ -200,6 +201,10 @@ function formatToolResultAsReply(toolName: string, result: Record<string, unknow
   // 否则会出现"空 thumbnailUrl 的无效项、原始 JSON、脏字段"一起发给用户的脏展示。
   // 这里直接返回空串，让本轮只呈现干净的媒体卡片（不产生任何文本噪音）。
   if (t.includes("search_images") || t.includes("search_videos")) return "";
+  // 语音条/语音播报（voice.send_message / voice.speak）：语音气泡本身就是这一轮的回复，
+  // 回执里的 summary 是写给模型看的。模型发完语音不出正文时，不能把回执投影成文字气泡
+  // （否则用户会看到「语音消息已作为可重播语音气泡落入对话流…」），直接空串收尾。
+  if (t === "voice.send_message" || t === "voice.speak") return "";
   // 旅游行程规划：行程的正确呈现形态是 travel_itinerary 双面板卡，手工拼文本只会
   // 得到 `days: [{...}]` 式 key:value 垃圾展示。这里原样返回 summarizeItinerary JSON，
   // 交由 processAssistantText 的行程检测器（detectRawTravelItineraryJson）确定性转卡。
@@ -450,9 +455,13 @@ export async function handleChatUserMessageEvent(
   }
 
   const data = parsed.data;
-  const msgActor = resolveActorId({ userId: data.userId, sessionId: data.sessionId });
-  if (msgActor !== ctx.boundActorId) {
-    // 连接身份 ≠ 本条消息身份：直接丢弃，客户端必须重新 session.init 后重发。
+  // 身份只认连接身份（session.init 已裁决：token > bridge > guest）。
+  // 消息体里的 userId/sessionId 只是**一致性声明**：与连接身份不符即丢弃，
+  // 绝不用它去「解析」一个身份——那正是旧方式的问题所在（2026-12-12 清理）。
+  const msgActor = ctx.boundActorId;
+  const claimedActor = declaredActorOf(data.userId, data.sessionId);
+  if (claimedActor !== null && claimedActor !== msgActor) {
+    // 连接身份 ≠ 本条消息声明：直接丢弃，客户端必须重新 session.init 后重发。
     //
     // **必须留审计**：2026-11-11 真机「消息发出去永远没有回复」就是这条分支
     // 静默丢弃——audit.log 里只有 session.init、运维侧查不到任何痕迹，最后只能
@@ -463,7 +472,7 @@ export async function handleChatUserMessageEvent(
         reason: "actor_mismatch",
         sessionId: ctx.boundActorId,
         boundActorId: ctx.boundActorId,
-        claimedActor: msgActor,
+        claimedActor,
         userId: data.userId,
         messageId: data.messageId,
         text: typeof data.text === "string" ? data.text.slice(0, 200) : undefined,
@@ -471,7 +480,7 @@ export async function handleChatUserMessageEvent(
       .catch(() => {});
     ctx.sendUnifiedError(
       "FORBIDDEN",
-      `userId/sessionId 与当前连接不一致（连接身份 ${ctx.boundActorId}，消息身份 ${msgActor}）`,
+      `userId/sessionId 与当前连接不一致（连接身份 ${ctx.boundActorId}，消息声明 ${claimedActor}）`,
       data.messageId,
     );
     return true;
@@ -624,7 +633,12 @@ export async function handleChatUserMessageEvent(
     contentType: typeof data.contentType === "string" ? data.contentType : undefined,
     // 计划交接回执（2026-10-19 handoff）：等待步已置 done，本轮是续跑。
     ...(planContinuation ? { planContinuation } : {}),
-  }, (batched, turn) => processBatchedMessage(ctx, batched, deps, turn));
+    // 飞猪响应缓存的作用域 = 当前对话（2026-12-12）：同一对话内复用同一次查询，
+    // 换对话拿到的永远是实时数据；不落盘、不跨进程。
+  }, (batched, turn) =>
+    runWithFlyaiSession(`chat:${batched.sessionId || msgActor}`, () =>
+      processBatchedMessage(ctx, batched, deps, turn),
+    ));
 
   return true;
 }
@@ -650,8 +664,10 @@ export function handleChatAgentProcessingUiEvent(
     return true;
   }
   const data = parsed.data;
-  const msgActor = resolveActorId({ userId: data.userId, sessionId: data.sessionId });
-  if (msgActor !== ctx.boundActorId) {
+  // 同上：声明与连接身份不符即拒，声明本身不产生身份。
+  const msgActor = ctx.boundActorId;
+  const claimedActor = declaredActorOf(data.userId, data.sessionId);
+  if (claimedActor !== null && claimedActor !== msgActor) {
     ctx.socket.send(
       JSON.stringify({
         type: ServerEventType.ErrorEvent,

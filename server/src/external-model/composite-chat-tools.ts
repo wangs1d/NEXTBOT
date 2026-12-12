@@ -320,7 +320,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "voice",
     description:
-      "语音输出：把一段文字说出来，或直接以语音消息发给对方。需要落地可见语音气泡（用户要求「发语音/语音条/用语音和我说」，或长文本、聊天语境适合语音时）用 message；只有明确要求「念给我听/朗读/播报」这种后台说一遍才用 speak（无气泡）。",
+      "语音输出：用语音条回复用户，或在后台朗读一段文字。语音条本身就是你这一轮的回复，不是把已经写好的文字转成语音。需要落地可见语音气泡（用户要求「发语音/语音条/用语音和我说」，或长文本、聊天语境适合语音时）用 message；只有明确要求「念给我听/朗读/播报」这种后台说一遍才用 speak（无气泡）。",
     defaultAction: "speak",
     actions: {
       speak: {
@@ -337,12 +337,12 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
         // 表现为「模型该发语音却不发」。降级为默认 act_internal，无确认闸。
         risk: "write", required: ["text"],
         tool: "voice.send_message",
-        desc: "生成语音消息并发送",
+        desc: "用语音条回复用户",
         keywords: ["语音消息", "发语音", "语音回复", "用语音发", "语音条", "语音给我", "发送语音", "语音说", "用语音"],
       },
     },
     properties: {
-      text: { type: "string", description: "要转成语音的文字" },
+      text: { type: "string", description: "message：写什么由用户这句话的意思决定——默认根据当前对话重新组织、用口语说，不要照搬之前或本轮已经输出的文字回复；只有用户要求把刚才的内容用语音再说一遍时才原样转述；speak：要朗读的内容" },
       targetId: { type: "string", description: "发送对象 id，缺省为当前会话" },
     },
   },
@@ -402,7 +402,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       },
       alarm_create: {
         risk: "write", required: ["label", "fireAt"], tool: "alarm.create",
-        desc: "创建后台持久化闹钟并下发手机本地调度；需名称和带时区时间，不得将下发请求说成设备已确认",
+        desc: "创建后台持久化闹钟并下发手机本地调度，端上会同步写一条进系统时钟 App（名字带 NEXTBOT· 前缀，重复闹钟在系统时钟里自动循环）；需名称和带时区时间，不得将下发请求说成设备已确认。系统时钟条目是单向写入：改期/取消只作用于本应用预约，提醒用户到时钟 App 手动删 NEXTBOT· 前缀的残留",
         keywords: ["设闹钟", "定闹钟", "叫我起床", "叫醒"],
       },
       alarm_update: {

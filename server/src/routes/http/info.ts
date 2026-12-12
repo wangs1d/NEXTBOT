@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import {
   infoNewsQuerySchema,
   infoReadBodySchema,
@@ -55,10 +55,8 @@ export function registerInfoRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId,
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const topics = infoHubService.listTopicsBySession(parsed.data.sessionId, actorId);
     return { ok: true, topics };
   });
@@ -69,10 +67,8 @@ export function registerInfoRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     try {
-      const actorId = resolveActorId({
-        userId: parsed.data.userId,
-        sessionId: parsed.data.sessionId,
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const runAt = parsed.data.runAt
         ? new Date(parsed.data.runAt).toISOString()
         : new Date(Date.now() + 15 * 60_000).toISOString();
@@ -118,10 +114,8 @@ export function registerInfoRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     try {
       if (parsed.data.topicId) {
         // 定时任务自调用时带 actorId（创建时写入 action.body），普通请求按鉴权身份解析
-        const actorId = resolveActorId({
-          userId: parsed.data.userId ?? parsed.data.actorId,
-          sessionId: parsed.data.sessionId ?? "",
-        });
+        const actorId = requireActor(request, reply, { mode: "device" });
+        if (!actorId) return;
         const result = await infoHubService.runTopic(parsed.data.topicId, actorId);
         return { ok: true, ...result };
       }

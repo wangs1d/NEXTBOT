@@ -237,7 +237,7 @@ export function registerAgentVoiceTools(
       durationSeconds: seconds,
       pushed,
       summary: pushed
-        ? `语音消息已作为可重播语音气泡落入对话流${providerHint}${splitHint ? `，${splitHint}` : ""}。禁止在正文复述这条语音的内容或时长，也不要用「发过去了/已送达」之类措辞——用户能直接看到气泡，任何复述都是编造。调用完只需自然接下一句。`
+        ? `语音消息已作为可重播语音气泡落入对话流${providerHint}${splitHint ? `，${splitHint}` : ""}。禁止在正文复述这条语音的内容或时长，也不要用「发过去了/已送达」之类措辞——用户能直接看到气泡，任何复述都是编造。语音条已经是这一轮的回复：不要再输出与它内容相同的文字，没有别的话就不要再输出文字。`
         : `语音消息已生成，但当前连接不可达${providerHint}。不要声称送达；如确需说明，只说「稍后重连可收听」，不要编造时长。`,
     };
   });

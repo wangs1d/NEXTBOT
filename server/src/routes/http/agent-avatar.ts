@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId, isEphemeralActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 
 /**
  * 数字人头像账号级云端持久化（2026-12-07）。
@@ -54,11 +54,9 @@ export function registerAgentAvatarRoutes(app: FastifyInstance): void {
   app.get<{ Querystring: { userId?: string; sessionId?: string } }>(
     "/api/agent-avatar",
     async (request, reply) => {
-      const q = (request.query ?? {}) as { userId?: string; sessionId?: string };
-      const actorId = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
-      if (isEphemeralActorId(actorId)) {
-        return reply.code(400).send({ ok: false, message: "ephemeral identity" });
-      }
+      // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const bytes = await readFile(avatarFilePath(actorId)).catch(() => null);
       if (!bytes) {
         return reply.code(404).send({ ok: false, message: "avatar not set" });
@@ -76,11 +74,8 @@ export function registerAgentAvatarRoutes(app: FastifyInstance): void {
     "/api/agent-avatar",
     { bodyLimit: MAX_AVATAR_BYTES },
     async (request, reply) => {
-      const q = (request.query ?? {}) as { userId?: string; sessionId?: string };
-      const actorId = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
-      if (isEphemeralActorId(actorId)) {
-        return reply.code(400).send({ ok: false, message: "ephemeral identity" });
-      }
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const body = request.body;
       if (!body || body.length === 0) {
         return reply.code(400).send({ ok: false, message: "empty body" });

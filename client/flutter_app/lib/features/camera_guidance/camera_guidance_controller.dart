@@ -11,6 +11,7 @@ import "camera_guidance_plan.dart";
 import "camera_guidance_state.dart";
 import "aesthetic_score.dart";
 import "composition_candidates.dart";
+import "crosshair_geometry.dart";
 import "composition_ranker.dart";
 import "guide_geometry.dart";
 import "photographer_profile.dart";
@@ -107,6 +108,11 @@ class CameraGuidanceController extends ChangeNotifier {
   /// 自由人像模式的轻量姿势检查，默认开启：只提示，不拦快门。
   bool lightPose = true;
 
+  /// 这一帧实际呈现给用户的模式：`_mode` 带着上一帧的记忆（防止路人
+  /// 把风景顶成人像），但人一走出画面，屏幕上就没有环可对了，呈现出去
+  /// 的必须是跟画面对得上的那个值。
+  SceneMode _displayMode = SceneMode.none;
+
   /// 最近一次给候选构图打的分。连拍择优和课程卡片都用它。
   Map<CompositionKind, AestheticScore> _candidateScores =
       const <CompositionKind, AestheticScore>{};
@@ -134,12 +140,25 @@ class CameraGuidanceController extends ChangeNotifier {
   bool _zoomAdjusting = false;
   bool _zoomResolved = false;
 
+  /// 这一次"镜头在走"是什么时候开始的：看门狗按它计时。
+  DateTime? _zoomAdjustStartedAt;
+
+  /// 兜底时长：正常一次取景推镜约 350ms，超过这个时间还没收到回报
+  /// 就当作已落地（DOKA 不会让界面卡在"调整中"）。
+  static const Duration _zoomAdjustWatchdog = Duration(milliseconds: 1200);
+
+  /// 最近一次真正落地的自动焦段（镜头停在这一档）。
+  double? _guideZoom;
+
+
   /// 自动焦段的目标档位：一次算好，发给页面；页面走完之后由
   /// [onZoomApplied] 回报，这里据此把阶段交给对准环。
   double? _zoomTarget;
   int _zoomToken = 0;
 
-  /// 椤甸潰鐢ㄥ畠鍒ゆ柇鎵嬮噷閭ｄ唤鍙樼劍鏄惁宸茬粡琚洿鏂扮殑璁″垝鍙栦唬銆俙n  int get zoomToken => _zoomToken;
+  /// 上一帧页面是否正在走自动焦段（[_analyze] 开头读取）。
+  bool _wasZoomBusy = false;
+
   int _generation = 0;
   Duration _adaptiveInterval = Duration.zero;
   DateTime? _lastResultAt;
@@ -163,12 +182,6 @@ class CameraGuidanceController extends ChangeNotifier {
   Offset? _ringCenter;
   bool _ringAligned = false;
   bool _sceneLost = false;
-
-  /// 风景没有主体：一条线是目标地平线（天空多放在上方三分之一，否则放在
-  /// 下方三分之一），一条是手机实时水平线，两条重合就是端平且天地比对了。
-  static const double _horizonSkyFraction = 1 / 3;
-  static const double _horizonGroundFraction = 2 / 3;
-
 
   /// The ring's centre, locked after a few confirmed subject frames. It is
   /// deliberately held across scene re-classification: a point the user is
@@ -231,19 +244,15 @@ class CameraGuidanceController extends ChangeNotifier {
   Rect visible = const Rect.fromLTWH(0, 0, 1, 1);
 
   /// 屏幕中心（像素）：准星就画在这里，判定"进环"也是对这一个点。
-  Offset get _centerPx => viewport == Size.zero
-      ? Offset.zero
-      : Offset(
-          viewport.width * (visible.left + visible.width / 2),
-          viewport.height * (visible.top + visible.height / 2),
-        );
+  /// 准星像素位置。屏幕中心的准星只有一个定义，判定和绘制都读它：
+  /// 竖屏放在上三分线（拍人时眼睛就在那里），横屏放可见区域正中。
+  Offset get _centerPx => Offset(
+        _crosshairNormalized.dx * _pxWidth,
+        _crosshairNormalized.dy * _pxHeight,
+      );
 
-  /// 风景目标地平线在画面上的高度（0..1）。天空多就放在上方三分之一，
-  /// 否则放在下方三分之一：两条线重合时，天地比例刚好是三分之一。
-  double get horizonLineY {
-    final double sky = _state.detection?.sceneSignals?.skyRatio ?? 0;
-    return sky > 0.5 ? _horizonSkyFraction : _horizonGroundFraction;
-  }
+  /// 风景目标地平线的高度（0..1）：和人像准星同一个锚点（上三分线）。
+  double get horizonLineY => reticleFramingY;
 
   /// 是否有跟踪画面传递过来（只在真机上有）。
   bool get hasFrameImages => _frameImage != null || _sceneTarget != null;
@@ -252,9 +261,11 @@ class CameraGuidanceController extends ChangeNotifier {
     if (size.width < 1 || size.height < 1) return;
     if ((size.width - viewport.width).abs() < 1 &&
         (size.height - viewport.height).abs() < 1) {
+      _recomputeReticle();
       return;
     }
     viewport = size;
+    _recomputeReticle();
     // A real surface change moves the pixel-space ring; the anchor itself is
     // fixed in normalized space, so keep it but bump its epoch so the zoom
     // budget and dot filter re-arm. This runs during layout, so it must not
@@ -279,10 +290,18 @@ class CameraGuidanceController extends ChangeNotifier {
         (rect.top - visible.top).abs() < 0.001 &&
         (rect.width - visible.width).abs() < 0.001 &&
         (rect.height - visible.height).abs() < 0.001) {
+      _recomputeReticle();
       return;
     }
     visible = rect;
+    // 尺寸没变但被挪动过（横竖屏切换、抽屉收起）时，setViewport 会提前
+    // 返回，这里补一次重算，准星和判定跟着新的可见区域走。
+    _recomputeReticle();
   }
+
+  /// 视口或可见区域变了：锚点要重新取一次（布局期间不能通知监听者，
+  /// 分析帧里自然带上新值）。
+  void _recomputeReticle() {}
 
   /// Rebuilds the fixed aim point. Only deliberate events may call this.
   void _rebuildAnchor({
@@ -386,10 +405,11 @@ class CameraGuidanceController extends ChangeNotifier {
     // holding a phone is never perfectly still at the gyro's resolution.
     _movingSince ??= now;
     if (now.difference(_movingSince!) < _motionHold) return;
-    if (_state.guidanceReady || _state.status == CameraGuidanceStatus.aligned) {
+    // 手在晃：只让"保持稳定"的进度归零，不改变任何判定结论——判定只是
+    // 给用户的参考，不拦快门，也没有"可以拍/不能拍"这回事。
+    if (_state.stabilityProgress > 0) {
       stabilityTracker.reset();
-      _setState(_state.copyWith(
-          status: CameraGuidanceStatus.moving, stabilityProgress: 0));
+      _setState(_state.copyWith(stabilityProgress: 0));
     }
   }
 
@@ -410,6 +430,14 @@ class CameraGuidanceController extends ChangeNotifier {
     _zoomAdjusting = false;
     _zoomTarget = null;
     _spanAtZoom = _zoomForSpan ?? 1;
+    // 这份取景的焦段已经落地：到此为止，不再重新规划（"只调一次"）。但取景窗
+    // 是屏幕上的节奏（框先给人看），不因为镜头走完就提前收起。
+    _zoomResolved = true;
+    // 刚落地的那一档就是"这一帧的取像倍率"：下一刻再量，框和它是对上的，
+    // 不能因为重新量了一次就再推一遍同档，否则框永远收不起来。
+    // 注意：尺子的倍率换算只在 _applyZoomLevel 里做一次；这里再除一次
+    // 就会把同一帧的量算小两遍，镜头于是越推越远。
+    _guideZoom = _zoomForSpan;
     stabilityTracker.reset();
     _setState(_state.copyWith(
       zoomAdjusting: false,
@@ -584,6 +612,7 @@ class CameraGuidanceController extends ChangeNotifier {
     _candidateScene = null;
     _candidateSceneAt = null;
     _mode = SceneMode.none;
+    _displayMode = SceneMode.none;
     _modeCandidateAt = null;
     _wantsFrame = false;
     _span = null;
@@ -743,6 +772,9 @@ class CameraGuidanceController extends ChangeNotifier {
       return;
     }
     _lastAnalyzedAt = now;
+    // 这一帧拍下时镜头是否正在走变焦：结果回来时页面可能已经走完了，
+    // 但画面仍然是变焦之前的，不能当成新的一帧去判"对准"。
+    _wasZoomBusy = _zoomAdjusting || _zoomBusy;
     _analysisInFlight = true;
     unawaited(_analyze(frame));
   }
@@ -781,10 +813,12 @@ class CameraGuidanceController extends ChangeNotifier {
           hasSubject = true;
         }
       }
-      // 行人或车辆在画面里小于 8% 时一律忽略：景区里走过一个路人，镜头
-      // 不该把他当成主体追过去。位置只记下来，给风景做"有人挡着"的提示。
-      final bool incidental =
-          hasSubject && _isIncidental(detection!.subjectRect!);
+      // 走到画面里的路人、开过去的车，不是要拍的主体：风景看向远处时，
+      // 镜头不该被一个走过的人带走。这条只作用于"风景构图"——人像里
+      // 站在远处的人就是用户要拍的人，再小也算主体。
+      final bool incidental = hasSubject &&
+          _mode == SceneMode.scenery &&
+          _isIncidental(detection!);
       _absorbPeople(detection, hasSubject, now);
       if (incidental) {
         hasSubject = false;
@@ -994,17 +1028,61 @@ class CameraGuidanceController extends ChangeNotifier {
       }
       final Rect target = _lockedTarget ?? automatic;
 
-      // 人物大小：鼻尖到髋部，只在人像/动物/静物里量。风景量的是路人，
-      // 不是要拍的东西。
+      // 目标环的位置先定下来：它决定要不要动镜头——屏幕上根本没有环可对
+      // 时，推镜只会让画面更糟。
+      final Rect? rawSubject = detection.subjectRect;
+      // 人物大小：鼻尖到髋部。没有骨架的主体（美食、花、宠物）退回检测框
+      // 高度换算；风景量的是路人，不是要拍的东西，所以不量。
+      final double? rawSpan =
+          rawSubject == null ? null : _rawSpanFor(detection);
       final double? span =
-          _mode == SceneMode.subject ? _measureSpan(detection, hasSubject) : null;
+          _mode == SceneMode.subject ? _smoothSpan(rawSpan) : null;
       _aim = _trackAim(detection, hasSubject, now);
+      // 环画在两眼中点上，那是"她"的位置；引导线从准星连到这个点，而不是
+      // 检测框中心。
+      _ringCenter = _mode == SceneMode.scenery
+          ? (_hasSceneTarget ? _groundSceneAt : null)
+          : (_mode == SceneMode.subject && hasSubject ? _aim : null);
+
+      // 呈现出去的"模式"必须是屏幕上真能看到的那个：人走了、环没了，
+      // 就不能还告诉页面"这是人像对准阶段"，否则画家按风景画、页面按
+      // 人像显示，两边对不上。
+      _displayMode = _mode == SceneMode.scenery
+          ? SceneMode.scenery
+          : (_ringCenter != null ? SceneMode.subject : SceneMode.none);
 
       // ---- 对准判定：屏幕中心是准星，目标是环 ----
-      _ringCenter = _resolveRing(hasSubject);
       final bool ringVisible = _ringCenter != null && viewport != Size.zero;
+      // 人像里但量不出人在哪（框太大或者没有对准点）：自动焦段拿不到可信
+      // 的大小，保持不动，等下一帧；拖太久才放弃。
+      // 取景框是**镜头用的**，不是给人看的：框给出"人该占多大"的基准，
+      // 镜头据此把焦段推到合适的档；焦段一定，框就立刻收成环。
+      // 取景框是镜头用的，不是给人看的：框给出"人该占多大"的基准，镜头据此
+      // 把焦段推到合适的档；镜头一动框就在，镜头停框就收成环。
+      // 具体是否显示在下面调度完变焦之后决定（_framingActive）。
+      bool spanUnmeasurable = false;
+      if (_mode == SceneMode.subject && hasSubject && span == null) {
+        _unmeasurableSince ??= now;
+        spanUnmeasurable = true;
+        // 量不出大小给镜头用：等满两秒也不再框着屏幕，直接进入对准。
+        if (now.difference(_unmeasurableSince!) > const Duration(seconds: 2)) {
+          _zoomResolved = true;
+          spanUnmeasurable = false;
+        }
+      } else {
+        _unmeasurableSince = null;
+      }
       final bool ringAligned = _withinReticle(_ringCenter, _ringRadiusPx);
       _ringAligned = ringAligned;
+      // "把准星对准她"：屏幕中心那枚准星，落到她脸上的目标环里。准星是
+      // 固定的，动的是环——判定就是环心离准星有多近。
+      final Offset? ringPx = _toScreen(_ringCenter);
+      final Offset reticlePx = _centerPx;
+      _ringAlignedToCrosshair = ringPx != null &&
+          (ringPx - reticlePx).distance <= alignmentTolerancePx;
+      final CrosshairNudge crosshair = ringPx == null
+          ? CrosshairNudge.none
+          : nudgeFromPx(reticlePx, ringPx);
       final AlignmentResult result = _evaluateAlignment(
         hasSubject: hasSubject,
         ringVisible: ringVisible,
@@ -1026,40 +1104,78 @@ class CameraGuidanceController extends ChangeNotifier {
       // ---- 自动焦段：一次取景只算一次 ----
       _guidanceCurrentCapped = false;
       bool requestedZoom = false;
-      if (!_zoomResolved &&
-          !_zoomAdjusting &&
-          !_zoomBusy &&
-          _zoomTarget == null &&
-          _canAutoZoom) {
-        final double? wanted = _plannedZoom(span);
-        if (wanted != null) {
-          _zoomTarget = wanted;
-          _zoomToken += 1;
-          _zoomAdjusting = true;
-          _spanAtZoom = _zoomForSpan ?? 1;
-          requestedZoom = true;
+      // 上一帧还在走变焦：这一帧的检测是变焦之前的画面，先别下结论。
+      bool zoomPending = _wasZoomBusy;
+      // 没有骨架的主体（美食、花）用检测框高度换算尺子，单帧会跳着变；
+      // 尺子还在抖就暂不下结论，等它稳下来再算。
+      final double? spanBefore = _span;
+
+      // 一帧只做一件事：镜头在走（或刚走完、这帧画面还是走之前的）时不重规划，
+      // 否则推焦途中每帧都在算新档位，镜头永远"还在调整"，屏幕上就一直是框。
+      //
+      // DOKA 的兜底：实现方迟迟不回报"落地"时，取景框也必须自己收起来。
+      // 阶段推进绝不能依赖一个可能永远不来的回调——否则界面会死在
+      // "正在自动调整取景"上，用户连对准这一步都看不到。
+      if (_zoomAdjusting &&
+          _zoomAdjustStartedAt != null &&
+          now.difference(_zoomAdjustStartedAt!) > _zoomAdjustWatchdog) {
+        _zoomAdjusting = false;
+        _zoomResolved = true;
+        _zoomAdjustStartedAt = null;
+      }
+      if (!_wasZoomBusy && !_zoomAdjusting && _zoomTarget == null && _canAutoZoom) {
+        if (spanUnmeasurable) {
+          // 量不出人在哪：不动镜头，也先别宣布就绪。
+          zoomPending = true;
         } else {
-          // 不需要动（已经够大）或者动不了（到最低档人物还是小）：这份
-          // 取景的自动焦段到此结束，不再反复修正。
-          _zoomResolved = !_guidanceCurrentCapped;
+          // 镜头按框跟随（慢跟随）：主体大小和框对不上才重算一次。
+          final double? wanted = _plannedZoom(span);
+          if (wanted != null) {
+            _zoomTarget = wanted;
+            _zoomToken += 1;
+            _zoomAdjusting = true;
+            _zoomAdjustStartedAt = now;
+            _spanAtZoom = _zoomForSpan ?? 1;
+            requestedZoom = true;
+            zoomPending = true;
+          } else if (span != null &&
+              spanBefore != null &&
+              spanBefore > 0 &&
+              span.isFinite &&
+              ((span - spanBefore).abs() / spanBefore) > 0.06) {
+            // 大小还在变：等它稳一帧再算档位，别拿半路的数去推镜。
+            zoomPending = true;
+          } else {
+            _zoomResolved = true;
+          }
         }
       }
       final bool zooming = _zoomAdjusting || _zoomBusy;
+      // 取景框出现在"正在为这次取景定焦段"的这一刻，并在镜头停下的那一帧立刻
+      // 收成环。它存在的长度由镜头决定，不靠任何固定时长。
+      final bool framing = _wantsFrame && _anchor != null && zooming;
       // 页面走变焦的这 350ms 里，相机画面还有 120–300ms 的延迟：此刻的
       // 检测说的是焦段动之前的事，拿它判"对准"只会先错再对。
       final bool settledFrame = !_zoomAdjusting;
 
       final bool alignedNow = settledFrame &&
-          ringAligned &&
+          _ringAlignedToCrosshair &&
           horizon.abs() <= _tiltHintRadians;
-      final bool stable =
-          !zooming && stabilityTracker.update(aligned: alignedNow, now: now);
+      // 自动焦段还没动完（规划着或正在走）：此刻的"对准"只是这一步的结果，
+      // 稳定窗只是往前走，不宣布就绪——否则镜头一动，快门先亮一下再灭。
+      final bool held = stabilityTracker.update(aligned: alignedNow, now: now);
+      // 取景窗（框还在屏幕上）里不宣布就绪：屏幕上是框，说"就是现在"会和画面矛盾。
+      // 只有镜头在动、稳定窗没走满、或还在取景段时，才不报就绪。
+      final bool stable = held && !zoomPending && !framing;
+
       final CameraGuidanceStatus status;
       if (stable) {
         status = CameraGuidanceStatus.ready;
       } else if (alignedNow) {
         status = CameraGuidanceStatus.aligned;
-      } else if (ringVisible) {
+      } else if (ringVisible ||
+          result.direction != GuidanceDirection.findSubject) {
+        // 环在画面里没进准星，或者已经端平在等稳定：都算"调整中"。
         status = CameraGuidanceStatus.moving;
       } else {
         status = CameraGuidanceStatus.recognizing;
@@ -1067,13 +1183,21 @@ class CameraGuidanceController extends ChangeNotifier {
 
       // 每个阶段只留一种元素：取景阶段画推荐取景框，对准阶段画准星和
       // 目标环。两者之间是一次 220ms 的"框收缩成环"，不是淡入淡出。
+      // DOKA 的阶段只看"用户该做什么"，不看"镜头在做什么"：
+      //   认出人 → 把人放进取景框；框收到位上 → 把准星对准她。
+      // 镜头推焦是背景动作，它推它的，屏幕上该给的对准提示一刻都不停。
+      // 以前把"镜头在走"做成一个阶段，镜头回报晚一步，界面就整屏停在
+      // "正在自动调整取景"，用户连对准这一步都看不到。
+      // 取景框仍然画出来（框是镜头定焦段的基准），但它不再拦住对准。
       final GuidePhase phase;
-      if (_wantsFrame && !_zoomResolved && _anchor != null) {
-        phase = GuidePhase.framing;
-      } else if (zooming) {
-        phase = GuidePhase.zooming;
-      } else if (ringVisible) {
+      if (ringVisible) {
         phase = stable ? GuidePhase.locked : GuidePhase.aligning;
+      } else if (_mode == SceneMode.scenery) {
+        // 风景没有环可对：屏幕上只有两条地平线，准星照常画。
+        phase = stable ? GuidePhase.locked : GuidePhase.aligning;
+      } else if (framing) {
+        // 人已经认出来、框已经就位：这一步的指令是"把人放进框里"。
+        phase = GuidePhase.framing;
       } else {
         phase = GuidePhase.recognizing;
       }
@@ -1081,6 +1205,11 @@ class CameraGuidanceController extends ChangeNotifier {
       final bool clutter = _mode == SceneMode.scenery &&
           !_hasSceneTarget &&
           _peopleNearCenter;
+      // 先按准星偏差说话：屏幕上那条线就是用户要看的东西。
+      final String? crosshairHint =
+          crosshair == CrosshairNudge.none
+              ? null
+              : nudgeHint(crosshair, scenery: _mode == SceneMode.scenery);
       _updateHint(
         _hintFor(
           result: result,
@@ -1088,9 +1217,10 @@ class CameraGuidanceController extends ChangeNotifier {
           scene: scene,
           hasSubject: hasSubject,
           hasRing: ringVisible,
-          ringAligned: ringAligned,
+          ringAligned: _ringAlignedToCrosshair,
           clutter: clutter,
           step: step,
+          crosshairHint: crosshairHint,
         ),
         now,
       );
@@ -1145,7 +1275,8 @@ class CameraGuidanceController extends ChangeNotifier {
         activeCompositionKind:
             step == null ? (picked?.kind ?? _lockedKind) : null,
         ringRect: _ringRectFromAnchor,
-        showTargetGuide: _mode != SceneMode.none,
+        // 认出主体才有"去找"这回事；风景先画地平线，点选之后才有环。
+        showTargetGuide: ringVisible || _wantsFrame,
         trackingFresh: hasSubject,
         zoomAdjusting: zooming,
         zoomCapped: _guidanceCurrentCapped,
@@ -1160,14 +1291,16 @@ class CameraGuidanceController extends ChangeNotifier {
         clearSubjectPoint: _dot == null,
         subjectOpacity: _subjectOpacity,
         phase: phase,
-        mode: _mode,
+        mode: _displayMode,
         aimPoint: _aim,
         clearAimPoint: _aim == null,
         aimOpacity: _aimOpacity,
         targetRingCenter: _ringCenter,
         clearTargetRing: _ringCenter == null,
         sceneAimLine: _mode == SceneMode.scenery && _ringCenter == null,
-        ringAligned: _ringAligned,
+        ringAligned: _ringAlignedToCrosshair,
+        crosshair: _crosshairNormalized,
+        nudge: crosshair,
         targetLost: _sceneLost && _mode == SceneMode.scenery,
         visible: visible,
         mirrored: mirrorPreview,
@@ -1188,6 +1321,8 @@ class CameraGuidanceController extends ChangeNotifier {
     } catch (_) {
       if (!_disposed) resetTracking();
     } finally {
+      // 即使这一帧中途提前返回，只要算出了目标档位也要通知页面。
+      if (_zoomTarget != null && !_disposed) notifyListeners();
       latency.stop();
       _adaptiveInterval = Duration(
           milliseconds: latency.elapsedMilliseconds > 160
@@ -1265,7 +1400,21 @@ class CameraGuidanceController extends ChangeNotifier {
   bool get _hasSceneTarget => _ringCenter != null && !_sceneLost;
 
   /// 行人、车辆在画面里小于 8% 时一律忽略。
-  static bool _isIncidental(Rect rect) => rect.width * rect.height < 0.08;
+  /// 远处的行人、开过去的路人、车流：它们是"画面里有东西"，不是要拍的主体。
+  /// 只有人/车在画面里小于 8% 才忽略；美食、花、静物再小也是用户要拍的东西。
+  static bool _isIncidental(VisionDetection detection) {
+    final Rect? rect = detection.subjectRect;
+    if (rect == null) return false;
+    final String label = detection.label.toLowerCase();
+    final bool personOrVehicle = detection.scene == PhotoScene.portrait ||
+        label.contains("person") ||
+        label.contains("car") ||
+        label.contains("truck") ||
+        label.contains("bus") ||
+        label.contains("motorcycle");
+    if (!personOrVehicle) return false;
+    return rect.width * rect.height < 0.08;
+  }
 
   /// 人/车出现时记下位置，只用于风景里的"有人挡着"提示，从不当作主体。
   void _absorbPeople(VisionDetection? detection, bool hasSubject, DateTime now) {
@@ -1363,26 +1512,38 @@ class CameraGuidanceController extends ChangeNotifier {
         now.difference(lostAt) >= const Duration(milliseconds: 1500) &&
         _zoomResolved) {
       _zoomResolved = false;
-        debugPrint("[guide] subject back after "
-          "${now.difference(lostAt).inMilliseconds}ms: recompose");
     }
   }
 
   DateTime? _lostAt;
 
-  /// 人物大小（鼻尖→髋部）。人用骨骼量，物体用检测框高度换算成同一个
-  /// 尺子；两者都按时间平滑，单帧抖动不会换算成一次焦段命令。
-  double? _measureSpan(VisionDetection detection, bool hasSubject) {
-    final double? raw = hasSubject
-        ? (detection.subjectSpan ??
-            (detection.subjectRect == null
-                ? null
-                : detection.subjectRect!.height * 0.45))
-        : null;
-    if (raw == null) return _span;
-    _span = _span == null ? raw : _span! * 0.6 + raw * 0.4;
+  /// 当前的原始尺子：有骨骼就是鼻尖→髋部，没有就按检测框高度 × 0.45
+  /// 换算成同一把尺子（物体没有骨架，只能这样量）。
+  double? _rawSpanFor(VisionDetection detection) {
+    final double? span = detection.subjectSpan;
+    if (span != null && span > 0) return span;
+    final Rect? rect = detection.subjectRect;
+    if (rect == null || rect.height <= 0) return _span;
+    return rect.height * 0.45;
+  }
+
+  /// 时间平滑：单帧抖动不会换算成一次焦段命令。
+  ///
+  /// 尺子统一换算到 1× 再存：检测是在当前倍率下量出来的，2× 时人看起来
+  /// 是两倍大，不除以倍率，镜头会以为"已经够大"，永远不推。
+  double? _smoothSpan(double? raw) {
+    if (raw == null || !raw.isFinite || raw <= 0) return _span;
+    final double zoom = _zoomForSpan ?? 1;
+    final double atUnit = raw / (zoom <= 0 ? 1 : zoom);
+    _span = _span == null ? atUnit : _span! * 0.6 + atUnit * 0.4;
+    // 尺子记的是"这一刻镜头停在哪一档量出来的"：不更新这个基准，
+    // 下一帧会把同一个量再按新倍率除一次，尺子越缩越小、镜头越推越远。
+    _spanAtZoom = zoom;
     return _span;
   }
+
+  /// 人像里量不出尺子已经多久（用来在 2 秒后放弃自动焦段）。
+  DateTime? _unmeasurableSince;
 
   /// 自动焦段只在人像、动物、美食、花草、静物里有意义。风景没有"裁进框
   /// 里的人"，风景那一侧改画地平线，不碰镜头。
@@ -1398,13 +1559,14 @@ class CameraGuidanceController extends ChangeNotifier {
   /// 并没有跟着变，吸到用户点得到的档上，胶囊和画面才永远对得上。
   double? _plannedZoom(double? span) {
     if (span == null || _anchor == null) return null;
+    // 尺子存的是 1× 下的值；当前倍率由页面回报。
     final double current = _zoomForSpan ?? 1;
-    final Rect frame = _anchor!.frameRect;
+    const Rect frame = CameraGuidanceState.aimRect;
     // 鼻尖→髋部约占身高 45%，所以人物该占的画面高度大约是框高的两倍。
     final double wanted = (frame.height * 2).clamp(0.2, 0.95);
     if (!((span - wanted) / wanted).abs().isFinite) return null;
-    // 已经在目标大小 ±20% 之内：不动。一次取景只调一次，调完再修正就是回弹。
-    if (((span - wanted) / wanted).abs() <= 0.2) return null;
+    // 已经在目标大小 ±45% 之内：不动。一次取景只调一次，调完再修正就是回弹。
+    if (((span - wanted) / wanted).abs() <= 0.45) return null;
     final bool fullBody = _state.detection?.pose?["leftAnkle"] != null ||
         _state.detection?.pose?["rightAnkle"] != null;
     final double? target = AutoFrame.targetZoomFor(
@@ -1420,6 +1582,8 @@ class CameraGuidanceController extends ChangeNotifier {
     if (target == null) return null;
     // 已经是这一档就不动。
     if ((target - current).abs() < 0.08) return null;
+    // 上一份取景刚落到这一档：画面就是这一档拍的，不再重复推。
+    if (_guideZoom != null && (target - _guideZoom!).abs() < 0.08) return null;
     // 到了最低档人物还是小：镜头帮不上，提示用户走近两步。
     if (target <= _minZoom + 0.001 && span < wanted * 0.8) {
       _guidanceCurrentCapped = true;
@@ -1429,11 +1593,15 @@ class CameraGuidanceController extends ChangeNotifier {
   }
 
   void _applyZoomLevel(double zoom) {
-    _zoomForSpan = zoom;
-    // 尺子随倍率等比生长；下一次检测马上覆盖它。
+    // 倍率没变就不动尺子：重复"投影"会把同一帧的量一遍遍缩放，尺子越缩
+    // 越小，镜头就被带着越推越远（这正是之前焦距乱动的另一半来源）。
+    if (_zoomForSpan != null && (_zoomForSpan! - zoom).abs() < 0.001) return;
     final double? span = _span;
-    if (span != null) _span = AutoFrame.projectedSpan(span, _spanAtZoom, zoom);
+    if (span != null && _spanAtZoom > 0) {
+      _span = AutoFrame.projectedSpan(span, _spanAtZoom, zoom);
+    }
     _spanAtZoom = zoom;
+    _zoomForSpan = zoom;
   }
 
   double _minZoom = 1;
@@ -1452,21 +1620,12 @@ class CameraGuidanceController extends ChangeNotifier {
     _applyZoomLevel(zoom);
   }
 
-  /// 目标环的位置：人像里贴在人对准点上；风景里贴在用户点选的目标上。
-  /// 都没有就为空——屏幕中心只剩准星。
-  Offset? _resolveRing(bool hasSubject) {
-    if (_mode == SceneMode.scenery) return _hasSceneTarget ? _groundSceneAt : null;
-    if (_mode == SceneMode.subject && hasSubject) {
-      return _aim;
-    }
-    return null;
-  }
 
   bool _withinReticle(Offset? ring, double radius) {
-    if (ring == null || viewport == Size.zero) return false;
+    // 没有视口时和 _toScreen 一样退回归一化空间，判定和绘制才是同一套算术。
+    if (ring == null) return false;
     final Offset center = _centerPx;
-    final Offset px =
-        Offset(ring.dx * viewport.width, ring.dy * viewport.height);
+    final Offset px = Offset(ring.dx * _pxWidth, ring.dy * _pxHeight);
     final double distance = (px - center).distance;
     // 进 0.65R、出 0.95R：进环要求整点落进去，出门留滞回，手抖不会闪。
     return _ringAligned ? distance <= radius * 0.95 : distance <= radius * 0.65;
@@ -1476,6 +1635,32 @@ class CameraGuidanceController extends ChangeNotifier {
   double get _ringRadiusPx => AlignmentEngine.ringRadiusFor(
         viewport == Size.zero ? const Size(390, 844) : viewport,
       );
+
+  /// 准星在画面上的位置（归一化）：竖屏放在"准星锚点"上，横屏放在可见
+  /// 区域正中——竖直方向的空间更宽裕。
+  Offset get reticleNormalized => viewport == Size.zero
+      ? const Offset(0.5, 0.5)
+      : viewport.width >= viewport.height
+          ? Offset(
+              visible.left + visible.width / 2,
+              visible.top + visible.height / 2,
+            )
+          : reticleAnchor(visible);
+
+  /// 归一化 → 像素。没有视口（例如还没有布局）时退回归一化空间：判定用的是
+  /// 同一套算术，只是单位不同，结果不能因为"没有像素"就永远判不成对准。
+  double get _pxWidth => viewport == Size.zero ? 1 : viewport.width;
+  double get _pxHeight => viewport == Size.zero ? 1 : viewport.height;
+
+  Offset? _toScreen(Offset? normalized) => normalized == null
+      ? null
+      : Offset(normalized.dx * _pxWidth, normalized.dy * _pxHeight);
+
+  bool _ringAlignedToCrosshair = false;
+
+  /// 准星位置。每次用到时直接从当前视口和可见区域算：布局会在分析帧
+  /// 中途改这两个值，缓存一帧就会让准星落在过期的位置上。
+  Offset get _crosshairNormalized => reticleNormalized;
 
   /// 对准点：两眼中点（或鼻尖），一欧元滤波；丢检时衰减而不是消失。
   final OneEuroFilter _aimFilter = OneEuroFilter();
@@ -1494,13 +1679,17 @@ class CameraGuidanceController extends ChangeNotifier {
       return raw;
     }
     final double dt = now.difference(_aimAt ?? now).inMicroseconds / 1e6;
+    // 同一个点在手抖级别内：不动。否则滤波器会沿着一阶滞后的方向慢慢"爬"，
+    // 目标静止时环也会漂到没有人的地方——这是之前环跑到下巴下方的原因。
+    if ((raw - _aim!).distance < 0.004) {
+      _aimAt = now;
+      return _aim;
+    }
     Offset next = _aimFilter.filter(raw, dt);
     final Offset? aim = _aim;
+    // 画面上的环和准星用的是同一个点：不做额外限速，只做滤波，避免静止时
+    // 环慢慢爬向目标。
     if (aim != null && (next - aim).distance < 0.0025) next = aim;
-    if (aim != null && (next - aim).distance > 0.02) {
-      final Offset delta = next - aim;
-      next = aim + delta / delta.distance * 0.02;
-    }
     _aim = next;
     _aimAt = now;
     return _aim;
@@ -1535,22 +1724,38 @@ class CameraGuidanceController extends ChangeNotifier {
     required double horizon,
   }) {
     if (_mode == SceneMode.scenery && !ringVisible) {
-      // 风景没有主体：提示用户点一下要拍的东西。地平线由画家画，
-      // 端平手机仍旧由最上层的 tilt 提示负责。
-      return const AlignmentResult(
-        isAligned: false,
-        withinRing: false,
-        direction: GuidanceDirection.findSubject,
-        message: "点一下要拍的塔或亭子",
-        progress: 0,
+      // 风景没有主体：屏幕上没有"把准星对准谁"这回事。手机的实时水平线
+      // 与目标地平线重合就是端平；歪了就说歪了，不歪才引导用户点一下
+      // 要拍的东西（点完才会有目标环）。
+      if (horizon.abs() > _tiltHintRadians) {
+        return const AlignmentResult(
+          isAligned: false,
+          withinRing: false,
+          direction: GuidanceDirection.none,
+          message: "端平手机，让地平线放平",
+          progress: 0.5,
+        );
+      }
+      // 风景的就绪就是"端平且稳定"：地平线由画家画，稳定窗还照常计时。
+      return AlignmentResult(
+        isAligned: true,
+        withinRing: true,
+        direction: GuidanceDirection.none,
+        message: "地平线稳住了，可以拍",
+        progress: 1,
       );
     }
     if (!ringVisible) {
-      return const AlignmentResult(
+      // DOKA 的一致性：中心准星一直在，找不到目标时准星就摆在正中间，
+      // 让人"把准星对准她"。画面里还没认出人时找不到对象，所以说的是
+      // 找人，而不是一条没有主语的指令。
+      return AlignmentResult(
         isAligned: false,
         withinRing: false,
         direction: GuidanceDirection.findSubject,
-        message: "把准星对准她",
+        message: _mode == SceneMode.scenery
+            ? "点一下要拍的塔或亭子"
+            : (hasSubject ? "把准星对准她" : "把手机转向想拍的人"),
         progress: 0,
       );
     }
@@ -1607,13 +1812,15 @@ class CameraGuidanceController extends ChangeNotifier {
     required bool ringAligned,
     required bool clutter,
     required CameraGuidanceStep? step,
+    String? crosshairHint,
   }) {
     if (_state.horizonRadians.abs() > _tiltHintRadians) {
       return "端平手机，让地平线放平";
     }
     if (scene != null) return scene.message;
     if (isDeviceMoving) return "先稳住手机";
-    if (_zoomAdjusting) return "正在自动调整取景范围";
+    // 镜头推焦是背景动作，不占用户的主提示位：屏幕上该让人对准，就让人对准。
+    // 以前这里会说"正在自动调整取景范围"，用户以为要等，其实什么都不用做。
     // 自动焦段接管的时候，距离由镜头负责，提示语不再让用户同时靠近：
     // 镜头在推、用户在走，两个都在改人物大小，画面只会越改越乱。
     if (_guidanceCurrentCapped) {
@@ -1621,15 +1828,25 @@ class CameraGuidanceController extends ChangeNotifier {
     }
     if (_mode == SceneMode.scenery && !hasRing) {
       if (clutter) return "有人走过，稍等一下再拍";
-      // 风景没有"对准谁"这回事：比起让用户点一下，先说地平线该怎么摆
-      // （往上/往下一点），点选是下一步。
+      // 风景的主提示永远是这条：屏幕上两条线，让它们重合。
+      if (ringAligned) {
+        // 已经端平且稳定：换一句"可以拍"，并引导去点选要拍的东西。
+        return "地平线对上了 · 点一下要拍的塔或亭子";
+      }
+      // 风景没有"对准谁"这回事：先说地平线该怎么摆，点选是下一步。
       final HorizonNudge nudge = _state.detection?.horizonNudge ?? HorizonNudge.none;
       if (nudge != HorizonNudge.none) return HorizonGuide.message(nudge);
-      return "点一下要拍的塔或亭子";
+      if (_hasDeviceRoll && _deviceRoll.abs() <= _tiltHintRadians) {
+        // 已经端平、地平线也对上：这时才轮到"点一下要拍的东西"。
+        return "点一下要拍的塔或亭子";
+      }
+      return "端平手机，让两条线重合";
     }
     if (_sceneLost) return "再点一下要拍的主体";
     if (!hasSubject && _mode != SceneMode.scenery) return null;
     if (pose != null && !pose.isMatched) return pose.message;
+    // 屏幕上那条从准星指向环的线，就是用户要说的话。
+    if (crosshairHint != null) return crosshairHint;
     if (ringAligned) return null;
     if (result.direction == GuidanceDirection.none) return null;
     return result.message;

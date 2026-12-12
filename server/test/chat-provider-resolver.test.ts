@@ -1,7 +1,8 @@
 // 统一 chat 模型出口（2026-12-08 定调）：归属统一 + 口径人格统一。
 //   1. 有可用 BYOK → 用用户的 key（钱是他的额度）
 //   2. 有绑定却取不出（主密钥轮换/密文损坏）→ null，绝不回落平台顶上
-//   3. 无绑定 / 无 actorId → 回落运营方 provider
+//   3. 无绑定 / 无 actorId → 回落运营方 provider（仅单机形态；
+//      多租户云端 ACCESS_AUTH_REQUIRED=1 时调用方把 fallback gate 成 null → BYOK-only）
 // 主动性各模块（情报判定、成稿、开口、浓缩、通话）与用户轮共用这一份实现。
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -86,4 +87,19 @@ test("fallback 未启用：返回 null（全模板模式，不抛错）", () => 
     fallback: () => null,
   });
   assert.equal(resolve("u1@local"), null);
+});
+
+test("多租户云端口径（2026-12-12）：调用方把 fallback gate 成 null → 无绑定拿不到 provider（BYOK-only）", () => {
+  const platform = fakeProvider("platform");
+  const mine = fakeProvider("byok");
+  // 生产装配（agent-core / create-app-services）：ACCESS_AUTH_REQUIRED=1 时
+  // fallback 返回 null——平台 key 只留给搜索引擎等平台侧服务，不烧在用户轮上。
+  const strictFallback = () => null;
+  const resolve = createChatProviderResolver({
+    bindings: () => fakeStore({ "u1@local": { provider: mine } }),
+    fallback: strictFallback,
+  });
+  assert.equal(resolve("u1@local"), mine); // 有 BYOK 照常
+  assert.equal(resolve("newbie@local"), null); // 新用户无绑定：引导配置，不用平台 key
+  assert.equal(resolve(null), null); // 无 actorId 同样不兜底
 });

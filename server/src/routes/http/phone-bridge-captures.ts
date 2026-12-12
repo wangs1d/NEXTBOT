@@ -1,5 +1,5 @@
 import { getDataDir } from "../../config/data-dir.js";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -29,7 +29,13 @@ function tokenOk(request: FastifyRequest): boolean {
   const headerToken =
     String(request.headers.authorization ?? "").replace(/^Bearer\s+/i, "").trim();
   const provided = queryToken || headerToken;
-  return provided.length > 0 && provided === expected;
+  if (!provided) return false;
+  // 恒定时间比较（2026-12-12）：`===` 会在首个不同字节短路，理论上可被计时
+  // 侧信道逐字符枚举出机器令牌。长度不同直接判否（长度本身不是秘密）。
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 export type PhoneBridgeCaptureDeps = {

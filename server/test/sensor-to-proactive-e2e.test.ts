@@ -232,7 +232,9 @@ test("E2E-2 跨源实体检索：一次查询同时命中邮件与日历（Muse�
 
 // ─── 第二段：统一库/传感器 → 世界板 → 规则 → 投递（用户真正关心的「是否会主动发起」）───
 
-test("E2E-4 日历订阅（ICS）→ 世界板 nextEvent → meeting_soon → 投递", async () => {
+test("E2E-4 日历订阅（ICS）→ 世界板 nextEvent（不再产 meeting_soon 硬规则事件）", async () => {
+  // 2026-12-12：meeting_soon 硬规则删除，日程预告改由 AgentPulse 材料 + Prompt 引导。
+  // ICS 日程仍须进世界板（供 arbiter 的 nextEventMin 打断成本），但不再产出规则事件。
   const h = makeHarness();
   try {
     h.icsRows.push({
@@ -247,10 +249,7 @@ test("E2E-4 日历订阅（ICS）→ 世界板 nextEvent → meeting_soon → �
     await h.tick();
 
     const kinds = h.events.map((e) => e.kind);
-    assert.ok(kinds.includes("meeting_soon"), `ICS 日程应驱动 meeting_soon：${kinds}`);
-    // 临会提醒按设计正文留空（话术层生成），因此走 speak 车道而非 trySend 直投
-    assert.ok(h.spoken.length >= 1, "临会提醒应交给 speak 车道开口");
-    assert.match(h.spoken[0].title, /周会/, `开口提案应含日程名: ${JSON.stringify(h.spoken[0])}`);
+    assert.ok(!kinds.includes("meeting_soon"), `ICS 日程不应再驱动硬规则事件：${kinds}`);
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }

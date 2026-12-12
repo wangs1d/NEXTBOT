@@ -4,13 +4,17 @@
 // 主会话消息完全不受影响。注册表只存标题/时间，消息正文在线程里。
 //
 // 端点：
-//  - GET    /api/side-chats?actorId=&q=      列表（标题 + 实时预览/条数/最近时间）
-//  - POST   /api/side-chats {actorId,title}  新建（该 actor 已有零内容旁聊时直接
+//  - GET    /api/side-chats?q=                列表（标题 + 实时预览/条数/最近时间）
+//  - POST   /api/side-chats {title}           新建（该 actor 已有零内容旁聊时直接
 //            复用返回，响应带 reused:true；显式传 title 视为明确要新开，不复用）
-//  - PATCH  /api/side-chats {actorId,id,title} 重命名
-//  - DELETE /api/side-chats?actorId=&id=     删除（同时清空该线程）
+//  - PATCH  /api/side-chats {id,title}        重命名
+//  - DELETE /api/side-chats?id=               删除（同时清空该线程）
+//
+// 身份（2026-12-12）：actorId 一律从请求凭据裁决（`requireActor`），
+// query/body 里的 actorId 不再参与归属——此前裸传别人邮箱即可读写别人的旁聊。
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import {
   parseMessageTimestamp,
   readMessageTimestampPrefix,
@@ -74,10 +78,10 @@ export function registerSideChatRoutes(app: FastifyInstance): void {
   app.get<{ Querystring: { actorId?: string; q?: string } }>(
     "/api/side-chats",
     async (request, reply) => {
-      const actorId = String(request.query?.actorId ?? "").trim();
-      if (!actorId) {
-        return reply.code(400).send({ ok: false, error: "actorId required" });
-      }
+      // 身份从请求凭据裁决而来（周界 hook），不再读 ?actorId=：
+      // 此前裸传别人邮箱就能列出别人的旁聊。
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const q = String(request.query?.q ?? "").trim().toLowerCase();
       const entries = await registry.list(actorId);
       const chats = entries.map((entry) => {
@@ -109,10 +113,8 @@ export function registerSideChatRoutes(app: FastifyInstance): void {
     "/api/side-chats",
     async (request, reply) => {
       const body = request.body ?? {};
-      const actorId = String(body.actorId ?? "").trim();
-      if (!actorId) {
-        return reply.code(400).send({ ok: false, error: "actorId required" });
-      }
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       // 复用零内容旁聊（2026-11-24）：侧边栏反复点「新建」不该攒出一堆空会话，
       // 已有从未发过消息的旁聊时路由回它。显式传 title = 明确要新开，不复用。
       if (!String(body.title ?? "").trim()) {
@@ -155,10 +157,11 @@ export function registerSideChatRoutes(app: FastifyInstance): void {
     "/api/side-chats",
     async (request, reply) => {
       const body = request.body ?? {};
-      const actorId = String(body.actorId ?? "").trim();
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const id = String(body.id ?? "").trim();
-      if (!actorId || !id) {
-        return reply.code(400).send({ ok: false, error: "actorId and id required" });
+      if (!id) {
+        return reply.code(400).send({ ok: false, error: "id required" });
       }
       const entry = await registry.rename(actorId, id, body.title);
       if (!entry) {
@@ -180,10 +183,11 @@ export function registerSideChatRoutes(app: FastifyInstance): void {
   app.delete<{ Querystring: { actorId?: string; id?: string } }>(
     "/api/side-chats",
     async (request, reply) => {
-      const actorId = String(request.query?.actorId ?? "").trim();
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const id = String(request.query?.id ?? "").trim();
-      if (!actorId || !id) {
-        return reply.code(400).send({ ok: false, error: "actorId and id required" });
+      if (!id) {
+        return reply.code(400).send({ ok: false, error: "id required" });
       }
       const removed = await registry.remove(actorId, id);
       if (!removed) {

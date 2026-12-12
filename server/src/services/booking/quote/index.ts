@@ -35,7 +35,9 @@ export {
 } from "./flyai-quote-source.js";
 export {
   clearFlyaiResponseCache,
+  dropFlyaiSessionCache,
   flyaiCacheTtlMs,
+  runWithFlyaiSession,
 } from "./flyai-response-cache.js";
 export {
   createCtripFlightSource,

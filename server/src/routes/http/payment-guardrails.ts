@@ -11,7 +11,7 @@
 // 返回给 Agent，由 Agent 向用户解释。
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { getPaymentConfig, getPaymentGuardrailConfig } from "../../config/payment-config.js";
 import { getPaymentOrderLedger } from "../../services/payment-order-ledger.js";
 import { PaymentService } from "../../services/payment-service.js";
@@ -38,9 +38,11 @@ export function registerPaymentGuardrailRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.get("/api/payment/guardrails", async (request) => {
-    const q = request.query as { userId?: string; sessionId?: string };
-    const actorId = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
+  // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值——支付额度与
+  // 订单都属于账号，裸传别人邮箱能看别人的消费与订单。
+  app.get("/api/payment/guardrails", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
     const guardrails = getPaymentGuardrailConfig();
     const dayStart = new Date();
     dayStart.setHours(0, 0, 0, 0);
@@ -48,10 +50,11 @@ export function registerPaymentGuardrailRoutes(app: FastifyInstance): void {
     return { ok: true, guardrails, todayUsedCny: Math.round(todayUsed * 100) / 100 };
   });
 
-  app.get("/api/payment/orders", async (request) => {
+  app.get("/api/payment/orders", async (request, reply) => {
     const query = request.query as { limit?: string; userId?: string; sessionId?: string };
     const limit = Math.min(Math.max(Number(query.limit) > 0 ? Number(query.limit) : 50, 1), 200);
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
     const orders = getPaymentOrderLedger().list(limit, actorId);
     return { ok: true, count: orders.length, orders };
   });

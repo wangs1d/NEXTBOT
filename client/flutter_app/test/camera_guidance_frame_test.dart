@@ -91,30 +91,30 @@ void main() {
     expect(a.height, closeTo(o.height, 0.001));
   });
 
-  test("框与环互斥：alpha 之和 ≤ 1.05 且不同时为 1", () {
+  test("框与环互斥：每个阶段只有一种元素，收缩期间也只有一个图形", () {
     for (double t = 0; t <= 1.0001; t += 0.05) {
-      final ({double frame, double ring}) framing =
-          guideAlphas(GuidePhase.framing, t);
-      expect(framing.frame + framing.ring, lessThanOrEqualTo(1.05));
-      expect(framing.frame == 1 && framing.ring == 1, isFalse);
+      final GuideElements framing = guideElements(GuidePhase.framing, t);
+      // 取景阶段永远只有框，环不出现。
+      expect(framing.frame, isTrue);
+      expect(framing.ring, isFalse);
 
-      final ({double frame, double ring}) aligning =
-          guideAlphas(GuidePhase.aligning, t);
-      expect(aligning.frame + aligning.ring, lessThanOrEqualTo(1.05));
-      expect(aligning.frame == 1 && aligning.ring == 1, isFalse);
+      final GuideElements aligning = guideElements(GuidePhase.aligning, t);
+      // 对准阶段永远不出框；crop 期间是同一个图形在收缩，框和环都"没有"。
+      expect(aligning.frame, isFalse);
+      expect(aligning.frame && aligning.ring, isFalse);
     }
-    final ({double frame, double ring}) start =
-        guideAlphas(GuidePhase.framing, 0);
-    expect(start.frame, 1);
-    expect(start.ring, 0);
-    final ({double frame, double ring}) end =
-        guideAlphas(GuidePhase.aligning, 1);
-    expect(end.frame, 0);
-    expect(end.ring, 1);
-    final ({double frame, double ring}) none =
-        guideAlphas(GuidePhase.recognizing, 0.5);
-    expect(none.frame, 0);
-    expect(none.ring, 0);
+    expect(guideElements(GuidePhase.framing, 0).ring, isFalse);
+    final GuideElements end = guideElements(GuidePhase.aligning, 1);
+    expect(end.frame, isFalse);
+    expect(end.ring, isTrue);
+    expect(end.morph, 1);
+    final GuideElements mid = guideElements(GuidePhase.aligning, 0.5);
+    expect(mid.frame, isFalse);
+    expect(mid.ring, isFalse);
+    expect(mid.morph, closeTo(0.5, 0.0001));
+    final GuideElements none = guideElements(GuidePhase.recognizing, 0.5);
+    expect(none.frame, isFalse);
+    expect(none.ring, isFalse);
   });
 
   test("主体填满目标框后，阶段从 framing 切到 aligning", () async {
@@ -128,7 +128,8 @@ void main() {
       visionEngine: _SequenceVisionEngine(<VisionDetection>[
         // 明显小于目标框：高度只占六成，镜头还要往里推。
         const VisionDetection(
-            subjectRect: Rect.fromLTWH(.35, .35, .20, .30),
+            subjectRect: Rect.fromLTWH(.35, .18, .30, .52),
+            aimPoint: Offset(.5, .44),
             scene: PhotoScene.portrait),
         VisionDetection(subjectRect: matched, scene: PhotoScene.portrait),
       ]),
@@ -140,15 +141,19 @@ void main() {
     controller.submitFrame(_testFrame());
     await Future<void>.delayed(Duration.zero);
     expect(controller.state.anchor, isNotNull);
-    expect(controller.state.phase, GuidePhase.framing);
+    // 人被认出来、环有了位置：阶段就是对准。取景框是镜头定焦段用的
+    // 基准，画在准星上，但它不再把阶段卡在"取景"。
+    expect(
+        controller.state.phase,
+        anyOf(GuidePhase.aligning, GuidePhase.locked));
 
-    // The subject box is smoothed, so give it a few frames to actually fit the
-    // recommended frame before the stage hands off.
-    for (int i = 0; i < 10; i++) {
-      clock = clock.add(const Duration(milliseconds: 200));
-      controller.submitFrame(_testFrame());
-      await Future<void>.delayed(Duration.zero);
-    }
+    final double? target = controller.takeZoomTarget();
+    expect(target, isNotNull);
+    controller.submitZoomLevel(target!);
+    controller.onZoomApplied(controller.zoomToken);
+    clock = clock.add(const Duration(milliseconds: 200));
+    controller.submitFrame(_testFrame());
+    await Future<void>.delayed(Duration.zero);
     expect(
         controller.state.phase,
         anyOf(GuidePhase.aligning, GuidePhase.locked));

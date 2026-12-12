@@ -197,8 +197,7 @@ _RruleParts? _parseRrule(String rule) {
 }
 
 /// 返回严格晚于 [after] 的下一次发生；无则 null。
-DateTime? nextRruleOccurrence(String rule, DateTime anchor, DateTime after) {
-  final p = _parseRrule(rule);
+DateTime? nextRruleOccurrence(String rule, DateTime anchor, DateTime after) {  final p = _parseRrule(rule);
   if (p == null) return null;
   if (p.freq == "WEEKLY" && p.byday.isEmpty) return null;
 
@@ -243,3 +242,30 @@ DateTime? nextRruleOccurrence(String rule, DateTime anchor, DateTime after) {
   }
   return null;
 }
+
+// ─── 系统时钟写入（2026-12-12「Agent 定闹钟直接进系统时钟」） ───
+
+/// RRULE → 系统时钟 EXTRA_DAYS（java.util.Calendar 常量：1=周日..7=周六）。
+///
+/// 重复闹钟只写一次进系统时钟，循环交给系统时钟按 EXTRA_DAYS 自己转（单向 API，
+/// 端侧无法逐跳改写）。系统时钟没有月/年重复档，MONTHLY 与缺失 BYDAY 的 WEEKLY
+/// 返回 null = 落成单次（App 侧主路仍按 RRULE 逐跳响，不受影响）。
+List<int>? systemClockDaysFromRule(String? rule) {
+  if (rule == null || rule.trim().isEmpty) return null;
+  final p = _parseRrule(rule);
+  if (p == null) return null;
+  switch (p.freq) {
+    case "DAILY":
+      // 每天循环（含 RRULE 不带 BYDAY 的纯 DAILY）；带 BYDAY 的"工作日"档按天写
+      if (p.byday.isEmpty) return const [1, 2, 3, 4, 5, 6, 7];
+      return p.byday.map(_dartWeekdayToCalendar).toList()..sort();
+    case "WEEKLY":
+      if (p.byday.isEmpty) return null;
+      return p.byday.map(_dartWeekdayToCalendar).toList()..sort();
+    default: // MONTHLY / 其它：系统时钟无对应循环档
+      return null;
+  }
+}
+
+/// 本文件 RRULE 解析的星期序（0=周日..6=周六）→ Calendar 常量（1=周日..7=周六）
+int _dartWeekdayToCalendar(int wd) => wd + 1;

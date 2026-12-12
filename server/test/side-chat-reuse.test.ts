@@ -8,6 +8,9 @@
  *  3. 显式传 title = 明确要新开，即使存在零内容旁聊也不复用。
  *
  * 注册表与线程落盘都钉到临时目录，绝不碰真实数据根。
+ *
+ * 身份（2026-12-12）：路由不再读 body 里的 actorId，改为从请求裁决结果取名；
+ * 这里用 `installTestIdentity` 显式声明「本请求身份 = ACTOR」。
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -26,12 +29,14 @@ const { registerSideChatRoutes } = await import("../src/routes/http/side-chats.j
 const { getChatThreadStore } = await import("../src/external-model/chat-thread-store.js");
 const { sideChatSessionId } = await import("../src/agent/master-chat-session.js");
 const { getSideChatRegistry } = await import("../src/services/side-chat-registry.js");
+const { installTestIdentity } = await import("./support/test-identity.js");
 const { default: Fastify } = await import("fastify");
 
 const ACTOR = "reuse-actor-1";
 
 const app = Fastify({ logger: false });
 registerSideChatRoutes(app);
+installTestIdentity(app, ACTOR);
 
 interface CreatedChat {
   reused?: boolean;
@@ -42,7 +47,7 @@ async function postCreate(title?: string): Promise<CreatedChat> {
   const res = await app.inject({
     method: "POST",
     url: "/api/side-chats",
-    payload: { actorId: ACTOR, ...(title ? { title } : {}) },
+    payload: { ...(title ? { title } : {}) },
   });
   assert.equal(res.statusCode, 200);
   return JSON.parse(res.body) as CreatedChat;

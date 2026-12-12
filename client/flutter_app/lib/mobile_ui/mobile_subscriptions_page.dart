@@ -36,7 +36,9 @@ class MobileSubscriptionsPage extends StatefulWidget {
   State<MobileSubscriptionsPage> createState() => _MobileSubscriptionsPageState();
 }
 
-/// 汇总口径三档：周 / 月 / 年（全部由月成本折算，年付订阅自动摊平）。
+/// 汇总口径三档：周 / 月 / 年——三个统计窗口的「真实扣款」（2026-12-12 口径改版）。
+/// 不再是对月成本的线性折算：每条订阅按续费日 + 周期落进对应窗口累加实扣金额，
+/// 年付扣款月不再被摊平吃掉；摊平值（折算平均 ¥/月）降级为比较用辅助行。
 enum _PeriodView { weekly, monthly, annual }
 
 class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
@@ -51,6 +53,12 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
 
   /// 手机桥是否在线：设备直读本机会员/续费短信是主通道。
   bool _phoneConnected = false;
+
+  /// 当前滑开的订阅 id（左滑露删除钮时记下；同一时刻只开一张）。
+  String? _openSwipeId;
+
+  /// 正在删除的订阅 id：确认后到请求返回之间把它藏起来，避免重复点击。
+  String? _deletingId;
 
   @override
   void initState() {
@@ -291,10 +299,36 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
 
   List<Map<String, dynamic>> get _items {
     final List<dynamic> raw = (_sub["items"] as List<dynamic>?) ?? const <dynamic>[];
-    return raw.whereType<Map<String, dynamic>>().toList(growable: false);
+    return raw
+        .whereType<Map<String, dynamic>>()
+        // 正在删的那条先从列表里摘掉：确认后请求在途时它不该再被点一次
+        .where((Map<String, dynamic> it) =>
+            _deletingId == null || it["id"]?.toString() != _deletingId)
+        .toList(growable: false);
   }
 
   num get _monthlyTotal => (_sub["monthlyTotal"] as num?) ?? 0;
+
+  /// 当前档对应的服务端窗口 key（week / month / year）。
+  String get _windowKey => switch (_view) {
+        _PeriodView.weekly => "week",
+        _PeriodView.monthly => "month",
+        _PeriodView.annual => "year",
+      };
+
+  /// 服务端算好的实际扣款窗口（旧服务端没有时为 null，客户端回退折算口径）。
+  Map<String, dynamic>? get _windowData {
+    final Map<String, dynamic> windows =
+        (_sub["windows"] as Map<String, dynamic>?) ?? const <String, dynamic>{};
+    return windows[_windowKey] as Map<String, dynamic>?;
+  }
+
+  /// 即将扣款（服务端按日期排好的最近 3 笔）。
+  List<Map<String, dynamic>> get _upcoming {
+    final List<dynamic> raw =
+        (_sub["upcoming"] as List<dynamic>?) ?? const <dynamic>[];
+    return raw.whereType<Map<String, dynamic>>().toList(growable: false);
+  }
 
   Map<String, dynamic>? get _latestBatch {
     final Object? raw = _sub["latestBatch"];
@@ -308,7 +342,23 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     return raw.whereType<Map<String, dynamic>>().toList(growable: false);
   }
 
+  /// 汇总卡主标题：所选窗口的「真实扣款」。
+  String get _summaryCaption => switch (_view) {
+        _PeriodView.weekly => "本周实际扣款",
+        _PeriodView.monthly => "本月实际扣款",
+        _PeriodView.annual => "未来一年扣款",
+      };
+
+  String get _summarySuffix => switch (_view) {
+        _PeriodView.weekly => "本周",
+        _PeriodView.monthly => "本月",
+        _PeriodView.annual => "未来 12 个月",
+      };
+
+  /// 主数字：优先服务端窗口实扣；旧服务端没有 windows 时回退月成本折算（兼容期）。
   String get _totalText {
+    final Map<String, dynamic>? w = _windowData;
+    if (w != null) return "¥${_fmt((w["total"] as num?) ?? 0)}";
     final num monthly = _monthlyTotal;
     return switch (_view) {
       _PeriodView.weekly => "¥${_fmt(monthly * 7 / 30)}",
@@ -322,6 +372,30 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
         _PeriodView.monthly => "/ 月",
         _PeriodView.annual => "/ 年",
       };
+
+  /// 档位 chip 里的小字窗口提示（周/月档解析服务端 label，年档固定）。
+  String? get _chipSub {
+    final Map<String, dynamic>? w = _windowData;
+    return switch (_view) {
+      _PeriodView.weekly ||
+      _PeriodView.monthly =>
+        w == null ? null : _shortRange(w["label"]?.toString() ?? ""),
+      _PeriodView.annual => "12个月",
+    };
+  }
+
+  /// `12月8日 – 12月14日` → `12/8–14`（同月省略后月）；解析失败原样返回。
+  static String _shortRange(String label) {
+    final RegExpMatch? m = RegExp(
+      r"^(\d{1,2})月(\d{1,2})日\s*–\s*(\d{1,2})月(\d{1,2})日$",
+    ).firstMatch(label.trim());
+    if (m == null) return label;
+    final int m1 = int.parse(m.group(1)!);
+    final int d1 = int.parse(m.group(2)!);
+    final int m2 = int.parse(m.group(3)!);
+    final int d2 = int.parse(m.group(4)!);
+    return m1 == m2 ? "$m1/$d1–$d2" : "$m1/$d1–$m2/$d2";
+  }
 
   static String _fmt(num v) {
     final double d = v.toDouble();
@@ -394,10 +468,140 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     }
   }
 
+  // ─── 删除（左滑露钮） ─────────────────────────────────────
+
+  /// 左滑删除整条链路：确认弹窗 → DELETE → 本地立即摘掉（服务端已落盘）。
+  ///
+  /// 返回 true 表示已删（卡片可以收起/从列表消失）；false = 用户取消或失败，
+  /// 滑动组件据此把卡片收回去，避免「看着删了其实没删」。
+  Future<bool> _confirmDelete(Map<String, dynamic> item) async {
+    final String id = item["id"]?.toString() ?? "";
+    if (id.isEmpty || _busy) return false;
+    final String merchant = item["merchant"]?.toString() ?? "这条订阅";
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: const Text("删除订阅"),
+        content: Text("「$merchant」将从订阅台账里彻底删除，不可恢复。\n"
+            "账单里已发生的扣款不受影响。"),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text("取消"),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: TextButton.styleFrom(foregroundColor: const Color(0xFFE5484D)),
+            child: const Text("删除"),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return false;
+
+    setState(() {
+      _busy = true;
+      _deletingId = id;
+    });
+    try {
+      final http.Response res = await (widget.client ?? NbClient())
+          .delete(Uri.parse(
+              "${ApiConfig.httpBase}/api/dynamics/subscriptions/${Uri.encodeQueryComponent(id)}"
+              "?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}"))
+          .timeout(const Duration(seconds: 20));
+      String? error;
+      if (res.statusCode != 200) {
+        error = "服务端返回 ${res.statusCode}";
+        try {
+          final Object? decoded = jsonDecode(res.body);
+          if (decoded is Map<String, dynamic> && decoded["error"] != null) {
+            error = decoded["error"].toString();
+          }
+        } catch (_) {
+          /* 非 JSON 响应保持状态码提示 */
+        }
+      }
+      // 在途期间页面被弹走也不影响：本地数据该摘还是摘，缓存必须同步，
+      // 否则返回列表页还会从缓存里看到这条「已删」的订阅。
+      _removeSubscriptionLocally(id);
+      if (error != null) throw Exception(error);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("已删除「$merchant」")),
+        );
+      }
+      // 汇总卡/即将扣款/动态页订阅卡的口径都在服务端算：静默重拉对齐
+      // （不 await，失败也不打扰——列表已经删掉了）。
+      unawaited(_reloadSummaryQuietly());
+      return true;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content: Text(
+                  "删除失败：${e.toString().replaceFirst("Exception: ", "")}")),
+        );
+      }
+      return false;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _deletingId = null;
+          if (_openSwipeId == id) _openSwipeId = null;
+        });
+      }
+    }
+  }
+
+  /// 本地摘掉一条订阅并同步落盘缓存（下次进页秒显的就是删后的样子）。
+  /// 汇总 / 即将扣款 / 窗口实扣都是服务端算的，这里不重算——删成功后由
+  /// [_reloadSummaryQuietly] 拉一份新的覆盖，拉失败也不打扰（列表已删掉）。
+  void _removeSubscriptionLocally(String id) {
+    final List<dynamic> raw = (_sub["items"] as List<dynamic>?) ?? const <dynamic>[];
+    final List<Map<String, dynamic>> kept = raw
+        .whereType<Map<String, dynamic>>()
+        .where((Map<String, dynamic> it) => it["id"]?.toString() != id)
+        .toList(growable: false);
+    final Map<String, dynamic> next = <String, dynamic>{
+      ..._sub,
+      "items": kept,
+      "count": kept.length,
+    };
+    MobilePageCache.instance.write("dynamics-subscriptions", <String, dynamic>{
+      "ok": true,
+      "subscriptions": next,
+    });
+    if (mounted) setState(() => _sub = next);
+  }
+
+  /// 删除后的静默重拉：只更新汇总/窗口/即将扣款等派生数据，失败不弹错
+  /// （列表已经删掉了，再弹一个错误条只会让用户以为删失败）。
+  Future<void> _reloadSummaryQuietly() async {
+    try {
+      final Uri uri = Uri.parse(
+          "${ApiConfig.httpBase}/api/dynamics/subscriptions?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
+      final http.Response res = await (widget.client ?? NbClient())
+          .get(uri)
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200 || !mounted) return;
+      final Map<String, dynamic> body =
+          jsonDecode(res.body) as Map<String, dynamic>;
+      if (body["ok"] != true) return;
+      MobilePageCache.instance.write("dynamics-subscriptions", body);
+      if (!mounted) return;
+      setState(() {
+        _sub = (body["subscriptions"] as Map<String, dynamic>?) ??
+            const <String, dynamic>{};
+      });
+    } catch (_) {
+      // 静默：列表已完成删除，汇总下次进页会重新拉到
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       backgroundColor: p.background,
       appBar: _GlassBar(title: "我的订阅"),
@@ -417,42 +621,55 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
           ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
           : _error != null
               ? _buildError(p)
-              : Stack(
-                  children: <Widget>[
-                    Positioned.fill(child: MobileGlassHalo(dark: dark)),
-                    SafeArea(
-                      child: RefreshIndicator(
-                        onRefresh: _load,
-                        child: ListView(
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-                          children: <Widget>[
-                            _buildSummary(p),
-                            if (_candidates.isNotEmpty) ...<Widget>[
-                              const SizedBox(height: 10),
-                              _buildCandidatesBand(p),
-                            ],
-                            if (_latestBatch != null) ...<Widget>[
-                              const SizedBox(height: 10),
-                              _buildBatchBar(p),
-                            ],
-                            const SizedBox(height: 12),
-                            if (_items.isEmpty)
-                              _buildEmpty(p)
-                            else
-                              for (final Map<String, dynamic> item in _items)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 8),
-                                  child: _SubRow(
-                                    item: item,
-                                    onEdit: () => _showEditSheet(item),
-                                  ),
+              : SafeArea(
+                  child: RefreshIndicator(
+                    onRefresh: _load,
+                    child: ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+                      children: <Widget>[
+                        _buildSummary(p),
+                        if (_items.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 10),
+                          _buildUpcoming(p),
+                        ],
+                        if (_candidates.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 10),
+                          _buildCandidatesBand(p),
+                        ],
+                        if (_latestBatch != null) ...<Widget>[
+                          const SizedBox(height: 10),
+                          _buildBatchBar(p),
+                        ],
+                        const SizedBox(height: 12),
+                        if (_items.isEmpty)
+                          _buildEmpty(p)
+                        else ...<Widget>[
+                          _buildListHeader(p),
+                          for (final Map<String, dynamic> item in _items)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: _SwipeToDeleteRow(
+                                open: _openSwipeId == item["id"]?.toString(),
+                                onOpen: () => setState(
+                                    () => _openSwipeId = item["id"]?.toString()),
+                                onClose: () {
+                                  if (_openSwipeId == item["id"]?.toString()) {
+                                    setState(() => _openSwipeId = null);
+                                  }
+                                },
+                                onDelete: () => _confirmDelete(item),
+                                child: _SubRow(
+                                  item: item,
+                                  viewKey: _windowKey,
+                                  onEdit: () => _showEditSheet(item),
                                 ),
-                          ],
-                        ),
-                      ),
+                              ),
+                            ),
+                        ],
+                      ],
                     ),
-                  ],
+                  ),
                 ),
     );
   }
@@ -480,18 +697,44 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     );
   }
 
-  /// 顶部汇总：本月订阅支出 + 年/月/周切换 + 订阅数。
+  /// 顶部汇总：所选窗口的真实扣款 + 已扣/待扣拆分 + 摊平参考 + 三档切换。
+  /// 主数字语义 = 该窗口内钱包真实被扣走的钱（Copilot 式「已扣 vs 还剩」拆分）。
   Widget _buildSummary(MobilePalette p) {
     final int count = _items.length;
+    final Map<String, dynamic>? w = _windowData;
+    final bool legacy = w == null; // 旧服务端：没有窗口数据，回退折算口径
+    final String windowLabel = w?["label"]?.toString() ?? "";
+    final num charged = (w?["charged"] as num?) ?? 0;
+    final num upcomingAmt = (w?["upcoming"] as num?) ?? 0;
+    final int chargeCount = ((w?["count"] as num?) ?? 0).toInt();
     return MobileGlassPanel(
       radius: BorderRadius.circular(16),
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            "订阅支出",
-            style: TextStyle(color: p.textSecondary, fontSize: 12),
+          Row(
+            children: <Widget>[
+              Text(
+                legacy ? "订阅支出" : _summaryCaption,
+                style: TextStyle(color: p.textSecondary, fontSize: 12),
+              ),
+              if (!legacy && windowLabel.isNotEmpty) ...<Widget>[
+                const SizedBox(width: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: p.divider),
+                  ),
+                  child: Text(
+                    windowLabel,
+                    style: TextStyle(color: p.textMuted, fontSize: 10),
+                  ),
+                ),
+              ],
+            ],
           ),
           if (_phoneConnected || _mailConnected) ...<Widget>[
             const SizedBox(height: 4),
@@ -528,15 +771,27 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
               ),
               const SizedBox(width: 6),
               Text(
-                _viewLabel,
+                legacy ? _viewLabel : _summarySuffix,
                 style: TextStyle(color: p.textMuted, fontSize: 13),
               ),
               const Spacer(),
               Text(
-                "$count 项",
+                legacy ? "$count 项" : "$chargeCount 笔扣款",
                 style: TextStyle(color: p.textSecondary, fontSize: 12),
               ),
             ],
+          ),
+          if (!legacy) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              "已扣 ¥${_fmt(charged)} · 还剩 ¥${_fmt(upcomingAmt)} 未扣",
+              style: TextStyle(color: p.textSecondary, fontSize: 11),
+            ),
+          ],
+          const SizedBox(height: 4),
+          Text(
+            "折算平均 ¥${_fmt(_monthlyTotal)}/月 · 年付已摊进月成本，仅用于比较",
+            style: TextStyle(color: p.textMuted, fontSize: 11),
           ),
           const SizedBox(height: 10),
           Row(
@@ -549,6 +804,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                 Expanded(
                   child: _PeriodChip(
                     label: label,
+                    sub: _view == view ? _chipSub : null,
                     selected: _view == view,
                     onTap: () => setState(() => _view = view),
                   ),
@@ -557,6 +813,55 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
               ],
             ],
           ),
+        ],
+      ),
+    );
+  }
+
+  /// 「即将扣款」：最近 3 笔倒计时预告（Bobby 式 x 天后；≤3 天反白强调）。
+  Widget _buildUpcoming(MobilePalette p) {
+    if (_upcoming.isEmpty) return const SizedBox.shrink();
+    return MobileGlassPanel(
+      radius: BorderRadius.circular(16),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.only(left: 2, bottom: 2),
+            child: Text(
+              "即将扣款",
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          for (int i = 0; i < _upcoming.length; i++) ...<Widget>[
+            if (i > 0)
+              Container(height: 1, color: p.divider),
+            _UpcomingRow(item: _upcoming[i]),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 列表小节头：排序说明 + 当前窗口高亮提示。
+  Widget _buildListHeader(MobilePalette p) {
+    final String hint = switch (_view) {
+      _PeriodView.weekly => "高亮行 = 本周内扣款",
+      _PeriodView.monthly => "高亮行 = 本月内扣款",
+      _PeriodView.annual => "高亮行 = 未来一年内扣款",
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+      child: Row(
+        children: <Widget>[
+          Text("全部订阅", style: TextStyle(color: p.textMuted, fontSize: 11)),
+          const Spacer(),
+          Text(hint, style: TextStyle(color: p.textMuted, fontSize: 11)),
         ],
       ),
     );
@@ -1099,20 +1404,24 @@ class _GlassBar extends StatelessWidget implements PreferredSizeWidget {
 }
 
 /// 年/月/周切换片：选中的反白（黑底白字 / 白底黑字），黑白两主题对称。
+/// [sub] 是选中级的小字窗口提示（如 12/8–14、12月、12个月）。
 class _PeriodChip extends StatelessWidget {
   const _PeriodChip({
     required this.label,
     required this.selected,
     required this.onTap,
+    this.sub,
   });
 
   final String label;
+  final String? sub;
   final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
+    final bool hasSub = selected && (sub?.isNotEmpty ?? false);
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -1129,13 +1438,30 @@ class _PeriodChip extends StatelessWidget {
               color: selected ? p.accent : p.divider,
             ),
           ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: selected ? p.onAccent : p.textSecondary,
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-            ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Text(
+                label,
+                style: TextStyle(
+                  color: selected ? p.onAccent : p.textSecondary,
+                  fontSize: 12,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+              if (hasSub) ...<Widget>[
+                const SizedBox(width: 4),
+                Text(
+                  sub!,
+                  style: TextStyle(
+                    color: selected
+                        ? p.onAccent.withValues(alpha: 0.65)
+                        : p.textSecondary,
+                    fontSize: 10,
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -1143,11 +1469,194 @@ class _PeriodChip extends StatelessWidget {
   }
 }
 
-/// 一条订阅：首字头像 + 名称/周期/来源 + 金额/下次扣款。点按弹编辑面板。
+/// 左滑删除（2026-12-12 改为随行滑入式 / drawer 式，主流列表交互）：
+/// 删除钮与卡片是**同一个滑动单元**——整行（卡片 + 右端红色删除段）跟随手势
+/// 一起左移，删除钮从右边缘随卡片一同滑入，而不是固定垫在卡片底下被「揭」
+/// 出来。滑开后视觉上就是「同一张卡，右端一小段变成删除按钮」。
+/// 不做整卡滑走（Dismissible）：订阅金额/日期是用户要反复看的，
+/// 误滑一下不该直接消失；点删除钮仍走确认弹窗 + 服务端删除。
+class _SwipeToDeleteRow extends StatefulWidget {
+  const _SwipeToDeleteRow({
+    required this.open,
+    required this.onOpen,
+    required this.onClose,
+    required this.onDelete,
+    required this.child,
+  });
+
+  final bool open;
+  final VoidCallback onOpen;
+  final VoidCallback onClose;
+
+  /// 返回 true = 已删除（不再复位，由列表移除该行）。
+  final Future<bool> Function() onDelete;
+  final Widget child;
+
+  /// 露出的删除钮可见宽度（整行左移上限；左边缘另有 14px 压进卡片圆角下面）。
+  static const double actionWidth = 76;
+
+  /// 卡片圆角半径：删除钮左端要压进这个宽度，滑开时卡片右角正好落在红色
+  /// 背景上，两段看起来是同一张卡。
+  static const double _cardRadius = 14;
+
+  @override
+  State<_SwipeToDeleteRow> createState() => _SwipeToDeleteRowState();
+}
+
+class _SwipeToDeleteRowState extends State<_SwipeToDeleteRow>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 180),
+    value: widget.open ? 1.0 : 0.0,
+  );
+  bool _dragging = false;
+  bool _deleting = false;
+
+  double get _dx => -_SwipeToDeleteRow.actionWidth * _ctrl.value;
+
+  @override
+  void didUpdateWidget(covariant _SwipeToDeleteRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 页级单开：另一张卡被滑开时本卡收到 open=false，动画收回。
+    if (!widget.open && oldWidget.open && !_dragging) _ctrl.reverse();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _onDragUpdate(DragUpdateDetails d) {
+    _dragging = true;
+    _ctrl.value = (_ctrl.value - d.delta.dx / _SwipeToDeleteRow.actionWidth)
+        .clamp(0.0, 1.0);
+  }
+
+  void _onDragEnd(DragEndDetails d) {
+    _dragging = false;
+    final bool fastOpen = d.velocity.pixelsPerSecond.dx < -400;
+    if (_ctrl.value > 0.45 || fastOpen) {
+      widget.onOpen();
+      _ctrl.forward();
+    } else {
+      widget.onClose();
+      _ctrl.reverse();
+    }
+  }
+
+  Future<void> _handleDeleteTap() async {
+    if (_deleting) return;
+    setState(() => _deleting = true);
+    final bool deleted = await widget.onDelete();
+    if (!mounted) return;
+    setState(() => _deleting = false);
+    // 未删（取消确认 / 接口失败）：收起滑动态返回原样；已删交给列表移除。
+    if (!deleted) _ctrl.reverse();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double rowWidth = constraints.maxWidth;
+        return ClipRect(
+          // 整个滑动单元（卡片 + 删除段）一起平移，ClipRect 负责裁掉行外溢出：
+          // 收起时删除段藏在行右边界之外，滑开时正好移进行内。
+          child: AnimatedBuilder(
+            animation: _ctrl,
+            builder: (BuildContext context, Widget? child) =>
+                Transform.translate(offset: Offset(_dx, 0), child: child),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                // 删除段：与卡片同层，随卡片一起从右侧滑入（不是固定垫底）。
+                // 左边缘压进卡片圆角下方 14px：滑开后卡片右角的透明圆弧正好
+                // 露出底下的红色，两段拼成一张圆角完整的卡。
+                Positioned(
+                  right: -_SwipeToDeleteRow.actionWidth,
+                  top: 0,
+                  bottom: 0,
+                  width: _SwipeToDeleteRow.actionWidth + _SwipeToDeleteRow._cardRadius,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _handleDeleteTap,
+                    child: Container(
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFE5484D),
+                        borderRadius: BorderRadius.horizontal(
+                          right: Radius.circular(_SwipeToDeleteRow._cardRadius),
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: _deleting
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                valueColor:
+                                    AlwaysStoppedAnimation<Color>(Colors.white),
+                              ),
+                            )
+                          : const Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: <Widget>[
+                                Icon(Icons.delete_outline_rounded,
+                                    color: Colors.white, size: 22),
+                                SizedBox(height: 2),
+                                Text(
+                                  "删除",
+                                  style: TextStyle(
+                                      color: Colors.white, fontSize: 11),
+                                ),
+                              ],
+                            ),
+                    ),
+                  ),
+                ),
+                // 卡片本体：跟随手势整体左移，删除段跟着一起从右侧进来。
+                SizedBox(
+                  width: rowWidth,
+                  child: GestureDetector(
+                    onHorizontalDragStart: (_) => setState(() => _dragging = true),
+                    onHorizontalDragUpdate: _onDragUpdate,
+                    onHorizontalDragEnd: _onDragEnd,
+                    onHorizontalDragCancel: () =>
+                        setState(() => _dragging = false),
+                    // 滑开态下点卡片本体 = 收起（不能顺手把编辑面板也弹出来）
+                    onTap: () {
+                      if (_ctrl.value > 0) {
+                        widget.onClose();
+                        _ctrl.reverse();
+                      }
+                    },
+                    child: widget.child,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 一条订阅：首字头像 + 名称/徽标 + 金额；第二行按当前窗口给倒计时标签。
+/// 不在当前窗口的行降透明度（周档一眼看出「本周只剩这笔」），点按弹编辑面板。
 class _SubRow extends StatelessWidget {
-  const _SubRow({required this.item, required this.onEdit});
+  const _SubRow({
+    required this.item,
+    required this.viewKey,
+    required this.onEdit,
+  });
 
   final Map<String, dynamic> item;
+
+  /// 当前汇总档的窗口 key（week/month/year），决定高亮与标签形态。
+  final String viewKey;
   final VoidCallback onEdit;
 
   @override
@@ -1162,90 +1671,225 @@ class _SubRow extends StatelessWidget {
       item["nextRenewalDate"]?.toString(),
     );
     final num amount = (item["amount"] as num?) ?? 0;
+    final num monthly = (item["monthlyCost"] as num?) ?? amount;
+    final bool inWindow =
+        ((item["inWindow"] as Map<String, dynamic>?)?[viewKey]) == true;
+    final int? days = (item["daysUntilNext"] as num?)?.toInt();
     final String initial = merchant.characters.first.toUpperCase();
+    final bool dimmed = !inWindow;
+
+    // 行内标签：窗口内 = 反白倒计时 pill；窗口外/无日期 = 常规灰字。
+    final String pillText = days == null
+        ? (nextDate.isEmpty ? "待确认" : "$nextDate 扣款")
+        : days <= 0
+            ? "今天扣款 ¥${_MobileSubscriptionsPageState._fmt(amount)}"
+            : "$days 天后 · $nextDate ¥${_MobileSubscriptionsPageState._fmt(amount)}";
+    final String plainText = <String>[
+      if (period.isNotEmpty) "每$period",
+      source,
+      if (nextDate.isNotEmpty) (days == null ? nextDate : "$days 天后 · $nextDate"),
+    ].join(" · ");
+
     return Material(
       color: Colors.transparent,
-      child: MobileGlassPanel(
-        radius: BorderRadius.circular(14),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        child: InkWell(
-          onTap: onEdit,
-          borderRadius: BorderRadius.circular(14),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 34,
-                height: 34,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: p.innerFieldBackground,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  initial,
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+      child: Opacity(
+        opacity: dimmed ? 0.42 : 1,
+        child: MobileGlassPanel(
+          radius: BorderRadius.circular(14),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: InkWell(
+            onTap: onEdit,
+            borderRadius: BorderRadius.circular(14),
+            child: Column(
+              children: <Widget>[
+                Row(
                   children: <Widget>[
+                    Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: p.innerFieldBackground,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        initial,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        merchant,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (period == "年" || period == "季" || period == "周") ...<Widget>[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: p.divider),
+                        ),
+                        child: Text(
+                          period,
+                          style: TextStyle(color: p.textMuted, fontSize: 9),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 8),
                     Text(
-                      merchant,
+                      "¥${_MobileSubscriptionsPageState._fmt(amount)}",
                       style: TextStyle(
                         color: p.textPrimary,
                         fontSize: 14,
                         fontWeight: FontWeight.w600,
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 3),
-                    Row(
-                      children: <Widget>[
-                        Flexible(
-                          child: Text(
-                            <String>[
-                              if (period.isNotEmpty) "每$period",
-                              source,
-                            ].join(" · "),
-                            style: TextStyle(color: p.textMuted, fontSize: 11),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ],
                     ),
                   ],
                 ),
-              ),
-              const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: <Widget>[
-                  Text(
-                    "¥${_MobileSubscriptionsPageState._fmt(amount)}",
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    nextDate.isEmpty ? "待确认" : "$nextDate 扣款",
-                    style: TextStyle(color: p.textMuted, fontSize: 11),
-                  ),
-                ],
-              ),
-            ],
+                const SizedBox(height: 8),
+                Row(
+                  children: <Widget>[
+                    const SizedBox(width: 44),
+                    if (!dimmed && days != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2.5),
+                        decoration: BoxDecoration(
+                          color: p.accent,
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Text(
+                          pillText,
+                          style: TextStyle(
+                            color: p.onAccent,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: Text(
+                          plainText,
+                          style: TextStyle(color: p.textMuted, fontSize: 11),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    if (!dimmed && days != null) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Text(
+                        period.isNotEmpty ? "每$period · $source" : source,
+                        style: TextStyle(color: p.textMuted, fontSize: 11),
+                      ),
+                    ],
+                    const Spacer(),
+                    if (monthly > 0 && monthly != amount)
+                      Text(
+                        "≈¥${_MobileSubscriptionsPageState._fmt(monthly)}/月",
+                        style: TextStyle(color: p.textMuted, fontSize: 10),
+                      ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 「即将扣款」一行：x 天后倒计时片（≤3 天反白）+ 商户 + 日期 + 金额。
+class _UpcomingRow extends StatelessWidget {
+  const _UpcomingRow({required this.item});
+
+  final Map<String, dynamic> item;
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    final String merchant = item["merchant"]?.toString() ?? "";
+    final num amount = (item["amount"] as num?) ?? 0;
+    final int? days = (item["daysUntil"] as num?)?.toInt();
+    final String date = _MobileSubscriptionsPageState._fmtDate(
+      item["date"]?.toString(),
+    );
+    final bool urgent = days != null && days <= 3;
+    final String daysText = days == null
+        ? ""
+        : days <= 0 ? "今天" : "$days 天后";
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Row(
+        children: <Widget>[
+          Container(
+            width: 52,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(vertical: 5),
+            decoration: BoxDecoration(
+              color: urgent ? p.accent : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+              border: urgent ? null : Border.all(color: p.divider),
+            ),
+            child: Text(
+              daysText,
+              style: TextStyle(
+                color: urgent ? p.onAccent : p.textSecondary,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  merchant,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (date.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(
+                    date,
+                    style: TextStyle(color: p.textMuted, fontSize: 10),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            "¥${_MobileSubscriptionsPageState._fmt(amount)}",
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
       ),
     );
   }

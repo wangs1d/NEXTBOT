@@ -7,7 +7,7 @@ import {
   financeIngestSetupQuerySchema,
 } from "../../schemas/api.js";
 import type { FinanceIngestService } from "../../services/finance-ingest-service.js";
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 
 /**
  * 财务入站子域：账单邮件自动记账 + 傻瓜式接入引导。
@@ -60,10 +60,8 @@ export function registerFinanceIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const [status, guide] = await Promise.all([
       financeIngestService.getSetupStatus(actorId),
       financeIngestService.buildSetupGuide(actorId),
@@ -80,10 +78,8 @@ export function registerFinanceIngestRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const actorId = resolveActorId({
-      userId: parsed.data.userId,
-      sessionId: parsed.data.sessionId ?? "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const result =
       parsed.data.action === "unbind"
         ? await financeIngestService.unbindMailbox(actorId)

@@ -1,7 +1,7 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import type { MessagePlatformGateway } from "../../services/message-platform-gateway.js";
 import { runChatTurnForActor } from "../../services/chat-turn-runner.js";
 import type { RuntimeFacade } from "../../runtime/runtime-facade.js";
@@ -39,8 +39,8 @@ const suggestReplyBodySchema = z.object({
   limit: z.coerce.number().int().positive().max(100).optional(),
 });
 
-function actorFrom(data: { userId?: string; sessionId?: string }): string {
-  return resolveActorId({ userId: data.userId, sessionId: data.sessionId ?? "" });
+function actorFrom(request: FastifyRequest, reply: FastifyReply): string | null {
+  return requireActor(request, reply, { mode: "device" });
 }
 
 export function registerMessageHubRoutes(
@@ -54,7 +54,8 @@ export function registerMessageHubRoutes(
   app.get("/messages/conversations", async (request, reply) => {
     const parsed = actorQuerySchema.safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const actorId = actorFrom(parsed.data);
+    const actorId = actorFrom(request, reply);
+    if (!actorId) return;
     if (!actorId) return reply.code(400).send({ ok: false, message: "missing userId or sessionId" });
     return {
       ok: true,
@@ -68,7 +69,8 @@ export function registerMessageHubRoutes(
   app.get<{ Params: { conversationId: string } }>("/messages/conversations/:conversationId", async (request, reply) => {
     const parsed = conversationQuerySchema.safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const actorId = actorFrom(parsed.data);
+    const actorId = actorFrom(request, reply);
+    if (!actorId) return;
     const conversationId = String(request.params.conversationId ?? "").trim();
     if (!actorId || !conversationId) return reply.code(400).send({ ok: false, message: "missing actor or conversationId" });
     const conversation = deps.messageHubService.getConversation(actorId, conversationId);
@@ -83,7 +85,8 @@ export function registerMessageHubRoutes(
   app.post<{ Params: { conversationId: string } }>("/messages/conversations/:conversationId/read", async (request, reply) => {
     const parsed = markReadBodySchema.safeParse(request.body ?? {});
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const actorId = actorFrom(parsed.data);
+    const actorId = actorFrom(request, reply);
+    if (!actorId) return;
     const conversationId = String(request.params.conversationId ?? "").trim();
     if (!actorId || !conversationId) return reply.code(400).send({ ok: false, message: "missing actor or conversationId" });
     const ok = await deps.messageHubService.markConversationRead(actorId, conversationId);
@@ -94,7 +97,8 @@ export function registerMessageHubRoutes(
   app.post<{ Params: { conversationId: string } }>("/messages/conversations/:conversationId/send", async (request, reply) => {
     const parsed = sendBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const actorId = actorFrom(parsed.data);
+    const actorId = actorFrom(request, reply);
+    if (!actorId) return;
     const conversationId = String(request.params.conversationId ?? "").trim();
     if (!actorId || !conversationId) return reply.code(400).send({ ok: false, message: "missing actor or conversationId" });
     const conversation = deps.messageHubService.getConversation(actorId, conversationId);
@@ -125,7 +129,8 @@ export function registerMessageHubRoutes(
   app.post<{ Params: { conversationId: string } }>("/messages/conversations/:conversationId/suggest-reply", async (request, reply) => {
     const parsed = suggestReplyBodySchema.safeParse(request.body ?? {});
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const actorId = actorFrom(parsed.data);
+    const actorId = actorFrom(request, reply);
+    if (!actorId) return;
     const conversationId = String(request.params.conversationId ?? "").trim();
     if (!actorId || !conversationId) return reply.code(400).send({ ok: false, message: "missing actor or conversationId" });
     const conversation = deps.messageHubService.getConversation(actorId, conversationId);

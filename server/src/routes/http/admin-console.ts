@@ -407,23 +407,20 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
     const decided = await deps.betaWaitlistService.decide(approved, "approved");
     // 邮件通知（申请人多半还没装客户端，站内信收不到；这是唯一通知通道）。
     // 未配置 OUTBOUND_SMTP_* 时静默跳过，审批本身不受影响。
+    // 不附安装包下载链接：安装包在内测微信群内分发（官网首页扫码进群）。
     let emailSent = 0;
     const emailFailed: Array<{ email: string; error: string }> = [];
     if (deps.emailSmsService?.isEmailEnabled() && decided.length > 0) {
-      const installerUrl = await readClientManifest().then((m) => m.url).catch(() => "");
       const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       for (const email of decided) {
-        const link = installerUrl
-          ? `<p style="margin:18px 0;"><a href="${esc(installerUrl)}" style="display:inline-block;background:#111111;color:#ffffff;padding:12px 28px;border-radius:24px;text-decoration:none;font-size:14px;font-weight:600;">下载安装包（Windows）</a></p>`
-          : `<p style="margin:18px 0;font-size:14px;color:#555555;">安装包整理中，请稍后回到申请页下载。</p>`;
         try {
           const result = await deps.emailSmsService.sendEmail({
             to: email,
             subject: "NEXTBOT 内测申请已通过",
             body: [
-              "您的 NEXTBOT 内测申请已通过，三步开始使用：",
-              installerUrl ? `1. 下载安装包：${installerUrl}` : "1. 安装包整理中，请稍后回到申请页下载",
-              "2. 安装后打开应用，点「立即登录」",
+              "您的 NEXTBOT 内测申请已通过，开始使用：",
+              "1. 安装 NEXTBOT 应用（安装包在内测微信群内发布，官网首页扫码添加微信、备注「内测」进群）",
+              "2. 打开应用，点「立即登录」",
               `3. 用本邮箱（${email}）登录即可开始使用`,
               "",
               "NEXTBOT · 越用越懂您的私人管家",
@@ -439,10 +436,9 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
               `</td></tr>` +
               `<tr><td style="padding:28px 34px 10px;">` +
               `<h2 style="margin:0 0 10px;font-size:20px;color:#111111;">您的内测申请已通过</h2>` +
-              `<p style="margin:0;font-size:14px;line-height:1.8;color:#555555;">三步开始使用：</p>` +
-              link +
+              `<p style="margin:0;font-size:14px;line-height:1.8;color:#555555;">开始使用：</p>` +
               `<p style="margin:6px 0 0;font-size:14px;line-height:1.9;color:#555555;">` +
-              `<b>1</b>. 下载并安装，桌面出现 NEXTBOT 图标<br>` +
+              `<b>1</b>. 安装 NEXTBOT 应用（安装包在内测微信群内发布，官网首页扫码添加微信、备注「内测」进群）<br>` +
               `<b>2</b>. 打开应用，点「立即登录」<br>` +
               `<b>3</b>. 用本邮箱（${esc(email)}）登录即可开始使用</p>` +
               `</td></tr>` +

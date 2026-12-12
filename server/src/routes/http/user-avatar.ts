@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Multipart } from "@fastify/multipart";
 import { loadSharp } from "../../services/sharp-lazy.js";
 
-import { resolveActorId, ANONYMOUS_ACTOR_ID } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { sanitizeActorKey } from "../../agentic-memory/actor-key.js";
 import { writeJsonAtomic } from "../../storage/atomic-json.js";
 
@@ -18,13 +18,14 @@ type MultipartRequest = FastifyRequest & {
 
 /**
  * 用户头像 HTTP 路由（用户自己设置头像；与 agentProfile.avatarUrl 无关）：
- *   - `POST /api/user/avatar?userId=`              上传头像（multipart/form-data，服务端归一 512 方图 webp）
- *   - `GET  /api/user/avatar?userId=`              查询当前头像路径（无头像时 avatarPath=null）
+ *   - `POST /api/user/avatar`              上传头像（multipart/form-data，服务端归一 512 方图 webp）
+ *   - `GET  /api/user/avatar`              查询当前头像路径（无头像时 avatarPath=null）
  *   - `GET  /agent/avatars/:actorId/:fileName`     静态拉流（与 /agent/images 同模式，公开可读）
  *
  * 设计要点：
- *   - 身份只认 `query.userId`：ACCESS_AUTH_REQUIRED=1 时被周界 hook 钉死为
- *     token 归属用户（multipart body 不是 JSON 对象，hook 钉不到，故不走 body 通道）。
+ *   - 身份（2026-12-12）：从请求凭据裁决（`requireActor`），不再读 `?userId=`。
+ *     上传是**写操作**，裸传别人邮箱就能覆盖别人的头像；查询同理不能读别人。
+ *     multipart body 不是 JSON 对象，周界 hook 钉不到它，所以只认裁决结果。
  *   - 落盘 `data/avatars/<sanitizeActorKey(actorId)>/`，每次上传生成新 uuid 文件名
  *     ——URL 随内容变化，配合 immutable 缓存无钉死问题；旧文件写入成功后删除。
  *   - 上传即归一：任意可解析图片 → 512×512 cover 方图 webp（attention 策略优先
@@ -37,13 +38,6 @@ export function registerUserAvatarRoutes(app: FastifyInstance, deps?: { rootDir?
 
   const actorDir = (actorId: string): string => join(rootDir, sanitizeActorKey(actorId));
   const metaPath = (actorId: string): string => join(actorDir(actorId), "current.json");
-
-  /** 从 query 取身份；缺失/匿名哨兵 → null（调用方 400）。 */
-  function actorFromQuery(request: FastifyRequest): string | null {
-    const query = (request.query ?? {}) as { userId?: string };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: "" });
-    return actorId === ANONYMOUS_ACTOR_ID ? null : actorId;
-  }
 
   /** 读当前头像 meta；文件已被外力删除时视为无头像并顺手清掉 meta。 */
   async function readCurrent(actorId: string): Promise<{ fileName: string; updatedAt: string } | null> {
@@ -65,10 +59,8 @@ export function registerUserAvatarRoutes(app: FastifyInstance, deps?: { rootDir?
   }
 
   app.post("/api/user/avatar", async (request, reply) => {
-    const actorId = actorFromQuery(request);
-    if (!actorId) {
-      return reply.code(400).send({ ok: false, error: "缺少 userId" });
-    }
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
 
     const req = request as MultipartRequest;
     if (typeof req.parts !== "function") {
@@ -136,10 +128,8 @@ export function registerUserAvatarRoutes(app: FastifyInstance, deps?: { rootDir?
   });
 
   app.get("/api/user/avatar", async (request, reply) => {
-    const actorId = actorFromQuery(request);
-    if (!actorId) {
-      return reply.code(400).send({ ok: false, error: "缺少 userId" });
-    }
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
     const current = await readCurrent(actorId);
     if (!current) {
       return { ok: true, avatarPath: null };

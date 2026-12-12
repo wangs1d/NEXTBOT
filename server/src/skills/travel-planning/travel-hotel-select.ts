@@ -184,6 +184,81 @@ function hotelRowOf(
 }
 
 /**
+ * 通用酒店候选查询（2026-12-12 抽出）：plan-session 交通定稿后的住宿卡与
+ * 行程卡后的确定性附卡共用同一份 lookup + 行组装，口径一致不另编数据。
+ */
+export async function buildHotelSelectData(args: {
+  city: string;
+  checkIn: string;
+  nights: number;
+  /** 优先精确询价的酒店名（用户勾选/行程排入，≤3） */
+  names?: string[];
+  tier?: HotelTier;
+  center?: { latitude: number; longitude: number };
+  poiName?: string;
+  maxDistanceKm?: number;
+  timeoutMs?: number;
+  lookup?: typeof lookupHotelOptions;
+}): Promise<HotelSelectData | null> {
+  const city = (args.city ?? "").trim();
+  const startDate = (args.checkIn ?? "").trim();
+  if (!city || !isValidISODate(startDate)) return null;
+  const nights = Math.max(1, args.nights);
+  const checkOut = addDaysISO(startDate, nights);
+
+  const names = (args.names ?? []).filter((n) => typeof n === "string" && n.trim());
+  const picked = new Set(names.map(normalizeName));
+  const lookup = args.lookup ?? lookupHotelOptions;
+
+  let hotels: HotelOptionDetail[] = [];
+  try {
+    hotels = await withTimeout(
+      lookup({
+        city,
+        names,
+        checkIn: startDate,
+        checkOut,
+        ...(args.tier ? { tier: args.tier } : {}),
+        ...(args.center
+          ? {
+              center: args.center,
+              maxDistanceKm: args.maxDistanceKm ?? 12,
+              ...(args.poiName ? { poiName: args.poiName } : {}),
+            }
+          : {}),
+        limit: MAX_HOTELS,
+      }),
+      args.timeoutMs ?? LOOKUP_TIMEOUT_MS,
+    );
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(hotels) || hotels.length === 0) return null;
+
+  const rows = hotels
+    .slice(0, MAX_HOTELS)
+    .map((h) => hotelRowOf(h, { nights, city, center: args.center, picked }));
+  if (rows.length === 0) return null;
+
+  const pricePending = rows.every((r) => r.nightly == null);
+  const note = pricePending
+    ? "飞猪体验模式价格已脱敏，房价以下单页为准"
+    : "房型与含税价来自飞猪，以下单页实价为准";
+
+  return {
+    destination: city,
+    checkIn: startDate,
+    checkOut,
+    nights,
+    dateLabel: `${monthDayLabel(startDate)}入住 · ${monthDayLabel(checkOut)}退房 · ${nights} 晚`,
+    ...(args.center ? { center: args.center } : {}),
+    pricePending,
+    note,
+    hotels: rows,
+  };
+}
+
+/**
  * 行程 → 酒店选择卡载荷（extra.hotelSelect）；拿不到酒店时返回 null。
  *
  * 候选 = 行程里排的酒店（同名精确查，置顶）+ 同城同档在售酒店补齐，
@@ -197,58 +272,24 @@ export async function buildHotelSelectCard(
   const startDate = (plan.startDate ?? "").trim();
   if (!city || !isValidISODate(startDate)) return null;
   const nights = Math.max(1, (plan.days?.length ?? 1) - 1);
-  const checkOut = addDaysISO(startDate, nights);
 
-  const names = planHotelNames(plan);
-  const picked = new Set(names.map(normalizeName));
-  const lookup = input.lookup ?? lookupHotelOptions;
   const center =
     plan.center && Number.isFinite(plan.center.latitude) && Number.isFinite(plan.center.longitude)
       ? plan.center
       : undefined;
-
-  let hotels: HotelOptionDetail[] = [];
-  try {
-    hotels = await withTimeout(
-      lookup({
-        city,
-        names,
-        checkIn: startDate,
-        checkOut,
-        tier: tierOf(plan),
-        ...(center
-          ? { center, maxDistanceKm: 12, ...(firstAttractionName(plan) ? { poiName: firstAttractionName(plan)! } : {}) }
-          : {}),
-        limit: MAX_HOTELS,
-      }),
-      input.timeoutMs ?? LOOKUP_TIMEOUT_MS,
-    );
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(hotels) || hotels.length === 0) return null;
-
-  const rows = hotels
-    .slice(0, MAX_HOTELS)
-    .map((h) => hotelRowOf(h, { nights, city, center, picked }));
-  if (rows.length === 0) return null;
-
-  const pricePending = rows.every((r) => r.nightly == null);
-  const note = pricePending
-    ? "飞猪体验模式价格已脱敏，房价以下单页为准"
-    : "房型与含税价来自飞猪，以下单页实价为准";
-
-  const data: HotelSelectData = {
-    destination: city,
+  const data = await buildHotelSelectData({
+    city,
     checkIn: startDate,
-    checkOut,
     nights,
-    dateLabel: `${monthDayLabel(startDate)}入住 · ${monthDayLabel(checkOut)}退房 · ${nights} 晚`,
+    names: planHotelNames(plan),
+    tier: tierOf(plan),
     ...(center ? { center } : {}),
-    pricePending,
-    note,
-    hotels: rows,
-  };
+    ...(firstAttractionName(plan) ? { poiName: firstAttractionName(plan)! } : {}),
+    timeoutMs: input.timeoutMs,
+    lookup: input.lookup,
+  });
+  if (!data) return null;
+  const rows = data.hotels;
 
   return {
     title: "住哪",
@@ -259,7 +300,7 @@ export async function buildHotelSelectCard(
         r.nightly != null ? `¥${r.nightly}/晚` : "待核价"
       }`,
     })),
-    footer: note,
+    footer: data.note,
     cardType: "travel_hotel_select",
     extra: { hotelSelect: data },
   };

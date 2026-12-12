@@ -144,10 +144,10 @@ export class WorldBoard {
         // 两种形状：
         //  a) 任务集合快照（schedule-sensor）：nextRunAt + nextTitle
         //  b) 日历订阅事件（ics-sensor，2026-10-11 收编）：startMs + summary
-        // 原来只认 a)，ICS 信号在此被**静默丢弃**——订阅日历永远驱动不了 meeting_soon。
+        // 原来只认 a)，ICS 信号在此被**静默丢弃**——订阅日历永远进不了 nextEvent。
         // 2026-12-11：a) 新增 cleared——当天最后一条提醒响完后传感器只发清除信号，
-        // 这里把 nextEvent 撤下；不清的话 meeting_soon 会拿昨天的 runAt 算出一个
-        // 已不成立的「N 分钟后」。ICS 占用的同一键不误删（下一个 10min 轮询也会补回）。
+        // 这里把 nextEvent 撤下；不清的话依赖 nextEvent 的下游会拿昨天的 runAt 算出
+        // 一个已不成立的「N 分钟后」。ICS 占用的同一键不误删（下一个 10min 轮询也会补回）。
         if (payload.cleared === true) {
           const prev = this.read<{ source?: string }>(actorId, "obligations", "nextEvent");
           if (prev && prev.source !== "ics") this.remove(actorId, "obligations", "nextEvent");

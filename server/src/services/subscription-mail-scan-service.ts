@@ -32,6 +32,7 @@ import type {
   SubscriptionConfirmInput,
   SubscriptionRecord,
 } from "./subscription-audit-service.js";
+import { normalizeMerchant } from "./subscription-audit-service.js";
 
 /** 扫描取数口（生产由 MailWatchRegistry 实现；未绑定邮箱返回 null）。 */
 export interface SubscriptionScanMailbox {
@@ -44,6 +45,11 @@ export interface SubscriptionScanLedger {
     actorId: string,
     input: SubscriptionConfirmInput,
   ): Promise<SubscriptionRecord | null>;
+  /**
+   * 用户左滑删掉的商户（归一化）——扫描落库前问一句，别再把它塞回台账。
+   * 可选：未实现时不拦（旧台账实现兼容）。
+   */
+  getDeletedMerchants?(actorId: string): Promise<Set<string>>;
 }
 
 /** 账单台账最小面（写「订阅续费」流水）。 */
@@ -213,6 +219,8 @@ export class SubscriptionMailScanService {
 
     const seen = new Set(state.seen);
     const importedIds = new Set<string>();
+    // 用户删过的商户照常记账单（那笔钱确实花了），但不再写回订阅台账
+    const deleted = (await this.deps.subscriptions.getDeletedMerchants?.(actorId)) ?? new Set<string>();
     let matched = 0;
 
     for (const mail of ordered) {
@@ -223,7 +231,13 @@ export class SubscriptionMailScanService {
       if (seen.has(seenKey)) continue;
 
       try {
-        const record = await this.apply(actorId, extraction, mail.subject, mail.textSnippet ?? "");
+        const record = await this.apply(
+          actorId,
+          extraction,
+          mail.subject,
+          mail.textSnippet ?? "",
+          deleted.has(normalizeMerchant(extraction.merchant)),
+        );
         if (record) importedIds.add(record.id);
         seen.add(seenKey);
       } catch (e) {
@@ -264,16 +278,20 @@ export class SubscriptionMailScanService {
     extraction: SubscriptionMailExtraction,
     subject: string,
     snippet: string,
+    skipLedger = false,
   ): Promise<SubscriptionRecord | null> {
-    const record = await this.deps.subscriptions.confirmSubscription(actorId, {
-      merchant: extraction.merchant,
-      amount: extraction.amount,
-      periodDays: extraction.periodDays,
-      source: "email",
-      lastChargedAt: extraction.chargedAt,
-      ...(extraction.nextRenewalDate ? { nextRenewalDate: extraction.nextRenewalDate } : {}),
-      note: `邮箱自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
-    });
+    // skipLedger：商户被用户删过 → 只记账单流水，不重建订阅记录
+    const record = skipLedger
+      ? null
+      : await this.deps.subscriptions.confirmSubscription(actorId, {
+          merchant: extraction.merchant,
+          amount: extraction.amount,
+          periodDays: extraction.periodDays,
+          source: "email",
+          lastChargedAt: extraction.chargedAt,
+          ...(extraction.nextRenewalDate ? { nextRenewalDate: extraction.nextRenewalDate } : {}),
+          note: `邮箱自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
+        });
     this.deps.ledger.add({
       category: "bill",
       source: "email",

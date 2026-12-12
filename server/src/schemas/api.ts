@@ -92,6 +92,10 @@ export const accountRegisterBodySchema = z
     // "register"＝只注册（已存在直接 409，供客户端的注册界面使用，避免把
     // 「重复注册」悄悄当成登录）。登录走独立 POST /accounts/login。
     mode: z.enum(["register"]).optional(),
+    // 来源通道："landing"＝官网落地页内测预约（只收邮箱、不验 OTP、不签发
+    // 登录凭据——邮箱真实性靠内测白名单 + 人工审批兜底）；缺省＝客户端/网页
+    // 登录页，OTP 闸开启时照旧验码。
+    channel: z.enum(["landing"]).optional(),
     // 设备标识：登录/注册成功后按它签发本机 access token（同设备重复登录
     // 只保留最新一枚）。可缺省——缺省时服务端按随机 id 签发，行为不变。
     deviceId: z.string().max(120).optional(),

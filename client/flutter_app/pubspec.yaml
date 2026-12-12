@@ -89,6 +89,8 @@ flutter:
     - assets/fonts/
     # 系统托盘图标（点 X 后台驻留，见 core/services/app_tray_service.dart）
     - assets/tray_icon.ico
+    # 品牌图标位图（启动动画 / 首启向导共用，由 make_boot_mark.py 从图标源图生成）
+    - assets/brand/
     # 旅游行程地图模块（内嵌 MapLibre GL JS 单文件页面）
     # MapLibre 本地化副本（装载时内联进 html，WebView 零 CDN 等待）
     # emotion-ball 小球表情动画（自包含宿主页，来源 aora-bot，见目录内 ATTRIBUTION.md）

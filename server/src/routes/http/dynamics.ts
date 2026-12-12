@@ -25,7 +25,7 @@
 import type { FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { listBillTypes } from "../../services/bill-parcel-classifier.js";
 import { looksLikeOtpText } from "../../services/mail-watch-service.js";
 import type { BillParcelLedger, BillParcelEntry } from "../../services/bill-parcel-ledger.js";
@@ -329,14 +329,16 @@ function pickSmsSignals(
 }
 
 export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRouteDeps): void {
-  app.get("/api/dynamics", async (request) => {
+  app.get("/api/dynamics", async (request, reply) => {
     const query = request.query as {
       userId?: string;
       sessionId?: string;
       days?: string;
       limit?: string;
     };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const days = clampInt(query.days, 30, 1, 90);
     const limit = clampInt(query.limit, 8, 1, 50);
     const now = Date.now();
@@ -501,7 +503,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       if (billType.length > 24) {
         return reply.code(400).send({ ok: false, error: "billType 过长（≤24 字）" });
       }
-      const actorId = resolveActorId({ userId: b.userId, sessionId: b.sessionId ?? "" });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const entry: BillParcelEntry | null = ledger.setBillType(b.id, actorId, billType);
       if (!entry) return reply.code(404).send({ ok: false, error: "账单不存在或不属于该用户" });
       return { ok: true, entry };
@@ -612,10 +615,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
           error: `一次最多导入 ${BILL_IMPORT_LIMIT} 笔（当前 ${rows.length}），请分段导出账单`,
         });
       }
-      const actorId = resolveActorId({
-        userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const platformLabel =
         parsed.source === "wechat" ? "微信" : parsed.source === "alipay" ? "支付宝" : "账单文件";
       let imported = 0;
@@ -682,9 +683,11 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
 
   const audit = () => deps.subscriptionAudit ?? null;
 
-  app.get("/api/dynamics/subscriptions", async (request) => {
+  app.get("/api/dynamics/subscriptions", async (request, reply) => {
     const query = request.query as { userId?: string; sessionId?: string };
-    const actorId = resolveActorId({ userId: query.userId, sessionId: query.sessionId ?? "" });
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const a = audit();
     if (!a) return { ok: true, subscriptions: { count: 0, monthlyTotal: 0, annualTotal: 0, items: [], next: null, latestBatch: null, candidates: [] } };
     return { ok: true, subscriptions: await buildSubscriptionSection(a, actorId) };
@@ -694,10 +697,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     const a = audit();
     if (!a) return reply.code(503).send({ ok: false, error: "订阅台账未启用" });
     const b = request.body;
-    const actorId = resolveActorId({
-      userId: typeof b?.userId === "string" ? b.userId : undefined,
-      sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-    });
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const input = parseSubscriptionInput(b);
     if (!input) {
       return reply.code(400).send({ ok: false, error: "merchant / amount / periodDays 不合法" });
@@ -728,10 +729,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       if (!subscriptionId || !legal.has(action)) {
         return reply.code(400).send({ ok: false, error: "subscriptionId / action 不合法" });
       }
-      const actorId = resolveActorId({
-        userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const note = typeof b?.note === "string" ? b.note.trim().slice(0, 120) : undefined;
       const nextRenewalDate =
         typeof b?.nextRenewalDate === "string" ? b.nextRenewalDate.trim() : undefined;
@@ -784,10 +783,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       if (rawItems.length > IMPORT_ITEM_LIMIT) {
         return reply.code(400).send({ ok: false, error: `一次最多导入 ${IMPORT_ITEM_LIMIT} 条` });
       }
-      const actorId = resolveActorId({
-        userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const items = rawItems
         .map(parseSubscriptionInput)
         .filter((x): x is SubscriptionConfirmInput => x != null);
@@ -822,10 +819,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const scanner = deps.subscriptionMailScan;
       if (!scanner) return reply.code(503).send({ ok: false, error: "邮件订阅扫描未启用" });
       const b = request.body;
-      const actorId = resolveActorId({
-        userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const result = await scanner.scanActor(actorId, { force: true });
       if (!result.ok) {
         return reply.code(400).send({ ok: false, error: result.error ?? "邮箱扫描失败" });
@@ -856,10 +851,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const scanner = deps.subscriptionDeviceScan;
       if (!scanner) return reply.code(503).send({ ok: false, error: "手机订阅扫描未启用" });
       const b = request.body;
-      const actorId = resolveActorId({
-        userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const result = await scanner.scanActor(actorId, { force: true });
       if (!result.ok) {
         return reply.code(400).send({ ok: false, error: result.error ?? "手机短信扫描失败" });
@@ -885,10 +878,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const b = request.body;
       const batchId = String(b?.batchId ?? "").trim();
       if (!batchId) return reply.code(400).send({ ok: false, error: "batchId 必填" });
-      const actorId = resolveActorId({
-        userId: typeof b?.userId === "string" ? b.userId : undefined,
-        sessionId: typeof b?.sessionId === "string" ? b.sessionId : "",
-      });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const removed = await a.removeBatch(actorId, batchId);
       if (removed === 0) return reply.code(404).send({ ok: false, error: "批次不存在或已撤销" });
       return { ok: true, removed };

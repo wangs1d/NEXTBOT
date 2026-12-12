@@ -40,6 +40,229 @@ Future<void> _showTravelPlanTextSheet(
   );
 }
 
+/// 「存图分享」一键直存（2026-12-12 定稿）：点按钮 → 渲染长图 → 直接写进
+/// 系统相册（Pictures/NextBot 专辑），全程无预览页/分享面板等中间步骤。
+/// 仅手机端（有系统相册）走直存；桌面端维持预览对话框（选目录落盘）。
+Future<void> _saveTravelPlanImageDirect(
+  BuildContext context, {
+  required _DraftData draft,
+}) async {
+  if (!GallerySaver.supported) {
+    await _showTravelPlanTextSheet(context, draft: draft);
+    return;
+  }
+  await Navigator.of(context).push<void>(
+    PageRouteBuilder<void>(
+      opaque: false,
+      barrierColor: Colors.black54,
+      transitionDuration: Duration.zero,
+      pageBuilder: (BuildContext _, Animation<double> __, Animation<double> ___) =>
+        _TravelPlanDirectSaver(draft: draft),
+    ),
+  );
+}
+
+/// 一键存图执行器：拉行程 → 预解码图片 → 离屏渲染 720 宽长图 → 截图 →
+/// 写入相册 → 自动退出。任何一步失败都以 SnackBar 如实提示。
+class _TravelPlanDirectSaver extends StatefulWidget {
+  const _TravelPlanDirectSaver({required this.draft});
+
+  final _DraftData draft;
+
+  @override
+  State<_TravelPlanDirectSaver> createState() => _TravelPlanDirectSaverState();
+}
+
+class _TravelPlanDirectSaverState extends State<_TravelPlanDirectSaver> {
+  final GlobalKey _captureKey = GlobalKey();
+
+  TravelPlanData? _plan;
+  final Set<String> _loadedImages = <String>{};
+  String _error = "";
+  bool _saved = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_run());
+  }
+
+  Future<void> _run() async {
+    try {
+      if (widget.draft.planId.isEmpty) {
+        throw Exception("行程尚未落盘，稍后再试");
+      }
+      final http.Response resp = await NbHttp.get(Uri.parse(
+              "${ApiConfig.httpBase}/travel/plans/${widget.draft.planId}"))
+          .timeout(const Duration(seconds: 20));
+      if (resp.statusCode != 200) {
+        throw Exception("HTTP ${resp.statusCode}");
+      }
+      final Object? decoded = jsonDecode(resp.body);
+      final Object? raw = decoded is Map ? decoded["plan"] : null;
+      if (raw is! Map<String, dynamic>) {
+        throw Exception("行程数据缺失");
+      }
+      final TravelPlanData plan = TravelPlanData.fromPlanJson(raw);
+      await _precacheImages(plan);
+      if (!mounted) return;
+      setState(() => _plan = plan);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      final BuildContext? bctx = _captureKey.currentContext;
+      final RenderRepaintBoundary? boundary =
+          bctx?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null || !boundary.attached) {
+        throw Exception("画面未就绪");
+      }
+      final ui.Image image = await boundary.toImage(pixelRatio: 2.0);
+      final ByteData? data =
+          await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) throw Exception("图片编码失败");
+      final Directory tmp = await Directory.systemTemp.createTemp("nextbot");
+      final String path =
+          "${tmp.path}${Platform.pathSeparator}${_fileName()}";
+      File(path).writeAsBytesSync(data.buffer.asUint8List(), flush: true);
+      final bool ok = await GallerySaver.saveFile(path, filename: _fileName());
+      if (!ok) throw Exception("相册未授权或保存失败");
+      _saved = true;
+      try {
+        tmp.deleteSync(recursive: true);
+      } catch (_) {
+        /* 临时目录清理失败不碍事 */
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text("已存入相册 · NextBot 专辑",
+            style: TextStyle(fontSize: 12)),
+        behavior: SnackBarBehavior.floating,
+        duration: Duration(seconds: 2),
+      ));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = "$e".replaceFirst("Exception: ", ""));
+    }
+  }
+
+  /// 封面 + 每站首图预解码：截图是同步抓 layer，字节没到位就会缺图。
+  Future<void> _precacheImages(TravelPlanData plan) async {
+    final List<String> urls = <String>[
+      if (plan.coverImage.isNotEmpty) plan.coverImage,
+      for (final TravelPlanDay day in plan.days)
+        for (final TravelDayEntry e in day.entries)
+          if (e.type != "hotel" && e.images.isNotEmpty) e.images.first,
+    ];
+    Future<void> preload(String url) async {
+      try {
+        final File? file = await MediaDiskCache.instance.fileFor(url);
+        if (file == null || !mounted) return;
+        await precacheImage(FileImage(file), context);
+        _loadedImages.add(url);
+      } catch (_) {
+        // 单图失败只缺这一张，不挡整版。
+      }
+    }
+
+    await Future.wait(<Future<void>>[
+      for (final String url in urls.toSet().take(40)) preload(url),
+    ]);
+  }
+
+  String _fileName() {
+    final String raw =
+        (_plan?.title ?? widget.draft.title).trim().isNotEmpty
+            ? (_plan?.title ?? widget.draft.title)
+            : widget.draft.destination;
+    final String safe = raw
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), "-")
+        .replaceAll(RegExp(r"\s+"), " ")
+        .trim();
+    final String base =
+        safe.isEmpty ? "行程" : (safe.length > 40 ? safe.substring(0, 40) : safe);
+    return "$base-文字版.png";
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // 长图本体摆到屏幕外渲染（必须参与布局才能截图），前景只显示进度。
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Stack(
+        children: <Widget>[
+          Positioned(
+            left: -10000,
+            top: 0,
+            width: _TextPlanSheet.width,
+            child: _plan == null
+                ? const SizedBox(
+                    width: _TextPlanSheet.width, height: 100)
+                : RepaintBoundary(
+                    key: _captureKey,
+                    child: _TextPlanSheet(
+                      plan: _plan!,
+                      draft: widget.draft,
+                      loadedImages: _loadedImages,
+                    ),
+                  ),
+          ),
+          Center(
+            child: _error.isNotEmpty
+                ? Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 40),
+                    padding: const EdgeInsets.all(18),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.surface,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text("存图失败：$_error",
+                            style: const TextStyle(fontSize: 12.5),
+                            textAlign: TextAlign.center),
+                        const SizedBox(height: 10),
+                        TextButton(
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                          },
+                          child: const Text("知道了",
+                              style: TextStyle(fontSize: 12.5)),
+                        ),
+                      ],
+                    ),
+                  )
+                : (_saved
+                    ? const SizedBox.shrink()
+                    : Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 14),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.surface,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child:
+                                  CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 10),
+                            Text("正在生成图片，存入相册…",
+                                style: TextStyle(fontSize: 12.5)),
+                          ],
+                        ),
+                      )),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 文字版预览对话框：加载态 / 错误重试 / 长图预览 + 保存。
 class _TextSheetDialog extends StatefulWidget {
   const _TextSheetDialog({required this.draft});

@@ -76,7 +76,9 @@ test("桥接后传感信号入板并产出规则事件（L1→L2 连通）", asy
     fabric.feed({ stream: "goal", fingerprint: `g1:${at}`, payload: { goalId: "g1", title: "准备包", body: "好了", status: "ready" } });
     await fabric.executor.tickActor("u1", at);
     const kinds = fabric.events.map((e) => e.kind);
-    assert.ok(kinds.includes("meeting_soon"), `应有 meeting_soon，实际 ${kinds.join(",")}`);
+    // 2026-12-12：meeting_soon 硬规则已删除，日程信号仍入板但不产事件；
+    // 预告改由 AgentPulse 材料 + Prompt 引导 Agent，故此处只断言 goal_ready。
+    assert.ok(!kinds.includes("meeting_soon"), `不应再产出 meeting_soon，实际 ${kinds.join(",")}`);
     assert.ok(kinds.includes("goal_ready"), `应有 goal_ready，实际 ${kinds.join(",")}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

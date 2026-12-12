@@ -16,6 +16,7 @@ import {
   type ProfileAuditStage,
 } from "../../services/user-personalization/profile-audit.js";
 import { getIdentityMetrics } from "../../services/user-personalization/profile-metrics.js";
+import { requireActor, sessionIdBelongsTo } from "../../http/request-actor.js";
 
 const SECTION_KEYS = new Set(["basic", "location", "interest", "communication", "note"]);
 const SECTION_TITLE_TO_KEY: Record<string, string> = {
@@ -35,12 +36,15 @@ function manualClaim(text: string, changeKind: "update" | "correction" = "update
  * 「它眼里的你」记忆管理 API（2026-09-29 P0-1，对标 ChatGPT Saved Memories）：
  * 用户可见、可改、可删自己的画像行。理解档案/事实库 v1 只读展示（它们自带
  * 演变历史，改写语义交还给对话中的纠正回路，避免用户直改破坏演变链）。
+ *
+ * 身份（2026-12-12）：actorId 一律从请求凭据裁决（`requireActor`），不再读
+ * query/body 自报值——此前裸传别人邮箱就能读、改、删别人的画像与事实。
  */
 export function registerProfileManageRoutes(app: FastifyInstance): void {
   app.get("/api/profile/manage", async (request, reply) => {
     const query = request.query as { actorId?: string; sessionId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
 
     const store = new UserProfileStore();
     const markdown = await new UserProfileAggregator().readProfile(actorId);
@@ -158,18 +162,18 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       understandingChanges,
       understandingStats,
       location: { currentPlace, geofences },
-      injectionTrace: query.sessionId ? readMemoryInjectionTrace(actorId, query.sessionId, profileRecallRevision(actorId)) : null,
+      injectionTrace: query.sessionId && sessionIdBelongsTo(query.sessionId, actorId) ? readMemoryInjectionTrace(actorId, query.sessionId, profileRecallRevision(actorId)) : null,
     };
   });
 
   app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/line", async (request, reply) => {
     const body = request.body ?? {};
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
     const op = String(body.op ?? "").trim();
     const section = String(body.section ?? "").trim();
     const line = typeof body.line === "string" ? body.line.trim() : "";
     const match = typeof body.match === "string" ? body.match.trim() : "";
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
     if (!["ADD", "UPDATE", "DELETE"].includes(op)) {
       return reply.code(400).send({ ok: false, error: "op 必须是 ADD/UPDATE/DELETE" });
     }
@@ -214,10 +218,10 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
    */
   app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/fact", async (request, reply) => {
     const body = request.body ?? {};
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
     const field = String(body.field ?? "").trim();
     const value = String(body.value ?? "").trim();
-    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
     if (!field || !value) return reply.code(400).send({ ok: false, error: "field/value required" });
 
     const { getMemoryComponents } = await import("../../agentic-memory/index.js");
@@ -248,9 +252,15 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
    *   - metrics：同一性判据的健康度（嵌入端点是否曾成功、降级时间与原因）
    *   - ttl：embedding 降级时能力实际掉档到哪一层
    *
-   * 只读，不改变任何状态；不传 actorId 时返回全局视图。
+   * 只读，不改变任何状态。
+   *
+   * 身份（2026-12-12）：原来「不传 actorId 时返回全局视图」——这是跨用户泄漏
+   * （审计里的 actorId 与 key 都属于别人）。现在归属一律是请求者本人；查询参数
+   * 里的 actorId 只作**筛选**（传别人的反而不出任何行），不再是身份来源。
    */
-  app.get("/api/profile/manage/audit", async (request) => {
+  app.get("/api/profile/manage/audit", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const query = request.query as {
       actorId?: string;
       key?: string;
@@ -258,11 +268,13 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       outcome?: string;
       limit?: string;
     };
+    const requestedActor = String(query.actorId ?? "").trim();
     const limit = Number.parseInt(String(query.limit ?? "50"), 10);
     return {
       ok: true,
       audit: readProfileAudit({
-        actorId: String(query.actorId ?? "").trim() || undefined,
+        // 归属恒为本人；客户端显式指定别的 actorId 时不越权读，直接空结果
+        actorId: requestedActor && requestedActor !== actorId ? "\u0000__none__" : actorId,
         key: String(query.key ?? "").trim() || undefined,
         stage: (query.stage as ProfileAuditStage | undefined) || undefined,
         outcome: (query.outcome as ProfileAuditOutcome | undefined) || undefined,
@@ -274,10 +286,11 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
 
   app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/claim/review", async (request, reply) => {
     const body = request.body ?? {};
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
     const id = String(body.id ?? "").trim();
     const action = body.action;
-    if (!actorId || !id || !["confirm", "reject"].includes(String(action))) return reply.code(400).send({ ok: false, error: "actorId/id/action required" });
+    if (!id || !["confirm", "reject"].includes(String(action))) return reply.code(400).send({ ok: false, error: "id/action required" });
     const { getMemoryComponents } = await import("../../agentic-memory/index.js");
     const store = getMemoryComponents().understandingStore;
     const pending = store?.getPendingUnderstandings(actorId).find((note) => note.id === id);

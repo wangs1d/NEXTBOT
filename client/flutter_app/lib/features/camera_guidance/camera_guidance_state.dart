@@ -2,6 +2,7 @@ import "package:flutter/painting.dart";
 
 import "alignment_engine.dart";
 import "composition_candidates.dart";
+import "crosshair_geometry.dart";
 import "guide_geometry.dart";
 import "horizon_guide.dart";
 import "pose_guidance.dart";
@@ -68,6 +69,8 @@ class CameraGuidanceState {
     this.aimOpacity = 0,
     this.targetRingCenter,
     this.ringAligned = false,
+    this.crosshair = const Offset(0.5, 0.35),
+    this.nudge = CrosshairNudge.none,
     this.targetLost = false,
     this.sceneAimLine = false,
     this.visible = const Rect.fromLTWH(0, 0, 1, 1),
@@ -171,7 +174,14 @@ class CameraGuidanceState {
   final Offset? targetRingCenter;
 
   /// 目标环正落在屏幕中心的准星里。
+  /// 目标环正落在屏幕准星里（准星对准了她）。
   final bool ringAligned;
+
+  /// 准星在画面上的位置（归一化）。人像放在上三分线，横屏放在可见区域正中。
+  final Offset crosshair;
+
+  /// 准星需要往哪挪才落到目标环上。画面上是一条从准星指向环的线。
+  final CrosshairNudge nudge;
 
   /// 用户点选的目标跟丢了：环不画，提示"再点一下要拍的主体"。
   final bool targetLost;
@@ -214,8 +224,8 @@ class CameraGuidanceState {
       status != CameraGuidanceStatus.permissionDenied &&
       status != CameraGuidanceStatus.error;
 
-  /// The coached shot is at its best moment. This only highlights the shutter,
-  /// it does not gate it.
+  /// 模型认为这是这条建议的最好时机。它只影响提示（文字、颜色、振动、
+  /// 语音），不拦快门：拍不拍始终是用户的事。
   bool get guidanceReady => status == CameraGuidanceStatus.ready;
 
   /// 目标环在画面上的位置（归一化）。主体模式下它贴在人对准点上；风景
@@ -274,6 +284,8 @@ class CameraGuidanceState {
     Offset? targetRingCenter,
     bool clearTargetRing = false,
     bool? ringAligned,
+    Offset? crosshair,
+    CrosshairNudge? nudge,
     bool? targetLost,
     bool? sceneAimLine,
     Rect? visible,
@@ -323,6 +335,8 @@ class CameraGuidanceState {
       targetRingCenter:
           clearTargetRing ? null : targetRingCenter ?? this.targetRingCenter,
       ringAligned: ringAligned ?? this.ringAligned,
+      crosshair: crosshair ?? this.crosshair,
+      nudge: nudge ?? this.nudge,
       targetLost: targetLost ?? this.targetLost,
       sceneAimLine: sceneAimLine ?? this.sceneAimLine,
       visible: visible ?? this.visible,

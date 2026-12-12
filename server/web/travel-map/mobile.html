@@ -975,6 +975,10 @@ function renderMap() {
   var items = curStops();
   if (!items.length) return;
   if (tryMapRender(items)) { $('mapSvg').style.display = 'none'; $('mlWrap').classList.add('on'); return; }
+  // 2026-12-12 修复：3D 初始化中（loading）绝不能把容器藏回 0×0——
+  // 那会让高德渲染帧抛 LngLat(NaN,NaN) 打断 complete，8s 后永久退回 SVG。
+  // SVG 先垫在底下，等 complete 后 drawMapItems 再接管。
+  if (MMAP_STATE === 'loading') return;
   $('mlWrap').classList.remove('on');
   $('mapSvg').style.display = '';
   renderSvgMap(items);
@@ -989,6 +993,11 @@ function tryMapRender(items) {
   if (MMAP_STATE === 'ready') { drawMapItems(items); return true; }
   if (MMAP_STATE === 'loading') return false;
   MMAP_STATE = 'loading';
+  // 2026-12-12 修复：先亮容器再建图。此前 mlWrap 是 display:none，AMap 在
+  // 0×0 容器上做 3D 首帧渲染会抛 LngLat(NaN,NaN) 打断渲染循环，complete
+  // 永不触发，8s 后判 failed 永久退回 SVG 示意图（打车页容器常显所以没事）。
+  $('mapSvg').style.display = 'none';
+  $('mlWrap').classList.add('on');
   try {
     var first = items[0].loc;
     MMAP = new AMap.Map('mlDiv', {
@@ -1008,9 +1017,21 @@ function tryMapRender(items) {
       if (navSession) syncNavLeg();   // 页面重载恢复会话时，refreshNav 先于地图就绪 → 此处补画当前段
       if (MAP_ONLY) notifyNative({ event: 'mapReady' });
     });
-    // 超时兜底：SDK 走 CDN，弱网下留 8s（原生 WebView 自身的放弃线是 12s）
-    setTimeout(function () { if (MMAP_STATE === 'loading') MMAP_STATE = 'failed'; }, 8000);
-  } catch (e) { MMAP_STATE = 'failed'; return false; }
+    // 超时兜底：SDK 走 CDN，弱网下留 8s（原生 WebView 自身的放弃线是 12s）。
+    // 失败时把容器收回去、SVG 顶上，不让黑屏留在页面里。
+    setTimeout(function () {
+      if (MMAP_STATE === 'loading') {
+        MMAP_STATE = 'failed';
+        $('mlWrap').classList.remove('on');
+        $('mapSvg').style.display = '';
+      }
+    }, 8000);
+  } catch (e) {
+    MMAP_STATE = 'failed';
+    $('mlWrap').classList.remove('on');
+    $('mapSvg').style.display = '';
+    return false;
+  }
   return false;
 }
 
@@ -1056,6 +1077,39 @@ function drawPlanLines(pts, geoms) {
     at.textContent = geoms === null ? baseTxt
       : baseTxt + (missing > 0 ? ' · ' + missing + ' 段未接路网（虚线示意）' : ' · 真实路网');
   }
+}
+
+/** 行程路线段几何缓存（真实路网优先，缺段直线），配合 planRouteKey 去重。
+ *  2026-12-12 修复：MapLibre→高德重写时本函数被删但调用残留，drawMapItems
+ *  每帧抛 ReferenceError，行程卡地图上标记与路线全画不出来。 */
+var planRouteKey = '', planGeoms = null;
+
+function updateRouteData(items) {
+  var pts = [];
+  for (var k = 0; k < items.length; k++) if (items[k].loc) pts.push(items[k].loc);
+  if (pts.length < 2) { drawPlanLines(pts, []); return; }
+  var key = pts.map(function (p) { return p.lat.toFixed(4) + ',' + p.lng.toFixed(4); }).join(';');
+  if (key === planRouteKey) { drawPlanLines(pts, planGeoms); return; }   // 站点没变：只刷 done 染色
+  planRouteKey = key; planGeoms = null;
+  drawPlanLines(pts, null);   // 真实路网回来前不画线（不拿两点直线冒充路线）
+  var base = apiBase();
+  if (!base) return;
+  fetch(base + '/travel-route?stops=' + pts.map(function (p) { return p.lat + ',' + p.lng; }).join(';'), { headers: { Accept: 'application/json' } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (j) {
+      if (key !== planRouteKey || MMAP_STATE !== 'ready') return;   // 已切天/换载：丢弃迟到结果
+      var byIdx = {};
+      ((j && j.legs) || []).forEach(function (l) { if (l && l.index != null && l.coordinates) byIdx[l.index] = l.coordinates; });
+      planGeoms = [];
+      for (var k = 0; k < pts.length - 1; k++) planGeoms.push(byIdx[k] || null);   // 缺段 null → 虚线示意
+      drawPlanLines(pts, planGeoms);
+    })
+    .catch(function () {
+      if (key !== planRouteKey) return;
+      planGeoms = [];   // 请求失败：按缺段处理，明确标虚线示意
+      for (var k = 0; k < pts.length - 1; k++) planGeoms.push(null);
+      drawPlanLines(pts, planGeoms);
+    });
 }
 
 function drawMapItems(items) {

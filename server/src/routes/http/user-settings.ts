@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 
-import { resolveActorId } from "../../agent/actor-id.js";
+import { requireActor } from "../../http/request-actor.js";
 import { writeJsonAtomic } from "../../storage/atomic-json.js";
 
 /**
@@ -69,9 +69,10 @@ function getActorSettings(actorId: string): UserSettings {
 }
 
 export function registerUserSettingsRoutes(app: FastifyInstance): void {
-  app.get("/api/user-settings", async (request) => {
-    const q = (request.query ?? {}) as { userId?: string; sessionId?: string };
-    const key = resolveActorId({ userId: q.userId, sessionId: q.sessionId ?? "" });
+  app.get("/api/user-settings", async (request, reply) => {
+    // 身份（2026-12-12）：从请求凭据裁决，不再读 query 自报值。
+    const key = requireActor(request, reply, { mode: "device" });
+    if (!key) return;
     await ensureLoaded();
     return { ok: true, settings: getActorSettings(key) };
   });
@@ -82,13 +83,11 @@ export function registerUserSettingsRoutes(app: FastifyInstance): void {
       sessionId?: string;
       settings?: Record<string, unknown>;
     };
-    if (!body.userId && !body.sessionId) {
-      return reply.code(400).send({ ok: false, error: "userId required" });
-    }
+    const key = requireActor(request, reply, { mode: "device" });
+    if (!key) return;
     if (!body.settings || typeof body.settings !== "object") {
       return reply.code(400).send({ ok: false, error: "settings object required" });
     }
-    const key = resolveActorId({ userId: body.userId, sessionId: body.sessionId ?? "" });
     await ensureLoaded();
     const settings = getActorSettings(key);
     for (const [k, v] of Object.entries(body.settings)) {

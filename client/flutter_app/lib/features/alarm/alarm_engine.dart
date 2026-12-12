@@ -302,6 +302,9 @@ class AlarmEngine {
       // 话术文本随 extra 同步落到原生层，无 mp3 时交系统 TTS 念出来
       ttsBase64: alarm.ttsBase64,
       voiceText: alarm.voiceText,
+      // 系统时钟同步写入（原生层幂等记账，每条闹钟只写一次）：
+      // 重复闹钟带 EXTRA_DAYS 交给系统时钟自己循环，单向 API 无法逐跳改写
+      systemClockDays: systemClockDaysFromRule(alarm.repeatRule),
     );
     if (ok) {
       // 原生层已落盘并回报云端删除；Dart 的 alarm-clock.json 不再保留大 base64。

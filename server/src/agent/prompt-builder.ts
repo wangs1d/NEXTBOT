@@ -52,7 +52,7 @@ const PHONE_CALL_SYSTEM_SUFFIX =
   + "1. voice（action=speak，播报）: 用户说「读一下」「念给我听」→ 单向 TTS 即时播，无 UI。\n"
   + "2. voice（action=message，语音条）: 需要语音气泡时用——用户说「发语音」「用语音回复」，或长文本、聊天语境适合语音时直接用，落地为可重播语音气泡。\n"
   + "3. phone（action=call，电话通话）: 用户说「给我打电话」→ 振铃-接通-TTS。参数 spokenMessage 填要说的话，ringStyle 默认 peer（reminder 为闹钟式）。\n\n"
-  + "【禁止】回复中提前告知或复述「马上打过去」「现在给你打」等；phone action=call 一轮只调一次，多次无效。发语音消息后不要在文本回复里复述语音内容。";
+  + "【禁止】回复中提前告知或复述「马上打过去」「现在给你打」等；phone action=call 一轮只调一次，多次无效。语音条本身就是那一轮的回复：发完不要再输出同样内容的文字。";
 
 /** 生活管家能力清单（能力描述区）：给 LLM 一份口语化的日常代办范围，减少"只口头建议不动手"。 */
 export const LIFE_STEWARD_SYSTEM_SUFFIX_MARKER = "【生活管家】";

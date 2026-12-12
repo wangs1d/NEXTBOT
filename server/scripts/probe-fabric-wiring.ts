@@ -66,13 +66,11 @@ void (async () => {
   const kinds = received.map((e) => e.kind);
   console.log(`\n[probe] 模式=${legacy ? "legacy（无桥接，复现缺线）" : "wired（生产桥接）"}`);
   console.log(`[probe] 信号入板 → 规则产出事件 ${received.length} 个: ${kinds.join(", ") || "（无）"}`);
-  const expect = legacy ? 0 : 3; // meeting_soon(brief) + goal_ready + unread_burst
+  // 2026-12-12：meeting_soon 硬规则删除、unread_burst 早已下线，
+  // 生产桥接下仍应产出 goal_ready；日程预告改由 AgentPulse 材料承担。
   const ok = legacy
     ? received.length === 0
-    : received.length >= 3 &&
-      kinds.includes("meeting_soon") &&
-      kinds.includes("goal_ready") &&
-      kinds.includes("unread_burst");
+    : kinds.includes("goal_ready") && !kinds.includes("meeting_soon");
   console.log(`[probe] 结论: ${ok ? "PASS" : "FAIL"}`);
   rmSync(dir, { recursive: true, force: true });
   process.exit(ok ? 0 : 1);

@@ -3,8 +3,12 @@
 // 提供简单的记录/查询/解除接口，供主对话链路识别负反馈后调用（也可外部
 // 调试用）。持久化在 data/proactivity-suppression/{actorId}.json，由
 // ProactivityHub 在每次主动发送前检查。
+//
+// 身份（2026-12-12）：actorId 从请求凭据裁决，不再读 query/body 自报值——
+// 抑制表按用户隔离，裸传别人邮箱不能读或改别人的负反馈。
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import type { ProactivitySuppressionStore } from "../../proactivity/suppression-store.js";
 
 /** 允许的触达类别（白名单防任意 kind 注入；列表与频控 kind 对齐；
@@ -27,11 +31,8 @@ export function registerProactivitySuppressionRoutes(
 
   // 查询某 actor 的抑制列表
   app.get("/api/proactivity/suppression", async (request, reply) => {
-    const query = request.query as { actorId?: string };
-    const actorId = String(query.actorId ?? "").trim();
-    if (!actorId) {
-      return reply.code(400).send({ ok: false, error: "actorId required" });
-    }
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return { ok: true, actorId, suppressions: store.list(actorId) };
   });
 
@@ -43,11 +44,9 @@ export function registerProactivitySuppressionRoutes(
       keywords?: unknown;
       note?: string;
     };
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const kind = String(body.kind ?? "").trim();
-    if (!actorId) {
-      return reply.code(400).send({ ok: false, error: "actorId required" });
-    }
     if (!kind) {
       return reply.code(400).send({ ok: false, error: "kind required" });
     }
@@ -67,10 +66,11 @@ export function registerProactivitySuppressionRoutes(
   // 解除抑制（target=条目 id 或 kind；kind 级解除清掉该 kind 全部条目）
   app.delete("/api/proactivity/suppression", async (request, reply) => {
     const body = (request.body ?? {}) as { actorId?: string; target?: string };
-    const actorId = String(body.actorId ?? "").trim();
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const target = String(body.target ?? "").trim();
-    if (!actorId || !target) {
-      return reply.code(400).send({ ok: false, error: "actorId and target required" });
+    if (!target) {
+      return reply.code(400).send({ ok: false, error: "target required" });
     }
     const suppressions = await store.remove(actorId, target);
     return { ok: true, actorId, suppressions };

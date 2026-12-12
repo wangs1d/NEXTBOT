@@ -253,7 +253,8 @@ test("映射规则: 传感信号入板（桥接映射）——meeting/unread/goa
   board.ingestSignal(sig("goal", { goalId: "g1", title: "晨间简报", body: "已备好" }), "user-1");
   await executor.tickActor("user-1", clock.t);
   const kinds = events.map((e) => e.kind);
-  assert.ok(kinds.includes("meeting_soon"), `临会提醒: ${kinds}`);
+  // 2026-12-12：meeting_soon 已删除，日程信号仍入板但不产规则事件
+  assert.ok(!kinds.includes("meeting_soon"), `不应再有临会硬规则事件: ${kinds}`);
   assert.ok(kinds.includes("goal_ready"), `目标就绪: ${kinds}`);
 });
 
@@ -452,24 +453,25 @@ test("仲裁: 低成本直投 / 高成本挂起 / pause 后放行", () => {
 // ─── 直达车道（hub → 管道，全程零 LLM）────
 
 test("映射规则状态持久化: 去重指纹跨实例恢复（重启不重发回归）", async () => {
+  // 2026-12-12：meeting_soon 已删除，改用 goal_ready 验证 executor 通用去重落盘能力。
   const clock = new MockClock(MockClock.localAt(10, 0));
   const dir = tmpDir();
   const mk = () => {
     const board = new WorldBoard({ dataPath: dir, nowFn: () => clock.t });
     board.ingestSignal(
-      { stream: "schedule", at: clock.t, fingerprint: "s1", salience: "high", payload: { nextRunAt: clock.t + 10 * 60_000, nextTitle: "周会" } },
+      { stream: "goal", at: clock.t, fingerprint: "g1", salience: "high", payload: { goalId: "g1", title: "晨间简报", body: "已备好" } },
       "user-1",
     );
     const executor = new MappingExecutor({
       board,
-      rules: buildBoardRules().filter((r) => r.id === "meeting_soon"),
+      rules: buildBoardRules().filter((r) => r.id === "goal_ready"),
       defaultActorId: () => "user-1",
       dataPath: dir,
       nowFn: () => clock.t,
     });
     return { board, executor };
   };
-  // 实例 1：触发一次 meeting_soon，stop 强制落盘
+  // 实例 1：触发一次 goal_ready，stop 强制落盘
   const first = mk();
   const got1: AttentionEvent[] = [];
   first.executor.onEvent((e) => got1.push(e));

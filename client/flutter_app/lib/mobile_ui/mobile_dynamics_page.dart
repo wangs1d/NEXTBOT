@@ -53,6 +53,18 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   bool _pinsTouched = false;
   Set<String> _autoExcluded = <String>{};
 
+  /// 布局当前对应的身份桶：[_loadLayout] 完成时记录。
+  ///
+  /// 保存与加载必须挂同一 actor。若身份在页面 initState 之后才落定或切换
+  /// （debug 直登、显式登录晚于首帧等），initState 那次加载挂在旧桶上读空，
+  /// 拖拽保存却落到新桶——下次启动又按旧桶读空，表现为「每次重启布局
+  /// 都重置」。主壳切 tab 走 [refresh] 时检测 actor 变化并按新桶重读。
+  String? _layoutActor;
+
+  /// 本会话是否已保存过布局。[_loadLayout] 慢于用户首拖时（读盘兜底 1s），
+  /// 磁盘还是旧值——不能用磁盘旧值把用户刚做的操作盖回去。
+  bool _layoutSavedThisSession = false;
+
   /// 手机数据同步完成（如刚授权短信）→ 静默重拉，短信卡立即出现。
   WsBusSubscription? _phoneDataSub;
 
@@ -148,7 +160,18 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
   /// 主壳切到本 tab 时触发重拉（IndexedStack 保活下 initState 只走一次）。
   /// 已有数据时静默后台刷新（秒进不转圈），无数据才走完整加载。
+  ///
+  /// 布局自愈：initState 那次布局加载若读空/超时（磁盘读盘兜底 1s 内没回）
+  /// 或身份桶变化，这里按当前 actor 重读一次——布局读盘走内存热缓存，
+  /// 同一 actor 下重读近乎零成本。本会话保存过布局时跳过（内存态比磁盘新，
+  /// 且可能有尚未落盘的 _persist 在途，重读会拿旧值盖新值）。
   void refresh() {
+    final String actor = ApiConfig.effectiveActorId;
+    if (_layoutActor != null && actor != _layoutActor) {
+      _layoutActor = actor;
+      _layoutSavedThisSession = false;
+    }
+    if (!_layoutSavedThisSession) unawaited(_loadLayout());
     if (!_loading) unawaited(_load(silent: _data.isNotEmpty));
   }
 
@@ -242,10 +265,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   Future<void> _loadLayout() async {
-    final _DynamicsLayout layout = await _DynamicsLayoutStore.load(
-      ApiConfig.effectiveActorId,
-    );
+    final String actor = ApiConfig.effectiveActorId;
+    final _DynamicsLayout layout = await _DynamicsLayoutStore.load(actor);
     if (!mounted) return;
+    // 加载在途时用户已拖过（磁盘是旧值）：不覆盖用户刚做的操作。
+    if (_layoutSavedThisSession) return;
+    _layoutActor = actor;
     setState(() {
       _order = layout.order;
       _pinsTouched = layout.pinsTouched;
@@ -551,6 +576,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   void _saveLayout() {
+    _layoutSavedThisSession = true;
     unawaited(_DynamicsLayoutStore.save(
       ApiConfig.effectiveActorId,
       _DynamicsLayout(
@@ -998,9 +1024,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
           ),
         _DynamicsKind.subscription => _AggregateCard(
             icon: Icons.autorenew_outlined,
+            // 卡面预告：临近扣款（≤7 天）直接顶出「x 天后 xxx 扣款」，日常回月总额。
             cap: card.items.isEmpty
                 ? "订阅 · 暂无"
-                : "订阅 · 月 ¥${_fmtAmount(_subMonthlyTotal(card.items))}",
+                : _subscriptionCardCap(card.items),
             pages: card.items.isEmpty
                 ? const <Widget>[
                     _EmptyBlock(
@@ -1157,7 +1184,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     return pages;
   }
 
-  /// 订阅卡轮播页：月总额（含年折算）+ 下笔扣款。复用账单面板形状（黑白同构）。
+  /// 订阅卡轮播页：月总额（含年折算）+ 下笔扣款倒计时预告。复用账单面板形状。
   List<Widget> _subscriptionFeedPages(List<Map<String, dynamic>> items) {
     final num monthly = _subMonthlyTotal(items);
     Map<String, dynamic>? next;
@@ -1176,14 +1203,30 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     ];
     if (next != null) {
       final num amount = (next["amount"] as num?) ?? 0;
+      // 倒计时预告：按本地零点算天数（今天=0），≤7 天的卡面直接「预告扣款」。
+      final int days = _daysUntil(((next["nextRenewalAt"] as num?) ?? 0).toInt());
+      final String dateText =
+          _fmtDate(((next["nextRenewalAt"] as num?) ?? 0).toInt());
+      final String dayText = days <= 0 ? "今天" : "$days 天后";
+      final bool urgent = days <= 3;
       pages.add(_BillPanel(
         big: "¥${_fmtAmount(amount)}",
-        tag: "下笔扣款 · ${next["merchant"]?.toString() ?? ""}",
-        sub:
-            "${_fmtDate(((next["nextRenewalAt"] as num?) ?? 0).toInt())} · 每${next["period"]?.toString() ?? ""}",
+        tag: urgent ? "即将扣款 · ${next["merchant"]?.toString() ?? ""}" : "下笔扣款 · ${next["merchant"]?.toString() ?? ""}",
+        sub: "$dayText · $dateText · 每${next["period"]?.toString() ?? ""}",
       ));
     }
     return pages;
+  }
+
+  /// 距目标日（本地零点）的天数：今天=0，明天=1。
+  static int _daysUntil(int ms) {
+    final DateTime now = DateTime.now();
+    final int today = DateTime(now.year, now.month, now.day)
+        .millisecondsSinceEpoch;
+    final DateTime t = DateTime.fromMillisecondsSinceEpoch(ms);
+    final int target =
+        DateTime(t.year, t.month, t.day).millisecondsSinceEpoch;
+    return ((target - today) / 86400000).round();
   }
 
   /// 订阅卡月总额：服务端逐条给了 monthlyCost（amount×30/periodDays），这里求和。
@@ -1193,6 +1236,21 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       sum += (item["monthlyCost"] as num?) ?? 0;
     }
     return sum;
+  }
+
+  /// 订阅卡卡面标题：≤7 天内有扣款就顶出倒计时预告（用户要的「表面提醒」），
+  /// 其余时候维持「订阅 · 月 ¥xxx」。
+  static String _subscriptionCardCap(List<Map<String, dynamic>> items) {
+    for (final Map<String, dynamic> e in items) {
+      final int at = ((e["nextRenewalAt"] as num?) ?? 0).toInt();
+      if (at <= 0) continue;
+      final int days = _daysUntil(at);
+      if (days > 7) break; // 已按下次扣款近→远排，第一笔超过 7 天即全员远期
+      final String dayText = days <= 0 ? "今天" : "$days 天后";
+      final num amount = (e["amount"] as num?) ?? 0;
+      return "订阅 · $dayText ${e["merchant"]?.toString() ?? ""} ¥${_fmtAmount(amount)}";
+    }
+    return "订阅 · 月 ¥${_fmtAmount(_subMonthlyTotal(items))}";
   }
 
   /// `M月d日`（ms 输入；≤0 返回空串）。订阅的下次扣款用日历日期，不带时分。
@@ -1246,7 +1304,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     return pages;
   }
 
-  /// 拖拽浮起的卡：微倾 + 微放大 + 投影。
+  /// 拖拽浮起的卡：微倾 + 微放大。
+  /// 投影已按用户要求移除（2026-12-12），浮起感由倾斜 + 放大承担。
   Widget _dragFeedback({
     required Widget content,
     required double width,
@@ -1259,22 +1318,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         transform: Matrix4.identity()
           ..rotateZ(0.035)
           ..scaleByDouble(1.02, 1.02, 1.02, 1.0),
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.28),
-                blurRadius: 32,
-                offset: const Offset(0, 16),
-              ),
-            ],
-          ),
-          child: SizedBox(
-            width: width,
-            height: height,
-            child: content,
-          ),
+        child: SizedBox(
+          width: width,
+          height: height,
+          child: content,
         ),
       ),
     );
@@ -1390,19 +1437,19 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
 // —— 磨砂玻璃 —— //
 
-/// 玻璃卡的深浅两套参数（填充/描边/投影），对照设计稿 V3：
-/// blur 26 + 半透明底（深 .45 / 浅 .48）+ 白描边 + 投影，背景保持纯色不动。
+/// 玻璃卡的深浅两套参数（填充/描边），对照设计稿 V3：
+/// 半透明底（深 .02 / 浅 .10）+ 描边，背景保持纯色不动。
 /// 顶部高光渐变已按用户要求移除，卡片不再有发光感。
+/// 投影已按用户要求移除（2026-12-12）：纯色背景上大面积黑色投影
+/// 会在卡外形成一圈黑晕（「重影」），属于多余渲染。
 class _GlassTone {
   const _GlassTone({
     required this.fill,
     required this.stroke,
-    required this.shadow,
   });
 
   final Color fill;
   final Color stroke;
-  final List<BoxShadow> shadow;
 
   factory _GlassTone.of(BuildContext context) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
@@ -1410,30 +1457,16 @@ class _GlassTone {
       return _GlassTone(
         fill: Colors.white.withValues(alpha: 0.02),
         stroke: Colors.white.withValues(alpha: 0.12),
-        shadow: <BoxShadow>[
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.38),
-            blurRadius: 32,
-            offset: const Offset(0, 12),
-          ),
-        ],
       );
     }
     return _GlassTone(
       fill: Colors.white.withValues(alpha: 0.10),
       stroke: const Color(0xFF000000).withValues(alpha: 0.06),
-      shadow: <BoxShadow>[
-        BoxShadow(
-          color: const Color(0xFF1E293B).withValues(alpha: 0.18),
-          blurRadius: 28,
-          offset: const Offset(0, 12),
-        ),
-      ],
     );
   }
 }
 
-/// 玻璃卡容器。投影 + 描边 + 预混合不透明底色。
+/// 玻璃卡容器。描边 + 预混合不透明底色。
 ///
 /// 性能定稿（2026-12-07）：此前是 ClipRRect + BackdropFilter(sigma 26)。
 /// 但本页 Scaffold 底色是纯色（浅 #F7F7F8 / 深 #121214），实时模糊采样到的
@@ -1462,7 +1495,6 @@ class _GlassCard extends StatelessWidget {
         color: Color.alphaBlend(tone.fill, base),
         borderRadius: BorderRadius.circular(radius),
         border: Border.all(color: tone.stroke),
-        boxShadow: tone.shadow,
       ),
       child: child,
     );
