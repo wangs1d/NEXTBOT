@@ -132,9 +132,9 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerClientConfigRoutes(app);
   // 安装包运行埋点（自包含，无 deps）：客户端启动上报 + 管理端 runtime 收回决策台账
   registerClientTelemetryRoutes(app);
-  // 跨端使用习惯埋点：事件接收已由上方 client-telemetry 统一接管（两者同路径
-  // /api/telemetry/events，重复注册会让服务启动即失败）；本模块的聚合函数仍供
-  // 管理台概览使用，故不再在这里注册路由。
+  // 跨端使用习惯埋点：事件接收由上方 client-telemetry 统一接管（两者同路径
+  // /api/telemetry/events，重复注册会让服务启动即失败）；该处理器内部按信封形状
+  // 分流（使用习惯信封 → usageAnalyticsStore.ingest），本模块只保留聚合函数供概览用。
   // registerUsageAnalyticsRoutes(app);
   // 清单变化 SSE 事件流（自包含；MANIFEST_EVENT_TOKEN 未配置时 403 禁用）：
   // 更新控制面机器（ECS）上启用，下游（云端网关/本地 runtime）订阅后秒级广播
@@ -148,6 +148,7 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     mailWatchApplyPass: deps.proactivityFabric?.mailWatchApplyPass,
     mailWatchStatus: deps.proactivityFabric?.mailWatchStatus,
     actorByokStatus: deps.actorByokStatus,
+    actorModelBindings: deps.actorModelBindings,
   });
   registerUnifiedProtocolRoutes(app, deps);
   registerInfoRoutes(app, deps);

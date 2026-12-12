@@ -68,14 +68,6 @@ const FALLBACK_PROVIDERS: ModelProviderDto[] = [
     models: [{ id: "glm-5.3-flash", recommended: true }, { id: "glm-5.3" }, { id: "glm-4.7-flash" }],
     consoleUrl: "https://open.bigmodel.cn/usercenter/apikeys",
   },
-  {
-    id: "openai",
-    name: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-5.1",
-    models: [{ id: "gpt-5.1", recommended: true }, { id: "gpt-5.1-mini" }],
-    consoleUrl: "https://platform.openai.com/api-keys",
-  },
 ];
 
 function isProviderDto(value: unknown): value is ModelProviderDto {

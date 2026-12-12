@@ -821,7 +821,10 @@ export function registerProactivityPipelineRoutes(
     const provider = String(body.provider ?? "").trim();
     // 身份（2026-12-12）：归属从请求凭据裁决。token 缺失时的诊断留痕用
     // 「裁决身份 or 自报值」——这只是日志，不参与任何数据归属。
-    const resolved = resolveRequestActor(request, { mode: "device" });
+    // 产品规则（2026-12-12 用户定调）：所有用户都必须注册，推送通道只属于
+    // 注册账号；未注册设备身份（inst_…）不允许占 token（避免脏归属/跨账号
+    // 串投）。登录态 HTTP 凭据是账号 token，source="token"，不受影响。
+    const resolved = resolveRequestActor(request, { mode: "account" });
     const actorId = resolved.ok ? resolved.actorId : String(body.actorId ?? "").trim();
     // 设备侧诊断（2026-10-14）：token 拿不到时客户端把 HMS 报错带上来落日志，
     // 便于远程定位（无 token 不进注册表；放在身份校验之前——未登录时

@@ -9,6 +9,7 @@ import "../../core/services/app_auto_start.dart";
 import "../../core/services/local_runtime_config.dart";
 import "../../core/services/local_runtime_manager.dart";
 import "../../core/services/cloud_model_binding_store.dart";
+import "../../core/services/cloud_model_binding_api.dart";
 import "../../core/services/model_api_tester.dart";
 import "../../core/services/ongoing_status_service.dart";
 import "../../core/services/phone_bridge_service.dart";
@@ -86,6 +87,8 @@ class _SettingsPageState extends State<SettingsPage>
   // 状态与落盘回调。
   String? _cloudMsg;
   bool _cloudConfigured = false;
+  /// 服务端校验通过但模型名不在 /models 清单时的提示（不阻断保存）
+  String? _lastBindingWarning;
 
   // —— 邮箱接入（邮箱盯梢授权码） ——
   final TextEditingController _mailPassCtrl = TextEditingController();
@@ -418,7 +421,9 @@ class _SettingsPageState extends State<SettingsPage>
                   if (mounted) {
                     setState(() {
                       _cloudConfigured = true;
-                      _cloudMsg = "已更换模型，重连服务器后生效（重启应用立即生效）";
+                      _cloudMsg = _lastBindingWarning == null
+                          ? "已更换模型，已生效"
+                          : "已更换模型，已生效（${_lastBindingWarning!}）";
                     });
                   }
                 },
@@ -434,19 +439,35 @@ class _SettingsPageState extends State<SettingsPage>
   }
 
   /// 落盘本机 BYOK 三元组（baseUrl 由目录自动匹配而来）；https 门禁与原表单一致。
-  /// 抛异常由 ModelProviderCard 捕获并展示「保存失败」。
+  ///
+  /// 顺序（2026-12-12）：**先让服务端校验并绑定，成功了才写本机**——
+  /// 以前是先写本机再 reannounce，服务端拒绝只会在对话里冒一条错误帧，
+  /// 设置页仍显示「已保存并生效」，本机与服务端还会长期不一致。
+  /// 失败抛异常由 ModelProviderCard 捕获，在弹窗里原地显示「保存失败：…」。
   Future<void> _saveCloudBinding(ModelConfigDraft draft) async {
     final String base = draft.baseUrl.trim();
     if (!base.startsWith("https://")) {
-      throw Exception("接口地址必须以 https:// 开头（服务器拒绝明文来源的 Key）");
+      throw _BindingSaveError("接口地址必须以 https:// 开头（服务器拒绝明文来源的 Key）");
     }
+    final String apiKey = draft.apiKey.trim();
+    final String model = draft.model.trim();
+    final CloudModelBindingResult verdict = await CloudModelBindingApi.save(
+      baseUrl: base,
+      apiKey: apiKey,
+      model: model,
+    );
+    if (!verdict.ok && !verdict.unsupported) {
+      // 服务端判定不可用：本机配置一行不动，用户可原地改 key 再存
+      throw _BindingSaveError(verdict.error ?? "保存失败");
+    }
+    _lastBindingWarning = verdict.ok ? verdict.warning : null;
+    // 校验通过（或旧服务端无此接口时降级为本地保存）→ 写本机三份副本
     await CloudModelBindingStore.instance.save(
       baseUrl: base,
-      apiKey: draft.apiKey.trim(),
-      model: draft.model.trim(),
+      apiKey: apiKey,
+      model: model,
     );
-    // 三元组只在 session.init 上送：保存后立刻补发一帧，当前连接上的服务端
-    // 当场绑定（否则要等断线重连，用户会以为配置没生效）。
+    // 服务端已在上面绑定；补发一帧让当前连接上的会话信息立刻刷新
     WsChatService.shared.reannounceSessionInit();
   }
 
@@ -458,6 +479,7 @@ class _SettingsPageState extends State<SettingsPage>
     if (!mounted) return;
     setState(() {
       _cloudConfigured = false;
+      _lastBindingWarning = null;
       _cloudMsg = "已停用自有模型，恢复使用平台默认模型";
     });
   }
@@ -1360,4 +1382,14 @@ class _SettingsPageState extends State<SettingsPage>
       _keepAliveChecking = false;
     });
   }
+}
+
+/// 模型配置保存失败：`toString()` 只回用户可读原因，避免设置页出现
+/// 「保存失败：Exception: …」这种双层包装。
+class _BindingSaveError implements Exception {
+  _BindingSaveError(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
 }

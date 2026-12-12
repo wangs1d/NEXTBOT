@@ -30,6 +30,7 @@ import "fold_list_effect_card.dart";
 import "metric_effect_card.dart";
 import "steps_effect_card.dart";
 import "weather_effect_card.dart";
+import "weather_forecast_card.dart";
 
 /// 按 [AgentResultData.cardType] 分发展示效果组件。
 ///
@@ -53,6 +54,9 @@ Widget? displayEffectsCard({
       // 2026-11-06 参考稿定稿：手机与桌面统一走内联卡（标题行 + 气温区间
       // 大字 + 现象词），网格平铺卡与纯文字行均退役。
       return WeatherInlineText(data: data, cs: cs);
+    case "weather_forecast":
+      // 2026-12-12 定稿：多日预报也走卡片（每天一行），正文不再排 markdown 表格。
+      return WeatherForecastCard(data: data, cs: cs);
     case "carousel":
       return CarouselEffectCard(data: data, cs: cs);
     case "chips":

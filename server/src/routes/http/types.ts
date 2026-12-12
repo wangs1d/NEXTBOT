@@ -17,6 +17,7 @@ import type { ToolRegistry } from "../../tools/tool-registry.js";
 import type { RealFundsWalletService } from "../../services/real-funds-wallet-service.js";
 import type { NotesService } from "../../services/notes-service.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
+import type { ActorModelBindingStore } from "../../external-model/actor-model-bindings.js";
 import type {
   A2aOutsourcingService,
   SkillMetadataValidatorLike,
@@ -202,6 +203,8 @@ export type HttpRouteDeps = {
   externalChatSwapper?: (next: ExternalChatProvider | null) => void;
   /** 该 actor 的 BYOK 绑定状态（只回模型/网关，密钥永不外出） */
   actorByokStatus?: (actorId: string) => { configured: boolean; model: string; baseUrl: string } | null;
+  /** 云端 byok：按 actor 的模型绑定仓（保存前校验通过后写入，见 /api/service-config/model-binding） */
+  actorModelBindings?: ActorModelBindingStore;
   moodInferenceService?: MoodInferenceService;
   /** 终端互连平台：设备配对服务 */
   devicePairingService?: DevicePairingService;

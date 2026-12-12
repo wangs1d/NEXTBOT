@@ -707,3 +707,66 @@ test("push 幂等：同键并发合并为一次厂商调用", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("push 幂等：账号隔离——不同账号同 stableKey 各自真推一次", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "push-dedupe-scope-"));
+  try {
+    const sent: string[] = [];
+    const counting = {
+      name: "counting",
+      isConfigured: () => true,
+      push: async (target: { token?: string }) => {
+        sent.push(target.token ?? "");
+        return { ok: true };
+      },
+    };
+    const service = new MobilePushService({
+      registryPath: join(dir, "tokens.json"),
+      providers: [counting],
+      dedupePath: join(dir, "ledger.json"),
+    });
+    service.register("actor-a", { provider: "counting", token: "tok-a" });
+    service.register("actor-b", { provider: "counting", token: "tok-b" });
+    const digest = (actorId: string) => ({
+      actorId, title: "明日速览", body: "明天有雨", importance: "medium",
+      kind: "evening_digest", deliveryId: "evening-digest-2026-12-12",
+      stableKey: "evening-digest-2026-12-12",
+    });
+
+    const a = await service.push(digest("actor-a"));
+    assert.equal(a.ok, true);
+    assert.equal(a.deduped, undefined, "账号 A 首次真推");
+    const b = await service.push(digest("actor-b"));
+    assert.equal(b.ok, true);
+    assert.equal(b.deduped, undefined, "账号 B 不能被 A 的账本短路（跨账号吞推送根因）");
+    assert.deepEqual(sent, ["tok-a", "tok-b"], "两个账号各打一次自己的 token");
+    // 同一账号重试仍被幂等挡住
+    const retry = await service.push({ ...digest("actor-a"), deliveryId: "evening-digest-2026-12-12-retry" });
+    assert.equal(retry.deduped, true);
+    assert.equal(sent.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("push registry: 同 token 跨账号归属唯一（换号回收旧账号）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "push-scope-token-"));
+  try {
+    const service = new MobilePushService({
+      registryPath: join(dir, "tokens.json"),
+      providers: [new JPushProvider("ak", "sk")],
+    });
+    // 同一台手机先后登录两个账号，HMS token 相同
+    service.register("old-account", { provider: "jpush", token: "same-device-token", deviceId: "phone-1" });
+    assert.equal(service.listByActor("old-account").length, 1);
+    service.register("new-account", { provider: "jpush", token: "same-device-token", deviceId: "phone-1" });
+    assert.equal(service.listByActor("new-account").length, 1);
+    assert.equal(
+      service.listByActor("old-account").length,
+      0,
+      "token 归属被新登录账号接管，旧账号不再收到这台手机的推送",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

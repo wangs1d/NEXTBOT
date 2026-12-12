@@ -22,6 +22,9 @@
 
 import { UserByokProvider } from "./providers/user-byok-provider.js";
 import type { ExternalChatProvider } from "./types.js";
+import { validateByokBaseUrl } from "./byok-base-url.js";
+
+export { validateByokBaseUrl } from "./byok-base-url.js";
 import {
   deleteModelKey,
   hasModelKey,
@@ -68,6 +71,22 @@ export class ActorModelBindingStore {
     });
     saveModelKey(actorId, normalized);
     return true;
+  }
+
+  /**
+   * 候选绑定是否与当前生效绑定完全一致（含密钥）——用于保存前校验的短路：
+   * 未变化的重连不重复探测，只有新增/换了 key、网关或模型才走一次网络校验。
+   */
+  matches(actorId: string, binding: ActorModelBinding): boolean {
+    this.ensureVaultLoaded();
+    const entry = this.entries.get(actorId);
+    if (!entry) return false;
+    const baseUrl = validateByokBaseUrl(binding.baseUrl);
+    if (!baseUrl) return false;
+    return (
+      bindingKey(entry.binding) ===
+      bindingKey({ baseUrl, apiKey: binding.apiKey, model: binding.model })
+    );
   }
 
   /** 撤销绑定（客户端上送空 modelProvider = 用户在 UI 清空了配置）：内存与落盘一起清。 */
@@ -125,49 +144,6 @@ export class ActorModelBindingStore {
       this.entries.set(stored.actorId, { binding, provider: new UserByokProvider(binding) });
     }
   }
-}
-
-/**
- * SSRF 门：校验并规范化 baseUrl，非法返回 null。
- * 仅接受 https 公网地址——拒明文协议、localhost/.local/.internal 主机名、
- * 全部 IPv6 字面量（用户端点几乎不用，逐一判 global unicast 得不偿失）、
- * IPv4 私网/保留/metadata 网段。
- */
-export function validateByokBaseUrl(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:") return null;
-  const host = url.hostname.toLowerCase();
-  if (!host) return null;
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
-    return null;
-  }
-  if (host.includes(":")) return null; // IPv6 字面量（URL.hostname 已去方括号）
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const parts = [ipv4[1], ipv4[2], ipv4[3], ipv4[4]];
-    const o = parts.map(Number);
-    if (o.some((n) => n > 255)) return null;
-    // 前导零拒绝：防「010 解析为八进制 8（私有段）」的解析器分歧型 SSRF
-    if (parts.some((s) => s.length > 1 && s.startsWith("0"))) return null;
-    const [a, b] = o;
-    const privateOrReserved =
-      a === 0 || // 0.0.0.0/8
-      a === 10 || // 10/8
-      a === 127 || // loopback
-      (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64/10
-      (a === 169 && b === 254) || // link-local / 云 metadata
-      (a === 172 && b >= 16 && b <= 31) || // 172.16/12
-      (a === 192 && b === 168) || // 192.168/16
-      (a === 198 && (b === 18 || b === 19)) || // benchmark 198.18/15
-      a >= 224; // multicast + reserved
-    if (privateOrReserved) return null;
-  }
-  return url.toString();
 }
 
 function bindingKey(b: ActorModelBinding): string {

@@ -22,6 +22,11 @@ import type { VirtualPhoneService } from "../services/virtual-phone-service.js";
 import type { UserPersonalizationService } from "../services/user-personalization/user-personalization-service.js";
 import { createExternalChatProviderFromEnv } from "../external-model/resolve-provider.js";
 import type { ActorModelBindingStore } from "../external-model/actor-model-bindings.js";
+import { validateModelBinding } from "../external-model/model-binding-validator.js";
+import {
+  bindingFingerprint,
+  bindingRejectionCache,
+} from "../external-model/binding-attempt-cache.js";
 import { resolvePrimaryChatSessionId } from "../agent/master-chat-session.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { setVoiceMode } from "../proactivity/voice-mode-state.js";
@@ -1010,18 +1015,53 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                       },
                     }),
                   );
-                } else if (
-                  !actorModelBindings.set(actorId, { baseUrl: mpBaseUrl, apiKey: mpApiKey, model: mpModel })
-                ) {
-                  socket.send(
-                    JSON.stringify({
-                      type: ServerEventType.ErrorEvent,
-                      payload: {
-                        code: "MODEL_PROVIDER_REJECTED",
-                        message: "modelProvider 配置被拒绝：baseUrl 须为 https 公网地址",
-                      },
-                    }),
-                  );
+                } else {
+                  // 保存前有效性校验（2026-12-12）：此前任何字符串都能落盘，用户要等
+                  // 真发消息才发现「API Key 无效」（实盘：36 位非 DeepSeek 格式被静默存下）。
+                  // 绑定未变化（重连重复上送）不探测；被拒过的同一三元组在 10 分钟内
+                  // 直接复用上次结论（旧客户端每次重连都会重新上送，不缓存就每次白探 8s）。
+                  const candidate = { baseUrl: mpBaseUrl, apiKey: mpApiKey, model: mpModel };
+                  const fingerprint = bindingFingerprint(actorId, candidate);
+                  const unchanged = actorModelBindings.matches(actorId, candidate);
+                  const cached = unchanged ? null : bindingRejectionCache.get(fingerprint);
+                  const verdict =
+                    unchanged || cached ? null : await validateModelBinding(candidate);
+                  const rejection =
+                    cached ?? (verdict && !verdict.ok ? { code: verdict.code, message: verdict.message } : null);
+                  if (rejection) {
+                    if (!cached) bindingRejectionCache.set(fingerprint, rejection);
+                    app.log.warn(
+                      { actorId, code: rejection.code, cached: Boolean(cached) },
+                      "[byok] 模型绑定未通过有效性校验，拒绝保存",
+                    );
+                    socket.send(
+                      JSON.stringify({
+                        type: ServerEventType.ErrorEvent,
+                        payload: {
+                          code: "MODEL_PROVIDER_INVALID",
+                          message: `模型绑定未保存：${rejection.message}`,
+                        },
+                      }),
+                    );
+                  } else if (
+                    !actorModelBindings.set(actorId, candidate)
+                  ) {
+                    socket.send(
+                      JSON.stringify({
+                        type: ServerEventType.ErrorEvent,
+                        payload: {
+                          code: "MODEL_PROVIDER_REJECTED",
+                          message: "modelProvider 配置被拒绝：baseUrl 须为 https 公网地址",
+                        },
+                      }),
+                    );
+                  } else {
+                    bindingRejectionCache.delete(fingerprint);
+                    if (verdict && verdict.ok && verdict.warning) {
+                      // 探测通过但模型名不在清单里：不硬拦（有的网关只回别名），留痕供排查
+                      app.log.warn({ actorId, warning: verdict.warning }, "[byok] 模型绑定校验告警");
+                    }
+                  }
                 }
               } else {
                 actorModelBindings.clear(actorId);

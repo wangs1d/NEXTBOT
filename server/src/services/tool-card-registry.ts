@@ -495,6 +495,43 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
     const summary = str(r.summary);
     if (!weatherText && !summary) return null;
 
+    // 多日预报（2026-12-12 用户定稿）：逐日预报进卡片（每天一行），正文只给
+    // 结论与建议，不再用 markdown 表格罗列数值。数据只取回执里的 dailyForecast，
+    // 日期标签优先用服务端算好的 dayLabel（今天/明天/后天/周几）。
+    const daily = Array.isArray(r.dailyForecast) ? r.dailyForecast : [];
+    if (daily.length > 0) {
+      const location = str(r.locationLabel);
+      const forecast = daily.map((raw, i) => {
+        const d = (raw ?? {}) as Record<string, unknown>;
+        const date = str(d.date);
+        return {
+          dayLabel: str(d.dayLabel) || (i === 0 ? "今天" : date.slice(5).replace("-", "/")),
+          date,
+          weatherText: str(d.weatherText),
+          minC: num(d.minC),
+          maxC: num(d.maxC),
+          rainPct: num(d.rainPct),
+        };
+      });
+      const items: ToolCardItem[] = forecast.map((f) => {
+        const range =
+          f.minC != null && f.maxC != null ? `${Math.round(f.minC)}°–${Math.round(f.maxC)}°` : "";
+        const rain = f.rainPct != null && f.rainPct >= 40 ? "有雨" : "";
+        return {
+          type: "num" as const,
+          text: [f.dayLabel, f.weatherText, range, rain].filter(Boolean).join(" · "),
+        };
+      });
+      if (items.length > 0) {
+        return {
+          title: `${location ? location + " " : ""}未来 ${daily.length} 天`,
+          items,
+          cardType: "weather_forecast",
+          extra: { forecast },
+        };
+      }
+    }
+
     // 通用单日聚焦回执（2026-11-21，focusDay="single"）：后天及更远，只构建那天的行——
     // 现象/气温区间/降雨；字段用中性 focus* 命名，不掺今日/明日/当前实况。
     if (str(r.focusDay) === "single") {

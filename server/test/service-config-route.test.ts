@@ -39,6 +39,24 @@ type SavedAccount = { actorId: string; pass: string };
 function makeApp() {
   const saved: SavedAccount[] = [];
   const app = Fastify();
+  // 模拟周界 hook：真实部署里 request.accessIdentity 由 token 裁决写入。
+  // 2026-12-12 身份收口后路由只认 accessIdentity，裸 Fastify 不再有任何身份，
+  // 这里把 query/body 里的 userId 当作「该用户 token 的裁决结果」回放。
+  // 用 preHandler：onRequest 阶段 body 还没解析，PUT body 里的 userId 读不到。
+  app.addHook("preHandler", async (request) => {
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const body =
+      request.body !== null && typeof request.body === "object" && !Buffer.isBuffer(request.body)
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const claimed =
+      (typeof query.userId === "string" && query.userId.trim()) ||
+      (typeof body.userId === "string" && body.userId.trim()) ||
+      "";
+    (request as unknown as { accessIdentity?: unknown }).accessIdentity = claimed
+      ? { actorId: claimed, source: "token", placeholder: false }
+      : { actorId: "inst_test-device", source: "guest", placeholder: false };
+  });
   registerServiceConfigRoutes(app, {
     ttsService: {
       synthesizeMp3Base64: async () => ({ ok: false, reason: "stub" }),
@@ -159,7 +177,7 @@ test("邮箱状态按人取：他人邮箱的地址与配置情况不外泄", as
   }
 });
 
-test("请求体全空 → 400；provider 只认 minimax/openai", async () => {
+test("请求体全空 → 400；provider 只认 minimax/custom", async () => {
   const { app } = makeApp();
   try {
     const empty = await app.inject({ method: "PUT", url: "/api/service-config", payload: {} });
@@ -171,7 +189,67 @@ test("请求体全空 → 400；provider 只认 minimax/openai", async () => {
     });
     assert.equal(bad.statusCode, 400);
     assert.match(bad.json().error, /minimax/);
+    // OpenAI 已随接入下线：不再被当作合法 TTS provider
+    const openai = await app.inject({
+      method: "PUT",
+      url: "/api/service-config",
+      payload: { tts: { provider: "openai", apiKey: "x" } },
+    });
+    assert.equal(openai.statusCode, 400);
   } finally {
+    await app.close();
+  }
+});
+
+test("TTS custom：OpenAI 兼容端点落盘并热生效；缺网关地址被拒", async () => {
+  const { app } = makeApp();
+  try {
+    const missing = await app.inject({
+      method: "PUT",
+      url: "/api/service-config",
+      payload: { tts: { provider: "custom", apiKey: "ck-1" } },
+    });
+    assert.equal(missing.statusCode, 400, "custom 必须给合法网关地址");
+    assert.match(missing.json().error, /Base URL/);
+
+    const ok = await app.inject({
+      method: "PUT",
+      url: "/api/service-config",
+      payload: {
+        tts: {
+          provider: "custom",
+          apiKey: "ck-custom-1234",
+          baseUrl: "https://api.example.com/v1/",
+          model: "FunAudioLLM/CosyVoice2-0.5B",
+          voice: "diana",
+        },
+      },
+    });
+    assert.equal(ok.statusCode, 200);
+    const applied = ok.json().applied.tts;
+    assert.equal(applied.provider, "custom");
+    assert.equal(applied.keyTail, "****1234");
+
+    // 热生效：CUSTOM_TTS_* 已写进 env，TtsService 指纹变化即重建
+    assert.equal(process.env.CUSTOM_TTS_API_KEY, "ck-custom-1234");
+    assert.equal(process.env.CUSTOM_TTS_BASE_URL, "https://api.example.com/v1", "尾部斜杠归一");
+    assert.equal(process.env.CUSTOM_TTS_MODEL, "FunAudioLLM/CosyVoice2-0.5B");
+    assert.equal(process.env.CUSTOM_TTS_VOICE, "diana");
+
+    // 回显：网关/模型/音色是非密钥字段，GET 原样返回；密钥只回尾号
+    const status = await app.inject({ method: "GET", url: "/api/service-config?userId=a@qq.com" });
+    const tts = status.json().tts;
+    assert.equal(tts.provider, "custom");
+    assert.equal(tts.baseUrl, "https://api.example.com/v1");
+    assert.equal(tts.model, "FunAudioLLM/CosyVoice2-0.5B");
+    assert.equal(tts.voice, "diana");
+    assert.equal(tts.keyTail, "****1234");
+    assert.ok(!JSON.stringify(status.json()).includes("ck-custom-1234"), "全文密钥绝不下发");
+  } finally {
+    delete process.env.CUSTOM_TTS_API_KEY;
+    delete process.env.CUSTOM_TTS_BASE_URL;
+    delete process.env.CUSTOM_TTS_MODEL;
+    delete process.env.CUSTOM_TTS_VOICE;
     await app.close();
   }
 });

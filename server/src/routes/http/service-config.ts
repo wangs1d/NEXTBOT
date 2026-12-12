@@ -33,6 +33,12 @@ import {
   type ServiceConfigPatch,
 } from "../../config/service-config-store.js";
 import { resolvePrimaryExternalModelBinding } from "../../external-model/resolve-provider.js";
+import { validateModelBinding } from "../../external-model/model-binding-validator.js";
+import {
+  bindingFingerprint,
+  bindingRejectionCache,
+} from "../../external-model/binding-attempt-cache.js";
+import type { ActorModelBindingStore } from "../../external-model/actor-model-bindings.js";
 import type { TtsService } from "../../services/tts-service.js";
 
 export type ServiceConfigRouteDeps = {
@@ -45,6 +51,8 @@ export type ServiceConfigRouteDeps = {
   mailWatchStatus?: (actorId: string) => unknown;
   /** 多租户云端：该 actor 当前是否有内存 BYOK 绑定（不回密钥，只回模型/网关） */
   actorByokStatus?: (actorId: string) => { configured: boolean; model: string; baseUrl: string } | null;
+  /** 多租户云端：按 actor 的模型绑定仓（保存前校验通过后写入） */
+  actorModelBindings?: ActorModelBindingStore;
 };
 
 function isValidHttpUrl(raw: string): boolean {
@@ -142,6 +150,10 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
           Boolean(persisted?.tts?.apiKey) ||
           Boolean(process.env.MINIMAX_API_KEY?.trim()) ||
           Boolean(process.env.BREEZE_API_KEY?.trim()),
+        // custom 端点的网关/模型/音色是非密钥字段，回显供表单预填
+        baseUrl: persisted?.tts?.baseUrl ?? null,
+        model: persisted?.tts?.model ?? null,
+        voice: persisted?.tts?.voice ?? null,
         // 多租户云端：语音由平台 key 提供，用户无需也不应看到运营方密钥尾号
         keyTail: sharedTenant
           ? null
@@ -188,22 +200,55 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
       if (!model) {
         return reply.code(400).send({ ok: false, error: "model.model 不能为空" });
       }
+      // 保存前有效性校验（2026-12-12）：用真实请求验明 key/baseUrl/模型是否可用，
+      // 无效直接拒绝——此前保存成功但首轮对话 401，用户以为"配置没生效"。
+      // 单机形态允许 http 与私网端点（Ollama 等），不走云端的 https 公网门。
+      const verdict = await validateModelBinding({ baseUrl, apiKey, model }, { allowLocalBase: true });
+      if (!verdict.ok) {
+        return reply.code(400).send({
+          ok: false,
+          code: verdict.code,
+          error: `模型配置未保存：${verdict.message}`,
+        });
+      }
       patch.model = { providerId, baseUrl, model, apiKey };
     }
 
     if (body.tts != null) {
-      // minimax：留空沿用已存密钥；openai：复用模型服务密钥，无需单独 Key
+      // minimax：留空沿用已存密钥；custom：OpenAI 兼容语音端点，需网关地址 + 密钥
       const persisted = await readServiceConfigFile();
       const apiKey =
         (body.tts.apiKey ?? "").trim() || persisted?.tts?.apiKey || "";
       const provider = (body.tts.provider ?? "minimax").trim();
-      if (provider !== "minimax" && provider !== "openai") {
-        return reply.code(400).send({ ok: false, error: "tts.provider 仅支持 minimax / openai" });
+      if (provider !== "minimax" && provider !== "custom") {
+        return reply.code(400).send({ ok: false, error: "tts.provider 仅支持 minimax / custom" });
       }
-      if (provider === "minimax" && !apiKey) {
-        return reply.code(400).send({ ok: false, error: "tts.apiKey 不能为空" });
+      if (provider === "minimax") {
+        if (!apiKey) {
+          return reply.code(400).send({ ok: false, error: "tts.apiKey 不能为空" });
+        }
+        patch.tts = { provider, apiKey };
+      } else {
+        // 尾部斜杠归一（与 TtsService 读 env 的口径一致），回显/比对都干净
+        const baseUrl = (
+          (body.tts.baseUrl ?? "").trim() || persisted?.tts?.baseUrl || ""
+        ).replace(/\/+$/, "");
+        if (!isValidHttpUrl(baseUrl)) {
+          return reply
+            .code(400)
+            .send({ ok: false, error: "自定义语音端点必须是合法的 http(s) API Base URL" });
+        }
+        if (!apiKey) {
+          return reply.code(400).send({ ok: false, error: "自定义语音端点需要填写 API Key" });
+        }
+        patch.tts = {
+          provider,
+          apiKey,
+          baseUrl,
+          model: (body.tts.model ?? "").trim(),
+          voice: (body.tts.voice ?? "").trim(),
+        };
       }
-      patch.tts = { provider, apiKey };
     }
 
     const legacyMailPass = (body.mail?.pass ?? "").trim();
@@ -265,6 +310,51 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
           : null,
       },
     };
+  });
+
+  // 云端 byok 保存入口（2026-12-12）：客户端保存模型配置时同步调用，
+  // 「校验 → 落盘 → 按 actor 绑定」一条链在这里完成并同步回结果。
+  // 为什么单独开一条：WS 的 session.init 是异步旁路（客户端要先写本机再 reannounce），
+  // 拒绝只能变成一条聊天错误帧；走 HTTP 才能在设置页原地显示「保存失败：…」。
+  // 单机形态仍用 PUT /api/service-config（全局生效），这里 409 引导过去。
+  app.post("/api/service-config/model-binding", async (request, reply) => {
+    if (!sharedTenant) {
+      return reply.code(409).send({
+        ok: false,
+        error: "单机形态请用 PUT /api/service-config 保存模型配置",
+      });
+    }
+    const actorId = requestActor(request, reply);
+    if (!actorId) return;
+    const store = deps.actorModelBindings;
+    if (!store) {
+      return reply.code(503).send({ ok: false, error: "模型绑定仓未接线" });
+    }
+    const body = (request.body ?? {}) as { baseUrl?: string; apiKey?: string; model?: string };
+    const baseUrl = (body.baseUrl ?? "").trim();
+    const apiKey = (body.apiKey ?? "").trim();
+    const model = (body.model ?? "").trim();
+    if (!baseUrl || !apiKey || !model) {
+      return reply
+        .code(400)
+        .send({ ok: false, code: "INVALID_BINDING", error: "baseUrl / apiKey / model 均不能为空" });
+    }
+    const verdict = await validateModelBinding({ baseUrl, apiKey, model });
+    const fingerprint = bindingFingerprint(actorId, { baseUrl, apiKey, model });
+    if (!verdict.ok) {
+      // 记下拒绝：旧客户端随后仍会用同一份三元组 reannounce，不缓存就再白探一次
+      bindingRejectionCache.set(fingerprint, { code: verdict.code, message: verdict.message });
+      return reply.code(400).send({ ok: false, code: verdict.code, error: verdict.message });
+    }
+    if (!store.set(actorId, { baseUrl, apiKey, model })) {
+      return reply.code(400).send({
+        ok: false,
+        code: "INVALID_BASE_URL",
+        error: "接口地址必须是 https 公网地址",
+      });
+    }
+    bindingRejectionCache.delete(fingerprint);
+    return { ok: true, warning: verdict.warning, models: verdict.models.slice(0, 10) };
   });
 
   // TTS 连通性测试：用当前（含刚保存热生效的）密钥真实合成一小段语音

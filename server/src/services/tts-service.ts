@@ -1,18 +1,18 @@
 import { Buffer } from "node:buffer";
-import OpenAI from "openai";
 import { MiniMaxTTSAdapter } from "./voice-dialogue/adapters/minimax-tts-adapter.js";
 import { inspectMp3, type VoiceQualityVerdict } from "./alarm-clock/voice-quality.js";
 
 /**
  * 文本转语音服务：
- * - 优先使用 Breeze Blue TTS（2026-11-18 接入；配了 BREEZE_API_KEY 就优先，
+ * - 优先使用用户自定义 OpenAI 兼容语音端点（2026-12-12 服务接入页 TTS「自定义」，
+ *   CUSTOM_TTS_API_KEY/BASE_URL/MODEL/VOICE，保存即热生效；用户显式配置的用户意图最高）
+ * - 其次 Breeze Blue TTS（2026-11-18 接入；配了 BREEZE_API_KEY 就优先，
  *   失败再按顺序回退，BREEZE_TTS_ENABLED=0 可临时关掉而不删密钥）
- * - 其次 MiniMax TTS（speech-2.5，中文拟真度佳，按字符计费）
- * - 再次硅基流动 CosyVoice2（OpenAI 兼容 /audio/speech，中文，按 .env 注释
- *   「优先于 OpenAI TTS」；SILICONFLOW_API_KEY 早就配好了但旧实现没接线，
- *   表现为「闹钟响铃却没有 agent 说话」）
- * - 最后回退 OpenAI TTS
+ * - 再次 MiniMax TTS（speech-2.5，中文拟真度佳，按字符计费）
+ * - 最后硅基流动 CosyVoice2（OpenAI 兼容 /audio/speech，中文；SILICONFLOW_API_KEY
+ *   按 .env 配置，旧实现没接线会导致「闹钟响铃却没有 agent 说话」）
  * - 均未配置时仅返回文本供前端本地播报
+ * （OpenAI TTS 已随「OpenAI 不再提供接入支持」的产品决策移除，不再作为回退通道）
  */
 export interface TtsQualityReport {
   score: number;
@@ -26,7 +26,13 @@ function qualityReport(v: VoiceQualityVerdict): TtsQualityReport {
 }
 
 export class TtsService {
-  private openai: OpenAI | null = null;
+  private custom: {
+    apiKey: string;
+    baseUrl: string;
+    model: string;
+    voice: string;
+  } | null = null;
+  private customFingerprint = "";
   private minimax: MiniMaxTTSAdapter | null = null;
   private breeze: {
     apiKey: string;
@@ -45,9 +51,8 @@ export class TtsService {
     sampleRate: 32000 | 44100;
     gain?: number;
   } | null = null;
-  private openaiFingerprint = "";
-  private minimaxFingerprint = "";
   private siliconflowFingerprint = "";
+  private minimaxFingerprint = "";
 
   /**
    * 按 env 指纹惰性解析客户端：密钥/网关变化时重建（服务接入页保存密钥后
@@ -91,22 +96,21 @@ export class TtsService {
           }
         : null;
     }
-    // OpenAI TTS：可单独指向支持 /audio/speech 的网关。
-    // 主对话常把 OPENAI_BASE_URL 配成 DeepSeek/其它 LLM 网关，那些端点没有
-    // audio/speech（实测 404），若直接复用会让「MiniMax 失败 → OpenAI 回退」
-    // 这条兜底形同虚设。OPENAI_TTS_BASE_URL / OPENAI_TTS_API_KEY 未配置时
-    // 保持旧口径，行为不变。
-    const apiKey =
-      process.env.OPENAI_TTS_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim() || "";
-    const baseURL = (
-      process.env.OPENAI_TTS_BASE_URL?.trim() ||
-      process.env.OPENAI_BASE_URL?.trim() ||
-      "https://api.openai.com/v1"
-    );
-    const openaiFp = `${apiKey}@${baseURL}`;
-    if (openaiFp !== this.openaiFingerprint) {
-      this.openaiFingerprint = openaiFp;
-      this.openai = apiKey ? new OpenAI({ apiKey, baseURL }) : null;
+    // 自定义 OpenAI 兼容语音端点（服务接入页 TTS「自定义」保存后写 CUSTOM_TTS_*，
+    // 与其它家同一热生效语义：指纹变化即重建）。baseUrl 缺失视为配置不完整，不启用。
+    const customKey = process.env.CUSTOM_TTS_API_KEY?.trim() ?? "";
+    const customBaseUrl = (
+      process.env.CUSTOM_TTS_BASE_URL?.trim() || ""
+    ).replace(/\/+$/, "");
+    const customModel = process.env.CUSTOM_TTS_MODEL?.trim() || "tts-1";
+    const customVoice = process.env.CUSTOM_TTS_VOICE?.trim() || "alloy";
+    const customFp = `${customKey}@${customBaseUrl}@${customModel}@${customVoice}`;
+    if (customFp !== this.customFingerprint) {
+      this.customFingerprint = customFp;
+      this.custom =
+        customKey && customBaseUrl
+          ? { apiKey: customKey, baseUrl: customBaseUrl, model: customModel, voice: customVoice }
+          : null;
     }
     // MiniMax TTS（speech-2.5）
     const minimaxKey = process.env.MINIMAX_API_KEY?.trim() ?? "";
@@ -158,10 +162,10 @@ export class TtsService {
   isEnabled(): boolean {
     this.resolveClients();
     return (
+      this.custom !== null ||
       this.breeze !== null ||
       this.minimax?.isEnabled() ||
-      this.siliconflow !== null ||
-      this.openai !== null
+      this.siliconflow !== null
     );
   }
 
@@ -170,19 +174,13 @@ export class TtsService {
    */
   getProvider(): string {
     this.resolveClients();
+    if (this.custom) return "custom";
     if (this.breeze) return "breeze";
     if (this.minimax?.isEnabled()) return "minimax";
     if (this.siliconflow) return "siliconflow";
-    if (this.openai) return "openai";
     return "none";
   }
 
-  /**
-   * 硅基流动 OpenAI 兼容语音端点。走 fetch 而非 OpenAI SDK：SDK 的 voice 被
-   * 窄化成固定枚举，而 CosyVoice2 的 voice 是 "<model>:<speaker>" 自定义串。
-   * 返回非音频（余额不足/模型下架时会回 JSON）必须显式判错，否则会把错误
-   * 文本当 mp3 缓存进 voiceClips，到点播出来是一片静音。
-   */
   /**
    * 统一音质门禁：坏音频（错误 JSON / 截断流 / 全零占位 / 时长异常）绝不能
    * 作为「合成成功」落盘，否则叫醒到点只有静音。采样率偏低只告警不拒绝——
@@ -234,8 +232,26 @@ export class TtsService {
     return buf;
   }
 
-  private async synthesizeWithSiliconFlow(text: string): Promise<Buffer> {
-    const cfg = this.siliconflow!;
+  /**
+   * OpenAI 兼容 /audio/speech 端点统一通道：硅基流动 CosyVoice2 与用户自定义
+   * 网关共用。走 fetch 而非 OpenAI SDK：SDK 的 voice 被窄化成固定枚举，而
+   * CosyVoice2 等端点的 voice 是 "<model>:<speaker>" 自定义串。sample_rate/gain
+   * 是硅基流动扩展参数，自定义端点不带（OpenAI 风格端点对未知参数会 400）。
+   * 返回非音频（余额不足/模型下架时会回 JSON）必须显式判错，否则会把错误
+   * 文本当 mp3 缓存进 voiceClips，到点播出来是一片静音。
+   */
+  private async fetchOpenAiCompatSpeech(
+    cfg: {
+      apiKey: string;
+      baseUrl: string;
+      model: string;
+      voice: string;
+      sampleRate?: 32000 | 44100;
+      gain?: number;
+    },
+    text: string,
+    provider: string,
+  ): Promise<Buffer> {
     const res = await fetch(`${cfg.baseUrl}/audio/speech`, {
       method: "POST",
       headers: {
@@ -247,7 +263,7 @@ export class TtsService {
         input: text,
         voice: cfg.voice,
         response_format: "mp3",
-        sample_rate: cfg.sampleRate,
+        ...(cfg.sampleRate !== undefined ? { sample_rate: cfg.sampleRate } : {}),
         ...(cfg.gain !== undefined ? { gain: cfg.gain } : {}),
         stream: false,
       }),
@@ -255,21 +271,25 @@ export class TtsService {
     });
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 200);
-      throw new Error(`SiliconFlow TTS HTTP ${res.status}: ${detail}`);
+      throw new Error(`${provider} TTS HTTP ${res.status}: ${detail}`);
     }
     const contentType = res.headers.get("content-type") ?? "";
     if (!contentType.includes("audio") && !contentType.includes("octet-stream")) {
       const detail = (await res.text().catch(() => "")).slice(0, 200);
-      throw new Error(`SiliconFlow TTS 返回非音频 (${contentType}): ${detail}`);
+      throw new Error(`${provider} TTS 返回非音频 (${contentType}): ${detail}`);
     }
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 128) throw new Error(`SiliconFlow TTS 音频过短 (${buf.length} bytes)`);
+    if (buf.length < 128) throw new Error(`${provider} TTS 音频过短 (${buf.length} bytes)`);
     return buf;
+  }
+
+  private synthesizeWithSiliconFlow(text: string): Promise<Buffer> {
+    return this.fetchOpenAiCompatSpeech(this.siliconflow!, text, "SiliconFlow");
   }
 
   /**
    * 生成为 mp3 的 base64；未配置密钥或失败时 ok=false，语音通话仍可以仅靠 transcript。
-   * 优先 Breeze TTS（若配置），随后 MiniMax / 硅基流动 / OpenAI 依次回退
+   * 优先自定义端点（若配置），随后 Breeze / MiniMax / 硅基流动依次回退
    */
   async synthesizeMp3Base64(text: string): Promise<
     | { ok: true; format: "mp3"; base64: string; provider?: string; quality?: TtsQualityReport }
@@ -299,7 +319,20 @@ export class TtsService {
     const clipped = trimmed.length > 450 ? `${trimmed.slice(0, 447)}…` : trimmed;
     this.resolveClients();
 
-    // 1. Breeze Blue（用户提供 key 后作为首选；失败按既有顺序回退）
+    // 1. 用户自定义 OpenAI 兼容端点（服务接入页显式配置，用户意图优先）
+    if (this.custom) {
+      try {
+        const buffer = await this.fetchOpenAiCompatSpeech(this.custom, clipped, "Custom");
+        const quality = this.guardMp3(buffer, clipped.length, "custom");
+        console.log(`[TtsService] 使用自定义端点 TTS 合成成功 (${buffer.length} bytes, quality=${quality.score})`);
+        return { ok: true, format: "mp3", buffer, provider: "custom", quality: qualityReport(quality) };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.warn(`[TtsService] 自定义端点 TTS 失败，回退到 Breeze: ${msg}`);
+      }
+    }
+
+    // 2. Breeze Blue（部署方 env 直配；失败按既有顺序回退）
     if (this.breeze) {
       try {
         const buffer = await this.synthesizeWithBreeze(clipped);
@@ -320,7 +353,7 @@ export class TtsService {
       }
     }
 
-    // 2. 尝试 MiniMax TTS（speech-2.5，中文拟真度最佳）
+    // 3. 尝试 MiniMax TTS（speech-2.5，中文拟真度最佳）
     if (this.minimax?.isEnabled()) {
       try {
         const result = await this.minimax.synthesize(clipped);
@@ -334,9 +367,8 @@ export class TtsService {
       }
     }
 
-    // 3. 硅基流动 CosyVoice2（中文）——优先于 OpenAI TTS：主对话网关常配成
-    // DeepSeek 等 LLM 网关，没有 /audio/speech，OpenAI 回退实测 404；这条是
-    // OpenAI 兼容的语音端点，用已配置的 SILICONFLOW_API_KEY 即可出真实中文语音。
+    // 4. 硅基流动 CosyVoice2（中文）——OpenAI 兼容语音端点，部署方
+    // SILICONFLOW_API_KEY 配好即可出真实中文语音。
     if (this.siliconflow) {
       try {
         const buffer = await this.synthesizeWithSiliconFlow(clipped);
@@ -345,32 +377,14 @@ export class TtsService {
         return { ok: true, format: "mp3", buffer, provider: "siliconflow", quality: qualityReport(quality) };
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        console.warn(`[TtsService] SiliconFlow TTS 失败，回退到 OpenAI: ${msg}`);
-      }
-    }
-
-    // 4. 最后回退 OpenAI TTS
-    if (this.openai) {
-      try {
-        const res = await this.openai.audio.speech.create({
-          model: process.env.OPENAI_TTS_MODEL?.trim() || "tts-1",
-          voice: (process.env.OPENAI_TTS_VOICE?.trim() || "alloy") as "alloy",
-          input: clipped,
-          response_format: "mp3",
-        });
-        const buf = Buffer.from(await res.arrayBuffer());
-        const quality = this.guardMp3(buf, clipped.length, "openai");
-        return { ok: true, format: "mp3", buffer: buf, provider: "openai", quality: qualityReport(quality) };
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        return { ok: false, reason: `OpenAI TTS 错误: ${msg}` };
+        console.warn(`[TtsService] SiliconFlow TTS 失败，无更多回退: ${msg}`);
       }
     }
 
     return {
       ok: false,
       reason:
-        "未配置任何可用 TTS 服务（BREEZE_API_KEY / MINIMAX_API_KEY / SILICONFLOW_API_KEY / OPENAI_API_KEY）",
+        "未配置任何可用 TTS 服务（CUSTOM_TTS_API_KEY / BREEZE_API_KEY / MINIMAX_API_KEY / SILICONFLOW_API_KEY）",
     };
   }
 }

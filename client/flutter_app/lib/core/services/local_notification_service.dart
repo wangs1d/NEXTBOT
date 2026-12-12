@@ -9,6 +9,7 @@ import "package:permission_handler/permission_handler.dart";
 import "client_telemetry.dart";
 import "local_notification_actions.dart";
 import "notification_id.dart";
+import "../config/api_config.dart";
 import "ws_event_router.dart"
     show WsEventCatalog, WsEventRouter, WsSubscribeScope, wsEventPayload;
 import "../models/notify_action.dart";
@@ -133,7 +134,11 @@ class LocalNotificationService {
   /// 要留给用户看一眼）。找不到这条通知（早被划掉/从没弹过）就什么都不做。
   static Future<void> dismissIfPending(String idKey) async {
     if (idKey.isEmpty || kIsWeb || !Platform.isAndroid) return;
-    final int id = notificationIdFor(idKey);
+    // 账号维度（2026-12-12）：与 show() / 厂商 notify_id 同一口径，
+    // 只收起当前登录账号自己的那条，别的账号的同名通知不受影响。
+    final int id = notificationIdFor(
+      actorScopedNotificationKey(ApiConfig.effectiveActorId, idKey),
+    );
     try {
       final AndroidFlutterLocalNotificationsPlugin? android = _plugin
           .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
@@ -183,6 +188,10 @@ class LocalNotificationService {
       debugPrint("[local-notification] payload parse failed: $e");
       return;
     }
+    // 账号归属校验（2026-12-12 用户隔离）：换号后残留的旧账号通知点了
+    // 也不能落到本账号（不导航、不回执）。
+    final String tapActor = (data["actorId"] ?? "").toString().trim();
+    if (tapActor.isNotEmpty && tapActor != ApiConfig.effectiveActorId) return;
     // 点了按钮（App 在前台时插件也可能走这条回调）：执行动作。
     // 与后台 isolate 走的是同一条服务端链路，服务端幂等——两条都到也只执行一次。
     // 「打开对话」例外：它是导航按钮（见 show() 里的 showsUserInterface），
@@ -310,8 +319,15 @@ class LocalNotificationService {
         : (intentId != null && intentId.isNotEmpty)
             ? intentId
             : (deliveryId ?? "nb-${DateTime.now().millisecondsSinceEpoch}");
+    // 账号维度（2026-12-12）：与服务端 notify_id / dismiss 同一口径，
+    // 同一台手机换号后两个账号的通知不会互相覆盖。
+    final String scopedIdKey =
+        actorScopedNotificationKey(ApiConfig.effectiveActorId, idKey);
 
     final Map<String, dynamic> payloadMap = <String, dynamic>{
+      // 账号归属（2026-12-12 用户隔离）：点开/回执前校验，换号后残留的旧
+      // 账号通知不会把用户带回本账号的对话。
+      "actorId": ApiConfig.effectiveActorId,
       if (deliveryId != null && deliveryId.isNotEmpty) "deliveryId": deliveryId,
       if (intentId != null && intentId.isNotEmpty) "intentId": intentId,
       if (messageId != null && messageId.isNotEmpty) "messageId": messageId,
@@ -324,7 +340,7 @@ class LocalNotificationService {
     };
 
     await _plugin.show(
-      id: notificationIdFor(idKey),
+      id: notificationIdFor(scopedIdKey),
       title: title,
       body: body,
       notificationDetails: details,

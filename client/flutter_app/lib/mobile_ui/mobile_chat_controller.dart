@@ -1356,6 +1356,10 @@ class MobileChatController extends ChangeNotifier {
   /// [_dropProvisionalMessages] 原地替换。临时气泡只存内存、不落盘，避免
   /// 对账失败时把残缺形态固化进历史。
   void upsertFromPushPayload(Map<String, dynamic> data) {
+    // 账号隔离（2026-12-12）：推送载荷带 actorId 时先比对当前登录账号。
+    // 同一台手机换号后，服务端旧归属的推送可能仍到达——绝不能把它写进
+    // 当前账号的对话线程（用户隔离的第一道闸）。
+    if (!_pushBelongsToCurrentActor(data)) return;
     final String mid =
         data["messageId"]?.toString() ?? data["deliveryId"]?.toString() ?? "";
     final String text = data["body"]?.toString().trim() ?? "";
@@ -1373,6 +1377,16 @@ class MobileChatController extends ChangeNotifier {
       timestamp: DateTime.now(),
     ));
     notifyListeners();
+  }
+
+  /// 推送载荷是否属于当前登录账号（2026-12-12 用户隔离）。
+  ///
+  /// 缺省 actorId（旧服务端 / 旧透传帧）按当前账号处理，保持兼容；一旦带了
+  /// 且与当前账号不一致，一律丢弃——绝不把别的账号的内容写进本账号线程。
+  bool _pushBelongsToCurrentActor(Map<String, dynamic> data) {
+    final String actorId = (data["actorId"] ?? "").toString().trim();
+    if (actorId.isEmpty) return true;
+    return actorId == ApiConfig.effectiveActorId;
   }
 
   /// 权威消息到达后移除对应临时气泡（只移「已有同源 messageId」的，避免
@@ -1495,6 +1509,15 @@ class MobileChatController extends ChangeNotifier {
       if (text.isEmpty) {
         return false;
       }
+      // 带结构化卡的历史消息是权威呈现（2026-12-12 明日预览卡片根修）：
+      // 推送点开先用正文落了 pending-push-* 临时泡时，下面的「正文包含」
+      // 会把权威卡整条判重跳过——通知弹了、点进去只有一句话、没有卡片。
+      // 结构化差异不靠正文判重，只认 messageId（同 id 由 upgrade 路径原地升级）。
+      if (m.eveningDigest != null ||
+          m.summaryCard != null ||
+          (m.mediaCards?.isNotEmpty ?? false)) {
+        return false;
+      }
       final bool fromBubbles = bubbleBackfillIds.contains(m.messageId);
       // 分泡回填消息跳过批量内精确文本去重：同文分泡是刻意形态，逐泡都要落。
       if (!fromBubbles && backfilledAssistantTexts.contains(text)) return true;
@@ -1583,6 +1606,39 @@ class MobileChatController extends ChangeNotifier {
       return true;
     }
 
+    // 同 id 的历史权威版本比本地纯文本版本结构化更全时原地升级（2026-12-12）：
+    // 明日预览此前先以纯文本落过（推送正文/旧帧），历史回填的 eveningDigest
+    // 被 messageId 判重挡在外面，卡片永远不出现。只在本地缺结构化字段时升级，
+    // 不覆盖已定稿的正文。
+    bool upgradeAssistantInPlace(ChatMessage incoming) {
+      if (incoming.role != "assistant" || incoming.messageId.isEmpty) {
+        return false;
+      }
+      final int idx =
+          target.indexWhere((m) => m.messageId == incoming.messageId);
+      if (idx < 0) return false;
+      final ChatMessage local = target[idx];
+      final bool needDigest =
+          local.eveningDigest == null && incoming.eveningDigest != null;
+      final bool needSummary =
+          local.summaryCard == null && incoming.summaryCard != null;
+      final bool needMedia = (local.mediaCards?.isEmpty ?? true) &&
+          (incoming.mediaCards?.isNotEmpty ?? false);
+      if (!needDigest && !needSummary && !needMedia) return false;
+      final ChatMessage upgraded = local.copyWith(
+        text: incoming.text.trim().length > local.text.trim().length
+            ? incoming.text
+            : local.text,
+        contentType: needDigest ? "evening_digest" : local.contentType,
+        eveningDigest: needDigest ? incoming.eveningDigest : null,
+        summaryCard: needSummary ? incoming.summaryCard : null,
+        mediaCards: needMedia ? incoming.mediaCards : null,
+      );
+      target[idx] = upgraded;
+      _persist(upgraded);
+      return true;
+    }
+
     bool mutated = false;
     int insertedCount = 0;
     for (final List<ChatMessage> turn in turns) {
@@ -1591,7 +1647,10 @@ class MobileChatController extends ChangeNotifier {
         continue;
       }
       for (final ChatMessage m in turn) {
-        if (m.role == "assistant" && assistantKnown(m)) continue;
+        if (m.role == "assistant" && assistantKnown(m)) {
+          if (upgradeAssistantInPlace(m)) mutated = true;
+          continue;
+        }
         if (m.role == "assistant" && m.text.trim().isNotEmpty) {
           backfilledAssistantTexts.add(m.text.trim());
         }
@@ -2703,6 +2762,14 @@ class MobileChatController extends ChangeNotifier {
       final Map<String, dynamic> payload = frame?["payload"] is Map
           ? Map<String, dynamic>.from(frame!["payload"] as Map)
           : <String, dynamic>{};
+
+      // 账号隔离（2026-12-12）：透传帧 / 推送 data 里的 actorId 与当前登录
+      // 账号不一致 → 整条丢弃，不落泡、不换卡、不弹看板。
+      final String pushActor =
+          (item["actorId"] ?? payload["actorId"] ?? "").toString().trim();
+      if (pushActor.isNotEmpty && pushActor != ApiConfig.effectiveActorId) {
+        continue;
+      }
 
       // 卡片原地更新：命中已有消息才换卡；冷启动取件早于历史合并时先排队。
       if (eventType == "card.update" && payload.isNotEmpty) {

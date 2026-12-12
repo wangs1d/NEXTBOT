@@ -17,7 +17,7 @@ const { readModelProviderCatalog, registerModelProviderRoutes } = await import(
 
 test("catalog: 仓库目录文件可读且条目自洽", async () => {
   const catalog = await readModelProviderCatalog();
-  assert.ok(catalog.providers.length >= 6, "至少 6 家服务商");
+  assert.ok(catalog.providers.length >= 5, "至少 5 家服务商");
   for (const p of catalog.providers) {
     assert.match(p.baseUrl, /^https:\/\//, `${p.id} baseUrl 必须 https`);
     if (p.consoleUrl) assert.match(p.consoleUrl, /^https:\/\//, `${p.id} consoleUrl 必须 https`);
@@ -36,7 +36,7 @@ test("catalog: 仓库目录文件可读且条目自洽", async () => {
 test("catalog: 目录缺失时回退内置兜底", async () => {
   const missing = join(tmpdir(), `model-providers-missing-${Date.now()}`);
   const catalog = await readModelProviderCatalog(missing);
-  assert.ok(catalog.providers.length >= 4);
+  assert.ok(catalog.providers.length >= 3);
   assert.match(catalog.providers[0].baseUrl, /^https:\/\//);
 });
 

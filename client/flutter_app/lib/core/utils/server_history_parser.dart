@@ -202,9 +202,17 @@ ParsedServerHistory parseServerHistoryMessages({
               : "$bubbleText\n\n$cardMarkerBlocks";
         }
         if (bubbleText.isEmpty) continue;
+        // 泡 id 用服务端对账数组里的稳定 id（2026-12-12 重复回复根修）：
+        // 此前每次回填都用 hist-bubble-<ts>-<seq> 现生成，客户端重叠窗口
+        // （since-5min）每次重拉同一轮都拿到不同 id，messageId 去重全部失效；
+        // 一旦轮锚（用户气泡）判定没命中，同一轮就被整段重复插入——短气泡
+        // （"啥事？"）又因不足 8 字不参与包含去重，重复会在屏上越叠越多。
+        final String serverBubbleId =
+            histBubbles[j]["id"]?.toString().trim() ?? "";
         messages.add(ChatMessage(
-          messageId:
-              "hist-bubble-${ts.millisecondsSinceEpoch}-${fallbackSeq++}",
+          messageId: serverBubbleId.isNotEmpty
+              ? serverBubbleId
+              : "hist-bubble-${ts.millisecondsSinceEpoch}-${fallbackSeq++}",
           sessionId: sessionKey,
           role: "assistant",
           text: bubbleText,

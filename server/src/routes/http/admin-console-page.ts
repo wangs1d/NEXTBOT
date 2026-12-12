@@ -480,19 +480,6 @@ export function renderAdminConsolePage(): string {
       <div class="meta" id="mfMeta" style="margin-top:6px"></div>
       <div class="meta" id="mfHistory" style="margin-top:4px"></div>
     </div>
-    <div class="card" style="margin-bottom:12px">
-      <div class="card-title">装机台账（客户端启动埋点）</div>
-      <div class="stats" id="clStats" style="margin-bottom:8px"><div class="meta">加载中…</div></div>
-      <div class="meta" id="clMeta" style="margin-bottom:8px"></div>
-      <div class="toolbar" style="margin:0 0 6px">
-        <select id="clFilter">
-          <option value="">全部安装</option>
-          <option value="failing">只看启动失败过的</option>
-        </select>
-        <button class="btn" id="clRefresh">刷新</button>
-      </div>
-      <div id="clList"><div class="meta">暂无数据。</div></div>
-    </div>
     <div class="toolbar">
       <input type="file" id="dlFile" style="display:none">
       <button class="btn primary" id="dlUploadBtn">上传安装包</button>
@@ -603,7 +590,7 @@ function showTab(name) {
   else if (name === "payments") loadPayments();
   else if (name === "messages") { loadCompose(); loadMessages(); }
   else if (name === "feedback") loadFeedback();
-  else if (name === "downloads") { loadDownloads(); loadManifest(); loadClients(); }
+  else if (name === "downloads") { loadDownloads(); loadManifest(); }
 }
 
 /** 带 hash 的跳转（跨标签按钮统一走这里，保持地址栏可分享/可回退）。 */
@@ -1990,69 +1977,6 @@ function loadMessages() {
     });
 }
 
-// ---------- 装机台账（客户端启动埋点） ----------
-var CLIENT_STATUS_LABELS = {
-  bundledStarted: "本机后端已拉起",
-  bundledAlreadyRunning: "本机后端复用",
-  bundledSpawnFailed: "本机后端拉起失败",
-  bundledNotReady: "拉起后未就绪",
-  notBundled: "云端连接版",
-  skippedByChannel: "按 channel 未拉起"
-};
-
-function loadClients() {
-  var stats = $("clStats");
-  var list = $("clList");
-  var failing = $("clFilter").value === "failing" ? "&failing=true" : "";
-  stats.innerHTML = '<div class="meta">加载中…</div>';
-  api("/api/admin/clients?limit=100" + failing)
-    .then(function (r) { return r.json().then(function (j) { return { code: r.status, j: j }; }); })
-    .then(function (res) {
-      if (res.code === 401) throw new Error("管理员会话已失效，请重新登录");
-      if (res.j.ok !== true) throw new Error(res.j.message || "台账接口异常");
-      var s = res.j.summary || {};
-      stats.innerHTML =
-        statCard(s.total || 0, "安装台数") +
-        statCard(s.activeToday || 0, "今日启动") +
-        statCard(s.active7d || 0, "7 日内启动过") +
-        statCard(s.failing || 0, "启动失败过");
-      var channels = Object.keys(s.byChannel || {}).map(function (c) { return c + " " + s.byChannel[c]; });
-      var versions = (s.byVersion || []).map(function (v) { return v.version + " ×" + v.count; });
-      $("clMeta").innerHTML = "channel：" + esc(channels.join(" · ") || "-") +
-        " · 版本：" + esc(versions.join(" · ") || "-") +
-        " · 本机后端就绪中位耗时：" + (s.medianBootMs == null ? "-" : s.medianBootMs + " ms") +
-        (s.failing ? ' · <a href="#downloads" style="color:var(--warn)">有安装从未成功起后端，收回 runtime 前先确认</a>' : "");
-      if (!res.j.items.length) {
-        list.innerHTML = '<div class="meta">' + (failing ? "没有启动失败过的安装。" : "还没有收到任何启动上报。") + "</div>";
-        return;
-      }
-      var rows = res.j.items.map(function (c) {
-        return "<tr>" +
-          '<td class="wrap">' + esc(c.installId) + "</td>" +
-          '<td class="wrap">' + esc(c.actorId || "-") + "</td>" +
-          "<td>" + esc(c.appVersion || "-") + "</td>" +
-          "<td>" + esc(c.channel || "-") + "</td>" +
-          "<td>" + esc(CLIENT_STATUS_LABELS[c.bootStatus] || c.bootStatus) + "</td>" +
-          "<td>" + (c.bootMs == null ? "-" : c.bootMs + " ms") + "</td>" +
-          "<td>" + c.boots + (c.failures ? ' <b style="color:var(--warn)">失败 ' + c.failures + "</b>" : "") + "</td>" +
-          "<td>" + esc(fmtTime(c.lastBootAt)) + "</td>" +
-          '<td class="wrap">' + esc(c.platform || "-") + "</td>" +
-          "</tr>";
-      }).join("");
-      list.innerHTML = '<div class="card"><table><tr>' +
-        "<th>安装 ID</th><th>身份</th><th>版本</th><th>channel</th><th>最近启动结果</th>" +
-        "<th>耗时</th><th>启动次数</th><th>最近启动</th><th>平台</th>" +
-        "</tr>" + rows + "</table>" +
-        (res.j.total > res.j.items.length ? '<div class="meta">共 ' + res.j.total + " 台，显示最近 " + res.j.items.length + " 台</div>" : "") +
-        "</div>";
-    })
-    .catch(function (e) {
-      stats.innerHTML = '<div class="meta">台账读取失败：' + esc(e.message) + "</div>";
-      $("clMeta").textContent = "";
-      list.innerHTML = "";
-    });
-}
-
 // ---------- 下载分发 ----------
 function loadManifest() {
   api("/api/admin/client-manifest").then(function (r) { return r.json().then(function (j) { return { code: r.status, j: j }; }); })
@@ -2096,7 +2020,7 @@ function saveManifest() {
   if (channel !== mfChannelLoaded &&
       !confirm(channel === "platform"
         ? "切成 platform 后，所有客户端下次启动不再拉起本机 runtime，改用统一 API 服务。\\n" +
-          "确认装机台账里本机后端都起得来、且云端已配好 key 再执行。确定要切换吗？"
+          "确认本机后端都起得来、且云端已配好 key 再执行。确定要切换吗？"
         : "切回 byok：客户端下次启动重新拉起本机 runtime。确定吗？")) {
     hint.textContent = "";
     return;
@@ -2400,8 +2324,6 @@ $("dlFile").addEventListener("change", function () {
 });
 $("dlRefresh").addEventListener("click", loadDownloads);
 $("mfSaveBtn").addEventListener("click", saveManifest);
-$("clRefresh").addEventListener("click", loadClients);
-$("clFilter").addEventListener("change", loadClients);
 
 var segOpts = [
   { v: "", l: "全部" }, { v: "open", l: "待处理" },

@@ -81,3 +81,81 @@ test("出卡：天气回执经唯一渲染出口产出 weather 卡块", () => {
     `卡块必须是 weather 类型，实际=${JSON.stringify(cardBlocks)}`,
   );
 });
+
+test("多日预报：dailyForecast → weather_forecast 卡（每天一行，正文不再排表格）", () => {
+  const result = renderTurn(
+    {
+      text: "三天里前两天晴，最后一天有雨，记得带伞。",
+      userText: "未来三天天气",
+      effects: [
+        {
+          tool: "weather.get_local",
+          status: "ok",
+          result: {
+            ok: true,
+            weatherText: "晴",
+            todayRangeC: "24–30°",
+            locationLabel: "三亚市",
+            dailyForecast: [
+              { date: "2026-12-20", dayLabel: "今天", weatherText: "晴", minC: 24, maxC: 30, rainPct: 5 },
+              { date: "2026-12-21", dayLabel: "明天", weatherText: "多云", minC: 23, maxC: 29, rainPct: 20 },
+              { date: "2026-12-22", dayLabel: "周二", weatherText: "小雨", minC: 21, maxC: 26, rainPct: 70 },
+            ],
+          },
+        },
+      ],
+    },
+    "cards-only",
+  );
+  const card = result.envelope.blocks.find((b) => b.type === "card");
+  assert.equal(card?.cardType, "weather_forecast", `逐日预报应走多日预报卡，实际=${JSON.stringify(card)}`);
+  const payload = (card?.type === "card" ? card.card : undefined) as
+    | { extra?: { forecast?: unknown[] } }
+    | undefined;
+  const forecast = payload?.extra?.forecast ?? [];
+  assert.equal(forecast.length, 3, "卡片每天一行，三天的数据都要在");
+});
+
+test("规划轮：目的地「当天」天气卡被剔除，未来某天的照常出（2026-12-12 定稿）", () => {
+  const planEffect = {
+    tool: "travel.plan-itinerary",
+    status: "ok" as const,
+    result: { ok: true, destination: "三亚", days: [] },
+  };
+  const todayWeather = {
+    tool: "weather.get_local",
+    status: "ok" as const,
+    result: { ok: true, weatherText: "晴", todayRangeC: "24–30°", locationLabel: "三亚市" },
+  };
+  const tomorrowWeather = {
+    tool: "weather.get_local",
+    status: "ok" as const,
+    result: {
+      ok: true,
+      weatherText: "多云",
+      focusDay: "tomorrow",
+      tomorrowRangeC: "23–29°",
+      locationLabel: "三亚市",
+    },
+  };
+
+  const onlyToday = renderTurn(
+    { text: "行程排好了。", effects: [planEffect, todayWeather] },
+    "cards-only",
+  );
+  assert.equal(
+    onlyToday.envelope.blocks.some((b) => b.type === "card" && b.cardType === "weather"),
+    false,
+    "规划轮里不该再顶一张目的地当天天气卡",
+  );
+
+  const withTomorrow = renderTurn(
+    { text: "明天多云，出行没影响。", effects: [planEffect, tomorrowWeather] },
+    "cards-only",
+  );
+  assert.equal(
+    withTomorrow.envelope.blocks.some((b) => b.type === "card" && b.cardType === "weather"),
+    true,
+    "用户问的是未来某天，天气卡照常出",
+  );
+});

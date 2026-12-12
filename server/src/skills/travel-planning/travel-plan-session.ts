@@ -30,6 +30,12 @@ import {
   lookupTransportOptions,
 } from "./travel-live-pricing.js";
 import { buildHotelSelectData } from "./travel-hotel-select.js";
+// 行程卡之前的文本版规划：复用聊天链路同一投影函数（2026-10-25 老口径），
+// 不在会话流另写一份。
+import { buildTravelStoryText } from "../../services/tool-result-processor.js";
+// 统一 Agent 人格：与聊天主链路同一份【人格】块（soul 冻结层 + 相处默契），
+// 编排器的 say 口吻与正常对话保持一致（2026-12-12 用户要求：统一人格出口）。
+import { buildPersonaPrompt } from "../../agent/soul-store.js";
 import { getDataDir } from "../../config/data-dir.js";
 import { sanitizeActorKey } from "../../agentic-memory/actor-key.js";
 import type { LocationCoordinator } from "../../services/location-coordinator.js";
@@ -435,10 +441,79 @@ export type PlanSession = {
   pendingHotelCard?: PlanSessionCard;
   /** 住宿卡已下发、还在等点选/跳过（与 pendingHotelCard 同步置位，语义标记） */
   awaitingHotel?: boolean;
+  /**
+   * 出卡前纯文字规划已问过的核心维度（规范 id：origin/party/budget）。
+   * 2026-12-12 定稿：没说清的核心维度至少文字问过一轮才准放行筛选卡；
+   * 问过但用户没正面回答的不再追问（防查户口），视为放行。
+   */
+  askedDims?: string[];
 };
 
 /** 追问卡总数封顶：到顶后不再出卡，目的地在手就直接出方案。 */
 const MAX_QUESTION_TURNS = 8;
+
+// ═══ 出卡前的纯文字规划门槛（2026-12-12 定稿）═══
+// 用户诉求：旅游卡片出现之前，先有一段纯文字的规划对话。硬护栏：没说清的
+// 核心维度（出发地/同行人/预算）必须各用文字问过一轮才准放行筛选卡；
+// 说清楚的不重复问；问过但没正面回答的不再追问（防查户口），视为放行。
+// 行程卡之后的大交通/住宿走「文字问 → 答复 → 拉实价 → 出卡」的逐轮节奏，
+// 不在此列。
+const CORE_ASK_DIMS: ReadonlyArray<{
+  id: "origin" | "party" | "budget";
+  ask: string;
+}> = [
+  { id: "origin", ask: "从哪儿出发？" },
+  { id: "party", ask: "几个人去？" },
+  { id: "budget", ask: "预算大概多少？" },
+];
+
+/** 编排器自拟的维度 id → 规范核心维度 id（companions=party 之类别名归一）。 */
+function canonicalAskDim(id: string): string | null {
+  const key = id.trim().toLowerCase();
+  if (!key) return null;
+  if (key === "origin" || key.includes("出发")) return "origin";
+  if (
+    key === "party" ||
+    key === "companions" ||
+    key.includes("同行") ||
+    key.includes("和谁") ||
+    key.includes("几个人")
+  ) {
+    return "party";
+  }
+  if (key === "budget" || key.includes("预算") || key.includes("花费")) return "budget";
+  return null;
+}
+
+/** 问题落入「已问过」账：只记核心维度，非核心维度不占门槛。 */
+function recordAskedDim(session: PlanSession, questionId: string): void {
+  const core = canonicalAskDim(questionId);
+  if (!core) return;
+  session.askedDims = session.askedDims ?? [];
+  if (!session.askedDims.includes(core)) session.askedDims.push(core);
+}
+
+/** 核心维度是否已说清：origin 看会话值（含定位默认），其余看已确认问答。 */
+function coreDimSettled(
+  session: PlanSession,
+  id: "origin" | "party" | "budget",
+): boolean {
+  if (id === "origin") return Boolean(session.origin);
+  if (id === "party") return partyValueOf(session) != null;
+  return answerValueOf(session, ["budget"], /预算|花费|住宿标准/) != null;
+}
+
+/** 还没说清、也没问过的核心维度（出卡门槛的判定输入，按追问优先序排好）。 */
+function missingCoreDims(session: PlanSession): Array<{
+  id: "origin" | "party" | "budget";
+  ask: string;
+}> {
+  // 筛选卡已经出过（或已勾选）的会话不再回头补问——门槛只拦「首卡之前」。
+  if (session.guideSent || session.guideSelections) return [];
+  return CORE_ASK_DIMS.filter(
+    (d) => !coreDimSettled(session, d.id) && !(session.askedDims ?? []).includes(d.id),
+  );
+}
 
 // ======================== 会话存储（内存 + 磁盘双层） ========================
 
@@ -599,7 +674,12 @@ async function orchestrateTurn(session: PlanSession): Promise<Orchestration | nu
     ? `【用户定位】${located.region ? `${located.region} · ` : ""}${located.city}（GPS 定位于 ${locAgeText}）。这是系统后台定位，不是用户说的话。\n`
     : "";
 
+  // 统一人格（与聊天主链路同一份）：约束编排器 say 的口吻，让规划对话的
+  // 语气与正常聊天一致；块缺失（soul 文档不存在）时零注入不挡路。
+  const persona = buildPersonaPrompt();
+
   const system =
+    (persona ? `${persona}\n\n` : "") +
     "你是行程规划会话的编排器，逐轮决定「回复什么、信息还缺什么、下一张问题卡问什么」。" +
     `今天是 ${today}。\n` +
     `【当前已知】${knownStateText(session)}\n` +
@@ -623,7 +703,7 @@ async function orchestrateTurn(session: PlanSession): Promise<Orchestration | nu
     "7. 预算类问题 question.id 固定写 budget；选项带档位词锚点（经济/舒适/品质/豪华），可加口语后缀（如「舒适 · 性价比」），保证下游规划引擎能识别；必给 placeholder（如「或直接填个大概预算，如：人均 3000」）并 allowNote=true，用户可以不选档位、只填金额作答。用户自报了金额时，answerUpdates 的 budget 答案写成「自报¥N · 档位」，档位由你结合目的地与天数判断（经济/舒适/品质/豪华），金额原样保留。\n" +
     "8. 问得像朋友聊天，不要查户口：目的地+天数/日期之外，最多再挑 2 个有用的维度问（出发地/预算/大交通/同行人…按需取用），其余交给生成引擎。具体玩哪些景点、住哪家酒店、吃什么由下一步的图文筛选卡负责，绝对不要问这些。同行人类问题的 question.id 固定写 party，options 给 2~5 个同行人（一个人/情侣/朋友/带父母/带孩子…，选项要写成能认出同行关系的词，卡片才能顺手给出节奏推断）。同行人已知后绝不再单独问节奏：节奏按同行人自动定（情侣、家人→松弛；朋友→紧凑；独自→均衡），卡片会把推断结果显示出来让用户改。只有用户主动说「想紧凑/想放松」或与同行人明显矛盾时，在 say 里确认一句即可，不出节奏卡。\n" +
     "8.1 大交通要按真实票价算，必须先有出发地：用户没说出发地时，优先把【用户定位】城市当默认出发地——updates.origin 直接填该城市，say 里顺带自然说一句「按你的定位从X出发」，绝不出 origin 问题卡；只有【用户定位】缺失时才问「从哪儿出发」（question.id 固定用 origin，multi=false），选项可给几个常见城市或让用户直接说。用户明确表示不坐大交通/不用管交通，就不必再问。\n" +
-    "9. 信息足够出方案时 ready=true 且 question=null（前提：目的地与天数/日期都已定；其余维度问到 1~2 个就够），不要为了凑进度而问。\n" +
+    "9. 信息足够出方案时 ready=true 且 question=null。硬性前提：目的地与天数/日期都已定，而且出发地、同行人、预算这三个维度里用户没说清的每一个都已经文字问过（说清的不重复问；问过但用户没正面回答的视为放弃，不再追问）。还有没问过的核心维度时：不出 question 卡、ready=false，在 say 里用一句自然的话把缺的维度一次性问完（如「从哪儿出发？几个人去？预算大概多少？」），问哪个提哪个，缺几个问几个，不啰嗦。\n" +
     "10. progress.done=已确认维度数、total=预计总数（3~6）、summary 用「 · 」串已确认要点（如「新疆 · 5天 · 舒适」）。\n" +
     "11. say ≤40 字、口语化、不复读用户原话、不列清单；ready 时 say 表达「信息齐了，我来出方案」。";
 
@@ -877,9 +957,16 @@ export function applyOriginConfirmAnswer(session: PlanSession): void {  const pe
  *      一次——防每轮都等 12s 超时）。该 actor 无在线设备返回 null，维持反问兜底。
  * say 没提及时补一句说明。回填后 filterQuestion 自然拦掉 origin 卡。
  */
-export async function backfillOriginFromLocation(session: PlanSession, say: string): Promise<string> {
+export async function backfillOriginFromLocation(
+  session: PlanSession,
+  say: string,
+  opts: { retry?: boolean } = {},
+): Promise<string> {
   if (session.origin) return say;
-  if (!session.locatedOrigin && !session.originLocateAttempted) {
+  // retry=true：交通阶段专用。会话创建时那一次定位可能因为 App 刚启动/无权限而
+  // 拿不到（真机会话里 originLocateAttempted=true 但 origin 仍为空），到拉机票时
+  // 再试一次；仍失败就继续让上层文字反问，不做任何编造。
+  if (!session.locatedOrigin && (!session.originLocateAttempted || opts.retry)) {
     session.originLocateAttempted = true;
     const coordinator = planSessionLocationCoordinator;
     if (coordinator) {
@@ -991,10 +1078,34 @@ async function fallbackTurn(
 ): Promise<PlanSessionTurn> {
   const lastUser =
     [...session.history].reverse().find((h) => h.role === "user")?.content ?? "";
+  const prevAssistant =
+    [...session.history].reverse().find((h) => h.role === "assistant")?.content ?? "";
+  // 裸城市名（「上海」/「三亚市」/「上海，坐高铁」前半句）：降级轮里既可能是
+  // 目的地也可能是出发地，归属由上下文决定，绝不当成两处同时落值。
+  // 带天数/人数/价格/出行方式/动词的一律不算城市（「四天」「都看看」「两个人」
+  // 「帮我规划去三亚玩」不能被当成出发地）。
+  const cityStop =
+    /[天日人号月年元块晚次位我你他她帮想不要去来到看玩找订从规划旅游度假出差逛街说给和与及]|都看|都行|随便|高铁|火车|飞机|航班|动车/;
+  const cityOf = (raw: string): string => {
+    const t = raw.trim().replace(/市$/, "");
+    return /^[\u4e00-\u9fa5]{2,8}$/.test(t) && !cityStop.test(t) ? t : "";
+  };
+  const bareCity = cityOf(lastUser);
+  // 「上海，坐高铁」这种一句答两件事：前半句是城市，后半句交给出行方式词表。
+  const headCity = cityOf(lastUser.split(/[，,。！？：:；;\s]/)[0] ?? "");
+  let destinationFromBareCity = false;
   const destMatch =
-    /去([^，。！？\s]{2,12}?)(玩|旅游|度假|出差|待|逛)/.exec(lastUser) ??
-    /^([^，。！？\s]{2,8})(三日|三天|四日|四天|五天|两日|两天)游?$/.exec(lastUser.trim());
-  if (destMatch) session.destination = destMatch[1]!.trim();
+    /去([^，。！？\s]{2,12}?)(玩|旅游|度假|出差|待|逛|$)/.exec(lastUser) ??
+    /^([^，。！？\s\d]{2,8})\s*[\d一二三四五六七八九十]+\s*(?:天|日)/.exec(lastUser.trim()) ??
+    /^([^，。！？\s]{2,8})(三日|三天|四日|四天|五日|五天|两日|两天)游?$/.exec(lastUser.trim());
+  if (destMatch) {
+    session.destination = destMatch[1]!.trim();
+  } else if (!session.destination && bareCity && /目的地|想去哪儿/.test(prevAssistant)) {
+    // 上一轮刚问过目的地、用户只回一个城市名：这就是目的地（旧正则漏这种答法，
+    // 真机会话「三亚4天，想挑热门景点」→ 反问目的地后死循环即此形态）。
+    session.destination = bareCity;
+    destinationFromBareCity = true;
+  }
   const dayMatch = /(\d+)\s*天/.exec(lastUser);
   if (dayMatch) session.days = Math.min(30, Math.max(1, Number(dayMatch[1])));
   const range = parseDateRange(lastUser);
@@ -1006,11 +1117,35 @@ async function fallbackTurn(
     /^([^，。！？\s]{2,8})出发/.exec(lastUser.trim());
   if (originMatch?.[1] && originMatch[1] !== session.destination) {
     session.origin = normalizeOrigin(originMatch[1]);
+  } else if (
+    !session.origin &&
+    !destinationFromBareCity &&
+    session.destination &&
+    (session.awaitingTransport || /从哪|出发地|哪座城市出发/.test(prevAssistant))
+  ) {
+    // 大交通阶段回一个城市名（「上海」或「上海，坐高铁」）：就是出发地。没有这层
+    // 兜底，降级轮会一直反问「从哪座城市出发」，机票/车次永远不会发起查询。
+    const candidate = headCity || bareCity;
+    const city = candidate ? normalizeOrigin(candidate) : "";
+    if (city && !sameCity(city, session.destination)) session.origin = city;
+  }
+  // 出行方式词表落值：降级轮没有编排器，答复进不了 answers，不在这里记下来
+  // 就会反复问「高铁还是飞机」。
+  if (session.awaitingTransport && !session.transportPref) {
+    const pref = transportPrefOf(lastUser);
+    if (pref) session.transportPref = pref;
+  }
+  // 降级路径的大交通收口（严格一步一卡）：偏好在这轮答复里落值后，直接拉
+  // 飞猪实价、下发交通卡。没有这一步，降级轮只回 state=ready → 客户端自动
+  // 再触发生成 → planFinishTurn 又文字问一遍，行程卡后的交通选择永远轮空。
+  if (session.awaitingTransport && session.transportPref && session.destination) {
+    const turn = await tryTransportCardTurn(session, session.transportPref);
+    if (turn) return turn;
   }
   deriveEndFromStart(session);
 
   const days = effectiveDays(session);
-  const ready = Boolean(session.destination) && days != null;
+  let ready = Boolean(session.destination) && days != null;
   session.ready = ready;
   let say = !session.destination
     ? "想去哪儿玩？直接告诉我目的地。"
@@ -1018,6 +1153,17 @@ async function fallbackTurn(
       ? `${session.destination}好地方！打算玩几天？说天数或日期都行。`
       : "信息差不多齐了，我来出一版方案。";
   if (session.destination) say = await backfillOriginFromLocation(session, say);
+  // 卡前文字规划门槛（与编排器路径同一口径，2026-12-12 用户定稿）：没说清的
+  // 核心维度一次性问完（合成一句自然的文字）；问过没答的不再追问。
+  if (ready) {
+    const missingCore = missingCoreDims(session);
+    if (missingCore.length > 0) {
+      ready = false;
+      session.ready = false;
+      missingCore.forEach((d) => recordAskedDim(session, d.id));
+      say = missingCore.map((d) => d.ask).join("");
+    }
+  }
   // 降级轮（编排器不可用/超时）同样要进入「挑一挑」：此前这里只出 ready +
   // 空卡，用户在手机端永远看不到挑选地点卡（2026-12-11 复测根因之一）。
   if (ready && service && !session.guideSent && !session.guideSelections) {
@@ -1476,25 +1622,12 @@ async function tryGuideTurn(
   if (!stage) return null;
   const guideCard = guideCardForStage(session, stage);
   if (!guideCard) return null;
-  // 文字版介绍先行（2026-12-12 定稿）：目的地概述 + 美食推荐写在文内，
-  // 都在景点卡之前送达；美食只进文字，不占行程与预算（2026-12-11 定稿）。
+  // 文字版介绍先行（2026-12-12 定稿）：目的地概述写在文内；美食推荐挪到
+  // 生成轮的文本版规划里（2026-12-12 复核定稿），不再在景点卡轮插入。
   const days = effectiveDays(session);
-  const dest = session.destination;
-  let foodText = "";
-  try {
-    const picks = dest ? await lookupFlyaiFoodPicks(dest, 3) : [];
-    if (picks.length > 0) {
-      foodText = `先说吃的：${picks
-        .slice(0, 3)
-        .map((p) => p.name)
-        .join("、")}——这些都不占行程，想去随时说，我帮你导航。`;
-    }
-  } catch {
-    /* 美食查询失败不挡主链路 */
-  }
   const guideSay =
     `${session.destination}${days ? ` ${days} 天` : ""}的必玩景点整理好了。` +
-    `${requirementPhrase(session)}${foodText}${GUIDE_STAGE_INVITE[stage]}`;
+    `${requirementPhrase(session)}${GUIDE_STAGE_INVITE[stage]}`;
   session.history.push({ role: "assistant", content: guideSay });
   return {
     ok: true,
@@ -1510,14 +1643,24 @@ async function tryGuideTurn(
 
 // 补心愿卡已于 2026-12-12 删除（buildWishlistCard）：追问一律文字，不再出补充卡。
 
-/** 口语出行方式答案 → 偏好枚举（确定性小词表映射，同 budgetTierHintOf 口径）。 */
+/**
+ * 口语出行方式答案 → 偏好枚举（确定性小词表映射，同 budgetTierHintOf 口径）。
+ *
+ * 「都看看/都行/随便」必须优先于单一出行方式词判定：用户常把两种说法连在一起
+ * （「飞机高铁都看看」），旧实现先命中「高铁」→ 只查火车，上海→三亚这类没有
+ * 直达火车的航线就被判成「查不到交通」，机票一次都没查过（2026-12-12 实测）。
+ * 同时提到高铁和飞机也按 both 处理。
+ */
 export function transportPrefOf(
   answer: string,
 ): "train" | "flight" | "any" | null {
   const v = (answer ?? "").trim();
-  if (/高铁|火车|动车|列车|铁路|坐车/.test(v)) return "train";
-  if (/飞机|航班|直飞|飞行|坐飞机|起飞/.test(v)) return "flight";
+  const wantsTrain = /高铁|火车|动车|列车|铁路|坐车/.test(v);
+  const wantsFlight = /飞机|航班|直飞|飞行|坐飞机|起飞/.test(v);
   if (/都看|都行|都可以|随便|不限|无所谓|都要|两边/.test(v)) return "any";
+  if (wantsTrain && wantsFlight) return "any";
+  if (wantsTrain) return "train";
+  if (wantsFlight) return "flight";
   return null;
 }
 
@@ -1569,6 +1712,12 @@ async function tryTransportCardTurn(
   session: PlanSession,
   pref: "train" | "flight" | "any",
 ): Promise<PlanSessionTurn | null> {
+  // 出发地在会话早期没拿到时，这里是唯一一次「还能补救」的时机：先按定位再试
+  // 一次，避免明明能拿到机票却因为一个空字段直接放弃（真机会话取证：origin 为空
+  // 导致飞猪一次都没被调用，用户只觉得「机票查不到」）。
+  if (!session.origin) {
+    await backfillOriginFromLocation(session, "", { retry: true }).catch(() => "");
+  }
   if (!session.origin || !session.destination) return null;
   const prefLabel = pref === "train" ? "高铁/火车" : pref === "flight" ? "机票" : "高铁和机票";
   let options: PlanSessionTransportOption[] = [];
@@ -1753,52 +1902,23 @@ async function hotelPickTurn(
 
 /**
  * 方案收尾轮（2026-12-12 定稿）：预算确认卡删除，generate 直接下发行程卡；
- * 规划卡先行，交通/住宿的选择从这一轮才开始（文字问 → 飞猪实价 → 交通卡
- * → 住宿卡）。偏好已知时交通卡随行程卡同轮到达。
+ * 规划卡先行，交通/住宿的选择从这一轮才开始。严格一步一卡：这里只文字
+ * 确认出行偏好，用户答复后 runTurn/降级轮的交通拦截才去拉飞猪实价、下发
+ * 交通卡——即使偏好早先已经说过，也要过这一轮确认，绝不与行程卡同轮抢跑。
  */
 async function planFinishTurn(
   session: PlanSession,
   baseSay: string,
 ): Promise<PlanSessionTurn> {
   session.budgetApproved = true;
-  const transportAnswer = transportAnswerOf(session);
-  const pref =
-    session.transportPref ??
-    (transportAnswer ? transportPrefOf(transportAnswer) : null);
-  if (pref) {
-    session.transportPref = pref;
-    const transportTurn = await tryTransportCardTurn(session, pref);
-    if (transportTurn) {
-      saveSession(session);
-      return {
-        ...transportTurn,
-        say: `${baseSay}大交通实价也拉好了，选一班我就接着排住宿。`,
-        draft: session.draft,
-        verification: session.draft?.verification ?? null,
-      } satisfies PlanSessionTurn;
-    }
-    // 缺出发地等信息：文字问，下一轮 runTurn 的交通拦截接着推进。
-    session.awaitingTransport = true;
-    saveSession(session);
-    return {
-      ok: true,
-      sessionId: session.id,
-      state: "generated",
-      say: `${baseSay}接下来定大交通——从哪座城市出发、想坐高铁还是飞机（也可以说「都看看」）？说一句我就去拉实价。`,
-      cards: [],
-      draft: session.draft,
-      budget: null,
-      verification: session.draft?.verification ?? null,
-      dossier: buildDossier(session, "generated"),
-    } satisfies PlanSessionTurn;
-  }
   session.awaitingTransport = true;
+  const askOrigin = session.origin ? "" : "从哪座城市出发、";
   saveSession(session);
   return {
     ok: true,
     sessionId: session.id,
     state: "generated",
-    say: `${baseSay}接下来定大交通——想坐高铁还是飞机？也可以说「都看看」，我把实价都拉出来。`,
+    say: `${baseSay}\n\n接下来定大交通——${askOrigin}想坐高铁还是飞机（也可以说「都看看」）？说一句我就去拉实价。`,
     cards: [],
     draft: session.draft,
     budget: null,
@@ -2036,9 +2156,9 @@ async function runTurn(
     }
   }
 
-  // 交通方式阶段（2026-12-12 定稿）：文字问出行方式 → 答复 → 飞猪实价 →
-  // 交通选择卡 → 用户点选 → 住宿卡。偏好可能在本轮之前就已答过（编排器在
-  // 信息收集期问过大交通），那时勾完景点直接出交通卡，不再重复问。
+  // 交通方式阶段（2026-12-12 定稿）：行程卡落地后文字确认出行偏好 → 用户
+  // 答复 → 飞猪实价 → 交通选择卡 → 用户点选 → 住宿卡。严格一步一卡：交通卡
+  // 只在用户答复之后才拉数据下发，绝不与行程卡同轮抢跑。
   if (session.awaitingTransport && session.destination) {
     const transportAnswer = transportAnswerOf(session);
     const pref = session.transportPref ?? (transportAnswer ? transportPrefOf(transportAnswer) : null);
@@ -2079,8 +2199,17 @@ async function runTurn(
   const cards: PlanSessionCard[] = [];
 
   const capReached = session.questionTurns >= MAX_QUESTION_TURNS;
+  // 卡前纯文字规划门槛（2026-12-12 定稿）：目的地+天数齐了还不够，没说清的
+  // 核心维度（出发地/同行人/预算）至少各用文字问过一轮，才准放行筛选卡；
+  // 说清楚的不重复问，问过没答的不再追问（防查户口）。轮数封顶时放行。
+  // 目的地/天数还没定时不参与——那两问的优先级高于核心维度。
+  const missingCore =
+    session.destination && effectiveDays(session) != null
+      ? missingCoreDims(session)
+      : [];
+  if (missingCore.length > 0 && !capReached) ready = false;
   const originConfirm = session.pendingOriginConfirm;
-  const question: NextQuestion | null = originConfirm
+  let question: NextQuestion | null = originConfirm
     ? {
         id: "origin_confirm",
         stage: "gathering",
@@ -2091,9 +2220,21 @@ async function runTurn(
     : ready || capReached
       ? null
       : filterQuestion(session, orch.question);
+  // 一次性问齐（2026-12-12 用户定稿）：缺的核心维度不管几个，都合成一句
+  // 自然的文字一轮问完，不一问一答挤牙膏；编排器的单题让位。问过即记账，
+  // 说清的不重复问，问过没答的不再追问。
+  let askedCore = false;
+  if (!originConfirm && missingCore.length > 0 && !capReached) {
+    askedCore = true;
+    question = null;
+    missingCore.forEach((d) => recordAskedDim(session, d.id));
+    const ask = missingCore.map((d) => d.ask).join("");
+    say = say ? `${say}${ask}` : ask;
+  }
   if (question) {
     session.questionTurns += 1;
     session.pendingQuestion = { id: question.id, question: question.title };
+    recordAskedDim(session, question.id);
     // 2026-12-12 定稿：追问一律文字询问，不再出选择卡（含「几个人一起去」）。
     // 题目与选项并进 say，由客户端按普通文本气泡渲染；答复照常进编排器。
     const optionText =
@@ -2115,7 +2256,8 @@ async function runTurn(
 
   // 编排器给了过渡语却没给下一问、也没判 ready：不能把用户晾在「没有卡可点」
   // 的空轮里。目的地和天数都在手时按 ready 继续，筛选/预算由后端确定性接管。
-  if (!ready && !question && session.destination && effectiveDays(session) != null) {
+  // 刚问完核心维度的轮不放行（用户还没答复，等下一轮）。
+  if (!ready && !question && !askedCore && session.destination && effectiveDays(session) != null) {
     ready = true;
   }
 
@@ -3031,7 +3173,27 @@ export function registerTravelPlanSessionRoutes(
       const verifyNote = draft.verification?.summary
         ? `；${draft.verification.summary}已列进最终方案`
         : "";
-      const baseSay = `方案出好了：住宿/门票${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}，逐日明细都在行程卡里。`;
+      // 行程卡之前先推文本版规划（老口径 2026-10-25，复用聊天链路同一投影函数）；
+      // 美食推荐并入文本（2026-12-12 复核定稿，不再在景点卡轮插入）。
+      const story = buildTravelStoryText(draft as unknown as Record<string, unknown>);
+      let foodLine = "";
+      try {
+        const picks = await lookupFlyaiFoodPicks(session.destination ?? "", 3);
+        if (picks.length > 0) {
+          foodLine = `**吃的推荐**：${picks
+            .slice(0, 3)
+            .map((p) => p.name)
+            .join("、")}——都不占行程，想去随时说，我帮你导航。`;
+        }
+      } catch {
+        /* 美食查询失败不挡主链路 */
+      }
+      const planText = [story, foodLine]
+        .filter((s) => s.trim().length > 0)
+        .join("\n\n");
+      const baseSay = planText
+        ? `方案出好了：住宿/门票${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}。\n\n${planText}`
+        : `方案出好了：住宿/门票${transportAmount ? "/交通" : ""}合计约 ${total}（${transportNote}${pendingNote}）${verifyNote}，逐日明细都在行程卡里。`;
       return await planFinishTurn(session, baseSay);
     } catch (err) {
       return reply.code(502).send({
@@ -3055,9 +3217,13 @@ export function registerTravelPlanSessionRoutes(
     if (!session.draft || !session.budget) {
       return reply.code(400).send({ ok: false, error: "预算还没算好，先完成信息对齐" });
     }
+    // 文本版规划与 generate 同一口径（复用聊天链路投影函数）。
+    const story = buildTravelStoryText(session.draft as unknown as Record<string, unknown>);
     return await planFinishTurn(
       session,
-      "方案出好了：每站的时刻、两站间距离、开放与预约提醒都写在卡片里。",
+      story
+        ? `方案出好了。先给你文字版：\n\n${story}`
+        : "方案出好了：每站的时刻、两站间距离、开放与预约提醒都写在卡片里。",
     );
   });
 

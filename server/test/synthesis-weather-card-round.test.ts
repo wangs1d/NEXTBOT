@@ -38,10 +38,10 @@ test("天气卡轮命中 weather_card 策略，注入卡片专用指令", () => 
   );
   assert.equal(directive.strategy, "weather_card");
   assert.equal(directive.instruction, WEATHER_CARD_INSTRUCTION);
-  // 2026-11-14 主流口径（豆包式）：正文是完整回答，卡片只是视觉补充，
-  // 不再用「数值由卡片承载」限制模型；保留坐标与事实两条硬边界。
-  assert.match(directive.instruction, /回答完整/);
-  assert.match(directive.instruction, /视觉补充/);
+  // 2026-12-12 用户定稿：天气一律卡片承载（单日小卡 / 多日逐日预报卡），
+  // 正文只给结论与建议，不再让模型排 markdown 表格；坐标与事实两条硬边界保留。
+  assert.match(directive.instruction, /由系统卡片承载/);
+  assert.match(directive.instruction, /不要用 markdown 表格/);
   assert.match(directive.instruction, /经纬度坐标/);
   assert.match(directive.instruction, /不要替用户虚构/);
 });

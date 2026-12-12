@@ -87,7 +87,7 @@ test("天气上下文：weather.get_local 真实回执 → weather 卡，正文�
   assertNoBareJson(out, "weather");
 });
 
-test("用户点名要表格：模型声明 structured 时不被天气场景压回 plain（表格与卡片并存）", () => {
+test("天气轮忽略结构化声明：逐日数值走预报卡，正文不再排表格（2026-12-12 定稿）", () => {
   const out = process(
     [
       "[RENDER_HINT:structured]",
@@ -113,11 +113,16 @@ test("用户点名要表格：模型声明 structured 时不被天气场景压�
     },
   );
   assert.ok(
-    out.startsWith("[RENDER_AS:structured]"),
-    `用户点名表格时正文应走结构化形态，实际：${out.slice(0, 120)}`,
+    !out.startsWith("[RENDER_AS:structured]"),
+    `天气轮不应再被结构化声明排成表格，实际：${out.slice(0, 120)}`,
   );
-  assert.ok(out.includes("| 明天 | 小雨 |"), "用户要的表格必须原样保留");
-  assert.equal(collectCardPayloads(out).length, 1, "天气卡作为概览并存，不被正文表格顶掉");
+  const cards = collectCardPayloads(out);
+  assert.equal(cards.length, 1, "天气轮只出一张卡");
+  assert.equal(
+    (cards[0] as Record<string, unknown>).cardType,
+    "weather_forecast",
+    "逐日预报应走多日预报卡（每天一行）",
+  );
 });
 
 test("非天气场景同样按用户要求：日程要表格时不被工具卡场景压回 plain", () => {

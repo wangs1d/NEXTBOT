@@ -68,8 +68,9 @@ class MobilePushRegistrar {
     // 桌面（Windows 调试）无厂商推送：跳过
     if (!Platform.isAndroid && !Platform.isIOS) return;
     final String actorId = ApiConfig.effectiveActorId;
-    // 未登录（游客身份 inst_…）不注册推送：游客没有可投递的提醒数据，注册只会在
-    // 服务端 token 表留垃圾条目（2026-11-23 实测 inst_373d… 占坑）。
+    // 产品规则（2026-12-12 用户定调）：所有用户都必须注册，不存在「游客也能
+    // 收推送」的通道。未注册身份（inst_… / 空）一律不注册 token，避免占坑与
+    // 跨账号脏归属；注册成功由 _completeWebAuth 当场重报，新用户即刻可达。
     if (!actorId.contains("@")) return;
     // 原生后台在场心跳（2026-12-03）：把身份与后端地址写进原生配置。
     // 每次启动/回前台都写一遍（幂等），保证 App 没打开时前台服务也知道报给谁。

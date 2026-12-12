@@ -9155,6 +9155,8 @@ export async function createAppServices(
     // 服务接入热替换：PUT /api/service-config 保存后装入新 provider（见 service-config.ts）
     externalChatSwapper: (next) => externalChatHost.swap(next),
     actorByokStatus: (actorId) => actorModelBindings.status(actorId),
+    // 云端 byok 保存入口：/api/service-config/model-binding 校验通过后写入这份绑定仓
+    actorModelBindings,
     moodInferenceService,
     devicePairingService,
     deviceRegistry,

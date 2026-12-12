@@ -79,8 +79,13 @@ Future<void> executeNotificationAction(NotificationResponse response) async {
 
   final String intentId = data["intentId"]?.toString() ?? "";
   final String deliveryId = data["deliveryId"]?.toString() ?? "";
+  // 账号维度（2026-12-12）：与服务端 notify_id / LocalNotificationService.show
+  // 同一口径，回执原地替换的必须是**本账号**那条通知。
   final int notifyId = notificationIdFor(
-    intentId.isNotEmpty ? intentId : deliveryId,
+    actorScopedNotificationKey(
+      ApiConfig.effectiveActorId,
+      intentId.isNotEmpty ? intentId : deliveryId,
+    ),
   );
 
   // 「打开对话」（§4.3 步骤 5：连续回复用完三轮后的留存按钮）只做导航：

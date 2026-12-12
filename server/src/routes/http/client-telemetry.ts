@@ -20,6 +20,7 @@ import { z } from "zod";
 
 import { openSqlite } from "../../storage/sqlite.js";
 import { isAdminRequest } from "./admin-auth.js";
+import { ingestUsageEnvelopeIfMatch } from "./usage-analytics.js";
 
 /** 客户端启动结果，与 Dart 侧 RuntimeBootStatus 取值一一对应。 */
 const BOOT_STATUSES: ReadonlySet<string> = new Set([
@@ -397,6 +398,11 @@ export function registerClientTelemetryRoutes(app: FastifyInstance): void {
 
   // 客户端行为事件批量上报：与 client-boot 同为免鉴权 + fail-open（客户端失败即丢，不重试风暴）
   app.post("/api/telemetry/events", async (request, reply) => {
+    // 同路径还承载跨端使用习惯埋点（Flutter Analytics 的 session/heartbeat/feature_use）。
+    // 两条链路的信封形状不同，先按形状分流：命中使用习惯信封就原地入库，不能让它
+    // 走到下面的行为事件 schema（会 400，端侧 failStreak 到达上限后丢事件）。
+    const usage = ingestUsageEnvelopeIfMatch(request.body);
+    if (usage) return { ok: true, ...usage };
     const parsed = eventsBodySchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });

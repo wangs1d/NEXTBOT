@@ -136,13 +136,16 @@ void main() {
   test("服务端目录 JSON 与 baked 的 provider 集合一致（防漂移）", () {
     // 真源在 server/config/model-providers.json；这里只锁 baked 不缺大项。
     // 集合级一致性由服务端 node:test（test/model-providers.test.ts）+ 目录下发链路保证。
+    // 2026-12-12 产品决策：OpenAI / OpenRouter / 硅基流动不再提供接入支持。
     const List<String> expected = <String>[
-      "deepseek", "moonshot", "zhipu", "dashscope", "minimax", "siliconflow", "openai", "openrouter",
+      "deepseek", "moonshot", "zhipu", "dashscope", "minimax",
     ];
     expect(
       ModelProviderCatalog.baked.map((ModelProviderOption p) => p.id).toSet(),
       containsAll(expected),
     );
+    expect(ModelProviderCatalog.baked.map((ModelProviderOption p) => p.id),
+        isNot(contains("openai")));
     expect(jsonEncode("sanity"), isNotNull);
   });
 }

@@ -12,6 +12,7 @@
 /** 全部展示效果类型；空串 = 通用列表卡（前端默认）。 */
 export type DisplayEffectType =
   | "weather" // 天气卡（工具：weather.*）
+  | "weather_forecast" // 多日逐日预报卡（工具：weather.*，回执带 dailyForecast）
   | "schedule" // 日程卡（工具：calendar/schedule）
   | "wallet" // 钱包卡（工具：wallet.*）
   | "order" // 订单卡（工具：order/payment/alipay）
@@ -36,6 +37,7 @@ export type DisplayEffectType =
 /** 展示效果类型的运行时清单（与 DisplayEffectType 逐一对应，供漂移测试）。 */
 export const DISPLAY_EFFECT_TYPES = [
   "weather",
+  "weather_forecast",
   "schedule",
   "wallet",
   "order",

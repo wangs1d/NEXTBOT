@@ -7,6 +7,7 @@ import "package:url_launcher/url_launcher.dart";
 
 import "../core/config/api_config.dart";
 import "../core/services/access_auth_api.dart";
+import "../core/services/cloud_model_binding_api.dart";
 import "../core/services/cloud_model_binding_store.dart";
 import "../core/services/ws_chat_service.dart";
 import "mobile_theme.dart";
@@ -24,8 +25,8 @@ import "../core/services/nb_http.dart";
 ///
 /// - 模型服务：从 /api/model-providers 目录选服务商（自动带出网关/默认模型），
 ///   或选「自定义」手填 OpenAI 兼容网关地址 + 模型名 + API Key
-/// - 语音合成（TTS）：MiniMax（独立 Key）或 OpenAI（复用模型服务 Key），
-///   保存后可点「试听测试」真实合成一小段语音验证连通性
+/// - 语音合成（TTS）：MiniMax（独立 Key）或「自定义」OpenAI 兼容语音端点
+///   （独立网关/模型/音色/Key），保存后可点「试听测试」真实合成一小段语音验证连通性
 ///
 /// 已移除（2026-12-01）：邮箱盯梢卡（邮箱授权统一走「能力连接」页）、
 /// 设备配对卡（AccessPairingCard，暂不做）。
@@ -42,6 +43,9 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
   final TextEditingController _model = TextEditingController();
   final TextEditingController _apiKey = TextEditingController();
   final TextEditingController _ttsApiKey = TextEditingController();
+  final TextEditingController _ttsBaseUrl = TextEditingController();
+  final TextEditingController _ttsModel = TextEditingController();
+  final TextEditingController _ttsVoice = TextEditingController();
 
   bool _loading = true;
   String? _error;
@@ -52,7 +56,7 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
   /// 当前选中的服务商 id（目录 id 或 "custom"）。
   String _providerId = "custom";
 
-  /// TTS 提供商（minimax=独立 Key / openai=复用模型服务 Key）。
+  /// TTS 提供商（minimax=独立 Key / custom=OpenAI 兼容语音端点）。
   String _ttsProvider = "minimax";
 
   /// 已配置状态（GET /api/service-config 回显；密钥只含尾号）。
@@ -88,6 +92,9 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
     _model.dispose();
     _apiKey.dispose();
     _ttsApiKey.dispose();
+    _ttsBaseUrl.dispose();
+    _ttsModel.dispose();
+    _ttsVoice.dispose();
     super.dispose();
   }
 
@@ -170,8 +177,14 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
               : "custom");
         }
         if ((ttsBlock["provider"]?.toString() ?? "").isNotEmpty) {
-          _ttsProvider = ttsBlock["provider"].toString();
+          final String p = ttsBlock["provider"].toString();
+          // 老 "openai" 通道已下线：归一到 minimax；breeze 等 env 直配原样保留
+          _ttsProvider = p == "openai" ? "minimax" : p;
         }
+        // custom 端点的网关/模型/音色为非密钥字段，回显供预填
+        _ttsBaseUrl.text = ttsBlock["baseUrl"]?.toString() ?? "";
+        _ttsModel.text = ttsBlock["model"]?.toString() ?? "";
+        _ttsVoice.text = ttsBlock["voice"]?.toString() ?? "";
         // 密钥不回传：输入框保持空，占位文案讲清「留空=沿用已存 ****尾号，填了才更换」
         // 云端多租户：模型三元组的唯一副本在本机，表单与角标都以本机为准
         if (sessionByok) {
@@ -241,6 +254,23 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
       final String key = _apiKey.text.trim().isNotEmpty
           ? _apiKey.text.trim()
           : (binding.apiKey ?? "");
+      // 保存前由服务端校验并绑定（2026-12-12）：无效 key 当场报错，不写本机。
+      // 以前是先存本机再 reannounce，服务端拒绝只能在聊天里冒一条错误帧，
+      // 用户以为已经配好了（实盘：36 位非 DeepSeek 格式的 key 被静默存下）。
+      final CloudModelBindingResult verdict = await CloudModelBindingApi.save(
+        baseUrl: baseUrl,
+        apiKey: key,
+        model: model,
+      );
+      if (!mounted) return;
+      if (!verdict.ok && !verdict.unsupported) {
+        setState(() {
+          _savingModel = false;
+          _modelMessage = verdict.error ?? "保存失败";
+          _modelMessageError = true;
+        });
+        return;
+      }
       String? err;
       try {
         await binding.save(baseUrl: baseUrl, apiKey: key, model: model);
@@ -257,10 +287,18 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
         _savingModel = false;
         _modelConfigured = binding.isConfigured;
         _modelKeyTail = binding.isConfigured ? _tailOf(key) : null;
-        _modelMessage = err ??
-            (announced
-                ? "已保存并即时生效，直接开聊即可"
-                : "已存本机，连上服务器后自动生效（服务端会按你的账号加密保存）");
+        if (err != null) {
+          _modelMessage = err;
+        } else if (verdict.ok) {
+          _modelMessage = verdict.warning == null
+              ? "已保存并生效，直接开聊即可"
+              : "已保存并生效（${verdict.warning!}）";
+        } else {
+          // 旧服务端没有校验接口：降级为原来的本机保存语义
+          _modelMessage = announced
+              ? "已保存并即时生效，直接开聊即可"
+              : "已存本机，连上服务器后自动生效（服务端会按你的账号加密保存）";
+        }
         _modelMessageError = err != null;
       });
       return;
@@ -313,12 +351,22 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
     });
   }
 
-  /// 保存 TTS：PUT /api/service-config（minimax 留空 = 沿用已存密钥）。
+  /// 保存 TTS：PUT /api/service-config（密钥留空 = 沿用已存密钥）。
   Future<void> _saveTts() async {
+    final bool custom = _ttsProvider == "custom";
     if (_ttsProvider == "minimax" &&
         _ttsApiKey.text.trim().isEmpty &&
         !_ttsConfigured) {
       _setTtsMessage("首次接入请填写 MiniMax API Key", error: true);
+      return;
+    }
+    final String ttsBaseUrl = _ttsBaseUrl.text.trim();
+    if (custom && !ttsBaseUrl.startsWith("http")) {
+      _setTtsMessage("自定义语音端点必须是 http(s) 网关地址", error: true);
+      return;
+    }
+    if (custom && _ttsApiKey.text.trim().isEmpty && !_ttsConfigured) {
+      _setTtsMessage("首次接入请填写语音端点的 API Key", error: true);
       return;
     }
     setState(() {
@@ -326,10 +374,18 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
       _ttsMessage = null;
     });
     final String? err = await _putServiceConfig(<String, dynamic>{
-      "tts": <String, dynamic>{
-        "provider": _ttsProvider,
-        "apiKey": _ttsApiKey.text.trim(),
-      },
+      "tts": custom
+          ? <String, dynamic>{
+              "provider": _ttsProvider,
+              "apiKey": _ttsApiKey.text.trim(),
+              "baseUrl": ttsBaseUrl,
+              "model": _ttsModel.text.trim(),
+              "voice": _ttsVoice.text.trim(),
+            }
+          : <String, dynamic>{
+              "provider": _ttsProvider,
+              "apiKey": _ttsApiKey.text.trim(),
+            },
     });
     if (!mounted) return;
     final String typedTtsKey = _ttsApiKey.text.trim();
@@ -337,7 +393,7 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
       _savingTts = false;
       if (err == null) {
         _ttsConfigured = true;
-        if (_ttsProvider == "minimax" && typedTtsKey.isNotEmpty) {
+        if (typedTtsKey.isNotEmpty) {
           _ttsKeyTail = _tailOf(typedTtsKey);
         }
         _ttsMessage = "已保存，语音回复即刻生效";
@@ -635,36 +691,48 @@ class _MobileServiceAccessPageState extends State<MobileServiceAccessPage> {
           spacing: 8,
           children: <Widget>[
             _ttsProviderChip(p, "minimax", "MiniMax"),
-            _ttsProviderChip(p, "openai", "OpenAI（复用模型 Key）"),
+            _ttsProviderChip(p, "custom", "自定义（OpenAI 兼容）"),
           ],
         ),
         const SizedBox(height: 6),
         Text(
           _ttsProvider == "minimax"
               ? "中文拟真度最佳（speech-2.5，按字符计费），需要独立的 MiniMax API Key。"
-              : "复用模型服务的 API Key 与网关（OpenAI 兼容），无需单独密钥。",
+              : "任意提供语音合成的 OpenAI 兼容端点（/audio/speech），填网关地址、模型名与音色，配对应的 API Key。",
           style: TextStyle(color: p.textMuted, fontSize: 12, height: 1.5),
         ),
-        if (_ttsProvider == "minimax") ...<Widget>[
+        if (_ttsProvider == "custom") ...<Widget>[
           const SizedBox(height: 12),
-          _fieldLabel(p, "MiniMax API Key${_ttsConfigured ? "（已保存，可改）" : ""}"),
-          _buildField(
-            p,
-            controller: _ttsApiKey,
-            hint: _ttsConfigured ? "已配置 ${_ttsKeyTail ?? ""}，留空不改" : "eyJ...",
-            obscure: _obscureTtsKey,
-            suffixIcon: IconButton(
-              icon: Icon(
-                _obscureTtsKey
-                    ? Icons.visibility_off_outlined
-                    : Icons.visibility_outlined,
-                size: 18,
-                color: p.textMuted,
-              ),
-              onPressed: () => setState(() => _obscureTtsKey = !_obscureTtsKey),
-            ),
-          ),
+          _fieldLabel(p, "语音网关地址（OpenAI 兼容）"),
+          _buildField(p, controller: _ttsBaseUrl, hint: "https://api.example.com/v1"),
+          const SizedBox(height: 12),
+          _fieldLabel(p, "语音模型名"),
+          _buildField(p, controller: _ttsModel, hint: "如 FunAudioLLM/CosyVoice2-0.5B 或 tts-1"),
+          const SizedBox(height: 12),
+          _fieldLabel(p, "音色 voice"),
+          _buildField(p, controller: _ttsVoice, hint: "如 diana 或 alloy"),
         ],
+        const SizedBox(height: 12),
+        _fieldLabel(
+          p,
+          "${_ttsProvider == "minimax" ? "MiniMax" : "语音端点"} API Key${_ttsConfigured ? "（已保存，可改）" : ""}",
+        ),
+        _buildField(
+          p,
+          controller: _ttsApiKey,
+          hint: _ttsConfigured ? "已配置 ${_ttsKeyTail ?? ""}，留空不改" : (_ttsProvider == "minimax" ? "eyJ..." : "sk-..."),
+          obscure: _obscureTtsKey,
+          suffixIcon: IconButton(
+            icon: Icon(
+              _obscureTtsKey
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+              size: 18,
+              color: p.textMuted,
+            ),
+            onPressed: () => setState(() => _obscureTtsKey = !_obscureTtsKey),
+          ),
+        ),
         const SizedBox(height: 16),
         Row(
           children: <Widget>[

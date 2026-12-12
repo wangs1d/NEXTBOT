@@ -119,7 +119,23 @@ export class PushDeliveryLedger {
   }
 }
 
-/** 幂等身份：调用方给的语义键优先，回落 deliveryId。 */
-export function pushDedupeKey(input: { stableKey?: string; deliveryId: string }): string {
-  return input.stableKey?.trim() || input.deliveryId;
+/**
+ * 推送身份键的唯一口径（2026-12-12 账号隔离根修）。
+ *
+ * 为什么必须在最底层统一：stableKey / deliveryId 是**跨账号共享**的语义键
+ * （evening-digest-2026-12-12、board-<hash> 等），此前幂等账本、系统通知 id
+ * 都只按语义键算——多账号同晚触发时先推的账号写账本，后一个账号被判 dedup
+ * 静默吞掉；同一台手机换号后通知还会互相覆盖。账号维度只能在这一层加，
+ * 上层任何一处漏拼都会退回共享口径。
+ */
+export function actorScopedPushKey(actorId: string, key: string): string {
+  return `${(actorId ?? "").trim()}\u0000${key}`;
+}
+
+/** 幂等身份：账号 + （语义键优先，回落 deliveryId）。 */
+export function pushDedupeKey(
+  actorId: string,
+  input: { stableKey?: string; deliveryId: string },
+): string {
+  return actorScopedPushKey(actorId, input.stableKey?.trim() || input.deliveryId);
 }

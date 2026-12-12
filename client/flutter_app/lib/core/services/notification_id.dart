@@ -14,3 +14,13 @@ int notificationIdFor(String key) {
   }
   return h % 2000000000;
 }
+
+/// 推送身份键的唯一口径（2026-12-12 账号隔离根修）——与服务端
+/// `actorScopedPushKey` **逐字对齐**：账号 + NUL + 语义键。
+///
+/// deliveryId / intentId 是跨账号共享的语义键（`evening-digest-<日期>`、
+/// `board-<哈希>` 等），不带账号维度时同一台手机换号后，两个账号的通知会命中
+/// 同一个系统通知 id 互相覆盖；App 自建通知与厂商推送也会对不上。
+String actorScopedNotificationKey(String actorId, String key) {
+  return "${actorId.trim()}\u0000$key";
+}

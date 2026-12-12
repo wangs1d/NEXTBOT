@@ -1687,6 +1687,26 @@ export function buildInterleavedRenderBlocks(
     }
   }
 
+  // 1.8) 单段说明语 + 普通搜图：正文在前、图片墙在后（2026-12-12 位置跳变根修）
+  //
+  // 背景（真机实证）：搜图轮流式阶段文字先落屏、图片通过 chat.media_ready 挂在
+  // 正文**下方**；done 阶段若按「图在介绍段之前」锚定，图片会插到唯一那段
+  // 说明语上方，把已经显示在上面的文字整体挤到下面——用户看到的就是
+  // 「Agent 文字先在最上面，之后渲染到最下面」。
+  // 这里只在「正文只有一个句段、且所有分组都没有标题/两侧标签」时保持
+  // 「文字在上、图墙在后」，与流式阶段同序，done 前后零重排；多段正文
+  // （一图一段的介绍）仍走下方锚定交错逻辑，不受影响。
+  if (
+    segmentsForSplit.length === 1 &&
+    groups.every((g) => g.title === "")
+  ) {
+    const head = segmentsForSplit[0].text.trim();
+    const blocks: RenderBlock[] = [];
+    if (head) blocks.push({ type: "text", text: head });
+    for (const g of groups) blocks.push(makeMediaBlock(g));
+    if (blocks.length > 0) return blocks;
+  }
+
   // 2) 为每个分组计算锚点（锚定媒体组应插入的正文位置）
   //    策略（代码层确定性，不依赖 prompt）：
   //    a) 精确命中：分组标题/两侧标签（含标题子串与同义词）在正文的最早出现位置，

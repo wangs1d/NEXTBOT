@@ -164,6 +164,8 @@ class ModelProviderCatalog {
   }
 
   /// 兜底目录（与 server/config/model-providers.json 同源维护；仅 runtime 不可达时保命）。
+  /// 2026-12-12 与服务端目录对齐：智谱默认 glm-5.3-flash；目录不再收录
+  /// OpenAI / OpenRouter / 硅基流动（产品决策：不做这三家的接入支持）。
   static const List<ModelProviderOption> baked = <ModelProviderOption>[
     ModelProviderOption(
       id: "deepseek",
@@ -207,9 +209,10 @@ class ModelProviderCatalog {
       name: "智谱 GLM",
       tagline: "GLM-5.3 旗舰 · 有免费模型",
       baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-      defaultModel: "glm-5.3",
+      defaultModel: "glm-5.3-flash",
       models: <ModelChoice>[
-        ModelChoice(id: "glm-5.3", label: "glm-5.3 · 旗舰（推荐）", recommended: true),
+        ModelChoice(id: "glm-5.3-flash", label: "glm-5.3-flash · 始终思考（推荐）", recommended: true),
+        ModelChoice(id: "glm-5.3", label: "glm-5.3 · 旗舰"),
         ModelChoice(id: "glm-5.2", label: "glm-5.2"),
         ModelChoice(id: "glm-4.7-flash", label: "glm-4.7-flash · 免费"),
       ],
@@ -256,61 +259,6 @@ class ModelProviderCatalog {
         "把 key 粘贴到下方，点「测试连接」",
       ],
       note: "之后若要使用语音通话，同一家的 key 可复用在语音设置里。",
-    ),
-    ModelProviderOption(
-      id: "siliconflow",
-      name: "硅基流动 SiliconFlow",
-      tagline: "一个 key 用多家开源模型",
-      baseUrl: "https://api.siliconflow.cn/v1",
-      defaultModel: "deepseek-ai/DeepSeek-V4-Flash",
-      models: <ModelChoice>[
-        ModelChoice(id: "deepseek-ai/DeepSeek-V4-Flash", label: "DeepSeek-V4-Flash（推荐）", recommended: true),
-        ModelChoice(id: "Pro/deepseek-ai/DeepSeek-V4", label: "Pro/DeepSeek-V4 · 加速版"),
-        ModelChoice(id: "Pro/zai-org/GLM-5.2", label: "Pro/GLM-5.2"),
-        ModelChoice(id: "moonshotai/Kimi-K2.7-Code", label: "Kimi-K2.7-Code"),
-      ],
-      consoleUrl: "https://cloud.siliconflow.cn/account/ak",
-      guide: <String>[
-        "打开硅基流动控制台，注册并登录",
-        "「API 密钥」→ 新建 API 密钥，复制",
-        "把 key 粘贴到下方，点「测试连接」",
-      ],
-      note: "注册送额度，部分小模型免费。模型名格式为「厂商/模型」。",
-    ),
-    ModelProviderOption(
-      id: "openai",
-      name: "OpenAI",
-      tagline: "国际主流 · 需海外支付",
-      baseUrl: "https://api.openai.com/v1",
-      defaultModel: "gpt-5.1",
-      models: <ModelChoice>[
-        ModelChoice(id: "gpt-5.1", label: "gpt-5.1（推荐）", recommended: true),
-        ModelChoice(id: "gpt-5.1-mini", label: "gpt-5.1-mini · 便宜"),
-      ],
-      consoleUrl: "https://platform.openai.com/api-keys",
-      guide: <String>[
-        "打开 OpenAI 平台，注册并登录",
-        "「API keys」→ Create new secret key，复制",
-        "把 key 粘贴到下方，点「测试连接」",
-      ],
-      note: "国内网络通常无法直连，需自行解决网络环境与支付方式。",
-    ),
-    ModelProviderOption(
-      id: "openrouter",
-      name: "OpenRouter",
-      tagline: "一个 key 调全球模型",
-      baseUrl: "https://openrouter.ai/api/v1",
-      defaultModel: "openrouter/auto",
-      models: <ModelChoice>[
-        ModelChoice(id: "openrouter/auto", label: "openrouter/auto · 自动路由（推荐）", recommended: true),
-      ],
-      consoleUrl: "https://openrouter.ai/settings/keys",
-      guide: <String>[
-        "打开 OpenRouter，注册并登录",
-        "「Keys」→ Create key，复制",
-        "把 key 粘贴到下方，点「测试连接」",
-      ],
-      note: "模型名格式为「厂商/模型」，完整清单见其控制台；auto 会自动选型。",
     ),
   ];
 }

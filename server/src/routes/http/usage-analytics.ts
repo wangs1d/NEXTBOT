@@ -649,24 +649,45 @@ function emptySummary(): UsageSummary {
 /** 进程内单例，与 client-telemetry 的 store 同生命周期。 */
 export const usageAnalyticsStore = new UsageAnalyticsStore();
 
+function toUsageEvent(e: z.infer<typeof eventSchema>): UsageEvent {
+  return {
+    event: e.event,
+    ts: e.ts,
+    installId: e.installId,
+    actorId: e.actorId ?? null,
+    platform: e.platform,
+    appVersion: e.appVersion ?? null,
+    sessionId: e.sessionId,
+    props: e.props,
+  };
+}
+
+/**
+ * 同一路径分流（2026-12-12）：使用习惯埋点与行为事件共用 POST /api/telemetry/events。
+ * 端侧 Flutter Analytics 已固定发「事件级 installId/sessionId」信封，不发版改不了路径，
+ * 所以由服务端按信封形状判定：是使用习惯信封就原地入库，返回 null 表示不是（交给
+ * 行为事件处理器）。校验失败也返回 0 accepted 而不是抛错：端侧只认 200，否则会一直
+ * 重试到 failStreak 上限，把后续正常事件一起卡死。
+ */
+export function ingestUsageEnvelopeIfMatch(body: unknown): { accepted: number; rejected: number } | null {
+  const events = (body as { events?: unknown } | null)?.events;
+  if (!Array.isArray(events) || events.length === 0) return null;
+  const first = events[0] as { event?: unknown } | null;
+  if (!first || typeof first !== "object" || typeof first.event !== "string") return null;
+  const parsed = batchSchema.safeParse(body);
+  if (!parsed.success) {
+    console.warn("[usage-analytics] usage envelope rejected:", parsed.error.flatten());
+    return { accepted: 0, rejected: events.length };
+  }
+  return usageAnalyticsStore.ingest(parsed.data.events.map(toUsageEvent));
+}
+
 export function registerUsageAnalyticsRoutes(app: FastifyInstance): void {
   app.post("/api/telemetry/events", async (request, reply) => {
-    const parsed = batchSchema.safeParse(request.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
+    const result = ingestUsageEnvelopeIfMatch(request.body);
+    if (!result) {
+      return reply.code(400).send({ ok: false, error: "usage envelope required" });
     }
-    const result = usageAnalyticsStore.ingest(
-      parsed.data.events.map((e) => ({
-        event: e.event,
-        ts: e.ts,
-        installId: e.installId,
-        actorId: e.actorId ?? null,
-        platform: e.platform,
-        appVersion: e.appVersion ?? null,
-        sessionId: e.sessionId,
-        props: e.props,
-      })),
-    );
     return { ok: true, ...result };
   });
 }

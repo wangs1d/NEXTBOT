@@ -1204,9 +1204,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 立即渲染；再取件 + 增量 WAL 对账，权威内容到达后原地替换临时气泡。
       _mobileChatController?.upsertFromPushPayload(data);
       unawaited(() async {
+        // 先归位主会话（2026-12-12 根因修复）：点通知此前只切到 chat tab，
+        // 若用户上一次停在旁聊线程，主会话里的卡片不在视野中——表现为
+        // 「通知点进来没有卡，过一会切回去又出现」。归位后再对账。
+        final MobileChatController? chat = _mobileChatController;
+        if (chat != null) await chat.returnToMain();
         await _drainPushedInbox();
         _applyWidgetRoute("chat");
-        final MobileChatController? chat = _mobileChatController;
         if (chat != null) await chat.syncPushedHistory();
       }());
     };
@@ -4040,6 +4044,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   Future<void> _selfHealPushRegistration() async {
     if (kIsWeb || !Platform.isAndroid && !Platform.isIOS) return;
     final String actorId = ApiConfig.effectiveActorId;
+    // 只对注册账号自检（产品规则：所有用户都必须注册，不存在游客推送通道）。
     if (!actorId.contains("@")) return;
     try {
       final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/proactivity/push/status");
@@ -6434,9 +6439,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 导航后强制一次 WAL 对账，覆盖原生队列为空（通知型推送/丢帧）的情况。
     // 服务端深链已带 route=chat；旧服务端/参数丢失时这里兜一次。
     unawaited(() async {
+      // 与 LocalNotificationService.onOpenChat 同口径：先把视图归位主会话，
+      // 避免停在旁聊线程时「点通知看不到那张卡」（2026-12-12）。
+      final MobileChatController? chat = _mobileChatController;
+      if (chat != null) await chat.returnToMain();
       await _drainPushedInbox();
       _applyWidgetRoute("chat");
-      final MobileChatController? chat = _mobileChatController;
       if (chat != null) await chat.syncPushedHistory();
     }());
   }
@@ -6958,6 +6966,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 就会把上一个账号的历史带进新账号界面）。手机端 controller 随主壳重建后
     // 已自行 bootstrap，这里对手机端是幂等的二次加载（锚定去重不会重复气泡）。
     unawaited(_reloadHistoryForActor(mail));
+    // 注册即通道（2026-12-12 用户定调）：所有用户都必须注册，注册/登录成功
+    // 当场重报推送 token，别让新用户等 60s 定时器才有推送通道。归属由服务端
+    // 按「最近一次注册的账号」唯一持有，切换账号自动转移。
+    MobilePushRegistrar.reset();
+    unawaited(MobilePushRegistrar.registerIfNeeded());
     // 手机端：注册/登录成功即进主壳（无首启向导），弹定位/通知权限的时机就在这里。
     // 已注册老用户 likewise 走这里——getLocationConsent 有记录时会跟随、不重弹。
     unawaited(_promptPermissionsAfterEnteringMainShell());

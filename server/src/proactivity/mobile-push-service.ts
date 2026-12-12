@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { readJson, writeJson } from "./persist-file.js";
 import { notificationIdFor } from "./notification-id.js";
 import type { ClientActionIntent } from "./action-intent-service.js";
-import { PushDeliveryLedger, pushDedupeKey } from "./push-delivery-ledger.js";
+import { PushDeliveryLedger, actorScopedPushKey, pushDedupeKey } from "./push-delivery-ledger.js";
 
 export type PushInput = {
   actorId: string;
@@ -320,7 +320,11 @@ export class WebhookPushProvider implements PushProvider {
           deliveryId: input.deliveryId,
           // 「通知即界面」：动作视图随推送下发，网关侧若能渲染按钮就能直接决策
           intentId: input.intentId ?? "",
-          notificationId: notificationIdFor(pushNotificationKey(input)),
+          // 通知 id 与幂等键同口径：账号 + 语义键（否则两个账号的同名通知
+          // 在同一台设备上会互相覆盖，2026-12-12）
+          notificationId: notificationIdFor(
+            actorScopedPushKey(input.actorId, pushNotificationKey(input)),
+          ),
           actionIntent: input.actionIntent ?? null,
         },
       );
@@ -421,7 +425,11 @@ export class HuaweiPushProvider implements PushProvider {
               // 通知 id 统一口径（2026-11-13）：与 App 自建通知、华为推送、Webhook
               // 三处同源——此前这里用 title+body 哈希、App 侧用 deliveryId.hashCode，
               // 后果是同一条决策跨层投递变成两条通知（其中一条的按钮是死的）。
-              notify_id: notificationIdFor(pushNotificationKey(input)),
+              // 2026-12-12：口径再加账号维度（actorScopedPushKey），同一台手机
+              // 换号登录后，两个账号的同名通知不再互相覆盖。
+              notify_id: notificationIdFor(
+                actorScopedPushKey(input.actorId, pushNotificationKey(input)),
+              ),
               // 标识符随通知一起下去：click_action.type=3 时
               // 华为不会把它透传给应用（透传需要 type=1 的自定义 intent），
               // 所以这一份是给「以后接原生深链」留的口子；当前客户端拿 intentId 的
@@ -481,6 +489,9 @@ export class HuaweiPushProvider implements PushProvider {
         ? JSON.stringify(input.actionIntent)
         : "";
       const dataPayload: Record<string, unknown> = {
+        // 账号归属随透传下发（2026-12-12 用户隔离）：客户端落泡/点开前先比对
+        // 当前登录账号，别的账号的推送绝不写进本账号的对话线程。
+        actorId: input.actorId,
         title,
         body,
         text: body,
@@ -574,6 +585,23 @@ export class MobilePushService {
 
   register(actorId: string, entry: Omit<PushTokenEntry, "updatedAt"> & { updatedAt?: number }): PushTokenEntry[] {
     let list = this.tokens.get(actorId) ?? [];
+    // 设备归属唯一（2026-12-12 账号隔离根修）：同一个厂商 token 只属于最近一次
+    // 注册的账号。实盘：2378709729 与 1657687600 两个账号在 push-tokens.json 里
+    // 挂着**完全相同**的 huawei token（同一台手机换号），服务端会继续把旧账号的
+    // 消息推到这台手机上——用户隔离在这一层就已经破了。换号即回收旧归属。
+    const rawToken = entry.token?.trim();
+    if (rawToken) {
+      for (const [otherActor, otherList] of [...this.tokens]) {
+        if (otherActor === actorId) continue;
+        const next = otherList.filter(
+          (e) => !(e.provider === entry.provider && e.token === rawToken),
+        );
+        if (next.length === otherList.length) continue;
+        if (next.length === 0) this.tokens.delete(otherActor);
+        else this.tokens.set(otherActor, next);
+        this.dirty = true;
+      }
+    }
     // 同设备动态跟随（2026-11-23）：带 deviceId 的注册按 (provider, deviceId) 做
     // upsert——重装/清数据后 HMS 会签发新 token，旧 token 立即被替换，不再残留
     // 失效条目（残留导致每次推送都先白发一条，回执 result=5：Token 不匹配）。
@@ -669,7 +697,11 @@ export class MobilePushService {
    *   - 判重返回 deduped=true，调用方据此跳过对话镜像写穿（同一句不落两条）。
    */
   async push(input: PushInput): Promise<PushAttemptResult> {
-    const key = pushDedupeKey(input);
+    // 幂等键按账号隔离（2026-12-12 根修，口径收敛在 pushDedupeKey 内）：
+    // stableKey 是跨账号共享的语义键（如 evening-digest-2026-12-12），此前
+    // 只按语义键记账——多账号同晚触发时，先推送的账号把键写进账本，后一个
+    // 账号被判 dedup 静默短路，厂商通道完全没发（实盘 22:35/22:48）。
+    const key = pushDedupeKey(input.actorId, input);
     if (this.ledger.wasPushed(key)) return { ok: true, provider: "dedup", deduped: true };
     const running = this.inFlight.get(key);
     if (running) return running;

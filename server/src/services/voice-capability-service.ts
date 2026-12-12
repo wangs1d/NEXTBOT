@@ -68,8 +68,8 @@ export interface VoiceSpeakResult {
 export interface VoiceCapabilityInfo {
   /** TTS 是否可用（至少一个 provider 已配置）。 */
   ttsEnabled: boolean;
-  /** 当前 TTS 提供商。 */
-  ttsProvider: "minimax" | "openai" | "none";
+  /** 当前 TTS 提供商（custom / breeze / minimax / siliconflow / none）。 */
+  ttsProvider: "custom" | "breeze" | "minimax" | "siliconflow" | "none";
   /** 已注册的语音对话 provider 列表。 */
   availableProviders: string[];
 }

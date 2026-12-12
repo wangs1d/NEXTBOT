@@ -57,9 +57,16 @@ export type ModelServiceConfig = {
 };
 
 export type TtsServiceConfig = {
-  /** minimax：写 MINIMAX_API_KEY；openai：复用模型服务的 OPENAI_API_KEY */
-  provider: "minimax" | "openai";
+  /** minimax：写 MINIMAX_API_KEY；custom：写 CUSTOM_TTS_*（OpenAI 兼容 /audio/speech 端点）。
+   *  老文件里的 "openai" 已随 OpenAI 接入下线归一为 minimax（OpenAI 不再作为 TTS 通道）。 */
+  provider: "minimax" | "custom";
   apiKey: string;
+  /** custom：OpenAI 兼容语音网关地址（非密钥，随 data/service-config.json 落盘） */
+  baseUrl?: string;
+  /** custom：语音模型名（如 FunAudioLLM/CosyVoice2-0.5B / tts-1） */
+  model?: string;
+  /** custom：音色（如 diana / alloy） */
+  voice?: string;
   updatedAt: string;
 };
 
@@ -132,8 +139,11 @@ function toView(disk: ServiceConfigOnDisk): ServiceConfigFile {
   }
   if (disk.tts) {
     view.tts = {
-      provider: disk.tts.provider === "openai" ? "openai" : "minimax",
+      provider: disk.tts.provider === "custom" ? "custom" : "minimax",
       apiKey: secrets?.ttsApiKey || disk.tts.apiKey || "",
+      baseUrl: disk.tts.baseUrl,
+      model: disk.tts.model,
+      voice: disk.tts.voice,
       updatedAt: disk.tts.updatedAt ?? disk.updatedAt,
     };
   }
@@ -203,7 +213,13 @@ export function applyServiceConfigToEnv(
   if (tts && tts.provider === "minimax" && tts.apiKey.trim()) {
     env.MINIMAX_API_KEY = tts.apiKey.trim();
   }
-  // tts.provider === "openai"：复用模型服务的 OPENAI_API_KEY，无需单独 env
+  if (tts && tts.provider === "custom" && tts.apiKey.trim()) {
+    // 自定义 OpenAI 兼容语音端点：CUSTOM_TTS_* 由 TtsService 按指纹热重建
+    env.CUSTOM_TTS_API_KEY = tts.apiKey.trim();
+    if (tts.baseUrl?.trim()) env.CUSTOM_TTS_BASE_URL = tts.baseUrl.trim();
+    if (tts.model?.trim()) env.CUSTOM_TTS_MODEL = tts.model.trim();
+    if (tts.voice?.trim()) env.CUSTOM_TTS_VOICE = tts.voice.trim();
+  }
   // 老文件那份无归属授权码交给 env 链，由邮箱注册表按「整机唯一账号」收编（收编后
   // 改按 actor 加密保存）。新提交走 POST /api/mail-watch/pass，不再写机器级 env，也
   // 不再点亮 MAIL_WATCH_ENABLED——账号接入自带开盯语义（MailWatchService.applyAccount）。
@@ -254,7 +270,15 @@ export async function saveServiceConfigPatch(
     };
   }
   if (patch.tts) {
-    next.tts = { ...(next.tts ?? {}), provider: patch.tts.provider, updatedAt: now };
+    next.tts = {
+      ...(next.tts ?? {}),
+      provider: patch.tts.provider,
+      // custom 网关/模型/音色为非密钥字段：随补丁覆盖落盘（minimax 补丁不带即维持原值）
+      ...(patch.tts.baseUrl !== undefined ? { baseUrl: patch.tts.baseUrl } : {}),
+      ...(patch.tts.model !== undefined ? { model: patch.tts.model } : {}),
+      ...(patch.tts.voice !== undefined ? { voice: patch.tts.voice } : {}),
+      updatedAt: now,
+    };
   }
   // 密钥进加密仓；主密钥缺失时写不进密文，就把明文留在文件里保证单机装机仍可用
   saveServiceSecrets({

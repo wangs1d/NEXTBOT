@@ -57,9 +57,11 @@ void main() {
       expect(b1.role, "assistant");
       expect(b1.text, "好，到点叫你。");
       expect(b2.text, "不过你今晚得早点睡。");
-      // 分泡 id 独立可锚定，时间戳逐泡 +j ms 错开（排序稳定不翻序）
-      expect(b1.messageId, startsWith("hist-bubble-"));
-      expect(b2.messageId, startsWith("hist-bubble-"));
+      // 分泡 id 用服务端对账数组的稳定 id（2026-12-12）：与实时落屏同一 id
+      // 空间，重叠窗口重复拉取时按 messageId 去重，不再整段重复插入；
+      // 时间戳逐泡 +j ms 错开（排序稳定不翻序）
+      expect(b1.messageId, "assistant-t1-b1");
+      expect(b2.messageId, "assistant-t1-b2");
       expect(b1.messageId == b2.messageId, isFalse);
       expect(
         b2.timestamp.isAfter(b1.timestamp),

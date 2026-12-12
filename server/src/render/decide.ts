@@ -109,10 +109,14 @@ export function decideRender(input: RenderInput): RenderDecision {
   // 用户需求优先（2026-11-14）：场景的 bodyForm 只是「没有更好理由时的默认版式」，
   // 模型按用户点名的呈现方式（表格/清单/富文本/简短）显式声明了
   // [RENDER_HINT:*]，就按声明走——对所有场景生效，不挑工具。
-  // 此前天气/工具卡场景硬写 plain，模型即便照用户要求排了表格，也会被压回
-  // plain（真机取证：用户说「用表格给未来五天天气」，回复只剩散文）。
   // plainTextMode（语音/纯文本通道）例外：那里没有协议标记消费方。
-  const declared = input.plainTextMode ? null : hintToForm(input.modelHint);
+  //
+  // 天气轮例外（2026-12-12 用户定稿）：天气数值一律由卡片承载（含逐日预报卡，
+  // 每天一行），不再让模型用 markdown 表格罗列——天气轮忽略 [RENDER_HINT:*]，
+  // 正文固定纯文本结论/建议。单独问天气、看多日预报都走同一张卡。
+  const weatherSurface = plan.matched.some((s) => s.sceneId === "weather");
+  const declared =
+    input.plainTextMode || weatherSurface ? null : hintToForm(input.modelHint);
   const body: BodyDecision = declared
     ? { form: declared, reason: `model-hint:${input.modelHint}` }
     : plan.bodyForm

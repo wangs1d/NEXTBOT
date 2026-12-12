@@ -19,7 +19,8 @@
       "priority": 80,
       "phase": "pre",
       "cardTypes": [
-        "weather"
+        "weather",
+        "weather_forecast"
       ],
       "forms": [],
       "hasPromptBoundary": true
@@ -70,7 +71,8 @@
         "travel_itinerary",
         "travel_requirement",
         "wallet",
-        "weather"
+        "weather",
+        "weather_forecast"
       ],
       "forms": [],
       "hasPromptBoundary": false
@@ -121,7 +123,8 @@
     "travel_itinerary",
     "travel_requirement",
     "wallet",
-    "weather"
+    "weather",
+    "weather_forecast"
   ],
   "forms": [
     "brief",
