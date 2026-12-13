@@ -181,12 +181,24 @@ export type HttpRouteDeps = {
   agentActivityStore: import("../../proactivity/activity-store.js").AgentActivityStore;
   /** 账单/快递汇总台账（「动态」tab bills/parcels 区块数据源；未注入时区块为空） */
   billParcelLedger?: import("../../services/bill-parcel-ledger.js").BillParcelLedger | null;
+  /**
+   * 快递追踪（2026-12-13）：「动态」tab parcels.tracked[] 与「已取件」路由的数据源；
+   * 未注入时 tracked 为空、提示未启用。
+   */
+  parcelTrackingService?: import("../../services/parcel-tracking/parcel-tracking-service.js").ParcelTrackingService | null;
+  /**
+   * 唤醒快递扫描器（打开动态页时顺手刷新已超过间隔的运单）。
+   * 生产 = () => sensorKernel.wake("parcel_tracking")。
+   */
+  wakeParcelTracking?: (() => void) | null;
   /** 订阅盘点（动态页月报卡的续费段数据源；未注入时订阅段为空） */
   subscriptionAuditService?: import("../../services/subscription-audit-service.js").SubscriptionAuditService | null;
   /** 邮箱订阅扫描（绑定邮箱后自动发现订阅；未注入时 scan-mail 端点 503） */
   subscriptionMailScanService?: import("../../services/subscription-mail-scan-service.js").SubscriptionMailScanService | null;
   /** 手机本机会员短信直读（绑定手机后扫描订阅扣款短信；未注入时 scan-phone 503） */
   subscriptionDeviceScanService?: import("../../services/subscription-device-scan-service.js").SubscriptionDeviceScanService | null;
+  /** 订阅截图识别的视觉模型（未注入时 recognize 端点 503 vision_model_unavailable） */
+  subscriptionVisionExtract?: import("../../services/subscription-screenshot.js").SubscriptionVisionExtract | null;
   /** 跨源统一采集库（「动态」tab mail 要事区块数据源；未注入时区块为空） */
   sourceStore?: import("../../proactivity/source-store.js").SourceStore | null;
   /** 行为审计时间线（GET /agent/audit-timeline；可选，未注入时该端点 503） */

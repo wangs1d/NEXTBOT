@@ -86,7 +86,7 @@ function makeHarness(opts: { online?: boolean; pushEnabled?: boolean } = {}) {
         return { ok: true, provider: "stub" };
       },
     },
-    transcriptAppend: () => {},
+    historyLanding: { land: () => "landed" },
   });
 
   return { dir, clock, ledger, ingest, reporter, pipeline, submitted, delivered, pushes, presence };

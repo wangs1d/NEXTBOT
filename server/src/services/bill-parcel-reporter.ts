@@ -8,7 +8,12 @@
 //
 // 行为与原回调**逐字等价**：冷却窗口、来源标签、文案、evidence、detail 全部照搬，
 // 仅把 `Date.now()` 与 `pipeline.submitProposal()` 改为可注入依赖（生产传真身）。
+//
+// 账号隔离（2026-12-13）：冷却表键、提案 id、dedupKey 全部带 actorId。
+// 旧实现提案 id / dedupKey 里只有台账条目 id——`proposal-store` 按裸 dedupKey 去重，
+// 两个用户命中同一单号时，后到的那条会被判「已经提过」直接丢掉。
 import type { ProactiveProposal } from "../proactivity/pipeline-types.js";
+import { actorScopedKey } from "../agent/actor-scope.js";
 import type { BillParcelMatchedInfo } from "./bill-parcel-ingest-service.js";
 
 /** 快递同类冷却：10min（快递公司常连发多条：已发货→在途→已到站） */
@@ -26,6 +31,15 @@ export type BillParcelReporterDeps = {
   now?: () => number;
   /** 提案出口（生产 = pipeline.submitProposal） */
   submit: (proposal: ProactiveProposal) => void;
+  /**
+   * 快递由追踪链路（parcel-tracking）负责汇报时返回 true —— 本汇报器就不再对
+   * 快递条目发「收到快递通知」（2026-12-13）。账单部分不受影响。
+   *
+   * 为什么要让出去：这条链路只有文字 + 按钮（旧的取件码通知），而追踪链路带卡片、
+   * 带状态变化推送，同一件事两条说反而吵。追踪未装配 / 该单号没盯上时返回 false，
+   * 本汇报器照旧兜底——用户不能因为追踪没跑起来就收不到取件码。
+   */
+  parcelHandledByTracking?: (info: BillParcelMatchedInfo) => boolean;
 };
 
 export class BillParcelReactiveReporter {
@@ -33,10 +47,22 @@ export class BillParcelReactiveReporter {
   private readonly cooldown = new Map<string, number>();
   private readonly now: () => number;
   private readonly submit: (proposal: ProactiveProposal) => void;
+  private readonly opts: BillParcelReporterDeps;
 
   constructor(deps: BillParcelReporterDeps) {
     this.now = deps.now ?? Date.now;
     this.submit = deps.submit;
+    this.opts = deps;
+  }
+
+  /** 快递是否已由追踪链路接手（回调异常一律按「未接手」处理：宁可多说一次，不能不说） */
+  private safeParcelHandledByTracking(info: BillParcelMatchedInfo): boolean {
+    if (!info.entries.some((e) => e.category === "parcel")) return false;
+    try {
+      return this.opts.parcelHandledByTracking?.(info) === true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -45,10 +71,13 @@ export class BillParcelReactiveReporter {
    * 优先级 bill > parcel：一条内容同时命中两类时（如「话费账单+包裹到驿站」），
    * 以账单为 primary 决定标题与重要度——金额比取件码更紧急；但 detail/evidence
    * 仍把两类字段都带上，不丢信息。
+   *
+   * 快递条目若已由追踪链路接手（parcelHandledByTracking），这里只报账单部分。
    */
   report(info: BillParcelMatchedInfo): void {
+    const parcelTakenOver = this.safeParcelHandledByTracking(info);
     const bill = info.entries.find((e) => e.category === "bill");
-    const parcel = info.entries.find((e) => e.category === "parcel");
+    const parcel = parcelTakenOver ? undefined : info.entries.find((e) => e.category === "parcel");
     const primary = bill ?? parcel;
     if (!primary) return;
 
@@ -57,7 +86,8 @@ export class BillParcelReactiveReporter {
     const fingerprint = primary.id;
     const isParcel = primary.category === "parcel";
     const cooldown = isParcel ? BILL_PARCEL_COOLDOWN_MS : BILL_COOLDOWN_MS;
-    const cooldownKey = `${actorId}:${primary.category}`;
+    // 冷却键带用户（2026-12-13）：两个账号的「账单」互不占用彼此的冷却窗口
+    const cooldownKey = actorScopedKey(actorId, primary.category);
     const last = this.cooldown.get(cooldownKey);
     if (last != null && now - last < cooldown) return;
     this.cooldown.set(cooldownKey, now);
@@ -79,16 +109,19 @@ export class BillParcelReactiveReporter {
     }
 
     this.submit({
-      proposalId: `bp_${fingerprint}`,
+      // 提案 id / 去重键都带用户：proposal-store 按裸 dedupKey 去重，
+      // 不带用户时两个账号命中同一单号会互相顶掉（2026-12-13 账号隔离）
+      proposalId: `bp_${actorScopedKey(actorId, fingerprint)}`,
       actorId,
       kind: "action.bill_parcel",
       tier: "must",
       importance: isParcel ? "high" : "medium",
-      dedupKey: `bill_parcel:${fingerprint}`,
+      dedupKey: `bill_parcel:${actorScopedKey(actorId, fingerprint)}`,
       title,
       summary: primary.title,
       evidence: [
         "bill_parcel",
+        `actor:${actorId}`,
         `source:${info.source}`,
         `category:${primary.category}`,
         ...(parcel?.trackingNo ? [`tracking:${parcel.trackingNo}`] : []),

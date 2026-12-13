@@ -1,5 +1,7 @@
 ﻿# NEXTBOT 手机 APK 构建脚本
 # 用法：在 client/flutter_app 目录下执行 .\build_apk.ps1
+#       默认不改版本号（重复构建/联调版本不变）；要发新版本时加 -Bump：
+#       .\build_apk.ps1 -Bump（pubspec 版本 0.2.9+19 → 0.2.10+20）
 # 效果：flutter build apk --release 后，把产物统一命名为 NEXTBOT.apk（不带版本号）放到桌面
 #
 # 后端地址必须烤入（--dart-define），否则 ApiConfig.httpBase 回落
@@ -24,6 +26,10 @@ param(
   # 差量补丁：传上一版 APK 路径，构建完自动生成「上一版 → 本版」补丁并打印
   # 可直接粘进 client-manifest.android.json 的 JSON 片段（见下方生成步骤）
   [string] $BaseApk = "",
+  # 仅在明确要发新版本时传这个开关：pubspec 版本 patch 位与 build 位同时 +1
+  # （0.2.7+17 → 0.2.8+18）。不传则版本完全不动，打出来就是当前 pubspec 的版本
+  # ——默认不自动递增，避免联调/重复构建把版本号刷高。
+  [switch] $Bump,
   # 模拟器构建：额外带上原生 x86_64（产物另存 NEXTBOT-emulator.apk，不覆盖分发包）。
   # 不带这个开关时模拟器会走 ARM 转译层，TLS 握手慢到触发建连超时。
   [switch] $Emulator
@@ -76,6 +82,30 @@ if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
     $DigitalHumanBase = "http://${ip}:$DigitalHumanPort"
     Write-Host "本机联调（-Lan）：烤入数字人地址 $DigitalHumanBase" -ForegroundColor Cyan
   }
+}
+
+# ── 版本递增（仅 -Bump，2026-12-14 改回手动控制）──
+# APK 的 versionName/versionCode 唯一来源是 pubspec.yaml 的 version 字段，
+# flutter 构建不会自己改它。更新弹窗判定是「latest 严格大于本地版本」且忽略
+# +build（compareVersions），所以发新包时 x.y.z 必须真的变大。
+# 默认不改 pubspec：同一版本反复构建（联调、补打补丁基线）版本号保持不变；
+# 明确要发新版本时传 -Bump，patch 位与 build 位同时进一
+# （0.2.7+17 → 0.2.8+18），保证新包版本号严格大于上一包。
+$pubspecPath = Join-Path $PSScriptRoot "pubspec.yaml"
+$pubspec = [System.IO.File]::ReadAllText($pubspecPath)
+if ($pubspec -notmatch '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$') {
+  throw "pubspec.yaml 里找不到 version: x.y.z+build，无法确定/递增版本"
+}
+$prevVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"   # 打包前的版本 = 上一版
+if ($Bump) {
+  $buildVersion = "$($Matches[1]).$($Matches[2]).$([int]$Matches[3] + 1)"
+  $newVersion = "$buildVersion+$([int]$Matches[4] + 1)"
+  $pubspec = $pubspec -replace '(?m)^version:\s*\d+\.\d+\.\d+\+\d+\s*$', "version: $newVersion"
+  [System.IO.File]::WriteAllText($pubspecPath, $pubspec, (New-Object System.Text.UTF8Encoding($false)))
+  Write-Host "版本递增（-Bump）：$prevVersion → $newVersion" -ForegroundColor Cyan
+} else {
+  $buildVersion = $prevVersion
+  Write-Host "版本保持不变：$prevVersion（要发新版请传 -Bump）" -ForegroundColor DarkGray
 }
 
 # --no-version-check：跳过 flutter 启动时的 `git log` 版本新鲜度检查。
@@ -188,9 +218,12 @@ Write-Host "SHA1: $sha1"
 # 差量补丁（可选）：手上有上一版 APK 就顺手生成「上一版 → 本版」补丁，
 # 脚本自带还原校验并打印清单片段（sha256 / patches），发布时贴进
 # server/config/client-manifest.android.json 即可让存量用户只下补丁。
+# 版本键显式传给差量脚本（--from=打包前 pubspec 版本 / --to=本版），不依赖
+# 文件名里的版本号（桌面 NEXTBOT.apk 不带版本，猜出来会是错的）。
 if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
   $deltaScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-delta.mjs"
   if (-not (Test-Path -LiteralPath $deltaScript)) { throw "差量脚本不存在: $deltaScript" }
-  node $deltaScript $BaseApk $dst
+  Write-Host "差量基线：$BaseApk（$prevVersion → $buildVersion）" -ForegroundColor Yellow
+  node $deltaScript $BaseApk $dst --from $prevVersion --to $buildVersion
   if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败" }
 }

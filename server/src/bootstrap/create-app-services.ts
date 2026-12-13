@@ -22,7 +22,8 @@ import {
   WorldService,
   type WorldRevisionEvent,
 } from "@nextbot/agent-world";
-import { createExternalChatProviderFromEnv, MutableExternalChatProvider, ActorModelBindingStore } from "../external-model/index.js";
+import { createExternalChatProviderFromEnv, MutableExternalChatProvider, ActorModelBindingStore, resolvePrimaryLlmClientConfig } from "../external-model/index.js";
+import { registerActorModelBindings, registerPlatformLlmConfig } from "../external-model/unified-llm.js";
 import { applyPersistedServiceConfig, serviceSecretsEncryptedAtRest } from "../config/service-config-store.js";
 import { PictureKitRegistry } from "../services/picture-kit-registry.js";
 import { getChatThreadPersistence } from "../external-model/chat-thread-persist.js";
@@ -148,7 +149,7 @@ import { IngestService } from "../services/ingest-service.js";
 import { createIngestVisionExtract } from "../services/ingest-vision.js";
 import { EveningDigestScheduler } from "../services/evening-digest-scheduler.js";
 import { getTurnWalService } from "../services/turn-wal-service.js";
-import { appendProactiveTranscriptTurn } from "../services/proactive-transcript.js";
+import { attachHistoryThread, getHistoryLanding } from "../proactivity/history-landing.js";
 import { registerPreviewDigestSource } from "../services/tomorrow-preview-bridge.js";
 import { LifeRhythmEngine } from "../rhythm/engine.js";
 import { RhythmProfileStore } from "../rhythm/profile-store.js";
@@ -239,10 +240,16 @@ import { createImapflowClient, purgeStoredOtpMailSignals } from "../services/mai
 import { MailWatchRegistry } from "../services/mail-watch-registry.js";
 import { SubscriptionMailScanService } from "../services/subscription-mail-scan-service.js";
 import { SubscriptionDeviceScanService } from "../services/subscription-device-scan-service.js";
+import { createSubscriptionRenewalReporter } from "../services/subscription-renewal-reporter.js";
 import { BillParcelLedger } from "../services/bill-parcel-ledger.js";
 import { BillParcelIngestService } from "../services/bill-parcel-ingest-service.js";
 import { assessSmsUsefulness, redactOtp } from "../services/sms-usefulness.js";
 import { BillParcelReactiveReporter } from "../services/bill-parcel-reporter.js";
+import { ParcelTrackingStore } from "../services/parcel-tracking/parcel-tracking-store.js";
+import { ParcelTrackingService } from "../services/parcel-tracking/parcel-tracking-service.js";
+import { resolveParcelTrackingProviderFromEnv } from "../services/parcel-tracking/resolve-provider.js";
+import { ParcelStatusReporter } from "../services/parcel-status-reporter.js";
+import { ParcelTrackingSensor } from "../proactivity/sensors/parcel-tracking-sensor.js";
 import { buildMonthlyBillSummary } from "../services/monthly-bill-summary.js";
 import {
   FinanceBillAutoFetchService,
@@ -564,6 +571,7 @@ import { ScreenFocusSensor } from "../rhythm/sensors/screen-focus-sensor.js";
 import { buildMailSignal } from "../proactivity/sensors/mail-signal.js";
 import { IcsSensor } from "../proactivity/sensors/ics-sensor.js";
 import { FinanceSensor } from "../proactivity/sensors/finance-sensor.js";
+import { SubscriptionSensor, RENEWAL_AHEAD_DAYS, RENEWAL_REMIND_HOUR } from "../proactivity/sensors/subscription-sensor.js";
 import { PhoneDataFallbackSensor } from "../proactivity/sensors/phone-data-fallback-sensor.js";
 import { SourceStore, sourceStoreRoot } from "../proactivity/source-store.js";
 import { ArbiterV2, interruptCost } from "../proactivity/arbiter-v2.js";
@@ -582,6 +590,7 @@ import { WorldBoard, bridgeSensorKernelToBoard } from "../proactivity/world-boar
 import { deriveOrderSignal } from "../proactivity/shopping-signal.js";
 import { registerOrderStatusTools } from "../tools/shopping-tools.js";
 import { registerBillParcelTools } from "../tools/bill-parcel-tools.js";
+import { registerParcelTools } from "../tools/parcel-tools.js";
 import { TurnAsideQueue } from "../proactivity/turn-aside-queue.js";
 import { formatCurrentStatePrompt } from "../agent/current-state-prompt.js";
 import { resolveAutoMailAccounts } from "../proactivity/auto-mail-account.js";
@@ -877,12 +886,35 @@ export async function createAppServices(
   let emitBillParcel:
     | ((signal: Omit<import("../proactivity/sensors/types.js").Signal, "stream">) => void)
     | null = null;
+  // 快递追踪服务（2026-12-13）晚绑定：账单/快递汇报器的「快递是否已被追踪接手」回调、
+  // 工具与通知执行器都在本服务之前或之后构造，统一经 ref 取同一个实例。
+  // 快递状态汇报器在管道装配段创建（被动短信推出的状态变化经它直接汇报）。
+  const parcelTrackingRef: { current: ParcelTrackingService | null } = { current: null };
+  const parcelStatusReporterRef: { current: ParcelStatusReporter | null } = { current: null };
   // 账单/快递主动汇报的同类冷却与提案构造已抽到 BillParcelReactiveReporter（可测）。
   // submit 晚绑定：proactivePipeline 在本服务之后才创建，直接引用会踩 TDZ，
   // 故经 ref 间接取——调用发生时管道已就绪。
   const billParcelReporter = new BillParcelReactiveReporter({
     submit: (proposal) => proactivePipelineRef.current?.submitProposal(proposal),
+    // 快递由追踪链路负责开口时，本汇报器只报账单部分（2026-12-13）；
+    // 追踪没装上 / 这个单号没盯上时返回 false，照旧兜底通知取件码。
+    parcelHandledByTracking: (info) => {
+      const parcel = info.entries.find((e) => e.category === "parcel");
+      return !!parcel?.trackingNo && parcelTrackingRef.current?.isTracking(info.actorId, parcel.trackingNo) === true;
+    },
   });
+  // ─── 快递追踪（2026-12-13）───
+  // 数据源：快递100（有 key）或 fixture（离线演示）；PARCEL_TRACKING_DISABLED=1 整体关闭。
+  // 存储按用户分文件（data/parcel-tracking/<actorId>.json）。
+  // 晚绑定 ref 已在文件上方声明：账单/快递汇报器与本服务构造顺序不同，调用时才取。
+  const parcelTrackingProvider = resolveParcelTrackingProviderFromEnv();
+  const parcelTrackingStore = new ParcelTrackingStore({ dataPath: getDataDir() });
+  const parcelTrackingService = new ParcelTrackingService({
+    store: parcelTrackingStore,
+    provider: parcelTrackingProvider,
+  });
+  // 晚绑定回填：此处之后构造的账单/快递汇报器、工具、执行器都能取到同一个实例
+  parcelTrackingRef.current = parcelTrackingService;
   // 入站消息**分发器**（2026-11-13 修 bug：此前此处与装配层下方各赋一次
   // messageHubService.onInbound，后者整体覆盖前者 → 订单信号派生（deriveOrderSignal /
   // emitShoppingOrder）永远不执行，shopping 流恒空、订单查询工具永远查不到东西）。
@@ -1088,6 +1120,17 @@ export async function createAppServices(
   const subscriptionAuditService = new SubscriptionAuditService({
     financeDeepService,
   });
+  // 扣款驱动（2026-12-13）：importTransactions 是财务账本唯一的写入口，每入一笔就触发
+  // 订阅台账对账——匹配到已确认订阅的扣款时回写最近扣款日、续费日推到下一期，台账写入
+  // 钩子再唤醒续费传感器。事件驱动，这里不起定时器；钩子出错只记日志，不影响记账。
+  financeDeepService.setTransactionHandler((actorId) => {
+    subscriptionAuditService
+      .syncFromLedger(actorId)
+      .catch((error) => console.error("[Bootstrap] 订阅扣款对账失败:", error));
+  });
+  // 服务端主动读图的视觉模型（与主对话外部模型对齐，模型不支持看图/未配 key 时为 null）：
+  // 数据入口的截图抽取和订阅页的截图识别共用这一个实例，别处不要再各造一份。
+  const ingestVisionExtract = createIngestVisionExtract();
   // 初始化账单管理服务（订阅与财务清理：账单追踪/到期提醒/缴费入账联动预算，
   // 与账本同目录 bills.json，懒加载 + 写穿）。
   const billManagementService = new BillManagementService({
@@ -1619,18 +1662,19 @@ export async function createAppServices(
     // WAL，再发 WS / 厂商推送。推送只是通知渠道，WAL 才是「消息已存在」的
     // 唯一真相源——客户端点通知、回前台、重连都按同一个 messageId 从 WAL
     // 回填，因此任何一次投递失败/丢帧都不会让消息从历史里消失。
-    // 预告档（preReminder）不落对话流，不在此列。
-    const reminderDeliveryId = preReminder
-      ? ""
-      : reminderStableMessageId(task.taskId, firedAtIso, false);
-    if (!preReminder && reminderDeliveryId) {
-      appendProactiveTranscriptTurn({
-        actorId: task.sessionId,
-        messageId: reminderDeliveryId,
-        text: outboundMessage,
-        ts: Number.isFinite(Date.parse(firedAtIso)) ? Date.parse(firedAtIso) : undefined,
-      });
-    }
+    // 预告档（preReminder）与主提醒同一口径（2026-12-13）：通知栏里出现过的每一条
+    // 提醒，聊天记录里都能翻到。
+    const reminderDeliveryId = reminderStableMessageId(task.taskId, firedAtIso, preReminder);
+    // 主提醒与预告档一律先落库（2026-12-13，对齐主流 IM「消息与通知分离」）：
+    // 聊天记录里能翻到每一条提醒，有没有弹窗只取决于通知通道。
+    getHistoryLanding().land({
+      actorId: task.sessionId,
+      messageId: reminderDeliveryId,
+      text: outboundMessage,
+      ts: Number.isFinite(Date.parse(firedAtIso)) ? Date.parse(firedAtIso) : undefined,
+      source: "write_ahead",
+      kind: "schedule_reminder",
+    });
     const wsDelivered = wsConnectionRegistry.trySend(
       task.sessionId,
       JSON.stringify({
@@ -1705,8 +1749,7 @@ export async function createAppServices(
       // kind=schedule_reminder 供客户端跳过重复横幅（reminder_fired 已弹过）。
       if (preReminder !== true) {
         const reminderRunAt = firedAtIso;
-        // reminderDeliveryId 已在上方 write-ahead 留痕时按同一稳定键算好：
-        // WS 横幅、WAL 留底、对话气泡、系统通知 id 四者同一 messageId。
+        // reminderDeliveryId 已在上方 write-ahead 留痕时按同一稳定键算好：        // WS 横幅、WAL 留底、对话气泡、系统通知 id 四者同一 messageId。
         const reminderPayload: Record<string, unknown> = {
           deliveryId: reminderDeliveryId,
           // 稳定 messageId：与触发身份绑定，客户端按 (sessionId, messageId) upsert 去重。
@@ -2811,6 +2854,10 @@ export async function createAppServices(
   // 按 actor 的用户自有模型绑定（云端连接版 BYOK）：session.init 上送时由 ws 层写入，
   // 加密落盘一份（离线期间的主动轮次要用用户自己的 key），agent-core 经 chatProviderFor 取用。
   const actorModelBindings = new ActorModelBindingStore();
+  // 统一模型调用层（2026-12-14）：所有旁路模型调用经 unified-llm 取「当前账号
+  // 绑定」；平台侧只保留显式配置的 binding（单机装机形态），云端 none 即无。
+  registerActorModelBindings(() => actorModelBindings);
+  registerPlatformLlmConfig(() => resolvePrimaryLlmClientConfig());
   {
     const p = actorModelBindings.persistence();
     if (p.undecryptable > 0) {
@@ -2830,21 +2877,13 @@ export async function createAppServices(
   // 专模（embedding/TTS/识图 VLM/图像生成/语音对话）不走此出口，各自单配。
   const resolveChatProvider = createChatProviderResolver({
     bindings: () => actorModelBindings,
-    // 多租户云端（ACCESS_AUTH_REQUIRED=1）：模型调用 BYOK-only，无绑定回落 null
-    // （轮次吃配置引导文案）；平台 key 只服务搜索引擎等平台侧统一服务。
-    // 单机形态保持装机回落（那份 key 本来就是机主自己填的）。
-    fallback: () =>
-      !isAccessAuthRequired() && externalChat?.isEnabled() ? externalChat : null,
+    // 2026-12-13 运营方兜底删除（产品定调：模型 key 全部用户自配）：无绑定 → null，
+    // 轮次吃「模型服务还没配置好」引导文案。平台 env provider 只留给平台侧统一服务。
   });
   console.log(describeProactivityModelPins());
-  // 同一条 BYOK 判定、不同回落策略：平台回落时每次新建实例（不共享 externalChat 的
-  // prefix/净化管线）。2026-10-25 pulse 实测结论依赖「独立实例」，此处只统一归属
-  // （BYOK 用户走自己的 key），不改变平台路径的既有行为。
+  // 同一条 BYOK-only 口径（2026-12-13 兜底删除）：无绑定 → null，各消费方自行降级。
   const resolveIsolatedChatProvider = createChatProviderResolver({
     bindings: () => actorModelBindings,
-    // 与 resolveChatProvider 同一条多租户口径：ACCESS_AUTH_REQUIRED=1 时 BYOK-only。
-    fallback: () =>
-      isAccessAuthRequired() ? null : createExternalChatProviderFromEnv(),
   });
   // 主动话术生成器（内容型场景：行程变化/消息来临 → LLM 主动回复；模板兜底）。
   // 用量纪律：每日熔断 PROACTIVITY_MAX_PHRASE_PER_DAY（默认 30），PROACTIVITY_PHRASE_LLM=0 关闭。
@@ -3017,7 +3056,7 @@ export async function createAppServices(
   //     到点提醒 / 今日安排 / schedule-sensor 扫进世界板，不再只躺在台账里
   const ingestService = new IngestService({
     chat: (actorId) => resolveChatProvider(actorId),
-    visionExtract: createIngestVisionExtract(process.env),
+    visionExtract: ingestVisionExtract,
     scheduleTasks: scheduleTaskService,
   });
   // DDL 雷达（大学生线三级提醒梯度）：确定性扫描作业类日程 + 用户上传的
@@ -3057,7 +3096,7 @@ export async function createAppServices(
       } catch {
         /* 称呼缺失不阻塞人格正文 */
       }
-      return buildPersonaPrompt({ userAlias, identityLine, selfName }) || null;
+      return buildPersonaPrompt({ actorId: sessionId, userAlias, identityLine, selfName }) || null;
     } catch {
       return null;
     }
@@ -3135,19 +3174,14 @@ export async function createAppServices(
       // 手机优先；手机离线时 registry 仍会触发完整事件透传，桌面只作在线兜底。
       wsConnectionRegistry.trySendToDeviceClassOrder(sessionId, frame, ["mobile", "desktop"]);
       // 无论走 WS 还是厂商 push，都留结构化轮次，超长透传和换设备历史都能还原卡片。
-      void getTurnWalService()
-        .append({
-          ts: new Date().toISOString(),
-          actorId: sessionId,
-          userText: "",
-          assistantText: digest.narrationText,
-          messageId,
-          context: "main",
-          eveningDigest: digest,
-        })
-        .catch((err) => {
-          console.log(`[EveningDigest] 对话留底失败（忽略）sessionId=${sessionId}: ${err}`);
-        });
+      getHistoryLanding().land({
+        actorId: sessionId,
+        messageId,
+        text: digest.narrationText,
+        source: "write_ahead",
+        kind: "evening_digest",
+        walExtra: { eveningDigest: digest },
+      });
     },
   });
 
@@ -3347,8 +3381,8 @@ export async function createAppServices(
     },
     // VLM 选图裁判（image-caption 同源主模型）：网搜图混入场景图/水印图时
     // 挑出「商品主体图」；不可用/超时/全负分返回 null，取首图兜底。
-    pickProductImage: async (candidates, productName, deadlineMs) => {
-      const best = await pickBestProductImage(candidates, { productName, timeoutMs: deadlineMs });
+    pickProductImage: async (candidates, productName, deadlineMs, actorId) => {
+      const best = await pickBestProductImage(candidates, { actorId, productName, timeoutMs: deadlineMs });
       return best ? candidates[best.bestIndex]?.url ?? null : null;
     },
     // 单图补图降级路径（未注入 webImageCandidates 时使用；当前已注入多图链路，
@@ -4724,6 +4758,7 @@ export async function createAppServices(
     startEvalActorTtlSweeper({
       dataDir: getDataDir(),
       kv: agentMemorySyncService as unknown as LegacySlotKv,
+      humanMemory: humanLikeMemory,
       openDb: () => openAgenticSqlite(),
     });
     const memoryManagerService = getMemoryManagerService();
@@ -6476,6 +6511,7 @@ export async function createAppServices(
         facts: input.facts,
         fallback: input.fallback,
         tier: "light",
+        evidence: input.evidence,
       }),
     submitProposal: (p) => {
       // 管道在下方主动性段才构造：闭包晚绑定（首查延迟 3min，装配早已完成）。
@@ -6726,6 +6762,32 @@ export async function createAppServices(
     //   - 快递 = 时效刚需 → high + 10min 冷却；
     //   - 账单 = 汇总型 → medium + 6h 冷却，真正的汇总口径交给台账与工具。
     onMatched: (info) => billParcelReporter.report(info),
+    // 快递追踪接线（2026-12-13）：**接在台账去重之前**——同一单号的后续短信
+    // （「已签收」「已入柜」）也会到这里，追踪据此并入状态；没有单号的取件通知
+    // 会把取件码补给唯一的待取运单。追踪没配数据源时也照样建记录（界面可见），
+    // 只是查不到轨迹——绝不让快递信息因为没 key 就消失。
+    onParcelSignal: (signal) => {
+      const tracking = parcelTrackingRef.current;
+      if (!tracking) return;
+      const outcome = tracking.ingestSignal({
+        actorId: signal.actorId,
+        trackingNo: signal.trackingNo,
+        pickupCode: signal.pickupCode,
+        carrier: signal.carrier,
+        text: signal.text,
+        at: signal.at,
+        source: signal.source === "email" ? "email" : signal.source === "notification" ? "notification" : "sms",
+        ledgerEntryId: signal.ledgerEntryId,
+      });
+      // 被动短信推断出状态变化：同样交给汇报器（与扫描共用「每状态只推一次」）
+      if (outcome?.statusChanged && outcome.record && outcome.previousStatus) {
+        parcelStatusReporterRef.current?.report([{
+          actorId: signal.actorId,
+          record: outcome.record,
+          previousStatus: outcome.previousStatus,
+        }]);
+      }
+    },
   });
   // 订阅自动发现（2026-12-08）：绑定邮箱后扫描订阅/收据类邮件 → 写订阅台账 +
   // 账单台账「订阅续费」流水。晚绑定到 MailWatch 的两个回调里（先声明后赋值）。
@@ -7228,9 +7290,16 @@ export async function createAppServices(
   // bill_parcel.list / bill_parcel.summary：账单与快递汇总查询（2026-11-13）。
   // 查询面是台账（邮件+短信两条链路汇入的识别结果），不现打外部接口。
   registerBillParcelTools(toolRegistry, { ledger: billParcelLedger });
+  // parcel.track / parcel.list / parcel.picked：快递追踪（2026-12-13）。
+  // 登记即查一次，之后由扫描器（事件驱动 + 低频兜底）持续盯着。
+  registerParcelTools(toolRegistry, {
+    tracking: parcelTrackingService,
+    ledger: billParcelLedger,
+    providerName: () => parcelTrackingService.providerName,
+  });
   console.log(
     `[Bootstrap] 跨源统一采集库 ${sourceStore.enabled() ? "已启用" : "已关闭（SENSOR_SOURCE_STORE=0）"}；` +
-      `外部信源收编 mail=${!sensorFabricDisabled("MAIL")} ics=${!sensorFabricDisabled("ICS")} finance=${!sensorFabricDisabled("FINANCE")}`,
+      `外部信源收编 mail=${!sensorFabricDisabled("MAIL")} ics=${!sensorFabricDisabled("ICS")} finance=${!sensorFabricDisabled("FINANCE")} subscription=${!sensorFabricDisabled("SUBSCRIPTION")}`,
   );
   // ─── 内容源动态接入（2026-12-01，Muse 对齐件）───
   // 信号桥：任何传感器/feeder 的内容类信号（finance/schedule/file/shopping/weather/
@@ -7403,21 +7472,8 @@ export async function createAppServices(
   consumptionLedgerListener.subscribe(hookBus);
   consumptionLedgerListener.start();
 
-  // ─── 订阅盘点装配（财务管家 P0）───
-  // 每日扫描：续费日前 3 天 → life_reminder 主动提醒（同一续费日单次）；
-  // 候选检测在 list_subscriptions 工具与月报订阅段里按需触发，不占扫描。
-  subscriptionAuditService.setOnRenewalReminder((actorId, message) => {
-    proactivityHub.submitIntent({
-      actorId,
-      kind: "life_reminder",
-      importance: "medium",
-      title: "订阅续费提醒",
-      summary: message,
-      mode: "speak",
-      source: "finance",
-    });
-  });
-  subscriptionAuditService.start();
+  // 订阅续费提醒不在这里装配（2026-12-13 改事件驱动）：传感器必须在管道之后注册——
+  // 注册即采，提交出口得先就绪。见下方「订阅续费提醒」一段。
 
   // ─── 账单管理装配（订阅与财务清理）───
   // 每日扫描：到期前 3 天 / 已逾期 → life_reminder 主动提醒（同一到期日单次）；
@@ -7449,11 +7505,22 @@ export async function createAppServices(
   const proactivePushService = new MobilePushService({
     registryPath: join(getDataDir(), "proactivity", "push-tokens.json"),
   });
+  // 对话历史落账管线（2026-12-13 统一出口，见 proactivity/history-landing.ts）：
+  // 主动管道、离线事件镜像、到点提醒、直接推送出口、任务完成留底——所有「消息进
+  // 对话历史」都走 getHistoryLanding() 这同一个实例，幂等与「进不进模型线程」的
+  // 口径只在这一处管。这里接入模型对话线程写入器（Agent 主动说过的话才进线程）。
+  attachHistoryThread((entry) => {
+    getChatThreadStore().appendAssistantFollowup(
+      resolvePrimaryChatSessionId(entry.actorId),
+      undefined,
+      entry.text,
+    );
+  });
   /**
-   * 推送 → 对话留痕（2026-12-03 用户定调）：只要一条消息弹了系统通知，它就必须
+   * 推送 → 对话留痕（2026-12-03 用户定调）：只要一条消息要弹系统通知，它就必须
    * 同时进入 Agent 的对话线程与聊天记录（WAL）——通知栏只是同一句话的另一种
-   * 呈现，不是第二条通道。此前只有管道自己的离线推送写了 WAL，提醒 / 任务回执 /
-   * 分级触达的推送都只留在通知栏，点进来对话里找不到，Agent 也不知道自己说过。
+   * 呈现，不是第二条通道。2026-12-13 起顺序改为「先落库、再推送」（对齐主流 IM）：
+   * 推送成不成功、有没有推送通道，都不影响消息已经存在于聊天记录里。
    *
    * 不镜像的三类（内容已经在对话里，再写就是双泡）：
    *  - `event`：WS 事件的离线镜像（聊天回复 / 明日预览 / 卡片），原事件已落线程；
@@ -7466,6 +7533,19 @@ export async function createAppServices(
     const shouldMirror =
       !input.skipChatMirror && !input.silent && !input.event && input.kind !== "task" && input.kind !== "evening_digest" && !!mirrorText;
     const outboxMessageId = `pm_push_${input.stableKey ?? input.deliveryId}`;
+    // 先落库，再推送（2026-12-13，对齐主流 IM「消息与通知分离」）：消息先进入对话
+    // 线程 + WAL，之后才去弹系统通知。有没有推送通道、推送成不成功，都不影响
+    // 「这条消息已经存在于聊天记录里」。同一 messageId 只落一条（管线幂等）。
+    if (shouldMirror) {
+      getHistoryLanding().land({
+        actorId: input.actorId,
+        messageId: `push-${input.stableKey ?? input.deliveryId}`,
+        text: mirrorText,
+        kind: input.kind,
+        thread: true,
+        source: "push_delivered",
+      });
+    }
     if (shouldMirror) {
       proactiveMessageOutbox.record({
         messageId: outboxMessageId,
@@ -7484,51 +7564,22 @@ export async function createAppServices(
     const result = await proactivePushService.push(input);
     if (!result.ok) {
       if (shouldMirror) proactiveMessageOutbox.markAttempt(outboxMessageId, "mobile_push", input.deliveryId, String(result.reason ?? ""));
+      // 推送只是通知外壳：失败不影响消息已经在对话历史里。返回失败，调用方的
+      // 升级链（短信 / 微信）照常继续尝试触达。
       return result;
     }
     if (shouldMirror) proactiveMessageOutbox.markDelivered(outboxMessageId, { channel: "mobile_push", deliveryId: input.deliveryId });
-    // 幂等命中（同一件事已推过）→ 正文上一次已经写过线程/WAL，这里绝不重复落。
-    if (result.deduped) return result;
-    if (
-      input.skipChatMirror ||
-      input.silent ||
-      input.event ||
-      input.kind === "task" ||
-      input.kind === "evening_digest"
-    ) {
-      return result;
-    }
-    const text = mirrorText;
-    if (!text) return result;
-    try {
-      getChatThreadStore().appendAssistantFollowup(
-        resolvePrimaryChatSessionId(input.actorId),
-        undefined,
-        text,
-      );
-    } catch (err) {
-      console.log(`[Push] 对话线程留痕失败（忽略）kind=${input.kind}: ${err}`);
-    }
-    try {
-      void getTurnWalService().append({
-        ts: new Date().toISOString(),
-        actorId: input.actorId,
-        userText: "",
-        assistantText: text,
-        messageId: `push-${input.stableKey ?? input.deliveryId}`,
-        context: "main",
-      });
-    } catch (err) {
-      console.log(`[Push] WAL 留痕失败（忽略）kind=${input.kind}: ${err}`);
-    }
+    // 对话留痕已在推送之前完成；幂等命中（同一件事已推过）时管线同样只落一条。
     return result;
   }
   // 离线事件统一镜像（2026-11-26）：聊天回复 / 卡片 / 看板在手机端不在线时
   // 经厂商 push 的 data-only 写穿，客户端冷启动再按 WAL 历史补齐。
   // 只认白名单事件，在线手机端不镜像，同一稳定键 10 分钟内不重复推。
+  // 没有推送通道时不弹窗，消息仍经同一条落账管线进对话历史。
   const offlineEventPusher = createOfflineEventPusher({
     push: (input) => proactivePushService.push(input),
     hasChannel: (actorId) => proactivePushService.hasChannel(actorId),
+    historyLanding: getHistoryLanding(),
   });
   wsConnectionRegistry.onOfflineEvent = (actorId, data, mobileDelivered) =>
     offlineEventPusher.handle({ actorId, data, mobileDelivered });
@@ -8278,19 +8329,11 @@ export async function createAppServices(
       }
     },
     // 主动消息留痕（2026-12-03）：说出去的话必须回到 Agent 自己的上下文——
-    // 对话线程（用户追问「你刚才说啥」时答得出）+ 状态板（pulse 复审时知道自己
-    // 已经说过什么、今天说了几条，避免重复开口）。此前两条路都没写：客户端本地
-    // 有气泡，服务端模型却是空白，`/api/chat-data/history` 换设备也回不到。
+    // 状态板（pulse 复审时知道自己已经说过什么、今天说了几条，避免重复开口）。
+    // 模型对话线程 + turn WAL 由对话历史落账管线统一写（history-landing.ts），
+    // 这里只负责状态板。此前两条路都没写：客户端本地有气泡，服务端模型却是空白，
+    // `/api/chat-data/history` 换设备也回不到。
     onSpoken: (p, text) => {
-      try {
-        getChatThreadStore().appendAssistantFollowup(
-          resolvePrimaryChatSessionId(p.actorId),
-          undefined,
-          text,
-        );
-      } catch (err) {
-        console.log(`[Proactive] 对话线程留痕失败（忽略）kind=${p.kind}: ${err}`);
-      }
       try {
         worldBoard.append(
           p.actorId,
@@ -8419,6 +8462,10 @@ export async function createAppServices(
     ledger: billParcelLedger,
     schedule: scheduleTaskService,
     reminderDeliveryLedger,
+    // 续费提醒卡的两个按钮（2026-12-13）：继续订阅 / 取消自动续费 → 订阅台账
+    subscriptions: subscriptionAuditService,
+    // 快递「已取件」（2026-12-13）：同时标记追踪记录（终止扫描、动态页不再提醒）
+    tracking: parcelTrackingService,
     // §4.3「回复」闭环（2026-11-29）：通知栏输入框里的一句话落成主会话一个 user
     // turn 并跑一轮 agent，应答再用**同一条通知**原地更新。
     // 落流复用 runChatTurnForActor —— 与 WS chat.user_message 同一个 AgentCore
@@ -8442,6 +8489,99 @@ export async function createAppServices(
   });
   // 晚绑定回填（降价监控命中在管道构造前装配）：到价提案经此进统一管道
   proactivePipelineRef.current = proactivePipeline;
+
+  // ─── 订阅续费提醒（2026-12-13，事件驱动）───
+  // 台账 → SensorKernel → 续费汇报器 → 统一管道（评审车道写成对话，按钮由系统保留）。
+  // 事件驱动为主、低频兜底，本段不新增任何定时器：
+  //   - 台账任何一处写入 → setChangeHandler → kernel.wake() 立即采集（导入时刚好已在
+  //     提醒窗口内的续费，当场就提）；
+  //   - 账本入账（扣款驱动）→ 订阅台账对账、续费日推进 → 同样经台账写入钩子立即采集；
+  //   - 跨零点新进入提醒窗口的那批：传感器卡到每日提醒时刻精确唤醒；
+  //   - 注册即采一次（重启自愈）；事件丢了最多晚一个提醒时刻补上。
+  // 同一期续费只提醒一次，记录落盘。旧实现（台账服务自带的每小时 setInterval 轮询 +
+  // 未送达先记「已提醒」）已删除。
+  // 传感器必须在管道之后注册：注册即采，提交出口得先就绪。
+  if (!sensorFabricDisabled("SUBSCRIPTION")) {
+    const subscriptionSensor = new SubscriptionSensor({
+      port: {
+        // 主动性资格只给登录账号：游客 inst_ 身份无推送/提醒数据（2026-12-07 定调）
+        actorIds: () => {
+          const ids = new Set(
+            proactivityHub.exportActors().filter((a) => a.actorId.includes("@")).map((a) => a.actorId),
+          );
+          const primary = primaryActor();
+          if (primary) ids.add(primary);
+          return [...ids];
+        },
+        // 采集前先对一次账（兜底）：入账钩子丢了事件、订阅在扣款之后才登记、续费日
+        // 已经过期——启动即采和每日到点这两趟都会经过这里自愈。
+        listConfirmed: async (actorId) => {
+          await subscriptionAuditService.syncFromLedger(actorId);
+          return subscriptionAuditService.listSubscriptions(actorId, ["confirmed"]);
+        },
+      },
+      statePath: join(proactivityFabricPath, "sensors", "subscription-renewals.json"),
+    });
+    const reportSubscriptionRenewal = createSubscriptionRenewalReporter({
+      submit: (p) => {
+        proactivePipeline.submitProposal(p);
+      },
+      // 没交到管道（评审车道未就绪等）：撤回「已提醒」，下一次采集重新提
+      onDropped: (r) => subscriptionSensor.release(r.actorId, r.subscriptionId, r.nextRenewalDate),
+    });
+    sensorKernel.register(subscriptionSensor);
+    // 信号桥：只认订阅续费信号（其余传感器/feeder 的信号原样放过）
+    sensorKernel.onSignal((signal) => {
+      reportSubscriptionRenewal(signal);
+    });
+    // 台账任何一处写入 → 立即采集（同一次导入写 N 条只合并成一次唤醒）
+    subscriptionAuditService.setChangeHandler(() => {
+      sensorKernel.wake(subscriptionSensor.id);
+    });
+    console.log(
+      `[Bootstrap] 订阅续费提醒已装配（事件驱动：台账变更即采 + 每日到点 + 启动即采；续费日前 ${RENEWAL_AHEAD_DAYS} 天、${RENEWAL_REMIND_HOUR} 点起提醒）`,
+    );
+  }
+  // ─── 快递追踪扫描 + 状态推送（2026-12-13，事件驱动为主 + 低频兜底）───
+  // 追踪服务 → SensorKernel → 状态汇报器 → 统一管道（带卡片的 must 层消息）。
+  // 本段不新增任何定时器：
+  //   - 事件：短信/邮件/通知识别到快递 → onParcelSignal 里 kernel.wake()；
+  //     对话里登记（parcel.track）与动态页刷新直接查一次；
+  //   - 精确定时：nextIntervalMs 卡到最早的 nextScanAt（派送 10 / 待取 30 / 运输 60 分钟）；
+  //   - 兜底：没有到期项时最长睡 6 小时（事件丢失后的自愈）。夜间只扫派送中。
+  if (!sensorFabricDisabled("PARCEL")) {
+    const parcelStatusReporter = new ParcelStatusReporter({
+      submit: (p) => {
+        proactivePipeline.submitProposal(p);
+      },
+      tracking: parcelTrackingService,
+      providerName: () => parcelTrackingService.providerName,
+    });
+    const parcelSensor = new ParcelTrackingSensor({
+      tracking: parcelTrackingService,
+      // 资格口径与其它传感器一致：登录账号 + 主账号
+      actorIds: () => {
+        const ids = new Set(
+          proactivityHub.exportActors().filter((a) => a.actorId.includes("@")).map((a) => a.actorId),
+        );
+        const primary = primaryActor();
+        if (primary) ids.add(primary);
+        return [...ids];
+      },
+    });
+    sensorKernel.register(parcelSensor);
+    sensorKernel.onSignal((signal) => {
+      parcelStatusReporter.handleSignal(signal);
+    });
+    // 被动短信/通知里推出的状态变化也走同一个汇报器（装配层闭包里引用；
+    // 放在 onParcelSignal 的晚绑定容器里，避免这块装配之前的事件丢掉）
+    parcelStatusReporterRef.current = parcelStatusReporter;
+    console.log(
+      `[Bootstrap] 快递追踪已装配（provider=${parcelTrackingService.providerName ?? "off"}` +
+        ` enabled=${parcelTrackingService.enabled}；事件驱动扫描 + ` +
+        `${Math.round(parcelTrackingService.policy.fallbackMs / 3_600_000)}h 兜底）`,
+    );
+  }
   // 管道级确认回流：hub 的确认解析入口对 origin=pipeline 条目委托管道（批准回调 + 回执）
   proactivityHub.setPipelineConfirmationResolver((entry, approved) =>
     proactivePipeline.resolveProposalConfirmation(entry, approved),
@@ -8582,10 +8722,13 @@ export async function createAppServices(
   });
   // 到点提醒手机端不在场 → 直接走手机系统推送（2026-11-24 三条兜底全删）。
   // 推送受理即完成，失败即丢弃：不入队、不重连补投、不重试。
+  // 消息本身已在触发点先落库（history-landing 管线），这里只负责「通知外壳」：
+  // 没有推送通道（非华为设备未接入 HMS）就不弹窗，聊天记录里仍然有这条提醒。
   onReminderOfflineRedeliver = (taskId, sessionId, title, message, runAt, preReminder) => {
     void pushReminderDirectly(
       {
         push: (input) => pushWithChatMirror(input),
+        hasChannel: (actorId) => proactivePushService.hasChannel(actorId),
       },
       {
         actorId: sessionId,
@@ -9166,9 +9309,13 @@ export async function createAppServices(
     reachRouter,
     // 「动态」tab 聚合区块（账单快递台账 + 跨源 mail 要事 + §9 月报卡订阅段）
     billParcelLedger,
+    // 快递追踪（2026-12-13）：parcels.tracked[] + 「已取件」路由；打开页面时唤醒扫描器
+    parcelTrackingService,
+    wakeParcelTracking: () => sensorKernel.wake("parcel_tracking"),
     subscriptionAuditService,
     subscriptionMailScanService: subscriptionMailScan,
     subscriptionDeviceScanService: subscriptionDeviceScanRef,
+    subscriptionVisionExtract: ingestVisionExtract,
     sourceStore,
     brainCenter,
     bodyCenter,
@@ -9302,7 +9449,6 @@ export async function createAppServices(
   shutdownModules.add({ name: "transferWatchService", stop: async () => { await transferWatchService.stop(); } });
   shutdownModules.add({ name: "eveningDigestScheduler", stop: async () => { await eveningDigestScheduler.stop(); } });
   shutdownModules.add({ name: "billManagementService", stop: async () => { await billManagementService.stop(); } });
-  shutdownModules.add({ name: "subscriptionAuditService", stop: async () => { await subscriptionAuditService.stop(); } });
   shutdownModules.add({ name: "consumptionLedgerListener", stop: async () => { await consumptionLedgerListener.stop(); } });
   shutdownModules.add({ name: "shoppingCompareService", stop: async () => { await shoppingCompareService.stop(); } });
   shutdownModules.add({ name: "interestWatcher", stop: async () => { await interestWatcher.stop(); } });

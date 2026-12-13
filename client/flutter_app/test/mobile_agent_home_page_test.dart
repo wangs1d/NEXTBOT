@@ -7,9 +7,6 @@ import "package:nextbot/mobile_ui/mobile_agent_home_page.dart";
 import "package:nextbot/mobile_ui/mobile_theme.dart";
 import "package:nextbot/mobile_ui/mobile_top_agent_name.dart";
 
-const AgentArchiveCounts _counts =
-    AgentArchiveCounts(soul: 3, memory: 38, profile: 5);
-
 void main() {
   setUp(() => AgentNameStore.instance.set("阿岩"));
   tearDown(() => AgentNameStore.instance.clear());
@@ -17,7 +14,7 @@ void main() {
   testWidgets("渲染名字胶囊 / 指纹筛选器 / 三张档案卡", (WidgetTester tester) async {
     await tester.pumpWidget(MaterialApp(
       theme: MobileTheme.light,
-      home: const MobileAgentHomePage(agentName: "阿岩", previewCounts: _counts),
+      home: const MobileAgentHomePage(agentName: "阿岩"),
     ));
     await tester.pumpAndSettle();
 
@@ -31,13 +28,16 @@ void main() {
     expect(find.byIcon(Icons.format_list_bulleted_rounded), findsNothing);
     expect(find.byIcon(Icons.shield_outlined), findsNothing);
 
-    // 三张档案卡，条数是注入的真实结构（3 项 / 38 条 / 5 行）。
+    // 三张档案卡仍在，但卡面条数已移除（2026-12-13 用户定：外面不看条数）。
     expect(find.text("人设"), findsOneWidget);
     expect(find.text("记忆"), findsOneWidget);
     expect(find.text("画像"), findsOneWidget);
-    expect(find.text("3"), findsOneWidget);
-    expect(find.text("38"), findsOneWidget);
-    expect(find.text("5"), findsOneWidget);
+    expect(find.text("3"), findsNothing);
+    expect(find.text("38"), findsNothing);
+    expect(find.text("5"), findsNothing);
+    expect(find.text("项"), findsNothing);
+    expect(find.text("条"), findsNothing);
+    expect(find.text("行"), findsNothing);
   });
 
   testWidgets("点名字胶囊回上一页", (WidgetTester tester) async {
@@ -51,7 +51,6 @@ void main() {
                 MaterialPageRoute<void>(
                   builder: (_) => const MobileAgentHomePage(
                     agentName: "阿岩",
-                    previewCounts: _counts,
                   ),
                 ),
               ),
@@ -81,7 +80,6 @@ void main() {
                 MaterialPageRoute<void>(
                   builder: (_) => const MobileAgentHomePage(
                     agentName: "阿岩",
-                    previewCounts: _counts,
                   ),
                 ),
               ),

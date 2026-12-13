@@ -38,6 +38,13 @@ export type PushInput = {
    */
   stableKey?: string;
   /**
+   * 这条消息在对话历史（turn WAL）里的 messageId（2026-12-13 统一消息身份）。
+   * 一条主动消息只有一个 id：WS 气泡、系统通知、WAL 历史、删除墓碑全部认它。
+   * 随透传 data 下发给客户端落泡，客户端据此与历史回填按 id 精确对上，
+   * 在哪台设备删掉它，其他设备同步时都能按同一个 id 移除。
+   */
+  messageId?: string;
+  /**
    * 仅透传写穿、不弹系统通知（2026-11-26 离线事件统一降级）。
    * 卡片原地更新 / 看板变更这类“状态同步”不该再弹一条横幅；提醒/聊天回复仍走通知。
    */
@@ -170,6 +177,8 @@ const KIND_CATEGORY: Record<string, string> = {
   // 未登记会回落 MARKETING（静默通知），用户就看不到弹窗了
   briefing: "WORK",
   push_test: "WORK",
+  // 订阅续费提醒（2026-12-13）：账单到期类的工作事项提醒，同样是未登记会静默的那一类
+  "action.subscription_renewal": "WORK",
   // 音频、视频通话 → VOIP（来电/通话邀请）
   voip: "VOIP",
   phone_call: "VOIP",
@@ -500,6 +509,8 @@ export class HuaweiPushProvider implements PushProvider {
         kind: input.kind,
         importance: input.importance,
         stableKey: input.stableKey ?? input.deliveryId,
+        // 消息身份（2026-12-13）：客户端落泡直接用 WAL 的 messageId
+        ...(input.messageId ? { messageId: input.messageId } : {}),
         ...(input.actionIntent && actionIntentJson.length <= 1500
           ? { actionIntent: input.actionIntent }
           : {}),

@@ -1,0 +1,9 @@
+{
+  "latest": "0.2.7",
+  "minVersion": "0.2.0",
+  "url": "https://login.nextbot.top/downloads/NEXTBOT.apk",
+  "notes": "聊天历史云端增量同步，多设备切换不漏消息；行程方案支持一键分享与保存；消息媒体加载更稳、图片缩略图更快；主动提醒与日程预告更自然；优化消息与检索链路稳定性",
+  "channel": "byok",
+  "sha256": "8bd3bc502869eb68c7da1be6be5345bca62ec4c80aaf62922458a506a7fca3f1",
+  "patches": {}
+}

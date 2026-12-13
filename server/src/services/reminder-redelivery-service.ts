@@ -14,6 +14,9 @@
  *
  * 保留 reminderStableMessageId：手机在线直投的消息仍需要稳定 id，客户端按
  * (sessionId, messageId) upsert 本地历史（在线直投本身只到一次，不需要补投）。
+ *
+ * 2026-12-13：对话历史统一由触发点先落库（history-landing 管线），本函数只负责
+ * 系统推送这个「通知外壳」——推送成功与否都不影响消息已经存在于聊天记录里。
  */
 
 export type ReminderPushInput = {
@@ -36,9 +39,13 @@ export type ReminderPushDeps = {
     deliveryId: string;
     /** 透传写穿本地对话的稳定 id（同一条提醒多次尝试只落一条） */
     stableKey?: string;
+    /** 这条提醒在对话历史里的 messageId，客户端落泡与删除同步都认它 */
+    messageId?: string;
     /** 触发时已 write-ahead 留痕时置 true，避免推送出口重复写 WAL */
     skipChatMirror?: boolean;
   }) => Promise<{ ok: boolean; provider?: string; reason?: string }>;
+  /** 该账号是否有手机推送通道（只用于日志与诊断；消息历史由触发点 write-ahead 负责） */
+  hasChannel?: (actorId: string) => boolean;
   now?: () => number;
 };
 
@@ -66,6 +73,7 @@ export async function pushReminderDirectly(
     deliveryId,
     // 透传写穿本地对话的稳定 id：同一条提醒只落一条（与落流那条消息同一口径）
     stableKey: reminderStableMessageId(input.taskId, input.runAt, input.preReminder),
+    messageId: reminderStableMessageId(input.taskId, input.runAt, input.preReminder),
     // 对话留痕不在这里写：提醒触发时已在同一处理点做过 write-ahead（turn WAL）。
     // 这里只是「手机不在场」的推送渠道，再写一次会留下两条 WAL 同一提醒。
     skipChatMirror: true,

@@ -44,6 +44,8 @@ export type ActorModelBinding = {
 type BindingEntry = {
   binding: ActorModelBinding;
   provider: UserByokProvider;
+  /** 视觉能力实测位（2026-12-13）：绑定校验时小图探针结论；null = 未实测（回落白名单） */
+  supportsVision: boolean | null;
 };
 
 export class ActorModelBindingStore {
@@ -55,21 +57,28 @@ export class ActorModelBindingStore {
   /**
    * 设置/更新 actor 的绑定。baseUrl 非法（SSRF 门拒绝）返回 false 且不改动
    * 现有绑定；合法时写入并落盘（客户端离线期间的主动轮次要用它）。
-   * 绑定内容未变则不重建 provider（thread 历史挂在 provider 实例上）。
+   * 绑定内容未变则不重建 provider（thread 历史挂在 provider 实例上）；
+   * supportsVision（绑定校验的小图探针实测结论，2026-12-13）随绑定写入/
+   * 更新 provider——能力位只进不退（null/undefined 不覆盖已有结论）。
    */
-  set(actorId: string, binding: ActorModelBinding): boolean {
+  set(actorId: string, binding: ActorModelBinding, supportsVision?: boolean | null): boolean {
     const baseUrl = validateByokBaseUrl(binding.baseUrl);
     if (!baseUrl) return false;
     const normalized: ActorModelBinding = { baseUrl, apiKey: binding.apiKey, model: binding.model };
     const existing = this.entries.get(actorId);
     if (existing && bindingKey(existing.binding) === bindingKey(normalized)) {
+      existing.supportsVision =
+        typeof supportsVision === "boolean" ? supportsVision : existing.supportsVision;
+      existing.provider.setVisionCapability(supportsVision);
+      saveModelKey(actorId, normalized, existing.supportsVision);
       return true;
     }
     this.entries.set(actorId, {
       binding: normalized,
-      provider: new UserByokProvider(normalized),
+      provider: new UserByokProvider({ ...normalized, supportsVision: supportsVision ?? null }),
+      supportsVision: typeof supportsVision === "boolean" ? supportsVision : null,
     });
-    saveModelKey(actorId, normalized);
+    saveModelKey(actorId, normalized, supportsVision);
     return true;
   }
 
@@ -95,10 +104,36 @@ export class ActorModelBindingStore {
     deleteModelKey(actorId);
   }
 
+  /**
+   * 该 actor 绑定的视觉能力实测位（2026-12-13）：true/false = 已实测；null = 未实测
+   * （旧落盘绑定 / 探针未出结论）。绑定未变但能力位未知时，连接层会用它触发一次
+   * 补测（随 validateModelBinding 的小图探针），测出后落仓、后续重连不再重测。
+   */
+  visionCapabilityOf(actorId: string): boolean | null {
+    this.ensureVaultLoaded();
+    return this.entries.get(actorId)?.supportsVision ?? null;
+  }
+
   /** 取该 actor 的 BYOK provider；未配置过返回 null（调用方回落运营方 provider）。 */
   get(actorId: string): ExternalChatProvider | null {
     this.ensureVaultLoaded();
     return this.entries.get(actorId)?.provider ?? null;
+  }
+
+  /**
+   * 该 actor 的原始 OpenAI 兼容接入三元组（2026-12-14 统一模型调用层内部用）。
+   * 旁路裸 SDK 调用（滚动摘要/记忆打分/读图等）必须经 unified-llm 走到这里，
+   * 不允许再用平台 env 兜底。密钥仅供服务端进程内使用，绝不外传。
+   */
+  wireConfig(actorId: string): { apiKey: string; baseURL: string; model: string } | null {
+    this.ensureVaultLoaded();
+    const entry = this.entries.get(actorId);
+    if (!entry) return null;
+    return {
+      apiKey: entry.binding.apiKey,
+      baseURL: entry.binding.baseUrl,
+      model: entry.binding.model,
+    };
   }
 
   /** 绑定状态（客户端状态角标用）：只回网关与模型，密钥永不外出。 */
@@ -141,7 +176,11 @@ export class ActorModelBindingStore {
       const baseUrl = validateByokBaseUrl(stored.baseUrl);
       if (!baseUrl) continue;
       const binding: ActorModelBinding = { baseUrl, apiKey: stored.apiKey, model: stored.model };
-      this.entries.set(stored.actorId, { binding, provider: new UserByokProvider(binding) });
+      this.entries.set(stored.actorId, {
+        binding,
+        provider: new UserByokProvider({ ...binding, supportsVision: stored.supportsVision ?? null }),
+        supportsVision: typeof stored.supportsVision === "boolean" ? stored.supportsVision : null,
+      });
     }
   }
 }

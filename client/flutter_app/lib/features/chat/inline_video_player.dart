@@ -123,6 +123,17 @@ class _AgentInlineVideoPlayerState extends State<AgentInlineVideoPlayer> {
   String? get _pageUrl => widget.data.pageUrl;
 
   @override
+  void initState() {
+    super.initState();
+    // 视频封面首帧：拿到地址就丢后台预热，滚动到本卡时封面已从磁盘命中，
+    // 不再先转一圈。URL 走 _resolveMediaUrl，与 CachedMediaImage 渲染同源。
+    final String? thumb = _thumbnailUrl;
+    if (thumb != null && thumb.isNotEmpty) {
+      MediaDiskCache.instance.warm(<String>[thumb]);
+    }
+  }
+
+  @override
   void dispose() {
     _progressTimer?.cancel();
     _controller?.dispose();

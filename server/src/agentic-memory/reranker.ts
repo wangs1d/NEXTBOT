@@ -16,17 +16,12 @@
  * 返回 null，调用方透传原序——精排是增强，绝不阻塞召回主链路。
  */
 
-import OpenAI from "openai";
-
 import {
-  getAgenticMemoryLlmModel,
   getMemoryRerankerApiKey,
   getMemoryRerankerEndpoint,
   getMemoryRerankerMode,
   getMemoryRerankerModel,
   getMemoryRerankerTimeoutMs,
-  resolveAgenticMemoryLlmBaseUrl,
-  resolveOpenAiApiKey,
   type MemoryRerankerMode,
 } from "./env.js";
 import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
@@ -55,7 +50,9 @@ export interface RerankOptions {
   mode?: MemoryRerankerMode;
   timeoutMs?: number;
   model?: string;
-  /** LLM 档客户端（测试注入 fake；生产不传，内部按 key 构造） */
+  /** 召回所属账号：LLM 档按账号绑定解析模型（api 档不依赖） */
+  actorId?: string;
+  /** LLM 档客户端（测试注入 fake；生产不传，内部按账号统一解析） */
   client?: RerankLlmClient;
 }
 
@@ -107,20 +104,17 @@ async function llmRerankScores(
   texts: string[],
   opts: RerankOptions,
 ): Promise<RerankScore[] | null> {
-  const apiKey = resolveOpenAiApiKey();
-  if (!apiKey && !opts.client) return null;
+  const { unifiedLlmClient } = await import("../external-model/unified-llm.js");
+  const resolved = opts.client ? null : unifiedLlmClient(opts.actorId);
+  if (!opts.client && !resolved) return null;
+  const model = opts.model ?? resolved?.config.model ?? "";
   const listed = texts
     .map((t, i) => `${i + 1}. ${t.length > 200 ? `${t.slice(0, 200)}…` : t}`)
     .join("\n");
   try {
-    const client =
-      opts.client ??
-      new OpenAI({ apiKey, baseURL: resolveAgenticMemoryLlmBaseUrl(), maxRetries: 1 });
+    const client = opts.client ?? resolved!.client;
     const response = await client.chat.completions.create({
-      // llm 档是 chat.completions 调用，默认必须用对话模型（AGENT_AGENTIC_MEMORY_LLM_MODEL
-      // → OPENAI_MODEL）；AGENT_MEMORY_RERANKER_MODEL 是 api 档的 rerank 模型名，
-      // 传给对话端点会被拒（每次调用都降级）
-      model: opts.model ?? getAgenticMemoryLlmModel(),
+      model,
       temperature: 0,
       // 精排走 800ms 级超时预算：deepseek-flash 默认带思考链，必须显式关掉
       //（deepseek-chat 时代无需表态，bypassChatRequestExtras 按主模型自动判定）
@@ -137,7 +131,7 @@ async function llmRerankScores(
         { role: "user", content: `Query：${query}\n\n候选记忆：\n${listed}` },
       ],
       completion: response,
-      model: opts.model ?? getAgenticMemoryLlmModel(),
+      model,
     });
     const output = response.choices?.[0]?.message?.content?.trim() ?? "";
     if (!output) return null;

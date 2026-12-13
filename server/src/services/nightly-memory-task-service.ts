@@ -21,14 +21,15 @@ import {
 import { getDailyJournalService } from "./daily-journal-service.js";
 import { getDailyDigestService } from "./daily-digest-service.js";
 import { getShortTermMemoryGatewayService } from "./short-term-memory-gateway.js";
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../external-model/resolve-provider.js";
+import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 import { UserFactStore } from "./user-fact-store.js";
-import OpenAI from "openai";
 import { mkdir } from "node:fs/promises";
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { writeJsonAtomic } from "../storage/atomic-json.js";
+import { isEvalActorId } from "../agentic-memory/eval-actor-purge.js";
 import { maybeRunSoulReflection } from "../agent/soul-store.js";
 import { auditChatCompletion } from "./llm-token-audit.js";
 import {
@@ -803,6 +804,9 @@ export class NightlyMemoryTaskService {
     const actorIds = this.getAllActorIds();
     for (const actorId of actorIds) {
       if (this.dreamingTriggeredActors.has(actorId)) continue;
+      // 测试数据不进夜间批（2026-12-02 决策）：TTL 扫描负责物理清除，
+      // 清除前的残留也不该触发梦境（每个探针访客都会白跑一轮 LLM）。
+      if (isEvalActorId(actorId)) continue;
       try {
         const state = this.awarenessCortex.observe(actorId);
         if (state?.activity === "sleeping") {
@@ -1053,7 +1057,7 @@ export class NightlyMemoryTaskService {
       for (const actorId of actorIds ?? this.getAllActorIds()) {
         const built = await this.buildNightlyTranscript(journal, actorId);
         if (!built) continue;
-        const soul = await maybeRunSoulReflection({ transcript: built.transcript });
+        const soul = await maybeRunSoulReflection({ actorId, transcript: built.transcript });
         if (soul.applied) {
           console.log(`[NightlyMemory] Soul reflection applied (${soul.reason})`);
         }
@@ -1626,7 +1630,6 @@ export class NightlyMemoryTaskService {
     const appliedCounts = new Map<string, number>();
     const journal = getDailyJournalService();
     if (!journal || !this.memorySync) return appliedCounts;
-    const llm = resolvePrimaryLlmClientConfig();
 
     const metrics: NonNullable<NightlySleepAgentReport["extraction"]> = {
       llmCalls: 0,
@@ -1664,10 +1667,12 @@ export class NightlyMemoryTaskService {
         }
 
         let facts: NightlyExtractedFact[] = [];
-        if (llm) {
+        // 模型按账号解析：夜间巩固也用用户自己的绑定（无绑定 → 走确定性事实兜底）。
+        const resolved = unifiedLlmClient(actorId);
+        if (resolved) {
           // M2：夜间唯一一次结构化 LLM 调用（facts + conflicts + themes 合并输出，
           // 每条带 evidence 行号；非法/无证据 op 丢弃）。
-          const ops = await this.extractNightlyOps(llm, built.transcript);
+          const ops = await this.extractNightlyOps(resolved, built.transcript);
           metrics.llmCalls += 1;
           metrics.rejectedOps += ops.rejected;
           metrics.themes += ops.themes;
@@ -1900,7 +1905,7 @@ export class NightlyMemoryTaskService {
    * 确定性压缩（最多 120 行 / 12k 字符），只有超长且仍有高信号时才允许补调一次。
    */
   private async extractNightlyOps(
-    llm: { apiKey: string; baseURL?: string; model?: string },
+    resolved: NonNullable<ReturnType<typeof unifiedLlmClient>>,
     transcript: string,
   ):
     Promise<{
@@ -1910,9 +1915,8 @@ export class NightlyMemoryTaskService {
       rejected: number;
     }> {
     const empty = { facts: [], conflicts: [], themes: 0, rejected: 0 };
-    const openai = new OpenAI({ apiKey: llm.apiKey, baseURL: llm.baseURL, maxRetries: 1 });
-    const model =
-      process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "deepseek-chat";
+    const { client: openai, config: llmConfig } = resolved;
+    const model = llmConfig.model;
     const lines = transcript.split("\n");
     const numbered = lines.map((line, i) => `#${i + 1} ${line}`).join("\n").slice(0, 12_000);
     const maxEvidenceId = lines.length;

@@ -86,7 +86,9 @@ test("闸关：注册（mode=register）新号 200 / 老号 409", async () => {
     },
   });
   assert.equal(first.statusCode, 200);
-  assert.equal(first.json().account.displayName, "老用户");
+  // 2026-12-13：注册填的名字是「用户称呼」，不进 Agent 的 displayName
+  assert.equal(first.json().account.userAlias, "老用户");
+  assert.equal(first.json().account.displayName, "");
 
   const again = await app.inject({
     method: "POST",

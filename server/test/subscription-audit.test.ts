@@ -4,7 +4,8 @@
 //  3. 确认候选 → confirmed；手动登记新订阅
 //  4. 更新操作：used（使用率）/ cancel / ignore / reactivate / set_renewal
 //  5. 盘点摘要：月成本折算 + 低使用率名单 + 候选段
-//  6. 续费提醒：nextRenewalDate 前 3 天触发，同一续费日单次
+//  6. 台账写入钩子：任何一处写入都通知装配层（续费提醒已改由 SubscriptionSensor
+//     事件驱动接管，见 subscription-renewal.test.ts）
 //  7. 月报集成：ConsumptionLedgerListener 月报末尾追加订阅盘点段
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -221,40 +222,65 @@ test("buildAuditSummary：月成本 + 低使用率 + 候选段", async () => {
   assert.equal(empty, "");
 });
 
-test("runDailyScan：续费日前 3 天提醒，同一续费日单次", async () => {
+test("台账写入钩子：确认/更新/删除都通知装配层；钩子抛错不影响写入", async () => {
   const { dir, audit } = await makeFixture();
-  await audit.confirmSubscription(ACTOR, {
-    merchant: "Netflix",
-    amount: 45,
-    periodDays: 30,
-    nextRenewalDate: "2026-09-05", // 距 NOW 2 天
-  });
-  await audit.confirmSubscription(ACTOR, {
-    merchant: "iCloud",
-    amount: 6,
-    periodDays: 30,
-    nextRenewalDate: "2026-10-01", // 不在窗口内
-  });
+  try {
+    const events: string[] = [];
+    audit.setChangeHandler(() => events.push("changed"));
 
-  const reminders: string[] = [];
-  const auditWithCb = new SubscriptionAuditService({
-    financeDeepService: {
-      listActorIds: () => [ACTOR],
-      getDataRoot: () => dir,
-    } as unknown as FinanceDeepService,
-    now,
-    onRenewalReminder: (actorId, message) => {
-      reminders.push(`${actorId}: ${message}`);
-    },
-  });
-  await auditWithCb.runDailyScan();
-  assert.equal(reminders.length, 1);
-  assert.ok(reminders[0].includes("Netflix"));
-  assert.ok(!reminders[0].includes("iCloud"));
+    const record = await audit.confirmSubscription(ACTOR, {
+      merchant: "Netflix",
+      amount: 45,
+      periodDays: 30,
+      nextRenewalDate: "2026-09-05",
+    });
+    assert.ok(record);
+    await audit.updateSubscription(ACTOR, { subscriptionId: record.id, action: "used" });
+    await audit.removeSubscription(ACTOR, record.id);
+    assert.deepEqual(events, ["changed", "changed", "changed"]);
 
-  // 同一天再扫：不重复提醒
-  await auditWithCb.runDailyScan();
-  assert.equal(reminders.length, 1);
+    // 钩子自身出错：台账照常落盘，主链路不受影响
+    const noisy: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => noisy.push(String(args[0]));
+    try {
+      audit.setChangeHandler(() => {
+        throw new Error("hook boom");
+      });
+      const again = await audit.confirmSubscription(ACTOR, {
+        merchant: "iCloud",
+        amount: 6,
+        periodDays: 30,
+      });
+      assert.ok(again, "钩子抛错也要写入成功");
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal((await audit.listSubscriptions(ACTOR, ["confirmed"])).length, 1);
+    assert.ok(noisy.some((line) => line.includes("change handler failed")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("findConfirmed：按 id 取已确认订阅；退订后或跨账号查不到", async () => {
+  const { dir, audit } = await makeFixture();
+  try {
+    const record = await audit.confirmSubscription(ACTOR, {
+      merchant: "Netflix",
+      amount: 45,
+      periodDays: 30,
+    });
+    assert.ok(record);
+    assert.equal((await audit.findConfirmed(ACTOR, record.id))?.merchant, "Netflix");
+    assert.equal(await audit.findConfirmed("someone-else", record.id), null);
+    assert.equal(await audit.findConfirmed(ACTOR, ""), null);
+
+    await audit.updateSubscription(ACTOR, { subscriptionId: record.id, action: "cancel" });
+    assert.equal(await audit.findConfirmed(ACTOR, record.id), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("月报集成：ConsumptionLedgerListener 月报末尾追加订阅盘点段", async () => {
@@ -480,4 +506,88 @@ test("removeSubscription：删过的商户不会被账本规律扫描重新识�
   const fresh = new SubscriptionAuditService({ financeDeepService: finance, now });
   assert.equal(await fresh.isMerchantDeleted(ACTOR, "B站大会员"), true);
   assert.equal(await fresh.refreshCandidates(ACTOR), 0);
+});
+
+test("recordDiscoveredCandidate：邮箱/短信后台自动发现只记疑似，确认后才计入台账", async () => {
+  const { finance, audit } = await makeFixture();
+
+  // ① 自动发现 → candidate（不提醒、不计月成本）
+  const found = await audit.recordDiscoveredCandidate(ACTOR, {
+    merchant: "爱奇艺 黄金VIP",
+    amount: 25,
+    periodDays: 30,
+    source: "email",
+    lastChargedAt: "2026-09-01",
+    note: "邮箱自动识别",
+  });
+  assert.equal(found?.status, "candidate");
+  assert.equal(found?.source, "email");
+  assert.equal(found?.evidence?.origin, "email");
+  assert.equal(found?.evidence?.occurrences, 1);
+  assert.equal((await audit.listSubscriptions(ACTOR, ["confirmed"])).length, 0, "没确认就不进台账");
+  const summary = await audit.buildAuditSummary(ACTOR);
+  assert.match(summary, /确认 0 个/, "月成本只算已确认的");
+  assert.match(summary, /另有 1 个疑似订阅待确认/, "候选只出现在待确认里");
+  assert.match(summary, /邮箱收据自动发现/, "证据描述按来源说，不冒称规律期数");
+  assert.doesNotMatch(summary, /近 1 期规律扣款/, "1 期谈不上规律");
+
+  // ② 同一笔扣款的另一渠道（短信晚一天）→ 不重复累加期数，只补来源
+  const same = await audit.recordDiscoveredCandidate(ACTOR, {
+    merchant: "爱奇艺",
+    amount: 25,
+    periodDays: 30,
+    source: "phone",
+    lastChargedAt: "2026-09-02",
+  });
+  assert.equal(same?.id, found?.id, "同一家沿用同一条候选");
+  assert.equal(same?.evidence?.occurrences, 1, "同一期扣款不重复计数");
+  assert.equal(same?.lastChargedAt, "2026-09-02", "取更晚的扣款日");
+  assert.equal((await audit.listSubscriptions(ACTOR)).length, 1);
+
+  // ③ 下一期又扣了 → 期数 +1
+  await audit.recordDiscoveredCandidate(ACTOR, {
+    merchant: "爱奇艺",
+    amount: 25,
+    periodDays: 30,
+    source: "email",
+    lastChargedAt: "2026-10-01",
+  });
+  assert.equal((await audit.listSubscriptions(ACTOR))[0].evidence?.occurrences, 2);
+
+  // ④ 用户确认 → confirmed，之后自动发现不再改动它
+  const confirmed = await audit.confirmSubscription(ACTOR, { subscriptionId: found!.id });
+  assert.equal(confirmed?.status, "confirmed");
+  const blocked = await audit.recordDiscoveredCandidate(ACTOR, {
+    merchant: "爱奇艺",
+    amount: 30,
+    periodDays: 30,
+    source: "phone",
+    lastChargedAt: "2026-11-01",
+  });
+  assert.equal(blocked, null, "已确认的不被自动发现改回去");
+  assert.equal((await audit.listSubscriptions(ACTOR, ["confirmed"]))[0].amount, 25);
+
+  // ⑤ 用户删过的商户 → 不再冒出来（墓碑）
+  await audit.removeSubscription(ACTOR, confirmed!.id);
+  assert.equal(
+    await audit.recordDiscoveredCandidate(ACTOR, {
+      merchant: "爱奇艺",
+      amount: 25,
+      periodDays: 30,
+      source: "email",
+      lastChargedAt: "2026-11-01",
+    }),
+    null,
+    "删过的商户不再被自动发现拉回台账",
+  );
+
+  // ⑥ 金额/周期没识别出来 → 不生成候选（算不出月成本）
+  assert.equal(
+    await audit.recordDiscoveredCandidate(ACTOR, { merchant: "某网盘", amount: 0, periodDays: 30 }),
+    null,
+  );
+
+  // ⑦ 落盘：新实例照样只看到候选，看不到被确认过的状态
+  const fresh = new SubscriptionAuditService({ financeDeepService: finance, now });
+  assert.equal((await fresh.listSubscriptions(ACTOR)).length, 0);
 });

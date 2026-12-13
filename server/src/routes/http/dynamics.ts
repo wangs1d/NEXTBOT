@@ -37,6 +37,11 @@ import {
 } from "../../services/subscription-audit-service.js";
 import { parsePaymentCsv } from "../../services/subscription-csv-parser.js";
 import {
+  recognizeSubscriptionsFromScreenshot,
+  SCREENSHOT_MAX_BASE64,
+} from "../../services/subscription-screenshot.js";
+import type { SubscriptionVisionExtract } from "../../services/subscription-screenshot.js";
+import {
   decodeBillFileBytes,
   parseBillStatement,
 } from "../../services/finance-bill-file-parser.js";
@@ -48,6 +53,29 @@ import type {
   SubscriptionUpdateInput,
 } from "../../services/subscription-audit-service.js";
 import type { SourceStore } from "../../proactivity/source-store.js";
+import type { ParcelTrackingService } from "../../services/parcel-tracking/parcel-tracking-service.js";
+import type { ParcelTrackingRecord } from "../../services/parcel-tracking/parcel-record.js";
+import type { ParcelStatus } from "../../services/parcel-tracking/parcel-status.js";
+
+/**
+ * 动态页「快递/物流」的排序权重（越小越靠前，2026-12-13）：
+ * 待取件（要你去做事）> 派送中 > 异常 > 退回 > 运输中/揽收 > 待揽收 > 已签收 > 已取件。
+ */
+const PARCEL_STATUS_RANK: Record<ParcelStatus, number> = {
+  awaiting_pickup: 0,
+  out_for_delivery: 1,
+  exception: 2,
+  returned: 3,
+  in_transit: 4,
+  collected: 4,
+  pending: 5,
+  delivered: 6,
+};
+
+function parcelRank(r: ParcelTrackingRecord): number {
+  if (r.pickedUpAt) return 7;
+  return PARCEL_STATUS_RANK[r.status] ?? 5;
+}
 
 /** 账单明细条数上限：与列表 limit（快递/邮件轮播用的 8 条）解耦，明细页要「整月全部」 */
 const BILL_DETAIL_LIMIT = 50;
@@ -153,12 +181,14 @@ async function buildSubscriptionSection(
       latestBatch = { batchId: r.batchId, count };
     }
   }
-  // 疑似订阅（邮箱/账单规律检测出的 candidate）：确认弹窗的数据源。
-  // 识别证据带上（连续期数），客户端据期数决定默认勾选与否。
+  // 疑似订阅（账本规律检测 / 邮箱收据 / 手机短信后台自动发现出的 candidate）：
+  // 确认弹窗的数据源，用户确认后才计入台账。识别证据带上：连续期数 + 来源，
+  // 客户端据期数决定默认勾选、据来源换文案（「识别自 1 期规律扣款」说不通）。
   const candidates = (await audit.listSubscriptions(actorId, ["candidate"])).map(
     (r) => ({
       ...pickSubscription(r),
       occurrences: r.evidence?.occurrences ?? 0,
+      origin: r.evidence?.origin ?? "ledger",
     }),
   );
   return {
@@ -174,6 +204,16 @@ async function buildSubscriptionSection(
 
 export interface DynamicsRouteDeps {
   billParcelLedger?: BillParcelLedger | null;
+  /**
+   * 快递追踪（2026-12-13）：`parcels.tracked[]` 与「已取件」路由的数据源。
+   * 未注入 = tracked 为空、提示未启用（旧装配/单测不受影响）。
+   */
+  parcelTracking?: ParcelTrackingService | null;
+  /**
+   * 唤醒快递扫描器（打开动态页时顺手刷新「已超过间隔」的运单）。
+   * 生产 = sensorKernel.wake("parcel_tracking")。不注入 = 不刷新，只读已落盘数据。
+   */
+  wakeParcelTracking?: (() => void) | null;
   /** 跨源采集库（mail 流要事；未注入时 mail 区块为空） */
   sourceStore?: SourceStore | null;
   /** 订阅台账（月报订阅段 + 动态页订阅卡/管理页的数据源；未注入时该区块为空） */
@@ -210,6 +250,11 @@ export interface DynamicsRouteDeps {
       error?: string;
     }>;
   } | null;
+  /**
+   * 订阅截图识别用的视觉模型（装配层用 createIngestVisionExtract 造，与数据入口共用）。
+   * 未注入 = 没有可用的视觉模型，recognize 返回 503，客户端如实提示。
+   */
+  subscriptionVisionExtract?: SubscriptionVisionExtract | null;
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -343,7 +388,7 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
     const limit = clampInt(query.limit, 8, 1, 50);
     const now = Date.now();
 
-    // —— 账单 / 快递（同一台账，summary 内已按窗口聚合）——
+    // 账单 / 快递（同一台账，summary 内已按窗口聚合）——
     const ledger = deps.billParcelLedger;
     const summary = ledger ? ledger.summary({ actorId, days }) : null;
     let parcelEntries: BillParcelEntry[] = [];
@@ -358,6 +403,31 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         return true;
       }).slice(0, limit);
     }
+
+    // —— 追踪中的运单（2026-12-13）：动态页「快递/物流」页的数据源 ——
+    // 只读已落盘的记录（这一跳不现打快递接口：打开页面不该拖慢响应，也不该烧
+    // 每日查询额度）。手机端打开本页时另行调 wakeParcelTracking()，由扫描器按
+    // 「到期才查」的口径顺手刷新。
+    // 排序：待取件 > 派送中 > 异常 > 运输中/揽收 > 待揽收 > 已签收/退回；
+    // 已取件的排最后（仍是历史，但不再是「等你去做的事」）。
+    const trackedRecords = deps.parcelTracking?.list(actorId) ?? [];
+    // 打开动态页 = 一个「人现在在看快递」的事件：唤醒扫描器，让它按「到期才查」
+    // 的口径顺手刷新（已经过了间隔的运单当场查一次；没到期的不会多打接口）。
+    // 唤醒是异步采集，本次响应不等它——页面先出数据，状态变化到了再经 WS 推送刷新。
+    if (trackedRecords.length > 0) {
+      try {
+        deps.wakeParcelTracking?.();
+      } catch {
+        /* 唤醒失败不影响读 */
+      }
+    }
+    const trackedParcels = trackedRecords
+      .slice()
+      .sort((a, b) => parcelRank(a) - parcelRank(b) || b.statusChangedAt - a.statusChangedAt)
+      .map((r) => ({
+        ...deps.parcelTracking!.toView(r),
+        pickedUpAt: r.pickedUpAt ? new Date(r.pickedUpAt).toISOString() : null,
+      }));
 
     // —— 提醒 / 足迹 ——（已删：提醒归日程页，动态页不再承载）
 
@@ -463,8 +533,16 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         byCarrier: summary?.parcels.byCarrier ?? [],
         latestPickup: summary?.parcels.latestPickup ?? null,
         recent: parcelEntries,
-      },
-      mail: {
+        // 追踪中的运单（2026-12-13）：动态页「快递/物流」页的数据源。
+        // 已按 requireActor 裁决的 actorId 过滤（服务层读路径再核对一遍归属）。
+        // 没有调过追踪服务的运单不在里面——那是台账 recent 的职责。
+        tracked: trackedParcels,
+        // 追踪是否可用（未配置数据源时前端如实提示，而不是显示一片空白）
+        tracking: {
+          enabled: deps.parcelTracking?.enabled === true,
+          provider: deps.parcelTracking?.providerName ?? null,
+        },
+      },      mail: {
         recent: mailSignals
           .filter((s) => (s as Record<string, unknown>).salience !== "low")
           .filter((s) => !isOtpSignal(s as Record<string, unknown>))
@@ -556,6 +634,44 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         amount: t.amount,
       }));
   }
+
+  /**
+   * 快递「已取件」（2026-12-13）：动态页卡片上的按钮。
+   *
+   * 与通知栏「已取件」执行器同一套落点：追踪记录标 pickedUpAt（终止扫描、不再提醒），
+   * 并顺手把台账里同单号的条目划掉（动态页「待取件」计数随之下降）。
+   * 归属由 requireActor 裁决：不属于本人的单号一律 403，不回「找不到」以外的信息。
+   */
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/parcels/picked",
+    async (request, reply) => {
+      const tracking = deps.parcelTracking;
+      if (!tracking) return reply.code(503).send({ ok: false, error: "快递追踪未启用" });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
+      const b = request.body as Record<string, unknown> | undefined;
+      const trackingNo = String(b?.trackingNo ?? b?.tracking_no ?? "").trim();
+      if (!trackingNo) return reply.code(400).send({ ok: false, error: "trackingNo 必填" });
+      const record = tracking.markPickedUp(actorId, trackingNo);
+      if (!record) {
+        // 归属不符与不存在返回同一个 403：不泄露「别人有这个单号」
+        return reply.code(403).send({ ok: false, error: "这个快递不在你的追踪列表里" });
+      }
+      // 台账同单号条目一并划掉（失败不影响追踪主结果）
+      try {
+        const ledger = deps.billParcelLedger;
+        const no = record.trackingNo.toUpperCase();
+        for (const e of ledger?.list({ category: "parcel", actorId, limit: 50 }) ?? []) {
+          if (e.trackingNo && e.trackingNo.toUpperCase() === no && !e.resolvedAt) {
+            ledger?.resolve(e.id, actorId);
+          }
+        }
+      } catch {
+        /* 台账回写失败忽略 */
+      }
+      return { ok: true, parcel: tracking.toView(record) };
+    },
+  );
 
   app.post<{ Body: Record<string, unknown> }>(
     "/api/dynamics/bills/parse-csv",
@@ -652,7 +768,9 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
   // GET    /api/dynamics/subscriptions            管理页轻量取数（不拉整包动态）
   // POST   /api/dynamics/subscriptions            手动添加一条
   // POST   /api/dynamics/subscriptions/update     状态操作（退订/忽略/恢复/改续费日/备注）
-  // POST   /api/dynamics/subscriptions/import     批量入库（CSV 解析结果）
+  // POST   /api/dynamics/subscriptions/import     批量入库（CSV 解析 / 截图识别的确认结果）
+  // POST   /api/dynamics/subscriptions/parse-csv  账单文件 → 规律扣款建议（只解析不落库）
+  // POST   /api/dynamics/subscriptions/recognize  截图 → 订阅清单（只识别不落库）
   // POST   /api/dynamics/subscriptions/scan-mail  扫描绑定邮箱自动发现订阅（2026-12-08）
   // POST   /api/dynamics/subscriptions/scan-phone 扫描手机本机会员短信自动发现（2026-12-08）
   // POST   /api/dynamics/subscriptions/batch/undo 整批撤销最近导入
@@ -775,7 +893,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       const a = audit();
       if (!a) return reply.code(503).send({ ok: false, error: "订阅台账未启用" });
       const b = request.body;
-      const source = b?.source === "email" || b?.source === "csv" ? b.source : "csv";
+      const source =
+        b?.source === "email" || b?.source === "screenshot" ? b.source : "csv";
       const rawItems = Array.isArray(b?.items) ? (b.items as unknown[]) : [];
       if (rawItems.length === 0) {
         return reply.code(400).send({ ok: false, error: "items 为空" });
@@ -803,6 +922,56 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         skipped: rawItems.length - items.length + result.skipped,
         records: result.records.map(pickSubscription),
       };
+    },
+  );
+
+  /**
+   * 截图识别（2026-12-13）：用户截一张「自动续费 / 免密支付」页面的图 → 视觉模型抽出
+   * 订阅清单 → 客户端确认弹层勾选 → 走 /import 入库（source=screenshot）。
+   * 这里只识别不落库：模型可能看错，最后一道确认留给人。
+   * 没有可用视觉模型时 503 并带 code，客户端据此说清「读不了图」而不是笼统失败。
+   */
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/subscriptions/recognize",
+    async (request, reply) => {
+      const vision = deps.subscriptionVisionExtract;
+      const b = request.body;
+      const base64 = String(b?.base64 ?? "").trim();
+      if (!base64) return reply.code(400).send({ ok: false, error: "base64 必填" });
+      if (base64.length > SCREENSHOT_MAX_BASE64) {
+        return reply.code(400).send({ ok: false, error: "截图过大（≤5MB）" });
+      }
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
+      if (!vision) {
+        return reply
+          .code(503)
+          .send({ ok: false, code: "vision_model_unavailable", error: "当前没有可用的视觉模型，读不了截图" });
+      }
+      let mimeType = String(b?.mimeType ?? "").trim().toLowerCase();
+      const filename = String(b?.filename ?? "").toLowerCase();
+      if (!mimeType) {
+        // 客户端没报类型时按扩展名补；视觉接口需要正确的 data URL 前缀
+        mimeType = filename.endsWith(".png")
+          ? "image/png"
+          : filename.endsWith(".webp")
+            ? "image/webp"
+            : filename.endsWith(".gif")
+              ? "image/gif"
+              : "image/jpeg";
+      }
+      try {
+        const { items } = await recognizeSubscriptionsFromScreenshot({
+          imageBase64: base64,
+          mimeType,
+          visionExtract: vision,
+          actorId,
+        });
+        return { ok: true, items, count: items.length };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return reply.code(422).send({ ok: false, error: `截图识别失败：${message}` });
+      }
     },
   );
 

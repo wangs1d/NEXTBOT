@@ -18,25 +18,46 @@ const VALID_STAGES: ReadonlySet<string> = new Set<OnboardingStage>([
   "done",
 ]);
 
-type StoredState = { stage: OnboardingStage; at: string };
+type StoredState = {
+  stage: OnboardingStage;
+  at: string;
+  /**
+   * 开场白（问候 + 取名一问）真正送达设备的时刻（2026-12-13）。
+   * 只有送达才写：此前状态先落 awaiting 再推送，推送失败（账号还没注册、
+   * 设备类未连上）时占位仍在，后来每次 session.init 都被「已有阶段」挡回，
+   * 开场白永远不会补发——用户既没被问到名字，首句问候还会被当成名字。
+   */
+  introSentAt?: string;
+};
 
-/** 读引导阶段；KV 缺失/损坏视为「从未开始」。 */
-export function readOnboardingStage(
+/** 读完整引导状态（阶段 + 开场白送达时间）；缺失/损坏返回 null。 */
+export function readOnboardingState(
   sync: AgentMemorySyncService,
   actorId: string,
-): OnboardingStage | null {
+): StoredState | null {
   try {
     const raw = sync.getSnapshot(actorId, [ONBOARDING_STATE_KV_KEY]).entries[
       ONBOARDING_STATE_KV_KEY
     ];
     if (typeof raw !== "string" || !raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredState>;
-    return parsed?.stage && VALID_STAGES.has(parsed.stage)
-      ? (parsed.stage as OnboardingStage)
-      : null;
+    if (!parsed?.stage || !VALID_STAGES.has(parsed.stage)) return null;
+    return {
+      stage: parsed.stage as OnboardingStage,
+      at: typeof parsed.at === "string" ? parsed.at : "",
+      ...(typeof parsed.introSentAt === "string" ? { introSentAt: parsed.introSentAt } : {}),
+    };
   } catch {
     return null;
   }
+}
+
+/** 读引导阶段；KV 缺失/损坏视为「从未开始」。 */
+export function readOnboardingStage(
+  sync: AgentMemorySyncService,
+  actorId: string,
+): OnboardingStage | null {
+  return readOnboardingState(sync, actorId)?.stage ?? null;
 }
 
 /** 写引导阶段（now 注入，禁 Date.now()/无参 new Date()）。 */
@@ -47,6 +68,20 @@ export async function writeOnboardingStage(
   now: () => number,
 ): Promise<void> {
   const value: StoredState = { stage, at: new Date(now()).toISOString() };
+  await sync.setEntryAndWait(actorId, ONBOARDING_STATE_KV_KEY, JSON.stringify(value));
+}
+
+/** 写完整引导状态（保留 introSentAt 等附加位）。 */
+export async function writeOnboardingState(
+  sync: AgentMemorySyncService,
+  actorId: string,
+  state: { stage: OnboardingStage; at?: string; introSentAt?: string },
+): Promise<void> {
+  const value: StoredState = {
+    stage: state.stage,
+    at: state.at ?? new Date().toISOString(),
+    ...(state.introSentAt ? { introSentAt: state.introSentAt } : {}),
+  };
   await sync.setEntryAndWait(actorId, ONBOARDING_STATE_KV_KEY, JSON.stringify(value));
 }
 
@@ -108,6 +143,12 @@ function cleanName(raw: string, maxLen: number): string | null {
 }
 
 const NAME_CHARS = "[^\\s，,。！!？?；;、：:（）()]+";
+/**
+ * 问候/招呼语黑名单（2026-12-13）：短句兜底曾把首句「你好」当成人名，
+ * 新账号的 Agent 因此被改名成「你好」。问候语永远不是名字（不论给用户还是给 Agent）。
+ */
+const GREETING_RE =
+  /^(?:你|您)?(?:好|好啊|您好|哈喽|哈啰|嗨|喂|hello|hi|hey|在吗|在么|在不在|有人吗|在|早上好|早安|中午好|下午好|晚上好|晚安|早|yo)[啊呀吗呢吧哦哈~！!。，,.?？]*$/iu;
 const ALIAS_RE = new RegExp(
   `(?:叫我|称呼我|喊我|我叫|我是|我的名字(?:叫|是)|名字(?:叫|是))\\s*(?:叫|是|为)?\\s*(${NAME_CHARS})`,
   "u",
@@ -125,8 +166,8 @@ export function extractUserAlias(text: string): string | null {
     const value = cleanName(m[1], 12);
     if (value) return value;
   }
-  // 用户直接丢一个短名字过来（「阿哲」）也认；含疑问/任务词一律不认。
-  if (trimmed.length <= 12 && !/[。！？!?；;，,、\n]/.test(trimmed)) {
+  // 用户直接丢一个短名字过来（「阿哲」）也认；问候语/疑问/任务词一律不认。
+  if (trimmed.length <= 12 && !/[。！？!?；;，,、\n]/.test(trimmed) && !GREETING_RE.test(trimmed)) {
     return cleanName(trimmed, 12);
   }
   return null;
@@ -144,6 +185,9 @@ export function extractAgentName(text: string): string | null {
     // 「叫我X」是明确的自我称呼句式（新流程下用户在等取名阶段报称呼很常见），
     // 绝不能当短名字兜底成 agent 名。
     if (ALIAS_RE.test(trimmed)) return null;
+    // 问候语（你好 / 嗨 / 在吗 / hi）也不是名字：2026-12-13 新账号首句
+    // 「你好」被兜底成 Agent 名，从此叫「你好」。
+    if (GREETING_RE.test(trimmed)) return null;
     return cleanName(trimmed, 24);
   }
   return null;
@@ -177,7 +221,7 @@ export function onboardingTurnHint(
   }
   const alias = userAliasOf(actorId);
   return [
-    "【初次见面·引导中】开场白已发出，正在等用户给你取名。",
+    "【初次见面·引导中】已经问过用户想给你取什么名字，正在等用户给你取名。",
     alias ? `用户名称是「${alias}」（注册时登记的称呼）。` : "",
     "取名卡会同时出现在回复下方，正文里顺口提一句就行，不必罗列候选名。",
     "先照常回应用户这句，不要自己给自己取名，也不要再介绍能力。",

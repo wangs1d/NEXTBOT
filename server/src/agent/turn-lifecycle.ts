@@ -17,7 +17,6 @@ import { getConversationTimelineService } from "../services/conversation-timelin
 import {
   isNotesChatSessionId,
   isIncognitoChatSessionId,
-  isSideChatSessionId,
 } from "./master-chat-session.js";
 import type { ShortTermMemoryGatewayService } from "../services/short-term-memory-gateway.js";
 import { getMemoryConsolidationService } from "../services/memory-consolidation-service.js";
@@ -256,14 +255,15 @@ export class TurnLifecycle {
       const walContext: "main" | "notes" = isNotesChatSessionId(input.sessionId)
         ? "notes"
         : "main";
-      if (
-        !isSideChatSessionId(input.sessionId) &&
-        input.userText.trim().length > 0
-      ) {
+      const threadId = input.sessionId?.trim() || input.actorId;
+      if (input.userText.trim().length > 0) {
+        // 入口行通常已由 WS 入口写入；这里只回填/补行（统一消息日志，
+        // 主会话 / 旁聊 / 笔记共用同一写入路径，不再按线程类型跳过）。
         void getTurnWalService()
-          .append({
+          .appendOrUpdateAssistant({
             ts: new Date().toISOString(),
             actorId: input.actorId,
+            threadId,
             userText: input.userText,
             assistantText: "",
             highSignal: false,
@@ -282,23 +282,21 @@ export class TurnLifecycle {
     const ts = new Date().toISOString();
     const memContext: "main" | "notes" = isNotesChatSessionId(input.sessionId) ? "notes" : "main";
 
-    // 旁聊是独立线程（2026-11-07）：不写主会话 WAL——否则 `full=1` 历史回填
-    // 会把旁聊内容合并进主会话气泡，直接破坏「主会话不被覆盖」的承诺。
-    // 旁聊正文仍由 chat-thread-store 的 `side:<actor>:<id>` 线程持久化。
-    if (!isSideChatSessionId(input.sessionId)) {
-      void getTurnWalService()
-        .append({
-          ts,
-          actorId: input.actorId,
-          userText: input.userText,
-          assistantText: full,
-          highSignal: signal.isHighSignal,
-          messageId: input.messageId,
-          planExecuteUsed: input.planExecuteUsed,
-          context: memContext,
-        })
-        .catch(() => {});
-    }
+    // 统一消息日志（2026-12-14）：旁聊 / 笔记也落同一份 per-actor 日志，行上带
+    // threadId 做线程隔离；接入时写入的图片 URL 由出口 replace 回填，不受影响。
+    void getTurnWalService()
+      .appendOrUpdateAssistant({
+        ts,
+        actorId: input.actorId,
+        threadId: input.sessionId?.trim() || input.actorId,
+        userText: input.userText,
+        assistantText: full,
+        highSignal: signal.isHighSignal,
+        messageId: input.messageId,
+        planExecuteUsed: input.planExecuteUsed,
+        context: memContext,
+      })
+      .catch(() => {});
 
     // 事件记忆（L0）：与 WAL 同源、同一写点，失败静默；隐身/临时 actor 不写。
     // 返回的事件 id 作为本轮记忆候选的来源标识（LTM 条目带 event_time/source_event_id）。

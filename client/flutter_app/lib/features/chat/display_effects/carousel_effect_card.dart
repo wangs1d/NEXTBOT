@@ -27,6 +27,7 @@ class CarouselEffectCard extends StatefulWidget {
 class _CarouselEffectCardState extends State<CarouselEffectCard> {
   final PageController _controller = PageController(viewportFraction: 0.74);
   int _page = 0;
+  bool _warmed = false;
 
   @override
   void dispose() {
@@ -58,6 +59,14 @@ class _CarouselEffectCardState extends State<CarouselEffectCard> {
     }
 
     final List<String> gallery = photos.map((p) => p.url).toList();
+    // 轮播是多图 PageView：横滑到下一张才现下会卡。解析出全组后一次性
+    // 预热（后台 4 路、静默容错），滑到时已从磁盘命中。URL 与渲染同源
+    // （resolveItemPreviewUrl 的产物），不做二次拼接，避免缓存键漂移。
+    // 只在首次（_page==0 且未预热过）发一次，避免 build 重建重复入队。
+    if (!_warmed) {
+      _warmed = true;
+      MediaDiskCache.instance.warm(gallery);
+    }
 
     return EffectCardShell(
       cs: widget.cs,

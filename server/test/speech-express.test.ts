@@ -230,11 +230,11 @@ test("装配确定性：同输入同字节（prefix cache 友好），档位只�
   assert.equal(strip(light), strip(full), "非指令块跨档共享");
 });
 
-test("buildSystemPrompt: full 档带先查证指令；speakRaw 直通调用方任务文本", async () => {
+test("buildSystemPrompt: full 档字数约束；speakRaw 直通调用方任务文本", async () => {
   const chat = mockChat("好的短句");
   const hub = makeHub(chat);
   const full = await hub.buildSystemPrompt({ sessionId: "u1", kind: "away_return", tier: "full" });
-  assert.ok(full.includes("调用工具"), "full 档允许先做事");
+  assert.ok(full.includes("不超过 30 字"), "full 档保留说出口部分的字数约束");
 
   const raw = await hub.speakRaw({
     kind: "evening_digest",

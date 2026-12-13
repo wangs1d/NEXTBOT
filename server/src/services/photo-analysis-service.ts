@@ -4,8 +4,8 @@ import OpenAI from "openai";
 
 import type { ImageAsset, PictureKit } from "@nextbot/picture";
 
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../external-model/resolve-provider.js";
-import { modelSupportsVision } from "../external-model/vision-support.js";
+import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 import { auditChatCompletion } from "./llm-token-audit.js";
 
 function nowIso(): string {
@@ -120,13 +120,18 @@ export type PhotoAnalyzeFn = (
   timeoutMs: number,
 ) => Promise<Array<PhotoAnalysisItem | null>>;
 
-/** 默认 VLM 批量看图实现（与主对话同源 provider） */
-function defaultAnalyzeFn(images: string[], timeoutMs: number): Promise<Array<PhotoAnalysisItem | null>> {
+/** 默认 VLM 批量看图实现（模型按照片所属账号解析） */
+function defaultAnalyzeFn(
+  images: string[],
+  timeoutMs: number,
+  actorId?: string,
+): Promise<Array<PhotoAnalysisItem | null>> {
   return (async () => {
-    const cfg = resolvePrimaryLlmClientConfig();
-    if (!cfg || !cfg.model || !modelSupportsVision(cfg.model)) {
+    const resolved = unifiedLlmClient(actorId);
+    if (!resolved || !resolved.config.model || !resolved.config.visionSupported) {
       throw new Error("主模型不支持视觉或未配置");
     }
+    const cfg = resolved.config;
     const client = new OpenAI({
       apiKey: cfg.apiKey,
       baseURL: cfg.baseURL,
@@ -181,6 +186,8 @@ function defaultAnalyzeFn(images: string[], timeoutMs: number): Promise<Array<Ph
 export async function analyzePendingPhotos(
   pictureKit: PictureKit,
   opts: {
+    /** 照片所属账号（视觉模型按账号绑定解析） */
+    actorId?: string;
     /** 本次最多分析张数（默认 12，控制成本） */
     limit?: number;
     /** VLM 注入点（测试用） */
@@ -191,7 +198,7 @@ export async function analyzePendingPhotos(
 ): Promise<PhotoAnalysisResult> {
   const limit = Math.max(1, Math.min(60, opts.limit ?? 12));
   const batchSize = Math.max(1, Math.min(BATCH_SIZE, opts.batchSize ?? BATCH_SIZE));
-  const analyze = opts.analyzeFn ?? defaultAnalyzeFn;
+  const analyze = opts.analyzeFn ?? ((imgs, ms) => defaultAnalyzeFn(imgs, ms, opts.actorId));
 
   const all = pictureKit.store.listAll();
   const pending = all

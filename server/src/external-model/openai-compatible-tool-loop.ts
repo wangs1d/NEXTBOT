@@ -67,6 +67,7 @@ import { GEOFENCE_CHAT_TOOLS } from "../tools/geofence-tools.js";
 import { PLACE_CHAT_TOOLS } from "../tools/place-tools.js";
 import { GEO_CHAT_TOOLS } from "../tools/geo-tools.js";
 import { BILL_PARCEL_CHAT_TOOLS } from "../tools/bill-parcel-tools.js";
+import { PARCEL_CHAT_TOOLS } from "../tools/parcel-tools.js";
 import { WATCH_TRACK_CHAT_TOOLS } from "../tools/watch-board-tools.js";
 import { PROFILE_QUERY_CHAT_TOOLS } from "../tools/profile-query-tool.js";
 import { DEVICE_CHAT_TOOLS } from "../tools/device-tools.js";
@@ -1242,6 +1243,7 @@ export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
       ...PLACE_CHAT_TOOLS,
       ...GEO_CHAT_TOOLS,
       ...BILL_PARCEL_CHAT_TOOLS,
+      ...PARCEL_CHAT_TOOLS,
       ...AGENT_CAPABILITY_QUERY_CHAT_TOOLS,
       ...DEVICE_CHAT_TOOLS,
       ...getPhoneBridgeChatTools(),
@@ -1684,6 +1686,11 @@ export async function streamCompletionWithTools(
     /** Moonshot Kimi：如 `{ thinking: { type: "disabled" } }` */
     extraBody?: Record<string, unknown>;
     /**
+     * 本轮模型是否接收 image_url（2026-12-13）。由 provider 层 supportsVisionForModel
+     * 统一给出（BYOK 实测能力位优先、白名单兜底）；不传 = 回落模型名白名单判断。
+     */
+    supportsVision?: boolean;
+    /**
      * 路由意图标签（来自 streamOpts.turnIntent，如 action_write）：仅作观测与
      * 策略注入用途。原「出口检查据此拦截」的行为已于 2026-11-08 随出口对账闸
      * 整体删除（已流式即定稿），字段保留以兼容调用方与 turn-trace。
@@ -1820,7 +1827,23 @@ export async function streamCompletionWithTools(
   const handoffFilteredSourceTools = options?.toolSearchSourceTools
     ? keepHandoffVisible(projectCandidates(options.toolSearchSourceTools))
     : undefined;
-  const toolSearchPrepared = await prepareTools(mergedRegistryTools, handoffFilteredSourceTools);
+  // 冻结会话的候选面收窄（2026-12-13）：域预载/晋升常驻这类启发式注入进不了
+  // 会话基准，但若仍算「候选可见」，prepareTools 会把它们从延迟目录里按可见集
+  // 去重掉——冻结丢弃 + 目录排除 = 模型彻底够不到。这里只让基准内工具和显式
+  // growNames（模态 pin / 点名技能）参与候选面，其余回流延迟目录走 tool_discover。
+  const faceLockedPre = isToolFaceLockStage(options?.audit?.stage);
+  const frozenFaceByName =
+    faceLockedPre && options?.audit?.sessionId
+      ? SESSION_TOOL_ORDER.get(options.audit.sessionId)?.byName
+      : undefined;
+  const growNameSet = new Set<string>(options?.toolFaceGrowNames ?? []);
+  const prepareCandidateTools = frozenFaceByName
+    ? mergedRegistryTools.filter((tool) => {
+        const name = apiToolNameOf(tool);
+        return frozenFaceByName.has(name) || growNameSet.has(name);
+      })
+    : mergedRegistryTools;
+  const toolSearchPrepared = await prepareTools(prepareCandidateTools, handoffFilteredSourceTools);
   const registryTools = toolSearchPrepared.visibleTools;
   const deferredToolCatalog = toolSearchPrepared.deferredCatalog;
   const toolSearchRun = new ToolSearchRunContext();
@@ -3525,7 +3548,9 @@ export async function streamCompletionWithTools(
           const rw = resultForWire as Record<string, unknown>;
           const b64 = rw.imageBase64 as string;
           const mime = typeof rw.mimeType === "string" ? rw.mimeType : "image/png";
-          if (modelSupportsVision(model)) {
+          // 视觉分流（2026-12-13）：优先 options.supportsVision（provider 层给出，
+          // BYOK 为绑定实测能力位），未传时回落模型名白名单。两个注入点同判据。
+          if (options?.supportsVision ?? modelSupportsVision(model)) {
             // 视觉模型:注入 image_url 让 LLM 直接看图
             const frame: VisionFrame = {
               sourceKind: "agent_attachment",

@@ -199,6 +199,7 @@ class _PhotoFeedTile extends StatelessWidget {
                         width: width,
                         borderRadius: 0,
                         fit: BoxFit.contain,
+                        qr: true,
                       ),
                     ),
                   )

@@ -242,23 +242,17 @@ function entityOverlapFactor(query: string, item: Mem0SearchItem, entities: stri
 }
 
 /**
- * 精排依赖的懒加载（避免 retrieval ⇄ resolve-provider 的模块初始化循环）。
- * 无 key / 无配置 → null，调用方跳过精排。
+ * 精排依赖的懒加载（避免 retrieval ⇄ unified-llm 的模块初始化循环）。
+ * 该账号无模型绑定 → null，调用方跳过精排。
  */
-async function resolveRerankDeps(): Promise<RerankDeps | null> {
+async function resolveRerankDeps(actorId: string): Promise<RerankDeps | null> {
   try {
-    const [{ default: OpenAI }, provider, env] = await Promise.all([
-      import("openai"),
-      import("../external-model/resolve-provider.js"),
-      import("./env.js"),
-    ]);
-    const cfg = provider.resolvePrimaryLlmClientConfig();
-    const apiKey = env.resolveOpenAiApiKey();
-    if (!cfg || !apiKey) return null;
-    const client = new OpenAI({ apiKey, baseURL: cfg.baseURL, maxRetries: 0 });
+    const { unifiedLlmClient } = await import("../external-model/unified-llm.js");
+    const resolved = unifiedLlmClient(actorId);
+    if (!resolved) return null;
     return {
-      client: client as unknown as RerankDeps["client"],
-      model: env.getAgenticMemoryLlmModel(),
+      client: resolved.client as unknown as RerankDeps["client"],
+      model: resolved.config.model,
     };
   } catch {
     return null;
@@ -396,7 +390,7 @@ export class AgenticMemoryRetrievalService {
     if (needsRerank && rerankPool.length > 1) {
       const rerankStart = Date.now();
       const beforeTop1 = rerankPool[0]?.item.memory;
-      const deps = await resolveRerankDeps();
+      const deps = await resolveRerankDeps(actorId);
       if (deps) {
         const candidates = rerankPool.map((s, i) => ({ id: String(i), text: s.item.memory }));
         const reordered = await rerankCandidates(query, candidates, deps);

@@ -1,13 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import OpenAI from "openai";
 
 import { requireActor } from "../../http/request-actor.js";
 
-import {
-  resolvePrimaryLlmClientConfig,
-  bypassChatRequestExtras,
-} from "../../external-model/resolve-provider.js";
+import { bypassChatRequestExtras } from "../../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../../external-model/unified-llm.js";
 import { travelPlanStore } from "./travel-plan-store.js";
 import type {
   GuideCandidate,
@@ -33,6 +30,7 @@ import {
   lookupTransportOptions,
   type AiTravelPick,
   type AiTravelPlan,
+  type FlyaiHotAttraction,
   type HotelTier,
 } from "./travel-live-pricing.js";
 import { buildHotelSelectData } from "./travel-hotel-select.js";
@@ -229,9 +227,11 @@ export type PlanSessionCard =
   | {
       /**
        * 旅游卡片（2026-12-13 新链路）：中间内容由一次 ai-search 直接以 Markdown
-       * 给出，卡片只承载「景点 / 可选交通 / 可选住宿」三段真数据。景点段在
-       * ai-search 之后立刻下发；交通、住宿两段按用户明确要求才查、查到才补进
-       * 同一张卡（客户端按 type=plan 整卡替换，不叠加）。
+       * 给出，卡片只承载「可选交通 / 可选住宿」两段真数据，按用户明确要求才查、
+       * 查到才补进同一张卡（客户端按 type=plan 整卡替换，不叠加）。
+       *
+       * 景点段已从新路由免去（2026-12-13 用户定稿）：景点探索完全由飞猪 Search
+       * 完成、纯文字转述，不再装配 views 卡；views 归旧路由（guide）保留，先不做。
        */
       type: "plan";
       stage: string;
@@ -239,7 +239,8 @@ export type PlanSessionCard =
       destination: string;
       /** ai-search 的总结段（有才下发） */
       summary?: string;
-      views: PlanSessionViewItem[];
+      /** 景点段（已冻结：新路由不再装配；字段保留给旧路由） */
+      views?: PlanSessionViewItem[];
       transport?: {
         label: string;
         dateLabel?: string;
@@ -739,10 +740,11 @@ function knownStateText(session: PlanSession): string {
  * 无 key/调用失败返回 null 走降级路径。
  */
 async function orchestrateTurn(session: PlanSession): Promise<Orchestration | null> {
-  const llm = resolvePrimaryLlmClientConfig();
-  if (!llm) return null;
-  const openai = new OpenAI({ apiKey: llm.apiKey, baseURL: llm.baseURL, maxRetries: 1 });
-  const model = process.env.TRAVEL_SESSION_MODEL?.trim() || llm.model || "deepseek-chat";
+  // 统一模型调用层：用该账号绑定的模型（平台不兜底模型）。
+  const resolved = unifiedLlmClient(session.actorId);
+  if (!resolved) return null;
+  const { client: openai, config } = resolved;
+  const model = config.model;
   const now = new Date();
   const two = (v: number): string => String(v).padStart(2, "0");
   const today = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
@@ -775,7 +777,7 @@ async function orchestrateTurn(session: PlanSession): Promise<Orchestration | nu
 
   // 统一人格（与聊天主链路同一份）：约束编排器 say 的口吻，让规划对话的
   // 语气与正常聊天一致；块缺失（soul 文档不存在）时零注入不挡路。
-  const persona = buildPersonaPrompt();
+  const persona = buildPersonaPrompt({ actorId: session.actorId });
 
   const system =
     (persona ? `${persona}\n\n` : "") +
@@ -1655,7 +1657,10 @@ function sessionStateLabel(session: PlanSession): PlanSessionTurn["state"] {
  */
 function resumeCardFor(session: PlanSession): PlanSessionCard | null {
   if (session.budgetApproved) return null;
-  if (session.planCard) return session.planCard;
+  if (session.planCard) {
+    // 景点段已免去（2026-12-13）：交通/住宿段都没查到时不下发空景点卡
+    return session.planCard.transport || session.planCard.stay ? session.planCard : null;
+  }
   if (session.pendingHotelCard) return session.pendingHotelCard;
   if (session.pendingTransportCard) return session.pendingTransportCard;
   if (session.awaitingExtras) return null;
@@ -1892,6 +1897,11 @@ function planExtrasIntent(text: string): {
 }
 
 /** 景点段装配：ai-search 点名优先（理由 + 飞猪链接），同城热榜补主图与门票价。 */
+/**
+ * 景点段卡片装配（已冻结，2026-12-13 用户定稿）：新路由不再出本地装配的景点卡，
+ * 景点探索完全由飞猪 Search 完成、纯文字转述（buildPlanViewsText）。本函数保留
+ * 给旧路由（guide）能力，先不做。
+ */
 async function buildPlanViews(session: PlanSession): Promise<PlanSessionViewItem[]> {
   const city = session.destination?.trim();
   if (!city) return [];
@@ -1929,6 +1939,40 @@ async function buildPlanViews(session: PlanSession): Promise<PlanSessionViewItem
     push(hot[i]!);
   }
   return out;
+}
+
+/**
+ * 飞猪 Search 纯文字转述（2026-12-13 用户定稿）：新路由景点探索不再装配卡，
+ * 城市级榜单直接转文字清单（榜单序 + 门票实价），AI 点名候选排前。价格口径
+ * 如实标注（飞猪在售价，套票/联票以下单页为准），不编条目。热榜取不到返回
+ * 空串（ai-search 正文仍可独立成稿）。
+ */
+async function buildPlanViewsText(session: PlanSession): Promise<string> {
+  const city = session.destination?.trim();
+  if (!city) return "";
+  const hot = await lookupFlyaiHotAttractions(city, 12);
+  const picks = session.aiPlan?.attractions ?? [];
+  const used = new Set<number>();
+  const lines: string[] = [];
+  const pushText = (h: FlyaiHotAttraction | null, pick?: AiTravelPick): void => {
+    const name = (pick?.name ?? h?.name ?? "").trim();
+    if (!name || lines.length >= 6) return;
+    const bits = [pick?.reason?.trim() || h?.rankLabel || ""];
+    if (h?.price != null) bits.push(h.price === 0 ? "免费" : `门票约¥${h.price}`);
+    const label = bits.filter(Boolean).join(" · ");
+    lines.push(`${lines.length + 1}. ${name}${label ? `（${label}）` : ""}`);
+  };
+  for (const pick of picks) {
+    const idx = hot.findIndex((h, i) => !used.has(i) && planSameName(h.name, pick.name));
+    if (idx >= 0) used.add(idx);
+    pushText(idx >= 0 ? hot[idx]! : null, pick);
+  }
+  for (let i = 0; i < hot.length && lines.length < 6; i++) {
+    if (used.has(i)) continue;
+    pushText(hot[i]!);
+  }
+  if (lines.length === 0) return "";
+  return `【飞猪实时热门】\n${lines.join("\n")}\n（价格为飞猪在售价，套票/联票以下单页为准；想去哪个直接说名字）`;
 }
 
 /** 交通段：按用户点名的方式查 1 次飞猪，ai-search 建议过的航班号排前。 */
@@ -2047,8 +2091,10 @@ function planAskTurn(
 }
 
 /**
- * 信息齐后的第一站：一次 ai-search + 一次同城热榜 → 旅游卡片（景点段）+ 问需求。
- * 两次都拿不到景点返回 null，由调用方如实说明并留待下一轮重试。
+ * 信息齐后的第一站：一次 ai-search 成稿正文 + 一次飞猪 Search 热榜文字转述
+ * （2026-12-13 用户定稿：景点探索完全由飞猪 Search 完成，不再装配本地景点卡，
+ * 旅游卡 views 归旧路由冻结）。卡片仅作交通/住宿两段的后续载体，本轮不随
+ * cards 下发。正文与热榜都拿不到返回 null，由调用方如实说明并留待下一轮重试。
  */
 async function startPlanTurn(
   session: PlanSession,
@@ -2064,8 +2110,9 @@ async function startPlanTurn(
         `请按景点、酒店、航班分段给建议，每个都写一句推荐理由。`,
     );
   }
-  const views = await buildPlanViews(session);
-  if (views.length === 0) return null;
+  const hotText = await buildPlanViewsText(session);
+  const md = session.aiPlan ? sanitizeAiMarkdown(session.aiPlan.markdown) : "";
+  if (!md && !hotText) return null;
   const days = effectiveDays(session);
   const card: Extract<PlanSessionCard, { type: "plan" }> = {
     type: "plan",
@@ -2075,16 +2122,14 @@ async function startPlanTurn(
       .join(" · "),
     destination: city,
     ...(session.aiPlan?.summary ? { summary: session.aiPlan.summary } : {}),
-    views,
   };
   session.planCard = card;
   session.planStage = "extras";
   session.ready = true;
   session.pendingQuestion = undefined;
-  const md = session.aiPlan ? sanitizeAiMarkdown(session.aiPlan.markdown) : "";
   // 成稿之后的引导语由编排器说（prompt 已交代 ready 时顺口邀请）；会话层不留固定话术。
   const lead = (leadSay ?? "").trim();
-  const say = [md, lead].filter(Boolean).join("\n\n") || `${city}的景点我挑好了。`;
+  const say = [md, hotText, lead].filter(Boolean).join("\n\n") || `${city}的行程我来安排。`;
   session.history.push({ role: "assistant", content: say.slice(0, 400) });
   session.updatedAt = Date.now();
   return {
@@ -2092,7 +2137,7 @@ async function startPlanTurn(
     sessionId: session.id,
     state: "ai_ready",
     say,
-    cards: [session.planCard],
+    cards: [],
     draft: null,
     budget: null,
     dossier: buildDossier(session, "ai_ready"),
@@ -2193,33 +2238,38 @@ async function continuePlanTurn(
   const transportPending = Boolean(session.planWantsTransport) && !plan.transport;
   const stayPending = Boolean(session.planWantsStay) && !plan.stay;
   session.planCard = plan;
+  // 卡面只承载交通/住宿两段（景点段已免去，2026-12-13）：两段都没查到就不下发空壳卡
+  const planCards = plan.transport || plan.stay ? [plan] : [];
   if (transportPending || stayPending) {
-    // 查询没结果：如实说明，不编价、不挡卡片定稿
+    // 查询没结果：如实说明，不编价、不挡定稿
     session.planStage = "done";
     const miss = transportPending ? "交通这次没查到合适班次" : "住宿这次没查到合适房源";
-    const say = `${miss}，卡片里先按上面这版走，出发前我再帮你比一次。`;
+    const say = `${miss}，出发前我再帮你比一次。`;
     session.history.push({ role: "assistant", content: say.slice(0, 200) });
     return {
       ok: true,
       sessionId: session.id,
       state: "plan_ready",
       say,
-      cards: [plan],
+      cards: planCards,
       draft: null,
       budget: null,
       dossier: buildDossier(session, "plan_ready"),
     };
   }
   session.planStage = "done";
-  const bits = ["景点", ...(plan.transport ? ["交通"] : []), ...(plan.stay ? ["住宿"] : [])];
-  const say = `这版${bits.join("、")}都齐了，价格都是飞猪实时查到的，点条目能进飞猪页。想改天数、换景点或再看别的酒店，直接说。`;
+  // 景点段已不在卡上（2026-12-13 定稿：飞猪 Search 文字转述），卡面只承载交通/住宿
+  const bits = [...(plan.transport ? ["交通"] : []), ...(plan.stay ? ["住宿"] : [])];
+  const say = bits.length
+    ? `这版${bits.join("、")}都齐了，价格都是飞猪实时查到的，点条目能进飞猪页。想改天数、换景点或再看别的酒店，直接说。`
+    : "这版方案齐了。想改天数、换景点或再看别的酒店，直接说。";
   session.history.push({ role: "assistant", content: say.slice(0, 200) });
   return {
     ok: true,
     sessionId: session.id,
     state: "plan_ready",
     say,
-    cards: [plan],
+    cards: planCards,
     draft: null,
     budget: null,
     dossier: buildDossier(session, "plan_ready"),
@@ -3117,19 +3167,21 @@ async function runTurn(
     }
 
     // 卡片在手（成稿已出）/已定稿、用户又说了一句没被认出的需求（改天数/换城已在
-    // 上面清卡）：把当前这版卡片再挂一次，绝不回落到旧的「ready → 客户端自动
+    // 上面清卡）：交通/住宿段已查到的把卡片再挂一次；纯正文轮不下发空景点卡
+    // （2026-12-13 定稿：景点段已免去），绝不回落到旧的「ready → 客户端自动
     // /generate」路径。
     if (session.planCard) {
       session.ready = true;
       const finalState: PlanSessionTurn["state"] =
         session.planStage === "done" ? "plan_ready" : "ai_ready";
       session.history.push({ role: "assistant", content: say.slice(0, 220) });
+      const hasSections = Boolean(session.planCard.transport || session.planCard.stay);
       return {
         ok: true,
         sessionId: session.id,
         state: finalState,
         say,
-        cards: [session.planCard],
+        cards: hasSections ? [session.planCard] : [],
         draft: null,
         budget: null,
         dossier: buildDossier(session, finalState),

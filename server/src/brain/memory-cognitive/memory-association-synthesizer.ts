@@ -18,10 +18,10 @@
  * - 任何异常返回 null，调用方静默降级，不阻塞 recall 主链路。
  */
 
-import OpenAI from "openai";
+import type OpenAI from "openai";
 
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../../external-model/resolve-provider.js";
-import { getModelForTask, TaskTier } from "../../config/model-routing.js";
+import { bypassChatRequestExtras } from "../../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../../external-model/unified-llm.js";
 import { auditChatCompletion } from "../../services/llm-token-audit.js";
 import { clamp01Finite as clamp01 } from "../../kernel/math.js";
 
@@ -33,7 +33,6 @@ export interface MemoryAssociation {
 
 export interface AssociationSynthesizerConfig {
   enabled: boolean;
-  model: string;
   /** 回灌 humanLike 的置信度阈值（低于此值只记录不入库）。 */
   minConfidence: number;
   /** 每次最多分析的记忆条数。 */
@@ -46,12 +45,7 @@ export function loadAssociationSynthesizerConfig(): AssociationSynthesizerConfig
   return {
     enabled:
       enabledRaw === undefined ? true : !(enabledRaw === "0" || enabledRaw.toLowerCase() === "false"),
-    // 默认走 MINI 档（跟随主模型，MODEL_MINI env 可统一切小模型）
-    model:
-      process.env.MEMORY_ASSOCIATION_MODEL?.trim() ||
-      getModelForTask(TaskTier.MINI) ||
-      resolvePrimaryLlmClientConfig()?.model ||
-      "deepseek-chat",
+    // 模型不在这里定：合成时按账号绑定解析（unified-llm），不再有平台模型兜底。
     minConfidence: parseFloatEnv(process.env.MEMORY_ASSOCIATION_MIN_CONFIDENCE, 0.65),
     maxItems: parseIntEnv(process.env.MEMORY_ASSOCIATION_MAX_ITEMS, 5),
     maxTokens: parseIntEnv(process.env.MEMORY_ASSOCIATION_MAX_TOKENS, 500),
@@ -155,17 +149,14 @@ function buildAssociationMessages(
 
 /**
  * 基于 LLM 的记忆联想合成器。
- * 无 API key 时 create 返回 null（调用方跳过，静默降级）。
+ * 模型在每次 synthesize 时按 actorId 走 unified-llm 解析（账号绑定优先）；
+ * 无可用模型时静默跳过。
  */
 export class MemoryAssociationSynthesizer {
-  private client: OpenAI;
   private config: AssociationSynthesizerConfig;
 
-  constructor(config: AssociationSynthesizerConfig, apiKey: string, baseURL?: string) {
+  constructor(config: AssociationSynthesizerConfig) {
     this.config = config;
-    this.client = new OpenAI(
-      baseURL?.trim() ? { apiKey, baseURL: baseURL.trim(), maxRetries: 1 } : { apiKey, maxRetries: 1 },
-    );
   }
 
   get enabled(): boolean {
@@ -179,12 +170,16 @@ export class MemoryAssociationSynthesizer {
   async synthesize(
     items: Array<{ content: string; score?: number }>,
     query: string,
+    actorId?: string,
   ): Promise<MemoryAssociation[]> {
     if (!this.config.enabled || items.length < 2) return [];
+    const resolved = unifiedLlmClient(actorId);
+    if (!resolved) return [];
+    const { client, config: llmConfig } = resolved;
     try {
         const assocMessages = buildAssociationMessages(items, query, this.config.maxItems);
-        const response = await this.client.chat.completions.create({
-          model: this.config.model,
+        const response = await client.chat.completions.create({
+          model: llmConfig.model,
           temperature: 0.3,
           max_tokens: this.config.maxTokens,
           messages: assocMessages,
@@ -194,7 +189,7 @@ export class MemoryAssociationSynthesizer {
           stage: "memory_association",
           messages: assocMessages,
           completion: response,
-          model: this.config.model,
+          model: llmConfig.model,
         });
         const content = response.choices[0]?.message?.content?.trim();
       if (!content) return [];
@@ -210,16 +205,7 @@ export class MemoryAssociationSynthesizer {
   }
 }
 
-/** 工厂：无 API key 时返回 null。 */
-export function createMemoryAssociationSynthesizer(
-  apiKey?: string,
-): MemoryAssociationSynthesizer | null {
-  const llm = resolvePrimaryLlmClientConfig();
-  const key = apiKey?.trim() || llm?.apiKey?.trim() || process.env.OPENAI_API_KEY?.trim();
-  if (!key) return null;
-  return new MemoryAssociationSynthesizer(
-    loadAssociationSynthesizerConfig(),
-    key,
-    llm?.baseURL?.trim() || process.env.OPENAI_BASE_URL?.trim(),
-  );
+/** 工厂：模型按账号在调用时解析；没有可用绑定时 synthesize 返回空（静默降级）。 */
+export function createMemoryAssociationSynthesizer(): MemoryAssociationSynthesizer {
+  return new MemoryAssociationSynthesizer(loadAssociationSynthesizerConfig());
 }

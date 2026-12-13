@@ -9,6 +9,7 @@ import { ToolEmbeddingIndex } from "./tool-embedding-index.js";
 import {
   buildEmbeddingViews,
   ensureToolEmbeddings,
+  getToolEmbeddingCacheRevision,
   getToolEmbeddingsForCatalog,
   isEmbeddingSearchEnabled,
   type ToolEmbeddingViewInput,
@@ -84,6 +85,35 @@ function extractParameterSummary(parameters: unknown): {
   return { parameterNames, requiredParameters };
 }
 
+/**
+ * 进程级共享 embedding 索引（2026-12-13 根修）。
+ *
+ * 目录签名随每轮可见工具集（beam/预载）变化而失效时，此前会重建整个目录并
+ * new ToolEmbeddingIndex → 重灌 3000+ 条向量 → 主线程同步重跑 hnswlib
+ * addPoint 建图（perf 实测 4-9s，期间整个事件循环停摆，/health/live 全超时）。
+ * 索引与目录实例解耦后：只要向量缓存版本和工具名集合不变，目录重建直接复用
+ * 同一个索引（含已建好的 ANN）。
+ */
+let _sharedEmbeddingIndex: { key: string; index: ToolEmbeddingIndex } | null = null;
+
+function acquireSharedEmbeddingIndex(names: string[]): ToolEmbeddingIndex {
+  const revision = getToolEmbeddingCacheRevision();
+  const key = `${revision}|${names.length}|${hashToolNames(names)}`;
+  if (_sharedEmbeddingIndex?.key === key) return _sharedEmbeddingIndex.index;
+  const index = new ToolEmbeddingIndex();
+  index.ingestMany(getToolEmbeddingsForCatalog(names).entries());
+  _sharedEmbeddingIndex = { key, index };
+  return index;
+}
+
+function hashToolNames(names: string[]): string {
+  let a = 0x811c9dc5;
+  for (const ch of [...names].sort().join("\u0000")) {
+    a = Math.imul(a ^ ch.charCodeAt(0), 16777619) >>> 0;
+  }
+  return a.toString(16);
+}
+
 export function buildDeferredCatalog(deferredTools: ChatCompletionTool[]): DeferredToolCatalog {
   const entries: DeferredToolEntry[] = deferredTools.filter(isFunctionTool).map((tool) => {
     const fn = tool.function;
@@ -130,15 +160,16 @@ export function buildDeferredCatalog(deferredTools: ChatCompletionTool[]): Defer
   // 是否启用由 env 决定（auto/on/off）+ 是否 OPENAI_API_KEY 可用
   // 小工具集（< embeddingMinTools）跳过 embedding，节省 RTT
   const cfg = getToolSearchConfig();
-  const embeddingIndex = new ToolEmbeddingIndex();
+  const embeddingEnabled =
+    isEmbeddingSearchEnabled() && entries.length >= cfg.embeddingMinTools;
+  // 索引进程内共享：目录签名随每轮可见集变化而失效时，不再重灌向量/重建 ANN
+  const embeddingIndex = embeddingEnabled
+    ? acquireSharedEmbeddingIndex(entries.map((e) => e.registryName))
+    : new ToolEmbeddingIndex();
   let embeddingReady = false;
 
-  if (
-    isEmbeddingSearchEnabled() &&
-    entries.length >= cfg.embeddingMinTools
-  ) {
+  if (embeddingEnabled) {
     const cached = getToolEmbeddingsForCatalog(entries.map((e) => e.registryName));
-    embeddingIndex.ingestMany(cached.entries());
     embeddingReady = cached.size === entries.length;
 
     // 缺 key 之外如果还有 entry 没缓存 → 触发后台批量补全（fire-and-forget）

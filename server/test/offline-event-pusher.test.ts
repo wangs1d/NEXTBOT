@@ -8,6 +8,7 @@ import { ServerEventType } from "@nextbot/agent-protocol";
 import { createOfflineEventPusher } from "../src/proactivity/offline-event-pusher.js";
 import type { PushInput } from "../src/proactivity/mobile-push-service.js";
 import { WsConnectionRegistry } from "../src/services/ws-connection-registry.js";
+import { readActorTranscript } from "../src/services/wal-transcript.js";
 
 function harness(nowRef: { value: number }) {
   const pushed: PushInput[] = [];
@@ -294,4 +295,62 @@ test("目录外且无自声明的帧仍然丢弃（回归）", () => {
     mobileDelivered: false,
   });
   assert.equal(pushed.length, 0, "心跳/遥测永远不进厂商通道");
+});
+
+// ─── 没有推送通道（非华为设备未接入 HMS）：不弹窗，但消息进对话历史 ───
+
+test("无推送通道 → 不推送，有正文的离线事件写入对话历史（打开 App 拉历史可见）", async () => {
+  // 唯一账号：历史读取走真实 turn WAL，不能被别的用例留下的同名记录干扰
+  const actor = "no-hms-push@example.com";
+  const pushed: PushInput[] = [];
+  const pusher = createOfflineEventPusher({
+    push: async (input) => {
+      pushed.push(input);
+      return { ok: true, provider: "huawei" };
+    },
+    hasChannel: (actorId) => actorId !== actor,
+    now: () => 1_000_000,
+  });
+  const handle = (type: string, payload: Record<string, unknown>) =>
+    pusher.handle({
+      actorId: actor,
+      data: JSON.stringify({ type, payload }),
+      mobileDelivered: false,
+    });
+
+  // 语音消息：有正文 → 进历史
+  handle(ServerEventType.AgentVoiceMessage, {
+    messageId: "voice-no-hms-1",
+    text: "开会要迟到了",
+    transcript: "开会要迟到了",
+  });
+  // 天气简报：有正文 → 进历史
+  handle(ServerEventType.WeatherBrief, {
+    taskId: "task-weather-no-hms-1",
+    message: "今天小雨，记得带伞。",
+  });
+  // 卡片更新：纯状态同步，没有可展示正文 → 不进历史
+  handle(ServerEventType.CardUpdate, {
+    messageId: "assistant-no-hms-1",
+    card: { cardType: "booking", ok: true },
+  });
+  // 同一事件 10 分钟内重复到达 → 历史里不重复
+  handle(ServerEventType.AgentVoiceMessage, {
+    messageId: "voice-no-hms-1",
+    text: "开会要迟到了",
+    transcript: "开会要迟到了",
+  });
+
+  assert.equal(pushed.length, 0, "没有推送通道，不打厂商通道");
+
+  // WAL 落盘是异步的，等它写完；readActorTranscript 就是
+  // /api/chat-data/history?full=1 路由读取历史用的函数
+  await new Promise((r) => setTimeout(r, 100));
+  const turns = await readActorTranscript(actor);
+  assert.equal(turns.length, 2, "聊天记录里有语音消息和天气简报两条");
+  assert.deepEqual(
+    turns.map((t) => t.assistantText),
+    ["开会要迟到了", "今天小雨，记得带伞。"],
+  );
+  assert.ok(turns.every((t) => t.userText === ""));
 });

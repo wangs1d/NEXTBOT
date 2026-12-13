@@ -58,6 +58,7 @@ function makeHarness(opts: { now: () => number }) {
     }),
     outcomes: new OutcomeStore(join(dir, "outcomes.json")),
     nowFn: opts.now,
+    historyLanding: { land: () => "landed" },
   });
   return { pipeline, presence, governor, delivered, dir };
 }

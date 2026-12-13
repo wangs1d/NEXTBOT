@@ -338,14 +338,14 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       displayName: "生成旅游行程规划",
       description:
         "根据用户的目的地、天数与偏好生成完整结构化行程：按天拆分景点/酒店（餐饮不进行程，吃由专门的美食卡承接），含时间安排、交通衔接、建议游览时长、小贴士、预订提示与价格汇总。" +
-        "【流程第二段】本工具是「规划行程」技能的第二段：用户还没在本轮对话里完成景点/住宿选择时，先调用 travel.destination-guide 出可勾选的选择卡并等待回传，本轮不要调用本工具、不要直接生成最终行程（用户明确说「不用挑、直接排」或已经在上一轮勾选回传时除外）。" +
+        "【流程第二段】本工具是「规划行程」技能的第二段：用户还没在本轮对话里完成景点选择时，先调 flyai 复合工具（action=attraction，飞猪实时）拿候选景点，纯文字转述给用户挑（不要出本地选择卡），等用户点名想去的地方后再调本工具；本轮不要直接生成最终行程（用户明确说「不用挑、直接排」或已在上一轮点名时除外）。" +
         "【强制调用】凡回复要给出具体行程安排（按天/按时段列景点、交通的表格或清单），必须先调用本工具生成行程卡，" +
         "严禁不调工具自己手写逐日行程——系统会把结构化行程卡附在回复末尾（可点开看地图与逐日明细），手写文本没有这张卡。" +
         "触发表达包括但不限于「帮我规划去X的行程」「去X玩几天怎么安排」「X旅游攻略」「X自由行」「周末附近游玩」「十一去北京玩有什么攻略」「去大理玩三天怎么安排」「带娃去哪玩」；" +
         "规划对话进行中用户只回复目的地名称（如单独发「兴义」）或天数/偏好时，同样视为规划请求，必须调用。" +
-        "travel.destination-guide 产出的景点/住宿候选可直接作为 wishlist/stayWishlist 传入本工具；用户已在对话里点名的清单无需再走候选。天数（days）是本工具的必需前提：用户没给、也无法从需求里解析出来时，本工具会返回需要确认的缺口（不自行假定天数），拿到答案后再调用。参数：input 为自然语言需求（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination 可显式指定目的地；days 指定天数；preferences 为偏好标签数组。" +
-        "用户点名了具体景点或酒店时，务必同时用 wishlist / stayWishlist 传入名字数组——工具会保证点名点排进日程" +
-        "（候选池没有的会定向补搜，补不到会在回执里如实标注）；餐饮不进行程，foodWishlist 参数仍接收但不排程，用户问吃的时候说明会另出专门的美食卡；说了出发地/出发日期/同行人/住宿落位（靠海·近机场·近车站·近某景点·市中心）" +
+        "用户点名的景点/酒店务必同时用 wishlist / stayWishlist 传入名字数组——工具会保证点名点排进日程" +
+        "（飞猪检索候选里挑中的同样传 wishlist；候选池没有的会定向补搜，补不到会在回执里如实标注）。天数（days）是本工具的必需前提：用户没给、也无法从需求里解析出来时，本工具会返回需要确认的缺口（不自行假定天数），拿到答案后再调用。参数：input 为自然语言需求（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination 可显式指定目的地；days 指定天数；preferences 为偏好标签数组。" +
+        "餐饮不进行程，foodWishlist 参数仍接收但不排程，用户问吃的时候说明会另出专门的美食卡；说了出发地/出发日期/同行人/住宿落位（靠海·近机场·近车站·近某景点·市中心）" +
         "时，用 origin / startDate / party / hotelFocus(+hotelFocusRef) 显式传入，别只写在 input 里靠正则猜。" +
         "用户没说出发地时，服务端按用户实时定位补默认出发地并在回执里标注「按定位」（无直飞时自动给枢纽转机方案并标注经停）。出发地属于可后补信息，不必因它阻塞规划；仅当用户主动想改/追问出发地时才与其确认。" +
         "若 input 已含目的地/天数/偏好则无需重复传参。生成后可配合 travel.destination-info 补充签证/货币等实用信息。" +
@@ -1399,7 +1399,10 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
     },
   };
 
-  return [plan_itinerary, search_poi, destination_guide, destination_info, compute_route, get_itinerary, pickup_answer, edit_itinerary, approve_plan];
+  // destination_guide（本地种草选择卡）已冻结（2026-12-13 用户定稿）：新路由的
+  // 景点探索完全由飞猪 Search 完成、纯文字转述，本地景点/地图卡归旧路由（guide）
+  // 先不做。定义体保留，不再注册进模型可见面；恢复 = 把它加回本数组。
+  return [plan_itinerary, search_poi, destination_info, compute_route, get_itinerary, pickup_answer, edit_itinerary, approve_plan];
 }
 
 /**

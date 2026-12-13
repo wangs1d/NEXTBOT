@@ -24,6 +24,12 @@
 // 超时（默认 8s）。任何失败静默回退 fallback，表达永不因 LLM 失败而中断。
 import type { ExternalChatProvider } from "../external-model/types.js";
 import { proactivityModelPin } from "./model-pins.js";
+import {
+  checkGroundedText,
+  checkToneOnlyRewrite,
+  describeGroundingViolation,
+  type EvidenceItem,
+} from "./grounding.js";
 
 /** 档位：light = 必达润色（不否决）；full = 先做事再开口（调用方持工具循环） */
 export type SpeechTier = "light" | "full";
@@ -45,6 +51,11 @@ export type SpeechRequest = {
   maxChars?: number;
   /** light 档默认禁换行；多句正文（如 narration）可放开 */
   allowNewlines?: boolean;
+  /**
+   * 本轮证据（2026-12-13 回执闸）：给了就按它校验，不再从 title/summary/facts
+   * 推断；没给则把触发材料本身当证据（调用方材料即声明）。
+   */
+  evidence?: EvidenceItem[];
 };
 
 export type SpeechHubDeps = {
@@ -82,7 +93,7 @@ function phraseMinImportance(): string {
 
 /**
  * 单一通用【主动开口】指令块（唯一任务指令，禁 per-kind 扩展）。
- * 档位差异只在此一行的能力/长度约束——light 零工具单句；full 允许先查证。
+ * 档位差异只在此一行的长度约束——light 单句；full 不超过 30 字。
  */
 function taskInstruction(tier: SpeechTier, maxChars: number, multiline = false): string {
   const base = [
@@ -101,7 +112,7 @@ function taskInstruction(tier: SpeechTier, maxChars: number, multiline = false):
     );
   } else {
     base.push(
-      "- 先判断是否需要查证或操作（天气/新闻/日程/消息等）：需要就先调用工具拿到真实结果再开口；说出口的部分简短，不超过 30 字。",
+      "- 说出口的部分简短，不超过 30 字。",
     );
   }
   return base.join("\n");
@@ -117,6 +128,38 @@ function buildFactsUserPrompt(req: SpeechRequest): string {
   }
   lines.push("请基于以上材料主动开口（说出口的话，不是给你的指令）。");
   return lines.join("\n");
+}
+
+/** 触发材料自身即可作为证据：fact 的叶子值原样平铺（不裁剪，数值/单位都在）。 */
+function flattenFactText(value: unknown, out: string[]): void {
+  if (value === null || value === undefined) return;
+  if (typeof value === "string") {
+    if (value.trim()) out.push(value.trim());
+    return;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    out.push(String(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) flattenFactText(item, out);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const item of Object.values(value as Record<string, unknown>)) flattenFactText(item, out);
+  }
+}
+
+function buildMaterialEvidence(req: SpeechRequest): EvidenceItem[] {
+  const items: EvidenceItem[] = [];
+  if (req.title) items.push({ id: "speech:title", kind: "signal", text: req.title });
+  if (req.summary) items.push({ id: "speech:summary", kind: "signal", text: req.summary });
+  if (req.facts) {
+    const leaves: string[] = [];
+    flattenFactText(req.facts, leaves);
+    if (leaves.length) items.push({ id: "speech:facts", kind: "signal", text: leaves.join("\n") });
+  }
+  return items;
 }
 
 export class SpeechHub {
@@ -263,6 +306,18 @@ export class SpeechHub {
       this.bumpCounter();
       const text = this.validateOutput(full, req);
       if (text === null) return req.fallback;
+      const evidence = req.evidence ?? buildMaterialEvidence(req);
+      const grounded = checkGroundedText(text, evidence);
+      if (!grounded.ok) {
+        this.lastFallback = describeGroundingViolation(grounded);
+        return req.fallback;
+      }
+      // 润色守恒：初稿没有的高风险事实/天气判断，润色后也不许出现。
+      const toneOnly = checkToneOnlyRewrite(req.fallback, text, evidence);
+      if (!toneOnly.ok) {
+        this.lastFallback = describeGroundingViolation(toneOnly);
+        return req.fallback;
+      }
       return text;
     } catch (err) {
       this.lastFallback = `error:${String(err).slice(0, 60)}`;

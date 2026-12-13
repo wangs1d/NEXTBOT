@@ -63,7 +63,6 @@ export function normalizeRecapSummaryResult(
   return null;
 }
 
-const DEFAULT_MODEL = "deepseek-chat";
 /** 单批摘要行上限默认值（新对话 + 待归纳原文吸收；可用环境变量覆盖） */
 const DEFAULT_MAX_LINES = 30;
 const DEFAULT_MAX_LINE_CHARS = 160;
@@ -279,28 +278,17 @@ function buildSummarizeMessages(
 
 /**
  * 创建基于 LLM 的滚动摘要增强器（只返回新对话的增量摘要行，见模块头注释契约）。
- * - 跟随当前生效的 provider（DeepSeek / Kimi / OpenAI 等 OpenAI 兼容端点），
- *   不再硬编码模型名，避免在只支持 deepseek-v4-* 的代理下被 400 拒绝；
- *   显式入参 model / AGENT_RECAP_SUMMARIZE_MODEL 仍可覆盖。
- * - 未配置任何 provider 密钥时返回 null（关闭增强，仅保留已有 recap 行）
+ * - 模型按会话归属账号解析（unified-llm：账号绑定优先），不再有平台密钥/模型兜底；
+ *   显式入参 model 仍可覆盖。
+ * - 无账号绑定（或无法从 sessionId 判定账号）时调用返回 null（保留已有 recap 行）
  * - 调用失败时返回 null（调用方保留已有 recap 行）
  */
 export function createLlmRollingRecapSummarizer(opts?: {
-  apiKey?: string;
   model?: string;
   maxLines?: number;
   maxLineChars?: number;
   maxPins?: number;
-}): RecapSummarizer | null {
-  // 快速路径：任一已配置的 provider 密钥（Moonshot / OpenAI）均可启用。
-  // 具体 key/baseURL/model 在调用时懒加载 resolvePrimaryLlmClientConfig 决定，
-  // 与主对话链路保持同一 provider（auto 模式下 Moonshot 优先），
-  // 避免"只配 MOONSHOT_API_KEY 时摘要功能静默关闭 / OPENAI key 配 Moonshot baseURL"的错配。
-  const hasAnyProviderKey =
-    !!opts?.apiKey?.trim() ||
-    !!process.env.MOONSHOT_API_KEY?.trim() ||
-    !!process.env.OPENAI_API_KEY?.trim();
-  if (!hasAnyProviderKey) return null;
+}): RecapSummarizer {
   const defaultBudget = loadRecapSummarizerBudget();
   const budget = {
     maxLines: opts?.maxLines ?? defaultBudget.maxLines,
@@ -311,19 +299,12 @@ export function createLlmRollingRecapSummarizer(opts?: {
   return async (ctx): Promise<RecapSummaryResult | null> => {
     try {
       // 懒加载避免静态循环依赖：external-model/providers → abstract-chat-provider → chat-thread-store → 本模块
-      const { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } =
-        await import("../external-model/resolve-provider.js");
-      const binding = resolvePrimaryLlmClientConfig();
-      const apiKey = opts?.apiKey?.trim() || binding?.apiKey?.trim();
-      if (!apiKey) return null; // 主 provider 无可用密钥（与 provider 解析对齐）
-      const model =
-        opts?.model?.trim() ||
-        process.env.AGENT_RECAP_SUMMARIZE_MODEL?.trim() ||
-        binding?.model?.trim() ||
-        DEFAULT_MODEL;
-      const baseURL = binding?.baseURL?.trim() || process.env.OPENAI_BASE_URL?.trim();
-      // maxRetries:1：SDK 默认 2 次静默重试会让瞬时失败双倍烧 token
-      const openai = new OpenAI(baseURL ? { apiKey, baseURL, maxRetries: 1 } : { apiKey, maxRetries: 1 });
+      const { unifiedLlmClientForSession } = await import("../external-model/unified-llm.js");
+      const { bypassChatRequestExtras } = await import("../external-model/resolve-provider.js");
+      const resolved = unifiedLlmClientForSession(ctx.sessionId);
+      if (!resolved) return null; // 无账号绑定：保留旧 recap 行
+      const { client: openai, config: llmConfig } = resolved;
+      const model = opts?.model?.trim() || llmConfig.model;
       // Token 审计：串行化 prompt 估算输入规模
       const auditInput = JSON.stringify(buildSummarizeMessages(ctx));
       const response = await openai.chat.completions.create({

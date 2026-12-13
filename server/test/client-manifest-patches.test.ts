@@ -73,3 +73,73 @@ test("清单文件缺失：照常返回清单，补丁表为空", async () => {
     cleanup();
   }
 });
+
+test("按账号灰度：名单内看新版本，名单外与匿名看 defaultLatest 且无补丁", async () => {
+  const { dir, cleanup } = withTempConfig(
+    JSON.stringify({
+      latest: "0.2.8",
+      minVersion: "0.2.0",
+      url: "https://cdn.example.com/NEXTBOT.apk",
+      notes: "gray release",
+      channel: "byok",
+      sha256: "full-sha-0.2.8",
+      patches: {
+        "0.2.7": {
+          url: "https://cdn.example.com/0.2.7-to-0.2.8.patch",
+          size: 123,
+          sha256: "patch-sha",
+          baseSize: 456,
+        },
+      },
+      targetAccounts: ["516927927@qq.com", " Alpha@Example.COM "],
+      defaultLatest: "0.2.6",
+    }),
+  );
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    // 名单内（大小写不敏感、带空白）→ 完整清单
+    const targeted = await readClientManifest("android", null, "516927927@qq.com");
+    assert.equal(targeted.latest, "0.2.8");
+    assert.equal(targeted.patches["0.2.7"]?.url, "https://cdn.example.com/0.2.7-to-0.2.8.patch");
+    const targetedUpper = await readClientManifest("android", null, "alpha@example.com");
+    assert.equal(targetedUpper.latest, "0.2.8");
+    // 名单外 → defaultLatest 且补丁表清空（版本不大于本地 = 不弹更新）
+    const outsider = await readClientManifest("android", null, "other@qq.com");
+    assert.equal(outsider.latest, "0.2.6");
+    assert.deepEqual(outsider.patches, {});
+    // 匿名（无 token）→ 同名单外，绝不看自报值
+    const anonymous = await readClientManifest("android", null, null);
+    assert.equal(anonymous.latest, "0.2.6");
+    assert.deepEqual(anonymous.patches, {});
+  } finally {
+    process.chdir(cwd);
+    cleanup();
+  }
+});
+
+test("灰度字段缺失或名单为空：保持旧行为，所有人看同一清单", async () => {
+  const { dir, cleanup } = withTempConfig(
+    JSON.stringify({
+      latest: "0.2.8",
+      minVersion: "0.2.0",
+      url: "https://cdn.example.com/NEXTBOT.apk",
+      notes: "",
+      channel: "byok",
+      sha256: "full-sha",
+      patches: {},
+      targetAccounts: [],
+    }),
+  );
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    const anonymous = await readClientManifest("android", null, null);
+    const account = await readClientManifest("android", null, "anyone@qq.com");
+    assert.equal(anonymous.latest, "0.2.8");
+    assert.equal(account.latest, "0.2.8");
+  } finally {
+    process.chdir(cwd);
+    cleanup();
+  }
+});

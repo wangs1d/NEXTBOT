@@ -140,7 +140,11 @@ if [ -f /tmp/nb-extract/server/.env ]; then
     # 平台相关键不得跨机合并：NEXTBOT_DATA_DIR 是本机数据根（Windows 值灌进
     # Linux 会解析成垃圾路径，2026-11-19 实证把 ECS 数据根带偏）。缺键让服务器
     # 走平台默认值，而不是抄开发机的。
-    case "`$key" in NEXTBOT_DATA_DIR) continue;; esac
+    # FLYAI_BIN 同类：unit 每次部署按服务器实际 npm 前缀重算，Windows 开发机
+    # 值一旦混进 .env 又被 install 进 /etc/nextbot/env（drop-in EnvironmentFile
+    # 优先级压过 unit Environment=），进程启动就带 Windows 路径 → flyai 全部
+    # 误判「CLI 未安装」（2026-12-13 实证，长沙规划 POI 全挂）。
+    case "`$key" in NEXTBOT_DATA_DIR|FLYAI_BIN) continue;; esac
     if [ -n "`$key" ] && ! grep -qE "^`$key=" /opt/nextbot/server/.env; then
       echo "`$line" >> /opt/nextbot/server/.env
     fi
@@ -168,8 +172,9 @@ fi
 if [ -f /tmp/nb-extract/server/.env.local ]; then
   while IFS= read -r line; do
     key=`$(printf '%s' "`$line" | sed -n 's/^\([A-Za-z0-9_]\+\)=.*`$/\1/p')
-    # 同上：平台相关键不跨机合并（NEXTBOT_DATA_DIR 本地 Windows 值经此路灌坏过 ECS）
-    case "`$key" in NEXTBOT_DATA_DIR) continue;; esac
+    # 同上：平台相关键不跨机合并（NEXTBOT_DATA_DIR 本地 Windows 值经此路灌坏过 ECS；
+    # FLYAI_BIN 同类，见上方 .env 合并处的注释）
+    case "`$key" in NEXTBOT_DATA_DIR|FLYAI_BIN) continue;; esac
     if [ -n "`$key" ] && ! grep -qE "^`$key=" /opt/nextbot/server/.env; then
       echo "`$line" >> /opt/nextbot/server/.env
     fi

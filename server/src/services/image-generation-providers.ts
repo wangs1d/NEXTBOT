@@ -20,6 +20,8 @@ export interface ImageGenerateRequest {
   model?: string;
   imageSize?: string;
   batchSize?: number;
+  /** 发起账号：按账号绑定解析对话模型渠道（key/baseURL）。 */
+  actorId?: string;
   /** 图生图：输入参考图。不支持的 provider 收到该字段应直接抛错，由服务层回退下一个 provider。 */
   image?: ImageGenerateInput;
   /** 输出宽高比（Gemini 系支持："1:1" / "3:4" / "4:3" / "9:16" / "16:9" 等；文生图 provider 忽略）。 */
@@ -50,44 +52,41 @@ export interface ImageGenerationProvider {
  * OpenAI 兼容 image generation provider。
  *
  * 端点：`POST {baseUrl}/images/generations`，鉴权 `Authorization: Bearer ${apiKey}`。
- * key 复用对话渠道（OPENAI_API_KEY）；端点可经 IMAGE_GEN_BASE_URL 覆盖，
+ * key/baseURL 按发起账号统一解析（unified-llm 账号绑定）；端点可经 IMAGE_GEN_BASE_URL 覆盖，
  * 模型可经 IMAGE_GEN_MODEL 覆盖（默认 dall-e-3）。
  */
 export class OpenAICompatibleImageProvider implements ImageGenerationProvider {
   readonly name = "openai-compatible";
-  private readonly apiKey: string;
-  private readonly baseUrl: string;
-
-  constructor() {
-    this.apiKey = process.env.OPENAI_API_KEY ?? "";
-    this.baseUrl = (
-      process.env.IMAGE_GEN_BASE_URL?.trim() ||
-      process.env.OPENAI_BASE_URL?.trim() ||
-      "https://api.openai.com/v1"
-    ).replace(/\/+$/, "");
-  }
 
   isEnabled(): boolean {
-    return this.apiKey.length > 0;
+    // 是否可用按账号在 generate 时解析；这里只声明通道能力
+    return true;
   }
 
   async generate(req: ImageGenerateRequest): Promise<ImageGenerationResult> {
-    if (!this.isEnabled()) {
-      throw new Error("OPENAI_API_KEY 未配置");
-    }
     if (req.image) {
       // images/generations 端点没有图片输入位，明确报错让服务层回退到支持的 provider
       throw new Error("openai-compatible provider 不支持图生图（无图片输入通道）");
     }
+    const { unifiedLlmClient } = await import("../external-model/unified-llm.js");
+    const resolved = unifiedLlmClient(req.actorId);
+    if (!resolved) {
+      throw new Error("该账号未绑定模型，图像生成不可用");
+    }
+    const apiKey = resolved.config.apiKey;
+    const rawBase = (
+      process.env.IMAGE_GEN_BASE_URL?.trim() || resolved.config.baseURL
+    ).replace(/\/+$/, "");
+    const baseUrl = /\/v1$/.test(rawBase) ? rawBase : `${rawBase}/v1`;
     const model = req.model ?? process.env.IMAGE_GEN_MODEL?.trim() ?? "dall-e-3";
     const imageSize = req.imageSize ?? "1024x1024";
     const batchSize = Math.max(1, Math.min(4, req.batchSize ?? 1));
 
-    const res = await fetch(`${this.baseUrl}/images/generations`, {
+    const res = await fetch(`${baseUrl}/images/generations`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${this.apiKey}`,
+        "Authorization": `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
         model,

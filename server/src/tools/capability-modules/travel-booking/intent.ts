@@ -20,6 +20,7 @@ import type { ToolIntentRule } from "../../tool-search/intent-metadata.js";
  */
 const FLYAI_DISCOVER_ALIASES = [
   "景点门票", "门票价格", "门票多少钱", "主题乐园", "游乐园", "水族馆", "动物园", "博物馆",
+  "景点推荐", "景点有哪些", "有什么好玩的", "好玩的地方", "必玩景点", "热门景点",
   "旅游商品", "玩乐", "一日游", "周边游", "跟团游", "自由行套餐",
   "度假套餐", "酒店套餐", "门票套餐", "演出门票", "旅拍",
   "万豪", "万豪酒店", "万豪套餐", "marriott",
@@ -40,10 +41,10 @@ const FLYAI_DISCOVER_EXAMPLES = [
 ];
 
 const FLYAI_DISCOVER_NEGATIVE_ALIASES = [
-  // 规划/POI 浏览仍归 travel 技能（destination-guide / plan-itinerary /
-  // search-poi）：这些说法不是「查门票/商品」，不让 flyai 抢走规划入口。
+  // 规划/下单类说法不归 discover：完整行程规划走编排器规划流与 plan-itinerary，
+  // 订单操作走 booking 族（2026-12-13 起「景点推荐/有什么好玩的」已翻正——
+  // 景点探索完全由飞猪 Search 承担，destination-guide 本地种草卡已冻结）。
   "行程规划", "帮我规划", "攻略", "怎么安排",
-  "景点推荐", "景点有哪些", "有什么好玩的", "好玩的地方",
   "确认下单", "取消订单", "改签", "退票",
 ];
 

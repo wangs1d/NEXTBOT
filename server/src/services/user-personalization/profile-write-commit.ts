@@ -22,6 +22,8 @@
  * `assertProfileWriter` 负责在运行时挡住未登记的生产者。
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { assertMemoryWriter } from "../../memory/memory-authority.js";
 import { recordProfileAudit } from "./profile-audit.js";
 import type { UserProfileStore } from "./user-profile-store.js";
@@ -62,10 +64,51 @@ export interface ProfileCommitOptions {
  */
 const writeChains = new Map<string, Promise<unknown>>();
 
-/** 同一 actor 的画像写操作串行执行（前一个失败不阻断后一个） */
+/**
+ * 重入标记：fn（及其整条 await 链）执行期间经 ALS 记录「本 actor 已持有写锁」。
+ * 嵌套入口（如聚合器持锁后 commitProfileWrite 再次入队同一 actor）检测到已持锁
+ * 就内联执行——否则内层会排在外层队尾 promise 之后，而外层又在等内层，自死锁。
+ */
+const serialContext = new AsyncLocalStorage<ReadonlySet<string>>();
+
+/** 持锁超龄告警阈值：仅告警不释放（fn 无法取消，释放锁会放并发写进来）。0/负数关闭。 */
+function resolveStallWarnMs(): number {
+  const n = Number.parseInt(process.env.AGENT_PROFILE_WRITE_STALL_WARN_MS ?? "", 10);
+  return Number.isFinite(n) ? Math.max(0, n) : 10_000;
+}
+
+function runWithinLock<T>(actorId: string, fn: () => Promise<T>): Promise<T> {
+  const held = new Set(serialContext.getStore() ?? []);
+  held.add(actorId);
+  return serialContext.run(held, async () => {
+    const stallWarnMs = resolveStallWarnMs();
+    const startedAt = Date.now();
+    const watcher = stallWarnMs > 0
+      ? setTimeout(() => {
+          console.warn(
+            `[profile-commit] 写锁持有超龄 ${Date.now() - startedAt}ms actor=${actorId}` +
+            "（疑似挂死；链不释放，以避免并发写乱序）",
+          );
+        }, stallWarnMs)
+      : null;
+    watcher?.unref();
+    try {
+      return await fn();
+    } finally {
+      if (watcher) clearTimeout(watcher);
+    }
+  });
+}
+
+/** 同一 actor 的画像写操作串行执行（前一个失败不阻断后一个；同一临界区内可重入） */
 export function runProfileSerialized<T>(actorId: string, fn: () => Promise<T>): Promise<T> {
+  // 已在同一 actor 的临界区内：独占已成立，直接执行，不再排队
+  if (serialContext.getStore()?.has(actorId)) return fn();
   const prev = writeChains.get(actorId) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
+  const next = prev.then(
+    () => runWithinLock(actorId, fn),
+    () => runWithinLock(actorId, fn),
+  );
   const settled = next.then(
     () => undefined,
     () => undefined,

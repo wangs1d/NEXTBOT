@@ -17,18 +17,14 @@
  * 失败/无 key 返回 null → 调用方整体回退旧三段路径（渐进降级，不阻塞写入）。
  */
 
-import OpenAI from "openai";
 import type { ClaimMetadata, EvidenceSource } from "./claim-metadata.js";
 import { groundUnifiedExtraction } from "./claim-grounding.js";
 export const UNIFIED_EXTRACTION_BODY_LIMIT = 8_000;
 
 import {
-  getAgenticMemoryLlmModel,
   getMemoryPersistenceFloor,
   getMemoryPromoteThreshold,
   getMemoryUselessThreshold,
-  resolveAgenticMemoryLlmBaseUrl,
-  resolveOpenAiApiKey,
 } from "./env.js";
 
 export interface UnifiedCorrection {
@@ -719,8 +715,14 @@ export async function extractUnified(
 ): Promise<UnifiedExtraction | null> {
   const body = text.trim();
   if (!body || body.length < 4) return null;
-  const apiKey = resolveOpenAiApiKey();
-  if (!apiKey && !opts?.client) return null;
+  // 统一模型层：按 actor 绑定的用户模型解析；调用方显式注入 client（测试）则优先。
+  const resolved = opts?.client
+    ? null
+    : (
+        await import("../external-model/unified-llm.js")
+      ).unifiedLlmClient(opts?.actorId);
+  if (!opts?.client && !resolved) return null;
+  const model = opts?.model ?? resolved?.config.model ?? "";
   const now = opts?.now ?? new Date();
   // 本地时区 ISO（+08:00 等）：相对时间换算要按用户墙钟，UTC 会差一天
   const tzMin = -now.getTimezoneOffset();
@@ -731,7 +733,7 @@ export async function extractUnified(
   try {
     const openai =
       opts?.client ??
-      new OpenAI({ apiKey, baseURL: resolveAgenticMemoryLlmBaseUrl(), maxRetries: 1 });
+      resolved!.client;
     // 画像任务仅在调用方显式提供当前画像时拼接，普通轮 system 不变。
     const profileCtx = opts?.profileContext;
     // 未来个人事件段（§3.5）：只在原文命中事件线索词时拼接——普通轮不为此多付 token。
@@ -744,7 +746,6 @@ export async function extractUnified(
     const userContent = profileCtx
       ? `当前时间：${nowIso}\n\n【当前用户画像】\n${profileCtx.currentProfile.trim() || "（空）"}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`
       : `当前时间：${nowIso}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`;
-    const model = opts?.model ?? getAgenticMemoryLlmModel();
     // json_object 约束（2026-10-22）：主路径 OpenAI 兼容端普遍支持；个别 provider
     // 不支持时按 400 降级重试一次（只丢格式约束，不丢抽取任务）。
     let response: {
@@ -786,7 +787,7 @@ export async function extractUnified(
       // 与模板，导致"记忆抽取很便宜"的错误判断。这里记录真实发往 API 的全部字符。
       inputChars: systemContent.length + userContent.length,
       outputChars: output.length,
-      model: getAgenticMemoryLlmModel(),
+      model,
       actorId: opts?.actorId,
       sessionId: opts?.sessionId,
       // 真 usage 优先（2026-10-22）：非流式调用天然带 usage，有真值不再按字符估算

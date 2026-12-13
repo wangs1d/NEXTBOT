@@ -1022,7 +1022,12 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                   // 直接复用上次结论（旧客户端每次重连都会重新上送，不缓存就每次白探 8s）。
                   const candidate = { baseUrl: mpBaseUrl, apiKey: mpApiKey, model: mpModel };
                   const fingerprint = bindingFingerprint(actorId, candidate);
-                  const unchanged = actorModelBindings.matches(actorId, candidate);
+                  // 短路口径（2026-12-13 扩）：绑定未变 **且** 视觉能力位已知才免探测。
+                  // 旧落盘绑定没有能力位（模型名又未必在白名单里）时补测一次——
+                  // 「用户的模型实测支持视觉就该看图」，测出后落仓、后续重连不再重测。
+                  const unchanged =
+                    actorModelBindings.matches(actorId, candidate) &&
+                    actorModelBindings.visionCapabilityOf(actorId) !== null;
                   const cached = unchanged ? null : bindingRejectionCache.get(fingerprint);
                   const verdict =
                     unchanged || cached ? null : await validateModelBinding(candidate);
@@ -1044,7 +1049,13 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                       }),
                     );
                   } else if (
-                    !actorModelBindings.set(actorId, candidate)
+                    !actorModelBindings.set(
+                      actorId,
+                      candidate,
+                      // 视觉能力实测位（2026-12-13）：校验探针顺手实测用户模型能否收图，
+                      // 未变化短路/拒绝缓存命中时 verdict 为 null → 保留已有结论不覆盖。
+                      verdict?.ok === true ? verdict.supportsVision : undefined,
+                    )
                   ) {
                     socket.send(
                       JSON.stringify({

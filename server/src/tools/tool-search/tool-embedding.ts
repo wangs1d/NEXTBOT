@@ -190,6 +190,16 @@ export function getToolEmbeddingCache(): ToolEmbeddingCache {
   return _cache;
 }
 
+/**
+ * 缓存内容版本（进程内）：向量集变化（模型/维度/补全批次）时改变。
+ * catalog 用它在目录重建之间复用同一个 ToolEmbeddingIndex，避免每次
+ * 重建都把数千条向量重新归一化 + 重建 ANN。
+ */
+export function getToolEmbeddingCacheRevision(): string {
+  const cache = getToolEmbeddingCache();
+  return `${cache.meta.model}:${cache.meta.dimension}:${cache.meta.builtAt}:${Object.keys(cache.entries).length}`;
+}
+
 /** 检查是否启用了 embedding 召回（provider 链上任一 provider 可能可用即算启用） */
 export function isEmbeddingSearchEnabled(): boolean {
   const cfg = getToolSearchConfig();

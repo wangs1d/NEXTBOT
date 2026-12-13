@@ -68,6 +68,12 @@ export type AssistantTurnInput = {
   finalText: string;
   mediaCards?: MediaCardItem[];
   renderBlocks?: ReadonlyArray<unknown>;
+  /**
+   * 结构化卡（2026-12-13 卡片通道）：主动推送卡（如快递状态卡）从这里进 done 帧
+   * 的 `pushedCards` 与信封 card 块。与工具中途推送的卡同一口径——没有图片地址、
+   * 只能经 blocks 渲染，所以不能塞进 mediaCards。
+   */
+  pushedCards?: Array<Record<string, unknown>>;
   proactive: ProactiveTurnMeta;
 };
 
@@ -83,6 +89,7 @@ export function buildAssistantTurnFrames(input: AssistantTurnInput): {
     finalText: input.finalText,
     ...(input.mediaCards?.length ? { mediaCards: input.mediaCards } : {}),
     ...(input.renderBlocks?.length ? { renderBlocks: input.renderBlocks } : {}),
+    ...(input.pushedCards?.length ? { pushedCards: input.pushedCards } : {}),
   });
   const structured = envelope.blocks.some((b) => b.type !== "text");
   const baseMessageId = `assistant-${input.traceId}`;
@@ -101,6 +108,9 @@ export function buildAssistantTurnFrames(input: AssistantTurnInput): {
     messageId,
     ...(tracker.hasBubbles ? { bubbles: tracker.snapshot } : {}),
     proactive: input.proactive,
+    // 结构化卡（2026-12-13）：信封 blocks 供独立卡渲染，done 顶层 pushedCards 供
+    // 客户端按 id 去重 / 回填对齐历史（与 chat-user-message 对话轮的 done 字段一致）。
+    ...(input.pushedCards?.length ? { extra: { pushedCards: input.pushedCards } } : {}),
   });
   return { frames: [frame], messageId, bubbles: tracker.snapshot.length };
 }

@@ -256,8 +256,11 @@ class ClientUpdateFlowController extends ChangeNotifier {
     return "Nextbot-Setup-$_version.exe";
   }
 
-  /// 差量路径：本机留有「已安装版本」的安装包、清单给了对应补丁 → 只下补丁。
-  /// 返回 null 表示无法走差量（调用方回落全量）；用户取消则抛出终止整轮下载。
+  /// 差量路径：本机有「已安装版本」的安装包、清单给了对应补丁 → 只下补丁。
+  /// 基线候选（按序）：①上一轮应用内更新留存的 NEXTBOT-<版本>.apk；
+  /// ②已安装包本体（sourceDir，与安装时分发文件逐字节一致）——手动安装/直装
+  /// 用户没有①也能走差量（2026-12-13）。返回 null 表示无法走差量（调用方
+  /// 回落全量）；用户取消则抛出终止整轮下载。
   Future<String?> _tryDelta() async {
     if (!_android || _patches.isEmpty) return null;
     final String installed;
@@ -271,9 +274,24 @@ class ClientUpdateFlowController extends ChangeNotifier {
     if (patch == null) return null;
     final Directory dir = _updateDir..createSync(recursive: true);
     final String sep = Platform.pathSeparator;
-    final File base = File("${dir.path}${sep}NEXTBOT-$installed.apk");
-    if (!base.existsSync()) return null;
-    if (patch.baseSize > 0 && base.lengthSync() != patch.baseSize) return null;
+    File base = File("${dir.path}${sep}NEXTBOT-$installed.apk");
+    if (!base.existsSync() ||
+        (patch.baseSize > 0 && base.lengthSync() != patch.baseSize)) {
+      // 没有留存基线（或大小与补丁基线不符）：退而用已安装包本体。大小校验
+      // 不过仍回落全量——宁可多下一次，也不能拿不匹配的基线合成出坏包。
+      final String? installedPath = await AndroidApkInstaller.installedApkPath();
+      if (installedPath == null) return null;
+      final File installedApk = File(installedPath);
+      if (!installedApk.existsSync()) return null;
+      if (patch.baseSize > 0 && installedApk.lengthSync() != patch.baseSize) {
+        debugPrint(
+          "[update-flow] installed apk size ${installedApk.lengthSync()} "
+          "!= patch baseSize ${patch.baseSize}, fallback to full",
+        );
+        return null;
+      }
+      base = installedApk;
+    }
 
     final File patchFile = File("${dir.path}$sep$installed-to-$_version.patch");
     final String targetName = _targetFileName()!;

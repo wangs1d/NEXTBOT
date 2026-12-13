@@ -2,8 +2,10 @@ import type { FastifyInstance } from "fastify";
 
 import { requireActor } from "../../http/request-actor.js";
 import {
+  isNotesChatSessionId,
   isSideChatSessionId,
   isSideChatSessionIdForActor,
+  notesChatSessionId,
   resolvePrimaryChatSessionId,
 } from "../../agent/master-chat-session.js";
 import {
@@ -15,12 +17,51 @@ import { readUserMessageClientId } from "../../external-model/chat-thread-client
 import { readMessageTimestampMeta } from "../../external-model/chat-thread-ts-meta.js";
 import { readThreadPresentation } from "../../external-model/chat-thread-presentation.js";
 import { isRecapEchoText } from "../../external-model/chat-thread-store.js";
-import { readActorTranscript } from "../../services/wal-transcript.js";
+import { readActorTranscript, readActorTranscriptMarks } from "../../services/wal-transcript.js";
+import { getTurnWalService } from "../../services/turn-wal-service.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
 import { getAgentRuntimeConfig } from "../../agent/agent-runtime-config.js";
 import type { AgentMemorySyncService } from "../../services/agent-memory-sync-service.js";
 import { clearAllMemoryForActor } from "../../services/memory-clear-service.js";
 import { deleteActorTranscriptTurns } from "../../services/wal-transcript.js";
+
+/**
+ * 历史回放按「整轮」截断（2026-12-13，对齐主流 IM「按序号增量同步」）。
+ *
+ * - 增量（带 afterSeq）：从最早的未同步轮次开始按序号取，装不下就停，
+ *   hasMore=true 时客户端用新的游标再拉一次即可连续追平，中间不漏轮次；
+ * - 全量（不带 afterSeq）：取最近的一段（与升级前行为一致）。
+ *
+ * 截断永远按整轮截：游标只推进到「整轮都已回传」的序号。
+ */
+export function selectHistoryGroups<T>(
+  groups: Array<{ seq: number | null; items: T[] }>,
+  opts: { afterSeq: number | null; sinceMs: number | null; limit: number },
+): { selected: Array<{ seq: number | null; items: T[] }>; hasMore: boolean } {
+  const { afterSeq, limit } = opts;
+  void opts.sinceMs;
+  if (afterSeq !== null) {
+    // 只取序号大于游标的轮次（没有序号的旧行只在全量时下发）
+    const rest = groups.filter((group) => group.seq != null && group.seq > afterSeq);
+    const selected: Array<{ seq: number | null; items: T[] }> = [];
+    let count = 0;
+    for (const group of rest) {
+      if (count + group.items.length > limit && selected.length > 0) break;
+      selected.push(group);
+      count += group.items.length;
+    }
+    return { selected, hasMore: selected.length < rest.length };
+  }
+  let count = 0;
+  let start = groups.length;
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const size = groups[i]!.items.length;
+    if (count + size > limit && start < groups.length) break;
+    start = i;
+    count += size;
+  }
+  return { selected: groups.slice(start), hasMore: false };
+}
 
 /**
  * 回放文本的长度上限（2026-10-24）。
@@ -37,6 +78,94 @@ export function capAssistantTextForHistory(text: string): string {
   const lastEnd = text.lastIndexOf(endMarker);
   if (lastEnd < 0) return text.slice(0, PROSE_CAP);
   return text.slice(0, lastEnd + endMarker.length);
+}
+
+/** 历史接口下发的单条气泡（WAL 与线程存储两条来源共用同一形态）。 */
+type ThreadHistoryItem = {
+  role: "user" | "assistant";
+  text: string;
+  ts: number | null;
+  clientMessageId?: string;
+  messageId?: string;
+  userImageUrls?: string[];
+  mediaCards?: unknown[];
+  eveningDigest?: Record<string, unknown>;
+  bubbles?: Array<{ id: string; text: string }>;
+  summaryCard?: Record<string, unknown>;
+  pushedCards?: unknown[];
+  blocks?: unknown[];
+};
+
+/**
+ * 线程存储（chat thread store）反解为气泡列表：升级前旁聊/笔记的历史只存在
+ * 这里（统一消息日志上线前这些线程不落 WAL）。WAL 有记录时用它做并集补旧，
+ * WAL 为空时就是唯一来源。
+ */
+function collectThreadStoreHistoryItems(threadKey: string): ThreadHistoryItem[] {
+  const msgs = getChatThreadStore().peekThread(threadKey) ?? [];
+  const items: ThreadHistoryItem[] = [];
+  for (const msg of msgs) {
+    if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
+    const content =
+      typeof msg.content === "string"
+        ? msg.content
+        : Array.isArray(msg.content)
+          ? msg.content
+              .filter(
+                (p): p is { type: "text"; text: string } =>
+                  !!p &&
+                  typeof p === "object" &&
+                  (p as { type?: string }).type === "text" &&
+                  typeof (p as { text?: unknown }).text === "string",
+              )
+              .map((p) => p.text)
+              .join("\n")
+          : "";
+    const parsed = readMessageTimestampPrefix(content);
+    const threadText = (parsed?.rest ?? content).trim();
+    // 卡片/媒体/摘要卡只存在于出口附着的呈现快照里。只读正文会让线程里
+    // 本已渲染的卡片在重启后整张消失（2026-12-11）。
+    const presentation = msg.role === "assistant" ? readThreadPresentation(msg) : null;
+    const text =
+      msg.role === "assistant" && (presentation?.text ?? "").trim()
+        ? (presentation?.text ?? "").trim()
+        : threadText;
+    if (!text || text.startsWith("[session-recap]")) continue;
+    // recap 回显（无标签的摘要复述残体）不是对话气泡，不下发（2026-10-12）。
+    if (isRecapEchoText(text)) continue;
+    // P1 通道分离配套（2026-10-12 回归修复）：新消息的时刻在 metadata `__ts`，
+    // 正文已无 [ts:] 帧——只解析正文会让 2026-10-11 之后的所有消息 ts=null，
+    // 客户端漫游回填全部按「现在」落位，时间排序/去重全乱。
+    const ts = readMessageTimestampMeta(msg) ?? parseMessageTimestamp(content);
+    const item: ThreadHistoryItem = {
+      role: msg.role,
+      // 正文同样要按卡片边界截断：行程卡 JSON 几十 KB，硬切 8000
+      // 会切出半截卡片标记，客户端解析失败 → 回放整张卡消失。
+      text:
+        msg.role === "assistant" ? capAssistantTextForHistory(text) : text.slice(0, 8000),
+      ts: ts ? ts.getTime() : null,
+    };
+    if (msg.role === "user") {
+      const clientId = readUserMessageClientId(msg);
+      if (clientId) item.clientMessageId = clientId;
+    } else if (presentation) {
+      if (Array.isArray(presentation.mediaCards) && presentation.mediaCards.length > 0) {
+        item.mediaCards = presentation.mediaCards;
+      }
+      if (Array.isArray(presentation.bubbles) && presentation.bubbles.length > 0) {
+        item.bubbles = presentation.bubbles;
+      }
+      if (presentation.summaryCard) item.summaryCard = presentation.summaryCard;
+      if (Array.isArray(presentation.pushedCards) && presentation.pushedCards.length > 0) {
+        item.pushedCards = presentation.pushedCards;
+      }
+      if (Array.isArray(presentation.blocks) && presentation.blocks.length > 0) {
+        item.blocks = presentation.blocks;
+      }
+    }
+    items.push(item);
+  }
+  return items;
 }
 
 /**
@@ -125,7 +254,7 @@ export function registerChatDataRoutes(
    *   换设备/清数据后也能回全量。客户端按 clientMessageId + 用户原文锚去重，
    *   与线程口径的回填走同一套合并逻辑。
    */
-  app.get<{ Querystring: { userId?: string; sessionId?: string; limit?: string; full?: string; since?: string } }>(
+  app.get<{ Querystring: { userId?: string; sessionId?: string; limit?: string; full?: string; since?: string; afterSeq?: string } }>(
     "/api/chat-data/history",
     async (request, reply) => {
       const query = request.query ?? {};
@@ -145,47 +274,68 @@ export function registerChatDataRoutes(
       const sinceRaw = Number.parseInt(query.since ?? "", 10);
       const sinceMs = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : null;
 
-      // 旁聊线程历史（2026-11-07）：sessionId 必须属于当前 actor 的 `side:` 会话。
-      // 旁聊是独立线程，没有 WAL 全量转录——只读该线程最近一段即可（full 忽略）。
+      // 线程归属（2026-12-14 统一消息日志）：sessionId 缺省/等于主会话 = 主对话；
+      // 旁聊 / 笔记 / 渠道隔离线程按归属校验后放行——所有线程共用同一份 WAL，
+      // 入口写入即可回放，不再有「旁聊不落 WAL」的旁路。隐身会话不参与跨端回放。
       const requestedSessionId = String(query.sessionId ?? "").trim();
-      const sideThread = isSideChatSessionId(requestedSessionId)
-        ? isSideChatSessionIdForActor(requestedSessionId, actorId)
-          ? requestedSessionId
-          : null
-        : undefined;
-      if (sideThread === null) {
-        return reply.code(403).send({ ok: false, message: "side chat session mismatch" });
+      const masterOn = getAgentRuntimeConfig().masterDelegation.enabled;
+      const primaryThread = resolvePrimaryChatSessionId(actorId, masterOn);
+      let threadKey: string;
+      if (!requestedSessionId || requestedSessionId === primaryThread) {
+        threadKey = primaryThread;
+      } else if (isSideChatSessionId(requestedSessionId)) {
+        if (!isSideChatSessionIdForActor(requestedSessionId, actorId)) {
+          return reply.code(403).send({ ok: false, message: "side chat session mismatch" });
+        }
+        threadKey = requestedSessionId;
+      } else if (isNotesChatSessionId(requestedSessionId)) {
+        if (requestedSessionId !== notesChatSessionId(actorId)) {
+          return reply.code(403).send({ ok: false, message: "notes session mismatch" });
+        }
+        threadKey = requestedSessionId;
+      } else if (requestedSessionId.startsWith(`${actorId}@`)) {
+        // 渠道隔离线程（actorId@channel）：同一账号的其他对话线程同样可回放
+        threadKey = requestedSessionId;
+      } else {
+        return reply.code(403).send({ ok: false, message: "unknown session" });
       }
+      const isMainThread = threadKey === primaryThread;
 
-      if (query.full === "1" && !sideThread) {
-        const turns = await readActorTranscript(actorId);
-        const messages: Array<{
-          role: "user" | "assistant";
-          text: string;
-          ts: number | null;
-          clientMessageId?: string;
-          userImageUrls?: string[];
-          mediaCards?: unknown[];
-          eveningDigest?: Record<string, unknown>;
-          bubbles?: Array<{ id: string; text: string }>;
-          summaryCard?: Record<string, unknown>;
-          pushedCards?: unknown[];
-        }> = [];
+      // 所有线程统一走 WAL：主对话 full=1 全量回放；旁聊/笔记等显式线程一律
+      // 按线程键读取（旧客户端不带 full 也读 WAL）。WAL 无记录时才回退线程存储
+      // （旁聊/笔记的存量历史只有线程存储里才有）。
+      if (query.full === "1" || !isMainThread) {
+        const turns = await readActorTranscript(
+          actorId,
+          undefined,
+          isMainThread ? undefined : threadKey,
+        );
+        // WAL 无记录的旁聊/笔记（升级前的老线程）走下面的线程存储分支。
+        if (isMainThread || turns.length > 0) {
+        // 按序号增量同步（2026-12-13，对齐主流 IM）：afterSeq=N 只回传序号大于 N 的
+        // 轮次。序号在消息落库时由服务端分配、严格递增，所以增量不依赖内容时间戳，
+        // 也不需要重叠窗口。没有序号的旧行只在全量（不带 afterSeq）时下发。
+        const afterSeqRaw = Number.parseInt(query.afterSeq ?? "", 10);
+        const afterSeq = Number.isFinite(afterSeqRaw) && afterSeqRaw >= 0 ? afterSeqRaw : null;
+        type HistoryItem = ThreadHistoryItem;
+        // 一轮的全部气泡为一组：截断只按整轮截，游标只推进到「整轮都已回传」的序号，
+        // 绝不会把只回传了一半的轮次标成已同步。
+        const groups: Array<{ seq: number | null; items: HistoryItem[] }> = [];
         for (const turn of turns) {
-          if (sinceMs !== null && (turn.ts ?? 0) <= sinceMs) continue;
+          // 同步序号 = max(到达序号, 回填版本序号)：入口行先落、收尾回填后
+          // seq 不变但 updatedSeq 推进——只按 seq 过滤会把「先拉到入口行、
+          // 游标已推过、之后才补全的回复」永久跳过（回复被吞）。
+          const syncSeq = Math.max(turn.seq ?? 0, turn.updatedSeq ?? 0);
+          if (afterSeq !== null && (syncSeq <= 0 || syncSeq <= afterSeq)) continue;
+          if (afterSeq === null && sinceMs !== null && (turn.ts ?? 0) <= sinceMs) continue;
+          const items: HistoryItem[] = [];
           // 用户轮只要“有文字或有图”就必须下发：纯图轮（文字被视觉管线
           // 置空）只靠 userImageUrls 承载内容，按文字判空会把整条用户
           // 消息连图一起丢掉。
           const hasUserPayload = Boolean(turn.userText) ||
             (Array.isArray(turn.userImageUrls) && turn.userImageUrls.length > 0);
           if (hasUserPayload) {
-            const item: {
-              role: "user" | "assistant";
-              text: string;
-              ts: number | null;
-              clientMessageId?: string;
-              userImageUrls?: string[];
-            } = {
+            const item: HistoryItem = {
               role: "user",
               text: turn.userText ? turn.userText.slice(0, 8000) : "",
               ts: turn.ts,
@@ -196,7 +346,7 @@ export function registerChatDataRoutes(
             if (turn.userImageUrls && turn.userImageUrls.length > 0) {
               item.userImageUrls = turn.userImageUrls;
             }
-            messages.push(item);
+            items.push(item);
           }
           // 纯媒体卡轮（工具只产图/卡、模型没写正文）assistantText 天然为空。
           // 只按正文判空会把整条图片回复丢掉——重装/换设备后「搜图的对话」
@@ -208,17 +358,7 @@ export function registerChatDataRoutes(
             Boolean(turn.summaryCard) ||
             (Array.isArray(turn.pushedCards) && turn.pushedCards.length > 0);
           if (hasAssistantPayload) {
-            const assistantItem: {
-              role: "user" | "assistant";
-              text: string;
-              ts: number | null;
-              messageId?: string;
-              mediaCards?: unknown[];
-              eveningDigest?: Record<string, unknown>;
-              bubbles?: Array<{ id: string; text: string }>;
-              summaryCard?: Record<string, unknown>;
-              pushedCards?: unknown[];
-            } = {
+            const assistantItem: HistoryItem = {
               role: "assistant",
               text: turn.assistantText
                 ? capAssistantTextForHistory(turn.assistantText)
@@ -228,12 +368,19 @@ export function registerChatDataRoutes(
               // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）。
               ts: turn.ts == null ? null : turn.ts + 1,
             };
-            // 普通轮次的 WAL messageId 是用户消息锚，不能拿来当助手泡 id；
-            // 只有无用户锚的轮次（明日预览 / 主动推送留底）才用它做助手 id——
-            // 推送落泡的客户端 id 是 `push-<stableKey>`，与这里同源，回填时按 id
-            // 去重，不会同一条通知在聊天记录里出现两遍（2026-12-03）。
-            if (turn.clientMessageId && (turn.eveningDigest || !turn.userText)) {
-              assistantItem.messageId = turn.clientMessageId;
+            // 助手回复的稳定 id（2026-12-14 统一消息日志，对齐主流「按消息 id
+            // 去重/升级」）：
+            // - 有用户锚的普通轮：`assistant-<用户消息 id>`，与 WS 直播流的
+            //   助手泡 id 同口径（chat-user-message.ts 的 assistantMessageId），
+            //   客户端按 id 原地升级，不再依赖文本包含关系（那是旧服务端兜底）；
+            // - 无用户锚的轮次（明日预览 / 主动推送留底）：沿用锚 id——推送
+            //   落泡的客户端 id 是 `push-<stableKey>`，与这里同源，回填时按 id
+            //   去重，不会同一条通知在聊天记录里出现两遍（2026-12-03）。
+            if (turn.clientMessageId) {
+              assistantItem.messageId =
+                  turn.eveningDigest || !turn.userText
+                      ? turn.clientMessageId
+                      : `assistant-${turn.clientMessageId}`;
             }
             // 本轮媒体卡随行下发（2026-11-09）：客户端重装/换设备后回填历史
             // 才能重建照片气泡；URL 指向服务端转存资产，跨设备仍可加载。
@@ -251,122 +398,92 @@ export function registerChatDataRoutes(
             if (turn.pushedCards && turn.pushedCards.length > 0) {
               assistantItem.pushedCards = turn.pushedCards;
             }
-            messages.push(assistantItem);
+            items.push(assistantItem);
+          }
+          groups.push({ seq: syncSeq > 0 ? syncSeq : null, items });
+        }
+        // 增量按同步序号升序处理：补全过的旧轮次会带着更大的 updatedSeq
+        // 跳回队尾，排好序才能保证游标推进是「前缀完整」的（不漏、不双拉）。
+        if (afterSeq !== null) {
+          groups.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+        }
+        // 整轮截断（见 selectHistoryGroups）：增量从最早的未同步轮次按序取，全量取最近一段
+        const { selected, hasMore } = selectHistoryGroups(groups, { afterSeq, sinceMs, limit });
+        const walMessages = selected.flatMap((group) => group.items);
+        // 存量线程历史并集（2026-12-14）：升级前的旁聊/笔记轮次只在 chat
+        // thread store 里。WAL 有记录后不再整体回退到线程存储，若不并集，
+        // 换设备/重装后这条线程就只剩升级后的新消息——旧轮次被静默吞掉。
+        // 只做「全量拉取」并集（增量按序号，旧轮次没有序号）；按用户锚
+        // （clientMessageId / 原文）判断该轮是否已在 WAL 里，避免双份。
+        const legacyOnly: ThreadHistoryItem[] = [];
+        if (!isMainThread && afterSeq === null) {
+          const legacyAll = collectThreadStoreHistoryItems(threadKey);
+          if (legacyAll.length > 0) {
+            const walUserIds = new Set<string>();
+            const walUserTexts = new Set<string>();
+            for (const item of walMessages) {
+              if (item.role !== "user") continue;
+              if (item.clientMessageId) walUserIds.add(item.clientMessageId);
+              const t = item.text.trim();
+              if (t) walUserTexts.add(t);
+            }
+            let legacyTurnInWal = false;
+            for (const item of legacyAll) {
+              if (item.role === "user") {
+                const t = item.text.trim();
+                legacyTurnInWal =
+                  (!!item.clientMessageId && walUserIds.has(item.clientMessageId)) ||
+                  (t.length > 0 && walUserTexts.has(t));
+                if (!legacyTurnInWal) legacyOnly.push(item);
+              } else if (!legacyTurnInWal) {
+                legacyOnly.push(item);
+              }
+            }
           }
         }
-        const sliced = messages.slice(-limit);
-        // 游标只推进到本次真正回传的最后一条：既不跳过中间轮次，也不因
-        // 截断（limit）而把更早的增量误标为已同步。
+        const messages =
+          legacyOnly.length > 0
+            ? [...legacyOnly, ...walMessages].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))
+            : walMessages;
+        // 时间戳游标（旧客户端兼容）：只推进到本次真正回传的最后一条。
         const nextSince =
-          sliced.length > 0
-            ? Math.max(...sliced.map((m) => m.ts ?? 0))
-            : sinceMs;
+          messages.length > 0 ? Math.max(...messages.map((m) => m.ts ?? 0)) : sinceMs;
+        // 序号游标：只推进到最后一个整轮回传的序号（未回传任何新轮次时保持原值）。
+        const nextAfterSeq = selected.length > 0 ? (selected[selected.length - 1]!.seq ?? afterSeq) : afterSeq;
+        // 最新序号按线程口径：主对话取全账号计数（主动推送等无线程行也算），
+        // 独立线程只认该线程自己的行——否则别的线程在写会让本线程的
+        // resync 判定永远为 false。
+        const latestSeq = isMainThread
+          ? Math.max(
+              getTurnWalService().lastSeqOf(actorId),
+              ...turns.map((turn) => Math.max(turn.seq ?? 0, turn.updatedSeq ?? 0)),
+            )
+          : Math.max(0, ...turns.map((turn) => Math.max(turn.seq ?? 0, turn.updatedSeq ?? 0)));
+        const marks = await readActorTranscriptMarks(actorId);
         return {
           ok: true,
           actorId,
-          sessionId: actorId,
+          sessionId: threadKey,
           source: "wal",
-          messages: sliced,
+          messages: messages.length > limit ? messages.slice(-limit) : messages,
           nextSince,
+          nextAfterSeq,
+          latestSeq,
+          hasMore,
+          // 本地游标已越过服务端最新序号 = 服务端历史被重置，客户端应作废游标全量重拉
+          resync: afterSeq !== null && afterSeq > latestSeq,
+          // 删除标记随增量下发：别的设备删掉/清空的轮次，本机同步时一并移除
+          deletedTurnIds: marks.deletedMessageIds,
+          ...(marks.clearedAt > 0 ? { clearedAt: marks.clearedAt } : {}),
         };
-      }
-
-      const masterOn = getAgentRuntimeConfig().masterDelegation.enabled;
-      const threadKey =
-        sideThread || resolvePrimaryChatSessionId(actorId, masterOn);
-      const msgs = getChatThreadStore().peekThread(threadKey) ?? [];
-
-      const messages: Array<{
-        role: "user" | "assistant";
-        text: string;
-        ts: number | null;
-        clientMessageId?: string;
-        mediaCards?: unknown[];
-        bubbles?: Array<{ id: string; text: string }>;
-        summaryCard?: Record<string, unknown>;
-        pushedCards?: unknown[];
-        blocks?: unknown[];
-      }> = [];
-      for (const msg of msgs) {
-        if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
-        const content =
-          typeof msg.content === "string"
-            ? msg.content
-            : Array.isArray(msg.content)
-              ? msg.content
-                  .filter(
-                    (p): p is { type: "text"; text: string } =>
-                      !!p &&
-                      typeof p === "object" &&
-                      (p as { type?: string }).type === "text" &&
-                      typeof (p as { text?: unknown }).text === "string",
-                  )
-                  .map((p) => p.text)
-                  .join("\n")
-              : "";
-        const parsed = readMessageTimestampPrefix(content);
-        const threadText = (parsed?.rest ?? content).trim();
-        // 旁聊没有 WAL：卡片/媒体/摘要卡只存在于出口附着的呈现快照里。
-        // 只读正文会让侧聊里本已渲染的卡片在重启后整张消失（2026-12-11）。
-        const presentation =
-          msg.role === "assistant" ? readThreadPresentation(msg) : null;
-        const text =
-          msg.role === "assistant" && (presentation?.text ?? "").trim()
-            ? (presentation?.text ?? "").trim()
-            : threadText;
-        if (!text || text.startsWith("[session-recap]")) continue;
-        // recap 回显（无标签的摘要复述残体）不是对话气泡，不下发（2026-10-12）。
-        if (isRecapEchoText(text)) continue;
-        // P1 通道分离配套（2026-10-12 回归修复）：新消息的时刻在 metadata `__ts`，
-        // 正文已无 [ts:] 帧——只解析正文会让 2026-10-11 之后的所有消息 ts=null，
-        // 客户端漫游回填全部按「现在」落位，时间排序/去重全乱。
-        const ts = readMessageTimestampMeta(msg) ?? parseMessageTimestamp(content);
-        const item: {
-          role: "user" | "assistant";
-          text: string;
-          ts: number | null;
-          clientMessageId?: string;
-          mediaCards?: unknown[];
-          bubbles?: Array<{ id: string; text: string }>;
-          summaryCard?: Record<string, unknown>;
-          pushedCards?: unknown[];
-          blocks?: unknown[];
-        } = {
-          role: msg.role,
-          // 旁聊正文同样要按卡片边界截断：行程卡 JSON 几十 KB，硬切 8000
-          // 会切出半截卡片标记，客户端解析失败 → 回放整张卡消失。
-          text:
-            msg.role === "assistant"
-              ? capAssistantTextForHistory(text)
-              : text.slice(0, 8000),
-          ts: ts ? ts.getTime() : null,
-        };
-        if (msg.role === "user") {
-          const clientId = readUserMessageClientId(msg);
-          if (clientId) item.clientMessageId = clientId;
-        } else if (presentation) {
-          if (Array.isArray(presentation.mediaCards) && presentation.mediaCards.length > 0) {
-            item.mediaCards = presentation.mediaCards;
-          }
-          if (Array.isArray(presentation.bubbles) && presentation.bubbles.length > 0) {
-            item.bubbles = presentation.bubbles;
-          }
-          if (presentation.summaryCard) item.summaryCard = presentation.summaryCard;
-          if (Array.isArray(presentation.pushedCards) && presentation.pushedCards.length > 0) {
-            item.pushedCards = presentation.pushedCards;
-          }
-          if (Array.isArray(presentation.blocks) && presentation.blocks.length > 0) {
-            item.blocks = presentation.blocks;
-          }
         }
-        messages.push(item);
       }
 
       return {
         ok: true,
         actorId,
         sessionId: threadKey,
-        messages: messages.slice(-limit),
+        messages: collectThreadStoreHistoryItems(threadKey).slice(-limit),
       };
     },
   );

@@ -33,6 +33,9 @@ class UserAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     final String? u = url;
     if (u == null || u.isEmpty) return fallback;
+    // 头像冷启首次闪一下：拿到完整 URL 即丢后台预热，重开应用时磁盘
+    // 已命中直接秒出。warm 内部按稳定键 + _inFlight 去重，重复构建无副作用。
+    MediaDiskCache.instance.warm(<String>[u]);
     return ClipOval(
       child: SizedBox(
         width: size,

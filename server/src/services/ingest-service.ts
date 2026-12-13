@@ -249,6 +249,7 @@ export class IngestService {
       case "image":
         result = await extractImage(payload.imageBase64 ?? "", payload.imageMimeType ?? "image/png", {
           visionExtract: this.opts.visionExtract,
+          actorId: input.actorId,
           hint: payload.hint,
         });
         break;

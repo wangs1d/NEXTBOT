@@ -18,9 +18,20 @@ import { resolvePrimaryExternalModelBinding } from "../../external-model/resolve
 import { readClientManifest } from "./client-manifest.js";
 import { BetaWhitelistService } from "../../services/beta-whitelist-service.js";
 import { getWebpayStore } from "../../services/webpay/webpay-store.js";
+import { isTestActorId } from "../../agent/actor-id.js";
+import { isGuestActorId } from "../../ws/session-identity.js";
 import type { HttpRouteDeps } from "./types.js";
 
 const DAY_MS = 86_400_000;
+
+/**
+ * 管理后台用户面只认真人账号：机器安装标识（`inst_…` 游客）与测试契约身份
+ * （`test:` / `probe:` …）不是「用户」，不允许进入用户列表与注册统计。
+ * 数据仍留在库/账号表里（设备身份要继续用于记忆与推送隔离），这里只是不展示。
+ */
+function adminVisibleAccounts<T extends { userId: string }>(accounts: T[]): T[] {
+  return accounts.filter((a) => !isGuestActorId(a.userId) && !isTestActorId(a.userId));
+}
 
 function localDay(ms: number): string {
   const d = new Date(ms);
@@ -567,7 +578,7 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
     const feedback = await feedbackStatusCounts();
 
     // —— 用户注册：总量、今日/近7日新增、活跃（最近活跃落在窗口内）、近14日逐日趋势 ——
-    const accounts = deps.agentAccountService?.listAll() ?? [];
+    const accounts = adminVisibleAccounts(deps.agentAccountService?.listAll() ?? []);
     const now = Date.now();
     let newToday = 0;
     let new7d = 0;
@@ -659,7 +670,7 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
   });
 
   app.get("/api/admin/users", { preHandler: requireAdmin }, async () => {
-    const accounts = deps.agentAccountService?.listAll() ?? [];
+    const accounts = adminVisibleAccounts(deps.agentAccountService?.listAll() ?? []);
     const now = Date.now();
     let newToday = 0;
     let new7d = 0;

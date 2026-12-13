@@ -30,6 +30,7 @@ import { join } from "node:path";
 
 import { isEphemeralActorId, isTestActorId } from "../agent/actor-id.js";
 import { getShortTermMemoryConfig, getCalendarDay } from "./short-term-memory-config.js";
+import { walActorDirOf } from "./turn-wal-service.js";
 import { writeJsonAtomic } from "../storage/atomic-json.js";
 import type { UnifiedExtraction, UnifiedProfileOp } from "../agentic-memory/unified-extractor.js";
 import { UNIFIED_EXTRACTION_BODY_LIMIT } from "../agentic-memory/unified-extractor.js";
@@ -94,12 +95,17 @@ export async function readWalTurns(
 ): Promise<WalTurnEntry[]> {
   const cfg = getShortTermMemoryConfig();
   const dir = opts?.walDir ?? resolveDataPath(cfg.walDir);
-  let dayFiles: string[];
-  try {
-    dayFiles = (await readdir(dir)).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).sort();
-  } catch {
-    return []; // WAL 目录不存在 → 无候选
+  // 账号隔离（2026-12-13）：新行在 <walDir>/actors/<actor>/；根目录旧行兼容读
+  const actorDir = walActorDirOf(dir, actorId);
+  const names = new Set<string>();
+  for (const base of [actorDir, dir]) {
+    try {
+      for (const f of (await readdir(base)).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))) names.add(f);
+    } catch {
+      /* 该来源无文件 */
+    }
   }
+  const dayFiles = [...names].sort().slice(-MAX_SCAN_DAYS);
 
   // 空 checkpoint（首次运行）→ 不设起始天，靠 MAX_SCAN_DAYS 护栏限制扫描窗口
   const startDay = sinceTs ? getCalendarDay(new Date(sinceTs)) : "";
@@ -107,33 +113,33 @@ export async function readWalTurns(
   for (const f of dayFiles) {
     const day = f.slice(0, 10);
     if (day < startDay) continue;
-    let raw: string;
-    try {
-      raw = await readFile(join(dir, f), "utf8");
-    } catch {
-      continue;
-    }
-    for (const line of raw.split("\n")) {
-      const t = line.trim();
-      if (!t) continue;
-      let entry: Record<string, unknown>;
+    for (const base of [actorDir, dir]) {
+      let raw: string;
       try {
-        entry = JSON.parse(t) as Record<string, unknown>;
+        raw = await readFile(join(base, f), "utf8");
       } catch {
         continue;
       }
-      if (entry.actorId !== actorId) continue;
-      const ts = typeof entry.ts === "string" ? entry.ts : "";
-      if (!ts || ts <= sinceTs) continue;
-      // 天数护栏：只扫最近 MAX_SCAN_DAYS 天，避免 checkpoint 丢失后全量重扫
-      if (dayFiles.indexOf(f) < dayFiles.length - MAX_SCAN_DAYS) continue;
-      out.push({
-        ts,
-        userText: typeof entry.userText === "string" ? entry.userText : "",
-        assistantText: typeof entry.assistantText === "string" ? entry.assistantText : "",
-        highSignal: entry.highSignal === true,
-        candidate: entry.profileCandidate === true,
-      });
+      for (const line of raw.split("\n")) {
+        const t = line.trim();
+        if (!t) continue;
+        let entry: Record<string, unknown>;
+        try {
+          entry = JSON.parse(t) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (entry.actorId !== actorId) continue;
+        const ts = typeof entry.ts === "string" ? entry.ts : "";
+        if (!ts || ts <= sinceTs) continue;
+        out.push({
+          ts,
+          userText: typeof entry.userText === "string" ? entry.userText : "",
+          assistantText: typeof entry.assistantText === "string" ? entry.assistantText : "",
+          highSignal: entry.highSignal === true,
+          candidate: entry.profileCandidate === true,
+        });
+      }
     }
   }
   out.sort((a, b) => a.ts.localeCompare(b.ts));
@@ -186,20 +192,38 @@ export function listWalActorIdsSync(opts?: {
   const dir = opts?.walDir ?? resolveDataPath(cfg.walDir);
   const days = Math.max(1, Math.floor(opts?.days ?? 7));
   const requireCandidate = opts?.requireCandidate ?? true;
-  let files: string[];
+  // 账号隔离（2026-12-13）：新行在 <walDir>/actors/<actor>/，旧行可能还在根目录
+  const actorRoot = join(dir, "actors");
+  const rootDays = new Set<string>();
   try {
-    files = readdirSync(dir)
-      .filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
-      .sort()
-      .slice(-days);
+    for (const f of readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))) rootDays.add(f);
   } catch {
-    return [];
+    /* 根目录无文件 */
+  }
+  const dayFiles = [...rootDays].sort().slice(-days);
+  const paths: string[] = dayFiles.map((f) => join(dir, f));
+  try {
+    for (const ent of readdirSync(actorRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      let actorDays: string[] = [];
+      try {
+        actorDays = readdirSync(join(actorRoot, ent.name))
+          .filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+          .sort()
+          .slice(-days);
+      } catch {
+        continue;
+      }
+      for (const f of actorDays) paths.push(join(actorRoot, ent.name, f));
+    }
+  } catch {
+    /* 尚未迁移到账号目录 */
   }
   const counts = new Map<string, { turns: number; candidates: number }>();
-  for (const file of files) {
+  for (const path of paths) {
     let raw: string;
     try {
-      raw = readFileSync(join(dir, file), "utf8");
+      raw = readFileSync(path, "utf8");
     } catch {
       continue;
     }

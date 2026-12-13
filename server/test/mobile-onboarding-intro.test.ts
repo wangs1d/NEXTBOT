@@ -64,14 +64,14 @@ test("extract: 称呼与名字的口语句式、尾缀、引号", () => {
 
 type FakeDeps = ReturnType<typeof makeDeps>;
 
-function makeDeps(accountDisplayName?: string) {
+function makeDeps(accountDisplayName?: string, opts?: { hasPriorConversation?: boolean }) {
   const kv = new Map<string, string>();
   const pushes: string[] = [];
   const broadcasts: string[] = [];
   const facts: { field: string; value: string }[] = [];
   const renames: string[] = [];
   const now = () => 1_762_000_000_000;
-
+  const state = { deliver: true };
   const memorySync = {
     getSnapshot(_actorId: string, keys?: string[]) {
       const entries: Record<string, string> = {};
@@ -99,13 +99,15 @@ function makeDeps(accountDisplayName?: string) {
     },
     trySendToDeviceClasses(_actorId: string, data: string, classes: string[]) {
       assert.deepEqual(classes, ["mobile"]);
+      if (!state.deliver) return false;
       pushes.push(data);
       return true;
     },
   };
   const accounts = {
     getByActorId() {
-      return accountDisplayName ? { displayName: accountDisplayName } : undefined;
+      // 2026-12-13：注册名 = 用户称呼（userAlias），不再是 Agent 的 displayName
+      return accountDisplayName ? { userAlias: accountDisplayName } : undefined;
     },
     async register(_actorId: string, displayName: string) {
       renames.push(displayName);
@@ -135,8 +137,10 @@ function makeDeps(accountDisplayName?: string) {
     wsRegistry: wsRegistry as never,
     now,
     secondBubbleDelayMs: 0,
+    // 用假件判历史：默认「第一次见面」，个案显式打开已有对话
+    hasPriorConversation: () => Boolean(opts?.hasPriorConversation),
   });
-  return { service, kv, pushes, broadcasts, facts, renames, memorySync };
+  return { service, kv, pushes, broadcasts, facts, renames, memorySync, state };
 }
 
 test("flow: 开场白两泡+取名卡随第二泡下发，注册称呼进事实库", async () => {
@@ -205,6 +209,74 @@ test("flow: 桌面端不触发", async () => {
   assert.equal(readOnboardingStage(d.memorySync as never, "u3"), null);
 });
 
+test("extract: 问候语永远不是名字（2026-12-13 「你好」事故）", () => {
+  for (const greeting of ["你好", "您好", "嗨", "hi", "Hello", "在吗", "在不在", "晚上好", "早上好", "哈喽"]) {
+    assert.equal(extractAgentName(greeting), null, `「${greeting}」不得被当成 Agent 名`);
+    assert.equal(extractUserAlias(greeting), null, `「${greeting}」不得被当成用户称呼`);
+  }
+  // 明确命名句式仍然生效
+  assert.equal(extractAgentName("叫你小来包吧"), "小来包");
+});
+
+test("flow: 开场白没送达就不记已发送，下次连接补发", async () => {
+  const d: FakeDeps = makeDeps();
+  d.state.deliver = false;
+  await d.service.maybeStart("u4", "mobile");
+  assert.equal(d.pushes.length, 0, "没送达就不该有帧");
+  assert.equal(readOnboardingStage(d.memorySync as never, "u4"), "awaiting_agent_name");
+  const stateRaw = JSON.parse(d.kv.get(`u4:${ONBOARDING_STATE_KV_KEY}`)!);
+  assert.equal(stateRaw.introSentAt, undefined, "未送达不得写 introSentAt");
+
+  // 设备连上后重连：补发两泡 + 取名卡，并记 introSentAt
+  d.state.deliver = true;
+  await d.service.maybeStart("u4", "mobile");
+  assert.equal(d.pushes.length, 3, "补发问候 + 问名 + 取名卡");
+  const after = JSON.parse(d.kv.get(`u4:${ONBOARDING_STATE_KV_KEY}`)!);
+  assert.ok(after.introSentAt, "送达后记 introSentAt");
+
+  // 已送达过就不再重复
+  const before = d.pushes.length;
+  await d.service.maybeStart("u4", "mobile");
+  assert.equal(d.pushes.length, before);
+});
+
+test("flow: 已经聊过天、只缺名字 → 只轻推取名字，不重演整套开场白", async () => {
+  const d: FakeDeps = makeDeps("小明", { hasPriorConversation: true });
+  // 模拟线上修复后的状态：阶段在等取名，但从未记过 introSentAt
+  d.kv.set(`u6:${ONBOARDING_STATE_KV_KEY}`, JSON.stringify({ stage: "awaiting_agent_name", at: "2026-12-13T00:00:00.000Z" }));
+  await d.service.maybeStart("u6", "mobile");
+  const bubbleFrames = d.pushes.filter((p) => p.includes("onboarding_name_prompt") || p.includes("first_meeting_intro"));
+  assert.equal(bubbleFrames.length, 1, "只有取名一问，不补发「嗨，小明，我是你的私人管家」");
+  const ask = JSON.parse(bubbleFrames[0]!).payload;
+  assert.equal(ask.finalText, "你想叫我什么呢，之后你也可以修改。");
+  assert.equal(JSON.stringify(d.pushes).includes("嗨，小明"), false, "不得重演开场白");
+  assert.equal(d.pushes.filter((p) => p.includes("onboarding.name_choices")).length, 1, "取名卡照常下发");
+  const state = JSON.parse(d.kv.get(`u6:${ONBOARDING_STATE_KV_KEY}`)!);
+  assert.equal(state.stage, "awaiting_agent_name", "仍在等取名");
+  assert.ok(state.introSentAt, "提示送达后不再重复");
+
+  const before = d.pushes.length;
+  await d.service.maybeStart("u6", "mobile");
+  assert.equal(d.pushes.length, before, "已提示过不重复");
+});
+
+test("flow: 状态 done 但名字缺失 → 校正回等取名并轻提示一次", async () => {
+  const d: FakeDeps = makeDeps("小明", { hasPriorConversation: true });
+  d.kv.set(`u7:${ONBOARDING_STATE_KV_KEY}`, JSON.stringify({ stage: "done", at: "2026-12-13T00:00:00.000Z" }));
+  await d.service.maybeStart("u7", "mobile");
+  assert.equal(d.pushes.filter((p) => p.includes("onboarding_name_prompt")).length, 1, "只提示取名");
+  assert.equal(readOnboardingStage(d.memorySync as never, "u7"), "awaiting_agent_name");
+});
+
+test("flow: 首句「你好」不再被兜底成 Agent 名，仍在等取名", async () => {
+  const d: FakeDeps = makeDeps();
+  await d.service.maybeStart("u5", "mobile");
+  await d.service.onUserText("u5", "你好");
+  assert.deepEqual(d.renames, [], "问候语不是名字");
+  assert.equal(readOnboardingStage(d.memorySync as never, "u5"), "awaiting_agent_name");
+  assert.ok(d.service.nameChoiceCardFor("u5"), "取名卡继续挂着");
+});
+
 /**
  * 端到端（全真实件）：新用户首次在手机端登录是否触发引导。
  * 唯一假件是 WS socket（收帧探针）；KV / 账号 / prefs / sqlite 事实库 /
@@ -232,8 +304,8 @@ test("e2e: 真实 KV+账号+prefs+事实库下，新用户手机端首连触发�
   const factStore = new StructuredFactStore(openAgenticSqlite(join(testTmp, "facts-e2e.db")));
   registerMemoryComponents({ factStore: factStore as never });
 
-  // 注册（新流程：称呼在注册表单填写，落账号 displayName）
-  await accounts.register(actor, "小明", actor);
+  // 注册（新流程：注册表单填的是「Agent 怎么称呼你」→ userAlias；Agent 名留空）
+  await accounts.register(actor, "", actor, "小明");
 
   // 真实连接注册表 + 假手机 socket（只当收帧探针）
   const phoneFrames: string[] = [];

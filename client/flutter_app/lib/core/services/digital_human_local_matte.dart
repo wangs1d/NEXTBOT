@@ -51,22 +51,25 @@ class DigitalHumanLocalMatte {
   /// 提速不在这一层牺牲画质，而是靠启动阶段的预热与预算（见类注释）。
   static const int _maxWorkDimension = 1024;
 
-  /// 蒙版精修参数（2026-12-06 用户要求「优化抠图 + 拉一下羽化」）。
+  /// 蒙版精修参数（2026-12-06「优化抠图 + 拉一下羽化」→ 2026-12-07「羽化再
+  /// 拉大一点」→ 2026-12-13「羽化还需要拉一点」，逐次拉宽过渡带）。
   ///
   /// 端上模型只在 256×256 上推理，直接放大到 1024 后边缘是粗锯齿，且发丝
   /// 外侧常混进白底像素（用户看到的「旁边一圈白光」）。这里不换更重的模型
   /// （selfie_multiclass 体积 16MB、同机推理慢 14 倍），而是在高分辨率原图
   /// 上做引导滤波，把蒙版边缘吸附到真实发丝/身体边界，再收紧羽化：
-  /// - 引导滤波（guided filter）：窗口半径 10、正则 0.006；
-  /// 羽化双阈值 0.26 / 0.78：过渡带从 0.28 拉宽到 0.52（2026-12-07 用户要求
-  /// 「羽化再拉大一点」——边缘仍有白色线条，过渡带太窄时污染像素还挂在
-  /// 较高 alpha 上，拉宽后白底残留落到低 alpha 区，叠加上雾状抑制基本不可见）；
-  /// - 低透明度雾状区抑制，去掉白底误检的软尾；
+  /// - 引导滤波（guided filter）：窗口半径 14、正则 0.006；
+  /// - 羽化双阈值 0.20 / 0.82：过渡带 0.62（历史 0.28 → 0.52 → 0.62）。
+  ///   过渡带越宽，白底误检像素越落进低 alpha 区，被下面的雾状抑制压掉；
+  /// - 低透明度雾状区抑制（hazeKnee 0.18），去掉白底误检的软尾；
   /// - 最后 1px 收缩，清掉残余白边。
+  ///
+  /// 注意：改这里面任何参数，必须同步 +1 DigitalHumanAvatarStore 的
+  /// _localCutoutRecipe，否则已落盘的 -local 抠图会一直命中，改动不生效。
   static const int _guidedRadius = 14;
   static const double _guidedEps = 0.006;
-  static const double _alphaLow = 0.26;
-  static const double _alphaHigh = 0.78;
+  static const double _alphaLow = 0.20;
+  static const double _alphaHigh = 0.82;
   static const double _hazeKnee = 0.18;
 
   static Future<void>? _inFlight;

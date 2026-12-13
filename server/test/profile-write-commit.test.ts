@@ -141,3 +141,55 @@ test("串行链：前一个任务失败不阻断后一个", async () => {
   const ok = await runProfileSerialized(actorId, async () => "ok");
   assert.equal(ok, "ok");
 });
+
+test(
+  "串行临界区内嵌套 commitProfileWrite 同一 actor 不死锁（重入契约）",
+  withTempStore(async (store, actorId) => {
+    // 聚合器持锁后经唯一落盘口提交同一 actor：内层必须内联执行而非排到自己队尾
+    const nested = runProfileSerialized(actorId, () =>
+      commitProfileWrite(store, actorId, (md) => `${md}- 居住地：成都\n`, {
+        writer: "UserProfileAggregator",
+      }),
+    );
+    const result = await Promise.race([
+      nested,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("嵌套提交挂死：同一 actor 的写链自等待")), 2_000).unref(),
+      ),
+    ]);
+    assert.equal(result.changed, true);
+    assert.ok((await store.read(actorId)).includes("居住地：成都"));
+  }),
+);
+
+test("写锁超龄只告警不释放：后续写仍按序排队", async () => {
+  const actorId = "stall-warn@example.com";
+  const events: string[] = [];
+  const warns: string[] = [];
+  const prevWarn = console.warn;
+  const prevMs = process.env.AGENT_PROFILE_WRITE_STALL_WARN_MS;
+  process.env.AGENT_PROFILE_WRITE_STALL_WARN_MS = "20";
+  console.warn = (msg?: unknown) => {
+    warns.push(String(msg));
+  };
+  try {
+    const first = runProfileSerialized(actorId, async () => {
+      events.push("first:start");
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      events.push("first:end");
+    });
+    const second = runProfileSerialized(actorId, async () => {
+      events.push("second:start");
+    });
+    await Promise.all([first, second]);
+    assert.deepEqual(events, ["first:start", "first:end", "second:start"], "告警不得释放锁");
+    assert.ok(
+      warns.some((line) => line.includes("写锁持有超龄") && line.includes(actorId)),
+      `应打印超龄告警，实际：${warns.join(" | ")}`,
+    );
+  } finally {
+    console.warn = prevWarn;
+    if (prevMs === undefined) delete process.env.AGENT_PROFILE_WRITE_STALL_WARN_MS;
+    else process.env.AGENT_PROFILE_WRITE_STALL_WARN_MS = prevMs;
+  }
+});

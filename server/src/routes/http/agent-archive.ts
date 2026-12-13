@@ -9,10 +9,12 @@
 //   - 冻结层 agent/SOUL.md 与演化层 disposition.md 是**两份真实文件**，这里
 //     不加第三个人格源，人格出口仍唯一（buildPersonaPrompt）；
 //   - 冻结层只按「句」改写，标题结构不让动（改坏了整份人格就散了）；
-//   - 处置层是**部署级**的（data/profile/soul，不分账号）——单人部署无感，
-//     多账号部署下改动对所有账号生效，UI 侧需要如实说明。
+//   - 冻结层与演化层都按账号隔离（2026-12-13）：profile/soul/actors/<actor>/
+//     {SOUL,disposition}.md，读写一律用请求者自己的 actorId。此前两份都是
+//     部署级单文件，A 账号的称呼习惯/人格改写会进 B 账号的 prompt。
 import type { FastifyInstance } from "fastify";
 
+import { requireActor } from "../../http/request-actor.js";
 import {
   readDispositionEntries,
   readSoulDoc,
@@ -21,20 +23,24 @@ import {
 } from "../../agent/soul-store.js";
 
 export function registerAgentArchiveRoutes(app: FastifyInstance): void {
-  app.get("/api/agent-archive/soul", async () => {
+  app.get("/api/agent-archive/soul", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return {
       ok: true,
-      doc: readSoulDoc(),
-      entries: readDispositionEntries(),
+      doc: readSoulDoc(actorId),
+      entries: readDispositionEntries(actorId),
     };
   });
 
   app.post("/api/agent-archive/soul", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const body = (request.body ?? {}) as { key?: string; value?: string };
     const key = String(body.key ?? "").trim();
     const value = String(body.value ?? "");
     if (!key) return reply.code(400).send({ ok: false, error: "key required" });
-    const entries = upsertDispositionEntry(key, value);
+    const entries = upsertDispositionEntry(key, value, actorId);
     if (!entries) {
       return reply.code(400).send({
         ok: false,
@@ -45,6 +51,8 @@ export function registerAgentArchiveRoutes(app: FastifyInstance): void {
   });
 
   app.post("/api/agent-archive/soul-doc", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const body = (request.body ?? {}) as {
       section?: unknown;
       line?: unknown;
@@ -56,12 +64,12 @@ export function registerAgentArchiveRoutes(app: FastifyInstance): void {
     if (!Number.isInteger(section) || !Number.isInteger(line)) {
       return reply.code(400).send({ ok: false, error: "section/line must be integers" });
     }
-    if (!updateSoulDocLine(section, line, text)) {
+    if (!updateSoulDocLine(section, line, text, actorId)) {
       return reply.code(400).send({
         ok: false,
         error: "改写失败：句子 1-200 字，且段/行必须存在",
       });
     }
-    return { ok: true, doc: readSoulDoc() };
+    return { ok: true, doc: readSoulDoc(actorId) };
   });
 }

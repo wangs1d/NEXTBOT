@@ -6,8 +6,8 @@ import "package:webview_windows/webview_windows.dart";
 import "../../widgets/app_window_titlebar.dart";
 import "album_page.dart";
 import "gallery_page.dart";
-import "gallery_review_page.dart";
 import "gallery_wall_host.dart";
+
 
 /// 图库工作台：常用工具「图库」入口的全屏落地页。
 ///
@@ -15,9 +15,9 @@ import "gallery_wall_host.dart";
 /// [GalleryWorkbenchPage.show] 打开，页内左上角返回按钮退出。
 ///
 /// 三个视图（顶部切换，IndexedStack 保活）：
+///   相册   —— 系统相册 / 云端图库（复用 AlbumPage，分页 + 删除）；
 ///   照片墙 —— 3D 时间走廊（WebView 承载 /gallery-wall，服务端 three.js 场景）；
-///   管理   —— 2D 网格（复用 GalleryPage：上传/多选批量删/收藏）；
-///   回顾   —— 盲盒清理（随机 15 张三向滑断舍离）+ 记忆放映。
+///   管理   —— 2D 网格（复用 GalleryPage：上传/多选批量删/收藏）。
 ///
 /// WebView 懒启动铁律：本页只允许作为路由页在用户主动进入时挂载，
 /// 挂载即调用 host.ensureStarted()（WebView2 提前创建会产生幽灵窗，
@@ -38,7 +38,7 @@ class GalleryWorkbenchPage extends StatefulWidget {
   State<GalleryWorkbenchPage> createState() => _GalleryWorkbenchPageState();
 }
 
-enum _GalleryView { album, wall, manage, review }
+enum _GalleryView { album, wall, manage }
 
 class _GalleryWorkbenchPageState extends State<GalleryWorkbenchPage> {
   final GalleryWallHost _host = GalleryWallHost.instance;
@@ -83,7 +83,6 @@ class _GalleryWorkbenchPageState extends State<GalleryWorkbenchPage> {
           const AlbumPage(),
           _buildWallView(),
           const GalleryPage(embedded: true),
-          const GalleryReviewPage(),
         ],
       ),
     );
@@ -133,13 +132,6 @@ class _GalleryWorkbenchPageState extends State<GalleryWorkbenchPage> {
             selected: _view == _GalleryView.manage,
             cs: cs,
             onTap: () => setState(() => _view = _GalleryView.manage),
-          ),
-          const SizedBox(width: 8),
-          _ToggleChip(
-            label: "回顾 🎲",
-            selected: _view == _GalleryView.review,
-            cs: cs,
-            onTap: () => setState(() => _view = _GalleryView.review),
           ),
         ],
       ),

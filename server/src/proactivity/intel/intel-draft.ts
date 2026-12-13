@@ -4,51 +4,23 @@
 // 日期、时刻、单号），以及挡住跨天投递后失真的相对时间（「明天」变成今天说）。
 // 不合格就退回成稿阶段重写，不放行半真半假的话。
 import type { IntelEntry } from "./intel-types.js";
+import { extractHighRiskTokens, normalizeForGrounding } from "../grounding.js";
 
 const MAX_DRAFT_CHARS = 300;
 
-/** 错一个就是事故的事实 token：必须在条目自己的内容里能找到出处 */
-const FACT_PATTERNS: RegExp[] = [
-  /[¥￥$]\s?\d[\d,]*(?:\.\d+)?/g,
-  /\d[\d,]*(?:\.\d+)?\s*(?:元|块钱?|万美元|美元|万元|欧元|日元)/g,
-  /\b[A-Z]{1,3}\d{2,4}\b/g,
-  /\d{1,2}\s*月\s*\d{1,2}\s*[日号]/g,
-  /\d{1,2}\s*[:：]\s*\d{2}/g,
-  /\d{4,}[-—]?\d{0,}/g,
-  /\d+(?:\.\d+)?\s*%/g,
-];
-
 /** 只在本条跨天才有害的相对时间词 */
 const RELATIVE_DAY_WORDS = ["今天", "今日", "今晚", "明天", "明日", "明早", "明晚", "后天", "昨天", "昨日", "前天"];
-
-function normalize(text: string): string {
-  return text
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[\s,，]/g, "");
-}
 
 function localDay(ms: number): string {
   const d = new Date(ms);
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
-function extractFacts(draft: string): string[] {
-  const out: string[] = [];
-  for (const pattern of FACT_PATTERNS) {
-    for (const match of draft.matchAll(pattern)) {
-      const token = normalize(match[0]);
-      if (token) out.push(token);
-    }
-  }
-  return out;
-}
-
 /** 草稿里的每个高风险事实都要在目录行/详情/原文里有出处 */
 export function isDraftGrounded(draft: string, entry: IntelEntry): boolean {
-  const facts = extractFacts(draft);
+  const facts = extractHighRiskTokens(draft);
   if (facts.length === 0) return true;
-  const source = normalize(`${entry.brief}\n${entry.detail}\n${entry.raw.title}\n${entry.raw.text}`);
+  const source = normalizeForGrounding(`${entry.brief}\n${entry.detail}\n${entry.raw.title}\n${entry.raw.text}`);
   return facts.every((fact) => source.includes(fact));
 }
 

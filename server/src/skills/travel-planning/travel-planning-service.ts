@@ -37,8 +37,8 @@ import {
   type DestinationCoverSource,
 } from './travel-destination-cover-store.js';
 import { compressImage } from '../../services/image-caption-service.js';
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from '../../external-model/resolve-provider.js';
-import { modelSupportsVision } from '../../external-model/vision-support.js';
+import { bypassChatRequestExtras } from '../../external-model/resolve-provider.js';
+import { unifiedLlmClient } from '../../external-model/unified-llm.js';
 import OpenAI from 'openai';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -6975,15 +6975,17 @@ export class PlanningService {
     // 缺席——贵阳封面水印图漏网根因之一）降级 SiliconFlow Qwen2.5-VL 侧车，
     // 复用既有 SILICONFLOW_API_KEY（TRAVEL_COVER_VLM_MODEL 可换型号）。
     // 两路都不可用才回退关键词预排序。
-    const cfg = resolvePrimaryLlmClientConfig();
+    // 目的地图库是跨账号共享资产，调用点无账号上下文：按平台绑定解析
+    //（云端无平台 API → 空；主模型支持视觉时直用，否则降级 SiliconFlow 侧车）。
+    const resolved = unifiedLlmClient();
     let apiKey = '';
     let baseURL = '';
     let model = '';
     let mainModel = false;
-    if (cfg?.apiKey && cfg.model && modelSupportsVision(cfg.model)) {
-      apiKey = cfg.apiKey;
-      baseURL = cfg.baseURL;
-      model = cfg.model;
+    if (resolved?.config.apiKey && resolved.config.model && resolved.config.visionSupported) {
+      apiKey = resolved.config.apiKey;
+      baseURL = resolved.config.baseURL;
+      model = resolved.config.model;
       mainModel = true;
     } else if (process.env.SILICONFLOW_API_KEY?.trim()) {
       apiKey = process.env.SILICONFLOW_API_KEY.trim();

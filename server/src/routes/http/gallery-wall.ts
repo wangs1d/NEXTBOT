@@ -93,6 +93,7 @@ export function registerGalleryWallRoutes(
     const limit = Number(body.limit);
     try {
       const result = await analyzePendingPhotos(partition.kit, {
+        actorId: partition.actorId,
         limit: Number.isFinite(limit) ? limit : undefined,
         analyzeFn: deps.analyzeFn,
       });

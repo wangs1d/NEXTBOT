@@ -8,8 +8,9 @@
 //  - 时间一律走注入的 now()（禁 Date.now()/无参 new Date()），测试可注入固定时钟。
 //  - 自然日按 UTC+8 计算（中国区固定时区，不依赖服务器本地时区）。
 import { getDataDir } from "../../config/data-dir.js";
-import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { isTestActorId } from "../../agent/actor-id.js";
+import { isGuestActorId, looksLikeAccountId } from "../../ws/session-identity.js";
+import { join } from "node:path";
 
 import { openSqlite } from "../../storage/sqlite.js";
 import type { Database as SqliteDatabase } from "better-sqlite3";
@@ -120,9 +121,6 @@ type RawEvent = {
   weekday: number;
 };
 
-function userKey(e: RawEvent): string {
-  return e.actor_id ? "a:" + e.actor_id : "i:" + e.install_id;
-}
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
@@ -457,12 +455,44 @@ export class UsageAnalyticsStore {
   private compute(db: SqliteDatabase, ctx: UsageSummaryContext): UsageSummary {
     const now = this.now();
     const today = cstDay(now);
-    const all = db
-      .prepare(
-        `SELECT event, install_id, actor_id, platform, session_id, props_json, client_ts, received_at, day, hour, weekday
+    // 测试/压测身份一律不进统计：契约见 agent/actor-id.ts（test:/probe:/e2e: 等）。
+    // 事件本身保留在库里（TTL 清理负责物理删除），聚合与管理台永不显示。
+    const all = (
+      db
+        .prepare(
+          `SELECT event, install_id, actor_id, platform, session_id, props_json, client_ts, received_at, day, hour, weekday
          FROM usage_events WHERE received_at >= ?`,
-      )
-      .all(now - 60 * DAY_MS) as RawEvent[];
+        )
+        .all(now - 60 * DAY_MS) as RawEvent[]
+    ).filter((e) => !isTestActorId(e.actor_id) && !isTestActorId(e.install_id));
+
+    // 设备身份缝合：同一台设备登录前以 `inst_…` 游客上报、登录后改成账号邮箱
+    // 上报，两批事件必须算同一个人。否则后台会把一台设备显示成两个「用户」
+    // （列表里冒出 `inst_76976` 这种机器名），DAU/留存也会重复计数。
+    // 归属规则：游客事件归给该 install 之后第一次登录的账号；登录之后的匿名段
+    // 则归给此前最近一次登录的账号（同一设备换号时不会把旧号用量算给新号）。
+    const accountsByInstall = new Map<string, Array<{ actor: string; at: number }>>();
+    for (const e of all) {
+      const actor = e.actor_id?.trim() ?? "";
+      if (!looksLikeAccountId(actor) || isTestActorId(actor)) continue;
+      const list = accountsByInstall.get(e.install_id) ?? [];
+      list.push({ actor, at: e.received_at });
+      accountsByInstall.set(e.install_id, list);
+    }
+    for (const list of accountsByInstall.values()) list.sort((a, b) => a.at - b.at);
+    const stitchedActor = (install: string, at: number): string | null => {
+      const list = accountsByInstall.get(install);
+      if (!list?.length) return null;
+      for (const row of list) if (row.at >= at) return row.actor;
+      return list[list.length - 1]!.actor;
+    };
+    const uk = (e: RawEvent): string => {
+      const actor = e.actor_id?.trim() ?? "";
+      if (actor && !isGuestActorId(actor)) return "a:" + actor;
+      const stitched = stitchedActor(e.install_id, e.received_at);
+      // 未缝合的游客设备按安装标识计入 KPI（设备也是活跃面），但不作为「用户」展示。
+      return stitched ? "a:" + stitched : "i:" + e.install_id;
+    };
 
     const out = emptySummary();
     out.eventCount = all.length;
@@ -473,7 +503,7 @@ export class UsageAnalyticsStore {
 
     const activeEvents = new Set(["session_start", "heartbeat", "feature_use", "session_end"]);
     const active = all.filter((e) => activeEvents.has(e.event));
-    const usersOn = (day: string) => new Set(active.filter((e) => e.day === day).map(userKey));
+    const usersOn = (day: string) => new Set(active.filter((e) => e.day === day).map(uk));
     const dauUsers = usersOn(today);
     out.kpi.dau = dauUsers.size;
 
@@ -492,8 +522,8 @@ export class UsageAnalyticsStore {
       row.prev = registered > 0 ? round1((usersOn(prevDay).size / registered) * 100) : 0;
     });
 
-    const wauUsers = new Set(active.filter((e) => e.day > shiftDay(today, -7) && e.day <= today).map(userKey));
-    const mauUsers = new Set(active.filter((e) => e.day > shiftDay(today, -30) && e.day <= today).map(userKey));
+    const wauUsers = new Set(active.filter((e) => e.day > shiftDay(today, -7) && e.day <= today).map(uk));
+    const mauUsers = new Set(active.filter((e) => e.day > shiftDay(today, -30) && e.day <= today).map(uk));
     out.kpi.dau7 = wauUsers.size;
     out.kpi.mau = mauUsers.size;
     out.kpi.stickiness = mauUsers.size > 0 ? round1((dauUsers.size / mauUsers.size) * 100) : null;
@@ -503,14 +533,14 @@ export class UsageAnalyticsStore {
     const durationOf = (e: RawEvent) => durationFromProps(JSON.parse(e.props_json || "{}"));
     const durations = ends.map(durationOf).filter((d) => d > 0);
     const totalMs = durations.reduce((a, b) => a + b, 0);
-    const distinctDurationUsers = new Set(ends.map(userKey)).size;
+    const distinctDurationUsers = new Set(ends.map(uk)).size;
     out.kpi.sessions = new Set(ends.map((e) => e.session_id)).size;
     out.kpi.avgDurationMin = distinctDurationUsers ? round1(totalMs / distinctDurationUsers / 60000) : 0;
     out.kpi.medianDurationMin = round1(median(durations) / 60000);
     out.durationSeries = day14.map((day) => {
       const dayEnds = ends.filter((e) => e.day === day);
       const ds = dayEnds.map(durationOf).filter((d) => d > 0);
-      const u = new Set(dayEnds.map(userKey)).size;
+      const u = new Set(dayEnds.map(uk)).size;
       return { day, avg: u ? round1(ds.reduce((a, b) => a + b, 0) / u / 60000) : 0, median: round1(median(ds) / 60000) };
     });
 
@@ -534,7 +564,7 @@ export class UsageAnalyticsStore {
     const firstDayByUser = new Map<string, string>();
     const activeDaySet = new Set<string>();
     for (const e of active) {
-      const k = userKey(e);
+      const k = uk(e);
       const prev = firstDayByUser.get(k);
       if (!prev || e.day < prev) firstDayByUser.set(k, e.day);
       activeDaySet.add(k + "|" + e.day);
@@ -568,7 +598,7 @@ export class UsageAnalyticsStore {
     const mobile = starts.filter((e) => e.platform === "mobile").length;
     const desktop = starts.filter((e) => e.platform === "desktop").length;
     const avgByPlatform = (p: string) => {
-      const set = new Set(ends.filter((e) => e.platform === p).map(userKey));
+      const set = new Set(ends.filter((e) => e.platform === p).map(uk));
       const ms = ends.filter((e) => e.platform === p).map(durationOf).reduce((a, b) => a + b, 0);
       return set.size ? round1(ms / set.size / 60000) : 0;
     };
@@ -579,10 +609,11 @@ export class UsageAnalyticsStore {
     for (const e of all) heat[e.weekday][e.hour] += 1;
     out.heatmap = heat;
 
-    // 活跃用户 Top：按时长聚合
+    // 活跃用户 Top：按时长聚合。只出真实账号——未缝合的游客设备（`i:` 键）
+    // 与无账号的兼容身份不是「用户」，后台列表里绝不出现 `inst_…` 机器名。
     const byUser = new Map<string, { ms: number; platform: string; last: number; features: Map<string, number> }>();
     for (const e of ends) {
-      const k = userKey(e);
+      const k = uk(e);
       const cur = byUser.get(k) ?? { ms: 0, platform: e.platform, last: 0, features: new Map() };
       cur.ms += durationOf(e);
       cur.last = Math.max(cur.last, e.received_at);
@@ -591,7 +622,7 @@ export class UsageAnalyticsStore {
     }
     for (const e of all) {
       if (e.event !== "feature_use") continue;
-      const k = userKey(e);
+      const k = uk(e);
       const cur = byUser.get(k);
       if (!cur) continue;
       const raw = String(JSON.parse(e.props_json || "{}").feature || "").trim();
@@ -601,6 +632,7 @@ export class UsageAnalyticsStore {
     }
     out.topUsers = [...byUser.entries()]
       .filter(([k]) => k.startsWith("a:"))
+      .filter(([k]) => looksLikeAccountId(k.slice(2)) || ctx.accountName?.(k.slice(2)) != null)
       .map(([k, v]) => {
         const actorId = k.slice(2);
         const topFeature = [...v.features.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || "-";

@@ -40,11 +40,10 @@ import {
   type UnifiedLlmClient,
 } from "../agentic-memory/unified-extractor.js";
 import {
-  resolveOpenAiApiKey,
-  getAgenticMemoryLlmModel,
   getLowSignalBufferMaxItems,
   getLowSignalBufferMaxChars,
 } from "../agentic-memory/env.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 
 export type MemoryCandidate = {
   id?: string;
@@ -589,15 +588,15 @@ export class MemoryConsolidationService {
   }
 
   private async summarizeLowSignal(actorId: string, text: string): Promise<string> {
-    const apiKey = resolveOpenAiApiKey();
     const keyLines = extractKeyLowSignalLines(text);
-    if (!apiKey) {
+    const resolved = unifiedLlmClient(actorId);
+    if (!resolved) {
       return [...keyLines, text.slice(0, 3000)].filter(Boolean).join("\n");
     }
+    const model = resolved.config.model;
 
     try {
-      // maxRetries:1：SDK 默认 2 次静默重试会让瞬时失败双倍烧 token
-      const openai = new OpenAI({ apiKey, maxRetries: 1 });
+      const openai = resolved.client;
       const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
         {
           role: "system",
@@ -607,7 +606,7 @@ export class MemoryConsolidationService {
         { role: "user", content: text },
       ];
       const response = await openai.chat.completions.create({
-        model: getAgenticMemoryLlmModel(),
+        model,
         temperature: 0.3,
         messages,
       });
@@ -617,7 +616,7 @@ export class MemoryConsolidationService {
         stage: "memory_flush_summarize",
         inputChars: JSON.stringify(messages).length,
         outputChars: summary.length,
-        model: getAgenticMemoryLlmModel(),
+        model,
         actorId,
       });
       return [...keyLines, summary].filter(Boolean).join("\n");

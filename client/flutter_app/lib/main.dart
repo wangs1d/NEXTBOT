@@ -36,6 +36,7 @@ import "core/models/turn_state.dart";
 import "core/utils/agent_result_parser.dart";
 import "core/utils/assistant_text_sanitizer.dart";
 import "core/utils/server_history_parser.dart";
+import "core/utils/server_history_sync.dart";
 import "core/utils/content_summary_parser.dart";
 import "core/services/app_auto_start.dart";
 import "core/services/agent_name_store.dart";
@@ -2046,6 +2047,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                   .toList()
               : null;
           if (newCards == null || newCards.isEmpty) return;
+          // 边说边出图：卡片渲染前即预热缩略图（2026-12-13，与手机端同口径）。
+          warmIncomingMediaCards(newCards);
           final int? existingIdx = _messageIndexById(mediaMessageId ?? "");
           if (existingIdx == null || existingIdx >= _messages.length) return;
           setState(() {
@@ -4969,7 +4972,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
 
     // 服务端精准删除这一轮（不清空整个会话上下文 / Agent 记忆）。
-    // 主动推送等无归属消息不在服务端对话线程里，不发请求。
+    // 主动消息（明日预览 / 提醒 / 主动触达）不属于任何一轮，但它的气泡 id 就是
+    // 服务端对话历史（WAL）里的 messageId（2026-12-13 统一消息身份）：按 id 删，
+    // 其他设备同步时按同一个 id 移除；不带正文，避免误删同文的其他消息。
     if (anchorId != null) {
       final int anchorIdx =
           _messages.indexWhere((ChatMessage m) => m.messageId == anchorId);
@@ -4977,6 +4982,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         anchorId,
         anchorIdx >= 0 ? _messages[anchorIdx].text : null,
       ));
+    } else {
+      unawaited(_notifyServerDeleteTurn(messageId, null));
     }
 
     if (!mounted) return;
@@ -5058,33 +5065,133 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     });
   }
 
-  /// 跨端历史回填：GET /api/chat-data/history?full=1 从服务端 turn WAL
+  /// 跨端历史回填：GET /api/chat-data/history?full=1&afterSeq=N 从服务端 turn WAL
   /// （聊天记录权威源）反解完整转史，按轮合并进当前聊天流并逐条落本地
-  /// Isar（下次启动直接命中）。与手机端 mobile_chat_controller 的
-  /// _pullServerHistory/_mergeServerTurns 同一套锚定去重语义：
+  /// Isar（下次启动直接命中）。
+  ///
+  /// 序号增量同步（2026-12-13，对齐主流 IM，与手机端 mobile_chat_controller 同一份
+  /// 游标实现，见 server_history_sync.dart）：本地持久化上次同步到的服务端序号，
+  /// 之后只拉序号更大的整轮，hasMore 时连续追平；无游标才全量。服务端下发的
+  /// 删除 / 清空标记一并应用到本机。
+  ///
+  /// 与手机端的 _pullServerHistory/_mergeServerTurns 同一套锚定去重语义：
   /// - 锚 = 用户消息：clientMessageId 命中 / 用户原文精确命中 / 纯图占位
   ///   （服务端「（用户发送了…」↔ 本地「（见图）」）→ 整轮跳过，
   ///   分泡/塌缩形态差异不再制造双份；
   /// - 无锚孤儿助手消息按正文包含关系去重后按时间戳落位插入。
   Future<void> _pullServerHistoryIntoStream() async {
+    // 凭据就绪门（2026-12-13 根修）：账号级同步必须等本机凭据加载完成。
+    // 冷启动凭据未就绪时请求会以 guest 身份被服务端裁决（数据与账号隔离），
+    // 拿到「200 + 空」——桌面端虽无一次性闸门、下次触发会补拉，但仍会
+    // 白拉且可能把 guest 空态渲染进对话流。身份相关的 actorId 必须在
+    // 凭据就绪后再取值。
+    await AccessCredentialStore.instance.ensureLoaded();
     final String actorId = ApiConfig.effectiveActorId;
     if (actorId.isEmpty) return;
     try {
-      final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
-          .replace(queryParameters: <String, String>{
-        "userId": actorId,
-        // 2026-11-22 全量同步：文本极小，放开上限让换设备/清数据后能翻全部历史。
-        "limit": "200",
-        "full": "1",
-      });
-      final http.Response res = await NbHttp
-          .get(uri)
-          .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return;
-      final Map<String, dynamic> body =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      final List<dynamic> raw = body["messages"] as List<dynamic>? ?? const [];
-      if (raw.isEmpty) return;
+      final String cursorKey = historySeqCursorPrefKey(actorId);
+      int? afterSeq =
+          readHistorySeqCursor(await _store.getPreference(cursorKey));
+      final List<dynamic> raw = <dynamic>[];
+      final Set<String> deletedTurnIds = <String>{};
+      int clearedAt = 0;
+      bool resynced = false;
+      for (int page = 0; page < historySyncMaxPages; page++) {
+        final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
+            .replace(queryParameters: <String, String>{
+          "userId": actorId,
+          // 2026-11-22 全量同步：文本极小，放开上限让换设备/清数据后能翻全部历史。
+          "limit": "200",
+          "full": "1",
+          if (afterSeq != null) "afterSeq": "$afterSeq",
+        });
+        final http.Response res = await NbHttp
+            .get(uri)
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode != 200) return;
+        final Map<String, dynamic> body =
+            jsonDecode(res.body) as Map<String, dynamic>;
+        // 身份回执校验（2026-12-13 根修，与手机端同口径）：服务端按凭据
+        // 裁决身份并在响应里回显 actorId。与本机期望身份不一致（典型：
+        // 凭据未就绪被裁决成 guest）说明拉到的不是当前身份的历史——
+        // 跳过本次回填，等凭据/触发面恢复后再补。桌面端无闸门，return
+        // 即重试；旧服务端不下发 actorId 时空串跳过校验（兼容）。
+        final String expectedActor =
+            (AccessCredentialStore.instance.hasCredentials &&
+                    (AccessCredentialStore.instance.userId?.isNotEmpty ??
+                        false))
+                ? AccessCredentialStore.instance.userId!
+                : ApiConfig.effectiveActorId;
+        final String echoedActor = body["actorId"]?.toString() ?? "";
+        if (echoedActor.isNotEmpty && echoedActor != expectedActor) {
+          debugPrint(
+            "[chat] 历史响应身份回执不一致，跳过本次回填: "
+            "expected=$expectedActor actual=$echoedActor",
+          );
+          // 遥测（2026-12-13 P1）：与手机端同一事件名，面板按端聚合。
+          ClientEventTelemetry.track(
+            "history_identity_mismatch",
+            props: <String, Object>{"kind": "desktop_main"},
+          );
+          return;
+        }
+        final HistorySyncEnvelope env = parseHistorySyncEnvelope(body);
+        // 服务端历史被重置（本机游标越过服务端最新序号）：作废游标，全量重拉一次。
+        if (env.resync && !resynced) {
+          resynced = true;
+          afterSeq = null;
+          raw.clear();
+          await _store.savePreference(cursorKey, 0);
+          continue;
+        }
+        raw.addAll(body["messages"] as List<dynamic>? ?? const <dynamic>[]);
+        deletedTurnIds.addAll(env.deletedTurnIds);
+        if (env.clearedAt > clearedAt) clearedAt = env.clearedAt;
+        // 推进游标：只前进不回退，且只推进到「整轮都已回传」的序号。
+        final int? nextAfterSeq = env.nextAfterSeq;
+        if (nextAfterSeq != null && nextAfterSeq > (afterSeq ?? 0)) {
+          afterSeq = nextAfterSeq;
+          await _store.savePreference(cursorKey, nextAfterSeq);
+        }
+        if (!env.hasMore || nextAfterSeq == null) break;
+      }
+
+      // 删除 / 清空标记（2026-12-13）：别的设备删掉的轮次、清空掉的历史，
+      // 本机一并移除。清空只应用比本机已应用过更新的那一次。
+      bool removedAny = false;
+      final int appliedClearedAt = readHistorySeqCursor(await _store
+              .getPreference(historyClearedAtPrefKey(actorId))) ??
+          0;
+      final int clearBefore = clearedAt > appliedClearedAt ? clearedAt : 0;
+      if (deletedTurnIds.isNotEmpty || clearBefore > 0) {
+        final List<String> doomed = <String>[];
+        for (final ChatMessage m in _messages) {
+          final String? anchor = turnAnchorOfMessage(m);
+          if (deletedTurnIds.contains(m.messageId) ||
+              (anchor != null && deletedTurnIds.contains(anchor)) ||
+              (clearBefore > 0 &&
+                  m.timestamp.millisecondsSinceEpoch <= clearBefore)) {
+            doomed.add(m.messageId);
+          }
+        }
+        for (final String id in doomed) {
+          _messages.removeWhere((ChatMessage m) => m.messageId == id);
+          try {
+            await _store.deleteMessage(id);
+          } catch (e) {
+            debugPrint("[chat] server-history delete failed: $e");
+          }
+          removedAny = true;
+        }
+        if (clearBefore > appliedClearedAt) {
+          await _store.savePreference(
+              historyClearedAtPrefKey(actorId), clearBefore);
+        }
+        if (removedAny && mounted) {
+          setState(_rebuildAssistantIndex);
+        }
+      }
+      if (raw.isEmpty && !removedAny) return;
 
       // 载荷解析走共享纯函数（2026-11-13）：与手机端 mobile_chat_controller
       // 同一份实现，真·分绿泡轮逐泡建消息（重装后历史形态与当轮实时一致），
@@ -5156,15 +5263,18 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final List<ChatMessage> merged = List<ChatMessage>.from(_messages);
       final Set<String> localUserIds = <String>{};
       final Set<String> localUserTexts = <String>{};
+      final Set<String> localAssistantIds = <String>{};
       final List<ChatMessage> localAssistants = <ChatMessage>[];
       for (final ChatMessage m in merged) {
         if (m.role == "user") {
           localUserIds.add(m.messageId);
           localUserTexts.add(m.text.trim());
-        } else if (m.text.trim().isNotEmpty) {
+        } else {
           // 纯媒体卡轮（正文为空）不进文本去重池：空正文参与文本比对会
-          // 把所有图片消息看成同一条，重连对账时只留第一条。
-          localAssistants.add(m);
+          // 把所有图片消息看成同一条，重连对账时只留第一条；但按 id 仍要
+          // 认账——历史下发同一稳定 id（assistant-<用户消息 id>）时据此去重。
+          if (m.messageId.isNotEmpty) localAssistantIds.add(m.messageId);
+          if (m.text.trim().isNotEmpty) localAssistants.add(m);
         }
       }
       final Set<String> backfilledAssistantTexts = <String>{};
@@ -5187,6 +5297,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
       bool assistantKnown(ChatMessage m) {
         final String text = m.text.trim();
+        // 稳定 id 命中 = 同一条消息（2026-12-14 统一消息日志，主流口径）：
+        // 历史下发的 `assistant-<用户消息 id>` 与直播流助手泡同 id，
+        // 文本包含关系降级为旧服务端/旧数据的兜底。
+        if (m.messageId.isNotEmpty && localAssistantIds.contains(m.messageId)) {
+          return true;
+        }
         // 纯媒体卡轮正文为空：空正文不能参与文本去重（会把所有图片消息
         // 当成同一条），重复与否交给轮锚判定。
         if (text.isEmpty) {
@@ -5207,11 +5323,70 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         return false;
       }
 
-      bool mutated = false;
+      // 同 id 定稿升级（2026-12-14 统一消息日志）：稳定 id 命中后，服务端
+      // 正文比本地长（流式半截 / 旧帧截断）就原地替换为定稿——按 id 去重的
+      // 主路径，不再依赖文本包含关系。
+      bool upgradeSameIdAssistant(ChatMessage incoming) {
+        if (incoming.role != "assistant" || incoming.messageId.isEmpty) {
+          return false;
+        }
+        final int idx = merged.indexWhere(
+          (local) => local.messageId == incoming.messageId,
+        );
+        if (idx < 0) return false;
+        final ChatMessage local = merged[idx];
+        if (incoming.text.trim().length <= local.text.trim().length) {
+          return false;
+        }
+        final ChatMessage upgraded = local.copyWith(text: incoming.text);
+        merged[idx] = upgraded;
+        unawaited(_store.saveMessage(upgraded).catchError((Object e) {
+          debugPrint("[chat] same-id reply upgrade persist failed: $e");
+        }));
+        return true;
+      }
+
+      // 半截回复升级（2026-12-14 统一消息日志，与手机端同口径）：「本地流式
+      // 中途被杀留下半截、服务端定稿包含这半截」会被包含关系判成重复跳过，
+      // 纯文本没有升级路径——最简单的一句回复会永远停在半截（被吞一句）。
+      bool upgradePartialAssistant(ChatMessage incoming) {
+        final String text = incoming.text.trim();
+        if (incoming.role != "assistant" || text.length < 8) return false;
+        int best = -1;
+        int candidates = 0;
+        for (int i = 0; i < merged.length; i++) {
+          final ChatMessage local = merged[i];
+          if (local.role != "assistant") continue;
+          final String lt = local.text.trim();
+          if (lt.length < 4 || lt.length >= text.length) continue;
+          if (!text.contains(lt)) continue;
+          if (local.timestamp.isAfter(incoming.timestamp)) continue;
+          if (incoming.timestamp.difference(local.timestamp) >
+              const Duration(minutes: 10)) {
+            continue;
+          }
+          candidates += 1;
+          best = i;
+        }
+        // 同窗多条被包含的本地泡 = 刻意分泡，整段覆盖会抹掉分泡形态
+        if (best < 0 || candidates > 1) return false;
+        final ChatMessage upgraded = merged[best].copyWith(text: incoming.text);
+        merged[best] = upgraded;
+        unawaited(_store.saveMessage(upgraded).catchError((Object e) {
+          debugPrint("[chat] partial reply upgrade persist failed: $e");
+        }));
+        return true;
+      }
+
+      bool mutated = removedAny;
       for (final List<ChatMessage> turn in turns) {
         if (turnExistsLocally(turn)) continue;
         for (final ChatMessage m in turn) {
-          if (m.role == "assistant" && assistantKnown(m)) continue;
+          if (m.role == "assistant" && assistantKnown(m)) {
+            if (upgradeSameIdAssistant(m)) mutated = true;
+            if (upgradePartialAssistant(m)) mutated = true;
+            continue;
+          }
           if (m.role == "assistant" && m.text.trim().isNotEmpty) {
             backfilledAssistantTexts.add(m.text.trim());
           }
@@ -5223,6 +5398,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             localUserIds.add(m.messageId);
             localUserTexts.add(m.text.trim());
           } else {
+            if (m.messageId.isNotEmpty) localAssistantIds.add(m.messageId);
             localAssistants.add(m);
           }
           try {

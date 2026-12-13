@@ -190,22 +190,22 @@ export type PrimaryLlmClientConfig = {
 };
 
 /**
- * 解析当前生效 provider 的 LLM 客户端配置（与主对话链路同一 provider/模型）。
- * 无任何已配置密钥时返回 null；兼容仅设 `OPENAI_*` 的旧配置。
+ * 解析显式配置的平台 binding 客户端配置（单机装机形态 = 用户自己的安装配置）。
+ *
+ * 2026-12-14：删除 `OPENAI_*` 裸 env 兜底——云端 EXTERNAL_MODEL_PROVIDER=none
+ * 表示「平台不提供任何模型 API」，此时返回 null；旁路调用统一走
+ * unified-llm（账号绑定优先），这里只剩单机/显式 provider 形态的兜底。
  */
 export function resolvePrimaryLlmClientConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): PrimaryLlmClientConfig | null {
   const binding = resolvePrimaryExternalModelBinding(env);
-  const apiKey = binding?.apiKey?.trim() || env.OPENAI_API_KEY?.trim();
-  if (!apiKey) return null;
+  const apiKey = binding?.apiKey?.trim();
+  if (!binding || !apiKey) return null;
   return {
     apiKey,
-    baseURL:
-      binding?.baseUrl?.trim() ||
-      env.OPENAI_BASE_URL?.trim() ||
-      "https://api.openai.com/v1",
-    model: binding?.model?.trim() || env.OPENAI_MODEL?.trim() || "",
+    baseURL: binding.baseUrl.trim(),
+    model: binding.model.trim(),
   };
 }
 

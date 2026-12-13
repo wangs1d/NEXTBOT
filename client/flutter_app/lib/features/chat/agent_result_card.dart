@@ -22,6 +22,7 @@ import "display_effects/compare_slider.dart";
 import "display_effects/display_effects.dart";
 import "display_effects/soft_icon_chip.dart";
 import "media_gallery.dart";
+import "parcel_tracking_card.dart";
 import "reminder_confirm_card.dart";
 import "ride_hailing_card.dart";
 import "travel_guide_select_card.dart";
@@ -246,6 +247,13 @@ class AgentResultCard extends StatelessWidget {
           return ReminderConfirmCard(data: data, cs: cs);
         case "permission_request":
           return _PermissionRequestCard(data: data, cs: cs);
+        case "parcel_tracking":
+          // 快递追踪卡（2026-12-13）：主动推送 / parcel.track / 历史回填三条路
+          // 都落到这里。自绘卡（大号取件码 + 两个按钮），不套通用卡壳。
+          return ParcelTrackingCard(
+            data: data,
+            onUserAction: onUserAction,
+          );
         default:
           return _SpecializedCard(data: data, cs: cs);
       }

@@ -9,13 +9,14 @@ import path from "node:path";
 /**
  * 全链路 Mock（2026-12-13 新链路）：不连真实飞猪/LLM，只验证会话顺序与调用账。
  *
- * 断言主链路：
- *   需求对齐 → 1 次 ai-search（Markdown 正文）+ 1 次城市热榜（图/价）
- *   → 旅游卡片（景点段）+ 文字问「要不要交通/酒店」
+ * 断言主链路（2026-12-13 定稿：景点探索完全由飞猪 Search 完成、纯文字转述，
+ * 本地旅游卡免去归旧路由）：
+ *   需求对齐 → 1 次 ai-search（Markdown 正文）+ 1 次城市热榜（文字清单）
+ *   → 首站不下发卡（cards 为空），正文 = 成稿 + 【飞猪实时热门】文字转述
  *   → 答「高铁往返，酒店舒服点靠海」→ search-train ×1 + search-hotel ×1
- *   → 同一张卡片补齐交通/住宿段 → 定稿。
+ *   → 卡片下发且只承载交通/住宿两段 → 定稿。
  *
- * 另断言「不要交通/酒店」这一支：不再产生任何飞猪调用，卡片只有景点段。
+ * 另断言「不要交通/酒店」这一支：不再产生任何飞猪调用，也不下发空壳卡。
  */
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "travel-plan-chain-mock-"));
@@ -204,51 +205,42 @@ function writeAlignedSession(
   );
 }
 
-test("新链路：一次 ai-search + 一次热榜出卡片，按需补交通/住宿", async () => {
+test("新链路：一次 ai-search + 一次热榜文字转述，首站不出卡；按需补交通/住宿才下发卡", async () => {
   const app = buildApp();
   const sessionId = "ps-ai-chain";
   writeAlignedSession(sessionId, "从上海去三亚玩4天，想浮潜");
   fs.rmSync(stubLog, { force: true });
 
-  // ① 需求已对齐 → 只调 ai-search + 城市热榜，正文是成稿 Markdown。
+  // ① 需求已对齐 → 只调 ai-search + 城市热榜，正文 = 成稿 Markdown + 飞猪热榜文字清单。
   const res1 = await app.inject({
     method: "POST",
     url: `/travel/plan-session/${sessionId}/turn`,
     payload: { message: "三亚4天，从上海出发" },
   });
   assert.equal(res1.statusCode, 200);
-  const body1 = res1.json() as {
-    state: string;
-    say: string;
-    cards: Array<{
-      type: string;
-      views?: Array<{ name: string; intro: string; photos: string[]; price?: number; url?: string }>;
-      transport?: unknown;
-      stay?: unknown;
-    }>;
-  };
+  const body1 = res1.json() as { state: string; say: string; cards: Array<{ type: string }> };
   assert.equal(body1.state, "ai_ready");
   assert.ok(body1.say.includes("【景点】"), `正文要带 ai-search 的成稿，实际：${body1.say}`);
   assert.ok(body1.say.includes("**[西岛]"), "Markdown 链接原样保留给客户端渲染");
+  // 景点探索完全由飞猪 Search 完成（2026-12-13 定稿）：热榜转文字清单，不再装配景点卡。
+  assert.ok(body1.say.includes("【飞猪实时热门】"), `应有飞猪热榜文字转述，实际：${body1.say}`);
+  assert.ok(body1.say.includes("西岛"), `ai-search 点名候选排前，实际：${body1.say}`);
+  assert.ok(body1.say.includes("蜈支洲岛"), `热榜条目也要在文字清单里，实际：${body1.say}`);
+  assert.ok(body1.say.includes("门票约¥98"), `热榜实价如实转述，实际：${body1.say}`);
+  assert.ok(
+    body1.say.includes("以下单页为准"),
+    `价格口径如实标注，实际：${body1.say}`,
+  );
   // 成稿后的引导语来自编排器本轮的话（stub 固定「好。」），不是会话层写死的问法。
   assert.ok(body1.say.trim().endsWith("好。"), `引导语应来自编排器，实际：${body1.say}`);
   assert.ok(
     !body1.say.includes("要就说") && !body1.say.includes("不用就说"),
     `不应出现写死的问答说明，实际：${body1.say}`,
   );
-  const plan = body1.cards.find((c) => c.type === "plan");
-  assert.ok(plan, `应下发旅游卡片，实际：${JSON.stringify(body1.cards)}`);
-  assert.equal(plan!.transport, undefined, "没问过就不查交通");
-  assert.equal(plan!.stay, undefined, "没问过就不查住宿");
-  const views = plan!.views ?? [];
-  assert.equal(views[0]!.name, "西岛", `ai-search 的候选排最前，实际：${JSON.stringify(views.map((v) => v.name))}`);
-  assert.ok(views[0]!.intro.includes("西岛渔村更安静"), views[0]!.intro);
-  assert.equal(views[0]!.price, 98, "票价取热榜实价");
-  assert.equal(views[0]!.photos.length, 1, "主图来自同城热榜");
-  assert.ok(views[0]!.url?.includes("xidao"), "保留飞猪落地链接");
-  assert.ok(
-    views.some((v) => v.name === "蜈支洲岛"),
-    `ai-search 点名的第二处也要在卡里，实际：${JSON.stringify(views.map((v) => v.name))}`,
+  assert.equal(
+    body1.cards.filter((c) => c.type === "plan").length,
+    0,
+    `首站不再下发旅游卡（景点卡已免去），实际：${JSON.stringify(body1.cards)}`,
   );
 
   const first = flyaiCommands();
@@ -256,7 +248,7 @@ test("新链路：一次 ai-search + 一次热榜出卡片，按需补交通/住
   assert.equal(
     first.filter((c) => c.startsWith("search-poi")).length,
     1,
-    `图/价只查一次城市热榜，实际：${first.join(" | ")}`,
+    `文字清单只查一次城市热榜，实际：${first.join(" | ")}`,
   );
   assert.ok(
     !first.some((c) => c.includes("--keyword")),
@@ -264,7 +256,7 @@ test("新链路：一次 ai-search + 一次热榜出卡片，按需补交通/住
   );
   assert.equal(first.length, 2, `这一轮只该两次调用，实际：${first.join(" | ")}`);
 
-  // ② 答「高铁往返 + 酒店舒服点靠海」：各查一次，补进同一张卡片。
+  // ② 答「高铁往返 + 酒店舒服点靠海」：各查一次，卡在补段轮才下发，只承载交通/住宿。
   const res2 = await app.inject({
     method: "POST",
     url: `/travel/plan-session/${sessionId}/turn`,
@@ -275,12 +267,15 @@ test("新链路：一次 ai-search + 一次热榜出卡片，按需补交通/住
     state: string;
     cards: Array<{
       type: string;
+      views?: unknown[];
       transport?: { label: string; options: Array<Record<string, unknown>> };
       stay?: { label: string; items: Array<Record<string, unknown>> };
     }>;
   };
   assert.equal(body2.state, "plan_ready");
   const plan2 = body2.cards.find((c) => c.type === "plan")!;
+  assert.ok(plan2, `补段轮应下发卡片，实际：${JSON.stringify(body2.cards)}`);
+  assert.equal(plan2.views, undefined, "景点段已免去，卡上不再有 views");
   assert.ok(plan2.transport, `应补交通段，实际：${JSON.stringify(body2.cards)}`);
   assert.ok(plan2.transport!.label.includes("往返"), plan2.transport!.label);
   assert.equal(plan2.transport!.options[0]!.amount, 420, "火车实价");
@@ -302,7 +297,7 @@ test("新链路：一次 ai-search + 一次热榜出卡片，按需补交通/住
   await app.close();
 });
 
-test("新链路：说「不用」就不再产生任何飞猪调用，卡片只有景点段", async () => {
+test("新链路：说「不用」就不再产生任何飞猪调用，也不下发空壳卡", async () => {
   const app = buildApp();
   const sessionId = "ps-ai-skip";
   writeAlignedSession(sessionId, "从上海去三亚玩3天");
@@ -323,15 +318,13 @@ test("新链路：说「不用」就不再产生任何飞猪调用，卡片只�
     payload: { message: "不用了，这样就行" },
   });
   assert.equal(res2.statusCode, 200);
-  const body2 = res2.json() as {
-    state: string;
-    cards: Array<{ type: string; transport?: unknown; stay?: unknown; views?: unknown[] }>;
-  };
+  const body2 = res2.json() as { state: string; cards: Array<{ type: string }> };
   assert.equal(body2.state, "plan_ready");
-  const plan = body2.cards.find((c) => c.type === "plan")!;
-  assert.equal(plan.transport, undefined);
-  assert.equal(plan.stay, undefined);
-  assert.ok((plan.views?.length ?? 0) > 0);
+  assert.equal(
+    body2.cards.filter((c) => c.type === "plan").length,
+    0,
+    `交通/住宿都没查就不该下发空壳卡（景点段已免去），实际：${JSON.stringify(body2.cards)}`,
+  );
   assert.equal(
     flyaiCommands().length,
     callsAfterPlan,

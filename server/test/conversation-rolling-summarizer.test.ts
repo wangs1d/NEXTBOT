@@ -120,25 +120,16 @@ test("extractSummarizableText: 跳过 tool 消息、空内容、recap 自身，�
 
 // ── 工厂 ─────────────────────────────────────────────────────
 
-test("createLlmRollingRecapSummarizer: 无 API key 返回 null（仅保留已有 recap 行）", () => {
-  const prev = process.env.OPENAI_API_KEY;
-  delete process.env.OPENAI_API_KEY;
-  try {
-    assert.equal(createLlmRollingRecapSummarizer(), null);
-  } finally {
-    if (prev != null) process.env.OPENAI_API_KEY = prev;
-  }
+test("createLlmRollingRecapSummarizer: 无账号绑定时调用返回 null（仅保留已有 recap 行）", async () => {
+  const fn = createLlmRollingRecapSummarizer();
+  assert.equal(typeof fn, "function");
+  const result = await fn({ existingLines: [], droppedMessages: [] });
+  assert.equal(result, null);
 });
 
-test("createLlmRollingRecapSummarizer: 有 API key 返回可调用函数", () => {
-  const prev = process.env.OPENAI_API_KEY;
-  process.env.OPENAI_API_KEY = "sk-test";
-  try {
-    const fn = createLlmRollingRecapSummarizer();
-    assert.equal(typeof fn, "function");
-  } finally {
-    if (prev != null) process.env.OPENAI_API_KEY = prev;
-  }
+test("createLlmRollingRecapSummarizer: 工厂始终返回可调用函数", () => {
+  const fn = createLlmRollingRecapSummarizer();
+  assert.equal(typeof fn, "function");
 });
 
 // ── ChatThreadStore 增强回写 ─────────────────────────────────

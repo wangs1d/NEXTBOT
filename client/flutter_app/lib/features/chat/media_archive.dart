@@ -127,6 +127,25 @@ class MediaArchive {
   static String thumbUrlOf(String url) =>
       "$url${url.contains("?") ? "&" : "?"}w=400";
 
+  /// 聊天卡片缩略图地址（2026-12-13）——预取端与消费端唯一拼接口径。
+  ///
+  /// 渲染侧（MediaThumbnail）与预热侧（warmMediaCards）必须共用本方法，
+  /// 否则预热原图、渲染缩略图会因 stableUrl 键不同而白预热（首帧照样闪）。
+  /// 只对 /agent/images/ 与 /agent/travel-media/ 拼 ?w=400；外部图、已带
+  /// w= 的地址原样返回。二维码由调用方跳过（缩略会糊到扫不出）。
+  static String cardThumbUrl(String url) {
+    final String t = url.trim();
+    final Uri? uri = Uri.tryParse(t);
+    if (uri == null) return t;
+    final String path = uri.path;
+    if (!path.contains("/agent/images/") &&
+        !path.contains("/agent/travel-media/")) {
+      return t;
+    }
+    if (uri.queryParameters.containsKey("w")) return t;
+    return thumbUrlOf(t);
+  }
+
   // ── 读：归档优先 ──────────────────────────────────────────────────
 
   /// 同步查询已有归档文件（首帧直出用）。目录未就绪时返回 null，交由异步路径。

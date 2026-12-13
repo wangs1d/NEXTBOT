@@ -5,11 +5,10 @@
  * 成稿、主动开口、分支浓缩、后台任务——都按 actorId 取同一个 provider：
  *
  *   1. 该 actor 有 BYOK 绑定且可用 → 用用户的 key（钱是他的额度，话是他的嗓子）；
- *   2. 有绑定却取不出（主密钥轮换 / 密文损坏）→ 返回 null，**不许**回落平台
- *      顶上：钱是他的额度，宁可这一轮明确跑不了；
- *   3. 无绑定 → 回落运营方 / 装机 provider（仅单机形态；多租户云端
- *      ACCESS_AUTH_REQUIRED=1 时调用方必须让 fallback 返回 null——模型 BYOK-only，
- *      平台 key 只留给搜索引擎等平台侧统一服务，不烧在用户轮上）。
+ *   2. 有绑定却取不出（主密钥轮换 / 密文损坏）→ 返回 null，不许别的 provider 顶上；
+ *   3. 无绑定 → 返回 null（2026-12-13 运营方兜底删除，产品定调：模型 key 全部
+ *      用户自配，无绑定 = 轮次吃「模型服务还没配置好」引导文案，绝不静默烧别的 key）。
+ *      平台 env provider 只留给搜索引擎等平台侧统一服务，不进本出口。
  *
  * 历史分裂（已修）：用户轮走 agent-core.chatProviderFor（BYOK 优先），情报判定 /
  * 成稿 / 主动开口 / 分支浓缩各拿全局 externalChat（平台 key）——用户 App 里选
@@ -30,25 +29,16 @@ export type ChatProviderResolver = (actorId?: string | null) => ExternalChatProv
 export type ChatProviderResolverDeps = {
   /** 按 actor 的 BYOK 绑定仓（装配晚绑定：运行期取，bootstrap 之后才就绪） */
   bindings: () => ActorModelBindingStore | null;
-  /** 无 BYOK 时的回落 provider（运营方 / 装机配置）；未启用请返回 null */
-  fallback: () => ExternalChatProvider | null;
 };
 
 export function createChatProviderResolver(deps: ChatProviderResolverDeps): ChatProviderResolver {
-  const byokOf = (actorId: string, store: ActorModelBindingStore | null): ExternalChatProvider | null | undefined => {
-    if (!store) return undefined;
+  return (actorId) => {
+    const store = deps.bindings();
+    if (!actorId || !store) return null;
     const byok = store.get(actorId);
     if (byok && byok.isEnabled()) return byok;
-    // 存着他的 key 却取不出（主密钥轮换 / 密文损坏）= 配置坏了：不回落平台
+    // 存着他的 key 却取不出（主密钥轮换 / 密文损坏）= 配置坏了：明确失败，不顶替
     if (byok || store.hasStoredKey(actorId)) return null;
-    return undefined;
-  };
-
-  return (actorId) => {
-    if (actorId) {
-      const resolved = byokOf(actorId, deps.bindings());
-      if (resolved !== undefined) return resolved;
-    }
-    return deps.fallback();
+    return null;
   };
 }

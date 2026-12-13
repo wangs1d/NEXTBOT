@@ -70,7 +70,63 @@ test("/models 404 → 最小对话探针 200：通过", async () => {
     },
   );
   assert.equal(v.ok, true);
-  assert.equal(calls.filter((u) => u.endsWith("/chat/completions")).length, 1);
+  // 对话探针 1 次 + 视觉能力探针 1 次（2026-12-13：校验顺手实测收图能力）
+  assert.equal(calls.filter((u) => u.endsWith("/chat/completions")).length, 2);
+  if (v.ok) assert.equal(v.supportsVision, true);
+});
+
+test("视觉探针：端点 400 且报错提及 image → supportsVision=false（非视觉模型的回归）", async () => {
+  const v = await validateModelBinding(
+    { baseUrl: BASE, apiKey: "sk-valid-key-0123456789", model: "deepseek-chat" },
+    {
+      fetchImpl: stub((url) => {
+        if (url.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "deepseek-chat" }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ error: { message: "image content is not supported for this model" } }),
+          { status: 400 },
+        );
+      }),
+    },
+  );
+  assert.equal(v.ok, true);
+  if (v.ok) assert.equal(v.supportsVision, false);
+});
+
+test("视觉探针：收图 200 → supportsVision=true（BYOK 自定义模型名也按实测放行）", async () => {
+  const v = await validateModelBinding(
+    { baseUrl: BASE, apiKey: "sk-valid-key-0123456789", model: "my-custom-alias" },
+    {
+      fetchImpl: stub((url) => {
+        if (url.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "my-custom-alias" }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }),
+    },
+  );
+  assert.equal(v.ok, true);
+  if (v.ok) assert.equal(v.supportsVision, true);
+});
+
+test("视觉探针：400 与图片无关（如上下文超限）→ supportsVision=null 回落白名单", async () => {
+  const v = await validateModelBinding(
+    { baseUrl: BASE, apiKey: "sk-valid-key-0123456789", model: "deepseek-flash" },
+    {
+      fetchImpl: stub((url) => {
+        if (url.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "deepseek-flash" }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ error: { message: "context length exceeded" } }),
+          { status: 400 },
+        );
+      }),
+    },
+  );
+  assert.equal(v.ok, true);
+  if (v.ok) assert.equal(v.supportsVision, null);
 });
 
 test("/models 404 → 对话探针 401：仍判密钥无效", async () => {

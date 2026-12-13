@@ -290,9 +290,14 @@ export const FINANCE_DEEP_CHAT_TOOLS: ChatCompletionTool[] = [
       name: "finance.confirm_subscription",
       description:
         "确认/登记一个订阅服务：把疑似订阅候选（finance.list_subscriptions 返回的 candidate）确认为正式订阅，\n" +
-        "或直接手动登记新订阅。确认后参与月度订阅盘点与续费前提醒（下次续费日前 3 天主动提醒）。\n" +
-        "适用场景：「这个订阅是真的，每月25」「登记一下我的B站大会员」「Netflix确认还在订」。\n" +
-        "注意：不传 subscriptionId 时会按商户名自动关联同名候选或新建。",
+        "或直接登记新订阅（用户在对话里说起自己的会员/订阅时用它记下来）。\n" +
+        "登记后参与月度订阅盘点与续费前提醒（下次续费日前 3 天主动提醒，问还要不要继续订）。\n" +
+        "适用场景：「这个订阅是真的，每月25」「登记一下我的B站大会员」「Netflix确认还在订」\n" +
+        "「我有个爱奇艺会员，25 一个月，每月 3 号扣」（周期→periodDays=30，扣款日→renewalDay=3）。\n" +
+        "用户说了「每月 N 号扣」就传 renewalDay，不用自己推日期；说了上次扣款日期就传 lastChargedAt。\n" +
+        "都没说也不要编：服务端会从账本里这个商户的扣款记录推下一次扣款日，之后每笔扣款\n" +
+        "入账都会自动把续费日往后推一期。\n" +
+        "注意：不传 subscriptionId 时会按商户名自动关联同一家的已有记录或新建。",
       parameters: {
         type: "object",
         properties: {
@@ -315,7 +320,17 @@ export const FINANCE_DEEP_CHAT_TOOLS: ChatCompletionTool[] = [
           nextRenewalDate: {
             type: "string",
             description:
-              "下次续费日 YYYY-MM-DD（可选）。未传则不设，后续可用 update_subscription 补。",
+              "下次续费日 YYYY-MM-DD（可选）。用户直接说了具体日期时传；说了「每月 N 号」改传 renewalDay。",
+          },
+          renewalDay: {
+            type: "number",
+            description:
+              "扣款日：每月几号（1~31，可选）。「每月 3 号扣」传 3。",
+          },
+          lastChargedAt: {
+            type: "string",
+            description:
+              "最近一次扣款日 YYYY-MM-DD（可选）。用户说了「上次几号扣的」时传，用来推出下一期。",
           },
           category: {
             type: "string",

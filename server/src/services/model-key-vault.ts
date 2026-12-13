@@ -21,6 +21,11 @@ export interface StoredModelKey {
   apiKey: string;
   model: string;
   savedAt: string;
+  /**
+   * 视觉能力实测位（2026-12-13）：绑定校验时小图探针的结论，重启后随绑定
+   * 一起读回。缺省/ null = 未实测（回落模型名白名单判断）。
+   */
+  supportsVision?: boolean | null;
 }
 
 function isStoredModelKey(v: unknown): v is StoredModelKey {
@@ -43,10 +48,12 @@ export function modelKeyVaultEnabled(): boolean {
 /**
  * 保存一份绑定；主密钥缺失或 actorId 为空返回 false（调用方继续按内存走）。
  * 每次上送都覆盖同一 actor 的旧值——绑定内容变了就是换了 key。
+ * supportsVision：视觉能力实测位（绑定校验小图探针结论，2026-12-13），随绑定持久化。
  */
 export function saveModelKey(
   actorId: string,
   binding: { baseUrl: string; apiKey: string; model: string },
+  supportsVision?: boolean | null,
 ): boolean {
   return vault.save(actorId, {
     actorId: String(actorId ?? "").trim(),
@@ -54,6 +61,7 @@ export function saveModelKey(
     apiKey: binding.apiKey,
     model: binding.model,
     savedAt: new Date().toISOString(),
+    supportsVision: typeof supportsVision === "boolean" ? supportsVision : null,
   });
 }
 

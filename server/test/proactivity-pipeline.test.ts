@@ -16,6 +16,9 @@ import { PresenceService } from "../src/proactivity/presence-service.js";
 import { ProposalStore } from "../src/proactivity/proposal-store.js";
 import { PendingConfirmationStore } from "../src/proactivity/pending-confirmation-store.js";
 import { WsConnectionRegistry } from "../src/services/ws-connection-registry.js";
+
+/** 对话历史落账管线写出的 WAL 行（捕获器） */
+type WalCapture = { actorId: string; userText: string; assistantText: string; context: string };
 import type { ScheduleTaskRecord } from "../src/services/schedule-task-service.js";
 
 // 固定本地时钟：正午（非静默时段）
@@ -285,6 +288,8 @@ type Harness = {
   governor: FrequencyGovernor;
   delivered: Array<{ actorId: string; json: string }>;
   spoken: ProactiveProposal[];
+  /** turn WAL 留痕（对话历史的权威源；不落真实 WAL 服务） */
+  wal: WalCapture[];
   flags: { failSend: boolean };
   dir: string;
 };
@@ -295,6 +300,7 @@ function makeHarness(opts: { now?: number; dailyBudget?: number; failSend?: bool
   const governor = new FrequencyGovernor({ ignoreEnv: true, dailyBudget: opts.dailyBudget ?? 6 });
   const delivered: Array<{ actorId: string; json: string }> = [];
   const spoken: ProactiveProposal[] = [];
+  const wal: WalCapture[] = [];
   const flags = { failSend: opts.failSend ?? false };
   const pipeline = new ProactivePipeline({
     dataPath: dir,
@@ -310,11 +316,17 @@ function makeHarness(opts: { now?: number; dailyBudget?: number; failSend?: bool
     }),
     outcomes: new OutcomeStore(join(dir, "outcomes.json")),
     speak: (p) => spoken.push(p),
+    historyLanding: {
+      land: (input) => {
+        wal.push({ actorId: input.actorId, userText: "", assistantText: input.text, context: "main" });
+        return "landed";
+      },
+    },
     nowFn: () => opts.now ?? NOON,
     confirmations: opts.confirmations,
     onProposalApproved: opts.onProposalApproved,
   });
-  return { pipeline, presence, governor, delivered, spoken, flags, dir };
+  return { pipeline, presence, governor, delivered, spoken, wal, flags, dir };
 }
 
 test("pipeline: 在线 directText 零 LLM 直投 + outcome 记录", async () => {
@@ -377,40 +389,81 @@ test("pipeline: 同 dedupKey 已投递窗口内二次提交防重", () => {
   }
 });
 
-test("pipeline: 两端离线提案即丢弃，重连不复活旧内容", async () => {
+test("pipeline: 两端离线提案不补投，消息留在对话历史里，重连不重复", async () => {
   const h = makeHarness();
   try {
     const d1 = h.pipeline.submitProposal(proposal({ tier: "social", importance: "medium" }));
     assert.equal(d1.verdict, "deferred");
-    assert.equal(h.pipeline.diagnostics().pending.length, 0, "离线即丢弃，不留存待发区");
+    assert.equal(h.pipeline.diagnostics().pending.length, 0, "不留存待发区");
     assert.equal(h.delivered.length, 0, "离线不投递");
     // 手机端重连后 flush：待发区已空 → 不会把几小时前的旧话术补进对话流
     h.presence.markConnected("user-a", NOON - 11 * 60_000);
     h.pipeline.flushDue(NOON);
-    assert.equal(h.delivered.length, 0, "重连不复活已丢弃的旧提案");
+    assert.equal(h.delivered.length, 0, "重连不重投已出队的旧提案");
+    assert.equal(h.pipeline.diagnostics().pending.length, 0);
+    // 但消息本身没丢：它已经作为一条主动消息留在历史里（2026-12-13）
+    assert.equal(h.wal.length, 1, "离线期间的主动消息已写入历史");
+  } finally {
+    rmSync(h.dir, { recursive: true, force: true });
+  }
+});
+
+// ─── 离线语义（2026-11-24 定调）：提醒是时效信息，不挂起等重连；
+//     2026-12-13 修订：没有推送通道时消息仍写入对话历史（通知与消息分离） ───
+
+test("pipeline: 两端离线、无推送通道 → 不弹通知，但消息写进对话历史（打开 App 能看到）", async () => {
+  const h = makeHarness(); // 不注入 mobilePush = 非华为设备未接入 HMS
+  try {
+    const d = h.pipeline.submitProposal(proposal({ tier: "social", importance: "medium", dedupKey: "k-inbox" }));
+    assert.equal(d.verdict, "deferred");
+    assert.equal(h.delivered.length, 0, "离线不直推");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.pipeline.diagnostics().pending.length, 0, "不留待发区重连补投");
+    // 主流 IM「消息与通知分离」：通知发不出去，消息本身仍在历史里
+    assert.equal(h.wal.length, 1, "无推送通道也写入 WAL");
+    assert.equal(h.wal[0]!.assistantText, "15分钟后评审", "WAL 里是用户可见正文");
+    assert.equal(h.wal[0]!.userText, "", "主动消息没有用户发言");
+    assert.equal(h.wal[0]!.actorId, "user-a");
+    assert.equal(h.wal[0]!.context, "main");
+    const rec = h.pipeline.diagnostics().recentOutcomes.at(-1);
+    assert.equal(rec?.channel, "history");
+    assert.equal(rec?.outcome, "delivered");
+    // 重连也不重复：历史里始终只有这一条
+    h.presence.markConnected("user-a", NOON - 11 * 60_000);
+    h.pipeline.flushDue(NOON);
+    assert.equal(h.delivered.length, 0, "重连不补投旧内容");
+    assert.equal(h.wal.length, 1, "重连不重复写历史");
     assert.equal(h.pipeline.diagnostics().pending.length, 0);
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }
 });
 
-// ─── 离线语义（2026-11-24 定调）：提醒是时效信息，系统推送唯一出口，失败即丢、绝不挂起等重连 ───
+test("pipeline: 无推送通道时同一句话只进历史一条（WS 竞态 + 离线出口各走一遍）", async () => {
+  const h = makeHarness({ failSend: true });
+  try {
+    h.presence.markConnected("user-a", NOON - 5 * 60_000);
+    h.pipeline.submitProposal(proposal({ dedupKey: "k-race-history", tier: "social", importance: "medium" }));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.delivered.length, 0);
+    assert.equal(h.wal.length, 1, "竞态失败 + 无通道：历史里只有一条");
+    assert.equal(h.wal[0]!.assistantText, "15分钟后评审");
+    assert.equal(h.pipeline.diagnostics().pending.length, 0);
+  } finally {
+    rmSync(h.dir, { recursive: true, force: true });
+  }
+});
 
-test("pipeline: 两端离线 social+medium → 丢弃（系统推送是唯一出口，不落站内信也不挂起）", async () => {
+test("pipeline: 无推送通道时 social 6h 没回话不算「忽略」", async () => {
   const h = makeHarness();
   try {
-    // 离线：无设备连接、无推送通道 → 如实丢弃
-    const d = h.pipeline.submitProposal(proposal({ tier: "social", importance: "medium", dedupKey: "k-inbox" }));
-    assert.equal(d.verdict, "deferred");
-    assert.equal(h.delivered.length, 0, "离线不直推");
+    h.pipeline.submitProposal(proposal({ tier: "social", importance: "medium", dedupKey: "k-hist-sweep" }));
     await new Promise((r) => setImmediate(r));
-    assert.equal(h.pipeline.diagnostics().pending.length, 0, "离线即丢弃，不挂起");
-    assert.equal(h.pipeline.diagnostics().recentOutcomes.length, 0, "未投递不记 outcome");
-    // 重连也不复活
-    h.presence.markConnected("user-a", NOON - 11 * 60_000);
-    h.pipeline.flushDue(NOON);
-    assert.equal(h.delivered.length, 0, "重连不补投旧内容");
-    assert.equal(h.pipeline.diagnostics().pending.length, 0);
+    assert.equal(h.pipeline.diagnostics().recentOutcomes.at(-1)?.channel, "history");
+    // 用户没被提醒过：未回复结算不应把这条记成负反馈
+    const settled = h.pipeline.sweepUnanswered(NOON + 7 * 60 * 60_000);
+    assert.equal(settled, 0);
+    assert.equal(h.pipeline.diagnostics().recentOutcomes.at(-1)?.outcome, "delivered");
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }

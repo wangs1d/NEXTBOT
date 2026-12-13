@@ -6,6 +6,7 @@ import {
   type SystemAndPlanContext,
   type SystemAndPlanResult,
 } from "../abstract-chat-provider.js";
+import { modelSupportsVision } from "../vision-support.js";
 import type { AgentStreamOptions } from "../types.js";
 
 const SYSTEM_PROMPT =
@@ -37,16 +38,44 @@ export class UserByokProvider extends AbstractChatProvider {
   protected readonly notEnabledErrorMessage = "用户自有模型未配置";
   protected readonly client: OpenAI | null;
   protected readonly model: string;
+  /**
+   * 用户自有模型的视觉能力实测位（2026-12-13 根修）。
+   * true/false = 绑定校验时小图探针的实测结论（优先于白名单）；
+   * null = 未测出（旧落盘绑定 / 探针网络抖动），回落模型名白名单判断。
+   */
+  private visionCapability: boolean | null;
 
-  constructor(params: { baseUrl: string; apiKey: string; model: string }) {
+  constructor(params: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    /** 绑定校验时的视觉能力实测结论；缺省 = 未实测 */
+    supportsVision?: boolean | null;
+  }) {
     super();
     this.model = params.model;
+    this.visionCapability = params.supportsVision ?? null;
     this.client = new OpenAI({
       apiKey: params.apiKey,
       baseURL: params.baseUrl,
       timeout: 180_000,
       maxRetries: 2,
     });
+  }
+
+  /** 绑定复用路径（重连/重探测）补充实测结论：能力位只进不退（null 不覆盖已有结论）。 */
+  setVisionCapability(supportsVision: boolean | null | undefined): void {
+    if (typeof supportsVision === "boolean") {
+      this.visionCapability = supportsVision;
+    }
+  }
+
+  /** BYOK 视觉判据：实测能力位优先，未实测才回落模型名白名单。 */
+  protected override supportsVisionForModel(model: string): boolean {
+    if (typeof this.visionCapability === "boolean") {
+      return this.visionCapability;
+    }
+    return modelSupportsVision(model);
   }
 
   /**

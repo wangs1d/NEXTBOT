@@ -1,5 +1,7 @@
 import OpenAI from "openai";
 
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
+
 
 export type MemoryDecision = "remember" | "reject" | "overwrite" | "decay";
 
@@ -140,17 +142,16 @@ async function llmDecision(
   context: MemoryDecisionContext,
   heuristic: MemoryDecisionResult,
 ): Promise<MemoryDecisionResult | null> {
-  // 惰性导入：本模块处于 capability-modules → agentic-memory 的静态链上，
-  // 静态引 resolve-provider 会构成 resolve-provider → providers → abstract-chat-provider
-  // 的 module-init 循环（2026-09-25 冷启动崩溃），与下方 llm-token-audit 同款处理。
-  const { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } = await import(
+  // 统一模型调用层：记忆写决策用该账号绑定模型（无绑定 → null，跳过 LLM 判定）。
+  // 惰性导入仅保留 bypassChatRequestExtras（避免 module-init 循环）。
+  const { bypassChatRequestExtras } = await import(
     "../external-model/resolve-provider.js"
   );
-  const llm = resolvePrimaryLlmClientConfig();
-  if (!llm) return null;
+  const resolved = unifiedLlmClient(context.actorId);
+  if (!resolved) return null;
 
   try {
-    const openai = new OpenAI({ apiKey: llm.apiKey, baseURL: llm.baseURL, maxRetries: 1 });
+    const { client: openai, config: llmConfig } = resolved;
     // Token 审计：序列化 messages 估算输入规模
     const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
       {
@@ -187,7 +188,7 @@ async function llmDecision(
     ];
     const auditInputChars = JSON.stringify(messages).length;
     const response = await openai.chat.completions.create({
-      model: process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "deepseek-chat",
+      model: llmConfig.model,
       temperature: 0,
       response_format: { type: "json_object" },
       messages,
@@ -202,7 +203,7 @@ async function llmDecision(
       stage: "memory_write_decision",
       inputChars: auditInputChars,
       outputChars: content.length,
-      model: process.env.AGENT_MEMORY_DECISION_MODEL?.trim() || llm.model || "deepseek-chat",
+      model: llmConfig.model,
       actorId: context.actorId,
     });
     const parsed = JSON.parse(content) as Partial<MemoryDecisionResult>;

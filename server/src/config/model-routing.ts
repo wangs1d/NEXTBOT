@@ -12,8 +12,6 @@
  *   provider.streamCompletion(sessionId, userTurn, onDelta, tools, { modelOverride: model });
  */
 
-import { resolvePrimaryLlmClientConfig } from "../external-model/resolve-provider.js";
-
 /** 任务分级：按复杂度从低到高 */
 export enum TaskTier {
   /** flash 档：对话/轻量工具/简单查询 — 使用 DeepSeek V4.1-Flash（deepseek-flash，支持图像理解） */
@@ -94,8 +92,14 @@ function loadOverride(): Record<string, string> {
  * 优先级：
  * 1. MODEL_ROUTING_OVERRIDE JSON 中的对应 tier
  * 2. 环境变量 MODEL_NANO / MODEL_MINI / MODEL_FULL
- * 3. 默认值（FULL 返回空字符串，表示用主模型；MINI 默认跟随当前生效 provider 的主模型，
- *    避免在只支持 deepseek-v4-* 等模型名的代理下被 400 拒绝）
+ * 3. 空字符串 = 跟随当前生效 provider 的主模型
+ *
+ * 2026-12-14 根修：删除「平台主模型」兜底（resolvePrimaryLlmClientConfig）。
+ * 云端是纯 BYOK 部署（EXTERNAL_MODEL_PROVIDER=none），平台 env 里的
+ * OPENAI_MODEL 只属于服务端旁路服务，不代表某个用户对话该用什么模型；
+ * 拿它当 tier 缺省值会顶掉用户绑定模型（deepseek-flash → deepseek-chat），
+ * 连带视觉判据按被顶替的模型名求值 → 用户绑了支持视觉的模型却打不开图。
+ * 分档模型只能来自显式配置；缺省让 provider 用自己的模型，模型名没有兜底。
  *
  * @param tier 任务分级
  * @returns 模型名（空字符串表示使用 provider 默认主模型）
@@ -112,17 +116,13 @@ export function getModelForTask(tier: TaskTier): string {
   const envValue = process.env[envVar]?.trim();
   if (envValue) return envValue;
 
-  // 3. 默认值：空 = 跟随当前生效 provider 的主模型（各家模型名不互通，硬编码
-  //    会在该家端点上 400；MINI 2026-09 先改，FLASH/PRO 2026-10-07 跟进）。
-  if (tier === TaskTier.MINI || tier === TaskTier.FLASH || tier === TaskTier.PRO) {
-    return resolvePrimaryLlmClientConfig()?.model?.trim() || DEFAULT_MODELS[tier];
-  }
+  // 3. 缺省跟随 provider 主模型（不做平台模型名兜底）
   return DEFAULT_MODELS[tier];
 }
 
 /**
  * 获取 AgentStreamOptions.modelOverride 用的模型名
- * 如果返回空字符串，调用方可不设置 modelOverride（使用 provider 默认）
+ * 如果返回 undefined，调用方不设置 modelOverride（使用 provider 默认主模型）
  */
 export function getModelOverrideForTask(
   tier: TaskTier,
@@ -133,7 +133,8 @@ export function getModelOverrideForTask(
 
 /**
  * 便捷构造 AgentStreamOptions 的 modelOverride
- * 仅当模型与主模型不同时才设置（避免无意义的 override）
+ * 仅当 tier 有显式配置（MODEL_ROUTING_OVERRIDE / MODEL_FAST 等）时才设置；
+ * 缺省不 override，交给 provider 主模型（BYOK 即用户绑定模型）。
  */
 export function buildModelOverrideOpts(
   tier: TaskTier,

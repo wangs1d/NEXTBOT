@@ -37,6 +37,7 @@ export interface SuggestPersonalizationDeps {
     candidates: Array<{ url: string }>,
     productName: string,
     deadlineMs: number,
+    actorId: string,
   ) => Promise<string | null>;
   /**
    * 真实口碑聚合端口（P3：小红书 UGC，归属主推商品）：返回 null=无口碑
@@ -101,6 +102,7 @@ async function fillCandidateImages(
                   urls.map((u) => ({ url: u })),
                   label,
                   Math.max(1_500, deadline - Date.now()),
+                  actorId,
                 );
                 if (best) return best;
               }

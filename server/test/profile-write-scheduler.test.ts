@@ -47,7 +47,8 @@ test("T0 TurnWalService：完整原文命中 hint → profileCandidate=true；�
   await wal.append(mk({ userText: "随便聊聊", highSignal: true }));
 
   const day = getCalendarDay(new Date("2026-10-22T10:00:00.000Z"));
-  const raw = await readFile(join(dir, `${day}.jsonl`), "utf8");
+  // 账号隔离（2026-12-13）：新行落在 actors/<actor>/ 下
+  const raw = await readFile(join(dir, "actors", "u1", `${day}.jsonl`), "utf8");
   const entries = raw
     .split("\n")
     .filter((l) => l.trim())

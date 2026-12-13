@@ -1,6 +1,6 @@
 // 统一投递出口：所有主动内容的唯一出站点。
 // 投递模型（用户决策 2026-08-30）：仅向该 actor 的全部在线设备 fan-out（电脑端 + 手机端），
-// 不落 MessageHub 离线信箱——两端都不在线时由管道挂起提案，任一设备重连即直推。
+// 不落 MessageHub 离线信箱——两端都不在线时由管道离线推送 / 历史留痕（DeliveryChannel.history）。
 // 高重要度消息 payload 带 display:"popup"，客户端保证以弹窗形式展示（桌面原生弹窗 /
 // 移动端应用内弹窗卡片）。每条投递带 deliveryId，客户端回传 outcome 反馈。
 import type { ProactiveImportance, ProactiveProposal } from "./pipeline-types.js";
@@ -35,6 +35,7 @@ export type DeliveryDeps = {
    */
   bannerSurface?: (actorId: string) => "mobile" | "desktop" | null;
 };
+
 
 export class ProactiveDeliveryService {
   private seq = 0;
@@ -93,6 +94,9 @@ export class ProactiveDeliveryService {
       sessionId: p.actorId,
       traceId: `proactive-${deliveryId}`,
       finalText: String(text),
+      // 卡片通道（2026-12-13）：提案带卡时随 done 帧下发（快递状态卡等）。
+      // 历史留痕侧由 recordSpoken 把同一批卡写进 WAL 的 pushedCards，重开 App 卡片还在。
+      ...(p.card ? { pushedCards: [p.card] } : {}),
       proactive: {
         deliveryId,
         title,

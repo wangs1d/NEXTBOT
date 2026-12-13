@@ -17,6 +17,8 @@ import "package:flutter/services.dart"
         KeyRepeatEvent,
         LogicalKeyboardKey;
 import "package:http/http.dart" as http;
+import "package:path_provider/path_provider.dart";
+import "package:share_plus/share_plus.dart";
 import "../../core/services/nb_http.dart";
 
 import "../../core/config/api_config.dart";
@@ -43,6 +45,7 @@ part "travel_plan_text_sheet.dart";
 part "travel_plan_flow_controller.dart";
 part "travel_plan_inline_view.dart";
 part "travel_plan_summary_card.dart";
+part "travel_plan_share.dart";
 
 // ═══════════════════════════════════════════════════════════════════
 // 旅游界面 v3（应用内「常用工具 → 行程」入口）· 左侧 tab 双空间

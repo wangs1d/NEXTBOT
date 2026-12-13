@@ -1,5 +1,4 @@
 import type { MemoryIndex as Memory } from "./memory-index.js";
-import OpenAI from "openai";
 import Database from "better-sqlite3";
 import { existsSync } from "node:fs";
 import { actorIdVariants } from "./actor-key.js";
@@ -13,12 +12,10 @@ import {
   getLifecycleIntervalMin,
   getDedupSimilarityThreshold,
   getDedupMaxChecksPerCycle,
-  getAgenticMemoryLlmModel,
   getMemoryLlmReviewBatchSize,
   getMemoryLlmReviewIntervalHours,
   isMemoryLlmReviewEnabled,
   isMemoryReinforcementEnabled,
-  resolveOpenAiApiKey,
 } from "./env.js";
 import type { MemoryReinforcementStore } from "./memory-reinforcement.js";
 
@@ -570,19 +567,16 @@ export class AgenticMemoryLifecycleService {
     if (now - this.llmReviewLastAt < getMemoryLlmReviewIntervalHours() * 3_600_000) return 0;
 
     // 惰性导入：本模块经 capability-modules/memory-governance 被工具环静态引用，
-    // 静态引 resolve-provider 会构成 resolve-provider → providers → abstract-chat-provider
-    // 的 module-init 循环（2026-09-25 冷启动崩溃）。
-    const { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } = await import(
+    // 静态引外部模型层会构成 module-init 循环（2026-09-25 冷启动崩溃）。
+    const { bypassChatRequestExtras } = await import(
       "../external-model/resolve-provider.js"
     );
-    const llmConfig = resolvePrimaryLlmClientConfig();
-    const apiKey = resolveOpenAiApiKey();
-    if (!llmConfig || !apiKey) return 0;
+    const { unifiedLlmClient } = await import("../external-model/unified-llm.js");
 
     const batchSize = getMemoryLlmReviewBatchSize();
     const stats = this.reinforcement.getStats(liveMemories.map((m) => m.id));
     // 审查优先级：最久未访问优先——高频召回的记忆大概率仍有效，不值得花额度
-    const candidates = liveMemories
+    const chosen = liveMemories
       .filter((mem) => !isPermanentMemory(mem))
       .map((mem) => ({
         mem,
@@ -591,99 +585,106 @@ export class AgenticMemoryLifecycleService {
       .sort((a, b) => a.lastAccess - b.lastAccess)
       .slice(0, batchSize)
       .map(({ mem }) => mem);
-    if (candidates.length === 0) return 0;
+    if (chosen.length === 0) return 0;
 
-    let forgetIdx: number[] = [];
-    try {
-      const openai = new OpenAI({ apiKey, baseURL: llmConfig.baseURL, maxRetries: 1 });
-      // 权威档案注入（2026-10-19 时间锚定）：把结构化事实库的**当前值**交给审查员，
-      // 「旧居住地/旧职业」这类过时条目才判得准——纯看条目文本时，一条 2023 年
-      // 的"住在杭州"看不出已被"住在兴义"取代。读不到档案时静默回退旧行为。
-      const profileByActor = await this.loadCurrentProfileFacts(candidates);
-      const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-        { role: "system", content: LLM_REVIEW_SYSTEM_PROMPT },
-        {
-          role: "user",
-          content: JSON.stringify({
-            memories: candidates.map((mem, i) => {
-              const profile = profileByActor.get(actorIdOf(mem));
-              return {
-                n: i,
-                text: mem.memory.slice(0, 160),
-                importance: importanceOf(mem),
-                class: semanticClassOf(mem) || "unknown",
-                ...(profile && Object.keys(profile).length > 0 ? { currentProfile: profile } : {}),
-              };
-            }),
-          }),
-        },
-      ];
-      const auditInputChars = JSON.stringify(messages).length;
-      const response = await openai.chat.completions.create({
-        model: getAgenticMemoryLlmModel(),
-        temperature: 0,
-        response_format: { type: "json_object" },
-        messages,
-        ...bypassChatRequestExtras(),
-      });
-      const content = response.choices[0]?.message?.content?.trim();
-      if (!content) return 0;
-      const { recordLlmUsageByChars } = await import("../services/llm-token-audit.js");
-      recordLlmUsageByChars({
-        stage: "memory_llm_review",
-        inputChars: auditInputChars,
-        outputChars: content.length,
-        model: getAgenticMemoryLlmModel(),
-        actorId: candidates[0] ? actorIdOf(candidates[0]) : undefined,
-      });
-      const parsed = JSON.parse(content) as { forget?: Array<{ n?: unknown; reason?: unknown }> };
-      if (Array.isArray(parsed.forget)) {
-        const valid = parsed.forget
-          .filter(
-            (item) =>
-              item &&
-              typeof item.n === "number" &&
-              Number.isInteger(item.n) &&
-              item.n >= 0 &&
-              item.n < candidates.length,
-          )
-          .map((item) => item.n as number);
-        forgetIdx = [...new Set(valid)].slice(0, batchSize);
-      }
-    } catch (err) {
-      console.warn(
-        "[memory-lifecycle] LLM 审查失败（下轮重试）:",
-        err instanceof Error ? err.message : err,
-      );
-      return 0;
-    }
-
-    if (forgetIdx.length === 0) {
-      this.llmReviewLastAt = Date.now();
-      this.reinforcement.kvSet(KV_LLM_REVIEW_LAST, String(this.llmReviewLastAt));
-      return 0;
-    }
-
-    // 按 actor 分组归档（LLM 判弃走归档通道，可恢复，不直接物理删）
-    const byActor = new Map<string, string[]>();
-    for (const idx of forgetIdx) {
-      const mem = candidates[idx]!;
+    // 按账号分组：审查用各账号自己的绑定模型，跨账号不混一次调用。
+    const memsByActor = new Map<string, Mem0MemoryItem[]>();
+    for (const mem of chosen) {
       const actorId = actorIdOf(mem);
-      const group = byActor.get(actorId);
-      if (group) group.push(mem.id);
-      else byActor.set(actorId, [mem.id]);
+      if (!actorId) continue;
+      const group = memsByActor.get(actorId);
+      if (group) group.push(mem);
+      else memsByActor.set(actorId, [mem]);
     }
+
+    // 权威档案注入（2026-10-19 时间锚定）：把结构化事实库的**当前值**交给审查员，
+    // 「旧居住地/旧职业」这类过时条目才判得准——纯看条目文本时，一条 2023 年
+    // 的"住在杭州"看不出已被"住在兴义"取代。读不到档案时静默回退旧行为。
+    const profileByActor = await this.loadCurrentProfileFacts(chosen);
+
+    let reviewed = 0;
+    const forgetIdsByActor = new Map<string, string[]>();
+    for (const [actorId, mems] of memsByActor) {
+      const resolved = unifiedLlmClient(actorId);
+      if (!resolved) continue;
+      reviewed += mems.length;
+      try {
+        const openai = resolved.client;
+        const model = resolved.config.model;
+        const messages = [
+          { role: "system" as const, content: LLM_REVIEW_SYSTEM_PROMPT },
+          {
+            role: "user" as const,
+            content: JSON.stringify({
+              memories: mems.map((mem, i) => {
+                const profile = profileByActor.get(actorId);
+                return {
+                  n: i,
+                  text: mem.memory.slice(0, 160),
+                  importance: importanceOf(mem),
+                  class: semanticClassOf(mem) || "unknown",
+                  ...(profile && Object.keys(profile).length > 0 ? { currentProfile: profile } : {}),
+                };
+              }),
+            }),
+          },
+        ];
+        const auditInputChars = JSON.stringify(messages).length;
+        const response = await openai.chat.completions.create({
+          model,
+          temperature: 0,
+          response_format: { type: "json_object" },
+          messages,
+          ...bypassChatRequestExtras(),
+        });
+        const content = response.choices[0]?.message?.content?.trim();
+        if (!content) continue;
+        const { recordLlmUsageByChars } = await import("../services/llm-token-audit.js");
+        recordLlmUsageByChars({
+          stage: "memory_llm_review",
+          inputChars: auditInputChars,
+          outputChars: content.length,
+          model,
+          actorId,
+        });
+        const parsed = JSON.parse(content) as { forget?: Array<{ n?: unknown; reason?: unknown }> };
+        if (Array.isArray(parsed.forget)) {
+          const ids = parsed.forget
+            .filter(
+              (item) =>
+                item &&
+                typeof item.n === "number" &&
+                Number.isInteger(item.n) &&
+                item.n >= 0 &&
+                item.n < mems.length,
+            )
+            .map((item) => mems[item.n as number]!.id)
+            .slice(0, batchSize);
+          if (ids.length > 0) forgetIdsByActor.set(actorId, [...new Set(ids)]);
+        }
+      } catch (err) {
+        console.warn(
+          "[memory-lifecycle] LLM 审查失败（下轮重试）:",
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    if (reviewed === 0) return 0;
+
+    // LLM 判弃走归档通道（可恢复，不直接物理删）
     let archived = 0;
-    for (const [actorId, ids] of byActor) {
+    for (const [actorId, ids] of forgetIdsByActor) {
       archived += this.reinforcement.archiveIds(ids, actorId);
     }
     this.llmReviewLastAt = Date.now();
     this.reinforcement.kvSet(KV_LLM_REVIEW_LAST, String(this.llmReviewLastAt));
-    console.info(
-      `[memory-lifecycle] llm-review: reviewed ${candidates.length}, archived ${archived} ` +
-        `(outdated/contradictory/redundant, recoverable)`,
-    );
-    return candidates.length;
+    if (archived > 0) {
+      console.info(
+        `[memory-lifecycle] llm-review: reviewed ${reviewed}, archived ${archived} ` +
+          `(outdated/contradictory/redundant, recoverable)`,
+      );
+    }
+    return reviewed;
   }
 
   /**

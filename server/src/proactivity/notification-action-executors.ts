@@ -16,6 +16,8 @@
  *   bill.settled             已处理     → BillParcelLedger.resolve
  *   schedule.complete        完成       → ScheduleTaskService.completeTask
  *   schedule.snooze          N 分钟后   → ScheduleTaskService.snoozeTask
+ *   subscription.keep        继续订阅   → 这一期不再问（记正反馈，台账不动）
+ *   subscription.cancel      取消自动续费 → SubscriptionAuditService.cancelSubscription
  *
  *
  * 「回复」闭环（2026-11-29 §4.3）——通知栏里回一句话就把事办完：
@@ -57,6 +59,13 @@ export type NotificationExecutorDeps = {
   ledger?: {
     resolve(id: string, actorId: string): { id: string; title: string; category: string } | null;
   } | null;
+  /**
+   * 快递追踪（2026-12-13）：「已取件」同时标记追踪记录（终止扫描、动态页不再提醒）。
+   * 未注入 = 只回写台账（旧行为）。
+   */
+  tracking?: {
+    markPickedUp(actorId: string, trackingNo: string): { trackingNo: string } | null;
+  } | null;
   /** 日程服务（领域动作 schedule.complete / schedule.snooze 的落点） */
   schedule?: {
     getTask(taskId: string): { taskId: string; sessionId: string; title?: string; shortTitle?: string } | undefined;
@@ -70,6 +79,30 @@ export type NotificationExecutorDeps = {
    */
   reminderDeliveryLedger?: {
     recordAcknowledgedByTask(taskId: string, via: string): number;
+  } | null;
+  /**
+   * 订阅台账（领域动作 subscription.keep / subscription.cancel 的落点；未注入 = 这两个
+   * 按钮执行失败回执）。结构与 SubscriptionAuditService 的公共面兼容，装配层直接传服务。
+   */  subscriptions?: {
+    findConfirmed(
+      actorId: string,
+      subscriptionId: string,
+    ): Promise<{ merchant: string } | null>;
+    cancelSubscription(
+      actorId: string,
+      input: { subscriptionId: string; reason?: string },
+    ): Promise<{
+      ok: boolean;
+      cancelled: boolean;
+      error?: string;
+      record?: { merchant: string };
+      /** agent=执行器真的去关了 / guide=只记下退订，商户侧要用户自己关 */
+      method?: "agent" | "guide";
+      /** 商户侧取消路径指引（guide 模式） */
+      guide?: string[];
+      /** 自动执行结果说明（agent 模式） */
+      detail?: string;
+    }>;
   } | null;
   /**
   /**
@@ -155,7 +188,7 @@ export function registerNotificationActionExecutors(
   actionIntents: ActionIntentService,
   deps: NotificationExecutorDeps,
 ): void {
-  const { pipeline, ledger, schedule, reminderDeliveryLedger } = deps;
+  const { pipeline, ledger, schedule, reminderDeliveryLedger, subscriptions, tracking } = deps;
 
   /** 领域动作成功后的统一正反馈：这条主动消息有用（频控回升 + hook 回灌） */
   const noteAccepted = (deliveryId: string | undefined, ref?: string): void => {
@@ -219,13 +252,25 @@ export function registerNotificationActionExecutors(
 
   /** 快递已取件：台账置 resolved → 不再计入待取件（动态页/小组件/早安同步消失） */
   actionIntents.registerExecutor(NOTIFY_ACTION.parcelPicked, ({ intent, action }) => {
+    // 快递追踪（2026-12-13）：同时把追踪记录标成已取件（终止扫描，动态页不再提醒）。
+    // 两个落点都做——老链路只有台账条目 id（ref），新链路（快递状态推送）带运单号。
+    const trackingNo = str(action.payload?.trackingNo);
+    const marked = trackingNo ? tracking?.markPickedUp(intent.actorId, trackingNo) ?? null : null;
     const ref = str(action.payload?.ref);
+    if (ref && ledger) {
+      const entry = ledger.resolve(ref, intent.actorId);
+      if (entry || marked) {
+        noteAccepted(intent.deliveryId, ref);
+        return { ok: true, message: "好，划掉了", detail: { ref, resolved: true } };
+      }
+      return { ok: false, message: "这个快递已经不在记录里了" };
+    }
+    if (marked) {
+      noteAccepted(intent.deliveryId, marked.trackingNo);
+      return { ok: true, message: "好，划掉了", detail: { trackingNo: marked.trackingNo, resolved: true } };
+    }
     if (!ledger) return { ok: false, message: "台账没装配，回 App 里处理吧" };
-    if (!ref) return { ok: false, message: "找不到是哪个快递了，回 App 里处理吧" };
-    const entry = ledger.resolve(ref, intent.actorId);
-    if (!entry) return { ok: false, message: "这个快递已经不在记录里了" };
-    noteAccepted(intent.deliveryId);
-    return { ok: true, message: "好，划掉了", detail: { ref, resolved: true } };
+    return { ok: false, message: "找不到是哪个快递了，回 App 里处理吧" };
   });
 
   /** 账单已处理：台账置 resolved（金额仍计入月度汇总，只是不再当待办） */
@@ -274,6 +319,46 @@ export function registerNotificationActionExecutors(
       if (msg.includes("recurring")) return { ok: false, message: "重复日程没法单次推迟，下一次会照常提醒" };
       return { ok: false, message: "推迟没成功，回 App 里改一下时间吧" };
     }
+  });
+
+  /** 继续订阅：这一期不再问——记一次正反馈，台账不动 */
+  actionIntents.registerExecutor(NOTIFY_ACTION.subscriptionKeep, async ({ intent, action }) => {
+    if (!subscriptions) return { ok: false, message: "订阅台账没装配，回 App 里处理吧" };
+    const ref = str(action.payload?.ref);
+    if (!ref) return { ok: false, message: "找不到是哪个订阅了，回 App 里处理吧" };
+    // 记录已经不在（别的面上退订/删了）也算这条提醒被回应了，只是回执不点名
+    const record = await subscriptions.findConfirmed(intent.actorId, ref);
+    noteAccepted(intent.deliveryId, ref);
+    return { ok: true, message: record ? `好，${record.merchant} 照常续费` : "好，记下了" };
+  });
+
+  /**
+   * 取消自动续费：台账回写，走与对话里说「退了吧」同一个 cancelSubscription。
+   * 装了自动执行器就真的去关；没装（线上现状）只记下退订并返回商户侧关闭路径——
+   * 回执必须把「哪一步还要你自己做」说清楚，不能让用户以为已经关掉了。
+   */
+  actionIntents.registerExecutor(NOTIFY_ACTION.subscriptionCancel, async ({ intent, action }) => {
+    if (!subscriptions) return { ok: false, message: "订阅台账没装配，回 App 里处理吧" };
+    const ref = str(action.payload?.ref);
+    if (!ref) return { ok: false, message: "找不到是哪个订阅了，回 App 里处理吧" };
+    const result = await subscriptions.cancelSubscription(intent.actorId, {
+      subscriptionId: ref,
+      reason: "续费提醒上点了「取消自动续费」",
+    });
+    if (!result.ok) return { ok: false, message: result.error || "没划掉，回 App 里再试一次" };
+    noteAccepted(intent.deliveryId, ref);
+    const name = result.record?.merchant ? `「${result.record.merchant}」` : "这笔订阅";
+    if (result.method === "agent") {
+      return { ok: true, message: `已帮你关掉${name}的自动续费` };
+    }
+    const steps = result.guide ?? [];
+    return {
+      ok: true,
+      message:
+        `${name}已从订阅清单划掉。自动续费还要你在 App 里关一下：` +
+        `${steps[0] ?? "到会员中心关闭自动续费"}`,
+      ...(steps.length > 0 ? { detail: { steps } } : {}),
+    };
   });
 
   // ───────────── 「回复」闭环（2026-11-29 §4.3） ─────────────

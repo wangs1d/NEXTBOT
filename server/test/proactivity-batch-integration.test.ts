@@ -56,7 +56,7 @@ function harness(t: TestContext, opts: { ws?: boolean; online?: boolean; mobile?
     isMobileOnline: () => opts.mobile !== false, mobilePush: opts.push,
     batchIntake: (p) => evaluator.intakeProposal(p), validateReviewed: (p) => evaluator.validateProposal(p),
     onReviewReceipt: (p, state) => evaluator.receipt(p, state),
-    onSpoken: (p) => { history.push(p); }, transcriptAppend: () => {},
+    onSpoken: (p) => { history.push(p); }, historyLanding: { land: () => "landed" },
   });
   evaluator = new BriefingEvaluator({ path: join(dir, "briefings.json"), now: () => clock.value,
     windowMsOf: () => 0, revision: () => "memory-v1", eligible: () => eligibility.allowed,
@@ -99,18 +99,21 @@ test("提醒快路径：明确提醒不等待普通批次、不增加模型调�
   assert.equal(h.evaluator.snapshot().length, 0); assert.equal(h.prompts.length, 0);
 });
 
-test("发送竞态与失败重试：无幽灵已读，批次保持待发，重试同正文和 deliveryId", async (t) => {
+test("发送竞态与失败重试：消息先落历史，批次保持待发，重试同正文和 deliveryId", async (t) => {
   const pushes: PushInput[] = [];
   const push: MobilePushChannel = { hasChannel: () => true, push: async (input) => {
     pushes.push(input); return pushes.length === 1 ? { ok: false, reason: "503" } : { ok: true, provider: "test" };
   } };
   const h = harness(t, { ws: false, push });
   h.pipeline.submitProposal(fact()); await h.evaluator.flush(); await turn();
-  assert.equal(pushes.length, 1); assert.equal(h.history.length, 0);
+  assert.equal(pushes.length, 1);
+  // 主流 IM「消息与通知分离」（2026-12-13）：消息在投递之前就已落库，通知失败
+  // 只影响「有没有被提醒」，聊天记录里这条消息已经存在。
+  assert.equal(h.history.length, 1, "消息先落历史，通知失败不丢消息");
   assert.equal(h.evaluator.store.messages()[0]?.state, "handed_off", "仲裁通过不等于投递成功");
   h.clock.value += 60_001;
   h.pipeline.flushDue(h.clock.value); await turn();
-  assert.equal(pushes.length, 2); assert.equal(h.prompts.length, 1); assert.equal(h.history.length, 1);
+  assert.equal(pushes.length, 2); assert.equal(h.prompts.length, 1); assert.equal(h.history.length, 1, "重试成功不重复落历史");
   assert.equal(pushes[0]!.deliveryId, pushes[1]!.deliveryId);
   assert.equal(pushes[0]!.body, pushes[1]!.body);
   assert.equal(h.evaluator.store.messages().length, 0);

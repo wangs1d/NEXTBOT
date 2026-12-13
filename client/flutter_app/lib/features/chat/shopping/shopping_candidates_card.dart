@@ -57,6 +57,13 @@ class _ShoppingCandidatesCardState extends State<ShoppingCandidatesCard> {
     // 而且单张候选时连「换一家」都没有，不自动选就等于整张卡没有入口。
     final List<Map<String, dynamic>> items = shopMaps(widget.payload["items"]);
     if (items.length == 1) _picked = 0;
+    // 多商家横滑：第 2 家起的商品图是全新 URL，滑到才下会有空窗。卡片
+    // 挂着就把全组商品图丢后台预热，滑到时已从磁盘命中。URL 口径与
+    // _Thumb 渲染一致（MediaUrl.resolve），不做二次拼接，避免缓存键漂移。
+    MediaDiskCache.instance.warm(<String>[
+      for (final Map<String, dynamic> it in items)
+        if (shopStr(it["image"]).isNotEmpty) MediaUrl.resolve(shopStr(it["image"])),
+    ]);
   }
 
   @override

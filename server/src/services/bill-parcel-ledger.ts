@@ -11,6 +11,7 @@
 import { join } from "node:path";
 
 import { readJson, writeJson } from "../proactivity/persist-file.js";
+import { actorScopedKey } from "../agent/actor-scope.js";
 import type { BillParcelCategory } from "./bill-parcel-classifier.js";
 
 /** 来源（csv = 用户自助导入的支付宝/微信账单文件，2026-12-02） */
@@ -103,13 +104,21 @@ export type BillParcelLedgerOptions = {
   dataPath: string;
   /** 测试注入时钟 */
   now?: () => number;
-  /** 条目上限（默认 500） */
-  maxEntries?: number;
+  /**
+   * **每个用户**的条目上限（默认 500，2026-12-13 由「全体共用 500」改为按用户）。
+   *
+   * 旧口径下所有账号共用一个 500 条上限：活跃账号会把别人的条目挤出台账，
+   * 表现为「我明明收过快递，动态页里却没有」。按用户封顶后各算各的。
+   */
+  maxEntriesPerActor?: number;
+  /** 全局硬上限（默认 50000，防单个数据目录无限增长；仅为安全阀，正常不触发） */
+  maxEntriesTotal?: number;
   /** 保留天数（默认 90） */
   retentionDays?: number;
 };
 
-const DEFAULT_MAX_ENTRIES = 500;
+const DEFAULT_MAX_ENTRIES_PER_ACTOR = 500;
+const DEFAULT_MAX_ENTRIES_TOTAL = 50_000;
 const DEFAULT_RETENTION_DAYS = 90;
 
 type PersistedShape = {
@@ -120,7 +129,8 @@ type PersistedShape = {
 export class BillParcelLedger {
   private readonly filePath: string;
   private readonly nowFn: () => number;
-  private readonly maxEntries: number;
+  private readonly maxEntriesPerActor: number;
+  private readonly maxEntriesTotal: number;
   private readonly retentionDays: number;
   private entries: BillParcelEntry[] = [];
   private loaded = false;
@@ -128,7 +138,8 @@ export class BillParcelLedger {
   constructor(private readonly opts: BillParcelLedgerOptions) {
     this.filePath = join(opts.dataPath, "bill-parcel-ledger.json");
     this.nowFn = opts.now ?? Date.now;
-    this.maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
+    this.maxEntriesPerActor = opts.maxEntriesPerActor ?? DEFAULT_MAX_ENTRIES_PER_ACTOR;
+    this.maxEntriesTotal = opts.maxEntriesTotal ?? DEFAULT_MAX_ENTRIES_TOTAL;
     this.retentionDays = opts.retentionDays ?? DEFAULT_RETENTION_DAYS;
   }
 
@@ -145,6 +156,10 @@ export class BillParcelLedger {
   /**
    * 写入一条（按类别拆条：一条内容同时是账单+快递时落两条）。
    * 返回实际新增的条目；全部重复时返回空数组。
+   *
+   * 判重（2026-12-13 账号隔离）：新键 `actorId|单号` 为主；**同时**认旧键
+   * （`category:<hash(单号)>`，旧版本没带用户），但只在该旧条目同属本用户时才算
+   * 重复——历史数据不重复入库，不同用户之间也不再互相顶掉。
    */
   add(
     input: Omit<BillParcelEntry, "id" | "occurredAt"> & {
@@ -173,6 +188,20 @@ export class BillParcelLedger {
           occurredAt,
         );
       if (this.entries.some((e) => e.id === id)) continue;
+      // 旧键兼容：同一用户、同一类别、同一业务键的历史条目已存在 → 不再重复入库
+      const legacyId = makeLegacyEntryId(
+        {
+          trackingNo: input.trackingNo,
+          pickupCode: input.pickupCode,
+          externalId: input.externalId ?? null,
+          source: input.source,
+          title: input.title,
+          amount: input.amount,
+        },
+        category,
+        occurredAt,
+      );
+      if (this.entries.some((e) => e.id === legacyId && e.actorId === input.actorId)) continue;
       const entry: BillParcelEntry = {
         id,
         category,
@@ -401,18 +430,42 @@ export class BillParcelLedger {
     );
   }
 
-  /** 过期清理 + 容量封顶 */
+  /**
+   * 过期清理 + 容量封顶（2026-12-13 改为**按用户**封顶）。
+   *
+   * 顺序：先按保留期删过期；再对每个用户只留最新 maxEntriesPerActor 条——
+   * 一个账号再活跃也挤不掉别人的条目。最后按全局硬上限兜一次底
+   * （只在数据目录里账号数多到极端时才触发，属安全阀，不是常规路径）。
+   */
   private prune(): void {
     const cutoff = this.nowFn() - this.retentionDays * 24 * 60 * 60 * 1000;
-    this.entries = this.entries.filter((e) => e.occurredAt >= cutoff);
-    if (this.entries.length > this.maxEntries) {
-      // 保留最新 maxEntries 条
-      this.entries = this.entries
-        .slice()
-        .sort((a, b) => b.occurredAt - a.occurredAt)
-        .slice(0, this.maxEntries)
-        .sort((a, b) => a.occurredAt - b.occurredAt);
+    const byActor = new Map<string, BillParcelEntry[]>();
+    for (const e of this.entries) {
+      if (e.occurredAt < cutoff) continue;
+      const key = e.actorId ?? "";
+      const list = byActor.get(key);
+      if (list) list.push(e);
+      else byActor.set(key, [e]);
     }
+    const kept: BillParcelEntry[] = [];
+    for (const list of byActor.values()) {
+      if (list.length <= this.maxEntriesPerActor) {
+        kept.push(...list);
+        continue;
+      }
+      // 保留最新 N 条
+      kept.push(
+        ...list
+          .slice()
+          .sort((a, b) => b.occurredAt - a.occurredAt)
+          .slice(0, this.maxEntriesPerActor),
+      );
+    }
+    if (kept.length > this.maxEntriesTotal) {
+      kept.sort((a, b) => b.occurredAt - a.occurredAt);
+      kept.length = this.maxEntriesTotal;
+    }
+    this.entries = kept.sort((a, b) => a.occurredAt - b.occurredAt);
   }
 
   private persist(): void {
@@ -428,6 +481,10 @@ export class BillParcelLedger {
  *   2. 取件码   —— 同上
  *   3. 来源 id  —— 同一封信/同一条短信被重复抓取时去重
  *   4. 组合指纹 —— 来源+归属+标题+日期+金额；去掉秒级时间以容忍重复轮询
+ *
+ * **账号隔离（2026-12-13）**：指纹键一律带 actorId —— 单号/取件码不是谁独有的，
+ * 两个用户恰好有同一个单号时，旧实现会让后到的那条被当成重复直接丢弃。
+ * 旧键由 {@link makeLegacyEntryId} 保留，写入时用它做「同用户历史数据」的兼容判重。
  */
 export function makeEntryId(
   input: {
@@ -442,12 +499,46 @@ export function makeEntryId(
   category: BillParcelCategory,
   occurredAt: number,
 ): string {
-  const stableKey =
+  return `${category}:${hashShort(`${actorScopedKey(input.actorId, stableKeyOf(input, occurredAt))}`)}`;
+}
+
+/**
+ * 旧版指纹（**不含用户**，2026-12-13 前的落盘格式）：只用于兼容判重，
+ * 不再用于新写入——新条目一律走 {@link makeEntryId}。
+ */
+export function makeLegacyEntryId(
+  input: {
+    source: string;
+    title: string;
+    trackingNo?: string | null;
+    pickupCode?: string | null;
+    amount?: number | null;
+    externalId?: string | null;
+  },
+  category: BillParcelCategory,
+  occurredAt: number,
+): string {
+  return `${category}:${hashShort(stableKeyOf(input, occurredAt))}`;
+}
+
+function stableKeyOf(
+  input: {
+    source: string;
+    title: string;
+    trackingNo?: string | null;
+    pickupCode?: string | null;
+    amount?: number | null;
+    externalId?: string | null;
+    actorId?: string;
+  },
+  occurredAt: number,
+): string {
+  return (
     input.trackingNo?.trim() ||
     input.pickupCode?.trim() ||
     input.externalId?.trim() ||
-    `${input.source}|${input.actorId}|${input.title}|${dayKey(occurredAt)}|${input.amount ?? ""}`;
-  return `${category}:${hashShort(stableKey)}`;
+    `${input.source}|${input.actorId ?? ""}|${input.title}|${dayKey(occurredAt)}|${input.amount ?? ""}`
+  );
 }
 
 /** 本地日期键（YYYY-MM-DD，按运行环境的本地时区） */

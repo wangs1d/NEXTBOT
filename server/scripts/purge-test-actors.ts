@@ -11,6 +11,7 @@
  *   - short-term-task-stack.json   episodic / sessions / episodicIdx / loopFirstSeen
  *   - agent-accounts.json          注册账号（管理后台用户列表数据源）
  *   - user_profiles/               用户画像目录
+ *   - usage-analytics.db           使用习惯埋点（管理后台「活跃用户 / DAU」数据源）
  *
  * 数据根：loadServerEnv() + getDataDir()——与运行期服务同根（.env.local 的
  * NEXTBOT_DATA_DIR 优先），不再依赖 cwd/data 相对路径（2026-10-24 统一数据根后
@@ -26,6 +27,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+
+import Database from "better-sqlite3";
 
 import { loadServerEnv } from "../src/config/load-server-env.js";
 import { getDataDir } from "../src/config/data-dir.js";
@@ -73,7 +76,27 @@ const accountsData = JSON.parse(fs.readFileSync(accountsPath, "utf8")) as {
 };
 const accountsTest = (accountsData.accounts ?? []).filter((a) => isTestActor(a.userId));
 
-// —— 3. user_profiles 目录 ——
+// —— 3. 使用习惯埋点（管理后台「活跃用户 / DAU」数据源）——
+// 表里按 actor_id / install_id 存设备与账号两套身份；测试身份两边都清。
+const usageDbPath = path.join(DATA, "usage-analytics.db");
+type UsageRow = { id: number; event: string; install_id: string; actor_id: string | null };
+let usageTest: UsageRow[] = [];
+if (fs.existsSync(usageDbPath)) {
+  const db = new Database(usageDbPath);
+  const rows = db
+    .prepare("SELECT id, event, install_id, actor_id FROM usage_events")
+    .all() as UsageRow[];
+  usageTest = rows.filter((r) => isTestActor(r.actor_id ?? "") || isTestActor(r.install_id));
+  if (APPLY && usageTest.length > 0) {
+    const del = db.prepare("DELETE FROM usage_events WHERE id = ?");
+    db.transaction((ids: number[]) => {
+      for (const id of ids) del.run(id);
+    })(usageTest.map((r) => r.id));
+  }
+  db.close();
+}
+
+// —— 4. user_profiles 目录 ——
 const profilesRoot = path.join(DATA, "user_profiles");
 const profilesTest = fs.existsSync(profilesRoot)
   ? fs
@@ -87,6 +110,7 @@ console.log(`KV sessions: ${Object.keys(kv.sessions ?? {}).length} → 测试账
 console.log(`STM episodic: ${Object.keys(stm?.episodic ?? {}).length} → 测试账号 ${stmEpisodicTest.length}`);
 console.log(`STM sessions: ${Object.keys(stm?.sessions ?? {}).length} → 测试账号 ${stmSessionTest.length}`);
 console.log(`账号表: ${(accountsData.accounts ?? []).length} → 测试账号 ${accountsTest.length}（${accountsTest.map((a) => a.userId).slice(0, 5).join(", ")}${accountsTest.length > 5 ? " …" : ""}）`);
+console.log(`使用习惯埋点: 测试事件 ${usageTest.length}`);
 console.log(`user_profiles: 测试目录 ${profilesTest.length}（示例：${profilesTest.slice(0, 5).join(", ")}）`);
 
 if (!APPLY) {
@@ -102,6 +126,7 @@ const quarantine: Record<string, unknown> = {
   stmEpisodic: Object.fromEntries(stmEpisodicTest.map((id) => [id, stm?.episodic?.[id]])),
   stmSessions: Object.fromEntries(stmSessionTest.map((id) => [id, stm?.sessions?.[id]])),
   accounts: accountsTest,
+  usageEvents: usageTest,
   profileDirs: profilesTest,
 };
 fs.writeFileSync(quarantineFile, JSON.stringify(quarantine, null, 2), "utf8");
@@ -147,5 +172,5 @@ for (const name of profilesTest) {
 
 console.log(`\n已隔离 → ${quarantineFile}`);
 console.log(
-  `已从生产文件移除：KV ${kvTest.length} / STM ${stmEpisodicTest.length + stmSessionTest.length}（含索引 ${stmIdxRemoved}）/ 账号 ${accountsTest.length} / 画像目录 ${movedDirs}`,
+  `已从生产文件移除：KV ${kvTest.length} / STM ${stmEpisodicTest.length + stmSessionTest.length}（含索引 ${stmIdxRemoved}）/ 账号 ${accountsTest.length} / 埋点 ${usageTest.length} / 画像目录 ${movedDirs}`,
 );

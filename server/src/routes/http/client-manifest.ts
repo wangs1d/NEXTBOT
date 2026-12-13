@@ -74,11 +74,30 @@ function normalizePatches(raw: unknown): Record<string, ClientPatchDto> {
   return out;
 }
 
+/** 按账号灰度发版：名单（邮箱，大小写不敏感）+ 名单外看到的版本号 */
+function readTargeting(file: Partial<ClientManifestDto>): {
+  accounts: string[];
+  defaultLatest: string;
+} {
+  const raw = (file as { targetAccounts?: unknown }).targetAccounts;
+  const accounts = Array.isArray(raw)
+    ? raw
+        .filter((v): v is string => typeof v === "string")
+        .map((v) => v.trim().toLowerCase())
+        .filter((v) => v.length > 0)
+    : [];
+  const rawDefault = (file as { defaultLatest?: unknown }).defaultLatest;
+  const defaultLatest =
+    typeof rawDefault === "string" ? rawDefault.trim() : "";
+  return { accounts, defaultLatest };
+}
+
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
 export async function readClientManifest(
   edition: string | null = null,
   platform: string | null = null,
+  account: string | null = null,
 ): Promise<ClientManifestDto> {
   // 发行版双清单（NEXTBOT_EDITION / PAI_EDITION 同名值）：edition="oss" 读
   // client-manifest.oss.json（缺失回落主文件）；"internal"/null 读主文件，存量行为零变化。
@@ -112,6 +131,20 @@ export async function readClientManifest(
     if (fromEnv && fromEnv.length > 0) merged[field] = fromEnv;
   }
   merged.patches = normalizePatches(file.patches);
+  // 按账号灰度发版（2026-12-13）：targetAccounts 非空时，名单内账号看完整
+  // 清单（latest = 文件里的 latest）；名单外与匿名请求看到 defaultLatest 且
+  // 不带补丁表——版本号不大于本地就不会弹更新，等于对名单外用户隐藏本次
+  // 发版。注意：请求身份来自周界的 token 归属（accessUserId，客户端 NbClient
+  // 对自家域名自动附带），匿名/自报身份一律按名单外处理，绝不看自报值。
+  const { accounts, defaultLatest } = readTargeting(file);
+  if (accounts.length > 0) {
+    const targeted =
+      account !== null && accounts.includes(account.trim().toLowerCase());
+    if (!targeted) {
+      if (defaultLatest.length > 0) merged.latest = defaultLatest;
+      merged.patches = {};
+    }
+  }
   return merged;
 }
 
@@ -121,6 +154,7 @@ export function registerClientManifestRoutes(app: FastifyInstance): void {
     const manifest = await readClientManifest(
       query.edition?.trim() || null,
       query.platform?.trim() || null,
+      request.accessUserId ?? null,
     );
     return { ok: true, ...manifest };
   });

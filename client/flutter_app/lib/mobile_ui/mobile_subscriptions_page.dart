@@ -1,6 +1,7 @@
 import "dart:async";
 import "dart:convert";
 import "dart:io" show File;
+import "dart:typed_data" show Uint8List;
 import "dart:ui" show ImageFilter;
 
 import "package:file_picker/file_picker.dart";
@@ -8,29 +9,35 @@ import "package:flutter/material.dart";
 import "package:http/http.dart" as http;
 
 import "../core/config/api_config.dart";
-import "../core/services/model_api_tester.dart" show MailWatchApi;
 import "../core/services/nb_http.dart";
-import "mobile_capabilities_page.dart";
 import "mobile_glass.dart";
 import "mobile_page_cache.dart";
 import "mobile_theme.dart";
 
 /// 订阅管理页（动态页订阅卡点入）。
 ///
-/// - 订阅来源以「绑定邮箱自动发现」为主：绑定后服务端定向检索订阅/收据类邮件，
-///   自动写入订阅台账；实际扣款仍进动态页账单菜单（billType=订阅续费）。
-/// - 保留 CSV 账单导入作为兜底（支付宝/微信不开放 API，只能导出文件）。
-/// - 不再提供「手动添加」：逐条录入不现实，入口只保留邮箱绑定/重扫/导入。
+/// 添加方式（2026-12-13 定为三条，确认后才计入台账；实际扣款仍进动态页账单菜单）：
+/// - 「跟助手说一句」：跳回对话，说一句「我有个爱奇艺会员，25 一个月，每月 3 号扣」，
+///   助手登记，服务端按扣款日排好提醒；
+/// - 「截图识别」：截一张支付宝/微信「自动续费」页面的图 → 视觉模型识别 → 这里确认；
+/// - 「导入账单」：导入支付宝/微信账单文件（CSV），识别出规律扣款后确认计入。
+///
+/// 已下线：「扫描本机会员短信」「扫描邮箱收据」（2026-12-13 用户定调：这两种接入方式
+/// 不成立）。页面不再探测连接状态、不再静默触发这两类扫描；服务端端点保留未动。
+/// 不再提供「手动添加」：逐条录入不现实。
 /// - 简洁：顶部一块玻璃汇总卡，年 / 月 / 周三档折算切换（年付折算进月成本）；
 /// - 详细：每条订阅带周期、扣款日、来源徽标、下次扣款日；行内可改续费日、
 ///   退订、标记误识别；按下次扣款时间近 → 远排；最近导入批次支持整批撤销。
 ///
 /// 黑白配色：复用 [MobilePalette] 双主题，组件底走 [MobileGlassPanel] 磨砂。
 class MobileSubscriptionsPage extends StatefulWidget {
-  const MobileSubscriptionsPage({super.key, this.client});
+  const MobileSubscriptionsPage({super.key, this.client, this.onGoToChat});
 
   /// 注入 http client（测试用）。
   final http.Client? client;
+
+  /// 跳回对话 tab（「跟助手说一句」用；未注入时不显示该入口）。
+  final VoidCallback? onGoToChat;
 
   @override
   State<MobileSubscriptionsPage> createState() => _MobileSubscriptionsPageState();
@@ -48,12 +55,6 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
   _PeriodView _view = _PeriodView.monthly;
   bool _busy = false;
 
-  /// 邮箱是否已连接（能力接入页的 MailWatch 状态）：邮箱作为补充通道。
-  bool _mailConnected = false;
-
-  /// 手机桥是否在线：设备直读本机会员/续费短信是主通道。
-  bool _phoneConnected = false;
-
   /// 当前滑开的订阅 id（左滑露删除钮时记下；同一时刻只开一张）。
   String? _openSwipeId;
 
@@ -63,120 +64,10 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
   @override
   void initState() {
     super.initState();
-    unawaited(_init());
+    unawaited(_load());
   }
 
-  /// 绑定状态探测 → 加载订阅 → 列表为空时自动直读。
-  /// 顺序：先手机（本机会员短信），再邮箱（收据），与产品定位一致。
-  Future<void> _init() async {
-    await Future.wait(<Future<void>>[_probeMail(), _probePhone()]);
-    await _load();
-    if (_items.isEmpty) {
-      await _scanPhone(silent: true);
-    }
-    if (_items.isEmpty && _mailConnected) {
-      await _scanMail();
-    }
-  }
-
-  Future<void> _probeMail() async {
-    try {
-      final Map<String, dynamic> res = await MailWatchApi.status();
-      if (!mounted) return;
-      // 多租户改造后响应为 { ok, actorId, status: {...} }，configured 在内层。
-      // 用 configured（已绑定授权码）而不是 running：部署侧轮询开关不该让
-      // 「邮箱已连接」徽标和自动扫描一起消失。
-      final Object? inner = res["status"];
-      final Map<String, dynamic> status =
-          inner is Map<String, dynamic> ? inner : res;
-      setState(() =>
-          _mailConnected = status["configured"] == true && status["enabled"] != false);
-    } catch (_) {
-      // 邮箱状态拿不到不阻塞订阅页——徽标只是提示，不是功能开关
-    }
-  }
-
-  /// 让服务端扫描手机本机会员短信（POST scan-phone）。
-  /// [silent] 用于页面自动触发：手机没连/没授权时不弹错误打扰。
-  Future<void> _scanPhone({bool silent = false}) async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      final Map<String, dynamic> res =
-          await _post("/api/dynamics/subscriptions/scan-phone",
-              <String, dynamic>{"userId": ApiConfig.effectiveActorId},
-              timeout: const Duration(seconds: 90));
-      await _load();
-      if (!silent && mounted) {
-        final Object? scanned = res["scanned"];
-        final Object? imported = res["imported"];
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("已读取 $scanned 条短信，识别 $imported 个订阅")),
-        );
-      }
-    } catch (e) {
-      if (!silent && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(
-                  "扫描手机短信失败：${e.toString().replaceFirst("Exception: ", "")}")),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _probePhone() async {
-    try {
-      final Uri uri = Uri.parse(
-          "${ApiConfig.httpBase}/phone-bridge/status?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
-      final http.Response res = await (widget.client ?? NbClient())
-          .get(uri)
-          .timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200) return;
-      final Object? body = jsonDecode(res.body);
-      if (!mounted || body is! Map<String, dynamic>) return;
-      setState(() => _phoneConnected = body["phoneBridgeOnline"] == true);
-    } catch (_) {
-      // 开源版/未接入手机桥时没有这个端点：按未连接处理即可
-    }
-  }
-
-  /// 让服务端扫描邮箱并自动发现订阅（POST scan-mail），成功后重拉列表。
-  /// 未绑定邮箱/部署侧停用时静默失败：空态会引导去连接邮箱，不弹错误打扰。
-  Future<void> _scanMail() async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      await _post("/api/dynamics/subscriptions/scan-mail",
-          <String, dynamic>{"userId": ApiConfig.effectiveActorId});
-      await _load();
-    } catch (_) {
-      // 静默：空态自己会说明「先连接邮箱」
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  /// 去能力接入页绑定手机/邮箱；返回后重新探测并扫描。
-  Future<void> _openCapabilities() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const MobileCapabilitiesPage()),
-    );
-    if (!mounted) return;
-    await Future.wait(<Future<void>>[_probeMail(), _probePhone()]);
-    await _load();
-    if (_items.isEmpty) {
-      await _scanPhone(silent: true);
-    }
-    if (_items.isEmpty && _mailConnected) {
-      await _scanMail();
-    }
-  }
-
-  /// 统一「添加订阅」入口：自动读取优先，文件导入兜底。
-  /// 主流订阅工具都是单一添加入口聚合所有来源，而不是把扫描/导入拆成多个图标。
+  /// 统一「添加订阅」入口：单一弹层聚合所有来源，而不是把各来源拆成多个图标。
   Future<void> _showAddSheet() async {
     if (_busy) return;
     await showModalBottomSheet<void>(
@@ -209,32 +100,32 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  "自动读取优先，也可以导入账单文件",
+                  "选一种方式，确认后计入订阅",
                   style: TextStyle(color: p.textMuted, fontSize: 11),
                 ),
-                const SizedBox(height: 10),
-                _AddOption(
-                  icon: Icons.sms_outlined,
-                  title: "扫描本机会员短信",
-                  subtitle: _phoneConnected
-                      ? "手机已连接 · 自动识别会员/续费短信"
-                      : "连接手机后自动读取，无需翻历史",
-                  onTap: () => closeThen(
-                      _phoneConnected ? _scanPhone : _openCapabilities),
-                ),
-                _AddOption(
-                  icon: Icons.mail_outline,
-                  title: _mailConnected ? "扫描邮箱收据" : "连接邮箱",
-                  subtitle: _mailConnected
-                      ? "邮箱已连接 · 自动发现收据类订阅"
-                      : "连接后自动发现收据订阅",
-                  onTap: () =>
-                      closeThen(_mailConnected ? _scanMail : _openCapabilities),
-                ),
+                const SizedBox(height: 6),
+                if (widget.onGoToChat != null) ...<Widget>[
+                  _AddOption(
+                    icon: Icons.chat_bubble_outline_outlined,
+                    title: "跟助手说一句",
+                    subtitle: "比如「我有个爱奇艺会员，25 一个月，每月 3 号扣」",
+                    onTap: () => closeThen(() {
+                      // 先退回动态页再切 tab：订阅页盖在上面的话对话 tab 看不见
+                      Navigator.of(context).pop();
+                      widget.onGoToChat?.call();
+                    }),
+                  ),
+                  _AddOption(
+                    icon: Icons.crop_free,
+                    title: "截图识别",
+                    subtitle: "截一张支付宝/微信「自动续费」页面的图",
+                    onTap: () => closeThen(_importScreenshot),
+                  ),
+                ],
                 _AddOption(
                   icon: Icons.upload_file_outlined,
                   title: "导入支付宝/微信账单",
-                  subtitle: "选择账单导出的 CSV 文件",
+                  subtitle: "识别账单里的规律扣款，确认后计入",
                   onTap: () => closeThen(_importCsv),
                 ),
                 SizedBox(height: MediaQuery.of(sheetContext).padding.bottom + 4),
@@ -335,7 +226,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     return raw is Map<String, dynamic> && raw.isNotEmpty ? raw : null;
   }
 
-  /// 疑似订阅（邮箱/账单规律检测出的 candidate）：确认弹窗的数据源。
+  /// 疑似订阅（账单规律检测出的 candidate）：确认弹窗的数据源。
   List<Map<String, dynamic>> get _candidates {
     final List<dynamic> raw =
         (_sub["candidates"] as List<dynamic>?) ?? const <dynamic>[];
@@ -417,6 +308,8 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
         "csv" => "账单导入",
         "email" => "邮件识别",
         "phone" => "手机识别",
+        "chat" => "对话登记",
+        "screenshot" => "截图识别",
         _ => "自动识别",
       };
 
@@ -431,7 +324,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
         )
         .timeout(timeout);
     if (res.statusCode != 200) {
-      // 扫描类端点会把「手机未连接/未授权短信」放在 error 里，原样带给用户
+      // 服务端把具体原因放在 error 里（如非法输入），原样带给用户
       String message = "服务端返回 ${res.statusCode}";
       try {
         final Object? decoded = jsonDecode(res.body);
@@ -736,25 +629,6 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
               ],
             ],
           ),
-          if (_phoneConnected || _mailConnected) ...<Widget>[
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(7),
-                  border: Border.all(color: p.divider),
-                ),
-                child: Text(
-                  _phoneConnected
-                      ? "手机已连接 · 自动读取会员短信"
-                      : "邮箱已连接 · 会自动发现订阅",
-                  style: TextStyle(color: p.textMuted, fontSize: 10),
-                ),
-              ),
-            ),
-          ],
           const SizedBox(height: 6),
           Row(
             crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -867,7 +741,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     );
   }
 
-  /// 疑似订阅横栏：来自邮箱/账单规律检测的候选，确认后才进台账。
+  /// 疑似订阅横栏：来自账单规律检测的候选，确认后才进台账。
   Widget _buildCandidatesBand(MobilePalette p) {
     final int count = _candidates.length;
     return MobileGlassPanel(
@@ -891,7 +765,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  "来自邮箱/账单自动识别，确认后计入订阅",
+                  "来自账单规律识别，确认后计入订阅",
                   style: TextStyle(color: p.textMuted, fontSize: 11),
                 ),
               ],
@@ -1026,15 +900,109 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     }
   }
 
+  /// 周期天数 → 人话（服务端 periodLabel 缺省时客户端兜底）。
+  static String _periodName(num? days) {
+    if (days == 7) return "周";
+    if (days == 30) return "月";
+    if (days == 90) return "季";
+    if (days == 365) return "年";
+    return days == null ? "月" : "${days.toInt()}天";
+  }
+
+  /// 「截图识别」：选一张「自动续费 / 免密支付」页面的截图 → 服务端视觉模型识别 →
+  /// 确认弹窗（截图里没写金额的在这里补）→ 入库（source=screenshot）。
+  Future<void> _importScreenshot() async {
+    final FilePickerResult? picked = await FilePicker.platform.pickFiles(
+      type: FileType.image,
+      withData: true,
+    );
+    if (picked == null || picked.files.isEmpty) return;
+    final PlatformFile file = picked.files.first;
+    setState(() => _busy = true);
+    try {
+      final Uint8List? bytes =
+          file.bytes ?? (file.path != null ? File(file.path!).readAsBytesSync() : null);
+      if (bytes == null) return;
+      final Map<String, dynamic> decoded = await _post(
+        "/api/dynamics/subscriptions/recognize",
+        <String, dynamic>{
+          "userId": ApiConfig.effectiveActorId,
+          "filename": file.name,
+          "base64": base64Encode(bytes),
+        },
+        // 视觉模型读图比普通接口慢（服务端单次硬超时 30s）
+        timeout: const Duration(seconds: 45),
+      );
+      if (!mounted) return;
+      final List<Map<String, dynamic>> rawItems =
+          ((decoded["items"] as List<dynamic>?) ?? const <dynamic>[])
+              .whereType<Map<String, dynamic>>()
+              .toList();
+      if (rawItems.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("这张截图里没认出自动续费的订阅，换一张「自动续费 / 免密支付」页面的截图试试")),
+        );
+        return;
+      }
+      // 弹窗里可以直接改条目（补金额），所以拷一份；周期没写出来的先按月付
+      final List<Map<String, dynamic>> items = <Map<String, dynamic>>[
+        for (final Map<String, dynamic> it in rawItems)
+          <String, dynamic>{
+            ...it,
+            "period": it["period"]?.toString() ?? _periodName(it["periodDays"] as num?),
+          },
+      ];
+      final List<Map<String, dynamic>>? selected = await _showConfirmSheet(
+        title: "识别到 ${items.length} 个订阅",
+        subtitle: "来自截图识别 · 核对后计入订阅",
+        items: items,
+        confirmLabel: "导入所选",
+        allowAmountInput: true,
+        // 截图里显示「已关闭」的不预勾（它不会再扣款），其余默认计入
+        defaultChecked: (Map<String, dynamic> item) => item["autoRenew"] != false,
+      );
+      if (selected == null || selected.isEmpty) return;
+      await _post("/api/dynamics/subscriptions/import", <String, dynamic>{
+        "userId": ApiConfig.effectiveActorId,
+        "source": "screenshot",
+        "items": <Map<String, dynamic>>[
+          for (final Map<String, dynamic> item in selected)
+            <String, dynamic>{
+              ...item,
+              "periodDays": ((item["periodDays"] as num?) ?? 30).toInt(),
+            },
+        ],
+      });
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("已导入 ${selected.length} 个订阅")),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+              content:
+                  Text("识别失败：${e.toString().replaceFirst("Exception: ", "")}")),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   /// 底部弹起的导入/确认弹窗（设计稿③）：
   /// 默认按 [defaultChecked] 预勾（存疑项默认不勾），「仅本次」丢弃不导入，
   /// 返回勾选条目；null = 直接关闭。条目原样透传给 /import 或逐条 confirm。
+  /// [allowAmountInput]：截图识别出的条目可能没写金额，勾选后要能就地补（补齐才能导入）。
   Future<List<Map<String, dynamic>>?> _showConfirmSheet({
     required String title,
     required String subtitle,
     required List<Map<String, dynamic>> items,
     required String confirmLabel,
     required bool Function(Map<String, dynamic> item) defaultChecked,
+    bool allowAmountInput = false,
   }) {
     return showModalBottomSheet<List<Map<String, dynamic>>>(
       context: context,
@@ -1050,6 +1018,14 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
         return StatefulBuilder(
           builder: (BuildContext innerContext, void Function(void Function()) setSheet) {
             final int selectedCount = checked.where((bool v) => v).length;
+            // 允许补金额时：勾了但金额还没补齐的条目不能导入
+            bool amountsComplete = true;
+            for (int i = 0; i < items.length; i++) {
+              if (checked[i] && ((items[i]["amount"] as num?) ?? 0) <= 0) {
+                amountsComplete = false;
+              }
+            }
+            final bool ready = selectedCount > 0 && (!allowAmountInput || amountsComplete);
             return SafeArea(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
@@ -1093,11 +1069,24 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                         itemBuilder: (BuildContext innerContext, int index) {
                           final Map<String, dynamic> item = items[index];
                           final num amount = (item["amount"] as num?) ?? 0;
+                          final bool needsAmount = allowAmountInput && amount <= 0;
                           final String period =
                               item["period"]?.toString() ?? "${item["periodDays"] ?? ""}天";
-                          final String extra = switch (item["source"]?.toString() ?? "") {
-                            "candidate" =>
-                              "识别自 ${(item["occurrences"] as num?)?.toInt() ?? 0} 期规律扣款",
+                          final String extra = allowAmountInput
+                              // 截图识别：把「已扣 / 下次扣款 / 没写出来的字段」摆给用户核对
+                              ? <String>[
+                                  if (item["autoRenew"] == false) "截图里已关闭自动续费",
+                                  if (item["lastChargedAt"] != null)
+                                    "${_fmtDate(item["lastChargedAt"].toString())}已扣",
+                                  if (item["nextRenewalDate"] != null)
+                                    "下次 ${_fmtDate(item["nextRenewalDate"].toString())}",
+                                  if (item["periodDays"] == null) "周期没写出来，先按月付",
+                                  if (needsAmount) "截图里没写金额，请补充",
+                                ].join(" · ")
+                              : switch (item["origin"]?.toString() ?? "ledger") {
+                            // 邮箱收据 / 手机短信后台自动发现：只有「命中几笔」，不是规律期数
+                            "email" => "邮箱收据自动发现",
+                            "phone" => "短信自动发现",
                             _ => (item["tentative"] as bool?) == true
                                 ? "仅 2 笔扣款，周期待确认"
                                 : (item["occurrences"] != null
@@ -1131,14 +1120,51 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                                 fontSize: 11,
                               ),
                             ),
-                            secondary: Text(
-                              "¥${_fmt(amount)}",
-                              style: TextStyle(
-                                color: sp.textPrimary,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
+                            secondary: needsAmount
+                                ? SizedBox(
+                                    width: 96,
+                                    child: TextField(
+                                      key: ValueKey<String>(
+                                          "sub-amount-${item["merchant"]}"),
+                                      keyboardType:
+                                          const TextInputType.numberWithOptions(decimal: true),
+                                      textAlign: TextAlign.right,
+                                      style: TextStyle(
+                                        color: sp.textPrimary,
+                                        fontSize: 13,
+                                      ),
+                                      decoration: InputDecoration(
+                                        hintText: "金额",
+                                        hintStyle: TextStyle(
+                                          color: sp.textMuted,
+                                          fontSize: 12,
+                                        ),
+                                        isDense: true,
+                                        contentPadding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 8,
+                                        ),
+                                        border: const OutlineInputBorder(),
+                                        enabledBorder: OutlineInputBorder(
+                                          borderSide: BorderSide(color: sp.textMuted),
+                                        ),
+                                        focusedBorder: OutlineInputBorder(
+                                          borderSide: BorderSide(color: sp.textPrimary),
+                                        ),
+                                      ),
+                                      // 就地写回条目：弹窗返回的就是这些条目，带着补好的金额
+                                      onChanged: (String v) => setSheet(() =>
+                                          item["amount"] = double.tryParse(v.trim())),
+                                    ),
+                                  )
+                                : Text(
+                                    "¥${_fmt(amount)}",
+                                    style: TextStyle(
+                                      color: sp.textPrimary,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                           );
                         },
                       ),
@@ -1163,7 +1189,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
                               backgroundColor: sp.accent,
                               foregroundColor: sp.onAccent,
                             ),
-                            onPressed: selectedCount == 0
+                            onPressed: !ready
                                 ? null
                                 : () => Navigator.of(sheetContext)
                                     .pop(<Map<String, dynamic>>[
@@ -1237,12 +1263,10 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       padding: const EdgeInsets.fromLTRB(20, 28, 20, 24),
       child: Column(
         children: <Widget>[
-          Icon(Icons.sms_outlined, size: 40, color: p.textMuted),
+          Icon(Icons.receipt_long_outlined, size: 40, color: p.textMuted),
           const SizedBox(height: 12),
           Text(
-            _phoneConnected
-                ? "还没有发现订阅\n会直接读取本机会员/续费短信\n也可以导入支付宝/微信账单文件"
-                : "绑定手机后自动发现订阅\n直接读取本机会员/续费短信，不翻邮箱历史\n连接邮箱可补充收据类订阅",
+            "还没有发现订阅\n跟助手说一句、截一张「自动续费」页面的图，\n或导入支付宝/微信账单，确认即计入",
             textAlign: TextAlign.center,
             style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.6),
           ),
@@ -1254,14 +1278,6 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
             ),
             onPressed: _busy ? null : () => _showAddSheet(),
             child: const Text("添加订阅"),
-          ),
-          const SizedBox(height: 8),
-          TextButton(
-            onPressed: _busy ? null : _openCapabilities,
-            child: Text(
-              _mailConnected ? "连接/管理邮箱与手机" : "连接邮箱（补充收据订阅）",
-              style: TextStyle(color: p.textSecondary, fontSize: 12),
-            ),
           ),
         ],
       ),

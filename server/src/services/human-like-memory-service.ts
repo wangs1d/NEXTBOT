@@ -1400,6 +1400,17 @@ export class HumanLikeMemoryService {
    * 清空指定 actor 的全部记忆（节点 + 边 + 社区 + 版本），并落盘。
    * 供“删除全部聊天记录 / 清空记忆”类功能使用。返回被移除的节点数量。
    */
+  /** 各 actor 在图里的最后写入/触碰时间（ISO），供测试数据 TTL 清理判定。 */
+  listActorActivity(): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const node of Object.values(this.store.nodes)) {
+      const t = node.lastAccessedAt > node.timestamp ? node.lastAccessedAt : node.timestamp;
+      const prev = out.get(node.actorId);
+      if (!prev || t > prev) out.set(node.actorId, t);
+    }
+    return out;
+  }
+
   clearActorMemory(actorId: string): number {
     const nodeIds = Object.values(this.store.nodes)
       .filter((node) => node.actorId === actorId)
@@ -1789,9 +1800,9 @@ export class HumanLikeMemoryService {
   }
 
   /**
-   * 持久化合并窗口（ms）：一次记忆写入会触发多次 schedulePersist，而每次落盘都要
-   * 对整图做 JSON.stringify + crypto hash（实测单次约 200ms 主线程）。500ms 窗口内
-   * 的连续写只落一次；shutdown 时强制冲刷，不丢数据。
+   * 持久化合并窗口（ms）：一次记忆写入会触发多次 schedulePersist，500ms 窗口内
+   * 的连续写只落一次；落盘本身走 GraphSqlitePersistence 的结构哈希 diff + 分片
+   * 让出事件循环（不再同步阻塞主线程）。shutdown 时强制冲刷，不丢数据。
    */
   private persistTimer: NodeJS.Timeout | null = null;
 
@@ -1848,7 +1859,7 @@ export class HumanLikeMemoryService {
         communities: this.store.communities,
       };
       this.persistChain = this.persistChain.catch(() => {}).then(async () => {
-        this.graphPersist!.save(snapshot);
+        await this.graphPersist!.save(snapshot);
       });
       return;
     }

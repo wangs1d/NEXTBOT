@@ -673,7 +673,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "finance",
     description:
-      "账本与账单的统一入口：导入交易、消费分析、预算、对账、分类、报表、订阅、账单、邮件/短信账单快递台账。凡是「这个月花了多少」「设个预算」「退订阅」「有哪些账单/快递」都走这里。",
+      "账本与账单的统一入口：导入交易、消费分析、预算、对账、分类、报表、订阅、账单、邮件/短信账单快递台账。凡是「这个月花了多少」「设个预算」「我有个会员/订阅帮我记一下」「退订阅」「有哪些账单/快递」都走这里。",
     defaultAction: "analyze",
     actions: {
       import: {
@@ -740,9 +740,15 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       confirm_subscription: {
         risk: "write",
         tool: "finance.confirm_subscription",
-        desc: "确认或登记一个订阅",
-        keywords: ["登记订阅", "确认订阅", "这个订阅"],
-        params: ["merchant", "amount"],
+        // 展示面只留前 14 字：把「会员 / 订阅 / 扣款日」三个词都放进去，模型才认得出
+        // 「我有个xx会员，每月 N 号扣」是这一支，而不是去建日程提醒
+        desc: "登记会员订阅及扣款日",
+        keywords: [
+          "登记订阅", "确认订阅", "这个订阅",
+          "我有个会员", "我订了会员", "记到我的订阅", "帮我记一下这个会员",
+          "每月几号扣", "几号扣款", "自动续费", "连续包月",
+        ],
+        params: ["merchant", "amount", "periodDays", "renewalDay"],
       },
       update_subscription: {
         risk: "write", required: ["subscriptionId"],
@@ -1017,7 +1023,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
     description:
       "飞猪（Fliggy）全品类实时检索统一入口：酒店、机票、火车票、景点门票、旅游商品/玩乐、万豪酒店与套餐、自然语言语义搜索。用户日常直接问这些就走这里，不必先做行程规划。\n" +
       "只读检索：不下单、不返回可下单 optionId。要订机票/火车票/酒店或比价，用 travel_booking.search → travel_booking.book。\n" +
-      "做完整行程规划（多天路线/景点安排/住宿组合）走 travel.destination-guide → travel.plan-itinerary，本工具只做单项检索，不替代规划。\n" +
+      "景点探索与挑选完全由本工具承担（2026-12-13 定稿）：候选用文字转述给用户挑，点名后作为 wishlist 传 travel.plan-itinerary。多天完整行程（住宿组合/逐日安排）由规划编排流承接，本工具不替代规划。\n" +
       "所有筛选条件从用户本次原话提取，没提的不填；价格以飞猪页面为准，体验模式/脱敏价必须如实转告，缺字段不补造。",
     defaultAction: "ai_search",
     actions: {

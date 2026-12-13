@@ -6,31 +6,35 @@
  * VisionFrame 注入，那条路是给"用户聊天时发图"设计的，不适合服务端主动调。
  * 这里直接走 OpenAI 兼容的 chat/completions，输入一张图，返回一段文字。
  *
+ * 模型按图片所属账号解析（unified-llm：账号绑定优先，无平台 API 兜底）。
+ *
  * 三个诚实约定：
- *   1. 解析不到可用配置 → 返回 null（不装配），capability() 如实报 vision:false。
- *   2. 当前的模型不支持 image_url → 也返回 null。纯文本模型传图必 400，
- *      与其让用户等 30 秒再看到"请求失败"，不如入口处就说"没有可用的视觉模型"。
- *   3. 网络/接口失败 → 抛出带原因的错误，由 extractImage 转成用户可读文案。
+ *   1. 该账号无绑定模型或不支持视觉 → 抛出可读错误（不静默返回空）。
+ *   2. 网络/接口失败 → 抛出带原因的错误，由 extractImage 转成用户可读文案。
+ *   3. 视觉能力按绑定的真实模型判定（vision-supported 位），不做模型名猜测。
  */
 
-import { modelSupportsVision } from "../external-model/vision-support.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 import type { IngestVisionExtract } from "./ingest-extractors.js";
-import { resolveVisionModelConfig } from "./vision-model-config.js";
 
 /** 单次读图的硬超时：截图上传来是用户在现场等，30s 已经够宽容。 */
 const VISION_TIMEOUT_MS = 30_000;
 
-export function createIngestVisionExtract(
-  env: NodeJS.ProcessEnv = process.env,
-): IngestVisionExtract | null {
-  const cfg = resolveVisionModelConfig(env);
-  if (!cfg || !cfg.apiKey) return null;
-  if (!modelSupportsVision(cfg.model)) return null;
+export function createIngestVisionExtract(): IngestVisionExtract {
+  return async (
+    imageBase64: string,
+    mimeType: string,
+    prompt: string,
+    actorId?: string,
+  ): Promise<string> => {
+    const resolved = unifiedLlmClient(actorId);
+    if (!resolved || !resolved.config.model || !resolved.config.visionSupported) {
+      throw new Error("当前没有可用的视觉模型（该账号未绑定支持看图的模型）");
+    }
+    const cfg = resolved.config;
+    const base = cfg.baseURL.replace(/\/+$/, "").replace(/\/v1$/, "");
+    const endpoint = `${base}/v1/chat/completions`;
 
-  // baseUrl 已被 resolveVisionModelConfig 去掉 /v1 后缀
-  const endpoint = `${cfg.baseUrl}/v1/chat/completions`;
-
-  return async (imageBase64: string, mimeType: string, prompt: string): Promise<string> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), VISION_TIMEOUT_MS);
     try {
@@ -78,12 +82,10 @@ export function createIngestVisionExtract(
           )
           .join("");
       }
-      throw new Error("视觉模型没有返回文本内容");
-    } catch (e) {
-      if (e instanceof Error && e.name === "AbortError") {
-        throw new Error(`读图超时（${VISION_TIMEOUT_MS}ms）`);
-      }
-      throw e;
+      return "";
+    } catch (err) {
+      if (controller.signal.aborted) throw new Error(`视觉模型超时（${VISION_TIMEOUT_MS}ms）`);
+      throw err;
     } finally {
       clearTimeout(timer);
     }

@@ -893,7 +893,7 @@ export class MemoryCortex {
 
         // 新记忆放在首位参与合成
         const inputs = [{ content, score: 1 }, ...relatedItems];
-        const associations = await synthesizer.synthesize(inputs, content);
+        const associations = await synthesizer.synthesize(inputs, content, actorId);
         if (associations.length === 0 || !this.humanLike) return;
         for (const assoc of associations) {
           try {
@@ -944,7 +944,7 @@ export class MemoryCortex {
       .slice(0, 5)
       .map((it) => ({ content: it.content, score: it.score }));
     void synthesizer
-      .synthesize(inputs, query)
+      .synthesize(inputs, query, actorId)
       .then((associations) => {
         if (associations.length === 0 || !this.humanLike) return;
         for (const assoc of associations) {
@@ -2187,7 +2187,7 @@ export class MemoryCortex {
       : this.applyFeedbackBoost(filtered, actorId);
     // P1 精排：对候选做 (query, memory) 联合打分并按 relevance 重排/闸弃
     // （AGENT_MEMORY_RERANKER，默认 off）。关闭/超时/失败返回 null → 原序透传。
-    const reranked = await this.rerankRecallItems(query, boosted);
+    const reranked = await this.rerankRecallItems(actorId, query, boosted);
     const deduped = this.dedupeAndLimitRecallItems(reranked ?? boosted, limit);
     // 遗忘梯度（该忘的退得掉）：低遗忘分条目按梯度截断——褪色的记忆以残缺形式被想起。
     // 在去重限长之后、联想合成之前应用，避免截断文本被当作合成输入污染。
@@ -2242,6 +2242,7 @@ export class MemoryCortex {
    * 精排是增强，绝不阻塞召回主链路。
    */
   private async rerankRecallItems(
+    actorId: string,
     query: string,
     items: MemoryRecallItem[],
   ): Promise<MemoryRecallItem[] | null> {
@@ -2252,6 +2253,7 @@ export class MemoryCortex {
     const scored = await rerankTexts(
       query,
       pool.map((item) => (typeof item.content === "string" ? item.content : "")),
+      { actorId },
     );
     if (!scored) return null;
     const relevanceOf = new Map(scored.map((s) => [s.index, s.relevance]));

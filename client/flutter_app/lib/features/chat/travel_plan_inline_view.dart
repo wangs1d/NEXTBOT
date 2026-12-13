@@ -208,27 +208,31 @@ Widget _buildPlanFlowItem({
       return _AgentBlock(
         name: agentLabel,
         colors: c,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Align(
-              alignment: Alignment.centerLeft,
-              child: _DraftCard(
-                draft: draft,
-                colors: c,
-                enabled: !ctrl.busy,
-                onGenerate: () => onOpenDraft(draft),
-                onAdjust: () => onAdjust("第二天想去都江堰"),
-              ),
-            ),
-            if (draft.days.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 10),
+        child: _DraftShareBlock(
+          draft: draft,
+          colors: c,
+          cards: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
               Align(
                 alignment: Alignment.centerLeft,
-                child: _DraftDetailCard(draft: draft, colors: c),
+                child: _DraftCard(
+                  draft: draft,
+                  colors: c,
+                  enabled: !ctrl.busy,
+                  onGenerate: () => onOpenDraft(draft),
+                  onAdjust: () => onAdjust("第二天想去都江堰"),
+                ),
               ),
+              if (draft.days.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: _DraftDetailCard(draft: draft, colors: c),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       );
   }
@@ -387,21 +391,25 @@ Widget _buildInlineFlowItem({
       final _DraftData draft = item.draft!;
       return _InlineCardBubble(
         colors: c,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            _DraftCard(
-              draft: draft,
-              colors: c,
-              enabled: !ctrl.busy,
-              onGenerate: () => onOpenDraft(draft),
-              onAdjust: () => onAdjust("第二天想去都江堰"),
-            ),
-            if (draft.days.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 10),
-              _DraftDetailCard(draft: draft, colors: c),
+        child: _DraftShareBlock(
+          draft: draft,
+          colors: c,
+          cards: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              _DraftCard(
+                draft: draft,
+                colors: c,
+                enabled: !ctrl.busy,
+                onGenerate: () => onOpenDraft(draft),
+                onAdjust: () => onAdjust("第二天想去都江堰"),
+              ),
+              if (draft.days.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 10),
+                _DraftDetailCard(draft: draft, colors: c),
+              ],
             ],
-          ],
+          ),
         ),
       );
   }

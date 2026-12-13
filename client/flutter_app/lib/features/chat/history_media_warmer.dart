@@ -1,5 +1,6 @@
 import "../../core/models/chat_models.dart";
 import "../../core/utils/link_utils.dart";
+import "media_archive.dart";
 import "media_disk_cache.dart";
 
 /// 聊天历史媒体预热（手机端 / 桌面端共用唯一实现）。
@@ -41,4 +42,24 @@ void warmChatHistoryMedia(Iterable<ChatMessage> messages, {int cap = 300}) {
 
   if (urls.isEmpty) return;
   MediaDiskCache.instance.warm(urls);
+}
+
+/// 搜索结果卡到达即预热（2026-12-13）：把 mediaCards / renderBlocks 里的
+/// 照片地址在**渲染之前**交后台通道落盘，消除「照片在卡片里加载一下才好」。
+///
+/// 与冷启动预热的区别：这里是消息实时到达时调用（media_ready / done），
+/// URL 是全新的，本地任何缓存都没有——预热越早，卡片挂载时越可能已命中。
+/// 采集的是 [MediaArchive.cardThumbUrl]（?w=400），与 [MediaThumbnail] 渲染
+/// 完全同一把键；预热原图却渲染缩略图会因 stableUrl 不同而白预热。
+void warmIncomingMediaCards(Iterable<Map<String, dynamic>> cards) {
+  final Set<String> seen = <String>{};
+  for (final Map<String, dynamic> card in cards) {
+    final Object? raw = card["thumbnailUrl"] ?? card["mediaUrl"];
+    final String resolved = LinkUtils.resolveMediaUrlForHeaders(
+      raw?.toString().trim() ?? "",
+    );
+    final String thumb = MediaArchive.cardThumbUrl(resolved);
+    if (thumb.isEmpty || !seen.add(thumb)) continue;
+    MediaDiskCache.instance.warm(<String>[thumb]);
+  }
 }

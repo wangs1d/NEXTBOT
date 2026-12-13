@@ -21,6 +21,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Database as SqliteDatabase } from "better-sqlite3";
 
+import { isTestActorId } from "../agent/actor-id.js";
 import { eraseActorRowsOnline } from "./memory-erasure.js";
 import type { LegacySlotKv } from "./append-slot-kv.js";
 
@@ -54,9 +55,14 @@ export const EVAL_ACTOR_PATTERNS: RegExp[] = [
   /^pool-probe-/i,
   /^diag_test_actor$/i,
   /^presence-test-/i,
+  // 2026-12-13 延迟诊断探针造的临时访客（探针已删，记忆行按 TTL 清）
+  /^guest_(?:slow|timing)/i,
 ];
 
 export function isEvalActorId(id: string): boolean {
+  // 测试身份契约（test:/probe:/fixture:/e2e:/bench: 前缀 + 历史启发式）即用户
+  // 2026-12-02 拍板的「测试数据测试完一概清理」口径，与夜间批过滤共用同一判定。
+  if (isTestActorId(id)) return true;
   return EVAL_ACTOR_PATTERNS.some((re) => re.test(id));
 }
 
@@ -77,6 +83,9 @@ export function evalTtlSweepIntervalMs(): number {
 export interface EvalPurgeSummary {
   dbActors: number;
   dbRows: number;
+  /** 长期记忆图（hm_nodes/hm_edges）里被清掉的测试 actor / 节点数 */
+  humanActors: number;
+  humanNodes: number;
   kvSessions: number;
   userFactFiles: number;
   profileDirs: number;
@@ -86,7 +95,7 @@ export interface EvalPurgeSummary {
 }
 
 function emptySummary(): EvalPurgeSummary {
-  return { dbActors: 0, dbRows: 0, kvSessions: 0, userFactFiles: 0, profileDirs: 0, walLines: 0, journalEntries: 0, errors: [] };
+  return { dbActors: 0, dbRows: 0, humanActors: 0, humanNodes: 0, kvSessions: 0, userFactFiles: 0, profileDirs: 0, walLines: 0, journalEntries: 0, errors: [] };
 }
 
 /* ───────────────────── 库内活动时间与过期判定 ───────────────────── */
@@ -187,6 +196,15 @@ async function purgeTextStoresByTtl(dataDir: string, ttlMs: number, summary: Eva
       try {
         if (name.endsWith(".jsonl")) {
           await purgeWalFile(path, ttlMs, summary);
+        } else if (name === "actors") {
+          // 账号隔离后的目录布局（2026-12-13）：逐账号清过期测试轮次
+          for (const actorDirName of await readdir(path)) {
+            const actorDir = join(path, actorDirName);
+            for (const f of await readdir(actorDir)) {
+              if (!f.endsWith(".jsonl")) continue;
+              await purgeWalFile(join(actorDir, f), ttlMs, summary);
+            }
+          }
         } else if (name.endsWith(".json")) {
           // checkpoint：actorId → ts(ms) 映射表；过期的测试键直接删
           const raw = await readFile(path, "utf8");
@@ -260,6 +278,13 @@ async function purgeTextStoresByTtl(dataDir: string, ttlMs: number, summary: Eva
 
 /* ───────────────────── 两个入口 ───────────────────── */
 
+type EvalActorHumanMemory = {
+  /** actorId → 该 actor 在长期记忆图里的最后写入/触碰时间（ISO） */
+  listActorActivity(): Map<string, string>;
+  /** 级联删除该 actor 的节点/版本/边/社区，返回删除节点数 */
+  clearActorMemory(actorId: string): number;
+};
+
 /**
  * TTL 清除：只清「最后写入已超过 TTL」的测试 actor。正在跑的测试（持续写入）
  * 不会被中途清掉；测试结束最迟 TTL + 一个扫描周期后被清。
@@ -268,6 +293,8 @@ export async function purgeExpiredEvalActors(opts: {
   db?: SqliteDatabase | null;
   dataDir?: string;
   kv?: LegacySlotKv | null;
+  /** 长期记忆图（human-memory.sqlite）：探针/测试数据的主要落点 */
+  humanMemory?: EvalActorHumanMemory | null;
   ttlMs?: number;
 }): Promise<EvalPurgeSummary> {
   const summary = emptySummary();
@@ -287,6 +314,20 @@ export async function purgeExpiredEvalActors(opts: {
       }
     } catch (err) {
       summary.errors.push(`db: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  // 长期记忆图：测试 actor 的节点/边从这里真正消失，夜间批也不会再枚举到它们。
+  if (opts.humanMemory) {
+    try {
+      for (const [actorId, latestIso] of opts.humanMemory.listActorActivity()) {
+        if (!isEvalActorId(actorId)) continue;
+        if (!isExpired(latestIso, ttlMs, now)) continue;
+        summary.humanNodes += opts.humanMemory.clearActorMemory(actorId);
+        summary.humanActors += 1;
+      }
+    } catch (err) {
+      summary.errors.push(`human: ${err instanceof Error ? err.message : err}`);
     }
   }
 
@@ -401,6 +442,7 @@ let sweepDb: SqliteDatabase | null = null;
 export function startEvalActorTtlSweeper(opts: {
   dataDir: string;
   kv?: LegacySlotKv | null;
+  humanMemory?: EvalActorHumanMemory | null;
   openDb: () => SqliteDatabase;
 }): void {
   if (sweepTimer) return;
@@ -408,11 +450,20 @@ export function startEvalActorTtlSweeper(opts: {
   if (process.env.AGENT_EVAL_TTL_SWEEP_MIN === "0") return;
   sweepDb = opts.openDb();
   sweepTimer = setInterval(() => {
-    void purgeExpiredEvalActors({ db: sweepDb, dataDir: opts.dataDir, kv: opts.kv ?? null })
+    void purgeExpiredEvalActors({
+      db: sweepDb,
+      dataDir: opts.dataDir,
+      kv: opts.kv ?? null,
+      humanMemory: opts.humanMemory ?? null,
+    })
       .then((summary) => {
-        if (summary.dbActors > 0 || summary.kvSessions > 0 || summary.userFactFiles > 0 || summary.profileDirs > 0 || summary.walLines > 0 || summary.journalEntries > 0) {
+        if (
+          summary.dbActors > 0 || summary.humanActors > 0 || summary.kvSessions > 0 || summary.userFactFiles > 0 ||
+          summary.profileDirs > 0 || summary.walLines > 0 || summary.journalEntries > 0
+        ) {
           console.log(
-            `[eval-ttl] 过期测试数据已清: 库 actor=${summary.dbActors}(${summary.dbRows} 行) KV=${summary.kvSessions} ` +
+            `[eval-ttl] 过期测试数据已清: 库 actor=${summary.dbActors}(${summary.dbRows} 行) ` +
+              `长期记忆 actor=${summary.humanActors}(${summary.humanNodes} 节点) KV=${summary.kvSessions} ` +
               `user-facts=${summary.userFactFiles} profiles=${summary.profileDirs} wal=${summary.walLines} journal=${summary.journalEntries}` +
               (summary.errors.length ? ` errors=[${summary.errors.join("; ")}]` : ""),
           );

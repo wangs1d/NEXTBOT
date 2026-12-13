@@ -12,59 +12,57 @@ import "../features/camera_guidance/camera_guidance_page.dart";
 import "../features/gallery/device_album_cache.dart";
 import "mobile_theme.dart";
 
-/// 手机端输入栏「+」点开的底部附件面板。
+/// 手机端输入栏「+」展开的内联附件面板（2026-12-14 恢复设计稿形态）。
 ///
 /// 结构（对齐设计稿）：
 /// - 顶部拖拽把手
-/// - 一排功能入口：相册 / 辅助拍照 / 技能 / 打电话
-///   （辅助拍照只存相册不进聊天，2026-12-12 起入口暂隐藏，开关见
-///    [MobileAttachPanel.showGuidedPhoto]；「技能」关闭面板后由外层拉起
-///    技能选择弹窗；「拍照」已移出到输入栏左侧独立相机按钮，2026-12-10）
+/// - 一排功能入口：相册 / 技能
+///   （拍照已移到输入栏左侧独立相机按钮，2026-12-10；辅助拍照、本地文件、
+///    打电话入口暂隐藏，开关见 [MobileAttachPanel.showGuidedPhoto] /
+///    [MobileAttachPanel.showCall]）
 /// - 下面直接铺最近相册九宫格（右下角选择圈）
 ///
-/// 交互（2026-11-19 起，对齐主流相册勾选）：
-/// - 点一下照片：勾选/取消勾选（角标圈常显），可勾多张
-/// - 选完按「添加 N 张」统一返回；照片进输入框上方待发送区，
-///   由调用方让用户配文字后一并发送，面板只负责选图
+/// 交互（2026-12-14 恢复 2026-11-19 的设计，撤销 11-20 的「勾选+添加」两段式）：
+/// - 点任一张照片：直接作为待发送附件回填到输入框上方，面板随即收起
+/// - 「相册」：拉起系统相册多选，选完同样直接回填并收起
+/// - 「技能」：收起面板，由外层拉起技能选择弹窗
+/// - 关闭面板（输入栏 ×）= 取消，不带走任何选图
 ///
-/// 返回 `List<VisionWireFrame>`（空列表代表取消）；打电话项通过
-/// [onCall] 回调外部处理，技能项通过 [onSkill] 回调外部拉起选择弹窗。
+/// 面板由聊天页内联在输入栏下方展开（不走底部弹窗），输入框始终可见。
 class MobileAttachPanel extends StatefulWidget {
   const MobileAttachPanel({
     super.key,
-    required this.onCall,
+    required this.onFrames,
     required this.onSkill,
-    this.agentName,
+    required this.onClose,
+    this.onCall,
+    this.debugPickGallery,
   });
 
-  /// 点「打电话」时回调，由外层决定拉起哪个通话入口。
-  final VoidCallback onCall;
+  /// 选到图后回调（单张即回传一张）；外层负责回填待发送条并收起面板。
+  final ValueChanged<List<VisionWireFrame>> onFrames;
 
-  /// 点「技能」时回调：面板先关闭，再由外层从底部拉起技能选择弹窗。
+  /// 点「技能」：外层先收起面板，再从底部拉起技能选择弹窗。
   final VoidCallback onSkill;
 
-  /// 用户为 Agent 设置的名字；空串时由引导页回退到占位名 Agent。
-  final String? agentName;
+  /// 收起面板（辅助拍照完成后、或外层需要关闭时）。
+  final VoidCallback onClose;
+
+  /// 点「打电话」时回调（入口暂隐藏）。
+  final VoidCallback? onCall;
+
+  /// 测试注入：替换「相册」入口的系统选图（默认 [pickGalleryVisionWireFrames]）。
+  /// 交互契约由 `test/mobile_attach_panel_contract_test.dart` 锁死，勿删。
+  @visibleForTesting
+  final Future<List<VisionWireFrame>> Function()? debugPickGallery;
 
   /// 「辅助拍照」入口开关（2026-12-12）：功能代码保留，仅不在面板露出。
   /// 要恢复入口改回 true 即可。
   static const bool showGuidedPhoto = false;
 
-  static Future<List<VisionWireFrame>?> show(
-    BuildContext context, {
-    required VoidCallback onCall,
-    required VoidCallback onSkill,
-    String? agentName,
-  }) {
-    return showModalBottomSheet<List<VisionWireFrame>>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: Colors.black54,
-      builder: (BuildContext sheetContext) =>
-          MobileAttachPanel(onCall: onCall, onSkill: onSkill, agentName: agentName),
-    );
-  }
+  /// 「打电话」入口开关（2026-12-13）：功能代码保留，仅不在面板露出。
+  /// 要恢复入口改回 true 即可。
+  static const bool showCall = false;
 
   @override
   State<MobileAttachPanel> createState() => _MobileAttachPanelState();
@@ -72,9 +70,9 @@ class MobileAttachPanel extends StatefulWidget {
 
 class _MobileAttachPanelState extends State<MobileAttachPanel> {
   final List<AssetEntity> _assets = <AssetEntity>[];
-  final Set<String> _selectedIds = <String>{};
   bool _loading = true;
   bool _denied = false;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -128,52 +126,42 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     }
   }
 
-  Future<void> _sendSelected() async {
-    final List<VisionWireFrame> frames = <VisionWireFrame>[];
-    for (final AssetEntity asset in _assets) {
-      if (!_selectedIds.contains(asset.id)) continue;
+  /// 点照片：直接把这张回填到输入框上方，面板由外层收起。
+  Future<void> _onTapTile(AssetEntity asset) async {
+    if (_busy) return;
+    _busy = true;
+    try {
       final VisionWireFrame? frame = await _toFrame(asset);
-      if (frame != null) frames.add(frame);
-      if (frames.length >= kAgentUserVisionMaxFrames) break;
+      if (!mounted || frame == null) return;
+      widget.onFrames(<VisionWireFrame>[frame]);
+    } finally {
+      _busy = false;
     }
-    if (!mounted) return;
-    if (frames.isEmpty) {
-      Navigator.of(context).pop(<VisionWireFrame>[]);
-      return;
-    }
-    Navigator.of(context).pop(frames);
-  }
-
-  /// 点照片：勾选/取消勾选（上限 kAgentUserVisionMaxFrames 张）。
-  void _onTapTile(AssetEntity asset) {
-    setState(() {
-      if (_selectedIds.contains(asset.id)) {
-        _selectedIds.remove(asset.id);
-      } else if (_selectedIds.length < kAgentUserVisionMaxFrames) {
-        _selectedIds.add(asset.id);
-      }
-    });
   }
 
   /// 辅助拍照（2026-12-07 定稿）：只帮用户把照片拍好存进相册，不往聊天
-  /// 待发送区带图；要发照片给 Agent 走「拍照」或相册选择。拍完收起面板回聊天。
-  /// 对准只做引导，快门始终由用户按。
-  /// 入口暂隐藏（2026-12-12），仅面板开关关闭，本方法保留待恢复。
+  /// 待发送区带图；拍完收起面板回聊天。入口暂隐藏（2026-12-12），
+  /// 仅面板开关关闭，本方法保留待恢复。
   // ignore: unused_element
   Future<void> _takeGuidedPhoto() async {
     await CameraGuidancePage.show(context);
     if (!mounted) return;
-    Navigator.of(context).pop(<VisionWireFrame>[]);
+    widget.onClose();
   }
 
+  /// 「相册」入口：系统相册多选，选完直接回填并收起。
   Future<void> _pickFromSystemGallery() async {
-    final List<VisionWireFrame> frames = await pickGalleryVisionWireFrames();
-    if (!mounted || frames.isEmpty) return;
-    Navigator.of(context).pop(frames);
+    if (_busy) return;
+    _busy = true;
+    try {
+      final List<VisionWireFrame> frames =
+          await (widget.debugPickGallery?.call() ?? pickGalleryVisionWireFrames());
+      if (!mounted || frames.isEmpty) return;
+      widget.onFrames(frames);
+    } finally {
+      _busy = false;
+    }
   }
-
-  /// 「本地文件」入口已下线（2026-12-09）；「拍照」移出到输入栏左侧相机按钮
-  /// （2026-12-10）：面板只保留相册/辅助拍照/技能/打电话。
 
   @override
   Widget build(BuildContext context) {
@@ -202,24 +190,6 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
-            if (_selectedIds.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
-                child: Row(
-                  children: <Widget>[
-                    Text(
-                      "已选 ${_selectedIds.length}/$kAgentUserVisionMaxFrames",
-                      style: TextStyle(fontSize: 12, color: labelColor),
-                    ),
-                    const Spacer(),
-                    GestureDetector(
-                      onTap: () => setState(_selectedIds.clear),
-                      child: Text("清空",
-                          style: TextStyle(fontSize: 12, color: labelColor)),
-                    ),
-                  ],
-                ),
-              ),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
               child: Row(
@@ -246,56 +216,24 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                     label: "技能",
                     color: iconColor,
                     labelColor: labelColor,
-                    onTap: () {
-                      final VoidCallback openSkills = widget.onSkill;
-                      Navigator.of(context).pop(<VisionWireFrame>[]);
-                      // 等附件面板退场后再拉起技能弹窗，避免两个底部弹窗抢动画。
-                      WidgetsBinding.instance.addPostFrameCallback(
-                        (_) => openSkills(),
-                      );
-                    },
+                    onTap: widget.onSkill,
                   ),
-                  _actionTile(
-                    icon: Icons.phone_outlined,
-                    label: "打电话",
-                    color: iconColor,
-                    labelColor: labelColor,
-                    onTap: () {
-                      Navigator.of(context).pop(<VisionWireFrame>[]);
-                      widget.onCall();
-                    },
-                  ),
+                  // 打电话入口暂隐藏（2026-12-13）：开关见
+                  // [MobileAttachPanel.showCall]。
+                  if (MobileAttachPanel.showCall)
+                    _actionTile(
+                      icon: Icons.phone_outlined,
+                      label: "打电话",
+                      color: iconColor,
+                      labelColor: labelColor,
+                      onTap: () => widget.onCall?.call(),
+                    ),
                 ],
               ),
             ),
             Divider(
                 height: 1, color: dark ? const Color(0xFF262626) : p.divider),
             _buildGrid(p, dark, labelColor),
-            if (_selectedIds.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 42,
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: dark ? Colors.white : p.accent,
-                      foregroundColor: dark ? Colors.black : p.onAccent,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(21),
-                      ),
-                      elevation: 0,
-                    ),
-                    onPressed: _selectedIds.isEmpty ? null : _sendSelected,
-                    child: Text(
-                      _selectedIds.isEmpty
-                          ? "选择要添加的照片"
-                          : "添加 ${_selectedIds.length} 张",
-                      style: const TextStyle(fontSize: 13),
-                    ),
-                  ),
-                ),
-              ),
           ],
         ),
       ),
@@ -385,9 +323,8 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
         itemCount: _assets.length,
         itemBuilder: (BuildContext context, int index) {
           final AssetEntity asset = _assets[index];
-          final bool selected = _selectedIds.contains(asset.id);
           return GestureDetector(
-            onTap: () => _onTapTile(asset),
+            onTap: () => unawaited(_onTapTile(asset)),
             child: Stack(
               fit: StackFit.expand,
               children: <Widget>[
@@ -418,14 +355,9 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
                     height: 18,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: selected
-                          ? Colors.white
-                          : Colors.black.withValues(alpha: 0.35),
+                      color: Colors.black.withValues(alpha: 0.35),
                       border: Border.all(color: Colors.white, width: 2),
                     ),
-                    child: selected
-                        ? const Icon(Icons.check, size: 13, color: Colors.black)
-                        : null,
                   ),
                 ),
               ],

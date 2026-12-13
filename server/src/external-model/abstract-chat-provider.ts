@@ -204,6 +204,20 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
   }
 
   /**
+   * 本轮模型是否接收 image_url 多模态输入（2026-12-13 根修）。
+   *
+   * 默认按模型名白名单（VISION_MODEL_PATTERNS）判——运营方 provider 的模型名
+   * 服务端可控，白名单够用。BYOK（UserByokProvider）覆写为绑定时的**实测能力位**
+   * 优先：用户自有模型名服务端枚举不全（别名/网关自有命名），白名单猜错就会把
+   * 支持视觉的模型拦成「看不了图片」（2026-12-13 手机发图事故根因）。
+   * 两个注入点（user 轮 openAiUserContentFromTurn / 工具结果 imageBase64）都必须
+   * 走本钩子，保持同一结论。
+   */
+  protected supportsVisionForModel(_model: string): boolean {
+    return modelSupportsVision(_model);
+  }
+
+  /**
    * 构造 extraBody（如 thinking 开关 / fastProfile）。
    * 默认返回 undefined（不附加任何字段）。子类按 provider 特性覆写。
    * 该返回值同时用于工具分支（传给 toolLoop）和非工具分支（按 applyExtraBodyToPlainRequest 决定是否 spread）。
@@ -405,7 +419,10 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
     // 视觉模型注入 image_url，非视觉模型降级为"存在照片"的文本说明（PaddleOCR 已移除）。
     const userMsg = {
       role: "user",
-      content: openAiUserContentFromTurn(userTurn, { model }),
+      content: openAiUserContentFromTurn(userTurn, {
+        model,
+        visionSupported: this.supportsVisionForModel(model),
+      }),
     } as ChatCompletionMessageParam;
     // P1（2026-10-11 通道分离）：时间戳不再写进正文（帧会被复读），改存消息 metadata；
     // LLM 的时间锚由 buildTimestampFreeLlmView 的时间轴块承担。
@@ -477,6 +494,9 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
           {
             onAfterToolBatch: effectiveStreamOpts.toolLoop?.onAfterToolBatch,
             tools: toolPlan.visibleTools,
+            // 视觉能力位（2026-12-13）：BYOK 实测优先，白名单兜底——与 user 轮
+            // openAiUserContentFromTurn 同一结论，工具结果 imageBase64 注入分流不再两套判据。
+            supportsVision: this.supportsVisionForModel(model),
             // disableToolSearch（轻量白名单链路）必须同样作用于循环内的延迟目录：
             // 此前只有 prompt 侧的 prepareTools 吃到 searchableForTurn，这里仍传
             // 全量 searchableTools → 循环内部 prepareTools 重建目录并注入

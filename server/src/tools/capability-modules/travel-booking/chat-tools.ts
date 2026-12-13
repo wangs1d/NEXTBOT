@@ -90,7 +90,8 @@ export const TRAVEL_BOOKING_CHAT_TOOLS: ChatCompletionTool[] = [
         "返回 items 每条带 name，以及平台给了才有的 price/priceNote/image/rating/address/description/bookingUrl/航班车次时刻；没给就不填，绝不要替平台补价格或编条目。\n" +
         "价格必须如实转述：priceNote 写「以飞猪页面为准」的不要说成实价；note 提示体验模式/价格脱敏时要转告用户。bookingUrl 是飞猪官方详情/预订链接，可直接给用户。\n" +
         "边界：本工具只读，不下单、不返回 optionId。用户要比价或订机票/火车票/酒店，用 travel_booking.search（多源比价、可承接 book）；\n" +
-        "用户要做完整行程规划，用 travel.destination-guide / travel.plan-itinerary。\n" +
+        "完整行程规划走规划编排流（travel.plan-itinerary 生成行程）。景点探索与挑选完全由本工具承担（2026-12-13 定稿）：\n" +
+        "结果用文字转述给用户挑，用户点名想去的地方直接作为 wishlist 传给 travel.plan-itinerary；不要调 travel.destination-guide（已冻结）、不要出本地选择卡。\n" +
         "所有筛选条件必须从用户本次原话提取，没提的一律不填（不要假设星级/价格/品类）。",
       parameters: {
         type: "object",

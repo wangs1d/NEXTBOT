@@ -67,6 +67,24 @@ export type ProactivePipelineDeps = {
    */
   transcriptAppend?: (entry: TurnWalEntry) => Promise<void> | void;
   /**
+   * 对话历史落账端口（2026-12-13「消息与通知分离」）：主动消息的留痕从
+   * 「只写 WAL」改为经 [historyLanding] 统一落账（模型对话线程 + WAL，幂等）。
+   * 未注入 = 回退到 transcriptAppend / TurnWalService 的旧写法（单测/老装配）。
+   * 结构按最小面取 `{ land }`，生产注入 `getHistoryLanding()` 的同一实例。
+   */
+  historyLanding?: {
+    land(input: {
+      actorId: string;
+      messageId: string;
+      text: string;
+      source: "spoken";
+      ts?: number;
+      kind?: string;
+      thread?: boolean;
+      walExtra?: Partial<TurnWalEntry>;
+    }): unknown;
+  } | null;
+  /**
    * 动作意图服务（2026-11-13「通知即界面」）：离线推送路径也要签发动作意图——
    * 厂商通道渲染不出按钮，但点开通知能进 App 处理这个决策。
    */
@@ -1551,15 +1569,32 @@ export class ProactivePipeline {
   private recordSpoken(p: ProactiveProposal, text: string | undefined, messageId?: string): void {
     const body = String(text ?? "").trim();
     if (!body) return;
-    // 对话线程（模型上下文）+ 状态板（pulse 复审素材）
+    // 状态板（pulse 复审素材）；模型对话线程与 WAL 由对话历史落账管线统一写。
     try {
       this.deps.onSpoken?.(p, body);
     } catch (err) {
       // 留痕失败不影响投递主链路（下一轮模型看不到这句话，但用户已经收到了）
       console.log(`[ProactivePipeline] 主动消息留痕失败（忽略）kind=${p.kind}: ${err}`);
     }
-    // WAL 聊天记录（客户端换设备 / 重装后 ?full=1 反解）：用户定调——只要这条
-    // 主动消息真的触达了（WS 气泡或系统弹窗），聊天记录里就必须能翻到。
+    // 用户定调——只要这条主动消息真的说出去或留了下来（WS 气泡 / 系统弹窗 /
+    // 无推送通道时的纯历史），聊天记录里就必须能翻到。同一 messageId 只落一条。
+    // 指定了落账端口就走统一管线；未注入（单测/老装配）回退到直接写 WAL。
+    if (this.deps.historyLanding) {
+      this.deps.historyLanding.land({
+        actorId: p.actorId,
+        messageId: messageId ?? `proactive-${p.proposalId}`,
+        text: body,
+        ts: this.deps.nowFn?.() ?? Date.now(),
+        source: "spoken",
+        kind: p.kind,
+        thread: true,
+        // 卡片通道（2026-12-13）：提案带的卡随 WAL 行落盘（pushedCards），
+        // 重开 App / 换设备按历史回填时卡片还在，而不是只剩一句正文。
+        ...(p.card ? { walExtra: { pushedCards: [p.card] } } : {}),
+      });
+      return;
+    }
+    // WAL 聊天记录（客户端换设备 / 重装后 ?full=1 反解）
     try {
       const append =
         this.deps.transcriptAppend ??
@@ -1572,6 +1607,8 @@ export class ProactivePipeline {
           assistantText: body,
           messageId: messageId ?? `proactive-${p.proposalId}`,
           context: "main",
+          // 卡片通道（2026-12-13）：同上，卡片随 WAL 行落盘。
+          ...(p.card ? { pushedCards: [p.card] } : {}),
         }),
       ).catch((err) => {
         console.log(`[ProactivePipeline] 主动消息 WAL 留痕失败（忽略）kind=${p.kind}: ${err}`);

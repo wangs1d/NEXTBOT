@@ -27,10 +27,19 @@ class ApkInstallPlugin(private val context: Context) : MethodChannel.MethodCallH
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        if (call.method != "install") {
-            result.notImplemented()
-            return
+        when (call.method) {
+            "install" -> handleInstall(call, result)
+            "installed_apk_path" -> {
+                // 已安装包本体路径（/data/app/.../base.apk）：应用对自身 APK 有读权限，
+                // 且它与当初装进系统的分发包逐字节一致。差量更新在 update/ 目录没有
+                // 留存基线文件（手动安装的用户）时拿它当差量基线（2026-12-13）。
+                result.success(context.applicationInfo?.sourceDir)
+            }
+            else -> result.notImplemented()
         }
+    }
+
+    private fun handleInstall(call: MethodCall, result: MethodChannel.Result) {
         val path = call.argument<String>("path")
         if (path.isNullOrEmpty()) {
             result.success("failed")

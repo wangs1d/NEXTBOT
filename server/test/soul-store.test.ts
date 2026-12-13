@@ -19,11 +19,15 @@ process.env.NEXTBOT_DATA_DIR = ROOT;
 const SOUL_DOC = join(ROOT, "SOUL.md");
 process.env.AGENT_SOUL_PATH = SOUL_DOC;
 
-const { buildPersonaPrompt, maybeRunSoulReflection } = await import("../src/agent/soul-store.js");
+const { buildPersonaPrompt, maybeRunSoulReflection, updateSoulDocLine } = await import(
+  "../src/agent/soul-store.js"
+);
 
 const soulDir = join(ROOT, "profile", "soul");
-mkdirSync(soulDir, { recursive: true });
-const dispositionPath = join(soulDir, "disposition.md");
+const ACTOR = "tester@example.com";
+const actorDir = join(soulDir, "actors", ACTOR);
+mkdirSync(actorDir, { recursive: true });
+const dispositionPath = join(actorDir, "disposition.md");
 
 function writeSoulDoc(text: string): void {
   writeFileSync(SOUL_DOC, text, "utf8");
@@ -41,7 +45,7 @@ function writeDisposition(body: string): void {
 test("buildPersonaPrompt：冻结层正文（剥掉 markdown 标题）+ 称呼 + 默契条目", () => {
   writeSoulDoc("# SOUL\n\n我是 NEXTBOT，球形小机器人。\n\n## 说话\n\n有什么说什么。\n");
   writeDisposition("# 处事层\n\n- 默契度: 处熟了，接得住梗\n- 玩笑尺度: 正常\n");
-  const prompt = buildPersonaPrompt({ userAlias: "王哥" });
+  const prompt = buildPersonaPrompt({ actorId: ACTOR, userAlias: "王哥" });
   assert.ok(prompt.startsWith("【人格】"));
   assert.ok(prompt.includes("我是 NEXTBOT，球形小机器人。"));
   assert.ok(prompt.includes("有什么说什么。"));
@@ -53,17 +57,17 @@ test("buildPersonaPrompt：冻结层正文（剥掉 markdown 标题）+ 称呼 +
 
 test("buildPersonaPrompt：名字自我认知行排最前（覆盖冻结层里的默认名）", () => {
   writeSoulDoc("我是 NEXTBOT，一个球形小机器人。\n");
-  const prompt = buildPersonaPrompt({ identityLine: "你现在的名字是「小来包」。" });
+  const prompt = buildPersonaPrompt({ actorId: ACTOR, identityLine: "你现在的名字是「小来包」。" });
   const body = prompt.replace(/^【人格】\n/, "");
   assert.ok(body.startsWith("你现在的名字是「小来包」。"), prompt);
 });
 
 test("buildPersonaPrompt：用户起的名字替换正文 {{AGENT_NAME}}，未起名回落产品名", () => {
   writeSoulDoc("# SOUL\n\n我是 {{AGENT_NAME}}。\n");
-  const named = buildPersonaPrompt({ selfName: "小来包" });
+  const named = buildPersonaPrompt({ actorId: ACTOR, selfName: "小来包" });
   assert.ok(named.includes("我是 小来包。"), named);
   assert.equal(named.includes("{{AGENT_NAME}}"), false, "占位符不得漏进 prompt");
-  const unnamed = buildPersonaPrompt();
+  const unnamed = buildPersonaPrompt({ actorId: ACTOR });
   assert.ok(unnamed.includes("我是 NEXTBOT。"), unnamed);
 });
 
@@ -80,7 +84,7 @@ test("buildPersonaPrompt：演化层条目在标点处截成一句，残句整�
       "- 共同梗: 我们俩都管楼下那只橘猫叫肥波而且这个称呼已经从线上蔓延到了线下每次提到都忍不住笑出声",
     ].join("\n"),
   );
-  const prompt = buildPersonaPrompt();
+  const prompt = buildPersonaPrompt({ actorId: ACTOR });
   assert.ok(prompt.includes("- 默契度: 处熟了，接得住梗"));
   const cityLine = prompt.split("\n").find((l) => l.startsWith("- 所在城市:"));
   assert.ok(cityLine, "所在城市条目应保留截断后的整句");
@@ -93,14 +97,14 @@ test("buildPersonaPrompt：演化层条目在标点处截成一句，残句整�
 test("buildPersonaPrompt：disposition 手工编辑后跟随更新（mtime 为缓存键）", () => {
   writeSoulDoc("我是 NEXTBOT。\n");
   writeDisposition("# 处事层\n\n- 默契度: 3/5，接得住黑话\n");
-  assert.ok(buildPersonaPrompt().includes("- 默契度: 3/5，接得住黑话"));
+  assert.ok(buildPersonaPrompt({ actorId: ACTOR }).includes("- 默契度: 3/5，接得住黑话"));
 });
 
 test("未设 AGENT_SOUL_PATH 时回落仓库 agent/SOUL.md（开发态与随包布局）", () => {
   delete process.env.AGENT_SOUL_PATH;
   writeDisposition("# 处事层\n\n- 默契度: 处熟了\n");
   try {
-    const prompt = buildPersonaPrompt();
+    const prompt = buildPersonaPrompt({ actorId: ACTOR });
     assert.ok(prompt.startsWith("【人格】"));
     assert.ok(prompt.includes("我是 NEXTBOT"), `冻结层应来自仓库 SOUL.md：${prompt.slice(0, 80)}`);
     assert.ok(prompt.includes("把话说完就停"));
@@ -109,17 +113,48 @@ test("未设 AGENT_SOUL_PATH 时回落仓库 agent/SOUL.md（开发态与随包�
   }
 });
 
-test("maybeRunSoulReflection：changelog 最近一条不足 7 天 → 冷却跳过", async () => {
-  writeSoulDoc("我是 NEXTBOT。\n");
+test("buildPersonaPrompt：处事层按 actor 隔离（A 账号的默契不进 B 的 prompt）", () => {
+  writeSoulDoc("我是 {{AGENT_NAME}}。\n");
+  const actorA = join(soulDir, "actors", "a@example.com");
+  const actorB = join(soulDir, "actors", "b@example.com");
+  mkdirSync(actorA, { recursive: true });
+  mkdirSync(actorB, { recursive: true });
+  writeFileSync(join(actorA, "disposition.md"), "# 处事层\n\n- 称呼习惯: 固定喊他大哥\n", "utf8");
+  writeFileSync(join(actorB, "disposition.md"), "# 处事层\n\n- 默契度: 刚认识\n", "utf8");
+  const a = buildPersonaPrompt({ actorId: "a@example.com" });
+  const b = buildPersonaPrompt({ actorId: "b@example.com" });
+  assert.ok(a.includes("固定喊他大哥"), a);
+  assert.equal(b.includes("固定喊他大哥"), false, "B 账号不得读到 A 账号的处事层");
+  assert.ok(b.includes("刚认识"));
+  // 全局旧桶不再参与任何带 actorId 的渲染
+  assert.equal(b.includes("王哥"), false);
+});
+
+test("冻结层 SOUL.md 也按账号隔离：改 A 的句子不落进 B，模板本身不被改写", () => {
+  writeSoulDoc("# SOUL\n\n## 说话\n\n有什么说什么。\n");
+  const a = "doc-a@example.com";
+  const b = "doc-b@example.com";
+  assert.ok(buildPersonaPrompt({ actorId: a }).includes("有什么说什么。"));
+  assert.ok(updateSoulDocLine(0, 0, "A 账号专属的一句。", a));
+  const aText = buildPersonaPrompt({ actorId: a });
+  const bText = buildPersonaPrompt({ actorId: b });
+  assert.ok(aText.includes("A 账号专属的一句。"), aText);
+  assert.equal(bText.includes("A 账号专属的一句。"), false, "B 不得读到 A 改写后的人格");
+  assert.ok(bText.includes("有什么说什么。"), "B 仍读随包模板");
+  assert.ok(readFileSync(SOUL_DOC, "utf8").includes("有什么说什么。"), "模板本身不得被账号改写");
+});
+
+test("maybeRunSoulReflection：changelog 最近一条不足 7 天 → 冷却跳过", async () => {  writeSoulDoc("我是 NEXTBOT。\n");
   writeDisposition("# 处事层\n\n- 默契度: 刚认识，还不知道你的雷区在哪\n");
   writeFileSync(
-    join(soulDir, "changelog.md"),
+    join(actorDir, "changelog.md"),
     "# 演化日志\n- 2026-10-13 更新:默契度 | 证据:「测试」\n",
     "utf8",
   );
   // now 显式传入：冷却判定必须相对日志日期，否则日历一走测试就烂
   const outcome = await maybeRunSoulReflection({
     transcript: "用户: 测试\nAgent: 好的",
+    actorId: ACTOR,
     now: new Date("2026-10-16T00:00:00Z"),
   });
   assert.equal(outcome.applied, false);

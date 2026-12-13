@@ -7,8 +7,9 @@
 //   用户回名字 → 确定性走 agent.update_identity 统一改名管道（账号+KV+prefs）
 //     → 广播 identity_renamed（两端共享）→ 标记 done，此后永不再触发。
 //
-// 用户称呼在注册时即落账号 displayName（注册表单填写），开场白时顺带写
-// structured_facts「称呼」供 prompt 同源使用；不再在对话里问称呼。
+// 用户称呼在注册时落账号 userAlias（注册表单填的是「Agent 怎么称呼你」，
+// 不是 Agent 的名字），开场白时顺带写 structured_facts「称呼」供 prompt 同源；
+// 不再在对话里问称呼。Agent 的名字由第二泡的取名一问决定。
 //
 // 「确保落库」不靠 LLM 自觉调工具：agent.update_identity 默认不在常驻工具集、
 // 且 prompt 禁写工具名/场景映射，所以答案由服务端确定性拦截写入。
@@ -17,6 +18,10 @@ import { applyAgentIdentityRename } from "../tools/agent-identity-tools.js";
 import { getUserPreferences } from "../routes/http/user-preferences.js";
 import { ServerEventType } from "../protocol.js";
 import { publishAssistantTurn } from "../agent/assistant-turn-publisher.js";
+import { readdirSync } from "node:fs";
+import { resolveDataPath } from "../config/data-dir.js";
+import { getShortTermMemoryConfig } from "./short-term-memory-config.js";
+import { walActorDirOf } from "./turn-wal-service.js";
 import type { AgentAccountService } from "./agent-account-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { WsConnectionRegistry } from "./ws-connection-registry.js";
@@ -32,10 +37,12 @@ import {
   extractAgentName,
   extractUserAlias,
   onboardingTurnHint,
+  readOnboardingState,
   readOnboardingStage,
   seedOnboardingStage,
   userAliasOf,
   writeOnboardingStage,
+  writeOnboardingState,
 } from "./onboarding-state.js";
 
 export type OnboardingIntroDeps = {
@@ -45,6 +52,13 @@ export type OnboardingIntroDeps = {
   now: () => number;
   /** 两泡间隔（毫秒）；测试可置 0 同步推送。默认 700ms。 */
   secondBubbleDelayMs?: number;
+  /**
+   * 这个账号是否已经聊过天（2026-12-13）。
+   * 用来区分「第一次见面」和「缺个名字的老账号」：只有第一次见面才发完整开场白；
+   * 已经有对话历史时，缺失的只是名字，就只轻推一句取名，不把整套 onboarding 再演一遍。
+   * 未注入时看 turn WAL 是否已有该账号的落盘轮次。
+   */
+  hasPriorConversation?: (actorId: string) => boolean | Promise<boolean>;
 };
 
 /** 两泡之间的间隔：像真人连发两条消息，不并成一坨。 */
@@ -56,7 +70,15 @@ const AGENT_NAME_CARD_TITLE = "你想叫我什么呢，之后你也可以修改�
 export class OnboardingIntroService {
   constructor(private readonly deps: OnboardingIntroDeps) {}
 
-  /** 会话建立时调用：只对「手机端 + 从未引导 + 没名字没称呼」的账号开跑一次。 */
+  /**
+   * 会话建立时调用：只对「手机端 + 没取过名」的账号开跑。
+   *
+   * 2026-12-13 修复（开场白被占位吞掉）：状态改为「送达才算发出」——
+   *   · 阶段占位先落 awaiting_agent_name（多端只发一次）；
+   *   · 开场白真正推送到移动端后才写 introSentAt；
+   *   · 上次没送达（连接早于注册/设备类未就绪）→ 本次连接补发。
+   * 此前只要 KV 里有阶段就直接 return，一次推送失败就永远不再问名字。
+   */
   async maybeStart(
     actorId: string,
     deviceClass: string | undefined,
@@ -64,22 +86,40 @@ export class OnboardingIntroService {
     if (deviceClass !== "mobile") return;
     if (!actorId) return;
     const { memorySync, now } = this.deps;
-    if (readOnboardingStage(memorySync, actorId)) return;
-    // 桌面端首启向导已取过名/称呼的老账号：只标记完成，绝不在手机端重复打扰。
-    if (this.hasAgentName(actorId) || Boolean(userAliasOf(actorId))) {
+    const state = readOnboardingState(memorySync, actorId);
+    if (state?.stage === "done") {
+      // 正常完成：不打扰。只有「已完成但没有名字」这种损坏状态才继续往下走，
+      // 用一次轻提示补名字，而不是把整套 onboarding 重新演一遍。
+      if (this.hasAgentName(actorId)) return;
+    }
+    // 已经取过名（桌面首启向导 / 老账号）：只标记完成，绝不在手机端重复打扰。
+    // 注意不能拿「有没有用户称呼」当判据——手机注册本身就登记了称呼，
+    // 那样会把所有新账号的取名一问直接吞掉。
+    if (this.hasAgentName(actorId)) {
       await writeOnboardingStage(memorySync, actorId, "done", now);
       return;
     }
-    // seedIfAbsent 原子占位：多端同时登录也只会有一个连接真正发开场白。
-    // 2026-11-09 起直接进「等取名」阶段（称呼注册时已登记，不再问）。
-    const started = await seedOnboardingStage(
-      memorySync,
-      actorId,
-      "awaiting_agent_name",
-      now,
-    );
-    if (!started) return;
-    // 注册时登记的用户名称 → structured_facts「称呼」（prompt 同源）。
+    // 取名一问已经送达过：不重复发（之后由每轮 hint 轻推）。
+    if (state?.stage === "awaiting_agent_name" && state.introSentAt) return;
+
+    // 2026-12-13：不再用「整套 onboarding」兜底缺名字的账号。
+    // 只有真正第一次见面（还没聊过）才发完整开场白；已经有对话历史的账号，
+    // 缺的只是名字，就只推一句取名 + 取名卡，避免把旧对话硬生生重启成首启。
+    const firstMeeting = !(await this.hasPriorConversation(actorId));
+    if (!state) {
+      // 没状态 → 原子占位（多端同时登录也只有一个连接真正发首条）；
+      const started = await seedOnboardingStage(
+        memorySync,
+        actorId,
+        "awaiting_agent_name",
+        now,
+      );
+      if (!started) return;
+    } else if (state.stage === "done") {
+      // done 但名字缺失：校正回等取名，只补一句提示
+      await writeOnboardingStage(memorySync, actorId, "awaiting_agent_name", now);
+    }
+    // 注册时登记的用户称呼 → structured_facts「称呼」（prompt 同源）。
     const userName = this.userNameOf(actorId);
     if (userName) {
       try {
@@ -98,12 +138,22 @@ export class OnboardingIntroService {
       }
     }
     const [greeting, askName] = buildIntroBubbles(userName);
-    this.pushBubble(actorId, greeting);
+    // 第一次见面：先问候再问名（两泡 + 卡）。老账号缺名字：只问名（一泡 + 卡）。
+    if (firstMeeting) {
+      this.pushBubble(actorId, greeting);
+    }
     const secondMessageId = `onboarding-intro-${now()}`;
     const sendSecond = () => {
-      const bubbleId = this.pushBubble(actorId, askName, secondMessageId);
+      const second = this.pushBubble(
+        actorId,
+        askName,
+        secondMessageId,
+        firstMeeting ? "first_meeting_intro" : "onboarding_name_prompt",
+      );
       // 取名卡挂在第二泡下方：先泡后卡，WS 同连接保序，客户端按 messageId 挂载。
-      this.pushNameCard(actorId, bubbleId);
+      if (second.delivered) this.pushNameCard(actorId, second.messageId);
+      // 只有「取名一问」真的送达才记 introSentAt；否则下次连接重发。
+      if (second.delivered) void this.markIntroSent(actorId);
     };
     const delay = this.deps.secondBubbleDelayMs ?? SECOND_BUBBLE_DELAY_MS;
     if (delay <= 0) {
@@ -111,6 +161,35 @@ export class OnboardingIntroService {
     } else {
       const timer = setTimeout(sendSecond, delay);
       timer.unref?.();
+    }
+  }
+
+  /** 该账号是否已经聊过天：优先用注入实现，默认看 turn WAL 账号目录是否已有轮次。 */
+  private async hasPriorConversation(actorId: string): Promise<boolean> {
+    if (this.deps.hasPriorConversation) {
+      return Boolean(await this.deps.hasPriorConversation(actorId));
+    }
+    try {
+      const dir = walActorDirOf(resolveDataPath(getShortTermMemoryConfig().walDir), actorId);
+      return readdirSync(dir).some((f) => f.endsWith(".jsonl"));
+    } catch {
+      return false;
+    }
+  }
+
+  /** 开场白送达后落一个标记（只写一次；阶段保持 awaiting_agent_name）。 */
+  private async markIntroSent(actorId: string): Promise<void> {
+    const { memorySync, now } = this.deps;
+    try {
+      const state = readOnboardingState(memorySync, actorId);
+      if (!state || state.stage === "done" || state.introSentAt) return;
+      await writeOnboardingState(memorySync, actorId, {
+        stage: state.stage,
+        at: state.at,
+        introSentAt: new Date(now()).toISOString(),
+      });
+    } catch (err) {
+      console.log(`[OnboardingIntro] introSentAt 落库失败（下次连接会重发）: ${err}`);
     }
   }
 
@@ -220,11 +299,12 @@ export class OnboardingIntroService {
     }
   }
 
-  /** 注册时登记的用户名称：账号 displayName 优先，退 structured_facts「称呼」。 */
+  /** 注册时登记的用户称呼：账号 userAlias 优先，退 structured_facts「称呼」。 */
   private userNameOf(actorId: string): string | undefined {
     try {
-      const displayName = this.deps.accounts.getByActorId(actorId)?.displayName?.trim();
-      if (displayName) return displayName;
+      const account = this.deps.accounts.getByActorId(actorId);
+      const alias = account?.userAlias?.trim();
+      if (alias) return alias;
     } catch {
       /* 账号读不到继续看事实库 */
     }
@@ -247,26 +327,38 @@ export class OnboardingIntroService {
     }
   }
 
-  /** 定向手机推一条普通文本气泡；messageId 供客户端落历史并挂取名卡。 */
-  private pushBubble(actorId: string, text: string, messageId?: string): string {
+  /** 定向手机推一条普通文本气泡；messageId 供客户端落历史并挂取名卡。
+   *  delivered=false 表示这台设备当前没收到（未连接/非手机端），调用方
+   *  据此决定是否记「开场白已送达」。 */
+  private pushBubble(
+    actorId: string,
+    text: string,
+    messageId?: string,
+    kind: "first_meeting_intro" | "onboarding_name_prompt" = "first_meeting_intro",
+  ): { messageId: string; delivered: boolean } {
     // 与对话回复同一个出口（2026-11-25）：done 帧；deliveryId 留空 = 不参与 outcome。
     const traceId = messageId?.startsWith("assistant-")
       ? messageId.slice("assistant-".length)
       : `onboarding-${Date.now()}`;
+    let delivered = false;
     try {
-      return publishAssistantTurn(
-        (json) =>
-          this.deps.wsRegistry?.trySendToDeviceClasses(actorId, json, ["mobile"]) ?? false,
+      const { messageId: id } = publishAssistantTurn(
+        (json) => {
+          const ok = this.deps.wsRegistry?.trySendToDeviceClasses(actorId, json, ["mobile"]) ?? false;
+          if (ok) delivered = true;
+          return ok;
+        },
         {
           sessionId: actorId,
           traceId,
           finalText: text,
-          proactive: { deliveryId: "", title: "", kind: "first_meeting_intro" },
+          proactive: { deliveryId: "", title: "", kind },
         },
-      ).messageId;
+      );
+      return { messageId: id, delivered };
     } catch (err) {
       console.log(`[OnboardingIntro] 开场白推送失败: ${err}`);
-      return `assistant-${traceId}`;
+      return { messageId: `assistant-${traceId}`, delivered: false };
     }
   }
 

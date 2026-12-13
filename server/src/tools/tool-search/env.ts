@@ -125,9 +125,14 @@ function buildToolSearchConfig() {
     /**
      * ANN 索引（N4）：目录规模 ≥ 此值时 embedding 全量扫描换 HNSW（可选依赖
      * hnswlib-node，未安装/加载失败自动回落暴力扫描）。off 强制暴力、on 强制 ANN。
+     *
+     * 2026-12-13 阈值 2000 → 50000：hnswlib 的 addPoint 是主线程同步建图，
+     * 3k 向量实测 4-9s（perf 55%+ 花在 searchBaseLayer），期间整个事件循环
+     * 停摆；而 3k 向量暴力扫描每查询 <2ms。按 neural-retrieval-plan §4 的
+     * 设计目标，只有 5 万级才值得付建图代价。
      */
     annMode: parseNeuralFeatureMode(process.env.AGENT_TOOL_SEARCH_ANN),
-    annMinTools: clampInt(process.env.AGENT_TOOL_SEARCH_ANN_MIN_TOOLS, 2_000, 1, 1_000_000),
+    annMinTools: clampInt(process.env.AGENT_TOOL_SEARCH_ANN_MIN_TOOLS, 50_000, 1, 1_000_000),
   };
 }
 

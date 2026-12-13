@@ -12,6 +12,7 @@ import "package:http/http.dart" as http;
 import "package:http/testing.dart" as http;
 import "package:package_info_plus/package_info_plus.dart";
 
+import "package:nextbot/core/services/android_apk_installer.dart";
 import "package:nextbot/core/services/apk_delta_patcher.dart";
 import "package:nextbot/core/services/client_update_checker.dart";
 import "package:nextbot/core/services/client_update_installer.dart";
@@ -320,6 +321,127 @@ void main() {
           url: "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch",
           size: 1,
           sha256: "deadbeef",
+        ),
+      },
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(requested.last, "GET http://ecs.example.com/downloads/NEXTBOT.apk");
+    expect(
+      File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk")
+          .readAsBytesSync(),
+      full,
+    );
+  });
+
+  test("差量：无留存基线 → 用已安装包本体当基线合成", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    // 手动安装/直装用户：update/ 目录没有上一版留存文件，但系统里有已安装包本体
+    final File installedApk = File(
+      "${storageDir.path}${Platform.pathSeparator}installed-base.apk",
+    );
+    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
+    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.5",
+      buildNumber: "15",
+      buildSignature: "",
+    );
+    final List<int> base = List<int>.generate(4096, (int i) => i % 256);
+    installedApk.writeAsBytesSync(base);
+    final List<int> target =
+        List<int>.generate(4096, (int i) => (i * 7) % 256);
+    final Uint8List patch = _wholeAddPatch(base.length, target);
+    const String patchUrl = "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch";
+    final List<String> requested = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.6",
+      httpClient: http.MockClient.streaming(
+        (http.BaseRequest request, http.ByteStream _) async {
+          requested.add(request.url.toString());
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[patch]),
+            200,
+            contentLength: patch.length,
+          );
+        },
+      ),
+      storageDir: storageDir,
+      patches: <String, ClientDeltaPatch>{
+        "0.2.5": ClientDeltaPatch(
+          url: patchUrl,
+          size: patch.length,
+          sha256: sha256.convert(patch).toString(),
+          baseSize: base.length,
+        ),
+      },
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    // 只请求了补丁，没有拉全量包
+    expect(requested, <String>[patchUrl]);
+    final File out =
+        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk");
+    expect(out.existsSync(), isTrue);
+    expect(out.readAsBytesSync(), target);
+  });
+
+  test("差量：已安装包本体大小与补丁基线不符 → 回落全量", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    final File installedApk = File(
+      "${storageDir.path}${Platform.pathSeparator}installed-base-mismatch.apk",
+    );
+    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
+    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
+    installedApk.writeAsBytesSync(<int>[1, 2, 3]); // 与 baseSize 对不上
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.5",
+      buildNumber: "15",
+      buildSignature: "",
+    );
+    final List<int> full = List<int>.generate(16, (int i) => i);
+    final List<String> requested = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.6",
+      httpClient: http.MockClient.streaming(
+        (http.BaseRequest request, http.ByteStream _) async {
+          requested.add("${request.method} ${request.url}");
+          if (request.method == "HEAD") {
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              200,
+              headers: <String, String>{"content-length": "${full.length}"},
+            );
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[full]),
+            200,
+            contentLength: full.length,
+          );
+        },
+      ),
+      storageDir: storageDir,
+      patches: const <String, ClientDeltaPatch>{
+        "0.2.5": ClientDeltaPatch(
+          url: "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch",
+          size: 1,
+          sha256: "deadbeef",
+          baseSize: 4096,
         ),
       },
     );

@@ -497,11 +497,12 @@ class _AuthCardState extends State<_AuthCard> {
                 keyboardType: TextInputType.emailAddress,
                 enabled: !_locked,
               ),
-              // ── 名称（仅注册：落账号 displayName，开场白用它称呼用户）──
+              // ── 称呼（仅注册：Agent 会这样叫你；不是 Agent 的名字，
+              //     Agent 的名字在首启对话里由你取）──
               if (!_isLogin) ...<Widget>[
                 const SizedBox(height: 12),
                 const Text(
-                  "你的名称",
+                  "Agent 怎么称呼你",
                   style: TextStyle(
                     color: Color(0xFFC9C9C9),
                     fontSize: 11,
@@ -511,7 +512,7 @@ class _AuthCardState extends State<_AuthCard> {
                 const SizedBox(height: 8),
                 _buildField(
                   controller: _name,
-                  hint: "怎么称呼你，如：阿哲",
+                  hint: "Agent 会这样称呼你，如：阿哲",
                   enabled: !_locked,
                 ),
               ],

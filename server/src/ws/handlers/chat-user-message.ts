@@ -104,12 +104,37 @@ import { TURN_QUEUE_TIMEOUT, recordTurnOutcome } from "../../services/concurrenc
 import { recordTiming } from "../../runtime/performance-metrics.js";
 import { acquireTurnSlots } from "../../services/actor-quota.js";
 import { FALLBACK_TEXT_BUSY } from "../../external-model/fallback-texts.js";
+import {
+  checkWeatherFacts,
+  describeGroundingViolation,
+  type EvidenceItem,
+} from "../../proactivity/grounding.js";
 
 const messageBatchProcessor = new MessageBatchProcessor(
   getAgentRuntimeConfig().messageBatch,
 );
 
 export { messageBatchProcessor };
+
+/**
+ * 聊天出口的天气回执闸（2026-12-13）：本轮没查天气工具时，模型不得断言
+ * 「降温/下雨/多云/气温…」。用户原话算证据（复述用户说的可以），训练参数不算。
+ * 只删含未背书天气断言的句子，其余内容保留；全删则给一句诚实的兜底。
+ */
+const CHAT_WEATHER_FALLBACK = "这个我得查实时数据，不能凭印象说——要我查一下吗？";
+
+export function enforceChatWeatherGrounding(text: string, userText: string): string {
+  if (!text.trim()) return text;
+  const evidence: EvidenceItem[] = [{ id: "chat:user", kind: "user", text: userText }];
+  if (checkWeatherFacts(text, evidence).ok) return text;
+  const sentences = text.split(/(?<=[。！？!?；;\n])/);
+  const kept = sentences.filter((sentence) => checkWeatherFacts(sentence, evidence).ok);
+  const rest = kept.join("").trim();
+  console.log(
+    `[chat] 天气回执不足，移除未核实断言 ${describeGroundingViolation(checkWeatherFacts(text, evidence))}`,
+  );
+  return rest || CHAT_WEATHER_FALLBACK;
+}
 
 /**
  * Actor 级 AbortController 跟踪:用户发新消息时 abort 旧 controller,
@@ -570,6 +595,22 @@ export async function handleChatUserMessageEvent(
   // 本轮使用的会话键（与 chat.user_message 提交时一致）。
   // 主通道钉死绑定身份；隐身 / 笔记 / 本账号旁聊是合法透传例外（2026-11-07 旁聊）。
   const turnSessionId = resolveTurnSessionId(data.sessionId, msgActor, ctx.sessionId);
+  // 入口即写 WAL（2026-12-14 统一消息日志，对齐主流 IM「入库即分配序号」）：
+  // 用户消息一到就落一行（含照片 URL 与 seq），done/收尾只回填 assistant 正文
+  // 与卡片，不再追加第二行。断网、杀进程、服务重启、被新消息打断，都不会让
+  // 这条消息从历史里消失；所有线程（主会话 / 旁聊 / 笔记）共用这一条写入路径。
+  void getTurnWalService()
+    .append({
+      ts: new Date().toISOString(),
+      actorId: msgActor,
+      threadId: turnSessionId,
+      userText: effectiveText,
+      assistantText: "",
+      messageId: data.messageId,
+      ...(userImageUrls && userImageUrls.length > 0 ? { userImageUrls } : {}),
+      context: isNotesChatSessionId(turnSessionId) ? "notes" : "main",
+    })
+    .catch(() => {});
   // 计划交接的文字回执（2026-10-19 handoff）：用户在等一步外部操作，直接打字说
   // 「点好了 / 付了 / 已完成」。**只有存在唯一等待步时才消费**——歧义就不猜，
   // 让用户去点胶囊/卡片。这一步在路由之前完成，跟点击回执走同一条续跑通道。
@@ -1103,13 +1144,12 @@ async function processBatchedMessage(
       // 首句随到随发（2026-09-28 文字端同样关闭按住）：首句不再等第二块裁决，
       // 第一个完整句边界即推送——TTFT 从「第二块边界/flushFinal」提前到首个完整句。
       holdFirstSentence: false,
-      // 泡间停顿动态化（2026-11-06 用户定稿）：按即将发出的泡的可见字数
-      // 计算停顿（22ms/字 + 抖动，0.4~1.5s 夹逼），字多的泡前停久点，
-      // 像真人连发几条消息；分泡 chunk 出站即用户看到的节奏，done 不再背延迟。
-      // 语音轮归零（见上方 voiceModeRound）：TTS 节奏由真人语音播放时长保证。
+      // 泡间停顿（2026-12-13 用户定稿）：每泡固定 400ms，不再按字数动态计算。
+      // 分泡 chunk 出站即用户看到的节奏；语音轮归零（见上方 voiceModeRound），
+      // TTS 节奏由真人语音播放时长保证。
       bubbleGapMinMs: voiceModeRound ? 0 : 400,
-      bubbleGapMaxMs: voiceModeRound ? 0 : 1500,
-      bubbleGapPerCharMs: 22,
+      bubbleGapMaxMs: voiceModeRound ? 0 : 400,
+      bubbleGapPerCharMs: 0,
     },
   );
 
@@ -2090,6 +2130,14 @@ async function processBatchedMessage(
       registryResults: executedRegistryToolResults,
     });
     finalText = cardResult.text;
+    // 天气回执闸：只在本轮没有 weather 工具回执时生效；有回执则相信模型概括。
+    if (
+      finalText &&
+      executedWeatherToolResults.length === 0 &&
+      !(reply.toolName?.startsWith("weather.") && reply.toolResult)
+    ) {
+      finalText = enforceChatWeatherGrounding(finalText, batched.text);
+    }
     // 对话状态记账（2026-10-12 架构收敛）：intent + 本轮全部真实执行过的工具
     // 写入会话状态账本，下一轮路由的「上一轮对话状态」块由此渲染——分类器
     // 看得到执行者做过什么，是 media 误触发根治的输入半边。静默容错：
@@ -2189,6 +2237,7 @@ async function processBatchedMessage(
         // caption 由 agent 用自己的口吻写（人格参照 = 本轮用户原话 + 它已经说出口的正文），
         // 不是中立的图片说明。
         await captionMediaCards(mediaCards, {
+          actorId: msgActor,
           voice: { userText: batched.text, replyText: finalText },
         });
       } catch (err) {

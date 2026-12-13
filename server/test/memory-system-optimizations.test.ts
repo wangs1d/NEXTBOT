@@ -512,7 +512,7 @@ test("graph-sqlite：save/load round-trip + hash-diff 增量 + JSON 迁移种子
 
     const p1 = new GraphSqlitePersistence(path);
     await p1.load();
-    p1.save(store);
+    await p1.save(store);
     p1.close();
 
     const p2 = new GraphSqlitePersistence(path);
@@ -525,7 +525,7 @@ test("graph-sqlite：save/load round-trip + hash-diff 增量 + JSON 迁移种子
     (next.nodes.n1 as { summary: string }).summary = "节点一（改）";
     delete next.nodes.n2;
     next.nodes.n3 = { id: "n3", summary: "节点三" };
-    p2.save(next);
+    await p2.save(next);
     p2.close();
 
     const p3 = new GraphSqlitePersistence(path);
@@ -542,6 +542,28 @@ test("graph-sqlite：save/load round-trip + hash-diff 增量 + JSON 迁移种子
     const { data: migrated } = await p4.load();
     assert.ok(migrated!.nodes!.j1, "旧 JSON 自动种子迁移");
     p4.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("graph-sqlite：save 分片让出事件循环（长写不冻结主线程）", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "graph-sqlite-yield-"));
+  try {
+    const p = new GraphSqlitePersistence(join(dir, "human-memory.json"));
+    await p.load();
+    const edges: Record<string, unknown> = {};
+    for (let i = 0; i < 20_000; i += 1) {
+      edges[`e${i}`] = { id: `e${i}`, from: "n1", to: "n2", summary: `边 ${i}` };
+    }
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 1);
+    await p.save({ version: 1, domains: {}, nodes: {}, edges, versions: {}, communities: {} });
+    clearInterval(timer);
+    p.close();
+    assert.ok(ticks > 0, `save 期间应让出事件循环（ticks=${ticks}）`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

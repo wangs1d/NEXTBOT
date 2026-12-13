@@ -131,6 +131,7 @@ export function registerBuiltinProactiveSources(): void {
   S({ id: "schedule_reminder", layer: "scheduled", kinds: ["life_reminder"], trigger: "到点提醒 + 离线补投（reminder-redelivery）" });
   S({ id: "alarm", layer: "scheduled", kinds: ["alarm_wake", "alarm_fallback"], trigger: "闹钟唤醒与兜底通道" });
   S({ id: "ics_mail_schedule", layer: "scheduled", kinds: ["life_reminder"], trigger: "ICS 订阅/邮件提取的日程入板 → 触发临会提醒" });
+  S({ id: "subscription_renewal", layer: "scheduled", kinds: ["action.subscription_renewal"], trigger: "订阅续费临近（台账变更即触发 + 每日到点，事件驱动不轮询），带「继续订阅 / 取消自动续费」按钮", cooldown: "同一期续费只提醒 1 次" });
 
   // ── 五、传感器 → 情报/发现层（LLM 审阅）──
   S({ id: "intel_brief", layer: "sensor_intel", kinds: ["intel"], trigger: "mail/ics/finance/clipboard/file/screen 七传感器 → intel 管线（draft→judge→refine→compose）" });

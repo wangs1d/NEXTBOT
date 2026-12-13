@@ -19,6 +19,11 @@
 import { readJson, writeJson } from "./persist-file.js";
 import type { ProposalNotifyOption } from "./pipeline-types.js";
 import type { DiscoveryFinding } from "./source-store.js";
+import {
+  checkGroundedText,
+  describeGroundingViolation,
+  type EvidenceItem,
+} from "./grounding.js";
 
 /**
  * 材料里的一条日程（2026-11-23）。
@@ -152,6 +157,47 @@ export type PulseFixture = Partial<Omit<PulseAggregate, "tasks">> & {
   tasks?: Array<PulseTask | string>;
 };
 
+/**
+ * 把聚合材料转成回执证据（2026-12-13）。只收真正能背书事实的字段：
+ * 定位/活动/情绪/自己说过的话/画像只作语气背景（contextOnly），城市推不出天气。
+ */
+export function buildPulseEvidence(a: PulseAggregate, nowMs?: number): EvidenceItem[] {
+  const items: EvidenceItem[] = [];
+  if (nowMs !== undefined) {
+    const d = new Date(nowMs);
+    const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    // 提示词里的「现在时间」口径：复述当前时刻不算幻觉。
+    items.push({ id: "now", kind: "context", text: `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()} ${hhmm} ${d.getMonth() + 1}月${d.getDate()}日` });
+  }
+  for (const t of a.tasks) {
+    items.push({ id: `task:${t.ref ?? t.at}:${t.title}`, kind: "schedule", text: `${t.at} ${t.title}` });
+  }
+  if (a.unread.length) items.push({ id: "unread", kind: "message", text: a.unread.join("\n") });
+  if (a.goals.length) items.push({ id: "goals", kind: "goal", text: a.goals.join("\n") });
+  if (a.goalLine) items.push({ id: "goalLine", kind: "goal", text: a.goalLine });
+  if (a.findings?.length) items.push({ id: "findings", kind: "finding", text: a.findings.join("\n") });
+  for (const f of a.structuredFindings ?? []) {
+    items.push({ id: `finding:${f.fingerprint}`, kind: "finding", text: `${f.subject} ${f.content}`, observedAt: f.at });
+  }
+  if (a.interests.length) items.push({ id: "interests", kind: "context", text: a.interests.join("\n") });
+  if (a.presence) items.push({ id: "presence", kind: "presence", text: a.presence });
+  if (a.screenFocus) items.push({ id: "screenFocus", kind: "presence", text: a.screenFocus });
+  if (a.recentTurns?.length) items.push({ id: "recentTurns", kind: "user", text: a.recentTurns.join("\n") });
+  if (a.openLoops?.length) items.push({ id: "openLoops", kind: "memory", text: a.openLoops.join("\n") });
+  if (a.deliveredReminders?.length) items.push({ id: "deliveredReminders", kind: "schedule", text: a.deliveredReminders.join("\n") });
+  if (a.rapport?.length) items.push({ id: "rapport", kind: "memory", text: a.rapport.join("\n") });
+  if (a.memories?.length) items.push({ id: "memories", kind: "memory", text: a.memories.join("\n") });
+  if (a.place) {
+    const text = [a.place.label, a.place.city, a.place.poi].filter(Boolean).join(" ");
+    if (text) items.push({ id: "place", kind: "place", text, contextOnly: true });
+  }
+  if (a.activity) items.push({ id: "activity", kind: "activity", text: a.activity, contextOnly: true });
+  if (a.mood) items.push({ id: "mood", kind: "mood", text: a.mood, contextOnly: true });
+  // 自己今天说过的话不能给新事实背书（否则会把上一轮幻觉当证据重复说）。
+  if (a.spokenToday?.length) items.push({ id: "spokenToday", kind: "context", text: a.spokenToday.join("\n"), contextOnly: true });
+  return items;
+}
+
 function normalizeFixtureTask(t: PulseTask | string): PulseTask {
   if (typeof t !== "string") return t;
   const m = /^(\d{1,2}:\d{2})\s+(.+)$/.exec(t.trim());
@@ -178,6 +224,8 @@ export type AgentPulseDeps = {
     sessionId: string;
     facts: Record<string, unknown>;
     fallback: string;
+    /** 本轮材料回执：润色不得引入材料外的高风险事实/天气判断 */
+    evidence?: EvidenceItem[];
   }) => Promise<string>;
   /** 统一管道提交（ProactivePipeline.submitProposal 的薄包装） */
   submitProposal: (p: {
@@ -589,7 +637,7 @@ export function buildPulsePrompt(
     "- 【今天你已经主动说过的话】是你自己说过的话：同一件事、同一个话头、同一句关心不要再说第二遍；今天已经说了好几条时，除非有明确的新信息，否则 NOP。宁可沉默，不可重复。",
     "- C 类是好奇和搭话，不是叮嘱（「记得穿衣服」），也不是播报（「你现在在家」）：「你在外面呢？这是去哪儿」「还在公司啊」才是。没有真实观测就别硬编，改从【你记得的他】里找个具体话头。",
     "- 【他最近的状态】情绪低或压力大时，C 类收着说，别自顾自唠；宁可只说一句「今天还顺利吗」。",
-    "- 只有【今天到未来 24h 的安排】里的两个不同事项同一时刻才算冲突；时间照抄材料里的 HH:mm，不要取整成「六点整」，不要拿最近对话或记忆内容推断、编造冲突和事项。",
+    "- 只有【今天到未来 24h 的安排】里的两个不同事项同一时刻才算冲突；时间照抄材料里的 HH:mm，不要取整成「六点整」。",
     "- 问「还去吗 / 做完了吗」这类需要拍板的话时，必须先确认那件事就在【安排】里：照抄它的编号和时刻。只是从最近对话里听过、材料里没有的事，不要挂着按钮问。",
     "- 念一遍日程或未读数、没有信息增量的播报，不要开口。宁可沉默，不可打扰。",
     "- 用户关注的话题不是拿来念新闻的：挑一个角度说一句（「你之前提的那部剧更新了，评价两极」），比罗列标题有用。",
@@ -803,6 +851,19 @@ export class AgentPulseService {
       return { ...base, ran: true, reason: "nop", prompt, raw: raw ?? "", message: null };
     }
 
+    // 回执闸（2026-12-13）：材料里没有的数字/日期/金额/天气一律不出话。
+    // 命中即沉默——不拿同一份材料反复重试，也不把幻觉送进润色层。
+    const evidence = buildPulseEvidence(aggregate, now.getTime());
+    const grounded = checkGroundedText(message, evidence);
+    if (!grounded.ok) {
+      if (!fixture) this.setSignature(actorId, signature);
+      this.persist();
+      console.log(
+        `[AgentPulse] 回执不足，静默 actor=${actorId} sig=${signature} ${describeGroundingViolation(grounded)} text="${message.slice(0, 50)}"`,
+      );
+      return { ...base, ran: true, reason: "ungrounded", prompt, raw: raw ?? "", message: null };
+    }
+
     // 统一语气层：初稿 → 与其它主动消息同一副嗓子（失败回退初稿）
     let finalText = message;
     if (this.deps.polish) {
@@ -830,6 +891,7 @@ export class AgentPulseService {
                 .join("。"),
             },
             fallback: message,
+            evidence,
           })) || message;
       } catch {
         finalText = message;

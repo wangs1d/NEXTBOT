@@ -6,15 +6,15 @@
  * 一次 VLM 调用给 N 张候选图打分，选出最适合作为「商品主体图」的一张；
  * VLM 不可用/超时/输出非法时返回 null，调用方取第 1 张兜底（不阻断推荐）。
  *
- * 与 image-caption-service 同源：同一个主模型配置（resolvePrimaryLlmClientConfig
- * + modelSupportsVision），同一套本地直读/远程限时下载取图（loadImageBytes）。
+ * 与 image-caption-service 同源：同一套统一模型解析（unified-llm，账号绑定优先）
+ * 与视觉能力闸，同一套本地直读/远程限时下载取图（loadImageBytes）。
  */
 
 import OpenAI from "openai";
 
 import { loadImageBytes } from "./image-caption-service.js";
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../external-model/resolve-provider.js";
-import { modelSupportsVision } from "../external-model/vision-support.js";
+import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 import { auditChatCompletion } from "./llm-token-audit.js";
 
 export interface ProductImageCandidate {
@@ -37,6 +37,8 @@ const SCORE_TIMEOUT_MS = 6_000;
 export async function pickBestProductImage(
   candidates: ProductImageCandidate[],
   opts: {
+    /** 发起推荐的账号（视觉模型按账号绑定解析） */
+    actorId?: string;
     productName?: string;
     timeoutMs?: number;
     describeFn?: (images: string[], productName: string) => Promise<string>;
@@ -55,8 +57,9 @@ export async function pickBestProductImage(
       return null; // VLM 失败 → 调用方取首图兜底，不阻断推荐
     }
   } else {
-    const cfg = resolvePrimaryLlmClientConfig();
-    if (!cfg || !cfg.model || !modelSupportsVision(cfg.model)) return null;
+    const resolved = unifiedLlmClient(opts.actorId);
+    if (!resolved || !resolved.config.model || !resolved.config.visionSupported) return null;
+    const cfg = resolved.config;
 
     const images: Array<{ base64: string; mime: string }> = [];
     for (const url of urls) {

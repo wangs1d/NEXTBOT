@@ -7,7 +7,14 @@ export type AgentAccountRecord = {
   accountId: string;
   /** 登录主体，与 `boundActorId` / `resolveActorId` 一致 */
   userId: string;
+  /**
+   * Agent 自己的名字（用户给 agent 取名后写入；未取名为空串）。
+   * 2026-12-13 起不再兼任「用户称呼」——注册时填的名字只进 `userAlias`，
+   * 否则新账号会在还没取名前就把注册名挂在 Agent 头上（「Agent 叫你好」）。
+   */
   displayName: string;
+  /** 用户希望 Agent 怎么称呼自己（注册表单填写的称呼）；旧账号可能为空 */
+  userAlias?: string;
   /** 经邮箱验证流程绑定的地址；旧数据或工具直开账号可能为空 */
   email?: string;
   /** QQ 式对外身份短号（6-8 位数字，注册即得、终身不变）；旧账号在 load 时自动补号 */
@@ -70,7 +77,8 @@ export class AgentAccountService {
         const record: AgentAccountRecord = {
           accountId: a.accountId,
           userId: actorId,
-          displayName: String(a.displayName ?? "").trim() || "Agent",
+          displayName: String(a.displayName ?? "").trim(),
+          ...(String(a.userAlias ?? "").trim() ? { userAlias: String(a.userAlias).trim() } : {}),
           ...(a.email ? { email: a.email } : {}),
           createdAt: a.createdAt ?? new Date().toISOString(),
           setupComplete: Boolean(a.setupComplete),
@@ -197,13 +205,22 @@ export class AgentAccountService {
   /**
    * 新建账号；若该主体已有账号则抛错。
    * @param email 可选；邮箱流程传入已验证地址，将写入账号。
+   * @param userAlias 可选；注册表单里的「怎么称呼你」——只当用户称呼，
+   *   不进 Agent 的名字（Agent 取名由首启引导/改名管道单独写 displayName）。
    */
-  async register(actorId: string, displayName: string, email?: string): Promise<AgentAccountRecord> {
+  async register(
+    actorId: string,
+    displayName: string,
+    email?: string,
+    userAlias?: string,
+  ): Promise<AgentAccountRecord> {
     const id = actorId.trim();
     if (!id) throw new Error("登录主体 id 不能为空");
     const name = displayName.trim();
-    if (!name) throw new Error("显示名称不能为空");
+    const alias = (userAlias ?? "").trim();
+    if (!name && !alias) throw new Error("显示名称不能为空");
     if (name.length > 120) throw new Error("显示名称过长");
+    if (alias.length > 24) throw new Error("称呼过长");
     if (email !== undefined) {
       const e = email.trim();
       if (!e) throw new Error("邮箱不能为空");
@@ -219,6 +236,7 @@ export class AgentAccountService {
       accountId: randomUUID(),
       userId: id,
       displayName: name,
+      ...(alias ? { userAlias: alias } : {}),
       agentNumber: this.generateAgentNumber(),
       ...(email !== undefined ? { email: email.trim() } : {}),
       createdAt: new Date().toISOString(),

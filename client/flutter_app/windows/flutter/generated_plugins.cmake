@@ -12,6 +12,7 @@ list(APPEND FLUTTER_PLUGIN_LIST
   permission_handler_windows
   record_windows
   screen_retriever_windows
+  share_plus
   speech_to_text_windows
   tray_manager
   url_launcher_windows

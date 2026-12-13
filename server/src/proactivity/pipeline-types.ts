@@ -22,11 +22,14 @@ export type ProposalNotifyOption = {
    *   bill_settled     → 台账该账单置已处理
    *   schedule_complete→ 日程置完成
    *   schedule_snooze  → 日程推迟 delayMs 后再提醒
+   *   subscription_keep   → 这一期续费不再问（只记正反馈，台账不动）
+   *   subscription_cancel → 订阅台账置已退订（续费提醒卡的两个按钮，2026-12-13）
    * 领域动作必须带 ref（业务实体 id），否则映射时丢弃该项。
    */
   action:
     | "acknowledge" | "snooze" | "dismiss" | "approve" | "decline"
-    | "parcel_picked" | "bill_settled" | "schedule_complete" | "schedule_snooze";
+    | "parcel_picked" | "bill_settled" | "schedule_complete" | "schedule_snooze"
+    | "subscription_keep" | "subscription_cancel";
   /** 动作短语 2–5 字，随内容动态生成（禁止「选项1 / 确定」这类无信息文案） */
   label: string;
   /** snooze / schedule_snooze：推迟的间隔 ms，缺省 30 分钟（schedule_snooze 缺省 15 分钟） */
@@ -141,6 +144,16 @@ export type ProactiveProposal = {
    */
   notifyOptions?: ProposalNotifyOption[];
   /**
+   * 提案自带的**结构化卡**（2026-12-13 卡片通道）：手机端在对话里把这张卡渲染在
+   * 正文下方，与「通知即界面」的按钮同一个真相源。
+   *
+   * 此前渲染协议早就支持在 done 帧里附带结构化卡（`buildRenderEnvelope` 的
+   * `pushedCards`），只是投递出口没把提案上的卡传下去——带卡片的通知类消息
+   * 到了手机端只剩文字。现在 deliver-service → buildAssistantTurnFrames
+   * → done.pushedCards 一路透传。形状就是工具卡的那套（必须有 `cardType`）。
+   */
+  card?: Record<string, unknown>;
+  /**
    * 声明「这条没有可拍板的事，别用默认双按钮兜底」（2026-11-23）。
    *
    * 不设这个开关时，`notifyOptions` 为空会回退到「知道了 / 稍后再说」——
@@ -201,10 +214,12 @@ export type ProactiveOutcome =
  * 触达通道：
  *  - in_app：两端在线 WS fan-out 直推
  *  - mobile_push：两端离线时所有 tier 一律走手机系统推送（2026-11-23 放宽）
+ *  - history：两端离线且没有推送通道（非华为设备未接入 HMS）时没有通知外壳，
+ *    消息只写进对话线程/WAL，用户打开 App 从聊天记录里看到（2026-12-13）
  *  （offline_inbox 站内信兜底已彻底删除：站内信职责是后台/运营→用户的平台
- *    消息/更新通知，不承载聊天式提醒；离线无推送通道一律挂起待重连直推）
+ *    消息/更新通知，不承载聊天式提醒）
  */
-export type DeliveryChannel = "in_app" | "mobile_push";
+export type DeliveryChannel = "in_app" | "mobile_push" | "history";
 
 /** 仲裁结果（决策链可解释：verdict + 每步原因） */
 export type ArbitrationDecision = {

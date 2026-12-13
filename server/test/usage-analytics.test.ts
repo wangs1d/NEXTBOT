@@ -123,13 +123,49 @@ test("功能偏好：中文显示名 + 同质合并（web_search/web_fetch→搜
 test("活跃用户 Top：topFeature 与功能偏好同口径（中文 + 合并 + 剔除）", () => {
   const store = new UsageAnalyticsStore({ now: () => NOW, dbPath: path.join(tmpDir, "topfeat.db") });
   store.ingest([
-    makeEvent({ event: "feature_use", actorId: "u9", sessionId: "f1", props: { feature: "web_search" } }),
-    makeEvent({ event: "feature_use", actorId: "u9", sessionId: "f1", props: { feature: "web_fetch" } }),
-    makeEvent({ event: "feature_use", actorId: "u9", sessionId: "f1", props: { feature: "tool_discover" } }),
-    makeEvent({ event: "session_end", actorId: "u9", sessionId: "f1", props: { durationMs: 60_000 } }),
+    makeEvent({ event: "feature_use", actorId: "u9@example.com", sessionId: "f1", props: { feature: "web_search" } }),
+    makeEvent({ event: "feature_use", actorId: "u9@example.com", sessionId: "f1", props: { feature: "web_fetch" } }),
+    makeEvent({ event: "feature_use", actorId: "u9@example.com", sessionId: "f1", props: { feature: "tool_discover" } }),
+    makeEvent({ event: "session_end", actorId: "u9@example.com", sessionId: "f1", props: { durationMs: 60_000 } }),
   ]);
   const s = store.summary();
   assert.equal(s.topUsers[0]?.topFeature, "搜索");
+});
+
+test("设备身份缝合：同 install 登录前事件归到账号名下，机器名不展示为「用户」", () => {
+  const store = new UsageAnalyticsStore({ now: () => NOW, dbPath: path.join(tmpDir, "stitch.db") });
+  const install = "inst_76976ecd5dc3a32258d40229";
+  store.ingest([
+    // 登录前：actor 是设备安装标识（后台曾把它当独立用户显示成 inst_76976）
+    makeEvent({ event: "session_end", actorId: install, installId: install, sessionId: "g1", props: { durationMs: 60_000 } }),
+    // 登录后：同一 install，actor 换成账号邮箱
+    makeEvent({ event: "session_end", actorId: "fish@example.com", installId: install, sessionId: "a1", props: { durationMs: 120_000 } }),
+  ]);
+  const s = store.summary();
+  assert.equal(s.kpi.dau, 1, "同一设备登录前后只算一个用户");
+  assert.equal(s.topUsers.length, 1, "机器身份不作为用户展示");
+  assert.equal(s.topUsers[0]?.actorId, "fish@example.com");
+  assert.equal(s.topUsers[0]?.durationMin, 3, "登录前后时长归并到账号");
+});
+
+test("未登录设备：进入 KPI 但不进入用户榜；测试身份整体不进统计", () => {
+  const store = new UsageAnalyticsStore({ now: () => NOW, dbPath: path.join(tmpDir, "guest.db") });
+  store.ingest([
+    makeEvent({ actorId: "inst_guest_only_1", installId: "inst_guest_only_1", sessionId: "g1" }),
+    makeEvent({ actorId: "inst_guest_only_1", installId: "inst_guest_only_1", sessionId: "g1", event: "session_end", props: { durationMs: 60_000 } }),
+  ]);
+  const guestOnly = store.summary();
+  assert.equal(guestOnly.kpi.dau, 1, "未登录设备仍是活跃面（设备口径）");
+  assert.equal(guestOnly.topUsers.length, 0, "但没有名字可展示，不进用户榜");
+
+  const testStore = new UsageAnalyticsStore({ now: () => NOW, dbPath: path.join(tmpDir, "testactor.db") });
+  testStore.ingest([
+    makeEvent({ actorId: "test:probe-dau", installId: "inst_probe_install", sessionId: "t1" }),
+    makeEvent({ actorId: "e2e-telemetry", installId: "inst_e2e_install", sessionId: "t2", event: "session_end", props: { durationMs: 60_000 } }),
+  ]);
+  const s = testStore.summary();
+  assert.equal(s.ready, false, "测试身份的事件不参与聚合");
+  assert.equal(s.eventCount, 0);
 });
 
 test("留存：严格 Classic，第 N 日活跃才计入，未到观察日返回 null 而非伪造", () => {

@@ -79,28 +79,25 @@ test("parseAssociationsFromLlmOutput: 过短结论被过滤", () => {
 
 // ── 工厂降级 ─────────────────────────────────────────────
 
-test("createMemoryAssociationSynthesizer: 无 API key 返回 null（静默降级）", () => {
-  // 工厂回退链：入参 key → resolvePrimaryLlmClientConfig（跟随主对话 provider）→ OPENAI_API_KEY。
-  // 本机 .env 若配了 MINIMAX/MOONSHOT key，空白入参会被回退救活——测试显式置
-  // EXTERNAL_MODEL_PROVIDER=none 禁用主 LLM binding，只测「完全无 key」分支。
-  const prev = {
-    openai: process.env.OPENAI_API_KEY,
-    provider: process.env.EXTERNAL_MODEL_PROVIDER,
-  };
-  delete process.env.OPENAI_API_KEY;
+test("createMemoryAssociationSynthesizer: 工厂始终返回实例（模型按账号在调用时解析）", () => {
+  const synth = createMemoryAssociationSynthesizer();
+  assert.ok(synth, "工厂不再依赖平台 key，应始终返回实例");
+  assert.equal(synth.enabled, true);
+});
+
+test("createMemoryAssociationSynthesizer: 无账号绑定时 synthesize 静默返回空数组", async () => {
+  const prev = { provider: process.env.EXTERNAL_MODEL_PROVIDER };
   process.env.EXTERNAL_MODEL_PROVIDER = "none";
   try {
-    assert.equal(createMemoryAssociationSynthesizer(), null);
-    assert.equal(createMemoryAssociationSynthesizer("   "), null);
+    const synth = createMemoryAssociationSynthesizer();
+    const out = await synth.synthesize(
+      [{ content: "用户喜欢喝咖啡" }, { content: "用户每晚十点睡" }],
+      "用户作息",
+      "no-binding-actor",
+    );
+    assert.deepEqual(out, []);
   } finally {
-    if (prev.openai !== undefined) process.env.OPENAI_API_KEY = prev.openai;
     if (prev.provider !== undefined) process.env.EXTERNAL_MODEL_PROVIDER = prev.provider;
     else delete process.env.EXTERNAL_MODEL_PROVIDER;
   }
-});
-
-test("createMemoryAssociationSynthesizer: 有 API key 返回实例", () => {
-  const synth = createMemoryAssociationSynthesizer("sk-test");
-  assert.ok(synth, "有 key 应创建实例");
-  assert.equal(synth.enabled, true);
 });

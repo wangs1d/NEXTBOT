@@ -19,7 +19,13 @@
 import { normalizeLocalBaseUrl, validateByokBaseUrl } from "./byok-base-url.js";
 
 export type ModelBindingValidation =
-  | { ok: true; warning: string | null; models: string[] }
+  | {
+      ok: true;
+      warning: string | null;
+      models: string[];
+      /** 视觉能力实测（2026-12-13）：true=收过图 / false=端点明确拒图 / null=未测出（网络抖动等） */
+      supportsVision: boolean | null;
+    }
   | {
       ok: false;
       code: "INVALID_BASE_URL" | "INVALID_KEY" | "UNREACHABLE" | "ENDPOINT_ERROR";
@@ -42,8 +48,17 @@ type ValidateOptions = {
 
 const DEFAULT_TIMEOUT_MS = 8000;
 const CHAT_PROBE_TIMEOUT_MS = 20_000;
+const VISION_PROBE_TIMEOUT_MS = 20_000;
 const MAX_MODELS = 50;
 const MAX_BODY_CHARS = 240;
+
+/** 1x1 透明 PNG（20 字节）：视觉探针的最小合法图片，token 成本可忽略 */
+const VISION_PROBE_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+/** 端点拒图时响应里的特征词（各家措辞不一，宽松匹配防漏判） */
+const VISION_REJECT_RE =
+  /image|vision|multimodal|multi-modal|image_url|content part|图片|视觉|多模态/i;
 
 function clipBody(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -130,7 +145,7 @@ async function chatProbe(args: {
       res = await call(1024);
       body = await readText(res);
     }
-    if (res.ok) return { ok: true, warning: null, models: [model] };
+    if (res.ok) return { ok: true, warning: null, models: [model], supportsVision: await probeVisionCapability({ root, apiKey, model, doFetch, timeoutMs }) };
     if (res.status === 401 || res.status === 403) {
       return { ok: false, code: "INVALID_KEY", message: `API Key 无效（服务商返回 ${res.status}），请核对后重填` };
     }
@@ -148,6 +163,73 @@ async function chatProbe(args: {
     };
   } catch (err) {
     return { ok: false, code: "UNREACHABLE", message: `无法连接模型服务：${errorText(err)}` };
+  }
+}
+
+/**
+ * 视觉能力实测（2026-12-13 根修）：对用户自有模型发一次 1x1 PNG 的最小多模态请求。
+ * 200 = 模型接收 image_url（支持视觉）；400/422 且报错提及图片/多模态 = 明确不支持；
+ * 其余（网络抖动、max_tokens 争论、限流等）= null，回落模型名白名单判断。
+ * 用户接入的模型名服务端枚举不全，能力以实测为准——「用户的模型支持视觉就该看图」。
+ */
+async function probeVisionCapability(args: {
+  root: string;
+  apiKey: string;
+  model: string;
+  doFetch: typeof fetch;
+  timeoutMs: number;
+}): Promise<boolean | null> {
+  const { root, apiKey, model, doFetch, timeoutMs } = args;
+  const call = (maxTokens: number): Promise<Response> =>
+    fetchWithTimeout(
+      doFetch,
+      `${root}/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "1" },
+                {
+                  type: "image_url",
+                  image_url: { url: `data:image/png;base64,${VISION_PROBE_PNG}` },
+                },
+              ],
+            },
+          ],
+          max_tokens: maxTokens,
+          stream: false,
+        }),
+      },
+      timeoutMs,
+    );
+
+  try {
+    let res = await call(8);
+    let body = "";
+    // 思考型模型嫌 max_tokens 太小会报错（与 chatProbe 同口径）：放大一次再试
+    if (!res.ok && (res.status === 400 || res.status === 422)) {
+      body = await readText(res);
+      if (/max_tokens|max output|maximum/i.test(body)) {
+        res = await call(1024);
+        body = "";
+      }
+    }
+    if (res.ok) return true;
+    if ((res.status === 400 || res.status === 422) && !body) {
+      body = await readText(res);
+    }
+    if (VISION_REJECT_RE.test(body)) return false;
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -191,7 +273,8 @@ export async function validateModelBinding(
         model && ids.length > 0 && !ids.includes(model)
           ? `该 Key 的可用模型里没有「${model}」，请确认模型名（可用：${ids.slice(0, 5).join("、")}${ids.length > 5 ? " 等" : ""}）`
           : null;
-      return { ok: true, warning, models: ids.slice(0, MAX_MODELS) };
+      const supportsVision = await probeVisionCapability({ root, apiKey, model, doFetch, timeoutMs });
+      return { ok: true, warning, models: ids.slice(0, MAX_MODELS), supportsVision };
     }
     if (res.status === 404 || res.status === 405) {
       if (!model) {

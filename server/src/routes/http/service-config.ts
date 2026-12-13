@@ -346,7 +346,7 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
       bindingRejectionCache.set(fingerprint, { code: verdict.code, message: verdict.message });
       return reply.code(400).send({ ok: false, code: verdict.code, error: verdict.message });
     }
-    if (!store.set(actorId, { baseUrl, apiKey, model })) {
+    if (!store.set(actorId, { baseUrl, apiKey, model }, verdict.supportsVision)) {
       return reply.code(400).send({
         ok: false,
         code: "INVALID_BASE_URL",
@@ -354,7 +354,13 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
       });
     }
     bindingRejectionCache.delete(fingerprint);
-    return { ok: true, warning: verdict.warning, models: verdict.models.slice(0, 10) };
+    return {
+      ok: true,
+      warning: verdict.warning,
+      models: verdict.models.slice(0, 10),
+      // 视觉能力实测结论（2026-12-13）：true/false/null，客户端设置页可展示「该模型支持看图」
+      supportsVision: verdict.supportsVision,
+    };
   });
 
   // TTS 连通性测试：用当前（含刚保存热生效的）密钥真实合成一小段语音

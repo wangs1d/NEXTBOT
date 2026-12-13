@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { ServerEventType } from "../../protocol.js";
 import { hasEveningDigestContent } from "../../services/evening-digest-service.js";
-import { appendProactiveTranscriptTurn } from "../../services/proactive-transcript.js";
+import { getHistoryLanding } from "../../proactivity/history-landing.js";
 import { readActorTranscript } from "../../services/wal-transcript.js";
 import type { HttpRouteDeps } from "./types.js";
 
@@ -150,11 +150,13 @@ export function registerEveningDigestTestRoutes(
     );
     // 补发也留底（2026-12-07）：手动补推走的是同一条内容，历史接口必须能回填
     // 同一条 messageId，换设备/重连后不出现「补过的那张卡又不见了」。
-    appendProactiveTranscriptTurn({
+    getHistoryLanding().land({
       actorId: sessionId,
       messageId,
       text: digest.narrationText,
       ts,
+      source: "write_ahead",
+      kind: "evening_digest",
     });
 
     return {

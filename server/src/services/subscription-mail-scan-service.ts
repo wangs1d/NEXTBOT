@@ -41,6 +41,14 @@ export interface SubscriptionScanMailbox {
 
 /** 订阅台账最小面（只用到确认/更新，便于测试注入）。 */
 export interface SubscriptionScanLedger {
+  /**
+   * 自动发现落「疑似订阅」（2026-12-13）：后台扫描不经用户过目，只写 candidate，
+   * 用户在订阅页确认后才计入台账。未实现时退回 confirmSubscription（旧台账兼容）。
+   */
+  recordDiscoveredCandidate?(
+    actorId: string,
+    input: SubscriptionConfirmInput,
+  ): Promise<SubscriptionRecord | null>;
   confirmSubscription(
     actorId: string,
     input: SubscriptionConfirmInput,
@@ -281,17 +289,22 @@ export class SubscriptionMailScanService {
     skipLedger = false,
   ): Promise<SubscriptionRecord | null> {
     // skipLedger：商户被用户删过 → 只记账单流水，不重建订阅记录
+    const input: SubscriptionConfirmInput = {
+      merchant: extraction.merchant,
+      amount: extraction.amount,
+      periodDays: extraction.periodDays,
+      source: "email",
+      lastChargedAt: extraction.chargedAt,
+      ...(extraction.nextRenewalDate ? { nextRenewalDate: extraction.nextRenewalDate } : {}),
+      note: `邮箱自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
+    };
+    // 后台自动发现只记「疑似」，等用户在订阅页确认（2026-12-13）；
+    // 台账没实现新口径时退回原来的直接确认。
     const record = skipLedger
       ? null
-      : await this.deps.subscriptions.confirmSubscription(actorId, {
-          merchant: extraction.merchant,
-          amount: extraction.amount,
-          periodDays: extraction.periodDays,
-          source: "email",
-          lastChargedAt: extraction.chargedAt,
-          ...(extraction.nextRenewalDate ? { nextRenewalDate: extraction.nextRenewalDate } : {}),
-          note: `邮箱自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
-        });
+      : this.deps.subscriptions.recordDiscoveredCandidate
+        ? await this.deps.subscriptions.recordDiscoveredCandidate(actorId, input)
+        : await this.deps.subscriptions.confirmSubscription(actorId, input);
     this.deps.ledger.add({
       category: "bill",
       source: "email",

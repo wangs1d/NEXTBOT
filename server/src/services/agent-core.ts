@@ -21,7 +21,7 @@ import type { ActorContextService } from "./actor-context-service.js";
 import type { LocationHistoryService } from "./location-history-service.js";
 import type { PlaceSemanticsService } from "./place-semantics-service.js";
 import type { TaskCompletionPushPort } from "./task-completion-push.js";
-import { getTurnWalService } from "./turn-wal-service.js";
+import { getHistoryLanding } from "../proactivity/history-landing.js";
 import type { TurnLocationHook } from "./turn-location-hook.js";
 import { selectPromptLocation } from "./turn-location-hook.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
@@ -139,6 +139,7 @@ import type {
   VisionFrame,
 } from "../external-model/types.js";
 import type { ActorModelBindingStore } from "../external-model/actor-model-bindings.js";
+import { noteSessionActor } from "../external-model/unified-llm.js";
 import {
   createChatProviderResolver,
   type ChatProviderResolver,
@@ -163,7 +164,6 @@ import { getPromotedToolNames } from "../tools/tool-search/tool-promotion.js";
 import { toolsInDomain } from "../tools/tool-search/tool-category.js";
 import { getBuiltinAgentChatTools } from "../external-model/openai-compatible-tool-loop.js";
 import { describeMemoryAge, semanticFingerprint } from "./memory-record-utils.js";
-import { isAccessAuthRequired } from "../config/env.js";
 
 /** 记忆 domain → 注入 prompt 时的中文类型标签（分类显性化，P4）。 */
 const MEMORY_DOMAIN_LABELS: Record<string, string> = {
@@ -487,10 +487,8 @@ export class AgentCore {
   private chatProviderFor(actorId: string): ExternalChatProvider | null {
     this.chatResolver ??= createChatProviderResolver({
       bindings: () => this.actorModelBindings,
-      // 多租户云端（ACCESS_AUTH_REQUIRED=1）：模型一律用用户自己的 key（BYOK），
-      // 无绑定 → null（轮次吃「模型服务还没配置好」引导文案），绝不烧平台 key。
-      // 平台 key 只留给搜索引擎这类平台侧统一服务；单机形态才允许装机回落。
-      fallback: () => (isAccessAuthRequired() ? null : this.externalChat),
+      // 2026-12-13 运营方兜底删除（产品定调：模型 key 全部用户自配）：无绑定 → null，
+      // 轮次吃「模型服务还没配置好」引导文案。平台 env provider 只留给平台侧统一服务。
     });
     return this.chatResolver(actorId);
   }
@@ -809,6 +807,8 @@ export class AgentCore {
     }
 
     const sessionId = opts?.sessionId ?? actorId;
+    // 统一模型调用层：登记会话→账号，摘要器等只拿得到 sessionId 的旁路按它取绑定。
+    noteSessionActor(sessionId, actorId);
 
     // 身份/记忆 Markdown 文档懒种子：每个 actor 每进程只做一次（启动种子已覆盖老 actor），
     // 在构建 prompt 前确保 SOUL/USER/MEMORY.md 已写入 KV，让本轮回复即可感知。
@@ -2134,10 +2134,9 @@ if (route.plane === "task") {
       const forcedSkillTools = (() => {
         const wanted = new Set(ctx.forcedSkills ?? []);
         if (wanted.size === 0) return [] as ChatCompletionTool[];
-        // 旅游规划是两段式：第一段由 travel.destination-guide 出景点/住宿选择卡。
-        // 点名 plan-itinerary 时若不把 guide 一起放进可见集，指令要求它调用一个
-        // 模型手里没有的工具，模型只能跳过工具手写行程（2026-12-11 真机）。
-        if (wanted.has("travel.plan-itinerary")) wanted.add("travel.destination-guide");
+        // 旅游两段式的第一段已改由飞猪 Search 承担（2026-12-13 用户定稿）：
+        // destination-guide 本地种草卡冻结不再注册；候选探索用 flyai 复合工具
+        // （常驻 builtin 集，无需强制配对），plan-itinerary 可单独进可见集。
         return corpusLane.filter(
           (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
         );
@@ -2160,11 +2159,14 @@ if (route.plane === "task") {
         // 「本轮才被召回到」的工具都必须显式声明为可增长项，否则冻结会把它们
         // 静默吃掉（事故现场：预载注入的 4 个工具全部未进可见集，turn-trace 里
         // recallInjectedNames 却仍记为「已注入」，转化率统计一并失真）。
-        // 三类都算：确定性模态 pin / 显式技能 / 域预载 / 晋升。
+        // 2026-12-13 收窄（用户定稿）：只有用户显式意图（模态 pin / 点名技能）
+        // 才允许扩面；域预载与晋升常驻属于启发式召回，会话中途扩面会让 tools
+        // 数组逐轮变化、前缀缓存整段作废（实测冷 TTFT 7.2s vs 热 0.17s），
+        // 它们统一留在延迟目录走 tool_discover 桥接。
         ...((): { toolFaceGrowNames?: string[] } => {
           const growNames = [
             ...new Set(
-              [...mediaPinnedTools, ...forcedSkillTools, ...preloadTools, ...promotedTools]
+              [...mediaPinnedTools, ...forcedSkillTools]
                 .map((t) => (t.type === "function" ? t.function?.name ?? "" : ""))
                 .filter(Boolean),
             ),
@@ -2367,6 +2369,7 @@ if (route.plane === "task") {
         ],
       );
       const persona = buildPersonaPrompt({
+        actorId,
         userAlias: aliasMatch?.[1],
         identityLine: identity ? buildIdentityNameLine(identity) : undefined,
         selfName: identity?.displayName,
@@ -3190,23 +3193,15 @@ if (route.plane === "task") {
         // 离线才推系统通知 → 同一条结果必须进聊天记录（2026-12-03 用户定调）：
         // appendTaskRecord 只进模型线程（且是 system 角色），`/history?full=1`
         // 从 WAL 反解，不写这里的话用户点开通知只看得到 110 字摘要、翻不到正文。
+        // 走对话历史落账管线（统一出口）；留底失败不影响推送与结果投递。
         if (!delivered) {
-          try {
-            void getTurnWalService()
-              .append({
-                ts: new Date().toISOString(),
-                actorId: sessionId,
-                userText: "",
-                assistantText: finalText,
-                messageId,
-                context: "main",
-              })
-              .catch(() => {
-                /* 留底失败不影响推送与结果投递 */
-              });
-          } catch {
-            /* 同上 */
-          }
+          getHistoryLanding().land({
+            actorId: sessionId,
+            messageId,
+            text: finalText,
+            source: "task_offline",
+            kind: "agent_task",
+          });
         }
         // 任务跑完→系统推送（2026-11-24 用户拍板）：在线已 WS 送达就不重复弹；
         // 离线推一次标题+摘要，失败即丢。结果本身已在 thread 落盘，重开 App 可见。
@@ -3395,6 +3390,7 @@ if (route.plane === "task") {
         if (mediaCards.length > 0 && isImageCaptionEnabled()) {
           try {
             await captionMediaCards(mediaCards, {
+              actorId,
               voice: { userText: input.goal, replyText: finalText },
             });
           } catch (err) {

@@ -97,12 +97,29 @@ class MediaDiskCache {
         !(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
       return null;
     }
-    final File? file = _resolved[_stableOf(trimmed)];
-    if (file == null) return null;
-    try {
-      if (file.existsSync() && file.lengthSync() > 0) return file;
-    } catch (_) {}
-    _resolved.remove(_stableOf(trimmed));
+    final String stable = _stableOf(trimmed);
+    final File? file = _resolved[stable];
+    if (file != null) {
+      try {
+        if (file.existsSync() && file.lengthSync() > 0) return file;
+      } catch (_) {}
+      _resolved.remove(stable);
+    }
+    // 2026-12-13：同步磁盘探测——预热已完成落盘、但[_resolved]尚未记录时
+    // （预热走的是另一实例/进程重启/刚 warm 完同帧挂载卡片），_resolved 查不到，
+    // 首帧仍闪一个 waiting。既然字节已在磁盘，直接同步命中回填内存表，首帧直出。
+    // 目录未就绪（首次冷启动）时 _cacheDir 为 null，退回异步路径，不影响正确性。
+    final Directory? dir = _cacheDir;
+    if (dir != null) {
+      try {
+        final File cached =
+            File("${dir.path}${Platform.pathSeparator}${keyFor(trimmed)}");
+        if (cached.existsSync() && cached.lengthSync() > 0) {
+          _resolved[stable] = cached;
+          return cached;
+        }
+      } catch (_) {}
+    }
     return null;
   }
 

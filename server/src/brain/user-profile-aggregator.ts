@@ -29,10 +29,10 @@ import type { ClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { groundUnifiedExtraction } from "../agentic-memory/claim-grounding.js";
 import { contentRevision } from "../agentic-memory/claim-metadata.js";
 
-import OpenAI from "openai";
+import type OpenAI from "openai";
 
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../external-model/resolve-provider.js";
-import { getModelForTask, TaskTier } from "../config/model-routing.js";
+import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 import {
   UserProfileStore,
   isNoisyProfileLine,
@@ -58,8 +58,6 @@ export interface ProfileAggregatorConfig {
   extractEnabled: boolean;
   /** 抽取 token 闸：仅高信号/个人陈述轮跑抽取（统一抽取关闭时的回退路径） */
   extractPrescreen: boolean;
-  /** 每轮抽取使用的模型 */
-  extractModel: string;
 }
 
 function envFlag(raw: string | undefined, fallback: boolean): boolean {
@@ -68,13 +66,11 @@ function envFlag(raw: string | undefined, fallback: boolean): boolean {
 }
 
 export function loadProfileAggregatorConfig(): ProfileAggregatorConfig {
-  // 抽取默认走 MINI 档（默认跟随主模型，MODEL_MINI env 可统一切小模型）
-  const miniModel = getModelForTask(TaskTier.MINI) || resolvePrimaryLlmClientConfig()?.model || "deepseek-chat";
+  // 模型不在这里定：抽取时按账号绑定解析（unified-llm），不再有平台模型兜底。
   return {
     enabled: envFlag(process.env.MEMORY_PROFILE_AGGREGATOR_ENABLED, true),
     extractEnabled: envFlag(process.env.MEMORY_PROFILE_EXTRACT_ENABLED, true),
     extractPrescreen: envFlag(process.env.MEMORY_PROFILE_EXTRACT_PRESCREEN, true),
-    extractModel: process.env.MEMORY_PROFILE_EXTRACT_MODEL?.trim() || miniModel,
   };
 }
 
@@ -364,26 +360,16 @@ export interface ProfileUpdateResult {
 export class UserProfileAggregator {
   private readonly store = new UserProfileStore();
   private readonly config: ProfileAggregatorConfig;
-  private readonly client: OpenAI | null;
 
   /** actorId → 画像写操作串行链已移至 profile-write-commit（跨实例共享） */
 
-  constructor(config?: Partial<ProfileAggregatorConfig>, apiKey?: string) {
+  constructor(config?: Partial<ProfileAggregatorConfig>) {
     this.config = { ...loadProfileAggregatorConfig(), ...config };
-    const llm = resolvePrimaryLlmClientConfig();
-    const key = apiKey?.trim() || llm?.apiKey?.trim() || process.env.OPENAI_API_KEY?.trim();
-    this.client = key
-      ? new OpenAI(
-          llm?.baseURL?.trim()
-            ? { apiKey: key, baseURL: llm.baseURL.trim(), maxRetries: 1 }
-            : { apiKey: key, maxRetries: 1 },
-        )
-      : null;
   }
 
-  /** 是否实际承担画像事实写入（有 LLM key 且抽取开关开启） */
+  /** 是否承担画像事实写入（开关开启；模型按 actor 在调用时解析） */
   get canExtract(): boolean {
-    return this.client !== null && this.config.enabled && this.config.extractEnabled;
+    return this.config.enabled && this.config.extractEnabled;
   }
 
   /**
@@ -581,13 +567,15 @@ export class UserProfileAggregator {
   /* ── 每轮 LLM 抽取：决策 → 确定性落位 → 写后校验 ── */
 
   async extractAndApply(actorId: string, userText: string, assistantText: string): Promise<boolean> {
-    if (!this.config.enabled || !this.config.extractEnabled || !this.client) return false;
-    const client = this.client;
+    if (!this.config.enabled || !this.config.extractEnabled) return false;
+    const resolved = unifiedLlmClient(actorId);
+    if (!resolved) return false;
+    const { client, config: llmConfig } = resolved;
     return this.runSerialized(actorId, async () => {
       const currentProfile = await this.store.read(actorId);
       const messages = buildExtractMessages(currentProfile, userText, assistantText);
       const response = await client.chat.completions.create({
-        model: this.config.extractModel,
+        model: llmConfig.model,
         temperature: 0,
         max_tokens: 600,
         response_format: { type: "json_object" },
@@ -601,7 +589,7 @@ export class UserProfileAggregator {
           stage: "user_profile_extract",
           inputChars: JSON.stringify(messages).length,
           outputChars: content.length,
-          model: this.config.extractModel,
+          model: llmConfig.model,
           actorId,
           // P1-3（2026-09-29）：非流式调用天然带 usage——真值进审计/预算闸，
           // 不再按字符估算虚高 ~1.8 倍记账

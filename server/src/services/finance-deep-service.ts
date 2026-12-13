@@ -189,6 +189,7 @@ export class FinanceDeepService {
   private readonly dirty = new Set<string>();
   /** 防抖定时器 */
   private persistTimer: NodeJS.Timeout | null = null;
+  private transactionHandler: ((actorId: string, added: FinanceTransaction[]) => void | Promise<void>) | null = null;
 
   /**
    * @param dataRoot 账本数据根目录
@@ -307,6 +308,7 @@ export class FinanceDeepService {
   async importTransactions(actorId: string, items: FinanceTransaction[]): Promise<number> {
     const store = this.getStore(actorId);
     let added = 0;
+    const addedItems: FinanceTransaction[] = [];
     for (const item of items) {
       if (typeof item.amount !== "number" || !Number.isFinite(item.amount)) continue;
       const tx: FinanceTransaction = {
@@ -320,14 +322,38 @@ export class FinanceDeepService {
         ...(typeof item.source === "string" && item.source ? { source: item.source } : {}),
       };
       store.transactions.push(tx);
+      addedItems.push(tx);
       added += 1;
     }
-    // 单 actor 上限 50_000 条（年度账本也不至于这么多）
+    // 单 actor 上限 50_000 条（年度账单也不至于这么多）
     if (store.transactions.length > 50_000) {
       store.transactions.splice(0, store.transactions.length - 50_000);
     }
-    if (added > 0) this.schedulePersist(actorId);
+    if (added > 0) {
+      this.schedulePersist(actorId);
+      this.emitTransactions(actorId, addedItems);
+    }
     return added;
+  }
+
+  /**
+   * 订阅扣款回写的变更钩子（事件驱动）：`importTransactions` 是财务账本唯一的写入口
+   * （支付通知、账单邮件、自动拉账单、对话记账、账单管理都汇到这里），所以只需要在
+   * 这里发一次事件，下游（订阅台账匹配规律扣款、推进续费日）就能在扣款入账的当下被触发，
+   * 不必自己起定时器轮询账本。处理器里的异常只记日志，不能反过来让记账失败。
+   */
+  setTransactionHandler(handler: (actorId: string, added: FinanceTransaction[]) => void | Promise<void>): void {
+    this.transactionHandler = handler;
+  }
+
+  private emitTransactions(actorId: string, added: FinanceTransaction[]): void {
+    const handler = this.transactionHandler;
+    if (!handler) return;
+    void Promise.resolve()
+      .then(() => handler(actorId, added))
+      .catch((error) => {
+        console.error("[FinanceDeep] transaction handler failed:", error);
+      });
   }
 
   /**

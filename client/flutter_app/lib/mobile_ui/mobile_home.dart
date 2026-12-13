@@ -821,6 +821,8 @@ class MobileHomePageState extends State<MobileHomePage>
           key: _dynamicsKey,
           // 前台可见判定：空闲静默刷新只在本 tab 真正显示时执行。
           isActive: () => _tabIndex == WidgetNav.tabDynamics,
+          // 订阅页「跟助手说一句」：订阅靠对话登记，跳回对话 tab 交代
+          onGoToChat: () => goToTab(WidgetNav.tabChat),
         );
       // 【目标页暂隐藏 2026-12-12】恢复时在此处（tabDynamics 与 tabLibrary 之间）补回：
       // case WidgetNav.tabGoal:

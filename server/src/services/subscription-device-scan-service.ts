@@ -42,6 +42,14 @@ export interface SubscriptionDevicePhoneBridge {
 
 /** 订阅台账最小面（只需确认/更新）。 */
 export interface SubscriptionDeviceLedger {
+  /**
+   * 自动发现落「疑似订阅」（2026-12-13）：后台扫描不经用户过目，只写 candidate，
+   * 用户在订阅页确认后才计入台账。未实现时退回 confirmSubscription（旧台账兼容）。
+   */
+  recordDiscoveredCandidate?(
+    actorId: string,
+    input: SubscriptionConfirmInput,
+  ): Promise<SubscriptionRecord | null>;
   confirmSubscription(
     actorId: string,
     input: SubscriptionConfirmInput,
@@ -302,17 +310,22 @@ export class SubscriptionDeviceScanService {
   ): Promise<SubscriptionRecord | null> {
     const nextRenewalDate = addDays(extraction.chargedAt, extraction.periodDays) ?? undefined;
     // skipLedger：商户被用户删过 → 只记账单流水，不重建订阅记录
+    const input: SubscriptionConfirmInput = {
+      merchant: extraction.merchant,
+      amount: extraction.amount,
+      periodDays: extraction.periodDays,
+      source: "phone",
+      lastChargedAt: extraction.chargedAt,
+      ...(nextRenewalDate ? { nextRenewalDate } : {}),
+      note: `手机短信自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
+    };
+    // 后台自动发现只记「疑似」，等用户在订阅页确认（2026-12-13）；
+    // 台账没实现新口径时退回原来的直接确认。
     const record = skipLedger
       ? null
-      : await this.deps.subscriptions.confirmSubscription(actorId, {
-          merchant: extraction.merchant,
-          amount: extraction.amount,
-          periodDays: extraction.periodDays,
-          source: "phone",
-          lastChargedAt: extraction.chargedAt,
-          ...(nextRenewalDate ? { nextRenewalDate } : {}),
-          note: `手机短信自动识别${extraction.currency ? ` · ${extraction.currency}` : ""}`,
-        });
+      : this.deps.subscriptions.recordDiscoveredCandidate
+        ? await this.deps.subscriptions.recordDiscoveredCandidate(actorId, input)
+        : await this.deps.subscriptions.confirmSubscription(actorId, input);
     this.deps.ledger.add({
       category: "bill",
       source: "sms",

@@ -101,7 +101,7 @@ export class ImageGenerationService {
     } = {},
   ): Promise<{ ok: true; imageUrl: string; model: string; seed?: number; revisedPrompt?: string } | { ok: false; error: string }> {
     if (!this.isEnabled()) {
-      return { ok: false, error: "图像生成未配置：服务端需 OPENAI_API_KEY（OpenAI 兼容 images 接口）" };
+      return { ok: false, error: "图像生成不可用：当前无可用图像 provider" };
     }
     if (!prompt.trim()) {
       return { ok: false, error: "prompt 不能为空" };
@@ -113,6 +113,7 @@ export class ImageGenerationService {
       try {
         const result: ImageGenerationResult = await provider.generate({
           prompt,
+          actorId,
           model: options.model,
           imageSize: options.imageSize,
           batchSize: options.batchSize ?? 1,

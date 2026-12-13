@@ -107,6 +107,9 @@ const ESSENTIAL_KINDS = new Set<string>([
   "monthly_report",
   "weather_brief",
   "weather_alert",
+  // 快递状态（2026-12-13）：派送中/入柜/签收是用户等着的时效信息，到手就得说，
+  // 不能被「今天聊够了」压到明天。每个状态只推一次（dedupKey 带 actorId 与状态）。
+  "parcel_status",
 ]);
 
 const ESSENTIAL_SOURCES = new Set<string>([

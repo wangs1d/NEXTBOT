@@ -2,10 +2,9 @@ import type { FastifyInstance } from "fastify";
 import OpenAI from "openai";
 
 import {
-  resolvePrimaryLlmClientConfig,
   bypassChatRequestExtras,
 } from "../../external-model/resolve-provider.js";
-import { modelSupportsVision } from "../../external-model/vision-support.js";
+import { unifiedLlmClientForSession } from "../../external-model/unified-llm.js";
 import { auditChatCompletion } from "../../services/llm-token-audit.js";
 
 /**
@@ -72,62 +71,65 @@ export function parsePresenceVerdict(raw: string): boolean | null {
 /** 视觉模型不可用（未配置/不支持视觉）——与调用异常区分开供客户端归因 */
 class VisionUnavailableError extends Error {}
 
-/** 默认 VLM 调用器：主对话模型（支持视觉时）单次调用 */
-async function defaultVlmCaller(image: {
-  base64: string;
-  mimeType: string;
-}): Promise<string> {
-  const cfg = resolvePrimaryLlmClientConfig();
-  if (!cfg || !cfg.model || !modelSupportsVision(cfg.model)) {
-    throw new VisionUnavailableError();
-  }
-  const client = new OpenAI({
-    apiKey: cfg.apiKey,
-    baseURL: cfg.baseURL,
-    timeout: DETECT_TIMEOUT_MS,
-    maxRetries: 0,
-  });
-  const resp = await client.chat.completions.create({
-    model: cfg.model,
-    messages: [
-      { role: "system", content: PRESENCE_SYSTEM_PROMPT },
-      {
-        role: "user",
-        content: [
-          { type: "text", text: "判断这张摄像头画面里是否有人坐在电脑前。" },
-          {
-            type: "image_url",
-            image_url: { url: `data:${image.mimeType};base64,${image.base64}` },
-          },
-        ],
-      },
-    ],
-    temperature: 0,
-    ...bypassChatRequestExtras(),
-  });
-  // 视觉类只计文本规模：base64 图片无法按字符折算 token，且避免二次拼接大字符串
-  auditChatCompletion({
-    stage: "vision_presence",
-    messages: [
-      { role: "system", content: PRESENCE_SYSTEM_PROMPT },
-      { role: "user", content: [{ type: "text", text: "判断这张摄像头画面里是否有人坐在电脑前。" }] },
-    ],
-    completion: resp,
-    model: cfg.model,
-  });
-  return (resp.choices?.[0]?.message?.content ?? "").trim();
+/** 默认 VLM 调用器：按会话归属账号解析模型（支持视觉时）单次调用 */
+function makeDefaultVlmCaller(
+  sessionId?: string,
+): (image: { base64: string; mimeType: string }) => Promise<string> {
+  return async (image) => {
+    const resolved = unifiedLlmClientForSession(sessionId);
+    if (!resolved || !resolved.config.model || !resolved.config.visionSupported) {
+      throw new VisionUnavailableError();
+    }
+    const cfg = resolved.config;
+    const client = new OpenAI({
+      apiKey: cfg.apiKey,
+      baseURL: cfg.baseURL,
+      timeout: DETECT_TIMEOUT_MS,
+      maxRetries: 0,
+    });
+    const resp = await client.chat.completions.create({
+      model: cfg.model,
+      messages: [
+        { role: "system", content: PRESENCE_SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "判断这张摄像头画面里是否有人坐在电脑前。" },
+            {
+              type: "image_url",
+              image_url: { url: `data:${image.mimeType};base64,${image.base64}` },
+            },
+          ],
+        },
+      ],
+      temperature: 0,
+      ...bypassChatRequestExtras(),
+    });
+    // 视觉类只计文本规模：base64 图片无法按字符折算 token，且避免二次拼接大字符串
+    auditChatCompletion({
+      stage: "vision_presence",
+      messages: [
+        { role: "system", content: PRESENCE_SYSTEM_PROMPT },
+        { role: "user", content: [{ type: "text", text: "判断这张摄像头画面里是否有人坐在电脑前。" }] },
+      ],
+      completion: resp,
+      model: cfg.model,
+    });
+    return (resp.choices?.[0]?.message?.content ?? "").trim();
+  };
 }
 
 /**
  * 摄像头帧在座判定。
- * `callVlm` 可注入替身（测试）；默认走主对话视觉模型。
+ * `callVlm` 可注入替身（测试）；默认按 sessionId 解析账号绑定视觉模型。
  */
 export async function detectPersonAtDesk(
   input: {
     imageBase64: string;
     mimeType?: string;
+    sessionId?: string;
   },
-  callVlm: (image: { base64: string; mimeType: string }) => Promise<string> = defaultVlmCaller,
+  callVlm?: (image: { base64: string; mimeType: string }) => Promise<string>,
 ): Promise<PresenceVerdict> {
   const imageBase64 = (input.imageBase64 ?? "").trim();
   if (!imageBase64) {
@@ -141,7 +143,8 @@ export async function detectPersonAtDesk(
     : "image/jpeg";
 
   try {
-    const raw = await callVlm({ base64: imageBase64, mimeType });
+    const caller = callVlm ?? makeDefaultVlmCaller(input.sessionId);
+    const raw = await caller({ base64: imageBase64, mimeType });
     const present = parsePresenceVerdict(raw);
     if (present === null) {
       return { ok: false, reason: "unparsable_verdict" };
@@ -171,6 +174,7 @@ export function registerPresenceDetectRoutes(app: FastifyInstance): void {
     const verdict = await detectPersonAtDesk({
       imageBase64: body.imageBase64,
       mimeType: body.mimeType,
+      sessionId: body.sessionId,
     });
     if (!verdict.ok) {
       // 无法判定（未配置视觉模型/调用失败）→ 200 + ok:false，客户端失败放行

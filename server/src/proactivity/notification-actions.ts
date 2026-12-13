@@ -46,6 +46,10 @@ export const NOTIFY_ACTION = {
   scheduleComplete: "schedule.complete",
   /** 日程推迟 → ScheduleTaskService.snoozeTask */
   scheduleSnooze: "schedule.snooze",
+  /** 继续订阅 → 这一期不再问（只记正反馈） */
+  subscriptionKeep: "subscription.keep",
+  /** 取消自动续费 → SubscriptionAuditService.cancelSubscription（台账回写） */
+  subscriptionCancel: "subscription.cancel",
   // ── 「回复」闭环（2026-11-29 §4.3）：通知栏里直接回一句话，不打断手里的事 ──
   /** 内联输入框回复 → 落成主会话一个 user turn（source=notification_reply）+ 触发一轮 agent */
   chatReply: "chat.reply",
@@ -154,6 +158,16 @@ export function classifyNotifyRisk(p: ProactiveProposal): ActionRisk {
 export const CHAT_REPLY_ROLE = "chat_reply";
 
 /**
+ * 提案带上来的快递卡里的运单号（快递状态推送用）。
+ * 卡形状见 services/parcel-tracking/parcel-card.ts：`extra.parcels[0].trackingNo`。
+ */
+function parcelTrackingNoOf(p: ProactiveProposal): string | null {
+  const card = p.card as { extra?: { parcels?: Array<{ trackingNo?: unknown }> } } | undefined;
+  const no = card?.extra?.parcels?.[0]?.trackingNo;
+  return typeof no === "string" && no.trim() ? no.trim() : null;
+}
+
+/**
  * 把提案自带的语义选项映射成真动作。每个 `action` 都对应 notification-action-executors
  * 里已注册的执行器——文案可以随内容变，背后干的活始终是那一套真接口。
  */
@@ -192,8 +206,19 @@ function optionToAction(p: ProactiveProposal, opt: ProposalNotifyOption): Action
       return { actionId: NOTIFY_ACTION.decline, label: opt.label, kind, payload: basePayload };
     // 领域动作：没有 ref 就不知道改哪条业务记录 → 丢弃（不放一个按了没用的按钮）
     case "parcel_picked":
-      return opt.ref
-        ? { actionId: NOTIFY_ACTION.parcelPicked, label: opt.label, kind, payload: { ...basePayload, ref: opt.ref } }
+      // 快递追踪（2026-12-13）：正文/标题里带着运单号，执行器据它同时把追踪记录
+      // 标成已取件（old 台账条目 id 继续走 ref）。没有 ref 的老链路照旧能划台账。
+      return opt.ref || p.card
+        ? {
+            actionId: NOTIFY_ACTION.parcelPicked,
+            label: opt.label,
+            kind,
+            payload: {
+              ...basePayload,
+              ...(opt.ref ? { ref: opt.ref } : {}),
+              ...(parcelTrackingNoOf(p) ? { trackingNo: parcelTrackingNoOf(p) } : {}),
+            },
+          }
         : null;
     case "bill_settled":
       return opt.ref
@@ -211,6 +236,14 @@ function optionToAction(p: ProactiveProposal, opt: ProposalNotifyOption): Action
             kind,
             payload: { ...basePayload, ref: opt.ref, delayMs: opt.delayMs ?? DEFAULT_SCHEDULE_SNOOZE_MS },
           }
+        : null;
+    case "subscription_keep":
+      return opt.ref
+        ? { actionId: NOTIFY_ACTION.subscriptionKeep, label: opt.label, kind, payload: { ...basePayload, ref: opt.ref } }
+        : null;
+    case "subscription_cancel":
+      return opt.ref
+        ? { actionId: NOTIFY_ACTION.subscriptionCancel, label: opt.label, kind, payload: { ...basePayload, ref: opt.ref } }
         : null;
     default:
       return null;

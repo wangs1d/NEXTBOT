@@ -189,6 +189,21 @@ Future<void> _longPressDrag(
   await tester.pump(const Duration(seconds: 1));
 }
 
+/// 把某个槽位卡拖到信息流空白处（移出置顶，落到信息流）。
+/// 快递卡暂不放出后 mail/sms 两张卡自动补满两个槽位，想验证「信息流卡 → 槽位」
+/// 的交互时，需要先用它把目标卡放回信息流。
+Future<void> _unpinTopCard(WidgetTester tester, Finder slot) async {
+  final TestGesture gesture = await tester.startGesture(tester.getCenter(slot));
+  await tester.pump(const Duration(milliseconds: 700));
+  final Finder hint = find.text("拖到这里，移出置顶");
+  expect(hint, findsOneWidget);
+  await gesture.moveTo(tester.getCenter(hint));
+  await tester.pump(const Duration(milliseconds: 320));
+  await gesture.up();
+  await tester.pumpAndSettle();
+  await tester.pump(const Duration(seconds: 1));
+}
+
 void main() {
   testWidgets("邮件收束成一张聚合卡，槽位卡面按新→旧平铺最近几封", (WidgetTester tester) async {
     await _pumpDynamics(tester);
@@ -277,31 +292,32 @@ void main() {
     expect(yB, lessThan(yA));
   });
 
-  testWidgets("待取快递自动补左槽，邮件补右槽，账单卡不放出", (WidgetTester tester) async {
+  testWidgets("待取快递自动补左槽，邮件补右槽，账单卡与快递卡都不放出", (WidgetTester tester) async {
     await _pumpDynamics(tester, _richBody());
 
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
     final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
-    // 槽 0：待取件优先级最高，自动补位；
+    // 快递/物流卡暂不放出（_kParcelCardVisible=false，2026-12-13）。
     expect(
       find.descendant(of: slot0, matching: find.text("快递/物流")),
+      findsNothing,
+    );
+    expect(find.text("SF001"), findsNothing);
+    // 槽 0：邮件卡按优先级补位。
+    expect(
+      find.descendant(of: slot0, matching: find.text("邮件")),
       findsOneWidget,
     );
+    // 槽 1：短信卡补位（默认置顶为空时，槽位按优先级自动补两张卡）。
     expect(
-      find.descendant(of: slot0, matching: find.text("SF001")),
+      find.descendant(of: slot1, matching: find.text("短信")),
       findsOneWidget,
     );
-    // 槽 1：邮件卡按优先级补位。
+    // 「航司里程到账提醒」在槽 0 与槽 1 里看到的是同一个 Widget 实例（状态提升到叠加层），
+    // 这里只看它在场，不按槽位归边。
     expect(
-      find.descendant(of: slot1, matching: find.text("邮件")),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: slot1,
-        matching: find.textContaining("航司里程到账提醒"),
-      ),
-      findsOneWidget,
+      find.textContaining("航司里程到账提醒"),
+      findsWidgets,
     );
     // 账单卡暂不放出：卡面金额与卡头都不渲染。
     expect(find.text("¥127"), findsNothing);
@@ -337,75 +353,113 @@ void main() {
     expect(find.text("账单明细（点一条改类目）"), findsOneWidget);
   }, skip: true);
 
-  testWidgets("浏览态长按短信卡拖入左槽，被顶掉的快递卡回落信息流", (WidgetTester tester) async {
+  testWidgets("浏览态长按短信卡拖入左槽，被顶掉的邮件卡回落信息流", (WidgetTester tester) async {
     await _pumpDynamics(tester, _richBody());
 
-    // 初始：槽 0 快递、槽 1 邮件；信息流里的短信卡拖入槽 0。
+    // 快递卡暂不放出：mail/sms 自动补满两个槽位。先把短信卡移出置顶落回信息流，
+    // 才能验证「信息流短信卡 → 槽 0」以及「被顶掉的邮件卡回落信息流」。
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
+    final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
+    await _unpinTopCard(tester, slot1);
+    expect(find.text("短信 · 1 条要事"), findsOneWidget);
     await _longPressDrag(
       tester,
       tester.getCenter(find.text("短信 · 1 条要事")),
       tester.getCenter(slot0),
     );
 
-    // 槽 0 变成短信卡；被顶掉的快递卡进入信息流（卡头带待取计数）。
+    // 槽 0 变成短信卡；被顶掉的邮件卡进入信息流（卡头带要事计数）。
     expect(
       find.descendant(of: slot0, matching: find.text("短信")),
       findsOneWidget,
     );
     expect(
-      find.descendant(of: slot0, matching: find.text("SF001")),
+      find.descendant(of: slot0, matching: find.textContaining("航司里程到账提醒")),
       findsNothing,
     );
-    expect(find.text("快递/物流 · 1 件待取"), findsOneWidget);
+    expect(find.text("邮件 · 1 封要事"), findsOneWidget);
   });
 
   testWidgets("槽位卡移出置顶排到信息流目标卡前，信息流内可再换序", (WidgetTester tester) async {
     await _pumpDynamics(tester, _richBody());
 
-    // 第一步：信息流短信卡拖入槽 0 → 快递卡被顶掉回落信息流。
+    // 快递卡暂不放出：mail/sms 自动补满两个槽位。先把短信卡移出置顶落回信息流。
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
+    final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
+    await _unpinTopCard(tester, slot1);
+    expect(find.text("短信 · 1 条要事"), findsOneWidget);
+
+    // 第一步：信息流短信卡拖入槽 0 → 邮件卡被顶掉回落信息流。
     await _longPressDrag(
       tester,
       tester.getCenter(find.text("短信 · 1 条要事")),
       tester.getCenter(slot0),
     );
-    // 第二步：槽 0 的短信卡拖到信息流快递卡上 → 移出置顶，插在快递卡前面。
+    // 第二步：槽 0 的短信卡拖到信息流邮件卡上 → 移出置顶，插在邮件卡前面。
     await _longPressDrag(
       tester,
       tester.getCenter(find.text("航班值机提醒")),
-      tester.getCenter(find.text("快递/物流 · 1 件待取")),
+      tester.getCenter(find.text("邮件 · 1 封要事")),
     );
-    // 第三步：两张信息流卡之间拖动换序（快递卡拖到短信卡上）。
+    // 第三步：两张信息流卡之间拖动换序（邮件卡拖到短信卡上）。
     await _longPressDrag(
       tester,
-      tester.getCenter(find.text("快递/物流 · 1 件待取")),
+      tester.getCenter(find.text("邮件 · 1 封要事")),
       tester.getCenter(find.text("航班值机提醒")),
     );
 
     final double ySms = tester.getTopLeft(find.text("航班值机提醒")).dy;
-    final double yParcel = tester.getTopLeft(find.text("快递/物流 · 1 件待取")).dy;
-    expect(yParcel, lessThan(ySms));
+    final double yMail = tester.getTopLeft(find.text("邮件 · 1 封要事")).dy;
+    expect(yMail, lessThan(ySms));
   });
 
   testWidgets("顶部两张槽位卡可直接长按拖动互换", (WidgetTester tester) async {
-    await _pumpDynamics(tester, _richBody());
-
-    // 初始：槽 0 快递、槽 1 邮件；把快递卡拖到槽 1 → 两卡互换。
-    final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
-    final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
-    await _longPressDrag(
+    // 2026-12-13 起快递卡不放出（_kParcelCardVisible=false）：两个槽位各补一张卡时，
+    // 槽 0/槽 1 分别承载「邮件（3 封）」「邮件（1 封）」，本用例验证两者可直接互换。
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    Map<String, dynamic> mailOnly(List<Map<String, dynamic>> mails) => <String, dynamic>{
+          "ok": true,
+          "bills": <String, dynamic>{"count": 0, "totalAmount": 0, "recent": <dynamic>[]},
+          "monthly": null,
+          "parcels": <String, dynamic>{"recent": <dynamic>[]},
+          "mail": <String, dynamic>{"recent": mails},
+          // 短信卡：比 \(now) 稍旧，槽 0 归邮件、槽 1 归短信
+          "sms": <String, dynamic>{
+            "recent": <Map<String, dynamic>>[
+              <String, dynamic>{"title": "航班值机提醒", "text": "值机摘要", "at": now - 60000},
+            ],
+          },
+        };
+    await _pumpDynamics(
       tester,
-      tester.getCenter(find.text("顺丰速运 · 已到驿站")),
-      tester.getCenter(slot1),
+      mailOnly(<Map<String, dynamic>>[
+        <String, dynamic>{"title": "邮件A 最新", "text": "摘要A", "at": now},
+      ]),
     );
 
+    final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
+    final Finder slot1 = find.byKey(const ValueKey<String>("dynamics-slot-1"));
+    // 初始：槽 0 邮件、槽 1 短信。
     expect(
-      find.descendant(of: slot1, matching: find.text("SF001")),
+      find.descendant(of: slot0, matching: find.text("邮件")),
       findsOneWidget,
     );
     expect(
-      find.descendant(of: slot0, matching: find.textContaining("航司里程到账提醒")),
+      find.descendant(of: slot1, matching: find.text("短信")),
+      findsOneWidget,
+    );
+    // 把槽 0 的邮件卡拖到槽 1 → 两卡互换。
+    await _longPressDrag(
+      tester,
+      tester.getCenter(slot0),
+      tester.getCenter(slot1),
+    );
+    expect(
+      find.descendant(of: slot1, matching: find.text("邮件")),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: slot0, matching: find.text("短信")),
       findsOneWidget,
     );
   });
@@ -469,20 +523,17 @@ void main() {
       "mail": <String, dynamic>{"recent": <dynamic>[]},
     });
 
+    // 快递卡暂不放出（_kParcelCardVisible=false，2026-12-13）：已取件的快递
+    // 不会以卡片形式出现在槽位或信息流里，取件码更不该露出来。
+    // 此时没有任何有数据的卡，两个槽位都只剩空态占位。
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
-    // 唯一的快递卡自动补位槽 0（账单卡暂不放出）。
     expect(
       find.descendant(of: slot0, matching: find.text("快递/物流")),
-      findsOneWidget,
+      findsNothing,
     );
-    // 只有一条且已取件 → 卡头不带「件待取」。
-    expect(find.textContaining("件待取"), findsNothing);
-    // 码没有意义了，换成状态说明。
-    expect(
-      find.descendant(of: slot0, matching: find.text("已取件")),
-      findsOneWidget,
-    );
+    expect(find.text("快递/物流 · 1 件待取"), findsNothing);
     expect(find.text("SF999"), findsNothing);
+    expect(find.text("暂无优先事项"), findsWidgets);
   });
 
   testWidgets("待取件排在已取件前面，计数只算未取走的那几件", (WidgetTester tester) async {
@@ -521,14 +572,16 @@ void main() {
       "mail": <String, dynamic>{"recent": <dynamic>[]},
     });
 
-    // 三条快递里有一条已取走：槽位卡副行只说「待取 2 件」，不能把已取的那件也算进去。
-    expect(find.textContaining("待取 2 件"), findsOneWidget);
-    expect(find.textContaining("待取 3 件"), findsNothing);
-    // 快递卡自动补位槽 0；第一页是待取件里最新的那条（已取件的沉到后面）。
+    // 快递卡暂不放出（_kParcelCardVisible=false，2026-12-13）：即使有三条、
+    // 其中有两条待取，动态页上也不再出这张卡、不显示取件码。
+    expect(find.textContaining("待取 2 件"), findsNothing);
+    expect(find.textContaining("快递/物流"), findsNothing);
+    expect(find.text("SF002"), findsNothing);
+    expect(find.text("YT003"), findsNothing);
     final Finder slot0 = find.byKey(const ValueKey<String>("dynamics-slot-0"));
     expect(
-      find.descendant(of: slot0, matching: find.text("SF002")),
-      findsOneWidget,
+      find.descendant(of: slot0, matching: find.text("快递/物流")),
+      findsNothing,
     );
   });
 }

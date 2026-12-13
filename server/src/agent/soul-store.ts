@@ -5,23 +5,27 @@
  *   - 冻结层 = 仓库文档 agent/SOUL.md（唯一来源，人工编辑，本模块只读不写）。
  *     路径优先级 AGENT_SOUL_PATH → <服务根>/agent/SOUL.md（装机随包）→
  *     <服务根>/../agent/SOUL.md（开发态与云端仓库布局）。
- *   - 演化层 = <数据根>/profile/soul/disposition.md，`- 键: 值` 行，周级反思受控更新；
- *     changelog.md 记每次 patch（日期 + 变更 + 首条证据）。
+ *   - 演化层 = <数据根>/profile/soul/actors/<actor>/disposition.md，`- 键: 值` 行，
+ *     周级反思受控更新；changelog.md 记每次 patch（日期 + 变更 + 首条证据）。
+ *     账号隔离（2026-12-13）：一个账号的默契/称呼习惯只进该账号的 prompt；
+ *     旧单人部署的全局文件（profile/soul/disposition.md）只作迁移来源，不再被读写。
  *
  * 出口只有一个：buildPersonaPrompt() 产出单个【人格】块，经 memory.persona 注入稳定层。
  * 除此之外不存在第二个人格源——不写 KV，不走 soul 播种，没有程序生成的规则行。
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-import OpenAI from "openai";
-
 import {
-  resolvePrimaryLlmClientConfig,
-  bypassChatRequestExtras,
-} from "../external-model/resolve-provider.js";
-import { getModelForTask, TaskTier } from "../config/model-routing.js";
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join, dirname } from "node:path";
+
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
+import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
 import { getDataDir } from "../config/data-dir.js";
 import { serverRoot } from "../config/paths.js";
 import { auditChatCompletion } from "../services/llm-token-audit.js";
@@ -37,11 +41,49 @@ const DISPOSITION_SEED = `# 处事层（随互动演化，周级反思受控更�
 
 const DISPOSITION_HEADER = "# 处事层（随互动演化，周级反思受控更新）";
 
-function soulDir(): string {
+/** 单人部署的旧全局桶（profile/soul 根目录）；多账号下不再读写，只作迁移来源。 */
+function legacySoulDir(): string {
   return join(getDataDir(), "profile", "soul");
 }
 
-function resolveSoulDocPath(): string | null {
+/** 账号目录名净化：只留文件名安全字符（邮箱里的 @ 保留，便于肉眼辨认）。 */
+function soulActorSlug(actorId: string): string {
+  return actorId
+    .trim()
+    .replace(/[^a-zA-Z0-9@._-]/g, "_")
+    .slice(0, 120);
+}
+
+/**
+ * 处事层目录（2026-12-13 账号隔离）：
+ * - 带 actorId → profile/soul/actors/<actor>/（该账号独有，身份记忆不得跨账号）
+ * - 不带 actorId → 匿名桶 actors/_no_actor/（脚本/单租户兜底，同样不落全局桶）
+ *
+ * 全局桶 profile/soul 根目录自这次改造后只作迁移来源，任何读写都必须落在
+ * 某个账号桶里——省掉 actorId 不再等于「所有人共用一份」。
+ */
+function soulDir(actorId?: string): string {
+  const raw = (actorId ?? "").trim();
+  return join(legacySoulDir(), "actors", raw ? soulActorSlug(raw) : "_no_actor");
+}
+
+/** 允许从旧全局桶继承处事层的账号（迁移用；多账号部署必须显式配置，绝不猜）。 */
+function legacySoulOwners(): Set<string> {
+  return new Set(
+    (process.env.SOUL_LEGACY_OWNER ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+/**
+ * 冻结层 SOUL.md 的解析（2026-12-13 账号隔离）：
+ *   1) 账号自己的副本 profile/soul/actors/<actor>/SOUL.md（用户改过就只看这一份）
+ *   2) 随包模板 server/agent/SOUL.md / 仓库 agent/SOUL.md（只读默认，不含账号数据）
+ * 模板只提供出厂人格，不是账号差异源；改过人格的账号才产生自己的副本。
+ */
+function soulDocTemplatePath(): string | null {
   const candidates = [
     process.env.AGENT_SOUL_PATH?.trim(),
     join(serverRoot(), "agent", "SOUL.md"),
@@ -53,11 +95,49 @@ function resolveSoulDocPath(): string | null {
   return null;
 }
 
-function ensureSeed(): void {
-  const dir = soulDir();
+/** 账号自己的冻结层副本路径；缺省 actorId 落匿名桶，绝不动随包模板。 */
+function actorSoulDocPath(actorId?: string): string {
+  return join(soulDir(actorId), "SOUL.md");
+}
+
+/** 真实可读的人格正文：账号副本优先，其次只读模板；都没有返回 null。 */
+function resolveSoulDocPath(actorId?: string): string | null {
+  const own = actorSoulDocPath(actorId);
+  if (own && existsSync(own)) return own;
+  return soulDocTemplatePath();
+}
+
+/** 首次改写前把模板落成账号自己的副本（已有副本原样保留；缺省 actorId 落匿名桶）。 */
+function ensureActorSoulDoc(actorId?: string): string | null {
+  const own = actorSoulDocPath(actorId);
+  if (existsSync(own)) return own;
+  const template = soulDocTemplatePath();
+  if (!template) return null;
+  try {
+    mkdirSync(dirname(own), { recursive: true });
+    copyFileSync(template, own);
+    return own;
+  } catch {
+    return null;
+  }
+}
+
+function ensureSeed(actorId?: string): void {
+  const dir = soulDir(actorId);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const dispositionPath = join(dir, DISPOSITION_FILE);
-  if (!existsSync(dispositionPath)) writeFileSync(dispositionPath, DISPOSITION_SEED, "utf8");
+  if (!existsSync(dispositionPath)) {
+    // 迁移来源：只有显式登记的旧账号能从全局桶继承，其余一律从种子开始。
+    const legacyPath = join(legacySoulDir(), DISPOSITION_FILE);
+    const actor = (actorId ?? "").trim();
+    if (actor && legacySoulOwners().has(actor) && existsSync(legacyPath)) {
+      copyFileSync(legacyPath, dispositionPath);
+      const legacyLog = join(legacySoulDir(), CHANGELOG_FILE);
+      if (existsSync(legacyLog)) copyFileSync(legacyLog, join(dir, CHANGELOG_FILE));
+    } else {
+      writeFileSync(dispositionPath, DISPOSITION_SEED, "utf8");
+    }
+  }
 }
 
 /** 处事层条目：`- 键: 值` 行（≤12 字键） */
@@ -82,10 +162,10 @@ function renderDisposition(entries: DispositionEntry[]): string {
  * 与 buildPersonaPrompt 用同一份文件、同一套解析——**不新增第二个人格源**，
  * 这里只是把演化层原文露出来给人看。
  */
-export function readDispositionEntries(): DispositionEntry[] {
+export function readDispositionEntries(actorId?: string): DispositionEntry[] {
   try {
-    ensureSeed();
-    return parseDisposition(readFileSync(join(soulDir(), DISPOSITION_FILE), "utf8"));
+    ensureSeed(actorId);
+    return parseDisposition(readFileSync(join(soulDir(actorId), DISPOSITION_FILE), "utf8"));
   } catch {
     return [];
   }
@@ -103,13 +183,14 @@ export function readDispositionEntries(): DispositionEntry[] {
 export function upsertDispositionEntry(
   key: string,
   value: string,
+  actorId?: string,
 ): DispositionEntry[] | null {
   const k = key.trim();
   const v = value.trim().replace(/\s+/g, " ");
   if (!k || k.length > MAX_KEY_LEN) return null;
   if (!v || v.length > MAX_VALUE_LEN) return null;
-  ensureSeed();
-  const entries = readDispositionEntries();
+  ensureSeed(actorId);
+  const entries = readDispositionEntries(actorId);
   const idx = entries.findIndex((e) => e.key === k);
   if (idx >= 0) {
     entries[idx] = { key: k, value: v };
@@ -118,7 +199,7 @@ export function upsertDispositionEntry(
     entries.push({ key: k, value: v });
   }
   writeFileSync(
-    join(soulDir(), DISPOSITION_FILE),
+    join(soulDir(actorId), DISPOSITION_FILE),
     `${DISPOSITION_HEADER}\n\n${renderDisposition(entries)}\n`,
     "utf8",
   );
@@ -140,8 +221,8 @@ export type SoulDoc = { title: string; sections: SoulDocSection[] };
 const SOUL_LINE_MAX = 200;
 
 /** SOUL.md → `{title, sections:[{heading, lines}]}`；文件不存在返回 null。 */
-export function readSoulDoc(): SoulDoc | null {
-  const path = resolveSoulDocPath();
+export function readSoulDoc(actorId?: string): SoulDoc | null {
+  const path = resolveSoulDocPath(actorId);
   if (!path) return null;
   let raw: string;
   try {
@@ -180,8 +261,9 @@ export function updateSoulDocLine(
   sectionIndex: number,
   lineIndex: number,
   text: string,
+  actorId?: string,
 ): boolean {
-  const path = resolveSoulDocPath();
+  const path = ensureActorSoulDoc(actorId);
   if (!path) return false;
   const v = text.trim().replace(/\s+/g, " ");
   if (!v || v.length > SOUL_LINE_MAX) return false;
@@ -258,6 +340,8 @@ function truncateAtBoundary(value: string, max: number): string {
 }
 
 export type PersonaPromptInput = {
+  /** 哪个账号的人格（账号隔离：处事层/演化日志一律按 actor 分文件） */
+  actorId?: string;
   /** 用户指定的称呼（学到的画像事实），缺省不写称呼行 */
   userAlias?: string;
   /** 名字自我认知行（agent-identity.buildIdentityNameLine），缺省不写 */
@@ -275,23 +359,26 @@ let personaCache: { key: string; text: string } | null = null;
 /**
  * 唯一的【人格】块：名字自我认知 + 冻结层正文 + 称呼行 + 演化层几条默契。
  * 冻结层正文里的 {{AGENT_NAME}} 按用户起的名字替换（缺省回落产品名）。
+ * 演化层按 actor 分文件（2026-12-13 账号隔离：一个账号的默契/称呼习惯
+ * 绝不能被另一个账号的 prompt 读到）。
  * 全空返回空串（零注入）。mtime 为缓存键，文件一动即重算。
  */
 export function buildPersonaPrompt(input: PersonaPromptInput = {}): string {
-  const soulPath = resolveSoulDocPath();
+  const actorId = input.actorId?.trim() || undefined;
+  const soulPath = resolveSoulDocPath(actorId);
   let soulStamp = 0;
   let dispositionStamp = 0;
   try {
-    ensureSeed();
+    ensureSeed(actorId);
     if (soulPath) soulStamp = statSync(soulPath).mtimeMs;
-    dispositionStamp = statSync(join(soulDir(), DISPOSITION_FILE)).mtimeMs;
+    dispositionStamp = statSync(join(soulDir(actorId), DISPOSITION_FILE)).mtimeMs;
   } catch {
     return "";
   }
   const alias = input.userAlias?.trim() ?? "";
   const identityLine = input.identityLine?.trim() ?? "";
   const selfName = input.selfName?.trim() || DEFAULT_SELF_NAME;
-  const cacheKey = `${soulStamp}|${dispositionStamp}|${alias}|${identityLine}|${selfName}`;
+  const cacheKey = `${actorId ?? ""}|${soulStamp}|${dispositionStamp}|${alias}|${identityLine}|${selfName}`;
   if (personaCache?.key === cacheKey) return personaCache.text;
 
   const sections: string[] = [];
@@ -307,7 +394,7 @@ export function buildPersonaPrompt(input: PersonaPromptInput = {}): string {
   }
   if (alias) sections.push(`对方是你的用户，称呼「${alias}」。`);
   try {
-    const entries = parseDisposition(readFileSync(join(soulDir(), DISPOSITION_FILE), "utf8"))
+    const entries = parseDisposition(readFileSync(join(soulDir(actorId), DISPOSITION_FILE), "utf8"))
       .map((e) => ({ key: e.key, value: truncateAtBoundary(e.value, PROMPT_DISPOSITION_MAX_VALUE_CHARS) }))
       .filter((e) => e.value)
       .slice(0, PROMPT_DISPOSITION_MAX_ENTRIES);
@@ -335,9 +422,9 @@ const MAX_KEY_LEN = 12;
 const MAX_VALUE_LEN = 60;
 const MAX_TRANSCRIPT_CHARS = 4000;
 
-function readChangelogLastDate(): string | null {
+function readChangelogLastDate(actorId?: string): string | null {
   try {
-    const raw = readFileSync(join(soulDir(), CHANGELOG_FILE), "utf8").trim();
+    const raw = readFileSync(join(soulDir(actorId), CHANGELOG_FILE), "utf8").trim();
     const last = raw.split("\n").filter(Boolean).pop() ?? "";
     return /^- (\d{4}-\d{2}-\d{2})/.exec(last)?.[1] ?? null;
   } catch {
@@ -357,19 +444,25 @@ function daysSince(dateStr: string, now: Date): number {
  * 冻结层只读——反思流程永不触碰 SOUL.md。
  */
 export async function maybeRunSoulReflection(input: {
+  /** 本次反思的账号（账号隔离：只读写该账号自己的处事层与演化日志） */
+  actorId?: string;
   transcript: string;
   now?: Date;
 }): Promise<{ applied: boolean; reason: string }> {
+  const actorId = input.actorId?.trim() || undefined;
   const now = input.now ?? new Date();
-  const lastDate = readChangelogLastDate();
+  const lastDate = readChangelogLastDate(actorId);
   if (lastDate && daysSince(lastDate, now) < REFLECTION_INTERVAL_DAYS) {
     return { applied: false, reason: "cooldown" };
   }
-  const llm = resolvePrimaryLlmClientConfig();
-  if (!llm || !input.transcript?.trim()) return { applied: false, reason: "no-llm-or-transcript" };
+  // 统一模型调用层：用该账号自己绑定的模型做周级反思（平台不兜底模型）。
+  const resolved = unifiedLlmClient(actorId);
+  if (!resolved || !input.transcript?.trim()) {
+    return { applied: false, reason: "no-llm-or-transcript" };
+  }
 
-  ensureSeed();
-  const dir = soulDir();
+  ensureSeed(actorId);
+  const dir = soulDir(actorId);
   const dispositionRaw = readFileSync(join(dir, DISPOSITION_FILE), "utf8");
   const current = parseDisposition(dispositionRaw);
 
@@ -390,10 +483,10 @@ export async function maybeRunSoulReflection(input: {
     `本周对话（节选）：\n${input.transcript.slice(0, MAX_TRANSCRIPT_CHARS)}`,
   ].join("\n");
 
-  const openai = new OpenAI({ apiKey: llm.apiKey, baseURL: llm.baseURL, maxRetries: 1 });
+  const { client: openai, config: llmConfig } = resolved;
   try {
     const response = await openai.chat.completions.create({
-      model: getModelForTask(TaskTier.MINI),
+      model: llmConfig.model,
       temperature: 0,
       response_format: { type: "json_object" },
       messages: [
@@ -409,7 +502,7 @@ export async function maybeRunSoulReflection(input: {
         { role: "user", content: user },
       ],
       completion: response,
-      model: getModelForTask(TaskTier.MINI),
+      model: llmConfig.model,
     });
     const content = response.choices[0]?.message?.content?.trim();
     if (!content) return { applied: false, reason: "empty-response" };

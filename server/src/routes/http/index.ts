@@ -438,6 +438,10 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     subscriptionAudit: deps.subscriptionAuditService ?? null,
     subscriptionMailScan: deps.subscriptionMailScanService ?? null,
     subscriptionDeviceScan: deps.subscriptionDeviceScanService ?? null,
+    subscriptionVisionExtract: deps.subscriptionVisionExtract ?? null,
+    // 快递追踪（2026-12-13）：已落盘的追踪运单 + 打开页面时的顺手刷新
+    parcelTracking: deps.parcelTrackingService ?? null,
+    wakeParcelTracking: deps.wakeParcelTracking ?? null,
   });
   // 今日看板（常驻通知 + 桌面小组件共用；2026-12-12 起只出一句安心话）
   registerTodayBoardRoutes(app);

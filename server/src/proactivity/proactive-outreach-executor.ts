@@ -22,6 +22,7 @@ import { isTurnAsideEnabled } from "./turn-aside-queue.js";
 import type { SpeechHub } from "./speech-express.js";
 import { stripProtocolMarkersForDirectOut } from "../services/reply-envelope.js";
 import { sleep } from "../kernel/async.js";
+import { checkGroundedText, describeGroundingViolation, type EvidenceItem } from "./grounding.js";
 
 function buildFallbackMessage(signal: BrainSignalInput): string {
   // 通用兜底：基于 importance 和信号标题，不依赖活动类型枚举
@@ -33,6 +34,25 @@ function buildFallbackMessage(signal: BrainSignalInput): string {
     case "medium": return `刚刚察觉到：${title}。`;
     default: return `有个小情况：${title}。`;
   }
+}
+
+/**
+ * 外呼回执证据（2026-12-13）：信号本身 + 本轮真实工具回执。
+ * 召回记忆/聊天话题只是语气背景——不能给新事实（尤其天气）背书。
+ */
+function buildOutreachEvidence(
+  signal: BrainSignalInput,
+  decision: BrainDecision,
+  toolReceipts: readonly EvidenceItem[],
+): EvidenceItem[] {
+  const items: EvidenceItem[] = [];
+  items.push({ id: "signal:title", kind: "signal", text: signal.title });
+  if (signal.summary) items.push({ id: "signal:summary", kind: "signal", text: signal.summary });
+  const occurredAt = signal.metadata?.occurredAt;
+  if (occurredAt !== undefined) items.push({ id: "signal:occurredAt", kind: "signal", text: String(occurredAt) });
+  items.push(...toolReceipts);
+  items.push({ id: "decision:rationale", kind: "context", text: decision.rationale, contextOnly: true });
+  return items;
 }
 
 /** 话题提取忽略的功能词（高频虚词/对话套话/口语称呼，无话题信息量） */
@@ -243,6 +263,8 @@ export function createProactiveOutreachExecutor(
 
     // 1. 调 LLM 生成话术（启用 function calling，LLM 可自主调工具做事）
     let message = "";
+    /** 本轮工具回执：模型说出口的事实必须能在这里（或信号本身）找到出处。 */
+    const toolReceipts: EvidenceItem[] = [];
     if (externalChat) {
       try {
         // 构建工具执行上下文：LLM 调工具 → toolRegistry.execute → 真实执行
@@ -253,7 +275,22 @@ export function createProactiveOutreachExecutor(
         };
         const toolExecCtx: ChatToolExecutionContext = {
           actorId: signal.actorId,
-          executeTool: (name, args) => toolRegistry.execute(name, args, toolContext),
+          executeTool: async (name, args) => {
+            const result = await toolRegistry.execute(name, args, toolContext);
+            try {
+              const text = typeof result === "string" ? result : JSON.stringify(result);
+              if (text) {
+                toolReceipts.push({
+                  id: `tool:${name}:${toolReceipts.length}`,
+                  kind: "tool",
+                  text: text.slice(0, 8_000),
+                });
+              }
+            } catch {
+              /* 序列化失败不影响工具结果与话术 */
+            }
+            return result;
+          },
         };
         await externalChat.streamCompletion(
           `proactive:${signal.actorId}:${Date.now()}`,
@@ -314,6 +351,17 @@ export function createProactiveOutreachExecutor(
         );
         message = outputSafety.sanitized;
       }
+    }
+
+    // 2.6 回执闸（2026-12-13）：说出口的数字/日期/金额/天气必须来自信号或
+    //     本轮真实工具回执。未查天气却说「降温」= 幻觉，回退模板（模板只含信号标题）。
+    const outreachEvidence = buildOutreachEvidence(signal, decision, toolReceipts);
+    const grounded = checkGroundedText(message, outreachEvidence);
+    if (!grounded.ok) {
+      console.log(
+        `[ProactiveOutreach] 回执不足，使用模板兜底 actor=${signal.actorId} ${describeGroundingViolation(grounded)}`,
+      );
+      message = buildFallbackMessage(signal);
     }
 
     // 3. 统一出口（2026-12-01）：从管道 speakDirect 车道出——不再直连

@@ -115,6 +115,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
   int _lastMessageCount = 0;
   int _lastPlanFlowRevision = 0;
 
+  /// 「+」附件面板是否展开：面板内联在输入栏下方，输入框始终可见。
+  bool _attachOpen = false;
+
   /// agent 对用户的称呼（画像事实 field=称呼，空串 = 取不到时不带称呼）。
   String _appellation = "";
 
@@ -252,6 +255,21 @@ class _MobileChatPageState extends State<MobileChatPage> {
             select: () => (_controller.errorMessage, _controller.isPlanFlowActive, _controller.isSideChatActive),
             builder: (context, _) => _buildInputBar(context, p),
           ),
+          // 附件面板：内联在输入栏下方展开（2026-12-14 恢复设计稿形态），
+          // 输入框始终可见、整屏不压暗；关闭面板（×）= 取消。
+          AnimatedSize(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: _attachOpen
+                ? MobileAttachPanel(
+                    onFrames: _onAttachFrames,
+                    onSkill: _openSkillPickerFromPanel,
+                    onClose: _closeAttachPanel,
+                    onCall: _callAgent,
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
         ],
       ),
     );
@@ -363,33 +381,51 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
-  /// 点输入框右侧「+」：弹底部附件面板（相册/辅助拍照/打电话 + 相册网格）。
-  /// 面板返回的照片**不直接发送**（2026-11-19 用户定）：进输入框上方的待发送
-  /// 预览条，用户配完文字再按发送键一起发出；纯图也可直接按发送。
-  Future<void> _showAttachPanel() async {
+  /// 输入栏右侧「+」：展开/收起内联附件面板（相册/技能 + 相册网格）。
+  /// 面板内联在输入栏下方（2026-12-14 恢复设计稿形态），输入框始终可见；
+  /// 选中的照片**不直接发送**（2026-11-19 用户定）：回填到输入框上方的
+  /// 待发送预览条，用户配完文字再按发送键一起发出；纯图也可直接按发送。
+  void _toggleAttachPanel() {
+    if (_attachOpen) {
+      _closeAttachPanel();
+      return;
+    }
     _composerFocus.unfocus();
-    final List<VisionWireFrame>? frames = await MobileAttachPanel.show(
-      context,
-      onCall: _callAgent,
-      onSkill: _showSkillPicker,
-      agentName: (AgentNameStore.instance.name.value ?? widget.agentName ?? "")
-          .trim(),
-    );
-    if (frames == null || frames.isEmpty || !mounted) return;
+    setState(() => _attachOpen = true);
+  }
+
+  void _closeAttachPanel() {
+    if (!_attachOpen || !mounted) return;
+    setState(() => _attachOpen = false);
+  }
+
+  /// 面板选到图：回填待发送条、收起面板，并聚焦输入框引导继续输入。
+  void _onAttachFrames(List<VisionWireFrame> frames) {
+    if (!mounted || frames.isEmpty) return;
     setState(() {
       for (final VisionWireFrame f in frames) {
         if (_pendingFrames.length >= kAgentUserVisionMaxFrames) break;
         _pendingFrames.add(f);
       }
+      _attachOpen = false;
       _canSend = _canSendNow();
     });
-    // 选完图聚焦输入框，引导用户接着输入文字。
     FocusScope.of(context).requestFocus(_composerFocus);
+  }
+
+  /// 面板「技能」：先收起面板，下一帧再拉起技能选择弹窗。
+  void _openSkillPickerFromPanel() {
+    if (!mounted) return;
+    setState(() => _attachOpen = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_showSkillPicker());
+    });
   }
 
   /// 输入框左侧相机直拍（2026-12-10 从「+」面板移出）：拉起系统相机拍一张，
   /// 与面板选图同一条待发送预览链路——不直接发，配完文字再按发送。
   Future<void> _takePhotoDirect() async {
+    _closeAttachPanel();
     _composerFocus.unfocus();
     final VisionWireFrame? frame = await pickCameraVisionWireFrame();
     if (frame == null || !mounted) return;
@@ -402,7 +438,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     FocusScope.of(context).requestFocus(_composerFocus);
   }
 
-  /// 附件面板「打电话」：拉起与 Agent 的语音通话。
+  /// 附件面板「打电话」（入口暂隐藏，2026-12-13）：拉起与 Agent 的语音通话。
   void _callAgent() {
     // 手机端通话暂未接入（2026-11-19 用户定：先不做）。面板「打电话」保持
     // 占位反馈；真实接法是发 `phone.call_my_agent`（桌面端 main.dart
@@ -469,6 +505,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
       return;
     }
     _input.clear();
+    _closeAttachPanel();
     // 旅游规划整段会话生效：胶囊保留，后续消息继续携带 forcedSkills；
     // 其余技能维持一次性绑定，发出即清（想再用重新选择）。
     if (skill?.toolName != "travel.plan-itinerary" && mounted) {
@@ -1887,7 +1924,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
         10,
         // home Scaffold（extendBody）已把底栏高度并入 body 的 padding.bottom，
         // 这里只需再让胶囊停在玻璃 tab 栏上方（与设计稿间距一致）。
-        MediaQuery.of(context).padding.bottom + 13,
+        // 附件面板展开时让出底栏空间，面板自己贴住底栏上方。
+        _attachOpen ? 10 : MediaQuery.of(context).padding.bottom + 13,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1958,6 +1996,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
                     controller: _input,
                     focusNode: _composerFocus,
                     textInputAction: TextInputAction.send,
+                    // 聚焦输入框即收起附件面板（与主流输入栏一致）。
+                    onTap: _closeAttachPanel,
                     minLines: 1,
                     maxLines: 4,
                     onSubmitted: (_) => _send(),
@@ -2060,13 +2100,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 最右槽位常态「+」按钮：点开底部附件面板(相册/辅助拍照/打电话 + 相册网格)；
-  /// 拍照已移出到输入卡左侧独立按钮（2026-12-10）。
+  /// 最右槽位常态「+」按钮：展开/收起输入栏下方的内联附件面板
+  /// （相册/技能 + 相册网格）；拍照已移出到输入卡左侧独立按钮（2026-12-10）。
   Widget _buildAttachButton(MobilePalette p, {Key? key, required bool dark}) {
     return GestureDetector(
       key: key,
       behavior: HitTestBehavior.opaque,
-      onTap: _showAttachPanel,
+      onTap: _toggleAttachPanel,
       child: Container(
         width: 40,
         height: 40,
@@ -2083,6 +2123,36 @@ class _MobileChatPageState extends State<MobileChatPage> {
         ),
         child: Icon(
           Icons.add_rounded,
+          size: 19,
+          color: dark ? const Color(0xFFB9BCC5) : p.textSecondary,
+        ),
+      ),
+    );
+  }
+
+  /// 附件面板展开时的「×」：关闭面板 = 取消，不带走任何选图。
+  Widget _buildAttachCloseButton(MobilePalette p,
+      {Key? key, required bool dark}) {
+    return GestureDetector(
+      key: key,
+      behavior: HitTestBehavior.opaque,
+      onTap: _closeAttachPanel,
+      child: Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: dark
+              ? Colors.white.withValues(alpha: 0.07)
+              : p.surface.withValues(alpha: 0.55),
+          border: Border.all(
+            color: dark
+                ? Colors.white.withValues(alpha: 0.07)
+                : p.divider.withValues(alpha: 0.6),
+          ),
+        ),
+        child: Icon(
+          Icons.close_rounded,
           size: 19,
           color: dark ? const Color(0xFFB9BCC5) : p.textSecondary,
         ),
@@ -2140,6 +2210,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 输入卡最右槽位（2026-12-10 微信式替换）：平时是「+」按钮；输入框有
   /// 文字或有待发图帧（[_canSend]）时，发送键在同一位置淡入顶替，「+」让位。
   /// 清空输入后「+」淡回，附件入口不会在有内容时被遮挡。
+  /// 附件面板展开时槽位换成「×」（关闭 = 取消，不带走任何选图）。
   Widget _buildComposerRightSlot(MobilePalette p) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
@@ -2154,17 +2225,23 @@ class _MobileChatPageState extends State<MobileChatPage> {
             child: child,
           ),
         ),
-        child: _canSend
-            ? _buildSendButton(
+        child: _attachOpen
+            ? _buildAttachCloseButton(
                 p,
-                key: const ValueKey("composer-right-send"),
+                key: const ValueKey("composer-right-close"),
                 dark: dark,
               )
-            : _buildAttachButton(
-                p,
-                key: const ValueKey("composer-right-plus"),
-                dark: dark,
-              ),
+            : _canSend
+                ? _buildSendButton(
+                    p,
+                    key: const ValueKey("composer-right-send"),
+                    dark: dark,
+                  )
+                : _buildAttachButton(
+                    p,
+                    key: const ValueKey("composer-right-plus"),
+                    dark: dark,
+                  ),
       ),
     );
   }

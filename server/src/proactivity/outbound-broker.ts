@@ -25,7 +25,7 @@ import type { MessageOutbox, OutboxChannel } from "./message-outbox.js";
 
 /** 出口判定结果：一条提案此刻该「说」「等」「只记成想法」还是「丢掉」 */
 export type GateResult =
-  | { action: "send"; topic: TopicState; messageId: string }
+  | { action: "send"; topic: TopicState; messageId: string; retry?: boolean }
   | { action: "defer"; until: number; reason: string; topic: TopicState }
   | { action: "idea"; reason: string; topic: TopicState }
   | { action: "drop"; reason: string; topic: TopicState };
@@ -113,6 +113,12 @@ export class OutboundBroker {
     // 同 messageId / 正文在说同一件事，三条都指向已说过台账。
     const seen = this.deps.spoken.hasSpoken(p.actorId, messageId, body, now, undefined, topic.topicId);
     if (seen.spoken) {
+      // 同一条消息（same_key）已经落库、但还没有任何通道把它通知到用户手里
+      // （上一轮 WS 没送到、推送失败）——这不是「说过了别再说」，而是「消息在，
+      // 通知还欠着」。放行重发通知，由 commit 只补通知、不重复落账。
+      // 已经通知到过的同一条消息，以及同 topic 的别的内容，仍然拦下。
+      const ownMessageStillUndelivered = seen.reason === "same_key" && !this.wasDelivered(messageId);
+      if (ownMessageStillUndelivered) return { action: "send", topic, messageId, retry: true };
       return { action: "drop", reason: `already_spoken:${seen.reason}`, topic };
     }
     return { action: "send", topic, messageId };
@@ -130,8 +136,8 @@ export class OutboundBroker {
   }
 
   /**
-   * 开口。顺序：先确认有通道（否则挂起，不留幽灵历史）→ 投递 → 落账。
-   * 落账包含 thread / WAL / 已说过台账 / 事由账本；通知与推送只是这条消息的外壳。
+   * 开口。顺序：先落账 → 再投递。落账包含 thread / WAL / 已说过台账 / 事由账本，
+   * 通知与推送只是这条消息的外壳；无论外壳发不发得出去，消息都已经存在于历史里。
    */
   commit(p: ProactiveProposal, text: string): BrokerCommitResult {
     const body = String(text ?? "").trim();
@@ -141,7 +147,9 @@ export class OutboundBroker {
       return { ok: false, landed: true, reason: "material_not_rendered" };
     }
     const g = this.gate(p, body);
-    if (g.action === "drop") return { ok: false, landed: true, reason: g.reason, topicId: g.topic.topicId };
+    if (g.action === "drop") {
+      return { ok: false, landed: true, reason: g.reason, topicId: g.topic.topicId };
+    }
     if (g.action === "idea") {
       this.landAsIdea(p, body, g.topic);
       return { ok: false, landed: true, reason: g.reason, topicId: g.topic.topicId };
@@ -164,30 +172,36 @@ export class OutboundBroker {
       ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
     });
     const frozenBody = record?.text ?? body;
+    const hasPushChannel = this.deps.hasPushChannel(p.actorId);
+    // 先落库，再通知（2026-12-13，对齐主流 IM「消息与通知分离」）：对话线程、
+    // WAL、已说过台账、事由账本在投递之前落账。通知（WS 气泡 / 系统弹窗）只是
+    // 这条消息的外壳——外壳发不出去，消息本身仍然存在，用户打开 App 就能看到。
+    // 同一条消息的重试（上一轮通知失败）不再重复落账，只重发通知。
+    if (g.action === "send" && !g.retry) this.markCommitted(p, frozenBody, messageId, topic);
     const sent = this.deps.deliverWs(p, frozenBody);
-    if (!sent.ok && !this.deps.hasPushChannel(p.actorId)) {
-      // 没有任何通道：不落幽灵历史（否则用户回来看到一条自己从没被通知过的消息）
-      return { ok: false, landed: false, reason: "no_channel", messageId, topicId: topic.topicId };
-    }
-    // A configured push channel is not a receipt. A failed push must remain
-    // retryable and must not create spoken/history records.
     if (sent.ok) {
+      this.noteDelivered(messageId);
       this.deps.outbox?.markDelivered(messageId, {
         channel: "in_app",
         ...(sent.deliveryId ? { deliveryId: sent.deliveryId } : {}),
       });
-      this.markCommitted(p, frozenBody, messageId, topic);
     } else {
-      this.deps.outbox?.markAttempt(messageId, "in_app", sent.deliveryId, "ws_unavailable");
+      // 消息行如实标注：有推送通道 = 等离线推送补通知；没有通道 = 只留历史
+      this.deps.outbox?.markAttempt(
+        messageId,
+        "in_app",
+        sent.deliveryId,
+        hasPushChannel ? "ws_unavailable" : "no_channel:history_only",
+      );
     }
     return {
       ok: sent.ok,
       landed: true,
-      reason: sent.ok ? "delivered" : "need_push",
+      reason: sent.ok ? "delivered" : hasPushChannel ? "need_push" : "no_channel",
       messageId,
       topicId: topic.topicId,
       ...(sent.deliveryId ? { deliveryId: sent.deliveryId } : {}),
-      needPush: !sent.ok,
+      needPush: !sent.ok && hasPushChannel,
     };
   }
 
@@ -219,6 +233,43 @@ export class OutboundBroker {
     return { messageId, topicId: topic.topicId, text: record?.text ?? body };
   }
 
+  /**
+   * 没有任何触达通道时的留痕（2026-12-13，对齐主流 IM「消息与通知分离」）：
+   * WS 一台在线设备都没送到、也没有手机推送通道（非华为设备未接入 HMS /
+   * token 未注册 / provider 未配置）——通知这个「外壳」发不出去，但消息本身
+   * 不能丢。对话线程、WAL、已说过台账、事由账本照常落账，用户下次打开 App
+   * 从聊天记录里看到这条。
+   *
+   * 同 messageId 已记过账（same_key）则不再重复落，保证同一句话只进历史一条。
+   */
+  landAsHistory(p: ProactiveProposal, text: string): { messageId: string; topicId: string } {
+    const body = String(text ?? "").trim();
+    const topic = this.resolveTopic(p, body);
+    const messageId = this.messageIdOf(p, body, topic.topicId);
+    if (isMaterialAsBody(p, body)) return { messageId, topicId: topic.topicId };
+    const record = this.deps.outbox?.record({
+      messageId,
+      actorId: p.actorId,
+      topicId: topic.topicId,
+      kind: p.kind,
+      title: p.title,
+      text: body,
+      importance: p.importance,
+      proposalId: p.proposalId,
+      channel: "in_app",
+      createdAt: this.deps.now(),
+      ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+    });
+    const frozenBody = record?.text ?? body;
+    // 消息行如实标注：没有任何通道送达，正文只存在于历史里
+    this.deps.outbox?.markAttempt(messageId, "in_app", undefined, "no_channel:history_only");
+    const seen = this.deps.spoken.hasSpoken(p.actorId, messageId, frozenBody, this.deps.now(), undefined, topic.topicId);
+    if (!(seen.spoken && seen.reason === "same_key")) {
+      this.markCommitted(p, frozenBody, messageId, topic);
+    }
+    return { messageId, topicId: topic.topicId };
+  }
+
   /** 推送失败：记一次通道尝试（正文保持冻结，重试不换说法）。 */
   notePushAttempt(p: ProactiveProposal, text: string, deliveryId: string, error: string): void {
     const topic = this.resolveTopic(p, String(text ?? "").trim());
@@ -246,12 +297,31 @@ export class OutboundBroker {
       ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
     });
     const frozenBody = record?.text ?? body;
+    this.noteDelivered(messageId);
     this.deps.outbox?.markDelivered(messageId, { channel: "mobile_push" });
     const seen = this.deps.spoken.hasSpoken(p.actorId, messageId, frozenBody, this.deps.now(), undefined, topic.topicId);
     if (!(seen.spoken && seen.reason === "same_key")) {
       this.markCommitted(p, frozenBody, messageId, topic);
     }
     return { messageId, topicId: topic.topicId };
+  }
+
+  /** 本进程内已经送达过的消息（任一通道收到即算）；与消息行状态一起判断「是否还需要补通知」。 */
+  private readonly deliveredMessageIds = new Set<string>();
+
+  private noteDelivered(messageId: string): void {
+    this.deliveredMessageIds.add(messageId);
+    if (this.deliveredMessageIds.size > 2_000) {
+      const oldest = this.deliveredMessageIds.values().next().value;
+      if (oldest !== undefined) this.deliveredMessageIds.delete(oldest);
+    }
+  }
+
+  private wasDelivered(messageId: string): boolean {
+    return (
+      this.deliveredMessageIds.has(messageId) ||
+      this.deps.outbox?.get(messageId)?.state === "delivered"
+    );
   }
 
   private markCommitted(p: ProactiveProposal, body: string, messageId: string, topic: TopicState): void {

@@ -52,6 +52,29 @@ export type BillParcelMatchedInfo = {
   entries: BillParcelEntry[];
 };
 
+/**
+ * 快递信号（2026-12-13 追踪接线点）。与 `onMatched` 的关键差别：
+ *
+ * `onMatched` 只在**新增台账条目**时触发——同一单号的后续短信（「已签收」「已入柜」）
+ * 会被台账去重直接丢掉，追踪永远不知道包裹已经到了。所以本回调接在**去重之前**：
+ * 只要识别到快递（有单号，或有取件码的取件通知）就通知追踪服务，由它判断
+ * 「这是同一单号的新进展，还是根本没盯过的新单号」。
+ */
+export type BillParcelParcelSignal = {
+  actorId: string;
+  source: BillParcelSource;
+  /** 单号（分类器抽出来的；可能为空——纯取件通知） */
+  trackingNo: string | null;
+  pickupCode: string | null;
+  carrier: string | null;
+  /** 命中时刻 ms */
+  at: number;
+  /** 原文摘要（追踪服务从里面再抽取件码/柜机/快递员/状态） */
+  text: string;
+  /** 这条内容最终落进台账的条目 id（可能为空：重复内容没有新条目） */
+  ledgerEntryId: string | null;
+};
+
 export type BillParcelIngestDeps = {
   ledger: BillParcelLedger;
   /** 信号出口（SensorKernel feeder 闭包；为空则只落台账） */
@@ -71,6 +94,12 @@ export type BillParcelIngestDeps = {
    * 回调抛错不影响识别与落库（识别链路不能因为汇报失败而断）。
    */
   onMatched?: (info: BillParcelMatchedInfo) => void;
+  /**
+   * 快递信号回调（2026-12-13 追踪接线）：**接在台账去重之前**，同一单号的后续
+   * 短信也能通知到追踪服务。只在内容确实是快递时触发（有单号或取件码）。
+   * 回调抛错同样不影响识别与落库。
+   */
+  onParcelSignal?: (signal: BillParcelParcelSignal) => void;
 };
 
 /** 上限：单条内容截断长度（与 SourceStore 实体索引上限对齐） */
@@ -135,6 +164,26 @@ export class BillParcelIngestService {
         externalId: input.externalId,
       });
       entries.push(...added);
+    }
+
+    // 快递信号（2026-12-13）：**与是否新增条目无关**——台账去重挡掉的是「重复的
+    // 条目」，挡不掉「同一单号的新进展」：「已签收」这条短信与「已发货」去重后
+    // 是同一个条目，可追踪必须知道它到了。
+    if (this.deps.onParcelSignal && (match.categories.includes("parcel") || match.pickupCode)) {
+      try {
+        this.deps.onParcelSignal({
+          actorId: input.actorId,
+          source: input.source,
+          trackingNo: match.trackingNo,
+          pickupCode: match.pickupCode,
+          carrier: match.carrier,
+          at,
+          text: excerpt,
+          ledgerEntryId: entries.find((e) => e.category === "parcel")?.id ?? null,
+        });
+      } catch {
+        /* 追踪失败忽略：识别与落库不能因为它断掉 */
+      }
     }
 
     if (entries.length > 0 && this.deps.emit) {

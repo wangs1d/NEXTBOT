@@ -24,7 +24,6 @@ const List<String> _whitelist = <String>[
   "lib/features/chat/agent_home_page.dart",
   "lib/features/chat/travel_favorites.dart",
   "lib/features/gallery/gallery_page.dart",
-  "lib/features/gallery/gallery_review_page.dart",
   "lib/features/settings/settings_page.dart",
   "lib/mobile_ui/mobile_chat_controller.dart",
 ];

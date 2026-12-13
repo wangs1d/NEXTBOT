@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  isEvalActorId,
   latestEvalActivity,
   purgeExpiredEvalActors,
 } from "../src/agentic-memory/eval-actor-purge.js";
@@ -84,4 +85,44 @@ test("TTL：user-facts / WAL / checkpoint 按最后写入时间清理", async ()
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
+});
+
+test("白名单：探针访客与测试契约命中，真实账号/随机 guest 不命中", () => {
+  for (const id of [
+    "guest_slowafter2",
+    "guest_slowprobe5",
+    "guest_timingafter17",
+    "inst_probe_token_mwb00qro",
+    "test:foo",
+    "probe:bar",
+    "e2e-session-1",
+  ]) {
+    assert.equal(isEvalActorId(id), true, `${id} 应命中`);
+  }
+  for (const id of ["guest_k3j9x2", "2378709729@qq.com", "local_user", "u2"]) {
+    assert.equal(isEvalActorId(id), false, `${id} 不应命中`);
+  }
+});
+
+test("TTL：长期记忆图里过期的测试 actor 被级联清除", async () => {
+  const recent = new Date().toISOString();
+  const activity = new Map<string, string>([
+    ["guest_slowafter2", OLD],
+    ["probe:fresh", recent],
+    ["real_actor_1", OLD],
+  ]);
+  const cleared: string[] = [];
+  const summary = await purgeExpiredEvalActors({
+    ttlMs: 30 * 60_000,
+    humanMemory: {
+      listActorActivity: () => activity,
+      clearActorMemory: (id: string) => {
+        cleared.push(id);
+        return 3;
+      },
+    },
+  });
+  assert.deepEqual(cleared, ["guest_slowafter2"], "只清过期的测试 actor");
+  assert.equal(summary.humanActors, 1);
+  assert.equal(summary.humanNodes, 3);
 });

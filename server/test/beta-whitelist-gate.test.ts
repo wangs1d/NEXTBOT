@@ -131,9 +131,9 @@ test("闸开启前已注册的账号重复注册（登录语义）不受闸影�
 test("inst_* 机器身份注册豁免注册闸（保障启动自注册）", async () => {
   const app = buildApp();
 
-  const res = await register(app, "inst_beta_gate_test", false);
+  const res = await register(app, "inst_beta_gate_machine", false);
   assert.equal(res.statusCode, 200);
-  assert.equal(res.json().account.userId, "inst_beta_gate_test");
+  assert.equal(res.json().account.userId, "inst_beta_gate_machine");
 });
 
 test("后台移除即时生效；移除到空 = 重新开放注册", async () => {

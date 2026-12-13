@@ -17,6 +17,7 @@ import { OutcomeStore } from "../src/proactivity/outcome-store.js";
 import type { ProactiveProposal } from "../src/proactivity/pipeline-types.js";
 import { PresenceService } from "../src/proactivity/presence-service.js";
 import { ProactivePipeline } from "../src/proactivity/proactive-pipeline.js";
+import type { HistoryLandingPort } from "../src/proactivity/history-landing.js";
 
 const NOON = new Date(2026, 10, 19, 12, 0, 0).getTime();
 const MIN = 60_000;
@@ -63,6 +64,8 @@ function makeHarness(opts: {
   const delivered: Harness["delivered"] = [];
   const pushed: Harness["pushed"] = [];
   const outcomes = new OutcomeStore(join(dir, "outcomes.json"));
+  // 对话历史留痕不落真实 WAL 服务（无推送通道时管道会写对话历史）
+  const historyLanding: HistoryLandingPort = { land: () => "landed" };
   const pipeline = new ProactivePipeline({
     dataPath: dir,
     governor,
@@ -75,6 +78,7 @@ function makeHarness(opts: {
       },
     }),
     outcomes,
+    historyLanding,
     nowFn: () => opts.now ?? NOON,
     ...(opts.reachGate ? { reachGate: opts.reachGate } : {}),
     ...(opts.mobilePush
@@ -86,7 +90,6 @@ function makeHarness(opts: {
               return { ok: true, provider: "test" };
             },
           },
-          transcriptAppend: () => {},
         }
       : {}),
     ...(opts.lastConversationAt ? { lastConversationAt: opts.lastConversationAt } : {}),
@@ -205,15 +208,16 @@ test("离线 social → 走手机系统推送（不落站内信），并标记�
   }
 });
 
-test("离线 social 无推送通道 → 丢弃（不挂起、不落站内信）", async () => {
+test("离线 social 无推送通道 → 不推送、不挂起，消息写入对话历史", async () => {
   const h = makeHarness(); // 不注入 mobilePush
   try {
     h.pipeline.submitProposal(proposal({ dedupKey: "k_social_no_push" }));
     await new Promise((r) => setImmediate(r));
     assert.equal(h.pushed.length, 0, "无通道不推送");
     assert.equal(h.delivered.length, 0, "离线不直推");
-    // 2026-11-24 定调：系统推送是离线唯一出口，无通道即丢弃——不挂起等重连补旧内容
-    assert.equal(h.pipeline.diagnostics().pending.length, 0, "无通道即丢弃，不挂起重连补投");
+    // 不挂起等重连补旧内容；消息本身留在历史里（2026-12-13：通知与消息分离）
+    assert.equal(h.pipeline.diagnostics().pending.length, 0, "无通道不挂起重连补投");
+    assert.equal(h.pipeline.diagnostics().recentOutcomes.at(-1)?.channel, "history");
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }

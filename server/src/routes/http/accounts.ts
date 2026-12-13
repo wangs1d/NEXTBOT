@@ -16,6 +16,7 @@ import {
 import { readClientManifest } from "./client-manifest.js";
 import type { HttpRouteDeps } from "./types.js";
 import { declaredActorOf, resolveRequestActor } from "../../http/request-actor.js";
+import { hasTestActorPrefix } from "../../agent/actor-id.js";
 import type { EmailOtpService } from "../../services/email-otp-service.js";
 import type { EmailSmsService } from "../../services/email-sms-service.js";
 import type { OtpIssueResult } from "../../services/email-otp-service.js";
@@ -218,6 +219,13 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     const { displayName } = parsed.data;
     const actorId = accountActorFromBody(request, parsed.data);
     if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
+    // 测试身份禁止建号：显式前缀契约（actor-id.ts 的 test:/probe:/fixture: …）
+    // 就是为「测试数据不进生产」立的界——这类身份一旦注册成账号，就会以「用户」
+    // 形态出现在管理后台。存量启发式命名的联调账号不在这里拦（探针脚本仍可
+    // 在隔离实例里跑），但后台展示与清理脚本按 isTestActorId 统一过滤。
+    if (hasTestActorPrefix(actorId)) {
+      return reply.code(403).send({ ok: false, message: "测试身份不允许注册账号" });
+    }
     // 官网落地页内测预约：只收邮箱做名单登记，不走 OTP 验证码（验证码只属
     // 于 APK/桌面端登录链路），也不签发任何登录凭据（免码通道绝不发 token）。
     const landingSignup = parsed.data.channel === "landing";
@@ -274,7 +282,10 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       // 邮箱形态主体：账号邮箱一律与主键同值（防 userId 与 email 各写一个
       // 地址导致后台展示/财务收件映射错位；非邮箱形态主体 email 可空）
       const accountEmail = actorId.includes("@") ? actorId : email;
-      const account = await agentAccountService.register(actorId, displayName, accountEmail);
+      // 注册表单的「名称」是**用户称呼**（Agent 会这样叫你），不是 Agent 的名字：
+      // 只进 userAlias，displayName 留空等首启引导取名。2026-12-13 前这里
+      // 直接把称呼写成 displayName，取名一问再没送达时 Agent 就永久叫「你好」。
+      const account = await agentAccountService.register(actorId, "", accountEmail, displayName);
       await agentAccountService.markSetupComplete(actorId);
       return {
         ok: true,

@@ -26,8 +26,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import OpenAI from "openai";
 
-import { resolvePrimaryLlmClientConfig, bypassChatRequestExtras } from "../external-model/resolve-provider.js";
-import { modelSupportsVision } from "../external-model/vision-support.js";
+import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
+import { unifiedLlmClient } from "../external-model/unified-llm.js";
 import type { MediaCardItem } from "./tool-result-processor.js";
 import { auditChatCompletion } from "./llm-token-audit.js";
 
@@ -52,6 +52,8 @@ function tidyCaption(raw: string): string {
 }
 
 export type CaptionOptions = {
+  /** 图片所属账号：视觉模型按此账号绑定解析（unified-llm） */
+  actorId?: string;
   /** 整体超时（毫秒），默认 15s */
   timeoutMs?: number;
   /**
@@ -123,8 +125,8 @@ export async function captionMediaCards(
   // 主模型视觉能力闸仅约束默认的内置 VLM 通道；注入 describeFn（测试/自定义
   // 生成器）本就不依赖主模型配置，提前 return 会让注入点完全失效（实测教训）。
   // MiniMax M3 系已实测支持 image_url（2026-10-21），主模型即可直接看图。
-  const cfg = opts.describeFn ? null : resolvePrimaryLlmClientConfig();
-  if (!opts.describeFn && (!cfg || !cfg.model || !modelSupportsVision(cfg.model))) {
+  const cfg = opts.describeFn ? null : unifiedLlmClient(opts.actorId);
+  if (!opts.describeFn && (!cfg || !cfg.config.model || !cfg.config.visionSupported)) {
     console.info(
       "[image-caption] 主模型不支持视觉或未配置，跳过图片描述生成（照片不带描述）",
     );
@@ -133,7 +135,7 @@ export async function captionMediaCards(
 
   const timeoutMs = opts.timeoutMs ?? CAPTION_TIMEOUT_MS;
   // cfg 仅在默认通道（describeFn 缺省）使用，上方守卫已保证非空
-  const describe = opts.describeFn ?? ((cards, ms) => describeImagesWithVlm(cards, cfg!, ms, opts.locationHint, opts.voice));
+  const describe = opts.describeFn ?? ((cards, ms) => describeImagesWithVlm(cards, cfg!.config, ms, opts.locationHint, opts.voice));
   try {
     const captions = await describe(pending, timeoutMs);
     for (let i = 0; i < pending.length; i++) {

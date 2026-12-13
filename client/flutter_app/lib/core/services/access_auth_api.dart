@@ -1,3 +1,4 @@
+import "dart:async";
 import "dart:convert";
 import "dart:io";
 
@@ -119,6 +120,41 @@ class AccessCredentialStore {
   int _expiresAt = 0;
   bool _loaded = false;
 
+  /// 凭据就绪门（2026-12-13 主会话历史根修）。
+  ///
+  /// 冷启动竞态：历史同步等账号级请求若先于本凭据文件读取完成发出，请求会
+  /// 不带 Bearer / 带安装身份 → 服务端按 guest 裁决（数据与账号隔离）→
+  /// 返回「200 + 空」，空结果一旦被调用方当成成功就永久固化。账号级数据
+  /// 请求统一 `await ensureLoaded()` 后再发。
+  Completer<void>? _loadCompleter;
+
+  /// 等待本机凭据加载完成（幂等；重复调用共享同一 Future）。
+  Future<void> ensureLoaded() {
+    final Completer<void> existing = _loadCompleter ??= Completer<void>();
+    unawaited(
+      load().whenComplete(() {
+        if (!existing.isCompleted) existing.complete();
+      }),
+    );
+    return existing.future;
+  }
+
+  /// 凭据变更监听（登录 / 换号 / 登出后触发）。返回移除函数。
+  ///
+  /// 用途：guest 期间拉过「空历史」的同步状态在拿到真实身份后必须重置，
+  /// 否则登录后账号历史永远不会回填。
+  final List<void Function()> _changeListeners = <void Function()>[];
+  void Function() addChangeListener(void Function() listener) {
+    _changeListeners.add(listener);
+    return () => _changeListeners.remove(listener);
+  }
+
+  void _notifyChanged() {
+    for (final void Function() listener in List.of(_changeListeners)) {
+      listener();
+    }
+  }
+
   String? get token => _token;
   String? get userId => _userId;
   String? get tokenId => _tokenId;
@@ -203,6 +239,9 @@ class AccessCredentialStore {
           "dev-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}";
     }
     await _write();
+    // 身份变更必须广播（2026-12-13）：guest 期间固化的「空历史」同步状态要
+    // 由订阅方重置，登录后账号历史才有机会回填。
+    _notifyChanged();
   }
 
   /// 解绑/吊销后清除本地凭据（deviceId 保留，避免同机重绑生成新 id）。
@@ -212,6 +251,7 @@ class AccessCredentialStore {
     _tokenId = null;
     _expiresAt = 0;
     await _write();
+    _notifyChanged();
   }
 
   Future<void> _write() async {

@@ -521,6 +521,23 @@ export function createFinanceConfirmSubscriptionHandler(
       typeof input.nextRenewalDate === "string" && input.nextRenewalDate.trim()
         ? input.nextRenewalDate.trim()
         : undefined;
+    if (nextRenewalDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextRenewalDate)) {
+      return { ok: false, error: "nextRenewalDate 需为 YYYY-MM-DD" };
+    }
+    // 「每月 N 号扣」→ 下一个扣款日由服务端换算（含今天），模型不必自己推日期
+    const hasRenewalDay =
+      input.renewalDay !== undefined && input.renewalDay !== null && input.renewalDay !== "";
+    const renewalDay = Number(input.renewalDay);
+    if (hasRenewalDay && (!Number.isInteger(renewalDay) || renewalDay < 1 || renewalDay > 31)) {
+      return { ok: false, error: "renewalDay 需为 1~31（每月几号扣）" };
+    }
+    const lastChargedAt =
+      typeof input.lastChargedAt === "string" && input.lastChargedAt.trim()
+        ? input.lastChargedAt.trim()
+        : undefined;
+    if (lastChargedAt && !/^\d{4}-\d{2}-\d{2}$/.test(lastChargedAt)) {
+      return { ok: false, error: "lastChargedAt 需为 YYYY-MM-DD" };
+    }
     const categoryRaw = typeof input.category === "string" ? input.category.trim() : "";
     const category = (FINANCE_CATEGORIES as readonly string[]).includes(categoryRaw)
       ? (categoryRaw as FinanceCategory)
@@ -528,11 +545,16 @@ export function createFinanceConfirmSubscriptionHandler(
 
     const actorId = resolveActorId(context);
     const record = await service.confirmSubscription(actorId, {
-      ...(subscriptionId ? { subscriptionId } : {}),
+      ...(subscriptionId ? { subscriptionId } : { source: "chat" }),
       merchant,
       amount,
       periodDays,
-      ...(nextRenewalDate ? { nextRenewalDate } : {}),
+      ...(nextRenewalDate
+        ? { nextRenewalDate }
+          : hasRenewalDay
+          ? { nextRenewalDate: service.resolveRenewalDay(renewalDay) ?? undefined }
+          : {}),
+      ...(lastChargedAt ? { lastChargedAt } : {}),
       ...(category ? { category } : {}),
     });
     if (!record) {
@@ -544,7 +566,9 @@ export function createFinanceConfirmSubscriptionHandler(
       subscription: record,
       summary:
         `已确认订阅「${record.merchant}」：¥${record.amount.toFixed(2)}/${periodLabel(record.periodDays)}` +
-        (record.nextRenewalDate ? `，下次续费 ${record.nextRenewalDate}（前 3 天会提醒你）` : ""),
+        (record.nextRenewalDate
+          ? `，下次续费 ${record.nextRenewalDate}（之后每期扣款前 3 天会提醒你）`
+          : "（账本里还没有它的扣款记录，第一笔扣款入账后会自动排上提醒）"),
     };
   };
 }

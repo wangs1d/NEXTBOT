@@ -77,6 +77,7 @@ test("huawei provider: click_action 用 type=1 深链（点通知直达对话/�
         importance: "high",
         kind: "greeting",
         deliveryId: "d1",
+        messageId: "pm_abc123",
         intentId: "i1",
         actionIntent: {
           intentId: "i1",
@@ -119,12 +120,15 @@ test("huawei provider: click_action 用 type=1 深链（点通知直达对话/�
     const data = JSON.parse(dataPayload.message.android.data) as {
       body: string;
       stableKey: string;
+      messageId?: string;
       intentId: string;
       actionIntent?: { actions?: Array<{ label?: string }> };
     };
     assert.equal(data.body, "该睡觉啦");
     assert.equal(data.intentId, "i1");
     assert.equal(data.stableKey, "d1", "未显式给 stableKey 时退回 deliveryId");
+    // 消息身份统一（2026-12-13）：透传带上这条消息在对话历史里的 messageId
+    assert.equal(data.messageId, "pm_abc123", "客户端落泡用 WAL 的 messageId");
     // 2026-12-03：动作视图随透传写穿，点通知只回对话时按钮挂在气泡上
     assert.equal(data.actionIntent?.actions?.[0]?.label, "已完成");
   } finally {
@@ -395,12 +399,15 @@ function makeHarness(opts: { pushOk?: boolean; pushReason?: string } = {}): Harn
     }),
     outcomes: new OutcomeStore(join(dir, "outcomes.json")),
     nowFn: () => clock.t,
-    transcriptAppend: (entry) => {
-      transcripts.push({
-        actorId: entry.actorId,
-        userText: entry.userText,
-        assistantText: entry.assistantText,
-      });
+    historyLanding: {
+      land: (input) => {
+        transcripts.push({
+          actorId: input.actorId,
+          userText: "",
+          assistantText: input.text,
+        });
+        return "landed";
+      },
     },
     mobilePush: {
       hasChannel: () => flags.pushEnabled,
@@ -430,7 +437,7 @@ test("pipeline: 桌面在线、手机 WS 离线 → 即使手机状态是 phone_
       trySend: () => true,
     }),
     outcomes: new OutcomeStore(join(dir, "outcomes.json")),
-    transcriptAppend: () => {},
+    historyLanding: { land: () => "landed" },
     // 关键：手机 WS 不在线。旧逻辑会再去看 phoneGrade（客户端上报，可能滞后
     // 30 分钟仍是 phone_active），于是跳过推送 → 手机实际什么都没收到。
     isMobileOnline: () => false,
@@ -535,9 +542,10 @@ test("pipeline: push token 失效（80300002）→ 不重试，直接丢弃等�
   }
 });
 
-test("pipeline: 未注入推送通道时离线也丢弃（不挂起等重连）", async () => {
+test("pipeline: 未注入推送通道时离线不挂起，消息写入对话历史", async () => {
   const dir = mkdtempSync(join(tmpdir(), "proactive-nopush-"));
   try {
+    const wal: Array<{ actorId: string; assistantText: string; userText: string }> = [];
     const pipeline = new ProactivePipeline({
       dataPath: dir,
       governor: new FrequencyGovernor({ ignoreEnv: true, }),
@@ -546,12 +554,21 @@ test("pipeline: 未注入推送通道时离线也丢弃（不挂起等重连）"
       delivery: new ProactiveDeliveryService({ trySend: () => false }),
       outcomes: new OutcomeStore(join(dir, "outcomes.json")),
       nowFn: () => NOON,
+      historyLanding: {
+        land: (input) => {
+          wal.push({ actorId: input.actorId, userText: "", assistantText: input.text });
+          return "landed";
+        },
+      },
     });
     const d = pipeline.submitProposal(proposal({ dedupKey: "k-x" }));
     assert.equal(d.verdict, "deferred");
     await new Promise((r) => setImmediate(r));
-    assert.equal(pipeline.diagnostics().pending.length, 0, "无通道即丢弃，不挂起等重连");
+    assert.equal(pipeline.diagnostics().pending.length, 0, "无通道不挂起等重连");
     assert.equal(pipeline.diagnostics().offlinePush.enabled, false);
+    // 没有通知外壳，但消息留在历史里（2026-12-13：通知与消息分离）
+    assert.equal(wal.length, 1, "无推送通道也写入 WAL");
+    assert.equal(wal[0]!.assistantText, "15分钟后评审");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -577,7 +594,7 @@ test("pipeline: WS 竞态失败也触发离线推送升级", async () => {
           return { ok: true, provider: "stub" };
         },
       },
-      transcriptAppend: () => {},
+      historyLanding: { land: () => "landed" },
     });
     presence.markConnected("user-a", NOON - 5 * 60_000);
     pipeline.submitProposal(proposal({ dedupKey: "k-race" }));

@@ -6,10 +6,7 @@ import type { TaskExecutionPlan } from "../plan-execute-loop.js";
 import type { ShortTermMemoryGatewayService } from "../../services/short-term-memory-gateway.js";
 import { getDailyJournalService } from "../../services/daily-journal-service.js";
 import { getTurnWalService } from "../../services/turn-wal-service.js";
-import {
-  isNotesChatSessionId,
-  isSideChatSessionId,
-} from "../master-chat-session.js";
+import { isNotesChatSessionId } from "../master-chat-session.js";
 import { normalizeTraditionalToSimplified } from "../../utils/simplified-chinese.js";
 import type { EventToolTrace } from "../../agentic-memory/event-builder.js";
 
@@ -92,15 +89,14 @@ export class TurnFinalizer {
       // replaceAssistantText 就找不到目标行，重装/换设备后整轮
       // （连用户那句提问）都从历史里消失。只补 WAL 一行，不动记账。
       const sessionId = meta.sessionId ?? "";
-      if (
-        sessionId &&
-        !isSideChatSessionId(sessionId) &&
-        userText.trim().length > 0
-      ) {
+      if (sessionId && userText.trim().length > 0) {
+        // 入口行已由 WS 入口写入（统一消息日志）；这里只做回填/补行。
+        // 旁聊 / 笔记同样适用——历史不再依赖 chat-thread-store 的独立通道。
         void getTurnWalService()
-          .append({
+          .appendOrUpdateAssistant({
             ts: new Date().toISOString(),
             actorId,
+            threadId: sessionId,
             userText,
             assistantText: "",
             messageId: meta.messageId,

@@ -1,9 +1,18 @@
 {
-  "latest": "0.2.6",
+  "latest": "0.2.8",
   "minVersion": "0.2.0",
   "url": "https://login.nextbot.top/downloads/NEXTBOT.apk",
-  "notes": "安装包瘦身约 112MB（268MB→156MB）：移除冗余字体、裁掉模拟器专用 ABI；「我的-关于」显示真实版本号",
+  "notes": "这次升级后，以后更新都只下小体积差量补丁，不用再整包重下；修复若干问题、链路更稳",
   "channel": "byok",
-  "sha256": "",
-  "patches": {}
+  "sha256": "69a99b0c0ef52be5cc1cc0c178a05367e792748b8fb69c7432531717ea060bdd",
+  "patches": {
+    "0.2.7": {
+      "url": "https://login.nextbot.top/downloads/0.2.7-to-0.2.8.patch",
+      "size": 34701223,
+      "sha256": "e338163d486e4e4145fb33add8287f519ea4db9b87c0ee07108fc80b89720f5a",
+      "baseSize": 164922061
+    }
+  },
+  "targetAccounts": ["516927927@qq.com"],
+  "defaultLatest": "0.2.6"
 }

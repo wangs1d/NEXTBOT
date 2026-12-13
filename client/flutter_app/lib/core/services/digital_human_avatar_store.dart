@@ -60,9 +60,15 @@ class DigitalHumanAvatarStore {
   /// 服务没开（实时层不存在、无同构图诉求）时静态层优先显示它。
   static const String _localCutoutSuffix = "-local";
 
+  /// 端上抠图配方版本（2026-12-13）：羽化/引导滤波参数在
+  /// DigitalHumanLocalMatte 里调整后，这里必须 +1——文件名带上版本号，旧
+  /// 产物自然不再命中 hasLocalCutoutForSource，从而按新参数重抠。
+  /// 否则用户设备上已有的 -local 抠图会永远命中，改了参数也看不到效果。
+  static const int _localCutoutRecipe = 2;
+
   static String _localCutoutNameFor(String hash) =>
       "$_cutoutFileStem-${hash.substring(0, _cutoutHashLen)}"
-      "$_localCutoutSuffix.png";
+      "$_localCutoutSuffix-r$_localCutoutRecipe.png";
 
   /// 更换历史目录（2026-12-04 用户定调）：每次换头像前，上一代原图归档到
   /// 这里（`<时间戳>-<hash16>.png`）。抠图素材按原图哈希内容寻址、常驻

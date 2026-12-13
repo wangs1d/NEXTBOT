@@ -71,6 +71,8 @@ export type IngestVisionExtract = (
   imageBase64: string,
   mimeType: string,
   prompt: string,
+  /** 图片所属账号：视觉模型按账号绑定解析（unified-llm） */
+  actorId?: string,
 ) => Promise<string>;
 
 // ---------------------------------------------------------------------- //
@@ -889,6 +891,8 @@ export async function extractImage(
   mimeType: string,
   opts: {
     visionExtract?: IngestVisionExtract | null;
+    /** 图片所属账号（透传给视觉通道按账号解析模型） */
+    actorId?: string;
     hint?: string;
     timeoutMs?: number;
   },
@@ -920,7 +924,7 @@ export async function extractImage(
   let raw = "";
   try {
     raw = await Promise.race([
-      opts.visionExtract(imageBase64, mimeType, prompt),
+      opts.visionExtract(imageBase64, mimeType, prompt, opts.actorId),
       new Promise<string>((_, reject) => {
         setTimeout(() => reject(new Error(`视觉解析超时（${timeoutMs}ms）`)), timeoutMs);
       }),

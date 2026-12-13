@@ -9,6 +9,8 @@ import "package:http/http.dart" as http;
 import "package:path_provider/path_provider.dart";
 
 import "../core/config/api_config.dart";
+import "mobile_logistics_data.dart";
+import "mobile_logistics_page.dart";
 import "mobile_page_cache.dart";
 import "mobile_subscriptions_page.dart";
 import "mobile_theme.dart";
@@ -21,13 +23,26 @@ import "../core/services/ws_event_router.dart";
 /// 关闭时不生成账单卡，默认置顶也不再钉账单到左槽，槽位由其它有数据的卡补位。
 const bool _kBillCardVisible = false;
 
+/// 快递/物流卡是否放出（2026-12-13 用户定调：先不上线，卡片相关代码全部保留）。
+///
+/// 关闭时这张卡既不进信息流、也不参与顶部槽位的自动补位——`_cards` 里没有它，
+/// 布局对账（`_reconcileLayout`）会把历史布局里残留的 `parcel` id 剔除，
+/// 用户已保存的顺序/置顶不会因此错乱。等快递能力正式上线后把它改回 true 即恢复
+/// （与 [_kBillCardVisible] 同一套写法；那之后需要同步改 `mobile_dynamics_mail_digest_test`）。
+const bool _kParcelCardVisible = false;
+
 /// 手机端「动态」页：快递/物流、账单、邮件、短信、订阅五类聚合卡的统一入口。
 ///
 /// 每类全页只有一张聚合卡（卡面轮播类内数据）；顶部两个等宽槽位与信息流
 /// 严格互斥——卡进槽后信息流整块消失，被挤出的卡回落信息流且不再被自动
 /// 补位填回。顺序、置顶与排除项保存在本机。
 class MobileDynamicsPage extends StatefulWidget {
-  const MobileDynamicsPage({super.key, this.client, this.isActive});
+  const MobileDynamicsPage({
+    super.key,
+    this.client,
+    this.isActive,
+    this.onGoToChat,
+  });
 
   /// 注入 http client(测试用)。
   final http.Client? client;
@@ -35,6 +50,9 @@ class MobileDynamicsPage extends StatefulWidget {
   /// 本页是否处于前台可见（主壳 IndexedStack 切 tab 时判定）。
   /// 空闲静默刷新只在前台可见时触发，后台保活不空转拉取。
   final bool Function()? isActive;
+
+  /// 跳回对话 tab（订阅页「跟助手说一句」用；由主壳注入）。
+  final VoidCallback? onGoToChat;
 
   @override
   State<MobileDynamicsPage> createState() => MobileDynamicsPageState();
@@ -363,22 +381,6 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     return _sortParcels(merged);
   }
 
-  /// 快递/物流详情页单条摘要：来源 / 正文 / 取件码 / 单号拼一行。
-  static String _logisticsSummary(Map<String, dynamic> item) {
-    final String carrier = item["carrier"]?.toString() ?? "";
-    final String excerpt =
-        (item["excerpt"] ?? item["text"] ?? "").toString().trim();
-    final String pickup = item["pickupCode"]?.toString() ?? "";
-    final String tracking = item["trackingNo"]?.toString() ?? "";
-    final String joined = <String>[
-      if (carrier.isNotEmpty) carrier,
-      if (excerpt.isNotEmpty) excerpt,
-      if (pickup.isNotEmpty && !isResolved(item)) "取件码 $pickup",
-      if (tracking.isNotEmpty) "单号 $tracking",
-    ].join(" · ");
-    return joined.length > 200 ? "${joined.substring(0, 200)}…" : joined;
-  }
-
   static List<Map<String, dynamic>> _sortBills(
       List<Map<String, dynamic>> items) {
     return List<Map<String, dynamic>>.from(items)
@@ -460,19 +462,20 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
     // 快递/物流：台账条目与手机通知派生的购物/物流通知合并成一张卡。
     // 服务端已按取件码/运单号去过重，这里只做形状归一 + 排序。
-    final List<Map<String, dynamic>> logistics = _mergeLogistics(
-      _listOf("parcels", "recent"),
-      sortMailByNewest(_listOf("shopping", "recent")),
-    );
-    // 四类卡常驻（2026-12-08 用户定调）：无数据也出卡，空态是「接入/授权」入口，
-    // 不再让动态页只剩财务一张卡。账单卡暂不放出（见下方 [_kBillCardVisible]）。
-    cards.add(_DynamicsCard(
-      id: "parcel",
-      kind: _DynamicsKind.parcel,
-      items: logistics,
-      timestamp: _maxTime(logistics, "occurredAt"),
-      priority: _maxPriority(_DynamicsKind.parcel, logistics, now),
-    ));
+    // 2026-12-13 定调：暂不放出（[_kParcelCardVisible]），代码与合并逻辑保留。
+    if (_kParcelCardVisible) {
+      final List<Map<String, dynamic>> logistics = _mergeLogistics(
+        _listOf("parcels", "recent"),
+        sortMailByNewest(_listOf("shopping", "recent")),
+      );
+      cards.add(_DynamicsCard(
+        id: "parcel",
+        kind: _DynamicsKind.parcel,
+        items: logistics,
+        timestamp: _maxTime(logistics, "occurredAt"),
+        priority: _maxPriority(_DynamicsKind.parcel, logistics, now),
+      ));
+    }
 
     // 账单卡（2026-12-02 定调：财务是默认置顶的主组件）：空态不是白占，
     // 而是给用户一个「导入 CSV / 连接邮箱」的接入入口。
@@ -1001,7 +1004,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
                 : <Widget>[
                     _MailStackPanel(items: card.items.take(3).toList()),
                   ],
-            pageHeight: 80,
+            // 2026-12-13：邮件卡此前排在槽 0 之后（槽 0 常是快递卡，邮件/短信在信息流里），
+            // 快递卡不放出后邮件卡大概率成为**槽位卡**——槽位卡片内容区比信息流窄，
+            // 三封平铺按 80 会溢出。按实际封数定高，1 封时回落到单行高度。
+            pageHeight: 34.0 * card.items.take(3).length.clamp(1, 3),
             pause: _dragPause,
             onTap: () => _openMailDetail(context, card.items),
           ),
@@ -1085,13 +1091,24 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   String _parcelCap(_DynamicsCard card) {
-    if (card.items.isEmpty) return "快递/物流 · 暂无动态";
+    // 追踪中的运单优先（2026-12-13）：待取件件数来自追踪器的状态，而不是台账里
+    // 有没有取件码——「已入柜」也可能还没拿到取件码，但对用户一样是要去取的。
+    final List<Map<String, dynamic>> tracked = _listOf("parcels", "tracked");
+    final int trackedAwaiting = tracked
+        .where((Map<String, dynamic> e) =>
+            e["status"] == "awaiting_pickup" && e["pickedUp"] != true)
+        .length;
+    if (trackedAwaiting > 0) return "快递/物流 · $trackedAwaiting 件待取";
     final int awaiting = card.items
         .where((Map<String, dynamic> e) =>
             (e["pickupCode"]?.toString() ?? "").isNotEmpty &&
             !isResolved(e))
         .length;
     if (awaiting > 0) return "快递/物流 · $awaiting 件待取";
+    if (tracked.isNotEmpty) {
+      return "快递/物流 · ${tracked.length} 个在盯";
+    }
+    if (card.items.isEmpty) return "快递/物流 · 暂无动态";
     return "快递/物流 · ${card.items.length} 条动态";
   }
 
@@ -1264,7 +1281,9 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   /// 点订阅卡 → 订阅管理页。返回后静默重拉（管理页里退订/撤销批次后卡面要对上）。
   Future<void> _openSubscriptions(BuildContext context) async {
     await Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const MobileSubscriptionsPage()),
+      MaterialPageRoute<void>(
+        builder: (_) => MobileSubscriptionsPage(onGoToChat: widget.onGoToChat),
+      ),
     );
     if (mounted) unawaited(_load(silent: true));
   }
@@ -1391,24 +1410,18 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     );
   }
 
-  /// 点快递/物流卡 → 全屏列表：快递台账 + 购物/物流通知合并展示。
-  /// 入口顺序沿用卡面（待取件优先、其余新→旧），正文摘要与取件码都在这里看。
+  /// 点快递/物流卡 → 快递/物流全页（2026-12-13 按设计稿图 2 重做）。
+  /// 此前复用邮件详情页（把物流线索当邮件列出来）；现在独立成页：
+  /// 派送中地图卡 + 每个运单一张卡（状态角标、取件码、节点时间轴、已取件）+ 取件通知。
+  /// 数据直接用本页已经拉到的 `/api/dynamics`（同一个身份裁决、同一次唤醒扫描），
+  /// 页面内仍会自己刷新一次对账。
   void _openLogisticsDetail(
       BuildContext context, List<Map<String, dynamic>> items) {
-    final List<Map<String, dynamic>> rows = <Map<String, dynamic>>[
-      for (final Map<String, dynamic> item in items)
-        <String, dynamic>{
-          "title": item["title"]?.toString() ?? "物流动态",
-          "text": MobileDynamicsPageState._logisticsSummary(item),
-          "at": ((item["occurredAt"] as num?) ?? 0).toInt(),
-        },
-    ];
     unawaited(
       Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) => MobileMailDetailPage(
-            items: rows,
-            title: "快递/物流",
+          builder: (_) => MobileLogisticsPage(
+            initial: LogisticsData.fromDynamics(_data),
           ),
         ),
       ),
@@ -2221,7 +2234,7 @@ class _MailStackPanel extends StatelessWidget {
   final List<Map<String, dynamic>> items;
 
   /// 单行固定口径：标题行 17px + 行距 5px。
-  /// 收紧行距是为了在槽位卡最小可用高度（≈65px）下也稳定放满 3 条。
+  /// 收紧行距是为了在槽位卡最小可用高度下也稳定放满行数。
   static const double _rowExtent = 17 + 5;
 
   @override
@@ -2230,15 +2243,28 @@ class _MailStackPanel extends StatelessWidget {
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final double h = constraints.maxHeight;
+        // 2026-12-13 溢出根修：只按行数截断不够——文本缩放（系统字体放大）或
+        // CJK 行高让每行实际高过 17px 时，RenderFlex 仍会溢出。
+        // 这里再按**文本缩放**收紧行数，并用 ClipRect 兜底：宁可少露一行，不崩树。
+        final double scale = MediaQuery.textScalerOf(context).scale(1.0);
+        final double rowExtent = _rowExtent * (1 + (scale - 1) * 0.35);
         final int maxRows = h.isFinite
-            ? ((h + 5) ~/ _rowExtent).clamp(0, items.length)
+            ? ((h + 5) ~/ rowExtent).clamp(0, items.length)
             : items.length;
         final List<Map<String, dynamic>> shown =
             items.take(maxRows).toList(growable: false);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
+        // 按**实际可用高度**硬裁：Row 的自然高度是 min 约束的，Column 溢出内容照样
+        // 按上面算出的行数撑高（CJK 字体中文字形高过 17px 时多出几十像素）——
+        // OverflowBox 把 Column 的高压回 h，ClipRect 截掉超出的部分，稳定放行。
+        return ClipRect(
+          child: OverflowBox(
+            alignment: Alignment.topLeft,
+            minHeight: 0,
+            maxHeight: double.infinity,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
             for (int i = 0; i < shown.length; i++)
               Padding(
                 // 行距只在行与行之间，末行不占——配合 _rowExtent 口径整除。
@@ -2303,6 +2329,8 @@ class _MailStackPanel extends StatelessWidget {
                 ),
               ),
           ],
+            ),
+          ),
         );
       },
     );

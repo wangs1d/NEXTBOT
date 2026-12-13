@@ -18,7 +18,7 @@ import { ServerEventType } from "@nextbot/agent-protocol";
 
 import type { PushAttemptResult, PushInput } from "./mobile-push-service.js";
 import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
-import { appendProactiveTranscriptTurn } from "../services/proactive-transcript.js";
+import { getHistoryLanding, type HistoryLandingPort } from "./history-landing.js";
 
 export type OfflineMirrorContext = {
   actorId: string;
@@ -30,6 +30,8 @@ export type OfflineMirrorContext = {
 export type OfflineEventPusherDeps = {
   push: (input: PushInput) => Promise<PushAttemptResult>;
   hasChannel: (actorId: string) => boolean;
+  /** 对话历史落账管线（统一出口）；未注入 = 生产唯一实例 */
+  historyLanding?: HistoryLandingPort;
   now?: () => number;
 };
 
@@ -313,6 +315,7 @@ function mapEvent(type: string, payload: Record<string, unknown>): MappedEvent |
  */
 export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
   const now = deps.now ?? Date.now;
+  const landing: HistoryLandingPort = deps.historyLanding ?? getHistoryLanding();
   const recentlyPushed = new Map<string, number>();
 
   function alreadyPushed(key: string): boolean {
@@ -326,6 +329,27 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
       if (now() - at > DEDUPE_TTL_MS) recentlyPushed.delete(k);
     }
     recentlyPushed.set(key, now());
+  }
+
+  /**
+   * 留底（2026-12-07 定调）：离线镜像出去的每一条都要同时写 turn WAL，
+   * 与厂商通知同一时刻产生。历史接口按这里的 messageId 回填，客户端点开
+   * 通知才看得到内容。silent（card.update / 看板）只是状态同步、没有
+   * 正文可展示，不入对话线程；evening.digest 在触发侧已留底，不重复写。
+   *
+   * 全部走对话历史落账管线（history-landing.ts）：有推送通道 = 送达后的镜像，
+   * 没有通道 = 不弹窗、只留历史，两边同一个 messageId，历史里只落一条。
+   */
+  function appendTranscript(ctx: OfflineMirrorContext, type: string, mapped: MappedEvent): void {
+    if (mapped.silent || type === ServerEventType.EveningDigest) return;
+    const transcript = transcriptOf(ctx.data, mapped.deliveryId, mapped.body);
+    landing.land({
+      actorId: ctx.actorId,
+      messageId: transcript.messageId,
+      text: transcript.text,
+      source: "offline_mirror",
+      kind: mapped.kind,
+    });
   }
 
   return {
@@ -343,28 +367,20 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
       // offlinePush 策略（新工具自动收录路径），两者都不是才丢弃
       if (typeof type !== "string") return;
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
-      // 无推送通道（token 被清/注册失败/厂商未配置）时直接丢弃：这条留痕是
-      // 「服务端生成了但用户没收到」的唯一证据——此前静默返回，2026-12-01
-      // 晚间速览没送达完全无迹可循。
-      if (!deps.hasChannel(ctx.actorId)) {
-        console.log(`[OfflinePush] 无推送通道，跳过 type=${type} actor=${ctx.actorId}`);
-        return;
-      }
+      // 对话留痕（通知与消息分离）：留痕与推送共用同一条判定，见下方 transcript。
       const mapped = mapEvent(type, payload as Record<string, unknown>);
       if (!mapped || alreadyPushed(mapped.stableKey)) return;
-      remember(mapped.stableKey);
-      // 留底（2026-12-07 定调）：离线镜像出去的每一条都要同时写 turn WAL，
-      // 与厂商通知同一时刻产生。历史接口按这里的 messageId 回填，客户端点开
-      // 通知才看得到内容。silent（card.update / 看板）只是状态同步、没有
-      // 正文可展示，不入对话线程；evening.digest 在触发侧已留底，不重复写。
-      if (!mapped.silent && type !== ServerEventType.EveningDigest) {
-        const transcript = transcriptOf(ctx.data, mapped.deliveryId, mapped.body);
-        appendProactiveTranscriptTurn({
-          actorId: ctx.actorId,
-          messageId: transcript.messageId,
-          text: transcript.text,
-        });
+      // 无推送通道（token 被清/注册失败/厂商未配置——非华为设备未接入 HMS）：
+      // 通知外壳发不出去，但消息本身不能丢（2026-12-13，对齐主流 IM「消息与
+      // 通知分离」）。与送达后的镜像走同一条对话历史落账管线、同一个 messageId。
+      if (!deps.hasChannel(ctx.actorId)) {
+        remember(mapped.stableKey);
+        appendTranscript(ctx, type, mapped);
+        console.log(`[OfflinePush] 无推送通道，已写入对话历史 type=${type} actor=${ctx.actorId}`);
+        return;
       }
+      remember(mapped.stableKey);
+      appendTranscript(ctx, type, mapped);
       void deps
         .push({
           actorId: ctx.actorId,
