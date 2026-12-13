@@ -5,6 +5,8 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
  *
  * 工具族（点号命名空间 `travel_booking.*`）：
  *   - travel_booking.search    机票/火车票/酒店实时报价比价（多源聚合）
+ *   - travel_booking.discover  飞猪全品类只读探索（景点门票/旅游商品/度假套餐/万豪酒店/通用语义搜索）
+ *                              —— 已由复合工具 flyai(action=…) 收编，模型面隐藏，仅作执行器
  *   - travel_booking.book      两阶段确认下单（创建待支付订单）
  *   - travel_booking.status    订单状态查询
  *   - travel_booking.cancel    两阶段确认取消（未出票订单）
@@ -66,6 +68,63 @@ export const TRAVEL_BOOKING_CHAT_TOOLS: ChatCompletionTool[] = [
           basePriceCny: { type: "number", description: "基准价（可选，仅当用户主动提供价格时用于兜底估算；有实时源时忽略）。" },
         },
         required: ["type"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "travel_booking.discover",
+      description:
+        "飞猪全品类只读探索（FlyAI 实时接口，8 个垂直场景按 scene 选择）。用户平时直接问景点门票、周边游/一日游、\n" +
+        "度假套餐、万豪酒店等，就用本工具拿真实条目——不需要先做行程规划。\n" +
+        "scene 取值与必填参数：\n" +
+        "  attraction=景点/门票/乐园/博物馆（必填 city；景点名放 keyword；类型放 category；等级放 poiLevel）\n" +
+        "  product=旅游商品/玩乐/一日游/周边游/跟团游/门票套餐（必填 query：把城市+需求写成一句，如「三亚 一日游」）\n" +
+        "  package=万豪酒店套餐（keyword / hotelName / city 至少一个）\n" +
+        "  marriott_hotel=万豪集团旗下酒店（必填 city）\n" +
+        "  hotel=酒店列表（必填 city；可带 hotelName/poiName/keyword/hotelStars/hotelTypes/hotelBedTypes/maxPrice/sort/入住日期）\n" +
+        "  flight=机票、train=火车票（必填 from/to，带 departTime 更准；可带 code/seat/maxPrice）\n" +
+        "  auto=自然语言语义搜索（必填 query：跨品类/说不清属于哪类时用）\n" +
+        "返回 items 每条带 name，以及平台给了才有的 price/priceNote/image/rating/address/description/bookingUrl/航班车次时刻；没给就不填，绝不要替平台补价格或编条目。\n" +
+        "价格必须如实转述：priceNote 写「以飞猪页面为准」的不要说成实价；note 提示体验模式/价格脱敏时要转告用户。bookingUrl 是飞猪官方详情/预订链接，可直接给用户。\n" +
+        "边界：本工具只读，不下单、不返回 optionId。用户要比价或订机票/火车票/酒店，用 travel_booking.search（多源比价、可承接 book）；\n" +
+        "用户要做完整行程规划，用 travel.destination-guide / travel.plan-itinerary。\n" +
+        "所有筛选条件必须从用户本次原话提取，没提的一律不填（不要假设星级/价格/品类）。",
+      parameters: {
+        type: "object",
+        properties: {
+          scene: {
+            type: "string",
+            enum: ["attraction", "product", "package", "marriott_hotel", "hotel", "flight", "train", "auto"],
+            description: "检索场景（必填）：attraction 景点门票 / product 旅游商品 / package 万豪套餐 / marriott_hotel 万豪酒店 / hotel 酒店 / flight 机票 / train 火车票 / auto 语义搜索。",
+          },
+          query: { type: "string", description: "自然语言查询（product/auto 必填）：如「三亚 一日游」「带娃去迪士尼有什么推荐」。package 也可用它。" },
+          city: { type: "string", description: "城市/目的地（attraction/hotel/marriott_hotel 必填；package 作省份或城市）。" },
+          keyword: { type: "string", description: "定向关键词（可选）：景点名、商品词、酒店特色，如「迪士尼」「海景」。" },
+          poiName: { type: "string", description: "酒店商圈/地标（可选），如「外滩」「天河」「亚龙湾」。" },
+          hotelName: { type: "string", description: "酒店名（可选，定向查询或万豪套餐）。" },
+          from: { type: "string", description: "出发城市（flight/train 必填）。" },
+          to: { type: "string", description: "到达城市（flight/train 必填）。" },
+          departTime: { type: "string", description: "出发日期（flight/train，可选），YYYY-MM-DD 或完整时间。" },
+          checkInDate: { type: "string", description: "入住日期（hotel/marriott_hotel，可选），YYYY-MM-DD。" },
+          checkOutDate: { type: "string", description: "退房日期（hotel/marriott_hotel，可选），YYYY-MM-DD。" },
+          code: { type: "string", description: "航班号/车次（可选），如 MU5107 / G1027。" },
+          seat: { type: "string", description: "舱位/席别（可选），如「经济舱」「二等座」。" },
+          maxPrice: { type: "number", description: "最高价（可选，CNY）。用户给预算上限时填。" },
+          hotelStars: { type: "string", description: "酒店星级（可选）：1-5 逗号分隔，如「4,5」。用户提星级时填。" },
+          hotelTypes: { type: "string", description: "住宿类型（可选）：hotel / homestay（民宿）/ inn（客栈），逗号分隔。" },
+          hotelBedTypes: { type: "string", description: "床型（可选）：king / twin / multi，逗号分隔。" },
+          sort: {
+            type: "string",
+            description: "排序（可选）：酒店用 price_asc/price_desc/rate_desc/distance_asc/no_rank；机票/火车票用 1-8（3=价格升序）；万豪套餐用 price_asc/price_desc。用户没表达偏好就不填。",
+          },
+          poiLevel: { type: "number", description: "景点等级 1-5（可选），用户说「5A 景区」时填 5。" },
+          category: { type: "string", description: "景点类型（可选）：nature/theme park/water park/museum/zoo/aquarium/ancient town/hot spring 等。" },
+          limit: { type: "number", description: "最多返回条数（可选，默认 12，上限 20）。用户没要求更多就不填。" },
+        },
+        required: ["scene"],
         additionalProperties: false,
       },
     },

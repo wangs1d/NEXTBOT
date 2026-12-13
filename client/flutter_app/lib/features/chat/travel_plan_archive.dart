@@ -26,6 +26,8 @@ import "../../core/utils/agent_result_parser.dart";
 import "../../core/utils/link_utils.dart";
 import "../../widgets/app_window_titlebar.dart";
 import "media_disk_cache.dart";
+import "media_thumbnail.dart";
+import "content_summary_detail_formatter.dart";
 import "travel_image_warmer.dart";
 import "travel_guide_select_card.dart";
 import "travel_hotel_select_card.dart";
@@ -40,6 +42,7 @@ part "travel_ticket_book.dart";
 part "travel_plan_text_sheet.dart";
 part "travel_plan_flow_controller.dart";
 part "travel_plan_inline_view.dart";
+part "travel_plan_summary_card.dart";
 
 // ═══════════════════════════════════════════════════════════════════
 // 旅游界面 v3（应用内「常用工具 → 行程」入口）· 左侧 tab 双空间
@@ -62,6 +65,11 @@ part "travel_plan_inline_view.dart";
 // 供恢复。会话入口收在规划顶栏右侧（历史下拉：新会话 + 历史对话列表），
 // 左侧竖栏保持只放「规划/行程」两个 tab（用户拍板）。
 // 配色全部走 AppPalette + TravelPalette（随主题深/暖变体热切换）。
+//
+// 2026-12-13 新链路：需求对齐后 1 次 ai-search 的 Markdown 直接作为对话正文
+// （规划流的 say 气泡按行内 markdown 渲染），卡片只剩一张 type=plan 的旅游卡片
+// （景点 + 可选交通/住宿，见 travel_plan_summary_card.dart）；筛选卡/交通卡/
+// 住宿卡不再产生，旧会话恢复仍按原卡类型渲染。
 // ═══════════════════════════════════════════════════════════════════
 
 /// 左侧竖向 tab 的宽度。
@@ -297,6 +305,8 @@ class _PlanSessionSummary {
   /// 状态标签（与服务端 sessionStateLabel 的取值一一对应）。
   String get stateLabel => switch (state) {
         "generated" => "已完成",
+        "plan_ready" => "已完成",
+        "ai_ready" => "待补交通住宿",
         "budget_ready" => "待确认预算",
         "wishlist_ready" => "待补心愿",
         "guide_ready" => "待挑想去",
@@ -304,7 +314,7 @@ class _PlanSessionSummary {
         _ => "进行中",
       };
 
-  bool get finished => state == "generated";
+  bool get finished => state == "generated" || state == "plan_ready";
 
   /// 相对时间标签：今天显示 时:分，今年显示 月-日，更早显示 年-月-日。
   String get timeLabel {
@@ -2373,6 +2383,7 @@ enum _FlowKind {
   wishlist,
   transport,
   hotel,
+  plan,
   typing,
   budget,
   draft,
@@ -2388,6 +2399,7 @@ class _FlowItem {
     this.wishlist,
     this.transport,
     this.hotel,
+    this.plan,
     this.budget,
     this.draft,
   });
@@ -2404,6 +2416,8 @@ class _FlowItem {
       _FlowItem._(_FlowKind.transport, transport: data);
   factory _FlowItem.hotel(_HotelCardData data) =>
       _FlowItem._(_FlowKind.hotel, hotel: data);
+  factory _FlowItem.plan(_PlanCardData data) =>
+      _FlowItem._(_FlowKind.plan, plan: data);
   factory _FlowItem.typing() => _FlowItem._(_FlowKind.typing);
   factory _FlowItem.budget(_BudgetData data) =>
       _FlowItem._(_FlowKind.budget, budget: data);
@@ -2421,6 +2435,7 @@ class _FlowItem {
   final _WishlistCardData? wishlist;
   final _TransportCardData? transport;
   final _HotelCardData? hotel;
+  final _PlanCardData? plan;
   final _BudgetData? budget;
   final _DraftData? draft;
 }
@@ -2573,7 +2588,9 @@ class _TurnResult {
             else if (c["type"] == "transport")
               _TransportCardData.fromJson(c)
             else if (c["type"] == "hotel")
-              _HotelCardData.fromJson(c),
+              _HotelCardData.fromJson(c)
+            else if (c["type"] == "plan")
+              _PlanCardData.fromJson(c),
       ],
       budget: json["budget"] is Map<String, dynamic>
           ? _BudgetData.fromJson(json["budget"] as Map<String, dynamic>)

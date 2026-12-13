@@ -17,11 +17,24 @@ part of "travel_plan_archive.dart";
 
 /// 卡片类流条目。
 bool _isPlanCardKind(_FlowKind kind) =>
+    kind == _FlowKind.plan ||
     kind == _FlowKind.guide ||
     kind == _FlowKind.transport ||
     kind == _FlowKind.hotel ||
     kind == _FlowKind.budget ||
     kind == _FlowKind.draft;
+
+/// 规划流里的 Agent 话语：带 Markdown（ai-search 成稿）时按行内 markdown 渲染
+/// （加粗/链接可点），纯文本仍旧走 Text，保持原有排版与性能。
+Widget _planSayText(BuildContext context, String text, TextStyle style) {
+  final bool rich = text.contains("**") || text.contains("](");
+  if (!rich) return Text(text, style: style);
+  return buildInlineMarkdownText(
+    text,
+    style,
+    cs: Theme.of(context).colorScheme,
+  );
+}
 
 /// 分段筛选卡的说明文案：单段卡按段写，兼容多段合卡的旧口径。
 String _planGuideStageDesc(_GuideCardData card) {
@@ -80,9 +93,10 @@ Widget _buildPlanFlowItem({
                 color: isError ? c.orange.withValues(alpha: 0.45) : c.borderSoft),
             borderRadius: BorderRadius.circular(15),
           ),
-          child: Text(
+          child: _planSayText(
+            context,
             item.text,
-            style: TextStyle(
+            TextStyle(
               fontSize: 13.5,
               height: 1.65,
               color: isError ? c.orange : c.text,
@@ -149,8 +163,7 @@ Widget _buildPlanFlowItem({
           icon: Icons.hotel_outlined,
           stage: "住宿挑选",
           lead: card.title,
-          child: TravelHotelSelectCard(
-            data: card.toAgentResult(),
+          child: TravelHotelSelectCard(            data: card.toAgentResult(),
             cs: Theme.of(context).colorScheme,
             onUserAction: (AgentResultAction action,
                 {required AgentResultData cardData}) {
@@ -164,6 +177,13 @@ Widget _buildPlanFlowItem({
             },
           ),
         ),
+      );
+    case _FlowKind.plan:
+      final _PlanCardData card = item.plan!;
+      return _AgentBlock(
+        name: agentLabel,
+        colors: c,
+        child: _PlanSummaryCard(card: card, colors: c),
       );
     case _FlowKind.budget:
       return _AgentBlock(
@@ -269,9 +289,10 @@ Widget _buildInlineFlowItem({
                 color: isError ? c.orange.withValues(alpha: 0.45) : c.borderSoft),
             borderRadius: BorderRadius.circular(15),
           ),
-          child: Text(
+          child: _planSayText(
+            context,
             item.text,
-            style: TextStyle(
+            TextStyle(
               fontSize: 13.5,
               height: 1.65,
               color: isError ? c.orange : c.text,
@@ -344,6 +365,12 @@ Widget _buildInlineFlowItem({
             }
           },
         ),
+      );
+    case _FlowKind.plan:
+      final _PlanCardData card = item.plan!;
+      return _InlineCardBubble(
+        colors: c,
+        child: _PlanSummaryCard(card: card, colors: c),
       );
     case _FlowKind.budget:
       return _InlineCardBubble(

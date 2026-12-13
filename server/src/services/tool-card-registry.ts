@@ -1039,7 +1039,8 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
   // 机票单独出「航班卡」：航司/航班号/起降时刻/价格/预订链接结构化透出，
   // 通用列表卡只有一行价格+标题，用户要的「真实时刻和票价」看不出来。
   // 非机票结果（酒店/火车票）仍走通用报价卡。
-  "travel_booking.search": (r) => buildTravelFlightCard(r) ?? buildBookingSearchCard(r),
+  "travel_booking.search": (r) =>
+    buildTravelFlightCard(r) ?? buildBookingSearchCard(r, { showSource: false }),
   // 叫车报价单独出「选择车型卡」：通用列表卡没有可点的车型入口，手机端
   // 报价只能看不能选（用户反馈）。卡内动作把 optionId + 起终点原样带回，
   // 由 card.action 的两阶段确认闭环，不再让用户打字「就选经济型」。
@@ -1351,8 +1352,20 @@ function buildTravelFlightCard(r: Record<string, unknown>): ToolCardPayload | nu
   };
 }
 
-/** 预订族报价 → 通用列表卡（travel/ride/restaurant/home_service 四族共用）。 */
-function buildBookingSearchCard(r: Record<string, unknown>): ToolCardPayload | null {
+/**
+ * 预订族报价 → 通用列表卡（travel/ride/restaurant/home_service 四族共用）。
+ *
+ * [opts.showSource] 缺省 true：行尾带「来源：X」，卡底 footer 带「来源：商家 ·
+ * 汇总与未取到报价的源明细 · 价格按来源如实标注」。旅游族传 false（2026-12-13
+ * 用户定稿）：footer 那段是给模型看的取数溯源（CLI 装没装、哪个源没取到、怎么
+ * 安装），整段摊在用户卡面上是内部信息外泄——来源如实性仍由回执 note 交给模型
+ * 在正文里转述，卡面只留报价本身。模拟报价标记不属于来源文案，照旧保留。
+ */
+function buildBookingSearchCard(
+  r: Record<string, unknown>,
+  opts: { showSource?: boolean } = {},
+): ToolCardPayload | null {
+  const showSource = opts.showSource ?? true;
   const rawOptions = Array.isArray(r.options) ? r.options : [];
   if (rawOptions.length === 0) return null;
   const providerLabel = str(r.providerLabel) || str(r.provider);
@@ -1364,7 +1377,9 @@ function buildBookingSearchCard(r: Record<string, unknown>): ToolCardPayload | n
     if (!title) continue;
     const desc = str(o.description).slice(0, 30);
     const extra = (o.extra ?? {}) as Record<string, unknown>;
-    const sourceLabel = BOOKING_PRICE_SOURCE_LABELS[str(extra.priceSource)] ?? "";
+    const sourceLabel = showSource
+      ? (BOOKING_PRICE_SOURCE_LABELS[str(extra.priceSource)] ?? "")
+      : "";
     const simulated = o.simulated === true;
     const parts = [
       price != null && price > 0 ? `¥${price}` : "价格以平台为准",
@@ -1377,17 +1392,19 @@ function buildBookingSearchCard(r: Record<string, unknown>): ToolCardPayload | n
   }
   if (items.length === 0) return null;
   const note = str(r.note);
-  const footer = [
-    providerLabel ? `来源：${providerLabel}` : "",
-    note,
-    "价格按来源如实标注，下单结算以平台实价为准",
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const footer = showSource
+    ? [
+        providerLabel ? `来源：${providerLabel}` : "",
+        note,
+        "价格按来源如实标注，下单结算以平台实价为准",
+      ]
+      .filter(Boolean)
+      .join(" · ")
+    : "";
   return {
     title: "📋 可选报价",
     items,
-    footer,
+    ...(footer ? { footer } : {}),
     cardType: "",
   };
 }

@@ -1005,6 +1005,10 @@ function tryMapRender(items) {
       zoom: 13,
       center: wgs2gcj(PLAN.centerLng != null ? PLAN.centerLng : first.lng, PLAN.centerLat != null ? PLAN.centerLat : first.lat),
       mapStyle: 'amap://styles/dark',
+      // 3D 带俯仰角时高德默认在画面顶部画一层浅蓝天空（天穹光晕），
+      // 与行程页深色 UI 打架。skyColor 是高德 2.0 官方 3D 天空色参数，
+      // 直接取页面底色 #0B0C0E，顶部不再出现蓝边。
+      skyColor: '#0B0C0E',
       features: ['bg', 'road', 'building', 'point'],
       showLabel: true, showIndoorMap: false,
       zooms: [3, 20], resizeEnable: true,

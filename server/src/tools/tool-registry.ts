@@ -70,6 +70,12 @@ export type ToolContext = {
   /** 前端 GPS / 浏览器定位（优先于 IP 地理库） */
   clientLocation?: ClientLocationWire;
   /**
+   * 发起本轮的端型（session.init 自报 platform 归一）。手机端不连云端浏览器
+   * （2026-12-13）：要开页面取数的能力（报价代查等）据此按端让位。
+   * 缺省 = 非手机口径（程序化调用 / 自主任务 / 旧客户端）。
+   */
+  deviceClass?: "desktop" | "mobile";
+  /**
    * 按需向客户端请求实时位置（Agent 需要位置时才调用，返回 null 表示不可用/超时）。
    * 由位置类工具（weather.get_local 等）在缺少经纬度时使用。
    *

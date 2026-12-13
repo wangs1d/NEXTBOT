@@ -34,6 +34,17 @@ export {
   type FlyAiCallStats,
 } from "./flyai-quote-source.js";
 export {
+  FLYAI_DISCOVER_SCENES,
+  FLYAI_DISCOVER_SCENE_LABELS,
+  buildFlyaiDiscoverArgs,
+  discoverFlyai,
+  parseFlyaiDiscoverScene,
+  type FlyaiDiscoverInput,
+  type FlyaiDiscoverItem,
+  type FlyaiDiscoverResult,
+  type FlyaiDiscoverScene,
+} from "./flyai-discover.js";
+export {
   clearFlyaiResponseCache,
   dropFlyaiSessionCache,
   flyaiCacheTtlMs,

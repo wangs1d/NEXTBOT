@@ -194,6 +194,8 @@ export async function buildHotelSelectData(args: {
   /** 优先精确询价的酒店名（用户勾选/行程排入，≤3） */
   names?: string[];
   tier?: HotelTier;
+  /** 用户住宿要求关键词（海景/泳池/市中心…）：与档次合并进同一次飞猪查询 */
+  keywords?: string;
   center?: { latitude: number; longitude: number };
   poiName?: string;
   maxDistanceKm?: number;
@@ -219,6 +221,7 @@ export async function buildHotelSelectData(args: {
         checkIn: startDate,
         checkOut,
         ...(args.tier ? { tier: args.tier } : {}),
+        ...(args.keywords ? { keywords: args.keywords } : {}),
         ...(args.center
           ? {
               center: args.center,

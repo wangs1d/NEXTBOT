@@ -227,6 +227,11 @@ export interface PlanningRequest {
   originSource?: 'located';
   /** 出发日 YYYY-MM-DD；未传则按本地今天兜底 */
   startDate?: string;
+  /**
+   * 用户要往返票（会话里先问过）：预算的大交通按返程日查往返总价；
+   * 缺省/false = 单程（标签与说明都写「单程」）。
+   */
+  roundTrip?: boolean;
   /** 同行人构成 */
   party?: TripPreferences['party'];
   /** 心愿景点（必须排进日程；未在 POI 池命中的会如实回报「没找到」） */
@@ -1310,6 +1315,8 @@ export class PlanningService {
       destination: destName,
       startDate,
       endDate,
+      /** 用户要往返票：预算大交通按往返总价计价 */
+      roundTrip: request.roundTrip,
       ctx: pricingCtx,
       data: cacheEntry.data,
       origin: preferences.origin ?? request.origin,
@@ -1527,6 +1534,11 @@ export class PlanningService {
       >;
       /** 模型对目的地内外路由的显式判断；解析结果优先，仅在解析不可用/歧义时兜底 */
       region?: TravelRegion;
+      /**
+       * ai-search 一次成稿给出的景点候选（名字 + 理由）：优先入选，理由直接当
+       * 卡面介绍；没有坐标的候选自动跳过（不进地图/行程）。缺省时完全走原榜单。
+       */
+      aiPicks?: Array<{ name: string; reason?: string }>;
     } = {},
   ): Promise<{
     destination: string;
@@ -1586,6 +1598,24 @@ export class PlanningService {
     const hotList = await hotListPromise;
     const normPoiName = (s: string) =>
       s.toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
+    // ai-search 候选（2026-12-13）：只做「优先排在前 + 理由当介绍」，不改变
+    // 任何价格/图片来源；名字对不上的候选直接忽略，不硬塞。
+    const aiPicks = (opts.aiPicks ?? [])
+      .filter((p) => p && typeof p.name === 'string' && p.name.trim())
+      .slice(0, 6)
+      .map((p) => ({ n: normPoiName(p.name), name: p.name, reason: p.reason }));
+    const aiIndexOf = (name: string): number => {
+      const n = normPoiName(name);
+      if (!n) return 99;
+      const exact = aiPicks.findIndex((p) => p.n === n);
+      if (exact >= 0) return exact;
+      const loose = aiPicks.findIndex((p) => p.n.length >= 3 && (n.includes(p.n) || p.n.includes(n)));
+      return loose >= 0 ? loose : 99;
+    };
+    const aiReasonOf = (name: string): string | undefined => {
+      const i = aiIndexOf(name);
+      return i >= 0 && i < aiPicks.length ? aiPicks[i]!.reason : undefined;
+    };
     const hotByName = new Map<string, (typeof hotList)[number]>();
     for (const h of hotList) {
       const n = normPoiName(h.name);
@@ -1618,6 +1648,8 @@ export class PlanningService {
       if (prefs?.pool && /(泳池|游泳池|水上乐园|pool|swimming|water ?park)/i.test(hay)) {
         s += SCORING.attraction.activities;
       }
+      // ai-search 点名的优先（它是按用户原话语义挑的），其次才是热度与评分
+      if (aiIndexOf(p.name) < 99) s += 4;
       // 热门榜命中加权：榜单名次越靠前加得越多，5A/4A 等级再吃一小笔
       const hot = hotHit(p);
       if (hot) {
@@ -1657,7 +1689,10 @@ export class PlanningService {
       // 用户本轮点名的玩法优先（浮潜/潜水/海边），同分再按榜单名次——不然
       // 说了半天诉求，榜单还是按平台热度原样排。
       const ordered = [...hotList].sort(
-        (a, b) => hotReqScore(b) - hotReqScore(a) || (rankNo(a) || 99) - (rankNo(b) || 99),
+        (a, b) =>
+          aiIndexOf(a.name) - aiIndexOf(b.name) ||
+          hotReqScore(b) - hotReqScore(a) ||
+          (rankNo(a) || 99) - (rankNo(b) || 99),
       );
       const takenPois = new Set<string>();
       const hot: Array<{ h: (typeof hotList)[number] | null; poi: RawPOI | null }> = [];
@@ -1738,7 +1773,10 @@ export class PlanningService {
           latitude: poi.latitude,
           longitude: poi.longitude,
           photos: travelMediaStore.imageUrls('attraction', poi.name, 'curated', dest.destination).slice(0, 3),
-          intro: this._guideIntro(poi, 'view'),
+          intro: (() => {
+            const ai = aiReasonOf(poi.name);
+            return ai ? this._clipIntro(ai) : this._guideIntro(poi, 'view');
+          })(),
           ...(poi.socialHeat ? { heat: { level: poi.socialHeat.level, ...(poi.socialHeat.source ? { source: poi.socialHeat.source } : {}) } } : {}),
           ...(favorite ? { favorite: true } : {}),
           ...(hot?.rankLabel ? { hotRank: hot.rankLabel } : {}),
@@ -1765,7 +1803,7 @@ export class PlanningService {
           latitude: h.latitude ?? undefined,
           longitude: h.longitude ?? undefined,
           photos: [],
-          intro: this._clipIntro(h.description),
+          intro: this._clipIntro(aiReasonOf(h.name) ?? h.description),
           ...(h.price != null
             ? {
                 price: h.price,
@@ -1835,12 +1873,12 @@ export class PlanningService {
             cand.price = hot.price;
             cand.pricePending = false;
             cand.priceNote = hot.price === 0 ? '免费景点' : '飞猪实时票价，以下单页为准';
-            if (hot.description) cand.intro = this._clipIntro(hot.description);
+            if (!aiReasonOf(cand.name) && hot.description) cand.intro = this._clipIntro(hot.description);
           } else {
             cand.price = live?.amount ?? null;
             cand.pricePending = live?.amount == null;
             cand.priceNote = live?.note ?? '实时价查询失败，待核价';
-            if (live?.description) cand.intro = this._clipIntro(live.description);
+            if (!aiReasonOf(cand.name) && live?.description) cand.intro = this._clipIntro(live.description);
           }
           const pics = live?.pics?.length
             ? live.pics
@@ -2565,6 +2603,8 @@ export class PlanningService {
       destination: string;
       startDate: string;
       endDate: string;
+      /** 用户要往返票（会话里先问过）：按返程日查往返总价 */
+      roundTrip?: boolean;
       ctx: PricingContext;
       data: CacheEntry['data'];
       origin?: string;
@@ -2631,6 +2671,7 @@ export class PlanningService {
               destination,
               startDate,
               endDate,
+              roundTrip: opts.roundTrip,
             })
               .then((t) => (t ? { amount: t.amount, label: t.label, note: t.note, ...(t.viaHub ? { viaHub: t.viaHub } : {}) } : null))
               .catch(() => null)
@@ -2669,16 +2710,50 @@ export class PlanningService {
       );
     };
 
-    // 景点票价仍逐点查：城市榜单实测只有少数条目带 ticketInfo.price，
-    // 逐点 search-poi 才是完整真实价源（含免费判定/官方简介/官图）。
-    // 不在这里做裁剪——真实票价优先于省调用；省调用靠缓存复用（同城同点
-    // 结果 6 小时内命中缓存，候选卡查过的这里直接命中，不再出网）。
+    /** 名称归一化：榜单名与行程项名做「同点」对齐（去括号/标点/空白）。 */
+    const normPoi = (s: string) =>
+      (s || '').toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
+    // 酒店池先起跑；榜单回来后再决定景点要不要逐点补查（两条链并行，不多等）
+    const hotelRun = runLimited(hotelTasks);
+    const hotList = await hotListPromise;
+    const hotByName = new Map(hotList.filter((h) => h.price != null).map((h) => [normPoi(h.name), h]));
+    const hotPriceOf = (name: string) => {
+      const n = normPoi(name);
+      if (!n) return null;
+      const exact = hotByName.get(n);
+      if (exact) return exact;
+      for (const [k, h] of hotByName) {
+        if ((k.length >= 3 && n.includes(k)) || (n.length >= 3 && k.includes(n))) return h;
+      }
+      return null;
+    };
+
+    // 景点票价：同一次城市 search-poi（热门榜）已带实价的点直接采用，不再逐点
+    // 再打一次 CLI；只有榜单没给价的点才补查。调用次数随平台返回的数据动态决定，
+    // 不按城市/景点写死——榜单覆盖到的城市，这一步可以一次都不查。
     const attractionTasks: Array<() => Promise<void>> = attractionList.map((name) => async () => {
+      const poi = poiByName.get(name);
+      const hot = hotPriceOf(name);
+      if (hot) {
+        if (hot.mainPic) {
+          void travelMediaStore
+            .localizeAndAttach(
+              'attraction',
+              name,
+              [hot.mainPic],
+              poi ? { latitude: poi.latitude, longitude: poi.longitude } : undefined,
+              undefined,
+              destination,
+              'curated',
+            )
+            .catch(() => undefined);
+        }
+        return;
+      }
       const live = await lookupAttractionPrice(name, destination);
       attractionPrices.set(name, live);
       // 官图种子（curated 级）后台入库：下一轮规划/详情页直接吃本地资产
       if (live.mainPic) {
-        const poi = poiByName.get(name);
         void travelMediaStore
           .localizeAndAttach(
             'attraction',
@@ -2692,24 +2767,10 @@ export class PlanningService {
           .catch(() => undefined);
       }
     });
-    await Promise.all([runLimited(hotelTasks), runLimited(attractionTasks)]);
+    await Promise.all([hotelRun, runLimited(attractionTasks)]);
 
     // 同一 POI 可能在多天出现，待核价按「类型+名称」去重计数（不重复吓用户）
     const pendingKeys = new Set<string>();
-    const hotList = await hotListPromise;
-    const normPoi = (s: string) =>
-      (s || '').toLowerCase().replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·・.,，。:：\-—_/\\|'"“”‘’]/g, '');
-    const hotByName = new Map(hotList.filter((h) => h.price != null).map((h) => [normPoi(h.name), h]));
-    const hotPriceOf = (name: string) => {
-      const n = normPoi(name);
-      if (!n) return null;
-      const exact = hotByName.get(n);
-      if (exact) return exact;
-      for (const [k, h] of hotByName) {
-        if ((k.length >= 3 && n.includes(k)) || (n.length >= 3 && k.includes(n))) return h;
-      }
-      return null;
-    };
     let marketHotels = 0;
     for (const day of days) {
       for (const it of day.items) {

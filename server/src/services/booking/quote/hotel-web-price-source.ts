@@ -81,6 +81,8 @@ export function createFliggyHotelWebSource(deps: FliggyHotelWebSourceDeps): Quot
   return {
     id: SOURCE_ID,
     label: SOURCE_LABEL,
+    // 开页取数：手机端不连云端浏览器，聚合器整类跳过
+    needsBrowser: true,
     supports: (t) => t === "hotel",
     // 串行开 N 家详情页，远超聚合器默认单源超时；浏览器源自己报预算
     timeoutMs: maxHotels * (settleMs + 15_000) + 20_000,

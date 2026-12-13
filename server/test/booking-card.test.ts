@@ -5,24 +5,59 @@ import { BookingService } from "../src/services/booking/booking-service.js";
 import { SimulatedRideProvider } from "../src/services/booking/providers/simulated-ride-provider.js";
 import { handleCardActionEvent } from "../src/ws/handlers/card-action.js";
 
-test("travel_booking.search 回执 → 通用报价卡（价格/来源/估算标注）", () => {
+test("travel_booking.search 回执 → 通用报价卡：卡面不带任何来源文案（2026-12-13 定稿）", () => {
   const card = buildToolCard("travel_booking.search", {
     ok: true,
     provider: "flyai",
-    providerLabel: "飞猪",
+    providerLabel: "旅行票务代办（支付宝 AI 支付）",
     options: [
       { id: "o1", provider: "flyai", title: "MU5107 经济舱", amountCny: 980, currency: "CNY", extra: { priceSource: "api" } },
       { id: "o2", provider: "flyai", title: "HU7802 经济舱", amountCny: 860, currency: "CNY", extra: { priceSource: "estimated" } },
     ],
-    note: "以上为北京→上海 11-11 航班",
+    note: "共 2 条报价，最低 ¥860；未取到报价的源：飞猪 FlyAI（flyai CLI 未安装）",
   });
   assert.ok(card);
   assert.equal(card!.cardType, "");
   assert.equal(card!.items.length, 2);
   assert.ok(card!.items[0].text.includes("¥980"));
-  assert.ok(card!.items[0].text.includes("实时接口"));
-  assert.ok(card!.items[1].text.includes("估算"));
-  assert.ok(card!.footer.includes("以平台实价为准"));
+  assert.ok(card!.items[0].text.includes("MU5107 经济舱"));
+  // 行尾「来源：X」与卡底「来源：商家 · 汇总/失败源明细 · 价格按来源如实标注」全部不进卡面
+  assert.ok(!card!.items[0].text.includes("来源"), card!.items[0].text);
+  assert.ok(!card!.items[1].text.includes("来源"), card!.items[1].text);
+  assert.equal(card!.footer, undefined);
+  const wire = JSON.stringify(card);
+  for (const leaked of ["来源", "未取到报价", "flyai CLI", "支付宝 AI 支付", "以平台实价为准"]) {
+    assert.ok(!wire.includes(leaked), `卡面不应出现「${leaked}」: ${wire}`);
+  }
+});
+
+test("模拟报价标记不属于来源文案：旅游卡去来源后仍保留", () => {
+  const card = buildToolCard("travel_booking.search", {
+    ok: true,
+    providerLabel: "飞猪",
+    options: [
+      { id: "o1", title: "厦门酒店（舒适型）", amountCny: 560, simulated: true, extra: { priceSource: "database" } },
+    ],
+  });
+  assert.ok(card);
+  assert.ok(card!.items[0].text.includes("模拟报价"));
+  assert.ok(!card!.items[0].text.includes("来源"));
+});
+
+test("只有旅游族去掉来源：restaurant / home_service 报价卡仍带来源标注", () => {
+  const receipt = {
+    ok: true,
+    providerLabel: "某点评",
+    options: [{ id: "c1", title: "双人套餐", amountCny: 128, extra: { priceSource: "api" } }],
+    note: "共 1 条报价",
+  };
+  for (const tool of ["restaurant.search", "home_service.search"]) {
+    const card = buildToolCard(tool, receipt);
+    assert.ok(card, tool);
+    assert.ok(card!.items[0].text.includes("来源：实时接口"), card!.items[0].text);
+    assert.ok(card!.footer!.includes("来源：某点评"), card!.footer);
+    assert.ok(card!.footer!.includes("以平台实价为准"), card!.footer);
+  }
 });
 
 test("模拟报价必须带标记；空选项不产卡", () => {

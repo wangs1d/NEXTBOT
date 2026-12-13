@@ -1,5 +1,15 @@
 import type { ToolHandler, ToolContext, ToolRegistry } from "../../tool-registry.js";
 import type { BookingService } from "../../../services/booking/booking-service.js";
+import {
+  discoverFlyai,
+  parseFlyaiDiscoverScene,
+  FLYAI_DISCOVER_SCENE_LABELS,
+  type FlyaiDiscoverInput,
+} from "../../../services/booking/quote/flyai-discover.js";
+import {
+  createDefaultFlyAiRunner,
+  type FlyAiRunner,
+} from "../../../services/booking/quote/flyai-quote-source.js";
 import { travelPlanStore } from "../../../skills/travel-planning/travel-plan-store.js";
 import { resolveActorId } from "../../../agent/actor-id.js";
 
@@ -17,6 +27,8 @@ import { resolveActorId } from "../../../agent/actor-id.js";
 
 export interface TravelBookingModuleDeps {
   bookingService: BookingService;
+  /** 飞猪 FlyAI CLI runner（测试注入桩；缺省走真实 CLI） */
+  flyAiRunner?: FlyAiRunner;
 }
 
 function str(input: Record<string, unknown>, key: string): string | undefined {
@@ -105,6 +117,90 @@ export function createTravelSearchHandler(service: BookingService): ToolHandler 
   };
 }
 
+/**
+ * travel_booking.discover —— 飞猪全品类只读探索（景点/商品/套餐/万豪/酒店/航班/语义搜索）。
+ *
+ * 模型面上由复合工具 `flyai(action=search_hotel|search_flight|…)` 收编：复合层把
+ * action 经 forwardAction 改写成对应 scene 后转发到这里。直接调用时也接受 scene。
+ *
+ * 与 search 的分工：search 走多源聚合、返回可下单的 optionId；discover 只把飞猪
+ * 垂直场景的真实条目（价格/官图/详情链接）如实给出来，不下单、不造价格。
+ */
+export function createTravelDiscoverHandler(runner?: FlyAiRunner): ToolHandler {
+  const activeRunner = runner ?? createDefaultFlyAiRunner();
+  return async (input: Record<string, unknown>) => {
+    const scene = parseFlyaiDiscoverScene(input.scene ?? input.action);
+    if (!scene) {
+      return {
+        ok: false,
+        error:
+          "scene 必须是 attraction / product / package / marriott_hotel / hotel / flight / train / auto 之一",
+      };
+    }
+    const discoverInput: FlyaiDiscoverInput = { scene };
+    for (const key of [
+      "query",
+      "city",
+      "keyword",
+      "poiName",
+      "hotelName",
+      "from",
+      "to",
+      "departTime",
+      "backDate",
+      "depDateStart",
+      "depDateEnd",
+      "backDateStart",
+      "backDateEnd",
+      "transferCity",
+      "journeyType",
+      "checkInDate",
+      "checkOutDate",
+      "code",
+      "seat",
+      "hotelStars",
+      "hotelTypes",
+      "hotelBedTypes",
+      "sort",
+      "category",
+    ] as const) {
+      const v = str(input, key);
+      if (v) discoverInput[key] = v;
+    }
+    for (const key of [
+      "depHourStart",
+      "depHourEnd",
+      "arrHourStart",
+      "arrHourEnd",
+      "maxDurationHour",
+    ] as const) {
+      const v = num(input, key);
+      if (v != null) discoverInput[key] = v;
+    }
+    const maxPrice = num(input, "maxPrice");
+    if (maxPrice != null) discoverInput.maxPrice = maxPrice;
+    const poiLevel = num(input, "poiLevel");
+    if (poiLevel != null) discoverInput.poiLevel = poiLevel;
+    const limit = num(input, "limit");
+    if (limit != null) discoverInput.limit = limit;
+
+    const result = await discoverFlyai(discoverInput, activeRunner);
+    if (!result.ok) return { ok: false, error: result.error ?? "飞猪检索失败" };
+    const label = FLYAI_DISCOVER_SCENE_LABELS[scene];
+    return {
+      ok: true,
+      scene,
+      sceneLabel: label,
+      command: result.command,
+      count: result.items.length,
+      total: result.total ?? result.items.length,
+      items: result.items,
+      ...(result.note ? { note: result.note } : {}),
+      summary: `飞猪${label}实时检索：返回 ${result.items.length} 条${result.note ? `（${result.note}）` : ""}`,
+    };
+  };
+}
+
 /** travel_booking.book —— 两阶段确认下单（创建待支付订单）。 */
 export function createTravelBookHandler(service: BookingService): ToolHandler {
   return async (input: Record<string, unknown>, context: ToolContext) => {
@@ -181,8 +277,9 @@ export function createTravelRefundHandler(service: BookingService): ToolHandler 
 
 /** 注册 travel-booking 全部工具到 ToolRegistry。 */
 export function registerTravelBookingTools(registry: ToolRegistry, deps: TravelBookingModuleDeps): void {
-  const { bookingService } = deps;
+  const { bookingService, flyAiRunner } = deps;
   registry.register("travel_booking.search", createTravelSearchHandler(bookingService));
+  registry.register("travel_booking.discover", createTravelDiscoverHandler(flyAiRunner));
   registry.register("travel_booking.book", createTravelBookHandler(bookingService));
   registry.register("travel_booking.status", createTravelStatusHandler(bookingService));
   registry.register("travel_booking.cancel", createTravelCancelHandler(bookingService));

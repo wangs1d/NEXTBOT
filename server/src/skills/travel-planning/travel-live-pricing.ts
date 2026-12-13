@@ -114,6 +114,21 @@ const cache = new Map<string, CacheEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
 
 /**
+ * 估价缓存的进程内条目上限。条目 key 带会话标识，每开一个对话都会新增一批，
+ * 而读取时只判过期、从不删除——不封顶就是一个只涨不落的 Map。超限时清一遍
+ * 过期条目（正常路径零开销）；全部未过期时任其暂时超限，到 TTL 自然回落。
+ */
+const MAX_CACHE_ENTRIES = 2_000;
+
+function pruneExpiredCacheEntries(): void {
+  if (cache.size <= MAX_CACHE_ENTRIES) return;
+  const now = Date.now();
+  for (const [key, entry] of cache) {
+    if (now - entry.ts >= entry.ttl) cache.delete(key);
+  }
+}
+
+/**
  * 进程内复用（2026-12-12 用户定调：缓存只在当前对话内有效）。
  *
  * 缓存 key 带当前对话标识，换对话/无对话上下文都不复用；TTL 到期即失效。
@@ -131,7 +146,10 @@ async function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promis
   if (running) return running;
   const task = fn()
     .then((value) => {
-      if (storeKey) cache.set(storeKey, { ts: Date.now(), value, ttl });
+      if (storeKey) {
+        pruneExpiredCacheEntries();
+        cache.set(storeKey, { ts: Date.now(), value, ttl });
+      }
       return value;
     })
     .catch((err) => {
@@ -400,6 +418,7 @@ async function searchHotels(
     checkOut?: string;
     sort?: "price_asc" | "rate_desc" | "no_rank";
   },
+  runnerFn: FlyAiRunner = runner,
 ): Promise<HotelItem[]> {
   const args = [
     "search-hotel",
@@ -417,7 +436,7 @@ async function searchHotels(
   if (opts.checkOut) args.push("--check-out-date", opts.checkOut);
   const key = `hotel-list|${args.join("|")}`;
   return cached(key, CACHE_TTL_MS.hotel, async () => {
-    const res = await callFlyAi(runner, args);
+    const res = await callFlyAi(runnerFn, args);
     if ("error" in res) return [];
     const out: HotelItem[] = [];
     for (const item of res.items) {
@@ -645,15 +664,6 @@ function venueCoreOf(venue: string, city: string): string {
   return t.trim();
 }
 
-function isFoodProductTitle(title: string): boolean {
-  return (
-    !!title &&
-    FOOD_HIT_RE.test(title) &&
-    FOOD_STRONG_RE.test(title) &&
-    !FOOD_EXCLUDE_RE.test(title)
-  );
-}
-
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -793,173 +803,6 @@ function groupFoodProducts(city: string, products: FlyaiFoodPick[]): FlyaiFoodPi
   return out;
 }
 
-/**
- * 给美食商品补同店多图：卡面要求「一段小简介 + 三张图」，但飞猪
- * keyword-search 每个商品只返回一张 picUrl。用「门店名 + 餐厅」再搜一次，
- * 收同一家店的其他餐饮商品图（自助/下午茶/套餐等），最多 3 张。
- * 门店名搜不到就保留原图，绝不拿别家店的图凑数。
- */
-const FOOD_ENRICH_BUDGET_MS = 2_000;
-const FOOD_ENRICH_MAX_VENUES = 2;
-
-async function enrichFoodPhotos(city: string, picks: FlyaiFoodPick[]): Promise<void> {
-  const startedAt = Date.now();
-  const cache = new Map<string, string[]>();
-  let enriched = 0;
-  for (const pick of picks) {
-    const photos = (pick.photos?.length ? pick.photos : pick.image ? [pick.image] : [])
-      .filter(Boolean)
-      .slice(0, 3);
-    const venue = pick.venue ?? "";
-    if (!venue || photos.length >= 3) {
-      pick.photos = photos;
-      pick.image = photos[0] ?? pick.image;
-      continue;
-    }
-    if (
-      enriched >= FOOD_ENRICH_MAX_VENUES ||
-      Date.now() - startedAt > FOOD_ENRICH_BUDGET_MS
-    ) {
-      pick.photos = photos;
-      pick.image = photos[0] ?? pick.image;
-      continue;
-    }
-    enriched += 1;
-    let pool = cache.get(venue);
-    if (!pool) {
-      pool = [];
-      const res = await callFlyAi(runner, ["keyword-search", "--query", `${venue} 餐厅`]);
-      if (!("error" in res)) {
-        const core = venueCoreOf(venue, city);
-        for (const item of res.items) {
-          const info = isRecord(item.info) ? item.info : null;
-          if (!info) continue;
-          const title = strOf(info, "title");
-          const pic = strOf(info, "picUrl");
-          if (!pic || !isFoodProductTitle(title)) continue;
-          if (core && !title.includes(core) && !title.includes(venue)) continue;
-          if (!pool.includes(pic)) pool.push(pic);
-          if (pool.length >= 6) break;
-        }
-      }
-      cache.set(venue, pool);
-    }
-    for (const pic of pool) {
-      if (photos.length >= 3) break;
-      if (!photos.includes(pic)) photos.push(pic);
-    }
-    pick.photos = photos;
-    pick.image = photos[0] ?? pick.image;
-  }
-}
-
-/**
- * 给酒店类餐厅找一张「环境图」：用门店名做飞猪关键词搜索，取住宿套餐/酒店
- * 主图（外景/大堂/房间环境）。找不到同名门店就不硬塞。
- */
-function isHotelLikeEnvironmentTitle(title: string): boolean {
-  if (!/(酒店|度假|迎宾馆|套房|房|晚|套餐)/.test(title)) return false;
-  const stay = /(房|套房|晚|入住|住宿)/.test(title);
-  if (!stay && /(自助|美食|火锅|烧烤|餐秀|餐厅|晚餐|早餐|下午茶)/.test(title)) {
-    return false;
-  }
-  return true;
-}
-
-function venueTitleMatches(title: string, venue: string, city: string): boolean {
-  const core = venueCoreOf(venue, city);
-  const hitName = title.includes(venue) || (core.length >= 2 && title.includes(core));
-  if (!hitName) return false;
-  const locations = venue.match(/(海棠湾|亚龙湾|三亚湾|大东海|市中心|市区)/g) ?? [];
-  if (locations.length > 0 && !locations.some((loc) => title.includes(loc))) {
-    return false;
-  }
-  return true;
-}
-
-async function lookupVenueEnvironment(
-  city: string,
-  venue: string,
-): Promise<{ envs: string[]; extras: string[] }> {
-  const name = cleanVenueName(venue);
-  if (!name) return { envs: [], extras: [] };
-  // 酒店套餐图通常是门店环境（外景/大堂/房间）；同一次查询里顺带收
-  // 同店餐饮商品图，给「环境 + 真实菜品」三图位补位。
-  const res = await callFlyAi(runner, ["keyword-search", "--query", `${name} 套餐`]);
-  if ("error" in res) return { envs: [], extras: [] };
-  const envs: string[] = [];
-  const extras: string[] = [];
-  for (const item of res.items) {
-    const info = isRecord(item.info) ? item.info : null;
-    if (!info) continue;
-    const title = strOf(info, "title");
-    const pic = strOf(info, "picUrl");
-    if (!pic || !title) continue;
-    if (!venueTitleMatches(title, name, city)) continue;
-    if (envs.length < 2 && isHotelLikeEnvironmentTitle(title)) {
-      if (!envs.includes(pic)) envs.push(pic);
-      continue;
-    }
-    if (isFoodProductTitle(title) && !extras.includes(pic)) extras.push(pic);
-    if (envs.length >= 2 && extras.length >= 3) break;
-  }
-  return { envs, extras };
-}
-
-/**
- * 卡面三图位：第一张放门店环境图，后两张放真实餐饮商品图。
- * 用户定调（2026-12-12）：总共三张，要有环境，也要有对应的真实菜品照片。
- */
-const FOOD_ENV_LOOKUP_TIMEOUT_MS = 6_000;
-
-async function attachFoodEnvironmentPhotos(
-  city: string,
-  picks: FlyaiFoodPick[],
-): Promise<void> {
-  const jobs = picks.filter(
-    (pick) => !!pick.venue && (pick.photos?.length ?? 0) >= 1,
-  );
-  const queue = [...jobs];
-  const attachOne = async (pick: FlyaiFoodPick): Promise<void> => {
-    const venue = pick.venue ?? "";
-    const found = await Promise.race([
-      lookupVenueEnvironment(city, venue),
-      new Promise<{ envs: string[]; extras: string[] }>((resolve) => {
-        const timer = setTimeout(
-          () => resolve({ envs: [], extras: [] }),
-          FOOD_ENV_LOOKUP_TIMEOUT_MS,
-        );
-        timer.unref?.();
-      }),
-    ]);
-    const foods = [...(pick.photos ?? []), ...found.extras].filter(Boolean);
-    const photos: string[] = [];
-    const push = (pic: string | undefined): void => {
-      if (pic && !photos.includes(pic)) photos.push(pic);
-    };
-    // 优先「1 张环境 + 2 张菜品」；菜品不够时用第二张环境补齐。
-    push(found.envs[0]);
-    push(foods[0]);
-    push(foods[1]);
-    if (photos.length < 3) push(found.envs[1]);
-    if (photos.length < 3) push(foods[2]);
-    if (photos.length === 0) return;
-    pick.photos = photos.slice(0, 3);
-    pick.image = pick.photos[0] ?? pick.image;
-  };
-  // 飞猪 CLI 在 Windows 上并发太多会互相打架：环境查询最多 3 路并发。
-  const workers = Array.from(
-    { length: Math.min(3, queue.length) },
-    async () => {
-      while (queue.length > 0) {
-        const pick = queue.shift();
-        if (pick) await attachOne(pick);
-      }
-    },
-  );
-  await Promise.all(workers);
-}
-
 function foodPickOfProduct(item: Record<string, unknown>): FlyaiFoodPick | null {
   const info = isRecord(item.info) ? item.info : null;
   if (!info) return null;
@@ -1015,89 +858,198 @@ function foodPickOfPoi(item: Record<string, unknown>): FlyaiFoodPick | null {
   };
 }
 
-async function searchFliggyFoodProducts(city: string, limit: number): Promise<FlyaiFoodPick[]> {
-  // 前两条最稳；不够再补一条「特色小吃」，避免三条串行把卡拖慢。
-  const queries = [`${city}美食`, `${city}餐厅`];
+async function searchFliggyFoodProducts(
+  city: string,
+  runnerFn: FlyAiRunner = runner,
+): Promise<FlyaiFoodPick[]> {
+  // 一次查询拿全城美食商品（2026-12-13 定稿）：以前「城市美食 → 餐厅 → 特色小吃」
+  // 串行三次，实测三次返回的商品大量重复。现在只打一次，返回条数完全由飞猪
+  // 返回结果决定——不在取数层截断，展示取几条交给卡片层决定。
   const out: FlyaiFoodPick[] = [];
   const seen = new Set<string>();
-  const collect = async (query: string): Promise<void> => {
-    const res = await callFlyAi(runner, ["keyword-search", "--query", query]);
-    if ("error" in res) return;
-    for (const item of res.items) {
-      const pick = foodPickOfProduct(item);
-      if (!pick) continue;
-      const key = pick.name.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(pick);
-      if (out.length >= limit) return;
-    }
-  };
-  for (const query of queries) {
-    await collect(query);
+  const res = await callFlyAi(runnerFn, ["keyword-search", "--query", `${city}美食`]);
+  if ("error" in res) return out;
+  for (const item of res.items) {
+    const pick = foodPickOfProduct(item);
+    if (!pick) continue;
+    const key = pick.name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(pick);
   }
-  // 只在结果太少时补第三条，避免每次都为多样性多打一次 CLI。
-  if (out.length < 3) await collect(`${city}特色小吃`);
   return out;
 }
 
-async function searchFliggyFoodPois(city: string, limit: number): Promise<FlyaiFoodPick[]> {
-  const keywords = ["美食街", "夜市", "小吃", "海鲜"];
+async function searchFliggyFoodPois(
+  city: string,
+  runnerFn: FlyAiRunner = runner,
+): Promise<FlyaiFoodPick[]> {
+  // 商品不足时的兜底：只查一次「美食街」（不再跑 夜市/小吃/海鲜 三条串行）。
   const out: FlyaiFoodPick[] = [];
   const seen = new Set<string>();
-  for (const keyword of keywords) {
-    const res = await callFlyAi(runner, ["search-poi", "--city-name", city, "--keyword", keyword]);
-    if ("error" in res) continue;
-    for (const item of res.items) {
-      const pick = foodPickOfPoi(item);
-      if (!pick) continue;
-      const key = pick.name.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(pick);
-      if (out.length >= limit) return out;
-    }
+  const res = await callFlyAi(runnerFn, ["search-poi", "--city-name", city, "--keyword", "美食街"]);
+  if ("error" in res) return out;
+  for (const item of res.items) {
+    const pick = foodPickOfPoi(item);
+    if (!pick) continue;
+    const key = pick.name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(pick);
   }
   return out;
 }
 
 /**
- * 城市美食推荐（飞猪 CLI 实时检索，30 分钟缓存）。
- * 商品优先（有官方商品图/价格/落地页）；不足 3 条时用美食街/夜市等 POI 补齐。
+ * 城市美食推荐（飞猪 CLI 实时检索，10 分钟缓存）。
+ *
+ * 只打一次 keyword-search（商品：有官方图/价格/落地页），一条商品合并成一家店；
+ * 结果不足 3 家时再用美食街 POI 兜底一次。整条链路最多 2 次调用，且不截断条数：
+ * 用户要的是「一次调用能返回足够的小吃店」，展示取几条由卡片层决定。
+ * 逐店补图（门店环境图/同店套餐）会为每家店再打一次 CLI，与「一次调用」冲突，
+ * 已于 2026-12-13 取消——卡面只用本次查询返回的官方图。
  */
-export async function lookupFlyaiFoodPicks(city: string, limit = 6): Promise<FlyaiFoodPick[]> {
+export async function lookupFlyaiFoodPicks(
+  city: string,
+  runnerFn: FlyAiRunner = runner,
+): Promise<FlyaiFoodPick[]> {
   const name = (city ?? "").trim();
   if (!name) return [];
-  const key = `food|${name}|${limit}`;
+  const key = `food|${name}`;
   try {
     return await cached(key, CACHE_TTL_MS.attraction, async () => {
-      // 多取一些原始商品：同店商品要合并成一条（一家店 = 一条推荐）。
-      // 60 只是收集上限，实际由飞猪返回条数决定，不会因此多打查询。
-      const rawProducts = await searchFliggyFoodProducts(name, 60);
-      const groups = groupFoodProducts(name, rawProducts);
-      groups.sort(
-        (a, b) => (b.photos?.length ?? 0) - (a.photos?.length ?? 0),
-      );
-      const picks = groups.slice(0, limit);
-      if (picks.length < 3) {
-        const pois = await searchFliggyFoodPois(name, limit - picks.length);
-        picks.push(...pois);
-      }
-      const merged = picks.slice(0, limit);
-      // 先补环境图：已有餐饮商品图的店，加 1 张门店环境图就够三张，
-      // 不用再跑同店补图（省一次 CLI，卡也更早出来）。
-      await attachFoodEnvironmentPhotos(name, merged);
-      await enrichFoodPhotos(name, merged);
-      // 图多的店排前面；用户要「三张：环境 + 真实菜品」，凑不满 3 张的店
-      // 让位给能凑满的，但至少保留 2 家，避免整张卡被过滤空。
-      merged.sort(
-        (a, b) => (b.photos?.length ?? 0) - (a.photos?.length ?? 0),
-      );
-      const full = merged.filter((p) => (p.photos?.length ?? 0) >= 3);
-      return full.length >= 2 ? full : merged;
+      const rawProducts = await searchFliggyFoodProducts(name, runnerFn);
+      const picks = groupFoodProducts(name, rawProducts);
+      if (picks.length < 3) picks.push(...(await searchFliggyFoodPois(name, runnerFn)));
+      // 图多的店排前面（卡面三图位），但不因图片少而丢店。
+      picks.sort((a, b) => (b.photos?.length ?? 0) - (a.photos?.length ?? 0));
+      return picks;
     });
   } catch {
     return [];
+  }
+}
+
+// ──────────────────────────── 一次成稿的候选建议（ai-search） ────────────────────────────
+
+/** ai-search 返回的单个候选：名字 + 落地链接 + 一句理由（没有结构化价格/图片）。 */
+export interface AiTravelPick {
+  name: string;
+  url?: string;
+  reason?: string;
+}
+
+export interface AiTravelPlan {
+  attractions: AiTravelPick[];
+  hotels: AiTravelPick[];
+  flights: AiTravelPick[];
+  summary?: string;
+  /** 原始 Markdown 成稿：直接作为对话正文展示（2026-12-13 新链路） */
+  markdown: string;
+}
+
+const AI_ITEM_RE = /^\*\*\[([^\]]+)\]\(([^)]+)\)\*\*\s*(.*)$/;
+const AI_REASON_RE = /^[-*]\s*\*\*(推荐理由|亮点)\*\*\s*[:：]\s*(.+)$/;
+
+/**
+ * 解析 ai-search 的 Markdown 成稿（2026-12-13）。
+ *
+ * 它是一份给用户看的文案，不是接口字段：只按「### 段落标题 + **[名字](链接)**
+ * + 推荐理由/亮点」这三层宽松解析，任何一层对不上就当没有——上层立刻回退到
+ * 热门榜路径。价格/余票一律不从这里取（它自己也不保证）。
+ */
+export function parseAiTravelPlan(markdown: string): AiTravelPlan {
+  const plan: AiTravelPlan = { attractions: [], hotels: [], flights: [], markdown };
+  const summary: string[] = [];
+  let section: "attractions" | "hotels" | "flights" | "summary" | null = null;
+  let current: AiTravelPick | null = null;
+  for (const raw of markdown.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const heading = /^#{2,4}\s*(.+)$/.exec(line);
+    if (heading) {
+      const title = heading[1]!;
+      current = null;
+      if (/酒店|民宿|住宿/.test(title)) section = "hotels";
+      else if (/航班|机票|交通/.test(title)) section = "flights";
+      else if (/景点|景区|游玩|玩法/.test(title)) section = "attractions";
+      else if (/总结|建议/.test(title)) section = "summary";
+      else section = null;
+      continue;
+    }
+    if (section === "summary") {
+      summary.push(line.replace(/^[-*]\s*/, ""));
+      continue;
+    }
+    if (!section) continue;
+    const item = AI_ITEM_RE.exec(line);
+    if (item) {
+      current = { name: item[1]!.trim(), url: item[2]!.trim() };
+      plan[section].push(current);
+      continue;
+    }
+    const reason = AI_REASON_RE.exec(line);
+    if (reason && current) {
+      const text = reason[2]!.replace(/\*\*/g, "").trim();
+      if (text) current.reason = current.reason ? `${current.reason}；${text}` : text;
+    }
+  }
+  const dedupe = (list: AiTravelPick[], cap: number): AiTravelPick[] => {
+    const seen = new Set<string>();
+    const out: AiTravelPick[] = [];
+    for (const p of list) {
+      const key = p.name.toLowerCase();
+      if (!p.name || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...p, reason: p.reason ? p.reason.slice(0, 120) : undefined });
+      if (out.length >= cap) break;
+    }
+    return out;
+  };
+  plan.attractions = dedupe(plan.attractions, 6);
+  plan.hotels = dedupe(plan.hotels, 4);
+  plan.flights = dedupe(plan.flights, 4);
+  if (summary.length) plan.summary = summary.join("\n").slice(0, 600);
+  return plan;
+}
+
+/**
+ * 需求对齐后一次性问 ai-search，拿一份给用户看的 Markdown 成稿 + 解析出的候选。
+ *
+ * 只有 1 次调用；失败、超时、限流、正文过短都返回 null，调用方回退同城热榜，
+ * 不允许让整条链路跟着一起挂。
+ */
+export async function lookupAiTravelAdvice(
+  query: string,
+  runnerFn: FlyAiRunner = runner,
+): Promise<AiTravelPlan | null> {
+  const q = (query ?? "").trim();
+  if (q.length < 6) return null;
+  const key = `ai-plan|${q}`;
+  try {
+    return await cached(key, CACHE_TTL_MS.attraction, async () => {
+      const res = await runnerFn(["ai-search", "--query", q], 20_000);
+      if (!res.ok || !res.stdout.trim()) return null;
+      let env: unknown;
+      try {
+        env = JSON.parse(res.stdout);
+      } catch {
+        return null;
+      }
+      if (!isRecord(env)) return null;
+      if (env.status !== undefined && Number(env.status) !== 0) return null;
+      const data = env.data ?? env.result;
+      let md = "";
+      if (typeof data === "string") md = data;
+      else if (isRecord(data)) md = strOf(data, "markdown") || strOf(data, "content") || strOf(data, "text");
+      if (!md.trim()) return null;
+      const plan = parseAiTravelPlan(md);
+      // 新一轮链路里 Markdown 本身就是给用户看的正文：解析不出条目也照用，
+      // 只有整段空/过短才当失败（上层回退同城热榜）。
+      return plan.markdown.trim().length >= 20 ? plan : null;
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -1115,6 +1067,8 @@ interface TransportOption {
   legsNote?: string;
   /** 该选项的真实航段（平台返回的 journeys[].segments 全量，含中转段） */
   segments?: TransportLegDetail[];
+  /** amount 是去程单程价（往返查询无票源时的退路），不是往返总价 */
+  oneWay?: boolean;
 }
 
 /**
@@ -1145,16 +1099,32 @@ async function fetchJourneyItems(
   }
 }
 
+/**
+ * 大交通查询（2026-12-13 定稿）：默认只查「出发日 → 目的地」单程；用户明确
+ * 要往返时（会话里先问过）才带 --back-date 查往返总价。
+ *
+ * 此前一律先带 --back-date 查往返、查不到再退单程：同一航线一次规划打两次 CLI，
+ * 而 flyai 1.0.16 的往返查询对大量日期组合直接回「本次查询范围内暂无票源」——
+ * 明明直飞有票，方案里却写成「经上海转机」。现在往返与否由用户先定，金额口径
+ * 如实标注：往返查询无票时不冒充往返价。
+ */
+
 async function searchTransportOption(
   cmd: "search-flight" | "search-train",
   mode: "flight" | "train",
   origin: string,
   destination: string,
   startDate?: string,
-  endDate?: string,
   runnerFn: FlyAiRunner = runner,
-  /** 拼接多程时：只接受在该时刻之后起飞的班次（带最小衔接缓冲） */
-  opts: { afterISO?: string; onError?: () => void } = {},
+  opts: {
+    /** 拼接多程时：只接受在该时刻之后起飞的班次（带最小衔接缓冲） */
+    afterISO?: string;
+    onError?: () => void;
+    /** 直飞/中转交给平台判定：1=直达，2=中转（见 flyai search-flight --help） */
+    journeyType?: 1 | 2;
+    /** 返程日期：用户要往返票时才带（--back-date），价格即往返总价 */
+    backDate?: string;
+  } = {},
 ): Promise<TransportOption | null> {
   const args = [cmd, "--origin", origin, "--destination", destination, "--sort-type", "3"];
   // 多程拼接时不能锁死某一天（上一段可能深夜到达，下一段要到次日才飞）：
@@ -1169,7 +1139,11 @@ async function searchTransportOption(
   } else if (startDate) {
     args.push("--dep-date", startDate);
   }
-  if (endDate) args.push("--back-date", endDate);
+  if (mode === "flight" && opts.journeyType) {
+    args.push("--journey-type", String(opts.journeyType));
+  }
+  const roundTrip = !!opts.backDate;
+  if (roundTrip) args.push("--back-date", opts.backDate!);
   const minDepMs = opts.afterISO
     ? Date.parse(opts.afterISO) + MIN_CONNECTION_BUFFER_MS
     : Number.NEGATIVE_INFINITY;
@@ -1202,12 +1176,13 @@ async function searchTransportOption(
     const codes = legs.map((l) => l.no).filter((n): n is string => !!n);
     const carriers = Array.from(new Set(legs.map((l) => l.carrier).filter((c): c is string => !!c)));
     const viaCities = legs.slice(0, -1).map((l) => l.to).filter(Boolean);
+    const tripKind = roundTrip ? "往返" : "单程";
     const label =
       mode === "flight"
-        ? `往返机票${codes.length ? `（${carriers[0] ?? ""} ${codes.join(" / ")}）` : ""}${
+        ? `${tripKind}机票${codes.length ? `（${carriers[0] ?? ""} ${codes.join(" / ")}）` : ""}${
             viaCities.length ? ` 经${viaCities.join("、")}转机` : ""
           }`
-        : `往返火车票${codes.length ? `（${codes.join(" / ")}）` : ""}`;
+        : `${tripKind}火车票${codes.length ? `（${codes.join(" / ")}）` : ""}`;
     const candidate: TransportOption = {
       mode,
       amount: Math.round(price),
@@ -1215,6 +1190,7 @@ async function searchTransportOption(
       durationMin,
       ...(viaCities.length ? { viaHub: viaCities.join("、") } : {}),
       ...(legs.length ? { segments: legs } : {}),
+      ...(roundTrip ? {} : { oneWay: true }),
     };
     if (!best || candidate.amount < best.amount) best = candidate;
   }
@@ -1264,7 +1240,6 @@ async function lookupMultiHopTransfers(args: {
       from,
       to,
       args.startDate,
-      args.endDate,
       args.runnerFn,
       {
         ...(afterISO ? { afterISO } : {}),
@@ -1281,25 +1256,28 @@ async function lookupMultiHopTransfers(args: {
     const segs = l.segments ?? [];
     return segs.length > 0 ? segs[segs.length - 1]?.arrISO : undefined;
   };
-  const build = (legs: TransportOption[], cities: string[]): TransportOption => ({
-    mode: "flight",
-    amount: legs.reduce((sum, l) => sum + l.amount, 0),
-    durationMin:
-      legs.reduce((sum, l) => sum + l.durationMin, 0) + Math.max(0, legs.length - 1) * 90,
-    ...(cities.length ? { viaHub: cities.join("、") } : {}),
-    label: `转机往返机票（经${cities.join("、")}）`,
-    // 逐段写清真实航段（含平台解析的中转段）：兴义→贵阳 GY7132；贵阳→上海 9C8886…
-    legsNote: legs
-      .map((l) => {
-        const segs = l.segments ?? [];
-        return segs.length > 0
-          ? segs.map((s) => `${s.from}→${s.to}${s.no ? ` ${s.no}` : ""}`).join(" / ")
-          : l.label.replace(/（.*?）/g, "").replace(/\s+/g, "");
-      })
-      .join("；"),
-    segments: legs.flatMap((l) => l.segments ?? []),
-  });
-
+  const build = (legs: TransportOption[], cities: string[]): TransportOption => {
+    const oneWay = legs.some((l) => l.oneWay);
+    return {
+      mode: "flight" as const,
+      amount: legs.reduce((sum, l) => sum + l.amount, 0),
+      durationMin:
+        legs.reduce((sum, l) => sum + l.durationMin, 0) + Math.max(0, legs.length - 1) * 90,
+      ...(cities.length ? { viaHub: cities.join("、") } : {}),
+      label: `转机${oneWay ? "单程" : "往返"}机票（经${cities.join("、")}）`,
+      // 逐段写清真实航段（含平台解析的中转段）：兴义→贵阳 GY7132；贵阳→上海 9C8886…
+      legsNote: legs
+        .map((l) => {
+          const segs = l.segments ?? [];
+          return segs.length > 0
+            ? segs.map((s) => `${s.from}→${s.to}${s.no ? ` ${s.no}` : ""}`).join(" / ")
+            : l.label.replace(/（.*?）/g, "").replace(/\s+/g, "");
+        })
+        .join("；"),
+      segments: legs.flatMap((l) => l.segments ?? []),
+      ...(oneWay ? { oneWay: true } : {}),
+    };
+  };
   // 第一跳：只有真能飞到的枢纽才继续往下找。
   // 串行发 CLI：flyai 在 Windows 上并发多进程时退出码/输出不稳定（实测 4 路
   // 并发会整批拿不到结果），多程本来就是兜底路径，稳比快重要（结果有缓存）。
@@ -1384,7 +1362,7 @@ export interface TransportOptionDetail {
   inbound?: TransportLegDetail;
   /** 去程全部航段（平台返回的 segments[] 全量，含中转段；单段即直飞） */
   segments?: TransportLegDetail[];
-  /** 往返总价（单人）；null=平台未公布（体验模式脱敏），上层如实标「待核价」 */
+  /** 单人单程价（去程）；null=平台未公布（体验模式脱敏），上层如实标「待核价」 */
   amount: number | null;
   /** 去程耗时（分钟） */
   durationMin?: number;
@@ -1392,6 +1370,8 @@ export interface TransportOptionDetail {
   bookingUrl?: string;
   /** 转机经停枢纽（两段拼接选项时有值） */
   viaHub?: string;
+  /** amount 是去程单程价：往返查询无票源、退成单程查到的，卡面必须标「单程」 */
+  oneWay?: boolean;
 }
 
 function isoOf(dateTime: string): string | undefined {
@@ -1426,6 +1406,7 @@ function legDetailOf(seg: Record<string, unknown> | null): TransportLegDetail | 
 function transportDetailFromItem(
   mode: "flight" | "train",
   item: Record<string, unknown>,
+  oneWay = false,
 ): TransportOptionDetail | null {
   const journeys = Array.isArray(item.journeys) ? item.journeys : [];
   const first = isRecord(journeys[0]) ? journeys[0] : null;
@@ -1464,6 +1445,7 @@ function transportDetailFromItem(
     ...(durationMin && durationMin > 0 ? { durationMin } : {}),
     ...(bookingUrl ? { bookingUrl } : {}),
     ...(viaCities.length ? { viaHub: viaCities.join("、") } : {}),
+    ...(oneWay ? { oneWay: true } : {}),
   };
 }
 
@@ -1486,18 +1468,21 @@ async function searchTransportOptionsDetail(
   origin: string,
   destination: string,
   startDate?: string,
-  endDate?: string,
   runnerFn: FlyAiRunner = runner,
   limit = 3,
+  journeyType?: 1 | 2,
+  /** 返程日期：用户要往返时传（价格即往返总价），不传=单程 */
+  backDate?: string,
 ): Promise<TransportOptionDetail[]> {
   const args = [cmd, "--origin", origin, "--destination", destination, "--sort-type", "3"];
   if (startDate) args.push("--dep-date", startDate);
-  if (endDate) args.push("--back-date", endDate);
+  if (mode === "flight" && journeyType) args.push("--journey-type", String(journeyType));
+  if (backDate) args.push("--back-date", backDate);
   // 与行程核价共用同一份原始查询（参数相同就不再出网第二次）
   const { items } = await fetchJourneyItems(args, runnerFn);
   if (!items) return [];
   const details = items
-    .map((it) => transportDetailFromItem(mode, it))
+    .map((it) => transportDetailFromItem(mode, it, !backDate))
     .filter((o): o is TransportOptionDetail => o !== null);
   const ranked = [...dedupeDetails(details)].sort((a, b) => {
     // 有实价者优先（价低在前）；都没价按原序（飞猪相关度）
@@ -1510,8 +1495,8 @@ async function searchTransportOptionsDetail(
 }
 
 /**
- * 往返大交通候选列表（预订选择卡数据源）：机票与火车各取前 N 条真实班次。
- * 出发地无直飞时补转机拼接选项（经枢纽两段实价合计，无逐段时刻——如实不编）。
+ * 大交通候选列表（预订选择卡数据源）：机票与火车各取前 N 条真实班次（单程价）。
+ * 机票先要直达，直达没票再要平台中转方案；两者都没有才自拼多程兜底。
  * 价格脱敏（体验模式）的选项保留但 amount=null，上层标「待核价」。
  */
 export async function lookupTransportOptions(args: {
@@ -1522,6 +1507,13 @@ export async function lookupTransportOptions(args: {
   endDate?: string;
   runner?: FlyAiRunner;
   limit?: number;
+  /** 只查点名的方式（省掉用不上的查询）；缺省机票 + 火车都查 */
+  modes?: Array<"flight" | "train">;
+  /**
+   * 用户明确要往返票（会话里先问过）：带返程日查往返总价；
+   * 缺省或 false = 只查单程（价格标「单程」）。
+   */
+  roundTrip?: boolean;
 }): Promise<{ flights: TransportOptionDetail[]; trains: TransportOptionDetail[] }> {
   const origin = (args.origin ?? "").trim();
   const destination = (args.destination ?? "").trim();
@@ -1530,16 +1522,44 @@ export async function lookupTransportOptions(args: {
   }
   const runnerFn = args.runner ?? runner;
   const limit = args.limit ?? 3;
+  // 往返查询必须有返程日；没有返程日就按单程查（不编一个返程日期）。
+  const backDate = args.roundTrip && args.endDate ? args.endDate : undefined;
+  // 用户说了「坐高铁」就不再查机票与转机航段——调用方的结果池只取火车，机票查了
+  // 也是白查（2026-12-13 实测：偏好高铁时 6 次查询里 4 次是机票/枢纽航段）。
+  const modes = args.modes?.length ? args.modes : ["flight", "train"];
+  const wantFlight = modes.includes("flight");
+  const wantTrain = modes.includes("train");
   try {
+    // 机票：先让平台查直达（--journey-type 1）；直达没票再要平台的中转方案
+    // （--journey-type 2）。中转城市/航段全部来自平台返回，不再自己按枢纽拼。
+    const flightPromise = (async (): Promise<TransportOptionDetail[]> => {
+      if (!wantFlight) return [];
+      const direct = await searchTransportOptionsDetail(
+        "search-flight", "flight", origin, destination, args.startDate, runnerFn, limit, 1, backDate,
+      );
+      if (direct.length > 0) return direct;
+      // 往返查询为空（平台对部分日期组合直接回「暂无票源」）：退一次单程，
+      // 让用户至少看到真实航班，卡面由 oneWay 标记如实写「单程」。
+      if (backDate) {
+        const oneWay = await searchTransportOptionsDetail(
+          "search-flight", "flight", origin, destination, args.startDate, runnerFn, limit, 1,
+        );
+        if (oneWay.length > 0) return oneWay;
+      }
+      return searchTransportOptionsDetail(
+        "search-flight", "flight", origin, destination, args.startDate, runnerFn, limit, 2,
+      );
+    })();
     const [flights, trains] = await Promise.all([
-      searchTransportOptionsDetail(
-        "search-flight", "flight", origin, destination, args.startDate, args.endDate, runnerFn, limit,
-      ),
-      searchTransportOptionsDetail(
-        "search-train", "train", origin, destination, args.startDate, args.endDate, runnerFn, limit,
-      ),
+      flightPromise,
+      wantTrain
+        ? searchTransportOptionsDetail(
+            "search-train", "train", origin, destination, args.startDate, runnerFn, limit,
+            undefined, backDate,
+          )
+        : Promise.resolve([] as TransportOptionDetail[]),
     ]);
-    if (flights.length === 0) {
+    if (wantFlight && flights.length === 0) {
       // 平台直飞/单票中转都没有：按多程真实班次拼接（最多 3 段），每段带真实
       // 航班号与时刻，中转城市来自数据本身，不编造。
       const chains = await lookupMultiHopTransfers({
@@ -1562,6 +1582,7 @@ export async function lookupTransportOptions(args: {
           ...(segs.length > 1 ? { segments: segs } : {}),
           ...(chain.durationMin ? { durationMin: chain.durationMin } : {}),
           ...(chain.viaHub ? { viaHub: chain.viaHub } : {}),
+          ...(chain.oneWay ? { oneWay: true } : {}),
         });
       }
     }
@@ -1620,10 +1641,11 @@ function hotelOptionFromItem(item: Record<string, unknown>, opts?: { fromPicks?:
 }
 
 /**
- * 目的地酒店候选列表（预订选择卡数据源）：
- * 用户勾选的酒店先在同档在售池里按名匹配（池查询与行程核价共用），池里
- * 没有的才补一次关键字精确搜索；其余用同城同档在售酒店补齐。价格按住/
- * 退日期查；脱敏或未公布时 amount=null。
+ * 目的地酒店候选列表（住宿卡 / 住宿选择卡数据源）：
+ * 用户要求（档次 + 位置 + 诉求关键词）合成同一次 search-hotel 查询，一次就
+ * 返回多家满足要求的在售酒店；勾选酒店先在池里按名匹配，只有「点名要住某家」
+ * 且不在池里时才为它补一次同名查询（会话住宿卡不传名字，恒为一次调用）。
+ * 价格按住/退日期查；脱敏或未公布时 amount=null。
  *
  * 传了 center 时按「行程中心」取候选：以 poiName 为检出锚点、评分优先，
  * 只保留 maxDistanceKm 以内（无坐标的保留在末位，不因缺坐标被误杀）。
@@ -1635,7 +1657,7 @@ export async function lookupHotelOptions(args: {
   checkIn?: string;
   checkOut?: string;
   tier?: HotelTier;
-  /** 用户诉求关键词（如「海景」「泳池」「私人泳池」）：额外拉一组匹配酒店并入候选 */
+  /** 用户诉求关键词（如「海景」「泳池」「市中心」）：与档次合并进同一次查询 */
   keywords?: string;
   /** 行程中心：按中心挑附近的在售酒店（住宿选择卡） */
   center?: { latitude: number; longitude: number };
@@ -1645,9 +1667,12 @@ export async function lookupHotelOptions(args: {
   maxDistanceKm?: number;
   /** 卡面总条数上限（含勾选置顶），默认 5 */
   limit?: number;
+  /** 测试注入：替换 flyai CLI runner */
+  runner?: FlyAiRunner;
 }): Promise<HotelOptionDetail[]> {
   const city = (args.city ?? "").trim();
   if (!city) return [];
+  const runnerFn = args.runner ?? runner;
   const limit = Math.max(3, args.limit ?? 5);
   const centerMode = !!args.center;
   try {
@@ -1663,29 +1688,37 @@ export async function lookupHotelOptions(args: {
     const picks = (args.names ?? []).map((n) => n.trim()).filter(Boolean).slice(0, 3);
     const kw = (args.keywords ?? "").trim();
     const poiName = (args.poiName ?? "").trim();
-    // 池优先（2026-12-12）：同档在售池一次查完，勾选酒店先在池里按名匹配，
-    // 池里没有的才补关键字查询——原来每个勾选酒店都要单独打一次 CLI。
-    const [tierPool, kwPool] = await Promise.all([
-      searchHotels(city, {
-        stars: HOTEL_TIER_STARS[args.tier ?? "mid"],
-        ...(centerMode && poiName ? { poiName } : {}),
-        // 按中心选酒店时评分优先（城市全域按价升序会把远郊低价店排到前面）
-        sort: centerMode ? "rate_desc" : "price_asc",
-        checkIn: args.checkIn,
-        checkOut: args.checkOut,
-      }),
-      kw
-        ? searchHotels(city, { keywords: kw, checkIn: args.checkIn, checkOut: args.checkOut })
-        : Promise.resolve([] as HotelItem[]),
-    ]);
+    const stars = HOTEL_TIER_STARS[args.tier ?? "mid"];
+    const searchOpts = {
+      stars,
+      ...(centerMode && poiName ? { poiName } : {}),
+      // 按中心选酒店时评分优先（城市全域按价升序会把远郊低价店排到前面）
+      sort: (centerMode ? "rate_desc" : "price_asc") as "rate_desc" | "price_asc",
+      checkIn: args.checkIn,
+      checkOut: args.checkOut,
+    };
+    // 一次查询（2026-12-13 定稿）：档次与诉求关键词合成同一组筛选条件。
+    // 此前 tierPool / kwPool 各打一次，一张住宿卡就是 2 次 CLI；用户要的是
+    // 「一次调用返回多家满足要求的酒店」。
+    const pool = await searchHotels(
+      city,
+      { ...searchOpts, ...(kw ? { keywords: kw } : {}) },
+      runnerFn,
+    );
+    // 关键词过窄导致无结果：退回同档在售池（只再打一次，且仅在真的为空时）。
+    const tierPool =
+      kw && pool.length === 0 ? await searchHotels(city, searchOpts, runnerFn) : pool;
     const poolHitOf = (name: string): HotelItem | undefined =>
       tierPool.find((h) => sameName(h.name, name));
+    // 只有「用户点名要住某家」且不在池里时，才为它补一次同名查询。
     const missedPicks = picks.filter((name) => !poolHitOf(name));
-    const pickLists = await Promise.all(
-      missedPicks.map((name) =>
-        searchHotels(city, { keywords: name, checkIn: args.checkIn, checkOut: args.checkOut }),
-      ),
-    );
+    const pickLists = missedPicks.length
+      ? await Promise.all(
+          missedPicks.map((name) =>
+            searchHotels(city, { keywords: name, checkIn: args.checkIn, checkOut: args.checkOut }, runnerFn),
+          ),
+        )
+      : [];
     const pickHitOf = (name: string): HotelItem | undefined => {
       const inPool = poolHitOf(name);
       if (inPool) return inPool;
@@ -1703,22 +1736,18 @@ export async function lookupHotelOptions(args: {
       } as Record<string, unknown>);
       if (opt) push({ ...opt, fromPicks: true });
     });
-    // 档次池 + 诉求关键词池一起补齐：诉求命中项先入（用户说的「海景/泳池」优先）。
-    // center 模式下先收更大的池，排序/距离过滤后再截断——不能边收边截，
-    // 否则远郊低价店会把中心附近的好酒店挤出候选。
+    // 池内酒店补齐。center 模式下先收更大的池，排序/距离过滤后再截断——不能
+    // 边收边截，否则远郊低价店会把中心附近的好酒店挤出候选。
     const poolLimit = centerMode ? Math.max(limit * 4, 12) : limit;
-    const fillLists = kw ? [kwPool, tierPool] : [tierPool];
-    for (const list of fillLists) {
-      for (const it of list ?? []) {
-        if (out.length >= poolLimit) break;
-        push(
-          hotelOptionFromItem({
-            ...it,
-            // searchHotels 用的是 rating 字段；hotelOptionFromItem 读 rate
-            rate: it.rating,
-          } as Record<string, unknown>),
-        );
-      }
+    for (const it of tierPool) {
+      if (out.length >= poolLimit) break;
+      push(
+        hotelOptionFromItem({
+          ...it,
+          // searchHotels 用的是 rating 字段；hotelOptionFromItem 读 rate
+          rate: it.rating,
+        } as Record<string, unknown>),
+      );
     }
     if (!centerMode) {
       // 有实价的排前面，勾选置顶的永远最先
@@ -1775,8 +1804,10 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 }
 
 /**
- * 往返大交通最低价（单人）。机票与火车并行查询，按「耗时 ≤12h 的选项中取最低价」
- * 选型：火车 38 小时这种极端行程即使便宜也不作为默认推荐。
+ * 大交通总价（单人）。默认单程；用户明确要往返（roundTrip=true）时按返程日
+ * 查往返总价，往返无票再退一次单程（如实标单程），绝不把去程价冒充往返。
+ * 机票与火车并行查询，按「耗时 ≤12h 的选项中取最低价」选型：火车 38 小时
+ * 这种极端行程即使便宜也不作为默认推荐。
  * 出发地无直飞（直飞查询为空）时，自动按枢纽候选查两段转机实价并同池比价，
  * 如实标注「经 X 转机」；两段也查不到 → null，上层如实标「未含」。
  * 缺出发地/日期查不到 → null。
@@ -1787,6 +1818,11 @@ export async function lookupTransportPrice(args: {
   destination: string;
   startDate?: string;
   endDate?: string;
+  /**
+   * 用户明确要往返票（会话里先问过）：带返程日查往返总价。
+   * 缺省/false = 单程（标签与说明都写「单程」）。
+   */
+  roundTrip?: boolean;
   /** 测试注入：替换 flyai CLI runner */
   runner?: FlyAiRunner;
 }): Promise<LiveTransportPrice | null> {
@@ -1794,11 +1830,37 @@ export async function lookupTransportPrice(args: {
   const destination = (args.destination ?? "").trim();
   if (!origin || !destination || normalizeName(origin) === normalizeName(destination)) return null;
   const runnerFn = args.runner ?? runner;
+  // 往返查询必须有返程日；没有返程日就只查单程（不编一个返程日期）。
+  const backDate = args.roundTrip && args.endDate ? args.endDate : undefined;
   try {
-    const [flight, train] = await Promise.all([
-      searchTransportOption("search-flight", "flight", origin, destination, args.startDate, args.endDate, runnerFn),
-      searchTransportOption("search-train", "train", origin, destination, args.startDate, args.endDate, runnerFn),
-    ]);
+    // 机票：直达一次（--journey-type 1，往返时带返程日）；直达没票再让平台给
+    // 中转方案（type 2）。往返无票时先退一次单程——最多 2 次直飞机票调用。
+    const flightPromise = (async (): Promise<TransportOption | null> => {
+      const direct = await searchTransportOption(
+        "search-flight",
+        "flight",
+        origin,
+        destination,
+        args.startDate,
+        runnerFn,
+        { journeyType: 1, ...(backDate ? { backDate } : {}) },
+      );
+      if (direct) return direct;
+      if (backDate) {
+        const oneWay = await searchTransportOption(
+          "search-flight", "flight", origin, destination, args.startDate, runnerFn, { journeyType: 1 },
+        );
+        if (oneWay) return oneWay;
+      }
+      return searchTransportOption(
+        "search-flight", "flight", origin, destination, args.startDate, runnerFn, { journeyType: 2 },
+      );
+    })();
+    const trainPromise = searchTransportOption(
+      "search-train", "train", origin, destination, args.startDate, runnerFn,
+      { ...(backDate ? { backDate } : {}) },
+    );
+    const [flight, train] = await Promise.all([flightPromise, trainPromise]);
     let pool: TransportOption[] = [flight, train].filter((o): o is TransportOption => !!o);
     if (!flight) {
       const transfers = await lookupMultiHopTransfers({
@@ -1829,7 +1891,7 @@ export async function lookupTransportPrice(args: {
       label: chosen.label,
       ...(chosen.viaHub ? { viaHub: chosen.viaHub } : {}),
       note:
-        `单价按 1 人计，${args.endDate ? "往返" : "单程"}总价${durationNote}` +
+        `单价按 1 人计，${chosen.oneWay ? "单程" : "往返"}总价${durationNote}` +
         (transferNote ? `；${transferNote}` : "") +
         (alternatives.length ? `；另一方案：${alternatives.join("、")}` : "") +
         "，以下单页为准",

@@ -3,10 +3,49 @@
  *
  * 边界区分：
  *   - ride_hailing.*：市内打车，非城际交通票务
- *   - travel.plan-itinerary / travel.search-poi：行程规划与 POI 探索，不报价不下单
+ *   - travel.plan-itinerary / travel.search-poi：行程规划与 POI 候选浏览，不报价不下单
+ *   - travel_booking.discover：飞猪全品类只读探索（景点门票/旅游商品/度假套餐/万豪/
+ *     酒店与航班列表），给真实价格与飞猪链接，不返回 optionId、不承接下单
  *   - travel.departure-advice：出发时间建议
  */
 import type { ToolIntentRule } from "../../tool-search/intent-metadata.js";
+
+/**
+ * 飞猪全品类探索语料（2026-12-13）。
+ *
+ * 同一份语料挂两个入口：
+ *   - `flyai`：模型可见的复合工具（action 分流 8 个垂直场景）；
+ *   - `travel_booking.discover`：被收编的真实执行器（复合层内部转发，模型面隐藏）。
+ * 检索层对两者都要能召回，所以语料共用，避免只改一边造成入口断链。
+ */
+const FLYAI_DISCOVER_ALIASES = [
+  "景点门票", "门票价格", "门票多少钱", "主题乐园", "游乐园", "水族馆", "动物园", "博物馆",
+  "旅游商品", "玩乐", "一日游", "周边游", "跟团游", "自由行套餐",
+  "度假套餐", "酒店套餐", "门票套餐", "演出门票", "旅拍",
+  "万豪", "万豪酒店", "万豪套餐", "marriott",
+  "酒店推荐", "附近酒店", "有什么酒店", "有房吗", "五星级酒店", "民宿推荐",
+  "航班有哪些", "有哪些航班", "直飞航班", "国际航班",
+  "飞猪搜", "飞猪查",
+];
+
+const FLYAI_DISCOVER_EXAMPLES = [
+  "上海外滩附近有什么好酒店",
+  "广州天河五星级酒店有哪些",
+  "深圳今晚还有房吗",
+  "带娃去迪士尼有什么推荐",
+  "三亚周边一日游有哪些",
+  "北京故宫门票多少钱",
+  "三亚亚特兰蒂斯有什么度假套餐",
+  "万豪在三亚有哪些酒店",
+];
+
+const FLYAI_DISCOVER_NEGATIVE_ALIASES = [
+  // 规划/POI 浏览仍归 travel 技能（destination-guide / plan-itinerary /
+  // search-poi）：这些说法不是「查门票/商品」，不让 flyai 抢走规划入口。
+  "行程规划", "帮我规划", "攻略", "怎么安排",
+  "景点推荐", "景点有哪些", "有什么好玩的", "好玩的地方",
+  "确认下单", "取消订单", "改签", "退票",
+];
 
 export const TRAVEL_BOOKING_INTENT_RULES: ToolIntentRule[] = [
   {
@@ -18,10 +57,15 @@ export const TRAVEL_BOOKING_INTENT_RULES: ToolIntentRule[] = [
         "机票", "航班", "火车票", "高铁", "动车", "车票", "酒店", "订房", "住宿",
         "订票", "订机票", "订酒店", "查票价", "比价", "价格对比", "多少钱",
         "去机场的机票", "出差", "差旅", "改签", "退票", "退改",
+        // 全品类探索入口（2026-12-13）：飞猪 CLI 不只服务订票，日常问景点门票/
+        // 周边游/度假套餐/万豪酒店也要能把本能力族拉进候选。
+        "景点", "景点门票", "门票", "门票价格", "一日游", "周边游", "跟团游",
+        "自由行", "度假套餐", "酒店套餐", "万豪", "主题乐园", "乐园",
+        "酒店推荐", "附近酒店", "有房吗", "民宿", "直飞", "国际航班",
       ],
       negativeAliases: [
         "taxi", "ride hailing", "call a car", "打车", "叫车", "网约车",
-        "itinerary planning", "travel guide", "行程规划", "攻略", "景点",
+        "itinerary planning", "travel guide", "行程规划", "攻略",
         "takeout", "外卖",
       ],
       examples: [
@@ -62,7 +106,34 @@ export const TRAVEL_BOOKING_INTENT_RULES: ToolIntentRule[] = [
         "帮我看看下周去三亚的酒店价格",
         "三亚亚特兰蒂斯酒店一晚上多少钱",
       ],
+      negativeAliases: ["行程规划", "旅游攻略", "怎么安排", "景点推荐", "周边游攻略", "帮我规划"],
       negativeExamples: ["确认下单", "取消订单"],
+    },
+  },
+  {
+    exact: "travel_booking.discover",
+    metadata: {
+      // 全场景探索（2026-12-13）：飞猪 CLI 的 8 条子命令里，景点门票/旅游商品/
+      // 度假套餐/万豪酒店/语义搜索此前没有对话入口——用户日常单独问这些时，
+      // 不能只靠旅游规划 skill 的内部调用，必须能被工具检索直接召回到本工具。
+      aliases: FLYAI_DISCOVER_ALIASES,
+      examples: FLYAI_DISCOVER_EXAMPLES,
+      negativeAliases: FLYAI_DISCOVER_NEGATIVE_ALIASES,
+      negativeExamples: [
+        "帮我规划成都三日游行程",
+        "就订这个航班，确认下单",
+        "把我那张机票退了",
+      ],
+    },
+  },
+  {
+    // 复合入口名（模型可见面）。语料与 discover 共用：模型按「景点门票/万豪/
+    // 一日游」这类日常说法检索应命中 flyai，而不是只命中被收编的执行器名。
+    exact: "flyai",
+    metadata: {
+      aliases: FLYAI_DISCOVER_ALIASES,
+      examples: FLYAI_DISCOVER_EXAMPLES,
+      negativeAliases: FLYAI_DISCOVER_NEGATIVE_ALIASES,
     },
   },
   {
@@ -106,5 +177,9 @@ export const TRAVEL_BOOKING_CATEGORY_MAPPING: { name: string; keywords: string[]
     "机票", "航班", "火车票", "高铁", "动车", "车票", "酒店", "订房",
     "订票", "查票价", "比价", "票价", "舱位", "经济舱", "二等座",
     "出差", "差旅", "往返", "单程", "直飞", "中转",
+    // 飞猪全品类探索（景点/商品/套餐/万豪）
+    "景点", "景点门票", "门票", "门票价格", "一日游", "周边游", "跟团游",
+    "自由行", "度假套餐", "酒店套餐", "万豪", "万豪酒店", "民宿",
+    "主题乐园", "乐园", "博物馆", "有房吗", "酒店推荐", "国际航班",
   ],
 };

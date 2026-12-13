@@ -18,7 +18,7 @@
 import { exec, execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readCachedFlyaiStdout, writeCachedFlyaiStdout } from "./flyai-response-cache.js";
 import type {
   QuoteRequest,
@@ -40,6 +40,51 @@ export type FlyAiRunner = (args: string[], timeoutMs?: number) => Promise<FlyAiR
 
 const SOURCE_LABEL = "飞猪 FlyAI（实时API）";
 const DEFAULT_TIMEOUT_MS = 18_000;
+/** CLI 退出崩溃把 stdout 截成空时的重试次数（有输出、或有别的报错都不重试）。 */
+const EMPTY_STDOUT_RETRIES = 2;
+/** 飞猪风控的报错特征：调用过于频繁被临时拦截（HTTP 403，stdout 为空）。 */
+const RISK_CONTROL_RE = /HTTP 403|risk control|Abnormal access behavior/i;
+const RISK_CONTROL_ERROR =
+  "飞猪风控限制：调用过于频繁，被临时拦截（HTTP 403），稍后再试或配置正式 API Key";
+/** 触发风控后的熔断时长。 */
+const RISK_CONTROL_COOLDOWN_MS = 120_000;
+/** 触发风控后的熔断截止时刻：期间不再起 CLI（每次都只会再撞一次 403）。 */
+let riskControlUntil = 0;
+
+/** 退出崩溃的断言每回都有，不算信息；其余 stderr（风控/鉴权/网络）才是真报错。 */
+function stderrNotes(stderr: string): string {
+  return stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/Assertion failed/.test(line))
+    .join(" ")
+    .slice(0, 200);
+}
+
+// 同时在跑的 CLI 进程数上限（FLYAI_MAX_CONCURRENCY 可调，缺省 4）。规划一步会并行
+// 发起十几条查询；实测并发越高空输出越多（6 路并发 24 次里 3 次），飞猪对高频
+// 访问另有风控（HTTP 403）。排队只摊平峰值，总查询数不变。
+let activeCli = 0;
+const cliWaiters: Array<() => void> = [];
+
+function acquireCliSlot(): Promise<void> {
+  const max = Math.max(1, Number(process.env.FLYAI_MAX_CONCURRENCY) || 4);
+  return new Promise<void>((resolve) => {
+    if (activeCli < max) {
+      activeCli += 1;
+      resolve();
+    } else {
+      cliWaiters.push(resolve);
+    }
+  });
+}
+
+function releaseCliSlot(): void {
+  // 名额直接交给下一位等待者（activeCli 不变），没人等才真正腾出
+  const next = cliWaiters.shift();
+  if (next) next();
+  else activeCli -= 1;
+}
 
 interface ExecOnceResult {
   /** true = 可执行文件不存在（未安装） */
@@ -155,6 +200,29 @@ export function resolveFlyAiBin(bin: string): string | null {
   return resolveByName(bin);
 }
 
+/**
+ * 真正要起的命令：Windows 上 npm 全局 shim（flyai.cmd）改用当前 node 直接跑包里的 bundle。
+ *
+ * 经 cmd.exe 调 shim 时，CLI 退出必崩（libuv 断言），cmd.exe 这一档会把已经写完的
+ * stdout 弄丢——本机实测 14 次里 5 次空输出，表现为零星的「实时票价查询失败」。
+ * 直接用 node 跑 bundle 后 14/14 都拿得到结果（断言仍在，但 stdout 完整）。
+ * 不是 shim、或 shim 旁找不到 bundle：按原路径调，行为不变。
+ */
+export function resolveFlyAiCommand(bin: string): { cmd: string; preArgs: string[] } {
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const bundle = join(
+      dirname(bin),
+      "node_modules",
+      "@fly-ai",
+      "flyai-cli",
+      "dist",
+      "flyai-bundle.cjs",
+    );
+    if (existsSync(bundle)) return { cmd: process.execPath, preArgs: [bundle] };
+  }
+  return { cmd: bin, preArgs: [] };
+}
+
 /** 默认 runner：调 PATH 里的 flyai（Windows 下 npm 全局 shim 是 flyai.cmd）。 */
 export function createDefaultFlyAiRunner(): FlyAiRunner {
   return async (args, timeoutMs = DEFAULT_TIMEOUT_MS) => {
@@ -180,7 +248,35 @@ export function createDefaultFlyAiRunner(): FlyAiRunner {
         stderr: "flyai CLI 未安装（npm install -g @fly-ai/flyai-cli，或用 FLYAI_BIN 指定可执行文件路径）",
       };
     }
-    const r = await execOnce(cmd, args, timeoutMs);
+    if (Date.now() < riskControlUntil) {
+      stats.errors += 1;
+      traceFlyaiCall(command, args, startedAt, "error", "风控熔断中");
+      return { ok: false, stdout: "", stderr: RISK_CONTROL_ERROR };
+    }
+    const launch = resolveFlyAiCommand(cmd);
+    const runArgs = [...launch.preArgs, ...args];
+    await acquireCliSlot();
+    let retries = 0;
+    let r: ExecOnceResult;
+    try {
+      r = await execOnce(launch.cmd, runArgs, timeoutMs);
+      // CLI 退出时的 libuv 断言在并发下仍可能把 stdout 截成空（6 路并发实测 24 次
+      // 里 3 次）。只在「空输出、且除退出断言外没有别的报错」时在原超时预算内重试：
+      // 风控/鉴权/网络这类确定性失败重试只会白打，风控时还会越打越久。
+      while (
+        !r.missing &&
+        !r.stdout.trim() &&
+        !stderrNotes(r.stderr) &&
+        retries < EMPTY_STDOUT_RETRIES
+      ) {
+        const left = timeoutMs - (Date.now() - startedAt);
+        if (left < 1_000) break;
+        retries += 1;
+        r = await execOnce(launch.cmd, runArgs, left);
+      }
+    } finally {
+      releaseCliSlot();
+    }
     if (r.missing) {
       stats.errors += 1;
       traceFlyaiCall(command, args, startedAt, "error", "CLI 未安装");
@@ -192,8 +288,34 @@ export function createDefaultFlyAiRunner(): FlyAiRunner {
     }
     // 只缓存成功信封：失败/空输出下次仍走真实请求
     if (isCacheableStdout(r.stdout)) writeCachedFlyaiStdout(args, r.stdout);
-    else if (!r.stdout.trim()) stats.errors += 1;
-    traceFlyaiCall(command, args, startedAt, "ok", r.stderr.trim().slice(0, 80));
+    const notes = stderrNotes(r.stderr);
+    if (!r.stdout.trim()) {
+      // 飞猪风控：调用过于频繁被临时拦截（HTTP 403，stdout 为空）。再打只会继续撞
+      // 403、还可能延长拦截——熔断一段时间，期间只有缓存能出数据。
+      if (RISK_CONTROL_RE.test(notes)) riskControlUntil = Date.now() + RISK_CONTROL_COOLDOWN_MS;
+      stats.errors += 1;
+      traceFlyaiCall(
+        command,
+        args,
+        startedAt,
+        "error",
+        notes.slice(0, 80) || `空输出（已重试 ${retries} 次）`,
+      );
+      return {
+        ok: false,
+        stdout: "",
+        stderr: notes || "flyai CLI 无输出（退出时崩溃截断了 stdout）",
+      };
+    }
+    traceFlyaiCall(
+      command,
+      args,
+      startedAt,
+      "ok",
+      [notes.slice(0, 80), retries ? `空输出重试 ${retries} 次` : ""]
+        .filter(Boolean)
+        .join(" · "),
+    );
     return { ok: true, stdout: r.stdout, stderr: r.stderr };
   };
 }

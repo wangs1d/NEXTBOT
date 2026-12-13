@@ -113,7 +113,9 @@ export function applyCards(text: string, decision: RenderDecision): AppliedCards
   //     身份——cardId 键本身就在剥壳清单里。
   const cardIdentity = (payload: Record<string, unknown>): string => {
     const type = typeof payload.cardType === "string" ? payload.cardType : "";
-    if (!type) return "";
+    // 通用列表卡（报价卡等）的 cardType 是空串：身份照样按内容算。此前这里对
+    // 空卡型直接返回空身份，而空身份等于「没附过」——主链路附一次、done 阶段
+    // 兜底再附一次，手机端一次回复收到两张一模一样的报价卡（2026-12-13 真机）。
     return `${type}#${stableCardId(cardIdentityContent(payload))}`;
   };
   const presentTypes = new Set(

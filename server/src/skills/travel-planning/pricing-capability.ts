@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { getDataDir } from "../../config/data-dir.js";
-import { resolveFlyAiBin } from "../../services/booking/quote/flyai-quote-source.js";
+import { resolveFlyAiBin, resolveFlyAiCommand } from "../../services/booking/quote/flyai-quote-source.js";
 
 /** 查价降级原因的机器可读枚举（前端据此选文案，不做字符串猜测）。 */
 export type PricingDegradeReason = "missing-cli" | "no-key" | "pricing-unknown";
@@ -83,21 +83,40 @@ function probeFlyAi(): TravelCapabilities["flyai"] {
   if (!bin) {
     return { installed: false, bin: null, version: null, keyConfigured: false };
   }
-  let version: string | null = null;
-  try {
-    const out = execFileSync(bin, ["--version"], {
-      timeout: VERSION_TIMEOUT_MS,
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    version = out.trim().split(/\r?\n/)[0]?.slice(0, 40) || null;
-  } catch {
-    // 装上了但 --version 失败（权限/包装脚本异常）：仍算 installed，
-    // 版本未知不影响可用性判断，真实查询会自己暴露问题。
+  const launch = resolveFlyAiCommand(bin);
+  // flyai 本身不认 --version（1.0.16 实测直接报 unknown option）：经 bundle 跑时
+  // 版本读它旁边的 package.json，这才报得出真实版本号。
+  let version: string | null = versionOfBundle(launch.preArgs[0]);
+  if (!version) {
+    try {
+      const out = execFileSync(launch.cmd, [...launch.preArgs, "--version"], {
+        timeout: VERSION_TIMEOUT_MS,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      version = out.trim().split(/\r?\n/)[0]?.slice(0, 40) || null;
+    } catch {
+      // 装上了但 --version 失败（权限/包装脚本异常）：仍算 installed，
+      // 版本未知不影响可用性判断，真实查询会自己暴露问题。
+    }
   }
   const keyConfigured =
     !!(process.env.FLYAI_API_KEY ?? "").trim() || keyConfiguredFromDisk();
   return { installed: true, bin, version, keyConfigured };
+}
+
+/** npm 包布局里 bundle 在 <包>/dist/ 下，版本在 <包>/package.json。 */
+function versionOfBundle(bundle?: string): string | null {
+  if (!bundle) return null;
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(bundle, "..", "..", "package.json"), "utf8")) as {
+      version?: unknown;
+    };
+    const version = typeof pkg.version === "string" ? pkg.version.trim() : "";
+    return version ? version.slice(0, 40) : null;
+  } catch {
+    return null;
+  }
 }
 
 function probePoi(): TravelCapabilities["poi"] {

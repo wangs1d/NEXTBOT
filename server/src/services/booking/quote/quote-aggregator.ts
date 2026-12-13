@@ -57,7 +57,12 @@ export class QuoteAggregator {
   }
 
   async aggregate(req: QuoteRequest, ctx: ToolContext): Promise<QuoteAggregate> {
-    const applicable = this.sources.filter((s) => s.supports(req.type));
+    // 手机端不连云端浏览器（2026-12-13 用户定稿）：要开页面的源整类跳过——不开页、
+    // 不推预览帧，也不进 sources/note（没尝试的源不算「未取到报价的源」）。
+    // 桌面端不变：内置浏览器在线走可见面板，离线走无头兜底。
+    const applicable = this.sources.filter(
+      (s) => s.supports(req.type) && !(ctx.deviceClass === "mobile" && s.needsBrowser),
+    );
     const outcomes = await Promise.all(
       applicable.map(async (source): Promise<QuoteSourceOutcome> => {
         try {

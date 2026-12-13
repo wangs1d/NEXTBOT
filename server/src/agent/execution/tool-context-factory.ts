@@ -16,6 +16,8 @@ import { isSensitiveTool, stableStringify } from "../../services/tool-call-guard
 export type ToolExecutionAccess = {
   agentAccessMode?: AgentAccessMode;
   phoneBridgeOnline?: boolean;
+  /** 发起本轮的端型：手机端不连云端浏览器，浏览器类取数能力据此让位 */
+  deviceClass?: "desktop" | "mobile";
   /** 按需位置：位置类工具（weather.get_local 等）在缺少经纬度时可向客户端请求实时 GPS */
   requestLocation?: (
     reason?: string,
@@ -208,6 +210,7 @@ export class ToolContextFactory {
       clientLocation: base.clientLocation,
       agentAccessMode: base.access?.agentAccessMode,
       phoneBridgeOnline: base.access?.phoneBridgeOnline,
+      deviceClass: base.access?.deviceClass,
       // 按需位置：透传 locationCoordinator 的 requestLocation，天气等位置类工具
       // 在缺少经纬度时才能向客户端下发 agent.location_request 请求实时 GPS。
       requestLocation: base.access?.requestLocation,

@@ -253,6 +253,8 @@ const FEATURE_LABEL_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ["restaurant.", "订餐订座"],
   ["home_service.search", "找家政"],
   ["home_service.", "家政"],
+  ["flyai", "查飞猪"],
+  ["travel_booking.discover", "查飞猪"],
   ["travel_booking.search", "查行程"],
   ["travel_booking.", "行程预订"],
   ["travel_booking", "行程预订"],

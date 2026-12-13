@@ -431,7 +431,10 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
 
   /** GET /travel-map/mobile — 强制手机竖屏版（调试 / 宿主显式指定用） */
   app.get("/travel-map/mobile", async (_req, reply) => {
-    reply.header("Cache-Control", "private, max-age=86400");
+    // 3D 地图（高德 SDK）页面由 App WebView 长期复用，页面改动必须立刻生效：
+    // 不能沿用 /travel-map 的 24h 私有缓存，否则服务端修了页面，手机上还是旧版。
+    // 页面自包含（仅 CDN 的高德 SDK 外链，由 WebView 自己缓存），no-store 代价很小。
+    reply.header("Cache-Control", "no-store");
     reply.type("text/html; charset=utf-8");
     return buildPageHtml("mobile.html");
   });

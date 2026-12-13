@@ -1710,6 +1710,8 @@ if (route.plane === "task") {
       clientLocation: opts?.clientLocation,
       agentAccessMode: access.agentAccessMode,
       phoneBridgeOnline: access.phoneBridgeOnline,
+      // 端型透传到工具上下文：手机端不连云端浏览器，报价代查等据此让位
+      deviceClass: opts?.deviceClass,
       toolRankingHint: this.toolPolicyResolver.resolveRankingHint(actorId),
       visionFrames: opts?.visionFrames,
       interruptedContext: opts?.interruptedContext,
@@ -1979,6 +1981,7 @@ if (route.plane === "task") {
         access: {
           agentAccessMode: ctx.orchestrateToolCtx?.agentAccessMode,
           phoneBridgeOnline: ctx.orchestrateToolCtx?.phoneBridgeOnline,
+          deviceClass: ctx.orchestrateToolCtx?.deviceClass,
           // 按需位置：位置类工具（weather.get_local 等）在缺少经纬度时可向客户端请求实时 GPS。
           requestLocation: (reason, locOpts) =>
             this.locationCoordinator?.requestLocation(

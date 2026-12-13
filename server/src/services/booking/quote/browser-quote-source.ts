@@ -56,6 +56,8 @@ export interface BrowserQuoteSourceConfig {
 export class BrowserQuoteSource implements QuoteSource {
   readonly id: string;
   readonly label: string;
+  /** 开页取数：手机端不连云端浏览器，聚合器整类跳过 */
+  readonly needsBrowser = true;
 
   constructor(
     private readonly browser: BrowserRunner,

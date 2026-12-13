@@ -2358,6 +2358,9 @@ class _TravelMap3dWebViewState extends State<_TravelMap3dWebView> {
         "planId": widget.planId,
         "mapOnly": "1",
         "day": "${widget.day}",
+        // 页面版本戳：旧 APK 的 WebView 可能缓存过旧版 HTML（此前路由给了
+        // max-age=86400），换戳即可绕过本地缓存拿到新页面。页面契约有改动时 +1。
+        "v": "3",
       },
     );
     final WebViewController web = WebViewController()

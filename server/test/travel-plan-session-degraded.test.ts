@@ -31,6 +31,14 @@ const { installTestIdentity } = await import("./support/test-identity.js");
 const { default: Fastify } = await import("fastify");
 import type { PlanningService } from "../src/skills/travel-planning/travel-planning-service.js";
 
+// import 时 .env.local（override:true）会盖掉上面强制的降级端点，本机跑就成了打真
+// LLM 的主链路；加载完再钉一次，本机与 CI 一样走降级路径。飞猪同理指向不存在的
+// 路径：装了全局 CLI 的机器上，单测不该真的去查价。
+process.env.EXTERNAL_MODEL_PROVIDER = "zhipu";
+process.env.ZHIPU_API_KEY = "test-key";
+process.env.ZHIPU_BASE_URL = "http://127.0.0.1:1/v1";
+process.env.FLYAI_BIN = path.join(tmpDir, "definitely-not-exists");
+
 const ACTOR = "probe-actor";
 
 function buildApp() {
@@ -174,11 +182,12 @@ test("行程卡之前推文本版规划：approve 轮 say 带 Markdown 逐日文
   const body = res.json() as { say: string };
   assert.ok(body.say.includes("Day 1"), `文本版规划要有逐日块，实际：${body.say.slice(0, 200)}`);
   assert.ok(body.say.includes("09:00 蜈支洲岛旅游风景区"), "每站一行（时刻 + 站名）");
-  assert.ok(body.say.includes("接下来定大交通"), "文本版之后是大交通确认问句");
+  assert.ok(body.say.includes("接着定大交通"), "文本版之后是大交通确认问句");
+  assert.ok(body.say.includes("行程卡在上面了"), "先给行程卡，再问交通要求");
   await app.close();
 });
 
-test("严格一步一卡：行程卡落地后即使偏好早已说过，也要先文字确认再拉实价（2026-12-12 定稿）", async () => {
+test("行程卡落地后：已知方式不再复问，只补缺的「往返/单程」再拉实价", async () => {
   const app = buildApp();
   const sessionId = "ps-degraded-strict-transport";
   const now = Date.now();
@@ -241,7 +250,9 @@ test("严格一步一卡：行程卡落地后即使偏好早已说过，也要�
     0,
     "行程卡收尾轮不许抢跑交通卡",
   );
-  assert.ok(body.say.includes("高铁还是飞机"), `收尾轮应文字确认出行偏好，实际：${body.say}`);
+  assert.ok(!body.say.includes("高铁还是飞机"), `已知方式不该复问，实际：${body.say}`);
+  assert.ok(body.say.includes("往返还是单程"), `缺的往返维度要问，实际：${body.say}`);
+  assert.ok(body.say.includes("行程卡在上面了"), `先给行程卡、再问要求，实际：${body.say}`);
 
   // 用户答复后偏好落值（拉实价出卡走 tryTransportCardTurn，需真实数据，不在单测内）。
   const res2 = await app.inject({

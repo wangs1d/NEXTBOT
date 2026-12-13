@@ -110,15 +110,22 @@ class TravelPlanFlowController extends ChangeNotifier {
         _append(_FlowItem.hotel(card));
       } else if (card is _GuideCardData) {
         _append(_FlowItem.guide(card));
+      } else if (card is _PlanCardData) {
+        // 旅游卡片整卡替换：交通/住宿补到时换的是同一张卡，不叠加成两张。
+        _flow.removeWhere((_FlowItem f) => f.kind == _FlowKind.plan);
+        _append(_FlowItem.plan(card));
       }
     }
-    if (r.state == "generated" || r.draft != null) _completed = true;
+    if (r.state == "generated" || r.draft != null || r.state == "plan_ready") {
+      _completed = true;
+    }
   }
 
   /// 用户重新补充信息：上一版预算/最终方案与挂起的卡都不再代表当前需求。
   void _dropStaleOutput() {
     _flow.removeWhere(
       (_FlowItem f) =>
+          f.kind == _FlowKind.plan ||
           f.kind == _FlowKind.guide ||
           f.kind == _FlowKind.transport ||
           f.kind == _FlowKind.hotel ||
@@ -552,6 +559,7 @@ class TravelPlanFlowController extends ChangeNotifier {
       "guide" => _FlowItem.guide(_GuideCardData.fromJson(card)),
       "transport" => _FlowItem.transport(_TransportCardData.fromJson(card)),
       "hotel" => _FlowItem.hotel(_HotelCardData.fromJson(card)),
+      "plan" => _FlowItem.plan(_PlanCardData.fromJson(card)),
       _ => null,
     };
   }
@@ -582,12 +590,12 @@ class TravelPlanFlowController extends ChangeNotifier {
       _flowStarted = true;
       _sessionId = sessionId;
       _lastState = state;
-      _completed = state == "generated";
+      _completed = state == "generated" || state == "plan_ready";
       _dossier = dossier;
       _flow
         ..clear()
         ..addAll(restored);
-      if (state == "generated" && draft != null) {
+      if ((state == "generated" || state == "plan_ready") && draft != null) {
         // 已出方案：草案卡补回。2026-12-12 预算卡删除，恢复流不再挂预算卡。
         _flow.add(_FlowItem.draft(draft));
       }

@@ -141,6 +141,11 @@ export interface QuoteSource {
   supports(type: QuoteType): boolean;
   /** 本源超时（缺省用聚合器 timeoutMs）；浏览器代查这类慢源自行报预算 */
   readonly timeoutMs?: number;
+  /**
+   * 取数要开页面（用户可见的内置浏览器 / 服务端无头 Chromium）。手机端不连云端
+   * 浏览器，聚合器对这类源整类跳过——不开页、不推预览帧、不进失败明细。
+   */
+  readonly needsBrowser?: boolean;
   fetch(req: QuoteRequest, ctx: ToolContext): Promise<QuoteSourceResult>;
 }
 

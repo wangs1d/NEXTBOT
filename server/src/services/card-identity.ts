@@ -31,6 +31,15 @@ export const VOLATILE_CARD_ID_RE = /^card_\d+_[0-9a-z]+$/i;
  */
 export const MARKER_SHELL_KEYS = ["avatar", "avatarStyle", "speak", "cardId"] as const;
 
+/**
+ * buildCardMarker 对缺省字段的默认值回填：footer → ""、actions → []。
+ * 已附标记解析出的载荷恒带这些「空默认值」，场景新建的载荷则没有这个键。
+ */
+const MARKER_DEFAULTS: Record<string, (value: unknown) => boolean> = {
+  footer: (value) => value === "",
+  actions: (value) => Array.isArray(value) && value.length === 0,
+};
+
 /** 键序无关的规范化：对象键递归排序后序列化，同一张卡两种来源字节恒等。 */
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
@@ -57,11 +66,17 @@ export function stableCardId(payload: unknown): string {
 /**
  * 去重身份内容：剥掉 marker 展示壳键后的规范化 hash 输入。
  * 场景 payload 与已附标记 payload 在同一张卡上经此归一后字节等价。
+ *
+ * 默认值回填也必须归一（2026-12-13 真机：手机端一次回复收到两张一模一样的
+ * 报价卡）。`actions: payload.actions ?? []` 进 marker 之后，已附卡的身份多了
+ * 一个 `actions: []`、场景新建的没有——两边哈希必不等，applyCards 的去重对
+ * 全部业务报价卡静默失效：主链路附一次、done 阶段兜底再附一次。
  */
 export function cardIdentityContent(payload: Record<string, unknown>): Record<string, unknown> {
   const content: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
     if ((MARKER_SHELL_KEYS as readonly string[]).includes(key)) continue;
+    if (MARKER_DEFAULTS[key]?.(value)) continue;
     content[key] = value;
   }
   return content;

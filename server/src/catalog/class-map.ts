@@ -50,6 +50,8 @@ const RULES: ClassRule[] = [
   { exact: "travel.pickup-send", domain: "travel", action: "communicate", risk: "outbound" },
   { exact: "travel.arrival-ride", domain: "travel", action: "book", risk: "spend" },
   { exact: "travel_booking.search", domain: "travel", action: "query", risk: "read" },
+  { exact: "travel_booking.discover", domain: "travel", action: "query", risk: "read" },
+  { exact: "flyai", domain: "travel", action: "query", risk: "read" },
   { exact: "travel_booking.book", domain: "travel", action: "book", risk: "spend" },
   { exact: "travel_booking.status", domain: "travel", action: "query", risk: "read" },
   { exact: "travel_booking.cancel", domain: "travel", action: "manage", risk: "write" },
