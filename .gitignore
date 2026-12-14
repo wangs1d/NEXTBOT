@@ -158,3 +158,6 @@ scratch/breeze_key_probe.py
 scratch/minimax_stream_probe.py
 sphere-overlay-py/load_overlay_test.py
 
+# APK 构建产物不入库（2026-12-14 补）：单文件超 GitHub 100MB 限制，曾污染提交历史导致推送被拒
+*.apk
+
