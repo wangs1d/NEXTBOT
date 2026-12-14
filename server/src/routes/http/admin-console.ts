@@ -278,6 +278,23 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
     return reply.redirect("/admin#feedback");
   });
 
+  // 主动性 / Muse 链路只属于管理后台：把按 actor 保护的用户诊断转换成
+  // 管理员可审计的只读视图，避免为了后台展示而放宽手机端接口的身份边界。
+  app.get("/api/admin/proactivity/actor", { preHandler: requireAdmin }, async (request, reply) => {
+    const actorId = String((request.query as { actorId?: string }).actorId ?? "").trim();
+    if (!actorId) return reply.code(400).send({ ok: false, error: "actorId required" });
+    const fabric = deps.proactivityFabric;
+    if (!fabric) return { ok: false, error: "proactivity fabric not wired" };
+    return {
+      ok: true,
+      actorId,
+      whySilent: fabric.whySilent?.(actorId) ?? null,
+      goals: fabric.goalView?.(actorId, { includeCompleted: false }) ?? null,
+      ideas: fabric.goalIdeas?.(actorId, 20) ?? null,
+      watchTasks: fabric.watchTasks?.(actorId) ?? null,
+    };
+  });
+
   // ── 客户端版本清单（manifest）管理：后台"下载分发"页直接改 latest/url 发版 ──
   // 与 routes/http/client-manifest.ts 的读取路径保持一致（cwd/config/client-manifest.json，
   // 每次请求实时读取，写完即生效，无需重启）。

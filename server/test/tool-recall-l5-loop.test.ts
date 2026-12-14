@@ -18,14 +18,11 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 const promotion = await import("../src/tools/tool-search/tool-promotion.js");
 const feedback = await import("../src/tools/tool-search/preload-feedback.js");
-const laneSets = await import("../src/external-model/lane-tool-sets.js");
+const laneSets = await import("../src/external-model/tool-exposure-sets.js");
 const turnTrace = await import("../src/external-model/turn-trace.js");
 const peLoop = await import("../src/agent/plan-execute-loop.js");
 const { getBuiltinAgentChatTools } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
-);
-const { MEDIA_MUSIC_CHAT_TOOLS } = await import(
-  "../src/tools/capability-modules/media-music/chat-tools.js"
 );
 
 const STATE_PATH = process.env.AGENT_TOOL_PROMOTION_STATE_PATH;
@@ -100,18 +97,19 @@ test("L5 负反馈：预载 8 次零真实执行 → 冷却降权退出预载；
   feedback.resetPreloadFeedbackState();
   process.env.AGENT_TOOL_PRELOAD_FEEDBACK = "on";
   try {
-    const query = "音乐暂停一下";
-    // 族序修正后（2026-10-10）：media 族按 BM25 相关度降序注入，media.pause 升到
-    // 头部不再被截；仍占 cap 槽的是相关度靠后的混域尾槽工具——负反馈治的是这类
-    // 「占槽零转化」。
+    // 2026-12-14：media 族工具已整族删除，目标点信号改为 voice.speak。
+    const target = "voice.speak";
+    const query = "用语音跟我说";
+    // 相关度最高的目标工具升到头部不再被截；仍占 cap 槽的是相关度靠后的
+    // 混域尾槽工具——负反馈治的是这类「占槽零转化」。
     const before = laneSets.buildDomainPreloadTools(query, corpus).map(toolName);
-    const noise = before.find((n) => n !== "media.pause" && !n.startsWith("media.")) ?? before[before.length - 1]!;
-    assert.ok(noise && noise !== "media.pause", `应存在非目标噪声工具: ${before.join(",")}`);
+    const noise = before.find((n) => n !== target && !n.startsWith("voice.")) ?? before[before.length - 1]!;
+    assert.ok(noise && noise !== target, `应存在非目标噪声工具: ${before.join(",")}`);
     assert.ok(before.includes(noise), `噪声工具应占槽: ${before.join(",")}`);
-    assert.ok(before.includes("media.pause"), `族序修正后 media.pause 应在头部: ${before.join(",")}`);
+    assert.ok(before.includes(target), `目标工具应在预载头部: ${before.join(",")}`);
     // 打开真实执行闸（生产里由 ToolContextFactory.execute 触发；测试里用无关工具
     // 的真实执行置位，不碰目标工具的计数）
-    feedback.recordPreloadExecution("media.search", true);
+    feedback.recordPreloadExecution("gate.opener", true);
     // 模拟反复预载但从未被调：直接灌注入计数到阈值（buildDomainPreloadTools
     // 出口的副作用记录也会累积，这里再手动灌满，两侧同源）
     for (let i = 0; i < feedback.PRELOAD_DEWEIGHT_INJECTION_THRESHOLD; i++) {
@@ -186,9 +184,9 @@ test("L6 参数级失败率：paramError 调用计数与占比口径", () => {
   assert.ok(Math.abs(s.paramErrorRate - 1 / 3) < 1e-9, `paramErrorRate=${s.paramErrorRate}`);
 });
 
-// ── 语料（与 l1-l4 / benchmark 同口径：builtin + media-music + travel 族） ──
+// ── 语料（与 l1-l4 / benchmark 同口径：builtin + travel 族） ──
 
-const corpus: ChatCompletionTool[] = [...getBuiltinAgentChatTools(), ...MEDIA_MUSIC_CHAT_TOOLS];
+const corpus: ChatCompletionTool[] = [...getBuiltinAgentChatTools()];
 const TRAVEL_DESCRIPTIONS: Record<string, string> = {
   "travel.plan-itinerary":
     "生成旅游行程规划：根据用户的目的地、天数与偏好生成完整结构化行程，按天拆分景点/酒店/餐厅，含时间安排、交通衔接、建议游览时长、小贴士、预订提示与价格汇总。" +

@@ -932,11 +932,28 @@ export async function lookupFlyaiFoodPicks(
 
 // ──────────────────────────── 一次成稿的候选建议（ai-search） ────────────────────────────
 
-/** ai-search 返回的单个候选：名字 + 落地链接 + 一句理由（没有结构化价格/图片）。 */
+/** ai-search 返回的单个候选：名字 + 落地链接 + 要点行（没有结构化价格/图片）。 */
 export interface AiTravelPick {
   name: string;
   url?: string;
   reason?: string;
+  /** 条目下的全部要点行（标签 + 原文全文），自渲染用（2026-12-14 用户定稿：只取内容、用自己的格式渲染） */
+  notes?: AiTravelNote[];
+}
+
+/** 条目要点行：`- **标签**：内容`（标签可为空 = 未带格式的补充行） */
+export interface AiTravelNote {
+  label: string;
+  text: string;
+}
+
+/** ai-search 成稿的一个分段（标题 + 该段全部条目；kind 仅用于候选归类，条目渲染不区分） */
+export interface AiTravelSection {
+  title: string;
+  /** 原 markdown 标题级别（2-4），自渲染保持层级 */
+  level: number;
+  kind: "attractions" | "hotels" | "flights" | null;
+  items: AiTravelPick[];
 }
 
 export interface AiTravelPlan {
@@ -944,56 +961,125 @@ export interface AiTravelPlan {
   hotels: AiTravelPick[];
   flights: AiTravelPick[];
   summary?: string;
-  /** 原始 Markdown 成稿：直接作为对话正文展示（2026-12-13 新链路） */
+  /** 解析出的分段（自渲染输入，2026-12-14） */
+  sections?: AiTravelSection[];
+  /** 「行程参考」段的原文行（Day 1…） */
+  dayPlan?: string[];
+  /** 最终给用户看的 Markdown（成功解析时=自渲染稿，解析不出结构时=消毒后的原文） */
   markdown: string;
 }
 
-const AI_ITEM_RE = /^\*\*\[([^\]]+)\]\(([^)]+)\)\*\*\s*(.*)$/;
-const AI_REASON_RE = /^[-*]\s*\*\*(推荐理由|亮点)\*\*\s*[:：]\s*(.+)$/;
+// 条目行：兼容 **[名字](链接)**（飞猪原生）与 [名字](链接)（消毒后）两种形态。
+const AI_ITEM_RE = /^(?:\*\*)?\[([^\]]+)\]\(([^)]+)\)(?:\*\*)?\s*(.*)$/;
+// 要点行：- **亮点**：…（标签放宽到任意非 * 内容，兼容「权衡」等）
+const AI_NOTE_RE = /^[-*]\s*\*\*([^*]+)\*\*\s*[:：]\s*(.+)$/;
 
 /**
- * 解析 ai-search 的 Markdown 成稿（2026-12-13）。
+ * ai-search 成稿消毒（2026-12-14 用户反馈：满屏网址 + 机器串泄漏）。
  *
- * 它是一份给用户看的文案，不是接口字段：只按「### 段落标题 + **[名字](链接)**
- * + 推荐理由/亮点」这三层宽松解析，任何一层对不上就当没有——上层立刻回退到
- * 热门榜路径。价格/余票一律不从这里取（它自己也不保证）。
+ * 1) `<spot_entity>name:兴义赵庄度假酒店;type=hotel;id:10092149</spot_entity>`
+ *    —— 飞猪内部实体标记，会原样漏进正文变成机器串（用户看到的「JSON」）。
+ *    取回 name 作纯文本，其余字段丢弃；绝不给没给链接的条目编造 URL。
+ * 2) `**[名字](链接)**` → `[名字](链接)` —— 手机端行内 markdown 解析器的加粗
+ *    分支不递归解析内层链接，外层加粗会把整个 router.feizhu.com 长链当文字
+ *    顶出来（满屏网址的根因）；去掉外层加粗后客户端把链接渲染成可点击的名字，
+ *    URL 藏进点击目标。
+ */
+function sanitizeAiTravelMarkdown(md: string): string {
+  return md
+    .replace(/<spot_entity>([\s\S]*?)<\/spot_entity>/g, (_m: string, body: string) => {
+      const name = /name[:：]\s*([^;；]+)/.exec(body)?.[1]?.trim() ?? "";
+      return name;
+    })
+    .replace(/\*\*\[([^\]]+)\]\(([^)]+)\)\*\*/g, "[$1]($2)")
+    // 消毒残渣清理：名字被取空时留下的孤立 ** 加粗对
+    .replace(/\*\*\*\*/g, "");
+}
+
+/**
+ * 解析 ai-search 的 Markdown 成稿（2026-12-14 重构：分段全量解析）。
+ *
+ * 上层（2026-12-14 用户定稿）只用它的**内容**、用我们自己的格式重排渲染，
+ * 飞猪原文不再直接进气泡。所以这里按「### 分段标题 + 条目行 + 要点行」三层
+ * 全量解析成分段结构（sections + dayPlan + summary），渲染层据此重组；
+ * 任何一层对不上就当没有，上层保留消毒后的原文兜底。
+ * 价格/余票一律不从这里取（它自己也不保证）。
  */
 export function parseAiTravelPlan(markdown: string): AiTravelPlan {
   const plan: AiTravelPlan = { attractions: [], hotels: [], flights: [], markdown };
+  const sections: AiTravelSection[] = [];
   const summary: string[] = [];
-  let section: "attractions" | "hotels" | "flights" | "summary" | null = null;
+  const dayPlan: string[] = [];
+  let section: AiTravelSection | "summary" | "dayPlan" | null = null;
   let current: AiTravelPick | null = null;
   for (const raw of markdown.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    const heading = /^#{2,4}\s*(.+)$/.exec(line);
+    const heading = /^#{1,6}\s*(.+)$/.exec(line);
     if (heading) {
-      const title = heading[1]!;
+      const title = heading[1]!.trim();
+      const level = (heading[0]!.match(/^#+/)?.[0]?.length ?? 2);
       current = null;
-      if (/酒店|民宿|住宿/.test(title)) section = "hotels";
-      else if (/航班|机票|交通/.test(title)) section = "flights";
-      else if (/景点|景区|游玩|玩法/.test(title)) section = "attractions";
-      else if (/总结|建议/.test(title)) section = "summary";
-      else section = null;
+      if (/总结/.test(title)) section = "summary";
+      else if (/行程参考|每日安排|按天/.test(title)) section = "dayPlan";
+      else {
+        const known: AiTravelSection = {
+          title,
+          level,
+          kind: /酒店|民宿|住宿/.test(title)
+            ? "hotels"
+            : /航班|机票|交通/.test(title)
+              ? "flights"
+              : /景点|景区|游玩|玩法|乐园/.test(title)
+                ? "attractions"
+                : null,
+          items: [],
+        };
+        sections.push(known);
+        section = known;
+      }
       continue;
     }
     if (section === "summary") {
       summary.push(line.replace(/^[-*]\s*/, ""));
       continue;
     }
-    if (!section) continue;
-    const item = AI_ITEM_RE.exec(line);
-    if (item) {
-      current = { name: item[1]!.trim(), url: item[2]!.trim() };
-      plan[section].push(current);
+    if (section === "dayPlan") {
+      dayPlan.push(line);
       continue;
     }
-    const reason = AI_REASON_RE.exec(line);
-    if (reason && current) {
-      const text = reason[2]!.replace(/\*\*/g, "").trim();
-      if (text) current.reason = current.reason ? `${current.reason}；${text}` : text;
+    if (section) {
+      const item = AI_ITEM_RE.exec(line);
+      if (item) {
+        current = { name: item[1]!.trim(), url: item[2]!.trim(), notes: [] };
+        section.items.push(current);
+        continue;
+      }
+      // 纯名加粗行（无链接条目，消毒后 spot_entity 也落成这个形态）：自成一条
+      const boldName = /^\*\*([^*]+)\*\*$/.exec(line);
+      if (boldName) {
+        current = { name: boldName[1]!.trim(), notes: [] };
+        section.items.push(current);
+        continue;
+      }
+      const note = AI_NOTE_RE.exec(line);
+      if (note && current) {
+        current.notes!.push({ label: note[1]!.trim(), text: note[2]!.trim() });
+        continue;
+      }
+      // 要点格式没对上但跟着条目的散文行：保留内容（无标签）
+      if (current) {
+        current.notes!.push({
+          label: "",
+          text: line.replace(/^[-*]\s*/, "").replace(/\*\*/g, "").trim(),
+        });
+      }
     }
   }
+  plan.sections = sections;
+  if (dayPlan.length) plan.dayPlan = dayPlan;
+  const picksOf = (kind: NonNullable<AiTravelSection["kind"]>): AiTravelPick[] =>
+    sections.flatMap((s) => (s.kind === kind ? s.items : []));
   const dedupe = (list: AiTravelPick[], cap: number): AiTravelPick[] => {
     const seen = new Set<string>();
     const out: AiTravelPick[] = [];
@@ -1001,16 +1087,60 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
       const key = p.name.toLowerCase();
       if (!p.name || seen.has(key)) continue;
       seen.add(key);
-      out.push({ ...p, reason: p.reason ? p.reason.slice(0, 120) : undefined });
+      // reason 口径与旧版一致：推荐理由/亮点合并、截 120（候选面用）；notes 保留全文
+      const reasonTexts = (p.notes ?? [])
+        .filter((n) => n.label === "推荐理由" || n.label === "亮点")
+        .map((n) => n.text);
+      const reason = reasonTexts.join("；");
+      out.push({
+        ...p,
+        reason: reason ? reason.slice(0, 120) : undefined,
+      });
       if (out.length >= cap) break;
     }
     return out;
   };
-  plan.attractions = dedupe(plan.attractions, 6);
-  plan.hotels = dedupe(plan.hotels, 4);
-  plan.flights = dedupe(plan.flights, 4);
+  plan.attractions = dedupe(picksOf("attractions"), 6);
+  plan.hotels = dedupe(picksOf("hotels"), 4);
+  plan.flights = dedupe(picksOf("flights"), 4);
   if (summary.length) plan.summary = summary.join("\n").slice(0, 600);
   return plan;
+}
+
+/**
+ * 用我们自己的 Markdown 格式重排 ai-search 的内容（2026-12-14 用户定稿）。
+ *
+ * 只取飞猪的内容（条目名/链接/亮点/推荐理由/权衡/行程参考/总结），
+ * 结构由我们定：条目名裸链接（客户端渲染成可点击名字，URL 不裸露）、
+ * 要点行统一 `- 标签：内容`、机器标记与加粗包链接不复存在。
+ * 任何一段没有内容就不输出该段标题（wrapper 标题不保留）。
+ */
+export function renderAiTravelPlanOwn(plan: AiTravelPlan): string {
+  const out: string[] = [];
+  for (const s of plan.sections ?? []) {
+    if (!s.items.length) continue;
+    out.push(`${"#".repeat(Math.min(Math.max(s.level, 2), 4))} ${s.title}`);
+    for (const it of s.items) {
+      // 链接不包加粗（客户端加粗分支不解析内层链接，会裸露整条 URL）
+      out.push(it.url ? `[${it.name}](${it.url})` : `**${it.name}**`);
+      for (const n of it.notes ?? []) {
+        const text = n.text.trim();
+        if (!text) continue;
+        out.push(n.label ? `- ${n.label}：${text}` : `- ${text}`);
+      }
+      out.push("");
+    }
+  }
+  if (plan.dayPlan?.length) {
+    out.push("## 行程参考");
+    out.push(...plan.dayPlan);
+    out.push("");
+  }
+  if (plan.summary?.trim()) {
+    out.push("## 总结");
+    out.push(plan.summary.trim());
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**
@@ -1028,7 +1158,9 @@ export async function lookupAiTravelAdvice(
   const key = `ai-plan|${q}`;
   try {
     return await cached(key, CACHE_TTL_MS.attraction, async () => {
-      const res = await runnerFn(["ai-search", "--query", q], 20_000);
+      // ai-search 是一次完整语义搜索+成稿，线上实测稳定 21~23s；20s 会被掐断成空输出，
+      // 导致本该走新路由的请求全部降级到老引擎（出 POI 地图卡）。给 60s，留波动与空输出重试余量。
+      const res = await runnerFn(["ai-search", "--query", q], 60_000);
       if (!res.ok || !res.stdout.trim()) return null;
       let env: unknown;
       try {
@@ -1043,7 +1175,12 @@ export async function lookupAiTravelAdvice(
       if (typeof data === "string") md = data;
       else if (isRecord(data)) md = strOf(data, "markdown") || strOf(data, "content") || strOf(data, "text");
       if (!md.trim()) return null;
-      const plan = parseAiTravelPlan(md);
+      const plan = parseAiTravelPlan(sanitizeAiTravelMarkdown(md));
+      // 2026-12-14 用户定稿：只用 ai-search 的内容，正文用我们自己的格式渲染。
+      // 解析出任何条目/行程参考才重排；纯散文型回答（无结构）保留消毒后原文兜底。
+      const hasStructure =
+        (plan.sections ?? []).some((s) => s.items.length > 0) || (plan.dayPlan?.length ?? 0) > 0;
+      if (hasStructure) plan.markdown = renderAiTravelPlanOwn(plan);
       // 新一轮链路里 Markdown 本身就是给用户看的正文：解析不出条目也照用，
       // 只有整段空/过短才当失败（上层回退同城热榜）。
       return plan.markdown.trim().length >= 20 ? plan : null;

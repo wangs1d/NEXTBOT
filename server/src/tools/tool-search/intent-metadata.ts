@@ -35,7 +35,7 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
     prefix: "shopping.",
     metadata: {
       aliases: ["shopping", "buy", "compare prices", "product recommendation", "购物", "比价", "推荐商品", "查订单", "订单状态"],
-      negativeAliases: ["phone call", "desktop movement", "weather lookup"],
+      negativeAliases: ["desktop movement", "weather lookup"],
       examples: ["compare prices for headphones", "recommend a power bank for travel"],
       negativeExamples: ["call me later", "move the desktop avatar"],
     },
@@ -47,14 +47,6 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
       negativeAliases: ["takeout rider status", "desktop screenshot", "weather lookup"],
       examples: ["我的快递到哪了", "查一下这个订单的物流", "帮我看下淘宝订单发货没"],
       negativeExamples: ["外卖骑手到了吗", "帮我截个图"],
-    },
-  },
-  {
-    exact: "shopping.suggest",
-    metadata: {
-      aliases: ["buy product", "shopping advice", "买东西", "商品推荐", "买什么", "买什么好", "性价比", "求推荐", "种草", "双十一买什么"],
-      examples: ["help me pick a laptop under budget", "双十一买什么耳机性价比高", "预算五千买什么笔记本"],
-      negativeExamples: ["what time is it now"],
     },
   },
   {
@@ -88,7 +80,7 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
     prefix: "budget.",
     metadata: {
       aliases: ["budget", "cost estimate", "expense planning", "预算", "花费"],
-      negativeAliases: ["desktop screenshot", "phone reminder"],
+      negativeAliases: ["desktop screenshot", "reminder"],
       examples: ["estimate my trip budget"],
     },
   },
@@ -98,7 +90,7 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
       aliases: ["weather", "forecast", "temperature", "天气", "气温"],
       negativeAliases: ["shopping", "wallet transfer", "desktop automation"],
       examples: ["what's the weather in Beijing today"],
-      negativeExamples: ["compare the price of a phone"],
+      negativeExamples: ["compare product prices"],
     },
   },
   {
@@ -123,18 +115,9 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
     prefix: "payment.",
     metadata: {
       aliases: ["payment", "pay order", "收银台", "支付订单", "扫码支付", "支付宝", "微信支付"],
-      negativeAliases: ["weather", "desktop screenshot", "phone call"],
+      negativeAliases: ["weather", "desktop screenshot"],
       examples: ["create an alipay order", "query payment order status"],
       negativeExamples: ["compare product prices"],
-    },
-  },
-  {
-    prefix: "phone",
-    metadata: {
-      aliases: ["phone", "call", "message", "ring", "电话", "短信"],
-      negativeAliases: ["shopping", "price compare", "weather"],
-      examples: ["call me to remind me", "send me a phone reminder"],
-      negativeExamples: ["recommend a headset"],
     },
   },
   {
@@ -173,7 +156,7 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
     prefix: "browser.",
     metadata: {
       aliases: ["browser", "web page", "cookie", "page read", "浏览器", "网页"],
-      negativeAliases: ["phone reminder", "weather only"],
+      negativeAliases: ["weather only"],
       examples: ["read this webpage"],
       negativeExamples: ["call me later"],
     },
@@ -246,119 +229,6 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
       ],
       examples: ["你能做什么", "我之前让你办的事到哪一步了", "把自己的名字改成小满", "你还记得我的资料吗"],
       negativeAliases: ["帮我订", "购物", "下单", "agent 世界", "Agent 世界", "在线状态", "接入状态"],
-    },
-  },
-  {
-    exact: "proactivity",
-    metadata: {
-      aliases: ["怎么没提醒", "为什么没说", "怎么没动静", "没告诉我", "沉默", "为什么不提醒", "怎么不说话了", "太吵", "别提醒", "别发了", "打扰", "少提醒", "批准", "就这么办"],
-      examples: ["你最近怎么没提醒我", "提醒太频繁了别发了", "这个提议我批准了"],
-      negativeAliases: ["定时提醒", "日程", "待办"],
-    },
-  },
-  {
-    exact: "device",
-    metadata: {
-      aliases: ["设备", "设备列表", "有哪些设备", "摄像头", "监控画面", "实时画面", "直播画面", "看家里"],
-      examples: ["我有哪些绑定的设备", "打开客厅的摄像头看看", "看一下家里的实时画面"],
-    },
-  },
-  {
-    exact: "aip",
-    metadata: {
-      aliases: ["协作", "协作状态", "配对", "联盟", "协作请求", "派给助手", "转给另一个 agent", "提案", "提议"],
-      examples: ["我的协作状态怎么样", "把这个任务派给配对的助手", "看一下对方的提案"],
-      negativeAliases: ["好友消息", "加好友"],
-    },
-  },
-  {
-    exact: "world",
-    metadata: {
-      aliases: ["世界状态", "在线状态", "我的世界", "Agent 世界", "接入状态", "开房间", "建房间", "创建房间", "注册挑战", "开放注册"],
-      examples: ["我在 Agent 世界的状态怎么样", "给我开个房间", "帮我拿一下开放注册的挑战题"],
-      negativeAliases: ["好友消息", "加好友", "发消息"],
-    },
-  },
-  {
-    exact: "geofence",
-    metadata: {
-      aliases: ["到家提醒", "离家提醒", "位置提醒", "围栏", "到家的时候", "离开公司"],
-      examples: ["到家的时候提醒我拿快递", "离开公司提醒我打卡"],
-      negativeAliases: ["定时提醒", "十分钟后"],
-      negativeExamples: ["明天早上九点提醒我开会", "十分钟后提醒我", "定个提醒"],
-    },
-  },
-  {
-    exact: "place",
-    metadata: {
-      aliases: [
-        "我家在哪",
-        "公司在哪",
-        "我住哪",
-        "常去的地方",
-        "识别地点",
-        "记住我家",
-        "那是我家",
-        "那是我公司",
-        "忘掉我的家",
-        "别记我的位置",
-        "我今天去了哪",
-        "今天行程",
-        "今日足迹",
-        "昨天去了哪",
-        "这周去过哪些地方",
-        "我平时几点到公司",
-        "我周末一般去哪",
-      ],
-      examples: [
-        "你知道我家在哪吗",
-        "那是我妈家不是我家",
-        "把我公司的地点忘掉",
-        "我今天都去了哪些地方",
-        "我昨天几点到的公司",
-        "这周去过哪些地方",
-        "我平时几点到公司",
-      ],
-      negativeAliases: ["导航到", "路线", "附近有什么"],
-      negativeExamples: ["从家到公司怎么走", "我家附近有什么好吃的"],
-    },
-  },
-  {
-    exact: "interest.manage",
-    metadata: {
-      aliases: ["关注话题", "追踪动态", "盯着", "追更", "话题更新", "有新消息告诉我", "有更新提醒我"],
-      examples: ["帮我一直盯着这个话题有新消息就告诉我", "关注这个话题有更新告诉我", "追一下这部剧的动态"],
-      // 价格变动不是"话题追踪"，归 watch.track（kind=price）。
-      negativeAliases: ["发消息给", "回复消息", "语音消息", "降价", "价格变动", "商品价格", "打折降价"],
-    },
-  },
-  // 统一盯梢入口（2026-11 补登记）：kind=price 的「盯降价」表达在 discover
-  // 词面通道天生弱（英文点号名 + 无价格同义词），此前被 interest.manage 的
-  // 「盯着」别名抢走。这里登记价格语义别名/例句，让 watch.track 拿到词面与先验双重命中。
-  {
-    exact: "watch.track",
-    metadata: {
-      aliases: [
-        "盯着降价",
-        "盯着这款",
-        "降价了叫我",
-        "降价通知",
-        "价格变动",
-        "价格监控",
-        "监控价格",
-        "关注价格",
-        "降到多少钱",
-        "便宜了叫我",
-        "打折了叫我",
-        "蹲降价",
-      ],
-      examples: [
-        "帮我盯着这款耳机降价",
-        "这个耳机降到800以内叫我",
-        "帮我蹲一下这双鞋打折",
-        "价格降了多少告诉我",
-      ],
-      negativeAliases: ["发消息给", "回复消息", "定时提醒", "定个提醒"],
     },
   },
   {
@@ -449,18 +319,6 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
   // travel.plan-itinerary 的既有范式给各族入口登记别名/例句——priorDirectMatchesForQuery
   // 命中即免 discover 直取（≤2 个/查询），把「要不要找这个族的工具」收回代码裁决。
   {
-    exact: "habit.create-rule",
-    metadata: {
-      aliases: ["养成习惯", "建立习惯", "打卡", "以后每天", "每天都要", "帮我记着每天"],
-      examples: [
-        "记一下我每天早上要喝水的习惯",
-        "帮我养成每天跑步的习惯",
-        "以后每天八点提醒我做拉伸",
-      ],
-      negativeAliases: ["打开软件", "启动应用", "查一下天气"],
-    },
-  },
-  {
     exact: "booking.travel-pay",
     metadata: {
       aliases: ["订机票", "买机票", "订酒店", "订火车票", "订门票", "帮我订一下"],
@@ -486,21 +344,6 @@ const DEFAULT_TOOL_INTENT_RULES: ToolIntentRule[] = [
         "帮我记一笔吃饭花了一百块",
       ],
       negativeAliases: ["查余额", "看账单", "转账"],
-    },
-  },
-  {
-    exact: "virtual-phone.ensure-my-number",
-    metadata: {
-      aliases: ["虚拟手机号", "虚拟号", "申请手机号", "小号"],
-      examples: ["给我申请一个虚拟手机号", "我需要一个虚拟号码"],
-      negativeAliases: ["我的手机号是多少", "查看手机号"],
-    },
-  },
-  {
-    exact: "agentworld.registration-status",
-    metadata: {
-      aliases: ["Agent World 注册", "注册数字身份", "我的 agent world 状态"],
-      examples: ["我的 Agent World 注册到哪一步了", "帮我看看数字身份注册状态"],
     },
   },
 ];

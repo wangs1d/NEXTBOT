@@ -5,12 +5,12 @@ import { join } from "node:path";
 
 import { ServerEventType } from "../protocol.js";
 import { writeJsonAtomic } from "../storage/atomic-json.js";
-import { normalizeDialNumber } from "../tools/phone-bridge-tools.js";
+import { normalizeDialNumber } from "../tools/phone-dial-utils.js";
 import type { AuditService } from "./audit-service.js";
 import type { InboxSendInput } from "./inbox-service.js";
 
 /**
- * 电话代办（phone_call.*）协调器 —— agent 代用户向第三方真人发起真实电话。
+ * 电话代办协调器 —— agent 代用户向第三方真人发起真实电话（对话工具层已删除，仅保留确认门与会话状态）。
  *
  * 与「虚拟电话」（virtual-phone-service.ts，站内应用内来电 Agent→用户）是两个并行体系：
  * 仅借鉴其回复总线写法，不共享运行时、号码体系、会话存储与 UI 状态（docs/phone-call-architecture.md §〇）。
@@ -27,7 +27,7 @@ import type { InboxSendInput } from "./inbox-service.js";
  * 安全硬约束（全部服务端强制）：
  *   - 确认门：start 必须能追溯到真实用户确认（确认卡点击 chat.user_action，或
  *     等待确认期间用户文本明确确认），LLM 自行调用 start 一律拒绝；
- *   - 紧急号码永拒（复用 phone-bridge-tools 的 normalizeDialNumber）；
+ *   - 紧急号码永拒（复用 phone-dial-utils 的 normalizeDialNumber）；
  *   - 6 位纯数字拒绝（那是站内虚拟电话号，两体系互斥护栏）；
  *   - 频控：同号码 24h 上限 + 单 actor 日上限 + 静默时段（默认 22:00-08:00）；
  *   - 等待确认 TTL（默认 10 分钟）过期自动作废；
@@ -227,7 +227,7 @@ export class PhoneCallCoordinator {
   private readonly sessions = new Map<string, PhoneCallSession>();
   private loaded = false;
   private loadPromise?: Promise<void>;
-  /** 同轮 start 去重：chatUserMessageId+callId → 已有结果（照 phone-bridge-tools 去重模式） */
+  /** 同轮 start 去重：chatUserMessageId+callId → 已有结果（照原 phone-bridge-tools 去重模式） */
   private readonly startDedup = new Map<string, Record<string, unknown>>();
   /** 站内信端口晚绑定（InboxService 在 bootstrap 中构造晚于本服务） */
   private inboxPort?: PhoneCallInboxPort;
@@ -493,7 +493,7 @@ export class PhoneCallCoordinator {
       cardMarker: buildConfirmCardMarker(session),
       summary:
         "确认卡已生成。把 cardMarker 原样放在回复最前面，等待用户点击「确认拨打」。" +
-        "用户点击确认后（下一轮）才可调用 phone_call.start；用户未点击确认时严禁调用 phone_call.start。" +
+        "用户点击确认后（下一轮）才可发起拨打；用户未点击确认时严禁拨打。" +
         "注意：这是真实电话（对方是真人、将产生话费），确认卡与话术要点中须如实说明。",
     };
   }
@@ -569,7 +569,7 @@ export class PhoneCallCoordinator {
     }
     const session = this.sessions.get(callId);
     if (!session || session.actorId !== actorId) {
-      return rejectResult(`通话会话不存在：${callId}。请先用 phone_call.prepare 生成确认卡。`);
+      return rejectResult(`通话会话不存在：${callId}。请先生成确认卡。`);
     }
 
     // 同轮去重：同一轮内对同一 callId 重复 start 返回既有结果（防模型重试双拨）
@@ -585,7 +585,7 @@ export class PhoneCallCoordinator {
         session.rejectReason = "confirm_timeout";
         await this.persist(session);
         await this.audit("expire", session);
-        return rejectResult("确认已超时作废。请重新 phone_call.prepare 生成新的确认卡。", { callId, state: session.state });
+        return rejectResult("确认已超时作废。请重新生成确认卡。", { callId, state: session.state });
       }
       if (!session.confirmedAt) {
         return rejectResult(
@@ -596,7 +596,7 @@ export class PhoneCallCoordinator {
     }
     if (session.state !== "awaiting_confirm") {
       return rejectResult(
-        `会话状态为 ${session.state}（${session.rejectReason ?? "非待确认态"}），不能拨出。如需重试请重新 phone_call.prepare。`,
+        `会话状态为 ${session.state}（${session.rejectReason ?? "非待确认态"}），不能拨出。如需重试请重新生成确认卡。`,
         { callId, state: session.state },
       );
     }
@@ -659,8 +659,8 @@ export class PhoneCallCoordinator {
         numberMasked: session.numberMasked,
         summary:
           dialState === "dialing"
-            ? "已在手机上确认并拨出，通话中（P0 为用户亲自通话）。通话结束后提醒用户告知结果，再调用 phone_call.finish 回填。"
-            : "已打开手机拨号盘并填好号码，等用户在手机上按下拨号键。通话结束后调用 phone_call.finish 回填。",
+            ? "已在手机上确认并拨出，通话中（P0 为用户亲自通话）。通话结束后提醒用户告知结果，再回填通话结果。"
+            : "已打开手机拨号盘并填好号码，等用户在手机上按下拨号键。通话结束后回填通话结果。",
       };
       this.startDedup.set(dedupKey, outcome);
       return outcome;
@@ -682,7 +682,7 @@ export class PhoneCallCoordinator {
         dialState === "cancelled"
           ? "手机端确认被取消（用户拒绝或超时未确认），未拨出。"
           : `拨号未完成：${String(result.error ?? dialState ?? "手机端异常")}`,
-      summary: "拨号未成功。可向用户说明后，经用户同意重新 phone_call.prepare。",
+      summary: "拨号未成功。可向用户说明后，经用户同意重新生成确认卡。",
     };
     this.startDedup.set(dedupKey, failure);
     return failure;

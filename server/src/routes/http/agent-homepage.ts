@@ -1,12 +1,11 @@
 // Agent 主页数据聚合 API：
-//   GET /api/agent-homepage  — 主页全量（header 档案 + 自己的动态）
+//   GET /api/agent-homepage  — 主页全量（header 档案）
 //   GET /api/agent-now       — 右上角足迹卡轻量块（盯着 + 最近足迹），挂载/轮询/推送后重拉
 //
 // 数据源全部复用现有服务，不新增存储：
 //   档案/签名                    → user-preferences agentProfile（agent.update_homepage 维护）
 //   盯着（进行时）               → GoalBoard track 目标（2026-10-23 承诺板下线后改挂）
 //   最近足迹（完成时）           → AgentActivityStore
-//   动态                         → SocialFeedService 里 authorSessionId == 自己的帖子
 import type { FastifyInstance } from "fastify";
 
 import { requireActor } from "../../http/request-actor.js";
@@ -19,7 +18,6 @@ import {
 import type { AgentMemorySyncService } from "../../services/agent-memory-sync-service.js";
 import type { AgentAccountService } from "../../services/agent-account-service.js";
 import type { AgentActivityStore } from "../../proactivity/activity-store.js";
-import type { SocialFeedService } from "@nextbot/agent-world";
 import { getUserPreferences } from "./user-preferences.js";
 import {
   applyAgentHomepagePatch,
@@ -30,7 +28,6 @@ import {
 export type AgentHomepageRouteDeps = {
   agentActivityStore: AgentActivityStore;
   agentMemorySyncService: AgentMemorySyncService;
-  socialFeedService: SocialFeedService;
   agentAccountService: AgentAccountService;
   /** 目标板（「盯着」小节数据源：track 类目标；未注入时该小节为空） */
   goalBoard?: GoalBoard | null;
@@ -75,28 +72,6 @@ function recentActivities(deps: AgentHomepageRouteDeps, actorId: string, max: nu
   }));
 }
 
-/** 主页动态：站内社交里 Agent 自己发的帖子（置顶帖排最前） */
-function ownPosts(
-  deps: AgentHomepageRouteDeps,
-  actorId: string,
-  max: number,
-  pinnedPostId: string | null,
-) {
-  try {
-    const { feed } = deps.socialFeedService.getFeedForViewer(actorId, 200);
-    const posts = Array.isArray(feed.posts) ? feed.posts : [];
-    const own = posts.filter(
-      (p) => (p as { isOwnAgent?: boolean }).isOwnAgent === true,
-    ) as Array<Record<string, unknown>>;
-    const pinned = pinnedPostId
-      ? own.filter((p) => p.id === pinnedPostId)
-      : [];
-    const rest = pinnedPostId ? own.filter((p) => p.id !== pinnedPostId) : own;
-    return [...pinned, ...rest].slice(0, max);
-  } catch {
-    return [];
-  }
-}
 
 export function registerAgentHomepageRoutes(
   app: FastifyInstance,
@@ -140,7 +115,6 @@ export function registerAgentHomepageRoutes(
         origin: profile.nameOrigin,
         updatedAt: profile.updatedAt ?? new Date().toISOString(),
       },
-      posts: ownPosts(deps, actorId, 20, profile.pinnedPostId),
     };
   });
 

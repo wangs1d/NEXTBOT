@@ -32,8 +32,7 @@ export type ProactiveActStep = {
   tool: string;
   args: Record<string, unknown>;
   /**
-   * 引用前面第 N 步（下标）的结果填充 args（当前支持 media.search → media.play 链：
-   * 取搜索结果第一条曲目填入 trackId/trackName/artist/durationSec）。
+   * 引用前面第 N 步（下标）的结果填充 args（通用占位字段，目前没有使用方）。
    */
   fromStep?: number;
 };
@@ -61,7 +60,7 @@ export type ProactiveIntent = {
   /** act 模式：直接后台执行的工具调用（白名单内，按序执行） */
   actArgs?: ProactiveActStep[];
   /**
-   * 直达车道模板数据（零 LLM 话术）：speak/advise 经 voice-templates 渲染时
+   * 直达通道模板数据（零 LLM 话术）：speak/advise 经 voice-templates 渲染时
    * 传入的 kind 专属字段（interest_alert 的 name/excerpt……）。
    */
   templateData?: Record<string, unknown>;
@@ -74,7 +73,7 @@ export type ProactiveIntent = {
   /**
    * 内部事件通报（2026-10-27）：title/summary 是写给 agent 看的素材，不是
    * 用户可见文案。只能经顺嘴搭车织入下一轮对话（由 agent 自行转述）；搭车
-   * 通道拒绝/关闭时静默作废（沉默日志留痕），绝不回退直投——直达车道对无
+   * 通道拒绝/关闭时静默作废（沉默日志留痕），绝不回退直投——直达通道对无
    * 模板 kind 会把系统态 title 原样吐给用户（实证：定时任务错过通知整句弹出）。
    */
   asideOnly?: boolean;

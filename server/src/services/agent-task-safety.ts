@@ -95,7 +95,7 @@ const HIGH_RISK_TOOL_PATTERNS: HighRiskRule[] = [
  *
  * 2026-09-28 去掉 includes("payment"/"transfer"/"wallet") 子串规则：子串命中
  * 不看 risk 轴，把 payment.query_order 等纯只读工具也拦成
- * 高危（trajectories 实证：social.get_feed 被拦 6 次、wallet 查询 4 次）。
+ * 高危（trajectories 实证：社交时间线查询被拦 6 次、wallet 查询 4 次）。
  * 资金/外发治理以 FeatureCatalog 分类为唯一口径；静态名单只保留需两阶段确认的
  * 四件套作兜底（与 TWO_PHASE_CONFIRM_TOOLS 同集）。
  */
@@ -117,7 +117,7 @@ function isHighRiskFinancialTool(toolName: string): boolean {
  * 工具名级高危判定（2026-09-19 P1-1 危害把握：请求卡拦截用）。
  * 与 isHighRiskFinancialTool 同口径（静态名单 + FeatureCatalog risk 分类），
  * 导出供 tool-loop 在「请求卡转正加载」时做前置拦截——高危工具不因模型一句
- * <tool_request> 就自动进入 chat 车道可见集，资金/外发动作必须走 task.dispatch
+ * <tool_request> 就自动进入 对话面可见集，资金/外发动作必须走 task.dispatch
  * 派发后台 + 人工审批，或既有两阶段确认。
  *
  * 传入 input 时按复合 action 解析成真实执行器名再判定（ride_hailing+book 与

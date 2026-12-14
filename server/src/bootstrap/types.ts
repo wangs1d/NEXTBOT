@@ -2,7 +2,6 @@ import type { FastifyInstance } from "fastify";
 import type { AgentCore } from "../services/agent-core.js";
 import type { RuntimeFacade } from "../runtime/runtime-facade.js";
 import type { AgentAccountService } from "../services/agent-account-service.js";
-import type { AipService } from "../aip/aip-service.js";
 import type { AgentPairingService } from "../services/agent-pairing-service.js";
 import type { AgentRelayService } from "../services/agent-relay-service.js";
 import type { AuditService } from "../services/audit-service.js";
@@ -16,12 +15,6 @@ import type { WsConnectionRegistry } from "../services/ws-connection-registry.js
 import type { SkillManager } from "../skills/index.js";
 import type { SkillMetadata } from "../skills/types.js";
 import type { ToolRegistry } from "../tools/tool-registry.js";
-import type {
-  A2aOutsourcingService,
-  SkillMetadataValidatorLike,
-  SocialFeedService,
-  WorldService,
-} from "@nextbot/agent-world";
 import type { AgentMemorySyncService } from "../services/agent-memory-sync-service.js";
 import type { ComputeQuotaService } from "../services/compute-quota-service.js";
 import type { UnifiedIdempotencyService } from "../services/unified-idempotency-service.js";
@@ -77,20 +70,17 @@ export type AppServices = {
   auditService: AuditService;
   toolRegistry: ToolRegistry;
   skillManager: SkillManager;
-  skillMetadataValidator: SkillMetadataValidatorLike;
+  /** 技能元数据校验（原 SkillMetadataValidatorLike，随 Agent World 包删除改本地定义） */
+  skillMetadataValidator: { validateMetadata(metadata: unknown): void };
   agentRelayService: AgentRelayService;
   wsConnectionRegistry: WsConnectionRegistry;
   agentPairingService: AgentPairingService;
-  aipService: AipService;
   agentAccountService: AgentAccountService;
   emailRegistrationService: EmailRegistrationService;
   /** Agent 编排核心（具体类；仅装配层 setter 注入与诊断用） */
   agentCore: AgentCore;
   /** Runtime 统一入口（进程无关契约；一切 Turn 调用方使用本字段） */
   runtime: RuntimeFacade;
-  worldService: WorldService;
-  a2aOutsourcingService: A2aOutsourcingService;
-  socialFeedService: SocialFeedService;
   computeQuotaService: ComputeQuotaService;
   agentMemorySyncService: AgentMemorySyncService;
   unifiedIdempotencyService: UnifiedIdempotencyService;
@@ -101,21 +91,21 @@ export type AppServices = {
   voiceCapabilityService: VoiceCapabilityService;
   /** 语音消息落盘服务（voice.send_message 工具 + 用户上传录音共用） */
   voiceMessageService: VoiceMessageService;
-  /** 图像生成服务（image.generate 工具 + 静态拉流共用） */
+  /** 图像生成服务（静态拉流共用；对话工具层已删除） */
   imageGenerationService: ImageGenerationService;
-  /** 文件/文档处理服务（file.read_text / file.write_text / file.parse_pdf / file.parse_office / file.export_format） */
+  /** 文件/文档处理服务（静态拉流共用；对话工具层已删除） */
   fileProcessingService: FileProcessingService;
-  /** 邮件/短信主动发送服务（email.send / sms.send，凭证从环境变量读取） */
+  /** 邮件/短信主动发送服务（凭证从环境变量读取；对话工具层已删除） */
   emailSmsService: EmailSmsService;
   /** 邮箱所有权验证码（OTP）：注册/登录闸用，凭据复用 emailSmsService 的 OUTBOUND_SMTP_* */
   emailOtpService: EmailOtpService;
-  /** 媒体音乐服务（media.search / media.play / pause / resume / stop / now_playing） */
+  /** 媒体音乐服务（对话工具层已删除，服务接口保留） */
   mediaMusicService: MediaMusicService;
   /** 财务深度服务（finance.import_transactions / analyze_spending / set_budget / get_budget_status / reconcile / categorize / export_report） */
   financeDeepService: FinanceDeepService;
   /** 账单管理服务（finance.add/list/update/pay_bill：账单追踪/到期提醒/缴费入账联动预算） */
   billManagementService: BillManagementService;
-  /** 社交主动出击服务（social.post / comment / repost / like / get_feed / search_posts，外部真实平台） */
+  /** 社交主动出击服务（外部真实平台；对话工具层已删除） */
   socialOutreachService: SocialOutreachService;
   /** 代码执行沙盒服务（code.run / list_files / read_file / write_file，python/node 子进程） */
   codeSandboxService: CodeSandboxService;

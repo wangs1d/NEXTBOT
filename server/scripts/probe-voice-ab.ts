@@ -31,11 +31,11 @@ const providerArg = process.argv.find((a) => a.startsWith("--provider="))?.slice
 
 const { createExternalChatProviderFromEnv } = await import("../src/external-model/resolve-provider.js");
 const { getRuntimeKernel } = await import("../src/agent/runtime-kernel.js");
-const { FOREGROUND_ROLE_GUIDANCE, CHAT_LEISURE_ROLE_GUIDANCE } = await import("../src/agent/lane-role-guidance.js");
+const { FOREGROUND_ROLE_GUIDANCE, CHAT_LEISURE_ROLE_GUIDANCE } = await import("../src/agent/role-guidance.js");
 const { buildPersonaMoodBlock, resolvePersonaMood } = await import("../src/agent/persona-core.js");
 const { buildPersonaPrompt } = await import("../src/agent/soul-store.js");
 const { finalizeChatSystemPrompt } = await import("../src/agent/prompt-builder.js");
-const { buildLaneCoreTools } = await import("../src/external-model/lane-tool-sets.js");
+const { buildResidentTools } = await import("../src/external-model/tool-exposure-sets.js");
 const { getBuiltinAgentChatTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
 const { TASK_DISPATCH_TOOL_DEFINITION } = await import("../src/tools/task-dispatch-tool.js");
 const { TASK_CANCEL_TOOL_DEFINITION, TASK_STATUS_TOOL_DEFINITION } = await import("../src/tools/task-plane-tools.js");
@@ -120,7 +120,7 @@ async function runArm(
   parts.push(arm === "after" ? CHAT_LEISURE_ROLE_GUIDANCE : FOREGROUND_ROLE_GUIDANCE);
   const systemPrompt = parts.filter(Boolean).join("\n\n");
 
-  const tools = buildLaneCoreTools("chat", getBuiltinAgentChatTools() as any, [
+  const tools = buildResidentTools(getBuiltinAgentChatTools() as any, [
     TASK_DISPATCH_TOOL_DEFINITION,
     TASK_STATUS_TOOL_DEFINITION,
     TASK_CANCEL_TOOL_DEFINITION,

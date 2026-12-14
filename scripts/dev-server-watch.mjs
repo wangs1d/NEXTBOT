@@ -119,7 +119,7 @@ function spawnWatchChild() {
 }
 
 // ─── 入口崩溃空转看门狗 ───
-// tsx watch 的入口若在模块解析阶段崩溃（如并行重编 @nextbot/agent-world 时
+// tsx watch 的入口若在模块解析阶段崩溃（如并行重编 workspace 包时
 // 撞进 dist 被删除的窗口，ERR_MODULE_NOT_FOUND），进程仍存活但 watch 链未
 // 建立完整，之后没有任何文件变更能触发重试 —— 端口永远不监听，而上层
 // autostart 只看进程树活着也不重拉，表象就是「服务挂了拉不起来」

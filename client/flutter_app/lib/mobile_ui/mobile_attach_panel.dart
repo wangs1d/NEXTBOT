@@ -8,61 +8,42 @@ import "package:photo_manager/photo_manager.dart";
 import "../core/vision/pick_gallery_vision.dart";
 import "../core/vision/vision_user_limits.dart";
 import "../core/vision/vision_wire_frame.dart";
-import "../features/camera_guidance/camera_guidance_page.dart";
 import "../features/gallery/device_album_cache.dart";
 import "mobile_theme.dart";
 
-/// 手机端输入栏「+」展开的内联附件面板（2026-12-14 恢复设计稿形态）。
+/// 手机端输入栏「+」展开的附件面板（2026-12-14 第四次定稿）。
 ///
-/// 结构（对齐设计稿）：
-/// - 顶部拖拽把手
-/// - 一排功能入口：相册 / 技能
-///   （拍照已移到输入栏左侧独立相机按钮，2026-12-10；辅助拍照、本地文件、
-///    打电话入口暂隐藏，开关见 [MobileAttachPanel.showGuidedPhoto] /
-///    [MobileAttachPanel.showCall]）
-/// - 下面直接铺最近相册九宫格（右下角选择圈）
+/// 形态：就地展开在输入框下方，输入框始终可见在上方；不是模态弹窗。
 ///
-/// 交互（2026-12-14 恢复 2026-11-19 的设计，撤销 11-20 的「勾选+添加」两段式）：
-/// - 点任一张照片：直接作为待发送附件回填到输入框上方，面板随即收起
-/// - 「相册」：拉起系统相册多选，选完同样直接回填并收起
-/// - 「技能」：收起面板，由外层拉起技能选择弹窗
-/// - 关闭面板（输入栏 ×）= 取消，不带走任何选图
-///
-/// 面板由聊天页内联在输入栏下方展开（不走底部弹窗），输入框始终可见。
+/// 交互：
+/// - 点照片**立刻**进输入框上方的待发送条：先用相册缓存里已解码的
+///   240px 缩略图占位（零等待），随后后台换成 2048px 高清帧原地替换。
+/// - 已加入的格子按点击顺序标 1/2/3…（数量上限与服务端 16 帧对齐，
+///   不再限 4 张）；再点一次即撤回（连同待发送条里的那张一起移除），
+///   序号自动重排。
+/// - 九宫格滑到底自动续页（每次再取 60 张），可一直翻到更早的照片。
+/// - 相册枚举与缩略图统一走 [DeviceAlbumCache]，与相册页/辅助拍照角标
+///   共用缓存与并发控制，不重复请求平台通道。
 class MobileAttachPanel extends StatefulWidget {
   const MobileAttachPanel({
     super.key,
-    required this.onFrames,
-    required this.onSkill,
-    required this.onClose,
-    this.onCall,
-    this.debugPickGallery,
+    required this.onCall,
+    required this.onFrame,
+    required this.onRemoveFrame,
+    required this.addedSourceIds,
   });
 
-  /// 选到图后回调（单张即回传一张）；外层负责回填待发送条并收起面板。
-  final ValueChanged<List<VisionWireFrame>> onFrames;
+  /// 点「打电话」时回调，由外层处理（当前为「还未开放」提示）。
+  final VoidCallback onCall;
 
-  /// 点「技能」：外层先收起面板，再从底部拉起技能选择弹窗。
-  final VoidCallback onSkill;
+  /// 点照片后回调（先占位帧、再高清帧，sourceId 相同，外层按 sourceId 替换）。
+  final ValueChanged<VisionWireFrame> onFrame;
 
-  /// 收起面板（辅助拍照完成后、或外层需要关闭时）。
-  final VoidCallback onClose;
+  /// 撤回一张（按 sourceId），外层从待发送条移除。
+  final ValueChanged<String> onRemoveFrame;
 
-  /// 点「打电话」时回调（入口暂隐藏）。
-  final VoidCallback? onCall;
-
-  /// 测试注入：替换「相册」入口的系统选图（默认 [pickGalleryVisionWireFrames]）。
-  /// 交互契约由 `test/mobile_attach_panel_contract_test.dart` 锁死，勿删。
-  @visibleForTesting
-  final Future<List<VisionWireFrame>> Function()? debugPickGallery;
-
-  /// 「辅助拍照」入口开关（2026-12-12）：功能代码保留，仅不在面板露出。
-  /// 要恢复入口改回 true 即可。
-  static const bool showGuidedPhoto = false;
-
-  /// 「打电话」入口开关（2026-12-13）：功能代码保留，仅不在面板露出。
-  /// 要恢复入口改回 true 即可。
-  static const bool showCall = false;
+  /// 待发送条里已有哪些图（sourceId，按顺序），用于序号角标与撤回判断。
+  final List<String> addedSourceIds;
 
   @override
   State<MobileAttachPanel> createState() => _MobileAttachPanelState();
@@ -70,9 +51,14 @@ class MobileAttachPanel extends StatefulWidget {
 
 class _MobileAttachPanelState extends State<MobileAttachPanel> {
   final List<AssetEntity> _assets = <AssetEntity>[];
+  final Set<String> _thumbRequested = <String>{};
   bool _loading = true;
+  bool _loadingMore = false;
   bool _denied = false;
-  bool _busy = false;
+
+  /// 与 `_toFrame` 生成的 sourceId 规则保持一致。
+  String _sourceIdFor(AssetEntity asset) =>
+      "gallery:${asset.id}.${asset.title ?? 'jpg'}";
 
   @override
   void initState() {
@@ -81,32 +67,90 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
   }
 
   Future<void> _loadGallery() async {
+    PermissionState state;
     try {
-      final AssetPathEntity? path = await DeviceAlbumCache.instance.path();
-      if (path == null) {
-        if (mounted) setState(() => _denied = true);
-        return;
-      }
-      final List<AssetEntity> assets =
-          await DeviceAlbumCache.instance.range(0, 60);
+      state = await PhotoManager.requestPermissionExtend();
+    } catch (_) {
+      state = PermissionState.denied;
+    }
+    if (!state.hasAccess && !state.isAuth) {
+      if (mounted) setState(() => _denied = true);
+      return;
+    }
+    try {
+      final List<AssetEntity> assets = await DeviceAlbumCache.instance.range(
+        0,
+        60,
+      );
       if (!mounted) return;
       setState(() {
         _assets.addAll(assets);
         _loading = false;
       });
-      // 面板只露出两行，预热可见的前 12 张；其余滚到时按需走同一缓存。
-      unawaited(DeviceAlbumCache.instance.warm(
-        assets.take(12),
-        size: DeviceAlbumCache.cellThumbSize,
-      ));
+      unawaited(_warmThumbs(assets.take(12)));
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  /// 相册资源 → VisionWireFrame。
-  /// 直接取 2048px 的原尺寸缩略图（平台侧已处理 EXIF 方向），不再把
-  /// 12MP 原图读进内存；发送前统一走 [frameFromGalleryBytes] 压缩。
+  /// 滑到快见底时续页：每次再取 60 张，命中 [DeviceAlbumCache] 区间缓存。
+  Future<void> _loadMore() async {
+    if (_loadingMore || _loading) return;
+    _loadingMore = true;
+    try {
+      final int start = _assets.length;
+      final List<AssetEntity> page =
+          await DeviceAlbumCache.instance.range(start, start + 60);
+      if (!mounted) return;
+      if (page.isEmpty) {
+        _loadingMore = false;
+        return;
+      }
+      setState(() {
+        _assets.addAll(page);
+        _loadingMore = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  /// 4 路一批预热缩略图，每批完成刷新一次，避免逐张 setState 抖动。
+  Future<void> _warmThumbs(Iterable<AssetEntity> assets) async {
+    final List<AssetEntity> list = assets.toList(growable: false);
+    const int batch = 4;
+    for (int i = 0; i < list.length; i += batch) {
+      final int end = i + batch <= list.length ? i + batch : list.length;
+      await Future.wait(<Future<Uint8List?>>[
+        for (final AssetEntity asset in list.sublist(i, end))
+          DeviceAlbumCache.instance
+              .thumbFor(asset, size: DeviceAlbumCache.cellThumbSize)
+              .catchError((Object _) => null),
+      ]);
+      if (!mounted) return;
+      setState(() {});
+    }
+  }
+
+  /// 预热范围之外的格子按需补缩略图（同图只请求一次）。
+  void _ensureThumb(AssetEntity asset) {
+    if (DeviceAlbumCache.instance.peek(asset.id,
+            size: DeviceAlbumCache.cellThumbSize) !=
+        null) {
+      return;
+    }
+    if (!_thumbRequested.add(asset.id)) return;
+    DeviceAlbumCache.instance
+        .thumbFor(asset, size: DeviceAlbumCache.cellThumbSize)
+        .then((_) {
+      if (mounted) setState(() {});
+    }).catchError((Object _) {});
+  }
+
+  /// 相册资源 → VisionWireFrame（2048px 平台缩略图）。
+  ///
+  /// 绝大多数落在服务端单帧上限（3MiB）内直接当发送帧用；只有超限的
+  /// 少数巨图才走 [frameFromGalleryBytes] 兜底压缩。
   Future<VisionWireFrame?> _toFrame(AssetEntity asset) async {
     try {
       final Uint8List? bytes = await asset.thumbnailDataWithSize(
@@ -117,49 +161,75 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
         quality: 88,
       );
       if (bytes == null || bytes.isEmpty) return null;
-      return await frameFromGalleryBytes(
-        bytes,
-        name: "${asset.id}.${asset.title ?? 'jpg'}",
+      final String name = "${asset.id}.${asset.title ?? 'jpg'}";
+      if (bytes.length > kAgentUserVisionMaxBytesPerFrame) {
+        return await frameFromGalleryBytes(bytes, name: name);
+      }
+      return VisionWireFrame(
+        sourceKind: "agent_attachment",
+        sourceId: "gallery:$name",
+        mimeType: sniffImageMimeType(bytes, pathHint: asset.title ?? name),
+        bytes: bytes,
+        capturedAt: DateTime.now().toUtc().toIso8601String(),
       );
     } catch (_) {
       return null;
     }
   }
 
-  /// 点照片：直接把这张回填到输入框上方，面板由外层收起。
-  Future<void> _onTapTile(AssetEntity asset) async {
-    if (_busy) return;
-    _busy = true;
-    try {
-      final VisionWireFrame? frame = await _toFrame(asset);
-      if (!mounted || frame == null) return;
-      widget.onFrames(<VisionWireFrame>[frame]);
-    } finally {
-      _busy = false;
+  Future<void> _takePhoto() async {
+    final VisionWireFrame? frame = await pickCameraVisionWireFrame();
+    if (!mounted || frame == null) return;
+    widget.onFrame(frame);
+  }
+
+  Future<void> _pickFromSystemGallery() async {
+    final List<VisionWireFrame> frames = await pickGalleryVisionWireFrames();
+    if (!mounted) return;
+    for (final VisionWireFrame frame in frames) {
+      widget.onFrame(frame);
     }
   }
 
-  /// 辅助拍照（2026-12-07 定稿）：只帮用户把照片拍好存进相册，不往聊天
-  /// 待发送区带图；拍完收起面板回聊天。入口暂隐藏（2026-12-12），
-  /// 仅面板开关关闭，本方法保留待恢复。
-  // ignore: unused_element
-  Future<void> _takeGuidedPhoto() async {
-    await CameraGuidancePage.show(context);
-    if (!mounted) return;
-    widget.onClose();
+  /// 「本地文件」：走系统文件管理器（非相册），从任意目录选图片文件。
+  Future<void> _pickLocalFile() async {
+    final VisionWireFrame? frame = await pickLocalFileVisionWireFrame();
+    if (!mounted || frame == null) return;
+    widget.onFrame(frame);
   }
 
-  /// 「相册」入口：系统相册多选，选完直接回填并收起。
-  Future<void> _pickFromSystemGallery() async {
-    if (_busy) return;
-    _busy = true;
-    try {
-      final List<VisionWireFrame> frames =
-          await (widget.debugPickGallery?.call() ?? pickGalleryVisionWireFrames());
-      if (!mounted || frames.isEmpty) return;
-      widget.onFrames(frames);
-    } finally {
-      _busy = false;
+  /// 点格子：已加入的再点一次即撤回；未加入的先占位秒出、后台换高清。
+  void _onTapTile(AssetEntity asset) {
+    final String sourceId = _sourceIdFor(asset);
+    if (widget.addedSourceIds.contains(sourceId)) {
+      widget.onRemoveFrame(sourceId);
+      return;
+    }
+    if (widget.addedSourceIds.length >= kAgentUserVisionMaxFrames) return;
+    unawaited(_addAsset(asset, sourceId));
+  }
+
+  Future<void> _addAsset(AssetEntity asset, String sourceId) async {
+    // 秒出：缓存里的 240 缩略图已解码在内存，直接当占位帧交给外层。
+    final Uint8List? thumb = DeviceAlbumCache.instance.peek(
+      asset.id,
+      size: DeviceAlbumCache.cellThumbSize,
+    );
+    if (thumb != null) {
+      widget.onFrame(VisionWireFrame(
+        sourceKind: "agent_attachment",
+        sourceId: sourceId,
+        mimeType: sniffImageMimeType(thumb, pathHint: asset.title ?? sourceId),
+        bytes: thumb,
+        capturedAt: DateTime.now().toUtc().toIso8601String(),
+      ));
+    }
+    final VisionWireFrame? full = await _toFrame(asset);
+    if (full != null) {
+      // 同 sourceId，外层原地替换占位帧。
+      widget.onFrame(full);
+    } else if (thumb == null) {
+      // 占位帧也没交出去：什么都不做，用户可再点一次。
     }
   }
 
@@ -167,17 +237,20 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    final Color sheetBg = dark ? const Color(0xFF151515) : p.surface;
+    final Color panelBg = dark ? const Color(0xFF151515) : p.surface;
     final Color iconColor = dark ? const Color(0xFFE6E6E6) : p.textPrimary;
     final Color labelColor = dark ? const Color(0xFF9A9A9A) : p.textSecondary;
 
     return Container(
       decoration: BoxDecoration(
-        color: sheetBg,
+        color: panelBg,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
       ),
       child: SafeArea(
         top: false,
+        // 底部让位由聊天页负责（面板在 body 内、需避开玻璃 tab 栏），
+        // 这里再加一次会把间距叠成两倍。
+        bottom: false,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
@@ -195,44 +268,37 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
               child: Row(
                 children: <Widget>[
                   _actionTile(
+                    icon: Icons.photo_camera_outlined,
+                    label: "拍照",
+                    color: iconColor,
+                    labelColor: labelColor,
+                    onTap: _takePhoto,
+                  ),
+                  _actionTile(
                     icon: Icons.photo_library_outlined,
                     label: "相册",
                     color: iconColor,
                     labelColor: labelColor,
                     onTap: _pickFromSystemGallery,
                   ),
-                  // 辅助拍照入口暂隐藏（2026-12-12）：开关见
-                  // [MobileAttachPanel.showGuidedPhoto]。
-                  if (MobileAttachPanel.showGuidedPhoto)
-                    _actionTile(
-                      icon: Icons.center_focus_strong_outlined,
-                      label: "辅助拍照",
-                      color: iconColor,
-                      labelColor: labelColor,
-                      onTap: _takeGuidedPhoto,
-                    ),
                   _actionTile(
-                    icon: Icons.auto_awesome_outlined,
-                    label: "技能",
+                    icon: Icons.folder_outlined,
+                    label: "本地文件",
                     color: iconColor,
                     labelColor: labelColor,
-                    onTap: widget.onSkill,
+                    onTap: _pickLocalFile,
                   ),
-                  // 打电话入口暂隐藏（2026-12-13）：开关见
-                  // [MobileAttachPanel.showCall]。
-                  if (MobileAttachPanel.showCall)
-                    _actionTile(
-                      icon: Icons.phone_outlined,
-                      label: "打电话",
-                      color: iconColor,
-                      labelColor: labelColor,
-                      onTap: () => widget.onCall?.call(),
-                    ),
+                  _actionTile(
+                    icon: Icons.phone_outlined,
+                    label: "打电话",
+                    color: iconColor,
+                    labelColor: labelColor,
+                    onTap: widget.onCall,
+                  ),
                 ],
               ),
             ),
-            Divider(
-                height: 1, color: dark ? const Color(0xFF262626) : p.divider),
+            Divider(height: 1, color: dark ? const Color(0xFF262626) : p.divider),
             _buildGrid(p, dark, labelColor),
           ],
         ),
@@ -273,14 +339,18 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
 
   Widget _buildGrid(MobilePalette p, bool dark, Color labelColor) {
     const double tileH = 92;
+    // 所有状态同高：加载完成换成网格时面板高度不变，避免 AnimatedSize
+    // 二次伸缩造成的跳动感。
+    const double gridH = tileH * 2 + 8 + 12;
     if (_denied) {
       return SizedBox(
-        height: 180,
+        height: gridH,
         child: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Icon(Icons.photo_library_outlined, size: 30, color: labelColor),
+              Icon(Icons.photo_library_outlined,
+                  size: 30, color: labelColor),
               const SizedBox(height: 10),
               Text("需要相册权限才能显示照片",
                   style: TextStyle(fontSize: 12, color: labelColor)),
@@ -296,13 +366,13 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     }
     if (_loading) {
       return const SizedBox(
-        height: 180,
+        height: gridH,
         child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
       );
     }
     if (_assets.isEmpty) {
       return SizedBox(
-        height: 180,
+        height: gridH,
         child: Center(
           child: Text("相册还没有照片",
               style: TextStyle(fontSize: 12, color: labelColor)),
@@ -310,7 +380,7 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
       );
     }
     return SizedBox(
-      height: tileH * 2 + 8 + 12,
+      height: gridH,
       child: GridView.builder(
         padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
         physics: const BouncingScrollPhysics(),
@@ -322,42 +392,64 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
         ),
         itemCount: _assets.length,
         itemBuilder: (BuildContext context, int index) {
+          if (index >= _assets.length - 8) _loadMore();
           final AssetEntity asset = _assets[index];
+          final Uint8List? thumb = DeviceAlbumCache.instance.peek(
+            asset.id,
+            size: DeviceAlbumCache.cellThumbSize,
+          );
+          final int order =
+              widget.addedSourceIds.indexOf(_sourceIdFor(asset));
+          final bool added = order >= 0;
+          if (thumb == null) _ensureThumb(asset);
           return GestureDetector(
-            onTap: () => unawaited(_onTapTile(asset)),
+            onTap: () => _onTapTile(asset),
             child: Stack(
               fit: StackFit.expand,
               children: <Widget>[
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
-                  child: FutureBuilder<Uint8List?>(
-                    future: DeviceAlbumCache.instance.thumbFor(
-                      asset,
-                      size: DeviceAlbumCache.cellThumbSize,
-                    ),
-                    builder: (BuildContext context,
-                        AsyncSnapshot<Uint8List?> snapshot) {
-                      final Uint8List? thumb = snapshot.data;
-                      if (thumb == null) {
-                        return Container(
-                            color: dark ? const Color(0xFF232323) : p.divider);
-                      }
-                      return Image.memory(thumb,
-                          fit: BoxFit.cover, gaplessPlayback: true);
-                    },
-                  ),
+                  child: thumb == null
+                      ? Container(color: dark ? const Color(0xFF232323) : p.divider)
+                      : Image.memory(
+                          thumb,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                          filterQuality: FilterQuality.low,
+                        ),
                 ),
+                if (added)
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.25),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
                 Positioned(
                   right: 4,
                   bottom: 4,
                   child: Container(
-                    width: 18,
-                    height: 18,
+                    width: 20,
+                    height: 20,
+                    alignment: Alignment.center,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: Colors.black.withValues(alpha: 0.35),
+                      color: added
+                          ? Colors.white
+                          : Colors.black.withValues(alpha: 0.35),
                       border: Border.all(color: Colors.white, width: 2),
                     ),
+                    child: added
+                        ? Text(
+                            "${order + 1}",
+                            style: const TextStyle(
+                              fontSize: 10,
+                              height: 1.0,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.black,
+                            ),
+                          )
+                        : null,
                   ),
                 ),
               ],

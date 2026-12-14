@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>流式分泡 → done 定稿：翻转修复对比</title>
+<style>
+  :root{
+    --bg:#0f1113;--panel:#171a1d;--panel2:#1e2226;--line:#2a2f35;
+    --text:#e8eaed;--muted:#9aa3ad;--green:#95ec69;--green-ink:#10240a;
+    --blue:#8fb8ff;--red:#ff8f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:28px 20px 60px;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:900px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 6px}
+  .sub{color:var(--muted);font-size:13px;line-height:1.75;margin-bottom:22px}
+  .sub code{background:#22272c;padding:1px 6px;border-radius:4px;font-size:12px}
+  .case{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:20px}
+  .head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px}
+  .title{font-size:15px;font-weight:650}
+  .badge{font-size:11px;padding:2px 9px;border-radius:999px;font-weight:600;border:1px solid transparent}
+  .badge.doc{background:rgba(149,236,105,.14);color:var(--green);border-color:rgba(149,236,105,.35)}
+  .badge.nar{background:rgba(120,170,255,.12);color:var(--blue);border-color:rgba(120,170,255,.3)}
+  .badge.ok{background:rgba(149,236,105,.12);color:var(--green);border-color:rgba(149,236,105,.3)}
+  .badge.bad{background:rgba(255,143,143,.1);color:var(--red);border-color:rgba(255,143,143,.3)}
+  .meta{font-size:12px;color:var(--muted);margin-bottom:12px}
+  .rowlabel{font-size:12px;color:var(--muted);margin:14px 0 8px;display:flex;gap:10px;align-items:center}
+  .rowlabel .stat{color:#cbd3dc}
+  .rowlabel .bar{flex:1;height:1px;background:var(--line)}
+  .chat{display:flex;flex-direction:column;gap:10px}
+  .msg{display:flex;align-items:flex-start;gap:9px}
+  .avatar{width:28px;height:28px;border-radius:50%;flex:0 0 28px;
+    background:radial-gradient(circle at 35% 30%,#fff,#cfd6dd 55%,#9aa3ad);box-shadow:0 0 10px rgba(255,255,255,.28)}
+  .bubble{max-width:80%;background:var(--green);color:var(--green-ink);border-radius:4px 12px 12px 12px;
+    padding:9px 13px;font-size:14px;line-height:1.72;word-break:break-word}
+  .bubble.old{background:#2a3037;color:#d7dde4}
+  .bubble .idx{display:inline-block;font-size:10px;font-weight:700;color:rgba(16,36,10,.5);
+    border:1px solid rgba(16,36,10,.22);border-radius:999px;padding:0 5px;margin-bottom:4px}
+  .bubble.old .idx{color:#93a0ad;border-color:#414a55}
+  .md h2,.md h3,.md h4{margin:6px 0 4px;line-height:1.4}
+  .md h2{font-size:16px}.md h3{font-size:14.5px}.md h4{font-size:13.5px}
+  .md p{margin:3px 0}.md ul,.md ol{margin:4px 0;padding-left:20px}.md li{margin:2px 0}
+  .md code{background:rgba(0,0,0,.1);padding:1px 4px;border-radius:4px;font-size:12.5px}
+  .md pre{background:rgba(0,0,0,.1);padding:8px 10px;border-radius:8px;overflow-x:auto;margin:6px 0}
+  .md pre code{background:none;padding:0}
+  .md blockquote{margin:6px 0;padding:2px 0 2px 10px;border-left:3px solid rgba(16,36,10,.3);color:rgba(16,36,10,.78)}
+  .md table{border-collapse:collapse;margin:6px 0;font-size:13px;width:100%}
+  .md th,.md td{border:1px solid rgba(16,36,10,.22);padding:4px 8px;text-align:left}
+  .md th{background:rgba(0,0,0,.06);font-weight:600}
+  .frames{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+  .frame{font-size:11px;padding:3px 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel2);
+    color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .frame.new{border-color:rgba(149,236,105,.45);color:var(--green);background:rgba(149,236,105,.08)}
+  .verdict{margin-top:14px;font-size:12.5px;line-height:1.7;color:#c8d0d8;background:var(--panel2);
+    border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .verdict b{color:var(--green)}
+  .verdict .warn{color:var(--red)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>流式分泡 → done 定稿：翻转修复对比</h1>
+  <div class="sub">
+    用线上同款编译产物跑真实算法（<code>StreamSegmenter</code> + <code>composeDoneBubbles</code>），按 5 字一片模拟流式。<br/>
+    <b>修正前</b>：done 时撤掉全部流式碎泡、整段单条重发 → 先看到分泡、末尾突然并成一条。<br/>
+    <b>修正后</b>：流式泡原样保留；文档正文（工具回执等不同源内容）作为<b>新的一整泡</b>追加；绝不撤回。
+  </div>
+  <div id="root"></div>
+</div>
+
+<script>
+const DATA = __DATA__;
+function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}
+function inline(s){let t=esc(s);t=t.replace(/`([^`]+)`/g,"<code>$1</code>");t=t.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");t=t.replace(/\[([^\]]+)\]\(([^)]+)\)/g,'<a href="$2" target="_blank" rel="noreferrer">$1</a>');return t}
+function renderMarkdown(src){
+  const lines=src.split("\n");let html="",i=0;
+  while(i<lines.length){
+    const line=lines[i];
+    if(!line.trim()){i++;continue}
+    const fence=line.match(/^\s*(`{3,}|~{3,})/);
+    if(fence){const mark=fence[1][0];const buf=[];i++;while(i<lines.length&&!new RegExp("^\\s*"+mark+"{3,}").test(lines[i])){buf.push(lines[i]);i++}i++;html+="<pre><code>"+esc(buf.join("\n"))+"</code></pre>";continue}
+    const h=line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if(h){const lv=Math.min(6,h[1].length+1);html+=`<h${lv}>${inline(h[2])}</h${lv}>`;i++;continue}
+    if(/^\s*\|/.test(line)){
+      const rows=[];while(i<lines.length&&/^\s*\|/.test(lines[i])){rows.push(lines[i]);i++}
+      const cells=r=>r.trim().replace(/^\|/,"").replace(/\|$/,"").split("|").map(c=>c.trim());
+      const isSep=r=>/^\s*\|?[\s:|-]+\|?\s*$/.test(r);
+      let t="<table>",head=false;
+      for(const r of rows){if(isSep(r))continue;const cs=cells(r);
+        if(!head){t+="<thead><tr>"+cs.map(c=>`<th>${inline(c)}</th>`).join("")+"</tr></thead><tbody>";head=true}
+        else t+="<tr>"+cs.map(c=>`<td>${inline(c)}</td>`).join("")+"</tr>"}
+      html+=t+"</tbody></table>";continue
+    }
+    if(/^\s*>/.test(line)){const buf=[];while(i<lines.length&&/^\s*>/.test(lines[i])){buf.push(lines[i].replace(/^\s*>\s?/,""));i++}html+="<blockquote>"+buf.map(inline).join("<br/>")+"</blockquote>";continue}
+    if(/^\s*(?:[-*+]|\d+[.)])\s+/.test(line)){
+      const ordered=/^\s*\d+[.)]\s+/.test(line);const buf=[];
+      while(i<lines.length&&/^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[i])){buf.push(lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/,""));i++}
+      html+=(ordered?"<ol>":"<ul>")+buf.map(b=>`<li>${inline(b)}</li>`).join("")+(ordered?"</ol>":"</ul>");continue
+    }
+    const buf=[];while(i<lines.length&&lines[i].trim()&&!/^\s*(?:#{1,6}\s|\||>|[-*+]\s|\d+[.)]\s|`{3,}|~{3,})/.test(lines[i])){buf.push(lines[i]);i++}
+    html+="<p>"+buf.map(inline).join("<br/>")+"</p>";
+  }
+  return html;
+}
+function bubble(text,idx,old){
+  const isMd=/(^|\n)\s*(#{1,6}\s|\||>|`{3,})/.test(text)||/\*\*/.test(text);
+  const body=isMd?`<div class="md">${renderMarkdown(text)}</div>`:esc(text).replace(/\n/g,"<br/>");
+  return `<div class="msg"><div class="avatar"></div><div class="bubble${old?" old":""}">${idx!=null?`<span class="idx">泡 ${idx}</span>`:""}${body}</div></div>`;
+}
+const root=document.getElementById("root");
+for(const c of DATA){
+  const formBadge=c.form==="document"?'<span class="badge doc">document</span>':'<span class="badge nar">narrative</span>';
+  const flipBadge=c.streamed.length===c.final.length
+    ? '<span class="badge ok">无翻转</span>'
+    : '<span class="badge ok">不撤回 · 仅追加</span>';
+  const frames=c.frames.map(f=>`<span class="frame ${f.bubble==="new"?"new":""}" title="${esc(f.text.replace(/\n/g,"⏎"))}">${f.bubble==="new"?"new":"continue"} · ${esc(f.text.replace(/\n/g,"⏎").slice(0,14))||"␣"}</span>`).join("");
+  const streamBubbles=c.streamed.map((b,i)=>bubble(b.text,i+1,false)).join("");
+  const finalBubbles=c.final.map((b,i)=>bubble(b.text,i+1,false)).join("");
+  const oldBubbles=bubble(c.oldFinal[0].text,null,true);
+  root.insertAdjacentHTML("beforeend",`
+    <section class="case">
+      <div class="head"><span class="title">${esc(c.label)}</span>${formBadge}${flipBadge}</div>
+      <div class="meta">流式 ${c.streamed.length} 泡 → 定稿 ${c.final.length} 泡　·　原文字数 ${c.streamText.length}</div>
+      <div class="rowlabel"><span>① 流式过程中（用户实时看到）</span><span class="stat">${c.streamed.length} 泡</span><span class="bar"></span></div>
+      <div class="chat">${streamBubbles}</div>
+      <div class="rowlabel"><span>② done 定稿（修正后）</span><span class="stat">${c.final.length} 泡 · 不撤回</span><span class="bar"></span></div>
+      <div class="chat">${finalBubbles}</div>
+      <div class="rowlabel"><span>③ done 定稿（修正前：撤泡合并）</span><span class="stat">1 泡 · 跳变</span><span class="bar"></span></div>
+      <div class="chat">${oldBubbles}</div>
+      <div class="verdict">${
+        c.streamed.length===c.final.length
+          ? `流式与定稿一致：<b>全程 ${c.final.length} 泡，无任何重排</b>。`
+          : `流式过程话保留（${c.streamed.length} 泡），文档正文作为<b>新的一整泡</b>追加成第 ${c.final.length} 泡；<span class="warn">修正前</span>会把过程话泡撤掉、整段重发成 1 条。`
+      }</div>
+    </section>`);
+}
+</script>
+</body>
+</html>

@@ -27,21 +27,6 @@ export const walletRequestSchema = z.object({
   meta: z.record(z.unknown()).optional(),
 });
 
-/** Agent World HTTP/WS 校验：实现位于根目录包 `agent-world/schemas.ts` */
-export {
-  worldLeisureBodySchema,
-  worldMarketContractCreateBodySchema,
-  worldMarketContractDeliverBodySchema,
-  worldMarketContractRejectBodySchema,
-  worldMarketContractsQuerySchema,
-  worldMarketContractSessionBodySchema,
-  worldPurchaseBodySchema,
-  worldRegisterAgentQuickBodySchema,
-  worldRegisterChallengeBodySchema,
-  worldRegisterVerifyBodySchema,
-  worldSessionQuerySchema,
-  worldSkillUploadBodySchema,
-} from "@nextbot/agent-world";
 
 export const agentInboxQuerySchema = z.object({
   sessionId: z.string().min(1),

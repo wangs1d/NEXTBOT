@@ -22,7 +22,7 @@ const DEFAULT_COMPARE_TEXT = listDefaultComparePlatforms().join("/");
  * 合并后只占 1 个；动作语义与回执形状不变。
  *
  * 定位：**只读零副作用**（不下单、不支付），与 shopping.order.*（真实下单）、
- * shopping.suggest（单平台建议）形成梯度。买前比价 → 确认 → shopping.order.place。
+ * shopping.order.search（单平台商品列表）形成梯度。买前比价 → 确认 → shopping.order.place。
  */
 export const SHOPPING_COMPARE_CHAT_TOOLS: ChatCompletionTool[] = [
   {

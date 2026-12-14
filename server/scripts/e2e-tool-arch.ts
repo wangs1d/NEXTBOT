@@ -28,7 +28,7 @@ const MODE = (process.env.AGENT_TOOL_ARCH ?? "static") === "legacy" ? "legacy" :
 const { streamCompletionWithTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
 const { resolveChatToolPlanForStream } = await import("../src/external-model/resolve-chat-tools.js");
 const { selectForegroundCapabilityToolAdditions } = await import("../src/external-model/openai-compatible-tool-loop.js");
-const { buildLaneCoreTools, toolsMatchingCapabilityBeam } = await import("../src/external-model/lane-tool-sets.js");
+const { buildResidentTools, toolsMatchingCapabilityBeam } = await import("../src/external-model/tool-exposure-sets.js");
 const { estimateToolsSchemaTokens } = await import("../src/gateway/index.js");
 const { ToolRegistry } = await import("../src/tools/tool-registry.js");
 const { TASK_DISPATCH_TOOL_DEFINITION } = await import("../src/tools/task-dispatch-tool.js");
@@ -72,7 +72,7 @@ const LEGACY_CHAT_WHITELIST_NAMES = ["reminder.plan", "calendar.create_from_text
 function chatLanePlanStatic() {
   return resolveChatToolPlanForStream(undefined, {
     toolExposureProfile: "explicit",
-    chatToolsBuiltin: buildLaneCoreTools("chat", corpus, [TASK_DISPATCH_TOOL_DEFINITION]),
+    chatToolsBuiltin: buildResidentTools(corpus, [TASK_DISPATCH_TOOL_DEFINITION]),
     chatToolsExtra: corpus,
   } as any);
 }
@@ -90,7 +90,7 @@ function chatLanePlanLegacy(userText?: string) {
   } as any);
 }
 function taskLanePlanStatic(capabilities?: string[]) {
-  const core = buildLaneCoreTools("task", corpus, [TASK_DISPATCH_TOOL_DEFINITION]);
+  const core = buildResidentTools(corpus, [TASK_DISPATCH_TOOL_DEFINITION]);
   const coreNames = new Set(core.map((t: any) => t.function?.name));
   const beam = toolsMatchingCapabilityBeam(corpus, capabilities).filter(
     (t: any) => !coreNames.has(t.function?.name),

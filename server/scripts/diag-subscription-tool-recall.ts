@@ -13,12 +13,12 @@ process.env.EMAIL_OTP_REQUIRED = "0";
 
 const { createAppServices } = await import("../src/bootstrap/create-app-services.js");
 const { getBuiltinAgentChatTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
-const { buildLaneCoreTools, dedupeToolsByName, buildDomainPreloadTools } = await import("../src/external-model/lane-tool-sets.js");
+const { buildResidentTools, dedupeToolsByName, buildDomainPreloadTools } = await import("../src/external-model/tool-exposure-sets.js");
 const { bm25HitsForQuery, domainVotesForQuery } = await import("../src/tools/tool-search/index.js");
 
 const services = await createAppServices();
 const corpus = dedupeToolsByName([...getBuiltinAgentChatTools()]);
-const core = buildLaneCoreTools("chat", corpus);
+const core = buildResidentTools(corpus);
 const coreNames = new Set(core.map((t) => (t.type === "function" ? t.function?.name ?? "" : "")));
 const nameOf = (t: { type: string; function?: { name?: string } }) => (t.type === "function" ? t.function?.name ?? "" : "");
 console.log(`[diag] 语料 ${corpus.length} 个工具，chat 常驻 ${core.length}：${[...coreNames].join(",")}`);

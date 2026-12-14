@@ -1,4 +1,3 @@
-import type { WorldService } from "@nextbot/agent-world";
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import type { SkillManager } from "./skill-manager.js";
 import type { SkillManifest, SkillParameter } from "./types.js";
@@ -64,19 +63,12 @@ export function skillManifestToChatTool(manifest: SkillManifest): ChatCompletion
 }
 
 /**
- * 本会话可暴露给 LLM 的 Skill 工具：内置类全部 + 仅已购买的社区技能（与 ToolRegistry 所有权校验一致）。
+ * 本会话可暴露给 LLM 的 Skill 工具（社区技能归属门控已随 Agent World 删除，2026-12-14）。
  */
-export function buildSessionSkillChatTools(
-  actorId: string,
-  world: WorldService,
-  skillManager: SkillManager,
-): ChatCompletionTool[] {
-  const state = world.getOrCreateRoom(actorId, actorId);
-  const owned = new Set(state.ownedSkillIds);
+export function buildSessionSkillChatTools(skillManager: SkillManager): ChatCompletionTool[] {
   const manifests = skillManager.list(true);
   const out: ChatCompletionTool[] = [];
   for (const m of manifests) {
-    if (m.kind === "community" && !owned.has(m.name)) continue;
     out.push(skillManifestToChatTool(m));
   }
   return out;

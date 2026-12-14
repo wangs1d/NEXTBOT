@@ -23,7 +23,10 @@ import "package:nextbot/core/services/access_auth_api.dart";
 import "package:nextbot/mobile_ui/mobile_chat_controller.dart";
 
 /// 空历史存储：不碰本机共享 Isar（共享库会残留旧消息，污染断言）。
+/// 偏好项走内存 Map——游标等同步状态在测试里保持真实读写语义。
 class _EmptyHistoryStore implements LocalHistoryStore {
+  final Map<String, dynamic> preferences = <String, dynamic>{};
+
   @override
   Future<void> init() async {}
 
@@ -53,10 +56,12 @@ class _EmptyHistoryStore implements LocalHistoryStore {
   Future<void> clearAllMessages() async {}
 
   @override
-  Future<dynamic> getPreference(String key) async => null;
+  Future<dynamic> getPreference(String key) async => preferences[key];
 
   @override
-  Future<void> savePreference(String key, dynamic value) async {}
+  Future<void> savePreference(String key, dynamic value) async {
+    preferences[key] = value;
+  }
 
   @override
   Future<List<Map<String, dynamic>>> listPendingUserMessages() async =>
@@ -295,6 +300,105 @@ void main() {
       );
     } finally {
       controller.dispose();
+      await http.server.close(force: true);
+    }
+  });
+
+  test("共享游标已被别的通道推过：空增量自愈为全量重拉，历史不空", () async {
+    // 事故形态（2026-12-14）：登录瞬间桌面根状态通道先把全量历史拉走、把
+    // 共享游标推到最后序号；手机控制器随后启动时读到已推进的游标，只做
+    // 增量——服务端没有更大序号，返回空，整场会话对话历史都是空的。
+    // 根修后：空增量 + 本地也为空 ⇒ 作废游标，下一次按全量冷启动重拉。
+    final _ScriptedHistoryServer http =
+        await _ScriptedHistoryServer.start();
+    _historyRealPort = http.server.port;
+    HttpOverrides.global = _PortRewriteOverrides(http.server.port);
+
+    const int ts = 1765414000000;
+    http.script.addAll(<Map<String, dynamic>>[
+      // R1 增量（afterSeq=12）：服务端没有更大序号 → 空（正是事故现场）
+      <String, dynamic>{
+        "ok": true,
+        "actorId": "user@test.local",
+        "sessionId": "user@test.local",
+        "source": "wal",
+        "messages": <dynamic>[],
+        "nextAfterSeq": 12,
+        "latestSeq": 12,
+        "hasMore": false,
+        "resync": false,
+      },
+      // R2 游标作废后的全量重拉：真实历史必须回填
+      <String, dynamic>{
+        "ok": true,
+        "actorId": "user@test.local",
+        "sessionId": "user@test.local",
+        "source": "wal",
+        "messages": <Map<String, dynamic>>[
+          <String, dynamic>{
+            "role": "user",
+            "text": "游标自愈回归：这条必须出现",
+            "ts": ts,
+            "clientMessageId": "cm-cursor-heal-1",
+          },
+          <String, dynamic>{
+            "role": "assistant",
+            "text": "大哥，全量重拉把历史找回来了。",
+            "ts": ts + 1000,
+            "messageId": "assistant-cm-cursor-heal-1",
+          },
+        ],
+        "nextAfterSeq": 12,
+        "latestSeq": 12,
+        "hasMore": false,
+        "resync": false,
+      },
+    ]);
+
+    // 模拟「登录已完成」：凭据先就绪（load 已跑过再 save），
+    // 共享游标被别的通道推进到 12（fresh install 本地没有任何消息）。
+    await AccessCredentialStore.instance.ensureLoaded();
+    await AccessCredentialStore.instance.save(
+      AccessDeviceBinding(
+        token: "test-token-cursor",
+        userId: "user@test.local",
+        expiresAt: 0,
+      ),
+    );
+    ApiConfig.runtimeUserId = "user@test.local";
+    final _EmptyHistoryStore store = _EmptyHistoryStore();
+    await store.savePreference("chat_wal_after_seq:user@test.local", 12);
+
+    final MobileChatController controller = MobileChatController(
+      wsBaseUrl: "ws://127.0.0.1:${_wsServer!.port}",
+      historyStore: store,
+    );
+
+    try {
+      bool shown = false;
+      final DateTime deadline = DateTime.now().add(const Duration(seconds: 12));
+      while (DateTime.now().isBefore(deadline)) {
+        shown = controller.messages.any(
+            (ChatMessage m) => m.text.contains("游标自愈回归"));
+        if (shown) break;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      expect(shown, isTrue,
+          reason: "空增量必须自愈为全量重拉，历史不能被共享游标吞掉");
+      expect(http.requests.first.afterSeq, "12",
+          reason: "第一次拉取发生在登录态下，按共享游标做增量（事故起点）");
+      expect(
+        http.requests.skip(1).any((_HistoryRequestLog r) => r.afterSeq == null),
+        isTrue,
+        reason: "自愈路径必须作废游标、按全量（不带 afterSeq）重拉",
+      );
+      expect(store.preferences["chat_wal_after_seq:user@test.local"], 12,
+          reason: "全量重拉成功后游标恢复推进到最新序号");
+      expect(controller.messages.any((ChatMessage m) => m.role == "assistant"),
+          isTrue);
+    } finally {
+      controller.dispose();
+      ApiConfig.runtimeUserId = null;
       await http.server.close(force: true);
     }
   });

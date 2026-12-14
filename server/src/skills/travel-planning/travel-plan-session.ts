@@ -764,15 +764,16 @@ async function orchestrateTurn(session: PlanSession): Promise<Orchestration | nu
   const transportBlock = session.awaitingTransport
     ? "【待答问题】上一轮已用文字问过大交通方式（高铁还是飞机，也可以「都看看」）。用户本轮答复了出行方式就必须写进 answerUpdates：id 固定 transport、question 写「大交通」、answer 写「高铁」「飞机」或「都看看」。\n"
     : "";
-  // ai 路由（2026-12-13）：成稿之后的「要不要交通/住宿」「方式」「住宿要求」也由
-  // 编排器自然发问，会话层不写死任何一句问话；这里只交代当前阶段该问什么。
+  // 新路由（ai，2026-12-14 用户要求保留）：成稿后「要不要交通/住宿」由编排器
+  // 自然发问，会话层不写死问法；这里只交代当前阶段问什么。旧路由 guide 不进
+  // 这些阶段（planStage 为空），零注入不打扰。
   const planStageBlock =
     session.planStage === "transport"
-      ? "【待答问题】大交通方式还没定：用一句话问用户想坐高铁还是飞机、往返还是单程（已知返程日期就顺带提一句），不要出问题卡，不要重复景点和酒店内容。\n"
+      ? "【成稿后·大交通】方案正文已经交给用户，不要再问目的地、天数、景点、酒店。用一句话问用户想坐高铁还是飞机、往返还是单程，不要出问题卡。\n"
       : session.planStage === "stay"
-        ? "【待答问题】住宿要求还没定：用一句话问用户住宿有什么讲究（档次/位置/偏好），不要出问题卡，不要重复景点和交通内容。\n"
-        : session.planCard && session.planStage !== "done"
-          ? "【当前阶段】方案成稿已经交给用户（景点在卡片里，不要复述）：用户这句说要交通就问「高铁还是飞机、往返还是单程」，说要住宿就问住宿有什么讲究，两样都要就分两句各问一句，都没提就问还需不需要一并看交通和住宿。不要出问题卡。\n"
+        ? "【成稿后·住宿】方案正文已经交给用户，不要再问目的地、天数、景点、交通。用一句话问用户住宿有什么讲究（档次/位置/偏好），不要出问题卡。\n"
+        : session.planStage === "extras"
+          ? "【成稿后】方案正文已经交给用户，不要再问目的地、天数、景点。用一句话问用户交通和住宿要不要一起看看（顺着用户这句已说要的那项问细节也行），不要出问题卡。\n"
           : "";
 
   // 统一人格（与聊天主链路同一份）：约束编排器 say 的口吻，让规划对话的
@@ -1280,29 +1281,10 @@ async function fallbackTurn(
       say = missingCore.map((d) => d.ask).join("");
     }
   }
-  // 降级轮（编排器不可用/超时）按路由分流：ai 路由照样一次 ai-search + 一次热榜
-  // 出旅游卡片；guide 路由回到原来的筛选卡。LLM 一挂也不能让用户看不到卡。
+  // 降级轮（编排器不可用/超时）按路由分流（2026-12-14）：ai 路由同样走直出——
+  // 原话一次 ai-search、Markdown 直接出，不出卡；guide 路由回到原来的筛选卡。
   if (planRouteOf(session) === "ai") {
-    if (ready && !session.planCard && !session.guideSent && !session.guideSelections) {
-      const planTurn = await startPlanTurn(session, say);
-      if (planTurn) return planTurn;
-      say = `${say}（这次没取到景点数据，稍后再说一句我就再查一次）`;
-    }
-    if (session.planCard) {
-      const finalState: PlanSessionTurn["state"] =
-        session.planStage === "done" ? "plan_ready" : "ai_ready";
-      session.history.push({ role: "assistant", content: say.slice(0, 220) });
-      return {
-        ok: true,
-        sessionId: session.id,
-        state: finalState,
-        say,
-        cards: [session.planCard],
-        draft: null,
-        budget: null,
-        dossier: buildDossier(session, finalState),
-      };
-    }
+    return await directAiTurn(session, lastUser);
   } else if (ready && service && !session.guideSent && !session.guideSelections) {
     const guideTurn = await tryGuideTurn(session, service, []);
     if (guideTurn) return guideTurn;
@@ -2842,6 +2824,192 @@ function mergedWishlists(session: PlanSession): {
   };
 }
 
+/**
+ * 新路由（ai）完整链路（2026-12-14 用户定稿）：
+ *   首句：用户原话 → 一次飞猪 ai-search → Markdown 原文直出，进入 extras 追问阶段；
+ *   成稿后：复用编排器（planStageBlock）自然追问要不要交通/住宿、方式、住宿要求，
+ *           按需各查一次飞猪，出「独立交通卡 / 独立住宿卡」；
+ *   旅游总卡（type=plan，含 POI/位置）只服务旧路由 guide，新路由全程不出。
+ */
+async function directAiTurn(
+  session: PlanSession,
+  userText?: string,
+): Promise<PlanSessionTurn> {
+  const raw = (userText ?? session.originalMessage ?? "").trim();
+  const stage = session.planStage;
+
+  // ── 首句成稿：原话直接丢给一次 ai-search，Markdown 当正文，进入追问阶段 ──
+  if (!stage) {
+    // 太短补一层壳只是为了满足 ai-search 的最小 query 长度，不改语义。
+    const query = raw.length >= 6 ? raw : `帮我规划${raw}的旅游方案`;
+    const plan = await lookupAiTravelAdvice(query);
+    const md = plan ? sanitizeAiMarkdown(plan.markdown) : "";
+    if (!md) {
+      // 诚实失败：取不到就是取不到，不编方案、不出卡、不留假条目。
+      const say = "这次没取到飞猪的方案，稍后再说一句，我再查一次。";
+      session.history.push({ role: "assistant", content: say });
+      session.updatedAt = Date.now();
+      return {
+        ok: true,
+        sessionId: session.id,
+        state: "gathering",
+        say,
+        cards: [],
+        draft: null,
+        budget: null,
+        dossier: buildDossier(session, "gathering"),
+      };
+    }
+    session.aiPlan = plan;
+    session.planStage = "extras";
+    session.ready = true;
+    session.pendingQuestion = undefined;
+    // 成稿后的第一句追问交给编排器（planStageBlock extras 生效），会话层不写死问法。
+    const orch = await orchestrateTurn(session);
+    const lead = (orch?.say ?? "").trim();
+    const say = [md, lead || "交通和住宿要不要我一起看看？"].join("\n\n");
+    session.history.push({ role: "assistant", content: say.slice(0, 400) });
+    session.updatedAt = Date.now();
+    return {
+      ok: true,
+      sessionId: session.id,
+      state: "ai_ready",
+      say,
+      cards: [],
+      draft: null,
+      budget: null,
+      dossier: buildDossier(session, "ai_ready"),
+    };
+  }
+
+  // ── 成稿后追问：复用编排器产出话术（planStageBlock 按阶段生效）──
+  const orch = await orchestrateTurn(session);
+  const lead = (orch?.say ?? "").trim();
+  if (orch?.answerUpdates) applyAnswerUpdates(session, orch.answerUpdates);
+  const intent = planExtrasIntent(raw);
+
+  // extras：定这两项要不要，问法沿用编排器本轮的话。
+  if (stage === "extras") {
+    if (intent.allNone) {
+      session.planStage = "done";
+      const say = lead || "好，那就按这版来，想改随时说。";
+      session.history.push({ role: "assistant", content: say.slice(0, 200) });
+      session.updatedAt = Date.now();
+      return {
+        ok: true,
+        sessionId: session.id,
+        state: "plan_ready",
+        say,
+        cards: [],
+        draft: null,
+        budget: null,
+        dossier: buildDossier(session, "plan_ready"),
+      };
+    }
+    session.planWantsTransport = intent.allNone ? false : (intent.transport ?? intent.wantsAll);
+    session.planWantsStay = intent.allNone ? false : (intent.hotel ?? intent.wantsAll);
+    if (session.planWantsTransport) session.planStage = "transport";
+    else if (session.planWantsStay) session.planStage = "stay";
+    else {
+      session.planStage = "done";
+      const say = lead || "还想调整什么？直接说。";
+      session.history.push({ role: "assistant", content: say.slice(0, 200) });
+      session.updatedAt = Date.now();
+      return {
+        ok: true,
+        sessionId: session.id,
+        state: "plan_ready",
+        say,
+        cards: [],
+        draft: null,
+        budget: null,
+        dossier: buildDossier(session, "plan_ready"),
+      };
+    }
+  }
+
+  // 交通：要才问方式、要才查；查到出「独立交通卡」（transport_ready）。
+  const transportSettled = session.answers.some((a) => a.id === "transport_pick");
+  if (
+    session.planWantsTransport &&
+    !session.pendingTransportCard &&
+    !transportSettled
+  ) {
+    const pref =
+      session.transportPref ??
+      intent.pref ??
+      transportPrefOfShortReply(raw) ??
+      transportPrefOf(raw);
+    if (!pref) {
+      session.planStage = "transport";
+      const ask = lead || "交通想坐高铁还是飞机？往返还是单程？";
+      session.history.push({ role: "assistant", content: ask.slice(0, 200) });
+      session.updatedAt = Date.now();
+      return {
+        ok: true,
+        sessionId: session.id,
+        state: "ai_ready",
+        say: ask,
+        cards: [],
+        draft: null,
+        budget: null,
+        dossier: buildDossier(session, "ai_ready"),
+      };
+    }
+    session.transportPref = pref;
+    session.roundTrip = intent.roundTrip ?? session.roundTrip ?? Boolean(session.endDate);
+    const turn = await tryTransportCardTurn(session, pref);
+    if (turn) {
+      session.planStage = "stay";
+      return turn;
+    }
+  }
+
+  // 住宿：要才问要求、要才查；查到出「独立住宿卡」（hotel_ready）。
+  const hotelSettled = session.answers.some((a) => a.id === "hotel_pick");
+  if (session.planWantsStay && !session.pendingHotelCard && !hotelSettled) {
+    const pref = { ...(session.hotelPref ?? {}), ...hotelPrefOf(raw) };
+    const known = pref.tier || pref.keywords || /^(随便|都行|默认|不限|随意)$/.test(raw.trim());
+    if (!known) {
+      session.planStage = "stay";
+      const ask = lead || "住宿有什么要求？档次和位置说一句就行。";
+      session.history.push({ role: "assistant", content: ask.slice(0, 200) });
+      session.updatedAt = Date.now();
+      return {
+        ok: true,
+        sessionId: session.id,
+        state: "ai_ready",
+        say: ask,
+        cards: [],
+        draft: null,
+        budget: null,
+        dossier: buildDossier(session, "ai_ready"),
+      };
+    }
+    session.hotelPref = pref;
+    const turn = await hotelStageTurn(session, "");
+    if (turn) {
+      session.planStage = "done";
+      return turn;
+    }
+  }
+
+  session.planStage = "done";
+  const say = lead || "这版就到这儿，想改天数、换地方或再看别的酒店，直接说。";
+  session.history.push({ role: "assistant", content: say.slice(0, 200) });
+  session.updatedAt = Date.now();
+  return {
+    ok: true,
+    sessionId: session.id,
+    state: "plan_ready",
+    say,
+    cards: [],
+    draft: null,
+    budget: null,
+    dossier: buildDossier(session, "plan_ready"),
+  };
+}
+
 
 /**
  * 统一轮处理（消息轮 / 点选轮同一链路）：编排器产出回应 + 下一张问题
@@ -2861,6 +3029,12 @@ async function runTurn(
   /** 本轮用户原话（只有消息轮有；点选轮没有新原话）。 */
   userText?: string,
 ): Promise<PlanSessionTurn> {
+  // 新路由（ai，2026-12-14 用户定稿）：用户原话直连一次飞猪 ai-search，
+  // Markdown 原文直接当正文出，不追问、不出卡。编排器与旅游卡片只归旧路由 guide。
+  // 必须在编排器之前分流——一旦掉进 orch / fallbackTurn 就会重新追问并可能出卡。
+  if (planRouteOf(session) === "ai") {
+    return await directAiTurn(session, userText);
+  }
   // 新一轮信息进入：上一版预算/草案作废，重新对齐后由客户端再触发生成。
   // 2026-12-12 定稿：交通/住宿选择在行程卡之后进行——这些定稿轮只补账，
   // 不作废已出的规划卡（含「等住宿要求答复」这一轮，2026-12-13）。
@@ -2875,9 +3049,7 @@ async function runTurn(
     session.budgetApproved = false;
   }
 
-  // 路由（2026-12-13）：ai=一次 ai-search 成稿 + 旅游卡片；guide=原来的筛选卡流程。
-  // 两条路的卡片、端点、渲染全部保留，切换只改这一个字段。
-  const route = planRouteOf(session);
+  // 能走到这里说明是旧路由 guide（新路由 ai 已在 runTurn 入口直出返回）。
 
   const orch = await orchestrateTurn(session);
   if (!orch) return await fallbackTurn(session, service);
@@ -3136,59 +3308,9 @@ async function runTurn(
         : "想去哪儿玩？";
   }
 
-  if (route === "ai") {
-    // 信息齐 → 一次 ai-search 包办中间内容：成稿 Markdown 直接当对话正文，卡片只
-    // 承载景点（图/价来自同城热榜一次查询）。取不到就如实说明并留待下一轮重试，
-    // 绝不把 ready 放出去（客户端会立刻触发 /generate）。
-    if (ready && !session.planCard && !session.guideSent && !session.guideSelections) {
-      const planTurn = await startPlanTurn(session, orch.say);
-      if (planTurn) return planTurn;
-      const stuckSay = "这次没取到景点数据，还没给你出方案。稍后再说一句，我就再查一次。";
-      session.pendingQuestion = undefined;
-      session.ready = false;
-      session.history.push({ role: "assistant", content: stuckSay });
-      return {
-        ok: true,
-        sessionId: session.id,
-        state: "gathering",
-        say: stuckSay,
-        cards: [],
-        draft: null,
-        budget: null,
-        dossier: buildDossier(session, "gathering"),
-      };
-    }
-
-    // 成稿之后的问答（要不要交通/住宿、方式、住宿要求）：问句用编排器本轮的话，
-    // 会话层只做意图解析与按需查询，不写死任何一句询问。
-    if (session.planCard && session.planStage !== "done" && userText) {
-      const followUp = await continuePlanTurn(session, userText, orch.say);
-      if (followUp) return followUp;
-    }
-
-    // 卡片在手（成稿已出）/已定稿、用户又说了一句没被认出的需求（改天数/换城已在
-    // 上面清卡）：交通/住宿段已查到的把卡片再挂一次；纯正文轮不下发空景点卡
-    // （2026-12-13 定稿：景点段已免去），绝不回落到旧的「ready → 客户端自动
-    // /generate」路径。
-    if (session.planCard) {
-      session.ready = true;
-      const finalState: PlanSessionTurn["state"] =
-        session.planStage === "done" ? "plan_ready" : "ai_ready";
-      session.history.push({ role: "assistant", content: say.slice(0, 220) });
-      const hasSections = Boolean(session.planCard.transport || session.planCard.stay);
-      return {
-        ok: true,
-        sessionId: session.id,
-        state: finalState,
-        say,
-        cards: hasSections ? [session.planCard] : [],
-        draft: null,
-        budget: null,
-        dossier: buildDossier(session, finalState),
-      };
-    }
-  } else {
-    // 旧路由（guide）：先出「必玩/住宿」图文筛选卡，勾选后再生成行程。
+  // 旧路由（guide，2026-12-14）：先出「必玩/住宿」图文筛选卡，勾选后再生成行程。
+  // 新路由（ai）已在 runTurn 入口分流直出，旅游卡片只在这一条路由上产生。
+  {
     let guideMissed = false;
     if (ready && service && !session.guideSent && !session.guideSelections) {
       const guideTurn = await tryGuideTurn(session, service, cards);
@@ -3819,7 +3941,7 @@ export function registerTravelPlanSessionRoutes(
       "GET    /travel/plan-session/:id        会话状态 + history + dossier + resumeCard（刷新恢复 / 继续上次规划；限本 actor）",
       "GET    /travel/plan-sessions?userId=&limit=30  本 actor 历史规划会话列表（按最近更新排序）",
     ],
-    note: "会话按 actor 分区落盘 data/travel-plan-sessions/<actorKey>/{id}.json：内存 2h 清出可恢复，磁盘 30 天过期；列表与续聊只限本 actor，跨 actor 会话 id 一律 404。两条路由并存（2026-12-13）：POST /travel/plan-session 可带 route=ai（默认，一次 ai-search 出 Markdown 正文 + 热榜补图价 + type=plan 旅游卡片）或 route=guide（原来的图文筛选卡 → 交通卡 → 住宿卡 → 生成），也可用环境变量 TRAVEL_PLAN_ROUTE 定默认；筛选卡/交通卡/住宿卡与 /guide、/generate 全部保留",
+    note: "会话按 actor 分区落盘 data/travel-plan-sessions/<actorKey>/{id}.json：内存 2h 清出可恢复，磁盘 30 天过期；列表与续聊只限本 actor，跨 actor 会话 id 一律 404。两条路由并存（2026-12-14）：POST /travel/plan-session 可带 route=ai（默认，用户原话直连一次飞猪 ai-search，Markdown 原文直接出正文，不追问、不出卡）或 route=guide（原来的图文筛选卡 → 交通卡 → 住宿卡 → 生成，旅游卡片只在这条路由上产生），也可用环境变量 TRAVEL_PLAN_ROUTE 定默认；筛选卡/交通卡/住宿卡与 /guide、/generate 全部保留",
   }));
 
   // 历史规划会话列表（旅游界面「规划」tab 的历史对话入口）：只列本 actor 目录

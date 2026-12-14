@@ -162,7 +162,13 @@ export function classifyTravelCardMissing(input: {
   travelReceiptPresent: boolean;
   /** 路由理解：是否行程轮（LLM 字段，可能 undefined）。 */
   travelQuery?: boolean;
+  /**
+   * 新路由（2026-12-14）：回执 source=flyai-ai-search，一次飞猪成稿直出正文，
+   * 设计上就不出行程卡——漏卡告警不适用，免误报。
+   */
+  travelAiSearchDirect?: boolean;
 }): "hard" | "soft" | null {
+  if (input.travelAiSearchDirect) return null;
   if (containsTravelItineraryCard(input.finalText)) return null;
   if (input.travelPlanningAttempted || input.travelReceiptPresent) return "hard";
   if (input.travelQuery === true && looksLikeHandwrittenItinerary(input.finalText)) {
@@ -372,7 +378,6 @@ export interface DeterministicCardChainInput {
   /**
    * 本轮搜索类媒体（search_images/search_images_batch/search_videos）是否有
    * 真实产出（extractMediaCards 组装出卡）。用于判定本轮主形态是否为媒体。
-   * image.generate 生图不算搜索证据，不计入。
    */
   searchMediaHasItems?: boolean;
   /** 其余注册工具回执（wallet/calendar/shopping…，按执行顺序）。 */

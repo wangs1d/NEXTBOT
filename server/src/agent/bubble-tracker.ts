@@ -1,5 +1,5 @@
 /**
- * BubbleTracker —— 气泡块 id 分配与记账（2026-11-25 车道架构）。
+ * BubbleTracker —— 气泡块 id 分配与记账（2026-11-25 交付架构）。
  *
  * 唯一写入路径是流式：`appendStreamBlock` 按分段器块边界开新块/续写当前块，
  * 块 id（`assistant-$traceId-bN`，N 从 1 递增；避开历史垫词气泡的 `interim-`
@@ -41,7 +41,7 @@ export class BubbleTracker {
 
   /**
    * 流式撤回后清账：chat.stream_reset 已让客户端删掉全部已落屏块，本轮回到
-   * 单条车道语义（done 按普通单条收口，不带 bubbles）。seq 一并归零，避免
+   * 单条交付语义（done 按普通单条收口，不带 bubbles）。seq 一并归零，避免
    * 同 trace 复用轮的 id 继续递增造成跨轮错位。
    */
   reset(): void {

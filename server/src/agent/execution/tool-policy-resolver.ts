@@ -15,7 +15,7 @@ export class ToolPolicyResolver {
 
   resolveRankingHint(actorId: string): AgentStreamOptions["toolRankingHint"] {
     // 2026-10-22：EvolutionLoopService（evolution_profile 工具排序画像）已删除——
-    // 主 chat 车道被 stabilizeToolOrderForSession 会话冻结中和，数据全是测试灌水。
+    // 主对话面被 stabilizeToolOrderForSession 会话冻结中和，数据全是测试灌水。
     // 排序提示只剩 cautiousNamespaces（高危工具降权，源自记忆皮层 belief 快照）。
     const cautiousNamespaces = this.resolveCautiousNamespaces(actorId);
     if (cautiousNamespaces.length === 0) return undefined;

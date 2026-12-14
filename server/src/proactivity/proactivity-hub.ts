@@ -5,7 +5,7 @@
 //    世界状态板产出义务类事件；本模块承接各触发源的确定性意图（任务恭喜/
 //    待办闭环/过劳干预/待办跟进），零 LLM。旧 LLM 通用路径（InitiativeEngine/
 //    感知流/去抖评估）已整体拆除：token 账本实测纯烧钱零投递。
-//  - 执行（三模式）：speak → 直达车道模板直投管道（或 LifeSignal 闭环兜底）；
+//  - 执行（三模式）：speak → 直达通道模板直投管道（或 LifeSignal 闭环兜底）；
 //    act → 黑名单安全门 + 工具链执行（如过劳：放音乐+排休息提醒）。
 //  - 护栏：FrequencyGovernor 频控（每日预算 + 分 kind 冷却 + 静默时段）、
 //    负反馈抑制表、ask_first 挂起确认。
@@ -71,9 +71,9 @@ export interface ProactivityHubDeps {
     metadata?: Record<string, unknown>;
   }) => void;
   /**
-   * 统一话术层（SpeechHub，装配层注入）：直达车道的话术出口。light 档基于
+   * 统一话术层（SpeechHub，装配层注入）：直达通道的话术出口。light 档基于
    * 信号 title/summary/facts 组织语言（不否决、单句必达）。未注入时（测试/
-   * 降级）直达车道回退 LifeSignal 旧闭环。
+   * 降级）直达通道回退 LifeSignal 旧闭环。
    */
   speechHub?: SpeechHub;
   /** 执行工具（act 模式，ToolRegistry.execute 的薄包装） */
@@ -96,7 +96,7 @@ export interface ProactivityHubDeps {
   autonomyLevel?: (actorId: string) => number;
   /**
    * 持久化目录（可选）：noteInitiative 防重记忆落盘 hub-initiatives.json——
-   * 重启后快车道/评估器/LLM 通用路径的跨栈去重不失效。
+   * 重启后快速通道/评估器/LLM 通用路径的跨栈去重不失效。
    */
   dataPath?: string;
   /**
@@ -183,7 +183,7 @@ const ACT_TOOL_DENY_RE =
 const ACT_MAX_STEPS = 5;
 /** 最近主动行为记忆条数（防重复） */
 const RECENT_INITIATIVES_LIMIT = 8;
-/** 直达车道开关（speak 经模板直投管道，绕过 ProactionCortex 预筛；默认开） */
+/** 直达通道开关（speak 经模板直投管道，绕过 ProactionCortex 预筛；默认开） */
 function readDirectLaneEnabled(): boolean {
   return process.env.PROACTIVITY_DIRECT_LANE !== "0";
 }
@@ -211,27 +211,6 @@ const SOURCE_AUTHORIZATION: Record<string, AuthorizationLevel> = {
 
 function authorizationForSource(source: string): AuthorizationLevel {
   return SOURCE_AUTHORIZATION[source] ?? "none";
-}
-
-/** 从 media.search 结果解析第一条曲目（兼容数组 / {tracks:[]} / {result:{tracks:[]}} 结构） */
-export function parseFirstTrack(
-  result: Record<string, unknown> | undefined,
-): { trackId: string; trackName?: string; artist?: string; durationSec?: number } | null {
-  if (!result) return null;
-  let tracks: unknown = result.tracks ?? result.result;
-  if (tracks && typeof tracks === "object" && !Array.isArray(tracks)) {
-    tracks = (tracks as Record<string, unknown>).tracks ?? tracks;
-  }
-  if (!Array.isArray(tracks) || tracks.length === 0) return null;
-  const first = tracks[0] as Record<string, unknown>;
-  const id = first?.id ?? first?.trackId ?? first?.songId;
-  if (id === undefined || id === null || id === "") return null;
-  return {
-    trackId: String(id),
-    trackName: typeof first.name === "string" ? first.name : undefined,
-    artist: typeof first.artist === "string" ? first.artist : undefined,
-    durationSec: typeof first.durationSec === "number" ? first.durationSec : undefined,
-  };
 }
 
 export class ProactivityHub {
@@ -264,7 +243,7 @@ export class ProactivityHub {
   /** 防重记忆落盘路径（deps.dataPath 注入时启用） */
   private initiativesPath: string | null = null;
   /**
-   * 直达车道：speak/advise 不再走 LifeSignal→ProactionCortex 预筛（该预筛对
+   * 直达通道：speak/advise 不再走 LifeSignal→ProactionCortex 预筛（该预筛对
    * 自造 kind 的 value 保底分天然误杀低/中重要度信号），而是模板渲染 directText
    * 直投统一管道——deliveryId / outcome 反馈 / 去重 / 离线挂起全部继承。
    * 装配层在管道创建后经 setDirectLane 注入。
@@ -283,7 +262,7 @@ export class ProactivityHub {
     this.silenceLog = deps.silenceLog ?? new SilenceLog();
     this.confirmations = deps.pendingConfirmations ?? new PendingConfirmationStore();
     // 防重记忆持久化（可选 dataPath）：重启后 noteInitiative 的记录不丢，
-    // 快车道/直达车道/表达层的跨栈去重不再因重启失效
+    // 快速通道/直达通道/表达层的跨栈去重不再因重启失效
     if (deps.dataPath) {
       try {
         this.initiativesPath = join(deps.dataPath, "hub-initiatives.json");
@@ -308,7 +287,7 @@ export class ProactivityHub {
   }
 
   /**
-   * 接线直达车道（装配层在管道构造后调用）：speak/advise 的零 LLM 快车道。
+   * 接线直达通道（装配层在管道构造后调用）：speak/advise 的零 LLM 快速通道。
    * 提案带 directText 模板文案进统一管道——投递带 deliveryId、outcome 反馈、
    * 去重、离线挂起、静默择时全部继承管道既有语义。
    */
@@ -325,13 +304,13 @@ export class ProactivityHub {
     this.discovery = d;
   }
 
-  /** 直达车道是否启用（诊断展示） */
+  /** 直达通道是否启用（诊断展示） */
   isDirectLaneEnabled(): boolean {
     return this.directLaneEnabled && this.directLane !== null;
   }
 
   /**
-   * 记录一次已表达的主动（评估器/直达车道投递成功后调用）：进入防重复记忆，
+   * 记录一次已表达的主动（评估器/直达通道投递成功后调用）：进入防重复记忆，
    * InitiativeEngine 的 prompt 会看到"最近已主动（勿重复）"——同一事件不再
    * 被模板与 LLM 各表达一次。
    */
@@ -364,7 +343,7 @@ export class ProactivityHub {
   start(): void {
     if (this.started) return;
     this.started = true;
-    console.log(`[ProactivityHub] 已启动（每日预算=${this.governor.getBudget()}，快路径+直达车道，零 LLM 决策）`);
+    console.log(`[ProactivityHub] 已启动（每日预算=${this.governor.getBudget()}，快路径+直达通道，零 LLM 决策）`);
   }
 
   stop(): void {
@@ -436,7 +415,7 @@ export class ProactivityHub {
   /**
    * 用户兴趣话题热议推送（InterestWatcher 后台轮询命中接线）。
    * 例：用户长期关注「刘浩存」，热搜出现她的新动态 → 主动 tell。
-   * 直达车道模板直投（零 LLM；PROACTIVITY_DIRECT_LANE=0 才回退 ProactionCortex
+   * 直达通道模板直投（零 LLM；PROACTIVITY_DIRECT_LANE=0 才回退 ProactionCortex
    * 闭环），频控由 FrequencyGovernor interest_alert 冷却（4h）+ 每日预算兜底；
    * 同兴趣指纹去重在 watcher 层已完成。
    */
@@ -568,8 +547,8 @@ export class ProactivityHub {
       console.log(`[ProactivityHub] 频控拦截 kind=${intent.kind} actor=${intent.actorId} reason=${verdict.reason}`);
       return;
     }
-    // 直达车道：计数移到管道投递时（verdict=delivered 才计，语义更准）；
-    // 这里只做前置粗筛。旧车道保持原计数语义。
+    // 直达通道：计数移到管道投递时（verdict=delivered 才计，语义更准）；
+    // 这里只做前置粗筛。旧通道保持原计数语义。
     if (!this.isDirectLaneEnabled()) {
       this.governor.record(intent.actorId, intent.kind);
     }
@@ -607,19 +586,19 @@ export class ProactivityHub {
   }
 
   /**
-   * 直达车道提交：intent → SpeechHub light 话术（LLM 基于信号素材组织语言）
+   * 直达通道提交：intent → SpeechHub light 话术（LLM 基于信号素材组织语言）
    * → 统一管道提案。频控在管道仲裁层再查一次（socialCanTrigger），计数在真正
    * delivered 时发生。
    *
    * 2026-10-27：零 LLM 模板层删除，话术统一走 SpeechHub light——把 title/
    * summary/templateData 作为素材交给 LLM，让 agent 自己开口。LLM 不可用/
    * 输出不合格时**沉默留痕**（绝不把系统态原句吐给用户）。不传 importance：
-   * 直达车道已过 admission+频控双闸，润色不再设重要度门槛
+   * 直达通道已过 admission+频控双闸，润色不再设重要度门槛
    * （PROACTIVITY_PHRASE_MIN_IMPORTANCE 只约束其他调用方）。
    */
   private async submitDirectSpeak(intent: ProactiveIntent, admissionEvidence?: string): Promise<void> {
     if (!this.directLane) {
-      // 车道未接线（管道未创建/测试环境）：回退旧路径
+      // 通道未接线（管道未创建/测试环境）：回退旧路径
       this.emitSpeakSignal(intent, admissionEvidence);
       return;
     }
@@ -694,17 +673,17 @@ export class ProactivityHub {
       createdAt: Date.now(),
       originAt: intent.originAt,
       source: `hub:${intent.source}`,
-      // 共享发现层共同键随提案下传（2026-10-19）：直达车道据此合并同主题发现
+      // 共享发现层共同键随提案下传（2026-10-19）：直达通道据此合并同主题发现
       ...(intent.subject ? { subject: intent.subject } : {}),
       ...(intent.needsUser !== undefined ? { needsUser: intent.needsUser } : {}),
     };
     try {
       this.directLane(proposal);
       console.log(
-        `[ProactivityHub] 直达车道提交 kind=${intent.kind} actor=${intent.actorId} text="${text.slice(0, 40)}"`,
+        `[ProactivityHub] 直达通道提交 kind=${intent.kind} actor=${intent.actorId} text="${text.slice(0, 40)}"`,
       );
     } catch (err) {
-      console.log(`[ProactivityHub] 直达车道提交失败（忽略）kind=${intent.kind}: ${err}`);
+      console.log(`[ProactivityHub] 直达通道提交失败（忽略）kind=${intent.kind}: ${err}`);
     }
   }
 
@@ -747,7 +726,7 @@ export class ProactivityHub {
 
   /**
    * 行为反馈型 speak（act 执行结果/确认请求）的统一出口：
-   * 直达车道开启时走 SpeechHub light 话术 → 管道（带 deliveryId/outcome 闭环），
+   * 直达通道开启时走 SpeechHub light 话术 → 管道（带 deliveryId/outcome 闭环），
    * 否则回退 LifeSignal 路径。与 route() 的 speak/advise 分发逻辑保持一致。
    * （不走顺嘴搭车：行为反馈有时效，挂起隔轮织入会丢语义。）
    */
@@ -804,7 +783,7 @@ export class ProactivityHub {
     // 死信闸（2026-10-01 P0）：全设备离线时信号必然无人接收——跳过，
     // 省一次下游话术 LLM 调用，也不再产生「已发送」假台账。
     // （low 级已被搭车队列在 route() 拦截，到这里的多为 medium+，挂起重试
-    // 语义由统一管道承担；本路径（无直达车道回退）直接放弃并留痕。）
+    // 语义由统一管道承担；本路径（无直达通道回退）直接放弃并留痕。）
     if (this.deps.presence && !this.deps.presence.isOnline(intent.actorId)) {
       console.log(
         `[ProactivityHub] 死信丢弃（全设备离线）kind=${intent.kind} actor=${intent.actorId}`,
@@ -1148,24 +1127,14 @@ export class ProactivityHub {
     return this.actAudit.get(actorId) ?? [];
   }
 
-  /** 解析步骤参数：fromStep 引用前序结果（media.search → media.play 链） */
+  /** 解析步骤参数：fromStep 引用前序结果（目前没有需要转译的步骤类型） */
   private resolveStepArgs(
     step: ProactiveActStep,
     previousResults: Array<Record<string, unknown>>,
   ): Record<string, unknown> {
     if (step.fromStep === undefined) return step.args;
-    const source = previousResults[step.fromStep];
-    if (step.tool === "media.play") {
-      const track = parseFirstTrack(source);
-      if (!track) return step.args;
-      return {
-        ...step.args,
-        trackId: track.trackId,
-        ...(track.trackName !== undefined ? { trackName: track.trackName } : {}),
-        ...(track.artist !== undefined ? { artist: track.artist } : {}),
-        ...(track.durationSec !== undefined ? { durationSec: track.durationSec } : {}),
-      };
-    }
+    // 2026-12-14：media.search → media.play 的曲目透传链随媒体工具整族删除，
+    // fromStep 目前没有需要转译的步骤类型，原样返回 args。
     return step.args;
   }
 }

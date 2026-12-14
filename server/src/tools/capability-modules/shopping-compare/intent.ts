@@ -10,7 +10,7 @@
  *
  * 边界区分（negativeAliases / negativeExamples）：
  *   - shopping.order.place（真实下单，本模块只读零副作用）
- *   - shopping.suggest（单平台建议，本模块跨平台聚合）
+ *   - shopping.order.search（单平台商品列表，本模块跨平台聚合）
  *   - finance.deep / 记账（消费记录，不是比价）
  */
 import type { ToolIntentRule } from "../../tool-search/intent-metadata.js";

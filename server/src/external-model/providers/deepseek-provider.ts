@@ -107,9 +107,9 @@ export class DeepSeekProvider extends AbstractChatProvider {
     effectiveStreamOpts: AgentStreamOptions,
     model?: string,
   ): Record<string, unknown> {
-    // chat 车道采样放开（与其它 provider 共用基类 helper，换模型后采样治理不自失效）
+    // 对话面采样放开（与其它 provider 共用基类 helper，换模型后采样治理不自失效）
     return {
-      ...this.chatLaneSamplingExtraBody(effectiveStreamOpts),
+      ...this.chatSamplingBoostExtraBody(effectiveStreamOpts),
       ...deepseekThinkingExtras(model ?? this.model, effectiveStreamOpts.disableThinking === true),
     };
   }

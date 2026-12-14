@@ -1,11 +1,11 @@
 /**
- * 任务路由类型与执行车道（2026-10-21 去路由化后）。
+ * 任务路由类型与执行轮面（2026-10-21 去路由化后）。
  *
  * 现行契约：
- *   - 普通对话轮不做前置意图分类，统一走 chat 车道：工具常驻可见，
+ *   - 普通对话轮不做前置意图分类，统一走对话面：工具常驻可见，
  *     「这轮要不要用工具」由模型原生 tool_calls 决定——不调工具就是对话，
  *     调了就是任务。执行形态由工具循环事后决定，不再提前判定平面。
- *   - task 车道只剩两类确定性入口：
+ *   - 任务面只剩两类确定性入口：
  *       1) 计划续跑按钮（buildPlanContinuationDecision）；
  *       2) 模型主动调用 task.dispatch 派发的后台重活。
  *   - 高精度闲聊短路仅用于零 LLM 成本场景，不承担识别工具需求的职责。
@@ -14,7 +14,7 @@
  *     均已退役，不要再恢复 LLM 前置分类。
  */
 
-/** 执行车道：chat=统一对话车道（工具自决、当轮执行）；task=后台任务执行器。 */
+/** 执行轮面：chat=统一对话面（工具自决、当轮执行）；task=后台任务执行器。 */
 export type LlmExecutionMode = "chat" | "task";
 
 /**
@@ -147,7 +147,7 @@ export function buildPlanContinuationDecision(): RouteDecision {
 }
 
 /**
- * 统一车道决策（2026-10-21 去路由化）：
+ * 统一轮面决策（2026-10-21 去路由化）：
  *
  * 前置 LLM 意图路由退役后，普通对话轮的唯一决策——固定对话面、工具常驻可见、
  * 是否调用工具交给模型原生 tool_calls。`plane=chat` 只表示「对话面 prompt 风格 +
@@ -156,9 +156,9 @@ export function buildPlanContinuationDecision(): RouteDecision {
  * 保留 `buildPlanContinuationDecision` 作为唯一的确定性任务面入口（用户点
  * 「我已完成，继续下一步」时不需要猜意图）。
  */
-export function buildUnifiedLaneDecision(): RouteDecision {
+export function buildUnifiedTurnDecision(): RouteDecision {
   return {
-    reasons: ["unified_lane"],
+    reasons: ["unified_turn"],
     segmentable: true,
     plane: "chat",
     capabilities: [],
@@ -167,8 +167,8 @@ export function buildUnifiedLaneDecision(): RouteDecision {
   };
 }
 
-/** 由车道派生词法级执行计划（降级路径用）。 */
-export function planFieldsForLane(lane: LlmExecutionMode): {  plane: TurnPlane;
+/** 由执行模式派生词法级执行计划（降级路径用）。 */
+export function planFieldsForMode(lane: LlmExecutionMode): {  plane: TurnPlane;
   capabilities: TurnCapability[];
   budget: number;
   tier: TurnTier;

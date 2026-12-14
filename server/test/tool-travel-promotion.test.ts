@@ -20,7 +20,7 @@ const { getBuiltinAgentChatTools } = await import(
 );
 const { dominantDomainForQuery } = await import("../src/tools/tool-search/index.js");
 const { toolsInDomain, domainsForTool } = await import("../src/tools/tool-search/tool-category.js");
-const { slimToolSchema } = await import("../src/external-model/lane-tool-sets.js");
+const { slimToolSchema } = await import("../src/external-model/tool-exposure-sets.js");
 const { SkillManager } = await import("../src/skills/skill-manager.js");
 const { skillManifestToChatTool } = await import("../src/skills/skill-openai-bridge.js");
 const { registerTravelPlanningBuiltinSkills } = await import(

@@ -24,9 +24,9 @@ const { getBuiltinAgentChatTools } = await import(
 );
 const {
   buildDomainPreloadTools,
-  buildLaneCoreTools,
-  CHAT_LANE_CORE_NAMES,
-} = await import("../src/external-model/lane-tool-sets.js");
+  buildResidentTools,
+  RESIDENT_TOOL_NAMES,
+} = await import("../src/external-model/tool-exposure-sets.js");
 const { SkillManager } = await import("../src/skills/skill-manager.js");
 const { skillManifestToChatTool } = await import("../src/skills/skill-openai-bridge.js");
 const { registerTravelPlanningBuiltinSkills } = await import(
@@ -68,7 +68,7 @@ function toolName(t: ChatCompletionTool): string {
 }
 
 test("旅游轮根因回归：travel.plan-itinerary 确定性进可见集（无需模型自觉 discover）", () => {
-  const coreNames = new Set(CHAT_LANE_CORE_NAMES);
+  const coreNames = new Set(RESIDENT_TOOL_NAMES);
   const preload = buildDomainPreloadTools("帮我规划一个周末去兴义玩的行程", corpus, coreNames);
   const names = preload.map(toolName);
   assert.ok(
@@ -78,7 +78,7 @@ test("旅游轮根因回归：travel.plan-itinerary 确定性进可见集（无�
 });
 
 test("chat 车道装配口径：Core ∪ 预载无重名（与 buildChatLaneExplicitOpts 同构）", () => {
-  const core = buildLaneCoreTools("chat", corpus);
+  const core = buildResidentTools(corpus);
   const coreNames = new Set(core.map(toolName).filter(Boolean));
   const preload = buildDomainPreloadTools("帮我规划一个周末去兴义玩的行程", corpus, coreNames);
   const union = [...core.map(toolName), ...preload.map(toolName)];
@@ -137,7 +137,7 @@ test("cap 生效：域族超过上限时截断", () => {
 });
 
 test("确定性：同文本同语料恒同预载（前缀缓存前提）", () => {
-  const coreNames = new Set(CHAT_LANE_CORE_NAMES);
+  const coreNames = new Set(RESIDENT_TOOL_NAMES);
   const a = buildDomainPreloadTools("帮我规划一个周末去兴义玩的行程", corpus, coreNames);
   const b = buildDomainPreloadTools("帮我规划一个周末去兴义玩的行程", corpus, coreNames);
   assert.deepEqual(a, b);

@@ -1,0 +1,97 @@
+{
+  "counts": {
+    "lib": 402,
+    "test": 147,
+    "it": 6
+  },
+  "reachable": {
+    "fromProd": 393,
+    "fromTests": 551,
+    "fromAll": 554
+  },
+  "orphan": [
+    {
+      "rel": "lib/features/chat/digital_human_detail_page.dart",
+      "bytes": 4430,
+      "mtime": "2026-12-05",
+      "inDeg": 0,
+      "referencedBy": []
+    }
+  ],
+  "testOnly": [
+    {
+      "rel": "lib/mobile_ui/mobile_goal_mode_page.dart",
+      "bytes": 33329,
+      "mtime": "2026-12-12",
+      "inDeg": 1,
+      "referencedBy": [
+        "test/mobile_goal_mode_page_test.dart"
+      ]
+    },
+    {
+      "rel": "lib/mobile_ui/mobile_goals_page.dart",
+      "bytes": 32194,
+      "mtime": "2026-12-12",
+      "inDeg": 1,
+      "referencedBy": [
+        "lib/mobile_ui/mobile_goal_mode_page.dart"
+      ]
+    },
+    {
+      "rel": "lib/mobile_ui/mobile_goal_detail_page.dart",
+      "bytes": 29593,
+      "mtime": "2026-12-12",
+      "inDeg": 2,
+      "referencedBy": [
+        "lib/mobile_ui/mobile_goal_mode_page.dart",
+        "test/mobile_goal_mode_page_test.dart"
+      ]
+    },
+    {
+      "rel": "lib/features/chat/digital_human_panel.dart",
+      "bytes": 6734,
+      "mtime": "2026-12-10",
+      "inDeg": 1,
+      "referencedBy": [
+        "test/desktop_digital_human_test.dart"
+      ]
+    },
+    {
+      "rel": "lib/features/chat/digital_human_view_io.dart",
+      "bytes": 5500,
+      "mtime": "2026-11-27",
+      "inDeg": 1,
+      "referencedBy": [
+        "lib/features/chat/digital_human_view.dart"
+      ]
+    },
+    {
+      "rel": "lib/features/chat/digital_human_view_mobile.dart",
+      "bytes": 4650,
+      "mtime": "2026-11-27",
+      "inDeg": 1,
+      "referencedBy": [
+        "lib/features/chat/digital_human_view_io.dart"
+      ]
+    },
+    {
+      "rel": "lib/features/chat/digital_human_view_stub.dart",
+      "bytes": 1099,
+      "mtime": "2026-11-27",
+      "inDeg": 1,
+      "referencedBy": [
+        "lib/features/chat/digital_human_view.dart"
+      ]
+    },
+    {
+      "rel": "lib/features/chat/digital_human_view.dart",
+      "bytes": 550,
+      "mtime": "2026-11-27",
+      "inDeg": 2,
+      "referencedBy": [
+        "lib/features/chat/digital_human_detail_page.dart",
+        "test/desktop_digital_human_test.dart"
+      ]
+    }
+  ]
+}

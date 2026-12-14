@@ -45,7 +45,7 @@ export type ProactivePipelineDeps = {
   lastConversationAt?: (actorId: string) => number | null;
   delivery: ProactiveDeliveryService;
   outcomes: OutcomeStore;
-  /** 无 directText 提案的 speak 兜底（装配层接线 hub.submitIntent；直达车道
+  /** 无 directText 提案的 speak 兜底（装配层接线 hub.submitIntent；直达通道
    *  常开时渲染模板零 LLM，仅 PROACTIVITY_DIRECT_LANE=0 回退 ProactionCortex 闭环才花 LLM） */
   speak?: (p: ProactiveProposal) => void;
   flushIntervalMs?: number;
@@ -1135,7 +1135,7 @@ export class ProactivePipeline {
     } catch (err) {
       console.log(`[ProactivePipeline] 提案批准回调失败（忽略）kind=${proposal.kind}: ${err}`);
     }
-    // 回执：经 speak 兜底车道告知用户「已按确认推进」
+    // 回执：经 speak 兜底通道告知用户「已按确认推进」
     this.deps.speak?.({
       ...proposal,
       title: `已确认：${entry.rationale.slice(0, 40)}`,
@@ -1210,9 +1210,9 @@ export class ProactivePipeline {
   }
 
   /**
-   * 必达直投车道（出口统一 2026-12-01）：已由上游决策「必须说」的内容
+   * 必达直投通道（出口统一 2026-12-01）：已由上游决策「必须说」的内容
    * （brain speak 闭环、确认回执等）不再各自直连 WS——统一从管道出：
-   * 与仲裁车道同一套 delivery 契约（done+bubbles / outcome 记账 / 动作意图），
+   * 与仲裁通道同一套 delivery 契约（done+bubbles / outcome 记账 / 动作意图），
    * 但**不走仲裁、去重、频控**（调用方已持决策权，这里只负责「说出去 + 推到位」）。
    *
    * 触达保障：
@@ -1227,7 +1227,7 @@ export class ProactivePipeline {
       this.submitProposal(p);
       return { delivered: false, pushed: false };
     }
-    // 必达直投车道也吃同一套出口判定（2026-12-03）：话术型主动联系（brain_speak /
+    // 必达直投通道也吃同一套出口判定（2026-12-03）：话术型主动联系（brain_speak /
     // 目标播报等）此前完全绕过频控——每来一个信号就一条。现在与管道共用 broker：
     // 重复内容直接不说；这件事在冷静期转「想法」；距上一条不够久则入队等窗口。
     // 用户自己的提醒/闹钟/critical 在 gate 内部豁免。
@@ -1235,14 +1235,14 @@ export class ProactivePipeline {
     const g = this.broker.gate(p, body || p.title);
     if (g.action === "drop") {
       console.log(
-        `[ProactivePipeline] 直投车道拦下重复内容（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
+        `[ProactivePipeline] 直投通道拦下重复内容（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
       );
       return { delivered: false, pushed: false };
     }
     if (g.action === "idea") {
       this.broker.landAsIdea({ ...p, topicId: g.topic.topicId }, body, g.topic);
       console.log(
-        `[ProactivePipeline] 直投车道转想法（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
+        `[ProactivePipeline] 直投通道转想法（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
       );
       return { delivered: false, pushed: false };
     }
@@ -1250,7 +1250,7 @@ export class ProactivePipeline {
       this.store.enqueue({ ...p, topicId: g.topic.topicId, mergeHold: true, deliverAfter: g.until });
       this.store.flush();
       console.log(
-        `[ProactivePipeline] 直投车道缓发（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
+        `[ProactivePipeline] 直投通道缓发（${g.reason}）kind=${p.kind} actor=${p.actorId}`,
       );
       return { delivered: false, pushed: false };
     }
@@ -1299,7 +1299,7 @@ export class ProactivePipeline {
         importance: p.importance,
         kind: p.kind,
         deliveryId,
-        // 幂等键与离线必达、评审车道统一为提案身份（2026-12-10）：此前加 cover:
+        // 幂等键与离线必达、评审通道统一为提案身份（2026-12-10）：此前加 cover:
         // 前缀会让同一提案经「桌面收到→灰区补推」与「全端离线→必达推送」各算一个
         // 键、各推一次，就是用户看到的两个一模一样弹窗。同一件事只准推一次。
         stableKey: p.dedupKey,
@@ -1337,7 +1337,7 @@ export class ProactivePipeline {
     }
     // ─── 出口统一判定（2026-12-03，见 outbound-broker.ts）───
     // 已说过 / 这件事在冷静期 / 距上一条不够久 —— 三道闸只在 broker.gate 里实现一次，
-    // 管道、直投车道、离线补推共用同一套语义。此前这三段逻辑散在本方法与 speakDirect
+    // 管道、直投通道、离线补推共用同一套语义。此前这三段逻辑散在本方法与 speakDirect
     // 两处，任何一条新链路都会漏掉其中一段。
     const body = resolveUserFacingText(p);
     const bypassGate = p.source === "topic_dismiss";
@@ -1559,7 +1559,7 @@ export class ProactivePipeline {
 
   /**
    * 执行投递：directText 直推全部在线设备（电脑端 + 手机端 fan-out）；无 directText 走
-   * speak 兜底（装配层 → hub 直达车道模板直投，零 LLM）。投递失败（两端都不在线）
+   * speak 兜底（装配层 → hub 直达通道模板直投，零 LLM）。投递失败（两端都不在线）
    * 返回 false，由 decide 改判重试——预算计数与 outcome 都只在真正送达后记录。
    */
   /**

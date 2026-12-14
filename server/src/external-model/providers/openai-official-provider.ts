@@ -161,8 +161,8 @@ export class OpenAiOfficialProvider extends AbstractChatProvider {
     if (effectiveStreamOpts.toolExposureProfile === "contextual" || effectiveStreamOpts.toolExposureProfile === "light") {
       out.fastProfile = true;
     }
-    // chat 车道采样放开（2026-10-06 语感治理 A，实现提升至基类 chatLaneSamplingExtraBody 共享）
-    const merged = { ...this.chatLaneSamplingExtraBody(effectiveStreamOpts), ...out };
+    // 对话面采样放开（2026-10-06 语感治理 A，实现提升至基类 chatSamplingBoostExtraBody 共享）
+    const merged = { ...this.chatSamplingBoostExtraBody(effectiveStreamOpts), ...out };
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 

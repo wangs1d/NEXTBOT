@@ -31,7 +31,7 @@ import {
   applyPromptCacheMessages,
 } from "../src/external-model/prefix-cache.js";
 import { getBuiltinAgentChatTools, prepareToolsForChatApi } from "../src/external-model/openai-compatible-tool-loop.js";
-import { buildLaneCoreTools } from "../src/external-model/lane-tool-sets.js";
+import { buildResidentTools } from "../src/external-model/tool-exposure-sets.js";
 import { prepareToolsWithToolSearch } from "../src/tools/tool-search/index.js";
 import type { AgentPromptMemoryContext } from "../src/external-model/types.js";
 
@@ -142,7 +142,7 @@ async function main(): Promise<void> {
 
   // ── 真实装配：chat 车道可见工具 + 生产同构 prompt plan ──
   const corpus = [...getBuiltinAgentChatTools()];
-  const chatCore = buildLaneCoreTools("chat", corpus);
+  const chatCore = buildResidentTools(corpus);
   const prepared = prepareToolsWithToolSearch(chatCore, corpus);
   // 生产同构：发送前过 prepareToolsForChatApi（点号转下划线 + schema 描述压缩）
   const visibleTools = prepareToolsForChatApi(prepared.visibleTools).apiTools;

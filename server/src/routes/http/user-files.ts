@@ -4,7 +4,7 @@ import { FileProcessingService } from "../../services/file-processing-service.js
 
 /**
  * 用户文件静态拉流路由：
- *   - `GET /agent/files/:actorId/:fileName`  静态拉取 file.write_text / file.export_format 落盘的文件
+ *   - `GET /agent/files/:actorId/:fileName`  静态拉取文件处理服务落盘的文件
  *
  * 与 voice-messages / image-files 路由同模式：
  *   - 文件名严格校验（仅字母/数字/下划线/连字符/点号）防穿越

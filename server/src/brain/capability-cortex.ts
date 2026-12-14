@@ -28,42 +28,21 @@ export type CapabilityExpansionProposal = {
  *
  * - 字符串以 `.` 结尾：前缀匹配（如 `phone.` 命中 phone.call_user / phone_bridge.ring）
  * - 字符串不含 `.`：精确匹配（如 `search_web`）
- * - 字符串含 `.` 但不以 `.` 结尾：精确匹配（如 `world.link.send_message`）
+ * - 字符串含 `.` 但不以 `.` 结尾：精确匹配（如 `travel_booking.search`）
  *
  * 用途：bootstrap 阶段调用 {@link CapabilityCortex.attachToolNames}，
  * 把 ToolRegistry 中已注册的真实工具名按 domain 归类填到 descriptor.tools，
  * 让 introspect / 能力域快照里的工具名与 ToolRegistry 一致。
- *
- * 注意 social_feed / social_outreach 工具名前缀相同（`social.`），靠精确名区分：
- *   - social_feed 走 `world.social.*`（前缀 `world.social.`）
- *   - social_outreach 走无 `world.` 前缀的 `social.post / social.comment / ...`
  */
 const DOMAIN_TOOL_PATTERNS: Record<string, string[]> = {
   calendar: ["calendar."],
   weather: ["weather."],
   sub_agent: ["master."],
-  aip: ["aip."],
   web: ["web_search", "web_fetch", "search_web", "search_images", "search_videos", "fetch_web", "info."],
-  life_assistant: ["budget.", "shopping.suggest", "payment.", "alipay."],
   voice: ["voice."],
   phone: ["phone.", "phone_bridge."],
   // entertainment 暂无对应工具
-  social_feed: ["world.social."],
-  world: ["world."],
-  image_gen: ["image."],
-  file_doc: ["file."],
-  email_sms: ["email.", "sms."],
-  media_music: ["media."],
   finance_deep: ["finance."],
-  // 外部社交平台：精确匹配 6 个工具名（不带 world. 前缀，避免与 social_feed 冲突）
-  social_outreach: [
-    "social.post",
-    "social.comment",
-    "social.repost",
-    "social.like",
-    "social.get_feed",
-    "social.search_posts",
-  ],
   code_sandbox: ["code."],
   shopping_order: ["shopping.order."],
   agent_browser: ["agent_browser"],

@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { requireActor } from "../../http/request-actor.js";
-import { normalizeDialNumber } from "../../tools/phone-bridge-tools.js";
+import { normalizeDialNumber } from "../../tools/phone-dial-utils.js";
 import type { PhoneBridgeCoordinator } from "../../services/phone-bridge-coordinator.js";
 
 export type PhoneBridgeHttpDeps = {
@@ -11,7 +11,7 @@ export type PhoneBridgeHttpDeps = {
 /**
  * 客户端（桌面「手机」页 / 手机 App UI）可直接触发的 bridge 动作白名单。
  *
- * 与 `phone-bridge-tools.ts` 暴露给 Agent 的工具集合对齐，但**刻意不含**：
+ * 与 `phone-dial-utils.ts`（phone.* LLM 工具族已删除）无对齐关系，**刻意不含**：
  *  - camera_capture / screen_record —— 会写盘留痕且涉及摄像头/录屏授权，
  *    只允许经 Agent 工具链按用户显式指令触发，不开放给 UI 直调；
  *  - notifications —— 手机端桥接 `_handleInvoke` 目前未实现该 action，

@@ -30,7 +30,7 @@ const historyStore: HistoryScoreStore = sharedHistoryStore;
 const searchScope = new AsyncLocalStorage<{ run: ToolSearchRunContext; routing?: AdaptiveSearchRouting }>();
 
 /**
- * 常驻（车道可见）工具的描述信息，供 discover/describe 回退查询。
+ * 常驻（可见面）工具的描述信息，供 discover/describe 回退查询。
  * 由工具循环在每轮从当轮可见 apiTools 构建：registry 名 + LLM 名双字段，
  * 两种写法都能命中（模型有时混用点号/下划线）。
  */
@@ -274,7 +274,7 @@ async function executeToolDiscoverByName(
 ): Promise<ToolSearchBridgeResult> {
   const schema = describeDeferredTool(catalog, name);
   if (!schema) {
-    // 延迟目录未命中时回退查常驻工具：车道常驻（chat/task core）本就直接可调，
+    // 延迟目录未命中时回退查常驻工具：统一常驻面本就直接可调，
     // 不给 schema 描述会把模型逼进「搜不到=不存在」的死胡同（真机实证）。
     const resident = describeResidentTool(residentTools, name);
     if (resident) {

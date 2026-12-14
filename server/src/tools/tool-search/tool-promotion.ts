@@ -1,5 +1,5 @@
 /**
- * 高频工具晋升（2026-10-09 五层根修 L4，chat / task 车道共用）。
+ * 高频工具晋升（2026-10-09 五层根修 L4，对话面/任务面共用）。
  *
  * 机理：模型真实成功调用过 N 次（默认 3）的延迟工具，说明该 actor 的工作流
  * 真用得上它——晋升为该 actor 的常驻可见工具，不再依赖每轮的域预载/top-K
@@ -15,7 +15,7 @@
  * 高频用户每次重启都要重新 discover 一轮才凑满晋升阈值（冷启动退化）。写侧
  * 防抖（10s dirty 合并）+ 进程退出 flush；测试 reset 不触发落盘，零测试污染。
  *
- * 观测对齐：入口在 ToolContextFactory.execute（全车道工具执行唯一咽喉），
+ * 观测对齐：入口在 ToolContextFactory.execute（全链路工具执行唯一咽喉），
  * 写操作与失败调用不计数；桥工具/元工具/obs_recall 永不晋升。
  */
 
@@ -23,7 +23,7 @@ import { getDataDir } from "../../config/data-dir.js";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-/** 晋升阈值：近窗成功调用次数（lane-tool-sets 注释里的 PROMOTE_THRESHOLD=3 落地） */
+/** 晋升阈值：近窗成功调用次数（tool-exposure-sets 注释里的 PROMOTE_THRESHOLD=3 落地） */
 export const TOOL_PROMOTE_THRESHOLD = 3;
 /** 滑动窗口：近 48h 的成功调用才计数 */
 const TOOL_PROMOTE_WINDOW_MS = 48 * 60 * 60 * 1000;

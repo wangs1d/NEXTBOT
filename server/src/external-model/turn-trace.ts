@@ -73,7 +73,7 @@ export type TurnTraceRecord = {
   traceId?: string;
   sessionId?: string;
   ts: number;
-  /** LLM 审计 stage（main_chat_tools / task_plane_* / …），近似车道标识 */
+  /** LLM 审计 stage（main_chat_tools / task_plane_* / …），近似轮面标识 */
   stage: string;
   model?: string;
   /** 路由意图标签（2026-09-23 观测补全）：量化"路由误判率 vs 模型不自觉率" */

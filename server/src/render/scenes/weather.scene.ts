@@ -36,6 +36,22 @@ function planDestination(ctx: SceneContext): string | null {
   return dest || null;
 }
 
+/**
+ * 新路由（2026-12-14）：`travel.plan-itinerary` 走一次飞猪 ai-search 直出成稿时，
+ * 规划轮一律不出天气卡。老路由才要「目的地当天天气」补行程卡顶栏；新链路的
+ * Markdown 正文自己就讲安排，再顶一张天气卡是多余打断，且 ai-search 回执不保证
+ * 带 destination（老剔除规则会漏判）。这里按 source 确定性触发，不依赖地名对齐。
+ */
+function isAiSearchPlanTurn(ctx: SceneContext): boolean {
+  return (ctx.effects ?? []).some(
+    (e) =>
+      e.tool === TRAVEL_PLAN_TOOL &&
+      e.status === "ok" &&
+      e.result != null &&
+      str(e.result.source) === "flyai-ai-search",
+  );
+}
+
 /** 城市名同义判定（去掉行政区后缀再比，含「三亚市」↔「三亚」这类差别）。 */
 function samePlace(a: string, b: string): boolean {
   const norm = (s: string): string =>
@@ -60,6 +76,8 @@ function isTodayWeather(e: TurnEffect): boolean {
  * detect 与 plan 共用同一份过滤结果，避免两处口径漂移。
  */
 function usableWeather(ctx: SceneContext): TurnEffect[] {
+  // 新路由规划轮：天气回执一律不出卡（见 isAiSearchPlanTurn 注释）。
+  if (isAiSearchPlanTurn(ctx)) return [];
   const ok = weatherEffects(ctx).filter((e) => e.status === "ok" && e.result);
   const dest = planDestination(ctx);
   if (!dest) return ok;

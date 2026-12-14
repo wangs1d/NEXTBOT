@@ -131,7 +131,7 @@ export type ProactiveOutreachDeps = {
   toolRegistry: ToolRegistry;
   brainCenter: () => BrainCenter | null;
   /**
-   * 必达直投车道（出口统一 2026-12-01）：话术定稿后从 ProactivePipeline.speakDirect
+   * 必达直投通道（出口统一 2026-12-01）：话术定稿后从 ProactivePipeline.speakDirect
    * 出——与全系统主动消息同一 delivery 契约（done+bubbles / outcome 记账 / 动作
    * 意图），手机离线自动补系统推送。取代旧的 synapseBus 直连旁路（那条路手机
    * 离线只落 MessageHub 离线箱，App 不开就永远收不到）。
@@ -364,9 +364,9 @@ export function createProactiveOutreachExecutor(
       message = buildFallbackMessage(signal);
     }
 
-    // 3. 统一出口（2026-12-01）：从管道 speakDirect 车道出——不再直连
+    // 3. 统一出口（2026-12-01）：从管道 speakDirect 通道出——不再直连
     //    SynapseBus（那条路手机离线只落 MessageHub 离线箱，App 不开收不到，
-    //    且系统里没有任何一层会为它补系统推送）。speakDirect 与仲裁车道同一
+    //    且系统里没有任何一层会为它补系统推送）。speakDirect 与仲裁通道同一
     //    delivery 契约（done+bubbles / outcome / 动作意图），手机离线自动补推。
     //    kind 收敛到提案四类：社交/跟进类走 followup，其余归 life_reminder。
     const outreachKind = /^(care|follow|social|check|greet|concern)/i.test(signal.kind)

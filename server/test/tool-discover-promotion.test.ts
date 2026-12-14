@@ -20,7 +20,7 @@ import { AGENT_BROWSER_CHAT_TOOLS } from "../src/tools/capability-modules/agent-
 import { AGENT_BROWSER_INTENT_RULES } from "../src/tools/capability-modules/agent-browser/intent.js";
 import { SHOPPING_COMPARE_CHAT_TOOLS } from "../src/tools/capability-modules/shopping-compare/chat-tools.js";
 import { SHOPPING_COMPARE_INTENT_RULES } from "../src/tools/capability-modules/shopping-compare/intent.js";
-import { buildDomainPreloadTools } from "../src/external-model/lane-tool-sets.js";
+import { buildDomainPreloadTools } from "../src/external-model/tool-exposure-sets.js";
 import { setExtraIntentRules } from "../src/tools/tool-search/intent-metadata.js";
 
 type FakeChunk = Record<string, unknown>;

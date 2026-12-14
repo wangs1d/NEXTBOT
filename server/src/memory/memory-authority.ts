@@ -171,7 +171,6 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
       // 事实写时顺带物化实体（同一 LLM 产物，零新增调用）
       { id: "StructuredFactStore", file: "agentic-memory/structured-fact-store.ts" },
       { id: "AppServices", file: "bootstrap/create-app-services.ts" },
-      { id: "LifeManageTools", file: "tools/life-manage-tools.ts" },
       { id: "ExperienceLearningLoop", file: "brain/memory-cognitive/memory-experience-learning-loop.ts" },
     ],
     readers: ["PromptContextBuilder", "MemoryCortex"],

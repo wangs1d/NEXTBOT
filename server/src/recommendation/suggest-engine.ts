@@ -1,7 +1,7 @@
 /**
  * 购物建议引擎（纯函数，无 LLM、无 IO）。
  *
- * runtime 集成形态：shopping.suggest 工具的 handler 调用本引擎，从自有
+ * runtime 集成形态：购物建议 handler 调用本引擎，从自有
  * 商品库确定性产出结构化建议（候选 + 证据 + 转置对比表 + 媒体）；
  * 卡片由 tool-card-registry 从工具回执确定性构建，LLM 的口头回复只作
  * 前导正文（场景匹配在 LLM 拿到结构化数据后自然完成）。

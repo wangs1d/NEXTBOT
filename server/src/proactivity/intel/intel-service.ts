@@ -240,7 +240,7 @@ export class IntelService {
   }
 
   /**
-   * 评审车道投递成功回执（对标 Muse 的说出即结算）：
+   * 评审通道投递成功回执（对标 Muse 的说出即结算）：
    * 批量评审成稿经统一管道真正投递后，把该批采用的 intel 来源条目写 history +
    * tombstone 并从面板删除。不做这一步，同一事件重来时墓碑去重会被 batched 条目短路。
    */

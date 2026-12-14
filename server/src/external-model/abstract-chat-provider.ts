@@ -13,6 +13,7 @@ import type { ChatThreadStore } from "./chat-thread-store.js";
 import { openAiUserContentFromTurn } from "./build-user-message-content.js";
 import { isUnknownModelError } from "./chat-thread-sanitize.js";
 import { modelSupportsVision } from "./vision-support.js";
+import { guardImagePartsForModel } from "../vision/image-normalize.js";
 import {
   adaptOpenAiChatCompletionStream,
   consumeNormalizedStream,
@@ -231,20 +232,20 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
   }
 
   /**
-   * chat 车道采样放开（2026-10-06 语感治理 A，2026-10-07 提升为基类共享）：
+   * 对话面采样放开（2026-10-06 语感治理 A，2026-10-07 提升为基类共享）：
    * 主模型训练分布偏中性助手腔，靠温度+频罚对冲（示例与人格块教「怎么说」，
-   * 采样让它「敢说」）。门控 = agent-core chat 车道显式置位的 chatLaneSampling
+   * 采样让它「敢说」）。门控 = agent-core 对话面显式置位的 chatSamplingBoost
    * 且非 ephemeral 内部调用；任务面/内部识情/路由/收尾汇总不置位，保持默认采样。
    * CHAT_TEMPERATURE / CHAT_FREQUENCY_PENALTY 可覆盖。各 provider 在自己的
    * buildExtraBody 里 merge 本 helper 返回值（此前仅 openai-official 内联实现，
    * MiniMax/Kimi 换模型后采样治理静默失效）。
    */
-  protected chatLaneSamplingExtraBody(
+  protected chatSamplingBoostExtraBody(
     effectiveStreamOpts: AgentStreamOptions,
   ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     const chatMainTurn =
-      effectiveStreamOpts.chatLaneSampling === true && effectiveStreamOpts.ephemeralTurn !== true;
+      effectiveStreamOpts.chatSamplingBoost === true && effectiveStreamOpts.ephemeralTurn !== true;
     if (!chatMainTurn) return out;
     const temperature = Number.parseFloat(process.env.CHAT_TEMPERATURE ?? "0.85");
     if (Number.isFinite(temperature) && temperature > 0) out.temperature = temperature;
@@ -605,10 +606,12 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
     // 前缀看门狗指纹（在下方 try 内赋值，流结束后上报归因）
     let plainHeadFps: ReturnType<typeof fingerprintRequestHead> | null = null;
     try {
-      const finalMessages = applyPromptCacheMessages(
-        llmView,
-        promptPlan.requestSystemMessages,
-        promptPlan.tailDynamicContext,
+      const finalMessages = await guardImagePartsForModel(
+        applyPromptCacheMessages(
+          llmView,
+          promptPlan.requestSystemMessages,
+          promptPlan.tailDynamicContext,
+        ),
       );
       const request = {
         model,

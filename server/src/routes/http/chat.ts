@@ -22,19 +22,15 @@ import { stripResidualRenderDeclarations } from "../../services/tool-result-proc
 import { createStreamMarkerGuard } from "../../utils/stream-marker-guard.js";
 
 function buildToolsResponse(
-  deps: Pick<HttpRouteDeps, "toolRegistry" | "skillManager" | "worldService">,
+  deps: Pick<HttpRouteDeps, "toolRegistry" | "skillManager">,
   sessionId?: string,
 ) {
-  const { toolRegistry, skillManager, worldService } = deps;
+  const { toolRegistry, skillManager } = deps;
   const skillNames = new Set(skillManager.list(true).map((s) => s.name));
   /** 代码注册的工具（含 `agent.*` 等），排除与 Skill 同名的条目。 */
   const codeTools = toolRegistry.list().filter((name) => !skillNames.has(name));
-  let skills = skillManager.list(true);
-  const sid = sessionId?.trim();
-  if (sid) {
-    const owned = new Set(worldService.getOrCreateRoom(sid, sid).ownedSkillIds);
-    skills = skills.filter((s) => s.kind !== "community" || owned.has(s.name));
-  }
+  // 社区技能归属门控已随 Agent World 删除（2026-12-14）：community 技能不再单独过滤
+  const skills = skillManager.list(true);
   return {
     tools: codeTools,
     skills: skills.map((s) => ({
@@ -53,22 +49,15 @@ function buildToolsResponse(
  * 当前 Actor 可见的全部 Skill（含已禁用）；与 `/chat/tools` 相同的社区技能过滤规则。
  */
 function buildSkillsLibraryResponse(
-  deps: Pick<HttpRouteDeps, "skillManager" | "worldService">,
+  deps: Pick<HttpRouteDeps, "skillManager">,
   actorKey?: string,
 ) {
-  const { skillManager, worldService } = deps;
-  let manifests = skillManager.list(false);
-  const sid = actorKey?.trim();
-  if (sid) {
-    const owned = new Set(worldService.getOrCreateRoom(sid, sid).ownedSkillIds);
-    manifests = manifests.filter((s) => s.kind !== "community" || owned.has(s.name));
-  } else {
-    manifests = manifests.filter((s) => s.kind !== "community");
-  }
+  const { skillManager } = deps;
+  const manifests = skillManager.list(false);
   const enabledCount = manifests.filter((s) => s.enabled !== false).length;
   return {
     ok: true as const,
-    actorScoped: Boolean(sid),
+    actorScoped: Boolean(actorKey),
     items: manifests.map((s) => {
       const kind = s.kind ?? "builtin";
       return {
@@ -101,8 +90,8 @@ function buildSkillsLibraryResponse(
  * 消息推给同 actor 的 WS 连接——裸传别人邮箱等于替别人发言。
  */
 export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): void {
-  const { toolRegistry, skillManager, worldService, scheduleIntentService } = deps;
-  const toolsDeps = { toolRegistry, skillManager, worldService };
+  const { toolRegistry, skillManager, scheduleIntentService } = deps;
+  const toolsDeps = { toolRegistry, skillManager };
 
   app.get("/chat", async (request, reply) => {
     const accept = request.headers.accept;
@@ -134,7 +123,7 @@ export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   app.get("/chat/skills", async (request, reply) => {
     const actorKey = requireActor(request, reply, { mode: "device" });
     if (!actorKey) return;
-    const libDeps = { skillManager, worldService };
+    const libDeps = { skillManager };
     return buildSkillsLibraryResponse(libDeps, actorKey);
   });
 
@@ -150,13 +139,6 @@ export function registerChatRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     const manifest = skillManager.get(skillName);
     if (!manifest) {
       return reply.code(404).send({ ok: false, message: "Skill 不存在" });
-    }
-    const kind = manifest.kind ?? "builtin";
-    if (kind === "community") {
-      const owned = new Set(worldService.getOrCreateRoom(actorKey, actorKey).ownedSkillIds);
-      if (!owned.has(skillName)) {
-        return reply.code(403).send({ ok: false, message: "未拥有该社区技能" });
-      }
     }
     skillManager.setEnabled(skillName, enabled);
     return { ok: true, skillName, enabled };

@@ -1,8 +1,7 @@
 # presence 对话记录  query=帮我看一下马尔代夫的消费情况
 # user: 帮我看一下马尔代夫的消费情况
-[+368ms] USER: 帮我看一下马尔代夫的消费情况
-[+820ms] ack: 服务端已接收
-[+5493ms] status: 开始处理任务…
-[+14422ms] done: finalText(0字)
-[assistant_done finalText]: 
+[+334ms] USER: 帮我看一下马尔代夫的消费情况
+[+458ms] ack: 服务端已接收
+[+783ms] done: finalText(57字)
+[assistant_done finalText]: 模型服务还没配置好，我现在没法正常回答。请到「设置 → 模型」里绑定一个可用的 API Key，配好之后就能聊了。
 # 结束原因: assistant_done

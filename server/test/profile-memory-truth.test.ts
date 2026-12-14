@@ -183,7 +183,7 @@ test("request packet isolation and revision checks prevent stale or cross-sessio
     const packet: ProfileRecallPacket = { key: "test", actorId: "u", sessionId: "a", query: "给我推荐一本书", revision: profileRecallRevision("u"), model: profileEmbeddingRevision(), at: Date.now(), candidates: [factCandidate(fact, 0.9, "semantic")] };
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "a"), true);
     assert.equal(validProfileRecallPacket(packet, "u", packet.query, "b"), false);
-    const builder = new PromptContextBuilder({ agentMemorySyncService: null, worldService: null, skillManager: null, virtualPhoneService: null });
+    const builder = new PromptContextBuilder({ agentMemorySyncService: null, skillManager: null, virtualPhoneService: null });
     const assemble = (sessionId: string) => (builder as unknown as { assembleMemory(input: Record<string, unknown>): Record<string, string> }).assembleMemory({ actorId: "u", sessionId, userText: packet.query, profileRecall: packet, personalization: {}, threadMessageCount: 4 });
     assert.match(assemble("a").memoryCurrentState ?? "", /开发者/);
     assert.ok(!(assemble("b").memoryCurrentState ?? "").includes("开发者"));

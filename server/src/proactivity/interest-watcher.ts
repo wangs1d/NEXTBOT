@@ -5,10 +5,10 @@
 //
 // 职责（与 ProactivityHub 分工）：
 //  - 本模块：兴趣池管理（持久化 + 衰减）+ 后台轮询 + 命中判定（数据层）
-//  - ProactivityHub.onInterestAlert：命中后直达车道模板直投（零 LLM）
+//  - ProactivityHub.onInterestAlert：命中后直达通道模板直投（零 LLM）
 //
 // 实现路径（对齐扣子 Database + 定期触发）：
-//  1. 采集：LLM 在对话中识别出用户的长期兴趣 → 调 interest.manage 工具入库
+//  1. 采集：LLM 在对话中识别出用户的长期兴趣 → 入库
 //     （工具动作 add/touch/remove/list，不靠 NER，靠模型判断"是否值得长期关注"）
 //  2. 持久化：每 actor 兴趣池落盘 data/interest-watch.json（跨重启、跨会话）
 //  3. 监控：后台 tick（20min，env INTEREST_WATCH_TICK_MS 可调）拉一次实时热搜
@@ -26,7 +26,7 @@ import { backgroundScheduler } from "../services/background-scheduler.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-/** 兴趣实体类型（interest.manage 工具参数；对应「刘浩存=人物」这类归类） */
+/** 兴趣实体类型（对应「刘浩存=人物」这类归类） */
 export type InterestType = "person" | "brand" | "work" | "stock" | "game" | "other";
 
 /** 单条关注兴趣 */
@@ -259,7 +259,7 @@ export class InterestWatcher {
     this.started = false;
   }
 
-  // ---- 兴趣池管理（interest.manage 工具调用） ----
+  // ---- 兴趣池管理 ----
 
   /**
    * 新增兴趣（同名合并：更新 lastSeenAt/mentionCount，重新启用）。

@@ -1,8 +1,8 @@
-// 主动消息频率策略（2026-12-05 用户定调：硬闸全拆，只留去重）。
+// 主动消息频率策略（Muse 对齐）：模型负责判断价值，系统负责保护注意力预算。
 //
-// 每日额度 / 社交额度 / 合并窗口都不再参与裁决：扫到什么、值不值得说，
-// 交给评审模型判断；重复内容仍由已说过台账与 dedupKey 去重。
-// 档位只作为「用户希望的频率偏好」一句话注入评审 prompt，以及设置页展示。
+// 评审模型不能绕过全局间隔、每日上限、社交上限和 DND。这些闸门不是替模型
+// 判断「值不值得说」，而是在消息已经被选中后，防止扫描故障、重复触发或离线
+// 重试把用户淹没。用户设定的提醒、critical、明确订阅的时效事项仍走必达层。
 // 重要边界：用户自己设的闹钟/日程提醒、critical 消息不占额度——它们不是
 // 「Agent 想说话」，而是用户点名要的触达；把这类也砍掉会直接伤到信任。
 import type { FrequencyTier } from "./touchpoint-planner.js";
@@ -12,33 +12,30 @@ export type FrequencyPolicy = {
   /** 设置页展示的中文档名（Muse 同款五档） */
   label: "安静" | "克制" | "标准" | "主动" | "黏人";
   /**
-   * 历史字段：Agent 自发消息的每日总量上限。
-   * 2026-12-05 起恒为 Infinity——硬闸全拆，值不值得说交给模型。
+   * Agent 自发消息的每日总量上限。事务性/用户点名事项由 essential 旁路。
    */
   dailyTotal: number;
-  /** 历史字段：闲聊/社交日上限；同样恒为 Infinity。 */
+  /** 闲聊/社交类消息的每日上限，与事务额度分账。 */
   socialDaily: number;
-  /** 历史字段：同一时段合并窗口；恒为 0（不再攒批拖延）。 */
+  /** 同一用户连续主动消息的最小间隔，同时作为批量合并窗口。 */
   mergeWindowMs: number;
 };
 
 /**
- * 五档（2026-12-05 用户定调：硬闸全拆，只留去重）：
- * 安静 / 克制 / 标准 / 主动 / 黏人不再对应任何每日额度或合并窗口——
- * 扫到的东西由评审模型自己判断值不值得说，频控不再替它做决定。
- * 档位保留为一句话偏好注入评审 prompt（见 bootstrap 的 frequencyPreference），
- * 以及设置页展示；额度字段保留为 Infinity、窗口为 0 以兼容旧调用点与诊断。
+ * 五档频率保护。档位同时影响评审门槛和确定性的安全边界：
+ * 安静/克制减少主动触达，主动/黏人提高额度，但任何档位都不能取消去重、
+ * DND、离线幂等和同一时段的消息洪峰保护。
  */
 export const FREQUENCY_POLICY: Record<FrequencyTier, FrequencyPolicy> = {
-  quiet: { label: "安静", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
-  reserved: { label: "克制", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
-  normal: { label: "标准", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
-  chatty: { label: "主动", dailyTotal: Number.POSITIVE_INFINITY, socialDaily: Number.POSITIVE_INFINITY, mergeWindowMs: 0 },
+  quiet: { label: "安静", dailyTotal: 2, socialDaily: 2, mergeWindowMs: 120 * 60_000 },
+  reserved: { label: "克制", dailyTotal: 5, socialDaily: 5, mergeWindowMs: 60 * 60_000 },
+  normal: { label: "标准", dailyTotal: 10, socialDaily: 10, mergeWindowMs: 30 * 60_000 },
+  chatty: { label: "主动", dailyTotal: 18, socialDaily: 18, mergeWindowMs: 15 * 60_000 },
   clingy: {
     label: "黏人",
     dailyTotal: Number.POSITIVE_INFINITY,
     socialDaily: Number.POSITIVE_INFINITY,
-    mergeWindowMs: 0,
+    mergeWindowMs: 10 * 60_000,
   },
 };
 
@@ -47,10 +44,9 @@ export function policyOf(tier: FrequencyTier): FrequencyPolicy {
 }
 
 /**
- * 档位 → 评审口径（2026-12-05）。
+ * 档位 → 评审口径。
  *
- * 硬闸拆除后，档位不再对应任何额度/窗口，但**必须仍然影响模型的开口意愿**，
- * 否则「主动 / 黏人」只是一句展示文案。这里把每一档翻成一条明确的评审标准，
+ * 这里把每一档翻成一条明确的评审标准，
  * 由 buildBriefingPrompt 替换默认的「门槛必须高」——判断权仍在模型手里，
  * 只是让它知道用户希望的门槛在哪。
  */

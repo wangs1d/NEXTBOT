@@ -23,8 +23,6 @@ export type ToolCategory =
   | "life"
   | "capability"
   | "programming"
-  | "world"
-  | "aip"
   | "mcp"
   | "image"
   | string;
@@ -66,7 +64,6 @@ const TOOL_TO_CATEGORY: Record<string, ToolCategory> = {
   "clock.get_user_location": "clock",
   // life
   "budget.calculate": "life",
-  "shopping.suggest": "life",
   // browser_task（浏览器子 Agent，目标驱动；执行与推理解耦）
   "browser_task": "web",
   // agent_browser（Worker 内部执行器，已退出工具面）
@@ -83,18 +80,10 @@ const TOOL_TO_CATEGORY: Record<string, ToolCategory> = {
   "shopping.order.place": "life",
   "shopping.order.track": "life",
   "shopping.order.cancel": "life",
-  // 快递追踪（2026-12-13）：登记盯单 / 查在途 / 标已取件，与购物订单同属生活事务
-  "parcel.track": "life",
-  "parcel.list": "life",
-  "parcel.picked": "life",
   // ride（复合：quote/book/status/cancel）
   "ride_hailing": "life",
   // 复合工具（细分入口已收编进各自 action）
   agent: "agent",
-  world: "world",
-  proactivity: "proactivity",
-  device: "device",
-  aip: "aip",
 };
 
 // ────────────────────────────────────────────────────────────

@@ -3,7 +3,7 @@
  *
  * 覆盖 P0 / P1 / P2 验收点：
  *   P0：图式 / 经历 / 信念落盘（跨重启 hydrate）；实体物化（structured_facts.entity → life_entities）
- *   P1：life_edges + self_agent 边收敛；lifeModel 召回通道进仲裁；【用户关系一览】注入；life.manage 工具
+ *   P1：life_edges + self_agent 边收敛；lifeModel 召回通道进仲裁；【用户关系一览】注入
  *   P2：关系跳变 → changeLog 追加（零 LLM）；敏感实体默认不进注入块；「忘掉这个人」实体+边+事实三清
  *
  * 测试封闭：临时 SQLite，无外部依赖。
@@ -21,8 +21,6 @@ import { openAgenticSqlite } from "../src/agentic-memory/sqlite-store.js";
 import { arbitrateMemories, DEFAULT_ARBITRATOR_CONFIG } from "../src/brain/memory-arbitrator.js";
 import { MemoryExperienceLearningLoop } from "../src/brain/memory-cognitive/memory-experience-learning-loop.js";
 import { RelationshipGraphService } from "../src/services/relationship-graph-service.js";
-import { registerLifeManageTools } from "../src/tools/life-manage-tools.js";
-import { ToolRegistry } from "../src/tools/tool-registry.js";
 
 const ACTOR = "user-life-1";
 
@@ -94,31 +92,6 @@ test("P0：实体物化 —— structured_facts 写非 user 主体 → life_enti
     store.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
-});
-
-// ============================================================
-// P1：life.manage 工具（答「我妹妹叫什么」）
-// ============================================================
-
-test("P1：life.manage add 记人+建关系边，query 答「我妹妹叫什么」", async () => {
-  await withStore(async ({ store }) => {
-    const registry = new ToolRegistry();
-    registerLifeManageTools(registry, store);
-    const ctx = { sessionId: ACTOR };
-
-    const add = await registry.execute("life.manage", { action: "add", name: "小满", relation: "family", subKind: "妹妹", kind: "person" }, ctx);
-    assert.equal(add.ok, true);
-    assert.equal((add.result.entity as { name: string }).name, "小满");
-    assert.equal(add.result.relation, "family");
-
-    const q = await registry.execute("life.manage", { action: "query", name: "小满" }, ctx);
-    assert.equal(q.result.found, true);
-    assert.equal((q.result.relation as { subKind: string }).subKind, "妹妹");
-
-    // 无名 query：从问句文本命中实体（「我妹妹小满最近怎么样」）
-    const q2 = await registry.execute("life.manage", { action: "query", query: "我妹妹小满最近怎么样" }, ctx);
-    assert.ok((q2.result.count as number) >= 1, "问句文本命中实体");
-  });
 });
 
 // ============================================================

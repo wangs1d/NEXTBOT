@@ -13,6 +13,7 @@ import {
   sanitizeVisionFramesFromWire,
   type VisionWireInput,
 } from "../../vision/sanitize-vision-frames.js";
+import { normalizeVisionFramesForModel } from "../../vision/image-normalize.js";
 import { formatStatusForDisplay, normalizeDashTypos } from "../../utils/text.js";
 import { createStreamMarkerGuard } from "../../utils/stream-marker-guard.js";
 import { wireToolExecuted, wireToolExecuteStart } from "../chat-tool-wire.js";
@@ -50,6 +51,7 @@ import {
 import { shouldUsePhasedAsyncConversation } from "../../agent/interim-ack.js";
 import { StreamSegmenter, type StreamSegmentEmitMeta } from "../../agent/stream-segmenter.js";
 import { BubbleTracker } from "../../agent/bubble-tracker.js";
+import { composeDoneBubbles } from "../../agent/delivery-form.js";
 import {
   UtteranceAssembler,
   type UtteranceSettlement,
@@ -196,7 +198,6 @@ export function abortActiveTurn(actorId: string): void {
 /**
  * 搜索类媒体工具：其产出照片/视频是「搜索证据」，有真实产出时本轮主形态为
  * 媒体卡（网页搜索自 2026-11-05 起不出任何卡，见 tool-card-registry 头注释）。
- * image.generate 生图不算搜索证据，不在集合内。
  */
 const SEARCH_MEDIA_TOOL_NAMES = new Set([
   "search_images",
@@ -230,15 +231,18 @@ function formatToolResultAsReply(toolName: string, result: Record<string, unknow
   // 回执里的 summary 是写给模型看的。模型发完语音不出正文时，不能把回执投影成文字气泡
   // （否则用户会看到「语音消息已作为可重播语音气泡落入对话流…」），直接空串收尾。
   if (t === "voice.send_message" || t === "voice.speak") return "";
-  // 旅游行程规划：行程的正确呈现形态是 travel_itinerary 双面板卡，手工拼文本只会
-  // 得到 `days: [{...}]` 式 key:value 垃圾展示。这里原样返回 summarizeItinerary JSON，
-  // 交由 processAssistantText 的行程检测器（detectRawTravelItineraryJson）确定性转卡。
+  // 旅游行程规划：
+  //  - 新主链路（2026-12-14）：一次飞猪 ai-search 的 Markdown 成稿原文直接当正文，
+  //    不包 JSON → 行程检测器不会把它转成含 POI 的 travel_itinerary 旅游总卡。
+  //  - 老链路兜底（ai-search 失败）：行程展示由确定性行程卡承担（回执裁决 +
+  //    applyDeterministicCards），正文不透出任何内容。
   if (t.startsWith("travel.plan-itinerary")) {
-    try {
-      return JSON.stringify(result);
-    } catch {
-      return "";
+    if (typeof result.markdown === "string" && result.markdown.trim()) {
+      return result.markdown;
     }
+    // 降级轮（ai-search 失败回老引擎）没有 markdown：绝不能把 summarizeItinerary
+    // 原始 JSON 透给用户（2026-12-14 用户反馈「正文混 JSON」）。
+    return "";
   }
   // 搜索类：**不再把条目/来源/链接拼成正文**（2026-11-05 用户定稿）。
   // 搜索信息只作为模型上下文，由模型自己总结；模型没出正文时这里返回空串，
@@ -292,6 +296,22 @@ function formatToolResultAsReply(toolName: string, result: Record<string, unknow
   const keys = Object.keys(result).filter((k) => !["ok", "error"].includes(k));
   if (keys.length === 0) return "";
   return keys.map((k) => `${k}: ${JSON.stringify(result[k]).slice(0, 200)}`).join("\n");
+}
+
+/**
+ * ai-search 成稿直出后的确定性追问尾注（2026-12-14）。
+ *
+ * 「成稿后追问」（要不要把大交通和住宿也一起看）此前只写在模型 prompt 里，
+ * 靠模型自己写进正文——但成稿原文强制覆盖 finalText 时，模型写的追问会被
+ * 一并丢掉，用户全程看不到这句追问（用户反馈：问交通问酒店没人接）。
+ * 改为服务端确定性追加：成稿原文之后固定接一句追问，模型文本不再参与。
+ */
+function appendAiSearchFollowup(markdown: string, destination?: string): string {
+  const where = destination?.trim() ? `去${destination.trim()}的` : "";
+  return (
+    markdown.trimEnd() +
+    `\n\n要不要我把${where}大交通（高铁/飞机）和住宿的实时价也一起查了？说下你的倾向（怎么去、住什么档次）就行。`
+  );
 }
 
 /**
@@ -533,6 +553,8 @@ export async function handleChatUserMessageEvent(
   }
 
   let visionFrames: VisionFrame[] | undefined;
+  /** 用户原图（未降采样）：只用于落盘/回看，不进模型上下文。 */
+  let originalVisionFrames: VisionFrame[] | undefined;
   try {
     // 边界收敛：zod 双实例（agent-protocol 与 server 各自的 zod 副本）会让
     // 跨包 z.infer 把枚举字段退化成 unknown；schema 本身已校验 sourceKind，
@@ -540,6 +562,15 @@ export async function handleChatUserMessageEvent(
     visionFrames = sanitizeVisionFramesFromWire(
       data.visionFrames as VisionWireInput[] | undefined,
     );
+    // 入站归一化（2026-12-14 根修）：只校验字节数不够——一张 9000px 手机原图压到
+    // 3MB 也能过关，随后卡在会话历史里，每轮都让模型 400「image too large」，
+    // 整轮降级成「接收不到」。这里按最长边等比降采样到视觉模型舒适区，
+    // 让新图从源头不会超限（存量历史由请求层 guardImagePartsForModel 兜底）。
+    //
+    // 存原图、发缩图（对齐主流）：落盘/回看保留原始画质，只有送模型的那份降采样。
+    // 否则用户点开自己发的照片会发现被压小了。
+    originalVisionFrames = visionFrames;
+    visionFrames = await normalizeVisionFramesForModel(visionFrames);
   } catch (ve) {
     ctx.socket.send(
       JSON.stringify({
@@ -556,11 +587,13 @@ export async function handleChatUserMessageEvent(
   // 用户照片持久化（2026-11-18）：把 visionFrames 落盘为稳定 URL，随本轮
   // done 阶段写进 WAL，让重启/换设备后历史能按真实缩略图重建用户泡。
   // 与「喂给模型看图」完全解耦：落盘失败只记日志，绝不阻断本轮对话。
+  // 2026-12-14：落盘用 originalVisionFrames（原图），模型上下文用降采样版本。
   let userImageUrls: string[] | undefined;
-  if (visionFrames?.length && deps.imageGenerationService) {
+  const persistFrames = originalVisionFrames ?? visionFrames;
+  if (persistFrames?.length && deps.imageGenerationService) {
     try {
       userImageUrls = [];
-      for (const f of visionFrames) {
+      for (const f of persistFrames) {
         const url = await deps.imageGenerationService.saveImageBuffer(
           msgActor,
           Buffer.from(f.dataBase64, "base64"),
@@ -578,9 +611,17 @@ export async function handleChatUserMessageEvent(
 
   const textTrim = data.text.trim();
   const agentAccessMode = parseAgentAccessMode(data.agentAccessMode);
+  // 2026-12-14：用户只发了图、且图全部归一化失败（visionFrames 变 undefined）时，
+  // 不能让 effectiveText 落成空串——那正是「我什么都没收到/空消息」的直接成因。
+  // 用原始帧判定「用户确实发了图」，给出可据实回答的提示文本。
+  const userSentImages = (originalVisionFrames?.length ?? 0) > 0;
   let effectiveText =
     textTrim ||
-    (visionFrames?.length ? "（用户发送了摄像头/配图画面，请根据图像描述内容并回答。）" : "");
+    (visionFrames?.length
+      ? "（用户发送了摄像头/配图画面，请根据图像描述内容并回答。）"
+      : userSentImages
+        ? "（用户发送了图片，但图片无法解析或尺寸不合规，未能读取画面。请如实告知用户这张图没能打开，请其重发或改用文字描述。）"
+        : "");
 
   // audio 消息：语音转写能力已移除，只把「收到语音」这一事实交给 LLM。
   if (data.contentType === "audio" && data.mediaUrl) {
@@ -764,7 +805,7 @@ async function processBatchedMessage(
   const bubbleTracker = new BubbleTracker(assistantMessageId);
   // 统一管道（2026-11-25）：正文=流式泡（恒流式），结构化产物=done 封口附件。
   // 只要有文字 delta 就经分段器实时落屏（chat.assistant_chunk），不存在任何
-  // 「关文字出口」的车道闸；done 阶段做三件事——残差回填（已说过的句子不再
+  // 「关文字出口」的轮面闸；done 阶段做三件事——残差回填（已说过的句子不再
   // 重复）、剥协议标记、把卡片/媒体/renderBlocks 附加到最后一个气泡上。
   // 语音数据帧（chat.assistant_speech）同样恒流式，不设闸。
 
@@ -1054,7 +1095,7 @@ async function processBatchedMessage(
     recentUserTurns = [];
     entityContextLines = [];
   }
-  // 车道决策（统一车道恒对话面，见 task-router.buildUnifiedLaneDecision）。
+  // 轮面决策（统一决策恒对话面，见 task-router.buildUnifiedTurnDecision）。
   // 分泡门禁在决策就绪后置位——首个主回复 delta 必然晚于此（主 LLM 由本
   // Promise 之后启动），无竞态。
   const decisionPromise = batched.planContinuation
@@ -1567,16 +1608,14 @@ async function processBatchedMessage(
             executedTravelPlanResult = info.result as Record<string, unknown>;
           }
         }
-        // 捕获媒体搜索/图像生成工具的真实结果，供 done 阶段构建 mediaCards。
-        // image.generate 与搜索同链路：执行完即早推卡片（边说边出图），
-        // done 时聚合成结构化卡 + renderBlocks，生成图不再依赖 LLM 转述 URL。
+        // 捕获媒体搜索工具的真实结果，供 done 阶段构建 mediaCards。
+        // 执行完即早推卡片（边说边出图），done 时聚合成结构化卡 + renderBlocks。
         if (
           info.ok &&
           info.result &&
           (effectiveTool === "search_images" ||
             effectiveTool === "search_images_batch" ||
-            effectiveTool === "search_videos" ||
-            effectiveTool === "image.generate")
+            effectiveTool === "search_videos")
         ) {
           executedMediaToolResults.push({
             toolName: effectiveTool,
@@ -1838,6 +1877,17 @@ async function processBatchedMessage(
       const toolResultText = formatToolResultAsReply(reply.toolName, toolResult.result);
       if (toolResultText) finalText = toolResultText;
     }
+    // 新主链路（2026-12-14）：一次飞猪 ai-search 的 Markdown 成稿必须原文直出，
+    // 不能被 LLM 的二次转述盖掉——用户要的就是 search 回来的原文。
+    // 追问尾注由服务端确定性追加（appendAiSearchFollowup），不再指望模型正文。
+    if (
+      reply.toolName?.startsWith("travel.plan-itinerary") &&
+      toolResult?.ok &&
+      typeof (toolResult.result as Record<string, unknown> | undefined)?.markdown === "string"
+    ) {
+      const aiResult = toolResult.result as { markdown: string; destination?: string };
+      finalText = appendAiSearchFollowup(aiResult.markdown, aiResult.destination);
+    }
 
     // 决策层输入：本轮全部真实执行（直跑回执 + loop 捕获 + 失败），
     // 卡的取舍与正文形态只由这一份列表驱动。
@@ -1901,12 +1951,7 @@ async function processBatchedMessage(
     }
     const mediaCardCount = turnEffects.reduce((count, effect) => {
       if (!effect.result) return count;
-      if (
-        !SEARCH_MEDIA_TOOL_NAMES.has(effect.tool) &&
-        effect.tool !== "image.generate"
-      ) {
-        return count;
-      }
+      if (!SEARCH_MEDIA_TOOL_NAMES.has(effect.tool)) return count;
       return count + extractMediaCards(effect.tool, effect.result).length;
     }, 0);
 
@@ -2051,6 +2096,20 @@ async function processBatchedMessage(
     if (guideCardThisTurn) {
       travelReceiptResolution = {};
     }
+    // 新主链路 Markdown 直出（tool-loop 捕获路径）：本轮 plan-itinerary 若带回
+    // ai-search 成稿原文，强制覆盖 finalText（LLM 可能已写了复述）。只认本轮
+    // source=flyai-ai-search 的结果，冷层回捞的旧行程（无 source）不覆盖。
+    // 追问尾注同样由服务端确定性追加，模型写在正文里的追问会被覆盖丢掉。
+    if (
+      travelReceiptResolution.toolName === "travel.plan-itinerary" &&
+      (travelReceiptResolution.result as Record<string, unknown> | undefined)?.source ===
+        "flyai-ai-search" &&
+      typeof (travelReceiptResolution.result as Record<string, unknown> | undefined)?.markdown ===
+        "string"
+    ) {
+      const aiReceipt = travelReceiptResolution.result as { markdown: string; destination?: string };
+      finalText = appendAiSearchFollowup(aiReceipt.markdown, aiReceipt.destination);
+    }
     // 「接下来你可以」接续建议（NEXT_UP 协议）：从正文提取成独立 followups
     // 字段并从文本剥离——done 载荷与落库文本都不再含标记块（时机性内容不落
     // 历史；流式阶段已由 stream-marker-guard 扣下，用户全程看不到原始标记）。
@@ -2169,6 +2228,9 @@ async function processBatchedMessage(
       travelPlanningAttempted: executedTravelPlanAttempted,
       travelReceiptPresent: Boolean(travelReceiptResolution.toolName),
       travelQuery: routeUnderstanding?.travelQuery,
+      travelAiSearchDirect:
+        (travelReceiptResolution.result as Record<string, unknown> | undefined)?.source ===
+        "flyai-ai-search",
     });
     if (travelCardGap === "hard") {
       console.warn(
@@ -2489,7 +2551,24 @@ async function processBatchedMessage(
     // 不做「已流文本 vs finalText」的比对补推：provider 侧正文单一出口，定稿文本
     // 就是放出的文本；在这里比对两份文本去补差，只会把已上屏的内容再追加一遍。
     // 撤回轮（垃圾回收后账本清零）hasBubbles=false，done 回到普通单条收口。
-    const bubbleLaneLive = bubbleTracker.hasBubbles;
+    //
+    // 定稿与流式走**同一条车道**（2026-12-14 修正）：只允许在已流出的泡数组上
+    // 「就地补写 / 追加一个整泡」，绝不撤泡重发——此前文档型轮在 done 撤掉全部
+    // 碎泡改单条，用户看到的就是「先分泡、末尾突然并成一条」的跳变。
+    //   · 定稿与已流文本一致 → 原样定稿；
+    //   · 定稿是已流文本的延续 → 就地补写末泡（不新增）；
+    //   · 定稿是工具回执等独立正文（与流式过程话不同源，如 ai-search Markdown）
+    //     → 追加**一个整泡**承载它，过程话泡保留。
+    const streamedBubbles = bubbleTracker.snapshot;
+    const doneBubbles = composeDoneBubbles({
+      streamed: streamedBubbles,
+      finalText,
+      extraBubbleId: `${assistantMessageId}-bf`,
+    });
+    const bubbleLaneLive = doneBubbles.length > 0;
+    const doneMessageId = bubbleLaneLive
+      ? doneBubbles[doneBubbles.length - 1].id
+      : assistantMessageId;
 
     // 呈现快照落线程（2026-12-11 卡片历史统一）：线程正文只是模型原文，
     // 行程卡/摘要卡/中途推卡都在出口才附加——侧聊历史与线程回放只读线程。
@@ -2498,7 +2577,7 @@ async function processBatchedMessage(
       getChatThreadStore().attachPresentation(presentationThreadKey, batched.originalMessageId, {
         text: finalText,
         ...(mediaCards.length > 0 ? { mediaCards } : {}),
-        ...(bubbleLaneLive ? { bubbles: bubbleTracker.snapshot } : {}),
+        ...(bubbleLaneLive ? { bubbles: doneBubbles } : {}),
         ...(summaryCard ? { summaryCard } : {}),
         ...(pushedCards.length > 0 ? { pushedCards } : {}),
         ...(renderEnvelope.legacy.blocks ? { blocks: renderEnvelope.legacy.blocks } : {}),
@@ -2529,7 +2608,7 @@ async function processBatchedMessage(
         ...(batched.userImageUrls && batched.userImageUrls.length > 0
           ? { userImageUrls: batched.userImageUrls }
           : {}),
-        ...(bubbleLaneLive ? { bubbles: bubbleTracker.snapshot } : {}),
+        ...(bubbleLaneLive ? { bubbles: doneBubbles } : {}),
         ...(summaryCard ? { summaryCard } : {}),
         ...(pushedCards.length > 0 ? { pushedCards } : {}),
       })
@@ -2542,8 +2621,8 @@ async function processBatchedMessage(
         traceId: batched.originalMessageId,
         threadId,
         envelope: renderEnvelope,
-        messageId: bubbleTracker.outboundDoneMessageId,
-        ...(bubbleTracker.hasBubbles ? { bubbles: bubbleTracker.snapshot } : {}),
+        messageId: doneMessageId,
+        ...(bubbleLaneLive ? { bubbles: doneBubbles } : {}),
         extra: {
           // 发言模型观测字段（2026-10-09）：本轮唯一发言的 id 与结算结果。
           utterance: {

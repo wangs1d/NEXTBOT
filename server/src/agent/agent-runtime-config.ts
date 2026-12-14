@@ -142,7 +142,7 @@ function loadMemoryPromptConfig(): MemoryPromptConfig {
     agentCapsRaw === "no"
   );
 
-  // worldCaps prompt 注入已删（2026-10-22）：世界状态归专属工具 world.status。
+  // worldCaps prompt 注入已删（2026-10-22）：世界状态不再注入 prompt。
 
   return {
     // narrativeRecallTimeoutMs：默认 3000ms、上限 6000ms。

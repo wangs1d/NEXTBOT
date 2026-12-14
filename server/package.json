@@ -43,7 +43,6 @@
     "@huggingface/tokenizers": "^0.2.0",
     "@mozilla/readability": "^0.6.0",
     "@nextbot/agent-protocol": "0.1.0",
-    "@nextbot/agent-world": "0.1.0",
     "@nextbot/picture": "0.1.0",
     "@qdrant/js-client-rest": "^1.17.0",
     "alipay-sdk": "^4.14.0",

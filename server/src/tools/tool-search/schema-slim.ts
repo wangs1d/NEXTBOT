@@ -10,7 +10,7 @@
  *   - firstSentence：描述压首句（Core 注入与发现线格式共用同一截断语义）
  *   - slimJsonSchema：参数 schema 剥字段级 description（保留类型/必填/枚举——
  *     模型发起 tool_call 需要的是形状不是参数手册）
- *   - lane-tool-sets 的 slimToolSchema 与 tool-search 的发现线格式都从这里取原语
+ *   - tool-exposure-sets 的 slimToolSchema 与 tool-search 的发现线格式都从这里取原语
  *
  * 无依赖叶子模块：两侧（external-model / tool-search）都可安全 import，不成环。
  */

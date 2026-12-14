@@ -330,6 +330,28 @@ export function renderAdminConsolePage(): string {
   .ok-note { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; border-radius: 10px; padding: 8px 14px; margin-bottom: 12px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  .pro-grid { display: grid; grid-template-columns: repeat(6, minmax(0,1fr)); gap: 10px; margin-bottom: 14px; }
+  .pro-card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 14px 16px; margin-bottom: 14px; min-width: 0; }
+  .pro-card h3 { margin: 0 0 3px; font-size: 14px; font-weight: 620; }
+  .pro-card .pro-caption { color: var(--faint); font-size: 11px; margin-bottom: 9px; }
+  .pro-card .pro-scroll { overflow: auto; max-height: 420px; }
+  .pro-kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; }
+  .pro-kpi b { display: block; font-size: 21px; font-variant-numeric: tabular-nums; }
+  .pro-kpi span { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+  .pro-table { min-width: 760px; }
+  .pro-table th, .pro-table td { padding: 7px 9px; font-size: 11.5px; }
+  .pro-table td { max-width: 330px; }
+  .pro-table .mono { font-family: Consolas, monospace; font-size: 11px; }
+  .pro-reason { color: var(--muted); max-width: 440px; overflow-wrap: anywhere; }
+  .pro-text { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 520px; }
+  .pro-muted { color: var(--faint); }
+  .pro-error { color: var(--bad); }
+  .pro-ok { color: var(--ok); }
+  .pro-warning { color: var(--warn); }
+  .pro-actor { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .pro-actor input { min-width: 260px; }
+  @media (max-width: 1100px) { .pro-grid { grid-template-columns: repeat(3, minmax(0,1fr)); } }
+  @media (max-width: 700px) { .pro-grid { grid-template-columns: repeat(2, minmax(0,1fr)); } .pro-actor input { min-width: 180px; } }
   .form-row { display: flex; gap: 14px; flex-wrap: wrap; }
   .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
   .field > span { font-size: 12px; color: var(--muted); font-weight: 500; }
@@ -349,6 +371,7 @@ export function renderAdminConsolePage(): string {
     <a href="#payments" data-tab="payments">支付</a>
     <a href="#feedback" data-tab="feedback">反馈管理<span class="nav-badge" id="navBadgeFeedback"></span></a>
     <a href="#downloads" data-tab="downloads">下载分发</a>
+    <a href="#proactivity" data-tab="proactivity">主动性 / Muse</a>
   </nav>
   <div class="tokenbox" id="accountBox" style="display:none">
     <label>管理员</label>
@@ -489,6 +512,17 @@ export function renderAdminConsolePage(): string {
     <div id="dlList"><div class="empty">加载中…</div></div>
   </section>
 
+  <section class="tab" id="tab-proactivity">
+    <h1>主动性 / Muse 链路</h1>
+    <div class="sub">扫描信息源 → 事实发现 → Agent 评审 → 频控仲裁 → 消息 outbox → 主动投递；这里只读观察后台链路，不接入手机端底部 Tab。</div>
+    <div class="toolbar">
+      <button class="btn primary" id="proactivityRefresh">刷新链路</button>
+      <button class="btn" id="proactivityPoll">立即轮询信息源</button>
+      <span class="meta" id="proactivityMeta">等待加载</span>
+    </div>
+    <div id="proactivityBody"><div class="empty">加载中…</div></div>
+  </section>
+
 </main>
 <script>
 var STATUS_LABELS = ${statusLabelsJson};
@@ -591,6 +625,170 @@ function showTab(name) {
   else if (name === "messages") { loadCompose(); loadMessages(); }
   else if (name === "feedback") loadFeedback();
   else if (name === "downloads") { loadDownloads(); loadManifest(); }
+  else if (name === "proactivity") loadProactivity();
+}
+
+// ---------- 主动性 / Muse 链路 ----------
+var proactivityData = null;
+var proactivityActorData = null;
+
+function proList(value) { return Array.isArray(value) ? value : []; }
+function proObj(value) { return value && typeof value === "object" ? value : {}; }
+function proNum(value, fallback) { return typeof value === "number" && isFinite(value) ? value : (fallback || 0); }
+function proText(value, fallback) {
+  if (value == null || value === "") return fallback || "-";
+  if (typeof value === "object") {
+    try { return JSON.stringify(value); } catch (e) { return "[object]"; }
+  }
+  return String(value);
+}
+function proDate(value) { return value ? fmtTime(value) : "-"; }
+function proState(value) {
+  var v = String(value == null ? "" : value);
+  var cls = "info";
+  if (/delivered|reported|ok|online|selected|ready/.test(v)) cls = "ok";
+  else if (/failed|drop|error|quarantined|expired|invalidated/.test(v)) cls = "bad";
+  else if (/pending|reviewing|claimed|handed_off|defer|offline/.test(v)) cls = "warn";
+  return chip(cls, v || "-");
+}
+function proCell(value, cls) { return "<td" + (cls ? ' class="' + cls + '"' : "") + ">" + esc(proText(value)) + "</td>"; }
+function proJson(value) {
+  try { return esc(JSON.stringify(value == null ? null : value, null, 2)); }
+  catch (e) { return esc(String(value)); }
+}
+function proErrorCount(sources) {
+  var n = 0;
+  proList(sources).forEach(function (s) {
+    proList(proObj(s).cursors).forEach(function (c) { if (c.lastError) n++; });
+  });
+  return n;
+}
+
+function loadProactivity() {
+  if (!authed) return;
+  $("proactivityMeta").textContent = "正在读取扫描、评审和投递状态…";
+  Promise.all([
+    api("/api/proactivity/diagnostics").then(function (r) { return r.json(); }),
+    api("/api/proactivity/sensors").then(function (r) { return r.json(); }),
+    api("/api/proactivity/intel-sources").then(function (r) { return r.json(); })
+  ]).then(function (all) {
+    proactivityData = { diagnostics: all[0] || {}, sensors: all[1] || {}, sources: all[2] || {} };
+    $("proactivityMeta").textContent = "最后刷新：" + fmtTime(Date.now());
+    renderProactivity();
+  }).catch(function (err) {
+    $("proactivityMeta").textContent = "加载失败";
+    $("proactivityBody").innerHTML = '<div class="err">主动性诊断加载失败：' + esc(err && err.message ? err.message : err) + "</div>";
+  });
+}
+
+function renderProactivity() {
+  var root = $("proactivityBody");
+  if (!root || !proactivityData) return;
+  var d = proObj(proactivityData.diagnostics);
+  var s = proObj(proactivityData.sensors);
+  var src = proObj(proactivityData.sources);
+  var review = proObj(d.batchReview);
+  var outbox = proObj(d.outbox);
+  var pending = proList(d.pending);
+  var decisions = proList(d.recentDecisions);
+  var outcomes = proList(d.recentOutcomes);
+  var silences = proList(d.recentSilences);
+  var budgets = proList(d.budget);
+  var findings = proList(review.findings);
+  var batches = proList(review.batches);
+  var registry = proList(src.registry);
+  var sensorList = proList(s.sensors && s.sensors.sensors ? s.sensors.sensors : s.sensors);
+  var outboxStats = proObj(outbox.stats);
+  var reviewing = batches.filter(function (b) { return b.state === "reviewing"; }).length;
+  var errorCount = proErrorCount(registry);
+  var sentToday = budgets.reduce(function (n, b) { return n + proNum(b.agentCount); }, 0);
+  var budgetToday = budgets.reduce(function (n, b) { return n + proNum(b.agentBudget); }, 0);
+
+  var h = '<div class="pro-grid">';
+  h += '<div class="pro-kpi"><b>' + pending.length + '</b><span>待处理提案</span></div>';
+  h += '<div class="pro-kpi"><b>' + findings.filter(function (f) { return /pending|claimed|selected/.test(String(f.state)); }).length + '</b><span>事实 / finding</span></div>';
+  h += '<div class="pro-kpi"><b>' + reviewing + '</b><span>评审中批次</span></div>';
+  h += '<div class="pro-kpi"><b>' + proNum(outboxStats.pending) + '</b><span>outbox 待投递</span></div>';
+  h += '<div class="pro-kpi"><b>' + sentToday + (budgetToday ? ' / ' + budgetToday : '') + '</b><span>今日 Agent 触达</span></div>';
+  h += '<div class="pro-kpi"><b class="' + (errorCount ? 'pro-error' : 'pro-ok') + '">' + errorCount + '</b><span>信息源错误游标</span></div>';
+  h += '</div>';
+
+  h += '<div class="pro-card"><h3>信息源扫描与增量</h3><div class="pro-caption">cadence、空轮退避、actor 游标和延迟事件都在这里核对；同一来源只推进已观测到的事件时间。</div><div class="pro-scroll"><table class="pro-table"><thead><tr><th>来源</th><th>启用</th><th>cadence</th><th>actor</th><th>since</th><th>最近运行</th><th>已摄入</th><th>空轮 / 有效间隔</th><th>错误</th></tr></thead><tbody>';
+  if (!registry.length) h += '<tr><td colspan="9" class="empty">暂无动态信息源</td></tr>';
+  registry.forEach(function (source) {
+    var cursors = proList(source.cursors);
+    if (!cursors.length) cursors = [{}];
+    cursors.forEach(function (c, idx) {
+      h += '<tr>' + proCell(idx === 0 ? source.label || source.id : "") + proCell(idx === 0 ? (source.enabled ? "启用" : "停用") : "") +
+        proCell(idx === 0 ? Math.round(proNum(source.cadenceMs) / 60000) + " min" : "") + proCell(c.actorId) + proCell(c.since ? proDate(c.since) : "-") +
+        proCell(proDate(c.lastRunAt)) + proCell(c.ingested) + proCell((c.emptyStreak || 0) + " / " + (c.effectiveIntervalMs ? Math.round(c.effectiveIntervalMs / 60000) + " min" : "-")) +
+        '<td>' + (c.lastError ? '<span class="pro-error">' + esc(c.lastError) + '</span>' : '<span class="pro-ok">正常</span>') + '</td></tr>';
+    });
+  });
+  h += '</tbody></table></div><div class="meta">桥接：' + esc(proText(src.bridge)) + '</div></div>';
+
+  h += '<div class="grid2"><div class="pro-card"><h3>事实发现与 Agent 评审</h3><div class="pro-caption">一条事实版本 → 一个 finding → 一个 review batch；模型配置错误会进入 quarantined。</div><div class="pro-scroll"><table class="pro-table"><thead><tr><th>finding</th><th>actor / source</th><th>state</th><th>attempts</th><th>batch</th><th>reason</th><th>expires</th></tr></thead><tbody>';
+  if (!findings.length) h += '<tr><td colspan="7" class="empty">暂无评审 finding</td></tr>';
+  findings.slice(0, 100).forEach(function (f) {
+    h += '<tr>' + proCell(f.id, "mono") + proCell(proText(f.actor_id) + " / " + proText(f.source_key)) + '<td>' + proState(f.state) + '</td>' +
+      proCell(f.attempts) + proCell(f.batch_id, "mono") + '<td class="pro-reason">' + esc(proText(f.reason)) + '</td>' + proCell(proDate(f.expires_at)) + '</tr>';
+  });
+  h += '</tbody></table></div></div>';
+
+  h += '<div class="pro-card"><h3>批次与决策</h3><div class="pro-caption">看清模型选了什么、沉默了什么，以及是否因为证据失效而阻断。</div><div class="pro-scroll"><table class="pro-table"><thead><tr><th>batch</th><th>actor</th><th>state</th><th>revision</th><th>finding ids</th><th>error</th></tr></thead><tbody>';
+  if (!batches.length) h += '<tr><td colspan="6" class="empty">暂无评审批次</td></tr>';
+  batches.slice(0, 100).forEach(function (b) {
+    h += '<tr>' + proCell(b.id, "mono") + proCell(b.actor_id) + '<td>' + proState(b.state) + '</td>' + proCell(b.revision, "mono") + proCell(b.used_finding_ids) + '<td class="pro-error">' + esc(proText(b.error)) + '</td></tr>';
+  });
+  h += '</tbody></table></div><details class="diag"><summary>最近仲裁决策 ' + decisions.length + ' 条</summary><table class="pro-table"><tbody>';
+  decisions.slice(0, 30).forEach(function (item) {
+    var p = proObj(item.proposal);
+    h += '<tr><td>' + proState(item.verdict) + '</td><td>' + esc(proText(p.actorId || item.actorId)) + '</td><td class="pro-reason">' + esc(proText(item.reasonChain || item.reason)) + '</td><td>' + esc(proDate(item.at || p.createdAt)) + '</td></tr>';
+  });
+  h += '</tbody></table></details></div></div>';
+
+  h += '<div class="grid2"><div class="pro-card"><h3>消息 outbox 与离线重试</h3><div class="pro-caption">消息正文冻结后，通知失败只重试投递；messageId、deliveryId 和最后错误可追踪。</div><div class="pro-scroll"><table class="pro-table"><thead><tr><th>messageId</th><th>actor</th><th>state</th><th>attempts</th><th>channel</th><th>deliveryId</th><th>正文 / 错误</th></tr></thead><tbody>';
+  var recentOutbox = proList(outbox.recent);
+  if (!recentOutbox.length) h += '<tr><td colspan="7" class="empty">暂无 outbox 记录</td></tr>';
+  recentOutbox.forEach(function (m) {
+    h += '<tr><td class="mono">' + esc(proText(m.messageId || m.id)) + '</td>' + proCell(m.actorId) + '<td>' + proState(m.state) + '</td>' + proCell(m.attempts) + proCell(m.channel) + proCell(m.deliveryId, "mono") + '<td class="pro-text">' + esc(proText(m.text || m.body || m.lastError)) + '</td></tr>';
+  });
+  h += '</tbody></table></div></div>';
+
+  h += '<div class="pro-card"><h3>频控、主动性与反馈</h3><div class="pro-caption">每日预算、社交预算、档位和最后主动触达时间；沉默原因用于回溯开口门槛。</div><div class="pro-scroll"><table class="pro-table"><thead><tr><th>actor</th><th>tier</th><th>Agent</th><th>social</th><th>上次主动</th></tr></thead><tbody>';
+  if (!budgets.length) h += '<tr><td colspan="5" class="empty">暂无频控 actor</td></tr>';
+  budgets.forEach(function (b) { h += '<tr><td>' + esc(proText(b.actorId)) + '</td><td>' + proState(b.frequencyTier) + '</td><td>' + esc(proNum(b.agentCount) + " / " + proText(b.agentBudget)) + '</td><td>' + esc(proNum(b.socialCount) + " / " + proText(b.socialBudget)) + '</td><td>' + esc(b.lastAgentAt ? proDate(b.lastAgentAt) : "今天尚未主动触达") + '</td></tr>'; });
+  h += '</tbody></table></div><details class="diag"><summary>最近沉默记录 ' + silences.length + ' 条</summary><table class="pro-table"><tbody>';
+  silences.forEach(function (item) { h += '<tr><td>' + esc(proDate(item.at || item.createdAt)) + '</td><td>' + esc(proText(item.actorId)) + '</td><td class="pro-reason">' + esc(proText(item.reasonChain || item.reason || item.kind)) + '</td></tr>'; });
+  h += '</tbody></table></details></div></div>';
+
+  h += '<div class="pro-card"><h3>传感器、情报和 Goals</h3><div class="pro-caption">扫描不是直接发消息：先看传感器健康，再看情报池，再进入统一评审。</div><div class="grid2"><div><table class="pro-table"><thead><tr><th>传感器</th><th>状态</th><th>最近产出</th></tr></thead><tbody>';
+  if (!sensorList.length) h += '<tr><td colspan="3" class="empty">暂无传感器快照</td></tr>';
+  sensorList.forEach(function (x) { h += '<tr><td>' + esc(proText(x.sensorId || x.id || x.name)) + '</td><td>' + proState(x.stalled === true ? "stalled" : (x.status || "ok")) + '</td><td>' + esc(proDate(x.lastAt || x.lastEventAt || x.updatedAt)) + '</td></tr>'; });
+  h += '</tbody></table></div><div><div class="meta">情报状态</div><pre class="json">' + proJson(s.intel) + '</pre><div class="meta">目标状态</div><pre class="json">' + proJson(s.goals || s.goalRunner) + '</pre></div></div></div>';
+
+  var actorOptions = budgets.map(function (b) { return b.actorId; }).filter(Boolean);
+  h += '<div class="pro-card"><h3>按 actor 回溯 Why now / Why silent</h3><div class="pro-caption">管理员只读诊断：选择一个 actor 查看当前板、最近事件、Goals、Ideas 和 watch tasks。</div><div class="pro-actor"><input type="text" id="proActorId" list="proActorOptions" placeholder="输入 actorId，例如 user@example.com"><datalist id="proActorOptions">' + actorOptions.map(function (id) { return '<option value="' + esc(id) + '">'; }).join("") + '</datalist><button class="btn" id="proActorLoad">查看 actor</button></div><div id="proActorDetails">' + (proactivityActorData ? renderProActorDetails(proactivityActorData) : '<div class="empty">选择 actor 后查看</div>') + '</div></div>';
+
+  root.innerHTML = h;
+  var actorButton = $("proActorLoad");
+  if (actorButton) actorButton.addEventListener("click", loadProactivityActor);
+}
+
+function renderProActorDetails(data) {
+  var h = '<div class="grid2" style="margin-top:12px"><div><div class="meta">Why silent / 当前链路</div><pre class="json">' + proJson(data.whySilent) + '</pre></div><div><div class="meta">Goals</div><pre class="json">' + proJson(data.goals) + '</pre><div class="meta">Ideas / Watch tasks</div><pre class="json">' + proJson({ ideas: data.ideas, watchTasks: data.watchTasks }) + '</pre></div></div>';
+  return h;
+}
+
+function loadProactivityActor() {
+  var actorId = $("proActorId") && $("proActorId").value.trim();
+  if (!actorId) return;
+  $("proActorDetails").innerHTML = '<div class="pending">正在读取 actor 诊断…</div>';
+  api("/api/admin/proactivity/actor?actorId=" + encodeURIComponent(actorId)).then(function (r) { return r.json(); }).then(function (j) {
+    if (!j || j.ok !== true) throw new Error(j && j.error ? j.error : "actor 诊断不可用");
+    proactivityActorData = j;
+    $("proActorDetails").innerHTML = renderProActorDetails(j);
+  }).catch(function (err) { $("proActorDetails").innerHTML = '<div class="err">actor 诊断失败：' + esc(err && err.message ? err.message : err) + '</div>'; });
 }
 
 /** 带 hash 的跳转（跨标签按钮统一走这里，保持地址栏可分享/可回退）。 */
@@ -2297,6 +2495,14 @@ $("userStatusSel").addEventListener("change", renderUserTable);
 $("userSortSel").addEventListener("change", renderUserTable);
 $("userRefresh").addEventListener("click", loadUsers);
 $("ovRefresh").addEventListener("click", loadOverview);
+$("proactivityRefresh").addEventListener("click", loadProactivity);
+$("proactivityPoll").addEventListener("click", function () {
+  $("proactivityMeta").textContent = "正在轮询信息源…";
+  api("/api/proactivity/intel-sources/poll", { method: "POST" }).then(function (r) { return r.json(); }).then(function (j) {
+    $("proactivityMeta").textContent = "本轮摄入 " + (j && j.ingested != null ? j.ingested : 0) + " 条，正在刷新…";
+    loadProactivity();
+  }).catch(function (err) { $("proactivityMeta").textContent = "轮询失败：" + (err && err.message ? err.message : err); });
+});
 $("payRange").addEventListener("change", function () { renderPaymentsTable(); });
 $("payExportBtn").addEventListener("click", exportPaymentsCsv);
 $("fbNewPill").addEventListener("click", loadFeedback);

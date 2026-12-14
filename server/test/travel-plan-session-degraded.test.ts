@@ -74,7 +74,8 @@ test("降级轮：目的地句式放宽——「三亚4天，想挑热门景点�
   const res = await app.inject({
     method: "POST",
     url: "/travel/plan-session",
-    payload: { message: "三亚4天，想挑热门景点" },
+    // 本文件锁的是旧路由 guide 的降级解析；新路由 ai 已改为原话直出、不再追问。
+    payload: { message: "三亚4天，想挑热门景点", route: "guide" },
   });
   assert.equal(res.statusCode, 200);
   const body = res.json() as { ok: boolean; state: string; say: string; sessionId: string };
@@ -89,7 +90,7 @@ test("卡前文字门槛：缺的核心维度一次性问完，答齐即放行�
   const r1 = await app.inject({
     method: "POST",
     url: "/travel/plan-session",
-    payload: { message: "三亚4天，想挑热门景点" },
+    payload: { message: "三亚4天，想挑热门景点", route: "guide" },
   });
   const b1 = r1.json() as { state: string; say: string; cards: unknown[]; sessionId: string };
   assert.equal(b1.state, "gathering", `核心维度没问过不准 ready，实际：${b1.state}`);
@@ -133,6 +134,7 @@ test("行程卡之前推文本版规划：approve 轮 say 带 Markdown 逐日文
       createdAt: now,
       updatedAt: now,
       originalMessage: "从上海去三亚玩4天",
+      route: "guide",
       answers: [],
       history: [{ role: "user", content: "从上海去三亚玩4天" }],
       ready: true,
@@ -200,6 +202,7 @@ test("行程卡落地后：已知方式不再复问，只补缺的「往返/单�
       createdAt: now,
       updatedAt: now,
       originalMessage: "从上海去三亚玩4天，坐飞机",
+      route: "guide",
       answers: [],
       history: [{ role: "user", content: "从上海去三亚玩4天，坐飞机" }],
       ready: true,
@@ -282,6 +285,7 @@ test("降级轮：大交通阶段回「上海，坐高铁」→ 出发地与出�
       createdAt: now,
       updatedAt: now,
       originalMessage: "帮我规划去三亚玩4天",
+      route: "guide",
       answers: [],
       history: [
         { role: "user", content: "帮我规划去三亚玩4天" },

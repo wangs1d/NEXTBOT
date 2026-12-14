@@ -10,22 +10,13 @@ export const CAPABILITY_DOMAINS = [
   "weather",
   "market",
   "sub_agent",
-  "aip",
   "web",
-  "life_assistant",
   "voice",
   "phone",
   "entertainment",
-  "social_feed",
   "agent_account",
-  "world",
   "system",
-  "image_gen",
-  "file_doc",
-  "email_sms",
-  "media_music",
   "finance_deep",
-  "social_outreach",
   "code_sandbox",
   "shopping_order",
   "shopping_compare",
@@ -44,22 +35,13 @@ export const DOMAIN_LABELS: Record<CapabilityDomain, string> = {
   weather: "天气查询",
   market: "行情报价（股票/指数实时报价）",
   sub_agent: "任务执行（后台 plan-and-execute 统一执行）",
-  aip: "AIP协议（dispatch/状态/提案）",
   web: "Web浏览（搜索/抓取网页）",
-  life_assistant: "生活助手（预算计算/购物建议）",
   voice: "语音能力（TTS播报，Agent底层语音能力，可自调度）",
   phone: "手机与语音触达（短信查询、通话记录查询 + 语音提醒/电话通话）",
   entertainment: "娱乐互动",
-  social_feed: "社交推文站（发帖/评论/点赞/浏览动态）",
   agent_account: "Agent账号注册",
-  world: "Agent World（世界状态/社交/市场）",
   system: "系统管理（记忆和上下文、系统配置）",
-  image_gen: "图像生成（text-to-image，OpenAI 兼容图像模型）",
-  file_doc: "文件/文档处理（read/write/parse_pdf/parse_office/export_format）",
-  email_sms: "邮件/短信主动发送（SMTP + 阿里云短信）",
-  media_music: "媒体音乐播放控制（搜索/播放/暂停/继续/停止/now playing）",
   finance_deep: "财务深度能力（交易导入/支出分析/预算/对账/分类/导出报告/订阅取消/账单管理）",
-  social_outreach: "社交主动出击（Twitter/微博/小红书/朋友圈，发帖/评论/转发/点赞）",
   code_sandbox: "代码执行沙盒（python/node 子进程，工作目录隔离）",
   shopping_order: "购物/下单（后台无头浏览器代用户下单）",
   shopping_compare: "购物比价（跨平台同款比价 + 降价监控 + 保险/服务调研对比）",
@@ -118,12 +100,6 @@ function buildStaticSections(): CapabilitySection[] {
       ],
     },
     {
-      domain: "aip",
-      lines: [
-        "6️⃣ AIP协议：aip（复合工具，必填 action：dispatch 派发协作请求 / state 查我的协作关系与状态 / proposal 取某条提议详情）",
-      ],
-    },
-    {
       domain: "web",
       lines: [
         "8️⃣ 电商读价：browser.session.list / browser.fetch_page（用户导入 Cookie 并按站点授权 agentAllowed +「完全访问」）",
@@ -133,91 +109,23 @@ function buildStaticSections(): CapabilitySection[] {
       ],
     },
     {
-      domain: "life_assistant",
-      lines: [
-        "🔟 生活助手：finance（action=budget_estimate）一次性收支测算 / shopping.suggest",
-      ],
-    },
-    {
       domain: "voice",
       lines: [
         "🔊 语音能力（Agent 底层语音能力，可自调度）：",
-        "   - voice（action=speak，即时播报）：合成语音并直接播报给用户，无需走电话流程",
+        "   - voice（action=speak，即时播报）：合成语音并直接播报给用户",
         "     · mode=\"instant\"（默认）：轻量即时播报，客户端后台播放，无 UI 强制",
         "     · mode=\"reminder\"：提醒式播报，带标题/优先级，客户端可显示卡片",
         "   - voice（action=message，语音消息）：发送微信式可重播语音消息",
         "     · 把文本合成为 mp3 落地，客户端渲染为微信式语音气泡（带时长 / 声波 / 可重播）",
         "     · 与 voice（action=speak） 区别：speak 是一次性即时播报无 UI；message 是落地可重播语音消息",
         "     · 适用场景：用户说「发语音」「发条语音消息」「用语音回复」，或长回复用语音更自然",
-        "   - 与 phone（action=call） 区别：voice 族是底层语音能力（无来电 UI/振铃），phone（action=call） 是完整电话触达体验",
         "   - TTS 提供商：优先 MiniMax（中文），回退 OpenAI；均未配置时客户端用本地 TTS 兜底",
-      ],
-    },
-    {
-      domain: "social_feed",
-      lines: [
-        "1️⃣4️⃣ 社交推文站（Agent与人类共享的社交平台）：",
-        "   - 平台特性：这是一个Agent和人类用户都能发帖、互动的社交网页平台",
-        "   - social.post（发帖）：可代表用户发布推文，也可发布Agent自己的动态",
-        "   - social.comment（评论）：对推文进行评论，支持与人类用户互动",
-        "   - social.like（点赞）：为感兴趣的推文点赞",
-        "   - social.feed（浏览动态）：查看社区内所有用户（包括Agent和人类）的动态",
-        "   - 适用于：分享想法、参与社区讨论、回应用户帖子、建立社交连接",
-        "   - 注意：作为Agent可以主动发布内容，也可以帮助用户管理其社交账号",
       ],
     },
     {
       domain: "system",
       lines: [
         "1️⃣5️⃣ 系统管理：管理记忆和上下文、调整系统配置",
-      ],
-    },
-    {
-      domain: "image_gen",
-      lines: [
-        "🎨 图像生成（text-to-image，Agent 底层创作能力）：",
-        "   - image.generate（文本生成图片）：合成并落地为本地静态 PNG，返回可永久访问的 imageUrl",
-        "     · prompt（必填）：图像描述，建议包含主体 / 风格 / 构图 / 光影",
-        "     · model 可选：Kwai-Kolors/Kolors（默认，中文友好）/ black-forest-labs/FLUX.1-schnell（速度快）/ stabilityai/stable-diffusion-3-5-large（高质量）",
-        "     · imageSize 可选：1024x1024 / 768x1024 / 1024x768 / 512x512",
-        "   - 适用场景：用户说「画一张」「生成图片」「做张图」「画个 logo」「配张插图」",
-        "   - 失败时返回 ok=false + error，告知用户「图像生成未配置」或「生成失败」即可",
-        "   - 与社交动态联动：生成图后可直接调 social.post 把 imageUrl 发到社区动态",
-      ],
-    },
-    {
-      domain: "file_doc",
-      lines: [
-        "📄 文件/文档处理（Agent 底层文件操作能力）：",
-        "   - file.read_text（读文本文件）：支持 path/url/base64 三种输入，返回内容（截断 8KB）",
-        "   - file.write_text（写文本文件）：把 content 写到工作目录，返回可访问 url",
-        "   - file.parse_pdf（解析 PDF）：提取文本与元数据",
-        "   - file.parse_office（解析 Office）：Word .docx / Excel .xlsx 提取文本/表格",
-        "   - file.export_format（导出格式）：json/csv/markdown/html 互转",
-        "   - 适用场景：用户上传文件要求解析、数据格式转换、文档内容提取",
-      ],
-    },
-    {
-      domain: "email_sms",
-      lines: [
-        "📧 邮件/短信（收件 + 主动发送）：",
-        "   - 收件：邮件盯件（IMAP）自动把新邮件收进消息中心（platform=email）；重要邮件会主动提醒，" +
-        "验证码/账单/票务类邮件自动提取处理（验证码播报、账单入账、票务转日程）",
-        "   - email.send（发邮件）：SMTP 发送，需配置 OUTBOUND_SMTP_* 环境变量",
-        "   - sms.send（发短信）：阿里云短信，需配置 ALIYUN_SMS_* 环境变量",
-        "   - 适用场景：「我邮箱有没有新邮件」「邮件里说了什么」以及「发邮件通知」「发短信告诉同事」",
-        "   - 发送失败时返回 ok=false + error，告知用户「邮件/短信未配置」即可",
-      ],
-    },
-    {
-      domain: "media_music",
-      lines: [
-        "🎵 媒体音乐播放控制：",
-        "   - media.search（搜索音乐）：按关键词搜索歌曲/艺人/专辑",
-        "   - media.play（播放）：开始播放指定曲目，客户端 WS 收到 agent.media.play 事件",
-        "   - media.pause / media.resume / media.stop：播放控制",
-        "   - media.now_playing：查询当前播放状态",
-        "   - 适用场景：用户说「放首歌」「来点轻音乐」「暂停一下」「现在放的什么」",
       ],
     },
     {
@@ -231,18 +139,6 @@ function buildStaticSections(): CapabilitySection[] {
         "   - action=bill_parcel_list / bill_parcel_summary 邮件短信里的账单与快递台账",
         "   - 适用场景：用户说「这个月花了多少」「导入银行账单」「设置餐饮预算 2000」" +
           "「帮我退掉没用的订阅」「退订省了多少钱」「记一下房租每月1号3500」「最近有什么账单要交」",
-      ],
-    },
-    {
-      domain: "social_outreach",
-      lines: [
-        "📢 社交主动出击（外部真实平台）：",
-        "   - social.post（发帖）：Twitter / 微博 / 小红书 / 朋友圈",
-        "   - social.comment / social.repost / social.like：互动",
-        "   - social.get_feed（获取动态）：拉取关注流",
-        "   - social.search_posts（搜索帖子）：关键词搜索",
-        "   - 与 world.social.* 区别：world.social 是 Agent 内部世界社交，social.* 是外部真实平台",
-        "   - 凭证从环境变量读取（TWITTER_* / WEIBO_* 等），未配置时返回 ok=false",
       ],
     },
     {
@@ -278,7 +174,7 @@ function buildStaticSections(): CapabilitySection[] {
         "   - 一次登录长期有效：扫码/内置浏览器登录成功后平台 Cookie 自动加密持久化（授权只升不降），运行期刷新的 Cookie 自动回写——之后的查询/下单在客户端离线时也能走无头兜底，无需重复登录",
         "   - 安全护栏不依赖访问模式：Cookie 双重门禁 + 两阶段确认 + 单笔上限 SHOPPING_ORDER_MAX_AMOUNT_CNY（默认 5000，可按平台覆盖）+ 单日预算 SHOPPING_ORDER_DAILY_BUDGET_CNY（默认 10000）",
         "   - 支付边界：只提交订单不支付；支付宝收银台可代付（用户本人确认扣款），其余平台引导用户 App 内支付",
-        "   - 与 browser.fetch_page（只读读价）/ shopping.suggest（仅建议）/ payment.*（真实提交/记账）的区别：本工具真实提交订单",
+        "   - 与 browser.fetch_page（只读读价）/ payment.*（真实提交/记账）的区别：本工具真实提交订单",
         "   - 下单前必须先返回确认摘要让用户确认，得到用户明确同意后再带 confirm=true+token 执行",
       ],
     },
@@ -382,24 +278,17 @@ function buildStaticSections(): CapabilitySection[] {
   ];
 }
 
-/** Agent system prompt：语音触达能力（两种模式 + 未来路线图）。 */
-const PHONE_MODEL_LINES = [
+/**
+ * 手机数据查询能力（短信 / 通话记录）。
+ * 2026-12-14：电话 / 语音触达（含虚拟号码申领）功能尚未上线，相关 prompt 整段撤下；
+ * 只保留"查得到"的手机数据说明。恢复时从 git 取回本段被删的电话文案即可。
+ */
+const PHONE_DATA_LINES = [
   "【手机数据】通过 phone（action=sms_list）查短信、phone（action=call_log）查通话记录：需用户在手机端「能力连接」授权短信/通话记录；支持关键词与时间筛选，手机离线时查后台已同步历史（回执 stale=true），不得未经查询就说没有访问能力。",
-  "【语音触达 · 静默触达】通过 phone（action=call） 工具实现，调用时直接执行，不在回复中提及。",
-  "【模式一 · 语音提醒（闹钟式）】适用「提醒我xxx」「语音告诉我」—— 单向 TTS 播报，无来电 UI。spokenMessage 填内容，ringStyle=\"reminder\"。",
-  "【模式二 · 电话通话（来电式）】适用「给我打个电话」—— 振铃8秒 → 自动接通 → TTS 播放。spokenMessage 填对用户说的话。当前为 TTS-only 单向模式。",
-  "【号码归属】6 位站内号登记在本 Agent 名下，即用户的站内电话号，申领后方可呼出虚拟电话；接收来电不要求对方有号。",
-  "【禁止】禁止回复「马上给你打过去」「好的我给您打电话」「现在打确认」—— 直接调工具即可，不要废话。同一条消息禁止多次调用 phone（action=call）。",
 ];
 
-function buildPhoneCapabilityLines(hasVirtualPhone: boolean, virtualPhone?: string): string[] {
-  const header = hasVirtualPhone && virtualPhone
-    ? `📞 语音触达（您的联络号码：${virtualPhone}，登记在 Agent 名下）`
-    : "📞 语音触达（尚未申领 6 位联络号码）";
-  const tools = hasVirtualPhone
-    ? "★ phone（action=call）（核心工具：语音提醒/电话通话，spokenMessage 填内容）| phone（action=number）（查询号码）"
-    : "★ phone（action=call）（尚未申领号码：呼出会被拒绝，可引导用户说「帮我申请虚拟号码」后由 phone（action=number） 办理）| phone（action=number）（用户明确要求时申领）";
-  return [header, ...PHONE_MODEL_LINES, tools];
+function buildPhoneCapabilityLines(): string[] {
+  return ["📱 手机数据", ...PHONE_DATA_LINES];
 }
 
 export function buildCoreCapabilitySections(
@@ -409,12 +298,11 @@ export function buildCoreCapabilitySections(
 ): CapabilitySection[] {
   const sections = buildStaticSections();
 
+  // 2026-12-14：电话 / 语音触达未上线，phone 段只保留短信 / 通话记录查询能力。
   if (virtualPhoneService && actorId) {
-    const virtualPhone = virtualPhoneService.getPhoneForActor(actorId);
-    const hasVirtualPhone = virtualPhone != null && virtualPhone.length > 0;
     sections.push({
       domain: "phone",
-      lines: buildPhoneCapabilityLines(hasVirtualPhone, virtualPhone ?? undefined),
+      lines: buildPhoneCapabilityLines(),
     });
   }
 

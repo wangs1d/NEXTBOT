@@ -41,14 +41,14 @@ const MONEY_PATTERNS: RegExp[] = [
 /** 明确只读的家族/模式（命中 → read_only；未命中且无副作用模式 → write） */
 const READ_ONLY_PATTERNS: RegExp[] = [
   /(^|\.)(list|get|query|search|find|overview|status|state|stats|health|track|read|view|check|recall|where|preview|snapshot|screenshot|log|logs|notifications|sms_list|call_log|battery|observe|look|verify|analyze|suggest|capabilities|probe|summary)(\.|_|$)/i,
-  /^(brain\.recall|brain\.look|brain\.listen|perception\.|messages\.(overview|list|read)|phone\.(battery|call_log|notifications|sms_list|locate|screen_record)|device\.list|calendar\.(list|query|find)|reminder\.(query|schedule)$)/,
+  /^(brain\.recall|brain\.look|brain\.listen|perception\.|messages\.(overview|list|read)|phone\.(battery|call_log|notifications|sms_list|locate|screen_record)|calendar\.(list|query|find)|reminder\.(query|schedule)$)/,
   /(_list$|_query$|_status$|_overview$)/,
 ];
 
 /**
  * 复合工具（单入口 + `action` 分流）的 action 级风险覆盖。
  *
- * 2026-11-11 起 calendar / geofence 等合并为单函数名，按名匹配
+ * 2026-11-11 起 calendar 等合并为单函数名，按名匹配
  * （delete→irreversible、list→read_only）失效：必须看调用参数里的 action。
  * 未传 args 或 action 不在表内 → 落回按名分级（保守 write）。
  */
@@ -65,18 +65,6 @@ const COMPOSITE_ACTION_RISK: Record<string, Record<string, ToolRiskClass>> = {
     // 兜底规则一变（例如把 calendar 家族整体判成 read_only）就会静默放行写操作。
     skip_occurrence: "write",
     reschedule_occurrence: "write",
-  },
-  geofence: {
-    list: "read_only",
-    create: "write",
-    delete: "irreversible",
-  },
-  place: {
-    list: "read_only",
-    confirm: "write",
-    forget: "irreversible",
-    timeline: "read_only",
-    habits: "read_only",
   },
 };
 

@@ -15,7 +15,7 @@ import { formatTurnAddressingBlock } from "../src/agent/prompt-context-builder.j
 import {
   slimToolSchema,
   toolsMatchingCapabilityBeam,
-} from "../src/external-model/lane-tool-sets.js";
+} from "../src/external-model/tool-exposure-sets.js";
 import { compactToolOutputForLlm } from "../src/tokenjuice/compactor.js";
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import type { AgentPromptMemoryContext } from "../src/external-model/types.js";

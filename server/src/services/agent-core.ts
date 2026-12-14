@@ -9,7 +9,6 @@ import { buildPersonaPrompt } from "../agent/soul-store.js";
 import { AGENT_NAME_KV_KEY, buildIdentityNameLine, parseAgentIdentityKv } from "./agent-identity.js";
 import { TurnBudget } from "../agent/turn-budget.js";
 import { normalizeSentence, sentenceSet, stripSentencesAlreadySaid } from "../utils/text.js";
-import type { WorldService } from "@nextbot/agent-world";
 import type { ComputeQuotaService } from "./compute-quota-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { ToolMediaCard, ToolRegistry } from "../tools/tool-registry.js";
@@ -39,10 +38,10 @@ import { isActorDisabled } from "./user-disable-gate.js";
  *   产出可复述的事实结论。
  * 对应「每轮只一个脑主导」：chat 对话面直答；task 任务面用工具办。
  */
-// 2026-09-23：三个车道指导语迁至 agent/lane-role-guidance.ts（内容在该模块演进），
+// 2026-09-23：三个职责指导语迁至 agent/role-guidance.ts（内容在该模块演进），
 // 此处保留引用；迁出原因见该模块头注（评测台架需与生产共享同一份源字符串）。
-export { CHAT_PLANE_ROLE_GUIDANCE, TASK_PLANE_ROLE_GUIDANCE, FOREGROUND_ROLE_GUIDANCE } from "../agent/lane-role-guidance.js";
-import { CHAT_PLANE_ROLE_GUIDANCE, TASK_PLANE_ROLE_GUIDANCE, FOREGROUND_ROLE_GUIDANCE } from "../agent/lane-role-guidance.js";
+export { CHAT_PLANE_ROLE_GUIDANCE, TASK_PLANE_ROLE_GUIDANCE, FOREGROUND_ROLE_GUIDANCE } from "../agent/role-guidance.js";
+import { CHAT_PLANE_ROLE_GUIDANCE, TASK_PLANE_ROLE_GUIDANCE, FOREGROUND_ROLE_GUIDANCE } from "../agent/role-guidance.js";
 
 /**
  * 前台小工具集白名单（2026-09-06 P0 修复，原生 function calling）。
@@ -93,7 +92,7 @@ function getForegroundChatToolWhitelist(userText?: string): ChatCompletionTool[]
  * 默认关闭（不传 max_tokens）：fast 也承担复杂任务完成后的对外汇报，需保留足够的表述空间；
  * 如需重新限制，显式设 FAST_MAX_OUTPUT_TOKENS 为正整数即可（0 表示关闭）。
  */
-function chatLaneMaxOutputTokens(): number | undefined {
+function chatMaxOutputTokens(): number | undefined {
   const raw = process.env.FAST_MAX_OUTPUT_TOKENS?.trim();
   if (!raw) return undefined;
   const n = Number.parseInt(raw, 10);
@@ -103,7 +102,7 @@ function chatLaneMaxOutputTokens(): number | undefined {
 /**
  * 对话面工具波次（2026-11-10 取消上限，与主流 agent 对齐）。
  *
- * 曾经的三道闸（车道写死 3 波、env 夹 1-4、fastProfile→1）全部删除：多步任务
+ * 曾经的三道闸（执行面写死 3 波、env 夹 1-4、fastProfile→1）全部删除：多步任务
  * （比价 → 结算 → 确认 → 支付、查页 → 改参 → 再查）没有固定轮数可言，写死
  * 波次只会把链路腰斩在中间。现在循环的唯一出口是模型不再发 tool_calls，
  * 可靠性靠单工具超时 + 轮内去重 + 用户可打断，而不是"跑够几轮就砍"。
@@ -151,15 +150,14 @@ import {
 } from "../external-model/fallback-texts.js";
 import {
   buildDomainPreloadTools,
-  buildLaneCoreTools,
-  buildTaskLaneRouterFirstLightTools,
+  buildResidentTools,
+  buildResidentSlimTools,
   dedupeToolsByName,
   isStaticToolArchEnabled,
-  isTaskLaneRouterFirst,
   isToolRecallEnabled,
 
   toolsMatchingCapabilityBeam,
-} from "../external-model/lane-tool-sets.js";
+} from "../external-model/tool-exposure-sets.js";
 import { getPromotedToolNames } from "../tools/tool-search/tool-promotion.js";
 import { toolsInDomain } from "../tools/tool-search/tool-category.js";
 import { getBuiltinAgentChatTools } from "../external-model/openai-compatible-tool-loop.js";
@@ -181,7 +179,7 @@ import type { ShortTermMemoryGatewayService } from "./short-term-memory-gateway.
 import { getDailyJournalService } from "./daily-journal-service.js";
 import { resolveUserLocationPrompt } from "../services/user-location-service.js";
 import type { ClientLocationWire } from "../types/client-location.js";
-import { type LlmExecutionMode, type RouteDecision, buildUnifiedLaneDecision } from "../agent/task-router.js";
+import { type LlmExecutionMode, type RouteDecision, buildUnifiedTurnDecision } from "../agent/task-router.js";
 import {
   isForegroundDispatchMode,
   isForegroundTagProtocolEnabled,
@@ -415,7 +413,6 @@ export class AgentCore {
     private readonly computeQuotaService: ComputeQuotaService | null = null,
     private readonly agentMemorySyncService: AgentMemorySyncService | null = null,
     private readonly userPersonalizationService: UserPersonalizationService | null = null,
-    private readonly worldService: WorldService | null = null,
     private readonly skillManager: SkillManager | null = null,
     private readonly narrativeMemory: NarrativeMemoryPort | null = null,
     private readonly virtualPhoneService: VirtualPhoneService | null = null,
@@ -428,7 +425,6 @@ export class AgentCore {
     this.lifeSignalHubService = lifeSignalHubService;
     this.promptContextBuilder = new PromptContextBuilder({
       agentMemorySyncService: this.agentMemorySyncService,
-      worldService: this.worldService,
       skillManager: this.skillManager,
       virtualPhoneService: this.virtualPhoneService,
       scheduleTaskService: this.scheduleTaskService,
@@ -661,12 +657,12 @@ export class AgentCore {
   }
 
   /**
-   * 对话面（chat 车道）的轻量子孙：不激活任务（避免闲聊污染任务栈）。
+   * 对话面的轻量子孙：不激活任务（避免闲聊污染任务栈）。
    * 记忆架构重构后不再构造召回 query（原 buildRecallQuery 拼接链已删除——
    * 任务/偏好/openLoops 加料是召回串台根因）；长期检索由 recall-gate 门控，
    * query 只用用户原文。
    */
-  private buildChatLaneShortTermTurnContext(_sessionId: string, _text: string): ShortTermTurnContext {
+  private buildChatShortTermTurnContext(_sessionId: string, _text: string): ShortTermTurnContext {
     return {
       resumedTask: false,
     };
@@ -711,7 +707,7 @@ export class AgentCore {
 
   /**
    * WS 层决策入口（2026-10-21 去路由化）：不再调用意图路由 LLM，直接返回
-   * 统一车道决策。WS 层只把它用于分泡/面板事件，不阻塞主回复。
+   * 统一轮面决策。WS 层只把它用于分泡/面板事件，不阻塞主回复。
    * 计划续跑等确定性 task 决策由 WS 层自行构造后直接传给 generateReply。
    */
   async routeTurnForWs(
@@ -721,7 +717,7 @@ export class AgentCore {
     _entityContextLines: string[] = [],
     _dialogStateLines: string[] = [],
   ): Promise<import("../agent/task-router.js").RouteDecision> {
-    return buildUnifiedLaneDecision();
+    return buildUnifiedTurnDecision();
   }
 
   /** 注入主动性模块（对话内主动触发等能力的统一入口） */
@@ -747,7 +743,7 @@ export class AgentCore {
   /**
    * 注入用户兴趣列表拉取器（InterestWatcher 接线）。
    * 转发到 PromptContextBuilder，每轮注入【用户兴趣关注列表】块，
-   * 让 agent 知道用户长期关注什么 + 提醒用 interest.manage 工具维护。
+   * 让 agent 知道用户长期关注什么。
    */
   setInterestListProvider(
     fn: ((actorId: string) => string | null) | null,
@@ -827,8 +823,8 @@ export class AgentCore {
 
     // === 对话认知入口 ===
     // 2026-10-21 去路由化：入口层不再有「意图理解/平面判定」LLM 调用。
-    // 普通轮固定统一车道（buildUnifiedLaneDecision），工具常驻可见，
-    // 「这轮办不办事」由主模型原生 tool_calls 决定；task 车道只剩计划续跑
+    // 普通轮固定统一决策（buildUnifiedTurnDecision），工具常驻可见，
+    // 「这轮办不办事」由主模型原生 tool_calls 决定；任务面只剩计划续跑
     // 与模型主动 task.dispatch 两类确定性入口。
     // BrainCenter 可用时走 cognize 端到端认知入口（仅提供记忆/情绪/画像上下文），
     // 不可用时（BRAIN_CENTER_ENABLED=0）降级到原切片路径。
@@ -888,12 +884,12 @@ export class AgentCore {
       // 上下文装配完 → 主调用派发（绝对时间戳跨日志行关联）。声明在外层供
       // preMain 汇总日志读取（brainCenter 缺席的降级路径保持 0）。
       turnT0 = Date.now();
-      // 去路由化（2026-10-21）：前置意图路由退役。普通轮固定统一车道，
+      // 去路由化（2026-10-21）：前置意图路由退役。普通轮固定统一决策，
       // 「要不要用工具」交给主模型原生 tool_calls；只有计划续跑等显式传入的
       // 确定性决策（opts.routeDecision）仍可为 task 面。
       route = opts?.routeDecision
         ? await opts.routeDecision
-        : buildUnifiedLaneDecision();
+        : buildUnifiedTurnDecision();
       const cognizePromise = this.brainCenter
         .cognize({
           actorId,
@@ -960,7 +956,7 @@ export class AgentCore {
         ],
         segmentable: shouldGoTaskPlane ? false : route.segmentable,
       };
-      shortTermTurn = this.buildChatLaneShortTermTurnContext(sessionId, text);
+      shortTermTurn = this.buildChatShortTermTurnContext(sessionId, text);
       cognitiveResponse = brainCognition?.response ?? "";
       cognitiveNeedsToolLoop = true; // 强制走 streamCompletion/工具循环
       cognitiveRecallItems = brainCognition?.recallItems;
@@ -974,8 +970,8 @@ export class AgentCore {
       // 情绪推断已下线（2026-11-01 提速）：理由同上，主模型看上下文即可。
       route = opts?.routeDecision
         ? await opts.routeDecision
-        : buildUnifiedLaneDecision();
-      shortTermTurn = this.buildChatLaneShortTermTurnContext(sessionId, text);
+        : buildUnifiedTurnDecision();
+      shortTermTurn = this.buildChatShortTermTurnContext(sessionId, text);
     }
 
     const perfStartTime = Date.now();
@@ -1065,7 +1061,7 @@ export class AgentCore {
     //
     // v3 记忆架构读路径（2026-10-22 管道拆除）：长期记忆进上下文只走两条有意路径——
     //   1. 画像层速览常驻（结构化事实块无条件注入，prompt-context-builder）；
-    //   2. brain.recall 工具按需检索（chat 车道常驻，模型自主决定何时查记忆）。
+    //   2. brain.recall 工具按需检索（对话面常驻，模型自主决定何时查记忆）。
     // 原 recallGate / suppressNarrativeRecall / semanticRecallHit 三个恒定门控变量
     // （v3 起即硬编码 trigger:false / true / false）连同下游恒空分支已删除：
     //   - narrativeRecall / recentConversationHistory：恒 undefined（主循环不再生产，
@@ -1196,7 +1192,7 @@ if (route.plane === "task") {
             goal: text,
             source: "route_task_plane",
             // 路由派发按意图档位走完整通道：realtime/media=delegate 能力束注入
-            //（search_web/search_images 直接可见），multi-step=planner。快车道桥
+            //（search_web/search_images 直接可见），multi-step=planner。快速通道桥
             // 工具两跳召回不可靠，是「任务没真办、口头编结果」的根因（2026-09-09）。
             turnPlan: { budget: route.budget, capabilities: route.capabilities, tier: route.tier },
             fullChannel: true,
@@ -1580,11 +1576,11 @@ if (route.plane === "task") {
     });
   }
 
-  private isTaskLane(mode: LlmExecutionMode): boolean {
+  private isTaskMode(mode: LlmExecutionMode): boolean {
     return mode === "task";
   }
 
-  private isChatLane(mode: LlmExecutionMode): boolean {
+  private isChatMode(mode: LlmExecutionMode): boolean {
     return mode === "chat";
   }
 
@@ -1903,7 +1899,7 @@ if (route.plane === "task") {
       /** TaskHub 任务记录 id（任务面传入，用于进度摘要回写） */
       taskHubTaskId?: string;
       /**
-       * token 审计 stage 覆盖（2026-10-01 goal 车道归因）：后台派发方指定时
+       * token 审计 stage 覆盖（2026-10-01 goal 派发归因）：后台派发方指定时
        * 优先于 task_plane_light/full——goal 步骤任务单列 goal_plan_stage，
        * 主动性成本线在 usage 台账里可见。
        */
@@ -2035,9 +2031,9 @@ if (route.plane === "task") {
     // 依赖模型自觉遵守自创格式，"模型不写标签 = 静默零工具"（调不到工具的根因），
     // 退役为 AGENT_FOREGROUND_TAG_PROTOCOL=1 灰度回退项。
     const foregroundTagMode =
-      this.isChatLane(mode) && isForegroundDispatchMode() && isForegroundTagProtocolEnabled();
+      this.isChatMode(mode) && isForegroundDispatchMode() && isForegroundTagProtocolEnabled();
     const dispatchFilter = foregroundTagMode ? new DispatchTagStreamFilter() : null;
-    // chat 车道 explicit 轮可见集（2026-10-09 工具链根修）：Core 常驻 ∪ 域信号
+    // 对话面 explicit 轮可见集（2026-10-09 工具链根修）：Core 常驻 ∪ 域信号
     // 预召回。此前可见集是纯静态白名单，长尾工具（travel.* / media.* 等）
     // 藏在延迟目录，模型不知道自己看不见、不主动 discover 就
     // 手写答案（travel 手写行程 → 旅游卡缺席；profile.update / weather.get_local
@@ -2070,7 +2066,7 @@ if (route.plane === "task") {
       opts?.deviceClass === "mobile"
         ? tools.filter((tool) => !isSharedBrowserTool(tool))
         : tools;
-    const buildChatLaneExplicitOpts = () => {
+    const buildChatExplicitOpts = () => {
       const webForbidden = ctx.webSearchForbidden === true;
       // 2026-10-10 P0-1 修复（技能族在对话面集体失踪）：本函数返回的
       // chatToolsExtra 在对象展开顺序里位于 promptContextBuilder.build() 之后，
@@ -2089,13 +2085,13 @@ if (route.plane === "task") {
       const corpusSafe = webForbidden
         ? filterWebSearchTools(corpusMerged)
         : corpusMerged;
-      // 纯媒体轮（2026-10-21 根修，双车道同口径）：用户只要照片/视频时，
+      // 纯媒体轮（2026-10-21 根修，双面同口径）：用户只要照片/视频时，
       // 文字检索族与另一模态整族不可见——搜图轮不再顺手搜新闻、正文不再
       // 写成「照片/视频/待验证」的盘点。
       const corpusLane = isMediaOnlyRequest(text)
         ? filterMediaModalityTools(filterTextSearchTools(corpusSafe), text)
         : corpusSafe;
-      const coreTools = buildLaneCoreTools("chat", corpusLane);
+      const coreTools = buildResidentTools(corpusLane);
       const coreFiltered = webForbidden ? filterWebSearchTools(coreTools) : coreTools;
       const coreNames = new Set(
         coreFiltered
@@ -2189,7 +2185,7 @@ if (route.plane === "task") {
     });
     const { prefetchProfileContext } = await import("../brain/profile-context-recall.js");
     const profileRecall = await prefetchProfileContext(actorId, text, ctx.sessionId);
-    const baseStreamOpts = this.isChatLane(mode)
+    const baseStreamOpts = this.isChatMode(mode)
       ? ({
           ...(this.promptContextBuilder.build({
             actorId,
@@ -2208,16 +2204,16 @@ if (route.plane === "task") {
             personalization: ctx.personalization ?? {},
             userPattern: ctx.cognitiveUserPattern,
             toolPlan: ctx.cognitiveToolPlan,
-            // 单一调用点在 chat 车道分支（isChatLane），plane 固定 chat：
-            // 顺嘴搭车块按车道门控只进对话面
+            // 单一调用点在对话面分支（isChatMode），plane 固定 chat：
+            // 顺嘴搭车块按轮面门控只进对话面
             plane: "chat",
             forcedSkills: ctx.forcedSkills,
           }) ?? {}),
-          // 前台工具暴露（2026-09-19 静态双车道改造）：
+          // 前台工具暴露（2026-09-19 静态改造）：
           // - 静态架构（默认）：chat Core 静态常驻（感知只读 + 单步轻动作 +
           //   task.dispatch，~20 个），延迟目录保持可达（tool_discover/
           //   tool_request 转正），取代"4 工具白名单 + 能力域关键词临时注入"——
-          //   同一车道恒同一可见集，行为可复现、schema 前缀缓存稳定。
+          //   同轮面恒同一可见集，行为可复现、schema 前缀缓存稳定。
           // - legacy 回退（AGENT_TOOL_ARCH=legacy）：旧 4 工具白名单 + 零目录。
           // - tagProtocol 灰度回退时保持零工具。
           // 去路由化（2026-10-21）：纯闲聊零工具隔离删除。工具常驻可见，
@@ -2226,14 +2222,14 @@ if (route.plane === "task") {
           ...(foregroundTagMode
             ? { toolExposureProfile: "none" as const }
             : isStaticToolArchEnabled()
-              ? buildChatLaneExplicitOpts()
+              ? buildChatExplicitOpts()
               : {
                   toolExposureProfile: "explicit" as const,
                   chatToolsBuiltin: getForegroundChatToolWhitelist(text),
                   disableToolSearch: true,
                   toolLoop: { maxRounds: 2 },
                 }),
-          maxOutputTokens: chatLaneMaxOutputTokens(),
+          maxOutputTokens: chatMaxOutputTokens(),
           toolRankingHint,
           // 代词指代锚定（2026-11-19）：画像映射透传进工具循环，漏传 = 锚定静默失效
           ...(ctx.referentLines?.length ? { referentLines: ctx.referentLines } : {}),
@@ -2337,7 +2333,7 @@ if (route.plane === "task") {
         // 去路由化（2026-10-21）：不再按 routeIntent 切纯闲聊职责版。工具常驻
         // 可见，职责块统一用工具纪律版；「不揽活」由该块最后一条承担，两处
         // 口径不再依赖路由猜意图。
-        mem.modeRoleGuidance = this.isChatLane(mode)
+        mem.modeRoleGuidance = this.isChatMode(mode)
           ? isForegroundDispatchMode()
             ? FOREGROUND_ROLE_GUIDANCE
             : CHAT_PLANE_ROLE_GUIDANCE
@@ -2346,8 +2342,8 @@ if (route.plane === "task") {
       // 风格豁免开关（2026-09-06，2026-09-11 分层化后仍沿用）：
       // 【说话方式·伙伴面】（调子菜单 few-shot/收放开关/禁句）只属于对话面；
       // 任务面（complex）交付不受限，不注入伙伴面，交付风格由
-      // TASK_PLANE_ROLE_GUIDANCE 自己承担（管家底色两层车道都注入）。
-      mem.replyStyleMode = this.isChatLane(mode) ? "chat" : "task";
+      // TASK_PLANE_ROLE_GUIDANCE 自己承担（管家底色两层职责块都注入）。
+      mem.replyStyleMode = this.isChatMode(mode) ? "chat" : "task";
     }
     const runtimeKernel = getRuntimeKernel(actorId);
     // r5: 注入情绪到 promptContext.memory（方向化短字符串，不堆 prompt）：
@@ -2380,7 +2376,7 @@ if (route.plane === "task") {
           tier: personaTier,
           valence: cogEmo?.valence,
           arousal: cogEmo?.arousal,
-          isTaskPlane: !this.isChatLane(mode),
+          isTaskPlane: !this.isChatMode(mode),
           userText: text,
           humorTolerance: ctx.personalization?.humorTolerance,
         }),
@@ -2439,20 +2435,20 @@ if (route.plane === "task") {
       // maxWaves 从 1 静默变 4，且可见工具被 filterScopedTools 砍到只剩
       // pinned（提醒/搜索/照片关键词轮必然命中，恰是续波需求最高的轮次）。
       // RK 的 pinned 工具已通过下方 pinnedToolNames 合并保留，对话面无需 profile 劫持。
-      toolExposureProfile: this.isChatLane(mode)
+      toolExposureProfile: this.isChatMode(mode)
         ? baseStreamOpts.toolExposureProfile
         : (runtimePlan.toolExposureProfile ?? baseStreamOpts.toolExposureProfile),
       // 任务面能力束（2026-09-05）：路由层 TurnPlan.capabilities 透传给工具解析层，
       // delegate profile 按它裁剪注入的工具族（search/media 轻任务不再全量注入），
       // 其余工具进 BM25 延迟目录按需召回。
-      ...(this.isChatLane(mode) ? {} : { toolCapabilities: ctx.turnPlan?.capabilities }),
+      ...(this.isChatMode(mode) ? {} : { toolCapabilities: ctx.turnPlan?.capabilities }),
       // 会话级任务计划主键（2026-10-19 handoff）：plan.* 用 ToolContext.sessionId 写入，
       // 工具循环内拿不到那个值——这里显式下发，保证「写 / 注入 / 软提示 / 工具面收缩 /
       // 执行守卫」五处同一把钥匙（此前各拼各的，导致计划写了不显示、软提示一直催）。
       ...(ctx.sessionId ? { planSessionKey: ctx.sessionId } : {}),
-      // 语感治理 A（2026-10-06）：chat 车道主生成显式置位采样放开（temp 0.85 +
+      // 语感治理 A（2026-10-06）：对话面主生成显式置位采样放开（temp 0.85 +
       // frequency_penalty 0.4，env 可调）；任务面不置位保持默认采样。
-      ...(this.isChatLane(mode) ? { chatLaneSampling: true } : {}),
+      ...(this.isChatMode(mode) ? { chatSamplingBoost: true } : {}),
       turnEvidenceInjected: evidenceInjected,
       // 生成前渲染场景数据面（P3 前移）：Promise 原样透传（工具循环综合阶段才
       // await，不阻塞流式开场），provider 白名单转发，漏掉 = pre 场景判定不到
@@ -2496,31 +2492,30 @@ if (route.plane === "task") {
     const useExplicitPlanner =
       shouldPlanExecute(text) &&
       (mode === "task" ||
-        (this.isChatLane(mode) &&
+        (this.isChatMode(mode) &&
           (isActionableTaskRequest(text) || needsToolChoiceRequired(text))));
     let pePlan: TaskExecutionPlan | null = null;
     let peExhausted = false;
 
-    // 任务面工具装配（2026-10-01「一次分类，处处消费」收敛为三条确定性路径）：
+    // 任务面工具装配（车道架构拆除后统一语义，2026-12-14）：
     // - 轻任务束（realtime/media 等非 full 束）：路由表判出的 capabilities 直接
     //   投影为可见集全 schema——「路由判需要搜索」在结构上保证「搜索工具必然
     //   可见」，不再依赖 BM25 拿用户原话二次猜（原话弱召回=漏召→模型凭常识
     //   直答的根源），discover 波次随之从流程消失。
-    // - full 束（multi_step/后台派发/保守降级）：router-first 桥 + travel 规划族
-    //   保底，全量语料进 BM25 目录按需召回。
-    // - AGENT_TASK_LANE=core 回滚：静态 task Core ∪ 能力束（原路径保留）。
+    // - full 束（multi_step/后台派发/保守降级）：桥 + 轻量常驻子集 + 域预载，
+    //   全量语料进 BM25 目录按需召回。
     let execStreamOpts = streamOpts;
     // 2026-10-10 编排器协同：去掉 !useExplicitPlanner 短路——plan-execute 路径
     // 同样走任务面工具装配（runPlanExecuteLoop 拿 execStreamOpts 作
     // baseStreamOpts，计划步 suggestedTools 经 resolveSuggestedToolDefinitions
     // 转正进执行轮可见集）。此前编排器路径绕过整个可见集组装，可见集退化成
-    // 「全量 builtin 直塞」，router-first/预载/晋升在编排器轮全部失活。
-    if (this.isTaskLane(mode)) {
+    // 「全量 builtin 直塞」，预载/晋升在编排器轮全部失活。
+    if (this.isTaskMode(mode)) {
       const corpus = filterDeviceUnavailableTools([
         ...(streamOpts.chatToolsBuiltin ?? getBuiltinAgentChatTools()),
         ...(streamOpts.chatToolsExtra ?? []),
       ]);
-      if (isStaticToolArchEnabled() && isTaskLaneRouterFirst()) {
+      if (isStaticToolArchEnabled()) {
         // 显式禁网轮（2026-09-23）：束与目录语料一并剥联网检索族，防 tool_discover
         // 把搜索工具召回回来绕过开关。
         const webForbidden = ctx.webSearchForbidden === true;
@@ -2552,12 +2547,11 @@ if (route.plane === "task") {
             chatToolsExtra: corpusSafe,
           };
         } else {
-          // router-first（2026-09-23 token 优化）：可见集 = 桥工具 + 域信号预载
-          // （2026-10-01 S2：词面 top-5 域多数票 ≥3 → 预载该域全族瘦身 schema，
-          // travel 硬编码的泛化——所有"模型自觉会写"的域统一覆盖；2026-10-09 起
-          // 与 chat 车道共用 buildDomainPreloadTools 原语），其余全量语料进 BM25
-          // 目录按需召回（能力面经域卡+域拉取可达）。回滚：AGENT_TASK_LANE=core
-          // （下方静态 Core 路径）。
+          // deferred-primary（2026-09-23 token 优化，车道拆除后为主路径）：可见集 =
+          // 轻量常驻子集 + 域信号预载（2026-10-01 S2：词面 top-5 域多数票 ≥3 →
+          // 预载该域全族瘦身 schema，travel 硬编码的泛化——所有"模型自觉会写"的
+          // 域统一覆盖），其余全量语料进 BM25 目录按需召回（能力面经域卡+域拉取
+          // 可达）。
           const domainPreload = buildDomainPreloadTools(text, corpusSafe);
           // travel 意图强制可见（2026-10-10 P1）：确定性预执行要求工具在本轮
           // 可见集内（预执行器守卫），而域预载是词面多数票——「下周去三亚」这类
@@ -2572,7 +2566,7 @@ if (route.plane === "task") {
           // 记一下」类短口语动作的 BM25 词面召回天然弱（通词被 IDF 闸杀、强票位
           // 被长描述族占走，benchmark 三条实证 miss），轻动作/感知工具确定性
           // 常驻；与预载/晋升重名由下方去重收敛。
-          const lightTools = buildTaskLaneRouterFirstLightTools(corpusSafe);
+          const lightTools = buildResidentSlimTools(corpusSafe);
           // 显式技能调用（2026-12-09）：点名技能在任务面同样强制可见。
           const forcedSkillTools = (() => {
             const wanted = new Set(ctx.forcedSkills ?? []);
@@ -2586,7 +2580,7 @@ if (route.plane === "task") {
               .map((d) => (d.type === "function" ? d.function?.name : "") ?? "")
               .filter(Boolean),
           );
-          // 晋升常驻（2026-10-09 L4，双车道共用）：高频成功工具进 router-first 可见集
+          // 晋升常驻（2026-10-09 L4，双面共用）：高频成功工具进 deferred-primary 可见集
           execStreamOpts = {
             ...streamOpts,
             toolExposureProfile: "explicit",
@@ -2600,48 +2594,6 @@ if (route.plane === "task") {
             chatToolsExtra: corpusSafe,
           };
         }
-      } else if (isStaticToolArchEnabled()) {
-        // 静态双车道（2026-09-19 架构改造）：可见 = task Core（静态常驻）∪ 路由
-        // 能力束投影（Tier-2 确定性增量，TurnPlan.capabilities 不变则集合不变）；
-        // 其余全部进延迟目录经 tool_discover/tool_request 到达。
-        const coreTools = buildLaneCoreTools("task", corpus);
-        // 显式禁网轮（2026-09-23）：task Core 同样剥离联网检索族；延迟目录
-        // 语料（corpus）一并过滤，防 tool_discover 把搜索工具召回回来绕过开关。
-        const webForbidden = ctx.webSearchForbidden === true;
-        const coreFiltered = coreTools.filter(
-          (d) => !webForbidden || filterWebSearchTools([d]).length === 0,
-        );
-        const coreNames = new Set(
-          coreFiltered
-            .map((d) => (d.type === "function" ? d.function?.name : ""))
-            .filter(Boolean),
-        );
-        // 预算闸门降级（2026-09-19 P1-2）：会话 token 超限时能力束不再注入
-        //（纯 Core 直调，省 1.5 万+ tok/轮），主对话与 Core 工具不受影响。
-        const budgetExceeded = isSessionBudgetExceeded(
-          ctx.sessionId ?? undefined,
-          actorId,
-        );
-        const beam = budgetExceeded
-          ? []
-          : toolsMatchingCapabilityBeam(corpus, ctx.turnPlan?.capabilities).filter(
-              (d) => d.type !== "function" || !coreNames.has(d.function?.name ?? ""),
-            );
-        // 显式技能调用（2026-12-09）：点名技能不进预算降级，强制可见。
-        const forcedSkillTools = (() => {
-          const wanted = new Set(ctx.forcedSkills ?? []);
-          if (wanted.size === 0) return [] as ChatCompletionTool[];
-          return corpus.filter(
-            (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
-          );
-        })();
-        execStreamOpts = {
-          ...streamOpts,
-          toolExposureProfile: "explicit",
-          chatToolsBuiltin: dedupeToolsByName([...coreFiltered, ...forcedSkillTools, ...beam]),
-          // 全量语料进延迟目录（prepareToolsWithToolSearch 会按可见集自动去重）
-          chatToolsExtra: webForbidden ? filterWebSearchTools(corpus) : corpus,
-        };
       } else {
         // legacy（AGENT_TOOL_ARCH=legacy 回滚档）：空可见集 + 全量目录语料，
         // prepareToolsWithToolSearch 会把全量工具视为 deferred 并自动注入
@@ -2718,7 +2670,7 @@ if (route.plane === "task") {
               ...(ctx.ephemeralTurn ? { ephemeralTurn: true } : {}),
               // B1 度量打标：任务面按档位分 stage（fast=先轻后重段1，complex=升级段/完整通道）；
               // 前台对话轮不传，由 provider 按分支落 main_chat / main_chat_tools；
-              // 派发方显式指定（goal 车道归因）时优先
+              // 派发方显式指定（goal 派发归因）时优先
               ...(ctx.auditStageOverride
                 ? { auditStage: ctx.auditStageOverride }
                 : ctx.taskHubTaskId
@@ -2750,7 +2702,7 @@ if (route.plane === "task") {
           mergedStreamOpts,
         );
       } catch (err) {
-        if (err instanceof ToolIntentWithoutToolsError && this.isChatLane(mode)) {
+        if (err instanceof ToolIntentWithoutToolsError && this.isChatMode(mode)) {
           // 阶段2-1：升级重跑纳入 TurnBudget，防止闸门叠加导致最坏耗时无上界
           if (!turnBudget.tryUpgrade("tool_intent_upgrade")) {
             throw err;
@@ -3033,12 +2985,12 @@ if (route.plane === "task") {
       goal: string;
       source?: string;
       /**
-       * 路由层 TurnPlan（2026-09-09）：route_task_plane 派发传入，取代默认快车道
+       * 路由层 TurnPlan（2026-09-09）：route_task_plane 派发传入，取代默认快速通道
        * 预算，让后台执行按意图档位（realtime/media=3 flash、multi-step=4 pro）运行。
        */
       turnPlan?: { budget: number; capabilities: string[]; tier: string };
       /**
-       * 完整通道起步（2026-09-09）：跳过「桥工具快车道先试」——快车道只有
+       * 完整通道起步（2026-09-09）：跳过「桥工具快速通道先试」——快速通道只有
        * tool_discover 桥 + Flash 档，业务工具靠 BM25 召回两跳，弱模型
        * 经常跳过直接口头编结果（照片任务不真搜的根因）。路由派发恒为 true。
        */
@@ -3252,7 +3204,7 @@ if (route.plane === "task") {
         // 快速通道（默认起步，2026-09-05 先轻后重）：tool router 召回执行
         //（可见集=桥工具，零业务 schema）+ Flash 档；段1 即流式（A4，2026-09-08）：
         // 产出直接推给用户（pushDone 以完整 finalText 收尾同一 messageId），升级段延续同一消息流。
-        // 路由派发（fullChannel）跳过快车道：delegate 能力束直接注入业务工具，
+        // 路由派发（fullChannel）跳过快速通道：delegate 能力束直接注入业务工具，
         // 避免「Flash + 桥两跳召回」弱链路跳过工具口头编结果。
         let finalText = "";
         if (input.directToolCall) {

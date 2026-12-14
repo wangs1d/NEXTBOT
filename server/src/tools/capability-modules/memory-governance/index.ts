@@ -2,7 +2,8 @@
  * 记忆治理能力模块（capability-module）。
  *
  * memory.forget（用户侧定向遗忘统一入口）+ activity.timeline（行为审计只读视图）
- * + memory.recall（事件记忆检索）+ profile.update（agent 自编辑用户画像）。
+ * + memory.recall（事件记忆检索）。用户画像写入由后台记忆管线处理，
+ * 不作为对话 Agent 工具暴露。
  */
 import { MEMORY_GOVERNANCE_CHAT_TOOLS } from "./chat-tools.js";
 import { registerMemoryGovernanceTools, type MemoryGovernanceModuleDeps } from "./handlers.js";

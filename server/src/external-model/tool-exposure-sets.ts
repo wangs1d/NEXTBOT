@@ -1,14 +1,16 @@
 /**
- * 工具暴露清单 —— 唯一事实源（2026-10-21 去路由化后的口径）。
+ * 工具暴露清单 —— 唯一事实源（2026-12-14 车道架构拆除后的口径）。
  *
- * 普通对话轮**没有前置意图分类**（buildUnifiedLaneDecision）：可见集 =
- * chat 常驻（CHAT_LANE_CORE_NAMES）∪ 确定性 BM25 域预载（≤12）∪ 高频晋升
- * （≤6）∪ 桥工具；「这轮调不调工具」由模型原生 tool_calls 自决。
+ * 所有轮次（前台对话 + 后台任务执行器）**统一一套暴露语义**，无前置路由判断：
+ * 可见集 = 统一常驻面（RESIDENT_TOOL_NAMES）∪ 确定性 BM25 域预载（≤12）∪
+ * 高频晋升（≤6）∪ 桥工具；「这轮调不调工具」由模型原生 tool_calls 自决。
  *
- *   - CHAT_LANE_CORE_NAMES：普通对话轮常驻（感知只读 + 单步轻动作 + 控制工具）
- *   - TASK_LANE_CORE_NAMES：仅**后台任务执行器**（background_task 派发的重活 /
- *     计划续跑）使用的执行主力清单，不进普通对话轮
+ *   - RESIDENT_TOOL_NAMES：统一常驻面（感知只读 + 单步轻动作 + 控制工具），
+ *     派生自 tools/exposure/residency.ts
  *   - 其余工具全部进延迟目录，经 tool_discover / tool_request 到达
+ *
+ * 后台持续工作由 background_task 复合入口承担；后台执行轮复用同一常驻面，
+ * 仅在 deferred-primary 轮追加确定性轻量子集（RESIDENT_SLIM_NAMES）。
  *
  * 回滚：AGENT_TOOL_ARCH=legacy 恢复旧路径（见 isStaticToolArchEnabled）。
  */
@@ -16,7 +18,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import { bm25HitsForQuery, domainVotesForQuery, topToolMatchesForQuery } from "../tools/tool-search/index.js";
 import { firstSentence } from "../tools/tool-search/schema-slim.js";
-import { residentNamesForLane } from "../tools/exposure/residency.js";
+import { residentSlimNames, residentToolNames } from "../tools/exposure/residency.js";
 import {
   domainsForTool,
   familyDomainOf,
@@ -29,8 +31,6 @@ import {
   recordPreloadInjection,
 } from "../tools/tool-search/preload-feedback.js";
 
-export type LaneId = "chat" | "task";
-
 /** 架构开关：默认现行暴露链路；AGENT_TOOL_ARCH=legacy 回退旧路径。 */
 export function isStaticToolArchEnabled(): boolean {
   const raw = process.env.AGENT_TOOL_ARCH?.trim().toLowerCase();
@@ -38,41 +38,15 @@ export function isStaticToolArchEnabled(): boolean {
 }
 
 /**
- * chat 车道静态 Core。准入规则：感知类（只读）+ 单步轻动作（低副作用）+
+ * 统一常驻面。准入规则：感知类（只读）+ 单步轻动作（低副作用）+
  * 控制工具。写操作（转账/下单/智能家居控制）与多步流程（浏览器/代码/桌面）
  * 一律不进——安全边界，不只是省 token。
  *
  * 按名解析自注册表，注册表缺失的工具自动跳过（生产/测试环境差异容错）。
  * brain.recall 由 setMemoryChatTools 在 bootstrap 注入，测试环境缺省属正常。
  */
-/** 每轮可见面（chat 车道）——派生自 tools/exposure/residency.ts（单一声明源），禁止在本文件新增名单。 */
-export const CHAT_LANE_CORE_NAMES: readonly string[] = residentNamesForLane("chat");
-
-/**
- * 后台任务执行器 Core（task_plane 专用）：在 chat 常驻基础上换进执行主力
- * （深网/桌面/代码）。2026-10-21 去路由化后不存在"task 车道"前置分类——
- * 本清单只服务 background_task 派发的后台重活与计划续跑。
- * 长尾（购物订单、智能家居、财务域等）留在延迟目录。
- */
-/** 任务车道执行主力 —— 派生自 tools/exposure/residency.ts（单一声明源）。 */
-export const TASK_LANE_CORE_NAMES: readonly string[] = residentNamesForLane("task");
-
-/**
- * task 执行器暴露模式（2026-09-23 token 优化）：router-first（默认）。
- *
- * 背景：task Core 36 个全量 schema ≈ 5.1k token/轮，占 light 档单次输入
- * （API 实测均值 8.2k）的一半以上，而 light 档 2-3 波的编排深度根本用不满
- * 36 个工具。router-first 下可见集只留桥工具（tool_discover 由
- * prepareToolsWithToolSearch 自动注入），全量语料进 BM25 延迟目录按需召回；
- * 质量护栏：意图预召回（top-1 高置信工具免 discover 直转正）+ <tool_request>
- * 请求卡 + 高频调用自动晋升（PROMOTE_THRESHOLD=3）。普通对话轮不受影响。
- *
- * 回滚：AGENT_TASK_LANE=core 恢复静态 Core 全量注入。
- */
-export function isTaskLaneRouterFirst(): boolean {
-  const raw = process.env.AGENT_TASK_LANE?.trim().toLowerCase();
-  return raw !== "core";
-}
+/** 每轮可见面（resident 部分）——派生自 tools/exposure/residency.ts（单一声明源），禁止在本文件新增名单。 */
+export const RESIDENT_TOOL_NAMES: readonly string[] = residentToolNames();
 
 /** 确定性 schema 瘦身：同输入恒同输出，不引入任何每轮变化。 */
 export function slimToolSchema(tool: ChatCompletionTool): ChatCompletionTool {
@@ -117,22 +91,20 @@ export function dedupeToolsByName(tools: ChatCompletionTool[]): ChatCompletionTo
 }
 
 /**
- * 按静态清单解析车道 Core 工具。extraDefinitions 用于注册表外单独注入的
+ * 按统一常驻清单解析 resident 工具。extraDefinitions 用于注册表外单独注入的
  * 定义（如 background_task 由复合入口提供）。清单外工具一律不进。
  *
- * 2026-10-22 定稿（架构文档 5.1.4）：环 1 常驻工具**一律全量 schema**——
+ * 2026-10-22 定稿（架构文档 5.1.4）：常驻工具**一律全量 schema**——
  * BFCL 实测 62% 的失败在参数层，常驻工具是模型零往返直调的主战场，在
- * 这里剥字段级描述等于主动缴械（原 CHAT_FULL_SCHEMA_NAMES 白名单机制已随
- * 死代码删除）。token 靠环 2 域卡紧凑与环 3 按需发现省。
+ * 这里剥字段级描述等于主动缴械。token 靠环 2 域卡紧凑与环 3 按需发现省。
  */
-export function buildLaneCoreTools(
-  lane: LaneId,
+export function buildResidentTools(
   source: ChatCompletionTool[],
+  extraDefinitions?: ChatCompletionTool[],
 ): ChatCompletionTool[] {
-  const names = lane === "chat" ? CHAT_LANE_CORE_NAMES : TASK_LANE_CORE_NAMES;
-  const wanted = new Set<string>(names);
+  const wanted = new Set<string>(RESIDENT_TOOL_NAMES);
   const resolved: ChatCompletionTool[] = [];
-  for (const tool of source) {
+  for (const tool of [...source, ...(extraDefinitions ?? [])]) {
     const name = tool.type === "function" ? tool.function?.name : undefined;
     if (!name || !wanted.has(name)) continue;
     resolved.push(tool);
@@ -194,11 +166,11 @@ export function isToolRecallEnabled(): boolean {
 }
 
 /**
- * 域信号预召回（2026-10-09 工具链根修，chat / task 车道共用原语；L1 增强）。
+ * 域信号预召回（2026-10-09 工具链根修，对话面/任务面共用原语；L1 增强）。
  *
- * 根因：车道 Core 是静态白名单，长尾工具（travel.* / media.* 等）
+ * 根因：常驻面是静态白名单，长尾工具（travel.* / media.* 等）
  * 全在延迟目录，须 tool_discover 两波召回才能到手——而模型不知道自己看不见，
- * 「自认能办事」就手写答案静默失败（三次真机实证：profile.update 9/29「嘴硬说
+ * 「自认能办事」就手写答案静默失败（三次真机实证：画像写入曾在 9/29「嘴硬说
  * 记了」、weather.get_local 10/7「嘴硬没接口」、travel.plan-itinerary 10/8 手写
  * 行程导致旅游卡缺席）。逐领域提 Core 是打地鼠（已否定路线）；正解是组装可见集
  * 时对用户文本做确定性 BM25 域多数票，命中域全族瘦身 schema 直接进本轮可见集——
@@ -213,7 +185,7 @@ export function isToolRecallEnabled(): boolean {
  * 不再按意图别名/例句做「先验直取」：那是代码替模型点工具。确切意图由模型
  * 自己写 tool_discover 查询决定，预载只保留与语义无关的 BM25 点信号与域族聚合。
  *
- * excludeNames：车道 Core 已含的工具不重复注入（先排除后截断，填满 cap 的都是
+ * excludeNames：常驻面已含的工具不重复注入（先排除后截断，填满 cap 的都是
  * 增量工具）；任务面 router-first 可见集 = 纯预载，传空集即退化为原语义。
  * 确定性：同语料同文本恒同输出（BM25 跨轮缓存），前缀缓存友好。
  */
@@ -293,8 +265,8 @@ export function buildDomainPreloadTools(
   }
   // 族内按 BM25 相关性降序注入（2026-10-10 族序修正）：域命中只说明「意图在
   // 域里」，全族按注册表序截断会让大族里的无关工具占满 cap——实证「音乐暂停
-  // 一下」命中 media 域后，同域前缀工具过多把 media.pause（族内 #14）挤掉，
-  // task 车道直达率的 2 条 miss 全栽在这。排序依据用域投票同索引的
+  // 一下」命中媒体域后，同域前缀工具过多把族内靠后的工具挤掉，
+  // 后台执行轮直达率的 2 条 miss 全栽在这。排序依据用域投票同索引的
   // 命中全表（bm25HitsForQuery，投票的证据本身排序族内工具——searchDeferredTools
   // 通道对该类 CJK query 失真，不可用）；
   // 同语料同 query 恒同输出，确定性成立，未上榜工具保持注册表序垫底。
@@ -328,26 +300,24 @@ function toolNameOfPreload(tool: ChatCompletionTool): string {
 }
 
 /**
- * 后台执行器 router-first 轻量常驻子集（2026-10-10 ②）。
+ * 后台执行器 deferred-primary 轻量常驻子集（2026-10-10 ②）。
  *
- * 根因：router-first 可见集 = 纯预载，chat 常驻的轻动作/感知工具
- * 在后台执行轮完全不可见，而短口语动作 query 的 BM25 词面召回天然弱——「提醒」
+ * 根因：deferred-primary 可见集 = 纯预载，常驻的轻动作/感知工具在后台执行轮
+ * 完全不可见，而短口语动作 query 的 BM25 词面召回天然弱——「提醒」
  * 「回复」「记」是跨域通词被 IDF 闸杀掉，强票位被描述更长更具体的族占走
  * （实测：「明早八点提醒我交周报」calendar:5 vs reminder:1；「回复妈妈微信」
  * geofence:3「到家」撞车；「帮我记一下女儿叫小雨」无强域 top-4 全噪声）。
  * 这类轻动作单步工具确定性常驻（瘦身 schema），后台执行轮「记一下/提醒我/回复」
  * 不再赌词面召回；长尾重活仍走预载/discover/晋升通道。
  */
-export const TASK_LANE_ROUTER_FIRST_LIGHT_NAMES: readonly string[] = [
-  "calendar",
-  "profile.update",
-];
+/** 轻量常驻子集 —— 派生自 tools/exposure/residency.ts 的 slim 标记（单一声明源）。 */
+export const RESIDENT_SLIM_NAMES: readonly string[] = residentSlimNames();
 
 /**
  * 按轻量子集清单解析常驻工具（语料缺失自动跳过；瘦身 schema 控 token）。
  * 输出顺序跟随清单（可读性），同输入恒同输出。
  */
-export function buildTaskLaneRouterFirstLightTools(
+export function buildResidentSlimTools(
   corpus: ChatCompletionTool[],
 ): ChatCompletionTool[] {
   const byName = new Map<string, ChatCompletionTool>();
@@ -356,7 +326,7 @@ export function buildTaskLaneRouterFirstLightTools(
     if (name) byName.set(name, t);
   }
   const out: ChatCompletionTool[] = [];
-  for (const name of TASK_LANE_ROUTER_FIRST_LIGHT_NAMES) {
+  for (const name of RESIDENT_SLIM_NAMES) {
     const tool = byName.get(name);
     if (tool) out.push(slimToolSchema(tool));
   }
@@ -364,34 +334,34 @@ export function buildTaskLaneRouterFirstLightTools(
 }
 
 /**
- * router-first 车道判定口径（2026-10-01 统一；2026-10-10 收口为共享函数）。
+ * deferred-primary 轮判定口径（2026-10-01 统一；2026-12-14 随车道架构拆除收口为
+ * 无车道命名）。
  *
  * 判定：延迟目录激活 且 「非常驻轻量子集、非桥工具」的可见工具数 ≤ 上限 =
  * "业务工具主力在延迟目录、本轮依赖检索召回"的轮。轻量子集（上方 ②）与
  * 桥工具不计入——它们是常驻基础设施，不稀释"主力在目录"的语义，否则轻量
- * 常驻会把 router-first 判定整体顶破、两步走引导失活。两个消费方共享本函数
- * 防口径漂移（gateway 意图预召回已退役，现存唯一消费方是 tool-loop 规划引导）。
+ * 常驻会把判定整体顶破、两步走引导失活。
  *
  * 数值 = travel 规划族保底规模 + 桥工具（历史口径兼容：桥/轻量扣除后，原
  * 纯预载轮的判定结果不变）。
  */
-export const ROUTER_FIRST_LANE_MAX_VISIBLE = 6;
+export const DEFERRED_PRIMARY_MAX_VISIBLE = 6;
 
-export function isRouterFirstLaneTurn(prepared: {
+export function isDeferredPrimaryTurn(prepared: {
   toolSearchActive: boolean;
   visibleTools: ChatCompletionTool[];
   deferredToolCount: number;
 }): boolean {
   if (!prepared.toolSearchActive || prepared.deferredToolCount <= 0) return false;
   const exempt = new Set<string>([
-    ...TASK_LANE_ROUTER_FIRST_LIGHT_NAMES,
+    ...RESIDENT_SLIM_NAMES,
     ...CAPABILITY_BRIDGE_TOOLS,
   ]);
   const businessVisible = prepared.visibleTools.filter((t) => {
     const name = t.type === "function" ? t.function?.name ?? "" : "";
     return Boolean(name) && !exempt.has(name);
   }).length;
-  return businessVisible <= ROUTER_FIRST_LANE_MAX_VISIBLE;
+  return businessVisible <= DEFERRED_PRIMARY_MAX_VISIBLE;
 }
 
 /** 元工具/能力查询桥：任何集合都保留，保证延迟目录可达。 */

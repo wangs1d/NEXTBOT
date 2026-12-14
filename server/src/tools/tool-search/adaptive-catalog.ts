@@ -1051,10 +1051,6 @@ function inferDomainGroups(domains: string[], resourceType: ResourceType): strin
       case "agent":
         groups.add("communication");
         break;
-      case "world":
-      case "aip":
-        groups.add("coordination");
-        break;
       case "wallet":
       case "budget":
       case "shopping":
@@ -1213,7 +1209,6 @@ function namespaceToDomain(namespace: string): string {
     search: "search",
     info: "search",
     agent: "agent",
-    aip: "aip",
     browser: "browser",
     calendar: "calendar",
     clock: "clock",
@@ -1222,7 +1217,6 @@ function namespaceToDomain(namespace: string): string {
     wallet: "wallet",
     weather: "weather",
     world: "world",
-    device: "device",
     voice: "voice",
   };
   return map[namespace] ?? cleanDomain(namespace || "misc");

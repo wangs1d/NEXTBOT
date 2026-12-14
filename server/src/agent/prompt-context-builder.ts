@@ -1,4 +1,3 @@
-import type { WorldService } from "@nextbot/agent-world";
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { SNAPSHOT_CONSTANT_FIELDS } from "../brain/profile-router.js";
@@ -392,8 +391,8 @@ export type BuildPromptContextInput = {
    */
   forcedSkills?: string[];
   /**
-   * 本轮车道（agent-core 路由结果）：顺嘴搭车块只允许进对话面（chat），
-   * 任务面交付形态单一、旁注会污染结构化输出，故按车道门控。
+   * 本轮轮面（agent-core 决策结果）：顺嘴搭车块只允许进对话面（chat），
+   * 任务面交付形态单一、旁注会污染结构化输出，故按轮面门控。
    */
   plane?: string;
 };
@@ -456,7 +455,6 @@ export class PromptContextBuilder {
   constructor(
     private readonly deps: {
       agentMemorySyncService: AgentMemorySyncService | null;
-      worldService: WorldService | null;
       skillManager: SkillManager | null;
       virtualPhoneService: VirtualPhoneService | null;
       scheduleTaskService?: ScheduleTaskService | null;
@@ -529,16 +527,6 @@ export class PromptContextBuilder {
 
   setClientSurfacesProvider(fn: ((actorId: string) => string | null) | null): void {
     this.clientSurfacesProvider = fn;
-  }
-
-  /**
-   * 最近接到的手机短信（2026-12-03）：已接入手机桥的用户，Agent 不必每次都先调
-   * phone.sms_list。provider 只给最近少量、已脱敏的来信；null = 不注入。
-   */
-  private recentPhoneMessagesProvider: ((actorId: string) => string | null) | null = null;
-
-  setRecentPhoneMessagesProvider(fn: ((actorId: string) => string | null) | null): void {
-    this.recentPhoneMessagesProvider = fn;
   }
 
   /**
@@ -883,16 +871,6 @@ export class PromptContextBuilder {
       }
     }
 
-    // 最近手机短信（2026-12-03）：只在对话面注入，作为「他刚才收到过什么」的背景；
-    // 完整历史仍由 phone.sms_list 按需查。失败零阻塞。
-    let recentPhoneMessages: string | undefined;
-    if (this.recentPhoneMessagesProvider && input.plane === "chat") {
-      try {
-        recentPhoneMessages = this.recentPhoneMessagesProvider(input.actorId) ?? undefined;
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 最近短信注入失败（忽略）: ${err}`);
-      }
-    }
 
     const promptMemory: AgentPromptMemoryContext = {
       ...fromKv,
@@ -911,7 +889,6 @@ export class PromptContextBuilder {
         ? { deviceEnvironment: buildDeviceEnvironmentBlock(input.deviceClass) }
         : {}),
       ...(clientSurfaces ? { clientSurfaces } : {}),
-      ...(recentPhoneMessages ? { recentPhoneMessages } : {}),
       ...(currentUserState ? { currentUserState } : {}),
       ...(turnAside ? { turnAside } : {}),
       ...(fromKv.taskContext || effectiveTaskContext || shortTermTaskContext
@@ -1227,7 +1204,6 @@ export class PromptContextBuilder {
       Boolean(memory.currentTime) ||
       Boolean(memory.deviceEnvironment) ||
       Boolean(memory.clientSurfaces) ||
-      Boolean(memory.recentPhoneMessages) ||
       Boolean(memory.workingMemorySummary) ||
       Boolean(memory.recentConversationHistory) ||
       Boolean(memory.semanticIntent)
@@ -1235,7 +1211,7 @@ export class PromptContextBuilder {
   }
 
   /**
-   * 会话技能工具公开入口（2026-10-10 P0-1）：chat 车道语料装配
+   * 会话技能工具公开入口（2026-10-10 P0-1）：对话面语料装配
    * （agent-core.buildChatLaneExplicitOpts）需要把技能工具并进语料，
    * 否则技能族（travel.* / alipay.* / merchant.* … 全部技能）在对话面
    * 既不可见、也进不了延迟目录（tool_discover 召回不到）。
@@ -1247,8 +1223,8 @@ export class PromptContextBuilder {
 
   private sessionSkillTools(actorId: string): ChatCompletionTool[] | undefined {
     const tools: ChatCompletionTool[] = [];
-    if (this.deps.worldService && this.deps.skillManager) {
-      const sessionTools = buildSessionSkillChatTools(actorId, this.deps.worldService, this.deps.skillManager);
+    if (this.deps.skillManager) {
+      const sessionTools = buildSessionSkillChatTools(this.deps.skillManager);
       tools.push(...sessionTools);
     }
     // 技能管理工具（skill.list / skill.view / skill.manage）始终暴露：

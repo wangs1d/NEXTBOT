@@ -1419,6 +1419,13 @@ class MobileChatController extends ChangeNotifier {
         if (isMain &&
             AccessCredentialStore.instance.hasCredentials &&
             localEmpty) {
+          // 游标越过本地可见范围（2026-12-14 根修）：共享游标已被别的通道
+          // （桌面根状态通道/上一会话）推进时，增量永远拉不到任何东西，
+          // 重试只会反复空转。作废游标，下一次按全量冷启动重拉——「写入了
+          // 就能被拉出」不依赖任何一方先到。
+          if (afterSeq != null) {
+            await _store.savePreference(cursorPrefKey, 0);
+          }
           debugPrint(
             "[MobileChatController] 已登录但历史为空且本地也为空，按失败重试: $key",
           );
@@ -1426,7 +1433,10 @@ class MobileChatController extends ChangeNotifier {
           // 单独计数便于区分「真没历史（新号）」与「同步链路异常」。
           ClientEventTelemetry.track(
             "history_empty_after_full",
-            props: <String, Object>{"kind": "main"},
+            props: <String, Object>{
+              "kind": "main",
+              if (afterSeq != null) "cursorReset": true,
+            },
           );
           sync.phase = _ServerHistorySyncPhase.failed;
           _scheduleServerHistoryRetry(key);

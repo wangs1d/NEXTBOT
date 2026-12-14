@@ -28,23 +28,15 @@ import type {
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
 
-import { AGENT_WORLD_CHAT_TOOLS, filterSocialChatTools } from "@nextbot/agent-world";
-import { isAgentWorldSocialEnabled } from "../config/env.js";
 import {
   AGENT_CAPABILITY_QUERY_CHAT_TOOLS,
-  AGENT_LINK_CHAT_TOOLS,
   CALENDAR_CHAT_TOOLS,
   CLOCK_CHAT_TOOLS,
   INFO_WEB_CHAT_TOOLS,
-  LIFE_ASSISTANT_CHAT_TOOLS,
-  PHONE_CHAT_TOOLS,
   VOICE_CHAT_TOOLS,
 } from "./builtin-chat-tools.js";
-import { AIP_CHAT_TOOLS } from "../aip/aip-chat-completion-tools.js";
 import { OBS_RECALL_CHAT_TOOL } from "./builtin-chat-tools.js";
 import { normalizeTraditionalToSimplified } from "../utils/simplified-chinese.js";
-import { getPhoneBridgeChatTools } from "../tools/phone-bridge-chat-tools.js";
-import { MAIL_WATCH_CHAT_TOOLS } from "../tools/mail-watch-chat-tools.js";
 import { BROWSER_SESSION_LIST_CHAT_TOOL } from "../tools/browser-session-chat-tools.js";
 import {
   COMPOSITE_ABSORBED_TOOL_NAMES,
@@ -52,25 +44,13 @@ import {
   DIRECTLY_EXPOSED_COMPOSITE_TOOLS,
   resolveEffectiveToolName,
 } from "./composite-chat-tools.js";
-import { INTEREST_WATCH_CHAT_TOOLS } from "../tools/interest-watch-tools.js";
-import { LIFE_MANAGE_CHAT_TOOLS } from "../tools/life-manage-tools.js";
 import { AGENT_TASKS_CHAT_TOOLS } from "../tools/agent-tasks-tools.js";
-import {
-  PROACTIVITY_CONFIRM_CHAT_TOOLS,
-  PROACTIVITY_FEEDBACK_CHAT_TOOLS,
-} from "../tools/proactivity-feedback-tools.js";
 import {
   AGENT_UPDATE_HOMEPAGE_CHAT_TOOL,
   AGENT_UPDATE_IDENTITY_CHAT_TOOL,
 } from "../tools/agent-identity-tools.js";
-import { GEOFENCE_CHAT_TOOLS } from "../tools/geofence-tools.js";
-import { PLACE_CHAT_TOOLS } from "../tools/place-tools.js";
-import { GEO_CHAT_TOOLS } from "../tools/geo-tools.js";
 import { BILL_PARCEL_CHAT_TOOLS } from "../tools/bill-parcel-tools.js";
-import { PARCEL_CHAT_TOOLS } from "../tools/parcel-tools.js";
-import { WATCH_TRACK_CHAT_TOOLS } from "../tools/watch-board-tools.js";
 import { PROFILE_QUERY_CHAT_TOOLS } from "../tools/profile-query-tool.js";
-import { DEVICE_CHAT_TOOLS } from "../tools/device-tools.js";
 import { openAiUserContentFromTurn } from "./build-user-message-content.js";
 import { stripAllTimestampFrameLines } from "../utils/timestamp-frame.js";
 
@@ -115,6 +95,7 @@ import {
   type ArchivedObservation,
 } from "./observation-pack.js";
 import { modelSupportsVision } from "./vision-support.js";
+import { guardImagePartsForModel } from "../vision/image-normalize.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { compactToolOutputForLlm } from "../tokenjuice/compactor.js";
 import { slimToolForModel } from "../tools/tool-search/schema-slimmer.js";
@@ -132,7 +113,6 @@ import {
   getCapabilityModuleChatTools,
   type CapabilityModuleDeps,
 } from "../tools/capability-modules/index.js";
-import { isExplicitPhoneCallRequest } from "../agent/phone-call-intent.js";
 import { buildRecoveryHint } from "../agent/loop/tool-metadata.js";
 import {
   isToolCallIdNotFoundError,
@@ -178,13 +158,11 @@ import {
   isPhotoDeliveryRound,
 } from "../agent/synthesis-strategy.js";
 import {
-  CHAT_LANE_CORE_NAMES,
-  TASK_LANE_CORE_NAMES,
-  TASK_LANE_ROUTER_FIRST_LIGHT_NAMES,
+  RESIDENT_TOOL_NAMES,
   isStaticToolArchEnabled,
   isToolRecallEnabled,
-  isRouterFirstLaneTurn,
-} from "./lane-tool-sets.js";
+  isDeferredPrimaryTurn,
+} from "./tool-exposure-sets.js";
 import { topToolMatchesForQuery } from "../tools/tool-search/index.js";
 import { resolveVisibleToolCap, recordFaceGrowth, noteTurnStart, chooseFaceEviction } from "./visible-tool-stabilizer.js";
 import { markTurnScaffold } from "./turn-scaffold.js";
@@ -234,7 +212,6 @@ const TOOL_RESULT_PRESET_MAX_CHARS: Record<string, number> = {
   "browser.fetch_page": 1000,
   // calendar 已复合为单入口（action 分流）：create/find_free_slots 此前无预算（不截断），
   // 复合后整族共享「不截断」语义，仅 list_tasks 曾被压到 800 也一并放开，避免误伤创建回执。
-  "aip.list_my_state": 800,
   "agent.query_capabilities": 900,
   "search": 5000,
   "describe": 800,
@@ -256,14 +233,6 @@ const TOOL_RESULT_PRESET_MAX_CHARS: Record<string, number> = {
   "shared_browser.type": 300,
   "shared_browser.scroll": 300,
   "shared_browser.read_page": 5000,
-  // phone_call.* —— prepare 携带确认卡 cardMarker（~600 字符）须完整回传给模型原样转发；
-  // status/list/finish 返回会话快照/结果摘要，均为小体积结构化 JSON
-  "phone_call.prepare": 1800,
-  "phone_call.start": 700,
-  "phone_call.status": 1100,
-  "phone_call.finish": 1200,
-  "phone_call.list": 1000,
-  "phone_call.cancel": 400,
 };
 
 // strip_keys：只去掉纯元数据字段，保留 LLM 决策需要的字段。
@@ -290,7 +259,6 @@ const TOOL_RESULT_STRIP_KEYS: Record<string, string[]> = {
 const META_TOOL_NAMES = new Set<string>([
   "tool_discover",
   "agent.query_capabilities",
-  "aip.list_my_state",
 ]);
 
 /**
@@ -487,10 +455,6 @@ function resolveBaseToolExecutionTimeoutMs(registryToolName: string): number {
   // shared_browser.* 经 WS 桥转发到客户端浏览器执行（含往返 + 页面加载），超时须覆盖协调器 30s
   if (registryToolName === "shared_browser.navigate") return 45_000;
   if (registryToolName.startsWith("shared_browser.")) return 35_000;
-  // phone_call.start 须等手机桥 dial 回执（含手机端全屏二次确认，桥超时 45s），
-  // 外层须 ≥ 桥超时；通话本体绝不放进工具调用（start 立即返回 callId+状态）
-  if (registryToolName === "phone_call.start") return 60_000;
-  if (registryToolName.startsWith("phone_call.")) return 20_000;
   // travel.plan-itinerary（行程规划）：冷启动（缓存未命中）要跑地理编码 + 实时
   // POI 搜索，实测 20~57s（2026-10-12 贵阳轮：解析+取数 48.9s，总计 56.7s）。
   // 技能自身声明 `timeoutMs: 120_000`（travel-planning-skills.ts），现由
@@ -537,7 +501,6 @@ function resolveBaseToolExecutionTimeoutMs(registryToolName: string): number {
     "info.navigate_site": Number.parseInt(process.env.TOOL_TIMEOUT_NAVIGATE_MS ?? "20000", 10),
     "voice.speak": Number.parseInt(process.env.TOOL_TIMEOUT_VOICE_MS ?? "20000", 10),
     "voice.send_message": Number.parseInt(process.env.TOOL_TIMEOUT_VOICE_MS ?? "20000", 10),
-    "image.generate": Number.parseInt(process.env.TOOL_TIMEOUT_IMAGE_GEN_MS ?? "60000", 10),
   };
   const classMs = classTimeouts[registryToolName];
   if (Number.isFinite(classMs) && classMs > 0) {
@@ -629,7 +592,7 @@ export function isToolExecutionTimeoutError(err: unknown): err is ToolExecutionT
 /**
  * 超时残留执行守卫（阶段0-1 修复）。
  * 超时 race 返回后底层工具仍在跑（handler 无 AbortSignal 可取消），此时并发限制器
- * 的信号量已释放——browser./phone. 等单飞域若立刻放行下一个调用，会与
+ * 的信号量已释放——browser. 等单飞域若立刻放行下一个调用，会与
  * 残留执行并发，破坏互斥。守卫让后续同工具调用先等待残留落定（带上限，防真挂死
  * 永久阻塞）。key = 注册表工具名。
  */
@@ -953,7 +916,7 @@ export function prepareToolsForChatApi(tools: ChatCompletionTool[]): {
  * 检索族。建立失败不致命，下一轮正常轮次再建。
  *
  * 回滚：`AGENT_TOOL_FACE=union` 恢复旧的单调并集（行为等价于 2026-10-12 版本）。
- * 作用域：只有前台对话车道（main_chat*）走 lock；任务/计划车道每步工具面本就
+ * 作用域：只有前台对话面（main_chat*）走 lock；任务/计划每步工具面本就
  * 不同，冻结会直接切断多步执行，那里继续走并集。
  */
 export type SessionToolFaceMode = "lock" | "union";
@@ -964,7 +927,7 @@ export function resolveToolFaceMode(): SessionToolFaceMode {
   return raw === "union" || raw === "legacy" ? "union" : "lock";
 }
 
-/** lock 作用域：前台对话车道。任务面 stage 一律不走（见上方说明）。 */
+/** lock 作用域：前台对话面。任务面 stage 一律不走（见上方说明）。 */
 const TOOL_FACE_LOCK_STAGES: ReadonlySet<string> = new Set(["main_chat", "main_chat_tools"]);
 
 export function isToolFaceLockStage(stage: string | undefined): boolean {
@@ -1129,8 +1092,7 @@ function stabilizeToolOrderForSession(
 }
 
 // 强制工具路由（forced tool choice）统一收口到 gateway/forced-tool.ts：
-//   1. 显式电话请求 → phone_call_user
-//   2. 直接时间/日期/位置问题 → clock_get_current_time（对话面轻量档跳过）
+//   1. 直接时间/日期/位置问题 → clock_get_current_time（对话面轻量档跳过）
 //   3. 时效性事实查询 → search_web
 // 注：weather_get_local 已并入进程内延迟目录，由检索召回，不再强制路由。
 
@@ -1201,18 +1163,6 @@ export function setBodyChatTools(tools: ChatCompletionTool[]): void {
   _builtinToolsCache = null;
 }
 
-/**
- * Agent World 对话工具注入：AGENT_WORLD_SOCIAL_ENABLED（默认关闭）时仅注入
- * identity/注册/房间最小集（filterSocialChatTools 过滤 free_market/social/music
- * 社交经济域工具），开启时注入全量 AGENT_WORLD_CHAT_TOOLS，行为与现状一致。
- * 延迟求值：首次构建 builtin 工具集时读取 env（确保 .env 已加载完成）。
- */
-function getAgentWorldChatToolsForLlm(): ChatCompletionTool[] {
-  return isAgentWorldSocialEnabled()
-    ? AGENT_WORLD_CHAT_TOOLS
-    : filterSocialChatTools(AGENT_WORLD_CHAT_TOOLS);
-}
-
 export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
   if (_builtinToolsCache) return _builtinToolsCache;
   const capabilityModuleTools = _capabilityModuleDeps
@@ -1220,34 +1170,17 @@ export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
     : [];
   _builtinToolsCache = [
     ...[
-      ...getAgentWorldChatToolsForLlm(),
-      ...AIP_CHAT_TOOLS,
       ...INFO_WEB_CHAT_TOOLS,
       ...(OBS_PACK_ENABLED ? [OBS_RECALL_CHAT_TOOL] : []),
-      ...LIFE_ASSISTANT_CHAT_TOOLS,
-      ...AGENT_LINK_CHAT_TOOLS,
       ...CALENDAR_CHAT_TOOLS,
-      ...PHONE_CHAT_TOOLS,
       ...VOICE_CHAT_TOOLS,
       ...CLOCK_CHAT_TOOLS,
-      ...INTEREST_WATCH_CHAT_TOOLS,
-      ...LIFE_MANAGE_CHAT_TOOLS,
       ...AGENT_TASKS_CHAT_TOOLS,
-      ...PROACTIVITY_FEEDBACK_CHAT_TOOLS,
       ...AGENT_UPDATE_IDENTITY_CHAT_TOOL,
       ...AGENT_UPDATE_HOMEPAGE_CHAT_TOOL,
-      ...PROACTIVITY_CONFIRM_CHAT_TOOLS,
-      ...WATCH_TRACK_CHAT_TOOLS,
       ...PROFILE_QUERY_CHAT_TOOLS,
-      ...GEOFENCE_CHAT_TOOLS,
-      ...PLACE_CHAT_TOOLS,
-      ...GEO_CHAT_TOOLS,
       ...BILL_PARCEL_CHAT_TOOLS,
-      ...PARCEL_CHAT_TOOLS,
       ...AGENT_CAPABILITY_QUERY_CHAT_TOOLS,
-      ...DEVICE_CHAT_TOOLS,
-      ...getPhoneBridgeChatTools(),
-      ...MAIL_WATCH_CHAT_TOOLS,
       BROWSER_SESSION_LIST_CHAT_TOOL,
       ...capabilityModuleTools,
       ..._brainChatTools,
@@ -1256,14 +1189,13 @@ export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
       ..._mcpChatTools,
     ].filter((tool) => {
       const name = tool.type === "function" ? tool.function?.name ?? "" : "";
-      // 已被复合工具收编的细分入口不再暴露；agent_quick 属注册占位，一并隐藏。
+      // 已被复合工具收编的细分入口不再暴露。
       // 语音细分工具例外：必须让模型直接看到 voice.send_message（发气泡）与
       // voice.speak（无 UI 播报）的精确语义，否则「用语音说晚安」会漏填复合 action
       // 而落到默认 speak，表现为「工具调了但没有语音条」。
       return (
-        (!COMPOSITE_ABSORBED_TOOL_NAMES.has(name) ||
-          DIRECTLY_EXPOSED_COMPOSITE_TOOLS.has(name)) &&
-        name !== "world.open_registry.agent_quick"
+        !COMPOSITE_ABSORBED_TOOL_NAMES.has(name) ||
+        DIRECTLY_EXPOSED_COMPOSITE_TOOLS.has(name)
       );
     }),
     ...COMPOSITE_CHAT_TOOLS,
@@ -1446,7 +1378,6 @@ const INTERACTIVE_TOOL_PREFIXES = [
   "browser_task",
   "agent_browser",
   "code.",
-  "phone",
   "browser.",
 ];
 
@@ -1922,7 +1853,7 @@ export async function streamCompletionWithTools(
   // 会话中后期可见面单调上涨（20 → 48），token 与首字延迟随之线性增长。
   // 现在让 cap 对轮内增长同样生效：超限时摘掉「最久未转正 + 本轮未调用」的非常驻
   // 工具；常驻工具与桥永不淘汰（淘汰它们会让模型直接失去能力，比多付 token 更糟）。
-  const residentFaceNames = new Set<string>([...CHAT_LANE_CORE_NAMES, ...TASK_LANE_CORE_NAMES]);
+  const residentFaceNames = new Set<string>(RESIDENT_TOOL_NAMES);
   const promotedOrder: string[] = [];
   const calledThisTurn = new Set<string>();
   /** tool_invoke 的改派目标（按 callId）：反馈/历史分要记在真正执行的工具上。 */
@@ -2056,17 +1987,12 @@ export async function streamCompletionWithTools(
   // L3 错误即检索的语料：用稳定 searchable 源（跨轮签名稳定 → BM25 catalog 缓存友好）
   const recallCorpus = handoffFilteredSourceTools ?? mergedRegistryTools;
   // L5 观测（2026-10-09 五层根修）：本轮召回链注入可见集的工具名（可见集 −
-  // 静态 Core − 桥）——离线对账「预载转化率 / 晋升转化率」的基准集合。
-  // 2026-10-10 ③：task 车道口径补上 router-first 轻量常驻（TASK_LANE_ROUTER_
-  // FIRST_LIGHT_NAMES）——它们是确定性常驻设施，不是召回链注入，混进基准集合
-  // 会稀释预载/晋升转化率（calendar.create 等常驻工具恒"注入恒不调"，假阴性）。
-  const laneCoreSet = new Set(
-    (options?.audit?.stage ?? "").startsWith("task_plane")
-      ? [...TASK_LANE_CORE_NAMES, ...TASK_LANE_ROUTER_FIRST_LIGHT_NAMES]
-      : CHAT_LANE_CORE_NAMES,
-  );
+  // 常驻面 − 桥）——离线对账「预载转化率 / 晋升转化率」的基准集合。
+  // 车道架构拆除后（2026-12-14）常驻面统一，calendar 等轻量常驻已在
+  // RESIDENT_TOOL_NAMES 内，不再单独豁免。
+  const residentCoreSet = new Set(RESIDENT_TOOL_NAMES);
   const recallInjectedNames = [...visibleAtStart]
-    .filter((n) => !laneCoreSet.has(n) && !isToolFaceMetaName(n))
+    .filter((n) => !residentCoreSet.has(n) && !isToolFaceMetaName(n))
     .sort();
   const staticToolArch = isStaticToolArchEnabled();
   // ── 轮级 trace 收集（[turn-trace] 一行 JSON，见 turn-trace.ts）──
@@ -2123,16 +2049,16 @@ export async function streamCompletionWithTools(
   // 规划引导：Plan-and-Execute 要求模型在单次回复里一次性规划全部工具调用，
   // 减少串行波次（每多一波 = 多一次带 schema 的全量历史重发）。
   // 只在有工具可调时注入，纯对话场景不注入。
-  // router-first 车道（可见集=桥+轻量常驻+定向保底族，业务主力在延迟目录）追加
-  // 两步走引导：先 discover 后 call。口径收口在 lane-tool-sets.isRouterFirstLaneTurn
+  // deferred-primary 轮（可见集=桥+轻量常驻+定向保底族，业务主力在延迟目录）追加
+  // 两步走引导：先 discover 后 call。口径收口在 tool-exposure-sets.isDeferredPrimaryTurn
   // （轻量常驻子集/桥不计入），单点定义防漂移。
-  const routerFirstLane = isRouterFirstLaneTurn(toolSearchPrepared);
+  const deferredPrimaryTurn = isDeferredPrimaryTurn(toolSearchPrepared);
 
   // 域卡（2026-10-01 S1 → 2026-10-22 迁出）：目录已并入 **system 段**
   // （见 abstract-chat-provider 的 domainCardsForTurn 注入点）。原因：挂在这里
   // 是一条轮内 system 消息，位置每轮后移，隐式前缀缓存永远命中不了，等于每轮
   // 全价重发 8.2k 字符；system 段是会话级冻结的，字节稳定才可命中。
-  // 这里只保留「工具调用原则」（短、且随车道/任务面变化，无法冻结）。
+  // 这里只保留「工具调用原则」（短、且随对话面/任务面变化，无法冻结）。
   if (stableApiTools.length > 0) {
     // 任务面用全量 Plan-and-Execute 研究纪律；对话面瘦身（2026-10-06 治啰嗦 P2-7）：
     // 闲聊/轻查询轮用不到「一次性并行规划/换角度补搜/code.run 分段读」三条例，
@@ -2157,7 +2083,7 @@ export async function streamCompletionWithTools(
         role: "system",
         content:
           "工具调用原则：\n" +
-          (routerFirstLane
+          (deferredPrimaryTurn
             ? "0. 本轮业务工具大部分在延迟目录中（可见的常驻工具可直接按名调用）：先用 tool_discover({domain:\"域名\"}) 按上方【能力域目录】拉取该域参数 schema（或 tool_discover({query}) 做语义检索），然后**不在本轮工具列表里的用 tool_invoke({name, arguments}) 调用**（已在列表里的直接调用即可）。发现和执行加起来也在总波次预算内，别一次 discover 完就收尾。\n"
             : "") +
           planAndExecuteRules +
@@ -2418,13 +2344,17 @@ export async function streamCompletionWithTools(
           logPrefix: "[openai-tool-loop]",
         },
       );
-      const requestMessages = options?.requestSystemMessages
+      let requestMessages = options?.requestSystemMessages
         ? applyPromptCacheMessages(
             sanitizedMessages,
             options.requestSystemMessages,
             options.tailDynamicContext,
           )
         : sanitizedMessages;
+      // 请求层图片守卫（2026-12-14 根修）：存量会话历史里可能已存着超过 8192px
+      // 的图（入站旧校验只查字节数），它会让本波请求直接 400「image too large」，
+      // 整轮降级成 agent 回「没见着正文/接收不到」。发出前就地归一化，不动落盘数据。
+      requestMessages = await guardImagePartsForModel(requestMessages);
       headFps = fingerprintRequestHead({ tools: stableApiTools, messages: requestMessages });
       // 前缀分叉定位（PREFIX_DEBUG=1 开启，默认关）：与**本进程内上一次请求**
       // 逐条比对，直接报出「第几条消息开始不一样」。
@@ -2834,7 +2764,7 @@ export async function streamCompletionWithTools(
           const best = matches.find((m) => m.score >= REQUEST_CARD_MIN_SCORE);
           if (best) {
             // 高危拦截（2026-09-19 P1-1）：资金/外发类工具不因请求卡自动转正进
-            // chat 车道——引导模型走 background_task（action=start）派发后台（人工审批兜底），
+            // 对话面——引导模型走 background_task（action=start）派发后台（人工审批兜底），
             // 防弱模型一句 <tool_request> 就把支付工具拉进可见集直接调用。
             const stage = options?.audit?.stage ?? "";
             if (stage.startsWith("main_chat") && isHighRiskToolName(best.name)) {
@@ -3343,12 +3273,12 @@ export async function streamCompletionWithTools(
 
         let exec: ToolExecOutcome;
 
-        // 单次执行尝试：重型工具经并发限制器（code.run / image.generate / voice.* 等），
+        // 单次执行尝试：重型工具经并发限制器（code.run / voice.* 等），
         // 限流等待不占超时预算：只有 acquire 成功后才开始 Promise.race 计时。
         // 阶段0-1 修复：超时 timer 落定即清（此前每次调用泄漏一个 timer，输掉 race 的
         // promise 在工具结束后 reject 变成 unhandled rejection）；超时后底层工具仍在跑，
         // 信号量已随 race 落定而释放 → 登记残留守卫，同工具的后续调用先等它落定再进
-        // 限制器，修复 browser./phone. 单飞域的互斥破坏。
+        // 限制器，修复 browser. 单飞域的互斥破坏。
         // 2026-09-19 增强：超时落定同时 abort 单次调用信号并透传给 handler——
         // 子进程/HTTP 类工具可提前退出，不再"不等待但继续占着真实设备"。
         const attemptExec = async (): Promise<ToolExecOutcome> => {

@@ -40,23 +40,23 @@ test("governor: 每日总量按档位分配，用户提醒豁免，黏人无上�
   assert.equal(gov("clingy").agentBudgetOf("u1"), Number.POSITIVE_INFINITY);
 
   const normal = gov("normal");
-  const t = at(0);
   for (let i = 0; i < 10; i++) {
+    const t = at(i * 30);
     assert.equal(normal.canDeliverAgentMessage("u1", "medium", { now: t }).allowed, true);
     normal.recordAgentMessage("u1", t);
   }
-  const blocked = normal.canDeliverAgentMessage("u1", "low", { now: t });
+  const blocked = normal.canDeliverAgentMessage("u1", "low", { now: at(10 * 30) });
   assert.equal(blocked.allowed, false);
   assert.match(blocked.reason, /agent_daily_cap\(10\/10/);
 
   // 用户自己设的提醒/闹钟不吃这个额度
-  const essential = normal.canDeliverAgentMessage("u1", "high", { essential: true, now: t });
+  const essential = normal.canDeliverAgentMessage("u1", "high", { essential: true, now: at(10 * 30) });
   assert.equal(essential.allowed, true);
 
   // 黏人不设上限
   const clingy = gov("clingy");
-  for (let i = 0; i < 200; i++) clingy.recordAgentMessage("u1", t);
-  assert.equal(clingy.canDeliverAgentMessage("u1", "low", { now: t }).allowed, true);
+  for (let i = 0; i < 200; i++) clingy.recordAgentMessage("u1", at(i * 10));
+  assert.equal(clingy.canDeliverAgentMessage("u1", "low", { now: at(200 * 10) }).allowed, true);
 
   // 跨天重置
   assert.equal(normal.agentCountOf("u1", at(24 * 60 + 1)), 0);

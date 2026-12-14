@@ -7,7 +7,7 @@
 //
 // 设计纪律：
 //  - **不绕预算闸**：所有派发一律走 GoalPlanner.launchTask（装配层已内嵌
-//    PROACTIVITY_GOAL_DAILY_BUDGET / 轻步骤车道 / token 审计三道护栏），
+//    PROACTIVITY_GOAL_DAILY_BUDGET / 轻步骤通道 / token 审计三道护栏），
 //    GoalRunner 本身不做任何 token 花费决策。
 //  - **零 LLM 决策**：本模块只做"该不该现在推一步"的确定性判定（间隔闸/静默时段/
 //    进行中不退避/终态跳过）；真正的执行是 GoalPlanner → 后台任务面（那里才有 LLM）。

@@ -206,8 +206,8 @@ function priorPhraseTokens(entry: DeferredToolEntry): Array<{ tokens: string[]; 
  *
  * 为什么独立于 BM25 命中集：applyIntentPrior 只重排 BM25 命中——描述文本与
  * query 零词面重叠的工具连被加分的资格都没有（实测「到家的时候提醒我拿快递」
- * geofence.create raw/先验双 top-1 却被 calendar 假强域整族顶掉；「盯话题」
- * interest.manage 被 voice 族顶掉；「买什么耳机性价比高」shopping.suggest 连
+ * 围栏工具 raw/先验双 top-1 却被 calendar 假强域整族顶掉；「盯话题」
+ * 兴趣管理工具被 voice 族顶掉；「买什么耳机性价比高」购物建议连
  * BM25 前十都不进）。别名/例句命中本身就是意图证据，不该依赖描述词面。
  * 为什么 IDF 加权：无区分度加重叠计数会被通词击穿（「什么」出现在所有疑问句，
  * calendar.list_tasks 的「有什么安排」对任意「有什么X」query 泄漏）——IDF 让

@@ -2,7 +2,7 @@
  * 预载负反馈（2026-10-10 L5 数据回流）：「预载了但没被调」的工具自动退出预载。
  *
  * 数据源（同进程闭环，不解析日志）：注入侧在 buildDomainPreloadTools 出口记录
- * 本轮实际预载名；执行侧在 ToolContextFactory.execute（全车道工具执行唯一咽喉）
+ * 本轮实际预载名；执行侧在 ToolContextFactory.execute（全链路工具执行唯一咽喉）
  * 记录真实成功调用。两侧都是确定性锚点，无采样误差。
  *
  * 机理：某工具累计预载 ≥ DEWEIGHT_INJECTION_THRESHOLD 次且期间零真实成功执行

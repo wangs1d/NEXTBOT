@@ -21,7 +21,9 @@ export type VisionWireInput = {
  */
 export function sanitizeVisionFramesFromWire(frames: VisionWireInput[] | undefined): VisionFrame[] | undefined {
   if (!frames?.length) return undefined;
-  const maxFrames = Math.min(16, envInt("AGENT_VISION_MAX_FRAMES", 4));
+  // 2026-12-14：默认放宽到硬上限 16（手机端多选照片不再限 4 张），
+  // 仍可用 AGENT_VISION_MAX_FRAMES 下调。
+  const maxFrames = Math.min(16, envInt("AGENT_VISION_MAX_FRAMES", 16));
   const maxBytes = Math.min(12 * 1024 * 1024, envInt("AGENT_VISION_MAX_BYTES_PER_FRAME", 4 * 1024 * 1024));
   if (frames.length > maxFrames) {
     throw new Error(`VISION_TOO_MANY_FRAMES: 最多 ${maxFrames} 帧`);

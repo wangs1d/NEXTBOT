@@ -33,7 +33,7 @@ const API_KEY = process.env[arg("api-key-env", "OPENAI_API_KEY")] || "";
 const { getBuiltinAgentChatTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
 const { streamCompletionWithTools, selectForegroundCapabilityToolAdditions } = await import("../src/external-model/openai-compatible-tool-loop.js");
 const { resolveChatToolPlanForStream } = await import("../src/external-model/resolve-chat-tools.js");
-const { buildLaneCoreTools, toolsMatchingCapabilityBeam } = await import("../src/external-model/lane-tool-sets.js");
+const { buildResidentTools, toolsMatchingCapabilityBeam } = await import("../src/external-model/tool-exposure-sets.js");
 const { ToolRegistry } = await import("../src/tools/tool-registry.js");
 const { recordTurnTrace, summarizeTurnTraces } = await import("../src/external-model/turn-trace.js");
 import type { TurnTraceRecord } from "../src/external-model/turn-trace.js";
@@ -110,11 +110,11 @@ console.info = (...args: unknown[]) => {
 const chatPlanStatic = () =>
   resolveChatToolPlanForStream(undefined, {
     toolExposureProfile: "explicit",
-    chatToolsBuiltin: buildLaneCoreTools("chat", corpus),
+    chatToolsBuiltin: buildResidentTools(corpus),
     chatToolsExtra: corpus,
   } as any);
 function taskPlanStatic(capabilities?: string[]) {
-  const core = buildLaneCoreTools("task", corpus);
+  const core = buildResidentTools(corpus);
   const coreNames = new Set(core.map((t: any) => t.function?.name));
   const beam = toolsMatchingCapabilityBeam(corpus, capabilities).filter(
     (t: any) => !coreNames.has(t.function?.name),

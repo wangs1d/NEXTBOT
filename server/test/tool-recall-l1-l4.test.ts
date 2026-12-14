@@ -18,12 +18,9 @@ import test from "node:test";
 const { getBuiltinAgentChatTools } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
 );
-const laneSets = await import("../src/external-model/lane-tool-sets.js");
+const laneSets = await import("../src/external-model/tool-exposure-sets.js");
 const promotion = await import("../src/tools/tool-search/tool-promotion.js");
 const turnTrace = await import("../src/external-model/turn-trace.js");
-const { MEDIA_MUSIC_CHAT_TOOLS } = await import(
-  "../src/tools/capability-modules/media-music/chat-tools.js"
-);
 const { MEMORY_GOVERNANCE_CHAT_TOOLS } = await import(
   "../src/tools/capability-modules/memory-governance/chat-tools.js"
 );
@@ -42,7 +39,6 @@ function fn(name: string, description = name): ChatCompletionTool {
 
 const corpus: ChatCompletionTool[] = [
   ...getBuiltinAgentChatTools(),
-  ...MEDIA_MUSIC_CHAT_TOOLS,
   ...MEMORY_GOVERNANCE_CHAT_TOOLS,
 ];
 // travel 族用生产真实描述（与 tool-recall-benchmark.ts 同源）：合成薄描述会让
@@ -83,7 +79,7 @@ test("L1 多域：主域强信号 + 子句切分（长多意图 query 整句投�
   // 天气子句由 Core 常驻覆盖（复合工具面后天气收进 web_search(action=weather)，
   // 结构上单工具域凑不满 3 票——多域注入解决的是非 Core 域的覆盖）
   assert.ok(
-    laneSets.CHAT_LANE_CORE_NAMES.includes("web_search"),
+    laneSets.RESIDENT_TOOL_NAMES.includes("web_search"),
     "web_search 应为 Core 常驻（天气分支随其常驻）",
   );
 });
@@ -109,28 +105,11 @@ test("L1 兜底噪声闸：纯寒暄零注入（错误预载比不预载更糟�
 });
 
 // ── L1：点信号通道（BM25 top-K；不再按意图别名直取） ──
+// 注：geofence / shopping.suggest 点信号用例随 2026-12-14 工具整族删除一并移除。
 
-test("L1 点信号：BM25 命中先于域族注入，不被假强域整族顶掉（到家提醒→geofence）", () => {
-  // 「到家的时候提醒我拿快递」：calendar 可能凑成假强域，但 geofence 是 BM25 点信号——
-  // 域通道（面信号）不得吞掉点信号。点信号现在完全由检索算法产生，不含意图规则。
-  const names = laneSets
-    .buildDomainPreloadTools("到家的时候提醒我拿快递", corpus)
-    .map(toolName);
-  assert.ok(
-    names.includes("geofence"),
-    `点信号应注入 geofence: ${names.join(",")}`,
-  );
-});
-
-test("L1 点信号：别名/例句只作检索文本，经 BM25 命中后注入", () => {
-  const cases: Array<[string, string]> = [
-    ["帮我一直盯着这个话题有新消息就告诉我", "interest.manage"],
-    ["双十一买什么耳机性价比高帮我看看", "shopping.suggest"],
-  ];
-  for (const [query, expected] of cases) {
-    const names = laneSets.buildDomainPreloadTools(query, corpus).map(toolName);
-    assert.ok(names.includes(expected), `"${query}" 应注入 ${expected}: ${names.join(",")}`);
-  }
+test("L1 点信号：纯寒暄不触发点信号注入", () => {
+  const names = laneSets.buildDomainPreloadTools("随便聊聊", corpus).map(toolName);
+  assert.ok(!names.includes("calendar"), `不应注入点信号: ${names.join(",")}`);
 });
 
 test("L1 点信号通词闸：IDF 加权 + 证据去重，通词堆不出意图", async () => {
@@ -307,10 +286,10 @@ test("L5 指标：幻觉转正率 + 注入转化率计算口径", () => {
 
 // ── ②：task 车道 router-first 轻量常驻（2026-10-10） ──
 test("② 轻量常驻：清单工具从真实语料全量解析，顺序=清单，schema 瘦身", () => {
-  const light = laneSets.buildTaskLaneRouterFirstLightTools(corpus);
+  const light = laneSets.buildResidentSlimTools(corpus);
   const names = light.map(toolName);
-  assert.deepEqual(names, [...laneSets.TASK_LANE_ROUTER_FIRST_LIGHT_NAMES]);
-  // 与预载同款瘦身：description 首句压到 ≤120 字符（profile.update 原描述远超）；
+  assert.deepEqual(names, [...laneSets.RESIDENT_SLIM_NAMES]);
+  // 与预载同款瘦身：description 首句压到 ≤120 字符；
   // 复合工具的动作清单作为第二行保留（分支语义是"能不能用"的前提，不计入首句上限）。
   for (const t of light) {
     const desc = t.type === "function" ? (t.function?.description ?? "") : "";
@@ -319,19 +298,15 @@ test("② 轻量常驻：清单工具从真实语料全量解析，顺序=清单
   }
 });
 
-test("② 三条实证 miss 补齐：提醒/回复/记一下 在 router-first 可见集（轻量 ∪ 预载）", () => {
-  // 短口语动作的 BM25 词面召回天然弱（「提醒/回复/记」跨域通词被 IDF 闸杀），
-  // 三条 query 的期望工具均由轻量常驻兜底，不再赌词面
-  const light = new Set(laneSets.buildTaskLaneRouterFirstLightTools(corpus).map(toolName));
-  const CASES: Array<[string, string]> = [
-    ["明早八点提醒我交周报", "calendar"],
-    ["帮我记一下，我女儿叫小雨今年三岁", "profile.update"],
-  ];
-  for (const [query, expected] of CASES) {
-    const preload = laneSets.buildDomainPreloadTools(query, corpus, light).map(toolName);
-    const visible = new Set([...light, ...preload]);
-    assert.ok(visible.has(expected), `"${query}" → ${expected} 应可见，实际: ${[...visible].join(",")}`);
-  }
+test("② 短口语提醒仍由轻量常驻兜底；画像记忆不再暴露为对话工具", () => {
+  // 提醒这类动作由轻量常驻兜底；“记一下”改由后台记忆管线处理，不能再召回 profile.update。
+  const light = new Set(laneSets.buildResidentSlimTools(corpus).map(toolName));
+  const reminderPreload = laneSets.buildDomainPreloadTools("明早八点提醒我交周报", corpus, light).map(toolName);
+  assert.ok(new Set([...light, ...reminderPreload]).has("calendar"));
+
+  const memoryPreload = laneSets.buildDomainPreloadTools("帮我记一下，我女儿叫小雨今年三岁", corpus, light).map(toolName);
+  assert.ok(!light.has("profile.update"));
+  assert.ok(!memoryPreload.includes("profile.update"));
 });
 
 test("② router-first 判定收口：轻量常驻/桥不稀释「主力在目录」语义", () => {
@@ -341,10 +316,10 @@ test("② router-first 判定收口：轻量常驻/桥不稀释「主力在目�
     deferredToolCount: 100,
     visibleTools: [...bridge, ...names].map((n) => fn(n)),
   });
-  const light = laneSets.buildTaskLaneRouterFirstLightTools(corpus).map(toolName);
+  const light = laneSets.buildResidentSlimTools(corpus).map(toolName);
   // 轻量 7 + 桥 1 + travel 保底族 4 = 12 可见 → 业务 4 ≤ 6，仍判 router-first
   assert.equal(
-    laneSets.isRouterFirstLaneTurn(
+    laneSets.isDeferredPrimaryTurn(
       mk([...light, "travel.plan-itinerary", "travel.search-poi", "travel.destination-info", "travel.compute-route"]),
     ),
     true,
@@ -352,10 +327,10 @@ test("② router-first 判定收口：轻量常驻/桥不稀释「主力在目�
   );
   // chat 车道规模（Core 20+ 常驻）→ 非 router-first
   const chatScale = [...light, ...Array.from({ length: 20 }, (_, i) => `x.tool_${i}`)];
-  assert.equal(laneSets.isRouterFirstLaneTurn(mk(chatScale)), false);
+  assert.equal(laneSets.isDeferredPrimaryTurn(mk(chatScale)), false);
   // 目录未激活 → false
   assert.equal(
-    laneSets.isRouterFirstLaneTurn({ toolSearchActive: false, deferredToolCount: 0, visibleTools: [] }),
+    laneSets.isDeferredPrimaryTurn({ toolSearchActive: false, deferredToolCount: 0, visibleTools: [] }),
     false,
   );
 });

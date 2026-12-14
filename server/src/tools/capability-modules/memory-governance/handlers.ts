@@ -191,9 +191,8 @@ const PROFILE_SENSITIVE_RE =
   /病史|疾病|病症|确诊|用药|抑郁|焦虑|心理咨询|怀孕|流产|性|恋爱|出轨|离婚|分手|吵架|收入|工资|存款|负债|欠款|贷款|借[款钱]|身份证|护照|体检|遗传/;
 
 /**
- * profile.update（2026-09-29 P0-2「说话算话的记」）：agent 在对话中自编辑
- * 用户画像——确定性落位复用聚合器的 applyProfileOps/verifyProfileOps，
- * 写后同步行新鲜度 sidecar。敏感类目未确认即拒绝（needConfirmation）。
+ * Legacy profile.update handler（仅供迁移/内部兼容）：
+ * 用户画像写入已经迁移到后台记忆管线，不能作为对话工具注册。
  */
 export function createProfileUpdateHandler(_deps: MemoryGovernanceModuleDeps): ToolHandler {
   return async (input: Record<string, unknown>, context: ToolContext) => {
@@ -297,6 +296,5 @@ export function registerMemoryGovernanceTools(registry: ToolRegistry, deps: Memo
   registry.register("memory.forget", createForgetHandler(deps));
   registry.register("activity.timeline", createTimelineHandler(deps));
   registry.register("memory.recall", createRecallHandler(deps));
-  registry.register("profile.update", createProfileUpdateHandler(deps));
   registry.register("memory.invalidate", createInvalidateHandler(deps));
 }

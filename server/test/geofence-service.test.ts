@@ -7,7 +7,6 @@
  *   3. 首报建基线不触发（用户创建围栏时人已在栏内不应立刻触发）
  *   4. 同方向防抖冷却（边界抖动不刷事件）
  *   5. 状态持久化：重开库后 inside/outside 基线仍在，不重复触发
- *   6. geofence.* 工具（ToolRegistry round trip：create/list/delete）
  *
  * 测试封闭：临时 SQLite、注入时钟，无外部依赖。
  */
@@ -26,8 +25,6 @@ import {
 } from "../src/services/geofence-service.js";
 import { haversineMeters } from "../src/services/geo-utils.js";
 import { wgs84ToGcj02 } from "../src/services/reverse-geocode-service.js";
-import { GEOFENCE_CHAT_TOOLS, registerGeofenceTools } from "../src/tools/geofence-tools.js";
-import { ToolRegistry } from "../src/tools/tool-registry.js";
 
 const BASE_AT = Date.parse("2026-09-04T10:00:00Z");
 const HOME = { latitude: 39.9000, longitude: 116.4000 };
@@ -264,60 +261,6 @@ test("enabled=false 的围栏不参与判定；delete 后状态清理", async ()
     assert.equal(svc.delete("u1", fenceId), true);
     assert.equal(svc.delete("u1", fenceId), false);
     assert.equal(svc.list("u1").length, 0);
-  });
-});
-
-test("geofence.* 工具：create/list/delete round trip", async () => {
-  await withGeofence(async ({ svc, dbPath }) => {
-    void dbPath;
-    const registry = new ToolRegistry();
-    registerGeofenceTools(registry, { service: svc });
-    // 工具 schema 并入 LLM 清单的形态校验
-    assert.deepEqual(
-      GEOFENCE_CHAT_TOOLS.map((t) => t.function.name),
-      ["geofence"],
-    );
-
-    const ctx = { sessionId: "u1", userId: "u1" };
-    // 2026-11-18：create 必须声明坐标系（否则坐标可能整体偏移 50~500m）
-    const missingDatum = (await registry.execute(
-      "geofence",
-      { ...validInput(), action: "create" },
-      ctx,
-    )) as { result: { ok: boolean; error: string } };
-    assert.equal(missingDatum.result.ok, false);
-    assert.match(String(missingDatum.result.error), /coordSystem/);
-
-    const createdRes = (await registry.execute(
-      "geofence",
-      { ...validInput(), action: "create", coordSystem: "wgs84" },
-      ctx,
-    )) as {
-      ok: boolean;
-      result: { ok: boolean; geofence: { id: string; name: string } };
-    };
-    assert.equal(createdRes.ok, true);
-    assert.equal(createdRes.result.ok, true);
-    assert.equal(createdRes.result.geofence.name, "家");
-
-    const bad = (await registry.execute("geofence", { ...validInput({ latitude: 999 }), action: "create" }, ctx)) as {
-      ok: boolean;
-      result: { ok: boolean; error: string };
-    };
-    assert.equal(bad.ok, true);
-    assert.equal(bad.result.ok, false);
-
-    const listed = (await registry.execute("geofence", { action: "list" }, ctx)) as {
-      result: { count: number };
-    };
-    assert.equal(listed.result.count, 1);
-
-    const removed = (await registry.execute(
-      "geofence",
-      { action: "delete", id: createdRes.result.geofence.id },
-      ctx,
-    )) as { result: { ok: boolean } };
-    assert.equal(removed.result.ok, true);
   });
 });
 

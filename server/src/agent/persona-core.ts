@@ -1,5 +1,5 @@
 /**
- * 人格动态层（mood）：每轮按关系档 + 情绪向量 + 车道只解析一个 mood 段，沉动态层。
+ * 人格动态层（mood）：每轮按关系档 + 情绪向量 + 轮面只解析一个 mood 段，沉动态层。
  * 静态人格正文只有一个来源——agent/SOUL.md（见 soul-store.buildPersonaPrompt）。
  * 这里不再产出任何规则行：引导交给模型本身，程序层只做每轮一次的状态切换。
  */
@@ -63,7 +63,7 @@ export function resolvePersonaMood(input: PersonaMoodInput): PersonaMood {
  *
  * 旧版每档都是一条写作指令（「默认带一点吐槽」「零调侃，直接办」）——与 SOUL.md
  * 的说话风格直接打架，且任务面强制 serious 把所有工具轮压成机器人腔。
- * 现在只报**语境事实**（车道/对方情绪/是否被调侃），怎么回应由 soul + 模型自己定。
+ * 现在只报**语境事实**（轮面/对方情绪/是否被调侃），怎么回应由 soul + 模型自己定。
  */
 const MOOD_BLOCKS: Record<PersonaMood, string> = {
   base: "【状态】这轮是普通闲聊。",

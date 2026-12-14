@@ -2,7 +2,7 @@
  * 快递卡构建器（2026-12-13）：`cardType = parcel_tracking`。
  *
  * 三个出口共用这一份：
- *   1. 模型工具 parcel.track / parcel.list 的结果卡（对话里的卡）；
+ *   1. 单号查询/列表的结果卡（对话里的卡）；
  *   2. 主动推送（ProactiveProposal.card → done 帧里的 pushedCards → 手机端卡片）；
  *   3. 动态页「快递/物流」页（直接用同一批字段，不经卡）。
  *
@@ -193,7 +193,7 @@ export function buildParcelTrackingCardFromView(
   };
 }
 
-/** 多个运单：一张卡承载列表（parcel.list 工具卡），首张可带时间轴 */
+/** 多个运单：一张卡承载列表，首张可带时间轴 */
 export function buildParcelTrackingCards(
   records: readonly ParcelTrackingRecord[],
   opts: BuildParcelCardOptions & { views?: ParcelTrackedView[] } = {},

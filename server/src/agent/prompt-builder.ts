@@ -1,5 +1,3 @@
-import { buildUserAgentToolSystemSuffix } from "@nextbot/agent-world";
-import { isAgentWorldSocialEnabled } from "../config/env.js";
 import {
   appendAgentAccessModeSystemSuffix,
   type AgentAccessMode,
@@ -21,7 +19,6 @@ import { assembleLayeredSections, GLOBAL_MEMORY_RULE } from "./prompt-assembler.
 export const AGENT_TOOL_SYSTEM_SUFFIX_MARKER = "【工具说明】";
 export const CLOCK_TOOL_SYSTEM_SUFFIX_MARKER = "【时钟与位置】";
 export const WEB_SEARCH_SYSTEM_SUFFIX_MARKER = "【联网检索】";
-export const PHONE_CALL_SYSTEM_SUFFIX_MARKER = "【语音通知与电话通话";
 export const TRUTHFULNESS_SYSTEM_SUFFIX_MARKER = "【事实可靠性】";
 
 // 2026-11-18 根修：从「按领域列哪些信息要查」改为**断言-凭证不变量**。
@@ -44,15 +41,11 @@ const CLOCK_TOOL_SYSTEM_SUFFIX =
 // 要搜（永远列不全），而是要求凡要落笔具体属性就必须有本轮回执。领域清单只留
 // 天气这类有专用工具的反例。
 const WEB_SEARCH_SYSTEM_SUFFIX =
-  "\n\n【联网检索】要落笔具体事实时，先分清是查到的还是记忆里的；记忆里的不算，先调 search_web（查询词按意图写全，可带年月或「最新」），再按结果作答并注明日期。回执只是素材：自己整合，不罗列来源和网址。没搜的轮次就是聊天，说完就停。搜不到时可凭常识答，但先说这不是实时信息。天气走 weather.*。";
+  "\n\n【联网检索】要落笔具体事实时，先分清是查到的还是记忆里的；记忆里的不算，先调 search_web（查询词按意图写全，可带年月或「最新」），再按结果作答并注明日期。回执只是素材：自己整合，不罗列来源和网址。没搜的轮次就是聊天，说完就停。搜不到时可凭常识答，但先说这不是实时信息。天气走 search_web（action=weather）。";
 
-const PHONE_CALL_SYSTEM_SUFFIX =
-  "\n\n【语音通知与电话通话 · 静默触达】调用时直接执行，禁止在回复中提前告知或重复承诺。\n\n"
-  + "三套能力：\n"
-  + "1. voice（action=speak，播报）: 用户说「读一下」「念给我听」→ 单向 TTS 即时播，无 UI。\n"
-  + "2. voice（action=message，语音条）: 需要语音气泡时用——用户说「发语音」「用语音回复」，或长文本、聊天语境适合语音时直接用，落地为可重播语音气泡。\n"
-  + "3. phone（action=call，电话通话）: 用户说「给我打电话」→ 振铃-接通-TTS。参数 spokenMessage 填要说的话，ringStyle 默认 peer（reminder 为闹钟式）。\n\n"
-  + "【禁止】回复中提前告知或复述「马上打过去」「现在给你打」等；phone action=call 一轮只调一次，多次无效。语音条本身就是那一轮的回复：发完不要再输出同样内容的文字。";
+// 2026-12-14：电话 / 语音触达 prompt（PHONE_CALL_SYSTEM_SUFFIX）已撤下——功能未上线。
+// 该后缀此前已无调用方（appendAgentToolCallingSystemSuffix 未被引用）；此处连同常量一并删除，
+// 避免日后误启用。恢复时从 git 取回本段即可。
 
 /** 生活管家能力清单（能力描述区）：给 LLM 一份口语化的日常代办范围，减少"只口头建议不动手"。 */
 export const LIFE_STEWARD_SYSTEM_SUFFIX_MARKER = "【生活管家】";
@@ -65,7 +58,7 @@ export const LIFE_STEWARD_SYSTEM_SUFFIX_MARKER = "【生活管家】";
  *   让两类对话模式下这些需求都能"想到 + 找到工具 + 直接办"。
  */
 const LIFE_STEWARD_SYSTEM_SUFFIX =
-  "\n\n【生活管家】你可以帮用户：查天气、点外卖、支付缴费、看热搜、明晚睡前有明日速览、记账提醒；这类需求直接调工具去办，别只口头建议。";
+  "\n\n【生活管家】你可以帮用户：查天气、点外卖、支付缴费、看热搜、记账提醒；这类需求直接调工具去办，别只口头建议。";
 
 /**
  * 在启用 function calling / 工具环时，向 system 内容追加 Agent World 工具指引（已包含则跳过）。
@@ -242,20 +235,14 @@ export function finalizeChatSystemPrompt(
 
 export function appendAgentToolCallingSystemSuffix(systemContent: string): string {
   let out = systemContent;
-  if (!out.includes(AGENT_TOOL_SYSTEM_SUFFIX_MARKER)) {
-    // Agent World 说明按社交开关组装（默认关）：省略被 filterSocialChatTools
-    // 过滤掉的 free_market/social/music 三行文案，避免教模型调用不存在的工具。
-    out += buildUserAgentToolSystemSuffix(isAgentWorldSocialEnabled());
-  }
+  // 2026-12-14：Agent World 指引随 world / 社交工具一起下线，不再追加世界说明。
   if (!out.includes(CLOCK_TOOL_SYSTEM_SUFFIX_MARKER)) {
     out += CLOCK_TOOL_SYSTEM_SUFFIX;
   }
   if (!out.includes(WEB_SEARCH_SYSTEM_SUFFIX_MARKER)) {
     out += WEB_SEARCH_SYSTEM_SUFFIX;
   }
-  if (!out.includes(PHONE_CALL_SYSTEM_SUFFIX_MARKER)) {
-    out += PHONE_CALL_SYSTEM_SUFFIX;
-  }
+  // 2026-12-14：电话 / 语音触达后缀已撤下（功能未上线）。
   // 生活管家能力清单：追加在工具描述后缀族末尾（fast/complex 两模式共享，
   // 仅在启用工具时注入；minimal/suppressRuntimeSuffixes 路径不追加，保持极致精简）
   if (!out.includes(LIFE_STEWARD_SYSTEM_SUFFIX_MARKER)) {

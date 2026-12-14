@@ -203,7 +203,8 @@ export class FrequencyGovernor {
     opts?: { essential?: boolean; now?: Date },
   ): FrequencyVerdict {
     if (opts?.essential) return { allowed: true, reason: "essential" };
-    const state = this.stateOf(actorId, opts?.now ?? this.nowFn());
+    const now = opts?.now ?? this.nowFn();
+    const state = this.stateOf(actorId, now);
     const budget = this.agentBudgetOf(actorId);
     if (state.agentCount >= budget) {
       const tier = this.tierOf?.(actorId) ?? "normal";
@@ -211,6 +212,10 @@ export class FrequencyGovernor {
         allowed: false,
         reason: `agent_daily_cap(${state.agentCount}/${budget},${importance},tier=${tier})`,
       };
+    }
+    const gap = this.agentGapRemainingMs(actorId, now);
+    if (gap > 0) {
+      return { allowed: false, reason: `agent_gap(${Math.ceil(gap / 60_000)}m)` };
     }
     return { allowed: true, reason: "ok" };
   }
@@ -239,8 +244,10 @@ export class FrequencyGovernor {
    * 阻塞第二条消息；重复内容由 OutboundBroker 的已说过台账与 dedupKey 拦截。
    * 保留方法签名给既有调用点（返回 0 = 随时可发）。
    */
-  agentGapRemainingMs(_actorId: string, _now: Date = this.nowFn()): number {
-    return 0;
+  agentGapRemainingMs(actorId: string, now: Date = this.nowFn()): number {
+    const last = this.stateOf(actorId, now).lastAgentAt;
+    if (last === undefined) return 0;
+    return Math.max(0, this.mergeWindowMsOf(actorId) - (now.getTime() - last));
   }
 
   /** 该 actor 上一条自发消息的时刻（诊断用） */
@@ -257,8 +264,10 @@ export class FrequencyGovernor {
    * 档位功能开关（§3.10 表）：2026-12-05 起档位只是评审偏好，不再关掉任何功能。
    * 保留方法签名给既有调用点。
    */
-  tierAllows(_actorId: string, _feature: "followup" | "ask_you"): boolean {
-    return true;
+  tierAllows(actorId: string, feature: "followup" | "ask_you"): boolean {
+    const tier = this.tierOf?.(actorId) ?? "normal";
+    void feature;
+    return tier !== "quiet";
   }
 
   /** 注入勿扰检查（每用户 DND 开关；传 null 清除） */
@@ -440,16 +449,40 @@ export class FrequencyGovernor {
     now: Date = this.nowFn(),
     opts?: { awake?: boolean; tier?: "must" | "social"; identity?: string },
   ): FrequencyVerdict {
-    void kind;
-    void opts;
-    void now;
+    const state = this.stateOf(actorId, now);
+    const essential = opts?.tier === "must" || importance === "high";
 
-    // 唯一保留的硬闸：用户自己开的勿扰（medium/low 沉默，high 及以上放行）。
-    // 每日额度、社交额度、分 kind 冷却、合并窗口 2026-12-05 全部拆除——
-    // 值不值得说交给评审模型，重复内容交给已说过台账去重。
-    if (this.dndCheck?.(actorId) === true && importance !== "high") {
+    if (this.dndCheck?.(actorId) === true && !essential) {
       return { allowed: false, reason: "dnd_active" };
     }
+
+    // 必达事项仍必须经过 OutboundBroker 的 message identity、history 与 outbox，
+    // 这里只跳过普通主动消息的预算和冷却。
+    if (essential) return { allowed: true, reason: opts?.tier === "must" ? "tier_must" : "critical_or_high" };
+
+    if (opts?.tier === "social") {
+      const budget = this.socialBudgetOf(actorId);
+      if (state.socialCount >= budget) {
+        return {
+          allowed: false,
+          reason: `social_budget_exhausted(${state.socialCount}/${budget},tier=${this.tierOf?.(actorId) ?? "normal"})`,
+        };
+      }
+    }
+    if (state.dailyCount >= this.dailyBudget) {
+      return { allowed: false, reason: `daily_budget_exhausted(${state.dailyCount}/${this.dailyBudget})` };
+    }
+
+    const bucket = cooldownBucket(kind, opts?.identity);
+    const lastKindAt = state.kindLastAt.get(bucket);
+    const cooldown = this.kindCooldownMs[kind] ?? DEFAULT_UNKNOWN_KIND_COOLDOWN_MS;
+    if (lastKindAt !== undefined && now.getTime() - lastKindAt < cooldown) {
+      const elapsed = Math.max(0, now.getTime() - lastKindAt);
+      return { allowed: false, reason: `kind_cooldown(${kind},${Math.floor(elapsed / 60_000)}m<${Math.ceil(cooldown / 60_000)}m)` };
+    }
+
+    const gap = this.agentGapRemainingMs(actorId, now);
+    if (gap > 0) return { allowed: false, reason: `agent_gap(${Math.ceil(gap / 60_000)}m)` };
     return { allowed: true, reason: "ok" };
   }
 

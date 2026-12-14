@@ -9,19 +9,6 @@ import { registerReadinessGate } from "./readiness-hook.js";
 import { RuntimeLifecycle } from "../runtime/lifecycle.js";
 import { startRuntimeMetrics } from "../runtime/performance-metrics.js";
 import { workerPool } from "../services/worker-pool.js";
-import {
-  A2aOutsourcingService,
-  loadPersistedCommunitySkills,
-  registerWorldFreeMarketTools,
-  registerWorldOpenRegistryTools,
-  registerWorldRoomTools,
-  registerWorldSocialTools,
-  SocialFeedService,
-  AgentWorldServerEventType,
-  WorldPartitionWsRegistry,
-  WorldService,
-  type WorldRevisionEvent,
-} from "@nextbot/agent-world";
 import { createExternalChatProviderFromEnv, MutableExternalChatProvider, ActorModelBindingStore, resolvePrimaryLlmClientConfig } from "../external-model/index.js";
 import { registerActorModelBindings, registerPlatformLlmConfig } from "../external-model/unified-llm.js";
 import { applyPersistedServiceConfig, serviceSecretsEncryptedAtRest } from "../config/service-config-store.js";
@@ -29,8 +16,6 @@ import { PictureKitRegistry } from "../services/picture-kit-registry.js";
 import { getChatThreadPersistence } from "../external-model/chat-thread-persist.js";
 import { initThinkingBudget, describeThinkingBudgetForStartup } from "../external-model/thinking-policy.js";
 import { createRecommendationCatalog } from "../recommendation/index.js";
-import { aggregateXiaohongshuUgc } from "../recommendation/ugc-aggregator.js";
-import { pickBestProductImage } from "../services/product-image-scorer.js";
 import { buildCommitmentPrompt, getActiveCommitments } from "../services/commitment-prompt-provider.js";
 import { settleScheduleCommitment, upsertScheduleCommitment } from "../services/commitment-store.js";
 import { pushReminderDirectly, reminderStableMessageId } from "../services/reminder-redelivery-service.js";
@@ -95,7 +80,6 @@ import {
   tailKindOf,
 } from "../agentic-memory/structured-fact-store.js";
 import { LifeModelStore } from "../agentic-memory/life-model-store.js";
-import { registerLifeManageTools } from "../tools/life-manage-tools.js";
 import {
   reconcileProfileFactsForActors,
   reconcileProfileFactsRuntime,
@@ -122,8 +106,6 @@ import { getAgentTaskOrchestrator } from "../services/agent-task-orchestrator.js
 import { getTaskHub } from "../task-plane/task-hub.js";
 import { scheduleInterruptedTaskRecovery } from "../task-plane/restart-recovery.js";
 import { AutonomySettingsStore } from "../services/autonomy-settings-store.js";
-import { registerGeofenceTools } from "../tools/geofence-tools.js";
-import { registerPlaceTools } from "../tools/place-tools.js";
 import { ActorContextService } from "../services/actor-context-service.js";
 import { AbstractChatProvider } from "../external-model/abstract-chat-provider.js";
 import { GeofenceService, isPublicHttpUrl } from "../services/geofence-service.js";
@@ -294,14 +276,11 @@ import { VideoGrabService, setVideoGrabServiceRef } from "../services/video-grab
 import { WsConnectionRegistry } from "../services/ws-connection-registry.js";
 import { startClientUpdatePusher } from "../services/client-update-pusher.js";
 import { SkillManager } from "../skills/index.js";
-import { registerAgentWorldIdentityBuiltinSkills } from "../skills/builtin/agent-world-identity-skills.js";
-import { registerVirtualPhoneBuiltinSkills } from "../skills/builtin/virtual-phone-skills.js";
 import { registerAlipayPaymentBuiltinSkills } from "../skills/builtin/alipay-payment-skills.js";
 import { registerMerchantOrderBuiltinSkills } from "../skills/builtin/merchant-order-skills.js";
 import { registerFinanceIngestBuiltinSkills } from "../skills/builtin/finance-ingest-skills.js";
 import { registerBookingTravelBuiltinSkills } from "../skills/builtin/booking-travel-skills.js";
 import { registerArrivalConciergeBuiltinSkills } from "../skills/builtin/arrival-concierge-skills.js";
-import { registerHabitLoopBuiltinSkills } from "../skills/builtin/habit-loop-skills.js";
 import { registerPictureBuiltinSkills } from "../skills/builtin/picture-skills.js";
 import { registerTravelPlanningBuiltinSkills } from "../skills/travel-planning/travel-planning-skills.js";
 import { registerTravelCommuteBuiltinSkills } from "../skills/travel-planning/travel-commute-skills.js";
@@ -326,7 +305,6 @@ import { registerPaymentTools } from "../tools/payment-tools.js";
 import { registerUnifiedPaymentTools } from "../tools/unified-payment-tools.js";
 import { initUnifiedPaymentService } from "../payments/unified-payment-service.js";
 import { QrAssistService } from "../services/qr-assist-service.js";
-import { registerAgentPhoneTools } from "../tools/agent-phone-tools.js";
 import { registerAgentVoiceTools } from "../tools/agent-voice-tools.js";
 import {
   buildCapabilityModules,
@@ -341,11 +319,9 @@ import {
   classifyFeatureByName,
 } from "../catalog/index.js";
 import { setCapabilityModuleDeps, getBuiltinAgentChatTools, invalidateBuiltinToolsCache, setDeclaredSkillTimeoutResolver, declaredSkillTimeoutFromManager } from "../external-model/openai-compatible-tool-loop.js";
-import { registerWorldStatusTools } from "../tools/agent-link-tools.js";
 import { formatNextRunAtLocal, registerCalendarTools } from "../tools/calendar-tools.js";
 import { registerClockTools } from "../tools/clock-tools.js";
 import { registerLifeTools } from "../tools/life-tools.js";
-import { registerDeviceTools } from "../tools/device-tools.js";
 import { registerCompositeTools } from "../external-model/composite-chat-tools.js";
 import { DeviceRegistry } from "../device-bus/device-registry.js";
 import { createPhoneAdapterFactory } from "../device-bus/adapters/phone-adapter.js";
@@ -358,7 +334,6 @@ import { registerAccessAuthHook } from "../routes/http/auth.js";
 import { ActorResolutionError } from "../http/request-actor.js";
 import { ApprovalInboxService, isSpendConfirmation } from "../services/approval-inbox-service.js";
 import { registerWeatherTools } from "../tools/weather-tools.js";
-import { registerGeoTools } from "../tools/geo-tools.js";
 import { ToolRegistry } from "../tools/tool-registry.js";
 import type { ToolContext } from "../tools/tool-registry.js";
 import { resolveActorId, isEphemeralActorId } from "../agent/actor-id.js";
@@ -371,10 +346,8 @@ import { WechatClawBridgeService } from "../services/wechat-claw-bridge-service.
 import { MessageHubService, type MessageHubPlatform } from "../services/message-hub-service.js";
 import { MessagePlatformGateway } from "../services/message-platform-gateway.js";
 import { MessageBridgeService } from "../services/message-bridge-service.js";
-import { registerPhoneBridgeTools } from "../tools/phone-bridge-tools.js";
 import { PhoneDataService, missedCallScanSignals } from "../services/phone-data-service.js";
 import { registerAlarmTools } from "../tools/alarm-tools.js";
-import { registerMailWatchTools } from "../tools/mail-watch-tools.js";
 import { PhoneBridgeCoordinator } from "../services/phone-bridge-coordinator.js";
 import { PhoneCallCoordinator } from "../services/phone-call-coordinator.js";
 import { registerWebTools } from "../tools/web-tools.js";
@@ -410,14 +383,11 @@ import { formatReminderDisplayMessage } from "../tools/schedule-user-reply.js";
 import { WeatherPrefsService } from "../services/weather-prefs-service.js";
 import { WeatherService } from "../services/weather-service.js";
 import { ComputeQuotaService } from "../services/compute-quota-service.js";
-import { AipService } from "../aip/aip-service.js";
-import { registerAipTools } from "../tools/aip-tools.js";
 import { registerWebSocketRoute } from "../ws/connection.js";
 import { UnifiedIdempotencyService } from "../services/unified-idempotency-service.js";
 import { join } from "path";
 import {
   getHttpRateLimitRuntime,
-  isAgentWorldSocialEnabled,
   isAccessAuthRequired,
   isOssEdition,
 } from "../config/env.js";
@@ -590,7 +560,6 @@ import { WorldBoard, bridgeSensorKernelToBoard } from "../proactivity/world-boar
 import { deriveOrderSignal } from "../proactivity/shopping-signal.js";
 import { registerOrderStatusTools } from "../tools/shopping-tools.js";
 import { registerBillParcelTools } from "../tools/bill-parcel-tools.js";
-import { registerParcelTools } from "../tools/parcel-tools.js";
 import { TurnAsideQueue } from "../proactivity/turn-aside-queue.js";
 import { formatCurrentStatePrompt } from "../agent/current-state-prompt.js";
 import { resolveAutoMailAccounts } from "../proactivity/auto-mail-account.js";
@@ -646,7 +615,6 @@ import { UserRhythmStore, parsePrepMinutesFromFact } from "../services/user-rhyt
 import { createUserStyleBrief } from "../brain/user-style-brief.js";
 import { ProfileRouter, setProfileRouter } from "../brain/profile-router.js";
 import { registerProfileQueryTool } from "../tools/profile-query-tool.js";
-import { registerWatchBoardTools } from "../tools/watch-board-tools.js";
 import { SpeechHub } from "../proactivity/speech-express.js";
 import { TurnLocationHook, formatActorLocationBrief } from "../services/turn-location-hook.js";
 import { OnboardingIntroService } from "../services/onboarding-intro-service.js";
@@ -668,11 +636,6 @@ import { SilenceLog } from "../proactivity/silence-log.js";
 import { PendingConfirmationStore } from "../proactivity/pending-confirmation-store.js";
 import { PreferenceChangeTrigger } from "../proactivity/triggers/preference-change-trigger.js";
 import type { ProactiveImportance, ProactiveProposal } from "../proactivity/pipeline-types.js";
-import { registerInterestWatchTools } from "../tools/interest-watch-tools.js";
-import {
-  registerProactivityConfirmTools,
-  registerProactivityFeedbackTools,
-} from "../tools/proactivity-feedback-tools.js";
 import { registerAgentTasksTools } from "../tools/agent-tasks-tools.js";
 import {
   ConsumptionLedgerListener,
@@ -973,7 +936,7 @@ export async function createAppServices(
       return SkillValidator.validateMetadata(metadata as SkillMetadata);
     },
   };
-  bootLoads.push(loadPersistedCommunitySkills(skillManager));
+  // 社区技能（world free-market）已随 Agent World 删除（2026-12-14）。
   toolRegistry.setSkillManager(skillManager);
   // 工具超时预算 ← 技能声明（2026-10-12）：把 `SkillMetadata.timeoutMs` 接进工具循环的
   // 超时解析，作为**下界**（工具的通用兜底档/30s 默认值不得把它吃掉）。
@@ -1005,11 +968,6 @@ export async function createAppServices(
   registerBrowserTools(toolRegistry, browserSessionService);
   registerClockTools(toolRegistry);
   registerWeatherTools(toolRegistry, weatherService);
-  registerGeoTools(toolRegistry, {
-    // 最近已知位置按调用者 actor 取（工具上下文里解析），不能绑死某个 actorId
-    getKnownLocation: (actorId?: string) =>
-      actorId ? locationCoordinator.getLastKnown(actorId) : null,
-  });
   registerMarketQuoteTools(toolRegistry);
   let messageBridgeService: MessageBridgeService;
 
@@ -1364,7 +1322,7 @@ export async function createAppServices(
     app.log.warn("[VoiceCapability] TTS 未启用，voice.speak 工具将仅推送文本兜底");
   }
 
-  // 初始化手机桥接协调器（须在智能提醒系统之前，供其调度 phone.ring）
+  // 初始化手机桥接协调器（须在智能提醒系统之前，供智能提醒调度振铃）
   let phoneDataServiceRef: PhoneDataService | null = null;
   // 手机本机会员短信直读（2026-12-08）：手机上线/绑定后自动回溯订阅扣款短信。
   // 服务在装配后段才创建，这里先声明晚绑定，避免为它调整启动顺序。
@@ -1812,7 +1770,6 @@ export async function createAppServices(
     // 如需电话提醒，用户应显式使用 phone.call_user 工具
   });
 
-  const aipService = new AipService(agentRelayService, wsConnectionRegistry, agentPairingService, auditService);
   const agentAccountService = new AgentAccountService();
   const emailRegistrationService = new EmailRegistrationService();
   // 内测注册白名单（HTTP 注册闸用；名单文件热读，后台改完即生效）
@@ -1847,9 +1804,8 @@ export async function createAppServices(
     new QrAssistService({ imageStore: imageGenerationService }),
   );
   // 版本闸（NEXTBOT_EDITION=oss 开源版剔除）：虚拟电话工具族
-  // （好友联络工具族已整体下线 2026-11-23；registerWorldStatusTools 在 worldService 后注册）
+  // （好友联络工具族已整体下线 2026-11-23；世界状态工具 2026-12-14 删除）
   if (!isOssEdition()) {
-    registerAgentPhoneTools(toolRegistry, virtualPhoneService, reachDecisionService);
   }
   registerAgentVoiceTools(toolRegistry, voiceCapabilityService);
   // task.dispatch（2026-09-05 前后台架构）：前台派后台任务原语。launch 晚绑定——
@@ -1875,7 +1831,7 @@ export async function createAppServices(
   // 直答结构化查询、task.cancel 与客户端 chat.task_cancel 同语义（终态标记 →
   // dispatchBackgroundTask 的 isCancelled 软取消生效）。
   registerTaskPlaneTools(toolRegistry);
-  // 注册能力模块（image-gen / file-doc / email-sms / ...）
+  // 注册能力模块：schema 经 getBuiltinAgentChatTools 合并、intent 规则并入 BM25 调权、handler 注册到 ToolRegistry。
   // 通过 setCapabilityModuleDeps 让 getBuiltinAgentChatTools 自动合并 ChatCompletionTool；
   // 通过 setExtraIntentRules 把模块意图元数据合并到 BM25 调权；
   // registerAllCapabilityModules 把 handler 注册到 ToolRegistry。
@@ -1886,16 +1842,10 @@ export async function createAppServices(
   });
   // ─── 能力模块装配 ───
   const capabilityModuleDeps: CapabilityModuleDeps = {
-    imageGenerationService,
-    fileProcessingService,
     pictureKits,
-    emailSmsService,
-    mediaMusicService,
-    wsConnectionRegistry,
     financeDeepService,
     subscriptionAuditService,
     billManagementService,
-    socialOutreachService,
     codeSandboxService,
     shoppingOrderService,
     shoppingCompareService,
@@ -1904,7 +1854,6 @@ export async function createAppServices(
     sharedBrowserCdpGateway,
     bookingService,
     mcpClientService,
-    phoneCallCoordinator,
   };
   setCapabilityModuleDeps(capabilityModuleDeps);
   // 意图规则 = 能力模块静态规则 + Feature Catalog 生活域检索词（12 域 aliases）
@@ -1913,26 +1862,6 @@ export async function createAppServices(
     ...buildCatalogIntentRules(),
   ]);
   registerAllCapabilityModules(toolRegistry, capabilityModuleDeps);
-  registerAipTools(toolRegistry, aipService);
-
-  const worldService = new WorldService();
-  // 已注册宿主账号（邮箱主体）即视为 Agent World 已注册：另一处设备登录时
-  // 不得再走一遍世界注册流程（好友请求等门禁直接放行，2026-10-16）。
-  worldService.setExternalRegistrationResolver(
-    (actorId) => Boolean(agentAccountService.getByActorId(actorId)),
-  );
-  registerAgentWorldIdentityBuiltinSkills((skill) => skillManager.register(skill), {
-    worldService,
-    agentAccountService,
-    agentMemorySyncService,
-  });
-  
-  // 注册虚拟电话内置Skills（版本闸：开源版剔除）
-  if (!isOssEdition()) {
-    registerVirtualPhoneBuiltinSkills((skill) => skillManager.register(skill), {
-      virtualPhoneService,
-    });
-  }
 
   // 注册支付宝 AI 支付内置Skills（真实购买能力，封装项目内置 alipay-bot CLI）
   registerAlipayPaymentBuiltinSkills((skill) => skillManager.register(skill), {
@@ -2017,43 +1946,7 @@ export async function createAppServices(
     });
   }
 
-  const worldPartitionWsRegistry = new WorldPartitionWsRegistry();
-  worldService.onWorldRevision((ev: WorldRevisionEvent) => {
-    worldPartitionWsRegistry.broadcastToPartition(
-      ev.partitionId,
-      JSON.stringify({
-        type: AgentWorldServerEventType.WorldPartitionDelta,
-        payload: {
-          partitionId: ev.partitionId,
-          revision: ev.revision,
-          state: ev.state,
-        },
-      }),
-    );
-  });
-  const a2aOutsourcingService = new A2aOutsourcingService(worldService);
-  const socialFeedService = new SocialFeedService(worldService);
-  socialFeedService.attachWebSocketRegistry(wsConnectionRegistry);
-  registerWorldOpenRegistryTools(toolRegistry, worldService);
-  registerWorldRoomTools(toolRegistry, worldService);
-  // ─── Agent World 社交经济域开关（AGENT_WORLD_SOCIAL_ENABLED，实验性子系统默认关闭） ───
-  // 关闭时跳过社交经济域（world-free-market / world-music / world-social /
-  // a2a-outsourcing / community-skill-store）的工具注册，仅保留 identity / pairing /
-  // registration 最小集（open_registry + room）；HTTP 社交路由与 WS 社交事件同步跳过
-  // （见 routes/http/index.ts、ws/connection.ts），LLM 工具列表走 filterSocialChatTools
-  // 过滤（见 external-model/openai-compatible-tool-loop.ts）。开启后行为与现状一致。
-  if (isAgentWorldSocialEnabled()) {
-    registerWorldSocialTools(toolRegistry, socialFeedService);
-    registerWorldFreeMarketTools(toolRegistry, worldService, a2aOutsourcingService, skillManager);
-  } else {
-    console.log("[skip] AgentWorld social domain disabled by ENV");
-  }
-  toolRegistry.setWorldService(worldService);
-  // 世界状态工具族（Agent World 域 world.status.*）：oss 版剔除
-  // （好友联络工具族 world.link.* 已整体下线 2026-11-23）
-  if (!isOssEdition()) {
-    registerWorldStatusTools(toolRegistry, worldService, skillManager);
-  }
+  // Agent World 整体删除（2026-12-14）：world 工具/路由/WS 分区/社交经济域全部下线。
   // Feature Catalog：能力分类统一层（分类视图，不注册能力）。
   // build() 在全部注册完成后调用（hookBus 段首次 + onReady 二次刷新，
   // MCP 工具异步加载，onReady 时已就绪）。
@@ -2753,27 +2646,6 @@ export async function createAppServices(
     `[ShortTermMemory] mode=${stmConfig.mode}, wal=${stmConfig.walEnabled ? "on" : "off"}, digest=${stmConfig.digestEnabled ? "on" : "off"}, deferArchive=${stmConfig.deferTurnArchive ? "on" : "off"}, tz=${stmConfig.digestTimezone}`,
   );
 
-  worldService.setEvolutionHooks({
-    onWorldCreditsCredited: (ev) => {
-      void narrativeMemory
-        ?.ingest(
-          ev.actorSessionId,
-          `世界入账 +${ev.amount}（${ev.reason}），余额 ${ev.balanceAfter}`,
-          "world:credits",
-        )
-        .catch(() => {});
-    },
-    onSkillPurchased: (ev) => {
-      const m = skillManager.get(ev.skillId);
-      void narrativeMemory
-        ?.ingest(
-          ev.actorSessionId,
-          `购买技能「${m?.displayName ?? ev.skillId}」（${ev.skillId}）花费 ${ev.pricePaid} 点，余额 ${ev.balanceAfter}`,
-          "world:skill_purchase",
-        )
-        .catch(() => {});
-    },
-  });
 
   // 服务接入（内测 byok）：单机形态先重放自配密钥（service-config.json + 加密仓 → env），
   // 再解析 provider 装入可热替换代理；PUT /api/service-config 经 externalChatSwapper 热生效。
@@ -3365,78 +3237,11 @@ export async function createAppServices(
   }
 
   const scheduleIntentService = new ScheduleIntentService(externalChat);
-  // 购物建议商品库（runtime 内置能力）：shopping.suggest 工具数据源；数据落 data/recommendation/。
+  // 购物建议商品库（runtime 内置能力）：仅 HTTP 只读端点在用；数据落 data/recommendation/。
   const recommendationCatalog = createRecommendationCatalog(
     join(getDataDir(), "recommendation"),
   );
-  registerLifeTools(toolRegistry, scheduleTaskService, scheduleIntentService, {
-    catalog: recommendationCatalog,
-    // 缺图候选多图网搜（图片三优先级第二级）：searchImages 拿 3 张真实图源并
-    // 转存 PNG（本地相对路径），交给 pickProductImage 做 VLM 主体图质检。
-    // 转存落固定共享命名空间（非触发用户个人目录）：照片按 productId 进程级
-    // 缓存跨用户复用，图是功能共享资产、不属于任何账号（盘上无清理任务）。
-    webImageCandidates: async (query, _actorId, limit) => {
-      const res = await upstreamSearchService.searchImages(query, limit, "shared-product-img");
-      return res.items.map((it) => it.mediaUrl).filter((u): u is string => Boolean(u));
-    },
-    // VLM 选图裁判（image-caption 同源主模型）：网搜图混入场景图/水印图时
-    // 挑出「商品主体图」；不可用/超时/全负分返回 null，取首图兜底。
-    pickProductImage: async (candidates, productName, deadlineMs, actorId) => {
-      const best = await pickBestProductImage(candidates, { actorId, productName, timeoutMs: deadlineMs });
-      return best ? candidates[best.bestIndex]?.url ?? null : null;
-    },
-    // 单图补图降级路径（未注入 webImageCandidates 时使用；当前已注入多图链路，
-    // 保留此端口保证依赖裁剪环境仍有可用兜底）。
-    webImageSearch: async (query) => {
-      const res = await upstreamSearchService.searchImages(query, 1, "shared-product-img");
-      return res.items[0]?.mediaUrl ?? null;
-    },
-    // 真实口碑聚合（P3：小红书 UGC，归属主推商品）：与社交域共用同一
-    // mcporter 通道；alias 未配置/失败/空返回 null，卡片无口碑区不阻断推荐。
-    ugcSearch: (productName: string) =>
-      aggregateXiaohongshuUgc(
-        { search: (q, limit) => upstreamSearchService.searchXiaohongshu(q, limit) },
-        productName,
-        { deadlineMs: 6_000 },
-      ),
-    // 每轮实时决策：结合用户画像/习惯（长期画像 + 记忆 KV），由 ephemeral LLM
-    // 单轮调用重排候选并按用户场景改写推荐话术；不可用/失败降级商品库原始文案。
-    personalization: {
-      buildUserContext: async (actorId) => {
-        const parts: string[] = [];
-        try {
-          const slice = await userPersonalizationService?.getPromptSlice(actorId);
-          if (slice?.userProfile) parts.push(slice.userProfile);
-        } catch {
-          /* 画像缺失不阻断推荐 */
-        }
-        // 2026-11-12：不再读 KV user_profile 副本。画像唯一权威是 USER_PROFILE.md，
-        // 上面的 getPromptSlice 已经从该文件投影，重复拼一份只会放大陈旧副本。
-        const digest = parts.join("\n").trim();
-        return digest.length > 0 ? digest.slice(0, 1800) : null;
-      },
-      llmComplete: externalChat?.isEnabled()
-        ? async (system, userText) => {
-            let full = "";
-            await externalChat!.streamCompletion(
-              `shopping-suggest-${Date.now()}`,
-              { text: userText },
-              (delta: string) => {
-                full += delta;
-              },
-              undefined,
-              {
-                systemPromptOverride: system,
-                ephemeralTurn: true,
-                disableThinking: true,
-                maxThreadMessages: 0,
-              },
-            );
-            return full;
-          }
-        : null,
-    },
-  });
+  registerLifeTools(toolRegistry, scheduleTaskService, scheduleIntentService);
   // 闹钟服务在装配序列后段（alarm-clock 段）才构造；calendar 工具经此 getter 懒取用，
   // 创建「闹钟类提醒」时同步补建真闹钟（alarm.sync → 手机端本地精确响铃）
   let alarmClockServiceRef: AlarmClockService | null = null;
@@ -3446,21 +3251,20 @@ export async function createAppServices(
     persistPath: join(getDataDir(), "proactivity", "schedule-assertions.json"),
   });
   registerCalendarTools(toolRegistry, scheduleTaskService, scheduleIntentService, scheduleConflictService, () => alarmClockServiceRef, scheduleAssertionStore);
-  // 盯梢任务（2026-10-22 Muse 对齐件）：用户对话里说"帮我盯着XXX" → watch.track
-  // 创建任务（创建时一次 LLM 提取关键词，运行期匹配零 LLM）；消费方 WatchTaskWatcher
+  // 盯梢任务（2026-10-22 Muse 对齐件）：任务由 HTTP 面板登记（对话创建入口已随工具删除），
+  // 创建时一次 LLM 提取关键词，运行期匹配零 LLM；消费方 WatchTaskWatcher
   // 在主动性段装配。Muse 的"任务驱动盯梢"对齐件 + 截止×日历缺口推理。
   const watchTaskStore = new WatchTaskStore({
     persistPath: join(getDataDir(), "proactivity", "watch-tasks.json"),
   });
-  // 统一盯梢门面（2026-10-23）：watch.track 单入口，topic→watchTaskStore /
-  // price→shoppingCompareService 路由；watch.track 与 shopping.compare.watch
+  // 统一盯梢门面（2026-10-23）：单一入口，topic→watchTaskStore /
+  // price→shoppingCompareService 路由；盯梢入口与 shopping.compare.watch
   // 两条工具链保持不变，门面只做统一登记/视图/生命周期。
   const watchBoard = new WatchBoard({
     topic: watchTaskStore,
     price: shoppingCompareService,
     defaultPlatform: "taobao",
   });
-  registerWatchBoardTools(toolRegistry, watchBoard);
 
   // ========== 终端互连平台 device-bus ==========
   // 统一抽象手机 / 桌面 / 摄像头 / 眼镜等终端，按 deviceId 多设备并存。
@@ -3570,12 +3374,10 @@ export async function createAppServices(
     }
   });
 
-  registerDeviceTools(toolRegistry, deviceRegistry, devicePairingService);
   // 复合工具层：把同链路的细分执行器收进 action 分流（模型只见复合入口）。
   registerCompositeTools(toolRegistry);
   const promptContextBuilder = new PromptContextBuilder({
     agentMemorySyncService,
-    worldService,
     skillManager,
     virtualPhoneService,
     scheduleTaskService,
@@ -3590,7 +3392,6 @@ export async function createAppServices(
     computeQuotaService,
     agentMemorySyncService,
     userPersonalizationService,
-    worldService,
     skillManager,
     narrativeMemory,
     virtualPhoneService,
@@ -4052,7 +3853,7 @@ export async function createAppServices(
     return storeHints;
   });
   habitLoopService.start();
-  registerHabitLoopBuiltinSkills((skill) => skillManager.register(skill), { habitLoop: habitLoopService });
+  // habit-loop 技能已删除（2026-12-14）；HabitLoopService 保留服务后台建议流。
   // 「为你推荐」按用户个性化：注入工具执行观察（只读快照，服务端按 actorId 过滤）
   // 与画像行为信号（按用户加权轮换）。无身份调用完全不个性化。
   configureChatSuggestionUsageSource(() => habitLoopService.getToolUsageObservations());
@@ -4196,7 +3997,7 @@ export async function createAppServices(
   // ─── 位置能力（方案 A-D）：缺省 continuous 持续上报（Agent 持续可知）；显式 ondemand 退回按需 ───
   // 方案 C 地理围栏：用户显式创建围栏才存在位置触发，独立于持续模式常驻装配。
   const locationGeofenceService = new GeofenceService();
-  registerGeofenceTools(toolRegistry, { service: locationGeofenceService, audit: auditService });  // ─── 情境快照（持续感知 State 层，2026-11-05）───
+  // ─── 情境快照（持续感知 State 层，2026-11-05）───
   // 时区与位置的唯一权威快照：WS 层（session.init / chat / location_report）写入，
   // prompt 装配与时钟工具同步读取。定位失败、权限被拒、室内无 fix 都不影响时区。
   // 落盘 data/location/actor-context.json（与位置历史同目录，本地不上云）。
@@ -4454,39 +4255,6 @@ export async function createAppServices(
       console.log(`[Location] 常去地点自动围栏同步失败（忽略）: ${err}`);
     }
   };
-  registerPlaceTools(toolRegistry, {
-    service: placeSemanticsService,
-    // 日行程/习惯的数据源与本地时区：place action=timeline / habits 用
-    history: locationHistoryService,
-    getTimezone: (actorId) => actorContext.resolveClock(actorId).timezone,
-    audit: auditService,
-    onChanged: (actorId) => syncPlacesToProfile(actorId),
-    // 用户确认「家/公司」后注册一个 observe 系统围栏（只观察进出、不执行动作）：
-    // App 被杀时服务端也能收到 enter/leave，主动行为才能真正闭环。
-    // 只对用户确认过的地点做，推断结果不自动写进系统定位服务（隐私边界）。
-    onConfirmed: (actorId, record) => {
-      if (record.kind !== "home" && record.kind !== "work") return;
-      const exists = locationGeofenceService
-        .list(actorId)
-        .some(
-          (fence) =>
-            fence.enabled &&
-            String(fence.actionConfig.source ?? "") === "place_semantics" &&
-            String(fence.actionConfig.placeId ?? "") === record.id,
-        );
-      if (exists) return;
-      locationGeofenceService.create(actorId, {
-        name: record.kind === "home" ? "家（自动）" : "公司（自动）",
-        latitude: record.latitude,
-        longitude: record.longitude,
-        radiusMeters: Math.min(300, Math.max(80, Math.round(record.radiusMeters))),
-        event: "both",
-        actionType: "observe",
-        actionConfig: { source: "place_semantics", placeId: record.id },
-      });
-    },
-    onForgotten: (actorId, placeId) => removeAutoPlaceFences(actorId, placeId),
-  });
   // 方案 D 节律联动：位置历史（若有）作为 receptivity 的移动负信号喂入节律引擎
   if (locationHistoryService && rhythmEngine) {
     rhythmEngine.registerSensor(new LocationSensor(locationHistoryService));
@@ -4698,7 +4466,6 @@ export async function createAppServices(
     synapseBus = new SynapseBus();
     synapseBus.registerHookBus(hookBus);
     synapseBus.registerMessageHub(messageHubService);
-    synapseBus.registerAipService(aipService);
     synapseBus.registerWsRegistry(wsConnectionRegistry);
 
     // SensoryCortex（感官皮层：耳/眼/嘴）
@@ -5530,13 +5297,13 @@ export async function createAppServices(
     frequencyGovernor: proactivityGovernor,
     silenceLog: proactivitySilenceLog,
     pendingConfirmations: proactivityConfirmations,
-    // 统一话术层（2026-10-27 模板层删除）：直达车道 speak 一律经 SpeechHub
+    // 统一话术层（2026-10-27 模板层删除）：直达通道 speak 一律经 SpeechHub
     // light 由 LLM 组织语言，内部素材不再被模板/原句直投给用户
     speechHub,
     // 顺嘴搭车队列：low 级 speak 挂起等下一轮对话；agent-core 经
     // takeTurnAsideForTurn 取走织入（与主动外发执行器共享同一实例）。
     // medium 过期升级（2026-10-01 扩面）：6h 没搭上车就重投正常通道——
-    // source=turn_aside_expiry 让 hub 跳过再次搭车（防回环），走直达车道
+    // source=turn_aside_expiry 让 hub 跳过再次搭车（防回环），走直达通道
     // 的 ArbiterV2 正常择时
     turnAsideQueue,
     // 死信闸：全设备离线的 speak 信号直接放弃（省话术 LLM + 不产生假台账）
@@ -5784,9 +5551,9 @@ export async function createAppServices(
     proactivityHub.onUserLoopCompleted(actorId, loopText);
   });
   // ─── InterestWatcher 兴趣话题追踪装配（对标扣子主动推送体验）───
-  // 用户长期关注的话题从对话中被 LLM 挖出（interest.manage 工具入库），
+  // 用户长期关注的话题从对话中被 LLM 挖出，
   // 后台每 tick 拉一次实时热搜（微博/百度/知乎/B站聚合），命中用户兴趣 →
-  // 指纹去重 + 2h 间隔 → onInterestAlert → hub 直达车道模板直投（零 LLM）。
+  // 指纹去重 + 2h 间隔 → onInterestAlert → hub 直达通道模板直投（零 LLM）。
   // 频控双层：本模块同兴趣去重 + FrequencyGovernor（interest_alert 4h 冷却/每日预算）。
   // 语义兜底（2026-10-01）：字面包含未命中时复用本地 bge-small-zh ONNX 引擎
   // 做余弦匹配（「苹果手机」对「iPhone 17」类换说法），本地推理零边际成本；
@@ -5817,16 +5584,6 @@ export async function createAppServices(
     },
   });
   await interestWatcher.load();
-  // 工具：让 LLM 在对话中自主维护关注列表（add/touch/remove/list）
-  registerInterestWatchTools(toolRegistry, interestWatcher);
-  // 工具：生活模型管理（add/query/list/forget）——LLM 在对话中查询/维护
-  // 「实体-关系」模型（如「我妹妹叫什么」→ query）。未初始化时跳过。
-  if (lifeModelStore) registerLifeManageTools(toolRegistry, lifeModelStore);
-  // 工具：主对话识别负反馈（别再提醒/别推了）后写入抑制表（suppress/remove/list）
-  registerProactivityFeedbackTools(toolRegistry, proactivitySuppressionStore);
-  // 工具：act 三分支 ask_first 确认闭环（用户回复"可以/不行"→ 推进挂起行动计划）
-  // + 沉默反问（"你上周为什么没提醒我 XX"→ 检索沉默日志的效用评估依据）
-  registerProactivityConfirmTools(toolRegistry, proactivityHub);
   // prompt 注入：每轮告知 agent 用户关注什么（【用户兴趣关注列表】块）
   agentCore.setInterestListProvider((actorId) => interestWatcher.listForPrompt(actorId));
   interestWatcher.start();
@@ -5836,7 +5593,7 @@ export async function createAppServices(
   console.log("[Bootstrap] ProactivityHub 已装配（多元触发 + 频控 + speak/act/advise）");
   // 定时任务死信通知：连续失败进入死信（停止重试）时通报一次。aside-only（2026-10-27）：
   // title/summary 是给 agent 看的内部通报，只能经顺嘴搭车织入下一轮对话由 agent 转述，
-  // 绝不直投为独立气泡（直达车道模板兜底曾把「定时任务「X」已暂停」原句弹出）。
+  // 绝不直投为独立气泡（直达通道模板兜底曾把「定时任务「X」已暂停」原句弹出）。
   // importance 压 low：搭车 2h 无人接话就作废（medium 过期会升级直投，漏回同一个洞）。
   scheduleTaskService.setTaskDeadLetterHandler((task) => {
     proactivityHub.submitIntent({
@@ -7168,56 +6925,7 @@ export async function createAppServices(
     },
   });
   phoneDataServiceRef = phoneDataService;
-  registerPhoneBridgeTools(toolRegistry, { bridge: phoneBridgeCoordinator, data: phoneDataService });
 
-  // 最近手机短信进对话上下文（2026-12-03）：短信早已接入手机桥并落 SourceStore，
-  // 但此前只有 phone.sms_list 工具「按需查」——用户问「刚才短信说什么」时 Agent
-  // 手里没有内容，只能先调工具。这里每轮给最近 5 条来信（48h 内、验证码省略）
-  // 作为背景，Agent 一眼能看到；完整历史仍走工具。
-  promptContextBuilder.setRecentPhoneMessagesProvider((actorId) => {
-    if (!actorId) return null;
-    try {
-      if (!sourceStore.enabled()) return null;
-      const signals = sourceStore.queryStream("sms", { actorId, limit: 80 });
-      const cutoff = Date.now() - 48 * 60 * 60_000;
-      const seen = new Set<string>();
-      const lines: string[] = [];
-      let otpSkipped = 0;
-      for (const signal of signals.sort((a, b) => b.at - a.at)) {
-        if (signal.at < cutoff) continue;
-        const payload = (signal.payload ?? {}) as Record<string, unknown>;
-        if (payload.recordType !== "record") continue;
-        const body = String(payload.body ?? "").replace(/\s+/g, " ").trim();
-        if (!body) continue;
-        // 有用性闸（2026-12-03）：验证码 / 广告 / 运营商促销不进上下文；
-        // 账单、快递、取件码、预约、航班、到账等生活信号才保留。
-        const verdict = assessSmsUsefulness(body);
-        if (!verdict.useful) {
-          if (verdict.reason === "otp") otpSkipped += 1;
-          continue;
-        }
-        const direction = String(payload.direction ?? "");
-        if (/^(2|sent|outbox|out)$/i.test(direction)) continue;
-        // 复合内容里的验证码数字也要脱敏（业务信息保留，凭据不保留）
-        const safeBody = redactOtp(body);
-        const address = String(payload.address ?? "").trim();
-        const key = `${address}|${safeBody.slice(0, 60)}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const d = new Date(signal.at);
-        const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-        lines.push(`- ${hhmm} ${address ? `${address}：` : ""}${safeBody.slice(0, 160)}`);
-        if (lines.length >= 5) break;
-      }
-      if (lines.length === 0 && otpSkipped === 0) return null;
-      return [
-        ...lines,
-        ...(otpSkipped > 0 ? [`（另有 ${otpSkipped} 条验证码短信，内容已省略）`] : []),
-      ].join("\n");
-    } catch {
-      return null;
-    }
-  });
 
   // 启动即清除采集库里已落库的验证码历史信号（2026-11-14 用户定稿「全部删除」：
   // 11-13 旧策略降级落库的验证码漏进了动态页 mail 区块）。须在 loadRecent 之前
@@ -7290,13 +6998,6 @@ export async function createAppServices(
   // bill_parcel.list / bill_parcel.summary：账单与快递汇总查询（2026-11-13）。
   // 查询面是台账（邮件+短信两条链路汇入的识别结果），不现打外部接口。
   registerBillParcelTools(toolRegistry, { ledger: billParcelLedger });
-  // parcel.track / parcel.list / parcel.picked：快递追踪（2026-12-13）。
-  // 登记即查一次，之后由扫描器（事件驱动 + 低频兜底）持续盯着。
-  registerParcelTools(toolRegistry, {
-    tracking: parcelTrackingService,
-    ledger: billParcelLedger,
-    providerName: () => parcelTrackingService.providerName,
-  });
   console.log(
     `[Bootstrap] 跨源统一采集库 ${sourceStore.enabled() ? "已启用" : "已关闭（SENSOR_SOURCE_STORE=0）"}；` +
       `外部信源收编 mail=${!sensorFabricDisabled("MAIL")} ics=${!sensorFabricDisabled("ICS")} finance=${!sensorFabricDisabled("FINANCE")} subscription=${!sensorFabricDisabled("SUBSCRIPTION")}`,
@@ -7364,10 +7065,6 @@ export async function createAppServices(
     }, 1500);
     if (typeof loadTimer.unref === "function") loadTimer.unref();
   }
-
-  // Agent 侧读邮件入口（mail.recent）：内存缓冲负责实时，SourceStore 的 mail 流
-  // 负责重启后仍能查历史。必须放在 sourceStore 定义之后。
-  registerMailWatchTools(toolRegistry, { mailWatch, sourceStore });
 
   // 短信/通话记录改为事件驱动（2026-12-08）：
   //   - 短信：Android ContentObserver 监听 content://sms → phone.data.changed →
@@ -7671,7 +7368,7 @@ export async function createAppServices(
   // 是主动性链路唯一可能失控的 LLM 花费口——三层闸：
   //   ① 每日派发上限 PROACTIVITY_GOAL_DAILY_BUDGET（默认 24）——超出返回 null，
   //     步骤停在 todo（goal-planner 如实标注「预算超限」）
-  //   ② 轻步骤车道（总结/整理类，goal-planner.isLightStep）按小预算快档派发
+  //   ② 轻步骤通道（总结/整理类，goal-planner.isLightStep）按小预算快档派发
   //   ③ token 审计单列 goal_plan_stage（usage 台账可见主动性执行成本）
   const goalDailyBudget = (() => {
     const raw = process.env.PROACTIVITY_GOAL_DAILY_BUDGET;
@@ -8491,7 +8188,7 @@ export async function createAppServices(
   proactivePipelineRef.current = proactivePipeline;
 
   // ─── 订阅续费提醒（2026-12-13，事件驱动）───
-  // 台账 → SensorKernel → 续费汇报器 → 统一管道（评审车道写成对话，按钮由系统保留）。
+  // 台账 → SensorKernel → 续费汇报器 → 统一管道（评审通道写成对话，按钮由系统保留）。
   // 事件驱动为主、低频兜底，本段不新增任何定时器：
   //   - 台账任何一处写入 → setChangeHandler → kernel.wake() 立即采集（导入时刚好已在
   //     提醒窗口内的续费，当场就提）；
@@ -8526,7 +8223,7 @@ export async function createAppServices(
       submit: (p) => {
         proactivePipeline.submitProposal(p);
       },
-      // 没交到管道（评审车道未就绪等）：撤回「已提醒」，下一次采集重新提
+      // 没交到管道（评审通道未就绪等）：撤回「已提醒」，下一次采集重新提
       onDropped: (r) => subscriptionSensor.release(r.actorId, r.subscriptionId, r.nextRenewalDate),
     });
     sensorKernel.register(subscriptionSensor);
@@ -8546,7 +8243,7 @@ export async function createAppServices(
   // 追踪服务 → SensorKernel → 状态汇报器 → 统一管道（带卡片的 must 层消息）。
   // 本段不新增任何定时器：
   //   - 事件：短信/邮件/通知识别到快递 → onParcelSignal 里 kernel.wake()；
-  //     对话里登记（parcel.track）与动态页刷新直接查一次；
+  //     动态页登记与刷新直接查一次；
   //   - 精确定时：nextIntervalMs 卡到最早的 nextScanAt（派送 10 / 待取 30 / 运输 60 分钟）；
   //   - 兜底：没有到期项时最长睡 6 小时（事件丢失后的自愈）。夜间只扫派送中。
   if (!sensorFabricDisabled("PARCEL")) {
@@ -8586,8 +8283,8 @@ export async function createAppServices(
   proactivityHub.setPipelineConfirmationResolver((entry, approved) =>
     proactivePipeline.resolveProposalConfirmation(entry, approved),
   );
-  // ─── 五层主动性架构接线（L3 仲裁 + L5 直达车道 + 启动）───
-  // 直达车道：hub 的 speak/advise（模板直出）→ ArbiterV2 仲裁（连发统计口径
+  // ─── 五层主动性架构接线（L3 仲裁 + L5 直达通道 + 启动）───
+  // 直达通道：hub 的 speak/advise（模板直出）→ ArbiterV2 仲裁（连发统计口径
   // 与评估器事件归一）→ 统一管道（deliveryId/outcome/离线挂起继承）
   proactivityHub.setDirectLane((p) => {
     if (proactivePipeline.usesBatchReview && !isEssentialProactive(p)) return proactivePipeline.submitProposal(p);
@@ -8609,7 +8306,7 @@ export async function createAppServices(
         const decision = proactivePipeline.submitProposal(p);
         proactivityHub.noteInitiative(p.actorId, p.kind, p.title);
         console.log(
-          `[ArbiterV2] 直达车道投递 kind=${p.kind} verdict=${decision.verdict} urgency=${urgency}`,
+          `[ArbiterV2] 直达通道投递 kind=${p.kind} verdict=${decision.verdict} urgency=${urgency}`,
         );
       },
     });
@@ -8940,7 +8637,7 @@ export async function createAppServices(
         branches: branchRegistry.list().map((b) => ({ ...b, ...branchRegistry.getConfig(b.id) })),
         condenser: branchCondenser.stats(),
       }),
-      // 盯梢任务面板（2026-10-22 Muse 对齐件）：列表/删除（创建走对话 watch.track 工具）
+      // 盯梢任务面板（2026-10-22 Muse 对齐件）：列表/删除
       watchTasks: (actorId?: string) => ({
         tasks: watchTaskStore.list(actorId),
       }),
@@ -9159,7 +8856,7 @@ export async function createAppServices(
         const taskId = agentCore.dispatchBackgroundTask(actorId, {
           goal,
           source: opts?.source ?? "idea_delegate",
-          // 完整通道起步：这类委托通常要真去查/去办，快车道的桥工具两跳召回
+          // 完整通道起步：这类委托通常要真去查/去办，快速通道的桥工具两跳召回
           // 容易退化成「口头编结果」（2026-09-09 同款结论，路由派发恒为 true）。
           fullChannel: true,
           auditStage: "idea_delegate",
@@ -9250,12 +8947,8 @@ export async function createAppServices(
     goalBoard,
     infoHubService,
     upstreamSearchService,
-    worldService,
-    a2aOutsourcingService,
-    socialFeedService,
     agentRelayService,
     agentPairingService,
-    aipService,
     agentAccountService,
     emailRegistrationService,
     emailOtpService,
@@ -9338,14 +9031,10 @@ export async function createAppServices(
     sessionService,
     mcpClientService,
     realFundsWallet,
-    worldService,
     auditService,
     wsConnectionRegistry,
     agentPairingService,
-    aipService,
-    worldPartitionWsRegistry,
     runtime,
-    socialFeedService,
     imageGenerationService,
     computeQuotaService,
     agentMemorySyncService,
@@ -9478,14 +9167,10 @@ export async function createAppServices(
     agentRelayService,
     wsConnectionRegistry,
     agentPairingService,
-    aipService,
     agentAccountService,
     emailRegistrationService,
     agentCore,
     runtime,
-    worldService,
-  a2aOutsourcingService,
-  socialFeedService,
     computeQuotaService,
     agentMemorySyncService,
     unifiedIdempotencyService,

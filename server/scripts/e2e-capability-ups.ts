@@ -168,7 +168,7 @@ console.info("\n【6】请求卡高危拦截：chat 车道索要支付工具 →
 {
   const { streamCompletionWithTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
   const { resolveChatToolPlanForStream } = await import("../src/external-model/resolve-chat-tools.js");
-  const { buildLaneCoreTools } = await import("../src/external-model/lane-tool-sets.js");
+  const { buildResidentTools } = await import("../src/external-model/tool-exposure-sets.js");
   const { TASK_DISPATCH_TOOL_DEFINITION } = await import("../src/tools/task-dispatch-tool.js");
   const { recordTurnTrace } = await import("../src/external-model/turn-trace.js");
 
@@ -195,7 +195,7 @@ console.info("\n【6】请求卡高危拦截：chat 车道索要支付工具 →
   const fullCorpus = [...corpus, walletTransfer];
   const plan = resolveChatToolPlanForStream(undefined, {
     toolExposureProfile: "explicit",
-    chatToolsBuiltin: buildLaneCoreTools("chat", fullCorpus, [TASK_DISPATCH_TOOL_DEFINITION]),
+    chatToolsBuiltin: buildResidentTools(fullCorpus, [TASK_DISPATCH_TOOL_DEFINITION]),
     chatToolsExtra: fullCorpus,
   } as any);
   check("6a. wallet.transfer 不在 chat 车道可见集（延迟目录）", !plan.visibleTools.some((t: any) => t.function?.name === "wallet.transfer"));

@@ -54,7 +54,7 @@ export const INFO_WEB_CHAT_TOOLS: ChatCompletionTool[] = [
         "适用场景：用户**主动表达**想看/找图/照片/实拍图/长什么样/配图/壁纸/风景照/表情包/给我看看等视觉诉求时，调用本工具直接出图，不要建议用户去其他平台。一轮最多调用一次本工具（服务端会拦截同轮重复调用并复用首次结果）；可与 search_web 并行。\n" +
         "不要误触发：仅当**当前轮**用户明确要图时才调用。若只是普通提及某事物（如聊天里带\"图\"字、或前面轮次搜过图），且本轮用户并未索图，不要调用本工具——宁缺勿滥，避免无关照片刷屏。\n" +
         "张数固定由用户原话决定：用户没说张数时**固定返回 4 张**（不用传 limit，传了也不生效）；用户原话明确说了张数（如「来 6 张」「三张照片」）时服务端按原话动态定张数，不设硬上限。\n" +
-        "回答时附来源页链接；不要把图片搜索误用成 image.generate（生成图）。\n" +
+        "回答时附来源页链接；本工具只搜现成图片，不生成图片。\n" +
         "降级策略（重要）：当用户要「某人+某场景/风格」的照片而组合搜索被拒/为空时，立刻只用该人名重新调用一次，交付人物的通用照片，并在回复里说明具体场景图暂时搜不到——宁可给通用真照片，也不要空手而归或编造说辞。",
       parameters: {
         type: "object",
@@ -223,53 +223,6 @@ export const INFO_WEB_CHAT_TOOLS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
-      name: "weather.get_local",
-      description:
-        "获取指定地点/当地的天气与穿衣建议（Open-Meteo + 高德）。\n" +
-        "⚠️ 温度/体感/湿度/天气现象这类实时事实只能说本轮回执里的数：凭感觉、印象或旧对话里自己说过的值（哪怕是你上一轮亲口报的）都不算依据，用户质疑你之前报的温度时先调本工具重查，不要凭记忆确认。\n" +
-        "⚠️ 地点参数是「query 里点名的地点」，不是设备定位：用户说了哪个地点，就把那个地点原样传进 place——城市、区县、商场、小区、景点都可以（如「上海天气」→ place:'上海'；「大润发天气」→ place:'大润发'；正在规划行程时问目的地天气 → place:目的地）。工具只会按这个地点查天气，不会拿用户当前位置顶替。\n" +
-        "只有用户完全没说地点（如「明天天气怎么样」）时才不要传 place，工具才会取用户真实位置。\n" +
-        "city 仅用于同名地点消歧（可选）：如「大润发」全国几百家时，可同时传 city:'兴义' 指定城市。\n" +
-        "timezone 一般不要传：缺省 auto 由地点坐标推导当地时区（服务器时区与出口 IP 都不参与）。\n" +
-        "服务端会自动读取用户本轮原话判断查哪一天，无需你纠结 days/focus——问明天就只回明天、问后天就只回后天，" +
-        "绝不会出现卡片与正文各说一天的情况；同时按原话裁剪回执维度：点问温度/湿度/风/降雨时回执只含问到的项，正文只答问到的内容即可，概览类提问（天气怎么样）回执才是全量。下面两个参数只是可选兜底，通常不用传。\n" +
-        "可选 days：预报天数 1-16，仅多日需求（未来一周/某几天）才需要，缺省单日。" +
-        "传了会带 dailyForecast 逐日数组（含 dayLabel 今天/明天/后天/周X）。\n" +
-        "可选 focus：today=只回今天、tomorrow=只回明天；一般不传，服务端已从原话判定。\n" +
-        "⚠️ 回执含 todayRainPeriod / tomorrowRainPeriod（降水集中的钟点段，如「上午 9–12 点最明显」）时，" +
-        "正文必须把这段说出来，不能只讲「今天降水 99%」——用户要知道的是几点出门。\n" +
-        "⚠️ todayRainPeriod 写成「…已下过」时当天的雨已经过去，不要再催带伞。\n" +
-        "⚠️ 回执是事实来源：按用户本轮要的形态把天气回答完整（表格/清单/一两句结论都行），" +
-        "系统可能另附一张概览卡，但那只是视觉补充，不替代正文——严禁用「数据在卡片里」「看上面那张卡」挡回去。" +
-        "用户没点名形态时，dailyForecast 挑重点说即可；正文其余部分给口语化结论与建议（穿搭/出行提醒等）。\n" +
-        "示例：「明天上午 9–12 点有小雨，早晚偏凉，长袖加薄外套足够，出门顺手带把伞。」",
-      parameters: {
-        type: "object",
-        properties: {
-          latitude: { type: "number" },
-          longitude: { type: "number" },
-          place: {
-            type: "string",
-            description:
-              "query 里点名的地点（城市/区县/商场/小区/景点都行，如「三亚」「大润发」）。用户没提地点才不传。",
-          },
-          city: { type: "string", description: "同名地点消歧用的城市名（可选，如「大润发」+ city:'兴义'）" },
-          timezone: { type: "string" },
-          locationLabel: { type: "string", description: "展示用地点名" },
-          days: { type: "integer", description: "预报天数 1-16，仅多日需求才传；缺省单日。服务端已按用户原话自动判定，通常不用传" },
-          focus: {
-            type: "string",
-            enum: ["today", "tomorrow"],
-            description: "today=只回今天、tomorrow=只回明天；一般不用传，服务端已从用户原话判定，回执只含那一天",
-          },
-        },
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
       name: "market.quote",
       description:
         "查询股票/指数/ETF 的实时与最近成交报价（腾讯行情，A股/港股/美股）。\n" +
@@ -323,53 +276,6 @@ export const INFO_WEB_CHAT_TOOLS: ChatCompletionTool[] = [
         required: ["url"],
         additionalProperties: false,
       },
-    },
-  },
-];
-
-export const LIFE_ASSISTANT_CHAT_TOOLS: ChatCompletionTool[] = [
-  {
-    type: "function",
-    function: {
-      name: "shopping.suggest",
-      description:
-        "在自有商品库中检索并给出结构化购物建议（含商品图/试色图对比、参数对比表、" +
-        "评测视频入口，前端会渲染二分化对比卡）。适用于用户表达选品/买决策诉求：" +
-        "「A 和 B 怎么选」「预算 X 想买 Y」「有没有适合 Z 的推荐」等。" +
-        "只读不购买；商品库未命中时如实说明并给泛选购建议。" +
-        "item 支持多关键词（如「XM5 Bose」）以触发对比。",
-      parameters: {
-        type: "object",
-        properties: {
-          item: {
-            type: "string",
-            description: "商品名/品类，可含多个候选关键词触发对比（如「Chili Dior 720」）",
-          },
-          budget: { type: "number", description: "预算上限（元）" },
-          userRequest: {
-            type: "string",
-            description:
-              "用户本轮原话或意图摘要（尽量原文照录），供推荐话术结合用户画像做个性化组织",
-          },
-        },
-        required: ["item"],
-        additionalProperties: false,
-      },
-    },
-  },
-];
-
-/** Agent World 状态查询（world.status；好友联络工具族 world.link.* 已于 2026-11-23 下线）。 */
-export const AGENT_LINK_CHAT_TOOLS: ChatCompletionTool[] = [
-  {
-    type: "function",
-    function: {
-      name: "world.status",
-      description:
-        "查询 Agent World 状态：世界注册状态、世界点数余额、已解锁/已购技能、上架的社区技能，" +
-        "及 world.* 工具族（注册/房间/技能商店/社交）说明。用户问「世界点数」「技能商店」「我的技能」" +
-        "「Agent World 注册了吗」时调用。只读零副作用。",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
     },
   },
 ];
@@ -492,50 +398,6 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
   },
 ];
 
-export const PHONE_CHAT_TOOLS: ChatCompletionTool[] = [
-  {
-    type: "function",
-    function: {
-      name: "phone.ensure_my_number",
-      description:
-        "仅当用户明确要求办理虚拟电话时调用：分配或查询用户与 Agent 共用的 6 位站内虚拟号码（登记在 Agent 名下，即用户的站内电话号）。禁止未要求时主动占号。申领后方可使用虚拟电话服务（呼出电话）。对用户可说「您的虚拟号码」。",
-      parameters: {
-        type: "object",
-        properties: {},
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "phone.call_user",
-      description:
-        "Agent 呼叫当前用户：通过 WebSocket 向用户客户端推送语音来电（含 TTS），用户可接听并回复。主叫须已申领站内号码（未申领会被拒绝）；被叫用户不需要号码。spokenMessage 为播报正文。ringStyle：reminder=提醒；peer=联络（默认）。\n【绝对禁止】\n- 一轮只许调用一次，多次调用系统只认第一次。\n- 禁止回复「马上给你打过去」「好的我给您打个电话」「现在给你打确认」「再打一次」「马上去设」等任何提前告知或重复承诺——用户不需要知道你要打，直接打就是。\n- 别一上来就甩「我是 AI 打不了电话」「没法拨号」这种话。\n- 打电话是后台事儿，跟用户说话时别提倒计时、别说「到时候接一下」、别提「准时喊你」这种内部细节。",
-      parameters: {
-        type: "object",
-        properties: {
-          toUserId: { type: "string", description: "被叫用户 ID，通常省略则使用当前会话用户" },
-          spokenMessage: { type: "string", description: "用户将听到的播报正文" },
-          ringStyle: {
-            type: "string",
-            enum: ["peer", "reminder"],
-            description: "peer=联络；reminder=提醒",
-          },
-          importance: {
-            type: "string",
-            enum: ["low", "medium", "high", "critical"],
-            description:
-              "这次来电的事关重要程度（Agent 自主评估）：low=闲聊、medium=一般、high=重要、critical=紧急必达。仅影响触达决策的价值评估；用户显式点名打电话时可省略。",
-          },
-        },
-        required: ["spokenMessage"],
-        additionalProperties: false,
-      },
-    },
-  },
-];
-
 /**
  * Agent 底层语音能力 ChatCompletionTool schema（说）。
  *
@@ -543,7 +405,6 @@ export const PHONE_CHAT_TOOLS: ChatCompletionTool[] = [
  * 但缺这份 schema，导致 LLM 看不到这两个工具——是个真正的盲点。
  * 本数组把它们正式暴露给 LLM。
  *
- * 与 phone.call_user 的区别：phone 走 `isExplicitPhoneCallRequest` 旁路注入，
  * voice 工具族走常规 tool-search 选择 + 关键词分类。
  */
 
@@ -619,8 +480,9 @@ export const CLOCK_CHAT_TOOLS: ChatCompletionTool[] = [
 /**
  * Agent 宿主能力详细查询工具：用户问「你能做什么」时返回宿主侧各域能力清单。
  * 2026-10-22 复审：生活 12 域（Feature Catalog 分类面）与 Agent World 状态分支
- * 已移除——某域有哪些工具走 tool_discover({domain})，世界状态走 world.status；
- * 本工具只回答「宿主侧有什么能力域、各自干什么」。
+ * 已移除——某域有哪些工具走 tool_discover({domain})；本工具只回答「宿主侧有什么
+ * 能力域、各自干什么」。2026-12-14：aip / life_assistant / social_feed / world 随对应
+ * 工具一并删除，枚举与 agent-capabilities 的 CAPABILITY_DOMAINS 保持同源。
  */
 export const AGENT_CAPABILITY_QUERY_CHAT_TOOLS: ChatCompletionTool[] = [  {
     type: "function",
@@ -628,15 +490,15 @@ export const AGENT_CAPABILITY_QUERY_CHAT_TOOLS: ChatCompletionTool[] = [  {
       name: "agent.query_capabilities",
       description:
         "查询宿主侧各能力域的清单与说明。用户问「你能做什么/你有哪些功能」时调用，按域给出能力描述；" +
-        "需要某域具体工具的参数 schema 时优先用 tool_discover；Agent World 的注册/点数/技能状态用 world.status。结果会保留在对话上下文供后续参考。",
+        "需要某域具体工具的参数 schema 时优先用 tool_discover。结果会保留在对话上下文供后续参考。",
       parameters: {
         type: "object",
         properties: {
           domain: {
             type: "string",
-            enum: ["wallet", "calendar", "weather", "sub_agent", "aip", "web", "life_assistant", "phone", "entertainment", "social_feed", "agent_account", "system", "all"],
+            enum: ["wallet", "calendar", "weather", "market", "sub_agent", "web", "voice", "entertainment", "agent_account", "system", "finance_deep", "code_sandbox", "shopping_order", "shopping_compare", "browser", "shared_browser", "ride_hailing", "home_services", "restaurant_booking", "travel_booking", "all"],
             description:
-              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, sub_agent=子Agent委派, aip=AIP协议, web=网页浏览, life_assistant=生活助手, phone=手机与语音触达（短信/通话记录查询、虚拟电话）, entertainment=娱乐互动, agent_account=账号注册, system=系统管理。",
+              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, market=行情, sub_agent=子Agent委派, web=网页浏览, voice=语音, entertainment=娱乐互动, agent_account=账号注册, system=系统管理, finance_deep=财务, code_sandbox=代码沙盒, shopping_order=购物下单, shopping_compare=购物比价, browser/shared_browser=浏览器, ride_hailing=打车, home_services=家政, restaurant_booking=餐厅预订, travel_booking=机票酒店。",
           },
         },
         additionalProperties: false,

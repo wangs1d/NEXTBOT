@@ -25,7 +25,7 @@ import { BROWSER_SESSION_SITES, type BrowserSessionSiteId } from "../../../servi
  * 与现有能力的边界：
  *   - shopping.compare.*：只读比价/降价监控，不下单；买前比价 → 本工具族下单
  *   - browser.fetch_page：只读抓页读价，明文禁止下单；本工具突破此边界
- *   - shopping.suggest：仅比价建议，不执行下单
+ *   - shopping.compare：只读比价，不执行下单
  *   - wallet.purchase：纯内存记账；本工具真实下单后经消费管家自动入账
  *
  * 支付边界：**只点提交订单，不点支付**。订单落本地表（so_* 单号）；
@@ -71,7 +71,7 @@ export const SHOPPING_ORDER_CHAT_TOOLS: ChatCompletionTool[] = [
         "（POST /integrations/browser-sessions/import + /consent）。沙箱模式下也可用。\n" +
         "**空结果不等于需要登录**：只有回执带 humanRequired / loginRequired 时才是需要用户本人扫码登录或过验证" +
         "（已在内置浏览器打开页面，告诉用户去登录/验证并点「我已完成」）；普通没搜到或超时如实说明、可换关键词重试。\n" +
-        "与 browser.fetch_page（只读读价）/ shopping.suggest（仅比价建议）的区别：" +
+        "与 browser.fetch_page（只读读价）/ shopping.compare（只读比价）的区别：" +
         "本工具为后续下单做准备，返回的商品列表可直接传给 shopping.order.place。\n" +
         `已实现 adapter 的平台：${SHOPPING_PLATFORM_ENUM.join("/")}；枚举外的平台没有实现，调用会返回「暂不支持」。\n` +
         "品类建议：杂货/日用品/外卖用 meituan（或 jd 超市）；演唱会/话剧/演出票用 damai 或 maoyan" +
@@ -128,7 +128,7 @@ export const SHOPPING_ORDER_CHAT_TOOLS: ChatCompletionTool[] = [
         "确认 token 5 分钟过期；**只提交订单、不支付**。\n" +
         "提交成功后订单落本地表（状态 pending_payment）：拿到支付宝收银台链接的订单可用 " +
         "shopping.pay.submit 代付（用户本人支付宝确认扣款），其余引导用户去平台 App 支付。\n" +
-        "与 wallet.purchase（仅记账）/ shopping.suggest（仅建议）/ shopping.compare（只读比价）的区别：本工具真实提交订单。\n" +
+        "与 wallet.purchase（仅记账）/ shopping.compare（只读比价）的区别：本工具真实提交订单。\n" +
         "下单前必须先返回确认摘要让用户确认，得到用户明确同意后再带 confirm=true+token 执行。",
       parameters: {
         type: "object",

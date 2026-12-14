@@ -15,7 +15,7 @@ process.env.AGENT_TOOL_SEARCH_EMBEDDING = "off";
 const { getBuiltinAgentChatTools } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
 );
-const { dedupeToolsByName } = await import("../src/external-model/lane-tool-sets.js");
+const { dedupeToolsByName } = await import("../src/external-model/tool-exposure-sets.js");
 const { buildDomainCards, CARD_TOOLS_PER_DOMAIN } = await import(
   "../src/tools/tool-search/domain-cards.js"
 );
@@ -38,11 +38,8 @@ const registerFns = [
   "../src/skills/builtin/merchant-order-skills.js",
   "../src/skills/builtin/alipay-payment-skills.js",
   "../src/skills/builtin/picture-skills.js",
-  "../src/skills/builtin/habit-loop-skills.js",
   "../src/skills/builtin/arrival-concierge-skills.js",
   "../src/skills/builtin/finance-ingest-skills.js",
-  "../src/skills/builtin/virtual-phone-skills.js",
-  "../src/skills/builtin/agent-world-identity-skills.js",
 ] as const;
 
 for (const modPath of registerFns) {

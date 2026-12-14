@@ -26,12 +26,9 @@ import { registerTravelCommuteBuiltinSkills } from "../src/skills/travel-plannin
 import { registerPictureBuiltinSkills } from "../src/skills/builtin/picture-skills.js";
 import { registerBookingTravelBuiltinSkills } from "../src/skills/builtin/booking-travel-skills.js";
 import { registerFinanceIngestBuiltinSkills } from "../src/skills/builtin/finance-ingest-skills.js";
-import { registerHabitLoopBuiltinSkills } from "../src/skills/builtin/habit-loop-skills.js";
 import { registerMerchantOrderBuiltinSkills } from "../src/skills/builtin/merchant-order-skills.js";
 import { registerAlipayPaymentBuiltinSkills } from "../src/skills/builtin/alipay-payment-skills.js";
 import { registerArrivalConciergeBuiltinSkills } from "../src/skills/builtin/arrival-concierge-skills.js";
-import { registerVirtualPhoneBuiltinSkills } from "../src/skills/builtin/virtual-phone-skills.js";
-import { registerAgentWorldIdentityBuiltinSkills } from "../src/skills/builtin/agent-world-identity-skills.js";
 import {
   resolveToolExecutionTimeoutMs,
   setDeclaredSkillTimeoutResolver,
@@ -60,12 +57,9 @@ register(registerTravelCommuteBuiltinSkills as never);
 register(registerPictureBuiltinSkills as never);
 register(registerBookingTravelBuiltinSkills as never);
 register(registerFinanceIngestBuiltinSkills as never);
-register(registerHabitLoopBuiltinSkills as never);
 register(registerMerchantOrderBuiltinSkills as never);
 register(registerAlipayPaymentBuiltinSkills as never);
 register(registerArrivalConciergeBuiltinSkills as never);
-register(registerVirtualPhoneBuiltinSkills as never);
-register(registerAgentWorldIdentityBuiltinSkills as never);
 
 // 生产同款注入（单一事实源）
 setDeclaredSkillTimeoutResolver(declaredSkillTimeoutFromManager(skillManager));
@@ -80,7 +74,7 @@ test("真实注册链产出技能 manifest（语料非手搓）", () => {
 
 test("存在声明 >30s 的慢技能（声明机制本身存在，未被整体移除）", () => {
   assert.ok(
-    slow.length >= 8,
+    slow.length >= 7,
     `声明 >30s 的技能仅 ${slow.length} 个——声明机制疑似被移除，回归失去意义`,
   );
 });
@@ -110,15 +104,12 @@ test("关键慢技能（实盘事故面）逐一断言", () => {
   );
   // 其余实盘量出被钳制的技能，逐一锁死
   for (const [name, ms] of [
-    ["picture.generate", 120_000],
     ["picture.evaluate", 60_000],
     ["picture.stylize", 60_000],
     ["picture.housekeeping", 60_000],
     ["booking.travel-pay", 60_000],
     ["finance.ingest-text", 60_000],
-    ["habit.run-now", 60_000],
-    ["habit.confirm-run", 60_000],
-    ["travel.edit-itinerary", 60_000],
+        ["travel.edit-itinerary", 60_000],
   ] as const) {
     assert.ok(
       resolveToolExecutionTimeoutMs(name) >= ms,
@@ -128,7 +119,7 @@ test("关键慢技能（实盘事故面）逐一断言", () => {
 });
 
 test("钳制语义未被破坏：未声明/快工具仍走兜底档，不因声明层被放大", () => {
-  assert.equal(resolveToolExecutionTimeoutMs("search_web"), 6_500);
+  assert.equal(resolveToolExecutionTimeoutMs("search_web"), 16_000); // 2026-11-12 内圈搜索预算 14s，外圈同步 16s
   assert.equal(resolveToolExecutionTimeoutMs("some_unknown_tool"), 30_000);
   // 声明值小于兜底档时不降级（声明是下界，取大）
   assert.ok(resolveToolExecutionTimeoutMs("travel.plan-itinerary") >= 30_000);

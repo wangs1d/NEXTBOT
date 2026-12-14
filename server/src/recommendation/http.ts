@@ -4,7 +4,7 @@
  *   GET  /api/recommendation/products        商品库清单（摘要，含图片路径）
  *   GET  /api/recommendation/media/:file     商品图/试色图（文件名白名单）
  *
- * 推荐对话本身不走独立通道：主聊天中由 shopping.suggest 工具触发，
+ * 推荐对话本身不走独立通道：主聊天中的工具触发入口已于 2026-12-14 删除，
  * 卡片经 tool-card-registry 内联渲染。
  */
 

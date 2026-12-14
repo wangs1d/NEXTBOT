@@ -13,8 +13,8 @@ process.env.AGENT_TOOL_SEARCH_ENABLED = "on";
 const { getBuiltinAgentChatTools } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
 );
-const { buildDomainPreloadTools, buildLaneCoreTools, dedupeToolsByName } = await import(
-  "../src/external-model/lane-tool-sets.js"
+const { buildDomainPreloadTools, buildResidentTools, dedupeToolsByName } = await import(
+  "../src/external-model/tool-exposure-sets.js"
 );
 const { buildDomainCards } = await import("../src/tools/tool-search/domain-cards.js");
 const { domainsForTool, DOMAIN_REGISTRY } = await import(
@@ -37,11 +37,8 @@ const registerFns = [
   ["merchant-order", "../src/skills/builtin/merchant-order-skills.js"],
   ["alipay-payment", "../src/skills/builtin/alipay-payment-skills.js"],
   ["picture", "../src/skills/builtin/picture-skills.js"],
-  ["habit-loop", "../src/skills/builtin/habit-loop-skills.js"],
   ["arrival-concierge", "../src/skills/builtin/arrival-concierge-skills.js"],
   ["finance-ingest", "../src/skills/builtin/finance-ingest-skills.js"],
-  ["virtual-phone", "../src/skills/builtin/virtual-phone-skills.js"],
-  ["agent-world-identity", "../src/skills/builtin/agent-world-identity-skills.js"],
 ] as const;
 
 for (const [, modPath] of registerFns) {
@@ -119,7 +116,7 @@ for (const fam of families.keys()) {
 }
 
 // ── ③ L1 预载 vs tool_discover 实际召回 ──
-const core = buildLaneCoreTools("chat", merged, []);
+const core = buildResidentTools(merged, []);
 const coreNames = new Set(core.map(toolName));
 const prepared = prepareToolsWithToolSearch(core, merged);
 const catalog = prepared.deferredCatalog;

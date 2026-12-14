@@ -15,7 +15,7 @@ import type { ChatCompletionMessageParam, ChatCompletionTool } from "openai/reso
  *   tail    —— 末条 user 消息（动态层沉底处，天然逐轮变化，不参与归因）
  *
  * 与上一请求比对：tools/system 任一变化即归因告警（history 增长属正常）。
- * 基线 key = sessionId|stage（对话面/任务面各自基线，防车道交替误报）。
+ * 基线 key = sessionId|stage（对话面/任务面各自基线，防轮面交替误报）。
  *
  * 日志一行直击：
  *   [prefix-watchdog] tools-churn stage=... sess=... tools=ab12cd34(prev=9988aa11)

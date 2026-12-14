@@ -1,7 +1,7 @@
 /**
  * 域注册表一致性测试（2026-10-01 S0 统一配套）。
  *
- * 三张历史表（lane-tool-sets / resolve-chat-tools 各自的 CAPABILITY_TOOL_PREFIXES
+ * 三张历史表（lane-tool-sets（已改名 tool-exposure-sets）/ resolve-chat-tools 各自的 CAPABILITY_TOOL_PREFIXES
  * 副本 + TOOL_CATEGORIES）已收敛为 domain-registry 单表。本文件锁定两件事：
  *  1. 束投影等价性：域投影结果 ⊇ 旧前缀表结果（media/write 精确等价；
  *     search 允许且有意识超集 = internet.* 归入检索域）；
@@ -22,15 +22,15 @@ const {
   domainsForTool,
   toolInCapabilityDomains,
 } = await import("../src/tools/tool-search/tool-category.js");
-const { toolsMatchingCapabilityBeam } = await import("../src/external-model/lane-tool-sets.js");
+const { toolsMatchingCapabilityBeam } = await import("../src/external-model/tool-exposure-sets.js");
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
-/** 旧前缀表（S0 删除前的 lane-tool-sets 原文，等价性基准） */
+/** 旧前缀表（S0 删除前的 lane-tool-sets 原文，等价性基准；该文件现名 tool-exposure-sets） */
 const LEGACY_PREFIXES: Record<string, string[]> = {
   search: ["search_web", "search", "fetch_web", "deep_search", "hot_rankings", "info.", "weather.", "clock."],
   media: ["search_images", "search_videos", "photo", "media", "image"],
   write: [
-    "calendar.", "reminder", "voice.", "phone.", "shopping.", "commitment.",
+    "calendar.", "reminder", "voice.", "shopping.", "commitment.",
     "wallet.", "agent.", "surface.",
   ],
 };
@@ -63,9 +63,9 @@ test("束投影等价性：域投影 ⊇ 旧前缀表；media/write 精确等价
       // 复合工具面（2026-11）：search_web/fetch_web 收编为 web_search/web_fetch，
       // 两者仍归检索域，属同一「有意识超集」。
       search: ["internet.", "web_search", "web_fetch"],
-      // 复合工具面（2026-11）：calendar/voice/phone 由整族收编为裸名，
+      // 复合工具面（2026-11）：calendar/voice 由整族收编为裸名，
       // 旧前缀表只认带点号的细名，故裸名同样记为有意识超集。
-      write: ["calendar", "voice", "phone", "finance", "payment"],
+      write: ["calendar", "voice", "finance", "payment"],
       // media 束：复合后图片/视频检索统一走 web_search，属有意识超集。
       media: ["video.grab", "web_search"],
     };
@@ -127,11 +127,8 @@ test("技能族域归属完整性（真实装配链语料）：无族落 misc、
     "../src/skills/builtin/merchant-order-skills.js",
     "../src/skills/builtin/alipay-payment-skills.js",
     "../src/skills/builtin/picture-skills.js",
-    "../src/skills/builtin/habit-loop-skills.js",
     "../src/skills/builtin/arrival-concierge-skills.js",
     "../src/skills/builtin/finance-ingest-skills.js",
-    "../src/skills/builtin/virtual-phone-skills.js",
-    "../src/skills/builtin/agent-world-identity-skills.js",
   ] as const;
   for (const path of modulePaths) {
     const mod: Record<string, unknown> = await import(path);
@@ -169,5 +166,5 @@ test("技能族域归属完整性（真实装配链语料）：无族落 misc、
     if (domains.length === 1 && domains[0] === "misc") misc.push(name);
   }
   assert.ok(misc.length <= 8, `真实语料下 misc 兜底堆积(${misc.length}): ${misc.join(",")}`);
-  assert.ok(families.size >= 6, `技能族过少(${families.size})，覆盖断言失真`);
+  assert.ok(families.size >= 5, `技能族过少(${families.size})，覆盖断言失真`); // habit/virtual-phone/agentworld 技能族已删（2026-12-14）
 });

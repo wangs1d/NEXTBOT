@@ -1,4 +1,3 @@
-import type { WorldService } from "@nextbot/agent-world";
 import { UnifiedErrorCode } from "@nextbot/agent-protocol";
 import {
   getToolMetadata as inferToolMetadata,
@@ -165,7 +164,6 @@ export class ToolRegistry {
   private readonly tools = new Map<string, ToolHandler>();
   private readonly metadata = new Map<string, ToolMetadata & { checkFn?: ToolAvailabilityCheck }>();
   private skillManager?: SkillManager;
-  private worldService?: WorldService | null;
   /** 工具执行成功通知器（装配层注入：消费类工具成功 → HookBus tool.executed） */
   private toolExecutedNotifier?: ToolExecutedNotifier;
   /**
@@ -212,9 +210,6 @@ export class ToolRegistry {
   /**
    * 用于校验社区 Skill 是否已被当前会话购买（个人房 `roomId === sessionId`）。
    */
-  setWorldService(service: WorldService | null): void {
-    this.worldService = service;
-  }
 
   /**
    * 设置 Skill 管理器（可选）
@@ -270,9 +265,6 @@ export class ToolRegistry {
       return { ok: false, errorCode: UnifiedErrorCode.ToolDenied, reason: sandboxDeniedToolMessage(registryName) };
     }
     if (manifest?.enabled === false) return { ok: false, errorCode: UnifiedErrorCode.ToolUnavailable, reason: "Skill disabled" };
-    if (manifest?.kind === "community" && this.worldService && !this.worldService.getExisting(resolveActorId(context))?.ownedSkillIds.includes(registryName)) {
-      return { ok: false, errorCode: UnifiedErrorCode.ToolDenied, reason: "Community skill not owned" };
-    }
     const availability = await this.checkAvailability(registryName, context);
     return { ...availability, ...(!availability.ok ? { errorCode: UnifiedErrorCode.ToolUnavailable } : {}) };
   }
@@ -340,20 +332,6 @@ export class ToolRegistry {
 
     // 优先尝试通过 Skill 管理器执行
     if (this.skillManager) {
-      const manifest = this.skillManager.get(registryName);
-      if (
-        manifest?.kind === "community" &&
-        this.worldService &&
-        !this.worldService.getOrCreateRoom(actorId, actorId).ownedSkillIds.includes(registryName)
-      ) {
-        return {
-          ok: false,
-          result: {
-            error: `未拥有该社区技能，无法调用：${registryName}（请在世界商店购买后再试）`,
-            errorCode: UnifiedErrorCode.ToolDenied,
-          },
-        };
-      }
       const skillStartedAt = performance.now();
       const skillResult = await this.skillManager.execute(registryName, input, context);
       if (skillResult.ok) {

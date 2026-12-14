@@ -161,7 +161,6 @@ class VirtualPhone {
 const stubs = {
   sessionService: { upsert: () => {} },
   realFundsWallet: { bootstrap: () => {} },
-  worldService: { getOrCreate: () => ({}) },
   auditService: { record: async () => {} },
   wsConnectionRegistry: {
     register: () => {},

@@ -25,8 +25,8 @@ function fakeRegistry(kit: PictureKit): PictureKitRegistry {
 
 const skills = createPictureBuiltinSkills({ pictureKits: fakeRegistry(fakeKit(() => ({ success: true }))) });
 
-test("picture skill 家族：9 个定义全部通过元数据校验且名字唯一", () => {
-  assert.equal(skills.length, 9);
+test("picture skill 家族：8 个定义全部通过元数据校验且名字唯一", () => {
+  assert.equal(skills.length, 8);
   const names = skills.map((s) => s.metadata.name);
   assert.equal(new Set(names).size, names.length);
   for (const skill of skills) {
@@ -39,7 +39,6 @@ test("picture skill 家族：9 个定义全部通过元数据校验且名字唯�
       "picture.analyze",
       "picture.evaluate",
       "picture.gallery",
-      "picture.generate",
       "picture.housekeeping",
       "picture.memories",
       "picture.process",
@@ -54,7 +53,6 @@ test("picture skill 家族：kind 均为 builtin，写类 skill 声明 storage:w
     assert.equal(skill.metadata.kind, "builtin", skill.metadata.name);
   }
   const writeSkills = new Set([
-    "picture.generate",
     "picture.process",
     "picture.store",
     "picture.stylize",
@@ -68,13 +66,13 @@ test("picture skill 家族：kind 均为 builtin，写类 skill 声明 storage:w
 
 test("invokeRaw 型 handler：成功响应映射为 ok:true 且字段平铺", async () => {
   const kit = fakeKit((toolName) => {
-    assert.equal(toolName, "image_generate");
+    assert.equal(toolName, "image_analyze");
     return { success: true, result: { images: [{ path: "a.webp" }], count: 1 } };
   });
-  const [generate] = createPictureBuiltinSkills({ pictureKits: fakeRegistry(kit) }).filter(
-    (s) => s.metadata.name === "picture.generate",
+  const [analyze] = createPictureBuiltinSkills({ pictureKits: fakeRegistry(kit) }).filter(
+    (s) => s.metadata.name === "picture.analyze",
   ) as SkillDefinition[];
-  const result = await generate.handler({ prompt: "一只橘猫" }, {} as never);
+  const result = await analyze.handler({ input: "a.jpg" }, {} as never);
   assert.equal(result.ok, true);
   assert.equal(result.count, 1);
 });

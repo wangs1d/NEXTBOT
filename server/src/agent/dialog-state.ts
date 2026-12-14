@@ -39,7 +39,6 @@ class DialogStateStore {
     "search_images",
     "search_images_batch",
     "search_videos",
-    "image.generate",
   ]);
 
   private static deliveryNote(turn: DialogTurnState): string {

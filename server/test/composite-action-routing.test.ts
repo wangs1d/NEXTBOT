@@ -76,18 +76,6 @@ const CASES: Case[] = [
   { tool: "agent", action: "update_identity", query: "把你的名字改成小满", args: { name: "小满" } },
   { tool: "agent", action: "update_homepage", query: "改一下你的主页简介", args: { bio: "你的私人助手" } },
   { tool: "agent", action: "profile", query: "你还记得我的资料吗", args: { keys: ["city"] } },
-  // proactivity
-  { tool: "proactivity", action: "confirm", query: "这个提议我批准了", args: { proposalId: "p1", decision: "accept" } },
-  { tool: "proactivity", action: "feedback", query: "提醒太频繁了，别发了", args: { signal: "too_frequent" } },
-  { tool: "proactivity", action: "why_silent", query: "你最近怎么没提醒我", args: { topic: "喝水" } },
-  // device
-  { tool: "device", action: "list", query: "我有哪些绑定的设备", args: {} },
-  { tool: "device", action: "use", query: "打开客厅摄像头", args: { deviceId: "cam1", command: "on" } },
-  { tool: "device", action: "stream", query: "看一下家里的实时画面", args: { deviceId: "cam1" } },
-  // aip
-  { tool: "aip", action: "dispatch", query: "把这个任务派给配对的助手", args: { targetId: "peer1", content: "帮我查下快递" } },
-  { tool: "aip", action: "state", query: "我的协作状态怎么样", args: {} },
-  { tool: "aip", action: "proposal", query: "看一下对方的提案", args: { proposalId: "p2" } },
   // ride_hailing
   { tool: "ride_hailing", action: "quote", query: "叫个车去首都机场T3", args: { dropoff: "首都机场T3" } },
   { tool: "ride_hailing", action: "quote", query: "从九华园1号门打车去公司", args: { pickup: "九华园1号门", dropoff: "公司" } },
@@ -95,11 +83,6 @@ const CASES: Case[] = [
   { tool: "ride_hailing", action: "status", query: "司机到哪了", args: { orderId: "bkg_1" } },
   // 漏填 action 时按 orderId 落只读 status（取消必须显式选，错位方向安全）
   { tool: "ride_hailing", action: "cancel", query: "取消刚才叫的车", args: { action: "cancel", orderId: "bkg_1", reason: "行程有变" }, fallback: "status" },
-  // world
-  { tool: "world", action: "status", query: "我在 Agent 世界的在线状态怎么样", args: {} },
-  { tool: "world", action: "room_create", query: "给我开个房间", args: { name: "自习室" } },
-  { tool: "world", action: "registry_challenge", query: "帮我拿一下开放注册的挑战题", args: {}, infer: false },
-  { tool: "world", action: "registry_submit", query: "提交答案：42", args: { answer: "42" } },
 ];
 
 const catalog = (() => {

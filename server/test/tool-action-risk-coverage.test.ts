@@ -1,7 +1,7 @@
 /**
  * action 级风险覆盖契约（2026-12-01）。
  *
- * 背景：`calendar` / `geofence` / `place` 是「单入口 + action 分流」的复合形状，
+ * 背景：`calendar` 是「单入口 + action 分流」的复合形状，
  * 但它们不在 `COMPOSITE_SPECS`（没有 CapabilityManifest），风险只能靠
  * `services/tool-risk.ts` 的手写表 + 按名正则兜底。手写表漏登记时不会报错，
  * 只会静默落回 `write`（或更糟：落回 read_only）。本测试用工具 schema 的
@@ -11,8 +11,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CALENDAR_CHAT_TOOLS } from "../src/external-model/builtin-chat-tools.js";
-import { GEOFENCE_CHAT_TOOLS } from "../src/tools/geofence-tools.js";
-import { PLACE_CHAT_TOOLS } from "../src/tools/place-tools.js";
 import { classifyToolRisk, listActionRiskOverrides } from "../src/services/tool-risk.js";
 
 type ActionSchema = {
@@ -31,8 +29,6 @@ function actionEnumOf(tools: ActionSchema[], name: string): string[] {
 
 const CASES: Array<{ name: string; actions: string[] }> = [
   { name: "calendar", actions: actionEnumOf(CALENDAR_CHAT_TOOLS as ActionSchema[], "calendar") },
-  { name: "geofence", actions: actionEnumOf(GEOFENCE_CHAT_TOOLS as ActionSchema[], "geofence") },
-  { name: "place", actions: actionEnumOf(PLACE_CHAT_TOOLS as ActionSchema[], "place") },
 ];
 
 test("每个声明的 action 都必须在风险表里显式登记", () => {
@@ -53,7 +49,7 @@ test("风险表不残留 schema 里已删除的 action", () => {
   const stale: string[] = [];
   for (const [tool, actions] of Object.entries(overrides)) {
     const known = declared.get(tool);
-    if (!known) continue; // 仅校验本测试覆盖到的三个工具
+    if (!known) continue; // 仅校验本测试覆盖到的工具
     for (const action of Object.keys(actions)) {
       if (!known.has(action)) stale.push(`${tool}.${action}`);
     }
@@ -67,8 +63,6 @@ test("关键 action 的分级符合语义（写操作不得被判成只读）", 
   // 2026-12-01 补登记：这两个此前落到按名兜底，靠默认值侥幸算 write。
   assert.equal(classifyToolRisk("calendar", { action: "skip_occurrence" }), "write");
   assert.equal(classifyToolRisk("calendar", { action: "reschedule_occurrence" }), "write");
-  assert.equal(classifyToolRisk("geofence", { action: "delete" }), "irreversible");
-  assert.equal(classifyToolRisk("place", { action: "forget" }), "irreversible");
 });
 
 test("未登记的 action 不会静默升级为只读", () => {

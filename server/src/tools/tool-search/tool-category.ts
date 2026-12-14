@@ -1,7 +1,7 @@
 /**
  * 域注册表（DomainRegistry）——工具归属的唯一事实源（2026-10-01 S0 统一）。
  *
- * 此前工具归属散在三张表：lane-tool-sets.CAPABILITY_TOOL_PREFIXES（束投影）、
+ * 此前工具归属散在三张表：tool-exposure-sets 前身 lane-tool-sets 的 CAPABILITY_TOOL_PREFIXES（束投影，已删）、
  * resolve-chat-tools.CAPABILITY_TOOL_PREFIXES（delegate 裁剪的私有副本）、
  * 本文件 TOOL_CATEGORIES（域推断）——同一问题三个答案。现收敛为本表一个答案，
  * 三个消费点：束投影（路由预载）、域卡（能力面展示）、域拉取（tool_discover
@@ -54,43 +54,13 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
   {
     name: "media",
     summary: "找图/找视频/壁纸/摄像头画面",
-    prefixes: ["photo", "media", "image"],
+    prefixes: ["photo"],
     secondaryTools: ["web_search"],
   },
   {
     name: "calendar",
     summary: "日程/会议/待办的创建与查询",
     prefixes: ["calendar", "calendar."],
-    secondaryTools: [],
-  },
-  {
-    name: "watch",
-    summary: "盯梢任务（盯邮件/盯消息，相关消息一到主动报告，含截止时间推理）",
-    prefixes: ["watch."],
-    secondaryTools: [],
-  },
-  {
-    name: "geofence",
-    summary: "位置围栏（到家/离家触发提醒）",
-    prefixes: ["geofence", "geofence."],
-    secondaryTools: ["place"],
-  },
-  {
-    name: "place",
-    summary: "地点语义与行程（家/公司/常去地点、今天去了哪、出行习惯）",
-    prefixes: ["place"],
-    secondaryTools: ["geofence"],
-  },
-  {
-    name: "email",
-    summary: "邮件/短信主动发送（收件由邮件盯件自动进消息中心）",
-    prefixes: ["email.", "sms."],
-    secondaryTools: [],
-  },
-  {
-    name: "phone",
-    summary: "电话/短信/号码管理",
-    prefixes: ["phone.", "phone"],
     secondaryTools: [],
   },
   {
@@ -135,12 +105,6 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
     secondaryTools: [],
   },
   {
-    name: "device",
-    summary: "设备状态与控制",
-    prefixes: ["device.", "device"],
-    secondaryTools: [],
-  },
-  {
     name: "surface",
     summary: "桌面浮层展示（召唤/收起悬浮卡）",
     prefixes: ["surface."],
@@ -166,30 +130,6 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
     name: "agent",
     summary: "智能体自我与跨agent协作（注册/能力查询）",
     prefixes: ["agent.", "agent"],
-    secondaryTools: [],
-  },
-  {
-    name: "proactivity",
-    summary: "主动性反馈（确认/解释/校准）",
-    prefixes: ["proactivity.", "proactivity"],
-    secondaryTools: [],
-  },
-  {
-    name: "interest",
-    summary: "关注点管理（追踪人物/话题动态）",
-    prefixes: ["interest."],
-    secondaryTools: [],
-  },
-  {
-    name: "world",
-    summary: "Agent World 注册/房间/世界状态（world.*）",
-    prefixes: ["world.", "world"],
-    secondaryTools: [],
-  },
-  {
-    name: "aip",
-    summary: "AIP 协议分发",
-    prefixes: ["aip.", "aip"],
     secondaryTools: [],
   },
   {
@@ -250,18 +190,15 @@ export function familyDomainOf(domain: string): string {
  * 可读摘要。缺省时用通用文案，不影响域可用性。
  *
  * 为什么需要它：历史上每个新技能族都要手工往 DOMAIN_REGISTRY 加域/加 secondaryTools
- * ——travel 加了、alipay 加了、habit/booking/picture/finance/virtual-phone/agentworld
+ * ——travel 加了、alipay 加了、booking/picture/finance
  * 忘了加，六族全落 misc（实测 misc 35 个 > 域卡 14 上限 → 21 个工具从能力面消失、
  * 按域 tool_discover 返回「未知能力域」、L1 域预载整族漏召）。逐族补白名单="打地鼠"，
  * 正解是「前缀即域」的确定性派生 + 本表补可读性。
  */
 export const DERIVED_DOMAIN_SUMMARIES: Record<string, string> = {
-  habit: "习惯养成（打卡/规律提醒/习惯清单）",
   booking: "预订下单（机票/酒店/门票的支付与出票）",
   picture: "照片/图库（生成/美化/整理/回忆）",
   finance: "记账与账单导入（邮箱/文本账单接入）",
-  "virtual-phone": "虚拟手机号（申请/状态查询）",
-  agentworld: "Agent World 身份（注册/改名/验证）",
   travel_booking: "机票/火车票/酒店实时报价（飞猪 FlyAI 等多源比价，带真实预订链接）",
 };
 
@@ -270,7 +207,7 @@ const BRIDGE_TOOL_NAMES = new Set(["tool_discover"]);
 
 /**
  * 前缀派生域（2026-10-10 根修）：注册表显式前缀都没命中时，取注册名的首段
- * （`.` 之前）作为该工具的域——技能族工具（habit.create-rule → habit）与长尾
+ * （`.` 之前）作为该工具的域——技能族工具（booking.travel-pay → booking）与长尾
  * 工具（video.find → video）因此自动成域，不必手工登记。无点号名返回 null。
  *
  * 确定性：纯字符串切分，同注册名恒同结果。
@@ -347,7 +284,6 @@ export const ROUTE_BEAM_DOMAINS: Record<string, string[]> = {
   write: [
     "calendar",
     "voice",
-    "phone",
     "shopping",
     "wallet",
     "agent",

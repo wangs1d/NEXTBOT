@@ -123,9 +123,9 @@ export class MiniMaxProvider extends AbstractChatProvider {
     effectiveStreamOpts: AgentStreamOptions,
     model?: string,
   ): Record<string, unknown> {
-    // chat 车道采样放开（基类共享；2026-10-07 前 MiniMax 路径未接，语感治理采样静默失效）
+    // 对话面采样放开（基类共享；2026-10-07 前 MiniMax 路径未接，语感治理采样静默失效）
     return {
-      ...this.chatLaneSamplingExtraBody(effectiveStreamOpts),
+      ...this.chatSamplingBoostExtraBody(effectiveStreamOpts),
       ...minimaxExtraBody(effectiveStreamOpts, model ?? this.model),
     };
   }

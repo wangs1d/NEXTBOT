@@ -96,7 +96,6 @@ async function withAssembledMemory(
 
   const builder = new PromptContextBuilder({
     agentMemorySyncService: null,
-    worldService: null,
     skillManager: null,
     virtualPhoneService: null,
   });

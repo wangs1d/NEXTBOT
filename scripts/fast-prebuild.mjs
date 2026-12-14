@@ -1,6 +1,6 @@
 /**
- * server 依赖包（agent-world / agent-protocol / picture）快速预构建。
- * 取代原 predev:server 的串行 4 遍 tsc（agent-world 还被构建两遍）：
+ * server 依赖包（agent-protocol / picture）快速预构建。
+ * 取代原 predev:server 的串行多遍 tsc：
  * - 源码 mtime 不新于 dist 时整包跳过 —— 开机自启无代码改动时走最快路径
  * - 确实需要重建的包并行执行 tsc（直接调根目录 typescript，免 npm/npx 开销）
  * 任一构建失败以非零码退出，交由上游 npm 链 / autostart 退避层感知。
@@ -15,11 +15,9 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TSC = path.join(REPO, "node_modules", "typescript", "bin", "tsc");
 
 // 各包源码扫描范围须与各自 tsconfig.build.json 的 include/exclude 语义一致：
-// agent-world 源码平铺在包根目录（include ./**/*.ts），其余两个包是标准 src/ 布局
+// agent-protocol / picture 是标准 src/ 布局
 const PACKAGES = [
   {
-    name: "@nextbot/agent-world",
-    dir: "agent-world",
     tsconfig: "tsconfig.build.json",
     srcRoots: ["."],
     pruneDirs: new Set(["node_modules", "dist", "standalone", "tests", ".git"]),

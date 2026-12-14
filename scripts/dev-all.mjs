@@ -50,7 +50,7 @@ if (toStart.length === 0) {
 }
 
 // 依赖包构建由 predev:server（scripts/fast-prebuild.mjs）负责：mtime 没变就跳过，
-// 有变化才并行重建 —— 这里不再串行预构建一遍 agent-world（原实现重复构建两次）。
+// 有变化才并行重建 —— 这里不再串行预构建（历史实现重复构建）。
 
 const children = [];
 for (const svc of toStart) {

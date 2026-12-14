@@ -3,7 +3,7 @@
 // 统一的跨分区 / 跨 Agent / 到用户的通信枢纽。
 // 所有方法都是事件驱动，不让 LLM 决定要不要通知。
 // - 进程内通信：HookBus
-// - 跨 Agent 通信：AIP 协议
+// - 跨 Agent 通信：进程内 synapse 事件（AIP 已随 Agent World 删除）
 // - 推送给用户：WebSocket
 // - 离线存储：MessageHub
 import { randomUUID } from "node:crypto";
@@ -37,18 +37,6 @@ interface MessageHubLike {
   createOutbound?(input: { actorId: string; conversationId?: string; text: string; platform?: string }): Promise<unknown>;
 }
 
-// AipService 外观：跨 Agent 投递（dispatch 同步返回结果对象）
-interface AipServiceLike {
-  dispatch(params: {
-    fromSessionId: string;
-    toSessionId: string;
-    rawEnvelope: unknown;
-    traceId?: string;
-    chatUserMessageId?: string;
-  }):
-    | { ok: true; record: unknown; pushedToPeer: boolean }
-    | { ok: false; message: string };
-}
 
 // WsConnectionRegistry 外观：WebSocket 推送
 interface WsRegistryLike {
@@ -66,7 +54,6 @@ interface WsRegistryLike {
 export class SynapseBus {
   private hookBus: HookBusLike | null = null;
   private messageHub: MessageHubLike | null = null;
-  private aipService: AipServiceLike | null = null;
   private wsRegistry: WsRegistryLike | null = null;
 
   private started = false;
@@ -86,10 +73,6 @@ export class SynapseBus {
     console.log("[SynapseBus] 已注册 MessageHub");
   }
 
-  registerAipService(svc: AipServiceLike): void {
-    this.aipService = svc;
-    console.log("[SynapseBus] 已注册 AipService");
-  }
 
   registerWsRegistry(svc: WsRegistryLike): void {
     this.wsRegistry = svc;
@@ -232,9 +215,9 @@ export class SynapseBus {
   // ─── 核心：跨 Agent 通信 ──────────────────────────────────────
 
   /**
-   * 向目标 Agent 投递消息（走 AIP 协议）。
-   * 同时 fire 一个 synapse.agent_message 事件给进程内订阅者。
-   * AipService 未注册或投递失败时优雅降级。
+   * 向目标 Agent 投递消息。
+   * AIP 跨 Agent 投递已随 Agent World 删除（2026-12-14）：只 fire 进程内
+   * synapse.agent_message 事件给订阅者，投递恒为「进程内已受理」。
    */
   async sendToAgent(
     targetAgentId: string,
@@ -252,31 +235,6 @@ export class SynapseBus {
       timestamp: now,
     };
     this.pushRecent(msg);
-
-    if (!this.aipService) {
-      console.log("[SynapseBus] sendToAgent: AipService 未注册");
-      return { message: msg, delivered: false, error: "AipService 未注册" };
-    }
-
-    let result:
-      | { ok: true; record: unknown; pushedToPeer: boolean }
-      | { ok: false; message: string };
-    try {
-      result = this.aipService.dispatch({
-        fromSessionId: opts?.from ?? "brain",
-        toSessionId: targetAgentId,
-        rawEnvelope: message,
-      });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.log(`[SynapseBus] sendToAgent: AipService.dispatch 异常: ${errMsg}`);
-      return { message: msg, delivered: false, error: errMsg };
-    }
-
-    if (!result.ok) {
-      console.log(`[SynapseBus] sendToAgent: AIP 投递失败: ${result.message}`);
-      return { message: msg, delivered: false, error: result.message };
-    }
 
     // 通知进程内订阅者
     this.fire("synapse.agent_message", { ...message }, { source: opts?.from });

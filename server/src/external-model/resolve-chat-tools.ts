@@ -12,7 +12,7 @@ import { getBuiltinAgentChatTools } from "./openai-compatible-tool-loop.js";
 import type { AgentStreamOptions, ToolExposureProfile } from "./types.js";
 // 从 tool-search/catalog 具体模块导入而非 gateway/index 大桶——本模块被 abstract-chat-provider 引用，经桶文件会回连 providers/* 形成循环
 import { applyVisibleToolBudget } from "./visible-tool-stabilizer.js";
-import { residentNamesForLane } from "../tools/exposure/residency.js";
+import { residentToolNames } from "../tools/exposure/residency.js";
 import { computeToolsSignature } from "../tools/tool-search/catalog-version.js";
 
 export type ResolvedChatToolPlan = {
@@ -159,9 +159,9 @@ function filterToolsByCapabilities(
   });
 }
 
-/** 可视面装配：resident（chat 车道）∩ 候选集，注册表缺失的工具自动跳过。 */
+/** 可视面装配：统一常驻面 ∩ 候选集，注册表缺失的工具自动跳过。 */
 function residencyFaceForTools(tools: ChatCompletionTool[]): ChatCompletionTool[] {
-  const wanted = new Set(residentNamesForLane("chat"));
+  const wanted = new Set(residentToolNames());
   return tools.filter((t) => t.type === "function" && wanted.has(t.function?.name ?? ""));
 }
 

@@ -1,8 +1,8 @@
 /**
- * 行程上下文状态（按「用户 + 对话车道」落盘）：出发地/目的地/日期只存一份。
+ * 行程上下文状态（按「用户 + 对话通道」落盘）：出发地/目的地/日期只存一份。
  *
  * 2026-12-11 事故根因：同一条旁聊里，设备定位和长期记忆都是「兴义」，手机语音
- * 输入把「兴义」转写成了同音城市「新沂」。对话车道里没有任何「已确认出发地」
+ * 输入把「兴义」转写成了同音城市「新沂」。对话通道里没有任何「已确认出发地」
  * 的状态，模型每轮都要从「定位 / 记忆 / 用户原话」三份互相冲突的输入里重新
  * 选一个：前一轮按兴义写行程，后一轮又改口按新沂查航班。这不是提示词能兜住的
  * 问题——缺的是单一事实源。
@@ -13,8 +13,8 @@
  *     用户确认后写回；
  *   - 读取方（规划工具 / system prompt 状态块）拿到的永远是同一个值。
  *
- * 存储：data/travel-context/<actorKey>/<laneHash>.json（单文件单车道，原子写）。
- * 车道键 = side:<actor>:<id> 等结构化会话键；主聊天回落到 actorId，跨连接稳定。
+ * 存储：data/travel-context/<actorKey>/<laneHash>.json（单文件单通道，原子写）。
+ * 通道键 = side:<actor>:<id> 等结构化会话键；主聊天回落到 actorId，跨连接稳定。
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -56,7 +56,7 @@ export function sameCity(a: string | undefined | null, b: string | undefined | n
   return x === y || x.includes(y) || y.includes(x);
 }
 
-/** 车道键：主聊天（sessionId 即 actorId/连接身份）与旁聊各自一份，但主聊天不随连接变。 */
+/** 通道键：主聊天（sessionId 即 actorId/连接身份）与旁聊各自一份，但主聊天不随连接变。 */
 function laneId(actorId: string, sessionId?: string): string {
   const s = (sessionId ?? "").trim();
   if (!s || s === actorId) return "main";

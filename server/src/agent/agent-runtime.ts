@@ -1,4 +1,3 @@
-import type { WorldService } from "@nextbot/agent-world";
 import type { AgentMemorySyncService } from "../services/agent-memory-sync-service.js";
 import type { ComputeQuotaService } from "../services/compute-quota-service.js";
 import type { UserPersonalizationService } from "../services/user-personalization/user-personalization-service.js";
@@ -22,7 +21,6 @@ export type AgentCoreDependencies = {
   computeQuotaService: ComputeQuotaService | null;
   agentMemorySyncService?: AgentMemorySyncService | null;
   userPersonalizationService?: UserPersonalizationService | null;
-  worldService?: WorldService | null;
   skillManager?: SkillManager | null;
   narrativeMemory?: NarrativeMemoryPort | null;
   virtualPhoneService?: VirtualPhoneService | null;
@@ -42,7 +40,6 @@ export function createAgentCore(deps: AgentCoreDependencies): AgentCore {
     deps.computeQuotaService,
     deps.agentMemorySyncService ?? null,
     deps.userPersonalizationService ?? null,
-    deps.worldService ?? null,
     deps.skillManager ?? null,
     deps.narrativeMemory ?? null,
     deps.virtualPhoneService ?? null,

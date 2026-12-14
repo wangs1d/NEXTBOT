@@ -77,9 +77,18 @@ export class OutboundBroker {
   constructor(private readonly deps: OutboundBrokerDeps) {}
 
   messageIdOf(p: ProactiveProposal, text: string, topicId: string): string {
-    if (p.reviewedBatchId) return `pm_${p.reviewedBatchId}`;
+    // batch id 是一次评审的追踪 id，不能成为消息身份：模型失败、进程重启或
+    // 离线重试都可能创建新的 batch。评审消息必须锚在事实 finding/version 上，
+    // 这样同一批事实只对应一个冻结消息，重试只补通知。
+    const reviewedEvidence = p.reviewedBatchId && (p.usedFindingIds?.length || p.findingFingerprints?.length)
+      ? [
+          ...(p.usedFindingIds ?? []).slice().sort(),
+          ...(p.findingFingerprints ?? []).slice().sort(),
+          p.sourceVersion ?? "",
+        ].join("|")
+      : "";
     const h = createHash("sha1")
-      .update(`${p.actorId}|${topicId}|${normalizeForId(text)}`)
+      .update(`${p.actorId}|${topicId}|${p.kind}|${reviewedEvidence || p.dedupKey}|${reviewedEvidence ? "review" : normalizeForId(text)}`)
       .digest("hex")
       .slice(0, 16);
     return `pm_${h}`;

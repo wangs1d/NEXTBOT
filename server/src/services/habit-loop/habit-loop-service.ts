@@ -510,7 +510,7 @@ export class HabitLoopService {
         this.deps.outbound.send({
           actorId: rule.actorId,
           title: `习惯「${rule.name}」已暂停自动执行`,
-          text: `自动执行连续失败，已退回「每次先确认」模式。你可以在问题解决后重新开启自动（habit.update-rule ${rule.id} authorization=auto）。`,
+          text: `自动执行连续失败，已退回「每次先确认」模式。你可以在问题解决后重新开启自动。`,
           reason: "anticipation:warning",
           meta: { urgency: 6, tags: ["habit", "demotion"], habitRuleId: rule.id },
         });

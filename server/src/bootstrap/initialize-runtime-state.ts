@@ -1,8 +1,6 @@
-import { reconcileWorldA2aEscrows, restorePurchasedSkillsFromWorldState } from "@nextbot/agent-world";
 import type { AppServices } from "./types.js";
 import { measureBootStage } from "./boot-readiness.js";
 import { seedIdentityMarkdown } from "../agent/identity-markdown-seeder.js";
-import { isAgentWorldSocialEnabled } from "../config/env.js";
 
 /** 身份种子并发度：磁盘读 + KV 写，4 路足够摊平等待又不至于压满磁盘队列。 */
 const SEED_CONCURRENCY = 4;
@@ -15,7 +13,6 @@ export async function initializeRuntimeState(services: AppServices): Promise<voi
   await Promise.all([
     measureBootStage("load.agentMemorySyncService", () => services.agentMemorySyncService.load()),
     measureBootStage("load.agentPairingService", () => services.agentPairingService.load()),
-    measureBootStage("load.aipService", () => services.aipService.load()),
     measureBootStage("load.agentAccountService", () => services.agentAccountService.load()),
     measureBootStage("load.emailRegistrationService", () => services.emailRegistrationService.load()),
     measureBootStage("load.infoHubService", () => services.infoHubService.load()),
@@ -61,32 +58,10 @@ export async function initializeRuntimeState(services: AppServices): Promise<voi
     console.error("[initialize-runtime-state] 自动恢复自主任务失败:", e);
   }
 
-  // World 链路存在顺序依赖（load → 恢复技能 → 对账 → 落盘），保持串行。
-  // Agent World 社交经济域开关（AGENT_WORLD_SOCIAL_ENABLED，实验性子系统默认关闭）：
-  // 关闭时跳过技能商店购买恢复与 A2A escrow 对账（社交经济域不参与启动恢复），
-  // 开启后行为与现状一致。
-  const worldSocialEnabled = isAgentWorldSocialEnabled();
-  await measureBootStage("load.worldService.load", () => services.worldService.load());
-  await measureBootStage("load.socialFeedService.load", () => services.socialFeedService.load());
-  if (worldSocialEnabled) {
-    await restorePurchasedSkillsFromWorldState(
-      services.worldService,
-      services.skillManager,
-      services.auditService,
-    );
-  }
+  // Agent World 已删除（2026-12-14）：世界状态/社交动态/已购技能恢复/A2A escrow
+  // 对账整链下线；技能持久化仅保留 SkillManager 自身的磁盘装载。
   await measureBootStage("load.skillManager.loadEnabledFromDisk", () => services.skillManager.loadEnabledFromDisk());
   // 跨重启恢复"越用越强"的技能：procedural（经验文档）+ 自我进化 code（handlerCode）
   await measureBootStage("load.skillManager.loadProceduralSkillsFromDisk", () => services.skillManager.loadProceduralSkillsFromDisk());
   await measureBootStage("load.skillManager.loadEvolvedSkillsFromDisk", () => services.skillManager.loadEvolvedSkillsFromDisk());
-  await measureBootStage("load.a2aOutsourcingService.load", () => services.a2aOutsourcingService.load());
-  if (worldSocialEnabled) {
-    await reconcileWorldA2aEscrows(
-      services.worldService,
-      services.a2aOutsourcingService,
-      services.auditService,
-    );
-  }
-  await services.worldService.flushPersist();
-  await services.socialFeedService.flushPersist();
 }

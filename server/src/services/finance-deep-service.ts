@@ -8,7 +8,7 @@ import { join } from "node:path";
  *
  * 与 wallet-tools / life-tools 区分：
  *   - wallet.* 维护「钱包余额 + 转账流水」(单条即时操作)
- *   - budget.calculate / shopping.suggest 仅做一次性粗略估算
+ *   - budget.calculate 仅做一次性粗略估算
  *   - finance.* 维护「按用户视角的完整账本 + 预算执行 + 对账 + 报告」
  *
  * 存储模型：每个 actor 一个独立目录 `data/finance/{actorId}/`，下含：

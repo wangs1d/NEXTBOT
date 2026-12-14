@@ -3,7 +3,7 @@
  *
  * 用于高并发回压：
  *   - 全局 LLM turn 并发上限（防止事件循环饱和 + LLM API 限流耗尽）
- *   - 重型工具（code.run / image.generate / voice.speak）并发上限
+ *   - 重型工具（code.run / voice.speak）并发上限
  *
  * 设计要点：
  *   - 纯 Promise + FIFO 队列，无外部依赖

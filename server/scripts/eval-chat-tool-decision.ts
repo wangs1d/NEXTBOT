@@ -8,7 +8,7 @@
  *   - 纯闲聊对照组：寒暄/情绪/观点，看模型是否**保持零工具直答**。
  *     改造红线：调用率不应明显上升（不能矫枉过正见啥都搜）。
  *
- * 与生产的对齐：工具集 = buildLaneCoreTools("chat") 同源；系统提示 =
+ * 与生产的对齐：工具集 = buildResidentTools("chat") 同源；系统提示 =
  * RuntimeKernel.buildSessionSystem() + FOREGROUND_ROLE_GUIDANCE 同源
  * （脚本默认引用 src 源字符串；--guidance=old 时用下方冻结的旧版文本
  * 做基线对照，旧版=2026-09-23 改造前的逐字快照）。
@@ -46,7 +46,7 @@ const OLD_SEARCH_WEB_DESCRIPTION = "联网搜索公开网页信息（按发布�
 const { createExternalChatProviderFromEnv } = await import("../src/external-model/resolve-provider.js");
 const { getRuntimeKernel } = await import("../src/agent/runtime-kernel.js");
 const { claimsWebSearch } = await import("../src/agent/realtime-search-query.js");
-const { buildLaneCoreTools } = await import("../src/external-model/lane-tool-sets.js");
+const { buildResidentTools } = await import("../src/external-model/tool-exposure-sets.js");
 const { getBuiltinAgentChatTools } = await import("../src/external-model/openai-compatible-tool-loop.js");
 // task.* / perception.overview 的 schema 已并入统一内置工具集（background_task 复合入口），不再单独注入。
 const { ToolRegistry } = await import("../src/tools/tool-registry.js");
@@ -147,12 +147,12 @@ async function main(): Promise<void> {
   const repeats = Number.parseInt(process.env.REPEATS ?? "3", 10) || 3;
   const guidance = guidanceMode === "old"
     ? OLD_FOREGROUND_ROLE_GUIDANCE
-    : (await import("../src/agent/lane-role-guidance.js")).FOREGROUND_ROLE_GUIDANCE;
+    : (await import("../src/agent/role-guidance.js")).FOREGROUND_ROLE_GUIDANCE;
   const kernel = getRuntimeKernel();
   const identity = kernel.buildSessionSystem() ?? "";
   const systemPrompt = [identity, guidance].filter(Boolean).join("\n\n");
 
-  const tools = buildLaneCoreTools("chat", getBuiltinAgentChatTools() as any);
+  const tools = buildResidentTools(getBuiltinAgentChatTools() as any);
   // 旧世界基线：工具描述同步回退（新世界 = 新指导语 + 新描述，单一变量是本次改造）
   const worldTools = guidanceMode === "old"
     ? tools.map((t: any) =>

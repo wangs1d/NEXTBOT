@@ -13,9 +13,9 @@
  *   「缓存命中的内容本身就太大」。
  *
  * 裁谁（安全边界，比省 token 更重要）：
- *   - `CHAT_LANE_CORE_NAMES` 常驻集合**永不裁剪**：这些是「模型看不到就会嘴硬
- *     没权限」的工具（clock/weather/messages/profile.update 等），历史上裁掉它们
- *     引发过事故，不能为了延迟再犯。
+ *   - `RESIDENT_TOOL_NAMES` 常驻集合**永不裁剪**：这些是「模型看不到就会嘴硬
+ *     没权限」的工具（clock/weather/messages 等），历史上裁掉它们引发过事故，
+ *     不能为了延迟再犯。
  *   - 其余按传入顺序填充剩余额度。传入顺序即相关性排序，尾部是 BM25 弱命中。
  *   - 被裁掉≠不可达：它们仍在 searchableTools 里，模型可经 tool_discover 召回。
  *
@@ -23,7 +23,7 @@
  */
 
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
-import { CHAT_LANE_CORE_NAMES } from "./lane-tool-sets.js";
+import { RESIDENT_TOOL_NAMES } from "./tool-exposure-sets.js";
 import { TOOL_FACE_META_NAMES } from "../tools/tool-search/core-tools.js";
 
 /**
@@ -66,7 +66,7 @@ export function estimateToolTokens(tool: ChatCompletionTool): number {
   }
 }
 
-const CORE_NAMES: ReadonlySet<string> = new Set(CHAT_LANE_CORE_NAMES);
+const CORE_NAMES: ReadonlySet<string> = new Set(RESIDENT_TOOL_NAMES);
 
 function isEnabled(): boolean {
   return process.env.AGENT_TOOL_VISIBLE_BUDGET?.trim().toLowerCase() !== "off";

@@ -71,7 +71,6 @@ const FENCE_SKIP_TOOLS: ReadonlySet<string> = new Set([
   "agent.query_capabilities",
   "obs_recall",
   "background_task",
-  "world.status",
 ]);
 
 /** tool-loop 挂点：按工具名决定是否围栏（元工具/系统回读跳过）。 */

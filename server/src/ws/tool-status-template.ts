@@ -26,11 +26,9 @@ const PARAM_KEYS = {
   product: ["productName", "product_name", "product", "item", "goods", "title"],
   title: ["title", "summary", "subject", "name"],
   person: ["contactName", "contact_name", "contact", "recipient", "to", "name"],
-  song: ["song", "track", "music", "keyword"],
   app: ["appName", "app_name", "application", "app"],
   device: ["deviceName", "device_name", "device"],
   file: ["fileName", "file_name", "filename", "file", "path"],
-  prompt: ["prompt", "description", "scene"],
   from: ["from", "origin", "departure", "fromCity"],
   to: ["to", "destination", "target", "toCity"],
 } as const;
@@ -88,11 +86,9 @@ export function renderToolStatusLine(
   const product = pick(input, PARAM_KEYS.product);
   const title = pick(input, PARAM_KEYS.title);
   const person = pick(input, PARAM_KEYS.person);
-  const song = pick(input, PARAM_KEYS.song);
   const app = pick(input, PARAM_KEYS.app);
   const device = pick(input, PARAM_KEYS.device);
   const file = pick(input, PARAM_KEYS.file);
-  const prompt = pick(input, PARAM_KEYS.prompt);
   const from = pick(input, PARAM_KEYS.from);
   const to = pick(input, PARAM_KEYS.to);
 
@@ -176,19 +172,8 @@ export function renderToolStatusLine(
   }
 
   // ── 沟通 ──
-  if (hasPrefix(tool, ["phone.dial", "phone.call_user", "phone_call.start"])) {
+  if (hasPrefix(tool, ["phone.dial", "phone.call_user"])) {
     return person ? `我打给${person}` : null;
-  }
-  if (hasPrefix(tool, ["email.send"])) {
-    return person ? `我在给${person}写邮件` : null;
-  }
-
-  // ── 媒体 / 生成 ──
-  if (hasPrefix(tool, ["media.play", "media.resume"])) {
-    return song ? `我放「${song}」` : null;
-  }
-  if (hasPrefix(tool, ["image.generate"])) {
-    return prompt ? `我在画「${prompt}」` : null;
   }
 
   // ── 桌面 / 设备 / 文件 / 代码 ──

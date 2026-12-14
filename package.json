@@ -6,13 +6,15 @@
   "type": "module",
   "workspaces": [
     "server",
-    "agent-world",
     "packages/agent-protocol",
     "packages/picture"
   ],
   "scripts": {
     "build:release": "node scripts/fast-prebuild.mjs --force && npm run build:ts -w nextbot-server",
     "check": "node scripts/check.mjs",
+  "clean": "node scripts/clean-workspace.mjs",
+  "clean:apply": "node scripts/clean-workspace.mjs --apply",
+  "clean:deep": "node scripts/clean-workspace.mjs --apply --level=deep",
     "check:arch": "node scripts/arch-guard.mjs",
     "check:arch:baseline": "node scripts/arch-guard.mjs --write-baseline",
     "test:engineering": "node --import tsx --test server/test/semaphore.test.ts server/test/worker-pool.test.ts server/test/readiness.test.ts server/test/runtime-lifecycle.test.ts server/test/turn-trace.test.ts",

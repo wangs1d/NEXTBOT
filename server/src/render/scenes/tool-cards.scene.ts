@@ -16,7 +16,7 @@ import { buildToolCard, lookupToolCardBuilder } from "../../services/tool-card-r
 import type { CardSpec, TurnEffect } from "../types.js";
 import type { RenderScene, SceneContext, SceneMatch } from "./types.js";
 
-const MEDIA_TOOLS = new Set(["search_images", "search_images_batch", "search_videos", "image.generate"]);
+const MEDIA_TOOLS = new Set(["search_images", "search_images_batch", "search_videos"]);
 const SEARCH_TOOLS = new Set(["search_web"]);
 const VIDEO_TOOLS = new Set(["video.grab", "video.find"]);
 const WEATHER_PREFIX = "weather.";
@@ -55,7 +55,14 @@ export function decideToolCards(
   if (mediaCardCount > 0) cards.push({ kind: "media", topic: "media" });
 
   const travel = okResults(effects, (t) => t === TRAVEL_TOOL)[0];
-  if (travel) {
+  // 2026-12-14 新主链路：一次飞猪 ai-search 的 Markdown 成稿直接当正文，
+  // 不产出含 POI 的结构化行程 → 不出 travel_itinerary / travel_brief 旅游总卡。
+  // 判断信号：source=flyai-ai-search 且无结构化 days[]。老引擎结果照旧出卡。
+  const aiSearchDraft =
+    travel &&
+    (travel.result as Record<string, unknown>)?.source === "flyai-ai-search" &&
+    !Array.isArray((travel.result as Record<string, unknown>)?.days);
+  if (travel && !aiSearchDraft) {
     cards.push({ kind: "card", topic: "travel_itinerary", payload: travel.result });
     cards.push({ kind: "card", topic: "travel_brief", payload: travel.result });
   }

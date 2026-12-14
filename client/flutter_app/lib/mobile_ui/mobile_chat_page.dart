@@ -115,18 +115,14 @@ class _MobileChatPageState extends State<MobileChatPage> {
   int _lastMessageCount = 0;
   int _lastPlanFlowRevision = 0;
 
-  /// 「+」附件面板是否展开：面板内联在输入栏下方，输入框始终可见。
-  bool _attachOpen = false;
-
   /// agent 对用户的称呼（画像事实 field=称呼，空串 = 取不到时不带称呼）。
   String _appellation = "";
 
   /// 待发送的图帧（相机直拍或「+」选入，随下一条消息一起发出）。
   final List<VisionWireFrame> _pendingFrames = <VisionWireFrame>[];
 
-  /// 已挂到输入框的技能（显式技能调用）：非 null 时随下一条消息发送
-  /// forcedSkills，服务端强制该技能执行；不选则按普通轮处理。
-  MobileSkillOption? _forcedSkill;
+  /// 「+」附件面板是否展开（就地展开在输入框下方，输入框始终可见）。
+  bool _attachOpen = false;
 
   /// 已发消息的气泡缩略图字节（messageId → 原图字节，仅内存态供展示）。
   final Map<String, List<Uint8List>> _sentImageBytes =
@@ -155,26 +151,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
 
   bool _canSendNow() =>
       _input.text.trim().isNotEmpty || _pendingFrames.isNotEmpty;
-
-  /// 技能选择器：题目点选（显式技能调用）。只列本地已内置的技能，
-  /// 选中后挂到输入框，发送时随消息带 forcedSkills 强制服务端执行。
-  /// 旅游行程规划是整段会话技能（选景点→排行程→改酒店），胶囊跨轮保持到
-  /// 用户点 × 移除；其余技能仍是一次性绑定，发出后自动清除。
-  Future<void> _showSkillPicker() async {
-    _composerFocus.unfocus();
-    final MobileSkillOption? picked = await showModalBottomSheet<MobileSkillOption>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (BuildContext sheetContext) => _MobileSkillSheet(
-        selected: _forcedSkill,
-        options: kMobileSkills,
-      ),
-    );
-    if (!mounted) return;
-    // 返回 null 表示取消；选中项直接挂到输入框。
-    if (picked == null) return;
-    setState(() => _forcedSkill = picked);
-  }
 
   @override
   void didUpdateWidget(MobileChatPage oldWidget) {
@@ -231,21 +207,29 @@ class _MobileChatPageState extends State<MobileChatPage> {
             builder: (context, _) => _buildConnectionBanner(context, p),
           ),
           Expanded(
-            child: ListenableBuilder(
-              listenable: _controller,
-              builder: (context, _) {
-                _maybeScrollToBottom();
-                // 顶部半影（2026-12-01 定稿，与电脑端 chat_page.dart 完全
-                // 同款）：ShaderMask/dstIn 的**透明度溶解**——滚到顶部的
-                // 历史消息顶边淡出、往下平滑恢复清晰，字仍是清楚的、只是
-                // 「隐隐约约」，不是把字糊掉。只溶解消息列表本身；AppBar
-                // 的名字胶囊/菜单按钮绘制在更上层，不受影响。
-                return ShaderMask(
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: _topFadeMaskShader,
-                  child: _buildMessageList(context, p),
-                );
-              },
+            // 触碰主对话界面（消息区任意位置，含气泡、文字选中区）：
+            // 指针按下即收起「+」附件面板。用 Listener 的 onPointerDown
+            // 而不是 GestureDetector.onTap——后者会被消息区的选中/卡片
+            // 手势抢走，点了不会触发（2026-12-14 用户反馈）。
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (_) => _closeAttachPanel(),
+              child: ListenableBuilder(
+                listenable: _controller,
+                builder: (context, _) {
+                  _maybeScrollToBottom();
+                  // 顶部半影（2026-12-01 定稿，与电脑端 chat_page.dart 完全
+                  // 同款）：ShaderMask/dstIn 的**透明度溶解**——滚到顶部的
+                  // 历史消息顶边淡出、往下平滑恢复清晰，字仍是清楚的、只是
+                  // 「隐隐约约」，不是把字糊掉。只溶解消息列表本身；AppBar
+                  // 的名字胶囊/菜单按钮绘制在更上层，不受影响。
+                  return ShaderMask(
+                    blendMode: BlendMode.dstIn,
+                    shaderCallback: _topFadeMaskShader,
+                    child: _buildMessageList(context, p),
+                  );
+                },
+              ),
             ),
           ),
           // 独立组件：思考/干活状态条长在消息区与输入栏之间，不进输入栏容器。
@@ -255,18 +239,26 @@ class _MobileChatPageState extends State<MobileChatPage> {
             select: () => (_controller.errorMessage, _controller.isPlanFlowActive, _controller.isSideChatActive),
             builder: (context, _) => _buildInputBar(context, p),
           ),
-          // 附件面板：内联在输入栏下方展开（2026-12-14 恢复设计稿形态），
-          // 输入框始终可见、整屏不压暗；关闭面板（×）= 取消。
+          // 附件面板就地展开在输入框下方（2026-12-14 第三次定稿）：
+          // 输入框始终可见；面板底部让出玻璃 tab 栏高度，不被其遮挡。
           AnimatedSize(
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
             alignment: Alignment.topCenter,
             child: _attachOpen
-                ? MobileAttachPanel(
-                    onFrames: _onAttachFrames,
-                    onSkill: _openSkillPickerFromPanel,
-                    onClose: _closeAttachPanel,
-                    onCall: _callAgent,
+                ? Padding(
+                    padding: EdgeInsets.only(
+                      bottom: MediaQuery.of(context).padding.bottom,
+                    ),
+                    child: MobileAttachPanel(
+                      onCall: _callAgent,
+                      onFrame: _onAttachFrame,
+                      onRemoveFrame: _removeAttachFrame,
+                      addedSourceIds: <String>[
+                        for (final VisionWireFrame f in _pendingFrames)
+                          if (f.sourceId != null) f.sourceId!,
+                      ],
+                    ),
                   )
                 : const SizedBox(width: double.infinity),
           ),
@@ -381,52 +373,48 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
-  /// 输入栏右侧「+」：展开/收起内联附件面板（相册/技能 + 相册网格）。
-  /// 面板内联在输入栏下方（2026-12-14 恢复设计稿形态），输入框始终可见；
-  /// 选中的照片**不直接发送**（2026-11-19 用户定）：回填到输入框上方的
-  /// 待发送预览条，用户配完文字再按发送键一起发出；纯图也可直接按发送。
+  /// 点输入框右侧「+」：就地展开/收起附件面板（拍照/相册/本地文件/打电话
+  /// + 相册网格）。面板在输入框下方展开，输入框保持可见。
   void _toggleAttachPanel() {
-    if (_attachOpen) {
-      _closeAttachPanel();
-      return;
-    }
     _composerFocus.unfocus();
-    setState(() => _attachOpen = true);
+    setState(() => _attachOpen = !_attachOpen);
   }
 
   void _closeAttachPanel() {
-    if (!_attachOpen || !mounted) return;
+    if (!_attachOpen) return;
     setState(() => _attachOpen = false);
   }
 
-  /// 面板选到图：回填待发送条、收起面板，并聚焦输入框引导继续输入。
-  void _onAttachFrames(List<VisionWireFrame> frames) {
-    if (!mounted || frames.isEmpty) return;
+  /// 面板里点中一张：直接进输入框上方的待发送条（不发送、不两步确认）。
+  /// 同 sourceId 的帧是「缩略图占位 → 高清帧」替换关系，原地更新不新增。
+  void _onAttachFrame(VisionWireFrame frame) {
+    if (!mounted) return;
     setState(() {
-      for (final VisionWireFrame f in frames) {
-        if (_pendingFrames.length >= kAgentUserVisionMaxFrames) break;
-        _pendingFrames.add(f);
+      final int idx =
+          _pendingFrames.indexWhere((f) => f.sourceId == frame.sourceId);
+      if (idx >= 0) {
+        _pendingFrames[idx] = frame;
+      } else if (_pendingFrames.length < kAgentUserVisionMaxFrames) {
+        _pendingFrames.add(frame);
       }
-      _attachOpen = false;
       _canSend = _canSendNow();
     });
-    FocusScope.of(context).requestFocus(_composerFocus);
   }
 
-  /// 面板「技能」：先收起面板，下一帧再拉起技能选择弹窗。
-  void _openSkillPickerFromPanel() {
+  /// 面板里再点一次已加入的图：从待发送条撤回。
+  void _removeAttachFrame(String sourceId) {
     if (!mounted) return;
-    setState(() => _attachOpen = false);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_showSkillPicker());
+    setState(() {
+      _pendingFrames.removeWhere((f) => f.sourceId == sourceId);
+      _canSend = _canSendNow();
     });
   }
 
   /// 输入框左侧相机直拍（2026-12-10 从「+」面板移出）：拉起系统相机拍一张，
   /// 与面板选图同一条待发送预览链路——不直接发，配完文字再按发送。
   Future<void> _takePhotoDirect() async {
-    _closeAttachPanel();
     _composerFocus.unfocus();
+    _closeAttachPanel();
     final VisionWireFrame? frame = await pickCameraVisionWireFrame();
     if (frame == null || !mounted) return;
     setState(() {
@@ -438,16 +426,14 @@ class _MobileChatPageState extends State<MobileChatPage> {
     FocusScope.of(context).requestFocus(_composerFocus);
   }
 
-  /// 附件面板「打电话」（入口暂隐藏，2026-12-13）：拉起与 Agent 的语音通话。
+  /// 附件面板「打电话」：功能未开放，收起面板并给出提示。
   void _callAgent() {
-    // 手机端通话暂未接入（2026-11-19 用户定：先不做）。面板「打电话」保持
-    // 占位反馈；真实接法是发 `phone.call_my_agent`（桌面端 main.dart
-    // `_callMyAgentViaPhone` 同协议），接通后复用全屏通话页，随时可接。
+    _closeAttachPanel();
     final ScaffoldMessengerState? messenger =
         mounted ? ScaffoldMessenger.maybeOf(context) : null;
     messenger?.showSnackBar(
       const SnackBar(
-          content: Text("正在呼叫 Agent…"), duration: Duration(seconds: 2)),
+          content: Text("还未开放，正在测试"), duration: Duration(seconds: 2)),
     );
   }
 
@@ -455,20 +441,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
     setState(() {
       _pendingFrames.removeAt(index);
       _canSend = _canSendNow();
-    });
-  }
-
-  /// 方案出完后收起常驻的旅游技能胶囊：规划流已结束，后续消息不该再带
-  /// forcedSkills 进规划车道（否则「聊点别的」会被当成新一轮规划吞掉）。
-  /// 想继续规划，重新点选胶囊即可。
-  void _syncTravelPillOnPlanFlow(TravelPlanFlowController? flow) {
-    if (flow == null || !flow.completed) return;
-    if (_forcedSkill?.toolName != "travel.plan-itinerary") return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (_controller.planFlow?.completed != true) return;
-      if (_forcedSkill?.toolName != "travel.plan-itinerary") return;
-      setState(() => _forcedSkill = null);
     });
   }
 
@@ -487,11 +459,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       );
       return;
     }
-    final MobileSkillOption? skill = _forcedSkill;
     final String? messageId = await _controller.send(
       text,
       visionFrames: frames,
-      forcedSkills: skill == null ? null : <String>[skill.toolName],
     );
     if (messageId == null) {
       // 未受理（如上一步仍在处理）：保留输入，绝不静默清空用户刚打的内容。
@@ -505,12 +475,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
       return;
     }
     _input.clear();
-    _closeAttachPanel();
-    // 旅游规划整段会话生效：胶囊保留，后续消息继续携带 forcedSkills；
-    // 其余技能维持一次性绑定，发出即清（想再用重新选择）。
-    if (skill?.toolName != "travel.plan-itinerary" && mounted) {
-      setState(() => _forcedSkill = null);
-    }
     if (frames != null) {
       final List<Uint8List> bytes = <Uint8List>[
         for (final VisionWireFrame f in frames) Uint8List.fromList(f.bytes),
@@ -520,6 +484,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
           _sentImageBytes[messageId] = bytes;
           _pendingFrames.clear();
           _canSend = _canSendNow();
+          // 照片已发出：收起附件面板，避免留下与待发送条不一致的勾选态。
+          _attachOpen = false;
         });
       }
       // 隐私方案（2026-11-22）：原图落本机持久图库，重启后不依赖服务端 URL
@@ -836,10 +802,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       messageIndexes.putIfAbsent(messages[i].messageId, () => i);
     }
     final TravelPlanFlowController? planFlow = _controller.planFlow;
-    // 规划流按线程绑定（2026-12-11 根修）：旁聊里点旅游技能同样要出卡，
-    // 不再对旁聊隐藏；跨线程串卡由 controller 的 lane 绑定挡住。
+    // 规划流按线程绑定（2026-12-11 根修）：跨线程串卡由 controller 的
+    // lane 绑定挡住，这里只按当前线程是否在规划流中决定是否出卡。
     final bool showPlanFlow = planFlow != null;
-    _syncTravelPillOnPlanFlow(planFlow);
     if (_controller.messages.isEmpty && !showPlanFlow) {
       return _buildEmpty(p);
     }
@@ -1922,10 +1887,10 @@ class _MobileChatPageState extends State<MobileChatPage> {
         10,
         8,
         10,
-        // home Scaffold（extendBody）已把底栏高度并入 body 的 padding.bottom，
-        // 这里只需再让胶囊停在玻璃 tab 栏上方（与设计稿间距一致）。
-        // 附件面板展开时让出底栏空间，面板自己贴住底栏上方。
-        _attachOpen ? 10 : MediaQuery.of(context).padding.bottom + 13,
+        // 面板展开时输入框下方只剩面板，只需要小间距；平时胶囊停在
+        // 玻璃 tab 栏上方（home Scaffold extendBody 已把底栏高度并入
+        // body 的 padding.bottom）。
+        _attachOpen ? 8 : MediaQuery.of(context).padding.bottom + 13,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1986,20 +1951,14 @@ class _MobileChatPageState extends State<MobileChatPage> {
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
                 _buildCameraButton(p),
-                if (_forcedSkill != null)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 6),
-                    child: _buildSkillPill(p, _forcedSkill!),
-                  ),
                 Expanded(
                   child: TextField(
                     controller: _input,
                     focusNode: _composerFocus,
                     textInputAction: TextInputAction.send,
-                    // 聚焦输入框即收起附件面板（与主流输入栏一致）。
-                    onTap: _closeAttachPanel,
                     minLines: 1,
                     maxLines: 4,
+                    onTap: _closeAttachPanel,
                     onSubmitted: (_) => _send(),
                     style: TextStyle(
                       color: p.textPrimary,
@@ -2025,43 +1984,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
                 ),
                 _buildComposerRightSlot(p),
               ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 输入框前方的技能小框：技能名 + ×（点 × 取消）。
-  Widget _buildSkillPill(MobilePalette p, MobileSkillOption skill) {
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      key: const ValueKey("mobile-forced-skill-pill"),
-      padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
-      decoration: BoxDecoration(
-        color: (dark ? Colors.white : p.accent).withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(
-          color: (dark ? Colors.white : p.accent).withValues(alpha: 0.24),
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Text(
-            skill.label,
-            style: TextStyle(
-              fontSize: 11.5,
-              color: dark ? Colors.white : p.accent,
-            ),
-          ),
-          const SizedBox(width: 2),
-          GestureDetector(
-            onTap: () => setState(() => _forcedSkill = null),
-            child: Icon(
-              Icons.close,
-              size: 13,
-              color: dark ? Colors.white70 : p.accent,
             ),
           ),
         ],
@@ -2100,8 +2022,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 最右槽位常态「+」按钮：展开/收起输入栏下方的内联附件面板
-  /// （相册/技能 + 相册网格）；拍照已移出到输入卡左侧独立按钮（2026-12-10）。
+  /// 最右槽位常态「+」按钮：展开/收起输入框下方的附件面板（拍照/相册/
+  /// 本地文件/打电话 + 相册网格）。左侧相机直拍 2026-12-10 起独立。
   Widget _buildAttachButton(MobilePalette p, {Key? key, required bool dark}) {
     return GestureDetector(
       key: key,
@@ -2130,37 +2052,11 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 附件面板展开时的「×」：关闭面板 = 取消，不带走任何选图。
-  Widget _buildAttachCloseButton(MobilePalette p,
-      {Key? key, required bool dark}) {
-    return GestureDetector(
-      key: key,
-      behavior: HitTestBehavior.opaque,
-      onTap: _closeAttachPanel,
-      child: Container(
-        width: 40,
-        height: 40,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: dark
-              ? Colors.white.withValues(alpha: 0.07)
-              : p.surface.withValues(alpha: 0.55),
-          border: Border.all(
-            color: dark
-                ? Colors.white.withValues(alpha: 0.07)
-                : p.divider.withValues(alpha: 0.6),
-          ),
-        ),
-        child: Icon(
-          Icons.close_rounded,
-          size: 19,
-          color: dark ? const Color(0xFFB9BCC5) : p.textSecondary,
-        ),
-      ),
-    );
-  }
-
   /// 待发送照片条：输入框上方横滑缩略图，右上角 × 移除。
+  ///
+  /// 缩略图直接用帧里已有的字节且按 [VisionWireFrame.sourceId] 固定 key：
+  /// 这里再复制一份字节会让 `MemoryImage` 每次 rebuild 都变成新对象，
+  /// 命中不了 ImageCache，删一张图要连其余几张一起重新解码，体感卡住。
   Widget _buildPendingStrip(MobilePalette p) {
     return SizedBox(
       height: 68,
@@ -2170,15 +2066,21 @@ class _MobileChatPageState extends State<MobileChatPage> {
         itemCount: _pendingFrames.length,
         separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (BuildContext context, int index) {
+          final VisionWireFrame frame = _pendingFrames[index];
+          final Uint8List imageBytes = frame.bytes is Uint8List
+              ? frame.bytes as Uint8List
+              : Uint8List.fromList(frame.bytes);
           return Stack(
+            key: ValueKey<String>("pending-${frame.sourceId}"),
             clipBehavior: Clip.none,
             children: [
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
                 child: Image.memory(
-                  Uint8List.fromList(_pendingFrames[index].bytes),
+                  imageBytes,
                   width: 60,
                   height: 60,
+                  cacheWidth: 180,
                   fit: BoxFit.cover,
                   gaplessPlayback: true,
                 ),
@@ -2210,7 +2112,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 输入卡最右槽位（2026-12-10 微信式替换）：平时是「+」按钮；输入框有
   /// 文字或有待发图帧（[_canSend]）时，发送键在同一位置淡入顶替，「+」让位。
   /// 清空输入后「+」淡回，附件入口不会在有内容时被遮挡。
-  /// 附件面板展开时槽位换成「×」（关闭 = 取消，不带走任何选图）。
   Widget _buildComposerRightSlot(MobilePalette p) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
@@ -2225,23 +2126,17 @@ class _MobileChatPageState extends State<MobileChatPage> {
             child: child,
           ),
         ),
-        child: _attachOpen
-            ? _buildAttachCloseButton(
+        child: _canSend
+            ? _buildSendButton(
                 p,
-                key: const ValueKey("composer-right-close"),
+                key: const ValueKey("composer-right-send"),
                 dark: dark,
               )
-            : _canSend
-                ? _buildSendButton(
-                    p,
-                    key: const ValueKey("composer-right-send"),
-                    dark: dark,
-                  )
-                : _buildAttachButton(
-                    p,
-                    key: const ValueKey("composer-right-plus"),
-                    dark: dark,
-                  ),
+            : _buildAttachButton(
+                p,
+                key: const ValueKey("composer-right-plus"),
+                dark: dark,
+              ),
       ),
     );
   }
@@ -2543,117 +2438,6 @@ class _AssistantBody extends StatelessWidget {
             child: buildPendingMediaCards(m.pendingMediaCards!, cs),
           ),
       ],
-    );
-  }
-}
-
-/// 手机端可显式选择的技能（本地内置清单：工具名与 server SkillManager 一致）。
-class MobileSkillOption {
-  const MobileSkillOption({
-    required this.toolName,
-    required this.label,
-    required this.icon,
-  });
-
-  /// 对应服务端技能工具名。
-  final String toolName;
-  final String label;
-  final IconData icon;
-}
-
-const List<MobileSkillOption> kMobileSkills = <MobileSkillOption>[
-  MobileSkillOption(
-    toolName: "travel.plan-itinerary",
-    label: "旅游行程规划",
-    icon: Icons.travel_explore_rounded,
-  ),
-];
-
-/// 技能选择底部面板：点选即挂到输入框，发送时带 forcedSkills。
-class _MobileSkillSheet extends StatelessWidget {
-  const _MobileSkillSheet({required this.options, this.selected});
-
-  final List<MobileSkillOption> options;
-  final MobileSkillOption? selected;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    final Color sheetBg = dark ? const Color(0xFF151515) : Colors.white;
-    final Color titleColor = dark ? Colors.white : Colors.black87;
-    final Color divider = dark ? const Color(0xFF262626) : const Color(0xFFEEEEEE);
-
-    return Container(
-      decoration: BoxDecoration(
-        color: sheetBg,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Container(
-              width: 36,
-              height: 4,
-              margin: const EdgeInsets.only(top: 10, bottom: 12),
-              decoration: BoxDecoration(
-                color: dark ? const Color(0xFF4A4A4A) : const Color(0xFFDDDDDD),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Row(
-                children: <Widget>[
-                  Text(
-                    "选择要用的技能",
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: titleColor,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            for (final MobileSkillOption option in options)
-              InkWell(
-                onTap: () => Navigator.of(context).pop(option),
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
-                  decoration: BoxDecoration(
-                    border: Border(top: BorderSide(color: divider, width: 0.6)),
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      Container(
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: (dark ? Colors.white : Colors.black)
-                              .withValues(alpha: 0.06),
-                        ),
-                        child: Icon(option.icon, size: 20, color: titleColor),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Text(
-                          option.label,
-                          style: TextStyle(fontSize: 14, color: titleColor),
-                        ),
-                      ),
-                      if ((selected?.toolName ?? "") == option.toolName)
-                        Icon(Icons.check_circle, size: 20, color: titleColor),
-                    ],
-                  ),
-                ),
-              ),
-            const SizedBox(height: 6),
-          ],
-        ),
-      ),
     );
   }
 }

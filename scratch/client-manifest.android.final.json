@@ -1,0 +1,28 @@
+{
+  "latest": "0.2.9",
+  "minVersion": "0.2.0",
+  "url": "https://login.nextbot.top/downloads/NEXTBOT.apk",
+  "notes": "发图面板重做：+ 号面板就地展开、输入框常显，点图秒进待发送条、按选择顺序编号、再点即撤回，一次最多 16 张且滑到底自动续页；修复待发图删除卡顿；修复部分账号冷启动聊天历史为空",
+  "channel": "byok",
+  "sha256": "c0ff421cf12ae0612bf2583cd80cb9cd50dbf5a5adbf74a22741b2172056e546",
+  "patches": {
+    "0.2.6": {
+      "url": "https://login.nextbot.top/downloads/0.2.6-to-0.2.9.patch",
+      "size": 36791367,
+      "sha256": "6adf849fb33fe1f4f714834c33930e5a1c124e31be06ddf1972ad15bd6fbf1d5",
+      "baseSize": 164512385
+    },
+    "0.2.7": {
+      "url": "https://login.nextbot.top/downloads/0.2.7-to-0.2.9.patch",
+      "size": 35932170,
+      "sha256": "bb750e4c29ffed371e4231f68678c3ccadde668d1f7fa010cb0210a2580fc384",
+      "baseSize": 164922061
+    },
+    "0.2.8": {
+      "url": "https://login.nextbot.top/downloads/0.2.8-to-0.2.9.patch",
+      "size": 31381884,
+      "sha256": "c35290b3f0e6ebccdae9e48b2837b0b61dfc55245eab8054feaa1c68ba6c524a",
+      "baseSize": 164938445
+    }
+  }
+}

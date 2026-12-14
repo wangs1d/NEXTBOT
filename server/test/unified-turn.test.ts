@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { buildUnifiedLaneDecision, buildPlanContinuationDecision } from "../src/agent/task-router.js";
+import { buildUnifiedTurnDecision, buildPlanContinuationDecision } from "../src/agent/task-router.js";
 
 const agentCoreSrc = readFileSync(
   new URL("../src/services/agent-core.ts", import.meta.url),
@@ -18,12 +18,12 @@ const chatHandlerSrc = readFileSync(
 );
 
 test("统一车道决策：对话面 + 可分段 + 零预算（工具由模型自决）", () => {
-  const d = buildUnifiedLaneDecision();
+  const d = buildUnifiedTurnDecision();
   assert.equal(d.plane, "chat");
   assert.equal(d.segmentable, true);
   assert.deepEqual(d.capabilities, []);
   assert.equal(d.budget, 0);
-  assert.deepEqual(d.reasons, ["unified_lane"]);
+  assert.deepEqual(d.reasons, ["unified_turn"]);
 });
 
 test("计划续跑仍是唯一的确定性 task 入口", () => {

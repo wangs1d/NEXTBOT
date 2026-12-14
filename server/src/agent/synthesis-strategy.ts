@@ -119,7 +119,6 @@ export const BOOKKEEPING_TOOL_NAMES = new Set<string>([
   "profile.update",
   "memory.forget",
   "memory.invalidate",
-  "interest.manage",
 ]);
 
 /**
@@ -416,7 +415,7 @@ export function evaluateAndSelectStrategy(
   turnIntent?: string,
 ): StrategyDirective {
   // 记账轮短路（2026-10-06）：本轮只有档案/记忆写入类回执、没有真实检索内容时，
-  // 不做数据质量分档、不注入任何展开策略——回复形态交给车道人格（闲聊轮两三句）。
+  // 不做数据质量分档、不注入任何展开策略——回复形态交给轮面人格（闲聊轮两三句）。
   const substantiveResults = toolResults.filter((r) => !BOOKKEEPING_TOOL_NAMES.has(r.toolName));
   if (toolResults.length > 0 && substantiveResults.length === 0) {
     return {

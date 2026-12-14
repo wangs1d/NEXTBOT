@@ -1,9 +1,9 @@
 /**
- * 复合工具的 action 分化：calendar / geofence 都是单入口 + `action` 分流。
+ * 复合工具的 action 分化：calendar 是单入口 + `action` 分流。
  *
  * 本文件只回答一个问题：工具被选中之后，action 是否精确路由到原 handler 语义？
  *   - schema 只暴露 1 个函数名 + action enum（工具面不膨胀）
- *   - 每个 action 落到原逻辑（创建/查询/改期/删除/空闲槽/批量、围栏增删查）
+ *   - 每个 action 落到原逻辑（创建/查询/改期/删除/空闲槽/批量）
  *   - 缺 action / 未知 action → 可读错误 + 可选值列表（不让模型静默走错分支）
  */
 import assert from "node:assert/strict";
@@ -16,9 +16,7 @@ import { CALENDAR_CHAT_TOOLS } from "../src/external-model/builtin-chat-tools.js
 import { ScheduleConflictService } from "../src/services/schedule-conflict-service.js";
 import { ScheduleTaskService } from "../src/services/schedule-task-service.js";
 import { registerCalendarTools } from "../src/tools/calendar-tools.js";
-import { GEOFENCE_CHAT_TOOLS, registerGeofenceTools } from "../src/tools/geofence-tools.js";
 import { ToolRegistry, type ToolContext } from "../src/tools/tool-registry.js";
-import { GeofenceService } from "../src/services/geofence-service.js";
 
 const ctx: ToolContext = { sessionId: "composite-user", userId: "composite-user" };
 
@@ -29,7 +27,7 @@ function actionEnumOf(tools: typeof CALENDAR_CHAT_TOOLS): string[] {
   return params.properties.action.enum;
 }
 
-test("schema：两族各只占 1 个函数名，action enum 覆盖原全部子能力", () => {
+test("schema：calendar 只占 1 个函数名，action enum 覆盖原全部子能力", () => {
   assert.deepEqual(CALENDAR_CHAT_TOOLS.map((t) => t.function.name), ["calendar"]);
   assert.deepEqual(actionEnumOf(CALENDAR_CHAT_TOOLS), [
     "create",
@@ -41,9 +39,6 @@ test("schema：两族各只占 1 个函数名，action enum 覆盖原全部子�
     "skip_occurrence",
     "reschedule_occurrence",
   ]);
-
-  assert.deepEqual(GEOFENCE_CHAT_TOOLS.map((t) => t.function.name), ["geofence"]);
-  assert.deepEqual(actionEnumOf(GEOFENCE_CHAT_TOOLS), ["create", "list", "delete"]);
 });
 
 async function withCalendar<T>(
@@ -137,7 +132,7 @@ test("calendar：batch_create / find_free_slots 分流不串台", async () => {
   });
 });
 
-test("calendar / geofence：缺 action 与未知 action 都给出可读错误", async () => {
+test("calendar：缺 action 与未知 action 都给出可读错误", async () => {
   await withCalendar(async (registry) => {
     const missing = (await registry.execute("calendar", {}, ctx)) as ToolResult;
     assert.equal(missing.result.ok, false);
@@ -147,15 +142,4 @@ test("calendar / geofence：缺 action 与未知 action 都给出可读错误", 
     assert.equal(unknown.result.ok, false);
     assert.match(String(unknown.result.error), /postpone/);
   });
-
-  const dir = await mkdtemp(join(tmpdir(), "composite-geofence-"));
-  try {
-    const geoRegistry = new ToolRegistry();
-    registerGeofenceTools(geoRegistry, { service: new GeofenceService(join(dir, "geo.db")) });
-    const geoMissing = (await geoRegistry.execute("geofence", {}, ctx)) as ToolResult;
-    assert.equal(geoMissing.result.ok, false);
-    assert.match(String(geoMissing.result.error), /create、list、delete/);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 });

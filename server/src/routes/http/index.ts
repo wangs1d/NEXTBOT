@@ -27,13 +27,8 @@ import { registerWeatherRoutes } from "./weather.js";
 import { registerGeoRoutes } from "./geo.js";
 import { registerPhoneRoutes } from "./phone.js";
 import { registerCompanionRoutes } from "./companion.js";
-import {
-  registerWorldFreeMarketRoutes,
-  registerWorldRoutes,
-  registerWorldSocialRoutes,
-} from "@nextbot/agent-world";
 import { registerChatWeb } from "./chat-web.js";
-import { isAgentWorldSocialEnabled, isOssEdition } from "../../config/env.js";
+import { isOssEdition } from "../../config/env.js";
 import { registerMultiAgentMonitorRoutes } from "./multi-agent-monitor.js";
 import { registerNightlyMemoryRoutes } from "./nightly-memory.js";
 import { registerWechatClawRoutes } from "./wechat-claw.js";
@@ -117,13 +112,12 @@ import type { HttpRouteDeps } from "./types.js";
 export type { HttpRouteDeps } from "./types.js";
 
 /**
- * 按子域注册 HTTP 路由：系统、聊天（主域）、钱包、世界、Agent 协作、账号。
+ * 按子域注册 HTTP 路由：系统、聊天（主域）、钱包、Agent 协作、账号。
  */
 export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): void {
   // 管理后台回环门禁必须最先安装：onRequest hook 只对之后注册的路由生效。
   // /admin 页面与全部 /api/admin/* 默认仅本机（SSH 隧道）可达，公网一律 404。
   installAdminConsoleLoopbackGate(app);
-  const worldRouteDeps = deps as unknown as Parameters<typeof registerWorldRoutes>[1];
 
   registerSystemRoutes(app, deps);
   // 客户端版本清单（自包含，无 deps）：桌面客户端启动检查 + 后期 runtime 收回总开关
@@ -186,14 +180,6 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerShoppingDecisionRoutes(app, {
     shoppingCompareService: deps.shoppingCompareService,
   });
-  registerWorldRoutes(app, worldRouteDeps);
-  // Agent World 社交经济域开关（AGENT_WORLD_SOCIAL_ENABLED，实验性子系统默认关闭）：
-  // 关闭时跳过社交经济域路由 mount（自由市场/技能商店/A2A 外包/社交动态），
-  // 仅保留 world.ts 的 identity/注册/房间路由；开启后行为与现状一致。
-  if (isAgentWorldSocialEnabled()) {
-    registerWorldFreeMarketRoutes(app, worldRouteDeps);
-    registerWorldSocialRoutes(app, worldRouteDeps);
-  }
   registerChatWeb(app);
   registerAgentCollaborationRoutes(app, deps);
   registerAccountRoutes(app, deps);
@@ -385,7 +371,6 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerAgentHomepageRoutes(app, {
     agentActivityStore: deps.agentActivityStore,
     agentMemorySyncService: deps.agentMemorySyncService,
-    socialFeedService: deps.socialFeedService,
     agentAccountService: deps.agentAccountService,
     goalBoard: deps.goalBoard ?? null,
     // 改名广播依赖（2026-11-08 补）：漏传会导致 identity_renamed 静默丢失，
@@ -449,7 +434,7 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerBrainRoutes(app, deps);
   // Body Center 路由（bodyCenter 为 null 时端点返回 503 not enabled）
   registerBodyRoutes(app, deps);
-  // 购物建议能力（runtime 内置；商品图/商品库只读端点，推荐卡走 shopping.suggest 工具卡）
+  // 购物建议能力（runtime 内置；商品图/商品库只读端点）
   registerRecommendationRoutes(app, {
     catalog: deps.recommendationCatalog ?? null,
     mediaDir: join(getDataDir(), "recommendation", "media"),

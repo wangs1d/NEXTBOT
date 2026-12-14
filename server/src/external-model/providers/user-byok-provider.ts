@@ -80,7 +80,7 @@ export class UserByokProvider extends AbstractChatProvider {
 
   /**
    * 构造 extraBody：与 OpenAiOfficialProvider 同语义（deepseek-flash 默认关思考、
-   * 轻量档 fastProfile、chat 车道采样放开）。用户自有端点不识别的字段多数会被
+   * 轻量档 fastProfile、对话面采样放开）。用户自有端点不识别的字段多数会被
    * 忽略；不识别 extra body 而报错的严格端点极少，暂不做按端点的白名单。
    */
   protected buildExtraBody(
@@ -101,7 +101,7 @@ export class UserByokProvider extends AbstractChatProvider {
     ) {
       out.fastProfile = true;
     }
-    const merged = { ...this.chatLaneSamplingExtraBody(effectiveStreamOpts), ...out };
+    const merged = { ...this.chatSamplingBoostExtraBody(effectiveStreamOpts), ...out };
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 

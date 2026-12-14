@@ -16,8 +16,8 @@ process.env.AGENT_TOOL_SEARCH_ENABLED = "on";
 const { getBuiltinAgentChatTools } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
 );
-const { buildDomainPreloadTools, buildLaneCoreTools, isToolRecallEnabled, dedupeToolsByName } =
-  await import("../src/external-model/lane-tool-sets.js");
+const { buildDomainPreloadTools, buildResidentTools, isToolRecallEnabled, dedupeToolsByName } =
+  await import("../src/external-model/tool-exposure-sets.js");
 const { SkillManager } = await import("../src/skills/skill-manager.js");
 const { skillManifestToChatTool } = await import("../src/skills/skill-openai-bridge.js");
 
@@ -34,11 +34,8 @@ const registerFns = [
   ["merchant-order", "../src/skills/builtin/merchant-order-skills.js", null],
   ["alipay-payment", "../src/skills/builtin/alipay-payment-skills.js", null],
   ["picture", "../src/skills/builtin/picture-skills.js", null],
-  ["habit-loop", "../src/skills/builtin/habit-loop-skills.js", null],
   ["arrival-concierge", "../src/skills/builtin/arrival-concierge-skills.js", null],
   ["finance-ingest", "../src/skills/builtin/finance-ingest-skills.js", null],
-  ["virtual-phone", "../src/skills/builtin/virtual-phone-skills.js", null],
-  ["agent-world-identity", "../src/skills/builtin/agent-world-identity-skills.js", null],
 ] as const;
 
 for (const [label, modPath, fnName] of registerFns) {
@@ -88,7 +85,7 @@ for (const [family, names] of skillFamilies) {
 }
 
 // ── 域预载验证（修复后语料口径） ──
-const core = buildLaneCoreTools("chat", merged, []);
+const core = buildResidentTools(merged, []);
 const coreNames = new Set(core.map(toolName));
 console.log("── 域预载验证（修复后语料）──");
 console.log("isToolRecallEnabled =", isToolRecallEnabled());

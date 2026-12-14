@@ -61,8 +61,6 @@ const RULES: ClassRule[] = [
   // 真实执行器名后判定（resolveEffectiveToolName），不在这里按名字整体升 spend。
   { exact: "ride_hailing", domain: "travel", action: "query", risk: "read" },
   { prefix: "ride_hailing.", domain: "travel" },
-  { prefix: "geofence", domain: "travel", action: "manage", trigger: "event", risk: "write" },
-  { prefix: "place", domain: "travel", action: "manage", risk: "write" },
   { prefix: "weather.", domain: "travel" },
   { prefix: "travel.", domain: "travel" },
   // ── dining 餐饮 ──
@@ -71,7 +69,6 @@ const RULES: ClassRule[] = [
   // ── home 居家 ──
   { prefix: "home_service.", domain: "home" },
   { exact: "home_service.book", domain: "home", action: "book", risk: "spend" },
-  { prefix: "device.", domain: "home" },
   // ── finance 财务 ──
   { exact: "alipay.submit-payment", domain: "finance", action: "book", risk: "spend" },
   { exact: "alipay.pay-402", domain: "finance", action: "book", risk: "spend" },
@@ -100,14 +97,9 @@ const RULES: ClassRule[] = [
   // ── health 健康 ──
   { prefix: "health.", domain: "health" },
   // ── social 社交 ──
-  // 拉时间线/搜帖是只读，必须 exact 前置；落进家族默认 outbound 会触发高危确认闸
-  { exact: "social.get_feed", domain: "social", action: "query", risk: "read" },
-  { exact: "social.search_posts", domain: "social", action: "query", risk: "read" },
   { prefix: "social.", domain: "social", action: "communicate", risk: "outbound" },
-  { exact: "email.send", domain: "social", action: "communicate", risk: "outbound" },
-  { exact: "sms.send", domain: "social", action: "communicate", risk: "outbound" },
-  { prefix: "email.", domain: "social" },
-  { prefix: "sms.", domain: "social" },
+  { prefix: "email.", domain: "social", action: "communicate", risk: "outbound" },
+  { prefix: "sms.", domain: "social", action: "communicate", risk: "outbound" },
   { prefix: "message", domain: "social" },
   // 微信接入：扫码登录/查连接状态都是用户在环的轻操作，按只读处理
   { prefix: "wechat.", domain: "social", action: "query", risk: "read" },
@@ -120,7 +112,6 @@ const RULES: ClassRule[] = [
   // ── learning 学习 ──
   // ── work 生产力 ──
   { prefix: "calendar.", domain: "work" },
-  { exact: "file.write_text", domain: "work", action: "execute", risk: "write" },
   { prefix: "file.", domain: "work", action: "query", risk: "read" },
   { prefix: "code.", domain: "work", action: "execute", risk: "write" },
   { prefix: "desktop.", domain: "work", action: "execute", risk: "write" },
@@ -128,11 +119,8 @@ const RULES: ClassRule[] = [
   { prefix: "agent_browser", domain: "work", action: "execute", risk: "write" },
   { prefix: "shared_browser.", domain: "work", action: "execute", risk: "write" },
   // ── comms 通讯触达 ──
-  // phone.call_user：Agent 打给用户本人的站内 App 来电（无话费、不触第三方），
   // 属 App 内触达（同 surface/notification 档），不是「外发第三方」——错标 outbound
-  // 会被 brain 安全门当高危拦死且聊天车道无确认出口，功能整体不可用（2026-10-04 真链探针实证）。
-  { exact: "phone.call_user", domain: "comms", action: "communicate", risk: "write" },
-  { prefix: "phone.", domain: "comms" },
+  // 会被 brain 安全门当高危拦死且对话面无确认出口，功能整体不可用（2026-10-04 真链探针实证）。
   // virtual* 仅有号码申领/状态/解析三个管理类 skill（无真实外发），同上不属 outbound
   { prefix: "virtual", domain: "comms", action: "communicate", risk: "write" },
   { prefix: "voice.", domain: "comms", action: "execute" },
@@ -148,10 +136,6 @@ const RULES: ClassRule[] = [
   { exact: "brain.remember", domain: "self", action: "manage", risk: "write" },
   { prefix: "brain.", domain: "self" },
   { prefix: "skill.", domain: "self" },
-  { prefix: "habit.", domain: "self", action: "automate" },
-  { prefix: "world.", domain: "self" },
-  { prefix: "agentworld.", domain: "self" },
-  { prefix: "aip", domain: "self" },
   { prefix: "agent.", domain: "self" },
   { prefix: "master_invoke_sub_agent", domain: "self", action: "execute", risk: "write" },
   { prefix: "body.", domain: "self", action: "execute", risk: "write" },
@@ -246,7 +230,7 @@ const DOMAIN_SEARCH_HINTS: Record<LifeDomain, string[]> = {
   learning: ["research", "笔记", "总结", "复习", "研究", "调研"],
   work: ["calendar", "schedule", "file", "code", "desktop", "日程", "提醒", "文档", "代码", "电脑", "浏览器"],
   comms: ["call", "notify", "voice", "电话", "打给我", "语音", "播报", "通知", "提醒我"],
-  self: ["memory", "habit", "profile", "world", "记忆", "记住", "习惯", "自动化", "画像", "自我"],
+  self: ["memory", "profile", "记忆", "记住", "习惯", "自动化", "画像", "自我"],
   system: ["time", "search web", "几点", "时间", "搜索", "查一下"],
 };
 

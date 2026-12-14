@@ -9,7 +9,7 @@
  * `TOOL_CATEGORY_MAPPINGS` 合并：命中关键词时把本模块全部工具名注入到候选分类。
  *
  * 边界区分（negativeAliases / negativeExamples）：
- *   - shopping.suggest（仅比价建议，不执行下单）
+ *   - shopping.compare（只读比价，不执行下单）
  *   - wallet.purchase / wallet（仅记账，不真实下单）
  *   - browser.fetch_page / 读价（只读抓页，明文禁止下单）
  */

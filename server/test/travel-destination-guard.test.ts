@@ -62,19 +62,27 @@ function planHandler() {
         throw new Error("stub：只验入参，规划本体由其他用例覆盖");
       },
     } as never,
+    // 新主链路会先调一次 ai-search；本用例只验入参透传，注入空结果让它立即降级到
+    // generateItinerary（否则本地无 flyai CLI，真实调用会超时拖慢测试）。
+    aiSearchAdvice: async () => null,
   });
   const skill = skills.find((s) => s.metadata.name === "travel.plan-itinerary");
   assert.ok(skill, "应存在 travel.plan-itinerary 技能");
+  let seq = 0;
   return {
     captured,
+    // 每次调用用独立 sessionId：避免 decideOrigin 的 travel-context 跨用例污染
+    // （此前共用一个 id，前一轮写入的 suspendedOrigin 会让后一轮误判出发地冲突）。
     run: (input: Record<string, unknown>) =>
-      skill!.handler(input as Record<string, unknown>, { sessionId: "s-guard" } as never),
+      skill!.handler(input as Record<string, unknown>, { sessionId: `s-guard-${++seq}` } as never),
   };
 }
 
 test("技能入口：destination 原样透传给规划引擎（代码不再用嗅探覆盖）", async () => {
   const h = planHandler();
-  await h.run({ input: INCIDENT_TEXT, destination: "成都", days: 3 });
+  // 用干净原话：INCIDENT_TEXT 含「从成都出发」，会触发出发地确认闸短路，
+  // 与本用例「destination 透传」无关；嗅探正确性由上面 4 条用例覆盖。
+  await h.run({ input: "去成都玩3天，喜欢美食", destination: "成都", days: 3 });
   assert.equal(
     h.captured[0].destination,
     "成都",
@@ -84,7 +92,7 @@ test("技能入口：destination 原样透传给规划引擎（代码不再用�
 
 test("技能入口：模型没传 destination 时不擅自注入（交由引擎兜底）", async () => {
   const h = planHandler();
-  await h.run({ input: INCIDENT_TEXT, days: 3 });
+  await h.run({ input: "去成都玩3天，喜欢美食", days: 3 });
   assert.equal(h.captured[0].destination, undefined);
 });
 

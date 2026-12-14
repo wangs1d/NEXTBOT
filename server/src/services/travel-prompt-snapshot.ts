@@ -8,7 +8,7 @@
  *     让 Agent「知道用户要去哪」而不携带任何明细；
  *   - 追问明细由 travel.get-itinerary 工具按需回查。
  *
- * 2026-12-11：出发地/目的地在对话车道有单一事实源（travel-context），这里把
+ * 2026-12-11：出发地/目的地在对话通道有单一事实源（travel-context），这里把
  * 它作为**状态**注入，模型不再每轮从定位、记忆、原话里各挑一个——兴义↔新沂
  * 前后改口的事故就是多源各自生效造成的。
  *
@@ -18,7 +18,7 @@
 import { travelPlanStore } from "../skills/travel-planning/travel-plan-store.js";
 import { loadTravelContext } from "../skills/travel-planning/travel-context.js";
 
-/** 当前车道已确认的行程状态（没有则 undefined）。 */
+/** 当前通道已确认的行程状态（没有则 undefined）。 */
 function buildLaneStateLine(actorId: string, sessionId?: string): string | undefined {
   const ctx = loadTravelContext(actorId, sessionId);
   if (!ctx || (!ctx.origin && !ctx.destination)) return undefined;
@@ -37,7 +37,7 @@ function buildLaneStateLine(actorId: string, sessionId?: string): string | undef
 
 /**
  * 构建行程状态快照（≤5 行 + 使用提示）。
- * 无任何已存行程、也没有本车道行程状态时返回 undefined（不注入空块）。
+ * 无任何已存行程、也没有本通道行程状态时返回 undefined（不注入空块）。
  */
 export function buildTravelStatePrompt(actorId: string, sessionId?: string): string | undefined {
   const laneState = buildLaneStateLine(actorId, sessionId);

@@ -208,7 +208,7 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
 
 /**
  * 出口纯文本化：把模型写进正文的全部展示协议内容剥成纯散文。
- * 车道收口的兜底补漏（done seal 的「持有残段」计算）用它保证补漏文本
+ * 轮面收口的兜底补漏（done seal 的「持有残段」计算）用它保证补漏文本
  * 永不携带标记/帧——与 createStreamMarkerGuard 同一册正则，不另立名单。
  * 覆盖：卡片块（含未闭合残块）、NEXT_UP 块、标记 token、独占行标记、
  * RENDER 声明变体、裸 END token。

@@ -18,10 +18,10 @@ import { resolveActorId } from "../agent/actor-id.js";
  * 2026-10-22 复审（用户拍板）：
  * - 生活 12 域（Feature Catalog 分类面）分支删除——"某域有哪些工具"由延迟目录
  *   （环 2 域卡 + tool_discover）负责，query_capabilities 不再重复一份清单。
- * - Agent World 分支删除——世界状态归专属工具 world.status（域归属归位）。
+ * - Agent World 分支删除——世界状态已无专属工具。
  * 本工具回归单一职责：回答"宿主侧有什么能力域、各自干什么"（"你能做什么"）。
  */
-const QUERY_DOMAINS = CAPABILITY_DOMAINS.filter((d) => d !== "world") as CapabilityDomain[];
+const QUERY_DOMAINS = [...CAPABILITY_DOMAINS] as CapabilityDomain[];
 
 const VALID_DOMAIN_VALUES = [...QUERY_DOMAINS, "all"] as const;
 type ParsedDomain = (typeof VALID_DOMAIN_VALUES)[number];
@@ -70,7 +70,7 @@ export function registerCapabilityQueryTools(
 
       parts.push(
         "",
-        "能力边界：以上为宿主侧工具。Agent World 是独立模块——注册/点数/技能状态用 world.status 查询；某域具体工具的参数 schema 用 tool_discover 检索。",
+        "能力边界：以上为宿主侧工具。某域具体工具的参数 schema 用 tool_discover 检索。",
       );
     }
 

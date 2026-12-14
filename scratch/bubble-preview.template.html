@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>交付形态 → 绿泡 可视化对比</title>
+<style>
+  :root {
+    --bg: #0f1113;
+    --panel: #171a1d;
+    --panel2: #1e2226;
+    --line: #2a2f35;
+    --text: #e8eaed;
+    --muted: #9aa3ad;
+    --green: #95ec69;
+    --green-ink: #10240a;
+    --old: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 20px 60px;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: .3px; }
+  .sub { color: var(--muted); font-size: 13px; line-height: 1.7; margin-bottom: 22px; }
+  .sub code { background: #22272c; padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+
+  .legend {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 26px;
+  }
+  .legend .item {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+  }
+  .legend .t { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .legend .d { font-size: 12px; color: var(--muted); line-height: 1.65; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+
+  .case {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+    padding: 18px 18px 20px; margin-bottom: 22px;
+  }
+  .case-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+  .case-title { font-size: 15px; font-weight: 650; }
+  .badge {
+    font-size: 11px; padding: 2px 9px; border-radius: 999px; border: 1px solid transparent; font-weight: 600;
+  }
+  .badge.doc { background: rgba(149,236,105,.14); color: var(--green); border-color: rgba(149,236,105,.35); }
+  .badge.nar { background: rgba(120,170,255,.12); color: #8fb8ff; border-color: rgba(120,170,255,.3); }
+  .expect { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+
+  .rowlabel { font-size: 12px; color: var(--muted); margin: 14px 0 8px; display: flex; gap: 10px; align-items: center; }
+  .rowlabel .stat { color: #cbd3dc; }
+  .rowlabel .bar { flex: 1; height: 1px; background: var(--line); }
+
+  .chat { display: flex; flex-direction: column; gap: 10px; }
+  .msg { display: flex; align-items: flex-start; gap: 9px; }
+  .avatar {
+    width: 28px; height: 28px; border-radius: 50%; flex: 0 0 28px;
+    background: radial-gradient(circle at 35% 30%, #ffffff, #cfd6dd 55%, #9aa3ad);
+    box-shadow: 0 0 10px rgba(255,255,255,.28);
+  }
+  .bubble {
+    max-width: 78%; background: var(--green); color: var(--green-ink);
+    border-radius: 4px 12px 12px 12px; padding: 9px 13px;
+    font-size: 14px; line-height: 1.72; word-break: break-word;
+  }
+  .bubble .idx {
+    display: inline-block; font-size: 10px; font-weight: 700; color: rgba(16,36,10,.5);
+    border: 1px solid rgba(16,36,10,.22); border-radius: 999px; padding: 0 5px; margin-bottom: 4px;
+  }
+  .bubble.oldstyle { background: #2a3037; color: #d7dde4; border-radius: 4px 12px 12px 12px; }
+  .bubble.oldstyle .idx { color: #93a0ad; border-color: #414a55; }
+
+  .md h2, .md h3, .md h4 { margin: 6px 0 4px; line-height: 1.4; }
+  .md h2 { font-size: 16px; } .md h3 { font-size: 14.5px; } .md h4 { font-size: 13.5px; }
+  .md p { margin: 3px 0; }
+  .md ul, .md ol { margin: 4px 0; padding-left: 20px; }
+  .md li { margin: 2px 0; }
+  .md code {
+    background: rgba(0,0,0,.10); padding: 1px 4px; border-radius: 4px; font-size: 12.5px;
+  }
+  .md pre {
+    background: rgba(0,0,0,.10); padding: 8px 10px; border-radius: 8px; overflow-x: auto; margin: 6px 0;
+  }
+  .md pre code { background: none; padding: 0; }
+  .md blockquote {
+    margin: 6px 0; padding: 2px 0 2px 10px; border-left: 3px solid rgba(16,36,10,.3);
+    color: rgba(16,36,10,.78);
+  }
+  .md table { border-collapse: collapse; margin: 6px 0; font-size: 13px; width: 100%; }
+  .md th, .md td { border: 1px solid rgba(16,36,10,.22); padding: 4px 8px; text-align: left; }
+  .md th { background: rgba(0,0,0,.06); font-weight: 600; }
+
+  .frames { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .frame {
+    font-size: 11px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--panel2); color: var(--muted); max-width: 100%; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .frame.new { border-color: rgba(149,236,105,.45); color: var(--green); background: rgba(149,236,105,.08); }
+  .frame.cont { opacity: .78; }
+
+  .verdict {
+    margin-top: 14px; font-size: 12.5px; line-height: 1.7; color: #c8d0d8;
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+  }
+  .verdict b { color: var(--green); }
+  @media (max-width: 620px) { .legend { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>交付形态 → 绿泡：实测渲染对比</h1>
+  <div class="sub">
+    用线上编译产物跑同一套算法（<code>detectDeliveryForm</code> + <code>StreamSegmenter</code>），
+    按 5 字一片模拟真实流式喂入。<br/>
+    判定只看块级结构，不认业务场景：标题 / 表格(≥2行) / 列表(≥3条) / 代码块 / 引用 → <b>文档型</b>，整段一个绿泡；
+    其余 → <b>叙述型</b>，按句末边界分泡。
+  </div>
+
+  <div class="legend">
+    <div class="item">
+      <div class="t"><span class="dot" style="background:var(--green)"></span>文档型 · 现有机制</div>
+      <div class="d">整段作为一个绿泡下发：首帧开泡，其余帧在同一泡内追加。表格、列表、标题永远不会被切开。</div>
+    </div>
+    <div class="item">
+      <div class="t"><span class="dot" style="background:#8fb8ff"></span>叙述型 · 现有机制</div>
+      <div class="d">按句末边界切成多个绿泡，保留真人「连发几条」的聊天节奏。</div>
+    </div>
+  </div>
+
+  <div id="root"></div>
+</div>
+
+<script>
+const DATA = __DATA__;
+
+/* ── 极简 Markdown 渲染（够看清结构即可）── */
+function esc(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function inline(s) {
+  let t = esc(s);
+  t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+  t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  return t;
+}
+function renderMarkdown(src) {
+  const lines = src.split("\n");
+  let html = "";
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    // 代码围栏
+    const fence = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fence) {
+      const mark = fence[1][0];
+      const buf = [];
+      i++;
+      while (i < lines.length && !new RegExp("^\\s*" + mark + "{3,}").test(lines[i])) { buf.push(lines[i]); i++; }
+      i++;
+      html += "<pre><code>" + esc(buf.join("\n")) + "</code></pre>";
+      continue;
+    }
+    // 标题
+    const h = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if (h) {
+      const lv = Math.min(6, h[1].length + 1); // h1→h2 视觉更小
+      html += `<h${lv}>${inline(h[2])}</h${lv}>`;
+      i++; continue;
+    }
+    // 表格
+    if (/^\s*\|/.test(line)) {
+      const rows = [];
+      while (i < lines.length && /^\s*\|/.test(lines[i])) { rows.push(lines[i]); i++; }
+      const cells = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const isSep = (r) => /^\s*\|?[\s:|-]+\|?\s*$/.test(r);
+      let tableHtml = "<table>";
+      let headerDone = false;
+      for (let k = 0; k < rows.length; k++) {
+        if (isSep(rows[k])) continue;
+        const cs = cells(rows[k]);
+        if (!headerDone) {
+          tableHtml += "<thead><tr>" + cs.map((c) => `<th>${inline(c)}</th>`).join("") + "</tr></thead><tbody>";
+          headerDone = true;
+        } else {
+          tableHtml += "<tr>" + cs.map((c) => `<td>${inline(c)}</td>`).join("") + "</tr>";
+        }
+      }
+      tableHtml += "</tbody></table>";
+      html += tableHtml;
+      continue;
+    }
+    // 引用
+    if (/^\s*>/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) { buf.push(lines[i].replace(/^\s*>\s?/, "")); i++; }
+      html += "<blockquote>" + buf.map(inline).join("<br/>") + "</blockquote>";
+      continue;
+    }
+    // 列表
+    if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(line)) {
+      const ordered = /^\s*\d+[.)]\s+/.test(line);
+      const buf = [];
+      while (i < lines.length && /^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[i])) {
+        buf.push(lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")); i++;
+      }
+      html += (ordered ? "<ol>" : "<ul>") + buf.map((b) => `<li>${inline(b)}</li>`).join("") + (ordered ? "</ol>" : "</ul>");
+      continue;
+    }
+    // 段落（连续非空行合并）
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*(?:#{1,6}\s|\||>|[-*+]\s|\d+[.)]\s|`{3,}|~{3,})/.test(lines[i])) {
+      buf.push(lines[i]); i++;
+    }
+    html += "<p>" + buf.map(inline).join("<br/>") + "</p>";
+  }
+  return html;
+}
+
+function bubble(text, idx, isOld) {
+  const isMd = /(^|\n)\s*(#{1,6}\s|\||>|`{3,})/.test(text) || /\*\*/.test(text);
+  const body = isMd ? `<div class="md">${renderMarkdown(text)}</div>` : esc(text).replace(/\n/g, "<br/>");
+  return `<div class="msg"><div class="avatar"></div>
+    <div class="bubble${isOld ? " oldstyle" : ""}">${idx != null ? `<span class="idx">泡 ${idx}</span>` : ""}${body}</div></div>`;
+}
+
+const root = document.getElementById("root");
+for (const c of DATA) {
+  const badge = c.form === "document"
+    ? '<span class="badge doc">document 文档型</span>'
+    : '<span class="badge nar">narrative 叙述型</span>';
+  const frames = c.frames.map((f, i) =>
+    `<span class="frame ${f.bubble === "new" ? "new" : "cont"}" title="${esc(f.text.replace(/\n/g, "⏎"))}">${
+      f.bubble === "new" ? "new" : "continue"} · ${f.text.replace(/\n/g, "⏎").slice(0, 16) || "␣"
+    }</span>`).join("");
+
+  const nowBubbles = c.delivered.map((t, i) => bubble(t, i + 1, false)).join("");
+  const oldBubbles = c.oldBubbles.map((t, i) => bubble(t, i + 1, true)).join("");
+
+  root.insertAdjacentHTML("beforeend", `
+    <section class="case">
+      <div class="case-head">
+        <span class="case-title">${esc(c.label)}</span>
+        ${badge}
+      </div>
+      <div class="expect">预期：${esc(c.expect)}　·　原文 ${c.chars} 字　·　下发 ${c.frames.length} 帧</div>
+
+      <div class="rowlabel"><span>现有机制（统一交付形态）</span>
+        <span class="stat">${c.delivered.length} 个绿泡</span><span class="bar"></span></div>
+      <div class="chat">${nowBubbles}</div>
+
+      <div class="rowlabel"><span>旧行为（按句切，仅对比）</span>
+        <span class="stat">${c.oldBubbles.length} 个泡</span><span class="bar"></span></div>
+      <div class="chat">${oldBubbles}</div>
+
+      <div class="rowlabel"><span>流式帧（new 开新泡 / continue 追加同泡）</span><span class="bar"></span></div>
+      <div class="frames">${frames}</div>
+
+      <div class="verdict">${
+        c.form === "document"
+          ? `判定依据：正文含块级结构 → <b>document</b>，整段收在一个绿泡里，表格/列表/标题完整不断裂（旧行为会切成 ${c.oldBubbles.length} 段）。`
+          : `判定依据：纯自然语言、无块级结构 → <b>narrative</b>，按句末边界切成 ${c.delivered.length} 个泡，保留连发节奏。`
+      }</div>
+    </section>
+  `);
+}
+</script>
+</body>
+</html>

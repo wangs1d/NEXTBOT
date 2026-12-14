@@ -1,5 +1,5 @@
 /**
- * 车道职责指导语（chat/task 双面差异化职责块，经【本轮说话适配】注入）。
+ * 轮面职责指导语（对话面/任务面差异化职责块，经【本轮说话适配】注入）。
  *
  * 独立成模块的原因：这几个字符串是"主模型工具自决"行为的第一变量，
  * 评测台架（scripts/eval-chat-lane-tool-decision.ts）必须与生产 agent-core
@@ -33,7 +33,7 @@ export const TASK_PLANE_ROLE_GUIDANCE = `你现在是后台任务执行的那个
 - 明确办不到的部分照实说清办到了哪一步，不编造没拿到的内容。`;
 
 /**
- * 前台职责块（默认车道，挂原生 function calling 小工具集：task.dispatch 派后台 + web_search/web_fetch 快查）。
+ * 前台职责块（默认轮面，挂原生 function calling 小工具集：task.dispatch 派后台 + web_search/web_fetch 快查）。
  * 搜索所有权归模型自决（无【实时检索结果】块时自己查），办事确认收口一两句，机制词零暴露。
  */
 export const FOREGROUND_ROLE_GUIDANCE = `你现在是对话里那个"人"本人，工具是你的手脚，直接用。

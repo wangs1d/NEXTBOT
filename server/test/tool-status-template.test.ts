@@ -24,10 +24,6 @@ test("参数化模板：天气/购物/日程各取各的字段", () => {
     renderToolStatusLine("calendar", { action: "create", title: "周会" }),
     "我在排「周会」",
   );
-  assert.equal(
-    renderToolStatusLine("email.send", { contactName: "老妈" }),
-    "我在给老妈写邮件",
-  );
 });
 
 test("参数化模板：出行带起终点", () => {

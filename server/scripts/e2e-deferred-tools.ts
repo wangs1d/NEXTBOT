@@ -23,7 +23,7 @@ process.env.AGENT_NEURAL_SIDECAR_URL = "http://127.0.0.1:1";
 const { getBuiltinAgentChatTools, streamCompletionWithTools, selectForegroundCapabilityToolAdditions } =
   await import("../src/external-model/openai-compatible-tool-loop.js");
 const { resolveChatToolPlanForStream } = await import("../src/external-model/resolve-chat-tools.js");
-const { buildLaneCoreTools } = await import("../src/external-model/lane-tool-sets.js");
+const { buildResidentTools } = await import("../src/external-model/tool-exposure-sets.js");
 const { prepareTools, executeBridge } = await import("../src/gateway/index.js");
 const { ToolRegistry } = await import("../src/tools/tool-registry.js");
 const { TASK_DISPATCH_TOOL_DEFINITION } = await import("../src/tools/task-dispatch-tool.js");
@@ -53,7 +53,7 @@ const toolCtx = {
 function chatPlanStatic() {
   return resolveChatToolPlanForStream(undefined, {
     toolExposureProfile: "explicit",
-    chatToolsBuiltin: buildLaneCoreTools("chat", corpus, [TASK_DISPATCH_TOOL_DEFINITION]),
+    chatToolsBuiltin: buildResidentTools(corpus, [TASK_DISPATCH_TOOL_DEFINITION]),
     chatToolsExtra: corpus,
   } as any);
 }

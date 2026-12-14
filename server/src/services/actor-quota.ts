@@ -147,7 +147,7 @@ export async function acquireBgTaskSlots(actorId: string, timeoutMs: number): Pr
 }
 
 /**
- * 重型工具（code.* / image.generate / voice.*）的按 actor 硬上限。
+ * 重型工具（code.* / voice.*）的按 actor 硬上限。
  *
  * 全局按名上限只管「这台机器同时能跑几个 code.run」，一个人开四个后台任务就能
  * 把它们全占满，别人的图片/语音只能排队。这里先占本 actor 的重型位再进全局闸，

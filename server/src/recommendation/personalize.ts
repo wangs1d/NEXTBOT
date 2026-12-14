@@ -1,7 +1,7 @@
 /**
  * 建议话术的实时个性化（每轮实时决策，非固定话术）。
  *
- * 流程：shopping.suggest handler 先用引擎从商品库确定性检索候选，
+ * 流程：购物建议 handler 先用引擎从商品库确定性检索候选，
  * 再把「用户画像/习惯摘要 + 候选结构化数据 + 用户本轮原话」交给一次
  * ephemeral LLM 调用做实时决策——重排候选、按用户场景改写理由、剔除
  * 不适合项——最后由 applyPersonalization 确定性回填。LLM 不可用/输出
@@ -79,7 +79,7 @@ export function applyPersonalization(
     parsed = JSON.parse(jsonText) as PersonalizationLlmOutput;
   } catch (err) {
     logger?.error(
-      `[shopping.suggest] 个性化决策输出非法，降级商品库文案：${err instanceof Error ? err.message : String(err)}`,
+      `[recommendation] 个性化决策输出非法，降级商品库文案：${err instanceof Error ? err.message : String(err)}`,
     );
     return { result, applied: false };
   }

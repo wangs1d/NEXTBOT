@@ -4,8 +4,6 @@ import "package:flutter_test/flutter_test.dart";
 import "package:nextbot/features/camera_guidance/auto_composition.dart";
 import "package:nextbot/features/camera_guidance/coaching_cues.dart";
 import "package:nextbot/features/camera_guidance/composition_candidates.dart";
-import "package:nextbot/features/camera_guidance/filter_recommendation.dart";
-import "package:nextbot/features/camera_guidance/photo_auto_enhance.dart";
 import "package:nextbot/features/camera_guidance/photo_score.dart";
 import "package:nextbot/features/camera_guidance/pose_snapshot.dart";
 import "package:nextbot/features/camera_guidance/scene_guidance.dart";
@@ -153,35 +151,6 @@ void main() {
       }
       expect(CoachingCues.all.first.forSelfie(true),
           isNot(CoachingCues.all.first.forSelfie(false)));
-    });
-  });
-
-  group("滤镜推荐", () {
-    test("最多三款且不重复、排除自动", () {
-      for (final PhotoScene scene in PhotoScene.values) {
-        final List<FilterRecommendation> picks =
-            FilterRecommender.recommend(scene);
-        expect(picks.length, lessThanOrEqualTo(FilterRecommender.maxRecommendations));
-        expect(picks.map((FilterRecommendation p) => p.preset).toSet().length,
-            picks.length);
-        expect(picks.any((FilterRecommendation p) => p.preset == PhotoPreset.auto),
-            isFalse);
-        for (final FilterRecommendation pick in picks) {
-          expect(pick.reason, isNotEmpty);
-        }
-      }
-    });
-
-    test("逆光优先暖调与提亮", () {
-      final List<FilterRecommendation> picks =
-          FilterRecommender.recommend(PhotoScene.portrait, backlit: true);
-      expect(picks.first.preset, PhotoPreset.warm);
-      expect(picks[1].preset, PhotoPreset.bright);
-    });
-
-    test("美食首推暖调", () {
-      expect(FilterRecommender.recommend(PhotoScene.food).first.preset,
-          PhotoPreset.warm);
     });
   });
 

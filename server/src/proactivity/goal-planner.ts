@@ -29,7 +29,7 @@ export interface PlanStep {
   status: PlanStepStatus;
   /** 敏感分级（创建时按标题判定；external 步骤不自动派发） */
   sensitivity: ActionSensitivity;
-  /** 轻步骤标记（总结/整理/回顾类：派发走小预算快车道省 token，2026-10-01） */
+  /** 轻步骤标记（总结/整理/回顾类：派发走小预算快速通道省 token，2026-10-01） */
   light?: boolean;
   /** doing 状态时关联的后台任务 id（TaskHub 终态回调推进的钥匙） */
   taskId?: string;
@@ -105,7 +105,7 @@ function autoExternalEnabled(): boolean {
   return process.env.GOAL_PLAN_AUTO_EXTERNAL === "1";
 }
 
-/** 轻步骤动词：纯信息加工（无外部动作），可走小预算快车道（容许先/再/把等前导词） */
+/** 轻步骤动词：纯信息加工（无外部动作），可走小预算快速通道（容许先/再/把等前导词） */
 const LIGHT_STEP_RE = /^(?:先|再|然后|把|请|帮我?)?(总结|整理|梳理|回顾|复盘|草拟|起草|拟一|想一|构思|列[出个一]|盘点|归纳)/;
 /** 排除词：步骤描述含外部动作/查询时不算轻步骤（宁可全额预算） */
 const LIGHT_STEP_EXCLUDE_RE = /(查|搜|找|订|买|支付|下单|发|下载|打开|浏览|对比|比价|联系|预约|创建|添加|删除|修改|设置|上传|安装|调用)/;

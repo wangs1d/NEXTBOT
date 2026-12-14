@@ -578,9 +578,6 @@ export class ProactionCortex {
   /** 允许 LLM 调用的环境控制工具白名单 */
   private static readonly ACTION_TOOL_WHITELIST = new Set([
     "calendar",
-    // ProactivityHub act 模式：过劳干预放音乐等场景
-    "media.search",
-    "media.play",
   ]);
 
   /**

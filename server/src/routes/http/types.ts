@@ -1,4 +1,3 @@
-import type { AipService } from "../../aip/aip-service.js";
 import type { AgentPairingService } from "../../services/agent-pairing-service.js";
 import type { AgentAccountService } from "../../services/agent-account-service.js";
 import type { EmailRegistrationService } from "../../services/email-registration-service.js";
@@ -18,12 +17,6 @@ import type { RealFundsWalletService } from "../../services/real-funds-wallet-se
 import type { NotesService } from "../../services/notes-service.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
 import type { ActorModelBindingStore } from "../../external-model/actor-model-bindings.js";
-import type {
-  A2aOutsourcingService,
-  SkillMetadataValidatorLike,
-  SocialFeedService,
-  WorldService,
-} from "@nextbot/agent-world";
 import type { AgentMemorySyncService } from "../../services/agent-memory-sync-service.js";
 import type { ComputeQuotaService } from "../../services/compute-quota-service.js";
 import type { WeatherPrefsService } from "../../services/weather-prefs-service.js";
@@ -64,18 +57,15 @@ import type { CredentialBroker } from "../../security/credential-broker.js";
 export type HttpRouteDeps = {
   toolRegistry: ToolRegistry;
   skillManager: SkillManager;
-  skillMetadataValidator: SkillMetadataValidatorLike;
+  /** 技能元数据校验（原 SkillMetadataValidatorLike，随 Agent World 包删除改本地定义） */
+  skillMetadataValidator: { validateMetadata(metadata: unknown): void };
   realFundsWallet: RealFundsWalletService;
-  worldService: WorldService;
-  a2aOutsourcingService: A2aOutsourcingService;
-  socialFeedService: SocialFeedService;
   agentRelayService: AgentRelayService;
   scheduleTaskService: ScheduleTaskService;
   scheduleIntentService: ScheduleIntentService;
   infoHubService: InfoHubService;
   upstreamSearchService: UpstreamSearchService;
   agentPairingService: AgentPairingService;
-  aipService: AipService;
   agentAccountService: AgentAccountService;
   emailRegistrationService: EmailRegistrationService;
   /** 邮箱所有权验证码（OTP）存取；未装配时 OTP 闸不生效 */
@@ -116,11 +106,11 @@ export type HttpRouteDeps = {
   ttsService: TtsService;
   /** 语音消息落盘服务（voice.send_message 工具 + 用户上传录音共用） */
   voiceMessageService: VoiceMessageService;
-  /** 图像生成服务（image.generate 工具 + 静态拉流共用） */
+  /** 图像生成服务（静态拉流共用；对话工具层已删除） */
   imageGenerationService: ImageGenerationService;
   /** 图片能力套件(图库)，按 actor 分区 */
   pictureKits: PictureKitRegistry;
-  /** 文件/文档处理服务（file.read_text 等工具 + 静态拉流共用） */
+  /** 文件/文档处理服务（静态拉流共用；对话工具层已删除） */
   fileProcessingService: FileProcessingService;
   phoneBridgeCoordinator: PhoneBridgeCoordinator;
   wechatClawBindingService: WechatClawBindingService;
@@ -244,7 +234,7 @@ export type HttpRouteDeps = {
   travelPlanningService?: import("../../skills/travel-planning/travel-planning-service.js").PlanningService;
   /** Feature Catalog 能力分类目录（未装配时 /api/catalog/* 端点返回 503） */
   featureCatalog?: import("../../catalog/index.js").FeatureCatalog;
-  /** 购物建议商品库（runtime 内置能力，shopping.suggest 工具数据源；未装配时只读端点 503） */
+  /** 购物建议商品库（runtime 内置能力，未装配时只读端点 503） */
   recommendationCatalog?: import("../../recommendation/index.js").ProductCatalog;
   /** 跨平台比价服务（shopping.compare.* 工具同源；POST /shopping/compare 只读触发用） */
   shoppingCompareService?: import("../../services/shopping-compare-service.js").ShoppingCompareService;

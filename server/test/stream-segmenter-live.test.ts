@@ -125,6 +125,20 @@ function createBubbleRecorder(
   return { seg, bubbles };
 }
 
+/**
+ * 把 emit 帧按「交付泡」合并：bubble==="new" 起新泡，continue 追加进当前泡。
+ * 2026-12-14 统一交付形态后，文档型正文用「首帧 new + 其余 continue」逐步下发
+ * （客户端同一绿泡内追加）——断言粒度要看最终交付泡，而不是逐 delta 帧。
+ */
+function deliveredBubbles(frames: BubbleRecord[]): string[] {
+  const out: string[] = [];
+  for (const f of frames) {
+    if (f.bubble === "new" || out.length === 0) out.push(f.text);
+    else out[out.length - 1] += f.text;
+  }
+  return out;
+}
+
 test("分泡：用户样例「哎，在呢。有什么事？」切成两泡，首句强边界即切", async () => {
   const { seg, bubbles } = createBubbleRecorder();
   seg.feed("哎，在呢。有什么事？");
@@ -424,15 +438,15 @@ test("分泡：表格单元格里的句末标点不切泡", async () => {
   );
 });
 
-test("分泡：表格前的引子独立成泡，表格不被并进散文", async () => {
+test("文档型整泡：引子与表格同属一个绿泡（结构不散）", async () => {
   const { seg, bubbles } = createBubbleRecorder();
   seg.feed(`刚查了下，收盘数据都在这张表里：\n${MARKET_TABLE}`);
   await seg.chain;
   await seg.flushFinal();
-  assert.ok(bubbles.length >= 2, `引子与表格分开成泡，实际 ${bubbles.length} 泡`);
-  assert.ok(!bubbles[0].text.includes("|"), "首泡是引子散文，不含表格行");
-  const tableBubble = bubbles.find((b) => b.text.includes("|---|"));
-  assert.ok(tableBubble, "表格在自己的泡里");
+  const delivered = deliveredBubbles(bubbles);
+  assert.equal(delivered.length, 1, `结构化正文应整段一个泡，实际 ${delivered.length} 泡`);
+  assert.ok(delivered[0].includes("收盘数据都在这张表里"), "引子在泡内");
+  assert.ok(delivered[0].includes("|---|"), "表格与引子同泡，不被拆出");
 });
 
 // ---------------------------------------------------------------------------
@@ -484,14 +498,14 @@ test("结构闭合：逐字喂入且每字等分发（真实流式粒度）结�
     await seg.chain;
   }
   await seg.flushFinal();
-  const texts = bubbles.map((b) => b.text);
+  const texts = deliveredBubbles(bubbles);
   assert.ok(!texts.some((t) => t.trim() === "**"), `不应有纯 ** 泡：${JSON.stringify(texts)}`);
   assert.ok(
     !texts.some((t) => /^#{1,6}\s+\S+$/.test(t.trim())),
     `标题不能单独成泡：${JSON.stringify(texts)}`,
   );
-  const listBubble = bubbles.find((b) => b.text.includes("价格已经回落"));
-  assert.ok(listBubble && listBubble.text.includes("团队还在原地打转"), "列表整块成泡");
+  const listBubble = texts.find((t) => t.includes("价格已经回落"));
+  assert.ok(listBubble && listBubble.includes("团队还在原地打转"), "列表整块留在一个泡里");
 });
 
 test("结构闭合：逐字喂入时表格不被流式分块撕开", async () => {

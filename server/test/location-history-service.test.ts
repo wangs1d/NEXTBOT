@@ -24,7 +24,6 @@ import {
   type LocationSample,
 } from "../src/services/location-history-service.js";
 import { LocationIngestPipeline } from "../src/services/location-ingest-pipeline.js";
-import { registerPlaceTools } from "../src/tools/place-tools.js";
 import { ToolRegistry } from "../src/tools/tool-registry.js";
 
 const BASE_AT = Date.parse("2026-09-04T10:00:00Z");
@@ -402,93 +401,3 @@ test("精度元数据落库：未提供/非法精度写 null（不污染统计�
   }
 });
 
-test("place action=timeline/habits：返回日行程与多天习惯", async () => {
-  const timeline: DayTimeline = {
-    date: "2026-11-19",
-    timezone: "Asia/Shanghai",
-    from: "2026-11-18T16:00:00.000Z",
-    to: "2026-11-19T16:00:00.000Z",
-    visits: [
-      {
-        kind: "stay",
-        startAt: "2026-11-19T01:00:00Z",
-        endAt: "2026-11-19T10:00:00Z",
-        startLocal: "09:00",
-        endLocal: "18:00",
-        durationMinutes: 540,
-        latitude: 39.95,
-        longitude: 116.45,
-        label: "望京科技园",
-        city: "北京市",
-        district: "朝阳区",
-        sampleCount: 8,
-        accuracyMeters: 20,
-      },
-    ],
-    sampleCount: 8,
-    pathMeters: 8000,
-  };
-  const registry = new ToolRegistry();
-  registerPlaceTools(registry, {
-    service: {
-      matchCached: () => ({
-        record: {
-          id: "p1",
-          kind: "work",
-          label: "公司",
-          poiName: null,
-          confirmed: true,
-        },
-        distanceMeters: 0,
-      }),
-      habits: async () => [
-        {
-          placeId: "p1",
-          kind: "work",
-          label: "公司",
-          adminArea: "北京市朝阳区",
-          confirmed: true,
-          visitDays: 5,
-          lastVisitAt: timeline.visits[0].endAt,
-          weekday: {
-            visits: 5,
-            arrival: "09:00",
-            departure: "18:00",
-            medianDurationMinutes: 540,
-          },
-          weekend: { visits: 0, arrival: null, departure: null, medianDurationMinutes: null },
-        },
-      ],
-    } as never,
-    history: {
-      dayTimeline: () => timeline,
-      dayTimelines: () => [timeline],
-    } as never,
-    getTimezone: () => "Asia/Shanghai",
-  });
-  const ctx = { sessionId: "u1", userId: "u1" };
-
-  const res = (await registry.execute("place", { action: "timeline" }, ctx)) as {
-    result: {
-      ok: boolean;
-      count: number;
-      timelines: Array<{ visits: Array<{ name: string; startLocal: string }> }>;
-    };
-  };
-  assert.equal(res.result.ok, true);
-  assert.equal(res.result.count, 1);
-  assert.equal(res.result.timelines[0].visits[0].name, "公司");
-  assert.equal(res.result.timelines[0].visits[0].startLocal, "09:00");
-
-  const habits = (await registry.execute("place", { action: "habits", days: 5 }, ctx)) as {
-    result: {
-      ok: boolean;
-      count: number;
-      habits: Array<{ weekday: { arrival: string; departure: string } }>;
-    };
-  };
-  assert.equal(habits.result.ok, true);
-  assert.equal(habits.result.count, 1);
-  assert.equal(habits.result.habits[0].weekday.arrival, "09:00");
-  assert.equal(habits.result.habits[0].weekday.departure, "18:00");
-});

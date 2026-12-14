@@ -22,7 +22,7 @@
 import { requiresExplicitPlan } from "./simple-task.js";
 import { bm25HitsForQuery } from "../tools/tool-search/index.js";
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
-import { dedupeToolsByName } from "../external-model/lane-tool-sets.js";
+import { dedupeToolsByName } from "../external-model/tool-exposure-sets.js";
 import type {
   AgentStreamOptions,
   ChatToolExecutionContext,

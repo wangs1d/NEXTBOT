@@ -25,17 +25,14 @@ const { getBuiltinAgentChatTools } = await import(
 );
 const {
   buildDomainPreloadTools,
-  buildLaneCoreTools,
-  CHAT_LANE_CORE_NAMES,
-} = await import("../src/external-model/lane-tool-sets.js");
+  buildResidentTools,
+  RESIDENT_TOOL_NAMES,
+} = await import("../src/external-model/tool-exposure-sets.js");
 const {
   recordToolUsageForPromotion,
   getPromotedToolNames,
   resetToolPromotionState,
 } = await import("../src/tools/tool-search/tool-promotion.js");
-const { MEDIA_MUSIC_CHAT_TOOLS } = await import(
-  "../src/tools/capability-modules/media-music/chat-tools.js"
-);
 const { MEMORY_GOVERNANCE_CHAT_TOOLS } = await import(
   "../src/tools/capability-modules/memory-governance/chat-tools.js"
 );
@@ -48,10 +45,9 @@ function fn(name: string, description: string): ChatCompletionTool {
   };
 }
 
-/** 生产语料 + media-music + memory-governance + travel 技能族（bootstrap 注册链同源构造，描述取生产原文） */
+/** 生产语料 + memory-governance + travel 技能族（bootstrap 注册链同源构造，描述取生产原文） */
 const corpus: ChatCompletionTool[] = [
   ...getBuiltinAgentChatTools(),
-  ...MEDIA_MUSIC_CHAT_TOOLS,
   ...MEMORY_GOVERNANCE_CHAT_TOOLS,
 ];
 const TRAVEL_DESCRIPTIONS: Record<string, string> = {
@@ -83,7 +79,7 @@ function toolName(t: ChatCompletionTool): string {
 
 /** 组装 chat 车道本轮可见集（与 agent-core buildChatLaneExplicitOpts 同构） */
 function chatVisibleNames(query: string, promoted: string[] = []): Set<string> {
-  const core = buildLaneCoreTools("chat", corpus);
+  const core = buildResidentTools(corpus);
   const coreNames = new Set(core.map(toolName).filter(Boolean));
   const preload = buildDomainPreloadTools(query, corpus, coreNames);
   const names = new Set([...coreNames, ...preload.map(toolName)]);
@@ -101,11 +97,10 @@ interface Case {
   noise?: boolean;
 }
 
-/** 22 条跨域基准：4 条 Core 锚点 + 13 条延迟域 + 1 条多意图 + 4 条噪声对照 */
+/** 21 条跨域基准：3 条 Core 锚点 + 13 条延迟域 + 1 条多意图 + 4 条噪声对照 */
 const CASES: Case[] = [
   // ── Core 常驻锚点（before 也应过；回归保险丝） ──
   { domain: "weather", query: "遵义今天天气怎么样", expected: ["weather.get_local"] },
-  { domain: "profile", query: "帮我记一下，我女儿叫小雨今年三岁", expected: ["profile.update"] },
   { domain: "reminder", query: "明早八点提醒我交周报", expected: ["reminder.plan"] },
   { domain: "search", query: "搜一下4090显卡评测", expected: ["search_web"] },
   // ── 延迟目录域（根因面：before 须 discover 才能到手） ──
@@ -117,7 +112,7 @@ const CASES: Case[] = [
   { domain: "voice", query: "把这段话念出来", expected: ["voice.speak"] },
   { domain: "phone", query: "给张三打个电话", expected: ["phone.dial"] },
   { domain: "phone", query: "看看我手机还有多少电", expected: ["phone.battery"] },
-  { domain: "shopping", query: "双十一买什么耳机性价比高帮我看看", expected: ["shopping.suggest"] },
+  { domain: "shopping", query: "双十一买什么耳机性价比高帮我看看", expected: ["shopping.compare"] },
   { domain: "commitment", query: "记一下我答应了下周三前把报告交了", expected: ["commitment.create"] },
   { domain: "geofence", query: "到家的时候提醒我拿快递", expected: ["geofence"] },
   { domain: "interest", query: "帮我一直盯着这个话题有新消息就告诉我", expected: ["interest.manage"] },
@@ -133,7 +128,7 @@ const CASES: Case[] = [
 
 // ── before：AGENT_TOOL_RECALL=off（预载/晋升全关） ──
 process.env.AGENT_TOOL_RECALL = "off";
-const beforeCoreNames = new Set(buildLaneCoreTools("chat", corpus).map(toolName).filter(Boolean));
+const beforeCoreNames = new Set(buildResidentTools(corpus).map(toolName).filter(Boolean));
 
 // ── after：恢复默认（on） ──
 delete process.env.AGENT_TOOL_RECALL;
@@ -169,9 +164,9 @@ const noiseFalsePositive = noise.filter((r) => !r.after).length;
 const pct = (n: number, d: number) => (d === 0 ? "n/a" : `${(n / d * 100).toFixed(1)}%`);
 
 console.log("=== 工具召回五层根修 · 离线可达性基准 ===");
-console.log(`语料: ${corpus.length} 工具（builtin + media-music + memory-governance + travel 族；生产语料为保守下界）`);
+console.log(`语料: ${corpus.length} 工具（builtin + memory-governance + travel 族；生产语料为保守下界）`);
 console.log(`A/B: before = AGENT_TOOL_RECALL=off（静态 Core 白名单）; after = Core ∪ 域预载 ∪ top-K 兜底 ∪ 晋升常驻`);
-console.log(`chat Core 解析: ${beforeCoreNames.size}/${CHAT_LANE_CORE_NAMES.length}（brain.recall 由 bootstrap 注入，测试环境缺省属正常）`);
+console.log(`chat Core 解析: ${beforeCoreNames.size}/${RESIDENT_TOOL_NAMES.length}（brain.recall 由 bootstrap 注入，测试环境缺省属正常）`);
 console.log("");
 
 console.log("## chat 车道 · 意图工具直达率（免 discover 到手）");
@@ -232,9 +227,9 @@ console.log("");
 console.log("## task 车道（router-first）· 意图工具直达率");
 {
   const {
-    buildTaskLaneRouterFirstLightTools,
-  } = await import("../src/external-model/lane-tool-sets.js");
-  const light = buildTaskLaneRouterFirstLightTools(corpus);
+    buildResidentSlimTools,
+  } = await import("../src/external-model/tool-exposure-sets.js");
+  const light = buildResidentSlimTools(corpus);
   const lightNames = new Set(light.map(toolName).filter(Boolean));
   // before（recall off）：router-first 可见集只剩桥+轻量常驻，业务工具 0 直达
   //（存量「意图预召回/请求卡」投机通道不在本离线口径内，此处为保守下界）

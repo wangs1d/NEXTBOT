@@ -25,6 +25,7 @@ import "camera_guidance_state.dart";
 import "camera_tone_controller.dart";
 import "camera_voice_coach.dart";
 import "camera_zoom_control.dart";
+import "camera_look_store.dart";
 import "capture_pipeline.dart";
 import "coaching_cue_card.dart";
 import "coaching_cues.dart";
@@ -223,6 +224,14 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
     _referenceBytes = widget.referenceImageBytes;
     _tone = CameraToneController(profile: _profile)
       ..addListener(_onToneChanged);
+    // 上次主动选的胶卷优先于人设默认值：进相机不该每次都回到默认档。
+    // 只读回记忆，不改 chosenByUser —— 恢复记忆不等于本次主动选择，推荐气泡照常。
+    unawaited(CameraLookStore.load().then((String? id) {
+      if (!mounted || id == null) return;
+      final FilmLook look = FilmLooks.byId(id);
+      if (look.id == _tone.look.id) return;
+      _tone.apply(look, chosen: false);
+    }));
     _guidance = CameraGuidanceController(
       plan: widget.plan,
       profile: _profile,
@@ -974,6 +983,8 @@ class _CameraGuidancePageState extends State<CameraGuidancePage>
 
   void _applyLook(FilmLook look, {required bool chosen}) {
     _tone.apply(look, chosen: chosen);
+    // 只有用户主动选的才记住（含接受推荐、选「原图」）；程序恢复的不回写。
+    if (chosen) unawaited(CameraLookStore.save(look.id));
     _showToast(look.name, "已应用到画面");
   }
 

@@ -111,7 +111,7 @@ function parseConstObject(file, exportName) {
 const serverEventType = parseConstObject(
   join(ROOT, "packages", "agent-protocol", "src", "events.ts"), "ServerEventType");
 const unifiedEventType = parseConstObject(
-  join(ROOT, "agent-world", "protocol-unified.ts"), "UnifiedServerEventType");
+  join(ROOT, "server", "src", "protocol-unified.ts"), "UnifiedServerEventType");
 
 const serverFiles = listFiles(join(ROOT, "server", "src"), ".ts");
 const emitted = new Set();

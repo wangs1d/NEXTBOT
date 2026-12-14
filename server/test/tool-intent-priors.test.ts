@@ -11,17 +11,9 @@ function leader(id: string, score: number, domains: string[]) {
   };
 }
 
-test("意图先验：位置触发优先于通用日程提醒", () => {
+test("意图先验：日程提醒", () => {
   const intent = resolveRetrievalIntent("我到公司的时候提醒我", []);
-  assert.equal(intent.intent, "位置围栏触发");
-  assert.ok(intent.domain_scores.geofence! > 0.7);
-  assert.ok(intent.domain_candidates.includes("geofence"));
-});
-
-test("意图先验：附近搜索与联网搜索分开", () => {
-  const intent = resolveRetrievalIntent("帮我搜一下附近的星巴克", []);
-  assert.equal(intent.intent, "附近地点搜索");
-  assert.equal(intent.primary_capability, "geo.place_search");
+  assert.equal(intent.intent, "日程与提醒");
 });
 
 test("意图先验：语音播报与语音消息使用不同能力", () => {

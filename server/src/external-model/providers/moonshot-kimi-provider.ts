@@ -97,8 +97,8 @@ export class MoonshotKimiProvider extends AbstractChatProvider {
   }
 
   protected buildExtraBody(effectiveStreamOpts: AgentStreamOptions): Record<string, unknown> | undefined {
-    // chat 车道采样放开（基类共享；2026-10-07 前未接，换 Kimi 时语感治理采样同样静默失效）
-    const merged = { ...kimiExtraBody(effectiveStreamOpts), ...this.chatLaneSamplingExtraBody(effectiveStreamOpts) };
+    // 对话面采样放开（基类共享；2026-10-07 前未接，换 Kimi 时语感治理采样同样静默失效）
+    const merged = { ...kimiExtraBody(effectiveStreamOpts), ...this.chatSamplingBoostExtraBody(effectiveStreamOpts) };
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 

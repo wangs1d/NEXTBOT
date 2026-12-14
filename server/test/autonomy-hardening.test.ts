@@ -247,7 +247,6 @@ test("风险分级口径：money/irreversible 命中、未知工具保守归 wri
   assert.equal(classifyToolRisk("shopping.order.place"), "money");
   assert.equal(classifyToolRisk("payment.create_order"), "money");
   assert.equal(classifyToolRisk("finance.pay_bill"), "money");
-  assert.equal(classifyToolRisk("geofence", { action: "delete" }), "irreversible");
   assert.equal(classifyToolRisk("wallet.get_balance"), "read_only");
   assert.equal(classifyToolRisk("calendar", { action: "list_tasks" }), "read_only");
   assert.equal(classifyToolRisk("calendar", { action: "create" }), "write");

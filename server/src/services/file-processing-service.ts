@@ -310,7 +310,7 @@ export class FileProcessingService {
     if (format === "pptx") {
       return {
         ok: false,
-        error: "pptx 解析暂不支持：建议转换为 pdf 或 docx 后再用 file.parse_pdf / file.parse_office",
+        error: "pptx 解析暂不支持：建议转换为 pdf 或 docx 后再解析",
         retryable: false,
       };
     }

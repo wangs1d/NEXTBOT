@@ -1,8 +1,8 @@
 /**
- * 工具曝光层一致性守卫（2026-11-20 P0）。
+ * 工具曝光层一致性守卫（2026-11-20 P0；2026-12-14 车道架构拆除后统一快照）。
  *
  * 锁三件事，防「ride_hailing 只写进两处清单」这类事故复发：
- *   1. 车道常驻名单必须与冻结快照一致（改名单必须同时改本快照，逼迫评审）；
+ *   1. 统一常驻名单必须与冻结快照一致（改名单必须同时改本快照，逼迫评审）；
  *   2. 声明源无重名；
  *   3. 曝光拆分恒等式：visible ∪ deferred = registry，且两者不相交
  *      （「既没进口袋也不在手上」在结构上不可能出现）。
@@ -10,32 +10,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { CHAT_LANE_CORE_NAMES, TASK_LANE_CORE_NAMES } from "../src/external-model/lane-tool-sets.js";
+import { RESIDENT_TOOL_NAMES } from "../src/external-model/tool-exposure-sets.js";
 import { RESIDENT_TOOLS } from "../src/tools/exposure/residency.js";
 import { prepareToolsWithToolSearch } from "../src/tools/tool-search/index.js";
 import { resetToolSearchConfigForTests } from "../src/tools/tool-search/env.js";
 
-/** 冻结快照（2026-11-20）：改常驻名单必须同步这里，评审可见 diff。 */
-const GOLDEN_CHAT = [
-  "agent", "background_task", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall", "phone",
-  "profile.update", "ride_hailing", "web_fetch", "web_search",
-];
-const GOLDEN_TASK = [
-  "agent", "background_task", "brain.recall", "browser.session.list", "browser_task", "calendar", "clock.get_user_location",
-  "code.read_file", "code.run", "code.write_file", "obs_recall",
-  "tool_discover",
-  "tool_invoke",
-  "web_fetch", "web_search",
+/** 冻结快照（2026-12-14 车道拆除后统一常驻面；同日加入 voice.* 语音合成推送族）：改常驻名单必须同步这里，评审可见 diff。 */
+const GOLDEN_RESIDENT = [
+  "agent", "background_task", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall",
+  "ride_hailing", "tool_discover", "tool_invoke", "voice.send_message", "voice.speak", "web_fetch", "web_search",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
 
-test("chat 常驻名单与冻结快照一致", () => {
-  assert.deepEqual(sorted(CHAT_LANE_CORE_NAMES), sorted(GOLDEN_CHAT));
-});
-
-test("task 常驻名单与冻结快照一致", () => {
-  assert.deepEqual(sorted(TASK_LANE_CORE_NAMES), sorted(GOLDEN_TASK));
+test("统一常驻名单与冻结快照一致", () => {
+  assert.deepEqual(sorted(RESIDENT_TOOL_NAMES), sorted(GOLDEN_RESIDENT));
 });
 
 test("声明源无重名", () => {

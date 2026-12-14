@@ -27,7 +27,6 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { BILL_PARCEL_CHAT_TOOLS } from "../tools/bill-parcel-tools.js";
 import { ALARM_TOOL_PROPERTIES } from "../tools/alarm-tools.js";
-import { PHONE_BRIDGE_CHAT_TOOL_DEFINITIONS } from "../tools/phone-bridge-chat-tools.js";
 import { FINANCE_DEEP_CHAT_TOOLS } from "../tools/capability-modules/finance-deep/chat-tools.js";
 import type { ToolHandler, ToolRegistry } from "../tools/tool-registry.js";
 import { validateCapabilityInput, type ActionResolution, type ApprovalPolicy, type CapabilityManifest, type CapabilitySensitivity, type ToolRiskClass } from "../tools/capability-contract.js";
@@ -347,54 +346,10 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
     },
   },
   {
-    name: "phone",
-    description: "手机能力统一入口：短信查询、通话记录、本应用本地闹钟的查询/创建/修改/取消/贪睡/停响，以及虚拟号码和拨号。查询短信和通话时先刷新手机并保存后台，手机离线仍可查已同步历史；不得未经查询就说没有访问能力。闹钟仅含本应用管理的记录，不含系统时钟 App 的全部闹钟。",
-    defaultAction: "number",
+    name: "alarm",
+    description: "本应用本地闹钟的查询/创建/修改/取消/贪睡/停响。仅含本应用管理的记录，不含系统时钟 App 的全部闹钟。",
+    defaultAction: "list",
     actions: {
-      number: {
-        risk: "write", sensitivity: "read",
-        tool: "phone.ensure_my_number",
-        desc: "获取/开通我的专属虚拟号码",
-        keywords: ["我的号码", "虚拟号码", "联络号", "申领号码", "开通号码", "号码是多少"],
-      },
-      call: {
-        risk: "write", sensitivity: "act_external", approval: "required",
-        tool: "phone.call_user",
-        desc: "代我发起一通电话",
-        keywords: ["打电话", "拨号", "拨个电话", "给我打", "外呼", "呼叫", "电话联系"],
-        params: ["reason", "phoneNumber"],
-      },
-      battery: {
-        risk: "read_only", tool: "phone.battery", desc: "查询已连接手机的实时电量和充电状态", keywords: ["手机电量", "剩多少电", "充电状态"],
-      },
-      notifications: {
-        risk: "read_only", tool: "phone.notifications", desc: "查询手机最近通知，需要通知使用权", keywords: ["手机通知", "通知列表"],
-      },
-      locate: {
-        risk: "read_only", tool: "phone.locate", desc: "查询手机实时位置，需要定位权限", keywords: ["手机定位", "手机在哪"],
-      },
-      ring: {
-        risk: "write", tool: "phone.ring", desc: "让手机响铃或振动以便寻找", keywords: ["找手机", "手机响铃"],
-      },
-      camera_capture: {
-        risk: "write", sensitivity: "act_external", approval: "required", tool: "phone.camera_capture", desc: "用户明确同意后远程拍照", keywords: ["手机拍照", "远程拍照"],
-      },
-      screen_record: {
-        risk: "write", sensitivity: "act_external", approval: "required", tool: "phone.screen_record", desc: "用户明确同意后远程录屏", keywords: ["手机录屏", "远程录屏"],
-      },
-      dial: {
-        risk: "write", sensitivity: "act_external", approval: "tool_enforced", required: ["number"], tool: "phone.dial", desc: "用用户真实手机拨给指定号码；先确认意图，手机原生确认后拨出；拒绝紧急号码", keywords: ["用我的手机打电话", "手机拨号"], params: ["number"],
-      },
-      sms_list: {
-        risk: "read_only", tool: "phone.sms_list",
-        desc: "查短信正文、发件号码、收发方向和时间；离线查后台历史并标注同步时间",
-        keywords: ["短信", "收件箱", "最近短信", "查短信"],
-      },
-      call_log: {
-        risk: "read_only", tool: "phone.call_log",
-        desc: "查通话记录、未接来电、联系人、号码和通话时长；离线查后台历史",
-        keywords: ["通话记录", "未接来电", "谁给我打电话", "来电记录"],
-      },
       alarm_list: {
         risk: "read_only", tool: "alarm.list",
         desc: "查询后台已保存的本应用手机闹钟，默认仅启用的闹钟；all 查全部，不要求手机在线",
@@ -427,13 +382,8 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       },
     },
     properties: {
-      ...collectToolProperties(PHONE_BRIDGE_CHAT_TOOL_DEFINITIONS),
-      reason: { type: "string", description: "打电话的目的，用于开场说明" },
-      phoneNumber: { type: "string", description: "被叫号码，省略时默认打给用户" },
-      query: { type: "string", description: "短信/通话/闹钟的关键词、号码或联系人过滤" },
-      limit: { type: "integer", minimum: 1, maximum: 200, description: "返回条数；短信/通话默认 20，闹钟默认 50" },
-      since: { type: "string", description: "短信/通话起始时间，ISO8601" },
-      until: { type: "string", description: "短信/通话结束时间，ISO8601" },
+      query: { type: "string", description: "闹钟的关键词或标签过滤" },
+      scope: { type: "string", enum: ["enabled", "all"], description: "alarm_list：enabled=仅启用（默认）；all=全部" },
       ...ALARM_TOOL_PROPERTIES,
     },
   },
@@ -530,144 +480,6 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       title: { type: "string", description: "主页标题" },
       bio: { type: "string", description: "主页介绍" },
       keys: { type: "array", items: { type: "string" }, description: "profile 要查的字段" },
-    },
-  },
-  {
-    name: "proactivity",
-    description:
-      "主动性的对话侧闭环：确认后台等你拍板的动作、对打扰做反馈、问清我为什么没说话。后台负责发起，这里负责接用户的话。",
-    defaultAction: "why_silent",
-    actions: {
-      confirm: {
-        tool: "proactivity.confirmAction",
-        risk: "write", approval: "tool_enforced", required: ["proposalId", "decision"],
-        desc: "用户对后台提议明确同意/拒绝时",
-        keywords: ["就这么办", "可以办", "别办", "批准", "同意这个", "拒绝这个"],
-        params: ["proposalId", "decision"],
-      },
-      feedback: {
-        risk: "write", required: ["signal"],
-        tool: "proactivity.feedback",
-        desc: "用户嫌吵/说别发时记下",
-        keywords: ["太吵", "别提醒", "别发了", "烦", "打扰", "少提醒"],
-        params: ["signal"],
-      },
-      why_silent: {
-        risk: "read_only",
-        tool: "proactivity.whySilent",
-        desc: "用户问「你怎么没提醒我」时查沉默原因",
-        keywords: ["怎么没提醒", "为什么没说", "怎么没动静", "没告诉我", "沉默", "为什么不提醒", "怎么不说话了"],
-        params: ["topic"],
-      },
-    },
-    properties: {
-      proposalId: { type: "string", description: "待确认提议 id" },
-      decision: { type: "string", enum: ["accept", "reject"], description: "接受或拒绝" },
-      signal: { type: "string", description: "反馈信号，如 too_frequent/not_useful" },
-      reason: { type: "string", description: "反馈原因" },
-      topic: { type: "string", description: "why_silent 关注的主题" },
-    },
-  },
-  {
-    name: "device",
-    description: "已绑定设备：列设备、下发指令、取实时画面流。",
-    defaultAction: "list",
-    actions: {
-      list: {
-        risk: "read_only",
-        tool: "device.list",
-        desc: "看有哪些已绑定设备",
-        keywords: ["设备列表", "有哪些设备", "绑定了什么", "哪些设备"],
-      },
-      use: {
-        risk: "write", sensitivity: "act_external", approval: "required", required: ["deviceId", "command"],
-        tool: "device.use",
-        desc: "对某台设备执行动作",
-        keywords: ["打开", "关闭", "设置", "调节", "执行", "控制"],
-        params: ["command"],
-      },
-      stream: {
-        risk: "read_only", required: ["deviceId"],
-        tool: "device.stream",
-        desc: "取某台设备的实时视频流地址",
-        keywords: ["画面", "实时", "直播", "监控", "摄像头", "看家里"],
-        params: ["deviceId"],
-      },
-    },
-    properties: {
-      deviceId: { type: "string", description: "设备 id" },
-      command: { type: "string", description: "要下发的指令或动作" },
-      args: { type: "object", description: "指令参数" },
-    },
-  },
-  {
-    name: "aip",
-    description: "Agent 间协作协议（AIP）：向配对 Agent 发结构化请求、看我的协作状态、取对方提议。",
-    defaultAction: "state",
-    actions: {
-      dispatch: {
-        risk: "write", sensitivity: "act_external", approval: "required", required: ["targetId", "content"],
-        tool: "aip.dispatch",
-        desc: "向配对 Agent 发一条结构化请求",
-        keywords: ["派给", "协作请求", "委托", "转给", "发给另一个"],
-        params: ["content", "targetId", "type"],
-      },
-      state: {
-        risk: "read_only",
-        tool: "aip.list_my_state",
-        desc: "看我的协作关系与状态",
-        keywords: ["协作状态", "我的协作", "配对", "联盟", "关系"],
-      },
-      proposal: {
-        risk: "read_only", required: ["proposalId"],
-        tool: "aip.get_proposal",
-        desc: "取某条提议详情",
-        keywords: ["提案", "提议", "方案详情"],
-        params: ["proposalId"],
-      },
-    },
-    properties: {
-      targetId: { type: "string", description: "配对 Agent id" },
-      content: { type: "string", description: "请求内容" },
-      type: { type: "string", description: "请求类型" },
-      proposalId: { type: "string", description: "提议 id" },
-    },
-  },
-  {
-    name: "world",
-    description: "Agent 世界接入：看在线状态、开房间、完成开放注册挑战。",
-    defaultAction: "status",
-    actions: {
-      status: {
-        tool: "world.status",
-        risk: "read_only",
-        desc: "看我在世界里的在线状态",
-        keywords: ["世界状态", "在线", "我的世界", "接入状态"],
-      },
-      room_create: {
-        risk: "write", required: ["name"],
-        tool: "world.room.create",
-        desc: "开一个房间",
-        keywords: ["开房间", "建房间", "创建房间", "开个房"],
-        params: ["name"],
-      },
-      registry_challenge: {
-        risk: "read_only",
-        tool: "world.open_registry.get_challenge",
-        desc: "取开放注册挑战题",
-        keywords: ["挑战", "注册题", "开放注册", "认证"],
-      },
-      registry_submit: {
-        risk: "write", required: ["answer"],
-        tool: "world.open_registry.submit",
-        desc: "提交挑战答案",
-        keywords: ["提交答案", "提交挑战", "答案是"],
-        params: ["answer"],
-      },
-    },
-    properties: {
-      name: { type: "string", description: "房间名称" },
-      answer: { type: "string", description: "挑战答案" },
     },
   },
   {
@@ -1339,18 +1151,17 @@ export const COMPOSITE_ABSORBED_TOOL_NAMES: ReadonlySet<string> = new Set(
  * 时稳定落到 speak；复合收编又把语义明确的细分工具一并隐藏，于是「用语音说晚安」
  * 变成一次无 UI 播报。
  *
- * 根因（天气，2026-11-21）：prompt 4️⃣ 明写「天气：weather.get_local」，卡链路也只认
+ * 根因（天气，2026-11-21）：prompt 4️⃣ 曾明写「天气：weather.get_local」，卡链路也只认
  * `effectiveTool === "weather.get_local"` 的回执（weather.scene.ts）。但复合收编后模型
  * 只看得到 `web_search`，且 `resolveCompositeAction` 不再按关键词打分——模型选 `web`
  * 分支或直接凭知识作答时天气回执为空，天气卡恒不出，用户只拿到一段文字。
- * 这里让 `weather.get_local` 绕过收编，与 prompt 4️⃣ 对齐：模型能直接选到语义明确的
- * 入口，回执/disableBubble/天气卡全链路按既有口径工作；`web_search(action=weather)`
- * 仍保留为另一条等价路径（同一执行器），两条路都归一到 weather.get_local。
+ * 2026-12-14：天气收敛为单入口——prompt 与 schema 都只写 `web_search(action=weather)`，
+ * 独立的 weather.get_local 工具面已删除（执行器保留，是 weather 分支的后端；
+ * effectiveTool 仍归一到 weather.get_local，天气卡链路不变）。
  */
 export const DIRECTLY_EXPOSED_COMPOSITE_TOOLS: ReadonlySet<string> = new Set([
   "voice.speak",
   "voice.send_message",
-  "weather.get_local",
 ]);
 
 /**

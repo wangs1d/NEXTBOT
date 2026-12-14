@@ -44,11 +44,8 @@ async function realCorpus(): Promise<ChatCompletionTool[]> {
     "../src/skills/builtin/merchant-order-skills.js",
     "../src/skills/builtin/alipay-payment-skills.js",
     "../src/skills/builtin/picture-skills.js",
-    "../src/skills/builtin/habit-loop-skills.js",
     "../src/skills/builtin/arrival-concierge-skills.js",
     "../src/skills/builtin/finance-ingest-skills.js",
-    "../src/skills/builtin/virtual-phone-skills.js",
-    "../src/skills/builtin/agent-world-identity-skills.js",
   ] as const;
   for (const path of modulePaths) {
     try {

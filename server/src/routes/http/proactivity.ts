@@ -55,7 +55,7 @@ export type ProactivityFabricDeps = {
   /** 树枝配置面（2026-10-22 树状架构 Phase 3）：信息源树枝清单/启停/精简预算 */
   branches?: () => unknown;
   branchSetConfig?: (patch: { id: string; enabled?: boolean; condense?: boolean; dailyBudget?: number }) => unknown;
-  /** 盯梢任务面板（Muse 对齐件）：列表/删除/启停（创建走对话 watch.track 工具） */
+  /** 盯梢任务面板（Muse 对齐件）：列表/删除/启停 */
   watchTasks?: (actorId?: string) => unknown;
   watchTaskRemove?: (actorId: string, id: string) => unknown;
   watchTaskSetActive?: (actorId: string, id: string, active: boolean) => unknown;
@@ -252,7 +252,7 @@ export function registerProactivityPipelineRoutes(
   });
 
   // ─── 盯梢任务面板（2026-10-22 Muse 对齐件）───
-  // GET  /api/proactivity/watch-tasks —— 列表（创建走对话内 watch.track 工具）
+  // GET  /api/proactivity/watch-tasks —— 列表
   // POST /api/proactivity/watch-tasks/config —— remove / pause / resume
   app.get("/api/proactivity/watch-tasks", async (request, reply) => {
     if (!deps.fabric?.watchTasks) return { ok: false, error: "盯梢任务面未装配" };
@@ -751,7 +751,7 @@ export function registerProactivityPipelineRoutes(
 
 
   // GET /api/proactivity/selftest —— 一键链路自检：上下文快照 + 打断成本 + 裁决预览。
-  //   ?fire=1 实际投递一条测试消息（验证直达车道端到端可用）
+  //   ?fire=1 实际投递一条测试消息（验证直达通道端到端可用）
   app.get("/api/proactivity/selftest", async (request) => {
     const q = request.query as { fire?: string; call?: string };
     const fire = q.fire === "1";

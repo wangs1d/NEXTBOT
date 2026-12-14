@@ -143,8 +143,6 @@ test("read-only tools in high-risk families pass the gate (2026-09-28 root fix)"
   assert.deepEqual(kernel.checkToolAction("wallet.get_transactions"), { allowed: true });
   assert.deepEqual(kernel.checkToolAction("payment.query_order"), { allowed: true });
   assert.deepEqual(kernel.checkToolAction("payment.list_methods"), { allowed: true });
-  assert.deepEqual(kernel.checkToolAction("social.get_feed"), { allowed: true });
-  assert.deepEqual(kernel.checkToolAction("social.search_posts"), { allowed: true });
   // 写/外发动作照旧拦
-  assert.equal(kernel.checkToolAction("social.post").allowed, false);
+  assert.equal(kernel.checkToolAction("shopping.order.place").allowed, false);
 });

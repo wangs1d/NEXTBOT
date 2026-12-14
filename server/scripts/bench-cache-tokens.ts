@@ -90,7 +90,7 @@ async function benchLanes(): Promise<void> {
   const { getBuiltinAgentChatTools } = await import(
     "../src/external-model/openai-compatible-tool-loop.js"
   );
-  const laneMod = await import("../src/external-model/lane-tool-sets.js");
+  const laneMod = await import("../src/external-model/tool-exposure-sets.js");
   const { prepareToolsWithToolSearch } = await import("../src/tools/tool-search/index.js");
   const corpus: ChatCompletionTool[] = [...getBuiltinAgentChatTools()];
 
@@ -111,15 +111,14 @@ async function benchLanes(): Promise<void> {
   console.log("\n── S2/S3 车道可见工具 ──");
 
   // chat 车道（对照组，本轮优化不动它）
-  const chatCore = laneMod.buildLaneCoreTools("chat", corpus);
+  const chatCore = laneMod.buildResidentTools(corpus);
   const chatPrepared = prepareToolsWithToolSearch(chatCore, corpus);
   measure("S3_chat_lane_visible", chatPrepared.visibleTools, chatPrepared.deferredToolCount);
 
   // task 车道 light 档（capabilities=["search"]，能力束增量）
   // 2026-09-23 后：与 agent-core 的静态双车道装配同源——router-first 时可见
   // 候选为空（桥工具由 prepareToolsWithToolSearch 自动注入），core 模式回退旧路径。
-  const routerFirst = laneMod.isTaskLaneRouterFirst?.() ?? false;
-  const taskCore = laneMod.buildLaneCoreTools("task", corpus);
+  const taskCore = laneMod.buildResidentTools(corpus);
   const beam = laneMod.toolsMatchingCapabilityBeam(
     corpus,
     ["search"],

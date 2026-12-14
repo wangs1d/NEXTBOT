@@ -51,24 +51,6 @@ export const SKILL_BUNDLES: readonly SkillBundle[] = [
     domains: ["finance_deep"],
   },
   {
-    id: "phone_call",
-    label: "电话代办",
-    oneLiner: "代拨真实电话：预约、确认、回电（两阶段确认后拨出）",
-    domains: ["phone_call"],
-  },
-  {
-    id: "media",
-    label: "影音娱乐",
-    oneLiner: "音乐搜索与播放控制、AI 图像生成",
-    domains: ["media_music", "image_gen"],
-  },
-  {
-    id: "docs",
-    label: "文档与消息",
-    oneLiner: "本地文件读写/PDF·Office 解析/导出，邮件与短信发送",
-    domains: ["file_doc", "email_sms"],
-  },
-  {
     id: "web_ops",
     label: "网页操作",
     oneLiner: "Agent 虚拟浏览器多步操作、与用户共用浏览器（点击/输入/读页）",
@@ -85,12 +67,6 @@ export const SKILL_BUNDLES: readonly SkillBundle[] = [
     label: "目标与计划",
     oneLiner: "长期目标拆步与自主推进、会话内多步计划（写/改/重排）",
     domains: ["goal_planning", "task_plan"],
-  },
-  {
-    id: "social",
-    label: "社交发布",
-    oneLiner: "在外部平台发布/评论/转发/点赞（对外动作需明确授权）",
-    domains: ["social_outreach"],
   },
   {
     id: "memory",

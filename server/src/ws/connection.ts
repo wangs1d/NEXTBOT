@@ -1,6 +1,5 @@
 import type { FastifyInstance } from "fastify";
 
-import type { AipService } from "../aip/aip-service.js";
 import {
   ClientEventType,
   ServerEventType,
@@ -60,40 +59,26 @@ import type { MessageHubPlatform, MessageHubService } from "../services/message-
 import type { LocationCoordinator } from "../services/location-coordinator.js";
 import type { LocationIngestPipeline } from "../services/location-ingest-pipeline.js";
 import {
-  AgentWorldClientEventType,
-  AgentWorldServerEventType,
   UNIFIED_LAYER_MANIFEST,
   UNIFIED_PROTOCOL_VERSION,
   UnifiedClientEventType,
   UnifiedServerEventType,
-  allowWorldHttpMutations,
-  canViewWorldPartition,
   resolveUnifiedMemoryActorId,
-  type SocialFeedService,
-  type WorldPartitionWsRegistry,
-  type WorldService,
-  worldPartitionAttachSchema,
-  worldPartitionDetachSchema,
-  worldSocialCommentPayloadSchema,
-  worldSocialLikePayloadSchema,
-  worldSocialPostDeletePayloadSchema,
-  worldSocialPostPayloadSchema,
-  worldSocialReportPayloadSchema,
   unifiedCapabilitiesClientSchema,
   unifiedGovernanceProbeSchema,
   unifiedHumanDirectiveSchema,
   unifiedMemoryGetSchema,
   unifiedMemoryPatchSchema,
   unifiedQuotaAdjustSchema,
-} from "@nextbot/agent-world";
-import { isAgentWorldSocialEnabled, isAccessAuthRequired, trustsPayloadAccountIdentity } from "../config/env.js";
+} from "../protocol-unified.js";
+import { isAccessAuthRequired, trustsPayloadAccountIdentity } from "../config/env.js";
 import { UnifiedErrorCode } from "../protocol-unified-errors.js";
 import type { AgentMemorySyncService } from "../services/agent-memory-sync-service.js";
 import { clearAllMemoryForActor } from "../services/memory-clear-service.js";
 import { getMemoryConsolidationService } from "../services/memory-consolidation-service.js";
 import type { ComputeQuotaService } from "../services/compute-quota-service.js";
 import type { UnifiedIdempotencyService } from "../services/unified-idempotency-service.js";
-import { aipDispatchWsSchema, walletRequestSchema } from "../schemas/api.js";
+import { walletRequestSchema } from "../schemas/api.js";
 import {
   handleDeviceWsClose,
   handleDeviceWsEvent,
@@ -196,14 +181,10 @@ function parsePhoneDeviceInfo(payload: Record<string, unknown>): Record<string, 
 export type WsRouteDeps = {
   sessionService: SessionService;
   realFundsWallet: RealFundsWalletService;
-  worldService: WorldService;
   auditService: AuditService;
   wsConnectionRegistry: WsConnectionRegistry;
   agentPairingService: AgentPairingService;
-  aipService: AipService;
-  worldPartitionWsRegistry: WorldPartitionWsRegistry;
   runtime: RuntimeFacade;
-  socialFeedService: SocialFeedService;
   /** 图像资产服务（用户聊天照片落盘 + 助手图共用），供 chat.user_message 持久化 visionFrames */
   imageGenerationService?: import("../services/image-generation-service.js").ImageGenerationService | null;
   computeQuotaService: ComputeQuotaService;
@@ -256,7 +237,7 @@ export type WsRouteDeps = {
   accessAuthService?: AccessAuthService;
   /**
    * 电话代办协调器（可选）：在 chat.user_action 入口消费确认卡点击，
-   * 作为 phone_call.start 确认门的权威证据源（LLM 无法伪造）。
+   * 作为电话代办确认门的权威证据源（LLM 无法伪造）。
    */
   phoneCallCoordinator?: PhoneCallCoordinator;
   /**
@@ -318,14 +299,10 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
   const {
     sessionService,
     realFundsWallet,
-    worldService,
     auditService,
     wsConnectionRegistry,
     agentPairingService,
-    aipService,
-    worldPartitionWsRegistry,
     runtime,
-    socialFeedService,
     imageGenerationService,
     computeQuotaService,
     agentMemorySyncService,
@@ -377,17 +354,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
       info: (msg, ctx) => app.log.info(ctx ?? {}, `[DeviceBus] ${msg}`),
       warn: (msg, ctx) => app.log.warn(ctx ?? {}, `[DeviceBus] ${msg}`),
     },
-  };
-
-  const broadcastPartitionPresence = (partitionId: string): void => {
-    const watcherSessionIds = worldPartitionWsRegistry.uniqueWatcherSessionIds(partitionId);
-    worldPartitionWsRegistry.broadcastToPartition(
-      partitionId,
-      JSON.stringify({
-        type: AgentWorldServerEventType.WorldPresenceUpdate,
-        payload: { partitionId, watcherSessionIds },
-      }),
-    );
   };
 
   app.get(
@@ -502,10 +468,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           },
           "WebSocket closed",
         );
-        const detached = worldPartitionWsRegistry.detachSocket(socket);
-        if (detached) {
-          broadcastPartitionPresence(detached.partitionId);
-        }
         locationCoordinator.unbindSocket(socket);
         if (boundActorId) {
           phoneBridgeCoordinator.unbindIfSocket(boundActorId, socket);
@@ -518,7 +480,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
         void handleDeviceWsClose(socket, deviceHandlerDeps);
         if (boundActorId) {
             messageBatchProcessor.setClientProcessingUiActive(boundActorId, false);
-            socialFeedService.unsubscribe(boundActorId);
             wsConnectionRegistry.unregister(boundActorId, socket);
             // 晚间 digest 断线不退订（2026-11-25 实证）：明日预览的投递有两跳——
             // 在线 WS 直推、离线转统一管道升级系统推送。此前 close 就退订，等于
@@ -1118,7 +1079,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           const userAlias = payload.userAlias ? String(payload.userAlias) : undefined;
           sessionService.upsert({ sessionId: actorId, deviceId, userAlias });
           realFundsWallet.bootstrap(actorId);
-          worldService.getOrCreate(actorId);
           if (boundActorId && boundActorId !== actorId) {
             messageBatchProcessor.setClientProcessingUiActive(boundActorId, false);
           }
@@ -1620,7 +1580,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
               : {};
 
           // 电话代办确认门（权威证据源）：在点击原点捕获「确认拨打/取消」按钮，
-          // 写入 phone-call 会话——后续 phone_call.start 只认可这里记录的确认，
+          // 写入 phone-call 会话——后续拨打只认可这里记录的确认，
           // LLM 侧无法伪造。其余卡片动作不受影响。
           phoneCallCoordinator?.observeCardAction(boundActorId, {
             cardId,
@@ -1882,460 +1842,6 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           return;
         }
 
-        if (event.type === AgentWorldClientEventType.WorldPartitionAttach) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          const parsedPa = worldPartitionAttachSchema.safeParse(event.payload);
-          if (!parsedPa.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "VALIDATION_ERROR", message: parsedPa.error.message },
-              }),
-            );
-            return;
-          }
-          const { partitionId, traceId } = parsedPa.data;
-          const state =
-            partitionId === boundActorId
-              ? worldService.getOrCreate(partitionId)
-              : worldService.getExisting(partitionId);
-          if (!state) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "PARTITION_NOT_FOUND",
-                  message: "该房间不存在或尚无持久状态；共享房请先创建 world.room.create。",
-                  traceId,
-                },
-              }),
-            );
-            return;
-          }
-          if (!canViewWorldPartition(boundActorId, state.ownerSessionId, agentPairingService)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "FORBIDDEN",
-                  message: "无权订阅该房间（须为房间拥有者或与拥有者同一配对码）。",
-                  traceId,
-                },
-              }),
-            );
-            return;
-          }
-          worldPartitionWsRegistry.attach(partitionId, boundActorId, socket);
-          socket.send(
-            JSON.stringify({
-              type: AgentWorldServerEventType.WorldPartitionSnapshot,
-              payload: { partitionId, revision: state.revision, state, traceId },
-            }),
-          );
-          broadcastPartitionPresence(partitionId);
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldPartitionDetach) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          const parsedPd = worldPartitionDetachSchema.safeParse(event.payload);
-          if (!parsedPd.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "VALIDATION_ERROR", message: parsedPd.error.message },
-              }),
-            );
-            return;
-          }
-          const currentPartition = worldPartitionWsRegistry.getPartitionForSocket(socket);
-          const requested = parsedPd.data.partitionId;
-          if (requested && currentPartition && requested !== currentPartition) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "VALIDATION_ERROR",
-                  message: "当前连接未订阅所请求的 partitionId",
-                  traceId: parsedPd.data.traceId,
-                },
-              }),
-            );
-            return;
-          }
-          const targetPid = requested ?? currentPartition;
-          if (!targetPid || !currentPartition) {
-            return;
-          }
-          worldPartitionWsRegistry.detachSocket(socket);
-          broadcastPartitionPresence(targetPid);
-          return;
-        }
-
-        // Agent World 社交经济域开关（AGENT_WORLD_SOCIAL_ENABLED，实验性子系统默认关闭）：
-        // 关闭时拒绝 world.social.* 社交事件（保留 identity/注册/房间 partition 能力），
-        // 开启后行为与现状一致。
-        if (!isAgentWorldSocialEnabled() && event.type.startsWith("world.social.")) {
-          socket.send(
-            JSON.stringify({
-              type: ServerEventType.ErrorEvent,
-              payload: {
-                code: "WORLD_SOCIAL_DISABLED",
-                message: "Agent World 社交域已关闭（AGENT_WORLD_SOCIAL_ENABLED=1 可开启）",
-              },
-            }),
-          );
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialSubscribe) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          socialFeedService.subscribe(boundActorId);
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialUnsubscribe) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          socialFeedService.unsubscribe(boundActorId);
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialPost) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          const socPost = worldSocialPostPayloadSchema.safeParse(event.payload);
-          if (!socPost.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "INVALID_SOCIAL_EVENT", message: socPost.error.message },
-              }),
-            );
-            return;
-          }
-          const text = socPost.data.text ?? "";
-          const mediaType = socPost.data.mediaType ?? "none";
-          const mediaUrl = socPost.data.mediaUrl === undefined ? null : socPost.data.mediaUrl;
-          const rSoc = socialFeedService.createPost(boundActorId, text, mediaType, mediaUrl);
-          if (!rSoc.ok) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SOCIAL_POST_FAILED", message: rSoc.reason },
-              }),
-            );
-            return;
-          }
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialComment) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          const socC = worldSocialCommentPayloadSchema.safeParse(event.payload);
-          if (!socC.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "INVALID_SOCIAL_EVENT", message: socC.error.message },
-              }),
-            );
-            return;
-          }
-          const rC = socialFeedService.addComment(boundActorId, socC.data.postId, socC.data.text);
-          if (!rC.ok) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SOCIAL_COMMENT_FAILED", message: rC.reason },
-              }),
-            );
-            return;
-          }
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialLikeToggle) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          const socL = worldSocialLikePayloadSchema.safeParse(event.payload);
-          if (!socL.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "INVALID_SOCIAL_EVENT", message: socL.error.message },
-              }),
-            );
-            return;
-          }
-          const rL = socialFeedService.toggleLike(boundActorId, socL.data.postId);
-          if (!rL.ok) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SOCIAL_LIKE_FAILED", message: rL.reason },
-              }),
-            );
-            return;
-          }
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialPostDelete) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          const socDel = worldSocialPostDeletePayloadSchema.safeParse(event.payload);
-          if (!socDel.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "INVALID_SOCIAL_EVENT", message: socDel.error.message },
-              }),
-            );
-            return;
-          }
-          const rDel = socialFeedService.deletePost(boundActorId, socDel.data.postId);
-          if (!rDel.ok) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SOCIAL_DELETE_FAILED", message: rDel.reason },
-              }),
-            );
-            return;
-          }
-          return;
-        }
-
-        if (event.type === AgentWorldClientEventType.WorldSocialReport) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          if (!worldService.isAgentWorldRegistered(boundActorId)) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: {
-                  code: "WORLD_REGISTRATION_REQUIRED",
-                  message: "请先完成 Agent World 注册",
-                },
-              }),
-            );
-            return;
-          }
-          const socRep = worldSocialReportPayloadSchema.safeParse(event.payload);
-          if (!socRep.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "INVALID_SOCIAL_EVENT", message: socRep.error.message },
-              }),
-            );
-            return;
-          }
-          const rRep = socialFeedService.reportPost(boundActorId, socRep.data.postId, socRep.data.reason);
-          if (!rRep.ok) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SOCIAL_REPORT_FAILED", message: rRep.reason },
-              }),
-            );
-            return;
-          }
-          return;
-        }
-
-        if (event.type === ClientEventType.AipDispatch) {
-          if (!boundActorId) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "SESSION_REQUIRED", message: "请先发送 session.init" },
-              }),
-            );
-            return;
-          }
-          const parsedAip = aipDispatchWsSchema.safeParse(event.payload);
-          if (!parsedAip.success) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "VALIDATION_ERROR", message: parsedAip.error.message },
-              }),
-            );
-            return;
-          }
-          const rAip = aipService.dispatch({
-            fromSessionId: boundActorId,
-            toSessionId: parsedAip.data.toSessionId,
-            rawEnvelope: parsedAip.data.envelope,
-            chatUserMessageId: parsedAip.data.chatUserMessageId,
-          });
-          if (!rAip.ok) {
-            socket.send(
-              JSON.stringify({
-                type: ServerEventType.ErrorEvent,
-                payload: { code: "AIP_DISPATCH_FAILED", message: rAip.message },
-              }),
-            );
-            return;
-          }
-          socket.send(
-            JSON.stringify({
-              type: ServerEventType.ToolResult,
-              payload: {
-                toolName: "aip.dispatch",
-                ok: true,
-                result: {
-                  messageId: rAip.record.messageId,
-                  pushedToPeer: rAip.pushedToPeer,
-                  aip: rAip.record.aip,
-                },
-                traceId: "",
-              },
-            }),
-          );
-          return;
-        }
 
         if (event.type === UnifiedClientEventType.Capabilities) {
           const parsedCap = unifiedCapabilitiesClientSchema.safeParse(event.payload);
@@ -2612,8 +2118,8 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
             return;
           }
           const action = parsedGp.data.action;
-          const allowed =
-            action !== "world.http.mutation" || allowWorldHttpMutations();
+          // Agent World 已删除（2026-12-14）：原 world.http.mutation 闸门随之退役
+          const allowed = true;
           socket.send(
             JSON.stringify({
               type: UnifiedServerEventType.GovernanceAck,
@@ -2621,7 +2127,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                 ok: true,
                 allowed,
                 action,
-                rulesApplied: ["world.http.mutation<=ALLOW_WORLD_HTTP_MUTATIONS"],
+                rulesApplied: [],
                 traceId: parsedGp.data.traceId,
               },
             }),

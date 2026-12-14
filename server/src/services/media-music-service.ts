@@ -14,12 +14,12 @@ import { clientSupportsCapability } from "./client-capability-registry.js";
  *
  * 设计要点：
  *   - 播放状态仅存内存（Map<actorId, state>），进程重启后清空。媒体播放本身是短时态，
- *     不需要持久化；客户端断线重连后可调 media.now_playing 重新拉取。
+ *     不需要持久化；客户端断线重连后可重新拉取。
  *   - 播放 URL 由服务端统一解析（{@link resolveTrackUrl}，调网易云 song/enhance/player/url
  *     公开接口），随 `agent.media.play` 事件一并下发——历史上服务端只发 trackId、指望
  *     客户端自己拉流，但客户端从未实现这一步，导致信令发了却永远不出声。
  *     URL 解析失败（无版权/超时）时事件仍下发（带 urlError），客户端能如实展示
- *     "无法播放"而不是黑屏假死；media.play 工具返回值同步如实告知模型。
+ *     "无法播放"而不是黑屏假死；调用方返回值同步如实告知上层。
  *   - 服务端默认不代理音频流（版权与带宽考量）；但提供 /api/media/stream-proxy
  *     （routes/http/media.ts）作客户端直连失败时的兜底，且仅按 trackId 解析后转发，
  *     不做任意 URL 开放代理。
@@ -298,7 +298,7 @@ export class MediaMusicService {
     }
   }
 
-  /** 音源登录状态（media.login_status 工具用；如实报告，供模型解释为何放不了 VIP 曲）。 */
+  /** 音源登录状态（如实报告，供模型解释为何放不了 VIP 曲）。 */
   async getLoginSourceStatus(actorId: string): Promise<{
     loggedIn: boolean;
     source: "netease_login" | "anonymous";
@@ -366,7 +366,7 @@ export class MediaMusicService {
    * 可如实展示"无法播放"；工具返回值同步带 `urlError`，让模型如实告知用户，
    * 而不是宣称"已经在放了"。
    *
-   * @param trackId 曲目 ID（来自 media.search）
+   * @param trackId 曲目 ID（来自搜索结果）
    * @param actorId 用户标识
    * @param trackInfo 可选曲目元数据（含外部直接给的 url 时跳过服务端解析）
    *
@@ -391,7 +391,7 @@ export class MediaMusicService {
       };
     }
 
-    // 播放 URL 解析：调用方（media.play 工具）通常拿不到可播放 URL（搜索接口不返回），
+    // 播放 URL 解析：调用方通常拿不到可播放 URL（搜索接口不返回），
     // 服务端按 trackId 解析；调用方显式给 url 时直接采用（省一次上游请求）。
     // 登录音源（2026-09-18）：用户导入了网易云 Cookie 时带用户身份解析，
     // VIP/版权曲目用其会员权益；匿名路径仅能解析非 VIP 曲。

@@ -35,6 +35,10 @@ import {
   formatQuotePriceInfo,
   type PriceQuote,
 } from "./pricing-service.js";
+import {
+  lookupAiTravelAdvice,
+  type AiTravelPlan,
+} from "./travel-live-pricing.js";
 
 type Deps = {
   travelPlanningService: PlanningService;
@@ -55,6 +59,11 @@ type Deps = {
    * 未注入 = 不回填（视频块缺省，前端隐藏）。
    */
   poiVideoBackfill?: (plan: StoredTravelPlan) => void;
+  /**
+   * 一次飞猪 ai-search 成稿口（2026-12-14 新主链路）：用户原话直连一次 ai-search，
+   * Markdown 成稿原文作为对话正文。缺省用真实 flyai CLI；测试注入假实现跑 mock。
+   */
+  aiSearchAdvice?: (query: string) => Promise<AiTravelPlan | null>;
 };
 
 /** 按条目类型选计价入口（edit-itinerary 的 replace 路径复用 HTTP comment 端点的口径） */
@@ -328,7 +337,8 @@ function summarizeItinerary(result: unknown): Record<string, unknown> {
 }
 
 export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[] {
-  const { travelPlanningService, getUserTravelProfile, poiVideoBackfill } = deps;
+  const { travelPlanningService, getUserTravelProfile, poiVideoBackfill, aiSearchAdvice } = deps;
+  const askAiTravel = aiSearchAdvice ?? lookupAiTravelAdvice;
 
   /** 1. 生成完整行程（主入口） */
   const plan_itinerary: SkillDefinition = {
@@ -337,19 +347,14 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       version: "1.0.0",
       displayName: "生成旅游行程规划",
       description:
-        "根据用户的目的地、天数与偏好生成完整结构化行程：按天拆分景点/酒店（餐饮不进行程，吃由专门的美食卡承接），含时间安排、交通衔接、建议游览时长、小贴士、预订提示与价格汇总。" +
-        "【流程第二段】本工具是「规划行程」技能的第二段：用户还没在本轮对话里完成景点选择时，先调 flyai 复合工具（action=attraction，飞猪实时）拿候选景点，纯文字转述给用户挑（不要出本地选择卡），等用户点名想去的地方后再调本工具；本轮不要直接生成最终行程（用户明确说「不用挑、直接排」或已在上一轮点名时除外）。" +
-        "【强制调用】凡回复要给出具体行程安排（按天/按时段列景点、交通的表格或清单），必须先调用本工具生成行程卡，" +
-        "严禁不调工具自己手写逐日行程——系统会把结构化行程卡附在回复末尾（可点开看地图与逐日明细），手写文本没有这张卡。" +
-        "触发表达包括但不限于「帮我规划去X的行程」「去X玩几天怎么安排」「X旅游攻略」「X自由行」「周末附近游玩」「十一去北京玩有什么攻略」「去大理玩三天怎么安排」「带娃去哪玩」；" +
-        "规划对话进行中用户只回复目的地名称（如单独发「兴义」）或天数/偏好时，同样视为规划请求，必须调用。" +
-        "用户点名的景点/酒店务必同时用 wishlist / stayWishlist 传入名字数组——工具会保证点名点排进日程" +
-        "（飞猪检索候选里挑中的同样传 wishlist；候选池没有的会定向补搜，补不到会在回执里如实标注）。天数（days）是本工具的必需前提：用户没给、也无法从需求里解析出来时，本工具会返回需要确认的缺口（不自行假定天数），拿到答案后再调用。参数：input 为自然语言需求（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination 可显式指定目的地；days 指定天数；preferences 为偏好标签数组。" +
-        "餐饮不进行程，foodWishlist 参数仍接收但不排程，用户问吃的时候说明会另出专门的美食卡；说了出发地/出发日期/同行人/住宿落位（靠海·近机场·近车站·近某景点·市中心）" +
-        "时，用 origin / startDate / party / hotelFocus(+hotelFocusRef) 显式传入，别只写在 input 里靠正则猜。" +
-        "用户没说出发地时，服务端按用户实时定位补默认出发地并在回执里标注「按定位」（无直飞时自动给枢纽转机方案并标注经停）。出发地属于可后补信息，不必因它阻塞规划；仅当用户主动想改/追问出发地时才与其确认。" +
-        "若 input 已含目的地/天数/偏好则无需重复传参。生成后可配合 travel.destination-info 补充签证/货币等实用信息。" +
-        "用户想订行程中的酒店/机票时，接 travel_booking.search 实时比价（飞猪实时价，选项自带预订链接）→ travel_booking.book 两阶段确认下单。",
+        "一次飞猪 ai-search 直接出方案：把用户的出行原话原样传给飞猪实时语义搜索，拿回一份带景点/酒店/交通建议与真实链接的 Markdown 成稿，系统把它原文展示给用户。不追问目的地/天数/出发地，不生成按天的结构化行程卡——本工具返回的 Markdown 就是最终正文。" +
+        "【强制调用】凡用户要出行安排、旅游攻略、行程建议（无论是表格还是清单），必须先调用本工具；严禁不调工具自己手写逐日行程。" +
+        "触发表达包括但不限于「帮我规划去X的行程」「去X玩几天怎么安排」「X旅游攻略」「X自由行」「周末附近游玩」「十一去北京玩有什么攻略」「去大理玩三天怎么安排」「带娃去哪玩」；用户只回复目的地名称（如单独发「兴义」）或天数/偏好时也算规划请求，必须调用。" +
+        "【参数】input 传用户原话（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination/origin/days/preferences 仅在模型已明确对齐时显式传入，没说就别猜、别因缺这些阻塞调用。用户点名的景点/酒店写进 input 即可。" +
+        "【成稿后追问·服务端托管】成稿正文末尾的追问（要不要把大交通和住宿也一起看看）由服务端确定性追加，模型不要再自己写这句追问（正文会被成稿原文覆盖，写了也看不到）。用户答要看交通，就问高铁还是飞机、往返还是单程；用户答要看住宿，就问住宿有什么讲究（档次/位置/偏好），然后按下面的【交通/住宿实价】流程查实价。" +
+        "【交通/住宿实价】用户答要交通/住宿后，用 travel_booking.search 按其原话查飞猪实时价出报价卡：交通 type=flight|train + from/to，住宿 type=hotel + city（+ keywords/poiName 等用户提到的条件），把用户的要求如实传进筛选参数，并向用户说明「以平台实价为准」。想下单再接 travel_booking.book 两阶段确认。" +
+        "【不要查天气】本工具返回的 Markdown 已含出行安排与建议，规划轮不要再额外调用 web_search(weather/天气) 或任何天气工具、不要出天气卡（天气是老行程卡的顶栏需求，新链路不要）；用户单独问天气时才查。" +
+        "生成后可配合 travel.destination-info 补充签证/货币等实用信息。",
       kind: "builtin",
       tags: ["travel", "行程规划", "旅游", "攻略", "itinerary", "自由行", "出行"],
       icon: "🗺️",
@@ -370,15 +375,10 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       ],
       outputSchema: {
         ok: "是否成功",
-        id: "行程 ID",
-        title: "行程标题",
-        destination: "目的地",
-        startDate: "开始日期 YYYY-MM-DD",
-        endDate: "结束日期 YYYY-MM-DD",
-        days: "按天行程 [{date, items:[{itemId,type,name,startTime,latitude,longitude,priceInfo,...}]}]",
-        pois: "行程涉及 POI 摘要列表",
-        travelInfo: "目的地实用信息",
-        pricingSummary: "价格汇总",
+        source: "flyai-ai-search=一次飞猪搜索成稿",
+        markdown: "成稿 Markdown（只取 ai-search 内容、服务端按自有格式重排渲染，2026-12-14 定稿）",
+        destination: "目的地（模型显式传入时）",
+        candidates: "解析出的候选 {attractions, hotels, flights}，供后续查实价出卡",
       },
       permissions: ["network:external"],
       // 冷启动（缓存未命中：地理编码+POI搜索）仍需 10~30s，保留 120s；
@@ -390,6 +390,49 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       if (!rawInput) {
         return { ok: false, error: "缺少必填参数 input：请描述出行需求，如「去成都玩5天，喜欢美食和古迹」" };
       }
+
+      // ── 新主链路（2026-12-14 用户定稿）：用户原话直连一次飞猪 ai-search ──
+      // 不再跑 generateItinerary（地理编码+逐点 POI+排程+计价，冷启 10~30s），
+      // 一次 ai-search 拿 Markdown 成稿原文当正文直出；解析出的酒店/交通候选
+      // 供后续「要不要一起看交通/住宿」追问后按候选查实价出独立卡。
+      // 不再追问天数/出发地、不出含 POI 的旅游总卡。
+      // 失败/超时/限流 → 降级到下方老引擎，不让整条链路挂掉（诚实兜底）。
+      {
+        const explicitDest = typeof input.destination === "string" && input.destination.trim()
+          ? input.destination.trim() : "";
+        const explicitOrigin = typeof input.origin === "string" && input.origin.trim()
+          ? input.origin.trim() : "";
+        const explicitDays = typeof input.days === "number" && input.days > 0
+          ? input.days : undefined;
+        const qParts = [rawInput];
+        // 模型对齐过但没写进原话的槽位补进 query，提升 ai-search 命中精度。
+        if (explicitDest && !rawInput.includes(explicitDest)) qParts.push(`去${explicitDest}`);
+        if (explicitOrigin && !rawInput.includes(explicitOrigin)) qParts.push(`从${explicitOrigin}出发`);
+        if (explicitDays && !/\d+\s*天/.test(rawInput)) qParts.push(`${explicitDays}天`);
+        const query = qParts.join("，");
+        let aiPlan: AiTravelPlan | null = null;
+        try {
+          aiPlan = await askAiTravel(query);
+        } catch {
+          aiPlan = null;
+        }
+        if (aiPlan?.markdown?.trim()) {
+          return {
+            ok: true,
+            source: "flyai-ai-search",
+            markdown: aiPlan.markdown,
+            destination: explicitDest || undefined,
+            // 解析候选：下游按需查实价出交通/住宿卡用；ai-search 本身不给结构化价格。
+            candidates: {
+              attractions: aiPlan.attractions,
+              hotels: aiPlan.hotels,
+              flights: aiPlan.flights,
+            },
+          };
+        }
+        // ai-search 没拿到正文 → 落到下方老引擎兜底（保留 needInput 追问与行程卡）。
+      }
+
       // B3 偏好记忆：同目的地历史行程中用户表达过的偏好自动并入本次规划
       // （用户没重说也生效；跨目的地偏好不强并，避免旧旅程标签污染新需求）
       // agent-first（2026-12-11）：目的地直接沿用 agent/编排器传参，代码不再用嗅探

@@ -213,15 +213,28 @@ function human(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 
-const rawArgs = process.argv.slice(2);
 // --from / --to：显式指定版本键（不传则从文件名里的 x.y.z 猜；文件名不带
-// 版本号时如 NEXTBOT.apk，猜出来是错的——build_apk.ps1 会显式传 pubspec 版本）
-const fromIdx = rawArgs.indexOf("--from");
-const toIdx = rawArgs.indexOf("--to");
-const fromVersionOverride = fromIdx >= 0 ? rawArgs[fromIdx + 1] : null;
-const toVersionOverride = toIdx >= 0 ? rawArgs[toIdx + 1] : null;
-if (fromIdx >= 0) rawArgs.splice(fromIdx, 2);
-if (toIdx >= 0) rawArgs.splice(toIdx, 2);
+// 版本号时如 NEXTBOT.apk，猜出来是错的——build_apk.ps1 会显式传 pubspec 版本）。
+// 顺序扫描剔除选项对：先 indexOf 再 splice 会让第二个下标失效（2026-12-14
+// 实测 --to 被当成输出文件名，补丁落成 "--to"）。
+const rawArgs = [];
+let fromVersionOverride = null;
+let toVersionOverride = null;
+{
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--from") {
+      fromVersionOverride = argv[i + 1] ?? null;
+      i += 1;
+    } else if (a === "--to") {
+      toVersionOverride = argv[i + 1] ?? null;
+      i += 1;
+    } else {
+      rawArgs.push(a);
+    }
+  }
+}
 const [baseArg, targetArg, outArg] = rawArgs;
 if (!baseArg || !targetArg) {
   console.log("用法: node scripts/release/make-apk-delta.mjs <旧包> <新包> [输出.patch] [--from x.y.z] [--to x.y.z]");

@@ -174,12 +174,6 @@ export type AgentPromptMemoryContext = {
    */
   clientSurfaces?: string;
   /**
-   * 最近接到的手机短信（2026-12-03）：已接入手机桥的用户，Agent 不必每次先调
-   * phone.sms_list 才知道内容。只注入最近少量、已脱敏（验证码省略）的来信，
-   * 作为对话背景；完整历史仍由工具按需查询。
-   */
-  recentPhoneMessages?: string;
-  /**
    * 当前情绪状态摘要：LimbicCortex/EmotionModulator 的 VAD 值可读化输出。
    * 让 LLM 知道自己当前的情绪（如低落、兴奋、关注），影响回复语气。
    * 由 agent-core 从 brainCenter.limbicCortex.getEmotion() 拉取并格式化注入。
@@ -238,8 +232,8 @@ export type AgentPromptMemoryContext = {
   forcedSkillDirective?: string;
   /**
    * 用户兴趣关注列表（InterestWatcher 接线）：agent 在 system 中看到用户
-   * 长期关注的人/事/物（【用户兴趣关注列表】块），话题接得住，且提示用
-   * interest.manage 工具维护。无列表时不注入（零开销）。
+   * 长期关注的人/事/物（【用户兴趣关注列表】块），话题接得住。
+   * 无列表时不注入（零开销）。
    */
   interestList?: string;
   /**
@@ -317,7 +311,7 @@ export type AgentStreamOptions = {
   /**
    * 会话工具面冻结的可增长项（2026-10-22）。
    *
-   * 前台对话车道的 tools 数组首轮冻结后逐字节复用（保护前缀缓存），本轮新召回的
+   * 前台对话面的 tools 数组首轮冻结后逐字节复用（保护前缀缓存），本轮新召回的
    * 域预载工具不再进数组、只走 tool_request。唯一例外是「晋升常驻」——它可能在
    * 会话中途跨过阈值，冻结会把这次晋升关到会话结束。由 agent-core 把晋升工具名
    * 显式下发，工具循环据此把它们吸收进基准（一次增长 = 一次前缀断点，随后重新稳定）。
@@ -384,14 +378,14 @@ export type AgentStreamOptions = {
    */
   deterministicToolCalls?: Array<{ name: string; args: Record<string, unknown> }>;
   /**
-   * chat 车道主生成采样放开（2026-10-06 语感治理 A）：true 时 provider 对该轮
+   * 对话面主生成采样放开（2026-10-06 语感治理 A）：true 时 provider 对该轮
    * 主生成下发 temperature/frequency_penalty（CHAT_TEMPERATURE / CHAT_FREQUENCY_PENALTY
-   * 可覆盖）。仅 agent-core 的 chat 车道主链路置位；任务面、ephemeral 内部调用
+   * 可覆盖）。仅 agent-core 的 对话面主链路置位；任务面、ephemeral 内部调用
    * （识情/路由/收尾汇总）一律不置位，保持默认采样。
    */
-  chatLaneSampling?: boolean;
+  chatSamplingBoost?: boolean;
   /**
-   * 纯闲聊轮硬隔离（2026-10-06 语感治理追加）：agent-core chat 车道且路由判定
+   * 纯闲聊轮硬隔离（2026-10-06 语感治理追加）：agent-core 对话面且路由判定
    * 本轮为纯闲聊（routeIntent==="chat"）时置位。置位后 agent-core 不向本轮注入
    * 任何工具（toolExposureProfile "none"），provider 同时裁掉展示形式协议
    * （RENDER_HINT/卡片/NEXT_UP 接续建议）——闲聊轮模型看不见工具就不会推销

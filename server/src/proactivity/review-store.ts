@@ -146,10 +146,15 @@ export class ProactiveReviewStore {
     })();
   }
   fail(batch: ReviewBatch, error: string, now: number): void {
+    // 模型/端点配置错误不能被当成业务 silent/drop：那会把真实事实永久吞掉，
+    // 也会让后台看起来像「Agent 判断不值得说」。先隔离批次和 finding，待模型
+    // 修好后再人工/运维重试；网络超时、上下文变化仍按有限次数自动重试。
+    const quarantine = isModelConfigurationFailure(error);
     this.db.transaction(() => {
-      this.db.prepare("UPDATE proactive_batches SET state='failed',error=? WHERE id=? AND state='reviewing'").run(error.slice(0, 500), batch.id);
-      this.db.prepare("UPDATE proactive_findings SET state=CASE WHEN attempts>=3 THEN 'drop' ELSE 'pending' END,batch_id=NULL,reason=?,available_at=?,updated_at=? WHERE batch_id=? AND state='claimed'")
-        .run(error.slice(0, 200), now + 60_000, now, batch.id);
+      this.db.prepare("UPDATE proactive_batches SET state=?,error=? WHERE id=? AND state='reviewing'")
+        .run(quarantine ? "quarantined" : "failed", error.slice(0, 500), batch.id);
+      this.db.prepare("UPDATE proactive_findings SET state=CASE WHEN ? THEN 'quarantined' WHEN attempts>=3 THEN 'drop' ELSE 'pending' END,batch_id=NULL,reason=?,available_at=?,updated_at=? WHERE batch_id=? AND state='claimed'")
+        .run(quarantine ? 1 : 0, error.slice(0, 200), now + 60_000, now, batch.id);
     })();
   }
   messages(): ReviewMessage[] {
@@ -168,4 +173,8 @@ export class ProactiveReviewStore {
     return { findings: this.db.prepare("SELECT id,actor_id,source_key,origin_at,expires_at,state,batch_id,reason,attempts FROM proactive_findings ORDER BY origin_at DESC LIMIT 200").all(),
       batches: this.db.prepare("SELECT id,actor_id,state,revision,error,json_extract(proposal,'$.usedFindingIds') AS used_finding_ids,json_extract(proposal,'$.usedMemoryIds') AS used_memory_ids FROM proactive_batches ORDER BY created_at DESC LIMIT 100").all() };
   }
+}
+
+function isModelConfigurationFailure(error: string): boolean {
+  return /proactive_review_model_unavailable|unknown model|invalid model|model.{0,40}(not supported|不可用|不存在)|\bHTTP\s*400\b|status\s*code\s*400|provider.{0,30}(mismatch|不匹配|unavailable)/i.test(error);
 }

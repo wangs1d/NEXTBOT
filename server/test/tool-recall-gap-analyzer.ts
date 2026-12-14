@@ -146,9 +146,6 @@ const { getBuiltinAgentChatTools } = await import(
 const { topToolMatchesForQuery, priorDirectMatchesForQuery } = await import(
   "../src/tools/tool-search/index.js"
 );
-const { MEDIA_MUSIC_CHAT_TOOLS } = await import(
-  "../src/tools/capability-modules/media-music/chat-tools.js"
-);
 
 function fn(name: string, description: string): ChatCompletionTool {
   return {
@@ -156,7 +153,7 @@ function fn(name: string, description: string): ChatCompletionTool {
     function: { name, description, parameters: { type: "object", properties: {} } },
   };
 }
-const corpus: ChatCompletionTool[] = [...getBuiltinAgentChatTools(), ...MEDIA_MUSIC_CHAT_TOOLS];
+const corpus: ChatCompletionTool[] = [...getBuiltinAgentChatTools()];
 const TRAVEL_DESCRIPTIONS: Record<string, string> = {
   "travel.plan-itinerary":
     "生成旅游行程规划：根据用户的目的地、天数与偏好生成完整结构化行程，按天拆分景点/酒店/餐厅。",

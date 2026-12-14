@@ -18,54 +18,22 @@ import { isOssEdition } from "../../config/env.js";
 import { isBrowserWorkerEnabled } from "../../services/browser-worker/env.js";
 import type { ToolRegistry } from "../tool-registry.js";
 import type { ToolIntentRule } from "../tool-search/intent-metadata.js";
-import type { ImageGenerationService } from "../../services/image-generation-service.js";
-import type { FileProcessingService } from "../../services/file-processing-service.js";
-import type { EmailSmsService } from "../../services/email-sms-service.js";
-import type { MediaMusicService } from "../../services/media-music-service.js";
 import type { FinanceDeepService } from "../../services/finance-deep-service.js";
 import type { SubscriptionAuditService } from "../../services/subscription-audit-service.js";
 import type { BillManagementService } from "../../services/bill-management-service.js";
-import type { SocialOutreachService } from "../../services/social-outreach-service.js";
 import type { CodeSandboxService } from "../../services/code-sandbox-service.js";
 import type { ShoppingOrderService } from "../../services/shopping-order-service.js";
 import type { ShoppingCompareService } from "../../services/shopping-compare-service.js";
 import type { AgentBrowserService } from "../../services/agent-browser-service.js";
 import type { SharedBrowserCoordinator } from "../../services/shared-browser-coordinator.js";
 import type { SharedBrowserCdpGateway } from "../../services/shared-browser/cdp-gateway.js";
-import type { PhoneCallCoordinator } from "../../services/phone-call-coordinator.js";
 import type { BookingService } from "../../services/booking/booking-service.js";
-import type { ClientPushPort } from "../../ports/client-push-port.js";
 
-import {
-  IMAGE_GEN_CHAT_TOOLS,
-  IMAGE_GEN_INTENT_RULES,
-  registerImageGenTools,
-} from "./image-gen/index.js";
-import {
-  FILE_DOC_CHAT_TOOLS,
-  FILE_DOC_INTENT_RULES,
-  registerFileDocTools,
-} from "./file-doc/index.js";
-import {
-  EMAIL_SMS_CHAT_TOOLS,
-  EMAIL_SMS_INTENT_RULES,
-  registerEmailSmsTools,
-} from "./email-sms/index.js";
-import {
-  MEDIA_MUSIC_CHAT_TOOLS,
-  MEDIA_MUSIC_INTENT_RULES,
-  registerMediaMusicTools,
-} from "./media-music/index.js";
 import {
   FINANCE_DEEP_CHAT_TOOLS,
   FINANCE_DEEP_INTENT_RULES,
   registerFinanceDeepTools,
 } from "./finance-deep/index.js";
-import {
-  SOCIAL_OUTREACH_CHAT_TOOLS,
-  SOCIAL_OUTREACH_INTENT_RULES,
-  registerSocialOutreachTools,
-} from "./social-outreach/index.js";
 import {
   CODE_SANDBOX_CHAT_TOOLS,
   CODE_SANDBOX_INTENT_RULES,
@@ -126,9 +94,6 @@ import {
   registerTravelBookingTools,
 } from "./travel-booking/index.js";
 import {
-  buildPhoneCallModule,
-} from "./phone-call/index.js";
-import {
   PICTURE_INTENT_RULES,
   registerPictureModuleTools,
 } from "./picture/index.js";
@@ -178,18 +143,11 @@ export interface CapabilityModule {
  * 启动时由 `create-app-services.ts` 构造后传入 `registerAllCapabilityModules`。
  */
 export interface CapabilityModuleDeps {
-  imageGenerationService: ImageGenerationService;
-  fileProcessingService: FileProcessingService;
-  emailSmsService: EmailSmsService;
-  mediaMusicService: MediaMusicService;
-  /** media-music 模块需要 ws 推送播放控制事件给客户端 */
-  wsConnectionRegistry: ClientPushPort;
   financeDeepService: FinanceDeepService;
   /** 订阅盘点服务（finance.list/confirm/update/cancel_subscription 工具与月报订阅段的数据源） */
   subscriptionAuditService: SubscriptionAuditService;
   /** 账单管理服务（finance.add/list/update/pay_bill 工具与账单到期提醒的数据源） */
   billManagementService: BillManagementService;
-  socialOutreachService: SocialOutreachService;
   codeSandboxService: CodeSandboxService;
   shoppingOrderService: ShoppingOrderService;
   /** 购物比价服务（跨平台同款比价 + 降价监控 + 调研比价，只读零副作用） */
@@ -212,8 +170,6 @@ export interface CapabilityModuleDeps {
   bookingService: BookingService;
   /** 滴滴 MCP client（ride_pickup 选点卡的周边候选走滴图 maps_place_around；未装配时候选为空） */
   mcpClientService?: import("../../services/mcp-client-service.js").McpClientService;
-  /** 电话代办协调器（phone_call.*：真实外呼确认门/频控/状态机/结果回填） */
-  phoneCallCoordinator: PhoneCallCoordinator;
   /** 图片能力套件(图库/美颜批图)，按 actor 分区在 data/pictures/<actorKey> */
   pictureKits: PictureKitRegistry;
   /**
@@ -247,71 +203,6 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
   const browserWorkerOn = isBrowserWorkerEnabled();
   const modules: CapabilityModule[] = [
     {
-      domain: "image_gen",
-      label: "图像生成（text-to-image）",
-      chatTools: IMAGE_GEN_CHAT_TOOLS,
-      intentRules: IMAGE_GEN_INTENT_RULES,
-      register: (registry) => registerImageGenTools(registry, { imageGenerationService: deps.imageGenerationService }),
-      category: {
-        name: "image",
-        keywords: [
-          "image", "picture", "photo", "draw", "paint", "generate",
-          "txt2img", "diffusion", "kolors", "flux",
-          "画", "画图", "画一张", "画个", "做图", "做张图",
-          "生成图", "图片", "配图", "插图", "头像", "logo", "icon",
-        ],
-      },
-    },
-    {
-      domain: "file_doc",
-      label: "文件/文档处理（read/write/parse/export）",
-      chatTools: FILE_DOC_CHAT_TOOLS,
-      intentRules: FILE_DOC_INTENT_RULES,
-      register: (registry) => registerFileDocTools(registry, { fileProcessingService: deps.fileProcessingService }),
-      category: {
-        name: "file_doc",
-        keywords: [
-          "file", "document", "doc", "pdf", "word", "excel", "spreadsheet",
-          "parse", "export", "read file", "write file",
-          "文件", "文档", "读取", "写入", "解析", "导出", "转换格式",
-          "pdf", "word", "excel", "csv", "json", "markdown",
-        ],
-      },
-    },
-    {
-      domain: "email_sms",
-      label: "邮件/短信主动发送",
-      chatTools: EMAIL_SMS_CHAT_TOOLS,
-      intentRules: EMAIL_SMS_INTENT_RULES,
-      register: (registry) => registerEmailSmsTools(registry, { emailSmsService: deps.emailSmsService }),
-      category: {
-        name: "email_sms",
-        keywords: [
-          "email", "mail", "smtp", "sms", "text message", "send email", "send sms",
-          "邮件", "邮箱", "发邮件", "短信", "发短信", "验证码",
-          "通知", "联系", "写信",
-        ],
-      },
-    },
-    {
-      domain: "media_music",
-      label: "媒体音乐播放控制",
-      chatTools: MEDIA_MUSIC_CHAT_TOOLS,
-      intentRules: MEDIA_MUSIC_INTENT_RULES,
-      register: (registry) => registerMediaMusicTools(registry, {
-        mediaMusicService: deps.mediaMusicService,
-        wsConnectionRegistry: deps.wsConnectionRegistry,
-      }),
-      category: {
-        name: "media_music",
-        keywords: [
-          "music", "song", "play", "pause", "resume", "stop", "now playing",
-          "playlist", "track", "audio", "media", "player",
-          "音乐", "歌曲", "播放", "暂停", "继续", "停止", "现在放",
-          "歌单", "曲目", "音频", "媒体", "播放器", "听歌",
-        ],
-      },
-    },    {
       domain: "finance_deep",
       label: "财务深度能力",
       chatTools: FINANCE_DEEP_CHAT_TOOLS,
@@ -332,23 +223,6 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
           "分类", "报告", "导入", "钱", "花费", "账单",
           "订阅", "续费", "会员", "退订", "取消订阅", "自动续费", "省钱",
           "缴费", "水电", "房租", "话费", "还款", "到期", "固定支出",
-        ],
-      },
-    },
-    {
-      domain: "social_outreach",
-      label: "社交主动出击（外部平台）",
-      internalOnly: true,
-      chatTools: SOCIAL_OUTREACH_CHAT_TOOLS,
-      intentRules: SOCIAL_OUTREACH_INTENT_RULES,
-      register: (registry) => registerSocialOutreachTools(registry, { socialOutreachService: deps.socialOutreachService }),
-      category: {
-        name: "social_outreach",
-        keywords: [
-          "twitter", "weibo", "xiaohongshu", "xhs", "moments", "朋友圈",
-          "post", "tweet", "comment", "repost", "like", "feed",
-          "发帖", "推文", "评论", "转发", "点赞", "动态",
-          "社交", "平台", "发布",
         ],
       },
     },
@@ -445,9 +319,6 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
       register: (registry) => registerTravelBookingTools(registry, { bookingService: deps.bookingService }),
       category: TRAVEL_BOOKING_CATEGORY_MAPPING,
     },
-    // 电话代办：模块自带 PHONE_CALL_ENABLED 开关门控（关闭时 schema/执行器/intent 全空，
-    // 对 LLM 不可见且无漂移），故直接复用 buildPhoneCallModule；开源版整族剔除（internalOnly）。
-    { ...buildPhoneCallModule({ phoneCallCoordinator: deps.phoneCallCoordinator }), internalOnly: true },
     {
       domain: "picture",
       label: "图片图库",

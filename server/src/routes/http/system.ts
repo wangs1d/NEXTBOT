@@ -4,7 +4,7 @@ import {
   UNIFIED_PROTOCOL_VERSION,
   UnifiedClientEventType,
   UnifiedServerEventType,
-} from "@nextbot/agent-world";
+} from "../../protocol-unified.js";
 import { bootSnapshot, isBootPending } from "../../bootstrap/boot-readiness.js";
 import { buildThinkingBudgetHealth } from "../../external-model/thinking-policy.js";
 import type { HttpRouteDeps } from "./types.js";
@@ -52,35 +52,7 @@ export function registerSystemRoutes(
     return reply.code(boot.ready ? 200 : 503).send({ ok: boot.ready, ...boot });
   });
 
-  /** AWP v0.1：无鉴权元数据，供外部 Agent 发现入口与事件名。 */
-  app.get("/.well-known/agent-world", async () => ({
-    awp: "0.1",
-    websocketPath: "/ws",
-    registration: {
-      challengePath: "/world/register/challenge",
-      verifyPath: "/world/register/verify",
-      statusPath: "/world/register/status",
-      agentQuickPath: "/world/register/agent_quick",
-    },
-    worldPartition: {
-      attachClientEvent: "world.partition.attach",
-      detachClientEvent: "world.partition.detach",
-      snapshotServerEvent: "world.partition.snapshot",
-      deltaServerEvent: "world.partition.delta",
-      presenceServerEvent: "world.presence.update",
-    },
-    room: {
-      createTool: "world.room.create",
-      sharedRoomIdPrefix: "wr-",
-      queryParams: ["roomId", "expectedRevision（HTTP POST 部分接口）"],
-    },
-    aip: {
-      version: "0.1",
-      wsClientEvent: "aip.dispatch",
-      tools: ["aip.dispatch", "aip.list_my_state", "aip.get_proposal"],
-      statePath: "/agent/aip/state",
-      peerMessageType: "agent.peer_message",
-    },
+  app.get("/system/protocol", async () => ({
     unifiedProtocol: {
       version: UNIFIED_PROTOCOL_VERSION,
       wsClientEvents: Object.values(UnifiedClientEventType),

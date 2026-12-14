@@ -332,7 +332,15 @@ export class ContentSourceRegistry {
                 source: `custom:${source.id}`,
               });
             }
-            cursor.since = now;
+            // 事件时间比轮询时间更可靠：远端队列可能把旧事件延迟送达，直接把
+            // since 推到 now 会让下一轮跳过仍在路上的事件。没有事件时间的源仍
+            // 沿用 now 游标；有时间的源至少推进到本批观测到的最大时间。
+            const observedTimes = items
+              .map((item) => (item.date ? Date.parse(item.date) : NaN))
+              .filter((value) => Number.isFinite(value));
+            cursor.since = observedTimes.length > 0
+              ? Math.max(cursor.since, ...observedTimes)
+              : now;
             cursor.lastRunAt = now;
             cursor.ingested += items.length;
             cursor.lastError = undefined;

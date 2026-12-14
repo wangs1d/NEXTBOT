@@ -19,7 +19,6 @@ import {
  * 与 capability-module 工具同名，capability chatTools 已置空避免 schema 冲突）。
  *
  *   picture.gallery     图库查询 / 打标 / 评分 / 场景 / 统计
- *   picture.generate    文生图（OpenAI 兼容 provider）
  *   picture.process     图像处理：缩放 / 裁剪 / 旋转 / 调整 / 水印 / 格式转换
  *   picture.analyze     图像解析：格式 / 尺寸 / EXIF / 色彩统计 / 自动标签
  *   picture.evaluate    照片质量评估打分（单张 / 批量 / 实时反馈）
@@ -88,31 +87,6 @@ export function createPictureBuiltinSkills(deps: Deps): SkillDefinition[] {
       timeoutMs: 10_000,
     },
     handler: adaptPictureHandler(createPictureGalleryHandler(pictureKits)),
-  };
-
-  const generate: SkillDefinition = {
-    metadata: {
-      name: "picture.generate",
-      version: "1.0.0",
-      displayName: "图片生成",
-      description:
-        "文生图：按提示词生成图片（OpenAI 兼容图片模型），可指定尺寸/数量/风格，生成结果落盘并返回本地路径。",
-      kind: "builtin",
-      tags: ["picture", "generate", "image", "画图", "画一张", "生成图片", "文生图", "插画"],
-      icon: "🎨",
-      parameters: [
-        { name: "prompt", type: "string", required: true, description: "生成提示词" },
-        { name: "size", type: "string", required: false, description: "尺寸，如 1024x1024" },
-        { name: "n", type: "number", required: false, description: "生成张数，默认 1" },
-        { name: "model", type: "string", required: false, description: "模型名，缺省用 provider 配置" },
-        { name: "quality", type: "string", required: false, description: "质量档位" },
-        { name: "style", type: "string", required: false, description: "风格档位" },
-      ],
-      outputSchema: { ok: "boolean", images: "生成结果列表（含本地路径）", count: "张数" },
-      permissions: ["storage:write", "filesystem:write", "network:external"],
-      timeoutMs: 120_000,
-    },
-    handler: async (input, context) => invokeKitTool(pictureKits, context, "image_generate", input),
   };
 
   const process: SkillDefinition = {
@@ -326,7 +300,7 @@ export function createPictureBuiltinSkills(deps: Deps): SkillDefinition[] {
     handler: createPictureMemoriesHandler(pictureKits) as SkillHandler,
   };
 
-  return [gallery, generate, process, analyze, evaluate, store, stylize, housekeeping, memories];
+  return [gallery, process, analyze, evaluate, store, stylize, housekeeping, memories];
 }
 
 export function registerPictureBuiltinSkills(

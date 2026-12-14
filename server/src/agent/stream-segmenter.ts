@@ -1,4 +1,5 @@
 import { stripSentencesAlreadySaid } from "../utils/text.js";
+import { DeliveryFormTracker } from "./delivery-form.js";
 
 /** 分段推送的附加元数据：bubble="new" 表示开启一个新气泡（客户端新建一条消息），
  *  "continue" 表示追加到当前末气泡（残差/迟到段不开新泡）。 */
@@ -221,6 +222,17 @@ export class StreamSegmenter {
   private streamBlockCount = 0;
   /** 累积的已推送文本，用于句级增量去重。 */
   private emittedText = "";
+  /**
+   * 交付形态裁决（2026-12-14 统一机制）：文档型正文整段一个泡，叙述型才按句分泡。
+   * 与 done 出口共用同一套 detectDeliveryForm，避免流式/定稿两套粒度。
+   */
+  private readonly formTracker = new DeliveryFormTracker();
+  /**
+   * 文档泡是否已开（2026-12-14 修正）：叙述段之后才出现结构时，必须**当场
+   * 开一个新泡**承载后续整个文档，而不是并进叙述末泡——更关键的是 done 不得
+   * 回头撤泡重发，否则用户会看到「先分泡、末尾突然并成一条」的跳变。
+   */
+  private documentBubbleStarted = false;
 
   constructor(
     private readonly emit: (
@@ -295,6 +307,19 @@ export class StreamSegmenter {
     // 作为唯一的"new"泡发出。
     if (this.bubbleMode) {
       if (!combined) return;
+      // 文档型：残差一律追加进同一泡，不开新泡（结构块必须整段同泡）。
+      if (this.formTracker.isDocument) {
+        const restDoc = stripSentencesAlreadySaid(this.emittedText, combined).trim();
+        if (!restDoc) return;
+        const openNew = !this.documentBubbleStarted;
+        this.trackEmitted(restDoc);
+        if (openNew) {
+          this.documentBubbleStarted = true;
+          this.bubbleCount += 1;
+        }
+        this.emit(restDoc, "stream", { bubble: openNew ? "new" : "continue" });
+        return;
+      }
       // 泡内空行折叠（P0-B）：残差整块并入末泡/独立成泡前，先剥掉原文
       // 段落间空行——真人单条消息里不该有空白段（见 collapseIntraBubbleBlankLines）。
       const deduped = collapseIntraBubbleBlankLines(
@@ -389,6 +414,8 @@ export class StreamSegmenter {
     this.heldFirst = null;
     this.interimDone = !this.holdFirstSentence;
     this.mdState = freshMdState();
+    this.formTracker.reset();
+    this.documentBubbleStarted = false;
   }
 
   /** feed 链的分发入口：气泡拆分模式走切泡循环，否则走信息块循环。 */
@@ -417,6 +444,30 @@ export class StreamSegmenter {
    *   并入末泡（防刷屏阀）。
    */
   /**
+   * 文档型整泡分发：把当前缓冲整段追加进**同一个**气泡。
+   *
+   * 与叙述型切泡的区别只有一处——不开新泡：首块以 "new" 开泡，其后全部
+   * "continue" 追加。表格/列表/标题因此永远落在同一泡内，结构不散；客户端
+   * 侧仍是逐 delta 逐步显现（不是等全文到齐才出），TTFT 不受影响。
+   */
+  private flushDocumentBubble(): void {
+    if (!this.buffer) return;
+    // 攒到「完整一行」或一段体量再发：逐 delta 一帧会把半截结构（"#"、"|"）
+    // 单独成帧、在泡内重复拼接；按行/段边界成帧既保留逐步显现，又不碎结构。
+    const ready = this.buffer.includes("\n") || this.buffer.length >= 160;
+    if (!ready) return;
+    const chunk = this.buffer;
+    this.buffer = "";
+    // 叙述段之后首次出现结构：当场开新泡（不并进叙述末泡）；此后整个文档
+    // 都在这一泡内 continue 追加，绝不撤泡重排。
+    const openNew = !this.documentBubbleStarted;
+    this.documentBubbleStarted = true;
+    this.trackEmitted(chunk);
+    if (openNew) this.bubbleCount += 1;
+    this.emit(chunk, "stream", { bubble: openNew ? "new" : "continue" });
+  }
+
+  /**
    * 泡间停顿（2026-11-06 用户定稿）：按**即将发出的这条泡**的可见字数动态
    * 计算——字多的泡前停久一点（像真人打字），字少的停顿短，再叠加随机抖动
    * 去机械感。夹在 bubbleGapMinMs~bubbleGapMaxMs 之间。
@@ -429,6 +480,14 @@ export class StreamSegmenter {
   }
 
   private async flushCompleteBubbles(): Promise<void> {
+    // 统一交付形态裁决（2026-12-14）：正文一旦呈现块级结构（标题/表格/列表/
+    // 代码块/引用）即为文档型——整段作为一个泡，逐 delta 追加进同一泡；只有
+    // 叙述型（纯自然语言）才走下方按句切泡。裁决不认业务场景，对所有轮次一致。
+    const form = this.formTracker.feed(this.emittedText + this.buffer);
+    if (form === "document") {
+      this.flushDocumentBubble();
+      return;
+    }
     while (!this.disposed) {
       if (this.bubbleCount >= this.maxBubbles) break;
       const firstBubble = this.bubbleCount === 0;

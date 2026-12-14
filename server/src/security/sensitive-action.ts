@@ -22,9 +22,6 @@ const EXTERNAL_TOOL_PREFIXES: string[] = [
   "shopping.order.", // 下单/支付（阶段二提交）
   "email_sms.", // 邮件/短信外发（旧族）
   "email.send", // 邮件外发
-  "phone_call.", // 真实外呼（旧族）
-  "phone.dial", // 真实拨号外呼
-  "phone.call_user", // 代拨电话给用户联系人
   "message.send", // 代发消息（旧族）
   "wallet.pay", // 资金支出
   "payment.", // 支付族
@@ -62,21 +59,12 @@ export function classifyToolSensitivity(
   // 复合工具（单入口 + action 分流）：读类 action 不因族名前缀被误升 external。
   const action = String(args?.action ?? "").trim().toLowerCase();
   // 复合族裸名化后前缀规则失效，按 action 逐分支判定（2026-11-11）。
-  if (name === "phone") {
-    if (action === "call") return "act_external";
-    if (action === "number") return "read";
-    if (["sms_list", "call_log", "alarm_list"].includes(action)) return "read";
-  }
-  if (["phone.sms_list", "phone.call_log", "alarm.list"].includes(name)) return "read";
+  if (name === "alarm" || name === "alarm.list") return "read";
   if (name === "voice") {
     // 2026-12-07：voice.action=message（语音条）此前被归 act_external，导致
     // 计划链路发语音被拦成「待确认」、handoff 阻塞时工具整族消失。语音条只是
     // 发到当前会话的气泡（收件人=用户自己），不是外部触达，降为默认 act_internal。
     return "act_internal";
-  }
-  if (name === "device") {
-    if (action === "use") return "act_external";
-    if (["list", "stream"].includes(action)) return "read";
   }
   if (name === "ride_hailing") {
     if (action === "book" || action === "cancel") return "act_external";

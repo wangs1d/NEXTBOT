@@ -3,8 +3,8 @@
 // 链路：SubscriptionSensor（事件驱动采集）→ 内核信号 → 本汇报器 → pipeline.submitProposal。
 // 与账单/快递汇报（bill-parcel-reporter.ts）同一形态：
 //   - tier=must：扣款前要说到位，不排触点、不等合并窗口；
-//   - summary 是给评审车道的事实材料（评审模型据此写成一句自然的话，按钮由系统
-//     原样保留），directText 是未装配评审车道时的现成文案——正文永远不走 summary；
+//   - summary 是给评审通道的事实材料（评审模型据此写成一句自然的话，按钮由系统
+//     原样保留），directText 是未装配评审通道时的现成文案——正文永远不走 summary；
 //   - 两个按钮都背靠真接口：继续订阅（记一次正反馈，这一期不再问）/
 //     取消自动续费（订阅台账回写，执行器见 notification-action-executors.ts）。
 //   - expiresAt 卡在续费日当天结束：过了那天这条就是过期信息，不能再冒充提醒投出去。

@@ -4,7 +4,7 @@
  *   GET /api/library/items?sessionId=&userId=&limit=
  *
  * 把散在各处的「产出物」一次取齐，避免客户端打多个接口再拼：
- *   - files       file.write_text / file.export_format 落盘的产出文件（FileProcessingService）
+ *   - files       文件处理服务落盘的产出文件（FileProcessingService）
  *   - images      文生图 / 图生图 / 图搜转存后的本地 PNG（ImageGenerationService，data/images/<actor>/）
  *   - notes       学习/知识笔记（NotesService）
  *   - travelPlans 已完成行程（travelPlanStore 冷层，与桌面端 GET /travel/plans 同一数据源、

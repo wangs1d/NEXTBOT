@@ -216,11 +216,11 @@ export class IntelStore {
   }
 
   /**
-   * 评审车道投递成功回执：把本批采用的 intel 条目按「已说」结算。
+   * 评审通道投递成功回执：把本批采用的 intel 条目按「已说」结算。
    * enqueueFinding 移交时只标 batched（注释见 markHandedOff：移交≠投递），不写墓碑、
    * 不删面板；若投递后不在这里补上，同一事件在服务重启/指纹 LRU 淘汰后重来时，
    * ingest 的墓碑检查会被「条目仍在面板」短路，version+1 打回 new → 再评审 → 再推送。
-   * 这是 Muse「说出即从面板删除、只留 history + tombstone」在评审车道上的对应实现。
+   * 这是 Muse「说出即从面板删除、只留 history + tombstone」在评审通道上的对应实现。
    */
   markReviewedDelivered(ids: readonly string[], message: string, at = this.nowFn()): number {
     let settled = 0;

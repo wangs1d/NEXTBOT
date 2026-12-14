@@ -30,7 +30,7 @@ export type BriefingEvaluatorDeps = {
    * 真正投递成功后的来源结算（2026-12-10 重复推送根修）：
    * 参数是本批实际采用（usedFindingIds）的 intel 面板条目 id + 成稿文案。
    * 由 bootstrap 接到 intelService.markReviewedDelivered 写墓碑、把条目移出面板，
-   * 恢复「说过一次不再说」的去重（评审车道此前只标 batched，从不写墓碑）。
+   * 恢复「说过一次不再说」的去重（评审通道此前只标 batched，从不写墓碑）。
    */
   onDelivered?: (entryIds: string[], message: string) => void;
   onIdeaItem?: (item: BriefingItem) => void;
