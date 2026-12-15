@@ -46,27 +46,11 @@ class ClientUpdateFlowView extends StatelessWidget {
               _pill("暂不更新", ink: ink, line: line, onTap: onDismiss),
           ]),
         ClientUpdatePhase.downloading => _buildDownloading(ink, inkSoft, line),
-        // 差量路径：补丁已下完，本地合成安装包（不可中断，不提供取消出口）
-        ClientUpdatePhase.applying => Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              ClipRRect(
-                borderRadius: BorderRadius.circular(999),
-                child: LinearProgressIndicator(
-                  value: null,
-                  minHeight: 3,
-                  backgroundColor: ink.withValues(alpha: 0.18),
-                  valueColor: AlwaysStoppedAnimation<Color>(ink),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                "补丁已下载，正在本地合成新版本…",
-                style: TextStyle(fontSize: 12, color: inkSoft),
-              ),
-            ],
-          ),
+        // 差量路径：补丁已下完、isolate 后台合成中。彻底静默：复用下载尾段的
+        // 满格进度条，不出现独立卡片、不提「合成/即将完成」，不提供取消出口
+        // （合成不可中断）。用户视角就是「下载走满 → 短暂停 → 装新版本」。
+        ClientUpdatePhase.applying =>
+          _buildDownloading(ink, inkSoft, line, applying: true),
         ClientUpdatePhase.downloaded => _wrapPills(<Widget>[
             _pill(
               Platform.isAndroid ? "安装新版本" : "重启完成更新",
@@ -76,6 +60,25 @@ class ClientUpdateFlowView extends StatelessWidget {
             if (showCancel)
               _pill("取消", ink: ink, line: line, onTap: controller.cancel),
           ]),
+        ClientUpdatePhase.awaitingPermission => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Text(
+                controller.error ?? "请允许安装未知应用后继续",
+                style: TextStyle(fontSize: 12, color: inkSoft),
+              ),
+              const SizedBox(height: 8),
+              _wrapPills(<Widget>[
+                // 直接续装，不再 begin()（那会重新下载补丁/全量包）
+                _pill(
+                  "授权完成，继续安装",
+                  emphasized: true,
+                  onTap: controller.restartToUpdate,
+                ),
+              ]),
+            ],
+          ),
         ClientUpdatePhase.launching => _wrapPills(<Widget>[
             // onPressed=null = 主题禁用态（灰阶减弱），不再手调透明度
             _pill(
@@ -103,8 +106,16 @@ class ClientUpdateFlowView extends StatelessWidget {
     );
   }
 
-  Widget _buildDownloading(Color ink, Color inkSoft, Color line) {
-    final double? value = controller.progress;
+  /// [applying]=合成阶段（静默）：视觉与「下载刚走满 100%」逐像素一致——满格
+  /// 进度条、同一句百分比文案、无新字样、不转圈，只隐藏取消出口（合成在
+  /// isolate 里跑、不可中断）。用户从进度满格直接到安装按钮，感知不到合成。
+  Widget _buildDownloading(
+    Color ink,
+    Color inkSoft,
+    Color line, {
+    bool applying = false,
+  }) {
+    final double? value = applying ? 1.0 : controller.progress;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -123,10 +134,12 @@ class ClientUpdateFlowView extends StatelessWidget {
           _progressCaption(),
           style: TextStyle(fontSize: 12, color: inkSoft),
         ),
-        const SizedBox(height: 8),
-        _wrapPills(<Widget>[
-          _pill("取消", ink: ink, line: line, onTap: controller.cancel),
-        ]),
+        if (!applying) ...<Widget>[
+          const SizedBox(height: 8),
+          _wrapPills(<Widget>[
+            _pill("取消", ink: ink, line: line, onTap: controller.cancel),
+          ]),
+        ],
       ],
     );
   }

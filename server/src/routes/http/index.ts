@@ -159,7 +159,7 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     // 行程规划浏览器页面（行程卡 → 系统浏览器打开；见 travel-map.ts）
     registerTravelMapRoutes(app);
     // POI 详情页配图：媒体库官图为主源，无图时触发一次兜底补图
-    // （国内高德 / 国外 Wikimedia；服务内 24h 失败节流，手动补图端点才 force）。
+    // （飞猪官图 / 国内高德实拍；服务内 24h 失败节流，手动补图端点才 force）。
     registerPoiDetailsRoute(app, {
       backfillPoiPhotos: (name, type, lat, lon, dest, nameEn) =>
         deps.travelPlanningService?.backfillMediaForPoi(name, type, lat, lon, dest, nameEn) ??

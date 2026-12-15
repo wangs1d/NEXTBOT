@@ -63,6 +63,12 @@ function parseAmapLocation(raw: string): GeoPoint | null {
   return { longitude: parts[0]!, latitude: parts[1]! };
 }
 
+/** WGS-84 点 → 高德「经度,纬度」串（GCJ-02 六位小数） */
+function gcjStringOf(latitude: number, longitude: number): string {
+  const g = wgs84ToGcj02(latitude, longitude);
+  return `${g.longitude.toFixed(6)},${g.latitude.toFixed(6)}`;
+}
+
 /**
  * 坐标串归一成高德要的「经度,纬度」。
  * 「39.9,116.4」（纬度,经度）会被自动纠正为「116.4,39.9」——LLM 把
@@ -100,18 +106,281 @@ export function haversineKm(a: GeoPoint, b: GeoPoint): number {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-/** 高德地理编码：地名 → "lng,lat"（国内地名准确；失败返回 null） */
-export async function amapGeocode(address: string, city?: string): Promise<string | null> {
+/** 高德地理编码原始命中（location 为 GCJ-02「经度,纬度」；level 为省/市/区县/乡镇/兴趣点…） */
+type AmapGeocodeHit = {
+  location: string;
+  level?: string;
+  formattedAddress?: string;
+};
+
+async function amapGeocodeHit(address: string, city?: string): Promise<AmapGeocodeHit | null> {
   const key = process.env.AMAP_WEB_KEY || "";
   if (!key) return null;
   const params = new URLSearchParams({ key, address });
   if (city) params.set("city", city);
   try {
     const res = await fetch(`${AMAP_GEO_BASE}?${params}`, { signal: AbortSignal.timeout(AMAP_TIMEOUT_MS) });
-    const json = (await res.json()) as { status?: string; geocodes?: Array<{ location?: string }> };
-    if (json.status === "1" && json.geocodes?.[0]?.location) return json.geocodes[0].location!;
+    const json = (await res.json()) as {
+      status?: string;
+      geocodes?: Array<{ location?: string; level?: string; formatted_address?: string }>;
+    };
+    const g = json.status === "1" ? json.geocodes?.[0] : undefined;
+    if (g?.location) {
+      return {
+        location: g.location,
+        ...(g.level ? { level: g.level } : {}),
+        ...(g.formatted_address ? { formattedAddress: g.formatted_address } : {}),
+      };
+    }
   } catch {
     // 降级
+  }
+  return null;
+}
+
+/** 高德地理编码：地名 → "lng,lat"（GCJ-02；失败返回 null） */
+export async function amapGeocode(address: string, city?: string): Promise<string | null> {
+  return (await amapGeocodeHit(address, city))?.location ?? null;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 目的地解析（2026-12-15 按主流地图规则重做）
+//
+// 真机事故：用户说「导航去街心花园」（人在兴义），旧实现只调 amapGeocode——
+// 高德地理编码对纯 POI 名会解析成「四川省宜宾市长宁县街心花园」（乡镇级），
+// 直接导到外省。实测带 location + sortrule=distance 的 place/text 第一条正是
+// 兴义市街心花园；而「重庆」这类城市名又必须走地理编码（POI 搜出的会是
+// 「重庆酸辣粉」这类店）。
+//
+// 主流地图（高德/百度/Google Maps 搜索框）的规则：
+//   1. 行政区/城市名（带省市区县等后缀，或短名探测到 geocode level 是 省/市/区县）
+//      → 地理编码坐标；
+//   2. 其余按 POI 搜：带参考点（用户定位/起点）location 偏置按距离排序，
+//      完全同名优先、同档取最近（本地同名 POI 取最近那一个）；
+//   3. 本地偏置没有强匹配（或候选在 120km 外）→ 无偏置相关性搜索取知名地标；
+//   4. 仍无 → 带偏置弱匹配 → 地理编码兜底（拒绝「乡镇级」误命中）。
+// ═══════════════════════════════════════════════════════════════════
+
+const AMAP_PLACE_BASE = "https://restapi.amap.com/v3/place/text";
+const ADMIN_SUFFIX_RE = /(特别行政区|自治区|自治州|地区|盟|市|省|区|县|旗|镇|乡|街道)$/u;
+const AMAP_ADMIN_LEVELS = new Set(["国家", "省", "市", "区县"]);
+/** 短名（≤5 字）先探一次 geocode：避免「重庆」被 POI 搜成「重庆酸辣粉」 */
+const ADMIN_PROBE_MAX_CHARS = 5;
+/** 带定位偏置的强匹配超过该半径视为「本地没有这个 POI」，改看无偏置相关性 */
+const LOCAL_BIAS_MAX_KM = 120;
+
+export type AmapResolvedPlace = {
+  /** WGS-84（内部链路统一基准） */
+  latitude: number;
+  longitude: number;
+  /** 真实命中的名称（POI 原名；行政区为输入本身） */
+  name: string;
+  /** 省市区 + 门牌地址（供给回执/卡片消歧，可空） */
+  address?: string;
+  source: "poi" | "geocode";
+  /** 与参考点（用户定位/起点）的直线距离 km */
+  distanceKm?: number;
+};
+
+type AmapPoi = {
+  name?: string;
+  location?: string;
+  pname?: string | string[];
+  cityname?: string | string[];
+  adname?: string | string[];
+  address?: string | string[];
+};
+
+function amapFirst(v: string | string[] | undefined): string {
+  return (Array.isArray(v) ? (v[0] ?? "") : (v ?? "")).trim();
+}
+
+function normPlaceText(s: string): string {
+  return s.toLowerCase().replace(/\s+/g, "");
+}
+
+/** 名称与查询词的匹配档：5 完全同名 / 4 前缀或去括号分店后缀后同名 / 3 包含 / 0 不相关 */
+function placeMatchQuality(query: string, name: string): number {
+  const q = normPlaceText(query);
+  const n = normPlaceText(name);
+  if (!q || !n) return 0;
+  if (n === q) return 5;
+  if (n.startsWith(q)) return 4;
+  const base = n.replace(/[（(].*$/, "");
+  if (base && base === q) return 4;
+  if (n.includes(q)) return 3;
+  return 0;
+}
+
+type PoiCandidate = { poi: AmapPoi; quality: number; nameLen: number; distanceKm?: number };
+
+function pickBestPoi(pois: AmapPoi[], query: string, near?: GeoPoint): PoiCandidate | null {
+  let best: PoiCandidate | null = null;
+  for (const poi of pois) {
+    const name = (poi.name ?? "").trim();
+    const quality = placeMatchQuality(query, name);
+    if (quality <= 0) continue;
+    const loc = parseAmapLocation((poi.location ?? "").trim());
+    if (!loc || !Number.isFinite(loc.latitude) || !Number.isFinite(loc.longitude)) continue;
+    let distanceKm: number | undefined;
+    if (near) {
+      const wgs = gcj02ToWgs84(loc.latitude, loc.longitude);
+      distanceKm = haversineKm(near, wgs);
+    }
+    const nameLen = normPlaceText(name).length;
+    const cand: PoiCandidate = { poi, quality, nameLen, ...(distanceKm != null ? { distanceKm } : {}) };
+    if (!best) {
+      best = cand;
+      continue;
+    }
+    if (cand.quality !== best.quality) {
+      if (cand.quality > best.quality) best = cand;
+      continue;
+    }
+    // 同档：先取「名称更短」（附加词更少=更贴近用户说的那个主 POI，避免选成
+    // 「碧桂园生活服务集团…分公司」「万峰林如家民宿」这类长尾店）；同名再取更近。
+    if (cand.nameLen !== best.nameLen) {
+      if (cand.nameLen < best.nameLen) best = cand;
+      continue;
+    }
+    if (cand.distanceKm != null && best.distanceKm != null && cand.distanceKm < best.distanceKm) {
+      best = cand;
+    }
+  }
+  return best;
+}
+
+async function searchAmapPois(
+  keywords: string,
+  opts: { near?: GeoPoint; city?: string; offset?: number },
+): Promise<AmapPoi[]> {
+  const key = (process.env.AMAP_WEB_KEY || "").trim();
+  if (!key) return [];
+  const params = new URLSearchParams({
+    key,
+    keywords,
+    offset: String(opts.offset ?? (opts.near ? 25 : 10)),
+    page: "1",
+    extensions: "base",
+  });
+  if (opts.near) {
+    const gcj = wgs84ToGcj02(opts.near.latitude, opts.near.longitude);
+    params.set("location", `${gcj.longitude},${gcj.latitude}`);
+    params.set("sortrule", "distance");
+    // 带定位偏置时不设 city：「重庆解放碑」这类跨城名会被 city 直接滤成空
+  } else if (opts.city) {
+    params.set("city", opts.city);
+  }
+  try {
+    const res = await fetch(`${AMAP_PLACE_BASE}?${params.toString()}`, {
+      signal: AbortSignal.timeout(AMAP_TIMEOUT_MS),
+    });
+    const json = (await res.json()) as { status?: string; pois?: AmapPoi[] };
+    return json.status === "1" && Array.isArray(json.pois) ? json.pois : [];
+  } catch {
+    return [];
+  }
+}
+
+function resolvedFromPoi(cand: PoiCandidate, query: string, near?: GeoPoint): AmapResolvedPlace | null {
+  const loc = parseAmapLocation((cand.poi.location ?? "").trim());
+  if (!loc) return null;
+  const wgs = gcj02ToWgs84(loc.latitude, loc.longitude);
+  if (!Number.isFinite(wgs.latitude) || !Number.isFinite(wgs.longitude)) return null;
+  const name = (cand.poi.name ?? "").trim() || query;
+  const address = [
+    amapFirst(cand.poi.pname),
+    amapFirst(cand.poi.cityname),
+    amapFirst(cand.poi.adname),
+    amapFirst(cand.poi.address),
+  ]
+    .filter(Boolean)
+    .join("");
+  return {
+    latitude: wgs.latitude,
+    longitude: wgs.longitude,
+    name,
+    ...(address ? { address } : {}),
+    source: "poi",
+    ...(near ? { distanceKm: Math.round(haversineKm(near, wgs) * 10) / 10 } : {}),
+  };
+}
+
+function resolvedFromGeocode(hit: AmapGeocodeHit, query: string, near?: GeoPoint): AmapResolvedPlace | null {
+  const loc = parseAmapLocation(hit.location.trim());
+  if (!loc) return null;
+  const wgs = gcj02ToWgs84(loc.latitude, loc.longitude);
+  if (!Number.isFinite(wgs.latitude) || !Number.isFinite(wgs.longitude)) return null;
+  return {
+    latitude: wgs.latitude,
+    longitude: wgs.longitude,
+    name: query,
+    ...(hit.formattedAddress ? { address: hit.formattedAddress } : {}),
+    source: "geocode",
+    ...(near ? { distanceKm: Math.round(haversineKm(near, wgs) * 10) / 10 } : {}),
+  };
+}
+
+/**
+ * 地名 → 地点（WGS-84）。规则见上方注释：行政区走地理编码，POI 名就近同名优先。
+ * 解析不到返回 null（调用方给出「换更具体地名」的可自愈提示，绝不编坐标）。
+ */
+export async function resolveAmapPlace(
+  text: string,
+  opts: { near?: GeoPoint; city?: string } = {},
+): Promise<AmapResolvedPlace | null> {
+  const query = (text ?? "").trim();
+  if (!query) return null;
+  const key = (process.env.AMAP_WEB_KEY || "").trim();
+  if (!key) return null;
+  const near =
+    opts.near && Number.isFinite(opts.near.latitude) && Number.isFinite(opts.near.longitude)
+      ? opts.near
+      : undefined;
+  const city = (opts.city ?? "").trim() || undefined;
+
+  // 1) 行政区/城市名：探 geocode 的 level（省/市/区县/国家）→ 直接用行政区坐标
+  let geo: AmapGeocodeHit | null = null;
+  const compact = query.replace(/\s+/g, "");
+  if (ADMIN_SUFFIX_RE.test(compact) || compact.length <= ADMIN_PROBE_MAX_CHARS) {
+    geo = await amapGeocodeHit(query, city);
+    if (geo?.level && AMAP_ADMIN_LEVELS.has(geo.level)) {
+      return resolvedFromGeocode(geo, query, near);
+    }
+  }
+
+  // 2) POI 搜索：带参考点偏置（同名取最近）；强匹配且不离谱远 → 采用
+  let biased: PoiCandidate | null = null;
+  if (near) {
+    biased = pickBestPoi(await searchAmapPois(query, { near }), query, near);
+    if (biased && biased.quality >= 4 && (biased.distanceKm ?? 0) <= LOCAL_BIAS_MAX_KM) {
+      const hit = resolvedFromPoi(biased, query, near);
+      if (hit) return hit;
+    }
+  }
+
+  // 3) 无偏置相关性搜索（本地没有 → 取知名主 POI，如「解放碑」→ 解放碑步行街）
+  const rel = pickBestPoi(await searchAmapPois(query, city ? { city } : {}), query);
+  if (rel && rel.quality >= 4) {
+    const hit = resolvedFromPoi(rel, query, near);
+    if (hit) return hit;
+  }
+
+  // 4) 带偏置强匹配（超过本地半径但仍是同名）→ 弱匹配（名称包含查询词）
+  if (biased && biased.quality >= 4) {
+    const hit = resolvedFromPoi(biased, query, near);
+    if (hit) return hit;
+  }
+  if (biased && biased.quality === 3) {
+    const hit = resolvedFromPoi(biased, query, near);
+    if (hit) return hit;
+  }
+
+  // 5) 地理编码兜底：乡镇级误命中且查询不像行政区 → 宁可判未解析，不导到外省乡镇
+  if (!geo) geo = await amapGeocodeHit(query, city);
+  if (geo?.location) {
+    if (geo.level === "乡镇" && !ADMIN_SUFFIX_RE.test(compact)) return null;
+    return resolvedFromGeocode(geo, query, near);
   }
   return null;
 }
@@ -172,12 +441,55 @@ export async function amapWalkingRoute(
 
 export type RouteGeometryMode = "walk" | "bike" | "drive";
 
+/** 高德逐段引导（真实转向/道路/段长，页内导航顶部引导用） */
+export type AmapRouteStep = {
+  instruction: string;
+  road: string;
+  action: string;
+  assistant: string;
+  distanceM: number;
+};
+
 export type AmapRouteGeometry = {
   distanceKm: number;
   durationMin: number;
   /** 真实路网折线，WGS-84 [lng, lat] */
   coordinates: Array<[number, number]>;
+  /** 高德逐段引导；接口未给或字段缺失时为空数组（页面降级为「沿路线前行」） */
+  steps: AmapRouteStep[];
 };
+
+type RawAmapStep = {
+  instruction?: string;
+  road?: string;
+  action?: string;
+  assistant_action?: string;
+  distance?: number | string;
+  duration?: number | string;
+  polyline?: string;
+};
+
+function parseAmapSteps(rawSteps: RawAmapStep[] | undefined): AmapRouteStep[] {
+  if (!Array.isArray(rawSteps)) return [];
+  const out: AmapRouteStep[] = [];
+  for (const s of rawSteps) {
+    if (!s || typeof s !== "object") continue;
+    const distanceM = Number(s.distance);
+    const instruction = typeof s.instruction === "string" ? s.instruction.trim() : "";
+    const road = typeof s.road === "string" ? s.road.trim() : "";
+    const action = typeof s.action === "string" ? s.action.trim() : "";
+    const assistant = typeof s.assistant_action === "string" ? s.assistant_action.trim() : "";
+    if (!instruction && !road && !action && !(distanceM > 0)) continue;
+    out.push({
+      instruction,
+      road,
+      action,
+      assistant,
+      distanceM: Number.isFinite(distanceM) && distanceM > 0 ? Math.round(distanceM) : 0,
+    });
+  }
+  return out;
+}
 
 /** 是否在中国大陆范围（与 coord-transform 的 outOfChina 同口径） */
 export function isInChinaRoute(lat: number, lng: number): boolean {
@@ -229,7 +541,13 @@ export async function amapRouteGeometry(
       });
       const json = (await res.json()) as {
         errcode?: number;
-        data?: { paths?: Array<{ distance?: number; duration?: number; steps?: Array<{ polyline?: string }> }> };
+        data?: {
+          paths?: Array<{
+            distance?: number;
+            duration?: number;
+            steps?: RawAmapStep[];
+          }>;
+        };
       };
       const path = json.data?.paths?.[0];
       if (json.errcode !== 0 || !path) return null;
@@ -239,6 +557,7 @@ export async function amapRouteGeometry(
         distanceKm: Math.round(((path.distance ?? 0) / 1000) * 10) / 10,
         durationMin: Math.max(1, Math.round((path.duration ?? 0) / 60)),
         coordinates,
+        steps: parseAmapSteps(path.steps),
       };
     }
 
@@ -254,7 +573,11 @@ export async function amapRouteGeometry(
     const json = (await res.json()) as {
       status?: string;
       route?: {
-        paths?: Array<{ distance?: number; duration?: number; steps?: Array<{ polyline?: string }> }>;
+        paths?: Array<{
+          distance?: number;
+          duration?: number;
+          steps?: RawAmapStep[];
+        }>;
       };
     };
     const path = json.route?.paths?.[0];
@@ -265,6 +588,7 @@ export async function amapRouteGeometry(
       distanceKm: Math.round(((path.distance ?? 0) / 1000) * 10) / 10,
       durationMin: Math.max(1, Math.round((path.duration ?? 0) / 60)),
       coordinates,
+      steps: parseAmapSteps(path.steps),
     };
   } catch {
     return null;
@@ -293,6 +617,8 @@ export type TravelTimeInput = {
   destination: string;
   /** 交通方式，缺省 auto：直线 ≤1.5km 步行，否则驾车（含实时路况） */
   mode?: TravelModeHint;
+  /** 参考定位（WGS-84，如用户实时 GPS）：目的地 POI 就近匹配用；缺省取起点 */
+  originRef?: GeoPoint;
   /** 高德不可用时的兜底（通常传 travel-planning-service.computeRoute） */
   osrmFallback?: (
     from: GeoPoint | string,
@@ -333,10 +659,27 @@ export async function estimateTravelTime(input: TravelTimeInput): Promise<Travel
   if (!originGeoIn && !originText) return null;
 
   try {
-    const [originGeo, destGeo] = await Promise.all([
-      originGeoIn ? Promise.resolve(originGeoIn) : amapGeocode(originText!),
-      amapGeocode(destText),
-    ]);
+    // 起点：坐标直接可用；地名优先走统一解析（行政区 geocode / POI 就近同名），失败退回地理编码
+    let originGeo: string | null = originGeoIn;
+    if (!originGeo && originText) {
+      const r = await resolveAmapPlace(originText, {});
+      originGeo = r ? gcjStringOf(r.latitude, r.longitude) : await amapGeocode(originText);
+    }
+    // 参考点（用于目的地就近偏置）：显式起点坐标(WGS) → 原点 geocode(WGS) → 用户实时定位
+    let nearPoint: GeoPoint | undefined = originPoint;
+    if (!nearPoint && originGeo) {
+      const p = parseAmapLocation(originGeo);
+      if (p) {
+        const w = gcj02ToWgs84(p.latitude, p.longitude);
+        nearPoint = { latitude: w.latitude, longitude: w.longitude };
+      }
+    }
+    if (!nearPoint && input.originRef) nearPoint = input.originRef;
+
+    // 目的地：按主流规则（2026-12-15）——带参考点偏置的 POI 搜索，同名取最近；
+    // 旧实现只用 amapGeocode，「街心花园」会落到四川宜宾乡镇。
+    const destResolved = await resolveAmapPlace(destText, nearPoint ? { near: nearPoint } : {});
+    const destGeo = destResolved ? gcjStringOf(destResolved.latitude, destResolved.longitude) : await amapGeocode(destText);
     const destPoint = destGeo ? (parseAmapLocation(destGeo) ?? undefined) : undefined;
 
     if (originGeo && destGeo) {

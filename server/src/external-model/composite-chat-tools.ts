@@ -348,7 +348,9 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "alarm",
     description: "本应用本地闹钟的查询/创建/修改/取消/贪睡/停响。仅含本应用管理的记录，不含系统时钟 App 的全部闹钟。",
-    defaultAction: "list",
+    // action 键自 alarm_ 前缀化后这里漏同步，`spec.actions["list"]` 恒 undefined，
+    // 模型漏填 action 时兜底解析直接落空（composite-tool-invariants 第 3 条锁死）。
+    defaultAction: "alarm_list",
     actions: {
       alarm_list: {
         risk: "read_only", tool: "alarm.list",

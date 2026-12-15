@@ -222,12 +222,13 @@ test("新路由首句：原话直连一次 ai-search，Markdown 直出 + 编排�
   const body = res.json() as { state: string; say: string; cards: Array<{ type: string }> };
   assert.equal(body.state, "ai_ready");
   // 2026-12-14 用户定稿：只取 ai-search 内容、服务端用我们自己的格式重排渲染
-  //（分段标题保留、条目名裸链接、URL 不裸露）。会话层再把标题排成【】。
-  assert.ok(body.say.includes("【景点】"), `正文要有自渲染成稿分段，实际：${body.say}`);
+  //（分段标题保留为 Markdown 标题、条目名裸链接、URL 不裸露）。
+  // 2026-12-14 二次修：标题不再拍平成【】，交还客户端结构化正文渲染器（认 #{1,6}）。
+  assert.ok(body.say.includes("### 景点"), `正文要有自渲染成稿分段，实际：${body.say}`);
   assert.ok(body.say.includes("[西岛]("), "条目名是裸链接（URL 不裸露）");
   assert.ok(!body.say.includes("**[西岛]"), "外层加粗不复存在");
   assert.ok(body.say.includes("- 推荐理由："), "要点行统一为「- 标签：内容」");
-  assert.ok(body.say.includes("【总结】") && body.say.includes("两天玩西岛与蜈支洲岛"), "总结内容保留");
+  assert.ok(body.say.includes("### 总结") && body.say.includes("两天玩西岛与蜈支洲岛"), "总结内容保留");
   // 追问话术来自编排器（planStageBlock），会话层不写死。
   assert.ok(body.say.includes("交通和住宿要不要我一起看看"), `应带编排器追问，实际：${body.say}`);
   assert.ok(!body.say.includes("【飞猪实时热门】"), `不应有热榜文字转述，实际：${body.say}`);

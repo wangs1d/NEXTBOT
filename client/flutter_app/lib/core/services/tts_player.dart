@@ -15,9 +15,40 @@ import "../../features/chat/media_disk_cache.dart";
 const bool _kWindowsSkipBytesSource = true;
 
 /// 播放进度快照（position 实时更新；duration 就绪后非空）。
+///
+/// [seq]/[owner] 标识本次播放属于哪一代、哪个播放者（语音气泡传入自身
+/// token），消费方可据此过滤掉上一次/别家播放残留的进度事件。
 class TtsPlaybackProgress {
-  const TtsPlaybackProgress({required this.position, this.duration});
+  const TtsPlaybackProgress({
+    required this.position,
+    this.duration,
+    this.seq,
+    this.owner,
+  });
 
+  final Duration position;
+  final Duration? duration;
+  final int? seq;
+  final Object? owner;
+}
+
+/// 播放状态切换快照（开播 / 停止 / 被新播放顶替时广播）。
+///
+/// 语音消息气泡据此判断「当前播放者是不是我」：owner 相同的 playing=true
+/// 进入播放态；其余（playing=false 或 owner 不同）立即复位，杜绝切换语音时
+/// 旧气泡卡在「播放中」。
+class TtsPlaybackState {
+  const TtsPlaybackState({
+    required this.playing,
+    required this.seq,
+    this.owner,
+    this.position = Duration.zero,
+    this.duration,
+  });
+
+  final bool playing;
+  final int seq;
+  final Object? owner;
   final Duration position;
   final Duration? duration;
 }
@@ -57,14 +88,45 @@ class TtsPlayer {
   /// 会被永久丢弃（表现为「通话接通了但说话没反应」）。
   bool get isPlaying => _player != null;
 
-  /// 播放进度广播（今日简报悬浮窗波形进度等消费方）。
+  /// 播放进度广播（今日简报悬浮窗波形进度 / 语音气泡进度等消费方）。
   final StreamController<TtsPlaybackProgress> _progressController =
       StreamController<TtsPlaybackProgress>.broadcast();
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<Duration>? _durationSub;
   Duration? _lastDuration;
+  Duration _lastPosition = Duration.zero;
 
   Stream<TtsPlaybackProgress> get onProgress => _progressController.stream;
+
+  /// 播放状态切换广播（开播 / 停止 / 被顶替）。
+  final StreamController<TtsPlaybackState> _stateController =
+      StreamController<TtsPlaybackState>.broadcast();
+  Stream<TtsPlaybackState> get onPlaybackState => _stateController.stream;
+
+  /// 当前播放归属（最近一次成功开播传入的 owner；无播放为 null）。
+  Object? _owner;
+  Object? get currentOwner => _owner;
+
+  /// 当前播放代次（每次开播自增）。
+  int get currentSeq => _playSeq;
+
+  void _emitPlaybackState({
+    required bool playing,
+    int? seq,
+    Object? owner,
+    Duration position = Duration.zero,
+  }) {
+    if (_stateController.isClosed) return;
+    _stateController.add(
+      TtsPlaybackState(
+        playing: playing,
+        seq: seq ?? _playSeq,
+        owner: owner,
+        position: position,
+        duration: _lastDuration,
+      ),
+    );
+  }
 
   /// TTS 播放完成回调（正常播完 / 被 stop 都触发）
   final List<VoidCallback> _completionListeners = <VoidCallback>[];
@@ -121,18 +183,25 @@ class TtsPlayer {
   }
 
   /// 从字节数组播放 TTS
-  Future<bool> playFromBytes(Uint8List bytes, {String format = "mp3"}) async {
+  Future<bool> playFromBytes(
+    Uint8List bytes, {
+    String format = "mp3",
+    Object? owner,
+  }) async {
     if (bytes.isEmpty) {
       _fireCompletion();
       return false;
     }
+    // 先推进代次再停旧播放：旧播放器随后派发的 stopped 事件因 seq 过期被
+    // 忽略，不会误触发完成回调；旧气泡由 onPlaybackState 广播复位。
+    final int seq = ++_playSeq;
+    _owner = null;
     // 停掉旧播放
     await _disposeCurrent(silent: true);
 
     final AudioPlayer player = AudioPlayer();
     _player = player;
     _completionCompleter = Completer<void>();
-    final int seq = ++_playSeq;
 
     player.onPlayerComplete.listen((_) {
       unawaited(_handlePlaybackEnd(seq));
@@ -142,7 +211,13 @@ class TtsPlayer {
         unawaited(_handlePlaybackEnd(seq));
       }
     });
-    _attachProgressListeners(player);
+    _attachProgressListeners(player, seq, owner);
+
+    void markStarted() {
+      _owner = owner;
+      _emitPlaybackState(playing: true, seq: seq, owner: owner);
+      _fireStart();
+    }
 
     // Windows 上 BytesSource 会触发 native 层 0xc0000005 access violation
     // 直接走临时文件 + DeviceFileSource 绕过
@@ -155,7 +230,7 @@ class TtsPlayer {
         await f.writeAsBytes(bytes, flush: true);
         _tempFile = f;
         await player.play(DeviceFileSource(f.path));
-        _fireStart();
+        markStarted();
         return true;
       } catch (e) {
         debugPrint("[TtsPlayer] play failed: $e");
@@ -167,7 +242,7 @@ class TtsPlayer {
     try {
       // 非 Windows 平台优先 BytesSource
       await player.play(BytesSource(bytes, mimeType: "audio/mpeg"));
-      _fireStart();
+      markStarted();
       return true;
     } catch (e) {
       try {
@@ -178,7 +253,7 @@ class TtsPlayer {
         await f.writeAsBytes(bytes, flush: true);
         _tempFile = f;
         await player.play(DeviceFileSource(f.path));
-        _fireStart();
+        markStarted();
         return true;
       } catch (e2) {
         debugPrint("[TtsPlayer] play failed: $e2");
@@ -195,21 +270,23 @@ class TtsPlayer {
 
   /// 从 URL 拉流播放（用于语音消息气泡点击重播）。
   ///
-  /// [baseUrl] 服务端基础 URL（如 `http://127.0.0.1:3000`）；
-  /// [mediaUrl] 服务端返回的可访问路径（如 `/agent/voice/messages/.../xxx.mp3`）。
-  /// 拼接为完整 URL 后用 audioplayers 的 UrlSource 播放。
-  Future<bool> playFromUrl(String fullUrl) async {
+  /// [owner] 播放归属标识（语音气泡传自身 token），随进度/状态广播回传，
+  /// 便于多个气泡并排时只让当前播放者高亮、切换时旧气泡可靠复位。
+  Future<bool> playFromUrl(String fullUrl, {Object? owner}) async {
     if (fullUrl.isEmpty) {
       _fireCompletion();
       return false;
     }
+    // 先推进代次再停旧播放：旧播放器随后派发的 stopped 事件因 seq 过期被
+    // 忽略，不会误触发完成回调；旧气泡由 onPlaybackState 广播复位。
+    final int seq = ++_playSeq;
+    _owner = null;
     // 停掉旧播放
     await _disposeCurrent(silent: true);
 
     final AudioPlayer player = AudioPlayer();
     _player = player;
     _completionCompleter = Completer<void>();
-    final int seq = ++_playSeq;
 
     player.onPlayerComplete.listen((_) {
       unawaited(_handlePlaybackEnd(seq));
@@ -219,7 +296,7 @@ class TtsPlayer {
         unawaited(_handlePlaybackEnd(seq));
       }
     });
-    _attachProgressListeners(player);
+    _attachProgressListeners(player, seq, owner);
 
     try {
       // 播放器发不出 Authorization 头，URL 里带 ?token= 会让磁盘缓存键随 token
@@ -233,6 +310,8 @@ class TtsPlayer {
             ? DeviceFileSource(local.path)
             : UrlSource(resolved), // 兜底：磁盘层不可用时直连流播
       );
+      _owner = owner;
+      _emitPlaybackState(playing: true, seq: seq, owner: owner);
       _fireStart();
       return true;
     } catch (e) {
@@ -248,21 +327,34 @@ class TtsPlayer {
     _completionListeners.clear();
   }
 
-  /// 挂接 position/duration 监听 → onProgress 广播（悬浮窗波形进度）。
-  void _attachProgressListeners(AudioPlayer player) {
+  /// 挂接 position/duration 监听 → onProgress 广播（悬浮窗波形 / 气泡进度）。
+  void _attachProgressListeners(AudioPlayer player, int seq, Object? owner) {
     _lastDuration = null;
+    _lastPosition = Duration.zero;
     _positionSub = player.onPositionChanged.listen((Duration position) {
+      _lastPosition = position;
       if (_progressController.isClosed) return;
       _progressController.add(
-        TtsPlaybackProgress(position: position, duration: _lastDuration),
+        TtsPlaybackProgress(
+          position: position,
+          duration: _lastDuration,
+          seq: seq,
+          owner: owner,
+        ),
       );
     });
     _durationSub = player.onDurationChanged.listen((Duration duration) {
       if (duration <= Duration.zero) return;
       _lastDuration = duration;
       if (_progressController.isClosed) return;
+      // 用最近一次 position 而非归零：duration 迟到时不能让进度条跳回开头
       _progressController.add(
-        TtsPlaybackProgress(position: Duration.zero, duration: duration),
+        TtsPlaybackProgress(
+          position: _lastPosition,
+          duration: duration,
+          seq: seq,
+          owner: owner,
+        ),
       );
     });
   }
@@ -283,6 +375,7 @@ class TtsPlayer {
   }
 
   Future<void> _disposeCurrent({required bool silent}) async {
+    final bool wasActive = _player != null || _owner != null;
     await _positionSub?.cancel();
     await _durationSub?.cancel();
     _positionSub = null;
@@ -302,6 +395,10 @@ class TtsPlayer {
     _tempFile = null;
     if (f != null) {
       try { if (await f.exists()) await f.delete(); } catch (_) {}
+    }
+    _owner = null;
+    if (wasActive) {
+      _emitPlaybackState(playing: false, seq: _playSeq);
     }
     if (silent) {
       // 内部清理，不触发完成回调

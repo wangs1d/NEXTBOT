@@ -160,7 +160,47 @@ export function renderToolStatusLine(
   if (hasPrefix(tool, ["ride_hailing.book"])) {
     return to ? `我叫车去${to}` : null;
   }
-  if (hasPrefix(tool, ["travel_booking", "travel."])) {
+  if (hasPrefix(tool, ["travel_booking"])) {
+    if (from && to) return `我在看${from}到${to}的票`;
+    if (to) return `我在看去${to}的票`;
+    return null;
+  }
+  // 出行复合工具 / 专门导航（2026-12-15）：必须按 action 给状态，
+  // 不能掉进下面票务分支——此前 travel.navigate 命中 `travel.` 前缀被写成
+  // 「我在看从兴义到街心花园的票」，用户只是要导航。
+  if (tool === "travel" || tool === "travel.navigate") {
+    const bag =
+      input.options && typeof input.options === "object" && !Array.isArray(input.options)
+        ? ({ ...(input.options as Record<string, unknown>), ...input } as Record<string, unknown>)
+        : input;
+    const tto = pick(bag, PARAM_KEYS.to) ?? to;
+    const tfrom = pick(bag, PARAM_KEYS.from) ?? from;
+    const action =
+      tool === "travel.navigate"
+        ? "navigate"
+        : typeof input.action === "string"
+          ? input.action.trim().toLowerCase()
+          : "";
+    if (action === "navigate" || action === "route") {
+      if (!tto) return action === "navigate" ? "我在规划导航路线" : null;
+      return action === "navigate" ? `我在导航去${tto}` : `我在看从你这到${tto}多远`;
+    }
+    if (action === "plan") return tto ? `我在规划${tto}的行程` : "我在规划行程";
+    if (action === "depart") return tto ? `我在算去${tto}几点出门` : null;
+    if (action === "poi") return tto ? `我在找${tto}的景点和酒店` : null;
+    if (action === "destination") return tto ? `我在查${tto}的实用信息` : null;
+    if (action === "itinerary" || action === "edit" || action === "approve") return "我在整理你的行程";
+    if (action === "packing") return tto ? `我在整理去${tto}的行李清单` : "我在整理行李清单";
+    if (action === "pickup") return "我在安排接送";
+    if (action === "ticket" || action === "tickets") {
+      if (tfrom && tto) return `我在看${tfrom}到${tto}的票`;
+      if (tto) return `我在看去${tto}的票`;
+      return null;
+    }
+    return null;
+  }
+  // 旧细分技能名（legacy 工具面）里只有票务族继续用「看票」话术
+  if (/^travel\..*(ticket|booking|flight|train|hotel)/.test(tool)) {
     if (from && to) return `我在看${from}到${to}的票`;
     if (to) return `我在看去${to}的票`;
     return null;

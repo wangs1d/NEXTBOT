@@ -1801,15 +1801,18 @@ function planRouteOf(session: PlanSession): "ai" | "guide" {
   return process.env.TRAVEL_PLAN_ROUTE?.trim().toLowerCase() === "guide" ? "guide" : "ai";
 }
 
-/** ai-search 的 Markdown 去掉标题井号，其余（加粗/链接/列表）交给客户端渲染。 */
+/**
+ * ai-search 正文兜底清洗：只做换行归一，**保留 Markdown 标题层级**。
+ *
+ * 2026-12-14 修：此前把 `### 标题` 拍成 `【标题】` 纯文本——客户端的结构化正文
+ * 渲染器本来就认 `#{1,6}` 标题（StructuredAssistantMessageBody →
+ * content_summary_detail_formatter 的 markdownHeader 分支），拍平之后板块层级
+ * 消失、所有字号一个样，用户反馈的「明显没用自己的 Markdown 渲染结构化信息」
+ * 就是这一层造成的。井号交还给渲染器，服务端不再代客户端决定排版。
+ */
 function sanitizeAiMarkdown(md: string): string {
   return md
-    .split(/\r?\n/)
-    .map((line) => {
-      const h = /^#{1,6}\s*(.+)$/.exec(line.trim());
-      return h ? `【${h[1]!.trim()}】` : line;
-    })
-    .join("\n")
+    .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -1881,7 +1884,7 @@ function planExtrasIntent(text: string): {
 /** 景点段装配：ai-search 点名优先（理由 + 飞猪链接），同城热榜补主图与门票价。 */
 /**
  * 景点段卡片装配（已冻结，2026-12-13 用户定稿）：新路由不再出本地装配的景点卡，
- * 景点探索完全由飞猪 Search 完成、纯文字转述（buildPlanViewsText）。本函数保留
+ * 景点探索完全由飞猪 Search 完成、纯文字转述（composePlanViewsText）。本函数保留
  * 给旧路由（guide）能力，先不做。
  */
 async function buildPlanViews(session: PlanSession): Promise<PlanSessionViewItem[]> {
@@ -1928,12 +1931,29 @@ async function buildPlanViews(session: PlanSession): Promise<PlanSessionViewItem
  * 城市级榜单直接转文字清单（榜单序 + 门票实价），AI 点名候选排前。价格口径
  * 如实标注（飞猪在售价，套票/联票以下单页为准），不编条目。热榜取不到返回
  * 空串（ai-search 正文仍可独立成稿）。
+ *
+ * C（2026-12-14 提速）：拆成「取热榜」与「成文」两步——取热榜只依赖城市，
+ * 可与 ai-search 并行出网（见 startPlanTurn）。
  */
-async function buildPlanViewsText(session: PlanSession): Promise<string> {
-  const city = session.destination?.trim();
-  if (!city) return "";
-  const hot = await lookupFlyaiHotAttractions(city, 12);
-  const picks = session.aiPlan?.attractions ?? [];
+
+/**
+ * C（2026-12-14 提速）：热榜查询独立出来，供与 ai-search 并行出网。
+ *
+ * 这一段只依赖城市，与 ai-search 的成稿无任何数据依赖（ai-search 的候选只
+ * 影响**排序与推荐理由**）。原先 startPlanTurn 先 `await` 20s 成稿、再
+ * `await` 热榜，白等一次往返；并行后总耗时从「成稿 + 热榜」降到
+ * 「max(成稿, 热榜)」，每轮省 2~4s——用户少等一点，打断就少一次。
+ */
+async function fetchPlanHotAttractions(city: string): Promise<FlyaiHotAttraction[]> {
+  return lookupFlyaiHotAttractions(city, 12);
+}
+
+/** 热榜 + ai-search 候选 → 文本转述（纯函数，便于并行后单独调用）。 */
+function composePlanViewsText(
+  hot: FlyaiHotAttraction[],
+  aiPlan: AiTravelPlan | null | undefined,
+): string {
+  const picks = aiPlan?.attractions ?? [];
   const used = new Set<number>();
   const lines: string[] = [];
   const pushText = (h: FlyaiHotAttraction | null, pick?: AiTravelPick): void => {
@@ -2085,6 +2105,16 @@ async function startPlanTurn(
 ): Promise<PlanSessionTurn | null> {
   const city = session.destination?.trim();
   if (!city) return null;
+  // C（2026-12-14 提速）：热榜只依赖城市，先起请求，与 ai-search 并行出网。
+  // 原本「先等 20s 成稿、再等热榜」是白等一次往返；这里拿回两份再拼，
+  // 成稿仍按它解析出的候选给热榜排序，语义不变。
+  const hotPromise = fetchPlanHotAttractions(city).catch((err: unknown) => {
+    console.warn(
+      "[travel-plan-session] 热榜并行查询失败，正文只出成稿:",
+      err instanceof Error ? err.message : err,
+    );
+    return [] as FlyaiHotAttraction[];
+  });
   // 没拿到就下一轮再试（同会话内命中缓存的失败结果，不会重复出网）
   if (!session.aiPlan) {
     session.aiPlan = await lookupAiTravelAdvice(
@@ -2092,7 +2122,7 @@ async function startPlanTurn(
         `请按景点、酒店、航班分段给建议，每个都写一句推荐理由。`,
     );
   }
-  const hotText = await buildPlanViewsText(session);
+  const hotText = composePlanViewsText(await hotPromise, session.aiPlan);
   const md = session.aiPlan ? sanitizeAiMarkdown(session.aiPlan.markdown) : "";
   if (!md && !hotText) return null;
   const days = effectiveDays(session);

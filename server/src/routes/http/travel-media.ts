@@ -115,7 +115,7 @@ export function registerTravelMediaRoutes(
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
     const { name, type, destination, latitude, longitude, ...img } = parsed.data;
-    const result = travelMediaStore.addImage(
+    const result = await travelMediaStore.addImage(
       type,
       name,
       img,

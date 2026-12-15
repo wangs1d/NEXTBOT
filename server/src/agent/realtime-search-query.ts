@@ -15,6 +15,8 @@
  * 前置检索门禁按「searchQuery 非空」确定性执行，与模型输出无关。
  */
 
+import { sanitizeDestination } from "../utils/place-name.js";
+
 /** 剥离后不应作为搜索实体的词：代词/疑问/时间/泛话题/口语/角色称谓/高频动词。 */
 const ENTITY_STOPWORDS: string[] = [
   // 人称代词与角色称谓（指代词，不是实体本身）
@@ -454,12 +456,19 @@ function sniffTravelDestination(text: string): string | undefined {
   const cleaned = (text ?? "")
     .replace(/([一二两三四五六七八九十\d]+)\s*个?\s*(?:天|日|夜|个?星期|周)[两一二三四五六七八九十\d]*夜?/g, " ")
     .replace(/晚|夜/g, " ")
-    .replace(TRAVEL_COMMAND_RE, " ");
+    .replace(TRAVEL_COMMAND_RE, " ")
+    // 人称/请求词先剥掉（2026-12-14）：6 字切片会把「用户从贵州兴义出发」切成
+    // 「用户从贵州兴」——既不是地名又看着像地名，直接污染共用 POI 库。
+    // 剥掉开头后，「从贵州兴义出发」切出「从贵州兴义」→ 去连接词得「贵州兴义」。
+    .replace(/^\s*(?:用户|我们|我想|我要|帮我|帮忙|请问|麻烦|你好|大家好|对方|他|她)+/, " ");
   const cjk = [...cleaned.matchAll(/[\u4e00-\u9fff]{2,6}/g)]
     .map((m) => m[0])
     // 连接词粘在开头（「从成都出发」里的「从成都」）时剥掉；剩余不足 2 字不剥，
     // 免得「从江」「自贡」这类真地名被削成单字。
-    .map((run) => (/^[从自在]/.test(run) && run.length > 2 ? run.slice(1) : run));
+    .map((run) => (/^[从自在]/.test(run) && run.length > 2 ? run.slice(1) : run))
+    // 兜底闸：清洗后仍不像地名的候选直接丢（宁可没有目的地，也不写脏库）
+    .map((run) => sanitizeDestination(run))
+    .filter((run): run is string => Boolean(run));
   if (cjk.length > 0) {
     // 全是出发地提及时退回首个候选（宁可给个次优目的地，也不能没有目的地）
     return cjk.find((run) => !isDepartureMention(text, run)) ?? cjk[0];

@@ -447,7 +447,8 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
             subject: "NEXTBOT 内测申请已通过",
             body: [
               "您的 NEXTBOT 内测申请已通过，开始使用：",
-              "1. 安装 NEXTBOT 应用（安装包在内测微信群内发布，官网首页扫码添加微信、备注「内测」进群）",
+              "提示：安装包（APK）通过微信群发放，官网首页扫码加微信（备注「内测」）进群领取。",
+              "1. 安装 NEXTBOT 应用",
               "2. 打开应用，点「立即登录」",
               `3. 用本邮箱（${email}）登录即可开始使用`,
               "",
@@ -464,9 +465,10 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
               `</td></tr>` +
               `<tr><td style="padding:28px 34px 10px;">` +
               `<h2 style="margin:0 0 10px;font-size:20px;color:#111111;">您的内测申请已通过</h2>` +
+              `<p style="margin:0 0 12px;padding:10px 14px;background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;font-size:13px;line-height:1.7;color:#9a3412;">📌 内测安装包（APK）加微信领取：官网首页扫码备注「内测」进群。</p>` +
               `<p style="margin:0;font-size:14px;line-height:1.8;color:#555555;">开始使用：</p>` +
               `<p style="margin:6px 0 0;font-size:14px;line-height:1.9;color:#555555;">` +
-              `<b>1</b>. 安装 NEXTBOT 应用（安装包在内测微信群内发布，官网首页扫码添加微信、备注「内测」进群）<br>` +
+              `<b>1</b>. 安装 NEXTBOT 应用<br>` +
               `<b>2</b>. 打开应用，点「立即登录」<br>` +
               `<b>3</b>. 用本邮箱（${esc(email)}）登录即可开始使用</p>` +
               `</td></tr>` +
@@ -709,6 +711,9 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
       if (la >= now - 7 * DAY_MS) active7d++;
       if (la >= now - 30 * DAY_MS) active30d++;
     }
+    // 在线口径与在场服务一致：WS 有连接，或原生后台心跳仍在有效期内即算在线。
+    // 未装配在场服务（单测/精简启动）时统一按离线展示，不影响其余字段。
+    const presence = deps.proactivityPresence;
     const users = accounts
       .map((a) => ({
         userId: a.userId,
@@ -718,12 +723,14 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
         disabled: Boolean(a.disabled),
         createdAt: a.createdAt,
         lastActiveAt: a.lastActiveAt ?? null,
+        online: presence?.isOnline(a.userId, now) ?? false,
       }))
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return {
       ok: true,
       stats: {
         total: users.length,
+        online: users.filter((u) => u.online).length,
         disabled: users.filter((u) => u.disabled).length,
         newToday,
         new7d,

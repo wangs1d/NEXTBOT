@@ -7,6 +7,7 @@
 //     收回 runtime 切统一 API 服务时改 "platform"，客户端下次启动读到即切换，必要时同步
 //     抬 minVersion 强制淘汰旧版。版本推送 / 强制升级 / 业务形态切换全在这一个接口完成。
 //   - 环境变量 CLIENT_MANIFEST_* 可逐字段覆盖文件值（部署期不改文件的临时调整）。
+import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -19,6 +20,13 @@ export type ClientPatchDto = {
   baseSize: number;
 };
 
+/** 按 ABI 分发的包变体：键为 ABI 名（arm64-v8a / armeabi-v7a ...） */
+export type ClientAbiVariantDto = {
+  url: string;
+  sha256: string;
+  patches: Record<string, ClientPatchDto>;
+};
+
 type ClientManifestDto = {
   latest: string;
   minVersion: string;
@@ -29,6 +37,8 @@ type ClientManifestDto = {
   sha256: string;
   /** 差量补丁表（无键 = 该版本只能全量下载） */
   patches: Record<string, ClientPatchDto>;
+  /** 按 ABI 分发的包变体（可选）；老客户端读不到该字段，行为不变 */
+  variants: Record<string, ClientAbiVariantDto>;
 };
 
 /** 内置兜底（config/client-manifest.json 缺失/损坏时使用），与当前客户端版本对齐 */
@@ -40,6 +50,7 @@ const DEFAULT_MANIFEST: ClientManifestDto = {
   channel: "byok",
   sha256: "",
   patches: {},
+  variants: {},
 };
 
 const ENV_BY_FIELD = {
@@ -74,6 +85,23 @@ function normalizePatches(raw: unknown): Record<string, ClientPatchDto> {
   return out;
 }
 
+/** ABI 变体清洗：只保留有下载地址的变体，url 缺失的无法下载必须丢弃 */
+function normalizeVariants(raw: unknown): Record<string, ClientAbiVariantDto> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, ClientAbiVariantDto> = {};
+  for (const [abi, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const v = value as Partial<ClientAbiVariantDto>;
+    if (typeof v.url !== "string" || v.url.length === 0) continue;
+    out[abi.trim()] = {
+      url: v.url,
+      sha256: typeof v.sha256 === "string" ? v.sha256 : "",
+      patches: normalizePatches(v.patches),
+    };
+  }
+  return out;
+}
+
 /** 按账号灰度发版：名单（邮箱，大小写不敏感）+ 名单外看到的版本号 */
 function readTargeting(file: Partial<ClientManifestDto>): {
   accounts: string[];
@@ -93,6 +121,64 @@ function readTargeting(file: Partial<ClientManifestDto>): {
 }
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
+
+/**
+ * CDN URL 鉴权（阿里云 CDN TypeA）：给下发到加速域名的下载地址动态签名。
+ *
+ * 背景：APK 全量包的直链（164MB）是公开可下载的，云机房爬虫/检测引擎批量
+ * 拉包直接把 OSS 外网流出费用刷起来。加速域名 dl.nextbot.top 开启 CDN
+ * URL 鉴权后，裸链接一律 403；本函数在 manifest 接口返回时按 TypeA 规则
+ * 现签现发，客户端零改动（它只是 GET manifest.url）。
+ *
+ * TypeA 规则（与 CDN「鉴权方式A」文档一致）：
+ *   sstring = URI-Timestamp-rand-uid-PrivateKey
+ *   md5hash = md5(sstring)
+ *   url     = original?auth_key=Timestamp-rand-uid-md5hash
+ * uid 恒为 0。有效时长由 CDN 侧 auth_delta（86400s）控制，签发时间戳在
+ * (timestamp, timestamp+delta) 区间内有效。
+ *
+ * 环境变量（不配则完全关闭签名，行为与改动前一致）：
+ *   CDN_URL_AUTH_HOST  — 需要签名的域名，默认 dl.nextbot.top
+ *   CDN_URL_AUTH_KEY1  — 主 KEY（对应 CDN 控制台主 KEY）
+ *   CDN_URL_AUTH_KEY2  — 备 KEY
+ */
+const CDN_AUTH_HOST = process.env.CDN_URL_AUTH_HOST?.trim() || "dl.nextbot.top";
+
+function cdnSignUrl(raw: string, key: string): string {
+  const url = new URL(raw);
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const rand = randomBytes(8).toString("hex");
+  const sstring = `${url.pathname}-${timestamp}-${rand}-0-${key}`;
+  const md5hash = createHash("md5").update(sstring).digest("hex");
+  url.searchParams.set("auth_key", `${timestamp}-${rand}-0-${md5hash}`);
+  return url.toString();
+}
+
+function isCdnAuthUrl(raw: string): boolean {
+  try {
+    return new URL(raw).hostname === CDN_AUTH_HOST;
+  } catch {
+    return false;
+  }
+}
+
+/** 原地签名 manifest 内所有命中鉴权域名的下载地址（主 KEY 失效用备 KEY 兜底）。 */
+function signManifestUrls(manifest: ClientManifestDto): void {
+  const key = process.env.CDN_URL_AUTH_KEY1?.trim()
+    || process.env.CDN_URL_AUTH_KEY2?.trim()
+    || "";
+  if (!key) return;
+  if (isCdnAuthUrl(manifest.url)) manifest.url = cdnSignUrl(manifest.url, key);
+  for (const patch of Object.values(manifest.patches)) {
+    if (isCdnAuthUrl(patch.url)) patch.url = cdnSignUrl(patch.url, key);
+  }
+  for (const variant of Object.values(manifest.variants)) {
+    if (isCdnAuthUrl(variant.url)) variant.url = cdnSignUrl(variant.url, key);
+    for (const patch of Object.values(variant.patches)) {
+      if (isCdnAuthUrl(patch.url)) patch.url = cdnSignUrl(patch.url, key);
+    }
+  }
+}
 
 export async function readClientManifest(
   edition: string | null = null,
@@ -123,7 +209,11 @@ export async function readClientManifest(
   } catch {
     // 文件缺失/损坏：回退内置兜底。接口必须始终可用，客户端启动检查强依赖它。
   }
-  const merged: ClientManifestDto = { ...DEFAULT_MANIFEST, patches: {} };
+  const merged: ClientManifestDto = {
+    ...DEFAULT_MANIFEST,
+    patches: {},
+    variants: {},
+  };
   for (const field of Object.keys(ENV_BY_FIELD) as (keyof typeof ENV_BY_FIELD)[]) {
     const fromFile = file[field];
     if (typeof fromFile === "string") merged[field] = fromFile;
@@ -131,6 +221,9 @@ export async function readClientManifest(
     if (fromEnv && fromEnv.length > 0) merged[field] = fromEnv;
   }
   merged.patches = normalizePatches(file.patches);
+  merged.variants = normalizeVariants(
+    (file as { variants?: unknown }).variants,
+  );
   // 按账号灰度发版（2026-12-13）：targetAccounts 非空时，名单内账号看完整
   // 清单（latest = 文件里的 latest）；名单外与匿名请求看到 defaultLatest 且
   // 不带补丁表——版本号不大于本地就不会弹更新，等于对名单外用户隐藏本次
@@ -143,8 +236,10 @@ export async function readClientManifest(
     if (!targeted) {
       if (defaultLatest.length > 0) merged.latest = defaultLatest;
       merged.patches = {};
+      merged.variants = {}; // 名单外账号不得看到分包地址，与补丁表一并隐藏
     }
   }
+  signManifestUrls(merged);
   return merged;
 }
 

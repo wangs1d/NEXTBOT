@@ -106,6 +106,7 @@ import "mobile_ui/mobile_agent_home_page.dart";
 import "features/chat/agent_profile_page.dart";
 import "features/chat/agent_home_page.dart";
 import "features/chat/chat_page.dart";
+import "features/chat/ride_map_3d_view.dart" show RideMapPrewarm;
 // v2 统一渲染信封（P4，2026-11-10 桌面端接入）：done 载荷抽信封块序列，
 // 与手机端 mobile_chat_controller 同一入口、同一挂载规则。
 import "features/chat/render_envelope_dispatcher.dart" show extractEnvelopeBlocks;
@@ -397,6 +398,11 @@ Future<void> _warmMobileBootServices() async {
   } catch (e) {
     debugPrint("[BootWarm] matte ensure ignored: $e");
   }
+
+  // 卡片地图预热（2026-12-15）：聊天里第一张导航/叫车卡的地图像素不用
+  // 现场下 ~1MB 高德 SDK——启动期就把 picker.html + SDK 拉进 WebView 缓存。
+  // 纯后台（不挂 UI），失败静默；仅在移动端生效。
+  RideMapPrewarm.warm();
 }
 
 /// 全局错误兜底：把 Dart/Flutter 侧所有致命错误写入本地日志文件。

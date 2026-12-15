@@ -434,6 +434,12 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
   int _cur = 0;
   bool _mapOpen = false;
 
+  /// 跨端进度还没落地（2026-12-15 修「进页图片先闪一下再跳」）：
+  /// 此前首帧固定画 Day1 第 1 站，进度接口 100~400ms 后才把画面切到
+  /// 「上次所在的天/站」，观感就是大图闪一下再跳走。现在进度落地（或
+  /// 900ms 超时）之前先不画站点，首帧即最终位置。
+  bool _progressPending = false;
+
   // 实时信号（Agent 侧感知，页面只被动呈现；设计稿 PA_TRAVEL_SIGNAL 薄版）
   String? _signalEvent; // rain | behind | null
   String? _signalMood;
@@ -459,7 +465,8 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
     // 渲染端统一走 CachedMediaImage：首次进入边下边看，再次进入秒开。
     _warmPlanImages(_plan);
     if (_hasPlanId) {
-      // 进度恢复（跨端共享「已走/当前站」）
+      // 进度恢复（跨端共享「已走/当前站」）：先把首帧压住，等进度落地再画
+      _progressPending = true;
       unawaited(_restoreProgress());
       // 卡片载荷可能缺 anchor/pois 等新字段 → 从仓库补拉一次
       unawaited(_refreshFromStore());
@@ -584,27 +591,55 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
     });
   }
 
+  /// 进度恢复（跨端共享「已走/当前站」）。
+  ///
+  /// 2026-12-15：改为「首帧前落地」——进页时先不画站点，等这里回来再一次画到
+  /// 正确位置。此前先画 Day1 第 1 站、200ms 后再切到上次所在的天/站，用户看到
+  /// 的就是大图闪一下再跳。900ms 没回来就放弃等待（按 Day1 画，绝不长时间空屏）。
   Future<void> _restoreProgress() async {
     try {
       final http.Response resp = await NbHttp.get(Uri.parse(
               "${ApiConfig.httpBase}/travel/plans/${_plan.planId}/progress"))
-          .timeout(_httpTimeout);
+          .timeout(const Duration(milliseconds: 900));
       if (resp.statusCode != 200 || !mounted) return;
       final Object? decoded = jsonDecode(resp.body);
       final Object? raw = decoded is Map ? decoded["progress"] : null;
       if (raw is Map<String, dynamic>) {
         final int day = (raw["day"] as num?)?.toInt() ?? 0;
         final int stop = (raw["stop"] as num?)?.toInt() ?? 0;
-        if (day < _days.length && stop < _days[day].stops.length) {
+        if (day >= 0 && day < _days.length && stop >= 0 && stop < _days[day].stops.length) {
           setState(() {
             _day = day;
             _cur = stop;
           });
+          // 逐站横滑的 PageController 必须跟着走，否则「底部当前站」与
+          // 大图会各说各话（此前恢复后仍停在当天第 1 站）。
+          _syncPager();
         }
       }
     } catch (_) {
-      // 恢复失败从 Day 1 开始
+      // 恢复失败/超时：从 Day 1 开始
+    } finally {
+      if (mounted && _progressPending) {
+        setState(() => _progressPending = false);
+      }
     }
+  }
+
+  /// 把逐站横滑控件对齐到当前站（状态改了而 PageView 还在旧页时用）。
+  /// 进页恢复用 jump（不做跨页滑动动画），用户切站仍由 _setStop 负责。
+  void _syncPager({bool animate = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_stopPager.hasClients) return;
+      final int target = _safeCur;
+      if ((_stopPager.page?.round() ?? -1) == target) return;
+      if (animate) {
+        _stopPager.animateToPage(target,
+            duration: const Duration(milliseconds: 320), curve: Curves.easeOutCubic);
+      } else {
+        _stopPager.jumpToPage(target);
+      }
+    });
   }
 
   // ── 行程数据热更新（编辑/加回备选后整体重适配） ─────────────────
@@ -620,6 +655,8 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
       if (_cur >= stops.length) _cur = 0;
     });
     _warmPlanImages(updated);
+    // 重适配后站点集合可能变了（编辑/加回备选）→ 横滑页对齐，别让大图停在旧序号
+    _syncPager();
   }
 
   Future<void> _refreshFromStore() async {
@@ -767,9 +804,11 @@ class _TravelPlanMobilePageState extends State<TravelPlanMobilePage> {
             // ══ 主视图（一屏一站） ══
             SafeArea(
               bottom: false,
-              child: empty
-                  ? const _EmptyView()
-                  : Column(
+              child: _progressPending
+                  ? const _RestoringHold()
+                  : empty
+                      ? const _EmptyView()
+                      : Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: <Widget>[
                         _TopBar(
@@ -1545,6 +1584,24 @@ class _GhostButton extends StatelessWidget {
 // ═══════════════════════════════════════════════════════════════════
 // 空态
 // ═══════════════════════════════════════════════════════════════════
+
+/// 进度恢复期间的短暂占位（通常只有一二百毫秒，最短一次路由转场就能盖住）。
+///
+/// 2026-12-15：不再「先画 Day1 第 1 站、再跳到上次所在位置」——那会让大图
+/// 闪一下再跳。这里只留同色底 + 一行极淡的提示，站点一旦确定同帧画出来。
+class _RestoringHold extends StatelessWidget {
+  const _RestoringHold();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Center(
+      child: Text(
+        "正在恢复行程…",
+        style: TextStyle(fontSize: 11.5, color: _T.t3),
+      ),
+    );
+  }
+}
 
 class _EmptyView extends StatelessWidget {
   const _EmptyView();
@@ -2423,13 +2480,19 @@ class _TravelMap3dWebViewState extends State<_TravelMap3dWebView> {
     }
   }
 
-  /// 原生侧天/站变化 → 页面同步（showDay 会重置到首站，随后 focusStop 纠正）
+  /// 原生侧天/站变化 → 页面同步。
+  ///
+  /// 优先走页面的 `sync(day, cur)`（一次设到位、目标态没变就不重绘）；
+  /// 页面还是旧版（无 sync）时回落 showDay + focusStop —— 那套会先把
+  /// 当前站重置到首站再纠正，高亮/取景会多跳一次。
   void _syncView() {
     final WebViewController? web = _web;
     if (web == null || !_ready) return;
     unawaited(web.runJavaScript(
-      "window.__travelPanel && window.__travelPanel.showDay(${widget.day});"
-      "window.__travelPanel && window.__travelPanel.focusStop(${widget.cur});",
+      "window.__travelPanel && (window.__travelPanel.sync"
+      " ? window.__travelPanel.sync(${widget.day}, ${widget.cur})"
+      " : (window.__travelPanel.showDay(${widget.day}),"
+      " window.__travelPanel.focusStop(${widget.cur})));",
     ));
   }
 

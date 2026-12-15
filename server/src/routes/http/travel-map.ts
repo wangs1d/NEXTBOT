@@ -16,7 +16,7 @@ import { poiCache as poiCacheStore } from "../../skills/travel-planning/poi-cach
 import { travelPlanStore } from "../../skills/travel-planning/travel-plan-store.js";
 import { getTravelSourceHealth } from "../../skills/travel-planning/source-health-check.js";
 import { travelMemoir } from "../../services/travel-memoir-service.js";
-import { amapRouteGeometry } from "../../services/route-duration-service.js";
+import { amapRouteGeometry, type AmapRouteStep } from "../../services/route-duration-service.js";
 
 /**
  * 行程规划浏览器页面路由（「行程卡 → 进入界面」链路）。
@@ -146,6 +146,8 @@ interface RouteLegResult {
   source: "amap" | "osrm";
   /** GeoJSON LineString 坐标：[lng, lat] */
   coordinates: Array<[number, number]>;
+  /** 高德逐段引导（转向/道路/段长）：仅高德来源有；页内真实导航顶部引导用 */
+  steps?: AmapRouteStep[];
 }
 
 /** OSRM URL 里的 profile 段名（自定义实例的路径约定，与业务 mode 名不同） */
@@ -290,23 +292,31 @@ async function fetchAmapRouteLeg(
     durationMin: g.durationMin,
     source: "amap",
     coordinates: g.coordinates,
+    ...(g.steps.length ? { steps: g.steps } : {}),
   };
 }
 
-/** 单段真实路网几何（失败返回 null，由调用方决定降级） */
+/**
+ * 单段真实路网几何（失败返回 null，由调用方决定降级）。
+ * wantSteps：页内真实导航请求逐段引导；命中缓存但缺 steps 的高德旧缓存会补拉一次
+ * （2026-12-15 消除「旧缓存没有转向引导」的降级）。
+ */
 async function fetchRouteLeg(
   from: RouteLatLng,
   to: RouteLatLng,
   profile: RouteProfile,
+  wantSteps = false,
 ): Promise<Omit<RouteLegResult, "index"> | null> {
   const key = `${profile}|${from.lat.toFixed(4)},${from.lng.toFixed(4)}|${to.lat.toFixed(4)},${to.lng.toFixed(4)}`;
   const now = Date.now();
+  const lacksSteps = (leg: Omit<RouteLegResult, "index">): boolean =>
+    wantSteps && leg.source === "amap" && !(leg.steps && leg.steps.length);
   const hit = ROUTE_LEG_CACHE.get(key);
-  if (hit && now - hit.at < ROUTE_CACHE_TTL_MS) return hit.leg;
+  if (hit && now - hit.at < ROUTE_CACHE_TTL_MS && !lacksSteps(hit.leg)) return hit.leg;
 
   // 磁盘新鲜命中 → 直接回（重开行程/重启进程不再打外网）
   const disk = readRouteDisk(key);
-  if (disk && now - disk.at < ROUTE_DISK_TTL_MS) {
+  if (disk && now - disk.at < ROUTE_DISK_TTL_MS && !lacksSteps(disk.leg)) {
     ROUTE_LEG_CACHE.set(key, { at: now, leg: disk.leg });
     return disk.leg;
   }
@@ -541,13 +551,14 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
    * 降级直线（不静默丢段）。服务不可达时返回 ok:false + 空 legs。
    */
   app.get("/travel-route", async (req, reply) => {
-    const q = req.query as { stops?: string; profile?: string };
+    const q = req.query as { stops?: string; profile?: string; steps?: string };
     const stops = parseRouteStops(q.stops ?? "");
     if (stops.length < 2) {
       return reply.code(400).send({ error: "need at least 2 stops (lat,lng;lat,lng)" });
     }
     const forced: RouteProfile | null =
       q.profile === "walk" || q.profile === "bike" || q.profile === "drive" ? q.profile : null;
+    const wantSteps = q.steps === "1";
 
     const pairs = stops.slice(0, -1).map((from, i) => ({
       from,
@@ -556,7 +567,7 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
     }));
 
     const legs = await routeMapLimit(pairs, 3, async (p, i) => {
-      const leg = await fetchRouteLeg(p.from, p.to, p.profile);
+      const leg = await fetchRouteLeg(p.from, p.to, p.profile, wantSteps);
       return leg ? { index: i, ...leg } : null;
     });
     const resolved = legs.filter((l): l is RouteLegResult => l !== null);
@@ -810,7 +821,7 @@ async function geocodeStationName(name: string): Promise<StationCoord | null> {
 // POI 实况补全：地点实拍照片。
 //
 // 数据源：媒体库（飞猪官图 curated 优先）；媒体库无图时触发一次兜底补图
-// （国内高德实拍 / 国外 Wikimedia，服务内含 24h 失败节流）。
+// （飞猪官图 / 国内高德实拍，服务内含 24h 失败节流）。
 // 2026-12-11：图片搜索端口与旅游链路解耦，端口只服务日常 search_images 工具。
 // 2026-12-10：按要求下线 OSM Overpass 电话/官网/营业时间补全（公共镜像对本机
 // IP 永久封禁、其余镜像 500/超时，实测已不可用）。各源独立容错，服务端内存
@@ -868,7 +879,7 @@ function savePoiCacheDisk(): void {
 /**
  * 2026-12-11：POI 详情页配图不用图搜端口（用户定调：端口只服务日常
  * search_images 工具）。主源 = 媒体库里的飞猪官图（curated 优先），
- * 媒体库无图时才触发一次兜底补图（国内高德实拍 / 国外 Wikimedia，
+ * 媒体库无图时才触发一次兜底补图（飞猪官图 / 国内高德实拍，
  * 带 24h 失败节流）。
  */
 export function registerPoiDetailsRoute(

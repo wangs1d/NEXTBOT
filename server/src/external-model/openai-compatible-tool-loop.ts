@@ -469,6 +469,27 @@ function resolveBaseToolExecutionTimeoutMs(registryToolName: string): number {
     );
     return Number.isFinite(travelMs) && travelMs > 0 ? travelMs : 120_000;
   }
+  // travel 是复合工具（plan/route/depart/navigate/…，2026-12-15）：复合后无法按
+  // action 区分预算（同 shopping.compare 口径），统一取规划档——plan 冷启动实测
+  // 20~57s，30s 默认档会把行程规划腰斩成「规划未完成」。其余动作内部各有自己的
+  // fetch/计算超时，拿到大预算不会真的等满。
+  if (registryToolName === "travel") {
+    const travelMs = Number.parseInt(
+      process.env.TOOL_TIMEOUT_TRAVEL_PLAN_MS ?? "120000",
+      10,
+    );
+    return Math.max(defaultMs, Number.isFinite(travelMs) && travelMs > 0 ? travelMs : 120_000);
+  }
+  // travel.navigate（专门导航，2026-12-15）：起点缺省时要现拉客户端 GPS（协调器
+  // 12s 上限），再串地理编码 + 路网规划（各 3~8s）。30s 默认档在「冷 GPS + 慢路网」
+  // 组合下会被腰斩成「导航失败」，而导航是时点性刚需，失败等于用户白等一轮。
+  if (registryToolName === "travel.navigate") {
+    const navMs = Number.parseInt(
+      process.env.TOOL_TIMEOUT_TRAVEL_NAV_MS ?? "60000",
+      10,
+    );
+    return Math.max(defaultMs, Number.isFinite(navMs) && navMs > 0 ? navMs : 60_000);
+  }
   // 按工具类别分级超时：快工具给短超时，防止上游慢响应把整个 turn 卡到 30s
   const classTimeouts: Record<string, number> = {
     // 天气 15s（2026-10-08 定位修复）：按需定位改为真等客户端 GPS（协调器 12s 超时），
@@ -725,10 +746,13 @@ function buildToolFailureReminder(toolName: string, content: string): string {
   // JSON 文本），解析失败再退回正则。此前纯正则抠 error 字符串，转义字符会截断匹配。
   let errSnippet = "";
   let errorCode = "";
+  let resultAction = "";
   try {
     const parsed = JSON.parse(content) as Record<string, unknown>;
     if (typeof parsed?.error === "string") errSnippet = parsed.error;
     if (typeof parsed?.errorCode === "string") errorCode = parsed.errorCode;
+    // 复合工具（travel）的失败回执带 action：区分「行程规划失败」与其它动作失败
+    if (typeof parsed?.action === "string") resultAction = parsed.action;
   } catch {
     const errMatch = content.match(/"error"\s*:\s*"([^"]+)"/);
     if (errMatch) errSnippet = errMatch[1];
@@ -744,7 +768,7 @@ function buildToolFailureReminder(toolName: string, content: string): string {
   // 也不在 HONEST_FAILURE_TOOLS，此前返回空提示——模型收到裸失败后自行手写逐日
   // 行程（markdown 原文直穿气泡：未经形态路由所以既没有卡片也没有地图），行程卡
   // 整轮缺席。此处明确禁止手写，要求如实报「规划未完成」并给出可重试的下一步。
-  if (toolName === "travel.plan-itinerary") {
+  if (toolName === "travel.plan-itinerary" || (toolName === "travel" && resultAction === "plan")) {
     return (
       codeTag +
       "[失败恢复] 本轮行程规划未完成（超时或数据源不可用）。禁止手写或凭记忆编造逐日行程清单、预算表——" +

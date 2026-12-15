@@ -9,6 +9,7 @@
  */
 
 import { travelPoiDb, type DbPoiRow } from './travel-poi-db.js';
+import { sanitizeDestination } from '../../utils/place-name.js';
 
 /** POI 缓存 TTL：过期条目仍可用（stale-while-revalidate），由服务层触发后台刷新。
  *  可用环境变量 POI_CACHE_TTL_MS 覆盖（默认 7 天）。 */
@@ -156,11 +157,13 @@ export class POICacheManager {
     data: CacheEntry['data'],
     center: CacheEntry['center']
   ): CacheEntry {
-    const key = this.normalizeKey(destination);
+    // 落库前清洗目的地：清洗结果与 normalizeKey 同源，避免 key 和 destination 列打架
+    const cleanDest = sanitizeDestination(destination) ?? destination;
+    const key = this.normalizeKey(cleanDest);
     const now = new Date().toISOString();
 
     const entry: CacheEntry = {
-      destination,
+      destination: cleanDest,
       queryKey: key,
       data,
       center,
@@ -336,8 +339,11 @@ export class POICacheManager {
   // ======================== 私有方法 ========================
 
   private normalizeKey(destination: string): string {
+    // 脏目的地清洗（2026-12-14）：用户原句切片会产出「用户从贵州兴」这类假城市名，
+    // get/set 两侧同口径清洗，避免同一目的地因叫法不同裂成两个 key。
+    const safe = sanitizeDestination(destination) ?? destination;
     // 使用安全的ASCII编码：先标准化（小写+去空格），再用Buffer转hex
-    const normalized = destination.toLowerCase().replace(/\s+/g, '-');
+    const normalized = safe.toLowerCase().replace(/\s+/g, '-');
     return Buffer.from(normalized, 'utf-8').toString('hex').slice(0, 64);
   }
 
@@ -357,12 +363,43 @@ export class POICacheManager {
         lastAccessedAt: entry.lastAccessedAt,
         accessCount: entry.accessCount,
       });
-      travelPoiDb.replacePois(key, this.toPoiRows(entry));
+      // 归属闸（2026-12-15）：整批 POI 里离城市中心 > 1000km 的行直接丢弃。
+      // 真实事故 = 曲阳（河北）的一批 POI 落进了马尔代夫目的地（错位 5600km），
+      // 布局后无人能取到、还得人工巡检清库。这里在写库前拦，脏数据不落地。
+      const rows = this.toPoiRows(entry);
+      const kept = rows.filter((r) => this.poiRowPlausible(r, entry.center));
+      if (kept.length !== rows.length) {
+        console.warn(
+          `[POICache] 「${entry.destination}」有 ${rows.length - kept.length} 个 POI 坐标离中心过远，已丢弃不入库`,
+        );
+      }
+      travelPoiDb.replacePois(key, kept);
       travelPoiDb.setMeta(coordMarkerKey(key), CACHE_COORD_SYSTEM);
     } catch (err) {
       // 写库失败不影响本次请求：内存里仍有数据，只是重启后会丢
       console.warn(`[POICache] 写库失败（内存仍可用）: ${key}`, err instanceof Error ? err.message : err);
     }
+  }
+
+  /** 单行 POI 坐标是否落在目的地附近（无中心/无坐标时放行；1000km 容差） */
+  private poiRowPlausible(
+    row: PoiRowInput,
+    center: CacheEntry['center'] | undefined,
+  ): boolean {
+    const cLat = Number(center?.latitude);
+    const cLng = Number(center?.longitude);
+    if (!Number.isFinite(cLat) || !Number.isFinite(cLng) || (cLat === 0 && cLng === 0)) return true;
+    const lat = Number(row.latitude);
+    const lng = Number(row.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return true;
+    const R = 6371;
+    const dLat = ((lat - cLat) * Math.PI) / 180;
+    const dLng = ((lng - cLng) * Math.PI) / 180;
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos((cLat * Math.PI) / 180) * Math.cos((lat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+    const km = 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+    return km <= 1000;
   }
 
   private toPoiRows(entry: CacheEntry): PoiRowInput[] {

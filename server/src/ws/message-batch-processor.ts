@@ -46,6 +46,17 @@ const DEFAULT_CONFIG: MessageBatchProcessorConfig = {
 };
 
 /**
+ * A1 打断合并的时间窗（2026-12-14）：新消息距在途轮开始超过该间隔，才判为
+ * 「用户等不及的打断/催促」（同一请求，合并取消旧轮）；窗口内的毫秒级连发
+ * 保持「豆包式列队」逐条回复。env NB_INTERRUPT_MERGE_GAP_MS 可调，默认 2.5s。
+ */
+function resolveInterruptMergeGapMs(): number {
+  const n = Number.parseInt(process.env.NB_INTERRUPT_MERGE_GAP_MS ?? "", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 2_500;
+}
+const INTERRUPT_MERGE_GAP_MS = resolveInterruptMergeGapMs();
+
+/**
  * 单轮回复的硬超时兜底：onReady 挂死（如底层 LLM/工具链永不 settle）时
  * processing 标志永不清除，该会话后续所有消息无限排队且无任何错误提示。
  * 超时后放弃本轮（bump generation 让迟到的 settle no-op），继续处理队列。
@@ -205,9 +216,30 @@ export class MessageBatchProcessor {
     if (pending === 0 && !this.inFlightMerged.has(sessionId)) return;
 
     if (this.processing.has(sessionId)) {
-      // 处理中：新消息进入队列，等当前回复完成后依次处理
-      // 不再合并/重启当前轮次（避免多条消息只回复一次）
       const pending = this.takeBuffer(sessionId);
+      // A1（2026-12-14 重复根治）：区分「打断催促的同一请求」与「用户有意连发的新请求」。
+      // 两个判据必须同时成立才合并取消旧轮：
+      //   1. 客户端「处理中」UI 仍 active（canMerge=true，未上报 active=false）——
+      //      用户还在等这一轮的答复，尚不认为上一轮已收尾；
+      //   2. 新消息距在途轮开始已隔 >= INTERRUPT_MERGE_GAP_MS——「豆包式连发」是
+      //      毫秒级连按（每条独立回复，见 queue-semantics 测试），而打断/催促发生在
+      //      用户等了几秒还没等到答复之后（真实事故：ai-search 20s 期间用户开口）。
+      // 命中则取消在途轮（restartInFlight bumpGeneration → 旧轮 2412 的 isStale
+      // 门控其 done），合并成一轮回复，杜绝「两套 done 并存」。
+      // 任一不成立（快速连发 / 已确认收尾）→ 保持入队逐条回复，不合并、不丢弃。
+      const inFlightAt = this.inFlightMerged.get(sessionId)?.timestamp ?? 0;
+      const newestAt = pending[pending.length - 1]?.timestamp ?? 0;
+      const isInterruptingSameRequest =
+        this.canMerge(sessionId) &&
+        inFlightAt > 0 &&
+        newestAt - inFlightAt >= INTERRUPT_MERGE_GAP_MS;
+      if (pending.length > 0 && isInterruptingSameRequest) {
+        console.log(
+          `[message-batch-processor] session=${sessionId} 打断合并（同请求，间隔 ${newestAt - inFlightAt}ms）count=${pending.length}`,
+        );
+        this.restartInFlight(sessionId, pending);
+        return;
+      }
       if (pending.length > 0) {
         const queue = this.messageQueue.get(sessionId) ?? [];
         queue.push(...pending);
@@ -224,8 +256,8 @@ export class MessageBatchProcessor {
     this.flush(sessionId);
   }
 
-  private restartInFlight(sessionId: string): void {
-    const pending = this.takeBuffer(sessionId);
+  private restartInFlight(sessionId: string, takenPending?: BatchedMessage[]): void {
+    const pending = takenPending ?? this.takeBuffer(sessionId);
     const prev = this.inFlightMerged.get(sessionId);
     const merged = this.mergeMessageList(
       prev ? [prev, ...pending] : pending,

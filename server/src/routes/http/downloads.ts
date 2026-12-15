@@ -25,6 +25,40 @@ function safeName(raw: string): string {
   return base.replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]/g, "_").slice(0, 120);
 }
 
+/**
+ * 解析单段 Range（`bytes=start-end`）。
+ * 多段 / 语法不合法 / 起点越界一律返回 null —— 调用方按整包 200 响应，
+ * 不用 416：客户端把 416 当下载失败，会把「Range 过期」误报成网络错误。
+ */
+function parseRange(
+  header: string | undefined,
+  size: number,
+): { start: number; end: number } | null {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m) return null;
+  const [, rawStart, rawEnd] = m;
+  if (rawStart === "" && rawEnd === "") return null;
+
+  let start: number;
+  let end: number;
+  if (rawStart === "") {
+    // 后缀区间：bytes=-500 → 最后 500 字节
+    const suffix = Number(rawEnd);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd === "" ? size - 1 : Number(rawEnd);
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  if (start < 0 || start >= size || end < start) return null;
+  if (end > size - 1) end = size - 1;
+  return { start, end };
+}
+
 export function registerDownloadRoutes(app: FastifyInstance): void {
   const dir = downloadsDir();
 
@@ -43,14 +77,30 @@ export function registerDownloadRoutes(app: FastifyInstance): void {
     try {
       const s = await stat(target);
       if (!s.isFile()) throw new Error("not a file");
-      return reply
+      const total = s.size;
+      // 断点续传：164MB 全量包在移动网络下中断是常态，必须支持单段 Range
+      const rangeHeader = req.headers.range;
+      const range = parseRange(
+        typeof rangeHeader === "string" ? rangeHeader : undefined,
+        total,
+      );
+
+      reply
         .header("content-type", "application/octet-stream")
-        .header("content-length", s.size)
+        .header("accept-ranges", "bytes")
         .header(
           "content-disposition",
           `attachment; filename*=UTF-8''${encodeURIComponent(file)}`,
-        )
-        .send(createReadStream(target));
+        );
+
+      if (!range) {
+        return reply.header("content-length", total).send(createReadStream(target));
+      }
+      return reply
+        .code(206)
+        .header("content-length", range.end - range.start + 1)
+        .header("content-range", `bytes ${range.start}-${range.end}/${total}`)
+        .send(createReadStream(target, { start: range.start, end: range.end }));
     } catch {
       return reply.code(404).send({ ok: false, message: "file not found" });
     }

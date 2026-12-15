@@ -23,6 +23,29 @@ class AndroidApkInstaller {
   @visibleForTesting
   static String? debugInstalledApkPath;
 
+  /// 测试注入点：桌面单测跑安卓安装分支时，直接返回这个结果而不走 MethodChannel。
+  @visibleForTesting
+  static AndroidApkInstallResult? debugInstallResult;
+
+  /// 测试注入点：非 null 时 [deviceAbi] 直接返回它（桌面单测验证 ABI 变体选择）。
+  @visibleForTesting
+  static String? debugDeviceAbi;
+
+  /// 设备首选 ABI（arm64-v8a / armeabi-v7a ...）；非安卓或取不到返回空串。
+  static Future<String> deviceAbi() async {
+    if (debugDeviceAbi != null) return debugDeviceAbi!;
+    if (!Platform.isAndroid) return "";
+    try {
+      return await _channel.invokeMethod<String>("device_abi") ?? "";
+    } on MissingPluginException {
+      debugPrint("[apk-install] 原生插件未注册，取不到 ABI");
+      return "";
+    } catch (e) {
+      debugPrint("[apk-install] 读设备 ABI 失败: $e");
+      return "";
+    }
+  }
+
   /// 已安装包本体绝对路径（/data/app/.../base.apk）。应用对自身 APK 有读权限，
   /// 且它与当初装进系统的那份分发包逐字节一致——差量更新在 update/ 目录没有
   /// 留存基线文件（手动安装/直装的用户）时拿它当差量基线（2026-12-13）。
@@ -45,6 +68,7 @@ class AndroidApkInstaller {
   }
 
   static Future<AndroidApkInstallResult> install(String path) async {
+    if (debugInstallResult != null) return debugInstallResult!;
     if (!Platform.isAndroid) return AndroidApkInstallResult.failed;
     try {
       final String? result =

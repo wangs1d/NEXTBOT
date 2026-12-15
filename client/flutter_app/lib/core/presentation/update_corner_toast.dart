@@ -291,15 +291,27 @@ class _CornerToastState extends State<_CornerToast>
           _progressChip(flow!, ink),
           ink,
         ),
+      // 合成阶段静默：延续下载尾段的进度条，不让「合成/即将完成」作为独立
+      // 状态跳出来。补丁已下完，progress 为满格，观感就是下载刚走满。
       ClientUpdatePhase.applying => _row(
-          "正在合成新版本",
-          _actionButton("合成中…", btnBg, btnFg, onTap: null),
+          "新版本 ${widget.spec.latestVersion}",
+          _progressChip(flow!, ink),
           ink,
         ),
       ClientUpdatePhase.downloaded => _row(
           "新版本 ${widget.spec.latestVersion}",
           _actionButton(
             "重启更新",
+            btnBg,
+            btnFg,
+            onTap: () => unawaited(flow!.restartToUpdate()),
+          ),
+          ink,
+        ),
+      ClientUpdatePhase.awaitingPermission => _row(
+          "等待安装授权",
+          _actionButton(
+            "继续安装",
             btnBg,
             btnFg,
             onTap: () => unawaited(flow!.restartToUpdate()),

@@ -474,6 +474,48 @@ void main() {
     );
   });
 
+  test("安卓缺权限：进入 awaitingPermission，点继续安装直接续装且不重下", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    final List<int> apk = List<int>.generate(16, (int i) => i);
+    int getCalls = 0;
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: fakeUrl,
+      version: "0.2.2",
+      httpClient: mockServer(
+        contentLength: apk.length,
+        chunks: <List<int>>[apk],
+        onGet: () => getCalls++,
+      ),
+      storageDir: storageDir,
+    );
+    addTearDown(c.dispose);
+    addTearDown(() => AndroidApkInstaller.debugInstallResult = null);
+
+    await c.begin();
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(getCalls, 1);
+
+    // 首次安装：系统要求「安装未知应用」授权
+    AndroidApkInstaller.debugInstallResult =
+        AndroidApkInstallResult.needPermission;
+    await c.restartToUpdate();
+    expect(c.phase, ClientUpdatePhase.awaitingPermission);
+    expect(c.error, contains("安装未知应用"));
+    expect(getCalls, 1, reason: "跳授权页不应触发任何重新下载");
+
+    // 误触 begin() 也不得重新下载（守卫拦住）
+    await c.begin();
+    expect(getCalls, 1);
+    expect(c.phase, ClientUpdatePhase.awaitingPermission);
+
+    // 授权返回后点「继续安装」：直接拉起安装器，仍不重新下载
+    AndroidApkInstaller.debugInstallResult = AndroidApkInstallResult.started;
+    await c.restartToUpdate();
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(getCalls, 1, reason: "授权后续装绝不能重新下载补丁/全量包");
+  });
+
   test("静默安装脚本：等退轮询 + 静默参数 + 拉起新版三要素齐备", () {
     final String s = ClientUpdateFlowController.kApplyUpdateScript;
     expect(s, contains('tasklist /FI "PID eq %1"'));

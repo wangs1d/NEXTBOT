@@ -11,10 +11,11 @@ import "../../core/config/api_config.dart";
 import "../../core/config/media_url.dart";
 import "../../core/utils/coord_transform.dart";
 
-/// 叫车卡内 3D 地图（WebView + 高德 JS API 2.0，2026-11-23）。
+/// 叫车卡 / 路线卡内嵌地图（WebView + 高德 JS API 2.0，2026-11-23）。
 ///
-/// 服务端 /ride-map/picker 页面在 viewMode:"3D" 下渲染（真 3D 建筑 + 俯仰视角，
-/// 对齐滴滴选点页）。坐标契约：本组件的输入/回调一律 **WGS-84**（服务端基准），
+/// 2026-12-15 用户定稿：全站地图切回 **2D**（viewMode:"2D"），去掉建筑挤出与
+/// 俯仰视角（内存/每帧绘制更省、拖动更跟手）。类名沿用 RideMap3dView 不改，
+/// 避免大范围引用变动。坐标契约：输入/回调一律 **WGS-84**（服务端基准），
 /// 只在进页面前转 GCJ、出页面后转回 WGS——高德 JS 全部是 GCJ-02。
 ///
 /// 桥协议（页面 → Flutter，window.RideMapBridge）：
@@ -72,6 +73,40 @@ class RideMap3dController {
   void focusCandidate(int index) => _state?._focusCandidate(index);
 }
 
+/// 卡片地图预热（2026-12-15）：App 启动就把 picker.html + 高德 SDK 载进 WebView
+/// 磁盘缓存（Android WebView 的 HTTP 缓存全 app 共享），后续每张叫车/导航卡
+/// 建 WebView 时 SDK 直接走缓存，不用现场下 ~1MB，地图首帧明显提前。
+/// 预热页本身不挂到屏幕上（纯后台 controller），随进程存活、不占 UI。
+class RideMapPrewarm {
+  RideMapPrewarm._();
+
+  // 持有 controller 引用防 GC；故意不挂 UI（纯预热）。
+  // ignore: unused_field
+  static WebViewController? _warmer;
+  static bool _started = false;
+
+  static bool get supported =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+
+  static void warm() {
+    if (_started || !supported) return;
+    _started = true;
+    try {
+      _warmer = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setBackgroundColor(const Color(0xFFF2F0EB))
+        ..loadRequest(
+          Uri.parse(MediaUrl.webViewPageUrl(
+            "${ApiConfig.httpBase}/ride-map/picker",
+            query: const <String, String>{"mode": "route"},
+          )),
+        );
+    } catch (e) {
+      debugPrint("[RideMapPrewarm] ignored: $e");
+    }
+  }
+}
+
 class RideMap3dView extends StatefulWidget {
   const RideMap3dView({
     super.key,
@@ -83,6 +118,10 @@ class RideMap3dView extends StatefulWidget {
     this.routePoints = const <({double lat, double lng})>[],
     this.routeFrom,
     this.routeTo,
+    this.routeFromLabel,
+    this.routeToLabel,
+    this.routeEta,
+    this.routeColor,
     this.snapRadiusM = 150,
     this.onSelect,
     this.onFailed,
@@ -103,6 +142,12 @@ class RideMap3dView extends StatefulWidget {
   /// 但用户仍能看到「在哪上车、去哪」。
   final ({double lat, double lng})? routeFrom;
   final ({double lat, double lng})? routeTo;
+  /// 路线两端文字标签（导航卡按参考图显示「起/终 + 名称 + 到达时刻」）；空则只画端点。
+  final String? routeFromLabel;
+  final String? routeToLabel;
+  final String? routeEta;
+  /// 路线主色（十六进制，如 #22b35a）；空则沿用叫车卡的深色路线。
+  final String? routeColor;
 
   /// 吸附半径（米）：页面把「定位点 → 最近候选」的吸附阈值跟它走，与 Flutter
   /// 卡片（受定位精度约束，50~120m）保持一致，避免两边判定不同步。
@@ -152,6 +197,10 @@ class _RideMap3dViewState extends State<RideMap3dView> {
         oldWidget.routePoints != widget.routePoints ||
         oldWidget.routeFrom != widget.routeFrom ||
         oldWidget.routeTo != widget.routeTo ||
+        oldWidget.routeFromLabel != widget.routeFromLabel ||
+        oldWidget.routeToLabel != widget.routeToLabel ||
+        oldWidget.routeEta != widget.routeEta ||
+        oldWidget.routeColor != widget.routeColor ||
         oldWidget.mode != widget.mode)) {
       _pushData();
     }
@@ -340,6 +389,18 @@ class _RideMap3dViewState extends State<RideMap3dView> {
     if (to != null) {
       final ({double lat, double lng}) gcj = wgs84ToGcj02(to.lat, to.lng);
       payload["to"] = <String, dynamic>{"lat": gcj.lat, "lng": gcj.lng};
+    }
+    if ((widget.routeFromLabel ?? "").isNotEmpty) {
+      payload["fromName"] = widget.routeFromLabel;
+    }
+    if ((widget.routeToLabel ?? "").isNotEmpty) {
+      payload["toName"] = widget.routeToLabel;
+    }
+    if ((widget.routeEta ?? "").isNotEmpty) {
+      payload["eta"] = widget.routeEta;
+    }
+    if ((widget.routeColor ?? "").isNotEmpty) {
+      payload["routeColor"] = widget.routeColor;
     }
 
     if (centerGcj != null) {

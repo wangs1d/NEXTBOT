@@ -94,6 +94,12 @@ import {
   registerTravelBookingTools,
 } from "./travel-booking/index.js";
 import {
+  TRAVEL_CHAT_TOOLS,
+  TRAVEL_INTENT_RULES,
+  TRAVEL_CATEGORY_MAPPING,
+  registerTravelTools,
+} from "./travel/index.js";
+import {
   PICTURE_INTENT_RULES,
   registerPictureModuleTools,
 } from "./picture/index.js";
@@ -318,6 +324,20 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
       intentRules: TRAVEL_BOOKING_INTENT_RULES,
       register: (registry) => registerTravelBookingTools(registry, { bookingService: deps.bookingService }),
       category: TRAVEL_BOOKING_CATEGORY_MAPPING,
+    },
+    // 出行复合入口（2026-12-15）：一个 travel 工具覆盖规划/路程/出发/导航/票务，
+    // 常驻统一可见面（residency.ts）。为什么必须常驻：会话工具面 lock 冻结后，
+    // 域预载召回到的工具进不了可见集，用户问「到重庆多远」时模型手上只剩
+    // web_search，就去上网搜并凭印象编公里数（真机事故）。
+    // travel.navigate 是专门导航入口（3D 导航卡 + 真实路网）。
+    {
+      domain: "travel",
+      label: "出行（复合入口：规划/路程/出发/导航/票务）",
+      internalOnly: true,
+      chatTools: TRAVEL_CHAT_TOOLS,
+      intentRules: TRAVEL_INTENT_RULES,
+      register: (registry) => registerTravelTools(registry),
+      category: TRAVEL_CATEGORY_MAPPING,
     },
     {
       domain: "picture",

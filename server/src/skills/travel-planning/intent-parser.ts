@@ -7,6 +7,7 @@
  */
 import type { TripPreferences } from "./travel-planning-service.js";
 import { composeTravelPlanRequest } from "../../agent/realtime-search-query.js";
+import { sanitizeDestination } from "../../utils/place-name.js";
 
 // ======================== 目的地解析 ========================
 
@@ -14,6 +15,13 @@ import { composeTravelPlanRequest } from "../../agent/realtime-search-query.js";
  * 从用户输入中提取目的地名称（全动态，无固定列表；agent 未给 destination 时的兜底）
  */
 export function extractDestination(input: string, explicitDest?: string): string {
+  const raw = extractDestinationRaw(input, explicitDest);
+  // 脏首尾清洗（2026-12-14）：原句切片会产出「用户从贵州兴」这类假地名，
+  // 它们会进共用 POI 库并永久占着统计口径。清不出来就明确「未指定」。
+  return sanitizeDestination(raw) ?? '未指定';
+}
+
+function extractDestinationRaw(input: string, explicitDest?: string): string {
   if (explicitDest && explicitDest.trim()) return explicitDest.trim();
 
   const text = input.trim();

@@ -28,6 +28,7 @@ import "ride_hailing_card.dart";
 import "travel_guide_select_card.dart";
 import "travel_hotel_select_card.dart";
 import "travel_flight_card.dart";
+import "travel_nav_card.dart";
 import "media_thumbnail.dart";
 
 /// extra 里的 Map → 客户端统一的 `Map<String, dynamic>`（键一律字符串）。
@@ -154,6 +155,12 @@ class AgentResultCard extends StatelessWidget {
             cs: cs,
             onUserAction: onUserAction,
           );
+        case "travel_nav":
+          // 导航卡（2026-12-15，travel.navigate / travel(action=navigate)）：
+          // 卡面即 3D 路线视图（真实路网），点「开始导航」进全屏逐段导航。
+          // 同旅游家族 oss 纵深防御闸（开源版服务端不产此卡）。
+          if (ApiConfig.isOssEdition) return const SizedBox.shrink();
+          return TravelNavCard(data: data, cs: cs);
         case "travel_flight":
           // 航班卡（travel_booking.search 机票结果）：航司/时刻/票价/预订链接。
           if (ApiConfig.isOssEdition) return const SizedBox.shrink();

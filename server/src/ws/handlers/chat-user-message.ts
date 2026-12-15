@@ -85,6 +85,7 @@ import { buildHotelSelectCard } from "../../skills/travel-planning/travel-hotel-
 import { buildRestaurantRecommendationText } from "../../skills/travel-planning/travel-restaurant-lookup.js";
 import { captionMediaCards, isImageCaptionEnabled } from "../../services/image-caption-service.js";
 import { stripDsmlToolCallMarkup } from "../../external-model/stream-chat-helpers.js";
+import { isTravelPlanTool } from "../../services/travel-plan-tool-match.js";
 import {
   buildReplyBlocks,
   extractNextUpSuggestions,
@@ -1601,7 +1602,7 @@ async function processBatchedMessage(
           });
         }
         // 捕获媒体搜索工具的真实结果，供 done 阶段构建 mediaCards（见上方说明）
-        if (effectiveTool === "travel.plan-itinerary") {
+        if (isTravelPlanTool(effectiveTool, info.result as Record<string, unknown> | undefined)) {
           // 尝试标记（成功与否都算）：手写行程兜底对已尝试轮不再补跑
           executedTravelPlanAttempted = true;
           if (info.ok && info.result) {
@@ -1881,7 +1882,7 @@ async function processBatchedMessage(
     // 不能被 LLM 的二次转述盖掉——用户要的就是 search 回来的原文。
     // 追问尾注由服务端确定性追加（appendAiSearchFollowup），不再指望模型正文。
     if (
-      reply.toolName?.startsWith("travel.plan-itinerary") &&
+      isTravelPlanTool(reply.toolName, toolResult?.result as Record<string, unknown> | undefined) &&
       toolResult?.ok &&
       typeof (toolResult.result as Record<string, unknown> | undefined)?.markdown === "string"
     ) {
@@ -2409,7 +2410,40 @@ async function processBatchedMessage(
     // 零正文兜底（打字机时代的「首帧补发」已随显示帧退役）：正文只由
     // done.finalText 承载，语音由 final 帧的 finalText 兜底整段合成，
     // 这里不再补推任何未清洗的中间帧。
-    if (isStale()) return;
+    if (isStale()) {
+      // A1 收尾（2026-12-14 打断合并）：本轮已被后续消息取代（generation 前进），
+      // 不再下发正文与正式 done——但**已流出的泡必须定稿**。客户端前台 watchdog
+      // 自 2026-10-28 起已移除（操作不设时间上限），不发收尾帧那些泡会一直转圈。
+      //
+      // 收尾帧刻意**不带 renderEnvelope**：信封一定会补一个 text 块（buildRenderEnvelope
+      // 的恒返回门），而渲染层「序列里有 text 块就只按块渲染正文」——空 text 块会把
+      // 泡的正文吞掉。不带信封时客户端走「无 v2 信封」路径：bubbles 按 id 定稿
+      // （文本 = 已流出的过程话），正文由消息自身的 text 承载，正是要的效果。
+      // finalText 为空 → 不冒充正文、不弹后台通知；本分支在 WAL 回写之前，
+      // 被打断的轮不落聊天记录（下一轮才是定稿）。
+      try {
+        const streamed = bubbleTracker.snapshot;
+        if (streamed.length > 0) {
+          sendFrameWithMirror(
+            ctx,
+            JSON.stringify({
+              type: ServerEventType.ChatAssistantDone,
+              payload: {
+                sessionId: msgActor,
+                traceId: batched.originalMessageId,
+                ...(threadId ? { threadId } : {}),
+                messageId: streamed[streamed.length - 1]!.id,
+                finalText: "",
+                bubbles: streamed,
+              },
+            }),
+          );
+        }
+      } catch {
+        // 连接已断：壳随会话销毁，不影响下一轮
+      }
+      return;
+    }
 
     embodimentHappy(msgActor, (json) => ctx.socket.send(json));
 

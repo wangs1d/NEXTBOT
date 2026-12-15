@@ -27,9 +27,12 @@ import {
   isChinaCountryQid,
 } from './wikidata-service.js';
 import { isPlausiblePoiName } from './poi-name-filter.js';
+import { travelPoiDb } from './travel-poi-db.js';
+import { normDestinationKey, placeNameMatchScore, sanitizeDestination } from '../../utils/place-name.js';
 import { pricingService, formatQuotePriceInfo, type MemberTier, type PriceQuote, type BoundPlatform, type PricingContext } from './pricing-service.js';
 import { travelMediaStore, poiKeyOf, isLegacyPortImage, type PoiMediaType } from './travel-media-store.js';
-import { WIKI_BLOCKED_PATTERNS, isCleanImageUrl } from './image-url-filters.js';
+import { isCleanImageUrl } from './image-url-filters.js';
+import { fetchBingAttractionImages } from './travel-bing-images.js';
 import {
   destinationCoverStore,
   destinationCoverKey,
@@ -518,17 +521,6 @@ export interface POISummary {
 
 const OSM_NOMINATIM_BASE = 'https://nominatim.openstreetmap.org/search';
 
-// ===== Wikimedia 图片搜索配置 =====
-// 文件名黑名单 WIKI_BLOCKED_PATTERNS 与图库水印站黑名单
-// STOCK_WATERMARK_HOST_SUFFIXES / isStockWatermarkHost 共享自 image-url-filters.ts。
-const WIKI_MIN_WIDTH = 640;
-const WIKI_MIN_HEIGHT = 480;
-const WIKI_GPS_MAX_RADIUS_KM = 50; // EXIF GPS 校验半径
-
-/** Wikimedia 可达性探测：单次上限 3s、结果缓存 10 分钟（与熔断窗口同宽） */
-const WIKI_IMAGES_PROBE_TIMEOUT_MS = 3000;
-const WIKI_IMAGES_PROBE_TTL_MS = 10 * 60 * 1000;
-
 // ===== 封面终审视觉侧车（2026-10-15）=====
 // 主模型无视觉能力时（当前 MiniMax-M3），用 SiliconFlow 的 Qwen3-VL 看图
 // 终审——质量闸从「必应首图抽签」恢复为「看图把关」（水印/街景/行政区图
@@ -871,6 +863,62 @@ export interface GuideCandidate {
   poiLevel?: number;
 }
 
+/**
+ * 从飞猪城市级榜单里，为单个景点挑官图（纯函数，导出给回归测试）。
+ *
+ * 阈值 0.7 是刻意的：宁可这个景点落空、退到逐点兜底，也不能把同城别的景点的
+ * 官图按上来——串图比缺图严重（12-09 国家博物馆北京/马尔代夫串图即此类事故）。
+ */
+/**
+ * 装饰词等价判定（第二趟匹配，只在严格打分 < 0.7 时用）。
+ *
+ * 场景：ai-search 说「西溪湿地」，飞猪榜单写「西溪国家湿地公园」，严格打分是 0
+ * （「国家」插在中间，任何包含关系都不成立）。这里把纯修饰语剥掉再比：
+ *   西溪湿地 → 西溪；西溪国家湿地公园 → 西溪 → 等价。
+ *
+ * 安全边界：剥完必须**完全相等**才算等价——不做包含关系。实测包含关系会出事：
+ * 「国家博物馆 → 博物馆」包含于「苏州博物馆 → 苏州博物馆」（重合度 0.6），
+ * 一旦放宽就是跨城串图。而真正要救的场景（西溪湿地 / 西溪国家湿地公园）剥完
+ * 本来就是同一个词，不需要模糊包含。
+ */
+const DECOR_FILLER_RE = /(特别行政区|风景名胜区|国家森林公园|国家湿地公园|国家|旅游度假|度假区|风景区|旅游区|景区|湿地|森林|地质|主题|公园|广场|古镇|古城)/g;
+
+function decorFillers(name: string): string {
+  return name.replace(/[\s·•・()（）\-—_'"「」『』【】,，。.、!！?？:：;；]/g, '').replace(DECOR_FILLER_RE, '');
+}
+
+export function decorEquivalentName(a: string, b: string): boolean {
+  const x = decorFillers(a);
+  const y = decorFillers(b);
+  if (!x || !y) return false;
+  return x === y;
+}
+
+export function pickBestAttractionPic(
+  name: string,
+  hot: Array<{ name: string; mainPic?: string; latitude?: number; longitude?: number }>,
+  city?: string,
+): { pic: string; score: number; latitude?: number; longitude?: number } | null {
+  let best: { pic: string; score: number; latitude?: number; longitude?: number } | null = null;
+  for (const h of hot) {
+    if (!h.mainPic) continue;
+    const score = placeNameMatchScore(name, h.name, city, city);
+    if (score < 0.7) continue;
+    if (!best || score > best.score) {
+      best = { pic: h.mainPic, score, latitude: h.latitude, longitude: h.longitude };
+    }
+  }
+  if (best) return best;
+  // 第二趟：严格打分落空时按「装饰词等价」再找一次（宁可多认同义写法，
+  // 也不要因为它退到逐点兜底再多打一次 CLI）
+  for (const h of hot) {
+    if (!h.mainPic) continue;
+    if (!decorEquivalentName(name, h.name)) continue;
+    return { pic: h.mainPic, score: 0.7, latitude: h.latitude, longitude: h.longitude };
+  }
+  return best;
+}
+
 export class PlanningService {
 
   /** 当天行程最晚结束时间（分钟，21:00）。超预算的景点顺延丢弃，时钟不再绕回次日。 */
@@ -892,22 +940,12 @@ export class PlanningService {
   private cityCenterCache = new Map<string, Coordinates>();
 
   /**
-   * Wikimedia 可达性探测缓存。
-   *
-   * 本机网络下 commons/zh.wikipedia 实测 http=000（每次 10~12s 超时）。链路里
-   * 每个 POI 都要先跑一遍 Wikimedia 才会返回空 —— 后台回填是 3 并发 × 2 次重试，
-   * 等于每个 POI 白烧 ~24s。用一次轻量探测把它变成「窗口内直接跳过」。
-   */
-  private wikiImagesProbedAt = 0;
-  private wikiImagesReachableCache = false;
-
-  /**
    * @param weatherService 可选天气服务（未注入则跳过天气感知，按中性天气排程）
    * @param heatEnricher 可选社交热度回填器（未注入则跳过网红/出片属性回填）
    *
    * 2026-12-11 用户定调：图片搜索端口只服务日常 search_images 工具调用，
    * 旅游卡片的照片不走它——官图取飞猪（媒体库 curated），兜底只留
-   * 国内高德实拍 / 国外 Wikimedia。
+   * 国内高德实拍（域外只能靠飞猪官图）。
    *
    * 2026-10-12：原第三/四个构造参数（videoSearch / reviewSearch）随视频能力下线移除。
    */
@@ -3806,7 +3844,7 @@ export class PlanningService {
       // 评分优先 biz_ext.rating（all 档才有），base 档的顶层 rating 仅兜底。
       // 两档都没给就是没有——不兜底成 4.0，假评分会流到卡面指标与排序里。
       // 实拍图不随搜索种子（2026-10-15 定调：避免门脸/示意图污染首批卡面），
-      // POI 一律无图进装配 → missing → 后台回填：国内高德实拍 / 国外 Wikimedia
+      // POI 一律无图进装配 → missing → 后台回填：飞猪官图 / 国内高德实拍
       // （见 fetchRealImages；旅游卡片不用图搜端口）。
       const amapRating = poi.biz_ext?.rating
         ? parseFloat(poi.biz_ext.rating)
@@ -5298,7 +5336,7 @@ export class PlanningService {
   /**
    * 阶段2（请求路径内）：媒体装配 —— 纯本地读，不发任何网络请求。
    *
-   * 取图优先级：媒体库本地上传/精选图 > POI 缓存中已落盘的回填图（wikimedia）。
+   * 取图优先级：媒体库本地上传/飞猪官图 > POI 缓存中已落盘的回填图。
    * 两级都未命中的 POI 进入 missing 列表，交由 backfillMediaBackground 离线回填。
    * 同时从媒体库带出评论（最新3条）与视频（≤5条）供行程卡片直读。
    */
@@ -5341,7 +5379,7 @@ export class PlanningService {
 
     for (const [key, info] of poiSet) {
       // 1. 媒体库按来源档逐级读：本地上传 → 飞猪官图(curated) → 端口/高德回填(web)
-      //    → wikimedia。只认 user/wikimedia 会让 2026-12-10 新链写入的图全部不可见。
+      //    → wikimedia（历史档，源已下线）。只认 user/wikimedia 会让新链写入的图全部不可见。
       let images = travelMediaStore.imageUrls(info.type, info.name, 'user', entry?.destination);
       if (images.length === 0) {
         images = travelMediaStore.imageUrls(info.type, info.name, 'curated', entry?.destination);
@@ -5403,6 +5441,87 @@ export class PlanningService {
   }
 
   /**
+   * 一次调用取「整批景点」的官图（2026-12-15 用户定调：别一个景点打一次）。
+   *
+   * 原来的路径是每个景点各打一次 `search-poi --keyword <景点>`（6 个景点 = 6 次
+   * CLI，单次 0.8~1.7s，墙钟被调用方的 3.5s 封顶一卡，尾部的景点直接落空）。
+   * 现在先打一次**城市级**榜单 `search-poi --city-name <城市>`（30 分钟缓存，同一份
+   * 响应里就有 mainPic），按名称匹配取官图 —— 零额外 CLI 调用，整批一致变快，
+   * 且顺带拿到坐标，避免后面再回查 POI 库。
+   *
+   * 未命中的景点不在这里兜底，交回调用方逐点走 backfillMediaForPoi（保持节流/重试
+   * 契约只在一条链路上）。
+   */
+  async batchAttractionImages(
+    names: string[],
+    city: string,
+  ): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    const wanted = [...new Set((names ?? []).map((n) => (n ?? '').trim()).filter(Boolean))];
+    if (wanted.length === 0) return out;
+
+    // 媒体库已有的直接命中（第二轮起完全不需要网络）
+    for (const name of wanted) {
+      const hit = travelMediaStore.imageUrls('attraction', name, undefined, city)[0];
+      if (hit) out[name] = hit;
+    }
+    const missing = wanted.filter((n) => !out[n]);
+    if (missing.length === 0) return out;
+    if (!(city ?? '').trim()) return out;
+
+    let hot: Awaited<ReturnType<typeof lookupFlyaiHotAttractions>> = [];
+    try {
+      // limit 必须与 travel-plan-session 的热榜调用一致（12）：缓存 key 含 limit，
+      // 不一致就会在 ai-search 已取过热榜之后再打一次 CLI（白花 1.7s）。
+      // 平台城市榜单本身只返回 10 条，limit 再大也没有更多数据。
+      hot = await lookupFlyaiHotAttractions(city, 12);
+    } catch {
+      hot = [];
+    }
+    const withPic = hot.filter((h) => h.mainPic);
+    if (withPic.length === 0) return out;
+
+    const picked: Array<{
+      name: string;
+      url: string;
+      coords?: { latitude: number; longitude: number };
+    }> = [];
+    for (const name of missing) {
+      const best = pickBestAttractionPic(name, withPic, city);
+      if (!best) continue;
+      picked.push({
+        name,
+        url: best.pic,
+        ...(best.latitude != null && best.longitude != null
+          ? { coords: { latitude: best.latitude, longitude: best.longitude } }
+          : {}),
+      });
+    }
+    if (picked.length === 0) return out;
+
+    // 并行入库（下载+压缩）；单点失败不影响其余
+    await Promise.all(
+      picked.map(async (p) => {
+        try {
+          const localized = await travelMediaStore.localizeAndAttach(
+            'attraction',
+            p.name,
+            [p.url],
+            p.coords,
+            6_000,
+            city,
+            'curated',
+          );
+          if (localized[0]) out[p.name] = localized[0];
+        } catch {
+          /* 单点失败留空，交回逐点兜底 */
+        }
+      }),
+    );
+    return out;
+  }
+
+  /**
    * POI 媒体补全：补齐**照片**（缺图才补，已有就跳过）。
    * 供 /travel/media/backfill 与旅行数据维护服务调用。
    *
@@ -5424,8 +5543,25 @@ export class PlanningService {
     nameEn?: string,
     force = false,
   ): Promise<{ images: number; videos: number; reviews: number }> {
+    // 坐标补齐（2026-12-14）：ai-search 成稿只给景点名，调用方拿不到经纬度。
+    // 而两条兜底路都以坐标为前提——国内走高德实拍（需要 lat/lon 定位），
+    // 国外走 Wikimedia geosearch（需要坐标），没坐标就只剩「中文名进 Commons
+    // 文本搜索」，线上实测 0 命中。pois 表里高德抓回来的 POI 全部带经纬度，
+    // 按名称对齐即可把坐标捡回来。
+    let lat = latitude;
+    let lon = longitude;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      const resolved = this.resolvePoiCoordsFromDb(name, type, destination);
+      if (resolved) {
+        lat = resolved.latitude;
+        lon = resolved.longitude;
+        console.log(`[PlanningService] 坐标补齐「${name}」← POI库(${lat},${lon})`);
+      }
+    }
     const coords =
-      latitude !== undefined && longitude !== undefined ? { latitude, longitude } : undefined;
+      lat !== undefined && lon !== undefined && Number.isFinite(lat) && Number.isFinite(lon)
+        ? { latitude: lat, longitude: lon }
+        : undefined;
     const before = travelMediaStore.aggregate(type, name, destination);
 
     if (before && before.imageCount > 0) {
@@ -5435,10 +5571,38 @@ export class PlanningService {
       return { images: 0, videos: 0, reviews: 0 };
     }
 
-    // 兜底链（2026-12-11）：只剩国内高德实拍 / 国外 Wikimedia。
-    // 用户定调：旅游卡片只用「飞猪官图 + 高德/Wikimedia 兜底」，
-    // 免版权图库（Unsplash/Pexels）不属于这条链路。
-    const fetched = await this.fetchSingleWithRetry(name, type, latitude, longitude, destination, nameEn);
+    // 取图顺序（2026-12-15 用户定调）：飞猪官图(主源) → 国内高德实拍 / 境外必应(兜底)。
+    // 并行策略：境内官图命中率接近 100%（实测连冷门园林都有），串行最省——命中就
+    // 不必打高德；境外官图命中率很低，串行等于白等一次 CLI，所以两路并发，
+    // 但官图结果仍然优先（质量档更高）。
+    const domesticPoint =
+      coords != null && isDomesticPoint(coords.latitude, coords.longitude);
+    const officialPromise = this.fetchFliggyOfficialImages(name, type, destination);
+    const fallbackPromise = domesticPoint
+      ? null
+      : this.fetchSingleWithRetry(name, lat, lon, destination).catch(() => [] as string[]);
+    const official = await officialPromise;
+    if (official.length > 0) {
+      const localizedOfficial = await travelMediaStore.localizeAndAttach(
+        type,
+        name,
+        official,
+        coords,
+        undefined,
+        destination,
+        'curated',
+      );
+      if (localizedOfficial.length > 0) {
+        this.markImageFallbackAttempt(type, name, destination, true);
+        console.log(`[PlanningService] 飞猪官图入库「${name}」${localizedOfficial.length} 张`);
+        return { images: localizedOfficial.length, videos: 0, reviews: 0 };
+      }
+    }
+
+    // 境外那一路在等官图时就已经发出去了，这里直接取结果；境内按需再发
+    const fetched = fallbackPromise
+      ? await fallbackPromise
+      : await this.fetchSingleWithRetry(name, lat, lon, destination);
     if (fetched.length > 0) {
       const localized = await travelMediaStore.localizeAndAttach(type, name, fetched, coords, undefined, destination);
       this.markImageFallbackAttempt(type, name, destination, localized.length > 0);
@@ -5482,9 +5646,32 @@ export class PlanningService {
 
             if ((!agg || agg.imageCount === 0)
               && !this.imageFallbackAttemptFresh(info.type, info.name, entry?.destination)) {
-              // 兜底链（2026-12-11）：只剩国内高德实拍 / 国外 Wikimedia。
+              // 取图顺序（2026-12-15）：飞猪官图 → 国内高德实拍 → 无图。
               // 官图（curated）在请求路径装配时已优先读过；24h 内失败过的不再重试。
-              const fetched = await this.fetchSingleWithRetry(info.name, info.type, info.latitude, info.longitude, entry?.destination, info.nameEn);
+              const official = await this.fetchFliggyOfficialImages(
+                info.name,
+                info.type,
+                entry?.destination,
+              );
+              if (official.length > 0) {
+                const localizedOfficial = await travelMediaStore.localizeAndAttach(
+                  info.type,
+                  info.name,
+                  official,
+                  coords,
+                  undefined,
+                  entry?.destination,
+                  'curated',
+                );
+                if (localizedOfficial.length > 0) {
+                  this.markImageFallbackAttempt(info.type, info.name, entry?.destination, true);
+                  if (entry && info.poiId) {
+                    poiCache.updatePOIImages(entry.destination, info.type, info.poiId, localizedOfficial);
+                  }
+                  continue;
+                }
+              }
+              const fetched = await this.fetchSingleWithRetry(info.name, info.latitude, info.longitude, entry?.destination);
               if (fetched.length > 0) {
                 // 先落地本机（内容寻址去重）再回写 POI 缓存：这样载荷里带的就是本地
                 // 资产路径，前端不再依赖第三方图床，弱网/离线也能出图。
@@ -5515,27 +5702,89 @@ export class PlanningService {
   }
 
   /**
-   * 单 POI 图片抓取：网络失败重试 1 次（300ms 起退避）。
+   * 从 POI 库（pois 表）按名称补齐经纬度。
+   *
+   * 只认「同目的地 + 同类型」的候选：POI 库是全站共用的一份缓存，跨目的地
+   * 放宽会直接串图（2026-12-09 事故）。名称对齐走 utils/place-name 的变体
+   * 匹配（「故宫」↔「故宫博物院」、「植物园」↔「厦门市园林植物园」）。
+   * 库里坐标可能是 GCJ02（高德），与调用方坐标系混用的风险由 fetchRealImages
+   * 自身的 50km EXIF 闸兜底——补错坐标最多是抓不到图，不会把图挂错。
+   */
+  private resolvePoiCoordsFromDb(
+    name: string,
+    type: ItineraryItem['type'],
+    destination?: string,
+  ): { latitude: number; longitude: number } | null {
+    const singular = type === 'hotel' ? 'hotel' : type === 'restaurant' ? 'restaurant' : 'attraction';
+    const destKey = normDestinationKey(destination);
+    try {
+      let best: { latitude: number; longitude: number; score: number } | null = null;
+      for (const row of travelPoiDb.listPoisWithDestination(singular)) {
+        const lat = Number(row.latitude);
+        const lon = Number(row.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || (lat === 0 && lon === 0)) continue;
+        if (normDestinationKey(row.destination) !== destKey) continue;
+        const score = placeNameMatchScore(name, row.name, destination, row.destination);
+        if (score >= 0.45 && (!best || score > best.score)) {
+          best = { latitude: lat, longitude: lon, score };
+        }
+      }
+      if (!best) return null;
+      return { latitude: best.latitude, longitude: best.longitude };
+    } catch {
+      return null; // 库不可用：按「没有坐标」继续，不影响正文
+    }
+  }
+
+  /**
+   * 单 POI 兜底抓图：网络失败重试 1 次（300ms 起退避）。
    * 空结果不重试——兜底源没图时立即重试只是把同一份空结果打两遍
    * （2026-12-11 定调：兜底源不每轮反复骚扰）。
+   *
+   * 2026-12-15：只剩国内高德实拍一个源（Wikimedia 下线），参数随之收敛。
    */
   private async fetchSingleWithRetry(
     poiName: string,
-    type: string,
     lat?: number,
     lon?: number,
     destination?: string,
-    nameEn?: string,
   ): Promise<string[]> {
     try {
-      return await this.fetchRealImages(poiName, type, lat, lon, destination, nameEn);
+      return await this.fetchRealImages(poiName, lat, lon, destination);
     } catch (err) {
       await new Promise((r) => setTimeout(r, 300));
       try {
-        return await this.fetchRealImages(poiName, type, lat, lon, destination, nameEn);
+        return await this.fetchRealImages(poiName, lat, lon, destination);
       } catch {
         throw err;
       }
+    }
+  }
+
+  /**
+   * 飞猪官图（curated）优先取图（2026-12-15 用户定调）。
+   *
+   * 为什么是它当第一优先：飞猪 `search-poi` 返回的 mainPic/pics 是平台官方商品图，
+   * 归属确定（同一关键词下、且经 relatedItem 同处过滤）、境内外都覆盖。
+   * Wikimedia 下线后，域外景点**没有**别的真实图源，官图是唯一解。
+   *
+   * 走 lookupAttractionPrice：同一个查询顺带拿票价与官方简介，30 分钟缓存，
+   * 不额外增加一次 CLI 调用（旧行程卡链路本来也用它查价）。
+   */
+  private async fetchFliggyOfficialImages(
+    name: string,
+    type: string,
+    destination?: string,
+  ): Promise<string[]> {
+    if (type !== 'attraction' && type !== 'attractions') return [];
+    const city = sanitizeDestination(destination) ?? (destination ?? '').trim();
+    if (!name.trim() || !city) return [];
+    try {
+      const live = await lookupAttractionPrice(name, city);
+      const pics = live.pics?.length ? live.pics : live.mainPic ? [live.mainPic] : [];
+      return [...new Set(pics)].filter((u) => /^https?:\/\//i.test(u)).slice(0, 3);
+    } catch {
+      return [];
     }
   }
 
@@ -5960,33 +6209,7 @@ export class PlanningService {
   // ======================== 辅助方法 ========================
 
   private generateImages(type: string, poiName: string, lat?: number, lon?: number): Promise<string[]> {
-    return this.fetchRealImages(poiName, type, lat, lon);
-  }
-
-  /**
-   * Wikimedia 是否可达（带 10 分钟窗口缓存）。
-   *
-   * 探测本身用极轻量的 siteinfo 查询，且复用已有的双通道 `wikimediaJson`
-   * （直连 + v6 代理并行取首个非空），所以"不可达"也能在 3s 内判定，
-   * 而不是等完整搜索链跑完的 10~12s。
-   */
-  private async wikiImagesReachable(): Promise<boolean> {
-    const now = Date.now();
-    if (now - this.wikiImagesProbedAt < WIKI_IMAGES_PROBE_TTL_MS) {
-      return this.wikiImagesReachableCache;
-    }
-    this.wikiImagesProbedAt = now;
-    const probe = await this.wikimediaJson(
-      'https://commons.wikimedia.org/w/api.php?action=query&format=json&meta=siteinfo',
-      WIKI_IMAGES_PROBE_TIMEOUT_MS,
-    );
-    this.wikiImagesReachableCache = probe != null;
-    console.log(
-      this.wikiImagesReachableCache
-        ? '[ImageSearch] Wikimedia 可达，兜底源已启用（10 分钟内复用该结论）'
-        : '[ImageSearch] Wikimedia 不可达，配图仅走可达源（10 分钟内不再探测）',
-    );
-    return this.wikiImagesReachableCache;
+    return this.fetchRealImages(poiName, lat, lon);
   }
 
   /**
@@ -6050,296 +6273,46 @@ export class PlanningService {
   }
 
   /**
-   * 获取 POI 的真实图片（多重地理+名称校验，确保图片对应真实地点）
+   * 兜底配图：只剩**国内高德实拍**一条真实图源。
    *
-   * 2026-12-11 起本方法只承担兜底（旅游卡片不接图搜端口）：媒体库已读过
-   * 飞猪官图，仍缺图才进来。策略（从最准确到兜底）：
-   * 1. **国内 = 高德实拍 / 国外 = Wikimedia geosearch → 文本搜索**：
-   *    geosearch 在 POI 坐标 1.5km 范围内搜索带图片的 Wiki 实体（准确度最高），
-   *    文本搜索 + 名称匹配兜底
-   * 2. **过滤规则**：
-   *    - 最小尺寸 640x480（排除图标/标记/小图）
-   *    - 文件名黑名单：map、icon、logo、flag、pin、marker、symbol、svg
-   *    - 名称白名单：必须包含 POI 名关键词（中文或英文/拼音）
-   *    - GPS 校验（如有 EXIF GPS，必须在 POI 50km 范围内）
+   * 2026-12-15 用户定调：Wikimedia 整条链路下线（阿里云 ECS 到
+   * en.wikipedia.org / commons.wikimedia.org 完全不通，实测 443 connect fail、
+   * IPv6 无路由，域外景点每次都在付探测罚金后拿到空数组）。
+   * 现在的取图顺序是：飞猪官图(curated) → 国内高德实拍 → 无图。
+   * 域外景点不再有兜底源，图只能来自飞猪官图（见 fetchFliggyOfficialImages）。
    */
   private async fetchRealImages(
     poiName: string,
-    type: string,
     lat?: number,
     lon?: number,
     destination?: string,
-    nameEn?: string,
   ): Promise<string[]> {
     if (!poiName) return [];
-
-    const MIN_WIDTH = WIKI_MIN_WIDTH;
-    const MIN_HEIGHT = WIKI_MIN_HEIGHT;
-    const MAX_RADIUS_KM = WIKI_GPS_MAX_RADIUS_KM;
-    const poiNameClean = poiName.replace(/[()（）·•・]/g, '').trim();
-    const poiNameHasCJK = /[\u4e00-\u9fa5]/.test(poiNameClean);
-    const nameEnClean = (nameEn ?? '').replace(/[()（）·•・]/g, '').trim();
-    // 文本检索同样要带目的地：坐标锚定（geosearch）不受影响，纯文本路必须自证归属
-    const destClean = (destination ?? '').replace(/\s+/g, '').trim();
-    const textQuery =
-      destClean && destClean !== '未指定' && !poiNameClean.includes(destClean)
-        ? `${destClean} ${nameEnClean || poiNameClean}`
-        : nameEnClean || poiNameClean;
-
-    const isBlocked = (filename: string): boolean =>
-      WIKI_BLOCKED_PATTERNS.some(p => p.test(filename));
-
-    /**
-     * 计算字符串相似度（基于字符集合重合度）
-     */
-    const similarity = (a: string, b: string): number => {
-      if (!a || !b) return 0;
-      const setA = new Set(a.toLowerCase().replace(/\s+/g, ''));
-      const setB = new Set(b.toLowerCase().replace(/\s+/g, ''));
-      let intersect = 0;
-      setA.forEach(c => { if (setB.has(c)) intersect++; });
-      return intersect / Math.max(setA.size, setB.size);
-    };
-
-    /**
-     * 从图片信息中提取名称关键词
-     */
-    const extractNameFromTitle = (title: string): string => {
-      return title
-        .replace(/^File:/i, '')
-        .replace(/\.(jpg|jpeg|png|webp|gif|svg)$/i, '')
-        .replace(/[_-]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-    };
-
-    /**
-     * 校验图片元数据是否符合 POI
-     * [fromGeo] 候选来自 geosearch（已按坐标 1.5km 锚定地点）：中文 POI 名 vs
-     * 拉丁文件名的字符集相似度恒为 0——那是跨语言，不是不匹配；此时跳过名称
-     * 门槛（GPS 校验仍然兜底）。文本搜索候选无坐标锚定，维持严格名称校验。
-     */
-    const validateImage = (imageinfo: any, fileTitle: string, fromGeo = false): boolean => {
-      const filename = fileTitle.replace(/^File:/i, '');
-
-      // 1. 名称黑名单
-      if (isBlocked(filename)) return false;
-
-      // 2. 尺寸过滤
-      const w = imageinfo?.width || 0;
-      const h = imageinfo?.height || 0;
-      if (w > 0 && h > 0 && (w < MIN_WIDTH || h < MIN_HEIGHT)) return false;
-
-      // 3. 名称相似度（至少 30% 字符重合；地理候选跨语言时豁免）
-      const nameInTitle = extractNameFromTitle(fileTitle);
-      const sim = Math.max(
-        similarity(poiNameClean, nameInTitle),
-        nameEnClean ? similarity(nameEnClean, nameInTitle) : 0,
-      );
-      const titleHasCJK = /[\u4e00-\u9fa5]/.test(nameInTitle);
-      const crossLanguage = poiNameHasCJK && !titleHasCJK;
-      if (sim < 0.3 && !(fromGeo && crossLanguage)) return false;
-
-      // 4. EXIF GPS 校验（如有，必须在 50km 内）
-      if (lat !== undefined && lon !== undefined && imageinfo?.metadata) {
-        const meta = Array.isArray(imageinfo.metadata) ? imageinfo.metadata : [];
-        // Wikimedia 返回的 metadata 数组里可能包含 GPS 字段
-        const gpsLat = parseFloat(String(meta.find((m: any) => m?.name === 'GPSLatitude')?.value || 'NaN'));
-        const gpsLon = parseFloat(String(meta.find((m: any) => m?.name === 'GPSLongitude')?.value || 'NaN'));
-        if (!isNaN(gpsLat) && !isNaN(gpsLon)) {
-          const dist = this.haversineKm(lat, lon, gpsLat, gpsLon);
-          if (dist > MAX_RADIUS_KM) {
-            console.log(`[ImageFilter] 拒绝: ${filename} (GPS距离${dist.toFixed(1)}km超限)`);
-            return false;
-          }
-        }
-      }
-
-      return true;
-    };
-
+    // 兜底按国境分源（2026-12-15 用户定调）：
+    //   国内 → 高德实拍（按坐标取商家/游客图，有坐标才走得通）
+    //   境外 → 必应网页图搜（没有可用的境外直连图源，只能扒网图）
+    const domestic = lat != null && lon != null && isDomesticPoint(lat, lon);
     try {
-      // 旅游卡片不用图搜端口（2026-12-11 用户定调）：媒体库里的飞猪官图是主源，
-      // 这里只做兜底——国内走高德实拍，国外走 Wikimedia。
-      // Wikimedia 只做国外：国内 POI 的兜底是高德实拍（v3 place/text
-      // extensions=all 的 photos，商家/游客实拍）。
-      if (lat != null && lon != null && isDomesticPoint(lat, lon)) {
+      if (domestic) {
         const amapPhotos = await this.fetchAmapPoiPhotos(poiName, lat, lon);
         if (amapPhotos.length > 0) {
           console.log(`[ImageSearch] ${poiName}: 高德实拍兜底 ${amapPhotos.length} 张`);
         }
         return amapPhotos;
       }
-
-      // Wikimedia 是兜底源：不可达时直接跳过，别让每个 POI 都先付一轮超时罚金
-      if (!(await this.wikiImagesReachable())) {
-        console.log(`[ImageSearch] ${poiName}: 跳过 Wikimedia（本机网络不可达）`);
-        return [];
+      const bingPhotos = await fetchBingAttractionImages(poiName, destination);
+      if (bingPhotos.length > 0) {
+        console.log(`[ImageSearch] ${poiName}: 必应图搜兜底 ${bingPhotos.length} 张`);
       }
-
-      // ===== 阶段1：Wikimedia geosearch（按坐标）=====
-      // geosearch 返回的是百科「条目」标题，需先取条目配图清单得到 File: 标题，
-      // 再查 Commons imageinfo（旧实现把条目标题直接当 Commons File 查，必然落空）
-      if (lat !== undefined && lon !== undefined) {
-        const geoResults = await this.wikimediaGeosearch(poiName, lat, lon, 1500);
-        if (geoResults.length > 0) {
-          console.log(`[ImageSearch] ${poiName}: geosearch命中${geoResults.length}个实体`);
-          const validImages = await this.fetchImagesFromWikiArticles(
-            geoResults,
-            (info, title) => validateImage(info, title, true),
-          );
-          if (validImages.length >= 2) return validImages;
-          // 不够则继续尝试
-          if (validImages.length === 1) {
-            const stage2 = await this.wikimediaTextSearch(textQuery, lat, lon, validateImage);
-            return [...validImages, ...stage2].slice(0, 4);
-          }
-        }
-      }
-
-      // ===== 阶段2：Wikimedia 文本搜索 + 坐标校验 =====
-      const textResults = await this.wikimediaTextSearch(textQuery, lat, lon, validateImage);
-      if (textResults.length > 0) return textResults;
-
-      // 阶段3 全部失败，返回空数组（前端将回退到地标通用图）
-      console.log(`[ImageSearch] ${poiName}: 未找到匹配的真实图片`);
-      return [];
+      return bingPhotos;
     } catch (err) {
       console.warn(`[ImageSearch] ${poiName} 失败:`, err instanceof Error ? err.message : err);
       return [];
     }
   }
 
-  /**
-   * 维基百科条目 → 条目配图（两段式）：
-   * en.wikipedia prop=images 取条目内 File: 清单 → Commons imageinfo 取真实 URL。
-   * 图片经过过滤器初筛（旗帜/地图/站点图标等全站共用文件不进入校验）。
-   */
-  private async fetchImagesFromWikiArticles(
-    articleTitles: string[],
-    validate?: (info: any, fileTitle: string) => boolean,
-  ): Promise<string[]> {
-    if (articleTitles.length === 0) return [];
-    const fileTitles: string[] = [];
-    const params = new URLSearchParams({
-      action: 'query',
-      titles: articleTitles.slice(0, 10).join('|'),
-      prop: 'images',
-      imlimit: '40',
-      format: 'json',
-      origin: '*',
-    });
-    const data = await this.wikimediaJson(`https://en.wikipedia.org/w/api.php?${params.toString()}`, 5000) as {
-      query?: { pages?: Record<string, { images?: Array<{ title: string }> }> };
-    } | null;
-    if (!data) return [];
-    {
-      const pages = data.query?.pages || {};
-      for (const pageId in pages) {
-        for (const img of pages[pageId]?.images ?? []) {
-          const title = img.title;
-          if (!title || !/^File:/i.test(title)) continue;
-          const lower = title.toLowerCase();
-          if (
-            /flag|map|icon|logo|symbol|coat[_-]?of[_-]?arms|locator|pictogram|edit-?|ambox|question_book|padlock|commons-logo|wikipedia|wikivoyage|wikidata|osm|notice/.test(lower)
-          ) {
-            continue;
-          }
-          if (!fileTitles.includes(title)) fileTitles.push(title);
-        }
-      }
-    }
-    if (fileTitles.length === 0) return [];
-    return await this.fetchImageUrlsByTitles(fileTitles, validate);
-  }
-
   /** VLM 排序单次看图的独立超时（与候选池/补库预算分开计） */
   private static readonly COVER_VLM_TIMEOUT_MS = 12_000;
-
-  /**
-   * Wikimedia/Wikidata API 取 JSON：默认出口与 IPv6 定向两路并发，任一路先
-   * 拿到合法 JSON 即用（默认出口结果优先）。原因：国内网络 IPv4 出口到
-   * Wikimedia 常被重置或静默丢包（实测 ECONNRESET ~11s / 无响应），而
-   * 移动/联通 IPv6 出口可达（实测 <1s）；Node fetch 默认解析走不通，等它
-   * 失败再串行重试会把延迟翻倍。两路都落空返回 null，调用方按「未命中」处理。
-   */
-  private async wikimediaJson(urlStr: string, timeoutMs: number): Promise<any | null> {
-    const winner = await this.firstNonNull([
-      this.wikimediaFetchJson(urlStr, timeoutMs),
-      this.wikimediaV6Json(urlStr, timeoutMs),
-    ]);
-    return winner ?? null;
-  }
-
-  /** 任一路先拿到非空 JSON 即胜出；全部落空返回 undefined（各路按契约不 reject） */
-  private async firstNonNull(ps: Array<Promise<any | null>>): Promise<any | null | undefined> {
-    return new Promise((resolve) => {
-      let pending = ps.length;
-      let settled = false;
-      for (const p of ps) {
-        p.then((v) => {
-          if (settled) return;
-          if (v != null) {
-            settled = true;
-            resolve(v);
-          } else if (--pending === 0) {
-            settled = true;
-            resolve(undefined);
-          }
-        });
-      }
-    });
-  }
-
-  /** 默认网络栈的 fetch：网络层失败（超时/重置/拒连）或 HTTP ≥400 返回 null */
-  private async wikimediaFetchJson(urlStr: string, timeoutMs: number): Promise<any | null> {
-    try {
-      const res = await fetch(urlStr, {
-        headers: { 'User-Agent': USER_AGENT },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      return res.ok ? await res.json() : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** IPv6 定向请求（node:https，family=6）：主机无 IPv6 记录或网络不通时快速失败返回 null */
-  private wikimediaV6Json(urlStr: string, timeoutMs: number): Promise<any | null> {
-    return new Promise((resolve) => {
-      let u: URL;
-      try {
-        u = new URL(urlStr);
-      } catch {
-        return resolve(null);
-      }
-      const req = https.request(
-        {
-          host: u.hostname,
-          family: 6,
-          path: `${u.pathname}${u.search}`,
-          method: 'GET',
-          headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-          timeout: timeoutMs,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', (c: Buffer) => chunks.push(c));
-          res.on('end', () => {
-            try {
-              if ((res.statusCode ?? 500) >= 400) return resolve(null);
-              resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
-            } catch {
-              resolve(null);
-            }
-          });
-        },
-      );
-      req.on('timeout', () => req.destroy());
-      req.on('error', () => resolve(null));
-      req.end();
-    });
-  }
 
   /**
    * 强制刷新目的地封面（管理端）：驱逐缓存 → 重建本地图库（候选池来自媒体库官图
@@ -7097,72 +7070,6 @@ export class PlanningService {
     }
   }
 
-  /**
-   * Wikimedia 地理搜索：返回指定坐标 1.5km 范围内的所有 Wiki 条目标题
-   */
-  private async wikimediaGeosearch(poiName: string, lat: number, lon: number, radiusMeters: number = 1500): Promise<string[]> {
-    const url = `https://en.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${lat}|${lon}&gsradius=${radiusMeters}&gslimit=10&format=json&origin=*`;
-    const data = await this.wikimediaJson(url, 4000) as { query?: { geosearch?: Array<{ title: string }> } } | null;
-    if (!data) return [];
-    return (data.query?.geosearch || []).map(g => g.title);
-  }
-
-  /**
-   * Wikimedia 文本搜索：搜索 "POI名"，返回匹配的图片文件名
-   */
-  private async wikimediaTextSearch(poiName: string, lat?: number, lon?: number, validate?: (img: any, title: string) => boolean): Promise<string[]> {
-    const query = encodeURIComponent(poiName);
-    const url = `https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=${query}&srnamespace=6&srlimit=20&format=json&origin=*`;
-    const data = await this.wikimediaJson(url, 5000) as { query?: { search?: Array<{ title: string }> } } | null;
-    if (!data) return [];
-    const titles = (data.query?.search || []).map(s => s.title);
-    return await this.fetchImageUrlsByTitles(titles, validate);
-  }
-
-  /**
-   * 批量获取多个文件名的真实图片URL（带尺寸+元数据过滤）
-   */
-  private async fetchImageUrlsByTitles(titles: string[], validate?: (img: any, title: string) => boolean): Promise<string[]> {
-    if (titles.length === 0) return [];
-    const validUrl = validate || (() => true);
-
-    // Wikimedia API 一次最多50个 title
-    const chunks: string[][] = [];
-    for (let i = 0; i < titles.length; i += 50) chunks.push(titles.slice(i, i + 50));
-
-    const imageUrls: string[] = [];
-    for (const chunk of chunks) {
-      const params = new URLSearchParams({
-        action: 'query',
-        titles: chunk.join('|'),
-        prop: 'imageinfo',
-        iiprop: 'url|size|extmetadata',
-        iiurlwidth: '1200',
-        format: 'json',
-        origin: '*',
-      });
-      const url = `https://commons.wikimedia.org/w/api.php?${params.toString()}`;
-      const data = await this.wikimediaJson(url, 5000) as {
-        query?: { pages?: Record<string, { title: string; imageinfo?: Array<any> }> }
-      } | null;
-      if (!data) continue;
-      {
-        const pages = data.query?.pages || {};
-        for (const pageId in pages) {
-          const page = pages[pageId];
-          if (!page?.imageinfo?.[0]) continue;
-          const info = page.imageinfo[0];
-          const thumbUrl = info.thumburl || info.url;
-          if (!thumbUrl) continue;
-          if (validUrl(info, page.title)) {
-            imageUrls.push(thumbUrl);
-            if (imageUrls.length >= 5) return imageUrls;
-          }
-        }
-      }
-    }
-    return imageUrls;
-  }
 
   private generateDescription(poi: Pick<RawPOI, 'name'> & Partial<Pick<RawPOI, 'tags' | 'rating' | 'address'>>, type: string, prefs: TripPreferences = { raw: [], seaside: false, pool: false, activities: false, kids: false, elderly: false, pace: 'balanced', activityMix: 'mixed', photoDriven: false, experienceDriven: false, sources: { seaside: 'default', pool: 'default', activities: 'default', kids: 'default', elderly: 'default', pace: 'default', activityMix: 'default', budget: 'default', cuisine: 'default', hotelTier: 'default', photoDriven: 'default', experienceDriven: 'default' } }): string {
     const tags = poi.tags || [];

@@ -37,8 +37,10 @@ import {
 } from "./pricing-service.js";
 import {
   lookupAiTravelAdvice,
+  renderAiTravelPlanOwn,
   type AiTravelPlan,
 } from "./travel-live-pricing.js";
+import { travelMediaStore } from "./travel-media-store.js";
 
 type Deps = {
   travelPlanningService: PlanningService;
@@ -336,6 +338,91 @@ function summarizeItinerary(result: unknown): Record<string, unknown> {
   };
 }
 
+/**
+ * 正文图片必须是**绝对地址**：媒体库本地图存的是 `/travel/media/assets/...`
+ * （相对路径，客户端卡片渲染有补全，但 Markdown 内联图 `![x](url)` 没有——
+ * `_InlineImage` 直接把 url 交给 Image.network，相对路径会加载失败）。
+ * 公开基址可用 NEXTBOT_PUBLIC_BASE_URL 覆盖，缺省按线上域名。
+ */
+const PUBLIC_MEDIA_BASE = (
+  process.env.NEXTBOT_PUBLIC_BASE_URL?.trim().replace(/\/+$/, "") || "https://nextbot.top"
+).replace(/\/+$/, "");
+
+function absoluteMediaUrl(raw: string): string {
+  const url = (raw ?? "").trim();
+  if (!url) return "";
+  if (/^https?:\/\//i.test(url)) return url;
+  if (url.startsWith("//")) return `https:${url}`;
+  if (url.startsWith("/")) return `${PUBLIC_MEDIA_BASE}${url}`;
+  return url;
+}
+
+/**
+ * 景点配图解析（2026-12-14 用户要求「推荐的景点各配一张图，放一张就行」）。
+ *
+ * 只用真实媒体：本地媒体库（飞猪官图优先 / 高德实拍兜底）直读为主，
+ * 缺图按**单点小预算**补一次（整体 2.5s 封顶、最多 6 个景点），补不到就不配图——
+ * 正文质量优先，绝不为配图把 20s 的主链再拖长。图库端口（必应/免版权图库）
+ * 仍不下发（2026-12-11 用户定调）。
+ */
+async function resolveAttractionImages(
+  plan: AiTravelPlan,
+  city: string,
+  service: PlanningService,
+): Promise<Record<string, string>> {
+  const names = [
+    ...new Set(
+      (plan.sections ?? [])
+        .filter((s) => s.kind === "attractions")
+        .flatMap((s) => s.items.map((i) => i.name.trim()))
+        .filter(Boolean),
+    ),
+  ].slice(0, 6);
+  const out: Record<string, string> = {};
+  if (!names.length) return out;
+
+  // 阶段1（2026-12-15 用户定调：别一个景点打一次）：一次城市级榜单换整批官图。
+  // 原来 6 个景点各打一次 search-poi --keyword（单次 0.8~1.7s），3.5s 封顶后尾部
+  // 必落空；现在一次 --city-name（30 分钟缓存）+ 按名匹配，整批同档完成。
+  try {
+    const batch = await Promise.race([
+      service.batchAttractionImages(names, city),
+      new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve({}), 4_000)),
+    ]);
+    for (const [name, url] of Object.entries(batch)) {
+      const abs = absoluteMediaUrl(url);
+      if (abs) out[name] = abs;
+    }
+  } catch {
+    /* 批量失败退回逐点兜底 */
+  }
+
+  // 阶段2：榜单里没覆盖的（飞猪未收录 / 名称对不上）才逐点兜底
+  const missing = names.filter((n) => !out[n]);
+  await Promise.all(
+    missing.map(async (name) => {
+      try {
+        // 3.5s 封顶：这批是「榜单 10 条里没有」的长尾，一次 search-poi --keyword
+        // 约 1.8s + 图片下载约 1.6s，2.5s 会把已经拿到的图掐掉（实测西溪湿地
+        // 3.4s 完成却被 2.5s 截断）。批量已经把大多数景点变成零成本，长尾少而慢
+        // 是可以接受的。
+        await Promise.race([
+          service.backfillMediaForPoi(name, "attraction", undefined, undefined, city),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_500)),
+        ]);
+        const url = absoluteMediaUrl(
+          travelMediaStore.imageUrls("attraction", name, undefined, city)[0] ?? "",
+        );
+        if (url) out[name] = url;
+      } catch {
+        /* 取图失败不影响正文 */
+      }
+    }),
+  );
+  return out;
+}
+
+
 export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[] {
   const { travelPlanningService, getUserTravelProfile, poiVideoBackfill, aiSearchAdvice } = deps;
   const askAiTravel = aiSearchAdvice ?? lookupAiTravelAdvice;
@@ -348,6 +435,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       displayName: "生成旅游行程规划",
       description:
         "一次飞猪 ai-search 直接出方案：把用户的出行原话原样传给飞猪实时语义搜索，拿回一份带景点/酒店/交通建议与真实链接的 Markdown 成稿，系统把它原文展示给用户。不追问目的地/天数/出发地，不生成按天的结构化行程卡——本工具返回的 Markdown 就是最终正文。" +
+        "【先调用、后追问·2026-12-14 用户定稿】用户说了一句出行需求就**直接调用本工具**，调用前严禁追问「哪天出发/玩几天/几个人/预算多少/从哪出发」——这些信息用户没说就按原话去搜，飞猪成稿会按需求给建议。缺参数不构成追问理由，更不要因为 days/startDate 没给就先反问。" +
         "【强制调用】凡用户要出行安排、旅游攻略、行程建议（无论是表格还是清单），必须先调用本工具；严禁不调工具自己手写逐日行程。" +
         "触发表达包括但不限于「帮我规划去X的行程」「去X玩几天怎么安排」「X旅游攻略」「X自由行」「周末附近游玩」「十一去北京玩有什么攻略」「去大理玩三天怎么安排」「带娃去哪玩」；用户只回复目的地名称（如单独发「兴义」）或天数/偏好时也算规划请求，必须调用。" +
         "【参数】input 传用户原话（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination/origin/days/preferences 仅在模型已明确对齐时显式传入，没说就别猜、别因缺这些阻塞调用。用户点名的景点/酒店写进 input 即可。" +
@@ -361,7 +449,7 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       parameters: [
         { name: "input", type: "string", required: true, description: "用户自然语言需求（如「去成都玩5天，喜欢美食和古迹」）" },
         { name: "destination", type: "string", required: false, description: "目的地（如 成都/大理/东京），input 已含时可不传" },
-        { name: "days", type: "number", required: false, description: "行程天数。未提供且无法从需求中解析时，本工具返回需要确认的缺口，不自行假定天数" },
+        { name: "days", type: "number", required: false, description: "行程天数（可选）。用户没说天数时不要追问，直接按原话调用本工具（ai-search 会按需求给建议）；明确说了就传，仅用于提升检索精度" },
         { name: "preferences", type: "array", required: false, description: "偏好标签数组（如 ['美食','古迹','亲子']）" },
         { name: "origin", type: "string", required: false, description: "出发地城市（大交通方式判定的前提）；未传时服务端按实时定位补并在回执标注「按定位」" },
         { name: "startDate", type: "string", required: false, description: "出发日 YYYY-MM-DD；未传按今天起排" },
@@ -417,10 +505,21 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
           aiPlan = null;
         }
         if (aiPlan?.markdown?.trim()) {
+          // 景点配图：查库直读 + 缺图小预算补一次，然后按（可能带图的）结构重排正文。
+          // 缓存里存的是不带图的基础稿，这里重排不写回缓存，图随每次请求现场解析。
+          //
+          // 只在 **已经是自渲染稿** 时重排（ownRender）：若上游因形态漂移回退了原文，
+          // 这里再 renderAiTravelPlanOwn 会把原文里解析不了的部分又丢一遍。
+          const images = aiPlan.ownRender
+            ? await resolveAttractionImages(aiPlan, explicitDest || "", travelPlanningService)
+            : {};
+          const markdown = Object.keys(images).length
+            ? renderAiTravelPlanOwn(aiPlan, images)
+            : aiPlan.markdown;
           return {
             ok: true,
             source: "flyai-ai-search",
-            markdown: aiPlan.markdown,
+            markdown,
             destination: explicitDest || undefined,
             // 解析候选：下游按需查实价出交通/住宿卡用；ai-search 本身不给结构化价格。
             candidates: {
@@ -753,11 +852,10 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       version: "1.0.0",
       displayName: "目的地种草候选（规划前选择卡）",
       description:
-        "规划前给用户出「种草选择卡」：景点/住宿两类候选，条数按游玩天数动态（每天 2 条 + 4 条多样化冗余位，1~6 天及以上对应 6~16 条），景点段热门优先置顶、尾部只补 ≤4 条小众分散项（按商圈与位置错开的好玩但没那么热门的选项），住宿按评分取前列，每条带实拍图（本地媒体库缓存，未命中自动抓取）与推荐度（评分换算）。" +
+        "【默认不调用·2026-12-14 用户定稿】行程规划请求**一律先调 travel.plan-itinerary**（用户原话直连 ai-search 直出成稿）：不要先调本工具、不要先问天数/日期/人数/预算、不要出「先挑景点」的勾选卡。只有用户**明确要求先看候选、想自己挑**（如「先列几个景点我挑」「有哪些值得去，列出来我选」）时才调用本工具：出完候选即停，不要接着生成行程。" +
+        "调用时输出「种草选择卡」：景点/住宿两类候选，条数按游玩天数动态（每天 2 条 + 4 条多样化冗余位，1~6 天及以上对应 6~16 条），景点段热门优先置顶、尾部只补 ≤4 条小众分散项（按商圈与位置错开的好玩但没那么热门的选项），住宿按评分取前列，每条带实拍图（本地媒体库缓存，未命中自动抓取）与推荐度（评分换算）。" +
         "候选已按用户画像个性化（收藏置顶、「不感兴趣」负反馈降权、出片/体验向加分），不同用户看到的不一样的榜单。" +
-        "【流程第一卡】只要用户要你做行程规划（「帮我规划去成都五天」「三亚4天想挑热门景点」「我想去大理玩」等，有没有「规划」这个词都算），本工具就是流程第一步：先出可勾选的种草选择卡（系统自动附卡），等用户勾选回传后再调 travel.plan-itinerary。用户点名了部分景点也照常出卡，其余候选仍可挑；只有当用户明确说「不用挑、直接排」时才跳过。本卡出完即停，禁止同一轮接着生成最终行程。" +
-        "用户选定后：选中的景点传 travel.plan-itinerary 的 wishlist、住宿传 stayWishlist，再生成正式行程。" +
-        "餐饮不在候选里（吃由用户自己在地图上决定）。" +
+        "用户挑完后：选中的景点传 travel.plan-itinerary 的 wishlist。餐饮不在候选里（吃由用户自己在地图上决定）。" +
         "用户不想挑就按返回数组的既有顺序代选并说明一句，不要反复追问。候选与实拍图来自真实地点库与图库抓取，不是榜单编造；每行的 metrics 只放真实取到的数（评分/报价/距离），拿不到就没有这条。",
       kind: "builtin",
       tags: ["travel", "种草", "候选", "规划前", "选择卡"],

@@ -124,6 +124,24 @@ export interface ToolCardPayload {
     posts?: Array<{ title: string }>;
   };
   /**
+   * 结构化导航数据（仅 travel_nav 卡携带，2026-12-15）：客户端直读渲染 2D 路线导航卡，
+   * 无需再从 items 文本里正则猜公里数/耗时。坐标为 WGS-84（与行程页同基准），
+   * 只在结构化字段里走，绝不进 items 文本（坐标不进用户可见内容）。
+   */
+  travelNav?: {
+    from: { latitude: number; longitude: number; name: string };
+    to: { latitude: number; longitude: number; name: string };
+    mode: string;
+    distanceKm?: number;
+    durationMin?: number;
+    /** 真实路网折线 [lng, lat]（WGS-84）；空数组=拿不到路网，只标两端点 */
+    routePoints: Array<[number, number]>;
+    /** 高德网页导航兜底链接（页内轻应用不可用时用户仍能真实导航） */
+    legUrl?: string;
+    /** 页内逐段导航会话 id（客户端加载 /travel-map/mobile?navPlan=<id>） */
+    navPlanId?: string;
+  };
+  /**
    * 操作按钮（客户端渲染为 AgentActionChoiceCard，点击经 chat.user_action 回传，
    * 由 LLM 按按钮 label 语义理解执行——通用按钮模式，无服务端 actionId 硬路由）。
    * 如支付确认卡：「我已完成支付，帮我确认」/「稍后再说」。
@@ -198,6 +216,95 @@ function shortTime(value: unknown, timezone?: string): string {
   }
 }
 
+/**
+ * 导航卡（travel_nav，2026-12-15 用户定稿）。
+ *
+ * 卡面 = 2D 地图（客户端与叫车卡同源引擎，2026-12-15 统一 2D）+ 起终点/全程数据，
+ * 点卡片直接进逐段导航。坐标为 WGS-84，只走结构化字段 travelNav。
+ * 关键取舍：路网折线拿不到时**不出假线**——routePoints 空数组，卡面如实写
+ * 「进入后由导航源规划」，用户点进去仍是真实导航。
+ */
+function buildTravelNavCard(r: Record<string, unknown>): ToolCardPayload | null {
+  const pointOf = (
+    raw: unknown,
+  ): { latitude: number; longitude: number; name: string } | null => {
+    if (!raw || typeof raw !== "object") return null;
+    const p = raw as Record<string, unknown>;
+    const lat = num(p.latitude);
+    const lng = num(p.longitude);
+    if (lat == null || lng == null) return null;
+    return { latitude: lat, longitude: lng, name: str(p.name) || "目的地" };
+  };
+
+  const from = pointOf(r.navFrom);
+  const to = pointOf(r.navTo);
+  if (!from || !to) return null;
+
+  const modeRaw = str(r.mode) || "driving";
+  const modeWord =
+    modeRaw === "walking" ? "步行" : modeRaw === "transit" ? "公交" : modeRaw === "cycling" ? "骑行" : "驾车";
+  const distanceKm = num(r.distanceKm);
+  const durationMin = num(r.durationMin);
+
+  const routePoints: Array<[number, number]> = Array.isArray(r.routePoints)
+    ? (r.routePoints as unknown[])
+        .map((p): [number, number] | null => {
+          if (!Array.isArray(p) || p.length < 2) return null;
+          const lng = Number((p as unknown[])[0]);
+          const lat = Number((p as unknown[])[1]);
+          return Number.isFinite(lat) && Number.isFinite(lng) ? [lng, lat] : null;
+        })
+        .filter((p): p is [number, number] => p !== null)
+    : [];
+
+  const items: ToolCardItem[] = [
+    { type: "check", text: `${from.name} → ${to.name}` },
+  ];
+  if (distanceKm != null) items.push({ type: "num", text: `全程约 ${distanceKm} 公里` });
+  const durationText = str(r.durationText) || (durationMin != null ? `${Math.round(durationMin)} 分钟` : "");
+  if (durationText) items.push({ type: "num", text: `${modeWord}约 ${durationText}` });
+  items.push({
+    type: routePoints.length >= 2 ? "check" : "warn",
+    text:
+      routePoints.length >= 2
+        ? `已按真实路网规划（${modeWord}）`
+        : "路网数据暂不可用，进入后由导航源规划路线",
+  });
+
+  return {
+    title: `导航 · 到 ${to.name}`,
+    items,
+    footer: "点卡片进入逐段导航（真实路况，可随时结束）",
+    cardType: "travel_nav",
+    travelNav: {
+      from,
+      to,
+      mode: modeRaw,
+      ...(distanceKm != null ? { distanceKm } : {}),
+      ...(durationMin != null ? { durationMin } : {}),
+      routePoints,
+      ...(str(r.legUrl) ? { legUrl: str(r.legUrl) } : {}),
+      ...(str(r.navPlanId) ? { navPlanId: str(r.navPlanId) } : {}),
+    },
+  };
+}
+
+/** 复合工具 action → 原细分工具名（卡片按名字回落到既有 builder） */
+const TRAVEL_ACTION_TOOL: Record<string, string> = {
+  plan: "travel.plan-itinerary",
+  route: "travel.compute-route",
+  depart: "travel.departure-advice",
+  poi: "travel.search-poi",
+  destination: "travel.destination-info",
+  itinerary: "travel.get-itinerary",
+  edit: "travel.edit-itinerary",
+  approve: "travel.approve-plan",
+  pickup: "travel.pickup-answer",
+  ticket: "travel.parse-ticket",
+  tickets: "travel.list-tickets",
+  packing: "travel.packing-list",
+};
+
 const BUILDERS: Record<string, ToolCardBuilder> = {
   /**
    * 注意（2026-11-05 用户定稿）：search_web **不再注册 builder**。
@@ -219,6 +326,18 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
    *   转写为用户消息，LLM 按语义把选中项填 wishlist/stayWishlist。
    * 勾选口径：一律 picked=false——选谁全部由用户定，服务端不替用户预选。
    */
+  // ── 出行（2026-12-15 复合入口）──
+  // travel.navigate 直接出 2D 路线导航卡；复合工具按 action 分派到原细分 builder
+  // （plan 的行程双面板卡不走这里，见 render/cards.ts 的 travel_itinerary 特判）。
+  "travel.navigate": buildTravelNavCard,
+  travel: (r) => {
+    const action = str(r.action);
+    if (action === "navigate") return buildTravelNavCard(r);
+    const toolName = action ? TRAVEL_ACTION_TOOL[action] : undefined;
+    const inner = toolName ? BUILDERS[toolName] : null;
+    return inner ? inner(r) : null;
+  },
+
   "travel.destination-guide": (r) => {
     if (r.ok !== true) return null;
     const dest = str(r.destination) || "目的地";
@@ -1587,6 +1706,7 @@ export function buildCardMarker(payload: ToolCardPayload, leadText: string): str
     ...(payload.ugc ? { ugc: payload.ugc } : {}),
     ...(payload.priceCompare ? { priceCompare: payload.priceCompare } : {}),
     ...(payload.extra ? { extra: payload.extra } : {}),
+    ...(payload.travelNav ? { travelNav: payload.travelNav } : {}),
   });
   const parts: string[] = [];
   if (leadText.trim()) parts.push(leadText.trim());

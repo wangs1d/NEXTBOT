@@ -33,7 +33,13 @@ class ApkInstallPlugin(private val context: Context) : MethodChannel.MethodCallH
                 // 已安装包本体路径（/data/app/.../base.apk）：应用对自身 APK 有读权限，
                 // 且它与当初装进系统的分发包逐字节一致。差量更新在 update/ 目录没有
                 // 留存基线文件（手动安装的用户）时拿它当差量基线（2026-12-13）。
+                // 按 ABI 分包后这里就是「本 ABI 的单包」，天然可作同 ABI 差量基线。
                 result.success(context.applicationInfo?.sourceDir)
+            }
+            "device_abi" -> {
+                // 设备首选 ABI（如 arm64-v8a / armeabi-v7a）：客户端据此从 manifest
+                // 的 variants 里挑对应 ABI 的下载包与补丁，避免下到含两套 so 的 fat 包。
+                result.success(Build.SUPPORTED_ABIS.firstOrNull().orEmpty())
             }
             else -> result.notImplemented()
         }

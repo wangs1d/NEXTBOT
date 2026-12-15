@@ -67,29 +67,56 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
   }
 
   Future<void> _loadGallery() async {
-    PermissionState state;
-    try {
-      state = await PhotoManager.requestPermissionExtend();
-    } catch (_) {
-      state = PermissionState.denied;
-    }
-    if (!state.hasAccess && !state.isAuth) {
-      if (mounted) setState(() => _denied = true);
-      return;
-    }
-    try {
-      final List<AssetEntity> assets = await DeviceAlbumCache.instance.range(
-        0,
-        60,
-      );
-      if (!mounted) return;
+    // 秒显：命中共享缓存先铺首屏，不等平台通道（2026-12-14 回归修复）。
+    final List<AssetEntity> cached =
+        DeviceAlbumCache.instance.cachedRange(0, 60);
+    if (cached.isNotEmpty && mounted) {
       setState(() {
-        _assets.addAll(assets);
+        _assets
+          ..clear()
+          ..addAll(cached);
         _loading = false;
       });
-      unawaited(_warmThumbs(assets.take(12)));
+      unawaited(_warmThumbs(cached.take(12)));
+    }
+
+    // 后台静默刷新：path() 内部已做权限解析并缓存，不再每次开面板都
+    // 额外走一次 requestPermissionExtend 平台通道。
+    final AssetPathEntity? path = await DeviceAlbumCache.instance.path();
+    if (path == null) {
+      // 只有解析不到相册时才单独确认权限，给出明确的 denied 提示。
+      PermissionState state;
+      try {
+        state = await PhotoManager.requestPermissionExtend();
+      } catch (_) {
+        state = PermissionState.denied;
+      }
+      if (!state.hasAccess && !state.isAuth) {
+        if (mounted) setState(() => _denied = true);
+        return;
+      }
+    }
+    try {
+      final List<AssetEntity> assets =
+          await DeviceAlbumCache.instance.range(0, 60);
+      if (!mounted) return;
+      final bool changed = assets.length != _assets.length ||
+          (assets.isNotEmpty &&
+              _assets.isNotEmpty &&
+              assets.first.id != _assets.first.id);
+      if (changed) {
+        setState(() {
+          _assets
+            ..clear()
+            ..addAll(assets);
+          _loading = false;
+        });
+        unawaited(_warmThumbs(assets.take(12)));
+      } else if (_loading) {
+        setState(() => _loading = false);
+      }
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && _assets.isEmpty) setState(() => _loading = false);
     }
   }
 
@@ -115,21 +142,26 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     }
   }
 
-  /// 4 路一批预热缩略图，每批完成刷新一次，避免逐张 setState 抖动。
+  /// 缩略图预热统一走共享缓存的 4 路并发（尺寸与面板格子一致），
+  /// 全部完成后只刷新一次；此前每批 setState 会和网格的按需请求抢通道。
   Future<void> _warmThumbs(Iterable<AssetEntity> assets) async {
-    final List<AssetEntity> list = assets.toList(growable: false);
-    const int batch = 4;
-    for (int i = 0; i < list.length; i += batch) {
-      final int end = i + batch <= list.length ? i + batch : list.length;
-      await Future.wait(<Future<Uint8List?>>[
-        for (final AssetEntity asset in list.sublist(i, end))
-          DeviceAlbumCache.instance
-              .thumbFor(asset, size: DeviceAlbumCache.cellThumbSize)
-              .catchError((Object _) => null),
-      ]);
-      if (!mounted) return;
-      setState(() {});
-    }
+    await DeviceAlbumCache.instance.warm(
+      assets,
+      size: DeviceAlbumCache.cellThumbSize,
+    );
+    if (mounted) setState(() {});
+  }
+
+  bool _thumbRefreshScheduled = false;
+
+  /// 同一帧内回来的多张缩略图合并成一次重建。
+  void _scheduleThumbRefresh() {
+    if (_thumbRefreshScheduled || !mounted) return;
+    _thumbRefreshScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _thumbRefreshScheduled = false;
+      if (mounted) setState(() {});
+    });
   }
 
   /// 预热范围之外的格子按需补缩略图（同图只请求一次）。
@@ -142,9 +174,8 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     if (!_thumbRequested.add(asset.id)) return;
     DeviceAlbumCache.instance
         .thumbFor(asset, size: DeviceAlbumCache.cellThumbSize)
-        .then((_) {
-      if (mounted) setState(() {});
-    }).catchError((Object _) {});
+        .then((_) => _scheduleThumbRefresh())
+        .catchError((Object _) {});
   }
 
   /// 相册资源 → VisionWireFrame（2048px 平台缩略图）。

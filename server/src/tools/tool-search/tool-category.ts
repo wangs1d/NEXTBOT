@@ -140,12 +140,12 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
   },
   {
     name: "travel",
-    summary: "行程规划/POI/路线/目的地信息（技能注册，生产环境可见）",
+    summary: "出行（复合入口：规划/路程/出发/导航/POI/目的地/票夹）+ 飞猪全品类检索",
     prefixes: ["travel."],
     // flyai：飞猪全品类检索复合入口（酒店/机票/火车/景点门票/旅游商品/万豪）。
-    // 无点号名不会被前缀派生归域，必须显式挂到 travel，否则域预载与
-    // tool_discover({domain:"travel"}) 都看不到它。
-    secondaryTools: ["flyai"],
+    // travel：出行复合工具（2026-12-15，无点号）——同上，前缀派生归不到域，
+    // 必须显式挂，否则 tool_discover({domain:"travel"}) 拉不到它。
+    secondaryTools: ["flyai", "travel"],
   },
   {
     name: "code",

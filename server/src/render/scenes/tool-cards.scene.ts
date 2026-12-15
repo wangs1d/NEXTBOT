@@ -13,6 +13,7 @@
  */
 
 import { buildToolCard, lookupToolCardBuilder } from "../../services/tool-card-registry.js";
+import { isTravelPlanTool } from "../../services/travel-plan-tool-match.js";
 import type { CardSpec, TurnEffect } from "../types.js";
 import type { RenderScene, SceneContext, SceneMatch } from "./types.js";
 
@@ -54,7 +55,14 @@ export function decideToolCards(
   const cards: CardSpec[] = [];
   if (mediaCardCount > 0) cards.push({ kind: "media", topic: "media" });
 
-  const travel = okResults(effects, (t) => t === TRAVEL_TOOL)[0];
+  // 行程规划回执：原细分名与复合工具（travel + action=plan）同口径识别
+  // （2026-12-15：复合工具跑完 plan 若仍按名字硬比，行程卡会整轮缺席）
+  const travelEffect = effects.find(
+    (e) => e.status === "ok" && e.result && isTravelPlanTool(e.tool, e.result as Record<string, unknown>),
+  );
+  const travel = travelEffect
+    ? { tool: travelEffect.tool, result: travelEffect.result as Record<string, unknown> }
+    : undefined;
   // 2026-12-14 新主链路：一次飞猪 ai-search 的 Markdown 成稿直接当正文，
   // 不产出含 POI 的结构化行程 → 不出 travel_itinerary / travel_brief 旅游总卡。
   // 判断信号：source=flyai-ai-search 且无结构化 days[]。老引擎结果照旧出卡。
@@ -74,7 +82,7 @@ export function decideToolCards(
   // 明确的参数再调一次工具即可。
   const needInputResult = effects.find(
     (e) =>
-      e.tool === TRAVEL_TOOL &&
+      isTravelPlanTool(e.tool, e.result as Record<string, unknown> | undefined) &&
       e.result &&
       Array.isArray((e.result as Record<string, unknown>).needInput) &&
       ((e.result as Record<string, unknown>).needInput as unknown[]).length > 0,

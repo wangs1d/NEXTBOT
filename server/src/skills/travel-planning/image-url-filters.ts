@@ -1,6 +1,6 @@
 /**
  * POI 配图 URL 过滤器（共享）：
- *   - Wikimedia / 必应两条取图链路共用的文件名黑名单；
+ *   - 历史取图链路（Wikimedia/必应，均已下线）的文件名黑名单；
  *   - 图库水印站 host 黑名单（2026-10-15 建立，2026-12-02 从
  *     travel-planning-service.ts 抽出共享——此前 backfill 用的 bing-photos.ts
  *     没挂这层过滤，实测「京都 金阁寺」返回摄图网 699pic 水印图）。

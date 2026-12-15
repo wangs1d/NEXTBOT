@@ -104,6 +104,16 @@ class DeviceAlbumCache {
     return page;
   }
 
+  /// 同步读取已缓存的 [start,end) 区间；缓存不足返回空，调用方回退到
+  /// 异步 [range]。附件面板用它秒显首屏，不再每次打开都等平台通道枚举。
+  List<AssetEntity> cachedRange(int start, int end) {
+    if (end <= start || start < 0 || start >= _assets.length) {
+      return const <AssetEntity>[];
+    }
+    final int stop = end > _assets.length ? _assets.length : end;
+    return _assets.sublist(start, stop);
+  }
+
   Future<AssetEntity?> latest() async {
     final AssetPathEntity? path = await this.path();
     if (path == null) return null;
@@ -130,14 +140,11 @@ class DeviceAlbumCache {
 
   /// 预热相册首页：枚举第一页资源，并把缩略图灌进内存 LRU。
   ///
-  /// 相册页网格要的是 [gridThumbSize]，角标/附件面板缓存的 [cellThumbSize]
-  /// 命中不了，必须按同一尺寸提前备好。用户点开相册时 [thumbFor] 全部
-  /// 命中内存，网格直接出图，不再一张张转圈。
-  Future<void> preload({
-    int count = 60,
-    int size = gridThumbSize,
-    int quality = thumbQuality,
-  }) {
+  /// 一次预热同时灌两种尺寸：附件面板/辅助拍照角标的 [cellThumbSize] 与
+  /// 相册页主网格的 [gridThumbSize]，各入口共用这一次，不重复走平台通道。
+  /// 用户点开附件面板或相册页时 [thumbFor] 全部命中内存，网格直接出图，
+  /// 不再一张张转圈。
+  Future<void> preload({int count = 60}) {
     final String? headId = _assets.isEmpty ? null : _assets.first.id;
     if (headId != null && headId == _preloadedHeadId) {
       return Future<void>.value();
@@ -145,19 +152,33 @@ class DeviceAlbumCache {
     final Future<void>? running = _preloadFuture;
     if (running != null) return running;
     final Future<void> future =
-        _preloadHead(count: count, size: size, quality: quality);
+        _preloadHead(count: count);
     _preloadFuture = future;
     return future.whenComplete(() => _preloadFuture = null);
   }
 
-  Future<void> _preloadHead({
-    required int count,
-    required int size,
-    required int quality,
-  }) async {
+  /// 相册权限已授予时才静默预热；未授权/未询问时直接跳过，不弹系统弹窗。
+  ///
+  /// 供聊天页等前台页面在进入时提前备好附件面板首屏；真正需要相册的
+  /// 入口（附件面板/相册页）再按现状申请权限。
+  Future<void> preloadQuiet({int count = 60}) async {
+    try {
+      final PermissionState state = await PhotoManager.getPermissionState(
+        requestOption: const PermissionRequestOption(),
+      );
+      if (!state.hasAccess && !state.isAuth) return;
+    } catch (_) {
+      return;
+    }
+    return preload(count: count);
+  }
+
+  Future<void> _preloadHead({required int count}) async {
     final List<AssetEntity> assets = await range(0, count);
     if (assets.isEmpty) return;
-    await warm(assets, size: size, quality: quality);
+    // 附件面板(240)优先灌——点「+」是最先暴露卡顿的入口；相册页(340)随后。
+    await warm(assets, size: cellThumbSize);
+    await warm(assets, size: gridThumbSize);
     _preloadedHeadId = assets.first.id;
   }
 

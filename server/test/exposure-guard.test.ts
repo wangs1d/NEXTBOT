@@ -15,10 +15,11 @@ import { RESIDENT_TOOLS } from "../src/tools/exposure/residency.js";
 import { prepareToolsWithToolSearch } from "../src/tools/tool-search/index.js";
 import { resetToolSearchConfigForTests } from "../src/tools/tool-search/env.js";
 
-/** 冻结快照（2026-12-14 车道拆除后统一常驻面；同日加入 voice.* 语音合成推送族）：改常驻名单必须同步这里，评审可见 diff。 */
+/** 冻结快照（2026-12-14 车道拆除后统一常驻面；同日加入 voice.* 语音合成推送族；2026-12-15 加入出行复合入口 travel + 专门导航 travel.navigate）：改常驻名单必须同步这里，评审可见 diff。 */
 const GOLDEN_RESIDENT = [
   "agent", "background_task", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall",
-  "ride_hailing", "tool_discover", "tool_invoke", "voice.send_message", "voice.speak", "web_fetch", "web_search",
+  "ride_hailing", "tool_discover", "tool_invoke", "travel", "travel.navigate",
+  "voice.send_message", "voice.speak", "web_fetch", "web_search",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();

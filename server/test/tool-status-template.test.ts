@@ -37,6 +37,35 @@ test("参数化模板：出行带起终点", () => {
   );
 });
 
+test("参数化模板：出行复合/导航按 action 给文案，不误报「看票」", () => {
+  // 2026-12-15 真机事故：travel.navigate 命中 travel. 前缀 → 导航被写成「我在看…的票」
+  assert.equal(
+    renderToolStatusLine("travel.navigate", { from: "兴义", to: "街心花园" }),
+    "我在导航去街心花园",
+  );
+  assert.equal(
+    renderToolStatusLine("travel", { action: "route", to: "重庆" }),
+    "我在看从你这到重庆多远",
+  );
+  assert.equal(
+    renderToolStatusLine("travel", { action: "plan", to: "成都", days: 5 }),
+    "我在规划成都的行程",
+  );
+  assert.equal(
+    renderToolStatusLine("travel", { action: "poi", to: "大理", options: { type: "hotel" } }),
+    "我在找大理的景点和酒店",
+  );
+  // 票务 action 才用「看票」话术；options 里的终点也能取到
+  assert.equal(
+    renderToolStatusLine("travel", { action: "tickets" }),
+    null,
+  );
+  assert.equal(
+    renderToolStatusLine("travel_booking.search", { from: "上海", to: "成都" }),
+    "我在看上海到成都的票",
+  );
+});
+
 test("参数化模板：网页抓取族不亮域名，交给客户端兜底", () => {
   // 「我在读example.com」这种域名直出生硬且无信息量 → 返回 null，
   // 客户端用工具族文案（「我上网读读这篇」）。

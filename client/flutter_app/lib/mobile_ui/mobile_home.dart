@@ -635,9 +635,11 @@ class MobileHomePageState extends State<MobileHomePage>
     final Future<bool> entering =
         _chatController.enterSideChat(sessionId: chat.sessionId);
     _playSideEnterAnimation();
+    // 标题不等历史同步：controller 内部仍 await（多会话 trace 归属契约），
+    // 但主壳把「入场动画 + 顶栏标题」提前到网络等待之前（2026-12-14 修复）。
+    _chatController.setActiveSideTitle(chat.title);
     final bool ok = await entering;
     if (!mounted || !ok) return;
-    _chatController.setActiveSideTitle(chat.title);
   }
 
   /// 收起抽屉但不播动画（进入旁聊专用）。

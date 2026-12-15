@@ -93,11 +93,17 @@ class MobileSidebarState extends State<MobileSidebar> {
   }
 
   /// 重新拉取列表（每次打开抽屉 / 增删改后调用）。
+  ///
+  /// 2026-12-14 回归修复：此前每次开抽屉都先把 loading 置真（标题闪
+  /// 「…」）、头像无条件 setState，再等网络回来重建列表。现在已有列表
+  /// 时静默刷新，只有首次空列表才显示 spinner；头像与列表并行拉取，
+  /// 且路径没变时不触发重建。
   Future<void> reload() async {
     final int seq = ++_requestSeq;
+    if (mounted && _chats.isEmpty) setState(() => _loading = true);
+    final Future<List<SideChatSummary>> listing = _api.list(query: _query);
     unawaited(_loadAvatar());
-    if (mounted) setState(() => _loading = true);
-    final List<SideChatSummary> list = await _api.list(query: _query);
+    final List<SideChatSummary> list = await listing;
     if (!mounted || seq != _requestSeq) return;
     setState(() {
       _chats = list;
@@ -107,7 +113,7 @@ class MobileSidebarState extends State<MobileSidebar> {
 
   Future<void> _loadAvatar() async {
     final String? path = await _avatarApi.fetchAvatarPath();
-    if (!mounted) return;
+    if (!mounted || path == _avatarPath) return;
     setState(() => _avatarPath = path);
   }
 
@@ -126,9 +132,18 @@ class MobileSidebarState extends State<MobileSidebar> {
       _toast("新建旁聊失败，请稍后再试");
       return;
     }
-    await reload();
-    if (!mounted) return;
+    // 乐观插入 + 立即入场：列表先有这一条，新界面不等第二次网络往返。
+    // 重拉放后台并行（2026-12-14 回归修复：此前是 create → reload →
+    // onOpenChat 三次串行，点「新建旁聊」每次都要等一整串 RTT）。
+    setState(() {
+      _chats = <SideChatSummary>[
+        created,
+        ..._chats.where((SideChatSummary c) => c.id != created.id),
+      ];
+      _loading = false;
+    });
     widget.onOpenChat(created);
+    unawaited(reload());
   }
 
   Future<void> _renameChat(SideChatSummary chat) async {

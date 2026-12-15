@@ -36,6 +36,9 @@ enum ClientUpdatePhase {
   /// 补丁已下完，正在本地合成完整安装包（安卓差量路径）
   applying,
   downloaded,
+  /// 安卓：APK 已下好/合成好，但缺「安装未知应用」权限，已跳系统设置页。
+  /// 用户授权返回后从这个态直接续装（重新拉起安装器），绝不重新下载。
+  awaitingPermission,
   launching,
   failed,
 }
@@ -115,7 +118,9 @@ class ClientUpdateFlowController extends ChangeNotifier {
   Future<void> begin() async {
     if (_phase == ClientUpdatePhase.downloading ||
         _phase == ClientUpdatePhase.applying ||
-        _phase == ClientUpdatePhase.launching) {
+        _phase == ClientUpdatePhase.launching ||
+        // 待授权态：包已下好，用户该点「继续安装」而非重新开始下载
+        _phase == ClientUpdatePhase.awaitingPermission) {
       return;
     }
     if (!Platform.isWindows && !Platform.isAndroid) {
@@ -173,10 +178,14 @@ class ClientUpdateFlowController extends ChangeNotifier {
   ///   本应用不退出——用户可取消安装返回后再点一次。
   Future<void> restartToUpdate() async {
     final String? installer = _installerPath;
-    if (installer == null || _phase != ClientUpdatePhase.downloaded) {
+    // awaitingPermission：用户从系统设置页授权返回后点「继续安装」，APK 已在
+    // 本地，直接重走安装器；不再经过 begin()，所以绝不重新下载补丁/全量包。
+    if (installer == null ||
+        (_phase != ClientUpdatePhase.downloaded &&
+            _phase != ClientUpdatePhase.awaitingPermission)) {
       return;
     }
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || debugForceAndroidDelta) {
       await _installAndroidApk(installer);
       return;
     }
@@ -218,8 +227,13 @@ class ClientUpdateFlowController extends ChangeNotifier {
       case AndroidApkInstallResult.started:
         // 安装器接管后本应用可能被覆盖；回到已下载态，取消安装返回时还能再点
         _phase = ClientUpdatePhase.downloaded;
+        _error = null;
       case AndroidApkInstallResult.needPermission:
-        _fail("请先允许「安装未知应用」，返回后点重试");
+        // 关键修复：APK 已在 _installerPath，只差权限。进入「待授权」态，
+        // 界面给「授权完成，继续安装」按钮 → restartToUpdate 直接续装。
+        // 旧实现走 _fail→failed，按钮绑 begin()→重新下载 30MB 补丁，是 bug。
+        _phase = ClientUpdatePhase.awaitingPermission;
+        _error = "请在系统设置里允许「安装未知应用」，完成后点继续安装";
       case AndroidApkInstallResult.failed:
         _fail("无法启动安装器，请重试");
     }

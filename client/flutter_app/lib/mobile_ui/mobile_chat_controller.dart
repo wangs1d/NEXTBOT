@@ -627,13 +627,17 @@ class MobileChatController extends ChangeNotifier {
   /// 进入旁聊（独立线程）：切到该线程的消息桶 → 恢复本地历史 → 拉服务端线程历史。
   Future<bool> enterSideChat({required String sessionId}) async {
     if (sessionId.trim().isEmpty || sessionId == _activeSessionKey) return true;
+    final String key = sessionId.trim();
     _activateSession(
-      sessionId.trim(),
-      serverSessionId: sessionId.trim(),
-      sideSessionId: sessionId.trim(),
+      key,
+      serverSessionId: key,
+      sideSessionId: key,
     );
     notifyListeners();
-    await _loadSessionHistory(sessionId.trim());
+    // 历史同步必须 await：多会话并发下它与 WS 事件共享 trace 归属，
+    // 后台fire-and-forget 会让 chunk 落错线程（side_chat_concurrent_turns_test）。
+    // 不挡 UI 的做法在主壳 _openSideChat：动画/标题在 await 之前立即更新。
+    await _loadSessionHistory(key);
     return true;
   }
 

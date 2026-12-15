@@ -12,7 +12,10 @@ param(
   [string]$Remote = "root@47.98.122.29",
   [string]$DeployDir = "/opt/nextbot",
   [string]$ManifestUrl = "https://nextbot.top",
-  [switch]$SkipPackage
+  [switch]$SkipPackage,
+  # 逃生舱：明确知道 dist 就是想要的版本时（例如故意保留某个未改的模块）才加。
+  # 默认开启的新鲜度门禁会在「源码比 dist 新」时中止，避免把旧代码静默铺上线。
+  [switch]$SkipFreshnessCheck
 )
 $ErrorActionPreference = 'Stop'
 $Repo = Resolve-Path (Join-Path $PSScriptRoot '..\..')
@@ -35,6 +38,38 @@ SSH 公钥未授权，无法自动部署。请在服务器上执行一次（阿�
   exit 2
 }
 Write-Host "SSH OK"
+
+# ── 0.5 dist 新鲜度门禁（2026-12-14 事故加固） ──
+# 血泪：deploy-ecs.ps1 打包的是本地 server/dist，不是从源码现编译。改了 .ts 忘跑
+# npm run build:ts 就全量部署，tar 里装的是旧 dist，rsync --delete 把它铺满线上，
+# 表现为「部署把刚改好的功能又覆盖回旧版」（当天旅游打磨改动就因此漏发一轮）。
+# 这里在打包前逐个比对 src/**/*.ts 与 dist/**/*.js 的 mtime，只要有源码没编译就
+# 立即中止并列出文件，把静默覆盖变成显式报错。真的要用旧 dist 时加 -SkipFreshnessCheck。
+if (-not $SkipFreshnessCheck) {
+  Write-Host '== [0.5/5] dist 新鲜度门禁 =='
+  $srcRoot = Join-Path $Repo 'server\src'
+  $distRoot = Join-Path $Repo 'server\dist'
+  $stale = @()
+  if (Test-Path -LiteralPath $srcRoot) {
+    Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Filter '*.ts' | ForEach-Object {
+      # .d.ts 是纯声明文件，tsc 不会编译出 .js，不能算「未编译」（否则门禁永远拦）。
+      if ($_.Name -like '*.d.ts') { return }
+      $rel = $_.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\.ts$', '.js'
+      $js = Join-Path $distRoot $rel
+      if (-not (Test-Path -LiteralPath $js)) {
+        $stale += "$rel [缺少产物]"
+      } elseif ($_.LastWriteTime -gt (Get-Item -LiteralPath $js).LastWriteTime) {
+        $stale += $rel
+      }
+    }
+  }
+  if ($stale.Count -gt 0) {
+    Write-Host ("dist 落后于源码：{0} 个文件未编译，禁止打包（先 cd server; npm run build:ts）：" -f $stale.Count) -ForegroundColor Red
+    $stale | Select-Object -First 20 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    throw '源码比 dist 新，全量部署会把旧产物铺上线；请先编译，或确认后加 -SkipFreshnessCheck'
+  }
+  Write-Host 'dist 新鲜度 OK（src 无未编译产物）'
+}
 
 # ── 1. 打包（源码无关：dist/配置/锁文件；node_modules 在服务器端按 Linux 重装） ──
 if (-not $SkipPackage) {
@@ -62,7 +97,9 @@ if (-not $SkipPackage) {
     # 路由按 serverRoot()/web/ 读文件，不随 dist 编译——漏打包线上就是 404。
     'server/web',
     'server/scripts/admin-set-password.mjs',
-    'agent-world/package.json', 'agent-world/dist', 'agent-world/config', 'agent-world/deps', 'agent-world/data',
+    # agent-world/*（package/dist/config/deps/data）：模块已于 2026-12-14 下午整块下线
+    # （commit 02b350e8 / bc813155），目录在仓库里已不存在——清单留着会让 tar 直接
+    # 报「Couldn't visit directory」整包失败。以后再加同族模块记得同步这张表。
     'packages/agent-protocol/package.json', 'packages/agent-protocol/dist',
     'packages/picture/package.json', 'packages/picture/dist'
   )

@@ -47,7 +47,8 @@ test("消毒：外层加粗剥掉、spot_entity 取回纯名、链接不编造",
   assert.ok(plan!.markdown.includes("- 推荐理由：喀斯特峰林"), "要点行统一格式");
   assert.ok(!plan!.markdown.includes("**亮点**"), "要点标签的加粗不复存在");
   assert.ok(!plan!.markdown.includes("<spot_entity>"), "机器标记不能漏进正文");
-  assert.ok(plan!.markdown.includes("**兴义赵庄度假酒店**"), "无链接条目回退纯名加粗");
+  // 2026-12-14：条目名做成小标题（#### 名字），比段标题低一级，客户端按标题渲染
+  assert.ok(plan!.markdown.includes("#### 兴义赵庄度假酒店"), "无链接条目回退纯名小标题");
   // 解析候选照常工作（链接条目进 attractions；无 URL 的不编造）
   assert.equal(plan!.attractions.length, 2);
   assert.equal(plan!.attractions[0]!.name, "万峰林");

@@ -74,6 +74,57 @@ test("清单文件缺失：照常返回清单，补丁表为空", async () => {
   }
 });
 
+test("ABI 变体：合法变体保留（含各自补丁），无 url 的变体丢弃", async () => {
+  const { dir, cleanup } = withTempConfig(
+    JSON.stringify({
+      latest: "0.2.11",
+      minVersion: "0.2.0",
+      url: "https://cdn.example.com/NEXTBOT.apk",
+      notes: "",
+      channel: "byok",
+      sha256: "fat-sha",
+      patches: {},
+      variants: {
+        "arm64-v8a": {
+          url: "https://cdn.example.com/NEXTBOT-arm64-v8a.apk",
+          sha256: "arm64-sha",
+          patches: {
+            "0.2.10": {
+              url: "https://cdn.example.com/arm64.patch",
+              size: 40,
+              sha256: "arm64-patch-sha",
+              baseSize: 500,
+            },
+          },
+        },
+        "armeabi-v7a": {
+          sha256: "no-url-sha",
+          patches: {},
+        },
+      },
+    }),
+  );
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    const manifest = await readClientManifest("android");
+    assert.deepEqual(Object.keys(manifest.variants), ["arm64-v8a"]);
+    assert.equal(manifest.variants["arm64-v8a"]?.url, "https://cdn.example.com/NEXTBOT-arm64-v8a.apk");
+    assert.equal(manifest.variants["arm64-v8a"]?.sha256, "arm64-sha");
+    assert.deepEqual(manifest.variants["arm64-v8a"]?.patches, {
+      "0.2.10": {
+        url: "https://cdn.example.com/arm64.patch",
+        size: 40,
+        sha256: "arm64-patch-sha",
+        baseSize: 500,
+      },
+    });
+  } finally {
+    process.chdir(cwd);
+    cleanup();
+  }
+});
+
 test("按账号灰度：名单内看新版本，名单外与匿名看 defaultLatest 且无补丁", async () => {
   const { dir, cleanup } = withTempConfig(
     JSON.stringify({
@@ -93,6 +144,13 @@ test("按账号灰度：名单内看新版本，名单外与匿名看 defaultLat
       },
       targetAccounts: ["516927927@qq.com", " Alpha@Example.COM "],
       defaultLatest: "0.2.6",
+      variants: {
+        "arm64-v8a": {
+          url: "https://cdn.example.com/NEXTBOT-arm64-v8a.apk",
+          sha256: "arm64-sha",
+          patches: {},
+        },
+      },
     }),
   );
   const cwd = process.cwd();
@@ -102,12 +160,14 @@ test("按账号灰度：名单内看新版本，名单外与匿名看 defaultLat
     const targeted = await readClientManifest("android", null, "516927927@qq.com");
     assert.equal(targeted.latest, "0.2.8");
     assert.equal(targeted.patches["0.2.7"]?.url, "https://cdn.example.com/0.2.7-to-0.2.8.patch");
+    assert.equal(targeted.variants["arm64-v8a"]?.url, "https://cdn.example.com/NEXTBOT-arm64-v8a.apk");
     const targetedUpper = await readClientManifest("android", null, "alpha@example.com");
     assert.equal(targetedUpper.latest, "0.2.8");
     // 名单外 → defaultLatest 且补丁表清空（版本不大于本地 = 不弹更新）
     const outsider = await readClientManifest("android", null, "other@qq.com");
     assert.equal(outsider.latest, "0.2.6");
     assert.deepEqual(outsider.patches, {});
+    assert.deepEqual(outsider.variants, {});
     // 匿名（无 token）→ 同名单外，绝不看自报值
     const anonymous = await readClientManifest("android", null, null);
     assert.equal(anonymous.latest, "0.2.6");

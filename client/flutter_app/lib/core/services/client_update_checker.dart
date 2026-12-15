@@ -7,6 +7,7 @@ import "package:http/http.dart" as http;
 import "package:package_info_plus/package_info_plus.dart";
 
 import "../config/api_config.dart";
+import "./android_apk_installer.dart";
 import "./nb_http.dart";
 
 /// 差量补丁：把「客户端当前版本」的安装包逐字节还原成最新安装包。
@@ -54,6 +55,7 @@ class ClientManifest {
     required this.channel,
     this.sha256 = "",
     this.patches = const <String, ClientDeltaPatch>{},
+    this.variants = const <String, AbiVariant>{},
   });
 
   final String latest;
@@ -68,14 +70,26 @@ class ClientManifest {
   /// 差量补丁表：键 = 客户端当前版本（无键 = 该版本只能全量下载）
   final Map<String, ClientDeltaPatch> patches;
 
+  /// 按 ABI 分发的变体（可选）。键 = ABI（arm64-v8a / armeabi-v7a ...），
+  /// 每个变体带自己的 url/sha256/patches；老服务端不下发时为空，行为零变化。
+  final Map<String, AbiVariant> variants;
+
   factory ClientManifest.fromJson(Map<String, dynamic> json) {
-    final Map<String, ClientDeltaPatch> patches = <String, ClientDeltaPatch>{};
-    final Object? rawPatches = json["patches"];
-    if (rawPatches is Map) {
-      for (final MapEntry<Object?, Object?> e in rawPatches.entries) {
-        final ClientDeltaPatch? p = ClientDeltaPatch.fromJson(e.value);
-        final String key = e.key?.toString().trim() ?? "";
-        if (p != null && key.isNotEmpty) patches[key] = p;
+    final Map<String, ClientDeltaPatch> patches = _parsePatches(json["patches"]);
+    final Map<String, AbiVariant> variants = <String, AbiVariant>{};
+    final Object? rawVariants = json["variants"];
+    if (rawVariants is Map) {
+      for (final MapEntry<Object?, Object?> e in rawVariants.entries) {
+        final String abi = e.key?.toString().trim() ?? "";
+        if (abi.isEmpty || e.value is! Map<String, dynamic>) continue;
+        final Map<String, dynamic> v = e.value as Map<String, dynamic>;
+        final String url = v["url"]?.toString() ?? "";
+        if (url.isEmpty) continue; // 无下载地址的变体不可用，忽略
+        variants[abi] = AbiVariant(
+          url: url,
+          sha256: v["sha256"]?.toString() ?? "",
+          patches: _parsePatches(v["patches"]),
+        );
       }
     }
     return ClientManifest(
@@ -86,8 +100,52 @@ class ClientManifest {
       channel: json["channel"]?.toString() ?? "byok",
       sha256: json["sha256"]?.toString() ?? "",
       patches: patches,
+      variants: variants,
     );
   }
+
+  static Map<String, ClientDeltaPatch> _parsePatches(Object? raw) {
+    final Map<String, ClientDeltaPatch> patches = <String, ClientDeltaPatch>{};
+    if (raw is Map) {
+      for (final MapEntry<Object?, Object?> e in raw.entries) {
+        final ClientDeltaPatch? p = ClientDeltaPatch.fromJson(e.value);
+        final String key = e.key?.toString().trim() ?? "";
+        if (p != null && key.isNotEmpty) patches[key] = p;
+      }
+    }
+    return patches;
+  }
+
+  /// 按设备 ABI 解析出「实际生效」的下载参数：命中变体则替换 url/sha256/patches，
+  /// 版本字段（latest/minVersion/notes）始终取主清单——ABI 只影响「下哪个包」。
+  /// abi 为空、无匹配变体、或变体缺下载字段时原样返回，保证老包/老清单零影响。
+  ClientManifest resolvedForAbi(String abi) {
+    final AbiVariant? v = abi.isEmpty ? null : variants[abi];
+    if (v == null) return this;
+    return ClientManifest(
+      latest: latest,
+      minVersion: minVersion,
+      url: v.url,
+      notes: notes,
+      channel: channel,
+      sha256: v.sha256.isEmpty ? sha256 : v.sha256,
+      patches: v.patches.isEmpty ? patches : v.patches,
+      variants: const <String, AbiVariant>{},
+    );
+  }
+}
+
+/// 单个 ABI 变体的下载与差量参数。
+class AbiVariant {
+  const AbiVariant({
+    required this.url,
+    required this.sha256,
+    required this.patches,
+  });
+
+  final String url;
+  final String sha256;
+  final Map<String, ClientDeltaPatch> patches;
 }
 
 enum ClientUpdateStatus { upToDate, optionalUpdate, forcedUpdate }
@@ -217,7 +275,13 @@ Future<ClientUpdateCheckResult?> _checkClientUpdateUncached() async {
     if (res.statusCode != 200) return null;
     final dynamic body = jsonDecode(utf8.decode(res.bodyBytes));
     if (body is! Map<String, dynamic>) return null;
-    final ClientManifest manifest = ClientManifest.fromJson(body);
+    ClientManifest manifest = ClientManifest.fromJson(body);
+    // 按 ABI 分包：安卓上用设备首选 ABI 从 variants 里挑对应下载包/补丁；
+    // 老清单没有 variants 时 resolvedForAbi 原样返回，行为不变。
+    if (Platform.isAndroid) {
+      final String abi = await AndroidApkInstaller.deviceAbi();
+      manifest = manifest.resolvedForAbi(abi);
+    }
     if (manifest.latest.isEmpty || manifest.minVersion.isEmpty) return null;
 
     final Stopwatch piSw = Stopwatch()..start();

@@ -306,6 +306,8 @@ test("用户/概览接口：返回 lastActiveAt 与活跃统计；待办计数�
   const row = uj.users.find((u: { userId: string }) => u.userId === "active-user-2");
   assert.ok(row, "用户列表应包含刚注册用户");
   assert.ok(row.lastActiveAt, "用户行应带 lastActiveAt");
+  assert.equal(typeof row.online, "boolean", "用户行应带在线状态");
+  assert.equal(uj.stats.online, 0, "未装配在场服务时用户一律按离线展示");
   assert.ok(uj.stats.activeToday >= 1, "今日活跃应至少 1（刚 touch 过）");
   assert.equal(typeof uj.stats.active7d, "number");
 

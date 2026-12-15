@@ -1,28 +1,16 @@
 {
-  "latest": "0.2.9",
+  "latest": "0.2.10",
   "minVersion": "0.2.0",
-  "url": "https://oss.nextbot.top/NEXTBOT.apk",
-  "notes": "发图面板重做：+ 号面板就地展开、输入框常显，点图秒进待发送条、按选择顺序编号、再点即撤回，一次最多 16 张且滑到底自动续页；修复待发图删除卡顿；修复部分账号冷启动聊天历史为空",
+  "url": "https://dl.nextbot.top/NEXTBOT.apk",
+  "notes": "手机端流畅度优化：切侧边栏/新建旁聊/附件面板相册秒开不卡顿，消息气泡解析结果缓存。",
   "channel": "byok",
-  "sha256": "c0ff421cf12ae0612bf2583cd80cb9cd50dbf5a5adbf74a22741b2172056e546",
+  "sha256": "1feea425c089566889b90716446b157699e22cc00eb5f5f81cb7c21f42dd14b0",
   "patches": {
-    "0.2.6": {
-      "url": "https://oss.nextbot.top/0.2.6-to-0.2.9.patch",
-      "size": 36791367,
-      "sha256": "6adf849fb33fe1f4f714834c33930e5a1c124e31be06ddf1972ad15bd6fbf1d5",
-      "baseSize": 164512385
-    },
-    "0.2.7": {
-      "url": "https://oss.nextbot.top/0.2.7-to-0.2.9.patch",
-      "size": 35932170,
-      "sha256": "bb750e4c29ffed371e4231f68678c3ccadde668d1f7fa010cb0210a2580fc384",
-      "baseSize": 164922061
-    },
-    "0.2.8": {
-      "url": "https://oss.nextbot.top/0.2.8-to-0.2.9.patch",
-      "size": 31381884,
-      "sha256": "c35290b3f0e6ebccdae9e48b2837b0b61dfc55245eab8054feaa1c68ba6c524a",
-      "baseSize": 164938445
+    "0.2.9": {
+      "url": "https://login.nextbot.top/downloads/0.2.9-to-0.2.10.patch",
+      "size": 31270522,
+      "sha256": "fb1ccf87aab27b322b70dd2852bfa0d91a475f2cf0996714f40424144bfdeb17",
+      "baseSize": 164921989
     }
   }
 }

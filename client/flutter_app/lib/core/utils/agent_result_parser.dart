@@ -375,6 +375,7 @@ class AgentResultData {
     this.cardType = "",
     this.speak = "",
     this.travelPlan,
+    this.travelNav,
     this.autoOpen = false,
     this.groupTitle,
     this.sideA,
@@ -426,6 +427,10 @@ class AgentResultData {
   /// 供行程规划界面直读渲染;为 null 时前端回退到 items 文本解析。
   final Map<String, dynamic>? travelPlan;
 
+  /// 结构化导航数据（仅 travel_nav 卡携带，2026-12-15）：3D 导航视图直读，
+  /// 不再从 items 文本猜公里数。坐标为 WGS-84（服务端基准），组件内部转 GCJ。
+  final Map<String, dynamic>? travelNav;
+
   /// 自动展开标志(目前仅 travel_itinerary 卡使用):服务端在本轮规划实时完成时置
   /// true,chat.assistant_done 收到后直接弹出独立规划界面,无需用户点按钮。卡片仍保留
   /// 在消息里供回看;历史加载不走 done 事件,不会重复弹开。
@@ -472,6 +477,9 @@ class AgentResultData {
     final List<dynamic>? rawItems = json["items"] as List<dynamic>?;
     final List<dynamic>? rawActions = json["actions"] as List<dynamic>?;
     final Map<String, dynamic>? rawTravelPlan = json["travelPlan"] as Map<String, dynamic>?;
+    final Map<String, dynamic>? rawTravelNav = json["travelNav"] is Map
+        ? Map<String, dynamic>.from(json["travelNav"] as Map)
+        : null;
     final Map<String, dynamic>? rawExtra = json["extra"] as Map<String, dynamic>?;
     return AgentResultData(
       avatar: json["avatar"]?.toString() ?? "NB",
@@ -493,6 +501,7 @@ class AgentResultData {
       cardType: json["cardType"]?.toString() ?? "",
       speak: json["speak"]?.toString() ?? "",
       travelPlan: rawTravelPlan,
+      travelNav: rawTravelNav,
       autoOpen: json["autoOpen"] == true,
       extra: rawExtra,
       sides: (json["sides"] as List<dynamic>? ?? const <dynamic>[])
@@ -535,6 +544,7 @@ class AgentResultData {
         "cardType": cardType,
         "speak": speak,
         if (travelPlan != null) "travelPlan": travelPlan,
+        if (travelNav != null) "travelNav": travelNav,
         if (extra != null) "extra": extra,
         "autoOpen": autoOpen,
         "sides": sides.map((AgentResultCardSide e) => <String, dynamic>{
@@ -706,6 +716,62 @@ class AgentResultParser {
       blocks.add(AgentResultBlock.text(tail));
     }
     return blocks;
+  }
+
+  // ---- 解析结果缓存（流式渲染热路径，2026-12-14）------------------------
+  //
+  // 手机端流式期间 _notifyStreamUpdate 每 16ms 重建消息区，每条已定稿的历史
+  // 消息仍被 _standaloneCardsOf / assistantBodyNeedsWideWidth / 渲染器反复
+  // 跑 allMatches + jsonDecode。parseBlocks 是纯函数，产出对象字段全 final，
+  // 按 text 复用结果不改变任何渲染语义。只缓存「含卡片标记」的文本——
+  // 无标记时 parseBlocks 本身已足够轻（一次 allMatches 即返回）。
+  // 命中即挪到末尾（真 LRU），并用容量上限防止长会话无限增长。
+  static const int _blocksCacheLimit = 256;
+  static final Map<String, List<AgentResultBlock>> _blocksCache =
+      <String, List<AgentResultBlock>>{};
+
+  static List<AgentResultBlock> parseBlocksCached(String text) {
+    if (!text.contains(startMarker)) return parseBlocks(text);
+    final List<AgentResultBlock>? cached = _blocksCache[text];
+    if (cached != null) {
+      _blocksCache
+        ..remove(text)
+        ..[text] = cached;
+      return cached;
+    }
+    final List<AgentResultBlock> parsed = parseBlocks(text);
+    if (_blocksCache.length >= _blocksCacheLimit) {
+      _blocksCache.remove(_blocksCache.keys.first);
+    }
+    _blocksCache[text] = parsed;
+    return parsed;
+  }
+
+  /// 剥掉全部完整卡片块，保留其余正文（与 parseBlocks 共用同一匹配规则）。
+  /// 供「气泡里还有没有可见正文」判定复用，避免每次构建都跑一遍 replaceAll。
+  static String stripCardBlocks(String text) {
+    if (!text.contains(startMarker)) return text;
+    return text.replaceAll(_blockPattern, "");
+  }
+
+  static const int _strippedCacheLimit = 256;
+  static final Map<String, String> _strippedCache = <String, String>{};
+
+  static String stripCardBlocksCached(String text) {
+    if (!text.contains(startMarker)) return text;
+    final String? cached = _strippedCache[text];
+    if (cached != null) {
+      _strippedCache
+        ..remove(text)
+        ..[text] = cached;
+      return cached;
+    }
+    final String stripped = stripCardBlocks(text);
+    if (_strippedCache.length >= _strippedCacheLimit) {
+      _strippedCache.remove(_strippedCache.keys.first);
+    }
+    _strippedCache[text] = stripped;
+    return stripped;
   }
 
   static AgentResultData? _parseCardJson(String rawJson) {

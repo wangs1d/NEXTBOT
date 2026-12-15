@@ -29,6 +29,7 @@ import "../features/chat/travel_plan_archive.dart";
 import "../features/chat/travel_plan_launcher.dart";
 import "../features/chat/followup_bubbles.dart";
 import "../features/chat/voice_message_bubble.dart";
+import "../features/gallery/device_album_cache.dart";
 import "../features/settings/settings_page.dart";
 import "mobile_agent_home_page.dart";
 import "mobile_agent_status_badge.dart";
@@ -135,6 +136,10 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 兜底灌值：外部已拿到名字（登录时读档案）就直接进唯一活水源，
     // 之后对话中改名由 identity_renamed 覆盖，不必等外部重建。
     _seedAgentName();
+    // 附件面板首屏预加载（统一走 DeviceAlbumCache）：进聊天页即静默预热
+    // 相册首页缩略图，点「+」时九宫格直接出图、不再转圈。权限未授予时
+    // 不弹系统弹窗，由面板/相册页按现状申请。
+    unawaited(DeviceAlbumCache.instance.preloadQuiet());
     // 空态问候的称呼（agent 对用户的称呼，画像事实 field=称呼）。
     // AccountProfileApi 进程内缓存，失败/无记录退化为不带称呼。
     unawaited(AccountProfileApi.resolveAppellation().then((String name) {
@@ -352,9 +357,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
   void _maybeScrollToBottom() {
     final int count = _controller.messages.length;
     final int revision = _controller.planFlowRevision;
+    // 只在「消息条数 / 规划流版本」真正变化时滚一次。此前第三条
+    // `isProcessing` 在整段生成期间恒真 → 每 16ms 一次 notify 都重启
+    // 220ms 滚动动画，且用户生成中上翻历史会被反复拽回底部。
+    // reverse 列表 offset 0 恒锚最新消息，正文变长时无需主动滚动即跟随。
     final bool needScroll = count != _lastMessageCount ||
-        revision != _lastPlanFlowRevision ||
-        (_lastMessageCount > 0 && _controller.isProcessing);
+        revision != _lastPlanFlowRevision;
     _lastMessageCount = count;
     _lastPlanFlowRevision = revision;
     if (!needScroll) return;
@@ -2202,7 +2210,7 @@ List<AgentResultData> _standaloneCardsOf(ChatMessage m) {
   // 剥离），重装/换设备/重连回填的旅游轮「只见行程卡」即此根因（桌面端
   // 同数据走 parseBlocks 全保留）。与 envelope/replyBlocks 通道的重叠
   // 由上方 seen 键去重吸收。
-  for (final block in AgentResultParser.parseBlocks(m.text)) {
+  for (final block in AgentResultParser.parseBlocksCached(m.text)) {
     if (block.isCard) add(block.data);
   }
   return out;
@@ -2212,10 +2220,7 @@ List<AgentResultData> _standaloneCardsOf(ChatMessage m) {
 /// 不再渲染空气泡壳。判定 = 正文剥卡标记后非空，或信封/回复块序列里有
 /// 非 text 空的 text 块。
 bool _assistantBubbleHasVisibleText(ChatMessage m) {
-  final String stripped = m.text.replaceAll(
-    RegExp(r"\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END]"),
-    "",
-  );
+  final String stripped = AgentResultParser.stripCardBlocksCached(m.text);
   if (stripped.trim().isNotEmpty) return true;
   for (final List<Map<String, dynamic>>? blocks
       in <List<Map<String, dynamic>>?>[

@@ -1906,7 +1906,7 @@ export async function createAppServices(
     },
   });
   // 旅游卡片不用图片搜索端口（2026-12-11 用户定调）：配图主源是媒体库里的
-  // 飞猪官图，兜底只走国内高德实拍 / 国外 Wikimedia。搜索端口仅服务日常
+  // 飞猪官图，兜底只走国内高德实拍（Wikimedia 已于 2026-12-15 下线）。搜索端口仅服务日常
   // search_images 工具。这里只注入天气与热度依赖。
   const travelPlanningService = new TravelPlanningService(weatherService, travelHeatEnricher);
   // 2026-10-12 用户决定下线 POI 视频能力，评论的数据来源是视频评论区（无视频即无评论），

@@ -961,10 +961,39 @@ export interface AiTravelPlan {
   hotels: AiTravelPick[];
   flights: AiTravelPick[];
   summary?: string;
+  /**
+   * 首个标题之前的总述段（2026-12-14 补：此前被整段丢弃——飞猪成稿的第一段
+   * 「以下行程基于飞猪搜索结果整理…」是全文语气的定调，丢了正文显得突兀）。
+   */
+  intro?: string;
   /** 解析出的分段（自渲染输入，2026-12-14） */
   sections?: AiTravelSection[];
-  /** 「行程参考」段的原文行（Day 1…） */
+  /**
+   * 行程日程段（Day 1…）。存**原文行**（含 `##`/`###` 标题行与 `- 上午：…` 列表行）：
+   * 2026-12-14 修——旧实现只认 /行程参考|每日安排/ 的标题，飞猪实际给的是
+   * 「## 三天行程建议 + ### Day 1｜…」，导致整个按天日程被丢弃（sections 空、
+   * dayPlan 空），正文里根本没有日程。这里按内容形态全量收下，渲染层降一级输出。
+   */
   dayPlan?: string[];
+  /**
+   * 内容守恒哨兵（2026-12-14）：解析过程中**没被任何分支接住**的实义行。
+   *
+   * 为什么需要它：这套解析是「按形态匹配」，飞猪换一种写法就整段接不住，而
+   * 接不住的代价是**静默消失**（无报错、无日志），用户看到的是「内容少了」而不是
+   * 「出错了」。2026-12-14 那次「三天日程全丢」正是如此。
+   *
+   * 所以解析时把接不住的行原文记在这里，上层据此判断「形态漂移了」：宁可整篇
+   * 回退消毒后的原文（排版差但一个字不少），也不许静默吞掉一段内容。
+   */
+  dropped?: string[];
+  /**
+   * 是否已用自有格式渲染（2026-12-14）。
+   *
+   * `true` = markdown 是自渲染稿，调用方可以带着配图再重排一次；
+   * `false`/缺省 = 走了「回退原文」分支，**任何调用方都不得再重排**
+   * （重排会把原文里解析不了的那部分一起丢掉，等于二次伤害）。
+   */
+  ownRender?: boolean;
   /** 最终给用户看的 Markdown（成功解析时=自渲染稿，解析不出结构时=消毒后的原文） */
   markdown: string;
 }
@@ -1010,6 +1039,8 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
   const sections: AiTravelSection[] = [];
   const summary: string[] = [];
   const dayPlan: string[] = [];
+  const intro: string[] = [];
+  const dropped: string[] = [];
   let section: AiTravelSection | "summary" | "dayPlan" | null = null;
   let current: AiTravelPick | null = null;
   for (const raw of markdown.split(/\r?\n/)) {
@@ -1020,9 +1051,16 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
       const title = heading[1]!.trim();
       const level = (heading[0]!.match(/^#+/)?.[0]?.length ?? 2);
       current = null;
-      if (/总结/.test(title)) section = "summary";
-      else if (/行程参考|每日安排|按天/.test(title)) section = "dayPlan";
-      else {
+      if (/总结|结语|小结/.test(title)) section = "summary";
+      // 按天日程：飞猪实际形态是「## 三天行程建议」+「### Day 1｜…」（2026-12-14）。
+      // 只认「行程参考」的旧判据会把整段日程丢掉，这里按标题形态全收。
+      else if (/^(?:Day|D)\s*\d+/i.test(title) || /^第[一二三四五六七八九十百\d]+[天日]/.test(title)) {
+        dayPlan.push(`${"#".repeat(level)} ${title}`);
+        section = "dayPlan";
+      } else if (/行程|日程|按天|每日安排|路线安排|玩法安排/.test(title)) {
+        dayPlan.push(`${"#".repeat(level)} ${title}`);
+        section = "dayPlan";
+      } else {
         const known: AiTravelSection = {
           title,
           level,
@@ -1073,11 +1111,22 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
           label: "",
           text: line.replace(/^[-*]\s*/, "").replace(/\*\*/g, "").trim(),
         });
+        continue;
       }
+      // 接不住：既不是条目、也不是要点、又没有归属条目可挂。
+      // 原文记进哨兵（去符号后 ≥4 字的才算「实义行」，纯分隔线/短标签不计），
+      // 上层据此放弃自渲染、回退原文——绝不再静默吞掉。
+      const leftover = line.replace(/^[-*>\s]+/u, "").trim();
+      if (leftover.length >= 4) dropped.push(leftover);
+      continue;
     }
+    // 首个标题之前的正文 = 总述（此前丢弃，2026-12-14 补回）
+    intro.push(line.replace(/^[-*]\s*/, "").trim());
   }
   plan.sections = sections;
+  if (dropped.length) plan.dropped = dropped;
   if (dayPlan.length) plan.dayPlan = dayPlan;
+  if (intro.length) plan.intro = intro.join("\n");
   const picksOf = (kind: NonNullable<AiTravelSection["kind"]>): AiTravelPick[] =>
     sections.flatMap((s) => (s.kind === kind ? s.items : []));
   const dedupe = (list: AiTravelPick[], cap: number): AiTravelPick[] => {
@@ -1108,6 +1157,41 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
 }
 
 /**
+ * 内容守恒校验（2026-12-14 加固）：这份 ai-search 成稿能否安全走「自有格式重排」。
+ *
+ * 为什么非要有这道闸：解析器是**按形态匹配**，飞猪换一种写法就整段接不住，而代价是
+ * **静默消失**——旧实现 sections 解析出 5 条、`### Day 1` 之后整段日程全被吞，正文
+ * 照样下发，用户只看到「内容变少了」。所以光看「有没有结构」不够，必须算「丢了多少」。
+ *
+ * 判据：接不住的实义字符 > max(20 字, 输入实义字符的 3%) → 判定形态漂移。
+ *  - 宽容度：单行短噪音（「以上价格为参考」之类）不触发；真实样本实测 0 字；
+ *  - 敏感度：一段日程 / 一整个板块被吞（几十上百字）一定触发。
+ * 触发后调用方**整篇回退消毒原文**：排版差一点，但一个字不少。宁可难看，不可少内容。
+ *
+ * 导出是为了让回归测试直接锁这条判据（`test/travel-ai-search-plan-render.test.ts`）。
+ */
+export function assessAiPlanDrift(
+  plan: AiTravelPlan,
+  sanitized: string,
+): { droppedChars: number; totalChars: number; drifted: boolean } {
+  const droppedChars = (plan.dropped ?? []).reduce((n, s) => n + s.length, 0);
+  const totalChars = sanitized
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .reduce(
+      (n, l) =>
+        n +
+        l
+          .replace(/^[-*#>\s]+/u, "")
+          .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+          .replace(/\*\*/g, "").length,
+      0,
+    );
+  return { droppedChars, totalChars, drifted: droppedChars > Math.max(20, totalChars * 0.03) };
+}
+
+/**
  * 用我们自己的 Markdown 格式重排 ai-search 的内容（2026-12-14 用户定稿）。
  *
  * 只取飞猪的内容（条目名/链接/亮点/推荐理由/权衡/行程参考/总结），
@@ -1115,14 +1199,40 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
  * 要点行统一 `- 标签：内容`、机器标记与加粗包链接不复存在。
  * 任何一段没有内容就不输出该段标题（wrapper 标题不保留）。
  */
-export function renderAiTravelPlanOwn(plan: AiTravelPlan): string {
+export function renderAiTravelPlanOwn(
+  plan: AiTravelPlan,
+  /**
+   * 景点配图（2026-12-14 用户要求「推荐景点各配一张图」）：条目名 → 图片 URL。
+   * 由调用方查本地媒体库得到（不联网、不改缓存内容）；查不到就不配图。
+   */
+  images?: Record<string, string>,
+): string {
   const out: string[] = [];
+  // 总述段：飞猪成稿的第一段原样作开场（不加标题，避免满篇标题）
+  if (plan.intro?.trim()) {
+    out.push(plan.intro.trim());
+    out.push("");
+  }
+  // 按天日程：原文行**整体降一级**（## 三天行程建议 → ###，### Day 1 → ####），
+  // 列表行（- 上午：…）原样保留——这是用户最要看的部分，一个字都不能丢。
+  if (plan.dayPlan?.length) {
+    for (const line of plan.dayPlan) {
+      const h = /^(#{1,6})\s+(.+)$/.exec(line);
+      if (h) out.push(`${"#".repeat(Math.min(h[1]!.length + 1, 6))} ${h[2]!.trim()}`);
+      else out.push(line);
+    }
+    out.push("");
+  }
   for (const s of plan.sections ?? []) {
     if (!s.items.length) continue;
-    out.push(`${"#".repeat(Math.min(Math.max(s.level, 2), 4))} ${s.title}`);
+    // 段标题用 ###（客户端 = 二级板块标题）；条目名再低一级用 ####
+    out.push(`${"#".repeat(Math.min(Math.max(s.level, 3), 4))} ${s.title}`);
     for (const it of s.items) {
-      // 链接不包加粗（客户端加粗分支不解析内层链接，会裸露整条 URL）
-      out.push(it.url ? `[${it.name}](${it.url})` : `**${it.name}**`);
+      // 条目名做小标题：有链接时名字本身就是点击目标，URL 不裸露
+      out.push(`#### ${it.url ? `[${it.name}](${it.url})` : it.name}`);
+      // 景点配图一张，放在名字下、要点上
+      const img = images?.[it.name];
+      if (img) out.push(`![${it.name}](${img})`);
       for (const n of it.notes ?? []) {
         const text = n.text.trim();
         if (!text) continue;
@@ -1131,16 +1241,37 @@ export function renderAiTravelPlanOwn(plan: AiTravelPlan): string {
       out.push("");
     }
   }
-  if (plan.dayPlan?.length) {
-    out.push("## 行程参考");
-    out.push(...plan.dayPlan);
-    out.push("");
-  }
   if (plan.summary?.trim()) {
-    out.push("## 总结");
+    out.push("### 总结");
     out.push(plan.summary.trim());
   }
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * C（2026-12-14 提速）：ai-search 问句归一化，让「同一件事换个说法」命中同一份成稿。
+ *
+ * 背景：ai-search 一次稳定 21~23s，用户等不及开口打断 / 换句话重说，原实现用
+ * 原始问句做缓存 key（`ai-plan|${q}`），措辞差一个字就必然 miss，再等 20 秒——
+ * 这是「重复发送 + 一直转圈」的诱发点之一。
+ *
+ * 归一化只抹**表述噪声**，不动任何实词：全半角统一、去空白、去标点、去
+ * 「帮我/请/麻烦」类口头前缀。城市、天数、人数、预算、偏好只要有任何差异，
+ * 归一化后仍然不同 → 一定 miss，绝不会把 A 城的方案复用给 B 城。
+ *
+ * 作用域不变：真正的存储在 `cached()` 里，key 仍带当前对话标识，跨对话不复用
+ * （2026-12-12 用户定调「缓存只在当前对话内有效」）。这里只扩大**同对话内**
+ * 的命中面。
+ */
+function normalizePlanQuery(q: string): string {
+  return q
+    .normalize("NFKC")
+    .toLowerCase()
+    // 口头前缀（可叠加，如「麻烦帮我」）：循环剥到没有为止
+    .replace(/^(请|麻烦|帮我|帮忙|我想|我想要|我要|能不能|可以帮我|可以)\s*/u, "")
+    .replace(/^(请|麻烦|帮我|帮忙|我想|我想要|我要|能不能|可以帮我|可以)\s*/u, "")
+    .replace(/[\s\u3000]+/gu, "")
+    .replace(/[，。！？、；：,.!?;:'"“”‘’()（）\[\]【】~～\-—_/\\|]/gu, "");
 }
 
 /**
@@ -1155,7 +1286,9 @@ export async function lookupAiTravelAdvice(
 ): Promise<AiTravelPlan | null> {
   const q = (query ?? "").trim();
   if (q.length < 6) return null;
-  const key = `ai-plan|${q}`;
+  // C：同对话内「同义问句」共享一份成稿（归一化只抹表述噪声，不串业务参数）。
+  const normalized = normalizePlanQuery(q);
+  const key = `ai-plan|${normalized || q}`;
   try {
     return await cached(key, CACHE_TTL_MS.attraction, async () => {
       // ai-search 是一次完整语义搜索+成稿，线上实测稳定 21~23s；20s 会被掐断成空输出，
@@ -1175,12 +1308,23 @@ export async function lookupAiTravelAdvice(
       if (typeof data === "string") md = data;
       else if (isRecord(data)) md = strOf(data, "markdown") || strOf(data, "content") || strOf(data, "text");
       if (!md.trim()) return null;
-      const plan = parseAiTravelPlan(sanitizeAiTravelMarkdown(md));
+      const sanitized = sanitizeAiTravelMarkdown(md);
+      const plan = parseAiTravelPlan(sanitized);
       // 2026-12-14 用户定稿：只用 ai-search 的内容，正文用我们自己的格式渲染。
       // 解析出任何条目/行程参考才重排；纯散文型回答（无结构）保留消毒后原文兜底。
+      const verdict = assessAiPlanDrift(plan, sanitized);
+      if (verdict.drifted) {
+        console.warn(
+          `[ai-plan] 输出形态漂移：${plan.dropped!.length} 行接不住（${verdict.droppedChars}/${verdict.totalChars} 字），回退原文渲染。样例：${plan.dropped!.slice(0, 2).join(" | ").slice(0, 120)}`,
+        );
+      }
       const hasStructure =
-        (plan.sections ?? []).some((s) => s.items.length > 0) || (plan.dayPlan?.length ?? 0) > 0;
-      if (hasStructure) plan.markdown = renderAiTravelPlanOwn(plan);
+        !verdict.drifted &&
+        ((plan.sections ?? []).some((s) => s.items.length > 0) || (plan.dayPlan?.length ?? 0) > 0);
+      if (hasStructure) {
+        plan.markdown = renderAiTravelPlanOwn(plan);
+        plan.ownRender = true;
+      }
       // 新一轮链路里 Markdown 本身就是给用户看的正文：解析不出条目也照用，
       // 只有整段空/过短才当失败（上层回退同城热榜）。
       return plan.markdown.trim().length >= 20 ? plan : null;

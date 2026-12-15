@@ -58,6 +58,21 @@ export const RESIDENT_TOOLS: readonly ResidentTool[] = [
   // ── 对话高频单步动作 ──
   { name: "calendar", note: "日程/提醒唯一入口", slim: true },
   {
+    name: "travel",
+    note:
+      "出行复合入口（plan/route/depart/navigate/poi/destination/itinerary/edit/approve/pickup/ticket/tickets/packing）。"
+      + "必须常驻（2026-12-15 用户定稿）：会话工具面 lock 冻结后，域预载在会话中途进不了可见集——"
+      + "用户问「我这里到重庆有多远」，模型手上只剩 web_search，于是上网搜、搜不到又凭印象编公里数（真机事故）。"
+      + "出行是高频口语能力，不能赌概率召回；只读为主，符合常驻准入。",
+  },
+  {
+    name: "travel.navigate",
+    note:
+      "专门导航入口（2026-12-15 用户定稿）：用户说「导航去X」必须本轮直达——"
+      + "它下发 2D 路线导航卡（真实路网折线 + 全程距离/耗时 + 到达时刻），点卡片可看路线详情或用地图 App/轻应用导航。"
+      + "导航是时点性刚需（出发前几秒内要看到路），进延迟目录会错过窗口。",
+  },
+  {
     name: "voice.speak",
     note:
       "语音播报（TTS 合成后即时推给用户，单步轻动作、无外部写副作用）。"

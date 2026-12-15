@@ -411,14 +411,13 @@ export function renderAdminConsolePage(): string {
 
   <section class="tab" id="tab-users">
     <h1>用户</h1>
-    <div class="sub">注册数据 · 搜索 · 禁用/恢复（禁用后该用户无法继续对话）</div>
+    <div class="sub">注册数据 · 搜索 · 在线状态（WS 在线或手机后台心跳有效） · 禁用/恢复（禁用后该用户无法继续对话）</div>
     <div class="toolbar">
       <input type="search" id="userKw" placeholder="搜索显示名 / 身份 ID / 邮箱">
       <select id="userStatusSel">
         <option value="">全部状态</option>
-        <option value="ok">正常</option>
-        <option value="disabled">已禁用</option>
-        <option value="incomplete">未完成初始化</option>
+        <option value="online">在线</option>
+        <option value="offline">离线</option>
       </select>
       <select id="userSortSel">
         <option value="newreg">最新注册优先</option>
@@ -1336,10 +1335,9 @@ var userFbCounts = {};        // actorId -> 反馈条数（与反馈列表同源
 var pendingUserSearch = null; // 跨页跳转：反馈页「查看账号」带过来的搜索词
 var pendingUserInbox = null;  // 跨页跳转：用户页「收件箱」要打开的目标
 
+// 状态列只表示「是否在线」；账号是否禁用/初始化完成保留在行提示与操作按钮里。
 function userStatusKey(u) {
-  if (u.disabled) return "disabled";
-  if (!u.setupComplete) return "incomplete";
-  return "ok";
+  return u.online ? "online" : "offline";
 }
 
 function loadUsers() {
@@ -1365,6 +1363,7 @@ function loadUsers() {
       var s = res.j.stats || {};
       var html = '<div class="stats">' +
         statCard(s.total, "注册用户") +
+        statCard(s.online || 0, "当前在线") +
         statCard("+" + (s.newToday || 0), "今日新增") +
         statCard("+" + (s.new7d || 0), "近 7 日新增") +
         kpiCard(s.active7d != null ? s.active7d : "-", "7 日活跃", "今日活跃 " + (s.activeToday != null ? s.activeToday : "-")) +
@@ -1425,7 +1424,8 @@ function renderUserTable() {
     return;
   }
   var rows = users.map(function (u) {
-    var statusChip = u.disabled ? chip("bad", "已禁用") : (u.setupComplete ? chip("ok", "正常") : chip("other", "未完成初始化"));
+    var statusChip = u.online ? chip("online", "在线") : chip("offline", "离线");
+    var accountNote = u.disabled ? "已禁用" : (u.setupComplete ? "正常" : "未完成初始化");
     var toggleBtn = u.disabled
       ? '<button class="btn small" data-act="user-toggle" data-user="' + esc(u.userId) + '" data-disabled="0">恢复启用</button>'
       : '<button class="btn small danger" data-act="user-toggle" data-user="' + esc(u.userId) + '" data-disabled="1">禁用</button>';
@@ -1434,7 +1434,7 @@ function renderUserTable() {
       ? '<button class="mini" data-act="user-goto-feedback" data-user="' + esc(u.userId) + '" title="查看该用户的反馈">反馈 ' + fbN + " 条</button>"
       : '<span class="meta">0</span>';
     var lastActive = u.lastActiveAt ? fmtTime(u.lastActiveAt) : '<span class="meta">从未上线</span>';
-    return "<tr" + (u.disabled ? ' style="opacity:.55"' : "") + ">" +
+    return "<tr" + (u.disabled ? ' style="opacity:.55"' : "") + ' title="' + esc(accountNote) + '">' +
       "<td>" + esc(u.displayName || "-") + "</td>" +
       '<td class="wrap">' + esc(u.userId) + "</td>" +
       "<td>" + esc(u.email || "-") + "</td>" +

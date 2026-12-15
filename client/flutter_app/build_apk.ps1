@@ -32,7 +32,13 @@ param(
   [switch] $Bump,
   # 模拟器构建：额外带上原生 x86_64（产物另存 NEXTBOT-emulator.apk，不覆盖分发包）。
   # 不带这个开关时模拟器会走 ARM 转译层，TLS 握手慢到触发建连超时。
-  [switch] $Emulator
+  [switch] $Emulator,
+  # 按 ABI 拆包：用 --split-per-abi 产出 arm64-v8a / armeabi-v7a 两个单 ABI 包，
+  # 每个只含一套 libapp.so，补丁体积从 ~30MB（两套 so 全变）降到 ~15MB。
+  # 产物另存桌面 NEXTBOT-<abi>.apk，不覆盖 fat 包 NEXTBOT.apk。
+  # 注意：首次切换成分包，所有存量用户旧包是 fat 包、与新包结构不同 → 会全量
+  # 回落一次；从第二个分包版本起才有同 ABI 的差量基线。
+  [switch] $SplitAbi
 )
 
 $ErrorActionPreference = "Stop"
@@ -130,10 +136,13 @@ if ($Emulator) {
   # 与上面文件删除的 [System.IO.File]::Delete 同一策略。
   [Environment]::SetEnvironmentVariable("NEXTBOT_INCLUDE_X64", $null, "Process")
 }
+# --split-per-abi 与 --target-platform 互斥：分包时去掉 target-platform，由
+# flutter 按每个 ABI 各出一个包（app-arm64-v8a-release.apk / app-armeabi-v7a-release.apk）。
+$platformArgs = if ($SplitAbi) { @("--split-per-abi") } else { @("--target-platform", $targetPlatforms) }
 $buildArgs = @(
   "--no-version-check",
-  "--suppress-analytics",
-  "--target-platform", $targetPlatforms,
+  "--suppress-analytics"
+) + $platformArgs + @(
   "--dart-define", "HTTP_BASE=$HttpBase",
   "--dart-define", "CONTROL_PLANE_URL=$ControlPlaneUrl",
   "--dart-define", "PAI_EDITION=$Edition"
@@ -202,28 +211,60 @@ if ($LASTEXITCODE -ne 0) {
   if ($LASTEXITCODE -ne 0) { throw "flutter build 失败" }
 }
 
-$src = Join-Path $PSScriptRoot "build\app\outputs\flutter-apk\app-release.apk"
-if (-not (Test-Path $src)) { throw "构建产物不存在: $src" }
+$apkOutDir = Join-Path $PSScriptRoot "build\app\outputs\flutter-apk"
+$deltaScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-delta.mjs"
+$desktop = [Environment]::GetFolderPath("Desktop")
 
-$apkName = if ($Emulator) { "NEXTBOT-emulator.apk" } else { "NEXTBOT.apk" }
-$dst = Join-Path ([Environment]::GetFolderPath("Desktop")) $apkName
-Copy-Item $src $dst -Force
-
-Write-Host ""
-Write-Host "已放到桌面: $dst"
-(Get-Item $dst) | Format-Table Name, LastWriteTime, Length
-$sha1 = (Get-FileHash $dst -Algorithm SHA1).Hash
-Write-Host "SHA1: $sha1"
-
-# 差量补丁（可选）：手上有上一版 APK 就顺手生成「上一版 → 本版」补丁，
-# 脚本自带还原校验并打印清单片段（sha256 / patches），发布时贴进
-# server/config/client-manifest.android.json 即可让存量用户只下补丁。
-# 版本键显式传给差量脚本（--from=打包前 pubspec 版本 / --to=本版），不依赖
-# 文件名里的版本号（桌面 NEXTBOT.apk 不带版本，猜出来会是错的）。
-if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
-  $deltaScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-delta.mjs"
+# 差量补丁辅助：给一对基线/新版生成补丁并打印清单片段。
+function New-Delta($baseApk, $newApk, $patchOut) {
   if (-not (Test-Path -LiteralPath $deltaScript)) { throw "差量脚本不存在: $deltaScript" }
-  Write-Host "差量基线：$BaseApk（$prevVersion → $buildVersion）" -ForegroundColor Yellow
-  node $deltaScript $BaseApk $dst --from $prevVersion --to $buildVersion
-  if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败" }
+  node $deltaScript $baseApk $newApk $patchOut --from $prevVersion --to $buildVersion
+  if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败: $patchOut" }
+}
+
+# 通用校验+打印：拷贝到桌面后回显大小与 SHA1。
+function Show-Shipped($src, $dst) {
+  Copy-Item $src $dst -Force
+  Write-Host ""
+  Write-Host "已放到桌面: $dst"
+  (Get-Item $dst) | Format-Table Name, LastWriteTime, Length
+  Write-Host "SHA1: $((Get-FileHash $dst -Algorithm SHA1).Hash)"
+}
+
+if ($SplitAbi) {
+  if ($Emulator) { throw "-SplitAbi 与 -Emulator 不能同时用（x86_64 不参与 ABI 分包）" }
+  # 两种主流 ABI 各出一个单包，桌面命名 NEXTBOT-<abi>.apk，不碰 fat 包。
+  $abis = @("arm64-v8a", "armeabi-v7a")
+  foreach ($abi in $abis) {
+    $srcApk = Join-Path $apkOutDir "app-$abi-release.apk"
+    if (-not (Test-Path $srcApk)) { throw "ABI 构建产物不存在: $srcApk" }
+    $dstApk = Join-Path $desktop "NEXTBOT-$abi.apk"
+    Show-Shipped $srcApk $dstApk
+    # 基线（若指定）：优先用同 ABI 的上一版基线 NEXTBOT-<abi>-base.apk；
+    # 找不到就跳过该 ABI 的补丁（首次切换分包本就回落全量，符合预期）。
+    if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
+      $abiBase = $BaseApk
+      if ($BaseApk -match 'NEXTBOT\.apk$') {
+        $abiBase = $BaseApk -replace 'NEXTBOT\.apk$', "NEXTBOT-$abi.apk"
+      }
+      if (Test-Path -LiteralPath $abiBase) {
+        Write-Host "ABI $abi 差量基线：$abiBase（$prevVersion → $buildVersion）" -ForegroundColor Yellow
+        New-Delta $abiBase $dstApk (Join-Path $desktop "$abi-$prevVersion-to-$buildVersion.patch")
+      } else {
+        Write-Warning "ABI $abi 无同 ABI 基线（$abiBase），本版该 ABI 走全量；下一版起可差量"
+      }
+    }
+  }
+} else {
+  $src = Join-Path $apkOutDir "app-release.apk"
+  if (-not (Test-Path $src)) { throw "构建产物不存在: $src" }
+  $apkName = if ($Emulator) { "NEXTBOT-emulator.apk" } else { "NEXTBOT.apk" }
+  $dst = Join-Path $desktop $apkName
+  Show-Shipped $src $dst
+  if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
+    if (-not (Test-Path -LiteralPath $deltaScript)) { throw "差量脚本不存在: $deltaScript" }
+    Write-Host "差量基线：$BaseApk（$prevVersion → $buildVersion）" -ForegroundColor Yellow
+    node $deltaScript $BaseApk $dst --from $prevVersion --to $buildVersion
+    if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败" }
+  }
 }

@@ -16,6 +16,7 @@
  *       导入本库，成功后旧目录重命名为 *.migrated（assets 资源目录保留原地）。
  */
 import { getDataDir } from "../../config/data-dir.js";
+import { normDestinationKey } from '../../utils/place-name.js';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
@@ -317,6 +318,40 @@ class TravelPoiDb {
     return this.db
       .prepare('SELECT * FROM pois WHERE name_norm = ? LIMIT ?')
       .all(nameNorm, limit) as unknown as DbPoiRow[];
+  }
+
+  /**
+   * 按类型列出全部 POI（带所属目的地）。别名/模糊匹配用。
+   *
+   * 为什么在内存里算而不是写 SQL LIKE：全库只有几百行（线上 431），
+   * 名称匹配要跨「高德全名 ↔ 飞书简称」做变体比较，SQL 表达不了；
+   * 全量取回 + JS 打分成本远低于维护一个匹配索引。
+   */
+  listPoisWithDestination(type: string): Array<DbPoiRow & { destination: string }> {
+    return this.db
+      .prepare(
+        `SELECT p.*, c.destination AS destination
+           FROM pois p JOIN cities c ON c.slug = p.city_slug
+          WHERE p.type = ?`,
+      )
+      .all(type) as unknown as Array<DbPoiRow & { destination: string }>;
+  }
+
+  /** 按目的地名找城市行（目的地归一后比对；cities 只有几十行，全量取回即可） */
+  findCityByDestination(destination: string): DbCityRow | null {
+    const key = normDestinationKey(destination);
+    if (!key) return null;
+    const row = (this.db.prepare('SELECT * FROM cities').all() as unknown as DbCityRow[]).find(
+      (c) => normDestinationKey(c.destination) === key,
+    );
+    return row ?? null;
+  }
+
+  /** 按类型列出媒体 POI 头（别名匹配的候选来源；行数少，全量取回） */
+  listMediaPoisByType(type: string): DbMediaPoiRow[] {
+    return this.db
+      .prepare('SELECT * FROM media_pois WHERE type = ?')
+      .all(type) as unknown as DbMediaPoiRow[];
   }
 
   /**

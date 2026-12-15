@@ -165,7 +165,7 @@ bool assistantBodyNeedsWideWidth(
   final List<String> textProse = <String>[];
   if (message.text.contains(AgentResultParser.startMarker)) {
     for (final AgentResultBlock block
-        in AgentResultParser.parseBlocks(message.text)) {
+        in AgentResultParser.parseBlocksCached(message.text)) {
       final AgentResultData? data = block.data;
       if (data != null) {
         if (excludeCardTypes.contains(data.cardType)) continue;
@@ -715,7 +715,8 @@ Widget? _buildUnifiedMediaCardBody(
     if (hasCardMarker) {
       // 文字段析出卡片标记：卡片建卡，散文走结构化渲染器。损坏的卡片块在
       // parseBlocks 里被静默跳过（防脏 JSON 漏进正文），纯正文段照常渲染。
-      for (final AgentResultBlock seg in AgentResultParser.parseBlocks(text)) {
+      for (final AgentResultBlock seg
+          in AgentResultParser.parseBlocksCached(text)) {
         if (seg.isCard) {
           _appendCardWidget(blockWidgets, cs, seg.data!, onUserAction,
               excludeTravelCard: excludeTravelCard,

@@ -2,6 +2,7 @@ import { travelItineraryStore } from "../skills/travel-planning/travel-itinerary
 import { travelPlanStore } from "../skills/travel-planning/travel-plan-store.js";
 import type { InfoSearchItem } from "./info-hub-service.js";
 import { stableCardId } from "./card-identity.js";
+import { isTravelPlanTool } from "./travel-plan-tool-match.js";
 import { effectStatusOf, renderTurn } from "../render/index.js";
 import type { TurnEffect } from "../render/types.js";
 import {
@@ -775,7 +776,7 @@ export function attachTravelItineraryCard(
   toolName: string | undefined,
   toolResult: Record<string, unknown> | undefined,
 ): string {
-  if (toolName !== "travel.plan-itinerary" || !toolResult) return text;
+  if (!isTravelPlanTool(toolName, toolResult) || !toolResult) return text;
   // A4 主路径：工具回执携带 planId（id 字段）→ 直读冷层权威数据建卡。
   // 不再依赖 2 分钟时效的内存快照与目的地名文本匹配（历史串卡根因）。
   const planId = strField(toolResult.id);

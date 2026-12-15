@@ -16,7 +16,7 @@ import {
   compactEnvelopeForWire,
   expandEnvelopeToDoneFields,
 } from "../render/protocol.js";
-import type { RenderEnvelope } from "../render/protocol.js";
+import type { EnvelopeBlock, RenderEnvelope } from "../render/protocol.js";
 import { splitSentences } from "../utils/text.js";
 import type { MediaCardItem } from "../services/tool-result-processor.js";
 
@@ -133,6 +133,47 @@ export function buildChunkFrame(input: {
 }
 
 /**
+ * A2（2026-12-14 重复根治）：分泡轮的 done 只保留一种正文形态。
+ *
+ * done 帧历史上同时携带两套正文：`bubbles`（分泡，客户端按泡渲染）与
+ * `renderEnvelope.blocks` 的顶层 text 块（v2 客户端按块渲染）。多泡轮客户端
+ * 会剥掉 text 块去重（mobile_chat_controller._finalizeBubbles:4615），但
+ * **单泡轮保留完整序列**（同处注释认为「渲染层按块直读不重复」）——一旦渲染
+ * 层同时画泡文本与 text 块，同一段正文就出现两遍（实测「分泡的和整合的一起
+ * 发出来」）。
+ *
+ * 出口收口：泡文本**完整覆盖**最终正文时（归一化后包含关系），把 wire 上
+ * `renderEnvelope.blocks` 的 text 块**整块移除**——正文由泡承载。顶层
+ * `finalText` 与 legacy `blocks` 原样保留：老客户端不认 bubbles，继续走旧字段
+ * 链；通知 / 语音 / WAL 只读顶层 finalText，不受影响。
+ *
+ * 为什么是移除而不是置空：渲染层（message_body_renderer._buildEnvelopeBlocksBody）
+ * 只要序列里有 text 块就「正文只按块渲染」，空 text 块会让单泡轮正文变空白。
+ *
+ * 泡文本不覆盖正文（纯卡轮正文在信封里、或泡是正文子集）时不清空，宁可保留
+ * 冗余也不能让正文消失。
+ */
+function stripEnvelopeTextCoveredByBubbles(
+  envelope: RenderEnvelope,
+  bubbles: ReadonlyArray<{ id: string; text: string }> | undefined,
+): RenderEnvelope {
+  if (!bubbles || bubbles.length === 0) return envelope;
+  const norm = (s: string): string => s.replace(/\s+/gu, "");
+  const bubbleBody = norm(bubbles.map((b) => b.text).join(""));
+  const finalBody = norm(envelope.finalText);
+  if (!bubbleBody || !finalBody) return envelope;
+  if (!bubbleBody.includes(finalBody)) return envelope;
+
+  // 必须**移除** text 块，不能只把 text 置空：客户端渲染层的规则是
+  // 「序列里有 text 块 → 正文只按块渲染（message.text 视为同一份投影）」，
+  // 留一个空 text 块会让单泡轮正文直接变空白。移除后 hasTextBlock=false，
+  // 渲染层先画气泡正文再接卡/媒体；纯文本轮 blocks 清空 → 客户端
+  // hasV2RenderEnvelope 判 false，回退顶层 finalText，同样有正文。
+  const blocks: EnvelopeBlock[] = envelope.blocks.filter((block) => block.type !== "text");
+  return blocks.length === envelope.blocks.length ? envelope : { ...envelope, blocks };
+}
+
+/**
  * 唯一的 done 帧构造：信封字段只在这里展开一次。
  * `extra` 给对话轮的 utterance/toolCalls/source 等追加字段，主动轮不传。
  */
@@ -146,12 +187,14 @@ export function buildDoneFrame(input: {
   proactive?: ProactiveTurnMeta;
   extra?: Record<string, unknown>;
 }): string {
+  // A2：带分泡时只让泡承载正文（顶层 finalText / legacy blocks 照旧下发兜底）。
+  const wireEnvelope = stripEnvelopeTextCoveredByBubbles(input.envelope, input.bubbles);
   return JSON.stringify({
     type: ServerEventType.ChatAssistantDone,
     payload: {
       sessionId: input.sessionId,
       ...expandEnvelopeToDoneFields(input.envelope),
-      renderEnvelope: compactEnvelopeForWire(input.envelope),
+      renderEnvelope: compactEnvelopeForWire(wireEnvelope),
       messageId: input.messageId,
       traceId: input.traceId,
       ...(input.threadId ? { threadId: input.threadId } : {}),

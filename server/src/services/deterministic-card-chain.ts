@@ -7,6 +7,7 @@
  */
 
 import { containsTravelItineraryCard } from "./tool-result-processor.js";
+import { isTravelPlanTool } from "./travel-plan-tool-match.js";
 import {
   collectCardPayloads,
   effectStatusOf,
@@ -65,7 +66,7 @@ export function resolveTravelReceipt(input: {
   // 1. 本轮真实执行回执优先
   const executed =
     input.executedReceipt ??
-    (input.replyToolName === "travel.plan-itinerary"
+    (isTravelPlanTool(input.replyToolName, input.replyToolResult)
       ? input.replyToolResult
       : undefined);
   if (executed && typeof executed === "object") {

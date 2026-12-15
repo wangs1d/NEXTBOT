@@ -71,4 +71,62 @@ void main() {
     expect(result.data, isNull);
     expect(result.cleanedText.contains("AGENT_RESULT_CARD"), isFalse);
   });
+
+  // ---- 2026-12-14 流式渲染缓存：证明缓存版与原纯函数逐块等价 --------------
+  test("parseBlocksCached 与 parseBlocks 逐块等价（多卡 / 坏 JSON / 无标记 / 空串）", () {
+    final List<String> samples = <String>[
+      "",
+      "普通回复",
+      "前导${block(<String, dynamic>{"cardType": "media", "title": "图集"})}尾随",
+      "${block(<String, dynamic>{"cardType": "", "title": "A"})}\n中${block(<String, dynamic>{"cardType": "weather", "title": "B"})}尾",
+      '[AGENT_RESULT_CARD_START]\n{"cardType":\n[AGENT_RESULT_CARD_END]',
+      '只有开始标记 [AGENT_RESULT_CARD_START] 没有结束',
+    ];
+    for (final String text in samples) {
+      final List<AgentResultBlock> raw = AgentResultParser.parseBlocks(text);
+      final List<AgentResultBlock> cached =
+          AgentResultParser.parseBlocksCached(text);
+      expect(cached.length, raw.length, reason: "text=$text");
+      for (int i = 0; i < raw.length; i++) {
+        expect(cached[i].text, raw[i].text, reason: "text=$text block=$i");
+        expect(cached[i].isCard, raw[i].isCard, reason: "text=$text block=$i");
+        expect(cached[i].data?.cardType, raw[i].data?.cardType,
+            reason: "text=$text block=$i");
+        expect(cached[i].data?.title, raw[i].data?.title,
+            reason: "text=$text block=$i");
+      }
+    }
+  });
+
+  test("stripCardBlocksCached 与旧版正则剥离逐字一致", () {
+    final RegExp oldPattern = RegExp(
+      r"\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END]",
+    );
+    final List<String> samples = <String>[
+      "",
+      "普通回复",
+      "  ${block(<String, dynamic>{"cardType": "weather", "title": "天气"})}  ",
+      "甲${block(<String, dynamic>{"title": "A"})}乙${block(<String, dynamic>{"title": "B"})}丙",
+      '[AGENT_RESULT_CARD_START]坏 JSON 没结束',
+      '[AGENT_RESULT_CARD_END]孤立结束标记',
+    ];
+    for (final String text in samples) {
+      expect(
+        AgentResultParser.stripCardBlocksCached(text),
+        text.replaceAll(oldPattern, ""),
+        reason: "text=$text",
+      );
+    }
+  });
+
+  test("缓存命中复用同一结果实例，且热路径不改动原结果", () {
+    final String text = "前${block(<String, dynamic>{"cardType": "media", "title": "图"})}后";
+    final List<AgentResultBlock> first = AgentResultParser.parseBlocksCached(text);
+    final List<AgentResultBlock> second = AgentResultParser.parseBlocksCached(text);
+    expect(identical(first, second), isTrue);
+    expect(
+      first.map((AgentResultBlock b) => b.text).whereType<String>().toList(),
+      <String>["前", "后"],
+    );
+  });
 }
