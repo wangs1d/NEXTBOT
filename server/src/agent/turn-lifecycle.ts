@@ -293,6 +293,7 @@ export class TurnLifecycle {
         assistantText: full,
         highSignal: signal.isHighSignal,
         messageId: input.messageId,
+        replyTs: Date.now(),
         planExecuteUsed: input.planExecuteUsed,
         context: memContext,
       })

@@ -105,6 +105,18 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
           running: false,
           reason: null,
         };
+    const ttsVoiceId =
+      typeof deps.ttsService.getActorVoiceId === "function"
+        ? await deps.ttsService.getActorVoiceId(actorId).catch(() => null)
+        : null;
+    const ttsDefaultVoiceId =
+      typeof deps.ttsService.getDefaultBreezeVoiceId === "function"
+        ? deps.ttsService.getDefaultBreezeVoiceId()
+        : null;
+    const ttsEnabled =
+      typeof deps.ttsService.isEnabled === "function"
+        ? deps.ttsService.isEnabled()
+        : Boolean(process.env.BREEZE_API_KEY?.trim());
     return {
       ok: true,
       // 多租户云端：全站写入已关闭，用户 key 只在自己的绑定里按 actor 加密保存
@@ -142,25 +154,13 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
         updatedAt: persisted?.model?.updatedAt ?? null,
       },
       tts: {
-        // env 直配 Breeze 时也要报已配置，否则状态页会说「没配语音」而实际能出声
-        provider:
-          persisted?.tts?.provider ??
-          (process.env.BREEZE_API_KEY?.trim() ? "breeze" : null),
-        configured:
-          Boolean(persisted?.tts?.apiKey) ||
-          Boolean(process.env.MINIMAX_API_KEY?.trim()) ||
-          Boolean(process.env.BREEZE_API_KEY?.trim()),
-        // custom 端点的网关/模型/音色是非密钥字段，回显供表单预填
-        baseUrl: persisted?.tts?.baseUrl ?? null,
-        model: persisted?.tts?.model ?? null,
-        voice: persisted?.tts?.voice ?? null,
-        // 多租户云端：语音由平台 key 提供，用户无需也不应看到运营方密钥尾号
-        keyTail: sharedTenant
-          ? null
-          : maskServiceKey(
-              persisted?.tts?.apiKey ?? process.env.MINIMAX_API_KEY ?? process.env.BREEZE_API_KEY,
-            ),
-        updatedAt: persisted?.tts?.updatedAt ?? null,
+        // 2026-12-16 收口：语音合成全站由平台 Breeze Key 提供，用户只选音色，
+        // 不再接受 MiniMax / 自定义端点密钥；密钥尾号一律不下发。
+        provider: "breeze",
+        configured: ttsEnabled,
+        platformProvided: true,
+        voiceId: ttsVoiceId ?? ttsDefaultVoiceId,
+        keyTail: null,
       },
       mail,
     };
@@ -215,48 +215,18 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
     }
 
     if (body.tts != null) {
-      // minimax：留空沿用已存密钥；custom：OpenAI 兼容语音端点，需网关地址 + 密钥
-      const persisted = await readServiceConfigFile();
-      const apiKey =
-        (body.tts.apiKey ?? "").trim() || persisted?.tts?.apiKey || "";
-      const provider = (body.tts.provider ?? "minimax").trim();
-      if (provider !== "minimax" && provider !== "custom") {
-        return reply.code(400).send({ ok: false, error: "tts.provider 仅支持 minimax / custom" });
-      }
-      if (provider === "minimax") {
-        if (!apiKey) {
-          return reply.code(400).send({ ok: false, error: "tts.apiKey 不能为空" });
-        }
-        patch.tts = { provider, apiKey };
-      } else {
-        // 尾部斜杠归一（与 TtsService 读 env 的口径一致），回显/比对都干净
-        const baseUrl = (
-          (body.tts.baseUrl ?? "").trim() || persisted?.tts?.baseUrl || ""
-        ).replace(/\/+$/, "");
-        if (!isValidHttpUrl(baseUrl)) {
-          return reply
-            .code(400)
-            .send({ ok: false, error: "自定义语音端点必须是合法的 http(s) API Base URL" });
-        }
-        if (!apiKey) {
-          return reply.code(400).send({ ok: false, error: "自定义语音端点需要填写 API Key" });
-        }
-        patch.tts = {
-          provider,
-          apiKey,
-          baseUrl,
-          model: (body.tts.model ?? "").trim(),
-          voice: (body.tts.voice ?? "").trim(),
-        };
-      }
+      return reply.code(400).send({
+        ok: false,
+        error: "语音合成已改为平台统一提供：无需配置 API Key，请在语音音色列表中选择（PUT /api/tts/voice）",
+      });
     }
 
     const legacyMailPass = (body.mail?.pass ?? "").trim();
-    if (!patch.model && !patch.tts && !legacyMailPass) {
-      return reply.code(400).send({ ok: false, error: "请求体为空：至少提供 model / tts / mail 之一" });
+    if (!patch.model && !legacyMailPass) {
+      return reply.code(400).send({ ok: false, error: "请求体为空：至少提供 model / mail 之一" });
     }
 
-    const saved = patch.model || patch.tts ? await saveServiceConfigPatch(patch) : null;
+    const saved = patch.model ? await saveServiceConfigPatch(patch) : null;
     // env 已由 saveServiceConfigPatch 应用；重新解析 provider 并热替换进主链路
     if (patch.model && deps.externalChatSwapper) {
       deps.externalChatSwapper(createExternalChatProviderFromEnv());
@@ -294,9 +264,6 @@ export function registerServiceConfigRoutes(app: FastifyInstance, deps: ServiceC
               model: saved?.model?.model,
               keyTail: maskServiceKey(saved?.model?.apiKey),
             }
-          : undefined,
-        tts: patch.tts
-          ? { provider: saved?.tts?.provider, keyTail: maskServiceKey(saved?.tts?.apiKey) }
           : undefined,
         mail: legacyMailPass
           ? {

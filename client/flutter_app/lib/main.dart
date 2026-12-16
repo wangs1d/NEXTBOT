@@ -381,29 +381,11 @@ Future<void> _warmMobileBootServices() async {
     }
   }
 
-  // 数字人静态头像预算（2026-12-05 用户定调）：借系统 splash 这段被同色
-  // 遮住的等待期，把端上抠图模型/任务预热好；本地还没有当前头像 cutout 时，
-  // 直接把图抠完再放行 runApp——进主壳第一帧显示的就是抠好的透明头像，
-  // 不会先露白底，也不用等抠图。
-  //
-  // 超时是硬上限：算不完不阻塞进主壳（后台继续算），用户登录/看 启动纯黑过渡
-  // 的那几秒足够补完。
-  try {
-    await DigitalHumanLocalMatte.preload()
-        .timeout(const Duration(seconds: 2));
-  } catch (e) {
-    debugPrint("[BootWarm] matte preload ignored: $e");
-  }
-  try {
-    await DigitalHumanLocalMatte.ensure().timeout(const Duration(seconds: 4));
-  } catch (e) {
-    debugPrint("[BootWarm] matte ensure ignored: $e");
-  }
-
-  // 卡片地图预热（2026-12-15）：聊天里第一张导航/叫车卡的地图像素不用
-  // 现场下 ~1MB 高德 SDK——启动期就把 picker.html + SDK 拉进 WebView 缓存。
-  // 纯后台（不挂 UI），失败静默；仅在移动端生效。
-  RideMapPrewarm.warm();
+  // 数字人静态头像抠图预热/兜底、卡片地图 WebView 预热（2026-12-16 调整）：
+  // 这里只保留毫秒级本地读盘（会话/凭据/远程配置），其它全部挪到首帧
+  // 渲染之后（_bootstrap 的 post-frame 回调）再跑。此前它们挂在 runApp
+  // 之前，未登录冷启动也要被系统 splash 纯黑硬挡好几秒——WebView 首次
+  // 初始化、抠图模型预热都会把首帧往后顶。
 }
 
 /// 全局错误兜底：把 Dart/Flutter 侧所有致命错误写入本地日志文件。
@@ -817,9 +799,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
   /// 冷启动统一入口：置好本轮预加载闸门并武装纯黑过渡（含未登录进登录/注册页）。
   ///
-  /// 未登录冷启动没有账号头像/主壳历史可等，对应闸门直接完成，黑层只等 root
-  /// 初始化完；已登录则等头像、历史（本地+服务端回填）、头像素材对账、
-  /// 手机主壳历史预加载全部落地后才放行。
+  /// 首屏原则（2026-12-16 对齐主流）：黑层只等「首屏元素」就放行——
+  ///   · 手机端：主壳本地历史恢复（[_bootMobileHistoryGate]）+ 主壳首帧绘制；
+  ///   · 未登录冷启动：没有账号数据要等，直接放行；
+  ///   · 桌面端：维持原闸门（头像/历史/素材对账）。
+  /// 网络类预加载（服务端历史回填、账号头像拉取、头像素材对账）不进手机端
+  /// 闸门，一律进主壳后后台跑完再静默刷新。
   void _startColdBootTransition({required bool hasAccount}) {
     final Completer<void> avatar = Completer<void>();
     final Completer<void> history = Completer<void>();
@@ -834,7 +819,22 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       history.complete();
       avatarSync.complete();
       mobileHistory.complete();
-    } else if (!_isMobile) {
+      if (_isMobile) {
+        // 手机端未登录冷启动：系统 splash（#000000）直接无缝落到登录页，
+        // 不再额外叠一段 0.8s 停留 + 0.3s 淡出的纯黑过渡——那段没有任何
+        // 首屏元素要等，纯粹是白等。（桌面端未登录仍保留原过渡。）
+        _bootPreloadCapTimer?.cancel();
+        _playBootAnimation = false;
+        _bootAnimDone = true;
+        _bootPreloadDone = true;
+        return;
+      }
+    } else if (_isMobile) {
+      // 手机端首屏只等主壳本地历史；其余是网络预加载，黑层不等。
+      avatar.complete();
+      history.complete();
+      avatarSync.complete();
+    } else {
       mobileHistory.complete();
     }
     _armBootTransition(waitFor: _bootGateFutures());
@@ -1239,13 +1239,18 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   }
 
   Future<void> _bootstrap() async {
-    // 数字人静态头像：先把端上抠图模型预热、并检查当前头像是否已有 cutout。
-    // 放在所有 await 之前，避免通知/存储初始化把抠图拖到首帧之后——冷启动
-    // 那一下的白底原图就是这么被拖出来的。
-    if (!kIsWeb) {
-      unawaited(DigitalHumanLocalMatte.preload());
-      unawaited(DigitalHumanLocalMatte.ensure());
-    }
+    // 重预热统一挪到首帧之后（2026-12-16）：抠图模型预热/兜底、卡片地图
+    // WebView 预热都是重活（WebView 首次初始化可到秒级），首帧前跑会把系统
+    // splash 纯黑拖长；等第一帧真正画出来再在后台开跑。未登录不预热抠图
+    // ——登录页没有头像要显示。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (!kIsWeb && (!_isMobile || _accountEmail != null)) {
+        unawaited(DigitalHumanLocalMatte.preload());
+        unawaited(DigitalHumanLocalMatte.ensure());
+      }
+      RideMapPrewarm.warm();
+    });
     // 后台保活（2026-11-10 根修）：App 切后台成为 cached 进程后会被系统冻结
     // （进程在、Dart 引擎全线程挂起），WS 心跳停摆 → 主动消息/提醒全部静默
     // 丢失。前台服务进程不参与冻结，主 WS 后台持续在线；必须在启动（前台）
@@ -1489,21 +1494,25 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
     // 隐私方案（2026-11-22）：把本机图库里用户发过的图预读进内存，
     // 供桌面端重启后 resolveUserGalleryImages 命中（服务端 7 天 GC 后不再可拉）。
-    for (final ChatMessage m in contentDedupedMessages) {
-      if (m.localMediaPaths.isEmpty) continue;
-      final List<Uint8List> imgs = <Uint8List>[];
-      for (final String path in m.localMediaPaths) {
-        final File? f = await LocalMediaStore.instance.fileFor(path);
-        if (f == null) continue;
-        try {
-          imgs.add(await f.readAsBytes());
-        } catch (_) {}
-      }
-      if (imgs.isNotEmpty) {
-        _sentGalleryImageBytes[m.messageId] = imgs;
-        // 与发送路径同一护栏：内存里只留最近 40 条带图消息。
-        while (_sentGalleryImageBytes.length >= 40) {
-          _sentGalleryImageBytes.remove(_sentGalleryImageBytes.keys.first);
+    // 手机端有 MobileChatController 自己的媒体链路，这里跳过——否则冷启动
+    // 要把历史里每张图全读进内存，拖慢首屏。
+    if (!_isMobile) {
+      for (final ChatMessage m in contentDedupedMessages) {
+        if (m.localMediaPaths.isEmpty) continue;
+        final List<Uint8List> imgs = <Uint8List>[];
+        for (final String path in m.localMediaPaths) {
+          final File? f = await LocalMediaStore.instance.fileFor(path);
+          if (f == null) continue;
+          try {
+            imgs.add(await f.readAsBytes());
+          } catch (_) {}
+        }
+        if (imgs.isNotEmpty) {
+          _sentGalleryImageBytes[m.messageId] = imgs;
+          // 与发送路径同一护栏：内存里只留最近 40 条带图消息。
+          while (_sentGalleryImageBytes.length >= 40) {
+            _sentGalleryImageBytes.remove(_sentGalleryImageBytes.keys.first);
+          }
         }
       }
     }
@@ -6600,8 +6609,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 控制器只建一次（主题切换会让本 builder 重跑）：MobileHomePage 拿到
         // 注入的控制器后不再自建，两者指向同一条会话，分享进来的内容才会
         // 落在用户眼前的这屏上。接线只在新建时做一次，重跑不重复取件。
+        // 手机端复用根状态这一份 _store（同一份 nextbot_store.json 只能有一个
+        // 内存实例）：此前 MobileChatController 自建第二个 IsarLocalHistoryStore，
+        // 两份 _preferences/_messages 快照互相覆盖——主壳每 60s 写存活心跳
+        // （_writeAliveBeaconNow → savePreference → 整包 checkpoint）就会用启动时
+        // 的旧偏好把语音已读集合（voicePlaybackReadIds）冲掉，表现为听完语音
+        // 消掉红点，重启/重新登录又全部变回未读红点。
         final MobileChatController? existing = _mobileChatController;
-        final MobileChatController chat = existing ?? MobileChatController();
+        final MobileChatController chat =
+            existing ?? MobileChatController(historyStore: _store);
         if (existing == null) {
           _mobileChatController = chat;
           _attachMobileBootGate(chat);
@@ -7209,8 +7225,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     await WidgetsBinding.instance.endOfFrame;
   }
 
-  /// 手机主壳控制器首次创建：把它本轮的历史预加载（本地恢复 + 首次服务端
-  /// 回填）接入启动纯黑过渡闸门，加载完才放行黑层。
+  /// 手机主壳控制器首次创建：把它本轮的本地历史恢复接入启动纯黑过渡闸门
+  /// （只等本地首屏，服务端回填不在闸门内）。
   void _attachMobileBootGate(MobileChatController chat) {
     final Completer<void> gate = _bootMobileHistoryGate ?? Completer<void>();
     _bootMobileHistoryGate = gate;
@@ -7280,10 +7296,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     WsChatService.shared.ensureIdentityAnnounced();
     unawaited(ControlPlaneAccount.ensureRegistered());
     if (!mounted) return;
-    // 预加载闸门（2026-12-16）：登录/注册成功进主壳时，纯黑过渡要遮住
-    // 「头像拉取 + 头像素材对账 + 对话历史重载（本地+服务端回填）」全部等待；
-    // 桌面端新建账号先走向导进度条动画，向导完成进主壳时再武装同一组闸门。
-    final bool playBlack = _isMobile || !freshCreated;
+    // 手机端登录/注册成功直接进主壳，不再压纯黑过渡（2026-12-16）：主壳
+    // 首屏所需的账号无关设施（本地 store 已 init、ASR 模型资源、头像存储、
+    // 兜底形象图缓存、WebView 内核/地图预热）已在登录页停留期后台预热完；
+    // 主壳首帧直接进来，本地历史毫秒级落屏（未读完先留白不闪问候），
+    // 服务端回填/头像/素材对账同时后台静默刷新。桌面端维持原闸门+过渡。
+    final bool playBlack = !_isMobile && !freshCreated;
     final Completer<void> avatarGate = Completer<void>();
     final Completer<void> historyGate = Completer<void>();
     final Completer<void> avatarSyncGate = Completer<void>();
@@ -7292,7 +7310,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     _bootHistoryGate = historyGate;
     _bootAvatarSyncGate = avatarSyncGate;
     _bootMobileHistoryGate = mobileHistoryGate;
-    if (!_isMobile) mobileHistoryGate.complete();
+    if (_isMobile) {
+      // 手机端首屏只等主壳本地历史恢复（mobileHistoryGate）；服务端回填、
+      // 头像拉取、头像素材对账全是网络预加载，进主壳后后台跑，黑层不等。
+      avatarGate.complete();
+      historyGate.complete();
+      avatarSyncGate.complete();
+    } else {
+      mobileHistoryGate.complete();
+    }
     final Future<void> historyReload = _reloadHistoryForActor(mail).whenComplete(
         () => _completeBootGate(historyGate));
     setState(() {

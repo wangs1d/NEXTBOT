@@ -30,6 +30,7 @@ import "mobile_line_icons.dart";
 import "mobile_profile_page.dart";
 import "mobile_recharge_page.dart";
 import "mobile_schedule_page.dart";
+import "mobile_service_access_cache.dart";
 import "mobile_sidebar.dart";
 import "mobile_theme.dart";
 import "startup_media_prefetch.dart";
@@ -255,6 +256,8 @@ class MobileHomePageState extends State<MobileHomePage>
     // 「进页面后一张张浮出来」。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       StartupMediaPrefetch.scheduleWarm();
+      // 服务接入页（模型目录/TTS 音色）空闲期预拉并落盘缓存，点进设置秒开。
+      unawaited(MobileServiceAccessPrefetch.instance.warm());
       // 其余 3 个 tab 空闲期预构建（2026-11-13）：点击时只切 index，不再
       // 「点下去卡一下 + 转圈等网络」。
       unawaited(_prewarmRemainingTabs());
@@ -871,7 +874,7 @@ class MobileHomePageState extends State<MobileHomePage>
   /// 结束时留下 pending timer 导致 invariant 断言失败。
   Future<void> _prewarmRemainingTabs() async {
     if (Platform.environment.containsKey("FLUTTER_TEST")) return;
-    await Future<void>.delayed(const Duration(milliseconds: 2500));
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
     for (int i = 0; i < _tabCount; i++) {
       if (i == WidgetNav.tabChat) continue; // 对话页首帧已建
       if (!mounted) return;

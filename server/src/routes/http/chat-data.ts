@@ -17,7 +17,7 @@ import { readUserMessageClientId } from "../../external-model/chat-thread-client
 import { readMessageTimestampMeta } from "../../external-model/chat-thread-ts-meta.js";
 import { readThreadPresentation } from "../../external-model/chat-thread-presentation.js";
 import { isRecapEchoText } from "../../external-model/chat-thread-store.js";
-import { readActorTranscript, readActorTranscriptMarks } from "../../services/wal-transcript.js";
+import { readActorTranscript, readActorTranscriptMarks, resolveAssistantHistoryTs } from "../../services/wal-transcript.js";
 import { getTurnWalService } from "../../services/turn-wal-service.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
 import { getAgentRuntimeConfig } from "../../agent/agent-runtime-config.js";
@@ -376,8 +376,10 @@ export function registerChatDataRoutes(
                   : "",
               // 同轮 user/assistant 共享同一 ts（同一毫秒）会让客户端渲染层
               // 的不稳定排序随机翻序（回复冒到提问上面）——assistant 恒 +1ms
-              // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）。
-              ts: turn.ts == null ? null : turn.ts + 1,
+              // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）；
+              // 有正文实际出现时刻 replyTs / 同轮穿插了语音条时，用真实先后
+              // 时刻避免「先语音、后文字」被排成「文字在前、语音最后」（2026-12-16）。
+              ts: resolveAssistantHistoryTs(turn, turns),
             };
             // 助手回复的稳定 id（2026-12-14 统一消息日志，对齐主流「按消息 id
             // 去重/升级」）：

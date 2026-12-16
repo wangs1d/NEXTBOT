@@ -250,8 +250,9 @@ class MobileChatController extends ChangeNotifier {
   bool _historyReady = false;
   final List<Map<String, dynamic>> _pendingReplays = <Map<String, dynamic>>[];
 
-  /// 启动预加载闸门（2026-12-16）：本地历史恢复 + 首次服务端历史回填（含失败）
-  /// 都结束后完成。根组件启动纯黑过渡等它放行，保证进主壳时历史已渲染出来。
+  /// 启动首屏闸门（2026-12-16 对齐主流：只等首屏元素）：本地历史恢复（含失败）
+  /// 结束后立即完成，根组件启动纯黑过渡等它放行，保证进主壳时首屏历史已渲染
+  /// 出来。服务端历史回填不在此闸门内——进主壳后后台合并补插。
   final Completer<void> _bootPreloadGate = Completer<void>();
   Future<void> get bootPreloadReady => _bootPreloadGate.future;
 
@@ -444,7 +445,12 @@ class MobileChatController extends ChangeNotifier {
   bool _activeSideHistoryPending = false;
 
   /// 当前刻意留白等历史落屏（不让空态问候抢先上屏）。
-  bool get isActiveHistoryPending => _activeSideHistoryPending;
+  ///
+  /// 主会话同理：登录成功进主壳不再压黑层后，首帧时本地历史可能还没读完，
+  /// 这里把主会话的 `!_historyReady` 也算进留白条件，避免先闪一句问候再被历史顶掉。
+  bool get isActiveHistoryPending =>
+      _activeSideHistoryPending ||
+      (!_historyReady && _activeSessionKey == ApiConfig.effectiveActorId);
 
   /// 旁聊本地历史预取进行中的线程键（防重复读取 / 与进入时的读取竞态）。
   final Set<String> _sidePrefetching = <String>{};
@@ -889,6 +895,37 @@ class MobileChatController extends ChangeNotifier {
   /// 流式中未落屏的泡正文缓冲（bubbleId -> 已缓冲正文）。
   final Map<String, String> _bubbleBuffers = <String, String>{};
 
+  /// 每个泡首次收到 chunk 的时刻（揭示时作为气泡 timestamp，落屏/落盘按它排序）。
+  ///
+  /// 不能用揭示时刻：分泡在揭示队列里可能晚于同一轮里发出的语音条落屏，
+  /// 用揭示时刻会把「先语音、后文字」的 timestamp 顺序翻成文字在后（重启
+  /// 后本地库按时间排序会把顺序翻回去，2026-12-16）。
+  final Map<String, DateTime> _bubbleStartedAt = <String, DateTime>{};
+
+  /// 每个线程最近一次内容事件分配到的时刻（单调递增，微秒级）。
+  ///
+  /// Windows 等平台 DateTime.now() 粒度较粗，同一轮里「chunk 到达」与「语音条
+  /// 到达」可能拿到完全相同的毫秒；时间戳相等时按时间插入/本地库排序会退化为
+  /// 写入顺序，先后关系又翻了。统一用本表分配严格递增的时刻。
+  final Map<String, DateTime> _threadLastEventAt = <String, DateTime>{};
+
+  DateTime _nextThreadTimestamp(String threadKey) {
+    final DateTime now = DateTime.now();
+    final DateTime? last = _threadLastEventAt[threadKey];
+    final DateTime next = (last != null && !now.isAfter(last))
+        ? last.add(const Duration(microseconds: 1))
+        : now;
+    _threadLastEventAt[threadKey] = next;
+    return next;
+  }
+
+  void _rememberThreadEventAt(String threadKey, DateTime t) {
+    final DateTime? last = _threadLastEventAt[threadKey];
+    if (last == null || t.isAfter(last)) {
+      _threadLastEventAt[threadKey] = t;
+    }
+  }
+
   /// 泡首次 chunk 到达时所在的会话线程键（揭示时按它落屏）。
   final Map<String, String> _bubbleSessionOf = <String, String>{};
 
@@ -1032,6 +1069,7 @@ class MobileChatController extends ChangeNotifier {
     _revealTimer = null;
     _revealQueue.clear();
     _bubbleBuffers.clear();
+    _bubbleStartedAt.clear();
     _bubbleSessionOf.clear();
     _revealFinalText.clear();
     _revealAttachments.clear();
@@ -1081,9 +1119,9 @@ class MobileChatController extends ChangeNotifier {
     // 判重后才落屏——已存在的消息直接跳过，按钮不再复活。
     _historyReady = true;
     _flushPendingReplays();
-    unawaited(_pullServerHistory().whenComplete(() {
-      if (!_bootPreloadGate.isCompleted) _bootPreloadGate.complete();
-    }));
+    // 本地首屏就绪即放行启动黑层；服务端历史回填写后台，不挡入场。
+    if (!_bootPreloadGate.isCompleted) _bootPreloadGate.complete();
+    unawaited(_pullServerHistory());
     // 内联规划流恢复（2026-12-11）：本地历史与本机规划绑定就绪后，按
     // sessionId 从服务端拉回整条问答流（含最终行程卡），重启不再丢卡。
     unawaited(_restorePlanFlowSession());
@@ -1928,6 +1966,43 @@ class MobileChatController extends ChangeNotifier {
       _persist(m);
     }
 
+    // 存量错序修复（2026-12-16 语音条顺序根修）：旧版本把「先语音后文字」
+// 落成 [文字, 语音条...]（本地文字 timestamp 仍是占位泡创建时刻，早于
+// 语音条）。服务端回填的正文 ts 已改为正文实际出现时刻（晚于语音条）时，
+// 把正文按权威 ts 挪到语音条后面，老对话重开也能自愈，而不是只修新消息。
+    bool repairAssistantOrderAfterVoice(ChatMessage incoming) {
+      if (incoming.role != "assistant" ||
+          incoming.messageId.isEmpty ||
+          incoming.text.trim().isEmpty) {
+        return false;
+      }
+      final int idx =
+          target.indexWhere((m) => m.messageId == incoming.messageId);
+      if (idx < 0) return false;
+      final ChatMessage local = target[idx];
+      if (!incoming.timestamp.isAfter(local.timestamp)) return false;
+      int end = target.indexWhere((m) => m.role == "user", idx + 1);
+      if (end < 0) end = target.length;
+      bool hasEarlierVoiceAfter = false;
+      for (int i = idx + 1; i < end; i++) {
+        final ChatMessage m = target[i];
+        if (m.contentType == "audio" &&
+            !m.timestamp.isAfter(incoming.timestamp)) {
+          hasEarlierVoiceAfter = true;
+          break;
+        }
+      }
+      if (!hasEarlierVoiceAfter) return false;
+      final ChatMessage moved = local.copyWith(timestamp: incoming.timestamp);
+      target.removeAt(idx);
+      int insertAt =
+          target.indexWhere((m) => m.timestamp.isAfter(incoming.timestamp));
+      if (insertAt < 0) insertAt = target.length;
+      target.insert(insertAt, moved);
+      _persist(moved);
+      return true;
+    }
+
     // 历史补卡（2026-12-10）：本地已存在该轮用户消息时，旧实现直接 continue，
     // 服务端 assistantText 里的卡片标记再也进不来。旁聊重启后本地若只存了
     // 正文（旧版 replyBlocks 未落盘），卡片就永久消失。这里在「本地该轮没有
@@ -2213,6 +2288,7 @@ class MobileChatController extends ChangeNotifier {
       }
       for (final ChatMessage m in turn) {
         if (m.role == "assistant" && assistantKnown(m)) {
+          if (repairAssistantOrderAfterVoice(m)) mutated = true;
           if (upgradeAssistantInPlace(m)) mutated = true;
           if (upgradePartialAssistant(m)) mutated = true;
           continue;
@@ -3225,9 +3301,9 @@ class MobileChatController extends ChangeNotifier {
       sessionId: _mainSessionKey,
       role: "assistant",
       text: body,
-      timestamp: DateTime.now(),
+      timestamp: _nextThreadTimestamp(_mainSessionKey),
     );
-    _mainThreadMessages.add(reminder);
+    _insertAssistantOutOfBand(_mainSessionKey, reminder);
     _persist(reminder);
     notifyListeners();
     // 先落泡再弹横幅（唯一出口负责前台/归属端判定）。
@@ -3513,9 +3589,9 @@ class MobileChatController extends ChangeNotifier {
       sessionId: _mainSessionKey,
       role: "assistant",
       text: text,
-      timestamp: DateTime.now(),
+      timestamp: _nextThreadTimestamp(_mainSessionKey),
     );
-    _mainThreadMessages.add(msg);
+    _insertAssistantOutOfBand(_mainSessionKey, msg);
     _persist(msg);
     notifyListeners();
   }
@@ -3623,7 +3699,7 @@ class MobileChatController extends ChangeNotifier {
       text: text,
       timestamp: firedAtMs != null && firedAtMs > 0
           ? DateTime.fromMillisecondsSinceEpoch(firedAtMs)
-          : DateTime.now(),
+          : _nextThreadTimestamp(_mainSessionKey),
       // 「通知即界面」（2026-11-13）：同一批动作同时挂到气泡与通知栏——
       // 两个渲染面，同一个 actionId + 同一枚 token。
       notifyActions: actions.isEmpty ? null : actions,
@@ -3636,7 +3712,7 @@ class MobileChatController extends ChangeNotifier {
       _enqueueIntroBubble(proactive);
       return;
     }
-    _mainThreadMessages.add(proactive);
+    _insertAssistantOutOfBand(_mainSessionKey, proactive);
     _persist(proactive);
     notifyListeners();
     // 气泡已落流、已写本地历史，此刻再弹系统通知：通知响起时这条消息一定
@@ -3682,12 +3758,12 @@ class MobileChatController extends ChangeNotifier {
       sessionId: _mainSessionKey,
       role: "assistant",
       text: "$text\n$block",
-      timestamp: DateTime.now(),
+      timestamp: _nextThreadTimestamp(_mainSessionKey),
       envelopeBlocks: <Map<String, dynamic>>[
         <String, dynamic>{"type": "card", "card": cardMap},
       ],
     );
-    _mainThreadMessages.add(msg);
+    _insertAssistantOutOfBand(_mainSessionKey, msg);
     _persist(msg);
     notifyListeners();
     // 后台触达（2026-12-06）：比价登录自动闭环是用户主动发起的长流程，
@@ -3747,7 +3823,7 @@ class MobileChatController extends ChangeNotifier {
               : (skippedReason?.isNotEmpty == true
                   ? "语音消息生成失败：$skippedReason"
                   : "语音消息生成失败")),
-      timestamp: DateTime.now(),
+      timestamp: _nextThreadTimestamp(threadKey),
       contentType: hasAudio ? "audio" : "text",
       durationMs: hasAudio && durationMs > 0 ? durationMs : null,
       attachments: attachments,
@@ -3756,9 +3832,11 @@ class MobileChatController extends ChangeNotifier {
     // 若先建一个只含语音条的空桶，反而会跳过该线程已有历史。
     if (_sessionMessages.containsKey(threadKey) ||
         threadKey == _activeSessionKey) {
-      _sessionMessages
-          .putIfAbsent(threadKey, () => <ChatMessage>[])
-          .add(voiceMsg);
+      _insertAssistantOutOfBand(
+        threadKey,
+        voiceMsg,
+        traceId: payload["traceId"]?.toString(),
+      );
       notifyListeners();
     }
     _persist(voiceMsg);
@@ -3915,7 +3993,7 @@ class MobileChatController extends ChangeNotifier {
       sessionId: _mainSessionKey,
       role: "assistant",
       text: message,
-      timestamp: DateTime.now(),
+      timestamp: _nextThreadTimestamp(_mainSessionKey),
       contentType: "transfer_reminder",
       transferReminder: <String, dynamic>{
         "message": message,
@@ -3929,7 +4007,7 @@ class MobileChatController extends ChangeNotifier {
         "state": "pending",
       },
     );
-    _mainThreadMessages.add(transferMsg);
+    _insertAssistantOutOfBand(_mainSessionKey, transferMsg);
     // 落本地历史（2026-12-16）：此前只进内存，重启后接驳确认卡凭空消失。
     _persist(transferMsg);
     notifyListeners();
@@ -4120,11 +4198,67 @@ class MobileChatController extends ChangeNotifier {
       sessionId: threadKey,
       role: "assistant",
       text: "",
-      timestamp: DateTime.now(),
+      timestamp: _nextThreadTimestamp(threadKey),
       streaming: true,
     ));
     t.streamingMessageId = id;
     if (threadKey == _activeSessionKey) notifyListeners();
+  }
+
+  /// 在一轮生成过程中到达的「带外」助手消息（语音条 / 主动提醒 / 接续卡等）
+  /// 落位（2026-12-16 顺序根修）。
+  ///
+  /// 问题形态：chat.turn_started 先建了一条空占位泡当流式锚点，随后 Agent 调用
+  /// voice.send_message 推来语音条，语音条 append 到占位泡后面；正文稍后流进
+  /// 占位泡 → 落屏顺序变成「文字在前、语音条在最后」，与生成顺序（先语音后
+  /// 文字）相反，重启后本地库按 timestamp 排序也保持这个错序。
+  ///
+  /// 修复：若本线程存在一条「还没可见内容」的流式占位泡，且这条消息不早于
+  /// 占位泡，就插到占位泡前面，并把占位泡 timestamp 顶到消息之后（后续正文
+  /// 定稿沿用该 timestamp，落盘排序也不会再翻回去）。占位泡已有内容或消息
+  /// 自带更早的触发时刻（如离线补推 firedAt）时维持原来的末尾追加。
+  void _insertAssistantOutOfBand(
+    String threadKey,
+    ChatMessage msg, {
+    String? traceId,
+  }) {
+    final List<ChatMessage> list = _sessionMessages.putIfAbsent(
+      threadKey,
+      () => <ChatMessage>[],
+    );
+    final _ThreadTurnState t = _turnOf(threadKey);
+    final String trace = (traceId ?? "").trim();
+    String? placeholderId;
+    if (trace.isNotEmpty) {
+      final String tracePlaceholder = "assistant-$trace";
+      if (list.any((ChatMessage m) => m.messageId == tracePlaceholder)) {
+        placeholderId = tracePlaceholder;
+      }
+    }
+    placeholderId ??= t.streamingMessageId;
+    if (placeholderId != null) {
+      final int pIdx =
+          list.indexWhere((ChatMessage m) => m.messageId == placeholderId);
+      if (pIdx >= 0) {
+        final ChatMessage p = list[pIdx];
+        final bool hasVisibleContent = p.text.trim().isNotEmpty ||
+            (p.pendingMediaCards?.isNotEmpty ?? false);
+        if (p.streaming &&
+            !hasVisibleContent &&
+            !msg.timestamp.isBefore(p.timestamp)) {
+          list.insert(pIdx, msg);
+          final DateTime after =
+              msg.timestamp.add(const Duration(microseconds: 1));
+          final DateTime bumped = after.isAfter(p.timestamp)
+              ? after
+              : p.timestamp.add(const Duration(microseconds: 1));
+          list[pIdx + 1] = p.copyWith(timestamp: bumped);
+          _rememberThreadEventAt(threadKey, bumped);
+          return;
+        }
+      }
+    }
+    list.add(msg);
   }
 
   void _appendChunk(Map<String, dynamic> payload, String threadKey) {
@@ -4197,6 +4331,7 @@ class MobileChatController extends ChangeNotifier {
     t.activeBubbleTrace =
         (traceId != null && traceId.isNotEmpty) ? traceId : _bubbleTraceOf(id);
     _bubbleSessionOf.putIfAbsent(id, () => threadKey);
+    _bubbleStartedAt.putIfAbsent(id, () => _nextThreadTimestamp(threadKey));
     _bubbleBuffers[id] = (_bubbleBuffers[id] ?? "") + chunk;
     // 占位消息缺失（无 turn_started 直接来 chunk）：补一个空占位当锚点
     if (t.streamingMessageId == null) {
@@ -4276,14 +4411,21 @@ class MobileChatController extends ChangeNotifier {
       () => <ChatMessage>[],
     );
     // 防御：已被其他路径（done 直落）挂上的泡不重复落屏
-    if (list.any((m) => m.messageId == entry.bubbleId)) return;
+    if (list.any((m) => m.messageId == entry.bubbleId)) {
+      _bubbleStartedAt.remove(entry.bubbleId);
+      return;
+    }
+    // 气泡时间戳取「首次收到该泡内容」的时刻（不是 850ms 延迟后的揭示时刻）：
+    // 同一轮里穿插的语音条用到达时刻，按时间戳排序/落盘才能还原真实先后。
+    final DateTime bubbleAt = _bubbleStartedAt.remove(entry.bubbleId) ??
+        _nextThreadTimestamp(entry.sessionId);
     final Map<String, dynamic> att = attachments ?? const <String, dynamic>{};
-    list.add(ChatMessage(
+    final ChatMessage bubble = ChatMessage(
       messageId: entry.bubbleId,
       sessionId: entry.sessionId,
       role: "assistant",
       text: text,
-      timestamp: DateTime.now(),
+      timestamp: bubbleAt,
       mediaCards: att["mediaCards"] as List<Map<String, dynamic>>?,
       summaryCard: att["summaryCard"] as Map<String, dynamic>?,
       renderBlocks: att["renderBlocks"] as List<Map<String, dynamic>>?,
@@ -4292,8 +4434,13 @@ class MobileChatController extends ChangeNotifier {
       followUpPrompts: att["followUps"] as List<String>?,
       notifyActions: att["notifyActions"] as List<NotifyAction>?,
       why: att["why"]?.toString(),
-    ));
-    _persist(list.last);
+    );
+    // 按时间戳插入而不是无脑 append：同轮里「文字先流、语音后发」时语音
+    // 已先落进列表，泡揭示要排回它本该在的时间位置（2026-12-16 顺序根修）。
+    int insertAt = list.indexWhere((m) => m.timestamp.isAfter(bubbleAt));
+    if (insertAt < 0) insertAt = list.length;
+    list.insert(insertAt, bubble);
+    _persist(bubble);
     // 不动 isProcessing：done 收口后揭示队列仍在排水（末泡延迟落屏），
     // 此时不能再点亮「处理中」状态条。isProcessing 由轮次事件自己管理。
     if (entry.sessionId == _activeSessionKey) {

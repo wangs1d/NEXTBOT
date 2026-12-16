@@ -30,6 +30,8 @@ type WalRawEntry = {
   seq?: number;
   /** 最近一次回填/定稿的版本序号（2026-12-14）；未回填过缺省 */
   updatedSeq?: number;
+  /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）；旧行缺省 */
+  replyTs?: number;
   context?: string;
   /** 出口补写的本轮媒体卡（2026-11-09）；旧行/无媒体轮缺省。 */
   mediaCards?: unknown[];
@@ -56,6 +58,8 @@ type WalRawEntry = {
 export type WalTranscriptTurn = {
   /** 轮次时刻（ms）；WAL 条目缺 ts 时 null（客户端按顺序兜底）。 */
   ts: number | null;
+  /** 助手正文首次上屏/定稿时刻（ms，2026-12-16）；旧行缺省。 */
+  replyTs?: number;
   /**
    * 服务端分配的到达序号（2026-12-13，对齐主流 IM「按序号增量同步」）：
    * 消息落库时分配、每个账号内严格递增。客户端游标 = 已同步的最大序号，
@@ -95,6 +99,53 @@ export type WalTranscriptTurn = {
     provider?: string;
   };
 };
+
+/**
+ * 助手气泡在历史回放里的时间戳（2026-12-16 语音条顺序根修）。
+ *
+ * 同轮里 Agent 可能先发语音条（独立 WAL 行，seq 落在入口行之后），再把正文
+ * 回填进入口行（入口行 ts 仍是用户提问时刻）。这里用正文首次上屏/定稿时刻
+ * replyTs 作为正文气泡的 ts；没有 replyTs 的存量行按「入口行 seq 到回填版本
+ * updatedSeq 之间穿插的行」的 ts 兜底推到它们之后，保证客户端按 ts 排序时
+ * 「先语音、后文字」不被翻回「文字在前、语音条在最后」。
+ */
+export function resolveAssistantHistoryTs(
+  turn: {
+    ts: number | null;
+    seq?: number;
+    updatedSeq?: number;
+    replyTs?: number;
+    voiceMessage?: unknown;
+  },
+  allTurns: ReadonlyArray<{ ts: number | null; seq?: number }>,
+): number | null {
+  if (turn.ts == null) return null;
+  // 语音条行自身的 ts 就是落账时刻，沿用 +1ms 的稳定口径即可。
+  if (turn.voiceMessage) return turn.ts + 1;
+  if (typeof turn.replyTs === "number" && turn.replyTs > 0) {
+    return turn.replyTs;
+  }
+  let out = turn.ts + 1;
+  if (
+    typeof turn.seq === "number" &&
+    typeof turn.updatedSeq === "number" &&
+    turn.updatedSeq > turn.seq
+  ) {
+    for (const other of allTurns) {
+      if (other === turn) continue;
+      const os = other.seq;
+      if (
+        typeof os === "number" &&
+        os > turn.seq &&
+        os < turn.updatedSeq &&
+        typeof other.ts === "number"
+      ) {
+        out = Math.max(out, other.ts + 1);
+      }
+    }
+  }
+  return out;
+}
 
 /** 文件名即日期（YYYY-MM-DD.jsonl），字典序=时间序，倒序读最近的先。 */
 function isWalDayFile(name: string): boolean {
@@ -321,6 +372,9 @@ export async function readActorTranscriptFromWal(
       if (typeof entry.updatedSeq === "number" && entry.updatedSeq > 0) {
         turn.updatedSeq = entry.updatedSeq;
       }
+      if (typeof entry.replyTs === "number" && entry.replyTs > 0) {
+        turn.replyTs = entry.replyTs;
+      }
       if (entry.messageId?.trim()) turn.clientMessageId = entry.messageId.trim();
       if (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) {
         turn.mediaCards = entry.mediaCards;
@@ -421,6 +475,8 @@ export async function readActorTranscriptFromWal(
       if (!merged.clientMessageId) merged.clientMessageId = other.clientMessageId;
       const updatedSeq = Math.max(prev.updatedSeq ?? 0, turn.updatedSeq ?? 0);
       if (updatedSeq > 0) merged.updatedSeq = updatedSeq;
+      const replyTs = Math.max(prev.replyTs ?? 0, turn.replyTs ?? 0);
+      if (replyTs > 0) merged.replyTs = replyTs;
       byKey.set(key, merged);
       }
     }

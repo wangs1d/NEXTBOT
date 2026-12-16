@@ -4,8 +4,8 @@ import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 
 import "../core/services/access_auth_api.dart";
-import "../core/services/digital_human_local_matte.dart";
 import "../core/services/email_login_api.dart";
+import "mobile_main_prewarm.dart";
 
 /// 登录 / 注册两种界面形态。
 enum _AuthMode {
@@ -75,11 +75,14 @@ class _MobileLoginPageState extends State<MobileLoginPage> {
   @override
   void initState() {
     super.initState();
-    // 登录页也是现成的「等待界面」：停留期间把端上抠图模型/任务预热好，
-    // 并补一次缺 cutout 的预算。登录成功切主壳时头像直接是抠好的透明图，
-    // 不再出现白底或空白。
-    unawaited(DigitalHumanLocalMatte.preload());
-    unawaited(DigitalHumanLocalMatte.ensure());
+    // 登录页停留期就开始预加载主界面（2026-12-16，对齐主流）：首帧画完后
+    // 后台预热主壳的兜底形象图、头像存储、端侧语音模型资源等账号无关设施；
+    // 登录成功直接进主壳，不再压黑屏等预加载。放在 post-frame 保证首帧
+    // 渲染优先、不拖慢登录页出现。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      MobileMainPrewarm.schedule(context);
+    });
   }
 
   @override

@@ -129,8 +129,11 @@ export class VoiceCapabilityService {
     const mode: VoiceSpeakMode = params.mode === "reminder" ? "reminder" : "instant";
     const voiceId = randomUUID();
 
-    // 合成（失败也继续推送，让客户端用文本兜底）
-    const ttsResult = await this.deps.ttsService.synthesizeMp3Base64(text);
+    // 合成（失败也继续推送，让客户端用文本兜底）；按目标用户取自己的音色
+    const ttsResult = await this.deps.ttsService.synthesizeMp3Base64(text, {
+      actorId: toUserId,
+      ...(params.voiceId ? { voiceId: params.voiceId } : {}),
+    });
     const ttsPayload = ttsResult.ok
       ? { format: ttsResult.format, base64: ttsResult.base64, provider: ttsResult.provider }
       : { format: null, skippedReason: ttsResult.reason };
@@ -341,7 +344,9 @@ export class VoiceCapabilityService {
     } catch (err) {
       this.deps.logger?.warn?.(`[VoiceCapability] 主动语音留底失败（忽略）: ${err}`);
     }
-    const ttsResult = await this.deps.ttsService.synthesizeMp3Base64(`${title}。${text}`);
+    const ttsResult = await this.deps.ttsService.synthesizeMp3Base64(`${title}。${text}`, {
+      actorId: toUserId,
+    });
     return this.deps.wsRegistry.trySend(
       toUserId,
       JSON.stringify({

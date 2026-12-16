@@ -12,8 +12,8 @@ import { test } from "node:test";
 
 import { HistoryLanding } from "../src/proactivity/history-landing.js";
 import { VoiceCapabilityService } from "../src/services/voice-capability-service.js";
-import { readActorTranscriptFromWal } from "../src/services/wal-transcript.js";
-import type { TurnWalEntry } from "../src/services/turn-wal-service.js";
+import { readActorTranscriptFromWal, resolveAssistantHistoryTs } from "../src/services/wal-transcript.js";
+import { replaceAssistantTextInJsonl, type TurnWalEntry } from "../src/services/turn-wal-service.js";
 
 type LandedInput = Parameters<HistoryLanding["land"]>[0];
 
@@ -143,6 +143,62 @@ test("WAL 转史：空正文但有 voiceMessage 的行保留，并按线程隔�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("正文回填落盘保留 replyTs（先语音后文字的历史排序依据）", () => {
+  const raw = `${JSON.stringify({
+    ts: "2026-12-16T10:00:00.000Z",
+    actorId: "u1",
+    threadId: "u1",
+    userText: "发两条语音",
+    assistantText: "",
+    messageId: "u1",
+    seq: 1,
+  })}\n`;
+  const replaced = replaceAssistantTextInJsonl(raw, {
+    actorId: "u1",
+    messageId: "u1",
+    assistantText: "好，发你啦",
+    updatedSeq: 4,
+    replyTs: 1799900005000,
+  });
+  assert.ok(replaced);
+  const row = JSON.parse(replaced.trim()) as TurnWalEntry;
+  assert.equal(row.assistantText, "好，发你啦");
+  assert.equal(row.updatedSeq, 4);
+  assert.equal(row.replyTs, 1799900005000);
+  assert.equal(row.ts, "2026-12-16T10:00:00.000Z", "入口行 ts 不动");
+});
+
+test("历史回填时间戳：正文按 replyTs 排在先发出的语音条之后", () => {
+  const userTurn = {
+    ts: 1000,
+    seq: 1,
+    updatedSeq: 4,
+    replyTs: 5000,
+    userText: "发两条语音",
+    assistantText: "好，发你啦",
+  };
+  const voice1 = { ts: 2000, seq: 2, userText: "", assistantText: "", voiceMessage: { messageId: "v1" } };
+  const voice2 = { ts: 3000, seq: 3, userText: "", assistantText: "", voiceMessage: { messageId: "v2" } };
+  const all = [userTurn, voice1, voice2];
+  const ordered = [
+    { id: "user", ts: userTurn.ts },
+    { id: "v1", ts: resolveAssistantHistoryTs(voice1, all) ?? 0 },
+    { id: "v2", ts: resolveAssistantHistoryTs(voice2, all) ?? 0 },
+    { id: "text", ts: resolveAssistantHistoryTs(userTurn, all) ?? 0 },
+  ].sort((a, b) => a.ts - b.ts);
+  assert.deepEqual(ordered.map((m) => m.id), ["user", "v1", "v2", "text"]);
+});
+
+test("历史回填时间戳：存量无 replyTs 行按穿插的语音条 ts 兜底排到其后", () => {
+  const legacyTurn = { ts: 1000, seq: 1, updatedSeq: 4, userText: "发语音", assistantText: "发啦" };
+  const voice = { ts: 2600, seq: 2, userText: "", assistantText: "", voiceMessage: { messageId: "v1" } };
+  const all = [legacyTurn, voice];
+  assert.equal(resolveAssistantHistoryTs(legacyTurn, all), 2601);
+  assert.equal(resolveAssistantHistoryTs(voice, all), 2601);
+  // 没有穿插行的普通轮保持原口径 ts+1
+  assert.equal(resolveAssistantHistoryTs({ ts: 1000, seq: 1, updatedSeq: 2 }, all), 1001);
 });
 
 test("落账管线：正文为空但带 voiceMessage 的结构化载荷允许落账并带 threadId", () => {

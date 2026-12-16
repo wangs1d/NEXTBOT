@@ -796,6 +796,10 @@ async function processBatchedMessage(
   activeTurnAborters.set(laneKey, turnAbortController);
 
   let chunkSeq = 0;
+  // 助手正文首个可见块发出的时刻（epoch ms，2026-12-16 语音条顺序根修）：
+  // 同轮先推语音条（WAL seq 在入口行之后）再回填正文时，历史回填的正文 ts
+  // 必须晚于语音条 ts，否则客户端按时间戳排序会把语音条排到文字后面。
+  let firstAssistantChunkAt: number | null = null;
   const assistantMessageId = `assistant-${batched.originalMessageId}`;
 
   // 真·分绿泡（2026-09-28）：对话面闲聊轮把信息块升级为独立气泡连发。
@@ -928,6 +932,7 @@ async function processBatchedMessage(
     }
     cleanedChunk = streamMarkerGuard.feed(cleanedChunk);
     if (suppressStreamForCards || !cleanedChunk) return;
+    if (firstAssistantChunkAt == null) firstAssistantChunkAt = Date.now();
     // 语音链路仍按信息块实时合成。
     sendSpeechFrame(cleanedChunk, phase, false);
     // 文字块：恒流式外发（统一管道：闲聊与结构化内容并存于同一轮，泡不回撤）。
@@ -2638,6 +2643,7 @@ async function processBatchedMessage(
         actorId: msgActor,
         messageId: batched.originalMessageId,
         assistantText: finalText,
+        replyTs: firstAssistantChunkAt ?? Date.now(),
         ...(mediaCards.length > 0 ? { mediaCards } : {}),
         ...(batched.userImageUrls && batched.userImageUrls.length > 0
           ? { userImageUrls: batched.userImageUrls }

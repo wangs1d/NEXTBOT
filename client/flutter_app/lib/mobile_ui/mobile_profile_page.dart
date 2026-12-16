@@ -13,6 +13,7 @@ import "../features/settings/proactive_frequency_card.dart";
 import "mobile_capabilities_page.dart";
 import "mobile_chat_controller.dart";
 import "mobile_recharge_page.dart";
+import "mobile_service_access_cache.dart";
 import "mobile_service_access_page.dart";
 import "mobile_theme.dart";
 
@@ -67,6 +68,8 @@ class _MobileProfilePageState extends State<MobileProfilePage> {
     super.initState();
     unawaited(_loadAvatar());
     unawaited(_loadAppVersion());
+    // 进「我的/设置」页就顺手预拉服务接入数据，点「服务接入」时不再等接口。
+    unawaited(MobileServiceAccessPrefetch.instance.warm());
     widget.chatController.addListener(_onChatChanged);
   }
 

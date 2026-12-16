@@ -18,6 +18,7 @@ import { registerUsageAnalyticsRoutes } from "./usage-analytics.js";
 import { registerInternalManifestEventRoutes } from "./internal-manifest-events.js";
 import { registerModelProviderRoutes } from "./model-providers.js";
 import { registerServiceConfigRoutes } from "./service-config.js";
+import { registerTtsVoiceRoutes } from "./tts-voices.js";
 import { registerInfoRoutes } from "./info.js";
 import { registerUnifiedProtocolRoutes } from "./protocol-unified.js";
 import { registerSystemRoutes } from "./system.js";
@@ -144,6 +145,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     actorByokStatus: deps.actorByokStatus,
     actorModelBindings: deps.actorModelBindings,
   });
+  // 语音合成音色选择（手机端服务接入）：Breeze 平台音色列表 + 按 actor 隔离保存
+  registerTtsVoiceRoutes(app, { ttsService: deps.ttsService });
   registerUnifiedProtocolRoutes(app, deps);
   registerInfoRoutes(app, deps);
   registerScheduleRoutes(app, deps);

@@ -1,6 +1,7 @@
 import "dart:async";
 
-import "package:flutter/foundation.dart" show ValueListenable, ValueNotifier;
+import "package:flutter/foundation.dart"
+    show ValueListenable, ValueNotifier, debugPrint;
 
 import "../db/local_history_store.dart";
 import "../models/chat_models.dart";
@@ -105,13 +106,15 @@ class VoicePlaybackQueue {
     try {
       final Object? raw = await store.getPreference(readPrefKey);
       if (raw is List) {
-        _readIds
-          ..clear()
-          ..addAll(raw.map((Object? e) => e.toString()));
-        revision.value++;
+        // 并集而非清空覆盖：装载期间若有新标记已读的语音（或attach 切换
+        // store 前内存里刚标记的），不能被旧快照回滚成未读。
+        final int before = _readIds.length;
+        _readIds.addAll(raw.map((Object? e) => e.toString()));
+        if (_readIds.length != before) revision.value++;
       }
-    } catch (_) {
-      // 存储层异常不影响内存态连播，按全未读兜底。
+    } catch (e) {
+      // 存储层异常不影响内存态连播，按全未读兜底（记录便于排查持久化问题）。
+      debugPrint("[VoicePlaybackQueue] 读取已读集合失败: $e");
     }
   }
 
@@ -133,7 +136,11 @@ class VoicePlaybackQueue {
   void _persist() {
     final LocalHistoryStore? store = _store;
     if (store == null) return;
-    unawaited(store.savePreference(readPrefKey, _readIds.toList()));
+    // 快照当前集合再异步落盘；失败只记录不抛（未捕获的异步异常会污染 zone）。
+    final List<String> snapshot = List<String>.of(_readIds);
+    unawaited(store.savePreference(readPrefKey, snapshot).catchError((Object e) {
+      debugPrint("[VoicePlaybackQueue] 已读集合落盘失败: $e");
+    }));
   }
 
   /// 两端宿主在消息列表变化时调用：喂入本会话语音（会话时间正序）。

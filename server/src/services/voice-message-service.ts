@@ -65,7 +65,8 @@ export class VoiceMessageService {
     const ttsService = this.ttsService;
     if (!ttsService) return { ok: false, reason: "TtsService 未注入" };
 
-    const synth = await ttsService.synthesizeMp3Buffer(text);
+    // 语音条音色按接收者（actor）隔离：每个用户用自己的已选音色，未选走默认
+    const synth = await ttsService.synthesizeMp3Buffer(text, { actorId });
     if (!synth.ok) return synth;
 
     const safeActor = sanitizeActorId(actorId);

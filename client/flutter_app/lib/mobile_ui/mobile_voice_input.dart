@@ -424,9 +424,23 @@ class MobileVoiceInput {
     }
   }
 
+  /// 登录页空档期预加载（2026-12-16）：只把 ~169MB 模型资源从 APK 落到应用目录，
+  /// 不建识别器 isolate（不把 160MB 模型加载进内存）。Android 原生在独立 IO
+  /// 线程分块拷贝、幂等，已就绪秒过；这样登录进主壳后聊天页 prepare() 只剩
+  /// 建识别器那一步，首次按住说话更快。
+  static Future<void> prewarmModelFiles() async {
+    if (!(Platform.isAndroid || Platform.isIOS)) return;
+    if (Platform.environment.containsKey("FLUTTER_TEST")) return;
+    try {
+      await _ensureModelFiles();
+    } catch (e) {
+      debugPrint("[voice-hold] 模型资源预落盘失败: $e");
+    }
+  }
+
   /// 模型资源落地：Android 走原生分块拷贝（避免 160MB 一次性进 Dart 堆）；
   /// iOS / 无原生通道时退回 rootBundle 拷贝。标记文件带版本号，换模型会自动重抄。
-  Future<String> _ensureModelFiles() async {
+  static Future<String> _ensureModelFiles() async {
     final Directory support = await getApplicationSupportDirectory();
     final String dir = "${support.path}/asr/$_kModelDirName";
     final String legacy = "${support.path}/asr/zh-14M";
@@ -494,7 +508,7 @@ class MobileVoiceInput {
     }
   }
 
-  Future<void> _removeDirectoryQuietly(String path) async {
+  static Future<void> _removeDirectoryQuietly(String path) async {
     try {
       final Directory d = Directory(path);
       if (await d.exists()) await d.delete(recursive: true);

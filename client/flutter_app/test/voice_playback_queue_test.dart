@@ -123,6 +123,32 @@ void main() {
     q2.reset();
   });
 
+  test("reset 后重新 attach 同一份持久 store（重新登录）：已读状态读回不复发红点", () async {
+    final VoicePlaybackQueue q = VoicePlaybackQueue.instance;
+    q.reset();
+    final _PrefStore store = _PrefStore();
+    await q.attach(store);
+
+    q.markRead("v1");
+    await Future<void>.delayed(Duration.zero);
+    expect(q.isRead("v1"), isTrue);
+
+    // 模拟退出登录（reset 只清内存）→ 重新登录（同一份持久 store 重新 attach）
+    q.reset();
+    expect(q.isRead("v1"), isFalse, reason: "reset 后内存态清空，待从 store 读回");
+    await q.attach(store);
+    expect(q.isRead("v1"), isTrue, reason: "重新登录后已读必须从持久存储读回");
+    expect(q.isUnread("v2"), isTrue);
+
+    // attach 新 store 时不能把内存里已标记的已读回滚掉
+    q.markRead("v2");
+    final _PrefStore store2 = _PrefStore()
+      ..prefs[VoicePlaybackQueue.readPrefKey] = <String>["v1"];
+    await q.attach(store2);
+    expect(q.isRead("v2"), isTrue);
+    q.reset();
+  });
+
   test("nextUnreadIndex：跳过已读，按会话顺序找到第一条未读；到尾返回 -1", () {
     final List<VoicePlaybackItem> queue = <VoicePlaybackItem>[
       const VoicePlaybackItem(messageId: "a", mediaUrl: "a.mp3"),

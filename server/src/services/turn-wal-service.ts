@@ -61,6 +61,14 @@ export type TurnWalEntry = {
    * 推过去、之后才回填的回复」永远拉不到（回复被吞）。
    */
   updatedSeq?: number;
+  /**
+   * 助手正文首次上屏/定稿的时刻（epoch ms，2026-12-16 语音条顺序根修）：
+   * 同轮里 Agent 可能先推语音条（独立 WAL 行，seq 落在入口行之后），再把
+   * 正文回填进入口行。入口行 ts 是用户提问时刻，历史接口若继续用 ts+1 当
+   * 正文时刻，客户端按时间戳排序会把「先语音、后文字」重排成「文字在前、
+   * 语音条在最后」。记录正文实际出现时刻，历史回填即可按真实先后排序。
+   */
+  replyTs?: number;
   highSignal?: boolean;
   messageId?: string;
   planExecuteUsed?: boolean;
@@ -285,6 +293,7 @@ export class TurnWalService {
             messageId: target,
             assistantText: safe.assistantText,
             updatedSeq,
+            ...(typeof safe.replyTs === "number" ? { replyTs: safe.replyTs } : {}),
             ...(safe.mediaCards && safe.mediaCards.length > 0 ? { mediaCards: safe.mediaCards } : {}),
             ...(safe.userImageUrls && safe.userImageUrls.length > 0
               ? { userImageUrls: safe.userImageUrls }
@@ -328,6 +337,8 @@ export class TurnWalService {
     actorId: string;
     messageId: string;
     assistantText: string;
+    /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）；有值时随行补写。 */
+    replyTs?: number;
     /** 本轮最终媒体卡（done 阶段构建）；有值时一并补写进 WAL 行。 */
     mediaCards?: unknown[];
     /** 用户随消息发出的照片 URL（done 阶段补写，供历史回填真实缩略图）。 */
@@ -374,6 +385,7 @@ export class TurnWalService {
           messageId: target,
           assistantText: redactSensitiveText(entry.assistantText),
           updatedSeq,
+          ...(typeof entry.replyTs === "number" ? { replyTs: entry.replyTs } : {}),
           ...(entry.mediaCards ? { mediaCards: entry.mediaCards } : {}),
           ...(entry.userImageUrls && entry.userImageUrls.length > 0
             ? { userImageUrls: entry.userImageUrls }
@@ -425,6 +437,8 @@ export function replaceAssistantTextInJsonl(
     planExecuteUsed?: boolean;
     /** 回填版本序号：增量同步按 max(seq, updatedSeq) 判断是否需要重拉。 */
     updatedSeq?: number;
+    /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）。 */
+    replyTs?: number;
   },
 ): string | null {
   let hit = false;
@@ -440,10 +454,19 @@ export function replaceAssistantTextInJsonl(
       return line;
     }
     hit = true;
+    // replyTs 语义是「正文首次上屏时刻」：定稿回填与 WS 出口补写可能并发
+    // 落同一行，取更早的那个，避免后到的定稿时间把首个 chunk 时刻盖晚。
+    const replyTs =
+      typeof entry.replyTs === "number"
+        ? typeof parsed.replyTs === "number" && parsed.replyTs > 0
+          ? Math.min(parsed.replyTs, entry.replyTs)
+          : entry.replyTs
+        : parsed.replyTs;
     return JSON.stringify({
       ...parsed,
       assistantText: entry.assistantText,
       ...(typeof entry.updatedSeq === "number" ? { updatedSeq: entry.updatedSeq } : {}),
+      ...(typeof replyTs === "number" ? { replyTs } : {}),
       ...(entry.mediaCards && entry.mediaCards.length > 0
         ? { mediaCards: entry.mediaCards }
         : {}),

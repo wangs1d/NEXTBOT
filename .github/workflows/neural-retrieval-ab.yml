@@ -22,7 +22,6 @@ jobs:
         run: npm ci
       - name: Build workspace packages
         run: |
-          npm run build --prefix agent-world
           npm run build --prefix packages/agent-protocol
           npm run build --prefix packages/picture
       - name: Neural A/B comparison

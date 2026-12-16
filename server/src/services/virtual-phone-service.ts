@@ -533,7 +533,7 @@ export class VirtualPhoneService {
     if (!id || !toUser || !text) {
       return { ok: false, error: "缺少 callId / toUserId / transcript" };
     }
-    const ttsResult = await this.tts.synthesizeMp3Base64(text).catch(() =>
+    const ttsResult = await this.tts.synthesizeMp3Base64(text, { actorId: toUser }).catch(() =>
       ({ ok: false as const, reason: "tts_synth_failed" }),
     );
     const pushed = this.wsRegistry.trySend(
@@ -740,7 +740,9 @@ export class VirtualPhoneService {
       return { ok: false, busy: true, error: "用户当前已在通话中，请稍后再试", callId: busyCallId };
     }
     const fromPhone = this.byActor.get(fromActorId);
-    const ttsResult = await this.tts.synthesizeMp3Base64(params.transcript);
+    const ttsResult = await this.tts.synthesizeMp3Base64(params.transcript, {
+      actorId: toUserId,
+    });
     const callId = randomUUID();
 
     const payload: Record<string, unknown> = {
@@ -854,7 +856,9 @@ export class VirtualPhoneService {
     }
 
     // ---- 预生成 TTS（与振铃并行，减少接通等待） ----
-    const ttsResult = await this.tts.synthesizeMp3Base64(params.transcript);
+    const ttsResult = await this.tts.synthesizeMp3Base64(params.transcript, {
+      actorId: toUserId,
+    });
 
     // ---- 等待振铃阶段结束 ----
     if (enableRinging) {
@@ -1084,9 +1088,9 @@ export class VirtualPhoneService {
       replyText = "您好，我已接通。刚才没能整理出回复，请稍后在对话里告诉我您想说的话。";
     }
 
-    const ttsResult = await this.tts.synthesizeMp3Base64(replyText).catch(() =>
-      ({ ok: false as const, reason: "tts_synth_failed" }),
-    );
+    const ttsResult = await this.tts
+      .synthesizeMp3Base64(replyText, { actorId: args.fromUserId })
+      .catch(() => ({ ok: false as const, reason: "tts_synth_failed" }));
 
     this.wsRegistry.trySend(
       args.fromUserId,
@@ -1121,9 +1125,9 @@ export class VirtualPhoneService {
   }): Promise<void> {
     const greeting = REALTIME_GREETING_TEXT.trim();
     if (!greeting) return;
-    const ttsResult = await this.tts.synthesizeMp3Base64(greeting).catch(() =>
-      ({ ok: false as const, reason: "tts_synth_failed" }),
-    );
+    const ttsResult = await this.tts
+      .synthesizeMp3Base64(greeting, { actorId: args.fromUserId })
+      .catch(() => ({ ok: false as const, reason: "tts_synth_failed" }));
     if (!ttsResult.ok) return;
     if (!this.callSessions.has(args.callId)) return; // 合成期间用户已挂断
     this.wsRegistry.trySend(
