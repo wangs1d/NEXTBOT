@@ -4,10 +4,10 @@
  * 锁定三条根因不再复发：
  *   1. 时长：TtsService 逐帧解出的真实 durationS 必须胜过「文件大小 ÷ 固定码率」，
  *      旧实现把 13 秒音频按 4000 B/s 粗估成 54 秒。
- *   2. 可见性：voice.send_message / voice.speak 必须直接暴露给 LLM；若被复合工具
- *      收编隐藏，模型会落到默认 speak（无 UI），表现为「调了工具但没气泡」。
- *   3. 回执：语音工具回执不得把可复述的秒数/「已发送」话术喂回模型，否则模型
- *      在正文编造「语音发过去了，五十四秒」。
+ *   2. 可见性：voice.send_message 必须直接暴露给 LLM；无气泡的 voice.speak 已按
+ *      2026-12-16 用户定调删除，不得再回到工具面；
+ *   3. 回执：语音工具回执只留结构化字段，不喂任何「已发送/已落入对话流」人话，
+ *      否则模型会补一句「刚用语音背给你听了，听见没」这类口头回执。
  */
 process.env.AGENT_TOOL_SEARCH_ENABLED = "on";
 process.env.AGENT_NEURAL_EMBED_ENABLED = "off";
@@ -72,17 +72,59 @@ test("时长：无真实时长时按质量报告的 bitrateKbps 估算，不用�
   }
 });
 
-test("可见性：voice.send_message 与 voice.speak 都直接暴露给 LLM", () => {
+test("可见性：语音输出只暴露语音条入口，不存在的「只出声」播报不再给模型", () => {
   const names = new Set(
     getBuiltinAgentChatTools()
       .filter((t) => t.type === "function")
       .map((t) => t.function.name),
   );
   assert.ok(names.has("voice.send_message"), "发气泡工具必须对模型可见");
-  assert.ok(names.has("voice.speak"), "播报工具必须对模型可见");
+  assert.ok(
+    !names.has("voice.speak"),
+    "2026-12-16 用户定调：语音只由语音条承载，禁止暴露无气泡的即时播报工具",
+  );
 });
 
-test("回执摘要：不得把秒数或「已发送」话术喂回模型复述", async () => {
+test("默认分支：发语音漏填 action 时落可见语音条，而不是无 UI 播报", async () => {
+  const { COMPOSITE_ACTION_SPECS } = await import(
+    "../src/external-model/composite-chat-tools.js"
+  );
+  const voice = COMPOSITE_ACTION_SPECS.find((s) => s.name === "voice");
+  assert.equal(voice?.defaultAction, "message");
+});
+
+test("线程归属：voice.send_message 把工具上下文 sessionId 作为 threadId 交给推送层", async () => {
+  const { registerAgentVoiceTools } = await import("../src/tools/agent-voice-tools.js");
+  const { ToolRegistry } = await import("../src/tools/tool-registry.js");
+  const seen: Array<Record<string, unknown>> = [];
+  const registry = new ToolRegistry();
+  registerAgentVoiceTools(registry, {
+    sendMessage: async (params: Record<string, unknown>) => {
+      seen.push(params);
+      return {
+        ok: true,
+        messageId: "m1",
+        mediaUrl: "/agent/voice/messages/u1/m1.mp3",
+        durationMs: 1000,
+        transcript: "晚安",
+        pushed: true,
+        provider: "breeze",
+      };
+    },
+  } as never);
+  await registry.execute(
+    "voice.send_message",
+    { text: "晚安" },
+    { actorId: "u1", sessionId: "side:u1:abc", userId: "u1" },
+  );
+  assert.equal(
+    seen[0]?.threadId,
+    "side:u1:abc",
+    "旁聊里发起的语音条必须带线程键，客户端才能落回旁聊而不是固定塞主线程",
+  );
+});
+
+test("回执：不向模型喂「已发送/已落入对话流」的自然语言，避免转述成口头回执", async () => {
   const { registerAgentVoiceTools } = await import("../src/tools/agent-voice-tools.js");
   const { ToolRegistry } = await import("../src/tools/tool-registry.js");
   const registry = new ToolRegistry();
@@ -102,8 +144,15 @@ test("回执摘要：不得把秒数或「已发送」话术喂回模型复述",
     { text: "晚安" },
     { actorId: "u1", sessionId: "u1", userId: "u1" },
   );
-  const summary = String(out.result?.summary ?? "");
-  assert.ok(!/\d+\s*"/.test(summary), `摘要不应含秒数：${summary}`);
-  assert.ok(!summary.includes("已发送"), `摘要不应 instruct 复述「已发送」：${summary}`);
-  assert.ok(summary.includes("禁止"), "摘要应明确禁止正文复述");
+  const result = out.result ?? {};
+  assert.equal(
+    result.summary,
+    undefined,
+    `回执不应带可被模型转述的自然语言：${String(result.summary ?? "")}`,
+  );
+  const serialized = JSON.stringify(result);
+  assert.ok(
+    !serialized.includes("已发送") && !serialized.includes("对话流"),
+    `回执只能有结构化字段，不得出现「已发送/对话流」这类人话：${serialized}`,
+  );
 });

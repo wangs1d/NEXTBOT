@@ -153,6 +153,45 @@ function transcriptOf(
   }
 }
 
+/** 取原始 WS 帧的 payload（解析失败返回空对象）。 */
+function framePayloadOf(data: string): Record<string, unknown> {
+  try {
+    const frame = JSON.parse(data) as { payload?: Record<string, unknown> };
+    return frame.payload && typeof frame.payload === "object" ? frame.payload : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 语音条离线镜像留底：保留结构化载荷（mediaUrl/durationMs/transcript）与线程键，
+ * 与在线路径落出的 WAL 行同构——离线期间到达的语音条在重连/换设备后仍能重建语音气泡。
+ */
+function voiceMessageOf(
+  data: string,
+  fallbackId: string,
+  fallbackTranscript: string,
+): { messageId: string; mediaUrl: string; durationMs: number; transcript?: string; provider?: string } | null {
+  const payload = framePayloadOf(data);
+  const mediaUrl = typeof payload.mediaUrl === "string" ? payload.mediaUrl.trim() : "";
+  if (!mediaUrl) return null;
+  const messageId = String(payload.messageId ?? "").trim() || fallbackId;
+  const durationRaw = payload.durationMs;
+  const durationMs =
+    typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : 0;
+  const transcript = String(payload.transcript ?? payload.text ?? fallbackTranscript ?? "").trim();
+  const provider = typeof payload.provider === "string" && payload.provider.trim()
+    ? payload.provider.trim()
+    : undefined;
+  return {
+    messageId,
+    mediaUrl,
+    durationMs,
+    ...(transcript ? { transcript } : {}),
+    ...(provider ? { provider } : {}),
+  };
+}
+
 function mapEvent(type: string, payload: Record<string, unknown>): MappedEvent | null {
   if (type === ServerEventType.ChatAssistantDone) {
     // 主动消息的离线必达由 proactive-pipeline / attention 自己负责（带动作意图、
@@ -343,12 +382,30 @@ export function createOfflineEventPusher(deps: OfflineEventPusherDeps) {
   function appendTranscript(ctx: OfflineMirrorContext, type: string, mapped: MappedEvent): void {
     if (mapped.silent || type === ServerEventType.EveningDigest) return;
     const transcript = transcriptOf(ctx.data, mapped.deliveryId, mapped.body);
+    const payload = framePayloadOf(ctx.data);
+    const threadId = typeof payload.threadId === "string" ? payload.threadId.trim() : "";
+    if (type === ServerEventType.AgentVoiceMessage) {
+      const voiceMessage = voiceMessageOf(ctx.data, transcript.messageId, transcript.text);
+      if (voiceMessage) {
+        landing.land({
+          actorId: ctx.actorId,
+          messageId: transcript.messageId,
+          text: "",
+          source: "offline_mirror",
+          kind: mapped.kind,
+          ...(threadId ? { threadId } : {}),
+          walExtra: { voiceMessage },
+        });
+        return;
+      }
+    }
     landing.land({
       actorId: ctx.actorId,
       messageId: transcript.messageId,
       text: transcript.text,
       source: "offline_mirror",
       kind: mapped.kind,
+      ...(threadId ? { threadId } : {}),
     });
   }
 

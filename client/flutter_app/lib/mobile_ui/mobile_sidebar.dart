@@ -34,6 +34,7 @@ class MobileSidebar extends StatefulWidget {
     required this.onOpenFeedback,
     this.activeSessionId,
     this.onDeleted,
+    this.onChatsLoaded,
   });
 
   /// 点某条旁聊：主壳负责切会话 + 关抽屉。
@@ -59,6 +60,9 @@ class MobileSidebar extends StatefulWidget {
 
   /// 删除成功回调（主壳若删的是当前旁聊则回主会话）。
   final ValueChanged<String>? onDeleted;
+
+  /// 列表拉到后回调（主壳据此预取各旁聊的本地历史，点进即首帧有内容）。
+  final ValueChanged<List<SideChatSummary>>? onChatsLoaded;
 
   @override
   State<MobileSidebar> createState() => MobileSidebarState();
@@ -98,6 +102,13 @@ class MobileSidebarState extends State<MobileSidebar> {
   /// 「…」）、头像无条件 setState，再等网络回来重建列表。现在已有列表
   /// 时静默刷新，只有首次空列表才显示 spinner；头像与列表并行拉取，
   /// 且路径没变时不触发重建。
+  /// 用当前已有列表立刻触发一次预取（抽屉打开时先跑，不等刷新网络回来）。
+  void prefetchExisting() {
+    if (_query.isEmpty && _chats.isNotEmpty) {
+      widget.onChatsLoaded?.call(_chats);
+    }
+  }
+
   Future<void> reload() async {
     final int seq = ++_requestSeq;
     if (mounted && _chats.isEmpty) setState(() => _loading = true);
@@ -109,6 +120,9 @@ class MobileSidebarState extends State<MobileSidebar> {
       _chats = list;
       _loading = false;
     });
+    // 列表一回来就预取各线程的本地历史（只在完整列表上做，搜索过滤后的子集
+    // 没有意义）。预取不阻塞抽屉交互，失败静默。
+    if (_query.isEmpty) widget.onChatsLoaded?.call(list);
   }
 
   Future<void> _loadAvatar() async {

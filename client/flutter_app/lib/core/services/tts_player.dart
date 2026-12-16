@@ -53,6 +53,28 @@ class TtsPlaybackState {
   final Duration? duration;
 }
 
+/// 播放结束快照（自然播完 / 被 stop 都广播）。
+///
+/// 与无参的 [TtsPlayer.addOnCompleted] 并存：后者任何播放源（来电播报、简报、
+/// 全双工）结束都会触发，连播队列无法据此判断「是不是我这条播完」。本事件携带
+/// [seq] 与 [owner]，语音连播据此精确匹配自己发起的那次播放，避免误推进。
+class TtsCompletionEvent {
+  const TtsCompletionEvent({
+    required this.seq,
+    this.owner,
+    required this.natural,
+  });
+
+  /// 结束的播放代次（与 [TtsPlayer.currentSeq] 同源）。
+  final int seq;
+
+  /// 该次播放的归属 token（playFromUrl / playFromBytes 传入的 owner）。
+  final Object? owner;
+
+  /// true = 自然播完到底；false = 被主动 stop / 播放失败。
+  final bool natural;
+}
+
 /// 后台 TTS 音频播放器。
 ///
 /// 用法：
@@ -103,9 +125,19 @@ class TtsPlayer {
       StreamController<TtsPlaybackState>.broadcast();
   Stream<TtsPlaybackState> get onPlaybackState => _stateController.stream;
 
+  /// 播放结束广播（携代次 + 归属，供语音连播精确匹配自己那条）。
+  final StreamController<TtsCompletionEvent> _completionController =
+      StreamController<TtsCompletionEvent>.broadcast();
+  Stream<TtsCompletionEvent> get onCompletionEvent =>
+      _completionController.stream;
+
   /// 当前播放归属（最近一次成功开播传入的 owner；无播放为 null）。
   Object? _owner;
   Object? get currentOwner => _owner;
+
+  /// 当前这代播放的 owner 快照：播完时 _owner 已被清成 null，连播需要知道
+  /// 「刚结束的那次播放是谁的」，故在开播时单独留存。
+  Object? _completedOwner;
 
   /// 当前播放代次（每次开播自增）。
   int get currentSeq => _playSeq;
@@ -215,6 +247,7 @@ class TtsPlayer {
 
     void markStarted() {
       _owner = owner;
+      _completedOwner = owner;
       _emitPlaybackState(playing: true, seq: seq, owner: owner);
       _fireStart();
     }
@@ -311,6 +344,7 @@ class TtsPlayer {
             : UrlSource(resolved), // 兜底：磁盘层不可用时直连流播
       );
       _owner = owner;
+      _completedOwner = owner;
       _emitPlaybackState(playing: true, seq: seq, owner: owner);
       _fireStart();
       return true;
@@ -368,7 +402,7 @@ class TtsPlayer {
     _ending = true;
     try {
       await _disposeCurrent(silent: true);
-      _fireCompletion(seq);
+      _fireCompletion(seq, true);
     } finally {
       _ending = false;
     }
@@ -414,7 +448,7 @@ class TtsPlayer {
 
   /// [seq] 非空时按播放代次去重：同一代次的完成回调只下达一次（避免
   /// onPlayerComplete 与 stopped 双通道、以及 stop() 抢占时重复通知）。
-  void _fireCompletion([int? seq]) {
+  void _fireCompletion([int? seq, bool natural = false]) {
     if (seq != null) {
       if (seq == _firedSeq) return; // 本代已下发过
       _firedSeq = seq;
@@ -422,6 +456,17 @@ class TtsPlayer {
     if (!(_completionCompleter?.isCompleted ?? true)) {
       _completionCompleter?.complete();
       _completionCompleter = null;
+    }
+    // 携归属的完成事件：连播队列据此只认「自己那条自然播完」，不被其它
+    // 播放源（来电/简报/全双工）或被抢占/主动 stop 的完成事件误推进。
+    if (!_completionController.isClosed) {
+      _completionController.add(
+        TtsCompletionEvent(
+          seq: seq ?? _playSeq,
+          owner: _completedOwner,
+          natural: natural,
+        ),
+      );
     }
     final List<VoidCallback> snapshot = List<VoidCallback>.of(_completionListeners);
     for (final VoidCallback l in snapshot) {

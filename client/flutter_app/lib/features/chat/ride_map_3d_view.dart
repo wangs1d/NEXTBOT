@@ -13,8 +13,8 @@ import "../../core/utils/coord_transform.dart";
 
 /// 叫车卡 / 路线卡内嵌地图（WebView + 高德 JS API 2.0，2026-11-23）。
 ///
-/// 2026-12-15 用户定稿：全站地图切回 **2D**（viewMode:"2D"），去掉建筑挤出与
-/// 俯仰视角（内存/每帧绘制更省、拖动更跟手）。类名沿用 RideMap3dView 不改，
+/// 2026-12-16 用户定稿：全站地图统一 **3D**（picker.html viewMode:"3D"、俯仰 45°、
+/// 打开楼体），与路线详情 / 导航轻应用同一套观感。类名沿用 RideMap3dView 不改，
 /// 避免大范围引用变动。坐标契约：输入/回调一律 **WGS-84**（服务端基准），
 /// 只在进页面前转 GCJ、出页面后转回 WGS——高德 JS 全部是 GCJ-02。
 ///
@@ -278,7 +278,10 @@ class _RideMap3dViewState extends State<RideMap3dView> {
     }
     switch (msg["type"]) {
       case "ready":
-        _ready = true;
+        // 必须走 setState：build 里用 _ready 控制 opacity 淡入与骨架屏，
+        // 只改字段不重建的话地图永远藏在骨架下面，直到某次父级重建才带出来
+        // （2026-12-15 真机实证：导航卡地图要点一下出行方式 Tab 才出现）。
+        setState(() => _ready = true);
         _watchdog?.cancel();
         _pushData();
         break;

@@ -73,6 +73,15 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
 
+    // 安装包压缩（2026-12-16 用户要求）：默认 extractNativeLibs=false 时 .so 在
+    // APK 里原样存储；改用传统打包让 jniLibs 参与 zip 压缩，下载体积更小。
+    // 代价是安装时解压，安装后磁盘占用略增（换来用户下载更小）。
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     kotlinOptions {
         jvmTarget = JavaVersion.VERSION_17.toString()
     }
@@ -93,6 +102,21 @@ android {
         // 高德定位 key 注入 manifest（见文件顶部的 amapApiKey 解析）。
         manifestPlaceholders["amapApiKey"] = amapApiKey
 
+        // ABI 白名单（2026-12-16 用户定稿：只发 64 位，32 位老机不再支持）。
+        // 必须写在 defaultConfig：flutter 插件在 apply 阶段已经把
+        // defaultConfig.ndk.abiFilters 设成它的默认清单（armeabi-v7a + arm64-v8a），
+        // 只在本文件的 buildTypes 里 `+=` 是**叠加**而不是替换，32 位的 .so
+        // 依旧会打进包（实测 release 仍然带着 armeabi-v7a 的 libapp.so/libflutter.so
+        // 与插件库，白多出 ~54MB）。这里先 clear 再 add，才是真正裁掉。
+        ndk {
+            abiFilters.clear()
+            abiFilters.add("arm64-v8a")
+            // -Emulator 构建（build_apk.ps1 置 NEXTBOT_INCLUDE_X64=1）额外带 x86_64：
+            // 模拟器缺这个 ABI 只能跑 ARM 转译，TLS 握手慢到触发建连超时。
+            if (System.getenv("NEXTBOT_INCLUDE_X64") == "1") {
+                abiFilters.add("x86_64")
+            }
+        }
     }
 
     // NextBot 正式签名（2026-10-13）：nextbot-release.jks 与华为 AGC 登记的
@@ -120,15 +144,12 @@ android {
             // -Emulator 打包（build_apk.ps1 -Emulator）会置 NEXTBOT_INCLUDE_X64=1：
             // 模拟器是 x86_64，缺这个 ABI 时只能跑 ARM 翻译层，TLS 握手慢一个量级，
             // 正好撞上建连超时，表现为「一直正在连接服务器」（2026-12-09 根修）。
-            val includeEmulatorAbi =
-                System.getenv("NEXTBOT_INCLUDE_X64") == "1"
-            ndk {
-                abiFilters += if (includeEmulatorAbi) {
-                    listOf("armeabi-v7a", "arm64-v8a", "x86_64")
-                } else {
-                    listOf("armeabi-v7a", "arm64-v8a")
-                }
-            }
+            // 2026-12-16 用户定稿：对外分包只发 **arm64-v8a**。armeabi-v7a 只为
+            // 32 位老机存在，而高德导航引擎的 .so 每多一个 ABI 就多 12.7MB
+            // （libAMapSDK_NAVI + libneonui），32 位机的存量已不值得这个代价。
+            // 实际的 ABI 白名单在 defaultConfig.ndk（见上），这里不再重复叠加——
+            // buildType 级 `+=` 与 defaultConfig 是并集，压不住 Flutter 插件预置的
+            // 32 位清单，正是之前「以为裁了、包里还有」的根因。
             // R8：此前只声明 proguardFiles 却没开 minify，规则从未生效。
             // 开启后 DEX 会被压缩/改名；HMS、JNI 的 keep 规则见 proguard-rules.pro。
             // isShrinkResources 暂不开启：Flutter 插件资源误删风险高于体积收益，待 release 冒烟后再评估。
@@ -142,6 +163,12 @@ android {
         debug {
             // 调试构建也带正式身份：HMS/指纹校验对 debug 运行同样生效
             signingConfig = signingConfigs.getByName("nextbot")
+            // 模拟器调试要 x86_64：defaultConfig 只留 arm64，这里补回来，
+            // 免得 `flutter run -d emulator` 打出没有 libflutter.so 的包
+            // （启动即 MissingLibraryException）。debug 包不对外分发，多一套无妨。
+            ndk {
+                abiFilters.add("x86_64")
+            }
         }
     }
 
@@ -201,3 +228,24 @@ val syncAgcAssets = tasks.register<Copy>("syncAgcAssets") {
 tasks.matching { it.name.startsWith("merge") && it.name.contains("Assets") }
     .configureEach { dependsOn(syncAgcAssets) }
 tasks.named("preBuild") { dependsOn(syncAgcAssets) }
+
+// dev 插件剥离（2026-12-16）：`flutter pub get` 会把 dev 依赖 integration_test 写进
+// 共享的 GeneratedPluginRegistrant.java；release 的 javac 找不到 dev 包，直接报
+// 「程序包 dev.flutter.plugins.integration_test 不存在」。这里在 release Java 编译
+// 前删掉含 integration_test 的行（留下空 try/catch，语法合法），
+// 不再依赖 build_apk.ps1 的「删文件再试一次」——那条路每次都被 pub get 重新污染。
+tasks.matching { it.name == "compileReleaseJavaWithJavac" }.configureEach {
+    doFirst {
+        val registrant =
+            file("src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java")
+        if (registrant.exists()) {
+            val src = registrant.readText()
+            if (src.contains("integration_test")) {
+                registrant.writeText(
+                    src.lines().filterNot { it.contains("integration_test") }.joinToString("\n"),
+                )
+                logger.lifecycle("GeneratedPluginRegistrant：已剥离 dev 插件 integration_test")
+            }
+        }
+    }
+}

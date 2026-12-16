@@ -28,6 +28,44 @@ test("文档型：代码围栏 / 引用块", () => {
   assert.equal(detectDeliveryForm("> 出行提示：提前订票。"), "document");
 });
 
+test("文档型：模型自声明 structured/brief 即整泡（含写歪变体）", () => {
+  assert.equal(detectDeliveryForm("[RENDER_HINT:structured]\n先说结论。\n- 一\n- 二"), "document");
+  assert.equal(detectDeliveryForm("[RENDER_AS:brief]\n早上好呀。\n上午有例会。"), "document");
+  assert.equal(detectDeliveryForm("[RENDER_HINT]:structured\n正文"), "document");
+});
+
+test("文档型：加粗独行标题 / emoji 短标题 + 列表项（截图事故形态）", () => {
+  const digest =
+    "**📰 最新一届**\n" +
+    "• **2026 年 G20 迈阿密峰会**：多拉尔举行。\n" +
+    "• **第二十一次领导人峰会**：美国主办。\n" +
+    "• 就是这周的事。\n\n" +
+    "**🔍 会场上的动态**\n" +
+    "• 场边聊了约 90 秒。";
+  assert.equal(detectDeliveryForm(digest), "document");
+  // 即使节点少：emoji 节标题 + 列表项也属于结构化正文
+  assert.equal(detectDeliveryForm("🔍 会场上的动态\n• 场边聊了约 90 秒。"), "document");
+  // 中文编号列表同样计入结构
+  assert.equal(detectDeliveryForm("一、交通\n二、住宿\n三、行程"), "document");
+});
+
+test("分段器：自声明结构化 + 多节资讯全程只开一个泡（不再按节拆泡）", async () => {
+  const { seg, out } = makeSegmenter();
+  const text =
+    "[RENDER_HINT:structured]\n**📰 最新一届**\n" +
+    "• **2026 年 G20 迈阿密峰会**：多拉尔举行。\n" +
+    "• **第二十一次领导人峰会**：美国主办。\n" +
+    "• 就是这周的事，峰会已经开了两天。\n\n" +
+    "**🔍 会场上的动态**\n" +
+    "• 场边聊了约 90 秒。";
+  for (let i = 0; i < text.length; i += 5) {
+    seg.feed(text.slice(i, i + 5));
+    await seg.chain;
+  }
+  await seg.flushFinal();
+  assert.equal(out.filter((e) => e.bubble === "new").length, 1);
+});
+
 test("叙述型：纯口语闲聊不分文档", () => {
   assert.equal(detectDeliveryForm("今天天气不错，我们出去走走吧。"), "narrative");
   assert.equal(detectDeliveryForm("好的。"), "narrative");

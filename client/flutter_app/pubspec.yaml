@@ -1,7 +1,7 @@
 name: nextbot
 description: Nextbot MVP client
 publish_to: "none"
-version: 0.2.10+20
+version: 0.2.11+21
 environment:
   sdk: ">=3.3.0 <4.0.0"
 
@@ -52,6 +52,9 @@ dependencies:
   flutter_webrtc: ^1.7.0
   mediapipe_vision: ^0.5.0
   sensors_plus: ^7.1.1
+  # 输入框「按住说话」的端侧流式识别（Streaming Zipformer，Apache-2.0）。
+  # 不联网、不走系统 ASR，见 mobile_ui/mobile_voice_input.dart
+  sherpa_onnx: ^2.0.4
 
 dev_dependencies:
   flutter_test:
@@ -86,6 +89,10 @@ flutter:
   assets:
     # MediaPipe Tasks 官方模型，构建时随包打入，运行时零下载（见 docs/design/mobile-camera-agent-guidance.md）
     - assets/mediapipe/
+    # 按住说话的端侧语音识别模型（X-ASR 480ms 中英双语+标点，int8，约 160MB）。
+    # 体积大、不入库：.gitignore 忽略，build_apk.ps1 构建前按需从 hf-mirror 拉取。
+    # 注意 Flutter 只收「目录下一层」的文件、不递归：必须列到 x-asr-480/。
+    - assets/asr/x-asr-480/
     - assets/agent_avatars/
     - assets/fonts/
     # 系统托盘图标（点 X 后台驻留，见 core/services/app_tray_service.dart）

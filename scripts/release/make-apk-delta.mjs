@@ -23,7 +23,7 @@
  *   指令 0：ADD  u32 len + len 字节
  *   指令 1：COPY u64 offset + u32 len
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, statSync, existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -258,8 +258,15 @@ console.log("[delta] 还原校验通过（sha256 一致）");
 
 const fromVersion = fromVersionOverride ?? versionOf(basePath) ?? basename(basePath);
 const toVersion = toVersionOverride ?? versionOf(targetPath) ?? basename(targetPath);
+// 补丁文件名带随机后缀（2026-12-15）：`0.2.9-to-0.2.10.patch` 这种名字太好猜，
+// 补丁放在 OSS 上（桶 public-read，CDN 回源依赖），猜到名字就能绕过 CDN 直拉。
+// 随机名 + 清单只向登录账号下发地址，让直链无法被扫描命中。
 const outPath = resolve(
-  outArg ?? join(dirname(targetPath), `${fromVersion}-to-${toVersion}.patch`),
+  outArg ??
+    join(
+      dirname(targetPath),
+      `${fromVersion}-to-${toVersion}-${randomBytes(4).toString("hex")}.patch`,
+    ),
 );
 writeFileSync(outPath, patch);
 
@@ -276,7 +283,8 @@ console.log(
       sha256: fullSha,
       patches: {
         [fromVersion]: {
-          url: `https://login.nextbot.top/downloads/${basename(outPath)}`,
+          // 下载域名用 CDN 签名域名（源站 /downloads 已于 2026-12-15 对公网关闭）
+          url: `https://dl.nextbot.top/${basename(outPath)}`,
           size: patch.length,
           sha256: sha256(patch),
           baseSize: base.length,

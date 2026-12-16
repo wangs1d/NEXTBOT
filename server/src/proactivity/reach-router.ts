@@ -33,6 +33,7 @@ import type {
 } from "./attention-store.js";
 import { URGENCY_RANK } from "./attention-store.js";
 import { buildAssistantTurnFrames } from "../agent/assistant-turn-publisher.js";
+import { getHistoryLanding } from "./history-landing.js";
 
 export type ReachInput = {
   actorId: string;
@@ -243,9 +244,11 @@ export class ReachRouter {
           return "delivered";
         }
         case "popup": {
+          const popupMessageId = `reminder-popup-${record.id}`;
           const sent =
             (await this.channels.sendPopup?.(actorId, {
               type: "reminder_popup",
+              messageId: popupMessageId,
               title: record.title,
               message: record.summary,
               priority: record.urgency === "interrupt" ? "critical" : "high",
@@ -256,6 +259,20 @@ export class ReachRouter {
           if (!sent) {
             await this.sendPushFor(record, "high");
             return "offline_pushed";
+          }
+          // 弹窗内容在客户端会落成对话气泡：同步写 WAL（同一 messageId），
+          // 重启/换设备历史回填不丢、不重复。
+          try {
+            getHistoryLanding().land({
+              actorId,
+              messageId: popupMessageId,
+              text: record.summary,
+              source: "push_delivered",
+              kind: `attention:${record.kind}`,
+              threadId: actorId,
+            });
+          } catch {
+            /* 留底失败不影响弹窗投递 */
           }
           return "delivered";
         }

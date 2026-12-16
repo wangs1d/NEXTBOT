@@ -37,6 +37,7 @@ import "../../core/utils/chat_time_label.dart";
 import "../../core/utils/tool_friendly_label.dart";
 import "../../core/utils/agent_activity_label.dart";
 import "../../core/services/agent_name_store.dart";
+import "../../core/services/voice_playback_queue.dart";
 
 /// 输入框内图标按钮的视觉强度
 /// - muted：默认（onSurfaceVariant 色），用于次要功能
@@ -1774,6 +1775,9 @@ class _ChatPageState extends State<ChatPage>
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
+    // 微信式未读语音连播：widget.messages 为会话时间正序，喂给协调器供连播定位。
+    VoicePlaybackQueue.instance
+        .setQueue(VoicePlaybackItem.fromMessages(widget.messages));
     // 渲染项列表：按 reverse ListView 顺序（index 0 = 视觉底部 = 最新消息），
     // 直接渲染所有消息，不做任何折叠/分桶。
     final List<Map<String, dynamic>> renderItems = _getRenderItems();
@@ -2793,6 +2797,7 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
             child: VoiceMessageBubble(
               mediaUrl: audio.url,
               isMe: widget.isUser,
+              messageId: widget.mainMessage.messageId,
               durationMs:
                   audio.durationMs ?? widget.mainMessage.durationMs ?? 0,
               waveform: audio.waveform ?? widget.mainMessage.waveform,
@@ -2802,7 +2807,6 @@ class _HoverableMessageContentState extends State<_HoverableMessageContent> {
                   (widget.mainMessage.text.isNotEmpty
                       ? widget.mainMessage.text
                       : null),
-              isRead: true,
               onDelete: widget.onDeleteMessage == null
                   ? null
                   : () => widget.onDeleteMessage!(widget.mainMessage.messageId),

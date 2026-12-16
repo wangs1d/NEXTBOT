@@ -58,7 +58,7 @@ void main() {
     );
     expect(
       mobileComposerHint(planFlowActive: false),
-      "发消息…",
+      "发消息或按住说话…",
     );
   });
 
@@ -71,7 +71,7 @@ void main() {
     expect(find.text("雨 20 分钟后停，晚 5 分钟出发正好不淋"), findsOneWidget);
     expect(find.text("需要你拍板"), findsNothing);
     expect(find.text("回复"), findsNothing);
-    expect(find.text("发消息…"), findsOneWidget);
+    expect(find.text("发消息或按住说话…"), findsOneWidget);
 
     await h.teardown(tester);
   });
@@ -86,7 +86,7 @@ void main() {
     expect(find.text("需要你拍板"), findsNothing);
     expect(find.text("回复"), findsNothing);
     expect(find.text("这就走"), findsNothing);
-    expect(find.text("发消息…"), findsOneWidget);
+    expect(find.text("发消息或按住说话…"), findsOneWidget);
 
     await h.teardown(tester);
   });

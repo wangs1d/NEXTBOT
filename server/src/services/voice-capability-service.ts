@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 import { ServerEventType } from "../protocol.js";
+import { getHistoryLanding, type HistoryLandingPort } from "../proactivity/history-landing.js";
 import type { TtsService } from "./tts-service.js";
 import type { VoiceMessageService } from "./voice-message-service.js";
 import type { VoiceDialogueService } from "./voice-dialogue/voice-dialogue-service.js";
@@ -11,8 +12,9 @@ import type { ClientPushPort } from "../ports/client-push-port.js";
  * 设计目标：
  *   1. **底层能力**：TTS 是 Agent 的基础能力，与具体业务（电话触达、提醒闹钟、
  *      主动消息、对话式交互等）解耦。业务方只需向本服务请求"合成+推送"。
- *   2. **Agent 自调度**：通过 `voice.speak` 工具暴露给 LLM，Agent 可在不走电话触达
- *      （phone.call_user）的前提下，直接对用户进行语音播报。
+ *   2. **Agent 自调度**：Agent 对用户说话统一走 `voice.send_message`（语音条）——
+ *      合成结果必须由可见、可重播的语音气泡承载；不存在「只出声、不落气泡」的
+ *      Agent 播报入口（2026-12-16 用户定调，原 voice.speak 工具已删除）。
  *   3. **单一传输抽象**：所有"对用户说话"的 WS 推送走本服务统一的事件类型，
  *      客户端只需订阅 `agent.voice.*` 事件族即可覆盖所有语音场景。
  *
@@ -44,6 +46,12 @@ export interface VoiceSpeakParams {
   priority?: "low" | "medium" | "high" | "urgent";
   /** 关联的会话 ID / traceId，便于客户端做去重与上下文关联。 */
   traceId?: string;
+  /**
+   * 归属线程键（主会话 = actorId；旁聊 = `side:<actor>:<id>`）。
+   * 客户端据此把语音条落回触发它的那条线程：固定落主线程会让「旁聊里
+   * 让 Agent 发语音」表现为工具成功但对话里没有语音条（2026-12-16 真机）。
+   */
+  threadId?: string;
   /** TTS 语音配置（透传给底层 provider，可选）。 */
   voiceId?: string;
   speed?: number;
@@ -80,6 +88,8 @@ export interface VoiceCapabilityDeps {
   wsRegistry: ClientPushPort;
   /** 语音消息落盘服务（可选；未注入时 voice.send_message 工具不可用）。 */
   voiceMessageService?: VoiceMessageService;
+  /** 对话历史落账管线（统一出口）；未注入 = 生产唯一实例。语音条必须先落 WAL 再推 WS。 */
+  historyLanding?: HistoryLandingPort;
   logger?: {
     info: (msg: string, ...args: unknown[]) => void;
     warn: (msg: string, ...args: unknown[]) => void;
@@ -133,6 +143,7 @@ export class VoiceCapabilityService {
       traceId: params.traceId ?? null,
       tts: ttsPayload,
       timestamp: new Date().toISOString(),
+      ...(params.threadId ? { threadId: params.threadId } : {}),
     };
 
     if (mode === "reminder") {
@@ -199,6 +210,11 @@ export class VoiceCapabilityService {
     const stored = await voiceMessageService.composeAndStore(text, toUserId);
     const messageId = randomUUID();
     const traceId = params.traceId ?? null;
+    const nowMs = Date.now();
+    // 线程归属：显式 threadId > 主会话（actorId）。所有线程（主/旁聊/笔记）共用一份 WAL，
+    // 带上线程键才能按线程回放；漏带会把旁聊语音条落到主会话或干脆拉不出来。
+    const threadId = params.threadId?.trim() || toUserId;
+    const landing = this.deps.historyLanding ?? getHistoryLanding();
 
     if (!stored.ok) {
       // TTS 失败：仍推一条带 transcript 的事件，让客户端降级为纯文本消息
@@ -210,21 +226,42 @@ export class VoiceCapabilityService {
         mediaUrl: null,
         durationMs: 0,
         traceId,
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(nowMs).toISOString(),
         skippedReason: stored.reason,
+        ...(params.threadId ? { threadId: params.threadId } : {}),
       };
+      // 先落库再推送：客户端展示的是文字兜底泡（transcript），WAL 也按文本行留底，
+      // 重开/换设备历史回填与当轮形态一致（同一 messageId 幂等去重）。
+      try {
+        landing.land({
+          actorId: toUserId,
+          messageId,
+          text,
+          ts: nowMs,
+          source: "voice_message",
+          kind: "voice_message",
+          threadId,
+        });
+      } catch (err) {
+        this.deps.logger?.warn?.(`[VoiceCapability] 语音降级留底失败（忽略）: ${err}`);
+      }
       this.deps.wsRegistry.trySend(
         toUserId,
         JSON.stringify({ type: ServerEventType.AgentVoiceMessage, payload: eventPayload }),
       );
-      // 留底由离线镜像出口统一做（offline-event-pusher，2026-12-07 定调）：
-      // 这里不重复写 WAL，避免同一条语音条落两行不同 id。
       return {
         ok: false,
         error: stored.reason,
       };
     }
 
+    const voiceMessage = {
+      messageId,
+      mediaUrl: stored.mediaUrl,
+      durationMs: stored.durationMs,
+      transcript: text,
+      provider: stored.provider,
+    };
     const eventPayload = {
       messageId,
       toUserId,
@@ -233,9 +270,29 @@ export class VoiceCapabilityService {
       mediaUrl: stored.mediaUrl,
       durationMs: stored.durationMs,
       traceId,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowMs).toISOString(),
       provider: stored.provider,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
     };
+
+    // 先落库、再推送（对齐主流 IM「消息与通知分离」）：语音条写入 WAL 后，重启、
+    // 换设备、切线程都能从 /api/chat-data/history 按同一 messageId 回填语音气泡。
+    // 正文留空（assistantText=""），语音内容在 voiceMessage 结构化载荷里——避免历史
+    // 回放同时冒出一条与语音内容重复的文字气泡。
+    try {
+      landing.land({
+        actorId: toUserId,
+        messageId,
+        text: "",
+        ts: nowMs,
+        source: "voice_message",
+        kind: "voice_message",
+        threadId,
+        walExtra: { voiceMessage },
+      });
+    } catch (err) {
+      this.deps.logger?.warn?.(`[VoiceCapability] 语音条留底失败（忽略）: ${err}`);
+    }
 
     const pushed = this.deps.wsRegistry.trySend(
       toUserId,
@@ -269,12 +326,28 @@ export class VoiceCapabilityService {
     text: string,
     traceId?: string,
   ): Promise<boolean> {
+    const messageId = randomUUID();
+    // 先落库再推送：主动语音在手机端也会落成对话气泡，换设备/重启后要能回填。
+    try {
+      const landing = this.deps.historyLanding ?? getHistoryLanding();
+      landing.land({
+        actorId: toUserId,
+        messageId,
+        text,
+        source: "push_delivered",
+        kind: "voice_proactive",
+        threadId: toUserId,
+      });
+    } catch (err) {
+      this.deps.logger?.warn?.(`[VoiceCapability] 主动语音留底失败（忽略）: ${err}`);
+    }
     const ttsResult = await this.deps.ttsService.synthesizeMp3Base64(`${title}。${text}`);
     return this.deps.wsRegistry.trySend(
       toUserId,
       JSON.stringify({
         type: "agent.proactive_voice",
         payload: {
+          messageId,
           title,
           text,
           traceId: traceId ?? null,

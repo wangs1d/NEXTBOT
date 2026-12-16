@@ -1213,14 +1213,31 @@ export async function createAppServices(
     onLoginAutoReady: (actorId, sessionId, result) => {
       const card = buildToolCard("shopping.compare.prices", result);
       if (!card) return;
+      const messageId = `shopping-auto-${sessionId}-${Date.now()}`;
+      const text = "登录搞定，我把这几个平台的价格一起比好了——";
+      // 先落库再推送（在线也不丢）：此前只靠离线镜像留底，用户在线收到卡后
+      // 重装/换设备/重启 App 历史里没有这条（卡片凭空消失）。
+      try {
+        getHistoryLanding().land({
+          actorId,
+          messageId,
+          text,
+          source: "push_delivered",
+          kind: "shopping_compare",
+          threadId: sessionId,
+          walExtra: { pushedCards: [card] },
+        });
+      } catch (err) {
+        app.log.warn({ err, actorId }, "[ShoppingCompare] 比价结果卡留底失败（忽略）");
+      }
       const bus = synapseBus;
       const payload = {
         type: "agent.shopping_auto_ready",
         payload: {
           title: "比价好了",
-          text: "登录搞定，我把这几个平台的价格一起比好了——",
+          text,
           card,
-          messageId: `shopping-auto-${sessionId}-${Date.now()}`,
+          messageId,
         },
       };
       if (bus) {
@@ -1229,7 +1246,6 @@ export async function createAppServices(
         // 总线尚未装配（启动早期）：直推 WS 兜底，不丢结果
         wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
       }
-      // 留底由离线镜像出口统一做（offline-event-pusher，2026-12-07 定调）。
       console.log(`[ShoppingCompare] 登录自动闭环：已向 ${actorId} 推送比价结果卡`);
     },
   });
@@ -1319,7 +1335,7 @@ export async function createAppServices(
       `[VoiceCapability] 已启用（TTS 提供商：${voiceCapabilityService.getCapabilityInfo().ttsProvider}）`,
     );
   } else {
-    app.log.warn("[VoiceCapability] TTS 未启用，voice.speak 工具将仅推送文本兜底");
+    app.log.warn("[VoiceCapability] TTS 未启用，voice.send_message 工具将仅推送文字兜底");
   }
 
   // 初始化手机桥接协调器（须在智能提醒系统之前，供智能提醒调度振铃）
@@ -3108,12 +3124,14 @@ export async function createAppServices(
           "[TransferWatch] 行程无 sessionId，跳过接驳提醒推送");
         return;
       }
+      const transferMessageId = `transfer-reminder-${payload.planId}-${payload.segment.no}-${payload.phase}`;
       const sent = wsConnectionRegistry.trySendToDeviceClasses(
         payload.sessionId,
         JSON.stringify({
           type: ServerEventType.AgentTransferReminder,
           payload: {
             sessionId: payload.sessionId,
+            messageId: transferMessageId,
             planId: payload.planId,
             destination: payload.destination,
             segment: payload.segment,
@@ -3124,6 +3142,21 @@ export async function createAppServices(
         }),
         ["mobile"],
       );
+      if (sent) {
+        // 已送达对话流：同步写 WAL（历史回填按同一 messageId 去重），离线/换设备也能翻到。
+        try {
+          getHistoryLanding().land({
+            actorId: payload.sessionId,
+            messageId: transferMessageId,
+            text: payload.message,
+            source: "push_delivered",
+            kind: "transfer_reminder",
+            threadId: payload.sessionId,
+          });
+        } catch (err) {
+          app.log.warn({ err, planId: payload.planId }, "[TransferWatch] 接驳提醒留底失败（忽略）");
+        }
+      }
       if (!sent) {
         // 手机端离线：must 层兜底，定向手机（用户重连后 directText 直推原文）
         proactivePipeline.submitProposal({

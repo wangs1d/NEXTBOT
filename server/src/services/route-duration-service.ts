@@ -457,6 +457,8 @@ export type AmapRouteGeometry = {
   coordinates: Array<[number, number]>;
   /** 高德逐段引导；接口未给或字段缺失时为空数组（页面降级为「沿路线前行」） */
   steps: AmapRouteStep[];
+  /** 该方案红绿灯总数（高德 path 级 traffic_lights，仅驾车 extensions=all 返回）；未知为 undefined */
+  trafficLights?: number;
 };
 
 type RawAmapStep = {
@@ -468,6 +470,12 @@ type RawAmapStep = {
   duration?: number | string;
   polyline?: string;
 };
+
+/** 高德 path 级 traffic_lights → 红绿灯总数；缺失/非法返回 undefined（不伪造 0） */
+function parseTrafficLights(raw: number | string | undefined): number | undefined {
+  const n = Math.floor(Number(raw));
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
 
 function parseAmapSteps(rawSteps: RawAmapStep[] | undefined): AmapRouteStep[] {
   if (!Array.isArray(rawSteps)) return [];
@@ -562,12 +570,15 @@ export async function amapRouteGeometry(
     }
 
     const base = mode === "walk" ? AMAP_WALKING_BASE : AMAP_DRIVING_BASE;
+    const isDrive = mode === "drive";
     const params = new URLSearchParams({
       key,
       origin,
       destination,
-      extensions: "base",
-      ...(mode === "drive" ? { strategy: "2" } : {}),
+      // 驾车必须 all：红绿灯总数 traffic_lights 与完整转向动作仅 all 返回，
+      // 页内导航要用它做「途经 N 个红绿灯」提示。步行接口无此字段，沿用 base。
+      extensions: isDrive ? "all" : "base",
+      ...(isDrive ? { strategy: "2" } : {}),
     });
     const res = await fetch(`${base}?${params}`, { signal: AbortSignal.timeout(AMAP_TIMEOUT_MS) });
     const json = (await res.json()) as {
@@ -576,6 +587,7 @@ export async function amapRouteGeometry(
         paths?: Array<{
           distance?: number;
           duration?: number;
+          traffic_lights?: number | string;
           steps?: RawAmapStep[];
         }>;
       };
@@ -584,11 +596,13 @@ export async function amapRouteGeometry(
     if (json.status !== "1" || !path) return null;
     const coordinates = (path.steps ?? []).flatMap((s) => parseAmapPolylineToWgs(s.polyline));
     if (coordinates.length < 2) return null;
+    const trafficLights = parseTrafficLights(path.traffic_lights);
     return {
       distanceKm: Math.round(((path.distance ?? 0) / 1000) * 10) / 10,
       durationMin: Math.max(1, Math.round((path.duration ?? 0) / 60)),
       coordinates,
       steps: parseAmapSteps(path.steps),
+      ...(trafficLights != null ? { trafficLights } : {}),
     };
   } catch {
     return null;

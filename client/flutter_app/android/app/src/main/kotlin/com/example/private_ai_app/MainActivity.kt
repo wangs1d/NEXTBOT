@@ -12,9 +12,9 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
         // Android 12+ 系统启动画面 = 主流 hold splash 的载体，不是要「秒关」：
         // Dart 侧已把会话读盘挪到 runApp 之前 await，这段等待期间系统 splash
-        // 一直 hold（纯 #161616，与登录页/N 光扫同色）。本回调的触发时机恰好
+        // 一直 hold（纯 #000000，与启动纯黑过渡同色）。本回调的触发时机恰好
         // 是 Flutter 首帧绘制完成——那时 main() 已决议完 StartupOutcome，首帧
-        // 就是最终目标页（登录页或主壳+N 光扫）。此刻 remove() 即「hold 到路由
+        // 就是最终目标页（登录页或主壳+纯黑过渡）。此刻 remove() 即「hold 到路由
         // 决议完成再释放」，splash → 目标页无缝衔接，无空白、无闪帧。
         // 图标位透明占位、动画时长归零：前一层不带图标/停留/淡出。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -23,7 +23,7 @@ class MainActivity : FlutterActivity() {
             }
         }
         // 闹钟 fullScreenIntent 落点：锁屏时亮屏并显示响铃页（Manifest 属性在部分
-        // 厂商 ROM 上会被忽略，这里再显式置一次；不影响正常冷启动的 N 光扫首帧）
+        // 厂商 ROM 上会被忽略，这里再显式置一次；不影响正常冷启动的 纯黑过渡首帧）
         if (intent?.getStringExtra("source") == "alarm_ring" ||
             intent?.getStringExtra("source") == "alarm_clock"
         ) {
@@ -80,6 +80,10 @@ class MainActivity : FlutterActivity() {
         flutterEngine.plugins.add(KeepAlivePlugin())
         // 高德定位（高精度单次取点）：Dart 侧优先走它，缺失 key 时自动回退 geolocator。
         flutterEngine.plugins.add(AmapLocationPlugin())
+        // 导航后台语音播报（2026-12-16）：导航页在 WebView 里没有 speechSynthesis，
+        // 句子经 Dart 转到这里用系统 TTS 念；页面上不放任何语音控件。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NavVoicePlugin.CHANNEL)
+            .setMethodCallHandler(NavVoicePlugin(this))
         // 用户自有模型 key 的跨卸载保活：稳定设备身份 + 公共目录加密备份。
         // 必须在 Dart 侧 applyBootChannel()/CloudModelBindingStore.load() 之前注册，
         // 否则首帧握手拿不到稳定 actorId，服务端那份加密绑定会认不出来。
@@ -102,6 +106,10 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler(ApkInstallPlugin(this))
         // 分享给管家（2026-11-23 §8）：原生中转队列 → Dart（内容进既有聊天链路）
         flutterEngine.plugins.add(ShareIntakePlugin())
+        // 端侧 ASR 模型资源落地（2026-12-16）：160MB 模型用 AssetManager 分块流式
+        // 拷到应用私有目录，避免 Dart rootBundle 整包读入内存造成峰值 OOM。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AsrModelPlugin.CHANNEL)
+            .setMethodCallHandler(AsrModelPlugin(this))
     }
 
     override fun onNewIntent(intent: Intent) {

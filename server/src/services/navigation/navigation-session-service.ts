@@ -17,7 +17,10 @@
  * 只有服务端状态能无损恢复进度；Agent 侧后续也可据此感知导航进行时。
  */
 
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { getDataDir } from "../../config/data-dir.js";
 import { getNavigationProvider, type NavStopInput, type NavTravelMode } from "./nav-provider.js";
 
 export type NavPhase = "going" | "stay" | "done";
@@ -92,6 +95,70 @@ function normalizeStops(raw: unknown): NavStopInput[] {
 export class NavigationSessionService {
   /** 键 = planId（活跃会话），done 会话不占活跃键 */
   private active = new Map<string, NavSession>();
+  /** 持久化兜底：会话单条几百字节、内存占用可忽略，落盘后服务重启/重新部署
+   *  不再丢正在进行的导航（2026-12-15 用户定稿：不占内存就持久化）。
+   *  TTL（12h）保留作数据卫生——过期会话启动加载时直接丢弃。 */
+  private storeFile = join(getDataDir(), "navigation-sessions.json");
+  private loaded = false;
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      if (!existsSync(this.storeFile)) return;
+      const raw: unknown = JSON.parse(readFileSync(this.storeFile, "utf8"));
+      const rows = (raw as { sessions?: unknown } | null)?.sessions;
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        const s = this.reviveSession(row);
+        if (!s) continue;
+        if (Date.now() - s.updatedAt > SESSION_TTL_MS) continue; // 过期不复活
+        this.active.set(s.planId, s);
+      }
+    } catch {
+      // 损坏/不可读：当无历史处理，不影响新会话
+    }
+  }
+
+  private reviveSession(row: unknown): NavSession | null {
+    if (!row || typeof row !== "object") return null;
+    const s = row as Partial<NavSession>;
+    if (typeof s.planId !== "string" || !s.planId) return null;
+    if (!Array.isArray(s.stops) || s.stops.length === 0) return null;
+    if (s.phase !== "going" && s.phase !== "stay") return null;
+    if (typeof s.curIdx !== "number" || typeof s.startIdx !== "number") return null;
+    const stops = s.stops.filter(
+      (p): p is NavStopInput =>
+        !!p && typeof p === "object" &&
+        typeof (p as Partial<NavStopInput>).name === "string" &&
+        Number.isFinite((p as Partial<NavStopInput>).lat) &&
+        Number.isFinite((p as Partial<NavStopInput>).lng),
+    );
+    if (stops.length === 0) return null;
+    return {
+      id: typeof s.id === "string" && s.id ? s.id : randomUUID().replace(/-/g, "").slice(0, 16),
+      planId: s.planId,
+      providerId: typeof s.providerId === "string" && s.providerId ? s.providerId : "amap-web",
+      stops,
+      startIdx: s.startIdx,
+      curIdx: s.curIdx,
+      phase: s.phase,
+      mode: (s.mode && MODES.has(s.mode) ? s.mode : "driving") as NavTravelMode,
+      createdAt: typeof s.createdAt === "number" ? s.createdAt : Date.now(),
+      updatedAt: typeof s.updatedAt === "number" ? s.updatedAt : Date.now(),
+    };
+  }
+
+  private persist(): void {
+    try {
+      mkdirSync(getDataDir(), { recursive: true });
+      const tmp = `${this.storeFile}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, sessions: [...this.active.values()] }), "utf8");
+      renameSync(tmp, this.storeFile);
+    } catch {
+      // 落盘失败不阻断导航主链路：下次状态流转再试
+    }
+  }
 
   create(
     planId: string,
@@ -102,6 +169,9 @@ export class NavigationSessionService {
       mode?: string;
     },
   ): NavSessionView {
+    // 落盘文件是全量覆盖写：新进程里先不读盘就 create，会把其它已持久化的
+    // 活跃会话一起抹掉（重启后第一次操作恰好是新建会话时必现）。
+    this.ensureLoaded();
     const pid = typeof planId === "string" ? planId.trim().slice(0, 120) : "";
     if (!pid) throw new NavigationSessionError("planId is required");
     const stops = normalizeStops(input.stops);
@@ -123,15 +193,18 @@ export class NavigationSessionService {
       updatedAt: now,
     };
     this.active.set(pid, session);
+    this.persist();
     return this.view(session);
   }
 
   /** 当前活跃会话（done 不算活跃）；无则 null */
   getActive(planId: string): NavSessionView | null {
+    this.ensureLoaded();
     const s = this.active.get(planId);
     if (!s) return null;
     if (Date.now() - s.updatedAt > SESSION_TTL_MS) {
       this.active.delete(planId);
+      this.persist();
       return null;
     }
     return this.view(s);
@@ -141,6 +214,7 @@ export class NavigationSessionService {
     const s = this.mustGet(planId);
     if (s.phase === "going") s.phase = "stay";
     s.updatedAt = Date.now();
+    this.persist();
     return this.view(s);
   }
 
@@ -148,6 +222,7 @@ export class NavigationSessionService {
     const s = this.mustGet(planId);
     if (s.phase === "going") throw new NavigationSessionError("not arrived yet", 409);
     this.advance(s);
+    this.persist();
     return this.view(s);
   }
 
@@ -155,6 +230,7 @@ export class NavigationSessionService {
     const s = this.mustGet(planId);
     if (s.phase !== "going") throw new NavigationSessionError("skip only while going", 409);
     this.advance(s);
+    this.persist();
     return this.view(s);
   }
 
@@ -164,6 +240,7 @@ export class NavigationSessionService {
     s.updatedAt = Date.now();
     const view = this.view(s);
     this.active.delete(planId); // done 后不再占活跃键
+    this.persist();
     return view;
   }
 
@@ -180,10 +257,12 @@ export class NavigationSessionService {
   }
 
   private mustGet(planId: string): NavSession {
+    this.ensureLoaded();
     const s = this.active.get(planId);
     if (!s) throw new NavigationSessionError("no active navigation session", 404);
     if (Date.now() - s.updatedAt > SESSION_TTL_MS) {
       this.active.delete(planId);
+      this.persist();
       throw new NavigationSessionError("navigation session expired", 404);
     }
     return s;

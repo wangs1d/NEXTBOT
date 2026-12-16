@@ -63,11 +63,21 @@ export function registerDownloadRoutes(app: FastifyInstance): void {
   const dir = downloadsDir();
 
   /**
-   * GET /downloads/:file — 公开下载（安装包等分发文件，无需鉴权）。
-   * 文件名经 safeName 清洗（去路径分隔符）防目录穿越；只允许普通文件。
-   * 你上传接口返回的 /downloads/xxx 一直缺这个对应端点（404），此处补齐。
+   * GET /downloads/:file — 安装包分发端点。
+   *
+   * 2026-12-15 起不再对公网开放：公网下载统一走 CDN 签名域名（清单接口只向
+   * 已登录账号下发签名地址）。nginx 对 /downloads/ 只放行回环；这里再核一次
+   * nginx 注入的DOWNLOADS_ORIGIN_TOKEN，防止站点配置被回滚后裸链重新公开。
+   * DOWNLOADS_ORIGIN_TOKEN 未配置时不校验（本地开发零配置可跑）。
    */
   app.get("/downloads/:file", async (req, reply) => {
+    const originToken = process.env.DOWNLOADS_ORIGIN_TOKEN?.trim();
+    if (originToken) {
+      const got = req.headers["x-downloads-origin-token"];
+      if (got !== originToken) {
+        return reply.code(403).send({ ok: false, message: "forbidden" });
+      }
+    }
     const raw = String((req.params as Record<string, string>).file ?? "");
     const file = safeName(raw);
     if (!file || file !== raw) {

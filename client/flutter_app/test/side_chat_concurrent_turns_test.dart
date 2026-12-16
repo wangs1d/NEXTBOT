@@ -11,13 +11,37 @@
 /// - 两线程各自独立收口，互不窜泡
 library;
 
+import "dart:async";
+
 import "package:flutter_test/flutter_test.dart";
 
 import "package:nextbot/core/config/api_config.dart";
-import "package:nextbot/core/db/local_history_store.dart";
+import "package:nextbot/core/models/chat_models.dart";
 import "package:nextbot/mobile_ui/mobile_chat_controller.dart";
 
 import "mobile_chat_intro_pacing_test.dart" show EmptyHistoryStoreForTest;
+
+/// 指定线程预置本地历史的存储（旁聊预取用）。
+class _ThreadHistoryStore extends EmptyHistoryStoreForTest {
+  _ThreadHistoryStore(this.threads);
+
+  final Map<String, List<ChatMessage>> threads;
+
+  @override
+  Future<List<ChatMessage>> listMessages(String sessionId) async =>
+      threads[sessionId] ?? <ChatMessage>[];
+}
+
+/// 旁聊线程读取被闸住的存储：用来观察「加载中」这段窗口的 UI 状态。
+class _GatedThreadHistoryStore extends EmptyHistoryStoreForTest {
+  final Completer<void> gate = Completer<void>();
+
+  @override
+  Future<List<ChatMessage>> listMessages(String sessionId) async {
+    if (sessionId.startsWith("side:")) await gate.future;
+    return <ChatMessage>[];
+  }
+}
 
 void main() {
   const String sideKey = "side:test-actor:abc123";
@@ -139,5 +163,106 @@ void main() {
       isTrue,
       reason: "主会话 chunk 必须落在主线程",
     );
+  });
+
+  test("旁聊里的语音条必须落回旁聊线程，不得固定塞主线程", () async {
+    final EmptyHistoryStoreForTest store = EmptyHistoryStoreForTest();
+    final MobileChatController c = await controllerInSideChat(store);
+    addTearDown(c.dispose);
+
+    // 新服务端：事件载荷带 threadId。
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "agent.voice.message",
+      "payload": <String, dynamic>{
+        "messageId": "voice-1",
+        "text": "晚安",
+        "transcript": "晚安",
+        "mediaUrl": "/agent/voice/messages/a/b.mp3",
+        "durationMs": 3000,
+        "threadId": sideKey,
+      },
+    });
+    expect(
+      c.messages.where((ChatMessage m) => m.contentType == "audio").length,
+      1,
+      reason: "旁聊里让 Agent 发语音，语音条必须当场出现在旁聊线程",
+    );
+
+    // 旧服务端（无 threadId）：按 turn 事件登记的 trace→线程兜底。
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "chat.turn_started",
+      "payload": <String, dynamic>{"traceId": "t-voice", "threadId": sideKey},
+    });
+    // 用户切回主会话后语音条才到：旧载荷只能靠 trace 找线程，不能落到当前主线程。
+    await c.returnToMain();
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "agent.voice.message",
+      "payload": <String, dynamic>{
+        "messageId": "voice-2",
+        "text": "在呢",
+        "transcript": "在呢",
+        "mediaUrl": "/agent/voice/messages/a/c.mp3",
+        "durationMs": 2000,
+        "traceId": "t-voice",
+      },
+    });
+    expect(
+      c.messages.any((ChatMessage m) => m.contentType == "audio"),
+      isFalse,
+      reason: "旧服务端载荷不得因为当前在主会话就落进主线程",
+    );
+    // 再回旁聊：语音条仍在。
+    await c.enterSideChat(sessionId: sideKey);
+    expect(
+      c.messages.where((ChatMessage m) => m.contentType == "audio").length,
+      2,
+    );
+  });
+
+  test("抽屉预取后进入旁聊：切线程那一帧已有历史，不再先闪空态问候", () async {
+    final _ThreadHistoryStore store =
+        _ThreadHistoryStore(<String, List<ChatMessage>>{
+      sideKey: <ChatMessage>[
+        ChatMessage(
+          messageId: "m1",
+          sessionId: sideKey,
+          role: "user",
+          text: "旁聊历史",
+          timestamp: DateTime(2026, 12, 16, 10),
+        ),
+      ],
+    });
+    final MobileChatController c = MobileChatController(
+        wsBaseUrl: "ws://127.0.0.1:1", historyStore: store);
+    addTearDown(c.dispose);
+
+    // 侧边栏列表到手即预取（生产路径由 MobileSidebar.onChatsLoaded 触发）。
+    await c.prefetchSideChatThreads(<String>[sideKey]);
+
+    final Future<bool> entering =
+        c.enterSideChat(sessionId: sideKey, hasHistory: true);
+    // 同步段切完线程立刻断言：首帧就是历史，且不进入「等历史」留白。
+    expect(
+      c.messages.map((ChatMessage m) => m.text),
+      contains("旁聊历史"),
+      reason: "预取过的旁聊首帧必须有内容",
+    );
+    expect(c.isActiveHistoryPending, isFalse);
+    await entering;
+  });
+
+  test("旁聊有历史但本地为空：加载期挂起空态问候，收口后恢复", () async {
+    final _GatedThreadHistoryStore store = _GatedThreadHistoryStore();
+    final MobileChatController c = MobileChatController(
+        wsBaseUrl: "ws://127.0.0.1:1", historyStore: store);
+    addTearDown(c.dispose);
+
+    final Future<bool> entering =
+        c.enterSideChat(sessionId: sideKey, hasHistory: true);
+    expect(c.isActiveHistoryPending, isTrue,
+        reason: "历史未落屏时不能让空态问候先上屏");
+    store.gate.complete();
+    await entering;
+    expect(c.isActiveHistoryPending, isFalse, reason: "加载收口后恢复正常空态");
   });
 }

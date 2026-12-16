@@ -16,10 +16,10 @@ test("意图先验：日程提醒", () => {
   assert.equal(intent.intent, "日程与提醒");
 });
 
-test("意图先验：语音播报与语音消息使用不同能力", () => {
+test("意图先验：语音输出统一走语音条能力", () => {
   const speak = resolveRetrievalIntent("用语音跟我说晚安", []);
   const message = resolveRetrievalIntent("发一条语音消息", []);
-  assert.equal(speak.primary_capability, "voice.speak");
+  assert.equal(speak.primary_capability, "voice.send_message");
   assert.equal(message.primary_capability, "voice.send_message");
 });
 

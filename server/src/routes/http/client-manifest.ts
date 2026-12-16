@@ -251,6 +251,16 @@ export function registerClientManifestRoutes(app: FastifyInstance): void {
       query.platform?.trim() || null,
       request.accessUserId ?? null,
     );
+    // 安装包地址只发给已登录账号（2026-12-15）：清单接口本身是公开面，脚本
+    // 一条 curl 就能换到签名直链，CDN URL 鉴权等于白设。匿名/仅设备标识的
+    // 请求只拿版本号——客户端对 url 为空的清单按「已最新」处理，登录后下一次
+    // 检查更新即恢复。MANIFEST_ANON_URL=1 可整体关掉这条（临时排障用）。
+    // 注意：wss 推送（internal-manifest-events）不走这里，在线客户端照常收到地址。
+    if (!request.accessUserId && process.env.MANIFEST_ANON_URL !== "1") {
+      manifest.url = "";
+      manifest.patches = {};
+      manifest.variants = {};
+    }
     return { ok: true, ...manifest };
   });
 }

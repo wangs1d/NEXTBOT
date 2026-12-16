@@ -1,8 +1,10 @@
 import "dart:async";
 import "dart:io";
-import "dart:typed_data";
 
+import "package:flutter/gestures.dart" show EagerGestureRecognizer;
 import "package:flutter/material.dart";
+import "package:flutter/services.dart";
+import "package:permission_handler/permission_handler.dart";
 import "../core/widgets/selected_builder.dart";
 
 import "../core/config/api_config.dart";
@@ -12,6 +14,7 @@ import "../core/models/notify_action.dart";
 import "../core/services/account_profile_api.dart";
 import "../core/services/agent_name_store.dart";
 import "../core/services/side_chat_api.dart";
+import "../core/services/voice_playback_queue.dart";
 import "../core/theme/app_typography.dart";
 import "../core/utils/agent_result_parser.dart";
 import "../core/vision/pick_gallery_vision.dart";
@@ -35,6 +38,7 @@ import "mobile_agent_home_page.dart";
 import "mobile_agent_status_badge.dart";
 import "mobile_attach_panel.dart";
 import "mobile_chat_controller.dart";
+import "mobile_voice_input.dart";
 import "mobile_theme.dart";
 import "mobile_top_agent_name.dart";
 import "mobile_top_entry_button.dart";
@@ -49,6 +53,13 @@ const double _kMobileDigitalHumanSize = 78;
 
 /// 思考状态条左缘距屏幕左缘的缩进：与消息气泡左缘（列表 padding 16）左对齐。
 const double _kAgentStatusInset = 16;
+
+/// 输入胶囊里三个图标（相机 / 键盘 / 加号）的统一视觉尺寸，2026-12-16 用户定稿
+/// 「所有组件大小一致」：三者都是 26×26 的绘制盒、同一笔画粗细。
+const double kComposerIconSize = 26;
+
+/// 三个图标的统一点击热区（视觉 26，热区 44，保证可点性）。
+const double kComposerTapSize = 44;
 
 /// 连接横幅的展示态（纯函数，便于单测锁死「首连不报断开」）。
 ///
@@ -73,7 +84,7 @@ String mobileComposerHint({
   required bool planFlowActive,
 }) {
   if (planFlowActive) return "继续说，可补充或调整规划…";
-  return "发消息…";
+  return "发消息或按住说话…";
 }
 
 /// 手机端对话主界面(白黑极简,跟随主题)。
@@ -125,6 +136,54 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 「+」附件面板是否展开（就地展开在输入框下方，输入框始终可见）。
   bool _attachOpen = false;
 
+  /// 输入模式（2026-12-16 用户定稿，对齐参考图）：false=打字，中间是输入框；
+  /// true=按住说话，中间换成「按住 说话」条。左侧按钮在两种模式间切换。
+  bool _voiceMode = false;
+
+  /// 手指是否还压在「按住 说话」上：起麦是异步的，松手可能早于开麦完成。
+  bool _voiceHolding = false;
+
+  /// 正在收音（松手/出错后归零）。
+  bool _voiceListening = false;
+
+  /// 边说边出的识别文本（气泡实时展示，松手后整句发出）。
+  /// 用 ValueNotifier 单独驱动字幕气泡：每来一版中间结果只重建气泡，不刷整页
+  /// （每次 partial 整页 setState 会边解码边掉帧，也白白和识别线程抢 CPU）。
+  final ValueNotifier<String> _voicePartial = ValueNotifier<String>("");
+
+  /// 已松手、正在等最后一段解码收尾（气泡/按住条提示「正在识别…」）。
+  bool _voiceFinalizing = false;
+
+  /// 上滑取消是否已触发（负向位移过阈值，松手时据此丢弃本次收音）。
+  bool _voiceCancelArmed = false;
+
+  /// 本次按住的纵向累计位移（负 = 上滑）。
+  double _voiceDragDy = 0;
+
+  /// 起麦握手中的异步任务（松手早于握手完成时用它对齐收尾）。
+  /// 值为 null 表示开麦成功，否则是开不了的具原因。
+  Future<String?>? _voiceStart;
+
+  /// 按住说话的识别器：端侧流式（sherpa-onnx Streaming Zipformer），
+  /// 独立实例，不与语音唤醒/旁白抢麦克风。
+  late final MobileVoiceInput _voiceInput = MobileVoiceInput(
+    onPartial: (String text) {
+      // 只刷新字幕气泡（监听 _voicePartial 的那一小块），不整页 setState。
+      if (mounted) _voicePartial.value = text;
+    },
+    onFinal: (String text) => unawaited(_commitVoiceText(text)),
+    onError: (String message) {
+      if (!mounted) return;
+      _voicePartial.value = "";
+      setState(() {
+        _voiceListening = false;
+        _voiceFinalizing = false;
+        _voiceCancelArmed = false;
+      });
+      _showComposerTip(message);
+    },
+  );
+
   /// 已发消息的气泡缩略图字节（messageId → 原图字节，仅内存态供展示）。
   final Map<String, List<Uint8List>> _sentImageBytes =
       <String, List<Uint8List>>{};
@@ -140,6 +199,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 相册首页缩略图，点「+」时九宫格直接出图、不再转圈。权限未授予时
     // 不弹系统弹窗，由面板/相册页按现状申请。
     unawaited(DeviceAlbumCache.instance.preloadQuiet());
+    // 端侧语音识别预热：把模型资源抄到磁盘 + 在后台 isolate 建识别器（约 160MB）。
+    // 放在首屏静默做，用户第一次按下「按住 说话」时不必再等。
+    if (Platform.isAndroid || Platform.isIOS) {
+      unawaited(_voiceInput.prepare().catchError((Object e) {
+        debugPrint("[voice-hold] 预热失败: $e");
+      }));
+    }
     // 空态问候的称呼（agent 对用户的称呼，画像事实 field=称呼）。
     // AccountProfileApi 进程内缓存，失败/无记录退化为不带称呼。
     unawaited(AccountProfileApi.resolveAppellation().then((String name) {
@@ -175,6 +241,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
     _input.dispose();
     _composerFocus.dispose();
     _scroll.dispose();
+    _voiceInput.dispose();
+    _voicePartial.dispose();
     // 仅当控制器是自建时才负责释放;外部注入的由根组件管理。
     if (widget.controller == null) {
       _controller.dispose();
@@ -418,7 +486,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
-  /// 输入框左侧相机直拍（2026-12-10 从「+」面板移出）：拉起系统相机拍一张，
+  /// 输入框左侧相机直拍（2026-12-16 移到右侧「+」左边）：拉起系统相机拍一张，
   /// 与面板选图同一条待发送预览链路——不直接发，配完文字再按发送。
   Future<void> _takePhotoDirect() async {
     _composerFocus.unfocus();
@@ -431,7 +499,118 @@ class _MobileChatPageState extends State<MobileChatPage> {
       }
       _canSend = _canSendNow();
     });
+    // 按住说话态不弹键盘，拍完仍停在语音条上。
+    if (!_voiceMode) FocusScope.of(context).requestFocus(_composerFocus);
+  }
+
+  /// 左侧按钮：打字 ⇄ 按住说话（参考图 01/02 的模式切换）。
+  void _toggleVoiceMode() {
+    if (_voiceMode) {
+      setState(() => _voiceMode = false);
+      FocusScope.of(context).requestFocus(_composerFocus);
+      return;
+    }
+    _composerFocus.unfocus();
+    _closeAttachPanel();
+    setState(() => _voiceMode = true);
+  }
+
+  /// 按下「按住 说话」：开麦（端侧离线识别），边说边出字。
+  Future<void> _beginVoiceHold() async {
+    if (_voiceListening) return;
+    _voiceHolding = true;
+    _voiceDragDy = 0;
+    final PermissionStatus mic = await Permission.microphone.request();
+    if (!mounted) return;
+    if (mic != PermissionStatus.granted) {
+      _voiceHolding = false;
+      _showComposerTip("需要麦克风权限才能说话");
+      return;
+    }
+    _voicePartial.value = "";
+    setState(() {
+      _voiceListening = true;
+      _voiceFinalizing = false;
+      _voiceCancelArmed = false;
+    });
+    unawaited(HapticFeedback.selectionClick());
+    final Future<String?> starting = _voiceInput.start();
+    _voiceStart = starting;
+    final String? failure = await starting;
+    _voiceStart = null;
+    if (!mounted) return;
+    if (failure != null) {
+      _voiceHolding = false;
+      setState(() => _voiceListening = false);
+      _showComposerTip(failure);
+      return;
+    }
+    // 起麦握手比手指慢：手已经松开就直接收尾，别让用户对着条子干等。
+    if (!_voiceHolding) unawaited(_voiceInput.stopAndFinalize());
+  }
+
+  /// 收音中手指上滑过阈值即进入「松开 取消」。
+  void _updateVoiceDrag(double dy) {
+    if (!_voiceListening) return;
+    _voiceDragDy += dy;
+    final bool armed = _voiceDragDy < -64;
+    if (armed != _voiceCancelArmed) {
+      setState(() => _voiceCancelArmed = armed);
+      if (armed) unawaited(HapticFeedback.lightImpact());
+    }
+  }
+
+  /// 松手：上滑取消则丢弃；否则出最终文本，直接作为一条消息发进对话。
+  Future<void> _endVoiceHold() async {
+    _voiceHolding = false;
+    if (!_voiceListening) return;
+    // 起麦握手还没回来就松手：等它起完再收尾，否则会空转一轮。
+    final Future<String?>? starting = _voiceStart;
+    if (starting != null) await starting;
+    if (!mounted) return;
+    if (_voiceCancelArmed) {
+      _voicePartial.value = "";
+      setState(() {
+        _voiceListening = false;
+        _voiceFinalizing = false;
+        _voiceCancelArmed = false;
+      });
+      await _voiceInput.cancel();
+      return;
+    }
+    // 松手先亮「正在识别…」：尾音收尾/积压排空那几百毫秒不再是无声干等。
+    setState(() => _voiceFinalizing = true);
+    await _voiceInput.stopAndFinalize();
+    if (mounted && _voiceFinalizing) {
+      setState(() => _voiceFinalizing = false);
+    }
+  }
+
+  /// 识别完成 → 直接发进对话（用户要求：说完就发，不再多点一次）。
+  Future<void> _commitVoiceText(String text) async {
+    final String spoken = text.trim();
+    if (!mounted) return;
+    _voicePartial.value = "";
+    setState(() {
+      _voiceListening = false;
+      _voiceFinalizing = false;
+      _voiceCancelArmed = false;
+    });
+    if (spoken.isEmpty) return;
+    _input.text = spoken;
+    _canSend = _canSendNow();
+    final bool sent = await _send();
+    if (!mounted || sent) return;
+    // 没发出去（上一步还在处理等）：切回打字态，让用户看见并保留这句话。
+    setState(() => _voiceMode = false);
     FocusScope.of(context).requestFocus(_composerFocus);
+  }
+
+  /// 贴输入框的短提示（语音识别/发送被挡住时的当场反馈）。
+  void _showComposerTip(String message) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+    );
   }
 
   /// 附件面板「打电话」：功能未开放，收起面板并给出提示。
@@ -452,12 +631,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
     });
   }
 
-  Future<void> _send() async {
+  /// 发一条消息。返回值 = 是否真的受理发出（按住说话用它决定要不要退回打字态）。
+  Future<bool> _send() async {
     final String text = _input.text;
     final List<VisionWireFrame>? frames = _pendingFrames.isEmpty
         ? null
         : List<VisionWireFrame>.of(_pendingFrames);
-    if (text.trim().isEmpty && frames == null) return;
+    if (text.trim().isEmpty && frames == null) return false;
     // 规划会话请求进行中：明确提示而不是静默吞掉（输入框内容保持不动）。
     if (_controller.planFlow?.busy == true) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -465,7 +645,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
             content: Text("上一步还在处理，请稍候再发"),
             duration: Duration(seconds: 2)),
       );
-      return;
+      return false;
     }
     final String? messageId = await _controller.send(
       text,
@@ -480,7 +660,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
               duration: Duration(seconds: 2)),
         );
       }
-      return;
+      return false;
     }
     _input.clear();
     if (frames != null) {
@@ -510,6 +690,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (_controller.isSideChatActive) {
       unawaited(_autoTitleSideChat());
     }
+    return true;
   }
 
   /// 旁聊标题按内容再定：用户开口后，用首条用户消息生成标题，
@@ -804,6 +985,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
 
   Widget _buildMessageList(BuildContext context, MobilePalette p) {
     final List<ChatMessage> messages = _controller.messages;
+    // 微信式未读语音连播：把本会话语音按时间正序喂给协调器（messages 本身即正序）。
+    VoicePlaybackQueue.instance.setQueue(VoicePlaybackItem.fromMessages(messages));
     // One index per list build, not one linear history scan per retained row.
     final Map<String, int> messageIndexes = <String, int>{};
     for (int i = 0; i < messages.length; i++) {
@@ -814,6 +997,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // lane 绑定挡住，这里只按当前线程是否在规划流中决定是否出卡。
     final bool showPlanFlow = planFlow != null;
     if (_controller.messages.isEmpty && !showPlanFlow) {
+      // 旁聊已知有历史、只是还没落屏：留白等历史，绝不让空态问候先闪一下
+      // （2026-12-16：刚进旁聊先显示问候再被历史顶掉）。
+      if (_controller.isActiveHistoryPending) return const SizedBox.shrink();
       return _buildEmpty(p);
     }
     // 开场介绍（首启引导的两泡问候）还没有用户回复时，列表按顶部对齐：
@@ -941,6 +1127,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
             child: VoiceMessageBubble(
               mediaUrl: audio.url,
               isMe: isUser,
+              messageId: m.messageId,
               durationMs: audio.durationMs ?? m.durationMs ?? 0,
               waveform: audio.waveform ?? m.waveform,
               transcript: (audio.transcript?.isNotEmpty == true
@@ -1885,8 +2072,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 输入卡（2026-11-07 定稿·放大版）：通栏 52px 玻璃胶囊，左右各 10px 边距，
-  /// 停在玻璃底栏上方；左「+」选图，右侧发送。
+  /// 输入卡（2026-12-16 用户定稿，对齐参考图 01/02）：
+  /// 通栏 52px 玻璃胶囊，左右各 10px 边距，停在玻璃底栏上方。
+  ///
+  /// 布局：`[拍照] [输入框 或 按住说话] [语音/键盘] [+]`——
+  /// 最左是相机直拍，语音/键盘模式切换钮在「+」左边；
+  /// 中间在语音模式下换成「按住 说话」条，说完直接发进对话。
   Widget _buildInputBar(BuildContext context, MobilePalette p) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     return Container(
@@ -1931,6 +2122,21 @@ class _MobileChatPageState extends State<MobileChatPage> {
               padding: const EdgeInsets.fromLTRB(4, 0, 4, 0),
               child: _buildPendingStrip(p),
             ),
+          // 收音中的实时字幕气泡：中间结果只重建这一小块（ValueListenableBuilder），
+          // 不整页 setState，避免边解码边掉帧。
+          if (_voiceMode)
+            ValueListenableBuilder<String>(
+              valueListenable: _voicePartial,
+              builder: (BuildContext context, String partial, Widget? _) {
+                if (!_voiceListening && partial.isEmpty) {
+                  return const SizedBox.shrink();
+                }
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+                  child: _buildVoiceOverlay(p, dark: dark),
+                );
+              },
+            ),
           Container(
             constraints: const BoxConstraints(minHeight: 52),
             padding: const EdgeInsets.only(left: 6, right: 6),
@@ -1960,36 +2166,41 @@ class _MobileChatPageState extends State<MobileChatPage> {
               children: <Widget>[
                 _buildCameraButton(p),
                 Expanded(
-                  child: TextField(
-                    controller: _input,
-                    focusNode: _composerFocus,
-                    textInputAction: TextInputAction.send,
-                    minLines: 1,
-                    maxLines: 4,
-                    onTap: _closeAttachPanel,
-                    onSubmitted: (_) => _send(),
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 14,
-                      height: AppTypography.uiLineHeight,
-                    ),
-                    decoration: InputDecoration(
-                      border: InputBorder.none,
-                      isCollapsed: true,
-                      hintText: mobileComposerHint(
-                        planFlowActive: _controller.isPlanFlowActive,
-                      ),
-                      hintStyle: TextStyle(
-                        color: Theme.of(context).brightness == Brightness.dark
-                            ? const Color(0xFF8C8C8C)
-                            : p.textMuted,
-                        fontSize: 13.5,
-                      ),
-                      // 文案两侧留呼吸距离：左与相机钮、右与发送/「+」钮。
-                      contentPadding: const EdgeInsets.fromLTRB(10, 13, 4, 13),
-                    ),
-                  ),
+                  child: _voiceMode
+                      ? _buildHoldToTalkBar(p, dark: dark)
+                      : TextField(
+                          controller: _input,
+                          focusNode: _composerFocus,
+                          textInputAction: TextInputAction.send,
+                          minLines: 1,
+                          maxLines: 4,
+                          onTap: _closeAttachPanel,
+                          onSubmitted: (_) => _send(),
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 14,
+                            height: AppTypography.uiLineHeight,
+                          ),
+                          decoration: InputDecoration(
+                            border: InputBorder.none,
+                            isCollapsed: true,
+                            hintText: mobileComposerHint(
+                              planFlowActive: _controller.isPlanFlowActive,
+                            ),
+                            hintStyle: TextStyle(
+                              color:
+                                  Theme.of(context).brightness == Brightness.dark
+                                      ? const Color(0xFF8C8C8C)
+                                      : p.textMuted,
+                              fontSize: 13.5,
+                            ),
+                            // 文案两侧留呼吸距离：左与拍照钮、右与模式钮。
+                            contentPadding:
+                                const EdgeInsets.fromLTRB(10, 13, 4, 13),
+                          ),
+                        ),
                 ),
+                _buildVoiceModeButton(p, dark: dark),
                 _buildComposerRightSlot(p),
               ],
             ),
@@ -1999,32 +2210,150 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 输入卡左侧相机直拍按钮（2026-12-10 对齐参考图布局）：拍照从「+」面板
-  /// 移出常驻最左，「+」移到最右。点击直接拉起系统相机，进待发送预览条。
+  /// 输入卡「+」左边的模式切换钮（2026-12-16 用户定稿，图标与参考图一致）：
+  /// 打字态是「圆圈 + 圆点 + 两道声波」的语音符号；说话态是圆圈键盘。
+  /// 三个图标（相机/键盘/加号）视觉尺寸统一为 [kComposerIconSize]。
+  Widget _buildVoiceModeButton(MobilePalette p, {required bool dark}) {
+    final Color color = dark ? const Color(0xFFE8E8E8) : const Color(0xFF111111);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _toggleVoiceMode,
+      child: SizedBox(
+        width: kComposerTapSize,
+        height: kComposerTapSize,
+        child: Center(
+          child: _voiceMode
+              ? _ComposerKeyboardIcon(color: color, size: kComposerIconSize)
+              : _ComposerVoiceIcon(color: color, size: kComposerIconSize),
+        ),
+      ),
+    );
+  }
+
+  /// 「按住 说话」条：按下即开麦，松手出结果直接发；按住后上滑过阈值取消。
+  /// 用 [Listener] 而不是 GestureDetector：长按手势要等竞技场裁决，
+  /// 会和消息区/滚动的指针手势抢，按下去会慢半拍。
+  Widget _buildHoldToTalkBar(MobilePalette p, {required bool dark}) {
+    final bool live = _voiceListening;
+    final bool cancel = _voiceCancelArmed;
+    final Color textColor = live
+        ? (cancel
+            ? const Color(0xFFFF6B6B)
+            : (dark ? Colors.white : p.textPrimary))
+        : (dark ? const Color(0xFFCFCFCF) : p.textSecondary);
+    // 按下时用 EagerGestureRecognizer 抢占手势竞技场：否则手指轻微左右
+    // 晃动会被外层整屏横向拖动（mobile_home 的抽屉手势）抢走，页面跟着
+    // 左右平移、稍大一点就划出侧边栏（2026-12-16 用户反馈）。Listener 只收
+    // 原始指针事件，不进竞技场，挡不住外层横向识别器。
+    return RawGestureDetector(
+      behavior: HitTestBehavior.opaque,
+      gestures: <Type, GestureRecognizerFactory>{
+        EagerGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+          EagerGestureRecognizer.new,
+          (EagerGestureRecognizer instance) {},
+        ),
+      },
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) => unawaited(_beginVoiceHold()),
+        onPointerMove: (event) => _updateVoiceDrag(event.delta.dy),
+        onPointerUp: (_) => unawaited(_endVoiceHold()),
+        onPointerCancel: (_) => unawaited(_endVoiceHold()),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 40,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: live
+                ? (dark
+                    ? Colors.white.withValues(alpha: 0.10)
+                    : p.innerFieldBackground)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Text(
+            live
+                ? (cancel
+                    ? "松开 取消"
+                    : (_voiceFinalizing ? "正在识别…" : "松开 发送"))
+                : "按住 说话",
+            style: TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 2,
+              color: textColor,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 实时字幕气泡：贴输入胶囊上方，显示说到一半的识别结果与操作提示。
+  Widget _buildVoiceOverlay(MobilePalette p, {required bool dark}) {
+    final String spoken = _voicePartial.value.trim();
+    final bool cancel = _voiceCancelArmed;
+    final bool finalizing = _voiceFinalizing;
+    final Color fg = dark ? const Color(0xFFE8E8E8) : p.textPrimary;
+    final Color hintColor = cancel
+        ? const Color(0xFFFF6B6B)
+        : (dark ? const Color(0xFF8C8C8C) : p.textMuted);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(13, 10, 13, 9),
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF1C1C1C) : p.innerFieldBackground,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: cancel
+              ? const Color(0xFFFF6B6B).withValues(alpha: 0.55)
+              : (dark
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : p.divider.withValues(alpha: 0.8)),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            spoken.isEmpty
+                ? (finalizing ? "马上就好…" : "在听你说…")
+                : spoken,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13.5, height: 1.45, color: fg),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            finalizing
+                ? "正在整理文字…"
+                : (cancel ? "松开 取消" : "松开 发送 · 上滑取消"),
+            style: TextStyle(fontSize: 11, color: hintColor),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 输入卡最左的相机直拍按钮（2026-12-16 用户定稿，回到最左）：
+  /// 点击直接拉起系统相机，进待发送预览条。
   Widget _buildCameraButton(MobilePalette p) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _takePhotoDirect,
-      child: Container(
-        width: 40,
-        height: 40,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: Theme.of(context).brightness == Brightness.dark
-              ? Colors.white.withValues(alpha: 0.07)
-              : p.surface.withValues(alpha: 0.55),
-          border: Border.all(
+      child: SizedBox(
+        width: kComposerTapSize,
+        height: kComposerTapSize,
+        child: Center(
+          child: _ComposerCameraIcon(
+            // 参考图里相机是无底色线框图标，与键盘/加号同尺寸、同笔画粗细。
             color: Theme.of(context).brightness == Brightness.dark
-                ? Colors.white.withValues(alpha: 0.07)
-                : p.divider.withValues(alpha: 0.6),
+                ? const Color(0xFFE8E8E8)
+                : const Color(0xFF111111),
+            size: kComposerIconSize,
           ),
-        ),
-        child: Icon(
-          Icons.photo_camera_outlined,
-          size: 19,
-          color: Theme.of(context).brightness == Brightness.dark
-              ? const Color(0xFFB9BCC5)
-              : p.textSecondary,
         ),
       ),
     );
@@ -2037,24 +2366,15 @@ class _MobileChatPageState extends State<MobileChatPage> {
       key: key,
       behavior: HitTestBehavior.opaque,
       onTap: _toggleAttachPanel,
-      child: Container(
-        width: 40,
-        height: 40,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: dark
-              ? Colors.white.withValues(alpha: 0.07)
-              : p.surface.withValues(alpha: 0.55),
-          border: Border.all(
-            color: dark
-                ? Colors.white.withValues(alpha: 0.07)
-                : p.divider.withValues(alpha: 0.6),
+      child: SizedBox(
+        width: kComposerTapSize,
+        height: kComposerTapSize,
+        child: Center(
+          child: _ComposerPlusIcon(
+            // 参考图是「粗圆圈 + 加号」，与键盘圆同直径、同笔画。
+            color: dark ? const Color(0xFFE8E8E8) : const Color(0xFF111111),
+            size: kComposerIconSize,
           ),
-        ),
-        child: Icon(
-          Icons.add_rounded,
-          size: 19,
-          color: dark ? const Color(0xFFB9BCC5) : p.textSecondary,
         ),
       ),
     );
@@ -2445,4 +2765,234 @@ class _AssistantBody extends StatelessWidget {
       ],
     );
   }
+}
+
+/// 输入胶囊三个图标的统一笔画宽度（26px 绘制盒下与参考图一致）。
+const double _kComposerStroke = 2.2;
+
+/// 参考图 01 左侧「语音」图标：圆形边框 + 圆点 + 两道右开口声波弧。
+class _ComposerVoiceIcon extends StatelessWidget {
+  const _ComposerVoiceIcon({required this.color, required this.size});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _ComposerVoicePainter(color)),
+    );
+  }
+}
+
+class _ComposerVoicePainter extends CustomPainter {
+  const _ComposerVoicePainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = size.center(Offset.zero);
+    final double radius = size.width / 2 - _kComposerStroke / 2;
+    final Paint stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _kComposerStroke
+      ..strokeCap = StrokeCap.round
+      ..color = color;
+    canvas.drawCircle(center, radius, stroke);
+
+    // 声波整体落在圆心偏左，给两道右开口弧留出空间。
+    final Offset dotCenter = Offset(center.dx - radius * 0.34, center.dy);
+    canvas.drawCircle(dotCenter, radius * 0.15, Paint()..color = color);
+    for (final double scale in <double>[0.40, 0.72]) {
+      canvas.drawArc(
+        Rect.fromCircle(center: dotCenter, radius: radius * scale),
+        -0.78,
+        1.56,
+        false,
+        stroke,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ComposerVoicePainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+/// 参考图 02 右侧「键盘」图标：圆圈里 3×2 小方键 + 底部空格条。
+class _ComposerKeyboardIcon extends StatelessWidget {
+  const _ComposerKeyboardIcon({required this.color, required this.size});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _ComposerKeyboardPainter(color)),
+    );
+  }
+}
+
+class _ComposerKeyboardPainter extends CustomPainter {
+  const _ComposerKeyboardPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = size.center(Offset.zero);
+    final double radius = size.width / 2 - _kComposerStroke / 2;
+    final Paint stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _kComposerStroke
+      ..color = color;
+    final Paint fill = Paint()..color = color;
+    canvas.drawCircle(center, radius, stroke);
+
+    final double key = size.width * 0.085;
+    for (final double dy in <double>[-0.22, 0.02]) {
+      for (final double dx in <double>[-0.24, 0, 0.24]) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(
+              center: Offset(
+                center.dx + size.width * dx,
+                center.dy + size.height * dy,
+              ),
+              width: key,
+              height: key,
+            ),
+            const Radius.circular(0.6),
+          ),
+          fill,
+        );
+      }
+    }
+    // 底部空格条
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: Offset(center.dx, center.dy + size.height * 0.28),
+          width: size.width * 0.34,
+          height: key * 0.85,
+        ),
+        const Radius.circular(0.6),
+      ),
+      fill,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ComposerKeyboardPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+/// 参考图左侧「相机」图标：圆角机身 + 镜头圈 + 顶部小凸起，粗线框无底色。
+class _ComposerCameraIcon extends StatelessWidget {
+  const _ComposerCameraIcon({required this.color, required this.size});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _ComposerCameraPainter(color)),
+    );
+  }
+}
+
+class _ComposerCameraPainter extends CustomPainter {
+  const _ComposerCameraPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _kComposerStroke
+      ..strokeJoin = StrokeJoin.round
+      ..strokeCap = StrokeCap.round
+      ..color = color;
+
+    final Rect body = Rect.fromLTWH(
+      size.width * 0.02,
+      size.height * 0.24,
+      size.width * 0.96,
+      size.height * 0.64,
+    );
+    // 顶部凸起（参考图里偏左，做成梯形肩部）
+    final Path bump = Path()
+      ..moveTo(size.width * 0.24, body.top)
+      ..lineTo(size.width * 0.30, size.height * 0.13)
+      ..lineTo(size.width * 0.50, size.height * 0.13)
+      ..lineTo(size.width * 0.55, body.top);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(body, Radius.circular(size.width * 0.18)),
+      stroke,
+    );
+    canvas.drawPath(bump, stroke);
+    canvas.drawCircle(
+      body.center,
+      size.width * 0.17,
+      stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ComposerCameraPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+/// 参考图右侧「+」图标：粗圆圈 + 十字。
+class _ComposerPlusIcon extends StatelessWidget {
+  const _ComposerPlusIcon({required this.color, required this.size});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(painter: _ComposerPlusPainter(color)),
+    );
+  }
+}
+
+class _ComposerPlusPainter extends CustomPainter {
+  const _ComposerPlusPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = size.center(Offset.zero);
+    final double radius = size.width / 2 - _kComposerStroke / 2;
+    final Paint stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _kComposerStroke
+      ..strokeCap = StrokeCap.round
+      ..color = color;
+    canvas.drawCircle(center, radius, stroke);
+    final double arm = radius * 0.52;
+    canvas.drawLine(Offset(center.dx - arm, center.dy),
+        Offset(center.dx + arm, center.dy), stroke);
+    canvas.drawLine(Offset(center.dx, center.dy - arm),
+        Offset(center.dx, center.dy + arm), stroke);
+  }
+
+  @override
+  bool shouldRepaint(covariant _ComposerPlusPainter oldDelegate) =>
+      oldDelegate.color != color;
 }

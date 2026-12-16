@@ -1,27 +1,25 @@
 import "dart:async";
-import "dart:math" as math;
 
 import "package:flutter/material.dart";
 
 import "../../core/config/media_url.dart";
 import "../../core/services/tts_player.dart";
+import "../../core/services/voice_playback_queue.dart";
 
 /// 微信式可重播语音消息气泡（手机端 / 桌面端共用）。
 ///
-/// 设计要点：
-///   - 左侧（他人）/ 右侧（自己）布局，圆角气泡
-///   - 喇叭 icon + 声波条（waveform 数组画高度）+ 时长文字「23″」
-///   - 整泡可点（含喇叭图标）：播放 / 暂停；加载中显示转圈，失败提示并展开文字兜底
-///   - 播放中接入真实进度：声波条按已播比例点亮，右侧显示「当前秒/总秒」
-///     （如 `3″/12″`），并用播放器实测时长校正服务端时长
-///   - 转写文字：气泡下方常显「转文字」按钮（展开后变「收起」）；
-///     长按（手机）/ 右键（电脑）仍保留菜单「转文字 / 删除」
-///   - 无 waveform 时按 mediaUrl 生成稳定的差异化占位波形（各条语音不同）
+/// 设计要点（对齐微信语音条）：
+///   - 左侧（他人）/ 右侧（自己）布局，紧凑圆角气泡，宽度随时长自然伸缩
+///   - 喇叭 icon + 时长文字「23″」，不铺长声波条（此前 16 根声波条把气泡拉得又长又怪）
+///   - 整泡可点：播放 / 暂停；加载中显示转圈，失败提示并自动展开文字兜底
+///   - 转写文字不常显按钮：长按（手机）/ 右键（电脑）菜单里点「转文字」展开 / 收起
+///   - 播放中接入真实进度：用播放器实测时长校正服务端时长
 class VoiceMessageBubble extends StatefulWidget {
   const VoiceMessageBubble({
     super.key,
     required this.mediaUrl,
     required this.isMe,
+    this.messageId,
     this.durationMs = 0,
     this.waveform,
     this.transcript,
@@ -35,13 +33,17 @@ class VoiceMessageBubble extends StatefulWidget {
   /// 是否为自己发的消息（影响左右布局与配色）。
   final bool isMe;
 
+  /// 消息 id：连播协调器据此在语音队列里定位本条。传了才启用「未读连播」；
+  /// 不传（如单测里的裸气泡）时退化为点一条播一条、红点走 [isRead] 静态值。
+  final String? messageId;
+
   /// 音频时长（毫秒）。
   final int durationMs;
 
   /// 波形数据（0.0-1.0），可空（空时按 mediaUrl 生成差异化占位）。
   final List<double>? waveform;
 
-  /// 转写文本备份：默认收起，点「转文字」或菜单「转文字」展开。
+  /// 转写文本备份：默认收起，长按/右键菜单「转文字」展开。
   final String? transcript;
 
   /// 是否已读（未读时喇叭图标右上角显示小红点）。
@@ -55,13 +57,13 @@ class VoiceMessageBubble extends StatefulWidget {
   State<VoiceMessageBubble> createState() => _VoiceMessageBubbleState();
 }
 
-class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _pulseController;
-
-  /// 本气泡的播放归属标识：传给 TtsPlayer.playFromUrl(owner:)，
-  /// 状态/进度广播回传后据此判断「当前播放者是不是我」。
-  final Object _playOwner = Object();
+class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
+  /// 播放归属标识：连播模式下统一从协调器按 messageId 取（这样协调器续播
+  /// 下一条时，对应气泡能认出「现在是我」）；裸气泡（无 messageId）仍自带 token。
+  Object get _playOwner => widget.messageId == null
+      ? _fallbackOwner
+      : VoicePlaybackQueue.instance.ownerFor(widget.messageId!);
+  final Object _fallbackOwner = Object();
 
   StreamSubscription<TtsPlaybackState>? _stateSub;
   StreamSubscription<TtsPlaybackProgress>? _progressSub;
@@ -74,7 +76,6 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
   bool _loadFailed = false;
   bool _transcriptExpanded = false;
   bool _removedLocally = false;
-  Duration _position = Duration.zero;
 
   /// 播放器实测时长（拿到后优先于服务端 durationMs）。
   Duration? _playerDuration;
@@ -87,12 +88,10 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
   @override
   void initState() {
     super.initState();
-    _pulseController = AnimationController(
-      duration: const Duration(milliseconds: 650),
-      vsync: this,
-    );
     _stateSub = TtsPlayer.instance.onPlaybackState.listen(_onPlaybackState);
     _progressSub = TtsPlayer.instance.onProgress.listen(_onPlaybackProgress);
+    // 已读状态变化（本条播完标已读、或外部标已读）→ 刷新喇叭红点。
+    VoicePlaybackQueue.instance.changes.addListener(_onReadStateChanged);
   }
 
   @override
@@ -100,16 +99,26 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
     _closeMenu();
     _stateSub?.cancel();
     _progressSub?.cancel();
-    _pulseController.dispose();
+    VoicePlaybackQueue.instance.changes.removeListener(_onReadStateChanged);
     super.dispose();
   }
 
+  void _onReadStateChanged() {
+    if (!mounted) return;
+    // 只有本条消息Id对应的已读态变化才需要重绘；revision 是全局自增，
+    // 这里无条件 setState 成本极低（气泡数量有限），换取实现简单可靠。
+    setState(() {});
+  }
+
+  /// 本条是否已读：有 messageId 时以协调器持久化状态为准，否则用静态入参。
+  bool get _effectiveIsRead => widget.messageId == null
+      ? widget.isRead
+      : VoicePlaybackQueue.instance.isRead(widget.messageId!);
+
   void _resetPlayback() {
     _activeSeq = null;
-    _position = Duration.zero;
     _playerDuration = null;
     _loading = false;
-    _pulseController.stop();
   }
 
   void _onPlaybackState(TtsPlaybackState state) {
@@ -117,13 +126,9 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
     if (state.playing && identical(state.owner, _playOwner)) {
       setState(() {
         _activeSeq = state.seq;
-        _position = state.position;
         _loading = false;
         _loadFailed = false;
       });
-      if (!_pulseController.isAnimating) {
-        _pulseController.repeat(reverse: true);
-      }
       return;
     }
     // 其他播放者开播 / 当前播放停止 / 被新播放顶替：本气泡都不是播放者
@@ -140,7 +145,6 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
     if (progress.seq != null && progress.seq != active) return;
     if (progress.owner != null && !identical(progress.owner, _playOwner)) return;
     setState(() {
-      _position = progress.position;
       final Duration? d = progress.duration;
       if (d != null && d > Duration.zero) {
         _playerDuration = d;
@@ -150,6 +154,49 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
 
   Future<void> _togglePlay() async {
     if (_loading) return;
+
+    // 连播模式（两端真实消息）：交给协调器。它负责「未读→连播后续未读、
+    // 已读→单条、再点正在播的那条→暂停」，并统一分配 owner。
+    if (widget.messageId != null) {
+      if (_isPlaying) {
+        // 暂停由协调器统一处理（含取消连播游标），本地态随播放停止广播复位。
+        setState(_resetPlayback);
+      } else {
+        setState(() {
+          _loading = true;
+          _loadFailed = false;
+          _playerDuration = null;
+        });
+      }
+      final bool started =
+          await VoicePlaybackQueue.instance.toggle(widget.messageId!);
+      if (!mounted) return;
+      if (_isPlaying) {
+        // 开播成功（状态广播可能早于 future 返回）：补齐本地态，去掉加载圈。
+        setState(() {
+          _activeSeq = TtsPlayer.instance.currentSeq;
+          _loading = false;
+          _loadFailed = false;
+        });
+        return;
+      }
+      if (_loading || !started) {
+        // 失败或点到暂停：清掉加载态；started=false 且非暂停时给失败提示。
+        final bool wasLoading = _loading;
+        setState(() {
+          _loading = false;
+          _activeSeq = null;
+          if (wasLoading && !started) {
+            _loadFailed = true;
+            if (_hasTranscript) _transcriptExpanded = true;
+          }
+        });
+        if (wasLoading && !started) _toast("语音播放失败，请稍后重试");
+      }
+      return;
+    }
+
+    // 裸气泡兜底（单测 / 未接消息Id的场景）：点一条播一条。
     if (_isPlaying) {
       setState(_resetPlayback);
       await TtsPlayer.instance.stop();
@@ -159,7 +206,6 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
     setState(() {
       _loading = true;
       _loadFailed = false;
-      _position = Duration.zero;
       _playerDuration = null;
     });
 
@@ -185,9 +231,6 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
         _activeSeq = TtsPlayer.instance.currentSeq;
         _loading = false;
       });
-      if (!_pulseController.isAnimating) {
-        _pulseController.repeat(reverse: true);
-      }
     }
   }
 
@@ -267,18 +310,10 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
             ? _playerDuration!.inMilliseconds
             : widget.durationMs;
     final int totalSeconds = (effectiveMs / 1000).round().clamp(1, 599);
-    final double progress = effectiveMs > 0
-        ? (_position.inMilliseconds / effectiveMs).clamp(0.0, 1.0)
-        : 0.0;
-    final int elapsedSeconds = effectiveMs > 0
-        ? (_position.inMilliseconds / 1000).floor().clamp(0, totalSeconds)
-        : 0;
-    final String durationText =
-        _isPlaying ? "$elapsedSeconds″/$totalSeconds″" : "$totalSeconds″";
-
-    final List<double> wave = widget.waveform ?? _defaultWaveform();
-    final int waveCount = wave.length.clamp(3, 32);
-    final List<double> bars = wave.take(waveCount).toList();
+    // 微信式语音条：只显示总时长（播放中不切成「3″/12″」导致宽度跳动）。
+    final String durationText = "$totalSeconds″";
+    // 气泡宽度随时长自然伸缩（1s 短泡 → 长语音更宽），不再被声波条撑长。
+    final double bubbleWidth = (76 + totalSeconds * 3.2).clamp(76.0, 196.0);
 
     final bool showTranscript = _hasTranscript && _transcriptExpanded;
 
@@ -289,7 +324,7 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
           maxWidth: MediaQuery.of(context).size.width * 0.7,
         ),
         margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.only(
@@ -309,63 +344,29 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
             crossAxisAlignment: isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // 喇叭 icon（左侧/右侧根据 isMe 翻转）
-                  if (!isMe) _buildSpeakerIcon(fg),
-                  if (!isMe) const SizedBox(width: 8),
-                  // 声波条（按播放进度点亮）
-                  _buildWaveform(bars, fg, progress),
-                  if (isMe) const SizedBox(width: 8),
-                  if (isMe) _buildSpeakerIcon(fg),
-                  const SizedBox(width: 8),
-                  // 时长：空闲显示总长；播放中显示 当前秒/总秒
-                  Text(
-                    durationText,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: fg,
-                      fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
-              ),
-              // 常显「转文字」按钮（展开后变「收起」）
-              if (_hasTranscript) ...[
-                const SizedBox(height: 2),
-                Align(
-                  alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _toggleTranscript,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _transcriptExpanded ? Icons.expand_less : Icons.notes,
-                            size: 14,
-                            color: fg.withValues(alpha: 0.75),
-                          ),
-                          const SizedBox(width: 3),
-                          Text(
-                            _transcriptExpanded ? "收起" : "转文字",
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: fg.withValues(alpha: 0.75),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
+              SizedBox(
+                width: bubbleWidth,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    if (!isMe) _buildSpeakerIcon(fg),
+                    // 时长始终显示总长（微信同款）
+                    Text(
+                      durationText,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: fg,
+                        fontFeatures: const <FontFeature>[
+                          FontFeature.tabularFigures(),
                         ],
                       ),
                     ),
-                  ),
+                    if (isMe) _buildSpeakerIcon(fg),
+                  ],
                 ),
-              ],
-              // 转写文字：展开时在气泡下方展示
+              ),
+              // 转写文字：不常显按钮，长按/右键菜单「转文字」展开后在气泡下方展示
               if (showTranscript) ...[
-                const SizedBox(height: 2),
+                const SizedBox(height: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   decoration: BoxDecoration(
@@ -391,10 +392,10 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
   Widget _buildSpeakerIcon(Color color) {
     final Widget icon = _loading
         ? SizedBox(
-            width: 22,
-            height: 22,
+            width: 20,
+            height: 20,
             child: Padding(
-              padding: const EdgeInsets.all(3),
+              padding: const EdgeInsets.all(2.5),
               child: CircularProgressIndicator(
                 strokeWidth: 2,
                 valueColor: AlwaysStoppedAnimation<Color>(color),
@@ -406,9 +407,9 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
                 ? Icons.error_outline
                 : (_isPlaying ? Icons.pause_circle_filled : Icons.graphic_eq),
             color: _loadFailed ? color.withValues(alpha: 0.75) : color,
-            size: 22,
+            size: 20,
           );
-    if (widget.isRead) return icon;
+    if (_effectiveIsRead) return icon;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -417,6 +418,7 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
           right: -2,
           top: -2,
           child: Container(
+            key: const ValueKey<String>("voice-unread-dot"),
             width: 7,
             height: 7,
             decoration: const BoxDecoration(
@@ -427,71 +429,6 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble>
         ),
       ],
     );
-  }
-
-  Widget _buildWaveform(List<double> wave, Color color, double progress) {
-    // 进度插值做 200ms 线性过渡，避免 onPositionChanged 跳步带来的台阶感；
-    // 当前播放位置的那根柱子随 _pulseController 轻微起伏，提示「正在播」。
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(end: progress),
-      duration: const Duration(milliseconds: 200),
-      curve: Curves.linear,
-      builder: (BuildContext context, double value, Widget? child) {
-        return AnimatedBuilder(
-          animation: _pulseController,
-          builder: (BuildContext context, Widget? _) {
-            final double playedCount = value * wave.length;
-            final int boundary = _isPlaying
-                ? playedCount.floor().clamp(0, wave.length - 1)
-                : -1;
-            final double pulse = _isPlaying ? _pulseController.value : 0;
-            return SizedBox(
-              height: 24,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: List<Widget>.generate(wave.length, (int i) {
-                  final double t = (playedCount - i).clamp(0.0, 1.0);
-                  // 未播段 0.5 透明度，已播段拉到 1.0
-                  final double alpha = 0.5 + 0.5 * t;
-                  double h = (wave[i] * 22).clamp(2.0, 24.0);
-                  if (i == boundary) {
-                    h = (h * (1 + 0.2 * pulse)).clamp(2.0, 24.0);
-                  }
-                  return Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 1),
-                    width: 3,
-                    height: h,
-                    decoration: BoxDecoration(
-                      color: color.withValues(alpha: alpha),
-                      borderRadius: BorderRadius.circular(1.5),
-                    ),
-                  );
-                }),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  List<double> _defaultWaveform() {
-    // 按 mediaUrl 生成稳定且互不相同的 16 段自然语音波形（中间高两端低）。
-    // 服务端不生成 waveform，此前所有气泡共用同一组占位、毫无区分度；
-    // 用消息路径（含 UUID）做种子后，同一条消息每次重建波形一致，不同消息不同。
-    int hash = 0x811c9dc5;
-    for (final int c in widget.mediaUrl.codeUnits) {
-      hash ^= c;
-      hash = (hash * 0x01000193) & 0x7fffffff;
-    }
-    final math.Random rng = math.Random(hash);
-    return List<double>.generate(16, (int i) {
-      final double center = 1 - ((i - 7.5).abs() / 8.0);
-      final double jitter = 0.55 + rng.nextDouble() * 0.45;
-      return (0.32 + center * 0.55 * jitter + rng.nextDouble() * 0.12)
-          .clamp(0.25, 1.0);
-    });
   }
 }
 
@@ -544,7 +481,7 @@ class _VoiceMenuOverlay extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: SizedBox(
-          width: menuWidth / 2,
+          width: (menuWidth - 1) / 2,
           height: menuHeight,
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,

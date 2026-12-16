@@ -116,10 +116,10 @@ const RULES: IntentRule[] = [
     confidence: 0.97,
   },
   {
-    intent: "语音播报",
-    pattern: /用语音|语音跟我说|对我说|念给我听|读给我听|播报/,
+    intent: "语音输出",
+    pattern: /用语音|语音跟我说|对我说|念给我听|读给我听|播报|背诵/,
     domains: { voice: 1 },
-    capabilities: { "voice.speak": 1 },
+    capabilities: { "voice.send_message": 1 },
     confidence: 0.96,
   },
   {

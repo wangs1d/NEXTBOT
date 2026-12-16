@@ -1,5 +1,5 @@
 import { stripSentencesAlreadySaid } from "../utils/text.js";
-import { DeliveryFormTracker } from "./delivery-form.js";
+import { DeliveryFormTracker, isStructuralTitleLine } from "./delivery-form.js";
 
 /** 分段推送的附加元数据：bubble="new" 表示开启一个新气泡（客户端新建一条消息），
  *  "continue" 表示追加到当前末气泡（残差/迟到段不开新泡）。 */
@@ -108,11 +108,13 @@ const FENCE_LINE_RE = /^[ \t]*(`{3,}|~{3,})/;
 /** ATX 标题行。 */
 const HEADING_LINE_RE = /^[ \t]*#{1,6}[ \t]/;
 
-/** 列表项行（- / * / • / 1. / 1)）。 */
-const LIST_ITEM_LINE_RE = /^[ \t]*(?:[-*•]|\d+[.)])[ \t]+\S/u;
+/** 列表项行（- / * / + / • / · / → / 1. / 1) / 1、 / （1） / 一、），与客户端渲染器口径一致。 */
+const LIST_ITEM_LINE_RE =
+  /^[ \t]*(?:[-*+•·→▸‣⁃◦▪▫]|\d+[.)、．]|[（(]\d+[)）]|[一二三四五六七八九十]+[、.．)）])[ \t]*\S/u;
 
 /** 列表行或其流式半截（"2"、"2."、"-"）：下一行还是它时不能切，防列表被切断。 */
-const LIST_LIKE_OR_PREFIX_RE = /^[ \t]*(?:(?:\d+[.)]?|[-*•])(?:[ \t]+\S|[ \t]*$))/u;
+const LIST_LIKE_OR_PREFIX_RE =
+  /^[ \t]*(?:(?:\d+[.)、．]?|[（(]\d+[)）]?|[-*+•·→▸‣⁃◦▪▫]|[一二三四五六七八九十]+[、.．)）]?)(?:[ \t]+\S|[ \t]*$))/u;
 
 /**
  * 切点合法性判定的结构状态：切点只允许落在「所有已开启结构都已闭合」的位置。
@@ -659,7 +661,8 @@ export class StreamSegmenter {
         }
         const prevLine = prevContentLine();
         // 标题与其后的正文/列表/表格同属一段文档单元：标题行后的换行永不切。
-        if (HEADING_LINE_RE.test(prevLine)) {
+        // 标题口径与交付形态裁决一致（ATX / 加粗独行 / emoji 短标题 / 「标题：」）。
+        if (HEADING_LINE_RE.test(prevLine) || isStructuralTitleLine(prevLine)) {
           lineStart = i + 1;
           continue;
         }

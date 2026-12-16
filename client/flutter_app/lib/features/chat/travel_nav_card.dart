@@ -11,6 +11,7 @@ import "package:webview_flutter/webview_flutter.dart";
 import "../../core/config/api_config.dart";
 import "../../core/config/media_url.dart";
 import "../../core/services/client_location_service.dart";
+import "../../core/services/nav_voice_service.dart";
 import "../../core/services/nb_http.dart";
 import "../../core/utils/agent_result_parser.dart";
 import "../../core/utils/coord_transform.dart";
@@ -19,7 +20,7 @@ import "ride_map_3d_view.dart";
 /// 导航卡（cardType: travel_nav，2026-12-15 用户定稿改版）。
 ///
 /// 形态对齐参考图（豆包/百度地图卡）：
-///   2D 高德路线图（起/终标签 + 到达时刻 + 绿色路线）
+///   3D 高德路线图（起/终标签 + 到达时刻 + 绿色路线）
 ///   → 出行方式 Tab（驾车 / 公共交通 / 骑行 / 步行）
 ///   → 「预估 X 分钟」+「HH:mm 抵达 · X 公里」
 ///   → 「路线详情」轻应用 + 「导航」底部弹窗（扫描本机地图 App + 轻应用导航）。
@@ -90,12 +91,21 @@ class TravelNavData {
     return null;
   }
 
+  /// 地名兜底（2026-12-16）：历史消息 / 工具入参里可能把坐标串当成了地名
+  /// （如「30.2500,120.1551」），卡面禁区是任何用户可见处都不出现经纬度——
+  /// 坐标只进地图与导航入参。命中即清空，由下方回落到「起点 / 目的地」。
+  static final RegExp _coordLike = RegExp(
+    r"^\s*-?\d{1,3}\.\d{3,}\s*[,，]\s*-?\d{1,3}\.\d{3,}\s*$",
+  );
+  static String _cleanName(String raw) =>
+      _coordLike.hasMatch(raw.trim()) ? "" : raw.trim();
+
   static ({double lat, double lng, String name})? _point(Object? raw) {
     if (raw is! Map) return null;
     final double? lat = _num(raw["latitude"]);
     final double? lng = _num(raw["longitude"]);
     if (lat == null || lng == null) return null;
-    return (lat: lat, lng: lng, name: raw["name"]?.toString() ?? "");
+    return (lat: lat, lng: lng, name: _cleanName(raw["name"]?.toString() ?? ""));
   }
 
   /// 解析卡片 travelNav；结构不完整返回 null（卡面回退通用列表卡）
@@ -176,7 +186,7 @@ String _kmText(double? km) {
   return km >= 100 ? km.toStringAsFixed(0) : km.toStringAsFixed(1);
 }
 
-/// 卡内 2D 预览折线抽稀（与手机导航页 thinNavPath 同口径）：长途中段一次能回
+/// 卡内预览折线抽稀（与手机导航页 thinNavPath 同口径）：长途中段一次能回
 /// 数千点（兴义→重庆 7653 点），全量 JSON 传进 WebView 再建折线会拖慢首帧与拖动；
 /// 等距抽到 ≤360 点（首尾必留），视觉仍贴合道路。
 List<({double lat, double lng})> _thinRoute(
@@ -424,7 +434,10 @@ class _TravelNavCardState extends State<TravelNavCard> {
     final bool transit = _mode == "transit";
     final _RouteVariant? v = _variant;
     final bool loading = _mode != "transit" && (v?.loading ?? false);
-    final bool blocked = loading || (v?.error != null);
+    // 只有「正在拉路网」时才短暂置灰：拉取失败只影响卡面数字，入口必须还能点
+    // ——轻应用 / 地图 App 打开后会自己再规划一次。原先 error 也置灰按钮，
+    // 真机表现就是「这张卡点都不能点」（2026-12-16 回归）。
+    final bool blocked = loading;
     final int? durationMin = transit ? null : v?.durationMin;
     final double? distanceKm = transit ? null : v?.distanceKm;
     final String eta = _clockAfter(durationMin);
@@ -604,7 +617,7 @@ class _TravelNavCardState extends State<TravelNavCard> {
     );
   }
 
-  /// 路线详情：进应用内轻应用（高德 2D 地图页，带完整路线与「开始导航」）。
+  /// 路线详情：进应用内轻应用（高德 3D 地图页，带完整路线与「开始导航」）。
   Future<void> _onRouteDetail() async {
     final TravelNavData nav = _navForMode();
     if (_mode == "transit" || (nav.navPlanId ?? "").isEmpty) {
@@ -691,7 +704,7 @@ class _TravelNavCardState extends State<TravelNavCard> {
   }
 }
 
-/// 2D 路线预览（RideMap3dView 同源引擎，mode=route，页面已切 2D）；不可用时给静态摘要。
+/// 3D 路线预览（RideMap3dView 同源引擎，mode=route，页面已切 3D）；不可用时给静态摘要。
 class _NavPreviewMap extends StatefulWidget {
   const _NavPreviewMap({
     required this.nav,
@@ -752,36 +765,29 @@ class _NavPreviewMapState extends State<_NavPreviewMap> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(Icons.trip_origin, size: 14, color: cs.primary),
-              const SizedBox(width: 6),
+              Icon(Icons.place_rounded, size: 22, color: cs.primary),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text(nav.fromName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12.5, color: cs.onSurface)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(nav.fromName,
+                        style: TextStyle(
+                            fontSize: 13, color: cs.onSurfaceVariant),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 3),
+                    Text(nav.toName,
+                        style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurface),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ],
+                ),
               ),
             ],
-          ),
-          Padding(
-            padding: const EdgeInsets.only(left: 6),
-            child: Icon(Icons.more_vert, size: 14, color: cs.outline),
-          ),
-          Row(
-            children: <Widget>[
-              Icon(Icons.place, size: 14, color: cs.error),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(nav.toName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12.5, color: cs.onSurface)),
-              ),
-            ],
-          ),
-          const Spacer(),
-          Text(
-            "地图未就绪，可用下方路线详情 / 导航",
-            style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
           ),
         ],
       ),
@@ -816,7 +822,7 @@ String _safeName(String raw) {
 
 String _fmtCoord(double v) => v.toStringAsFixed(6);
 
-/// 轻应用（服务端 2D 地图页）是否可用
+/// 轻应用（服务端 3D 地图页）是否可用
 bool get _lightSupported =>
     !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
@@ -1263,7 +1269,7 @@ class _NavAppSheetState extends State<_NavAppSheet> {
 
 // ══════════════════════════ 应用内轻应用页面 ══════════════════════════
 
-/// 应用内轻应用 WebView 页：承载服务端 2D 地图页
+/// 应用内轻应用 WebView 页：承载服务端 3D 地图页
 /// （路线详情 `?preview=1`、导航 `?navPlan=`）或高德 H5 公交方案。
 ///
 /// 真实导航：页面内的 GPS 由本页原生定位流经 `window.__navGPS` 注入（WebView 自带
@@ -1293,7 +1299,7 @@ class _TravelNavPage extends StatefulWidget {
   /// 页面关闭时归还会话（卡片拿回去继续预热预览页）
   final void Function(_LightWebSession? session)? onClosed;
 
-  /// 路线详情（轻应用）：2D 地图看完整路线，页内可点「开始导航」。
+  /// 路线详情（轻应用）：3D 地图看完整路线，页内可点「开始导航」。
   static Future<void> openPreview(
     BuildContext context, {
     required TravelNavData nav,
@@ -1431,6 +1437,17 @@ class _TravelNavPageState extends State<_TravelNavPage> {
         unawaited(_startGps());
       case "navEnd":
         unawaited(_stopGps());
+      // 页面 → 宿主的后台播报（2026-12-16）：Android System WebView 没有
+      // speechSynthesis，句子由宿主的系统 TTS 念（页面上不放语音控件）。
+      case "speak":
+        unawaited(_speak(msg["text"]?.toString() ?? ""));
+      // 页面「× 结束导航 / 到达收尾」= 退出这个全屏页（高德同款：不留在完成态）
+      case "close":
+        unawaited(NavVoiceService.stop());
+        if (mounted) {
+          final NavigatorState nav = Navigator.of(context);
+          if (nav.canPop()) nav.pop();
+        }
       case "error":
         if (!_visible && !_failed) {
           _watchdog?.cancel();
@@ -1440,6 +1457,13 @@ class _TravelNavPageState extends State<_TravelNavPage> {
           });
         }
     }
+  }
+
+  /// 播报一句（宿主系统 TTS；导航语音提醒由页面自算引导决定说什么）
+  Future<void> _speak(String text) async {
+    final String s = text.trim();
+    if (s.isEmpty) return;
+    await NavVoiceService.speak(s);
   }
 
   void _reveal() {
@@ -1523,6 +1547,7 @@ class _TravelNavPageState extends State<_TravelNavPage> {
   void dispose() {
     _watchdog?.cancel();
     unawaited(_stopGps());
+    unawaited(NavVoiceService.stop());
     final _LightWebSession? s = _s;
     if (s != null) {
       s.onEvent = null;

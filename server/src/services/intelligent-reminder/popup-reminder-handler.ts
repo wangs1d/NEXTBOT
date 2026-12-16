@@ -1,4 +1,5 @@
 import type { ReminderInstance, PopupReminderConfig } from "./types.js";
+import { getHistoryLanding } from "../../proactivity/history-landing.js";
 
 export interface PopupReminderHandlerDeps {
   sendToClient: (userId: string, payload: Record<string, unknown>) => Promise<void>;
@@ -25,8 +26,11 @@ export class PopupReminderHandler {
       return;
     }
 
+    const body = String(instance.config.message ?? instance.config.title ?? "").trim();
+    const messageId = `reminder-popup-${instance.config.id}-${instance.currentLevel}`;
     const payload = {
       type: "reminder_popup",
+      messageId,
       reminderId: instance.config.id,
       title: instance.config.title,
       message: instance.config.message,
@@ -40,6 +44,21 @@ export class PopupReminderHandler {
 
     try {
       await this.deps.sendToClient(userId, payload);
+      // 弹窗内容客户端会落成对话气泡：同步写 WAL（同一 messageId），历史回填不丢。
+      if (body) {
+        try {
+          getHistoryLanding().land({
+            actorId: userId,
+            messageId,
+            text: body,
+            source: "push_delivered",
+            kind: "reminder_popup",
+            threadId: userId,
+          });
+        } catch {
+          /* 留底失败不影响弹窗投递 */
+        }
+      }
       this.deps.logger?.info(`Popup reminder sent: ${instance.config.id}`);
 
       if (config.autoCloseAfterMs && config.autoCloseAfterMs > 0) {

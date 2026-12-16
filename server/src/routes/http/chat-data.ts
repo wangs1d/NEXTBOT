@@ -93,6 +93,14 @@ type ThreadHistoryItem = {
   bubbles?: Array<{ id: string; text: string }>;
   summaryCard?: Record<string, unknown>;
   pushedCards?: unknown[];
+  /** Agent 语音条（2026-12-16）：历史回填按同一 messageId 重建可重播语音气泡。 */
+  voiceMessage?: {
+    messageId: string;
+    mediaUrl: string;
+    durationMs: number;
+    transcript?: string;
+    provider?: string;
+  };
   blocks?: unknown[];
 };
 
@@ -356,13 +364,16 @@ export function registerChatDataRoutes(
             (Array.isArray(turn.bubbles) && turn.bubbles.length > 0) ||
             Boolean(turn.eveningDigest) ||
             Boolean(turn.summaryCard) ||
-            (Array.isArray(turn.pushedCards) && turn.pushedCards.length > 0);
+            (Array.isArray(turn.pushedCards) && turn.pushedCards.length > 0) ||
+            Boolean(turn.voiceMessage);
           if (hasAssistantPayload) {
             const assistantItem: HistoryItem = {
               role: "assistant",
-              text: turn.assistantText
-                ? capAssistantTextForHistory(turn.assistantText)
-                : "",
+              text: turn.voiceMessage
+                ? ""
+                : turn.assistantText
+                  ? capAssistantTextForHistory(turn.assistantText)
+                  : "",
               // 同轮 user/assistant 共享同一 ts（同一毫秒）会让客户端渲染层
               // 的不稳定排序随机翻序（回复冒到提问上面）——assistant 恒 +1ms
               // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）。
@@ -381,6 +392,13 @@ export function registerChatDataRoutes(
                   turn.eveningDigest || !turn.userText
                       ? turn.clientMessageId
                       : `assistant-${turn.clientMessageId}`;
+            }
+            // 语音条：id 与实时推送事件同源（payload.messageId），客户端按 id 去重。
+            if (turn.voiceMessage) {
+              assistantItem.voiceMessage = turn.voiceMessage;
+              if (turn.voiceMessage.messageId) {
+                assistantItem.messageId = turn.voiceMessage.messageId;
+              }
             }
             // 本轮媒体卡随行下发（2026-11-09）：客户端重装/换设备后回填历史
             // 才能重建照片气泡；URL 指向服务端转存资产，跨设备仍可加载。

@@ -55,8 +55,8 @@ export const TOOL_RECALL_GOLDEN: ToolRecallGoldenCase[] = [
   { id: "phone_notifications", query: "看一下手机上的通知", expected: ["phone.notifications"], forbidden: ["device"], group: "home_device_phone", topK: 3 },
   { id: "phone_camera", query: "用手机拍张照片", expected: ["phone.camera_capture"], forbidden: ["device"], group: "home_device_phone", topK: 3 },
 
-  { id: "voice_goodnight", query: "用语音跟我说晚安", expected: ["voice.speak"], forbidden: ["voice.send_message"], group: "communication_media_agent", topK: 3 },
-  { id: "voice_message", query: "发一条语音消息", expected: ["voice.send_message"], forbidden: ["voice.speak"], group: "communication_media_agent", topK: 3 },
+  { id: "voice_goodnight", query: "用语音跟我说晚安", expected: ["voice.send_message"], forbidden: [], group: "communication_media_agent", topK: 3 },
+  { id: "voice_message", query: "发一条语音消息", expected: ["voice.send_message"], forbidden: [], group: "communication_media_agent", topK: 3 },
   { id: "mail_recent", query: "最近有什么新邮件", expected: ["mail.recent"], forbidden: ["phone.notifications"], group: "communication_media_agent", topK: 3 },
   { id: "browser_sessions", query: "我有哪些浏览器登录态", expected: ["browser.session.list"], group: "communication_media_agent", topK: 3 },
   { id: "phone_sms", query: "给妈妈发条短信", expected: ["phone", "sms.send"], group: "communication_media_agent", topK: 3 },

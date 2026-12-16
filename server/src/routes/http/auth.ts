@@ -236,14 +236,25 @@ function accessCookieToken(cookieHeader: string | undefined): string | undefined
 export function registerAccessAuthHook(app: FastifyInstance, accessAuthService: AccessAuthService): void {
   app.addHook("onRequest", async (request, reply) => {
     const path = (request.url || "").split("?")[0];
-    if (isPublicAccessPath(path)) return;
-    if (isAdminSharedPath(path) && resolveAdminSession(request)) return;
     const query = (request.query ?? {}) as Record<string, unknown>;
     const queryToken = typeof query.token === "string" ? query.token : undefined;
     const token = AccessAuthService.extractToken({
       authorization: request.headers.authorization,
       queryToken,
     }) ?? accessCookieToken(request.headers.cookie) ?? null;
+    if (isPublicAccessPath(path)) {
+      // 公开面照样不拒绝任何人，但带了有效 token 时把归属解出来（2026-12-15）：
+      // /api/client/manifest 据此决定是否下发安装包地址——匿名/脚本拿到的
+      // 清单只有版本号，没有下载地址。只认 token 来源，自报身份一律不算。
+      if (token) {
+        const publicDecision = decideFromRequest(request, query, token, accessAuthService);
+        if (publicDecision.ok && publicDecision.source === "token") {
+          request.accessUserId = publicDecision.actorId;
+        }
+      }
+      return;
+    }
+    if (isAdminSharedPath(path) && resolveAdminSession(request)) return;
 
     const decision = decideFromRequest(request, query, token, accessAuthService);
     if (!decision.ok) {

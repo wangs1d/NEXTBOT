@@ -331,7 +331,8 @@
 
         <!-- 高德定位 SDK（2026-11-18）：key 由 gradle manifestPlaceholder 注入
              （android/amap.properties 的 amap.apiKey 或环境变量 AMAP_ANDROID_KEY）。
-             留空时插件直接返回 amap_key_missing，Dart 侧回退 geolocator。 -->
+             留空时插件直接返回 amap_key_missing，Dart 侧回退 geolocator。
+             地图/导航不在这里：卡片与导航页都是 WebView 里的高德 JS（服务端 Web key）。 -->
         <meta-data
             android:name="com.amap.api.v2.apikey"
             android:value="${amapApiKey}" />
@@ -364,6 +365,11 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE"/>
         </intent>
+        <!-- 语音识别（按住说话）可见性：Android 11+ 不声明本 intent，
+             SpeechRecognizer.isRecognitionAvailable 恒返回 false，
+             输入框边的「按住 说话」会永远报「没有可用的语音识别」（2026-12-16）。
+             2026-12-16 起输入框改走端侧 sherpa-onnx 离线识别，不再需要系统
+             识别服务，本声明随之删除（系统 ASR 链路已整体下线）。 -->
         <!-- 系统时钟 App 可见性：writeToSystemClock 先 resolveActivity 探测 SET_ALARM
              处理器，Android 11+ 不声明则探测恒 null、写入被静默跳过 -->
         <intent>

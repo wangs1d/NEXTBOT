@@ -424,4 +424,61 @@ void main() {
       expect(parsed.messages[1].text.contains("shopping_login"), isTrue);
     });
   });
+
+  group("parseServerHistoryMessages：语音条回填（2026-12-16）", () {
+    test("voiceMessage 还原为可重播语音气泡，messageId 与实时事件同源", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          <String, dynamic>{
+            "role": "assistant",
+            "text": "",
+            "ts": 1799900000000,
+            "messageId": "voice-msg-1",
+            "voiceMessage": <String, dynamic>{
+              "messageId": "voice-msg-1",
+              "mediaUrl": "/agent/voice/messages/actor-1/voice-msg-1.mp3",
+              "durationMs": 3200,
+              "transcript": "晚安，早点睡",
+            },
+          },
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.length, 1);
+      final ChatMessage m = parsed.messages.single;
+      expect(m.messageId, "voice-msg-1");
+      expect(m.contentType, "audio");
+      expect(m.text, "");
+      expect(m.durationMs, 3200);
+      expect(m.attachments, hasLength(1));
+      final MessageAttachment a = m.attachments.single;
+      expect(a.type, MessageAttachmentType.audio);
+      expect(a.url, "/agent/voice/messages/actor-1/voice-msg-1.mp3");
+      expect(a.durationMs, 3200);
+      expect(a.transcript, "晚安，早点睡");
+      expect(a.mimeType, "audio/mpeg");
+    });
+
+    test("语音条不叠重复文字泡：即使正文带 transcript 也只渲染语音气泡", () {
+      final ParsedServerHistory parsed = parseServerHistoryMessages(
+        raw: <dynamic>[
+          <String, dynamic>{
+            "role": "assistant",
+            "text": "晚安，早点睡",
+            "ts": 1799900000000,
+            "messageId": "voice-msg-2",
+            "voiceMessage": <String, dynamic>{
+              "messageId": "voice-msg-2",
+              "mediaUrl": "/agent/voice/messages/actor-1/voice-msg-2.mp3",
+              "durationMs": 1500,
+              "transcript": "晚安，早点睡",
+            },
+          },
+        ],
+        sessionKey: "actor-1",
+      );
+      expect(parsed.messages.single.contentType, "audio");
+      expect(parsed.messages.single.text, "");
+    });
+  });
 }

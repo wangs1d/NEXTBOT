@@ -141,6 +141,7 @@ import "core/services/media_playback_service.dart";
 import "core/services/mobile_push_service.dart";
 import "core/services/outgoing_call_launcher.dart";
 import "core/services/tts_player.dart";
+import "core/services/voice_playback_queue.dart";
 import "core/services/windows_titlebar_theme.dart";
 import "features/devices/devices_page.dart";
 import "features/settings/proactivity_tier_store.dart";
@@ -185,9 +186,9 @@ void main() async {
 
     // 手机端冷启动（对齐主流 StartupOutcome 模式，2026-11-21 定稿）：
     // 会话读盘回到 runApp 之前 await——这段等待期间系统原生 splash（纯
-    // #161616，与登录页/N 光扫同色）一直 hold 着，用户看到的不是「空白」，
+    // #000000，与启动纯黑过渡同色）一直 hold 着，用户看到的不是「空白」，
     // 而是 splash 无缝衔接到目标页。读盘完成后 main() 一次性决议 outcome，
-    // 首帧直接渲染目标页：已登录→主壳+N 光扫，未登录→登录页（不播动画）。
+    // 首帧直接渲染目标页：已登录→主壳+纯黑过渡，未登录→登录页（不播动画）。
     // 没有「先渲染登录页→后台再 setState 切主壳」的闪帧，也没有首帧二选一赌注。
     //   · InstallIdentity.applyBootChannel → 稳定设备 id
     //   · RemoteConfig.applyCached        → _remote* 地址覆盖
@@ -328,7 +329,7 @@ void main() async {
     }
     _writeCrashLog("[BOOT]", "stage 7: calling runApp", StackTrace.current);
     // 主流模式：首帧前一次性决议 typed outcome，runApp 首帧直接渲染目标页。
-    // 已登录 → authenticated → 主壳 + N 光扫；未登录 → unauthenticated → 登录页。
+    // 已登录 → authenticated → 主壳 + 启动纯黑过渡；未登录 → unauthenticated → 登录页。
     // 两种门禁首帧一次成型，没有后台 setState 重挂造成的闪帧。
     // 决议出的身份同步写进 runtimeUserId，保证首帧业务请求带对身份。
     final String? bootIdentity = bootMobile ? _resolveBootIdentity() : null;
@@ -385,7 +386,7 @@ Future<void> _warmMobileBootServices() async {
   // 直接把图抠完再放行 runApp——进主壳第一帧显示的就是抠好的透明头像，
   // 不会先露白底，也不用等抠图。
   //
-  // 超时是硬上限：算不完不阻塞进主壳（后台继续算），用户登录/看 N 光扫
+  // 超时是硬上限：算不完不阻塞进主壳（后台继续算），用户登录/看 启动纯黑过渡
   // 的那几秒足够补完。
   try {
     await DigitalHumanLocalMatte.preload()
@@ -475,7 +476,7 @@ String? _bubbleTraceOf(String messageId) {
 /// main() 在首帧前一次性决议，runApp 首帧直接按 outcome 渲染目标页，
 /// 杜绝「先渲染登录页 → 后台读完 setState 切主壳」的闪帧。
 enum StartupOutcome {
-  /// 本机有留存会话 → 首帧直接进主壳并播 N 光扫。
+  /// 本机有留存会话 → 首帧直接进主壳并播 启动纯黑过渡。
   authenticated,
   /// 无留存会话 → 首帧直接落登录页，不播动画。
   unauthenticated,
@@ -773,11 +774,71 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 启动登录态就绪后拉一次，设置/更换成功后本地即时更新。
   String? _userAvatarPath;
 
-  /// N 光扫武装位：只在大门放行后播放。手机端冷启动由 [StartupOutcome]
-  /// 在首帧前确定（authenticated → 播，unauthenticated → 不播），后台读盘
-  /// 回调不再改写；注册/登录成功由 [_completeWebAuth] 置位。
+  /// 启动纯黑过渡武装位（2026-12-16）：所有冷启动（含未登录进登录/注册页）、
+  /// 登录/注册成功进主壳、桌面端首次登录走完首启向导都播；它同时是对话历史/
+  /// 头像/素材等预加载的遮罩时间。
   bool _playBootAnimation = false;
-  bool _bootAnimDone = false;   // 开场动画是否已播完（每次武装前重置）
+  bool _bootAnimDone = false;   // 黑层是否已淡出收层（每次武装前重置）
+
+  /// 本轮启动黑层等待的预加载是否已落地；与 [_isInitialized] 一起决定黑层
+  /// 何时开始淡出，超时兜底见 [_kBootPreloadMaxWait]。
+  bool _bootPreloadDone = false;
+
+  /// 预加载兜底超时已触发：异常时强制放行黑层，绝不让用户长时间黑屏。
+  bool _bootPreloadTimedOut = false;
+
+  /// 黑层预加载等待上限：要等的东西多了（服务端历史回填/头像对账），放宽到 8s；
+  /// 到点强制放行，绝不把用户一直挡在黑屏里。
+  static const Duration _kBootPreloadMaxWait = Duration(seconds: 8);
+  int _bootEpoch = 0;
+  Timer? _bootPreloadCapTimer;
+
+  /// 本轮启动黑层要等的预加载完成器（[_armBootTransition］的 waitFor 由它们组成）：
+  ///   · [_bootAvatarGate]      当前账号头像拉取 [_loadUserAvatar]
+  ///   · [_bootHistoryGate]     对话历史（本地恢复 + 服务端回填）
+  ///   · [_bootAvatarSyncGate]  数字人头像/素材账号对账 [_syncAccountAvatar]
+  ///   · [_bootMobileHistoryGate] 手机主壳控制器历史预加载（本地 + 服务端回填）
+  Completer<void>? _bootAvatarGate;
+  Completer<void>? _bootHistoryGate;
+  Completer<void>? _bootAvatarSyncGate;
+  Completer<void>? _bootMobileHistoryGate;
+
+  void _completeBootGate(Completer<void>? gate) {
+    if (gate != null && !gate.isCompleted) gate.complete();
+  }
+
+  /// 本轮已创建的全部预加载闸门 Future。
+  List<Future<void>> _bootGateFutures() => <Future<void>>[
+        if (_bootAvatarGate != null) _bootAvatarGate!.future,
+        if (_bootHistoryGate != null) _bootHistoryGate!.future,
+        if (_bootAvatarSyncGate != null) _bootAvatarSyncGate!.future,
+        if (_bootMobileHistoryGate != null) _bootMobileHistoryGate!.future,
+      ];
+
+  /// 冷启动统一入口：置好本轮预加载闸门并武装纯黑过渡（含未登录进登录/注册页）。
+  ///
+  /// 未登录冷启动没有账号头像/主壳历史可等，对应闸门直接完成，黑层只等 root
+  /// 初始化完；已登录则等头像、历史（本地+服务端回填）、头像素材对账、
+  /// 手机主壳历史预加载全部落地后才放行。
+  void _startColdBootTransition({required bool hasAccount}) {
+    final Completer<void> avatar = Completer<void>();
+    final Completer<void> history = Completer<void>();
+    final Completer<void> avatarSync = Completer<void>();
+    final Completer<void> mobileHistory = Completer<void>();
+    _bootAvatarGate = avatar;
+    _bootHistoryGate = history;
+    _bootAvatarSyncGate = avatarSync;
+    _bootMobileHistoryGate = mobileHistory;
+    if (!hasAccount) {
+      avatar.complete();
+      history.complete();
+      avatarSync.complete();
+      mobileHistory.complete();
+    } else if (!_isMobile) {
+      mobileHistory.complete();
+    }
+    _armBootTransition(waitFor: _bootGateFutures());
+  }
 
   /// 首启配置向导：仅当本次登录真正新建了账号（网页回连 fresh=1）时顶在
   /// 主界面之前（进度条开机动画 + 称呼/agent 名同屏 + 模型两步）。
@@ -890,24 +951,26 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 手机桥接等无 BuildContext 的服务靠它打开应用内页面（引导拍照等）。
     AppNavigator.key = _mobileMainNavigatorKey;
     // 账号门禁读盘（毫秒级文件读）：未注册先亮注册页，重量级初始化照常并行。
-    // 手机端已在 main() 首帧前预读：这里直接把状态摆好，让 N 动画从第一帧
-    // 就开播，不再有「系统启动画面 → 等读盘的静止帧 → N 动画」这段延迟
+    // 手机端已在 main() 首帧前预读：这里直接把状态摆好，让 启动黑层从第一帧
+    // 就开播，不再有「系统启动画面 → 等读盘的静止帧 → 启动黑层」这段延迟
     // （用户 2026-11-08 定稿：前一层连图标带停留时间整体不要）。
     if (widget.startupOutcome != null) {
       // 手机端主流模式：outcome 首帧前决议完成，这里一次成型摆好门禁与动画。
-      // 已登录 → 主壳 + N 光扫；未登录 → 登录页、不播。无后台二次重挂。
+      // 已登录 → 主壳 + 启动纯黑过渡；未登录 → 登录页、不播。无后台二次重挂。
       _sessionLoaded = true;
       _accountEmail = widget.startupOutcome == StartupOutcome.authenticated
           ? widget.initialAccountEmail
           : null;
-      _playBootAnimation = widget.startupOutcome == StartupOutcome.authenticated;
+      // 所有冷启动（含未登录直接进登录/注册页）都压纯黑过渡。
+      _startColdBootTransition(hasAccount: _accountEmail != null);
       ApiConfig.runtimeUserId = _accountEmail;
       WsChatService.shared.ensureIdentityAnnounced();
     } else if (widget.initialSessionLoaded) {
-      // 桌面端旧路径：会话已在 main() 首帧前读完，有账号即武装 N 光扫。
+      // 桌面端旧路径：会话已在 main() 首帧前读完，有账号即武装启动纯黑过渡。
       _accountEmail = widget.initialAccountEmail;
       _sessionLoaded = true;
-      _playBootAnimation = _accountEmail != null;
+      // 桌面端冷启动同样全量走纯黑过渡（含未登录进注册页）。
+      _startColdBootTransition(hasAccount: _accountEmail != null);
       ApiConfig.runtimeUserId = _accountEmail;
       // 读盘/回连晚于建连时，补发一次 session.init 改绑真实账号。
       WsChatService.shared.ensureIdentityAnnounced();
@@ -1132,6 +1195,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     _stopMessagePolling();
     _surfaceAutoHideTimer?.cancel();
     _islandScheduleTicker?.cancel();
+    _bootPreloadCapTimer?.cancel();
     _stopContinuousLocationTracking();
     super.dispose();
   }
@@ -1233,6 +1297,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 不再抛出，让应用继续运行
       }
     }
+    // 未读语音连播：桌面端注入本地 history store（手机端由 MobileChatController
+    // 构造时注入）；已读状态随 PIN 加密落盘，重启后红点/连播起点不丢。
+    unawaited(VoicePlaybackQueue.instance.attach(_store));
 
     // 启动信标（2026-11-12）：读出「上次进程存活时刻」距今的差值，随
     // ws.client_boot 上报（见 _onWsConnected）。差值小 = 崩溃/被杀重启，
@@ -1466,8 +1533,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
     // 跨端历史回填（2026-10-16）：同一账号在别的设备聊过的轮次，登录后从
     // 服务端 turn WAL 拉回合并（与手机端同一套锚定去重），换机不再丢聊天记录。
-    // 不阻塞首帧：本地缓存先上屏，服务端增量随后补插。
-    unawaited(_pullServerHistoryIntoStream());
+    // 不阻塞首帧：本地缓存先上屏，服务端增量随后补插；纯黑过渡会等它落地
+    // （[_bootHistoryGate]）再放行，避免进主界面时历史还没渲染出来。
+    final Future<void> bootServerHistoryPull = _pullServerHistoryIntoStream();
+    unawaited(bootServerHistoryPull.whenComplete(
+        () => _completeBootGate(_bootHistoryGate)));
 
     // 桌面顶部灵动岛：原生窗口 + 控制器绑定（数据全部来自真实事件源）。
     setDynamicIslandActionHandler((String label) {
@@ -1523,8 +1593,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final RuntimeBootResult boot = await LocalRuntimeManager.ensureRunning();
       unawaited(ClientTelemetry.reportBoot(boot));
     }
-    // 账号头像对账 + 推给数字人服务（见 [_syncAccountAvatar]）。
-    unawaited(_syncAccountAvatar());
+    // 账号头像对账 + 推给数字人服务（见 [_syncAccountAvatar]）。黑层等它完成
+    // （[_bootAvatarSyncGate]）再放行，保证头像素材进主界面前已就位。
+    unawaited(_syncAccountAvatar().whenComplete(
+        () => _completeBootGate(_bootAvatarSyncGate)));
     // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
     // 头像的抠图素材，就用打包进 APK 的 Selfie Segmenter 现抠一份落历史
     // ——服务开不开，静态头像都是抠好图的那张，只是不动。
@@ -6460,10 +6532,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   @override
   Widget build(BuildContext context) {
     final Widget app = _buildApp();
-    // N 动画只在武装后覆盖：播完且 init 完成才收层；未武装（未登录）整段不出现，
+    // 启动黑层只在武装后覆盖：过渡结束且 init 完成才收层；未武装（未登录）整段不出现，
     // 注册页从第一帧起直接可见。
-    final bool hideBoot =
-        !_playBootAnimation || (_bootAnimDone && _isInitialized);
+    // 黑层放行条件：过渡最短停留/淡出走完（onAnimationComplete →
+    // _bootAnimDone）由 [BootAnimation.ready] 把关；ready 需初始化与预加载
+    // 都落地（或超时兜底），否则黑层保持不透明遮罩。
+    final bool bootReady = _bootPreloadTimedOut ||
+        (_isInitialized && _bootPreloadDone);
+    final bool hideBoot = !_playBootAnimation || _bootAnimDone;
+    final int bootEpoch = _bootEpoch;
     // 根部 Stack（boot 动画覆盖层）位于 MaterialApp 之上，须自带 Directionality，
     // 否则启动即抛 "No Directionality widget found"（alignment 依赖文本方向）。
     return Directionality(
@@ -6475,8 +6552,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             Positioned.fill(
               child: IgnorePointer(
                 child: BootAnimation(
+                  key: ValueKey<int>(bootEpoch),
+                  ready: bootReady,
                   onAnimationComplete: () {
-                    if (mounted) setState(() => _bootAnimDone = true);
+                    if (mounted && bootEpoch == _bootEpoch) {
+                      setState(() => _bootAnimDone = true);
+                    }
                   },
                 ),
               ),
@@ -6510,7 +6591,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
   /// 手机端主壳：对话/日程/我的（用 MobileTheme，主题档与桌面端
   /// AppThemeVariant 互不串扰）。
-  /// 登录后直接切入，不等桌面端的向导与 N 光扫；退出登录复用
+  /// 登录后直接切入，不等桌面端的向导与 启动纯黑过渡；退出登录复用
   /// [_performLogout]（清会话 + 清身份覆盖 → 回手机登录门禁）。
   Widget _buildMobileMainGate() {
     return ValueListenableBuilder<ThemeMode>(
@@ -6523,6 +6604,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         final MobileChatController chat = existing ?? MobileChatController();
         if (existing == null) {
           _mobileChatController = chat;
+          _attachMobileBootGate(chat);
           ShareIntakeService.instance
             ..attachChat(chat)
             ..onEntryRequest = _openQuickNoteSheet
@@ -6726,7 +6808,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       return _buildLoadingApp();
     }
     // 手机端全链走手机 UI：登录门禁 → 手机主壳（对话/日程/我的）。
-    // 桌面端的注册门禁/首启向导/N 光扫/主界面均不参与；根组件的重量级
+    // 桌面端的注册门禁/首启向导/启动纯黑过渡/主界面均不参与；根组件的重量级
     // 初始化照常后台跑——主动通知、简报、通话等根能力与主壳解耦。
     //
     // ⚠️ 铁律（用户 2026-10-13 明令）：这个分支只在真手机平台生效。
@@ -6757,7 +6839,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     return ValueListenableBuilder<AppThemeVariant>(
       valueListenable: AppThemeController.instance,
       builder: (BuildContext _, AppThemeVariant variant, __) {
-        // 同步 Windows 标题栏颜色跟随主题（N 动画覆盖期间恒为深色）
+        // 同步 Windows 标题栏颜色跟随主题（启动黑层覆盖期间恒为深色）
         unawaited(WindowsTitleBarTheme.setDarkMode(
           (_playBootAnimation && !_bootAnimDone) ||
               variant == AppThemeVariant.dark,
@@ -6977,15 +7059,18 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       debugPrint("[AccountSwitch] reload local history failed: $e");
     }
 
-    // 3) 拉新账号的服务端历史回填。_pullServerHistoryIntoStream 内部取
+    // 3) 拉新账号的服务端历史回填（首次登录/换机本地为空时，历史全靠这一步
+    //    渲染出来）。_pullServerHistoryIntoStream 内部取
     //    ApiConfig.effectiveActorId，此时已指向本账号，不会串回旧账号。
-    unawaited(_pullServerHistoryIntoStream());
+    //    桌面端这里 await 到合并上屏（启动黑层等本函数返回才淡出）；手机端该
+    //    函数直接返回，真实回填由 MobileChatController 的预加载闸门把关。
+    await _pullServerHistoryIntoStream();
   }
 
   Future<void> _loadAccountSession() async {
     if (widget.initialSessionLoaded) {
       // 桌面端：会话已在 main() 首帧前读完。留一个事件循环边界，灵动岛/
-      // 头像等平台侧动作不挤在 initState 内同步执行；此时 N 动画已在首帧
+      // 头像等平台侧动作不挤在 initState 内同步执行；此时 启动黑层已在首帧
       // 开播，绝不 setState 重挂（重挂会重置动画进度，等于又插一段空白）。
       await Future<void>.delayed(Duration.zero);
     } else if (_isMobile) {
@@ -7013,7 +7098,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       setState(() {
         _accountEmail = localIdentity;
         _sessionLoaded = true;
-        _playBootAnimation = _accountEmail != null;
+        _startColdBootTransition(hasAccount: _accountEmail != null);
       });
     }
     _syncIslandGate();
@@ -7077,11 +7162,74 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     await _completeWebAuth(_debugAutoLoginEmail);
   }
 
+  /// 武装启动纯黑过渡（所有冷启动 + 登录/注册成功进主壳 + 首次登录向导完成）。
+  ///
+  /// 黑层先保证最短停留（见 [BootAnimation]），再等 [waitFor] 里本轮要遮的
+  /// 预加载（对话历史/头像等）全部落地；超过 [_kBootPreloadMaxWait] 强制放行。
+  void _armBootTransition({List<Future<void>> waitFor = const <Future<void>>[]}) {
+    final int epoch = ++_bootEpoch;
+    _playBootAnimation = true;
+    _bootAnimDone = false;
+    _bootPreloadDone = false;
+    _bootPreloadTimedOut = false;
+    _bootPreloadCapTimer?.cancel();
+    _bootPreloadCapTimer = Timer(_kBootPreloadMaxWait, () {
+      if (!mounted || epoch != _bootEpoch) return;
+      setState(() {
+        _bootPreloadTimedOut = true;
+        _bootPreloadDone = true;
+      });
+    });
+    // 统一追加「主壳首帧落地」闸门（2026-12-16）：首次登录/向导完成切换主壳时，
+    // 即便数据闸门瞬间完成，也要等新界面真正完成首帧绘制再开始计时淡出。
+    final List<Future<void>> pending = <Future<void>>[
+      ...waitFor,
+      _waitMainShellFirstFrames(),
+    ];
+    if (pending.isEmpty) {
+      _bootPreloadCapTimer?.cancel();
+      _bootPreloadDone = true;
+      return;
+    }
+    Future.wait<void>(
+      pending.map((Future<void> f) => f.then<void>(
+            (_) {},
+            onError: (Object _) {},
+          )),
+    ).whenComplete(() {
+      if (!mounted || epoch != _bootEpoch || _bootPreloadDone) return;
+      _bootPreloadCapTimer?.cancel();
+      setState(() => _bootPreloadDone = true);
+    });
+  }
+
+  /// 等主壳首帧绘制落地（连续两帧，确保列表/头像布局完成）。
+  Future<void> _waitMainShellFirstFrames() async {
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
+  }
+
+  /// 手机主壳控制器首次创建：把它本轮的历史预加载（本地恢复 + 首次服务端
+  /// 回填）接入启动纯黑过渡闸门，加载完才放行黑层。
+  void _attachMobileBootGate(MobileChatController chat) {
+    final Completer<void> gate = _bootMobileHistoryGate ?? Completer<void>();
+    _bootMobileHistoryGate = gate;
+    chat.bootPreloadReady.whenComplete(() {
+      if (!gate.isCompleted) gate.complete();
+    });
+  }
+
   /// 拉取当前账号头像（非关键链路：失败静默，各展示位回退缺省球）。
   Future<void> _loadUserAvatar() async {
-    final String? path = await UserAvatarApi().fetchAvatarPath();
-    if (!mounted || path == _userAvatarPath) return;
-    setState(() => _userAvatarPath = path);
+    try {
+      final String? path = await UserAvatarApi().fetchAvatarPath();
+      if (!mounted || path == _userAvatarPath) return;
+      setState(() => _userAvatarPath = path);
+    } finally {
+      // 头像预加载落地（含失败）：放行启动黑层等待。
+      final Completer<void>? gate = _bootAvatarGate;
+      if (gate != null && !gate.isCompleted) gate.complete();
+    }
   }
 
   /// 用户菜单「设置头像」：选图 → 上传 → 三处展示位即时刷新。
@@ -7132,20 +7280,40 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     WsChatService.shared.ensureIdentityAnnounced();
     unawaited(ControlPlaneAccount.ensureRegistered());
     if (!mounted) return;
+    // 预加载闸门（2026-12-16）：登录/注册成功进主壳时，纯黑过渡要遮住
+    // 「头像拉取 + 头像素材对账 + 对话历史重载（本地+服务端回填）」全部等待；
+    // 桌面端新建账号先走向导进度条动画，向导完成进主壳时再武装同一组闸门。
+    final bool playBlack = _isMobile || !freshCreated;
+    final Completer<void> avatarGate = Completer<void>();
+    final Completer<void> historyGate = Completer<void>();
+    final Completer<void> avatarSyncGate = Completer<void>();
+    final Completer<void> mobileHistoryGate = Completer<void>();
+    _bootAvatarGate = avatarGate;
+    _bootHistoryGate = historyGate;
+    _bootAvatarSyncGate = avatarSyncGate;
+    _bootMobileHistoryGate = mobileHistoryGate;
+    if (!_isMobile) mobileHistoryGate.complete();
+    final Future<void> historyReload = _reloadHistoryForActor(mail).whenComplete(
+        () => _completeBootGate(historyGate));
     setState(() {
       _accountEmail = mail;
       _needsOnboarding = freshCreated;
-      // N 光扫武装：手机端登录/注册成功进主壳时播（冷启动已由 outcome
-      // 在首帧前武装）；桌面端新建账号走向导进度条动画，其余登录照常播。
-      _playBootAnimation = _isMobile || !freshCreated;
-      _bootAnimDone = false;
+      if (playBlack) {
+        _armBootTransition(waitFor: _bootGateFutures());
+      } else {
+        _bootPreloadCapTimer?.cancel();
+        _playBootAnimation = false;
+        _bootAnimDone = true;
+        _bootPreloadDone = true;
+      }
     });
     _syncIslandGate();
     unawaited(_loadUserAvatar());
     // 数字人头像账号对账（2026-12-08）：重装后首启的启动对账跑的是登录前
     // 的 guest 身份（被跳过），登录完成这里身份才可用，必须当场补一次——
-    // 否则本次会话头像要等下次冷启动才回来。
-    unawaited(_syncAccountAvatar());
+    // 否则本次会话头像要等下次冷启动才回来。黑层等它完成再放行。
+    unawaited(_syncAccountAvatar().whenComplete(
+        () => _completeBootGate(_bootAvatarSyncGate)));
     // 登录成功即刻拉一次 agent 档案（2026-11-12 修复）：_loadAgentProfile
     // 此前只在 _bootstrap 跑一次，首次登录时那一次用的是登录前的 guest 身份
     // （inst_… 名下没有 agentProfile）——服务端账号名下的名字（改名管道写
@@ -7155,7 +7323,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 换账号/重新登录：按新身份重读对话历史（桌面端根 State 复用，不清内存
     // 就会把上一个账号的历史带进新账号界面）。手机端 controller 随主壳重建后
     // 已自行 bootstrap，这里对手机端是幂等的二次加载（锚定去重不会重复气泡）。
-    unawaited(_reloadHistoryForActor(mail));
+    // 重载已在上方启动并纳入黑层预加载闸门（historyReload），不再重复调用。
+    unawaited(historyReload);
     // 注册即通道（2026-12-12 用户定调）：所有用户都必须注册，注册/登录成功
     // 当场重报推送 token，别让新用户等 60s 定时器才有推送通道。归属由服务端
     // 按「最近一次注册的账号」唯一持有，切换账号自动转移。
@@ -7166,14 +7335,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     unawaited(_promptPermissionsAfterEnteringMainShell());
   }
 
-  /// 向导完成：切入主界面（N 光扫不再补播，向导的进度条动画就是本次开场）。
+  /// 向导完成：切入主界面。首次登录（新建账号走完向导）进主壳前同样压纯黑
+  /// 过渡，等对话历史/头像/头像素材预加载全部落地，否则历史还没渲染出来就进
+  /// 主界面。
   Future<void> _completeOnboarding() async {
     if (!mounted) return;
     setState(() {
       _onboardingDone = true;
       _needsOnboarding = false;
-      _playBootAnimation = false;
-      _bootAnimDone = true;
+      _armBootTransition(waitFor: _bootGateFutures());
     });
     _syncIslandGate();
   }
@@ -7254,6 +7424,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     _messages.clear();
     _assistantMessageIndexById.clear();
     _sentGalleryImageBytes.clear();
+    // 语音已读红点/连播队列按账号隔离：登出即清，避免换号串红点。
+    VoicePlaybackQueue.instance.reset();
     // 手机主壳的对话控制器随主壳一起 dispose（MobileHomePageState.dispose），
     // 这里只断引用：分享队列留在原生，重新登录、新控制器接上后再取。
     _mobileChatController = null;

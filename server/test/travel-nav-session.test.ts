@@ -185,6 +185,86 @@ test("nav routes: create → arrive → restore → depart → end over HTTP", a
   await app.close();
 });
 
+test("session: persistence roundtrip across service instances (server restart)", () => {
+  // 用独立 planId 避免与同目录其它用例/历史残留串扰
+  const planId = "plan-persist-rt";
+  const writer = new NavigationSessionService();
+  writer.create(planId, { stops: STOPS, startIndex: 1, mode: "driving" });
+  writer.arrive(planId);
+
+  // 新实例 = 模拟服务重启：从磁盘恢复活跃会话（phase/进度无损）
+  const restarted = new NavigationSessionService();
+  const restored = restarted.getActive(planId);
+  assert.ok(restored);
+  assert.equal(restored.phase, "stay");
+  assert.equal(restored.curIdx, 1);
+  assert.equal(restored.mode, "driving");
+
+  // 清场：end 后落盘同步移除，下次运行不留残留
+  restarted.end(planId);
+  assert.equal(new NavigationSessionService().getActive(planId), null);
+});
+
+test("session: create on a fresh process keeps other persisted sessions", () => {
+  // 落盘是全量覆盖写：新进程第一次操作若是 create，必须先读盘，
+  // 否则会把别处仍在进行的导航会话一起抹掉（重启后必现「会话凭空消失」）。
+  const keep = "plan-persist-keep";
+  const writer = new NavigationSessionService();
+  writer.create(keep, { stops: STOPS, startIndex: 0 });
+
+  const fresh = new NavigationSessionService();
+  fresh.create("plan-persist-fresh", { stops: STOPS, startIndex: 0 });
+
+  const restored = new NavigationSessionService().getActive(keep);
+  assert.ok(restored, "新建会话不得抹掉已持久化的其它会话");
+  assert.equal(restored.curIdx, 0);
+
+  // 清场
+  fresh.end("plan-persist-fresh");
+  new NavigationSessionService().end(keep);
+});
+
+test("nav routes: auto-arrive is rejected when the fix is far from the current stop", async () => {
+  const app = Fastify();
+  registerTravelMapRoutes(app);
+  await app.inject({
+    method: "POST",
+    url: "/travel-map/nav/session",
+    payload: { planId: "plan-gps-1", stops: STOPS, startIndex: 1, mode: "driving" },
+  });
+  // 人还在几公里外（客户端自报「已到达」）：服务端必须拒掉，不能收尾
+  const far = await app.inject({
+    method: "POST",
+    url: "/travel-map/nav/end",
+    payload: {
+      planId: "plan-gps-1",
+      reason: "arrive",
+      fix: { lat: 25.063, lng: 104.891, acc: 8, distM: 5, remainingM: 0 },
+    },
+  });
+  assert.equal(far.statusCode, 409);
+  assert.equal(far.json().error, "not arrived yet");
+  const still = await app.inject({
+    method: "GET",
+    url: "/travel-map/nav/session?planId=plan-gps-1",
+  });
+  assert.equal(still.json().session.phase, "going");   // 误判不能动会话
+
+  // 真的到站（坐标与当前站重合）才放行
+  const near = await app.inject({
+    method: "POST",
+    url: "/travel-map/nav/end",
+    payload: {
+      planId: "plan-gps-1",
+      reason: "arrive",
+      fix: { lat: STOPS[1]!.lat, lng: STOPS[1]!.lng, acc: 8, distM: 5, remainingM: 0 },
+    },
+  });
+  assert.equal(near.statusCode, 200);
+  assert.equal(near.json().phase, "done");
+  await app.close();
+});
+
 test("nav routes: unknown action → 404; invalid stops → 400", async () => {
   const app = Fastify();
   registerTravelMapRoutes(app);

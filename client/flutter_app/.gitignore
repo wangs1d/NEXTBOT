@@ -39,6 +39,10 @@ app.*.symbols
 # Obfuscation related
 app.*.map.json
 
+# 按住说话的端侧 ASR 模型（Streaming Zipformer 中文 14M，约 24MB）：
+# 上游 hf-mirror 按需下载，不入库。build_apk.ps1 构建前会补齐。
+/assets/asr/
+
 # Android Studio will place build artifacts here
 /android/app/debug
 /android/app/profile

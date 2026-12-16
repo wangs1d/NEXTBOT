@@ -279,6 +279,13 @@ const SUPPORT_PLUMBING_TOOLS = new Set<string>([OBS_RECALL_TOOL_NAME, "brain.rec
 const QUEUED_PRODUCER_TOOLS = new Set<string>(["task.dispatch", "background_task"]);
 
 /**
+ * 语音投递类工具（2026-12-16）：调用成功即代表「这一轮已经回复了用户」——
+ * 语音条已经作为可见气泡落地，不能再走「工具结果已返回，直接回答用户的问题」
+ * 的无 schema 汇总，否则模型会被强制把语音内容再用文字发一遍（两泡重复）。
+ */
+const VOICE_DELIVERY_TOOL_NAMES = new Set<string>(["voice.send_message"]);
+
+/**
  * 工具级后台配置（2026-12-05）：命中即把这次原始调用转后台执行。
  *
  * 主流做法（Mastra / MCP Tasks）是在工具配置层声明长任务，而不是让模型
@@ -1214,9 +1221,10 @@ export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
     ].filter((tool) => {
       const name = tool.type === "function" ? tool.function?.name ?? "" : "";
       // 已被复合工具收编的细分入口不再暴露。
-      // 语音细分工具例外：必须让模型直接看到 voice.send_message（发气泡）与
-      // voice.speak（无 UI 播报）的精确语义，否则「用语音说晚安」会漏填复合 action
-      // 而落到默认 speak，表现为「工具调了但没有语音条」。
+      // 语音细分工具例外：必须让模型直接看到 voice.send_message（发语音条）的
+      // 精确语义，否则「用语音说晚安」会漏填复合 action。2026-12-16 起语音输出
+      // 只有语音条一条路径（无气泡的 voice.speak 已删除），不再存在落到默认 speak
+      // 导致「只出声、没语音条」的分支。
       return (
         !COMPOSITE_ABSORBED_TOOL_NAMES.has(name) ||
         DIRECTLY_EXPOSED_COMPOSITE_TOOLS.has(name)
@@ -3755,6 +3763,20 @@ export async function streamCompletionWithTools(
       });
 
     if (allSucceeded && !allQueued && !hasMetaTool && !waveUsedInteractiveTool) {
+      // 语音条即回复：本波工具全是语音投递且都成功 → 直接收尾，绝不触发下面的
+      // 无 schema 汇总（那句「工具结果已返回，直接回答用户的问题」会逼模型把语音
+      // 内容再以文字复述一遍）。已有正文（过程话）原样带回，没有就空文本收尾。
+      const onlyVoiceDelivery =
+        toolResults.length > 0 &&
+        toolResults.every(
+          (r) => r.ok && VOICE_DELIVERY_TOOL_NAMES.has(r.name.replace(/_/g, ".")),
+        );
+      if (onlyVoiceDelivery) {
+        console.info(
+          `[plan-execute] wave=${wave} 语音条已落地（${toolResults.length} 条），本轮不再生成文字回复`,
+        );
+        return stripAllTimestampFrameLines(lastAssistantText.trim()).trim();
+      }
       // 充分性探测（token 最省路径）：不带 schema 的轻量汇总调用。工具结果已完整
       // 存在于上方 tool 消息里（无压缩/折叠），汇总指令不再重复 dump。
       // 首行输出 NEED_MORE_TOOLS → 结果不足，升级一次 replan（带 schema）。

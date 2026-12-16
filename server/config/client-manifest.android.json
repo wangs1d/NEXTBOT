@@ -1,15 +1,15 @@
 {
-  "latest": "0.2.10",
+  "latest": "0.2.11",
   "minVersion": "0.2.0",
   "url": "https://dl.nextbot.top/NEXTBOT.apk",
-  "notes": "手机端流畅度优化：切侧边栏/新建旁聊/附件面板相册秒开不卡顿，消息气泡解析结果缓存。",
+  "notes": "出行与导航升级：新增出行查询与一键导航，路线卡片、地图交互更顺；新增快递追踪；精简冗余模块，启动与消息处理更轻快。",
   "channel": "byok",
-  "sha256": "1feea425c089566889b90716446b157699e22cc00eb5f5f81cb7c21f42dd14b0",
+  "sha256": "ccc2b7d1f37247da5d99406ba2cd35a05b92a005c8a993e1b874aeba5751c8ac",
   "patches": {
-    "0.2.9": {
-      "url": "https://login.nextbot.top/downloads/0.2.9-to-0.2.10.patch",
-      "size": 31270522,
-      "sha256": "fb1ccf87aab27b322b70dd2852bfa0d91a475f2cf0996714f40424144bfdeb17",
+    "0.2.10": {
+      "url": "https://dl.nextbot.top/0.2.10-to-0.2.11-a92f41c7.patch",
+      "size": 36272542,
+      "sha256": "5cb71be601b726108a82d4c33ebcd2aac0de91e9516d2c45588dc5bba8b42478",
       "baseSize": 164921989
     }
   }

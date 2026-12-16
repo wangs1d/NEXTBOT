@@ -148,6 +148,8 @@ interface RouteLegResult {
   coordinates: Array<[number, number]>;
   /** 高德逐段引导（转向/道路/段长）：仅高德来源有；页内真实导航顶部引导用 */
   steps?: AmapRouteStep[];
+  /** 驾车红绿灯总数（高德 path 级 traffic_lights）；页内导航概要/语音提示用 */
+  trafficLights?: number;
 }
 
 /** OSRM URL 里的 profile 段名（自定义实例的路径约定，与业务 mode 名不同） */
@@ -240,6 +242,41 @@ function routeHaversineKm(a: RouteLatLng, b: RouteLatLng): number {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
+/**
+ * 自动到达的证据核验（客户端自报「到终点了」）。
+ *
+ * 定位不可信是现实：缓存点、网络定位、GPS 漂移都会报出好精度，但位置是错的。
+ * 这里用会话当前站坐标重算直线距离，对不上就拒绝收尾；每次尝试都留一行
+ * 日志（客户端自报距离 / 服务端重算距离 / 精度），下次误判可直接拿日志定责。
+ */
+function assertArrivalEvidence(
+  planId: string,
+  fix: { lat?: number; lng?: number; acc?: number; distM?: number; remainingM?: number },
+): void {
+  const active = navigationSessions.getActive(planId);
+  if (!active) return; // 会话不在：交给后续 404，不在核验里抢语义
+  const stop = active.stops[active.curIdx];
+  if (!stop) return;
+  const lat = Number(fix.lat);
+  const lng = Number(fix.lng);
+  const acc = Number(fix.acc);
+  const serverDist =
+    Number.isFinite(lat) && Number.isFinite(lng)
+      ? routeHaversineKm({ lat, lng }, { lat: stop.lat, lng: stop.lng }) * 1000
+      : null;
+  const accOk = Number.isFinite(acc) && acc > 0 && acc <= 60;
+  const limitM = Math.max(120, Number.isFinite(acc) ? acc * 2 : 0);
+  const pass = serverDist != null && accOk && serverDist <= limitM;
+  console.info(
+    `[nav] auto-arrive plan=${planId} stop=${stop.name} ` +
+      `client=${Number.isFinite(Number(fix.distM)) ? Math.round(Number(fix.distM)) : "-"}m ` +
+      `server=${serverDist == null ? "-" : Math.round(serverDist)}m ` +
+      `acc=${Number.isFinite(acc) ? Math.round(acc) : "-"}m remain=${Number.isFinite(Number(fix.remainingM)) ? Math.round(Number(fix.remainingM)) : "-"}m ` +
+      `=> ${pass ? "accepted" : "rejected"}`,
+  );
+  if (!pass) throw new NavigationSessionError("not arrived yet", 409);
+}
+
 /** 解析 `lat,lng;lat,lng;…`（上限 24 点，挡住异常长查询） */
 function parseRouteStops(raw: string): RouteLatLng[] {
   const out: RouteLatLng[] = [];
@@ -293,6 +330,7 @@ async function fetchAmapRouteLeg(
     source: "amap",
     coordinates: g.coordinates,
     ...(g.steps.length ? { steps: g.steps } : {}),
+    ...(g.trafficLights != null ? { trafficLights: g.trafficLights } : {}),
   };
 }
 
@@ -675,13 +713,24 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
   /**
    * POST /travel-map/nav/:action — 会话阶段流转（用户手动按钮驱动，暂不做自动判定）。
    * action: arrive（已到达，going→stay）| depart（出发去下一站）| skip（跳过当前目标）| end（结束导航）。
+   *
+   * 自动到达（body.reason="arrive" + body.fix）必须过服务端二次核验：客户端只能
+   * 自报「我在终点附近」，但定位本身可能是一串错点（缓存点/网络点/漂移）。
+   * 这里用当前站坐标重算直线距离，对不上就 409 拒掉——宁可多等一秒，
+   * 也不把用户的行程收尾在错误的地方（2026-12-15 真机误判「已到达」事故）。
    */
   app.post("/travel-map/nav/:action", async (req, reply) => {
     const { action } = req.params as { action: string };
-    const body = (req.body ?? {}) as { planId?: string };
+    const body = (req.body ?? {}) as {
+      planId?: string;
+      reason?: string;
+      fix?: { lat?: number; lng?: number; acc?: number; distM?: number; remainingM?: number };
+    };
     const planId = String(body.planId ?? "");
+    const autoArrive = body.reason === "arrive" && !!body.fix && typeof body.fix === "object";
     const actions: Record<string, () => NavSessionView> = {
       arrive: () => {
+        if (autoArrive) assertArrivalEvidence(planId, body.fix!);
         const view = navigationSessions.arrive(planId);
         // 出片时刻提示（travel 双端⑤）：到达即查 POI 库当前站的机位/最佳时段，
         // 有真实字段才随响应带出（页内展示），无则不带——宁缺毋滥
@@ -693,7 +742,10 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
       },
       depart: () => navigationSessions.depart(planId),
       skip: () => navigationSessions.skip(planId),
-      end: () => navigationSessions.end(planId),
+      end: () => {
+        if (autoArrive) assertArrivalEvidence(planId, body.fix!);
+        return navigationSessions.end(planId);
+      },
     };
     const fn = actions[action];
     if (!fn) return reply.code(404).send({ error: "unknown nav action" });

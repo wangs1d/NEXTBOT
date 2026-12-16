@@ -64,8 +64,8 @@ const CASES: Case[] = [
   { tool: "web_fetch", action: "inspect", query: "这个网页说了什么 https://example.com", args: { url: "https://example.com", question: "报名时间" } },
   { tool: "web_fetch", action: "navigate", query: "在这个网站里找一下报名入口 https://example.com", args: { url: "https://example.com", goal: "报名" } },
   { tool: "web_fetch", action: "raw", query: "调用这个接口拿数据 https://api.example.com", args: { url: "https://api.example.com", method: "POST", body: { a: 1 } } },
-  // voice
-  { tool: "voice", action: "speak", query: "把这段话念给我听", args: { text: "晚安" } },
+  // voice（2026-12-16：无气泡播报 speak 分支已删除，语音输出只有语音条）
+  { tool: "voice", action: "message", query: "把这段话念给我听", args: { text: "晚安" } },
   { tool: "voice", action: "message", query: "发一条语音消息给他", args: { action: "message", text: "晚安", targetId: "u1" }, infer: false },
   // phone
   { tool: "phone", action: "number", query: "我的虚拟号码是多少", args: {} },

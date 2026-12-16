@@ -97,8 +97,9 @@ test("L5 负反馈：预载 8 次零真实执行 → 冷却降权退出预载；
   feedback.resetPreloadFeedbackState();
   process.env.AGENT_TOOL_PRELOAD_FEEDBACK = "on";
   try {
-    // 2026-12-14：media 族工具已整族删除，目标点信号改为 voice.speak。
-    const target = "voice.speak";
+    // 2026-12-14：media 族工具已整族删除，目标点信号改为 voice 语音入口；
+    // 2026-12-16：无气泡播报 voice.speak 删除，目标点信号改为 voice.send_message。
+    const target = "voice.send_message";
     const query = "用语音跟我说";
     // 相关度最高的目标工具升到头部不再被截；仍占 cap 槽的是相关度靠后的
     // 混域尾槽工具——负反馈治的是这类「占槽零转化」。

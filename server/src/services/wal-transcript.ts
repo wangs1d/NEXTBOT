@@ -43,6 +43,14 @@ type WalRawEntry = {
   summaryCard?: Record<string, unknown>;
   /** 出口中途推送的结构化卡（2026-12-11）；旧行缺省。 */
   pushedCards?: unknown[];
+  /** Agent 语音条（2026-12-16 语音条持久化）；旧行/非语音轮缺省。 */
+  voiceMessage?: {
+    messageId?: unknown;
+    mediaUrl?: unknown;
+    durationMs?: unknown;
+    transcript?: unknown;
+    provider?: unknown;
+  };
 };
 
 export type WalTranscriptTurn = {
@@ -78,6 +86,14 @@ export type WalTranscriptTurn = {
   summaryCard?: Record<string, unknown>;
   /** 出口中途推送的结构化卡（2026-12-11），供历史回填重建。 */
   pushedCards?: unknown[];
+  /** Agent 语音条（2026-12-16）：原样透传，客户端按语音气泡重建。 */
+  voiceMessage?: {
+    messageId: string;
+    mediaUrl: string;
+    durationMs: number;
+    transcript?: string;
+    provider?: string;
+  };
 };
 
 /** 文件名即日期（YYYY-MM-DD.jsonl），字典序=时间序，倒序读最近的先。 */
@@ -288,7 +304,11 @@ export async function readActorTranscriptFromWal(
         (entry.summaryCard !== undefined &&
           entry.summaryCard !== null &&
           typeof entry.summaryCard === "object") ||
-        (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0);
+        (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) ||
+        (!!entry.voiceMessage &&
+          typeof entry.voiceMessage === "object" &&
+          typeof entry.voiceMessage.mediaUrl === "string" &&
+          entry.voiceMessage.mediaUrl.trim().length > 0);
       if (!userText && !assistantText && !hasStructuredPayload) continue;
       const ts = entryTsMs(entry);
       const key = entry.messageId?.trim() || `${ts ?? name}:${userText.slice(0, 80)}`;
@@ -343,6 +363,28 @@ export async function readActorTranscriptFromWal(
       if (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) {
         turn.pushedCards = entry.pushedCards;
       }
+      if (entry.voiceMessage && typeof entry.voiceMessage === "object") {
+        const vm = entry.voiceMessage;
+        const vmMediaUrl = typeof vm.mediaUrl === "string" ? vm.mediaUrl.trim() : "";
+        if (vmMediaUrl) {
+          const durationRaw = vm.durationMs;
+          turn.voiceMessage = {
+            messageId:
+              typeof vm.messageId === "string" && vm.messageId.trim()
+                ? vm.messageId.trim()
+                : (entry.messageId?.trim() ?? ""),
+            mediaUrl: vmMediaUrl,
+            durationMs:
+              typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : 0,
+            ...(typeof vm.transcript === "string" && vm.transcript.trim()
+              ? { transcript: vm.transcript.trim() }
+              : {}),
+            ...(typeof vm.provider === "string" && vm.provider.trim()
+              ? { provider: vm.provider.trim() }
+              : {}),
+          };
+        }
+      }
       const prev = byKey.get(key);
       if (!prev) {
         byKey.set(key, turn);
@@ -357,7 +399,8 @@ export async function readActorTranscriptFromWal(
         (t.bubbles?.length ?? 0) > 0 ||
         t.eveningDigest != null ||
         t.summaryCard != null ||
-        (t.pushedCards?.length ?? 0) > 0;
+        (t.pushedCards?.length ?? 0) > 0 ||
+        t.voiceMessage != null;
       const keep =
         assistantPayloadOf(turn) && !assistantPayloadOf(prev) ? turn : prev;
       const other = keep === turn ? prev : turn;
@@ -374,6 +417,7 @@ export async function readActorTranscriptFromWal(
       if (!merged.userImageUrls) merged.userImageUrls = other.userImageUrls;
       if (!merged.summaryCard) merged.summaryCard = other.summaryCard;
       if (!merged.pushedCards) merged.pushedCards = other.pushedCards;
+      if (!merged.voiceMessage) merged.voiceMessage = other.voiceMessage;
       if (!merged.clientMessageId) merged.clientMessageId = other.clientMessageId;
       const updatedSeq = Math.max(prev.updatedSeq ?? 0, turn.updatedSeq ?? 0);
       if (updatedSeq > 0) merged.updatedSeq = updatedSeq;

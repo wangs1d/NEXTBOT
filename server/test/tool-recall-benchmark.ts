@@ -109,7 +109,7 @@ const CASES: Case[] = [
   { domain: "media", query: "放一首周杰伦的晴天", expected: ["media.play"] },
   { domain: "media", query: "音乐暂停一下", expected: ["media.pause"] },
   { domain: "voice", query: "用语音给老板发条消息说方案已发", expected: ["voice.send_message"] },
-  { domain: "voice", query: "把这段话念出来", expected: ["voice.speak"] },
+  { domain: "voice", query: "把这段话念出来", expected: ["voice.send_message"] },
   { domain: "phone", query: "给张三打个电话", expected: ["phone.dial"] },
   { domain: "phone", query: "看看我手机还有多少电", expected: ["phone.battery"] },
   { domain: "shopping", query: "双十一买什么耳机性价比高帮我看看", expected: ["shopping.compare"] },

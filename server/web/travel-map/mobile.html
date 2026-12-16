@@ -57,6 +57,10 @@ body.map-only #home,body.map-only #detailView,body.map-only #sheet{display:none!
 body.map-only .app{max-width:none}
 body.map-only #mapView{transform:none!important;opacity:1;z-index:60}
 body.map-only .map-top,body.map-only .map-bottom{display:none!important}
+/* 行程页内嵌地图（?mapOnly=1）里点「导航」后的页内导航条要能看见：
+   否则地图只是在跟车走，没有任何可操作的栏（2026-12-16）。 */
+body.map-only .map-bottom.nav-active{display:block!important}
+body.map-only .map-bottom.nav-active .map-now{display:none!important}
 body.map-only .map-svg-wrap{margin:0;border-radius:0}
 body.map-only .empty{z-index:70}
 
@@ -70,6 +74,49 @@ body.nav-only .map-top{display:none!important}
 body.nav-only .map-now{display:none!important}
 body.nav-only .map-svg-wrap{margin:0;border-radius:0}
 body.nav-only .empty{z-index:70}
+/* 底部卡片 = 高德同款「浮在地图上的内嵌弹窗」（2026-12-15 用户定稿）：
+   地图全屏铺底，Dock/概要卡悬浮其上，不再把地图从下面顶起一块 */
+body.nav-only .map-bottom{position:absolute;left:0;right:0;bottom:0;z-index:6;
+  background:none;padding:0 14px calc(14px + env(safe-area-inset-bottom))}
+body.nav-only .nd-card,body.nav-only .np-card{
+  background:rgba(12,13,15,.92);border-color:rgba(255,255,255,.14);color:#F5F3EE;
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  box-shadow:0 16px 38px -12px rgba(0,0,0,.7)}
+/* 真实导航界面（2026-12-15 用户定稿，对齐高德）：黑白主色。顶部引导条黑底白字，
+   主按钮反白；概要卡文字白、弱化字降透明度 */
+body.nav-only #navGuide{background:rgba(10,11,13,.94);border-color:rgba(255,255,255,.16);
+  box-shadow:0 14px 30px -12px rgba(0,0,0,.7)}
+body.nav-only #navGuide .ng-ic{background:#F5F3EE;color:#0B0C0E}
+body.nav-only #navGuide .ng-a,body.nav-only #navGuide .ng-dist{color:#F5F3EE}
+body.nav-only #navGuide .ng-b{color:rgba(255,255,255,.55)}
+body.nav-only .np-card .np-route,body.nav-only .np-card .np-stats{color:#F5F3EE}
+body.nav-only .np-card .np-stats{color:rgba(255,255,255,.62)}
+body.nav-only .np-card .np-start{background:#F5F3EE;color:#0B0C0E}
+body.nav-only .nd-done{background:rgba(12,13,15,.92);border-color:rgba(255,255,255,.16)}
+/* 导航态底部一律黑白（2026-12-16 用户定稿：跟高德一致，简洁黑白，不出现琥珀/绿色）：
+   行程页的多站 Dock（前往中/已到达·停留中）也走这条，只保留黑底白字与反白主按钮 */
+body.nav-only .nd-card,body.nav-only .nd-card.stay{border-color:rgba(255,255,255,.14)}
+body.nav-only .nd-card .nd-chip,body.nav-only .nd-card.stay .nd-chip{
+  color:#F5F3EE;background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.16)}
+body.nav-only .nd-target{color:#F5F3EE}
+body.nav-only .nd-prog{color:rgba(255,255,255,.55)}
+body.nav-only .nd-stats b{color:#F5F3EE}
+body.nav-only .nd-agent{color:rgba(255,255,255,.6)}
+body.nav-only .nd-agent .sv{color:#F5F3EE}
+body.nav-only .nd-photo{color:rgba(255,255,255,.66)}
+body.nav-only .nd-photo .p{color:#F5F3EE;background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.16)}
+body.nav-only .nd-main,body.nav-only .nd-card.stay .nd-main{background:#F5F3EE;color:#0B0C0E}
+body.nav-only .nd-mini button{color:rgba(255,255,255,.55)}
+body.nav-only .nd-done .t{color:#F5F3EE}
+/* 版权角标去掉（2026-12-15 用户定稿）：自家 attribution 与高德 SDK 自带 logo/版权 */
+body.nav-only .map-attrib{display:none!important}
+body.nav-only .amap-logo,body.nav-only .amap-copyright{display:none!important;opacity:0!important;visibility:hidden!important}
+/* 预加载期视口 0×0（宿主在卡片里把页面 load 进未挂载的 WebView）：给地图容器
+   一个虚拟尺寸，让高德在预载阶段就真实建图（瓦片/complete/路线全部提前跑完），
+   挂载后视口变真实尺寸，resizeEnable 自适应 + 首次 resize 重新取景——打开即见地图 */
+@media (max-width:10px){
+  body.nav-only .map-svg-wrap{flex:none;width:420px;height:760px}
+}
 
 /* ===== 顶栏 ===== */
 .top{padding:calc(12px + env(safe-area-inset-top)) 24px 0;flex:0 0 auto}
@@ -195,6 +242,7 @@ body.nav-only .empty{z-index:70}
 .np-stats{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px;font-size:12px;color:var(--t2);font-variant-numeric:tabular-nums}
 .np-mode{color:var(--amber);font-weight:600}
 .np-tag{font-size:10px;color:var(--ok);border:1px solid rgba(99,201,140,.4);border-radius:999px;padding:1px 7px}
+.np-tl{font-size:11px;color:var(--t2)}
 .np-btns{display:flex;gap:9px;margin-top:10px}
 .np-start{flex:1;font-size:13.5px;font-weight:700;background:linear-gradient(135deg,var(--amber2),var(--amber));color:#10120F;padding:10px;border-radius:999px}
 /* 预览态下底部不再显示「当前站」卡（nav-only 已隐藏 map-now，这里兜底） */
@@ -221,7 +269,7 @@ body.preview #navDock{display:none!important}
 .nd-stats b{color:var(--txt);font-size:16px;font-weight:700}
 .nd-stats .nd-eta{color:#4EA1FF;font-weight:600;font-size:12.5px}
 .nd-stats .nd-clock{color:var(--t3);font-size:10.5px}
-/* 位置点带朝向（北向 2D 地图下按航向旋转三角） */
+/* 位置点带朝向（3D 地图下按航向旋转三角） */
 .nav-puck::after{content:"";position:absolute;left:50%;top:50%;width:0;height:0;margin:-18px 0 0 -5px;
   border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:10px solid #4EA1FF;
   transform-origin:5px 18px;transform:rotate(var(--hdg,0deg));opacity:.92}
@@ -232,6 +280,23 @@ body.preview #navDock{display:none!important}
 .map-bottom.nav-active .map-now{display:none}
 .nav-puck{width:15px;height:15px;border-radius:50%;background:#4EA1FF;border:2.5px solid #fff;box-shadow:0 0 0 4px rgba(78,161,255,.28);box-sizing:border-box}
 .nd-card{background:var(--card);border:1px solid var(--amberLine);border-radius:18px;padding:12px 14px}
+/* 单点导航极简 Dock（高德同款，2026-12-15）：黑胶囊一行——× 结束 + 剩余时间/
+   距离/到达时刻。没有「已到达」按钮：到达由定位自动判定（见 navOnPositionUpdate） */
+.nd-bar{display:flex;align-items:center;gap:14px;padding:11px 16px 11px 12px;border-radius:999px}
+.nd-x{width:40px;height:40px;border-radius:50%;background:rgba(255,255,255,.09);color:#F5F3EE;
+  display:grid;place-items:center;flex:0 0 auto}
+.nd-x:active{transform:scale(.94)}
+.nd-x svg{width:17px;height:17px}
+/* 右侧「查看全程」图标（2026-12-16，对齐高德胶囊：左 ×、中间剩余、右看全程） */
+.nd-over{width:36px;height:36px;border-radius:50%;background:rgba(255,255,255,.09);color:#F5F3EE;
+  display:grid;place-items:center;flex:0 0 auto}
+.nd-over:active{transform:scale(.94)}
+.nd-over svg{width:19px;height:19px}
+.nd-mid{flex:1;min-width:0;text-align:center}
+.nd-l1{display:flex;justify-content:center;align-items:baseline;gap:9px;
+  font-family:var(--num);font-size:16.5px;font-weight:700;color:#F5F3EE;font-variant-numeric:tabular-nums}
+.nd-l1 .sep{color:rgba(255,255,255,.38);font-weight:400}
+.nd-l2{font-family:var(--num);font-size:11px;color:rgba(255,255,255,.55);margin-top:2px;font-variant-numeric:tabular-nums}
 .nd-card.stay{border-color:rgba(99,201,140,.4)}
 .nd-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .nd-chip{font-family:var(--num);font-size:10px;letter-spacing:1.6px;color:var(--amber);background:var(--amberSoft);border:1px solid var(--amberLine);padding:3px 9px;border-radius:999px;flex:0 0 auto}
@@ -832,6 +897,23 @@ function apiBase() {
   try { if (/^https?:/i.test(location.origin)) return location.origin; } catch (e) { /* about:blank */ }
   return '';
 }
+/** 页内 fetch 统一出口：guest 直开时页面地址带 userId=inst_…，服务端只在
+ *  token 页面落 HttpOnly Cookie——guest 没有 token，页内裸 fetch 在强制鉴权
+ *  周界（云端 ECS）下全部 401，表现是「导航会话已过期/行程加载失败」，
+ *  页面只剩一块黑底没有地图（2026-12-15 真机实证）。这里把页面地址上的
+ *  身份原样带给页内请求；token 用户由周界钉死裁决身份，自报值不生效。 */
+var PAGE_USER_ID = (function () {
+  var m = /[?&]userId=([^&]+)/.exec(location.search);
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+})();
+function ownFetch(url, opts) {
+  url = String(url);
+  if (PAGE_USER_ID && url.indexOf('userId=') < 0) {
+    url += (url.indexOf('?') >= 0 ? '&' : '?') + 'userId=' + encodeURIComponent(PAGE_USER_ID);
+  }
+  return fetch(url, opts);
+}
 /** 当前天 / 站点取用 */
 function curDay() { return PLAN.days[state.day]; }
 function curStops() { return curDay().stops; }
@@ -947,7 +1029,7 @@ function enrichLive(it) {
   if (PLAN && PLAN.destination) qs += '&dest=' + encodeURIComponent(PLAN.destination);
   if (it.nameEn) qs += '&en=' + encodeURIComponent(it.nameEn);
   if (it.loc) qs += '&lat=' + it.loc.lat + '&lng=' + it.loc.lng;
-  fetch(base + '/travel-poi/details?' + qs, { headers: { Accept: 'application/json' } })
+  ownFetch(base + '/travel-poi/details?' + qs, { headers: { Accept: 'application/json' } })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (j) {
       if (!j) return;
@@ -984,7 +1066,32 @@ function setImage(img, holder, url) {
 
 /* ══════════════════ 渲染：全屏地图（高德 JS SDK） ══════════════════ */
 var MMAP = null, MMAP_STATE = 'idle', MMAP_SEQ = 0, MKRS = [];
+var TRAFFIC_LAYER = null;   // 实时路况图层（AMap.TrafficLayer，插件按需加载）
+var navZoomSuppressUntil = 0; // 程序化缩放抑制窗：窗内的 zoomchange 不算用户手势
+/** 标记一次程序化缩放（setZoomAndCenter 也会触发 zoomchange）。
+ *  不屏蔽会被误判成用户手势 → 每帧跟随都自停（2026-12-16 修）。 */
+function markProgrammaticZoom(dur) {
+  navZoomSuppressUntil = Date.now() + Math.max(600, (dur || 0) + 400);
+}
+var mmapFailedAt = 0;       // 最近一次建图失败时刻
+var mmapAttempts = 0;       // 连续失败次数（重建背退 2.5s→12s，成功清零）
 var mapViewportRetry = 0;   // 视口为 0（预加载 WebView 尚未挂载）时的建图重试定时器
+/** 建图失败后的统一恢复入口：按连续失败次数背退（预载期无渲染表面的 WebView
+ *  里高德建图在真机常直接抛 GL 错误——必须尽快在挂载后用真实视口重建，
+ *  不能让用户打开页面时落在 12s 冷却空窗里等出黑屏） */
+function mmapFail() {
+  mmapFailedAt = Date.now();
+  mmapAttempts++;
+  MMAP_STATE = 'failed';
+  setTimeout(function () {
+    if (MMAP_STATE !== 'failed') return;
+    MMAP_STATE = 'idle';
+    mmapFailedAt = 0;
+    if (MMAP) { try { MMAP.destroy(); } catch (e) { /* noop */ } MMAP = null; }
+    if (NAV_STANDALONE) ensureNavMap(0);
+    else if (PLAN) { try { renderMap(); } catch (e2) { /* noop */ } }
+  }, Math.min(2500 * mmapAttempts, 12000));
+}
 /** 相机已取景到的站点集合签名（drawMapItems 去重用：同一组点不重复取景） */
 var camKey = '';
 var ROUTE_PLS = [];   // 当前路线线段（done 实线 / todo 虚线 / 缺路网灰色示意）
@@ -1022,6 +1129,7 @@ function wgs2gcj(lng, lat) {
 function mercY(lat){var r=lat*Math.PI/180;return(1-Math.log(Math.tan(r)+1/Math.cos(r))/Math.PI)/2;}
 function fitBoundsPad(pts,padT,padR,padB,padL,maxZoom,dur){
   if(!MMAP||!pts||!pts.length)return;
+  markProgrammaticZoom(dur||0);
   if(pts.length===1){
     try{MMAP.setZoomAndCenter(16,wgs2gcj(pts[0].lng,pts[0].lat),false,dur||0);}catch(e){/* noop */}
     return;
@@ -1044,6 +1152,7 @@ function fitBoundsPad(pts,padT,padR,padB,padL,maxZoom,dur){
  *  再近丢了参照。整日路线仍画在地图上，缩小即可看全程。 */
 function focusOnStop(loc,dur){
   if(!MMAP||!loc)return;
+  markProgrammaticZoom(dur||0);
   try{MMAP.setZoomAndCenter(15.6,wgs2gcj(loc.lng,loc.lat),false,dur||0);}catch(e){/* noop */}
 }
 /** 当前站坐标（无坐标的交通段等向前/向后借最近的有坐标站） */
@@ -1067,6 +1176,23 @@ function renderMap() {
   $('mlWrap').classList.remove('on');
   $('mapSvg').style.display = '';
   renderSvgMap(items);
+}
+
+/** 实时路况图层（2026-12-16）：SDK 脚本未带 plugins 参数，用 AMap.plugin 按需加载。
+ *  绿/黄/红/灰路况线叠在底图上，导航与预览都可见；插件失败静默降级为无路况，
+ *  绝不影响主地图。地图重建时高德会随 map 一起释放，这里只留单例引用。 */
+function ensureTrafficLayer() {
+  if (!MMAP || typeof window.AMap === 'undefined' || !window.AMap.plugin) return;
+  if (TRAFFIC_LAYER) return;
+  try {
+    window.AMap.plugin('AMap.TrafficLayer', function () {
+      if (!MMAP || TRAFFIC_LAYER) return;
+      try {
+        TRAFFIC_LAYER = new window.AMap.TrafficLayer({ zIndex: 60 });
+        TRAFFIC_LAYER.setMap(MMAP);
+      } catch (e) { /* 路况图层不可用：不影响主图 */ }
+    });
+  } catch (e) { /* plugin 加载失败：静默降级 */ }
 }
 
 /** 真实地图：高德 JS SDK（与叫车卡 picker.html 同款）。未就绪时返回 false 让 SVG 先顶上。
@@ -1105,29 +1231,45 @@ function tryMapRender(items, anchorLoc) {
     var loc0 = anchorLoc || curMapLoc(items);
     var anchor = loc0 || (PLAN && PLAN.centerLng != null && PLAN.centerLat != null
       ? { lng: PLAN.centerLng, lat: PLAN.centerLat } : null);
-    // 2026-12-15 用户定稿：全站地图统一 2D（去掉 3D 俯仰/建筑挤出）。
-    // 2D 下瓦片纹理、建筑几何与深度/MSAA 渲染目标都不再需要，内存与每帧重绘
-    // 明显下降，导航/GPS 跟随更稳（详见当日内存评估）。
+    // 2026-12-16 用户定稿：全站地图统一 3D（路线详情 / 导航轻应用 / 行程内嵌同观感）。
+    // 俯仰 45° 浏览、导航中切 58°（syncMapTilt 跟车视角），打开楼体才有立体感。
     MMAP = new AMap.Map('mlDiv', {
-      viewMode: '2D',
+      viewMode: '3D',
+      pitch: 45,
+      rotateEnable: true,
+      pitchEnable: true,
       zoom: 15.6,
       center: wgs2gcj(anchor ? anchor.lng : 120.1551, anchor ? anchor.lat : 30.25),
       mapStyle: 'amap://styles/dark',
-      features: ['bg', 'road', 'point'],
+      features: ['bg', 'road', 'building', 'point'],
       showLabel: true, showIndoorMap: false,
-      showBuildingBlock: false,
+      showBuildingBlock: true,
       zooms: [3, 20], resizeEnable: true
     });
     MMAP.on('complete', function () {
       MMAP_STATE = 'ready';
-      $('mapAttrib').textContent = '© 高德地图';
+      mmapFailedAt = 0;
+      mmapAttempts = 0;
+      // 8s 兜底可能已把容器藏回 SVG：complete 迟到（弱网首建图 >8s）时必须把
+      // 真实地图放回来，否则状态 ready 而容器 display:none → 永久黑屏没地图
+      $('mapSvg').style.display = 'none';
+      $('mlWrap').classList.add('on');
+      $('mapAttrib').textContent = '© 高德地图 · 实时路况';
+      ensureTrafficLayer();   // 实时路况彩色线（失败静默降级）
       if (PLAN) { renderMap(); if (state.view === 'detail') renderDetail(); }
       if (navSession) syncNavLeg();   // 页面重载恢复会话时，refreshNav 先于地图就绪 → 此处补画当前段
       if (navUserPos) schedulePuckMove(navUserHeading);
-      // 导航中用户拖动地图 → 暂停跟随，出「回到我的位置」按钮（主流地图行为）
+      // 导航中用户手动操作地图 → 暂停跟随，出「回到我的位置」按钮（主流地图行为）
+      // 2026-12-16 补全缩放手势：双指缩放触发 zoomchange；跟随自身的 setZoomAndCenter
+      // 也会触发同一事件，故用 markProgrammaticZoom 的抑制窗区分，避免自停。
       try {
         MMAP.on('dragstart', function () {
           if (isNavGoing() && navFollow) { navFollow = false; syncRecenterBtn(); }
+        });
+        MMAP.on('zoomchange', function () {
+          if (isNavGoing() && navFollow && Date.now() >= navZoomSuppressUntil) {
+            navFollow = false; syncRecenterBtn();
+          }
         });
       } catch (e) { /* noop */ }
       if (MAP_ONLY) notifyNative({ event: 'mapReady' });
@@ -1135,16 +1277,19 @@ function tryMapRender(items, anchorLoc) {
       notifyLight({ event: 'mapReady' });
     });
     // 超时兜底：SDK 走 CDN，弱网下留 8s（原生 WebView 自身的放弃线是 12s）。
-    // 失败时把容器收回去、SVG 顶上，不让黑屏留在页面里。
+    // 单点导航页（nav-only）没有 SVG 示意兜底，把容器藏起来只会留一块黑屏：
+    // 保留容器继续等 complete 迟到自愈；failed 后由 mmapRecover 按背退重建。
     setTimeout(function () {
       if (MMAP_STATE === 'loading') {
-        MMAP_STATE = 'failed';
-        $('mlWrap').classList.remove('on');
-        $('mapSvg').style.display = '';
+        mmapFail();
+        if (!NAV_STANDALONE && !MAP_ONLY) {
+          $('mlWrap').classList.remove('on');
+          $('mapSvg').style.display = '';
+        }
       }
     }, 8000);
   } catch (e) {
-    MMAP_STATE = 'failed';
+    mmapFail();
     $('mlWrap').classList.remove('on');
     $('mapSvg').style.display = '';
     return false;
@@ -1211,7 +1356,7 @@ function updateRouteData(items) {
   drawPlanLines(pts, null);   // 真实路网回来前不画线（不拿两点直线冒充路线）
   var base = apiBase();
   if (!base) return;
-  fetch(base + '/travel-route?stops=' + pts.map(function (p) { return p.lat + ',' + p.lng; }).join(';'), { headers: { Accept: 'application/json' } })
+  ownFetch(base + '/travel-route?stops=' + pts.map(function (p) { return p.lat + ',' + p.lng; }).join(';'), { headers: { Accept: 'application/json' } })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (j) {
       if (key !== planRouteKey || MMAP_STATE !== 'ready') return;   // 已切天/换载：丢弃迟到结果
@@ -1551,6 +1696,9 @@ function notifyNative(payload) {
      相机跟随节流、折线抽稀；坐标仅用于取路线/拼请求参数，不上屏 */
 var navSession = null;      // 服务端活跃会话快照（NavSessionView）
 var navDoneFlash = false;   // 完成提示（服务端 done 即无活跃会话，仅本地展示一次）
+var NAV_PL = null;          // 当前段路线折线（setNavLine 持有；strict 模式下漏声明
+                            // 会在赋值/读取处直接抛 ReferenceError，路线画不出、
+                            // 到达收尾流程被打断——2026-12-15 真机浏览器实证）
 var navWatchId = null;      // 浏览器 GPS watch 句柄（无宿主时回落）
 var navWatchFallbackTimer = 0;
 var navUserPos = null;      // 最新定位 {lat,lng}（WGS-84）
@@ -1581,11 +1729,14 @@ var navTotalM = 0;
 var navRouteScale = 1;           // 高德里程 / 折线长度（距离显示口径）
 var navGuideSig = '';            // 引导条渲染签名（文本不变不碰 DOM）
 var navFollow = true;            // 相机跟随用户（拖动地图后暂停，可点回中）
+var navTilt = 45;               // 当前地图俯仰缓存（避免每帧 setPitch）
 var navCamAt = 0;
 var navCamTimer = 0;
 var navCamRaf = 0;
 var navArriveStreak = 0;
 var navArrivePending = false;
+var navArriveFirstAt = 0;   // 连续命中终点半径的起始时刻（到达判定要「持续时间」而不只是点数）
+var navUserSpeed = -1;      // 宿主给的速度（m/s），未知 = -1：>2m/s 说明还在路上，不判到达
 var navOffRouteStreak = 0;
 var navRerouteAt = 0;
 var navRerouting = false;
@@ -1596,12 +1747,19 @@ var NAV_HINT = (function () {
     var m = new RegExp('[?&]' + k + '=(-?\\d+(?:\\.\\d+)?)').exec(location.search);
     return m ? Number(m[1]) : null;
   }
+  function qname(k, dflt) {
+    var m = new RegExp('[?&]' + k + '=([^&]*)').exec(location.search);
+    if (!m || !m[1]) return dflt;
+    try { return decodeURIComponent(m[1]) || dflt; } catch (e) { return m[1] || dflt; }
+  }
   var fla = qnum('fromLat'), flo = qnum('fromLng'), tla = qnum('toLat'), tlo = qnum('toLng');
   if (fla == null || flo == null || tla == null || tlo == null) return null;
   if (!isFinite(fla) || !isFinite(flo) || !isFinite(tla) || !isFinite(tlo)) return null;
   return {
-    from: { name: '起点', lat: fla, lng: flo },
-    to: { name: '目的地', lat: tla, lng: tlo }
+    // 起终点名称随卡片带过来：会话重建（见 loadStandaloneNav）时沿用真实地名，
+    // 不会退化成「起点 / 目的地」这种占位词。
+    from: { name: qname('sname', '起点'), lat: fla, lng: flo },
+    to: { name: qname('dname', '目的地'), lat: tla, lng: tlo }
   };
 })();
 
@@ -1630,7 +1788,7 @@ function navStops() {
   });
 }
 function navApi(path, body) {
-  return fetch(apiBase() + path, {
+  return ownFetch(apiBase() + path, {
     method: body ? 'POST' : 'GET',
     headers: body ? { Accept: 'application/json', 'Content-Type': 'application/json' } : { Accept: 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
@@ -1764,7 +1922,9 @@ function legDataFromJson(j) {
     coords: leg.coordinates,
     distanceKm: Number(leg.distanceKm) || 0,
     durationMin: Number(leg.durationMin) || 0,
-    steps: Array.isArray(leg.steps) ? leg.steps : []
+    steps: Array.isArray(leg.steps) ? leg.steps : [],
+    trafficLights: Number.isFinite(Number(leg.trafficLights)) && Number(leg.trafficLights) >= 0
+      ? Number(leg.trafficLights) : null
   };
 }
 function fetchLeg(spec) {
@@ -1779,7 +1939,7 @@ function fetchLeg(spec) {
   if (!base) return Promise.resolve(null);
   var url = base + '/travel-route?steps=1&stops=' + spec.from.lat + ',' + spec.from.lng + ';' +
     spec.to.lat + ',' + spec.to.lng + '&profile=' + spec.profile;
-  var p = fetch(url, { headers: { Accept: 'application/json' } })
+  var p = ownFetch(url, { headers: { Accept: 'application/json' } })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (j) {
       var data = legDataFromJson(j);
@@ -1885,6 +2045,7 @@ function syncNavLeg() {
     setNavLine(null);
     var cur0 = navSession.stops && navSession.stops[navSession.curIdx];
     if (cur0 && cur0.lat != null && MMAP_STATE === 'ready') {
+      markProgrammaticZoom(600);
       try { MMAP.setZoomAndCenter(16, wgs2gcj(cur0.lng, cur0.lat), false, 600); } catch (e) { /* noop */ }
     }
     updateNavHud(true);
@@ -1914,7 +2075,7 @@ function syncNavLeg() {
       return;
     }
     navLegData = data;
-    navLegInfo = { distanceKm: data.distanceKm, durationMin: data.durationMin };
+    navLegInfo = { distanceKm: data.distanceKm, durationMin: data.durationMin, trafficLights: data.trafficLights };
     buildRouteMetrics(data);
     drawCurrentNavLeg();
     if (NAV_PREVIEW) renderPreviewBar();
@@ -1934,12 +2095,13 @@ function rerouteFromUser() {
   var seq = ++navLegSeq;
   var spec = legSpecOf(navUserPos, dest, navProfile());
   setGuideText('正在重新规划…', '已偏离原路线，正从当前位置重新算路', '');
+  navSpeakNow('您已偏离路线，正在重新规划');
   fetchLeg(spec).then(function (data) {
     navRerouting = false;
     if (!data || seq !== navLegSeq || !navSession) { updateNavHud(true); return; }
     navLegKey = spec.key;
     navLegData = data;
-    navLegInfo = { distanceKm: data.distanceKm, durationMin: data.durationMin };
+    navLegInfo = { distanceKm: data.distanceKm, durationMin: data.durationMin, trafficLights: data.trafficLights };
     buildRouteMetrics(data);
     drawCurrentNavLeg();
     if (isNavGoing() && navFollow) { centerOnUser(0); navLegFramed = true; }
@@ -1949,6 +2111,12 @@ function rerouteFromUser() {
 }
 
 /* ── GPS：宿主注入优先，浏览器 geolocation 兜底 ── */
+/** 到达证据清零（连击、起始时刻、在途标记一起复位） */
+function resetArriveEvidence() {
+  navArriveStreak = 0;
+  navArriveFirstAt = 0;
+  navArrivePending = false;
+}
 function applyGpsFix(lat, lng, accuracy, heading, speed) {
   lat = Number(lat); lng = Number(lng);
   if (!isFinite(lat) || !isFinite(lng) || (lat === 0 && lng === 0)) return;
@@ -1957,10 +2125,15 @@ function applyGpsFix(lat, lng, accuracy, heading, speed) {
   var first = !navUserPos;
   // 节流：距上次接受 <1.2s 且位移 <4m 的统一忽略（高德 setPosition 每次重绘一帧）
   if (!first && navPosLastPos && now - navPosLastAt < 1200 && haversineKm(pos, navPosLastPos) < 0.004) return;
+  // 定位跳变（缓存点/网络定位/漂移）：与上一点相距 >150m 视为不连续，
+  // 到达连击作废——一串来路不明的坐标不能把用户「送」到终点。
+  // 实测车速下 1.2s 位移远小于 150m，误杀真实行进的概率可忽略。
+  if (!first && navPosLastPos && haversineKm(pos, navPosLastPos) > 0.15) resetArriveEvidence();
   navUserPos = pos;
   navPosLastPos = pos;
   navPosLastAt = now;
   if (accuracy != null && isFinite(accuracy) && accuracy > 0) navUserAcc = Number(accuracy);
+  if (speed != null && isFinite(speed) && speed >= 0) navUserSpeed = Number(speed);
   if (heading != null && isFinite(heading) && heading >= 0) navUserHeading = Number(heading);
   schedulePuckMove(navUserHeading);
   if (navSession && navSession.phase === 'going' && !NAV_PREVIEW) {
@@ -1988,20 +2161,37 @@ function navOnPositionUpdate(first) {
       var dest = navSession.stops[navSession.curIdx];
       var dDest = (dest && dest.lat != null) ? haversineKm(navUserPos, dest) * 1000 : null;
       var acc = navUserAcc > 0 ? navUserAcc : 0;
-      var arriveR = navMode() === 'walking' || navMode() === 'cycling' ? 26 : 38;
-      var okAcc = !acc || acc <= 60;
-      if (dDest != null && okAcc && dDest <= Math.max(arriveR, acc ? Math.min(acc, 60) : 0)) {
+      // 到达判定（2026-12-15 用户定稿：和高德导航一样只看定位）——位置连续
+      // 多次落进目的地半径内即自动收尾。半径吃定位精度但收紧上限（28m），
+      // 且精度太差（>50m）时不自动判，避免原地 GPS 漂移误触发。
+      // 2026-12-15 二次加固（真机误判「已到达」后用户指正）：原先 3 个点 ~3s
+      // 就收尾，一个来路不明的定位点串就能把行程「结束」掉。现在必须同时满足：
+      //   ① 精度可信（acc>0 且 ≤50m）；② 连续 6 个点都落在终点半径内，且
+      //   ③ 这段持续 ≥10s；④ 速度 ≤2m/s（已经停下，不是路过/飞驰）；⑤ 有路网
+      //   数据时剩余里程也要 ≤150m（直线近≠真的到）。任一不满足即清零重来。
+      var arriveR = navMode() === 'walking' || navMode() === 'cycling' ? 25 : 32;
+      var okAcc = acc > 0 && acc <= 50;
+      var inRadius = dDest != null && okAcc && dDest <= Math.max(arriveR, Math.min(acc, 28));
+      var stopped = !(navUserSpeed > 2.0);       // 速度未知（-1）不拦，已知且在移动则不算到达
+      var remainOk = near.remainingM == null || near.remainingM <= 150;
+      if (inRadius && stopped && remainOk) {
+        if (!navArriveFirstAt) navArriveFirstAt = Date.now();
         navArriveStreak++;
-        if (navArriveStreak >= 2 && !navArrivePending) {
+        if (navArriveStreak >= 6 && Date.now() - navArriveFirstAt >= 10000 && !navArrivePending) {
           navArrivePending = true;
-          navAction('arrive');
+          navAction('arrive', {
+            auto: true,
+            lat: navUserPos.lat, lng: navUserPos.lng,
+            acc: acc, distM: Math.round(dDest), remainingM: near.remainingM == null ? null : Math.round(near.remainingM)
+          });
         }
       } else {
-        navArriveStreak = 0;
+        resetArriveEvidence();
       }
     }
   }
   updateNavHud(false);
+  navVoiceTick();
   if (navFollow) scheduleNavCamera();
 }
 /** GPS 打点跟随：位置点 rAF 合并 + 相机跟随节流（流畅性） */
@@ -2031,6 +2221,7 @@ function schedulePuckMove(heading) {
 function centerOnUser(dur) {
   if (!MMAP || MMAP_STATE !== 'ready' || !navUserPos) return;
   navCamAt = Date.now();
+  markProgrammaticZoom(dur || 0);   // 跟随自身的缩放不算用户手势
   try { MMAP.setZoomAndCenter(17, wgs2gcj(navUserPos.lng, navUserPos.lat), false, dur || 0); } catch (e) { /* noop */ }
 }
 function scheduleNavCamera() {
@@ -2082,8 +2273,8 @@ function stopNavWatch() {
 function cleanupNav() {
   stopNavWatch();
   navUserPos = null;
-  navArriveStreak = 0;
-  navArrivePending = false;
+  navUserSpeed = -1;
+  resetArriveEvidence();
   navOffRouteStreak = 0;
   navRerouting = false;
   setNavLine(null);
@@ -2093,6 +2284,9 @@ function cleanupNav() {
   navLegSteps = [];
   navCumM = []; navTotalM = 0;
   navGuideSig = '';
+  navVoiceLegKey = '';
+  navVoiceStepIdx = -1;
+  navVoiceStepBucket = 0;
   updateNavHud(true);
 }
 /** 宿主注入定位（App 原生 GPS 流）：window.__navGPS(lat, lng, acc, heading, speed) */
@@ -2108,6 +2302,7 @@ window.__travelNavEnter = function () {
   if (!navSession || !NAV_PREVIEW) return;
   enterNavFromPreview();
 };
+
 /** 恢复/刷新会话（页面加载、行程换载时调用）；有活跃会话则同步当前段路线 */
 function refreshNav() {
   if (!planId) return Promise.resolve();
@@ -2144,20 +2339,60 @@ function startNavAt(filteredIdx) {
     startNavWatch(); syncNavLeg();
   }).catch(function () { toast('导航会话创建失败'); });
 }
-/** 阶段流转（arrive / depart / skip / end）；depart/skip 成功后页内切到下一段路线 */
-function navAction(action) {
+/** 单点导航（聊天导航卡）：planId 固定为 nav-<hash>，无行程页的站点链语义。
+ *  这类会话永远是「一个目的地 → 导航收尾」，所以底部只用高德同款极简胶囊，
+ *  不出现「第 X/Y 站 / 已到达 / 跳过此站 / 完成行程」这套行程页文案
+ *  （2026-12-16 用户定稿：简洁，像高德）。 */
+function isSingleNav() {
+  return !!navSession && String(planId).indexOf('nav-') === 0;
+}
+/** 结束导航并关闭轻应用页面（2026-12-15 用户定稿：点退出直接退出当前界面，
+ *  不停留在「导航完成」收尾条）。宿主 _TravelNavPageState 收到 close 即 pop。 */
+function navClosePage() {
+  notifyLight({ event: 'navEnd' });   // 宿主停定位流
+  notifyLight({ event: 'close' });
+  notifyHost({ event: 'close' });     // 行程页宿主（TravelMapBridge）同款语义
+}
+/** 阶段流转（arrive / depart / skip / end）；depart/skip 成功后页内切到下一段路线。
+ *  evidence：自动到达时带上定位证据（lat/lng/acc/distM），服务端会二次核验——
+ *  定位不可信就直接拒掉，绝不因为一串错坐标把行程收尾。 */
+function navAction(action, evidence) {
   if (!navSession || !planId) return;
-  navApi('/travel-map/nav/' + action, { planId: planId }).then(function (j) {
+  // 本地导航（服务端会话拿不回来，见 loadStandaloneNav 的 localSession）：
+  // 没有服务端状态机可推。只有用户点「× 结束导航」才关页；GPS 自动判到的
+  // 「到达」只在本页收尾（黑底直接的完成提示），绝不把刚打开的导航页关掉
+  // ——2026-12-16 真机回归：误判到达会表现为「点开导航卡就直接退出来」。
+  if (navSession.local) {
+    if (action === 'end') { navClosePage(); return; }
+    if (action === 'arrive') {
+      navSession = null;
+      navDoneFlash = true;
+      cleanupNav();
+      renderNav();
+    }
+    return;
+  }
+  // 单点导航没有行程页的「停留/下一站/完成行程」语义——未出发就被推一张
+  // 「完成行程」卡是纯误导（2026-12-15 用户定稿）。
+  // 到达（手动确认或 GPS 自动判定）直接收尾为「导航完成」。
+  if (action === 'arrive' && isSingleNav()) action = 'end';
+  var body = { planId: planId };
+  if (evidence) {
+    body.reason = 'arrive';
+    body.fix = { lat: evidence.lat, lng: evidence.lng, acc: evidence.acc, distM: evidence.distM, remainingM: evidence.remainingM };
+  }
+  navApi('/travel-map/nav/' + action, body).then(function (j) {
     if (!j || j.error) {
-      navArrivePending = false;
-      navArriveStreak = 0;
-      // 服务端会话已不存在（如服务重启清内存）：重同步，Dock 与服务端真实状态对齐
-      refreshNav();
-      toast(j && j.error ? j.error : '操作失败，请重试');
+      // 服务端拒掉自动到达（定位对不上）：证据清零，等更可信的定位再判，
+      // 不打扰用户；只有真正的会话不存在/网络问题才提示。
+      resetArriveEvidence();
+      if (!(evidence && j && j.error === 'not arrived yet')) {
+        refreshNav();
+        toast(j && j.error ? j.error : '操作失败，请重试');
+      }
       return;
     }
-    navArrivePending = false;
-    navArriveStreak = 0;
+    resetArriveEvidence();
     navOffRouteStreak = 0;
     if (j.phase === 'done') { navSession = null; navDoneFlash = true; cleanupNav(); }
     else { navSession = j; }   /* arrive 响应可能带 photoTip（出片提示），随会话对象保留 */
@@ -2183,7 +2418,9 @@ function renderPreviewBar() {
   var info = navLegInfo || {};
   var dur = info.durationMin != null ? fmtMinutes(info.durationMin) : '';
   var dist = info.distanceKm != null ? (info.distanceKm >= 100 ? Math.round(info.distanceKm) : Math.round(info.distanceKm * 10) / 10) + ' 公里' : '';
-  var sig = [from.name, to.name, navModeWord(), dur, dist].join('#');
+  var tl = info.trafficLights;
+  var tlTxt = (tl != null && tl > 0) ? ('途经 ' + tl + ' 个红绿灯') : '';
+  var sig = [from.name, to.name, navModeWord(), dur, dist, tlTxt].join('#');
   if (sig === previewRenderSig && box.classList.contains('on')) return;
   previewRenderSig = sig;
   box.innerHTML =
@@ -2193,6 +2430,7 @@ function renderPreviewBar() {
       '<div class="np-stats"><span class="np-mode">' + escAttr(navModeWord()) + '</span>' +
         (dur ? '<span>约 ' + escAttr(dur) + '</span>' : '') +
         (dist ? '<span>' + escAttr(dist) + '</span>' : '') +
+        (tlTxt ? '<span class="np-tl">' + escAttr(tlTxt) + '</span>' : '') +
         (navLegInfo ? '<span class="np-tag">真实路网</span>' : '<span class="np-tag">规划中…</span>') + '</div>' +
       '<div class="np-btns"><button id="npStart" class="np-start">开始导航</button></div>' +
     '</div>';
@@ -2241,6 +2479,25 @@ function syncRecenterBtn() {
   var btn = $('navRecenter');
   if (!btn) return;
   btn.classList.toggle('on', isNavGoing() && !navFollow && !!navUserPos);
+  // 回中：恢复跟随并立刻锁回用户（2026-12-16 补：此前按钮只有样式从未绑 click，
+  // 用户缩放/拖动暂停跟随后没有任何入口能恢复——主流地图必备交互）。
+  if (!btn._bound) {
+    btn._bound = true;
+    btn.addEventListener('click', function () {
+      if (!isNavGoing() || !navUserPos) return;
+      navFollow = true;
+      centerOnUser(300);
+      syncRecenterBtn();
+    });
+  }
+}
+/** 地图俯仰：浏览/路线详情 45°，导航 58°（跟车视角，看得见前方路口） */
+function syncMapTilt(going) {
+  if (!MMAP || MMAP_STATE !== 'ready') return;
+  var want = going ? 58 : 45;
+  if (Math.abs(navTilt - want) < 0.5) return;
+  navTilt = want;
+  try { MMAP.setPitch(want); } catch (e) { /* SDK 不支持时保持原样 */ }
 }
 function updateNavHud(force) {
   notifyHostGpsState();
@@ -2249,6 +2506,7 @@ function updateNavHud(force) {
   document.body.classList.toggle('nav-going', going);
   if (guide) guide.classList.toggle('on', going);
   syncRecenterBtn();
+  syncMapTilt(going);
   if (!going) return;
   var cur = (navSession.stops && navSession.stops[navSession.curIdx]) || { name: '目的地' };
   var action = '正在规划路线…', roadTxt = cur.name || '', distTxt = '', iconMode = 'arrow', iconDeg = 0;
@@ -2265,6 +2523,8 @@ function updateNavHud(force) {
     if (remainMin > 0) {
       var etaAt = new Date(Date.now() + remainMin * 60000);
       clockTxt = '预计 ' + pad2(etaAt.getHours()) + ':' + pad2(etaAt.getMinutes()) + ' 到达';
+      var tl = navLegData.trafficLights;
+      if (tl != null && tl > 0) clockTxt += ' · 途经 ' + tl + ' 个红绿灯';
     }
     var dest = navSession.stops && navSession.stops[navSession.curIdx];
     var dDestM = (dest && dest.lat != null && navUserPos) ? haversineKm(navUserPos, dest) * 1000 : null;
@@ -2331,6 +2591,108 @@ function updateNavHud(force) {
   setTextIfChanged($('ndRemainClock'), clockTxt);
 }
 
+/* ══════════════════ 导航语音播报（2026-12-15） ══════════════════
+   转向（300m/120m 两档）、偏航重算、到达 说人话即可，不追隧道级时机。
+   纯后台播报：页面上不放任何语音控件（2026-12-16 用户定稿）。
+   发声出口：
+     · iOS WKWebView 自带 speechSynthesis → 直接本地念；
+     · Android System WebView 没有可用的语音合成（window.speechSynthesis 不可靠）
+       → 走宿主系统 TTS：把句子经 TravelNavBridge 的 speak 事件交宿主
+       （Dart NavVoiceService → 原生 NavVoicePlugin），确保真机一定有导航语音提醒。 */
+var IS_ANDROID_WEBVIEW = /Android/i.test((navigator && navigator.userAgent) || '');
+var navVoiceOn = true;
+var navVoiceLegKey = '';      // 已播过「开始导航」的段键
+var navVoiceStepIdx = -1;     // 已播报到的步骤下标
+var navVoiceStepBucket = 0;   // 该步骤的播报档位：0 未播 / 1 三百米 / 2 一百米 / 9 已到达
+var navVoiceAt = 0;           // 上一条播报时刻（防抖，避免两句挤在一起）
+
+function navSpeakNow(text) {
+  if (!navVoiceOn || !text) return;
+  var now = Date.now();
+  if (now - navVoiceAt < 1000) return;
+  navVoiceAt = now;
+  // Android WebView 的 speechSynthesis 不可靠（常常存在但不出声）：一律走宿主系统 TTS
+  if (!IS_ANDROID_WEBVIEW) {
+    try {
+      if (window.speechSynthesis && typeof SpeechSynthesisUtterance === 'function') {
+        var u = new SpeechSynthesisUtterance(text);
+        u.lang = 'zh-CN';
+        u.rate = 1.05;
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(u);
+        return;
+      }
+    } catch (e) { /* 没有 Web Speech：落回宿主 TTS */ }
+  }
+  notifyLight({ event: 'speak', text: text });
+}
+/** 播报文案：距离档 + 动作 + 进入路名（高德 steps 的 action/assistant/road 已归一） */
+function navVoiceStepText(step, distM) {
+  var head = '';
+  if (distM > 0) {
+    if (distM <= 150) head = '前方' + Math.max(10, Math.round(distM / 10) * 10) + '米';
+    else if (distM <= 800) head = '前方' + Math.round(distM / 50) * 50 + '米';
+    else head = '前方' + (Math.round(distM / 100) / 10) + '公里';
+  }
+  var act = str(step.action).trim();
+  if (!act) {
+    // 没有动作词就直接念高德给的整句，不自造方向
+    return str(step.instruction).trim() || (head + '继续沿当前道路行驶');
+  }
+  if (act.indexOf('进入') >= 0) return head + act;
+  var tail = str(step.assistant).trim() || str(step.road).trim();
+  if (!tail) return head + act;
+  if (/^[进沿]/.test(tail)) return head + act + tail;   // assistant 本身就带「进入/沿」
+  // 直行不能说成「进入某路」——本来就在这条路上
+  if (act.indexOf('直行') >= 0) return head + act + '，沿' + tail + '继续行驶';
+  return head + act + '，进入' + tail;
+}
+/** 位置更新时判一次：该不该播、播哪句（同一档位只播一次，切步骤即重置） */
+function navVoiceTick() {
+  if (!navVoiceOn || !isNavGoing() || !navLegData) return;
+  var totalM = (navLegData.distanceKm || 0) * 1000;
+  var near = navUserPos ? nearestOnRoute(navUserPos) : null;
+  var progressM = near ? near.progressM : 0;
+  var remainM = Math.max(0, totalM - progressM);
+  // 每段开头报一次全程（与高德一致；只报一次，不重复）
+  if (navLegKey && navVoiceLegKey !== navLegKey && remainM > 200) {
+    var firstLeg = !navVoiceLegKey;   // 首次进这段 vs 偏航重算后的新段
+    navVoiceLegKey = navLegKey;
+    navVoiceStepIdx = -1;
+    navVoiceStepBucket = 0;
+    var km = totalM >= 1000
+      ? (Math.round(totalM / 100) / 10) + '公里'
+      : Math.round(totalM / 10) * 10 + '米';
+    var min = Math.max(1, Math.round(navLegData.durationMin || (totalM / 1000 / 0.6)));
+    var tl = navLegData.trafficLights;
+    var tlPart = (tl != null && tl > 0) ? ('，途经' + tl + '个红绿灯') : '';
+    navSpeakNow((firstLeg ? '开始导航' : '已重新规划路线') + '，全程' + km + '，预计' + min + '分钟' + tlPart);
+    return;
+  }
+  if (remainM <= 60) {
+    if (navVoiceStepBucket !== 9) {
+      navVoiceStepBucket = 9;
+      navVoiceStepIdx = -1;
+      navSpeakNow('已到达目的地附近');
+    }
+    return;
+  }
+  var idx = -1, step = null;
+  for (var i = 0; i < navLegSteps.length; i++) {
+    if (navLegSteps[i].endM > progressM + 1) { idx = i; step = navLegSteps[i]; break; }
+  }
+  if (!step) return;
+  var d = Math.max(0, step.endM - progressM);
+  var bucket = d <= 130 ? 2 : (d <= 320 ? 1 : 0);
+  if (bucket === 0) return;                    // 还远，不吵
+  if (idx !== navVoiceStepIdx) {               // 换步骤：档位重来
+    navVoiceStepIdx = idx;
+    navVoiceStepBucket = 0;
+  }
+  if (bucket <= navVoiceStepBucket) return;    // 同一档不重复播
+  navVoiceStepBucket = bucket;
+  navSpeakNow(navVoiceStepText(step, d));
+}
 /** 渲染地图底部导航 Dock（going / stay / done 三态） */
 var navRenderSig = '';
 function renderNav() {
@@ -2354,15 +2716,57 @@ function renderNav() {
   if (!navSession) {   // done 收尾
     dock.innerHTML = '<div class="nd-done"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 L9.5 18 L20 6.5"/></svg><div class="t">导航完成</div><button id="ndDoneOk">收起</button></div>';
     var okBtn = $('ndDoneOk');
-    if (okBtn) okBtn.addEventListener('click', function () { navDoneFlash = false; renderNav(); });
+    if (okBtn) okBtn.addEventListener('click', function () {
+      navDoneFlash = false;
+      if (NAV_STANDALONE) { navClosePage(); return; }   // 轻应用：退出当前界面
+      renderNav();   // 行程页：仅收起 Dock
+    });
     updateNavHud(true);
     return;
   }
   var going = navSession.phase === 'going';
+  var single = isSingleNav();
+  if (single) {
+    // 极简导航条（高德同款，2026-12-15 用户定稿）：底部一行——× 结束 + 剩余
+    // 时间/距离/到达时刻。不设「已到达」按钮：到达由定位自动判定
+    // （navOnPositionUpdate 连续 3 次落进目的地半径 → 自动收尾「导航完成」）。
+    dock.innerHTML = '<div class="nd-card nd-bar">' +
+      '<button class="nd-x" id="ndEnd" aria-label="结束导航">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>' +
+      '</button>' +
+      '<div class="nd-mid">' +
+        '<div class="nd-l1"><span id="ndRemainEta">--</span><span class="sep">·</span><span id="ndRemainDist">--</span></div>' +
+        '<div class="nd-l2" id="ndRemainClock"></div>' +
+      '</div>' +
+      '<button class="nd-over" id="ndOverview" aria-label="查看全程">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 19.5a3 3 0 1 1 0-6h11a3 3 0 1 0 0-6H8"/><path d="M10.5 4.8 8 7.5l2.5 2.7"/></svg>' +
+      '</button>' +
+    '</div>';
+    var endBtn = $('ndEnd');
+    if (endBtn) endBtn.addEventListener('click', function () {
+      // 先结束服务端会话（本地会话没有可推的状态机；失败也继续），然后直接退出界面
+      if (navSession && navSession.local) { navClosePage(); return; }
+      navApi('/travel-map/nav/end', { planId: planId }).catch(function () {}).then(navClosePage);
+    });
+    var overBtn = $('ndOverview');
+    if (overBtn) overBtn.addEventListener('click', function () {
+      // 高德同款右侧图标：一键看全程（停止跟随、把整段路线缩进视野）
+      navFollow = false;
+      navLegFramed = true;
+      frameCurrentLeg(0);
+      syncRecenterBtn();
+    });
+    navGuideSig = '';
+    updateNavHud(true);
+    notifyLight({ event: 'ready' });
+    return;
+  }
   var cur = navSession.stops[navSession.curIdx] || { name: '' };
   var nxt = navSession.stops[navSession.curIdx + 1] || null;
   var agentLine = going
-    ? (navUserPos ? '跟着蓝色路线走；到了按「已到达」，或我按定位自动确认。' : '正在获取你的定位与实时路线；到了按「已到达」。')
+    ? (single
+        ? (navUserPos ? '跟着蓝色路线走，到达后导航自动收尾；也可按「已到达」结束。' : '正在获取你的定位与实时路线；到达后自动收尾。')
+        : (navUserPos ? '跟着蓝色路线走；到了按「已到达」，或我按定位自动确认。' : '正在获取你的定位与实时路线；到了按「已到达」。'))
     : (nxt ? '慢慢逛～出发时按下面按钮，路线直接画到「' + esc(nxt.name) + '」。'
            : '最后一站逛完按「完成行程」，我给你收尾。');
   var tip = (!going && navSession.photoTip && typeof navSession.photoTip === 'object') ? navSession.photoTip : null;
@@ -2386,7 +2790,7 @@ function renderNav() {
     '<div class="nd-agent"><span class="sv">✦</span><span>' + agentLine + '</span></div>' +
     '<div class="nd-btns">' +
     '<button class="nd-main" id="ndMain">' + mainLabel + '</button></div>' +
-    '<div class="nd-mini">' + (going ? '<button id="ndSkip">跳过此站</button>' : '<span></span>') +
+    '<div class="nd-mini">' + (going && !single ? '<button id="ndSkip">跳过此站</button>' : '<span></span>') +
     '<button id="ndEnd">结束导航</button></div>' +
     '</div>';
   $('ndMain').addEventListener('click', function () { navAction(going ? 'arrive' : 'depart'); });
@@ -2439,10 +2843,34 @@ $('retryBtn').addEventListener('click', function () { if (planId) loadPlanById(p
 // 旋转/尺寸变化只重建标记（高德 resizeEnable 自己保持中心与级别），
 // 不重置 camKey——否则用户手动拖过地图会被转屏拽回当前站。
 var resizeRaf = 0;
+var lastViewportW = window.innerWidth;
 window.addEventListener('resize', function () {
-  if (!PLAN || resizeRaf) return;
+  if (resizeRaf) return;
+  if (!PLAN && !NAV_STANDALONE) return;
   // 旋转/软键盘弹起会连发多次 resize：合并到下一帧再重绘，避免全量重建 Markers 卡顿
-  resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; if (PLAN) renderMap(); });
+  resizeRaf = requestAnimationFrame(function () {
+    resizeRaf = 0;
+    if (PLAN) { renderMap(); return; }
+    // 单点导航：预载期用虚拟尺寸（420×760）建图，宿主挂载后视口第一次变真
+    // → 重新取景当前段，让打开的 first frame 就是正确构图
+    var w = window.innerWidth;
+    if (NAV_STANDALONE && w > 10 && lastViewportW <= 10) {
+      if (MMAP_STATE === 'failed') {
+        // 挂载后有渲染表面了：预载期的 GL 失败立刻翻案，不等背退定时器
+        setTimeout(function () {
+          if (MMAP_STATE !== 'failed') return;
+          MMAP_STATE = 'idle';
+          mmapFailedAt = 0;
+          if (MMAP) { try { MMAP.destroy(); } catch (e2) { /* noop */ } MMAP = null; }
+          ensureNavMap(0);
+        }, 350);
+      } else if (MMAP_STATE === 'ready' && navLegData && !isNavGoing()) {
+        navLegFramed = false;
+        frameCurrentLeg(0);
+      }
+    }
+    lastViewportW = w;
+  });
 });
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') { setView('home'); closeSheet(); }
@@ -2497,7 +2925,7 @@ window.__travelPanel = {
   setTheme: function () { /* 移动页固定深色令牌；保留 API 兼容 */ },
   setDefaultCenter: function () { /* 中心随载荷 center 走 */ },
   flyTo: function (lat, lng, zoom) {
-    try { if (MMAP && MMAP_STATE === 'ready') MMAP.setZoomAndCenter(zoom == null ? 16 : Number(zoom), wgs2gcj(Number(lng), Number(lat)), false, 600); } catch (e) { /* noop */ }
+    try { if (MMAP && MMAP_STATE === 'ready') { markProgrammaticZoom(600); MMAP.setZoomAndCenter(zoom == null ? 16 : Number(zoom), wgs2gcj(Number(lng), Number(lat)), false, 600); } } catch (e) { /* noop */ }
   },
   showDay: function (i) { state.day = clamp(Number(i) || 0, 0, PLAN ? PLAN.days.length - 1 : 0); state.cur = 0; render(); },
   /** 原生侧一次性同步「天 + 当前站」。旧写法 showDay（重置首站）+ focusStop
@@ -2536,7 +2964,7 @@ function hideEmpty() {
 
 /** 读服务端真实行程仓库（Agent 生成后落盘的 StoredTravelPlan） */
 function loadRealPlan(pid, attempt) {
-  fetch(apiBase() + '/travel/plans/' + encodeURIComponent(pid), { headers: { Accept: 'application/json' } })
+  ownFetch(apiBase() + '/travel/plans/' + encodeURIComponent(pid), { headers: { Accept: 'application/json' } })
     .then(function (r) {
       if (r.status === 404) throw new Error('missing');
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -2558,7 +2986,7 @@ function loadAnyPlan(id, attempt) {
 }
 
 function loadPlanById(id, attempt) {
-  fetch(apiBase() + '/travel-plans/' + id, { headers: { Accept: 'application/json' } })
+  ownFetch(apiBase() + '/travel-plans/' + id, { headers: { Accept: 'application/json' } })
     .then(function (r) {
       if (r.status === 404) throw new Error('expired');
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -2584,22 +3012,77 @@ function loadStandaloneNav() {
   // 会话与路网两路并发（少一次串行 RTT，进入预览/导航更快；结果进 navLegCache 复用）。
   if (NAV_HINT) fetchLeg(legSpecOf(NAV_HINT.from, NAV_HINT.to, navProfile()));
   var tries = 0;
+  var rebuilt = false;
+  /**
+   * 会话不在了就按卡片自带的起终点原地重建（2026-12-15 真机实证根因）：
+   * 单点导航到达即收尾（GPS 连续三次进目的地半径 → arrive → 服务端 end，
+   * 会话被删除），用户回头再点同一张卡必然只剩一句「导航会话已过期」；
+   * 12h 空闲/服务重启同理。导航卡本身带着 from/to，重建即可，不该让卡失效。
+   */
+  function rebuild() {
+    if (rebuilt || !NAV_HINT || String(planId).indexOf('nav-') !== 0) return Promise.resolve(false);
+    rebuilt = true;
+    return navApi('/travel-map/nav/session', {
+      planId: planId,
+      stops: [NAV_HINT.from, NAV_HINT.to],
+      startIndex: 1,   // 起点只作本段出发地，当前目标是终点（与 Agent 建会话同口径）
+      mode: navMode(),
+    }).then(function (j) {
+      if (!j || j.error) return false;
+      navSession = j;
+      return true;
+    }).catch(function () { return false; });
+  }
+  function enter() {
+    hideEmpty();
+    if (NAV_PREVIEW) {
+      if (!NAV_ENTER_PENDING) renderPreviewBar();
+    } else {
+      navNoteHost();
+    }
+    // 单点导航没有行程载荷：原建图入口（renderMap→tryMapRender）依赖 PLAN，
+    // 这里显式建图，否则全屏导航页只有 Dock、没有地图。
+    ensureNavMap();
+  }
+  /**
+   * 兜底：服务端会话拿不回来（12h 过期 / 服务重启 / 建会话被拒）时，不再甩
+   * 「导航会话已过期」空白页——那等于把地图和导航一起弄没了（2026-12-16 实测）。
+   * 卡片本身带着起终点，就地起一段本地导航：地图照建、路网照画、引导与播报照跑，
+   * 到达/结束只是关页面（本地会话没有服务端状态机可推）。
+   */
+  function localSession() {
+    if (!NAV_HINT) return false;
+    navSession = {
+      planId: planId,
+      phase: 'going',
+      curIdx: 1,
+      legIndex: 1,
+      total: 1,
+      local: true,
+      stops: [
+        { name: NAV_HINT.from.name, lat: NAV_HINT.from.lat, lng: NAV_HINT.from.lng },
+        { name: NAV_HINT.to.name, lat: NAV_HINT.to.lat, lng: NAV_HINT.to.lng }
+      ]
+    };
+    navDoneFlash = false;
+    navFollow = true;
+    return true;
+  }
   function attempt() {
     refreshNav().then(function () {
-      if (navSession) {
-        hideEmpty();
-        if (NAV_PREVIEW) {
-          if (!NAV_ENTER_PENDING) renderPreviewBar();
-        } else {
-          navNoteHost();
+      if (navSession) { enter(); return; }
+      return rebuild().then(function (ok) {
+        if (ok) { refreshNav().then(enter); return; }
+        if (++tries < 2) { setTimeout(attempt, 700); return; }
+        if (localSession()) {
+          renderNav();
+          startNavWatch();
+          syncNavLeg();
+          enter();
+          return;
         }
-        // 单点导航没有行程载荷：原建图入口（renderMap→tryMapRender）依赖 PLAN，
-        // 这里显式建图，否则全屏导航页只有 Dock、没有地图。
-        ensureNavMap();
-        return;
-      }
-      if (++tries < 4) { setTimeout(attempt, 700); return; }
-      showEmpty('导航会话已过期', '请在对话里让 Agent 重新发起导航（会话有效期 12 小时）', false);
+        showEmpty('未带上起终点', '请在对话里让 Agent 重新发起导航', false);
+      });
     });
   }
   attempt();
@@ -2618,6 +3101,7 @@ function ensureNavMap(tries) {
     return;
   }
   if (MMAP_STATE === 'ready') { syncNavLeg(); return; }
+  // failed 的重建由 mmapFail 的背退定时器驱动，这里不自行重试
   if (MMAP_STATE === 'loading' || MMAP_STATE === 'failed') return;
   var cur = navSession.stops && navSession.stops[navSession.curIdx];
   var anchor = (cur && cur.lat != null && cur.lng != null)

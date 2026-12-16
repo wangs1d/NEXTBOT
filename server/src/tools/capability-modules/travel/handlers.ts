@@ -394,7 +394,10 @@ export async function buildNavigationResult(
   let fromSource: "given" | "current-location" = "given";
   if (fromText) {
     fromPoint = await resolvePoint(fromText);
-    fromLabel = fromText;
+    // 起点传的是坐标串时，不能把坐标当地名下发给客户端：卡面（地图上的起/终
+    // 标签、标题、正文）一律不许出现经纬度（2026-10-08 定规，2026-12-16 又见
+    // 「导航卡地图左上角显示经纬度」）。留空由卡面回落成「起点」。
+    fromLabel = looksLikeCoord(fromText) ? "" : fromText;
   } else {
     const loc = await resolveCurrentPoint(context);
     if (loc) {

@@ -29,6 +29,7 @@ import "../core/services/local_notification_service.dart";
 import "../core/services/local_notification_actions.dart";
 import "../core/services/ongoing_status_service.dart";
 import "../core/services/tts_player.dart";
+import "../core/services/voice_playback_queue.dart";
 import "../core/services/travel_plan_session_store.dart";
 import "../core/services/ws_chat_service.dart";
 import "../core/services/ws_event_router.dart";
@@ -183,6 +184,8 @@ class MobileChatController extends ChangeNotifier {
     }
     _service.connect();
     _store = historyStore ?? IsarLocalHistoryStore(userPin: ApiConfig.localPin);
+    // 未读语音连播：注入同一份本地 history store，已读状态跟随 PIN 加密落盘。
+    unawaited(VoicePlaybackQueue.instance.attach(_store));
     // 凭据变更订阅（2026-12-13 根修）：登录/换号/登出后按新身份重新对账。
     // 测试（_ownsConnection）同样生效——凭据存取是纯本地文件，不连网络。
     _credentialsChangedRemover =
@@ -215,6 +218,15 @@ class MobileChatController extends ChangeNotifier {
   final Map<String, _ServerHistorySync> _serverHistorySync =
       <String, _ServerHistorySync>{};
 
+  /// 每个线程正在进行的服务端历史拉取（2026-12-16 预加载收口）。
+  ///
+  /// 预加载在后台先发起拉取、用户此时点进该旁聊：进入路径必须复用同一份
+  /// 在途 Future 并等它收口。此前 `phase == syncing` 直接 return 0，进入
+  /// 立刻结束、首帧空白，历史等后台请求回来才「跳」出来——正是「预加载了
+  /// 但第一次点进去还要等」的根因。
+  final Map<String, Future<int>> _serverHistoryInflight =
+      <String, Future<int>>{};
+
   _ServerHistorySync _syncStateFor(String key) =>
       _serverHistorySync.putIfAbsent(key, _ServerHistorySync.new);
 
@@ -237,6 +249,11 @@ class MobileChatController extends ChangeNotifier {
   /// messageId 判重，才谈得上「补投只补缺」。
   bool _historyReady = false;
   final List<Map<String, dynamic>> _pendingReplays = <Map<String, dynamic>>[];
+
+  /// 启动预加载闸门（2026-12-16）：本地历史恢复 + 首次服务端历史回填（含失败）
+  /// 都结束后完成。根组件启动纯黑过渡等它放行，保证进主壳时历史已渲染出来。
+  final Completer<void> _bootPreloadGate = Completer<void>();
+  Future<void> get bootPreloadReady => _bootPreloadGate.future;
 
   /// 透传的 card.update 可能比原消息先到（冷启动取件早于历史合并），先排队。
   final List<Map<String, dynamic>> _pendingPushedCardUpdates =
@@ -418,6 +435,19 @@ class MobileChatController extends ChangeNotifier {
 
   /// 当前旁聊标题（null = 主会话）。
   String? get activeSideTitle => _activeSideTitle;
+
+  /// 进入的旁聊「已知有历史、但消息还没落屏」。
+  ///
+  /// 为 true 时聊天页不能渲染空态问候（见 mobile_chat_page 的空态分支）——
+  /// 否则每次进旁聊都会先闪一句「有什么能够帮你的？」，再被历史顶掉
+  /// （2026-12-16 用户反馈「刚进先显示一段内容，然后才把历史拉出来」）。
+  bool _activeSideHistoryPending = false;
+
+  /// 当前刻意留白等历史落屏（不让空态问候抢先上屏）。
+  bool get isActiveHistoryPending => _activeSideHistoryPending;
+
+  /// 旁聊本地历史预取进行中的线程键（防重复读取 / 与进入时的读取竞态）。
+  final Set<String> _sidePrefetching = <String>{};
 
   // ===== 线程级 turn 运行态（2026-11-12 P1 多会话并发）=====
   //
@@ -625,7 +655,14 @@ class MobileChatController extends ChangeNotifier {
   }
 
   /// 进入旁聊（独立线程）：切到该线程的消息桶 → 恢复本地历史 → 拉服务端线程历史。
-  Future<bool> enterSideChat({required String sessionId}) async {
+  ///
+  /// [hasHistory] 来自侧边栏列表的 messageCount：>0 表示这条旁聊确实有历史。
+  /// 本地桶还没内容时先挂起空态问候（[isActiveHistoryPending]），等历史落屏
+  /// 再显示——否则会先闪一句问候再被历史顶掉。
+  Future<bool> enterSideChat({
+    required String sessionId,
+    bool hasHistory = false,
+  }) async {
     if (sessionId.trim().isEmpty || sessionId == _activeSessionKey) return true;
     final String key = sessionId.trim();
     _activateSession(
@@ -633,12 +670,116 @@ class MobileChatController extends ChangeNotifier {
       serverSessionId: key,
       sideSessionId: key,
     );
+    _activeSideHistoryPending =
+        hasHistory && (_sessionMessages[key]?.isEmpty ?? true);
     notifyListeners();
     // 历史同步必须 await：多会话并发下它与 WS 事件共享 trace 归属，
     // 后台fire-and-forget 会让 chunk 落错线程（side_chat_concurrent_turns_test）。
     // 不挡 UI 的做法在主壳 _openSideChat：动画/标题在 await 之前立即更新。
-    await _loadSessionHistory(key);
+    try {
+      await _loadSessionHistory(key);
+    } finally {
+      if (_activeSideHistoryPending && _activeSessionKey == key) {
+        _activeSideHistoryPending = false;
+        notifyListeners();
+      }
+    }
     return true;
+  }
+
+  /// 旁聊线程历史预取（2026-12-16）：侧边栏列表到手就把各线程的本地缓存
+  /// 读进内存桶，点进旁聊首帧直接有历史，不必再等一次缓存落屏。
+  ///
+  /// [warmServer] 时对「本地桶为空」（换设备/清数据/存量老线程）且服务端
+  /// 确有历史的旁聊提前发起服务端回填——此前只预热 `keys.first` 一条，
+  /// 点其他旁聊仍要现场等网络。预热与进入共用同一份在途 Future，不会重复
+  /// 拉取；[serverHistoryKeys] 缺省时对全部本地为空的前 [serverCap] 条预热。
+  Future<void> prefetchSideChatThreads(
+    Iterable<String> sessionIds, {
+    int cap = 32,
+    int serverCap = 8,
+    bool warmServer = false,
+    Set<String>? serverHistoryKeys,
+  }) async {
+    final List<String> keys = <String>[];
+    for (final String raw in sessionIds) {
+      final String key = raw.trim();
+      if (key.isEmpty || keys.contains(key)) continue;
+      keys.add(key);
+      if (keys.length >= cap) break;
+    }
+    if (keys.isEmpty) return;
+    // 本地缓存有界并发读入内存桶（原先逐条串行 await，长列表时后面的
+    // 旁聊要排队等前面的读完）。
+    int localCursor = 0;
+    Future<void> localWorker() async {
+      while (true) {
+        final int i = localCursor++;
+        if (i >= keys.length) return;
+        await _prefetchSideChatLocal(keys[i]);
+      }
+    }
+
+    final int localWorkers = keys.length < 4 ? keys.length : 4;
+    await Future.wait(<Future<void>>[
+      for (int i = 0; i < localWorkers; i++) localWorker(),
+    ]);
+
+    if (!warmServer) return;
+    final List<String> needServer = <String>[];
+    for (final String key in keys) {
+      if (_sessionMessages[key]?.isNotEmpty ?? false) continue;
+      if (serverHistoryKeys != null && !serverHistoryKeys.contains(key)) continue;
+      if (needServer.length >= serverCap) break;
+      needServer.add(key);
+    }
+    if (needServer.isEmpty) return;
+    // 服务端预热有界并发（最多 4 条同时拉）。结果进同步状态机，进入旁聊
+    // 时直接复用同一份在途请求，既不重复发也不提前返回空。
+    int serverCursor = 0;
+    Future<void> serverWorker() async {
+      while (true) {
+        final int i = serverCursor++;
+        if (i >= needServer.length) return;
+        await _pullServerHistoryFor(needServer[i]);
+      }
+    }
+
+    final int serverWorkers = needServer.length < 4 ? needServer.length : 4;
+    for (int i = 0; i < serverWorkers; i++) {
+      unawaited(serverWorker());
+    }
+  }
+
+  /// 单个旁聊线程的本地历史读入内存桶（预取用，幂等）。
+  Future<void> _prefetchSideChatLocal(String key) async {
+    if (_sessionMessages[key]?.isNotEmpty ?? false) return;
+    if (!_sidePrefetching.add(key)) return;
+    try {
+      final List<ChatMessage> visible = (await _store.listMessages(key))
+          .where((ChatMessage m) =>
+              m.role != "assistant" ||
+              stripRecapEchoBlocks(m.text).trim().isNotEmpty)
+          .toList();
+      if (visible.isEmpty) return;
+      final List<ChatMessage> bucket =
+          _sessionMessages.putIfAbsent(key, () => <ChatMessage>[]);
+      final Set<String> ids = bucket.map((ChatMessage m) => m.messageId).toSet();
+      final List<ChatMessage> missing = visible
+          .where((ChatMessage m) => !ids.contains(m.messageId))
+          .toList();
+      if (missing.isEmpty) return;
+      if (bucket.isEmpty) {
+        bucket.addAll(missing);
+      } else {
+        bucket.insertAll(0, missing);
+      }
+      if (_activeSessionKey == key) notifyListeners();
+    } catch (e) {
+      debugPrint("[MobileChatController] 旁聊历史预取失败($key): $e");
+    } finally {
+      _sidePrefetching.remove(key);
+    }
   }
 
   /// 删除旁聊后清本地痕迹：服务端线程已由 DELETE 清空，本地 store / 内存桶
@@ -650,6 +791,7 @@ class MobileChatController extends ChangeNotifier {
     }
     _sessionMessages.remove(sessionId);
     _serverHistorySync.remove(sessionId);
+    _serverHistoryInflight.remove(sessionId);
     try {
       await _store.deleteMessagesForSession(sessionId);
     } catch (e) {
@@ -682,6 +824,8 @@ class MobileChatController extends ChangeNotifier {
     _activeServerSessionId = serverSessionId;
     _activeSideSessionId = sideSessionId;
     _activeSideTitle = null;
+    // 切线程先撤掉「等历史」留白：由 enterSideChat 按目标线程重新判定。
+    _activeSideHistoryPending = false;
     // 内联规划流按线程绑定（2026-12-11）：切线程时把旧线程的流收起（绑定已
     // 由 onActiveChanged 落库），目标线程的流由随后的 _loadSessionHistory 恢复。
     final TravelPlanFlowController? flow = _planFlow;
@@ -937,7 +1081,9 @@ class MobileChatController extends ChangeNotifier {
     // 判重后才落屏——已存在的消息直接跳过，按钮不再复活。
     _historyReady = true;
     _flushPendingReplays();
-    unawaited(_pullServerHistory());
+    unawaited(_pullServerHistory().whenComplete(() {
+      if (!_bootPreloadGate.isCompleted) _bootPreloadGate.complete();
+    }));
     // 内联规划流恢复（2026-12-11）：本地历史与本机规划绑定就绪后，按
     // sessionId 从服务端拉回整条问答流（含最终行程卡），重启不再丢卡。
     unawaited(_restorePlanFlowSession());
@@ -1024,6 +1170,9 @@ class MobileChatController extends ChangeNotifier {
       } catch (e) {
         debugPrint("[MobileChatController] 线程本地历史加载失败: $e");
       }
+    } else {
+      // 预取/之前进过已有内容：媒体仍在进入时预热一次（磁盘已命中的直接跳过）。
+      _warmHistoryMedia(bucket);
     }
     await _pullServerHistoryFor(key);
   }
@@ -1269,15 +1418,31 @@ class MobileChatController extends ChangeNotifier {
   /// - 无游标（冷启动 / 换设备）：先取最近窗口 + 旧行，再从序号 0 向前
   ///   逐页扫到尾，全部轮次（含照片 URL）都能拉出。
   /// 按 user 锚去重后落本地。
-  Future<int> _pullServerHistoryFor(String key) async {
+  /// 服务端线程历史拉取入口：同一线程键共享在途 Future（2026-12-16）。
+  ///
+  /// 预加载先发起、进入再调一次时复用同一份请求并一起等待收口，不再出现
+  /// 「见到 syncing 就返回 0 → 首帧空白 → 后台回来才跳出历史」。
+  Future<int> _pullServerHistoryFor(String key) {
+    final Future<int>? running = _serverHistoryInflight[key];
+    if (running != null) return running;
+    late final Future<int> job;
+    job = _pullServerHistoryForImpl(key).whenComplete(() {
+      if (identical(_serverHistoryInflight[key], job)) {
+        _serverHistoryInflight.remove(key);
+      }
+    });
+    _serverHistoryInflight[key] = job;
+    return job;
+  }
+
+  Future<int> _pullServerHistoryForImpl(String key) async {
     // 凭据就绪门（2026-12-13 根修）：账号级同步必须等本机凭据加载完成。
     // 冷启动凭据未就绪时请求会以 guest 身份被服务端裁决（数据与账号隔离），
     // 拿到「200 + 空」后一旦被旧闸门当成功，空历史就永久固化。真正未登录
     // 的设备在 ensureLoaded 后仍无凭据，按 guest 视角继续（其数据本来就隔离）。
     await AccessCredentialStore.instance.ensureLoaded();
     final _ServerHistorySync sync = _syncStateFor(key);
-    if (sync.phase == _ServerHistorySyncPhase.done ||
-        sync.phase == _ServerHistorySyncPhase.syncing) {
+    if (sync.phase == _ServerHistorySyncPhase.done) {
       return 0;
     }
     sync.phase = _ServerHistorySyncPhase.syncing;
@@ -1494,6 +1659,7 @@ class MobileChatController extends ChangeNotifier {
   void _onCredentialsChanged() {
     if (_disposed) return;
     _serverHistorySync.clear();
+    _serverHistoryInflight.clear();
     unawaited(_pullServerHistory());
   }
 
@@ -2598,6 +2764,7 @@ class MobileChatController extends ChangeNotifier {
         }
         if (isReconnect && !_ownsConnection) {
           _serverHistorySync.clear();
+          _serverHistoryInflight.clear();
           unawaited(_reconcileAfterReconnect());
         }
       case "agent.location_request":
@@ -2765,6 +2932,9 @@ class MobileChatController extends ChangeNotifier {
   /// turn 级事件（turn_started / interim）入口：按 threadId 开占位泡 + 状态复位。
   void _handleTurnBegin(Map<String, dynamic> payload) {
     final String threadKey = _threadKeyOf(payload);
+    // 开轮即登记 trace→线程：只有语音条、没有任何正文 chunk 的轮次（旧服务端
+    // 语音事件不带 threadId）也能按 traceId 找回正确线程。
+    _rememberTraceThread(payload["traceId"]?.toString(), threadKey);
     _openStreamingMessage(payload, threadKey);
     _beginTurnActivity(threadKey);
   }
@@ -3043,8 +3213,15 @@ class MobileChatController extends ChangeNotifier {
     if (body.isEmpty) return;
     // 服务端主动触达只回主界面（2026-11-12 用户定调）：旁聊是用户主动开的
     // 旁支上下文，提醒/升级链弹窗与旁聊内容无关，落旁聊线程会「回错会话」。
+    final String serverMessageId = payload["messageId"]?.toString() ?? "";
+    final String reminderId = serverMessageId.isNotEmpty
+        ? serverMessageId
+        : "assistant-reminder-${DateTime.now().microsecondsSinceEpoch}";
+    if (_mainThreadMessages.any((ChatMessage m) => m.messageId == reminderId)) {
+      return;
+    }
     final ChatMessage reminder = ChatMessage(
-      messageId: "assistant-reminder-${DateTime.now().microsecondsSinceEpoch}",
+      messageId: reminderId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: body,
@@ -3323,8 +3500,10 @@ class MobileChatController extends ChangeNotifier {
     if (text.isEmpty) return;
     final String sourceId =
         (payload["messageId"] ?? payload["deliveryId"] ?? "").toString();
+    // 服务端 WAL 行用 payload.messageId 作 messageId：客户端沿用同一个 id，
+    // 历史回填才能按 id 去重（否则同一句主动语音会在重启后出现两遍）。
     final String messageId = sourceId.isNotEmpty
-        ? "assistant-voice-proactive-$sourceId"
+        ? sourceId
         : "assistant-voice-proactive-${DateTime.now().microsecondsSinceEpoch}";
     if (_mainThreadMessages.any((ChatMessage m) => m.messageId == messageId)) {
       return;
@@ -3525,8 +3704,11 @@ class MobileChatController extends ChangeNotifier {
   /// 语音条落地（agent.voice.message，与桌面 main.dart:2244 同构）。
   ///
   /// 服务端推来的 payload：messageId / text / transcript / mediaUrl / durationMs /
-  /// skippedReason。有 mediaUrl 落 contentType=audio + audio 附件（渲染可重播气泡）；
+  /// skippedReason / threadId。有 mediaUrl 落 contentType=audio + audio 附件（渲染可重播气泡）；
   /// 无 mediaUrl（TTS 失败降级）落纯文本消息，让用户至少看见内容。
+  ///
+  /// 线程归属（2026-12-16 根修）：语音条必须落回触发它的线程。此前固定落主线程，
+  /// 在旁聊里让 Agent 发语音时表现为「工具调用成功、对话里却没有语音条」。
   void _handleVoiceMessageEvent(Map<String, dynamic> payload) {
     final String messageId = payload["messageId"]?.toString() ??
         "voice-${DateTime.now().microsecondsSinceEpoch}";
@@ -3535,6 +3717,7 @@ class MobileChatController extends ChangeNotifier {
     final String? mediaUrl = payload["mediaUrl"]?.toString();
     final int durationMs = (payload["durationMs"] as num?)?.toInt() ?? 0;
     final String? skippedReason = payload["skippedReason"]?.toString();
+    final String threadKey = _resolveVoiceThreadKey(payload);
 
     // 去重：同 messageId 已在任意线程则不重复入列（重连/补投安全）。
     if (_sessionMessages.values
@@ -3555,7 +3738,7 @@ class MobileChatController extends ChangeNotifier {
     final bool hasAudio = attachments.isNotEmpty;
     final ChatMessage voiceMsg = ChatMessage(
       messageId: messageId,
-      sessionId: _mainSessionKey,
+      sessionId: threadKey,
       role: "assistant",
       text: hasAudio
           ? ""
@@ -3569,9 +3752,16 @@ class MobileChatController extends ChangeNotifier {
       durationMs: hasAudio && durationMs > 0 ? durationMs : null,
       attachments: attachments,
     );
-    _mainThreadMessages.add(voiceMsg);
+    // 线程没进过（无内存桶）时只落盘：进入该线程时由本地历史整段铺开，
+    // 若先建一个只含语音条的空桶，反而会跳过该线程已有历史。
+    if (_sessionMessages.containsKey(threadKey) ||
+        threadKey == _activeSessionKey) {
+      _sessionMessages
+          .putIfAbsent(threadKey, () => <ChatMessage>[])
+          .add(voiceMsg);
+      notifyListeners();
+    }
     _persist(voiceMsg);
-    notifyListeners();
     // 后台触达（2026-12-06）：语音条此前只落对话流，App 在后台时用户完全
     // 感知不到「Agent 发来一条语音」。后台补一条系统通知，正文用转写文本。
     final String notifyBody =
@@ -3582,6 +3772,24 @@ class MobileChatController extends ChangeNotifier {
       deliveryId: "voice-$messageId",
       messageId: messageId,
     );
+  }
+
+  /// 语音事件的线程归属：显式 threadId > traceId 反查本轮登记线程 > 当前线程。
+  /// 旧服务端不带 threadId 时，用 turn 事件登记的 trace→线程映射兜底，
+  /// 保证旁聊里发起的语音条不会因为协议版本差异落错线程。
+  String _resolveVoiceThreadKey(Map<String, dynamic> payload) {
+    final String explicit = payload["threadId"]?.toString() ?? "";
+    if (explicit.isNotEmpty) {
+      return explicit;
+    }
+    final String traceId = payload["traceId"]?.toString() ?? "";
+    if (traceId.isNotEmpty) {
+      final String? traced = _traceThread[traceId];
+      if (traced != null && traced.isNotEmpty) {
+        return traced;
+      }
+    }
+    return _activeSessionKey;
   }
 
   /// 执行一个「拍板」动作（2026-11-13「通知即界面」）。
@@ -3695,8 +3903,15 @@ class MobileChatController extends ChangeNotifier {
     final String from = segment["from"]?.toString() ?? "";
     final String to = segment["to"]?.toString() ?? "";
     if (message.trim().isEmpty && from.isEmpty && to.isEmpty) return;
-    _mainThreadMessages.add(ChatMessage(
-      messageId: "transfer-reminder-${DateTime.now().microsecondsSinceEpoch}",
+    final String serverMessageId = payload["messageId"]?.toString() ?? "";
+    final String messageId = serverMessageId.isNotEmpty
+        ? serverMessageId
+        : "transfer-reminder-${DateTime.now().microsecondsSinceEpoch}";
+    if (_mainThreadMessages.any((ChatMessage m) => m.messageId == messageId)) {
+      return;
+    }
+    final ChatMessage transferMsg = ChatMessage(
+      messageId: messageId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: message,
@@ -3713,7 +3928,10 @@ class MobileChatController extends ChangeNotifier {
         "phase": payload["phase"]?.toString() ?? "",
         "state": "pending",
       },
-    ));
+    );
+    _mainThreadMessages.add(transferMsg);
+    // 落本地历史（2026-12-16）：此前只进内存，重启后接驳确认卡凭空消失。
+    _persist(transferMsg);
     notifyListeners();
     // 先落卡再弹横幅（唯一出口负责前台判定）。
     _notifyIfBackgrounded(

@@ -137,6 +137,19 @@ ParsedServerHistory parseServerHistoryMessages({
     final String pushedCardMarkers = role == "assistant"
         ? cardMarkerBlocksFromCards(item["pushedCards"])
         : "";
+    // 语音条回填（2026-12-16）：服务端 WAL 透传 voiceMessage 结构化载荷，
+    // 重装/换设备/旁聊历史回填按同一 messageId 重建可重播语音气泡。
+    final Map<String, dynamic>? voiceRaw =
+        role == "assistant" && item["voiceMessage"] is Map
+            ? Map<String, dynamic>.from(item["voiceMessage"] as Map)
+            : null;
+    final String voiceMediaUrl =
+        (voiceRaw?["mediaUrl"]?.toString() ?? "").trim();
+    final bool hasVoiceMessage = voiceMediaUrl.isNotEmpty;
+    final String voiceTranscript =
+        (voiceRaw?["transcript"]?.toString() ?? "").trim();
+    final int voiceDurationMs =
+        (voiceRaw?["durationMs"] as num?)?.toInt() ?? 0;
     // 用户照片回填（2026-11-18）：服务端 WAL 透传本轮 userImageUrls，
     // 重装/换设备后按真实缩略图重建用户泡，替换旧的「配图 ×N」文案。
     final List<String> userImageUrls = role == "user"
@@ -167,9 +180,13 @@ ParsedServerHistory parseServerHistoryMessages({
             hasEveningDigest ||
             summaryCard != null ||
             pushedCardMarkers.isNotEmpty ||
-            bubblesText.isNotEmpty)
+            bubblesText.isNotEmpty ||
+            hasVoiceMessage)
         : userImageUrls.isNotEmpty;
-    final String resolvedTextBase = text.isNotEmpty ? text : bubblesText;
+    // 语音条只渲染为语音气泡（正文留空，转写在附件里），不再叠一条重复文字泡。
+    final String resolvedTextBase = hasVoiceMessage
+        ? ""
+        : (text.isNotEmpty ? text : bubblesText);
     final String resolvedText = pushedCardMarkers.isEmpty
         ? resolvedTextBase
         : (resolvedTextBase.isEmpty
@@ -225,6 +242,35 @@ ParsedServerHistory parseServerHistoryMessages({
         fromBubbles.add(true);
         turnIndexOf.add(turnIndex);
       }
+      continue;
+    }
+    if (hasVoiceMessage) {
+      final String voiceMessageId =
+          (serverMessageId?.isNotEmpty ?? false)
+              ? serverMessageId!
+              : (voiceRaw?["messageId"]?.toString().isNotEmpty ?? false)
+                  ? voiceRaw!["messageId"].toString()
+                  : messageId;
+      messages.add(ChatMessage(
+        messageId: voiceMessageId,
+        sessionId: sessionKey,
+        role: "assistant",
+        text: "",
+        timestamp: ts,
+        contentType: "audio",
+        durationMs: voiceDurationMs > 0 ? voiceDurationMs : null,
+        attachments: <MessageAttachment>[
+          MessageAttachment(
+            type: MessageAttachmentType.audio,
+            url: voiceMediaUrl,
+            durationMs: voiceDurationMs > 0 ? voiceDurationMs : null,
+            transcript: voiceTranscript.isEmpty ? null : voiceTranscript,
+            mimeType: "audio/mpeg",
+          ),
+        ],
+      ));
+      fromBubbles.add(false);
+      turnIndexOf.add(turnIndex);
       continue;
     }
     messages.add(ChatMessage(

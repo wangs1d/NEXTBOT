@@ -82,15 +82,16 @@ function hardSplitSentence(sentence: string, maxChars: number): string[] {
 
 /**
  * Agent 底层语音能力工具族（表达）：
- *   - voice.speak         → 轻量播报（无 UI，客户端后台一次性播放）
  *   - voice.send_message  → 微信式可重播语音消息（落地为语音气泡，可多次点击重播）
  *
  * 设计意图：
- *   - 语音（说）是 Agent 最底层元能力之一。voice.speak / voice.send_message 让
- *     Agent 在任何「需要对用户说话」的场景下直接调用，无需走电话流程。
+ *   - 语音（说）是 Agent 最底层元能力之一。voice.send_message 让 Agent 在任何
+ *     「需要对用户说话」的场景下直接调用，无需走电话流程。
+ *   - 2026-12-16 用户定调：Agent 的语音输出只走语音条——原 voice.speak
+ *     「只出声、不落语音条」的即时播报路径作为设计漏洞整条删除。用户要的是
+ *     由语音气泡承载这段声音，而不是后台直接播出来、对话里什么都没有。
  *   - 听（ASR）已从产品中移除：入站语音的理解由 realtime 语音引擎在通话中完成。
  *   - 与 phone.call_user 的区别：
- *       · voice.speak         → 即时播报，无来电 UI，无振铃，客户端后台播放
  *       · voice.send_message  → 落地语音消息，客户端渲染为微信式气泡
  *       · phone.call_user     → 来电体验，振铃 + 接通 + 通话 UI
  *
@@ -104,67 +105,14 @@ export function registerAgentVoiceTools(
   registry: ToolRegistry,
   voiceCapability: VoiceCapabilityService,
 ): void {
-  registry.register("voice.speak", async (input, context) => {
-    const actorId = context.actorId?.trim() || resolveActorId(context);
-    const text = String(input.text ?? input.message ?? "").trim();
-    const modeRaw = String(input.mode ?? "instant").trim().toLowerCase();
-    const mode = modeRaw === "reminder" ? "reminder" : "instant";
-
-    if (!text) {
-      return { ok: false, error: "缺少 text（要朗读的内容）" };
-    }
-
-    const title = String(input.title ?? "").trim() || undefined;
-    const priorityRaw = String(input.priority ?? "medium").trim().toLowerCase();
-    const priority: "low" | "medium" | "high" | "urgent" =
-      priorityRaw === "low" || priorityRaw === "high" || priorityRaw === "urgent"
-        ? priorityRaw
-        : "medium";
-
-    const result = await voiceCapability.speak({
-      toUserId: actorId,
-      text,
-      mode,
-      title,
-      priority,
-      traceId: context.chatUserMessageId ?? context.sessionId,
-    });
-
-    if (!result.ok) {
-      return {
-        ok: false,
-        error: result.error ?? "语音播报失败",
-        retryable: true,
-      };
-    }
-
-    const providerHint = result.provider
-      ? `（TTS 提供商：${result.provider}）`
-      : result.skippedReason
-        ? `（TTS 未启用：${result.skippedReason}，客户端将用本地语音兜底）`
-        : "";
-
-    return {
-      ok: true,
-      voiceId: result.voiceId,
-      pushed: result.pushed,
-      mode,
-      summary: result.pushed
-        ? `已向用户推送语音播报${providerHint}。用户客户端会自动播放。`
-        : `语音播报已生成但用户当前离线（未连接 WebSocket），上线后可收到。${providerHint}`,
-    };
-  });
-
   /**
    * voice.send_message：发送微信式可重播语音消息。
    *
-   * 与 voice.speak 的区别：
-   *   - speak 是即时播报（一次性、后台播放、无 UI）
-   *   - send_message 是落地为可重播语音消息（带 mediaUrl / durationMs / transcript），
-   *     客户端渲染为微信式语音气泡，用户可多次点击重播。
+   * 落地为可重播语音消息（带 mediaUrl / durationMs / transcript），客户端渲染为
+   * 微信式语音气泡，用户可多次点击重播。
    *
    * 适用场景：
-   *   - 用户明确要求「发语音」「发条语音消息」「用语音回复」
+   *   - 用户明确要求「发语音」「发条语音消息」「用语音回复」「念给我听/朗读/背诵」
    *   - 长文本回复，用语音更自然
    *   - 朋友式聊天场景，语音更有温度
    */
@@ -194,6 +142,8 @@ export function registerAgentVoiceTools(
         toUserId: actorId,
         text: segment,
         traceId: context.chatUserMessageId ?? context.sessionId,
+        // 语音条要落回触发它的线程（旁聊 vs 主会话），否则客户端只能猜。
+        threadId: context.sessionId,
       });
       if (result.ok) {
         sent.push({
@@ -218,15 +168,13 @@ export function registerAgentVoiceTools(
 
     const durationMs = sent.reduce((sum, item) => sum + item.durationMs, 0);
     const seconds = Math.max(1, Math.round(durationMs / 1000));
-    const provider = sent.find((item) => item.provider)?.provider;
-    const providerHint = provider ? `（TTS：${provider}）` : "";
     const pushed = sent.every((item) => item.pushed);
-    const splitHint =
-      sent.length > 1 ? `长内容已按正常分泡拆成 ${sent.length} 条短语音` : "";
 
-    // 回执只给模型看，不给用户看。明确禁止在正文复述语音内容或秒数：
-    // 此前 summary 带「已发送语音消息（N"）...」，模型把它复述成
-    // 「语音发过去了大哥，五十四秒」——而 N 来自错的码率估算，用户看到编的数字。
+    // 回执只返回结构化字段，不写任何自然语言叙述。
+    // 2026-12-16 真机反馈：summary 里「语音消息已作为可重播语音气泡落入对话流」
+    // 被模型转述成「刚用语音背给你听了，大哥听见没？」——只要回执里有「已发送/
+    // 已落地」这类人话，模型就会习惯性补一句口语回执。这里不喂任何可转述的句子，
+    // 是否再开口交给模型按对话语境自己判断。
     return {
       ok: true,
       messageId: sent[0].messageId,
@@ -236,9 +184,6 @@ export function registerAgentVoiceTools(
       durationMs,
       durationSeconds: seconds,
       pushed,
-      summary: pushed
-        ? `语音消息已作为可重播语音气泡落入对话流${providerHint}${splitHint ? `，${splitHint}` : ""}。禁止在正文复述这条语音的内容或时长，也不要用「发过去了/已送达」之类措辞——用户能直接看到气泡，任何复述都是编造。语音条已经是这一轮的回复：不要再输出与它内容相同的文字，没有别的话就不要再输出文字。`
-        : `语音消息已生成，但当前连接不可达${providerHint}。不要声称送达；如确需说明，只说「稍后重连可收听」，不要编造时长。`,
     };
   });
 }

@@ -117,15 +117,16 @@ if ($Bump) {
 # --no-version-check：跳过 flutter 启动时的 `git log` 版本新鲜度检查。
 # 该检查纯属提示用途；在管道资源紧张的机器上它会直接让 flutter 崩掉
 # （ProcessException: 所有的管道范例都在使用中 / OS error 231），构建跑不起来。
-# --target-platform：默认只打真机在用的两个 ABI（arm64 主力 + arm 老机型）。
+# --target-platform：默认只打 **arm64-v8a**（2026-12-16 用户定稿：不再发 32 位包；
+# 高德导航引擎的 .so 每多一个 ABI 就多 12.7MB，32 位存量不值这个代价）。
 # Flutter 默认会额外塞 x86_64（仅模拟器可用，占 ~62MB）——它是本包体积的
 # 头号冗余，分发包不打。桌面分发仍是单个 APK，不分包。
 # -Emulator：额外带 x86_64（模拟器原生），产物另存 NEXTBOT-emulator.apk，
 # 避免把模拟器专用大包当成对外分发包。
 $targetPlatforms = if ($Emulator) {
-  "android-arm,android-arm64,android-x64"
+  "android-arm64,android-x64"
 } else {
-  "android-arm,android-arm64"
+  "android-arm64"
 }
 if ($Emulator) {
   $env:NEXTBOT_INCLUDE_X64 = "1"
@@ -197,6 +198,31 @@ foreach ($f in @($registrant, $pluginsList)) {
   }
 }
 
+# ── 端侧语音识别模型（X-ASR 480ms 中英+标点 zipformer2，int8，约 160MB）──
+# 体积大不入库（.gitignore 的 /assets/asr/）。缺失时构建前补齐，否则打出来的
+# APK 里没有模型，「按住 说话」在真机上会直接报「模型没准备好」。
+# 上游 Apache-2.0，可商用；换模型只需替换这四个文件名对应的资源，并同步
+# lib/mobile_ui/mobile_voice_input.dart 里的文件表/版本标记。
+# 下载源是官方 asr-models 发布包（sherpa-onnx-x-asr-480ms-...-int8-2026-06-05）
+# 的逐文件镜像，锁死 commit，免得上游更新静默换包。
+$asrDir = Join-Path $PSScriptRoot "assets\asr\x-asr-480"
+$asrRepo = "https://hf-mirror.com/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/resolve/4b86b17a5b96dcf6026a73e2239271faa9d6f5df"
+$asrFiles = @(
+  "encoder.int8.onnx",
+  "decoder.onnx",
+  "joiner.int8.onnx",
+  "tokens.txt"
+)
+$asrMissing = @($asrFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $asrDir $_)) })
+if ($asrMissing.Count -gt 0) {
+  New-Item -ItemType Directory -Force -Path $asrDir | Out-Null
+  foreach ($f in $asrMissing) {
+    Write-Host "拉取端侧识别模型：$f" -ForegroundColor Cyan
+    Invoke-WebRequest -UseBasicParsing -Uri "$asrRepo/$f" `
+      -OutFile (Join-Path $asrDir $f) -TimeoutSec 600
+  }
+}
+
 flutter build apk --release @buildArgs
 if ($LASTEXITCODE -ne 0) {
   # 并发 flutter test/run 会在构建中途把 dev 插件（integration_test）写回共享 registrant，
@@ -233,8 +259,8 @@ function Show-Shipped($src, $dst) {
 
 if ($SplitAbi) {
   if ($Emulator) { throw "-SplitAbi 与 -Emulator 不能同时用（x86_64 不参与 ABI 分包）" }
-  # 两种主流 ABI 各出一个单包，桌面命名 NEXTBOT-<abi>.apk，不碰 fat 包。
-  $abis = @("arm64-v8a", "armeabi-v7a")
+  # 目前只发 arm64-v8a 一种（2026-12-16 定稿），桌面命名 NEXTBOT-<abi>.apk，不碰 fat 包。
+  $abis = @("arm64-v8a")
   foreach ($abi in $abis) {
     $srcApk = Join-Path $apkOutDir "app-$abi-release.apk"
     if (-not (Test-Path $srcApk)) { throw "ABI 构建产物不存在: $srcApk" }

@@ -26,6 +26,15 @@ export function walActorDirOf(baseDir: string, actorId: string): string {
   return join(baseDir, "actors", walActorSlug(actorId));
 }
 
+/** Agent 语音条（微信式可重播语音消息）的持久化载荷。 */
+export type VoiceMessagePayload = {
+  messageId: string;
+  mediaUrl: string;
+  durationMs: number;
+  transcript?: string;
+  provider?: string;
+};
+
 export type TurnWalEntry = {
   ts: string;
   actorId: string;
@@ -98,6 +107,12 @@ export type TurnWalEntry = {
   summaryCard?: Record<string, unknown>;
   /** 中途推送的结构化卡（购物登录/支付扫码等），供历史回填按原样重建。 */
   pushedCards?: unknown[];
+  /**
+   * Agent 语音条（2026-12-16 语音条持久化）：voice.send_message 落地的可重播语音消息。
+   * 一条语音一行（messageId = 语音消息 id），历史接口原样透传，客户端据此重建语音气泡。
+   * 此前语音条只活在 WS 事件与本地库里，重启/换设备/旁聊历史回填都会丢。
+   */
+  voiceMessage?: VoiceMessagePayload;
 };
 
 /**

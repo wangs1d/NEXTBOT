@@ -36,7 +36,9 @@ export type HistorySource =
   /** WS 事件的离线镜像 */
   | "offline_mirror"
   /** 任务完成时全端离线的留底 */
-  | "task_offline";
+  | "task_offline"
+  /** Agent 语音条（voice.send_message 合成落盘并推送的语音消息） */
+  | "voice_message";
 
 export type HistoryLandingInput = {
   actorId: string;
@@ -48,11 +50,16 @@ export type HistoryLandingInput = {
   source: HistorySource;
   kind?: string;
   /**
+   * 所属对话线程（主会话 = actorId，旁聊 = `side:<actor>:<id>`，笔记 = `notes:<actor>`）。
+   * 缺省按主会话落行；语音条等由工具在旁聊里产生的内容必须带线程键，否则只能回放到主会话。
+   */
+  threadId?: string;
+  /**
    * 是否同时进入模型对话线程。Agent 主动「说」的话才进（用户追问时模型答得出）；
    * 只靠一条 WS 帧到达的内容（天气简报 / 语音条 / 比价结果）不进线程，只留 WAL。
    */
   thread?: boolean;
-  /** 随 WAL 行落盘的结构化载荷（如明日预览卡片 / 推送卡用于历史回填） */
+  /** 随 WAL 行落盘的结构化载荷（如明日预览卡片 / 推送卡 / 语音条用于历史回填） */
   walExtra?: Partial<TurnWalEntry>;
 };
 
@@ -116,8 +123,10 @@ export class HistoryLanding implements HistoryLandingPort {
   land(input: HistoryLandingInput): HistoryLandingResult {
     const actorId = input.actorId?.trim();
     const messageId = input.messageId?.trim();
-    const text = input.text?.trim();
-    if (!actorId || !messageId || !text) return "skipped_empty";
+    const text = input.text?.trim() ?? "";
+    // 语音条没有正文（转写在结构化载荷里），不能按空文本拦掉——否则语音条永远进不了 WAL。
+    const hasStructuredPayload = input.walExtra?.voiceMessage != null;
+    if (!actorId || !messageId || (!text && !hasStructuredPayload)) return "skipped_empty";
 
     const key = `${actorId}|${messageId}`;
     if (this.landedKeys.has(key)) return "skipped_duplicate";
@@ -126,7 +135,7 @@ export class HistoryLanding implements HistoryLandingPort {
     const now = this.deps.now ?? (() => Date.now());
     const log = this.deps.log ?? ((message: string) => console.log(message));
 
-    if (input.thread && this.threadWriter) {
+    if (input.thread && this.threadWriter && text) {
       try {
         this.threadWriter({ ...input, actorId, messageId, text });
       } catch (err) {
@@ -144,6 +153,7 @@ export class HistoryLanding implements HistoryLandingPort {
           assistantText: text,
           messageId,
           context: "main",
+          ...(input.threadId?.trim() ? { threadId: input.threadId.trim() } : {}),
           ...input.walExtra,
         }),
       ).catch((err) => {

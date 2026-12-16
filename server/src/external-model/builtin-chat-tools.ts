@@ -401,9 +401,12 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
 /**
  * Agent 底层语音能力 ChatCompletionTool schema（说）。
  *
- * 之前 voice.speak / voice.send_message 已在 ToolRegistry 注册 handler，
- * 但缺这份 schema，导致 LLM 看不到这两个工具——是个真正的盲点。
- * 本数组把它们正式暴露给 LLM。
+ * 之前 voice.send_message 已在 ToolRegistry 注册 handler，但缺这份 schema，
+ * 导致 LLM 看不到工具——是个真正的盲点。本数组把它正式暴露给 LLM。
+ *
+ * 2026-12-16 用户定调：Agent 的语音输出只走语音条（voice.send_message）——
+ * 「只出声、不落语音条」的即时播报（voice.speak）作为设计漏洞整条删除，
+ * 避免用户要语音条时只听到一段没有承载气泡的声音。
  *
  * voice 工具族走常规 tool-search 选择 + 关键词分类。
  */
@@ -412,36 +415,9 @@ export const VOICE_CHAT_TOOLS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
-      name: "voice.speak",
-      description:
-        "【语音播报·即时模式】合成语音并立即对用户播报（无来电 UI、无振铃，客户端后台一次性播放）。适用于：状态告知、提醒、即时反馈、不需要用户回应的简短播报。与 phone.call_user 区别：phone 是来电体验（振铃+接通+通话 UI），voice.speak 是轻量后台播报。用户问「能不能说话」「用语音告诉我」时调用本工具。\n【绝对禁止】调用后不要在文本回复里复述语音内容，工具会替你落地。禁止回复「马上给你播报」「好的我给您念」等提前告知。",
-      parameters: {
-        type: "object",
-        properties: {
-          text: { type: "string", description: "要朗读的文字内容（建议 200 字以内，过长会被截断）" },
-          mode: {
-            type: "string",
-            enum: ["instant", "reminder"],
-            description: "instant=即时播报（默认），reminder=提醒式播报（带标题/优先级，客户端可显示卡片）",
-          },
-          title: { type: "string", description: "reminder 模式下的标题（仅 mode=reminder 生效）" },
-          priority: {
-            type: "string",
-            enum: ["low", "medium", "high", "urgent"],
-            description: "reminder 模式下的优先级（默认 medium）",
-          },
-        },
-        required: ["text"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
       name: "voice.send_message",
       description:
-        "【语音消息·微信式】用语音条回复用户——就像微信里按住说话，合成后落地为可重播的语音消息（客户端渲染为微信式语音气泡，用户可多次点击重播）。语音条本身就是你这一轮的回复，不是把已经写好的文字转成语音。\n【说什么】text 写什么由用户这句话的意思决定：默认根据当前对话重新组织、用口语说，不要照搬之前或本轮已经输出的文字回复；只有用户这句话是在要求你把刚才的内容用语音再说一遍时（例如「刚才那条用语音发」），才原样转述。只说「发个语音」「用语音说」不算，仍要重新说。适用场景：用户要求「发语音」「发条语音消息」「用语音和我说/回复」「语音条」、长文本回复、朋友式聊天等适合语音的语境——是否用语音由模型按语境判断，不需要用户逐字点名才发。与 voice.speak 区别：speak 是一次性即时播报无 UI（用户看不到气泡），send_message 是落地可重播语音消息。\n【分条规则】直接把要说的完整内容写进 text 即可，服务端会按正常分泡把长内容自动拆成多条短语音（每条独立合成、可单独重播），不要为拆条反复调用本工具。\n【绝对禁止】调用后不要在文本回复里复述语音内容、时长秒数，也不要说「语音发过去了」「已发送 N 秒」之类——气泡由工具直接落地，用户看得见，任何复述都是编造。语音条已经是这一轮的回复：不要再输出与它内容相同的文字；没有与语音无关的话要说时，不要再输出任何文字。",
+        "【语音消息·微信式】用语音条回复用户——就像微信里按住说话，合成后落地为可重播的语音消息（客户端渲染为微信式语音气泡，用户可多次点击重播）。语音条本身就是你这一轮的回复，不是把已经写好的文字转成语音。\n【说什么】text 写什么由用户这句话的意思决定：按这一轮对话语境用口语重新组织。适用场景：用户要求「发语音」「发条语音消息」「用语音和我说/回复」「语音条」「念给我听/朗读/背诵」等语音输出语境——是否用语音由模型按语境判断，不需要用户逐字点名才发。\n【分条规则】直接把要说的完整内容写进 text 即可，服务端会按正常分泡把长内容自动拆成多条短语音（每条独立合成、可单独重播），不要为拆条反复调用本工具。\n【绝对禁止】调用后不要在文本回复里复述语音内容、时长秒数，也不要说「语音发过去了」「已发送 N 秒」之类——气泡由工具直接落地，用户看得见，任何复述都是编造。语音条已经是这一轮的回复：不要再输出与它内容相同的文字；没有与语音无关的话要说时，不要再输出任何文字。",
       parameters: {
         type: "object",
         properties: {

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 点开应用不放应用图标层：纯色底与 N 光扫动画同色，避免图标/白闪。 -->
+<!-- 点开应用不放应用图标层：纯色底与纯黑过渡同色，避免图标/白闪。 -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@color/boot_background" />
 </layer-list>
+

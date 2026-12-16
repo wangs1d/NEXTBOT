@@ -19,7 +19,7 @@ import { resetToolSearchConfigForTests } from "../src/tools/tool-search/env.js";
 const GOLDEN_RESIDENT = [
   "agent", "background_task", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall",
   "ride_hailing", "tool_discover", "tool_invoke", "travel", "travel.navigate",
-  "voice.send_message", "voice.speak", "web_fetch", "web_search",
+  "voice.send_message", "web_fetch", "web_search",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();

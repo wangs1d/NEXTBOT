@@ -9,7 +9,7 @@
         <item name="android:statusBarColor">@color/boot_background</item>
         <item name="android:navigationBarColor">@color/boot_background</item>
         <item name="android:windowLightStatusBar">false</item>
-        <!-- 夜间同样不展示应用图标层，只留与 N 光扫同色底（见 values/styles.xml）。 -->
+        <!-- 夜间同样不展示应用图标层，只留与纯黑过渡同色底（见 values/styles.xml）。 -->
         <item name="android:windowSplashScreenBackground">@color/boot_background</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_no_icon</item>
         <item name="android:windowSplashScreenAnimationDuration">0</item>
@@ -21,8 +21,7 @@
 
          This Theme is only used starting with V2 of Flutter's Android embedding. -->
     <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
-        <!-- 与 values 版同口径：固定 #161616，Theme.Black 的 colorBackground
-             是纯黑，与启动画面底色仍有一档色差，一并消掉。 -->
+        <!-- 与 values 版同口径：固定 #000000（纯黑），与启动画面底色一致。 -->
         <item name="android:windowBackground">@color/boot_background</item>
         <item name="android:statusBarColor">@color/boot_background</item>
         <item name="android:navigationBarColor">@color/boot_background</item>

@@ -319,16 +319,12 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "voice",
     description:
-      "语音输出：用语音条回复用户，或在后台朗读一段文字。语音条本身就是你这一轮的回复，不是把已经写好的文字转成语音。需要落地可见语音气泡（用户要求「发语音/语音条/用语音和我说」，或长文本、聊天语境适合语音时）用 message；只有明确要求「念给我听/朗读/播报」这种后台说一遍才用 speak（无气泡）。",
-    defaultAction: "speak",
+      "语音输出：用语音条回复用户。语音条本身就是你这一轮的回复，不是把已经写好的文字转成语音；用户要求「发语音/语音条/用语音和我说/念给我听/朗读/背诵」时都用它，合成结果由客户端渲染成可见、可重播的语音气泡。",
+    // 2026-12-16 用户定调：Agent 语音输出只有语音条一条路径。
+    // 「只出声、不落语音条」的即时播报（原 speak 分支）作为设计漏洞删除，
+    // 默认分支固定落 message（可见气泡）。
+    defaultAction: "message",
     actions: {
-      speak: {
-        risk: "write", required: ["text"],
-        tool: "voice.speak",
-        desc: "在当前会话里朗读一段文字",
-        keywords: ["朗读", "念给我听", "读给我听", "读一下", "说出来", "播报", "说给我听"],
-        params: ["text"],
-      },
       message: {
         // 2026-12-07 根修：语音条只是落到当前会话的可重播气泡（发给用户自己），
         // 不是「触达外部世界」。此前标 act_external + approval=required，导致
@@ -337,11 +333,11 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
         risk: "write", required: ["text"],
         tool: "voice.send_message",
         desc: "用语音条回复用户",
-        keywords: ["语音消息", "发语音", "语音回复", "用语音发", "语音条", "语音给我", "发送语音", "语音说", "用语音"],
+        keywords: ["语音消息", "发语音", "语音回复", "用语音发", "语音条", "语音给我", "发送语音", "语音说", "用语音", "念给我听", "朗读", "背诵"],
       },
     },
     properties: {
-      text: { type: "string", description: "message：写什么由用户这句话的意思决定——默认根据当前对话重新组织、用口语说，不要照搬之前或本轮已经输出的文字回复；只有用户要求把刚才的内容用语音再说一遍时才原样转述；speak：要朗读的内容" },
+      text: { type: "string", description: "写什么由用户这句话的意思决定，按这一轮对话语境用口语重新组织" },
       targetId: { type: "string", description: "发送对象 id，缺省为当前会话" },
     },
   },
@@ -1162,7 +1158,6 @@ export const COMPOSITE_ABSORBED_TOOL_NAMES: ReadonlySet<string> = new Set(
  * effectiveTool 仍归一到 weather.get_local，天气卡链路不变）。
  */
 export const DIRECTLY_EXPOSED_COMPOSITE_TOOLS: ReadonlySet<string> = new Set([
-  "voice.speak",
   "voice.send_message",
 ]);
 

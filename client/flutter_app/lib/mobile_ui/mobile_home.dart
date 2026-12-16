@@ -535,6 +535,19 @@ class MobileHomePageState extends State<MobileHomePage>
                     }
                     unawaited(_chatController.forgetSideChat(sessionId));
                   },
+                  // 抽屉列表到手即预取：各旁聊本地历史进内存桶（点进首帧有
+                  // 内容）；本地为空的旁聊同时预热服务端历史（不只最近一条，
+                  // 换设备首进任意旁聊也不用等网络）。
+                  onChatsLoaded: (List<SideChatSummary> chats) => unawaited(
+                    _chatController.prefetchSideChatThreads(
+                      chats.map((SideChatSummary c) => c.sessionId),
+                      warmServer: true,
+                      serverHistoryKeys: chats
+                          .where((SideChatSummary c) => c.messageCount > 0)
+                          .map((SideChatSummary c) => c.sessionId)
+                          .toSet(),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -564,6 +577,8 @@ class MobileHomePageState extends State<MobileHomePage>
     if (_drawerOpen) return;
     setState(() => _drawerOpen = true);
     _drawerAnim.forward();
+    // 已有列表立即触发一次预取（幂等，不等这次刷新网络回来）。
+    _sidebarKey.currentState?.prefetchExisting();
     unawaited(_sidebarKey.currentState?.reload());
   }
 
@@ -610,6 +625,7 @@ class MobileHomePageState extends State<MobileHomePage>
       if (!_drawerOpen) setState(() => _drawerOpen = true);
       if (_drawerWasClosedOnDragStart) {
         _drawerWasClosedOnDragStart = false;
+        _sidebarKey.currentState?.prefetchExisting();
         unawaited(_sidebarKey.currentState?.reload());
       }
       _drawerAnim.forward();
@@ -632,8 +648,10 @@ class MobileHomePageState extends State<MobileHomePage>
     // 抽屉同时滑出会与入场动画互相打架（2026-11-07 反馈）。
     _stowDrawerForSideEnter();
     // enterSideChat 的同步段已完成切线程，紧接着播放入场动画。
-    final Future<bool> entering =
-        _chatController.enterSideChat(sessionId: chat.sessionId);
+    final Future<bool> entering = _chatController.enterSideChat(
+      sessionId: chat.sessionId,
+      hasHistory: chat.messageCount > 0,
+    );
     _playSideEnterAnimation();
     // 标题不等历史同步：controller 内部仍 await（多会话 trace 归属契约），
     // 但主壳把「入场动画 + 顶栏标题」提前到网络等待之前（2026-12-14 修复）。

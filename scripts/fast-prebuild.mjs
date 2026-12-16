@@ -18,12 +18,6 @@ const TSC = path.join(REPO, "node_modules", "typescript", "bin", "tsc");
 // agent-protocol / picture 是标准 src/ 布局
 const PACKAGES = [
   {
-    tsconfig: "tsconfig.build.json",
-    srcRoots: ["."],
-    pruneDirs: new Set(["node_modules", "dist", "standalone", "tests", ".git"]),
-    testFilePattern: /\.test\.ts$/,
-  },
-  {
     name: "@nextbot/agent-protocol",
     dir: path.join("packages", "agent-protocol"),
     tsconfig: "tsconfig.build.json",
