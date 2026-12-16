@@ -277,4 +277,78 @@ void main() {
     );
     expectTimestampsMonotonic(c);
   });
+
+  test("统一排序键：直播期语音带更早服务端 order 晚到，也会按 order 插回正文前", () {
+    final MobileChatController c = newController();
+    final int base = DateTime(2026, 12, 16, 10, 0).millisecondsSinceEpoch;
+    c.debugHandleWsEvent(turnStarted(traceId: "trace-2"));
+    // 正文先到（服务端 order 更大）
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "chat.assistant_chunk",
+      "payload": <String, dynamic>{
+        "messageId": "assistant-trace-2",
+        "traceId": "trace-2",
+        "chunk": "好，发你啦",
+        "order": base + 300,
+        "phase": "stream",
+      },
+    });
+    // 语音条后到，但服务端分配的 order 早于正文
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "agent.voice.message",
+      "payload": <String, dynamic>{
+        "messageId": "v-order",
+        "text": "第一条语音",
+        "transcript": "第一条语音",
+        "mediaUrl": "/agent/voice/messages/actor-1/v-order.mp3",
+        "durationMs": 1200,
+        "traceId": "trace-2",
+        "order": base + 200,
+      },
+    });
+    expectIds(c, <String>["u1", "v-order", "assistant-trace-2"]);
+  });
+
+  test("统一排序键：历史解析保留服务端 order（新旧消息同数值域）", () {
+    final int base = DateTime(2026, 12, 16, 10, 0).millisecondsSinceEpoch;
+    final ParsedServerHistory parsed = parseServerHistoryMessages(
+      raw: <Map<String, dynamic>>[
+        <String, dynamic>{
+          "role": "user",
+          "text": "发两条语音",
+          "ts": base + 900000,
+          "order": base + 100,
+          "messageId": "u1",
+        },
+        <String, dynamic>{
+          "role": "assistant",
+          "text": "",
+          "ts": base + 900000,
+          "order": base + 200,
+          "messageId": "v1",
+          "voiceMessage": <String, dynamic>{
+            "messageId": "v1",
+            "mediaUrl": "/v1.mp3",
+            "durationMs": 1000,
+            "transcript": "晚安",
+          },
+        },
+        <String, dynamic>{
+          "role": "assistant",
+          "text": "好，发你啦",
+          "ts": base + 900000,
+          "order": base + 300,
+          "messageId": "assistant-u1",
+        },
+      ],
+      sessionKey: "main",
+    );
+    // timestamp（展示时刻）故意造得同轮晚一些，排序只看 order
+    final List<ChatMessage> sorted = parsed.messages.toList()
+      ..sort(compareChatMessageTimeline);
+    expect(sorted.map((ChatMessage m) => m.messageId).toList(),
+        <String>["u1", "v1", "assistant-u1"]);
+    expect(sorted.map((ChatMessage m) => m.order).toList(),
+        <int>[base + 100, base + 200, base + 300]);
+  });
 }

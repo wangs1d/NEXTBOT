@@ -85,12 +85,14 @@ type ThreadHistoryItem = {
   role: "user" | "assistant";
   text: string;
   ts: number | null;
+  /** 统一时间线排序键（epoch ms，2026-12-16 顺序统一）：实时 WS 与历史回填同一值。 */
+  order?: number;
   clientMessageId?: string;
   messageId?: string;
   userImageUrls?: string[];
   mediaCards?: unknown[];
   eveningDigest?: Record<string, unknown>;
-  bubbles?: Array<{ id: string; text: string }>;
+  bubbles?: Array<{ id: string; text: string; order?: number }>;
   summaryCard?: Record<string, unknown>;
   pushedCards?: unknown[];
   /** Agent 语音条（2026-12-16）：历史回填按同一 messageId 重建可重播语音气泡。 */
@@ -347,6 +349,7 @@ export function registerChatDataRoutes(
               role: "user",
               text: turn.userText ? turn.userText.slice(0, 8000) : "",
               ts: turn.ts,
+              ...(typeof turn.order === "number" && turn.order > 0 ? { order: turn.order } : {}),
             };
             if (turn.clientMessageId) item.clientMessageId = turn.clientMessageId;
             // 用户随消息发出的照片（2026-11-18）：WAL 已持久化 URL，透传给
@@ -394,6 +397,15 @@ export function registerChatDataRoutes(
                   turn.eveningDigest || !turn.userText
                       ? turn.clientMessageId
                       : `assistant-${turn.clientMessageId}`;
+            }
+            // 统一时间线排序键（2026-12-16）：语音条/独立主动消息用行 order；
+            // 普通回复/分泡用 replyOrder（首块正文时刻分配，晚于同轮先发语音条）。
+            // 存量的无 order 旧行不填，客户端回退 ts。
+            const assistantOrder = turn.voiceMessage
+              ? turn.order ?? turn.replyOrder
+              : turn.replyOrder ?? (hasUserPayload ? undefined : turn.order);
+            if (typeof assistantOrder === "number" && assistantOrder > 0) {
+              assistantItem.order = assistantOrder;
             }
             // 语音条：id 与实时推送事件同源（payload.messageId），客户端按 id 去重。
             if (turn.voiceMessage) {
@@ -461,10 +473,20 @@ export function registerChatDataRoutes(
             }
           }
         }
-        const messages =
-          legacyOnly.length > 0
-            ? [...legacyOnly, ...walMessages].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))
-            : walMessages;
+        const messages = (legacyOnly.length > 0
+            ? [...legacyOnly, ...walMessages]
+            : walMessages
+        ).slice();
+        // 统一时间线顺序（2026-12-16）：历史接口也按与客户端完全相同的
+        // `order ?? ts` 升序返回，不再把同一轮的「用户行+回填正文」整组排在
+        // 先发出的语音条前面。无 order 的旧行与有 order 的新行都在 epoch ms
+        // 同一数值域，可直接比较；相同值按原始序号稳定兜底。
+        messages
+          .map((item, index) => ({ item, index, key: item.order ?? item.ts ?? 0 }))
+          .sort((a, b) => (a.key !== b.key ? a.key - b.key : a.index - b.index))
+          .forEach((entry, i) => {
+            messages[i] = entry.item;
+          });
         // 时间戳游标（旧客户端兼容）：只推进到本次真正回传的最后一条。
         const nextSince =
           messages.length > 0 ? Math.max(...messages.map((m) => m.ts ?? 0)) : sinceMs;

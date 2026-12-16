@@ -129,6 +129,7 @@ class ChatMessage {
     this.taskGoal,
     this.taskProgress,
     this.taskStartedAt,
+    this.order,
   });
 
   final String messageId;
@@ -136,6 +137,12 @@ class ChatMessage {
   final String role;
   final String text;
   final DateTime timestamp;
+  /// 统一时间线排序键（epoch ms，2026-12-16 顺序统一）。
+  ///
+  /// 服务端在消息生成/落账时分配，实时 WS、历史接口、WAL 行共用同一值；
+  /// 客户端本地新建消息（用户泡/占位泡）也走同一毫秒级单调分配器。
+  /// 旧消息没有该字段时回退 timestamp（同为 epoch ms，可直接比较）。
+  final int? order;
   /// 随本条用户消息发往服务端的配图张数（仅本地展示，不参与 WS 回包）。
   final int attachmentImageCount;
   /// 用户随消息发出的照片在服务端落盘后的稳定 URL（/agent/images/...）。
@@ -359,6 +366,7 @@ class ChatMessage {
     String? taskGoal,
     String? taskProgress,
     int? taskStartedAt,
+    int? order,
   }) {
     return ChatMessage(
       messageId: messageId ?? this.messageId,
@@ -395,6 +403,7 @@ class ChatMessage {
       taskGoal: taskGoal ?? this.taskGoal,
       taskProgress: taskProgress ?? this.taskProgress,
       taskStartedAt: taskStartedAt ?? this.taskStartedAt,
+      order: order ?? this.order,
     );
   }
 
@@ -403,6 +412,32 @@ class ChatMessage {
     final String? s = taskState;
     return s == "done" || s == "failed" || s == "cancelled";
   }
+}
+
+/// 消息在时间线上的统一排序键（epoch ms）：优先服务端 order，旧消息回退 timestamp。
+int chatMessageTimelineKey(ChatMessage m) =>
+    m.order ?? m.timestamp.millisecondsSinceEpoch;
+
+/// 统一消息先后比较器（实时落位 / 历史合并 / 本地库读取 / 拉回自愈共用）。
+///
+/// 同毫秒时用微秒时间戳兜底；仍相同返回 0，由调用方保持原插入顺序。
+int compareChatMessageTimeline(ChatMessage a, ChatMessage b) {
+  final int ao = chatMessageTimelineKey(a);
+  final int bo = chatMessageTimelineKey(b);
+  if (ao != bo) return ao.compareTo(bo);
+  final int au =
+      a.order != null ? ao * 1000 : a.timestamp.microsecondsSinceEpoch;
+  final int bu =
+      b.order != null ? bo * 1000 : b.timestamp.microsecondsSinceEpoch;
+  if (au != bu) return au.compareTo(bu);
+  return 0;
+}
+
+/// 在升序消息列表中按统一比较器找插入位置。
+int chatMessageInsertIndex(List<ChatMessage> list, ChatMessage incoming) {
+  final int idx =
+      list.indexWhere((m) => compareChatMessageTimeline(m, incoming) > 0);
+  return idx < 0 ? list.length : idx;
 }
 
 /// 分泡 / 回填行消息 id 的轮次后缀：`assistant-<traceId>-b<N>`、

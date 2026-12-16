@@ -245,10 +245,12 @@ export class ReachRouter {
         }
         case "popup": {
           const popupMessageId = `reminder-popup-${record.id}`;
+          const popupOrder = getHistoryLanding().reserveOrder(actorId);
           const sent =
             (await this.channels.sendPopup?.(actorId, {
               type: "reminder_popup",
               messageId: popupMessageId,
+              ...(typeof popupOrder === "number" ? { order: popupOrder } : {}),
               title: record.title,
               message: record.summary,
               priority: record.urgency === "interrupt" ? "critical" : "high",
@@ -270,6 +272,7 @@ export class ReachRouter {
               source: "push_delivered",
               kind: `attention:${record.kind}`,
               threadId: actorId,
+              ...(typeof popupOrder === "number" ? { walExtra: { order: popupOrder } } : {}),
             });
           } catch {
             /* 留底失败不影响弹窗投递 */

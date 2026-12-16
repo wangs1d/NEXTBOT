@@ -641,6 +641,9 @@ export async function handleChatUserMessageEvent(
   // 用户消息一到就落一行（含照片 URL 与 seq），done/收尾只回填 assistant 正文
   // 与卡片，不再追加第二行。断网、杀进程、服务重启、被新消息打断，都不会让
   // 这条消息从历史里消失；所有线程（主会话 / 旁聊 / 笔记）共用这一条写入路径。
+  // 统一时间线排序键（2026-12-16）：入口即分配，WAL 行、历史接口、ack 帧
+// 共用同一个 order；客户端据此把本地用户泡对齐到服务端时间线位置。
+  const userOrder = getTurnWalService().reserveOrder(msgActor);
   void getTurnWalService()
     .append({
       ts: new Date().toISOString(),
@@ -649,6 +652,7 @@ export async function handleChatUserMessageEvent(
       userText: effectiveText,
       assistantText: "",
       messageId: data.messageId,
+      order: userOrder,
       ...(userImageUrls && userImageUrls.length > 0 ? { userImageUrls } : {}),
       context: isNotesChatSessionId(turnSessionId) ? "notes" : "main",
     })
@@ -679,6 +683,7 @@ export async function handleChatUserMessageEvent(
         sessionId: msgActor,
         messageId: data.messageId,
         receivedAt: Date.now(),
+        order: userOrder,
       },
     }),
   );
@@ -800,6 +805,10 @@ async function processBatchedMessage(
   // 同轮先推语音条（WAL seq 在入口行之后）再回填正文时，历史回填的正文 ts
   // 必须晚于语音条 ts，否则客户端按时间戳排序会把语音条排到文字后面。
   let firstAssistantChunkAt: number | null = null;
+  // 统一时间线排序键（2026-12-16 顺序统一）：每个流式泡首次发出时从服务端
+  // 同一计数器分配，实时 chunk/done、WAL、历史接口共用同一套值域。
+  let firstAssistantOrder: number | null = null;
+  const bubbleOrders = new Map<string, number>();
   const assistantMessageId = `assistant-${batched.originalMessageId}`;
 
   // 真·分绿泡（2026-09-28）：对话面闲聊轮把信息块升级为独立气泡连发。
@@ -942,6 +951,12 @@ async function processBatchedMessage(
       cleanedChunk,
       meta?.bubble !== "continue",
     );
+    let blockOrder = bubbleOrders.get(blockId);
+    if (blockOrder == null) {
+      blockOrder = getTurnWalService().reserveOrder(msgActor);
+      bubbleOrders.set(blockId, blockOrder);
+    }
+    if (firstAssistantOrder == null) firstAssistantOrder = blockOrder;
     // 流式文字块属可丢弃帧：弱网下缓冲堆积时跳过（done 帧带全文兜底），
     // 避免内核发送队列越堆越长把 RTT 拖到心跳超时（1006）。
     sendDroppable(
@@ -959,6 +974,7 @@ async function processBatchedMessage(
         phase,
         kind: "text",
         final: false,
+        order: blockOrder,
       }),
     );
   };
@@ -2603,7 +2619,18 @@ async function processBatchedMessage(
       streamed: streamedBubbles,
       finalText,
       extraBubbleId: `${assistantMessageId}-bf`,
+    }).map((bubble) => {
+      let order = bubbleOrders.get(bubble.id);
+      if (order == null) {
+        order = getTurnWalService().reserveOrder(msgActor);
+        bubbleOrders.set(bubble.id, order);
+      }
+      return { ...bubble, order };
     });
+    const replyOrder =
+      firstAssistantOrder ??
+      (doneBubbles.length > 0 ? doneBubbles[0]!.order! : getTurnWalService().reserveOrder(msgActor));
+    if (firstAssistantOrder == null) firstAssistantOrder = replyOrder;
     const bubbleLaneLive = doneBubbles.length > 0;
     const doneMessageId = bubbleLaneLive
       ? doneBubbles[doneBubbles.length - 1].id
@@ -2644,6 +2671,7 @@ async function processBatchedMessage(
         messageId: batched.originalMessageId,
         assistantText: finalText,
         replyTs: firstAssistantChunkAt ?? Date.now(),
+        replyOrder,
         ...(mediaCards.length > 0 ? { mediaCards } : {}),
         ...(batched.userImageUrls && batched.userImageUrls.length > 0
           ? { userImageUrls: batched.userImageUrls }
@@ -2662,6 +2690,7 @@ async function processBatchedMessage(
         threadId,
         envelope: renderEnvelope,
         messageId: doneMessageId,
+        order: replyOrder,
         ...(bubbleLaneLive ? { bubbles: doneBubbles } : {}),
         extra: {
           // 发言模型观测字段（2026-10-09）：本轮唯一发言的 id 与结算结果。
@@ -2746,7 +2775,15 @@ async function processBatchedMessage(
           traceId: batched.originalMessageId,
           threadId,
           finalText: errText,
-          ...(bubbleTracker.hasBubbles ? { bubbles: bubbleTracker.snapshot } : {}),
+          ...(typeof firstAssistantOrder === "number" ? { order: firstAssistantOrder } : {}),
+          ...(bubbleTracker.hasBubbles
+            ? {
+                bubbles: bubbleTracker.snapshot.map((b) => ({
+                  ...b,
+                  ...(bubbleOrders.has(b.id) ? { order: bubbleOrders.get(b.id) } : {}),
+                })),
+              }
+            : {}),
           toolCalls: [],
         },
       }),

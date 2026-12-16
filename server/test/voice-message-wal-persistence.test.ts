@@ -230,3 +230,61 @@ test("落账管线：正文为空但带 voiceMessage 的结构化载荷允许落
   assert.equal(wal[0]?.assistantText, "");
   assert.equal(wal[0]?.voiceMessage?.mediaUrl, "/agent/voice/messages/u1/voice-1.mp3");
 });
+
+test("统一时间线排序键：正文回填落盘保留 replyOrder 与分泡 order，并发回写取更早值", () => {
+  const raw = `${JSON.stringify({
+    ts: "2026-12-16T10:00:00.000Z",
+    actorId: "u1",
+    threadId: "u1",
+    userText: "先发两条语音再文字",
+    assistantText: "",
+    messageId: "u1",
+    order: 1000,
+    seq: 1,
+  })}\n`;
+  const first = replaceAssistantTextInJsonl(raw, {
+    actorId: "u1",
+    messageId: "u1",
+    assistantText: "先这样",
+    updatedSeq: 4,
+    replyOrder: 1200,
+    bubbles: [{ id: "b1", text: "先这样", order: 1200 }],
+  });
+  assert.ok(first);
+  const second = replaceAssistantTextInJsonl(first, {
+    actorId: "u1",
+    messageId: "u1",
+    assistantText: "最终正文",
+    updatedSeq: 5,
+    replyOrder: 1100,
+  });
+  assert.ok(second);
+  const row = JSON.parse(second.trim()) as TurnWalEntry;
+  assert.equal(row.order, 1000, "入口行 order 不动");
+  assert.equal(row.replyOrder, 1100, "取更早的 replyOrder");
+  assert.deepEqual(row.bubbles, [{ id: "b1", text: "先这样", order: 1200 }]);
+});
+
+test("统一时间线排序键：落账预分配 order 与实时事件共用同一值", () => {
+  const wal: TurnWalEntry[] = [];
+  let seq = 0;
+  const landing = new HistoryLanding({
+    appendWal: (entry) => {
+      wal.push(entry);
+    },
+    reserveOrder: () => 5000 + ++seq,
+    now: () => Date.parse("2026-12-16T10:00:00.000Z"),
+    log: () => {},
+  });
+  const order = landing.reserveOrder("u1");
+  assert.equal(order, 5001);
+  landing.land({
+    actorId: "u1",
+    messageId: "v1",
+    text: "",
+    source: "voice_message",
+    threadId: "u1",
+    walExtra: { order: order!, voiceMessage: { messageId: "v1", mediaUrl: "/x.mp3" } },
+  });
+  assert.equal(wal[0]?.order, order);
+});

@@ -74,6 +74,8 @@ export type AssistantTurnInput = {
    * 只能经 blocks 渲染，所以不能塞进 mediaCards。
    */
   pushedCards?: Array<Record<string, unknown>>;
+  /** 统一时间线排序键（epoch ms，2026-12-16 顺序统一）。 */
+  order?: number;
   proactive: ProactiveTurnMeta;
 };
 
@@ -106,6 +108,7 @@ export function buildAssistantTurnFrames(input: AssistantTurnInput): {
     ...(input.threadId ? { threadId: input.threadId } : {}),
     envelope,
     messageId,
+    ...(typeof input.order === "number" ? { order: input.order } : {}),
     ...(tracker.hasBubbles ? { bubbles: tracker.snapshot } : {}),
     proactive: input.proactive,
     // 结构化卡（2026-12-13）：信封 blocks 供独立卡渲染，done 顶层 pushedCards 供
@@ -128,6 +131,8 @@ export function buildChunkFrame(input: {
   phase: "interim" | "stream";
   kind?: "text";
   final?: boolean;
+  /** 统一时间线排序键（epoch ms，2026-12-16 顺序统一）。 */
+  order?: number;
 }): string {
   return JSON.stringify({ type: ServerEventType.ChatAssistantChunk, payload: input });
 }
@@ -183,7 +188,9 @@ export function buildDoneFrame(input: {
   threadId?: string;
   envelope: RenderEnvelope;
   messageId: string;
-  bubbles?: Array<{ id: string; text: string }>;
+  bubbles?: Array<{ id: string; text: string; order?: number }>;
+  /** 统一时间线排序键（epoch ms，2026-12-16 顺序统一）。 */
+  order?: number;
   proactive?: ProactiveTurnMeta;
   extra?: Record<string, unknown>;
 }): string {
@@ -198,6 +205,7 @@ export function buildDoneFrame(input: {
       messageId: input.messageId,
       traceId: input.traceId,
       ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(typeof input.order === "number" ? { order: input.order } : {}),
       ...(input.bubbles?.length ? { bubbles: input.bubbles } : {}),
       ...(input.proactive ? { proactive: input.proactive } : {}),
       ...(input.extra ?? {}),

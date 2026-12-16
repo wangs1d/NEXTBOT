@@ -5,6 +5,7 @@
 // 移动端应用内弹窗卡片）。每条投递带 deliveryId，客户端回传 outcome 反馈。
 import type { ProactiveImportance, ProactiveProposal } from "./pipeline-types.js";
 import { publishAssistantTurn } from "../agent/assistant-turn-publisher.js";
+import { getTurnWalService } from "../services/turn-wal-service.js";
 // 类型约束：投递正文必须是"已过开口闸"的 OpenedBody（见 DiscoveryLayer.openMouth）。
 // 拿一句裸 string 调 deliver 会编译不过——主动内容无法绕开共享发现层说给用户。
 import type { OpenedBody } from "./discovery-layer.js";
@@ -94,6 +95,7 @@ export class ProactiveDeliveryService {
       sessionId: p.actorId,
       traceId: `proactive-${deliveryId}`,
       finalText: String(text),
+      order: getTurnWalService().reserveOrder(p.actorId),
       // 卡片通道（2026-12-13）：提案带卡时随 done 帧下发（快递状态卡等）。
       // 历史留痕侧由 recordSpoken 把同一批卡写进 WAL 的 pushedCards，重开 App 卡片还在。
       ...(p.card ? { pushedCards: [p.card] } : {}),
@@ -170,6 +172,7 @@ export class ProactiveDeliveryService {
         sessionId: input.actorId,
         traceId: `proactive-${deliveryId}`,
         finalText: input.text,
+        order: getTurnWalService().reserveOrder(input.actorId),
         proactive: {
           deliveryId,
           title: input.title,

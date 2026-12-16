@@ -403,12 +403,14 @@ class MobileChatController extends ChangeNotifier {
 
   /// 规划会话中的用户话术：进聊天气泡（本地留存），不进 WS。
   ChatMessage _appendPlanUserMessage(String text) {
+    final stamp = _timelineStamp(_activeSessionKey);
     final ChatMessage m = ChatMessage(
       messageId: "msg-${DateTime.now().microsecondsSinceEpoch}",
       sessionId: _activeSessionKey,
       role: "user",
       text: text,
-      timestamp: DateTime.now(),
+      timestamp: stamp.timestamp,
+      order: stamp.order,
     );
     messages.add(m);
     _settleNameCards();
@@ -909,14 +911,64 @@ class MobileChatController extends ChangeNotifier {
   /// 写入顺序，先后关系又翻了。统一用本表分配严格递增的时刻。
   final Map<String, DateTime> _threadLastEventAt = <String, DateTime>{};
 
-  DateTime _nextThreadTimestamp(String threadKey) {
-    final DateTime now = DateTime.now();
-    final DateTime? last = _threadLastEventAt[threadKey];
-    final DateTime next = (last != null && !now.isAfter(last))
-        ? last.add(const Duration(microseconds: 1))
-        : now;
-    _threadLastEventAt[threadKey] = next;
+  /// 每个线程最近分配到的统一时间线排序键（epoch ms，严格单调，2026-12-16）。
+  ///
+  /// 与服务端 TurnWalService.reserveOrder 同一数值域：实时消息带服务端 order
+  /// 就直接认它；不带（旧服务端/本地占位）才用这里分配并记入同一张表。
+  final Map<String, int> _threadLastOrder = <String, int>{};
+
+  /// 每个流式泡的统一排序键（分泡 chunk / done 下发 order，揭示时沿用）。
+  final Map<String, int> _bubbleOrder = <String, int>{};
+
+  int? _payloadOrder(Map<String, dynamic> payload, [String key = "order"]) {
+    final Object? raw = payload[key];
+    if (raw is num) {
+      final int v = raw.toInt();
+      return v > 0 ? v : null;
+    }
+    final int? parsed = int.tryParse(raw?.toString() ?? "");
+    return parsed != null && parsed > 0 ? parsed : null;
+  }
+
+  int _nextThreadOrder(String threadKey) {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final int lastAt = _threadLastEventAt[threadKey]?.millisecondsSinceEpoch ?? 0;
+    final int lastOrder = _threadLastOrder[threadKey] ?? 0;
+    final int last = lastOrder > lastAt ? lastOrder : lastAt;
+    final int next = now > last ? now : last + 1;
+    _threadLastOrder[threadKey] = next;
+    final DateTime dt = DateTime.fromMillisecondsSinceEpoch(next);
+    final DateTime? prevAt = _threadLastEventAt[threadKey];
+    if (prevAt == null || dt.isAfter(prevAt)) _threadLastEventAt[threadKey] = dt;
     return next;
+  }
+
+  void _rememberThreadOrder(String threadKey, int order) {
+    if (order <= 0) return;
+    final int last = _threadLastOrder[threadKey] ?? 0;
+    if (order > last) _threadLastOrder[threadKey] = order;
+    final DateTime dt = DateTime.fromMillisecondsSinceEpoch(order);
+    final DateTime? prevAt = _threadLastEventAt[threadKey];
+    if (prevAt == null || dt.isAfter(prevAt)) _threadLastEventAt[threadKey] = dt;
+  }
+
+  /// 统一分配一条消息的（order, timestamp）：order 是唯一排序依据，
+  /// timestamp 只负责界面展示时刻（默认与 order 相同；带 firedAt/ts 时保留展示值）。
+  ({int order, DateTime timestamp}) _timelineStamp(
+    String threadKey, {
+    int? serverOrder,
+    int? displayTsMs,
+  }) {
+    final int order =
+        serverOrder != null && serverOrder > 0
+            ? serverOrder
+            : _nextThreadOrder(threadKey);
+    _rememberThreadOrder(threadKey, order);
+    final DateTime ts = DateTime.fromMillisecondsSinceEpoch(
+      displayTsMs != null && displayTsMs > 0 ? displayTsMs : order,
+    );
+    _rememberThreadEventAt(threadKey, ts);
+    return (order: order, timestamp: ts);
   }
 
   void _rememberThreadEventAt(String threadKey, DateTime t) {
@@ -1070,6 +1122,7 @@ class MobileChatController extends ChangeNotifier {
     _revealQueue.clear();
     _bubbleBuffers.clear();
     _bubbleStartedAt.clear();
+    _bubbleOrder.clear();
     _bubbleSessionOf.clear();
     _revealFinalText.clear();
     _revealAttachments.clear();
@@ -1793,12 +1846,14 @@ class MobileChatController extends ChangeNotifier {
         m.messageId == mid || m.messageId == provisionalId)) {
       return;
     }
+    final pushStamp = _timelineStamp(_mainSessionKey);
     _mainThreadMessages.add(ChatMessage(
       messageId: provisionalId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: text,
-      timestamp: DateTime.now(),
+      timestamp: pushStamp.timestamp,
+      order: pushStamp.order,
     ));
     notifyListeners();
   }
@@ -1959,9 +2014,8 @@ class MobileChatController extends ChangeNotifier {
     }
 
     void insertByTimestamp(ChatMessage m) {
-      int idx =
-          target.indexWhere((local) => local.timestamp.isAfter(m.timestamp));
-      if (idx < 0) idx = target.length;
+      // 名称沿用旧调用点，实际已统一为服务端 order / timestamp 同一比较器。
+      final int idx = chatMessageInsertIndex(target, m);
       target.insert(idx, m);
       _persist(m);
     }
@@ -1980,26 +2034,54 @@ class MobileChatController extends ChangeNotifier {
           target.indexWhere((m) => m.messageId == incoming.messageId);
       if (idx < 0) return false;
       final ChatMessage local = target[idx];
-      if (!incoming.timestamp.isAfter(local.timestamp)) return false;
+      if (chatMessageTimelineKey(incoming) <= chatMessageTimelineKey(local)) {
+        return false;
+      }
       int end = target.indexWhere((m) => m.role == "user", idx + 1);
       if (end < 0) end = target.length;
       bool hasEarlierVoiceAfter = false;
       for (int i = idx + 1; i < end; i++) {
         final ChatMessage m = target[i];
         if (m.contentType == "audio" &&
-            !m.timestamp.isAfter(incoming.timestamp)) {
+            chatMessageTimelineKey(m) <= chatMessageTimelineKey(incoming)) {
           hasEarlierVoiceAfter = true;
           break;
         }
       }
       if (!hasEarlierVoiceAfter) return false;
-      final ChatMessage moved = local.copyWith(timestamp: incoming.timestamp);
+      final ChatMessage moved = local.copyWith(
+        timestamp: incoming.timestamp,
+        order: incoming.order ?? chatMessageTimelineKey(incoming),
+      );
       target.removeAt(idx);
-      int insertAt =
-          target.indexWhere((m) => m.timestamp.isAfter(incoming.timestamp));
-      if (insertAt < 0) insertAt = target.length;
-      target.insert(insertAt, moved);
+      target.insert(chatMessageInsertIndex(target, moved), moved);
       _persist(moved);
+      return true;
+    }
+
+    // 统一时间线对齐（2026-12-16）：实时落屏的本地消息可能只有本地占位
+    // order，历史回填拿到服务端权威 order 后原地同步并重新按统一比较器落位。
+    bool syncAssistantTimelineFromHistory(ChatMessage incoming) {
+      if (incoming.role != "assistant" || incoming.messageId.isEmpty) {
+        return false;
+      }
+      final int idx =
+          target.indexWhere((m) => m.messageId == incoming.messageId);
+      if (idx < 0) return false;
+      final ChatMessage local = target[idx];
+      final int? incomingOrder = incoming.order;
+      if (incomingOrder == null) return false;
+      if (local.order == incomingOrder &&
+          local.timestamp == incoming.timestamp) {
+        return false;
+      }
+      final ChatMessage synced = local.copyWith(
+        order: incomingOrder,
+        timestamp: incoming.timestamp,
+      );
+      target.removeAt(idx);
+      target.insert(chatMessageInsertIndex(target, synced), synced);
+      _persist(synced);
       return true;
     }
 
@@ -2106,8 +2188,16 @@ class MobileChatController extends ChangeNotifier {
         eveningDigest: needDigest ? incoming.eveningDigest : null,
         summaryCard: needSummary ? incoming.summaryCard : null,
         mediaCards: needMedia ? incoming.mediaCards : null,
+        // 服务端历史带权威时间线顺序时一并同步，升级后按统一比较器归位。
+        order: incoming.order ?? local.order,
+        timestamp: incoming.order != null ? incoming.timestamp : local.timestamp,
       );
-      target[idx] = upgraded;
+      if (chatMessageTimelineKey(upgraded) != chatMessageTimelineKey(local)) {
+        target.removeAt(idx);
+        target.insert(chatMessageInsertIndex(target, upgraded), upgraded);
+      } else {
+        target[idx] = upgraded;
+      }
       _persist(upgraded);
       return true;
     }
@@ -2128,9 +2218,11 @@ class MobileChatController extends ChangeNotifier {
         final String lt = local.text.trim();
         if (lt.length < 4 || lt.length >= text.length) continue;
         if (!text.contains(lt)) continue;
-        if (local.timestamp.isAfter(incoming.timestamp)) continue;
-        if (incoming.timestamp.difference(local.timestamp) >
-            const Duration(minutes: 10)) {
+        if (chatMessageTimelineKey(local) > chatMessageTimelineKey(incoming)) {
+          continue;
+        }
+        if (chatMessageTimelineKey(incoming) - chatMessageTimelineKey(local) >
+            10 * 60 * 1000) {
           continue;
         }
         candidates += 1;
@@ -2139,7 +2231,12 @@ class MobileChatController extends ChangeNotifier {
       // 同窗多条被包含的本地泡 = 刻意分泡（合并正文天然包含每一泡），
       // 整段覆盖会抹掉分泡形态，宁可不升级。
       if (best < 0 || candidates > 1) return false;
-      final ChatMessage upgraded = target[best].copyWith(text: incoming.text);
+      final ChatMessage upgraded = target[best].copyWith(
+        text: incoming.text,
+        order: incoming.order ?? target[best].order,
+        timestamp:
+            incoming.order != null ? incoming.timestamp : target[best].timestamp,
+      );
       target[best] = upgraded;
       _persist(upgraded);
       return true;
@@ -2288,6 +2385,7 @@ class MobileChatController extends ChangeNotifier {
       }
       for (final ChatMessage m in turn) {
         if (m.role == "assistant" && assistantKnown(m)) {
+          if (syncAssistantTimelineFromHistory(m)) mutated = true;
           if (repairAssistantOrderAfterVoice(m)) mutated = true;
           if (upgradeAssistantInPlace(m)) mutated = true;
           if (upgradePartialAssistant(m)) mutated = true;
@@ -2357,13 +2455,15 @@ class MobileChatController extends ChangeNotifier {
       }
     }
     final bool offline = !_service.isConnected;
+    final userStamp = _timelineStamp(_activeSessionKey);
     final ChatMessage userMsg = ChatMessage(
       messageId: "msg-${DateTime.now().microsecondsSinceEpoch}",
       sessionId: _activeSessionKey,
       role: "user",
       // 纯图无文字时气泡显示「（见图）」,与桌面端一致
       text: text.isEmpty && hasFrames ? "（见图）" : text,
-      timestamp: DateTime.now(),
+      timestamp: userStamp.timestamp,
+      order: userStamp.order,
       attachmentImageCount: hasFrames ? visionFrames.length : 0,
       pendingDelivery: offline,
     );
@@ -2939,6 +3039,8 @@ class MobileChatController extends ChangeNotifier {
         // 首启引导·取名卡（2026-11-08）：挂在指定回复气泡下方（先 done 后卡）。
         _applyNameChoices(payload);
         notifyListeners();
+      case "chat.message_received":
+        _handleMessageReceived(payload);
       case "chat.turn_started":
       case "chat.assistant_interim":
         _handleTurnBegin(payload);
@@ -3005,6 +3107,30 @@ class MobileChatController extends ChangeNotifier {
     }
   }
 
+  /// 服务端受理 ack（chat.message_received）：把本地用户泡的本地占位 order
+  /// 对齐到服务端统一时间线 order，保证用户消息与随后的语音条/回复同一口径。
+  void _handleMessageReceived(Map<String, dynamic> payload) {
+    final String messageId = payload["messageId"]?.toString() ?? "";
+    final int? order = _payloadOrder(payload);
+    if (messageId.isEmpty || order == null) return;
+    for (final MapEntry<String, List<ChatMessage>> entry
+        in _sessionMessages.entries) {
+      final List<ChatMessage> list = entry.value;
+      final int idx =
+          list.indexWhere((m) => m.messageId == messageId && m.role == "user");
+      if (idx < 0) continue;
+      final ChatMessage prev = list[idx];
+      _rememberThreadOrder(entry.key, order);
+      if (prev.order == order) return;
+      final ChatMessage synced = prev.copyWith(order: order);
+      list.removeAt(idx);
+      list.insert(chatMessageInsertIndex(list, synced), synced);
+      _persist(synced);
+      if (entry.key == _activeSessionKey) notifyListeners();
+      return;
+    }
+  }
+
   /// turn 级事件（turn_started / interim）入口：按 threadId 开占位泡 + 状态复位。
   void _handleTurnBegin(Map<String, dynamic> payload) {
     final String threadKey = _threadKeyOf(payload);
@@ -3053,12 +3179,14 @@ class MobileChatController extends ChangeNotifier {
               "notification-reply-$root-${answeredRound - 1}";
           if (!_mainThreadMessages
               .any((ChatMessage m) => m.messageId == userMsgId)) {
+            final stamp = _timelineStamp(_mainSessionKey);
             final ChatMessage userMsg = ChatMessage(
               messageId: userMsgId,
               sessionId: _mainSessionKey,
               role: "user",
               text: userText,
-              timestamp: DateTime.now(),
+              timestamp: stamp.timestamp,
+              order: stamp.order,
             );
             _mainThreadMessages.add(userMsg);
             _persist(userMsg);
@@ -3296,12 +3424,17 @@ class MobileChatController extends ChangeNotifier {
     if (_mainThreadMessages.any((ChatMessage m) => m.messageId == reminderId)) {
       return;
     }
+    final reminderStamp = _timelineStamp(
+      _mainSessionKey,
+      serverOrder: _payloadOrder(payload),
+    );
     final ChatMessage reminder = ChatMessage(
       messageId: reminderId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: body,
-      timestamp: _nextThreadTimestamp(_mainSessionKey),
+      timestamp: reminderStamp.timestamp,
+      order: reminderStamp.order,
     );
     _insertAssistantOutOfBand(_mainSessionKey, reminder);
     _persist(reminder);
@@ -3356,19 +3489,24 @@ class MobileChatController extends ChangeNotifier {
     }
     // 睡前提醒同为「真实消息」（2026-10-21）：落本地历史，重启后仍在。
     // 只落主会话线程（2026-11-12）：睡前提醒与旁聊无关。
+    final int? serverOrder = _payloadOrder(payload);
+    final digestStamp = _timelineStamp(
+      _mainSessionKey,
+      serverOrder: serverOrder ?? tsMs,
+      displayTsMs: tsMs,
+    );
     final ChatMessage digest = ChatMessage(
       messageId: messageId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: text.trim(),
       timestamp: DateTime.fromMillisecondsSinceEpoch(tsMs),
+      order: digestStamp.order,
       contentType: structured ? "evening_digest" : "text",
       eveningDigest: structured ? digestMap : null,
     );
-    int insertIndex = _mainThreadMessages
-        .indexWhere((ChatMessage m) => m.timestamp.isAfter(digest.timestamp));
-    if (insertIndex < 0) insertIndex = _mainThreadMessages.length;
-    _mainThreadMessages.insert(insertIndex, digest);
+    _mainThreadMessages
+        .insert(chatMessageInsertIndex(_mainThreadMessages, digest), digest);
     _persist(digest);
     notifyListeners();
     // 后台触达（2026-12-02）：切后台但进程存活时聊天 WS 仍在线（KeepAlive
@@ -3530,12 +3668,17 @@ class MobileChatController extends ChangeNotifier {
               : null;
       final List<NotifyAction> pushedActions =
           NotifyAction.listFromIntent(pushedIntent);
+      final int pushedOrder =
+        _payloadOrder(payload) ??
+        _payloadOrder(item) ??
+        tsMs;
       final ChatMessage msg = ChatMessage(
         messageId: messageId,
         sessionId: _mainSessionKey,
         role: "assistant",
         text: rawText,
         timestamp: DateTime.fromMillisecondsSinceEpoch(tsMs),
+        order: pushedOrder,
         mediaCards: _pushedMaps(payload["mediaCards"]),
         renderBlocks: _pushedMaps(payload["renderBlocks"]),
         envelopeBlocks: _pushedMaps(payload["envelopeBlocks"]),
@@ -3544,11 +3687,10 @@ class MobileChatController extends ChangeNotifier {
             ? null
             : payload["why"]?.toString(),
       );
-      // 按时间戳落位：透传可能比 App 启动早（TTL 内补来），不能一律追加到末尾
-      int idx = list
-          .indexWhere((ChatMessage m) => m.timestamp.isAfter(msg.timestamp));
-      if (idx < 0) idx = list.length;
-      list.insert(idx, msg);
+      // 按统一时间线落位：透传可能比 App 启动早（TTL 内补来），
+      // 不能一律追加到末尾；服务端 order 与本地旧消息 timestamp 同一比较器。
+      list.insert(chatMessageInsertIndex(list, msg), msg);
+      _rememberThreadOrder(_mainSessionKey, pushedOrder);
       _persist(msg);
       changed = true;
     }
@@ -3584,12 +3726,17 @@ class MobileChatController extends ChangeNotifier {
     if (_mainThreadMessages.any((ChatMessage m) => m.messageId == messageId)) {
       return;
     }
+    final voiceStamp = _timelineStamp(
+      _mainSessionKey,
+      serverOrder: _payloadOrder(payload),
+    );
     final ChatMessage msg = ChatMessage(
       messageId: messageId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: text,
-      timestamp: _nextThreadTimestamp(_mainSessionKey),
+      timestamp: voiceStamp.timestamp,
+      order: voiceStamp.order,
     );
     _insertAssistantOutOfBand(_mainSessionKey, msg);
     _persist(msg);
@@ -3662,12 +3809,14 @@ class MobileChatController extends ChangeNotifier {
             "notification-reply-$root-${answeredRound - 1}";
         if (!_mainThreadMessages
             .any((ChatMessage m) => m.messageId == userMsgId)) {
+          final replyStamp = _timelineStamp(_mainSessionKey);
           final ChatMessage userMsg = ChatMessage(
             messageId: userMsgId,
             sessionId: _mainSessionKey,
             role: "user",
             text: replyUserText,
-            timestamp: DateTime.now(),
+            timestamp: replyStamp.timestamp,
+            order: replyStamp.order,
           );
           _mainThreadMessages.add(userMsg);
           _persist(userMsg);
@@ -3690,6 +3839,14 @@ class MobileChatController extends ChangeNotifier {
     final dynamic rawFiredAt = payload["firedAt"];
     final int? firedAtMs =
         rawFiredAt == null ? null : int.tryParse(rawFiredAt.toString());
+    final int? firedOrder =
+        _payloadOrder(payload) ??
+        (firedAtMs != null && firedAtMs > 0 ? firedAtMs : null);
+    final proactiveStamp = _timelineStamp(
+      _mainSessionKey,
+      serverOrder: firedOrder,
+      displayTsMs: firedAtMs,
+    );
     final ChatMessage proactive = ChatMessage(
       messageId: serverMessageId.isNotEmpty
           ? serverMessageId
@@ -3699,7 +3856,8 @@ class MobileChatController extends ChangeNotifier {
       text: text,
       timestamp: firedAtMs != null && firedAtMs > 0
           ? DateTime.fromMillisecondsSinceEpoch(firedAtMs)
-          : _nextThreadTimestamp(_mainSessionKey),
+          : proactiveStamp.timestamp,
+      order: proactiveStamp.order,
       // 「通知即界面」（2026-11-13）：同一批动作同时挂到气泡与通知栏——
       // 两个渲染面，同一个 actionId + 同一枚 token。
       notifyActions: actions.isEmpty ? null : actions,
@@ -3753,12 +3911,17 @@ class MobileChatController extends ChangeNotifier {
         "[AGENT_RESULT_CARD_START]\n${jsonEncode(cardMap)}\n[AGENT_RESULT_CARD_END]";
     final String serverMessageId = payload["messageId"]?.toString() ??
         "shopping-auto-${DateTime.now().microsecondsSinceEpoch}";
+    final shoppingStamp = _timelineStamp(
+      _mainSessionKey,
+      serverOrder: _payloadOrder(payload),
+    );
     final ChatMessage msg = ChatMessage(
       messageId: serverMessageId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: "$text\n$block",
-      timestamp: _nextThreadTimestamp(_mainSessionKey),
+      timestamp: shoppingStamp.timestamp,
+      order: shoppingStamp.order,
       envelopeBlocks: <Map<String, dynamic>>[
         <String, dynamic>{"type": "card", "card": cardMap},
       ],
@@ -3812,6 +3975,10 @@ class MobileChatController extends ChangeNotifier {
       ));
     }
     final bool hasAudio = attachments.isNotEmpty;
+    final voiceStamp = _timelineStamp(
+      threadKey,
+      serverOrder: _payloadOrder(payload),
+    );
     final ChatMessage voiceMsg = ChatMessage(
       messageId: messageId,
       sessionId: threadKey,
@@ -3823,7 +3990,8 @@ class MobileChatController extends ChangeNotifier {
               : (skippedReason?.isNotEmpty == true
                   ? "语音消息生成失败：$skippedReason"
                   : "语音消息生成失败")),
-      timestamp: _nextThreadTimestamp(threadKey),
+      timestamp: voiceStamp.timestamp,
+      order: voiceStamp.order,
       contentType: hasAudio ? "audio" : "text",
       durationMs: hasAudio && durationMs > 0 ? durationMs : null,
       attachments: attachments,
@@ -3898,12 +4066,14 @@ class MobileChatController extends ChangeNotifier {
       messages[i] = messages[i].copyWith(notifyActions: const <NotifyAction>[]);
       break;
     }
+    final ackStamp = _timelineStamp(_mainSessionKey);
     final ChatMessage ack = ChatMessage(
       messageId: "assistant-notify-${DateTime.now().microsecondsSinceEpoch}",
       sessionId: _mainSessionKey,
       role: "assistant",
       text: receipt.message,
-      timestamp: DateTime.now(),
+      timestamp: ackStamp.timestamp,
+      order: ackStamp.order,
     );
     messages.add(ack);
     _persist(ack);
@@ -3988,12 +4158,17 @@ class MobileChatController extends ChangeNotifier {
     if (_mainThreadMessages.any((ChatMessage m) => m.messageId == messageId)) {
       return;
     }
+    final transferStamp = _timelineStamp(
+      _mainSessionKey,
+      serverOrder: _payloadOrder(payload),
+    );
     final ChatMessage transferMsg = ChatMessage(
       messageId: messageId,
       sessionId: _mainSessionKey,
       role: "assistant",
       text: message,
-      timestamp: _nextThreadTimestamp(_mainSessionKey),
+      timestamp: transferStamp.timestamp,
+      order: transferStamp.order,
       contentType: "transfer_reminder",
       transferReminder: <String, dynamic>{
         "message": message,
@@ -4193,14 +4368,20 @@ class MobileChatController extends ChangeNotifier {
       threadKey,
       () => <ChatMessage>[],
     );
-    list.add(ChatMessage(
+    final streamStamp = _timelineStamp(
+      threadKey,
+      serverOrder: _payloadOrder(payload),
+    );
+    final ChatMessage placeholder = ChatMessage(
       messageId: id,
       sessionId: threadKey,
       role: "assistant",
       text: "",
-      timestamp: _nextThreadTimestamp(threadKey),
+      timestamp: streamStamp.timestamp,
+      order: streamStamp.order,
       streaming: true,
-    ));
+    );
+    list.insert(chatMessageInsertIndex(list, placeholder), placeholder);
     t.streamingMessageId = id;
     if (threadKey == _activeSessionKey) notifyListeners();
   }
@@ -4243,22 +4424,30 @@ class MobileChatController extends ChangeNotifier {
         final ChatMessage p = list[pIdx];
         final bool hasVisibleContent = p.text.trim().isNotEmpty ||
             (p.pendingMediaCards?.isNotEmpty ?? false);
-        if (p.streaming &&
-            !hasVisibleContent &&
-            !msg.timestamp.isBefore(p.timestamp)) {
+        final bool backdated = msg.order == null &&
+            msg.timestamp.isBefore(p.timestamp);
+        if (p.streaming && !hasVisibleContent && !backdated) {
+          // 流式占位泡还没有任何可见内容：带外消息（语音条/提醒/主动消息）
+          // 一定先于正文到达，插到占位泡前面，并把占位泡 order 顶到消息之后；
+          // 之后正文首块会把占位泡 order 更新成服务端 replyOrder，若实际
+          // 正文先于语音（order 更小），统一比较器会把它挪回正确位置。
           list.insert(pIdx, msg);
-          final DateTime after =
-              msg.timestamp.add(const Duration(microseconds: 1));
-          final DateTime bumped = after.isAfter(p.timestamp)
-              ? after
-              : p.timestamp.add(const Duration(microseconds: 1));
-          list[pIdx + 1] = p.copyWith(timestamp: bumped);
-          _rememberThreadEventAt(threadKey, bumped);
+          final int msgKey = chatMessageTimelineKey(msg);
+          final int pKey = p.order ?? p.timestamp.millisecondsSinceEpoch;
+          final int bumpedOrder = msg.order != null
+              ? msg.order! + 1
+              : (msgKey >= pKey ? msgKey + 1 : pKey);
+          final DateTime bumped =
+              DateTime.fromMillisecondsSinceEpoch(bumpedOrder);
+          list[pIdx + 1] =
+              p.copyWith(order: bumpedOrder, timestamp: bumped);
+          _rememberThreadOrder(threadKey, bumpedOrder);
           return;
         }
       }
     }
-    list.add(msg);
+    // 占位泡已有内容 / 无占位 / 补推消息带更早时刻：统一按时间线比较器落位。
+    list.insert(chatMessageInsertIndex(list, msg), msg);
   }
 
   void _appendChunk(Map<String, dynamic> payload, String threadKey) {
@@ -4276,7 +4465,13 @@ class MobileChatController extends ChangeNotifier {
             : "assistant-streaming");
     // 真·分绿泡：chunk 自带独立泡 id（assistant-<trace>-bN）→ 走分泡追加
     if (_isBubbleId(id)) {
-      _appendBubbleChunk(id, traceId, chunk, threadKey);
+      _appendBubbleChunk(
+        id,
+        traceId,
+        chunk,
+        threadKey,
+        serverOrder: _payloadOrder(payload),
+      );
       return;
     }
     _openStreamingMessage(payload, threadKey);
@@ -4290,16 +4485,30 @@ class MobileChatController extends ChangeNotifier {
     );
     if (idx < 0) return;
     final ChatMessage prev = list[idx];
-    list[idx] = ChatMessage(
+    final int? serverOrder = _payloadOrder(payload);
+    final int updatedOrder = serverOrder ??
+        prev.order ??
+        _nextThreadOrder(threadKey);
+    _rememberThreadOrder(threadKey, updatedOrder);
+    final ChatMessage updated = ChatMessage(
       messageId: prev.messageId,
       sessionId: prev.sessionId,
       role: prev.role,
       text: prev.text + chunk,
-      timestamp: prev.timestamp,
+      timestamp: serverOrder != null
+          ? DateTime.fromMillisecondsSinceEpoch(serverOrder)
+          : prev.timestamp,
+      order: updatedOrder,
       streaming: true,
       // 保留已挂上的「边说边出图」临时照片，避免后续 chunk 覆盖丢失。
       pendingMediaCards: prev.pendingMediaCards,
     );
+    if (updatedOrder != (prev.order ?? prev.timestamp.millisecondsSinceEpoch)) {
+      list.removeAt(idx);
+      list.insert(chatMessageInsertIndex(list, updated), updated);
+    } else {
+      list[idx] = updated;
+    }
     t.processing = true;
     if (threadKey == _activeSessionKey) {
       if (traceId != null) _visibleTraces.add(traceId);
@@ -4318,8 +4527,9 @@ class MobileChatController extends ChangeNotifier {
     String id,
     String? traceId,
     String rawChunk,
-    String threadKey,
-  ) {
+    String threadKey, {
+    int? serverOrder,
+  }) {
     final _ThreadTurnState t = _turnOf(threadKey);
     final String chunk = stripAssistantProtocolFrames(rawChunk);
     if (chunk.isEmpty) return;
@@ -4331,7 +4541,19 @@ class MobileChatController extends ChangeNotifier {
     t.activeBubbleTrace =
         (traceId != null && traceId.isNotEmpty) ? traceId : _bubbleTraceOf(id);
     _bubbleSessionOf.putIfAbsent(id, () => threadKey);
-    _bubbleStartedAt.putIfAbsent(id, () => _nextThreadTimestamp(threadKey));
+    final int bubbleOrder = serverOrder ??
+        _bubbleOrder[id] ??
+        _nextThreadOrder(threadKey);
+    if (serverOrder != null) {
+      _bubbleOrder[id] = bubbleOrder;
+      _rememberThreadOrder(threadKey, bubbleOrder);
+    } else {
+      _bubbleOrder.putIfAbsent(id, () => bubbleOrder);
+    }
+    _bubbleStartedAt.putIfAbsent(
+      id,
+      () => DateTime.fromMillisecondsSinceEpoch(bubbleOrder),
+    );
     _bubbleBuffers[id] = (_bubbleBuffers[id] ?? "") + chunk;
     // 占位消息缺失（无 turn_started 直接来 chunk）：补一个空占位当锚点
     if (t.streamingMessageId == null) {
@@ -4413,12 +4635,17 @@ class MobileChatController extends ChangeNotifier {
     // 防御：已被其他路径（done 直落）挂上的泡不重复落屏
     if (list.any((m) => m.messageId == entry.bubbleId)) {
       _bubbleStartedAt.remove(entry.bubbleId);
+      _bubbleOrder.remove(entry.bubbleId);
       return;
     }
     // 气泡时间戳取「首次收到该泡内容」的时刻（不是 850ms 延迟后的揭示时刻）：
     // 同一轮里穿插的语音条用到达时刻，按时间戳排序/落盘才能还原真实先后。
-    final DateTime bubbleAt = _bubbleStartedAt.remove(entry.bubbleId) ??
-        _nextThreadTimestamp(entry.sessionId);
+    final int? bubbleOrder = _bubbleOrder.remove(entry.bubbleId);
+    final int resolvedOrder =
+        bubbleOrder ?? _nextThreadOrder(entry.sessionId);
+    final DateTime bubbleAt =
+        _bubbleStartedAt.remove(entry.bubbleId) ??
+            DateTime.fromMillisecondsSinceEpoch(resolvedOrder);
     final Map<String, dynamic> att = attachments ?? const <String, dynamic>{};
     final ChatMessage bubble = ChatMessage(
       messageId: entry.bubbleId,
@@ -4426,6 +4653,7 @@ class MobileChatController extends ChangeNotifier {
       role: "assistant",
       text: text,
       timestamp: bubbleAt,
+      order: resolvedOrder,
       mediaCards: att["mediaCards"] as List<Map<String, dynamic>>?,
       summaryCard: att["summaryCard"] as Map<String, dynamic>?,
       renderBlocks: att["renderBlocks"] as List<Map<String, dynamic>>?,
@@ -4435,11 +4663,9 @@ class MobileChatController extends ChangeNotifier {
       notifyActions: att["notifyActions"] as List<NotifyAction>?,
       why: att["why"]?.toString(),
     );
-    // 按时间戳插入而不是无脑 append：同轮里「文字先流、语音后发」时语音
-    // 已先落进列表，泡揭示要排回它本该在的时间位置（2026-12-16 顺序根修）。
-    int insertAt = list.indexWhere((m) => m.timestamp.isAfter(bubbleAt));
-    if (insertAt < 0) insertAt = list.length;
-    list.insert(insertAt, bubble);
+    // 按统一时间线比较器插入而不是无脑 append：同轮里「文字先流、语音后发」
+    // 时语音已先落进列表，泡揭示要排回它本该在的时间位置。
+    list.insert(chatMessageInsertIndex(list, bubble), bubble);
     _persist(bubble);
     // 不动 isProcessing：done 收口后揭示队列仍在排水（末泡延迟落屏），
     // 此时不能再点亮「处理中」状态条。isProcessing 由轮次事件自己管理。
@@ -4469,6 +4695,7 @@ class MobileChatController extends ChangeNotifier {
   /// 丢弃指定 trace 的未落屏泡（卡片轮转静默）：缓冲 / 队列 / 附件一并清，
   /// 防止出卡片的轮次后来又弹出文字泡。
   void _dropHiddenBubblesForTrace(String traceId) {
+    _bubbleOrder.removeWhere((id, _) => _bubbleTraceOf(id) == traceId);
     _bubbleBuffers.removeWhere((id, _) => _bubbleTraceOf(id) == traceId);
     _revealFinalText.removeWhere((id, _) => _bubbleTraceOf(id) == traceId);
     _revealAttachments.removeWhere((id, _) => _bubbleTraceOf(id) == traceId);
@@ -4573,6 +4800,7 @@ class MobileChatController extends ChangeNotifier {
         role: m.role,
         text: "",
         timestamp: m.timestamp,
+        order: m.order,
         streaming: true,
         mediaCards:
             m.mediaCards ?? att["mediaCards"] as List<Map<String, dynamic>>?,
@@ -4619,6 +4847,7 @@ class MobileChatController extends ChangeNotifier {
           role: prev.role,
           text: prev.text,
           timestamp: prev.timestamp,
+          order: prev.order,
           streaming: prev.streaming,
           pendingMediaCards: cards,
         );
@@ -4638,6 +4867,7 @@ class MobileChatController extends ChangeNotifier {
       role: prev.role,
       text: prev.text,
       timestamp: prev.timestamp,
+      order: prev.order,
       streaming: true,
       pendingMediaCards: cards,
     );
@@ -4862,12 +5092,17 @@ class MobileChatController extends ChangeNotifier {
         notifyListeners();
         return;
       }
-      list.add(ChatMessage(
+      final doneStamp = _timelineStamp(
+        threadKey,
+        serverOrder: _payloadOrder(payload),
+      );
+      final ChatMessage finalMsg = ChatMessage(
         messageId: messageId ?? "assistant-final",
         sessionId: threadKey,
         role: "assistant",
         text: finalText,
-        timestamp: DateTime.now(),
+        timestamp: doneStamp.timestamp,
+        order: doneStamp.order,
         mediaCards: mediaCards,
         summaryCard: summaryCard,
         renderBlocks: renderBlocks,
@@ -4876,8 +5111,9 @@ class MobileChatController extends ChangeNotifier {
         followUpPrompts: followUps,
         notifyActions: proactiveActions,
         why: why,
-      ));
-      _persist(list.last);
+      );
+      list.insert(chatMessageInsertIndex(list, finalMsg), finalMsg);
+      _persist(finalMsg);
     } else {
       final ChatMessage prev = list[idx];
       // 整轮只剩系统内部帧（服务端已判为不可见 / 本地清洗后为空）且无任何
@@ -4900,7 +5136,11 @@ class MobileChatController extends ChangeNotifier {
         notifyListeners();
         return;
       }
-      list[idx] = ChatMessage(
+      final int? doneOrder = _payloadOrder(payload);
+      final int resolvedDoneOrder =
+          doneOrder ?? prev.order ?? _nextThreadOrder(threadKey);
+      _rememberThreadOrder(threadKey, resolvedDoneOrder);
+      final ChatMessage finalized = ChatMessage(
         messageId: messageId ?? prev.messageId,
         sessionId: prev.sessionId,
         role: prev.role,
@@ -4908,7 +5148,10 @@ class MobileChatController extends ChangeNotifier {
         text: summaryCard != null && finalText.trim().isEmpty
             ? ""
             : (finalText.isNotEmpty ? finalText : prev.text),
-        timestamp: prev.timestamp,
+        timestamp: doneOrder != null
+            ? DateTime.fromMillisecondsSinceEpoch(doneOrder)
+            : prev.timestamp,
+        order: resolvedDoneOrder,
         streaming: false,
         mediaCards: mediaCards ?? prev.mediaCards,
         summaryCard: summaryCard ?? prev.summaryCard,
@@ -4920,7 +5163,14 @@ class MobileChatController extends ChangeNotifier {
         notifyActions: proactiveActions ?? prev.notifyActions,
         why: why ?? prev.why,
       );
-      _persist(list[idx]);
+      if (resolvedDoneOrder !=
+          (prev.order ?? prev.timestamp.millisecondsSinceEpoch)) {
+        list.removeAt(idx);
+        list.insert(chatMessageInsertIndex(list, finalized), finalized);
+      } else {
+        list[idx] = finalized;
+      }
+      _persist(finalized);
     }
     t.streamingMessageId = null;
     _resetActivityState(threadKey);
@@ -5016,10 +5266,21 @@ class MobileChatController extends ChangeNotifier {
         envelopeBlocksForLast = noText.isEmpty ? null : noText;
       }
     }
+    final int? payloadOrder = _payloadOrder(payload);
     for (int i = 0; i < bubbles.length; i++) {
       final Map<String, dynamic> b = bubbles[i];
       final String id = b["id"]?.toString() ?? "";
       if (id.isEmpty) continue;
+      // 每个分泡的统一时间线排序键：优先服务端泡泡自带 order，其次 done 顶层
+      // order 顺延（同毫秒不冲突），再次该泡 chunk 期间记住的 order。
+      final int? bubbleOrder = _payloadOrder(b) ??
+          (payloadOrder != null
+              ? payloadOrder + i
+              : _bubbleOrder[id] ?? _payloadOrder(payload));
+      if (bubbleOrder != null) {
+        _bubbleOrder[id] = bubbleOrder;
+        _rememberThreadOrder(threadKey, bubbleOrder);
+      }
       final bool isLast = i == bubbles.length - 1;
       final String text =
           stripAssistantProtocolFrames(b["text"]?.toString() ?? "");
@@ -5080,7 +5341,10 @@ class MobileChatController extends ChangeNotifier {
             continue;
           }
         }
-        list[idx] = ChatMessage(
+        final int resolvedBubbleOrder = bubbleOrder ??
+            prev.order ??
+            _nextThreadOrder(threadKey);
+        final ChatMessage finalizedBubble = ChatMessage(
           messageId: prev.messageId,
           sessionId: prev.sessionId,
           role: prev.role,
@@ -5088,7 +5352,10 @@ class MobileChatController extends ChangeNotifier {
           text: isLast && summaryCard != null && text.trim().isEmpty
               ? ""
               : (text.isNotEmpty ? text : prev.text),
-          timestamp: prev.timestamp,
+          timestamp: bubbleOrder != null
+              ? DateTime.fromMillisecondsSinceEpoch(bubbleOrder)
+              : prev.timestamp,
+          order: resolvedBubbleOrder,
           mediaCards:
               isLast ? (mediaCards ?? prev.mediaCards) : prev.mediaCards,
           summaryCard:
@@ -5110,7 +5377,17 @@ class MobileChatController extends ChangeNotifier {
           why: isLast ? (payload["why"]?.toString() ?? prev.why) : prev.why,
           // streaming 不带 → false：定稿
         );
-        _persist(list[idx]);
+        if (chatMessageTimelineKey(finalizedBubble) !=
+            chatMessageTimelineKey(prev)) {
+          list.removeAt(idx);
+          list.insert(
+            chatMessageInsertIndex(list, finalizedBubble),
+            finalizedBubble,
+          );
+        } else {
+          list[idx] = finalizedBubble;
+        }
+        _persist(finalizedBubble);
       }
     }
     // 本轮收口：活跃缓冲泡清位；同 trace 的空文本缓冲残留一并清掉

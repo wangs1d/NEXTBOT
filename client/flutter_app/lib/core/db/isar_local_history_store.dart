@@ -163,6 +163,7 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
             role: map["role"] as String,
             text: map["text"] as String,
             timestamp: DateTime.parse(map["timestamp"] as String),
+            order: (map["order"] as num?)?.toInt(),
             contentType: map["contentType"] as String? ?? "text",
             attachmentImageCount:
                 (map["attachmentImageCount"] as num?)?.toInt() ?? 0,
@@ -552,9 +553,10 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       indexed[i]["i"] = i;
     }
     indexed.sort((Map<String, Object> a, Map<String, Object> b) {
-      final int c = (a["m"]! as ChatMessage)
-          .timestamp
-          .compareTo((b["m"]! as ChatMessage).timestamp);
+      final int c = compareChatMessageTimeline(
+        a["m"]! as ChatMessage,
+        b["m"]! as ChatMessage,
+      );
       if (c != 0) return c;
       return (a["i"]! as int).compareTo(b["i"]! as int);
     });
@@ -879,6 +881,7 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
         "role": m.role,
         "text": m.text,
         "timestamp": m.timestamp.toIso8601String(),
+        if (m.order != null) "order": m.order,
         // 卡片类消息（evening_digest 等）靠 contentType 复原专属渲染；
         // 默认 "text" 不写盘，旧记录读回时同样缺省 "text"。
         if (m.contentType != "text") "contentType": m.contentType,

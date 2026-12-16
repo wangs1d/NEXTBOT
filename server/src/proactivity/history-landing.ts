@@ -68,6 +68,8 @@ export type HistoryLandingResult = "landed" | "skipped_empty" | "skipped_duplica
 /** 管道消费的结构化端口（测试可注入；生产用 getHistoryLanding() 的同一实例） */
 export type HistoryLandingPort = {
   land(input: HistoryLandingInput): HistoryLandingResult;
+  /** 可选：预分配统一时间线排序键（测试 stub 可不实现）。 */
+  reserveOrder?(actorId: string): number | undefined;
 };
 
 export type HistoryLandingDeps = {
@@ -80,6 +82,8 @@ export type HistoryLandingDeps = {
   /** 幂等账本变化时持久化（生产实例原子写回 WAL 目录） */
   persistLandedKeys?: (keys: string[]) => void;
   now?: () => number;
+  /** 预分配统一时间线排序键（生产接 TurnWalService.reserveOrder；单测可缺省）。 */
+  reserveOrder?: (actorId: string) => number;
   log?: (message: string) => void;
 };
 
@@ -93,6 +97,17 @@ export class HistoryLanding implements HistoryLandingPort {
   constructor(private readonly deps: HistoryLandingDeps = {}) {
     this.threadWriter = deps.appendThread ?? null;
     this.landedKeys = new Set((deps.loadLandedKeys?.() ?? []).slice(-MAX_LANDED_KEYS));
+  }
+
+  /** 为实时事件预分配统一时间线排序键（epoch ms）；未注入时为 undefined。 */
+  reserveOrder(actorId: string): number | undefined {
+    const clean = String(actorId ?? "").trim();
+    if (!clean) return undefined;
+    try {
+      return this.deps.reserveOrder?.(clean);
+    } catch {
+      return undefined;
+    }
   }
 
   /** 接入模型对话线程（生产装配期调用一次） */
@@ -143,6 +158,12 @@ export class HistoryLanding implements HistoryLandingPort {
       }
     }
 
+    // 统一时间线排序键（2026-12-16）：调用方未显式带入时在此分配，
+    // 落进 WAL 行，历史接口与实时 WS 共用同一套顺序值。
+    const order =
+      typeof input.walExtra?.order === "number" && input.walExtra.order > 0
+        ? input.walExtra.order
+        : this.reserveOrder(actorId);
     try {
       const appendWal = this.deps.appendWal ?? ((entry: TurnWalEntry) => getTurnWalService().append(entry));
       void Promise.resolve(
@@ -153,6 +174,7 @@ export class HistoryLanding implements HistoryLandingPort {
           assistantText: text,
           messageId,
           context: "main",
+          ...(typeof order === "number" ? { order } : {}),
           ...(input.threadId?.trim() ? { threadId: input.threadId.trim() } : {}),
           ...input.walExtra,
         }),
@@ -189,6 +211,7 @@ export function getHistoryLanding(): HistoryLanding {
       /* 账本文件不存在 = 首次运行 */
     }
     singleton = new HistoryLanding({
+      reserveOrder: (actorId) => getTurnWalService().reserveOrder(actorId),
       loadLandedKeys: () => initial,
       persistLandedKeys: (keys) => {
         const file = landedKeysFile();

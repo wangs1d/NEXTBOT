@@ -1215,6 +1215,7 @@ export async function createAppServices(
       if (!card) return;
       const messageId = `shopping-auto-${sessionId}-${Date.now()}`;
       const text = "登录搞定，我把这几个平台的价格一起比好了——";
+      const shoppingOrder = getHistoryLanding().reserveOrder(actorId);
       // 先落库再推送（在线也不丢）：此前只靠离线镜像留底，用户在线收到卡后
       // 重装/换设备/重启 App 历史里没有这条（卡片凭空消失）。
       try {
@@ -1225,7 +1226,10 @@ export async function createAppServices(
           source: "push_delivered",
           kind: "shopping_compare",
           threadId: sessionId,
-          walExtra: { pushedCards: [card] },
+          walExtra: {
+            pushedCards: [card],
+            ...(typeof shoppingOrder === "number" ? { order: shoppingOrder } : {}),
+          },
         });
       } catch (err) {
         app.log.warn({ err, actorId }, "[ShoppingCompare] 比价结果卡留底失败（忽略）");
@@ -1238,6 +1242,7 @@ export async function createAppServices(
           text,
           card,
           messageId,
+          ...(typeof shoppingOrder === "number" ? { order: shoppingOrder } : {}),
         },
       };
       if (bus) {
@@ -3125,6 +3130,7 @@ export async function createAppServices(
         return;
       }
       const transferMessageId = `transfer-reminder-${payload.planId}-${payload.segment.no}-${payload.phase}`;
+      const transferOrder = getHistoryLanding().reserveOrder(payload.sessionId);
       const sent = wsConnectionRegistry.trySendToDeviceClasses(
         payload.sessionId,
         JSON.stringify({
@@ -3132,6 +3138,7 @@ export async function createAppServices(
           payload: {
             sessionId: payload.sessionId,
             messageId: transferMessageId,
+            ...(typeof transferOrder === "number" ? { order: transferOrder } : {}),
             planId: payload.planId,
             destination: payload.destination,
             segment: payload.segment,
@@ -3152,6 +3159,7 @@ export async function createAppServices(
             source: "push_delivered",
             kind: "transfer_reminder",
             threadId: payload.sessionId,
+            ...(typeof transferOrder === "number" ? { walExtra: { order: transferOrder } } : {}),
           });
         } catch (err) {
           app.log.warn({ err, planId: payload.planId }, "[TransferWatch] 接驳提醒留底失败（忽略）");

@@ -83,6 +83,14 @@ String cardMarkerBlocksFromCards(Object? rawCards) {
   return blocks.join("\n\n");
 }
 
+int? _parseOrder(Object? raw) {
+  if (raw is num) {
+    final int v = raw.toInt();
+    return v > 0 ? v : null;
+  }
+  return int.tryParse(raw?.toString() ?? "");
+}
+
 ParsedServerHistory parseServerHistoryMessages({
   required List<dynamic> raw,
   required String sessionKey,
@@ -103,9 +111,12 @@ ParsedServerHistory parseServerHistoryMessages({
       item["text"]?.toString() ?? "",
     ).trim();
     final int? tsMs = item["ts"] is int ? item["ts"] as int : null;
+    final int? itemOrder = _parseOrder(item["order"]) ?? tsMs;
     final DateTime ts = tsMs != null
         ? DateTime.fromMillisecondsSinceEpoch(tsMs)
-        : DateTime.now();
+        : (itemOrder != null
+            ? DateTime.fromMillisecondsSinceEpoch(itemOrder)
+            : DateTime.now());
     final String? clientMessageId = item["clientMessageId"]?.toString();
     final String? serverMessageId = item["messageId"]?.toString();
     final String messageId =
@@ -226,6 +237,9 @@ ParsedServerHistory parseServerHistoryMessages({
         // （"啥事？"）又因不足 8 字不参与包含去重，重复会在屏上越叠越多。
         final String serverBubbleId =
             histBubbles[j]["id"]?.toString().trim() ?? "";
+        final int? bubbleOrder =
+            _parseOrder(histBubbles[j]["order"]) ??
+            (itemOrder != null ? itemOrder + j : null);
         messages.add(ChatMessage(
           messageId: serverBubbleId.isNotEmpty
               ? serverBubbleId
@@ -235,6 +249,7 @@ ParsedServerHistory parseServerHistoryMessages({
           text: bubbleText,
           // 逐泡 +j ms 错开：同轮多泡同毫秒会在时间戳排序下不稳定翻序
           timestamp: ts.add(Duration(milliseconds: j)),
+          order: bubbleOrder,
           // 媒体卡挂末泡（与实时路径媒体挂在当前流式末泡同构）
           mediaCards: j == histBubbles.length - 1 ? mediaCards : null,
           summaryCard: j == histBubbles.length - 1 ? summaryCard : null,
@@ -256,7 +271,10 @@ ParsedServerHistory parseServerHistoryMessages({
         sessionId: sessionKey,
         role: "assistant",
         text: "",
-        timestamp: ts,
+        timestamp: itemOrder != null
+            ? DateTime.fromMillisecondsSinceEpoch(itemOrder)
+            : ts,
+        order: itemOrder,
         contentType: "audio",
         durationMs: voiceDurationMs > 0 ? voiceDurationMs : null,
         attachments: <MessageAttachment>[
@@ -279,6 +297,7 @@ ParsedServerHistory parseServerHistoryMessages({
       role: role,
       text: resolvedText,
       timestamp: ts,
+      order: itemOrder,
       attachmentImageCount: role == "user" ? attachmentCount : 0,
       userImageUrls: userImageUrls,
       mediaCards:

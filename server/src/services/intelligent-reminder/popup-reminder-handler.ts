@@ -28,9 +28,11 @@ export class PopupReminderHandler {
 
     const body = String(instance.config.message ?? instance.config.title ?? "").trim();
     const messageId = `reminder-popup-${instance.config.id}-${instance.currentLevel}`;
+    const order = getHistoryLanding().reserveOrder(userId);
     const payload = {
       type: "reminder_popup",
       messageId,
+      ...(typeof order === "number" ? { order } : {}),
       reminderId: instance.config.id,
       title: instance.config.title,
       message: instance.config.message,
@@ -54,6 +56,7 @@ export class PopupReminderHandler {
             source: "push_delivered",
             kind: "reminder_popup",
             threadId: userId,
+            ...(typeof order === "number" ? { walExtra: { order } } : {}),
           });
         } catch {
           /* 留底失败不影响弹窗投递 */

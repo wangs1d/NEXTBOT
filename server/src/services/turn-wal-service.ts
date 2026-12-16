@@ -9,6 +9,14 @@ import { isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
 
 /** per-actor 序号计数器文件（WAL 目录根；日期文件过滤不会把它误读成 WAL 数据） */
 const SEQ_COUNTER_FILE = "seq-counter.json";
+/**
+ * per-actor 统一时间线排序键计数器（2026-12-16 消息顺序统一）：
+ * 严格单调递增的毫秒时间戳（epoch ms）。所有可见消息（用户、语音条、正文/分泡、
+ * 主动消息、提醒卡、接听卡…）在服务端生成或落账时都从这里取 order；实时 WS、
+ * 历史接口、WAL 行共用同一个值。与旧消息的 timestamp（同样是 epoch ms）在同一
+ * 数值域，客户端统一按 `order ?? timestamp` 排序，新旧混合也不会错位。
+ */
+const ORDER_COUNTER_FILE = "order-counter.json";
 
 /**
  * WAL 账号目录名净化（2026-12-13 账号隔离）：只留文件名安全字符，
@@ -24,6 +32,14 @@ export function walActorSlug(actorId: string): string {
 /** 某账号的 WAL 目录：<walDir>/actors/<actor>/（每个账号一个独立目录）。 */
 export function walActorDirOf(baseDir: string, actorId: string): string {
   return join(baseDir, "actors", walActorSlug(actorId));
+}
+
+async function persistJsonAtomic(dir: string, file: string, value: unknown): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  const target = join(dir, file);
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  await writeFile(tmp, JSON.stringify(value), "utf8");
+  await rename(tmp, target);
 }
 
 /** Agent 语音条（微信式可重播语音消息）的持久化载荷。 */
@@ -69,6 +85,18 @@ export type TurnWalEntry = {
    * 语音条在最后」。记录正文实际出现时刻，历史回填即可按真实先后排序。
    */
   replyTs?: number;
+  /**
+   * 统一时间线排序键（epoch ms，2026-12-16 顺序统一）：本行所有可见内容的
+   * 基准顺序。入口行 = 用户消息；语音条/主动消息行 = 该条消息；历史接口与
+   * 实时 WS 下发同一个值，客户端不再靠各自的时间戳猜顺序。
+   */
+  order?: number;
+  /**
+   * 本轮助手回复/分泡的统一时间线排序键（epoch ms）：首块正文发出时由统一
+   * 计数器分配，写入时取更早值。它晚于同轮先发出的语音条，历史回填即可与
+   * 实时渲染保持完全一致。
+   */
+  replyOrder?: number;
   highSignal?: boolean;
   messageId?: string;
   planExecuteUsed?: boolean;
@@ -107,7 +135,7 @@ export type TurnWalEntry = {
    * bubbles 落盘后，history 接口透传，客户端回填按泡重建多条消息。
    * 旧行/非分泡轮缺省——客户端按无 bubbles 降级单泡，完全兼容。
    */
-  bubbles?: Array<{ id: string; text: string }>;
+  bubbles?: Array<{ id: string; text: string; order?: number }>;
   /**
    * 摘要卡（2026-12-11 卡片历史统一）：正文里的 ContentSummary 块在出口被
    * 抽成 side-channel，WAL 不落的话重装/换设备后整张摘要卡消失。
@@ -137,6 +165,89 @@ export class TurnWalService {
    * 之间被杀时，计数器可能落后于已落盘的消息行。
    */
   private seqCounters: Record<string, number> | null = null;
+  /** per-actor 统一时间线排序键计数器（epoch ms，严格单调）。 */
+  private orderCounters: Record<string, number> | null = null;
+  private orderRecoveredActors = new Set<string>();
+
+  /** 读取排序键计数器并用最近两天 WAL 行里的最大 order 兜底恢复。 */
+  private ensureOrderCounters(actorId: string, baseDir: string): void {
+    if (!this.orderCounters) {
+      let counters: Record<string, number> = {};
+      try {
+        const parsed = JSON.parse(readFileSync(join(baseDir, ORDER_COUNTER_FILE), "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          counters = parsed as Record<string, number>;
+        }
+      } catch {
+        /* 计数器文件不存在 = 首次运行 */
+      }
+      this.orderCounters = counters;
+      this.orderRecoveredActors = new Set<string>();
+    }
+    if (this.orderRecoveredActors.has(actorId)) return;
+    this.orderRecoveredActors.add(actorId);
+    const counters = this.orderCounters;
+    const bump = (value: unknown): void => {
+      if (typeof value === "number" && Number.isFinite(value) && value > (counters[actorId] ?? 0)) {
+        counters[actorId] = value;
+      }
+    };
+    bump(counters[actorId]);
+    const actorDir = walActorDirOf(baseDir, actorId);
+    const now = Date.now();
+    for (const offsetDay of [now, now - 86_400_000]) {
+      const day = `${getCalendarDay(new Date(offsetDay))}.jsonl`;
+      for (const path of [join(actorDir, day), join(baseDir, day)]) {
+        try {
+          const raw = readFileSync(path, "utf8");
+          for (const line of raw.split("\n")) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const row = JSON.parse(trimmed) as TurnWalEntry;
+              if (row.actorId !== actorId) continue;
+              bump(row.order);
+              bump(row.replyOrder);
+              if (Array.isArray(row.bubbles)) {
+                for (const b of row.bubbles) bump(b?.order);
+              }
+            } catch {
+              /* 半截行跳过 */
+            }
+          }
+        } catch {
+          /* 文件不存在 */
+        }
+      }
+    }
+  }
+
+  /** 在写串行链内调用：为某账号分配严格单调的排序键（epoch ms）。 */
+  private allocateOrderLocked(actorId: string, baseDir: string): number {
+    this.ensureOrderCounters(actorId, baseDir);
+    const counters = this.orderCounters!;
+    const now = Date.now();
+    const prev = counters[actorId] ?? 0;
+    const next = now > prev ? now : prev + 1;
+    counters[actorId] = next;
+    return next;
+  }
+
+  /**
+   * 为实时 WS 事件预分配统一排序键（同步返回，落库/历史复用同一个值）。
+   * 分配后立即安排计数器落盘；即使进程在落盘前被杀，重启也会从 WAL 行恢复。
+   */
+  reserveOrder(actorId: string): number {
+    const cleanActor = String(actorId ?? "").trim();
+    const dir = resolveDataPath(this.config.walDir);
+    const order = this.allocateOrderLocked(cleanActor, dir);
+    void this.enqueue(async () => {
+      await persistJsonAtomic(dir, ORDER_COUNTER_FILE, this.orderCounters ?? {});
+    }).catch((err) => {
+      console.log(`[TurnWal] 排序键计数器写回失败（忽略）: ${err}`);
+    });
+    return order;
+  }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.writeChain.then(task, task);
@@ -200,10 +311,16 @@ export class TurnWalService {
   ): Promise<void> {
     await mkdir(actorDir, { recursive: true });
     // 序号在写串行链内分配：并发追加也严格递增，序号顺序 = 落盘顺序
-    const row: TurnWalEntry =
+    const seqRow: TurnWalEntry =
       typeof entry.seq === "number" && entry.seq > 0 ? entry : { ...entry, seq: this.nextSeq(actorId, dir) };
+    // 统一时间线排序键：未显式预分配（来自 WS 出口/语音条）的行在落盘时分配。
+    const row: TurnWalEntry =
+      typeof seqRow.order === "number" && seqRow.order > 0
+        ? seqRow
+        : { ...seqRow, order: this.allocateOrderLocked(actorId, dir) };
     await appendFile(filePath, `${JSON.stringify(row)}\n`, "utf8");
     if (typeof row.seq === "number") await this.persistSeqCounters(dir);
+    await persistJsonAtomic(dir, ORDER_COUNTER_FILE, this.orderCounters ?? {});
   }
 
   /** 在 writeChain 内调用：把 per-actor 序号计数器原子写回（失败不影响落盘）。 */
@@ -294,6 +411,7 @@ export class TurnWalService {
             assistantText: safe.assistantText,
             updatedSeq,
             ...(typeof safe.replyTs === "number" ? { replyTs: safe.replyTs } : {}),
+            ...(typeof safe.replyOrder === "number" ? { replyOrder: safe.replyOrder } : {}),
             ...(safe.mediaCards && safe.mediaCards.length > 0 ? { mediaCards: safe.mediaCards } : {}),
             ...(safe.userImageUrls && safe.userImageUrls.length > 0
               ? { userImageUrls: safe.userImageUrls }
@@ -339,6 +457,8 @@ export class TurnWalService {
     assistantText: string;
     /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）；有值时随行补写。 */
     replyTs?: number;
+    /** 助手回复/分泡的统一时间线排序键（epoch ms，2026-12-16 顺序统一）。 */
+    replyOrder?: number;
     /** 本轮最终媒体卡（done 阶段构建）；有值时一并补写进 WAL 行。 */
     mediaCards?: unknown[];
     /** 用户随消息发出的照片 URL（done 阶段补写，供历史回填真实缩略图）。 */
@@ -347,7 +467,7 @@ export class TurnWalService {
      * 真·分绿泡对账数组（2026-11-13）：bubbleSplitLive 轮携带
      * BubbleTracker.snapshot 一并补写进 WAL 行，供跨端历史回填逐泡重建。
      */
-    bubbles?: Array<{ id: string; text: string }>;
+    bubbles?: Array<{ id: string; text: string; order?: number }>;
     /** 出口定稿的摘要卡；有值时随行补写。 */
     summaryCard?: Record<string, unknown>;
     /** 中途推送的结构化卡；有值时随行补写。 */
@@ -386,6 +506,7 @@ export class TurnWalService {
           assistantText: redactSensitiveText(entry.assistantText),
           updatedSeq,
           ...(typeof entry.replyTs === "number" ? { replyTs: entry.replyTs } : {}),
+          ...(typeof entry.replyOrder === "number" ? { replyOrder: entry.replyOrder } : {}),
           ...(entry.mediaCards ? { mediaCards: entry.mediaCards } : {}),
           ...(entry.userImageUrls && entry.userImageUrls.length > 0
             ? { userImageUrls: entry.userImageUrls }
@@ -428,7 +549,7 @@ export function replaceAssistantTextInJsonl(
     messageId: string;
     assistantText: string;
     mediaCards?: unknown[];
-    bubbles?: Array<{ id: string; text: string }>;
+    bubbles?: Array<{ id: string; text: string; order?: number }>;
     userImageUrls?: string[];
     summaryCard?: Record<string, unknown>;
     pushedCards?: unknown[];
@@ -439,6 +560,8 @@ export function replaceAssistantTextInJsonl(
     updatedSeq?: number;
     /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）。 */
     replyTs?: number;
+    /** 助手回复/分泡统一排序键（epoch ms，2026-12-16 顺序统一）。 */
+    replyOrder?: number;
   },
 ): string | null {
   let hit = false;
@@ -462,11 +585,20 @@ export function replaceAssistantTextInJsonl(
           ? Math.min(parsed.replyTs, entry.replyTs)
           : entry.replyTs
         : parsed.replyTs;
+    // 排序键同样是「正文/首泡首次出现」：并发回写时取更早值，避免后到的
+    // 定稿回写把已发出的首泡顺序推到语音条之后。
+    const replyOrder =
+      typeof entry.replyOrder === "number" && entry.replyOrder > 0
+        ? typeof parsed.replyOrder === "number" && parsed.replyOrder > 0
+          ? Math.min(parsed.replyOrder, entry.replyOrder)
+          : entry.replyOrder
+        : parsed.replyOrder;
     return JSON.stringify({
       ...parsed,
       assistantText: entry.assistantText,
       ...(typeof entry.updatedSeq === "number" ? { updatedSeq: entry.updatedSeq } : {}),
       ...(typeof replyTs === "number" ? { replyTs } : {}),
+      ...(typeof replyOrder === "number" ? { replyOrder } : {}),
       ...(entry.mediaCards && entry.mediaCards.length > 0
         ? { mediaCards: entry.mediaCards }
         : {}),

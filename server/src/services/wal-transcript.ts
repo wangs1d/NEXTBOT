@@ -32,13 +32,17 @@ type WalRawEntry = {
   updatedSeq?: number;
   /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）；旧行缺省 */
   replyTs?: number;
+  /** 行级统一时间线排序键（epoch ms，2026-12-16 顺序统一）；旧行缺省。 */
+  order?: number;
+  /** 助手回复/分泡统一时间线排序键（epoch ms）；旧行缺省。 */
+  replyOrder?: number;
   context?: string;
   /** 出口补写的本轮媒体卡（2026-11-09）；旧行/无媒体轮缺省。 */
   mediaCards?: unknown[];
   /** 明日预览结构化卡片（2026-11-27）；旧行/非预览轮缺省。 */
   eveningDigest?: unknown;
   /** 出口补写的真·分绿泡对账数组（2026-11-13）；旧行/非分泡轮缺省。 */
-  bubbles?: Array<{ id?: unknown; text?: unknown }>;
+  bubbles?: Array<{ id?: unknown; text?: unknown; order?: unknown }>;
   /** 出口补写的用户照片 URL（2026-11-18）；旧行/无图轮缺省。 */
   userImageUrls?: string[];
   /** 出口定稿的摘要卡（2026-12-11）；旧行/无摘要轮缺省。 */
@@ -60,6 +64,10 @@ export type WalTranscriptTurn = {
   ts: number | null;
   /** 助手正文首次上屏/定稿时刻（ms，2026-12-16）；旧行缺省。 */
   replyTs?: number;
+  /** 行级统一时间线排序键（epoch ms，2026-12-16 顺序统一）；旧行缺省。 */
+  order?: number;
+  /** 助手回复/分泡统一排序键（epoch ms）；旧行缺省。 */
+  replyOrder?: number;
   /**
    * 服务端分配的到达序号（2026-12-13，对齐主流 IM「按序号增量同步」）：
    * 消息落库时分配、每个账号内严格递增。客户端游标 = 已同步的最大序号，
@@ -85,7 +93,7 @@ export type WalTranscriptTurn = {
    * 本轮分泡对账数组（2026-11-13）：真实分泡轮逐泡透传，客户端回填按泡
    * 重建多条消息；旧行/塌缩/单泡轮缺省 → 客户端降级单泡（现状行为）。
    */
-  bubbles?: Array<{ id: string; text: string }>;
+  bubbles?: Array<{ id: string; text: string; order?: number }>;
   /** 出口定稿的摘要卡（2026-12-11），供历史回填重建。 */
   summaryCard?: Record<string, unknown>;
   /** 出口中途推送的结构化卡（2026-12-11），供历史回填重建。 */
@@ -375,6 +383,12 @@ export async function readActorTranscriptFromWal(
       if (typeof entry.replyTs === "number" && entry.replyTs > 0) {
         turn.replyTs = entry.replyTs;
       }
+      if (typeof entry.order === "number" && entry.order > 0) {
+        turn.order = entry.order;
+      }
+      if (typeof entry.replyOrder === "number" && entry.replyOrder > 0) {
+        turn.replyOrder = entry.replyOrder;
+      }
       if (entry.messageId?.trim()) turn.clientMessageId = entry.messageId.trim();
       if (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) {
         turn.mediaCards = entry.mediaCards;
@@ -397,14 +411,18 @@ export async function readActorTranscriptFromWal(
       if (Array.isArray(entry.bubbles)) {
         const cleanBubbles = entry.bubbles
           .filter(
-            (b): b is { id: string; text: string } =>
+            (b): b is { id: string; text: string; order?: number } =>
               !!b &&
               typeof b === "object" &&
               typeof b.id === "string" &&
               typeof b.text === "string" &&
               b.text.trim().length > 0,
           )
-          .map((b) => ({ id: b.id, text: b.text }));
+          .map((b) => ({
+            id: b.id,
+            text: b.text,
+            ...(typeof b.order === "number" && b.order > 0 ? { order: b.order } : {}),
+          }));
         if (cleanBubbles.length > 0) turn.bubbles = cleanBubbles;
       }
       if (
@@ -477,6 +495,11 @@ export async function readActorTranscriptFromWal(
       if (updatedSeq > 0) merged.updatedSeq = updatedSeq;
       const replyTs = Math.max(prev.replyTs ?? 0, turn.replyTs ?? 0);
       if (replyTs > 0) merged.replyTs = replyTs;
+      if (typeof prev.order === "number" || typeof turn.order === "number") {
+        merged.order = prev.order ?? turn.order;
+      }
+      const replyOrder = Math.max(prev.replyOrder ?? 0, turn.replyOrder ?? 0);
+      if (replyOrder > 0) merged.replyOrder = replyOrder;
       byKey.set(key, merged);
       }
     }

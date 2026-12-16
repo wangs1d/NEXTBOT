@@ -218,6 +218,9 @@ export class VoiceCapabilityService {
     // 带上线程键才能按线程回放；漏带会把旁聊语音条落到主会话或干脆拉不出来。
     const threadId = params.threadId?.trim() || toUserId;
     const landing = this.deps.historyLanding ?? getHistoryLanding();
+    // 统一时间线排序键（2026-12-16）：落 WAL 与 WS 事件共用同一个 order，
+    // 实时落屏与历史回填/重启后的排序完全一致。
+    const messageOrder = landing.reserveOrder?.(toUserId);
 
     if (!stored.ok) {
       // TTS 失败：仍推一条带 transcript 的事件，让客户端降级为纯文本消息
@@ -231,6 +234,7 @@ export class VoiceCapabilityService {
         traceId,
         timestamp: new Date(nowMs).toISOString(),
         skippedReason: stored.reason,
+        ...(typeof messageOrder === "number" ? { order: messageOrder } : {}),
         ...(params.threadId ? { threadId: params.threadId } : {}),
       };
       // 先落库再推送：客户端展示的是文字兜底泡（transcript），WAL 也按文本行留底，
@@ -244,6 +248,7 @@ export class VoiceCapabilityService {
           source: "voice_message",
           kind: "voice_message",
           threadId,
+          ...(typeof messageOrder === "number" ? { walExtra: { order: messageOrder } } : {}),
         });
       } catch (err) {
         this.deps.logger?.warn?.(`[VoiceCapability] 语音降级留底失败（忽略）: ${err}`);
@@ -275,6 +280,7 @@ export class VoiceCapabilityService {
       traceId,
       timestamp: new Date(nowMs).toISOString(),
       provider: stored.provider,
+      ...(typeof messageOrder === "number" ? { order: messageOrder } : {}),
       ...(params.threadId ? { threadId: params.threadId } : {}),
     };
 
@@ -291,7 +297,10 @@ export class VoiceCapabilityService {
         source: "voice_message",
         kind: "voice_message",
         threadId,
-        walExtra: { voiceMessage },
+        walExtra: {
+          voiceMessage,
+          ...(typeof messageOrder === "number" ? { order: messageOrder } : {}),
+        },
       });
     } catch (err) {
       this.deps.logger?.warn?.(`[VoiceCapability] 语音条留底失败（忽略）: ${err}`);
@@ -331,15 +340,19 @@ export class VoiceCapabilityService {
   ): Promise<boolean> {
     const messageId = randomUUID();
     // 先落库再推送：主动语音在手机端也会落成对话气泡，换设备/重启后要能回填。
+    const proactiveLanding = this.deps.historyLanding ?? getHistoryLanding();
+    const proactiveOrder = proactiveLanding.reserveOrder?.(toUserId);
     try {
-      const landing = this.deps.historyLanding ?? getHistoryLanding();
-      landing.land({
+      proactiveLanding.land({
         actorId: toUserId,
         messageId,
         text,
         source: "push_delivered",
         kind: "voice_proactive",
         threadId: toUserId,
+        ...(typeof proactiveOrder === "number"
+          ? { walExtra: { order: proactiveOrder } }
+          : {}),
       });
     } catch (err) {
       this.deps.logger?.warn?.(`[VoiceCapability] 主动语音留底失败（忽略）: ${err}`);
@@ -356,6 +369,7 @@ export class VoiceCapabilityService {
           title,
           text,
           traceId: traceId ?? null,
+          ...(typeof proactiveOrder === "number" ? { order: proactiveOrder } : {}),
           tts: ttsResult.ok
             ? { format: ttsResult.format, base64: ttsResult.base64, provider: ttsResult.provider }
             : null,
