@@ -35,6 +35,7 @@
  */
 
 import type { MediaCardItem, RenderBlock } from "./tool-result-processor.js";
+import { stripRenderDeclarations } from "../utils/render-declaration.js";
 
 /** 文本块：一段普通正文（内联 markdown，前端按既有正文样式渲染） */
 export interface ReplyTextBlock {
@@ -86,16 +87,8 @@ const UNSUPPORTED_MARKERS = [
  * 服务器权威注入，此处不动。
  */
 export function stripRenderHintDeclarations(text: string): string {
-  if (!text.includes("[RENDER_")) return text ?? "";
-  // 2026-10-11 扩容：兼容模型写歪的变体 `[RENDER_HINT]:brief`（括号在冒号前闭合）
-  const kept: string[] = [];
-  for (const line of (text ?? "").split("\n")) {
-    const stripped = line.replace(/\[RENDER_HINT\]?\s*[:：]\s*[A-Za-z_]+\]?/g, "");
-    // 声明独占一行 → 整行删除；行内嵌声明 → 就地剥离保留其余文本
-    if (!stripped.trim() && line.trim()) continue;
-    kept.push(stripped);
-  }
-  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  // 统一走 utils/render-declaration（只剥 HINT，权威 RENDER_AS 不经此函数）
+  return stripRenderDeclarations(text ?? "", ["HINT"]);
 }
 
 /**
@@ -468,13 +461,10 @@ export function stripMarkersToPlainText(text: string): string {
   // 2.5 接续建议块 → 纯文本渠道直接丢弃（点不了，透出反成噪音）
   out = out.replace(NEXT_UP_BLOCK_GLOBAL_RE, "");
 
-  // 3. 标记行剥除（RENDER_HINT / RENDER_AS / 残留孤立标记）
-  out = out
-    .split("\n")
-    .filter((line) => !/^[ \t]*\[(?:RENDER_HINT:[A-Za-z_]+|RENDER_AS:[A-Za-z_]+)\][ \t]*$/.test(line))
-    .join("\n");
+  // 3. 形态声明剥离（统一口径：整行/行内、规范形/写歪变体） + 残留孤立结构标记
+  out = stripRenderDeclarations(out, ["HINT", "AS"]);
   out = out.replace(
-    /\[(?:RENDER_HINT:[A-Za-z_]+|RENDER_AS:[A-Za-z_]+|AGENT_RESULT_CARD_START|AGENT_RESULT_CARD_END|DATA_BRIEF_START|DATA_BRIEF_END|VIDEO_MEDIA_START|VIDEO_MEDIA_END|CHAT_MEDIA_START|CHAT_MEDIA_END|CONTENT_SUMMARY_V2_START|CONTENT_SUMMARY_V2_END|IMAGE_RESULT_START|IMAGE_RESULT_END)\]/g,
+    /\[(?:AGENT_RESULT_CARD_START|AGENT_RESULT_CARD_END|DATA_BRIEF_START|DATA_BRIEF_END|VIDEO_MEDIA_START|VIDEO_MEDIA_END|CHAT_MEDIA_START|CHAT_MEDIA_END|CONTENT_SUMMARY_V2_START|CONTENT_SUMMARY_V2_END|IMAGE_RESULT_START|IMAGE_RESULT_END)\]/g,
     "",
   );
   out = out.replace(NEXT_UP_TOKEN_GLOBAL_RE, "");
@@ -550,8 +540,7 @@ function blockToPlainText(rawJson: string): string {
  *    渲染者，残 JSON 只会漏到用户屏幕）。
  */
 export function stripProtocolMarkersForDirectOut(text: string): string {
-  let out = stripRenderHintDeclarations(text ?? "");
-  out = out.replace(/\[RENDER_AS:[A-Za-z_]+\]/g, "");
+  let out = stripRenderDeclarations(text ?? "", ["HINT", "AS"]);
   out = extractNextUpSuggestions(out).text;
   for (const name of [
     "AGENT_RESULT_CARD",

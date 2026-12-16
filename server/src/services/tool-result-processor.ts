@@ -12,41 +12,27 @@ import {
   stripInternalFrames,
 } from "../external-model/internal-frames.js";
 import { setMediaHidden } from "./library-meta.js";
+import {
+  extractLeadingRenderHint,
+  stripRenderDeclarations,
+} from "../utils/render-declaration.js";
 
 /** 摘要折叠字数阈值（与 content-summary-service / render-hint-service 保持一致：800。
  *  2026-10-28 定版：正文须超过 800 字才折叠——400 门槛把日常比价/问答回复也折进卡里，
  *  造成「气泡全文 + 卡内复读」的双份渲染；短内容直接平铺，向豆包的折叠策略看齐） */
 const CONTENT_LENGTH_THRESHOLD = 800;
 
-/** 提取 LLM 输出的 [RENDER_HINT:xxx] 标记，剥离后返回 hint 和清洗后的文本 */
+/** 提取 LLM 输出的首行形态声明（统一语法：规范形 + 写歪变体） */
 function extractLlmRenderHint(text: string): { rawHint: string | null; cleanText: string } {
-  const match = text.trimStart().match(/^\[RENDER_HINT:(\w+)\]\s*/);
-  if (!match) return { rawHint: null, cleanText: text };
-  return { rawHint: match[1], cleanText: text.slice(match[0].length).trim() };
+  return extractLeadingRenderHint(text);
 }
 
-/** 模型复述在正文里的展示形态声明（RENDER_AS / RENDER_HINT，任意位置）。
- *  2026-10-11 扩容：模型会把格式写歪成 `[RENDER_HINT]:brief`（括号在冒号前闭合，
- *  实机探针实证透进气泡）——容错匹配规范形与变体形。 */
-const RENDER_DECLARATION_TOKEN_RE = /\[RENDER_(?:HINT|AS)\]?\s*[:：]\s*[A-Za-z_]+\]?/g;
-
 /**
- * 剥掉正文任何位置残留的 [RENDER_AS:xxx] / [RENDER_HINT:xxx] 声明。
- * extractLlmRenderHint 只认文本开头一处 RENDER_HINT；模型照抄历史消息格式
- * 把声明复述在中段/结尾时（真实案例：行程攻略结尾带 [RENDER_AS:structured]），
- * 客户端只剥开头一处权威标记，残留声明会被当字面文本渲染在卡片下方。
+ * 剥掉正文任何位置残留的 [RENDER_AS:xxx] / [RENDER_HINT:xxx] 声明（统一口径）。
  * 声明只属于路由信号，权威标记由 wrapRenderAs 统一前置注入。
  */
 export function stripResidualRenderDeclarations(text: string): string {
-  if (!text.includes("[RENDER_")) return text;
-  const kept: string[] = [];
-  for (const line of text.split("\n")) {
-    const stripped = line.replace(RENDER_DECLARATION_TOKEN_RE, "");
-    // 声明独占一行 → 整行删除；行内嵌声明 → 就地剥离，保留其余文本
-    if (!stripped.trim() && line.trim()) continue;
-    kept.push(stripped);
-  }
-  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return stripRenderDeclarations(text, ["HINT", "AS"]);
 }
 
 const CARD_MARKER_START = "[AGENT_RESULT_CARD_START]";

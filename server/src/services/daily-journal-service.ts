@@ -17,6 +17,7 @@ import { mkdir, readFile, writeFile, appendFile, readdir, unlink } from "node:fs
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { sanitizeActorKey } from "../agentic-memory/actor-key.js";
+import { stripRenderDeclarationsInline } from "../utils/render-declaration.js";
 import {
   TurnLedgerStore,
   type MemoryTurnRecord,
@@ -41,7 +42,6 @@ const TURN_FINGERPRINT_RETENTION_KEYS = 14;
  * 卡片是给 UI 的，不是给人说的话；写进 journal 会被夜间固化当成"用户记忆"。
  */
 const CARD_BLOCK_RE = /\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]/g;
-const RENDER_HINT_RE = /\[RENDER_HINT:[^\]]*\]/g;
 /** 系统侧英文滚动摘要（曾整段被当作助手发言入档） */
 const SESSION_RECAP_LINE_RE = /^\s*(?:\[session-recap\]|Earlier conversation recap)/i;
 
@@ -51,7 +51,8 @@ const SESSION_RECAP_LINE_RE = /^\s*(?:\[session-recap\]|Earlier conversation rec
  */
 export function sanitizeJournalText(text: string): string {
   if (!text) return "";
-  const withoutCards = text.replace(CARD_BLOCK_RE, " ").replace(RENDER_HINT_RE, " ");
+  // 形态声明统一由 utils/render-declaration 剥离（含写歪变体）
+  const withoutCards = stripRenderDeclarationsInline(text.replace(CARD_BLOCK_RE, " "));
   return withoutCards
     .split("\n")
     .filter((line) => !SESSION_RECAP_LINE_RE.test(line))

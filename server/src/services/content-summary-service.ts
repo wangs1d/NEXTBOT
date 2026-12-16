@@ -1,3 +1,5 @@
+import { stripRenderDeclarations } from "../utils/render-declaration.js";
+
 export type ContentCategory =
   | "news"
   | "article"
@@ -135,18 +137,11 @@ function generateId(): string {
 }
 
 /**
- * 模型自声明的展示形态标记行（[RENDER_HINT:xxx] / [RENDER_AS:xxx]）。
- * 只属于渲染路由信号，不属于正文——若不在文本开头（extractLlmRenderHint
- * 只剥离首处标记），会随 detailContent 漏进面板/弹窗正文，这里整行剥离。
+ * 模型自声明的展示形态标记（[RENDER_HINT:xxx] / [RENDER_AS:xxx]）只属于
+ * 渲染路由信号，不属于正文；统一走 utils/render-declaration 剥离。
  */
-const RENDER_DECLARATION_LINE_RE = /^[ \t]*\[RENDER_(?:HINT|AS):\w+\][ \t]*$/;
-
 function stripRenderDeclarationLines(content: string): string {
-  return content
-    .split("\n")
-    .filter((line) => !RENDER_DECLARATION_LINE_RE.test(line))
-    .join("\n")
-    .trim();
+  return stripRenderDeclarations(content, ["HINT", "AS"]);
 }
 
 function looksLikeCapabilityOrToolDump(content: string): boolean {

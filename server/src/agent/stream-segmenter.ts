@@ -1,5 +1,9 @@
 import { stripSentencesAlreadySaid } from "../utils/text.js";
-import { DeliveryFormTracker, isStructuralTitleLine } from "./delivery-form.js";
+import {
+  DeliveryFormTracker,
+  isStructuralTitleLine,
+  parseDeliveryEvents,
+} from "./delivery-form.js";
 
 /** 分段推送的附加元数据：bubble="new" 表示开启一个新气泡（客户端新建一条消息），
  *  "continue" 表示追加到当前末气泡（残差/迟到段不开新泡）。 */
@@ -178,7 +182,12 @@ function collapseIntraBubbleBlankLines(text: string): string {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export class StreamSegmenter {
+  /** 当前气泡块未消费的正文缓冲（chat 段残留 / document 段待发内容）。 */
   private buffer = "";
+  /** 待解析的原始流（含形态声明与正文，按事件序消费）。 */
+  private rawInput = "";
+  /** 末尾跨 delta 的未完成形态声明前缀（等下一段补齐，不作正文）。 */
+  private declTail = "";
   /** 当前正在累积的信息块（同话题连贯内容，尚未到切块时机）。 */
   private blockBuffer = "";
   /** 超出重量上限后并入的尾部块（最后一次性输出）。 */
@@ -273,7 +282,9 @@ export class StreamSegmenter {
    */
   feed(delta: string): void {
     if (!delta || this.disposed) return;
-    this.buffer += delta;
+    if (this.bubbleMode) this.rawInput += this.declTail + delta;
+    else this.buffer += this.declTail + delta;
+    this.declTail = "";
     this.chain = this.chain
       .then(() => this.flushComplete())
       .catch((err) => {
@@ -290,6 +301,7 @@ export class StreamSegmenter {
   async flushFinal(): Promise<void> {
     await this.chain;
     if (this.disposed) return;
+    this.declTail = "";
     const rest = (this.buffer + this.blockBuffer).trim();
     this.buffer = "";
     this.blockBuffer = "";
@@ -309,6 +321,8 @@ export class StreamSegmenter {
     // 作为唯一的"new"泡发出。
     if (this.bubbleMode) {
       if (!combined) return;
+      // 流结束仍无形态声明/未触发失败安全：按整泡收口（永不分泡）。
+      if (this.formTracker.decided === null) this.formTracker.lockUndocumented();
       // 文档型：残差一律追加进同一泡，不开新泡（结构块必须整段同泡）。
       if (this.formTracker.isDocument) {
         const restDoc = stripSentencesAlreadySaid(this.emittedText, combined).trim();
@@ -411,6 +425,7 @@ export class StreamSegmenter {
   discard(): void {
     this.disposed = true;
     this.buffer = "";
+    this.rawInput = "";
     this.blockBuffer = "";
     this.tailBuffer = "";
     this.heldFirst = null;
@@ -418,6 +433,7 @@ export class StreamSegmenter {
     this.mdState = freshMdState();
     this.formTracker.reset();
     this.documentBubbleStarted = false;
+    this.declTail = "";
   }
 
   /** feed 链的分发入口：气泡拆分模式走切泡循环，否则走信息块循环。 */
@@ -452,17 +468,20 @@ export class StreamSegmenter {
    * "continue" 追加。表格/列表/标题因此永远落在同一泡内，结构不散；客户端
    * 侧仍是逐 delta 逐步显现（不是等全文到齐才出），TTFT 不受影响。
    */
-  private flushDocumentBubble(): void {
+  private flushDocumentBubble(force = false): void {
     if (!this.buffer) return;
     // 攒到「完整一行」或一段体量再发：逐 delta 一帧会把半截结构（"#"、"|"）
     // 单独成帧、在泡内重复拼接；按行/段边界成帧既保留逐步显现，又不碎结构。
-    const ready = this.buffer.includes("\n") || this.buffer.length >= 160;
+    const ready = force || this.buffer.includes("\n") || this.buffer.length >= 160;
     if (!ready) return;
-    const chunk = this.buffer;
-    this.buffer = "";
-    // 叙述段之后首次出现结构：当场开新泡（不并进叙述末泡）；此后整个文档
-    // 都在这一泡内 continue 追加，绝不撤泡重排。
     const openNew = !this.documentBubbleStarted;
+    let chunk = this.buffer;
+    this.buffer = "";
+    if (openNew) chunk = chunk.replace(/^\s+/, "");
+    if (force) chunk = chunk.replace(/\s+$/u, "");
+    if (!chunk.trim()) return;
+    // 文档形态首次释放：开新泡；此后整个文档块都在这一泡内 continue 追加，
+    // 绝不撤泡重排，也绝不拆成第二个文档泡。
     this.documentBubbleStarted = true;
     this.trackEmitted(chunk);
     if (openNew) this.bubbleCount += 1;
@@ -481,15 +500,8 @@ export class StreamSegmenter {
     return Math.max(this.bubbleGapMinMs, Math.min(this.bubbleGapMaxMs, raw));
   }
 
-  private async flushCompleteBubbles(): Promise<void> {
-    // 统一交付形态裁决（2026-12-14）：正文一旦呈现块级结构（标题/表格/列表/
-    // 代码块/引用）即为文档型——整段作为一个泡，逐 delta 追加进同一泡；只有
-    // 叙述型（纯自然语言）才走下方按句切泡。裁决不认业务场景，对所有轮次一致。
-    const form = this.formTracker.feed(this.emittedText + this.buffer);
-    if (form === "document") {
-      this.flushDocumentBubble();
-      return;
-    }
+  /** 气泡块内部的按句/换行切泡（仅 chat 段调用）。 */
+  private async flushChatBuffer(): Promise<void> {
     while (!this.disposed) {
       if (this.bubbleCount >= this.maxBubbles) break;
       const firstBubble = this.bubbleCount === 0;
@@ -521,6 +533,107 @@ export class StreamSegmenter {
       this.trackEmitted(deduped);
       this.bubbleCount += 1;
       this.emit(deduped, "stream", { bubble: "new" });
+    }
+  }
+
+  /** chat 段结束（遇下一个声明/流尾）时把残留文本收口成一泡或并入末泡。 */
+  private async flushChatBoundary(): Promise<void> {
+    const combined = (this.buffer + this.tailBuffer).trim();
+    this.buffer = "";
+    this.tailBuffer = "";
+    if (!combined) return;
+    const deduped = collapseIntraBubbleBlankLines(
+      stripSentencesAlreadySaid(this.emittedText, combined).trim(),
+    );
+    if (!deduped || !hasBubbleContent(deduped)) return;
+    const residualOpen = this.mdState.inFence !== null || this.mdState.openInline !== null;
+    const canOpenNew =
+      !residualOpen &&
+      this.bubbleCount > 0 &&
+      this.bubbleCount < this.maxBubbles &&
+      (this.lastCutWasNewline || BUBBLE_STRONG_BREAK_RE.test(deduped));
+    if (this.bubbleCount === 0 || canOpenNew) {
+      if (this.bubbleCount > 0) {
+        await sleep(this.bubblePauseMs(deduped));
+        if (this.disposed) return;
+      }
+      this.trackEmitted(deduped);
+      this.bubbleCount += 1;
+      this.emit(deduped, "stream", { bubble: "new" });
+      return;
+    }
+    this.trackEmitted(deduped);
+    this.emit(deduped, "stream", { bubble: "continue" });
+  }
+
+  /** 段切换到下一个形态前，把当前段缓冲完整收口。 */
+  private async flushCurrentBlockAtBoundary(): Promise<void> {
+    if (!this.buffer) return;
+    if (this.formTracker.decided === null) {
+      if (this.buffer.trim().length > 0) this.formTracker.lockUndocumented();
+      else {
+        this.buffer = "";
+        return;
+      }
+    }
+    if (this.formTracker.isDocument) {
+      this.flushDocumentBubble(true);
+      return;
+    }
+    await this.flushChatBuffer();
+    if (this.disposed) return;
+    await this.flushChatBoundary();
+  }
+
+  /** 当前段正文进入分发：document 进同一文档泡，chat 按句/换行切泡。 */
+  private async appendAndEmitText(text: string, boundary: boolean): Promise<void> {
+    if (!text) return;
+    if (this.formTracker.decided === null && text.trim().length > 0) {
+      this.formTracker.lockUndocumented();
+    }
+    this.buffer += text;
+    if (this.formTracker.isDocument) {
+      this.flushDocumentBubble(boundary);
+      return;
+    }
+    await this.flushChatBuffer();
+    if (boundary && !this.disposed) await this.flushChatBoundary();
+  }
+
+  /**
+   * 流式事件消费（2026-12-16 块级契约）：正文与形态声明按出现顺序处理。
+   * - 声明 chat：进入分泡段；声明 structured/brief（及未知）：进入整泡段；
+   * - 连续 document 声明合并在同一文档泡，chat 声明结束文档块；
+   * - 没有任何声明的正文 → 失败安全整泡（永不分泡）。
+   */
+  private async flushCompleteBubbles(): Promise<void> {
+    if (this.disposed) return;
+    const { events, pendingTail } = parseDeliveryEvents(this.rawInput);
+    this.rawInput = "";
+    this.declTail = pendingTail;
+    for (let i = 0; i < events.length; i++) {
+      if (this.disposed) return;
+      const ev = events[i]!;
+      if (ev.kind === "form") {
+        await this.flushCurrentBlockAtBoundary();
+        if (this.disposed) return;
+        const prevForm = this.formTracker.decided;
+        const prevDocSeq = this.formTracker.documentBlockSeq;
+        this.formTracker.applyDeclaration(ev.form);
+        if (ev.form === "chat") {
+          // chat 声明结束当前文档块；进入新的 chat 段时结构扫描状态重置
+          if (prevForm !== "chat") {
+            this.mdState = freshMdState();
+            this.lastCutWasNewline = false;
+          }
+        } else if (this.formTracker.documentBlockSeq !== prevDocSeq) {
+          // 进入新的文档块：开新文档泡
+          this.documentBubbleStarted = false;
+        }
+        continue;
+      }
+      const nextIsForm = i + 1 < events.length && events[i + 1]!.kind === "form";
+      await this.appendAndEmitText(ev.text, nextIsForm);
     }
   }
 

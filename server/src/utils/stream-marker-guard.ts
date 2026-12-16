@@ -19,13 +19,14 @@
  *   流结束前：  rest = guard.flush()       // 放行误扣残段；标记一律丢弃
  */
 
-/** 完整标记 token（无论是否独占一行）。注意：仅用于 replace，勿用于 test（/g 状态）。 */
-const MARKER_TOKEN_RE =
-  /\[(?:RENDER_HINT:[A-Za-z_]+|RENDER_AS:[A-Za-z_]+|AGENT_RESULT_CARD_START|AGENT_RESULT_CARD_END|DATA_BRIEF_START|DATA_BRIEF_END|VIDEO_MEDIA_START|VIDEO_MEDIA_END|CONTENT_SUMMARY_V2_START|CONTENT_SUMMARY_V2_END|CHAT_MEDIA_START|CHAT_MEDIA_END|IMAGE_RESULT_START|IMAGE_RESULT_END|NEXT_UP_START|NEXT_UP_END)\]/g;
+import {
+  partialRenderDeclarationTail,
+  stripRenderDeclarationsInline,
+} from "./render-declaration.js";
 
-/** 模型写歪的声明变体：`[RENDER_HINT]:brief` / `[RENDER_AS]: brief`（括号在冒号前
- *  闭合，2026-10-11 实机探针实证透进气泡）。规范形由 MARKER_TOKEN_RE 覆盖。 */
-const RENDER_DECL_VARIANT_RE = /\[RENDER_(?:HINT|AS)\]\s*[:：]\s*[A-Za-z_]+\]?/g;
+/** 完整标记 token（无论是否独占一行；形态声明由 render-declaration 统一剥离）。 */
+const MARKER_TOKEN_RE =
+  /\[(?:AGENT_RESULT_CARD_START|AGENT_RESULT_CARD_END|DATA_BRIEF_START|DATA_BRIEF_END|VIDEO_MEDIA_START|VIDEO_MEDIA_END|CONTENT_SUMMARY_V2_START|CONTENT_SUMMARY_V2_END|CHAT_MEDIA_START|CHAT_MEDIA_END|IMAGE_RESULT_START|IMAGE_RESULT_END|NEXT_UP_START|NEXT_UP_END)\]/g;
 
 /** 独占一行的全大写方括号标记（半角/全角括号都算；防御未来新增的服务端标记类型） */
 const MARKER_LINE_RE = /^[ \t]*[\[【][A-Z0-9_ :\-]+[\]】][ \t]*$/;
@@ -53,10 +54,9 @@ const BARE_END_GLOBAL_RE =
 const NEXT_UP_MARKER_TOKEN_RE =
   /[\[【][^\]】\n]*UP[^\]】\n]*(?:START|END)[^\]】\n]*[\]】]/gi;
 
-/** 已知标记起始段：残段命中其前缀才继续扣留（普通方括号文本不受影响） */
+/** 已知标记起始段：残段命中其前缀才继续扣留（普通方括号文本不受影响；
+ *  形态声明前缀统一由 partialRenderDeclarationTail 判定）。 */
 const MARKER_HEADS = [
-  "[RENDER_HINT:",
-  "[RENDER_AS:",
   "[AGENT_RESULT_CARD_",
   "[DATA_BRIEF_",
   "[VIDEO_MEDIA_",
@@ -66,7 +66,7 @@ const MARKER_HEADS = [
   "[NEXT_UP_",
   "[NEXTUP", "[NEXT ",
   "[NOEXT", "【NEXT", "【NOEXT",
-  "[RENDER_", "[AGENT_", "[DATA_", "[VIDEO_", "[CONTENT_", "[CHAT_", "[IMAGE_", "[NEXT_",
+  "[AGENT_", "[DATA_", "[VIDEO_", "[CONTENT_", "[CHAT_", "[IMAGE_", "[NEXT_",
 ];
 
 /** 尾部残段是否"可能正在变成标记"：只有最后一个 [ 尚未闭合、且前缀命中已知标记时才扣留。
@@ -74,6 +74,8 @@ const MARKER_HEADS = [
 function tailCouldBecomeMarker(text: string): boolean {
   const idx = text.lastIndexOf("[");
   if (idx === -1) return false;
+  // 形态声明（含 [RENDER_HINT] 等待冒号/写歪变体）统一口径
+  if (partialRenderDeclarationTail(text)) return true;
   const tail = text.slice(idx);
   if (tail.includes("]")) return false;
   return MARKER_HEADS.some((h) => h.startsWith(tail) || tail.startsWith(h));
@@ -123,11 +125,12 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
     const startIdx = startMatch ? startMatch.index : -1;
     const endIdx = endMatch ? endMatch.index : -1;
     const cleanInline = (part: string): string =>
-      part
-        .replace(MARKER_TOKEN_RE, "")
-        .replace(NEXT_UP_MARKER_TOKEN_RE, "")
-        .replace(BARE_END_GLOBAL_RE, "")
-        .replace(RENDER_DECL_VARIANT_RE, "");
+      stripRenderDeclarationsInline(
+        part
+          .replace(MARKER_TOKEN_RE, "")
+          .replace(NEXT_UP_MARKER_TOKEN_RE, "")
+          .replace(BARE_END_GLOBAL_RE, ""),
+      );
     if (inNextUpBlock) {
       if (endIdx === -1) return null;
       inNextUpBlock = false;
@@ -229,11 +232,12 @@ export function stripDisplayProtocol(text: string): string {
     ),
     "",
   );
-  out = out
-    .replace(MARKER_TOKEN_RE, "")
-    .replace(NEXT_UP_MARKER_TOKEN_RE, "")
-    .replace(BARE_END_GLOBAL_RE, "")
-    .replace(RENDER_DECL_VARIANT_RE, "");
+  out = stripRenderDeclarationsInline(
+    out
+      .replace(MARKER_TOKEN_RE, "")
+      .replace(NEXT_UP_MARKER_TOKEN_RE, "")
+      .replace(BARE_END_GLOBAL_RE, ""),
+  );
   out = out
     .split("\n")
     .filter((line) => !MARKER_LINE_RE.test(line))

@@ -39,6 +39,7 @@ function hintToForm(hint?: string | null): TextForm | null {
       return "brief";
     case "card":
       return "result_card";
+    case "chat":
     case "plain":
       return "plain";
     default:

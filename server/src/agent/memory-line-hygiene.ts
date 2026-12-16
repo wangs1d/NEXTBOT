@@ -23,6 +23,8 @@
  */
 
 /** 行首时间标签：`[11:15]` / `[11:15:30]` / `[2026-10-21T02:08:12.663Z]` / `[2026/10/08 周四 22:07]` / `[10-21 11:15]`。 */
+import { hasRenderDeclaration } from "../utils/render-declaration.js";
+
 const LEADING_TIME_LABEL_RE =
   /^\[\s*(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?|\d{4}[-/]\d{1,2}[-/]\d{1,2}[^\]]{0,24}|\d{1,2}[-/]\d{1,2}\s+\d{1,2}[:：]\d{2})\s*\]\s*/;
 
@@ -46,7 +48,7 @@ const DIALOG_LINE_RE = /^(?:用户|user|助手|assistant|Agent|AI|fact|U|A)\s*[:
 /** 出口协议 / 视图提示残留：属于内部渲染指令，不是记忆内容。
  *  2026-11-20 增补「委派子 Agent 处理」：委派管线的 MemoryItem content 前缀，
  *  曾被逐字存进 session_epitome（生产实证：「委派子 Agent 处理：还有我的生日是6月18」）。 */
-const RESIDUE_RE = /\[RENDER_HINT|\[NEXT_UP|\[FU\||（本块为历史摘要|委派子\s*Agent\s*处理/;
+const RESIDUE_RE = /\[NEXT_UP|\[FU\||（本块为历史摘要|委派子\s*Agent\s*处理/;
 
 /** 剥掉行首的标签栈（时间 → 话题 → 标记），只用于判定，不改变保留行的原文。 */
 function probeOf(line: string): string {
@@ -70,7 +72,7 @@ function probeOf(line: string): string {
 export function isPollutedMemoryLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
-  if (RESIDUE_RE.test(trimmed)) return true;
+  if (RESIDUE_RE.test(trimmed) || hasRenderDeclaration(trimmed)) return true;
   // 剥时间/话题标签后若还是「Agent 原话」标记 → 助手自己说过的话，不是事实
   const withoutStamp = trimmed
     .replace(LEADING_TIME_LABEL_RE, "")

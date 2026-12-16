@@ -2219,7 +2219,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
       behavior: HitTestBehavior.opaque,
       onTap: _toggleVoiceMode,
       child: SizedBox(
-        width: kComposerTapSize,
+        // 横向热区收窄一点，让模式钮与右侧「+」/发送键的视觉间距更紧凑。
+        width: 38,
         height: kComposerTapSize,
         child: Center(
           child: _voiceMode
@@ -2442,30 +2443,26 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 清空输入后「+」淡回，附件入口不会在有内容时被遮挡。
   Widget _buildComposerRightSlot(MobilePalette p) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    return Padding(
-      padding: const EdgeInsets.only(left: 6),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 160),
-        transitionBuilder: (Widget child, Animation<double> a) =>
-            FadeTransition(
-          opacity: a,
-          child: ScaleTransition(
-            scale: Tween<double>(begin: 0.85, end: 1).animate(a),
-            child: child,
-          ),
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 160),
+      transitionBuilder: (Widget child, Animation<double> a) => FadeTransition(
+        opacity: a,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.85, end: 1).animate(a),
+          child: child,
         ),
-        child: _canSend
-            ? _buildSendButton(
-                p,
-                key: const ValueKey("composer-right-send"),
-                dark: dark,
-              )
-            : _buildAttachButton(
-                p,
-                key: const ValueKey("composer-right-plus"),
-                dark: dark,
-              ),
       ),
+      child: _canSend
+          ? _buildSendButton(
+              p,
+              key: const ValueKey("composer-right-send"),
+              dark: dark,
+            )
+          : _buildAttachButton(
+              p,
+              key: const ValueKey("composer-right-plus"),
+              dark: dark,
+            ),
     );
   }
 

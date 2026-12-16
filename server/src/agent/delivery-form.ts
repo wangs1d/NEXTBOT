@@ -1,30 +1,155 @@
 /**
- * 交付形态（DeliveryForm）—— 气泡粒度的**唯一裁决依据**（2026-12-14 用户定稿）。
+ * 交付形态（DeliveryForm）—— 气泡粒度的**唯一裁决**（2026-12-16 底层重定稿）。
  *
- * 背景：气泡（绿泡）粒度此前由「句末边界」单点决定，叙事闲聊这样发是对的；
- * 但一旦正文是结构化文档（标题/表格/列表/代码块/引用组成的 Markdown），按句
- * 切泡会把表格撕裂、把「标题 + 其正文」拆成两条消息，结构就散了。反过来用
- * 场景特判（「旅游轮整泡」）又会在行情表、报告、攻略等下一批同类内容上重犯。
+ * 根因：流式阶段先按句/换行切泡、再靠内容正则探测「像不像 Markdown」来拦截分泡，
+ * 是漏一补一的缝补路线——任何没被正则覆盖的排版（• 列表、加粗标题、emoji 节标题、
+ * 中文编号……）都会把结构化正文切成多个泡，而且流式先发出后无法撤回。
  *
- * 统一机制：**形态由内容自身的块级结构决定，不认业务场景**。
- *   - document：模型声明了结构化形态，或正文出现块级结构 → 整段作为一个交付
- *     单元（单泡）；
- *   - narrative：纯自然语言叙述 → 按句切成多个交付单元（多泡）。
- * 分段器（流式）与 done 出口（定稿）共用本裁决，两条通道粒度必然一致——
- * 不存在「流式分了泡、定稿又整段」的两套口径。
- *
- * 2026-12-16 根修（结构识别盲区）：
- *   1. 模型自声明 [RENDER_HINT:structured|brief] / [RENDER_AS:structured|brief]
- *      是第一性信号——形态判断权交给生成方，标记在首 token 就到，整轮从一开始
- *      锁定单泡，不依赖正则去猜正文格式；
- *   2. 结构特征与客户端渲染器对齐：补上 •·→ 等列表符号、1、/（1）/一、 等中文
- *      编号、水平线、加粗独行/emoji 开头短标题行、「标题：」短节标题——这些
- *      在客户端本来就被渲染成结构化文档，此前服务端判 narrative 导致按节切开。
+ * 底层契约：**默认整泡，分泡必须由生成方显式声明授权；声明是块级、可切换的**。
+ *   - 生成方（模型）在每段内容开头声明该段形态：
+ *       [RENDER_HINT:chat]       → 这一段是闲聊：按句/换行拆成多个气泡；
+ *       [RENDER_HINT:structured] → 这一段是结构化/Markdown：整段单泡，绝不拆；
+ *       [RENDER_HINT:brief]      → 这一段是简报/多板块：整段单泡，绝不拆。
+ *   - 声明作用于「直到下一个声明为止」的内容——同一条回复可以混排：
+ *       chat 段（分泡）→ structured 段（整泡）→ chat 段（分泡）……
+ *     不需要枚举任何内容形态；哪段该整泡、哪段该分泡由模型按段声明。
+ *   - 连续的 document 声明（structured/brief）合并进同一个文档泡；只有
+ *     chat 声明才会结束当前文档块，之后新的 document 声明再开新文档泡。
+ *   - 未知声明、以及**没有声明就出现的正文**一律按 document 处理
+ *     （失败安全方向：宁可整泡，绝不碎片化结构化内容）。
+ *   - 流式裁决不让任何内容正则参与 chat/document 判断；chat 路径内部的
+ *     表格/围栏/列表/标题闭合保护只保证单个泡内结构不被拦腰切断。
  */
 
-export type DeliveryForm = "document" | "narrative";
+import {
+  RENDER_DECL_TOKEN_SOURCE,
+  partialRenderDeclarationTail,
+  renderDeclFromMatch,
+} from "../utils/render-declaration.js";
 
-/** 模型自声明的结构化形态（规范形 + 写歪变体，与 stream-marker-guard 同口径）。 */
+export type DeliveryForm = "document" | "chat";
+
+function formOfDeclValue(value: string): DeliveryForm {
+  return value.toLowerCase() === "chat" ? "chat" : "document";
+}
+
+export type DeliveryEvent =
+  | { kind: "text"; text: string }
+  | { kind: "form"; form: DeliveryForm };
+
+/**
+ * 把一段流式文本解析成**有序事件流**：正文片段与形态声明交替，顺序严格保留。
+ * 声明独占一行时整行移除；行内声明就地切开；末尾半截声明留在 pendingTail。
+ * 声明语法/半截判定统一来自 utils/render-declaration（与 guard/出口同源）。
+ */
+export function parseDeliveryEvents(text: string): {
+  events: DeliveryEvent[];
+  pendingTail: string;
+} {
+  const pendingTail = partialRenderDeclarationTail(text);
+  const core = pendingTail ? text.slice(0, text.length - pendingTail.length) : text;
+  const events: DeliveryEvent[] = [];
+  let buf = "";
+  const flushText = (): void => {
+    if (buf) {
+      events.push({ kind: "text", text: buf });
+      buf = "";
+    }
+  };
+  const lines = core.split("\n");
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li]!;
+    const re = new RegExp(RENDER_DECL_TOKEN_SOURCE, "gu");
+    const matches = Array.from(line.matchAll(re));
+    if (matches.length === 0) {
+      buf += line + (li < lines.length - 1 ? "\n" : "");
+      continue;
+    }
+    if (line.replace(re, "").trim() === "") {
+      // 声明独占一行：把该行之前累积的正文先输出，再依序输出声明
+      flushText();
+      for (const m of matches) {
+        events.push({
+          kind: "form",
+          form: formOfDeclValue(renderDeclFromMatch(m).value),
+        });
+      }
+      continue;
+    }
+    let pos = 0;
+    for (const m of matches) {
+      buf += line.slice(pos, m.index ?? 0);
+      flushText();
+      events.push({
+        kind: "form",
+        form: formOfDeclValue(renderDeclFromMatch(m).value),
+      });
+      pos = (m.index ?? 0) + m[0].length;
+    }
+    buf += line.slice(pos);
+    if (li < lines.length - 1) buf += "\n";
+  }
+  flushText();
+  return { events, pendingTail };
+}
+
+/**
+ * 流式交付形态状态机（块级可切换）：
+ *   null（未声明）→ chat（分泡段）| document（整泡段）。
+ * 每次 applyDeclaration 只影响后续内容；document 块由 chat 声明结束。
+ */
+export class DeliveryFormTracker {
+  private state: DeliveryForm | null = null;
+  private docSeq = 0;
+
+  /** 已确定的当前段形态（null = 尚未出现声明/未触发失败安全）。 */
+  get decided(): DeliveryForm | null {
+    return this.state;
+  }
+
+  /** 当前生效形态（未决定时按失败安全的 document 看待）。 */
+  get form(): DeliveryForm {
+    return this.state ?? "document";
+  }
+
+  get isDocument(): boolean {
+    return this.form === "document";
+  }
+
+  /** 文档块序号：切换进入新的 document 块时递增（用于开新文档泡）。 */
+  get documentBlockSeq(): number {
+    return this.docSeq;
+  }
+
+  applyDeclaration(form: DeliveryForm): void {
+    if (form === "document") {
+      // 连续 document 声明（structured/brief）不切新块，整篇仍一个文档泡
+      if (this.state !== "document") {
+        this.state = "document";
+        this.docSeq += 1;
+      }
+      return;
+    }
+    this.state = "chat";
+  }
+
+  /** 没有声明就出现正文：失败安全锁定整泡（永不分泡）。 */
+  lockUndocumented(): void {
+    if (this.state === null) {
+      this.state = "document";
+      this.docSeq += 1;
+    }
+  }
+
+  reset(): void {
+    this.state = null;
+    this.docSeq = 0;
+  }
+}
+
+// ── 终稿兜底分类（只用于 done 收口，不参与流式分泡裁决）──
+
+/** 模型自声明的结构化形态（规范形 + 写歪变体）。 */
 const RENDER_FORM_DECL_RE =
   /\[RENDER_(?:HINT|AS)\]\s*[:：]\s*(?:structured|brief)(?![A-Za-z_])|\[RENDER_(?:HINT|AS):(?:structured|brief)\]/u;
 /** ATX 标题行：行首 0-3 空格 + 1-6 个 # + 空白。 */
@@ -50,9 +175,7 @@ const LIST_ITEM_RE =
   /^[ \t]*(?:[-*+•·→▸‣⁃◦▪▫][ \t]+\S|\d+[.)、．][ \t]*\S|[（(]\d+[)）][ \t]*\S|[一二三四五六七八九十]+[、.．)）][ \t]*\S)/u;
 
 /**
- * 结构标题行判定（与客户端渲染器的标题/节标题口径对齐）：
- * ATX 标题、加粗独行标题、emoji 开头短标题、「标题：」短节标题。
- * 分段器用它保证「标题行之后不切泡」——标题与它的正文/列表必须同泡。
+ * 结构标题行判定（只用于 chat 路径的结构闭合保护：标题与正文同泡）。
  */
 export function isStructuralTitleLine(line: string): boolean {
   const trimmed = line.trim();
@@ -65,19 +188,11 @@ export function isStructuralTitleLine(line: string): boolean {
 }
 
 /**
- * 单段正文的交付形态。优先认模型自声明；否则只看**块级结构**（行级特征），
- * 不做业务语义判断：
- *   - 自声明 structured/brief → 文档（模型已经明说这是结构化正文）；
- *   - ATX/加粗标题 ≥1：文档必然有标题层级，出现即文档；
- *   - 表格行 ≥2：单行竖线可能只是正文里的管道符，≥2 才是真表格；
- *   - 围栏/引用/水平线 ≥1：强结构信号；
- *   - 列表项 ≥3：零散 1-2 条列举仍属口语，≥3 条是清单式结构化正文；
- *   - 节标题（emoji 短标题 / 短「标题：」）≥1 且带列表项，或 ≥2 个节标题：
- *     多节带条的资讯/盘点正文也算文档（不要求凑够 3 条列表）。
- * 命中任一 → document；全部未命中 → narrative。
+ * 终稿文本的形态分类（**仅用于 done 收口**：判断 finalText 是否作为独立文档正文
+ * 追加一个整泡；绝不参与流式分泡裁决——流式只认模型声明）。
  */
 export function detectDeliveryForm(text: string): DeliveryForm {
-  if (!text) return "narrative";
+  if (!text) return "chat";
   if (RENDER_FORM_DECL_RE.test(text)) return "document";
   let headings = 0;
   let tableRows = 0;
@@ -113,8 +228,6 @@ export function detectDeliveryForm(text: string): DeliveryForm {
       listItems += 1;
       continue;
     }
-    // 段标题类行：加粗独行直接按标题计；emoji 短行 / 「标题：」短行只要不带
-    // 句末标点就视为节标题（闲聊里带标点的整句不会命中）。
     if (BOLD_TITLE_RE.test(line)) {
       headings += 1;
       continue;
@@ -130,63 +243,15 @@ export function detectDeliveryForm(text: string): DeliveryForm {
   if (listItems >= 3) return "document";
   if (sectionTitles >= 2) return "document";
   if (sectionTitles >= 1 && listItems >= 1) return "document";
-  return "narrative";
+  return "chat";
 }
 
 /**
- * 流式增量形态裁决（分段器用）。
- *
- * 流式时内容还没收全，不能直接对全文判定——这里用「不可逆升级」语义：
- *   - decision 一旦为 document 就永远 document（结构一出现，后面只会更多）；
- *   - narrative 是**可暂定**的：缓冲里出现完整句但尚无结构时先按叙事发首泡
- *     （保 TTFT），后续 delta 若出现结构再升级为 document，已发内容并回同一泡。
- * `isSettled` 表示可以立即定型（已见结构，或已见完整句——闲聊通常首句就定型）。
- */
-export class DeliveryFormTracker {
-  private decided: DeliveryForm | null = null;
-
-  /** 当前已判定形态（未判出时为 narrative 暂定口径）。 */
-  get form(): DeliveryForm {
-    return this.decided ?? "narrative";
-  }
-
-  get isDocument(): boolean {
-    return this.decided === "document";
-  }
-
-  /**
-   * 喂入当前全部累计文本，返回最新形态。
-   * 见结构 → 立即锁定 document；否则若已出现句末边界/换行则暂定 narrative
-   * （可被后续结构升级），纯未成句碎片保持未决。
-   */
-  feed(accumulated: string): DeliveryForm {
-    if (this.decided === "document") return "document";
-    const form = detectDeliveryForm(accumulated);
-    if (form === "document") {
-      this.decided = "document";
-      return "document";
-    }
-    if (this.decided === null && /[。！？!?；;\n]/u.test(accumulated)) {
-      this.decided = "narrative";
-    }
-    return this.form;
-  }
-
-  reset(): void {
-    this.decided = null;
-  }
-}
-
-/**
- * 定稿泡数组合成（2026-12-14 修正）：**只补写、不撤回**。
- *
- * 旧实现让文档型轮在 done 撤掉全部流式碎泡改单条，用户观感是「先分泡、末尾
- * 突然并成一条」。统一后的契约：
+ * 定稿泡数组合成：**只补写、不撤回**（done 出口用，不参与流式分泡）。
  *   - 叙述型定稿 → 原样沿用流式泡；
  *   - 文档型定稿 & 与已流文本一致 → 原样；
  *   - 文档型定稿是已流文本的延续 → 单泡就地扩写；多泡时把未流的尾巴补成一泡；
- *   - 文档型定稿是独立正文（工具回执，如 ai-search Markdown）→ **追加一个整泡**，
- *     流式过程话泡保留。
+ *   - 文档型定稿是独立正文（工具回执，如 ai-search Markdown）→ 追加一个整泡。
  */
 export function composeDoneBubbles(input: {
   streamed: ReadonlyArray<{ id: string; text: string }>;

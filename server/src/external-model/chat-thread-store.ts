@@ -1,4 +1,5 @@
 import type { ChatCompletionContentPart, ChatCompletionMessageParam } from "openai/resources/chat/completions";
+import { hasRenderDeclaration, stripRenderDeclarations } from "../utils/render-declaration.js";
 
 import { adoptLegacyMasterDelegateThread, adoptPrimaryThreadFromMasterThread } from "./chat-thread-adopt.js";
 import { masterChatSessionId } from "../agent/master-chat-session.js";
@@ -67,10 +68,9 @@ const THREAD_NEXT_UP_BLOCK_RE =
   /[\[【][^\]】\n]*UP[^\]】\n]*START[^\]】\n]*[\]】][\s\S]*?(?:[\[【][^\]】\n]*UP[^\]】\n]*END[^\]】\n]*[\]】]|$)/gi;
 const THREAD_NEXT_UP_ORPHAN_RE =
   /[\[【][^\]】\n]*UP[^\]】\n]*(?:START|END)[^\]】\n]*[\]】]/gi;
-const THREAD_RENDER_DECL_RE = /^\s*\[RENDER_(?:HINT|AS)\]?\s*[:：]\s*[A-Za-z_]+\]?\s*$/gm;
-const THREAD_RENDER_DECL_INLINE_RE = /\[RENDER_(?:HINT|AS)\]?\s*[:：]\s*[A-Za-z_]+\]?/g;
+// 形态声明剥离统一走 utils/render-declaration（本文件只保留 NEXT_UP 块剥离）
 const THREAD_PROTOCOL_ANY_RE =
-  /[\[【][^\]】\n]*UP[^\]】\n]*(?:START|END)[^\]】\n]*[\]】]|\[RENDER_(?:HINT|AS)\]?\s*[:：]|<\s*\/?\s*system-reminder/i;
+  /[\[【][^\]】\n]*UP[^\]】\n]*(?:START|END)[^\]】\n]*[\]】]|<\s*\/?\s*system-reminder/i;
 
 function stripProtocolMarkersForThread(text: string): string {
   // <system-reminder>（2026-10-08 事故根源）：上游 harness 注入块被模型复读后
@@ -79,8 +79,7 @@ function stripProtocolMarkersForThread(text: string): string {
   let out = stripSystemReminderBlocks(text);
   out = out.replace(THREAD_NEXT_UP_BLOCK_RE, "");
   out = out.replace(THREAD_NEXT_UP_ORPHAN_RE, "");
-  out = out.replace(THREAD_RENDER_DECL_RE, "");
-  out = out.replace(THREAD_RENDER_DECL_INLINE_RE, "");
+  out = stripRenderDeclarations(out, ["HINT", "AS"]);
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -2330,7 +2329,7 @@ export class ChatThreadStore {
         m &&
         m.role === "assistant" &&
         typeof m.content === "string" &&
-        THREAD_PROTOCOL_ANY_RE.test(m.content)
+        (THREAD_PROTOCOL_ANY_RE.test(m.content) || hasRenderDeclaration(m.content))
       ) {
         annotated[i] = { ...m, content: stripProtocolMarkersForThread(m.content) };
       }

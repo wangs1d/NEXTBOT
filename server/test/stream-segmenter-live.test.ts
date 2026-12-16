@@ -103,11 +103,15 @@ type BubbleRecord = {
 };
 
 function createBubbleRecorder(
-  opts: Partial<ConstructorParameters<typeof StreamSegmenter>[1]> = {},
+  opts: Partial<ConstructorParameters<typeof StreamSegmenter>[1]> & {
+    /** 测试用：首次 feed 前自动注入的形态声明（默认 chat，验证分泡路径）。 */
+    declaration?: "chat" | "structured" | "none";
+  } = {},
 ): {
   seg: InstanceType<typeof StreamSegmenter>;
   bubbles: BubbleRecord[];
 } {
+  const { declaration = "chat", ...segOpts } = opts;
   const bubbles: BubbleRecord[] = [];
   const seg = new StreamSegmenter((text, phase, meta) => {
     bubbles.push({ text, phase, bubble: meta?.bubble, at: Date.now() });
@@ -120,8 +124,19 @@ function createBubbleRecorder(
     bubbleMode: true,
     bubbleGapMinMs: 0,
     bubbleGapMaxMs: 0,
-    ...opts,
+    ...segOpts,
   });
+  // 形态契约：分泡需要显式声明。测试默认注入 chat 声明（模拟模型合规输出），
+  // 文档型用例显式传 declaration:"structured"。
+  const rawFeed = seg.feed.bind(seg);
+  let declared = declaration === "none";
+  (seg as unknown as { feed: (delta: string) => void }).feed = (delta: string) => {
+    if (!declared) {
+      declared = true;
+      rawFeed(`[RENDER_HINT:${declaration}]\n`);
+    }
+    rawFeed(delta);
+  };
   return { seg, bubbles };
 }
 
@@ -363,7 +378,7 @@ test("句级去重保留原文换行：列表项不再被压成「… - xxx」�
 });
 
 test("分泡：截图同形态长回复——列表块保留换行，不被句级去重压平", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   const reply =
     "先不用急着下这个结论，我查一下。大哥，算是开放了，但这次还只是小范围开闸，不是全面放开。" +
     "\n\n- 11月21日，特斯拉开始推送 FSD V15 监督版，首批只给早期体验计划成员，在美国" +
@@ -398,7 +413,7 @@ const MARKET_TABLE = [
 ].join("\n");
 
 test("分泡：表格原子性——整表成单泡，不逐行撕碎", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   seg.feed(`昨晚美股收盘情况如下：\n${MARKET_TABLE}\n整体跌得比较重。`);
   await seg.chain;
   await seg.flushFinal();
@@ -420,7 +435,7 @@ test("分泡：表格原子性——整表成单泡，不逐行撕碎", async ()
 });
 
 test("分泡：表格单元格里的句末标点不切泡", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   const table = [
     "| 板块 | 备注 |",
     "|---|---|",
@@ -439,7 +454,7 @@ test("分泡：表格单元格里的句末标点不切泡", async () => {
 });
 
 test("文档型整泡：引子与表格同属一个绿泡（结构不散）", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   seg.feed(`刚查了下，收盘数据都在这张表里：\n${MARKET_TABLE}`);
   await seg.chain;
   await seg.flushFinal();
@@ -466,7 +481,7 @@ const SCREENSHOT_TEXT = [
 ].join("\n");
 
 test("结构闭合：截图回归——加粗不再被句号拦腰切断，不再出现只含 ** 的泡", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   // 逐字喂，模拟真实流式
   for (const ch of SCREENSHOT_TEXT) {
     seg.feed(ch);
@@ -492,7 +507,7 @@ test("结构闭合：截图回归——加粗不再被句号拦腰切断，不�
 });
 
 test("结构闭合：逐字喂入且每字等分发（真实流式粒度）结构与节奏不变", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   for (const ch of SCREENSHOT_TEXT) {
     seg.feed(ch);
     await seg.chain;
@@ -509,7 +524,7 @@ test("结构闭合：逐字喂入且每字等分发（真实流式粒度）结�
 });
 
 test("结构闭合：逐字喂入时表格不被流式分块撕开", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   for (const ch of `收盘数据：\n${MARKET_TABLE}\n整体跌得比较重。`) {
     seg.feed(ch);
   }
@@ -521,7 +536,7 @@ test("结构闭合：逐字喂入时表格不被流式分块撕开", async () =>
 });
 
 test("结构闭合：标题与正文段同泡，换行不把标题单独切出去", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   seg.feed("## 结论\n先给结论：整体还行，但有两个点要留意。");
   await seg.chain;
   await seg.flushFinal();
@@ -531,7 +546,7 @@ test("结构闭合：标题与正文段同泡，换行不把标题单独切出�
 });
 
 test("结构闭合：代码块原子——整块成泡，块内空行与句号不切", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   const code = [
     "这里是改法：",
     "",
@@ -558,7 +573,7 @@ test("结构闭合：代码块原子——整块成泡，块内空行与句号�
 });
 
 test("结构闭合：列表块原子——连续列表项不逐行成泡", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
   seg.feed("- 价格已经回落。\n- 时间窗口只剩两周。\n- 团队还在原地打转。\n\n结论如上。");
   await seg.chain;
   await seg.flushFinal();

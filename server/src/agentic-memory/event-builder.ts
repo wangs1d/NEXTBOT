@@ -8,6 +8,7 @@
 
 import { redactSensitiveText } from "../utils/redact.js";
 import { stripMarkersToPlainText } from "../services/reply-envelope.js";
+import { stripRenderDeclarationsInline } from "../utils/render-declaration.js";
 import { getEventMaxToolTraces, getEventSummaryMaxChars } from "./env.js";
 
 export type EventStatus = "ok" | "empty" | "failed" | "partial" | "invalid";
@@ -277,8 +278,8 @@ export function summarizeEventText(text: string, maxChars = getEventSummaryMaxCh
     /\[(?:AGENT_RESULT_CARD|IMAGE_RESULT|DATA_BRIEF|VIDEO_MEDIA|CHAT_MEDIA|CONTENT_SUMMARY_V2|NEXT_UP)_START\]/,
   );
   if (orphan >= 0) plain = plain.slice(0, orphan);
-  // 模型偶发写成 `[RENDER_HINT]:brief`（冒号在括号外），标准剥离器认不出
-  plain = plain.replace(/\[RENDER_(?:HINT|AS)\][:：]?[ \t]*[A-Za-z_]*\]?/g, " ");
+  // 兜底再剥一次形态声明残留（统一口径，含写歪变体）
+  plain = stripRenderDeclarationsInline(plain);
   const redacted = redactSensitiveText(plain).trim();
   if (redacted.length <= maxChars) return redacted;
   return `${redacted.slice(0, maxChars)}…`;

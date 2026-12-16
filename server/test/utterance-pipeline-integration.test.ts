@@ -39,10 +39,18 @@ function buildTurn(trace: string) {
     },
   );
 
+  // 形态契约：本组用例模拟闲聊轮，首次 feed 前注入显式 chat 声明。
+  let declared = false;
   return {
     utterance,
     emitted,
-    feed: (text: string) => segmenter.feed(text),
+    feed: (text: string) => {
+      if (!declared) {
+        declared = true;
+        segmenter.feed("[RENDER_HINT:chat]\n");
+      }
+      segmenter.feed(text);
+    },
     /** 与 handler 同款边界屏障：等已喂入内容出站后再打工具边界标记 */
     pending: () => segmenter.awaitPending(),
     flush: () => segmenter.flushFinal(),

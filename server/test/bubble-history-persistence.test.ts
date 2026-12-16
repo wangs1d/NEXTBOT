@@ -166,7 +166,7 @@ test("StreamSegmenter bubbleMode：maxBubbles 封顶后的多段残差并入末�
     maxBubbles: 4,
   });
 
-  seg.feed(longMultiParagraphReply());
+  seg.feed(`[RENDER_HINT:chat]\n${longMultiParagraphReply()}`);
   await seg.flushFinal();
 
   const newBubbles = emits.filter((e) => e.meta?.bubble === "new");
