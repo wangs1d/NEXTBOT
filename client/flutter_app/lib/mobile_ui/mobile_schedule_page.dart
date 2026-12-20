@@ -1,25 +1,29 @@
 import "dart:async";
-import "dart:math" as math;
 
 import "package:flutter/material.dart";
+import "package:flutter/services.dart";
 
+import "../core/services/agent_name_store.dart";
 import "../core/services/schedule_api_client.dart";
+import "mobile_agent_home_page.dart";
 import "mobile_page_cache.dart";
+import "mobile_schedule_detail_page.dart";
 import "mobile_theme.dart";
+import "mobile_top_agent_header.dart";
 
-/// 手机端行程表 v2：一天一页 + 顶部日期条跳转，只读。
+/// 手机端「日程」首页（2026-12-19 v8 定稿落地）。
 ///
-/// 设计稿 [docs/design/mobile-schedule-redesign/mockup.html]：
-/// - 顶部日期条（定稿）：固定周网格，7 格不滚动 + ‹›翻周，
-///   点周标签一键回今天（无「今」快捷按钮）；今天格子带蓝「今」+
-///   描边圈常驻，日期数字 17px 大圆醒目；
-/// - 一天占一页（PageView 按天分页）：日头(大日期+今天徽标+周几+件数) +
-///   当天卡片列表；左右滑动换天，点日期一键直达；
-/// - 「下一件」= 今天最近一条未完成：描边 + 倒计时徽标，只出现在今天页；
-///   已完成灰化 + 对勾；
-/// - 空日不空白：日头「N 没有安排」+ 虚线空卡 + 对话引导；
-/// - 与桌面端 [../features/schedule/schedule_page.dart] 完全独立，
-///   无日历、无创建/删除/编辑等任何管理入口——管理归桌面端与对话。
+/// 设计稿 [docs/design/schedule-surface-redesign/mockup.html]（v8）：
+/// - 顶部去掉「日程」标题，换成与对话页 / 目标页同款的数字人头像 + 名字胶囊
+///   （[MobileTopAgentHeader]，128 高），点击进 Agent 主页；
+/// - 今日日程常驻 hero 卡（加高）：中间是当前/选中的事件卡，上下露出半隐的
+///   前后事件卡（过去划线），支持上下滑动切换；滑离当前事件后右上出现
+///   「回到当前」胶囊，一键回到当前/下一件事件；
+/// - 下方轮播卡位按优先级动态展示（默认第一张「接下来 7 天」；下一件事件
+///   出发前 60 分钟内「出门准备」提到首位优先展示），文案全部由真实日程
+///   数据派生，不写死；每 5.5 秒自动轮播，支持左右滑动与点指示器切换；
+/// - 完整 30 天/按天视图沿用二级页 [MobileScheduleAllPage]（hero 底部
+///   「查看全部日程」进入）。
 class MobileSchedulePage extends StatefulWidget {
   const MobileSchedulePage({
     super.key,
@@ -27,20 +31,32 @@ class MobileSchedulePage extends StatefulWidget {
     required this.sessionId,
     this.onGoToChat,
     this.now,
+    this.agentName,
+    this.isActive,
+    this.enableAutoRotate = true,
+    this.slotAutoRotateInterval = const Duration(milliseconds: 5500),
   });
 
   final ScheduleApiClient scheduleApi;
   final String sessionId;
 
-  /// 当前时刻来源（默认真实时钟）。
-  ///
-  /// 注入点存在的唯一理由：本页的「今天/下一件/倒计时」全部相对 now 计算，
-  /// 用 `DateTime.now()` 硬编码时，凡是「now + N 小时」构造的测试数据在
-  /// 深夜会跨到次日（20 点后 +4h 就跨天），测试随运行时刻红绿不定。
+  /// 卡片上的行动按钮（让它订 / 帮我叫车 / 帮我定时间 等）点击后回到对话 tab。
+  final VoidCallback? onGoToChat;
+
+  /// 当前时刻来源（默认真实时钟；测试可注入固定时钟）。
   final DateTime Function()? now;
 
-  /// 空日引导点击时跳回对话 tab。
-  final VoidCallback? onGoToChat;
+  /// 名字兜底（AgentNameStore 未就绪时用）。
+  final String? agentName;
+
+  /// 前台可见判定（非当前 tab 时不自动轮播，避免离屏空转）。
+  final bool Function()? isActive;
+
+  /// 是否自动轮播（默认开；部分测试可关闭以获得确定画面）。
+  final bool enableAutoRotate;
+
+  /// 轮播自动切换间隔（定稿：5.5 秒）。
+  final Duration slotAutoRotateInterval;
 
   @override
   State<MobileSchedulePage> createState() => MobileSchedulePageState();
@@ -50,66 +66,65 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   /// 展示范围：从今天零点起往后 30 天。
   static const int _lookaheadDays = 30;
 
-  /// 每页天数（一周）。
-  static const int _weekSize = 7;
-
   bool _loading = true;
   String? _error;
 
   /// 解析后的全部条目（今天零点起 30 天内，已滤掉 cancelled 与无法解析时刻的）。
   List<_ScheduleEntry> _entries = <_ScheduleEntry>[];
 
-  /// 按日索引：y-M-d → 当天条目（已按时刻排序）。
-  Map<String, List<_ScheduleEntry>> _byDay = <String, List<_ScheduleEntry>>{};
+  /// 今日卡当前选中的事件 key（null = 跟随默认：下一件，否则当天最后一件）。
+  String? _heroKey;
 
-  /// 分页的 30 天（今天零点起）。
-  late final List<DateTime> _days;
+  /// 轮播卡当前下标与卡组签名（卡组顺序变化时回到第一张）。
+  int _slotIndex = 0;
+  String? _slotSig;
+  Timer? _slotTimer;
 
-  late final PageController _pageController;
+  /// 轮播卡切换方向：+1 从右进（下一张），-1 从左进（上一张）。
+  int _slotDir = 1;
 
-  /// 当前页下标（0 = 今天）。
-  int _selected = 0;
+  /// 轮播卡横向拖动跟手位移（px）。
+  double _slotDragX = 0;
+  bool _slotDragging = false;
 
-  /// 当前周页（0 = 今天所在周，每页 [_weekSize] 天，‹›翻页）。
-  int _weekPage = 0;
+  /// 今日卡纵向拖动跟手位移（px）与切换方向（+1 下一件从下进，-1 上一件从上进）。
+  double _heroDrag = 0;
+  bool _heroDragging = false;
+  int _heroDir = 1;
 
-  /// 当前时刻（测试可注入固定时钟）。
+  /// 页面纵向滚动控制器：给「接下来 7 天」的内部滑窗在边界时接力滚动。
+  final ScrollController _pageScrollCtrl = ScrollController();
+
   DateTime _now() => (widget.now ?? DateTime.now)();
 
   @override
   void initState() {
     super.initState();
-    final DateTime today = _dateOf(_now());
-    _days = List<DateTime>.generate(
-      _lookaheadDays,
-      (int i) => today.add(Duration(days: i)),
-      growable: false,
-    );
-    _pageController = PageController(initialPage: 0);
+    _restartSlotTimer();
     _load();
   }
 
   @override
   void dispose() {
-    _pageController.dispose();
+    _slotTimer?.cancel();
+    _pageScrollCtrl.dispose();
     super.dispose();
   }
 
-  /// 外部触发的重新拉取（2026-10-08）：页面在 IndexedStack 里保活，initState
-  /// 只拉一次——对话里刚建的提醒不切不刷新。主壳在每次切到本 tab 时调用。
-  /// 已有数据时静默后台刷新（秒进不转圈），无数据才走完整加载。
+  void _restartSlotTimer() {
+    _slotTimer?.cancel();
+    if (!widget.enableAutoRotate) return;
+    _slotTimer = Timer.periodic(widget.slotAutoRotateInterval, _onSlotTick);
+  }
+
+  /// 外部触发的重新拉取（切到本 tab 时主壳调用）：已有数据静默后台刷新。
   void refresh() {
     if (!_loading) unawaited(_load(silent: _entries.isNotEmpty));
   }
 
-  /// 磁盘缓存 key：上次成功拉取的任务列表落盘（stale-while-revalidate 用）。
   String get _cacheKey => "schedule_${widget.sessionId}";
 
-  /// [silent]=true 时已有数据保持展示，成功换数据、失败不闪错误页。
   Future<void> _load({bool silent = false}) async {
-    // 无数据时的完整加载（首次进入 / 错误重试）：先读磁盘缓存命中立即上屏，
-    // 网络后台静默刷新——首次进 tab 不再整页转圈等网络（2026-11-13，
-    // 与目标/资料库页同口径；此前本页是三个 tab 里唯一无缓存的）。
     if (!silent && _entries.isEmpty) {
       if (_error == null) {
         final Map<String, dynamic>? cached =
@@ -141,7 +156,6 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     );
     if (!mounted) return;
     if (!result.ok) {
-      // 静默刷新失败：已有数据保持展示（不闪错误页）；无数据才落到错误态。
       if (silent && _entries.isNotEmpty) return;
       setState(() {
         _loading = false;
@@ -157,20 +171,19 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     _apply(tasks);
   }
 
-  /// 任务列表解析 + 上屏（网络与缓存两条路共用同一入口）。
-  /// [_parse] 按「今天零点」过滤窗口，旧缓存里已过期的条目自然滤除，
-  /// 秒出的是当日有效视图，几秒后静默刷新换最新数据。
   void _apply(List<Map<String, dynamic>> tasks) {
     final DateTime now = _now();
     final DateTime from = DateTime(now.year, now.month, now.day);
     setState(() {
       _entries = _parse(tasks, from);
-      _byDay = <String, List<_ScheduleEntry>>{};
-      for (final _ScheduleEntry e in _entries) {
-        (_byDay[_keyOf(e.at)] ??= <_ScheduleEntry>[]).add(e);
-      }
+      _heroKey = null;
+      _slotIndex = 0;
+      _slotSig = null;
       _loading = false;
+      _error = null;
     });
+    // 卡组签名在首帧前就位：第一次轮播 tick 直接翻到第二张，而不是空转一轮。
+    _slotSig = _derive(now).slotOrder.join(",");
   }
 
   static List<Map<String, dynamic>> _asList(Object? raw) {
@@ -179,14 +192,8 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         .toList(growable: false);
   }
 
-  /// 服务端任务记录 → 展示条目。时刻口径与后台一致：
-  /// 已完成看 lastRunAt（实际执行时刻），未完成看 nextRunAt（下一次触发）。
-  ///
-  /// 重复提醒（每天/每周/cron 等）与一次性提醒同口径（2026-12-11）：服务端在
-  /// `occurrences` 里给出窗口内**每一次**触发时刻（含已经过去的），在
-  /// `firedOccurrences` 里给出其中已经响过的子集，这里逐条展开——到点后只把该条
-  /// 划线保留，绝不因为时间过去就消失；设置提醒的当下，未来每一天也都已经在表上。
-  /// 旧缓存 / 老服务端无这些字段时回退到单条口径，行为与改动前一致。
+  /// 服务端任务记录 → 展示条目（口径同日历页：重复提醒按 occurrences 逐条展开，
+  /// 已响过的实例划线保留，绝不因为时间过去就消失）。
   List<_ScheduleEntry> _parse(
     List<Map<String, dynamic>> tasks,
     DateTime rangeFrom,
@@ -204,8 +211,10 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
           .toString()
           .trim();
       if (title.isEmpty) continue;
+      final String id = t["taskId"]?.toString() ?? "";
+      final String location = (t["location"]?.toString() ?? "").trim();
+      final String note = (t["description"] ?? t["notes"] ?? "").toString().trim();
 
-      // 已响过的实例时刻（epoch ms）：服务端按 lastRunAt 界定的子集。
       final Set<int> fired = <int>{};
       final Object? rawFired = t["firedOccurrences"];
       if (rawFired is List) {
@@ -237,11 +246,11 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         if (at.isBefore(rangeFrom)) continue;
         if (!seen.add(at)) continue;
         out.add(_ScheduleEntry(
-          id: t["taskId"]?.toString() ?? "",
+          id: id,
           at: at,
           title: title,
-          location: t["location"]?.toString(),
-          // 已响过的实例划线；老服务端没有 firedOccurrences 时按任务级状态兜底。
+          location: location,
+          note: note,
           completed: fired.contains(at.millisecondsSinceEpoch) ||
               (taskCompleted && fired.isEmpty),
         ));
@@ -251,12 +260,207 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     return out;
   }
 
-  static DateTime _dateOf(DateTime dt) => DateTime(dt.year, dt.month, dt.day);
+  // ═══════════ 轮播计时 ═══════════
 
-  String _keyOf(DateTime d) => "${d.year}-${d.month}-${d.day}";
+  void _onSlotTick(Timer _) {
+    if (!mounted) return;
+    if (widget.isActive != null && !widget.isActive!()) return;
+    final _Derived d = _derive(_now());
+    if (d.slotOrder.length <= 1) return;
+    final String sig = d.slotOrder.join(",");
+    setState(() {
+      if (_slotSig != sig) {
+        _slotSig = sig;
+        _slotIndex = 0;
+        _slotDir = 1;
+      } else {
+        _slotIndex = (_slotIndex + 1) % d.slotOrder.length;
+        _slotDir = 1;
+      }
+    });
+  }
 
-  List<_ScheduleEntry> _itemsOf(DateTime day) =>
-      _byDay[_keyOf(day)] ?? const <_ScheduleEntry>[];
+  void _selectSlot(int index, int total, {int? dir}) {
+    if (total <= 0) return;
+    final int next = ((index % total) + total) % total;
+    if (next == _slotIndex && dir == null) {
+      _restartSlotTimer();
+      return;
+    }
+    setState(() {
+      _slotDir = dir ?? (next >= _slotIndex ? 1 : -1);
+      _slotIndex = next;
+      _slotDragX = 0;
+      _slotDragging = false;
+    });
+    _restartSlotTimer();
+  }
+
+  // ═══════════ 派生：全部文案由真实日程数据算出 ═══════════
+
+  static final RegExp _importantRe =
+      RegExp(r"生日|纪念日|周年|婚礼|满月|乔迁|七夕|情人节|母亲节|父亲节|中秋|端午|除夕");
+  static final RegExp _pendingRe =
+      RegExp(r"待定|还没定时间|还没定日子|还没定哪天|还没约|抽空|找时间");
+  static final RegExp _cueRe =
+      RegExp(r"还没|没定|待定|记得|帮我|订|预约|续|准备|安排");
+
+  bool _isPast(_ScheduleEntry e, DateTime now) =>
+      e.completed || !e.at.isAfter(now);
+
+  bool _isImportant(_ScheduleEntry e) =>
+      _importantRe.hasMatch(e.title) || _importantRe.hasMatch(e.note);
+
+  bool _isPending(_ScheduleEntry e) =>
+      _pendingRe.hasMatch(e.note) || _pendingRe.hasMatch(e.title);
+
+  bool _hasActionCue(_ScheduleEntry e) => _cueRe.hasMatch(e.note);
+
+  String? _actionPillLabel(_ScheduleEntry e) {
+    if (!_hasActionCue(e)) return null;
+    if (e.note.contains("订")) return "让它订";
+    if (e.note.contains("准备")) return "帮我准备";
+    if (e.note.contains("记得")) return "提醒我";
+    return "让它办";
+  }
+
+  static String _entryKey(_ScheduleEntry e) =>
+      "${e.id}|${e.at.millisecondsSinceEpoch}|${e.title}";
+
+  static bool _sameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  /// 下一个「还没到点且未完成」的今日事件；无则 null。
+  _ScheduleEntry? _nextEntryOf(List<_ScheduleEntry> today, DateTime now) {
+    for (final _ScheduleEntry e in today) {
+      if (e.completed) continue;
+      if (e.at.isAfter(now)) return e;
+    }
+    return null;
+  }
+
+  _Derived _derive(DateTime now) {
+    final DateTime todayStart = DateTime(now.year, now.month, now.day);
+    final DateTime tomorrowStart = todayStart.add(const Duration(days: 1));
+    // 拉取窗口仍取满 30 天（供「重要的日子」等卡片识别更远的事项）。
+    // 「接下来 7 天」严格只收明天起 7 个自然日内的事件（12/20–12/26）。
+    final DateTime next7Cutoff = tomorrowStart.add(const Duration(days: 7));
+
+    final List<_ScheduleEntry> today =
+        _entries.where((_ScheduleEntry e) => _sameDay(e.at, now)).toList();
+    final _ScheduleEntry? current = _nextEntryOf(today, now);
+    final _ScheduleEntry? defaultHero =
+        current ?? (today.isNotEmpty ? today.last : null);
+
+    int heroIndex;
+    if (_heroKey != null) {
+      heroIndex =
+          today.indexWhere((_ScheduleEntry e) => _entryKey(e) == _heroKey);
+    } else {
+      heroIndex = -1;
+    }
+    if (heroIndex < 0) {
+      heroIndex = defaultHero == null ? 0 : today.indexOf(defaultHero);
+    }
+
+    // 重要的日子：30 天内最近的生日/纪念日等（由日程标题/备注识别）。
+    final List<_ScheduleEntry> important = _entries
+        .where((_ScheduleEntry e) => !_isPast(e, now) && _isImportant(e))
+        .toList();
+    final _ScheduleEntry? mem = important.isNotEmpty ? important.first : null;
+
+    // 待定时间：备注/标题里标明「待定 / 还没定」的未到点事件。
+    final List<_ScheduleEntry> pending = _entries
+        .where((_ScheduleEntry e) => !_isPast(e, now) && _isPending(e))
+        .toList();
+
+    // 接下来 7 天：明天起 7 个自然日内，排除重要的日子/待定时间，同一任务只取最近一次。
+    // 不截断条数：卡片最多露出 4 条，超出部分由卡内滑窗上下滑动查看。
+    final Set<String> seenTask = <String>{};
+    final List<_ScheduleEntry> next7All = <_ScheduleEntry>[];
+    for (final _ScheduleEntry e in _entries) {
+      if (e.at.isBefore(tomorrowStart) || !e.at.isBefore(next7Cutoff)) continue;
+      if (_isPast(e, now)) continue;
+      if (_isPending(e) || _isImportant(e)) continue;
+      if (e.id.isNotEmpty && !seenTask.add(e.id)) continue;
+      next7All.add(e);
+    }
+    next7All.sort((_ScheduleEntry a, _ScheduleEntry b) {
+      final int sa = _hasActionCue(a) ? 0 : 1;
+      final int sb = _hasActionCue(b) ? 0 : 1;
+      if (sa != sb) return sa.compareTo(sb);
+      return a.at.compareTo(b.at);
+    });
+    final List<_ScheduleEntry> next7 =
+        List<_ScheduleEntry>.unmodifiable(next7All);
+
+    // 出门准备：针对下一件有地点或备注（需要详细安排）的日程。
+    _ScheduleEntry? prep;
+    DateTime? prepDeparture;
+    int prepMinutes = 20;
+    if (current != null &&
+        (current.location.isNotEmpty || current.note.isNotEmpty)) {
+      prep = current;
+      // 备注里写明了几点出发（如「18:05 出发」）→ 以它为准算提前量；
+      // 否则按「N 分钟」路程倒推，再不行默认预留 20 分钟。
+      final RegExpMatch? hm =
+          RegExp(r"(\d{1,2})[:：](\d{2})\s*出发").firstMatch(current.note);
+      if (hm != null) {
+        final int hh = int.parse(hm.group(1)!);
+        final int mm = int.parse(hm.group(2)!);
+        if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+          DateTime candidate = DateTime(
+              current.at.year, current.at.month, current.at.day, hh, mm);
+          if (candidate.isAfter(current.at)) {
+            candidate = candidate.subtract(const Duration(days: 1));
+          }
+          final int diff = current.at.difference(candidate).inMinutes;
+          if (diff > 0 && diff <= 180) {
+            prepMinutes = diff;
+            prepDeparture = candidate;
+          }
+        }
+      }
+      if (prepDeparture == null) {
+        final RegExpMatch? m = RegExp(r"(\d+)\s*分钟").firstMatch(current.note);
+        if (m != null) {
+          final int? v = int.tryParse(m.group(1)!);
+          if (v != null && v > 0 && v <= 180) prepMinutes = v;
+        }
+        prepDeparture = current.at.subtract(Duration(minutes: prepMinutes));
+      }
+    }
+    // 事件临近：出发时刻前 60 分钟内（含已过出发时刻但事件还没开始）→ 置顶优先。
+    final bool prepUrgent = prep != null &&
+        current != null &&
+        current.at.isAfter(now) &&
+        !prepDeparture!.isAfter(now.add(const Duration(minutes: 60)));
+
+    final List<String> order = <String>[];
+    if (prep != null && prepUrgent) order.add("prep");
+    order.add("next7");
+    if (prep != null && !prepUrgent) order.add("prep");
+    if (mem != null) order.add("mem");
+    if (pending.isNotEmpty) order.add("todo");
+
+    return _Derived(
+      today: today,
+      current: current,
+      defaultHero: defaultHero,
+      heroIndex: heroIndex,
+      next7: next7,
+      next7Total: next7All.length,
+      prep: prep,
+      prepDeparture: prepDeparture,
+      prepMinutes: prepMinutes,
+      mem: mem,
+      pending: pending.take(2).toList(growable: false),
+      pendingTotal: pending.length,
+      slotOrder: order,
+    );
+  }
+
+  // ═══════════ 文案 ═══════════
 
   static const List<String> _weekdays = <String>[
     "周一",
@@ -268,621 +472,1773 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     "周日",
   ];
 
-  String _meridiem(DateTime dt) =>
-      dt.hour < 12 ? "上午" : (dt.hour < 18 ? "下午" : "晚上");
+  String _weekday(DateTime d) => _weekdays[(d.weekday - 1) % 7];
 
-  String _formatTime(DateTime dt) =>
-      "${dt.hour.toString().padLeft(2, "0")}:${dt.minute.toString().padLeft(2, "0")}";
+  String _hm(DateTime d) =>
+      "${d.hour.toString().padLeft(2, "0")}:${d.minute.toString().padLeft(2, "0")}";
 
-  /// 「下一件」倒计时文案：N 分钟后 / X 小时 Y 分后 / N 天后。
   String _countdown(DateTime at, DateTime now) {
     final Duration d = at.difference(now);
-    if (d.inDays >= 1) return "${d.inDays} 天后";
-    final int h = d.inHours;
-    final int m = d.inMinutes % 60;
-    if (h >= 1) return m > 0 ? "$h 小时 $m 分后" : "$h 小时后";
-    return "${d.inMinutes} 分钟后";
-  }
-
-  /// 今天最近一条「还没到点且未完成」的条目；无则 null。
-  _ScheduleEntry? _nextEntry(DateTime now) {
-    for (final _ScheduleEntry e in _entries) {
-      if (e.completed) continue;
-      if (e.at.isAfter(now)) return e;
+    if (!d.isNegative) {
+      if (d.inDays >= 1) return "${d.inDays} 天后";
+      final int h = d.inHours;
+      final int m = d.inMinutes % 60;
+      if (h >= 1) return m > 0 ? "$h 小时 $m 分后" : "$h 小时后";
+      final int mins = d.inMinutes;
+      return mins <= 0 ? "马上开始" : "$mins 分钟后";
     }
-    return null;
+    return "";
   }
 
-  /// 点格子/周标签跳到第 i 天。
-  void _jumpToDay(int i) {
-    _pageController.animateToPage(
-      i,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
+  String _ago(DateTime at, DateTime now) {
+    final Duration d = now.difference(at);
+    if (d.inMinutes < 1) return "刚刚";
+    if (d.inHours < 1) return "${d.inMinutes} 分钟前";
+    if (d.inDays < 1) return "${d.inHours} 小时前";
+    return "${d.inDays} 天前";
+  }
+
+  String _daysUntil(DateTime at, DateTime now) {
+    final DateTime a = DateTime(at.year, at.month, at.day);
+    final DateTime b = DateTime(now.year, now.month, now.day);
+    final int days = a.difference(b).inDays;
+    if (days <= 0) return "就是今天";
+    if (days == 1) return "明天";
+    return "还有 $days 天";
+  }
+
+  // ═══════════ 交互 ═══════════
+
+  void _openAll() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileScheduleAllPage(
+          scheduleApi: widget.scheduleApi,
+          sessionId: widget.sessionId,
+          onGoToChat: widget.onGoToChat,
+          now: widget.now,
+        ),
+      ),
     );
   }
 
-  void _onPageChanged(int i) {
-    setState(() {
-      _selected = i;
-      _weekPage = i ~/ _weekSize;
-    });
+  void _openAgentHome() {
+    final String name = (AgentNameStore.instance.name.value ??
+            widget.agentName ??
+            "")
+        .trim();
+    if (name.isEmpty) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileAgentHomePage(agentName: name),
+      ),
+    );
   }
+
+  void _onActionTap() {
+    final VoidCallback? go = widget.onGoToChat;
+    if (go != null) go();
+  }
+
+  // ═══════════ 构建 ═══════════
 
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
-    return Scaffold(
-      backgroundColor: p.background,
-      body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            _buildWeekStrip(p),
-            Expanded(child: _buildBody(p)),
-          ],
-        ),
+    final _C c = _C(p, Theme.of(context).brightness == Brightness.dark);
+    final DateTime now = _now();
+    final _Derived d = _derive(now);
+
+    return ColoredBox(
+      color: p.background,
+      child: Column(
+        children: <Widget>[
+          SizedBox(
+            height: 128,
+            child: Center(
+              child: MobileTopAgentHeader(
+                agentName: widget.agentName,
+                avatarKey: const ValueKey<String>("mobile-dh-schedule-top"),
+                onTap: _openAgentHome,
+              ),
+            ),
+          ),
+          Expanded(child: _buildBody(c, now, d)),
+        ],
       ),
     );
   }
 
-  // ═══════════ 日期条 · 固定周网格 ═══════════
-
-  /// 固定周网格：7 格不滚动（目标稳定），头部 ‹ 周标签 › 翻周，
-  /// 点周标签一键回今天；今天格子带蓝「今」+ 描边圈。
-  Widget _buildWeekStrip(MobilePalette p) {
-    final int start = _weekPage * _weekSize;
-    final int end = math.min(start + _weekSize, _days.length);
-    final bool canPrev = _weekPage > 0;
-    final bool canNext = end < _days.length;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 2, 10, 4),
-      child: Column(
-        children: <Widget>[
-          Row(
+  Widget _buildBody(_C c, DateTime now, _Derived d) {
+    if (_loading && _entries.isEmpty) {
+      return Center(
+        child: CircularProgressIndicator(strokeWidth: 2, color: c.text2),
+      );
+    }
+    if (_error != null && _entries.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              _weekArrow(p, Icons.chevron_left, canPrev,
-                  () => setState(() => _weekPage--)),
-              Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => _jumpToDay(0),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: c.text2, height: 1.5),
+              ),
+              const SizedBox(height: 14),
+              _Pressable(
+                pressedScale: 0.94,
+                haptic: _Haptic.selection,
+                onTap: () => unawaited(_load()),
+                child: Container(
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: c.pillBg,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                   child: Text(
-                    _weekLabel(_days[start], _days[end - 1]),
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    "重试",
                     style: TextStyle(
-                      color: p.textSecondary,
-                      fontSize: 12.5,
+                      fontSize: 13,
                       fontWeight: FontWeight.w600,
+                      color: c.pillFg,
                     ),
                   ),
                 ),
               ),
-              _weekArrow(p, Icons.chevron_right, canNext,
-                  () => setState(() => _weekPage++)),
             ],
           ),
-          const SizedBox(height: 2),
-          Row(
-            children: <Widget>[
-              for (int i = start; i < end; i++)
-                Expanded(child: _weekCell(p, i, _days[i])),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 周标签：「10月8日 - 10月14日」；跨月「9月29日 - 10月5日」。
-  String _weekLabel(DateTime a, DateTime b) {
-    if (a.month == b.month) return "${a.month}月${a.day}日 - ${b.day}日";
-    return "${a.month}月${a.day}日 - ${b.month}月${b.day}日";
-  }
-
-  Widget _weekArrow(
-    MobilePalette p,
-    IconData icon,
-    bool enabled,
-    VoidCallback? onTap,
-  ) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: enabled ? onTap : null,
-      child: Padding(
-        padding: const EdgeInsets.all(5),
-        child: Icon(
-          icon,
-          size: 20,
-          color: enabled ? p.textPrimary : p.textMuted,
         ),
-      ),
-    );
-  }
+      );
+    }
 
-  Widget _weekCell(MobilePalette p, int i, DateTime day) {
-    final bool on = i == _selected;
-    final bool isToday = i == 0;
-    final bool hasItems = _itemsOf(day).isNotEmpty;
-    final String wd = isToday ? "今" : _weekdays[day.weekday - 1].substring(1);
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => _jumpToDay(i),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              wd,
-              style: TextStyle(
-                color: on
-                    ? p.onAccent.withValues(alpha: 0.7)
-                    : (isToday ? p.link : p.textMuted),
-                fontSize: 11,
-                fontWeight: isToday ? FontWeight.w700 : FontWeight.w400,
-                letterSpacing: 0.5,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Container(
-              width: 32,
-              height: 32,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: on ? p.accent : Colors.transparent,
-                shape: BoxShape.circle,
-                border: !on && isToday
-                    ? Border.all(color: p.textPrimary, width: 1.5)
-                    : null,
-              ),
-              child: Text(
-                "${day.day}",
-                style: TextStyle(
-                  color: on ? p.onAccent : p.textPrimary,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
+    final List<String> order = d.slotOrder;
+    final int idx = order.isEmpty ? 0 : _slotIndex.clamp(0, order.length - 1);
+    final String slotKind = order.isEmpty ? "next7" : order[idx];
+    final String slotKey = "slot_$slotKind";
+
+    return ListView(
+      controller: _pageScrollCtrl,
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      physics: const BouncingScrollPhysics(
+        parent: AlwaysScrollableScrollPhysics(),
+      ),
+      children: <Widget>[
+        _buildHero(c, now, d),
+        const SizedBox(height: 10),
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragStart: (_) {
+            setState(() => _slotDragging = true);
+          },
+          onHorizontalDragUpdate: (DragUpdateDetails details) {
+            setState(() {
+              _slotDragX = (_slotDragX + details.delta.dx).clamp(-110.0, 110.0);
+            });
+          },
+          onHorizontalDragEnd: (DragEndDetails details) {
+            final double v = details.primaryVelocity ?? 0;
+            final double d = _slotDragX;
+            setState(() {
+              _slotDragX = 0;
+              _slotDragging = false;
+            });
+            if (v < -180 || d < -42) {
+              _selectSlot(idx + 1, order.length, dir: 1);
+              HapticFeedback.selectionClick();
+            } else if (v > 180 || d > 42) {
+              _selectSlot(idx - 1, order.length, dir: -1);
+              HapticFeedback.selectionClick();
+            }
+          },
+          onHorizontalDragCancel: () {
+            if (_slotDragging || _slotDragX != 0) {
+              setState(() {
+                _slotDragX = 0;
+                _slotDragging = false;
+              });
+            }
+          },
+          child: AnimatedSlide(
+            offset: Offset(_slotDragX * 0.35 / 360, 0),
+            duration: _slotDragging
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            child: AnimatedSize(
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 260),
+                reverseDuration: const Duration(milliseconds: 180),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (Widget child, Animation<double> anim) {
+                  final bool incoming = child.key == ValueKey<String>(slotKey);
+                  final double dx =
+                      incoming ? 0.06 * _slotDir : -0.035 * _slotDir;
+                  return FadeTransition(
+                    opacity: anim,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: Offset(dx, 0),
+                        end: Offset.zero,
+                      ).animate(anim),
+                      child: child,
+                    ),
+                  );
+                },
+                child: KeyedSubtree(
+                  key: ValueKey<String>(slotKey),
+                  child: _buildSlotCard(c, now, d, slotKind),
                 ),
               ),
             ),
-            const SizedBox(height: 3),
-            // 有安排的日子带 4px 圆点；空日透明占位
-            Container(
-              width: 4,
-              height: 4,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: hasItems
-                    ? (on ? p.onAccent : p.textPrimary)
-                    : Colors.transparent,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // ═══════════ 页面主体 ═══════════
-
-  Widget _buildBody(MobilePalette p) {
-    if (_loading && _entries.isEmpty) {
-      return _statusView(Center(
-        child: SizedBox(
-          width: 22,
-          height: 22,
-          child: CircularProgressIndicator(strokeWidth: 2, color: p.textMuted),
-        ),
-      ));
-    }
-    if (_error != null) {
-      return _statusView(Center(
-        child:
-            Text(_error!, style: TextStyle(color: p.textMuted, fontSize: 14)),
-      ));
-    }
-    return PageView.builder(
-      controller: _pageController,
-      itemCount: _days.length,
-      onPageChanged: _onPageChanged,
-      itemBuilder: (BuildContext context, int i) => _dayPage(p, i),
-    );
-  }
-
-  /// 加载/错误态：保留下拉刷新（无旧版大标题）。
-  Widget _statusView(Widget child) {
-    return RefreshIndicator(
-      onRefresh: _load,
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        children: <Widget>[
-          const SizedBox(height: 200),
-          child,
-        ],
-      ),
-    );
-  }
-
-  /// 一天一页：日头 + 当天卡片列表(或空日卡) + 底部提示。
-  Widget _dayPage(MobilePalette p, int i) {
-    final DateTime now = _now();
-    final DateTime day = _days[i];
-    final List<_ScheduleEntry> items = _itemsOf(day);
-    final bool isToday = i == 0;
-    final bool isLast = i == _days.length - 1;
-    final _ScheduleEntry? next = isToday ? _nextEntry(now) : null;
-    return RefreshIndicator(
-      onRefresh: _load,
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
-        children: <Widget>[
-          _dayHead(p, i, items.length),
-          if (items.isEmpty)
-            _emptyCard(p)
-          else
-            for (final _ScheduleEntry e in items)
-              _scheduleCard(
-                p,
-                e,
-                isLight: Theme.of(context).brightness == Brightness.light,
-                isNext: identical(e, next),
-                countdown: identical(e, next) ? _countdown(e.at, now) : null,
-              ),
-          const SizedBox(height: 14),
-          Text(
-            isLast ? "已是最后一天，没有更晚的安排" : "左右滑动或点上方日期查看其他天 · 下拉刷新",
-            textAlign: TextAlign.center,
-            style:
-                TextStyle(color: p.textMuted, fontSize: 11, letterSpacing: 0.3),
           ),
-        ],
-      ),
+        ),
+        const SizedBox(height: 10),
+        _buildDots(c, idx, order.length),
+      ],
     );
   }
 
-  /// 日头：大日期做主标题 + 今天徽标 + 周几副行 + 件数胶囊。
-  Widget _dayHead(MobilePalette p, int i, int count) {
-    final DateTime day = _days[i];
-    final bool isToday = i == 0;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(6, 6, 6, 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+  // ═══════════ ① 今日日程 hero 卡（常驻） ═══════════
+
+  Widget _buildHero(_C c, DateTime now, _Derived d) {
+    final List<_ScheduleEntry> today = d.today;
+    final int doneCount =
+        today.where((_ScheduleEntry e) => _isPast(e, now)).length;
+    final String sub =
+        "${now.month}月${now.day}日 ${_weekday(now)} · 已完成 $doneCount / ${today.length}";
+
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(26),
+        gradient: c.dark
+            ? const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: <Color>[Color(0xFF202024), Color(0xFF1A1A1D)],
+              )
+            : null,
+        color: c.dark ? null : Colors.white,
+        border: Border.all(
+          color: c.dark ? Colors.white.withValues(alpha: 0.085) : c.border,
+          width: 1,
+        ),
+        boxShadow: c.dark
+            ? null
+            : const <BoxShadow>[
+                BoxShadow(
+                    color: Color(0x0A111112),
+                    blurRadius: 2,
+                    offset: Offset(0, 1)),
+                BoxShadow(
+                    color: Color(0x0F111112),
+                    blurRadius: 26,
+                    offset: Offset(0, 10)),
+              ],
+      ),
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 0),
+      child: Column(
         children: <Widget>[
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      "${day.month}月${day.day}日",
+                      "今日日程",
                       style: TextStyle(
-                        color: p.textPrimary,
-                        fontSize: 22,
+                        fontSize: 18,
                         fontWeight: FontWeight.w700,
+                        color: c.text,
                         letterSpacing: 0.3,
-                        height: 1.15,
+                        height: 25 / 18,
                       ),
                     ),
-                    if (isToday) ...<Widget>[
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: p.link,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          "今",
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
+                    const SizedBox(height: 3),
+                    Text(
+                      sub,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: c.text2,
+                        letterSpacing: 0.2,
+                        height: 1.35,
                       ),
-                    ],
+                    ),
                   ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  _weekdays[day.weekday - 1],
-                  style: TextStyle(color: p.textSecondary, fontSize: 12.5),
+              ),
+              Container(
+                margin: const EdgeInsets.only(top: 1),
+                height: 24,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: c.pillBg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  "今天",
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.pillFg,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (today.isEmpty)
+            _buildEmptyHero(c)
+          else
+            _buildEventStack(c, now, d),
+          _buildHeroFoot(c),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyHero(_C c) {
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      height: 156,
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        color: c.surface2,
+        border: Border.all(color: c.border, width: 1),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: <Widget>[
+          Text(
+            "今天没有安排",
+            style: TextStyle(
+              fontSize: 17.5,
+              fontWeight: FontWeight.w600,
+              color: c.text,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            "想加点什么，直接跟我说一声就行",
+            style: TextStyle(fontSize: 12.5, color: c.text2),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEventStack(_C c, DateTime now, _Derived d) {
+    final List<_ScheduleEntry> today = d.today;
+    final int idx = d.heroIndex.clamp(0, today.length - 1);
+    final _ScheduleEntry main = today[idx];
+    final _ScheduleEntry? prev = idx > 0 ? today[idx - 1] : null;
+    final _ScheduleEntry? next = idx < today.length - 1 ? today[idx + 1] : null;
+    final bool showBack =
+        d.defaultHero != null && _entryKey(main) != _entryKey(d.defaultHero!);
+
+    final String mainKey = _entryKey(main);
+    final double pullUp = (-_heroDrag / 60).clamp(0.0, 1.0);
+    final double pullDown = (_heroDrag / 60).clamp(0.0, 1.0);
+
+    void select(int i) {
+      if (i < 0 || i >= today.length) return;
+      setState(() {
+        _heroDir = i >= idx ? 1 : -1;
+        _heroKey = _entryKey(today[i]);
+        _heroDrag = 0;
+        _heroDragging = false;
+      });
+      HapticFeedback.selectionClick();
+    }
+
+    void resetDrag() {
+      if (!_heroDragging && _heroDrag == 0) return;
+      setState(() {
+        _heroDrag = 0;
+        _heroDragging = false;
+      });
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: (_) {
+        setState(() => _heroDragging = true);
+      },
+      onVerticalDragUpdate: (DragUpdateDetails details) {
+        setState(() {
+          _heroDrag = (_heroDrag + details.delta.dy).clamp(-90.0, 90.0);
+        });
+      },
+      onVerticalDragEnd: (DragEndDetails details) {
+        final double v = details.primaryVelocity ?? 0;
+        final double dy = _heroDrag;
+        setState(() {
+          _heroDrag = 0;
+          _heroDragging = false;
+        });
+        if (v < -150 || dy < -34) {
+          select(idx + 1);
+        } else if (v > 150 || dy > 34) {
+          select(idx - 1);
+        }
+      },
+      onVerticalDragCancel: resetDrag,
+      child: AnimatedSlide(
+        offset: Offset(0, _heroDrag * 0.35 / 212),
+        duration: _heroDragging
+            ? Duration.zero
+            : const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        child: AnimatedScale(
+          scale: 1 - _heroDrag.abs() / 1800,
+          duration: _heroDragging
+              ? Duration.zero
+              : const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          child: SizedBox(
+            height: 212,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                if (prev != null)
+                  Positioned(
+                    top: 0,
+                    left: 8,
+                    right: 8,
+                    height: 76,
+                    child: _buildGhostSwitcher(
+                      c,
+                      prev,
+                      now,
+                      d,
+                      above: true,
+                      hideSub: showBack,
+                      emphasis: pullDown,
+                      onTap: () => select(idx - 1),
+                    ),
+                  ),
+                if (next != null)
+                  Positioned(
+                    bottom: 0,
+                    left: 8,
+                    right: 8,
+                    height: 76,
+                    child: _buildGhostSwitcher(
+                      c,
+                      next,
+                      now,
+                      d,
+                      above: false,
+                      hideSub: false,
+                      emphasis: pullUp,
+                      onTap: () => select(idx + 1),
+                    ),
+                  ),
+            // 主卡最后画（等价设计稿 z-index: 2），压住上下半隐卡被遮住的部分。
+                // 切事件时按方向滑入滑出 + 淡入 + 轻微缩放，避免生硬瞬切。
+                Positioned(
+                  top: 28,
+                  left: 0,
+                  right: 0,
+                  height: 156,
+                  child: LayoutBuilder(
+                    // 用 LayoutBuilder 锁定卡片尺寸，AnimatedSwitcher 内部 Stack
+                    // 才能拿到有限的 tight 约束（否则切卡那一帧会被当成无约束布局）。
+                    builder: (BuildContext ctx, BoxConstraints cons) {
+                      return AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 260),
+                        reverseDuration: const Duration(milliseconds: 180),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (Widget child, Animation<double> anim) {
+                          final bool incoming =
+                              child.key == ValueKey<String>("hero_main_$mainKey");
+                          final Offset begin = incoming
+                              ? Offset(0, 0.09 * _heroDir)
+                              : Offset(0, -0.05 * _heroDir);
+                          return FadeTransition(
+                            opacity: anim,
+                            child: SlideTransition(
+                              position: Tween<Offset>(
+                                begin: begin,
+                                end: Offset.zero,
+                              ).animate(anim),
+                              child: ScaleTransition(
+                                scale: Tween<double>(begin: 0.97, end: 1.0)
+                                    .animate(anim),
+                                child: child,
+                              ),
+                            ),
+                          );
+                        },
+                        child: KeyedSubtree(
+                          key: ValueKey<String>("hero_main_$mainKey"),
+                          child: SizedBox.expand(
+                            child: _Pressable(
+                              key: const ValueKey<String>("hero_main_press"),
+                              pressedScale: 0.975,
+                              haptic: _Haptic.light,
+                              onTap: _openAll,
+                              child: _buildMainEventCard(c, now, d, main),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                Positioned(
+                  top: 0,
+                  right: 4,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 200),
+                    reverseDuration: const Duration(milliseconds: 140),
+                    switchInCurve: Curves.easeOutBack,
+                    switchOutCurve: Curves.easeIn,
+                    transitionBuilder: (Widget child, Animation<double> anim) {
+                      return FadeTransition(
+                        opacity: anim,
+                        child: ScaleTransition(
+                          scale: Tween<double>(begin: 0.86, end: 1.0)
+                              .animate(anim),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: showBack
+                        ? KeyedSubtree(
+                            key: const ValueKey<String>("hero_back"),
+                            child: _buildBackPill(c, onTap: () {
+                              final int target = d.defaultHero == null
+                                  ? idx
+                                  : today.indexOf(d.defaultHero!);
+                              select(target < 0 ? idx : target);
+                            }),
+                          )
+                        : const SizedBox.shrink(
+                            key: ValueKey<String>("hero_back_none"),
+                          ),
+                  ),
                 ),
               ],
             ),
           ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: p.innerFieldBackground,
-              borderRadius: BorderRadius.circular(999),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBackPill(_C c, {required VoidCallback onTap}) {
+    return _Pressable(
+      pressedScale: 0.93,
+      haptic: _Haptic.selection,
+      onTap: onTap,
+      child: Container(
+        height: 30,
+        padding: const EdgeInsets.fromLTRB(8, 0, 12, 0),
+        decoration: BoxDecoration(
+          color: c.dark ? c.surface3 : Colors.white,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: c.dark ? c.borderStrong : const Color(0xFFDEDEE4),
+            width: 1,
+          ),
+          boxShadow: c.dark
+              ? <BoxShadow>[
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.35),
+                    blurRadius: 16,
+                    offset: const Offset(0, 6),
+                  )
+                ]
+              : <BoxShadow>[
+                  BoxShadow(
+                    color: const Color(0x1F111112),
+                    blurRadius: 16,
+                    offset: const Offset(0, 6),
+                  )
+                ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.keyboard_arrow_up_rounded, size: 16, color: c.text2),
+            const SizedBox(width: 2),
+            Text(
+              "回到当前",
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: c.text,
+                letterSpacing: 0.2,
+              ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 半隐 ghost 卡的切换容器：换事件时淡入 + 轻微纵向滑入/滑出。
+  Widget _buildGhostSwitcher(
+    _C c,
+    _ScheduleEntry e,
+    DateTime now,
+    _Derived d, {
+    required bool above,
+    required bool hideSub,
+    required double emphasis,
+    required VoidCallback onTap,
+  }) {
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 220),
+      reverseDuration: const Duration(milliseconds: 160),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (Widget child, Animation<double> anim) {
+        return FadeTransition(
+          opacity: anim,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: Offset(0, above ? -0.06 : 0.06),
+              end: Offset.zero,
+            ).animate(anim),
+            child: child,
+          ),
+        );
+      },
+      child: KeyedSubtree(
+        key: ValueKey<String>("ghost_${above ? "up" : "down"}_${_entryKey(e)}"),
+        child: Transform.scale(
+          scale: 1 + emphasis * 0.02,
+          child: Opacity(
+            opacity: 0.9 + emphasis * 0.1,
+            child: _Pressable(
+              pressedScale: 0.985,
+              pressedOpacity: 0.72,
+              haptic: _Haptic.selection,
+              onTap: onTap,
+              child: _buildGhost(c, e, now, d, above: above, hideSub: hideSub),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGhost(
+    _C c,
+    _ScheduleEntry e,
+    DateTime now,
+    _Derived d, {
+    required bool above,
+    required bool hideSub,
+  }) {
+    final bool past = _isPast(e, now);
+    String sub;
+    if (past) {
+      sub = e.completed ? "已完成" : "已过去";
+    } else if (d.current != null && _entryKey(e) == _entryKey(d.current!)) {
+      sub = "下一件";
+    } else {
+      sub = "之后";
+    }
+    final TextStyle timeStyle = TextStyle(
+      fontSize: 13.5,
+      fontWeight: FontWeight.w700,
+      color: past ? c.muted : c.text2,
+      height: 20 / 13.5,
+      letterSpacing: 0.1,
+      decoration: past ? TextDecoration.lineThrough : TextDecoration.none,
+      decorationColor: c.muted,
+      decorationThickness: 1.5,
+    );
+    final TextStyle titleStyle = TextStyle(
+      fontSize: 13.5,
+      fontWeight: FontWeight.w600,
+      color: past ? c.muted : c.text2,
+      height: 20 / 13.5,
+      letterSpacing: 0.1,
+      decoration: past ? TextDecoration.lineThrough : TextDecoration.none,
+      decorationColor: c.muted,
+      decorationThickness: 1.5,
+    );
+
+    final Widget content = Padding(
+      padding: EdgeInsets.only(
+        top: above ? 7 : 0,
+        bottom: above ? 0 : 7,
+        left: 16,
+        right: above && hideSub ? 98 : 16,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(
+            width: 42,
             child: Text(
-              count > 0 ? "$count 件安排" : "没有安排",
-              style: TextStyle(color: p.textSecondary, fontSize: 11.5),
+              _hm(e.at),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.visible,
+              style: timeStyle,
+            ),
+          ),
+          Expanded(
+            child: Row(
+              children: <Widget>[
+                Flexible(
+                  child: Text(
+                    e.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: titleStyle,
+                  ),
+                ),
+                if (!hideSub) ...<Widget>[
+                  const SizedBox(width: 8),
+                  Text(
+                    sub,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: c.muted,
+                      height: 16 / 11,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ],
       ),
     );
+
+    return Container(
+      decoration: BoxDecoration(
+        color: c.dark ? const Color(0xFF17171A) : const Color(0xFFEFEFF2),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: c.dark
+              ? Colors.white.withValues(alpha: 0.085)
+              : const Color(0xFFE4E4EA),
+          width: 1,
+        ),
+      ),
+      alignment: above ? Alignment.topCenter : Alignment.bottomCenter,
+      child: content,
+    );
   }
 
-  // ═══════════ 行程卡片 ═══════════
+  Widget _buildMainEventCard(
+    _C c,
+    DateTime now,
+    _Derived d,
+    _ScheduleEntry e,
+  ) {
+    final bool past = _isPast(e, now);
+    final bool isCurrent =
+        d.current != null && _entryKey(e) == _entryKey(d.current!);
+    final String label =
+        past ? (e.completed ? "已完成" : "已过点") : (isCurrent ? "下一件" : "之后");
+    final String pill = past ? _ago(e.at, now) : _countdown(e.at, now);
+    final String note;
+    if (past) {
+      note = e.note.isEmpty ? "已结束" : "已结束 · ${e.note}";
+    } else if (e.note.isNotEmpty) {
+      note = e.note;
+    } else if (e.location.isNotEmpty) {
+      note = "到点会提醒你 · ${e.location}";
+    } else {
+      note = "到点会提醒你";
+    }
+    final TextStyle timeStyle = TextStyle(
+      fontSize: 40,
+      fontWeight: FontWeight.w700,
+      color: past ? c.muted : c.text,
+      height: 46 / 40,
+      letterSpacing: -0.8,
+      fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+      decoration: past ? TextDecoration.lineThrough : TextDecoration.none,
+      decorationColor: c.muted,
+      decorationThickness: 2,
+    );
+    final TextStyle titleStyle = TextStyle(
+      fontSize: 17.5,
+      fontWeight: FontWeight.w600,
+      color: past ? c.muted : c.text,
+      height: 24 / 17.5,
+      letterSpacing: 0.2,
+      decoration: past ? TextDecoration.lineThrough : TextDecoration.none,
+      decorationColor: c.muted,
+      decorationThickness: 2,
+    );
 
-  Widget _scheduleCard(
-    MobilePalette p,
-    _ScheduleEntry e, {
-    required bool isLight,
-    required bool isNext,
-    String? countdown,
-  }) {
-    final Color titleColor = e.completed ? p.textMuted : p.textPrimary;
-    final String? location =
-        (e.location == null || e.location!.isEmpty) ? null : e.location;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: <Widget>[
-        Container(
-          margin: EdgeInsets.only(top: isNext ? 18 : 0, bottom: 10),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: isNext ? p.textPrimary : p.divider,
-              width: isNext ? 1.5 : 1,
-            ),
-            boxShadow: isLight
-                ? <BoxShadow>[
-                    const BoxShadow(
-                      color: Color(0x0D111112),
-                      blurRadius: 3,
-                      offset: Offset(0, 1),
-                    ),
-                    if (isNext)
-                      const BoxShadow(
-                        color: Color(0x1A111112),
-                        blurRadius: 14,
-                        offset: Offset(0, 4),
-                      ),
-                  ]
-                : null,
-          ),
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                SizedBox(
-                  width: 56,
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: <Widget>[
-                      // 时间固定单行展示：宽度不够时等比缩小，绝不折成两行。
-                      FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          _formatTime(e.at),
-                          maxLines: 1,
-                          softWrap: false,
-                          style: TextStyle(
-                            color: titleColor,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.3,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _meridiem(e.at),
-                        style: TextStyle(
-                          color: p.textMuted,
-                          fontSize: 10,
-                          letterSpacing: 0.5,
-                        ),
-                      ),
-                    ],
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        gradient: c.dark
+            ? const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: <Color>[Color(0xFF25252A), Color(0xFF1F1F23)],
+              )
+            : null,
+        color: c.dark ? null : Colors.white,
+        border: Border.all(
+          color: c.dark
+              ? Colors.white.withValues(alpha: 0.12)
+              : const Color(0xFFE6E6EB),
+          width: 1,
+        ),
+        boxShadow: c.dark
+            ? <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.42),
+                  blurRadius: 28,
+                  offset: const Offset(0, 12),
+                )
+              ]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: const Color(0x1A111112),
+                  blurRadius: 26,
+                  offset: const Offset(0, 12),
+                )
+              ],
+      ),
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: past ? c.muted : c.text,
+                  boxShadow: past
+                      ? null
+                      : <BoxShadow>[
+                          BoxShadow(
+                            color: c.text.withValues(alpha: 0.14),
+                            spreadRadius: 3,
+                          )
+                        ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.6,
+                  color: c.text2,
+                  height: 1.3,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                height: 22,
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: (!c.dark && !past) ? Colors.white : null,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: past
+                        ? c.border
+                        : (c.dark
+                            ? c.borderStrong
+                            : const Color(0xFFE2E2E7)),
+                    width: 1,
                   ),
                 ),
-                Container(
-                  width: 1,
-                  margin: const EdgeInsets.only(top: 2, bottom: 2, right: 13),
-                  color: p.divider,
+                child: Text(
+                  pill,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                    color: past ? c.text2 : c.text,
+                    height: 1.2,
+                  ),
                 ),
-                Expanded(
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              SizedBox(
+                width: 126,
+                child: Text(
+                  _hm(e.at),
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.visible,
+                  style: timeStyle,
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 4),
                   child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       Text(
                         e.title,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: titleColor,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          height: 1.35,
-                          // 到点后只把事项划掉、保留卡片，不整条删除。
-                          decoration:
-                              e.completed ? TextDecoration.lineThrough : null,
-                          decorationColor: p.textMuted,
-                        ),
+                        style: titleStyle,
                       ),
-                      if (location != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(Icons.place_outlined,
-                                  size: 12, color: p.textMuted),
-                              const SizedBox(width: 2),
-                              Flexible(
-                                child: Text(
-                                  location,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      color: p.textMuted, fontSize: 12),
+                      if (e.location.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 3),
+                        Row(
+                          children: <Widget>[
+                            Icon(Icons.place_outlined,
+                                size: 13,
+                                color: past
+                                    ? c.muted.withValues(alpha: 0.85)
+                                    : c.text2),
+                            const SizedBox(width: 2),
+                            Expanded(
+                              child: Text(
+                                e.location,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: past
+                                      ? c.muted.withValues(alpha: 0.85)
+                                      : c.text2,
+                                  height: 1.3,
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
+                      ],
                     ],
                   ),
                 ),
-                if (e.completed) ...<Widget>[
-                  const SizedBox(width: 8),
-                  Center(
-                    child: Container(
-                      width: 20,
-                      height: 20,
-                      decoration: BoxDecoration(
-                        color: p.innerFieldBackground,
-                        shape: BoxShape.circle,
-                      ),
-                      child:
-                          Icon(Icons.check, size: 12, color: p.textSecondary),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        if (isNext && countdown != null)
-          Positioned(
-            top: -10,
-            left: 14,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-              decoration: BoxDecoration(
-                color: p.accent,
-                borderRadius: BorderRadius.circular(999),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Text(
-                    "下一件",
-                    style: TextStyle(
-                      color: p.onAccent,
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    countdown,
-                    style: TextStyle(
-                      color: p.onAccent.withValues(alpha: 0.55),
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
+            ],
+          ),
+          const Spacer(),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.only(top: 8),
+            decoration: BoxDecoration(
+              border: Border(
+                top: BorderSide(color: c.border, width: 1),
+              ),
+            ),
+            child: Text(
+              note,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: c.text2,
+                height: 17 / 12,
+                letterSpacing: 0.1,
               ),
             ),
           ),
-      ],
+        ],
+      ),
     );
   }
 
-  /// 空日：虚线空卡 + 对话引导，页面不整页留白。
-  Widget _emptyCard(MobilePalette p) {
-    return CustomPaint(
-      painter: _DashedRRectPainter(color: p.divider, radius: 16),
+  Widget _buildHeroFoot(_C c) {
+    return _Pressable(
+      pressedScale: 0.995,
+      pressedOpacity: 0.55,
+      haptic: _Haptic.selection,
+      onTap: _openAll,
       child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 26),
-        child: Column(
+        height: 40,
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: c.border, width: 1)),
+        ),
+        child: Row(
           children: <Widget>[
             Text(
-              "没有安排",
+              "查看全部日程",
               style: TextStyle(
-                color: p.textSecondary,
-                fontSize: 14,
+                fontSize: 13.5,
                 fontWeight: FontWeight.w600,
+                color: c.text,
+                letterSpacing: 0.2,
               ),
             ),
-            if (widget.onGoToChat != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: widget.onGoToChat,
-                  child: Text(
-                    "在对话里说一声，我帮你记下时间 →",
-                    style: TextStyle(color: p.link, fontSize: 12.5),
-                  ),
-                ),
-              ),
+            const Spacer(),
+            Text(
+              "未来 30 天",
+              style: TextStyle(fontSize: 12, color: c.muted),
+            ),
+            const SizedBox(width: 3),
+            Icon(Icons.chevron_right_rounded, size: 16, color: c.text2),
           ],
         ),
       ),
     );
   }
-}
 
-/// 虚线圆角边框（空日卡用；Flutter 无内置虚线边框）。
-class _DashedRRectPainter extends CustomPainter {
-  _DashedRRectPainter({required this.color, this.radius = 16});
+  // ═══════════ ② 下方轮播卡位（动态文案） ═══════════
 
-  final Color color;
-  final double radius;
+  Widget _buildDots(_C c, int active, int total) {
+    if (total <= 1) return const SizedBox(height: 6);
+    return SizedBox(
+      height: 6,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: List<Widget>.generate(total, (int i) {
+          final bool on = i == active;
+          return GestureDetector(
+            key: ValueKey<String>("slot_dot_$i"),
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              _selectSlot(i, total);
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 8),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                width: on ? 18 : 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: on
+                      ? c.text
+                      : (c.dark
+                          ? c.dot.withValues(alpha: 0.6)
+                          : const Color(0xFFC9C9D0)),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
 
-  static const double _dash = 4;
-  static const double _gap = 3;
+  Widget _cardShell(_C c, {required Widget child}) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(24),
+        gradient: c.dark
+            ? const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: <Color>[Color(0xFF1D1D20), Color(0xFF1A1A1D)],
+              )
+            : null,
+        color: c.dark ? null : Colors.white,
+        border: Border.all(color: c.border, width: 1),
+        boxShadow: c.dark
+            ? null
+            : const <BoxShadow>[
+                BoxShadow(
+                    color: Color(0x0A111112),
+                    blurRadius: 2,
+                    offset: Offset(0, 1)),
+                BoxShadow(
+                    color: Color(0x0A111112),
+                    blurRadius: 12,
+                    offset: Offset(0, 4)),
+              ],
+      ),
+      child: child,
+    );
+  }
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final Path path = Path()
-      ..addRRect(RRect.fromRectAndRadius(
-        Offset.zero & size,
-        Radius.circular(radius),
-      ));
-    final Paint paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1
-      ..color = color;
-    for (final metric in path.computeMetrics()) {
-      double start = 0;
-      while (start < metric.length) {
-        final double end = math.min(start + _dash, metric.length);
-        canvas.drawPath(metric.extractPath(start, end), paint);
-        start = end + _gap;
-      }
+  Widget _cardHead(_C c, String title, String meta) {
+    return Row(
+      children: <Widget>[
+        Text(
+          title,
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+            color: c.text,
+            letterSpacing: 0.3,
+            height: 23 / 16,
+          ),
+        ),
+        const Spacer(),
+        Flexible(
+          child: Text(
+            meta,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 12,
+              color: c.muted,
+              letterSpacing: 0.2,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _pillButton(
+    _C c,
+    String label, {
+    VoidCallback? onTap,
+    double height = 28,
+    EdgeInsetsGeometry padding = const EdgeInsets.symmetric(horizontal: 12),
+  }) {
+    return _Pressable(
+      pressedScale: 0.92,
+      haptic: _Haptic.selection,
+      onTap: onTap ?? _onActionTap,
+      child: Container(
+        height: height,
+        padding: padding,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: c.dark ? c.surface2 : const Color(0xFFF4F4F6),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: c.dark ? c.border : const Color(0xFFE9E9ED),
+            width: 1,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+            color: c.text,
+            letterSpacing: 0.2,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSlotCard(_C c, DateTime now, _Derived d, String kind) {
+    switch (kind) {
+      case "prep":
+        return _buildPrepCard(c, now, d);
+      case "mem":
+        return _buildMemCard(c, now, d);
+      case "todo":
+        return _buildTodoCard(c, d);
+      default:
+        return _buildNext7Card(c, now, d);
     }
   }
 
-  @override
-  bool shouldRepaint(covariant _DashedRRectPainter oldDelegate) =>
-      oldDelegate.color != color;
+  // —— 近日要事（默认第一张；原「接下来 7 天」，最多完整露出 4 条，超出部分卡内滑窗上下滑查看） ——
+  static const double _next7RowHeight = 53;
+  static const int _next7VisibleRows = 4;
+
+  /// 卡内滑窗滚到边界后，把剩余的拖动量接力给页面主列表，避免手指被卡住。
+  bool _onNext7Overscroll(OverscrollNotification n) {
+    if (n.dragDetails == null || !_pageScrollCtrl.hasClients) return false;
+    final ScrollPosition pos = _pageScrollCtrl.position;
+    if (!pos.hasPixels || !pos.hasContentDimensions) return false;
+    final double target = (pos.pixels + n.overscroll)
+        .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    if (target != pos.pixels) pos.jumpTo(target);
+    return false;
+  }
+
+  Widget _buildNext7Row(_C c, DateTime now, _ScheduleEntry e) {
+    final String? pillLabel = _actionPillLabel(e);
+    final String days = _daysUntil(e.at, now);
+    final String extra = e.note.isNotEmpty
+        ? e.note
+        : (e.location.isNotEmpty ? e.location : "");
+    final String sub = extra.isEmpty ? days : "$days · $extra";
+    return _Pressable(
+      pressedScale: 0.995,
+      pressedOpacity: 0.62,
+      haptic: _Haptic.selection,
+      onTap: _openAll,
+      child: SizedBox(
+        height: _next7RowHeight,
+        child: Row(
+          children: <Widget>[
+            SizedBox(
+              width: 52,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    "${e.at.month}/${e.at.day}",
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.visible,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: c.text,
+                      height: 20 / 15,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures()
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _weekday(e.at),
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.visible,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: c.muted,
+                      height: 14 / 11,
+                      letterSpacing: 0.3,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    e.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: c.text,
+                      height: 21 / 15,
+                      letterSpacing: 0.15,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.3,
+                      color: c.text2,
+                      height: 17 / 12.3,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (pillLabel != null)
+              _pillButton(c, pillLabel)
+            else
+              Icon(Icons.chevron_right_rounded, size: 20, color: c.muted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNext7Card(_C c, DateTime now, _Derived d) {
+    final List<_ScheduleEntry> items = d.next7;
+    final bool scrollable = items.length > 4;
+    final String meta = d.next7Total == 0
+        ? "暂无安排"
+        : (scrollable ? "${d.next7Total} 件 · 上下滑" : "${d.next7Total} 件");
+
+    final Widget body;
+    if (items.isEmpty) {
+      body = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 22),
+        child: Center(
+          child: Text(
+            "近几天没有要事",
+            style: TextStyle(fontSize: 13.5, color: c.text2),
+          ),
+        ),
+      );
+    } else if (!scrollable) {
+      final List<Widget> rows = <Widget>[];
+      for (int i = 0; i < items.length; i++) {
+        if (i > 0) rows.add(Container(height: 1, color: c.border));
+        rows.add(_buildNext7Row(c, now, items[i]));
+      }
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: rows,
+      );
+    } else {
+      // 窗口固定为 4 条整行高度（53 * 4 + 3 条 1px 分隔线 = 215），超出部分在卡内上下滑。
+      // 顶部 meta 显示「N 件 · 上下滑」提示可滑动，不露半截文字保持干净。
+      final double windowHeight =
+          _next7RowHeight * _next7VisibleRows + (_next7VisibleRows - 1); // 215
+      body = SizedBox(
+        height: windowHeight,
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
+          child: NotificationListener<OverscrollNotification>(
+            onNotification: _onNext7Overscroll,
+            child: ListView.separated(
+              key: const ValueKey<String>("next7_window"),
+              primary: false,
+              padding: EdgeInsets.zero,
+              physics: const ClampingScrollPhysics(),
+              itemCount: items.length,
+              separatorBuilder: (BuildContext _, int __) =>
+                  Container(height: 1, color: c.border),
+              itemBuilder: (BuildContext _, int i) =>
+                  _buildNext7Row(c, now, items[i]),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return _cardShell(
+      c,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _cardHead(c, "近日要事", meta),
+          body,
+        ],
+      ),
+    );
+  }
+
+  // —— 出门准备（临近出发置顶） ——
+  Widget _buildPrepCard(_C c, DateTime now, _Derived d) {
+    final _ScheduleEntry e = d.prep!;
+    final DateTime dep = d.prepDeparture!;
+    final String route;
+    if (e.note.contains("分钟")) {
+      route = e.note;
+    } else {
+      final String dest;
+      if (e.location.isNotEmpty) {
+        final String first = e.location.split("·").first.trim();
+        dest = first.isNotEmpty ? first : e.title;
+      } else {
+        dest = e.title;
+      }
+      route = "预留 ${d.prepMinutes} 分钟 · ${_hm(dep)} 出发，${_hm(e.at)} 到$dest";
+    }
+    final List<MapEntry<IconData, String>> checks =
+        <MapEntry<IconData, String>>[
+      MapEntry<IconData, String>(
+        Icons.check_circle_outline_rounded,
+        e.location.isNotEmpty
+            ? "目的地 · ${e.location}"
+            : "地点还没定，记得确认",
+      ),
+      MapEntry<IconData, String>(
+        Icons.near_me_outlined,
+        "提前 ${d.prepMinutes} 分钟出发，${_hm(dep)} 出门",
+      ),
+      const MapEntry<IconData, String>(
+        Icons.notifications_none_rounded,
+        "到点会提醒你出门",
+      ),
+    ];
+    return _cardShell(
+      c,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _cardHead(c, "出门准备", "${_hm(e.at)} ${e.title}"),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              Text(
+                _hm(dep),
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.visible,
+                style: TextStyle(
+                  fontSize: 38,
+                  fontWeight: FontWeight.w700,
+                  color: c.text,
+                  height: 42 / 38,
+                  letterSpacing: -0.8,
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures()
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  "出发",
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: c.text,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: _pillButton(c, "帮我叫车"),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            route,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12.3,
+              color: c.text2,
+              height: 17 / 12.3,
+            ),
+          ),
+          Container(
+            margin: const EdgeInsets.only(top: 10),
+            height: 1,
+            color: c.border,
+          ),
+          ...checks.map((MapEntry<IconData, String> item) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: <Widget>[
+                  SizedBox(
+                    width: 16,
+                    child: Icon(item.key, size: 14, color: c.text2),
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      item.value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.8,
+                        color: c.text,
+                        height: 18 / 12.8,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  // —— 重要的日子 ——
+  Widget _buildMemCard(_C c, DateTime now, _Derived d) {
+    final _ScheduleEntry e = d.mem!;
+    final String note =
+        e.note.isNotEmpty ? e.note : "要不要提前准备点什么？";
+    return _cardShell(
+      c,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          _cardHead(c, "重要的日子", _daysUntil(e.at, now)),
+          const SizedBox(height: 20),
+          Text(
+            e.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 25,
+              fontWeight: FontWeight.w700,
+              color: c.text,
+              height: 32 / 25,
+              letterSpacing: 0.3,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            "${e.at.month}月${e.at.day}日 ${_weekday(e.at)}",
+            style: TextStyle(
+              fontSize: 13,
+              color: c.text2,
+              height: 18 / 13,
+            ),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            note,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13.5,
+              color: c.text2,
+              height: 23 / 13.5,
+            ),
+          ),
+          const SizedBox(height: 22),
+          _pillButton(c, "帮我准备"),
+        ],
+      ),
+    );
+  }
+
+  // —— 待定时间 ——
+  Widget _buildTodoCard(_C c, _Derived d) {
+    final List<_ScheduleEntry> items = d.pending;
+    final String meta = d.pendingTotal > 1 ? "${d.pendingTotal} 件" : "1 件";
+    final List<Widget> rows = <Widget>[];
+    for (int i = 0; i < items.length; i++) {
+      final _ScheduleEntry e = items[i];
+      if (i > 0) {
+        rows.add(Container(height: 1, color: c.border));
+      }
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 14, bottom: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      e.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: c.text,
+                        height: 21 / 15,
+                        letterSpacing: 0.15,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  _pillButton(c, "帮我定时间"),
+                ],
+              ),
+              const SizedBox(height: 3),
+              Text(
+                e.note.isNotEmpty ? e.note : "还没定时间",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.3,
+                  color: c.text2,
+                  height: 17 / 12.3,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return _cardShell(
+      c,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _cardHead(c, "待定时间", meta),
+          ...rows,
+        ],
+      ),
+    );
+  }
 }
+
+// ═══════════ 内部数据模型 ═══════════
 
 class _ScheduleEntry {
   const _ScheduleEntry({
     required this.id,
     required this.at,
     required this.title,
-    this.location,
-    this.completed = false,
+    required this.location,
+    required this.note,
+    required this.completed,
   });
 
   final String id;
   final DateTime at;
   final String title;
-  final String? location;
+  final String location;
+  final String note;
   final bool completed;
+}
+
+class _Derived {
+  const _Derived({
+    required this.today,
+    required this.current,
+    required this.defaultHero,
+    required this.heroIndex,
+    required this.next7,
+    required this.next7Total,
+    required this.prep,
+    required this.prepDeparture,
+    required this.prepMinutes,
+    required this.mem,
+    required this.pending,
+    required this.pendingTotal,
+    required this.slotOrder,
+  });
+
+  final List<_ScheduleEntry> today;
+  final _ScheduleEntry? current;
+  final _ScheduleEntry? defaultHero;
+  final int heroIndex;
+  final List<_ScheduleEntry> next7;
+  final int next7Total;
+  final _ScheduleEntry? prep;
+  final DateTime? prepDeparture;
+  final int prepMinutes;
+  final _ScheduleEntry? mem;
+  final List<_ScheduleEntry> pending;
+  final int pendingTotal;
+  final List<String> slotOrder;
+}
+
+/// 设计稿 v8 色板（在 [MobilePalette] 基础上补齐边框 / 表面层级 / 药丸按钮）。
+class _C {
+  _C(MobilePalette p, this.dark)
+      : bg = p.background,
+        surface = p.surface,
+        text = p.textPrimary,
+        text2 = p.textSecondary,
+        muted = p.textMuted;
+
+  final bool dark;
+  final Color bg;
+  final Color surface;
+  final Color text;
+  final Color text2;
+  final Color muted;
+
+  Color get surface2 => dark ? const Color(0xFF242428) : const Color(0xFFF4F4F6);
+  Color get surface3 => dark ? const Color(0xFF2C2C31) : const Color(0xFFECECEF);
+  Color get border => dark
+      ? Colors.white.withValues(alpha: 0.075)
+      : const Color(0xFFECECEF);
+  Color get borderStrong => dark
+      ? Colors.white.withValues(alpha: 0.14)
+      : const Color(0xFFD9D9DE);
+  Color get pillBg => dark ? Colors.white : const Color(0xFF111112);
+  Color get pillFg => dark ? Colors.black : Colors.white;
+  Color get dot => dark ? const Color(0xFF5E5E68) : const Color(0xFFC4C4CB);
+}
+
+/// 触感反馈档位。
+enum _Haptic { none, selection, light }
+
+/// 轻量按压反馈容器：手指按下立刻轻微缩放/降透明并给触感，松开快速回弹。
+/// 用于替代裸 [GestureDetector]，让页面里所有可点元素都有即时的「按下去」反馈。
+class _Pressable extends StatefulWidget {
+  const _Pressable({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.pressedScale = 0.96,
+    this.pressedOpacity = 1.0,
+    this.haptic = _Haptic.none,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final double pressedScale;
+  final double pressedOpacity;
+  final _Haptic haptic;
+
+  @override
+  State<_Pressable> createState() => _PressableState();
+}
+
+class _PressableState extends State<_Pressable> {
+  static const Duration _pressDuration = Duration(milliseconds: 80);
+  static const Duration _releaseDuration = Duration(milliseconds: 180);
+
+  bool _down = false;
+
+  void _setDown(bool value) {
+    if (!mounted || _down == value) return;
+    setState(() => _down = value);
+  }
+
+  void _fireHaptic() {
+    switch (widget.haptic) {
+      case _Haptic.selection:
+        HapticFeedback.selectionClick();
+      case _Haptic.light:
+        HapticFeedback.lightImpact();
+      case _Haptic.none:
+        break;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool active = _down && widget.onTap != null;
+    Widget child = AnimatedScale(
+      scale: active ? widget.pressedScale : 1.0,
+      duration: active ? _pressDuration : _releaseDuration,
+      curve: active ? Curves.easeOut : Curves.easeOutCubic,
+      child: widget.child,
+    );
+    if (widget.pressedOpacity < 1.0) {
+      child = AnimatedOpacity(
+        opacity: active ? widget.pressedOpacity : 1.0,
+        duration: active ? _pressDuration : _releaseDuration,
+        curve: Curves.easeOut,
+        child: child,
+      );
+    }
+    // 用 Listener 的 pointer down 驱动按压态：手指落下当帧就缩放/降透明，
+    // 不经过 GestureArena 的 100ms 判定延迟，点击反馈更跟手。
+    return Listener(
+      onPointerDown: widget.onTap != null ? (_) => _setDown(true) : null,
+      onPointerUp: widget.onTap != null ? (_) => _setDown(false) : null,
+      onPointerCancel: widget.onTap != null ? (_) => _setDown(false) : null,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap != null
+            ? () {
+                _setDown(false);
+                _fireHaptic();
+                widget.onTap!.call();
+              }
+            : null,
+        child: child,
+      ),
+    );
+  }
 }

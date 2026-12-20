@@ -56,6 +56,7 @@ import type { SourceStore } from "../../proactivity/source-store.js";
 import type { ParcelTrackingService } from "../../services/parcel-tracking/parcel-tracking-service.js";
 import type { ParcelTrackingRecord } from "../../services/parcel-tracking/parcel-record.js";
 import type { ParcelStatus } from "../../services/parcel-tracking/parcel-status.js";
+import type { PriceWatch } from "../../services/shopping-compare-service.js";
 
 /**
  * 动态页「快递/物流」的排序权重（越小越靠前，2026-12-13）：
@@ -255,6 +256,8 @@ export interface DynamicsRouteDeps {
    * 未注入 = 没有可用的视觉模型，recognize 返回 503，客户端如实提示。
    */
   subscriptionVisionExtract?: SubscriptionVisionExtract | null;
+  /** 降价监控（动态页「价格监控」大卡片；未注入时区块为空） */
+  shoppingCompare?: { listWatches(actorId: string): PriceWatch[] } | null;
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -510,6 +513,19 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
           })
         : [];
 
+    const priceWatches = (deps.shoppingCompare?.listWatches(actorId) ?? [])
+      .filter((w) => w.enabled)
+      .map((w) => ({
+        id: w.id,
+        query: w.query,
+        platform: w.platform,
+        targetPrice: w.targetPrice,
+        lastPriceCny: w.lastPriceCny,
+        lastCheckedAt: w.lastCheckedAt,
+        lastNotifiedPrice: w.lastNotifiedPrice,
+        createdAt: w.createdAt,
+      }));
+
     return {
       ok: true,
       generatedAt: Date.now(),
@@ -559,6 +575,10 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       },
       // 改类目的候选项（与识别规则同源，见 listBillTypes）
       billTypes: listBillTypes(),
+      priceWatches: {
+        count: priceWatches.length,
+        items: priceWatches,
+      },
     };
   });
 

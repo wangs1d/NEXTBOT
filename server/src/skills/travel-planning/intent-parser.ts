@@ -21,6 +21,44 @@ export function extractDestination(input: string, explicitDest?: string): string
   return sanitizeDestination(raw) ?? '未指定';
 }
 
+/**
+ * 主聊天确定性判据（2026-12-18 根因修复）：这句话是不是「要一份旅游行程/攻略」。
+ *
+ * 背景：去路由化（2026-10-21）后没有前置意图门，旅游规划请求完全靠模型在 27 个
+ * 可见工具里自选 travel.plan-itinerary——真实对话实测 5 次提问只有 1 次命中
+ * （其余：反问日期预算 / 改走 travel_booking 报价卡 / 改走 travel.search-poi
+ * 自己手写行程）。本判据在主聊天入口决定是否把 travel.plan-itinerary 注入
+ * 本轮 forcedSkills（硬约束提示 + 强制可见 + 手写兜底）：只认明确的规划诉求且
+ * 抽得到目的地；修改已有行程、只查票/价/天气、单点推荐一律 false。
+ */
+export function looksLikeTravelPlanRequest(text: string): boolean {
+  const t = (text ?? "").trim();
+  if (!t || t.length > 160) return false;
+  // 负向 1：在改/删已有行程、订单、预订
+  if (
+    /(修改|调整|更改|改成|改一下|换掉|取消|删掉|删除|替换|退订)/.test(t) &&
+    /(行程|计划|预订|订单|酒店|航班)/.test(t)
+  ) {
+    return false;
+  }
+  // 负向 2：索要/回看历史行程，而非规划新行程
+  if (/(上次|之前|原来|发我|发一下|调出|找一下).{0,8}(行程|攻略|计划)/.test(t)) {
+    return false;
+  }
+  const wantsPlan =
+    /(规划|安排|设计|定制|生成|做|写|出|来).{0,10}(行程|攻略|路线|计划|方案|玩法)/.test(t) ||
+    /(旅游|旅行|出游|自由行).{0,6}(攻略|规划|行程|计划|路线|方案)/.test(t) ||
+    /(行程|旅游|旅行)(规划|攻略)/.test(t) ||
+    /自由行/.test(t) ||
+    /(去|到)[\u4e00-\u9fa5A-Za-z]{1,12}(玩|旅游|旅行|度假).{0,6}[一二两三四五六七八九十\d]+\s*个?\s*(天|日|晚|夜|星期|周)/.test(t) ||
+    /(玩|旅游|旅行|度假)\s*[一二两三四五六七八九十\d]+\s*个?\s*(天|日|晚|夜|星期|周)/.test(t) ||
+    /(怎么|如何)\s*(安排|玩|规划)/.test(t) && /(旅游|旅行|行程|去|天|日)/.test(t) ||
+    /(去|到).{0,12}(玩|游玩).{0,10}(攻略|行程)/.test(t);
+  if (!wantsPlan) return false;
+  // 必须落得出目的地，否则（「这个周末怎么安排」这类）不强制，交给模型按语境处理
+  return Boolean(composeTravelPlanRequest(t).destination);
+}
+
 function extractDestinationRaw(input: string, explicitDest?: string): string {
   if (explicitDest && explicitDest.trim()) return explicitDest.trim();
 

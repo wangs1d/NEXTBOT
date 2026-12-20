@@ -53,6 +53,7 @@ import { registerCapabilityReadinessRoutes } from "./capability-readiness.js";
 import { registerBrowserHealthRoutes } from "./browser-health.js";
 import { registerChatSuggestionRoutes } from "./chat-suggestions.js";
 import { registerMemoryCrudRoutes } from "./memory-crud.js";
+import { registerMemoryCenterRoutes } from "./memory-center.js";
 import { registerProfileManageRoutes } from "./profile-manage.js";
 import { registerAgentArchiveRoutes } from "./agent-archive.js";
 import { registerProfileOverviewRoutes } from "./profile-overview.js";
@@ -302,6 +303,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   // 聊天推荐项（「为你推荐」，联查能力就绪状态后抽样）
   registerChatSuggestionRoutes(app);
   registerMemoryCrudRoutes(app);
+  // 手机端记忆中心（记忆与画像架构优化方案第四阶段）：统一读模型 + 语义写接口
+  registerMemoryCenterRoutes(app);
   registerProfileManageRoutes(app);
   // Agent 专属页「人设」档案（处事层可读可改，单一人格出口不变）
   registerAgentArchiveRoutes(app);
@@ -430,6 +433,7 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     // 快递追踪（2026-12-13）：已落盘的追踪运单 + 打开页面时的顺手刷新
     parcelTracking: deps.parcelTrackingService ?? null,
     wakeParcelTracking: deps.wakeParcelTracking ?? null,
+    shoppingCompare: deps.shoppingCompareService ?? null,
   });
   // 今日看板（常驻通知 + 桌面小组件共用；2026-12-12 起只出一句安心话）
   registerTodayBoardRoutes(app);

@@ -77,6 +77,7 @@ class KeepAliveService {
   static Future<void> configurePresenceHeartbeat({
     required String actorId,
     required String httpBase,
+    String authToken = "",
   }) async {
     final String actor = actorId.trim();
     if (actor.isEmpty || !actor.contains("@")) return;
@@ -84,6 +85,9 @@ class KeepAliveService {
       await _channel.invokeMethod<bool>("configurePresenceHeartbeat", <String, String>{
         "actorId": actor,
         "httpBase": httpBase,
+        // 2026-12-19：设备 access token。原生心跳带上 Bearer 后，服务端公开面
+        // 直接给裁决身份，不再依赖厂商 push token（无 HMS Core 也不会 401）。
+        "authToken": authToken,
       });
     } on MissingPluginException {
       /* 桌面/旧版本原生没有这个通道：静默跳过 */

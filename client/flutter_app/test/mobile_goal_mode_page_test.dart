@@ -137,8 +137,53 @@ void main() {
 
     expect(find.text("目标"), findsWidgets);
     expect(find.text("想法"), findsOneWidget);
-    expect(find.text("活动"), findsOneWidget);
+    expect(find.text("已完成"), findsOneWidget);
     expect(find.textContaining("还没有在办目标"), findsOneWidget);
+  });
+
+  testWidgets("目标区只列在办；已完成区收 done / expired，且不请求活动台账",
+      (WidgetTester tester) async {
+    final List<http.Request> log = <http.Request>[];
+    final MockClient client = makeClient(
+      goals: <String, dynamic>{
+        'ok': true,
+        'view': <String, dynamic>{
+          'items': <dynamic>[
+            makeGoalItem(id: 'g1', title: '三个月内搬到东站附近'),
+            <String, dynamic>{
+              ...makeGoalItem(id: 'g2', title: '学会做红烧肉'),
+              'status': 'done',
+              'progress': '3/3 步',
+            },
+            <String, dynamic>{
+              ...makeGoalItem(id: 'g3', title: '每天晨跑'),
+              'status': 'expired',
+            },
+          ],
+        },
+      },
+      log: log,
+    );
+    await tester.pumpWidget(_app(MobileGoalModePage(client: client)));
+    await tester.pumpAndSettle();
+
+    // 目标区只见在办那一条
+    expect(find.text("三个月内搬到东站附近"), findsOneWidget);
+    expect(find.text("学会做红烧肉"), findsNothing);
+    expect(find.text("每天晨跑"), findsNothing);
+
+    await tester.tap(find.text("已完成"));
+    await tester.pumpAndSettle();
+    // 已完成区收两条，且在办那条不出现
+    expect(find.text("学会做红烧肉"), findsOneWidget);
+    expect(find.text("每天晨跑"), findsOneWidget);
+    expect(find.text("三个月内搬到东站附近"), findsNothing);
+    expect(find.text("已过期"), findsOneWidget);
+    // 已完成卡不出「继续推进 / 去拍板」按钮
+    expect(find.text("继续推进"), findsNothing);
+    expect(find.text("去拍板"), findsNothing);
+    // 不再依赖活动台账接口
+    expect(log.where((r) => r.url.path.contains("activities")), isEmpty);
   });
 
   testWidgets("目标卡片可点进详情页，详情页列出步骤与上次汇报",

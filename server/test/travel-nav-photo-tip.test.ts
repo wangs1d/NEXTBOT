@@ -28,6 +28,14 @@ const { registerTravelMapRoutes } = await import("../src/routes/http/travel-map.
 const { default: Fastify } = await import("fastify");
 
 const app = Fastify();
+// 账号隔离（2026-12-17）：nav 路由只认本人行程，这里挂周界裁决身份
+app.addHook("onRequest", async (request) => {
+  (request as unknown as { accessIdentity: unknown }).accessIdentity = {
+    actorId: "actor-pt",
+    source: "token",
+    placeholder: false,
+  };
+});
 registerTravelMapRoutes(app);
 
 // 行程 + POI 缓存夹具：宽窄巷子有出片字段，人民公园没有
@@ -110,7 +118,7 @@ test("arrive: 站点无出片字段 / 无目的地缓存 → 不带 photoTip", a
   // 目的地未缓存：另一行程
   travelPlanStore.save({
     planId: "photo-tip-2",
-    actorId: "actor-pt2",
+    actorId: "actor-pt",
     destination: "南极",
     title: "离谱行程",
     createdAt: Date.now(),

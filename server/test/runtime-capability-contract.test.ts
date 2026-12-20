@@ -39,9 +39,10 @@ test("every central composite action declares risk, approval, sensitivity and va
 });
 
 test("missing, non-string, unknown and tied actions fail closed; only unique read candidates are inferred", () => {
-  for (const input of [{ text: "hello" }, { action: false }, { action: "" }, { action: "toString" }]) {
-    assert.equal(resolveCompositeCall("voice", input)?.ok, false);
+  for (const input of [{ action: false }, { action: "" }, { action: "toString" }]) {
+    assert.equal(resolveCompositeCall("ride_hailing", input)?.ok, false);
   }
+  assert.equal(resolveCompositeCall("voice", { action: "message" }), null, "voice 复合入口已删除");
   assert.equal(resolveCompositeActionDetailed("web_fetch", { url: "https://example.test", question: "what", goal: "where" }).status, "ambiguous");
   const weather = resolveCompositeCall("web_search", { city: "北京" });
   assert.equal(weather?.ok, true);

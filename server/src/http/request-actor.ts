@@ -308,4 +308,14 @@ function isChannelScopedSessionId(sid: string): boolean {
   return /^[\w-]+$/.test(channel);
 }
 
+// 严格归属判定（2026-12-17 引入，2026-12-18 下沉到 security/session-ownership.ts）：
+// 路由层此前从这里 import，现统一由该模块提供单一来源；这里保留重导出兼容旧引用。
+export {
+  SessionOwnershipError,
+  ResourceNotFoundError,
+  sessionKeyBelongsToActor,
+  resolveOwnedSessionKey,
+  requireOwnedSessionKey,
+} from "../security/session-ownership.js";
+
 export { ANONYMOUS_ACTOR_ID };

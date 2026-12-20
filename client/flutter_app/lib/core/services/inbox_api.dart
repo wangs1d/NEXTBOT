@@ -166,26 +166,81 @@ class InboxApi {
     String? controlPlaneBase,
     String? localBase,
     http.Client? client,
-  })  : _control = _SingleSourceInboxApi(
+    String? userIdOverride,
+  })  : _sameBackend = _sameBackendDeployment(
+          controlPlaneBase ?? ApiConfig.controlPlaneBase,
+          localBase ?? ApiConfig.httpBase,
+        ),
+        _control = _SingleSourceInboxApi(
           baseUrl: controlPlaneBase ?? ApiConfig.controlPlaneBase,
-          userIdResolver: InstallIdentity.instance.actorId,
+          userIdResolver: userIdOverride != null
+              ? () async => userIdOverride
+              : InstallIdentity.instance.actorId,
           client: client ?? NbClient(),
         ),
         _local = _SingleSourceInboxApi(
           baseUrl: localBase ?? ApiConfig.httpBase,
-          userIdResolver: () async => ApiConfig.effectiveActorId,
+          userIdResolver: userIdOverride != null
+              ? () async => userIdOverride
+              : () async => ApiConfig.effectiveActorId,
           client: client ?? NbClient(),
         );
 
   final _SingleSourceInboxApi _control;
   final _SingleSourceInboxApi _local;
 
+  /// 两个来源是否同一套部署（同机同库）。
+  ///
+  /// 2026-12-19：线上手机端 CONTROL_PLANE_URL=https://login.nextbot.top、
+  /// HTTP_BASE=https://api.nextbot.top，只是同一台服务器的两个域名；此前每个
+  /// 15s tick 都双发两份完全相同的 GET /api/inbox/messages。命中同部署时只打
+  /// 控制面一个源；桌面 BYOK（127.0.0.1 本机 runtime vs 云端控制面）不同主机，
+  /// 继续保持双源合并。
+  final bool _sameBackend;
+
+  static bool _sameBackendDeployment(String a, String b) {
+    final String na = _normalizeBase(a);
+    final String nb = _normalizeBase(b);
+    if (na.isEmpty || nb.isEmpty) return false;
+    if (na == nb) return true;
+    final Uri? ua = Uri.tryParse(na);
+    final Uri? ub = Uri.tryParse(nb);
+    if (ua == null || ub == null) return false;
+    if (ua.host == ub.host) {
+      return ua.scheme == ub.scheme && ua.port == ub.port;
+    }
+    // IP / 单标签主机不做域名归并。
+    if (!ua.host.contains(".") || !ub.host.contains(".")) return false;
+    if (_isIpv4(ua.host) || _isIpv4(ub.host)) return false;
+    return _registrableDomain(ua.host) == _registrableDomain(ub.host);
+  }
+
+  static String _normalizeBase(String raw) {
+    String s = raw.trim().toLowerCase();
+    while (s.endsWith("/")) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
+
+  static bool _isIpv4(String host) {
+    final List<String> parts = host.split(".");
+    if (parts.length != 4) return false;
+    return parts.every((String p) => int.tryParse(p) != null);
+  }
+
+  static String _registrableDomain(String host) {
+    final List<String> parts = host.split(".");
+    if (parts.length <= 2) return parts.join(".");
+    return parts.sublist(parts.length - 2).join(".");
+  }
+
   /// 拉取收件箱（双源合并去重，按时间倒序；返回列表 + 未读数）。
   Future<InboxApiResult<InboxSnapshot>> list({int limit = 100}) async {
     final List<InboxApiResult<List<InboxMessageItem>>> results =
         await Future.wait(<Future<InboxApiResult<List<InboxMessageItem>>>>[
       _control.list(limit: limit),
-      _local.list(limit: limit),
+      if (!_sameBackend) _local.list(limit: limit),
     ]);
 
     final List<String> errors = <String>[];
@@ -219,18 +274,19 @@ class InboxApi {
     final List<InboxApiResult<int>> results =
         await Future.wait(<Future<InboxApiResult<int>>>[
       _control.markRead(ids: ids),
-      _local.markRead(ids: ids),
+      if (!_sameBackend) _local.markRead(ids: ids),
     ]);
     if (results.every((InboxApiResult<int> r) => !r.ok)) {
       return InboxApiResult.failure(results.first.error ?? "操作失败");
     }
-    return InboxApiResult.success(results.fold<int>(
-      0,
-      (int sum, InboxApiResult<int> r) => sum + (r.value ?? 0),
-    ));
+    int total = 0;
+    for (final InboxApiResult<int> r in results) {
+      total += r.value ?? 0;
+    }
+    return InboxApiResult.success(total);
   }
 
-  /// 未读数（角标轮询用）：取合并列表的未读数，避免同源双计。
+  /// 未读数（快照校准用）：取合并列表的未读数，避免同源双计。
   Future<InboxApiResult<int>> unreadCount() async {
     final InboxApiResult<InboxSnapshot> snap = await list(limit: 500);
     if (!snap.ok) {

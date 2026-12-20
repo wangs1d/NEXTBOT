@@ -8,7 +8,8 @@
  *   - 输出按价格升序的分组报价 + 全局最低价
  *
  * 附带能力：
- *   - 降价监控（price watch）：add/remove/list + 后台 tick 定时复查，
+ *   - 降价监控（price watch）：add/remove/list + 后台兜底复查（事件唤醒为主：
+ *     新建/修改监控立即复查；AdaptivePoll 自适应轮询兜底），
  *     到价经 onPriceAlert 回调主动推送（装配层接 ProactivityHub.submitIntent）
  *
  * 安全性：全部只读（搜索/读价），不产生任何订单或支付副作用；
@@ -25,6 +26,7 @@ import { redactCredentials } from "../security/redact.js";
 import type { ToolContext } from "../tools/tool-registry.js";
 import { BROWSER_SESSION_SITES, type BrowserSessionSiteId } from "./browser-session-sites.js";
 import { getLoginWaitMs } from "./browser-runtime/human-gate.js";
+import { AdaptivePoll } from "./adaptive-poll.js";
 import { listDefaultComparePlatforms, listLoginRequiredL1Platforms } from "./shopping-platforms/index.js";
 import type { ShoppingOrderService } from "./shopping-order-service.js";
 import type { ProductSummary } from "./shopping-platforms/index.js";
@@ -481,7 +483,8 @@ export class ShoppingCompareService {
   private onCompareResult: ShoppingCompareServiceDeps["onCompareResult"];
   private onLoginAutoReady: ShoppingCompareServiceDeps["onLoginAutoReady"];
   private loaded = false;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  /** 降价监控兜底轮询（事件唤醒为主 + 空转指数退避；见 adaptive-poll.ts） */
+  private watchPoller: AdaptivePoll | null = null;
   private loginWatchTimer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   /** 已自动续跑过的待登录会话 id（去重：一轮只自动交付一次） */
@@ -584,6 +587,8 @@ export class ShoppingCompareService {
       this.watches.set(watch.id, watch);
     }
     this.persistWatches();
+    // 事件唤醒：新建/修改监控 → 立即复查，不再等 60min 兜底 tick 才做首查
+    this.wakePriceWatchCheck();
     return this.listWatches(actorId);
   }
 
@@ -1837,12 +1842,20 @@ export class ShoppingCompareService {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.timer = setInterval(() => {
-      void this.checkAllWatches().catch((err) => {
+    const capMs = Math.max(
+      this.watchTickMs * 2,
+      readEnvInt("PRICE_WATCH_BACKOFF_CAP_MS", 6 * 60 * 60 * 1000),
+    );
+    this.watchPoller = new AdaptivePoll({
+      name: "price-watch",
+      baseIntervalMs: this.watchTickMs,
+      capMs,
+      run: async () => (await this.checkAllWatches()) > 0,
+      onError: (err) => {
         console.log(`[ShoppingCompare] 监控 tick 失败（忽略）: ${err}`);
-      });
-    }, this.watchTickMs);
-    this.timer.unref?.();
+      },
+    });
+    this.watchPoller.start();
     // 登录自动检测（2026-11-21）：短周期 tick，独立定时器（降价监控是 60min）。
     if (LOGIN_AUTO_POLL_MS > 0) {
       this.loginWatchTimer = setInterval(() => {
@@ -1852,19 +1865,25 @@ export class ShoppingCompareService {
       }, LOGIN_AUTO_POLL_MS);
       this.loginWatchTimer.unref?.();
     }
-    console.log(`[ShoppingCompare] 降价监控已启动（tick=${Math.round(this.watchTickMs / 60000)}min，监控数=${this.watches.size}）；登录自动检测=${LOGIN_AUTO_POLL_MS > 0 ? `${LOGIN_AUTO_POLL_MS}ms` : "off"}`);
+    console.log(`[ShoppingCompare] 降价监控已启动（事件唤醒 + 兜底轮询 base=${Math.round(this.watchTickMs / 60000)}min cap=${Math.round(capMs / 60000)}min，监控数=${this.watches.size}）；登录自动检测=${LOGIN_AUTO_POLL_MS > 0 ? `${LOGIN_AUTO_POLL_MS}ms` : "off"}`);
   }
 
   stop(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.watchPoller?.stop();
+    this.watchPoller = null;
     if (this.loginWatchTimer) {
       clearInterval(this.loginWatchTimer);
       this.loginWatchTimer = null;
     }
     this.started = false;
+  }
+
+  /**
+   * 事件唤醒（hook）：新建/修改降价监控、外部价格变化事件提示 → 立即复查，
+   * 不等兜底退避走完。未启动（测试/未装配）时 no-op。
+   */
+  wakePriceWatchCheck(): void {
+    this.watchPoller?.wake();
   }
 
   /** 一轮全量监控检查（逐条串行，避免同时起多个浏览器）。返回触发提醒条数。 */

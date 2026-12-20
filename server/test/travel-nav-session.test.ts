@@ -136,13 +136,36 @@ test("session: startIndex clamped into range", () => {
   assert.equal(s.curIdx, STOPS.length - 1);
 });
 
-test("nav routes: create → arrive → restore → depart → end over HTTP", async () => {
+/**
+ * 路由级用例的 app：挂周界裁决身份（账号隔离 2026-12-17 后 nav 路由只认本人行程），
+ * 行程先经 POST /travel-plans 落到本人名下，再用返回的 id 建导航会话。
+ */
+const TEST_ACTOR = "nav-test@example.com";
+function makeNavApp() {
   const app = Fastify();
+  app.addHook("onRequest", async (request) => {
+    (request as unknown as { accessIdentity: unknown }).accessIdentity = {
+      actorId: TEST_ACTOR,
+      source: "token",
+      placeholder: false,
+    };
+  });
   registerTravelMapRoutes(app);
+  return app;
+}
+async function seedPlan(app: ReturnType<typeof Fastify>): Promise<string> {
+  const r = await app.inject({ method: "POST", url: "/travel-plans", payload: { days: [] } });
+  assert.equal(r.statusCode, 200);
+  return (r.json() as { id: string }).id;
+}
+
+test("nav routes: create → arrive → restore → depart → end over HTTP", async () => {
+  const app = makeNavApp();
+  const planId = await seedPlan(app);
   const created = await app.inject({
     method: "POST",
     url: "/travel-map/nav/session",
-    payload: { planId: "plan-9", stops: STOPS, startIndex: 0, mode: "walking" },
+    payload: { planId, stops: STOPS, startIndex: 0, mode: "walking" },
   });
   assert.equal(created.statusCode, 200);
   const body = created.json();
@@ -152,21 +175,21 @@ test("nav routes: create → arrive → restore → depart → end over HTTP", a
   const arrived = await app.inject({
     method: "POST",
     url: "/travel-map/nav/arrive",
-    payload: { planId: "plan-9" },
+    payload: { planId },
   });
   assert.equal(arrived.json().phase, "stay");
 
   // 页面从高德网页返回重载后按 planId 恢复
   const restored = await app.inject({
     method: "GET",
-    url: "/travel-map/nav/session?planId=plan-9",
+    url: `/travel-map/nav/session?planId=${planId}`,
   });
   assert.equal(restored.json().session.phase, "stay");
 
   const departed = await app.inject({
     method: "POST",
     url: "/travel-map/nav/depart",
-    payload: { planId: "plan-9" },
+    payload: { planId },
   });
   assert.equal(departed.json().phase, "going");
   assert.equal(departed.json().legIndex, 2);
@@ -174,14 +197,28 @@ test("nav routes: create → arrive → restore → depart → end over HTTP", a
   const ended = await app.inject({
     method: "POST",
     url: "/travel-map/nav/end",
-    payload: { planId: "plan-9" },
+    payload: { planId },
   });
   assert.equal(ended.json().phase, "done");
   const gone = await app.inject({
     method: "GET",
-    url: "/travel-map/nav/session?planId=plan-9",
+    url: `/travel-map/nav/session?planId=${planId}`,
   });
   assert.equal(gone.json().session, null);
+
+  // 账号隔离：别人的 planId 一律 404，哪怕会话确实存在
+  const other = Fastify();
+  other.addHook("onRequest", async (request) => {
+    (request as unknown as { accessIdentity: unknown }).accessIdentity = {
+      actorId: "someone-else@example.com",
+      source: "token",
+      placeholder: false,
+    };
+  });
+  registerTravelMapRoutes(other);
+  const foreign = await other.inject({ method: "GET", url: `/travel-map/nav/session?planId=${planId}` });
+  assert.equal(foreign.statusCode, 404);
+  await other.close();
   await app.close();
 });
 
@@ -225,19 +262,19 @@ test("session: create on a fresh process keeps other persisted sessions", () => 
 });
 
 test("nav routes: auto-arrive is rejected when the fix is far from the current stop", async () => {
-  const app = Fastify();
-  registerTravelMapRoutes(app);
+  const app = makeNavApp();
+  const planId = await seedPlan(app);
   await app.inject({
     method: "POST",
     url: "/travel-map/nav/session",
-    payload: { planId: "plan-gps-1", stops: STOPS, startIndex: 1, mode: "driving" },
+    payload: { planId, stops: STOPS, startIndex: 1, mode: "driving" },
   });
   // 人还在几公里外（客户端自报「已到达」）：服务端必须拒掉，不能收尾
   const far = await app.inject({
     method: "POST",
     url: "/travel-map/nav/end",
     payload: {
-      planId: "plan-gps-1",
+      planId,
       reason: "arrive",
       fix: { lat: 25.063, lng: 104.891, acc: 8, distM: 5, remainingM: 0 },
     },
@@ -246,7 +283,7 @@ test("nav routes: auto-arrive is rejected when the fix is far from the current s
   assert.equal(far.json().error, "not arrived yet");
   const still = await app.inject({
     method: "GET",
-    url: "/travel-map/nav/session?planId=plan-gps-1",
+    url: `/travel-map/nav/session?planId=${planId}`,
   });
   assert.equal(still.json().session.phase, "going");   // 误判不能动会话
 
@@ -255,7 +292,7 @@ test("nav routes: auto-arrive is rejected when the fix is far from the current s
     method: "POST",
     url: "/travel-map/nav/end",
     payload: {
-      planId: "plan-gps-1",
+      planId,
       reason: "arrive",
       fix: { lat: STOPS[1]!.lat, lng: STOPS[1]!.lng, acc: 8, distM: 5, remainingM: 0 },
     },
@@ -265,20 +302,27 @@ test("nav routes: auto-arrive is rejected when the fix is far from the current s
   await app.close();
 });
 
-test("nav routes: unknown action → 404; invalid stops → 400", async () => {
-  const app = Fastify();
-  registerTravelMapRoutes(app);
+test("nav routes: unknown action → 404; invalid stops → 400; foreign plan → 404", async () => {
+  const app = makeNavApp();
+  const planId = await seedPlan(app);
   const bad = await app.inject({
     method: "POST",
     url: "/travel-map/nav/nope",
-    payload: { planId: "p" },
+    payload: { planId },
   });
   assert.equal(bad.statusCode, 404);
   const invalid = await app.inject({
     method: "POST",
     url: "/travel-map/nav/session",
-    payload: { planId: "p", stops: [] },
+    payload: { planId, stops: [] },
   });
   assert.equal(invalid.statusCode, 400);
+  // 不存在的 / 不属于本人的 planId：不是 400（缺参），而是 404（不泄露存在性）
+  const foreign = await app.inject({
+    method: "POST",
+    url: "/travel-map/nav/session",
+    payload: { planId: "plan-not-mine", stops: STOPS },
+  });
+  assert.equal(foreign.statusCode, 404);
   await app.close();
 });

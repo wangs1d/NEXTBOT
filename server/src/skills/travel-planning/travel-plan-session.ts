@@ -1681,6 +1681,8 @@ async function buildGuideCandidates(
       session.aiPlan = await lookupAiTravelAdvice(
         `帮我做一份旅游方案：${composePlanningInput(session)}。` +
           `目的地是${session.destination}，请分别给出景点、酒店、航班的候选，每个附一句推荐理由。`,
+        undefined,
+        { actorId: session.actorId },
       );
     }
     const g = await service.buildDestinationGuide(session.destination, 6, {
@@ -2120,6 +2122,8 @@ async function startPlanTurn(
     session.aiPlan = await lookupAiTravelAdvice(
       `帮我做一份${city}的旅游方案：${composePlanningInput(session)}。` +
         `请按景点、酒店、航班分段给建议，每个都写一句推荐理由。`,
+      undefined,
+      { actorId: session.actorId },
     );
   }
   const hotText = composePlanViewsText(await hotPromise, session.aiPlan);
@@ -2872,7 +2876,7 @@ async function directAiTurn(
   if (!stage) {
     // 太短补一层壳只是为了满足 ai-search 的最小 query 长度，不改语义。
     const query = raw.length >= 6 ? raw : `帮我规划${raw}的旅游方案`;
-    const plan = await lookupAiTravelAdvice(query);
+    const plan = await lookupAiTravelAdvice(query, undefined, { actorId: session.actorId });
     const md = plan ? sanitizeAiMarkdown(plan.markdown) : "";
     if (!md) {
       // 诚实失败：取不到就是取不到，不编方案、不出卡、不留假条目。

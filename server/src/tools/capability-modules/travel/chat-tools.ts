@@ -43,9 +43,32 @@ export const TRAVEL_ACTIONS = [
 
 export type TravelAction = (typeof TRAVEL_ACTIONS)[number];
 
+/**
+ * action → 实际执行的 travel.* Skill / 子工具名。
+ *
+ * 与 handlers.ts mapActionInput 的 skill 字段同源（该处逐 case 引用本表，禁止另写字面量）：
+ * 模型侧只暴露复合工具 `travel`，但 forcedSkills / 卡面按钮仍传 `travel.plan-itinerary`
+ * 这类细分名——反查宿主复合工具靠的就是这张表。
+ */
+export const TRAVEL_ACTION_SKILLS: Readonly<Record<TravelAction, string>> = {
+  plan: "travel.plan-itinerary",
+  route: "travel.compute-route",
+  depart: "travel.departure-advice",
+  navigate: TRAVEL_NAVIGATE_TOOL_NAME,
+  poi: "travel.search-poi",
+  destination: "travel.destination-info",
+  itinerary: "travel.get-itinerary",
+  edit: "travel.edit-itinerary",
+  approve: "travel.approve-plan",
+  pickup: "travel.pickup-answer",
+  ticket: "travel.parse-ticket",
+  tickets: "travel.list-tickets",
+  packing: "travel.packing-list",
+};
+
 const TRAVEL_ACTION_DOC =
   "【action 与参数】" +
-  "plan=做行程规划（必填 text=用户原话，如「去成都玩5天喜欢美食」；可 destination/days/date=出发日/origin/preferences/options.party/wishlist/stayWishlist/region）；" +
+  "plan=整段行程/攻略/自由行首选：一步出完整方案（必填 text=用户原话；内部已含景点/住宿/交通建议与真实链接，不要先调用搜索或比价工具凑素材；可 destination/days/date=出发日/origin/preferences/options.party/wishlist/stayWishlist/region）；" +
   "route=两点距离与耗时（必填 to；可 from，from 省略=用户当前定位；mode=auto/walking/driving）；" +
   "depart=出发时间建议（必填 to；可 from/date=期望到达时间 YYYY-MM-DD HH:mm 或 HH:mm/mode）；" +
   "navigate=开始导航（必填 to；可 from/mode=driving/walking）；" +
@@ -65,7 +88,7 @@ export const TRAVEL_CHAT_TOOLS: ChatCompletionTool[] = [
     function: {
       name: TRAVEL_TOOL_NAME,
       description:
-        "出行/旅游统一入口（一个工具覆盖规划、路程、出发时刻、导航、目的地信息、票夹）。" +
+        "出行/旅游统一入口：整段行程/攻略/自由行直接 action=plan 一步出方案，text 传用户原话，信息不全别先追问也别并行搜/比价（自带景点住宿交通建议与链接）；也覆盖路程、出发时刻、导航、目的地信息、票夹。" +
         "凡是「去哪玩怎么安排」「X到Y多远/多久」「几点出门」「导航过去」「那边有什么好玩的/景点」「那边天气带什么」「我的机票行程」「把这张火车票记下」都用本工具，按 action 选动作。" +
         "地点/距离/耗时/路线必须走本工具取真实数据（高德实况路网），**禁止用网页搜索估距离或凭印象报公里数**。" +
         TRAVEL_ACTION_DOC +

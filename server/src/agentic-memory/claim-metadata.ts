@@ -18,6 +18,13 @@ export interface ClaimMetadata {
   scope?: string;
   usagePolicy?: "background" | "only_when_asked";
   changeKind?: "update" | "correction";
+  /** 用户固定（Memory Center「固定」）：自动学习不得覆盖，只有用户本人可改写。 */
+  pinned?: boolean;
+  pinnedAt?: string;
+  /** 用户「暂不使用」：软抑制，源证据保留。 */
+  suppressed?: boolean;
+  /** 用户本人确认（确认 / 改成）时的标记。 */
+  userConfirmedAt?: string;
 }
 
 export interface EvidenceSource {

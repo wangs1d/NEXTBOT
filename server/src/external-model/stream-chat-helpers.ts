@@ -82,6 +82,12 @@ export type StreamConsumeOptions = {
   /** 标识 model，方便日志排错 */
   model?: string;
   /**
+   * 本轮实际暴露给模型的工具名（API 名/注册名均可）。用于：
+   *  - 方括号伪调用头部识别（单单词工具名如 `phone` 也能命中）；
+   *  - 把 `voice.send_message` / `voice-send-message` 等变体归一成暴露名。
+   */
+  knownToolNames?: Iterable<string>;
+  /**
    * 两个 chunk 之间的最大空闲时间（毫秒）。超过则中断流并抛出 `StreamIdleTimeoutError`。
    * 默认从环境变量 `STREAM_IDLE_TIMEOUT_MS` 读取，未设则 30000ms。
    * 设为 0 可禁用。
@@ -386,6 +392,273 @@ export function extractTextualToolCalls(content: string): NormalToolCall[] {
   return calls;
 }
 
+/* -- 方括号键值形态（2026-12-18 根修） --
+ *
+ * 事故原文：DeepSeek flash 在带工具请求里仍把调用写成正文
+ *   `[voice_send_message]\ntext: ...`
+ * 它既不是 JSON 也不是 XML：工具名用 API 侧下划线形态，参数用 `key: value`
+ * 逐行写法。旧解析器只认 DSML/XML/JSON 容器，这段伪调用被当普通文本推送并
+ * 写入历史（随后几轮模型照抄上一轮格式，形成自污染）。
+ *
+ * 识别规则（严格限制误伤）：
+ *   1. 头部独占一行：`[小写工具名]`（ASCII 字母/数字/下划线/点/连字符）；
+ *   2. 紧随至少一行 `key: value`（key 小写开头，避免歌词/正文里的「Verse:」被吞）
+ *      或一个 JSON 对象；
+ *   3. 块在空行 / 下一个方括号头部 / 文本末尾结束。
+ */
+
+/** 文本工具调用解析的可选上下文：当前轮实际暴露给模型的工具名（API 名/注册名）。 */
+export type TextualToolParseOptions = {
+  knownToolNames?: Iterable<string>;
+};
+
+const BRACKET_TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+/** 方括号头部（ASCII `[]` 与全角 `【】` 兼容），rest 为同一行头部之后的载荷。 */
+const BRACKET_HEADER_LINE_RE =
+  /^[ \t]*[\[【]\s*([A-Za-z][A-Za-z0-9_.-]*)\s*[\]】][ \t]*(.*)$/;
+/** 键值参数行：`key: value` / `key：value` / `key=value`，兼容带引号的 key。 */
+const BRACKET_TOOL_KEY_RE =
+  /^[ \t]*(?:["']([A-Za-z_][A-Za-z0-9_-]*)["']|([a-z_][A-Za-z0-9_-]*))[ \t]*[:：=][ \t]*(.*)$/;
+
+type ToolAliasIndex = {
+  exact: Map<string, string>;
+  canonical: Map<string, string>;
+};
+
+type BracketToolBlock = {
+  start: number;
+  end: number;
+  name: string;
+  args: Record<string, unknown> | null;
+};
+
+function canonicalToolLookupKey(name: string): string {
+  return name.trim().toLowerCase().replace(/[._-]+/g, "_");
+}
+
+function buildToolAliasIndex(options?: TextualToolParseOptions): ToolAliasIndex {
+  const exact = new Map<string, string>();
+  const canonical = new Map<string, string>();
+  if (!options?.knownToolNames) return { exact, canonical };
+  for (const raw of options.knownToolNames) {
+    if (typeof raw !== "string") continue;
+    const name = raw.trim();
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    if (!exact.has(lower)) exact.set(lower, name);
+    const canon = canonicalToolLookupKey(name);
+    if (canon && !canonical.has(canon)) canonical.set(canon, name);
+  }
+  return { exact, canonical };
+}
+
+function lookupKnownToolAlias(raw: string, aliases: ToolAliasIndex): string | null {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  return (
+    aliases.exact.get(lower) ??
+    aliases.canonical.get(canonicalToolLookupKey(raw)) ??
+    null
+  );
+}
+
+/**
+ * 工具名样式判定：已知工具名一律接受；未知名要求带 `_` 或 `.` 且首字母大小写
+ * 不限（`voice_send_message` / `voice.send_message`）。`[warning]`、`[Chorus]`
+ * 这类单单词正文标签不会命中，避免误伤普通文本。
+ */
+function isToolishBracketName(name: string, aliases: ToolAliasIndex): boolean {
+  if (!BRACKET_TOOL_NAME_RE.test(name)) return false;
+  if (lookupKnownToolAlias(name, aliases)) return true;
+  return /^[A-Za-z][A-Za-z0-9]*[_.][A-Za-z0-9_.-]*$/.test(name);
+}
+
+type BracketHeaderLine = { name: string; rest: string };
+
+function parseRawBracketHeaderLine(line: string): BracketHeaderLine | null {
+  const m = BRACKET_HEADER_LINE_RE.exec(line.replace(/\r$/, ""));
+  if (!m) return null;
+  const name = m[1] ?? "";
+  if (!BRACKET_TOOL_NAME_RE.test(name)) return null;
+  return { name, rest: m[2] ?? "" };
+}
+
+function looksLikeBracketPayloadStart(text: string): boolean {
+  const t = text.trimStart();
+  if (!t) return false;
+  return t.startsWith("{") || BRACKET_TOOL_KEY_RE.test(t);
+}
+
+function parseBracketHeaderLine(
+  line: string,
+  aliases: ToolAliasIndex,
+): BracketHeaderLine | null {
+  const header = parseRawBracketHeaderLine(line);
+  if (!header) return null;
+  return isToolishBracketName(header.name, aliases) ? header : null;
+}
+
+function parseBracketJsonObject(raw: string): Record<string, unknown> | null {
+  let text = raw.trim();
+  if (!text.startsWith("{")) return null;
+  // 容忍模型把 JSON 包在 ```json 代码围栏里
+  text = text
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // 半截/非法 JSON：交给调用方按协议残渣处理
+  }
+  return null;
+}
+
+function parseBracketKeyValueBody(bodyLines: string[]): Record<string, unknown> | null {
+  if (bodyLines.length === 0) return null;
+  const parsed: Record<string, unknown> = {};
+  let currentKey: string | null = null;
+  let currentVal = "";
+  let ok = true;
+  const flush = () => {
+    if (currentKey !== null) parsed[currentKey] = coerceTextualParamValue(currentVal);
+  };
+  for (const rawLine of bodyLines) {
+    const line = rawLine.replace(/\r$/, "");
+    const m = BRACKET_TOOL_KEY_RE.exec(line);
+    if (m) {
+      flush();
+      currentKey = m[1] ?? m[2] ?? "";
+      currentVal = m[3] ?? "";
+    } else if (currentKey !== null) {
+      // `text:` 允许多行：非 key 行按换行续接到上一个参数
+      currentVal += `\n${line}`;
+    } else {
+      ok = false;
+      break;
+    }
+  }
+  flush();
+  if (!ok || currentKey === null || Object.keys(parsed).length === 0) return null;
+  return parsed;
+}
+
+/**
+ * 解析正文中的方括号伪工具调用块（含无参数残块，供正文剥离使用）。
+ * 识别条件：行首 `[tool_name]` / `【tool_name】`，工具名命中文具判定；块体
+ * 支持 `key: value`、全角冒号、`key=value`、多行值、同一行载荷与 JSON。
+ */
+function parseBracketToolBlocks(
+  content: string,
+  options?: TextualToolParseOptions,
+): BracketToolBlock[] {
+  if (!content || !/[\[【]/.test(content)) return [];
+  const aliases = buildToolAliasIndex(options);
+  const lines = content.split("\n");
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+  const blocks: BracketToolBlock[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const rawHeader = parseRawBracketHeaderLine(lines[i] ?? "");
+    if (!rawHeader) continue;
+    const { name, rest } = rawHeader;
+    const toolish = isToolishBracketName(name, aliases);
+    const inlineRest = rest.trim();
+    // 单单词普通标签（[Chorus] 等）只有当同行或块体确实像参数载荷时才升级为协议块
+    if (!toolish && inlineRest && !looksLikeBracketPayloadStart(rest)) {
+      // 下一行若像 key:value / JSON 仍按单单词工具调用识别
+      const nextLine = lines[i + 1] ?? "";
+      if (!nextLine.trim() || !looksLikeBracketPayloadStart(nextLine)) continue;
+    }
+    const canonicalName = lookupKnownToolAlias(name, aliases) ?? name.trim();
+    const bodyLines: string[] = [];
+    if (inlineRest) bodyLines.push(rest);
+    const isBoundary = (idx: number): boolean => {
+      const raw = parseRawBracketHeaderLine(lines[idx] ?? "");
+      if (!raw) return false;
+      if (isToolishBracketName(raw.name, aliases)) return true;
+      if (raw.rest.trim()) return looksLikeBracketPayloadStart(raw.rest);
+      const next = lines[idx + 1] ?? "";
+      return Boolean(next.trim()) && looksLikeBracketPayloadStart(next);
+    };
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      const line = lines[j] ?? "";
+      if (!line.trim()) break;
+      if (isBoundary(j)) break;
+      bodyLines.push(line);
+    }
+    const endLine = j - 1;
+    const lastLine = lines[endLine] ?? "";
+    let consumed = false;
+    if (bodyLines.length > 0) {
+      const rawBody = bodyLines.join("\n");
+      const trimmedBody = rawBody.trim();
+      let args = parseBracketJsonObject(rawBody);
+      if (!args) args = parseBracketKeyValueBody(bodyLines);
+      const payloadLike =
+        trimmedBody.startsWith("{") || bodyLines.some((l) => BRACKET_TOOL_KEY_RE.test(l));
+      if (toolish || args || payloadLike) {
+        blocks.push({
+          start: starts[i]!,
+          end: starts[endLine]! + lastLine.length,
+          name: canonicalName,
+          args: args && Object.keys(args).length > 0 ? args : null,
+        });
+        consumed = true;
+      }
+    }
+    if (consumed && endLine > i) i = endLine;
+  }
+  return blocks;
+}
+
+/** 提取正文里的方括号键值工具调用（如 `[voice_send_message]\ntext: ...`）。 */
+export function extractBracketToolCalls(
+  content: string,
+  options?: TextualToolParseOptions,
+): NormalToolCall[] {
+  return parseBracketToolBlocks(content, options)
+    .filter((block) => block.args !== null)
+    .map((block, index) => ({
+      index,
+      id: `bracket_call_${Date.now().toString(36)}_${index}`,
+      name: block.name,
+      argumentsChunk: JSON.stringify(block.args),
+    }));
+}
+
+/** 从可见正文剥掉方括号伪工具调用块；孤立/截断的头部残渣也不透出。 */
+export function stripBracketToolCallMarkup(
+  content: string,
+  options?: TextualToolParseOptions,
+): string {
+  if (!content || !/[\[【]/.test(content)) return content;
+  let cleaned = content;
+  const blocks = parseBracketToolBlocks(cleaned, options);
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i]!;
+    let end = block.end;
+    if (cleaned[end] === "\r") end += 1;
+    if (cleaned[end] === "\n") end += 1;
+    cleaned = cleaned.slice(0, block.start) + cleaned.slice(end);
+  }
+  // 其余孤立方括号工具头（流截断 / 无参数残块）逐行剥离
+  const aliases = buildToolAliasIndex(options);
+  const kept = cleaned.split("\n").filter((line) => {
+    const header = parseBracketHeaderLine(line, aliases);
+    return !(header && !header.rest.trim());
+  });
+  return kept.join("\n");
+}
+
 /* -- 结构启发式兜底（未注册格式的最后一道网） -- */
 
 /** 启发式快速判定：content 含工具词根标签候选才进结构扫描。 */
@@ -480,10 +753,14 @@ export function extractHeuristicToolCalls(content: string): NormalToolCall[] {
  * （启发式与注册引擎命中的同一调用只保留首个）。consumeNormalizedStream 一律
  * 走这里——新厂商格式未注册时也能被提取升级到任务面。
  */
-export function extractAllTextualToolCalls(content: string): NormalToolCall[] {
+export function extractAllTextualToolCalls(
+  content: string,
+  options?: TextualToolParseOptions,
+): NormalToolCall[] {
   const merged = [
     ...extractDsmlToolCalls(content),
     ...extractTextualToolCalls(content),
+    ...extractBracketToolCalls(content, options),
     ...extractHeuristicToolCalls(content),
   ];
   if (merged.length <= 1) return merged;
@@ -579,6 +856,11 @@ export async function consumeNormalizedStream(
   // 收不回已展示的内容）。现在 think 剥离后的文本再过一道跨 chunk 的 DSML 守卫：
   // 协议标记及其内部内容绝不发射，正文照常透传；流末再从 rawContent 提取工具调用。
   const dsmlSanitizer = createStreamDsmlSanitizer();
+  // 方括号键值伪工具调用（[voice_send_message]\ntext: …）的跨 chunk 守卫：
+  // 头部+首行参数确认前扣住、确认后吞整块，流末提取仍从 rawContent 做。
+  const bracketSanitizer = createStreamBracketToolCallSanitizer({
+    knownToolNames: options.knownToolNames,
+  });
 
   const idleMs = resolveIdleTimeoutMs(options.idleTimeoutMs);
   const useIdleGuard = idleMs > 0;
@@ -627,7 +909,8 @@ export async function consumeNormalizedStream(
         const visibleDelta = thinkSanitizer.feed(chunk.content);
         if (visibleDelta) {
           rawContent += visibleDelta;
-          const emitDelta = dsmlSanitizer.feed(visibleDelta);
+          const dsmlDelta = dsmlSanitizer.feed(visibleDelta);
+          const emitDelta = dsmlDelta ? bracketSanitizer.feed(dsmlDelta) : "";
           if (emitDelta) {
             content += emitDelta;
             options.onContentDelta?.(emitDelta);
@@ -678,16 +961,20 @@ export async function consumeNormalizedStream(
   const thinkTail = thinkSanitizer.flush();
   if (thinkTail) {
     rawContent += thinkTail;
-    const thinkTailOut = dsmlSanitizer.feed(thinkTail);
+    const thinkDsmlOut = dsmlSanitizer.feed(thinkTail);
+    const thinkTailOut = thinkDsmlOut ? bracketSanitizer.feed(thinkDsmlOut) : "";
     if (thinkTailOut) {
       content += thinkTailOut;
       options.onContentDelta?.(thinkTailOut);
     }
   }
   const dsmlTail = dsmlSanitizer.flush();
-  if (dsmlTail) {
-    content += dsmlTail;
-    options.onContentDelta?.(dsmlTail);
+  const fromDsmlTail = dsmlTail ? bracketSanitizer.feed(dsmlTail) : "";
+  const bracketTail = bracketSanitizer.flush();
+  const tailOut = fromDsmlTail + bracketTail;
+  if (tailOut) {
+    content += tailOut;
+    options.onContentDelta?.(tailOut);
   }
 
   let toolCalls: NormalToolCall[] = [...toolAccByIndex.entries()]
@@ -698,19 +985,25 @@ export async function consumeNormalizedStream(
   // 2026-10-08 根因化：统一入口 = DSML（Kimi）+ 注册格式（声明式注册表派生）
   // + 结构启发式（未注册格式兜底）。任何厂商在无工具轮把调用写进 content，
   // 都能被提取升级到任务面执行 / 正文流末剥离——换模型不再需要人工适配。
-  const extractedCalls = extractAllTextualToolCalls(rawContent);
+  const extractedCalls = extractAllTextualToolCalls(rawContent, {
+    knownToolNames: options.knownToolNames,
+  });
   if (extractedCalls.length > 0) {
     const offset = toolCalls.length;
     toolCalls = toolCalls.concat(
       extractedCalls.map((call, i) => ({ ...call, index: offset + i })),
     );
+    console.warn(
+      `[stream-chat] recovered ${extractedCalls.length} textual tool call(s) ` +
+        `from content: ${extractedCalls.map((c) => c.name ?? "?").join(", ")}`,
+    );
     // content 已被守卫剥掉协议原文，strip 通常在此为 no-op（防守卫旁路的兜底）。
     // 但 no-op 不带 trim——历史行为里「有协议块的正文」会经 strip 收尾 trim，
     // 这里补 .trim() 保持契约（协议块被剥后正文不应残留尾随空行）。
-    content = stripDsmlToolCallMarkup(content).trim();
+    content = stripDsmlToolCallMarkup(content, { knownToolNames: options.knownToolNames }).trim();
     finishReason = "tool_calls";
   } else {
-    content = stripDsmlToolCallMarkup(content);
+    content = stripDsmlToolCallMarkup(content, { knownToolNames: options.knownToolNames });
   }
   if (toolCalls.length > 0) {
     options.onToolCallsComplete?.(toolCalls);
@@ -1032,6 +1325,177 @@ function evaluateProbation(seg: string, tagName: string): ProbationVerdict {
   return "release";
 }
 
+function isBracketLineInProgress(buf: string, aliases: ToolAliasIndex): boolean {
+  const t = buf.trimStart();
+  if (!t || (t[0] !== "[" && t[0] !== "【")) return false;
+  if (t.length > 120) return false;
+  const close = t[0] === "[" ? "]" : "】";
+  const closeIdx = t.indexOf(close);
+  if (closeIdx >= 0) {
+    const raw = parseRawBracketHeaderLine(t);
+    if (!raw) return false;
+    if (isToolishBracketName(raw.name, aliases)) return true;
+    if (looksLikeBracketPayloadStart(raw.rest)) return true;
+    return !raw.rest.trim();
+  }
+  const inner = t.slice(1);
+  return inner.length === 0 || /^[A-Za-z][A-Za-z0-9_.-]*$/.test(inner);
+}
+
+function isBracketProtocolResidueTail(tail: string, aliases: ToolAliasIndex): boolean {
+  const t = tail.trimStart();
+  if (!t || (t[0] !== "[" && t[0] !== "【")) return false;
+  const raw = parseRawBracketHeaderLine(t);
+  if (raw) {
+    if (isToolishBracketName(raw.name, aliases)) return true;
+    return looksLikeBracketPayloadStart(raw.rest);
+  }
+  const close = t[0] === "[" ? "]" : "】";
+  if (t.indexOf(close) >= 0) return false;
+  const inner = t.slice(1).trim();
+  if (!inner) return true;
+  if (!/^[A-Za-z][A-Za-z0-9_.-]*$/.test(inner)) return false;
+  // 半截头部：含命名分隔符或全小写工具名样式才丢，避免误丢 `[Chorus` 类正文
+  return /[_.-]/.test(inner) || inner === inner.toLowerCase();
+}
+
+/**
+ * 方括号键值伪工具调用的流式守卫（2026-12-18 根修；2026-12-18 通用化加固）。
+ *
+ * 与 DSML 守卫同款「从源头不发射」：
+ *  - 行首出现工具样式的方括号头（`[voice_send_message]` / `【voice.send_message】`，
+ *    ASCII/全角括号、带 `_`/`.` 或命中当前暴露工具名）→ 立即扣住整行与后续块体，
+ *    不论块体是 `key: value`、JSON 还是换行文本，整块吞掉直到空行/下一个头部；
+ *  - 普通正文里的 `[warning]`、`[Chorus]` 等单单词标签不命中，原样放行；
+ *  - 同一行载荷（`[voice_send_message] text: ...` / JSON）同样被扣住；
+ *  - 流末截断的头部/块体残渣在 flush 丢弃；提取仍从 rawContent 做，执行不受影响。
+ */
+export function createStreamBracketToolCallSanitizer(
+  options: TextualToolParseOptions = {},
+) {
+  const aliases = buildToolAliasIndex(options);
+  let buf = "";
+  let state: "normal" | "afterHeader" | "inBlock" | "probeHeader" = "normal";
+  let heldLine = "";
+
+  function processLine(line: string, hasNewline: boolean): string {
+    const eol = hasNewline ? "\n" : "";
+    if (state === "normal") {
+      const raw = parseRawBracketHeaderLine(line);
+      if (raw) {
+        const restTrim = raw.rest.trim();
+        if (isToolishBracketName(raw.name, aliases)) {
+          state = restTrim ? "inBlock" : "afterHeader";
+          return "";
+        }
+        // 单单词/普通方括号标签：同行已有参数载荷证据 → 直接按协议块吞
+        if (looksLikeBracketPayloadStart(raw.rest)) {
+          state = "inBlock";
+          return "";
+        }
+        // 独立一行的标签：留观下一行是否 key:value / JSON（如 `[phone]\ntext: …`）
+        if (!restTrim) {
+          heldLine = line;
+          state = "probeHeader";
+          return "";
+        }
+        // 行内带普通正文（[warning] 以下…）：按正文放行
+        return line + eol;
+      }
+      return line + eol;
+    }
+    if (state === "probeHeader") {
+      if (!line.trim()) {
+        state = "normal";
+        const released = heldLine + "\n" + line + eol;
+        heldLine = "";
+        return released;
+      }
+      if (looksLikeBracketPayloadStart(line)) {
+        state = "inBlock";
+        heldLine = "";
+        return "";
+      }
+      // 下一行不是参数载荷：证伪，原样放行留观头部并重新按普通行处理
+      const released = heldLine + "\n";
+      heldLine = "";
+      state = "normal";
+      return released + processLine(line, hasNewline);
+    }
+    // afterHeader / inBlock：工具样式头部后的整块内容都是协议体（kv/JSON/纯文本）
+    if (!line.trim()) {
+      state = "normal";
+      return "";
+    }
+    if (state === "afterHeader") {
+      const header = parseBracketHeaderLine(line, aliases);
+      if (header) {
+        state = header.rest.trim() ? "inBlock" : "afterHeader";
+        return "";
+      }
+      state = "inBlock";
+      return "";
+    }
+    const header = parseBracketHeaderLine(line, aliases);
+    if (header) {
+      state = header.rest.trim() ? "inBlock" : "afterHeader";
+    }
+    return "";
+  }
+
+  function drain(flush: boolean): string {
+    let out = "";
+    while (true) {
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        out += processLine(line, true);
+        continue;
+      }
+      if (!flush) {
+        if (state === "normal") {
+          if (isBracketLineInProgress(buf, aliases)) return out;
+          out += buf;
+          buf = "";
+        }
+        return out;
+      }
+      if (state === "normal") {
+        if (buf.length > 0) {
+          const tail = buf;
+          buf = "";
+          if (!isBracketProtocolResidueTail(tail, aliases)) out += tail;
+        }
+      } else if (state === "probeHeader") {
+        const tail = buf;
+        buf = "";
+        if (tail.length > 0 && looksLikeBracketPayloadStart(tail)) {
+          // 截断的单单词工具块（已见参数载荷）：连同头部一起丢弃
+        } else {
+          out += heldLine;
+          if (tail.length > 0) out += "\n" + tail;
+        }
+        heldLine = "";
+      } else {
+        buf = "";
+      }
+      state = "normal";
+      return out;
+    }
+  }
+
+  return {
+    feed(delta: string): string {
+      buf += delta;
+      return drain(false);
+    },
+    flush(): string {
+      return drain(true);
+    },
+  };
+}
+
 export function createStreamDsmlSanitizer() {
   let pending = "";
   let depth = 0;
@@ -1188,7 +1652,13 @@ const HEURISTIC_STRIP_PROBE_RE = new RegExp(
   "i",
 );
 
-export function stripDsmlToolCallMarkup(content: string): string {
+export function stripDsmlToolCallMarkup(
+  content: string,
+  options?: TextualToolParseOptions,
+): string {
+  if (!content) return content;
+  // 方括号键值伪调用（[voice_send_message]\ntext: ...）优先剥离：独立于 XML 探测。
+  content = stripBracketToolCallMarkup(content, options);
   if (!content) return content;
   // 2026-10-07 扩面：除 DSML 外，同时剥离通用 XML 文本形态工具调用
   // （MiniMax M3 线上泄漏的 <tool_call><invoke name=…>、Qwen JSON 变体）
@@ -1354,12 +1824,67 @@ export function stripDsmlToolCallMarkup(content: string): string {
 export function pickVisibleText(
   content: string,
   reasoning: string,
+  options?: TextualToolParseOptions,
 ): string {
   const c = content.trim();
   if (c) return content;
   const r = reasoning.trim();
   if (!r) return "";
-  return stripDsmlToolCallMarkup(stripThinkTags(reasoning));
+  return stripDsmlToolCallMarkup(stripThinkTags(reasoning), options);
+}
+
+/**
+ * 所有「模型回复正文」出口前的统一协议残渣闸门（2026-12-18 通用化加固）。
+ *
+ * 任何文本形态的工具调用标记（方括号 kv/JSON、DSML、通用 XML 容器、启发式
+ * 容器）都不应以原始协议文本进入用户气泡、聊天历史、WAL、通知或记忆摘要。
+ * 新增格式只需在解析层扩充；所有出口调用本函数即可获得同一份净化。
+ */
+export function sanitizeAssistantVisibleText(
+  content: string,
+  options?: TextualToolParseOptions,
+): string {
+  if (!content) return content;
+  return stripDsmlToolCallMarkup(content, options);
+}
+
+/**
+ * 检测净化后的正文是否仍疑似残留工具协议（用于日志告警/后续兜底）。
+ * 正常正文里的 `[warning]`、`[Chorus]` 等不命中。
+ */
+export function detectToolProtocolResidue(
+  content: string,
+  options?: TextualToolParseOptions,
+): boolean {
+  if (!content) return false;
+  if (/DSML/i.test(content)) return true;
+  if (/<\s*\/?\s*(?:[A-Za-z][\w.-]*\s*:\s*)?(?:tool_call|invoke|parameter|function_call)\b/i.test(content)) {
+    return true;
+  }
+  if (
+    /["']?name["']?\s*:\s*["'][^"']+["']\s*,\s*["']?(?:arguments|parameters)["']?\s*:/.test(
+      content,
+    )
+  ) {
+    return true;
+  }
+  if (/[\[【]/.test(content)) {
+    const aliases = buildToolAliasIndex(options);
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const raw = parseRawBracketHeaderLine(lines[i] ?? "");
+      if (!raw) continue;
+      if (isToolishBracketName(raw.name, aliases)) return true;
+      if (looksLikeBracketPayloadStart(raw.rest)) return true;
+      if (
+        !raw.rest.trim() &&
+        looksLikeBracketPayloadStart(lines[i + 1] ?? "")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ *
@@ -2002,7 +2527,9 @@ export async function consumeAndPickVisibleText(
   options: StreamConsumeOptions = {},
 ): Promise<{ text: string; result: StreamConsumeResult }> {
   const result = await consumeNormalizedStream(source, options);
-  const text = pickVisibleText(result.content, result.reasoning);
+  const text = pickVisibleText(result.content, result.reasoning, {
+    knownToolNames: options.knownToolNames,
+  });
   if (!text) {
     throw new EmptyStreamContentError({
       providerId: options.providerId,

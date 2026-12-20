@@ -240,9 +240,13 @@ const PROFILE_OPS_PROMPT = [
 
   "",
   "【附加任务·用户画像增量】除上面的 JSON 字段外，再输出 profileOps 数组：",
-  '"profileOps":[{"op":"ADD|UPDATE|DELETE","section":"basic|location|interest|communication|note","line":"一行短句（≤40字，不带 - 前缀）","match":"UPDATE/DELETE 时的旧条目定位关键词"}]',
+  '"profileOps":[{"op":"ADD|UPDATE|DELETE","section":"basic|location|interest|communication|note","line":"字段：值","match":"UPDATE/DELETE 时的旧条目定位关键词","evidenceQuote":"支撑这条的原文片段"}]',
   "  // section：basic=称呼/职业；location=居住与位置（居住地只写一个权威值，禁止同义行并存）；interest=兴趣与习惯；communication=沟通偏好；note=其他长期备注",
   "  // op：ADD=画像中不存在该事实；UPDATE=已有同类条目需修正（match 填旧条目定位关键词）；DELETE=旧条目已被否定或过时",
+  // 2026-12-19 live 评估：模型此前常写「对花生过敏，推荐菜品需避开含花生食材」这类整句，
+  // 落库侧解析不出字段 → 整条被证据闸门丢弃。这里把格式写成硬契约，值尽量贴原词。
+  "  // line 必须是「字段：值」（≤40字），字段用名词（职业/居住地/技术栈/忌口/过敏/沟通偏好），值用用户原词，不写解释、不写括号注释、不写整句",
+  "  // 每条 op 必须带 evidenceQuote：从用户原话里逐字复制的一段（≤30字），能原样在对话文本中检索到",
   "  // 只提取用户明确陈述、对未来对话仍有价值的稳定信息；寒暄/一次性任务/当下情绪/临时行程不提取",
   "  // 疑问不是事实；助手话里的猜测、调侃、求证不是用户事实；与现有画像语义重复的不要重复输出",
   "  // 用户纠正旧信息时必须 DELETE 旧条目再 ADD 新值；身份类字段只在用户明确自述时写入",
@@ -711,6 +715,11 @@ export async function extractUnified(
      * 不传则不拼画像段，普通轮输入体积不变。
      */
     profileContext?: { currentProfile: string };
+    /**
+     * 原始模型输出回调（评估录制用，2026-12-19）：`eval-memory-write --live --record`
+     * 需要把真实输出写回夹具；只用于离线评估，生产不传。
+     */
+    onRawOutput?: (output: string) => void;
   },
 ): Promise<UnifiedExtraction | null> {
   const body = text.trim();
@@ -779,6 +788,9 @@ export async function extractUnified(
     }
     const output = response.choices?.[0]?.message?.content?.trim() ?? "";
     if (!output) return null;
+    if (opts?.onRawOutput) {
+      try { opts.onRawOutput(output); } catch { /* 录制回调失败不影响抽取 */ }
+    }
 
     const { recordLlmUsageByChars } = await import("../services/llm-token-audit.js");
     recordLlmUsageByChars({
@@ -802,6 +814,8 @@ export async function extractUnified(
     const normalized = normalize(parseJsonObject(output) ?? {});
     return normalized ? groundUnifiedExtraction(normalized, body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT), opts) : null;
   } catch (err) {
+    const { recordExtractionFailure } = await import("../services/memory-write-metrics.js");
+    recordExtractionFailure();
     console.warn(
       "[unified-extractor] 抽取失败（回退旧路径）:",
       err instanceof Error ? err.message : err,

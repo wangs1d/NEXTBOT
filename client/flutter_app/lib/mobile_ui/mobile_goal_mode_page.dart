@@ -5,34 +5,56 @@ import "package:flutter/material.dart";
 import "package:http/http.dart" as http;
 
 import "../core/config/api_config.dart";
+import "../core/services/agent_name_store.dart";
 import "../core/services/nb_http.dart";
+import "mobile_agent_home_page.dart";
 import "mobile_goal_detail_page.dart";
 import "mobile_goals_page.dart";
 import "mobile_page_cache.dart";
 import "mobile_theme.dart";
+import "mobile_top_agent_header.dart";
 
-/// 手机端「目标」tab —— 目标模式主界面（2026-12-12，对齐 Meta Muse 的 Goals / Ideas / Activity）。
+/// 顶栏高度与对话页同源（128）：数字人圆框 + 名字胶囊两层，和主界面同高，
+/// 切页时形象不跳。
+const double _kGoalTopBarHeight = 128;
+
+/// 手机端「目标」tab —— 目标模式主界面（2026-12-12，对齐 Meta Muse 的 Goals / Ideas / Done）。
+///
+/// 2026-12-19 改版（用户定稿）：
+/// - 顶栏与对话页同一套：中间「数字人圆框 + 名字胶囊」居中（共用 [MobileTopAgentHeader]），
+///   右上角「创建」胶囊按钮；原来的「目标」标题、右上「＋」、左上菜单钮全部删掉；
+/// - 三区分段条从 AppBar 底挪到正文顶部，往下让出呼吸感。
+///
+/// 2026-12-20 改版（用户定稿）：
+/// - 第三段由「活动」改为「**已完成**」：与「目标」同一份 `/goals/view` 数据里
+///   按状态拆开——在办（watching/preparing/ready）进「目标」，done/expired 进
+///   「已完成」。不再单独拉 `/agent/activities` 台账（它是助手足迹账本，不是
+///   用户关心的目标，混在一起反而看不出「我有哪些事办成了」）；
+/// - 卡片做减法：去掉 kind 小标签（跟踪/预执行/计划推进是内部口径，用户看不懂
+///   也不需要），只留标题 + 达成判据 + 进度 + 主操作；按钮分级——「去拍板」是
+///   实底主按钮（要用户出手），「继续推进」是浅底次级按钮（不抢画面）。
 ///
 /// 为什么是**单页三区**而不是三个独立 tab：Muse 把目标、想法、活动放在同一屏的
 /// 三个分段里，因为它们回答的是同一条链上的三个问题——
 ///   · **目标**：我正在办的事，办到哪一步了，要不要我拍板
 ///   · **想法**：它替我发现、但按打扰纪律压下了的事（不丢，但也不吵）
-///   · **活动**：它到底做了什么（可回溯的账本）
+///   · **已完成**：办完的 / 到期的目标，收在这里留个底
 /// 分成三个 tab 会把「办到一半卡住 → 我该干什么」这件事拆到两屏去找。
 ///
 /// 数据源（服务端 proactivity 路由，身份一律由周界 hook 钉成登录账号）：
-///   · GET  /api/proactivity/goals/view         目标列表（含已完成）
+///   · GET  /api/proactivity/goals/view         目标列表（includeDone=1 含已完成，本页按状态拆两段）
 ///   · GET  /api/proactivity/goals/ideas       想法列表
 ///   · POST /api/proactivity/goals/:id/steps   步骤级操作（详情页用）
-///   · GET  /api/proactivity/activities        活动台账
 ///
 /// 与「动态」tab 的分工：动态是**外部世界**（账单/快递/邮件），本页是
-/// **它替我办的事**（目标/想法/活动）。两页不重叠。
+/// **它替我办的事**（目标/想法/已完成）。两页不重叠。
 class MobileGoalModePage extends StatefulWidget {
   const MobileGoalModePage({
     super.key,
     this.client,
     this.onCreateGoal,
+    this.onOpenProfile,
+    this.agentName,
     this.isActive,
     this.initialSection = GoalSection.goals,
   });
@@ -40,8 +62,14 @@ class MobileGoalModePage extends StatefulWidget {
   /// 注入 http client（测试用）。
   final http.Client? client;
 
-  /// 「+ 新建目标」入口：跳回对话 tab（由主壳注入）。
+  /// 「创建」入口：跳回对话 tab（由主壳注入）。
   final VoidCallback? onCreateGoal;
+
+  /// 顶栏数字人/名字点击（由主壳注入，通常是打开 Agent 专属页）；空时自己 push。
+  final VoidCallback? onOpenProfile;
+
+  /// 名字兜底（[AgentNameStore] 未就绪时用）。
+  final String? agentName;
 
   /// 本页是否处于前台（主壳 IndexedStack 切 tab 判定）：空闲刷新只在可见时跑。
   final bool Function()? isActive;
@@ -54,27 +82,25 @@ class MobileGoalModePage extends StatefulWidget {
 }
 
 /// 三个分段（顺序即分段条顺序）。
-enum GoalSection { goals, ideas, activity }
+enum GoalSection { goals, ideas, done }
 
 class MobileGoalModePageState extends State<MobileGoalModePage>
     with SingleTickerProviderStateMixin {
   late final TabController _tabs;
   late GoalSection _section;
 
-  // —— 目标 ——
+  // —— 目标（在办 + 已完成共用一份 /goals/view 数据，按状态拆分）——
   bool _goalsLoading = true;
   String? _goalsError;
   List<Map<String, dynamic>> _goals = const <Map<String, dynamic>>[];
+
+  /// 正在从卡片上「继续推进」的目标 id（防连点：同一时间只推一个）。
+  String? _advancingGoalId;
 
   // —— 想法 ——
   bool _ideasLoading = true;
   String? _ideasError;
   List<Map<String, dynamic>> _ideas = const <Map<String, dynamic>>[];
-
-  // —— 活动 ——
-  bool _activityLoading = true;
-  String? _activityError;
-  List<Map<String, dynamic>> _activities = const <Map<String, dynamic>>[];
 
   @override
   void initState() {
@@ -110,21 +136,34 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
 
   Future<void> _loadAll({bool silent = false}) async {
     await _loadSection(GoalSection.goals, silent: silent);
-    if (_section != GoalSection.goals) {
-      await _loadSection(_section, silent: silent);
+    if (_section == GoalSection.ideas) {
+      await _loadSection(GoalSection.ideas, silent: silent);
     }
   }
 
   Future<void> _loadSection(GoalSection section, {bool silent = false}) async {
     switch (section) {
       case GoalSection.goals:
+      case GoalSection.done:
+        // 同一份数据，两段只是过滤口径不同
         await _loadGoals(silent: silent);
       case GoalSection.ideas:
         await _loadIdeas(silent: silent);
-      case GoalSection.activity:
-        await _loadActivities(silent: silent);
     }
   }
+
+  /// 在办口径（与服务端 goal-unified-view 的 GOAL_ACTIVE 一致）。
+  static bool _isActiveGoal(Map<String, dynamic> item) {
+    final String s = item["status"]?.toString() ?? "";
+    return s == "watching" || s == "preparing" || s == "ready";
+  }
+
+  List<Map<String, dynamic>> get _activeGoals =>
+      _goals.where(_isActiveGoal).toList(growable: false);
+
+  List<Map<String, dynamic>> get _doneGoals =>
+      _goals.where((Map<String, dynamic> g) => !_isActiveGoal(g))
+          .toList(growable: false);
 
   // ─────────────────────────── 数据 ───────────────────────────
 
@@ -241,38 +280,6 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
     }
   }
 
-  Future<void> _loadActivities({bool silent = false}) async {
-    final String cacheKey = "goal_mode_activity_${ApiConfig.effectiveActorId}";
-    try {
-      // 活动台账走既有的 /agent/activities（助手动态/代办足迹卡同一数据源，
-      // 服务端会做了 readAt 去重与每 actor 保留上限）；它的 query 键是 actorId。
-      final Map<String, dynamic>? body = await _getJson(
-        "/agent/activities?actorId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}&limit=40",
-        cacheKey,
-        silent: silent,
-      );
-      if (!mounted || body == null) return;
-      final List<dynamic> raw =
-          (body["activities"] as List<dynamic>?) ??
-              (body["items"] as List<dynamic>?) ??
-              const <dynamic>[];
-      setState(() {
-        _activities = raw
-            .whereType<Map<String, dynamic>>()
-            .toList(growable: false);
-        _activityLoading = false;
-        _activityError = null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      if (silent && _activities.isNotEmpty) return;
-      setState(() {
-        _activityError = e.toString();
-        _activityLoading = false;
-      });
-    }
-  }
-
   static List<Map<String, dynamic>> _parseGoalItems(Map<String, dynamic> body) {
     final Map<String, dynamic> view =
         (body["view"] as Map<String, dynamic>?) ?? const <String, dynamic>{};
@@ -295,11 +302,73 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
           goalId: id,
           fallbackTitle: item["title"]?.toString(),
           client: widget.client,
+          // 「待拍板」在详情页里一键回对话确认（页面不替用户确认外部操作）。
+          onGoToChat: widget.onCreateGoal,
         ),
       ),
     );
     // 回来重拉：详情页可能改了步骤状态，列表的进度条要跟上
     if (mounted) unawaited(_loadGoals(silent: true));
+  }
+
+  /// 卡片右下角主按钮（2026-12-19）：
+  /// - 待拍板（needsUser）→ 进详情页（底部一键「去对话确认」）；
+  /// - 其余在办目标 → 直接「继续推进」（与详情页底部同一个 advance 接口；
+  ///   撞上外部操作只提示、不替用户拍板）。
+  Future<void> _advanceGoalFromCard(Map<String, dynamic> item) async {
+    if (item["needsUser"] == true) {
+      await _openGoal(item);
+      return;
+    }
+    final String id = item["id"]?.toString() ?? "";
+    if (id.isEmpty || _advancingGoalId != null) return;
+    setState(() => _advancingGoalId = id);
+    try {
+      final http.Response res = await _post(
+        Uri.parse(
+            "${ApiConfig.httpBase}/api/proactivity/goals/advance?${_actorQuery()}"),
+        <String, dynamic>{"goalId": id},
+      ).timeout(const Duration(seconds: 20));
+      final Map<String, dynamic> body = _decode(res);
+      if (!mounted) return;
+      if (res.statusCode == 200 && body["ok"] == true) {
+        _toast(_advanceOutcomeText(body["outcome"]?.toString() ?? ""));
+        unawaited(_loadGoals(silent: true));
+      } else {
+        _toast(body["error"]?.toString() ?? "没推进成（HTTP ${res.statusCode}）");
+      }
+    } catch (e) {
+      if (mounted) _toast("推进失败：$e");
+    } finally {
+      if (mounted) setState(() => _advancingGoalId = null);
+    }
+  }
+
+  static String _advanceOutcomeText(String outcome) {
+    switch (outcome) {
+      case "dispatched":
+        return "已经开始办了，好了会在对话里告诉你";
+      case "awaiting_confirm":
+        return "这一步涉及外部操作，进详情点「去对话确认」";
+      case "blocked":
+        return "暂时推不动，进详情看步骤说明";
+      case "already_doing":
+        return "这一步还在办，等它跑完";
+      case "finished":
+        return "整个计划已经完成";
+      default:
+        return "已提交";
+    }
+  }
+
+  /// 卡片主按钮文案：待拍板给「去拍板」，在办的给「继续推进」，已完成的不给按钮。
+  static String? _goalActionLabel(Map<String, dynamic> item) {
+    if (item["needsUser"] == true) return "去拍板";
+    final String status = item["status"]?.toString() ?? "";
+    if (status == "watching" || status == "preparing" || status == "ready") {
+      return "继续推进";
+    }
+    return null;
   }
 
   /// 正在派发的想法 id（防连点：同一条想法同时只能有一个进行中的委托）。
@@ -360,50 +429,97 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    final int needsUser = _goals.where((g) => g["needsUser"] == true).length;
+    final int needsUser =
+        _activeGoals.where((g) => g["needsUser"] == true).length;
+    // 顶部与对话页完全同构（2026-12-19 用户定稿）：透明底 + extendBodyBehindAppBar，
+    // 整个页面从手机物理顶端铺满；顶栏让出状态栏后落「数字人 + 名字胶囊」，
+    // 正文从顶栏底边（状态栏 + 128）往下开始。主壳里被 SafeArea(top) 包住时
+    // MediaQuery.padding.top 变 0，同样不重复让位——两种挂法观感一致。
+    final double topInset = MediaQuery.paddingOf(context).top;
     return Scaffold(
-      backgroundColor: p.background,
-      appBar: AppBar(
-        // 标题与会话名胶囊同款：本页是「它替我办的事」的总览，不是某个目标
-        title: const Text("目标"),
-        actions: <Widget>[
-          IconButton(
-            tooltip: "新建目标",
-            icon: const Icon(Icons.add, size: 26),
-            onPressed: widget.onCreateGoal,
-          ),
-        ],
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(46),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      backgroundColor: Colors.transparent,
+      extendBodyBehindAppBar: true,
+      appBar: _buildTopBar(context, p),
+      body: Column(
+        children: <Widget>[
+          // 三区分段条：顶栏之下留一段呼吸再落胶囊。
+          SizedBox(height: topInset + _kGoalTopBarHeight + 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
             child: _SectionBar(
               controller: _tabs,
               p: p,
               dark: dark,
               counts: <GoalSection, int>{
-                GoalSection.goals: _goals.length,
+                GoalSection.goals: _activeGoals.length,
                 GoalSection.ideas: _ideas.length,
-                GoalSection.activity: _activities.length,
+                GoalSection.done: _doneGoals.length,
               },
-              // 目标分段额外标出「几件等你拍板」——这是用户来这一页最想知道的
+              // 「目标」段的小圆点：有几件在等你拍板
               badge: needsUser > 0 ? needsUser : null,
             ),
           ),
-        ),
-      ),
-      body: TabBarView(
-        controller: _tabs,
-        children: <Widget>[
-          _buildGoalsSection(p),
-          _buildIdeasSection(p),
-          _buildActivitySection(p),
+          const SizedBox(height: 4),
+          Expanded(
+            child: TabBarView(
+              controller: _tabs,
+              children: <Widget>[
+                _buildGoalsSection(p),
+                _buildIdeasSection(p),
+                _buildDoneSection(p),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
-  // —— 分段一：目标 ——
+  /// 顶栏（2026-12-19 改版，与对话页同一套；2026-12-20 去掉左上菜单钮）：
+  /// 透明悬浮，中间共用 [MobileTopAgentHeader]（数字人圆框 + 名字胶囊）、
+  /// 右上「创建」胶囊。
+  PreferredSizeWidget _buildTopBar(BuildContext context, MobilePalette p) {
+    return AppBar(
+      backgroundColor: Colors.transparent,
+      // M3 会给 AppBar 垫 surfaceTint 材质底，不关掉名字胶囊背后会多一条色带。
+      forceMaterialTransparency: true,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      toolbarHeight: _kGoalTopBarHeight,
+      centerTitle: true,
+      titleSpacing: 0,
+      automaticallyImplyLeading: false,
+      title: MobileTopAgentHeader(
+        agentName: widget.agentName,
+        avatarKey: const ValueKey<String>("mobile-dh-goal-top"),
+        onTap: widget.onOpenProfile ??
+            () => _openAgentHome(
+                  (AgentNameStore.instance.name.value ??
+                          widget.agentName ??
+                          "")
+                      .trim(),
+                ),
+      ),
+      actions: <Widget>[
+        // 右上「创建」胶囊：高度沿用与头像/名字同一视觉区的配色与尺寸。
+        Padding(
+          padding: const EdgeInsets.only(right: 16, top: 7),
+          child: _CreatePillButton(onTap: widget.onCreateGoal),
+        ),
+      ],
+    );
+  }
+
+  void _openAgentHome(String name) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileAgentHomePage(agentName: name),
+      ),
+    );
+  }
+
+  // —— 分段一：目标（在办）——
   Widget _buildGoalsSection(MobilePalette p) {
     if (_goalsLoading) {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));
@@ -411,13 +527,17 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
     if (_goalsError != null) {
       return _buildError(p, _goalsError!, () => unawaited(_loadGoals()));
     }
-    if (_goals.isEmpty) {
-      return _buildEmpty(
-        p,
-        icon: Icons.flag_outlined,
-        text: "还没有在办目标\n在对话里说一件需要分几步、跨天办的事，它会自己拆好放在这里",
-        actionLabel: widget.onCreateGoal != null ? "去对话里说" : null,
-        onAction: widget.onCreateGoal,
+    final List<Map<String, dynamic>> items = _activeGoals;
+    if (items.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: () => _loadGoals(silent: true),
+        child: _buildEmpty(
+          p,
+          icon: Icons.flag_outlined,
+          text: "还没有在办目标\n在对话里说一件需要分几步、跨天办的事，它会自己拆好放在这里",
+          actionLabel: widget.onCreateGoal != null ? "去对话里说" : null,
+          onAction: widget.onCreateGoal,
+        ),
       );
     }
     // 列表本体直接复用 goals_page 的卡片与左滑删除（同一条数据口径、同一套样式）；
@@ -425,8 +545,12 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
     return RefreshIndicator(
       onRefresh: () => _loadGoals(silent: true),
       child: GoalCardList(
-        items: _goals,
+        items: items,
         onTap: (Map<String, dynamic> item) => unawaited(_openGoal(item)),
+        actionLabelOf: _goalActionLabel,
+        onAction: (Map<String, dynamic> item) =>
+            unawaited(_advanceGoalFromCard(item)),
+        busyId: _advancingGoalId,
       ),
     );
   }
@@ -466,29 +590,30 @@ class MobileGoalModePageState extends State<MobileGoalModePage>
     );
   }
 
-  // —— 分段三：活动 ——
-  Widget _buildActivitySection(MobilePalette p) {
-    if (_activityLoading) {
+  // —— 分段三：已完成（与「目标」同一份数据，筛 status 非在办的）——
+  Widget _buildDoneSection(MobilePalette p) {
+    if (_goalsLoading) {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     }
-    if (_activityError != null) {
-      return _buildError(p, _activityError!, () => unawaited(_loadActivities()));
+    if (_goalsError != null) {
+      return _buildError(p, _goalsError!, () => unawaited(_loadGoals()));
     }
-    if (_activities.isEmpty) {
-      return _buildEmpty(
-        p,
-        icon: Icons.history,
-        text: "还没有替办记录\n它办的每件事都会记在这里——办到哪、办成没、因为什么停下",
+    final List<Map<String, dynamic>> items = _doneGoals;
+    if (items.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: () => _loadGoals(silent: true),
+        child: _buildEmpty(
+          p,
+          icon: Icons.task_alt_rounded,
+          text: "还没有完成的目标\n办完的、到期结束的目标会收在这里留个底",
+        ),
       );
     }
     return RefreshIndicator(
-      onRefresh: () => _loadActivities(silent: true),
-      child: ListView.separated(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
-        itemCount: _activities.length,
-        separatorBuilder: (_, __) => const SizedBox(height: 1),
-        itemBuilder: (BuildContext ctx, int i) =>
-            _ActivityRow(p: p, activity: _activities[i]),
+      onRefresh: () => _loadGoals(silent: true),
+      child: GoalCardList(
+        items: items,
+        onTap: (Map<String, dynamic> item) => unawaited(_openGoal(item)),
       ),
     );
   }
@@ -574,7 +699,7 @@ class _SectionBar extends StatelessWidget {
   static const Map<GoalSection, String> _labels = <GoalSection, String>{
     GoalSection.goals: "目标",
     GoalSection.ideas: "想法",
-    GoalSection.activity: "活动",
+    GoalSection.done: "已完成",
   };
 
   @override
@@ -690,55 +815,35 @@ class _IdeaCard extends StatelessWidget {
   /// 正在派发（按钮转圈并禁用，防连点派出两个任务）。
   final bool pending;
 
-  static const Map<String, String> _kindLabels = <String, String>{
-    "interest_share": "话题",
-    "interest_alert": "关注",
-    "life_reminder": "生活",
-    "followup": "跟进",
-    "goal_progress": "计划",
-    "goal_blocked": "卡点",
-    "note": "随手",
-  };
-
   @override
   Widget build(BuildContext context) {
     final String title = idea["title"]?.toString() ?? "";
-    final String kind = idea["kind"]?.toString() ?? "";
     final int createdAt = (idea["createdAt"] as num?)?.toInt() ?? 0;
+    // 内容做减法（2026-12-19）：去掉「话题 / 关注 / 生活」那枚来源标签——用户
+    // 不关心它是哪类想法，只关心这句话值不值得办。正文最多三行，下面一行
+    // 时间 + 一个「让它去办」，就这两样。
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
+      padding: const EdgeInsets.fromLTRB(16, 13, 12, 11),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.divider.withValues(alpha: 0.6)),
+        borderRadius: BorderRadius.circular(16),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(
             title,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               color: p.textPrimary,
               fontSize: 14,
               height: 1.5,
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           Row(
             children: <Widget>[
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                decoration: BoxDecoration(
-                  color: p.innerFieldBackground,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  _kindLabels[kind] ?? "想法",
-                  style: TextStyle(color: p.textSecondary, fontSize: 10.5),
-                ),
-              ),
-              const SizedBox(width: 8),
               Text(
                 _relativeTime(createdAt),
                 style: TextStyle(color: p.textMuted, fontSize: 11),
@@ -778,98 +883,55 @@ class _IdeaCard extends StatelessWidget {
   }
 }
 
-/// 一条活动记录（账本行：时间 + 标题 + 状态）。
-class _ActivityRow extends StatelessWidget {
-  const _ActivityRow({required this.p, required this.activity});
+/// 顶栏右上角「创建」胶囊（2026-12-19，对齐参考稿）：白底黑字、轻投影，
+/// 深色模式用表面色 + 细描边。点它跳回对话去说想要什么。
+class _CreatePillButton extends StatelessWidget {
+  const _CreatePillButton({this.onTap});
 
-  final MobilePalette p;
-  final Map<String, dynamic> activity;
-
-  static const Map<String, String> _statusLabels = <String, String>{
-    "pending": "进行中",
-    "done": "已完成",
-    "failed": "没办成",
-    "changed": "已告知",
-  };
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    final String title = activity["title"]?.toString() ?? "";
-    final String summary = activity["summary"]?.toString() ?? "";
-    final String status =
-        activity["statusLabel"]?.toString() ??
-            _statusLabels[activity["status"]?.toString()] ??
-            "";
-    final int createdAt = (activity["createdAt"] as num?)?.toInt() ?? 0;
-    final bool failed = activity["status"]?.toString() == "failed";
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 11),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          // 左列：时间轴点 + 竖线（账本的「时间轴」观感）
-          Column(
-            children: <Widget>[
-              Container(
-                width: 7,
-                height: 7,
-                margin: const EdgeInsets.only(top: 5),
-                decoration: BoxDecoration(
-                  color: failed ? p.accent : p.textMuted.withValues(alpha: 0.5),
-                  shape: BoxShape.circle,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  title,
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 14,
-                    height: 1.4,
-                  ),
-                ),
-                if (summary.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 3),
-                  Text(
-                    summary,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: p.textSecondary,
-                      fontSize: 12.5,
-                      height: 1.45,
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final MobilePalette p = MobileTheme.of(context);
+    return Semantics(
+      button: true,
+      label: "创建",
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: dark ? p.surface : Colors.white,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: dark
+                  ? Colors.white.withValues(alpha: 0.10)
+                  : p.divider.withValues(alpha: 0.7),
+            ),
+            boxShadow: dark
+                ? null
+                : <BoxShadow>[
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.06),
+                      blurRadius: 10,
+                      offset: const Offset(0, 3),
                     ),
-                  ),
-                ],
-              ],
+                  ],
+          ),
+          child: Text(
+            "创建",
+            style: TextStyle(
+              color: dark ? const Color(0xFFE9EAEF) : p.textPrimary,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              height: 1.1,
             ),
           ),
-          const SizedBox(width: 10),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              if (status.isNotEmpty)
-                Text(
-                  status,
-                  style: TextStyle(
-                    color: failed ? p.accent : p.textMuted,
-                    fontSize: 11,
-                  ),
-                ),
-              const SizedBox(height: 3),
-              Text(
-                _relativeTime(createdAt),
-                style: TextStyle(color: p.textMuted, fontSize: 10.5),
-              ),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }

@@ -27,6 +27,7 @@ class MobileGoalDetailPage extends StatefulWidget {
     required this.goalId,
     this.fallbackTitle,
     this.client,
+    this.onGoToChat,
   });
 
   final String goalId;
@@ -35,6 +36,10 @@ class MobileGoalDetailPage extends StatefulWidget {
   final String? fallbackTitle;
 
   final http.Client? client;
+
+  /// 「去对话确认」：推进撞到外部操作（awaiting_confirm）时，底部主按钮改成
+  /// 这一句，点一下回对话 tab 由用户亲口确认——页面不替用户拍板（2026-12-19）。
+  final VoidCallback? onGoToChat;
 
   @override
   State<MobileGoalDetailPage> createState() => _MobileGoalDetailPageState();
@@ -46,6 +51,9 @@ class _MobileGoalDetailPageState extends State<MobileGoalDetailPage> {
   Map<String, dynamic>? _detail;
   /// 正在提交的操作（防连点：同一步同时只能有一个进行中的请求）
   String? _busyOp;
+
+  /// 本次停留里「继续推进」已撞上 awaiting_confirm：底部按钮换成「去对话确认」。
+  bool _confirmNeeded = false;
 
   @override
   void initState() {
@@ -182,6 +190,9 @@ class _MobileGoalDetailPageState extends State<MobileGoalDetailPage> {
         throw Exception(detail.isNotEmpty ? detail : "HTTP ${res.statusCode}");
       }
       final String outcome = body["outcome"]?.toString() ?? "";
+      if (outcome == "awaiting_confirm") {
+        setState(() => _confirmNeeded = true);
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(_outcomeText(outcome))),
       );
@@ -570,13 +581,26 @@ class _MobileGoalDetailPageState extends State<MobileGoalDetailPage> {
         _detail?["status"]?.toString() == "ready";
     final String? verdict = _detail?["verdict"]?.toString();
     final bool done = finished || verdict == "met";
+    // 有步骤停在「等你拍板 / 等确认」：一步到位改成「去对话确认」，不再让用户
+    // 先点一次「继续推进」再吃一个提示。
+    final bool awaiting = _confirmNeeded ||
+        _steps().any((Map<String, dynamic> s) =>
+            s["status"]?.toString() == "awaiting_confirm");
+    final bool confirmAction = !done && awaiting && widget.onGoToChat != null;
     return SafeArea(
       top: false,
       minimum: const EdgeInsets.fromLTRB(16, 0, 16, 12),
       child: SizedBox(
         height: 48,
         child: FilledButton(
-          onPressed: done || _busyOp != null ? null : () => unawaited(_advance()),
+          onPressed: done || _busyOp != null
+              ? null
+              : confirmAction
+                  ? () {
+                      Navigator.of(context).maybePop();
+                      widget.onGoToChat?.call();
+                    }
+                  : () => unawaited(_advance()),
           style: FilledButton.styleFrom(
             backgroundColor: p.textPrimary,
             foregroundColor: p.background,
@@ -589,7 +613,9 @@ class _MobileGoalDetailPageState extends State<MobileGoalDetailPage> {
                 ? "计划已完成"
                 : _busyOp == "advance"
                     ? "正在推进…"
-                    : "继续推进",
+                    : confirmAction
+                        ? "去对话确认"
+                        : "继续推进",
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
           ),
         ),

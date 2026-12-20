@@ -1,16 +1,13 @@
 {
-  "latest": "0.2.11",
+  "latest": "0.2.12",
   "minVersion": "0.2.0",
-  "url": "https://dl.nextbot.top/NEXTBOT.apk",
-  "notes": "出行与导航升级：新增出行查询与一键导航，路线卡片、地图交互更顺；新增快递追踪；精简冗余模块，启动与消息处理更轻快。",
+  "url": "https://dl.nextbot.top/NEXTBOT-0.2.12.apk",
+  "notes": "新增离线语音识别（SenseVoice），优化安装包更新下载体验。",
   "channel": "byok",
-  "sha256": "ccc2b7d1f37247da5d99406ba2cd35a05b92a005c8a993e1b874aeba5751c8ac",
-  "patches": {
-    "0.2.10": {
-      "url": "https://dl.nextbot.top/0.2.10-to-0.2.11-a92f41c7.patch",
-      "size": 36272542,
-      "sha256": "5cb71be601b726108a82d4c33ebcd2aac0de91e9516d2c45588dc5bba8b42478",
-      "baseSize": 164921989
-    }
+  "sha256": "135248995d6aab6b0caaaf7da399744d62c192d05fc333830228a04c108bc84e",
+  "blockmap": {
+    "url": "https://dl.nextbot.top/0.2.12-e61366fa.blockmap",
+    "size": 202417,
+    "sha256": "f5c52e98382cfc9602945de2d76c9482cbf15656705874363f0a9bd6df91ce3b"
   }
 }

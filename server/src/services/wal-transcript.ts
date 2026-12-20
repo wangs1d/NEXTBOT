@@ -1,4 +1,4 @@
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { resolveDataPath } from "../config/data-dir.js";
@@ -26,6 +26,8 @@ type WalRawEntry = {
   userText?: string;
   assistantText?: string;
   messageId?: string;
+  /** 所属轮次锚点（2026-12-19）：语音条等独立行记产生它的用户消息 id，删轮时一并过滤。 */
+  turnId?: string;
   /** 服务端分配的到达序号（2026-12-13）；升级前的旧行缺省 */
   seq?: number;
   /** 最近一次回填/定稿的版本序号（2026-12-14）；未回填过缺省 */
@@ -49,6 +51,9 @@ type WalRawEntry = {
   summaryCard?: Record<string, unknown>;
   /** 出口中途推送的结构化卡（2026-12-11）；旧行缺省。 */
   pushedCards?: unknown[];
+  /** 事件类型（2026-12-19 追加式日志）：`patch` = 对同 messageId 已有行的增量补写，
+   *  读取侧按行序折叠，后写覆盖；旧行/入口行缺省为整行写入。 */
+  walOp?: "patch";
   /** Agent 语音条（2026-12-16 语音条持久化）；旧行/非语音轮缺省。 */
   voiceMessage?: {
     messageId?: unknown;
@@ -106,7 +111,65 @@ export type WalTranscriptTurn = {
     transcript?: string;
     provider?: string;
   };
+  /**
+   * 未识别的消息载荷字段（2026-12-19 结构性保证）：WAL 行里除信封字段与
+   * 已知载荷外的一切非空字段都原样收进这里透传，以后新增图片/文件/卡片等
+   * 新消息类型不需要改读取侧也不会被静默吞掉。
+   */
+  extra?: Record<string, unknown>;
 };
+
+/** WAL 行信封字段：描述「这条消息是谁的、什么时候到的、版本几号」，不是内容。 */
+const WAL_ENVELOPE_KEYS = new Set([
+  "ts",
+  "actorId",
+  "threadId",
+  "context",
+  "seq",
+  "updatedSeq",
+  "replyTs",
+  "order",
+  "replyOrder",
+  "highSignal",
+  "messageId",
+  "planExecuteUsed",
+  "profileCandidate",
+  "userText",
+  "assistantText",
+  "clientMessageId",
+  "walOp",
+  "turnId",
+]);
+
+/** 读取侧已有专门处理/校验的载荷字段；其余未知字段统一走 extra 透传。 */
+const WAL_TYPED_PAYLOAD_KEYS = new Set([
+  "mediaCards",
+  "eveningDigest",
+  "userImageUrls",
+  "bubbles",
+  "summaryCard",
+  "pushedCards",
+  "voiceMessage",
+]);
+
+/** 字段是否带真实内容：空串、空数组、空对象、false、null 一律视为「没有」。 */
+export function isMeaningfulField(key: string, value: unknown): boolean {
+  if (value == null) return false;
+  if (key === "voiceMessage") {
+    if (typeof value !== "object" || Array.isArray(value)) return false;
+    const vm = value as { mediaUrl?: unknown; transcript?: unknown };
+    return (
+      (typeof vm.mediaUrl === "string" && vm.mediaUrl.trim().length > 0) ||
+      (typeof vm.transcript === "string" && vm.transcript.trim().length > 0)
+    );
+  }
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "boolean") return value === true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value as object).length > 0;
+  return false;
+}
 
 /**
  * 助手气泡在历史回放里的时间戳（2026-12-16 语音条顺序根修）。
@@ -189,20 +252,36 @@ async function readClearedAtMap(dir: string): Promise<ClearedAtMap> {
   }
 }
 
+/** 标记文件（cleared-at / deleted-turns）串行化写入：读改写不再互相覆盖。 */
+let markerWriteChain: Promise<unknown> = Promise.resolve();
+function enqueueMarkerWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = markerWriteChain.then(task, task);
+  markerWriteChain = run.catch(() => undefined);
+  return run;
+}
+
+async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  await writeFile(tmp, JSON.stringify(value), "utf8");
+  await rename(tmp, file);
+}
+
 /** 记录某 actor 的清空时刻（幂等：只前进不回退；重复清空取更大值）。 */
-export async function setActorTranscriptClearedAt(
+export function setActorTranscriptClearedAt(
   dir: string,
   actorId: string,
   atMs = Date.now(),
 ): Promise<void> {
-  const map = await readClearedAtMap(dir);
-  if (atMs <= (map[actorId] ?? 0)) return;
-  map[actorId] = atMs;
-  try {
-    await writeFile(join(dir, CLEARED_AT_FILE), JSON.stringify(map), "utf8");
-  } catch {
-    // 落盘失败 = 清空不生效（下次拉取仍见旧历史），静默不影响主流程
-  }
+  return enqueueMarkerWrite(async () => {
+    const map = await readClearedAtMap(dir);
+    if (atMs <= (map[actorId] ?? 0)) return;
+    map[actorId] = atMs;
+    try {
+      await writeJsonAtomic(join(dir, CLEARED_AT_FILE), map);
+    } catch {
+      // 落盘失败 = 清空不生效（下次拉取仍见旧历史），静默不影响主流程
+    }
+  });
 }
 
 /**
@@ -225,38 +304,83 @@ async function readDeletedTurnsMap(dir: string): Promise<DeletedTurnsMap> {
 }
 
 /** 记录一批已删轮次 messageId（幂等：Set 去重；只增不减）。 */
-export async function tombstoneActorTurns(
+export function tombstoneActorTurns(
   dir: string,
   actorId: string,
   messageIds: string[],
 ): Promise<void> {
   const clean = messageIds.map((id) => id?.trim()).filter((id): id is string => !!id);
-  if (clean.length === 0) return;
-  const map = await readDeletedTurnsMap(dir);
-  const set = new Set(map[actorId] ?? []);
-  let changed = false;
-  for (const id of clean) {
-    if (!set.has(id)) {
-      set.add(id);
-      changed = true;
+  if (clean.length === 0) return Promise.resolve();
+  return enqueueMarkerWrite(async () => {
+    const map = await readDeletedTurnsMap(dir);
+    const set = new Set(map[actorId] ?? []);
+    let changed = false;
+    for (const id of clean) {
+      if (!set.has(id)) {
+        set.add(id);
+        changed = true;
+      }
     }
-  }
-  if (!changed) return;
-  map[actorId] = [...set];
-  try {
-    await writeFile(join(dir, DELETED_TURNS_FILE), JSON.stringify(map), "utf8");
-  } catch {
-    // 落盘失败 = 墓碑不生效（下次拉取可能复活已删轮次），静默不影响删除主流程
-  }
+    if (!changed) return;
+    map[actorId] = [...set];
+    try {
+      await writeJsonAtomic(join(dir, DELETED_TURNS_FILE), map);
+    } catch {
+      // 落盘失败 = 墓碑不生效（下次拉取可能复活已删轮次），静默不影响删除主流程
+    }
+  });
 }
 
-/** 生产路径：给某 actor 的单轮删除记墓碑。 */
-export function deleteActorTranscriptTurns(
+/**
+ * 删除一轮时，除了锚 id 本身，还要把「挂在它下面的独立成行消息」（语音条等，
+ * 通过 turnId 关联）一并记墓碑——否则删了用户提问，语音条/旁生气泡在别的
+ * 设备回填历史时还会复活（2026-12-19）。
+ */
+async function expandDerivedTurnIds(dir: string, actorId: string, ids: string[]): Promise<string[]> {
+  const wanted = new Set(ids);
+  const extra = new Set<string>();
+  let names: string[] = [];
+  try {
+    names = (await readdir(dir)).filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n));
+  } catch {
+    return ids;
+  }
+  for (const name of names) {
+    let raw: string;
+    try {
+      raw = await readFile(join(dir, name), "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const row = JSON.parse(trimmed) as WalRawEntry;
+        if (row.actorId !== actorId) continue;
+        const turnId = row.turnId?.trim();
+        if (turnId && wanted.has(turnId)) {
+          const mid = row.messageId?.trim();
+          if (mid && !wanted.has(mid)) extra.add(mid);
+        }
+      } catch {
+        /* 半截行跳过 */
+      }
+    }
+  }
+  return [...ids, ...extra];
+}
+
+/** 生产路径：给某 actor 的单轮删除记墓碑（含挂在该轮下的语音条等派生行）。 */
+export async function deleteActorTranscriptTurns(
   actorId: string,
   messageIds: string[],
 ): Promise<void> {
   const dir = resolveDataPath(getShortTermMemoryConfig().walDir);
-  return tombstoneActorTurns(dir, actorId, messageIds);
+  const clean = messageIds.map((id) => id?.trim()).filter((id): id is string => !!id);
+  if (clean.length === 0) return;
+  const expanded = await expandDerivedTurnIds(dir, actorId, clean);
+  return tombstoneActorTurns(dir, actorId, expanded);
 }
 
 /** 生产路径：清空某 actor 的聊天记录可见性（clear-all 接线用）。 */
@@ -297,6 +421,105 @@ function matchesThread(entry: WalRawEntry, actorId: string, threadId?: string): 
  * - 同 messageId / 同 ts+userText 去重（重试/幂等补写会产生重复行）；
  * - 按 ts 升序返回；空轮（user+assistant 全空）跳过。
  */
+
+/** WAL 行是否带任何非正文内容（已知结构化载荷或未知扩展字段）。 */
+function rowHasPayload(entry: WalRawEntry): boolean {
+  if (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) return true;
+  if (Array.isArray(entry.userImageUrls) && entry.userImageUrls.length > 0) return true;
+  if (entry.eveningDigest != null) return true;
+  if (Array.isArray(entry.bubbles) && entry.bubbles.length > 0) return true;
+  if (entry.summaryCard != null) return true;
+  if (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) return true;
+  if (isMeaningfulField("voiceMessage", entry.voiceMessage)) return true;
+  for (const [k, v] of Object.entries(entry)) {
+    if (WAL_ENVELOPE_KEYS.has(k) || WAL_TYPED_PAYLOAD_KEYS.has(k)) continue;
+    if (isMeaningfulField(k, v)) return true;
+  }
+  return false;
+}
+
+/**
+ * 把一行里已知的载荷字段按「有值即覆盖」写进折叠后的轮次（后写行为准）；
+ * 同时把未识别的字段原样收进 extra——以后新增的消息类型不需要改这里。
+ */
+function applyTypedPayload(turn: WalTranscriptTurn, entry: WalRawEntry): void {
+  if (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) {
+    turn.mediaCards = entry.mediaCards;
+  }
+  if (
+    entry.eveningDigest &&
+    typeof entry.eveningDigest === "object" &&
+    !Array.isArray(entry.eveningDigest)
+  ) {
+    turn.eveningDigest = entry.eveningDigest as Record<string, unknown>;
+  }
+  // 图片 URL 不限定固定前缀：只挡非法/空值，本地相对路径与 http(s) 均保留。
+  if (Array.isArray(entry.userImageUrls) && entry.userImageUrls.length > 0) {
+    const urls = entry.userImageUrls.filter(
+      (u): u is string =>
+        typeof u === "string" &&
+        (u.startsWith("/") || u.startsWith("http://") || u.startsWith("https://")),
+    );
+    if (urls.length > 0) turn.userImageUrls = urls;
+  }
+  // 分泡对账数组：只收 id+text 均非空串的泡，整轮至少一泡才挂字段。
+  if (Array.isArray(entry.bubbles)) {
+    const cleanBubbles = entry.bubbles
+      .filter(
+        (b): b is { id: string; text: string; order?: number } =>
+          !!b &&
+          typeof b === "object" &&
+          typeof b.id === "string" &&
+          typeof b.text === "string" &&
+          b.text.trim().length > 0,
+      )
+      .map((b) => ({
+        id: b.id,
+        text: b.text,
+        ...(typeof b.order === "number" && b.order > 0 ? { order: b.order } : {}),
+      }));
+    if (cleanBubbles.length > 0) turn.bubbles = cleanBubbles;
+  }
+  if (
+    entry.summaryCard &&
+    typeof entry.summaryCard === "object" &&
+    !Array.isArray(entry.summaryCard)
+  ) {
+    turn.summaryCard = entry.summaryCard;
+  }
+  if (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) {
+    turn.pushedCards = entry.pushedCards;
+  }
+  if (entry.voiceMessage && typeof entry.voiceMessage === "object") {
+    const vm = entry.voiceMessage;
+    const vmMediaUrl = typeof vm.mediaUrl === "string" ? vm.mediaUrl.trim() : "";
+    const vmTranscript = typeof vm.transcript === "string" ? vm.transcript.trim() : "";
+    // 有 mediaUrl 才是可重播语音条；没有 mediaUrl 只有转写时保留转写
+    // （fold 里兜底成正文），不静默丢。
+    if (vmMediaUrl || vmTranscript) {
+      const durationRaw = vm.durationMs;
+      turn.voiceMessage = {
+        messageId:
+          typeof vm.messageId === "string" && vm.messageId.trim()
+            ? vm.messageId.trim()
+            : (entry.messageId?.trim() ?? ""),
+        mediaUrl: vmMediaUrl,
+        durationMs:
+          typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : 0,
+        ...(vmTranscript ? { transcript: vmTranscript } : {}),
+        ...(typeof vm.provider === "string" && vm.provider.trim()
+          ? { provider: vm.provider.trim() }
+          : {}),
+      };
+    }
+  }
+  for (const [k, v] of Object.entries(entry)) {
+    if (WAL_ENVELOPE_KEYS.has(k) || WAL_TYPED_PAYLOAD_KEYS.has(k)) continue;
+    if (!isMeaningfulField(k, v)) continue;
+    (turn.extra ??= {})[k] = v;
+  }
+}
+
 export async function readActorTranscriptFromWal(
   dir: string,
   actorId: string,
@@ -319,6 +542,13 @@ export async function readActorTranscriptFromWal(
   const clearedAt = (await readClearedAtMap(dir))[actorId] ?? 0;
   const deletedIds = new Set((await readDeletedTurnsMap(dir))[actorId] ?? []);
 
+// 结构化折叠（2026-12-19 重构）：WAL 是「按行追加的事件日志」，同 messageId
+  // 可能出现多行——入口行、收尾 patch 行（walOp:"patch"）、旧版全文重写留下的
+  // 重复行。读取侧不再按字段逐个打补丁式合并，而是统一折叠：
+  //   1) 到达序号 seq = 各行最小值（首次到达号，回填/补写不改变它）；
+  //   2) 版本号 updatedSeq = 各行最大值（增量同步据此重拉被补全的轮次）；
+  //   3) 内容载荷按行序「后写覆盖」，任一载荷字段有值即保留，空值不覆盖旧值；
+  //   4) 未识别的键（以后新增的图片/文件/卡片/语音等）原样收进 extra 透传。
   const byKey = new Map<string, WalTranscriptTurn>();
   for (const name of ordered) {
     for (const base of [actorDir, dir]) {
@@ -328,183 +558,79 @@ export async function readActorTranscriptFromWal(
       } catch {
         continue; // 该来源这一天没有文件
       }
-    for (const line of raw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let entry: WalRawEntry;
-      try {
-        entry = JSON.parse(trimmed) as WalRawEntry;
-      } catch {
-        continue; // 半截行（进程被杀）跳过，不影响其余
-      }
-      if (entry.actorId !== actorId) continue;
-      if (!matchesThread(entry, actorId, threadId)) continue;
-      const userText = (entry.userText ?? "").trim();
-      const assistantText = (entry.assistantText ?? "").trim();
-      // 纯媒体卡轮 / 明日预览轮没有正文，但整轮内容全在 mediaCards /
-      // eveningDigest / bubbles 里。只按正文判空会把它们当脏行丢掉——
-      // 下游 chat-data 已支持下发无正文的卡轮，这里必须先保留。
-      const hasStructuredPayload =
-        (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) ||
-        (Array.isArray(entry.userImageUrls) &&
-          entry.userImageUrls.length > 0) ||
-        (entry.eveningDigest !== undefined &&
-          entry.eveningDigest !== null &&
-          typeof entry.eveningDigest === "object") ||
-        (Array.isArray(entry.bubbles) &&
-          entry.bubbles.some(
-            (b) =>
-              !!b &&
-              typeof b === "object" &&
-              typeof b.id === "string" &&
-              typeof b.text === "string" &&
-              b.text.trim().length > 0,
-          )) ||
-        (entry.summaryCard !== undefined &&
-          entry.summaryCard !== null &&
-          typeof entry.summaryCard === "object") ||
-        (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) ||
-        (!!entry.voiceMessage &&
-          typeof entry.voiceMessage === "object" &&
-          typeof entry.voiceMessage.mediaUrl === "string" &&
-          entry.voiceMessage.mediaUrl.trim().length > 0);
-      if (!userText && !assistantText && !hasStructuredPayload) continue;
-      const ts = entryTsMs(entry);
-      const key = entry.messageId?.trim() || `${ts ?? name}:${userText.slice(0, 80)}`;
-      // 单轮删除墓碑：已删轮次不下发（按 messageId 精确匹配；旧行无 id 时墓碑
-      // 亦按 ts+userText 合成的 key 写入，两端一致）。放在去重之前，确保被删的
-      // 轮次即使有重复行也不会漏过。
-      if (deletedIds.has(key)) continue;
-      const turn: WalTranscriptTurn = { ts, userText, assistantText };
-      if (typeof entry.seq === "number" && entry.seq > 0) turn.seq = entry.seq;
-      if (typeof entry.updatedSeq === "number" && entry.updatedSeq > 0) {
-        turn.updatedSeq = entry.updatedSeq;
-      }
-      if (typeof entry.replyTs === "number" && entry.replyTs > 0) {
-        turn.replyTs = entry.replyTs;
-      }
-      if (typeof entry.order === "number" && entry.order > 0) {
-        turn.order = entry.order;
-      }
-      if (typeof entry.replyOrder === "number" && entry.replyOrder > 0) {
-        turn.replyOrder = entry.replyOrder;
-      }
-      if (entry.messageId?.trim()) turn.clientMessageId = entry.messageId.trim();
-      if (Array.isArray(entry.mediaCards) && entry.mediaCards.length > 0) {
-        turn.mediaCards = entry.mediaCards;
-      }
-      if (
-        entry.eveningDigest &&
-        typeof entry.eveningDigest === "object" &&
-        !Array.isArray(entry.eveningDigest)
-      ) {
-        turn.eveningDigest = entry.eveningDigest as Record<string, unknown>;
-      }
-      if (Array.isArray(entry.userImageUrls) && entry.userImageUrls.length > 0) {
-        turn.userImageUrls = entry.userImageUrls.filter(
-          (u): u is string => typeof u === "string" && u.startsWith("/agent/images/"),
-        );
-      }
-      // 分泡对账数组透传（2026-11-13）：只收 id+text 均非空串的泡，且整轮
-      // 至少一泡才挂字段——单泡塌缩轮（bubbles 长度 1）也透传，客户端按泡
-      // 重建后形态与当轮一致；空/脏结构静默忽略（旧行兼容）。
-      if (Array.isArray(entry.bubbles)) {
-        const cleanBubbles = entry.bubbles
-          .filter(
-            (b): b is { id: string; text: string; order?: number } =>
-              !!b &&
-              typeof b === "object" &&
-              typeof b.id === "string" &&
-              typeof b.text === "string" &&
-              b.text.trim().length > 0,
-          )
-          .map((b) => ({
-            id: b.id,
-            text: b.text,
-            ...(typeof b.order === "number" && b.order > 0 ? { order: b.order } : {}),
-          }));
-        if (cleanBubbles.length > 0) turn.bubbles = cleanBubbles;
-      }
-      if (
-        entry.summaryCard &&
-        typeof entry.summaryCard === "object" &&
-        !Array.isArray(entry.summaryCard)
-      ) {
-        turn.summaryCard = entry.summaryCard;
-      }
-      if (Array.isArray(entry.pushedCards) && entry.pushedCards.length > 0) {
-        turn.pushedCards = entry.pushedCards;
-      }
-      if (entry.voiceMessage && typeof entry.voiceMessage === "object") {
-        const vm = entry.voiceMessage;
-        const vmMediaUrl = typeof vm.mediaUrl === "string" ? vm.mediaUrl.trim() : "";
-        if (vmMediaUrl) {
-          const durationRaw = vm.durationMs;
-          turn.voiceMessage = {
-            messageId:
-              typeof vm.messageId === "string" && vm.messageId.trim()
-                ? vm.messageId.trim()
-                : (entry.messageId?.trim() ?? ""),
-            mediaUrl: vmMediaUrl,
-            durationMs:
-              typeof durationRaw === "number" && Number.isFinite(durationRaw) ? durationRaw : 0,
-            ...(typeof vm.transcript === "string" && vm.transcript.trim()
-              ? { transcript: vm.transcript.trim() }
-              : {}),
-            ...(typeof vm.provider === "string" && vm.provider.trim()
-              ? { provider: vm.provider.trim() }
-              : {}),
-          };
+      for (const line of raw.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let entry: WalRawEntry;
+        try {
+          entry = JSON.parse(trimmed) as WalRawEntry;
+        } catch {
+          continue; // 半截行（进程被杀）跳过，不影响其余
         }
-      }
-      const prev = byKey.get(key);
-      if (!prev) {
+        if (entry.actorId !== actorId) continue;
+        if (!matchesThread(entry, actorId, threadId)) continue;
+        const userText = (entry.userText ?? "").trim();
+        const assistantText = (entry.assistantText ?? "").trim();
+        if (!userText && !assistantText && !rowHasPayload(entry)) continue;
+        const ts = entryTsMs(entry);
+        const key = entry.messageId?.trim() || `${ts ?? name}:${userText.slice(0, 80)}`;
+        // 单轮删除墓碑：已删轮次不下发（按 messageId 精确匹配；旧行无 id 时墓碑
+        // 亦按 ts+userText 合成的 key 写入，两端一致）。放在折叠之前，确保被删的
+        // 轮次即使有重复行也不会漏过。
+        if (deletedIds.has(key)) continue;
+        // 独立成行的消息（语音条等）带 turnId：所属轮次被删时一并过滤。
+        const rowTurnId = entry.turnId?.trim();
+        if (rowTurnId && deletedIds.has(rowTurnId)) continue;
+
+        const prev = byKey.get(key);
+        const turn: WalTranscriptTurn = prev ?? { ts, userText: "", assistantText: "" };
+        // 正文：用户原文只补空不覆盖（patch 行通常不带 userText）；助手正文
+        // 后写覆盖（patch/定稿行就是最新版本），空串不覆盖已有正文。
+        if (!prev) turn.userText = userText;
+        else if (!turn.userText && userText) turn.userText = userText;
+        if (assistantText) turn.assistantText = assistantText;
+        // 到达序号取最小（首次落账的号），回填/补写不改变到达顺序。
+        const rowSeq =
+          typeof entry.seq === "number" && entry.seq > 0 ? entry.seq : undefined;
+        if (rowSeq != null) {
+          turn.seq = typeof turn.seq === "number" ? Math.min(turn.seq, rowSeq) : rowSeq;
+        }
+        const rowUpdated =
+          typeof entry.updatedSeq === "number" && entry.updatedSeq > 0
+            ? entry.updatedSeq
+            : undefined;
+        if (rowUpdated != null) {
+          turn.updatedSeq = Math.max(turn.updatedSeq ?? 0, rowUpdated);
+        }
+        if (typeof entry.replyTs === "number" && entry.replyTs > 0) {
+          turn.replyTs =
+            typeof turn.replyTs === "number"
+              ? Math.min(turn.replyTs, entry.replyTs)
+              : entry.replyTs;
+        }
+        // 首次分配的时间线排序键优先，后写行不重排已上屏的轮次。
+        if (turn.order == null && typeof entry.order === "number" && entry.order > 0) {
+          turn.order = entry.order;
+        }
+        if (typeof entry.replyOrder === "number" && entry.replyOrder > 0) {
+          turn.replyOrder =
+            typeof turn.replyOrder === "number"
+              ? Math.min(turn.replyOrder, entry.replyOrder)
+              : entry.replyOrder;
+        }
+        if (!turn.clientMessageId && entry.messageId?.trim()) {
+          turn.clientMessageId = entry.messageId.trim();
+        }
+        applyTypedPayload(turn, entry);
+        // 语音条没有可播地址、只有转写时，把转写兜底成正文，避免整轮变空。
+        const vm = turn.voiceMessage;
+        if (vm && !turn.assistantText && !vm.mediaUrl && vm.transcript) {
+          turn.assistantText = vm.transcript;
+        }
         byKey.set(key, turn);
-        continue;
-      }
-      // 同 messageId 的重复行（入口行 + 升级前追加的定稿行）：按「先到者」
-      // 丢弃会把整句回复吞掉。保留先到的到达序号，内容取带助手回复的一侧，
-      // 版本号取两行最大值——增量同步据此把补全后的这一轮重拉下来。
-      const assistantPayloadOf = (t: WalTranscriptTurn): boolean =>
-        Boolean(t.assistantText) ||
-        (t.mediaCards?.length ?? 0) > 0 ||
-        (t.bubbles?.length ?? 0) > 0 ||
-        t.eveningDigest != null ||
-        t.summaryCard != null ||
-        (t.pushedCards?.length ?? 0) > 0 ||
-        t.voiceMessage != null;
-      const keep =
-        assistantPayloadOf(turn) && !assistantPayloadOf(prev) ? turn : prev;
-      const other = keep === turn ? prev : turn;
-      const merged: WalTranscriptTurn = {
-        ...keep,
-        ts: prev.ts ?? turn.ts,
-        seq: prev.seq,
-        userText: prev.userText || turn.userText,
-      };
-      if (!merged.assistantText) merged.assistantText = other.assistantText;
-      if (!merged.mediaCards) merged.mediaCards = other.mediaCards;
-      if (!merged.bubbles) merged.bubbles = other.bubbles;
-      if (!merged.eveningDigest) merged.eveningDigest = other.eveningDigest;
-      if (!merged.userImageUrls) merged.userImageUrls = other.userImageUrls;
-      if (!merged.summaryCard) merged.summaryCard = other.summaryCard;
-      if (!merged.pushedCards) merged.pushedCards = other.pushedCards;
-      if (!merged.voiceMessage) merged.voiceMessage = other.voiceMessage;
-      if (!merged.clientMessageId) merged.clientMessageId = other.clientMessageId;
-      const updatedSeq = Math.max(prev.updatedSeq ?? 0, turn.updatedSeq ?? 0);
-      if (updatedSeq > 0) merged.updatedSeq = updatedSeq;
-      const replyTs = Math.max(prev.replyTs ?? 0, turn.replyTs ?? 0);
-      if (replyTs > 0) merged.replyTs = replyTs;
-      if (typeof prev.order === "number" || typeof turn.order === "number") {
-        merged.order = prev.order ?? turn.order;
-      }
-      const replyOrder = Math.max(prev.replyOrder ?? 0, turn.replyOrder ?? 0);
-      if (replyOrder > 0) merged.replyOrder = replyOrder;
-      byKey.set(key, merged);
       }
     }
   }
-
   return [...byKey.values()]
     // 清空点之前的轮次不下发（ts 缺省的兜底行保留，避免误删仅存的记录）
     .filter((t) => t.ts == null || t.ts > clearedAt)

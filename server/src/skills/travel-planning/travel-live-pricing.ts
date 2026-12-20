@@ -25,6 +25,13 @@ import {
 import { currentFlyaiSession } from "../../services/booking/quote/flyai-response-cache.js";
 import { transferHubCandidates } from "./travel-origin.js";
 import { geocodeCity } from "../../services/weather-service.js";
+import {
+  collectPlanImageNames,
+  collectSourceSpots,
+  collectStructuredSpotNames,
+  renderStructuredTravelPlan,
+  structureAiTravelPlan,
+} from "./travel-ai-plan-structurer.js";
 
 export type LivePriceKind = "exact" | "market" | "free";
 
@@ -939,6 +946,8 @@ export interface AiTravelPick {
   reason?: string;
   /** 条目下的全部要点行（标签 + 原文全文），自渲染用（2026-12-14 用户定稿：只取内容、用自己的格式渲染） */
   notes?: AiTravelNote[];
+  /** 精简后的一句介绍（2026-12-18：一次模型调用批量压短；景点=介绍句，酒店=点评句） */
+  blurb?: string;
 }
 
 /** 条目要点行：`- **标签**：内容`（标签可为空 = 未带格式的补充行） */
@@ -954,9 +963,15 @@ export interface AiTravelSection {
   level: number;
   kind: "attractions" | "hotels" | "flights" | null;
   items: AiTravelPick[];
+  /** 段内条目之前的普通段落（按段保留，不丢内容） */
+  preamble?: string[];
+  /** 表格等非条目原文行（如「7 天行程建议」表格）：原样按行保留，不拍平成一段 */
+  raw?: string[];
 }
 
 export interface AiTravelPlan {
+  /** 文档总标题（如「哈尔滨 7 天冰雪温泉行程（上海出发）」），渲染在正文最上方 */
+  title?: string;
   attractions: AiTravelPick[];
   hotels: AiTravelPick[];
   flights: AiTravelPick[];
@@ -975,33 +990,25 @@ export interface AiTravelPlan {
    * dayPlan 空），正文里根本没有日程。这里按内容形态全量收下，渲染层降一级输出。
    */
   dayPlan?: string[];
-  /**
-   * 内容守恒哨兵（2026-12-14）：解析过程中**没被任何分支接住**的实义行。
-   *
-   * 为什么需要它：这套解析是「按形态匹配」，飞猪换一种写法就整段接不住，而
-   * 接不住的代价是**静默消失**（无报错、无日志），用户看到的是「内容少了」而不是
-   * 「出错了」。2026-12-14 那次「三天日程全丢」正是如此。
-   *
-   * 所以解析时把接不住的行原文记在这里，上层据此判断「形态漂移了」：宁可整篇
-   * 回退消毒后的原文（排版差但一个字不少），也不许静默吞掉一段内容。
-   */
-  dropped?: string[];
-  /**
-   * 是否已用自有格式渲染（2026-12-14）。
-   *
-   * `true` = markdown 是自渲染稿，调用方可以带着配图再重排一次；
-   * `false`/缺省 = 走了「回退原文」分支，**任何调用方都不得再重排**
-   * （重排会把原文里解析不了的那部分一起丢掉，等于二次伤害）。
-   */
-  ownRender?: boolean;
-  /** 最终给用户看的 Markdown（成功解析时=自渲染稿，解析不出结构时=消毒后的原文） */
+  /** 最终给用户看的 Markdown：结构化渲染稿（唯一形态，2026-12-19 用户定稿） */
   markdown: string;
+  /**
+   * 配图目标（2026-12-19 动态结构）：原文全部 POI 链接名（住宿/交通排除），
+   * 与结构化模型并行预取图片，避免「一天只配第一张图」把其余景点漏掉。
+   */
+  imageTargets?: string[];
 }
 
-// 条目行：兼容 **[名字](链接)**（飞猪原生）与 [名字](链接)（消毒后）两种形态。
-const AI_ITEM_RE = /^(?:\*\*)?\[([^\]]+)\]\(([^)]+)\)(?:\*\*)?\s*(.*)$/;
+// 条目行：兼容 **[名字](链接)**（飞猪原生）与 [名字](链接)（消毒后）两种形态；
+// 2026-12-19 补：列表式条目 `- [名字](链接)`（住宿/通用分段常见，此前整段落进
+// preamble 被当成段内散句丢掉——厦门实测住宿 5 条全丢）。
+const AI_ITEM_RE = /^(?:[-*]\s+)?(?:\*\*)?\[([^\]]+)\]\(([^)]+)\)(?:\*\*)?\s*(.*)$/;
 // 要点行：- **亮点**：…（标签放宽到任意非 * 内容，兼容「权衡」等）
-const AI_NOTE_RE = /^[-*]\s*\*\*([^*]+)\*\*\s*[:：]\s*(.+)$/;
+const AI_NOTE_RE = /^(?:[-*]\s+)?\*\*([^*]+)\*\*\s*[:：]\s*(.+)$/;
+// 纯名加粗行（无链接条目，消毒后 spot_entity 也落成这个形态）：可带列表前缀
+const AI_BOLD_ITEM_RE = /^(?:[-*]\s+)?\*\*([^*]+)\*\*\s*$/;
+// 按天小标题（加粗形态）：**Day 1｜抵达 + 中山路老城** / **第1天…**
+const AI_BOLD_DAY_RE = /^\*\*\s*((?:Day|D)\s*\d+.*|第[一二三四五六七八九十百\d]+[天日].*?)\s*\*\*$/i;
 
 /**
  * ai-search 成稿消毒（2026-12-14 用户反馈：满屏网址 + 机器串泄漏）。
@@ -1014,7 +1021,7 @@ const AI_NOTE_RE = /^[-*]\s*\*\*([^*]+)\*\*\s*[:：]\s*(.+)$/;
  *    顶出来（满屏网址的根因）；去掉外层加粗后客户端把链接渲染成可点击的名字，
  *    URL 藏进点击目标。
  */
-function sanitizeAiTravelMarkdown(md: string): string {
+export function sanitizeAiTravelMarkdown(md: string): string {
   return md
     .replace(/<spot_entity>([\s\S]*?)<\/spot_entity>/g, (_m: string, body: string) => {
       const name = /name[:：]\s*([^;；]+)/.exec(body)?.[1]?.trim() ?? "";
@@ -1028,10 +1035,9 @@ function sanitizeAiTravelMarkdown(md: string): string {
 /**
  * 解析 ai-search 的 Markdown 成稿（2026-12-14 重构：分段全量解析）。
  *
- * 上层（2026-12-14 用户定稿）只用它的**内容**、用我们自己的格式重排渲染，
- * 飞猪原文不再直接进气泡。所以这里按「### 分段标题 + 条目行 + 要点行」三层
- * 全量解析成分段结构（sections + dayPlan + summary），渲染层据此重组；
- * 任何一层对不上就当没有，上层保留消毒后的原文兜底。
+ * 上层只用它的**内容**（候选/配图目标），正文由结构化成稿链路渲染。这里按
+ * 「### 分段标题 + 条目行 + 要点行」三层全量解析出候选（sections + dayPlan +
+ * summary），不参与正文排版（2026-12-19 起正文只有结构化渲染一条路径）。
  * 价格/余票一律不从这里取（它自己也不保证）。
  */
 export function parseAiTravelPlan(markdown: string): AiTravelPlan {
@@ -1040,12 +1046,38 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
   const summary: string[] = [];
   const dayPlan: string[] = [];
   const intro: string[] = [];
-  const dropped: string[] = [];
   let section: AiTravelSection | "summary" | "dayPlan" | null = null;
   let current: AiTravelPick | null = null;
-  for (const raw of markdown.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
+  const lines = markdown
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  // 后面是不是紧跟「按天」子标题（Day 1 / 第1天）：区分「## 三天行程建议」这种
+  // 日程容器（提前整段排最前）与「六、7 天行程建议」这种只有表格的正文分段
+  const nextHeadingIsDay = (from: number): boolean => {
+    for (let j = from + 1; j < lines.length; j++) {
+      const m = /^#{1,6}\s*(.+)$/.exec(lines[j]!);
+      if (!m) continue;
+      const t = m[1]!.trim();
+      return /^(?:Day|D)\s*\d+/i.test(t) || /^第[一二三四五六七八九十百\d]+[天日]/.test(t);
+    }
+    return false;
+  };
+  // 同一分段内是否用加粗行写按天日程（`**Day 1｜抵达 + 中山路老城**` 形态，2026-12-19
+  // 厦门实测）：飞猪并非总把 Day 写成 ### 标题，这种形态下整段应进 dayPlan，绝不能
+  // 把每个 Day 当成一个「景点条目」、把当天行程压成一句短评。
+  const sectionHasBoldDay = (from: number): boolean => {
+    for (let j = from + 1; j < lines.length; j++) {
+      const l = lines[j]!;
+      if (/^#{1,6}\s/.test(l)) return false;
+      if (AI_BOLD_DAY_RE.test(l)) return true;
+    }
+    return false;
+  };
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li]!;
+    // 分隔线（--- / *** / ___）不是正文内容：此前会被当条目要点或日程行漏进成稿
+    if (/^([-*_])\1{2,}$/.test(line)) continue;
     const heading = /^#{1,6}\s*(.+)$/.exec(line);
     if (heading) {
       const title = heading[1]!.trim();
@@ -1057,24 +1089,45 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
       else if (/^(?:Day|D)\s*\d+/i.test(title) || /^第[一二三四五六七八九十百\d]+[天日]/.test(title)) {
         dayPlan.push(`${"#".repeat(level)} ${title}`);
         section = "dayPlan";
-      } else if (/行程|日程|按天|每日安排|路线安排|玩法安排/.test(title)) {
+      } else if (
+        /行程建议|行程安排|行程参考|日程|按天|每日安排|路线安排|玩法安排/.test(title) &&
+        (nextHeadingIsDay(li) || sectionHasBoldDay(li))
+      ) {
+        // 只有后面真跟 Day 1/第1天 子标题（或加粗 Day 行）的才是「按天日程容器」，整段提前；
+        // 「六、7 天行程建议」+表格 这类正文分段就地渲染（2026-12-18 二次修：
+        // 只看标题关键词或级别，会把表格分段误抓进 dayPlan 提前到全文最前）。
         dayPlan.push(`${"#".repeat(level)} ${title}`);
         section = "dayPlan";
       } else {
-        const known: AiTravelSection = {
-          title,
-          level,
-          kind: /酒店|民宿|住宿/.test(title)
-            ? "hotels"
-            : /航班|机票|交通/.test(title)
-              ? "flights"
-              : /景点|景区|游玩|玩法|乐园/.test(title)
-                ? "attractions"
-                : null,
-          items: [],
-        };
-        sections.push(known);
-        section = known;
+        const kind: AiTravelSection["kind"] = /酒店|民宿|住宿/.test(title)
+          ? "hotels"
+          : /航班|机票|交通|去程|返程|车次|高铁|动车|中转/.test(title)
+            ? "flights"
+            : /景点|景区|游玩|玩法|乐园/.test(title)
+              ? "attractions"
+              : null;
+        // 文档总标题（「## 哈尔滨 7 天冰雪温泉行程（上海出发）」）：首个带行程语义的
+        // 标题、级别 ≤2 且不属于任何分类分段 → 存 title 置顶渲染，不能当普通分段
+        // （它没有条目，会被 `!items.length` 整段丢掉）。
+        // 2026-12-19 修正：「行程总览/行程框架/行程安排/行程建议」本身是分段标题
+        // （下面常跟表格），不能误判成文档总标题，否则表格会挂到空 section=null 丢内容。
+        const overviewHeading = /总览|概览|框架|日程|安排|建议|参考|清单|路线/.test(title);
+        const looksLikeDocTitle =
+          !plan.title &&
+          sections.length === 0 &&
+          dayPlan.length === 0 &&
+          level <= 2 &&
+          kind === null &&
+          !overviewHeading &&
+          /(行程|攻略|旅游|旅行|自由行|之旅|\d+\s*天)/.test(title);
+        if (looksLikeDocTitle) {
+          plan.title = title;
+          section = null;
+        } else {
+          const known: AiTravelSection = { title, level, kind, items: [] };
+          sections.push(known);
+          section = known;
+        }
       }
       continue;
     }
@@ -1087,6 +1140,14 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
       continue;
     }
     if (section) {
+      // 表格行（「7 天行程建议」等）按原文整行保留，不参与条目/要点解析
+      if (/^\|/.test(line)) {
+        const sec = section as AiTravelSection;
+        if (!sec.raw) sec.raw = [];
+        // 去掉单元格里的加粗标记（**）后再保留，避免「**D1**」这类原始符号漏进正文
+        sec.raw.push(line.replace(/\*\*/g, ""));
+        continue;
+      }
       const item = AI_ITEM_RE.exec(line);
       if (item) {
         current = { name: item[1]!.trim(), url: item[2]!.trim(), notes: [] };
@@ -1094,8 +1155,8 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
         continue;
       }
       // 纯名加粗行（无链接条目，消毒后 spot_entity 也落成这个形态）：自成一条
-      const boldName = /^\*\*([^*]+)\*\*$/.exec(line);
-      if (boldName) {
+      const boldName = AI_BOLD_ITEM_RE.exec(line);
+      if (boldName && !AI_NOTE_RE.test(line)) {
         current = { name: boldName[1]!.trim(), notes: [] };
         section.items.push(current);
         continue;
@@ -1113,18 +1174,21 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
         });
         continue;
       }
-      // 接不住：既不是条目、也不是要点、又没有归属条目可挂。
-      // 原文记进哨兵（去符号后 ≥4 字的才算「实义行」，纯分隔线/短标签不计），
-      // 上层据此放弃自渲染、回退原文——绝不再静默吞掉。
+      // 段内条目之前的普通段落（如「飞猪航线数据显示…」）：旧实现记 dropped
+      // 按所属分段保留（preamble），不丢内容。
       const leftover = line.replace(/^[-*>\s]+/u, "").trim();
-      if (leftover.length >= 4) dropped.push(leftover);
+      if (leftover) {
+        const sec = section as AiTravelSection;
+        if (!sec.preamble) sec.preamble = [];
+        sec.preamble.push(leftover);
+      }
       continue;
     }
-    // 首个标题之前的正文 = 总述（此前丢弃，2026-12-14 补回）
-    intro.push(line.replace(/^[-*]\s*/, "").trim());
+    // 首个标题之前的正文 = 总述（此前丢弃，2026-12-14 补回）；文档标题后的
+    // 引用提示行（「> 以下内容基于飞猪搜索结果整理…」）同样归入总述，去掉引用符
+    intro.push(line.replace(/^[-*>\s]+/u, "").trim());
   }
   plan.sections = sections;
-  if (dropped.length) plan.dropped = dropped;
   if (dayPlan.length) plan.dayPlan = dayPlan;
   if (intro.length) plan.intro = intro.join("\n");
   const picksOf = (kind: NonNullable<AiTravelSection["kind"]>): AiTravelPick[] =>
@@ -1149,103 +1213,23 @@ export function parseAiTravelPlan(markdown: string): AiTravelPlan {
     }
     return out;
   };
+  // 未命中关键词的条目分段（如「二、看冰雪（冰雕 / 雪雕）」「三、玩雪 / 滑雪」「四、泡温泉」）
+  // 本质仍是推荐景点：归为 attractions，统一走 名→一句→图 布局与配图解析（2026-12-18）。
+  // 2026-12-19 修正：飞猪会把住宿按片区起标题（「松北区（冰雪大世界/太阳岛片区，
+  // 冰雪行程首选）」「温泉度假（泡汤专属）」），标题不带「酒店/住宿」字样但条目名
+  // 全是酒店/度假村——不能一律当景点塞配图，按条目名多数票判住宿。
+  const HOTEL_NAME_RE =
+    /酒店|饭店|宾馆|民宿|客栈|公寓|青旅|度假村|Club\s*Med|希尔顿|万豪|香格里拉|洲际|皇冠假日|凯悦|喜来登|威斯汀|亚朵|全季|如家|汉庭|锦江之星|维也纳|丽枫|铂尔曼|温德姆|雅高/i;
+  for (const s of sections) {
+    if (s.kind || s.items.length === 0) continue;
+    const hotelish = s.items.filter((it) => HOTEL_NAME_RE.test(it.name)).length;
+    s.kind = hotelish * 2 > s.items.length ? "hotels" : "attractions";
+  }
   plan.attractions = dedupe(picksOf("attractions"), 6);
   plan.hotels = dedupe(picksOf("hotels"), 4);
   plan.flights = dedupe(picksOf("flights"), 4);
   if (summary.length) plan.summary = summary.join("\n").slice(0, 600);
   return plan;
-}
-
-/**
- * 内容守恒校验（2026-12-14 加固）：这份 ai-search 成稿能否安全走「自有格式重排」。
- *
- * 为什么非要有这道闸：解析器是**按形态匹配**，飞猪换一种写法就整段接不住，而代价是
- * **静默消失**——旧实现 sections 解析出 5 条、`### Day 1` 之后整段日程全被吞，正文
- * 照样下发，用户只看到「内容变少了」。所以光看「有没有结构」不够，必须算「丢了多少」。
- *
- * 判据：接不住的实义字符 > max(20 字, 输入实义字符的 3%) → 判定形态漂移。
- *  - 宽容度：单行短噪音（「以上价格为参考」之类）不触发；真实样本实测 0 字；
- *  - 敏感度：一段日程 / 一整个板块被吞（几十上百字）一定触发。
- * 触发后调用方**整篇回退消毒原文**：排版差一点，但一个字不少。宁可难看，不可少内容。
- *
- * 导出是为了让回归测试直接锁这条判据（`test/travel-ai-search-plan-render.test.ts`）。
- */
-export function assessAiPlanDrift(
-  plan: AiTravelPlan,
-  sanitized: string,
-): { droppedChars: number; totalChars: number; drifted: boolean } {
-  const droppedChars = (plan.dropped ?? []).reduce((n, s) => n + s.length, 0);
-  const totalChars = sanitized
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .reduce(
-      (n, l) =>
-        n +
-        l
-          .replace(/^[-*#>\s]+/u, "")
-          .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-          .replace(/\*\*/g, "").length,
-      0,
-    );
-  return { droppedChars, totalChars, drifted: droppedChars > Math.max(20, totalChars * 0.03) };
-}
-
-/**
- * 用我们自己的 Markdown 格式重排 ai-search 的内容（2026-12-14 用户定稿）。
- *
- * 只取飞猪的内容（条目名/链接/亮点/推荐理由/权衡/行程参考/总结），
- * 结构由我们定：条目名裸链接（客户端渲染成可点击名字，URL 不裸露）、
- * 要点行统一 `- 标签：内容`、机器标记与加粗包链接不复存在。
- * 任何一段没有内容就不输出该段标题（wrapper 标题不保留）。
- */
-export function renderAiTravelPlanOwn(
-  plan: AiTravelPlan,
-  /**
-   * 景点配图（2026-12-14 用户要求「推荐景点各配一张图」）：条目名 → 图片 URL。
-   * 由调用方查本地媒体库得到（不联网、不改缓存内容）；查不到就不配图。
-   */
-  images?: Record<string, string>,
-): string {
-  const out: string[] = [];
-  // 总述段：飞猪成稿的第一段原样作开场（不加标题，避免满篇标题）
-  if (plan.intro?.trim()) {
-    out.push(plan.intro.trim());
-    out.push("");
-  }
-  // 按天日程：原文行**整体降一级**（## 三天行程建议 → ###，### Day 1 → ####），
-  // 列表行（- 上午：…）原样保留——这是用户最要看的部分，一个字都不能丢。
-  if (plan.dayPlan?.length) {
-    for (const line of plan.dayPlan) {
-      const h = /^(#{1,6})\s+(.+)$/.exec(line);
-      if (h) out.push(`${"#".repeat(Math.min(h[1]!.length + 1, 6))} ${h[2]!.trim()}`);
-      else out.push(line);
-    }
-    out.push("");
-  }
-  for (const s of plan.sections ?? []) {
-    if (!s.items.length) continue;
-    // 段标题用 ###（客户端 = 二级板块标题）；条目名再低一级用 ####
-    out.push(`${"#".repeat(Math.min(Math.max(s.level, 3), 4))} ${s.title}`);
-    for (const it of s.items) {
-      // 条目名做小标题：有链接时名字本身就是点击目标，URL 不裸露
-      out.push(`#### ${it.url ? `[${it.name}](${it.url})` : it.name}`);
-      // 景点配图一张，放在名字下、要点上
-      const img = images?.[it.name];
-      if (img) out.push(`![${it.name}](${img})`);
-      for (const n of it.notes ?? []) {
-        const text = n.text.trim();
-        if (!text) continue;
-        out.push(n.label ? `- ${n.label}：${text}` : `- ${text}`);
-      }
-      out.push("");
-    }
-  }
-  if (plan.summary?.trim()) {
-    out.push("### 总结");
-    out.push(plan.summary.trim());
-  }
-  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**
@@ -1277,12 +1261,21 @@ function normalizePlanQuery(q: string): string {
 /**
  * 需求对齐后一次性问 ai-search，拿一份给用户看的 Markdown 成稿 + 解析出的候选。
  *
- * 只有 1 次调用；失败、超时、限流、正文过短都返回 null，调用方回退同城热榜，
- * 不允许让整条链路跟着一起挂。
+ * 唯一成稿路径（2026-12-19 用户定稿）：ai-search 原文 → 一次模型结构化 → 守恒校验
+ * → 自有渲染。没有第二条渲染路径：ai-search、结构化、校验任一步失败都返回 null，
+ * 上层如实失败（不换版式、不退回原文/老引擎）。
  */
 export async function lookupAiTravelAdvice(
   query: string,
   runnerFn: FlyAiRunner = runner,
+  opts?: {
+    actorId?: string;
+    /**
+     * 景点配图解析回调（2026-12-19 并行工程）：传入后与结构化模型**同时起飞**，
+     * 渲染时带图；两者互不依赖（配图只看条目名，结构化只归类改写）。
+     */
+    resolveImages?: (plan: AiTravelPlan) => Promise<Record<string, string>>;
+  },
 ): Promise<AiTravelPlan | null> {
   const q = (query ?? "").trim();
   if (q.length < 6) return null;
@@ -1291,45 +1284,84 @@ export async function lookupAiTravelAdvice(
   const key = `ai-plan|${normalized || q}`;
   try {
     return await cached(key, CACHE_TTL_MS.attraction, async () => {
-      // ai-search 是一次完整语义搜索+成稿，线上实测稳定 21~23s；20s 会被掐断成空输出，
-      // 导致本该走新路由的请求全部降级到老引擎（出 POI 地图卡）。给 60s，留波动与空输出重试余量。
+      // 失败用「快失败」缓存（60s）而不是把 null 当成功缓存 10 分钟：没有兜底路径后，
+      // 一次模型抽风不该让同一问句十分钟内都出不了稿。
+      const fail = (reason: string): never => {
+        throw new Error(`ai-plan: ${reason}`);
+      };
+      // ai-search 是一次完整语义搜索+成稿，线上实测稳定 21~23s，给 60s 留波动余量。
       const res = await runnerFn(["ai-search", "--query", q], 60_000);
-      if (!res.ok || !res.stdout.trim()) return null;
+      if (!res.ok || !res.stdout.trim()) return fail("ai-search 无输出");
       let env: unknown;
       try {
         env = JSON.parse(res.stdout);
       } catch {
-        return null;
+        return fail("ai-search 返回不是合法 JSON");
       }
-      if (!isRecord(env)) return null;
-      if (env.status !== undefined && Number(env.status) !== 0) return null;
+      if (!isRecord(env)) return fail("ai-search 返回形状不对");
+      if (env.status !== undefined && Number(env.status) !== 0) {
+        return fail(`ai-search status=${String(env.status)}`);
+      }
       const data = env.data ?? env.result;
       let md = "";
       if (typeof data === "string") md = data;
       else if (isRecord(data)) md = strOf(data, "markdown") || strOf(data, "content") || strOf(data, "text");
-      if (!md.trim()) return null;
+      if (!md.trim()) return fail("ai-search 正文为空");
       const sanitized = sanitizeAiTravelMarkdown(md);
+      // 解析只保留候选（景点/酒店/航班）与配图目标，正文一律由结构化渲染。
       const plan = parseAiTravelPlan(sanitized);
-      // 2026-12-14 用户定稿：只用 ai-search 的内容，正文用我们自己的格式渲染。
-      // 解析出任何条目/行程参考才重排；纯散文型回答（无结构）保留消毒后原文兜底。
-      const verdict = assessAiPlanDrift(plan, sanitized);
-      if (verdict.drifted) {
-        console.warn(
-          `[ai-plan] 输出形态漂移：${plan.dropped!.length} 行接不住（${verdict.droppedChars}/${verdict.totalChars} 字），回退原文渲染。样例：${plan.dropped!.slice(0, 2).join(" | ").slice(0, 120)}`,
+      plan.imageTargets = collectPlanImageNames(sanitized);
+
+      const parallelStartedAt = Date.now();
+      const imagesPromise: Promise<Record<string, string>> = opts?.resolveImages
+        ? opts.resolveImages(plan).catch(() => ({}))
+        : Promise.resolve({});
+      const [structured, images] = await Promise.all([
+        structureAiTravelPlan(sanitized, opts?.actorId),
+        imagesPromise,
+      ]);
+      if (opts?.resolveImages) {
+        console.info(
+          `[ai-plan] 结构化+配图并行完成 ${Date.now() - parallelStartedAt}ms（配图 ${Object.keys(images).length} 张，已内嵌渲染）`,
         );
       }
-      const hasStructure =
-        !verdict.drifted &&
-        ((plan.sections ?? []).some((s) => s.items.length > 0) || (plan.dayPlan?.length ?? 0) > 0);
-      if (hasStructure) {
-        plan.markdown = renderAiTravelPlanOwn(plan);
-        plan.ownRender = true;
+      if (!structured) return fail("结构化未产出合格成稿");
+      // 模型可能改写景点名：用原文「链接 → 名字」表回查，配图 key 不错位。
+      const sourceNameByUrl = new Map(
+        collectSourceSpots(sanitized)
+          .filter((s): s is { name: string; url: string } => !!s.url)
+          .map((s) => [s.url, s.name]),
+      );
+      // 模型在正文里写了、原文却没有链接/bold 的 POI（中央大街、极地公园…）：
+      // 第一轮配图按原文链接名抓，抓不到这些名字；这里补抓一轮，5s 封顶，
+      // 拿不到就照常渲染（宁缺图不拖慢成稿）。
+      if (opts?.resolveImages) {
+        const sourceNames = new Set(sourceNameByUrl.values());
+        const missing = collectStructuredSpotNames(structured)
+          .filter((n) => !images[n] && !sourceNames.has(n))
+          .slice(0, 10);
+        if (missing.length) {
+          const more = await Promise.race([
+            opts
+              .resolveImages({ ...plan, imageTargets: missing })
+              .catch(() => ({}) as Record<string, string>),
+            new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve({}), 5_000)),
+          ]);
+          if (Object.keys(more).length) {
+            Object.assign(images, more);
+            console.info(
+              `[ai-plan] 补抓无链接景点配图 ${Object.keys(more).length}/${missing.length} 张`,
+            );
+          }
+        }
       }
-      // 新一轮链路里 Markdown 本身就是给用户看的正文：解析不出条目也照用，
-      // 只有整段空/过短才当失败（上层回退同城热榜）。
-      return plan.markdown.trim().length >= 20 ? plan : null;
+      plan.markdown = renderStructuredTravelPlan(structured, images, sourceNameByUrl);
+      if (plan.markdown.trim().length < 20) return fail("成稿过短");
+      return plan;
     });
-  } catch {
+  } catch (err) {
+    // 单一路径失败：返回 null，由上层如实失败（不换版式、不回退老引擎）。
+    console.warn("[ai-plan] 本次不出稿:", err instanceof Error ? err.message : err);
     return null;
   }
 }

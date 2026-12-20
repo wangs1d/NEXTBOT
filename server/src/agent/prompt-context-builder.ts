@@ -12,12 +12,12 @@ import { buildEventRecallBlock } from "../agentic-memory/event-auto-recall.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "./recall-planner.js";
 import { CAPABILITY_DOMAINS, type CapabilityDomain } from "./agent-capabilities.js";
 import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
-import { buildFreshnessFact } from "./freshness-signal.js";
 import {
   buildCurrentTimePrompt,
 } from "./prompt-builder.js";
 import { buildTaskContextPrompt } from "./task-context.js";
 import { buildSessionSkillChatTools } from "../skills/skill-openai-bridge.js";
+import { compositeInvocationForAbsorbedTool } from "../external-model/composite-chat-tools.js";
 import { SKILL_MANAGE_CHAT_TOOLS } from "../tools/skill-manage-tools.js";
 import type { SkillManager } from "../skills/index.js";
 import type { AgentMemorySyncService } from "../services/agent-memory-sync-service.js";
@@ -152,11 +152,6 @@ function formatReportAge(deltaMs: number): string | undefined {
   return `${Math.floor(minutes / 60)} 小时前`;
 }
 
-/** 把时效事实行并入【当前时间】动态块（无命中原样返回）。 */
-function withFreshnessFact(timeBlock: string, userText?: string): string {
-  const fact = buildFreshnessFact(userText?.trim() || undefined);
-  return fact ? `${timeBlock}\n${fact}` : timeBlock;
-}
 
 /**
  * 人格层行为约束块（2026-10-22 复审：能力总览不再进 prompt）。
@@ -168,10 +163,10 @@ function withFreshnessFact(timeBlock: string, userText?: string): string {
  */
 function buildAgentBehaviorPrompt(): string {
   return [
-    "【调度原则】简单问题直接回答；需要实时信息时先查再答；复杂或多步骤任务交给后台任务执行流程处理。",
+    "【调度原则】简单问题直接回答；需要实时信息时先查再答；有能一次给出完整结果的一站式工具（如整段行程规划、导航、日程创建）就直接用它，不要先用搜索/比价/能力查询工具做前置调研，只有它明确不覆盖或失败时才拆用其它工具；复杂或多步骤任务交给后台任务执行流程处理。",
     "【执行约束】涉及消费、转账、桌面高权限操作或状态敏感任务时，必须先读取对应工具返回的实时状态，不凭记忆假设。",
     "【真人感·行动宣告】本轮要调信息型/动作型工具时，先用一句口语化的短话告诉用户你要去做什么，只说这一句就立刻调用工具——不要在调用前展开思考、分析、列计划或自我讨论，那些内容一律不写给用户；然后在同一回合基于真实返回回答，不要只宣告不行动。若声明要办某事却无法实际执行，务必明确告诉用户办不到，禁止用空口承诺替代真实结果。档案/记忆类写入静默执行，不需要宣告，也不需要向用户交代写入过程。",
-    "【能力边界】本块不含完整工具清单；不确定自己有没有某能力时，先用工具目录检索确认，不要凭印象断言。",
+    "【能力边界】本块不含完整工具清单；只有用户明确问「你会什么 / 能不能办某件事」时才查能力目录，正在办具体事项时不要先查能力或试探工具，直接调用对应业务工具（能办会执行，办不了会返回明确错误）；介绍能力以工具实际返回为准，不要凭印象夸大。",
   ].join("\n");
 }
 
@@ -878,13 +873,9 @@ export class PromptContextBuilder {
       // 一行动态文本，走动态层不伤 prefix cache；缺它模型会拿「没有注入时间」当
       // 借口拒绝办事（真机实证：「明天天气」轮自称无时间无天气权限）。
       // 【对话时间轴】同样改为每轮注入（2026-10-23 删除按需闸，见 abstract-chat-provider）。
-      // 2026-12-02 追加时效事实行（同一动态块）：「时效话题要不要先检索」的根源
-      // 是模型对自身知识是否过期没有可靠感知——分类交给确定性词表（事实），
-      // 检索决策留给模型。替代此前 schema/system prompt 里的强制检索措辞。
-      currentTime: withFreshnessFact(
-        buildCurrentTimePrompt(new Date(), this.resolveUserTimezone(input.actorId)),
-        input.userText,
-      ),
+      // 2026-12-17：原「时效事实行」软提示已随预检索统一分类器（search-need-signal）
+      // 一并撤除——需要检索的轮由服务端确定性预检索并注入证据块，不再靠 prompt 提醒模型。
+      currentTime: buildCurrentTimePrompt(new Date(), this.resolveUserTimezone(input.actorId)),
       ...(buildDeviceEnvironmentBlock(input.deviceClass)
         ? { deviceEnvironment: buildDeviceEnvironmentBlock(input.deviceClass) }
         : {}),
@@ -1080,13 +1071,18 @@ export class PromptContextBuilder {
    * 技能显示名取自 SkillManager，缺失时回退工具名（不阻断执行）。
    */
   private buildForcedSkillDirective(forcedSkills: readonly string[]): string {
-    const labels = forcedSkills.map(
-      (name) => this.deps.skillManager?.get(name)?.displayName ?? name,
-    );
+    const labels = forcedSkills.map((name) => {
+      const label = this.deps.skillManager?.get(name)?.displayName ?? name;
+      // 被复合工具收编的技能/旧工具名（travel.plan-itinerary → travel + action=plan）：
+      // 直接告诉模型真实工具与动作，避免点名后还在找不存在的同名工具而犹豫。
+      const inv = compositeInvocationForAbsorbedTool(name);
+      return inv ? `${label}（调用 ${inv.tool}，action=${inv.action}）` : label;
+    });
     return (
-      `【本轮指定技能】\n用户已在输入区显式选择：${labels.join("、")}。` +
-      "本轮必须调用对应工具完成，不得自行手写结果、不得跳过工具或改用其它路径替代；" +
-      "工具回执是唯一事实源。"
+      `【本轮指定技能·最高优先级】\n本轮必须使用：${labels.join("、")}。\n` +
+      "动作顺序：本轮只调用这一个工具——在它之前不要输出面向用户的正文、不要先追问（缺的信息按用户原话交给工具处理），" +
+      "也不要先或并行调用搜索、比价、天气查询、能力查询等任何其它工具（该工具一次会给出完整结果，拿到回执后再决定要不要补别的）；" +
+      "不得自行手写结果、不得跳过工具或改用其它路径替代；拿到回执后再决定要说什么，工具回执是唯一事实源。"
     );
   }
 

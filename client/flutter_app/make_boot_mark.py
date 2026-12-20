@@ -1,9 +1,9 @@
 """Build the boot/onboarding brand mark bitmap from the icon source image.
 
-The icon source (default: the black-hole glyph dropped on the Desktop) is a
-white glyph on a near-black, grainy square. Flutter paints the mark as emissive
-light, so what ships is a tight crop holding pure white + alpha (grain and
-background removed). No halo/ghost is kept below the tail (2026-12-16).
+The icon source (default: brand-src/icon.png, the product icon supplied by the
+user) is a white glyph on a near-black, grainy square. Flutter paints the mark
+as emissive light, so what ships is a tight crop holding pure white + alpha
+(grain and background removed). No halo/ghost is kept below the tail.
 
     python make_boot_mark.py [-src <icon.png>]
 
@@ -27,7 +27,7 @@ PAD = 12
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-src", default=r"C:\Users\Administrator\Desktop\黑洞的含义-无虚影.png")
+    ap.add_argument("-src", default=os.path.join(HERE, "brand-src", "icon.png"))
     args = ap.parse_args()
 
     lum = Image.open(args.src).convert("RGB").convert("L")

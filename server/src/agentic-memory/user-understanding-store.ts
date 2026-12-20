@@ -406,6 +406,23 @@ export class UserUnderstandingStore {
     ].join("\n");
   }
 
+  /**
+   * Memory Center 精确遗忘：按稳定 id 下线单条理解（含 pending），
+   * 历史行保留可追溯（status=superseded, superseded_by='forget'）。
+   */
+  forgetById(actorId: string, id: string): boolean {
+    const targetId = id?.trim();
+    if (!actorId || !targetId) return false;
+    const result = this.db
+      .prepare(
+        `UPDATE user_understanding
+         SET status = 'superseded', superseded_at = ?, superseded_by = 'forget'
+         WHERE actor_id = ? AND id = ? AND status IN ('active','pending')`,
+      )
+      .run(new Date().toISOString(), actorId, targetId);
+    return result.changes > 0;
+  }
+
   /** 关键词遗忘当前理解；历史保留，但不再参与注入。 */
   clearMatching(actorId: string, keyword: string): number {
     const actor = actorId?.trim();

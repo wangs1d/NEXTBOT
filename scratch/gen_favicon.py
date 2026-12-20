@@ -1,6 +1,6 @@
 from PIL import Image
 
-src = r"C:\Users\Administrator\Desktop\Ws.png"
+src = r"E:\ws-project\NextBot\client\flutter_app\brand-src\icon.png"
 out_dir = r"E:\ws-project\NextBot\server\public\assets"
 
 im = Image.open(src).convert("RGB")

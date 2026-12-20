@@ -50,6 +50,14 @@ const RISK_CONTROL_ERROR =
 const RISK_CONTROL_COOLDOWN_MS = 120_000;
 /** 触发风控后的熔断截止时刻：期间不再起 CLI（每次都只会再撞一次 403）。 */
 let riskControlUntil = 0;
+/**
+ * 飞猪 MCP 限流（HTTP 429，stdout 为空）。实测 2026-12-18：ai-search 规划轮
+ * 并发补 4 个景点官图时，飞猪对后两个直接回 429。429 是瞬时错误，退避重试即可；
+ * 与 403 风控不同，不能直接当失败（否则缺图且被写入失败缓存）。
+ */
+const RATE_LIMIT_RE = /HTTP 429|Too Many Requests|rate limit/i;
+const RATE_LIMIT_RETRIES = 2;
+const RATE_LIMIT_BACKOFF_MS = 450;
 
 /** 退出崩溃的断言每回都有，不算信息；其余 stderr（风控/鉴权/网络）才是真报错。 */
 function stderrNotes(stderr: string): string {
@@ -277,6 +285,37 @@ export function createDefaultFlyAiRunner(): FlyAiRunner {
     } finally {
       releaseCliSlot();
     }
+    // 429 限流退避重试（2026-12-18 根因修复）：日志实证 search-poi 补官图撞
+    // `MCP HTTP 429` 时 stdout 为空、stderr 带 429，此前既不重试、又被景点缓存
+    // 当「成功结果（无图/无价）」存 10 分钟 → 景点整轮缺图。这里在超时预算内
+    // 释放 CLI 槽再等待（不堵其它查询），指数退避 + 抖动重试至多 2 次。
+    let rateRetries = 0;
+    while (
+      !r.missing &&
+      !r.stdout.trim() &&
+      RATE_LIMIT_RE.test(stderrNotes(r.stderr)) &&
+      rateRetries < RATE_LIMIT_RETRIES
+    ) {
+      const left = timeoutMs - (Date.now() - startedAt);
+      if (left < 1_500) break;
+      rateRetries += 1;
+      const wait =
+        RATE_LIMIT_BACKOFF_MS * 2 ** (rateRetries - 1) + Math.floor(Math.random() * 150);
+      console.log(
+        `[flyai] ${command} 限流(429)，${wait}ms 后重试（${rateRetries}/${RATE_LIMIT_RETRIES}）`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      await acquireCliSlot();
+      try {
+        r = await execOnce(
+          launch.cmd,
+          runArgs,
+          Math.max(1_000, timeoutMs - (Date.now() - startedAt)),
+        );
+      } finally {
+        releaseCliSlot();
+      }
+    }
     if (r.missing) {
       stats.errors += 1;
       traceFlyaiCall(command, args, startedAt, "error", "CLI 未安装");
@@ -312,7 +351,11 @@ export function createDefaultFlyAiRunner(): FlyAiRunner {
       args,
       startedAt,
       "ok",
-      [notes.slice(0, 80), retries ? `空输出重试 ${retries} 次` : ""]
+      [
+        notes.slice(0, 80),
+        retries ? `空输出重试 ${retries} 次` : "",
+        rateRetries ? `限流重试 ${rateRetries} 次` : "",
+      ]
         .filter(Boolean)
         .join(" · "),
     );

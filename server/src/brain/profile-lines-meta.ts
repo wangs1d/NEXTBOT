@@ -10,6 +10,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { contentRevision } from "../agentic-memory/claim-metadata.js";
 import { writeTextAtomic } from "../storage/atomic-text.js";
 import { mergeClaimMetadata, independentEvidenceCount, type ClaimMetadata } from "../agentic-memory/claim-metadata.js";
@@ -19,6 +20,8 @@ import { UserProfileStore } from "../services/user-personalization/user-profile-
 const META_FILENAME = "profile-lines-meta.json";
 
 export type ProfileLineMeta = {
+  /** Stable handle for API/UI edits. It survives a line text change. */
+  claimId: string;
   line: string;
   section: string;
   firstSeenAt: string;
@@ -48,7 +51,25 @@ export function profileFilesRevision(actorId: string): string {
 async function loadMeta(actorId: string): Promise<MetaFile> {
   try {
     const parsed = JSON.parse(await readFile(metaPath(actorId), "utf8"));
-    return parsed && typeof parsed === "object" ? (parsed as MetaFile) : {};
+    if (!parsed || typeof parsed !== "object") return {};
+    const source = parsed as Record<string, unknown>;
+    const meta: MetaFile = {};
+    const used = new Set<string>();
+    let migrated = false;
+    for (const [key, value] of Object.entries(source)) {
+      if (!value || typeof value !== "object") continue;
+      const row = value as Partial<ProfileLineMeta>;
+      if (typeof row.line !== "string" || typeof row.section !== "string") continue;
+      let claimId = typeof row.claimId === "string" && row.claimId.trim() ? row.claimId.trim() : "";
+      if (!claimId || used.has(claimId)) {
+        claimId = randomUUID();
+        migrated = true;
+      }
+      used.add(claimId);
+      meta[key] = { ...(row as ProfileLineMeta), claimId };
+    }
+    if (migrated) await saveMeta(actorId, meta);
+    return meta;
   } catch {
     return {};
   }
@@ -88,6 +109,7 @@ export async function touchProfileLines(
   profile: string,
   confirmedLines: string[],
   claims: ReadonlyMap<string, ClaimMetadata> = new Map(),
+  preservedClaimIds: ReadonlyMap<string, string> = new Map(),
 ): Promise<void> {
   const meta = await loadMeta(actorId);
   const now = new Date().toISOString();
@@ -96,7 +118,16 @@ export async function touchProfileLines(
   for (const { section, line } of parseProfileLines(profile)) {
     const key = lineKey(section, line);
     seenKeys.add(key);
-    const prev = meta[key];
+    const preservedClaimId = preservedClaimIds.get(line);
+    let prev = meta[key];
+    if (!prev && preservedClaimId) {
+      const oldKey = Object.keys(meta).find((candidate) => meta[candidate]?.claimId === preservedClaimId);
+      if (oldKey) {
+        prev = meta[oldKey];
+        if (oldKey !== key) delete meta[oldKey];
+        if (prev) meta[key] = prev;
+      }
+    }
     const isConfirmed = confirmed.has(line);
     if (prev) {
       prev.line = line;
@@ -111,6 +142,7 @@ export async function touchProfileLines(
       }
     } else {
       meta[key] = {
+        claimId: preservedClaimId || randomUUID(),
         line,
         section,
         firstSeenAt: now,
@@ -150,6 +182,45 @@ export async function listStaleLines(
       return Number.isFinite(age) && age >= staleMs;
     })
     .sort((a, b) => a.lastConfirmedAt.localeCompare(b.lastConfirmedAt));
+}
+
+/**
+ * 按稳定 claimId 更新行元数据（Memory Center：固定 / 确认 / 暂不使用）。
+ * 返回更新后的元数据；claimId 不属于该 actor 时返回 null。
+ */
+export async function updateProfileLineMeta(
+  actorId: string,
+  claimId: string,
+  patch: { pinned?: boolean; suppressed?: boolean; confirm?: boolean },
+): Promise<ProfileLineMeta | null> {
+  const targetId = claimId.trim();
+  if (!actorId || !targetId) return null;
+  const meta = await loadMeta(actorId);
+  const entry = Object.values(meta).find((m) => m.claimId === targetId);
+  if (!entry) return null;
+  const now = new Date().toISOString();
+  const metadata: ClaimMetadata = { ...(entry.metadata ?? { epistemicStatus: "self_reported", verification: "grounded", evidence: [] }) };
+  if (patch.pinned === true) {
+    metadata.pinned = true;
+    metadata.pinnedAt = now;
+    metadata.userConfirmedAt = now;
+  } else if (patch.pinned === false) {
+    metadata.pinned = false;
+    delete metadata.pinnedAt;
+  }
+  if (patch.suppressed === true) metadata.suppressed = true;
+  else if (patch.suppressed === false) delete metadata.suppressed;
+  if (patch.confirm) metadata.userConfirmedAt = now;
+  entry.metadata = metadata;
+  if (patch.confirm) entry.lastConfirmedAt = now;
+  await saveMeta(actorId, meta);
+  return entry;
+}
+
+/** 某行元数据（按 claimId；找不到返回 null）。 */
+export async function readProfileLineMetaByClaimId(actorId: string, claimId: string): Promise<ProfileLineMeta | null> {
+  const meta = await loadMeta(actorId);
+  return Object.values(meta).find((m) => m.claimId === claimId) ?? null;
 }
 
 /** 管理页读：全部行元数据（按最近证实倒序） */

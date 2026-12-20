@@ -81,9 +81,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
       if (!deps.brainCenter) {
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
-      const actorId =
-        String((request.query as { actorId?: string }).actorId ?? "default").trim() ||
-        "default";
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const capabilities = deps.brainCenter.introspect(actorId);
       return reply.send({ ok: true, capabilities });
     } catch (error) {
@@ -98,9 +97,8 @@ export function registerBrainRoutes(app: FastifyInstance, deps: HttpRouteDeps): 
       if (!deps.brainCenter) {
         return reply.code(503).send({ ok: false, error: "Brain Center not enabled" });
       }
-      const actorId =
-        String((request.query as { actorId?: string }).actorId ?? "default").trim() ||
-        "default";
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
       const snapshot = deps.brainCenter.snapshot(actorId);
       return reply.send({ ok: true, snapshot });
     } catch (error) {

@@ -13,15 +13,24 @@
 import type { FastifyInstance } from "fastify";
 import type { RuntimeFacade } from "../../runtime/runtime-facade.js";
 import type { ScheduleTaskService } from "../../services/schedule-task-service.js";
+import { requireActor } from "../../http/request-actor.js";
+import { replyOwnershipError } from "../../http/ownership-reply.js";
+import { requireOwnedSessionKey } from "../../security/session-ownership.js";
 
+/**
+ * 账号隔离（2026-12-18 下沉）：只读本人的会话键；会话键不属于本人 → 403，
+ * 列表本身走 `listTasksForActor`（数据访问层再判一次归属）。
+ */
 function buildAsyncCenterPayload(
   _runtime: RuntimeFacade,
   scheduleTaskService: ScheduleTaskService,
-  sessionId: string,
+  actorId: string,
+  rawSessionKey: string,
   messageId?: string,
 ): Record<string, unknown> {
+  const sessionId = requireOwnedSessionKey(actorId, rawSessionKey);
   const scheduledAgentTasks = scheduleTaskService
-    .listTasksBySession(sessionId, {
+    .listTasksForActor(actorId, sessionId, {
       from: new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString(),
       to: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
     })
@@ -86,15 +95,22 @@ export function registerMultiAgentMonitorRoutes(
       if (!runtime) {
         return reply.code(503).send({ ok: false, error: "Agent Runtime 未就绪" });
       }
+      const actorId = requireActor(request, reply);
+      if (!actorId) return;
       const sessionId = String(request.query.sessionId ?? "").trim();
       if (!sessionId) {
         return reply.code(400).send({ ok: false, error: "sessionId is required" });
       }
       const messageId = String(request.query.messageId ?? "").trim() || undefined;
-      return {
-        ...buildAsyncCenterPayload(runtime, deps.scheduleTaskService, sessionId, messageId),
-        timestamp: new Date().toISOString(),
-      };
+      try {
+        return {
+          ...buildAsyncCenterPayload(runtime, deps.scheduleTaskService, actorId, sessionId, messageId),
+          timestamp: new Date().toISOString(),
+        };
+      } catch (e) {
+        if (replyOwnershipError(reply, e)) return;
+        throw e;
+      }
     },
   );
 
@@ -107,41 +123,55 @@ export function registerMultiAgentMonitorRoutes(
     };
   }>("/api/agent/async-center/actions", async (request, reply) => {
     const runtime = deps.runtime;
-    const sessionId = String(request.body?.sessionId ?? "").trim();
+    if (!runtime) {
+      return reply.code(503).send({ ok: false, error: "Agent Runtime 未就绪" });
+    }
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
+    const rawSessionId = String(request.body?.sessionId ?? "").trim();
     const channel = String(request.body?.channel ?? "").trim();
     const action = String(request.body?.action ?? "").trim();
     const targetId = String(request.body?.targetId ?? "").trim();
-    if (!sessionId || !channel || !action || !targetId) {
+    if (!rawSessionId || !channel || !action || !targetId) {
       return reply.code(400).send({ ok: false, error: "sessionId, channel, action, targetId are required" });
     }
-    if (!runtime) {
-      return reply.code(503).send({ ok: false, error: "Agent Runtime 未就绪" });
+    let sessionId: string;
+    try {
+      sessionId = requireOwnedSessionKey(actorId, rawSessionId);
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
     }
 
     if (channel === "scheduled_agent_task") {
       const service = deps.scheduleTaskService;
-      const task = service.getTask(targetId);
-      if (!task || task.sessionId !== sessionId || task.kind !== "agent_task") {
-        return reply.code(404).send({ ok: false, error: "Scheduled agent task not found" });
+      try {
+        const task = service.getTaskForActor(actorId, targetId);
+        if (!task || task.sessionId !== sessionId || task.kind !== "agent_task") {
+          return reply.code(404).send({ ok: false, error: "Scheduled agent task not found" });
+        }
+        if (action === "pause") {
+          await service.updateTaskForActor(actorId, targetId, { status: "paused" });
+        } else if (action === "resume") {
+          await service.updateTaskForActor(actorId, targetId, { status: "active" });
+        } else if (action === "run_now") {
+          await service.triggerNowForActor(actorId, targetId);
+        } else if (action === "delete") {
+          await service.deleteTaskForActor(actorId, targetId);
+        } else {
+          return reply.code(400).send({ ok: false, error: "Unsupported scheduled_agent_task action" });
+        }
+        return {
+          ok: true,
+          channel,
+          action,
+          targetId,
+          snapshot: buildAsyncCenterPayload(runtime, deps.scheduleTaskService, actorId, sessionId),
+        };
+      } catch (e) {
+        if (replyOwnershipError(reply, e)) return;
+        throw e;
       }
-      if (action === "pause") {
-        await service.updateTask(targetId, { status: "paused" });
-      } else if (action === "resume") {
-        await service.updateTask(targetId, { status: "active" });
-      } else if (action === "run_now") {
-        await service.triggerNow(targetId);
-      } else if (action === "delete") {
-        await service.deleteTask(targetId);
-      } else {
-        return reply.code(400).send({ ok: false, error: "Unsupported scheduled_agent_task action" });
-      }
-      return {
-        ok: true,
-        channel,
-        action,
-        targetId,
-        snapshot: buildAsyncCenterPayload(runtime, deps.scheduleTaskService, sessionId),
-      };
     }
 
     return reply.code(400).send({ ok: false, error: "Unsupported async center channel" });

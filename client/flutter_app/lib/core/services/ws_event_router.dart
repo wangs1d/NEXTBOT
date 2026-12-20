@@ -43,6 +43,9 @@ class WsEventCatalog {
     "schedule.tasks_changed",
     "schedule.reminder_fired",
     "inbox.message",
+    // 2026-12-19：站内信多端已读广播（ids + unreadCount）。默认 rootOnly，
+    // 手机端 rootEligible 恒真，AmbientFeedsController 两端都能收到。
+    "inbox.read",
     // 定时天气简报（weather_brief 任务到点）：桌面端此前无人消费，手机端
     // 也没有系统通知入口——归到这里统一做「后台弹系统通知」。
     "weather.brief",

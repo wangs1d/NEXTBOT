@@ -837,6 +837,8 @@ class MobileHomePageState extends State<MobileHomePage>
           key: _scheduleKey,
           scheduleApi: _scheduleApi,
           sessionId: ApiConfig.effectiveActorId,
+          agentName: widget.agentName,
+          isActive: () => _tabIndex == WidgetNav.tabSchedule,
           onGoToChat: () => goToTab(WidgetNav.tabChat),
         );
       case WidgetNav.tabDynamics:
@@ -851,7 +853,8 @@ class MobileHomePageState extends State<MobileHomePage>
       // case WidgetNav.tabGoal:
       //   return MobileGoalModePage(
       //     key: _goalModeKey,
-      //     // 「新建目标」跳回对话 tab 交代（目标由模型拆步建档，页面上不另造一套建目标表单）
+      //     agentName: widget.agentName,
+      //     // 顶栏居中数字人 + 名字，「创建」跳回对话交代
       //     onCreateGoal: () => goToTab(WidgetNav.tabChat),
       //     isActive: () => _tabIndex == WidgetNav.tabGoal,
       //   );

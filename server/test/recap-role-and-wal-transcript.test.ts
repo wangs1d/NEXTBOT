@@ -213,7 +213,7 @@ test("eveningDigest 透传（2026-11-27）：超长 push / 换设备后仍能还
   }
 });
 
-test("userImageUrls 透传（2026-11-18）：用户照片 URL 随转史下发，脏 URL 被过滤，旧行不受影响", async () => {
+test("userImageUrls 透传（2026-11-18，2026-12-19 放宽为只挡非法协议）：合法本地/CDN 地址随转史下发，旧行不受影响", async () => {
   const dir = await mkdtemp(join(tmpdir(), "wal-userimg-"));
   try {
     await mkdir(dir, { recursive: true });
@@ -228,7 +228,9 @@ test("userImageUrls 透传（2026-11-18）：用户照片 URL 随转史下发，
           messageId: "um1",
           userImageUrls: [
             "/agent/images/u_x/1-a1b2c3d4.png",
-            "https://evil.example/steal.png",
+            "https://cdn.example.com/u/2.png",
+            "javascript:alert(1)",
+            "",
           ],
         }),
         JSON.stringify({
@@ -244,7 +246,10 @@ test("userImageUrls 透传（2026-11-18）：用户照片 URL 随转史下发，
     );
     const turns = await readActorTranscriptFromWal(dir, "u@x");
     assert.equal(turns.length, 2);
-    assert.deepEqual(turns[0].userImageUrls, ["/agent/images/u_x/1-a1b2c3d4.png"]);
+    assert.deepEqual(turns[0].userImageUrls, [
+      "/agent/images/u_x/1-a1b2c3d4.png",
+      "https://cdn.example.com/u/2.png",
+    ]);
     assert.equal(turns[1].userImageUrls, undefined, "无图轮不得带空 userImageUrls");
   } finally {
     await rm(dir, { recursive: true, force: true });

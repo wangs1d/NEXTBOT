@@ -1,6 +1,7 @@
 import { getDataDir } from "../config/data-dir.js";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { dirname, join } from "path";
+import { requireOwnedSessionKey } from "../security/session-ownership.js";
 
 export type CompanionProfile = {
   sessionId: string;
@@ -82,6 +83,51 @@ export class CompanionService {
       ...DEFAULT_PROFILE,
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  // ── 账号归属 API（2026-12-18：归属校验下沉到数据访问层）─────────────────
+  // 对外（路由）一律走 *ForActor：会话键不属于本人直接抛 SessionOwnershipError(403)，
+  // 不需要调用方提前 resolve；下方带 sessionId 的原方法留给已解析键的内部调用。
+
+  getProfileForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+  ): CompanionProfile {
+    return this.getProfile(requireOwnedSessionKey(actorId, rawSessionKey));
+  }
+
+  async upsertProfileForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+    patch: Partial<Omit<CompanionProfile, "sessionId" | "updatedAt">>,
+  ): Promise<CompanionProfile> {
+    return this.upsertProfile(requireOwnedSessionKey(actorId, rawSessionKey), patch);
+  }
+
+  getGreetingMessageForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+    now = new Date(),
+  ): string {
+    return this.getGreetingMessage(requireOwnedSessionKey(actorId, rawSessionKey), now);
+  }
+
+  async addPriceWatchForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+    watch: Omit<PriceWatch, "sessionId">,
+  ): Promise<PriceWatch> {
+    const sessionId = requireOwnedSessionKey(actorId, rawSessionKey);
+    const record: PriceWatch = { ...watch, sessionId };
+    await this.addPriceWatch(record);
+    return record;
+  }
+
+  listPriceWatchesForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+  ): PriceWatch[] {
+    return this.listPriceWatches(requireOwnedSessionKey(actorId, rawSessionKey));
   }
 
   async upsertProfile(

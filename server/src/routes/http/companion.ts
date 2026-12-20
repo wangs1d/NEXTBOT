@@ -11,6 +11,9 @@ import {
   companionShoppingPlanBodySchema,
 } from "../../schemas/api.js";
 import type { HttpRouteDeps } from "./types.js";
+import { requireActor } from "../../http/request-actor.js";
+import { requireOwnedSessionKey } from "../../security/session-ownership.js";
+import { replyOwnershipError } from "../../http/ownership-reply.js";
 
 const USER_BEHAVIOR_SIGNAL_KEY = "user_behavior_signal";
 const USER_PROFILE_FACTS_KEY = "user_profile_facts";
@@ -34,6 +37,14 @@ function toBehaviorSignals(v: unknown): BehaviorSignals {
   };
 }
 
+/**
+ * 伙伴画像 / 行为信号 / 价格关注 / 账单提醒路由。
+ *
+ * 账号隔离（2026-12-17 收口，2026-12-18 归属校验下沉到 service）：
+ * 路由只认周界裁决身份（`requireActor`）；会话键归属由 `CompanionService.*ForActor` /
+ * `ScheduleTaskService.createTaskForActor` 在数据访问层判定，不属于本人 → 403；
+ * 其余按 sessionId 存取的 KV 在路由内用 `requireOwnedSessionKey` 解析一次后使用。
+ */
 export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDeps): void {
   const {
     companionService,
@@ -43,34 +54,64 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
   } = deps;
 
   app.get("/companion/profile", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionSessionQuerySchema.safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    return { ok: true, profile: companionService.getProfile(parsed.data.sessionId) };
+    try {
+      return { ok: true, profile: companionService.getProfileForActor(actorId, parsed.data.sessionId) };
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
   });
 
   app.patch("/companion/profile", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionProfileUpdateBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const { sessionId, ...patch } = parsed.data;
-    const profile = await companionService.upsertProfile(sessionId, patch);
-    return { ok: true, profile };
+    const { sessionId: rawSessionKey, ...patch } = parsed.data;
+    try {
+      const profile = await companionService.upsertProfileForActor(actorId, rawSessionKey, patch);
+      return { ok: true, profile };
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
   });
 
   app.get("/companion/greeting", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionSessionQuerySchema.safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    return { ok: true, message: companionService.getGreetingMessage(parsed.data.sessionId) };
+    try {
+      return { ok: true, message: companionService.getGreetingMessageForActor(actorId, parsed.data.sessionId) };
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
   });
 
   app.post("/companion/onboarding", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionOnboardingBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     const body = parsed.data;
+    let sessionId: string;
+    try {
+      sessionId = requireOwnedSessionKey(actorId, body.sessionId);
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
     const likes = [
       ...body.focusModes.map((m) => (m === "shopping" ? "shopping deals" : m === "planning" ? "structured planning" : "friendly companion tone")),
       ...(body.shoppingPlatforms ?? []).map((p) => `platform:${p}`),
     ];
-    await companionService.upsertProfile(body.sessionId, { likes });
+    await companionService.upsertProfileForActor(actorId, sessionId, { likes });
     const seedSignal: BehaviorSignals = {
       shoppingInterest: body.focusModes.includes("shopping") ? 3 : 0,
       planningInterest: body.focusModes.includes("planning") ? 3 : 0,
@@ -79,8 +120,8 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
       updatedAt: new Date().toISOString(),
     };
     {
-      const { revision } = agentMemorySyncService.getSnapshot(body.sessionId, [USER_BEHAVIOR_SIGNAL_KEY]);
-      await agentMemorySyncService.applyPatch(body.sessionId, revision, [
+      const { revision } = agentMemorySyncService.getSnapshot(sessionId, [USER_BEHAVIOR_SIGNAL_KEY]);
+      await agentMemorySyncService.applyPatch(sessionId, revision, [
         { key: USER_BEHAVIOR_SIGNAL_KEY, op: "put", value: seedSignal },
       ]);
     }
@@ -90,8 +131,8 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
       const due = new Date(b.dueDate);
       if (Number.isNaN(due.getTime())) continue;
       due.setDate(due.getDate() - b.daysBefore);
-      const task = await scheduleTaskService.createTask({
-        sessionId: body.sessionId,
+      const task = await scheduleTaskService.createTaskForActor(actorId, {
+        sessionId,
         title: `Bill reminder: ${b.billName}`,
         description: `Upcoming bill ${b.billName}`,
         kind: "reminder",
@@ -115,35 +156,43 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
   });
 
   app.post("/companion/price-watch", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionPriceWatchBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     const body = parsed.data;
-    await companionService.addPriceWatch({
-      id: randomUUID(),
-      sessionId: body.sessionId,
-      item: body.item,
-      currentPrice: body.currentPrice,
-      targetPrice: body.targetPrice,
-      currency: body.currency,
-      createdAt: new Date().toISOString(),
-    });
-    const task = await scheduleTaskService.createTask({
-      sessionId: body.sessionId,
-      title: `Price check: ${body.item}`,
-      description: `Track ${body.item} target ${body.targetPrice} ${body.currency}`,
-      kind: "agent_task",
-      runAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-      recurrence: "daily",
-      timezone: "Asia/Shanghai",
-      agentTask: {
-        prompt: `Check latest price for "${body.item}". Alert me only when <= ${body.targetPrice} ${body.currency}.`,
-        accessMode: "full",
-      },
-    });
-    return { ok: true, watchCreated: true, taskId: task.taskId };
+    try {
+      await companionService.addPriceWatchForActor(actorId, body.sessionId, {
+        id: randomUUID(),
+        item: body.item,
+        currentPrice: body.currentPrice,
+        targetPrice: body.targetPrice,
+        currency: body.currency,
+        createdAt: new Date().toISOString(),
+      });
+      const task = await scheduleTaskService.createTaskForActor(actorId, {
+        sessionId: body.sessionId,
+        title: `Price check: ${body.item}`,
+        description: `Track ${body.item} target ${body.targetPrice} ${body.currency}`,
+        kind: "agent_task",
+        runAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+        recurrence: "daily",
+        timezone: "Asia/Shanghai",
+        agentTask: {
+          prompt: `Check latest price for "${body.item}". Alert me only when <= ${body.targetPrice} ${body.currency}.`,
+          accessMode: "full",
+        },
+      });
+      return { ok: true, watchCreated: true, taskId: task.taskId };
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
   });
 
   app.post("/companion/bill-reminder", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionBillReminderBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     const body = parsed.data;
@@ -152,20 +201,27 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
       return reply.code(400).send({ ok: false, message: "Invalid dueDate" });
     }
     due.setDate(due.getDate() - body.daysBefore);
-    const task = await scheduleTaskService.createTask({
-      sessionId: body.sessionId,
-      title: `Bill due: ${body.billName}`,
-      description: `Upcoming bill ${body.billName}`,
-      kind: "reminder",
-      runAt: due.toISOString(),
-      recurrence: "none",
-      timezone: "Asia/Shanghai",
-      reminderMessage: `Your ${body.billName} bill is due in ${body.daysBefore} day(s).`,
-    });
-    return { ok: true, taskId: task.taskId, nextRunAt: task.nextRunAt };
+    try {
+      const task = await scheduleTaskService.createTaskForActor(actorId, {
+        sessionId: body.sessionId,
+        title: `Bill due: ${body.billName}`,
+        description: `Upcoming bill ${body.billName}`,
+        kind: "reminder",
+        runAt: due.toISOString(),
+        recurrence: "none",
+        timezone: "Asia/Shanghai",
+        reminderMessage: `Your ${body.billName} bill is due in ${body.daysBefore} day(s).`,
+      });
+      return { ok: true, taskId: task.taskId, nextRunAt: task.nextRunAt };
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
   });
 
   app.post("/companion/shopping-plan-to-schedule", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionShoppingPlanBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     const body = parsed.data;
@@ -173,33 +229,46 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
     if (Number.isNaN(runAt.getTime())) {
       return reply.code(400).send({ ok: false, message: "Invalid runAt" });
     }
-    const task = await scheduleTaskService.createTask({
-      sessionId: body.sessionId,
-      title: `Shopping decision: ${body.item}`,
-      description: body.note ?? `Compare options for ${body.item}`,
-      kind: "agent_task",
-      runAt: runAt.toISOString(),
-      recurrence: "none",
-      timezone: body.timezone ?? "Asia/Shanghai",
-      agentTask: {
-        prompt: `Compare options for "${body.item}" under budget ${body.budget}. Give best value pick + quick summary.`,
-        accessMode: "full",
-      },
-    });
-    return { ok: true, taskId: task.taskId, nextRunAt: task.nextRunAt };
+    try {
+      const task = await scheduleTaskService.createTaskForActor(actorId, {
+        sessionId: body.sessionId,
+        title: `Shopping decision: ${body.item}`,
+        description: body.note ?? `Compare options for ${body.item}`,
+        kind: "agent_task",
+        runAt: runAt.toISOString(),
+        recurrence: "none",
+        timezone: body.timezone ?? "Asia/Shanghai",
+        agentTask: {
+          prompt: `Compare options for "${body.item}" under budget ${body.budget}. Give best value pick + quick summary.`,
+          accessMode: "full",
+        },
+      });
+      return { ok: true, taskId: task.taskId, nextRunAt: task.nextRunAt };
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
   });
 
   app.get("/companion/insights", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionSessionQuerySchema.safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
-    const sessionId = parsed.data.sessionId;
+    let sessionId: string;
+    try {
+      sessionId = requireOwnedSessionKey(actorId, parsed.data.sessionId);
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
     const { entries } = agentMemorySyncService.getSnapshot(sessionId, [USER_BEHAVIOR_SIGNAL_KEY, USER_PROFILE_FACTS_KEY]);
     const behavior = toBehaviorSignals(entries[USER_BEHAVIOR_SIGNAL_KEY]);
     const facts = (() => {
       const raw = entries[USER_PROFILE_FACTS_KEY] as { facts?: unknown[] } | undefined;
       return Array.isArray(raw?.facts) ? raw?.facts?.slice(0, 20) : [];
     })();
-    const profile = companionService.getProfile(sessionId);
+    const profile = companionService.getProfileForActor(actorId, sessionId);
     const understanding = userPersonalizationService?.getUnderstandingSnapshot(sessionId) ?? null;
     const topSignals = [
       { key: "shoppingInterest", value: behavior.shoppingInterest },
@@ -220,10 +289,19 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
   });
 
   app.patch("/companion/insights", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionBehaviorSignalUpdateBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     const body = parsed.data;
-    const { revision, entries } = agentMemorySyncService.getSnapshot(body.sessionId, [USER_BEHAVIOR_SIGNAL_KEY]);
+    let sessionId: string;
+    try {
+      sessionId = requireOwnedSessionKey(actorId, body.sessionId);
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
+    const { revision, entries } = agentMemorySyncService.getSnapshot(sessionId, [USER_BEHAVIOR_SIGNAL_KEY]);
     const current = toBehaviorSignals(entries[USER_BEHAVIOR_SIGNAL_KEY]);
     const next: BehaviorSignals = {
       shoppingInterest: body.shoppingInterest ?? current.shoppingInterest,
@@ -232,7 +310,7 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
       privacyConcern: body.privacyConcern ?? current.privacyConcern,
       updatedAt: new Date().toISOString(),
     };
-    const result = await agentMemorySyncService.applyPatch(body.sessionId, revision, [
+    const result = await agentMemorySyncService.applyPatch(sessionId, revision, [
       { key: USER_BEHAVIOR_SIGNAL_KEY, op: "put", value: next },
     ]);
     if (!result.ok) return reply.code(409).send({ ok: false, reason: result.reason });
@@ -240,13 +318,22 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
   });
 
   app.post("/companion/contact-feedback", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
     const parsed = companionContactFeedbackBodySchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     if (!userPersonalizationService) {
       return reply.code(503).send({ ok: false, error: "user personalization unavailable" });
     }
     const body = parsed.data;
-    userPersonalizationService.observeContactOutcome(body.sessionId, {
+    let sessionId: string;
+    try {
+      sessionId = requireOwnedSessionKey(actorId, body.sessionId);
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
+    userPersonalizationService.observeContactOutcome(sessionId, {
       channel: body.channel,
       responded: body.responded,
       responseTimeMs: body.responseTimeMs,
@@ -255,7 +342,7 @@ export function registerCompanionRoutes(app: FastifyInstance, deps: HttpRouteDep
     });
     return {
       ok: true,
-      understanding: userPersonalizationService.getUnderstandingSnapshot(body.sessionId),
+      understanding: userPersonalizationService.getUnderstandingSnapshot(sessionId),
     };
   });
 }

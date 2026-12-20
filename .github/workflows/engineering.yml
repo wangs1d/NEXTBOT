@@ -18,6 +18,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      # 记忆写入回归闸门：replay 固定夹具（26 例），与仓库基线
+      # server/test/fixtures/memory-write-baseline.json 比对，回退或敏感自动提交即失败。
+      # 换 prompt / 改字段规则后基线要同步刷新：npm run eval:memory-write:baseline
+      - name: 记忆写入回归闸门
+        working-directory: server
+        run: npm run eval:memory-write:gate
       - run: npm run build:release
       - run: npm run bench:engineering
 

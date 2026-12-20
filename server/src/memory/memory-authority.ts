@@ -95,6 +95,8 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
       { id: "ProfileBatchHook", file: "bootstrap/create-app-services.ts" },
       { id: "UserProfileAggregator", file: "brain/user-profile-aggregator.ts" },
       { id: "ProfileManageRoute", file: "routes/http/profile-manage.ts" },
+      // 手机端记忆中心：用户确认/纠正/遗忘事实的语义写入口（复用事实库事务）。
+      { id: "MemoryCenterRoute", file: "routes/http/memory-center.ts" },
       { id: "OnboardingIntroService", file: "services/onboarding-intro-service.ts" },
       // 夜间巩固抽到档案字段时也落这里（2026-11-13 词表统一）：
       // 此前夜间把同样的事实另存一份到行式 JSON 库，两边字段名还不一样。

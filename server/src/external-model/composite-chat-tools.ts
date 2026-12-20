@@ -28,6 +28,7 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import { BILL_PARCEL_CHAT_TOOLS } from "../tools/bill-parcel-tools.js";
 import { ALARM_TOOL_PROPERTIES } from "../tools/alarm-tools.js";
 import { FINANCE_DEEP_CHAT_TOOLS } from "../tools/capability-modules/finance-deep/chat-tools.js";
+import { TRAVEL_ACTION_SKILLS, TRAVEL_CHAT_TOOLS, TRAVEL_TOOL_NAME } from "../tools/capability-modules/travel/chat-tools.js";
 import type { ToolHandler, ToolRegistry } from "../tools/tool-registry.js";
 import { validateCapabilityInput, type ActionResolution, type ApprovalPolicy, type CapabilityManifest, type CapabilitySensitivity, type ToolRiskClass } from "../tools/capability-contract.js";
 import { slimDescription } from "../tools/tool-search/schema-slimmer.js";
@@ -164,7 +165,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "web_search",
     description:
-      "联网检索的统一入口：网页搜索、深读检索、图片/视频、热搜榜、天气、行情。凡是「查一下/搜一下/网上看看」都走这里。\n【强制调用规则】涉及时事、新闻、股价、排片、票价、公告等时效信息，或任何人物的近况、最新消息、行程、所在城市、公开活动时，必须先调用本工具再作答，禁止仅凭训练数据作答——本轮 prompt 里没有【实时检索结果】块时也不例外。时效话题的 query 请带上当前年月或「最新」。只有寒暄、情绪、观点，以及不随时间变化的常识，才可以直接回答。",
+      "联网检索统一入口（网页/深读/图片视频/热搜/天气/行情，整段行程规划或攻略不用它先搜、直接 travel(action=plan) 一次出方案）。凡是「查一下/搜一下/网上看看」都走这里。\n【强制调用规则】涉及时事、新闻、股价、排片、票价、公告等时效信息，或任何人物的近况、最新消息、行程、所在城市、公开活动时，必须先调用本工具再作答，禁止仅凭训练数据作答——本轮 prompt 里没有【实时检索结果】块时也不例外。时效话题的 query 请带上当前年月或「最新」。只有寒暄、情绪、观点，以及不随时间变化的常识，才可以直接回答。",
     defaultAction: "web",
     actions: {
       web: {
@@ -317,31 +318,6 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
     },
   },
   {
-    name: "voice",
-    description:
-      "语音输出：用语音条回复用户。语音条本身就是你这一轮的回复，不是把已经写好的文字转成语音；用户要求「发语音/语音条/用语音和我说/念给我听/朗读/背诵」时都用它，合成结果由客户端渲染成可见、可重播的语音气泡。",
-    // 2026-12-16 用户定调：Agent 语音输出只有语音条一条路径。
-    // 「只出声、不落语音条」的即时播报（原 speak 分支）作为设计漏洞删除，
-    // 默认分支固定落 message（可见气泡）。
-    defaultAction: "message",
-    actions: {
-      message: {
-        // 2026-12-07 根修：语音条只是落到当前会话的可重播气泡（发给用户自己），
-        // 不是「触达外部世界」。此前标 act_external + approval=required，导致
-        // 计划/任务链路上发语音被拦成「待确认」、handoff 阻塞时整族工具消失——
-        // 表现为「模型该发语音却不发」。降级为默认 act_internal，无确认闸。
-        risk: "write", required: ["text"],
-        tool: "voice.send_message",
-        desc: "用语音条回复用户",
-        keywords: ["语音消息", "发语音", "语音回复", "用语音发", "语音条", "语音给我", "发送语音", "语音说", "用语音", "念给我听", "朗读", "背诵"],
-      },
-    },
-    properties: {
-      text: { type: "string", description: "写什么由用户这句话的意思决定，按这一轮对话语境用口语重新组织" },
-      targetId: { type: "string", description: "发送对象 id，缺省为当前会话" },
-    },
-  },
-  {
     name: "alarm",
     description: "本应用本地闹钟的查询/创建/修改/取消/贪睡/停响。仅含本应用管理的记录，不含系统时钟 App 的全部闹钟。",
     // action 键自 alarm_ 前缀化后这里漏同步，`spec.actions["list"]` 恒 undefined，
@@ -431,13 +407,13 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "agent",
     description:
-      "Agent 自身与用户档案：查能力边界、看任务进度、改名字签名、改主页、查用户画像。",
+      "Agent 自身与用户档案：查能力边界、看任务进度、改名字签名、改主页、查用户画像（仅在用户明确问你会什么/能否办某件事时才查能力，办事前不要先用本工具试探）。",
     defaultAction: "capabilities",
     actions: {
       capabilities: {
         risk: "read_only",
         tool: "agent.query_capabilities",
-        desc: "不确定自己能不能办某件事时先查",
+        desc: "仅问你会什么/能否办X时查",
         keywords: ["能不能", "会不会", "你会什么", "能力", "能做什么", "支持什么", "办得到吗"],
         params: ["domain"],
       },
@@ -1103,6 +1079,124 @@ export type ResolvedCompositeCall =
   | { ok: true; capability: CapabilityManifest; resolution: ActionResolution; input: Record<string, unknown> }
   | { ok: false; errorCode: "INVALID_ACTION" | "AMBIGUOUS_ACTION" | "VALIDATION_ERROR"; error: string; candidates?: string[]; details?: string[] };
 
+/**
+ * 参数校验错误自解释化（2026-12-19）。
+ *
+ * 病灶：原先只回 `{errorCode:"VALIDATION_ERROR", error:"Invalid web_search.weather input",
+ * details:["$.place: required"]}`。对能力有限的模型这等于「只说错了、不说怎么改」，
+ * 修复率低——一次参数错就白烧一整次 LLM 往返（成稿类还要再叠加 17–25s 工具延迟），
+ * 还会引发「换个工具再试」「先道个歉收尾」这类返工分支。
+ *
+ * 做法：把校验错误翻译成**可照抄的修复指引**。字段说明直接引用 schema.description
+ * （它本就写着示例，如 place 的「北海一周天气」→ place:'北海'），可选值直接列 enum，
+ * 最后给一个补齐后的最小正确示例。纯确定性拼装：零 LLM 成本、零额外调用。
+ */
+function buildRepairableValidationError(
+  toolName: string,
+  action: string,
+  schema: Record<string, unknown>,
+  details: string[],
+): string {
+  const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+  const clip = (value: unknown, max = 160): string => {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    return text.length > max ? `${text.slice(0, max)}…` : text;
+  };
+  const lines: string[] = [];
+  for (const detail of details.slice(0, 6)) {
+    const matched = /^\$\.([A-Za-z0-9_]+)(?::\s*(.*))?$/.exec(detail.trim());
+    if (!matched) {
+      lines.push(clip(detail));
+      continue;
+    }
+    const field = matched[1]!;
+    const reason = (matched[2] ?? "").trim();
+    const prop = properties[field] ?? {};
+    const desc = clip(prop.description ?? "");
+    if (reason === "required") {
+      lines.push(`缺必填参数 ${field}${desc ? `：${desc}` : ""}`);
+    } else if (reason.includes("invalid enum")) {
+      const allowed = Array.isArray(prop.enum) ? prop.enum.map(String) : [];
+      lines.push(`${field} 只能填 ${allowed.join(" / ")}${desc ? `；${desc}` : ""}`);
+    } else if (reason.startsWith("expected")) {
+      lines.push(`${field} 类型应为 ${reason.replace(/^expected\s*/, "")}${desc ? `：${desc}` : ""}`);
+    } else if (reason.includes("unexpected property")) {
+      lines.push(`没有 ${field} 这个参数；本工具可用参数：${Object.keys(properties).join(" / ")}`);
+    } else {
+      lines.push(`${field}：${reason}${desc ? `（${desc}）` : ""}`);
+    }
+  }
+  const example: Record<string, unknown> = { action };
+  for (const field of required) {
+    if (field === "action") continue;
+    const prop = properties[field] ?? {};
+    const fromDesc = /[「'"]([^」'"]{1,24})[」'"]/.exec(String(prop.description ?? ""))?.[1];
+    if (fromDesc) example[field] = fromDesc;
+  }
+  const hints = [`${toolName}(action=${action}) 参数校验未通过。按下面改完直接重发这一次调用，不要改成别的工具、也不用重新查已有结果：`];
+  for (const line of lines) hints.push(`· ${line}`);
+  if (Object.keys(example).length > 1) hints.push(`可照抄的写法：${JSON.stringify(example)}`);
+  else if (required.length) {
+    const missing = required
+      .filter((field) => field !== "action")
+      .map((field) => {
+        const desc = clip((properties[field] ?? {}).description ?? "", 40);
+        return desc ? `${field}（${desc}）` : field;
+      });
+    hints.push(`本次需要补齐的必填参数：${missing.join(" / ")}`);
+  }
+  return hints.join("\n");
+}
+
+/** 把内部解析原因的英文串翻成模型能直接用的中文（模型弱时英文原因等于没说）。 */
+function localizedActionReason(reason: string): string {
+  if (reason.startsWith("未知 action")) return reason;
+  if (reason.includes("explicit action required")) return "这个请求能对上不止一个分支，必须显式指定 action";
+  if (reason.includes("no safe read-only default")) return "缺少 action，且没有可直接使用的只读默认分支";
+  if (reason.includes("non-empty string")) return "action 必须是非空字符串";
+  if (reason.startsWith("Unknown composite")) return `未知工具 ${reason.split(":")[1]?.trim() ?? ""}`;
+  return reason;
+}
+
+/**
+ * action 选错/含糊时的提示（2026-12-19）。
+ *
+ * 原先只列 `可用 action: a / b / c`——对能力有限的模型，光有名字仍选不对分支
+ * （不知道该用哪个，于是退回凭知识作答或换工具重试）。这里把每个 action 的
+ * 一句话用途（spec 里本就维护的 desc）一并给出，并在已知候选上标注，等于把
+ * 「分词表」变成「选择题选项」。纯确定性拼装，不增加任何调用。
+ */
+function buildActionChoiceHint(
+  spec: CompositeSpec,
+  reason: string,
+  candidates: readonly string[] | undefined,
+): string {
+  const clip = (value: unknown, max = 60): string => {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    return text.length > max ? `${text.slice(0, max)}…` : text;
+  };
+  const preferred = new Set(candidates ?? []);
+  const entries = Object.entries(spec.actions);
+  // 只有「确实收窄到子集」时才标注候选：invalid 分支返回的是全部 action，
+  // 全标一遍等于没标，反而让模型以为每个都对。
+  const narrowed = preferred.size > 0 && preferred.size < entries.length;
+  const lines = [`${localizedActionReason(reason)}。${spec.name} 的 action 按用途选一个：`];
+  for (const [action, item] of entries.slice(0, 8)) {
+    const mark = narrowed
+      ? preferred.size === 1 && preferred.has(action)
+        ? "（按你的问题看是这一项）"
+        : preferred.has(action)
+          ? "（候选）"
+          : ""
+      : "";
+    lines.push(`· ${action}${mark}：${clip((item as { desc?: string }).desc ?? "")}`);
+  }
+  if (entries.length > 8) lines.push(`· 另有 ${entries.length - 8} 个 action，见工具说明`);
+  lines.push(`重发时务必带上 action 字段，例如 {"action":"${entries[0]?.[0] ?? "..."}"}。`);
+  return lines.join("\n");
+}
+
 /** Resolve once before any side effect. The registry still gates both wrapper and target. */
 export function resolveCompositeCall(toolName: string, input: Record<string, unknown>): ResolvedCompositeCall | null {
   const spec = compositeByName.get(toolName.trim().toLowerCase());
@@ -1110,7 +1204,8 @@ export function resolveCompositeCall(toolName: string, input: Record<string, unk
   const resolution = resolveCompositeActionDetailed(spec.name, input);
   if (resolution.status !== "resolved") return {
     ok: false, errorCode: resolution.status === "invalid" ? "INVALID_ACTION" : "AMBIGUOUS_ACTION",
-    error: `${resolution.reason}; 可用 action: ${Object.keys(spec.actions).join(" / ")}`, candidates: resolution.candidates,
+    error: buildActionChoiceHint(spec, resolution.reason, resolution.candidates),
+    candidates: resolution.candidates,
   };
   const capability = manifestFor(spec, resolution.action);
   const raw = withoutAction(input);
@@ -1119,7 +1214,11 @@ export function resolveCompositeCall(toolName: string, input: Record<string, unk
     if (!hasValue(validationInput[to]) && hasValue(raw[from])) validationInput[to] = raw[from];
   }
   const details = validateCapabilityInput(validationInput, capability.inputSchema);
-  if (details.length) return { ok: false, errorCode: "VALIDATION_ERROR", error: `Invalid ${spec.name}.${resolution.action} input`, details };
+  if (details.length) return {
+    ok: false, errorCode: "VALIDATION_ERROR",
+    error: buildRepairableValidationError(spec.name, resolution.action, capability.inputSchema, details),
+    details,
+  };
   const actionSpec = spec.actions[resolution.action]!;
   if (actionSpec.forwardAction) raw.action = actionSpec.forwardAction;
   return { ok: true, capability, resolution, input: adaptForwardInput(capability.effectiveTool, raw) };
@@ -1142,12 +1241,47 @@ export const COMPOSITE_ABSORBED_TOOL_NAMES: ReadonlySet<string> = new Set(
 );
 
 /**
+ * 细分工具名 → 所属复合工具 + 动作（自动从 COMPOSITE_SPECS 派生）。
+ *
+ * 用途：forcedSkills 传的是技能/旧工具名（如 `travel.plan-itinerary`），模型侧
+ * 只暴露复合工具 `travel`（action=plan）；按名精确匹配永远落空（2026-12-19
+ * 真机核查：强制技能「保证可见」分支对旅行规划实际是空操作，仅靠 travel 常驻兜底）。
+ */
+const ABSORBED_TOOL_INVOCATIONS: ReadonlyMap<string, { tool: string; action: string }> = (() => {
+  const map = new Map<string, { tool: string; action: string }>();
+  for (const spec of COMPOSITE_SPECS) {
+    for (const [action, actionSpec] of Object.entries(spec.actions)) {
+      if (!map.has(actionSpec.tool)) map.set(actionSpec.tool, { tool: spec.name, action });
+    }
+  }
+  // travel 复合工具定义在 capability-modules/travel（不走 COMPOSITE_SPECS），补进来：
+  // travel.plan-itinerary → { tool: "travel", action: "plan" } 等 12 个动作。
+  // 例外：travel.navigate 同时是独立暴露的工具（见 TRAVEL_CHAT_TOOLS），forcedSkills
+  // 点名它时按自身工具名即可命中，不折成 travel(action=navigate)。
+  const travelExposedToolNames = new Set(
+    TRAVEL_CHAT_TOOLS.map((t) => (t.type === "function" ? t.function?.name ?? "" : "")).filter(Boolean),
+  );
+  for (const [action, skill] of Object.entries(TRAVEL_ACTION_SKILLS)) {
+    if (travelExposedToolNames.has(skill)) continue;
+    if (!map.has(skill)) map.set(skill, { tool: TRAVEL_TOOL_NAME, action });
+  }
+  return map;
+})();
+
+/** 细分工具/技能名归一到复合工具调用形态；非收编名返回 undefined。 */
+export function compositeInvocationForAbsorbedTool(
+  toolName: string,
+): { tool: string; action: string } | undefined {
+  return ABSORBED_TOOL_INVOCATIONS.get(toolName.trim());
+}
+
+/**
  * 例外：语义与 prompt 强绑定、下游有确定性回执消费的细分入口必须同时暴露给模型。
  *
- * 根因（语音，2026-11-21）：`voice` 复合工具的 defaultAction 是 `speak`（无 UI、后台播放），
- * 而 `voice.send_message` 才落地微信式语音气泡。两者共用 `text` 参数，模型漏填 action
- * 时稳定落到 speak；复合收编又把语义明确的细分工具一并隐藏，于是「用语音说晚安」
- * 变成一次无 UI 播报。
+ * 2026-12-18 语音入口收口：原 `voice` 复合工具与常驻 `voice.send_message` 重复暴露，
+ * 模型在两者间漏填 action 时会退回正文伪调用（`[voice_send_message]\ntext: …`）。
+ * 现删除 `voice` 复合工具，`voice.send_message` 直接常驻、不再被复合收编（不在
+ * COMPOSITE_ABSORBED_TOOL_NAMES 中，无需白名单）；本集合保留给未来收编例外场景。
  *
  * 根因（天气，2026-11-21）：prompt 4️⃣ 曾明写「天气：weather.get_local」，卡链路也只认
  * `effectiveTool === "weather.get_local"` 的回执（weather.scene.ts）。但复合收编后模型
@@ -1157,9 +1291,7 @@ export const COMPOSITE_ABSORBED_TOOL_NAMES: ReadonlySet<string> = new Set(
  * 独立的 weather.get_local 工具面已删除（执行器保留，是 weather 分支的后端；
  * effectiveTool 仍归一到 weather.get_local，天气卡链路不变）。
  */
-export const DIRECTLY_EXPOSED_COMPOSITE_TOOLS: ReadonlySet<string> = new Set([
-  "voice.send_message",
-]);
+export const DIRECTLY_EXPOSED_COMPOSITE_TOOLS: ReadonlySet<string> = new Set();
 
 /**
  * 解析 action：显式合法值 > 参数签名 > 只读兜底分支。

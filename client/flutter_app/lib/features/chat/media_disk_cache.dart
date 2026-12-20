@@ -90,9 +90,12 @@ class MediaDiskCache {
   /// 2026-12-01：**先问归档层**——归档是第一事实源且永不淘汰，命中即首帧出图，
   /// 服务端原图已删（7 天保留期）也不影响。
   File? peekFile(String url) {
-    final File? archived = MediaArchive.instance.peek(url);
+    // 先补全：相对行程资产（/travel/media/assets/…）只有变成绝对地址后才
+    // 能命中归档/LRU 的同步探测，否则首帧永远退回 waiting 占位。
+    final String absolute = MediaUrl.resolve(url);
+    final File? archived = MediaArchive.instance.peek(absolute);
     if (archived != null) return archived;
-    final String trimmed = url.trim();
+    final String trimmed = absolute.trim();
     if (trimmed.isEmpty ||
         !(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) {
       return null;
@@ -171,16 +174,20 @@ class MediaDiskCache {
     Map<String, String>? extraHeaders,
     Duration? timeout,
   }) async {
-    if (MediaArchive.shouldArchive(url)) {
+    // 统一入口补全相对路径（2026-12-19）：行程载荷里的景点图是
+    // `/travel/media/assets/…`，只认 http 的缓存层会整批跳过，最后掉进
+    // Image.network 裸加载（无凭证/无落盘）——补全后与绝对地址同一链路。
+    final String absolute = MediaUrl.resolve(url);
+    if (MediaArchive.shouldArchive(absolute)) {
       final File? archived = await MediaArchive.instance.fileFor(
-        url,
+        absolute,
         extraHeaders: extraHeaders,
         timeout: timeout,
       );
       if (archived != null) return archived;
     }
     return _fileFor(
-      url,
+      absolute,
       prefetch: false,
       extraHeaders: extraHeaders,
       timeout: timeout,
@@ -326,7 +333,9 @@ class MediaDiskCache {
     final Set<String> seen = <String>{};
     final List<String> archived = <String>[];
     for (final String raw in urls) {
-      final String url = raw.trim();
+      // 与 fileFor 同一补全口径：相对路径在这里归一，否则整批被跳过，
+      // 「预热了但其实一张都没排队」是这类图最隐蔽的失效方式。
+      final String url = MediaUrl.resolve(raw.trim());
       if (url.isEmpty || !seen.add(url)) continue;
       // 资料库媒体交给归档层（后台 4 路、永久落盘）；其余走本层 LRU。
       if (MediaArchive.shouldArchive(url)) {

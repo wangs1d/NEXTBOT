@@ -369,6 +369,9 @@ class SwipeToDeleteGoalCard extends StatefulWidget {
     required this.onClose,
     this.onDelete,
     this.onTap,
+    this.actionLabel,
+    this.onAction,
+    this.actionBusy = false,
   });
 
   final MobilePalette p;
@@ -382,6 +385,11 @@ class SwipeToDeleteGoalCard extends StatefulWidget {
 
   /// 点卡片本体（滑开态下改为一键收起，不会误触）。
   final VoidCallback? onTap;
+
+  /// 卡片右下角主操作（透传给 [GoalCard]，见其字段说明）。
+  final String? actionLabel;
+  final VoidCallback? onAction;
+  final bool actionBusy;
 
   /// 露出的删除钮宽度（卡片左移上限）。
   static const double actionWidth = 76;
@@ -503,7 +511,13 @@ class _SwipeToDeleteGoalCardState extends State<SwipeToDeleteGoalCard>
                 widget.onTap?.call();
               }
             },
-            child: GoalCard(p: widget.p, item: widget.item),
+            child: GoalCard(
+              p: widget.p,
+              item: widget.item,
+              actionLabel: widget.actionLabel,
+              onAction: widget.onAction,
+              actionBusy: widget.actionBusy,
+            ),
           ),
         ),
       ],
@@ -569,8 +583,14 @@ class _FilterChip extends StatelessWidget {
   }
 }
 
-/// 目标卡（watching / preexec / plan 通用）：kind 徽标 + 状态 + 进度条 + 当前步 +
-/// 达成判据 + 待拍板徽标。
+/// 目标卡（2026-12-20 精简版）：标题（右挂状态角标）+ 达成判据 + 进度条 +
+/// 一行进度 + 右下主操作。
+///
+/// 2026-12-20 用户定：去掉「计划推进 / 跟踪 / 预执行」这类内部口径小标签——
+/// 用户不关心它是哪种类型，只关心「在办什么、走到哪了、要不要我出手」。
+/// 已完成区的卡片标题置灰、右上标「已完成 / 已过期」，不出操作按钮。
+/// 按钮分级：「去拍板」实底主按钮（要用户出手，抢注意力）；「继续推进」浅底
+/// 次级按钮（不抢画面）。
 ///
 /// 公开导出（2026-12-12）：新的「目标」tab 复用它渲染同一份数据，避免两套卡片
 /// 样式各自漂移。左滑删除与点击由外层 [GoalCardList] 负责。
@@ -580,6 +600,9 @@ class GoalCard extends StatelessWidget {
     required this.p,
     required this.item,
     this.onTap,
+    this.actionLabel,
+    this.onAction,
+    this.actionBusy = false,
   });
 
   final MobilePalette p;
@@ -588,16 +611,16 @@ class GoalCard extends StatelessWidget {
   /// 点击卡片（null = 不可点，旧行为）。目标 tab 用它下钻到步骤详情。
   final VoidCallback? onTap;
 
-  static const Map<String, String> _kindLabels = <String, String>{
-    "track": "跟踪",
-    "preexec": "预执行",
-    "plan": "计划推进",
-  };
+  /// 卡片右下角主按钮文案（「继续推进」/「去拍板」）；null = 不显示按钮。
+  final String? actionLabel;
 
-  static const Map<String, String> _statusLabels = <String, String>{
-    "watching": "观察中",
-    "preparing": "准备中",
-    "ready": "就绪",
+  /// 点主按钮（null = 不显示按钮）。
+  final VoidCallback? onAction;
+
+  /// 主按钮正在忙（转圈 + 禁用，防连点）。
+  final bool actionBusy;
+
+  static const Map<String, String> _doneLabels = <String, String>{
     "done": "已完成",
     "expired": "已过期",
   };
@@ -616,166 +639,214 @@ class GoalCard extends StatelessWidget {
     return (cur.clamp(0, total), total);
   }
 
-  /// 「2/5 步，当前「比价酒店」」→ 当前步骤「比价酒店」；没有则 null。
-  static String? _currentStep(String? progress) {
-    if (progress == null) return null;
-    final int idx = progress.indexOf("当前");
-    if (idx < 0) return null;
-    return progress
-        .substring(idx + 2)
-        .replaceAll("「", "")
-        .replaceAll("」", "")
-        .trim();
+  Widget _pill(String text, {required Color fg, required Color bg}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(color: fg, fontSize: 11, fontWeight: FontWeight.w600),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final String title = item["title"]?.toString() ?? "";
-    final String kind = item["kind"]?.toString() ?? "";
     final String status = item["status"]?.toString() ?? "";
     final String? progress = item["progress"]?.toString();
     final bool needsUser = item["needsUser"] == true;
     final bool done = !_isActiveStatus(status);
+    final (int, int)? fraction = done ? null : _parseFraction(progress);
     final String? criteria = item["successCriteria"]?.toString();
-    final int pendingFindings = (item["pendingFindings"] as num?)?.toInt() ?? 0;
-    final (int, int)? fraction = _parseFraction(progress);
-    final String? step = _currentStep(progress);
+    final String? action = done ? null : actionLabel;
+    final bool showAction = action != null && onAction != null;
+    final String? doneLabel = done ? _doneLabels[status] ?? "已完成" : null;
 
     return GestureDetector(
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
         margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
         decoration: BoxDecoration(
           color: p.surface,
           borderRadius: BorderRadius.circular(16),
-          border: needsUser
+          border: needsUser && !done
               ? Border.all(color: p.accent.withValues(alpha: 0.35))
               : null,
         ),
         child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              if (_kindLabels[kind] != null)
-                Container(
-                  margin: const EdgeInsets.only(right: 8),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: p.innerFieldBackground,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    _kindLabels[kind]!,
-                    style: TextStyle(color: p.textSecondary, fontSize: 11),
-                  ),
-                ),
-              if (_statusLabels[status] != null)
-                Padding(
-                  // 与左侧 kind 徽标同高对齐：徽标有 2px 垂直内边距，
-                  // 裸文本基线会偏高（截图确认），这里补同尺寸内边距兜平。
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Text(
-                    _statusLabels[status]!,
-                    style: TextStyle(
-                      color: done ? p.textMuted : p.textSecondary,
-                      fontSize: 11,
-                    ),
-                  ),
-                ),
-              const Spacer(),
-              if (needsUser)
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: p.accent.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    done ? "验收未过" : "待你拍板",
-                    style: TextStyle(
-                      color: p.accent,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(
-            title,
-            style: TextStyle(
-              color: p.textPrimary,
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              height: 1.35,
-              decoration: done ? TextDecoration.lineThrough : null,
-              decorationColor: p.textMuted,
-            ),
-          ),
-          // 进度条（设计稿核心元素）：解析「2/5」前缀。Row+stretch+flex 确定性
-          // 绘制——上一版 Align+FractionallySizedBox 里无子节点的 DecoratedBox
-          // 在松约束下高度塌 0，填充层整个消失（真机截图像素级验证过）。
-          if (fraction != null) ...[
-            const SizedBox(height: 10),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(3),
-              child: SizedBox(
-                height: 6,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (fraction.$1 > 0)
-                      Expanded(
-                          flex: fraction.$1,
-                          child: ColoredBox(color: p.accent)),
-                    Expanded(
-                        flex: fraction.$2 - fraction.$1,
-                        child: ColoredBox(color: p.innerFieldBackground)),
-                  ],
-                ),
-              ),
-            ),
-          ],
-          if (progress != null && progress.isNotEmpty) ...[
-            const SizedBox(height: 8),
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            // 标题行：标题占满，右挂「待你拍板」（要用户出手）或「已完成 / 已过期」
             Row(
-              children: [
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
                 Expanded(
                   child: Text(
-                    progress,
-                    style: TextStyle(color: p.textSecondary, fontSize: 13),
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: done ? p.textMuted : p.textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      height: 1.35,
+                    ),
                   ),
                 ),
-                // progressLine 自带「当前「…」」时不再重复展示步骤
-                if (step != null && step.isNotEmpty && !progress.contains("当前"))
-                  Text(
-                    "当前：$step",
-                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                if (needsUser) ...<Widget>[
+                  const SizedBox(width: 8),
+                  _pill(
+                    done ? "验收未过" : "待你拍板",
+                    fg: p.accent,
+                    bg: p.accent.withValues(alpha: 0.12),
                   ),
+                ] else if (doneLabel != null) ...<Widget>[
+                  const SizedBox(width: 8),
+                  _pill(
+                    doneLabel,
+                    fg: p.textMuted,
+                    bg: p.innerFieldBackground,
+                  ),
+                ],
               ],
             ),
+            if (criteria != null && criteria.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 5),
+              Text(
+                "达成：$criteria",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: p.textMuted, fontSize: 12.5),
+              ),
+            ],
+            // 进度条（在办目标才有）：解析「2/5」前缀。Row+stretch+flex 确定性
+            // 绘制——上一版 Align+FractionallySizedBox 里无子节点的 DecoratedBox
+            // 在松约束下高度塌 0，填充层整个消失（真机截图像素级验证过）。
+            if (fraction != null) ...[
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(3),
+                child: SizedBox(
+                  height: 5,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      if (fraction.$1 > 0)
+                        Expanded(
+                            flex: fraction.$1,
+                            child: ColoredBox(color: p.accent)),
+                      Expanded(
+                          flex: fraction.$2 - fraction.$1,
+                          child: ColoredBox(color: p.innerFieldBackground)),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            if (progress != null && progress.isNotEmpty) ...[
+              SizedBox(height: fraction != null ? 8 : 6),
+              Text(
+                progress,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: done ? p.textMuted : p.textSecondary,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+            // 主操作按钮：待拍板 →「去拍板」（实底）；在办 →「继续推进」（浅底）。
+            if (showAction) ...<Widget>[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  _GoalCardActionButton(
+                    p: p,
+                    label: action,
+                    busy: actionBusy,
+                    emphasized: needsUser,
+                    onTap: onAction!,
+                  ),
+                ],
+              ),
+            ],
           ],
-          if (criteria != null && criteria.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              "达成判据：$criteria",
-              style: TextStyle(color: p.textMuted, fontSize: 12, height: 1.4),
-            ),
-          ],
-          if (pendingFindings > 0) ...[
-            const SizedBox(height: 8),
-            Text(
-              "$pendingFindings 条相关发现待说给你",
-              style: TextStyle(color: p.textMuted, fontSize: 12),
-            ),
-          ],
-        ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 目标卡右下角的主操作胶囊按钮：
+/// - [emphasized]=true（去拍板）：实底反白，与详情页底部主按钮同一套视觉；
+/// - [emphasized]=false（继续推进）：浅底 + 细描边，次级操作不抢画面。
+/// 忙碌时原位转圈并禁用。放进 `InkWell` 之外也无水波，用 GestureDetector。
+class _GoalCardActionButton extends StatelessWidget {
+  const _GoalCardActionButton({
+    required this.p,
+    required this.label,
+    required this.busy,
+    required this.onTap,
+    this.emphasized = true,
+  });
+
+  final MobilePalette p;
+  final String label;
+  final bool busy;
+  final bool emphasized;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color fg = emphasized ? p.background : p.textPrimary;
+    return Semantics(
+      button: true,
+      label: label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: busy ? null : onTap,
+        child: Container(
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: emphasized ? p.textPrimary : p.innerFieldBackground,
+            borderRadius: BorderRadius.circular(999),
+            border: emphasized
+                ? null
+                : Border.all(color: p.divider.withValues(alpha: 0.9)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (busy) ...<Widget>[
+                SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: fg,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Text(
+                busy ? "推进中…" : label,
+                style: TextStyle(
+                  color: fg,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -791,12 +862,24 @@ class GoalCardList extends StatefulWidget {
     super.key,
     required this.items,
     this.onTap,
+    this.actionLabelOf,
+    this.onAction,
+    this.busyId,
   });
 
   final List<Map<String, dynamic>> items;
 
   /// 点击某张卡（null = 不可点）。
   final void Function(Map<String, dynamic> item)? onTap;
+
+  /// 每张卡右下角主按钮的文案（null = 该卡不显示按钮）。
+  final String? Function(Map<String, dynamic> item)? actionLabelOf;
+
+  /// 点某张卡的主按钮。
+  final void Function(Map<String, dynamic> item)? onAction;
+
+  /// 正在忙的目标 id（对应卡的主按钮转圈 + 禁用）。
+  final String? busyId;
 
   @override
   State<GoalCardList> createState() => _GoalCardListState();
@@ -867,6 +950,8 @@ class _GoalCardListState extends State<GoalCardList> {
         .where((Map<String, dynamic> i) => !_removed.contains(i["id"]?.toString()))
         .toList(growable: false);
     return ListView(
+      // 卡片少（或空）时也要能下拉刷新
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.only(top: 2, bottom: 32),
       children: <Widget>[
         for (final Map<String, dynamic> item in shown)
@@ -875,6 +960,12 @@ class _GoalCardListState extends State<GoalCardList> {
             item: item,
             open: _openSwipeId == item["id"]?.toString(),
             onTap: widget.onTap == null ? null : () => widget.onTap!(item),
+            actionLabel: widget.actionLabelOf?.call(item),
+            onAction: widget.onAction == null
+                ? null
+                : () => widget.onAction!(item),
+            actionBusy: widget.busyId != null &&
+                widget.busyId == item["id"]?.toString(),
             onOpen: () => setState(() => _openSwipeId = item["id"]?.toString()),
             onClose: () {
               if (_openSwipeId == item["id"]?.toString()) {

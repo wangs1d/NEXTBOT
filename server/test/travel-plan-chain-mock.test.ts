@@ -28,10 +28,37 @@ const llmStub = http.createServer((req, res) => {
     raw += chunk;
   });
   req.on("end", () => {
+    // 结构化桩（2026-12-19 单链路）：正文由整篇结构化 JSON 渲染，返回一份
+    // 与 ai-search 原文 POI 一一对应的合法结构（链接原样、无编造）。
+    if (raw.includes("你是旅游行程编辑")) {
+      const plan = JSON.stringify({
+        title: "三亚 4 天行程",
+        days: [],
+        attractions: [
+          { name: "西岛", url: "https://example.invalid/xidao", summary: "西岛渔村更安静，适合避开人潮" },
+          { name: "蜈支洲岛", url: "https://example.invalid/wuzhizhou", summary: "浮潜与水上项目最集中" },
+        ],
+        lodging: [{ name: "亚龙湾海景酒店", note: "出门即海滩" }],
+        tips: [],
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "stub-structure",
+          object: "chat.completion",
+          created: 0,
+          model: "stub",
+          choices: [{ index: 0, message: { role: "assistant", content: plan }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+      return;
+    }
     // 编排器桩：按 system prompt 里的阶段标记回对应的追问话术，验证「复用编排器追问」。
     let say = "好。";
     if (raw.includes("【成稿后·大交通】")) say = "想坐高铁还是飞机？往返还是单程？";
     else if (raw.includes("【成稿后·住宿】")) say = "住宿有什么讲究？档次和位置说一句就行。";
+    else if (raw.includes("【成稿后】") && /都要|都帮我|都看看|都查|全要/.test(raw)) say = "想坐高铁还是飞机？往返还是单程？";
     else if (raw.includes("【成稿后】")) say = "交通和住宿要不要我一起看看？";
     const content = JSON.stringify({
       updates: { destination: null, origin: null, days: null, startDate: null, endDate: null },
@@ -62,6 +89,15 @@ process.env.TRAVEL_PLAN_SESSIONS_DIR = tmpDir;
 process.env.EXTERNAL_MODEL_PROVIDER = "zhipu";
 process.env.ZHIPU_API_KEY = "test-key";
 process.env.ZHIPU_BASE_URL = `http://127.0.0.1:${llmPort}/v1`;
+// 单链路成稿要一次结构化模型调用：给测试进程注册平台 binding（指向本机 LLM 桩），
+// 否则 unifiedLlmClient 解析为 null，成稿按「无可用模型」如实失败。
+const { registerPlatformLlmConfig } = await import("../src/external-model/unified-llm.js");
+const stubPlatformLlm = () => ({
+  apiKey: "test-key",
+  baseURL: `http://127.0.0.1:${llmPort}/v1`,
+  model: "stub",
+});
+registerPlatformLlmConfig(stubPlatformLlm);
 // ── 飞猪桩：按子命令回可控数据（不连网），并把每次调用写进日志 ─────────────
 const stubLog = path.join(tmpDir, "flyai-stub.log");
 // 图片地址用「本机拒绝连接」端口：下载必然失败 → 媒体库保留原始外链，
@@ -221,14 +257,15 @@ test("新路由首句：原话直连一次 ai-search，Markdown 直出 + 编排�
   assert.equal(res.statusCode, 200);
   const body = res.json() as { state: string; say: string; cards: Array<{ type: string }> };
   assert.equal(body.state, "ai_ready");
-  // 2026-12-14 用户定稿：只取 ai-search 内容、服务端用我们自己的格式重排渲染
-  //（分段标题保留为 Markdown 标题、条目名裸链接、URL 不裸露）。
-  // 2026-12-14 二次修：标题不再拍平成【】，交还客户端结构化正文渲染器（认 #{1,6}）。
-  assert.ok(body.say.includes("### 景点"), `正文要有自渲染成稿分段，实际：${body.say}`);
+  // 2026-12-19 单链路定稿：原文 → 结构化 → 自有版式渲染（没有第二条渲染路径）。
+  assert.ok(body.say.includes("### 必玩景点"), `正文要有自渲染成稿分段，实际：${body.say}`);
   assert.ok(body.say.includes("[西岛]("), "条目名是裸链接（URL 不裸露）");
   assert.ok(!body.say.includes("**[西岛]"), "外层加粗不复存在");
-  assert.ok(body.say.includes("- 推荐理由："), "要点行统一为「- 标签：内容」");
-  assert.ok(body.say.includes("### 总结") && body.say.includes("两天玩西岛与蜈支洲岛"), "总结内容保留");
+  assert.ok(!body.say.includes("- 推荐理由："), "冗余标签行不再输出");
+  assert.ok(body.say.includes("西岛渔村更安静"), "精简短评保留原文内容");
+  assert.ok(body.say.includes("### 住宿推荐"), "住宿分段保留");
+  assert.ok(!body.say.includes("### 航班"), "首轮不出航班方案");
+  assert.ok(!body.say.includes("### 总结"), "总结段不再输出");
   // 追问话术来自编排器（planStageBlock），会话层不写死。
   assert.ok(body.say.includes("交通和住宿要不要我一起看看"), `应带编排器追问，实际：${body.say}`);
   assert.ok(!body.say.includes("【飞猪实时热门】"), `不应有热榜文字转述，实际：${body.say}`);
@@ -323,6 +360,9 @@ test("新路由完整链路：都要 → 独立交通卡 → 独立住宿卡，�
 });
 
 test("路由切换：route=guide 仍走原来的筛选卡流程，不出旅游卡片", async () => {
+  // 本用例只验 guide 路由的降级筛选卡分支（编排器不可用的老路径）：
+  // 临时撤掉平台 binding，避免 ai 单链路用的模型桩把编排器也「修好」。
+  registerPlatformLlmConfig(() => null);
   const app = buildApp();
   const sessionId = "ps-guide-route";
   // 核心维度已问过，跳过文字门槛，直接进入 guide 的筛选卡分支。
@@ -347,6 +387,7 @@ test("路由切换：route=guide 仍走原来的筛选卡流程，不出旅游�
   );
 
   await app.close();
+  registerPlatformLlmConfig(stubPlatformLlm);
 });
 
 test.after(() => {

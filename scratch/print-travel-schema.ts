@@ -1,0 +1,10 @@
+import { TRAVEL_CHAT_TOOLS } from "../server/src/tools/capability-modules/travel/chat-tools.js";
+import { slimToolSchema } from "../server/src/external-model/tool-exposure-sets.js";
+const raw = TRAVEL_CHAT_TOOLS[0]!;
+console.log("=== RAW DESC len", raw.function.description?.length);
+console.log(raw.function.description);
+const slim = slimToolSchema(raw);
+console.log("=== SLIM DESC (what model sees) ===");
+console.log(slim.function.description);
+console.log("params keys:", Object.keys((slim.function.parameters as any)?.properties ?? {}));
+console.log("text param:", JSON.stringify((slim.function.parameters as any)?.properties?.text));

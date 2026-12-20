@@ -32,6 +32,19 @@ class LocalNotificationService {
   static final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
   static bool _initialized = false;
+  static bool _initInFlight = false;
+
+  /// 通知插件初始化完成（含冷启动点开载荷读取）。启动闸门等它，
+  /// 确保「点本地通知冷启动」的打开请求在放行首屏前已进入消费队列。
+  static final Completer<void> _initReady = Completer<void>();
+  static Future<void> get initReady => _initReady.future;
+
+  /// 冷启动点开通知的响应暂存：Android 上「进程被杀 → 点通知拉起」不会走
+  /// onDidReceiveNotificationResponse，必须主动调 [getNotificationAppLaunchDetails]
+  /// 取启动 intent 里的载荷（2026-12-17 补齐）。取到时 [onOpenChat] 可能还没
+  /// 注入（main._bootstrap 里 init 在前、注入回调在后），先暂存，注入后补发。
+  static final List<NotificationResponse> _pendingLaunchResponses =
+      <NotificationResponse>[];
 
   /// 通知点按回调（main.dart 注入：回传 outcome 反馈）
   static void Function(String deliveryId, String outcome)? onOutcome;
@@ -42,7 +55,22 @@ class LocalNotificationService {
   ///
   /// 2026-12-09：回调带上通知载荷（messageId/正文），主壳据此先本地幂等
   /// upsert 一条气泡立即渲染，再做后台增量对账——「点开即见」，不必等网络。
-  static void Function(Map<String, dynamic> data)? onOpenChat;
+  static void Function(Map<String, dynamic> data)? _onOpenChat;
+  static void Function(Map<String, dynamic> data)? get onOpenChat => _onOpenChat;
+  static set onOpenChat(void Function(Map<String, dynamic> data)? handler) {
+    _onOpenChat = handler;
+    if (handler != null) _flushPendingLaunchResponses();
+  }
+
+  static void _flushPendingLaunchResponses() {
+    if (_onOpenChat == null || _pendingLaunchResponses.isEmpty) return;
+    final List<NotificationResponse> pending =
+        List<NotificationResponse>.of(_pendingLaunchResponses);
+    _pendingLaunchResponses.clear();
+    for (final NotificationResponse response in pending) {
+      _onTap(response);
+    }
+  }
 
   /// 测试注入口（2026-12-02）：非空时 [show] 直接委托给它，不再走插件。
   /// 单测用它记录调用（标题/正文/deliveryId）断言后台横幅行为。
@@ -62,54 +90,81 @@ class LocalNotificationService {
   /// 就弹系统权限框。插件初始化与通知渠道照常建好，不影响离线推送。
   static Future<void> init({bool requestNotificationPermission = true}) async {
     if (_initialized || kIsWeb || !(Platform.isAndroid || Platform.isIOS)) {
+      if (!_initReady.isCompleted) _initReady.complete();
       return;
     }
-    const AndroidInitializationSettings androidInit =
-        AndroidInitializationSettings("@mipmap/ic_launcher");
-    final DarwinInitializationSettings iosInit = DarwinInitializationSettings(
-      requestAlertPermission: requestNotificationPermission,
-      requestBadgePermission: requestNotificationPermission,
-      requestSoundPermission: requestNotificationPermission,
-    );
-    await _plugin.initialize(
-      settings: InitializationSettings(android: androidInit, iOS: iosInit),
-      onDidReceiveNotificationResponse: _onTap,
-      // 后台 isolate 回调：App 被杀时点通知栏按钮仍能执行（2026-11-13）
-      onDidReceiveBackgroundNotificationResponse: localNotificationActionBackground,
-    );
-    if (Platform.isAndroid) {
-      // Android 13+ 运行时通知权限（只在调用方要求时申请；手机端延后到进主壳）
-      if (requestNotificationPermission) {
-        final PermissionStatus status = await Permission.notification.request();
-        debugPrint("[local-notification] permission=$status");
-      }
-      // 显式创建 HIGH 重要性渠道（2026-10-13 建 / 2026-11-23 修条件嵌套）：
-      // 厂商推送（HMS 等）的服务端 payload 指定 channel_id="proactive"，渠道必须
-      // 在首条推送到达前就存在，否则华为直接丢弃这条通知（实测：网关返回
-      // 80000000 Success，手机上什么都没有）。**建渠道与申请权限是两件事**，
-      // 旧写法 `Platform.isAndroid && requestNotificationPermission` 把两者绑在
-      // 一个 if 里，而手机端 init 传的正是 requestNotificationPermission=false
-      // （权限延后到进主壳才申请）→ 渠道从未创建 → 离线推送 100% 弹不出来。
-      await _plugin
-          .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin>()
-          ?.createNotificationChannel(
-            const AndroidNotificationChannel(
-              "proactive",
-              "主动提醒",
-              description: "Agent 主动消息与日程提醒（横幅弹窗）",
-              importance: Importance.high,
-              playSound: true,
-              enableVibration: true,
-              showBadge: true,
-            ),
-          );
-      // 渠道被用户关掉的埋点（2026-11-23 M1，护栏指标）：每次启动查一次。
-      unawaited(_reportDisabledChannels());
+    if (_initInFlight) {
+      await _initReady.future;
+      return;
     }
-    // 跨端消除（2026-11-23 M1）：别的设备/对话里已经处理掉的通知，本机收起。
-    _ensureResolveSubscription();
-    _initialized = true;
+    _initInFlight = true;
+    try {
+      const AndroidInitializationSettings androidInit =
+          AndroidInitializationSettings("@mipmap/ic_launcher");
+      final DarwinInitializationSettings iosInit = DarwinInitializationSettings(
+        requestAlertPermission: requestNotificationPermission,
+        requestBadgePermission: requestNotificationPermission,
+        requestSoundPermission: requestNotificationPermission,
+      );
+      await _plugin.initialize(
+        settings: InitializationSettings(android: androidInit, iOS: iosInit),
+        onDidReceiveNotificationResponse: _onTap,
+        // 后台 isolate 回调：App 被杀时点通知栏按钮仍能执行（2026-11-13）
+        onDidReceiveBackgroundNotificationResponse: localNotificationActionBackground,
+      );
+      // 冷启动点开通知（进程被杀时点通知正文/「打开对话」按钮）：插件不会
+      // 回调 onDidReceiveNotificationResponse，只能从启动 intent 里取载荷。
+      // 2026-12-17 补齐：此前这条路径完全没接，用户点通知进 App 看不到那条内容。
+      try {
+        final NotificationAppLaunchDetails? launchDetails =
+            await _plugin.getNotificationAppLaunchDetails();
+        final NotificationResponse? launchResponse =
+            launchDetails?.notificationResponse;
+        if (launchDetails?.didNotificationLaunchApp == true &&
+            launchResponse != null) {
+          _pendingLaunchResponses.add(launchResponse);
+        }
+      } catch (e) {
+        debugPrint("[local-notification] launch details failed: $e");
+      }
+      if (Platform.isAndroid) {
+        // Android 13+ 运行时通知权限（只在调用方要求时申请；手机端延后到进主壳）
+        if (requestNotificationPermission) {
+          final PermissionStatus status = await Permission.notification.request();
+          debugPrint("[local-notification] permission=$status");
+        }
+        // 显式创建 HIGH 重要性渠道（2026-10-13 建 / 2026-11-23 修条件嵌套）：
+        // 厂商推送（HMS 等）的服务端 payload 指定 channel_id="proactive"，渠道必须
+        // 在首条推送到达前就存在，否则华为直接丢弃这条通知（实测：网关返回
+        // 80000000 Success，手机上什么都没有）。**建渠道与申请权限是两件事**，
+        // 旧写法 `Platform.isAndroid && requestNotificationPermission` 把两者绑在
+        // 一个 if 里，而手机端 init 传的正是 requestNotificationPermission=false
+        // （权限延后到进主壳才申请）→ 渠道从未创建 → 离线推送 100% 弹不出来。
+        await _plugin
+            .resolvePlatformSpecificImplementation<
+                AndroidFlutterLocalNotificationsPlugin>()
+            ?.createNotificationChannel(
+              const AndroidNotificationChannel(
+                "proactive",
+                "主动提醒",
+                description: "Agent 主动消息与日程提醒（横幅弹窗）",
+                importance: Importance.high,
+                playSound: true,
+                enableVibration: true,
+                showBadge: true,
+              ),
+            );
+        // 渠道被用户关掉的埋点（2026-11-23 M1，护栏指标）：每次启动查一次。
+        unawaited(_reportDisabledChannels());
+      }
+      // 跨端消除（2026-11-23 M1）：别的设备/对话里已经处理掉的通知，本机收起。
+      _ensureResolveSubscription();
+      _initialized = true;
+      _flushPendingLaunchResponses();
+    } finally {
+      _initInFlight = false;
+      if (!_initReady.isCompleted) _initReady.complete();
+    }
   }
 
   static bool _resolveWired = false;
@@ -210,7 +265,7 @@ class LocalNotificationService {
         props: const <String, Object>{"surface": "notification"});
     // 点通知只负责把用户带回对话界面（2026-12-03 用户定调）：这条内容已经在
     // 对话流里，动作按钮也挂在气泡上，不再额外弹底部半屏页。
-    onOpenChat?.call(data);
+    _onOpenChat?.call(data);
   }
 
   static Future<void> show({

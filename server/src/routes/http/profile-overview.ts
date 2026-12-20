@@ -96,6 +96,7 @@ export type ProfileOverview = {
 // ─── 入参形状（route 侧从各 store 取回来的原始行；全部为只读快照） ───
 
 export type OverviewFact = {
+  id?: string | null;
   field: string;
   value: string;
   /** 类目标签：identity/rhythm/preference/aversion/relations/comms/goals/health/spending/note */
@@ -107,12 +108,13 @@ export type OverviewFact = {
 };
 
 export type OverviewProfileLine = {
+  claimId?: string | null;
   section: string;
   line: string;
   lastConfirmedAt: string | null;
 };
 
-export type OverviewUnderstanding = { topic: string; note: string; kind: string };
+export type OverviewUnderstanding = { id?: string | null; topic: string; note: string; kind: string };
 
 export type OverviewEntity = {
   id: string;
@@ -260,8 +262,8 @@ const SECTION_TITLE_TO_KEY: Record<string, string> = {
   备注: "note",
 };
 
-function profileLineRef(section: string, line: string): string {
-  return `${SECTION_TITLE_TO_KEY[section] ?? "note"}::${line}`;
+function profileLineRef(section: string, line: string, claimId?: string | null): string {
+  return claimId?.trim() || `${SECTION_TITLE_TO_KEY[section] ?? "note"}::${line}`;
 }
 
 function mkItem(over: Partial<OverviewItem> & { id: string; text: string }): OverviewItem {
@@ -350,7 +352,7 @@ function buildRhythmGroup(s: ProfileOverviewSources, now: number): OverviewGroup
     const at = toMs(f.updatedAt) ?? toMs(f.createdAt);
     items.push(
       mkItem({
-        id: `fact:${f.field}`,
+        id: `fact:${f.id ?? f.field}`,
         text: `${f.field}：${f.value}`,
         detail: f.category ? `事实类目 ${f.category}` : null,
         source: sourceLabelOf(f.sourceRef),
@@ -358,7 +360,7 @@ function buildRhythmGroup(s: ProfileOverviewSources, now: number): OverviewGroup
         pinned: f.confidence !== null && f.confidence >= 1,
         confidence: f.confidence,
         isNew: at !== null && now - at <= recentDays * MS_DAY,
-        forget: { kind: "fact", ref: f.field },
+        forget: { kind: "fact", ref: f.id ?? f.field },
       }),
     );
   }
@@ -420,7 +422,7 @@ function buildHabitsGroup(
     const text = cat === "identity" ? f.value : `${f.field}：${f.value}`;
     items.push(
       mkItem({
-        id: `fact:${f.field}`,
+        id: `fact:${f.id ?? f.field}`,
         text,
         detail: f.category ? `类目 ${f.category}` : null,
         source: sourceLabelOf(f.sourceRef),
@@ -429,7 +431,7 @@ function buildHabitsGroup(
         pinned: f.confidence !== null && f.confidence >= 1,
         confidence: f.confidence,
         isNew: at !== null && now - at <= recentDays * MS_DAY,
-        forget: { kind: "fact", ref: f.field },
+        forget: { kind: "fact", ref: f.id ?? f.field },
       }),
     );
     seen.add(text.replace(/\s+/g, ""));
@@ -441,13 +443,13 @@ function buildHabitsGroup(
     const at = toMs(line.lastConfirmedAt);
     items.push(
       mkItem({
-        id: `profile:${line.section}:${line.line}`,
+        id: `profile:${line.claimId ?? `${line.section}:${line.line}`}`,
         text: line.line,
         detail: `画像「${line.section}」段`,
         source: "对话里你说的",
         at,
         isNew: at !== null && now - at <= recentDays * MS_DAY,
-        forget: { kind: "profileLine", ref: profileLineRef(line.section, line.line) },
+        forget: { kind: "profileLine", ref: profileLineRef(line.section, line.line, line.claimId) },
       }),
     );
   }
@@ -455,7 +457,7 @@ function buildHabitsGroup(
     if (u.kind !== "preference" && u.kind !== "correction") continue;
     items.push(
       mkItem({
-        id: `understanding:${u.topic}`,
+        id: `understanding:${u.id ?? u.topic}`,
         text: u.note.slice(0, 120),
         detail: `理解条目（${u.kind}）：${u.topic}`,
         source: "对话里你说的",
@@ -507,13 +509,13 @@ function buildPlacesGroup(
     const at = toMs(f.updatedAt) ?? toMs(f.createdAt);
     items.push(
       mkItem({
-        id: `fact:${f.field}`,
+        id: `fact:${f.id ?? f.field}`,
         text: `${f.field}：${f.value}`,
         source: sourceLabelOf(f.sourceRef),
         at,
         confidence: f.confidence,
         isNew: at !== null && now - at <= recentDays * MS_DAY,
-        forget: { kind: "fact", ref: f.field },
+        forget: { kind: "fact", ref: f.id ?? f.field },
       }),
     );
   }
@@ -523,13 +525,13 @@ function buildPlacesGroup(
     const at = toMs(line.lastConfirmedAt);
     items.push(
       mkItem({
-        id: `profile:${line.section}:${line.line}`,
+        id: `profile:${line.claimId ?? `${line.section}:${line.line}`}`,
         text: line.line,
         detail: `画像「${line.section}」段`,
         source: "我观察出来的",
         at,
         isNew: at !== null && now - at <= recentDays * MS_DAY,
-        forget: { kind: "profileLine", ref: profileLineRef(line.section, line.line) },
+        forget: { kind: "profileLine", ref: profileLineRef(line.section, line.line, line.claimId) },
       }),
     );
   }
@@ -900,6 +902,7 @@ export type ProfileOverviewRouteDeps = {
 
 /** 事实库行 → 聚合入参（只挑档案页要用的字段，别把整行原样吐给客户端） */
 function pickFact(f: {
+  id?: string;
   field: string;
   value: string;
   category?: string | null;
@@ -909,6 +912,7 @@ function pickFact(f: {
   updatedAt: string;
 }): OverviewFact {
   return {
+    id: f.id ?? null,
     field: f.field,
     value: f.value,
     category: f.category ?? null,
@@ -948,7 +952,7 @@ export function registerProfileOverviewRoutes(
       const components = getMemoryComponents();
       facts = (components.factStore?.getActiveFacts(actorId) ?? []).map(pickFact);
       understandings = (components.understandingStore?.getActiveUnderstandings(actorId) ?? []).map(
-        (n) => ({ topic: n.topic, note: n.note, kind: n.kind }),
+        (n) => ({ id: n.id, topic: n.topic, note: n.note, kind: n.kind }),
       );
       const store = components.lifeModel;
       if (store) {
@@ -986,14 +990,16 @@ export function registerProfileOverviewRoutes(
       const { UserProfileStore } = await import(
         "../../services/user-personalization/user-profile-store.js"
       );
-      const { parseProfileLines, readProfileMeta } = await import("../../brain/profile-lines-meta.js");
+      const { parseProfileLines, readProfileMeta, rebuildProfileMeta } = await import("../../brain/profile-lines-meta.js");
       const markdown = await new UserProfileStore().read(actorId);
+      await rebuildProfileMeta(actorId, markdown);
       const meta = await readProfileMeta(actorId);
-      const metaByLine = new Map(meta.map((m) => [m.line, m]));
+      const metaByLine = new Map(meta.map((m) => [`${m.section}:${m.line}`, m]));
       profileLines = parseProfileLines(markdown).map((p) => ({
         section: p.section,
         line: p.line,
-        lastConfirmedAt: metaByLine.get(p.line)?.lastConfirmedAt ?? null,
+        claimId: metaByLine.get(`${p.section}:${p.line}`)?.claimId ?? null,
+        lastConfirmedAt: metaByLine.get(`${p.section}:${p.line}`)?.lastConfirmedAt ?? null,
       }));
     } catch {
       /* 画像 md 读不到 → 只靠事实库 */

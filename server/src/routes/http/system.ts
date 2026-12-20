@@ -11,6 +11,7 @@ import type { HttpRouteDeps } from "./types.js";
 import type { BrainCenter } from "../../brain/brain-center.js";
 import { runtimePerformanceSnapshot } from "../../runtime/performance-metrics.js";
 import { profileBacklogSnapshot } from "../../services/profile-consolidation-metrics.js";
+import { memoryWriteMetricsSnapshot } from "../../services/memory-write-metrics.js";
 
 /**
  * 系统级：健康检查（根路径，便于探针与旧文档链接）。
@@ -47,6 +48,28 @@ export function registerSystemRoutes(
    * 从未运行过时 updatedAt 为 null，这本身就是信号（夜间任务没跑）。
    */
   app.get("/system/memory-backlog", async () => profileBacklogSnapshot());
+  /**
+   * 记忆写入运行指标（第五阶段，2026-12-19）。
+   *
+   * 一次看三件事：
+   *   - write：候选写入延迟 P50/P95、裁决分布、敏感自动提交次数（必须为 0）；
+   *   - backlog：夜间批积压年龄（跨天趋势见 /system/memory-backlog）；
+   *   - extractorRevision：当前写入标注的抽取器版本，发版后先确认这里变了。
+   */
+  app.get("/system/memory-write", async () => {
+    const write = memoryWriteMetricsSnapshot();
+    const backlog = await profileBacklogSnapshot();
+    return {
+      ...write,
+      backlog: {
+        updatedAt: backlog.updatedAt,
+        lastBatchAt: backlog.lastBatchAt,
+        actorsWithBacklog: backlog.actorsWithBacklog,
+        totalBacklogTurns: backlog.totalBacklogTurns,
+        maxBacklogDays: backlog.maxBacklogDays,
+      },
+    };
+  });
   app.get("/health/ready", async (_request, reply) => {
     const boot = bootSnapshot();
     return reply.code(boot.ready ? 200 : 503).send({ ok: boot.ready, ...boot });

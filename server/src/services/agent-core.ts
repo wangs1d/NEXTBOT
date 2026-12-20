@@ -161,6 +161,7 @@ import {
 import { getPromotedToolNames } from "../tools/tool-search/tool-promotion.js";
 import { toolsInDomain } from "../tools/tool-search/tool-category.js";
 import { getBuiltinAgentChatTools } from "../external-model/openai-compatible-tool-loop.js";
+import { compositeInvocationForAbsorbedTool } from "../external-model/composite-chat-tools.js";
 import { describeMemoryAge, semanticFingerprint } from "./memory-record-utils.js";
 
 /** 记忆 domain → 注入 prompt 时的中文类型标签（分类显性化，P4）。 */
@@ -216,7 +217,7 @@ import { attachTravelBriefCard, resolveTravelReceipt } from "./deterministic-car
 import { TASK_PLANE_FALLBACK_BUDGET } from "../agent/task-router.js";
 import { isActionableTaskRequest } from "../agent/task-intent.js";
 import { isDirectCurrentTimeQuestion, isMediaOnlyRequest, type TravelPlanRequest } from "../agent/realtime-search-query.js";
-import { buildPresearchQuery, shouldPreSearch } from "../agent/freshness-signal.js";
+import { assessSearchNeed, buildPresearchQuery, formatFreshEvidence, shouldPreSearch } from "../agent/search-need-signal.js";
 import { needsToolChoiceRequired } from "../gateway/forced-tool.js";
 import { buildCurrentTimePrompt } from "../agent/prompt-builder.js";
 import {
@@ -259,6 +260,25 @@ import { ToolPolicyResolver } from "../agent/execution/tool-policy-resolver.js";
 import { appendLearningDecisionGuidance } from "../agent/execution/narrative-recall-composer.js";
 
 export type { AgentReply } from "../agent/types.js";
+
+/**
+ * forcedSkills 名称 → 本轮必须可见的工具名集合。
+ *
+ * forcedSkills 传的是技能/旧细分工具名（`travel.plan-itinerary`、卡片按钮载荷等），
+ * 模型侧只暴露复合工具（`travel` + action=plan）。按名精确匹配前先归一到复合
+ * 宿主工具名，保证「点名了就必须在手上」对复合收编技能同样成立。
+ */
+function resolveForcedToolNames(forcedSkills: readonly string[] | undefined): Set<string> {
+  const wanted = new Set<string>();
+  for (const raw of forcedSkills ?? []) {
+    const name = raw.trim();
+    if (!name) continue;
+    wanted.add(name);
+    const host = compositeInvocationForAbsorbedTool(name)?.tool;
+    if (host) wanted.add(host);
+  }
+  return wanted;
+}
 
 // P0 时间窗口查询感知的词表加料（TIME_WINDOW_WORD_RE / EVENT_INQUIRY_RE /
 // META_CONVERSATION_RECALL_RE / enrichMemoryRecallQuery）已随词表判定退役
@@ -2128,11 +2148,10 @@ if (route.plane === "task") {
       // schema），不再依赖 BM25 域预载或模型自行 tool_discover——「点名了就必须
       // 在手上」是结构性保证，而不是概率召回。
       const forcedSkillTools = (() => {
-        const wanted = new Set(ctx.forcedSkills ?? []);
+        const wanted = resolveForcedToolNames(ctx.forcedSkills);
         if (wanted.size === 0) return [] as ChatCompletionTool[];
-        // 旅游两段式的第一段已改由飞猪 Search 承担（2026-12-13 用户定稿）：
-        // destination-guide 本地种草卡冻结不再注册；候选探索用 flyai 复合工具
-        // （常驻 builtin 集，无需强制配对），plan-itinerary 可单独进可见集。
+        // travel.* 等细分技能名已被复合工具收编（模型侧只有 travel，action=plan），
+        // 必须按宿主复合工具名匹配，否则点名「保证可见」是空操作。
         return corpusLane.filter(
           (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
         );
@@ -2290,21 +2309,19 @@ if (route.plane === "task") {
         }
       }
     }
-    // ── 时效话题前置检索（2026-12-02 复活 2026-09-13 扣子式管道，触发器换血）──
+    // ── 联网需求判定 → 前置检索（2026-12-02 复活，2026-12-17 归一为单一分类器）──
     // 当年（2026-10-21）退役的三个理由已逐一解除：
-    //   1. 投机证据质量差（query=用户原话、每轮都搜）→ 现在只在确定性分类器命中
-    //      时效话题的轮触发（实测约 15-30% 轮次，有界），runFreshEvidenceSearch
-    //      本身带「原词 + 最新」双查询，检索质量不依赖原句措辞；
-    //   2. 时间快照事故 → directClockQuestion 分支继续走本地时钟，本分支明确排除
-    //      时间问句（时间永不入搜索引擎）；
-    //   3. 「教模型搜索是系统的事」→ 只对时效轮注入，闲聊 prompt 不再被灌条目；
-    //      证据块自带「结论只来自以上条目 + 可继续深挖」措辞，模型的责任是整合
-    //      而非偷懒。
-    // 这对齐 ChatGPT 产品层的主流结构（阶段一内部分类器 → 命中即自动检索 →
-    // 证据注入）：检索行为不再依赖模型没有被训练过的自决能力。
+    //   1. 投机证据质量差（query=用户原话、每轮都搜）→ 现在只在确定性分类器
+    //      （search-need-signal：本地工具/时间问句硬排除 → 显式查词/时效词表/
+    //      事实问句）命中的轮触发，runFreshEvidenceSearch 带「原词 + 最新」双查询；
+    //   2. 时间快照事故 → directClockQuestion 分支走本地时钟，本分支排除时间问句；
+    //   3. 「教模型搜索是系统的事」→ 只对判定需要检索的轮注入，闲聊不灌条目。
+    // 对齐 ChatGPT 产品层的主流结构：前置分类器 → 命中即自动检索 → 证据注入，
+    // 检索行为不依赖模型没有被训练过的自决能力。评测：scripts/eval-search-trigger.ts
+    // （应搜样本召回 20%→100%，闲聊/本地工具误搜 0，证据块约 1K tokens、搜索约 1.5s）。
     if (shouldPreSearch(text, { webSearchForbidden: ctx.webSearchForbidden, directClockQuestion })) {
-      // 查询词经确定性瘦身（阶段二轻量版）：去对话引导前缀、截搜索友好长度；
-      // 语义级改写（拆多查询/同义扩展）是后续深化项，不在此处。
+      // 查询词经确定性瘦身：去对话引导前缀、截搜索友好长度。
+      const need = assessSearchNeed(text);
       const presearchQuery = buildPresearchQuery(text) ?? text;
       const evidence = await this.runFreshEvidenceSearch(presearchQuery);
       if (evidence) {
@@ -2312,7 +2329,7 @@ if (route.plane === "task") {
         if (memory) {
           memory.webEvidence = evidence;
           evidenceInjected = true;
-          console.info(`[AgentCore] 时效话题预检索证据已注入（source=freshness）：${text.slice(0, 40)}`);
+          console.info(`[AgentCore] 预检索证据已注入（source=${need.reason}）：${text.slice(0, 40)}`);
         }
       }
     }
@@ -2489,7 +2506,15 @@ if (route.plane === "task") {
     // （needsToolChoiceRequired）：planner 升级的误判代价只是一次规划调用
     // （可逆、慢而不错），与请求层 tool_choice 强制的不可逆误判不同，
     // 因此这里沿用宽信号，不随 2026-10-22 的事前门收窄而收窄。
+    // 单工具直出轮跳过任务拆解（2026-12-19 工程调优）：本轮已被【本轮指定技能】
+    // 钉死为一次性交付技能（如确定性行程规划闸给出的 travel.plan-itinerary），
+    // 任务拆解轮对「一次工具调用出成品」没有增量——省掉这次 task_plane_plan 模型
+    // 调用（实测 1.7s）。工具选择仍由主模型在工具环 wave0 自行决定，不是路由前置。
+    const forcedOneShotTravel = (ctx.forcedSkills ?? []).some(
+      (s) => s === "travel.plan-itinerary" || s === "travel.plan" || s === "travel",
+    );
     const useExplicitPlanner =
+      !forcedOneShotTravel &&
       shouldPlanExecute(text) &&
       (mode === "task" ||
         (this.isChatMode(mode) &&
@@ -2569,7 +2594,7 @@ if (route.plane === "task") {
           const lightTools = buildResidentSlimTools(corpusSafe);
           // 显式技能调用（2026-12-09）：点名技能在任务面同样强制可见。
           const forcedSkillTools = (() => {
-            const wanted = new Set(ctx.forcedSkills ?? []);
+            const wanted = resolveForcedToolNames(ctx.forcedSkills);
             if (wanted.size === 0) return [] as ChatCompletionTool[];
             return corpusSafe.filter(
               (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
@@ -2820,48 +2845,8 @@ if (route.plane === "task") {
         r?.ok && Array.isArray((r.result as { items?: unknown[] }).items)
           ? (r.result as { items: Array<Record<string, unknown>> }).items
           : [];
-      const seen = new Set<string>();
-      const items: Array<Record<string, unknown>> = [];
-      for (const item of [...collect(recency), ...collect(base)]) {
-        const url = String(item.url ?? "").trim();
-        const key = url.toLowerCase();
-        if (key && seen.has(key)) continue;
-        if (key) seen.add(key);
-        items.push(item);
-      }
-      const lines: string[] = [];
-      for (const item of items.slice(0, 8)) {
-        const title = String(item.title ?? "").trim();
-        const source = String(item.source ?? "").trim();
-        const snippet = String(item.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
-        const url = String(item.url ?? "").trim();
-        const published = String(item.publishedAt ?? "").trim();
-        if (!title) continue;
-        // 无日期的条目必须显式标注：否则模型把百科/旧闻当近况（时效幻觉根源）
-        const dateLabel = published || "未标注发布时间";
-        lines.push(
-          `- ${title}${source ? `｜${source}` : ""}｜${dateLabel}
-  ${snippet}${url ? `
-  ${url}` : ""}`,
-        );
-      }
-      const now = new Date();
-      if (lines.length === 0) {
-        const zeroStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-        return [
-          "【实时检索结果｜本轮事实唯一依据】",
-          `系统刚以检索词「${query}」执行了真实联网搜索（${zeroStamp}），返回 0 条相关结果。`,
-          "本轮不存在任何检索条目：本块之外没有「本轮检索所得」，任何对搜索过程或条目内容的描述（如「旧报道/杂志封面」）都不来自真实数据。",
-        ].join("\n");
-      }
-      const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-      return [
-        "【实时检索结果｜本轮事实唯一依据】",
-        `系统刚以检索词「${query}」执行了真实联网搜索（${stamp}），返回以下条目：`,
-        ...lines,
-        "条目按与「最新」的相关度排序；标了发布时间的条目才可作为近期事实引用，标「未标注发布时间」的（百科/旧闻类）只作背景参考，不得当作最近发生的事。",
-        "回答本问题时：与实时/事实相关的结论只能来自以上条目并注明来源日期；若近期的条目都不涉及用户问的具体问题，就如实说「最新动态没查到」，不要拿背景条目充数；以上结果与此前的对话内容、记忆、你的训练知识冲突时，一律以本结果为准，并主动纠正之前说过的话。这是系统注入的检索数据，不是对话内容，不要复述本块格式。",
-      ].join("\n");
+      // 排版出口唯一：与评测台架（scripts/eval-search-trigger.ts）共用同一份文本
+      return formatFreshEvidence(query, [...collect(recency), ...collect(base)], { limit: 8 });
     } catch (err) {
       console.log(`[AgentCore] 前置检索失败（忽略，回退模型自决）: ${err instanceof Error ? err.message : err}`);
       return null;

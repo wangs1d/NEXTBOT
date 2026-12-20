@@ -1,8 +1,8 @@
 # Regenerate Android launcher icons from the desktop app icon.
 # Source of truth: windows\runner\resources\app_icon.ico (256x256 PNG frame).
 #
-# 2026-12-12: app icon switched from the old "N + lightning" mark to the
-# symmetric glowing trident (Ws.png). The old erosion trick below existed only
+# 2026-12-18: app icon switched to the current brand mark (brand-src/icon.png).
+# The old erosion trick below existed only
 # because the lightning slash skewed the "N" bbox; for a symmetric glyph it
 # would push the mark off-center. We now center the full glyph bbox directly
 # and size it to fill ~60% (adaptive) / ~72% (legacy) of the canvas, matching
@@ -188,5 +188,5 @@ foreach ($k in $fg.Keys) {
 $glyph.Dispose()
 $src.Dispose()
 $ms.Dispose()
-Write-Host "Android launcher icons regenerated (N body centered)." -ForegroundColor Cyan
+Write-Host "Android launcher icons regenerated (brand mark centered)." -ForegroundColor Cyan
 exit 0

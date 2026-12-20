@@ -115,12 +115,19 @@ class MediaArchive {
   ///   - `/agent/images/<actor>/` 生成图 / 图搜转存图（含 `?w=400` 缩略图）；
   ///   - `/agent/travel-media/` 行程封面。
   /// 头像、音视频、产出文件走 LRU 缓存即可，不占归档（它们不是"搜到的媒体"）。
+  ///
+  /// 2026-12-19：行程规划成稿里的景点实拍走 `/travel/media/assets/<poi>/`，
+  /// 那是本轮 Agent 规划链路真正发给用户的图——不归档就只能吃 300MB LRU，
+  /// 服务端资产清理/换机后整篇行程变裂图（「发出来过、重开就看不到了」）。
+  /// 与资料库媒体同一语义：这是真实产物，进永久归档。
   static bool shouldArchive(String url) {
     final String t = url.trim();
     if (!(t.startsWith("http://") || t.startsWith("https://"))) return false;
     final Uri? uri = Uri.tryParse(t);
     final String path = uri?.path ?? "";
-    return path.contains("/agent/images/") || path.contains("/agent/travel-media/");
+    return path.contains("/agent/images/") ||
+        path.contains("/agent/travel-media/") ||
+        path.contains("/travel/media/assets/");
   }
 
   /// 缩略图地址（服务端按需压 400px webp）。

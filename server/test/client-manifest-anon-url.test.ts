@@ -30,7 +30,8 @@ test("匿名请求的清单不带下载地址；有效 token 的清单带地址"
     assert.equal(anonBody.ok, true);
     assert.equal(typeof anonBody.latest, "string");
     assert.equal(anonBody.url, "");
-    assert.deepEqual(anonBody.patches, {});
+    assert.equal(anonBody.blockmap, null);
+    assert.equal("patches" in anonBody, false, "旧补丁表字段已下线");
 
     const guest = await app.inject({
       method: "GET",

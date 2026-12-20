@@ -60,10 +60,11 @@ export function classifyToolSensitivity(
   const action = String(args?.action ?? "").trim().toLowerCase();
   // 复合族裸名化后前缀规则失效，按 action 逐分支判定（2026-11-11）。
   if (name === "alarm" || name === "alarm.list") return "read";
-  if (name === "voice") {
-    // 2026-12-07：voice.action=message（语音条）此前被归 act_external，导致
-    // 计划链路发语音被拦成「待确认」、handoff 阻塞时工具整族消失。语音条只是
-    // 发到当前会话的气泡（收件人=用户自己），不是外部触达，降为默认 act_internal。
+  if (name === "voice" || name === "voice.send_message" || name === "voice_send_message") {
+    // 2026-12-07：voice 语音条此前被归 act_external，导致计划链路发语音被拦成
+    // 「待确认」、handoff 阻塞时工具整族消失。语音条只发到当前会话气泡（收件人=
+    // 用户自己），不是外部触达，固定 act_internal。2026-12-18 起 voice 复合入口
+    // 删除，voice.send_message 直接常驻；保留兼容判定。
     return "act_internal";
   }
   if (name === "ride_hailing") {

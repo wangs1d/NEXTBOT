@@ -314,11 +314,20 @@ class TravelMediaStore {
     name: string,
     source?: MediaImage['source'],
     destination?: string,
+    /** 行程成稿链路传 true：只出本地入库图（外链防盗链/跨域会白图） */
+    opts?: { requireLocal?: boolean },
   ): string[] {
     const images = this.get(type, name, destination)?.images ?? [];
-    return images
+    const picked = images
       .filter((i) => !isLegacyPortImage(i.url, i.originUrl))
-      .filter((i) => !source || i.source === source)
+      .filter((i) => !source || i.source === source);
+    // 本地入库图优先于外链：外链只是「下载失败」时的兜底，跨域且可能防盗链，
+    // 客户端拉不到就是白配图。同档内部保持 sortImages 的既有顺序。
+    const isLocal = (i: MediaImage): boolean => (i.cardUrl ?? i.url).startsWith("/travel/media/");
+    const ordered = opts?.requireLocal
+      ? picked.filter(isLocal)
+      : [...picked.filter(isLocal), ...picked.filter((i) => !isLocal(i))];
+    return ordered
       // 卡片图优先（长边 1200 WebP）；老条目没派生图时回退原图
       .map((i) => i.cardUrl ?? i.url);
   }
@@ -709,6 +718,13 @@ class TravelMediaStore {
     destination?: string,
     /** 入库来源等级：curated（飞猪官图）压过 web（历史必应抓图）/wikimedia */
     source: MediaImage['source'] = 'web',
+    /**
+     * 2026-12-19 线上实测补丁（行程成稿专用）：
+     *  - stopAfterFirst：候选逐个试，第一张成功入库即停（多候选可绕开防盗链站）；
+     *  - allowRemoteFallback=false：下载失败**不留外链**。实测 pic.vjshi.com 这类
+     *    必应结果带防盗链（403），留外链等于让客户端显示白图——宁可少一张图。
+     */
+    options?: { stopAfterFirst?: boolean; allowRemoteFallback?: boolean },
   ): Promise<string[]> {
     if (!urls.length) return [];
     // 归属闸（2026-12-15）：坐标离所属目的地中心过远时**拒绝入库**。
@@ -738,6 +754,12 @@ class TravelMediaStore {
         continue;
       }
       if (local.status === 'failed') {
+        if (options?.allowRemoteFallback === false) {
+          // 成稿链路：防盗链/死链的外链客户端拉不到，留了=白图，直接放弃
+          console.log(`[TravelMedia] 放弃外链候选「${name}」：下载失败（防盗链/死链） ← ${raw.slice(0, 90)}`);
+          known.add(raw);
+          continue;
+        }
         // 下载失败（防盗链/死链）时保留外链：宁可加载失败也别把图整个丢掉
         accepted.push({ url: raw, source, createdAt: new Date().toISOString() });
         known.add(raw);
@@ -758,6 +780,7 @@ class TravelMediaStore {
       known.add(local.url);
       known.add(raw);
       out.push(local.cardUrl ?? local.url);
+      if (options?.stopAfterFirst) break;
     }
     if (accepted.length === 0) return [];
 

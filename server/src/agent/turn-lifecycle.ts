@@ -271,7 +271,9 @@ export class TurnLifecycle {
             planExecuteUsed: input.planExecuteUsed,
             context: walContext,
           })
-          .catch(() => {});
+          .catch((walErr) => {
+            console.log(`[TurnLifecycle] WAL 空回复轮落盘失败: ${walErr}`);
+          });
       }
       return this.applyQuota(input);
     }
@@ -297,7 +299,9 @@ export class TurnLifecycle {
         planExecuteUsed: input.planExecuteUsed,
         context: memContext,
       })
-      .catch(() => {});
+      .catch((walErr) => {
+        console.log(`[TurnLifecycle] WAL 落盘失败（后续出口回写仍会补行）: ${walErr}`);
+      });
 
     // 事件记忆（L0）：与 WAL 同源、同一写点，失败静默；隐身/临时 actor 不写。
     // 返回的事件 id 作为本轮记忆候选的来源标识（LTM 条目带 event_time/source_event_id）。

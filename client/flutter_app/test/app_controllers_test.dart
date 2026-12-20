@@ -17,7 +17,8 @@ void main() {
       c.syncSchedule = null;
       c.appendReminderToChat = null;
       c.isAppBackgrounded = () => false;
-      c.bumpInboxUnread = null;
+      c.onInboxPushedMessage = null;
+      c.onInboxRead = null;
       c.showInboxSnackBar = null;
       c.sendContactFeedbackViaWs = null;
     });
@@ -119,11 +120,13 @@ void main() {
       expect(toChat, <String>["该吃药了"], reason: "预告档只上岛、不落对话流");
     });
 
-    test("inbox.message: 桌面前台走应用内呈现并 bump 角标", () async {
-      int bumps = 0;
+    test("inbox.message: 桌面前台走应用内呈现并推进未读（带权威 unreadCount）", () async {
+      final List<(String, String, int?)> bumps = <(String, String, int?)>[];
       final List<(String, String, String)> snacks =
           <(String, String, String)>[];
-      c.bumpInboxUnread = () => bumps++;
+      c.onInboxPushedMessage =
+          (String id, String title, int? unreadCount) =>
+              bumps.add((id, title, unreadCount));
       c.showInboxSnackBar = (String t, String b, String id) async {
         snacks.add((t, b, id));
       };
@@ -133,9 +136,36 @@ void main() {
         "body": "欢迎",
         "messageId": "inbox-9",
         "importance": "high",
+        "unreadCount": 3,
       });
-      expect(bumps, 1);
+      expect(bumps.single, ("inbox-9", "系统通知", 3));
       expect(snacks.single, ("系统通知", "欢迎", "inbox-9"));
+
+      // 旧服务端不带 unreadCount：传 null，由 InboxUnreadState 本地去重 +1
+      await c.onInboxMessage(<String, dynamic>{
+        "title": "旧服务端",
+        "body": "b",
+        "messageId": "inbox-10",
+      });
+      expect(bumps.last, ("inbox-10", "旧服务端", null));
+    });
+
+    test("inbox.read: 已读广播转交端口（ids + unreadCount）", () async {
+      List<String>? readIds;
+      int? readUnread;
+      int calls = 0;
+      c.onInboxRead = (List<String>? ids, int? unreadCount) {
+        calls++;
+        readIds = ids;
+        readUnread = unreadCount;
+      };
+      await c.handleInboxReadEvent(<String, dynamic>{
+        "ids": <String>["inbox-9"],
+        "unreadCount": 0,
+      });
+      expect(calls, 1);
+      expect(readIds, <String>["inbox-9"]);
+      expect(readUnread, 0);
     });
 
     test("isQuietHoursNow: 23 点后与 8 点前为静音时段", () {

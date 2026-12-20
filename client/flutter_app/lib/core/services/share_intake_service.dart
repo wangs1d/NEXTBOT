@@ -36,6 +36,11 @@ class ShareIntakeService {
   bool _started = false;
   bool _draining = false;
 
+  /// 主壳接上后的首批取件 Future（[attachChat] 设置）。启动闸门等它收口，
+  /// 才知道这次启动是不是「点通知进来」（厂商推送深链就在这条队列里）。
+  Future<void>? _initialDrain;
+  Future<void> get initialDrain => _initialDrain ?? Future<void>.value();
+
   /// 入口提示的处理钩子（quick_note / ask_note / voice_note → 半屏速记卡）。
   /// camera_note 不经过它：拍一下直接开相机，回来就发，不多一次点击。
   void Function(String entry)? onEntryRequest;
@@ -61,7 +66,7 @@ class ShareIntakeService {
   /// 手机主壳建好对话控制器后接上（登出时传 null 断开）。
   void attachChat(MobileChatController? controller) {
     _chat = controller;
-    if (controller != null) unawaited(drain());
+    _initialDrain = controller != null ? drain() : null;
   }
 
   bool get hasChat => _chat != null;

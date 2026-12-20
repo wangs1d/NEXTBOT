@@ -112,7 +112,7 @@ function buildStaticSections(): CapabilitySection[] {
       domain: "voice",
       lines: [
         "🔊 语音能力（Agent 底层语音能力，可自调度）：",
-        "   - voice（action=message，语音消息）：发送微信式可重播语音消息",
+        "   - voice.send_message（语音消息）：发送微信式可重播语音消息",
         "     · 把文本合成为 mp3 落地，客户端渲染为微信式语音气泡（带时长 / 声波 / 可重播）",
         "     · Agent 的语音输出只走语音条：由气泡承载声音，不存在「只出声、不落气泡」的播报路径",
         "     · 适用场景：用户说「发语音」「发条语音消息」「用语音回复」「念给我听/朗读/背诵」，或长回复用语音更自然",

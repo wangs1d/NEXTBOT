@@ -1,89 +1,175 @@
-// 画像卡页（MobileAgentArchivePage）主流对齐单测（2026-12-02）：
-// 分区计数、来源徽章、溯源小字、空分区引导与「新增一行」入口。
+// 手机端记忆中心（MobileAgentArchivePage）第四阶段单测：
+// 画像三态 + 敏感折叠 + 待确认操作 / 人设核心只读与相处设置 / 记忆语义纠错入口 / revision 缓存过期判定。
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
 
-import "package:nextbot/core/services/agent_archive_api.dart";
+import "package:nextbot/core/services/memory_center_api.dart";
 import "package:nextbot/mobile_ui/mobile_agent_archive_page.dart";
 import "package:nextbot/mobile_ui/mobile_theme.dart";
 
+const MemoryCenterData _profileData = MemoryCenterData(
+  revision: "rev-1",
+  learningEnabled: true,
+  pendingCount: 1,
+  confirmed: <MemoryCenterItem>[
+    MemoryCenterItem(
+      id: "fact:1",
+      claimId: "fact-1",
+      type: "fact",
+      text: "居住地：杭州",
+      sourceType: "user_text",
+      sourceLabel: "对话里你说的",
+      evidenceCount: 3,
+      confidence: 0.95,
+      pinned: true,
+    ),
+    MemoryCenterItem(
+      id: "line:2",
+      claimId: "line-2",
+      type: "line",
+      text: "对青霉素过敏",
+      sectionTitle: "备注",
+      sourceType: "user_text",
+      sourceLabel: "对话里你说的",
+      sensitivity: "restricted",
+    ),
+  ],
+  recent: <MemoryCenterItem>[
+    MemoryCenterItem(
+      id: "line:3",
+      claimId: "line-3",
+      type: "line",
+      text: "喜欢喝乌龙茶",
+      sourceLabel: "对话里你说的",
+    ),
+  ],
+  pending: <MemoryCenterPending>[
+    MemoryCenterPending(
+      id: "und-1",
+      kind: "understanding",
+      topic: "老婆",
+      text: "用户半开玩笑说老婆是明星刘浩存",
+      sourceLabel: "语境理解，待你确认",
+      reason: "这条理解可能带玩笑、称呼或语气，需要你确认是否准确",
+      evidence: <String>["我老婆是刘浩存"],
+    ),
+  ],
+  history: <MemoryCenterHistory>[
+    MemoryCenterHistory(
+      id: "h-1",
+      type: "understanding",
+      label: "理解已更新",
+      text: "喜欢喝咖啡",
+      successor: "喜欢喝乌龙茶",
+    ),
+  ],
+  observations: <MapEntry<String, String>>[
+    MapEntry<String, String>("当前位置：杭州市西湖区", "跟着设备自动更新，不写进画像"),
+  ],
+);
+
+const MemoryCenterData _memoryData = MemoryCenterData(
+  revision: "rev-2",
+  episodic: <MemoryCenterMemory>[
+    MemoryCenterMemory(id: "ep-1", text: "昨天去爬了宝石山", sourceLabel: "对话事件", meta: "2026-12-18T10:00:00Z"),
+  ],
+  commitments: <MemoryCenterMemory>[
+    MemoryCenterMemory(id: "fu-1", text: "下周三面试", sourceLabel: "承诺跟进", status: "待跟进"),
+  ],
+  longTerm: <MemoryCenterMemory>[
+    MemoryCenterMemory(id: "mem-1", text: "用户养的猫叫年糕", sourceLabel: "对话里记下的"),
+  ],
+);
+
+const MemoryCenterData _personaData = MemoryCenterData(
+  revision: "rev-3",
+  core: <MemoryCenterCoreSection>[
+    MemoryCenterCoreSection(section: "本我", lines: <String>["你是阿岩，一个安静但有主见的陪伴者。"]),
+  ],
+  settings: <MapEntry<String, String>>[
+    MapEntry<String, String>("称呼你", "老王"),
+  ],
+);
+
+Future<void> _pump(WidgetTester tester, AgentArchiveKind kind, MemoryCenterData data) async {
+  // 页面分区较多：放大测试视口让全部区块一次性布局（避免懒加载列表只构建首屏）。
+  tester.view.physicalSize = const Size(1000, 3200);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(MaterialApp(
+    theme: MobileTheme.light,
+    home: MobileAgentArchivePage(
+      kind: kind,
+      agentName: "阿岩",
+      previewData: data,
+    ),
+  ));
+  await tester.pumpAndSettle();
+}
+
 void main() {
-  final List<AgentArchiveGroup> groups = <AgentArchiveGroup>[
-    AgentArchiveGroup(
-      title: "基本信息",
-      sectionKey: "basic",
-      hint: "它对你的理解。改了下一次就这么认，删了就不再提。",
-      entries: const <AgentArchiveEntry>[
-        AgentArchiveEntry(
-          id: "称呼：大哥",
-          text: "称呼：大哥",
-          section: "basic",
-          sourceBadge: "你补充的",
-        ),
-      ],
-    ),
-    AgentArchiveGroup(
-      title: "兴趣与习惯",
-      sectionKey: "interest",
-      entries: const <AgentArchiveEntry>[
-        AgentArchiveEntry(
-          id: "喜欢GTA6，关注主机版上线进度",
-          text: "喜欢GTA6，关注主机版上线进度",
-          section: "interest",
-          sourceBadge: "对话里记下",
-          traceNote: "聊到过 3 次 · 最后确认 2 天前",
-        ),
-        AgentArchiveEntry(
-          id: "关注A股行情与救市、融资保证金比例等政策动向",
-          text: "关注A股行情与救市、融资保证金比例等政策动向",
-          section: "interest",
-          sourceBadge: "对话里记下",
-        ),
-      ],
-    ),
-    // 空分区：服务端现在恒返回 5 个分区，客户端要给引导 + 新增入口。
-    AgentArchiveGroup(
-      title: "备注",
-      sectionKey: "note",
-      hint: "还没有内容。聊天里聊到会自己长出来；也可以直接写一条。",
-      entries: const <AgentArchiveEntry>[],
-    ),
-  ];
+  testWidgets("画像页展示已确认/最近学到/待确认/历史，敏感项默认折叠", (WidgetTester tester) async {
+    await _pump(tester, AgentArchiveKind.profile, _profileData);
 
-  Future<void> pump(WidgetTester tester) async {
-    await tester.pumpWidget(MaterialApp(
-      theme: MobileTheme.light,
-      home: MobileAgentArchivePage(
-        kind: AgentArchiveKind.profile,
-        agentName: "阿岩",
-        previewGroups: groups,
-      ),
-    ));
+    expect(find.text("已确认"), findsOneWidget);
+    expect(find.text("最近学到"), findsOneWidget);
+    expect(find.text("待确认"), findsOneWidget);
+    expect(find.text("历史"), findsOneWidget);
+
+    // 来源徽章与结构化溯源
+    expect(find.textContaining("居住地：杭州"), findsOneWidget);
+    expect(find.textContaining("对话里你说的 · 依据 3 次 · 很确定 · 已固定"), findsOneWidget);
+
+    // 敏感内容默认折叠，不直接露出原文
+    expect(find.text("对青霉素过敏"), findsNothing);
+    expect(find.text("••••••（敏感内容，点按查看）"), findsOneWidget);
+
+    // 最近学到与待确认操作入口
+    expect(find.text("喜欢喝乌龙茶"), findsOneWidget);
+    expect(find.text("确认准确"), findsOneWidget);
+    expect(find.text("改成"), findsOneWidget);
+    expect(find.text("不用了"), findsOneWidget);
+    expect(find.textContaining("原话：“我老婆是刘浩存”"), findsOneWidget);
+    expect(find.text("喜欢喝咖啡  →  喜欢喝乌龙茶"), findsOneWidget);
+    expect(find.textContaining("当前位置：杭州市西湖区"), findsOneWidget);
+  });
+
+  testWidgets("敏感项点按后展开原文", (WidgetTester tester) async {
+    await _pump(tester, AgentArchiveKind.profile, _profileData);
+    await tester.tap(find.text("••••••（敏感内容，点按查看）"));
     await tester.pumpAndSettle();
-  }
-
-  testWidgets("分区标题带计数，来源徽章与溯源小字可见", (WidgetTester tester) async {
-    await pump(tester);
-    expect(find.text("1 条"), findsOneWidget);
-    expect(find.text("2 条"), findsOneWidget);
-    // 有溯源的行渲染为「来源 · 溯源」一行小字；没有的行只有来源徽章。
-    expect(find.text("对话里记下 · 聊到过 3 次 · 最后确认 2 天前"), findsOneWidget);
-    expect(find.text("对话里记下"), findsOneWidget);
-    expect(find.text("你补充的"), findsOneWidget);
+    expect(find.text("对青霉素过敏"), findsOneWidget);
   });
 
-  testWidgets("空分区给引导文案和「新增一行」，非空分区也有新增入口", (WidgetTester tester) async {
-    await pump(tester);
-    expect(find.text("还没有内容。聊天里聊到会自己长出来；也可以直接写一条。"), findsOneWidget);
-    expect(find.text("新增一行"), findsNWidgets(3));
-  });
+  testWidgets("人设页：核心人格只读展示，相处设置可编辑", (WidgetTester tester) async {
+    await _pump(tester, AgentArchiveKind.soul, _personaData);
+    expect(find.text("核心人格"), findsOneWidget);
+    expect(find.text("相处设置"), findsOneWidget);
+    expect(find.text("你是阿岩，一个安静但有主见的陪伴者。"), findsOneWidget);
+    expect(find.text("老王"), findsOneWidget);
+    expect(find.text("新增一条相处设置"), findsOneWidget);
 
-  testWidgets("空分区点新增 → 原地输入框出现（此前空分区永远加不进去）", (WidgetTester tester) async {
-    await pump(tester);
-    // 备注组是最后一个「新增一行」，取它的 tap 目标。
-    final Finder addRows = find.text("新增一行");
-    await tester.tap(addRows.at(2));
+    // 点相处设置的条目原地进入编辑框（核心人格行没有编辑图标）
+    await tester.tap(find.text("老王"));
     await tester.pumpAndSettle();
     expect(find.byType(TextField), findsOneWidget);
+  });
+
+  testWidgets("记忆页：事件/承诺/长期记忆分区，不再直接编辑 Mem0 原文", (WidgetTester tester) async {
+    await _pump(tester, AgentArchiveKind.memory, _memoryData);
+    expect(find.text("事件"), findsOneWidget);
+    expect(find.text("承诺与跟进"), findsOneWidget);
+    expect(find.text("长期记忆"), findsOneWidget);
+    expect(find.text("昨天去爬了宝石山"), findsOneWidget);
+    expect(find.text("下周三面试"), findsOneWidget);
+    expect(find.text("用户养的猫叫年糕"), findsOneWidget);
+    expect(find.textContaining("待跟进"), findsOneWidget);
+  });
+
+  test("缓存 revision 校验：仅双方都有值且不一致才算过期", () {
+    expect(isMemoryCenterCacheStale("rev-1", "rev-1"), false);
+    expect(isMemoryCenterCacheStale("rev-1", "rev-2"), true);
+    expect(isMemoryCenterCacheStale(null, "rev-2"), false);
+    expect(isMemoryCenterCacheStale("rev-1", ""), false);
   });
 }

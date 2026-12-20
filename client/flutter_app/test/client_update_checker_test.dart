@@ -56,6 +56,37 @@ void main() {
       expect(m.url, "");
       expect(m.notes, "");
       expect(m.channel, "byok");
+      expect(m.blockmap, isNull);
+    });
+
+    test("blockmap 解析：字段完整保留，残缺字段丢弃", () {
+      final ClientManifest full = ClientManifest.fromJson(<String, dynamic>{
+        "latest": "0.2.12",
+        "minVersion": "0.2.0",
+        "url": "https://cdn.example.com/NEXTBOT.apk",
+        "sha256": "full-sha",
+        "blockmap": <String, dynamic>{
+          "url": "https://cdn.example.com/0.2.12-abcd.blockmap",
+          "size": 322612,
+          "sha256": "bm-sha",
+        },
+      });
+      expect(full.blockmap, isNotNull);
+      expect(full.blockmap!.url, "https://cdn.example.com/0.2.12-abcd.blockmap");
+      expect(full.blockmap!.size, 322612);
+      expect(full.blockmap!.sha256, "bm-sha");
+
+      final ClientManifest broken = ClientManifest.fromJson(<String, dynamic>{
+        "latest": "0.2.12",
+        "minVersion": "0.2.0",
+        "url": "https://cdn.example.com/NEXTBOT.apk",
+        "blockmap": <String, dynamic>{
+          "url": "https://cdn.example.com/x.blockmap",
+          "size": 100,
+          // 缺 sha256：客户端无法校验，必须丢弃
+        },
+      });
+      expect(broken.blockmap, isNull);
     });
   });
 
@@ -67,25 +98,19 @@ void main() {
       "notes": "流畅度优化",
       "channel": "byok",
       "sha256": "fat-sha",
-      "patches": <String, dynamic>{
-        "0.2.10": <String, dynamic>{
-          "url": "https://cdn.example.com/0.2.10-to-0.2.11.patch",
-          "size": 100,
-          "sha256": "fat-patch-sha",
-          "baseSize": 1000,
-        },
+      "blockmap": <String, dynamic>{
+        "url": "https://cdn.example.com/fat.blockmap",
+        "size": 300,
+        "sha256": "fat-bm-sha",
       },
       "variants": <String, dynamic>{
         "arm64-v8a": <String, dynamic>{
           "url": "https://cdn.example.com/NEXTBOT-arm64-v8a.apk",
           "sha256": "arm64-sha",
-          "patches": <String, dynamic>{
-            "0.2.10": <String, dynamic>{
-              "url": "https://cdn.example.com/arm64-0.2.10-to-0.2.11.patch",
-              "size": 40,
-              "sha256": "arm64-patch-sha",
-              "baseSize": 500,
-            },
+          "blockmap": <String, dynamic>{
+            "url": "https://cdn.example.com/arm64.blockmap",
+            "size": 280,
+            "sha256": "arm64-bm-sha",
           },
         },
         "armeabi-v7a": <String, dynamic>{
@@ -95,23 +120,23 @@ void main() {
       },
     });
 
-    test("命中变体：url/sha256/patches 换成 ABI 包，版本字段不变", () {
+    test("命中变体：url/sha256/blockmap 换成 ABI 包，版本字段不变", () {
       final ClientManifest r =
           manifestWithVariants().resolvedForAbi("arm64-v8a");
       expect(r.url, "https://cdn.example.com/NEXTBOT-arm64-v8a.apk");
       expect(r.sha256, "arm64-sha");
       expect(r.latest, "0.2.11");
       expect(r.notes, "流畅度优化");
-      expect(r.patches["0.2.10"]!.sha256, "arm64-patch-sha");
-      expect(r.patches["0.2.10"]!.size, 40);
+      expect(r.blockmap!.sha256, "arm64-bm-sha");
+      expect(r.blockmap!.size, 280);
     });
 
-    test("变体无 patches：保留主清单补丁表（补丁可跨变体复用兜底）", () {
+    test("变体无 blockmap：保留主清单 blockmap（跨变体兜底）", () {
       final ClientManifest r =
           manifestWithVariants().resolvedForAbi("armeabi-v7a");
       expect(r.url, endsWith("armeabi-v7a.apk"));
       expect(r.sha256, "arm32-sha");
-      expect(r.patches["0.2.10"]!.sha256, "fat-patch-sha");
+      expect(r.blockmap!.sha256, "fat-bm-sha");
     });
 
     test("ABI 不匹配 / 空 ABI / 老清单无 variants：原样返回", () {

@@ -10,34 +10,26 @@ import "../config/api_config.dart";
 import "./android_apk_installer.dart";
 import "./nb_http.dart";
 
-/// 差量补丁：把「客户端当前版本」的安装包逐字节还原成最新安装包。
-/// [baseSize] = 旧包字节数（0 = 服务端未提供，客户端只按实际文件校验）。
-class ClientDeltaPatch {
-  const ClientDeltaPatch({
+/// 块级差分索引（blockmap）的下载参数：每次发版只对新包生成一份，
+/// 任意旧版本都能用它直达最新包（详见 apk_blockmap_patcher.dart）。
+class ClientBlockmap {
+  const ClientBlockmap({
     required this.url,
     required this.size,
     required this.sha256,
-    this.baseSize = 0,
   });
 
   final String url;
   final int size;
   final String sha256;
-  final int baseSize;
 
-  static ClientDeltaPatch? fromJson(Object? raw) {
+  static ClientBlockmap? fromJson(Object? raw) {
     if (raw is! Map<String, dynamic>) return null;
     final String url = raw["url"]?.toString() ?? "";
     final String sha = raw["sha256"]?.toString() ?? "";
     final num? size = raw["size"] is num ? raw["size"] as num : null;
     if (url.isEmpty || sha.isEmpty || size == null || size <= 0) return null;
-    final num? baseSize = raw["baseSize"] is num ? raw["baseSize"] as num : null;
-    return ClientDeltaPatch(
-      url: url,
-      size: size.toInt(),
-      sha256: sha,
-      baseSize: baseSize?.toInt() ?? 0,
-    );
+    return ClientBlockmap(url: url, size: size.toInt(), sha256: sha);
   }
 }
 
@@ -54,7 +46,7 @@ class ClientManifest {
     required this.notes,
     required this.channel,
     this.sha256 = "",
-    this.patches = const <String, ClientDeltaPatch>{},
+    this.blockmap,
     this.variants = const <String, AbiVariant>{},
   });
 
@@ -67,15 +59,14 @@ class ClientManifest {
   /// 最新安装包 sha256（空 = 不校验）
   final String sha256;
 
-  /// 差量补丁表：键 = 客户端当前版本（无键 = 该版本只能全量下载）
-  final Map<String, ClientDeltaPatch> patches;
+  /// 块级差分索引（空 = 该版本只能全量下载）
+  final ClientBlockmap? blockmap;
 
   /// 按 ABI 分发的变体（可选）。键 = ABI（arm64-v8a / armeabi-v7a ...），
-  /// 每个变体带自己的 url/sha256/patches；老服务端不下发时为空，行为零变化。
+  /// 每个变体带自己的 url/sha256/blockmap；老服务端不下发时为空，行为零变化。
   final Map<String, AbiVariant> variants;
 
   factory ClientManifest.fromJson(Map<String, dynamic> json) {
-    final Map<String, ClientDeltaPatch> patches = _parsePatches(json["patches"]);
     final Map<String, AbiVariant> variants = <String, AbiVariant>{};
     final Object? rawVariants = json["variants"];
     if (rawVariants is Map) {
@@ -88,7 +79,7 @@ class ClientManifest {
         variants[abi] = AbiVariant(
           url: url,
           sha256: v["sha256"]?.toString() ?? "",
-          patches: _parsePatches(v["patches"]),
+          blockmap: ClientBlockmap.fromJson(v["blockmap"]),
         );
       }
     }
@@ -99,24 +90,12 @@ class ClientManifest {
       notes: json["notes"]?.toString() ?? "",
       channel: json["channel"]?.toString() ?? "byok",
       sha256: json["sha256"]?.toString() ?? "",
-      patches: patches,
+      blockmap: ClientBlockmap.fromJson(json["blockmap"]),
       variants: variants,
     );
   }
 
-  static Map<String, ClientDeltaPatch> _parsePatches(Object? raw) {
-    final Map<String, ClientDeltaPatch> patches = <String, ClientDeltaPatch>{};
-    if (raw is Map) {
-      for (final MapEntry<Object?, Object?> e in raw.entries) {
-        final ClientDeltaPatch? p = ClientDeltaPatch.fromJson(e.value);
-        final String key = e.key?.toString().trim() ?? "";
-        if (p != null && key.isNotEmpty) patches[key] = p;
-      }
-    }
-    return patches;
-  }
-
-  /// 按设备 ABI 解析出「实际生效」的下载参数：命中变体则替换 url/sha256/patches，
+  /// 按设备 ABI 解析出「实际生效」的下载参数：命中变体则替换 url/sha256/blockmap，
   /// 版本字段（latest/minVersion/notes）始终取主清单——ABI 只影响「下哪个包」。
   /// abi 为空、无匹配变体、或变体缺下载字段时原样返回，保证老包/老清单零影响。
   ClientManifest resolvedForAbi(String abi) {
@@ -129,7 +108,7 @@ class ClientManifest {
       notes: notes,
       channel: channel,
       sha256: v.sha256.isEmpty ? sha256 : v.sha256,
-      patches: v.patches.isEmpty ? patches : v.patches,
+      blockmap: v.blockmap ?? blockmap,
       variants: const <String, AbiVariant>{},
     );
   }
@@ -140,12 +119,12 @@ class AbiVariant {
   const AbiVariant({
     required this.url,
     required this.sha256,
-    required this.patches,
+    this.blockmap,
   });
 
   final String url;
   final String sha256;
-  final Map<String, ClientDeltaPatch> patches;
+  final ClientBlockmap? blockmap;
 }
 
 enum ClientUpdateStatus { upToDate, optionalUpdate, forcedUpdate }

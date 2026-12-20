@@ -25,6 +25,11 @@ import type { AgentMemorySyncService } from "../../services/agent-memory-sync-se
 import { clearAllMemoryForActor } from "../../services/memory-clear-service.js";
 import { deleteActorTranscriptTurns } from "../../services/wal-transcript.js";
 
+/** 轮次是否带未识别的扩展载荷（新消息类型透传，不因白名单被吞）。 */
+function hasUnknownPayload(extra: Record<string, unknown> | undefined): boolean {
+  return extra != null && Object.keys(extra).length > 0;
+}
+
 /**
  * 历史回放按「整轮」截断（2026-12-13，对齐主流 IM「按序号增量同步」）。
  *
@@ -95,6 +100,8 @@ type ThreadHistoryItem = {
   bubbles?: Array<{ id: string; text: string; order?: number }>;
   summaryCard?: Record<string, unknown>;
   pushedCards?: unknown[];
+  /** 未识别的扩展载荷（新消息类型：文件/贴纸/位置等），原样透传给客户端。 */
+  extra?: Record<string, unknown>;
   /** Agent 语音条（2026-12-16）：历史回填按同一 messageId 重建可重播语音气泡。 */
   voiceMessage?: {
     messageId: string;
@@ -212,7 +219,14 @@ export function registerChatDataRoutes(
    * 本接口是那条误伤路径的精准替代。
    */
   app.post<{
-    Body: { userId?: string; sessionId?: string; messageId?: string; text?: string };
+    Body: {
+      userId?: string;
+      sessionId?: string;
+      messageId?: string;
+      /** 同一轮的全部消息 id（用户锚 + 该轮所有回复/语音泡），一并记墓碑（2026-12-19）。 */
+      messageIds?: string[];
+      text?: string;
+    };
   }>(
     "/api/chat-data/delete-turn",
     async (request, reply) => {
@@ -229,9 +243,31 @@ export function registerChatDataRoutes(
       // 字段，重启后按 id 定位不到）——服务端只在唯一命中时才按文本兜底定位。
       const fallbackText = typeof body.text === "string" ? body.text.slice(0, 4000) : undefined;
 
+      // 线程归属（2026-12-19）：旁聊/笔记里删一轮必须删对应线程，不能一律删主会话。
       const masterOn = getAgentRuntimeConfig().masterDelegation.enabled;
+      const primaryThread = resolvePrimaryChatSessionId(actorId, masterOn);
+      const requestedSessionId = String(body.sessionId ?? "").trim();
+      let threadKey = primaryThread;
+      if (requestedSessionId && requestedSessionId !== primaryThread) {
+        if (isSideChatSessionId(requestedSessionId)) {
+          if (!isSideChatSessionIdForActor(requestedSessionId, actorId)) {
+            return reply.code(403).send({ ok: false, message: "side chat session mismatch" });
+          }
+          threadKey = requestedSessionId;
+        } else if (isNotesChatSessionId(requestedSessionId)) {
+          if (requestedSessionId !== notesChatSessionId(actorId)) {
+            return reply.code(403).send({ ok: false, message: "notes session mismatch" });
+          }
+          threadKey = requestedSessionId;
+        } else if (requestedSessionId.startsWith(`${actorId}@`)) {
+          threadKey = requestedSessionId;
+        } else {
+          return reply.code(403).send({ ok: false, message: "unknown session" });
+        }
+      }
+
       const result = getChatThreadStore().deleteTurn(
-        resolvePrimaryChatSessionId(actorId, masterOn),
+        threadKey,
         messageId,
         fallbackText,
       );
@@ -240,8 +276,12 @@ export function registerChatDataRoutes(
       // 记录权威源。不在 WAL 记墓碑，这轮会在换设备/重连拉 ?full=1 时复活。
       // result.ok 或「线程里已没有」（被窗口裁掉）都要记——用户明确删了就不回来；
       // 仅 ambiguous_text_match 不动（没删成功，避免误伤同文本的其他轮）。
+      // turn 内所有消息 id（含语音条等派生行）一并记墓碑（2026-12-19）。
       if (result.ok || result.reason === "message_not_found") {
-        await deleteActorTranscriptTurns(actorId, [messageId]);
+        const extraIds = Array.isArray(body.messageIds)
+          ? body.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean).slice(0, 64)
+          : [];
+        await deleteActorTranscriptTurns(actorId, [messageId, ...extraIds]);
       }
 
       return {
@@ -343,7 +383,8 @@ export function registerChatDataRoutes(
           // 置空）只靠 userImageUrls 承载内容，按文字判空会把整条用户
           // 消息连图一起丢掉。
           const hasUserPayload = Boolean(turn.userText) ||
-            (Array.isArray(turn.userImageUrls) && turn.userImageUrls.length > 0);
+            (Array.isArray(turn.userImageUrls) && turn.userImageUrls.length > 0) ||
+            hasUnknownPayload(turn.extra);
           if (hasUserPayload) {
             const item: HistoryItem = {
               role: "user",
@@ -362,17 +403,22 @@ export function registerChatDataRoutes(
           // 纯媒体卡轮（工具只产图/卡、模型没写正文）assistantText 天然为空。
           // 只按正文判空会把整条图片回复丢掉——重装/换设备后「搜图的对话」
           // 只剩用户那句提问、助手图片凭空消失，根因就在这。
+          const hasVoiceMedia = Boolean(turn.voiceMessage?.mediaUrl?.trim());
           const hasAssistantPayload = Boolean(turn.assistantText) ||
             (Array.isArray(turn.mediaCards) && turn.mediaCards.length > 0) ||
             (Array.isArray(turn.bubbles) && turn.bubbles.length > 0) ||
             Boolean(turn.eveningDigest) ||
             Boolean(turn.summaryCard) ||
             (Array.isArray(turn.pushedCards) && turn.pushedCards.length > 0) ||
-            Boolean(turn.voiceMessage);
+            hasVoiceMedia ||
+            Boolean(turn.voiceMessage) ||
+            // 未识别的扩展载荷（以后新增的文件/贴纸/位置等消息类型）：只要带内容
+            // 就不能按「无正文」把整轮丢掉，原样透传给客户端。
+            hasUnknownPayload(turn.extra);
           if (hasAssistantPayload) {
             const assistantItem: HistoryItem = {
               role: "assistant",
-              text: turn.voiceMessage
+              text: hasVoiceMedia
                 ? ""
                 : turn.assistantText
                   ? capAssistantTextForHistory(turn.assistantText)
@@ -401,14 +447,14 @@ export function registerChatDataRoutes(
             // 统一时间线排序键（2026-12-16）：语音条/独立主动消息用行 order；
             // 普通回复/分泡用 replyOrder（首块正文时刻分配，晚于同轮先发语音条）。
             // 存量的无 order 旧行不填，客户端回退 ts。
-            const assistantOrder = turn.voiceMessage
+            const assistantOrder = hasVoiceMedia
               ? turn.order ?? turn.replyOrder
               : turn.replyOrder ?? (hasUserPayload ? undefined : turn.order);
             if (typeof assistantOrder === "number" && assistantOrder > 0) {
               assistantItem.order = assistantOrder;
             }
             // 语音条：id 与实时推送事件同源（payload.messageId），客户端按 id 去重。
-            if (turn.voiceMessage) {
+            if (hasVoiceMedia && turn.voiceMessage) {
               assistantItem.voiceMessage = turn.voiceMessage;
               if (turn.voiceMessage.messageId) {
                 assistantItem.messageId = turn.voiceMessage.messageId;
@@ -429,6 +475,10 @@ export function registerChatDataRoutes(
             if (turn.summaryCard) assistantItem.summaryCard = turn.summaryCard;
             if (turn.pushedCards && turn.pushedCards.length > 0) {
               assistantItem.pushedCards = turn.pushedCards;
+            }
+            // 未识别的载荷字段（结构性保证）：不做白名单，原样透传给客户端。
+            if (hasUnknownPayload(turn.extra)) {
+              assistantItem.extra = turn.extra;
             }
             items.push(assistantItem);
           }

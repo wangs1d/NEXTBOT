@@ -134,9 +134,10 @@ import {
   StreamIdleTimeoutError,
   stripInlineThinkBlocks,
   stripInternalControlTags,
+  sanitizeAssistantVisibleText,
+  detectToolProtocolResidue,
   createStreamTextPurifier,
   stripMetaSentences,
-  NEED_MORE_TOOLS_MARKER,
   type NormalChatChunk,
   type NormalToolCall,
   type NormalUsage,
@@ -249,19 +250,6 @@ const TOOL_RESULT_STRIP_KEYS: Record<string, string[]> = {
 };
 
 /**
- * 元工具 / 能力查询类工具：输出是结构化 JSON（工具 schema、能力清单、匹配列表），
- * 不是用户可读的自然语言内容。
- *
- * 这些工具的结果只作为 tool message 回填给 LLM 供其理解，绝不能作为面向用户的
- * 回复文本透出（历史教训：兜底逻辑曾把工具 JSON 原样拼成回复推给前端，用户看到
- * 「calendar.create 参数 schema」「availableDomains 数组」这类内部数据）。
- */
-const META_TOOL_NAMES = new Set<string>([
-  "tool_discover",
-  "agent.query_capabilities",
-]);
-
-/**
  * 上下文管线支撑工具：只回读已归档的历史结果，不产生新的外部数据。
  * 不写入 allToolExecResults（避免读回的旧内容虚增数据质量评分）。
  * brain.recall 同属此类（2026-11-10）：记忆召回的结果只进模型上下文、
@@ -270,20 +258,20 @@ const META_TOOL_NAMES = new Set<string>([
 const SUPPORT_PLUMBING_TOOLS = new Set<string>([OBS_RECALL_TOOL_NAME, "brain.recall"]);
 
 /**
- * 派发型工具（2026-10-22 完成语义契约）：成功只代表「已排队」，**不代表办完**。
- *
- * 判定优先读结果体里的 `produces: "queued"`（工具自己声明，见 task-dispatch-tool），
- * 名字集合只是旧结果/低版本工具的兜底。出口闸据此区分「拿到了能回答用户的内容」
- * 与「只是把活派出去了」——不读任何措辞。
- */
-const QUEUED_PRODUCER_TOOLS = new Set<string>(["task.dispatch", "background_task"]);
-
-/**
  * 语音投递类工具（2026-12-16）：调用成功即代表「这一轮已经回复了用户」——
  * 语音条已经作为可见气泡落地，不能再走「工具结果已返回，直接回答用户的问题」
  * 的无 schema 汇总，否则模型会被强制把语音内容再用文字发一遍（两泡重复）。
+ *
+ * 2026-12-18 匹配修正：原实现用 `name.replace(/_/g, ".")` 归一化，把
+ * `voice.send_message` 变成 `voice.send.message`，集合永远匹配不上 → 语音
+ * 短路从未生效，模型被汇总提示词逼着又写了一段「发过去了，13秒…」。
+ * 改成按 registry 名统一转下划线形态再比对（同时兼容点号与下划线命名）。
  */
-const VOICE_DELIVERY_TOOL_NAMES = new Set<string>(["voice.send_message"]);
+const VOICE_DELIVERY_TOOL_NAMES = new Set<string>(["voice_send_message"]);
+
+function isVoiceDeliveryToolName(name: string): boolean {
+  return VOICE_DELIVERY_TOOL_NAMES.has(name.replace(/\./g, "_"));
+}
 
 /**
  * 工具级后台配置（2026-12-05）：命中即把这次原始调用转后台执行。
@@ -335,37 +323,6 @@ function getToolResultStripKeys(toolName: string): string[] | undefined {
 // 行动宣告兜底（「只宣告未兑现→文字判定强制续波」）已于 2026-10-06 整体下线：
 // 文本正则判语义误伤两次（高危闸 substring、宣告闸「别让我看」），且工具调用
 // 质量已由语义路由+出口自检（服务端事实判定）承担，不再用措辞猜承诺。
-
-function isApologyStyleFallback(text: string): boolean {
-  const t = text.trim();
-  if (!t) return true;
-  const apologyPatterns = [
-    /抱歉.*(?:无法|不能|暂时)/,
-    /请稍后重试/,
-    /换个(?:问法|方式)/,
-    /我(?:不太|没有)?(?:清楚|了解|知道|听说过)/,
-    /没(?:太|有)?(?:听过|见过|找到|搜到|查到|听清|听到|收到)/,
-    /再说一遍/,
-    /网络(?:那边)?(?:卡住|异常|繁忙|问题)/,
-    /刚走神/, // 用户明确要求删除"哈?刚走神了"风格的兜底
-    /没反应过来/, // 用户明确要求删除"没反应过来"风格的兜底
-    /我这会儿/, // 用户明确要求删除"我这会儿没反应过来"风格的兜底
-    // 通用"无能为力"句式（2026-09-05 出口自检话题无关化：只描述"答不了"的
-    // 语言形态，不描述任何话题——话题需求由路由层语义分类承担）
-    /(?:暂时|目前|现在)(?:没|无法|答不了|查不了|给不了)/,
-    /没有现成(?:数据|资料|信息|结果)/,
-    /(?:答不了|查不到|拿不到|给不了|掌握不到|无能为力)/,
-  ];
-  if (apologyPatterns.some((re) => re.test(t))) {
-    // 仅当 LLM 没有在回复里整合任何事实（数字/链接/标题/日期）时，才判定为兜底
-    const hasFactAnchors =
-      /\d/.test(t) ||
-      /https?:\/\//.test(t) ||
-      /Kimi|Moonshot|月之暗面|大模型|发布|开源|参数|刷新/.test(t);
-    return !hasFactAnchors;
-  }
-  return false;
-}
 
 /**
  * 技能声明的执行超时（`SkillMetadata.timeoutMs`）查询钩子。
@@ -1389,8 +1346,6 @@ export function safeTruncateDigest(raw: string, maxChars: number): string {
 
 /** summary 历史裁剪：保留最近 N 个用户回合（含其后的全部工具链），丢弃更早纯对话。 */
 const SUMMARY_KEEP_USER_TURNS = 4;
-/** summary 旧波折叠摘要长度：比 replan 折叠（160）更长，保住跨波对比的关键数据。 */
-const SUMMARY_FOLD_DIGEST_CHARS = 400;
 /** summary 历史裁剪生效的消息数阈值：短对话不裁剪（避免丢失引用上下文）。 */
 const SUMMARY_TRIM_MIN_MESSAGES = 14;
 /**
@@ -1400,22 +1355,6 @@ const SUMMARY_TRIM_MIN_MESSAGES = 14;
  */
 const SUMMARY_TRIM_REFERENCE_CUES =
   /刚才|刚刚|刚说|刚聊|前面|上面|上一条|之前|上次|上一|刚才说|上面说|前面说|继续说|接着|继续|展开|深入|再看|回顾|再说一遍/i;
-
-/**
- * 交互式/自动化工具：结果几乎总是需要模型继续决策下一步（浏览器/桌面/代码/
- * 手机/具身链路）。这类波次不做「充分性探测」——探测大概率升级 replan，
- * 徒增一次无 schema 调用的延迟——直接进入下一轮带 schema 的 replan。
- */
-const INTERACTIVE_TOOL_PREFIXES = [
-  "browser_task",
-  "agent_browser",
-  "code.",
-  "browser.",
-];
-
-function isInteractiveToolName(name: string): boolean {
-  return INTERACTIVE_TOOL_PREFIXES.some((p) => name.startsWith(p));
-}
 
 /** 工具执行结果（executeTool 的返回形状）。 */
 type ToolExecOutcome = { ok: boolean; result: Record<string, unknown> };
@@ -1484,8 +1423,8 @@ function assistantToolCallNames(m: ChatCompletionMessageParam): string {
  * replan 历史瘦身：把「早于当前波次」的已完成工具链（assistant tool_calls + 其 tool
  * 回复）折叠为确定性摘要 user 消息，仅保留最近一个波次的完整链。replan 规划只需
  * 「上一步拿到了什么」，不必重发全部细节。折叠是确定性截断（保留工具名 + 结果要点），
- * 不经过 LLM，杜绝幻觉；最终汇总（runSchemaLessSummary）对旧波用更长的摘要预算
- * （SUMMARY_FOLD_DIGEST_CHARS）作答，尽量保住跨波取数需要的关键数据。
+ * 不经过 LLM，杜绝幻觉；折叠预算由调用方传入（replan 默认 160，需要跨波取数的
+ * 场景可放宽）。
  *
  * B2 前缀稳定（2026-09-08）：每条旧链各自折叠为**独立的一条消息**（而非合并成一条
  * 每次重写的汇总）。折叠文本只依赖本链内容 → 一旦生成即逐字节冻结，后续波次
@@ -1585,6 +1524,75 @@ async function* singleChunkSource(chunk: NormalChatChunk): AsyncGenerator<Normal
 /**
  * 工具结果充分性提示：明确告诉 LLM「结果已完整」，减少不确定驱动的重复调用。
  */
+/**
+ * 把一行「本轮进度」事实贴到最后一条 user 消息尾部（不改原数组）。
+ *
+ * 为什么贴尾部而不是 system：system 每波变化会让整段前缀失效；尾部追加只让
+ * 最后一条消息变新，前面的 system + 历史仍是同一前缀，缓存照常命中。
+ */
+/** 台账摘要字段优先序：先找工具自己声明的结论字段，再退到通用文本字段（content 兜底）。 */
+const LEDGER_BRIEF_FIELDS = ["summary", "digest", "answer", "reply", "text", "content", "message", "title", "error"] as const;
+
+/**
+ * 从工具回执里抽一句「结论」，供本轮已完成台账使用（2026-12-19）。
+ *
+ * 只取一层结构化摘要字段，不做深度遍历：台账是给模型看自己做过什么的短提示，
+ * 抽到噪声（id / url / route）比抽不到更糟。抽不到就只报工具名，不编内容。
+ */
+function briefToolOutcome(result: unknown, ok: boolean): string {
+  let raw = "";
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const obj = result as Record<string, unknown>;
+    for (const key of LEDGER_BRIEF_FIELDS) {
+      const hit = obj[key];
+      if (typeof hit === "string" && hit.trim()) {
+        raw = hit;
+        break;
+      }
+    }
+  } else if (typeof result === "string") {
+    raw = result;
+  }
+  const text = raw.replace(/\s+/g, " ").trim();
+  if (!text) return ok ? "" : "失败";
+  return text.length > 48 ? `${text.slice(0, 48)}…` : text;
+}
+
+/**
+ * 空收尾补偿指令（2026-12-19）：删除充分性探测后，模型偶发对**已成功**的工具
+ * 结果零产出（空 content，或正文整段被净化）。上游确定性投影对搜索/天气类按
+ * 产品口径返回空串，此时用户会拿到空回复——改前由探测那一轮兜住。
+ *
+ * 它只补偿「模型什么都没说」这一种失败，不做充分性判断、不触发 replan：最多
+ * 补一次，且该次请求不带工具 schema，模型只能拿已有结果作答。正常路径零额外调用。
+ */
+const EMPTY_FINALIZE_INSTRUCTION =
+  "工具已经执行完毕，结果就在上面的对话里。请直接回答用户的问题：给出结论和关键数据，不要再调用工具。";
+
+function injectTurnProgressLine(
+  msgs: ChatCompletionMessageParam[],
+  line: string,
+): ChatCompletionMessageParam[] {
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const msg = msgs[i];
+    if (!msg || msg.role !== "user") continue;
+    const out = msgs.slice();
+    const content = msg.content;
+    if (typeof content === "string") {
+      out[i] = { ...msg, content: `${content}\n\n${line}` } as ChatCompletionMessageParam;
+    } else if (Array.isArray(content)) {
+      out[i] = {
+        ...msg,
+        content: [...content, { type: "text" as const, text: line }],
+      } as ChatCompletionMessageParam;
+    } else {
+      return msgs;
+    }
+    return out;
+  }
+  return msgs;
+}
+
 function buildToolSufficiencyHint(toolName: string, content: string | undefined): string {
   if (!content || content.length < 8) return "";
   // obs_recall 的「充分」语义不同：读回本身就是分页行为，引导按 nextOffset 翻页。
@@ -1867,6 +1875,9 @@ export async function streamCompletionWithTools(
   let stableApiTools: ChatCompletionTool[] = stableRegistryTools
     .map((rt) => apiFormByRegistry.get(apiToolNameOf(rt) ?? ""))
     .filter((t): t is ChatCompletionTool => Boolean(t));
+  /** 当前轮实际暴露给模型的 API 工具名清单（文本伪调用解析/归一用，含转正工具）。 */
+  const currentKnownToolNames = (): string[] =>
+    stableApiTools.map((t) => apiToolNameOf(t)).filter((name) => Boolean(name));
   /**
    * 延迟目录「discover 加载 schema → 原生 tool_calls」的转正落地（2026-11-11 根修）。
    *
@@ -2140,6 +2151,20 @@ export async function streamCompletionWithTools(
   const waveBudget = (): number =>
     waveLimit === undefined ? Number.POSITIVE_INFINITY : waveLimit + narrationGraceWaves;
 
+  // ── 无进展闸门（2026-12-19，确定性兜底）──
+  // 删除充分性探测后，循环完全由模型「不再发 tool_calls」终止。若模型陷入原地
+  // 重试，没有任何语义判断能安全打断它——这里只做**确定性**判定：签名 = 本波调用
+  // （工具名 + 参数）+ 本波结果指纹。**只有两者都没变**才算无进展：
+  //  · 同参但结果变了 = 合法轮询（wait_for 等元素出现、后台任务状态推进），
+  //    不计入（2026-12-19 误伤修正，此前只看调用会把这类正常场景判成卡死）；
+  //  · 连续两波无进展 → 下一波请求注入[重复调用]事实让模型自救；
+  //  · 连续三波无进展 → 强制收尾（已流式送出的正文保留）。
+  // 它不参与「答案够不够」的判断，只防死循环，因此不与「删闸门」冲突。
+  let lastWaveSignature = "";
+  let noProgressStreak = 0;
+  // 空收尾补偿（任务完成性兜底）：整轮只补一次，补完仍空则如实收尾。
+  let emptyFinalizeUsed = false;
+
   // ── 确定性媒体预执行（2026-10-10 根治「搜图轮时有时无」）──
   // 执行器：单次超时竞速（与主路径同源的超时预算与 abort 语义），轮级去重
   // 共享。去重键与主路径同款格式（${toolName}::${argsKey}）——模型 wave 0 发
@@ -2317,6 +2342,12 @@ export async function streamCompletionWithTools(
     messages.push({ role: "user", content: preWaveBoundaryBlock.trim() });
   }
 
+  // 本轮已完成台账（2026-12-19 防返工）：每波把「调了什么、拿到什么」压成一行
+  // 事实，下一波贴进进度行。能力有限的模型在第 3 波容易把第 1 波查过的天气再查
+  // 一遍——ToolCallGuard 只拦「重复执行」，那一次 LLM 往返与等待已经花掉了。
+  // 只喂事实，不喂「不要再查」这类指令（那属于替模型判断）。
+  const turnLedger: string[] = [];
+  const turnLedgerSeen = new Set<string>();
   noteTurnStart();
   for (let wave = 0; wave < waveBudget(); wave++) {
     traceWavesUsed = wave + 1;
@@ -2387,6 +2418,45 @@ export async function streamCompletionWithTools(
       // 的图（入站旧校验只查字节数），它会让本波请求直接 400「image too large」，
       // 整轮降级成 agent 回「没见着正文/接收不到」。发出前就地归一化，不动落盘数据。
       requestMessages = await guardImagePartsForModel(requestMessages);
+      // ── 本轮进度/预算事实注入（2026-12-19）──
+      // 依据：Anthropic《Unhobbling agent harnesses》(2026-12-08) 把「隐藏或扭曲
+      // 资源信号」列为独立一类反模式——只设超时不告诉已用时间，模型会提前收工，
+      // 或接下做不完的活。这里只注入**事实**（耗时/已执行工具数/波次），不给行为
+      // 指令；贴在最后一条 user 消息尾部，system 与历史不动，前缀缓存仍然命中。
+      // 第 0 波不注入（尚无「已用」可言，纯占 token）。
+      if (wave >= 1) {
+        const elapsedSec = Math.max(0, Math.round((Date.now() - traceStartTs) / 1000));
+        const progressParts = [
+          `已用 ${elapsedSec} 秒`,
+          `已执行 ${loopToolCallCount} 次工具调用`,
+        ];
+        if (waveLimit !== undefined) {
+          progressParts.push(`波次 ${wave + 1}/${waveLimit}`);
+        }
+        // 已完成台账：给模型「这一轮我做过什么、拿到什么」的自证清单。与进度行一样
+        // 只给事实、不给指令；贴同一处尾部，system 与历史不动。
+        const ledgerParts: string[] = [`[本轮进度] ${progressParts.join(" · ")}。`];
+        if (turnLedger.length > 0) {
+          const shown = turnLedger.slice(-6);
+          const overflow = turnLedger.length - shown.length;
+          ledgerParts.push(
+            `[本轮已完成] ${shown.join("；")}${overflow > 0 ? `；另有 ${overflow} 项未列` : ""}`,
+          );
+        }
+        // 重复调用预警（确定性事实，不是指令）：上一波与再上一波同工具同参且结果
+        // 无变化时，把「你在重复」这个事实明确告诉模型，让它自己选择换参数/换工具/
+        // 直接作答。只陈述观测到的事，不替模型判断「答案够不够」——这是删掉充分性
+        // 探测后用「给事实」替代「框架二次推理」的做法（Anthropic #7 的正面形式）。
+        // 时机必须在**切断之前**：streak=1 就开始提示（模型从第 3 次调用起看得到），
+        // 留出两波自我纠正机会；streak>=3 才硬切断。若等到 streak=2 才提示，
+        // 提示与切断落在同一波，模型看到预警却没有回应的机会，等于没给。
+        if (noProgressStreak >= 1) {
+          ledgerParts.push(
+            "[重复调用] 最近几波用了完全相同的工具和参数，返回的内容也没有变化。下一步要么换参数或换工具，要么直接回答用户。",
+          );
+        }
+        requestMessages = injectTurnProgressLine(requestMessages, ledgerParts.join("\n"));
+      }
       headFps = fingerprintRequestHead({ tools: stableApiTools, messages: requestMessages });
       // 前缀分叉定位（PREFIX_DEBUG=1 开启，默认关）：与**本进程内上一次请求**
       // 逐条比对，直接报出「第几条消息开始不一样」。
@@ -2454,14 +2524,20 @@ export async function streamCompletionWithTools(
       try {
       // 请求层恒为 auto（2026-10-22 定稿，唯一发射点）：所有轮次、所有波次一律
       // 交给模型自决，服务端不因任何措辞预判收紧请求约束。
+      // 空收尾补偿波（仅失败路径出现一次）不带工具：模型只能拿已有结果作答。
+      const allowTools = !emptyFinalizeUsed;
       const request = {
         model,
         messages: requestMessages,
-        tools: stableApiTools,
-        tool_choice: "auto" as const,
+        ...(allowTools
+          ? {
+              tools: stableApiTools,
+              tool_choice: "auto" as const,
+            }
+          : {}),
           // 明确启用并行工具调用，让 LLM 在单轮内返回多个 tool_calls。
           // 配合工具描述里的并行引导，减少串行轮次。
-          parallel_tool_calls: true,
+          ...(allowTools ? { parallel_tool_calls: true } : {}),
           stream: planNonStreaming ? false : true,
           // 流式时随流末 chunk 带回 usage（含 DeepSeek prefix cache 命中/未命中
           // token），保住 token 审计与预算告警的数据源（非流式响应天然带 usage）。
@@ -2604,6 +2680,7 @@ export async function streamCompletionWithTools(
           },
           providerId: "openai-compatible",
           model,
+          knownToolNames: currentKnownToolNames(),
         });
         fullText = result.content;
         fullReasoning = result.reasoning;
@@ -2653,6 +2730,7 @@ export async function streamCompletionWithTools(
             },
             providerId: "openai-compatible",
             model,
+            knownToolNames: currentKnownToolNames(),
           },
         );
         // eslint-disable-next-line no-console
@@ -2933,7 +3011,41 @@ export async function streamCompletionWithTools(
         sanitizedFinalText = stripRequestCardTags(
           stripInternalControlTags(stripMetaSentences(stripInlineThinkBlocks(effectiveFinalText))),
         );
-        if (sanitizedFinalText) onDelta(sanitizedFinalText);
+      }
+      // 最终正文出口协议残渣闸门（与 chat handler / TurnFinalizer 同一把尺）：
+      // 任何漏网的文本工具调用标记都不进气泡、不进历史。
+      {
+        const knownToolNames = currentKnownToolNames();
+        if (detectToolProtocolResidue(sanitizedFinalText, { knownToolNames })) {
+          console.warn(
+            `[openai-tool-loop] stripped residual tool protocol markup before final delivery ` +
+              `(model=${model} wave=${wave})`,
+          );
+        }
+        sanitizedFinalText = sanitizeAssistantVisibleText(sanitizedFinalText, {
+          knownToolNames,
+        });
+      }
+      // ── 空收尾补偿（2026-12-19，任务完成性兜底）──
+      // 模型本波零产出（空 content / 整段被净化）且本轮已有成功回执时，删除探测
+      // 后没有任何机制替它作答；搜索/天气类又按产品口径不做文本投影，会留下空
+      // 回复。这里只补一次**不带 schema** 的收尾请求：不是探测复活，不做「够不够」
+      // 判断，也不给重试工具的机会。正常路径（有正文）永不触发。
+      if (
+        !emptyFinalizeUsed &&
+        !sanitizedFinalText.trim() &&
+        !waveStreamedText.trim() &&
+        allToolExecResults.some((r) => r.ok)
+      ) {
+        emptyFinalizeUsed = true;
+        console.info(
+          `[plan-execute] wave=${wave} 模型对工具结果零产出 → 补一次无 schema 收尾请求`,
+        );
+        messages.push({ role: "user", content: EMPTY_FINALIZE_INSTRUCTION });
+        continue;
+      }
+      if (!waveStreamedText.trim() && sanitizedFinalText) {
+        onDelta(sanitizedFinalText);
       }
       messages.push({
         role: "assistant",
@@ -3001,8 +3113,6 @@ export async function streamCompletionWithTools(
     }
 
     const toolResults: ToolLoopAfterBatchInfo["toolResults"] = [];
-    // 本波次是否使用了交互式工具（浏览器/桌面/代码链路）：影响波次终止决策
-    let waveUsedInteractiveTool = false;
 
     type ToolCallWorkItem = {
       tc: (typeof toolCalls)[number];
@@ -3059,6 +3169,32 @@ export async function streamCompletionWithTools(
     // 执行压力计数（P0-B）：本波真正要执行的工具调用数，供下一波判断是否软提示
     loopToolCallCount += workItems.length;
     if (workItems.length > 0) wavesWithToolCalls += 1;
+
+    // 无进展闸门（确定性）：签名 = 本波调用（工具名 + 参数键值排序）+ **本波结果指纹**。
+    //
+    // 为什么必须带结果（2026-12-19 误伤修正）：只比「调用」会把合法轮询判成卡死。
+    // agent_browser.wait_for 反复等同一个元素、后台任务状态轮询，参数本来就不变，
+    // 但每次拿回的结果在变 = 有进展。签名里并入结果指纹后，「同参但结果变了」
+    // 不算无进展，「同参且结果也没变」才计——判据从「看起来重复」收紧为「真的没进展」。
+    // 结果指纹在执行后补（见下方 waveOutcomeDigest 汇总），这里只算调用部分。
+    // 全部 malformed（不执行）的波不计入——它们不带 registryToolName 执行语义。
+    const callableItems = workItems.filter((w) => !w.argsMalformed);
+    const waveCallSignature = callableItems.length
+      ? callableItems
+          .map((w) => {
+            const args = (w.parsedArgs ?? {}) as Record<string, unknown>;
+            const normalized = Object.keys(args)
+              .sort()
+              .map((k) => `${k}=${JSON.stringify(args[k] ?? null)}`)
+              .join(",");
+            return `${w.registryToolName}(${normalized})`;
+          })
+          .sort()
+          .join("\u0001")
+      : "";
+    // 本波每次执行的结果指纹（成功与否 + 压缩后长度 + 首段文本）。只取首段足够
+    // 区分「轮询拿到了新状态」与「原地打转」，不引入对结果语义的判断。
+    const waveOutcomeDigest: string[] = [];
 
     const settledResults = await Promise.allSettled(
       workItems.map(async (item) => {
@@ -3593,6 +3729,25 @@ export async function streamCompletionWithTools(
         settled.status === "fulfilled" ? settled.value.wireToolName : item.registryToolName;
 
       toolResults.push({ name: wireToolName, ok: exec.ok });
+      // 结果指纹（无进展判定的后半段）：同参调用若拿回不同结果，说明是合法轮询
+      // （等待元素出现 / 后台任务状态推进），不计为无进展。
+      waveOutcomeDigest.push(
+        `${exec.ok ? "ok" : "err"}:${compacted.content.length}:${compacted.content.slice(0, 120)}`,
+      );
+      // 台账只记「工具(action) → 一句结论」；同名同结论去重，避免并扇出重复占位。
+      {
+        const ledgerTarget = invokedTargetByCallId.get(item.tc.id) ?? wireToolName;
+        const ledgerAction =
+          typeof item.parsedArgs?.action === "string" ? String(item.parsedArgs.action) : "";
+        const ledgerBrief = briefToolOutcome(exec.result, exec.ok);
+        const ledgerEntry = `${ledgerTarget}${ledgerAction ? `(${ledgerAction})` : ""} ${
+          exec.ok ? "→" : "✗"
+        }${ledgerBrief ? ` ${ledgerBrief}` : ""}`;
+        if (!turnLedgerSeen.has(ledgerEntry)) {
+          turnLedgerSeen.add(ledgerEntry);
+          turnLedger.push(ledgerEntry);
+        }
+      }
       const callStart = traceCallStartByCallId.get(item.tc.id);
       // 参数级失败观测（2026-10-10 L3 盲区）：args 非法 JSON / schema 校验不过
       // 单独标注——名字纠错（错误即检索）管不到参数错，重灾区工具靠此定位。
@@ -3638,9 +3793,6 @@ export async function streamCompletionWithTools(
                   // 单独标注供「幻觉转正率」观测与晋升闭环对账。
                   "hallucination_promoted",
       });
-      if (isInteractiveToolName(wireToolName)) {
-        waveUsedInteractiveTool = true;
-      }
       ctx.onToolExecuted?.({
         toolName: wireToolName,
         input: item.parsedArgs,
@@ -3721,13 +3873,101 @@ export async function streamCompletionWithTools(
       }
     }
 
+    // ── 无进展判定（执行后，调用 + 结果一起比）──
+    // 两者都完全一致才计为「无进展」；任一变化（换了参数、换了工具、结果变了）
+    // 都说明这一波推进了，streak 归零。
+    if (!waveCallSignature) {
+      noProgressStreak = 0;
+      lastWaveSignature = "";
+    } else {
+      const fullSignature = `${waveCallSignature}\u0002${[...waveOutcomeDigest].sort().join("\u0001")}`;
+      if (fullSignature === lastWaveSignature) {
+        noProgressStreak += 1;
+      } else {
+        noProgressStreak = 0;
+        lastWaveSignature = fullSignature;
+      }
+    }
+
     options?.onAfterToolBatch?.({
       roundIndex: wave,
       assistantText: fullText,
       toolResults,
     });
 
+    // ── 终态回执短路（2026-12-19 工程调优）──
+    // 回执声明 terminal=true = 「这份回执本身就是给用户的最终交付物」（典型：
+    // travel.plan-itinerary 的 ai-search 成稿，解析→精简→润色→渲染全在工具内完成）。
+    // 这类回执再做充分性探测/带 schema 的 replan/汇总，模型只会回读旧内容再生成
+    // 一版正文、最终被上层成稿直出覆盖丢弃（实测 3 次探测 + 2 次 replan ≈5.6s，纯浪费）。
+    // 直接收尾：不发起探测、不进 replan，把回执正文作为本轮定稿返回；上层照旧按回执
+    // 直出成稿（单泡、stream_reset 逻辑不变）。
+    const terminalExec = allToolExecResults.find((r) => {
+      const res = r.result as Record<string, unknown> | undefined;
+      return r.ok && res?.terminal === true;
+    });
+    if (terminalExec) {
+      const receipt = terminalExec.result as Record<string, unknown>;
+      const terminalText =
+        typeof receipt.markdown === "string" && receipt.markdown.trim()
+          ? receipt.markdown.trim()
+          : lastAssistantText.trim();
+      console.info(
+        `[plan-execute] wave=${wave} ${terminalExec.toolName} 为终态回执 → 跳过充分性探测与 replan，直接收尾（正文 ${terminalText.length} 字）`,
+      );
+      logPrefixCacheStats();
+      recordTurnTrace({
+        traceId: options?.audit?.traceId, sessionId: options?.audit?.sessionId,
+        ts: traceStartTs,
+        stage: options?.audit?.stage ?? "main_chat_tools",
+        model,
+        ...(options?.turnIntent ? { turnIntent: options.turnIntent } : {}),
+        ...(options?.turnIntent
+          ? { turnEvidenceInjected: options.turnEvidenceInjected === true }
+          : {}),
+        ...(options?.turnRouteConfidence !== undefined
+          ? { routeConfidence: options.turnRouteConfidence }
+          : {}),
+        visibleTools: registryTools.length,
+        deferredActive: toolSearchPrepared.toolSearchActive,
+        deferredCount: toolSearchPrepared.deferredToolCount,
+        waves: traceWavesUsed,
+        toolCalls: traceToolCalls,
+        ...(traceRequestCard ? { requestCard: traceRequestCard } : {}),
+        finalTextChars: terminalText.length,
+        durationMs: Date.now() - traceStartTs,
+      });
+      return stripAllTimestampFrameLines(terminalText);
+    }
+
     // ── 波次终止决策 ──
+    // 无进展闸门（确定性）：连续三波「同工具 + 同参数 + **同结果**」→ 模型确实在
+    // 原地打转（结果没变说明不是轮询等待），强制收尾。阈值放在 3 而不是 2：
+    // 第 2 波只在请求里注入[重复调用]预警让模型自救，第 3 波仍无变化才切断——
+    // 留一次自我纠正机会，避免把「换个说法还在等」的合法场景误杀。
+    // 只判「是否真的重复」，不判「答案够不够」。
+    if (noProgressStreak >= 3) {
+      // 切断前先补一次收尾：模型原地打转且整轮没有正文，但已有成功回执时，
+      // 让它在**不带工具**的请求里把已有结果讲清楚（只补一次）。这不是放开
+      // 重试——该请求已撤下工具 schema，它无法继续调工具；补完仍空才如实收尾。
+      if (
+        !emptyFinalizeUsed &&
+        !lastAssistantText.trim() &&
+        allToolExecResults.some((r) => r.ok) &&
+        wave + 1 < waveBudget()
+      ) {
+        emptyFinalizeUsed = true;
+        console.info(
+          `[plan-execute] wave=${wave} 无进展切断前补一次无 schema 收尾请求（成功回执 ${allToolExecResults.filter((r) => r.ok).length} 条）`,
+        );
+        messages.push({ role: "user", content: EMPTY_FINALIZE_INSTRUCTION });
+        continue;
+      }
+      console.info(
+        `[plan-execute] wave=${wave} 连续 ${noProgressStreak + 1} 波同工具同参（无进展），强制收尾`,
+      );
+      break;
+    }
     // 正常出口在上一段的「模型不再发 tool_calls」分支；这里只处理显式上限
     // （测试/内部原子编排传了 maxRounds）耗尽的情形。无上限时 waveBudget()
     // 是 Infinity，本段恒不触发——不存在任何"跑够几轮就砍"的业务闸。
@@ -3745,83 +3985,37 @@ export async function streamCompletionWithTools(
       );
     }
 
-    const allSucceeded = toolResults.length > 0 && toolResults.every((r) => r.ok);
-    const hasMetaTool = toolResults.some((r) => META_TOOL_NAMES.has(r.name));
-    // 完成语义契约（2026-10-22）：派发型（queued）成功 ≠ 有内容。全部成功但
-    // 成功项都是派发时，禁走汇总捷径——捷径会把「已派发」直接收尾成最终回复
-    // （模型据 dispatch 的 ack 写「已经让后台去查了」，这正是 search_movies 病灶）。
-    // 必须回落正常波次循环：模型带着派发回执继续，要么真正查询，要么如实说明
-    // 「稍后给」。出口对账闸已删（2026-11-08），零内容收尾即如实收尾，不再打回。
-    const allQueued =
-      allSucceeded &&
-      toolResults.every((r, i) => {
-        if (QUEUED_PRODUCER_TOOLS.has(r.name.replace(/_/g, "."))) return true;
-        const settled = settledResults[i];
-        const result = settled?.status === "fulfilled" ? settled.value.exec.result : undefined;
-        // 工具级后台配置的自动转后台回执：与派发同语义，不得走汇总捷径收尾
-        return result?.status === "queued";
-      });
-
-    if (allSucceeded && !allQueued && !hasMetaTool && !waveUsedInteractiveTool) {
-      // 语音条即回复：本波工具全是语音投递且都成功 → 直接收尾，绝不触发下面的
-      // 无 schema 汇总（那句「工具结果已返回，直接回答用户的问题」会逼模型把语音
-      // 内容再以文字复述一遍）。已有正文（过程话）原样带回，没有就空文本收尾。
-      const onlyVoiceDelivery =
-        toolResults.length > 0 &&
-        toolResults.every(
-          (r) => r.ok && VOICE_DELIVERY_TOOL_NAMES.has(r.name.replace(/_/g, ".")),
-        );
-      if (onlyVoiceDelivery) {
-        console.info(
-          `[plan-execute] wave=${wave} 语音条已落地（${toolResults.length} 条），本轮不再生成文字回复`,
-        );
-        return stripAllTimestampFrameLines(lastAssistantText.trim()).trim();
-      }
-      // 充分性探测（token 最省路径）：不带 schema 的轻量汇总调用。工具结果已完整
-      // 存在于上方 tool 消息里（无压缩/折叠），汇总指令不再重复 dump。
-      // 首行输出 NEED_MORE_TOOLS → 结果不足，升级一次 replan（带 schema）。
-      const probe = await runSchemaLessSummary(true);
-      if (!probe.needMore) {
-        console.info(
-          `[plan-execute] wave=${wave} ${toolResults.length} 个工具全部成功，探测通过 → 无 schema 汇总收尾（工具 schema 不再重发）`,
-        );
-        logPrefixCacheStats();
-      recordTurnTrace({
-        traceId: options?.audit?.traceId, sessionId: options?.audit?.sessionId,
-          ts: traceStartTs,
-          stage: options?.audit?.stage ?? "main_chat_tools",
-          model,
-          ...(options?.turnIntent ? { turnIntent: options.turnIntent } : {}),
-          ...(options?.turnIntent
-            ? { turnEvidenceInjected: options.turnEvidenceInjected === true }
-            : {}),
-          ...(options?.turnRouteConfidence !== undefined
-            ? { routeConfidence: options.turnRouteConfidence }
-            : {}),
-          visibleTools: registryTools.length,
-          deferredActive: toolSearchPrepared.toolSearchActive,
-          deferredCount: toolSearchPrepared.deferredToolCount,
-          waves: traceWavesUsed,
-          toolCalls: traceToolCalls,
-          ...(traceRequestCard ? { requestCard: traceRequestCard } : {}),
-          finalTextChars: probe.text.length,
-          durationMs: Date.now() - traceStartTs,
-        });
-        // 线程落库契约（2026-10-22 根修·重复回复事故）：schema-less 汇总的答案此前
-        // 只随返回值交 done，从不进 messages——回写后线程停在 assistant(tool_calls)
-        // → tool*，foldCompletedToolChains 折成「[动作台账]…本轮未生成可见回复」，
-        // 下一轮模型看到「问了天气但没回复」就把工具重新调一遍。最终答案必须与
-        // 最终波路径（上方 messages.push assistant(content)）同契约落进 messages。
-        if (probe.text.trim()) {
-          messages.push({ role: "assistant", content: probe.text });
-        }
-        return probe.text;
-      }
-      console.info(`[plan-execute] wave=${wave} 汇总探测报告结果不足，进入 replan 波次`);
-      continue;
+    // ── 语音条即回复（保留）──
+    // 本波工具全是语音投递且都成功 → 直接收尾：`工具结果已返回，直接回答用户的
+    // 问题` 这句汇总指令会逼模型把语音内容再以文字复述一遍。
+    // 已有正文（过程话）原样带回，没有就空文本收尾。
+    const onlyVoiceDelivery =
+      toolResults.length > 0 &&
+      toolResults.every((r) => r.ok && isVoiceDeliveryToolName(r.name));
+    if (onlyVoiceDelivery) {
+      console.info(
+        `[plan-execute] wave=${wave} 语音条已落地（${toolResults.length} 条），本轮不再生成文字回复`,
+      );
+      return stripAllTimestampFrameLines(lastAssistantText.trim()).trim();
     }
-    // 存在失败 / 元工具（tool_discover 桥接）/ 交互式工具 → replan（带 schema，
-    // 模型基于已有结果继续规划或直接给出最终回答）
+
+    // ─────────── 2026-12-19 工程调优：删除充分性探测（probe）───────────
+    // 旧行为：本波工具全部成功后，发起一次**无 schema** 的「够不够」探测
+    // （提示词要求结果不足时首行输出 NEED_MORE_TOOLS）。通过 → 该次产出即答案并
+    // 收尾；报不足 → 整次调用作废，再发一次带全量 schema 的 replan 波。
+    //
+    // 删除依据（对齐主流工具环 + Anthropic《Unhobbling agent harnesses》2026-12-08）：
+    // ① 「结果够不够」是模型自己的下一步决策，框架不该用额外一次 LLM 调用替它
+    //    二次推理——Claude Code / Codex 的循环都只由「模型不再调工具」终止；
+    // ② 报不足时那次调用的产出被整段丢弃（成稿类工具必然误判，实测 3 探测 +
+    //    2 replan ≈5.6s），且逃生口用【重要】措辞鼓励保守报不足，放大浪费；
+    // ③ 探测通过时它的一次产出就是答案，本就不算多调用；删除后调用次数上界不变，
+    //    只消除「报不足 → 作废 → 重发」这条级联。
+    // 现在：全部成功直接进入下一波带 schema 的调用——模型要么继续调工具（续），
+    // 要么作答（由「模型不再发 tool_calls」正常收尾，与主流一致）。
+    // 失控兜底是确定性的：noProgress（同工具同参连续重复）与波次预算，不做语义判断。
+    // 存在失败 / 元工具（tool_discover 桥接）/ 交互式工具 → 下一波带 schema 继续，
+    // 模型基于已有结果继续规划或直接给出最终回答
   }
 
   // ── 兜底 SUMMARIZE 已整体删除（2026-11-08 用户指令）──
@@ -3855,228 +4049,4 @@ export async function streamCompletionWithTools(
   });
   return "";
 
-  /**
-   * SUMMARIZE 阶段：单次不带工具 schema 的汇总调用（流式）。
-   *
-   * - 工具结果存在于 messages 的 tool 消息里；旧波工具链折叠为确定性摘要
-   *   （SUMMARY_FOLD_DIGEST_CHARS），最近一波完整保留。汇总指令不再重复
-   *   dump 工具结果，省一份 token。
-   * - escapeAllowed=true 时为「充分性探测」：首行输出 NEED_MORE_TOOLS 表示
-   *   结果不足以回答，调用方据此升级一次 replan。为避免标记透出到前端，
-   *   首行（或前 48 字符）先缓冲，判定不是标记后才 flush 给 onDelta。
-   * - 产出为空/道歉式 → 道歉式兜底已删除（2026-09-08）：探测模式视为结果不足
-   *   （needMore=true 升级 replan），最终汇总模式原样返回（如实收尾）。
-   * - 调用异常 → 同上：探测模式升级 replan，最终汇总模式返回空串如实收尾。
-   */
-  async function runSchemaLessSummary(
-    escapeAllowed: boolean,
-  ): Promise<{ text: string; needMore: boolean }> {
-    // summary 输出预算：跟随调用方的 maxOutputTokens；未配置时**不封顶**。
-    // 历史上未配置时兜底 2000，多来源汇总/长攻略被 finish_reason=length 硬截半句
-    // （该 finish_reason 全链路无人检查，属静默截断），已删除兜底上限。
-    const summaryMaxTokens =
-      options?.maxOutputTokens && options.maxOutputTokens > 0 ? options.maxOutputTokens : undefined;
-    try {
-      // 过滤无效 assistant message：OpenAI API 要求 assistant 消息必须有 content 或 tool_calls
-      const sanitizedMessages = messages.filter((m) => {
-        if (m.role !== "assistant") return true;
-        const hasContent = typeof m.content === "string" && m.content.trim().length > 0;
-        const hasToolCalls =
-          Array.isArray((m as { tool_calls?: unknown }).tool_calls) &&
-          ((m as { tool_calls?: unknown[] }).tool_calls?.length ?? 0) > 0;
-        return hasContent || hasToolCalls;
-      });
-
-      // ① 旧波工具链折叠（2026-09-05）：多波任务此前把全部波次的工具结果原文
-      // 完整重发给汇总调用（replan 后甚至重发两次）。现仅保留最近一波完整链，
-      // 旧波折叠为 400 字符确定性摘要（工具名+结果要点，URL 安全截断）——
-      // 比 replan 折叠（160）更长，保住跨波对比需要的关键数据。
-      // 用户文本命中「指代早期对话」措辞时跳过折叠（与条数裁剪同一保护闸）。
-      const foldAllowed = !(userText && SUMMARY_TRIM_REFERENCE_CUES.test(userText));
-      const summaryBaseMessages = foldAllowed
-        ? foldOldWaveToolChains(sanitizedMessages, SUMMARY_FOLD_DIGEST_CHARS)
-        : sanitizedMessages;
-
-      // ② summary 历史裁剪：只保留全部 system + 最近 N 个用户回合（含其后的全部工具链），
-      // 丢弃更早纯对话。工具结果完整保留，最终回答的真实数据不丢；短对话为无操作。
-      // 质量保护：当前用户文本命中指代早期对话的措辞（刚才/上面/继续等）时跳过裁剪。
-      const trimmedMessages = trimHistoryForSummary(summaryBaseMessages, SUMMARY_KEEP_USER_TURNS, userText);
-
-      // 数据驱动策略评估：只产出「本轮数据事实」（几个来源/够不够），
-      // 不再产出任何版式或组织方式——结构归 render/scenes，措辞归人格。
-      const strategyDirective = evaluateAndSelectStrategy(allToolExecResults, userText, synthesisTurnIntent);
-      const strategyBlock = strategyDirective.instruction
-        ? `\n\n【本轮数据】${strategyDirective.instruction}`
-        : "";
-      // P3 时序归一（2026-11-07）：在**模型生成之前**跑一次场景 pre-plan。
-      // 此前 scenes 里的 promptFragment 在出口阶段才产生，依赖 ctx.text 的
-      // 场景更不可能前移——边界从来没送到模型。现在由 phase=pre 场景的
-      // produces.promptBoundary 统一提供，与 strategy 已注入的指令去重；
-      // 出口阶段复用同一批 scene id 渲染，两处不再各猜一次场景。
-      // 数据面允许是未决 Promise：此刻工具波已结束，取数（2.5s 内部超时）早已
-      // settle，这里 await 不产生额外等待；失败按 undefined 降级走常规链路。
-      const renderPayloads = await Promise.resolve(options?.renderPayloads).catch(
-        () => undefined,
-      );
-      const scenePrePlan = planPreRenderScene({
-        userText,
-        toolResults: allToolExecResults,
-        ...(renderPayloads ? { payloads: renderPayloads } : {}),
-      });
-      const sceneBoundaryBlock = buildSceneBoundaryBlock(
-        scenePrePlan,
-        // 第 0 波前已注入过的边界在此去重（2026-11-09）：preWave 注入与合成轮
-        // 注入同源，重复只会变成套路（铁律 0）。
-        strategyDirective.instruction + preWaveBoundaryBlock,
-      );
-      if (scenePrePlan.failures.length > 0) {
-        console.warn(`[render-scenes] 生成前预决策降级：${scenePrePlan.reason}`);
-      }
-      console.log(
-        `[synthesis] 策略=${strategyDirective.strategy} 等级=${strategyDirective.quality.level} ` +
-          `来源=${strategyDirective.quality.sourceCount} 成功=${strategyDirective.quality.successCount} ` +
-          `内容=${strategyDirective.quality.totalContentLength}字符 理由=${strategyDirective.quality.reason}`,
-      );
-      // 零工具/元工具守卫已删（2026-11-08 用户指令——「兜底收尾」链整体下线，
-      // 不再有"基于工具目录编答案"这条路）。
-      const substantiveToolResults = allToolExecResults.filter(
-        (r) => !META_TOOL_NAMES.has(r.toolName) && !BOOKKEEPING_TOOL_NAMES.has(r.toolName) && r.ok,
-      );
-      // 求简指令与「组织充分/按主题分节」结构模板已删（2026-11-05 架构收敛：把主动权
-      // 还给 agent——主流工具环在 tool result 回填后直接让模型续跑，不加修辞导演词；
-      // 组织方式由 system 一层管，这里只剩「结果已返回，回答」这个事实）。
-      const photoDeliveryRound = isPhotoDeliveryRound(allToolExecResults, synthesisTurnIntent);
-      const baseDirective =
-        (photoDeliveryRound
-          ? `照片已就绪，直接交给用户。`
-          : strategyDirective.strategy === "confirm_receipt"
-          ? `提醒/日程已办好。`
-          : substantiveToolResults.length > 0
-          ? `工具结果已返回，直接回答用户的问题。`
-          : `请基于本轮对话上下文回答用户的问题。`) +
-        strategyBlock +
-        sceneBoundaryBlock;
-      const escapeDirective = escapeAllowed
-        ? `\n\n【重要】如果你认为现有工具结果不足以回答用户的问题（例如还需要抓取某个具体网页、` +
-          `还需要换关键词再查一次），第一行只输出 ${NEED_MORE_TOOLS_MARKER}，不要输出任何其他内容。` +
-          `能回答时直接回答，禁止输出该标记。`
-        : "";
-      const summaryMessages: ChatCompletionMessageParam[] = [
-        ...trimmedMessages,
-        { role: "user", content: baseDirective + escapeDirective },
-      ];
-      const summaryResp = await client.chat.completions.create({
-        model,
-        messages: summaryMessages,
-        temperature: 0.5,
-        // 输出上限跟随调用方配置；未配置时不传 max_tokens（不封顶）。
-        // 之前硬编码 800 又改兜底 2000，都会把长汇总硬截半句（主链路设计是
-        // 默认不限 max_tokens，见 agent-core chatLaneMaxOutputTokens 注释）。
-        ...(summaryMaxTokens ? { max_tokens: summaryMaxTokens } : {}),
-        // thinking 开关与循环内请求（见下方 wave 循环 request 的 extraBody spread）
-        // 对齐：deepseek-flash 默认带思考链，循环内经 extraBody 关思考，这里此前漏传，
-        // 思考 token 挤占输出预算且明显拖慢收尾。同样直接 spread 到顶层（SDK 不识别
-        // Python 风格 extra_body 字段）。
-        ...(options?.extraBody ?? {}),
-        stream: true,
-      }, options?.signal ? { signal: options.signal } : undefined);
-
-      // 定稿文本 = 放给前端的文本（与工具波同一条净化出口，见 createStreamTextPurifier）。
-      // 此前这条通道直推原始 delta、另拿原始 summaryText 定稿：探测轮模型没把
-      // NEED_MORE_TOOLS 落在首行时，标记与工具旁白就原样进了气泡和落库正文。
-      const summaryPurifier = createStreamTextPurifier();
-      let summaryText = "";
-      let needMore = false;
-      /** 唯一可见正文出口：净化后文本 → 繁简归一 → 累计（即定稿）+ 推流，同一份。 */
-      const pushVisible = (purified: string): void => {
-        if (!purified) return;
-        // 繁→简出口正规化：累计与直推同源归一。
-        const clean = normalizeTraditionalToSimplified(purified).text;
-        summaryText += clean;
-        onDelta(clean);
-      };
-      // 汇总通道照常流式直推（2026-11-25 统一管道：正文恒流式）；
-      // NEED_MORE 首行探测不受影响（replan 判定仍需）。
-      // 逃生模式下先缓冲首行（或前 48 字符）再决定是否推送给前端，防止标记透出
-      let headDecided = !escapeAllowed;
-      let pendingHead = "";
-      const summaryConsumeResult = await consumeNormalizedStream(
-        adaptOpenAiChatCompletionStream(
-          summaryResp as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>,
-        ),
-        {
-          onContentDelta: (d) => {
-            if (headDecided) {
-              if (!needMore) pushVisible(summaryPurifier(d));
-              return;
-            }
-            pendingHead += d;
-            const nl = pendingHead.indexOf("\n");
-            if (nl >= 0 || pendingHead.trim().length >= 48) {
-              headDecided = true;
-              const firstLine = (nl >= 0 ? pendingHead.slice(0, nl) : pendingHead).trim();
-              if (firstLine.startsWith(NEED_MORE_TOOLS_MARKER)) needMore = true;
-              else pushVisible(summaryPurifier(pendingHead));
-              pendingHead = "";
-            }
-          },
-          providerId: "openai-compatible",
-          model,
-        },
-      );
-      // 汇总调用同样计入前缀缓存统计（该调用无 schema，命中率反映「system+历史前缀」的缓存质量）
-      accumulatePrefixCacheUsage(summaryConsumeResult.usage);
-      // 流结束仍未触发首行判定（回答极短且无换行）
-      if (!headDecided) {
-        headDecided = true;
-        if (pendingHead.trim().startsWith(NEED_MORE_TOOLS_MARKER)) needMore = true;
-        else pushVisible(summaryPurifier(pendingHead));
-        pendingHead = "";
-      }
-      // 净化器缓冲（无句末标点的末句、待判半截标签/token）经同一条出口放出。
-      pushVisible(summaryPurifier.flush());
-      summaryText = summaryText.trim();
-      // Token 用量审计：summary/探测轮跟随调用方 stage（任务面 task_plane_* /
-      // 前台 main_chat_tools），与规划轮次同一把尺子。
-      // needMore 的探测也是一次真实 LLM 调用，必须计入（否则低估 token 消耗）。
-      try {
-        recordLlmUsageByChars({
-          stage: options?.audit?.stage ?? "main_chat_tools",
-          sessionId: options?.audit?.sessionId,
-          inputChars: JSON.stringify(summaryMessages).length,
-          outputChars: summaryText.length,
-          model,
-          ...(typeof summaryConsumeResult.usage?.inputTokens === "number"
-            ? { apiPromptTokens: summaryConsumeResult.usage.inputTokens }
-            : {}),
-          ...(typeof summaryConsumeResult.usage?.outputTokens === "number"
-            ? { apiCompletionTokens: summaryConsumeResult.usage.outputTokens }
-            : {}),
-        });
-      } catch {
-        /* 审计失败静默 */
-      }
-      if (needMore) {
-        return { text: "", needMore: true };
-      }
-      // 道歉式兜底已彻底删除（2026-09-08 用户指令）：summary 为空/道歉式时不再回退
-      // 「工具结果原文拼接」——那会把工具 JSON 直接糊给用户，是「先流式说没搜到、
-      // 突然变成搜索结果卡」的直接源头。改向：
-      //  - 探测模式（escapeAllowed=true）→ needMore=true，升级 replan 重试（任务完成保障）；
-      //  - 最终汇总模式 → 原样返回（含道歉文本，如实收尾），宁可诚实说没结果也不糊工具原文。
-      if (summaryText && !isApologyStyleFallback(summaryText)) {
-        return { text: summaryText, needMore: false };
-      }
-      return { text: summaryText, needMore: escapeAllowed };
-    } catch (summaryErr) {
-      console.log(
-        `[plan-execute] summary 调用失败: ${
-          summaryErr instanceof Error ? summaryErr.message : String(summaryErr)
-        }`,
-      );
-      // 探测模式失败 → 视为结果不足升级 replan（不再拿工具原文冒充答案）；
-      // 最终汇总模式失败 → 返回空串如实收尾（已流式送出的部分文本由前端保留）。
-      return { text: "", needMore: escapeAllowed };
-    }
-  }
 }

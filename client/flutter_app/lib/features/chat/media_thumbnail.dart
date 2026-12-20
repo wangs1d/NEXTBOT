@@ -1,5 +1,6 @@
 import "package:flutter/material.dart";
 
+import "../../core/config/media_url.dart";
 import "media_archive.dart";
 import "media_disk_cache.dart";
 
@@ -49,8 +50,14 @@ class MediaThumbnail extends StatelessWidget {
   /// 这里在渲染侧按需拼 `?w=400`：只作用于 /agent/images/ 与行程媒体，
   /// 且不改 [url] 本身——预览面板拿到的仍是原图地址，点开大图依然清晰。
   /// 二维码跳过（缩略会糊到扫不出）；已带 `w=` 的不重复拼。
-  String _displayUrl() =>
-      qr ? url : MediaArchive.cardThumbUrl(url);
+  ///
+  /// 2026-12-19：先补全相对路径（`/travel/media/assets/…`）。行程媒体在
+  /// 载荷里是相对地址，磁盘缓存/归档只认 http——不补全就整批跳过缓存层，
+  /// 直接掉进 `Image.network` 的裸加载（无凭证、无落盘，正是"看不到图"）。
+  String _displayUrl() {
+    final String absolute = MediaUrl.resolve(url);
+    return qr ? absolute : MediaArchive.cardThumbUrl(absolute);
+  }
 
   @override
   Widget build(BuildContext context) {

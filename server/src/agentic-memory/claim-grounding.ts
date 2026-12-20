@@ -13,12 +13,18 @@ const NON_ASSERTION = /[？?]|如果|假如|假设|假装|扮演|例如|比如|�
 const UNCERTAIN_RELATION = /粉丝|开玩笑|比喻|偶像|明星|幻想/;
 const PLANNED = /打算|计划|准备搬|将要|下个?月|明年|以后要|想搬|要搬/;
 const PAST = /以前|曾经|过去|原来|小时候|搬走|不再/;
+/**
+ * 第三方归属（跟进闸门用）：朋友的面试 / 我妈的手术——有没有「我」都不能算用户自己的安排。
+ * 中文常省略主语，所以这里不要求出现「我」，只排除明确归到别人身上的。
+ */
+const THIRD_PARTY_OWN = /(?:我|他|她|他们|她们)?(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|老婆|老公|媳妇|丈夫|妻子|女朋友|男朋友|儿子|女儿|孩子|娃|家人|室友|闺蜜|发小|客户|老板|弟弟|妹妹|哥哥|姐姐)/;
+const THIRD_PERSON_START = /^(?:他|她|他们|她们|对方|别人|人家)/;
 
 /** A genuine quote does not by itself establish the meaning of a paraphrase. */
 function requiresQuoteOnly(quote: string): boolean {
   return NON_ASSERTION.test(quote) || UNCERTAIN_RELATION.test(quote) || PLANNED.test(quote) || PAST.test(quote) ||
     /不是|并非|不住|不叫|不喜欢|不在|没有|没在|别叫|不想|不爱|不喝|不吃/.test(quote) ||
-    /我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(quote);
+    /我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|老婆|老公|媳妇|丈夫|妻子|女朋友|男朋友|儿子|女儿|孩子|娃|家人|室友|闺蜜|发小|客户|老板)/.test(quote);
 }
 
 /** 最长公共子串长度（claim 锚定校验用；串很短，O(n·m) 可接受）。 */
@@ -63,6 +69,21 @@ function normalized(text: string): string {
   return text.toLowerCase().replace(/[\s，。；：、,.;:！!「」“”"']/g, "");
 }
 
+/**
+ * 值比对前的「核心值」提取（只在锚定校验用，落库仍用原值）：
+ * 1. 剥掉括号注释：「30岁（2026年）」→「30岁」；
+ * 2. 只取首个分句：「不吃香菜，闻到味道就难受」→「不吃香菜」。
+ *
+ * 模型习惯给值补时间/解释，字面包含校验会把这类 op 整条丢掉（2026-12-19 live
+ * 评估实测：画像操作命中率因此只有 26%）。截断后「值必须真的出现在原话里」
+ * 这条硬约束不变，只是不再要求模型补的说明也逐字出现在原话。
+ */
+function coreClaimValue(value: string): string {
+  const noParen = value.replace(/[（(][^）)]*[）)]/g, "").replace(/\s+/g, " ").trim();
+  const head = noParen.split(/[，,；;]/)[0]!.trim();
+  return head || noParen || value.trim();
+}
+
 function userSentences(source: EvidenceSource): string[] {
   if (source.role && source.role !== "user") return [];
   // Mixed transcripts must have explicit speaker boundaries. Assistant lines never count.
@@ -100,6 +121,29 @@ export function groundClaim(
   };
 }
 
+/** 跟进事件里的时间/助动词噪声：「上午面试」→「面试」。 */
+const FOLLOW_UP_NOISE = /(?:下?(?:周|星期|礼拜)[一二三四五六日天]?|今天|明天|后天|大后天|上午|下午|中午|晚上|早上|要|去|得|会|有|打算|准备|约了|安排了)/g;
+
+/**
+ * 先按原词找证据，找不到就把事件名里的时间/助动词去掉再找一次。
+ * 中文会把修饰插在中间（「下周二上午要去面试」vs 事件「上午面试」），
+ * 逐字匹配会把用户自己的安排判成无证据（2026-12-19 live 评估实测）。
+ * 兜底只放宽「怎么找这句话」，找到后仍走同一套第三方归属与自述校验。
+ */
+function groundClaimWithFallback(
+  claim: GroundableClaim,
+  statement: string,
+  sources: EvidenceSource[],
+  noise: RegExp,
+): ClaimMetadata {
+  const direct = groundClaim(claim, statement, sources, statement);
+  if (direct.verification === "grounded") return direct;
+  const needle = statement.replace(noise, "").trim();
+  if (needle.length < 2 || needle === statement) return direct;
+  const relaxed = groundClaim({ ...claim, evidenceQuote: undefined }, statement, sources, needle);
+  return relaxed.verification === "grounded" ? relaxed : direct;
+}
+
 /** Conservative check. Ambiguous paraphrases require review, not silent promotion. */
 export function factSupported(fact: UnifiedFact, metadata: ClaimMetadata): boolean {
   const quote = metadata.evidence[0]?.quote ?? "";
@@ -115,7 +159,7 @@ export function factSupported(fact: UnifiedFact, metadata: ClaimMetadata): boole
   if (!fact.temporal) return false;
   // A third party's name/address must not become the user's identity.
   if (!/我|本人|叫我|称呼我|喊我|user\s*[:：]|用户\s*[:：]/i.test(quote)) return false;
-  if (/我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(before) && !/而我|但我|至于我/.test(before)) return false;
+  if (/我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|老婆|老公|媳妇|丈夫|妻子|女朋友|男朋友|儿子|女儿|孩子|娃|家人|室友|闺蜜|发小|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(before) && !/而我|但我|至于我/.test(before)) return false;
   return true;
 }
 /** Ground each product independently: narrative rejection must not swallow corrections. */
@@ -175,7 +219,11 @@ export function groundUnifiedExtraction(
     return [{ ...item, note, metadata }];
   });
   const profileOps = extraction.profileOps?.flatMap((op) => {
-    const value = (op.line || op.match || "").replace(/^[^：:]+[：:]/, "");
+    const rawValue = (op.line || op.match || "").replace(/^[^：:]+[：:]/, "");
+    // 模型常给值补括号注释（「年龄：30岁（2026年）」）：字面比对前剥掉括号内容，
+    // 否则「今年30岁」这种原话永远匹配不上，op 会被静默丢弃（2026-12-19 实测）。
+    // 只剥括号，不改值本身；下面 factSupported 仍要求原话真的含这个值。
+    const value = coreClaimValue(rawValue);
     const metadata = groundClaim(op, op.line, sources, value);
     // A quote is necessary; arbitrary rewrites still need semantic verification.
     if (metadata.verification !== "grounded") return [];
@@ -200,9 +248,12 @@ export function groundUnifiedExtraction(
       ? [{ ...item, metadata: { ...metadata, usagePolicy: "only_when_asked" as const } }] : [];
   });
   const followUps = extraction.followUps?.flatMap((item) => {
-    const metadata = groundClaim(item, item.event, sources, item.event);
+    const metadata = groundClaimWithFallback(item, item.event, sources, FOLLOW_UP_NOISE);
     const quote = metadata.evidence[0]?.quote ?? "";
-    return metadata.verification === "grounded" && /我/.test(quote) && !/我(?:的)?(?:朋友|同事|同学|客户|老板)/.test(quote)
+    // 以前要求原话必须含「我」——中文常省略主语（「下周一有个面试」），
+    // 这类用户自己的安排会被整条丢掉（2026-12-19 live 评估实测）。
+    // 证据本来就取自 user 句子，这里只挡住明确的第三人称/第三方归属。
+    return metadata.verification === "grounded" && !THIRD_PARTY_OWN.test(quote) && !THIRD_PERSON_START.test(quote.trim())
       ? [{ ...item, metadata }] : [];
   });
   const forget = extraction.forget.filter((field) => sources.some((source) => userSentences(source).some((quote) =>

@@ -83,8 +83,12 @@ import {
 } from "../../services/deterministic-card-chain.js";
 import { buildHotelSelectCard } from "../../skills/travel-planning/travel-hotel-select.js";
 import { buildRestaurantRecommendationText } from "../../skills/travel-planning/travel-restaurant-lookup.js";
+import { looksLikeTravelPlanRequest } from "../../skills/travel-planning/intent-parser.js";
 import { captionMediaCards, isImageCaptionEnabled } from "../../services/image-caption-service.js";
-import { stripDsmlToolCallMarkup } from "../../external-model/stream-chat-helpers.js";
+import {
+  detectToolProtocolResidue,
+  sanitizeAssistantVisibleText,
+} from "../../external-model/stream-chat-helpers.js";
 import { isTravelPlanTool } from "../../services/travel-plan-tool-match.js";
 import {
   buildReplyBlocks,
@@ -299,21 +303,6 @@ function formatToolResultAsReply(toolName: string, result: Record<string, unknow
   return keys.map((k) => `${k}: ${JSON.stringify(result[k]).slice(0, 200)}`).join("\n");
 }
 
-/**
- * ai-search 成稿直出后的确定性追问尾注（2026-12-14）。
- *
- * 「成稿后追问」（要不要把大交通和住宿也一起看）此前只写在模型 prompt 里，
- * 靠模型自己写进正文——但成稿原文强制覆盖 finalText 时，模型写的追问会被
- * 一并丢掉，用户全程看不到这句追问（用户反馈：问交通问酒店没人接）。
- * 改为服务端确定性追加：成稿原文之后固定接一句追问，模型文本不再参与。
- */
-function appendAiSearchFollowup(markdown: string, destination?: string): string {
-  const where = destination?.trim() ? `去${destination.trim()}的` : "";
-  return (
-    markdown.trimEnd() +
-    `\n\n要不要我把${where}大交通（高铁/飞机）和住宿的实时价也一起查了？说下你的倾向（怎么去、住什么档次）就行。`
-  );
-}
 
 /**
  * 把 finalText 中以纯文本形式出现的图片地址提升为可见缩略图（Markdown 图片语法）。
@@ -644,8 +633,11 @@ export async function handleChatUserMessageEvent(
   // 统一时间线排序键（2026-12-16）：入口即分配，WAL 行、历史接口、ack 帧
 // 共用同一个 order；客户端据此把本地用户泡对齐到服务端时间线位置。
   const userOrder = getTurnWalService().reserveOrder(msgActor);
-  void getTurnWalService()
-    .append({
+  // 先落盘、再回 received-ack（2026-12-19 对齐主流 IM「持久化成功才确认」）：
+  // 此前 fire-and-forget + 空 catch，入口行写失败时客户端仍看到 ack，但历史里
+  // 没有这条消息，收尾回填也找不到入口行 → 换设备/重拉时整轮消失。
+  try {
+    await getTurnWalService().append({
       ts: new Date().toISOString(),
       actorId: msgActor,
       threadId: turnSessionId,
@@ -655,8 +647,10 @@ export async function handleChatUserMessageEvent(
       order: userOrder,
       ...(userImageUrls && userImageUrls.length > 0 ? { userImageUrls } : {}),
       context: isNotesChatSessionId(turnSessionId) ? "notes" : "main",
-    })
-    .catch(() => {});
+    });
+  } catch (err) {
+    console.log(`[ChatUserMessage] WAL 入口落盘失败（继续处理，收尾会补行）: ${err}`);
+  }
   // 计划交接的文字回执（2026-10-19 handoff）：用户在等一步外部操作，直接打字说
   // 「点好了 / 付了 / 已完成」。**只有存在唯一等待步时才消费**——歧义就不猜，
   // 让用户去点胶囊/卡片。这一步在路由之前完成，跟点击回执走同一条续跑通道。
@@ -842,6 +836,9 @@ async function processBatchedMessage(
   // （客户端 image_result 只渲染 caption），且照片 URL 手机端加载不出，只剩
   // 空占位 + 一句描述。
   let suppressStreamForCards = false;
+  // 本轮最终正文是否被飞猪 ai-search 成稿直出覆盖（2026-12-18）：done 出口据此
+  // 丢掉模型无视提示词仍流出的复述泡，只保留成稿单条正文。
+  let aiSearchReplyForced = false;
   // 流式文字块已外发后命中防御闸时，用既有 chat.stream_reset 撤回已落屏的
   // 文字（不新增事件类型）；气泡账本清零后 done 以单条收口。
   let streamRetracted = false;
@@ -1405,6 +1402,21 @@ async function processBatchedMessage(
   // 喂入分段器，保证：垫词恰好一个、信息块按最终文本顺序、层层递进不重复。
   let streamedText = "";
 
+  // 旅游规划确定性入口（2026-12-18 根因修复）：去路由化后「要不要调
+  // travel.plan-itinerary」全靠模型在 27 个可见工具里自选，真实对话实测 5 次
+  // 提问仅 1 次命中（其余：先反问日期预算 / 改走 travel_booking 报价卡 /
+  // 改走 travel.search-poi 自己手写行程）。命中判据时服务端直接把它并入
+  // forcedSkills：注入「本轮指定技能」硬约束 + 保证工具可见 + 允许手写兜底。
+  const autoTravelPlanRequested = looksLikeTravelPlanRequest(batched.text);
+  const effectiveForcedSkills = autoTravelPlanRequested
+    ? [...new Set([...(batched.forcedSkills ?? []), "travel.plan-itinerary"])]
+    : batched.forcedSkills;
+  if (autoTravelPlanRequested) {
+    console.log(
+      `[travel-plan-gate] 命中行程规划诉求 → 强制 travel.plan-itinerary（${batched.originalMessageId}）`,
+    );
+  }
+
   try {
     // 明日预览数据面（P3 前移，2026-11-07）：生成**前**就发起取数（不 await、
     // 不阻塞流式开场；内部 2.5s 超时）。同一份 Promise 两处消费——
@@ -1422,7 +1434,7 @@ async function processBatchedMessage(
       clientIp: batched.clientIp,
       clientLocation: batched.clientLocation,
       deviceClass: batched.deviceClass,
-      ...(batched.forcedSkills?.length ? { forcedSkills: batched.forcedSkills } : {}),
+      ...(effectiveForcedSkills?.length ? { forcedSkills: effectiveForcedSkills } : {}),
       ...(batched.visionFrames?.length ? { visionFrames: batched.visionFrames } : {}),
       interruptedContext: batched.interruptedContext,
       sessionId: typeof batched.sessionId === "string" ? batched.sessionId : undefined,
@@ -1899,16 +1911,17 @@ async function processBatchedMessage(
       const toolResultText = formatToolResultAsReply(reply.toolName, toolResult.result);
       if (toolResultText) finalText = toolResultText;
     }
-    // 新主链路（2026-12-14）：一次飞猪 ai-search 的 Markdown 成稿必须原文直出，
-    // 不能被 LLM 的二次转述盖掉——用户要的就是 search 回来的原文。
-    // 追问尾注由服务端确定性追加（appendAiSearchFollowup），不再指望模型正文。
+    // 新主链路（2026-12-14）：一次飞猪 ai-search 的成稿经服务端「解析 → 精简 →
+    // 自己的模型润色 → 按自有格式重排」后的 Markdown 直出，不能被 LLM 复述盖掉。
+    // 2026-12-19：不再追加固定的大交通追问尾注（用户反馈只要精简后的成稿）。
     if (
       isTravelPlanTool(reply.toolName, toolResult?.result as Record<string, unknown> | undefined) &&
       toolResult?.ok &&
       typeof (toolResult.result as Record<string, unknown> | undefined)?.markdown === "string"
     ) {
       const aiResult = toolResult.result as { markdown: string; destination?: string };
-      finalText = appendAiSearchFollowup(aiResult.markdown, aiResult.destination);
+      finalText = aiResult.markdown.trim();
+      aiSearchReplyForced = true;
     }
 
     // 决策层输入：本轮全部真实执行（直跑回执 + loop 捕获 + 失败），
@@ -2043,15 +2056,20 @@ async function processBatchedMessage(
     // 显式技能调用（2026-12-09）：手写行程兜底只在用户本轮点名了旅游规划技能时
     // 生效。未点名时「周末周边」这类轻量行程按普通 markdown 交付，不再被强制
     // 升级成完整行程卡——是否走重技能由用户选择，不由内容猜测。
-    const forcedTravelSelected = (batched.forcedSkills ?? []).some(
+    const forcedTravelSelected = (effectiveForcedSkills ?? []).some(
       (s) => s === "travel.plan-itinerary" || s.startsWith("travel."),
     );
+    // 确定性兜底（2026-12-18 二次加固）：主聊天判据已判定这是行程规划诉求，但模型
+    // 这一轮压根没调 travel.plan-itinerary（实测仍会先反问日期预算，或调别的工具
+    // 敷衍两句）→ 不再等 finalText 长得像手写行程，代码直接补跑规划成稿并接管正文。
+    const autoTravelPlanFallback = autoTravelPlanRequested && !executedTravelPlanAttempted;
     if (
-      forcedTravelSelected &&
-      !executedTravelPlanAttempted &&
-      !travelReceiptResolution.toolName &&
-      routeUnderstanding?.travelQuery !== false &&
-      looksLikeHandwrittenItinerary(finalText)
+      autoTravelPlanFallback ||
+      (forcedTravelSelected &&
+        !executedTravelPlanAttempted &&
+        !travelReceiptResolution.toolName &&
+        routeUnderstanding?.travelQuery !== false &&
+        looksLikeHandwrittenItinerary(finalText))
     ) {
       const forcedInput = batched.text.trim() || "规划行程";
       const forcedDays = sniffItineraryDays([batched.text, finalText]);
@@ -2119,9 +2137,9 @@ async function processBatchedMessage(
       travelReceiptResolution = {};
     }
     // 新主链路 Markdown 直出（tool-loop 捕获路径）：本轮 plan-itinerary 若带回
-    // ai-search 成稿原文，强制覆盖 finalText（LLM 可能已写了复述）。只认本轮
-    // source=flyai-ai-search 的结果，冷层回捞的旧行程（无 source）不覆盖。
-    // 追问尾注同样由服务端确定性追加，模型写在正文里的追问会被覆盖丢掉。
+    // ai-search 成稿（已由服务端解析→精简→模型润色→重排），强制覆盖 finalText
+    // （LLM 可能已写了复述）。只认本轮 source=flyai-ai-search 的结果，冷层回捞
+    // 的旧行程（无 source）不覆盖。2026-12-19：不再追加固定追问尾注。
     if (
       travelReceiptResolution.toolName === "travel.plan-itinerary" &&
       (travelReceiptResolution.result as Record<string, unknown> | undefined)?.source ===
@@ -2130,7 +2148,8 @@ async function processBatchedMessage(
         "string"
     ) {
       const aiReceipt = travelReceiptResolution.result as { markdown: string; destination?: string };
-      finalText = appendAiSearchFollowup(aiReceipt.markdown, aiReceipt.destination);
+      finalText = aiReceipt.markdown.trim();
+      aiSearchReplyForced = true;
     }
     // 「接下来你可以」接续建议（NEXT_UP 协议）：从正文提取成独立 followups
     // 字段并从文本剥离——done 载荷与落库文本都不再含标记块（时机性内容不落
@@ -2471,9 +2490,14 @@ async function processBatchedMessage(
     // 兜底剥离 [ts:] 时间戳帧（chunk 出口已逐块剥，这里对 finalText 再整行兜底一次，
     // 容忍残缺帧，防路径绕过 sendAssistantChunk）
     finalText = stripAllTimestampFrameLines(finalText).trim();
-    // 兜底再剥一次 DSML 工具调用标记：极少数情况下 DSML 跨多个 chunk 拼接后正则未在 adapter 层
-    // 命中（极端异步路径），这里二次清理避免内部格式透出到用户可见消息。
-    finalText = stripDsmlToolCallMarkup(finalText);
+    // 统一协议残渣闸门：任何文本形态的工具调用标记（DSML/XML/方括号 kv·JSON）
+    // 都不能透出到气泡、落库文本、done 载荷与后续历史；命中时记告警便于追新格式。
+    if (detectToolProtocolResidue(finalText)) {
+      console.warn(
+        `[chat] stripped residual tool protocol markup before delivery (actor=${msgActor}, chars=${finalText.length})`,
+      );
+    }
+    finalText = sanitizeAssistantVisibleText(finalText);
 
     // 卡片版式归一化：旅游规划回复固定三段式——模型总览卡置首、正文居中、
     // 行程卡独立收尾在最后（无行程卡的回复不重排，卡保持在模型落笔位置）。
@@ -2614,6 +2638,25 @@ async function processBatchedMessage(
     //   · 定稿是已流文本的延续 → 就地补写末泡（不新增）；
     //   · 定稿是工具回执等独立正文（与流式过程话不同源，如 ai-search Markdown）
     //     → 追加**一个整泡**承载它，过程话泡保留。
+    // 成稿直出轮（2026-12-18）：模型若仍无视提示词流出了复述泡，先撤回已落屏块，
+    // done 按单条成稿正文收口——绝不出现「复述一版 + 成稿一版」两条行程。
+    if (aiSearchReplyForced && bubbleTracker.hasBubbles) {
+      if (!isStale()) {
+        ctx.socket.send(
+          JSON.stringify({
+            type: ServerEventType.ChatStreamReset,
+            payload: {
+              sessionId: msgActor,
+              messageId: assistantMessageId,
+              traceId: batched.originalMessageId,
+              threadId,
+            },
+          }),
+        );
+      }
+      streamRetracted = true;
+      bubbleTracker.reset();
+    }
     const streamedBubbles = bubbleTracker.snapshot;
     const doneBubbles = composeDoneBubbles({
       streamed: streamedBubbles,
@@ -2665,9 +2708,13 @@ async function processBatchedMessage(
     // 客户端本地 Isar，重装后 /api/chat-data/history?full=1 只能回一条合并
     // 正文 → 「原本分绿泡、重装后单泡内分段」的根因）。撤回（账本已清零）
     // 轮不带 bubbles：历史与当轮最终呈现（单泡 finalText）保持一致。
-    void getTurnWalService()
-      .replaceAssistantText({
+    // 落盘成功后才发 done（2026-12-19 对齐主流「先持久化、再确认」）：此前是
+    // void + 空 catch，定稿文本/图片卡/分泡/摘要卡写盘失败时客户端已看到完成，
+    // 换设备或重拉历史却缺内容且无任何日志。失败记日志并继续发 done（不阻断对话）。
+    try {
+      await getTurnWalService().replaceAssistantText({
         actorId: msgActor,
+        threadId,
         messageId: batched.originalMessageId,
         assistantText: finalText,
         replyTs: firstAssistantChunkAt ?? Date.now(),
@@ -2679,8 +2726,10 @@ async function processBatchedMessage(
         ...(bubbleLaneLive ? { bubbles: doneBubbles } : {}),
         ...(summaryCard ? { summaryCard } : {}),
         ...(pushedCards.length > 0 ? { pushedCards } : {}),
-      })
-      .catch(() => {});
+      });
+    } catch (walErr) {
+      console.log(`[ChatUserMessage] WAL 定稿回写失败（done 仍下发）: ${walErr}`);
+    }
 
     sendFrameWithMirror(
       ctx,

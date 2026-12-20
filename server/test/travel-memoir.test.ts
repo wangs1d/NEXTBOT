@@ -38,6 +38,20 @@ const { FinanceDeepService } = await import(
 const Fastify = (await import("fastify")).default;
 const { registerTravelMapRoutes } = await import("../src/routes/http/travel-map.js");
 
+/** 账号隔离（2026-12-17）：nav / memoir 路由只认本人行程，这里挂周界裁决身份 */
+function makeRouteApp() {
+  const app = Fastify();
+  app.addHook("onRequest", async (request) => {
+    (request as unknown as { accessIdentity: unknown }).accessIdentity = {
+      actorId: "actor-a",
+      source: "token",
+      placeholder: false,
+    };
+  });
+  registerTravelMapRoutes(app);
+  return app;
+}
+
 const today = localDateKey(new Date());
 const d = (offset: number) => localDateKey(new Date(Date.now() + offset * 86_400_000));
 
@@ -197,8 +211,7 @@ test("memoir: 无行程 → null；无订单/账本源 → 对应块为空", asy
 // ==================== 路由 ====================
 
 test("memoir: GET /travel-map/memoir 出长页；data 端点聚合下发 + 404", async () => {
-  const app = Fastify();
-  registerTravelMapRoutes(app);
+  const app = makeRouteApp();
   const page = await app.inject({ method: "GET", url: "/travel-map/memoir" });
   assert.equal(page.statusCode, 200);
   assert.match(page.headers["content-type"] as string, /text\/html/);
@@ -222,8 +235,7 @@ test("memoir: GET /travel-map/memoir 出长页；data 端点聚合下发 + 404",
 });
 
 test("memoir: 导航 arrive → 足迹自动落盘", async () => {
-  const app = Fastify();
-  registerTravelMapRoutes(app);
+  const app = makeRouteApp();
   const plan = savePlan({ planId: "memoir-nav" });
   const mk = await app.inject({
     method: "POST",

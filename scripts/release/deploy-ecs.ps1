@@ -11,7 +11,9 @@
 param(
   [string]$Remote = "root@47.98.122.29",
   [string]$DeployDir = "/opt/nextbot",
-  [string]$ManifestUrl = "https://nextbot.top",
+  # 外网验证域名：login.nextbot.top 是现行对外域名（manifest/支付/下载共用）。
+  # 旧默认 nextbot.top 已不再解析到本机，会让每次部署都误报「外网不可达」。
+  [string]$ManifestUrl = "https://login.nextbot.top",
   [switch]$SkipPackage,
   # 逃生舱：明确知道 dist 就是想要的版本时（例如故意保留某个未改的模块）才加。
   # 默认开启的新鲜度门禁会在「源码比 dist 新」时中止，避免把旧代码静默铺上线。
@@ -222,7 +224,7 @@ rsync -a /tmp/nb-extract/ $DeployDir/ 2>/dev/null || cp -a /tmp/nb-extract/. $De
 # dist 必须与本次构建逐文件一致（2026-12-03）：rsync 不带 --delete 时，历史构建里
 # 已删除的模块会一直留在服务器上（实证：云端 dist 1433 个 js，本地只有 1221）。
 # 僵尸文件不参与 import 时不致命，但会让「线上到底是哪份代码」无法核对。
-for d in server/dist agent-world/dist packages/agent-protocol/dist packages/picture/dist; do
+for d in server/dist packages/agent-protocol/dist packages/picture/dist; do
   # `$d` 必须反引号转义：这里在 PowerShell 可展开 here-string（@"..."@）里，
   # 不转义的话 PS 会在生成远端脚本时就把 `$d 展开成空串——rsync --delete
   # 的源/目标退化成整个 nb-extract 根 → /opt/nextbot/，每次部署把 .env /
@@ -294,6 +296,9 @@ Environment=RECHARGE_API_PRICE_OUTPUT_CENTS_PER_MTOK=350
 # 127.0.0.1:3000，支付宝付款成功后会把用户浏览器带回他自己手机/电脑的 localhost。
 Environment=WEBPAY_BASE_URL=https://login.nextbot.top
 Environment=WEBPAY_NOTIFY_URL=https://login.nextbot.top/api/webpay/notify
+# 行程正文图片的绝对地址基址：必须与 APK 烤入的 HTTP_BASE 同源（api.nextbot.top），
+# 否则客户端 MediaUrl 不会给图片请求带鉴权头 -> 401 IDENTITY_REQUIRED -> 图片全空。
+Environment=NEXTBOT_PUBLIC_BASE_URL=https://api.nextbot.top
 # Pin the data root: this unit is rewritten wholesale on every deploy, and without an
 # explicit value the service silently falls back to platform-default root resolution.
 # Keep this ASCII -- non-ASCII here-string content arrives mojibake on the server.
@@ -355,6 +360,12 @@ done
 # instead of shipping a regression the user only discovers mid-chat.
 if curl -sf -m 15 http://127.0.0.1:3000/api/browser/health | grep -q '"ok":true'; then
   echo '[ecs] browser health OK (chromium launches)'
+  # 服务器不留任何备份（2026-12-18 用户硬规则）：pre-deploy 数据快照与 .env 备份
+  # 只在本次部署窗口内提供回滚价值，终验通过即清理。不要在服务器上累积它们。
+  rm -rf /opt/nextbot/backup/pre-deploy 2>/dev/null
+  rmdir /opt/nextbot/backup 2>/dev/null || true
+  rm -f /opt/nextbot/server/.env.bak-deploy-* 2>/dev/null
+  echo '[ecs] backup artifacts purged (no backups retained on server)'
   echo '[ecs] deploy verify OK'; exit 0
 fi
 echo '[ecs] deploy verify FAILED: browser health not ok (chromium missing or launch failed; see journalctl -u nextbot)' >&2

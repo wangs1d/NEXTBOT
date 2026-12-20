@@ -102,7 +102,13 @@ export class InboxService {
     }
   }
 
-  private wsPayload(m: InboxMessage): Record<string, unknown> {
+  private countUnread(bucket: InboxMessage[]): number {
+    let n = 0;
+    for (const m of bucket) if (m.readAt == null) n++;
+    return n;
+  }
+
+  private wsPayload(m: InboxMessage, unreadCount: number): Record<string, unknown> {
     return {
       messageId: m.messageId,
       title: m.title,
@@ -111,6 +117,9 @@ export class InboxService {
       importance: m.importance,
       ...(m.fromActorId ? { fromActorId: m.fromActorId } : {}),
       createdAt: m.createdAt,
+      // 2026-12-19：随事件下发服务端权威未读数，客户端按事件直接更新角标，
+      // 不再依赖客户端本地 +1 或 15s 轮询校准。
+      unreadCount,
     };
   }
 
@@ -120,7 +129,7 @@ export class InboxService {
     const pushLive = (m: InboxMessage): boolean =>
       this.deps.wsRegistry?.trySend(
         input.actorId,
-        JSON.stringify({ type: "inbox.message", payload: this.wsPayload(m) }),
+        JSON.stringify({ type: "inbox.message", payload: this.wsPayload(m, this.countUnread(bucket)) }),
       ) ?? false;
     if (input.messageId) {
       const existing = bucket.find((m) => m.messageId === input.messageId);
@@ -169,14 +178,25 @@ export class InboxService {
   async markRead(actorId: string, ids?: string[]): Promise<number> {
     const bucket = await this.loadBucket(actorId);
     const now = new Date().toISOString();
-    let marked = 0;
+    const markedIds: string[] = [];
     for (const message of bucket) {
       if (message.readAt != null) continue;
       if (ids && !ids.includes(message.messageId)) continue;
       message.readAt = now;
-      marked++;
+      markedIds.push(message.messageId);
     }
-    if (marked > 0) await this.persist(actorId);
-    return marked;
+    if (markedIds.length > 0) {
+      await this.persist(actorId);
+      // 2026-12-19：已读状态多端共享——一台设备置已读后广播 inbox.read，
+      // 其余在线设备即时清角标（事件驱动，不必等下次轮询/重拉）。
+      this.deps.wsRegistry?.trySend(
+        actorId,
+        JSON.stringify({
+          type: "inbox.read",
+          payload: { ids: markedIds, unreadCount: this.countUnread(bucket) },
+        }),
+      );
+    }
+    return markedIds.length;
   }
 }

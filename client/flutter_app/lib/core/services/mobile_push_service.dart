@@ -8,6 +8,7 @@ import "package:http/http.dart" as http;
 import "nb_http.dart";
 
 import "../config/api_config.dart";
+import "access_auth_api.dart";
 import "install_identity.dart";
 import "keep_alive_service.dart";
 
@@ -77,6 +78,9 @@ class MobilePushRegistrar {
     unawaited(KeepAliveService.configurePresenceHeartbeat(
       actorId: actorId,
       httpBase: ApiConfig.httpBase,
+      // 2026-12-19：把设备 access token 一并交给原生心跳，原生带 Bearer 上报，
+      // 服务端公开面鉴权直接给裁决身份（无 HMS Core / 无 push token 也不会 401）。
+      authToken: AccessCredentialStore.instance.token ?? "",
     ));
     if (_hmsPermanentlyUnavailable.isNotEmpty) return;
     // 注意：这里**不能**按 actor 提前 return（2026-12-09 R4）。HMS token 可能在

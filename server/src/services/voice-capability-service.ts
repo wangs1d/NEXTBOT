@@ -248,6 +248,7 @@ export class VoiceCapabilityService {
           source: "voice_message",
           kind: "voice_message",
           threadId,
+          ...(traceId ? { turnId: traceId } : {}),
           ...(typeof messageOrder === "number" ? { walExtra: { order: messageOrder } } : {}),
         });
       } catch (err) {
@@ -297,6 +298,7 @@ export class VoiceCapabilityService {
         source: "voice_message",
         kind: "voice_message",
         threadId,
+        ...(traceId ? { turnId: traceId } : {}),
         walExtra: {
           voiceMessage,
           ...(typeof messageOrder === "number" ? { order: messageOrder } : {}),

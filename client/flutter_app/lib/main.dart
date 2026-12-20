@@ -10,6 +10,7 @@ import "package:permission_handler/permission_handler.dart";
 import "package:window_manager/window_manager.dart";
 
 import "app/ambient_feeds_controller.dart";
+import "app/inbox_unread_state.dart";
 import "app/chat_turn_controller.dart";
 import "app/mobile_bootstrap.dart";
 import "core/navigation/app_navigator.dart";
@@ -381,6 +382,15 @@ Future<void> _warmMobileBootServices() async {
     }
   }
 
+  // agent 名字缓存（2026-12-18）：首帧前把上次落盘的名字灌进活水源，顶栏胶囊
+  // 从第一帧就在位；随后 _loadAgentProfile 的网络回填同名时 set() 是 no-op，
+  // 胶囊不再等黑层淡出后才“现弹出来”。毫秒级本地读，仍被 splash 完全遮蔽。
+  try {
+    await AgentNameStore.instance.loadCached();
+  } catch (e) {
+    debugPrint("[BootWarm] agent name cache ignored: $e");
+  }
+
   // 数字人静态头像抠图预热/兜底、卡片地图 WebView 预热（2026-12-16 调整）：
   // 这里只保留毫秒级本地读盘（会话/凭据/远程配置），其它全部挪到首帧
   // 渲染之后（_bootstrap 的 post-frame 回调）再跑。此前它们挂在 runApp
@@ -643,8 +653,16 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 面板内容(220+8=228)，split 模式即 chat_layout 报告的 rightWidth。
   double _rightPanelWidth = kRightSidePanelWidth + _kSidePanelDividerWidth;
 
-  /// 站内信未读轮询定时器（MessageHub 前端陈列撤除后仅服务站内信角标）。
-  Timer? _messagePollTimer;
+  /// 站内信未读状态（2026-12-19：事件驱动为主——WS inbox.message / inbox.read
+  /// 即时更新角标；HTTP 快照只在启动、WS 重连、回前台、WS 断开期间做全量校准，
+  /// 替代原 15s 纯轮询）。
+  final InboxUnreadState _inboxState = InboxUnreadState();
+
+  /// WS 断开期间的兜底轮询定时器（60s 一次）——WS 一恢复立即停。
+  Timer? _inboxFallbackTimer;
+
+  /// 本地探活定时器（60s）：存活信标写盘 + 保活自愈，纯本地不发网络请求。
+  Timer? _livenessTimer;
 
   /// 进程存活心跳 + 启动信标（2026-11-12 手机端「断开重连」远程诊断）。
   ///
@@ -655,7 +673,6 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 构建标记：随 `ws.client_boot` 上报，用来确认手机上跑的到底是不是
   /// 本次修复后的包（服务端日志直接可见，不再靠时间戳猜）。
   static const String _kClientDiagBuild = "2026-11-23-pushfix1";
-  int _aliveTick = 0;
   int _bootLastAliveAgeMs = -1;
   bool _bootBeaconSent = false;
 
@@ -785,6 +802,27 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   Completer<void>? _bootAvatarSyncGate;
   Completer<void>? _bootMobileHistoryGate;
 
+  // ===== 点通知进入的统一待处理请求（2026-12-17）=====
+  //
+  // 本地通知点开（onOpenChat 载荷）与厂商推送深链（intentId/deliveryId）都只
+  // 往这里排队，等手机主壳/控制器就绪后由 [_consumePendingNotificationOpen]
+  // 统一消费；冷启动时消费完成（目标消息落流 + 切到对话页 + 绘制帧落地）之前
+  // 启动黑层不放行。此前两条回调都是「立即执行」的旁路：回调早于控制器创建
+  // 时载荷直接丢、切页 postFrame 找不到主壳被吞，表现为点通知进来看不到内容。
+  /// 本次登录是否为新注册账号（服务端无历史）：新主壳的首次服务端回填不必
+  /// 纳入启动闸门等待（本来就没有内容可等，直接显示空态）。
+  bool _freshAccountLogin = false;
+
+  Map<String, dynamic>? _pendingNotificationPayload;
+  String _pendingPushIntentId = "";
+  String _pendingPushDeliveryId = "";
+  Future<void>? _notificationOpenWork;
+
+  bool get _hasPendingNotificationOpen =>
+      _pendingNotificationPayload != null ||
+      _pendingPushIntentId.isNotEmpty ||
+      _pendingPushDeliveryId.isNotEmpty;
+
   void _completeBootGate(Completer<void>? gate) {
     if (gate != null && !gate.isCompleted) gate.complete();
   }
@@ -799,8 +837,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
   /// 冷启动统一入口：置好本轮预加载闸门并武装纯黑过渡（含未登录进登录/注册页）。
   ///
-  /// 首屏原则（2026-12-16 对齐主流）：黑层只等「首屏元素」就放行——
-  ///   · 手机端：主壳本地历史恢复（[_bootMobileHistoryGate]）+ 主壳首帧绘制；
+  /// 首屏原则（2026-12-16 对齐主流，2026-12-17 补齐渲染与通知进入）：
+  ///   · 手机端：本地历史恢复 + 点通知进入的打开请求（目标消息落流/切对话页）
+  ///     + 数据写入后的真实绘制帧（统一见 [_attachMobileBootGate]）；
   ///   · 未登录冷启动：没有账号数据要等，直接放行；
   ///   · 桌面端：维持原闸门（头像/历史/素材对账）。
   /// 网络类预加载（服务端历史回填、账号头像拉取、头像素材对账）不进手机端
@@ -830,7 +869,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         return;
       }
     } else if (_isMobile) {
-      // 手机端首屏只等主壳本地历史；其余是网络预加载，黑层不等。
+      // 手机端首屏等主壳本地历史 + 通知进入的打开请求 + 真实绘制帧；
+      // 其余是网络预加载，黑层不等。
       avatar.complete();
       history.complete();
       avatarSync.complete();
@@ -948,6 +988,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // agent 名字缓存已在 runApp 首帧前 loadCached 灌入活水源：同步镜像一份到
+    // 本字段，让主壳/侧栏/通话等所有消费位首帧也是缓存名字。这样档案回填时
+    // 值相同 → didUpdateWidget 不再判变清 chat tab 缓存，少一次无谓重建。
+    _agentName = AgentNameStore.instance.name.value;
     // 手机桥接等无 BuildContext 的服务靠它打开应用内页面（引导拍照等）。
     AppNavigator.key = _mobileMainNavigatorKey;
     // 账号门禁读盘（毫秒级文件读）：未注册先亮注册页，重量级初始化照常并行。
@@ -961,7 +1005,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       _accountEmail = widget.startupOutcome == StartupOutcome.authenticated
           ? widget.initialAccountEmail
           : null;
-      // 所有冷启动（含未登录直接进登录/注册页）都压纯黑过渡。
+      // 冷启动武装启动闸门：手机端只有已登录（进主壳）才压纯黑过渡，未登录
+      // 进登录页不播（见 _startColdBootTransition 的 !hasAccount && _isMobile 分支）。
       _startColdBootTransition(hasAccount: _accountEmail != null);
       ApiConfig.runtimeUserId = _accountEmail;
       WsChatService.shared.ensureIdentityAnnounced();
@@ -969,7 +1014,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 桌面端旧路径：会话已在 main() 首帧前读完，有账号即武装启动纯黑过渡。
       _accountEmail = widget.initialAccountEmail;
       _sessionLoaded = true;
-      // 桌面端冷启动同样全量走纯黑过渡（含未登录进注册页）。
+      // 桌面端冷启动全量走纯黑过渡（含未登录进注册页）；手机端未登录不播。
       _startColdBootTransition(hasAccount: _accountEmail != null);
       ApiConfig.runtimeUserId = _accountEmail;
       // 读盘/回连晚于建连时，补发一次 session.init 改绑真实账号。
@@ -1147,6 +1192,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 回前台补连（2026-10-20）：聊天 WS 重连次数耗尽后不再自愈，服务端
       // 主动消息挂起等重连——回前台先确保在线（已连接空转）；手机桥接同款。
       _ws.ensureConnected();
+      // 回前台校准站内信未读（2026-12-19）：后台期间 WS 可能被冻结漏推，
+      // 回前台拉一次快照对齐角标（事件驱动为主，这次只是校准）。
+      unawaited(_refreshInboxSnapshot());
       PhoneBridgeService.instance.pokeReconnect();
       // 保活自愈（2026-11-10）：前台服务若被系统回收（低版本 dataSync 限额、
       // 厂商强杀），回前台的前台时机补拉一次——start 幂等，运行中空转。
@@ -1192,7 +1240,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     _scheduleReloadSignal.removeListener(_onScheduleReloadSignal);
     _scheduleReloadSignal.dispose();
     _calendarReloadSignal.dispose();
-    _stopMessagePolling();
+    _stopInboxAndLiveness();
     _surfaceAutoHideTimer?.cancel();
     _islandScheduleTicker?.cancel();
     _bootPreloadCapTimer?.cancel();
@@ -1268,28 +1316,21 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 移动端系统通知初始化（后台收 WS 消息时用系统通知提醒，类微信）
     // 手机端冷启动不在登录门禁页弹系统通知权限：插件/渠道照常初始化，权限
     // 申请延后到「注册/登录成功进入主壳」时（见 _promptPermissionsAfterEnteringMainShell）。
-    await LocalNotificationService.init(requestNotificationPermission: !_isMobile);
+    // 回调必须先于 init 注入（2026-12-17）：init 里会读取「点通知冷启动」的
+    // 启动载荷并在完成前补发；若回调后注入，启动闸门等 initReady 时看不到
+    // 这次打开请求，黑层会在内容落流前放行。
     LocalNotificationService.onOutcome = (String deliveryId, String outcome) {
       AmbientFeedsController.instance.sendProactiveOutcome(deliveryId, outcome);
     };
     // 通知正文被点（不是按钮）= 回到对话界面看这条消息（2026-12-03 用户定调：
     // 主动内容一律先落在对话流里，点通知只负责把用户带回那条消息，不再弹任何
     // 底部半屏页；进程被杀时原生透传队列也会在进主壳时写回对话）。
+    // 2026-12-17：统一排队，控制器未建时不丢载荷；冷启动时由启动闸门等它
+    // 消费并渲染完成才放行首屏（热启动直接消费）。
     LocalNotificationService.onOpenChat = (Map<String, dynamic> data) {
-      // 2026-12-09 R3「点开即见」：先用通知载荷在本地幂等落一条临时气泡，
-      // 立即渲染；再取件 + 增量 WAL 对账，权威内容到达后原地替换临时气泡。
-      _mobileChatController?.upsertFromPushPayload(data);
-      unawaited(() async {
-        // 先归位主会话（2026-12-12 根因修复）：点通知此前只切到 chat tab，
-        // 若用户上一次停在旁聊线程，主会话里的卡片不在视野中——表现为
-        // 「通知点进来没有卡，过一会切回去又出现」。归位后再对账。
-        final MobileChatController? chat = _mobileChatController;
-        if (chat != null) await chat.returnToMain();
-        await _drainPushedInbox();
-        _applyWidgetRoute("chat");
-        if (chat != null) await chat.syncPushedHistory();
-      }());
+      _queueNotificationOpen(payload: data);
     };
+    await LocalNotificationService.init(requestNotificationPermission: !_isMobile);
     try {
       await _store.init();
     } catch (e) {
@@ -1643,7 +1684,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // onConnected 不会再触发，这里回放一次"连上就该做"的补挂动作（各动作幂等：
     // 闹钟按服务端全量收敛、CDP 端点补报、推送登记按 actorId 去重）。
     if (_ws.isConnected) _onWsConnected();
-    _startMessagePolling();
+    _startInboxAndLiveness();
     // 控制面账号自注册：把当前登录身份（登录邮箱优先）补进管理后台的
     // 收件人列表，否则后台「全体用户」群发站内信时不会包含本机
     // （fire-and-forget；未登录时内部跳过，登录后由 _completeWebAuth 补注册）。
@@ -1794,6 +1835,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           // 断线时停掉持续定位定时器，避免离线期间的上报在重连后排队补发；
           // 重连后服务端会随 session.init 重新下发 tracking_config 再启动。
           _stopContinuousLocationTracking();
+          // 事件驱动断流：WS 断开期间启动 60s 兜底轮询校准站内信角标，
+          // 重连成功（ws_connected）立即停并做一次全量校准。
+          _startInboxFallbackPolling();
           if (_isAgentProcessing && ChatTurnController.instance.activeTraceId != null) {
             _disarmAgentReplyWatchdog();
             _handleAgentReplyTimeout();
@@ -1821,6 +1865,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           if (_failedUserMessageIds.isNotEmpty) {
             setState(_failedUserMessageIds.clear);
           }
+          // 事件通道恢复：停掉断线兜底轮询，并拉一次站内信快照，补齐断线
+          // 期间错过且服务端未补投的未读变化（校准，非轮询）。
+          _stopInboxFallbackPolling();
+          unawaited(_refreshInboxSnapshot());
         }
         if (type == "ws_auth_expired") {
           // 本机 access token 被服务端判废（换机登录顶号 / 记录被清）。
@@ -2111,6 +2159,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           final String visibleChunk = _enqueueAssistantChunk(messageId, chunk);
           if (visibleChunk.isEmpty) return;
           _appendChunkToMessageList(messageId, visibleChunk);
+          // 流式正文里的内嵌图一到即预热（2026-12-19）：行程成稿的景点实拍
+          // 是嵌在文字里的 markdown 图，提前落盘避免"文字到了图还在爬"。
+          warmIncomingTextMedia(visibleChunk);
           // v2：把 chunk 同步累加进 TurnState.streamBuffer（UI 改造后用作流式正文源）
           _turnState?.appendChunk(visibleChunk);
         }
@@ -2256,6 +2307,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           final String resolvedText = finalText.trim().isNotEmpty
               ? finalText
               : sanitizedBuffered;
+          // 收口正文的内嵌图（行程成稿的景点实拍）即预热（2026-12-19，
+          // 与手机端同口径）：正文一到就把图交给磁盘缓存后台通道，滚动到
+          // 那一段时直接命中；chunk 阶段已入队的 URL 内部去重跳过。
+          warmIncomingTextMedia(resolvedText);
           // 后台触达（2026-11-10）：用户发完消息切走，回复到达时应用内气泡
           // 不可见——系统通知弹横幅（类微信会话新消息）。正文为空的卡片轮
           // 不通知（无内容可弹）；回到前台即恢复应用内呈现，无重复打扰。
@@ -4584,11 +4639,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 判定有价值后才主动推送，不再提供前端陈列入口。RightPanelKind.messages
   /// 面板分支保留（代码路径仍可达性由服务端事件决定），仅撤 UI 触发点。
 
-  /// 站内信未读轮询（15s）：站内信角标数据源。MessageHub 聚合未读轮询已随
-  /// 「消息」工具撤除（2026-10-14），仅保留 InboxService 记账的未读数。
-  Future<void> _pollUnreadMessages() async {
-    // list 一次带回未读数 + 未读标题摘要（展开卡「未读消息」节），
-    // 替代 unreadCount（内部同样走 list，只是丢了标题）。
+  /// 站内信未读：全量快照校准（2026-12-19 改为事件驱动后的兜底/校准入口）。
+  ///
+  /// 只在以下时机调用：启动一次、WS 重连（补断线期间漏的事件）、回前台、
+  /// 点「知道了」置已读后、以及 WS 断开期间的 60s 兜底轮询。
+  /// list 一次带回未读数 + 未读标题摘要（灵动岛/角标用），替代原 15s 纯轮询。
+  Future<void> _refreshInboxSnapshot() async {
     final inboxResult = await _inboxApi.list(limit: 50);
     if (inboxResult.ok) {
       // 网络恢复的旁路信号：HTTP 能通说明链路已恢复，此时 WS 若还断着就
@@ -4598,40 +4654,63 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
     if (inboxResult.ok && mounted) {
       final InboxSnapshot? snapshot = inboxResult.value;
-      final int unread = snapshot?.unreadCount ?? 0;
-      setState(() => _inboxUnread = unread);
-      IslandRealFeeds.setInboxUnread(
-        unread,
-        unreadTitles: (snapshot?.messages ?? const <InboxMessageItem>[])
-            .where((InboxMessageItem m) => !m.read)
-            .map((InboxMessageItem m) => m.title)
-            .toList(),
+      _inboxState.applySnapshot(
+        snapshot?.messages ?? const <InboxMessageItem>[],
+        unreadCount: snapshot?.unreadCount ?? 0,
       );
+      _publishInboxState();
     }
   }
 
-  void _startMessagePolling() {
-    _stopMessagePolling();
-    _pollUnreadMessages();
-    _aliveTick = 1;
+  /// 把 [_inboxState] 镜像到侧栏角标 + 灵动岛。
+  void _publishInboxState() {
+    if (!mounted) return;
+    setState(() => _inboxUnread = _inboxState.unreadCount);
+    IslandRealFeeds.setInboxUnread(
+      _inboxState.unreadCount,
+      unreadTitles: _inboxState.unreadTitles,
+    );
+  }
+
+  void _startInboxAndLiveness() {
+    _stopInboxAndLiveness();
+    _refreshInboxSnapshot();
     unawaited(_touchAliveBeacon());
-    _messagePollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      _pollUnreadMessages();
-      _touchAliveBeacon();
+    _ensureKeepAliveHealthy();
+    // 60s 本地探活：只写存活信标 + 保活自检，不发任何网络请求。
+    _livenessTimer = Timer.periodic(const Duration(seconds: 60), (_) {
+      unawaited(_touchAliveBeacon());
       _ensureKeepAliveHealthy();
     });
+    // 事件驱动为主：WS 在线时完全靠推送更新角标；只有 WS 断开期间才轮询兜底。
+    if (!_ws.isConnected) _startInboxFallbackPolling();
+  }
+
+  /// WS 断开期间兜底轮询（60s）：覆盖「推送断了但 HTTP 还能通」的窗口；
+  /// WS 一恢复（或轮询发现自己已连上）立即停。
+  void _startInboxFallbackPolling() {
+    if (_inboxFallbackTimer != null) return;
+    _inboxFallbackTimer =
+        Timer.periodic(const Duration(seconds: 60), (_) {
+      if (_ws.isConnected) {
+        _stopInboxFallbackPolling();
+        return;
+      }
+      unawaited(_refreshInboxSnapshot());
+    });
+  }
+
+  void _stopInboxFallbackPolling() {
+    _inboxFallbackTimer?.cancel();
+    _inboxFallbackTimer = null;
   }
 
   /// 保活自愈（约 60s 一次）：前台服务被厂商 ROM 回收后，进程很快会再次被
   /// 冻结——Dart 心跳停摆、服务端按心跳超时踢链，用户看到的就是「用着用着
   /// 就断了/重连」。回前台 resumed 只会补一次，这里在应用存活期间也周期兜底；
   /// start 幂等（服务在跑就是空转），判断依据来自原生真实运行态。
-  int _keepAliveTick = 0;
-
   void _ensureKeepAliveHealthy() {
     if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return;
-    _keepAliveTick++;
-    if (_keepAliveTick % 4 != 0) return;
     unawaited(() async {
       try {
         if (await KeepAliveService.isRunning()) return;
@@ -4642,11 +4721,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }());
   }
 
-  /// 存活心跳落盘（60s 节流）：进程被冻结/杀死后，这个时间戳就停在最后一刻，
-  /// 下次启动读差值即可远程区分「崩溃」与「冻结」。
+  /// 存活心跳落盘（60s 一次，由本地探活定时器驱动）：进程被冻结/杀死后，
+  /// 这个时间戳就停在最后一刻，下次启动读差值即可远程区分「崩溃」与「冻结」。
   Future<void> _touchAliveBeacon() async {
-    _aliveTick++;
-    if (_aliveTick % 4 != 2) return; // 15s × 4 ≈ 60s 写一次
     await _writeAliveBeaconNow();
   }
 
@@ -4660,9 +4737,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
   }
 
-  void _stopMessagePolling() {
-    _messagePollTimer?.cancel();
-    _messagePollTimer = null;
+  void _stopInboxAndLiveness() {
+    _inboxFallbackTimer?.cancel();
+    _inboxFallbackTimer = null;
+    _livenessTimer?.cancel();
+    _livenessTimer = null;
   }
 
   /// 日程入口：不再弹出居中弹窗，而是与好友/消息/设备一致，从右侧滑出 split 双栏面板
@@ -4927,6 +5006,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         "assistant-task-${DateTime.now().microsecondsSinceEpoch}";
     final String finalText = _sanitizeAssistantVisibleText(
         payload["finalText"]?.toString() ?? "");
+    // 后台任务结果里的正文内嵌图同样即预热（2026-12-19）：任务面产出的
+    // 行程/图文结果与前台轮次共用同一套媒体缓存链路。
+    warmIncomingTextMedia(finalText);
     _dismissTaskReceiptForMessage(messageId);
     // 媒体卡片（2026-09-09）：照片/视频任务的后台执行结果随 done 携带结构化卡片，
     // 与前台轮次的 mediaCards 同构——没有它照片任务只剩文字描述。
@@ -5068,9 +5150,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       unawaited(_notifyServerDeleteTurn(
         anchorId,
         anchorIdx >= 0 ? _messages[anchorIdx].text : null,
+        messageIds: turnIds,
       ));
     } else {
-      unawaited(_notifyServerDeleteTurn(messageId, null));
+      unawaited(_notifyServerDeleteTurn(messageId, null,
+          messageIds: turnIds));
     }
 
     if (!mounted) return;
@@ -5098,8 +5182,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 而 `session_not_found` 才是异常，说明这次删除没落到服务端，需要查路由/会话 id。
   Future<void> _notifyServerDeleteTurn(
     String userMessageId,
-    String? userText,
-  ) async {
+    String? userText, {
+    List<String>? messageIds,
+  }) async {
     try {
       final http.Response res = await NbHttp
           .post(
@@ -5111,6 +5196,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             body: jsonEncode(<String, dynamic>{
               "sessionId": ApiConfig.effectiveActorId,
               "messageId": userMessageId,
+              if (messageIds != null && messageIds.isNotEmpty)
+                "messageIds": messageIds,
               if (userText != null && userText.trim().isNotEmpty)
                 "text": userText.trim(),
             }),
@@ -5265,7 +5352,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           if (deletedTurnIds.contains(m.messageId) ||
               (anchor != null && deletedTurnIds.contains(anchor)) ||
               (clearBefore > 0 &&
-                  m.timestamp.millisecondsSinceEpoch <= clearBefore)) {
+                  chatMessageTimelineKey(m) <= clearBefore)) {
             doomed.add(m.messageId);
           }
         }
@@ -5377,12 +5464,21 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 对这个前缀范围做（批次内新插入的分泡不算——同文/互为片段是刻意形态）。
       final int preexistingAssistantCount = localAssistants.length;
 
+      // 权威锚 id（非 hist- 兜底 id）只按 id 对齐：同一句话发过多次是不同轮，
+      // 按文本兜底会把新轮误判成已存在，它的回复永远不回填（2026-12-19 根修）。
+      bool isAuthoritativeAnchorId(String id) =>
+          id.isNotEmpty && !id.startsWith("hist-");
+
       bool turnExistsLocally(List<ChatMessage> turn) {
         final ChatMessage anchor = turn.first;
         if (anchor.role != "user") return false;
+        final String anchorId = anchor.messageId.trim();
         final String anchorText = anchor.text.trim();
-        if (localUserIds.contains(anchor.messageId)) return true;
-        if (localUserTexts.contains(anchorText)) return true;
+        if (anchorId.isNotEmpty && localUserIds.contains(anchorId)) return true;
+        if (isAuthoritativeAnchorId(anchorId)) return false;
+        if (anchorText.isNotEmpty && localUserTexts.contains(anchorText)) {
+          return true;
+        }
         // 纯图轮：本地气泡文案与服务端视觉占位文案不同，视为同一轮
         if (anchorText == "（见图）" && localUserTexts.contains("（见图）")) {
           return true;
@@ -5390,7 +5486,30 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         return false;
       }
 
-      bool assistantKnown(ChatMessage m) {
+      // 同一轮内已存在的本地助手消息（用于把包含关系去重限制在本轮）。
+      List<ChatMessage> localAssistantsOfTurn(ChatMessage anchor) {
+        int start = -1;
+        final String anchorId = anchor.messageId.trim();
+        if (anchorId.isNotEmpty) {
+          start = merged.indexWhere(
+            (m) => m.role == "user" && m.messageId == anchorId,
+          );
+        }
+        if (start < 0 && !isAuthoritativeAnchorId(anchorId)) {
+          start = merged.indexWhere(
+            (m) => m.role == "user" && m.text.trim() == anchor.text.trim(),
+          );
+        }
+        if (start < 0) return const <ChatMessage>[];
+        int end = merged.indexWhere((m) => m.role == "user", start + 1);
+        if (end < 0) end = merged.length;
+        return merged
+            .sublist(start, end)
+            .where((m) => m.role == "assistant" && m.text.trim().isNotEmpty)
+            .toList();
+      }
+
+      bool assistantKnown(ChatMessage m, {ChatMessage? anchor}) {
         final String text = m.text.trim();
         // 稳定 id 命中 = 同一条消息（2026-12-14 统一消息日志，主流口径）：
         // 历史下发的 `assistant-<用户消息 id>` 与直播流助手泡同 id，
@@ -5406,9 +5525,20 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         final bool fromBubbles = bubbleBackfillIds.contains(m.messageId);
         // 分泡回填消息跳过批量内精确文本去重：同文分泡是刻意形态，逐泡都要落。
         if (!fromBubbles && backfilledAssistantTexts.contains(text)) return true;
-        final Iterable<ChatMessage> dedupeScope = fromBubbles
+        Iterable<ChatMessage> dedupeScope = fromBubbles
             ? localAssistants.take(preexistingAssistantCount)
             : localAssistants;
+        // 包含关系去重只认同一轮：跨轮会把「同一句问两遍→同样的短回复」
+        // 第二条误判为重复吞掉（2026-12-19 根修）。
+        if (anchor != null) {
+          final List<ChatMessage> sameTurn =
+              localAssistantsOfTurn(anchor);
+          dedupeScope = isAuthoritativeAnchorId(anchor.messageId.trim())
+              ? sameTurn
+              : sameTurn.isNotEmpty
+                  ? sameTurn
+                  : dedupeScope;
+        }
         for (final ChatMessage local in dedupeScope) {
           final String lt = local.text.trim();
           // 包含关系去重：服务端合并正文 ↔ 本地分泡互为片段时视为同一条回复
@@ -5477,7 +5607,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       for (final List<ChatMessage> turn in turns) {
         if (turnExistsLocally(turn)) continue;
         for (final ChatMessage m in turn) {
-          if (m.role == "assistant" && assistantKnown(m)) {
+          if (m.role == "assistant" && assistantKnown(m, anchor: turn.first)) {
             if (upgradeSameIdAssistant(m)) mutated = true;
             if (upgradePartialAssistant(m)) mutated = true;
             continue;
@@ -5618,10 +5748,20 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
     };
     c.isAppBackgrounded = () => _appBackgrounded;
-    c.bumpInboxUnread = () {
+    c.onInboxPushedMessage =
+        (String messageId, String title, int? unreadCount) {
       if (!mounted) return;
-      setState(() => _inboxUnread += 1);
-      IslandRealFeeds.setInboxUnread(_inboxUnread);
+      _inboxState.applyPushedMessage(
+        messageId: messageId,
+        title: title,
+        unreadCount: unreadCount,
+      );
+      _publishInboxState();
+    };
+    c.onInboxRead = (List<String>? ids, int? unreadCount) {
+      if (!mounted) return;
+      _inboxState.applyRead(ids: ids, unreadCount: unreadCount);
+      _publishInboxState();
     };
     c.showInboxSnackBar = (String title, String body, String messageId) async {
       if (!mounted) return;
@@ -5634,10 +5774,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
               : SnackBarAction(
                   label: "知道了",
                   onPressed: () {
+                    // 本地先行扣减，快照校准防丢；服务端也会广播 inbox.read 给其余端。
+                    _inboxState.applyRead(ids: [messageId]);
+                    _publishInboxState();
                     unawaited(
                       _inboxApi
                           .markRead(ids: [messageId])
-                          .then((_) => _pollUnreadMessages()),
+                          .then((_) => _refreshInboxSnapshot()),
                     );
                   },
                 ),
@@ -6617,7 +6760,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 消掉红点，重启/重新登录又全部变回未读红点。
         final MobileChatController? existing = _mobileChatController;
         final MobileChatController chat =
-            existing ?? MobileChatController(historyStore: _store);
+            existing ??
+                MobileChatController(
+                  historyStore: _store,
+                  // 新注册账号无历史可等：空缓存直接放行显示空态；
+                  // 老账号重新登录（重装场景）本地为空要等首次服务端回填。
+                  awaitServerHistoryOnEmpty: !_freshAccountLogin,
+                );
         if (existing == null) {
           _mobileChatController = chat;
           _attachMobileBootGate(chat);
@@ -6722,19 +6871,96 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 2026-12-03 用户定调：主动内容一律先落对话流，点通知只把用户带回对话界面
   /// 看那条消息，不再拉取意图弹底部半屏页；进程被杀时原生透传队列会在进主壳时
   /// 写回对话，动作按钮就挂在气泡上。
+  /// 2026-12-17：与本地通知点开统一进同一条待处理队列（见
+  /// [_consumePendingNotificationOpen]），冷启动时纳入启动闸门。
   void _handlePushOpen(String intentId, String deliveryId) {
-    // 2026-12-09 用户定调：先取件落流再导航（点通知进来时消息必须在会话里）；
-    // 导航后强制一次 WAL 对账，覆盖原生队列为空（通知型推送/丢帧）的情况。
-    // 服务端深链已带 route=chat；旧服务端/参数丢失时这里兜一次。
-    unawaited(() async {
-      // 与 LocalNotificationService.onOpenChat 同口径：先把视图归位主会话，
-      // 避免停在旁聊线程时「点通知看不到那张卡」（2026-12-12）。
-      final MobileChatController? chat = _mobileChatController;
-      if (chat != null) await chat.returnToMain();
+    _queueNotificationOpen(intentId: intentId, deliveryId: deliveryId);
+  }
+
+  /// 点通知进入的唯一排队入口：本地通知载荷 / 厂商推送深链都先记下来。
+  /// 主壳与控制器已就绪（热启动）立即消费；尚未就绪（冷启动停在门禁或主壳
+  /// 还在建）则挂起，由 [_attachMobileBootGate] 在放行首屏前统一消费完。
+  void _queueNotificationOpen({
+    Map<String, dynamic>? payload,
+    String intentId = "",
+    String deliveryId = "",
+  }) {
+    if (payload != null) _pendingNotificationPayload = payload;
+    if (intentId.isNotEmpty || deliveryId.isNotEmpty) {
+      _pendingPushIntentId = intentId;
+      _pendingPushDeliveryId = deliveryId;
+    }
+    if (!_hasPendingNotificationOpen) return;
+    _kickNotificationOpen();
+  }
+
+  /// 驱动待处理通知请求的消费（幂等：已有消费在跑时不重复起）。
+  void _kickNotificationOpen() {
+    if (_notificationOpenWork != null) return;
+    if (!_hasPendingNotificationOpen) return;
+    final MobileChatController? chat = _mobileChatController;
+    if (chat == null) return; // 主壳未建：请求挂起，attach 后统一消费
+    final Future<void> work = _consumePendingNotificationOpen(chat);
+    _notificationOpenWork = work;
+    final Future<void> settled = work.then<void>(
+      (_) {},
+      onError: (Object e, StackTrace st) {
+        debugPrint("[notification-open] 消费失败: $e");
+      },
+    );
+    unawaited(settled.whenComplete(() {
+      if (identical(_notificationOpenWork, work)) _notificationOpenWork = null;
+      // 消费期间又有新的点按进来：接着消费
+      if (_hasPendingNotificationOpen) _kickNotificationOpen();
+    }));
+  }
+
+  /// 消费一轮全部待处理的通知打开请求（主会话归位 → 消息落流 → 切对话页 →
+  /// 权威内容对账 → 绘制帧落地）。返回时首屏内容已经具备上屏条件。
+  Future<void> _consumePendingNotificationOpen(MobileChatController chat) async {
+    while (_hasPendingNotificationOpen) {
+      if (!mounted || _mobileChatController != chat) return;
+      final Map<String, dynamic>? payload = _pendingNotificationPayload;
+      final String intentId = _pendingPushIntentId;
+      final String deliveryId = _pendingPushDeliveryId;
+      _pendingNotificationPayload = null;
+      _pendingPushIntentId = "";
+      _pendingPushDeliveryId = "";
+      if (payload != null) {
+        // 2026-12-09 R3「点开即见」：先用载荷本地幂等落一条临时气泡立即渲染。
+        chat.upsertFromPushPayload(payload);
+      }
+      // 先归位主会话（2026-12-12 根因修复）：点通知此前只切到 chat tab，
+      // 若用户上一次停在旁聊线程，主会话里的卡片不在视野中——表现为
+      // 「通知点进来没有卡，过一会切回去又出现」。
+      await chat.returnToMain();
+      if (!mounted || _mobileChatController != chat) return;
+      // 原生透传队列写穿（数据型推送的正文/卡片就在里面）。
       await _drainPushedInbox();
+      if (!mounted || _mobileChatController != chat) return;
+      // 服务端 WAL 对账：通知型推送 / 透传丢帧时这是内容的唯一来源。
+      // 冷启动值得为「进来就有内容」等一小段（有上限，超时不挡入场）；
+      // 热启动（已入场）不等待，后台补完原地替换。
+      if (_playBootAnimation && !_bootAnimDone) {
+        try {
+          await chat.syncPushedHistory().timeout(
+                const Duration(milliseconds: 2500),
+              );
+        } catch (_) {
+          // 网络失败不挡入场：已有本地历史/临时气泡先上屏，回前台会再对账
+        }
+        // 再次写穿：拉起进程时系统可能晚于首次取件才把透传投进原生队列。
+        await _drainPushedInbox();
+        if (!mounted || _mobileChatController != chat) return;
+      } else {
+        unawaited(chat.syncPushedHistory());
+      }
+      // 切到对话 tab，并等这一帧真正画出来（上面所有 setState 的数据）。
       _applyWidgetRoute("chat");
-      if (chat != null) await chat.syncPushedHistory();
-    }());
+      await _waitMainShellFirstFrames();
+      debugPrint("[notification-open] 已消费 intent=${intentId.isEmpty ? "-" : intentId} "
+          "delivery=${deliveryId.isEmpty ? "-" : deliveryId}");
+    }
   }
 
   /// 注册门禁页：与独立预览窗口同款深色整页（页面自带自绘标题栏与
@@ -6899,7 +7125,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                           inboxUnread: _inboxUnread,
                           onInboxUnreadChanged: (int unread) {
                             if (mounted) {
-                              setState(() => _inboxUnread = unread);
+                              _inboxState.applyUnreadCount(unread);
+                              setState(() => _inboxUnread = _inboxState.unreadCount);
                             }
                           },
                           onOpenSettings: _openSettings,
@@ -7225,14 +7452,56 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     await WidgetsBinding.instance.endOfFrame;
   }
 
-  /// 手机主壳控制器首次创建：把它本轮的本地历史恢复接入启动纯黑过渡闸门
-  /// （只等本地首屏，服务端回填不在闸门内）。
+  /// 手机主壳控制器首次创建：把它接入本轮启动闸门（2026-12-17 对齐主流：
+/// 「本地数据 + 点通知打开请求 + 真实绘制帧」三者齐了才放行黑层）。
+///
+/// 顺序：
+  ///   1. 本地历史恢复落地（[MobileChatController.bootPreloadReady]）；
+  ///   2. 原生中转队列首批取件（厂商推送点开/路由都在这条队列里）+ 通知插件
+  ///      初始化（本地通知冷启动的启动载荷在 init 里读出）——先知道是不是
+  ///      点通知进来的；
+  ///   3. 若为通知进入，把打开请求消费完（主会话归位 → 消息落流 → 切对话页
+  ///      → WAL 对账有上限地等一段）；
+  ///   4. 等上述数据写入后的真实绘制帧完成（连续两帧），黑层才允许淡出。
+  /// 任一步异常都放行（兜底由上层的 [_kBootPreloadMaxWait] 再把一道关）。
   void _attachMobileBootGate(MobileChatController chat) {
     final Completer<void> gate = _bootMobileHistoryGate ?? Completer<void>();
     _bootMobileHistoryGate = gate;
-    chat.bootPreloadReady.whenComplete(() {
+    unawaited(_runMobileBootGate(chat, gate));
+  }
+
+  Future<void> _runMobileBootGate(
+      MobileChatController chat, Completer<void> gate) async {
+    try {
+      // 1. 本地历史恢复（含失败降级）。
+      await chat.bootPreloadReady;
+      // 2. 等原生入口就绪：中转队列首批取件 + 通知插件初始化。
+      //    加短超时，避免某个平台通道异常把首屏拖到总兜底上限。
+      try {
+        await ShareIntakeService.instance.initialDrain
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      try {
+        await LocalNotificationService.initReady
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      // 3. 消费通知进入请求（冷启动时打开请求可能刚在步骤 2 入队；
+      //    消费期间又到的会由循环接着消费）。
+      _kickNotificationOpen();
+      while (_notificationOpenWork != null) {
+        final Future<void> work = _notificationOpenWork!;
+        try {
+          await work;
+        } catch (_) {}
+        _kickNotificationOpen();
+      }
+      // 4. 数据写入后的真实绘制帧：本地历史、通知气泡、目标 tab 都已布局。
+      await _waitMainShellFirstFrames();
+    } catch (e) {
+      debugPrint("[BootGate] mobile gate error: $e");
+    } finally {
       if (!gate.isCompleted) gate.complete();
-    });
+    }
   }
 
   /// 拉取当前账号头像（非关键链路：失败静默，各展示位回退缺省球）。
@@ -7290,18 +7559,29 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 账号级配置随账号走，模型接入可事后在设置页补配。
   Future<void> _completeWebAuth(String email, {bool freshCreated = false}) async {
     final String mail = email.trim();
-    await AccountSessionStore.instance.save(mail);
+    // 手机端登录成功即刻进入黑层过渡（2026-12-18 用户要求：黑层必须在点击
+    // 登录之后马上出现，不能先闪回登录页）：save 内部先同步写入内存登录态
+    // 再异步落盘（_write 自身吞异常、不抛），文件 IO 不挡切主壳这一帧。
+    // 桌面端维持原语义：落盘完成后才放行门禁。
+    final Future<void> sessionSave = AccountSessionStore.instance.save(mail);
+    if (_isMobile) {
+      unawaited(sessionSave);
+    } else {
+      await sessionSave;
+    }
     ApiConfig.runtimeUserId = _resolveLocalIdentity(mail);
     // 账号读写都在鉴权链路里：身份一确定就重绑连接（登录/切换/回连共用此路）。
     WsChatService.shared.ensureIdentityAnnounced();
     unawaited(ControlPlaneAccount.ensureRegistered());
     if (!mounted) return;
-    // 手机端登录/注册成功直接进主壳，不再压纯黑过渡（2026-12-16）：主壳
-    // 首屏所需的账号无关设施（本地 store 已 init、ASR 模型资源、头像存储、
-    // 兜底形象图缓存、WebView 内核/地图预热）已在登录页停留期后台预热完；
-    // 主壳首帧直接进来，本地历史毫秒级落屏（未读完先留白不闪问候），
-    // 服务端回填/头像/素材对账同时后台静默刷新。桌面端维持原闸门+过渡。
-    final bool playBlack = !_isMobile && !freshCreated;
+    // 手机端登录/注册成功同样压纯黑过渡（2026-12-18 与已登录冷启动统一）：
+  // 此前手机端登录不压黑层，点击登录后主壳直接露出，当时本地历史还没来得及
+  // 恢复、重装场景还要等首次服务端回填，表现为「主界面内容没渲染出来/过一会
+  // 才跳出来」。现在登录成功与冷启动走同一道闸门（[ _attachMobileBootGate ]：
+  // 本地历史 / 空缓存首次回填 + 通知进入请求 + 真实绘制帧），黑层撤掉时
+  // 首屏内容已经就绪。桌面端维持原闸门+过渡（新建账号由首启向导把关）。
+  final bool playBlack = _isMobile || !freshCreated;
+    _freshAccountLogin = freshCreated;
     final Completer<void> avatarGate = Completer<void>();
     final Completer<void> historyGate = Completer<void>();
     final Completer<void> avatarSyncGate = Completer<void>();
@@ -7311,7 +7591,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     _bootAvatarSyncGate = avatarSyncGate;
     _bootMobileHistoryGate = mobileHistoryGate;
     if (_isMobile) {
-      // 手机端首屏只等主壳本地历史恢复（mobileHistoryGate）；服务端回填、
+      // 手机端首屏等主壳本地历史恢复（mobileHistoryGate，由 _attachMobileBootGate
+      // 在历史 + 通知进入请求 + 真实绘制帧都完成后放行）；服务端回填、
       // 头像拉取、头像素材对账全是网络预加载，进主壳后后台跑，黑层不等。
       avatarGate.complete();
       historyGate.complete();
@@ -7455,6 +7736,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 手机主壳的对话控制器随主壳一起 dispose（MobileHomePageState.dispose），
     // 这里只断引用：分享队列留在原生，重新登录、新控制器接上后再取。
     _mobileChatController = null;
+    // 上个账号的点通知请求作废，绝不落到下一个登录账号的会话里。
+    _pendingNotificationPayload = null;
+    _pendingPushIntentId = "";
+    _pendingPushDeliveryId = "";
+    _notificationOpenWork = null;
+    _freshAccountLogin = false;
     // 主壳随账号重建，去重闸记的那个 tab 也要作废：否则新壳停在对话 tab、
     // 而闸还以为「已经在目标页」，第一条小组件点按会被吞掉。
     _widgetNavGate.reset();

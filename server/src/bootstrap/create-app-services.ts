@@ -365,6 +365,7 @@ import { registerBrainTools, BRAIN_TOOLS } from "../tools/brain-tools.js";
 import { registerMemoryRecallTools, MEMORY_RECALL_CHAT_TOOLS } from "../tools/memory-recall-tools.js";
 import { MEMORY_INVALIDATION_CHAT_TOOLS } from "../tools/memory-invalidation-tools.js";
 import { configureMemoryConsolidation } from "../services/memory-consolidation-service.js";
+import { configureMemoryWriteService, createMemoryWriteService } from "../services/memory-write-service.js";
 import { registerBrowserTools } from "../tools/browser-tools.js";
 import { BrowserSessionService } from "../services/browser-session-service.js";
 import { registerSkillManageTools } from "../tools/skill-manage-tools.js";
@@ -5080,6 +5081,19 @@ export async function createAppServices(
         const userProfileAggregator = createUserProfileAggregator();
         userProfileAggregatorRef.current = userProfileAggregator;
         brainCenter.registerUserProfileAggregator(userProfileAggregator);
+        // 画像候选统一进入持久化 MemoryWriteService。聚合器只作为确定性落位
+        // 适配器存在，实时抽取和夜间批处理不再各自编排写入。
+        const memoryWriteService = createMemoryWriteService({
+          applyProfileCandidate: async (candidate) => {
+            if (!candidate.profileOp) return { success: false };
+            const success = await userProfileAggregator.applyProfileOpsFromUnified(
+              candidate.actorId,
+              [candidate.profileOp],
+            );
+            return { success };
+          },
+        });
+        configureMemoryWriteService(memoryWriteService);
         // 2026-10-21 抽取链路合并：画像增量与记忆/事实走同一次统一抽取调用。
         // ingest 侧读取当前画像快照并入 prompt，产物 profileOps 经写入钩子回到这里
         // 确定性落位——不再单独为画像跑一次 LLM。
@@ -5093,11 +5107,29 @@ export async function createAppServices(
         );
         agenticMemoryRuntime?.ingest.addWriteHook((event) => {
           if (!event.profileOps || event.profileOps.length === 0) return;
-          void userProfileAggregator
-            .applyProfileOpsFromUnified(event.actorId, event.profileOps)
-            .catch(() => {
-              /* 画像落位失败静默：不影响记忆主链路，深度合成兜底 */
-            });
+          const sourceId = event.record?.sourceEventId ?? event.sourceId;
+          void (async () => {
+            const evidence = [{
+              sourceId,
+              // 统一抽取的 op.metadata.evidence 承载真实用户引文；这里的
+              // fallback 只提供来源句柄，避免把生成摘要伪装成用户原话。
+              quote: event.sourceId,
+              observedAt: event.record?.createdAt ?? new Date().toISOString(),
+              // hook 事件只带来源记录，不保证包含用户原句；没有
+              // op.metadata.evidence 时，候选应被证据闸门拒绝。
+              sourceType: "observation" as const,
+            }];
+            const candidates = memoryWriteService.convertFromUnifiedExtraction(
+              event.actorId,
+              { profileOps: event.profileOps },
+              evidence,
+            );
+            await memoryWriteService.submitCandidates(candidates);
+            await memoryWriteService.processCandidateQueue(event.actorId);
+          })().catch((err) => {
+            // 候选已经先持久化；本轮处理失败由下一次消费或运维重试接管。
+            console.warn("[memory-write] 画像候选已入队但本轮未完成:", err);
+          });
         });
         // 存量画像净噪（2026-10-20）：启动时一次性扫 data/user_profiles/*/USER_PROFILE.md，
         // 用确定性规则清掉历史坏行（疑问句/对助手的 meta 观察/临时行程/行为频率/

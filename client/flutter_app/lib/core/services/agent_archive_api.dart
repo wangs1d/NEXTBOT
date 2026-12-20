@@ -13,6 +13,7 @@ import "profile_manage_api.dart";
 class AgentArchiveEntry {
   const AgentArchiveEntry({
     required this.id,
+    this.claimId = "",
     required this.text,
     this.label = "",
     this.section = "",
@@ -26,6 +27,9 @@ class AgentArchiveEntry {
 
   /// 稳定标识。
   final String id;
+
+  /// Stable profile claim handle. Other archive kinds use [id] directly.
+  final String claimId;
 
   /// 标签（人设 = 键名；画像 = 分区标题；记忆为空串）。
   final String label;
@@ -347,7 +351,8 @@ class AgentArchiveApi {
       final List<AgentArchiveEntry> entries = <AgentArchiveEntry>[
         for (final ProfileLineData l in s.realLines)
           AgentArchiveEntry(
-            id: l.text,
+            id: l.claimId.isNotEmpty ? l.claimId : l.text,
+            claimId: l.claimId,
             label: "",
             text: l.text,
             section: s.key,
@@ -425,12 +430,14 @@ class AgentArchiveApi {
     required String section,
     String? line,
     String? match,
+    String? claimId,
   }) async {
     final String? markdown = await ProfileManageApi().mutateLine(
       op: op,
       section: section,
       line: line,
       match: match,
+      claimId: claimId,
     );
     return markdown != null;
   }

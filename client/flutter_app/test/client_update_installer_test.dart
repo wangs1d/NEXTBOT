@@ -2,7 +2,6 @@
 // mock http）、断点续传、安卓差量合成，以及静默安装 cmd 脚本的关键内容。
 // UI 层不在此测。
 import "dart:async";
-import "dart:convert";
 import "dart:io";
 import "dart:typed_data";
 
@@ -13,29 +12,9 @@ import "package:http/testing.dart" as http;
 import "package:package_info_plus/package_info_plus.dart";
 
 import "package:nextbot/core/services/android_apk_installer.dart";
-import "package:nextbot/core/services/apk_delta_patcher.dart";
+import "package:nextbot/core/services/apk_blockmap_patcher.dart";
 import "package:nextbot/core/services/client_update_checker.dart";
 import "package:nextbot/core/services/client_update_installer.dart";
-
-/// 最小可用补丁：整段目标都当字面量（COPY/ADD 组合逻辑由 patcher 单测覆盖）
-Uint8List _wholeAddPatch(int baseSize, List<int> target) {
-  final Uint8List header = utf8.encode(jsonEncode(<String, Object>{
-    "baseSize": baseSize,
-    "targetSize": target.length,
-    "targetSha256": sha256.convert(target).toString(),
-    "blockSize": 4096,
-  }));
-  final BytesBuilder out = BytesBuilder();
-  out.add(ascii.encode(ApkDeltaPatcher.magic));
-  final ByteData len = ByteData(4)..setUint32(0, header.length, Endian.little);
-  out.add(len.buffer.asUint8List());
-  out.add(header);
-  out.add(<int>[0]);
-  final ByteData addLen = ByteData(4)..setUint32(0, target.length, Endian.little);
-  out.add(addLen.buffer.asUint8List());
-  out.add(target);
-  return out.toBytes();
-}
 
 void main() {
   late Directory storageDir;
@@ -228,236 +207,6 @@ void main() {
     );
   });
 
-  test("差量：有基线 + 对应补丁 → 只下补丁并在本地合成新包", () async {
-    debugForceAndroidDelta = true;
-    addTearDown(() => debugForceAndroidDelta = false);
-    PackageInfo.setMockInitialValues(
-      appName: "nextbot",
-      packageName: "top.nextbot",
-      version: "0.2.5",
-      buildNumber: "15",
-      buildSignature: "",
-    );
-    final List<int> base = List<int>.generate(4096, (int i) => i % 256);
-    final List<int> target =
-        List<int>.generate(4096, (int i) => (i * 7) % 256);
-    File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.5.apk")
-        .writeAsBytesSync(base);
-    final Uint8List patch = _wholeAddPatch(base.length, target);
-    const String patchUrl = "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch";
-    final List<String> requested = <String>[];
-    final ClientUpdateFlowController c = ClientUpdateFlowController(
-      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
-      version: "0.2.6",
-      httpClient: http.MockClient.streaming(
-        (http.BaseRequest request, http.ByteStream _) async {
-          requested.add(request.url.toString());
-          return http.StreamedResponse(
-            Stream<List<int>>.fromIterable(<List<int>>[patch]),
-            200,
-            contentLength: patch.length,
-          );
-        },
-      ),
-      storageDir: storageDir,
-      patches: <String, ClientDeltaPatch>{
-        "0.2.5": ClientDeltaPatch(
-          url: patchUrl,
-          size: patch.length,
-          sha256: sha256.convert(patch).toString(),
-          baseSize: base.length,
-        ),
-      },
-      fullSha256: sha256.convert(target).toString(),
-    );
-    addTearDown(c.dispose);
-
-    await c.begin();
-
-    expect(c.phase, ClientUpdatePhase.downloaded);
-    // 只请求了补丁，没有拉全量包
-    expect(requested, <String>[patchUrl]);
-    final File out =
-        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk");
-    expect(out.existsSync(), isTrue);
-    expect(out.readAsBytesSync(), target);
-  });
-
-  test("差量：基线不存在 → 回落全量包", () async {
-    debugForceAndroidDelta = true;
-    addTearDown(() => debugForceAndroidDelta = false);
-    PackageInfo.setMockInitialValues(
-      appName: "nextbot",
-      packageName: "top.nextbot",
-      version: "0.2.5",
-      buildNumber: "15",
-      buildSignature: "",
-    );
-    final List<int> full = List<int>.generate(16, (int i) => i);
-    final List<String> requested = <String>[];
-    final ClientUpdateFlowController c = ClientUpdateFlowController(
-      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
-      version: "0.2.6",
-      httpClient: http.MockClient.streaming(
-        (http.BaseRequest request, http.ByteStream _) async {
-          requested.add("${request.method} ${request.url}");
-          if (request.method == "HEAD") {
-            return http.StreamedResponse(
-              const Stream<List<int>>.empty(),
-              200,
-              headers: <String, String>{"content-length": "${full.length}"},
-            );
-          }
-          return http.StreamedResponse(
-            Stream<List<int>>.fromIterable(<List<int>>[full]),
-            200,
-            contentLength: full.length,
-          );
-        },
-      ),
-      storageDir: storageDir,
-      patches: const <String, ClientDeltaPatch>{
-        "0.2.5": ClientDeltaPatch(
-          url: "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch",
-          size: 1,
-          sha256: "deadbeef",
-        ),
-      },
-    );
-    addTearDown(c.dispose);
-
-    await c.begin();
-
-    expect(c.phase, ClientUpdatePhase.downloaded);
-    expect(requested.last, "GET http://ecs.example.com/downloads/NEXTBOT.apk");
-    expect(
-      File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk")
-          .readAsBytesSync(),
-      full,
-    );
-  });
-
-  test("差量：无留存基线 → 用已安装包本体当基线合成", () async {
-    debugForceAndroidDelta = true;
-    addTearDown(() => debugForceAndroidDelta = false);
-    // 手动安装/直装用户：update/ 目录没有上一版留存文件，但系统里有已安装包本体
-    final File installedApk = File(
-      "${storageDir.path}${Platform.pathSeparator}installed-base.apk",
-    );
-    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
-    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
-    PackageInfo.setMockInitialValues(
-      appName: "nextbot",
-      packageName: "top.nextbot",
-      version: "0.2.5",
-      buildNumber: "15",
-      buildSignature: "",
-    );
-    final List<int> base = List<int>.generate(4096, (int i) => i % 256);
-    installedApk.writeAsBytesSync(base);
-    final List<int> target =
-        List<int>.generate(4096, (int i) => (i * 7) % 256);
-    final Uint8List patch = _wholeAddPatch(base.length, target);
-    const String patchUrl = "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch";
-    final List<String> requested = <String>[];
-    final ClientUpdateFlowController c = ClientUpdateFlowController(
-      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
-      version: "0.2.6",
-      httpClient: http.MockClient.streaming(
-        (http.BaseRequest request, http.ByteStream _) async {
-          requested.add(request.url.toString());
-          return http.StreamedResponse(
-            Stream<List<int>>.fromIterable(<List<int>>[patch]),
-            200,
-            contentLength: patch.length,
-          );
-        },
-      ),
-      storageDir: storageDir,
-      patches: <String, ClientDeltaPatch>{
-        "0.2.5": ClientDeltaPatch(
-          url: patchUrl,
-          size: patch.length,
-          sha256: sha256.convert(patch).toString(),
-          baseSize: base.length,
-        ),
-      },
-      fullSha256: sha256.convert(target).toString(),
-    );
-    addTearDown(c.dispose);
-
-    await c.begin();
-
-    expect(c.phase, ClientUpdatePhase.downloaded);
-    // 只请求了补丁，没有拉全量包
-    expect(requested, <String>[patchUrl]);
-    final File out =
-        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk");
-    expect(out.existsSync(), isTrue);
-    expect(out.readAsBytesSync(), target);
-  });
-
-  test("差量：已安装包本体大小与补丁基线不符 → 回落全量", () async {
-    debugForceAndroidDelta = true;
-    addTearDown(() => debugForceAndroidDelta = false);
-    final File installedApk = File(
-      "${storageDir.path}${Platform.pathSeparator}installed-base-mismatch.apk",
-    );
-    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
-    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
-    installedApk.writeAsBytesSync(<int>[1, 2, 3]); // 与 baseSize 对不上
-    PackageInfo.setMockInitialValues(
-      appName: "nextbot",
-      packageName: "top.nextbot",
-      version: "0.2.5",
-      buildNumber: "15",
-      buildSignature: "",
-    );
-    final List<int> full = List<int>.generate(16, (int i) => i);
-    final List<String> requested = <String>[];
-    final ClientUpdateFlowController c = ClientUpdateFlowController(
-      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
-      version: "0.2.6",
-      httpClient: http.MockClient.streaming(
-        (http.BaseRequest request, http.ByteStream _) async {
-          requested.add("${request.method} ${request.url}");
-          if (request.method == "HEAD") {
-            return http.StreamedResponse(
-              const Stream<List<int>>.empty(),
-              200,
-              headers: <String, String>{"content-length": "${full.length}"},
-            );
-          }
-          return http.StreamedResponse(
-            Stream<List<int>>.fromIterable(<List<int>>[full]),
-            200,
-            contentLength: full.length,
-          );
-        },
-      ),
-      storageDir: storageDir,
-      patches: const <String, ClientDeltaPatch>{
-        "0.2.5": ClientDeltaPatch(
-          url: "http://ecs.example.com/downloads/0.2.5-to-0.2.6.patch",
-          size: 1,
-          sha256: "deadbeef",
-          baseSize: 4096,
-        ),
-      },
-    );
-    addTearDown(c.dispose);
-
-    await c.begin();
-
-    expect(c.phase, ClientUpdatePhase.downloaded);
-    expect(requested.last, "GET http://ecs.example.com/downloads/NEXTBOT.apk");
-    expect(
-      File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.6.apk")
-          .readAsBytesSync(),
-      full,
-    );
-  });
-
   test("非 exe 直链时文件名回落为 Nextbot-Setup-<版本>.exe", () async {
     final ClientUpdateFlowController c = buildController(
       client: mockServer(chunks: <List<int>>[<int>[1]]),
@@ -525,5 +274,558 @@ void main() {
     // detached 无控制台：必须用 ping 做延时，timeout 会立即失败导致空转
     expect(s, contains("ping -n 2 127.0.0.1"));
     expect(s, isNot(contains("timeout ")));
+  });
+
+  // ── 块级差分（blockmap）：任意旧版直达最新 ──
+
+  Uint8List buildBlockmapBytes(List<int> target) =>
+      ApkBlockmapPatcher.buildBlockmapBytes(Uint8List.fromList(target));
+
+  Uint8List blockPattern(int blocks, int seed) => Uint8List.fromList(
+        List<int>.generate(
+          blocks * 4096,
+          (int i) => (i % 4096 ~/ 7 + seed + i ~/ 4096 * 13) % 251,
+        ),
+      );
+
+  /// 支持 Range 的 mock 文件服务：同一 host 下按 path 提供 blockmap / 目标 APK
+  http.MockClient rangeServer({
+    required String blockmapPath,
+    required List<int> blockmapBytes,
+    required String apkPath,
+    required List<int> target,
+    List<String>? log,
+    bool ignoreRange = false,
+    bool corruptRange = false,
+    bool apkFails = false,
+  }) {
+    return http.MockClient.streaming(
+      (http.BaseRequest request, http.ByteStream _) async {
+        final String path = request.url.path;
+        final String range = request.headers["range"] ?? "";
+        log?.add(range.isEmpty ? "GET $path" : "GET $path [$range]");
+        if (request.method == "HEAD") {
+          return http.StreamedResponse(
+            const Stream<List<int>>.empty(),
+            200,
+            headers: <String, String>{"content-length": "${target.length}"},
+          );
+        }
+        if (path == blockmapPath) {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[blockmapBytes]),
+            200,
+            contentLength: blockmapBytes.length,
+          );
+        }
+        if (path == apkPath) {
+          if (apkFails) {
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              500,
+            );
+          }
+          if (range.isEmpty) {
+            return http.StreamedResponse(
+              Stream<List<int>>.fromIterable(<List<int>>[target]),
+              200,
+              contentLength: target.length,
+            );
+          }
+          if (ignoreRange) {
+            return http.StreamedResponse(
+              Stream<List<int>>.fromIterable(<List<int>>[target]),
+              200,
+              contentLength: target.length,
+            );
+          }
+          final RegExpMatch? m =
+              RegExp(r"bytes=(\d+)-(\d+)").firstMatch(range);
+          final int start = int.parse(m!.group(1)!);
+          final int end = int.parse(m.group(2)!);
+          List<int> slice = target.sublist(start, end + 1);
+          if (corruptRange) {
+            slice = List<int>.from(slice)..[0] = (slice[0] + 1) % 256;
+          }
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[slice]),
+            206,
+            headers: <String, String>{
+              "content-range": "bytes $start-$end/${target.length}",
+              "content-length": "${slice.length}",
+            },
+          );
+        }
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      },
+    );
+  }
+
+  test("块级差分：任意旧版直达最新，只下 blockmap + 缺失 Range，合成逐字节一致", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    // 旧版装的是 0.2.1，目标 0.2.9——差距任意大也不依赖版本号
+    final Uint8List base = blockPattern(64, 5);
+    final List<int> target = List<int>.from(base);
+    // 改坏第 20、第 40 块（两段缺失中间隔 76KB <= 128KB，合并为一个 Range）
+    final Uint8List changed = blockPattern(1, 9);
+    target.setRange(20 * 4096, 21 * 4096, changed);
+    target.setRange(40 * 4096, 41 * 4096, changed);
+    final File installedApk =
+        File("${storageDir.path}${Platform.pathSeparator}installed-base.apk")
+          ..writeAsBytesSync(base);
+    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
+    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.1",
+      buildNumber: "10",
+      buildSignature: "",
+    );
+    final Uint8List blockmapBytes = buildBlockmapBytes(target);
+    final List<String> log = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.9",
+      httpClient: rangeServer(
+        blockmapPath: "/downloads/bm.blockmap",
+        blockmapBytes: blockmapBytes,
+        apkPath: "/downloads/NEXTBOT.apk",
+        target: target,
+        log: log,
+      ),
+      storageDir: storageDir,
+      blockmap: ClientBlockmap(
+        url: "http://ecs.example.com/downloads/bm.blockmap",
+        size: blockmapBytes.length,
+        sha256: sha256.convert(blockmapBytes).toString(),
+      ),
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    final File out =
+        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.9.apk");
+    expect(out.existsSync(), isTrue);
+    expect(out.readAsBytesSync(), target);
+    // 请求顺序：blockmap 先下；APK 只发过带 Range 的缺失段，没有整包 GET
+    expect(log.first, "GET /downloads/bm.blockmap");
+    final List<String> apkReqs =
+        log.where((String l) => l.contains("/downloads/NEXTBOT.apk")).toList();
+    expect(apkReqs.length, 1, reason: "两处小缺失被合并为 1 次 Range 请求");
+    expect(apkReqs.every((String l) => l.contains("[bytes=")), isTrue);
+    // blockmap 临时文件已清理；合成的目标是唯一保留的安装包
+    expect(
+      storageDir.listSync().any((FileSystemEntity e) =>
+          e.path.endsWith(".blockmap") || e.path.endsWith(".part")),
+      isFalse,
+    );
+  });
+
+  test("块级差分：已安装包路径拿不到时，用更新目录留存的旧版 APK 当基线", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    AndroidApkInstaller.debugInstalledApkPath = null;
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.4",
+      buildNumber: "14",
+      buildSignature: "",
+    );
+    final Uint8List base = blockPattern(64, 3);
+    final List<int> target = List<int>.from(base);
+    target.setRange(0, 4096, blockPattern(1, 21));
+    File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.4.apk")
+        .writeAsBytesSync(base);
+    final Uint8List blockmapBytes = buildBlockmapBytes(target);
+    final List<String> log = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.9",
+      httpClient: rangeServer(
+        blockmapPath: "/downloads/bm.blockmap",
+        blockmapBytes: blockmapBytes,
+        apkPath: "/downloads/NEXTBOT.apk",
+        target: target,
+        log: log,
+      ),
+      storageDir: storageDir,
+      blockmap: ClientBlockmap(
+        url: "http://ecs.example.com/downloads/bm.blockmap",
+        size: blockmapBytes.length,
+        sha256: sha256.convert(blockmapBytes).toString(),
+      ),
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    final File out =
+        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.9.apk");
+    expect(out.readAsBytesSync(), target);
+    expect(
+      log.where((String l) => l.contains("[bytes=")).length,
+      1,
+      reason: "只有首块缺失 → 1 次 Range",
+    );
+  });
+
+  test("块级差分：没有任何旧包可用 → 回落全量下载", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    AndroidApkInstaller.debugInstalledApkPath = null;
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.1",
+      buildNumber: "10",
+      buildSignature: "",
+    );
+    final List<int> target = List<int>.filled(32, 7);
+    final Uint8List blockmapBytes = buildBlockmapBytes(target);
+    final List<String> log = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.9",
+      httpClient: rangeServer(
+        blockmapPath: "/downloads/bm.blockmap",
+        blockmapBytes: blockmapBytes,
+        apkPath: "/downloads/NEXTBOT.apk",
+        target: target,
+        log: log,
+      ),
+      storageDir: storageDir,
+      blockmap: ClientBlockmap(
+        url: "http://ecs.example.com/downloads/bm.blockmap",
+        size: blockmapBytes.length,
+        sha256: sha256.convert(blockmapBytes).toString(),
+      ),
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(log, contains("GET /downloads/NEXTBOT.apk"));
+    expect(
+      File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.9.apk")
+          .readAsBytesSync(),
+      target,
+    );
+  });
+
+  test("块级差分：Range 返回内容损坏 → 整包 sha 校验失败 → 回落全量成功", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    final Uint8List base = blockPattern(64, 5);
+    final List<int> target = List<int>.from(base);
+    // 换一块与旧包任何块都不相同的内容，确保真的走 Range 下载
+    target.setRange(
+      16 * 4096,
+      17 * 4096,
+      Uint8List.fromList(
+        List<int>.generate(4096, (int i) => (i * 5 + 99) % 251),
+      ),
+    );
+    final File installedApk =
+        File("${storageDir.path}${Platform.pathSeparator}installed-base.apk")
+          ..writeAsBytesSync(base);
+    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
+    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.1",
+      buildNumber: "10",
+      buildSignature: "",
+    );
+    final Uint8List blockmapBytes = buildBlockmapBytes(target);
+    final List<String> log = <String>[];
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.9",
+      httpClient: rangeServer(
+        blockmapPath: "/downloads/bm.blockmap",
+        blockmapBytes: blockmapBytes,
+        apkPath: "/downloads/NEXTBOT.apk",
+        target: target,
+        log: log,
+        corruptRange: true,
+      ),
+      storageDir: storageDir,
+      blockmap: ClientBlockmap(
+        url: "http://ecs.example.com/downloads/bm.blockmap",
+        size: blockmapBytes.length,
+        sha256: sha256.convert(blockmapBytes).toString(),
+      ),
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    // 先走了 Range（被改坏），校验失败后回落整包 GET 并成功
+    expect(
+      log.where((String l) => l.contains("[bytes=")).isNotEmpty,
+      isTrue,
+    );
+    expect(log.last, "GET /downloads/NEXTBOT.apk");
+    expect(
+      File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.9.apk")
+          .readAsBytesSync(),
+      target,
+    );
+  });
+
+  test("块级差分：并发分段下载 + 复用上次留下的完整分段，进度/顺序正确", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    addTearDown(() {
+      debugBlockmapChunkBytes = kBlockmapChunkBytes;
+      debugBlockmapParallelism = kBlockmapParallelism;
+    });
+    debugBlockmapChunkBytes = 8192;
+    debugBlockmapParallelism = 4;
+    final Uint8List base = blockPattern(64, 7);
+    final List<int> target = List<int>.from(base);
+    final Uint8List changed = Uint8List.fromList(
+      List<int>.generate(4096, (int i) => (i * 7 + 31) % 251),
+    );
+    // 块 20 与块 40 变更；中间命中块 <= 128KB 合并成一个大下载段
+    target.setRange(20 * 4096, 21 * 4096, changed);
+    target.setRange(40 * 4096, 41 * 4096, changed);
+    final File installedApk =
+        File("${storageDir.path}${Platform.pathSeparator}installed-base.apk")
+          ..writeAsBytesSync(base);
+    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
+    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.1",
+      buildNumber: "10",
+      buildSignature: "",
+    );
+    final Uint8List blockmapBytes = buildBlockmapBytes(target);
+    final String blockmapSha = sha256.convert(blockmapBytes).toString();
+    // 先用规划器解析出真实的下载操作，按时长切出分段清单
+    final File bmTmp = File(
+        "${storageDir.path}${Platform.pathSeparator}_plan.blockmap")
+      ..writeAsBytesSync(blockmapBytes);
+    final BlockmapPlan plan = await ApkBlockmapPatcher.plan(
+      base: installedApk,
+      blockmap: bmTmp,
+      expectedSha256: sha256.convert(target).toString(),
+    );
+    bmTmp.deleteSync();
+    final List<BlockmapOp> downloadOps =
+        plan.ops.where((BlockmapOp op) => !op.copy).toList();
+    int totalParts = 0;
+    for (final BlockmapOp op in downloadOps) {
+      totalParts += (op.length + 8191) ~/ 8192; // 8192 字节分段数
+    }
+    final int expectedDownload = plan.downloadBytes;
+    expect(totalParts, greaterThanOrEqualTo(5));
+    // 模拟上次被杀死：首个下载分段的第一个 8192 分段已完整落盘
+    final BlockmapOp firstOp = downloadOps.first;
+    final int firstOffset = firstOp.offset;
+    final int firstLen = firstOp.length < 8192 ? firstOp.length : 8192;
+    final String partPrefix = "NEXTBOT-0.2.9.apk.${blockmapSha.substring(0, 8)}.part-";
+    final String firstPart =
+        "${storageDir.path}${Platform.pathSeparator}$partPrefix$firstOffset-$firstLen";
+    File(firstPart)
+        .writeAsBytesSync(target.sublist(firstOffset, firstOffset + firstLen));
+
+    final List<String> log = <String>[];
+    int inFlight = 0;
+    int maxInFlight = 0;
+    final http.Client client = http.MockClient.streaming(
+      (http.BaseRequest request, http.ByteStream _) async {
+        final String path = request.url.path;
+        final String range = request.headers["range"] ?? "";
+        log.add(range.isEmpty ? "GET $path" : "GET $path [$range]");
+        if (path == "/downloads/bm.blockmap") {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[blockmapBytes]),
+            200,
+            contentLength: blockmapBytes.length,
+          );
+        }
+        if (path == "/downloads/NEXTBOT.apk" && range.isNotEmpty) {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          inFlight -= 1;
+          final RegExpMatch m =
+              RegExp(r"bytes=(\d+)-(\d+)").firstMatch(range)!;
+          final int start = int.parse(m.group(1)!);
+          final int end = int.parse(m.group(2)!);
+          final List<int> slice = target.sublist(start, end + 1);
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[slice]),
+            206,
+            headers: <String, String>{
+              "content-range": "bytes $start-$end/${target.length}",
+              "content-length": "${slice.length}",
+            },
+          );
+        }
+        if (path == "/downloads/NEXTBOT.apk") {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[target]),
+            200,
+            contentLength: target.length,
+          );
+        }
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      },
+    );
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.9",
+      httpClient: client,
+      storageDir: storageDir,
+      blockmap: ClientBlockmap(
+        url: "http://ecs.example.com/downloads/bm.blockmap",
+        size: blockmapBytes.length,
+        sha256: blockmapSha,
+      ),
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded, reason: "更新失败: ${c.error}");
+    expect(c.total, expectedDownload);
+    expect(c.received, expectedDownload);
+    expect(c.progress, 1.0);
+    // 首分段的首个分段复用已有 part，只剩 totalParts-1 个请求；4 路并行
+    final List<String> rangeReqs = log
+        .where((String l) => l.contains("[bytes="))
+        .toList();
+    expect(rangeReqs.length, totalParts - 1);
+    expect(
+      rangeReqs.any((String l) =>
+          l.contains("bytes=$firstOffset-${firstOffset + firstLen - 1}")),
+      isFalse,
+      reason: "已完整落盘的分段不应重复请求",
+    );
+    expect(maxInFlight, 4, reason: "应达到 4 路并发");
+    expect(log.any((String l) => l == "GET /downloads/NEXTBOT.apk"), isFalse,
+        reason: "不应出现整包 GET");
+    final File out =
+        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.9.apk");
+    expect(out.readAsBytesSync(), target);
+    // part 临时文件应全部清理
+    expect(
+      storageDir.listSync().any((FileSystemEntity e) => e.path.contains(".part-")),
+      isFalse,
+    );
+  });
+
+  test("块级差分：单段返回 500 自动重试成功，不回落全量", () async {
+    debugForceAndroidDelta = true;
+    addTearDown(() => debugForceAndroidDelta = false);
+    final Uint8List base = blockPattern(64, 3);
+    final List<int> target = List<int>.from(base);
+    target.setRange(
+      32 * 4096,
+      33 * 4096,
+      Uint8List.fromList(
+        List<int>.generate(4096, (int i) => (i * 9 + 41) % 251),
+      ),
+    );
+    final File installedApk =
+        File("${storageDir.path}${Platform.pathSeparator}installed-base.apk")
+          ..writeAsBytesSync(base);
+    AndroidApkInstaller.debugInstalledApkPath = installedApk.path;
+    addTearDown(() => AndroidApkInstaller.debugInstalledApkPath = null);
+    PackageInfo.setMockInitialValues(
+      appName: "nextbot",
+      packageName: "top.nextbot",
+      version: "0.2.1",
+      buildNumber: "10",
+      buildSignature: "",
+    );
+    final Uint8List blockmapBytes = buildBlockmapBytes(target);
+    final List<String> log = <String>[];
+    int rangeAttempts = 0;
+    final http.Client client = http.MockClient.streaming(
+      (http.BaseRequest request, http.ByteStream _) async {
+        final String path = request.url.path;
+        final String range = request.headers["range"] ?? "";
+        log.add(range.isEmpty ? "GET $path" : "GET $path [$range]");
+        if (path == "/downloads/bm.blockmap") {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[blockmapBytes]),
+            200,
+            contentLength: blockmapBytes.length,
+          );
+        }
+        if (path == "/downloads/NEXTBOT.apk" && range.isNotEmpty) {
+          rangeAttempts += 1;
+          if (rangeAttempts == 1) {
+            return http.StreamedResponse(
+              const Stream<List<int>>.empty(),
+              500,
+            );
+          }
+          final RegExpMatch m =
+              RegExp(r"bytes=(\d+)-(\d+)").firstMatch(range)!;
+          final int start = int.parse(m.group(1)!);
+          final int end = int.parse(m.group(2)!);
+          final List<int> slice = target.sublist(start, end + 1);
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[slice]),
+            206,
+            headers: <String, String>{
+              "content-range": "bytes $start-$end/${target.length}",
+              "content-length": "${slice.length}",
+            },
+          );
+        }
+        if (path == "/downloads/NEXTBOT.apk") {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable(<List<int>>[target]),
+            200,
+            contentLength: target.length,
+          );
+        }
+        return http.StreamedResponse(const Stream<List<int>>.empty(), 404);
+      },
+    );
+    final ClientUpdateFlowController c = ClientUpdateFlowController(
+      downloadUrl: "http://ecs.example.com/downloads/NEXTBOT.apk",
+      version: "0.2.9",
+      httpClient: client,
+      storageDir: storageDir,
+      blockmap: ClientBlockmap(
+        url: "http://ecs.example.com/downloads/bm.blockmap",
+        size: blockmapBytes.length,
+        sha256: sha256.convert(blockmapBytes).toString(),
+      ),
+      fullSha256: sha256.convert(target).toString(),
+    );
+    addTearDown(c.dispose);
+
+    await c.begin();
+
+    expect(c.phase, ClientUpdatePhase.downloaded, reason: "更新失败: ${c.error}");
+    expect(rangeAttempts, 2, reason: "第一次 500，第二次重试成功");
+    expect(log.any((String l) => l == "GET /downloads/NEXTBOT.apk"), isFalse,
+        reason: "重试成功就不应回落全量");
+    final File out =
+        File("${storageDir.path}${Platform.pathSeparator}NEXTBOT-0.2.9.apk");
+    expect(out.readAsBytesSync(), target);
   });
 }

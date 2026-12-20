@@ -24,6 +24,29 @@ import { dirname, join } from "node:path";
 import { resolveDataPath } from "../config/data-dir.js";
 import { getTurnWalService, type TurnWalEntry } from "../services/turn-wal-service.js";
 import { getShortTermMemoryConfig } from "../services/short-term-memory-config.js";
+import { isMeaningfulField } from "../services/wal-transcript.js";
+
+/** 信封/元数据字段：不是消息内容，判空时不参与「是否为空消息」的判定。 */
+const LANDING_ENVELOPE_KEYS = new Set([
+  "ts",
+  "actorId",
+  "threadId",
+  "context",
+  "seq",
+  "updatedSeq",
+  "replyTs",
+  "order",
+  "replyOrder",
+  "highSignal",
+  "messageId",
+  "planExecuteUsed",
+  "profileCandidate",
+  "userText",
+  "assistantText",
+  "clientMessageId",
+  "walOp",
+  "turnId",
+]);
 
 /** 消息是从哪条路进入对话历史的（诊断与去重核对用） */
 export type HistorySource =
@@ -61,6 +84,11 @@ export type HistoryLandingInput = {
   thread?: boolean;
   /** 随 WAL 行落盘的结构化载荷（如明日预览卡片 / 推送卡 / 语音条用于历史回填） */
   walExtra?: Partial<TurnWalEntry>;
+  /**
+   * 所属轮次锚点（2026-12-19 撤回/删除）：语音条等独立成行的消息记录产生它
+   * 的那轮用户消息 id；删除该轮时按它一并记墓碑，不让语音条在历史里复活。
+   */
+  turnId?: string;
 };
 
 export type HistoryLandingResult = "landed" | "skipped_empty" | "skipped_duplicate";
@@ -135,12 +163,45 @@ export class HistoryLanding implements HistoryLandingPort {
     }
   }
 
-  land(input: HistoryLandingInput): HistoryLandingResult {
+  /**
+   * WAL 落盘失败时撤销幂等键（2026-12-19）：此前先记键再异步写盘，一旦写盘
+   * 失败（磁盘满 / 瞬时 IO 错误 / 进程中断），这个键已经进账本并持久化，之后
+   * 同一 messageId 的重试/补推全部被判 skipped_duplicate——消息被静默吞掉且
+   * 重启也救不回来。现在失败即撤销，让后续重试能够真正补写。
+   */
+  private forget(key: string): void {
+    if (!this.landedKeys.delete(key)) return;
+    const persist = this.deps.persistLandedKeys;
+    if (!persist) return;
+    try {
+      persist([...this.landedKeys]);
+    } catch (err) {
+      (this.deps.log ?? ((message: string) => console.log(message)))(
+        `[HistoryLanding] 幂等账本回滚失败（忽略）: ${err}`,
+      );
+    }
+  }
+
+  land(input: HistoryLandingInput, retried = false): HistoryLandingResult {
     const actorId = input.actorId?.trim();
     const messageId = input.messageId?.trim();
     const text = input.text?.trim() ?? "";
-    // 语音条没有正文（转写在结构化载荷里），不能按空文本拦掉——否则语音条永远进不了 WAL。
-    const hasStructuredPayload = input.walExtra?.voiceMessage != null;
+    // 无正文 ≠ 空消息（2026-12-19）：语音条、纯卡片/图片/摘要卡/明日预览以及
+    // 以后新增的任意消息类型正文都可能为空，内容全在载荷字段里——只按 text
+    // 判空会把它们整条拦掉。这里按「信封字段之外是否还有带内容的字段」通用
+    // 判定，不再枚举消息类型白名单。
+    const walExtra = input.walExtra ?? {};
+    const hasStructuredPayload = Object.entries(walExtra).some(
+      ([k, v]) =>
+        !LANDING_ENVELOPE_KEYS.has(k) &&
+        (k === "payload"
+          ? v != null &&
+            typeof v === "object" &&
+            Object.values(v as Record<string, unknown>).some((inner) =>
+              isMeaningfulField("", inner),
+            )
+          : isMeaningfulField(k, v)),
+    );
     if (!actorId || !messageId || (!text && !hasStructuredPayload)) return "skipped_empty";
 
     const key = `${actorId}|${messageId}`;
@@ -175,16 +236,46 @@ export class HistoryLanding implements HistoryLandingPort {
           messageId,
           context: "main",
           ...(typeof order === "number" ? { order } : {}),
+          ...(input.turnId?.trim() ? { turnId: input.turnId.trim() } : {}),
           ...(input.threadId?.trim() ? { threadId: input.threadId.trim() } : {}),
           ...input.walExtra,
         }),
       ).catch((err) => {
-        log(`[HistoryLanding] WAL 留痕失败（忽略）kind=${input.kind ?? ""}: ${err}`);
+        this.forget(key);
+        log(`[HistoryLanding] WAL 留痕失败（已撤销幂等键，允许重试）kind=${input.kind ?? ""}: ${err}`);
+        this.scheduleRetry(input, retried, log);
       });
     } catch (err) {
-      log(`[HistoryLanding] WAL 留痕异常（忽略）kind=${input.kind ?? ""}: ${err}`);
+      this.forget(key);
+      log(`[HistoryLanding] WAL 留痕异常（已撤销幂等键，允许重试）kind=${input.kind ?? ""}: ${err}`);
+      this.scheduleRetry(input, retried, log);
     }
     return "landed";
+  }
+
+  /**
+   * WAL 写盘失败后的有界重试（只重试一次，2026-12-19）：瞬时 IO 抖动时不让
+   * 「已推送/已展示」的消息只留在内存里。重试仍失败则保留日志并撤销幂等键，
+   * 后续同 messageId 的补推还能再次落盘。
+   */
+  private scheduleRetry(
+    input: HistoryLandingInput,
+    alreadyRetried: boolean,
+    log: (message: string) => void,
+  ): void {
+    if (alreadyRetried) return;
+    const timer = setTimeout(() => {
+      try {
+        const result = this.land(input, true);
+        if (result === "landed") {
+          log(`[HistoryLanding] WAL 重试落盘成功 kind=${input.kind ?? ""}`);
+        }
+      } catch (err) {
+        log(`[HistoryLanding] WAL 重试异常 kind=${input.kind ?? ""}: ${err}`);
+      }
+    }, 500);
+    const maybeUnref = timer as unknown as { unref?: () => void };
+    if (typeof maybeUnref.unref === "function") maybeUnref.unref();
   }
 }
 

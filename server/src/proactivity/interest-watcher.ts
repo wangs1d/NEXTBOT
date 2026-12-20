@@ -11,8 +11,11 @@
 //  1. 采集：LLM 在对话中识别出用户的长期兴趣 → 入库
 //     （工具动作 add/touch/remove/list，不靠 NER，靠模型判断"是否值得长期关注"）
 //  2. 持久化：每 actor 兴趣池落盘 data/interest-watch.json（跨重启、跨会话）
-//  3. 监控：后台 tick（20min，env INTEREST_WATCH_TICK_MS 可调）拉一次实时热搜
-//     （复用 services/hot-rankings 的微博/百度/知乎/B站聚合），本地匹配全部兴趣
+//  3. 监控：事件驱动为主 + 轮询兜底——
+//     · 事件唤醒（wake）：兴趣新增/再次提及、外部 hook 提示热点可能变化 → 立即检查一轮；
+//     · 兜底轮询：AdaptivePoll，基础 20min（env INTEREST_WATCH_TICK_MS），
+//       连续空轮指数退避封顶（env INTEREST_WATCH_BACKOFF_CAP_MS，默认 2h），有命中即归零。
+//     每轮拉一次实时热搜（复用 services/hot-rankings 的微博/百度/知乎/B站聚合），本地匹配全部兴趣
 //  4. 推送：命中 + 指纹去重（同一条热点不重复推）+ 最小推送间隔（默认 2h）
 //     → onHit 回调 → 装配层接 ProactivityHub.onInterestAlert
 //  5. 衰减：30 天未在对话中提及 → 降权（不再推送）；60 天 → 彻底移除
@@ -22,7 +25,7 @@
 // 每日预算 6 次）。两层都防刷屏。
 import { randomUUID } from "node:crypto";
 
-import { backgroundScheduler } from "../services/background-scheduler.js";
+import { AdaptivePoll } from "../services/adaptive-poll.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -104,6 +107,12 @@ function readTickIntervalMs(): number {
   return Math.max(ms, 60_000); // 不小于 1 分钟
 }
 
+/** 兜底轮询空转退避封顶（默认 2h；不小于基础间隔的 2 倍） */
+function readBackoffCapMs(baseMs: number): number {
+  const cap = readEnvInt("INTEREST_WATCH_BACKOFF_CAP_MS", 2 * 60 * 60 * 1000);
+  return Math.max(cap, baseMs * 2);
+}
+
 /** 语义匹配开关（默认开；INTEREST_SEMANTIC_MATCH=0 退回纯字面包含） */
 function isSemanticMatchEnabled(): boolean {
   const raw = process.env.INTEREST_SEMANTIC_MATCH?.trim().toLowerCase();
@@ -183,7 +192,7 @@ export class InterestWatcher {
   private onHit: InterestWatcherDeps["onHit"];
   /** 兴趣名向量缓存：`${interestId}:${normalizeFp(name)}` → 向量（跨轮复用） */
   private readonly nameVecCache = new Map<string, number[]>();
-  private cancelTick: (() => void) | null = null;
+  private poller: AdaptivePoll | null = null;
   private started = false;
 
   constructor(deps: InterestWatcherDeps = {}) {
@@ -229,34 +238,41 @@ export class InterestWatcher {
   }
 
   /**
-   * 启动后台轮询。start 后立即异步执行一次首轮检查（不必等第一个 tick，上线即可捕捉当前热点）。
+   * 启动监控：事件唤醒为主 + 自适应轮询兜底。
+   * start 后立即异步执行一次首轮检查（不必等第一个兜底 tick，上线即可捕捉当前热点）。
    */
   start(): void {
     if (this.started) return;
     this.started = true;
-    const intervalMs = readTickIntervalMs();
-    this.cancelTick = backgroundScheduler.schedule({
-      name: "interest-watcher.tick",
-      intervalMs,
-      run: async () => {
-        await this.checkAll().catch((err) => {
-          console.log(`[InterestWatcher] tick 失败（忽略）: ${err}`);
-        });
-      },
+    const base = readTickIntervalMs();
+    const cap = readBackoffCapMs(base);
+    this.poller = new AdaptivePoll({
+      name: "interest-watcher",
+      baseIntervalMs: base,
+      capMs: cap,
+      run: async () => (await this.checkAll()) > 0,
+      onError: (err) => console.log(`[InterestWatcher] tick 失败（忽略）: ${err}`),
     });
+    this.poller.start({ immediate: true });
     console.log(
-      `[InterestWatcher] 已启动（tick=${Math.round(intervalMs / 60000)}min，同兴趣推送间隔=${Math.round(this.minPushIntervalMs / 60000)}min，池=${this.interests.size}）`,
+      `[InterestWatcher] 已启动（事件唤醒 + 兜底轮询 base=${Math.round(base / 60000)}min cap=${Math.round(cap / 60000)}min，同兴趣推送间隔=${Math.round(this.minPushIntervalMs / 60000)}min，池=${this.interests.size}）`,
     );
-    // 首轮立即检查（fire-and-forget，让真实热点快速上线）
-    void this.checkAll().catch((err) => {
-      console.log(`[InterestWatcher] 首轮检查失败（忽略）: ${err}`);
-    });
   }
 
   stop(): void {
-    this.cancelTick?.();
-    this.cancelTick = null;
+    this.poller?.stop();
+    this.poller = null;
     this.started = false;
+  }
+
+  /**
+   * 事件唤醒（hook）：兴趣池发生变更（新增/再次提及）或外部事件提示
+   * "热点可能变了" → 立即检查一轮，不等兜底退避走完。
+   */
+  wake(reason = "manual"): void {
+    if (!this.started) return;
+    void reason;
+    this.poller?.wake();
   }
 
   // ---- 兴趣池管理 ----
@@ -299,6 +315,8 @@ export class InterestWatcher {
       this.interests.set(item.id, item);
     }
     await this.persist();
+    // 事件唤醒：新关注一入库就立刻比对当前热搜，不等兜底轮询
+    this.wake("interest_added");
     return this.listInterests(actorId);
   }
 
@@ -314,6 +332,8 @@ export class InterestWatcher {
     found.enabled = true;
     this.interests.set(found.id, found);
     await this.persist();
+    // 事件唤醒：关注被重新提及/激活（可能从衰减降权恢复）→ 立即检查
+    this.wake("interest_touched");
     return this.listInterests(actorId);
   }
 

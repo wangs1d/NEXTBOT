@@ -58,7 +58,7 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
     );
     if (confirmed != true) return;
     final String? markdown =
-        await _api.mutateLine(op: "DELETE", section: section.key, match: line.text);
+        await _api.mutateLine(op: "DELETE", section: section.key, claimId: line.claimId, match: line.text);
     if (!mounted) return;
     if (markdown == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("删除失败，请重试")));
@@ -97,6 +97,7 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
       op: "UPDATE",
       section: section.key,
       line: newValue,
+      claimId: line.claimId,
       match: line.text,
     );
     if (!mounted) return;
@@ -172,7 +173,9 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
         TextButton(onPressed: () => Navigator.pop(ctx, controller.text.trim()), child: const Text("确认"))]));
     controller.dispose();
     if (value == null || value.isEmpty) return;
-    final bool ok = action == "forget" ? await _api.forget(item.field) != null : await _api.correctFact(item.field, value);
+    final bool ok = action == "forget"
+        ? (item.id.isNotEmpty ? await _api.forgetFact(item.id) : await _api.forget(item.field) != null)
+        : await _api.correctFact(item.field, value, factId: item.id);
     if (!mounted) return;
     if (!ok) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("保存失败，请重试")));
     await _reload();

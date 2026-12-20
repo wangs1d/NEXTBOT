@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFileSync, readdirSync } from "node:fs";
+import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { resolveDataPath } from "../config/data-dir.js";
@@ -149,7 +149,32 @@ export type TurnWalEntry = {
    * 此前语音条只活在 WS 事件与本地库里，重启/换设备/旁聊历史回填都会丢。
    */
   voiceMessage?: VoiceMessagePayload;
+  /**
+   * 所属轮次锚点（2026-12-19 撤回/删除根治）：独立成行的消息（语音条等）记录
+   * 产生它的那轮用户消息 id。删除该轮时按 turnId 一并记墓碑，避免「删了用户
+   * 提问，语音条还留在历史里复活」。
+   */
+  turnId?: string;
+  /**
+   * 事件类型（2026-12-19 追加式事件日志）：`patch` = 对同 messageId 已有行的
+   * 增量补写事件。收尾/定稿只追加 patch 行，不再读-改-写整份日期文件——没有
+   * 「重写把别的行覆盖掉/写到一半被杀」的窗口，读取侧统一折叠即可。
+   */
+  walOp?: "patch";
+  /**
+   * 扩展载荷（2026-12-19 结构性保证）：以后新增的消息类型（文件、贴纸、
+   * 位置……）字段放在这里，落盘时自动平铺进 WAL 行，读取侧自动收进 extra
+   * 透传——不需要再改 WAL 读写代码，信封字段不可被覆盖。
+   */
+  payload?: Record<string, unknown>;
 };
+
+/** 把 payload 扩展字段平铺进行对象（信封字段优先，不被 payload 覆盖）。 */
+function flattenEntryPayload(entry: TurnWalEntry): TurnWalEntry {
+  if (!entry.payload || typeof entry.payload !== "object") return entry;
+  const { payload, ...rest } = entry;
+  return { ...payload, ...rest } as TurnWalEntry;
+}
 
 /**
  * 回合预写日志（WAL）：每轮先 append JSONL，再更新内存 digest，防崩溃丢当天对话。
@@ -161,15 +186,45 @@ export class TurnWalService {
   /**
    * per-actor 序号计数器（2026-12-13）。与消息行一样落在 WAL 目录
    * （seq-counter.json），每次分配后原子写回；首次使用时从磁盘恢复，并用
-   * 最近两天 WAL 行里的最大序号兜底——进程在「追加消息行」与「写回计数器」
-   * 之间被杀时，计数器可能落后于已落盘的消息行。
+   * **该账号全部 WAL 日期文件**里的最大序号/版本序号兜底——进程在「追加消息行」
+   * 与「写回计数器」之间被杀、或计数器文件落后/丢失时，序号都不会回退重复。
+   *
+   * 2026-12-19 根修：此前只扫「今天 + 昨天」两天，跨天或计数器丢失时序号回退，
+   * 新消息拿着旧序号被 afterSeq 增量同步永久跳过（历史拉不回）。恢复扫描改为
+   * 覆盖账号目录与旧根目录下的所有日期文件（新→旧）。
    */
   private seqCounters: Record<string, number> | null = null;
+  private seqRecoveredActors = new Set<string>();
   /** per-actor 统一时间线排序键计数器（epoch ms，严格单调）。 */
   private orderCounters: Record<string, number> | null = null;
   private orderRecoveredActors = new Set<string>();
+  /** reserveOrder 的计数器落盘合并调度（避免每次预分配都往写链塞一次全量 JSON 写）。 */
+  private orderPersistScheduled = false;
 
-  /** 读取排序键计数器并用最近两天 WAL 行里的最大 order 兜底恢复。 */
+  /** 列出某账号的全部 WAL 日期文件路径（账号目录 + 旧根目录），新→旧。 */
+  private listActorDayFiles(baseDir: string, actorId: string): string[] {
+    const actorDir = walActorDirOf(baseDir, actorId);
+    const byDay = new Map<string, string[]>();
+    for (const dir of [actorDir, baseDir]) {
+      let names: string[] = [];
+      try {
+        names = readdirSync(dir).filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n));
+      } catch {
+        /* 目录不存在 = 该来源没有历史 */
+      }
+      for (const name of names) {
+        const list = byDay.get(name) ?? [];
+        list.push(join(dir, name));
+        byDay.set(name, list);
+      }
+    }
+    return [...byDay.keys()]
+      .sort()
+      .reverse()
+      .flatMap((name) => byDay.get(name)!);
+  }
+
+  /** 读取排序键计数器并用该账号全部 WAL 行里的最大 order 兜底恢复。 */
   private ensureOrderCounters(actorId: string, baseDir: string): void {
     if (!this.orderCounters) {
       let counters: Record<string, number> = {};
@@ -193,30 +248,26 @@ export class TurnWalService {
       }
     };
     bump(counters[actorId]);
-    const actorDir = walActorDirOf(baseDir, actorId);
-    const now = Date.now();
-    for (const offsetDay of [now, now - 86_400_000]) {
-      const day = `${getCalendarDay(new Date(offsetDay))}.jsonl`;
-      for (const path of [join(actorDir, day), join(baseDir, day)]) {
+    for (const path of this.listActorDayFiles(baseDir, actorId)) {
+      let raw: string;
+      try {
+        raw = readFileSync(path, "utf8");
+      } catch {
+        continue;
+      }
+      for (const line of raw.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
         try {
-          const raw = readFileSync(path, "utf8");
-          for (const line of raw.split("\n")) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-            try {
-              const row = JSON.parse(trimmed) as TurnWalEntry;
-              if (row.actorId !== actorId) continue;
-              bump(row.order);
-              bump(row.replyOrder);
-              if (Array.isArray(row.bubbles)) {
-                for (const b of row.bubbles) bump(b?.order);
-              }
-            } catch {
-              /* 半截行跳过 */
-            }
+          const row = JSON.parse(trimmed) as TurnWalEntry;
+          if (row.actorId !== actorId) continue;
+          bump(row.order);
+          bump(row.replyOrder);
+          if (Array.isArray(row.bubbles)) {
+            for (const b of row.bubbles) bump(b?.order);
           }
         } catch {
-          /* 文件不存在 */
+          /* 半截行跳过 */
         }
       }
     }
@@ -235,17 +286,26 @@ export class TurnWalService {
 
   /**
    * 为实时 WS 事件预分配统一排序键（同步返回，落库/历史复用同一个值）。
-   * 分配后立即安排计数器落盘；即使进程在落盘前被杀，重启也会从 WAL 行恢复。
+   * 计数器落盘做 200ms 合并：预分配本身不改消息行，即使进程在落盘前被杀，
+   * 重启也会从 WAL 行恢复最大值；真正落盘的消息行由 appendRowLocked 同步写回。
    */
   reserveOrder(actorId: string): number {
     const cleanActor = String(actorId ?? "").trim();
     const dir = resolveDataPath(this.config.walDir);
     const order = this.allocateOrderLocked(cleanActor, dir);
-    void this.enqueue(async () => {
-      await persistJsonAtomic(dir, ORDER_COUNTER_FILE, this.orderCounters ?? {});
-    }).catch((err) => {
-      console.log(`[TurnWal] 排序键计数器写回失败（忽略）: ${err}`);
-    });
+    if (!this.orderPersistScheduled) {
+      this.orderPersistScheduled = true;
+      const timer = setTimeout(() => {
+        this.orderPersistScheduled = false;
+        void this.enqueue(async () => {
+          await persistJsonAtomic(dir, ORDER_COUNTER_FILE, this.orderCounters ?? {});
+        }).catch((err) => {
+          console.log(`[TurnWal] 排序键计数器写回失败（忽略）: ${err}`);
+        });
+      }, 200);
+      const maybeUnref = timer as unknown as { unref?: () => void };
+      if (typeof maybeUnref.unref === "function") maybeUnref.unref();
+    }
     return order;
   }
 
@@ -257,11 +317,23 @@ export class TurnWalService {
 
   /** 该账号已分配到的最大序号；未启用 WAL 或从未写入时为 0。 */
   lastSeqOf(actorId: string): number {
-    return this.seqCounters?.[actorId] ?? 0;
+    const clean = String(actorId ?? "").trim();
+    if (this.seqCounters && this.seqRecoveredActors.has(clean)) {
+      return this.seqCounters[clean] ?? 0;
+    }
+    try {
+      const dir = resolveDataPath(this.config.walDir);
+      return this.ensureSeqCounters(clean, dir)[clean] ?? 0;
+    } catch {
+      return 0;
+    }
   }
 
-  /** 在写串行链内调用：恢复计数器并分配下一个序号。 */
-  private nextSeq(actorId: string, baseDir: string): number {
+  /**
+   * 读取并恢复某账号的序号计数器（同步）：磁盘计数器与该账号全部 WAL 行里的
+   * 最大 seq / updatedSeq 取最大。只在该账号本进程首次使用时扫一次盘。
+   */
+  private ensureSeqCounters(actorId: string, baseDir: string): Record<string, number> {
     if (!this.seqCounters) {
       let counters: Record<string, number> = {};
       try {
@@ -270,35 +342,47 @@ export class TurnWalService {
       } catch {
         /* 计数器文件不存在 = 首次运行 */
       }
-      // 崩溃恢复：最近两天落盘的消息行里已有的序号必须被认账（账号目录 + 旧根目录都看）
-      const now = Date.now();
-      const actorDir = walActorDirOf(baseDir, actorId);
-      for (const offsetDay of [now, now - 86_400_000]) {
-        const day = `${getCalendarDay(new Date(offsetDay))}.jsonl`;
-        for (const path of [join(actorDir, day), join(baseDir, day)]) {
+      this.seqCounters = counters;
+      this.seqRecoveredActors = new Set<string>();
+    }
+    if (!this.seqRecoveredActors.has(actorId)) {
+      this.seqRecoveredActors.add(actorId);
+      const counters = this.seqCounters;
+      const bump = (value: unknown): void => {
+        if (typeof value === "number" && Number.isFinite(value) && value > (counters[actorId] ?? 0)) {
+          counters[actorId] = value;
+        }
+      };
+      bump(counters[actorId]);
+      for (const path of this.listActorDayFiles(baseDir, actorId)) {
+        let raw: string;
+        try {
+          raw = readFileSync(path, "utf8");
+        } catch {
+          continue;
+        }
+        for (const line of raw.split("\n")) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
           try {
-            const raw = readFileSync(path, "utf8");
-            for (const line of raw.split("\n")) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
-              try {
-                const row = JSON.parse(trimmed) as { actorId?: string; seq?: number };
-                if (row.actorId && typeof row.seq === "number" && row.seq > (counters[row.actorId] ?? 0)) {
-                  counters[row.actorId] = row.seq;
-                }
-              } catch {
-                /* 半截行跳过 */
-              }
-            }
+            const row = JSON.parse(trimmed) as { actorId?: string; seq?: number; updatedSeq?: number };
+            if (row.actorId !== actorId) continue;
+            bump(row.seq);
+            bump(row.updatedSeq);
           } catch {
-            /* 当天/前一天文件不存在 */
+            /* 半截行跳过 */
           }
         }
       }
-      this.seqCounters = counters;
     }
-    this.seqCounters[actorId] = (this.seqCounters[actorId] ?? 0) + 1;
-    return this.seqCounters[actorId]!;
+    return this.seqCounters;
+  }
+
+  /** 在写串行链内调用：恢复计数器并分配下一个序号。 */
+  private nextSeq(actorId: string, baseDir: string): number {
+    const counters = this.ensureSeqCounters(actorId, baseDir);
+    counters[actorId] = (counters[actorId] ?? 0) + 1;
+    return counters[actorId]!;
   }
 
   /** 在 writeChain 内落一行并回写序号计数器（调用方已持有串行链）。 */
@@ -318,7 +402,17 @@ export class TurnWalService {
       typeof seqRow.order === "number" && seqRow.order > 0
         ? seqRow
         : { ...seqRow, order: this.allocateOrderLocked(actorId, dir) };
-    await appendFile(filePath, `${JSON.stringify(row)}\n`, "utf8");
+    // 唯一物理写入点（结构性契约）：整条消息链路只有这一处把字节写进 WAL——
+    // 入口行、patch 事件、主动消息落账、语音条全部经此。写入后立即 datasync，
+    // 返回即代表内容已落到磁盘（此后进程崩溃/断电不会回退），调用方再 ack/下发；
+    // 失败的写入不会返回成功，由上层撤销幂等键并允许重试。
+    const fh = await open(filePath, "a");
+    try {
+      await fh.write(`${JSON.stringify(row)}\n`, undefined, "utf8");
+      await fh.datasync();
+    } finally {
+      await fh.close();
+    }
     if (typeof row.seq === "number") await this.persistSeqCounters(dir);
     await persistJsonAtomic(dir, ORDER_COUNTER_FILE, this.orderCounters ?? {});
   }
@@ -347,7 +441,7 @@ export class TurnWalService {
     const actorDir = walActorDirOf(dir, actorId);
     const filePath = join(actorDir, `${day}.jsonl`);
 
-    const safe: TurnWalEntry = {
+    const safe: TurnWalEntry = flattenEntryPayload({
       ...entry,
       userText: redactSensitiveText(entry.userText),
       assistantText: redactSensitiveText(entry.assistantText),
@@ -355,19 +449,22 @@ export class TurnWalService {
       // 根基（此前下游统一抽取只拿到 120 字压缩残片，正则预筛形同虚设）。
       profileCandidate:
         entry.profileCandidate ?? (isProfileExtractHint(entry.userText) || entry.highSignal === true),
-    };
+    });
 
     await this.enqueue(() => this.appendRowLocked(dir, actorDir, actorId, filePath, safe));
   }
 
-  /**
-   * 收尾回填（2026-12-14 统一消息日志，对齐主流「入库即分配序号的追加日志」）：
+
+/**
+   * 收尾回填（2026-12-19 追加式事件日志，结构性对齐主流 IM「只追加、不重写」）：
    *
-   * 用户消息在 WS 入口就已 append 一行（含图片 URL 与 seq），收尾不再追加第二行，
-   * 否则同 messageId 的重复行会被转史层按「先到者」去重、assistant 正文丢失。
-   * 因此：
-   *   - 本日账号文件里已有 (actorId, messageId) → 原地替换 assistantText 等字段；
-   *   - 没有（HTTP / 微信桥 / 主动推送等不经过 WS 入口的轮次）→ 补 append 一行。
+   * 此前收尾要读-改-写整份日期文件（找到入口行替换字段 / 找不到补一行），存在
+   * 三个结构性漏洞：跨天要扫全部日期文件、整文件重写期间被杀会截断丢行、新消息
+   * 类型没进白名单就丢字段。现在只做一件事：**向当天日志追加一条 patch 事件**
+   * （携带 messageId + updatedSeq + 本次补写字段）。首次落账的 seq 不变，读取侧
+   * 折叠时 `seq = min(各行)`、`updatedSeq = max(各行)`、载荷后写覆盖、未知字段原样
+   * 保留。入口行缺失（HTTP / 微信桥 / 主动推送等）时，patch 行本身就是一条完整
+   * 记录，折叠会直接把它折成该轮，不再需要「找不到就补一行」的分支。
    */
   async appendOrUpdateAssistant(entry: TurnWalEntry): Promise<void> {
     if (!this.config.walEnabled) return;
@@ -376,85 +473,50 @@ export class TurnWalService {
     const dir = resolveDataPath(this.config.walDir);
     const actorId = String(entry.actorId ?? "").trim();
     const actorDir = walActorDirOf(dir, actorId);
-    // 跨午夜轮次：入口行可能落在前一天文件里，两天都要找
-    const days = [getCalendarDay(now), getCalendarDay(new Date(now.getTime() - 86_400_000))];
-    const candidatePaths = days.flatMap((day) => [
-      join(actorDir, `${day}.jsonl`),
-      // 兼容部署前落在根目录的旧行
-      join(dir, `${day}.jsonl`),
-    ]);
-    const actorPath = join(actorDir, `${days[0]}.jsonl`);
+    const dayPath = join(actorDir, `${getCalendarDay(now)}.jsonl`);
 
-    const safe: TurnWalEntry = {
+    const safe: TurnWalEntry = flattenEntryPayload({
       ...entry,
       userText: redactSensitiveText(entry.userText),
       assistantText: redactSensitiveText(entry.assistantText),
       profileCandidate:
         entry.profileCandidate ?? (isProfileExtractHint(entry.userText) || entry.highSignal === true),
-    };
+    });
 
     await this.enqueue(async () => {
-      // 回填本身就是一次「更新版本」：命中原地替换时 seq 不动、updatedSeq 推进，
+      // 回填本身就是一次「更新版本」：seq 首次落账后不变、updatedSeq 推进，
       // 增量同步（max(seq, updatedSeq) > 游标）才能把这条补全的回复重新拉到。
       const updatedSeq = this.nextSeq(actorId, dir);
-      if (target) {
-        for (const filePath of candidatePaths) {
-          let raw: string;
-          try {
-            raw = await readFile(filePath, "utf8");
-          } catch {
-            continue;
-          }
-          const replaced = replaceAssistantTextInJsonl(raw, {
-            actorId,
-            messageId: target,
-            assistantText: safe.assistantText,
-            updatedSeq,
-            ...(typeof safe.replyTs === "number" ? { replyTs: safe.replyTs } : {}),
-            ...(typeof safe.replyOrder === "number" ? { replyOrder: safe.replyOrder } : {}),
-            ...(safe.mediaCards && safe.mediaCards.length > 0 ? { mediaCards: safe.mediaCards } : {}),
-            ...(safe.userImageUrls && safe.userImageUrls.length > 0
-              ? { userImageUrls: safe.userImageUrls }
-              : {}),
-            ...(safe.bubbles && safe.bubbles.length > 0 ? { bubbles: safe.bubbles } : {}),
-            ...(safe.summaryCard ? { summaryCard: safe.summaryCard } : {}),
-            ...(safe.pushedCards && safe.pushedCards.length > 0 ? { pushedCards: safe.pushedCards } : {}),
-            ...(typeof safe.highSignal === "boolean" ? { highSignal: safe.highSignal } : {}),
-            ...(typeof safe.profileCandidate === "boolean"
-              ? { profileCandidate: safe.profileCandidate }
-              : {}),
-            ...(typeof safe.planExecuteUsed === "boolean"
-              ? { planExecuteUsed: safe.planExecuteUsed }
-              : {}),
-          });
-          if (replaced == null) continue;
-          const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-          await writeFile(tmp, replaced, "utf8");
-          await rename(tmp, filePath);
-          await this.persistSeqCounters(dir);
-          return;
-        }
-      }
-      // 本账号当天的入口行不存在：补一行（非 WS 入口轮次的完整落盘路径）
-      await this.appendRowLocked(dir, actorDir, actorId, actorPath, { ...safe, seq: updatedSeq });
+      const patch: TurnWalEntry = {
+        ...safe,
+        ts: now.toISOString(),
+        actorId,
+        userText: safe.userText ?? "",
+        assistantText: safe.assistantText ?? "",
+        ...(target ? { messageId: target, walOp: "patch" as const } : {}),
+        seq: updatedSeq,
+        updatedSeq,
+      };
+      await this.appendRowLocked(dir, actorDir, actorId, dayPath, patch);
     });
   }
 
   /**
-   * 用「出口定稿文本」覆盖本轮的 assistantText（2026-10-24）。
+   * 用「出口定稿文本」覆盖本轮的 assistantText（2026-10-24，2026-12-19 改为追加 patch）。
    *
-   * 动机：WAL 在 turn-finalizer 里落的是模型原始文本，而确定性卡片
-   * （行程卡/简报卡）与协议标记剥离都发生在 WS 出口更晚的一步。结果
-   * 聊天记录回放（/api/chat-data/history?full=1）里既没有行程卡，又会把
-   * [RENDER_HINT]/[NEXT_UP_START] 原样漏到用户屏幕。
-   *
-   * 只替换 assistantText，其余字段（userText/highSignal/messageId/ts）不动；
-   * 找不到匹配轮次时返回 false（跨午夜等边缘场景静默降级）。
+   * 动机：WAL 在 turn-finalizer 里落的是模型原始文本，而确定性卡片（行程卡/
+   * 简报卡）与协议标记剥离都发生在 WS 出口更晚的一步。收尾只追加一条 patch
+   * 事件（messageId + updatedSeq + 定稿载荷），读取侧折叠时取最新版本；即使
+   * 入口行尚未落盘或落在别的日期文件，patch 行也会被折成完整一轮——不再有
+   * 「找不到匹配轮次返回 false / 整文件重写被杀」的丢消息窗口。
    */
   replaceAssistantText(entry: {
     actorId: string;
     messageId: string;
     assistantText: string;
+    /** 所属对话线程（旁聊/笔记必须带上，否则 patch 行会被归到主会话）。 */
+    threadId?: string;
+    context?: "main" | "notes";
     /** 助手正文首次上屏/定稿时刻（epoch ms，2026-12-16）；有值时随行补写。 */
     replyTs?: number;
     /** 助手回复/分泡的统一时间线排序键（epoch ms，2026-12-16 顺序统一）。 */
@@ -463,10 +525,7 @@ export class TurnWalService {
     mediaCards?: unknown[];
     /** 用户随消息发出的照片 URL（done 阶段补写，供历史回填真实缩略图）。 */
     userImageUrls?: string[];
-    /**
-     * 真·分绿泡对账数组（2026-11-13）：bubbleSplitLive 轮携带
-     * BubbleTracker.snapshot 一并补写进 WAL 行，供跨端历史回填逐泡重建。
-     */
+    /** 真·分绿泡对账数组（2026-11-13）：bubbleSplitLive 轮携带快照补写。 */
     bubbles?: Array<{ id: string; text: string; order?: number }>;
     /** 出口定稿的摘要卡；有值时随行补写。 */
     summaryCard?: Record<string, unknown>;
@@ -476,63 +535,54 @@ export class TurnWalService {
     highSignal?: boolean;
     profileCandidate?: boolean;
     planExecuteUsed?: boolean;
+    /** 扩展载荷：以后新增的消息类型字段放这里，自动平铺进 WAL 行并透传。 */
+    payload?: Record<string, unknown>;
     now?: Date;
   }): Promise<boolean> {
     const target = entry.messageId.trim();
     if (!this.config.walEnabled || !target) return Promise.resolve(false);
     const now = entry.now ?? new Date();
     const dir = resolveDataPath(this.config.walDir);
-    const actorDir = walActorDirOf(dir, entry.actorId);
-    // 跨午夜轮次：WAL 入口行可能在前一天文件里，两天都找（旧根目录同样兼容）
-    const days = [getCalendarDay(now), getCalendarDay(new Date(now.getTime() - 86_400_000))];
-    const candidatePaths = days.flatMap((day) => [
-      join(actorDir, `${day}.jsonl`),
-      join(dir, `${day}.jsonl`),
-    ]);
+    const actorId = String(entry.actorId ?? "").trim();
+    const actorDir = walActorDirOf(dir, actorId);
+    const dayPath = join(actorDir, `${getCalendarDay(now)}.jsonl`);
+    const assistantText = redactSensitiveText(entry.assistantText);
 
     return this.enqueue(async () => {
-      // 定稿回写 = 一次更新版本（见 appendOrUpdateAssistant）：增量同步据此重拉。
-      const updatedSeq = this.nextSeq(entry.actorId, dir);
-      for (const filePath of candidatePaths) {
-        let raw: string;
-        try {
-          raw = await readFile(filePath, "utf8");
-        } catch {
-          continue; /* 该候选文件不存在 */
-        }
-        const replaced = replaceAssistantTextInJsonl(raw, {
-          actorId: entry.actorId,
-          messageId: target,
-          assistantText: redactSensitiveText(entry.assistantText),
-          updatedSeq,
-          ...(typeof entry.replyTs === "number" ? { replyTs: entry.replyTs } : {}),
-          ...(typeof entry.replyOrder === "number" ? { replyOrder: entry.replyOrder } : {}),
-          ...(entry.mediaCards ? { mediaCards: entry.mediaCards } : {}),
-          ...(entry.userImageUrls && entry.userImageUrls.length > 0
-            ? { userImageUrls: entry.userImageUrls }
-            : {}),
-          ...(entry.bubbles && entry.bubbles.length > 0 ? { bubbles: entry.bubbles } : {}),
-          ...(entry.summaryCard ? { summaryCard: entry.summaryCard } : {}),
-          ...(entry.pushedCards && entry.pushedCards.length > 0
-            ? { pushedCards: entry.pushedCards }
-            : {}),
-          ...(typeof entry.highSignal === "boolean" ? { highSignal: entry.highSignal } : {}),
-          ...(typeof entry.profileCandidate === "boolean"
-            ? { profileCandidate: entry.profileCandidate }
-            : {}),
-          ...(typeof entry.planExecuteUsed === "boolean"
-            ? { planExecuteUsed: entry.planExecuteUsed }
-            : {}),
-        });
-        if (replaced == null) continue;
-        // 整文件重写走临时文件 + rename，避免进程中断留下半截 JSONL
-        const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-        await writeFile(tmp, replaced, "utf8");
-        await rename(tmp, filePath);
-        await this.persistSeqCounters(dir);
-        return true;
-      }
-      return false;
+      // 定稿回写 = 一次更新版本：追加 patch 事件，seq 只做行内到达号（折叠时
+      // 取 min 不会改变原轮次到达号），updatedSeq 推进供增量同步重拉。
+      const updatedSeq = this.nextSeq(actorId, dir);
+      const patch: TurnWalEntry = {
+        ts: now.toISOString(),
+        actorId,
+        ...(entry.threadId ? { threadId: entry.threadId } : {}),
+        ...(entry.context ? { context: entry.context } : {}),
+        userText: "",
+        assistantText,
+        messageId: target,
+        walOp: "patch",
+        seq: updatedSeq,
+        updatedSeq,
+        ...(typeof entry.replyTs === "number" ? { replyTs: entry.replyTs } : {}),
+        ...(typeof entry.replyOrder === "number" ? { replyOrder: entry.replyOrder } : {}),
+        ...(entry.mediaCards && entry.mediaCards.length > 0 ? { mediaCards: entry.mediaCards } : {}),
+        ...(entry.userImageUrls && entry.userImageUrls.length > 0
+          ? { userImageUrls: entry.userImageUrls }
+          : {}),
+        ...(entry.bubbles && entry.bubbles.length > 0 ? { bubbles: entry.bubbles } : {}),
+        ...(entry.summaryCard ? { summaryCard: entry.summaryCard } : {}),
+        ...(entry.pushedCards && entry.pushedCards.length > 0 ? { pushedCards: entry.pushedCards } : {}),
+        ...(typeof entry.highSignal === "boolean" ? { highSignal: entry.highSignal } : {}),
+        ...(typeof entry.profileCandidate === "boolean"
+          ? { profileCandidate: entry.profileCandidate }
+          : {}),
+        ...(typeof entry.planExecuteUsed === "boolean"
+          ? { planExecuteUsed: entry.planExecuteUsed }
+          : {}),
+        ...(entry.payload && typeof entry.payload === "object" ? entry.payload : {}),
+      };
+      await this.appendRowLocked(dir, actorDir, actorId, dayPath, patch);
+      return true;
     });
   }
 }

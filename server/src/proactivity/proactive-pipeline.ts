@@ -999,17 +999,25 @@ export class ProactivePipeline {
       return;
     }
 
-    // 无推送通道（没有注册 token / 未配置 provider）：重试也不会变好，如实丢弃。
+    // 无推送通道（没有注册 token / 未配置 provider）：重试也不会变好。
     // 站内信不承载聊天式提醒（只做平台/运营消息）。
     if (p.reviewedBatchId) {
       this.store.reschedule(p.dedupKey, clock() + DELIVERY_RETRY_MS);
       this.store.flush();
       return;
     }
+    // 2026-12-19 修：通知外壳发不出去 ≠ 消息丢掉（对齐主流 IM「消息与通知分离」）。
+    // 此前这里直接 take() 出队丢弃，用户下次打开 App 聊天记录里什么都没有。
+    // 统一出口 landAsHistory：线程 / WAL / 已说过台账 / 事由账本照常落账，只不发通知。
+    try {
+      this.broker.landAsHistory(p, resolvedText);
+    } catch (err) {
+      console.log(`[ProactivePipeline] 无通道留痕失败（忽略）kind=${p.kind}: ${err}`);
+    }
     this.store.take(p.dedupKey);
     this.pushRetries.delete(p.dedupKey);
     console.log(
-      `[ProactivePipeline] 离线且无推送通道（丢弃，不重试）kind=${p.kind} actor=${p.actorId}`,
+      `[ProactivePipeline] 离线且无推送通道（只落历史，不弹窗）kind=${p.kind} actor=${p.actorId}`,
     );
   }
 
@@ -1568,13 +1576,16 @@ export class ProactivePipeline {
    */
   private recordSpoken(p: ProactiveProposal, text: string | undefined, messageId?: string): void {
     const body = String(text ?? "").trim();
-    if (!body) return;
+    // 纯卡片主动消息（没有正文、只有结构化卡）同样要留痕，不能直接 return 丢掉（2026-12-19）。
+    if (!body && !p.card) return;
     // 状态板（pulse 复审素材）；模型对话线程与 WAL 由对话历史落账管线统一写。
-    try {
-      this.deps.onSpoken?.(p, body);
-    } catch (err) {
-      // 留痕失败不影响投递主链路（下一轮模型看不到这句话，但用户已经收到了）
-      console.log(`[ProactivePipeline] 主动消息留痕失败（忽略）kind=${p.kind}: ${err}`);
+    if (body) {
+      try {
+        this.deps.onSpoken?.(p, body);
+      } catch (err) {
+        // 留痕失败不影响投递主链路（下一轮模型看不到这句话，但用户已经收到了）
+        console.log(`[ProactivePipeline] 主动消息留痕失败（忽略）kind=${p.kind}: ${err}`);
+      }
     }
     // 用户定调——只要这条主动消息真的说出去或留了下来（WS 气泡 / 系统弹窗 /
     // 无推送通道时的纯历史），聊天记录里就必须能翻到。同一 messageId 只落一条。

@@ -166,8 +166,6 @@ export function registerAgentVoiceTools(
       };
     }
 
-    const durationMs = sent.reduce((sum, item) => sum + item.durationMs, 0);
-    const seconds = Math.max(1, Math.round(durationMs / 1000));
     const pushed = sent.every((item) => item.pushed);
 
     // 回执只返回结构化字段，不写任何自然语言叙述。
@@ -175,14 +173,15 @@ export function registerAgentVoiceTools(
     // 被模型转述成「刚用语音背给你听了，大哥听见没？」——只要回执里有「已发送/
     // 已落地」这类人话，模型就会习惯性补一句口语回执。这里不喂任何可转述的句子，
     // 是否再开口交给模型按对话语境自己判断。
+    //
+    // 2026-12-18：回执不再带时长数值（原 durationMs / durationSeconds）。模型拿到
+    // 13 就会写成「发过去了，13秒」，时长不是它该复述的信息（气泡自身带时长 UI）。
     return {
       ok: true,
       messageId: sent[0].messageId,
       messageIds: sent.map((item) => item.messageId),
       segmentCount: sent.length,
       mediaUrl: sent[0].mediaUrl,
-      durationMs,
-      durationSeconds: seconds,
       pushed,
     };
   });

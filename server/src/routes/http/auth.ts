@@ -250,6 +250,15 @@ export function registerAccessAuthHook(app: FastifyInstance, accessAuthService: 
         const publicDecision = decideFromRequest(request, query, token, accessAuthService);
         if (publicDecision.ok && publicDecision.source === "token") {
           request.accessUserId = publicDecision.actorId;
+          // 2026-12-19：公开面带有效 token 的请求同样写入裁决身份（accessIdentity）。
+          // 此前这里只写 accessUserId，路由内 `resolveRequestActor` 只认
+          // accessIdentity → 公开面路由（如 /api/proactivity/phone-presence）
+          // 即便前台带了 Bearer token 也被判成「无身份」，只能回落 push token 分支。
+          request.accessIdentity = {
+            actorId: publicDecision.actorId,
+            source: "token",
+            placeholder: false,
+          };
         }
       }
       return;

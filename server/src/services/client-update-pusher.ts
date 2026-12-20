@@ -40,12 +40,9 @@ export type UpdatePushManifest = {
   url: string;
   notes: string;
   channel: string;
-  /** 最新安装包 sha256（空 = 客户端不校验）；补丁字段同 /api/client/manifest */
+  /** 最新安装包 sha256（空 = 客户端不校验）；块级差分索引同 /api/client/manifest */
   sha256?: string;
-  patches?: Record<
-    string,
-    { url: string; size: number; sha256: string; baseSize?: number }
-  >;
+  blockmap?: { url: string; size: number; sha256: string } | null;
 };
 
 /**
@@ -82,8 +79,8 @@ function manifestKey(m: UpdatePushManifest): string {
     m.notes,
     m.channel,
     m.sha256 ?? "",
-    // 补丁表变化（补丁重新生成/换地址）也是用户可感知的变化，必须触发广播
-    m.patches ?? null,
+    // 块索引变化（blockmap 重新生成/换地址）也是用户可感知的变化，必须触发广播
+    m.blockmap ?? null,
   ]);
 }
 

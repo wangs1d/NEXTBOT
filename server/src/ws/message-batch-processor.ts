@@ -362,10 +362,16 @@ export class MessageBatchProcessor {
     );
 
     const last = messages[messages.length - 1];
+    // 合并批次里的图片帧（2026-12-19 不静默吞图）：此前只取最后一条的
+    // visionFrames——用户快速连发两张图（落在同一合并窗）时，前一张图直接被
+    // 丢掉，模型只看到最后一张。这里按发送顺序并集，图片一张都不能少。
+    const mergedFrames = messages.flatMap((m) => m.visionFrames ?? []);
 
     return {
       text: texts.join("\n"),
-      visionFrames: last.visionFrames,
+      ...(mergedFrames.length > 0 ? { visionFrames: mergedFrames } : {}),
+      // userImageUrls 仍取最后一条：每条消息在 WS 入口已各自落了自己的 WAL 行
+      // 和图片 URL，这里若合并写到最后一行会导致历史回放图片重复。
       userImageUrls: last.userImageUrls,
       agentAccessMode: last.agentAccessMode,
       clientIp: last.clientIp,

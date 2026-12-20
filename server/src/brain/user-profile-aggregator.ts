@@ -46,7 +46,7 @@ import {
   type ProfileAuthorityDeps,
   type ProfileAuthorityReport,
 } from "../services/user-personalization/profile-fact-authority.js";
-import { touchProfileLines, parseProfileLines } from "./profile-lines-meta.js";
+import { touchProfileLines, parseProfileLines, readProfileMeta } from "./profile-lines-meta.js";
 import { commitProfileWrite, runProfileSerialized } from "../services/user-personalization/profile-write-commit.js";
 import { recordProfileAudit } from "../services/user-personalization/profile-audit.js";
 import { isMemoryUnifiedExtractEnabled, isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
@@ -81,6 +81,8 @@ export function loadProfileAggregatorConfig(): ProfileAggregatorConfig {
 export type ProfileSectionKey = "basic" | "location" | "interest" | "communication" | "note";
 
 export interface ProfileOp {
+  /** Stable sidecar handle for a user initiated edit. */
+  claimId?: string;
   metadata?: ClaimMetadata;
   op: "ADD" | "UPDATE" | "DELETE";
   section: ProfileSectionKey;
@@ -463,10 +465,14 @@ export class UserProfileAggregator {
       const store = getMemoryComponents().factStore;
       if (!store) return;
       for (const c of candidates) {
+        const active = store.getFact?.(actorId, c.field);
+        // 用户固定的事实：自动回灌不得改写（用户手动改成仍可覆盖）。
+        if (active?.metadata?.pinned === true && !c.metadata.evidence.some((e) => /^(?:profile-manage|memory-center):user-edit$/.test(e.sourceRef ?? ""))) {
+          continue;
+        }
         // 回灌防线（2026-10-19）：画像是权威库的**投影**，不是新证据。若画像里
         // 这个值已经是该字段的历史值（旧居住地/旧称呼，权威库有据可查），回灌
         // 等于把旧值写回去——"搬走后又变回原籍"的环流事故。已知历史值一律不写。
-        const active = store.getFact?.(actorId, c.field);
         if (active && active.value === c.value) {
           store.applyFact({ actorId, field: c.field, value: c.value, metadata: c.metadata, confidence: active.confidence }, "UserProfileAggregator");
           continue;
@@ -681,7 +687,61 @@ export class UserProfileAggregator {
         });
       }
     }
-    const { profile: next, applied, skipped } = applyProfileOps(currentProfile, identity.ops);
+    // 用户固定（Memory Center「固定」）：锁定的条目自动学习不得覆盖/删除；
+    // 用户本人手动改成仍可改写（manual claim 的 evidence.sourceRef）。
+    let opsToApply = identity.ops;
+    const isManualOp = (op: ProfileOp): boolean =>
+      Boolean(op.metadata?.evidence?.some((e) => /^(?:profile-manage|memory-center):user-edit$/.test(e.sourceRef ?? "")));
+    if (opsToApply.some((op) => !isManualOp(op))) {
+      try {
+        const pinnedLines = (await readProfileMeta(actorId)).filter((m) => m.metadata?.pinned === true);
+        const pinnedFields = new Set<string>();
+        try {
+          const { getMemoryComponents } = await import("../agentic-memory/index.js");
+          for (const fact of getMemoryComponents().factStore?.getActiveFacts(actorId) ?? []) {
+            if (fact.metadata?.pinned === true) pinnedFields.add(fact.field);
+          }
+        } catch {
+          /* 事实库不可用则不按字段拦截 */
+        }
+        if (pinnedLines.length > 0 || pinnedFields.size > 0) {
+          const kept: ProfileOp[] = [];
+          for (const op of opsToApply) {
+            if (isManualOp(op)) {
+              kept.push(op);
+              continue;
+            }
+            const opField = op.section === "basic"
+              ? profileFieldOfLabel(parseFieldLine(op.line ?? "")?.label ?? "")
+              : undefined;
+            const hitsPinnedLine = op.op !== "ADD" && pinnedLines.some(
+              (m) =>
+                (op.claimId && op.claimId === m.claimId) ||
+                (op.match && m.line.includes(op.match)) ||
+                (op.line && m.line === op.line),
+            );
+            const hitsPinnedField = Boolean(opField && pinnedFields.has(opField));
+            if (hitsPinnedLine || hitsPinnedField) {
+              recordProfileAudit({
+                actorId,
+                writer: "UserProfileAggregator",
+                stage: "identity",
+                outcome: "dropped",
+                reason: "用户固定的条目，自动学习不覆盖",
+                line: op.match ?? op.claimId ?? op.line,
+              });
+              continue;
+            }
+            kept.push(op);
+          }
+          opsToApply = kept;
+        }
+      } catch {
+        /* 元数据不可用则不拦截（保持既有行为） */
+      }
+    }
+    if (opsToApply.length === 0) return true;
+    const { profile: next, applied, skipped } = applyProfileOps(currentProfile, opsToApply);
     if (skipped.length > 0) {
       console.info(
         `[ProfileAggregator] 画像写入拒绝噪声条目: ${actorId} (${skipped.length} 条: ${skipped.join(" | ")})`,
@@ -738,11 +798,29 @@ export class UserProfileAggregator {
     }
     // 新鲜度 sidecar：同步画像全文 + 证实本次落位的行（P1-1）
     try {
+      const currentMeta = await readProfileMeta(actorId);
+      const currentLines = parseProfileLines(currentProfile);
+      const preservedClaimIds = new Map<string, string>();
+      for (const appliedOp of applied) {
+        const op = appliedOp.op;
+        const expected = appliedOp.expectLine;
+        if (!expected) continue;
+        let oldLine: string | undefined;
+        if (op.claimId) oldLine = currentMeta.find((entry) => entry.claimId === op.claimId)?.line;
+        if (!oldLine && op.match) oldLine = currentLines.find((entry) => entry.line.includes(op.match!))?.line;
+        if (!oldLine && op.op === "ADD" && op.section === "basic") {
+          const parsed = parseFieldLine(expected);
+          if (parsed) oldLine = currentLines.find((entry) => parseFieldLine(entry.line)?.label === parsed.label)?.line;
+        }
+        const oldMeta = oldLine ? currentMeta.find((entry) => entry.line === oldLine) : undefined;
+        if (oldMeta) preservedClaimIds.set(expected, oldMeta.claimId);
+      }
       await touchProfileLines(
         actorId,
         written,
         applied.map((a) => a.expectLine ?? "").filter(Boolean),
         new Map(applied.filter((a) => a.expectLine && a.op.metadata).map((a) => [a.expectLine!, a.op.metadata!])),
+        preservedClaimIds,
       );
     } catch (metaErr) {
       console.warn(`[ProfileAggregator] 行元数据同步失败（忽略）: ${metaErr instanceof Error ? metaErr.message : metaErr}`);

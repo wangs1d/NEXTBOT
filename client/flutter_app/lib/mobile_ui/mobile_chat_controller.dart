@@ -143,8 +143,12 @@ class MobileChatController extends ChangeNotifier {
   static bool get _isFlutterTest =>
       !kIsWeb && Platform.environment["FLUTTER_TEST"] == "true";
 
-  MobileChatController({String? wsBaseUrl, LocalHistoryStore? historyStore})
-      : _ownsConnection = wsBaseUrl != null || _isFlutterTest {
+  MobileChatController({
+    String? wsBaseUrl,
+    LocalHistoryStore? historyStore,
+    bool awaitServerHistoryOnEmpty = true,
+  })  : _ownsConnection = wsBaseUrl != null || _isFlutterTest,
+        _awaitServerHistoryOnEmpty = awaitServerHistoryOnEmpty {
     // 生产形态复用进程内唯一连接（WsChatService.shared）：服务端只登记一条
     // 连接，心跳/重连/在途重投只有一份。只有测试注入 wsBaseUrl / 跑在
     // flutter_test 里时才自建独立连接——否则单测会连生产地址、把异步异常
@@ -250,11 +254,23 @@ class MobileChatController extends ChangeNotifier {
   bool _historyReady = false;
   final List<Map<String, dynamic>> _pendingReplays = <Map<String, dynamic>>[];
 
-  /// 启动首屏闸门（2026-12-16 对齐主流：只等首屏元素）：本地历史恢复（含失败）
-  /// 结束后立即完成，根组件启动纯黑过渡等它放行，保证进主壳时首屏历史已渲染
-  /// 出来。服务端历史回填不在此闸门内——进主壳后后台合并补插。
+  /// 启动首屏闸门（2026-12-16 对齐主流：只等首屏元素；2026-12-18 补齐空缓存）：
+  ///   · 本地历史非空：恢复完即完成，服务端增量后台合并补插（缓存优先秒开）；
+  ///   · 本地历史为空（重装后重新登录 / 新账号首登）：等首次服务端历史回填
+  ///     落地（上限 [_bootServerHistoryWaitMax]）再完成——否则黑层撤掉时主界面
+  ///     是空的，历史过一会儿才整段「跳」出来。
+  /// 根组件启动纯黑过渡等它放行，进主壳时首屏历史已可渲染。
   final Completer<void> _bootPreloadGate = Completer<void>();
   Future<void> get bootPreloadReady => _bootPreloadGate.future;
+
+  /// 本地无缓存时，首屏闸门是否等首次服务端历史回填（默认等）。
+  /// 全新注册账号（服务端本来就没有历史）传 false：不必空等一轮「空历史」
+  /// 判失败重试的窗口，直接进主壳显示空态。
+  final bool _awaitServerHistoryOnEmpty;
+
+  /// 本地无缓存时，首屏闸门等首次服务端回填的上限。超时放行，回填继续进行，
+  /// 到达后正常合并上屏（不因超时丢数据）。
+  static const Duration _bootServerHistoryWaitMax = Duration(seconds: 4);
 
   /// 透传的 card.update 可能比原消息先到（冷启动取件早于历史合并），先排队。
   final List<Map<String, dynamic>> _pendingPushedCardUpdates =
@@ -1158,6 +1174,7 @@ class MobileChatController extends ChangeNotifier {
               stripRecapEchoBlocks(m.text).trim().isNotEmpty)
           .toList();
       if (visible.isNotEmpty) {
+        _hasRestoredLocalHistory = true;
         _mergeLoadedMessages(visible);
         notifyListeners();
         // 冷启动媒体预热（2026-10-12 预缓存）：历史照片提前并发落盘到磁盘
@@ -1172,13 +1189,30 @@ class MobileChatController extends ChangeNotifier {
     // 判重后才落屏——已存在的消息直接跳过，按钮不再复活。
     _historyReady = true;
     _flushPendingReplays();
-    // 本地首屏就绪即放行启动黑层；服务端历史回填写后台，不挡入场。
-    if (!_bootPreloadGate.isCompleted) _bootPreloadGate.complete();
-    unawaited(_pullServerHistory());
+    // 本地有缓存：本地首屏就绪即放行启动黑层；服务端增量回填写后台，不挡入场。
+    // 本地为空（重装/重新登录）：等首次服务端回填落地（有上限）再放行，
+    // 保证黑层撤掉时主界面已经带着历史内容。
+    final Future<int> serverPull = _pullServerHistory();
+    if (_hasRestoredLocalHistory || !_awaitServerHistoryOnEmpty) {
+      if (!_bootPreloadGate.isCompleted) _bootPreloadGate.complete();
+      unawaited(serverPull);
+    } else {
+      unawaited(() async {
+        try {
+          await serverPull.timeout(_bootServerHistoryWaitMax);
+        } catch (_) {
+          // 超时/异常不挡入场：回填继续在后台跑，到了照常合并上屏
+        }
+        if (!_bootPreloadGate.isCompleted) _bootPreloadGate.complete();
+      }());
+    }
     // 内联规划流恢复（2026-12-11）：本地历史与本机规划绑定就绪后，按
     // sessionId 从服务端拉回整条问答流（含最终行程卡），重启不再丢卡。
     unawaited(_restorePlanFlowSession());
   }
+
+  /// 本次启动是否从本地恢复了至少一条可见消息（决定首屏闸门要不要等网络）。
+  bool _hasRestoredLocalHistory = false;
 
   /// 放行本地历史加载期间压住的补投事件（见 [_pendingReplays]）。
   void _flushPendingReplays() {
@@ -1454,11 +1488,22 @@ class MobileChatController extends ChangeNotifier {
     // 换算成锚点才能命中；text 供旧行（无 clientMessageId）兜底定位。
     String? userText;
     String? anchorId;
+    final List<String> turnMessageIds = <String>[];
     try {
       final int idx =
           messages.indexWhere((ChatMessage m) => m.messageId == messageId);
       if (idx >= 0) {
         anchorId = turnAnchorOfMessage(messages[idx]);
+        // 同一轮的全部消息 id（用户锚 + 助手分泡 + 语音条等派生泡）一并交给
+        // 服务端记墓碑（2026-12-19）：此前只传锚 id，语音条按独立 messageId
+        // 落 WAL，删轮后换设备回填会复活。
+        final String anchor = anchorId ?? messages[idx].messageId;
+        for (final ChatMessage m in messages) {
+          final String? a = turnAnchorOfMessage(m);
+          if (m.messageId == anchor || (a != null && a == anchor)) {
+            if (m.messageId.isNotEmpty) turnMessageIds.add(m.messageId);
+          }
+        }
         // 按文本兜底只用于有轮次锚的旧轮次（旧行没有 clientMessageId）。主动消息
         // （明日预览 / 提醒 / 主动触达）不属于任何一轮，但它的气泡 id 就是服务端
         // 对话历史里的 messageId——只按 id 删，不拿正文去匹配，避免误删同文的其他消息。
@@ -1471,14 +1516,19 @@ class MobileChatController extends ChangeNotifier {
         debugPrint("[MobileChatController] 消息删除落盘失败: $e");
       }),
     );
-    unawaited(_notifyServerDeleteTurn(anchorId ?? messageId, userText));
+    unawaited(_notifyServerDeleteTurn(anchorId ?? messageId, userText,
+        messageIds: turnMessageIds));
     notifyListeners();
   }
 
   /// 通知服务端删除单轮（chat thread 摘除 + WAL 墓碑）。失败不打断本地删除。
   Future<void> _notifyServerDeleteTurn(
-      String userMessageId, String? userText) async {
+      String userMessageId, String? userText,
+      {List<String>? messageIds}) async {
     try {
+      final String sessionId = _activeSessionKey == _mainSessionKey
+          ? ApiConfig.effectiveActorId
+          : _activeSessionKey;
       final http.Response res = await NbHttp.post(
         Uri.parse("${ApiConfig.httpBase}/api/chat-data/delete-turn"),
         headers: <String, String>{
@@ -1486,8 +1536,10 @@ class MobileChatController extends ChangeNotifier {
           ...AccessCredentialStore.instance.authHeaders,
         },
         body: jsonEncode(<String, dynamic>{
-          "sessionId": ApiConfig.effectiveActorId,
+          "sessionId": sessionId,
           "messageId": userMessageId,
+          if (messageIds != null && messageIds.isNotEmpty)
+            "messageIds": messageIds,
           if (userText != null && userText.trim().isNotEmpty)
             "text": userText.trim().length > 4000
                 ? userText.trim().substring(0, 4000)
@@ -1776,7 +1828,7 @@ class MobileChatController extends ChangeNotifier {
         final String? anchor = turnAnchorOfMessage(m);
         final bool hit = deleted.contains(m.messageId) ||
             (anchor != null && deleted.contains(anchor)) ||
-            (clearBefore > 0 && m.timestamp.millisecondsSinceEpoch <= clearBefore);
+            (clearBefore > 0 && chatMessageTimelineKey(m) <= clearBefore);
         if (hit) doomed.add(m.messageId);
       }
       for (final String id in doomed) {
@@ -1965,12 +2017,23 @@ class MobileChatController extends ChangeNotifier {
     // 对这个前缀范围做（批次内新插入的分泡不算——同文/互为片段是刻意形态）。
     final int preexistingAssistantCount = localAssistants.length;
 
+    // 锚 id 是否权威（服务端/客户端真实消息 id）。旧线程存储兜底生成的历史 id
+    // 以 hist- 开头，只有这种才允许按原文兜底匹配；新 WAL 轮次一律按 id 对齐。
+    bool isAuthoritativeAnchorId(String id) =>
+        id.isNotEmpty && !id.startsWith("hist-");
+
     bool turnExistsLocally(List<ChatMessage> turn) {
       final ChatMessage anchor = turn.first;
       if (anchor.role != "user") return false;
+      final String anchorId = anchor.messageId.trim();
       final String anchorText = anchor.text.trim();
-      if (localUserIds.contains(anchor.messageId)) return true;
-      if (localUserTexts.contains(anchorText)) return true;
+      if (anchorId.isNotEmpty && localUserIds.contains(anchorId)) return true;
+      // 权威锚 id 匹配不上就是新的一轮：同一句「在吗/嗯」发过多次是不同轮，
+      // 按文本兜底会把新轮误判成已存在 → 它的回复永远不回填（2026-12-19 根修）。
+      if (isAuthoritativeAnchorId(anchorId)) return false;
+      if (anchorText.isNotEmpty && localUserTexts.contains(anchorText)) {
+        return true;
+      }
       // 纯图轮：本地气泡文案与服务端视觉占位文案不同，视为同一轮
       if (anchorText == "（见图）" && localUserTexts.any((t) => t == "（见图）")) {
         return true;
@@ -1978,7 +2041,28 @@ class MobileChatController extends ChangeNotifier {
       return false;
     }
 
-    bool assistantKnown(ChatMessage m) {
+    List<ChatMessage> localTurnOf(ChatMessage anchor) {
+      int start = -1;
+      final String anchorId = anchor.messageId.trim();
+      if (anchorId.isNotEmpty) {
+        start = target.indexWhere(
+          (m) => m.role == "user" && m.messageId == anchorId,
+        );
+      }
+      // 权威 id 没命中 = 这轮本地没有；按文本兜底只会指到历史里同文的另一轮，
+      // 把本轮回复补到旧轮下面（2026-12-19 根修）。只有 hist- 旧行才按文本找。
+      if (start < 0 && !isAuthoritativeAnchorId(anchorId)) {
+        start = target.indexWhere(
+          (m) => m.role == "user" && m.text.trim() == anchor.text.trim(),
+        );
+      }
+      if (start < 0) return const <ChatMessage>[];
+      int end = target.indexWhere((m) => m.role == "user", start + 1);
+      if (end < 0) end = target.length;
+      return target.sublist(start, end);
+    }
+
+    bool assistantKnown(ChatMessage m, {ChatMessage? anchor}) {
       final String text = m.text.trim();
       // 透传写穿已用服务端 messageId 落过同一条：历史回填不再插双份。
       if (m.messageId.isNotEmpty && localAssistantIds.contains(m.messageId))
@@ -2000,10 +2084,22 @@ class MobileChatController extends ChangeNotifier {
       final bool fromBubbles = bubbleBackfillIds.contains(m.messageId);
       // 分泡回填消息跳过批量内精确文本去重：同文分泡是刻意形态，逐泡都要落。
       if (!fromBubbles && backfilledAssistantTexts.contains(text)) return true;
-      if (localUserTexts.contains(text)) return true;
-      final Iterable<ChatMessage> dedupeScope = fromBubbles
+      // 注：不再拿「助手正文 == 某条用户原文」判重——同文问答会被整条吞掉（2026-12-19）。
+      Iterable<ChatMessage> dedupeScope = fromBubbles
           ? localAssistants.take(preexistingAssistantCount)
           : localAssistants;
+      // 包含关系去重只认同一轮内的本地助手消息：跨轮比较会把「同一句话问两遍
+      // → 同样的短回复」第二条误判为重复吞掉（2026-12-19 根修）。权威锚的新轮
+      // 本地没有任何同轮消息，直接不做包含去重，只认 messageId 精确命中。
+      if (anchor != null) {
+        final Iterable<ChatMessage> sameTurn = localTurnOf(anchor)
+            .where((x) => x.role == "assistant" && x.text.trim().isNotEmpty);
+        dedupeScope = isAuthoritativeAnchorId(anchor.messageId.trim())
+            ? sameTurn
+            : sameTurn.isNotEmpty
+                ? sameTurn
+                : dedupeScope;
+      }
       for (final ChatMessage local in dedupeScope) {
         final String lt = local.text.trim();
         // 包含关系去重：服务端合并正文 ↔ 本地分泡互为片段时视为同一条回复
@@ -2091,24 +2187,6 @@ class MobileChatController extends ChangeNotifier {
     // 任何结构化卡块」时，把服务端卡标记补到末条助手正文并落盘。
     final RegExp cardBlockRe =
         RegExp(r"\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]");
-
-    List<ChatMessage> localTurnOf(ChatMessage anchor) {
-      int start = -1;
-      if (anchor.messageId.isNotEmpty) {
-        start = target.indexWhere(
-          (m) => m.role == "user" && m.messageId == anchor.messageId,
-        );
-      }
-      if (start < 0) {
-        start = target.indexWhere(
-          (m) => m.role == "user" && m.text.trim() == anchor.text.trim(),
-        );
-      }
-      if (start < 0) return const <ChatMessage>[];
-      int end = target.indexWhere((m) => m.role == "user", start + 1);
-      if (end < 0) end = target.length;
-      return target.sublist(start, end);
-    }
 
     bool repairTurnCards(List<ChatMessage> turn) {
       if (turn.isEmpty || turn.first.role != "user") return false;
@@ -2384,7 +2462,7 @@ class MobileChatController extends ChangeNotifier {
         continue;
       }
       for (final ChatMessage m in turn) {
-        if (m.role == "assistant" && assistantKnown(m)) {
+        if (m.role == "assistant" && assistantKnown(m, anchor: turn.first)) {
           if (syncAssistantTimelineFromHistory(m)) mutated = true;
           if (repairAssistantOrderAfterVoice(m)) mutated = true;
           if (upgradeAssistantInPlace(m)) mutated = true;
@@ -4457,6 +4535,9 @@ class MobileChatController extends ChangeNotifier {
     // 因此直透）。这里统一过一次协议帧清洗；服务端出口已净化，此层为兜底。
     final String chunk =
         stripAssistantProtocolFrames(payload["chunk"]?.toString() ?? "");
+    // 流式正文里的内嵌图（行程成稿的景点实拍）一到即预热：滚动到那一段时
+    // 图已在磁盘，不再是「文字先到、图后爬」。无图正文在函数内快速返回。
+    warmIncomingTextMedia(chunk);
     final String? traceId = payload["traceId"]?.toString();
     _rememberTraceThread(traceId, threadKey);
     final String id = payload["messageId"]?.toString() ??
@@ -5033,6 +5114,10 @@ class MobileChatController extends ChangeNotifier {
     if (mediaCards != null && mediaCards.isNotEmpty) {
       warmIncomingMediaCards(mediaCards);
     }
+    // 收口正文里的内嵌图同样预热（2026-12-19）：流式 chunk 可能把 markdown 图
+    // 语法切断（`![名](` / `url)` 分属两帧），最终 finalText 才是完整口径；
+    // 已在 chunk 阶段入队的 URL 由内部去重表跳过，不会重复下载。
+    warmIncomingTextMedia(finalText);
     for (final List<Map<String, dynamic>>? blocks in <List<Map<String, dynamic>>?>[
       renderBlocks,
       replyBlocks,

@@ -25,7 +25,7 @@ process.env.AGENT_TOKENJUICE_ENABLED = "0";
 // 该行为的验收在 scripts/e2e-tool-arch.ts 台架里做。
 process.env.AGENT_TOOL_ARCH = "legacy";
 
-const { streamCompletionWithTools, safeTruncateDigest, trimHistoryForSummary, selectRelevantTools } = await import(
+const { streamCompletionWithTools, safeTruncateDigest, trimHistoryForSummary } = await import(
   "../src/external-model/openai-compatible-tool-loop.js"
 );
 const { resetLlmUsageAuditForTest } = await import("../src/services/llm-token-audit.js");
@@ -275,7 +275,7 @@ function sumTokens(recs: Array<Record<string, unknown>>) {
 
 /* ---------------- 基准用例 ---------------- */
 
-test("A. 并行规划 + 探测通过：2 次 LLM 调用，汇总不带 schema", async () => {
+test("A. 全成功不探测：第 2 次直接带 schema 作答（2 次 LLM 调用，无 probe）", async () => {
   resetLlmUsageAuditForTest();
 
   const { client, requests } = makeFakeClient([
@@ -285,7 +285,7 @@ test("A. 并行规划 + 探测通过：2 次 LLM 调用，汇总不带 schema", 
       { id: "call_a2", name: "bench_search", args: { query: "TSLA 股价 本周" } },
       { id: "call_a3", name: "bench_images", args: { query: "特斯拉 交付 现场" } },
     ]),
-    // 充分性探测（SUMMARIZE，无 tools 参数）：最终回答
+    // wave 1：工具全部成功 → 不探测，直接带 schema 再调一次；模型不调工具 → 作答收尾
     textChunks(FINAL_ANSWER_NEW),
   ]);
 
@@ -309,11 +309,11 @@ test("A. 并行规划 + 探测通过：2 次 LLM 调用，汇总不带 schema", 
   assert.ok(out.includes("46.6"), `最终回答应包含事实锚点，实际: ${out.slice(0, 80)}`);
   assert.equal(streamed, out, "汇总应完整流式推送给前端");
   const recs = readAudit("bench-plan");
-  assert.equal(recs.length, 2, "应为 2 次 LLM 调用（规划 + 无 schema 汇总）");
-  // 硬证据：第 2 次请求是汇总调用，请求体不带 tools（不重发 schema）
+  assert.equal(recs.length, 2, "应为 2 次 LLM 调用（选择工具 + 带 schema 作答）");
+  // 硬证据：2026-12-19 起删除充分性探测，第 2 次请求仍带 schema（模型可自决续调工具）
   assert.ok(requests.length >= 2, "至少发出 2 次请求");
-  assert.ok(Array.isArray(requests[0].tools), "规划请求应携带工具 schema");
-  assert.equal(requests[1].tools, undefined, "汇总调用请求体不应携带 tools schema");
+  assert.ok(Array.isArray(requests[0].tools), "第 1 次请求应携带工具 schema");
+  assert.ok(Array.isArray(requests[1].tools), "第 2 次请求同样携带 schema（不再有无 schema 探测）");
 
   const agg = sumTokens(recs);
   // eslint-disable-next-line no-console
@@ -412,17 +412,15 @@ test("D. 持续失败 → replan 波次：带 schema 重规划，模型基于知
   console.log(`[BENCH-D] ${JSON.stringify(sumTokens(recs))}`);
 });
 
-test("E. 探测升级：NEED_MORE_TOOLS → replan 继续取数 → 最终汇总", async () => {
+test("E. 多步取数：模型自行续波（search → fetch → 作答），全程带 schema，无探测标记", async () => {
   resetLlmUsageAuditForTest();
 
   const { client, requests } = makeFakeClient([
     // wave 0（PLAN）：搜索
     toolCallChunks([{ id: "call_e1", name: "bench_search", args: { query: "特斯拉 Q2 交付" } }]),
-    // 探测：结果不足
-    textChunks("NEED_MORE_TOOLS\n还需要深读具体页面"),
-    // wave 1（REPLAN）：继续 fetch 深读
+    // wave 1：模型看到摘要后自判"还需深读"，继续调 fetch（不再有 NEED_MORE_TOOLS 逃生口）
     toolCallChunks([{ id: "call_e2", name: "bench_fetch", args: { query: "https://example.com/tsla" } }]),
-    // 探测：通过 → 最终回答
+    // wave 2：信息足够 → 直接作答，不调工具 → 循环由「模型不再发 tool_calls」终止
     textChunks(FINAL_ANSWER_NEW),
   ]);
 
@@ -440,30 +438,32 @@ test("E. 探测升级：NEED_MORE_TOOLS → replan 继续取数 → 最终汇总
   );
 
   assert.ok(out.includes("46.6"), `升级取数后应给出答案，实际: ${out.slice(0, 80)}`);
-  assert.ok(!streamed.includes("NEED_MORE_TOOLS"), "升级标记不得透出到前端流");
+  assert.ok(!streamed.includes("NEED_MORE_TOOLS"), "协议标记不得透出到前端流");
   assert.equal(streamed, out, "最终回答应完整流式推送");
   assert.equal(executed.length, 2, "应执行 2 个工具（search + fetch）");
   const recs = readAudit("bench-escalate");
-  assert.equal(recs.length, 4, "应为 4 次调用：规划 + 探测 + replan + 探测");
-  assert.ok(Array.isArray(requests[0].tools), "规划请求带 schema");
-  assert.equal(requests[1].tools, undefined, "探测请求不带 schema");
-  assert.ok(Array.isArray(requests[2].tools), "replan 请求带 schema");
-  assert.equal(requests[3].tools, undefined, "最终汇总请求不带 schema");
+  assert.equal(recs.length, 3, "应为 3 次调用：选择工具 + 续调工具 + 作答（无探测）");
+  assert.ok(Array.isArray(requests[0].tools), "第 1 波带 schema");
+  assert.ok(Array.isArray(requests[1].tools), "第 2 波带 schema（模型可自决续调）");
+  assert.ok(Array.isArray(requests[2].tools), "作答波带 schema（无无 schema 探测）");
 });
 
-test("E2. 探测轮旁白 + 标记不在首行：唯一出口拦下，可见正文为空仍升级 replan", async () => {
-  // 2026-11-26 真机泄漏形态：模型没按逃生指令把标记落在首行，先念了一句工具旁白。
-  // 汇总通道当时直推原始 delta，标记与旁白同时进了气泡和落库正文。
+test("E2. 无进展闸门：同工具同参且**结果不变** → 预警后切断，补一次收尾作答", async () => {
+  // 2026-12-19 删除充分性探测后的确定性兜底回归：
+  // 模型陷入「同工具同参」重试时，波次没有上限，必须由 noProgress 闸门打断。
+  // 判定口径（2026-12-19 误伤修正）：签名 = 调用 + 结果指纹，两者都没变才算无进展。
+  // 本用例结果恒定（mock 返回固定文本）= 真打转 → 第 3 次请求带预警，
+  // 第 4 波后切断工具续波，并补一次**不带 schema** 的收尾请求（不让用户拿到空回复）。
   resetLlmUsageAuditForTest();
 
+  const sameCall = () =>
+    toolCallChunks([{ id: "call_loop", name: "bench_search", args: { query: "黄金 报价" } }]);
   const { client, requests } = makeFakeClient([
-    // wave 0（PLAN）：搜索
-    toolCallChunks([{ id: "call_e2_1", name: "bench_search", args: { query: "黄金 报价" } }]),
-    // 探测：旁白句 + 第二行才是标记
-    textChunks("先补查询：bench_search quote XAUUSD、bench_search quote XAGUSD。\nNEED_MORE_TOOLS"),
-    // wave 1（REPLAN）：继续取数
-    toolCallChunks([{ id: "call_e2_2", name: "bench_fetch", args: { query: "https://example.com/gold" } }]),
-    // 探测：通过 → 最终回答
+    sameCall(),
+    sameCall(),
+    sameCall(),
+    sameCall(),
+    // 第 5 次 = 补偿请求（不带 schema）→ 模型基于已有回执作答
     textChunks(FINAL_ANSWER_NEW),
   ]);
 
@@ -477,17 +477,120 @@ test("E2. 探测轮旁白 + 标记不在首行：唯一出口拦下，可见正�
       streamed += d;
     },
     ctx,
-    { tools: FAKE_TOOLS as never, maxRounds: 4, audit: { sessionId: "bench-escape-leak" } },
+    // maxRounds 给足 8：若闸门生效，应在上限之前停
+    { tools: FAKE_TOOLS as never, maxRounds: 8, audit: { sessionId: "bench-noprogress" } },
   );
 
-  assert.ok(!streamed.includes("NEED_MORE_TOOLS"), "升级标记不得出现在前端流任何位置");
-  assert.ok(!streamed.includes("bench_search"), "工具旁白不得出现在前端流");
-  assert.ok(!out.includes("NEED_MORE_TOOLS"), "定稿同样不含标记（定稿 = 放出）");
-  assert.ok(!out.includes("bench_search"), "定稿同样不含旁白");
-  assert.equal(out, FINAL_ANSWER_NEW, "收尾答案原样定稿");
-  assert.equal(executed.length, 2, "旁白轮零可见正文 → 探测判为结果不足，升级 replan");
-  assert.equal(requests[1].tools, undefined, "探测请求不带 schema");
-  assert.ok(Array.isArray(requests[2].tools), "replan 请求带 schema");
+  assert.equal(executed.length, 1, "轮内去重：同工具同参只真实执行 1 次");
+  assert.equal(requests.length, 5, "4 波工具续波后切断，第 5 次只允许一次收尾请求");
+  assert.equal(requests[4].tools, undefined, "收尾请求不得携带工具 schema（不能再续波）");
+  assert.equal(out, FINAL_ANSWER_NEW, "切断后必须补出正文，不能给用户空回复");
+  assert.equal(streamed, out, "收尾正文应完整流式推送");
+  // 硬证据：第 3 次请求（index 2）已经带上确定性预警，模型有一次自救机会
+  const thirdUserContent = JSON.stringify(requests[2].messages);
+  assert.ok(
+    thirdUserContent.includes("[重复调用]"),
+    "第 3 次请求必须注入[重复调用]预警，先让模型自救再切断",
+  );
+  assert.ok(
+    !JSON.stringify(requests[1].messages).includes("[重复调用]"),
+    "第 2 次请求不应提前预警（只重复了一次，可能是正常补查）",
+  );
+});
+
+test("E3. 合法轮询不被误杀：同参但结果每次在变 → 不计无进展", async () => {
+  // 误伤回归（2026-12-19）：agent_browser.wait_for 等元素出现、后台任务状态轮询，
+  // 参数天然不变，但每次拿回的结果在变。若闸门只看「同工具同参」会把这类正常
+  // 场景判成卡死并强制收尾——本用例锁住「结果变了 = 有进展」这条口径。
+  //
+  // 为什么用失败路径模拟：轮内去重缓存对**成功**结果一直复用（同参第二次不真执行，
+  // 结果必然相同，本就该判无进展）；失败结果落定即摘除缓存，后续波次才会真实重跑。
+  // 因此「同参 + 每次真实执行 + 结果不同」在真实系统里出现于轮询/重试场景。
+  resetLlmUsageAuditForTest();
+
+  const sameCall = () =>
+    toolCallChunks([{ id: "call_wait", name: "bench_search", args: { query: "任务状态" } }]);
+  const { client, requests } = makeFakeClient([
+    sameCall(),
+    sameCall(),
+    sameCall(),
+    sameCall(),
+    sameCall(),
+    // 第 5 波仍未被误杀 → 模型终于作答
+    textChunks(FINAL_ANSWER_NEW),
+  ]);
+
+  let executedCount = 0;
+  const ctx = {
+    executeTool: async () => {
+      executedCount += 1;
+      // 同参每次真实执行（失败不进去重缓存），且每次失败信息不同：
+      // 模拟 wait_for / 后台任务「状态在推进但这一轮还没成功」。
+      return { ok: false, result: { error: `upstream 500 attempt ${executedCount}` } };
+    },
+  };
+
+  const out = await streamCompletionWithTools(
+    client,
+    "deepseek-chat",
+    makeMessages() as never,
+    () => {},
+    ctx as never,
+    { tools: FAKE_TOOLS as never, maxRounds: 8, audit: { sessionId: "bench-polling" } },
+  );
+
+  assert.ok(out.includes("46.6"), `轮询推进后应正常作答，实际: ${out.slice(0, 80)}`);
+  assert.equal(requests.length, 6, "结果每波都在变 → 不得被无进展闸门切断");
+  assert.ok(executedCount > 5, "每次轮询都应真实执行（失败结果不进去重缓存）");
+  // 且全程不得出现误导性预警
+  for (const req of requests) {
+    assert.ok(
+      !JSON.stringify(req.messages).includes("[重复调用]"),
+      "结果在变化的轮询不得被告知「你在重复」",
+    );
+  }
+});
+
+test("E4. 空收尾补偿：模型对工具结果零产出 → 补一次无 schema 请求后作答", async () => {
+  // 任务完成性回归（2026-12-19）：删除充分性探测后，探测原本兼作「模型不产出
+  // 正文时替它作答」的兜底。弱模型偶发对已成功的工具结果返回空 content，而
+  // 搜索/天气类按产品口径不做确定性文本投影——不补就会给用户空回复。
+  // 契约：只在「本波零产出 + 本轮有成功回执」时补一次，且请求不带工具 schema。
+  resetLlmUsageAuditForTest();
+
+  const { client, requests } = makeFakeClient([
+    toolCallChunks([{ id: "call_empty", name: "bench_search", args: { query: "特斯拉 Q2 交付" } }]),
+    // wave 1：工具成功，但模型零产出
+    textChunks(""),
+    // wave 2：补偿请求（无 schema）→ 模型基于已有结果作答
+    textChunks(FINAL_ANSWER_NEW),
+  ]);
+
+  let streamed = "";
+  const { ctx, executed } = makeCtx();
+  const out = await streamCompletionWithTools(
+    client,
+    "deepseek-chat",
+    makeMessages() as never,
+    (d: string) => {
+      streamed += d;
+    },
+    ctx,
+    { tools: FAKE_TOOLS as never, maxRounds: 6, audit: { sessionId: "bench-empty-finalize" } },
+  );
+
+  assert.equal(executed.length, 1, "工具只真实执行一次");
+  assert.equal(out, FINAL_ANSWER_NEW, "零产出时必须补出正文，不能给用户空回复");
+  assert.equal(streamed, out, "补偿正文应完整流式推送");
+  assert.equal(requests.length, 3, "工具波 + 空波 + 一次补偿，共 3 次请求");
+  assert.ok(Array.isArray(requests[1].tools), "空波仍是正常波次（带 schema）");
+  assert.equal(requests[2].tools, undefined, "补偿请求不得携带工具 schema");
+  assert.ok(
+    JSON.stringify(requests[2].messages).includes("工具已经执行完毕"),
+    "补偿请求必须带上收尾指令",
+  );
+  const recs = readAudit("bench-empty-finalize");
+  assert.equal(recs.length, 3, "审计应记录 3 次 LLM 调用（补偿只补一次）");
 });
 
 test("F. 轮内去重缓存：同工具+同参数的重复调用只真实执行 1 次", async () => {
@@ -594,49 +697,11 @@ test("H2. trimHistoryForSummary：指代早期对话时禁止裁剪（防引用�
   assert.equal(trimHistoryForSummary(short as never, 4, "帮我看下最新天气").length, 2);
 });
 
-/* ---------------- 工具可见性路由（假搜索/串台防线的行为闸） ---------------- */
+/* ---------------- 工具可见性路由（假搜索/串台防线） ---------------- */
 
-test("J. selectRelevantTools：搜索/记忆措辞召回对应工具，追问轮不召回长期记忆工具", () => {
-  const all = [
-    fakeTool("search_web", "联网搜索：输入查询词返回实时网页搜索结果，适合新闻、行情、事实核查。"),
-    fakeTool("fetch_web", "网页正文抓取：给定 URL 抓取并清洗正文。"),
-    fakeTool("brain.recall", "长期记忆检索：按语义检索历史对话记忆。"),
-    fakeTool("brain.remember", "长期记忆写入：保存用户陈述的个人事实。"),
-    fakeTool("clock.get_current_time", "获取当前时间。"),
-    fakeTool("weather.get_local", "查询本地天气。"),
-    fakeTool("wallet.get_balance", "查询钱包余额。"),
-    fakeTool("schedule.create_task", "创建日程任务。"),
-  ];
-  const visibleNames = (text: string) =>
-    selectRelevantTools(text, all as never).map(
-      (t: { function: { name: string } }) => t.function.name,
-    );
-
-  // 1. 口语化搜索措辞 → search_web 必须可见（假搜索防线第一环）
-  for (const text of ["帮我查查孙宇晨的八卦", "孙宇晨最近怎么样了", "吃个瓜，有什么爆料"]) {
-    const visible = visibleNames(text);
-    assert.ok(
-      visible.includes("search_web"),
-      `搜索措辞 "${text}" 必须召回 search_web，实际: ${visible.join(",")}`,
-    );
-  }
-
-  // 2. 记忆措辞 → brain.recall 可见（记忆检索工具化：LLM 在 PLAN 阶段自主决定调用）
-  for (const text of ["还记得我们上次聊的那个项目吗", "你上次提到的事我忘了"]) {
-    const visible = visibleNames(text);
-    assert.ok(
-      visible.includes("brain.recall"),
-      `记忆措辞 "${text}" 必须召回 brain.recall，实际: ${visible.join(",")}`,
-    );
-  }
-
-  // 3. 任务追问轮 → 不召回 brain.recall（长期记忆不灌进任务轮，串台根治）
-  for (const text of ["你确定？", "再帮我看看"]) {
-    const visible = visibleNames(text);
-    assert.ok(
-      !visible.includes("brain.recall"),
-      `追问 "${text}" 不得召回 brain.recall（防跨会话记忆串台），实际: ${visible.join(",")}`,
-    );
-  }
-});
+// 原「J. selectRelevantTools 关键词召回」测试已删除（2026-12-19）：旧的关键词
+// 分类召回（selectRelevantTools）在 2026-11-20 归一中被移除，由「可视面装配
+// （residency SOT 常驻面）+ 延迟目录 BM25」取代。搜索/记忆能力的可见性由常驻
+// 名单保证（web_search / brain.recall 无条件常驻，强于旧的关键词召回），常驻
+// 名单由 test/exposure-guard.test.ts 全量快照守护，此处不再重复断言。
 

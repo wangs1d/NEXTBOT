@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { requireActor } from "../../http/request-actor.js";
 import { travelTileCache } from "../../services/travel-tile-cache.js";
 import { amapJsKey, amapJsSecurityCode } from "../../services/ride-map-config.js";
 import {
@@ -16,6 +17,7 @@ import { poiCache as poiCacheStore } from "../../skills/travel-planning/poi-cach
 import { travelPlanStore } from "../../skills/travel-planning/travel-plan-store.js";
 import { getTravelSourceHealth } from "../../skills/travel-planning/source-health-check.js";
 import { travelMemoir } from "../../services/travel-memoir-service.js";
+import { travelPlanPayloadStore } from "../../services/travel-plan-payload-store.js";
 import { amapRouteGeometry, type AmapRouteStep } from "../../services/route-duration-service.js";
 
 /**
@@ -46,37 +48,6 @@ import { amapRouteGeometry, type AmapRouteStep } from "../../services/route-dura
  */
 
 const webRoot = join(serverRoot(), "web", "travel-map");
-
-/** 内存行程载荷：id → { payload, createdAt } */
-interface StoredPlan {
-  payload: unknown;
-  createdAt: number;
-}
-const plans = new Map<string, StoredPlan>();
-
-/** 容量与时效约束：最多 32 份、每份 24h 过期（懒清理） */
-const MAX_PLANS = 32;
-const PLAN_TTL_MS = 24 * 60 * 60 * 1000;
-
-function prunePlans(): void {
-  const now = Date.now();
-  for (const [id, item] of plans) {
-    if (now - item.createdAt > PLAN_TTL_MS) plans.delete(id);
-  }
-  while (plans.size > MAX_PLANS) {
-    // 淘汰最旧的一份
-    let oldestId = "";
-    let oldestAt = Number.POSITIVE_INFINITY;
-    for (const [id, item] of plans) {
-      if (item.createdAt < oldestAt) {
-        oldestAt = item.createdAt;
-        oldestId = id;
-      }
-    }
-    if (!oldestId) break;
-    plans.delete(oldestId);
-  }
-}
 
 /** 手机 UA 判定：决定 /travel-map 走竖屏版还是桌面版 */
 const MOBILE_UA_RE =
@@ -623,27 +594,49 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
     });
   });
 
+  /**
+   * 账号隔离（2026-12-17 收口，2026-12-18 下沉到存储层）：行程相关取件/导航/回忆录
+   * 一律只认本人的行程。planId 既可能是本进程内存载荷（`travelPlanPayloadStore`），
+   * 也可能是仓库行程（`travelPlanStore`，plan-…）；两种来源的 `getForActor` 都只在
+   * 本人名下命中，不属于本人（含不存在）一律 404，不泄露存在性。
+   */
+  const ownedPlanId = (request: FastifyRequest, reply: FastifyReply, rawPlanId: unknown): string | null => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return null;
+    const planId = String(rawPlanId ?? "").trim();
+    const owned =
+      !!planId &&
+      (travelPlanPayloadStore.getForActor(actorId, planId) !== undefined ||
+        !!travelPlanStore.getForActor(actorId, planId));
+    if (!owned) {
+      void reply.code(404).send({ error: "plan not found" });
+      return null;
+    }
+    return planId;
+  };
+
   /** POST /travel-plans — 桌面应用下发行程载荷，返回取数 id */
   app.post("/travel-plans", async (req: FastifyRequest, reply) => {
+    const actorId = requireActor(req, reply);
+    if (!actorId) return;
     const body = req.body as unknown;
     if (!body || typeof body !== "object") {
       return reply.code(400).send({ error: "payload must be a JSON object" });
     }
-    prunePlans();
-    const id = randomUUID().replace(/-/g, "").slice(0, 16);
-    plans.set(id, { payload: body, createdAt: Date.now() });
-    return reply.send({ id, url: `/travel-map?id=${id}` });
+    return reply.send(travelPlanPayloadStore.putForActor(actorId, body));
   });
 
-  /** GET /travel-plans/:id — 页面同源取回行程载荷 */
+  /** GET /travel-plans/:id — 页面同源取回行程载荷（仅本人） */
   app.get("/travel-plans/:id", async (req, reply) => {
+    const actorId = requireActor(req, reply);
+    if (!actorId) return;
     const { id } = req.params as { id: string };
-    const item = plans.get(id);
-    if (!item) {
+    const payload = travelPlanPayloadStore.getForActor(actorId, id);
+    if (payload === undefined) {
       return reply.code(404).send({ error: "plan not found or expired" });
     }
     reply.header("Cache-Control", "no-store");
-    return reply.send(item.payload);
+    return reply.send(payload);
   });
 
   // ══════════════════ 导航会话（手机端通用导航能力，旅游规划首个使用方） ══════════════════
@@ -662,8 +655,10 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
       providerId?: string;
       mode?: string;
     };
+    const planId = ownedPlanId(req, reply, body.planId);
+    if (!planId) return;
     try {
-      const view = navigationSessions.create(String(body.planId ?? ""), {
+      const view = navigationSessions.create(planId, {
         stops: body.stops,
         startIndex: body.startIndex,
         providerId: body.providerId,
@@ -682,8 +677,10 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
   /** GET /travel-map/nav/session?planId= — 恢复活跃会话（无活跃会话返回 null） */
   app.get("/travel-map/nav/session", async (req, reply) => {
     const q = req.query as { planId?: string };
+    const planId = ownedPlanId(req, reply, q.planId);
+    if (!planId) return;
     reply.header("Cache-Control", "no-store");
-    return reply.send({ session: navigationSessions.getActive(String(q.planId ?? "")) });
+    return reply.send({ session: navigationSessions.getActive(planId) });
   });
 
   /**
@@ -726,7 +723,8 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
       reason?: string;
       fix?: { lat?: number; lng?: number; acc?: number; distM?: number; remainingM?: number };
     };
-    const planId = String(body.planId ?? "");
+    const planId = ownedPlanId(req, reply, body.planId);
+    if (!planId) return;
     const autoArrive = body.reason === "arrive" && !!body.fix && typeof body.fix === "object";
     const actions: Record<string, () => NavSessionView> = {
       arrive: () => {
@@ -770,8 +768,10 @@ export function registerTravelMapRoutes(app: FastifyInstance): void {
   /** GET /travel-map/memoir/data?planId= — 回忆录聚合数据（足迹+订单+账本+照片） */
   app.get("/travel-map/memoir/data", async (req, reply) => {
     const q = req.query as { planId?: string };
-    const planId = String(q.planId ?? "").trim();
-    if (!planId) return reply.code(400).send({ error: "planId is required" });
+    if (!String(q.planId ?? "").trim()) return reply.code(400).send({ error: "planId is required" });
+    // 回忆录聚合足迹+订单+账本+照片：只允许本人取（账号隔离 2026-12-17）
+    const planId = ownedPlanId(req, reply, q.planId);
+    if (!planId) return;
     const memoir = await travelMemoir.build(planId);
     if (!memoir) return reply.code(404).send({ error: "plan not found" });
     reply.header("Cache-Control", "no-store");

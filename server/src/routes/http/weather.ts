@@ -33,8 +33,8 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     // 身份（2026-12-12）：从请求凭据裁决，不再读 body 自报值。
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
-    const task = scheduleTaskService.getTask(taskId);
-    if (!task || task.sessionId !== actorId || task.kind !== "weather_brief") {
+    const task = scheduleTaskService.getTaskForActor(actorId, taskId);
+    if (!task || task.kind !== "weather_brief") {
       return reply.code(400).send({ ok: false, message: "任务不存在或类型不是天气简报" });
     }
     const prefs = weatherPrefsService.get(actorId);
@@ -121,7 +121,7 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       if (explicitMorning === false) {
         if (prev?.weatherTaskId) {
           try {
-            await scheduleTaskService.updateTask(prev.weatherTaskId, { status: "cancelled" });
+            await scheduleTaskService.updateTaskForActor(ownerId, prev.weatherTaskId, { status: "cancelled" });
           } catch {
             /* ignore */
           }
@@ -157,9 +157,9 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
             return reply.code(400).send({ ok: false, message: "morningFirstRunAt 须为未来时间" });
           }
           if (taskId) {
-            const existing = scheduleTaskService.getTask(taskId);
+            const existing = scheduleTaskService.getTaskForActor(ownerId, taskId);
             if (existing) {
-              await scheduleTaskService.updateTask(taskId, {
+              await scheduleTaskService.updateTaskForActor(ownerId, taskId, {
                 runAt: runAt.toISOString(),
                 recurrence: "daily",
                 timezone: tz,
@@ -170,7 +170,7 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
             }
           }
           if (!taskId) {
-            const task = await scheduleTaskService.createTask({
+            const task = await scheduleTaskService.createTaskForActor(ownerId, {
               sessionId: ownerId,
               title: "每日天气与穿衣提示",
               description: "基于已保存位置生成当日天气与穿衣建议（Open-Meteo）",
@@ -182,9 +182,9 @@ export function registerWeatherRoutes(app: FastifyInstance, deps: HttpRouteDeps)
             taskId = task.taskId;
           }
         } else if (taskId) {
-          const existing = scheduleTaskService.getTask(taskId);
+          const existing = scheduleTaskService.getTaskForActor(ownerId, taskId);
           if (existing && existing.status !== "active") {
-            await scheduleTaskService.updateTask(taskId, { status: "active" });
+            await scheduleTaskService.updateTaskForActor(ownerId, taskId, { status: "active" });
           }
         } else {
           return reply.code(400).send({

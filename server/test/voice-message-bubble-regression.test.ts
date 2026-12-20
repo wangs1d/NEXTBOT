@@ -85,12 +85,20 @@ test("可见性：语音输出只暴露语音条入口，不存在的「只出�
   );
 });
 
-test("默认分支：发语音漏填 action 时落可见语音条，而不是无 UI 播报", async () => {
-  const { COMPOSITE_ACTION_SPECS } = await import(
+test("语音入口收口：voice 复合工具已删除，只保留常驻的 voice.send_message", async () => {
+  const { COMPOSITE_ACTION_SPECS, DIRECTLY_EXPOSED_COMPOSITE_TOOLS } = await import(
     "../src/external-model/composite-chat-tools.js"
   );
-  const voice = COMPOSITE_ACTION_SPECS.find((s) => s.name === "voice");
-  assert.equal(voice?.defaultAction, "message");
+  assert.equal(
+    COMPOSITE_ACTION_SPECS.find((s) => s.name === "voice"),
+    undefined,
+    "voice 复合工具与常驻 voice.send_message 重复，不得再暴露",
+  );
+  assert.equal(
+    DIRECTLY_EXPOSED_COMPOSITE_TOOLS.has("voice.send_message"),
+    false,
+    "voice.send_message 不再被复合收编，无需白名单",
+  );
 });
 
 test("线程归属：voice.send_message 把工具上下文 sessionId 作为 threadId 交给推送层", async () => {

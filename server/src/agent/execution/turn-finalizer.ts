@@ -8,6 +8,10 @@ import { getDailyJournalService } from "../../services/daily-journal-service.js"
 import { getTurnWalService } from "../../services/turn-wal-service.js";
 import { isNotesChatSessionId } from "../master-chat-session.js";
 import { normalizeTraditionalToSimplified } from "../../utils/simplified-chinese.js";
+import {
+  detectToolProtocolResidue,
+  sanitizeAssistantVisibleText,
+} from "../../external-model/stream-chat-helpers.js";
 import type { EventToolTrace } from "../../agentic-memory/event-builder.js";
 
 export type FinishTurnMeta = {
@@ -55,6 +59,13 @@ export class TurnFinalizer {
       userText,
     });
     let sanitizedOutput = outputSafety?.sanitized ?? assistantText;
+    // 所有 Agent 回复出口的协议残渣闸门（覆盖非 chat handler 的旁聊/主动/任务路径）。
+    if (detectToolProtocolResidue(sanitizedOutput)) {
+      console.warn(
+        `[TurnFinalizer] stripped residual tool protocol markup before finalize (actor=${actorId}, chars=${sanitizedOutput.length})`,
+      );
+    }
+    sanitizedOutput = sanitizeAssistantVisibleText(sanitizedOutput);
 
     // 繁→简出口正规化（2026-10-11）：模型偶发把地名/常用词泄成繁体（「興義」），
     // 确定性 1:1 字符映射整串归一。先于记账执行，保证轨迹、
@@ -103,7 +114,9 @@ export class TurnFinalizer {
             planExecuteUsed: meta.planExecuteUsed,
             context: isNotesChatSessionId(sessionId) ? "notes" : "main",
           })
-          .catch(() => {});
+          .catch((walErr) => {
+            console.log(`[TurnFinalizer] WAL 空回复轮落盘失败: ${walErr}`);
+          });
       }
       return {
         text: "",

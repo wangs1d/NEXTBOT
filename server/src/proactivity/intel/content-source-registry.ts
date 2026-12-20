@@ -4,8 +4,10 @@
 //      注册即自动接入——内容类信号（finance/schedule/file/…）带自然语言 delta
 //      直送 intelService.ingest()，走「入口闸 → 面板 → 模型判断 → 成稿 → 统一管道」。
 //      以后新增任何传感器，不需要再写一条开口旁路。
-//   ② 轮询注册表（poll 型）：无传感器的内容源（RSS/订阅页/外部 API…）运行时
-//      registerSource({ id, cadenceMs, poll }) 即接入，同一套闸口与判断。
+//   ② 内容源接入（事件/hook 为主 + 轮询兜底）：新内容源首选 hook 即时推送
+//      （上游 webhook/IMAP 回调/SensorKernel feeder → registry.notify() 立刻入板）；
+//      只有上游确实无推送能力时才注册 poll 型源（RSS/订阅页/外部 API…），且必须
+//      声明 fallbackReason 或提供 probe 条件预检；统一走空转指数退避兜底。
 //
 // 已有自己开口链路的流**不进桥**（否则双投）：bill_parcel(billParcelIngest)、
 // interest(InterestWatcher)、message(message-watch-trigger)、finding(共享发现层)。
@@ -148,20 +150,32 @@ export function bridgeSensorKernelToIntel(
   return { unsubscribe, stats: () => ({ ...stats }) };
 }
 
-// ─── ② 轮询型内容源注册表 ──────────────────────────────────────────
+// ─── ② 内容源接入（事件/hook 为主 + 轮询兜底）──────────────────────
+
+export type ContentSourceTransport = "hook" | "poll";
 
 export type PollableContentSource = {
   /** 唯一 id（也用于环境开关 INTEL_SOURCE_<ID大写>=0） */
   id: string;
   label: string;
-  /** 轮询间隔；下限 60s */
-  cadenceMs: number;
+  /**
+   * 接入方式：hook = 事件推送（上游回调调用 registry.notify(id, items) 即时入板）；
+   * poll = 轮询兜底（仅上游无推送能力时使用，仍需 probe/退避）。缺省按是否提供 poll 推导。
+   */
+  transport?: ContentSourceTransport;
+  /**
+   * 轮询源必填其一：为什么不能 hook（上游无 webhook/推送能力）；与 probe 二者至少
+   * 提供一个，否则 registerSource 拒绝注册（防「能 hook 却偷懒纯轮询」回退）。
+   */
+  fallbackReason?: string;
+  /** 轮询间隔；下限 60s（hook 型不需要） */
+  cadenceMs?: number;
   enabled?: () => boolean;
   /**
-   * 拉取自 since 以来的新内容。返回的 input 里 actorId/source 由注册表强制
+   * 拉取自 since 以来的新内容（poll 型必需）。返回的 input 里 actorId/source 由注册表强制
    * 回填（actorId=当前用户，source=`custom:${id}`），条目不必自带。
    */
-  poll(ctx: { actorId: string; since: number; now: number }):
+  poll?(ctx: { actorId: string; since: number; now: number }):
     | Promise<Omit<IntelIngestInput, "actorId" | "source">[]>
     | Omit<IntelIngestInput, "actorId" | "source">[];
   /**
@@ -174,8 +188,12 @@ export type PollableContentSource = {
 export type ContentSourceStatus = {
   id: string;
   label: string;
+  transport: ContentSourceTransport;
   cadenceMs: number;
   enabled: boolean;
+  /** 累计入板计数：hook 推送 vs 轮询拉取（观测 hook 是否真的为主路） */
+  pushCount: number;
+  pollCount: number;
   /** 各用户的游标（since/lastRunAt/入板条数；空转退避时附 emptyStreak/effectiveIntervalMs） */
   cursors: Array<{
     actorId: string;
@@ -207,6 +225,9 @@ const BACKOFF_CAP_MS_DEFAULT = 15 * 60 * 1000;
 export class ContentSourceRegistry {
   private sources = new Map<string, PollableContentSource>();
   private cursors = new Map<string, CursorState>();
+  /** 观测计数：hook 推送入板条数 / 轮询实际发起次数 */
+  private readonly pushCounts = new Map<string, number>();
+  private readonly pollCounts = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy = false;
   private readonly nowFn: () => number;
@@ -235,21 +256,81 @@ export class ContentSourceRegistry {
     }
   }
 
-  /** 动态接入（同 id 覆盖）；cadence 下限 60s */
+  /** 动态接入（同 id 覆盖）；hook 先行 + 轮询兜底契约校验，cadence 下限 60s */
   registerSource(def: PollableContentSource): void {
-    this.sources.set(def.id, { ...def, cadenceMs: Math.max(def.cadenceMs, MIN_CADENCE_MS) });
+    const transport: ContentSourceTransport = def.transport ?? (def.poll ? "poll" : "hook");
+    if (transport === "poll") {
+      if (!def.poll) {
+        throw new Error(`内容源「${def.id}」声明 transport=poll 但没有提供 poll()`);
+      }
+      // hook 优先守卫：能 hook 就 hook；确实只能轮询的必须交代原因或带条件预检
+      if (!def.fallbackReason?.trim() && !def.probe) {
+        throw new Error(
+          `轮询源「${def.id}」必须先声明 fallbackReason（为何上游无推送能力）或提供 probe() 条件预检；` +
+            `上游支持推送/hook 的内容源请改用 transport="hook" + registry.notify()`,
+        );
+      }
+    }
+    this.sources.set(def.id, {
+      ...def,
+      transport,
+      cadenceMs: Math.max(def.cadenceMs ?? MIN_CADENCE_MS, MIN_CADENCE_MS),
+    });
   }
 
   removeSource(id: string): boolean {
+    this.pushCounts.delete(id);
+    this.pollCounts.delete(id);
     return this.sources.delete(id);
+  }
+
+  /**
+   * 事件推送入口（hook 主路）：上游 webhook / IMAP 回调 / feeder 拿到新内容时调用，
+   * 即时入板（不经过轮询），并把该用户游标退避归零、lastRunAt 推进（兜底轮询让路）。
+   * 每条必须带 actorId（多租户归属）；返回实际入板条数。
+   */
+  notify(
+    sourceId: string,
+    items: Array<Omit<IntelIngestInput, "source"> & { actorId: string }>,
+  ): number {
+    const source = this.sources.get(sourceId);
+    if (!source || !this.isEnabled(source)) return 0;
+    const now = this.nowFn();
+    let n = 0;
+    for (const item of items) {
+      if (!item?.actorId) continue;
+      try {
+        this.ingest({ ...item, source: `custom:${sourceId}` });
+        n += 1;
+        const key = `${sourceId}:${item.actorId}`;
+        const cursor = this.cursors.get(key) ?? { since: 0, lastRunAt: 0, ingested: 0, emptyStreak: 0 };
+        const t = item.date ? Date.parse(item.date) : NaN;
+        if (Number.isFinite(t)) cursor.since = Math.max(cursor.since, t);
+        cursor.lastRunAt = now;
+        cursor.ingested += 1;
+        cursor.lastError = undefined;
+        cursor.emptyStreak = 0; // 事件到达 → 退避归零
+        this.cursors.set(key, cursor);
+      } catch {
+        /* 单条失败不影响其他条目 */
+      }
+    }
+    if (n > 0) {
+      this.pushCounts.set(sourceId, (this.pushCounts.get(sourceId) ?? 0) + n);
+      this.persist();
+    }
+    return n;
   }
 
   list(): ContentSourceStatus[] {
     return [...this.sources.values()].map((s) => ({
       id: s.id,
       label: s.label,
-      cadenceMs: s.cadenceMs,
+      transport: s.transport ?? (s.poll ? "poll" : "hook"),
+      cadenceMs: s.cadenceMs ?? MIN_CADENCE_MS,
       enabled: this.isEnabled(s),
+      pushCount: this.pushCounts.get(s.id) ?? 0,
+      pollCount: this.pollCounts.get(s.id) ?? 0,
       cursors: this.actorCursors(s.id),
     }));
   }
@@ -311,6 +392,8 @@ export class ContentSourceRegistry {
       for (const actorId of this.actors()) {
         for (const source of this.sources.values()) {
           if (!this.isEnabled(source)) continue;
+          // hook 型源没有 poll：只走 notify() 推送，不进轮询巡检
+          if (!source.poll) continue;
           const key = `${source.id}:${actorId}`;
           const cursor = this.cursors.get(key) ?? { since: 0, lastRunAt: 0, ingested: 0, emptyStreak: 0 };
           // 自适应退避：连续空轮翻倍间隔，命中新材料归零恢复快节奏（主流口径）
@@ -324,6 +407,7 @@ export class ContentSourceRegistry {
               this.cursors.set(key, cursor);
               continue;
             }
+            this.pollCounts.set(source.id, (this.pollCounts.get(source.id) ?? 0) + 1);
             const items = await source.poll({ actorId, since: cursor.since, now });
             for (const item of items) {
               this.ingest({

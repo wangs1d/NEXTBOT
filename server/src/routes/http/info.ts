@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { requireActor } from "../../http/request-actor.js";
+import { replyOwnershipError } from "../../http/ownership-reply.js";
 import {
   infoNewsQuerySchema,
   infoReadBodySchema,
@@ -72,7 +73,7 @@ export function registerInfoRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
       const runAt = parsed.data.runAt
         ? new Date(parsed.data.runAt).toISOString()
         : new Date(Date.now() + 15 * 60_000).toISOString();
-      const scheduleTask = await scheduleTaskService.createTask({
+      const scheduleTask = await scheduleTaskService.createTaskForActor(actorId, {
         sessionId: parsed.data.sessionId,
         title: `追踪话题: ${parsed.data.name}`,
         description: `自动追踪话题 ${parsed.data.name}，关键词：${parsed.data.keywords.join(", ")}`,
@@ -101,6 +102,7 @@ export function registerInfoRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
       });
       return { ok: true, topic, scheduleTask };
     } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
       const message = e instanceof Error ? e.message : String(e);
       return reply.code(400).send({ ok: false, message });
     }

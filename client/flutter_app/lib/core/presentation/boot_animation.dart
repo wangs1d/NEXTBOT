@@ -10,8 +10,8 @@ class BrandMarkImage {
 
   static const String asset = "assets/brand/boot_mark.png";
 
-  /// 图标宽高比（位图 1342 × 790）。
-  static const double aspect = 1342 / 790;
+  /// 图标宽高比（位图 1782 × 1046，由 brand-src/icon.png 生成）。
+  static const double aspect = 1782 / 1046;
 
   static Future<ui.Image>? _loading;
 

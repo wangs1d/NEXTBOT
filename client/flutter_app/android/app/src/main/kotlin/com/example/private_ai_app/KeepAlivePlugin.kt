@@ -271,7 +271,9 @@ class KeepAlivePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 val actorId = call.argument<String>("actorId").orEmpty()
                 val httpBase = call.argument<String>("httpBase").orEmpty()
-                PresenceHeartbeat.configure(ctx, actorId, httpBase)
+                // 2026-12-19：带上设备 access token（可空——旧调用方/未登录时为空）
+                val authToken = call.argument<String>("authToken").orEmpty()
+                PresenceHeartbeat.configure(ctx, actorId, httpBase, authToken)
                 result.success(true)
             }
             "clearPresenceHeartbeat" -> {

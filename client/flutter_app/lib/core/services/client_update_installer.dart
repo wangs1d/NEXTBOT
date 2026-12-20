@@ -1,6 +1,7 @@
 import "dart:async";
 import "dart:io";
 import "dart:isolate";
+import "dart:typed_data";
 
 import "package:crypto/crypto.dart";
 import "package:flutter/foundation.dart"
@@ -9,7 +10,7 @@ import "package:http/http.dart" as http;
 import "package:package_info_plus/package_info_plus.dart";
 import "package:path_provider/path_provider.dart";
 import "./android_apk_installer.dart";
-import "./apk_delta_patcher.dart";
+import "./apk_blockmap_patcher.dart";
 import "./client_update_checker.dart";
 import "./nb_http.dart";
 
@@ -21,19 +22,54 @@ import "./nb_http.dart";
 ///   安装 → 拉起新版）→ spawn 分离进程执行 → 本应用 exit(0)；
 /// - Android：把 APK 交系统安装器（FileProvider content:// URI），本应用不退出。
 ///
-/// 安卓差量更新（2026-12-08）：清单带 `patches[当前版本]` 且本机留有当前版本
-/// 的安装包时，只下载补丁（日常十几 MB，全量 156MB），本地合成出新包再交系统
-/// 安装器；补丁缺失/校验失败/旧包被清理都自动回落全量，不影响升级可达性。
+/// 安卓块级差分（2026-12-18）：清单带 `blockmap` 时，只下载 ~0.3MB 块哈希表，
+/// 扫描本机已装旧 APK（任意旧版本均可，不依赖版本号），命中的块本地拷贝、
+/// 缺失区间用 Range 向新包地址拉取（跨多少版本都行，实测 157MB 包只需 ~38MB），
+/// 本地拼出新包整包 sha256 校验后再交系统安装器；blockmap 缺失/旧包不可用/
+/// 校验失败都自动回落全量，不影响升级可达性。
 /// 下载全程支持 Range 断点续传——移动网络中断后从断点继续，不再从 0 重来。
 ///
 /// Windows 安装器侧职责（installer/nextbot.iss 已预埋，勿在客户端重复做）：
 /// `PrepareToInstall` 按路径限定 kill 残留 runtime/node 进程（本地 runtime
 /// 常驻复用、应用退出不杀，其文件锁由安装器清）；`[Run] skipifsilent`
 /// 保证静默安装不会自动拉起造成双开，重启由 cmd 脚本负责。
+/// 块级差分并发下载参数：每个 Range 分段不超过 8MB、最多 4 路并行、单段失败
+/// 最多重试 3 次（断流续拉另算）。与 electron-updater / Char 的并发 Range 实践
+/// 同思路：大段切小后多路同时在飞，缩短弱网下的总耗时。
+const int kBlockmapChunkBytes = 8 * 1024 * 1024;
+const int kBlockmapParallelism = 4;
+const int kBlockmapChunkRetries = 3;
+
+/// 测试注入点：缩小分段大小以覆盖切段/并发/续传逻辑
+@visibleForTesting
+int debugBlockmapChunkBytes = kBlockmapChunkBytes;
+
+/// 测试注入点：并发路数
+@visibleForTesting
+int debugBlockmapParallelism = kBlockmapParallelism;
+
+/// 一个 Range 分段任务：目标偏移 [offset]、长度 [length]、落盘文件 [file]
+class _BlockmapPartTask {
+  const _BlockmapPartTask({
+    required this.offset,
+    required this.length,
+    required this.file,
+  });
+
+  final int offset;
+  final int length;
+  final File file;
+}
+
+/// 兄弟分段失败后主动放弃当前分段（不算失败，不重试）
+class _RangeAbortedException implements Exception {
+  const _RangeAbortedException();
+}
+
 enum ClientUpdatePhase {
   idle,
   downloading,
-  /// 补丁已下完，正在本地合成完整安装包（安卓差量路径）
+  /// 正在扫描旧包/合成完整安装包（安卓块级差分路径）
   applying,
   downloaded,
   /// 安卓：APK 已下好/合成好，但缺「安装未知应用」权限，已跳系统设置页。
@@ -49,13 +85,13 @@ class ClientUpdateFlowController extends ChangeNotifier {
     required String version,
     http.Client? httpClient,
     Directory? storageDir,
-    Map<String, ClientDeltaPatch> patches = const <String, ClientDeltaPatch>{},
+    ClientBlockmap? blockmap,
     String fullSha256 = "",
   }) : _downloadUrl = downloadUrl,
        _version = version,
        _httpClient = httpClient ?? NbClient(),
        _storageDirOverride = storageDir,
-       _patches = patches,
+       _blockmap = blockmap,
        _fullSha256 = fullSha256;
 
   final String _downloadUrl;
@@ -63,8 +99,8 @@ class ClientUpdateFlowController extends ChangeNotifier {
   final http.Client _httpClient;
   final Directory? _storageDirOverride;
 
-  /// 差量补丁表（键 = 客户端当前版本）；空表 = 只走全量
-  final Map<String, ClientDeltaPatch> _patches;
+  /// 块级差分索引（任意旧版直达最新）；空 = 不走块级差量
+  final ClientBlockmap? _blockmap;
 
   /// 最新安装包 sha256（空 = 不校验）
   final String _fullSha256;
@@ -135,8 +171,8 @@ class ClientUpdateFlowController extends ChangeNotifier {
     _notifyNow();
     try {
       _resolvedDirPath = (await _resolveUpdateDir()).path;
-      // 差量优先：拿得到基线 + 对应补丁就走补丁，任何不满足都回落全量
-      _installerPath = await _tryDelta() ?? await _downloadFull();
+      // 块级差量优先：拿不到 blockmap/旧包/合成校验失败都回落全量
+      _installerPath = await _tryBlockmap() ?? await _downloadFull();
       _phase = ClientUpdatePhase.downloaded;
       _notifyNow();
     } catch (e) {
@@ -270,78 +306,368 @@ class ClientUpdateFlowController extends ChangeNotifier {
     return "Nextbot-Setup-$_version.exe";
   }
 
-  /// 差量路径：本机有「已安装版本」的安装包、清单给了对应补丁 → 只下补丁。
-  /// 基线候选（按序）：①上一轮应用内更新留存的 NEXTBOT-<版本>.apk；
-  /// ②已安装包本体（sourceDir，与安装时分发文件逐字节一致）——手动安装/直装
-  /// 用户没有①也能走差量（2026-12-13）。返回 null 表示无法走差量（调用方
-  /// 回落全量）；用户取消则抛出终止整轮下载。
-  Future<String?> _tryDelta() async {
-    if (!_android || _patches.isEmpty) return null;
-    final String installed;
-    try {
-      installed = (await PackageInfo.fromPlatform()).version;
-    } catch (e) {
-      debugPrint("[update-flow] read installed version failed: $e");
-      return null;
-    }
-    final ClientDeltaPatch? patch = _patches[installed];
-    if (patch == null) return null;
+  /// 块级差量（blockmap）：清单带 blockmap 时，下载 ~0.3MB 块哈希表并扫描
+  /// 本机已装 APK（任意旧版本均可，不依赖版本号），命中的块本地拷贝、缺失
+  /// 区间用 HTTP Range 向新包地址拉取，顺序拼出新包后整包 sha256 校验。
+  /// 返回 null 表示无法走块级差量（调用方回落全量）；用户取消抛出终止整轮。
+  ///
+  /// 缺失区间按 [kBlockmapChunkBytes] 切成小段、最多 [kBlockmapParallelism]
+  /// 路并发下载到独立 part 文件，再把 part 文件按目标偏移顺序写回；每段失败
+  /// 单独重试（不轻易回落全量），已完整落盘的 part 会跨取消/进程被杀复用。
+  Future<String?> _tryBlockmap() async {
+    final ClientBlockmap? blockmap = _blockmap;
+    if (!_android || blockmap == null) return null;
     final Directory dir = _updateDir..createSync(recursive: true);
     final String sep = Platform.pathSeparator;
-    File base = File("${dir.path}${sep}NEXTBOT-$installed.apk");
-    if (!base.existsSync() ||
-        (patch.baseSize > 0 && base.lengthSync() != patch.baseSize)) {
-      // 没有留存基线（或大小与补丁基线不符）：退而用已安装包本体。大小校验
-      // 不过仍回落全量——宁可多下一次，也不能拿不匹配的基线合成出坏包。
-      final String? installedPath = await AndroidApkInstaller.installedApkPath();
-      if (installedPath == null) return null;
-      final File installedApk = File(installedPath);
-      if (!installedApk.existsSync()) return null;
-      if (patch.baseSize > 0 && installedApk.lengthSync() != patch.baseSize) {
-        debugPrint(
-          "[update-flow] installed apk size ${installedApk.lengthSync()} "
-          "!= patch baseSize ${patch.baseSize}, fallback to full",
-        );
-        return null;
-      }
-      base = installedApk;
-    }
 
-    final File patchFile = File("${dir.path}$sep$installed-to-$_version.patch");
+    // 基线：优先系统里的已安装包本体（与安装时逐字节一致）；读不到路径时
+    // 退回上一轮应用内更新留存的 NEXTBOT-<当前版本>.apk
+    File? base;
+    final String? installedPath = await AndroidApkInstaller.installedApkPath();
+    if (installedPath != null) {
+      final File f = File(installedPath);
+      if (f.existsSync() && f.lengthSync() >= kBlockmapCdcMinSize) base = f;
+    }
+    if (base == null) {
+      try {
+        final String installed = (await PackageInfo.fromPlatform()).version;
+        final File f = File("${dir.path}${sep}NEXTBOT-$installed.apk");
+        if (f.existsSync() && f.lengthSync() >= kBlockmapCdcMinSize) base = f;
+      } catch (_) {}
+    }
+    if (base == null) return null;
+
+    final File blockmapFile =
+        File("${dir.path}${sep}NEXTBOT-$_version.blockmap");
     final String targetName = _targetFileName()!;
     final File target = File("${dir.path}$sep$targetName");
+    final List<File> partFiles = <File>[];
+    IOSink? sink;
+    RandomAccessFile? baseRaf;
     try {
       await _downloadTo(
-        patchFile,
-        patch.url,
-        expectedSize: patch.size,
-        expectedSha: patch.sha256,
+        blockmapFile,
+        blockmap.url,
+        expectedSize: blockmap.size,
+        expectedSha: blockmap.sha256,
       );
       _phase = ClientUpdatePhase.applying;
       _notifyNow();
-      // 合成失败/校验不过都回落全量：宁可多下一次，也不能拿不完整的包装上去
-      await ApkDeltaPatcher.apply(
+      final BlockmapPlan plan = await ApkBlockmapPatcher.plan(
         base: base,
-        patch: patchFile,
-        target: target,
+        blockmap: blockmapFile,
         expectedSha256: _fullSha256,
       );
+      final String bmKey = blockmap.sha256.length >= 8
+          ? blockmap.sha256.substring(0, 8)
+          : blockmap.sha256;
+      final String partPrefix = "$targetName.$bmKey.part-";
+      _purgeStaleBlockmapParts(dir, keepPrefix: partPrefix);
+
+      // 把每个下载段切成 <= chunkBytes 的分段，记录目标偏移顺序供拼装使用
+      final List<_BlockmapPartTask> tasks = <_BlockmapPartTask>[];
+      for (final BlockmapOp op in plan.ops) {
+        if (op.copy) continue;
+        final int end = op.offset + op.length;
+        int off = op.offset;
+        while (off < end) {
+          final int len = end - off < debugBlockmapChunkBytes
+              ? end - off
+              : debugBlockmapChunkBytes;
+          final File part =
+              File("${dir.path}$sep$partPrefix$off-$len");
+          partFiles.add(part);
+          tasks.add(_BlockmapPartTask(
+            offset: off,
+            length: len,
+            file: part,
+          ));
+          off += len;
+        }
+      }
+
+      // 上次取消/进程被杀留下的完整分段直接复用（整包 sha256 兜底）
+      int preloaded = 0;
+      final List<_BlockmapPartTask> pending = <_BlockmapPartTask>[];
+      for (final _BlockmapPartTask task in tasks) {
+        if (task.file.existsSync() && task.file.lengthSync() == task.length) {
+          preloaded += task.length;
+        } else {
+          pending.add(task);
+        }
+      }
+      pending.sort((_BlockmapPartTask a, _BlockmapPartTask b) =>
+          b.length.compareTo(a.length)); // 大段先下，4 路负载更均衡
+
+      _received = preloaded;
+      _total = plan.downloadBytes;
+      _notifyNow();
+
+      if (pending.isNotEmpty) {
+        bool aborted = false;
+        Object? firstError;
+        StackTrace? firstStack;
+        int next = 0;
+        Future<void> worker() async {
+          while (true) {
+            if (aborted || _cancelRequested) return;
+            if (next >= pending.length) return;
+            final _BlockmapPartTask task = pending[next++];
+            try {
+              await _downloadBlockmapPart(task, isAborted: () => aborted);
+            } catch (e, st) {
+              if (!aborted) {
+                aborted = true;
+                firstError = e;
+                firstStack = st;
+              }
+              return;
+            }
+          }
+        }
+
+        final int workerCount =
+            pending.length < debugBlockmapParallelism
+                ? pending.length
+                : debugBlockmapParallelism;
+        await Future.wait(<Future<void>>[
+          for (int i = 0; i < workerCount; i += 1) worker(),
+        ]);
+        if (_cancelRequested) throw const _CancelledUpdateException();
+        if (firstError != null) {
+          if (firstStack != null) {
+            Error.throwWithStackTrace(firstError!, firstStack!);
+          }
+          throw firstError!;
+        }
+      }
+
+      // 拼装：copy 段从旧包读，download 段按目标偏移顺序读对应 part 文件
+      baseRaf = base.openSync();
+      sink = target.openWrite();
+      int cursor = 0;
+      for (final BlockmapOp op in plan.ops) {
+        if (_cancelRequested) throw const _CancelledUpdateException();
+        if (op.copy) {
+          baseRaf.setPositionSync(op.offset);
+          // sink.add 只是入队，必须把 Uint8List 拷贝出来，不能复用同一缓冲区
+          int remaining = op.length;
+          while (remaining > 0) {
+            final int want =
+                remaining < (1 << 16) ? remaining : (1 << 16);
+            final Uint8List chunk = Uint8List(want);
+            final int n = baseRaf.readIntoSync(chunk, 0, want);
+            if (n <= 0) {
+              throw const BlockmapException("读取旧安装包失败");
+            }
+            sink.add(n == want ? chunk : Uint8List.sublistView(chunk, 0, n));
+            remaining -= n;
+          }
+        } else {
+          final int opEnd = op.offset + op.length;
+          int written = 0;
+          while (cursor < tasks.length && tasks[cursor].offset < opEnd) {
+            final _BlockmapPartTask task = tasks[cursor];
+            if (task.offset < op.offset || task.offset + task.length > opEnd) {
+              throw const BlockmapException("差分分段与下载计划不一致");
+            }
+            if (!task.file.existsSync() ||
+                task.file.lengthSync() != task.length) {
+              throw const BlockmapException("差分分段不完整");
+            }
+            await for (final List<int> chunk in task.file.openRead()) {
+              if (_cancelRequested) throw const _CancelledUpdateException();
+              sink.add(chunk);
+            }
+            written += task.length;
+            cursor += 1;
+          }
+          if (written != op.length) {
+            throw const BlockmapException("差分分段缺失");
+          }
+        }
+      }
+      if (cursor != tasks.length) {
+        throw const BlockmapException("差分分段多余");
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      baseRaf.closeSync();
+      baseRaf = null;
+
+      final String actual = await ApkBlockmapPatcher.sha256OfFile(target);
+      final String expected =
+          _fullSha256.isNotEmpty ? _fullSha256 : plan.targetSha256;
+      if (expected.isNotEmpty && actual != expected) {
+        throw const BlockmapException("合成结果与清单校验不一致");
+      }
       try {
-        patchFile.deleteSync();
+        blockmapFile.deleteSync();
       } catch (_) {}
+      _deleteBlockmapParts(partFiles);
       _purgeOtherInstallers(dir, keepName: targetName);
       return target.path;
     } catch (e) {
       try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        baseRaf?.closeSync();
+      } catch (_) {}
+      try {
         if (target.existsSync()) target.deleteSync();
       } catch (_) {}
-      if (e is _CancelledUpdateException || _cancelRequested) rethrow;
-      debugPrint("[update-flow] delta failed, fallback to full: $e");
-      // 合成阶段失败会停在 applying：回落全量前把界面拉回下载态
+      try {
+        if (blockmapFile.existsSync()) blockmapFile.deleteSync();
+      } catch (_) {}
+      final bool cancelled = e is _CancelledUpdateException || _cancelRequested;
+      // 用户取消保留已完整下载的分段，下次 begin 续用；真失败则清干净
+      if (!cancelled) _deleteBlockmapParts(partFiles);
+      if (cancelled) rethrow;
+      debugPrint("[update-flow] blockmap failed, fallback to full: $e");
       _phase = ClientUpdatePhase.downloading;
       _notifyNow();
       return null;
     }
+  }
+
+  /// 下载单个分段到 part 文件：失败最多重试 [kBlockmapChunkRetries] 次
+  /// （断流续拉由 `_downloadRangeInto` 内部负责），取消/兄弟分段失败立即停。
+  Future<void> _downloadBlockmapPart(
+    _BlockmapPartTask task, {
+    required bool Function() isAborted,
+  }) async {
+    Object? lastError;
+    for (int attempt = 0; attempt < kBlockmapChunkRetries; attempt += 1) {
+      if (_cancelRequested) throw const _CancelledUpdateException();
+      if (isAborted()) throw const _RangeAbortedException();
+      int attemptBytes = 0;
+      IOSink? sink;
+      try {
+        sink = task.file.openWrite();
+        await _downloadRangeInto(
+          sink,
+          _downloadUrl,
+          task.offset,
+          task.offset + task.length,
+          isAborted: isAborted,
+          onBytes: (int n) {
+            attemptBytes += n;
+            _received += n;
+            _notifyThrottled();
+          },
+        );
+        await sink.flush();
+        await sink.close();
+        sink = null;
+        if (!task.file.existsSync() ||
+            task.file.lengthSync() != task.length) {
+          throw HttpException("Range 分段长度不符");
+        }
+        return;
+      } catch (e) {
+        _received -= attemptBytes;
+        try {
+          await sink?.close();
+        } catch (_) {}
+        try {
+          if (task.file.existsSync()) task.file.deleteSync();
+        } catch (_) {}
+        if (e is _CancelledUpdateException ||
+            e is _RangeAbortedException ||
+            _cancelRequested ||
+            isAborted()) {
+          rethrow;
+        }
+        lastError = e;
+        if (attempt + 1 < kBlockmapChunkRetries) {
+          await Future<void>.delayed(
+            Duration(milliseconds: 300 * (attempt + 1)),
+          );
+        }
+      }
+    }
+    throw lastError ?? HttpException("Range 分段下载失败");
+  }
+
+  /// 从新包 URL 用 HTTP Range 拉 [start, endExclusive) 字节并顺序写入 [sink]。
+  /// 单段流中途断开时从断点续拉（最多 3 次）；HTTP 异常直接上抛由外层重试。
+  Future<void> _downloadRangeInto(
+    IOSink sink,
+    String url,
+    int start,
+    int endExclusive, {
+    required void Function(int n) onBytes,
+    bool Function()? isAborted,
+  }) async {
+    final int total = endExclusive - start;
+    int done = 0;
+    int reconnects = 0;
+    while (done < total) {
+      if (_cancelRequested) throw const _CancelledUpdateException();
+      if (isAborted?.call() ?? false) throw const _RangeAbortedException();
+      final int from = start + done;
+      final http.Request request = http.Request("GET", Uri.parse(url));
+      request.headers["range"] = "bytes=$from-${endExclusive - 1}";
+      final http.StreamedResponse res = await _httpClient
+          .send(request)
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode != 206) {
+        await res.stream.drain<void>().catchError((_) {});
+        throw HttpException("Range 请求返回 HTTP ${res.statusCode}");
+      }
+      final int? crStart = _contentRangeStart(res.headers["content-range"]);
+      if (crStart != null && crStart != from) {
+        await res.stream.drain<void>().catchError((_) {});
+        throw HttpException("Range 响应起点不符：$crStart != $from");
+      }
+      await for (final List<int> chunk in res.stream) {
+        if (_cancelRequested) throw const _CancelledUpdateException();
+        if (isAborted?.call() ?? false) throw const _RangeAbortedException();
+        if (done + chunk.length > total) {
+          throw HttpException("Range 响应超出请求范围：$done+${chunk.length} > $total");
+        }
+        sink.add(chunk);
+        done += chunk.length;
+        onBytes(chunk.length);
+      }
+      if (done < total) {
+        reconnects += 1;
+        if (reconnects > 3) {
+          throw HttpException("Range 下载不完整：$done/$total");
+        }
+      }
+    }
+  }
+
+  /// 清理旧 blockmap（或旧目标版本）遗留的分段文件（不动当前 blockmap 对应的 part）
+  void _purgeStaleBlockmapParts(Directory dir, {required String keepPrefix}) {
+    try {
+      for (final FileSystemEntity e in dir.listSync()) {
+        final String base = e.path.split(Platform.pathSeparator).last;
+        if (!base.contains(".part-")) continue;
+        if (base.startsWith(keepPrefix)) continue;
+        try {
+          e.deleteSync();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  void _deleteBlockmapParts(Iterable<File> parts) {
+    for (final File part in parts) {
+      try {
+        if (part.existsSync()) part.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  /// `bytes 100-199/1000` → 100
+  static int? _contentRangeStart(String? value) {
+    if (value == null) return null;
+    final RegExpMatch? m = RegExp(r"bytes\s+(\d+)-").firstMatch(value);
+    return m == null ? null : int.tryParse(m.group(1)!);
   }
 
   Future<String> _downloadFull() async {
@@ -506,7 +832,8 @@ class ClientUpdateFlowController extends ChangeNotifier {
         if (lower.endsWith(".exe") ||
             lower.endsWith(".apk") ||
             lower.endsWith(".patch") ||
-            lower.endsWith(".part")) {
+            lower.endsWith(".part") ||
+            lower.contains(".part-")) {
           e.deleteSync();
         }
       }
@@ -578,7 +905,7 @@ http.Client Function()? debugUpdateHttpClientFactory;
 @visibleForTesting
 Directory? debugUpdateStorageDirOverride;
 
-/// 测试注入点：单测跑在桌面上，置真后按安卓差量路径走（读版本 + 补丁合成）
+/// 测试注入点：单测跑在桌面上，置真后按安卓块级差分路径走（扫描旧包 + Range 合成）
 @visibleForTesting
 bool debugForceAndroidDelta = false;
 
@@ -599,7 +926,7 @@ ClientUpdateFlowController sharedUpdateFlow({
     version: version,
     httpClient: debugUpdateHttpClientFactory?.call(),
     storageDir: debugUpdateStorageDirOverride,
-    patches: manifest?.patches ?? const <String, ClientDeltaPatch>{},
+    blockmap: manifest?.blockmap,
     fullSha256: manifest?.sha256 ?? "",
   );
   _sharedFlowKey = key;

@@ -16,19 +16,13 @@
  * 不再有本地知识库/合成 POI 兜底（2026-12-10 知识库退役）。
  */
 import type { SkillDefinition } from "../types.js";
-import type { PlanningService, PlannedDay, POISummary, TripPreferences } from "./travel-planning-service.js";
+import type { PlanningService } from "./travel-planning-service.js";
 import { travelItineraryStore } from "./travel-itinerary-store.js";
 import { travelPlanStore, type StoredTravelPlan } from "./travel-plan-store.js";
 
-import { extractDays, extractOrigin } from "./intent-parser.js";
+import { extractDestination } from "./intent-parser.js";
 import { resolveActorId } from "../../agent/actor-id.js";
-import { resolveOriginFromContext, resolveOriginFromLocation, resolveOriginPointFromContext } from "./travel-origin.js";
-import {
-  decideOrigin,
-  loadTravelContext,
-  mergeTravelContext,
-  saveTravelContext,
-} from "./travel-context.js";
+import { resolveOriginPointFromContext } from "./travel-origin.js";
 import { estimateTravelTime, type TravelModeHint } from "../../services/route-duration-service.js";
 import {
   pricingService,
@@ -37,10 +31,10 @@ import {
 } from "./pricing-service.js";
 import {
   lookupAiTravelAdvice,
-  renderAiTravelPlanOwn,
   type AiTravelPlan,
 } from "./travel-live-pricing.js";
 import { travelMediaStore } from "./travel-media-store.js";
+import { fetchBingAttractionImages } from "./travel-bing-images.js";
 
 type Deps = {
   travelPlanningService: PlanningService;
@@ -65,7 +59,11 @@ type Deps = {
    * 一次飞猪 ai-search 成稿口（2026-12-14 新主链路）：用户原话直连一次 ai-search，
    * Markdown 成稿原文作为对话正文。缺省用真实 flyai CLI；测试注入假实现跑 mock。
    */
-  aiSearchAdvice?: (query: string) => Promise<AiTravelPlan | null>;
+  aiSearchAdvice?: (
+    query: string,
+    actorId?: string,
+    opts?: { resolveImages?: (plan: AiTravelPlan) => Promise<Record<string, string>> },
+  ) => Promise<AiTravelPlan | null>;
 };
 
 /** 按条目类型选计价入口（edit-itinerary 的 replace 路径复用 HTTP comment 端点的口径） */
@@ -82,47 +80,6 @@ function quoteByType(
   return service.quoteRestaurant(name, tags, ctx);
 }
 
-/**
- * 行程条目字段映射（StoredDayItem 结构，travel-planning-service 的 days → 落盘/快照）。
- * 原先在 itineraryStore 与 planStore 两处各抄一份完全相同的映射，现统一于此。
- * transportFromPrev/visitDuration 一并落盘：编辑局部重排与前端展示依赖。
- */
-function mapDaysToStored(days: PlannedDay[] | undefined) {
-  return (days ?? []).map((day) => ({
-    date: day.date ?? "",
-    items: (day.items ?? []).map((item) => ({
-      type: item.type,
-      name: item.name,
-      startTime: item.startTime ?? item.name,
-      latitude: item.latitude,
-      longitude: item.longitude,
-      address: item.address ?? "",
-      priceInfo: item.priceInfo ?? "",
-      description: item.description ?? "",
-      tips: item.tips,
-      images: item.images,
-      splatUrl: item.splatUrl,
-      transportFromPrev: item.transportFromPrev,
-      visitDuration: item.visitDuration,
-      // travel 双端②：「为什么推荐给你」随冷层/快照透传到攻略页
-      recommendReason: item.recommendReason,
-      // S4 字段贯通：核实闸（营业时间/结束时刻）与桌面编辑（按 ID 定位）都要这些，
-      // 以前只落展示字段 → 冷层回读再核实时拿不到 openingHours，闸形同虚设
-      itemId: item.itemId,
-      poiId: item.poiId,
-      endTime: item.endTime,
-      openingHours: item.openingHours,
-      phone: item.phone,
-      rating: item.rating,
-      tags: item.tags,
-      why: item.why,
-      photoTip: item.photoTip,
-      pitfall: item.pitfall,
-      bookingNote: item.bookingNote,
-    })),
-  }));
-}
-
 /** 字符串数组入参清洗（去空、去重、限长，模型给的形状不可信） */
 function cleanNames(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -133,72 +90,6 @@ function cleanNames(raw: unknown): string[] | undefined {
     if (out.length >= 8) break;
   }
   return out.length > 0 ? out : undefined;
-}
-
-/**
- * 规划主线 F0：工具入参 → 规划服务结构化槽位。
- * 只透传真实存在的字段（缺省项由服务端从 input 正则兜底），不做任何猜测性填充。
- */
-function planSlotsFromToolInput(
-  input: Record<string, unknown>,
-): Partial<import("./travel-planning-service.js").PlanningRequest> {
-  const str = (v: unknown): string | undefined =>
-    typeof v === "string" && v.trim() ? v.trim().slice(0, 40) : undefined;
-  const party = str(input.party);
-  const hotelFocus = str(input.hotelFocus);
-  const names = cleanNames(input.wishlist);
-  const foodNames = cleanNames(input.foodWishlist);
-  const stayNames = cleanNames(input.stayWishlist);
-  return {
-    ...(str(input.origin) ? { origin: str(input.origin) } : {}),
-    ...(str(input.startDate) ? { startDate: str(input.startDate) } : {}),
-    ...(party && ["solo", "solo_female", "couple", "family", "friends"].includes(party)
-      ? { party: party as TripPreferences["party"] }
-      : {}),
-    ...(names ? { wishlist: names } : {}),
-    ...(foodNames ? { foodWishlist: foodNames } : {}),
-    ...(stayNames ? { stayWishlist: stayNames } : {}),
-    ...(hotelFocus && ["seaside", "airport", "station", "attraction", "downtown"].includes(hotelFocus)
-      ? { hotelFocus: hotelFocus as TripPreferences["hotelFocus"] }
-      : {}),
-    ...(str(input.hotelFocusRef) ? { hotelFocusRef: str(input.hotelFocusRef) } : {}),
-  };
-}
-
-/**
- * 规划结果 → 冷层槽位存档（F0）：结构化诉求 + 每项来源档位。
- * 简报卡（「这版怎么排的」）靠它区分「你说的」和「我们替你定的」。
- */
-function planSlotsFromPreferences(prefs: TripPreferences | undefined): StoredTravelPlan["slots"] {
-  if (!prefs) return undefined;
-  const sources: Record<string, string> = {};
-  for (const [key, tag] of Object.entries(prefs.sources ?? {})) {
-    if (tag) sources[key] = tag;
-  }
-  return {
-    ...(prefs.origin ? { origin: prefs.origin } : {}),
-    ...(prefs.startDate ? { startDate: prefs.startDate } : {}),
-    ...(prefs.party ? { party: prefs.party } : {}),
-    ...(prefs.diningStyle ? { diningStyle: prefs.diningStyle } : {}),
-    ...(prefs.hotelFocus ? { hotelFocus: prefs.hotelFocus } : {}),
-    ...(prefs.hotelFocusRef ? { hotelFocusRef: prefs.hotelFocusRef } : {}),
-    ...(prefs.wishlist?.length ? { wishlist: prefs.wishlist } : {}),
-    ...(prefs.foodWishlist?.length ? { foodWishlist: prefs.foodWishlist } : {}),
-    sources,
-  };
-}
-
-/** 候选 POI 池映射（行程卡地图常驻展示用，两处写入共用） */
-function mapPoisToStored(pois: POISummary[] | undefined) {
-  return (pois ?? []).map((p) => ({
-    id: p.id,
-    name: p.name,
-    type: p.type,
-    latitude: p.latitude,
-    longitude: p.longitude,
-    address: p.address,
-    rating: p.rating,
-  }));
 }
 
 /**
@@ -231,121 +122,19 @@ function refreshItinerarySnapshot(plan: StoredTravelPlan): void {
 }
 
 /**
- * B3 偏好记忆：召回同目的地历史行程中用户表达过的偏好标签。
- * 查询文本含目的地关键词的近期行程（≤2 份）→ 取 preferences 去重（≤6 个）。
- * 查不到返回空数组，不阻塞规划主流程。
- */
-function recallSameDestinationPreferenceLabels(
-  actorId: string,
-  destOrInput: string,
-  currentPrefs: string[],
-): string[] {
-  try {
-    const summaries = travelPlanStore.listSummariesForActor(actorId, 8);
-    const text = destOrInput.toLowerCase();
-    const matched: string[] = [];
-    for (const s of summaries) {
-      const dest = (s.destination || "").toLowerCase();
-      if (!dest || (!text.includes(dest) && !dest.includes(text))) continue;
-      const plan = travelPlanStore.get(s.planId);
-      for (const p of plan?.preferences ?? []) {
-        const label = p.trim();
-        if (label && !matched.includes(label) && !currentPrefs.includes(label)) {
-          matched.push(label);
-        }
-      }
-      if (matched.length >= 6) break;
-    }
-    return matched.slice(0, 6);
-  } catch {
-    return [];
-  }
-}
-
-/**
- * 生成结果中按天行程的摘要（LLM 工具返回值）。
- *
- * 瘦身原则：本返回值会整体进入 LLM 上下文。行程明细（按天条目/时间/坐标/
- * 图片/评论/价格/贴士）一律不下发——前端经 travelItineraryStore →
- * travel_itinerary 卡结构化直读完整数据并展开双面板，全程不经过 LLM。
- * LLM 只需要知道「规划成功了、大致是什么」：目的地/天数/日期/总花费 +
- * 少量亮点名（让口头转述自然），外加展示指令（禁止复述 JSON/逐条罗列）。
- * 5 天行程可省数千 token/轮。
- */
-function summarizeItinerary(result: unknown): Record<string, unknown> {
-  const r = result as Record<string, unknown> | null;
-  if (!r || typeof r !== "object") return { ok: false, error: "规划引擎未返回有效结果" };
-  const days = Array.isArray(r.days) ? (r.days as Array<Record<string, unknown>>) : [];
-  // 亮点：每天前 2 个条目名（只取名字，无任何明细），总量封顶 10 个
-  const highlights: string[] = [];
-  for (const day of days) {
-    const items = Array.isArray(day?.items) ? (day.items as Array<Record<string, unknown>>) : [];
-    for (const it of items.slice(0, 2)) {
-      if (highlights.length >= 10) break;
-      const name = typeof it?.name === "string" ? it.name.trim() : "";
-      if (name) highlights.push(name);
-    }
-    if (highlights.length >= 10) break;
-  }
-  const pricing = r.pricingSummary as Record<string, unknown> | null | undefined;
-  const totalFinal = Number(pricing?.totalFinal);
-  // 核实闸（F3）：只带汇总 + 最多 3 条 block/warn 的一句话，明细留给行程页徽章
-  const verification = r.verification as
-    | { summary: string | null; issues: Array<{ level: string; kind: string; name: string; message: string; suggestion?: string }> }
-    | undefined;
-  const needFix = (verification?.issues ?? [])
-    .filter((i) => i.level === "block" || i.level === "warn")
-    .slice(0, 3)
-    .map((i) => `${i.name}：${i.message}${i.suggestion ? `（建议${i.suggestion}）` : ""}`);
-  const wishlistMissed = Array.isArray(r.wishlistMissed)
-    ? (r.wishlistMissed as string[]).filter((n) => typeof n === "string" && n.trim())
-    : [];
-  const quality = typeof r.dataQuality === "string" ? r.dataQuality : "real";
-  const qualityNote =
-    quality === "synthetic"
-      ? "（注意：当前为离线合成占位数据，请在回复中明确告知用户这是估算结果，建议联网后重新规划）"
-      : "";
-  return {
-    ok: true,
-    id: r.id,
-    title: r.title,
-    destination: r.destination,
-    startDate: r.startDate,
-    endDate: r.endDate,
-    dayCount: days.length,
-    ...(Number.isFinite(totalFinal) && totalFinal > 0 ? { totalCost: Math.round(totalFinal) } : {}),
-    ...(highlights.length > 0 ? { highlights } : {}),
-    dataQuality: quality,
-    // 核实闸结论（F3）与心愿点未落位（F0）：模型必须如实提，但不能逐条罗列明细
-    ...(verification?.summary ? { verification: verification.summary, needFix } : {}),
-    ...(wishlistMissed.length > 0 ? { wishlistMissed } : {}),
-    bookingHint:
-      "预订后置（用户满意这版方案之前不要谈下单）：先用一句话问「这样行不行、要改哪里」，" +
-      "用户明确说满意/就这么定之后，先调 travel.approve-plan 定稿，才用 travel_booking.search 实时比价（飞猪实时价，选项自带预订链接）" +
-      "→ travel_booking.book 两阶段确认下单。未确认满意的行程，预订工具会被满意门拦下。",
-    displayNote:
-      qualityNote +
-      "完整行程会以独立的行程卡附在回复最末尾，卡面直接逐日展示安排，" +
-      "用户点卡片上的「打开行程规划」可进入双面板查看全部明细，卡片保留在回复中供随时回看。" +
-      "请勿在回复中复述 JSON、逐条罗列行程或重复任何明细数据；" +
-      "用一两句话自然告知用户行程已排好（目的地/天数/亮点一句带过）即可。" +
-      (needFix.length
-        ? `核实发现 ${verification?.summary ?? ""}：把这几条用人话提醒用户（哪天真去不了、要改哪站），不逐条罗列、不编造解决方案。`
-        : "") +
-      (wishlistMissed.length
-        ? `用户点名的「${wishlistMissed.join("、")}」在目的地数据里没找到，必须如实说明并请用户确认名称或换点，不要假装排进去了。`
-        : ""),
-  };
-}
-
-/**
  * 正文图片必须是**绝对地址**：媒体库本地图存的是 `/travel/media/assets/...`
  * （相对路径，客户端卡片渲染有补全，但 Markdown 内联图 `![x](url)` 没有——
  * `_InlineImage` 直接把 url 交给 Image.network，相对路径会加载失败）。
- * 公开基址可用 NEXTBOT_PUBLIC_BASE_URL 覆盖，缺省按线上域名。
+ *
+ * 2026-12-19 修（手机端「一张图都看不到」的根因）：基址必须与 APK 烤入的
+ * HTTP_BASE 同源。APK 默认烤 `https://api.nextbot.top`（build_apk.ps1），而
+ * 这里此前缺省 `https://nextbot.top`——客户端的 `MediaUrl.headersFor` 只给
+ * 本服务同源地址加 Authorization/X-Nb-Actor，跨域图拿不到凭证 → 服务端
+ * `IDENTITY_REQUIRED` 401 → Markdown 图全变破图/空白。缺省改为 api 域，
+ * 线上可用 NEXTBOT_PUBLIC_BASE_URL 覆盖（deploy-ecs.ps1 已显式设置）。
  */
 const PUBLIC_MEDIA_BASE = (
-  process.env.NEXTBOT_PUBLIC_BASE_URL?.trim().replace(/\/+$/, "") || "https://nextbot.top"
+  process.env.NEXTBOT_PUBLIC_BASE_URL?.trim().replace(/\/+$/, "") || "https://api.nextbot.top"
 ).replace(/\/+$/, "");
 
 function absoluteMediaUrl(raw: string): string {
@@ -358,74 +147,97 @@ function absoluteMediaUrl(raw: string): string {
 }
 
 /**
- * 景点配图解析（2026-12-14 用户要求「推荐的景点各配一张图，放一张就行」）。
+ * 景点配图解析（2026-12-14 用户要求「推荐的景点各配一张图，放一张就行」；
+ * 2026-12-19 用户定调：照片来源不再调飞猪——飞猪只做 ai-search 文本搜索）。
  *
- * 只用真实媒体：本地媒体库（飞猪官图优先 / 高德实拍兜底）直读为主，
- * 缺图按**单点小预算**补一次（整体 2.5s 封顶、最多 6 个景点），补不到就不配图——
- * 正文质量优先，绝不为配图把 20s 的主链再拖长。图库端口（必应/免版权图库）
- * 仍不下发（2026-12-11 用户定调）。
+ * 取图顺序：
+ *   1. 本地媒体库直读（已有图零网络复用）；
+ *   2. 缺图 → 我们自己的图片搜索源（必应图搜，`travel-bing-images`）补一张，
+ *      下载/压缩后入本地媒体库；
+ *   3. 仍取不到就留空、不配图。
+ *
+ * 全程不调用任何飞猪接口（不查 hot 榜、不查 search-poi、不取飞猪官图）。
+ * 限并发 3、单点 ~6s 封顶：正文优先，绝不为配图把 20s 的主链再拖长。
  */
 async function resolveAttractionImages(
   plan: AiTravelPlan,
   city: string,
-  service: PlanningService,
 ): Promise<Record<string, string>> {
+  // 2026-12-19 动态结构：lookup 已从原文提取全部 POI 链接名（住宿/交通排除），
+  // 覆盖按天日程 + 独立景点，一天里的每个景点都能取到图。
   const names = [
-    ...new Set(
-      (plan.sections ?? [])
-        .filter((s) => s.kind === "attractions")
-        .flatMap((s) => s.items.map((i) => i.name.trim()))
-        .filter(Boolean),
-    ),
-  ].slice(0, 6);
+    ...new Set((plan.imageTargets ?? []).map((n) => n.trim()).filter(Boolean)),
+  ].slice(0, 24);
   const out: Record<string, string> = {};
   if (!names.length) return out;
 
-  // 阶段1（2026-12-15 用户定调：别一个景点打一次）：一次城市级榜单换整批官图。
-  // 原来 6 个景点各打一次 search-poi --keyword（单次 0.8~1.7s），3.5s 封顶后尾部
-  // 必落空；现在一次 --city-name（30 分钟缓存）+ 按名匹配，整批同档完成。
-  try {
-    const batch = await Promise.race([
-      service.batchAttractionImages(names, city),
-      new Promise<Record<string, string>>((resolve) => setTimeout(() => resolve({}), 4_000)),
-    ]);
-    for (const [name, url] of Object.entries(batch)) {
-      const abs = absoluteMediaUrl(url);
-      if (abs) out[name] = abs;
-    }
-  } catch {
-    /* 批量失败退回逐点兜底 */
+  // 阶段1：本地媒体库已有图 → 直接命中（零网络）。只认本地入库图：
+  // 历史库里残留的外链（pic.vjshi.com 等）线上实测 403，渲染出去就是白图，
+  // 这类景点当作「缺图」走阶段2 补抓，换来一张能加载的本地图。
+  for (const name of names) {
+    const hit = absoluteMediaUrl(
+      travelMediaStore.imageUrls("attraction", name, undefined, city, { requireLocal: true })[0] ?? "",
+    );
+    if (hit) out[name] = hit;
   }
 
-  // 阶段2：榜单里没覆盖的（飞猪未收录 / 名称对不上）才逐点兜底
+  // 阶段2：缺图 → 必应图搜（现有图片搜索源，非飞猪）→ 本地化入库
   const missing = names.filter((n) => !out[n]);
-  await Promise.all(
-    missing.map(async (name) => {
+  if (!missing.length) return out;
+  const PER_NAME_BUDGET_MS = 6_000;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const name = missing[cursor++];
+      if (!name) return;
       try {
-        // 3.5s 封顶：这批是「榜单 10 条里没有」的长尾，一次 search-poi --keyword
-        // 约 1.8s + 图片下载约 1.6s，2.5s 会把已经拿到的图掐掉（实测西溪湿地
-        // 3.4s 完成却被 2.5s 截断）。批量已经把大多数景点变成零成本，长尾少而慢
-        // 是可以接受的。
-        await Promise.race([
-          service.backfillMediaForPoi(name, "attraction", undefined, undefined, city),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_500)),
+        const task = (async (): Promise<string | null> => {
+          // 只取 1 个候选：localizeAndAttach 是顺序下载，多候选会把单点预算
+          // （PER_NAME_BUDGET_MS）吃光，反而一张都拿不到。多候选时容错交给入
+          // 库侧（imageUrls 优先本地图）。
+          // 2 个候选逐个试：必应首图常是防盗链原站（下载失败），第二个有机会
+          // 本地化入库。下载失败一律不留外链（客户端跨域无凭证会白图）。
+          const urls = await fetchBingAttractionImages(name, city, 2);
+          if (!urls.length) return null;
+          const localized = await travelMediaStore.localizeAndAttach(
+            "attraction",
+            name,
+            urls,
+            undefined,
+            4_500,
+            city,
+            "web",
+            { stopAfterFirst: true, allowRemoteFallback: false },
+          );
+          const localPick = localized.find((u) => u.startsWith("/travel/media/") || u.includes("/travel/media/"));
+          return absoluteMediaUrl(localPick ?? "") || null;
+        })();
+        const url = await Promise.race([
+          task,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), PER_NAME_BUDGET_MS)),
         ]);
-        const url = absoluteMediaUrl(
-          travelMediaStore.imageUrls("attraction", name, undefined, city)[0] ?? "",
-        );
         if (url) out[name] = url;
       } catch {
         /* 取图失败不影响正文 */
       }
-    }),
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(3, missing.length) }, () => worker()),
   );
   return out;
 }
 
 
 export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[] {
-  const { travelPlanningService, getUserTravelProfile, poiVideoBackfill, aiSearchAdvice } = deps;
-  const askAiTravel = aiSearchAdvice ?? lookupAiTravelAdvice;
+  const { travelPlanningService, getUserTravelProfile, aiSearchAdvice } = deps;
+  const askAiTravel: (
+    query: string,
+    actorId?: string,
+    opts?: { resolveImages?: (plan: AiTravelPlan) => Promise<Record<string, string>> },
+  ) => Promise<AiTravelPlan | null> =
+    aiSearchAdvice ??
+    ((q, actorId, extra) => lookupAiTravelAdvice(q, undefined, { actorId, ...extra }));
 
   /** 1. 生成完整行程（主入口） */
   const plan_itinerary: SkillDefinition = {
@@ -434,13 +246,13 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
       version: "1.0.0",
       displayName: "生成旅游行程规划",
       description:
-        "一次飞猪 ai-search 直接出方案：把用户的出行原话原样传给飞猪实时语义搜索，拿回一份带景点/酒店/交通建议与真实链接的 Markdown 成稿，系统把它原文展示给用户。不追问目的地/天数/出发地，不生成按天的结构化行程卡——本工具返回的 Markdown 就是最终正文。" +
-        "【先调用、后追问·2026-12-14 用户定稿】用户说了一句出行需求就**直接调用本工具**，调用前严禁追问「哪天出发/玩几天/几个人/预算多少/从哪出发」——这些信息用户没说就按原话去搜，飞猪成稿会按需求给建议。缺参数不构成追问理由，更不要因为 days/startDate 没给就先反问。" +
-        "【强制调用】凡用户要出行安排、旅游攻略、行程建议（无论是表格还是清单），必须先调用本工具；严禁不调工具自己手写逐日行程。" +
+        "一次飞猪 ai-search 直接出方案：把用户的出行原话原样传给飞猪实时语义搜索，拿回一份带景点/酒店与真实链接的成稿，服务端结构化后按自有版式渲染（按天/时段、每个景点配图）。不追问目的地/天数/出发地——本工具返回的 Markdown 就是最终正文（唯一版式，没有备用渲染）。" +
+        "【强制调用】凡用户要出行安排、旅游攻略、行程建议（无论是表格还是清单），必须先调用本工具；严禁不调工具自己手写逐日行程，也不要改用 travel_booking / travel.search-poi 拼一份方案。" +
         "触发表达包括但不限于「帮我规划去X的行程」「去X玩几天怎么安排」「X旅游攻略」「X自由行」「周末附近游玩」「十一去北京玩有什么攻略」「去大理玩三天怎么安排」「带娃去哪玩」；用户只回复目的地名称（如单独发「兴义」）或天数/偏好时也算规划请求，必须调用。" +
+        "【先调用、后追问·2026-12-14 用户定稿】用户说了一句出行需求就**直接调用本工具**，调用前严禁追问「哪天出发/玩几天/几个人/预算多少/从哪出发」——这些信息用户没说就按原话去搜，飞猪成稿会按需求给建议。缺参数不构成追问理由，更不要因为 days/startDate 没给就先反问。直接发起工具调用，调用前不要先发开场白或过程话。" +
+        "【成稿后不要复述·2026-12-18】工具成功返回 source=flyai-ai-search 且带 markdown 时，成稿由服务端作为最终正文直出；本轮不要再写正文、开场白或行程复述（多写的每一句都会变成重复气泡）。只有工具失败（ok=false）时才用一两句话如实回应。" +
         "【参数】input 传用户原话（如「去成都玩5天，喜欢美食和古迹，预算中等」）；destination/origin/days/preferences 仅在模型已明确对齐时显式传入，没说就别猜、别因缺这些阻塞调用。用户点名的景点/酒店写进 input 即可。" +
-        "【成稿后追问·服务端托管】成稿正文末尾的追问（要不要把大交通和住宿也一起看看）由服务端确定性追加，模型不要再自己写这句追问（正文会被成稿原文覆盖，写了也看不到）。用户答要看交通，就问高铁还是飞机、往返还是单程；用户答要看住宿，就问住宿有什么讲究（档次/位置/偏好），然后按下面的【交通/住宿实价】流程查实价。" +
-        "【交通/住宿实价】用户答要交通/住宿后，用 travel_booking.search 按其原话查飞猪实时价出报价卡：交通 type=flight|train + from/to，住宿 type=hotel + city（+ keywords/poiName 等用户提到的条件），把用户的要求如实传进筛选参数，并向用户说明「以平台实价为准」。想下单再接 travel_booking.book 两阶段确认。" +
+        "【交通/住宿实价】成稿正文末尾不再固定追加任何追问（2026-12-19 用户定稿：只要精简后的成稿，不要「要不要查大交通」之类固定话术），你也不要在成稿后另写追问或开场白。用户后续主动说要查交通/住宿时，用 travel_booking.search 按其原话查飞猪实时价出报价卡：交通 type=flight|train + from/to，住宿 type=hotel + city（+ keywords/poiName 等用户提到的条件），把用户的要求如实传进筛选参数，并向用户说明「以平台实价为准」。想下单再接 travel_booking.book 两阶段确认。" +
         "【不要查天气】本工具返回的 Markdown 已含出行安排与建议，规划轮不要再额外调用 web_search(weather/天气) 或任何天气工具、不要出天气卡（天气是老行程卡的顶栏需求，新链路不要）；用户单独问天气时才查。" +
         "生成后可配合 travel.destination-info 补充签证/货币等实用信息。",
       kind: "builtin",
@@ -479,12 +291,10 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         return { ok: false, error: "缺少必填参数 input：请描述出行需求，如「去成都玩5天，喜欢美食和古迹」" };
       }
 
-      // ── 新主链路（2026-12-14 用户定稿）：用户原话直连一次飞猪 ai-search ──
-      // 不再跑 generateItinerary（地理编码+逐点 POI+排程+计价，冷启 10~30s），
-      // 一次 ai-search 拿 Markdown 成稿原文当正文直出；解析出的酒店/交通候选
-      // 供后续「要不要一起看交通/住宿」追问后按候选查实价出独立卡。
-      // 不再追问天数/出发地、不出含 POI 的旅游总卡。
-      // 失败/超时/限流 → 降级到下方老引擎，不让整条链路挂掉（诚实兜底）。
+      // ── 唯一成稿链路（2026-12-14 起，2026-12-19 用户定稿去兜底）──
+      // 用户原话直连一次飞猪 ai-search：服务端把原文结构化后按自有版式渲染，
+      // 解析出的酒店/交通候选供后续「要不要一起看交通/住宿」追问后查实价出卡。
+      // 不追问天数/出发地、不出含 POI 的旅游总卡；失败就是失败，不跑老引擎。
       {
         const explicitDest = typeof input.destination === "string" && input.destination.trim()
           ? input.destination.trim() : "";
@@ -496,30 +306,33 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
         // 模型对齐过但没写进原话的槽位补进 query，提升 ai-search 命中精度。
         if (explicitDest && !rawInput.includes(explicitDest)) qParts.push(`去${explicitDest}`);
         if (explicitOrigin && !rawInput.includes(explicitOrigin)) qParts.push(`从${explicitOrigin}出发`);
-        if (explicitDays && !/\d+\s*天/.test(rawInput)) qParts.push(`${explicitDays}天`);
+        // 原话已含天数表达（「一个星期」「7天」「1月1日到1月7日」）时不再拼模型传的 days：
+        // 实测模型会把「一个星期」误填 days=2，追加成「…泡温泉。，2天」污染 ai-search 问句。
+        const hasDaysInRaw =
+          /\d+\s*(?:天|日)|[一二两三四五六七八九十]+(?:个)?(?:天|日|周|星期)/.test(rawInput);
+        if (explicitDays && !hasDaysInRaw) qParts.push(`${explicitDays}天`);
         const query = qParts.join("，");
+        // 配图城市在调 ai-search 之前就已知（显式目的地/原话地名），作为并行配图回调传入。
+        const cityForMedia = explicitDest || extractDestination(rawInput) || "";
         let aiPlan: AiTravelPlan | null = null;
         try {
-          aiPlan = await askAiTravel(query);
+          aiPlan = await askAiTravel(query, resolveActorId(execContext), {
+            // 与结构化模型并行：ai-search 返回并解析后，配图（本地库直读/缺图必应）
+            // 和结构化同时进行，省掉串行相加的耗时。
+            resolveImages: (plan) => resolveAttractionImages(plan, cityForMedia),
+          });
         } catch {
           aiPlan = null;
         }
         if (aiPlan?.markdown?.trim()) {
-          // 景点配图：查库直读 + 缺图小预算补一次，然后按（可能带图的）结构重排正文。
-          // 缓存里存的是不带图的基础稿，这里重排不写回缓存，图随每次请求现场解析。
-          //
-          // 只在 **已经是自渲染稿** 时重排（ownRender）：若上游因形态漂移回退了原文，
-          // 这里再 renderAiTravelPlanOwn 会把原文里解析不了的部分又丢一遍。
-          const images = aiPlan.ownRender
-            ? await resolveAttractionImages(aiPlan, explicitDest || "", travelPlanningService)
-            : {};
-          const markdown = Object.keys(images).length
-            ? renderAiTravelPlanOwn(aiPlan, images)
-            : aiPlan.markdown;
           return {
             ok: true,
             source: "flyai-ai-search",
-            markdown,
+            // 终态回执（2026-12-19 工程调优）：这是给用户的最终成稿，工具环据此
+            // 跳过充分性探测/replan/汇总（那些调用产出会被上层覆盖丢弃）。
+            terminal: true,
+            // 正文只有一种形态：lookup 内「结构化 + 配图」一次渲染完成。
+            markdown: aiPlan.markdown,
             destination: explicitDest || undefined,
             // 解析候选：下游按需查实价出交通/住宿卡用；ai-search 本身不给结构化价格。
             candidates: {
@@ -529,253 +342,16 @@ export function createTravelPlanningBuiltinSkills(deps: Deps): SkillDefinition[]
             },
           };
         }
-        // ai-search 没拿到正文 → 落到下方老引擎兜底（保留 needInput 追问与行程卡）。
       }
 
-      // B3 偏好记忆：同目的地历史行程中用户表达过的偏好自动并入本次规划
-      // （用户没重说也生效；跨目的地偏好不强并，避免旧旅程标签污染新需求）
-      // agent-first（2026-12-11）：目的地直接沿用 agent/编排器传参，代码不再用嗅探
-      // 覆盖（旧「原话闸」已退役）。缺失时交给规划引擎内部的 extractDestination 兜底
-      // （agent 优先、缺失才兜底）。会话链路的目的地正确性由编排器 prompt 规则 0 保证。
-      const destName =
-        typeof input.destination === "string" && input.destination.trim()
-          ? input.destination.trim()
-          : undefined;
-      const userPrefs = Array.isArray(input.preferences)
-        ? input.preferences.filter((p): p is string => typeof p === "string")
-        : undefined;
-      const memoryPrefs = recallSameDestinationPreferenceLabels(
-        resolveActorId(execContext),
-        destName ?? rawInput,
-        userPrefs ?? [],
-      );
-      const mergedPrefs = [...(userPrefs ?? []), ...memoryPrefs.filter((p) => !(userPrefs ?? []).includes(p))];
-
-      // 天数缺口：不猜。
-      // 此前服务端用 `days || 3` 兜底，用户只说「想去大理玩」也会被排成 3 天——
-      // 表面正常，实际是代码替用户做了决定，且用户无从察觉这份行程是按默认值排的。
-      // 这里只做「参数是否明确」的判断（不是语义分流、不看关键词）：
-      // 明确才排；不明确就返回缺口 + 可选项，由模型向用户确认后再调用。
-      const explicitDays =
-        typeof input.days === "number" && input.days > 0 ? input.days : extractDays(rawInput);
-      if (!explicitDays) {
-        return {
-          ok: false,
-          needInput: [
-            {
-              key: "days",
-              title: "打算玩几天？",
-              hint: "天数决定每天排几个站、住几晚、预算按几晚算",
-              options: [2, 3, 4, 5, 7].map((d) => ({ value: String(d), label: `${d} 天` })),
-            },
-          ],
-          error: "缺少行程天数：先向用户确认玩几天（或几号到几号），拿到天数后再调用本工具。",
-        };
-      }
-
-      try {
-        // 出发地按定位兜底（2026-10-26）：模型没传、原话也没说时，用用户实时定位
-        // 城市作默认出发地（简报卡如实标「按定位」），不再反问「从哪个城市出发」。
-        // 用户定位在兴义这类无直飞城市时，计价层会自动给枢纽转机方案。
-        const slots = planSlotsFromToolInput(input);
-        const regionRaw = typeof input.region === "string" ? input.region.trim() : "";
-        const region = (["domestic", "overseas"] as const).find((r) => r === regionRaw);
-        let originRegion: string | undefined;
-        // 写回单一事实源时沿用来路：定位兜底不能被下一轮改标成「用户确认」
-        let originSourceForSave: "user" | "located" | undefined;
-        // 出发地的单一事实源（2026-12-11 根修，兴义↔新沂事故）：本轮输入与已确认/
-        // 定位出发地冲突时，不由模型悄悄改口，先出确认卡。语音输入把同音城市转写错
-        // （兴义→新沂）时，这里就是唯一能拦住「前后两轮各说一个城市」的闸口。
-        const ctxActor = resolveActorId(execContext);
-        const travelCtxState = loadTravelContext(ctxActor, execContext?.sessionId);
-        const statedOrigin = slots.origin ?? extractOrigin(rawInput, destName);
-        // 只在本轮已给出出发地时才读一次定位（定位缓存命中零网络，且不主动要 GPS——
-        // 用户既已明说，就不该为核对多等 12s；缓存缺失则跳过冲突核对）。
-        let locatedCity: string | undefined;
-        let locatedRegion: string | undefined;
-        if (statedOrigin) {
-          const loc = execContext?.clientLocation ?? execContext?.getLastKnownLocation?.();
-          if (loc) {
-            const resolved = await resolveOriginFromLocation(loc).catch(() => null);
-            locatedCity = resolved?.city;
-            locatedRegion = resolved?.region;
-          }
-        }
-        const decision = decideOrigin({
-          state: travelCtxState,
-          stated: statedOrigin,
-          located: locatedCity,
-        });
-        if (decision.kind === "confirm") {
-          saveTravelContext(ctxActor, execContext?.sessionId, {
-            ...(travelCtxState ?? { updatedAt: 0 }),
-            pendingOrigin: { proposed: decision.proposed, existing: decision.existing, at: Date.now() },
-          });
-          return {
-            ok: false,
-            needInput: [
-              {
-                key: "origin",
-                title: `从${decision.existing}还是${decision.proposed}出发？`,
-                hint: `已确认/定位在${decision.existing}；你说的${decision.proposed}是另一个城市，确认一下再排`,
-                options: [
-                  { value: decision.existing, label: decision.existing },
-                  { value: decision.proposed, label: decision.proposed },
-                ],
-              },
-            ],
-            error:
-              `出发地冲突：已确认/定位在${decision.existing}，本轮输入是${decision.proposed}。` +
-              "先用确认卡问清用户按哪个出发，拿到答复后再调用本工具；不要自行替换城市。",
-          };
-        }
-        if (decision.kind === "resolved") {
-          slots.origin = decision.origin;
-          originSourceForSave = decision.source;
-          saveTravelContext(ctxActor, execContext?.sessionId, decision.state);
-          if (decision.source === "located") {
-            originRegion = locatedRegion || undefined;
-            console.log(`[travel.plan-itinerary] 出发地按定位兜底：${decision.origin}（${originRegion || "未知省份"}）`);
-          }
-        } else if (!statedOrigin) {
-          const located = await resolveOriginFromContext(execContext);
-          if (located) {
-            slots.origin = located.city;
-            originSourceForSave = "located";
-            originRegion = located.region || undefined;
-            console.log(`[travel.plan-itinerary] 出发地按定位兜底：${located.city}（${located.region || "未知省份"}）`);
-          }
-        }
-        // 画像静默注入（travel-upgrade-plan 画像引擎）：UserFact 里的长期旅行
-        // 偏好（出片向/体验向/负向偏好/人格分型）并入本次偏好推断；
-        // 原文表达优先级更高（不覆盖）。任一字段存在即传（travel 双端②③）
-        const profileHints = getUserTravelProfile?.(execContext?.sessionId);
-        // 本用户全部行程已用过的封面：订一次规划就换一张没出现过的卡面图
-        const planActorId = resolveActorId(execContext);
-        const avoidCoverUrls = planActorId
-          ? travelPlanStore.listCoverImages(planActorId)
-          : [];
-        const result = await travelPlanningService.generateItinerary({
-          input: rawInput,
-          // 进度流式：规划引擎各阶段经 travel-progress-bus 汇报，聊天侧按 sessionId 订阅下发
-          sessionId: execContext?.sessionId,
-          destination: destName,
-          days: typeof input.days === "number" && input.days > 0 ? input.days : undefined,
-          preferences: mergedPrefs.length > 0 ? mergedPrefs : undefined,
-          ...(region ? { region } : {}),
-          ...(avoidCoverUrls.length > 0 ? { avoidCoverUrls } : {}),
-          // 规划主线 F0：结构化槽位（模型从对话里对齐/简报卡回传），优先级高于原文正则
-          ...slots,
-          ...(originRegion ? { originRegion, originSource: "located" as const } : {}),
-          ...(profileHints &&
-          (profileHints.photoDriven ||
-            profileHints.experienceDriven ||
-            (profileHints.dislikeTags?.length ?? 0) > 0 ||
-            (profileHints.dislikeNames?.length ?? 0) > 0 ||
-            profileHints.persona)
-            ? { profileHints }
-            : {}),
-        });
-        // 行程生成成功 = 出发地/目的地/日期已定：写回单一事实源，后续轮次和
-        // system prompt 状态块读同一份，模型不再从定位/记忆/旧话里重新拼。
-        mergeTravelContext(ctxActor, execContext?.sessionId, {
-          ...(slots.origin ? { origin: slots.origin, originSource: originSourceForSave ?? "user" } : {}),
-          destination: result.destination,
-          ...(result.startDate ? { startDate: result.startDate } : {}),
-          ...(result.endDate ? { endDate: result.endDate } : {}),
-          days: result.days.length,
-          clearPendingOrigin: true,
-        });
-        const quality = typeof result.dataQuality === "string" ? result.dataQuality : "real";
-        // 写入结构化行程数据桥：travel_itinerary 卡前端可直接消费，无需文本正则
-        travelItineraryStore.set({
-          toolName: "travel.plan-itinerary",
-          ts: Date.now(),
-          planId: String(result.id ?? ""),
-          dataQuality: quality,
-          destination: result.destination,
-          title: result.title,
-          startDate: result.startDate ?? "",
-          endDate: result.endDate ?? "",
-          // 目的地地理编码中心：前端地图以真实目的地为中心初始化
-          center: result.center,
-          // 行程卡海报区文案：目的地一句话简介 + 出行随身物品叮嘱
-          intro: result.travelInfo?.intro,
-          packing: result.travelInfo?.packing,
-          // 出发日天气摘要：行程桌面页顶栏天气胶囊（无天气数据时缺省，前端隐藏）
-          weather: result.weather,
-          // 行程卡海报区背景：目的地代表性封面（维基百科主图优先，见规划服务）
-          coverImage: result.coverImage,
-          // 旅行人格分型徽章（travel 双端③）：有分型才透传，前端无值隐藏
-          ...(result.preferences?.persona ? { persona: result.preferences.persona } : {}),
-          days: mapDaysToStored(result.days),
-          // 候选 POI 池：景点/酒店摘要（含未排入日程的备选），前端地图一并展示
-          pois: mapPoisToStored(result.pois),
-        });
-        // 冷层落盘：完整明细按 planId 持久化，供跨轮/跨重启的 travel.get-itinerary
-        // 按需回查；LLM 上下文只留 summarizeItinerary 的极简回执
-        const storedPlan: StoredTravelPlan = {
-          planId: String(result.id ?? ""),
-          actorId: resolveActorId(execContext),
-          dataQuality: quality,
-          destination: result.destination,
-          title: result.title,
-          startDate: result.startDate ?? "",
-          endDate: result.endDate ?? "",
-          // 目的地地理编码中心：行程路由域回读（编辑后刷新）时前端地图仍可定位
-          center: result.center,
-          requestInput: rawInput,
-          preferences: Array.isArray(input.preferences)
-            ? input.preferences.filter((p): p is string => typeof p === "string")
-            : undefined,
-          // 卡片海报区文案与候选 POI 池：冷层补齐后，planId 直读建卡（A4）不缺数据
-          intro: result.travelInfo?.intro,
-          packing: result.travelInfo?.packing,
-          weather: result.weather,
-          coverImage: result.coverImage,
-          // 旅行人格分型（travel 双端③）：冷层也存，bootById 直读建卡不缺徽章数据
-          ...(result.preferences?.persona ? { persona: result.preferences.persona } : {}),
-          pois: mapPoisToStored(result.pois),
-          totalCost: (result as { pricingSummary?: { totalFinal?: number } }).pricingSummary
-            ?.totalFinal,
-          // 预算档位（travel 双端⑥）：预算守门的判定依据（超支进晚间摘要）
-          ...(result.preferences?.budget ? { budgetTier: result.preferences.budget } : {}),
-          days: mapDaysToStored(result.days),
-          // 交通大段（高铁/航班）：接驳提醒调度器的扫描数据源（travel-upgrade-plan P2）
-          transferSegments: result.transferSegments,
-          // 规划会话：接驳提醒推送给该会话（多端 fan-out 由 WS 注册表承担）
-          sessionId: execContext?.sessionId,
-          // 核实闸结果（F3）：桌面行程页与简报卡同一份事实
-          verification: result.verification
-            ? {
-                issues: result.verification.issues,
-                summary: result.verification.summary,
-                checkedAt: result.verification.checkedAt,
-              }
-            : undefined,
-          // 规划槽位与来源（F0）：简报卡回读时还原「这版怎么排的」
-          slots: planSlotsFromPreferences(result.preferences),
-          wishlistMissed: result.wishlistMissed,
-          // 满意门：新行程一律 draft，用户确认满意后才允许进入预订
-          status: "draft",
-        };
-        travelPlanStore.save(storedPlan);
-        // POI 打卡视频回填（travel 视频下放）：落盘后后台逐景点补 1 条真实相关
-        // 播放页（fire-and-forget，不阻塞规划回执；无命中站点不带视频）
-        poiVideoBackfill?.(storedPlan);
-        // 乐观锁基准：规划回执带 version，模型后续编辑（edit-itinerary）凭它做冲突校验
-        const savedVersion = travelPlanStore.get(String(result.id ?? ""))?.version;
-        return {
-          ...summarizeItinerary(result),
-          ...(savedVersion != null ? { version: savedVersion } : {}),
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          error: `行程规划失败：${err instanceof Error ? err.message : String(err)}`,
-          hint: "规划失败不会生成估算/占位行程（真实数据保证）。可稍后重试（多为网络波动），换个表达方式描述目的地，或先用 travel.search-poi 确认目的地支持情况",
-        };
-      }
+      // 唯一成稿路径（2026-12-19 用户定稿）：ai-search → 结构化 → 守恒校验 → 自有渲染。
+      // 任何一步失败都是本次失败：不降级老引擎、不换版式、不由服务端手写行程。
+      return {
+        ok: false,
+        error:
+          "这次没取到完整的行程成稿（飞猪搜索或结构化失败）。不要自己手写行程，" +
+          "用一两句话如实告诉用户稍后再试。",
+      };
     },
   };
 

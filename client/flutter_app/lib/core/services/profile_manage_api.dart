@@ -34,12 +34,14 @@ class ProfileClaimDetails {
 class ProfileLineData {
   const ProfileLineData({
     required this.text,
+    this.claimId = "",
     this.lastConfirmedAt,
     this.seenCount = 0,
     this.claim = const ProfileClaimDetails(),
   });
 
   final String text;
+  final String claimId;
   final String? lastConfirmedAt;
   final int seenCount;
   final ProfileClaimDetails claim;
@@ -52,6 +54,7 @@ class ProfileLineData {
 
   static ProfileLineData fromJson(Map<String, dynamic> json) => ProfileLineData(
         text: json["text"]?.toString() ?? "",
+        claimId: (json["claimId"] ?? json["id"] ?? "").toString(),
         lastConfirmedAt: json["lastConfirmedAt"]?.toString(),
         seenCount: (json["seenCount"] as num?)?.toInt() ?? 0,
         claim: ProfileClaimDetails.fromJson(json["metadata"]),
@@ -107,15 +110,17 @@ class ProfileUnderstandingItem {
 }
 
 class ProfileFactItem {
-  const ProfileFactItem({required this.field, required this.value, this.claim = const ProfileClaimDetails()});
+  const ProfileFactItem({required this.field, required this.value, this.id = "", this.claim = const ProfileClaimDetails()});
 
   final String field;
   final String value;
+  final String id;
   final ProfileClaimDetails claim;
 
   static ProfileFactItem fromJson(Map<String, dynamic> json) => ProfileFactItem(
         field: json["field"]?.toString() ?? "",
         value: json["value"]?.toString() ?? "",
+        id: (json["factId"] ?? json["id"] ?? "").toString(),
         claim: ProfileClaimDetails.fromJson(json["metadata"]),
       );
 }
@@ -254,7 +259,9 @@ class ProfileManageApi {
 
   Future<bool> reviewClaim(String id, {required bool confirm}) => _postMutation("/api/profile/manage/claim/review", <String, dynamic>{"id": id, "action": confirm ? "confirm" : "reject"});
 
-  Future<bool> correctFact(String field, String value) => _postMutation("/api/profile/manage/fact", <String, dynamic>{"field": field, "value": value, "changeKind": "correction"});
+  Future<bool> correctFact(String field, String value, {String? factId}) => _postMutation("/api/profile/manage/fact", <String, dynamic>{if (factId != null && factId.isNotEmpty) "factId": factId, "field": field, "value": value, "changeKind": "correction"});
+
+  Future<bool> forgetFact(String factId) => _postMutation("/api/profile/manage/fact/forget", <String, dynamic>{"factId": factId});
 
   Future<bool> _postMutation(String path, Map<String, dynamic> body) async {
     try {
@@ -312,6 +319,7 @@ class ProfileManageApi {
     required String section,
     String? line,
     String? match,
+    String? claimId,
   }) async {
     try {
       final Uri uri = Uri.parse("$_baseUrl/api/profile/manage/line");
@@ -328,6 +336,7 @@ class ProfileManageApi {
               "section": section,
               if (line != null && line.isNotEmpty) "line": line,
               if (match != null && match.isNotEmpty) "match": match,
+              if (claimId != null && claimId.isNotEmpty) "claimId": claimId,
             }),
           )
           .timeout(const Duration(seconds: 8));

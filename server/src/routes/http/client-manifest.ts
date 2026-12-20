@@ -12,19 +12,18 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 
-/** 差量补丁条目：键为「客户端当前版本」，补丁把该版本安装包逐字节还原成最新包 */
-export type ClientPatchDto = {
+/** 块级差分索引（blockmap）：只描述最新安装包的块哈希，任意旧版本通用 */
+export type ClientBlockmapDto = {
   url: string;
   size: number;
   sha256: string;
-  baseSize: number;
 };
 
 /** 按 ABI 分发的包变体：键为 ABI 名（arm64-v8a / armeabi-v7a ...） */
 export type ClientAbiVariantDto = {
   url: string;
   sha256: string;
-  patches: Record<string, ClientPatchDto>;
+  blockmap: ClientBlockmapDto | null;
 };
 
 type ClientManifestDto = {
@@ -35,8 +34,8 @@ type ClientManifestDto = {
   channel: string;
   /** 最新安装包的 sha256（客户端下载完成后校验；空 = 不校验） */
   sha256: string;
-  /** 差量补丁表（无键 = 该版本只能全量下载） */
-  patches: Record<string, ClientPatchDto>;
+  /** 块级差分索引（无 = 该版本只能全量下载） */
+  blockmap: ClientBlockmapDto | null;
   /** 按 ABI 分发的包变体（可选）；老客户端读不到该字段，行为不变 */
   variants: Record<string, ClientAbiVariantDto>;
 };
@@ -49,7 +48,7 @@ const DEFAULT_MANIFEST: ClientManifestDto = {
   notes: "",
   channel: "byok",
   sha256: "",
-  patches: {},
+  blockmap: null,
   variants: {},
 };
 
@@ -63,26 +62,16 @@ const ENV_BY_FIELD = {
 } as const;
 
 /**
- * 补丁表清洗：只保留字段完整的条目——缺 sha256/尺寸的补丁客户端无法校验，
- * 放行只会换来一次「下完才发现不能用」的流量浪费。
+ * blockmap 清洗：字段不全（缺 url/尺寸/sha256）直接丢弃——客户端缺 sha256
+ * 无法校验，放行只会换来一次白下载。
  */
-function normalizePatches(raw: unknown): Record<string, ClientPatchDto> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, ClientPatchDto> = {};
-  for (const [version, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!value || typeof value !== "object") continue;
-    const p = value as Partial<ClientPatchDto>;
-    if (typeof p.url !== "string" || p.url.length === 0) continue;
-    if (typeof p.sha256 !== "string" || p.sha256.length === 0) continue;
-    if (typeof p.size !== "number" || !(p.size > 0)) continue;
-    out[version.trim()] = {
-      url: p.url,
-      size: p.size,
-      sha256: p.sha256,
-      baseSize: typeof p.baseSize === "number" ? p.baseSize : 0,
-    };
-  }
-  return out;
+function normalizeBlockmap(raw: unknown): ClientBlockmapDto | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const b = raw as Partial<ClientBlockmapDto>;
+  if (typeof b.url !== "string" || b.url.length === 0) return null;
+  if (typeof b.sha256 !== "string" || b.sha256.length === 0) return null;
+  if (typeof b.size !== "number" || !(b.size > 0)) return null;
+  return { url: b.url, size: b.size, sha256: b.sha256 };
 }
 
 /** ABI 变体清洗：只保留有下载地址的变体，url 缺失的无法下载必须丢弃 */
@@ -96,7 +85,7 @@ function normalizeVariants(raw: unknown): Record<string, ClientAbiVariantDto> {
     out[abi.trim()] = {
       url: v.url,
       sha256: typeof v.sha256 === "string" ? v.sha256 : "",
-      patches: normalizePatches(v.patches),
+      blockmap: normalizeBlockmap(v.blockmap),
     };
   }
   return out;
@@ -169,13 +158,13 @@ function signManifestUrls(manifest: ClientManifestDto): void {
     || "";
   if (!key) return;
   if (isCdnAuthUrl(manifest.url)) manifest.url = cdnSignUrl(manifest.url, key);
-  for (const patch of Object.values(manifest.patches)) {
-    if (isCdnAuthUrl(patch.url)) patch.url = cdnSignUrl(patch.url, key);
+  if (manifest.blockmap && isCdnAuthUrl(manifest.blockmap.url)) {
+    manifest.blockmap.url = cdnSignUrl(manifest.blockmap.url, key);
   }
   for (const variant of Object.values(manifest.variants)) {
     if (isCdnAuthUrl(variant.url)) variant.url = cdnSignUrl(variant.url, key);
-    for (const patch of Object.values(variant.patches)) {
-      if (isCdnAuthUrl(patch.url)) patch.url = cdnSignUrl(patch.url, key);
+    if (variant.blockmap && isCdnAuthUrl(variant.blockmap.url)) {
+      variant.blockmap.url = cdnSignUrl(variant.blockmap.url, key);
     }
   }
 }
@@ -211,7 +200,7 @@ export async function readClientManifest(
   }
   const merged: ClientManifestDto = {
     ...DEFAULT_MANIFEST,
-    patches: {},
+    blockmap: null,
     variants: {},
   };
   for (const field of Object.keys(ENV_BY_FIELD) as (keyof typeof ENV_BY_FIELD)[]) {
@@ -220,13 +209,13 @@ export async function readClientManifest(
     const fromEnv = process.env[ENV_BY_FIELD[field]];
     if (fromEnv && fromEnv.length > 0) merged[field] = fromEnv;
   }
-  merged.patches = normalizePatches(file.patches);
+  merged.blockmap = normalizeBlockmap(file.blockmap);
   merged.variants = normalizeVariants(
     (file as { variants?: unknown }).variants,
   );
   // 按账号灰度发版（2026-12-13）：targetAccounts 非空时，名单内账号看完整
   // 清单（latest = 文件里的 latest）；名单外与匿名请求看到 defaultLatest 且
-  // 不带补丁表——版本号不大于本地就不会弹更新，等于对名单外用户隐藏本次
+  // 不带块索引——版本号不大于本地就不会弹更新，等于对名单外用户隐藏本次
   // 发版。注意：请求身份来自周界的 token 归属（accessUserId，客户端 NbClient
   // 对自家域名自动附带），匿名/自报身份一律按名单外处理，绝不看自报值。
   const { accounts, defaultLatest } = readTargeting(file);
@@ -235,8 +224,8 @@ export async function readClientManifest(
       account !== null && accounts.includes(account.trim().toLowerCase());
     if (!targeted) {
       if (defaultLatest.length > 0) merged.latest = defaultLatest;
-      merged.patches = {};
-      merged.variants = {}; // 名单外账号不得看到分包地址，与补丁表一并隐藏
+      merged.blockmap = null;
+      merged.variants = {}; // 名单外账号不得看到分包地址，与块索引一并隐藏
     }
   }
   signManifestUrls(merged);
@@ -258,7 +247,7 @@ export function registerClientManifestRoutes(app: FastifyInstance): void {
     // 注意：wss 推送（internal-manifest-events）不走这里，在线客户端照常收到地址。
     if (!request.accessUserId && process.env.MANIFEST_ANON_URL !== "1") {
       manifest.url = "";
-      manifest.patches = {};
+      manifest.blockmap = null;
       manifest.variants = {};
     }
     return { ok: true, ...manifest };

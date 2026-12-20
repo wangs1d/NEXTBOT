@@ -6,7 +6,7 @@ import { readMemoryInjectionTrace } from "../../agent/memory-injection-trace.js"
 import { readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
-import { readProfileMeta, parseProfileLines } from "../../brain/profile-lines-meta.js";
+import { readProfileMeta, parseProfileLines, profileFilesRevision, rebuildProfileMeta } from "../../brain/profile-lines-meta.js";
 import { UserProfileStore } from "../../services/user-personalization/user-profile-store.js";
 import { ActorContextService } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
@@ -48,6 +48,7 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
 
     const store = new UserProfileStore();
     const markdown = await new UserProfileAggregator().readProfile(actorId);
+    await rebuildProfileMeta(actorId, markdown);
     const meta = await readProfileMeta(actorId);
     const metaByLine = new Map(meta.map((m) => [`${m.section}:${m.line}`, m]));
 
@@ -60,6 +61,8 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       if (!sections.has(key)) sections.set(key, { key, title: section, lines: [] });
       const m = metaByLine.get(`${section}:${line}`);
       sections.get(key)!.lines.push({
+        id: m?.claimId ?? null,
+        claimId: m?.claimId ?? null,
         text: line,
         lastConfirmedAt: m?.lastConfirmedAt ?? null,
         seenCount: m?.seenCount ?? 0,
@@ -99,6 +102,7 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
         field: f.field,
         value: f.value,
         id: f.id, metadata: f.metadata, confidence: f.confidence, temporal: f.temporal, confirmCount: f.confirmCount,
+        factId: f.id,
       }));
       pendingClaims = (components.understandingStore?.getPendingUnderstandings(actorId) ?? []).map((n) => ({ id: n.id, topic: n.topic, note: n.note, kind: n.kind, metadata: n.metadata }));
       understandingChanges = (components.understandingStore?.getChangeLog?.(actorId, { limit: 20 }) ?? []) as unknown as Array<Record<string, unknown>>;
@@ -173,7 +177,8 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     const op = String(body.op ?? "").trim();
     const section = String(body.section ?? "").trim();
     const line = typeof body.line === "string" ? body.line.trim() : "";
-    const match = typeof body.match === "string" ? body.match.trim() : "";
+    const claimId = typeof body.claimId === "string" ? body.claimId.trim() : "";
+    let match = typeof body.match === "string" ? body.match.trim() : "";
     if (!["ADD", "UPDATE", "DELETE"].includes(op)) {
       return reply.code(400).send({ ok: false, error: "op 必须是 ADD/UPDATE/DELETE" });
     }
@@ -183,14 +188,26 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     if ((op === "ADD" || op === "UPDATE") && !line) {
       return reply.code(400).send({ ok: false, error: "line required" });
     }
-    if ((op === "UPDATE" || op === "DELETE") && !match) {
-      return reply.code(400).send({ ok: false, error: "match required" });
+    if ((op === "UPDATE" || op === "DELETE") && !claimId && !match) {
+      return reply.code(400).send({ ok: false, error: "claimId or match required" });
+    }
+
+    let previousLine: string | null = null;
+    if (claimId) {
+      const meta = await readProfileMeta(actorId);
+      const target = meta.find((entry) => entry.claimId === claimId);
+      if (!target) return reply.code(404).send({ ok: false, error: "claim not found" });
+      const targetSection = Object.entries(SECTION_TITLE_TO_KEY).find(([title]) => title === target.section)?.[1] ?? target.section;
+      if (targetSection !== section) return reply.code(409).send({ ok: false, error: "claim does not belong to section" });
+      previousLine = target.line;
+      match = target.line;
     }
 
     const result = await new UserProfileAggregator().updateProfile(actorId, [
       {
         op: op as "ADD" | "UPDATE" | "DELETE",
-        section: section as "basic" | "interest" | "communication" | "note",
+        section: section as "basic" | "location" | "interest" | "communication" | "note",
+        ...(claimId ? { claimId } : {}),
         metadata: manualClaim(line || `删除：${match}`, op === "UPDATE" ? "correction" : "update"),
         ...(line ? { line } : {}),
         ...(match ? { match } : {}),
@@ -208,7 +225,27 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     if (!result.verified) {
       return reply.code(500).send({ ok: false, error: "写入校验未通过" });
     }
-    return { ok: true, markdown: result.profile };
+    const currentMeta = await readProfileMeta(actorId);
+    const updated = line
+      ? currentMeta.find((entry) => {
+          const entrySection = Object.entries(SECTION_TITLE_TO_KEY).find(([title]) => title === entry.section)?.[1] ?? entry.section;
+          return entry.line === line && entrySection === section;
+        })
+      : null;
+    return {
+      ok: true,
+      markdown: result.profile,
+      changed: result.changed,
+      revision: profileFilesRevision(actorId),
+      change: {
+        op,
+        section,
+        claimId: (updated?.claimId ?? claimId) || null,
+        previousLine,
+        line: op === "DELETE" ? null : line,
+      },
+      affects: { profileMarkdown: true, structuredFacts: section === "basic" },
+    };
   });
 
   /**
@@ -220,14 +257,21 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     const body = request.body ?? {};
     const actorId = requireActor(request, reply, { mode: "account" });
     if (!actorId) return;
-    const field = String(body.field ?? "").trim();
+    const factId = typeof body.factId === "string" ? body.factId.trim() : "";
+    let field = String(body.field ?? "").trim();
     const value = String(body.value ?? "").trim();
-    if (!field || !value) return reply.code(400).send({ ok: false, error: "field/value required" });
+    if ((!field && !factId) || !value) return reply.code(400).send({ ok: false, error: "factId or field, plus value required" });
 
     const { getMemoryComponents } = await import("../../agentic-memory/index.js");
     const factStore = getMemoryComponents().factStore;
     if (!factStore) {
       return reply.code(503).send({ ok: false, error: "事实库未装配（记忆系统未启用）" });
+    }
+    if (factId) {
+      const target = factStore.getActiveFacts(actorId).find((fact) => fact.id === factId);
+      if (!target) return reply.code(404).send({ ok: false, error: "fact not found" });
+      if (field && field !== target.field) return reply.code(409).send({ ok: false, error: "factId/field mismatch" });
+      field = target.field;
     }
     const result = factStore.applyFact(
       { actorId, entity: "user", field, value, confidence: 1.0, sourceRef: "profile-manage:user-edit", metadata: manualClaim(`${field}：${value}`, body.changeKind === "correction" ? "correction" : "update") },
@@ -241,7 +285,33 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       const { getMemoryLifecycleService } = await import("../../agentic-memory/memory-lifecycle-controller.js");
       await getMemoryLifecycleService().execute({ actorId, intent: "supersede", target: { kind: "fact_field", field, newValue: value, previousValues: result.previous.map((fact) => fact.value) }, reason: "user_profile_edit" });
     }
-    return { ok: true, changed: result.changed, field, value, metadata: result.fact.metadata };
+    return {
+      ok: true,
+      changed: result.changed,
+      field,
+      value,
+      id: result.fact.id,
+      factId: result.fact.id,
+      previousFactIds: result.previous.map((fact) => fact.id),
+      revision: factStore.getRevision(actorId),
+      metadata: result.fact.metadata,
+    };
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/fact/forget", async (request, reply) => {
+    const body = request.body ?? {};
+    const actorId = requireActor(request, reply, { mode: "account" });
+    if (!actorId) return;
+    const factId = typeof body.factId === "string" ? body.factId.trim() : "";
+    if (!factId) return reply.code(400).send({ ok: false, error: "factId required" });
+    const { getMemoryComponents } = await import("../../agentic-memory/index.js");
+    const factStore = getMemoryComponents().factStore;
+    if (!factStore) return reply.code(503).send({ ok: false, error: "事实库未配置" });
+    const target = factStore.getActiveFacts(actorId).find((fact) => fact.id === factId);
+    if (!target) return reply.code(404).send({ ok: false, error: "fact not found" });
+    const cleared = factStore.clearFact(actorId, target.field);
+    await new UserProfileAggregator().reconcileProfileFieldAuthority(actorId, undefined, [target.field]);
+    return { ok: true, factId, field: target.field, cleared, revision: factStore.getRevision(actorId) };
   });
 
   /**

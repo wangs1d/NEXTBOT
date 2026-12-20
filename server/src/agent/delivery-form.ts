@@ -8,8 +8,9 @@
  * 底层契约：**默认整泡，分泡必须由生成方显式声明授权；声明是块级、可切换的**。
  *   - 生成方（模型）在每段内容开头声明该段形态：
  *       [RENDER_HINT:chat]       → 这一段是闲聊：按句/换行拆成多个气泡；
- *       [RENDER_HINT:structured] → 这一段是结构化/Markdown：整段单泡，绝不拆；
- *       [RENDER_HINT:brief]      → 这一段是简报/多板块：整段单泡，绝不拆。
+ *       [RENDER_HINT:structured] → 这一段是结构化/Markdown：整段单泡，绝不拆。
+ *     （[RENDER_HINT:brief] 是遗留别名，按 structured 同款整泡处理；2026-12-18 起
+ *      提示词只教二选一 chat/structured，不再产出 brief。）
  *   - 声明作用于「直到下一个声明为止」的内容——同一条回复可以混排：
  *       chat 段（分泡）→ structured 段（整泡）→ chat 段（分泡）……
  *     不需要枚举任何内容形态；哪段该整泡、哪段该分泡由模型按段声明。

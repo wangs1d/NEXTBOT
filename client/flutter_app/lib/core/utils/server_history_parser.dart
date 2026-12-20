@@ -159,17 +159,35 @@ ParsedServerHistory parseServerHistoryMessages({
     final bool hasVoiceMessage = voiceMediaUrl.isNotEmpty;
     final String voiceTranscript =
         (voiceRaw?["transcript"]?.toString() ?? "").trim();
+    // 有语音载荷但没有 mediaUrl（仅转写）：按文本兜底展示，绝不整条丢弃。
+    final bool hasVoiceTranscriptOnly =
+        !hasVoiceMessage && voiceTranscript.isNotEmpty;
     final int voiceDurationMs =
         (voiceRaw?["durationMs"] as num?)?.toInt() ?? 0;
     // 用户照片回填（2026-11-18）：服务端 WAL 透传本轮 userImageUrls，
     // 重装/换设备后按真实缩略图重建用户泡，替换旧的「配图 ×N」文案。
+    // 2026-12-19：不再限定 /agent/images/ 前缀（换存储路径或 CDN 地址会被静默
+    // 过滤掉，整条纯图消息随之消失），本地相对路径与 http(s) 一律保留。
     final List<String> userImageUrls = role == "user"
         ? (item["userImageUrls"] as List<dynamic>?)
                 ?.whereType<String>()
-                .where((String u) => u.startsWith("/agent/images/"))
+                .map((String u) => u.trim())
+                .where((String u) =>
+                    u.isNotEmpty &&
+                    (u.startsWith("/") ||
+                        u.startsWith("http://") ||
+                        u.startsWith("https://")))
                 .toList() ??
             const <String>[]
         : const <String>[];
+    // 结构化载荷兜底：服务端把未识别的扩展字段（以后新增的文件/贴纸/位置等
+    // 消息类型）原样放在 extra 里透传。不认识具体类型也不能把整条丢掉。
+    final Map<String, dynamic>? extraPayload =
+        item["extra"] is Map
+            ? Map<String, dynamic>.from(item["extra"] as Map)
+            : null;
+    final bool hasExtraPayload =
+        extraPayload != null && extraPayload.isNotEmpty;
     // 真·分绿泡对账数组（2026-11-13）：真实分泡轮逐泡建消息；旧行/塌缩/
     // 单泡轮缺省（或仅一泡，形态等价）→ 单泡路径，行为与升级前一致。
     final List<Map<String, dynamic>>? histBubbles =
@@ -192,12 +210,16 @@ ParsedServerHistory parseServerHistoryMessages({
             summaryCard != null ||
             pushedCardMarkers.isNotEmpty ||
             bubblesText.isNotEmpty ||
-            hasVoiceMessage)
-        : userImageUrls.isNotEmpty;
+            hasVoiceMessage ||
+            hasVoiceTranscriptOnly ||
+            hasExtraPayload)
+        : userImageUrls.isNotEmpty || hasExtraPayload;
     // 语音条只渲染为语音气泡（正文留空，转写在附件里），不再叠一条重复文字泡。
     final String resolvedTextBase = hasVoiceMessage
         ? ""
-        : (text.isNotEmpty ? text : bubblesText);
+        : (text.isNotEmpty
+            ? text
+            : (hasVoiceTranscriptOnly ? voiceTranscript : bubblesText));
     final String resolvedText = pushedCardMarkers.isEmpty
         ? resolvedTextBase
         : (resolvedTextBase.isEmpty
@@ -250,9 +272,14 @@ ParsedServerHistory parseServerHistoryMessages({
           // 逐泡 +j ms 错开：同轮多泡同毫秒会在时间戳排序下不稳定翻序
           timestamp: ts.add(Duration(milliseconds: j)),
           order: bubbleOrder,
-          // 媒体卡挂末泡（与实时路径媒体挂在当前流式末泡同构）
+          // 媒体卡/摘要卡/明日预览挂末泡（与实时路径同构）；明日预览此前在分泡
+            // 路径被整段丢弃，补到末泡避免卡片消失（2026-12-19）。
           mediaCards: j == histBubbles.length - 1 ? mediaCards : null,
           summaryCard: j == histBubbles.length - 1 ? summaryCard : null,
+          eveningDigest: j == histBubbles.length - 1 ? eveningDigest : null,
+          contentType: (j == histBubbles.length - 1 && hasEveningDigest)
+              ? "evening_digest"
+              : "text",
         ));
         fromBubbles.add(true);
         turnIndexOf.add(turnIndex);

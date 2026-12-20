@@ -50,8 +50,11 @@ class AmbientFeedsController {
         } else if (type == "schedule.tasks_changed") {
           return instance.onScheduleTasksChanged(payload);
         } else if (type == "inbox.message") {
-          // 站内信：服务端已落盘必达，这里只做即时提醒，两端同一处理。
+          // 站内信：服务端已落盘必达，这里只做即时提醒 + 推进未读状态，两端同一处理。
           return instance.onInboxMessage(payload);
+        } else if (type == "inbox.read") {
+          // 多端已读广播：任一端置已读后其余在线端即时清角标。
+          return instance.handleInboxReadEvent(payload);
         } else if (type == "weather.brief") {
           // 定时天气简报到点：服务端只推这一条事件，此前手机端没有消费方，
           // 用户收不到任何触达。这里并入环境信息流统一处理。
@@ -79,8 +82,12 @@ class AmbientFeedsController {
   /// 是否处于手机后台（类微信常在线分流：后台走系统通知）。
   bool Function()? isAppBackgrounded;
 
-  /// 站内信未读角标 +1 并喂岛（State 持 _inboxUnread 镜像供侧栏 widget）。
-  void Function()? bumpInboxUnread;
+  /// 站内信推送：按事件推进未读态（带服务端权威 unreadCount 则直接采用）并喂岛。
+  void Function(String messageId, String title, int? unreadCount)?
+      onInboxPushedMessage;
+
+  /// WS inbox.read：多端已读广播（ids 为 null 表示全部已读）。
+  void Function(List<String>? ids, int? unreadCount)? onInboxRead;
 
   /// 站内信应用内呈现（SnackBar + 知道了按钮，含 markRead 刷新链）。
   Future<void> Function(String title, String body, String messageId)?
@@ -207,8 +214,10 @@ class AmbientFeedsController {
     final String inboxTitle = payload["title"]?.toString() ?? "新消息";
     final String inboxBody = payload["body"]?.toString() ?? "";
     final String inboxId = payload["messageId"]?.toString() ?? "";
-    // 角标即时 +1（轮询会在下个周期校准）
-    bumpInboxUnread?.call();
+    // 事件驱动角标：服务端随事件下发权威 unreadCount（旧服务端缺省时由
+    // InboxUnreadState 按 messageId 去重后 +1），不再依赖 15s 轮询校准。
+    final int? unreadCount = (payload["unreadCount"] as num?)?.toInt();
+    onInboxPushedMessage?.call(inboxId, inboxTitle, unreadCount);
     // 手机后台（类微信常在线）：系统通知触达，点开回前台后到邮箱-消息 Tab 查看。
     // 2026-12-06：站内信本身就是「服务端主动发来的消息」，不再按 importance
     // 过滤——normal 级的运营/平台消息此前在后台被静默，用户完全不知道有新信。
@@ -221,6 +230,16 @@ class AmbientFeedsController {
     } else {
       await showInboxSnackBar?.call(inboxTitle, inboxBody, inboxId);
     }
+  }
+
+  /// 站内信已读广播（inbox.read）：ids 缺省表示全部已读；带权威 unreadCount。
+  Future<void> handleInboxReadEvent(Map<String, dynamic> payload) async {
+    final dynamic rawIds = payload["ids"];
+    final List<String>? ids = rawIds is List
+        ? rawIds.map((dynamic e) => e.toString()).toList(growable: false)
+        : null;
+    final int? unreadCount = (payload["unreadCount"] as num?)?.toInt();
+    onInboxRead?.call(ids, unreadCount);
   }
 
   /// 定时天气简报到点（weather.brief）。

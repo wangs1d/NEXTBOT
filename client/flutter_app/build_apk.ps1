@@ -23,8 +23,8 @@ param(
   [int] $Port = 3000,
   # 本机联调开关：烤入 http://<局域网IP>:3000（明文，需白名单内 IP）
   [switch] $Lan,
-  # 差量补丁：传上一版 APK 路径，构建完自动生成「上一版 → 本版」补丁并打印
-  # 可直接粘进 client-manifest.android.json 的 JSON 片段（见下方生成步骤）
+  # 块级差分（blockmap）：构建完自动为新包生成块索引并打印可直接粘进
+  # client-manifest.android.json 的 JSON 片段；传上一版 APK 路径额外打印复用估算
   [string] $BaseApk = "",
   # 仅在明确要发新版本时传这个开关：pubspec 版本 patch 位与 build 位同时 +1
   # （0.2.7+17 → 0.2.8+18）。不传则版本完全不动，打出来就是当前 pubspec 的版本
@@ -198,19 +198,17 @@ foreach ($f in @($registrant, $pluginsList)) {
   }
 }
 
-# ── 端侧语音识别模型（X-ASR 480ms 中英+标点 zipformer2，int8，约 160MB）──
+# ── 端侧语音识别模型（SenseVoice zh/en/ja/ko/yue，int8，约 239MB）──
 # 体积大不入库（.gitignore 的 /assets/asr/）。缺失时构建前补齐，否则打出来的
-# APK 里没有模型，「按住 说话」在真机上会直接报「模型没准备好」。
-# 上游 Apache-2.0，可商用；换模型只需替换这四个文件名对应的资源，并同步
-# lib/mobile_ui/mobile_voice_input.dart 里的文件表/版本标记。
-# 下载源是官方 asr-models 发布包（sherpa-onnx-x-asr-480ms-...-int8-2026-06-05）
-# 的逐文件镜像，锁死 commit，免得上游更新静默换包。
-$asrDir = Join-Path $PSScriptRoot "assets\asr\x-asr-480"
-$asrRepo = "https://hf-mirror.com/lorneluo/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/resolve/4b86b17a5b96dcf6026a73e2239271faa9d6f5df"
+# APK 里没有模型，「按住 说话」在真机上会静默识别不出东西。
+# 上游 FunASR License（可商用，需保留 FunASR/SenseVoice 署名）；换模型只需替换
+# 这两个文件名对应的资源，并同步 lib/mobile_ui/mobile_voice_input.dart 的
+# 文件表/版本标记。非自回归整段识别，出字快、精度高。
+# 下载源是 sherpa-onnx 官方 SenseVoice int8 发布包的逐文件镜像。
+$asrDir = Join-Path $PSScriptRoot "assets\asr\sense-voice"
+$asrRepo = "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
 $asrFiles = @(
-  "encoder.int8.onnx",
-  "decoder.onnx",
-  "joiner.int8.onnx",
+  "model.int8.onnx",
   "tokens.txt"
 )
 $asrMissing = @($asrFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $asrDir $_)) })
@@ -238,14 +236,18 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $apkOutDir = Join-Path $PSScriptRoot "build\app\outputs\flutter-apk"
-$deltaScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-delta.mjs"
+$blockmapScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-blockmap.mjs"
 $desktop = [Environment]::GetFolderPath("Desktop")
 
-# 差量补丁辅助：给一对基线/新版生成补丁并打印清单片段。
-function New-Delta($baseApk, $newApk, $patchOut) {
-  if (-not (Test-Path -LiteralPath $deltaScript)) { throw "差量脚本不存在: $deltaScript" }
-  node $deltaScript $baseApk $newApk $patchOut --from $prevVersion --to $buildVersion
-  if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败: $patchOut" }
+# 块级差分索引：只需新版 APK 生成一份（任意旧版本通用），--base 仅用于打印复用估算。
+function New-Blockmap($newApk, $baseApk) {
+  if (-not (Test-Path -LiteralPath $blockmapScript)) { throw "blockmap 脚本不存在: $blockmapScript" }
+  $bmArgs = @($blockmapScript, $newApk, "--version", $buildVersion)
+  if (-not [string]::IsNullOrWhiteSpace($baseApk)) {
+    $bmArgs += @("--base", $baseApk)
+  }
+  node @bmArgs
+  if ($LASTEXITCODE -ne 0) { throw "blockmap 生成失败: $newApk" }
 }
 
 # 通用校验+打印：拷贝到桌面后回显大小与 SHA1。
@@ -266,20 +268,19 @@ if ($SplitAbi) {
     if (-not (Test-Path $srcApk)) { throw "ABI 构建产物不存在: $srcApk" }
     $dstApk = Join-Path $desktop "NEXTBOT-$abi.apk"
     Show-Shipped $srcApk $dstApk
-    # 基线（若指定）：优先用同 ABI 的上一版基线 NEXTBOT-<abi>-base.apk；
-    # 找不到就跳过该 ABI 的补丁（首次切换分包本就回落全量，符合预期）。
+    # 新包生成块索引（每版一份，任意旧版本通用）；-BaseApk 仅用于估算复用率。
+    $abiBase = ""
     if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
       $abiBase = $BaseApk
       if ($BaseApk -match 'NEXTBOT\.apk$') {
         $abiBase = $BaseApk -replace 'NEXTBOT\.apk$', "NEXTBOT-$abi.apk"
       }
-      if (Test-Path -LiteralPath $abiBase) {
-        Write-Host "ABI $abi 差量基线：$abiBase（$prevVersion → $buildVersion）" -ForegroundColor Yellow
-        New-Delta $abiBase $dstApk (Join-Path $desktop "$abi-$prevVersion-to-$buildVersion.patch")
-      } else {
-        Write-Warning "ABI $abi 无同 ABI 基线（$abiBase），本版该 ABI 走全量；下一版起可差量"
+      if (-not (Test-Path -LiteralPath $abiBase)) {
+        Write-Warning "ABI $abi 基线不存在（$abiBase），跳过复用估算"
+        $abiBase = ""
       }
     }
+    New-Blockmap $dstApk $abiBase
   }
 } else {
   $src = Join-Path $apkOutDir "app-release.apk"
@@ -287,10 +288,5 @@ if ($SplitAbi) {
   $apkName = if ($Emulator) { "NEXTBOT-emulator.apk" } else { "NEXTBOT.apk" }
   $dst = Join-Path $desktop $apkName
   Show-Shipped $src $dst
-  if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
-    if (-not (Test-Path -LiteralPath $deltaScript)) { throw "差量脚本不存在: $deltaScript" }
-    Write-Host "差量基线：$BaseApk（$prevVersion → $buildVersion）" -ForegroundColor Yellow
-    node $deltaScript $BaseApk $dst --from $prevVersion --to $buildVersion
-    if ($LASTEXITCODE -ne 0) { throw "差量补丁生成失败" }
-  }
+  if (-not $Emulator) { New-Blockmap $dst $BaseApk }
 }

@@ -1,11 +1,11 @@
 /**
  * 主聊天 travel.plan-itinerary 新主链路 mock（2026-12-14）。
  *
- * 验证用户定稿的行为：
- *   用户原话 → 一次飞猪 ai-search → Markdown 成稿原文直出；
+ * 验证用户定稿的行为（2026-12-19 去兜底）：
+ *   用户原话 → 一次飞猪 ai-search → 服务端结构化渲染的 Markdown 成稿直出；
  *   不跑 generateItinerary 重量级引擎；结果带解析候选、无结构化 days
  *   （→ 附卡链不会出含 POI 的旅游总卡）。
- *   ai-search 失败时降级回老引擎（不挂）。
+ *   ai-search/结构化失败时如实失败：不再降级回老引擎（不换第二套版式）。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -87,7 +87,7 @@ test("主链路：一次 ai-search 出 Markdown 原文，不跑 generateItinerar
   assert.ok(!queried.includes("去三亚"), `原话已有目的地不该重复拼，实际：${queried}`);
 });
 
-test("降级：ai-search 失败时回老引擎，不挂", async () => {
+test("无兜底：ai-search 失败时如实失败，不跑老引擎", async () => {
   let generateCalled = 0;
   const skills = createTravelPlanningBuiltinSkills({
     travelPlanningService: {
@@ -110,17 +110,14 @@ test("降级：ai-search 失败时回老引擎，不挂", async () => {
     { sessionId: "s-fallback" } as never,
   )) as Record<string, unknown>;
 
-  assert.equal(generateCalled, 1, "ai-search 失败应降级到老引擎");
-  assert.equal(res.ok, true);
-  // 老引擎返回 summarizeItinerary 摘要：带 id/dayCount/bookingHint（→ 旅游总卡照旧），无 markdown。
-  assert.equal(res.id, "plan-fallback");
-  assert.equal(res.dayCount, 1);
-  assert.ok(typeof res.bookingHint === "string", "降级结果带预订提示（老引擎特征）");
-  assert.equal((res as { markdown?: unknown }).markdown, undefined, "降级结果不带 markdown");
-  assert.equal(res.source, undefined, "降级结果不带 ai-search 的 source 标记");
+  assert.equal(generateCalled, 0, "不允许降级到老引擎");
+  assert.equal(res.ok, false);
+  assert.ok(String(res.error).includes("没取到完整的行程成稿"), `如实失败：${res.error}`);
+  assert.equal((res as { markdown?: unknown }).markdown, undefined);
+  assert.equal((res as { planId?: unknown }).planId, undefined, "不产出任何行程卡数据");
 });
 
-test("降级：ai-search 抛异常也不挂，回老引擎", async () => {
+test("无兜底：ai-search 抛异常也如实失败，不跑老引擎", async () => {
   let generateCalled = 0;
   const skills = createTravelPlanningBuiltinSkills({
     travelPlanningService: {
@@ -138,8 +135,8 @@ test("降级：ai-search 抛异常也不挂，回老引擎", async () => {
     { input: "去大理玩3天" } as Record<string, unknown>,
     { sessionId: "s-throw" } as never,
   )) as Record<string, unknown>;
-  assert.equal(generateCalled, 1, "ai-search 抛错应被 catch 后降级");
-  assert.equal(res.ok, true);
+  assert.equal(generateCalled, 0, "抛错被 catch 后直接失败，不降级");
+  assert.equal(res.ok, false);
 });
 
 test("prompt：description 保留交通/住宿追问话术", () => {

@@ -14,6 +14,7 @@ import { navigationSessions } from "../../../services/navigation/navigation-sess
 import { createHash } from "node:crypto";
 import {
   TRAVEL_ACTIONS,
+  TRAVEL_ACTION_SKILLS,
   TRAVEL_NAVIGATE_TOOL_NAME,
   TRAVEL_TOOL_NAME,
   type TravelAction,
@@ -128,7 +129,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       }
       return {
         ok: true,
-        skill: "travel.plan-itinerary",
+        skill: TRAVEL_ACTION_SKILLS.plan,
         input: compact({
           input,
           destination: to || undefined,
@@ -152,7 +153,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       const mode = str(bag.mode);
       return {
         ok: true,
-        skill: "travel.compute-route",
+        skill: TRAVEL_ACTION_SKILLS.route,
         input: compact({
           to,
           from: from || undefined,
@@ -166,7 +167,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       const mode = str(bag.mode);
       return {
         ok: true,
-        skill: "travel.departure-advice",
+        skill: TRAVEL_ACTION_SKILLS.depart,
         input: compact({
           to,
           from: from || undefined,
@@ -181,7 +182,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       const type = str(bag.type);
       return {
         ok: true,
-        skill: "travel.search-poi",
+        skill: TRAVEL_ACTION_SKILLS.poi,
         input: compact({
           destination: to,
           type: type === "hotel" || type === "restaurant" ? type : type === "attraction" ? "attraction" : undefined,
@@ -191,13 +192,13 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
 
     case "destination": {
       if (!to) return { ok: false, error: "action=destination 需要 to（目的地城市/国家）" };
-      return { ok: true, skill: "travel.destination-info", input: { destination: to } };
+      return { ok: true, skill: TRAVEL_ACTION_SKILLS.destination, input: { destination: to } };
     }
 
     case "itinerary": {
       return {
         ok: true,
-        skill: "travel.get-itinerary",
+        skill: TRAVEL_ACTION_SKILLS.itinerary,
         input: compact({
           planId: str(bag.planId) || undefined,
           destination: to || undefined,
@@ -220,7 +221,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       if (day === undefined) return { ok: false, error: "action=edit 需要 options.day（第几天，从 1 开始）" };
       return {
         ok: true,
-        skill: "travel.edit-itinerary",
+        skill: TRAVEL_ACTION_SKILLS.edit,
         input: compact({
           planId,
           action: editAction,
@@ -238,7 +239,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
     case "approve": {
       return {
         ok: true,
-        skill: "travel.approve-plan",
+        skill: TRAVEL_ACTION_SKILLS.approve,
         input: compact({ planId: str(bag.planId) || undefined, destination: to || undefined }),
       };
     }
@@ -250,7 +251,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       if (!planId) return { ok: false, error: "action=pickup 需要 options.planId" };
       if (!segmentNo) return { ok: false, error: "action=pickup 需要 options.segmentNo（行程段号）" };
       if (accepted === undefined) return { ok: false, error: "action=pickup 需要 options.accepted=true|false" };
-      return { ok: true, skill: "travel.pickup-answer", input: { planId, segmentNo, accepted } };
+      return { ok: true, skill: TRAVEL_ACTION_SKILLS.pickup, input: { planId, segmentNo, accepted } };
     }
 
     case "ticket": {
@@ -271,7 +272,7 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
       }
       return {
         ok: true,
-        skill: "travel.parse-ticket",
+        skill: TRAVEL_ACTION_SKILLS.ticket,
         input: compact({
           type,
           carrier,
@@ -299,14 +300,14 @@ function mapActionInput(action: TravelAction, raw: Bag): Mapped {
 
     case "tickets": {
       const limit = num(bag.limit);
-      return { ok: true, skill: "travel.list-tickets", input: compact({ limit }) };
+      return { ok: true, skill: TRAVEL_ACTION_SKILLS.tickets, input: compact({ limit }) };
     }
 
     case "packing": {
       if (!to) return { ok: false, error: "action=packing 需要 to（目的地城市）" };
       return {
         ok: true,
-        skill: "travel.packing-list",
+        skill: TRAVEL_ACTION_SKILLS.packing,
         input: compact({
           destination: to,
           startDate: date || undefined,

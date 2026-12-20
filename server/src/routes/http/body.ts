@@ -3,6 +3,8 @@ import type { FastifyInstance } from "fastify";
 import type { HttpRouteDeps } from "./types.js";
 import type { BodyAction } from "../../body/types.js";
 import type { ReflexPattern } from "../../body/reflex-arc.js";
+import { requireActor } from "../../http/request-actor.js";
+import { isAdminRequest } from "./admin-auth.js";
 
 /**
  * 注册 Body Center 相关的 HTTP 路由。
@@ -37,9 +39,10 @@ export function registerBodyRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
       if (!deps.bodyCenter) {
         return reply.code(503).send({ ok: false, error: "Body Center not enabled" });
       }
-      const rawActorId = (request.query as { actorId?: string }).actorId;
-      const actorId =
-        typeof rawActorId === "string" && rawActorId.trim() ? rawActorId.trim() : undefined;
+      // 账号隔离（2026-12-17）：位置是账号级数据，只以周界裁决的本人身份查询；
+      // 载荷里的 actorId 不再参与归属。
+      const actorId = requireActor(request, reply);
+      if (!actorId) return;
       const result = await deps.bodyCenter.sense({ kind: "where_am_i", actorId });
       return reply.send({
         ok: result.ok,
@@ -81,9 +84,13 @@ export function registerBodyRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
         typeof body.args === "object" && body.args !== null && !Array.isArray(body.args)
           ? (body.args as Record<string, unknown>)
           : {};
-      // `actorId` 已被周界钉成裁决身份；调试要指定别的 actor 用 targetActorId。
-      const rawActor = body.targetActorId ?? body.actorId;
-      const actorId = typeof rawActor === "string" ? rawActor : undefined;
+      // 账号隔离（2026-12-17）：动作归属一律是周界裁决的本人身份。
+      // `targetActorId`（替别的 actor 执行）只对管理端开放——此前任何登录用户
+      // 都能以他人身份注入 BodyAction，等于跨账号写状态。
+      const selfActorId = requireActor(request, reply);
+      if (!selfActorId) return;
+      const targetActorId = typeof body.targetActorId === "string" ? body.targetActorId.trim() : "";
+      const actorId = targetActorId && isAdminRequest(request) ? targetActorId : selfActorId;
       const source = typeof body.source === "string" ? body.source : "external";
       const action: BodyAction = { tool, args, actorId, source };
       const result = await deps.bodyCenter.act(action);

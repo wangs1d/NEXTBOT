@@ -35,7 +35,7 @@ export const TRAVEL_BOOKING_CHAT_TOOLS: ChatCompletionTool[] = [
     function: {
       name: "travel_booking.search",
       description:
-        "搜索机票/火车票/酒店的实时报价并比价（多来源聚合，价格按来源如实标注）。\n" +
+        "搜索机票/火车票/酒店实时报价并比价；仅查票/比价用本工具，整段行程规划或攻略直接 travel(action=plan)，不要用它凑方案（多来源聚合、价格按来源如实标注）。\n" +
         "适用场景：「查明天北京到上海的机票」「对比一下成都春熙路附近的酒店价格」「G1027 高铁还有票吗多少钱」。\n" +
         "返回选项列表（optionId 供 travel_booking.book 使用；实时来源选项的 extra.bookingUrl 为商家预订链接，可直接作 book 的 cashierUrl；飞猪酒店选项另带 extra.mainPicUrl 平台真实主图与 extra.rating 平台评分，可在回复中自然引用，未带就是不造假的留空），每条带 priceSource：\n" +
         "  api=实时接口 / scraped=页面代查 / database|list=本地价格库 / estimated=估算。\n" +

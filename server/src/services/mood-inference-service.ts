@@ -3,6 +3,7 @@ import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import type { ExternalChatProvider } from "../external-model/types.js";
+import { requireOwnedSessionKey } from "../security/session-ownership.js";
 
 export type MoodInferenceSource = "conversation" | "behavior" | "context";
 
@@ -176,6 +177,28 @@ export class MoodInferenceService {
   /** Get today's current mood. */
   todayMood(sessionId: string): DailyMoodAggregate | null {
     return this.dailyAggregates(sessionId, 1)[0] ?? null;
+  }
+
+  // ── 账号归属 API（2026-12-18：归属校验下沉到数据访问层）─────────────────
+  // 对外（路由）一律走 *ForActor：会话键不属于本人直接抛 SessionOwnershipError(403)。
+
+  listForActor(actorId: string, rawSessionKey: string | null | undefined, limit = 50): MoodInference[] {
+    return this.listForSession(requireOwnedSessionKey(actorId, rawSessionKey), limit);
+  }
+
+  dailyAggregatesForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+    days = 7,
+  ): DailyMoodAggregate[] {
+    return this.dailyAggregates(requireOwnedSessionKey(actorId, rawSessionKey), days);
+  }
+
+  todayMoodForActor(
+    actorId: string,
+    rawSessionKey: string | null | undefined,
+  ): DailyMoodAggregate | null {
+    return this.todayMood(requireOwnedSessionKey(actorId, rawSessionKey));
   }
 
   /**

@@ -5,6 +5,11 @@ import { mkdir, readFile, writeFile } from "fs/promises";
 import { isIP } from "net";
 import { dirname, join } from "path";
 
+import {
+  ResourceNotFoundError,
+  requireOwnedSessionKey,
+  sessionKeyBelongsToActor,
+} from "../security/session-ownership.js";
 import { buildReminderPolicy, type ScheduleHabitHints, type SchedulePreReminder } from "./schedule-reminder-policy.js";
 import {
   cleanDisplayText,
@@ -756,6 +761,123 @@ export class ScheduleTaskService {
 
   getTask(taskId: string): ScheduleTaskRecord | undefined {
     return this.byTaskId.get(taskId);
+  }
+
+  // ── 账号归属 API（2026-12-18：归属校验下沉到数据访问层）──────────────────
+  // 对外（HTTP 路由、工具等用户态入口）的读写一律走 `*ForActor`，actorId 必须是
+  // 服务端裁决身份；归属判定在本服务内完成：
+  //   · 任务不存在 / 不属于本人 → ResourceNotFoundError（路由映射 404，不泄露存在性）
+  //   · 会话键不属于本人       → SessionOwnershipError（路由映射 403）
+  // 下方无 actor 参数的 getTask / updateTask / deleteTask … 只允许平台侧调用
+  // （调度 tick、webhook token、内部流水线、存量单测），不得接用户请求参数。
+
+  /** 取任务并校验归属；不存在或不属于该 actor 一律抛 ResourceNotFoundError。 */
+  private ownedTaskOrThrow(actorId: string, taskId: string): ScheduleTaskRecord {
+    const task = this.byTaskId.get(taskId);
+    if (!task || !sessionKeyBelongsToActor(task.sessionId, actorId)) {
+      throw new ResourceNotFoundError("task");
+    }
+    return task;
+  }
+
+  /** 仅返回属于该 actor 的任务；不存在 / 不属于返回 undefined。 */
+  getTaskForActor(actorId: string, taskId: string): ScheduleTaskRecord | undefined {
+    const task = this.byTaskId.get(taskId);
+    return task && sessionKeyBelongsToActor(task.sessionId, actorId) ? task : undefined;
+  }
+
+  listTasksForActor(
+    actorId: string,
+    sessionKey: string | null | undefined,
+    range?: { from?: string; to?: string },
+  ): ScheduleTaskRecord[] {
+    const sessionId = requireOwnedSessionKey(actorId, sessionKey);
+    return this.listTasksBySession(sessionId, range);
+  }
+
+  listTaskViewsForActor(
+    actorId: string,
+    sessionKey: string | null | undefined,
+    range?: { from?: string; to?: string },
+  ): Array<ScheduleTaskRecord & { occurrences: string[]; firedOccurrences: string[] }> {
+    const sessionId = requireOwnedSessionKey(actorId, sessionKey);
+    return this.listTaskViewsBySession(sessionId, range);
+  }
+
+  async createTaskForActor(
+    actorId: string,
+    input: Omit<CreateScheduleTaskInput, "sessionId"> & { sessionId?: string | null },
+  ): Promise<ScheduleTaskRecord> {
+    const sessionId = requireOwnedSessionKey(actorId, input.sessionId ?? undefined);
+    return this.createTask({ ...input, sessionId });
+  }
+
+  async updateTaskForActor(
+    actorId: string,
+    taskId: string,
+    input: UpdateScheduleTaskInput,
+  ): Promise<ScheduleTaskRecord> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.updateTask(taskId, input);
+  }
+
+  async deleteTaskForActor(actorId: string, taskId: string): Promise<ScheduleTaskRecord> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.deleteTask(taskId);
+  }
+
+  async skipOccurrenceForActor(
+    actorId: string,
+    taskId: string,
+    occurrenceAt: string,
+  ): Promise<ScheduleTaskRecord> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.skipOccurrence(taskId, occurrenceAt);
+  }
+
+  async rescheduleOccurrenceForActor(
+    actorId: string,
+    taskId: string,
+    originalAt: string,
+    at: string,
+  ): Promise<ScheduleTaskRecord> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.rescheduleOccurrence(taskId, originalAt, at);
+  }
+
+  async clearOccurrenceExceptionsForActor(
+    actorId: string,
+    taskId: string,
+  ): Promise<ScheduleTaskRecord> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.clearOccurrenceExceptions(taskId);
+  }
+
+  async triggerNowForActor(actorId: string, taskId: string): Promise<void> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.triggerNow(taskId);
+  }
+
+  async completeTaskForActor(
+    actorId: string,
+    taskId: string,
+  ): Promise<{ task: ScheduleTaskRecord; changed: boolean }> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.completeTask(taskId);
+  }
+
+  async snoozeTaskForActor(
+    actorId: string,
+    taskId: string,
+    minutes: number,
+  ): Promise<ScheduleTaskRecord> {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.snoozeTask(taskId, minutes);
+  }
+
+  listRunsForActor(actorId: string, taskId: string, limit = 20): ScheduleTaskRun[] {
+    this.ownedTaskOrThrow(actorId, taskId);
+    return this.listRuns(taskId, limit);
   }
 
   /**

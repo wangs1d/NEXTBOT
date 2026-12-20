@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "mode": "replay",
+  "extractorRevision": "unified-2026-12-19",
+  "fixtures": "test/fixtures/memory-write-golden.jsonl",
+  "cases": 26,
+  "evaluated": 26,
+  "skipped": 0,
+  "metrics": {
+    "factRecall": 1,
+    "factPrecision": 1,
+    "wrongWriteRate": 0,
+    "forbiddenWriteHits": 0,
+    "duplicateRate": 0.05,
+    "sensitiveAutoCommits": 0,
+    "decisionAccuracy": 1,
+    "projectionHitRate": 1,
+    "profileOpHitRate": 1,
+    "understandingHitRate": 1,
+    "followUpHitRate": 1,
+    "forgetHitRate": 1
+  },
+  "violations": []
+}

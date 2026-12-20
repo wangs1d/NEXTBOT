@@ -578,6 +578,50 @@ export class StructuredFactStore {
       FROM structured_facts WHERE actor_id = ? ORDER BY id`).all(actorId));
   }
 
+  /** 按稳定 factId 查当前生效事实（Memory Center：按句柄确认/固定/遗忘）。 */
+  getActiveFactById(actorId: string, factId: string, entity = "user"): StructuredFact | null {
+    const id = factId.trim();
+    if (!actorId || !id) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM structured_facts WHERE actor_id = ? AND entity = ? AND id = ? AND status = 'active'`)
+      .get(actorId, entity, id) as FactRow | undefined;
+    return row ? toFact(row) : null;
+  }
+
+  /**
+   * 更新一条事实的 claim 元数据（固定 / 暂不使用 / 用户确认）。
+   * 只改 metadata_json，不动字段值与历史；归属不符返回 null。
+   */
+  updateFactMetadata(
+    actorId: string,
+    factId: string,
+    patch: { pinned?: boolean; suppressed?: boolean; userConfirmedAt?: string },
+  ): StructuredFact | null {
+    const id = factId.trim();
+    if (!actorId || !id) return null;
+    const row = this.db
+      .prepare(`SELECT * FROM structured_facts WHERE actor_id = ? AND id = ? AND status = 'active'`)
+      .get(actorId, id) as FactRow | undefined;
+    if (!row) return null;
+    const now = new Date().toISOString();
+    const metadata: ClaimMetadata = { ...readClaimMetadata(row.metadata_json) };
+    if (patch.pinned === true) {
+      metadata.pinned = true;
+      metadata.pinnedAt = now;
+      metadata.userConfirmedAt = patch.userConfirmedAt ?? now;
+    } else if (patch.pinned === false) {
+      metadata.pinned = false;
+      delete metadata.pinnedAt;
+    }
+    if (patch.suppressed === true) metadata.suppressed = true;
+    else if (patch.suppressed === false) delete metadata.suppressed;
+    if (patch.userConfirmedAt) metadata.userConfirmedAt = patch.userConfirmedAt;
+    this.db
+      .prepare(`UPDATE structured_facts SET metadata_json = ?, updated_at = ? WHERE id = ? AND actor_id = ?`)
+      .run(JSON.stringify(metadata), now, id, actorId);
+    return this.getActiveFactById(actorId, id, row.entity);
+  }
+
   close(): void {
     this.db.close();
   }

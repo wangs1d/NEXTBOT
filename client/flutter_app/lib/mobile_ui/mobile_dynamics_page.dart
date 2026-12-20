@@ -31,6 +31,13 @@ const bool _kBillCardVisible = false;
 /// （与 [_kBillCardVisible] 同一套写法；那之后需要同步改 `mobile_dynamics_mail_digest_test`）。
 const bool _kParcelCardVisible = false;
 
+/// 订阅卡是否放出（2026-12-18 用户定调：先隐藏，添加订阅暂不做，卡片相关代码全部保留）。
+///
+/// 关闭时这张卡既不进信息流、也不参与顶部槽位的自动补位——`_cards` 里没有它，
+/// 布局对账（`_reconcileLayout`）会把历史布局里残留的 `subscription` id 剔除，
+/// 用户已保存的顺序/置顶不会因此错乱。等订阅能力正式上线后把它改回 true 即恢复。
+const bool _kSubscriptionCardVisible = false;
+
 /// 手机端「动态」页：快递/物流、账单、邮件、短信、订阅五类聚合卡的统一入口。
 ///
 /// 每类全页只有一张聚合卡（卡面轮播类内数据）；顶部两个等宽槽位与信息流
@@ -517,15 +524,19 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
     // 订阅卡：confirmed 清单（服务端已按下次扣款近→远排好）。常驻，空态点开
     // 进订阅管理页绑定手机，直读本机会员/续费短信。
-    final List<Map<String, dynamic>> subs =
-        _listOf("subscriptions", "items");
-    cards.add(_DynamicsCard(
-      id: "subscription",
-      kind: _DynamicsKind.subscription,
-      items: subs,
-      timestamp: _maxTime(subs, "nextRenewalAt"),
-      priority: _maxPriority(_DynamicsKind.subscription, subs, now),
-    ));
+    // 2026-12-18 用户定调：先隐藏（[_kSubscriptionCardVisible]），添加订阅暂不做，
+    // 卡片相关代码全部保留，能力完善后把这里改回 true 即恢复。
+    if (_kSubscriptionCardVisible) {
+      final List<Map<String, dynamic>> subs =
+          _listOf("subscriptions", "items");
+      cards.add(_DynamicsCard(
+        id: "subscription",
+        kind: _DynamicsKind.subscription,
+        items: subs,
+        timestamp: _maxTime(subs, "nextRenewalAt"),
+        priority: _maxPriority(_DynamicsKind.subscription, subs, now),
+      ));
+    }
     return cards;
   }
 
@@ -737,22 +748,484 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   Widget _buildBody(MobilePalette p) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final double feedWidth = constraints.maxWidth - 32;
-        final double slotWidth = (feedWidth - 10) / 2;
-        final List<_DynamicsCard> feed = _feedCards;
-        return ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.only(bottom: 24),
-          children: <Widget>[
-            _buildTopArea(p, slotWidth),
-            _buildFeedArea(p, feed, feedWidth),
-          ],
+    final List<_TopStory> stories = _topStories();
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.only(top: 10, bottom: 24),
+      children: <Widget>[
+        _buildTopStories(p, stories),
+        const SizedBox(height: 6),
+        ..._buildLargeCards(p),
+        _buildMessageDigestEntry(p),
+      ],
+    );
+  }
+
+  // —— 新布局（2026-12-19）：顶部两张自动推荐小卡 + 中部全宽大类卡 + 底部消息要事 ——
+
+  List<Map<String, dynamic>> get _mailItems => _listOf("mail", "recent");
+  List<Map<String, dynamic>> get _smsItems => _listOf("sms", "recent");
+
+  static String _hm(DateTime t) =>
+      "${t.hour.toString().padLeft(2, "0")}:${t.minute.toString().padLeft(2, "0")}";
+
+  /// 顶部卡的时间锚：今天 HH:mm / 昨天 HH:mm / M月d日。
+  static String _relativeDay(int ms) {
+    if (ms <= 0) return "";
+    final DateTime t = DateTime.fromMillisecondsSinceEpoch(ms);
+    final DateTime now = DateTime.now();
+    final int diff = DateTime(now.year, now.month, now.day)
+        .difference(DateTime(t.year, t.month, t.day))
+        .inDays;
+    if (diff == 0) return "今天 ${_hm(t)}";
+    if (diff == 1) return "昨天 ${_hm(t)}";
+    return "${t.month}月${t.day}日";
+  }
+
+  static int _isoMs(Object? v) {
+    if (v is num) return v.toInt();
+    if (v is String) return DateTime.tryParse(v)?.millisecondsSinceEpoch ?? 0;
+    return 0;
+  }
+
+  /// 顶部两张卡：从「待取件 / 订阅将扣款」里自动挑最要紧的两件，
+  /// 不做手动置顶——时间变化、处理完、跨天后每次刷新自动换。
+  /// （邮件 / 短信不进顶部推荐，统一在底部合并的「消息要事」卡里。）
+  List<_TopStory> _topStories() {
+    final List<_TopStory> candidates = <_TopStory>[];
+    final List<Map<String, dynamic>> parcels = _listOf("parcels", "recent");
+    final List<Map<String, dynamic>> tracked = _listOf("parcels", "tracked");
+
+    // 1) 待取件：有时限、要行动，排最前。
+    for (final Map<String, dynamic> item in parcels) {
+      final String code = item["pickupCode"]?.toString() ?? "";
+      if (code.isEmpty || isResolved(item)) continue;
+      final int at = ((item["occurredAt"] as num?) ?? 0).toInt();
+      final String carrier = item["carrier"]?.toString() ?? "";
+      candidates.add(_TopStory(
+        id: "parcel:${item["id"] ?? code}",
+        eyebrow: _relativeDay(at),
+        title: "待取件",
+        subtitle: <String>[
+          if (carrier.isNotEmpty) carrier,
+          "取件码 $code",
+        ].join(" · "),
+        priority: 1000,
+        at: at,
+        onTap: () => _openLogisticsDetail(context, parcels),
+      ));
+    }
+    for (final Map<String, dynamic> t in tracked) {
+      if (t["status"] != "awaiting_pickup" || t["pickedUp"] == true) continue;
+      if ((t["pickupCode"]?.toString() ?? "").isNotEmpty) continue; // 台账条目已覆盖
+      final String carrier = t["carrierName"]?.toString() ?? "快递";
+      candidates.add(_TopStory(
+        id: "tracked:${t["trackingNo"] ?? carrier}",
+        eyebrow: "待取件",
+        title: "包裹已到驿站",
+        subtitle: "$carrier · ${t["statusLabel"] ?? "待取件"}",
+        priority: 980,
+        at: _isoMs(t["statusChangedAt"]),
+        onTap: () => _openLogisticsDetail(context, parcels),
+      ));
+    }
+
+    // 2) 订阅 7 天内将扣款。
+    for (final Map<String, dynamic> s in _listOf("subscriptions", "items")) {
+      final int at = ((s["nextRenewalAt"] as num?) ?? 0).toInt();
+      if (at <= 0) continue;
+      final int days = _daysUntil(at);
+      if (days < 0 || days > 7) continue;
+      final String merchant = s["merchant"]?.toString() ?? "订阅";
+      final num amount = (s["amount"] as num?) ?? 0;
+      candidates.add(_TopStory(
+        id: "sub:${s["id"] ?? merchant}",
+        eyebrow: days <= 0
+            ? "今天扣款"
+            : days == 1
+                ? "明天扣款"
+                : "$days 天后扣款",
+        title: merchant,
+        subtitle: "续费 ¥${_fmtAmount(amount)} · 每${s["period"]?.toString() ?? "月"}",
+        priority: 900 - days,
+        at: at,
+        onTap: () => unawaited(_openSubscriptions(context)),
+      ));
+    }
+
+    // 邮件 / 短信不进顶部推荐：消息统一合并成底部一张「消息要事」卡
+    // （2026-12-20 用户定：消息不占顶部两个推荐位，也不按来源拆开）。
+
+    candidates.sort((_TopStory a, _TopStory b) {
+      final int byPriority = b.priority.compareTo(a.priority);
+      return byPriority != 0 ? byPriority : b.at.compareTo(a.at);
+    });
+    final List<_TopStory> out = <_TopStory>[];
+    final Set<String> seen = <String>{};
+    for (final _TopStory s in candidates) {
+      if (seen.add(s.id)) out.add(s);
+      if (out.length >= 2) break;
+    }
+    return out;
+  }
+
+  Widget _buildTopStories(MobilePalette p, List<_TopStory> stories) {
+    if (stories.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+        child: Container(
+          height: 76,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: p.divider.withValues(alpha: 0.65)),
+          ),
+          child: Text(
+            "暂时没有新动态 · 有变化会出现在这里",
+            style: TextStyle(color: p.textMuted, fontSize: 12),
+          ),
+        ),
+      );
+    }
+    final List<Widget> children = <Widget>[];
+    for (final _TopStory story in stories) {
+      if (children.isNotEmpty) children.add(const SizedBox(width: 10));
+      children.add(Expanded(child: _TopStoryCard(p: p, story: story)));
+    }
+    if (stories.length == 1) {
+      children.add(const SizedBox(width: 10));
+      children.add(Expanded(child: _TopStoryEmptySlot(p: p)));
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+      child: SizedBox(
+        height: 102,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
+        ),
+      ),
+    );
+  }
+
+  /// 中部大类卡：快递 / 物流、账单、订阅、价格监控。每类一张全宽大卡，
+  /// 卡面只放一句现状 + 一句变化，点开进各自的详情页。
+  List<Widget> _buildLargeCards(MobilePalette p) {
+    final List<Widget> out = <Widget>[];
+
+    // —— 快递 / 物流 ——
+    final List<Map<String, dynamic>> recent = _listOf("parcels", "recent");
+    final List<Map<String, dynamic>> tracked = _listOf("parcels", "tracked");
+    final int trackedAwaiting = tracked
+        .where((Map<String, dynamic> e) =>
+            e["status"] == "awaiting_pickup" && e["pickedUp"] != true)
+        .length;
+    final int recentAwaiting = recent
+        .where((Map<String, dynamic> e) =>
+            (e["pickupCode"]?.toString() ?? "").isNotEmpty && !isResolved(e))
+        .length;
+    final int awaiting =
+        trackedAwaiting > recentAwaiting ? trackedAwaiting : recentAwaiting;
+    final List<Map<String, dynamic>> inTransit = tracked
+        .where((Map<String, dynamic> e) {
+      final String s = e["status"]?.toString() ?? "";
+      return e["pickedUp"] != true &&
+          s != "awaiting_pickup" &&
+          s != "delivered" &&
+          s != "returned";
+    }).toList(growable: false);
+    String parcelHeadline;
+    String parcelSub;
+    if (awaiting > 0) {
+      parcelHeadline = "$awaiting 件待取";
+      String detail = "";
+      for (final Map<String, dynamic> e in recent) {
+        final String code = e["pickupCode"]?.toString() ?? "";
+        if (code.isEmpty || isResolved(e)) continue;
+        final String carrier = e["carrier"]?.toString() ?? "";
+        detail = <String>[
+          if (carrier.isNotEmpty) carrier,
+          "取件码 $code",
+        ].join(" · ");
+        break;
+      }
+      if (detail.isEmpty) {
+        for (final Map<String, dynamic> t in tracked) {
+          if (t["status"] == "awaiting_pickup" && t["pickedUp"] != true) {
+            final String carrier = t["carrierName"]?.toString() ?? "快递";
+            detail = "$carrier · ${t["statusLabel"] ?? "待取件"}";
+            break;
+          }
+        }
+      }
+      parcelSub = detail.isEmpty ? "点开查看取件码" : detail;
+    } else if (inTransit.isNotEmpty) {
+      parcelHeadline = "${inTransit.length} 件在途";
+      final Map<String, dynamic> first = inTransit.first;
+      parcelSub = <String>[
+        if ((first["carrierName"]?.toString() ?? "").isNotEmpty)
+          first["carrierName"].toString(),
+        if ((first["statusLabel"]?.toString() ?? "").isNotEmpty)
+          first["statusLabel"].toString(),
+        "点开看物流详情",
+      ].join(" · ");
+    } else if (recent.isNotEmpty) {
+      parcelHeadline = "${recent.length} 条快递动态";
+      parcelSub = "点开看物流详情";
+    } else {
+      parcelHeadline = "暂无快递动态";
+      parcelSub = "有包裹变化会出现在这里";
+    }
+    out.add(_LargeDynamicCard(
+      p: p,
+      icon: Icons.local_shipping_outlined,
+      label: "快递 / 物流",
+      headline: parcelHeadline,
+      subline: parcelSub,
+      onTap: () => _openLogisticsDetail(context, recent),
+    ));
+
+    // —— 账单 ——
+    final _MonthlyView? m = _monthly == null ? null : _MonthlyView(_monthly!);
+    final List<Map<String, dynamic>> bills = _sortBills(_listOf("bills", "recent"));
+    String billHeadline;
+    String billSub;
+    if (m != null && m.count > 0) {
+      billHeadline = "本月已花 ¥${_fmtAmount(m.totalAmount)}";
+      billSub = "${m.count.toInt()} 笔 · ${m.momLine}";
+    } else if (bills.isNotEmpty) {
+      final Map<String, dynamic> item = bills.first;
+      final num? amount = item["amount"] as num?;
+      billHeadline = amount == null ? "最新一笔账单" : "最新一笔 ¥${_fmtAmount(amount)}";
+      billSub = item["title"]?.toString() ?? "点开看账单明细";
+    } else {
+      billHeadline = "暂无账单";
+      billSub = "连接邮箱后账单自动入账";
+    }
+    out.add(_LargeDynamicCard(
+      p: p,
+      icon: Icons.receipt_outlined,
+      label: "账单",
+      headline: billHeadline,
+      subline: billSub,
+      onTap: () => unawaited(_openBillsPage(context)),
+    ));
+
+    // —— 订阅 ——
+    final List<Map<String, dynamic>> subs = _listOf("subscriptions", "items");
+    final num subMonthly = _subMonthlyTotal(subs);
+    Map<String, dynamic>? nextSub;
+    for (final Map<String, dynamic> s in subs) {
+      final int at = ((s["nextRenewalAt"] as num?) ?? 0).toInt();
+      if (at <= 0) continue;
+      if (nextSub == null ||
+          at < (((nextSub["nextRenewalAt"] as num?) ?? 0).toInt())) {
+        nextSub = s;
+      }
+    }
+    String subHeadline;
+    String subSub;
+    if (subs.isNotEmpty) {
+      subHeadline = "${subs.length} 项续费中";
+      subSub = <String>[
+        "月 ¥${_fmtAmount(subMonthly)}",
+        if (nextSub != null)
+          "下次 ${nextSub["merchant"]} ${_fmtDate((nextSub["nextRenewalAt"] as num?) ?? 0)}",
+      ].join(" · ");
+    } else {
+      subHeadline = "暂无订阅";
+      subSub = "点开管理订阅";
+    }
+    out.add(_LargeDynamicCard(
+      p: p,
+      icon: Icons.autorenew_outlined,
+      label: "订阅",
+      headline: subHeadline,
+      subline: subSub,
+      onTap: () => unawaited(_openSubscriptions(context)),
+    ));
+
+    // —— 价格监控（有监控才出卡；没数据不占位）——
+    final List<Map<String, dynamic>> watches = _listOf("priceWatches", "items");
+    if (watches.isNotEmpty) {
+      final Map<String, dynamic> first = watches.first;
+      final String query = first["query"]?.toString() ?? "商品";
+      final num? current = first["lastPriceCny"] as num?;
+      final num? target = first["targetPrice"] as num?;
+      final bool hit = current != null && target != null && current <= target;
+      String watchHeadline;
+      String watchSub;
+      if (hit) {
+        watchHeadline = "「$query」到价 ¥${_fmtAmount(current)}";
+        watchSub = "已到目标价 ¥${_fmtAmount(target)} · ${watches.length} 个在盯";
+      } else if (current != null) {
+        watchHeadline = "「$query」当前 ¥${_fmtAmount(current)}";
+        watchSub =
+            "目标 ¥${_fmtAmount(target ?? 0)} · ${watches.length} 个在盯";
+      } else {
+        watchHeadline = "${watches.length} 个商品在盯价";
+        watchSub = "「$query」目标 ¥${_fmtAmount(target ?? 0)}";
+      }
+      out.add(_LargeDynamicCard(
+        p: p,
+        icon: Icons.trending_down_rounded,
+        label: "价格监控",
+        headline: watchHeadline,
+        subline: watchSub,
+        onTap: () => _openPriceWatches(watches),
+      ));
+    }
+    return out;
+  }
+
+  void _openPriceWatches(List<Map<String, dynamic>> watches) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (BuildContext ctx) {
+        final MobilePalette p = MobileTheme.of(ctx);
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+            children: <Widget>[
+              Text(
+                "价格监控",
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (final Map<String, dynamic> w in watches)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        w["query"]?.toString() ?? "商品",
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        <String>[
+                          if ((w["platform"]?.toString() ?? "").isNotEmpty)
+                            w["platform"].toString(),
+                          "目标 ¥${_fmtAmount((w["targetPrice"] as num?) ?? 0)}",
+                          if (w["lastPriceCny"] != null)
+                            "当前 ¥${_fmtAmount(w["lastPriceCny"] as num)}",
+                        ].join(" · "),
+                        style: TextStyle(color: p.textMuted, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
         );
       },
     );
   }
+
+  /// 底部「消息要事」：邮件 + 短信合并成**一张**全宽大卡（2026-12-20 用户定），
+/// 卡内按时间新→旧平铺最新 3 条（每条带「邮件 / 短信」来源标），点卡进统一消息流。
+Widget _buildMessageDigestEntry(MobilePalette p) {
+  final List<Map<String, dynamic>> mail = _mailItems;
+  final List<Map<String, dynamic>> sms = _smsItems;
+  final List<Map<String, dynamic>> merged = <Map<String, dynamic>>[
+    for (final Map<String, dynamic> m in mail)
+      <String, dynamic>{...m, "_source": "邮件"},
+    for (final Map<String, dynamic> m in sms)
+      <String, dynamic>{...m, "_source": "短信"},
+  ]..sort((a, b) =>
+      ((b["at"] as num?) ?? 0).compareTo((a["at"] as num?) ?? 0));
+
+  final List<Widget> children = <Widget>[
+    Padding(
+      padding: const EdgeInsets.fromLTRB(18, 8, 18, 6),
+      child: Text(
+        "消息要事",
+        style: TextStyle(
+          color: p.textSecondary,
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+    ),
+  ];
+
+  if (merged.isEmpty) {
+    children.add(Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(vertical: 18),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: p.divider.withValues(alpha: 0.65)),
+        ),
+        child: Text(
+          "暂无消息要事",
+          style: TextStyle(color: p.textMuted, fontSize: 12),
+        ),
+      ),
+    ));
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: children,
+    );
+  }
+
+  final int rowCount = merged.length.clamp(1, 3);
+  // 高度刚好收到第 3 条为止：每行 17 + 行距 5，即 22n − 5（3 行 = 61）。
+  final double pageHeight = 22.0 * rowCount - 5.0;
+  final String cap = <String>[
+    if (mail.isNotEmpty) "邮件 ${mail.length} 封",
+    if (sms.isNotEmpty) "短信 ${sms.length} 条",
+  ].join(" · ");
+  children.add(Padding(
+    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+    child: _AggregateCard(
+      icon: Icons.mark_email_unread_outlined,
+      cap: cap,
+      pages: <Widget>[
+        _MailStackPanel(items: merged.take(3).toList(growable: false)),
+      ],
+      pageHeight: pageHeight,
+      onTap: () => _openMessageDigest(),
+    ),
+  ));
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: children,
+  );
+}
+
+void _openMessageDigest({String initialFilter = "全部"}) {
+  unawaited(
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileMessageDigestPage(
+          mail: List<Map<String, dynamic>>.of(_mailItems),
+          sms: List<Map<String, dynamic>>.of(_smsItems),
+          initialFilter: initialFilter,
+        ),
+      ),
+    ),
+  );
+}
 
   /// 信息流区域整体作为槽位卡的落点：卡与卡之间的缝、列表末尾、以及信息流
   /// 已空时的留白都能接住拖拽。落在具体某张卡上时内层卡片的 DragTarget
@@ -1282,7 +1755,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   Future<void> _openSubscriptions(BuildContext context) async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => MobileSubscriptionsPage(onGoToChat: widget.onGoToChat),
+        builder: (_) => const MobileSubscriptionsPage(),
       ),
     );
     if (mounted) unawaited(_load(silent: true));
@@ -1445,6 +1918,460 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       ),
     );
     if (mounted) unawaited(_load(silent: true));
+  }
+}
+
+/// 一个消息来源（邮件 / 短信…）已在数据面用 `_source` 标记，这里不再单列来源类。
+
+/// 顶部小卡的展示数据（由当前动态数据自动算出，不落盘、不可手动置顶）。
+class _TopStory {
+  const _TopStory({
+    required this.id,
+    required this.eyebrow,
+    required this.title,
+    required this.subtitle,
+    required this.priority,
+    required this.at,
+    required this.onTap,
+  });
+
+  final String id;
+  final String eyebrow;
+  final String title;
+  final String subtitle;
+  final int priority;
+  final int at;
+  final VoidCallback onTap;
+}
+
+/// 顶部小卡：时间锚 + 一件事 + 一句上下文，点击进对应详情。
+class _TopStoryCard extends StatelessWidget {
+  const _TopStoryCard({required this.p, required this.story});
+
+  final MobilePalette p;
+  final _TopStory story;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: story.onTap,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: p.divider.withValues(alpha: 0.65)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                story.eyebrow,
+                style: TextStyle(color: p.textMuted, fontSize: 11),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                story.title,
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w600,
+                  height: 1.2,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 4),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        story.subtitle,
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 11.5,
+                          height: 1.3,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Icon(Icons.chevron_right_rounded,
+                        size: 18, color: p.textMuted),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 只有一件动态时右侧的占位小卡。
+class _TopStoryEmptySlot extends StatelessWidget {
+  const _TopStoryEmptySlot({required this.p});
+
+  final MobilePalette p;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: p.divider.withValues(alpha: 0.65)),
+      ),
+      child: Text(
+        "暂无其他动态",
+        style: TextStyle(color: p.textMuted, fontSize: 11.5),
+      ),
+    );
+  }
+}
+
+/// 中部全宽大卡：类型标签 + 大字状态 + 一行变化说明 + 右箭头。
+class _LargeDynamicCard extends StatelessWidget {
+  const _LargeDynamicCard({
+    required this.p,
+    required this.icon,
+    required this.label,
+    required this.headline,
+    required this.subline,
+    required this.onTap,
+  });
+
+  final MobilePalette p;
+  final IconData icon;
+  final String label;
+  final String headline;
+  final String subline;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(16, 11, 10, 11),
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: p.divider.withValues(alpha: 0.65)),
+            ),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Icon(icon, size: 15, color: p.textSecondary),
+                          const SizedBox(width: 6),
+                          Text(
+                            label,
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        headline,
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 19,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.2,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        subline,
+                        style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Icon(Icons.chevron_right_rounded, size: 20, color: p.textMuted),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 统一「消息要事」页：邮件 + 短信（后续微信等来源继续并入）合并成一条按时间排序的消息流。
+class MobileMessageDigestPage extends StatefulWidget {
+  const MobileMessageDigestPage({
+    super.key,
+    required this.mail,
+    required this.sms,
+    this.initialFilter = "全部",
+  });
+
+  final List<Map<String, dynamic>> mail;
+  final List<Map<String, dynamic>> sms;
+
+  /// 从某一来源的卡片点进来时直接定位到该来源（邮件 / 短信），默认「全部」。
+  final String initialFilter;
+
+  @override
+  State<MobileMessageDigestPage> createState() =>
+      _MobileMessageDigestPageState();
+}
+
+class _MobileMessageDigestPageState extends State<MobileMessageDigestPage> {
+  String _filter = "全部";
+
+  @override
+  void initState() {
+    super.initState();
+    _filter = widget.initialFilter;
+  }
+
+  List<Map<String, dynamic>> get _all {
+    final List<Map<String, dynamic>> all = <Map<String, dynamic>>[
+      for (final Map<String, dynamic> m in widget.mail)
+        <String, dynamic>{...m, "_source": "邮件"},
+      for (final Map<String, dynamic> m in widget.sms)
+        <String, dynamic>{...m, "_source": "短信"},
+    ];
+    all.sort((a, b) =>
+        ((b["at"] as num?) ?? 0).compareTo((a["at"] as num?) ?? 0));
+    return all;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final MobilePalette p = MobileTheme.of(context);
+    final List<Map<String, dynamic>> all = _all;
+    final List<Map<String, dynamic>> shown = _filter == "全部"
+        ? all
+        : all
+            .where((m) => m["_source"] == _filter)
+            .toList(growable: false);
+    final List<String> filters = <String>[
+      "全部",
+      for (final String source in const <String>["邮件", "短信", "微信"])
+        if (all.any((m) => m["_source"] == source)) source,
+    ];
+    return Scaffold(
+      backgroundColor: p.background,
+      appBar: _GlassAppBar(title: "消息要事"),
+      body: Column(
+        children: <Widget>[
+          SizedBox(
+            height: 44,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              children: <Widget>[
+                for (final String f in filters)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: _DigestFilterChip(
+                      p: p,
+                      label: f,
+                      count: f == "全部"
+                          ? all.length
+                          : all.where((m) => m["_source"] == f).length,
+                      selected: _filter == f,
+                      onTap: () => setState(() => _filter = f),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: shown.isEmpty
+                ? Center(
+                    child: Text(
+                      "暂无消息要事",
+                      style: TextStyle(color: p.textMuted, fontSize: 13),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
+                    itemCount: shown.length,
+                    itemBuilder: (BuildContext ctx, int i) =>
+                        _DigestRow(p: p, item: shown[i]),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DigestFilterChip extends StatelessWidget {
+  const _DigestFilterChip({
+    required this.p,
+    required this.label,
+    required this.count,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final MobilePalette p;
+  final String label;
+  final int count;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? p.textPrimary : p.surface,
+          borderRadius: BorderRadius.circular(999),
+          border: selected
+              ? null
+              : Border.all(color: p.divider.withValues(alpha: 0.7)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Text(
+              label,
+              style: TextStyle(
+                color: selected ? p.background : p.textSecondary,
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              "$count",
+              style: TextStyle(
+                color: selected
+                    ? p.background.withValues(alpha: 0.7)
+                    : p.textMuted,
+                fontSize: 12,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 消息要事一行：来源徽标 + 标题 + 摘要 + 时间；点开看完整正文。
+class _DigestRow extends StatelessWidget {
+  const _DigestRow({required this.p, required this.item});
+
+  final MobilePalette p;
+  final Map<String, dynamic> item;
+
+  @override
+  Widget build(BuildContext context) {
+    final String source = item["_source"]?.toString() ?? "消息";
+    final String title = item["title"]?.toString() ?? "消息";
+    final String text = item["text"]?.toString() ?? "";
+    final num at = (item["at"] as num?) ?? 0;
+    return InkWell(
+      onTap: () => unawaited(
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => MobileMailFullPage(
+              item: item,
+              title: source == "短信" ? "短信要事" : "邮件要事",
+            ),
+          ),
+        ),
+      ),
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.divider.withValues(alpha: 0.6)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Container(
+                  margin: const EdgeInsets.only(right: 6),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: p.innerFieldBackground,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    source,
+                    style: TextStyle(color: p.textSecondary, fontSize: 10.5),
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  MobileDynamicsPageState._fmtTime(at),
+                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                ),
+              ],
+            ),
+            if (text.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 4),
+              Text(
+                text,
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12,
+                  height: 1.4,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -2273,19 +3200,26 @@ class _MailStackPanel extends StatelessWidget {
                 ),
                 child: Row(
                   children: <Widget>[
-                    // markdown 有序列表标记（1. / 2. / 3.）：固定窄列，正文对齐。
-                    SizedBox(
-                      width: 16,
-                      child: Text(
-                        "${i + 1}.",
-                        style: TextStyle(
-                          color: p.textMuted,
-                          fontSize: 11.5,
-                          height: 1.35,
-                          fontWeight: FontWeight.w500,
+                    // 来源标（「邮件」/「短信」；合并卡里每条都要看得出从哪来）。
+                    // 没有 _source 的旧数据回退成 markdown 有序列表标记（1. / 2.）。
+                    Builder(builder: (BuildContext context) {
+                      final String source =
+                          shown[i]["_source"]?.toString() ?? "";
+                      return SizedBox(
+                        width: 26,
+                        child: Text(
+                          source.isEmpty ? "${i + 1}." : source,
+                          style: TextStyle(
+                            color: p.textMuted,
+                            fontSize: source.isEmpty ? 11.5 : 10.5,
+                            height: 1.35,
+                            fontWeight: FontWeight.w500,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.clip,
                         ),
-                      ),
-                    ),
+                      );
+                    }),
                     Expanded(
                       child: Text.rich(
                         TextSpan(

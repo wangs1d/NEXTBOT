@@ -22,7 +22,6 @@ import "../core/vision/vision_user_limits.dart";
 import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/agent_action_choice_card.dart";
 import "../features/chat/agent_result_card.dart";
-import "../features/chat/digital_human_avatar_visual.dart";
 import "../features/chat/evening_digest_card.dart";
 import "../features/chat/image_preview_panel.dart";
 import "../features/chat/local_media_store.dart";
@@ -40,16 +39,13 @@ import "mobile_attach_panel.dart";
 import "mobile_chat_controller.dart";
 import "mobile_voice_input.dart";
 import "mobile_theme.dart";
-import "mobile_top_agent_name.dart";
+import "mobile_top_agent_header.dart";
 import "mobile_top_entry_button.dart";
 import "proactive_why_sheet.dart";
 
 /// 手机对话页顶栏高度（2026-12-03）：名字胶囊上方新增数字人圆框，
 /// 原 84 放不下「圆框 + 名字」两层，抬到 128（状态栏在 AppBar 内另加）。
 const double _kMobileTopBarHeight = 128;
-
-/// 顶栏数字人圆框直径：与桌面端浮层同尺寸（78），保证两端同一个形象观感。
-const double _kMobileDigitalHumanSize = 78;
 
 /// 思考状态条左缘距屏幕左缘的缩进：与消息气泡左缘（列表 padding 16）左对齐。
 const double _kAgentStatusInset = 16;
@@ -84,7 +80,8 @@ String mobileComposerHint({
   required bool planFlowActive,
 }) {
   if (planFlowActive) return "继续说，可补充或调整规划…";
-  return "发消息或按住说话…";
+  // 用户定稿：输入框不再出现语音相关文案，语音入口只由「按住 说话」按钮承载。
+  return "发消息…";
 }
 
 /// 手机端对话主界面(白黑极简,跟随主题)。
@@ -151,7 +148,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// （每次 partial 整页 setState 会边解码边掉帧，也白白和识别线程抢 CPU）。
   final ValueNotifier<String> _voicePartial = ValueNotifier<String>("");
 
-  /// 已松手、正在等最后一段解码收尾（气泡/按住条提示「正在识别…」）。
+  /// 已松手、正在等最后一段解码收尾（按住条/气泡提示「正在识别…」）。
   bool _voiceFinalizing = false;
 
   /// 上滑取消是否已触发（负向位移过阈值，松手时据此丢弃本次收音）。
@@ -164,7 +161,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 值为 null 表示开麦成功，否则是开不了的具原因。
   Future<String?>? _voiceStart;
 
-  /// 按住说话的识别器：端侧流式（sherpa-onnx Streaming Zipformer），
+  /// 按住说话的识别器：端侧离线 SenseVoice（sherpa-onnx 分段伪流式），
   /// 独立实例，不与语音唤醒/旁白抢麦克风。
   late final MobileVoiceInput _voiceInput = MobileVoiceInput(
     onPartial: (String text) {
@@ -180,7 +177,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
       });
-      _showComposerTip(message);
+      // 用户定稿：语音识别不展示任何错误文案，静默重置状态即可。
     },
   );
 
@@ -199,7 +196,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 相册首页缩略图，点「+」时九宫格直接出图、不再转圈。权限未授予时
     // 不弹系统弹窗，由面板/相册页按现状申请。
     unawaited(DeviceAlbumCache.instance.preloadQuiet());
-    // 端侧语音识别预热：把模型资源抄到磁盘 + 在后台 isolate 建识别器（约 160MB）。
+    // 端侧语音识别预热：把模型资源抄到磁盘 + 在后台 isolate 建识别器（约 239MB）。
     // 放在首屏静默做，用户第一次按下「按住 说话」时不必再等。
     if (Platform.isAndroid || Platform.isIOS) {
       unawaited(_voiceInput.prepare().catchError((Object e) {
@@ -520,20 +517,26 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (_voiceListening) return;
     _voiceHolding = true;
     _voiceDragDy = 0;
+    // 视觉反馈先行：按下这一帧就切到「松开 发送」态（含高亮+震动），
+    // 不等麦克风权限/开麦握手——否则权限弹窗或 platform channel 往返会
+    // 让按钮慢半拍才响应，用户觉得"按了没反应"。失败路径在下面静默回退。
+    _voicePartial.value = "";
+    if (mounted) {
+      setState(() {
+        _voiceListening = true;
+        _voiceFinalizing = false;
+        _voiceCancelArmed = false;
+      });
+      unawaited(HapticFeedback.selectionClick());
+    }
     final PermissionStatus mic = await Permission.microphone.request();
     if (!mounted) return;
     if (mic != PermissionStatus.granted) {
       _voiceHolding = false;
-      _showComposerTip("需要麦克风权限才能说话");
+      setState(() => _voiceListening = false);
+      // 用户定稿：不展示任何语音文案提示，静默退出。
       return;
     }
-    _voicePartial.value = "";
-    setState(() {
-      _voiceListening = true;
-      _voiceFinalizing = false;
-      _voiceCancelArmed = false;
-    });
-    unawaited(HapticFeedback.selectionClick());
     final Future<String?> starting = _voiceInput.start();
     _voiceStart = starting;
     final String? failure = await starting;
@@ -542,14 +545,14 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (failure != null) {
       _voiceHolding = false;
       setState(() => _voiceListening = false);
-      _showComposerTip(failure);
+      // 用户定稿：不展示任何语音文案提示，静默退出。
       return;
     }
     // 起麦握手比手指慢：手已经松开就直接收尾，别让用户对着条子干等。
     if (!_voiceHolding) unawaited(_voiceInput.stopAndFinalize());
   }
 
-  /// 收音中手指上滑过阈值即进入「松开 取消」。
+  /// 收音中手指上滑过阈值即进入「松开 取消」态（按住条/气泡变红反馈）。
   void _updateVoiceDrag(double dy) {
     if (!_voiceListening) return;
     _voiceDragDy += dy;
@@ -604,13 +607,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 没发出去（上一步还在处理等）：切回打字态，让用户看见并保留这句话。
     setState(() => _voiceMode = false);
     FocusScope.of(context).requestFocus(_composerFocus);
-  }
-
-  /// 贴输入框的短提示（语音识别/发送被挡住时的当场反馈）。
-  void _showComposerTip(String message) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
   }
 
   /// 附件面板「打电话」：功能未开放，收起面板并给出提示。
@@ -768,53 +764,17 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 手机端顶栏（2026-12-03）：**数字人透明圆框在上、名字胶囊在下**，
-  /// 圆框即「小豆」式常驻形象（WebRTC 实时驱动，绿幕抠像后圆外全透明）。
-  /// 名字胶囊仍是独立组件 [MobileTopAgentName]，恒常驻全清晰。
-  ///
-  /// 2026-12-04 对齐改版（Muse 口径）：
-  /// - 旁聊顶栏此前只有头像、胶囊里放的是旁聊标题（新旁聊时干脆只剩头像），
-  ///   没有 agent 名字组件——现在主聊/旁聊统一：胶囊恒显 agent 名字。
-  ///   旁聊标题不再展示（2026-12-04 用户明确：旁聊标题不需要显示）。
-  /// - 思考/干活文案 2026-12-05 起回到输入框上方的状态条，顶栏不再挂小字。
+  /// 手机端顶栏（2026-12-19 起抽成共用组件 [MobileTopAgentHeader]）：
+  /// **数字人透明圆框在上、名字胶囊在下**，与「目标」tab 共用同一套组件，
+  /// 两页顶栏像素级一致。主聊/旁聊都恒显 agent 名字；点头像或名字都进
+  /// Agent 专属页（2026-12-04 定）。思考/干活文案在输入框上方状态条，不挂这里。
   Widget _buildTitle(BuildContext context) {
-    return ValueListenableBuilder<String?>(
-      valueListenable: AgentNameStore.instance.name,
-      builder: (BuildContext context, String? storeName, _) {
-        final String agentName = (storeName ?? widget.agentName ?? "").trim();
-        // 名字胶囊恒显 agent 名字（主聊/旁聊一致）；store 尚未灌值时
-        // 短暂为空 → 只剩头像，名字灌值后即出现。
-        // 2026-12-05 用户明确：思考/干活文案回到输入框上方（状态条），
-        // 顶栏只留头像+名字，不再在名字下方挂小字。
-        final String title = agentName;
-        // 2026-12-04 用户明确：只要在对话界面（主聊 / 旁聊、agent 思考与否），
-        // 点数字人头像框都进 Agent 专属页——旁聊与主会话是同一个 agent，
-        // 页面同源，不需要任何前置条件。
-        void onTap() => _openAgentHome(agentName);
-        final Widget avatar = Semantics(
-          button: true,
-          label: "打开 Agent 主页",
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: const DigitalHumanAvatarVisual(
-              key: ValueKey<String>("mobile-dh-top"),
-              circleSize: _kMobileDigitalHumanSize,
-              clipInsideCircle: true,
-              blur: 5,
-            ),
-          ),
-        );
-        if (title.isEmpty) return avatar;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            avatar,
-            const SizedBox(height: 2),
-            MobileTopAgentName(title: title, onTap: onTap),
-          ],
-        );
-      },
+    return MobileTopAgentHeader(
+      agentName: widget.agentName,
+      avatarKey: const ValueKey<String>("mobile-dh-top"),
+      onTap: () => _openAgentHome(
+        (AgentNameStore.instance.name.value ?? widget.agentName ?? "").trim(),
+      ),
     );
   }
 
@@ -2122,21 +2082,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
               padding: const EdgeInsets.fromLTRB(4, 0, 4, 0),
               child: _buildPendingStrip(p),
             ),
-          // 收音中的实时字幕气泡：中间结果只重建这一小块（ValueListenableBuilder），
-          // 不整页 setState，避免边解码边掉帧。
-          if (_voiceMode)
-            ValueListenableBuilder<String>(
-              valueListenable: _voicePartial,
-              builder: (BuildContext context, String partial, Widget? _) {
-                if (!_voiceListening && partial.isEmpty) {
-                  return const SizedBox.shrink();
-                }
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
-                  child: _buildVoiceOverlay(p, dark: dark),
-                );
-              },
-            ),
+          // 用户定稿：不展示识别文字气泡，反馈只走按住条上的动态状态文字。
           Container(
             constraints: const BoxConstraints(minHeight: 52),
             padding: const EdgeInsets.only(left: 6, right: 6),
@@ -2273,6 +2219,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(20),
           ),
+          // 主流语音输入交互：按住显示「松开 发送」、松手收尾显示「正在识别…」、
+          // 上滑进入取消态显示「松开 取消」；静止时「按住 说话」。取消保留红色反馈。
           child: Text(
             live
                 ? (cancel
@@ -2287,53 +2235,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
             ),
           ),
         ),
-      ),
-    );
-  }
-
-  /// 实时字幕气泡：贴输入胶囊上方，显示说到一半的识别结果与操作提示。
-  Widget _buildVoiceOverlay(MobilePalette p, {required bool dark}) {
-    final String spoken = _voicePartial.value.trim();
-    final bool cancel = _voiceCancelArmed;
-    final bool finalizing = _voiceFinalizing;
-    final Color fg = dark ? const Color(0xFFE8E8E8) : p.textPrimary;
-    final Color hintColor = cancel
-        ? const Color(0xFFFF6B6B)
-        : (dark ? const Color(0xFF8C8C8C) : p.textMuted);
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(13, 10, 13, 9),
-      decoration: BoxDecoration(
-        color: dark ? const Color(0xFF1C1C1C) : p.innerFieldBackground,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: cancel
-              ? const Color(0xFFFF6B6B).withValues(alpha: 0.55)
-              : (dark
-                  ? Colors.white.withValues(alpha: 0.08)
-                  : p.divider.withValues(alpha: 0.8)),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Text(
-            spoken.isEmpty
-                ? (finalizing ? "马上就好…" : "在听你说…")
-                : spoken,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 13.5, height: 1.45, color: fg),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            finalizing
-                ? "正在整理文字…"
-                : (cancel ? "松开 取消" : "松开 发送 · 上滑取消"),
-            style: TextStyle(fontSize: 11, color: hintColor),
-          ),
-        ],
       ),
     );
   }

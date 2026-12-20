@@ -16,6 +16,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import { requireActor, sessionIdBelongsTo } from "../../http/request-actor.js";
+import { replyOwnershipError } from "../../http/ownership-reply.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
 import type { ScheduleTaskService } from "../../services/schedule-task-service.js";
 import {
@@ -243,7 +244,7 @@ export function registerNotesRoutes(
       }
       try {
         const message = (reminderMessage ?? `复习笔记：${note.title}`).trim();
-        const task = await scheduleTaskService.createTask({
+        const task = await scheduleTaskService.createTaskForActor(actorId, {
           sessionId,
           title: `复习：${note.title}`,
           description: `复习笔记《${note.title}》(${note.id})`,
@@ -263,6 +264,7 @@ export function registerNotesRoutes(
           note: reviewed,
         };
       } catch (e) {
+        if (replyOwnershipError(reply, e)) return;
         const message = e instanceof Error ? e.message : String(e);
         return reply.code(400).send({ ok: false, message });
       }

@@ -149,6 +149,7 @@ test("registry: cadence 到期才拉取，条目强制回填 actorId/source，�
       id: "rss",
       label: "订阅源",
       cadenceMs: 10 * 60_000,
+      fallbackReason: "测试：上游无推送能力",
       poll: () => {
         polls += 1;
         return [{ title: "标题", text: "正文" }];
@@ -188,6 +189,7 @@ test("registry: poll 失败 → since 不推进（下轮重拉）、lastError �
       id: "rss",
       label: "订阅源",
       cadenceMs: 60_000,
+      fallbackReason: "测试：上游无推送能力",
       poll: () => {
         if (fail) throw new Error("network down");
         return [{ title: "t", text: "x" }];
@@ -231,12 +233,14 @@ test("registry: INTEL_SOURCE_<ID>=0 环境开关停用源；游标落盘可重�
       id: "weather",
       label: "天气",
       cadenceMs: 60_000,
+      fallbackReason: "测试：上游无推送能力",
       poll: () => [{ title: "t", text: "x" }],
     });
     reg.registerSource({
       id: "rss",
       label: "订阅",
       cadenceMs: 60_000,
+      fallbackReason: "测试：上游无推送能力",
       poll: () => [{ title: "t2", text: "x2" }],
     });
     await reg.tick();
@@ -259,6 +263,7 @@ test("registry: INTEL_SOURCE_<ID>=0 环境开关停用源；游标落盘可重�
       id: "rss",
       label: "订阅",
       cadenceMs: 60_000,
+      fallbackReason: "测试：上游无推送能力",
       poll: () => [{ title: "t2", text: "x2" }],
     });
     await reg2.tick();
@@ -270,4 +275,49 @@ test("registry: INTEL_SOURCE_<ID>=0 环境开关停用源；游标落盘可重�
     else process.env["INTEL_SOURCE_WEATHER"] = prevEnv;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ─── ③ hook 优先守卫 + 事件推送入口（2026-12-19）───
+
+test("registry: hook 优先守卫 —— 纯轮询源无 fallbackReason 且无 probe 时拒绝注册", () => {
+  const reg = new ContentSourceRegistry({ ingest: () => {}, actors: () => ["u1"] });
+  assert.throws(
+    () => reg.registerSource({ id: "bare", label: "裸轮询", cadenceMs: 60_000, poll: () => [] }),
+    /fallbackReason|probe/,
+  );
+  // 有 probe（条件预检）即可合法注册为轮询兜底源
+  reg.registerSource({
+    id: "conditional",
+    label: "条件轮询",
+    cadenceMs: 60_000,
+    poll: () => [],
+    probe: async () => false,
+  });
+  assert.equal(reg.list()[0].transport, "poll");
+});
+
+test("registry: hook 推送入口 notify 即时入板、重置退避、推进游标并计数", async () => {
+  const ingested: IntelIngestInput[] = [];
+  let now = 1_000_000;
+  const reg = new ContentSourceRegistry({ nowFn: () => now, ingest: (i) => ingested.push(i), actors: () => ["u1"] });
+  reg.registerSource({ id: "webhook_cal", label: "日历 Webhook", transport: "hook" });
+  assert.equal(reg.list()[0].transport, "hook");
+  // hook 型源不进轮询巡检
+  assert.equal(await reg.tick(), 0);
+  // 推送即时入板，不等轮询
+  const n = reg.notify("webhook_cal", [
+    { actorId: "u1", title: "新日程", text: "明天 10 点开会", externalId: "evt-1" },
+  ]);
+  assert.equal(n, 1);
+  assert.equal(ingested.length, 1);
+  assert.equal(ingested[0].source, "custom:webhook_cal");
+  const st = reg.list()[0];
+  assert.equal(st.pushCount, 1);
+  assert.equal(st.pollCount, 0);
+  assert.equal(st.cursors[0].lastRunAt, now);
+  assert.equal(st.cursors[0].ingested, 1);
+  assert.ok(!st.cursors[0].emptyStreak, "事件到达后退避归零");
+  // 未注册源 / 缺 actorId 不误入板
+  assert.equal(reg.notify("nope", [{ actorId: "u1", title: "x", text: "y" }]), 0);
+  assert.equal(reg.notify("webhook_cal", [{ actorId: "", title: "x", text: "y" }]), 0);
 });
