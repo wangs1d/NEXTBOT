@@ -35,7 +35,15 @@ import {
   type RelationshipSubject,
 } from "./memory-relationship-assertion.js";
 import type { InferenceNode } from "../brain/types.js";
-import { nextGraphRetentionStage, type GraphRetentionPolicy } from "../memory/graph-retention.js";
+import type { GraphRetentionPolicy } from "../memory/graph-retention.js";
+import {
+  ACTOR_ACTIVE_NODE_BUDGET,
+  ACTOR_DERIVED_NODE_RATIO_BUDGET,
+  computeMemoryStrength,
+  NIGHTLY_STAGE_CHANGE_MAX_RATIO,
+  REINFORCE_MIN_STRENGTH,
+  resolveStrengthRetentionStage,
+} from "../memory/memory-strength.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 import { memorySourceRefs } from "../agentic-memory/memory-forget-closure.js";
 import { clamp } from "../kernel/math.js";
@@ -95,29 +103,63 @@ async function computeEmbedding(text: string): Promise<number[]> {
  * 返回共享数组，调用方只读不改。
  */
 const VECTOR_PARSE_CACHE = new Map<string, number[] | null>();
-const VECTOR_PARSE_CACHE_MAX = 2000;
+const VECTOR_PARSE_CACHE_MAX = 8192;
+/** 量化向量编码前缀：q1|<scale>|<base64 int8>，512 维约 700 字符（JSON 文本约 10KB） */
+const VECTOR_QUANT_PREFIX = "q1|";
+
+function decodeQuantizedVector(fp: string): number[] | null {
+  const parts = fp.split("|");
+  if (parts.length !== 3) return null;
+  const scale = Number(parts[1]);
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  const buf = Buffer.from(parts[2]!, "base64");
+  if (buf.length === 0) return null;
+  const out = new Array<number>(buf.length);
+  for (let i = 0; i < buf.length; i++) out[i] = (buf[i]! - 128) * scale;
+  return out;
+}
 
 function parseVectorFingerprint(fp: string): number[] | null {
-  if (!fp || !fp.startsWith("[")) return null;
+  if (!fp) return null;
   const cached = VECTOR_PARSE_CACHE.get(fp);
   if (cached !== undefined) return cached;
   let out: number[] | null = null;
-  try {
-    const parsed = JSON.parse(fp);
-    if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "number") {
-      out = parsed as number[];
+  if (fp.startsWith(VECTOR_QUANT_PREFIX)) {
+    try {
+      out = decodeQuantizedVector(fp);
+    } catch {
+      out = null;
     }
-  } catch {
-    // 旧格式（非 JSON），降级到 null
+  } else if (fp.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(fp);
+      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "number") {
+        out = parsed as number[];
+      }
+    } catch {
+      // 旧格式（非 JSON），降级到 null
+    }
   }
   if (VECTOR_PARSE_CACHE.size >= VECTOR_PARSE_CACHE_MAX) VECTOR_PARSE_CACHE.clear();
   VECTOR_PARSE_CACHE.set(fp, out);
   return out;
 }
 
-/** 把真向量序列化为 vectorFingerprint 字段可存的字符串 */
+/** 把真向量序列化为 vectorFingerprint 字段可存的字符串（int8 量化 + base64，体积约为 JSON 的 1/15） */
 function serializeVector(vec: number[]): string {
-  return JSON.stringify(vec);
+  let maxAbs = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const a = Math.abs(vec[i]!);
+    if (a > maxAbs) maxAbs = a;
+  }
+  if (!(maxAbs > 0)) return "[]";
+  const scale = maxAbs / 127;
+  const bytes = Buffer.allocUnsafe(vec.length);
+  for (let i = 0; i < vec.length; i++) {
+    const q = Math.max(0, Math.min(255, Math.round(vec[i]! / scale) + 128));
+    bytes[i] = q;
+  }
+  return `${VECTOR_QUANT_PREFIX}${scale}|${bytes.toString("base64")}`;
 }
 
 export type MemoryContextKind = "main" | "notes";
@@ -169,6 +211,8 @@ export type MemoryNodeRecord = {
   recencyScore: number;
   domainScore: number;
   userFeedbackScore: number;
+  /** 统一记忆强度 0-1（memory-strength.computeMemoryStrength，夜间巩固/诊断用） */
+  strength?: number;
   correctness: "unknown" | "confirmed" | "suspected_error" | "rejected";
   deletionStage: MemoryDeletionStage;
   isArchived: boolean;
@@ -283,6 +327,10 @@ export type HumanLikeMemorySleepReport = {
   executedActions: number;
   /** 本轮物理清除的 hard_deleted 终态节点数（此前只打标不删，store 膨胀） */
   purgedHardDeleted?: number;
+  /** 夜间回放加固（reinforce）的高价值记忆数：被想起/被确认的记忆睡一觉更牢 */
+  reinforcedCount?: number;
+  /** 本夜因派生层超配额/预算而降档的节点数 */
+  budgetArchivedCount?: number;
   stageReports: Array<{
     stage: SleepAgentStage;
     changed: number;
@@ -612,12 +660,18 @@ const MAX_COMMUNITY_SOURCE_LINES = 20;
 const MAX_PROMOTED_SUMMARY_CHARS = 1200;
 
 /**
- * 派生记忆判定（数据分层，2026-12-21）：睡眠巩固产出的主题知识属于 derived，
- * 不是用户原始观察。派生层不得再作为汇总/提炼素材回灌（否则形成自我复制的
- * 正反馈循环）。同时兼容历史节点：来源为 system:knowledge_promotion 即视为派生。
+ * 派生记忆判定（数据分层，2026-12-21）：睡眠巩固产出的主题知识（knowledge_promotion）与
+ * LLM 合成的联想推测（association / write_association）属于 derived，不是用户原始观察。
+ * 派生层不得再作为汇总/提炼素材回灌，也不得再作为联想输入（否则形成「对猜测的猜测」的
+ * 自我复制正反馈）。metadata.derived / authority=derived 打标与 source 判断双通道兼容。
  */
+const DERIVED_SOURCES = new Set(["system:knowledge_promotion", "association", "write_association"]);
 function isDerivedMemoryNode(node: MemoryNodeRecord): boolean {
-  return node.source === "system:knowledge_promotion" || node.metadata?.derived === true;
+  return (
+    DERIVED_SOURCES.has(node.source) ||
+    node.metadata?.derived === true ||
+    node.metadata?.authority === "derived"
+  );
 }
 
 /** 可参与社区提炼的原始记忆：必须是原始层、且未超过摘要硬上限 */
@@ -664,6 +718,11 @@ function deterministicCommunitySummary(label: string, lines: string[]): string {
     common.length > 0 ? `主题「${label}」：${body}（共性：${common.join("、")}）` : `主题「${label}」：${body}`;
   return summary.slice(0, MAX_PROMOTED_SUMMARY_CHARS);
 }
+
+/** 图边预算（2026-12-21 图谱治理）：每个节点 top-K 亲和相关边 + 度上限，杜绝全连接爆炸（曾 172,641 边/2767 节点）。 */
+const LINK_TOP_K = 20;
+const MAX_SEMANTIC_DEGREE_PER_NODE = 16;
+const MAX_EMOTION_DEGREE_PER_NODE = 8;
 
 export class HumanLikeMemoryService {
   private readonly filePath: string;
@@ -1728,19 +1787,54 @@ export class HumanLikeMemoryService {
   }
 
   /**
-   * 加载后自愈：截断历史遗留的超大节点/版本摘要（2026-12-21 OOM 事故数据修复），
-   * 并调度落盘把清理结果写回 SQLite。
+   * 加载后自愈 / 数据迁移（2026-12-21 内存与像人化治理）：
+   *  1. 截断历史遗留的超大节点/版本摘要（OOM 事故修复）；
+   *  2. 派生层补标：association / write_association / knowledge_promotion 统一 derived=true；
+   *  3. 语义指纹哈希化：旧 token 拼接串（最大 388KB）→ 16 位 sha1 摘要；
+   *  4. 向量量化：旧 JSON 文本（均值 ~10KB/条）→ int8 量化 base64（~700 字符/条）。
+   * 全部幂等；有修复时调度落盘写回 SQLite。
    */
-  private clampOversizedSummaries(): void {
+  private normalizeLoadedStore(): void {
     let repaired = 0;
+    let derived = 0;
+    let fps = 0;
+    let vecs = 0;
     for (const node of Object.values(this.store.nodes)) {
+      if (!node || typeof node !== "object") continue;
       if (typeof node.summary === "string" && node.summary.length > MAX_MEMORY_SUMMARY_CHARS) {
         node.summary = node.summary.slice(0, MAX_MEMORY_SUMMARY_CHARS);
         repaired += 1;
       }
+      if (isDerivedMemoryNode(node) && node.metadata?.derived !== true) {
+        node.metadata = { ...(node.metadata ?? {}), derived: true, authority: "derived" };
+        derived += 1;
+      }
+      if (typeof node.summary === "string" && node.summary.length > 0) {
+        const fp = semanticFingerprint(node.summary) || normalizeMemoryLine(node.summary);
+        if (fp && node.semanticFingerprint !== fp) {
+          // 旧指纹保留一个版本周期（仅短指纹，避免把 388KB 的巨型旧指纹再存一份）
+          if (
+            typeof node.semanticFingerprint === "string" &&
+            node.semanticFingerprint.length > 0 &&
+            node.semanticFingerprint.length <= 64 &&
+            node.metadata?.legacyFingerprint === undefined
+          ) {
+            node.metadata = { ...(node.metadata ?? {}), legacyFingerprint: node.semanticFingerprint };
+          }
+          node.semanticFingerprint = fp;
+          fps += 1;
+        }
+      }
+      if (typeof node.vectorFingerprint === "string" && node.vectorFingerprint.startsWith("[")) {
+        const vec = parseVectorFingerprint(node.vectorFingerprint);
+        if (vec && vec.length > 0) {
+          node.vectorFingerprint = serializeVector(vec);
+          vecs += 1;
+        }
+      }
     }
     for (const version of Object.values(this.store.versions)) {
-      if (typeof version.summary === "string" && version.summary.length > MAX_MEMORY_SUMMARY_CHARS) {
+      if (version && typeof version.summary === "string" && version.summary.length > MAX_MEMORY_SUMMARY_CHARS) {
         version.summary = version.summary.slice(0, MAX_MEMORY_SUMMARY_CHARS);
         repaired += 1;
       }
@@ -1749,6 +1843,11 @@ export class HumanLikeMemoryService {
       console.log(
         `[HumanLikeMemory] 已截断 ${repaired} 条超大记忆摘要（上限 ${MAX_MEMORY_SUMMARY_CHARS} 字符）`,
       );
+    }
+    if (derived > 0) console.log(`[HumanLikeMemory] 已补标 ${derived} 条派生层记忆（derived=true）`);
+    if (fps > 0) console.log(`[HumanLikeMemory] 已哈希化 ${fps} 条语义指纹（旧 token 串 → sha1 16 位）`);
+    if (vecs > 0) console.log(`[HumanLikeMemory] 已量化 ${vecs} 条记忆向量（JSON 文本 → int8 base64）`);
+    if (repaired + derived + fps + vecs > 0) {
       this.schedulePersist();
     }
   }
@@ -1768,7 +1867,7 @@ export class HumanLikeMemoryService {
           communities: (data?.communities ?? {}) as HumanLikeMemoryStoreShape["communities"],
         };
         this.graphPersist.setHashes(hashes);
-        this.clampOversizedSummaries();
+        this.normalizeLoadedStore();
         return;
       } catch (err) {
         console.warn("[HumanLikeMemory] SQLite 持久层初始化失败，回退 JSON:", err);
@@ -1786,7 +1885,7 @@ export class HumanLikeMemoryService {
         versions: parsed.versions ?? {},
         communities: parsed.communities ?? {},
       };
-      this.clampOversizedSummaries();
+      this.normalizeLoadedStore();
     } catch (error) {
       const code =
         error && typeof error === "object" && "code" in error
@@ -1988,6 +2087,11 @@ export class HumanLikeMemoryService {
     return clamp(score, 0.1, 1);
   }
 
+  /**
+   * 联想建边（2026-12-21 图谱治理）：候选仍全量打分（不截断，保证老节点可达），
+   * 但每个节点只保留最亲和的 Top-K 边 + 度上限（semantic 16 / emotion 8），
+   * 超出按权重裁最弱——把无界全连接图（曾 172,641 边 / 2767 节点）收敛成有界小世界。
+   */
   private rebuildLinksForNode(node: MemoryNodeRecord): void {
     // 候选不做「最近 N 个」截断：截断会让老记忆永远拿不到新边，实测主账号
     // 103/647 节点零边——联想路对这些记忆结构性不可达。
@@ -1995,62 +2099,122 @@ export class HumanLikeMemoryService {
       (item) => item.id !== node.id && item.actorId === node.actorId && item.deletionStage !== "hard_deleted",
     );
 
+    const semanticHits: Array<{
+      candidateId: string;
+      weight: number;
+      relation: "semantic" | "entity";
+      decayFactor: number;
+      hopCost: number;
+    }> = [];
+    const emotionHits: Array<{ candidateId: string; weight: number }> = [];
+    const nodeEmotion = resolveNodeEmotion(node);
+
     for (const candidate of candidates) {
       const relationScore = computeSimilarity(node, candidate);
       const sameDomainThreshold = 0.24;
       const crossDomainThreshold = 0.36;
-      const finalWeight =
-        node.domainId === candidate.domainId
-          ? relationScore.score
-          : clamp(relationScore.score * ((this.policy.domains[node.domainId]?.recallWeight ?? 1) + (this.policy.domains[candidate.domainId]?.recallWeight ?? 1)) / 2, 0, 1);
-      const threshold = node.domainId === candidate.domainId ? sameDomainThreshold : crossDomainThreshold;
+      const sameDomain = node.domainId === candidate.domainId;
+      const finalWeight = sameDomain
+        ? relationScore.score
+        : clamp(
+            relationScore.score *
+              ((this.policy.domains[node.domainId]?.recallWeight ?? 1) +
+                (this.policy.domains[candidate.domainId]?.recallWeight ?? 1)) /
+              2,
+            0,
+            1,
+          );
+      const threshold = sameDomain ? sameDomainThreshold : crossDomainThreshold;
 
       // 情绪边（P1 联想检索）：同情绪极性且至少一侧是高光/至暗时，额外建一条
       // relation="emotion" 的边（独立 id，不与 semantic 边互相覆盖）。
       // 让扩散激活可以沿"情绪"而不是语义走向——"下雨"→"上次雨天心情差"。
-      // 该边不要求语义相似度过阈值：情绪关联本身就是弱语义关联。
-      const nodeEmotion = resolveNodeEmotion(node);
       const candidateEmotion = resolveNodeEmotion(candidate);
       const emotionOverlap = overlapScore(node.emotionTags, candidate.emotionTags);
       const samePolarity = (nodeEmotion.valence >= 0) === (candidateEmotion.valence >= 0);
       const strongEmotion =
         Math.abs(nodeEmotion.valence) >= 4 || Math.abs(candidateEmotion.valence) >= 4;
       if (emotionOverlap > 0 && strongEmotion) {
-        const emotionEdgeId = [
-          node.actorId,
-          "emotion",
-          ...[node.id, candidate.id].sort(),
-        ].join(":");
-        this.store.edges[emotionEdgeId] = {
-          id: emotionEdgeId,
-          actorId: node.actorId,
-          from: node.id,
-          to: candidate.id,
-          relation: "emotion",
+        emotionHits.push({
+          candidateId: candidate.id,
           weight: clamp(0.35 + 0.4 * emotionOverlap + (samePolarity ? 0.15 : 0), 0.1, 1),
-          createdAt: this.store.edges[emotionEdgeId]?.createdAt ?? nowIso(),
-          updatedAt: nowIso(),
-          decayFactor: 0.9,
-          hopCost: 1,
-        };
+        });
       }
 
       if (finalWeight < threshold) continue;
+      semanticHits.push({
+        candidateId: candidate.id,
+        weight: finalWeight,
+        relation: sameDomain ? "semantic" : "entity",
+        decayFactor: sameDomain ? 0.98 : 0.95,
+        hopCost: sameDomain ? 1 : 1.4,
+      });
+    }
 
-      const edgeId = [node.actorId, ...[node.id, candidate.id].sort()].join(":");
+    semanticHits.sort((a, b) => b.weight - a.weight);
+    for (const hit of semanticHits.slice(0, LINK_TOP_K)) {
+      const edgeId = [node.actorId, ...[node.id, hit.candidateId].sort()].join(":");
       this.store.edges[edgeId] = {
         id: edgeId,
         actorId: node.actorId,
         from: node.id,
-        to: candidate.id,
-        relation: node.domainId === candidate.domainId ? "semantic" : "entity",
-        weight: finalWeight,
+        to: hit.candidateId,
+        relation: hit.relation,
+        weight: hit.weight,
         createdAt: this.store.edges[edgeId]?.createdAt ?? nowIso(),
         updatedAt: nowIso(),
-        decayFactor: node.domainId === candidate.domainId ? 0.98 : 0.95,
-        hopCost: node.domainId === candidate.domainId ? 1 : 1.4,
+        decayFactor: hit.decayFactor,
+        hopCost: hit.hopCost,
       };
     }
+
+    emotionHits.sort((a, b) => b.weight - a.weight);
+    for (const hit of emotionHits.slice(0, MAX_EMOTION_DEGREE_PER_NODE)) {
+      const emotionEdgeId = [node.actorId, "emotion", ...[node.id, hit.candidateId].sort()].join(":");
+      this.store.edges[emotionEdgeId] = {
+        id: emotionEdgeId,
+        actorId: node.actorId,
+        from: node.id,
+        to: hit.candidateId,
+        relation: "emotion",
+        weight: hit.weight,
+        createdAt: this.store.edges[emotionEdgeId]?.createdAt ?? nowIso(),
+        updatedAt: nowIso(),
+        decayFactor: 0.9,
+        hopCost: 1,
+      };
+    }
+
+    // 度上限：节点自身超过上限的弱边裁掉（防止历史累积/多次重连超度）
+    this.pruneNodeDegree(node.id);
+  }
+
+  /** 把某节点的联想边按权重裁剪到度上限（semantic/entity ≤16，emotion ≤8），返回删除条数。 */
+  private pruneNodeDegree(nodeId: string): number {
+    const semantic: MemoryEdgeRecord[] = [];
+    const emotion: MemoryEdgeRecord[] = [];
+    for (const edge of Object.values(this.store.edges)) {
+      if (edge.relation !== "semantic" && edge.relation !== "entity" && edge.relation !== "emotion") continue;
+      if (edge.from !== nodeId && edge.to !== nodeId) continue;
+      if (edge.relation === "emotion") emotion.push(edge);
+      else semantic.push(edge);
+    }
+    let removed = 0;
+    if (semantic.length > MAX_SEMANTIC_DEGREE_PER_NODE) {
+      semantic.sort((a, b) => b.weight - a.weight || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      for (const edge of semantic.slice(MAX_SEMANTIC_DEGREE_PER_NODE)) {
+        delete this.store.edges[edge.id];
+        removed += 1;
+      }
+    }
+    if (emotion.length > MAX_EMOTION_DEGREE_PER_NODE) {
+      emotion.sort((a, b) => b.weight - a.weight || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      for (const edge of emotion.slice(MAX_EMOTION_DEGREE_PER_NODE)) {
+        delete this.store.edges[edge.id];
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   private rebuildCommunities(actorId: string, domainId: string): void {
@@ -2469,6 +2633,14 @@ export class HumanLikeMemoryService {
 
     const actions: SleepAction[] = [];
     const now = Date.now();
+    const strengthById = new Map<string, number>();
+    const stageCandidates: Array<{
+      node: MemoryNodeRecord;
+      nextStage: "downranked" | "cold" | "soft_deleted" | "hard_deleted";
+      strength: number;
+    }> = [];
+    let reinforcedCount = 0;
+    const todayKey = new Date(now).toISOString().slice(0, 10);
 
     for (const node of nodes) {
       const policy = this.policy.domains[node.domainId];
@@ -2509,15 +2681,67 @@ export class HumanLikeMemoryService {
         });
       }
 
-      // W1 修复：cold/soft_delete/hard_delete 判定改用 ageSinceAccessedDays
-      const nextStage = nextGraphRetentionStage(node, policy, now);
-      const actionType = nextStage === "downranked" ? "downrank" : nextStage === "cold" ? "cold"
-        : nextStage === "soft_deleted" ? "soft_delete" : nextStage === "hard_deleted" ? "hard_delete" : null;
-      if (actionType) actions.push({ type: actionType, nodeId: node.id, stage: "daily_cleanup", reason: "wall_clock_retention" });
+      // 统一记忆强度（memory-strength）：时间衰减只是因子之一，
+      // 频率 / 重要度 / 情绪显著性 / 反馈共同决定这条记忆「值不值得留」。
+      const strengthResult = computeMemoryStrength(node, now);
+      const strength = strengthResult.strength;
+      strengthById.set(node.id, strength);
+      node.strength = Number(strength.toFixed(3));
+
+      // 档位推进改为「强度门 + 闲置天数」，不再纯墙钟：低价值长期不用的才淡忘，高情绪/高重要度自然抗遗忘。
+      const nextStage = resolveStrengthRetentionStage(node, strength, now);
+      if (nextStage) stageCandidates.push({ node, nextStage, strength });
+
+      // Stage 1 · Replay 回放加固（SHY 睡眠神经科学）：近 48h 被想起/被确认的高强度记忆，
+      // 夜间回放一次 → 频率分 +0.1（封顶 5），按自然日幂等。被用过的记忆睡一觉更牢。
+      const lastAccessTs = Date.parse(node.lastAccessedAt || node.timestamp || "");
+      const recentlyUsed = Number.isFinite(lastAccessTs) && now - lastAccessTs <= 48 * 3_600_000;
+      const alreadyReplayed = node.metadata?.lastConsolidatedAt === todayKey;
+      if (
+        node.deletionStage === "active" &&
+        strength >= REINFORCE_MIN_STRENGTH &&
+        recentlyUsed &&
+        !alreadyReplayed &&
+        node.correctness !== "rejected"
+      ) {
+        node.frequencyScore = Math.min(5, Number((node.frequencyScore + 0.1).toFixed(3)));
+        node.metadata = { ...(node.metadata ?? {}), lastConsolidatedAt: todayKey };
+        reinforcedCount += 1;
+      }
+
       if (node.correctness === "suspected_error") {
         actions.push({ type: "mark_error", nodeId: node.id, stage: "consistency_audit", reason: "suspected_error" });
       }
     }
+
+    // 每夜档位推进上限（防一夜雪崩式清库）：按强度升序，最弱的先淡忘；
+    // soft_deleted 满 30 天的硬删除是时间窗清理，不占该配额。
+    const stageAdvanceCap = Math.max(1, Math.ceil(nodes.length * NIGHTLY_STAGE_CHANGE_MAX_RATIO));
+    const advancing = new Set(
+      stageCandidates
+        .filter((c) => c.nextStage !== "hard_deleted")
+        .sort((a, b) => a.strength - b.strength)
+        .slice(0, stageAdvanceCap)
+        .map((c) => c.node.id),
+    );
+    for (const candidate of stageCandidates) {
+      if (candidate.nextStage !== "hard_deleted" && !advancing.has(candidate.node.id)) continue;
+      const actionType =
+        candidate.nextStage === "downranked"
+          ? "downrank"
+          : candidate.nextStage === "cold"
+            ? "cold"
+            : candidate.nextStage === "soft_deleted"
+              ? "soft_delete"
+              : "hard_delete";
+      actions.push({
+        type: actionType,
+        nodeId: candidate.node.id,
+        stage: "daily_cleanup",
+        reason: `strength_gate:${candidate.strength.toFixed(2)}`,
+      });
+    }
+    report.reinforcedCount = reinforcedCount;
 
     const groupedByFingerprint = new Map<string, MemoryNodeRecord[]>();
     for (const node of nodes) {
@@ -2606,6 +2830,50 @@ export class HumanLikeMemoryService {
         }
       }
     }
+
+    // ── 稳态预算（Stage 3 Downscale 的工程护栏）──
+    // 人类大脑的「遗忘」不是只靠时间，更靠容量竞争：不设上限的只增不删必然淹没有用记忆。
+    // ① 派生区占比 ≤15%：超出部分按置信度低→高软删除（可恢复，30 天后硬删），占当晚档位配额；
+    // ② 活跃节点硬预算 ≤3000：超出按强度升序降权最弱节点。
+    let budgetArchivedCount = 0;
+    const actorNodes = Object.values(this.store.nodes).filter(
+      (node) => node.actorId === actorId && node.deletionStage !== "hard_deleted",
+    );
+    const derivedNodes = actorNodes.filter((node) => isDerivedMemoryNode(node));
+    const derivedCap = actorNodes.length >= 40 ? Math.floor(actorNodes.length * ACTOR_DERIVED_NODE_RATIO_BUDGET) : Infinity;
+    if (derivedNodes.length > derivedCap) {
+      const remainingQuota = Math.max(0, stageAdvanceCap - advancing.size);
+      const excess = derivedNodes
+        .filter((node) => node.deletionStage !== "soft_deleted" && node.correctness !== "confirmed" && node.metadata?.pinned !== true)
+        .sort((a, b) => a.confidence - b.confidence || Date.parse(a.timestamp) - Date.parse(b.timestamp))
+        .slice(0, Math.min(derivedNodes.length - derivedCap, remainingQuota));
+      for (const node of excess) {
+        actions.push({
+          type: "soft_delete",
+          nodeId: node.id,
+          stage: "daily_cleanup",
+          reason: "derived_ratio_budget",
+        });
+        budgetArchivedCount += 1;
+      }
+    }
+    const activeNodes = actorNodes.filter((node) => node.deletionStage === "active");
+    if (activeNodes.length > ACTOR_ACTIVE_NODE_BUDGET) {
+      const excess = activeNodes
+        .filter((node) => node.correctness !== "confirmed" && node.metadata?.pinned !== true)
+        .sort((a, b) => (strengthById.get(a.id) ?? computeMemoryStrength(a, now).strength) - (strengthById.get(b.id) ?? computeMemoryStrength(b, now).strength))
+        .slice(0, activeNodes.length - ACTOR_ACTIVE_NODE_BUDGET);
+      for (const node of excess) {
+        actions.push({
+          type: "downrank",
+          nodeId: node.id,
+          stage: "daily_cleanup",
+          reason: "active_node_budget",
+        });
+        budgetArchivedCount += 1;
+      }
+    }
+    report.budgetArchivedCount = budgetArchivedCount;
 
     report.plannedActions = Math.min(actions.length, this.policy.sleepAgent.maxActionsPerRun);
     const beforeActive = nodes.filter((node) => node.deletionStage === "active").length;

@@ -89,8 +89,10 @@ test("Dreaming 不在第一晚判新记忆无用，长期未访问才衰减权�
     assert.equal(first.knowledgePromotedCount, 0);
     assert.equal(node.deletionStage, "active");
 
-    // 模拟长期未访问（8 天）→ 连续衰减权重，但仍是 active、仍可召回
-    node.lastAccessedAt = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    // 模拟长期未访问（21 天）→ 连续衰减权重，但仍是 active、仍可召回
+    // （统一强度模型：低价值且 frequencyScore=1 的节点约 21 天闲置 S≈0.25，才跌破 downrank 门 0.32；
+    //   8 天时 S≈0.38 仍高于门，这正是「像人」——闲置几天不会忘，长期不用才淡。）
+    node.lastAccessedAt = new Date(Date.now() - 21 * 86_400_000).toISOString();
     node.timestamp = node.lastAccessedAt;
     node.frequencyScore = 1;
     const [second] = await service.runSleepCycleForActors(["user-2"]);

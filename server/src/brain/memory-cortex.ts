@@ -903,6 +903,7 @@ export class MemoryCortex {
               metadata: {
                 associated: true,
                 authority: "derived",
+                derived: true,
                 sourceRole: "system",
                 derivedFrom: this.humanLike.findNodeIdsByContent?.(actorId, inputs.map((i) => i.content), 1) ?? [],
                 associationConfidence: assoc.confidence,
@@ -956,6 +957,7 @@ export class MemoryCortex {
               metadata: {
                 associated: true,
                 authority: "derived",
+                derived: true,
                 sourceRole: "system",
                 derivedFrom: this.humanLike.findNodeIdsByContent?.(actorId, inputs.map((i) => i.content), 1) ?? [],
                 associationConfidence: assoc.confidence,

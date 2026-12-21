@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { MEMORY_DECAY_HALF_LIFE_DAYS } from "../memory/retention-policy.js";
 
 const TIMESTAMP_PREFIX_RE = /^\[[^\]]+\]\s*/;
@@ -55,10 +56,16 @@ export function tokenize(line: string): string[] {
  * - 全量 token 参与签名（旧实现只取前 10 个，尾部信息完全丢失）；
  * - 排序签名（顺序无关）：同一话题但内容不同的长事件不再因前缀相似被合并，
  *   词集相同的重述仍可合并。中文经 bigram 切分后同样适用。
+ *
+ * 2026-12-21 内存治理：指纹从「全量 token 排序拼接整串」改为 16 位 sha1 摘要。
+ * 旧实现长文本节点指纹可达 388KB（线上实测最大 387,943 字符），既是堆内存大户，
+ * 又被当作 Map 键/去重键反复比较；sha1 摘要对同样的词集完全等价（仍满足
+ * “同词集同指纹、顺序无关”），体积恒为 16 字符。
  */
 export function semanticFingerprint(line: string): string {
   const tokens = tokenize(line);
-  return tokens.length === 0 ? "" : [...tokens].sort().join(" ");
+  if (tokens.length === 0) return "";
+  return createHash("sha1").update([...tokens].sort().join(" ")).digest("hex").slice(0, 16);
 }
 
 /**
