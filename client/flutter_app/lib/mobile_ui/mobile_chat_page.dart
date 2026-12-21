@@ -215,6 +215,40 @@ class _MobileChatPageState extends State<MobileChatPage> {
         setState(() => _canSend = now);
       }
     });
+    // 资料库空态示例指令 / 全屏看图「改图」的外部预填（2026-12-20）：
+    // 控制器上的两个一次性信号 → 写进输入框 / 待发图片，并立刻清空信号。
+    _controller.composerPrefill.addListener(_applyComposerPrefill);
+    _controller.composerAttachments.addListener(_applyComposerAttachments);
+  }
+
+  /// 外部预填文字 → 输入框（不覆盖用户正在输入的内容优先？这里是明确点击
+  /// 示例指令/改图触发，直接替换输入框并聚焦，用户可改后再发）。
+  void _applyComposerPrefill() {
+    if (!mounted) return;
+    final MobileChatController c = _controller;
+    final String text = c.composerPrefill.value;
+    if (text.isEmpty) return;
+    c.composerPrefill.value = "";
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _composerFocus.requestFocus();
+    setState(() => _canSend = _canSendNow());
+  }
+
+  /// 外部附带图片（改图带原图）→ 待发图片列表，上限与相册选图一致。
+  void _applyComposerAttachments() {
+    if (!mounted) return;
+    final MobileChatController c = _controller;
+    final List<VisionWireFrame> incoming = c.composerAttachments.value;
+    if (incoming.isEmpty) return;
+    c.composerAttachments.value = const <VisionWireFrame>[];
+    final int room = kAgentUserVisionMaxFrames - _pendingFrames.length;
+    if (room > 0) {
+      _pendingFrames.addAll(incoming.take(room));
+    }
+    setState(() => _canSend = _canSendNow());
   }
 
   bool _canSendNow() =>
@@ -225,8 +259,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     super.didUpdateWidget(oldWidget);
     // 根组件重建时若注入新的控制器(一般不会),做切换。
     if (widget.controller != null && widget.controller != _controller) {
+      _controller.composerPrefill.removeListener(_applyComposerPrefill);
+      _controller.composerAttachments.removeListener(_applyComposerAttachments);
       _controller.dispose();
       _controller = widget.controller!;
+      _controller.composerPrefill.addListener(_applyComposerPrefill);
+      _controller.composerAttachments.addListener(_applyComposerAttachments);
       _lastMessageCount = 0;
     }
     // 外部档案晚到（登录后才拉到名字）：补灌进 store，顶栏胶囊随之出现。
@@ -235,6 +273,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
 
   @override
   void dispose() {
+    _controller.composerPrefill.removeListener(_applyComposerPrefill);
+    _controller.composerAttachments.removeListener(_applyComposerAttachments);
     _input.dispose();
     _composerFocus.dispose();
     _scroll.dispose();
@@ -1137,7 +1177,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
       // 卡从信封块/正文标记原位读出，card.update 原地换卡同样实时生效。
       final List<AgentResultData> standaloneCards = _standaloneCardsOf(m);
       if (standaloneCards.isNotEmpty) {
-        final bool hasBubbleText = _assistantBubbleHasVisibleText(m);
+        // 想法卡（2026-12-20）：服务端 directText 仍是想法那句话（离线推送/老端回退用），
+        // 但手机上卡片本身就是载体——正文已在卡里，不再叠一条同文气泡。
+        final bool ideaCardCarriesBody = standaloneCards.every(
+          (AgentResultData c) => c.cardType == "idea_suggestion",
+        );
+        final bool hasBubbleText =
+            !ideaCardCarriesBody && _assistantBubbleHasVisibleText(m);
         final List<String> cardTypes = <String>[
           for (final AgentResultData c in standaloneCards) c.cardType,
         ];
@@ -2822,26 +2868,66 @@ class _ComposerCameraPainter extends CustomPainter {
       ..strokeCap = StrokeCap.round
       ..color = color;
 
-    final Rect body = Rect.fromLTWH(
-      size.width * 0.02,
-      size.height * 0.24,
-      size.width * 0.96,
-      size.height * 0.64,
-    );
-    // 顶部凸起（参考图里偏左，做成梯形肩部）
-    final Path bump = Path()
-      ..moveTo(size.width * 0.24, body.top)
-      ..lineTo(size.width * 0.30, size.height * 0.13)
-      ..lineTo(size.width * 0.50, size.height * 0.13)
-      ..lineTo(size.width * 0.55, body.top);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(body, Radius.circular(size.width * 0.18)),
-      stroke,
-    );
-    canvas.drawPath(bump, stroke);
+    final double w = size.width;
+    final double h = size.height;
+    final double cx = w / 2;
+
+    // 2026-12-21 用户两次反馈：①旧画法凸起只占 0.24~0.55w（中点 0.395w，
+    // 比机身轴心左偏 0.1w），看着「歪头」；②凸起两侧是两条斜直线，显得
+    // 「直上直下」、没有圆角。现在机身与凸起同轴（纵向 0.14h~0.86h 中心
+    // 正好 0.5h），且凸起两侧全部走圆角：与机身交接处一个小圆角（切向由
+    // 水平转竖直），再用三次贝塞尔收到顶边（切向由竖直转水平）——整条
+    // 轮廓没有直斜边，两侧都是圆角过渡。
+    final Rect body = Rect.fromLTRB(w * 0.05, h * 0.30, w * 0.95, h * 0.86);
+    final double r = w * 0.15;
+    final double humpTop = h * 0.14;
+    final double humpBaseHalf = w * 0.19;
+    final double humpTopHalf = w * 0.08;
+    final double humpR = w * 0.06;
+    // 交接圆角的出口（凸起侧壁起点）与肩部两个控制长度。
+    final double humpIn = humpBaseHalf - humpR;
+    final double shoulderDy = (body.top - humpR) - humpTop;
+    final double shoulderDx = humpIn - humpTopHalf;
+
+    // 机身与凸起画成一条闭合轮廓：凸起下方不会再多出一条横线。
+    final Path shell = Path()
+      ..moveTo(body.left + r, body.top)
+      // 左半：交接圆角 → 肩部曲线 → 顶边
+      ..lineTo(cx - humpBaseHalf, body.top)
+      ..quadraticBezierTo(cx - humpIn, body.top, cx - humpIn, body.top - humpR)
+      ..cubicTo(
+          cx - humpIn,
+          body.top - humpR - shoulderDy * 0.5,
+          cx - humpTopHalf - shoulderDx * 0.62,
+          humpTop,
+          cx - humpTopHalf,
+          humpTop)
+      ..lineTo(cx + humpTopHalf, humpTop)
+      // 右半：镜像的肩部曲线 → 交接圆角
+      ..cubicTo(
+          cx + humpTopHalf + shoulderDx * 0.62,
+          humpTop,
+          cx + humpIn,
+          body.top - humpR - shoulderDy * 0.5,
+          cx + humpIn,
+          body.top - humpR)
+      ..quadraticBezierTo(cx + humpIn, body.top, cx + humpBaseHalf, body.top)
+      ..lineTo(body.right - r, body.top)
+      ..arcToPoint(Offset(body.right, body.top + r), radius: Radius.circular(r))
+      ..lineTo(body.right, body.bottom - r)
+      ..arcToPoint(Offset(body.right - r, body.bottom),
+          radius: Radius.circular(r))
+      ..lineTo(body.left + r, body.bottom)
+      ..arcToPoint(Offset(body.left, body.bottom - r),
+          radius: Radius.circular(r))
+      ..lineTo(body.left, body.top + r)
+      ..arcToPoint(Offset(body.left + r, body.top), radius: Radius.circular(r))
+      ..close();
+
+    canvas.drawPath(shell, stroke);
     canvas.drawCircle(
       body.center,
-      size.width * 0.17,
+      w * 0.16,
       stroke,
     );
   }

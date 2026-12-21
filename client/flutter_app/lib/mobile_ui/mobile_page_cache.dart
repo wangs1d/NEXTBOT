@@ -40,9 +40,30 @@ class MobilePageCache {
     }();
   }
 
-  /// actorId 等业务字段可能带任意字符，收窄成安全文件名成分。
-  static String _safeKey(String key) =>
-      key.replaceAll(RegExp(r"[^A-Za-z0-9_.-]"), "_");
+  /// actorId 等业务字段可能带任意字符，编码成安全且单射的文件名成分。
+  ///
+  /// 不能简单把非 `[A-Za-z0-9_.-]` 一律替换成 `_`：不同账号可能撞到同一个
+  /// 文件名（如 `a+b@x.com` 与 `a_b@x.com` 都会变成 `a_b_x.com`），
+  /// stale-while-revalidate 时就会把上一账号的数据先上屏。按 UTF-8 字节做
+  /// 百分号编码，安全字符原样保留，不同 key 永远不会落到同一个缓存文件。
+  static String _safeKey(String key) {
+    final StringBuffer out = StringBuffer();
+    for (final int b in utf8.encode(key)) {
+      final bool safe = (b >= 0x30 && b <= 0x39) ||
+          (b >= 0x41 && b <= 0x5A) ||
+          (b >= 0x61 && b <= 0x7A) ||
+          b == 0x2E ||
+          b == 0x5F ||
+          b == 0x2D;
+      if (safe) {
+        out.writeCharCode(b);
+      } else {
+        out.write("%");
+        out.write(b.toRadixString(16).toUpperCase().padLeft(2, "0"));
+      }
+    }
+    return out.toString();
+  }
 
   /// 读缓存：先内存后磁盘。任何失败返回 null（调用方回退网络加载）。
   ///

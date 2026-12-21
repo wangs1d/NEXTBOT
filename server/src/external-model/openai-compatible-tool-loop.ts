@@ -269,7 +269,7 @@ const SUPPORT_PLUMBING_TOOLS = new Set<string>([OBS_RECALL_TOOL_NAME, "brain.rec
  */
 const VOICE_DELIVERY_TOOL_NAMES = new Set<string>(["voice_send_message"]);
 
-function isVoiceDeliveryToolName(name: string): boolean {
+export function isVoiceDeliveryToolName(name: string): boolean {
   return VOICE_DELIVERY_TOOL_NAMES.has(name.replace(/\./g, "_"));
 }
 

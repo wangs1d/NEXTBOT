@@ -51,7 +51,9 @@ import {
 import { shouldUsePhasedAsyncConversation } from "../../agent/interim-ack.js";
 import { StreamSegmenter, type StreamSegmentEmitMeta } from "../../agent/stream-segmenter.js";
 import { BubbleTracker } from "../../agent/bubble-tracker.js";
+import { canonicalAssistantBubbleId } from "../../services/assistant-message-id.js";
 import { composeDoneBubbles } from "../../agent/delivery-form.js";
+import { isVoiceDeliveryToolName } from "../../external-model/openai-compatible-tool-loop.js";
 import {
   UtteranceAssembler,
   type UtteranceSettlement,
@@ -578,18 +580,21 @@ export async function handleChatUserMessageEvent(
   // done 阶段写进 WAL，让重启/换设备后历史能按真实缩略图重建用户泡。
   // 与「喂给模型看图」完全解耦：落盘失败只记日志，绝不阻断本轮对话。
   // 2026-12-14：落盘用 originalVisionFrames（原图），模型上下文用降采样版本。
+  // 2026-12-20：用户实拍 / 相册选的照片也进资料库图片池（不再 libraryHidden），
+  // 带轮次标题与来源（camera / gallery），与 AI 生成图按同一轮次归到同一相册卡。
   let userImageUrls: string[] | undefined;
   const persistFrames = originalVisionFrames ?? visionFrames;
   if (persistFrames?.length && deps.imageGenerationService) {
     try {
       userImageUrls = [];
+      const userPhotoTitle = (data.text ?? "").trim().replace(/\s+/g, " ").slice(0, 40);
       for (const f of persistFrames) {
+        const photoSource = f.sourceKind === "device_camera" ? "camera" : "gallery";
         const url = await deps.imageGenerationService.saveImageBuffer(
           msgActor,
           Buffer.from(f.dataBase64, "base64"),
           msgActor,
-          { turnId: data.messageId },
-          { libraryHidden: true },
+          { turnId: data.messageId, source: photoSource, ...(userPhotoTitle ? { title: userPhotoTitle } : {}) },
         );
         userImageUrls.push(url);
       }
@@ -917,6 +922,40 @@ async function processBatchedMessage(
     );
   };
 
+  // 生成中过程预览（2026-12-20 协议分层）：chat.turn_progress 是否已外发。
+  // 过程预览是瞬态文本，不是消息——不分配 messageId/order、不落 WAL/历史；
+  // 工具调用开始（进入下一波）时整段作废并发 stream_reset 让客户端清掉预览。
+  let provisionalPreviewSent = false;
+  // 作废本轮已流出的过程预览与气泡账本（工具边界 / 语音兜底共用）。
+  // 只清消息通道的账本，不碰语音条/卡片等正式产物。
+  const dropProvisionalPreview = (reason: string): void => {
+    const dropped = bubbleTracker.snapshot.length;
+    if (!provisionalPreviewSent && dropped === 0) return;
+    bubbleTracker.reset();
+    for (const k of Array.from(bubbleOrders.keys())) {
+      if (k === assistantMessageId || k.startsWith(`${assistantMessageId}-`)) bubbleOrders.delete(k);
+    }
+    firstAssistantOrder = null;
+    firstAssistantChunkAt = null;
+    provisionalPreviewSent = false;
+    if (!isStale()) {
+      ctx.socket.send(
+        JSON.stringify({
+          type: ServerEventType.ChatStreamReset,
+          payload: {
+            sessionId: msgActor,
+            messageId: assistantMessageId,
+            traceId: batched.originalMessageId,
+            threadId,
+          },
+        }),
+      );
+    }
+    console.info(
+      `[chat] 工具边界作废过程预览（${reason}，${dropped} 块，trace=${batched.originalMessageId}）`,
+    );
+  };
+
   const sendAssistantChunk = (
     chunk: string,
     phase: "interim" | "stream" = "stream",
@@ -956,22 +995,25 @@ async function processBatchedMessage(
     if (firstAssistantOrder == null) firstAssistantOrder = blockOrder;
     // 流式文字块属可丢弃帧：弱网下缓冲堆积时跳过（done 帧带全文兜底），
     // 避免内核发送队列越堆越长把 RTT 拖到心跳超时（1006）。
+    // 生成中预览帧：瞬态、不携带块 id/order，客户端只在本轮临时生成位显示，
+    // 不建正式消息、不落本地库。正式消息由 done（bubbles/finalText）一次性
+    // 定稿落盘——工具调用前的过程话在工具边界作废后永远不会进入正式轨道。
+    provisionalPreviewSent = true;
     sendDroppable(
       ctx.socket,
-      buildChunkFrame({
-        sessionId: msgActor,
-        // messageId 即块 id：客户端按它新建/续写同一条消息。
-        messageId: blockId,
-        blockId,
-        index: bubbleTracker.snapshot.length - 1,
-        traceId: batched.originalMessageId,
-        threadId,
-        chunk: cleanedChunk,
-        sequence: chunkSeq,
-        phase,
-        kind: "text",
-        final: false,
-        order: blockOrder,
+      JSON.stringify({
+        type: ServerEventType.ChatTurnProgress,
+        payload: {
+          sessionId: msgActor,
+          messageId: assistantMessageId,
+          traceId: batched.originalMessageId,
+          threadId,
+          chunk: cleanedChunk,
+          sequence: chunkSeq,
+          phase,
+          kind: "text",
+          final: false,
+        },
       }),
     );
   };
@@ -1381,6 +1423,12 @@ async function processBatchedMessage(
   const executedVideoToolResults: Array<ExecutedToolReceipt> = [];
   // 执行失败的工具名：只作效果记账（空态卡已退役 2026-11-06，失败说明由正文承担）
   const executedFailedToolNames: string[] = [];
+  // 语音投递轮判定（2026-12-20）：本轮成功执行的工具里只有 voice.send_message、
+  // 且最终没有正文 → 这一轮的唯一回复就是语音条。模型在 tool_calls 波里先流出的
+  // 「垫话」（如「大哥，这段话我给你读一遍。」）不走语音条语义，done 前要整轮撤回：
+  // 否则它会以更早的 order 留在实时界面和 WAL 里，重启后还排在语音条前面。
+  let voiceDeliveryToolOkCount = 0;
+  let otherToolOkCount = 0;
   // 行程规划工具（tool-loop 路径）：LLM 末轮通常只输出正文不带工具声明，
   // reply.toolName/toolResult 均为空 → attachTravelItineraryCard 拿不到原始
   // 结果、行程卡永远附不上（右侧面板不自动展开）。这里从 onExternalToolExecuted
@@ -1528,9 +1576,16 @@ async function processBatchedMessage(
         // 发言模型：首个工具开始执行 = 过程话阶段截止，此后产出均为结论。
         // 先等分段器把已喂入的过程话发完（分发是异步串行的，不设屏障会与仍在
         // 链上的过程话乱序 → 过程话被误判为结论、塌缩裁决失效）。
+        // 调工具前已经流出的文字都是过程预览（如「我给你读一遍」），不是本轮
+        // 正式回复：工具边界处把预览从消息轨道整段作废，最终回答从干净账本
+        // 重新流式/定稿；发 stream_reset 让客户端清掉临时预览。
         void streamSegmenter
           .awaitPending()
-          .then(() => utterance.noteToolStart(info.toolName))
+          .then(() => {
+            streamSegmenter.resetForToolBoundary();
+            dropProvisionalPreview(`tool:${info.toolName}`);
+            utterance.noteToolStart(info.toolName);
+          })
           .catch(() => utterance.noteToolStart(info.toolName));
         // 方案1：不再需要 markToolBoundary——分段器只在最终文本一次性喂入时才裁决，
         // 工具边界不会再产生垫词碎片。
@@ -1553,6 +1608,10 @@ async function processBatchedMessage(
         // 复合工具语义归一：下游媒体卡/搜索卡/状态/效果表全部按真实执行器名匹配
         // （web_search + action=images → search_images）；非复合工具原样。
         const effectiveTool = info.effectiveTool ?? info.toolName;
+        if (info.ok) {
+          if (isVoiceDeliveryToolName(info.toolName)) voiceDeliveryToolOkCount += 1;
+          else otherToolOkCount += 1;
+        }
         // 发言模型：登记工具名（直跑路径可能只有完成回调、没有 start 回调）
         utterance.noteToolExecuted(info.toolName);
         wireToolExecuted(
@@ -1880,6 +1939,11 @@ async function processBatchedMessage(
             clientLocation: batched.clientLocation,
           });
       if (isStale()) return;
+      // 直跑路径（不经 onExternalToolExecuted）同样计入语音投递轮判定。
+      if (toolResult.ok) {
+        if (isVoiceDeliveryToolName(reply.toolName)) voiceDeliveryToolOkCount += 1;
+        else otherToolOkCount += 1;
+      }
       ctx.socket.send(
         JSON.stringify({
           type: ServerEventType.ToolResult,
@@ -2640,7 +2704,21 @@ async function processBatchedMessage(
     //     → 追加**一个整泡**承载它，过程话泡保留。
     // 成稿直出轮（2026-12-18）：模型若仍无视提示词流出了复述泡，先撤回已落屏块，
     // done 按单条成稿正文收口——绝不出现「复述一版 + 成稿一版」两条行程。
-    if (aiSearchReplyForced && bubbleTracker.hasBubbles) {
+    //
+    // 语音投递轮（2026-12-20）：本轮唯一回复是语音条（成功执行的工具只有
+    // voice.send_message、无正文/无卡）。模型在 tool_calls 波里先流出的垫话
+    // （如「大哥，这段话我给你读一遍。」）属于语音条的口播垫话，不是文字回复：
+    // 它带着更早的 order 落进界面和 WAL，实时会突然插到语音条前面、重启后还
+    // 会排在语音条前并和分泡 id 对不上重复渲染一遍。done 前整轮撤回，与主流 IM
+    // 一致：语音轮只呈现语音条。
+    const voiceDeliveryOnlyTurn =
+      voiceDeliveryToolOkCount > 0 &&
+      otherToolOkCount === 0 &&
+      finalText.trim().length === 0 &&
+      mediaCards.length === 0 &&
+      pushedCards.length === 0 &&
+      !summaryCard;
+    if ((aiSearchReplyForced || voiceDeliveryOnlyTurn) && bubbleTracker.hasBubbles) {
       if (!isStale()) {
         ctx.socket.send(
           JSON.stringify({
@@ -2654,6 +2732,14 @@ async function processBatchedMessage(
           }),
         );
       }
+      if (voiceDeliveryOnlyTurn) {
+        console.info(
+          `[chat] 语音投递轮撤回垫话泡 ${bubbleTracker.snapshot.length} 个（trace=${batched.originalMessageId}）`,
+        );
+        // 垫话不是本轮回复：时间线 key 也不应早于语音条写进 WAL。
+        firstAssistantOrder = null;
+        firstAssistantChunkAt = null;
+      }
       streamRetracted = true;
       bubbleTracker.reset();
     }
@@ -2661,7 +2747,8 @@ async function processBatchedMessage(
     const doneBubbles = composeDoneBubbles({
       streamed: streamedBubbles,
       finalText,
-      extraBubbleId: `${assistantMessageId}-bf`,
+      // 追加泡沿用统一序列：第 1 泡=基础 id，后续 -b2/-b3…（不再有 -bf 别名）
+      extraBubbleId: canonicalAssistantBubbleId(assistantMessageId, streamedBubbles.length),
     }).map((bubble) => {
       let order = bubbleOrders.get(bubble.id);
       if (order == null) {
@@ -2742,6 +2829,10 @@ async function processBatchedMessage(
         order: replyOrder,
         ...(bubbleLaneLive ? { bubbles: doneBubbles } : {}),
         extra: {
+          // 协议分层标记（2026-12-20）：本轮流式内容全部是生成中预览
+          // （chat.turn_progress），done 才是唯一正式正文；旧服务端不带此字段，
+          // 客户端据此区分「占位泡里的预览文字」与「最终消息正文」。
+          progressPreview: true,
           // 发言模型观测字段（2026-10-09）：本轮唯一发言的 id 与结算结果。
           utterance: {
             id: utteranceSettlement.utteranceId,

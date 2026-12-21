@@ -124,13 +124,13 @@ class AgentArchiveApi {
 
       final List<AgentArchiveGroup> groups = <AgentArchiveGroup>[];
 
-      final Map<String, dynamic>? doc =
-          json["doc"] as Map<String, dynamic>?;
+      final Map<String, dynamic>? doc = json["doc"] as Map<String, dynamic>?;
       final List<dynamic> sections =
           (doc?["sections"] as List<dynamic>?) ?? <dynamic>[];
       for (int si = 0; si < sections.length; si++) {
         final Map<String, dynamic> s = sections[si] as Map<String, dynamic>;
-        final List<dynamic> lines = (s["lines"] as List<dynamic>?) ?? <dynamic>[];
+        final List<dynamic> lines =
+            (s["lines"] as List<dynamic>?) ?? <dynamic>[];
         final List<AgentArchiveEntry> entries = <AgentArchiveEntry>[];
         for (int li = 0; li < lines.length; li++) {
           final String text = _fillName(lines[li]?.toString() ?? "", agentName);
@@ -197,6 +197,13 @@ class AgentArchiveApi {
     });
   }
 
+  /// 删掉一条处事层默契（人设文档里删掉一行）。
+  Future<bool> deleteSoul({required String key}) async {
+    return _postOk("/api/agent-archive/soul/delete", <String, dynamic>{
+      "key": key,
+    });
+  }
+
   String _fillName(String text, String agentName) {
     final String name = agentName.trim();
     if (name.isEmpty) return text;
@@ -237,8 +244,7 @@ class AgentArchiveApi {
     for (final AgentArchiveEntry e in all) {
       final String clean = _cleanMemoryText(e.text);
       if (clean.isEmpty) continue;
-      final String norm =
-          clean.toLowerCase().replaceAll(RegExp(r"\s+"), "");
+      final String norm = clean.toLowerCase().replaceAll(RegExp(r"\s+"), "");
       if (!seen.add(norm)) continue;
       unique.add(AgentArchiveEntry(
         id: e.id,
@@ -297,14 +303,19 @@ class AgentArchiveApi {
       if (json["ok"] != true) return const <AgentArchiveEntry>[];
       final List<dynamic> raw =
           (json["items"] as List<dynamic>?) ?? <dynamic>[];
-      return raw.whereType<Map<String, dynamic>>().map((Map<String, dynamic> m) {
-        final String stamp = (m["updatedAt"] ?? m["createdAt"] ?? "").toString();
-        return AgentArchiveEntry(
-          id: m["id"]?.toString() ?? "",
-          text: m["content"]?.toString() ?? "",
-          meta: stamp,
-        );
-      }).where((AgentArchiveEntry e) => e.id.isNotEmpty && e.text.isNotEmpty).toList();
+      return raw
+          .whereType<Map<String, dynamic>>()
+          .map((Map<String, dynamic> m) {
+            final String stamp =
+                (m["updatedAt"] ?? m["createdAt"] ?? "").toString();
+            return AgentArchiveEntry(
+              id: m["id"]?.toString() ?? "",
+              text: m["content"]?.toString() ?? "",
+              meta: stamp,
+            );
+          })
+          .where((AgentArchiveEntry e) => e.id.isNotEmpty && e.text.isNotEmpty)
+          .toList();
     } catch (_) {
       return const <AgentArchiveEntry>[];
     }

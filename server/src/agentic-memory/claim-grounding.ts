@@ -1,6 +1,6 @@
 import { contentRevision, makeEvidence, type ClaimMetadata, type EvidenceSource } from "./claim-metadata.js";
 import { matchProfileQuestionFields, profileFieldWritePattern } from "./profile-field-registry.js";
-import type { UnifiedExtraction, UnifiedFact } from "./unified-extractor.js";
+import type { UnifiedExtraction, UnifiedFact, UnifiedProfileOp } from "./unified-extractor.js";
 
 export interface GroundableClaim {
   evidenceQuote?: string;
@@ -84,6 +84,38 @@ function coreClaimValue(value: string): string {
   return head || noParen || value.trim();
 }
 
+/**
+ * 画像行「字段：值」前缀识别 + 自由 section 的默认字段补全（2026-12-20）。
+ *
+ * live 评估第二轮：模型仍会把偏好/沟通条目写成无前缀整句（「特别喜欢吃辣」
+ * 「回答我简短点，先给结论」），而 factSupported 用整句当字段名去匹配关系
+ * 词/整句字面，多分句时必然失败 → 合法偏好被静默丢进待确认。提示词已收紧为
+ * 硬契约；这里再兜一层确定性容错：interest / communication / note 缺前缀时
+ * 按 section 补默认字段（忌口/喜好/沟通偏好/备注）并补回行首，basic / location
+ * 保持严格（档案字段必须有明确字段名）。
+ */
+const PROFILE_LINE_PREFIX_RE = /^([^：:，。；,.;]{1,12})[：:]\s*(.+)$/;
+const AVERSION_LINE_RE = /^(?:我)?(?:不吃|不喝|吃不了|喝不了|忌口|对.{1,10}过敏|不能吃|不能喝)/;
+const TABOO_LINE_RE = /^(?:以后)?(?:别|不要|不用|少|别提|别说|不想听)/;
+const SECTION_DEFAULT_FIELD: Partial<Record<string, { label: string; alt?: { label: string; re: RegExp } }>> = {
+  interest: { label: "喜好", alt: { label: "忌口", re: AVERSION_LINE_RE } },
+  communication: { label: "沟通偏好", alt: { label: "禁忌话题", re: TABOO_LINE_RE } },
+  note: { label: "备注" },
+};
+
+function normalizeProfileLine(
+  line: string,
+  section: string,
+): { field: string; line: string } {
+  const trimmed = (line ?? "").trim();
+  const prefixed = PROFILE_LINE_PREFIX_RE.exec(trimmed);
+  if (prefixed) return { field: prefixed[1]!.trim(), line: trimmed };
+  const fallback = SECTION_DEFAULT_FIELD[section];
+  if (!fallback || !trimmed) return { field: trimmed.split(/[：:]/)[0]?.trim() ?? "", line: trimmed };
+  const label = fallback.alt && fallback.alt.re.test(trimmed) ? fallback.alt.label : fallback.label;
+  return { field: label, line: `${label}：${trimmed}` };
+}
+
 function userSentences(source: EvidenceSource): string[] {
   if (source.role && source.role !== "user") return [];
   // Mixed transcripts must have explicit speaker boundaries. Assistant lines never count.
@@ -160,6 +192,10 @@ export function factSupported(fact: UnifiedFact, metadata: ClaimMetadata): boole
   // A third party's name/address must not become the user's identity.
   if (!/我|本人|叫我|称呼我|喊我|user\s*[:：]|用户\s*[:：]/i.test(quote)) return false;
   if (/我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|老婆|老公|媳妇|丈夫|妻子|女朋友|男朋友|儿子|女儿|孩子|娃|家人|室友|闺蜜|发小|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(before) && !/而我|但我|至于我/.test(before)) return false;
+  // 2026-12-20 live：关系人称落在「值」的开头时，before 只剩一个「我」，旧守卫漏放
+  // （「备注：老公住在杭州，做程序员」被当成用户自己的备注自动提交）。分句级再拦：
+  // 分句主语就是他人关系（我老公…/我朋友…/我家人…）→ 不是用户自述。
+  if (/^(?:我|本人)?(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|老婆|老公|媳妇|丈夫|妻子|女朋友|男朋友|儿子|女儿|孩子|娃|家人|室友|闺蜜|发小|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(clause.trim()) && !/^(?:而我|但我|至于我)/.test(clause.trim())) return false;
   return true;
 }
 /** Ground each product independently: narrative rejection must not swallow corrections. */
@@ -219,21 +255,28 @@ export function groundUnifiedExtraction(
     return [{ ...item, note, metadata }];
   });
   const profileOps = extraction.profileOps?.flatMap((op) => {
-    const rawValue = (op.line || op.match || "").replace(/^[^：:]+[：:]/, "");
+    // DELETE 的 line 可能为空：只按 match 定位，不能做前缀补全。
+    const resolved = op.op === "DELETE"
+      ? { field: (op.line || "").split(/[：:]/)[0]?.trim() ?? "", line: op.line }
+      : normalizeProfileLine(op.line, op.section);
+    const effectiveOp = resolved.line === op.line ? op : { ...op, line: resolved.line };
+    const rawValue = (effectiveOp.line || effectiveOp.match || "").replace(/^[^：:]+[：:]/, "");
     // 模型常给值补括号注释（「年龄：30岁（2026年）」）：字面比对前剥掉括号内容，
     // 否则「今年30岁」这种原话永远匹配不上，op 会被静默丢弃（2026-12-19 实测）。
     // 只剥括号，不改值本身；下面 factSupported 仍要求原话真的含这个值。
     const value = coreClaimValue(rawValue);
-    const metadata = groundClaim(op, op.line, sources, value);
+    const metadata = groundClaim(effectiveOp, effectiveOp.line, sources, value);
     // A quote is necessary; arbitrary rewrites still need semantic verification.
     if (metadata.verification !== "grounded") return [];
-    if (op.op !== "DELETE" && !factSupported({ field: op.line.split(/[：:]/)[0]!, value, temporal: "current" } as UnifiedFact, metadata)) {
-      pending.push({ topic: op.line.split(/[：:]/)[0]!.slice(0, 24), note: op.line, kind: "other", metadata: { ...metadata, verification: "needs_review", epistemicStatus: "unverified" } });
+    // 删除/忘掉指令本身不是画像内容：「别记我住在哪了」不能被落成一条「备注：别记…」。
+    if (op.op !== "DELETE" && /删掉|删除|忘掉|忘记|别记|不要记|清除/.test(metadata.evidence[0]!.quote)) return [];
+    if (op.op !== "DELETE" && !factSupported({ field: resolved.field, value, temporal: "current" } as UnifiedFact, metadata)) {
+      pending.push({ topic: (resolved.field || effectiveOp.line.split(/[：:]/)[0] || "").slice(0, 24), note: effectiveOp.line, kind: "other", metadata: { ...metadata, verification: "needs_review", epistemicStatus: "unverified" } });
       return [];
     }
     if (op.op === "DELETE" && !/删除|删掉|忘记|不再|不是|纠正|改成|别再/.test(metadata.evidence[0]!.quote)) return [];
     if (op.op !== "DELETE" && !normalized(metadata.evidence[0]!.quote).includes(normalized(value))) return [];
-    return [{ ...op, metadata }];
+    return [{ ...effectiveOp, metadata }];
   });
   const corrections = extraction.corrections.flatMap((item) => {
     const metadata = groundClaim(item, item.newClaim, sources, item.newClaim);
@@ -259,6 +302,28 @@ export function groundUnifiedExtraction(
   const forget = extraction.forget.filter((field) => sources.some((source) => userSentences(source).some((quote) =>
     /忘掉|忘记|别记|不要记|删除|清除/.test(quote) && !NON_ASSERTION.test(quote) &&
     (quote.includes(field) || matchProfileQuestionFields(quote).includes(field) || field === "居住地" && /家在哪|住哪|住址/.test(quote)))));
+  // 2026-12-20 live：用户明确「别记我住在哪了，删掉居住地」时，模型只填 forget:["居住地"]
+  // 而漏了 DELETE 画像操作 → 结构化事实删了、画像投影行还留着。这里按 forget 字段确定性
+  // 补一条 DELETE op（同一句里必须有删/忘指令），保证删除同步影响画像投影。
+  const FORGET_SECTION_RULES: Array<[RegExp, UnifiedProfileOp["section"]]> = [
+    [/居住地|城市|住址|位置|老家/, "location"],
+    [/姓名|称呼|年龄|职业|公司|学历|技术栈|生日/, "basic"],
+    [/喜好|忌口|爱好|习惯|兴趣|过敏/, "interest"],
+    [/沟通|禁忌话题/, "communication"],
+  ];
+  const derivedForgetOps: UnifiedProfileOp[] = forget.flatMap((field) => {
+    const name = String(field ?? "").trim();
+    if (!name) return [];
+    const already = (profileOps ?? []).some((op) => op.op === "DELETE" && `${op.line}${op.match ?? ""}`.includes(name));
+    if (already) return [];
+    const metadata = groundClaim({ evidenceQuote: undefined }, name, sources, name);
+    if (metadata.verification !== "grounded") return [];
+    const quote = metadata.evidence[0]?.quote ?? "";
+    if (!/删除|删掉|忘记|忘掉|不再|别记|别再|清除|不要记/.test(quote)) return [];
+    const section = FORGET_SECTION_RULES.find(([re]) => re.test(name))?.[1] ?? "note";
+    return [{ op: "DELETE" as const, section, line: name, match: name, evidenceQuote: quote, metadata }];
+  });
+  const mergedProfileOps = derivedForgetOps.length > 0 ? [...(profileOps ?? []), ...derivedForgetOps] : profileOps;
   const anchors = [
     ...extraction.facts.map((item) => ({ text: item.value, metadata: groundClaim(item, item.value, sources, item.value) })),
     ...understandings.map((item) => ({ text: item.topic, metadata: item.metadata! })),
@@ -282,6 +347,6 @@ export function groundUnifiedExtraction(
     const text = claim ? `${label}${claim}（原话：“${quote}”）` : `${label}用户原话：“${quote}”`;
     return [{ text, ...(claim ? { claim } : {}), metadata: claim ? { ...metadata, epistemicStatus: "inferred" as const } : metadata }];
   });
-  return { ...extraction, groundingApplied: true, facts, understandings: [...understandings, ...pending], profileOps, corrections, referents, followUps, forget,
+  return { ...extraction, groundingApplied: true, facts, understandings: [...understandings, ...pending], profileOps: mergedProfileOps, corrections, referents, followUps, forget,
     memories: [...new Set(memoryEvidence.map((item) => item.text))], memoryEvidence };
 }

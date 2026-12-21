@@ -36,6 +36,7 @@ import "../core/services/ws_event_router.dart";
 import "../core/utils/agent_activity_label.dart";
 import "../core/utils/agent_result_parser.dart";
 import "../core/utils/assistant_text_sanitizer.dart";
+import "../core/utils/chat_local_history_heal.dart";
 import "../core/utils/server_history_parser.dart";
 import "../core/utils/server_history_sync.dart";
 import "../core/vision/vision_wire_frame.dart";
@@ -45,15 +46,26 @@ import "../features/chat/render_envelope_dispatcher.dart"
 import "../features/chat/travel_plan_launcher.dart";
 import "../features/chat/travel_plan_archive.dart";
 
-// ===== 真·分绿泡（2026-09-28）：气泡拆分消息 id 工具（与桌面端 main.dart 同构）=====
-final RegExp _bubbleIdPattern = RegExp(r"^assistant-(.+)-b(\d+)$");
+// ===== 消息 ID 统一（2026-12-20，与桌面端 main.dart / 服务端同口径）=====
+// 每条助手消息只有一个持久化 id：
+//   - 本轮第 1 条 → `assistant-<用户消息id>`（规范基础 id）
+//   - 本轮第 N 条 → `assistant-<用户消息id>-b<N>`（N≥2，旧 -b1 别名不再生成）
+final RegExp _bubbleIdPattern = RegExp(r"^assistant-(.+?)(?:-b(\d+))?$");
 
-/// 是否为分泡消息 id（`assistant-<traceId>-bN`，服务端 BubbleTracker 分配）。
-bool _isBubbleId(String messageId) => _bubbleIdPattern.hasMatch(messageId);
+/// 是否为（规范）助手消息 id。
+bool _isBubbleId(String messageId) {
+  if (messageId == "assistant-streaming" || messageId == "assistant-final") {
+    return false;
+  }
+  final RegExpMatch? m = _bubbleIdPattern.firstMatch(messageId);
+  if (m == null) return false;
+  final String trace = m.group(1) ?? "";
+  return trace.isNotEmpty && !trace.startsWith("interim-");
+}
 
-/// 从分泡消息 id 提取轮次 traceId；非分泡 id 返回 null。
+/// 从助手消息 id 提取轮次 traceId；非助手 id 返回 null。
 String? _bubbleTraceOf(String messageId) =>
-    _bubbleIdPattern.firstMatch(messageId)?.group(1);
+    _isBubbleId(messageId) ? _bubbleIdPattern.firstMatch(messageId)?.group(1) : null;
 
 /// 分泡揭示队列条目（2026-11-10）：泡完成才整泡落屏的排队单元。
 class _PendingBubbleReveal {
@@ -142,6 +154,27 @@ class MobileChatController extends ChangeNotifier {
   /// 让本该纯内存的单测成片失败。
   static bool get _isFlutterTest =>
       !kIsWeb && Platform.environment["FLUTTER_TEST"] == "true";
+
+  /// 外部入口（资料库空态示例指令 / 全屏看图「改图」）往对话输入区预填：
+  /// 主壳只写这两个 notifier，[MobileChatPage] 监听后搬进输入框与待发图片
+  /// 列表并立即清空（一次性信号）。不直接调 send()，发出与否仍由用户点发送。
+  final ValueNotifier<String> composerPrefill = ValueNotifier<String>("");
+  final ValueNotifier<List<VisionWireFrame>> composerAttachments =
+      ValueNotifier<List<VisionWireFrame>>(const <VisionWireFrame>[]);
+
+  /// 预填输入框文字（空串 = 忽略）。
+  void prefillComposer(String text) {
+    if (text.isEmpty) return;
+    composerPrefill.value = text;
+  }
+
+  /// 往输入区附带一张待发图（走与相册选图同一条 VisionWireFrame 通道）。
+  void attachToComposer(VisionWireFrame frame) {
+    composerAttachments.value = <VisionWireFrame>[
+      ...composerAttachments.value,
+      frame,
+    ];
+  }
 
   MobileChatController({
     String? wsBaseUrl,
@@ -244,6 +277,11 @@ class MobileChatController extends ChangeNotifier {
   /// 本机已应用过的「清空历史」时间点（按 actor 隔离）。
   String get _walClearedAtPrefKey =>
       historyClearedAtPrefKey(ApiConfig.effectiveActorId);
+
+  /// 一次性本地历史自愈版本（2026-12-20）：新版本首次启动把主会话游标清零
+  /// 走一次全量对账，让服务端已撤回的旧垫话泡/本地存量重复按权威历史清掉。
+  static const String _historyHealVersionPrefKey = "chat_history_heal_version";
+  static const int _historyHealVersion = 2;
 
   /// 本地历史是否已加载完（2026-11-24「每次进 App 同一张卡重复弹」根修）。
   ///
@@ -780,7 +818,9 @@ class MobileChatController extends ChangeNotifier {
     if (_sessionMessages[key]?.isNotEmpty ?? false) return;
     if (!_sidePrefetching.add(key)) return;
     try {
-      final List<ChatMessage> visible = (await _store.listMessages(key))
+      final List<ChatMessage> visible = (await _healLocalMessagesOnLoad(
+        await _store.listMessages(key),
+      ))
           .where((ChatMessage m) =>
               m.role != "assistant" ||
               stripRecapEchoBlocks(m.text).trim().isNotEmpty)
@@ -1164,8 +1204,9 @@ class MobileChatController extends ChangeNotifier {
       } catch (_) {
         // 会话头写失败不影响消息恢复
       }
-      final List<ChatMessage> loaded =
-          await _store.listMessages(ApiConfig.effectiveActorId);
+      final List<ChatMessage> loaded = await _healLocalMessagesOnLoad(
+        await _store.listMessages(ApiConfig.effectiveActorId),
+      );
       // recap 回显过滤（2026-10-12）：本地库已落盘的「摘要整块复述」气泡在加载层
       // 剔除（非破坏性——store 数据不动，仅不再显示）。与服务端 isRecapEchoText 同判据。
       final List<ChatMessage> visible = loaded
@@ -1264,6 +1305,35 @@ class MobileChatController extends ChangeNotifier {
     return false;
   }
 
+  /// 本地历史读盘自愈 + ID 统一（2026-12-20）：
+  /// 旧基础 id / -b1 / -bf / -hist-N 等别名归并去重，并按时间线重排为该轮
+  /// 唯一的规范 id（首泡=assistant-<uid>，后续=-b2/-b3…）；旧 id 同步删库。
+  Future<List<ChatMessage>> _healLocalMessagesOnLoad(
+    List<ChatMessage> loaded,
+  ) async {
+    final ({
+      List<ChatMessage> kept,
+      List<String> removedIds,
+      List<ChatMessage> rewrites,
+    }) healed = healDuplicateAssistantVariants(loaded);
+    for (final String id in healed.removedIds) {
+      try {
+        await _store.deleteMessage(id);
+        debugPrint("[MobileChatController] 本地历史自愈清理旧/重复 id: $id");
+      } catch (e) {
+        debugPrint("[MobileChatController] 清理旧/重复 id 失败($id): $e");
+      }
+    }
+    for (final ChatMessage m in healed.rewrites) {
+      try {
+        await _store.saveMessage(m);
+      } catch (e) {
+        debugPrint("[MobileChatController] 规范 id 回写失败(${m.messageId}): $e");
+      }
+    }
+    return healed.kept;
+  }
+
   /// 当前会话历史加载（本地 store → 服务端线程回填）；已加载过的线程直接跳过。
   Future<void> _loadSessionHistory(String key) async {
     final List<ChatMessage> bucket = _sessionMessages.putIfAbsent(
@@ -1272,7 +1342,8 @@ class MobileChatController extends ChangeNotifier {
     );
     if (bucket.isEmpty) {
       try {
-        final List<ChatMessage> loaded = await _store.listMessages(key);
+        final List<ChatMessage> loaded =
+            await _healLocalMessagesOnLoad(await _store.listMessages(key));
         final List<ChatMessage> visible = loaded
             .where((m) =>
                 m.role != "assistant" ||
@@ -1596,6 +1667,19 @@ class MobileChatController extends ChangeNotifier {
       // 服务端序号，回前台/点通知只拉序号更大的轮次；无游标（冷启动/换设备/
       // 清数据）才全量。序号由服务端在落库时分配、严格递增，所以增量不依赖
       // 内容时间戳，也不需要重叠窗口；重复仍由合并层按 messageId/原文去重。
+      // 一次性历史自愈重拉（2026-12-20）：旧版 App 可能已把游标推过被清理
+      // 轮次的 updatedSeq，增量永远拉不到那轮，服务端撤回的垫话/本地重复就
+      // 清不掉。新版本首次启动把主会话游标清零走一次冷启动全量对账。
+      if (isMain) {
+        final int healedVersion = readHistorySeqCursor(
+                await _store.getPreference(_historyHealVersionPrefKey)) ??
+            0;
+        if (healedVersion < _historyHealVersion) {
+          await _store.savePreference(cursorPrefKey, 0);
+          await _store.savePreference(
+              _historyHealVersionPrefKey, _historyHealVersion);
+        }
+      }
       int? afterSeq =
           readHistorySeqCursor(await _store.getPreference(cursorPrefKey));
       final bool coldStart = afterSeq == null;
@@ -2062,10 +2146,24 @@ class MobileChatController extends ChangeNotifier {
       return target.sublist(start, end);
     }
 
+    // 分泡 id 与单泡基础 id 等价：`assistant-<mid>-bN` ↔ `assistant-<mid>`。
+    // 旧版历史回填把单泡存成基础 id，新版实时/回填均为 `-bN`，两侧互认防重复。
+    final RegExp bubbleSuffixRe = RegExp(r"(?:-b\d+|-bf|-hist-\d+)$");
+    bool assistantIdMatchesLocal(String id) {
+      if (id.isEmpty) return false;
+      if (localAssistantIds.contains(id)) return true;
+      final String base = id.replaceFirst(bubbleSuffixRe, "");
+      if (base != id && localAssistantIds.contains(base)) return true;
+      for (final String lid in localAssistantIds) {
+        if (lid.replaceFirst(bubbleSuffixRe, "") == id) return true;
+      }
+      return false;
+    }
+
     bool assistantKnown(ChatMessage m, {ChatMessage? anchor}) {
       final String text = m.text.trim();
       // 透传写穿已用服务端 messageId 落过同一条：历史回填不再插双份。
-      if (m.messageId.isNotEmpty && localAssistantIds.contains(m.messageId))
+      if (m.messageId.isNotEmpty && assistantIdMatchesLocal(m.messageId))
         return true;
       // 纯媒体卡轮正文为空：不能按文本判重（所有空正文都会被看成同一条），
       // 是否重复交给上面的轮锚 / messageId 判定。
@@ -2454,6 +2552,62 @@ class MobileChatController extends ChangeNotifier {
 
     bool mutated = false;
     int insertedCount = 0;
+    // 助手消息 id → 所属轮的用户锚 id：`assistant-<uid>` / `assistant-<uid>-bN`。
+    // 服务端每个 raw item 各自成组，助手独立成行（分泡/语音轮垫话/主动消息）时
+    // turn 里没有 user 锚；从消息 id 反推用户锚，才能在本地定位到同一轮做去重。
+    // 旧实现把助手自己当锚传给 assistantKnown，localTurnOf 找「同 id 的用户消息」
+    // 永远落空 → 去重范围变空集 → 重启后同一句话多渲染一遍（2026-12-20 根修）。
+    String userAnchorIdOfAssistant(String assistantId) {
+      if (!assistantId.startsWith("assistant-")) return "";
+      return assistantId
+          .substring("assistant-".length)
+          .replaceFirst(RegExp(r"(?:-b(f|\d+)|-hist-\d+)$"), "");
+    }
+
+    // 服务端已撤回的泡不在本地留残影（2026-12-20）：本批历史带了某个用户锚
+    // uid 的权威记录，但该锚下没有任何助手成品（`assistant-<uid>` / `-bN`）——
+    // 说明该轮服务端只有语音条等无正文回复（语音投递轮已在 done 前 stream_reset
+    // 撤回垫话）。本地若还留着当时直播落盘的 `assistant-<uid>-bN` 垫话泡，一并
+    // 清掉（对齐主流 IM：服务端撤回，历史拉回后各端都不再有这条）。
+    final Set<String> authoritativeUserAnchors = <String>{};
+    final Set<String> anchorsWithServerAssistant = <String>{};
+    for (final ChatMessage m in incoming) {
+      if (m.role == "user" && m.messageId.isNotEmpty) {
+        authoritativeUserAnchors.add(m.messageId);
+      } else if (m.role == "assistant") {
+        final String uid = userAnchorIdOfAssistant(m.messageId);
+        if (uid.isNotEmpty) anchorsWithServerAssistant.add(uid);
+      }
+    }
+    final List<ChatMessage> staleRetracted = <ChatMessage>[];
+    final String activeStreamId = _turnOf(key).streamingMessageId ?? "";
+    for (final ChatMessage m in target) {
+      if (m.role != "assistant" || m.text.trim().isEmpty) continue;
+      // 正在流式生成的泡（含本轮占位泡）不是「已撤回」：本轮回复还没落 WAL，
+      // 历史自然看不到 assistant，不能把它清掉。
+      if (m.streaming) continue;
+      final String uid = userAnchorIdOfAssistant(m.messageId);
+      if (uid.isEmpty) continue;
+      if (activeStreamId.isNotEmpty &&
+          userAnchorIdOfAssistant(activeStreamId) == uid) {
+        continue;
+      }
+      if (!authoritativeUserAnchors.contains(uid)) continue;
+      if (anchorsWithServerAssistant.contains(uid)) continue;
+      staleRetracted.add(m);
+    }
+    if (staleRetracted.isNotEmpty) {
+      for (final ChatMessage m in staleRetracted) {
+        target.removeWhere((x) => x.messageId == m.messageId);
+        localAssistantIds.remove(m.messageId);
+        localAssistants.removeWhere((x) => x.messageId == m.messageId);
+        unawaited(_store.deleteMessage(m.messageId).catchError((Object e) {
+          debugPrint("[MobileChatController] 清理服务端已撤回泡失败: $e");
+        }));
+      }
+      mutated = true;
+    }
+
     for (final List<ChatMessage> turn in turns) {
       if (turnExistsLocally(turn)) {
         if (repairTurnCards(turn)) mutated = true;
@@ -2461,8 +2615,23 @@ class MobileChatController extends ChangeNotifier {
         if (repairTurnUserImages(turn)) mutated = true;
         continue;
       }
+      final ChatMessage? turnAnchor =
+          turn.first.role == "user" ? turn.first : null;
       for (final ChatMessage m in turn) {
-        if (m.role == "assistant" && assistantKnown(m, anchor: turn.first)) {
+        ChatMessage? anchor = turnAnchor;
+        if (anchor == null && m.role == "assistant") {
+          final String uid = userAnchorIdOfAssistant(m.messageId);
+          if (uid.isNotEmpty && localUserIds.contains(uid)) {
+            anchor = ChatMessage(
+              messageId: uid,
+              sessionId: key,
+              role: "user",
+              text: "",
+              timestamp: m.timestamp,
+            );
+          }
+        }
+        if (m.role == "assistant" && assistantKnown(m, anchor: anchor)) {
           if (syncAssistantTimelineFromHistory(m)) mutated = true;
           if (repairAssistantOrderAfterVoice(m)) mutated = true;
           if (upgradeAssistantInPlace(m)) mutated = true;
@@ -3133,6 +3302,10 @@ class MobileChatController extends ChangeNotifier {
         notifyListeners();
       case "chat.assistant_chunk":
         _handleChunkEvent(payload);
+      case "chat.turn_progress":
+        // 生成中过程预览（2026-12-20 协议分层）：瞬态文本只更新本轮占位泡
+        // 的展示，不建正式消息、不落本地库；stream_reset/done 时丢弃。
+        _handleTurnProgress(payload);
       case "chat.stream_reset":
         _handleStreamReset(payload, _threadKeyOf(payload));
       case "chat.media_ready":
@@ -3227,6 +3400,47 @@ class MobileChatController extends ChangeNotifier {
     if (!t.sawChunk) {
       t.sawChunk = true;
       if (threadKey == _activeSessionKey) notifyListeners();
+    }
+  }
+
+  /// chat.turn_progress 入口（2026-12-20 协议分层）：过程预览只活在内存中的
+  /// 流式占位泡里，不分配正式 messageId/order、不写 Isar。工具调用开始时服务
+  /// 端发 chat.stream_reset 清空预览；收口时 done 用正式正文/气泡替换占位。
+  void _handleTurnProgress(Map<String, dynamic> payload) {
+    final String threadKey = _threadKeyOf(payload);
+    final String? traceId = payload["traceId"]?.toString();
+    final String chunk =
+        stripAssistantProtocolFrames(payload["chunk"]?.toString() ?? "");
+    if (chunk.isEmpty) return;
+    warmIncomingTextMedia(chunk);
+    _rememberTraceThread(traceId, threadKey);
+    _openStreamingMessage(<String, dynamic>{
+      if (traceId != null && traceId.isNotEmpty) "traceId": traceId,
+    }, threadKey);
+    final _ThreadTurnState t = _turnOf(threadKey);
+    final List<ChatMessage> list = _sessionMessages.putIfAbsent(
+      threadKey,
+      () => <ChatMessage>[],
+    );
+    final int idx = list.indexWhere(
+      (m) => m.messageId == t.streamingMessageId,
+    );
+    if (idx < 0) return;
+    final ChatMessage prev = list[idx];
+    list[idx] = ChatMessage(
+      messageId: prev.messageId,
+      sessionId: prev.sessionId,
+      role: prev.role,
+      text: prev.text + chunk,
+      timestamp: prev.timestamp,
+      order: prev.order,
+      streaming: true,
+      pendingMediaCards: prev.pendingMediaCards,
+    );
+    t.processing = true;
+    if (threadKey == _activeSessionKey) {
+      if (traceId != null && traceId.isNotEmpty) _visibleTraces.add(traceId);
+      _notifyStreamUpdate();
     }
   }
 
@@ -4544,8 +4758,12 @@ class MobileChatController extends ChangeNotifier {
         (traceId != null && traceId.isNotEmpty
             ? "assistant-$traceId"
             : "assistant-streaming");
-    // 真·分绿泡：chunk 自带独立泡 id（assistant-<trace>-bN）→ 走分泡追加
-    if (_isBubbleId(id)) {
+    // 消息 ID 统一：规范基础 id 既是首条消息 id，也是旧单流占位泡 id；
+    // 兼容旧 chat.assistant_chunk 帧（带基础 id）时走单流占位泡追加，
+    // 带 -bN 的才是分泡块。
+    final bool isSingleStreamId =
+        traceId != null && traceId.isNotEmpty && id == "assistant-$traceId";
+    if (_isBubbleId(id) && !isSingleStreamId) {
       _appendBubbleChunk(
         id,
         traceId,
@@ -4808,6 +5026,9 @@ class MobileChatController extends ChangeNotifier {
       final ChatMessage m = list[i];
       if (!_isBubbleId(m.messageId)) continue;
       if (_bubbleTraceOf(m.messageId) != traceId) continue;
+      // 活跃流式占位泡（规范基础 id 同时是首条消息 id）：stream_reset 只清
+      // 正文保留占位壳，由调用方统一清空；已定稿的泡才整条撤走。
+      if (m.streaming && m.messageId == "assistant-$traceId") continue;
       gone.insert(0, m);
       list.removeAt(i);
     }
@@ -5040,6 +5261,9 @@ class MobileChatController extends ChangeNotifier {
     final String? messageId = payload["messageId"]?.toString();
     final String finalText =
         stripAssistantProtocolFrames(payload["finalText"]?.toString() ?? "");
+    // 协议分层（2026-12-20）：本轮流式内容若走的是 chat.turn_progress 预览，
+    // done 才是唯一正式正文；占位泡里的预览文字不得当作最终消息正文/内容。
+    final bool progressPreview = payload["progressPreview"] == true;
     // 一轮一条呈现通道（2026-11-26 根因修复）：done 不带对账数组且 messageId 就是
     // 本轮基础 id（撤回轮 `bubbleTracker.reset()` 后 `outboundDoneMessageId` 回退
     // 到 baseMessageId），说明这一帧说的是整轮，finalText 是本轮唯一正文。同
@@ -5182,7 +5406,8 @@ class MobileChatController extends ChangeNotifier {
         serverOrder: _payloadOrder(payload),
       );
       final ChatMessage finalMsg = ChatMessage(
-        messageId: messageId ?? "assistant-final",
+        messageId: messageId ??
+            (hasTrace ? "assistant-$traceId" : "assistant-final"),
         sessionId: threadKey,
         role: "assistant",
         text: finalText,
@@ -5201,10 +5426,13 @@ class MobileChatController extends ChangeNotifier {
       _persist(finalMsg);
     } else {
       final ChatMessage prev = list[idx];
+      // 预览文字只活在本轮占位泡里；协议分层轮次收口时一律以 done 为准，
+      // 不把预览残文当正式回复兜底（否则会落盘成一条无意义消息）。
+      final String prevFinalText = progressPreview ? "" : prev.text.trim();
       // 整轮只剩系统内部帧（服务端已判为不可见 / 本地清洗后为空）且无任何
       // 结构化产出 → 撤掉空占位泡，不留一条空白助手气泡（2026-10-08）。
       final bool nothingToShow = finalText.trim().isEmpty &&
-          prev.text.trim().isEmpty &&
+          prevFinalText.isEmpty &&
           mediaCards == null &&
           summaryCard == null &&
           renderBlocks == null &&
@@ -5232,7 +5460,7 @@ class MobileChatController extends ChangeNotifier {
         // 摘要卡轮：卡内已是全文，done 的 finalText 为空——流式长文不再留在气泡
         text: summaryCard != null && finalText.trim().isEmpty
             ? ""
-            : (finalText.isNotEmpty ? finalText : prev.text),
+            : (finalText.isNotEmpty ? finalText : (progressPreview ? "" : prev.text)),
         timestamp: doneOrder != null
             ? DateTime.fromMillisecondsSinceEpoch(doneOrder)
             : prev.timestamp,
@@ -5281,10 +5509,14 @@ class MobileChatController extends ChangeNotifier {
     // 其它轮次的空消息。
     final String? placeholderId =
         traceId != null && traceId.isNotEmpty ? "assistant-$traceId" : null;
+    // 协议分层（2026-12-20）：占位泡里可能带着 chat.turn_progress 的预览
+    // 文字，它是瞬态的、不进消息；done 带正式气泡时不管预览文字是否为空
+    // 都要让位，避免「预览残影 + 正式气泡」并存。
+    final bool progressPreview = payload["progressPreview"] == true;
     list.removeWhere(
       (ChatMessage m) =>
           m.streaming &&
-          m.text.trim().isEmpty &&
+          (m.text.trim().isEmpty || progressPreview) &&
           (placeholderId == null || m.messageId == placeholderId),
     );
     final List<Map<String, dynamic>>? mediaCards =
@@ -5302,10 +5534,15 @@ class MobileChatController extends ChangeNotifier {
     final List<Map<String, dynamic>>? envelopeBlocksAll =
         extractEnvelopeBlocks(payload);
     final List<String>? followUps = _parseFollowUps(payload);
-    // 正常收口：空占位让位，逐泡定稿（服务端文本为准），卡片挂末泡。
+    // 正常收口：空占位/预览占位让位，逐泡定稿（服务端文本为准），卡片挂末泡。
     // 多泡时块序列只留非 text 块（text 块按全文切分，挂末泡会整段复读）。
-    list.removeWhere((m) =>
-        m.streaming && m.text.trim().isEmpty && !_isBubbleId(m.messageId));
+    list.removeWhere(
+      (ChatMessage m) =>
+          m.streaming &&
+          (m.text.trim().isEmpty ||
+              (progressPreview &&
+                  (placeholderId == null || m.messageId == placeholderId))),
+    );
     List<Map<String, dynamic>>? replyBlocksForLast = replyBlocks;
     List<Map<String, dynamic>>? renderBlocksForLast = renderBlocks;
     // v2 信封块（P4）：多泡时正文已在各气泡里，只留非 text 块挂末泡；
@@ -5530,6 +5767,8 @@ class MobileChatController extends ChangeNotifier {
     // 收闹钟/提醒。自建连接（测试）才自己关闭。
     if (_ownsConnection) _service.close();
     connection.dispose();
+    composerPrefill.dispose();
+    composerAttachments.dispose();
     super.dispose();
   }
 }

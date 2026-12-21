@@ -367,6 +367,8 @@ export class ImageGenerationService {
     turnId: string;
     /** 用户请求原文片段（≤40 字），资料库卡片标题 */
     turnTitle: string;
+    /** 图片来源：camera / gallery（用户实拍）/ generated / search（AI 生成或图搜转存） */
+    source: string;
   }> {
     const safeActorId = actorId.replace(/[^a-zA-Z0-9_-]/g, "_") || "anonymous";
     const dir = join(this.storageRoot, safeActorId);
@@ -380,6 +382,7 @@ export class ImageGenerationService {
         sessionId: string;
         turnId: string;
         turnTitle: string;
+        source: string;
       }> = [];
       for (const name of readdirSync(dir)) {
         // 与 resolveFilePath 校验一致：只收时间戳-uuid8.{png,webp}，避免脏文件拉流 404。
@@ -398,6 +401,7 @@ export class ImageGenerationService {
             sessionId: entry?.sessionId ?? "",
             turnId: entry?.turnId ?? "",
             turnTitle: entry?.title ?? "",
+            source: entry?.source ?? "generated",
           });
         } catch {
           // 单个文件 stat 失败跳过

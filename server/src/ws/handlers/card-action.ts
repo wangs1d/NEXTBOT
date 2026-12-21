@@ -9,6 +9,7 @@ import type { BookingService } from "../../services/booking/booking-service.js";
 import { BROWSER_SESSION_SITES } from "../../services/browser-session-sites.js";
 import { getLoginCookieMarkerNames } from "../../services/browser-runtime/index.js";
 import { buildToolCard } from "../../services/tool-card-registry.js";
+import { buildIdeaCard } from "../../proactivity/ideas/idea-card.js";
 import { regeocodeViaDidi } from "../../services/ride-pickup-candidates.js";
 import { getUnifiedPaymentService } from "../../payments/unified-payment-service.js";
 
@@ -58,6 +59,15 @@ export type CardActionDeps = {
    * 两阶段确认 token 仍由 BookingService 内生校验，卡只是它的界面。
    */
   bookingService?: BookingService | null;
+  /**
+   * 想法卡「让它去办」（idea.delegate，2026-12-20）：把想法文本直接派给后台
+   * agent 执行，成功后原地换卡成「已接下」。未装配时如实报错。
+   */
+  goalDelegate?: (
+    actorId: string,
+    text: string,
+    opts?: { source?: string },
+  ) => { ok: true; taskId: string; message: string } | { ok: false; error: string };
 };
 
 type CardActionPayload = {
@@ -467,7 +477,8 @@ export async function handleCardActionEvent(
   const isShopping = payload.actionId.startsWith("shopping.");
   const isPayment = payload.actionId.startsWith("payment.");
   const isRide = payload.actionId.startsWith("ride.");
-  if (!isShopping && !isPayment && !isRide) {
+  const isIdea = payload.actionId.startsWith("idea.");
+  if (!isShopping && !isPayment && !isRide && !isIdea) {
     // 未知族：明确回错误，别让卡片一直转圈
     send({ ok: false, error: `不支持的动作：${payload.actionId}` });
     return true;
@@ -482,6 +493,10 @@ export async function handleCardActionEvent(
   }
   if (isRide && !deps.bookingService) {
     send({ ok: false, error: "预订服务未装配" });
+    return true;
+  }
+  if (isIdea && !deps.goalDelegate) {
+    send({ ok: false, error: "委托通道未装配" });
     return true;
   }
   // 收窄：shopping 族动作走到这里时 service 必非空（上方闸已回）；
@@ -1515,6 +1530,38 @@ export async function handleCardActionEvent(
             ? { ok: true, card }
             : { ok: false, error: str((result as { error?: unknown }).error) },
         );
+        return true;
+      }
+
+      // 想法卡「让它去办」（2026-12-20）：直接派后台任务，不发消息、不跑模型；
+      // 成功→同一张卡原地换成「已接下」（去掉按钮），失败→回错误让卡片恢复可点。
+      case "idea.delegate": {
+        const ideaText = str(data.text);
+        if (!ideaText) {
+          send({ ok: false, error: "缺少想法内容" });
+          return true;
+        }
+        if (!deps.goalDelegate) {
+          send({ ok: false, error: "委托通道未装配" });
+          return true;
+        }
+        const res = deps.goalDelegate(ctx.boundActorId, ideaText, { source: "idea_delegate" });
+        if (!res.ok) {
+          send({ ok: false, error: res.error });
+          return true;
+        }
+        send({
+          ok: true,
+          card: buildIdeaCard(
+            {
+              id: str(data.ideaId) || `idea_${Date.now().toString(36)}`,
+              text: ideaText,
+              topic: str(data.topic) || "其他",
+              createdAt: num(data.createdAt) ?? Date.now(),
+            },
+            { state: "acted", taskId: res.taskId },
+          ),
+        });
         return true;
       }
 

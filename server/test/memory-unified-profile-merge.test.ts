@@ -142,6 +142,46 @@ test("ingest 低信号：统一写入者缺位时不落 Mem0（不再有第二�
   );
 });
 
+test("统一抽取：偏好/沟通类无「字段：」前缀的整句按 section 补默认字段，不再被静默丢弃", async () => {
+  const { client } = capturingClient({
+    ...BASE_PAYLOAD,
+    decision: "remember",
+    profileOps: [
+      { op: "ADD", section: "interest", line: "特别喜欢吃辣", evidenceQuote: "我特别喜欢吃辣" },
+      { op: "ADD", section: "interest", line: "不吃香菜", evidenceQuote: "我不吃香菜" },
+      { op: "ADD", section: "communication", line: "回答我简短点，先给结论", evidenceQuote: "以后回答我简短点" },
+      { op: "ADD", section: "communication", line: "别主动跟我提工作上的事", evidenceQuote: "以后别主动跟我提工作上的事" },
+    ],
+  });
+
+  const out = await extractUnified(
+    "我特别喜欢吃辣。我不吃香菜。以后回答我简短点，先给结论。以后别主动跟我提工作上的事。",
+    { client, profileContext: { currentProfile: "" } },
+  );
+
+  assert.deepEqual(
+    out!.profileOps?.map((op) => op.line),
+    [
+      "喜好：特别喜欢吃辣",
+      "忌口：不吃香菜",
+      "沟通偏好：回答我简短点，先给结论",
+      "禁忌话题：别主动跟我提工作上的事",
+    ],
+    "无前缀整句按 section 补默认字段并回写行首，而不是被落库闸门丢弃",
+  );
+  assert.equal(out!.profileContextApplied, true, "带 profileContext 的统一抽取应打内部标记（供 T2 去重）");
+});
+
+test("统一抽取：无前缀整句若事件不在原话里，仍被证据闸门拦下", async () => {
+  const { client } = capturingClient({
+    ...BASE_PAYLOAD,
+    decision: "reject",
+    profileOps: [{ op: "ADD", section: "interest", line: "不吃辣", evidenceQuote: "今天不想吃辣" }],
+  });
+  const out = await extractUnified("今天不想吃辣。", { client, profileContext: { currentProfile: "" } });
+  assert.equal(out!.profileOps?.length ?? 0, 0, "「不想吃辣」不是「不吃辣」——闸门仍拒绝");
+});
+
 test("画像聚合器：消费统一抽取的 profileOps 走确定性落位（不再调 LLM）", async () => {
   const dir = await mkdtemp(join(tmpdir(), "profile-merge-"));
   const prev = process.env.AGENT_USER_PROFILE_DIR;

@@ -29,7 +29,7 @@ test("分泡：多句 → 一次 done 带 bubbles，id 与末泡同源；不再�
   assert.equal(done.payload.bubbles.length, 2);
   assert.deepEqual(
     done.payload.bubbles.map((b: { id: string }) => b.id),
-    ["assistant-t1-b1", "assistant-t1-b2"],
+    ["assistant-t1", "assistant-t1-b2"],
   );
   assert.equal(done.payload.bubbles.map((b: { text: string }) => b.text).join(""), "第一句。第二句。第三句。");
   assert.equal(done.payload.messageId, "assistant-t1-b2", "done 指向末泡");

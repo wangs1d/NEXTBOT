@@ -5,6 +5,8 @@
  *   npm run eval:memory-write                       # replay，跑固定夹具并写报告
  *   npm run eval:memory-write -- --gate             # 有硬失败则退出码 1（CI 用）
  *   npm run eval:memory-write -- --live             # 调真实统一抽取器（消耗 API）
+ *   npm run eval:memory-write -- --live --only=id1,id2  # 只跑指定用例（调参定位用）
+ *   npm run eval:memory-write -- --live --dump-raw --raw-out=data/raw.json  # 落模型原始输出
  *   npm run eval:memory-write -- --live --record    # 把真实输出写回夹具
  *   npm run eval:memory-write -- --save-baseline=test/fixtures/memory-write-baseline.json
  *   npm run eval:memory-write -- --baseline=test/fixtures/memory-write-baseline.json --gate
@@ -63,6 +65,8 @@ const record = flag("record");
 const gate = flag("gate");
 const noSave = flag("no-save");
 const jsonOnly = flag("json");
+/** live 调参诊断：把每条用例的模型原始输出落一份 JSON（id → 原文），便于定位「模型没抽到」还是「闸门拦了」 */
+const dumpRaw = flag("dump-raw");
 const limit = Number(arg("limit") ?? "0");
 const only = new Set((arg("only") ?? "").split(",").map((id) => id.trim()).filter(Boolean));
 const actorId = arg("actor") ?? "test-memory-eval";
@@ -220,6 +224,7 @@ async function runLive(
   cases: MemoryRegressionCase[],
   llm: { client: UnifiedLlmClient; model: string },
 ): Promise<MemoryRegressionReport> {
+  const dumped: Record<string, string> = {};
   const rows: MemoryRegressionCaseResult[] = [];
   const rawById = new Map<string, string>();
   for (const testCase of cases) {
@@ -243,12 +248,17 @@ async function runLive(
       console.warn(`[eval] ${testCase.id} 抽取失败：${err instanceof Error ? err.message : String(err)}`);
     }
     const latencyMs = Date.now() - startedAt;
-    if (raw) rawById.set(testCase.id, raw);
+    if (raw) { rawById.set(testCase.id, raw); dumped[testCase.id] = raw; }
     const row = evaluateExtractionCase(testCase, extraction, { mode: "live" });
     row.latencyMs = latencyMs;
     rows.push(row);
     const status = row.violations.length === 0 ? "PASS" : "FAIL";
     console.log(`[eval] ${status} ${testCase.id}${row.violations.length ? ` — ${row.violations[0]}` : ""}`);
+  }
+  if (dumpRaw && Object.keys(dumped).length > 0) {
+    const rawPath = resolve(arg("raw-out") ?? "data/eval-memory-write-live-raw.json");
+    await writeTextAtomic(rawPath, `${JSON.stringify(dumped, null, 2)}\n`);
+    console.log(`[eval] 模型原始输出已写入：${displayPath(rawPath)}`);
   }
   if (record && rawById.size > 0) await recordOutputs(cases, rawById);
   return summarizeMemoryRegression(rows, { mode: "live", fixtures: displayPath(fixturesPath), revision: resolveExtractorRevision() });

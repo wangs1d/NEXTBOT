@@ -13,6 +13,7 @@ import "dart:convert";
 
 import "../models/chat_models.dart";
 import "assistant_text_sanitizer.dart";
+import "chat_local_history_heal.dart";
 
 class ParsedServerHistory {
   const ParsedServerHistory({
@@ -192,6 +193,16 @@ ParsedServerHistory parseServerHistoryMessages({
     // 单泡轮缺省（或仅一泡，形态等价）→ 单泡路径，行为与升级前一致。
     final List<Map<String, dynamic>>? histBubbles =
         role == "assistant" ? parseHistoryBubbles(item["bubbles"]) : null;
+    // 消息 ID 统一（2026-12-20）：本轮助手消息的规范基础 id 为
+    // `assistant-<用户消息id>`；服务端旧数据里的 -b1/-bf/-hist-N 一律在回填
+    // 侧折叠为规范 id（首泡=基础 id，第 N 泡=-bN），与实时/WAL 完全同源。
+    final String baseFromItemId = assistantBaseIdOfAny(serverMessageId ?? "");
+    final String baseFromBubbles = histBubbles != null && histBubbles.isNotEmpty
+        ? assistantBaseIdOfAny(histBubbles.first["id"]?.toString() ?? "")
+        : "";
+    final String canonicalBubbleBase = role == "assistant"
+        ? (baseFromItemId.isNotEmpty ? baseFromItemId : baseFromBubbles)
+        : "";
     final String bubblesText = histBubbles == null
         ? ""
         : histBubbles
@@ -262,10 +273,17 @@ ParsedServerHistory parseServerHistoryMessages({
         final int? bubbleOrder =
             _parseOrder(histBubbles[j]["order"]) ??
             (itemOrder != null ? itemOrder + j : null);
+        final String canonicalBubbleId = canonicalBubbleBase.isEmpty
+            ? ""
+            : (j == 0
+                ? canonicalBubbleBase
+                : "$canonicalBubbleBase-b${j + 1}");
         messages.add(ChatMessage(
-          messageId: serverBubbleId.isNotEmpty
-              ? serverBubbleId
-              : "hist-bubble-${ts.millisecondsSinceEpoch}-${fallbackSeq++}",
+          messageId: canonicalBubbleId.isNotEmpty
+              ? canonicalBubbleId
+              : serverBubbleId.isNotEmpty
+                  ? serverBubbleId
+                  : "hist-bubble-${ts.millisecondsSinceEpoch}-${fallbackSeq++}",
           sessionId: sessionKey,
           role: "assistant",
           text: bubbleText,
@@ -318,13 +336,36 @@ ParsedServerHistory parseServerHistoryMessages({
       turnIndexOf.add(turnIndex);
       continue;
     }
+    // 单泡轮的 id/order 对齐（2026-12-20）：实时落屏的泡 id 恒为分泡车道 id
+    // （`assistant-<用户消息id>-b1`），而 assistantItem.messageId 是基础 id
+    // （`assistant-<用户消息id>`）。单泡若回退基础 id，重启合并时与本地已落盘
+    // 的 `-b1` 对不上号 → 同一句话被当成新消息再插一遍（语音轮垫话/单泡回复
+    // 重启后多渲染一遍的根因）。单泡存在时同样沿用对账数组里的稳定 id 与 order，
+    // 让 WAL → 历史的 id 与实时车道完全同源（对齐主流 IM 按消息 id 去重）。
+    final Map<String, dynamic>? singleHistBubble =
+        (role == "assistant" && histBubbles != null && histBubbles.length == 1)
+            ? histBubbles.first
+            : null;
+    final String singleHistBubbleId =
+        singleHistBubble?["id"]?.toString().trim() ?? "";
+    final int? singleHistBubbleOrder =
+        _parseOrder(singleHistBubble?["order"]);
+    final String canonicalSingleId = canonicalBubbleBase.isNotEmpty
+        ? canonicalBubbleBase
+        : (singleHistBubbleId.isNotEmpty
+            ? assistantBaseIdOfAny(singleHistBubbleId)
+            : "");
     messages.add(ChatMessage(
-      messageId: messageId,
+      messageId: canonicalSingleId.isNotEmpty
+          ? canonicalSingleId
+          : messageId,
       sessionId: sessionKey,
       role: role,
       text: resolvedText,
-      timestamp: ts,
-      order: itemOrder,
+      timestamp: singleHistBubbleOrder != null
+          ? DateTime.fromMillisecondsSinceEpoch(singleHistBubbleOrder)
+          : ts,
+      order: singleHistBubbleOrder ?? itemOrder,
       attachmentImageCount: role == "user" ? attachmentCount : 0,
       userImageUrls: userImageUrls,
       mediaCards:

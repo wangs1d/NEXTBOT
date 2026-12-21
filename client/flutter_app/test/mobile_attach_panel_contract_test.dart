@@ -11,7 +11,9 @@
 ///
 /// 锁死语义：
 ///  1. 面板就地展开（`_attachOpen`），不是模态弹窗，输入框保持可见；
-///  2. 一排四个入口：拍照 / 相册 / 本地文件 / 打电话，不得增删；
+///  2. 一排三个入口：相册 / 本地文件 / 打电话，不得增删；拍照已于
+///     2026-12-21 撤出本面板（输入框最左已有独立相机直拍按钮，同功能
+///     不再在两处出现）；
 ///  3. 点照片直接经 `onFrame` 进待发送条，`addedSourceIds` 为唯一序号
 ///     事实源，`onRemoveFrame` 支持撤回；不得退回勾选态/「添加」确认；
 ///  4. 待发送条渲染不得复制帧字节（会击不中 ImageCache，删除照片卡顿）；
@@ -39,14 +41,17 @@ Widget _host() {
 }
 
 void main() {
-  testWidgets("四个功能入口：拍照/相册/本地文件/打电话", (WidgetTester tester) async {
+  testWidgets("三个功能入口：相册/本地文件/打电话，拍照已撤出", (WidgetTester tester) async {
     await tester.pumpWidget(_host());
     await tester.pump();
 
-    expect(find.text("拍照"), findsOneWidget);
     expect(find.text("相册"), findsOneWidget);
     expect(find.text("本地文件"), findsOneWidget);
     expect(find.text("打电话"), findsOneWidget);
+    expect(find.text("拍照"), findsNothing,
+        reason: "拍照入口只在输入框左侧的相机按钮，面板里不得重复出现");
+    expect(find.byIcon(Icons.photo_camera_outlined), findsNothing,
+        reason: "面板里不得残留相机图标");
     expect(find.text("技能"), findsNothing);
   });
 
@@ -67,6 +72,10 @@ void main() {
         reason: "不允许两步确认的提示文案");
     expect(panel.contains("DeviceAlbumCache"), isTrue,
         reason: "相册枚举与缩略图必须走共享缓存，避免重复平台请求卡顿");
+    expect(panel.contains("pickCameraVisionWireFrame"), isFalse,
+        reason: "面板不得再拉起相机（拍照只在输入框左侧相机按钮）");
+    expect(panel.contains("_takePhoto"), isFalse,
+        reason: "面板不得残留拍照回调");
 
     final String page =
         File("lib/mobile_ui/mobile_chat_page.dart").readAsStringSync();
@@ -74,6 +83,8 @@ void main() {
         reason: "面板必须就地展开在输入框下方，输入框保持可见");
     expect(page.contains("MobileAttachPanel("), isTrue,
         reason: "聊天页内嵌面板组件");
+    expect(page.contains("_takePhotoDirect"), isTrue,
+        reason: "输入框左侧相机直拍按钮必须保留（拍照唯一入口）");
     expect(page.contains("_removeAttachFrame"), isTrue,
         reason: "面板撤回必须能同步移除待发送条里的图");
     expect(page.contains("onPointerDown: (_) => _closeAttachPanel()"), isTrue,

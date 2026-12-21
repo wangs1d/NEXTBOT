@@ -322,7 +322,10 @@ export class ProactivePipeline {
 
   private shouldBatch(p: ProactiveProposal): boolean {
     return !!this.deps.batchIntake && !p.reviewedBatchId && !isEssentialProactive(p) &&
-      !["confirm-flow", "topic_dismiss", "notification_reply"].includes(p.source);
+      // 想法（2026-12-20）：IdeasService 自己按不定随机间隔+每日上限决定何时冒出一条，
+      // 生成后直接走主动消息卡片（speakDirect），不再进简报批审——批审会把它压成
+      // 「建议/静默」，用户要的是隔段时间在主界面收到一张想法卡。
+      !["confirm-flow", "topic_dismiss", "notification_reply", "ideas"].includes(p.source);
   }
 
   start(): void {

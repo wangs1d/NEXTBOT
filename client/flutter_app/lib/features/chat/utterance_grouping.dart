@@ -2,8 +2,9 @@
 ///
 /// 服务端的发言模型（server/src/agent/utterance-assembler.ts）规定：
 /// **一个 turn = 一条发言（utterance）**，气泡只是这条发言的视图分段。
-/// 服务端给每个分段分配独立 messageId：`assistant-<utteranceId>-b<N>`；
-/// 不分泡时是 `assistant-<utteranceId>`。两者共享同一个 utteranceId（= 本轮 traceId）。
+/// 服务端给本条发言分配唯一的规范消息 id：首条（首泡）是
+/// `assistant-<utteranceId>`，后续分泡是 `assistant-<utteranceId>-b2/-b3…`；
+/// 两者共享同一个 utteranceId（= 本轮 traceId）。旧 `-b1` 别名不再产生。
 ///
 /// 客户端此前按 messageId 建条目 → 同一发言的两个分段渲染成两条独立消息
 /// （各自带头像与名字），于是在「过程话 + 结论」两段式轮次里，用户看到的是
@@ -19,27 +20,25 @@ library;
 class UtteranceGrouping {
   UtteranceGrouping._();
 
-  /// 分泡消息 id：assistant-<utteranceId>-b<N>
-  static final RegExp _segmentIdPattern = RegExp(r'^assistant-(.+)-b\d+$');
+  /// 规范助手消息 id：`assistant-<utteranceId>` 或 `assistant-<utteranceId>-b<N>`
+  static final RegExp _segmentIdPattern = RegExp(r'^assistant-(.+?)(?:-b(\d+))?$');
 
   static const String _assistantPrefix = 'assistant-';
 
-  /// 是否为分泡（分段）消息 id。
+  /// 是否为助手消息（发言分段）id。
   static bool isSegmentMessageId(String messageId) =>
       _segmentIdPattern.hasMatch(messageId);
 
   /// 提取消息所属的发言 id；非助手消息返回 null。
   ///
-  /// - `assistant-<id>-b2` → `<id>`
   /// - `assistant-<id>`    → `<id>`
+  /// - `assistant-<id>-b2` → `<id>`
   /// - 其他前缀（用户消息 / 简报 / 垫词历史）→ null
   static String? utteranceIdOf(String messageId) {
     if (!messageId.startsWith(_assistantPrefix)) return null;
     final Match? m = _segmentIdPattern.firstMatch(messageId);
     if (m != null) return m.group(1);
-    final String rest = messageId.substring(_assistantPrefix.length);
-    // `assistant-` 之后为空 → 非法 id，不参与归组
-    return rest.isEmpty ? null : rest;
+    return null;
   }
 
   /// 两条消息是否属于同一条发言（含 id 相同的情形）。

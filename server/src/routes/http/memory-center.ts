@@ -19,6 +19,7 @@ import { getAgenticMemoryRuntime, getMemoryComponents } from "../../agentic-memo
 import { actorIdVariants } from "../../agentic-memory/actor-key.js";
 import { contentRevision, makeEvidence, type ClaimMetadata } from "../../agentic-memory/claim-metadata.js";
 import { classifySensitiveText } from "../../agentic-memory/claim-sensitivity.js";
+import { confidenceLabel } from "../../agentic-memory/effective-confidence.js";
 import { getEventMemoryStore } from "../../agentic-memory/event-store.js";
 import { getMemoryLifecycleService } from "../../agentic-memory/memory-lifecycle-controller.js";
 import { getMemorySuppressionStore } from "../../agentic-memory/memory-suppression.js";
@@ -30,13 +31,14 @@ import {
   rebuildProfileMeta,
   updateProfileLineMeta,
 } from "../../brain/profile-lines-meta.js";
-import { readDispositionEntries, readSoulDoc } from "../../agent/soul-store.js";
+import { isSoulDocOwner, readDispositionEntries, readSoulDoc } from "../../agent/soul-store.js";
+import { getUserPreferences } from "./user-preferences.js";
 import { ActorContextService } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
 import { getMemoryWriteService, type MemoryCandidate } from "../../services/memory-write-service.js";
 import { recordUserMemoryAction } from "../../services/memory-write-metrics.js";
-import { listFollowUps } from "../../services/followup-store.js";
+import { deleteFollowUpsForActor, listFollowUps } from "../../services/followup-store.js";
 import {
   parseFieldLine,
   profileFieldOfLabel,
@@ -71,6 +73,10 @@ interface MemoryCenterItem {
   sourceLabel: string;
   evidenceCount: number;
   confidence: number | null;
+  /** 人话置信度标签（第六阶段，不直接暴露模型分数） */
+  confidenceLabel?: string;
+  /** 置信度的中文依据（仅候选/待确认项带），回答「为什么这么确定」 */
+  confidenceReasons?: string[];
   pinned: boolean;
   suppressed: boolean;
   sensitivity: "normal" | "private" | "restricted";
@@ -211,8 +217,12 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     }
   }
 
-  // ── 人设：核心人格（只读）+ 相处设置（可编辑）──
-  const soul = readSoulDoc(actorId);
+  // ── 人设：底层冻结文档只对白名单账号（SOUL_DOC_OWNERS）下发；普通用户只见处事层 ──
+  const soulOwner = isSoulDocOwner(actorId);
+  const soul = soulOwner ? readSoulDoc(actorId) : null;
+  // 每个账号的 agent 名字不同：模板里的 {{AGENT_NAME}} 按该账号自己的名字替换后再下发。
+  const selfName =
+    getUserPreferences(actorId)?.agentProfile?.displayName?.trim() || "NEXTBOT";
   const core: Array<Record<string, unknown>> = [];
   if (soul) {
     soul.sections.forEach((section, si) => {
@@ -220,7 +230,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
         core.push({
           id: `core:s${si}l${li}`,
           section: section.heading || "本我",
-          text: line,
+          text: line.split("{{AGENT_NAME}}").join(selfName),
           readOnly: true,
         });
       });
@@ -252,6 +262,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       sourceLabel: sourceLabelOf(sourceType),
       evidenceCount: Math.max(1, fact.metadata?.evidence?.length ?? 0, fact.confirmCount ?? 1),
       confidence: fact.confidence,
+      confidenceLabel: confidenceLabel(fact.confidence),
       pinned: fact.metadata?.pinned === true,
       suppressed: fact.metadata?.suppressed === true,
       sensitivity: sensitivityOf(fact.field, fact.value, fact.category),
@@ -298,6 +309,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       sourceLabel: sourceLabelOf(sourceType),
       evidenceCount: rowMeta?.seenCount ?? 0,
       confidence: null,
+      confidenceLabel: "",
       pinned: metadata?.pinned === true,
       suppressed: metadata?.suppressed === true,
       sensitivity: sensitivityOf(line),
@@ -326,6 +338,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
         text: note.note,
         note: note.note,
         confidence: note.confidence,
+        confidenceLabel: confidenceLabel(note.confidence),
         evidence: quotes,
         sourceLabel: "语境理解，待你确认",
         reason: "这条理解可能带玩笑、称呼或语气，需要你确认是否准确",
@@ -342,6 +355,8 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       text: candidate.profileOp?.line ?? candidate.value,
       note: candidate.value,
       confidence: candidate.confidence,
+      confidenceLabel: confidenceLabel(candidate.confidence),
+      confidenceReasons: candidate.confidenceReasons ?? [],
       evidence: candidate.evidence.map((e) => e.quote).filter(Boolean),
       sourceLabel: "后台抽取，待你确认",
       reason: candidate.sensitivity !== "normal"
@@ -471,7 +486,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       pendingCount: pending.length,
       recentDays: RECENT_DAYS,
     },
-    persona: { core, preferences: disposition, disposition },
+    persona: { core, preferences: disposition, disposition, soulDoc: soulOwner },
     profile: { confirmed, recent, pending, history, observations },
     memories: { episodic, commitments, longTerm },
     baseRevision: profileFilesRevision(actorId),
@@ -924,4 +939,171 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ ok: false, error: "claim not found；事件/承诺遗忘需在 body 带 text" });
     },
   );
+
+  /* ───────────────────────── 第六阶段：信任控制面（导出 / 分类清空） ───────────────────────── */
+
+  app.get("/api/memory-center/export", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const format = String((request.query as { format?: string } | undefined)?.format ?? "json").trim().toLowerCase();
+    if (format !== "json" && format !== "markdown" && format !== "md") {
+      return reply.code(400).send({ ok: false, error: "format 仅支持 json / markdown" });
+    }
+    try {
+      const snapshot = await buildMemoryCenter(actorId);
+      const exportedAt = new Date().toISOString();
+      if (format === "markdown" || format === "md") {
+        const markdown = renderMemoryCenterMarkdown(snapshot, exportedAt);
+        return reply
+          .header("content-type", "text/markdown; charset=utf-8")
+          .header("content-disposition", 'attachment; filename="nextbot-memory-export.md"')
+          .send(markdown);
+      }
+      // JSON：不重复带 actorId 之外的会话凭据；仅导出该 actor 自己的记忆中心投影
+      return {
+        ok: true,
+        exportVersion: 1,
+        exportedAt,
+        revision: snapshot.revision,
+        data: { ...snapshot, actorId: undefined },
+      };
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `导出记忆失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/memory-center/clear", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const scope = String(request.body?.scope ?? "").trim();
+    const allowed = ["episodic", "commitments", "long_term", "pending"] as const;
+    if (!allowed.includes(scope as (typeof allowed)[number])) {
+      return reply.code(400).send({ ok: false, error: `scope 仅支持 ${allowed.join(" / ")}` });
+    }
+
+    const cleared: Record<string, number> = {};
+    try {
+      if (scope === "episodic") {
+        const store = getEventMemoryStore();
+        cleared.episodic = store ? store.purgeActor(actorId) : 0;
+      } else if (scope === "commitments") {
+        cleared.commitments = deleteFollowUpsForActor(undefined, actorId);
+      } else if (scope === "long_term") {
+        const runtime = getAgenticMemoryRuntime();
+        if (!runtime?.lifecycle) return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
+        const records = await mem0RecordsFor(actorId, 500);
+        const ids = records.map((record) => record.id).filter(Boolean);
+        const deleted = ids.length > 0 ? await runtime.lifecycle.deleteByIds(ids) : [];
+        cleared.longTerm = deleted.length;
+      } else if (scope === "pending") {
+        const writer = getMemoryWriteService();
+        let rejectedCandidates = 0;
+        if (writer) {
+          const status = await writer.getUserCandidateStatus(actorId);
+          for (const candidate of [...status.pending, ...status.pendingConfirmation, ...status.pendingReview]) {
+            const result = await writer.userConfirmCandidate(actorId, candidate.candidateId, "reject", "user_clear");
+            if (result.success) rejectedCandidates += 1;
+          }
+        }
+        let rejectedUnderstandings = 0;
+        const store = getMemoryComponents().understandingStore;
+        if (store) {
+          for (const note of store.getPendingUnderstandings(actorId)) {
+            if (store.reviewPending(actorId, note.id, "reject", manualMetadata(note.note, "memory-center:user-clear"))) {
+              rejectedUnderstandings += 1;
+            }
+          }
+        }
+        cleared.pendingCandidates = rejectedCandidates;
+        cleared.pendingUnderstandings = rejectedUnderstandings;
+        cleared.pending = rejectedCandidates + rejectedUnderstandings;
+      }
+
+      const snapshot = await buildMemoryCenter(actorId);
+      const affects = scope === "episodic"
+        ? { episodic: true, recall: true }
+        : scope === "commitments"
+          ? { commitments: true }
+          : scope === "long_term"
+            ? { memories: true, recall: true }
+            : { pending: true, profile: false };
+      return {
+        ok: true,
+        scope,
+        cleared,
+        revision: snapshot.revision,
+        change: { type: "clear", scope },
+        affects,
+      };
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `清空失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+}
+
+/* ───────────────────────── 导出渲染（第六阶段） ───────────────────────── */
+
+function markdownList(items: Array<Record<string, unknown>>, render: (item: Record<string, any>) => string, empty: string): string[] {
+  if (items.length === 0) return [`- ${empty}`];
+  return items.map((item) => `- ${render(item)}`);
+}
+
+/** 记忆中心快照 → 人读 Markdown（导出画像与记忆，方案 §7.5）。 */
+export function renderMemoryCenterMarkdown(snapshot: Record<string, any>, exportedAt: string): string {
+  const lines: string[] = [];
+  lines.push("# NextBot 记忆导出", "");
+  lines.push(`- 导出时间：${exportedAt}`);
+  lines.push(`- 数据版本：${snapshot.revision ?? ""}`, "");
+
+  const persona = snapshot.persona ?? {};
+  lines.push("## 人设", "", "### 核心人格（只读）");
+  lines.push(...markdownList(persona.core ?? [], (item) => `【${item.section ?? "本我"}】${item.text ?? ""}`, "暂无核心人格"));
+  lines.push("", "### 相处设置");
+  lines.push(...markdownList(persona.preferences ?? persona.disposition ?? [], (item) => `${item.key ?? ""}：${item.value ?? ""}`, "暂无相处设置"));
+
+  const profile = snapshot.profile ?? {};
+  const renderProfileItem = (item: Record<string, any>) => {
+    const tags: string[] = [];
+    if (item.sectionTitle) tags.push(item.sectionTitle);
+    if (item.sourceLabel) tags.push(item.sourceLabel);
+    if (item.confidenceLabel) tags.push(item.confidenceLabel);
+    if (item.evidenceCount > 0) tags.push(`依据 ${item.evidenceCount} 次`);
+    if (item.pinned) tags.push("已固定");
+    if (item.suppressed) tags.push("暂不使用");
+    return `${item.text ?? item.topic ?? ""}${tags.length ? `（${tags.join("，")}）` : ""}`;
+  };
+  lines.push("", "## 画像", "", "### 已确认");
+  lines.push(...markdownList(profile.confirmed ?? [], renderProfileItem, "暂无已确认画像"));
+  lines.push("", "### 最近学到");
+  lines.push(...markdownList(profile.recent ?? [], renderProfileItem, "最近 7 天没有新学到的内容"));
+  lines.push("", "### 待确认");
+  lines.push(...markdownList(profile.pending ?? [], (item) => `[${item.topic ?? "待确认"}] ${item.text ?? item.note ?? ""}${item.reason ? `（${item.reason}）` : ""}`, "暂无待确认"));
+  lines.push("", "### 历史与变更");
+  lines.push(...markdownList(profile.history ?? [], (item) => `${item.label ?? "历史"}：${item.text ?? ""}${item.at ? `（${item.at}）` : ""}`, "暂无历史"));
+  if ((profile.observations ?? []).length > 0) {
+    lines.push("", "### 系统观察（不入画像）");
+    lines.push(...markdownList(profile.observations ?? [], (item) => `${item.text ?? ""}${item.detail ? `（${item.detail}）` : ""}`, "暂无观察"));
+  }
+
+  const memories = snapshot.memories ?? {};
+  lines.push("", "## 记忆", "", "### 长期记忆");
+  lines.push(...markdownList(memories.longTerm ?? [], (item) => `${item.text ?? ""}${item.sourceLabel ? `（${item.sourceLabel}）` : ""}`, "暂无长期记忆"));
+  lines.push("", "### 事件记忆");
+  lines.push(...markdownList(memories.episodic ?? [], (item) => `${item.eventTime ?? ""} ${item.text ?? ""}`.trim(), "暂无事件记忆"));
+  lines.push("", "### 承诺与跟进");
+  lines.push(...markdownList(memories.commitments ?? [], (item) => `[${item.status ?? "active"}] ${item.text ?? ""}${item.followAt ? `（跟进时间 ${new Date(Number(item.followAt)).toISOString()}）` : ""}`, "暂无承诺与跟进"));
+
+  const learning = snapshot.learning ?? {};
+  lines.push("", "## 学习设置");
+  lines.push(`- 自动学习：${learning.enabled === false ? "已暂停" : "开启"}`);
+  lines.push(`- 自动提交：${learning.autoCommitEnabled === false ? "关闭" : "开启"}`);
+  lines.push(`- 敏感内容待确认：${learning.pendingConfirmationEnabled === false ? "关闭" : "开启"}`);
+  lines.push("");
+  return lines.join("\n");
 }

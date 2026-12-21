@@ -67,6 +67,21 @@ function soulDir(actorId?: string): string {
   return join(legacySoulDir(), "actors", raw ? soulActorSlug(raw) : "_no_actor");
 }
 
+/**
+ * 是否允许看到/编辑冻结层（底层 SOUL 文档）。
+ * 底层人格由我们设立，只对显式配置的账号（SOUL_DOC_OWNERS，逗号分隔）开放；
+ * 普通用户接口不下发 core，也不出现 SOUL 文档入口。
+ */
+export function isSoulDocOwner(actorId?: string): boolean {
+  const who = (actorId ?? "").trim().toLowerCase();
+  if (!who) return false;
+  return (process.env.SOUL_DOC_OWNERS ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(who);
+}
+
 /** 允许从旧全局桶继承处事层的账号（迁移用；多账号部署必须显式配置，绝不猜）。 */
 function legacySoulOwners(): Set<string> {
   return new Set(
@@ -204,6 +219,28 @@ export function upsertDispositionEntry(
     "utf8",
   );
   return entries;
+}
+
+/**
+ * 删掉一条处事层默契（人设文档里用户自己删掉一行，对应 Muse SOUL「删掉你加的那段」）。
+ * 返回删除后的全量条目；key 为空返回 null。
+ */
+export function removeDispositionEntry(
+  key: string,
+  actorId?: string,
+): DispositionEntry[] | null {
+  const k = key.trim();
+  if (!k) return null;
+  ensureSeed(actorId);
+  const entries = readDispositionEntries(actorId);
+  const next = entries.filter((e) => e.key !== k);
+  if (next.length === entries.length) return entries;
+  writeFileSync(
+    join(soulDir(actorId), DISPOSITION_FILE),
+    `${DISPOSITION_HEADER}\n\n${next.length ? `${renderDisposition(next)}\n` : ""}`,
+    "utf8",
+  );
+  return next;
 }
 
 // ── 冻结层（SOUL.md）：给 App 看的分层结构 + 按行改写 ────────────────

@@ -27,6 +27,8 @@ import {
   type UnifiedLlmClient,
 } from "./unified-extractor.js";
 import { topicTagsFor } from "./travel-tagger.js";
+import { markProfileExtractionDone } from "./profile-extraction-status.js";
+import { resolveExtractorRevision } from "./extractor-revision.js";
 
 /** Mem0 add(infer:true) 抽取出的单条记忆 */
 export interface Mem0WrittenItem {
@@ -326,6 +328,14 @@ export class AgenticMemoryIngestService {
       kind: highSignal ? "fact" : "event",
     });
     if (peekMemorySuppressionStore()?.isBeforeActorClear(actorId, record.createdAt)) return [];
+    // 第二阶段收尾（2026-12-20）：实时路径已带当前画像完成统一抽取 → 成功落库/落钩子后记账，
+    // 夜间 T2 读 WAL 时按 eventId + 文本指纹跳过同一轮，不再重复抽取（多句消息指纹不一致仍交 T2 补抽）。
+    const coveredEventId = typeof extraMetadata?.sourceEventId === "string" ? extraMetadata.sourceEventId.trim() : "";
+    const markCoveredExtractionDone = () => {
+      if (extraction.profileContextApplied && coveredEventId) {
+        markProfileExtractionDone(actorId, coveredEventId, resolveExtractorRevision(), fallbackText ?? "");
+      }
+    };
     const usedFallback = !extraction.groundingApplied && extraction.memories.length === 0 && !!fallbackText;
     extraction = prepareMemoryWrite(actorId, sourceId, fallbackText ?? "", extraction).extraction!;
     const understandings =
@@ -359,6 +369,7 @@ export class AgenticMemoryIngestService {
           profileOps,
         });
       }
+      markCoveredExtractionDone();
       return [];
     }
 
@@ -476,6 +487,7 @@ export class AgenticMemoryIngestService {
       });
     }
     if (failures.length) throw new AggregateError(failures, "Memory index write incomplete");
+    markCoveredExtractionDone();
     return results;
   }
 

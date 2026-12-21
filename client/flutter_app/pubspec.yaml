@@ -1,7 +1,7 @@
 name: nextbot
 description: Nextbot MVP client
 publish_to: "none"
-version: 0.2.12+22
+version: 0.2.13+23
 environment:
   sdk: ">=3.3.0 <4.0.0"
 

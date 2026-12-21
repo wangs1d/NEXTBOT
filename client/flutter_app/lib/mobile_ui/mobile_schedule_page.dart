@@ -3,19 +3,19 @@ import "dart:async";
 import "package:flutter/material.dart";
 import "package:flutter/services.dart";
 
-import "../core/services/agent_name_store.dart";
 import "../core/services/schedule_api_client.dart";
-import "mobile_agent_home_page.dart";
 import "mobile_page_cache.dart";
 import "mobile_schedule_detail_page.dart";
+import "mobile_tab_top.dart";
 import "mobile_theme.dart";
-import "mobile_top_agent_header.dart";
 
-/// 手机端「日程」首页（2026-12-19 v8 定稿落地）。
+/// 手机端「日程」首页（2026-12-19 v8 定稿落地；2026-12-20 顶部与主界面对齐）。
 ///
 /// 设计稿 [docs/design/schedule-surface-redesign/mockup.html]（v8）：
-/// - 顶部去掉「日程」标题，换成与对话页 / 目标页同款的数字人头像 + 名字胶囊
-///   （[MobileTopAgentHeader]，128 高），点击进 Agent 主页；
+/// - 顶部不再由本页自绘「日程」标题/头像：主壳统一叠加与对话页同款的
+///   透明悬浮顶栏 [MobileTabTopBar]（菜单圆框 + 数字人头像/名字胶囊），
+///   本页整页从物理屏幕顶端铺满，滚动列表顶部按主界面同款渐隐（[MobileTabFade]），
+///   默认内容起点放在头像/名字胶囊下方一点（状态栏 + 128 + 12）；
 /// - 今日日程常驻 hero 卡（加高）：中间是当前/选中的事件卡，上下露出半隐的
 ///   前后事件卡（过去划线），支持上下滑动切换；滑离当前事件后右上出现
 ///   「回到当前」胶囊，一键回到当前/下一件事件；
@@ -46,7 +46,7 @@ class MobileSchedulePage extends StatefulWidget {
   /// 当前时刻来源（默认真实时钟；测试可注入固定时钟）。
   final DateTime Function()? now;
 
-  /// 名字兜底（AgentNameStore 未就绪时用）。
+  /// 名字兜底（主壳统一顶栏使用；保留入参兼容既有调用方）。
   final String? agentName;
 
   /// 前台可见判定（非当前 tab 时不自动轮播，避免离屏空转）。
@@ -192,6 +192,58 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         .toList(growable: false);
   }
 
+  /// 服务端分级提醒策略里的「出发」提前量（schedule-reminder-policy 的
+  /// preReminders.depart / 显式 remindBeforeMinutes）——出门准备卡优先按它倒推，
+  /// 这样页面上的出发时刻和服务端真实推送「该出门了」的时刻一致。
+  static int? _departLeadFromTask(Map<String, dynamic> task) {
+    final Object? pre = task["preReminders"];
+    if (pre is List) {
+      for (final Object? stage in pre) {
+        if (stage is! Map) continue;
+        if ((stage["stage"]?.toString() ?? "") != "depart") continue;
+        final num? offset = stage["offsetMinutes"] as num?;
+        if (offset == null) continue;
+        final int m = offset.round();
+        if (m > 0 && m <= 180) return m;
+      }
+    }
+    final Object? remindBefore = task["remindBeforeMinutes"];
+    if (remindBefore is List) {
+      int? best;
+      for (final Object? v in remindBefore) {
+        final num? n = v is num ? v : num.tryParse(v?.toString() ?? "");
+        if (n == null) continue;
+        final int m = n.round();
+        if (m > 0 && m <= 180 && (best == null || m > best)) best = m;
+      }
+      if (best != null) return best;
+    }
+    return null;
+  }
+
+  /// 无服务端计划、备注也没写字面提前量时的兜底估时：按事件场景给不同预留。
+  /// 机场/高铁留足值机安检时间，就医/面试留排队余量，聚餐/电影按市内通勤，
+  /// 运动/上课离家近就少留——避免所有事件都写死 20 分钟。
+  static int _heuristicPrepMinutes(_ScheduleEntry e) {
+    final String text = "${e.title} ${e.location} ${e.note}";
+    if (RegExp(r"机场|航班|乘机|值机|登机|候机|飞机").hasMatch(text)) return 90;
+    if (RegExp(r"高铁|火车站|动车|客运站|汽车站|码头|港口|候车").hasMatch(text)) {
+      return 45;
+    }
+    if (RegExp(r"医院|看牙|牙医|体检|复诊|门诊|看病|挂号|面试|考试|笔试|办证|签证|政务|银行")
+        .hasMatch(text)) {
+      return 40;
+    }
+    if (RegExp(r"聚餐|吃饭|晚饭|午饭|早饭|约会|咖啡|电影|演出|看展|展览|剧场|剧院|生日|婚礼|聚会|拜访")
+        .hasMatch(text)) {
+      return 25;
+    }
+    if (RegExp(r"健身|运动|跑步|游泳|瑜伽|球|上课|课程|培训").hasMatch(text)) {
+      return 15;
+    }
+    return 20;
+  }
+
   /// 服务端任务记录 → 展示条目（口径同日历页：重复提醒按 occurrences 逐条展开，
   /// 已响过的实例划线保留，绝不因为时间过去就消失）。
   List<_ScheduleEntry> _parse(
@@ -213,7 +265,9 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
       if (title.isEmpty) continue;
       final String id = t["taskId"]?.toString() ?? "";
       final String location = (t["location"]?.toString() ?? "").trim();
-      final String note = (t["description"] ?? t["notes"] ?? "").toString().trim();
+      final String note =
+          (t["description"] ?? t["notes"] ?? "").toString().trim();
+      final int? departLead = _departLeadFromTask(t);
 
       final Set<int> fired = <int>{};
       final Object? rawFired = t["firedOccurrences"];
@@ -253,6 +307,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
           note: note,
           completed: fired.contains(at.millisecondsSinceEpoch) ||
               (taskCompleted && fired.isEmpty),
+          departLeadMinutes: departLead,
         ));
       }
     }
@@ -300,10 +355,8 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
 
   static final RegExp _importantRe =
       RegExp(r"生日|纪念日|周年|婚礼|满月|乔迁|七夕|情人节|母亲节|父亲节|中秋|端午|除夕");
-  static final RegExp _pendingRe =
-      RegExp(r"待定|还没定时间|还没定日子|还没定哪天|还没约|抽空|找时间");
-  static final RegExp _cueRe =
-      RegExp(r"还没|没定|待定|记得|帮我|订|预约|续|准备|安排");
+  static final RegExp _pendingRe = RegExp(r"待定|还没定时间|还没定日子|还没定哪天|还没约|抽空|找时间");
+  static final RegExp _cueRe = RegExp(r"还没|没定|待定|记得|帮我|订|预约|续|准备|安排");
 
   bool _isPast(_ScheduleEntry e, DateTime now) =>
       e.completed || !e.at.isAfter(now);
@@ -402,7 +455,8 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         (current.location.isNotEmpty || current.note.isNotEmpty)) {
       prep = current;
       // 备注里写明了几点出发（如「18:05 出发」）→ 以它为准算提前量；
-      // 否则按「N 分钟」路程倒推，再不行默认预留 20 分钟。
+      // 否则按「N 分钟」路程倒推；再否则用服务端提醒策略的出发提前量，
+      // 最后才按事件场景（机场/就医/聚餐/运动…）兜底估时。
       final RegExpMatch? hm =
           RegExp(r"(\d{1,2})[:：](\d{2})\s*出发").firstMatch(current.note);
       if (hm != null) {
@@ -426,6 +480,10 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         if (m != null) {
           final int? v = int.tryParse(m.group(1)!);
           if (v != null && v > 0 && v <= 180) prepMinutes = v;
+        } else if (current.departLeadMinutes != null) {
+          prepMinutes = current.departLeadMinutes!;
+        } else {
+          prepMinutes = _heuristicPrepMinutes(current);
         }
         prepDeparture = current.at.subtract(Duration(minutes: prepMinutes));
       }
@@ -522,19 +580,6 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     );
   }
 
-  void _openAgentHome() {
-    final String name = (AgentNameStore.instance.name.value ??
-            widget.agentName ??
-            "")
-        .trim();
-    if (name.isEmpty) return;
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => MobileAgentHomePage(agentName: name),
-      ),
-    );
-  }
-
   void _onActionTap() {
     final VoidCallback? go = widget.onGoToChat;
     if (go != null) go();
@@ -549,23 +594,12 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     final DateTime now = _now();
     final _Derived d = _derive(now);
 
+    // 整页从物理顶端铺满（主壳已去掉顶部 SafeArea）：底色铺到状态栏后面，
+    // 顶栏由主壳统一叠加的 [MobileTabTopBar] 承担；本页只把可滚动内容包进
+    // 与对话页同款的顶部渐隐遮罩，列表顶部留白 = 状态栏 + 悬浮顶栏 + 12。
     return ColoredBox(
       color: p.background,
-      child: Column(
-        children: <Widget>[
-          SizedBox(
-            height: 128,
-            child: Center(
-              child: MobileTopAgentHeader(
-                agentName: widget.agentName,
-                avatarKey: const ValueKey<String>("mobile-dh-schedule-top"),
-                onTap: _openAgentHome,
-              ),
-            ),
-          ),
-          Expanded(child: _buildBody(c, now, d)),
-        ],
-      ),
+      child: MobileTabFade(child: _buildBody(c, now, d)),
     );
   }
 
@@ -623,7 +657,14 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
 
     return ListView(
       controller: _pageScrollCtrl,
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      // 默认起点在悬浮顶栏（头像 + 名字胶囊）下方一点；向上滚动时内容穿过
+      // 顶栏下方，由 MobileTabFade 渐隐溶解（与对话页同款）。
+      padding: EdgeInsets.fromLTRB(
+        16,
+        MediaQuery.paddingOf(context).top + kMobileTopBarHeight + kMobileTopContentGap,
+        16,
+        12,
+      ),
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -899,15 +940,13 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
       onVerticalDragCancel: resetDrag,
       child: AnimatedSlide(
         offset: Offset(0, _heroDrag * 0.35 / 212),
-        duration: _heroDragging
-            ? Duration.zero
-            : const Duration(milliseconds: 220),
+        duration:
+            _heroDragging ? Duration.zero : const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
         child: AnimatedScale(
           scale: 1 - _heroDrag.abs() / 1800,
-          duration: _heroDragging
-              ? Duration.zero
-              : const Duration(milliseconds: 220),
+          duration:
+              _heroDragging ? Duration.zero : const Duration(milliseconds: 220),
           curve: Curves.easeOutCubic,
           child: SizedBox(
             height: 212,
@@ -948,7 +987,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
                       onTap: () => select(idx + 1),
                     ),
                   ),
-            // 主卡最后画（等价设计稿 z-index: 2），压住上下半隐卡被遮住的部分。
+                // 主卡最后画（等价设计稿 z-index: 2），压住上下半隐卡被遮住的部分。
                 // 切事件时按方向滑入滑出 + 淡入 + 轻微缩放，避免生硬瞬切。
                 Positioned(
                   top: 28,
@@ -964,9 +1003,10 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
                         reverseDuration: const Duration(milliseconds: 180),
                         switchInCurve: Curves.easeOutCubic,
                         switchOutCurve: Curves.easeInCubic,
-                        transitionBuilder: (Widget child, Animation<double> anim) {
-                          final bool incoming =
-                              child.key == ValueKey<String>("hero_main_$mainKey");
+                        transitionBuilder:
+                            (Widget child, Animation<double> anim) {
+                          final bool incoming = child.key ==
+                              ValueKey<String>("hero_main_$mainKey");
                           final Offset begin = incoming
                               ? Offset(0, 0.09 * _heroDir)
                               : Offset(0, -0.05 * _heroDir);
@@ -1365,9 +1405,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
                   border: Border.all(
                     color: past
                         ? c.border
-                        : (c.dark
-                            ? c.borderStrong
-                            : const Color(0xFFE2E2E7)),
+                        : (c.dark ? c.borderStrong : const Color(0xFFE2E2E7)),
                     width: 1,
                   ),
                 ),
@@ -1674,9 +1712,8 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   Widget _buildNext7Row(_C c, DateTime now, _ScheduleEntry e) {
     final String? pillLabel = _actionPillLabel(e);
     final String days = _daysUntil(e.at, now);
-    final String extra = e.note.isNotEmpty
-        ? e.note
-        : (e.location.isNotEmpty ? e.location : "");
+    final String extra =
+        e.note.isNotEmpty ? e.note : (e.location.isNotEmpty ? e.location : "");
     final String sub = extra.isEmpty ? days : "$days · $extra";
     return _Pressable(
       pressedScale: 0.995,
@@ -1855,9 +1892,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         <MapEntry<IconData, String>>[
       MapEntry<IconData, String>(
         Icons.check_circle_outline_rounded,
-        e.location.isNotEmpty
-            ? "目的地 · ${e.location}"
-            : "地点还没定，记得确认",
+        e.location.isNotEmpty ? "目的地 · ${e.location}" : "地点还没定，记得确认",
       ),
       MapEntry<IconData, String>(
         Icons.near_me_outlined,
@@ -1964,8 +1999,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   // —— 重要的日子 ——
   Widget _buildMemCard(_C c, DateTime now, _Derived d) {
     final _ScheduleEntry e = d.mem!;
-    final String note =
-        e.note.isNotEmpty ? e.note : "要不要提前准备点什么？";
+    final String note = e.note.isNotEmpty ? e.note : "要不要提前准备点什么？";
     return _cardShell(
       c,
       child: Column(
@@ -2087,6 +2121,7 @@ class _ScheduleEntry {
     required this.location,
     required this.note,
     required this.completed,
+    this.departLeadMinutes,
   });
 
   final String id;
@@ -2095,6 +2130,9 @@ class _ScheduleEntry {
   final String location;
   final String note;
   final bool completed;
+
+  /// 服务端提醒策略给出的出发提前量（分钟）；null=无计划，页面按场景兜底估时。
+  final int? departLeadMinutes;
 }
 
 class _Derived {
@@ -2145,14 +2183,14 @@ class _C {
   final Color text2;
   final Color muted;
 
-  Color get surface2 => dark ? const Color(0xFF242428) : const Color(0xFFF4F4F6);
-  Color get surface3 => dark ? const Color(0xFF2C2C31) : const Color(0xFFECECEF);
-  Color get border => dark
-      ? Colors.white.withValues(alpha: 0.075)
-      : const Color(0xFFECECEF);
-  Color get borderStrong => dark
-      ? Colors.white.withValues(alpha: 0.14)
-      : const Color(0xFFD9D9DE);
+  Color get surface2 =>
+      dark ? const Color(0xFF242428) : const Color(0xFFF4F4F6);
+  Color get surface3 =>
+      dark ? const Color(0xFF2C2C31) : const Color(0xFFECECEF);
+  Color get border =>
+      dark ? Colors.white.withValues(alpha: 0.075) : const Color(0xFFECECEF);
+  Color get borderStrong =>
+      dark ? Colors.white.withValues(alpha: 0.14) : const Color(0xFFD9D9DE);
   Color get pillBg => dark ? Colors.white : const Color(0xFF111112);
   Color get pillFg => dark ? Colors.black : Colors.white;
   Color get dot => dark ? const Color(0xFF5E5E68) : const Color(0xFFC4C4CB);

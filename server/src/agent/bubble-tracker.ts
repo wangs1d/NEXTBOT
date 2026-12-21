@@ -1,9 +1,12 @@
+import { canonicalAssistantBubbleId } from "../services/assistant-message-id.js";
+
 /**
- * BubbleTracker —— 气泡块 id 分配与记账（2026-11-25 交付架构）。
+ * BubbleTracker —— 助手消息 id 分配与记账（2026-11-25 交付架构；2026-12-20 ID 统一）。
  *
- * 唯一写入路径是流式：`appendStreamBlock` 按分段器块边界开新块/续写当前块，
- * 块 id（`assistant-$traceId-bN`，N 从 1 递增；避开历史垫词气泡的 `interim-`
- * 保留前缀，见 main.dart 去重逻辑）随 `chat.assistant_chunk` 实时下发。
+ * 唯一写入路径是流式：`appendStreamBlock` 按分段器块边界开新块/续写当前块。
+ * 每条消息只有一个持久化 id（对齐主流 IM 单 message_id，不再有首泡 `-b1` 别名）：
+ *   - 本轮第 1 条消息 → baseMessageId（`assistant-<用户消息id>`）
+ *   - 后续消息         → `${baseMessageId}-b2`、`-b3`…
  * 流式块就是最终呈现——done 的 bubbles 对账数组只是本账本照实快照
  * （id+文本），客户端按 id 原地定稿，不存在 done 重建/重排的另一套分配。
  *
@@ -32,7 +35,10 @@ export class BubbleTracker {
   appendStreamBlock(text: string, openNew: boolean): string {
     if (openNew || this.bubbles.length === 0) {
       this.seq += 1;
-      this.bubbles.push({ id: `${this.baseMessageId}-b${this.seq}`, text });
+      this.bubbles.push({
+        id: canonicalAssistantBubbleId(this.baseMessageId, this.seq - 1),
+        text,
+      });
     } else {
       this.bubbles[this.bubbles.length - 1].text += text;
     }

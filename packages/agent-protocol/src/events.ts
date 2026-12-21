@@ -237,6 +237,16 @@ export const ServerEventType = {
    */
   ChatStreamReset: "chat.stream_reset",
   /**
+   * 生成中过程预览（2026-12-20 协议分层，对齐主流「预览思考 ≠ 消息」）：
+   * 模型流式产出的临时文本（工具调用前的过程话、最终回答的逐字预览）。
+   * 瞬态帧，不携带气泡 id/order，不写 WAL、不进历史、不持久化。
+   * 客户端只在本轮临时生成位渲染；chat.stream_reset 或 chat.assistant_done
+   * 到达时丢弃，正式消息一律以 done（bubbles/finalText）为准。
+   *
+   * payload: { sessionId, traceId, threadId, chunk, sequence, phase, kind, final }
+   */
+  ChatTurnProgress: "chat.turn_progress",
+  /**
    * 「边说边出图」：媒体搜索工具（search_images / search_images_batch /
    * search_videos）执行成功的瞬间推送该批结构化媒体卡片，前端立即把它们
    * 插到当前流式回复正文下方（pendingMediaCards），无需等 LLM 打完字。

@@ -91,6 +91,55 @@ void main() {
     expect(t.noteIds, <String>["note-1"]);
   });
 
+  test("用户实拍 / 相册照片排在缩略图预热队列最前", () {
+    final Map<String, dynamic> body = <String, dynamic>{
+      "ok": true,
+      "groups": <dynamic>[
+        <String, dynamic>{
+          "sessionId": "s-gen",
+          "items": <String, dynamic>{
+            "images": <dynamic>[
+              <String, dynamic>{
+                "name": "g1.png",
+                "url": "/agent/images/u/g1.png",
+                "source": "generated",
+              },
+              <String, dynamic>{
+                "name": "g2.png",
+                "url": "/agent/images/u/g2.png",
+                "source": "search",
+              },
+            ],
+          },
+        },
+        <String, dynamic>{
+          "sessionId": "s-user",
+          "items": <String, dynamic>{
+            "images": <dynamic>[
+              <String, dynamic>{
+                "name": "c1.jpg",
+                "url": "/agent/images/u/c1.jpg",
+                "source": "camera",
+              },
+              <String, dynamic>{
+                "name": "a1.jpg",
+                "url": "/agent/images/u/a1.jpg",
+                "source": "gallery",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    final WarmTargets t = StartupMediaPrefetch.collectTargets(body);
+    expect(t.thumbs, hasLength(4));
+    expect(t.thumbs[0], endsWith("/agent/images/u/c1.jpg?w=400"));
+    expect(t.thumbs[1], endsWith("/agent/images/u/a1.jpg?w=400"));
+    expect(t.thumbs[2], endsWith("/agent/images/u/g1.png?w=400"));
+    expect(t.thumbs[3], endsWith("/agent/images/u/g2.png?w=400"));
+    expect(t.originals.first, endsWith("/agent/images/u/c1.jpg"));
+  });
+
   test("文件 MIME 推断覆盖资料库实际产物类型", () {
     expect(LocalFileOpener.mimeOf("报告.pdf"), "application/pdf");
     expect(LocalFileOpener.mimeOf("数据表.xlsx"), contains("spreadsheet"));

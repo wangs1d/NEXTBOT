@@ -75,11 +75,9 @@ List<Map<String, dynamic>> _sampleTasks() {
     _task("t3", "和小林吃晚饭", at(19, 18, 30),
         location: "一坐一忘 · 云岩区", description: "管家已订好 2 人位，18:05 出发刚好"),
     _task("t4", "英语打卡 30 分钟", at(19, 20, 30)),
-    _task("t5", "周末请爸妈吃饭", at(20, 12, 0),
-        description: "来自 12/16 的对话 · 还没定时间"),
+    _task("t5", "周末请爸妈吃饭", at(20, 12, 0), description: "来自 12/16 的对话 · 还没定时间"),
     _task("t6", "车险到期续保", at(21, 10, 0), description: "去年 4,200 元"),
-    _task("t7", "和小林约看展", at(22, 15, 0),
-        description: "来自 12/18 的对话 · 还没定日子"),
+    _task("t7", "和小林约看展", at(22, 15, 0), description: "来自 12/18 的对话 · 还没定日子"),
     _task("t8", "妈妈生日", at(24, 9, 0),
         description: "礼物还没准备，要不要一起想想？\n上次送她的围巾她很喜欢，这次可以换样别的。"),
     _task("t9", "平安夜 · 家庭聚餐", at(24, 18, 0), description: "订餐厅还没定"),
@@ -133,13 +131,16 @@ void main() {
     AgentNameStore.instance.name.value = "king";
   });
 
-  testWidgets("顶栏：头像 + 名字胶囊，无「日程」大标题；今日 hero 上下半隐事件与默认下一件",
+  testWidgets("顶栏由主壳统一叠加：页内无自绘头像/名字与「日程」标题；今日 hero 上下半隐事件与默认下一件",
       (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
     await tester.pumpAndSettle();
 
-    expect(find.text("king"), findsOneWidget);
+    // 2026-12-20 顶部与主界面对齐：头像 + 名字胶囊 + 菜单圆框移入主壳
+    // 统一悬浮顶栏（MobileTabTopBar），页面自身不再重复渲染。
+    expect(find.text("king"), findsNothing);
+    expect(find.byType(AppBar), findsNothing);
     expect(find.text("日程"), findsNothing);
     expect(find.text("今日日程"), findsOneWidget);
     expect(find.textContaining("12月19日 周六 · 已完成 2 / 4"), findsOneWidget);
@@ -196,7 +197,8 @@ void main() {
     expect(find.text("回到当前"), findsNothing);
   });
 
-  testWidgets("按下即反馈：pointer down 当帧主卡缩放，松手/取消立即回弹", (WidgetTester tester) async {
+  testWidgets("按下即反馈：pointer down 当帧主卡缩放，松手/取消立即回弹",
+      (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
     await tester.pumpAndSettle();
@@ -300,7 +302,8 @@ void main() {
         lessThanOrEqualTo(winRect.bottom + 0.5));
   });
 
-  testWidgets("待定时间 / 重要的日子 / 出门准备卡由数据派生，自动轮播依次切换", (WidgetTester tester) async {
+  testWidgets("待定时间 / 重要的日子 / 出门准备卡由数据派生，自动轮播依次切换",
+      (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(
       _sampleTasks(),
@@ -361,6 +364,63 @@ void main() {
     expect(find.text("近日要事"), findsOneWidget);
   });
 
+  testWidgets("出门准备按事件场景动态给提前量（机场 90 分钟），不再一律 20 分钟",
+      (WidgetTester tester) async {
+    _useDevice(tester);
+    final DateTime morning = DateTime(2026, 12, 19, 8, 0);
+    final Map<String, dynamic> airport = _task(
+      "a1",
+      "飞北京",
+      DateTime(2026, 12, 19, 10, 0),
+      location: "贵阳龙洞堡机场 T3",
+      description: "值机别误了",
+    );
+    final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[
+      _task("a0", "晨会", DateTime(2026, 12, 19, 7, 0),
+          status: "completed", fired: true),
+      airport,
+      _task("a2", "英语打卡", DateTime(2026, 12, 19, 20, 30)),
+    ];
+    await tester.pumpWidget(_wrap(tasks, now: () => morning));
+    await tester.pumpAndSettle();
+
+    expect(find.text("出门准备"), findsOneWidget);
+    expect(find.text("08:30"), findsOneWidget);
+    expect(find.text("预留 90 分钟 · 08:30 出发，10:00 到贵阳龙洞堡机场 T3"), findsOneWidget);
+    expect(find.text("提前 90 分钟出发，08:30 出门"), findsOneWidget);
+  });
+
+  testWidgets("出门准备优先采用服务端提醒策略的出发提前量", (WidgetTester tester) async {
+    _useDevice(tester);
+    final DateTime now = DateTime(2026, 12, 19, 17, 40);
+    final Map<String, dynamic> dinner = _task(
+      "s1",
+      "和小林吃晚饭",
+      DateTime(2026, 12, 19, 18, 30),
+      location: "一坐一忘 · 云岩区",
+    );
+    dinner["preReminders"] = <Map<String, dynamic>>[
+      <String, dynamic>{
+        "offsetMinutes": 35,
+        "stage": "depart",
+        "label": "该出门了"
+      },
+    ];
+    final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[
+      _task("s0", "客户电话会", DateTime(2026, 12, 19, 14, 0),
+          status: "completed", fired: true),
+      dinner,
+      _task("s2", "英语打卡", DateTime(2026, 12, 19, 20, 30)),
+    ];
+    await tester.pumpWidget(_wrap(tasks, now: () => now));
+    await tester.pumpAndSettle();
+
+    expect(find.text("出门准备"), findsOneWidget);
+    expect(find.text("17:55"), findsOneWidget);
+    expect(find.text("预留 35 分钟 · 17:55 出发，18:30 到一坐一忘"), findsOneWidget);
+    expect(find.text("提前 35 分钟出发，17:55 出门"), findsOneWidget);
+  });
+
   testWidgets("非前台 tab 不自动轮播", (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(
@@ -400,7 +460,8 @@ void main() {
     expect(find.text("4 件安排"), findsOneWidget);
   });
 
-  testWidgets("refresh() 重拉：数据源变化后首页文案同步更新；空数据落空态", (WidgetTester tester) async {
+  testWidgets("refresh() 重拉：数据源变化后首页文案同步更新；空数据落空态",
+      (WidgetTester tester) async {
     _useDevice(tester);
     final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[
       _task("t1", "项目评审会", DateTime(2026, 12, 19, 18, 0)),

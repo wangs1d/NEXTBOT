@@ -353,6 +353,20 @@ function createEmptyConversationMemory(): SessionConversationMemory {
   };
 }
 
+/**
+ * 会话键归属判定：主线程即裸 actorId；笔记/旁聊/旧 master/渠道隔离会话带固定前缀，
+ * 统一在此收口（与 master-chat-session.ts 的键规则保持一致）。
+ */
+function sessionBelongsToActor(sessionId: string, actorId: string): boolean {
+  if (!sessionId || !actorId) return false;
+  if (sessionId === actorId) return true;
+  if (sessionId.startsWith(`side:${actorId}:`)) return true;
+  if (sessionId === `notes:${actorId}` || sessionId.startsWith(`notes:${actorId}:`)) return true;
+  if (sessionId === `master:${actorId}`) return true;
+  if (sessionId.startsWith(`${actorId}@`)) return true;
+  return false;
+}
+
 export class ShortTermMemoryGatewayService {
   private readonly filePath: string;
   private data: PersistedTaskState = { sessions: {} };
@@ -557,12 +571,19 @@ export class ShortTermMemoryGatewayService {
   }
 
   /**
-   * 夜间巩固：关闭所有会话里悬空的 agent 问句（问句不再跨夜复发）。
+   * 夜间巩固：关闭会话里悬空的 agent 问句（问句不再跨夜复发）。
    * 不删除①原文窗口与情景日志中的问句本体——只清状态槽里的"待追问"标记。
+   *
+   * 传 actorIds 时按账号归属收口（夜间巩固逐用户隔离，2026-12-21）：只关闭属于
+   * 这些账号的会话，禁止一次巩固把别的用户的待追问状态清掉。不传保持全局口径
+   * 兼容旧调用/测试。
    */
-  closePendingQuestions(): number {
+  closePendingQuestions(actorIds?: string[]): number {
+    const scoped = actorIds !== undefined;
+    const owners = scoped ? actorIds!.filter((id) => typeof id === "string" && id.trim()) : [];
     let closed = 0;
-    for (const state of Object.values(this.data.sessions)) {
+    for (const [sessionId, state] of Object.entries(this.data.sessions)) {
+      if (scoped && !owners.some((actorId) => sessionBelongsToActor(sessionId, actorId))) continue;
       if (state.conversationMemory?.pendingQuestion) {
         state.conversationMemory.pendingQuestion = null;
         closed += 1;

@@ -119,6 +119,11 @@ export type WalTranscriptTurn = {
   extra?: Record<string, unknown>;
 };
 
+import {
+  assistantBaseIdFromAny,
+  canonicalizeAssistantBubbles,
+} from "./assistant-message-id.js";
+
 /** WAL 行信封字段：描述「这条消息是谁的、什么时候到的、版本几号」，不是内容。 */
 const WAL_ENVELOPE_KEYS = new Set([
   "ts",
@@ -463,6 +468,8 @@ function applyTypedPayload(turn: WalTranscriptTurn, entry: WalRawEntry): void {
     if (urls.length > 0) turn.userImageUrls = urls;
   }
   // 分泡对账数组：只收 id+text 均非空串的泡，整轮至少一泡才挂字段。
+  // ID 统一（2026-12-20）：无论存量 WAL 写的是旧 -b1/-bf 还是新规范 id，
+  // 读取侧一律按顺序折叠为「首泡=assistant-<uid>，后续=-b2/-b3…」。
   if (Array.isArray(entry.bubbles)) {
     const cleanBubbles = entry.bubbles
       .filter(
@@ -478,7 +485,18 @@ function applyTypedPayload(turn: WalTranscriptTurn, entry: WalRawEntry): void {
         text: b.text,
         ...(typeof b.order === "number" && b.order > 0 ? { order: b.order } : {}),
       }));
-    if (cleanBubbles.length > 0) turn.bubbles = cleanBubbles;
+    if (cleanBubbles.length > 0) {
+      const anchor =
+        turn.clientMessageId?.trim() ||
+        entry.messageId?.trim() ||
+        "";
+      const base = anchor
+        ? (anchor.startsWith("assistant-") ? anchor : `assistant-${anchor}`)
+        : assistantBaseIdFromAny(cleanBubbles[0]!.id);
+      turn.bubbles = base
+        ? canonicalizeAssistantBubbles(base, cleanBubbles)
+        : cleanBubbles;
+    }
   }
   if (
     entry.summaryCard &&

@@ -189,6 +189,24 @@ export function settleFollowUpCommitment(
   }
 }
 
+/**
+ * 第六阶段（2026-12-20）：用户一键清空某类记忆 → 删除该 actor 的全部跟进事件（follow_up）。
+ * 只删 actorId 自己的行，不触碰提醒承诺（kind != 'follow_up'）；返回删除行数。
+ */
+export function deleteFollowUpCommitmentsForActor(dbPath: string | undefined, actorId: string): number {
+  const db = openAgenticSqlite(dbPath);
+  try {
+    ensureCommitmentTable(db);
+    const info = db
+      .prepare(`DELETE FROM commitments WHERE actor_id = ? AND kind = 'follow_up'`)
+      .run(actorId);
+    if (info.changes > 0) invalidateCommitmentCache(actorId);
+    return Number(info.changes ?? 0);
+  } finally {
+    db.close();
+  }
+}
+
 /** 任务创建/更新为 active → upsert 一行 active 承诺（幂等）。 */
 export function upsertScheduleCommitment(input: ScheduleCommitmentInput): void {
   const text = input.text.trim();

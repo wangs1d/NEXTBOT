@@ -23,6 +23,8 @@ import {
 import { readMessageTimestampMeta } from "../../external-model/chat-thread-ts-meta.js";
 import { sideChatSessionId } from "../../agent/master-chat-session.js";
 import { getSideChatRegistry } from "../../services/side-chat-registry.js";
+import { readActorTranscript } from "../../services/wal-transcript.js";
+import type { WalTranscriptTurn } from "../../services/wal-transcript.js";
 
 interface ThreadSummary {
   preview: string;
@@ -72,6 +74,51 @@ function threadSummary(sessionId: string): ThreadSummary {
   return { preview, messageCount: count, lastAt };
 }
 
+function walTurnSummaryText(turn: WalTranscriptTurn): string {
+  const assistant = (turn.assistantText ?? "").trim();
+  if (assistant) return assistant;
+  const user = (turn.userText ?? "").trim();
+  if (user) return user;
+  if (turn.voiceMessage) return "[语音消息]";
+  if (turn.mediaCards?.length || turn.userImageUrls?.length || turn.pushedCards?.length) {
+    return "[图片/卡片消息]";
+  }
+  return "";
+}
+
+/**
+ * WAL 兜底摘要（2026-12-20 根修）：统一消息日志才是全量消息真相，线程可能因为
+ * 历史/边界路径没落正文（如纯语音条回复轮），只要 WAL 里该 threadId 有轮次就
+ * 算「有内容」，不能因为线程里 0 条文本就当成空旁聊反复复用。
+ */
+async function walThreadSummary(actorId: string, sessionId: string): Promise<ThreadSummary> {
+  try {
+    const turns = await readActorTranscript(actorId, undefined, sessionId);
+    let preview = "";
+    let count = 0;
+    let lastAt: number | null = null;
+    for (const turn of turns) {
+      const text = walTurnSummaryText(turn).replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      count += 1;
+      preview = text.slice(0, 90);
+      const ts = turn.replyTs ?? turn.ts ?? turn.replyOrder ?? turn.order;
+      if (typeof ts === "number" && ts > 0 && (lastAt == null || ts > lastAt)) lastAt = ts;
+    }
+    return { preview, messageCount: count, lastAt };
+  } catch {
+    return { preview: "", messageCount: 0, lastAt: null };
+  }
+}
+
+/** 线程摘要优先；线程里没内容时再用 WAL 兜底判定是否真的从未发过消息。 */
+async function summarizeThread(actorId: string, sessionId: string): Promise<ThreadSummary> {
+  const fromThread = threadSummary(sessionId);
+  if (fromThread.messageCount > 0) return fromThread;
+  const fromWal = await walThreadSummary(actorId, sessionId);
+  return fromWal.messageCount > 0 ? fromWal : fromThread;
+}
+
 export function registerSideChatRoutes(app: FastifyInstance): void {
   const registry = getSideChatRegistry();
 
@@ -84,21 +131,24 @@ export function registerSideChatRoutes(app: FastifyInstance): void {
       if (!actorId) return;
       const q = String(request.query?.q ?? "").trim().toLowerCase();
       const entries = await registry.list(actorId);
-      const chats = entries.map((entry) => {
-        const summary = threadSummary(sideChatSessionId(actorId, entry.id));
-        return {
-          id: entry.id,
-          sessionId: sideChatSessionId(actorId, entry.id),
-          title: entry.title,
-          preview: summary.preview,
-          messageCount: summary.messageCount,
-          createdAt: entry.createdAt,
-          updatedAt:
-            summary.lastAt != null
-              ? new Date(summary.lastAt).toISOString()
-              : entry.updatedAt,
-        };
-      });
+      const chats = await Promise.all(
+        entries.map(async (entry) => {
+          const sessionId = sideChatSessionId(actorId, entry.id);
+          const summary = await summarizeThread(actorId, sessionId);
+          return {
+            id: entry.id,
+            sessionId,
+            title: entry.title,
+            preview: summary.preview,
+            messageCount: summary.messageCount,
+            createdAt: entry.createdAt,
+            updatedAt:
+              summary.lastAt != null
+                ? new Date(summary.lastAt).toISOString()
+                : entry.updatedAt,
+          };
+        }),
+      );
       const filtered = q
         ? chats.filter(
             (c) => c.title.toLowerCase().includes(q) || c.preview.toLowerCase().includes(q),
@@ -120,7 +170,7 @@ export function registerSideChatRoutes(app: FastifyInstance): void {
       if (!String(body.title ?? "").trim()) {
         for (const entry of await registry.list(actorId)) {
           const sessionId = sideChatSessionId(actorId, entry.id);
-          if (threadSummary(sessionId).messageCount === 0) {
+          if ((await summarizeThread(actorId, sessionId)).messageCount === 0) {
             return {
               ok: true,
               reused: true,

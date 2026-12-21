@@ -421,6 +421,28 @@ export class StreamSegmenter {
     await this.chain;
   }
 
+  /**
+   * 工具边界重置（2026-12-20 协议分层）：工具调用前流出的文本属于本轮
+   * 过程预览（瞬态），不参与正式回答的分段/去重/形态裁决。调用方先
+   * awaitPending() 再调用本方法，工具返回后的最终回答从干净状态重新分段。
+   */
+  resetForToolBoundary(): void {
+    this.buffer = "";
+    this.rawInput = "";
+    this.blockBuffer = "";
+    this.tailBuffer = "";
+    this.declTail = "";
+    this.heldFirst = null;
+    this.interimDone = !this.holdFirstSentence;
+    this.mdState = freshMdState();
+    this.bubbleCount = 0;
+    this.lastCutWasNewline = false;
+    this.emittedText = "";
+    this.streamBlockCount = 0;
+    this.formTracker.reset();
+    this.documentBubbleStarted = false;
+  }
+
   /** 丢弃缓冲并停止后续推送（例如 turn 过期）。 */
   discard(): void {
     this.disposed = true;

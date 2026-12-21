@@ -266,6 +266,164 @@ test("daily buffer survives a failed Dreaming ingest", withScrubbedLlmEnv(async 
   }
 }));
 
+test("睡眠巩固不会把知识提升产物反复回灌，且单条摘要受硬上限约束", async () => {
+  await withMemoryService(async (service, getStore) => {
+    const padding = "补充背景信息".repeat(2000);
+    for (const text of [
+      `Project Aurora planning prefers short morning reviews. ${padding}`,
+      `Project Aurora planning includes a weekly risk review. ${padding}`,
+      `Project Aurora planning works best with written decisions. ${padding}`,
+    ]) {
+      await service.ingest("user-growth", text, "chat:user", {
+        metadata: { salience: 0.75, userImportance: 0.7 },
+      });
+    }
+    for (const node of Object.values(getStore().nodes)) {
+      assert.ok(node.summary.length <= 4000, `单条摘要应按硬上限截断，实际 ${node.summary.length}`);
+    }
+
+    const [first] = await service.runSleepCycleForActors(["user-growth"]);
+    assert.ok(first && first.knowledgePromotedCount >= 1);
+    const promotedAfterFirst = Object.values(getStore().nodes).filter(
+      (node) => node.source === "system:knowledge_promotion",
+    );
+    assert.equal(promotedAfterFirst.length, 1);
+    for (const node of promotedAfterFirst) {
+      assert.ok(node.summary.includes("主题"));
+      assert.ok(node.summary.length <= 1200, `提升产物应受产物上限约束，实际 ${node.summary.length}`);
+    }
+
+    // 再跑两夜：提升产物不再作为素材回灌，节点数量与体积不增长
+    await service.runSleepCycleForActors(["user-growth"]);
+    await service.runSleepCycleForActors(["user-growth"]);
+    const after = Object.values(getStore().nodes);
+    const promotedAfterThree = after.filter((node) => node.source === "system:knowledge_promotion");
+    assert.equal(promotedAfterThree.length, promotedAfterFirst.length);
+    assert.ok(after.every((node) => node.summary.length <= 4000));
+  });
+});
+
+test("睡眠巩固按 actor 严格隔离：各账号只用自己的节点提炼，互不串数据", async () => {
+  await withMemoryService(async (service, getStore) => {
+    const actorA = "user-isolate-a";
+    const actorB = "user-isolate-b";
+    const textsA = [
+      "MARKER_ALPHA_UNIQUE 极光方案甲清晨短会",
+      "MARKER_ALPHA_UNIQUE 极光方案甲每周风险评审",
+      "MARKER_ALPHA_UNIQUE 极光方案甲书面决策",
+    ];
+    const textsB = [
+      "MARKER_BETA_UNIQUE 极光方案乙深夜复盘",
+      "MARKER_BETA_UNIQUE 极光方案乙每日代码审查",
+      "MARKER_BETA_UNIQUE 极光方案乙口头同步",
+    ];
+    for (const text of textsA) {
+      await service.ingest(actorA, text, "chat:user", {
+        metadata: { salience: 0.75, userImportance: 0.7 },
+      });
+    }
+    for (const text of textsB) {
+      await service.ingest(actorB, text, "chat:user", {
+        metadata: { salience: 0.75, userImportance: 0.7 },
+      });
+    }
+
+    await service.runSleepCycleForActors([actorA, actorB]);
+
+    const promotedA = Object.values(getStore().nodes).filter(
+      (node) => node.actorId === actorA && node.source === "system:knowledge_promotion",
+    );
+    const promotedB = Object.values(getStore().nodes).filter(
+      (node) => node.actorId === actorB && node.source === "system:knowledge_promotion",
+    );
+    assert.ok(promotedA.length >= 1 && promotedB.length >= 1);
+    assert.ok(promotedA.every((node) => !node.summary.includes("MARKER_BETA_UNIQUE")));
+    assert.ok(promotedB.every((node) => !node.summary.includes("MARKER_ALPHA_UNIQUE")));
+
+    // 召回隔离：B 查询 A 的专属标记，不得命中 A 的节点；返回节点全属于 B
+    const recallB = await service.buildRecall(actorB, "MARKER_ALPHA_UNIQUE 极光规划", {
+      crossDomain: true,
+    });
+    const nodesB = getStore().nodes;
+    assert.ok(recallB.recalledNodeIds.every((id) => nodesB[id]?.actorId === actorB));
+    assert.ok(recallB.recalledNodeIds.every((id) => nodesB[id]?.summary !== undefined));
+    assert.ok(service.getAllNodes(actorB).every((node) => node.actorId === actorB));
+  });
+});
+
+test("加载时截断历史遗留的巨型记忆摘要，且巨型节点不再参与社区提炼", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "human-memory-giant-"));
+  const savedMode = process.env.AGENT_HUMAN_MEMORY_STORE;
+  const savedEnv = new Map(LLM_ENV_KEYS.map((key) => [key, process.env[key]] as const));
+  process.env.AGENT_HUMAN_MEMORY_STORE = "json";
+  for (const key of LLM_ENV_KEYS) delete process.env[key];
+  const file = join(dir, "memory.json");
+  const policy = join(dir, "policy.json");
+  try {
+    const seeder = new HumanLikeMemoryService(file, policy);
+    await seeder.load();
+    for (const text of [
+      "Project Aurora planning prefers short morning reviews.",
+      "Project Aurora planning includes a weekly risk review.",
+      "Project Aurora planning works best with written decisions.",
+    ]) {
+      await seeder.ingest("user-giant", text, "chat:user", {
+        metadata: { salience: 0.75, userImportance: 0.7 },
+      });
+    }
+    const seedStore = (seeder as unknown as { store: HumanLikeMemoryStoreShape }).store;
+    const template = Object.values(seedStore.nodes)[0]!;
+    const giantSummary = `主题「历史拼接」：${"很长的记忆内容；".repeat(500_000)}`;
+    seedStore.nodes["mem_giant"] = {
+      ...template,
+      id: "mem_giant",
+      domainId: "general",
+      source: "system:knowledge_promotion",
+      summary: giantSummary,
+      semanticFingerprint: "giant-fp",
+      currentVersionId: "ver_giant",
+      versionIds: ["ver_giant"],
+    };
+    seedStore.versions["ver_giant"] = {
+      versionId: "ver_giant",
+      previousVersionId: null,
+      summary: giantSummary,
+      createdAt: new Date().toISOString(),
+      confidence: 0.7,
+      importance: 0.7,
+      correctness: "unknown",
+    };
+    await seeder.shutdown();
+
+    const service = new HumanLikeMemoryService(file, policy);
+    await service.load();
+    try {
+      const store = (service as unknown as { store: HumanLikeMemoryStoreShape }).store;
+      assert.ok(store.nodes["mem_giant"]!.summary.length <= 4000, "加载时应截断巨型节点");
+      assert.ok(store.versions["ver_giant"]!.summary.length <= 4000, "加载时应截断巨型历史版本");
+      await service.runSleepCycleForActors(["user-giant"]);
+      const promoted = Object.values(store.nodes).filter(
+        (node) => node.source === "system:knowledge_promotion",
+      );
+      assert.equal(promoted.length, 2, "普通节点正常提炼，巨型提升产物不参与二次提炼");
+      const newlyPromoted = promoted.find((node) => node.id !== "mem_giant");
+      assert.ok(newlyPromoted);
+      assert.ok(newlyPromoted!.summary.length <= 1200);
+      assert.ok(promoted.every((node) => node.summary.length <= 4000));
+    } finally {
+      await service.shutdown();
+    }
+  } finally {
+    if (savedMode === undefined) delete process.env.AGENT_HUMAN_MEMORY_STORE;
+    else process.env.AGENT_HUMAN_MEMORY_STORE = savedMode;
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
+});
+
 test("a repeated archived memory is restored and logged", async () => {
   const dir = await mkdtemp(join(tmpdir(), "dream-archive-reactivation-"));
   // 与文件内其他用例一致：封闭 LLM 环境，retention 走确定性关键词路径，

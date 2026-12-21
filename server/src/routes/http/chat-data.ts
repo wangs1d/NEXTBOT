@@ -24,6 +24,10 @@ import { getAgentRuntimeConfig } from "../../agent/agent-runtime-config.js";
 import type { AgentMemorySyncService } from "../../services/agent-memory-sync-service.js";
 import { clearAllMemoryForActor } from "../../services/memory-clear-service.js";
 import { deleteActorTranscriptTurns } from "../../services/wal-transcript.js";
+import {
+  assistantBaseIdFromAny,
+  canonicalizeAssistantBubbles,
+} from "../../services/assistant-message-id.js";
 
 /** 轮次是否带未识别的扩展载荷（新消息类型透传，不因白名单被吞）。 */
 function hasUnknownPayload(extra: Record<string, unknown> | undefined): boolean {
@@ -170,7 +174,10 @@ function collectThreadStoreHistoryItems(threadKey: string): ThreadHistoryItem[] 
         item.mediaCards = presentation.mediaCards;
       }
       if (Array.isArray(presentation.bubbles) && presentation.bubbles.length > 0) {
-        item.bubbles = presentation.bubbles;
+        const base = assistantBaseIdFromAny(presentation.bubbles[0]?.id ?? "");
+        item.bubbles = base
+          ? canonicalizeAssistantBubbles(base, presentation.bubbles)
+          : presentation.bubbles;
       }
       if (presentation.summaryCard) item.summaryCard = presentation.summaryCard;
       if (Array.isArray(presentation.pushedCards) && presentation.pushedCards.length > 0) {
@@ -470,7 +477,14 @@ export function registerChatDataRoutes(
             // 客户端重装/换设备后回填按泡重建多条消息（与当轮实时形态一致）；
             // 旧行/塌缩/单泡轮缺省 → 客户端降级单泡，与升级前行为一致。
             if (turn.bubbles && turn.bubbles.length > 0) {
-              assistantItem.bubbles = turn.bubbles;
+              const base =
+                (turn.clientMessageId
+                  ? `assistant-${turn.clientMessageId}`
+                  : assistantBaseIdFromAny(assistantItem.messageId ?? "")) ||
+                assistantBaseIdFromAny(turn.bubbles[0]?.id ?? "");
+              assistantItem.bubbles = base
+                ? canonicalizeAssistantBubbles(base, turn.bubbles)
+                : turn.bubbles;
             }
             if (turn.summaryCard) assistantItem.summaryCard = turn.summaryCard;
             if (turn.pushedCards && turn.pushedCards.length > 0) {

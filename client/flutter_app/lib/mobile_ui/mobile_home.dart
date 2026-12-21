@@ -1,6 +1,6 @@
 import "dart:async";
 import "dart:convert";
-import "dart:io" show Platform;
+import "dart:io" show File, Platform;
 import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
@@ -8,16 +8,21 @@ import "package:http/http.dart" as http;
 
 import "../app/ambient_feeds_controller.dart";
 import "../core/config/api_config.dart";
+import "../core/services/agent_name_store.dart";
 import "../core/services/image_preview_launcher.dart";
 import "../core/services/nb_http.dart";
 import "../core/services/schedule_api_client.dart";
 import "../core/services/side_chat_api.dart";
 import "../core/utils/agent_result_parser.dart";
+import "../core/vision/pick_gallery_vision.dart";
+import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/image_preview_panel.dart";
+import "../features/chat/media_disk_cache.dart";
 import "../features/chat/travel_plan_launcher.dart";
 import "../features/chat/travel_plan_mobile_page.dart";
 import "../features/chat/travel_plan_models.dart";
 import "../features/help/feedback_dialog.dart";
+import "mobile_agent_home_page.dart";
 import "mobile_browser_preview_overlay.dart";
 import "mobile_capabilities_page.dart";
 import "mobile_chat_controller.dart";
@@ -32,6 +37,7 @@ import "mobile_recharge_page.dart";
 import "mobile_schedule_page.dart";
 import "mobile_service_access_cache.dart";
 import "mobile_sidebar.dart";
+import "mobile_tab_top.dart";
 import "mobile_theme.dart";
 import "startup_media_prefetch.dart";
 
@@ -378,6 +384,34 @@ class MobileHomePageState extends State<MobileHomePage>
   /// 当前 tab 下标：小组件落点去重闸要拿它判「是不是已经在目标页」。
   int get tabIndex => _tabIndex;
 
+  /// 资料库空态示例指令 → 切回对话 tab，并把示例文案预填进输入框（不代发）。
+  void _goChatWithPrompt(String prompt) {
+    if (prompt.trim().isNotEmpty) {
+      _chatController.prefillComposer(prompt.trim());
+    }
+    goToTab(WidgetNav.tabChat);
+  }
+
+  /// 全屏看图「改图」（2026-12-20）→ 当前图经磁盘缓存读成待发图（与相册选图
+  /// 同一条 VisionWireFrame 通道，自动压到发送上限）+ 预填改图指令，切回对话。
+  Future<void> _editLibraryImage(String url, String fileName) async {
+    try {
+      final File? file = await MediaDiskCache.instance.fileFor(url);
+      if (file == null) return;
+      final List<int> bytes = await file.readAsBytes();
+      if (bytes.isEmpty) return;
+      final VisionWireFrame frame = await frameFromGalleryBytes(
+        bytes,
+        name: fileName.isEmpty ? "library_image.png" : fileName,
+      );
+      _chatController.attachToComposer(frame);
+      _chatController.prefillComposer("帮我把这张图改一改：");
+      goToTab(WidgetNav.tabChat);
+    } catch (e) {
+      debugPrint("[MobileHome] 改图带图失败(忽略): $e");
+    }
+  }
+
   void _switchTab(int index) {
     // 首次进入走页面 initState 的 _load（避免双拉）；已构建过的页面才补一次重拉。
     final bool scheduleAlreadyBuilt = _tabCache[WidgetNav.tabSchedule] != null;
@@ -426,6 +460,26 @@ class MobileHomePageState extends State<MobileHomePage>
             // 底部 inset 仍由玻璃底栏内的 SafeArea 吸收。
             body: IndexedStack(index: _tabIndex, children: _buildTabs()),
             bottomNavigationBar: _buildBottomBar(context),
+          ),
+          // 非对话 tab 的统一悬浮顶栏（2026-12-20 顶部区域与主界面对齐）：
+          // 与对话页 _buildTopBar 像素级同款（透明无材质底、左菜单圆框 +
+          // 居中数字人头像/名字胶囊），悬浮在整页内容之上；不再由各页各自
+          // 画标题条。整壳只保留这一个实例，Offstage 在对话 tab 下保活隐藏，
+          // 切换 tab 不重建、不重连数字人；其余 tab 的顶部 SafeArea 已移除，
+          // 内容可顶到物理顶端并在顶栏下方渐隐。
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: Offstage(
+              offstage: _tabIndex == WidgetNav.tabChat,
+              child: MobileTabTopBar(
+                agentName: widget.agentName,
+                avatarKey: const ValueKey<String>("mobile-dh-tab-top"),
+                onOpenSidebar: _openSidebar,
+                onOpenAgent: _openAgentHomeFromTab,
+              ),
+            ),
           ),
           // 「Agent 正在控制浏览器」悬浮窗（2026-11-12）：压在所有 tab 之上、
           // 跨 tab 常驻——浏览器任务进行中自动弹出，展示服务端无头浏览器
@@ -859,7 +913,11 @@ class MobileHomePageState extends State<MobileHomePage>
       //     isActive: () => _tabIndex == WidgetNav.tabGoal,
       //   );
       case WidgetNav.tabLibrary:
-        return MobileLibraryPage(key: _libraryKey);
+        return MobileLibraryPage(
+          key: _libraryKey,
+          onGoToChat: _goChatWithPrompt,
+          onEditImage: _editLibraryImage,
+        );
     }
     return const SizedBox.shrink();
   }
@@ -890,18 +948,38 @@ class MobileHomePageState extends State<MobileHomePage>
     }
   }
 
-  /// 非对话 tab 的统一外壳（2026-12-01）：主壳顶部 SafeArea 已移除（对话页
-  /// 要从物理顶端铺满），这三个 tab 仍按原样从状态栏下方开始 + 底部给玻璃
-  /// 底栏留白。惰性构建与预构建共用本方法，避免两处逻辑漂移。
-  Widget _wrapNonChatTab(int i) => SafeArea(
-        top: true,
-        bottom: false,
-        child: Padding(
-          // 玻璃底栏 overlay 高 69 + 7 缝隙，非对话页留出底部安全区。
-          padding: const EdgeInsets.only(bottom: 76),
-          child: _buildTab(i),
-        ),
+  /// 非对话 tab 的统一外壳（2026-12-20 顶部区域与主界面对齐）：
+  /// - 去掉原来的顶部 SafeArea：整页从物理屏幕顶端铺满（底色一直铺到
+  ///   状态栏后面），不再有一条空带把内容压在状态栏下方；
+  /// - 顶部由主壳统一叠加的悬浮顶栏 [MobileTabTopBar] 承担（菜单圆框 +
+  ///   数字人头像 / 名字胶囊，见 build 里的 mainShell Stack），各页不再有
+  ///   自己的标题条/头像头；
+  /// - 各页自身的滚动内容负责顶部渐隐（[MobileTabFade]，与对话页同款
+  ///   ShaderMask/dstIn 溶解），默认内容起点放在头像 / 名字胶囊下方一点
+  ///   （各页列表 padding = 状态栏 + [kMobileTopBarHeight] + 12）；
+  /// - 底部仍给玻璃底栏留 76（overlay 高 69 + 7 缝隙）。
+  /// 惰性构建与预构建共用本方法，避免两处逻辑漂移。
+  Widget _wrapNonChatTab(int i) => Padding(
+        padding: const EdgeInsets.only(bottom: 76),
+        child: _buildTab(i),
       );
+
+  /// 非对话 tab 顶栏头像/名字点击：与对话页同语义，进入 Agent 专属页。
+  void _openAgentHomeFromTab() {
+    final String name =
+        (AgentNameStore.instance.name.value ?? widget.agentName ?? "").trim();
+    if (name.isEmpty) return;
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => MobileAgentHomePage(
+            agentName: name,
+            chatController: _chatController,
+          ),
+        ),
+      ),
+    );
+  }
 
   /// 玻璃 tab 栏（2026-11-07 参考图定稿；2026-12-12 目标页暂隐藏：5 格回到 4 格）：
   /// 60px 高、左右 10px、底部 9px、圆角 30；N 个等宽热区，选中仅图标变亮（无圆底）。

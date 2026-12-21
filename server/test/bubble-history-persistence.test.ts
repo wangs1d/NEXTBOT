@@ -49,7 +49,7 @@ test("replaceAssistantTextInJsonl：assistantText + bubbles 精准写入匹配�
     messageId: "msg-1",
     assistantText: "好，到点叫你。\n不过你今晚得早点睡。",
     bubbles: [
-      { id: "assistant-msg-1-b1", text: "好，到点叫你。" },
+      { id: "assistant-msg-1", text: "好，到点叫你。" },
       { id: "assistant-msg-1-b2", text: "不过你今晚得早点睡。" },
     ],
   });
@@ -65,7 +65,7 @@ test("replaceAssistantTextInJsonl：assistantText + bubbles 精准写入匹配�
   };
   assert.equal(rewritten.assistantText, "好，到点叫你。\n不过你今晚得早点睡。");
   assert.deepEqual(rewritten.bubbles, [
-    { id: "assistant-msg-1-b1", text: "好，到点叫你。" },
+    { id: "assistant-msg-1", text: "好，到点叫你。" },
     { id: "assistant-msg-1-b2", text: "不过你今晚得早点睡。" },
   ]);
   assert.equal(rewritten.userText, "明早叫我", "其余字段不动");
@@ -94,7 +94,7 @@ test("replaceAssistantTextInJsonl：未命中返回 null；空 bubbles 不写入
 test("readActorTranscriptFromWal：bubbles 字段透传为 turn.bubbles，脏结构被过滤", async () => {
   const dir = await mkdtemp(join(tmpdir(), "nb-wal-bubbles-"));
   const validBubbles = [
-    { id: "assistant-msg-1-b1", text: "好，到点叫你。" },
+    { id: "assistant-msg-1", text: "好，到点叫你。" },
     { id: "assistant-msg-1-b2", text: "不过你今晚得早点睡。" },
   ];
   const lines = [

@@ -56,12 +56,16 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     unawaited(_load());
   }
 
+  /// 订阅缓存按账号分桶：同一台手机换号后绝不能先上屏上一账号的订阅摘要。
+  static String _cacheKeyFor(String actor) => "dynamics-subscriptions_$actor";
+
   Future<void> _load() async {
+    final String actor = ApiConfig.effectiveActorId;
     // 缓存先上屏（与目标/资料库页同一套 stale-while-revalidate）：订阅摘要
     // 是高频回看页，上次成功响应直接秒显，网络在后台静默刷新（2026-12-01）。
     final Map<String, dynamic>? cached =
-        await MobilePageCache.instance.read("dynamics-subscriptions");
-    if (!mounted) return;
+        await MobilePageCache.instance.read(_cacheKeyFor(actor));
+    if (!mounted || actor != ApiConfig.effectiveActorId) return;
     if (cached != null && cached["ok"] == true) {
       setState(() {
         _sub = (cached["subscriptions"] as Map<String, dynamic>?) ??
@@ -76,7 +80,7 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
     }
     try {
       final Uri uri = Uri.parse(
-          "${ApiConfig.httpBase}/api/dynamics/subscriptions?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
+          "${ApiConfig.httpBase}/api/dynamics/subscriptions?userId=${Uri.encodeQueryComponent(actor)}");
       final http.Response res = await (widget.client ?? NbClient())
           .get(uri)
           .timeout(const Duration(seconds: 20));
@@ -88,15 +92,15 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       if (body["ok"] != true) {
         throw Exception(body["error"]?.toString() ?? "未知错误");
       }
-      if (!mounted) return;
-      MobilePageCache.instance.write("dynamics-subscriptions", body);
+      if (!mounted || actor != ApiConfig.effectiveActorId) return;
+      MobilePageCache.instance.write(_cacheKeyFor(actor), body);
       setState(() {
         _sub = (body["subscriptions"] as Map<String, dynamic>?) ??
             const <String, dynamic>{};
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || actor != ApiConfig.effectiveActorId) return;
       // 已有内容（缓存/上次数据）就保留展示不打断；完全没内容才落错误态
       if (_sub.isEmpty) {
         setState(() {
@@ -380,19 +384,23 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       "items": kept,
       "count": kept.length,
     };
-    MobilePageCache.instance.write("dynamics-subscriptions", <String, dynamic>{
-      "ok": true,
-      "subscriptions": next,
-    });
+    MobilePageCache.instance.write(
+      _cacheKeyFor(ApiConfig.effectiveActorId),
+      <String, dynamic>{
+        "ok": true,
+        "subscriptions": next,
+      },
+    );
     if (mounted) setState(() => _sub = next);
   }
 
   /// 删除后的静默重拉：只更新汇总/窗口/即将扣款等派生数据，失败不弹错
   /// （列表已经删掉了，再弹一个错误条只会让用户以为删失败）。
   Future<void> _reloadSummaryQuietly() async {
+    final String actor = ApiConfig.effectiveActorId;
     try {
       final Uri uri = Uri.parse(
-          "${ApiConfig.httpBase}/api/dynamics/subscriptions?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
+          "${ApiConfig.httpBase}/api/dynamics/subscriptions?userId=${Uri.encodeQueryComponent(actor)}");
       final http.Response res = await (widget.client ?? NbClient())
           .get(uri)
           .timeout(const Duration(seconds: 20));
@@ -400,7 +408,8 @@ class _MobileSubscriptionsPageState extends State<MobileSubscriptionsPage> {
       final Map<String, dynamic> body =
           jsonDecode(res.body) as Map<String, dynamic>;
       if (body["ok"] != true) return;
-      MobilePageCache.instance.write("dynamics-subscriptions", body);
+      if (actor != ApiConfig.effectiveActorId) return;
+      MobilePageCache.instance.write(_cacheKeyFor(actor), body);
       if (!mounted) return;
       setState(() {
         _sub = (body["subscriptions"] as Map<String, dynamic>?) ??

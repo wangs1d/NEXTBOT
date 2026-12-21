@@ -164,3 +164,56 @@ test("回执：不向模型喂「已发送/已落入对话流」的自然语言�
     `回执只能有结构化字段，不得出现「已发送/对话流」这类人话：${serialized}`,
   );
 });
+
+test("语音轮禁止垫话：schema 明确要求调用语音条时不要另出正文/垫话，服务端按统一口径识别语音投递工具", async () => {
+  const { isVoiceDeliveryToolName } = await import(
+    "../src/external-model/openai-compatible-tool-loop.js"
+  );
+  assert.equal(isVoiceDeliveryToolName("voice.send_message"), true);
+  assert.equal(isVoiceDeliveryToolName("voice_send_message"), true);
+  assert.equal(isVoiceDeliveryToolName("web_search"), false);
+  const tools = getBuiltinAgentChatTools();
+  const voiceTool = tools.find((t) => t.function?.name === "voice.send_message");
+  const desc = String(voiceTool?.function?.description ?? "");
+  assert.ok(
+    desc.includes("不要在本轮另外输出任何正文"),
+    `voice.send_message 描述必须明示禁止给语音轮加垫话（否则模型在 tool_calls 前写开场白，客户端多出一条无逻辑文字泡）：${desc}`,
+  );
+});
+
+test("语音垫话根除：prompt 不再诱导调用工具前先写一句开场话/短确认", async () => {
+  const { buildAgentBehaviorPrompt } = await import(
+    "../src/agent/prompt-context-builder.js"
+  );
+  const {
+    FOREGROUND_ROLE_GUIDANCE,
+    CHAT_PLANE_ROLE_GUIDANCE,
+    TASK_PLANE_ROLE_GUIDANCE,
+  } = await import("../src/agent/role-guidance.js");
+  const { RENDER_PROTOCOL_PROMPT } = await import(
+    "../src/services/render-protocol-prompt.js"
+  );
+  const behavior = buildAgentBehaviorPrompt();
+  assert.ok(
+    !behavior.includes("行动宣告") && !behavior.includes("先用一句口语化的短话"),
+    `行为约束禁止再要求调工具前先宣告一句话（模型会把它当垫话吐成文字泡）：${behavior}`,
+  );
+  for (const [name, text] of [
+    ["FOREGROUND", FOREGROUND_ROLE_GUIDANCE],
+    ["CHAT_PLANE", CHAT_PLANE_ROLE_GUIDANCE],
+    ["TASK_PLANE", TASK_PLANE_ROLE_GUIDANCE],
+  ] as Array<[string, string]>) {
+    assert.ok(
+      !text.includes("至多一句短确认") && !text.includes("可以短确认"),
+      `${name} 不得再允许/要求调用前写短确认（垫话诱因）：${text}`,
+    );
+    assert.ok(
+      text.includes("开场白"),
+      `${name} 需明确禁止调用工具前写开场白/垫话`,
+    );
+  }
+  assert.ok(
+    !RENDER_PROTOCOL_PROMPT.includes("调用工具前的确认语"),
+    "展示协议不得再把「调用工具前的确认语」当常态预设",
+  );
+});

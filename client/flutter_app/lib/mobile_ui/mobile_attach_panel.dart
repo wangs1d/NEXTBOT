@@ -14,6 +14,8 @@ import "mobile_theme.dart";
 /// 手机端输入栏「+」展开的附件面板（2026-12-14 第四次定稿）。
 ///
 /// 形态：就地展开在输入框下方，输入框始终可见在上方；不是模态弹窗。
+/// 入口一排三个：相册 / 本地文件 / 打电话（拍照 2026-12-21 撤出，交给
+/// 输入框最左的相机直拍按钮，同一功能不重复出现）。
 ///
 /// 交互：
 /// - 点照片**立刻**进输入框上方的待发送条：先用相册缓存里已解码的
@@ -80,21 +82,11 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
       unawaited(_warmThumbs(cached.take(12)));
     }
 
-    // 后台静默刷新：path() 内部已做权限解析并缓存，不再每次开面板都
-    // 额外走一次 requestPermissionExtend 平台通道。
-    final AssetPathEntity? path = await DeviceAlbumCache.instance.path();
-    if (path == null) {
-      // 只有解析不到相册时才单独确认权限，给出明确的 denied 提示。
-      PermissionState state;
-      try {
-        state = await PhotoManager.requestPermissionExtend();
-      } catch (_) {
-        state = PermissionState.denied;
-      }
-      if (!state.hasAccess && !state.isAuth) {
-        if (mounted) setState(() => _denied = true);
-        return;
-      }
+    // 后台静默刷新：path() 内部已做权限解析并缓存；未授权时经统一入口
+    // ensureAccess() 再走一次系统授权（与资料库「图库」共用）。
+    if (!await DeviceAlbumCache.instance.ensureAccess()) {
+      if (mounted) setState(() => _denied = true);
+      return;
     }
     try {
       final List<AssetEntity> assets =
@@ -208,12 +200,6 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
     }
   }
 
-  Future<void> _takePhoto() async {
-    final VisionWireFrame? frame = await pickCameraVisionWireFrame();
-    if (!mounted || frame == null) return;
-    widget.onFrame(frame);
-  }
-
   Future<void> _pickFromSystemGallery() async {
     final List<VisionWireFrame> frames = await pickGalleryVisionWireFrames();
     if (!mounted) return;
@@ -298,13 +284,8 @@ class _MobileAttachPanelState extends State<MobileAttachPanel> {
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
               child: Row(
                 children: <Widget>[
-                  _actionTile(
-                    icon: Icons.photo_camera_outlined,
-                    label: "拍照",
-                    color: iconColor,
-                    labelColor: labelColor,
-                    onTap: _takePhoto,
-                  ),
+                  // 拍照入口 2026-12-21 撤出本面板：输入框最左已有独立的
+                  // 相机直拍按钮，同一功能不再在两处出现（用户定稿）。
                   _actionTile(
                     icon: Icons.photo_library_outlined,
                     label: "相册",

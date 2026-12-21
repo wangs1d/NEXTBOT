@@ -19,6 +19,7 @@ import { getDataDir } from "../config/data-dir.js";
 import type { ClaimMetadata, ClaimEvidence } from "../agentic-memory/claim-metadata.js";
 import { classifyClaimSensitivity } from "../agentic-memory/claim-sensitivity.js";
 import { resolveExtractorRevision } from "../agentic-memory/extractor-revision.js";
+import { computeEffectiveConfidence } from "../agentic-memory/effective-confidence.js";
 import type { UnifiedProfileOp } from "../agentic-memory/unified-extractor.js";
 import { recordProfileAudit } from "./user-personalization/profile-audit.js";
 import {
@@ -66,8 +67,10 @@ export interface MemoryCandidate {
   operation: "add" | "update" | "supersede" | "delete";
   /** 证据链（至少一条证据） */
   evidence: EvidenceEntry[];
-  /** 置信度 0-1（NULL 表示系统判定而非模型打分） */
+  /** 置信度 0-1（NULL 表示系统判定而非模型打分）；第六阶段起为可解释有效置信度 */
   confidence: number | null;
+  /** 置信度的中文人话理由（来源/含糊措辞/时效/多证据/冲突），供记忆中心展示 */
+  confidenceReasons?: string[];
   /** 敏感级别 */
   sensitivity: "normal" | "private" | "restricted";
   /** 作用域/语境标签 */
@@ -420,6 +423,24 @@ function confidenceForOp(op: UnifiedProfileOp): number | null {
   return 0.65;
 }
 
+/** 第六阶段：基础分 + 证据上下文 → 可解释有效置信度（方案 §5.4）。 */
+function effectiveConfidenceForOp(op: UnifiedProfileOp, evidence: EvidenceEntry[]): { score: number | null; reasons: string[] } {
+  const result = computeEffectiveConfidence({
+    baseConfidence: confidenceForOp(op),
+    epistemicStatus: op.metadata?.epistemicStatus,
+    evidence: evidence.map((item) => ({
+      quote: item.quote,
+      observedAt: item.observedAt,
+      sourceType: item.sourceType,
+      sourceId: item.sourceId,
+    })),
+    independentSources: new Set(evidence.map((item) => item.sourceId).filter(Boolean)).size,
+    // UPDATE / DELETE / 显式纠正意味着在推翻旧值：按「存在冲突」扣分，仍保留用户原话证据的权重
+    hasContradiction: op.op !== "ADD" || op.metadata?.changeKind === "correction",
+  });
+  return { score: result.score, reasons: result.reasons };
+}
+
 function candidateIdFor(actorId: string, idempotencyKey: string): string {
   return `cand_${createHash("sha256").update(`${actorId}\0${idempotencyKey}`).digest("hex").slice(0, 32)}`;
 }
@@ -566,8 +587,10 @@ export class PersistentMemoryWriteService implements MemoryWriteService {
       await this.withActorLock(candidate.actorId, async () => {
         const startedAt = Date.now();
         let outcome: "committed" | "pending_confirmation" | "pending_review" | "rejected" | "commit_failed" = "commit_failed";
+        let decisionReason = "";
         try {
           const decision = this.decide(candidate);
+          decisionReason = decision.reason;
           recordProfileAudit({ actorId: candidate.actorId, writer: "MemoryWriteService", stage: "extract",
             outcome: decision.decision === "reject" ? "dropped" : "skipped", key: candidate.field, reason: decision.reason, line: candidate.value });
           if (decision.decision === "reject") {
@@ -611,6 +634,8 @@ export class PersistentMemoryWriteService implements MemoryWriteService {
             queueAgeMs,
             processingMs: Math.max(0, Date.now() - startedAt),
             extractorRevision: candidate.extractorRevision || resolveExtractorRevision(),
+            confidence: candidate.confidence,
+            reason: decisionReason,
           });
         }
       });
@@ -698,10 +723,12 @@ export function candidatesFromProfileOps(
     const kind = candidateKindForSection(op.section);
     const idempotencyKey = `${actorId}:${generateIdempotencyKey(kind, op.section, value, operation, opEvidence.map((item) => item.sourceId))}`;
     const fieldLabel = op.line?.split(/[：:]/)[0]?.trim();
+    const effective = effectiveConfidenceForOp(op, opEvidence);
     return {
       candidateId: candidateIdFor(actorId, idempotencyKey), actorId, kind,
       field: op.section, value, operation, evidence: opEvidence,
-      confidence: confidenceForOp(op),
+      confidence: effective.score,
+      confidenceReasons: effective.reasons,
       sensitivity: classifyClaimSensitivity(fieldLabel, value),
       scope: op.scope,
       match: op.match, profileOp: op, idempotencyKey, source: "unified-extractor",

@@ -781,6 +781,9 @@ bool cardOwnsChrome(AgentResultData data) {
   // 快递追踪卡（2026-12-13）：卡片自带承运商/取件码/按钮版式，与购物卡同属
   // 「自己管外观」的一类——否则带 actions 时会被降级成一串按钮。
   if (data.cardType == "parcel_tracking") return true;
+  // 想法建议卡（2026-12-20）：自绘卡（灯泡徽标 + 正文 + 描边「让它去办」），
+  // 不能被降级成通用按钮卡——否则卡片版式被 AgentActionChoiceCard 顶掉。
+  if (data.cardType == "idea_suggestion") return true;
   final Object? shopping = data.extra?["shopping"];
   if (shopping is! Map) return false;
   final String stage = (shopping["stage"] ?? "").toString();

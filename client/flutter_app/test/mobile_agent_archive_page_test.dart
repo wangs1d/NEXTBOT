@@ -51,6 +51,8 @@ const MemoryCenterData _profileData = MemoryCenterData(
       text: "用户半开玩笑说老婆是明星刘浩存",
       sourceLabel: "语境理解，待你确认",
       reason: "这条理解可能带玩笑、称呼或语气，需要你确认是否准确",
+      confidenceLabel: "还需确认",
+      confidenceReasons: <String>["原话用了推测措辞（可能/好像/应该）"],
       evidence: <String>["我老婆是刘浩存"],
     ),
   ],
@@ -130,6 +132,7 @@ void main() {
     expect(find.text("改成"), findsOneWidget);
     expect(find.text("不用了"), findsOneWidget);
     expect(find.textContaining("原话：“我老婆是刘浩存”"), findsOneWidget);
+    expect(find.textContaining("判断依据：还需确认 · 原话用了推测措辞"), findsOneWidget);
     expect(find.text("喜欢喝咖啡  →  喜欢喝乌龙茶"), findsOneWidget);
     expect(find.textContaining("当前位置：杭州市西湖区"), findsOneWidget);
   });
@@ -164,6 +167,37 @@ void main() {
     expect(find.text("下周三面试"), findsOneWidget);
     expect(find.text("用户养的猫叫年糕"), findsOneWidget);
     expect(find.textContaining("待跟进"), findsOneWidget);
+  });
+
+  testWidgets("画像页：数据管理提供导出与分类清空入口", (WidgetTester tester) async {
+    await _pump(tester, AgentArchiveKind.profile, _profileData);
+    expect(find.text("数据管理"), findsOneWidget);
+    await tester.tap(find.text("数据管理"));
+    await tester.pumpAndSettle();
+    expect(find.text("导出画像与记忆"), findsOneWidget);
+    expect(find.text("清空待确认"), findsOneWidget);
+    expect(find.text("清空事件"), findsOneWidget);
+    expect(find.text("清空承诺"), findsOneWidget);
+    expect(find.text("清空长期记忆"), findsOneWidget);
+  });
+
+  test("可解释置信度解析：服务端 confidenceLabel 优先；待确认带依据", () {
+    final MemoryCenterItem item = MemoryCenterItem.fromJson(<String, dynamic>{
+      "id": "fact:1",
+      "text": "居住地：杭州",
+      "confidence": 0.5,
+      "confidenceLabel": "还需确认",
+    });
+    expect(item.confidenceLabel, "还需确认");
+    final MemoryCenterPending pending = MemoryCenterPending.fromJson(<String, dynamic>{
+      "id": "cand_1",
+      "kind": "candidate",
+      "text": "喜好：可能喜欢咖啡",
+      "confidenceLabel": "还需确认",
+      "confidenceReasons": <String>["原话用了推测措辞（可能/好像/应该）"],
+    });
+    expect(pending.confidenceLabel, "还需确认");
+    expect(pending.confidenceReasons, isNotEmpty);
   });
 
   test("缓存 revision 校验：仅双方都有值且不一致才算过期", () {

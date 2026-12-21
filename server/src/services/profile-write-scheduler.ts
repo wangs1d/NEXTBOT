@@ -31,6 +31,7 @@ import { join } from "node:path";
 import { isEphemeralActorId, isTestActorId } from "../agent/actor-id.js";
 import { getShortTermMemoryConfig, getCalendarDay } from "./short-term-memory-config.js";
 import { walActorDirOf } from "./turn-wal-service.js";
+import { isProfileExtractionDone } from "../agentic-memory/profile-extraction-status.js";
 import { writeJsonAtomic } from "../storage/atomic-json.js";
 import type { UnifiedExtraction, UnifiedProfileOp } from "../agentic-memory/unified-extractor.js";
 import { UNIFIED_EXTRACTION_BODY_LIMIT } from "../agentic-memory/unified-extractor.js";
@@ -80,6 +81,10 @@ export interface WalProfileCandidate {
 export interface WalTurnEntry extends WalProfileCandidate {
   /** T0 hint 正则命中（高信号恒真）；false=普通闲聊轮（夜间预算补齐用） */
   candidate: boolean;
+  /** 消息 id（折叠同一轮的入口行/收尾/定稿 patch 用） */
+  messageId?: string;
+  /** 事件 id（T1 实时路径完成画像抽取的记账键） */
+  eventId?: string;
 }
 
 export const MAX_SCAN_DAYS = 60;
@@ -110,7 +115,11 @@ export async function readWalTurns(
 
   // 空 checkpoint（首次运行）→ 不设起始天，靠 MAX_SCAN_DAYS 护栏限制扫描窗口
   const startDay = sinceTs ? getCalendarDay(new Date(sinceTs)) : "";
-  const out: WalTurnEntry[] = [];
+  // 2026-12-20 第二阶段收尾：WAL 是追加式事件日志（入口行 + 收尾 patch 行 + 出口 patch 行），
+  // 同一轮按 messageId 可能有多行。旧实现逐行当独立轮次，夜间批会把同一轮喂两遍（入口行
+  // 还没有助手正文）。这里按 messageId 折叠成最终版本：后写覆盖非空字段，ts 取最新行
+  // （checkpoint 只增不减），空 userText 的定稿 patch 只补 assistantText/标记不改轮次身份。
+  const folded = new Map<string, WalTurnEntry & { firstTs: string }>();
   for (const f of dayFiles) {
     const day = f.slice(0, 10);
     if (day < startDay) continue;
@@ -121,7 +130,9 @@ export async function readWalTurns(
       } catch {
         continue;
       }
+      let lineNo = 0;
       for (const line of raw.split("\n")) {
+        lineNo += 1;
         const t = line.trim();
         if (!t) continue;
         let entry: Record<string, unknown>;
@@ -133,15 +144,42 @@ export async function readWalTurns(
         if (entry.actorId !== actorId) continue;
         const ts = typeof entry.ts === "string" ? entry.ts : "";
         if (!ts || ts <= sinceTs) continue;
-        out.push({
-          ts,
-          userText: typeof entry.userText === "string" ? entry.userText : "",
-          assistantText: typeof entry.assistantText === "string" ? entry.assistantText : "",
-          highSignal: entry.highSignal === true,
-          candidate: entry.profileCandidate === true,
-        });
+        const userText = typeof entry.userText === "string" ? entry.userText : "";
+        const assistantText = typeof entry.assistantText === "string" ? entry.assistantText : "";
+        const messageId = typeof entry.messageId === "string" ? entry.messageId.trim() : "";
+        const eventId = typeof entry.eventId === "string" && entry.eventId.trim() ? entry.eventId.trim() : undefined;
+        // 无 messageId 的旧行/系统行按自身成轮，不与别的行合并
+        const key = messageId || `legacy:${f}:${lineNo}`;
+        const acc = folded.get(key);
+        if (!acc) {
+          folded.set(key, {
+            ts,
+            firstTs: ts,
+            userText,
+            assistantText,
+            highSignal: entry.highSignal === true,
+            candidate: entry.profileCandidate === true,
+            ...(messageId ? { messageId } : {}),
+            ...(eventId ? { eventId } : {}),
+          });
+          continue;
+        }
+        if (ts > acc.ts) acc.ts = ts;
+        if (userText) acc.userText = userText;
+        if (assistantText) acc.assistantText = assistantText;
+        if (entry.highSignal === true) acc.highSignal = true;
+        if (entry.profileCandidate === true) acc.candidate = true;
+        if (eventId) acc.eventId = eventId;
       }
     }
+  }
+  const out: WalTurnEntry[] = [];
+  for (const acc of folded.values()) {
+    if (!acc.userText && !acc.assistantText) continue;
+    // T1 实时路径已完成画像抽取（且覆盖的就是这段全文）→ 夜间批跳过，只消费未处理/失败 backlog
+    if (isProfileExtractionDone(actorId, acc.eventId, acc.userText)) continue;
+    const { firstTs: _firstTs, ...turn } = acc;
+    out.push(turn);
   }
   out.sort((a, b) => a.ts.localeCompare(b.ts));
   return out;

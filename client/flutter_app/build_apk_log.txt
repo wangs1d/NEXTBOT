@@ -83,3 +83,5 @@ an issue against a plugin: https://docs.flutter.dev/release/breaking-changes/mig
 If you are a plugin author, please migrate your plugin to Built-in Kotlin using this guide: https://docs.flutter.dev/release/breaking-changes/migrate-to-built-in-kotlin/for-plugin-authors
 Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure you trust this source!
 Font asset "MaterialIcons-Regular.otf" was tree-shaken, reducing it from 1645184 to 44560 bytes (97.3% reduction). Tree-shaking can be disabled by providing the --no-tree-shake-icons flag when building your app.
+Running Gradle task 'assembleRelease'...                          397.5s
+√ Built build\app\outputs\flutter-apk\app-release.apk (232.9MB)

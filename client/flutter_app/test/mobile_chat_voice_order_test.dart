@@ -76,6 +76,7 @@ void main() {
   Map<String, dynamic> done({
     String finalText = "",
     List<Map<String, dynamic>>? bubbles,
+    bool progressPreview = false,
   }) =>
       <String, dynamic>{
         "type": "chat.assistant_done",
@@ -83,6 +84,25 @@ void main() {
           "traceId": "trace-1",
           "finalText": finalText,
           if (bubbles != null) "bubbles": bubbles,
+          if (progressPreview) "progressPreview": true,
+        },
+      };
+
+  Map<String, dynamic> progress(String text) => <String, dynamic>{
+        "type": "chat.turn_progress",
+        "payload": <String, dynamic>{
+          "traceId": "trace-1",
+          "messageId": "assistant-trace-1",
+          "chunk": text,
+          "phase": "stream",
+        },
+      };
+
+  Map<String, dynamic> streamReset() => <String, dynamic>{
+        "type": "chat.stream_reset",
+        "payload": <String, dynamic>{
+          "traceId": "trace-1",
+          "messageId": "assistant-trace-1",
         },
       };
 
@@ -309,6 +329,250 @@ void main() {
     expectIds(c, <String>["u1", "v-order", "assistant-trace-2"]);
   });
 
+  test("语音投递轮：模型在 tool_calls 前流出的垫话随 stream_reset 撤回，界面只剩语音条", () {
+    final MobileChatController c = newController();
+    c.debugHandleWsEvent(turnStarted(traceId: "trace-1"));
+    c.debugHandleWsEvent(
+        chunk("assistant-trace-1-b1", "大哥，这段话我给你读一遍。"));
+    c.debugHandleWsEvent(voice("v1", "第一条"));
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "chat.stream_reset",
+      "payload": <String, dynamic>{
+        "sessionId": "main",
+        "messageId": "assistant-trace-1",
+        "traceId": "trace-1",
+      },
+    });
+    c.debugHandleWsEvent(done(finalText: ""));
+    c.debugFlushBubbleReveals();
+
+    expectIds(c, <String>["u1", "v1"]);
+    expectTimestampsMonotonic(c);
+  });
+
+  test("重启合并：单泡历史沿用分泡 id（assistant-u1-b1），与本地直播落盘对账不重复渲染", () {
+    final int base = DateTime(2026, 12, 20, 20, 14).millisecondsSinceEpoch;
+    final MobileChatController c = MobileChatController(
+      wsBaseUrl: wsUrl(),
+      historyStore: EmptyHistoryStoreForTest(),
+    );
+    addTearDown(c.dispose);
+    // 本地直播落盘：用户提问、垫话单泡（分泡车道 id）、两条语音条
+    c.messages.addAll(<ChatMessage>[
+      ChatMessage(
+        messageId: "msg-1",
+        sessionId: "main",
+        role: "user",
+        text: "把这段话用语音给我读一遍",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 100),
+        order: base + 100,
+      ),
+      ChatMessage(
+        messageId: "assistant-msg-1-b1",
+        sessionId: "main",
+        role: "assistant",
+        text: "大哥，这段话我给你读一遍。",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 250),
+        order: base + 250,
+      ),
+      ChatMessage(
+        messageId: "v1",
+        sessionId: "main",
+        role: "assistant",
+        text: "",
+        contentType: "audio",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 300),
+        order: base + 300,
+      ),
+      ChatMessage(
+        messageId: "v2",
+        sessionId: "main",
+        role: "assistant",
+        text: "",
+        contentType: "audio",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 400),
+        order: base + 400,
+      ),
+    ]);
+    // 服务端历史：单泡 assistant item 基础 messageId=assistant-msg-1，bubbles 里带稳定分泡 id
+    final ParsedServerHistory parsed = parseServerHistoryMessages(
+      raw: <dynamic>[
+        <String, dynamic>{
+          "role": "user",
+          "text": "把这段话用语音给我读一遍",
+          "ts": base + 100,
+          "order": base + 100,
+          "messageId": "msg-1",
+          "clientMessageId": "msg-1",
+        },
+        <String, dynamic>{
+          "role": "assistant",
+          "text": "",
+          "ts": base + 250,
+          "order": base + 250,
+          "messageId": "assistant-msg-1",
+          "bubbles": <Map<String, dynamic>>[
+            <String, dynamic>{
+              "id": "assistant-msg-1-b1",
+              "text": "大哥，这段话我给你读一遍。",
+              "order": base + 250,
+            },
+          ],
+        },
+        <String, dynamic>{
+          "role": "assistant",
+          "text": "",
+          "ts": base + 300,
+          "order": base + 300,
+          "messageId": "v1",
+          "voiceMessage": <String, dynamic>{
+            "messageId": "v1",
+            "mediaUrl": "/v1.mp3",
+            "durationMs": 1200,
+            "transcript": "第一条",
+          },
+        },
+        <String, dynamic>{
+          "role": "assistant",
+          "text": "",
+          "ts": base + 400,
+          "order": base + 400,
+          "messageId": "v2",
+          "voiceMessage": <String, dynamic>{
+            "messageId": "v2",
+            "mediaUrl": "/v2.mp3",
+            "durationMs": 1200,
+            "transcript": "第二条",
+          },
+        },
+      ],
+      sessionKey: "main",
+    );
+    c.debugMergeServerHistory(
+      parsed.messages,
+      turnIndexOf: parsed.turnIndexOf,
+    );
+    expect(
+      c.messages.map((ChatMessage m) => m.messageId).toList(),
+      <String>["msg-1", "assistant-msg-1-b1", "v1", "v2"],
+      reason: "同一句话不能因为历史回填 id 错位再渲染一遍",
+    );
+    expectTimestampsMonotonic(c);
+  });
+
+  test("重启合并：旧版基础 id 本地消息与新分泡 id 历史消息按 id 等价互认，不重复", () {
+    final int base = DateTime(2026, 12, 20, 20, 14).millisecondsSinceEpoch;
+    final MobileChatController c = MobileChatController(
+      wsBaseUrl: wsUrl(),
+      historyStore: EmptyHistoryStoreForTest(),
+    );
+    addTearDown(c.dispose);
+    c.messages.addAll(<ChatMessage>[
+      ChatMessage(
+        messageId: "u1",
+        sessionId: "main",
+        role: "user",
+        text: "在吗",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 100),
+        order: base + 100,
+      ),
+      ChatMessage(
+        messageId: "assistant-u1",
+        sessionId: "main",
+        role: "assistant",
+        text: "嗯，我在。",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 200),
+        order: base + 200,
+      ),
+    ]);
+    final List<ChatMessage> incoming = <ChatMessage>[
+      ChatMessage(
+        messageId: "assistant-u1-b1",
+        sessionId: "main",
+        role: "assistant",
+        text: "嗯，我在。",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 200),
+        order: base + 200,
+      ),
+    ];
+    c.debugMergeServerHistory(incoming, turnIndexOf: const <int>[-1]);
+    expect(
+      c.messages.map((ChatMessage m) => m.messageId).toList(),
+      <String>["u1", "assistant-u1"],
+    );
+  });
+
+  test("重启合并：服务端已撤回垫话（历史只剩用户锚与语音条）时，本地残留垫话泡一并清掉", () {
+    final int base = DateTime(2026, 12, 20, 20, 14).millisecondsSinceEpoch;
+    final MobileChatController c = MobileChatController(
+      wsBaseUrl: wsUrl(),
+      historyStore: EmptyHistoryStoreForTest(),
+    );
+    addTearDown(c.dispose);
+    c.messages.addAll(<ChatMessage>[
+      ChatMessage(
+        messageId: "msg-1",
+        sessionId: "main",
+        role: "user",
+        text: "把这段话用语音给我读一遍",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 100),
+        order: base + 100,
+      ),
+      ChatMessage(
+        messageId: "assistant-msg-1-b1",
+        sessionId: "main",
+        role: "assistant",
+        text: "大哥，这段话我给你读一遍。",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 250),
+        order: base + 250,
+      ),
+      ChatMessage(
+        messageId: "v1",
+        sessionId: "main",
+        role: "assistant",
+        text: "",
+        contentType: "audio",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 300),
+        order: base + 300,
+      ),
+    ]);
+    final ParsedServerHistory parsed = parseServerHistoryMessages(
+      raw: <dynamic>[
+        <String, dynamic>{
+          "role": "user",
+          "text": "把这段话用语音给我读一遍",
+          "ts": base + 100,
+          "order": base + 100,
+          "messageId": "msg-1",
+          "clientMessageId": "msg-1",
+        },
+        <String, dynamic>{
+          "role": "assistant",
+          "text": "",
+          "ts": base + 300,
+          "order": base + 300,
+          "messageId": "v1",
+          "voiceMessage": <String, dynamic>{
+            "messageId": "v1",
+            "mediaUrl": "/v1.mp3",
+            "durationMs": 1200,
+            "transcript": "第一条",
+          },
+        },
+      ],
+      sessionKey: "main",
+    );
+    c.debugMergeServerHistory(
+      parsed.messages,
+      turnIndexOf: parsed.turnIndexOf,
+    );
+    expect(
+      c.messages.map((ChatMessage m) => m.messageId).toList(),
+      <String>["msg-1", "v1"],
+      reason: "语音投递轮历史里没有文字成品，本地残留的垫话泡必须清掉",
+    );
+  });
+
   test("统一排序键：历史解析保留服务端 order（新旧消息同数值域）", () {
     final int base = DateTime(2026, 12, 16, 10, 0).millisecondsSinceEpoch;
     final ParsedServerHistory parsed = parseServerHistoryMessages(
@@ -350,5 +614,140 @@ void main() {
         <String>["u1", "v1", "assistant-u1"]);
     expect(sorted.map((ChatMessage m) => m.order).toList(),
         <int>[base + 100, base + 200, base + 300]);
+  });
+
+  test("重启合并：旧回填 -hist-N 形态的本地垫话泡同样按同轮锚清掉", () {
+    final int base = DateTime(2026, 12, 20, 20, 14).millisecondsSinceEpoch;
+    final MobileChatController c = MobileChatController(
+      wsBaseUrl: wsUrl(),
+      historyStore: EmptyHistoryStoreForTest(),
+    );
+    addTearDown(c.dispose);
+    c.messages.addAll(<ChatMessage>[
+      ChatMessage(
+        messageId: "msg-1",
+        sessionId: "main",
+        role: "user",
+        text: "把这段话用语音给我读一遍",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 100),
+        order: base + 100,
+      ),
+      ChatMessage(
+        messageId: "assistant-msg-1-hist-0",
+        sessionId: "main",
+        role: "assistant",
+        text: "大哥，这段话我给你读一遍。",
+        timestamp: DateTime.fromMillisecondsSinceEpoch(base + 250),
+        order: base + 250,
+      ),
+    ]);
+    c.debugMergeServerHistory(
+      <ChatMessage>[
+        ChatMessage(
+          messageId: "msg-1",
+          sessionId: "main",
+          role: "user",
+          text: "把这段话用语音给我读一遍",
+          timestamp: DateTime.fromMillisecondsSinceEpoch(base + 100),
+          order: base + 100,
+        ),
+      ],
+      turnIndexOf: const <int>[0],
+    );
+    expect(
+      c.messages.map((ChatMessage m) => m.messageId).toList(),
+      <String>["msg-1"],
+    );
+  });
+
+  test("协议分层：过程预览随工具边界 stream_reset 清空，语音轮 done 只剩语音条", () {
+    final MobileChatController c = newController();
+    c.debugHandleWsEvent(turnStarted());
+    // 模型在调语音工具前流出的文字只进入临时占位预览（streaming、不落正式消息）
+    c.debugHandleWsEvent(progress("大哥，这段话我给你读一遍。"));
+    expect(c.messages.last.streaming, isTrue);
+    expect(c.messages.last.text, "大哥，这段话我给你读一遍。");
+    // 工具开始执行 → 服务端在工具边界作废过程预览（占位预览被撤回/清空）
+    c.debugHandleWsEvent(streamReset());
+    expect(
+      c.messages.any((ChatMessage m) =>
+          m.role == "assistant" && m.text.contains("读一遍")),
+      isFalse,
+    );
+    // 语音条落正式消息轨道
+    c.debugHandleWsEvent(voice("v1", "第一条"));
+    c.debugHandleWsEvent(voice("v2", "第二条"));
+    // 语音投递轮 done 无正文/无气泡 → 占位泡撤掉，不留任何垫话文字
+    c.debugHandleWsEvent(done(progressPreview: true));
+    expectIds(c, <String>["u1", "v1", "v2"]);
+  });
+
+  test("协议分层：done 正式正文替换预览，不把预览当第二份正文", () {
+    final MobileChatController c = newController();
+    c.debugHandleWsEvent(turnStarted());
+    c.debugHandleWsEvent(progress("我先查一下。"));
+    c.debugHandleWsEvent(done(finalText: "查到了：明天晴。", progressPreview: true));
+    expectIds(c, <String>["u1", "assistant-trace-1"]);
+    expect(c.messages.last.text, "查到了：明天晴。");
+  });
+
+  test("协议分层：done 带正式分泡时，带预览文字的占位泡必须让位（防预览+正文并存）", () {
+    final MobileChatController c = newController();
+    c.debugHandleWsEvent(turnStarted());
+    c.debugHandleWsEvent(progress("大哥，这段话我给你读一遍。"));
+    c.debugHandleWsEvent(done(
+      progressPreview: true,
+      bubbles: <Map<String, dynamic>>[
+        <String, dynamic>{
+          "id": "assistant-trace-1",
+          "text": "第一泡",
+          "order": DateTime(2026, 12, 16, 10, 0, 1).millisecondsSinceEpoch,
+        },
+        <String, dynamic>{
+          "id": "assistant-trace-1-b2",
+          "text": "第二泡",
+          "order": DateTime(2026, 12, 16, 10, 0, 2).millisecondsSinceEpoch,
+        },
+      ],
+    ));
+    c.debugFlushBubbleReveals();
+    expect(
+      c.messages.map((ChatMessage m) => m.messageId).toList(),
+      <String>["u1", "assistant-trace-1", "assistant-trace-1-b2"],
+    );
+    expect(c.messages.any((ChatMessage m) => m.text.contains("读一遍")), isFalse);
+  });
+
+  test("消息 ID 统一：done 分泡首泡=基础 id、后续=-b2，无 -b1 别名且无重复", () {
+    final MobileChatController c = newController();
+    c.debugHandleWsEvent(turnStarted());
+    c.debugHandleWsEvent(progress("过程预览"));
+    c.debugHandleWsEvent(done(
+      progressPreview: true,
+      finalText: "第一句\n第二句",
+      bubbles: <Map<String, dynamic>>[
+        <String, dynamic>{
+          "id": "assistant-trace-1",
+          "text": "第一句",
+          "order": DateTime(2026, 12, 16, 10, 0, 1).millisecondsSinceEpoch,
+        },
+        <String, dynamic>{
+          "id": "assistant-trace-1-b2",
+          "text": "第二句",
+          "order": DateTime(2026, 12, 16, 10, 0, 2).millisecondsSinceEpoch,
+        },
+      ],
+    ));
+    c.debugFlushBubbleReveals();
+    expect(
+      c.messages.map((ChatMessage m) => m.messageId).toList(),
+      <String>["u1", "assistant-trace-1", "assistant-trace-1-b2"],
+    );
+    expect(c.messages.map((ChatMessage m) => m.text).toList(),
+        <String>["发两条语音给我", "第一句", "第二句"]);
+    expect(
+      c.messages.where((ChatMessage m) => m.messageId.endsWith("-b1")).isEmpty,
+      isTrue,
+    );
   });
 }

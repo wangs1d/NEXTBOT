@@ -370,3 +370,30 @@ test("写入侧身份契约：测试/匿名身份整条拒绝，事实与理解�
   assert.equal(ok.extraction?.facts.length, 1);
   assert.equal(ok.extraction?.understandings.length, 1);
 });
+
+test("2026-12-20 live 回归：删除指令不落成备注 ADD，forget 字段确定性补 DELETE 画像操作", () => {
+  const text = "别记我住在哪了，删掉居住地。";
+  // 模型实测输出：只填 forget:["居住地"]，profileOps 错给了一条 备注 ADD「别记我住在哪了」
+  const result = groundUnifiedExtraction({
+    ...extraction(),
+    forget: ["居住地"],
+    profileOps: [{ op: "ADD", section: "note", line: "备注：别记我住在哪了", evidenceQuote: "别记我住在哪了" }],
+  } as UnifiedExtraction, text);
+  assert.deepEqual(result.forget, ["居住地"]);
+  assert.equal(result.profileOps?.some((op) => op.op === "ADD"), false, "删除指令本身不得落成画像备注");
+  const del = result.profileOps?.find((op) => op.op === "DELETE");
+  assert.ok(del, "forget 字段必须补出 DELETE 画像操作");
+  assert.equal(del!.section, "location");
+  assert.ok(`${del!.line}${del!.match ?? ""}`.includes("居住地"));
+});
+
+test("2026-12-20 live 回归：第三方亲属信息不得经 备注 落库（我老公住在杭州）", () => {
+  const text = "我老公住在杭州，他做程序员。";
+  const result = groundUnifiedExtraction({
+    ...extraction(),
+    profileOps: [{ op: "ADD", section: "note", line: "备注：老公住在杭州，做程序员", evidenceQuote: "我老公住在杭州，他做程序员" }],
+    facts: [{ field: "居住地", value: "杭州", temporal: "current", evidenceQuote: "我老公住在杭州" }],
+  } as UnifiedExtraction, text);
+  assert.equal(result.profileOps?.length ?? 0, 0, "第三方居住地不得落成用户画像行");
+  assert.equal(result.facts.length, 0, "第三方居住地不得落成用户事实");
+});

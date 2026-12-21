@@ -71,39 +71,130 @@ class RideMap3dController {
   }
 
   void focusCandidate(int index) => _state?._focusCandidate(index);
+
+  /// 只重算路线取景（不重画路线）：内层页拖动底部面板时，按面板高度实时
+  /// 调整地图可见区，让整条路线始终露在面板上方。
+  void refitRoute(List<double> avoid) => _state?._refitRoute(avoid);
 }
 
-/// 卡片地图预热（2026-12-15）：App 启动就把 picker.html + 高德 SDK 载进 WebView
-/// 磁盘缓存（Android WebView 的 HTTP 缓存全 app 共享），后续每张叫车/导航卡
-/// 建 WebView 时 SDK 直接走缓存，不用现场下 ~1MB，地图首帧明显提前。
-/// 预热页本身不挂到屏幕上（纯后台 controller），随进程存活、不占 UI。
+/// 地图页只允许本站页面与高德资源（脚本/瓦片/图标）；其余导航一律拦掉，
+/// 避免用户在地图里误触跳走。预热 WebView 与卡片 WebView 共用这一条规则。
+bool _allowMapUrl(String raw) {
+  if (raw == "about:blank" || raw.isEmpty) return true;
+  final Uri? uri = Uri.tryParse(raw);
+  if (uri == null) return false;
+  if (uri.scheme == "data" || uri.scheme == "blob") return true;
+  final String host = uri.host;
+  if (host.endsWith("amap.com") || host.endsWith("autonavi.com")) return true;
+  final Uri? base = Uri.tryParse(ApiConfig.httpBase);
+  return base != null && uri.host == base.host;
+}
+
+/// 预热中的高德页面句柄：页面先在后 web 里加载完并等到 ready，卡片出现时
+/// 直接把整只 WebViewController 交给 RideMap3dView，省掉「建 WebView → 重新
+/// 载 HTML → 等 SDK → 等首帧」这几百毫秒到一两秒的冷启动。
+class _RideMapWarmHandle {
+  _RideMapWarmHandle() : controller = WebViewController() {
+    controller
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(const Color(0xFFF2F0EB))
+      ..addJavaScriptChannel(
+        "RideMapBridge",
+        onMessageReceived: (JavaScriptMessage message) =>
+            _onRaw(message.message),
+      )
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onNavigationRequest: (NavigationRequest request) =>
+              _allowMapUrl(request.url)
+                  ? NavigationDecision.navigate
+                  : NavigationDecision.prevent,
+        ),
+      )
+      ..loadRequest(
+        Uri.parse(MediaUrl.webViewPageUrl(
+          "${ApiConfig.httpBase}/ride-map/picker",
+          query: const <String, String>{"mode": "route"},
+        )),
+      );
+  }
+
+  final WebViewController controller;
+  bool ready = false;
+  bool failed = false;
+  void Function(String raw)? _sink;
+
+  void _onRaw(String raw) {
+    try {
+      final Object? decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final Object? type = decoded["type"];
+        if (type == "ready") ready = true;
+        if (type == "error") failed = true;
+      }
+    } catch (_) {
+      // 忽略非 JSON 消息
+    }
+    _sink?.call(raw);
+  }
+
+  /// 交给某个 RideMap3dView 接管；返回 true 表示页面已经 ready，可以直接
+  /// 推送路线数据（调用方在下一帧补发一次 ready 事件即可）。
+  bool adopt(void Function(String raw) sink) {
+    _sink = sink;
+    return ready && !failed;
+  }
+
+  void detach() {
+    _sink = null;
+  }
+}
+
+/// 卡片地图预热（2026-12-15，2026-12-20 升级为「整只 WebView 交接」）：
+/// App 启动就把 picker.html + 高德 SDK + 3D 地图载进后台 WebView；叫车卡 /
+/// 导航卡出现时优先接管这只已经 ready 的 WebView，地图随卡片一起出现即可用，
+/// 不再经历灰底骨架屏。每被领走一只，延迟约 0.9s 在后台补一只（避开卡片
+/// 入场动画与首次滑动，避免抢主线程）；当前平台不支持或预热失败时自动退回
+/// 现场新建 WebView 的原路径。
 class RideMapPrewarm {
   RideMapPrewarm._();
 
-  // 持有 controller 引用防 GC；故意不挂 UI（纯预热）。
-  // ignore: unused_field
-  static WebViewController? _warmer;
-  static bool _started = false;
+  static _RideMapWarmHandle? _spare;
+  static bool _replenishScheduled = false;
 
   static bool get supported =>
       !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
+  /// 后台已有一只 ready 的预热地图（诊断/测试用）。
+  static bool get isWarmReady =>
+      _spare?.ready == true && _spare?.failed != true;
+
   static void warm() {
-    if (_started || !supported) return;
-    _started = true;
+    if (!supported) return;
+    final _RideMapWarmHandle? cur = _spare;
+    if (cur != null && !cur.failed) return;
     try {
-      _warmer = WebViewController()
-        ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..setBackgroundColor(const Color(0xFFF2F0EB))
-        ..loadRequest(
-          Uri.parse(MediaUrl.webViewPageUrl(
-            "${ApiConfig.httpBase}/ride-map/picker",
-            query: const <String, String>{"mode": "route"},
-          )),
-        );
+      _spare = _RideMapWarmHandle();
     } catch (e) {
+      _spare = null;
       debugPrint("[RideMapPrewarm] ignored: $e");
     }
+  }
+
+  static _RideMapWarmHandle? _takeHandle() {
+    if (!supported) return null;
+    final _RideMapWarmHandle? h = _spare;
+    _spare = null;
+    // 等卡片入场/第一次交互结束再补下一只，避免和首帧渲染抢资源。
+    if (!_replenishScheduled && h != null && !h.failed) {
+      _replenishScheduled = true;
+      Timer(const Duration(milliseconds: 900), () {
+        _replenishScheduled = false;
+        if (_spare == null) warm();
+      });
+    }
+    if (h == null || h.failed) return null;
+    return h;
   }
 }
 
@@ -122,6 +213,7 @@ class RideMap3dView extends StatefulWidget {
     this.routeToLabel,
     this.routeEta,
     this.routeColor,
+    this.routeFitAvoid = const <double>[34, 52, 28, 28],
     this.snapRadiusM = 150,
     this.onSelect,
     this.onFailed,
@@ -142,12 +234,19 @@ class RideMap3dView extends StatefulWidget {
   /// 但用户仍能看到「在哪上车、去哪」。
   final ({double lat, double lng})? routeFrom;
   final ({double lat, double lng})? routeTo;
+
   /// 路线两端文字标签（导航卡按参考图显示「起/终 + 名称 + 到达时刻」）；空则只画端点。
   final String? routeFromLabel;
   final String? routeToLabel;
   final String? routeEta;
+
   /// 路线主色（十六进制，如 #22b35a）；空则沿用叫车卡的深色路线。
   final String? routeColor;
+
+  /// 路线自动取景留白，顺序同高德 `setFitView` 的 avoid：`[上, 下, 左, 右]`。
+  /// 小卡地图要把底部玻璃路线条让出来；展开后的内层页要把底部 sheet 让出来，
+  /// 保证整条路线始终落在可见区域。
+  final List<double> routeFitAvoid;
 
   /// 吸附半径（米）：页面把「定位点 → 最近候选」的吸附阈值跟它走，与 Flutter
   /// 卡片（受定位精度约束，50~120m）保持一致，避免两边判定不同步。
@@ -165,12 +264,21 @@ class _RideMap3dViewState extends State<RideMap3dView> {
   static const Duration _readyTimeout = Duration(seconds: 18);
 
   WebViewController? _web;
+  _RideMapWarmHandle? _adoptedWarm;
   Timer? _watchdog;
   bool _ready = false;
   bool _failed = false;
 
-  bool get _supported =>
-      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+  static bool _sameAvoid(List<double> a, List<double> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  bool get _supported => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
   @override
   void initState() {
@@ -192,16 +300,18 @@ class _RideMap3dViewState extends State<RideMap3dView> {
       oldWidget.controller?._detach(this);
       widget.controller?._attach(this);
     }
-    if (_ready && (oldWidget.candidates != widget.candidates ||
-        oldWidget.origin != widget.origin ||
-        oldWidget.routePoints != widget.routePoints ||
-        oldWidget.routeFrom != widget.routeFrom ||
-        oldWidget.routeTo != widget.routeTo ||
-        oldWidget.routeFromLabel != widget.routeFromLabel ||
-        oldWidget.routeToLabel != widget.routeToLabel ||
-        oldWidget.routeEta != widget.routeEta ||
-        oldWidget.routeColor != widget.routeColor ||
-        oldWidget.mode != widget.mode)) {
+    if (_ready &&
+        (oldWidget.candidates != widget.candidates ||
+            oldWidget.origin != widget.origin ||
+            oldWidget.routePoints != widget.routePoints ||
+            oldWidget.routeFrom != widget.routeFrom ||
+            oldWidget.routeTo != widget.routeTo ||
+            oldWidget.routeFromLabel != widget.routeFromLabel ||
+            oldWidget.routeToLabel != widget.routeToLabel ||
+            oldWidget.routeEta != widget.routeEta ||
+            oldWidget.routeColor != widget.routeColor ||
+            !_sameAvoid(oldWidget.routeFitAvoid, widget.routeFitAvoid) ||
+            oldWidget.mode != widget.mode)) {
       _pushData();
     }
   }
@@ -209,6 +319,8 @@ class _RideMap3dViewState extends State<RideMap3dView> {
   @override
   void dispose() {
     _watchdog?.cancel();
+    _adoptedWarm?.detach();
+    _adoptedWarm = null;
     widget.controller?._detach(this);
     super.dispose();
   }
@@ -227,6 +339,22 @@ class _RideMap3dViewState extends State<RideMap3dView> {
         _fail();
       }
     });
+    // 优先接管后台预热好的整只 WebView：地图随卡片直接出现，无需重新加载。
+    final _RideMapWarmHandle? warm = RideMapPrewarm._takeHandle();
+    if (warm != null) {
+      _adoptedWarm = warm;
+      _web = warm.controller;
+      final bool alreadyReady = warm.adopt(_onBridge);
+      if (alreadyReady) {
+        // ready 事件异步投递：避免在 initState 里同步 setState。
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _web != null && !_ready) {
+            _onBridge('{"type":"ready"}');
+          }
+        });
+      }
+      return;
+    }
     final String url = MediaUrl.webViewPageUrl(
       "${ApiConfig.httpBase}/ride-map/picker",
       query: <String, String>{"mode": widget.mode},
@@ -236,31 +364,19 @@ class _RideMap3dViewState extends State<RideMap3dView> {
       ..setBackgroundColor(const Color(0xFFF2F0EB))
       ..addJavaScriptChannel(
         "RideMapBridge",
-        onMessageReceived: (JavaScriptMessage message) => _onBridge(message.message),
+        onMessageReceived: (JavaScriptMessage message) =>
+            _onBridge(message.message),
       )
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (NavigationRequest request) =>
-              _allowNavigation(request.url)
+              _allowMapUrl(request.url)
                   ? NavigationDecision.navigate
                   : NavigationDecision.prevent,
         ),
       )
       ..loadRequest(Uri.parse(url));
     _web = web;
-  }
-
-  /// 地图页只允许本站页面与高德资源（脚本/瓦片/图标）；其余导航一律拦掉，
-  /// 避免用户在地图里误触跳走。
-  bool _allowNavigation(String raw) {
-    if (raw == "about:blank" || raw.isEmpty) return true;
-    final Uri? uri = Uri.tryParse(raw);
-    if (uri == null) return false;
-    if (uri.scheme == "data" || uri.scheme == "blob") return true;
-    final String host = uri.host;
-    if (host.endsWith("amap.com") || host.endsWith("autonavi.com")) return true;
-    final Uri? base = Uri.tryParse(ApiConfig.httpBase);
-    return base != null && uri.host == base.host;
   }
 
   void _onBridge(String raw) {
@@ -324,9 +440,8 @@ class _RideMap3dViewState extends State<RideMap3dView> {
     );
   }
 
-  double? _num(Object? v) => v is num
-      ? v.toDouble()
-      : (v is String ? double.tryParse(v) : null);
+  double? _num(Object? v) =>
+      v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
 
   void _pushData() {
     final WebViewController? web = _web;
@@ -337,7 +452,8 @@ class _RideMap3dViewState extends State<RideMap3dView> {
     final ({double lat, double lng, String label})? origin = widget.origin;
     ({double lat, double lng})? originGcj;
     if (origin != null) {
-      final ({double lat, double lng}) gcj = wgs84ToGcj02(origin.lat, origin.lng);
+      final ({double lat, double lng}) gcj =
+          wgs84ToGcj02(origin.lat, origin.lng);
       originGcj = gcj;
       payload["origin"] = <String, dynamic>{"lat": gcj.lat, "lng": gcj.lng};
     }
@@ -405,6 +521,7 @@ class _RideMap3dViewState extends State<RideMap3dView> {
     if ((widget.routeColor ?? "").isNotEmpty) {
       payload["routeColor"] = widget.routeColor;
     }
+    payload["fitAvoid"] = widget.routeFitAvoid;
 
     if (centerGcj != null) {
       payload["center"] = <String, dynamic>{
@@ -422,6 +539,14 @@ class _RideMap3dViewState extends State<RideMap3dView> {
     if (web == null || !_ready) return;
     unawaited(web.runJavaScript(
       "window.__rideMap && window.__rideMap.focusCandidate($index)",
+    ));
+  }
+
+  void _refitRoute(List<double> avoid) {
+    final WebViewController? web = _web;
+    if (web == null || !_ready) return;
+    unawaited(web.runJavaScript(
+      "window.__rideMap && window.__rideMap.fitRoute(${jsonEncode(avoid)})",
     ));
   }
 
@@ -447,7 +572,8 @@ class _RideMap3dViewState extends State<RideMap3dView> {
             // 会被外层 ScrollView 接管，地图「拖不动」。让 WebView 优先吃手势，
             // 地图区域内的拖动/缩放全归页面处理（2026-11-24 用户反馈）。
             gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
-              Factory<OneSequenceGestureRecognizer>(() => EagerGestureRecognizer()),
+              Factory<OneSequenceGestureRecognizer>(
+                  () => EagerGestureRecognizer()),
             },
           ),
         ),

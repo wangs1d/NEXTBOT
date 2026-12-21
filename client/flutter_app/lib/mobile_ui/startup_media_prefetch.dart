@@ -124,29 +124,55 @@ class StartupMediaPrefetch {
     final Set<String> seenNote = <String>{};
     final Set<String> seenPlan = <String>{};
 
+    final List<Map<String, dynamic>> allItems = <Map<String, dynamic>>[];
     for (final dynamic group
         in (body["groups"] as List<dynamic>? ?? const <dynamic>[])) {
       if (group is! Map<String, dynamic>) continue;
-      final Map<String, dynamic> items =
-          (group["items"] as Map<String, dynamic>?) ?? const <String, dynamic>{};
+      allItems.add((group["items"] as Map<String, dynamic>?) ??
+          const <String, dynamic>{});
+    }
 
-      // 图片：原图（全屏查看用）+ 400px 缩略图（卡面/网格用）。
+    // 图片：原图（全屏查看用）+ 400px 缩略图（卡面/网格用）。
+    // 2026-12-20 流畅度：用户自己拍 / 从相册选的照片（source = camera/gallery）
+    // 排最前，保证「图库」chip 与相册卡首屏最先拿到磁盘缓存；AI 生成 / 图搜
+    // 转存的图片紧随其后（同一 thumbCap 预算内不再被 AI 图挤掉）。两轮入队
+    // 不改各轮内部顺序与去重口径。
+    final List<Map<String, dynamic>> userPhotos = <Map<String, dynamic>>[];
+    final List<Map<String, dynamic>> otherImages = <Map<String, dynamic>>[];
+    for (final Map<String, dynamic> items in allItems) {
       for (final dynamic img
           in (items["images"] as List<dynamic>? ?? const <dynamic>[])) {
         if (img is! Map<String, dynamic>) continue;
-        final String raw = img["url"]?.toString().trim() ?? "";
-        if (raw.isEmpty) continue;
-        final String original = _abs(raw);
-        if (t.originals.length < originalCap && seenOriginal.add(original)) {
-          t.originals.add(original);
-        }
-        if (t.thumbs.length < thumbCap) {
-          final String thumb =
-              "$original${original.contains("?") ? "&" : "?"}w=400";
-          if (seenThumb.add(thumb)) t.thumbs.add(thumb);
+        final String source = img["source"]?.toString() ?? "";
+        if (source == "camera" || source == "gallery") {
+          userPhotos.add(img);
+        } else {
+          otherImages.add(img);
         }
       }
+    }
+    void addImage(Map<String, dynamic> img) {
+      final String raw = img["url"]?.toString().trim() ?? "";
+      if (raw.isEmpty) return;
+      final String original = _abs(raw);
+      if (t.originals.length < originalCap && seenOriginal.add(original)) {
+        t.originals.add(original);
+      }
+      if (t.thumbs.length < thumbCap) {
+        final String thumb =
+            "$original${original.contains("?") ? "&" : "?"}w=400";
+        if (seenThumb.add(thumb)) t.thumbs.add(thumb);
+      }
+    }
 
+    for (final Map<String, dynamic> img in userPhotos) {
+      addImage(img);
+    }
+    for (final Map<String, dynamic> img in otherImages) {
+      addImage(img);
+    }
+
+    for (final Map<String, dynamic> items in allItems) {
       // 产出文件：点开走本地缓存（本地文件打开插件），预热字节才有意义。
       for (final dynamic f
           in (items["files"] as List<dynamic>? ?? const <dynamic>[])) {

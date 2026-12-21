@@ -21,6 +21,7 @@ class MemoryCenterItem {
     this.sourceLabel = "",
     this.evidenceCount = 0,
     this.confidence,
+    this.serverConfidenceLabel = "",
     this.pinned = false,
     this.suppressed = false,
     this.sensitivity = "normal",
@@ -42,6 +43,9 @@ class MemoryCenterItem {
   final String sourceLabel;
   final int evidenceCount;
   final double? confidence;
+
+  /// 服务端下发的可解释人话置信度（第六阶段；为空时回退本地阈值换算，兼容旧服务端）。
+  final String serverConfidenceLabel;
   final bool pinned;
   final bool suppressed;
   final String sensitivity; // normal | private | restricted
@@ -50,18 +54,21 @@ class MemoryCenterItem {
   final bool isNew;
   final List<String> quotes;
 
-  bool get isSensitive => sensitivity == "private" || sensitivity == "restricted";
+  bool get isSensitive =>
+      sensitivity == "private" || sensitivity == "restricted";
 
   /// 置信度的人话表达（不直接暴露模型分数）。
   String get confidenceLabel {
     if (sourceType == "user_edit") return "你写的";
+    if (serverConfidenceLabel.isNotEmpty) return serverConfidenceLabel;
     if (confidence == null) return "";
     if (confidence! >= 0.9) return "很确定";
     if (confidence! >= 0.72) return "比较确定";
     return "还不太确定";
   }
 
-  static MemoryCenterItem fromJson(Map<String, dynamic> json) => MemoryCenterItem(
+  static MemoryCenterItem fromJson(Map<String, dynamic> json) =>
+      MemoryCenterItem(
         id: json["id"]?.toString() ?? "",
         claimId: json["claimId"]?.toString() ?? "",
         type: json["type"]?.toString() ?? "line",
@@ -74,6 +81,7 @@ class MemoryCenterItem {
         sourceLabel: json["sourceLabel"]?.toString() ?? "",
         evidenceCount: (json["evidenceCount"] as num?)?.toInt() ?? 0,
         confidence: (json["confidence"] as num?)?.toDouble(),
+        serverConfidenceLabel: json["confidenceLabel"]?.toString() ?? "",
         pinned: json["pinned"] == true,
         suppressed: json["suppressed"] == true,
         sensitivity: json["sensitivity"]?.toString() ?? "normal",
@@ -96,6 +104,8 @@ class MemoryCenterPending {
     this.topic = "",
     this.note = "",
     this.confidence,
+    this.confidenceLabel = "",
+    this.confidenceReasons = const <String>[],
     this.evidence = const <String>[],
     this.sourceLabel = "",
     this.reason = "",
@@ -109,21 +119,33 @@ class MemoryCenterPending {
   final String topic;
   final String note;
   final double? confidence;
+
+  /// 人话置信度标签与服务端给出的依据（第六阶段）。
+  final String confidenceLabel;
+  final List<String> confidenceReasons;
   final List<String> evidence;
   final String sourceLabel;
   final String reason;
   final String sensitivity;
   final String at;
 
-  bool get isSensitive => sensitivity == "private" || sensitivity == "restricted";
+  bool get isSensitive =>
+      sensitivity == "private" || sensitivity == "restricted";
 
-  static MemoryCenterPending fromJson(Map<String, dynamic> json) => MemoryCenterPending(
+  static MemoryCenterPending fromJson(Map<String, dynamic> json) =>
+      MemoryCenterPending(
         id: json["id"]?.toString() ?? "",
         kind: json["kind"]?.toString() ?? "candidate",
         text: json["text"]?.toString() ?? "",
         topic: json["topic"]?.toString() ?? "",
         note: json["note"]?.toString() ?? "",
         confidence: (json["confidence"] as num?)?.toDouble(),
+        confidenceLabel: json["confidenceLabel"]?.toString() ?? "",
+        confidenceReasons:
+            ((json["confidenceReasons"] as List<dynamic>?) ?? <dynamic>[])
+                .map((dynamic e) => e.toString())
+                .where((String e) => e.isNotEmpty)
+                .toList(),
         evidence: ((json["evidence"] as List<dynamic>?) ?? <dynamic>[])
             .map((dynamic e) => e.toString())
             .where((String e) => e.isNotEmpty)
@@ -155,7 +177,8 @@ class MemoryCenterHistory {
   final String? successor;
   final String? at;
 
-  static MemoryCenterHistory fromJson(Map<String, dynamic> json) => MemoryCenterHistory(
+  static MemoryCenterHistory fromJson(Map<String, dynamic> json) =>
+      MemoryCenterHistory(
         id: json["id"]?.toString() ?? "",
         type: json["type"]?.toString() ?? "understanding",
         label: json["label"]?.toString() ?? "",
@@ -192,8 +215,10 @@ class MemoryCenterMemory {
   final bool sensitive;
   final String status;
 
-  static MemoryCenterMemory fromJson(Map<String, dynamic> json, {required String kind}) {
-    final String time = (json["updatedAt"] ?? json["eventTime"] ?? json["at"] ?? "").toString();
+  static MemoryCenterMemory fromJson(Map<String, dynamic> json,
+      {required String kind}) {
+    final String time =
+        (json["updatedAt"] ?? json["eventTime"] ?? json["at"] ?? "").toString();
     final String sourceLabel = kind == "longTerm"
         ? (json["sourceLabel"]?.toString() ?? "")
         : kind == "episodic"
@@ -211,7 +236,9 @@ class MemoryCenterMemory {
       text: (json["text"] ?? json["content"] ?? "").toString(),
       sourceLabel: sourceLabel,
       meta: time,
-      sensitive: json["sensitive"] == true || json["sensitivity"] == "private" || json["sensitivity"] == "restricted",
+      sensitive: json["sensitive"] == true ||
+          json["sensitivity"] == "private" ||
+          json["sensitivity"] == "restricted",
       status: status,
     );
   }
@@ -223,6 +250,7 @@ class MemoryCenterData {
     required this.revision,
     this.learningEnabled = true,
     this.pendingCount = 0,
+    this.soulDoc = false,
     this.core = const <MemoryCenterCoreSection>[],
     this.settings = const <MapEntry<String, String>>[],
     this.confirmed = const <MemoryCenterItem>[],
@@ -238,6 +266,10 @@ class MemoryCenterData {
   final String revision;
   final bool learningEnabled;
   final int pendingCount;
+
+  /// 是否白名单账号（服务端 `persona.soulDoc`）：只有这些账号看得到底层 SOUL 文档。
+
+  final bool soulDoc;
   final List<MemoryCenterCoreSection> core;
   final List<MapEntry<String, String>> settings;
   final List<MemoryCenterItem> confirmed;
@@ -250,14 +282,19 @@ class MemoryCenterData {
   final List<MemoryCenterMemory> longTerm;
 
   static MemoryCenterData fromJson(Map<String, dynamic> json) {
-    final Map<String, dynamic> learning = (json["learning"] as Map<String, dynamic>?) ?? <String, dynamic>{};
-    final Map<String, dynamic> persona = (json["persona"] as Map<String, dynamic>?) ?? <String, dynamic>{};
-    final Map<String, dynamic> profile = (json["profile"] as Map<String, dynamic>?) ?? <String, dynamic>{};
-    final Map<String, dynamic> memories = (json["memories"] as Map<String, dynamic>?) ?? <String, dynamic>{};
+    final Map<String, dynamic> learning =
+        (json["learning"] as Map<String, dynamic>?) ?? <String, dynamic>{};
+    final Map<String, dynamic> persona =
+        (json["persona"] as Map<String, dynamic>?) ?? <String, dynamic>{};
+    final Map<String, dynamic> profile =
+        (json["profile"] as Map<String, dynamic>?) ?? <String, dynamic>{};
+    final Map<String, dynamic> memories =
+        (json["memories"] as Map<String, dynamic>?) ?? <String, dynamic>{};
 
     // 核心人格按段落聚回（服务端每条带 section）。
     final Map<String, List<String>> coreMap = <String, List<String>>{};
-    for (final dynamic raw in (persona["core"] as List<dynamic>?) ?? <dynamic>[]) {
+    for (final dynamic raw
+        in (persona["core"] as List<dynamic>?) ?? <dynamic>[]) {
       if (raw is! Map<String, dynamic>) continue;
       final String section = raw["section"]?.toString() ?? "本我";
       final String text = raw["text"]?.toString() ?? "";
@@ -265,21 +302,24 @@ class MemoryCenterData {
       coreMap.putIfAbsent(section, () => <String>[]).add(text);
     }
 
-    List<MapEntry<String, String>> settingsFrom(dynamic raw) => ((raw as List<dynamic>?) ?? <dynamic>[])
-        .whereType<Map<String, dynamic>>()
-        .map((Map<String, dynamic> e) => MapEntry<String, String>(
-              e["key"]?.toString() ?? "",
-              e["value"]?.toString() ?? "",
-            ))
-        .where((MapEntry<String, String> e) => e.key.isNotEmpty)
-        .toList();
+    List<MapEntry<String, String>> settingsFrom(dynamic raw) =>
+        ((raw as List<dynamic>?) ?? <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map((Map<String, dynamic> e) => MapEntry<String, String>(
+                  e["key"]?.toString() ?? "",
+                  e["value"]?.toString() ?? "",
+                ))
+            .where((MapEntry<String, String> e) => e.key.isNotEmpty)
+            .toList();
 
     return MemoryCenterData(
       revision: json["revision"]?.toString() ?? "",
       learningEnabled: learning["enabled"] != false,
       pendingCount: (learning["pendingCount"] as num?)?.toInt() ?? 0,
+      soulDoc: persona["soulDoc"] == true,
       core: coreMap.entries
-          .map((MapEntry<String, List<String>> e) => MemoryCenterCoreSection(section: e.key, lines: e.value))
+          .map((MapEntry<String, List<String>> e) =>
+              MemoryCenterCoreSection(section: e.key, lines: e.value))
           .toList(),
       settings: settingsFrom(persona["preferences"] ?? persona["disposition"]),
       confirmed: ((profile["confirmed"] as List<dynamic>?) ?? <dynamic>[])
@@ -308,17 +348,20 @@ class MemoryCenterData {
           .toList(),
       episodic: ((memories["episodic"] as List<dynamic>?) ?? <dynamic>[])
           .whereType<Map<String, dynamic>>()
-          .map((Map<String, dynamic> e) => MemoryCenterMemory.fromJson(e, kind: "episodic"))
+          .map((Map<String, dynamic> e) =>
+              MemoryCenterMemory.fromJson(e, kind: "episodic"))
           .where((MemoryCenterMemory m) => m.text.isNotEmpty)
           .toList(),
       commitments: ((memories["commitments"] as List<dynamic>?) ?? <dynamic>[])
           .whereType<Map<String, dynamic>>()
-          .map((Map<String, dynamic> e) => MemoryCenterMemory.fromJson(e, kind: "commitment"))
+          .map((Map<String, dynamic> e) =>
+              MemoryCenterMemory.fromJson(e, kind: "commitment"))
           .where((MemoryCenterMemory m) => m.text.isNotEmpty)
           .toList(),
       longTerm: ((memories["longTerm"] as List<dynamic>?) ?? <dynamic>[])
           .whereType<Map<String, dynamic>>()
-          .map((Map<String, dynamic> e) => MemoryCenterMemory.fromJson(e, kind: "longTerm"))
+          .map((Map<String, dynamic> e) =>
+              MemoryCenterMemory.fromJson(e, kind: "longTerm"))
           .where((MemoryCenterMemory m) => m.text.isNotEmpty)
           .toList(),
     );
@@ -400,30 +443,40 @@ class MemoryCenterApi {
         ...NbHttp.headersFor(uri),
       };
 
-  Future<Map<String, dynamic>?> _getJson(String path, Map<String, String> query) async {
+  Future<Map<String, dynamic>?> _getJson(
+      String path, Map<String, String> query) async {
     try {
-      final Uri uri = Uri.parse("$_baseUrl$path").replace(queryParameters: query);
-      final http.Response res = await _client.get(uri, headers: NbHttp.headersFor(uri)).timeout(const Duration(seconds: 10));
+      final Uri uri =
+          Uri.parse("$_baseUrl$path").replace(queryParameters: query);
+      final http.Response res = await _client
+          .get(uri, headers: NbHttp.headersFor(uri))
+          .timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return null;
-      final Map<String, dynamic> json = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final Map<String, dynamic> json =
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
       return json["ok"] == true ? json : null;
     } catch (_) {
       return null;
     }
   }
 
-  Future<MemoryCenterActionResult> _post(String path, Map<String, dynamic> body) async {
+  Future<MemoryCenterActionResult> _post(
+      String path, Map<String, dynamic> body) async {
     try {
       final Uri uri = Uri.parse("$_baseUrl$path");
       final http.Response res = await _client
           .post(
             uri,
             headers: _headers(uri),
-            body: jsonEncode(<String, dynamic>{"actorId": ApiConfig.effectiveActorId, ...body}),
+            body: jsonEncode(<String, dynamic>{
+              "actorId": ApiConfig.effectiveActorId,
+              ...body
+            }),
           )
           .timeout(const Duration(seconds: 15));
       final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
-      final Map<String, dynamic> json = decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+      final Map<String, dynamic> json =
+          decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
       return MemoryCenterActionResult.fromJson(json);
     } catch (e) {
       return MemoryCenterActionResult(ok: false, error: "$e");
@@ -443,23 +496,49 @@ class MemoryCenterApi {
     return MemoryCenterData.fromJson(json);
   }
 
-  Future<MemoryCenterActionResult> setLearningEnabled(bool enabled) =>
-      _post("/api/memory/settings/learning", <String, dynamic>{"enabled": enabled});
+  Future<MemoryCenterActionResult> setLearningEnabled(bool enabled) => _post(
+      "/api/memory/settings/learning", <String, dynamic>{"enabled": enabled});
 
-  Future<MemoryCenterActionResult> confirmClaim(String id) =>
-      _post("/api/memory/claims/${Uri.encodeComponent(id)}/confirm", const <String, dynamic>{});
+  Future<MemoryCenterActionResult> confirmClaim(String id) => _post(
+      "/api/memory/claims/${Uri.encodeComponent(id)}/confirm",
+      const <String, dynamic>{});
 
   Future<MemoryCenterActionResult> correctClaim(String id, String value) =>
-      _post("/api/memory/claims/${Uri.encodeComponent(id)}/correct", <String, dynamic>{"value": value});
+      _post("/api/memory/claims/${Uri.encodeComponent(id)}/correct",
+          <String, dynamic>{"value": value});
 
   Future<MemoryCenterActionResult> pinClaim(String id, {bool pinned = true}) =>
-      _post("/api/memory/claims/${Uri.encodeComponent(id)}/pin", <String, dynamic>{"pinned": pinned});
+      _post("/api/memory/claims/${Uri.encodeComponent(id)}/pin",
+          <String, dynamic>{"pinned": pinned});
 
-  Future<MemoryCenterActionResult> suppressClaim(String id, {bool suppressed = true}) =>
-      _post("/api/memory/claims/${Uri.encodeComponent(id)}/suppress", <String, dynamic>{"suppressed": suppressed});
+  Future<MemoryCenterActionResult> suppressClaim(String id,
+          {bool suppressed = true}) =>
+      _post("/api/memory/claims/${Uri.encodeComponent(id)}/suppress",
+          <String, dynamic>{"suppressed": suppressed});
 
   Future<MemoryCenterActionResult> forgetClaim(String id, {String? text}) =>
-      _post("/api/memory/claims/${Uri.encodeComponent(id)}/forget", <String, dynamic>{
-        if (text != null && text.isNotEmpty) "text": text,
-      });
+      _post(
+          "/api/memory/claims/${Uri.encodeComponent(id)}/forget",
+          <String, dynamic>{
+            if (text != null && text.isNotEmpty) "text": text,
+          });
+
+  /// 第六阶段：导出画像与记忆（Markdown 文本，供用户复制/留存）。
+  Future<String?> exportMarkdown() async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl/api/memory-center/export")
+          .replace(queryParameters: <String, String>{"format": "markdown"});
+      final http.Response res = await _client
+          .get(uri, headers: NbHttp.headersFor(uri))
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode != 200) return null;
+      return utf8.decode(res.bodyBytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 第六阶段：按类别一键清空记忆（episodic / commitments / long_term / pending）。
+  Future<MemoryCenterActionResult> clearScope(String scope) =>
+      _post("/api/memory-center/clear", <String, dynamic>{"scope": scope});
 }

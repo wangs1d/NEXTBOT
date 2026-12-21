@@ -3,6 +3,7 @@ import "dart:io";
 import "dart:typed_data";
 
 import "package:flutter/material.dart";
+import "package:share_plus/share_plus.dart";
 
 import "../../core/config/api_config.dart";
 import "../../core/services/gallery_saver.dart";
@@ -416,6 +417,10 @@ Future<void> showImagePreviewFullScreenFromUrls(
   required List<String> urls,
   int index = 0,
   String? source,
+  /// 每张图一行底部说明（如「实拍 · 来自 周末露营计划 · 14:20」），可空。
+  List<String>? captions,
+  /// 底部「改图」动作（把当前图带回对话让 AI 继续改）；空则不显示该按钮。
+  Future<void> Function(int index, String url)? onEdit,
 }) {
   final List<String> valid = urls
       .map((String u) => u.trim())
@@ -450,6 +455,8 @@ Future<void> showImagePreviewFullScreenFromUrls(
         urls: <String>[for (final String u in valid) _resolveMediaUrl(u)],
         index: index.clamp(0, valid.length - 1),
         source: source,
+        captions: captions,
+        onEdit: onEdit,
       ),
     ),
   );
@@ -502,6 +509,8 @@ class _PagedPreviewFullScreenPage extends StatefulWidget {
     this.urls,
     this.providers,
     this.source,
+    this.captions,
+    this.onEdit,
   });
 
   final List<WidgetBuilder> pages;
@@ -514,6 +523,12 @@ class _PagedPreviewFullScreenPage extends StatefulWidget {
 
   final int index;
   final String? source;
+
+  /// URL 版每张图一行说明（与 [pages] 一一对应），显示在底部动作条上方。
+  final List<String>? captions;
+
+  /// URL 版「改图」回调（当前图下标 + 地址）。
+  final Future<void> Function(int index, String url)? onEdit;
 
   @override
   State<_PagedPreviewFullScreenPage> createState() =>
@@ -710,6 +725,53 @@ class _PagedPreviewFullScreenPageState
     );
   }
 
+  void _toast(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(text, style: const TextStyle(fontSize: 12)),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  /// 分享当前这张：先确保落进磁盘缓存，再调系统分享面板。
+  Future<void> _shareCurrent() async {
+    final List<String>? urls = widget.urls;
+    if (urls == null || urls.isEmpty || _index < 0 || _index >= urls.length) {
+      return;
+    }
+    final int i = _index;
+    try {
+      final File? file = await MediaDiskCache.instance.fileFor(urls[i]);
+      if (file == null || !file.existsSync()) {
+        _toast("图片还没准备好，请稍后再试");
+        return;
+      }
+      final String title = widget.source?.trim() ?? "";
+      await Share.shareXFiles(
+        <XFile>[XFile(file.path)],
+        text: title.isEmpty ? null : title,
+      );
+    } catch (e) {
+      _toast("分享失败：$e");
+    }
+  }
+
+  /// 改图：收起查看器，把当前图交回调用方（通常是带回对话并预填指令）。
+  Future<void> _editCurrent() async {
+    final Future<void> Function(int, String)? cb = widget.onEdit;
+    final List<String>? urls = widget.urls;
+    if (cb == null || urls == null || _index < 0 || _index >= urls.length) {
+      return;
+    }
+    final int i = _index;
+    final String url = urls[i];
+    Navigator.of(context).pop();
+    await cb(i, url);
+  }
+
   @override
   void dispose() {
     _transform.dispose();
@@ -721,33 +783,89 @@ class _PagedPreviewFullScreenPageState
         child: widget.pages[i](context),
       );
 
+  Widget _roundAction({
+    required IconData icon,
+    required String label,
+    required Future<void> Function() onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => unawaited(onTap()),
+      child: SizedBox(
+        width: 50,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              width: 50,
+              height: 50,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white.withValues(alpha: 0.09),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.11)),
+              ),
+              alignment: Alignment.center,
+              child: Icon(icon, size: 20, color: Colors.white),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                color: Colors.white.withValues(alpha: 0.62),
+                height: 13 / 10.5,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final bool hasUrlBar = widget.urls != null && widget.urls!.isNotEmpty;
+    final double safeBottom = MediaQuery.paddingOf(context).bottom;
+    final String? caption = widget.captions != null &&
+            _index >= 0 &&
+            _index < widget.captions!.length
+        ? widget.captions![_index].trim()
+        : null;
+    final bool hasCaption = caption != null && caption.isNotEmpty;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         elevation: 0,
+        centerTitle: true,
         leading: const CloseButton(color: Colors.white),
-        title: Text(
-          widget.source?.trim().isNotEmpty == true
-              ? widget.source!.trim()
-              : "图片预览",
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-        ),
-        actions: <Widget>[
-          // 另存到相册（Pictures/NextBot）：主流 App 的标配——平时归档在应用
-          // 目录，用户想留才进相册。字节取自归档层，离线/服务端已删也能存。
-          if (widget.urls != null && widget.urls!.isNotEmpty)
-            IconButton(
-              tooltip: "保存到相册",
-              icon: const Icon(Icons.save_alt, size: 22),
-              onPressed: () => unawaited(_saveCurrentToGallery()),
+        title: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Text(
+              widget.source?.trim().isNotEmpty == true
+                  ? widget.source!.trim()
+                  : "图片预览",
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600),
             ),
-        ],
+            if (widget.pages.length > 1) ...<Widget>[
+              const SizedBox(height: 1),
+              Text(
+                "${_index + 1} / ${widget.pages.length}",
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w400,
+                  color: Colors.white.withValues(alpha: 0.54),
+                ),
+              ),
+            ],
+          ],
+        ),
+        // 右侧占位与 leading 等宽，保证标题真正居中。
+        actions: const <Widget>[SizedBox(width: 48)],
       ),
       body: GestureDetector(
         // 点击任意处退出全屏；缩放/拖拽由更深层持有，不会误触退出。
@@ -810,7 +928,9 @@ class _PagedPreviewFullScreenPageState
                   Positioned(
                     left: 0,
                     right: 0,
-                    bottom: 14,
+                    bottom: hasUrlBar
+                        ? 16 + (hasCaption ? 16 + 12 : 0) + 50 + 26 + safeBottom
+                        : 14,
                     child: IgnorePointer(
                       child: Row(
                         key: const ValueKey<String>("preview_page_dots"),
@@ -831,6 +951,104 @@ class _PagedPreviewFullScreenPageState
                               ),
                             ),
                         ],
+                      ),
+                    ),
+                  ),
+                // 底部动作条（2026-12-20 资料库全屏看图定稿）：来源小字 +
+                // 主按钮「保存到相册」+ 圆形「分享」「改图」，看完即用。
+                if (hasUrlBar)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: GestureDetector(
+                      // 吞掉动作条空白处点击，避免冒泡到整屏「点一下退出」。
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {},
+                      child: Container(
+                        padding: EdgeInsets.fromLTRB(20, 16, 20, 16 + safeBottom),
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: <Color>[
+                              Colors.black.withValues(alpha: 0.0),
+                              Colors.black.withValues(alpha: 0.86),
+                              Colors.black,
+                            ],
+                            stops: const <double>[0, 0.3, 1],
+                          ),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (hasCaption) ...<Widget>[
+                              Text(
+                                caption,
+                                textAlign: TextAlign.center,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  height: 16 / 11.5,
+                                  color: Colors.white.withValues(alpha: 0.54),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                            ],
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Expanded(
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () =>
+                                        unawaited(_saveCurrentToGallery()),
+                                    child: Container(
+                                      height: 50,
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(25),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          Icon(Icons.arrow_downward_rounded,
+                                              size: 18, color: Colors.black),
+                                          SizedBox(width: 6),
+                                          Text(
+                                            "保存到相册",
+                                            style: TextStyle(
+                                              color: Colors.black,
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w600,
+                                              letterSpacing: 0.2,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                _roundAction(
+                                  icon: Icons.ios_share_rounded,
+                                  label: "分享",
+                                  onTap: _shareCurrent,
+                                ),
+                                if (widget.onEdit != null) ...<Widget>[
+                                  const SizedBox(width: 10),
+                                  _roundAction(
+                                    icon: Icons.auto_awesome_outlined,
+                                    label: "改图",
+                                    onTap: _editCurrent,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

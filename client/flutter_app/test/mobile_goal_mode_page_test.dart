@@ -15,6 +15,7 @@ import "package:flutter_test/flutter_test.dart";
 import "package:http/http.dart" as http;
 import "package:http/testing.dart";
 import "package:path_provider_platform_interface/path_provider_platform_interface.dart";
+import "package:nextbot/core/config/api_config.dart";
 import "package:nextbot/mobile_ui/mobile_goal_detail_page.dart";
 import "package:nextbot/mobile_ui/mobile_goal_mode_page.dart";
 
@@ -126,8 +127,15 @@ Map<String, dynamic> makeDetailBody({List<Map<String, dynamic>>? steps}) =>
 Widget _app(Widget child) => MaterialApp(home: child);
 
 void main() {
+  int seq = 0;
   setUp(() {
     PathProviderPlatform.instance = TempPathProviderPlatform();
+    // 每个用例独立身份：MobilePageCache 内存热缓存是进程级单例，共用 actorId
+    // 会把上一条用例的 /goals/view 缓存带进来，错误态用例就被静默刷新吞掉。
+    ApiConfig.runtimeUserId = "goal_mode_test_${seq++}";
+  });
+  tearDown(() {
+    ApiConfig.runtimeUserId = null;
   });
 
   testWidgets("三区分段都在，默认落目标区；空态给出「去对话里说」",
@@ -136,8 +144,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text("目标"), findsWidgets);
-    expect(find.text("想法"), findsOneWidget);
     expect(find.text("已完成"), findsOneWidget);
+    // 「想法」已移出目标页（独立成 MobileIdeasPage）
+    expect(find.text("想法"), findsNothing);
     expect(find.textContaining("还没有在办目标"), findsOneWidget);
   });
 
@@ -278,84 +287,6 @@ void main() {
         jsonDecode(req.body) as Map<String, dynamic>;
     expect(body['op'], 'reopen');
     expect(body['stepId'], 's1');
-  });
-
-  testWidgets("想法卡「让它去办」→ 一键派发（POST /goals/delegate），留在本页",
-      (WidgetTester tester) async {
-    int backToChat = 0;
-    final List<http.Request> log = <http.Request>[];
-    final MockClient client = makeClient(
-      ideas: <String, dynamic>{
-        'ok': true,
-        'ideas': <dynamic>[
-          <String, dynamic>{
-            'id': 'act_1',
-            'title': '东站附近有个新盘周四开看房预约',
-            'kind': 'interest_share',
-            'createdAt': DateTime.now().millisecondsSinceEpoch,
-            'readAt': null,
-          },
-        ],
-      },
-      log: log,
-    );
-    await tester.pumpWidget(_app(MobileGoalModePage(
-      client: client,
-      initialSection: GoalSection.ideas,
-      onCreateGoal: () => backToChat += 1,
-    )));
-    await tester.pumpAndSettle();
-
-    expect(find.textContaining("东站附近有个新盘"), findsOneWidget);
-    await tester.tap(find.text("让它去办"));
-    await tester.pumpAndSettle();
-
-    final List<http.Request> calls =
-        log.where((r) => r.url.path.endsWith("/goals/delegate")).toList();
-    expect(calls, hasLength(1), reason: "一键派发要真的把委托发到服务端");
-    final Map<String, dynamic> body =
-        jsonDecode(calls.single.body) as Map<String, dynamic>;
-    expect(body['text'], contains("东站附近有个新盘"));
-    expect(backToChat, 0, reason: "一键派发留在本页，不再把用户赶回对话");
-    // 派出去的这条从想法列表移除（已经变成「在办」）
-    expect(find.textContaining("东站附近有个新盘"), findsNothing);
-    expect(find.textContaining("已经接下"), findsOneWidget);
-  });
-
-  testWidgets("派发失败 → 想法留在原地并说明原因（不假装成功）",
-      (WidgetTester tester) async {
-    final MockClient client = makeClient(
-      ideas: <String, dynamic>{
-        'ok': true,
-        'ideas': <dynamic>[
-          <String, dynamic>{
-            'id': 'act_2',
-            'title': '订周四的看房',
-            'kind': 'life_reminder',
-            'createdAt': DateTime.now().millisecondsSinceEpoch,
-            'readAt': null,
-          },
-        ],
-      },
-      delegateResponse: <String, dynamic>{
-        'ok': false,
-        'error': '任务没派出去：额度已用完或后台通道不可用，稍后再试',
-      },
-    );
-    await tester.pumpWidget(_app(MobileGoalModePage(
-      client: client,
-      initialSection: GoalSection.ideas,
-      onCreateGoal: () {},
-    )));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text("让它去办"));
-    await tester.pumpAndSettle();
-
-    expect(find.textContaining("额度已用完"), findsOneWidget);
-    // 失败的委托不能把想法吞掉：用户还能再点一次
-    expect(find.text("订周四的看房"), findsOneWidget);
-    expect(find.text("让它去办"), findsOneWidget);
   });
 
   testWidgets("服务端报错 → 显示错误态与重试按钮，不白屏",

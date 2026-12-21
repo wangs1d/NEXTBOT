@@ -155,6 +155,8 @@ export interface UnifiedExtraction {
   /** Internal persisted admission marker, never requested from the extraction model. */
   admissionApplied?: boolean;
   groundingApplied?: boolean;
+  /** 内部标记：本次调用捎带了当前画像（画像抽取已在实时/整合路径完成）。不来自模型。 */
+  profileContextApplied?: boolean;
   decision: "remember" | "decay" | "reject";
   semanticClass?: string;
   /**
@@ -241,13 +243,21 @@ const PROFILE_OPS_PROMPT = [
   "",
   "【附加任务·用户画像增量】除上面的 JSON 字段外，再输出 profileOps 数组：",
   '"profileOps":[{"op":"ADD|UPDATE|DELETE","section":"basic|location|interest|communication|note","line":"字段：值","match":"UPDATE/DELETE 时的旧条目定位关键词","evidenceQuote":"支撑这条的原文片段"}]',
-  "  // section：basic=称呼/职业；location=居住与位置（居住地只写一个权威值，禁止同义行并存）；interest=兴趣与习惯；communication=沟通偏好；note=其他长期备注",
+  "  // section：basic=称呼/职业/年龄/公司/学历/技术栈/生日；location=居住与位置（居住地只写一个权威值，禁止同义行并存）；interest=兴趣与习惯；communication=沟通偏好；note=其他长期备注",
   "  // op：ADD=画像中不存在该事实；UPDATE=已有同类条目需修正（match 填旧条目定位关键词）；DELETE=旧条目已被否定或过时",
-  // 2026-12-19 live 评估：模型此前常写「对花生过敏，推荐菜品需避开含花生食材」这类整句，
-  // 落库侧解析不出字段 → 整条被证据闸门丢弃。这里把格式写成硬契约，值尽量贴原词。
-  "  // line 必须是「字段：值」（≤40字），字段用名词（职业/居住地/技术栈/忌口/过敏/沟通偏好），值用用户原词，不写解释、不写括号注释、不写整句",
+  // 2026-12-20 live 评估第二轮：仅写「line 必须是字段：值」模型仍会把偏好/沟通条目写成
+  // 无前缀整句（「特别喜欢吃辣」「回答我简短点，先给结论」）→ 落库闸门无法判定字段直接丢。
+  // 这里给出每个 section 的字段词表与逐条改写示例，让「字段：值」成为可照抄的硬契约。
+  "  // 【line 硬契约】任何 section 的 line 都必须以「字段：值」开头，不允许无前缀整句：",
+  "  //   interest 用 喜好：/忌口：/爱好：/过敏：/习惯： —— \"我特别喜欢吃辣，火锅是我的最爱\"→\"喜好：喜欢吃辣\"；\"我不吃香菜，闻到就难受\"→\"忌口：不吃香菜\"；\"我对花生过敏，别给我推荐带花生的菜\"→\"过敏：花生\"；\"我喜欢看科幻小说\"→\"爱好：喜欢看科幻小说\"",
+  "  //   communication 用 沟通偏好：/禁忌话题： —— \"以后回答我简短点，先给结论\"→\"沟通偏好：回答我简短点，先给结论\"；\"以后别主动跟我提工作上的事\"→\"禁忌话题：别主动跟我提工作上的事\"",
+  "  //   basic 用 姓名：/称呼：/年龄：/职业：/公司：/学历：/技术栈：/生日： —— \"我生日是1998年3月12日，别忘了\"→\"生日：1998年3月12日\"",
+  "  //   location 固定用 居住地：；收入/薪资/存款/健康/感情等敏感内容归 note 用 备注： —— \"我月薪两万，年终奖大概六个月\"→\"备注：月薪两万\"（不要写进 basic，也不要拆成 月薪：/年终奖： 多个字段）",
+  "  // 值直接截取用户原话片段（可去掉「以后/我觉得/请」，不要改写成概括词/同义词），不写解释、不写括号注释、不写整句；没有「字段：」前缀的整句会被系统丢弃",
   "  // 每条 op 必须带 evidenceQuote：从用户原话里逐字复制的一段（≤30字），能原样在对话文本中检索到",
-  "  // 只提取用户明确陈述、对未来对话仍有价值的稳定信息；寒暄/一次性任务/当下情绪/临时行程不提取",
+  "  // 用户说「别忘了/记住/记一下」= 明确要求记住：句中的人名、生日、偏好等稳定信息必须提取，不能因为提醒语气跳过",
+  "  // 只提取用户明确陈述、对未来对话仍有价值的稳定信息；寒暄/一次性任务/当下情绪/临时行程不提取；别人（我老公/我老婆/我朋友/我妈…）的信息不进 facts/profileOps（包括备注）",
+  "  // 用户明确要求删掉/忘掉某字段（\"别记我住在哪了，删掉居住地\"）→ 同时输出 forget:[\"居住地\"] 与 profileOps:[{\"op\":\"DELETE\",\"section\":\"location\",\"line\":\"居住地\",\"match\":\"居住地\",\"evidenceQuote\":\"删掉居住地\"}]，不要写成 备注 的 ADD",
   "  // 疑问不是事实；助手话里的猜测、调侃、求证不是用户事实；与现有画像语义重复的不要重复输出",
   "  // 用户纠正旧信息时必须 DELETE 旧条目再 ADD 新值；身份类字段只在用户明确自述时写入",
   "  // 无值得记录的信息时输出空数组",
@@ -285,10 +295,11 @@ const SYSTEM_PROMPT = [
   "  // 保留语气与性质：「我老婆是刘浩存」→「用户半开玩笑地自称老婆是明星刘浩存（粉丝式称呼）」，而不是「用户的老婆是刘浩存」",
   "  // claim 与 text 的分工：text 保留语气/性质/上下文（可能接近引文）；claim 是**去掉口语噪声的第三人称归一陈述**（≤40字，可直接读给用户听），例：text「用户半开玩笑地自称老婆是明星刘浩存（粉丝式称呼）」→ claim「用户以粉丝式玩笑称呼刘浩存为老婆」。claim 必须能从 evidenceQuote 直接读出，不得引入原话没有的实体、否定或程度词；做不到就省略 claim。",
   '"understandings":[{"topic":"话题词（用原话核心称谓，如 老婆|工作|居住地）","note":"第三人称理解，保留语气与性质判断","kind":"literal|joke|fandom|figurative|preference|correction|other","confidence":0到1}]',
-  "  // 明星/公众人物被冠亲属称谓（老婆/老公/女儿…）默认 kind=fandom，note 写明「粉丝式称呼，并非真实关系」（除非用户明确是真实关系）；玩笑/调侃=joke；比喻夸张=figurative；改口=correction（写明从什么改成什么）；字面陈述=literal",
+  "  // 明星/公众人物被冠亲属称谓（老婆/老公/女儿…）默认 kind=fandom，note 写明「粉丝式称呼，并非真实关系」（除非用户明确是真实关系）；玩笑/调侃/自嘲/反讽=joke（「我真是个大聪明，又把钥匙锁屋里了」→ topic:自嘲, kind:joke, note:用户在自嘲自己记性差）；比喻夸张=figurative；改口=correction（写明从什么改成什么）；字面陈述=literal",
+  "  // 理解不是记忆：自嘲、反讽、夸张玩笑即使 decision 判 reject 或 decay，也必须在 understandings 输出 kind=joke（topic 用话题词），不得因为不进长期记忆就把理解留空",
   '"facts":[{"field":"档案字段名","value":"确定值","temporal":"current|past|upcoming","eventTime":"时间线索或省略","validFrom":"YYYY-MM-DD 或 YYYY-MM","validTo":"同上或省略","confidence":0到1}]',
-  "  // 只收用户自身的字面陈述：我叫X→姓名:X；请叫我X→称呼:X；我住X→居住地:X；我是做后端的→职业:后端开发；我用TS和Python→技术栈:TS/Python；我收拾得快20分钟就能出门→出门准备:20分钟",
-  "  // 【时态铁律】temporal 必填：现状（住/是/在做）→current；以前/之前/曾经/小时候/搬走了→past（「我以前住浙江」→居住地:浙江,past,eventTime:以前）；同一句含过去与现在（「以前在杭州，现在搬来兴义了」）→两条：杭州/past + 兴义/current；未来长期状态变更（下月搬去成都/明年换工作/毕业后去深圳）→upcoming + validFrom，不算已发生、不覆盖现状；临时行程（周末去上海玩/下周出差）不进 facts（属 plan/decay）",
+  "  // 只收用户自身的字面陈述：我叫X→姓名:X；请叫我X→称呼:X；我住X→居住地:X；我是做后端的→职业:后端开发；我用TS和Python→技术栈:TypeScript和Python；我收拾得快20分钟就能出门→出门准备:20分钟；我喜欢看科幻小说，最喜欢三体→爱好:科幻小说（value 只写核心名词，不要把后半句评价拼进去）",
+  "  // 【时态铁律】temporal 必填：现状（住/是/在做）→current；以前/之前/曾经/小时候/搬走了→past（「我以前住浙江」→居住地:浙江,past,eventTime:以前）；「我老家在浙江/我籍贯是浙江/我出生在浙江」→居住地:浙江,past,eventTime:老家（不要用「老家/籍贯」当字段名）；【双值铁律】同一句同时给出过去与现状（「以前在杭州，现在搬来兴义了」/「以前住杭州，上个月搬到兴义了」/「我现在住成都，我老家在浙江」）→必须两条都输出：旧值/past + 新值/current，不能只写现状；多值属性（技术栈/爱好）把用户提到的值连起来写成一个值（TypeScript和Python），不要用 / 分隔；未来长期状态变更（下月搬去成都/明年换工作/毕业后去深圳）→upcoming + validFrom，不算已发生、不覆盖现状；临时行程（周末去上海玩/下周出差）不进 facts（属 plan/decay）",
   "  // 【证据铁律】计划不得写成已发生：「我要搬去成都」只能 upcoming，除非「我已经搬过来了/我到了」；validFrom/validTo 只写用户明确给出的时间，把去年/上个月按给定当前时间换算成绝对时间，至今→省略 validTo，无法确定就省略，不要编日期",
   "  // 疑问/玩笑/粉丝式称呼/比喻/假设不进 facts；助手建议昵称且用户沉默/继续聊天不算接受，只有用户明确认可才可记录称呼。身份姓名与希望被叫的称呼分别记录为姓名、称呼。",
   "  // 【称呼方向铁律】「喊我X/叫我X/以后叫我X/称呼我X」= 用户指定 Agent 对用户的称呼 → 称呼:X（方向 Agent→用户，X 是喊用户的那个称呼）。绝不能反向写成「用户把助手称作X/用户称呼助手为X」，这类反向描述也不进 memories/understandings",
@@ -300,7 +311,7 @@ const SYSTEM_PROMPT = [
   "}",
   "规则：memories 合并重复信息、拒绝寒暄；",
   "归属铁律：Assistant 话中的「我」指 Agent、「你」指用户——Agent 的自述/建议/行为（订了票/推荐了X）绝不进 facts、memories、understandings，它们只记录用户；助手说「喊你X/叫你X」是 Agent 对用户的称呼（方向 Agent→用户），不得反写成用户对 Agent 的称呼；",
-  "裁决基准：持久性与影响范围双低的琐事（天气/吃了什么/喝咖啡/寒暄/今天心情）必须 reject；今天的安排/临时事项 decay；只有长期有效且影响未来回答的信息才 remember；",
+  "裁决基准：持久性与影响范围双低的琐事（天气/吃了什么/喝咖啡/寒暄/今天心情）必须 reject；今天的安排/临时事项 decay；只有长期有效且影响未来回答的信息才 remember；用户明确说「记住/别忘了/记一下」并给出个人信息（生日/姓名/偏好等）属于明确要求记住，必须 remember 并抽取对应 facts/画像，不得 reject；",
   "corrections 仅在否定/更正旧信息时输出（「不对，会议改到周三了」），旧陈述原文不确定时用最接近的概括。",
   "证据契约：每条记忆、事实、理解、纠正、人物指代、跟进事件和附加画像操作都必须包含 evidenceQuote，逐字引用支持这条认识的完整用户原句（保留否定、条件和时间；不是助手发言、不是当前画像、不是你改写的句子）。没有证据就不输出。",
   "保留适用范围：有条件的偏好必须在 scope 写明条件并在 note/line 保留条件；禁止把一次请求上升为长期偏好，禁止从行为推断健康、收入、人格等敏感标签。",
@@ -812,7 +823,11 @@ export async function extractUnified(
     });
 
     const normalized = normalize(parseJsonObject(output) ?? {});
-    return normalized ? groundUnifiedExtraction(normalized, body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT), opts) : null;
+    if (!normalized) return null;
+    const grounded = groundUnifiedExtraction(normalized, body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT), opts);
+    // 内部标记：本次确实捎带了当前画像（T1 已完成该事件的画像抽取），供 T2 去重记账。
+    if (grounded && opts?.profileContext) grounded.profileContextApplied = true;
+    return grounded;
   } catch (err) {
     const { recordExtractionFailure } = await import("../services/memory-write-metrics.js");
     recordExtractionFailure();

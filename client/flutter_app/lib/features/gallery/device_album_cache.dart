@@ -59,6 +59,21 @@ class DeviceAlbumCache {
     return future.whenComplete(() => _pathFuture = null);
   }
 
+  /// 统一相册权限入口（「+」附件面板 / 资料库「图库」/ 相册页共用）：
+  /// 已授权直接返回 true（命中缓存的 path，不重复走平台通道）；未授权时
+  /// 走一次系统授权弹窗。返回 false 表示用户拒绝或未授予访问权限，
+  /// 调用方负责给出「去设置」引导，不再各自重复写 requestPermissionExtend。
+  Future<bool> ensureAccess() async {
+    try {
+      if (await path() != null) return true;
+      final PermissionState state = await PhotoManager.requestPermissionExtend();
+      if (!state.hasAccess && !state.isAuth) return false;
+      return await path() != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<AssetPathEntity?> _resolvePath() async {
     try {
       final PermissionState permission =

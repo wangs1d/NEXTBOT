@@ -42,7 +42,7 @@ void main() {
           _assistantItem(
             text: "好，到点叫你。\n\n不过你今晚得早点睡。",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "好，到点叫你。"},
+              <String, dynamic>{"id": "assistant-t1", "text": "好，到点叫你。"},
               <String, dynamic>{"id": "assistant-t1-b2", "text": "不过你今晚得早点睡。"},
             ],
           ),
@@ -60,7 +60,7 @@ void main() {
       // 分泡 id 用服务端对账数组的稳定 id（2026-12-12）：与实时落屏同一 id
       // 空间，重叠窗口重复拉取时按 messageId 去重，不再整段重复插入；
       // 时间戳逐泡 +j ms 错开（排序稳定不翻序）
-      expect(b1.messageId, "assistant-t1-b1");
+      expect(b1.messageId, "assistant-t1");
       expect(b2.messageId, "assistant-t1-b2");
       expect(b1.messageId == b2.messageId, isFalse);
       expect(
@@ -77,7 +77,7 @@ void main() {
           _assistantItem(
             text: "好。\n\n好。",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "好。"},
+              <String, dynamic>{"id": "assistant-t1", "text": "好。"},
               <String, dynamic>{"id": "assistant-t1-b2", "text": "好。"},
             ],
           ),
@@ -100,7 +100,7 @@ void main() {
           _assistantItem(
             text: "看这两张。\n\n第二张更好看。",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "看这两张。"},
+              <String, dynamic>{"id": "assistant-t1", "text": "看这两张。"},
               <String, dynamic>{"id": "assistant-t1-b2", "text": "第二张更好看。"},
             ],
             mediaCards: cards,
@@ -123,7 +123,7 @@ void main() {
             // 天然不含标记（卡在 done 阶段才附加）
             text: "明天有雨，记得带伞。\n\n[AGENT_RESULT_CARD_START]\n$cardJson\n[AGENT_RESULT_CARD_END]",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "明天有雨，记得带伞。"},
+              <String, dynamic>{"id": "assistant-t1", "text": "明天有雨，记得带伞。"},
               <String, dynamic>{"id": "assistant-t1-b2", "text": "出门看下预报。"},
             ],
           ),
@@ -144,7 +144,7 @@ void main() {
           _assistantItem(
             text: "好的，记住了。",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "好的，"},
+              <String, dynamic>{"id": "assistant-t1", "text": "好的，"},
               <String, dynamic>{"id": "assistant-t1-b2", "text": "记住了。"},
             ],
           ),
@@ -160,7 +160,7 @@ void main() {
           _assistantItem(
             text: "只有一条真的。",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "  "},
+              <String, dynamic>{"id": "assistant-t1", "text": "  "},
               <String, dynamic>{"id": "assistant-t1-b2", "text": "只有一条真的。"},
             ],
           ),
@@ -185,7 +185,7 @@ void main() {
           _assistantItem(
             text: "单泡。",
             bubbles: <Map<String, dynamic>>[
-              <String, dynamic>{"id": "assistant-t1-b1", "text": "单泡。"},
+              <String, dynamic>{"id": "assistant-t1", "text": "单泡。"},
             ],
           ),
         ],

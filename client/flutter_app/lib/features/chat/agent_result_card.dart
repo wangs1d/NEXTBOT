@@ -22,6 +22,7 @@ import "display_effects/compare_slider.dart";
 import "display_effects/display_effects.dart";
 import "display_effects/soft_icon_chip.dart";
 import "media_gallery.dart";
+import "idea_suggestion_card.dart";
 import "parcel_tracking_card.dart";
 import "reminder_confirm_card.dart";
 import "ride_hailing_card.dart";
@@ -258,6 +259,13 @@ class AgentResultCard extends StatelessWidget {
           // 快递追踪卡（2026-12-13）：主动推送 / parcel.track / 历史回填三条路
           // 都落到这里。自绘卡（大号取件码 + 两个按钮），不套通用卡壳。
           return ParcelTrackingCard(
+            data: data,
+            onUserAction: onUserAction,
+          );
+        case "idea_suggestion":
+          // 想法建议卡（2026-12-20）：IdeasService 生成的关心建议，由主动消息
+          // 以卡片为载体发到主界面；卡内「让它去办」走 idea.delegate 原地换卡。
+          return IdeaSuggestionCard(
             data: data,
             onUserAction: onUserAction,
           );

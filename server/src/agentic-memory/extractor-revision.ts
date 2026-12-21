@@ -41,6 +41,14 @@ export const EXTRACTOR_REVISIONS: readonly ExtractorRevisionEntry[] = [
     note: "live 评估调参（首轮）：profileOps 的 line 改为硬契约「字段：值」、禁止整句/括号注释，并要求每条 op 带 evidenceQuote；"
       + "证据闸门放宽到只校验核心值（剥括号注释、只取首个分句），跟进闸门不再要求原话含「我」并对带时间修饰的事件名做二次检索。",
   },
+  {
+    revision: "unified-2026-12-20",
+    at: "2026-12-20",
+    note: "live 评估调参（第二轮）：提示词给出各 section 字段词表与改写示例（偏好→喜好/忌口、沟通→沟通偏好/禁忌话题、生日等）、"
+      + "「别忘了/记住」视为明确要求记住、自嘲玩笑在 reject/decay 轮也要产出 understanding、过去+现状双值必须两条都输出（含老家/籍贯→居住地 past）、"
+      + "多值属性不用 / 分隔、敏感内容归 note 用 备注：（不拆字段）、画像值截取用户原话片段不改写概括词、fact value 只写核心名词；"
+      + "落库侧对 interest/communication/note 缺「字段：」前缀的整句按 section 补默认字段（喜好/忌口/沟通偏好/备注）并用同一关系词判据校验，不再整条静默丢弃。",
+  },
 ] as const;
 
 /** 当前默认版本（登记表最新一条，避免两处维护）。 */

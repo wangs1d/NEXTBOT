@@ -6,6 +6,10 @@ import { resolveDataPath } from "../config/data-dir.js";
 import { getCalendarDay, getShortTermMemoryConfig } from "./short-term-memory-config.js";
 import { redactSensitiveText } from "../utils/redact.js";
 import { isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
+import {
+  canonicalAssistantBubbleId,
+  canonicalizeAssistantBubbles,
+} from "./assistant-message-id.js";
 
 /** per-actor 序号计数器文件（WAL 目录根；日期文件过滤不会把它误读成 WAL 数据） */
 const SEQ_COUNTER_FILE = "seq-counter.json";
@@ -552,6 +556,13 @@ export class TurnWalService {
       // 定稿回写 = 一次更新版本：追加 patch 事件，seq 只做行内到达号（折叠时
       // 取 min 不会改变原轮次到达号），updatedSeq 推进供增量同步重拉。
       const updatedSeq = this.nextSeq(actorId, dir);
+      // 写入侧统一 ID 口径：WAL 里落盘的泡 id 只可能是规范形态
+      const bubbles = entry.bubbles?.length
+        ? canonicalizeAssistantBubbles(
+            canonicalAssistantBubbleId(target, 0),
+            entry.bubbles,
+          )
+        : undefined;
       const patch: TurnWalEntry = {
         ts: now.toISOString(),
         actorId,
@@ -569,7 +580,7 @@ export class TurnWalService {
         ...(entry.userImageUrls && entry.userImageUrls.length > 0
           ? { userImageUrls: entry.userImageUrls }
           : {}),
-        ...(entry.bubbles && entry.bubbles.length > 0 ? { bubbles: entry.bubbles } : {}),
+        ...(bubbles && bubbles.length > 0 ? { bubbles } : {}),
         ...(entry.summaryCard ? { summaryCard: entry.summaryCard } : {}),
         ...(entry.pushedCards && entry.pushedCards.length > 0 ? { pushedCards: entry.pushedCards } : {}),
         ...(typeof entry.highSignal === "boolean" ? { highSignal: entry.highSignal } : {}),
@@ -615,6 +626,12 @@ export function replaceAssistantTextInJsonl(
   },
 ): string | null {
   let hit = false;
+  const normalizedBubbles = entry.bubbles?.length
+    ? canonicalizeAssistantBubbles(
+        canonicalAssistantBubbleId(entry.messageId, 0),
+        entry.bubbles,
+      )
+    : undefined;
   const lines = raw.split("\n").map((line) => {
     if (hit || !line.trim()) return line;
     let parsed: TurnWalEntry;
@@ -655,7 +672,9 @@ export function replaceAssistantTextInJsonl(
       ...(entry.userImageUrls && entry.userImageUrls.length > 0
         ? { userImageUrls: entry.userImageUrls }
         : {}),
-      ...(entry.bubbles && entry.bubbles.length > 0 ? { bubbles: entry.bubbles } : {}),
+      ...(normalizedBubbles && normalizedBubbles.length > 0
+        ? { bubbles: normalizedBubbles }
+        : {}),
       ...(entry.summaryCard ? { summaryCard: entry.summaryCard } : {}),
       ...(entry.pushedCards && entry.pushedCards.length > 0
         ? { pushedCards: entry.pushedCards }

@@ -3,6 +3,7 @@ import "dart:async";
 import "package:flutter/material.dart";
 import "package:url_launcher/url_launcher.dart";
 
+import "../core/config/api_config.dart";
 import "../core/services/alarm_access_service.dart";
 import "../core/services/call_log_access_service.dart";
 import "../core/services/capability_restore_service.dart";
@@ -131,14 +132,18 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     unawaited(_refreshMail());
   }
 
+  /// 邮箱绑定状态按账号分桶：缓存里有邮箱地址，换号后绝不能复用上一账号的。
+  static String _mailCacheKeyFor(String actor) => "mail-watch-status_$actor";
+
   /// 邮箱状态：缓存先上屏（秒进），网络后台静默刷新。
   ///
   /// 首次进入无缓存时，邮箱卡片右侧短暂转圈只影响自己这一张卡片；
   /// 刷新失败（ok:false）保留当前/缓存状态，不把已连接回显冲掉。
   Future<void> _refreshMail() async {
+    final String actor = ApiConfig.effectiveActorId;
     final Map<String, dynamic>? cached =
-        await MobilePageCache.instance.read("mail-watch-status");
-    if (!mounted) return;
+        await MobilePageCache.instance.read(_mailCacheKeyFor(actor));
+    if (!mounted || actor != ApiConfig.effectiveActorId) return;
     if (cached != null) {
       setState(() {
         _mailStatus = cached;
@@ -146,10 +151,10 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       });
     }
     final Map<String, dynamic> mail = await MailWatchApi.status();
-    if (!mounted) return;
+    if (!mounted || actor != ApiConfig.effectiveActorId) return;
     if (mail["ok"] != false) {
       final Map<String, dynamic> st = _unwrapMailStatus(mail);
-      MobilePageCache.instance.write("mail-watch-status", st);
+      MobilePageCache.instance.write(_mailCacheKeyFor(actor), st);
       setState(() {
         _mailStatus = st;
         _mailReady = true;
@@ -244,14 +249,15 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _mailSaving = true;
       _mailMessage = null;
     });
+    final String actor = ApiConfig.effectiveActorId;
     final Map<String, dynamic> saved = await MailWatchApi.savePass(pass);
     final Map<String, dynamic> status = await MailWatchApi.status();
-    if (!mounted) return;
+    if (!mounted || actor != ApiConfig.effectiveActorId) return;
     final bool ok = saved["ok"] != false;
     Map<String, dynamic> st = const <String, dynamic>{};
     if (status["ok"] != false) st = _unwrapMailStatus(status);
     if (ok && st.isNotEmpty) {
-      MobilePageCache.instance.write("mail-watch-status", st);
+      MobilePageCache.instance.write(_mailCacheKeyFor(actor), st);
     }
     final bool notPersisted = saved["persisted"] == false;
     final bool mailConnected =

@@ -87,7 +87,7 @@ import {
 import { createMemoryFtsStoreIfEnabled } from "../agentic-memory/fts-store.js";
 import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor, startMemoryLifecycleRetryWorker } from "../agentic-memory/memory-lifecycle-controller.js";
 import { attachProactiveMemoryLifecycle } from "../proactivity/memory-lifecycle-bridge.js";
-import { readProactiveMemories, proactiveMemoryRevision, isProactiveEvidenceAllowed } from "../proactivity/memory-context.js";
+import { readProactiveMemories, readIdeaMemories, proactiveMemoryRevision, isProactiveEvidenceAllowed } from "../proactivity/memory-context.js";
 import { isEssentialProactive, policyOf, reviewGuideOf } from "../proactivity/frequency-policy.js";
 import { createMemoryRecord } from "../agentic-memory/memory-record.js";
 import {
@@ -608,6 +608,14 @@ import {
   ContentSourceRegistry,
 } from "../proactivity/intel/content-source-registry.js";
 import { createIntelJudge } from "../proactivity/intel/intel-judge.js";
+import {
+  IdeasService,
+  type IdeasBlockedSurface,
+  type IdeasScanItem,
+  type IdeasTurn,
+} from "../proactivity/ideas/ideas-service.js";
+import { buildIdeaCard } from "../proactivity/ideas/idea-card.js";
+import { readWalTurns } from "../services/profile-write-scheduler.js";
 import { createIntelComposer } from "../proactivity/intel/intel-compose.js";
 import { createChatProviderResolver } from "../external-model/chat-provider-resolver.js";
 import { describeProactivityModelPins, proactivityModelPin } from "../proactivity/model-pins.js";
@@ -8191,6 +8199,256 @@ export async function createAppServices(
     path: join(getDataDir(), "proactivity", "briefings.json"),
   });
   const removeProactiveMemoryBarrier = attachProactiveMemoryLifecycle(briefingEvaluatorRef.current.store);
+
+  // ─── 想法建议（2026-12-20 起不再进动态页：生成后以主动消息卡片发到主对话）───
+  // 同样是「后台扫描信息源 + 最近对话」两路输入，动态熬出给用户的关心建议；
+  // 日程 / 目标 / 动态页卡片 / 已主动说过的话都作为「禁止重复清单」喂给模型，
+  // 输出落地前再过一遍确定性重合闸——保证不和任何其他页面的内容重合。
+  const collectIdeasScan = (actorId: string, sinceMs: number): IdeasScanItem[] => {
+    const out: IdeasScanItem[] = [];
+    const push = (
+      stream: "mail" | "sms" | "shopping" | "call_log" | "device",
+      source: string,
+      limit: number,
+      pick: (payload: Record<string, unknown>, delta: string) => string,
+    ) => {
+      try {
+        for (const signal of sourceStore.queryStream(stream, { actorId, since: sinceMs, limit })) {
+          try {
+            const payload = (signal.payload ?? {}) as Record<string, unknown>;
+            const text = pick(payload, signal.delta ?? "").replace(/\s+/g, " ").trim();
+            if (text) out.push({ source, at: signal.at, text: text.slice(0, 180) });
+          } catch {
+            /* 单条解析失败跳过 */
+          }
+        }
+      } catch {
+        /* 单流读取失败不影响其余来源 */
+      }
+    };
+    push("mail", "邮件", 10, (p, delta) => {
+      const imp = String(p.importance ?? "");
+      if (imp === "otp" || imp === "promotional" || imp === "noise") return "";
+      return [p.from, p.subject ?? p.title, p.text].filter((v) => typeof v === "string" && v).join("：");
+    });
+    push("sms", "短信", 10, (p, delta) => {
+      const type = String(p.recordType ?? "");
+      if (type !== "record" && type !== "sms_intel") return "";
+      if (type === "record" && /^(2|sent|outbox|out)$/i.test(String(p.direction ?? ""))) return "";
+      const body = String(p.body ?? p.text ?? "").trim();
+      if (!body) return "";
+      const from = String(p.address ?? p.from ?? "").trim();
+      return from ? `${from}：${body}` : body;
+    });
+    push("shopping", "购物", 6, (p, delta) => {
+      const title = [p.platform, p.title].filter((v) => typeof v === "string" && v).join(" ");
+      const text = String(p.text ?? delta ?? "").trim();
+      return [title, text].filter(Boolean).join("：");
+    });
+    push("call_log", "通话", 4, (p, delta) => {
+      const text = String(delta || p.text || p.label || "").trim();
+      return text;
+    });
+    push("device", "设备通知", 6, (p, delta) => {
+      const text = String(p.text ?? p.title ?? delta ?? "").trim();
+      return text;
+    });
+    const seen = new Set<string>();
+    return out
+      .sort((a, b) => b.at - a.at)
+      .filter((item) => {
+        const key = item.text.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, 18);
+  };
+  const collectIdeasTurns = async (actorId: string, sinceIso: string): Promise<IdeasTurn[]> => {
+    try {
+      const turns = await readWalTurns(actorId, sinceIso);
+      return turns.slice(-16).map((t) => ({
+        ts: t.ts,
+        userText: (t.userText ?? "").slice(0, 400),
+        assistantText: (t.assistantText ?? "").slice(0, 300),
+      }));
+    } catch {
+      return [];
+    }
+  };
+  // 其他页面已有内容（禁止重复清单）：日程 / 在办目标 / 动态页卡片（邮件、短信、
+  // 购物）/ 已主动说过的话。读接口只在 TTL 内缓存调用，开销可控。
+  const collectIdeasBlockedSurfaces = (actorId: string): IdeasBlockedSurface => {
+    const now = Date.now();
+    const schedule: string[] = [];
+    try {
+      for (const t of scheduleTaskService.listAllTasks()) {
+        if (t.sessionId !== actorId || t.status !== "active") continue;
+        const label = (t.shortTitle || t.title || t.description || "").trim();
+        if (label) schedule.push(label.slice(0, 80));
+      }
+    } catch {
+      /* 日程不可读时不拦 */
+    }
+    const goals: string[] = [];
+    try {
+      for (const g of goalBoard.list(actorId)) {
+        if (g.status !== "watching" && g.status !== "preparing" && g.status !== "ready") continue;
+        if (g.title?.trim()) goals.push(g.title.trim().slice(0, 80));
+      }
+    } catch {
+      /* 目标不可读时不拦 */
+    }
+    const dynamics: string[] = [];
+    try {
+      const since = now - 3 * 86400_000;
+      for (const s of sourceStore.queryStream("mail", { actorId, since, limit: 8 })) {
+        const p = (s.payload ?? {}) as Record<string, unknown>;
+        const text = [p.subject ?? p.title, p.text].filter((v) => typeof v === "string" && v).join("：");
+        if (text) dynamics.push(text.slice(0, 120));
+      }
+      for (const s of sourceStore.queryStream("sms", { actorId, since, limit: 8 })) {
+        const p = (s.payload ?? {}) as Record<string, unknown>;
+        if (p.recordType !== "record") continue;
+        if (/^(2|sent|outbox|out)$/i.test(String(p.direction ?? ""))) continue;
+        const body = String(p.body ?? "").trim();
+        if (body) dynamics.push(body.slice(0, 120));
+      }
+      for (const s of sourceStore.queryStream("shopping", { actorId, since, limit: 6 })) {
+        const p = (s.payload ?? {}) as Record<string, unknown>;
+        const text = [p.platform, p.title, p.text].filter((v) => typeof v === "string" && v).join("：");
+        if (text) dynamics.push(text.slice(0, 120));
+      }
+    } catch {
+      /* 动态页数据不可读时不拦 */
+    }
+    const spoken: string[] = [];
+    try {
+      for (const h of intelService.store.recentSpoken(8, actorId)) {
+        if (h.message) spoken.push(h.message.slice(0, 120));
+      }
+      const boardSpoken =
+        worldBoard.read<Array<{ at?: number; text?: string }>>(actorId, "session", "proactiveSpoken") ?? [];
+      for (const e of boardSpoken) {
+        if ((e.at ?? 0) > now - 3 * 86400_000 && e.text) spoken.push(e.text.slice(0, 120));
+      }
+    } catch {
+      /* 已说过的话不可读时不拦 */
+    }
+    return {
+      schedule: schedule.slice(0, 12),
+      goals: goals.slice(0, 12),
+      dynamics: dynamics.slice(0, 12),
+      spoken: Array.from(new Set(spoken)).slice(0, 10),
+    };
+  };
+  const ideasService = new IdeasService({
+    dataPath: proactivityFabricPath,
+    chat: (actorId) => resolveChatProvider(actorId),
+    actors: () => {
+      // 周级节奏：看最近一周有交互的账号（原先 48h 会把两天没聊的用户挡在周建议之外）
+      const cutoff = Date.now() - 7 * 24 * 60 * 60_000;
+      const ids = new Set<string>();
+      for (const a of proactivityHub.exportActors()) {
+        if (a.actorId && a.lastInteractionAt >= cutoff) ids.add(a.actorId);
+      }
+      const primary = primaryActor();
+      if (primary) ids.add(primary);
+      return [...ids];
+    },
+    collectScan: collectIdeasScan,
+    collectTurns: collectIdeasTurns,
+    collectMemories: (actorId) => {
+      try {
+        return readIdeaMemories(actorId);
+      } catch {
+        return [];
+      }
+    },
+    blockedSurfaces: collectIdeasBlockedSurfaces,
+    // 想法不再进动态页：生成后直接在主界面以「主动消息 + 卡片」发放（2026-12-20）。
+    // 走 speakDirect（必达直投）：节流已由 IdeasService 的不定随机间隔 + 每日上限负责，
+    // 出口只保留去重闸，不再让仲裁/批审把想法压成「建议」。
+    onCreated: (actorId, ideas) => {
+      const pipeline = proactivePipelineRef.current;
+      if (!pipeline) return;
+      for (const idea of ideas) {
+        pipeline.speakDirect({
+          proposalId: `idea:${idea.id}`,
+          actorId,
+          kind: "idea_suggestion",
+          tier: "social",
+          importance: "medium",
+          dedupKey: `ideas:${actorId}:${idea.id}`,
+          title: "想法",
+          summary: idea.basis ? `${idea.topic}：${idea.basis}` : `${idea.topic}：${idea.text}`,
+          evidence: ["ideas", `topic=${idea.topic}`, ...(idea.basis ? [`basis=${idea.basis}`] : [])],
+          directText: idea.text,
+          createdAt: idea.createdAt,
+          originAt: idea.createdAt,
+          source: "ideas",
+          sourceKey: `idea:${idea.id}`,
+          topicId: `idea:${idea.id}`,
+          subject: idea.topic,
+          suppressDefaultActions: true,
+          card: buildIdeaCard(idea),
+        });
+      }
+    },
+    persona: (actorId) => personaSoulProviderRef.current?.(actorId) ?? null,
+    enabled: process.env.PROACTIVITY_IDEAS !== "0",
+  });
+  ideasService.start();
+
+  // 一键派发（2026-12-12 对齐 Muse Ideas 的「让它去办」；2026-12-20 起想法卡在
+  // 主对话里也能点）：把一段自由文本直接交给后台 agent 执行。目标页 HTTP 与
+  // 主对话想法卡的 card.action（idea.delegate）共用这一份实现。
+  //
+  // 为什么复用 dispatchBackgroundTask 而不是另起执行链：预算闸（
+  // isSessionBudgetExceeded/isDailyBudgetExceeded）、A3 并发闸、TaskHub 台账、
+  // 结果回灌对话（appendTaskRecord + WS 推送）、离线推送、「首轮未收尾升级重跑」
+  // 全在那条链上——另起一条就等于把这五件事都漏掉一件。
+  //
+  // 与对话轮的唯一差别是**没有外部轮上下文**：ephemeral 执行 msgs=[] 不读
+  // thread，所以这里显式把「这是用户从想法上发起的委托」写进 goal，让执行侧
+  // 知道来路、知道该直接办而不是反问「你想让我做什么」。
+  const delegateIdeaToBackgroundAgent = (
+    actorId: string,
+    text: string,
+    opts?: { source?: string },
+  ): { ok: true; taskId: string; message: string } | { ok: false; error: string } => {
+    const goal = [
+      text,
+      "",
+      "[来源] 用户在想法上点了「让它去办」，这是从想法直接委托给你的任务。",
+      "直接动手办，能办完就给结果；确实缺关键信息（日期/地址/账号）才简短问一句，不要泛泛反问。",
+    ].join("\n");
+    const taskId = agentCore.dispatchBackgroundTask(actorId, {
+      goal,
+      source: opts?.source ?? "idea_delegate",
+      // 完整通道起步：这类委托通常要真去查/去办，快速通道的桥工具两跳召回
+      // 容易退化成「口头编结果」（2026-09-09 同款结论，路由派发恒为 true）。
+      fullChannel: true,
+      auditStage: "idea_delegate",
+    });
+    if (!taskId) {
+      return {
+        ok: false,
+        error: "任务没派出去：额度已用完或后台通道不可用，稍后再试",
+      };
+    }
+    // 这条想法已被用户采用 → 不再作为「待看想法」返回。
+    try {
+      ideasService.markTargeted(actorId, text);
+    } catch {
+      /* 标记失败不影响已派发的任务 */
+    }
+    return {
+      ok: true,
+      taskId,
+      message: "已经接下，办好会告诉你",
+    };
+  };
   // 明日预览的订阅不再依赖「此刻有设备在线」（2026-11-25 实证：11-23 全天 0 次推送）：
   // 断线不退订，开机再把近 7 天交互过的账号补进订阅表（与 module-factory 的
   // isActiveActor 同一口径，避免把测试 actor 坟场带进来）。到点照常生成 digest，
@@ -8908,58 +9166,50 @@ export async function createAppServices(
             return { ok: true as const, outcome: "unknown" };
         }
       },
-      // 一键派发（2026-12-12，对齐 Muse Ideas 的「让它去办」）：把一段自由文本
-      // 直接交给后台 agent 执行。
-      //
-      // 为什么复用 dispatchBackgroundTask 而不是另起执行链：预算闸（
-      // isSessionBudgetExceeded/isDailyBudgetExceeded）、A3 并发闸、TaskHub 台账、
-      // 结果回灌对话（appendTaskRecord + WS 推送）、离线推送、「首轮未收尾升级重跑」
-      // 全在那条链上——另起一条就等于把这五件事都漏掉一件。
-      //
-      // 与对话轮的唯一差别是**没有外部轮上下文**：ephemeral 执行 msgs=[] 不读
-      // thread，所以这里显式把「这是用户从目标页发起的委托」写进 goal，让执行侧
-      // 知道来路、知道该直接办而不是反问「你想让我做什么」。
-      goalDelegate: (actorId: string, text: string, opts?: { source?: string }) => {
-        const goal = [
-          text,
-          "",
-          "[来源] 用户在「目标」页点了「让它去办」，这是从想法直接委托给你的任务。",
-          "直接动手办，能办完就给结果；确实缺关键信息（日期/地址/账号）才简短问一句，不要泛泛反问。",
-        ].join("\n");
-        const taskId = agentCore.dispatchBackgroundTask(actorId, {
-          goal,
-          source: opts?.source ?? "idea_delegate",
-          // 完整通道起步：这类委托通常要真去查/去办，快速通道的桥工具两跳召回
-          // 容易退化成「口头编结果」（2026-09-09 同款结论，路由派发恒为 true）。
-          fullChannel: true,
-          auditStage: "idea_delegate",
-        });
-        if (!taskId) {
-          return {
-            ok: false as const,
-            error: "任务没派出去：额度已用完或后台通道不可用，稍后再试",
-          };
-        }
-        return {
-          ok: true as const,
-          taskId,
-          message: "已经接下，办好会告诉你",
-        };
-      },
+      // 一键派发（与主对话想法卡的 card.action idea.delegate 共用同一实现）
+      goalDelegate: (actorId: string, text: string, opts?: { source?: string }) =>
+        delegateIdeaToBackgroundAgent(actorId, text, opts),
 
-      // 想法：冷静期内被压下的进展（装配层 onIdea / onIdeaItem 落的 idea.* 台账）。
+      // 想法 = 新建议（后台扫描 + 最近对话熬出的关心建议，IdeasService；2026-12-20
+      // 起改为主对话主动消息卡片发放，这里仅保留读接口兼容旧端/目标页）+
+      // 旧的冷静期想法（装配层 onIdea / onIdeaItem 落的 idea.* 台账）。
+      // 合并时统一兜底「不和其他页面重合」：与日程 / 目标 / 动态页卡片 / 已主动
+      // 说过的话 / 新建议撞题的旧条目不再露出。
       goalIdeas: (actorId: string, limit = 20) => {
-        const items = agentActivityStore
+        const fresh = ideasService.list(actorId, limit).map((i) => ({
+          id: i.id,
+          title: i.text,
+          kind: "suggestion",
+          createdAt: i.createdAt,
+          readAt: null as number | null,
+        }));
+        const legacy = agentActivityStore
           .list(actorId, 200)
           .filter((a) => a.kind.startsWith("idea."))
-          .slice(0, limit)
           .map((a) => ({
             id: a.id,
             title: a.summary || a.title,
             kind: a.kind.slice("idea.".length) || "note",
             createdAt: a.createdAt,
-            readAt: a.readAt,
-          }));
+            readAt: a.readAt ?? null,
+          }))
+          .filter((item) => {
+            try {
+              return !ideasService.isCoveredElsewhere(actorId, item.title);
+            } catch {
+              return true;
+            }
+          });
+        const seen = new Set<string>();
+        const items = [...fresh, ...legacy]
+          .filter((item) => {
+            const key = String(item.title ?? "").replace(/\s+/g, "");
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          })
+          .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+          .slice(0, limit);
         return { ideas: items, unread: items.filter((i) => i.readAt == null).length };
       },
       calibration: () => costCalibrator.snapshot(),
@@ -9166,6 +9416,8 @@ export async function createAppServices(
     paymentService,
     // 卡内叫车（ride.book.prepare / ride.book.confirm）：两阶段确认不出消息
     bookingService,
+    // 卡内想法卡「让它去办」（idea.delegate）：直接派后台任务，不发消息、不跑模型
+    goalDelegate: delegateIdeaToBackgroundAgent,
     agentAccountService,
     actorModelBindings,
     petReactionChat: externalChat,
@@ -9203,6 +9455,7 @@ export async function createAppServices(
   shutdownModules.add({ name: "habitLoopService", stop: async () => { await habitLoopService.stop(); } });
   shutdownModules.add({ name: "contentSourceRegistry", stop: async () => { await contentSourceRegistry.stop(); } });
   shutdownModules.add({ name: "intelService", stop: async () => { await intelService.stop(); } });
+  shutdownModules.add({ name: "ideasService", stop: async () => { ideasService.stop(); } });
   shutdownModules.add({ name: "sensorKernel", stop: async () => { await sensorKernel.stop(); } });
   shutdownModules.add({ name: "worldBoard", stop: async () => { await worldBoard.flush(); } });
   shutdownModules.add({ name: "mappingExecutor", stop: async () => { await mappingExecutor.stop(); } });

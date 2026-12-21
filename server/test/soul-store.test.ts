@@ -106,8 +106,8 @@ test("未设 AGENT_SOUL_PATH 时回落仓库 agent/SOUL.md（开发态与随包�
   try {
     const prompt = buildPersonaPrompt({ actorId: ACTOR });
     assert.ok(prompt.startsWith("【人格】"));
-    assert.ok(prompt.includes("我是 NEXTBOT"), `冻结层应来自仓库 SOUL.md：${prompt.slice(0, 80)}`);
-    assert.ok(prompt.includes("把话说完就停"));
+    assert.ok(prompt.includes("你是 NEXTBOT"), `冻结层应来自仓库 SOUL.md：${prompt.slice(0, 80)}`);
+    assert.ok(prompt.includes("能内涵，能话里有话"));
   } finally {
     process.env.AGENT_SOUL_PATH = SOUL_DOC;
   }

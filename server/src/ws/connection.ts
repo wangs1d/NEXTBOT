@@ -293,6 +293,15 @@ export type WsRouteDeps = {
   bookingService?: import("../services/booking/booking-service.js").BookingService | null;
   /** 滴滴 MCP client（可选）：ride.pickup.select 的 regeo 命名 + 驾车路线 */
   mcpClientService?: import("../services/mcp-client-service.js").McpClientService | null;
+  /**
+   * 想法卡「让它去办」（可选，2026-12-20）：idea.delegate 卡内动作直接派后台任务
+   * （与目标页 HTTP /goals/delegate 共用同一实现）。未装配时该动作如实报错。
+   */
+  goalDelegate?: (
+    actorId: string,
+    text: string,
+    opts?: { source?: string },
+  ) => { ok: true; taskId: string; message: string } | { ok: false; error: string };
 };
 
 export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps): void {
@@ -327,6 +336,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
     shoppingCompareService,
     paymentService,
     bookingService,
+    goalDelegate,
     mcpClientService,
     agentAccountService,
     actorModelBindings,
@@ -1606,7 +1616,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                 actionId: rideCardAction,
                 payload: actionPayload,
               },
-              { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService },
+              { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService, goalDelegate },
             );
             if (handled) return;
             // 未识别的 ride 动作才落回模型轮（正常不会发生）
@@ -1735,7 +1745,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           await handleCardActionEvent(
             { socket, boundActorId, sendUnifiedError, offlineMirror: offlineMirrorFrame },
             event.payload,
-            { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService },
+            { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService, goalDelegate },
           );
           return;
         }

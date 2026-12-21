@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 
 import { openAgenticSqlite } from "../agentic-memory/sqlite-store.js";
 import {
+  deleteFollowUpCommitmentsForActor,
   ensureCommitmentTable,
   insertFollowUpCommitment,
   markFollowUpCommitmentSubmitted,
@@ -179,4 +180,12 @@ export function settleFollowUp(
   at: number,
 ): boolean {
   return settleFollowUpCommitment(dbPath, id, outcome, at);
+}
+
+/**
+ * 第六阶段（2026-12-20）：用户一键清空某类记忆时，删除该 actor 的全部跟进事件。
+ * 直接 SQL 写只允许权威 store（commitment-store），这里只做转发。
+ */
+export function deleteFollowUpsForActor(dbPath: string | undefined, actorId: string): number {
+  return deleteFollowUpCommitmentsForActor(dbPath, actorId);
 }

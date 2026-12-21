@@ -1,17 +1,19 @@
 import "dart:async";
 
 import "package:flutter/material.dart";
+import "package:flutter/services.dart";
 
 import "../core/config/api_config.dart";
 import "../core/services/agent_archive_api.dart";
 import "../core/services/memory_center_api.dart";
 import "mobile_glass.dart";
 import "mobile_page_cache.dart";
+import "mobile_soul_editor_page.dart";
 import "mobile_theme.dart";
 
 /// 档案的三类：人设 / 记忆 / 画像。
 enum AgentArchiveKind {
-  /// 人设：核心人格（只读）+ 相处设置（可编辑）。
+  /// 人设：Muse SOUL 式一份可读、可改的文档（冻结层按句改字 + 处事层可增删）。
   soul,
 
   /// 记忆：事件 / 承诺 / 长期记忆（语义纠错 + 遗忘，不再直接改原文投影）。
@@ -29,12 +31,9 @@ extension AgentArchiveKindX on AgentArchiveKind {
       };
 
   String get blurb => switch (this) {
-        AgentArchiveKind.soul =>
-          "核心人格是根设定，只看不改；称呼、回复长短、主动提醒边界放在「相处设置」里。",
-        AgentArchiveKind.memory =>
-          "从你们聊天里记下的事。按类型分开看，改成应该记成的样子或让它忘掉，原文仍留着可追溯。",
-        AgentArchiveKind.profile =>
-          "它对你的理解。能看见已确认的、最近新学到的、待确认和历史；确认、固定、暂不使用或忘掉都由你决定。",
+        AgentArchiveKind.soul => "我是什么样的人，都写在这份文档里。",
+        AgentArchiveKind.memory => "我和他之间发生过的事，都记在这本小本子里。",
+        AgentArchiveKind.profile => "我了解他的：称呼、居住与位置、兴趣与习惯、沟通偏好、备注与边界。",
       };
 }
 
@@ -76,8 +75,55 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   /// 展开查看的敏感条目（默认折叠）。
   final Set<String> _revealed = <String>{};
 
+  /// 画像页底部折叠行：history / suppressed / learning。
+  final Set<String> _expanded = <String>{};
+
+  // 派生数据缓存：只在数据对象整体替换时重算，避免每次 setState（展开折叠 / 揭晓敏感条目）都重新排序与分组。
+  MemoryCenterData? _vmSource;
+  List<MapEntry<MemoryCenterMemory, bool>> _vmMemItems =
+      const <MapEntry<MemoryCenterMemory, bool>>[];
+  List<MemoryCenterItem> _vmConfirmed = const <MemoryCenterItem>[];
+  List<MemoryCenterItem> _vmSuppressed = const <MemoryCenterItem>[];
+  final Map<String, List<MemoryCenterItem>> _vmGroups =
+      <String, List<MemoryCenterItem>>{};
+
+  void _ensureVm(MemoryCenterData data) {
+    if (identical(_vmSource, data)) return;
+    _vmSource = data;
+    _vmMemItems = <MapEntry<MemoryCenterMemory, bool>>[
+      for (final MemoryCenterMemory m in data.longTerm)
+        MapEntry<MemoryCenterMemory, bool>(m, true),
+      for (final MemoryCenterMemory m in data.episodic)
+        MapEntry<MemoryCenterMemory, bool>(m, false),
+    ]..sort((MapEntry<MemoryCenterMemory, bool> a,
+          MapEntry<MemoryCenterMemory, bool> b) {
+        final int ta =
+            DateTime.tryParse(a.key.meta)?.millisecondsSinceEpoch ?? 0;
+        final int tb =
+            DateTime.tryParse(b.key.meta)?.millisecondsSinceEpoch ?? 0;
+        return tb.compareTo(ta);
+      });
+    _vmConfirmed = data.confirmed
+        .where((MemoryCenterItem e) => !e.suppressed)
+        .toList(growable: false);
+    _vmSuppressed = data.confirmed
+        .where((MemoryCenterItem e) => e.suppressed)
+        .toList(growable: false);
+    _vmGroups.clear();
+    for (final MemoryCenterItem item in _vmConfirmed) {
+      // 称呼只在封面展示，不再进档案格。
+      final String hay =
+          "${item.field} ${item.topic} ${item.section} ${item.sectionTitle}";
+      if (hay.contains("称呼") || hay.toLowerCase().contains("alias")) {
+        continue;
+      }
+      _vmGroups
+          .putIfAbsent(_categoryOf(item), () => <MemoryCenterItem>[])
+          .add(item);
+    }
+  }
+
   /// 人设页：正在原地编辑的相处设置 key。
-  String? _editingSettingKey;
   TextEditingController? _settingCtrl;
 
   String get _cacheKey => "memory-center-${ApiConfig.effectiveActorId}";
@@ -97,28 +143,20 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   @override
   void dispose() {
     _settingCtrl?.dispose();
+    _locCtrl.dispose();
     super.dispose();
   }
 
-  bool get _hasAnyContent {
-    final MemoryCenterData? d = _data;
-    if (d == null) return false;
-    return d.confirmed.isNotEmpty ||
-        d.recent.isNotEmpty ||
-        d.pending.isNotEmpty ||
-        d.history.isNotEmpty ||
-        d.core.isNotEmpty ||
-        d.settings.isNotEmpty ||
-        d.episodic.isNotEmpty ||
-        d.commitments.isNotEmpty ||
-        d.longTerm.isNotEmpty;
-  }
+  /// 居住与位置卡片：每页两条，左右滑动或点进卡片看全部。
+  final PageController _locCtrl = PageController();
+  int _locPage = 0;
 
   Future<void> _load() async {
     if (widget.previewData != null) return;
     // 1) 缓存先上屏：但若上一轮写操作返回的 revision 已证明缓存过期，则跳过
     if (_data == null && !_cacheInvalidated) {
-      final Map<String, dynamic>? cached = await MobilePageCache.instance.read(_cacheKey);
+      final Map<String, dynamic>? cached =
+          await MobilePageCache.instance.read(_cacheKey);
       if (cached != null && mounted) {
         final MemoryCenterData cachedData = MemoryCenterData.fromJson(cached);
         if (cachedData.revision.isNotEmpty) {
@@ -179,7 +217,8 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   void _toast(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   // ── 写操作入口 ──────────────────────────────────────────────
@@ -198,8 +237,11 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
           decoration: const InputDecoration(hintText: "按你希望它记住的样子写"),
         ),
         actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("取消")),
-          TextButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text("保存")),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text("取消")),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text("保存")),
         ],
       ),
     );
@@ -222,7 +264,8 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text("「$what」", style: const TextStyle(fontWeight: FontWeight.w500)),
+            Text("「$what」",
+                style: const TextStyle(fontWeight: FontWeight.w500)),
             const SizedBox(height: 10),
             for (final String impact in impacts)
               Padding(
@@ -234,8 +277,12 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
           ],
         ),
         actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("先不")),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text("忘掉")),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text("先不")),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text("忘掉")),
         ],
       ),
     );
@@ -269,18 +316,24 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
               ],
               if (quotes.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 10),
-                const Text("当时的原话", style: TextStyle(fontWeight: FontWeight.w500)),
+                const Text("当时的原话",
+                    style: TextStyle(fontWeight: FontWeight.w500)),
                 const SizedBox(height: 4),
-                for (final String q in quotes) Padding(padding: const EdgeInsets.only(bottom: 4), child: Text("“$q”")),
+                for (final String q in quotes)
+                  Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text("“$q”")),
               ] else ...<Widget>[
                 const SizedBox(height: 8),
-                const Text("这条没有附带原话，可通过「改成」直接纠正。", style: TextStyle(fontSize: 12)),
+                const Text("这条没有附带原话，可通过「改成」直接纠正。",
+                    style: TextStyle(fontSize: 12)),
               ],
             ],
           ),
         ),
         actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("关闭")),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text("关闭")),
         ],
       ),
     );
@@ -319,25 +372,32 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
             ),
             if (item.type == "fact" || item.type == "line")
               ListTile(
-                leading: Icon(item.pinned ? Icons.lock_open_rounded : Icons.push_pin_outlined),
+                leading: Icon(item.pinned
+                    ? Icons.lock_open_rounded
+                    : Icons.push_pin_outlined),
                 title: Text(item.pinned ? "取消固定" : "固定（自动学习不再覆盖）"),
                 onTap: () {
                   Navigator.pop(ctx);
-                  unawaited(_run(() => _api.pinClaim(id, pinned: !item.pinned)));
+                  unawaited(
+                      _run(() => _api.pinClaim(id, pinned: !item.pinned)));
                 },
               ),
             ListTile(
               leading: const Icon(Icons.visibility_off_outlined),
               title: Text(item.suppressed ? "恢复使用" : "暂不使用"),
-              subtitle: Text(item.suppressed ? "重新参与画像与回答" : "软抑制：保留依据，但不再拿来理解你"),
+              subtitle:
+                  Text(item.suppressed ? "重新参与画像与回答" : "软抑制：保留依据，但不再拿来理解你"),
               onTap: () {
                 Navigator.pop(ctx);
-                unawaited(_run(() => _api.suppressClaim(id, suppressed: !item.suppressed)));
+                unawaited(_run(() =>
+                    _api.suppressClaim(id, suppressed: !item.suppressed)));
               },
             ),
             ListTile(
-              leading: Icon(Icons.delete_outline_rounded, color: Theme.of(ctx).colorScheme.error),
-              title: Text("忘掉", style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
+              leading: Icon(Icons.delete_outline_rounded,
+                  color: Theme.of(ctx).colorScheme.error),
+              title: Text("忘掉",
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
               onTap: () {
                 Navigator.pop(ctx);
                 unawaited(_confirmForget(
@@ -392,7 +452,8 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
               title: const Text("理解错了"),
               onTap: () {
                 Navigator.pop(ctx);
-                unawaited(_run(() => _api.forgetClaim(item.id, text: item.text)));
+                unawaited(
+                    _run(() => _api.forgetClaim(item.id, text: item.text)));
               },
             ),
             if (item.kind == "understanding")
@@ -410,7 +471,36 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     );
   }
 
-  // ── 页面构建 ────────────────────────────────────────────────
+// ── 页面构建 ────────────────────────────────────────────────
+
+  static const List<(String, List<String>)> _profileCats =
+      <(String, List<String>)>[
+    (
+      "居住与位置",
+      <String>[
+        "居住",
+        "位置",
+        "城市",
+        "地址",
+        "常驻",
+        "常住",
+        "所在地",
+        "老家",
+        "家",
+        "上班",
+        "上学",
+        "常去",
+        "地点",
+        "定位",
+        "通勤",
+        "公司",
+        "学校"
+      ]
+    ),
+    ("兴趣与习惯", <String>["兴趣", "喜好", "习惯", "爱好", "喜欢"]),
+    ("沟通偏好", <String>["沟通", "偏好", "说话", "风格", "语气", "表达"]),
+    ("备注与边界", <String>["边界", "备注", "禁忌", "雷区", "底线", "称呼", "别"]),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -426,22 +516,59 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
           surfaceTintColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
-          toolbarHeight: 64,
-          centerTitle: true,
-          leading: Padding(
-            padding: const EdgeInsets.only(left: 6, top: 4),
-            child: IconButton(
-              tooltip: "返回",
-              onPressed: () => Navigator.of(context).maybePop(),
-              icon: Icon(Icons.arrow_back_rounded, color: p.textPrimary),
+          toolbarHeight: 60,
+          automaticallyImplyLeading: false,
+          titleSpacing: 0,
+          title: Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _glassCircleButton(
+                p,
+                tooltip: "返回",
+                icon: Icons.arrow_back_ios_new_rounded,
+                onTap: () => Navigator.of(context).maybePop(),
+              ),
             ),
           ),
-          title: Text(
-            "${widget.kind.title} · ${widget.agentName}",
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: p.textPrimary),
-          ),
+          actions: widget.kind == AgentArchiveKind.soul && _data != null
+              ? <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: Center(
+                      child: _glassCircleButton(
+                        p,
+                        tooltip: "编辑人设",
+                        icon: Icons.edit_square,
+                        onTap: _busy
+                            ? null
+                            : () => unawaited(_openSoulEditor(_data!)),
+                      ),
+                    ),
+                  ),
+                ]
+              : null,
         ),
         body: _buildBody(p),
+      ),
+    );
+  }
+
+  Widget _glassCircleButton(MobilePalette p,
+      {required String tooltip, required IconData icon, VoidCallback? onTap}) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: SizedBox(
+          width: 36,
+          height: 36,
+          child: MobileGlassPanel(
+            radius: BorderRadius.circular(18),
+            child: Center(child: Icon(icon, size: 15, color: p.textPrimary)),
+          ),
+        ),
       ),
     );
   }
@@ -452,7 +579,8 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         child: SizedBox(
           width: 18,
           height: 18,
-          child: CircularProgressIndicator(strokeWidth: 1.6, color: p.textMuted),
+          child:
+              CircularProgressIndicator(strokeWidth: 1.6, color: p.textMuted),
         ),
       );
     }
@@ -461,17 +589,16 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Text("暂时读不到，检查一下网络", style: TextStyle(fontSize: 13, color: p.textMuted)),
+            Text("暂时读不到，检查一下网络",
+                style: TextStyle(fontSize: 13, color: p.textMuted)),
             const SizedBox(height: 10),
-            TextButton(onPressed: () => unawaited(_load()), child: const Text("重试")),
+            TextButton(
+                onPressed: () => unawaited(_load()), child: const Text("重试")),
           ],
         ),
       );
     }
     final MemoryCenterData data = _data!;
-    if (!_hasAnyContent && widget.kind != AgentArchiveKind.profile && widget.kind != AgentArchiveKind.soul) {
-      return Center(child: Text("还没有内容", style: TextStyle(fontSize: 13, color: p.textMuted)));
-    }
     final List<Widget> children = switch (widget.kind) {
       AgentArchiveKind.profile => _buildProfile(p, data),
       AgentArchiveKind.memory => _buildMemory(p, data),
@@ -480,162 +607,1628 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     return RefreshIndicator(
       onRefresh: () => _load(),
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 36),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 40),
+        children: children,
+      ),
+    );
+  }
+
+  // ── 公共小部件 ─────────────────────────────────────────────
+
+  Color _hair(bool dark) => dark
+      ? Colors.white.withValues(alpha: 0.07)
+      : Colors.black.withValues(alpha: 0.06);
+
+  Color _tileBg(bool dark) => dark
+      ? Colors.white.withValues(alpha: 0.05)
+      : Colors.white.withValues(alpha: 0.55);
+
+  Widget _chevron(MobilePalette p) =>
+      Icon(Icons.chevron_right_rounded, size: 18, color: p.textMuted);
+
+  Widget _moreDots(MobilePalette p) =>
+      Icon(Icons.more_horiz_rounded, size: 20, color: p.textSecondary);
+
+  Widget _pageHead(MobilePalette p, String eyebrow, String title,
+      [String? sub]) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 2, 4, 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 0, 4, 16),
-            child: Text(
-              widget.kind.blurb,
-              style: TextStyle(fontSize: 12, height: 1.5, color: p.textMuted),
-            ),
+          Text(
+            eyebrow,
+            style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 1.6,
+                color: p.textMuted),
           ),
-          ...children,
+          const SizedBox(height: 6),
+          Text(title,
+              style: TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w700,
+                  height: 1.2,
+                  color: p.textPrimary)),
+          if (sub != null && sub.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(sub,
+                style: TextStyle(
+                    fontSize: 12.5, height: 1.45, color: p.textSecondary)),
+          ],
         ],
       ),
     );
   }
 
-  // ── 画像页：三态 + 暂停学习 + 敏感折叠 ─────────────────────
+  Widget _secHead(
+    MobilePalette p,
+    String title, {
+    int? count,
+    String? desc,
+    String? meta,
+    VoidCallback? onMeta,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 20, 4, 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: <Widget>[
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: <Widget>[
+                    Text(title,
+                        style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                            color: p.textPrimary)),
+                    if (count != null && count > 0) ...<Widget>[
+                      const SizedBox(width: 6),
+                      Text("$count",
+                          style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: p.textMuted)),
+                    ],
+                  ],
+                ),
+                if (desc != null && desc.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 3),
+                  Text(desc,
+                      style: TextStyle(
+                          fontSize: 11, height: 1.4, color: p.textMuted)),
+                ],
+              ],
+            ),
+          ),
+          if (meta != null && meta.isNotEmpty)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onMeta,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 8, bottom: 2),
+                child: Text(meta,
+                    style: TextStyle(
+                        fontSize: 11.5,
+                        color: onMeta == null ? p.textMuted : p.textSecondary)),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
-  List<Widget> _buildProfile(MobilePalette p, MemoryCenterData data) {
-    final List<MemoryCenterItem> confirmed = data.confirmed
-        .where((MemoryCenterItem e) => !e.suppressed)
-        .toList();
-    final List<MemoryCenterItem> suppressed = data.confirmed
-        .where((MemoryCenterItem e) => e.suppressed)
-        .toList();
+  Widget _emptyCard(MobilePalette p, String text) {
+    return MobileGlassPanel(
+      radius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+        child: Text(text,
+            style: TextStyle(fontSize: 12.5, height: 1.5, color: p.textMuted)),
+      ),
+    );
+  }
 
-    return <Widget>[
-      // 自动学习开关
-      _card(
-        p,
+  Widget _pill(MobilePalette p, String text,
+      {bool solid = false, bool dark = false}) {
+    final Color bg =
+        solid ? (dark ? Colors.white : Colors.black) : _tileBg(dark);
+    final Color fg =
+        solid ? (dark ? Colors.black : Colors.white) : p.textSecondary;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      decoration:
+          BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
+      child: Text(text,
+          style:
+              TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: fg)),
+    );
+  }
+
+  Widget _smallAction(MobilePalette p,
+      {required String label, VoidCallback? onTap, bool solid = false}) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+        decoration: BoxDecoration(
+          color: solid ? (dark ? Colors.white : Colors.black) : _tileBg(dark),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              color:
+                  solid ? (dark ? Colors.black : Colors.white) : p.textPrimary),
+        ),
+      ),
+    );
+  }
+
+// ── 01 人设 · 普通用户：不露底层 SOUL，只有一张整卡，内容就是 Agent 的人设条目 ──
+
+  List<Widget> _buildPersonaUser(MobilePalette p, MemoryCenterData data) {
+    final List<Widget> doc = <Widget>[];
+    for (final MapEntry<String, String> e in data.settings) {
+      doc.add(Padding(
+        padding: const EdgeInsets.only(top: 9),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Icon(Icons.auto_awesome_outlined, size: 20, color: p.textSecondary),
-            const SizedBox(width: 12),
+            Container(
+              width: 3,
+              height: 3,
+              margin: const EdgeInsets.only(top: 10),
+              decoration:
+                  BoxDecoration(color: p.textMuted, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 8),
+            Text(e.key,
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    height: 1.75,
+                    color: p.textSecondary)),
+            const SizedBox(width: 8),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text("自动学习", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: p.textPrimary)),
-                  const SizedBox(height: 2),
-                  Text(
-                    data.learningEnabled
-                        ? "开启时：聊到稳定信息会在后台自动记下"
-                        : "已暂停：新内容只进待确认，不会自动写入",
-                    style: TextStyle(fontSize: 11.5, height: 1.4, color: p.textMuted),
+              child: Text(e.value,
+                  style: TextStyle(
+                      fontSize: 13.5, height: 1.62, color: p.textPrimary)),
+            ),
+          ],
+        ),
+      ));
+    }
+    if (data.settings.isEmpty) {
+      doc.add(Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child:
+            Text("还没有", style: TextStyle(fontSize: 13.5, color: p.textMuted)),
+      ));
+    }
+    return <Widget>[
+      _pageHead(p, "人设 · PERSONA", "人设", ""),
+      MobileGlassPanel(
+        radius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 16, 18, 19),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: doc,
+          ),
+        ),
+      ),
+    ];
+  } // ── 01 人设：Muse SOUL 式一份可读、可改的文档（读 → 编辑 → 改动确认）──
+
+  Future<void> _openSoulEditor(MemoryCenterData data) async {
+    final bool? saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => SoulDocEditorPage(
+          core: data.core,
+          settings: data.settings,
+          api: _archiveApi,
+        ),
+      ),
+    );
+    if (!mounted || saved != true) return;
+    _cacheInvalidated = true;
+    await _load();
+    if (mounted) _toast("已保存，下一句就按新的来");
+  }
+
+  bool _isDialogLine(String line) =>
+      line.startsWith("对方：") ||
+      line.startsWith("对方:") ||
+      line.startsWith("我：") ||
+      line.startsWith("我:");
+
+  Widget _soulDialog(List<String> lines, MobilePalette p, bool dark) {
+    final Color hair = dark
+        ? Colors.white.withValues(alpha: 0.12)
+        : Colors.black.withValues(alpha: 0.1);
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.only(left: 10),
+      decoration: BoxDecoration(
+        border: Border(left: BorderSide(color: hair, width: 1.5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          for (int i = 0; i < lines.length; i++)
+            Padding(
+              padding: EdgeInsets.only(top: i == 0 ? 0 : 2),
+              child: RichText(
+                text: TextSpan(
+                  style: TextStyle(
+                    fontFamily: "MiSans",
+                    fontSize: 12,
+                    height: 1.55,
+                    color: p.textSecondary,
                   ),
+                  children: <InlineSpan>[
+                    TextSpan(
+                      text: lines[i].startsWith("对方") ? "对方" : "我",
+                      style: TextStyle(
+                          fontWeight: FontWeight.w600, color: p.textMuted),
+                    ),
+                    TextSpan(
+                      text:
+                          " ${lines[i].substring(lines[i].startsWith("对方") ? 3 : 2)}",
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildPersona(MobilePalette p, MemoryCenterData data) {
+    if (!data.soulDoc) return _buildPersonaUser(p, data);
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final List<Widget> doc = <Widget>[
+      Text("SOUL",
+          style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 2.6,
+              color: p.textMuted)),
+    ];
+
+    final List<String> lead = <String>[];
+    final List<MemoryCenterCoreSection> sections = <MemoryCenterCoreSection>[];
+    for (final MemoryCenterCoreSection sec in data.core) {
+      if (sec.lines.isEmpty) continue;
+      if (sec.section == "本我" || sec.section.isEmpty) {
+        lead.addAll(sec.lines);
+      } else {
+        sections.add(sec);
+      }
+    }
+
+    for (int i = 0; i < lead.length; i++) {
+      doc.add(Padding(
+        padding: const EdgeInsets.only(top: 7),
+        child: Text(
+          lead[i],
+          style: i == 0
+              ? TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  height: 1.4,
+                  letterSpacing: 0.2,
+                  color: p.textPrimary)
+              : TextStyle(
+                  fontSize: 13,
+                  height: 1.62,
+                  letterSpacing: 0.1,
+                  color: p.textSecondary),
+        ),
+      ));
+    }
+
+    for (final MemoryCenterCoreSection sec in sections) {
+      doc.add(Padding(
+        padding: const EdgeInsets.only(top: 17),
+        child: Text(
+          sec.section,
+          style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              height: 1.45,
+              letterSpacing: 0.4,
+              color: p.textPrimary),
+        ),
+      ));
+      int i = 0;
+      while (i < sec.lines.length) {
+        if (_isDialogLine(sec.lines[i])) {
+          final List<String> block = <String>[];
+          while (i < sec.lines.length && _isDialogLine(sec.lines[i])) {
+            block.add(sec.lines[i]);
+            i++;
+          }
+          doc.add(_soulDialog(block, p, dark));
+          continue;
+        }
+        doc.add(Padding(
+          padding: const EdgeInsets.only(top: 7),
+          child: Text(
+            sec.lines[i],
+            style: TextStyle(
+                fontSize: 13,
+                height: 1.62,
+                letterSpacing: 0.1,
+                color: p.textSecondary),
+          ),
+        ));
+        i++;
+      }
+    }
+
+    if (data.settings.isNotEmpty) {
+      doc.add(Padding(
+        padding: const EdgeInsets.only(top: 17),
+        child: Text(
+          "处事",
+          style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              height: 1.45,
+              letterSpacing: 0.4,
+              color: p.textPrimary),
+        ),
+      ));
+      for (final MapEntry<String, String> e in data.settings) {
+        doc.add(Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                width: 3,
+                height: 3,
+                margin: const EdgeInsets.only(top: 9),
+                decoration:
+                    BoxDecoration(color: p.textMuted, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 8),
+              Text(e.key,
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      height: 1.75,
+                      color: p.textSecondary)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(e.value,
+                    style: TextStyle(
+                        fontSize: 13, height: 1.62, color: p.textPrimary)),
+              ),
+            ],
+          ),
+        ));
+      }
+    }
+
+    final List<Widget> out = <Widget>[
+      _pageHead(p, "人设 · PERSONA", "人设", ""),
+      MobileGlassPanel(
+        radius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 17, 18, 19),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: doc,
+          ),
+        ),
+      ),
+      const SizedBox(height: 14),
+    ];
+
+    return out;
+  }
+
+  // ── 02 记忆：只记你我之间发生过的事（episodic + longTerm 合并成记忆本）──
+
+  List<Widget> _buildMemory(MobilePalette p, MemoryCenterData data) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    _ensureVm(data);
+    final List<MapEntry<MemoryCenterMemory, bool>> items = _vmMemItems;
+
+    final List<Widget> out = <Widget>[
+      _pageHead(p, "记忆 · MEMORY", "记忆", "我和他之间发生过的事，都记在这本小本子里"),
+      _secHead(p, "我记住的事", count: items.length, desc: "点一条可以改、可以看原话，也可以让我忘掉"),
+    ];
+    if (items.isEmpty) {
+      out.add(_emptyCard(p, "还没记下什么。多聊聊，发生的事会自己进来。"));
+    } else {
+      final List<Widget> rows = <Widget>[];
+      String lastMonth = "";
+      for (final MapEntry<MemoryCenterMemory, bool> e in items) {
+        final MemoryCenterMemory m = e.key;
+        final String month = _monthLabel(m.meta);
+        if (month != lastMonth) {
+          final bool latest = lastMonth.isEmpty;
+          lastMonth = month;
+          rows.add(
+            Padding(
+              padding: EdgeInsets.only(top: rows.isEmpty ? 4 : 16, bottom: 6),
+              child: Row(
+                children: <Widget>[
+                  Text(month,
+                      style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: p.textSecondary)),
+                  if (latest) ...<Widget>[
+                    const SizedBox(width: 6),
+                    _pill(p, "最近", dark: dark)
+                  ],
+                  const SizedBox(width: 10),
+                  Expanded(child: Container(height: 0.6, color: _hair(dark))),
                 ],
               ),
             ),
-            Switch(
-              value: data.learningEnabled,
-              onChanged: _busy ? null : (bool v) => unawaited(_run(() => _api.setLearningEnabled(v))),
+          );
+        }
+        final bool hidden = m.sensitive && !_revealed.contains("m:${m.id}");
+        rows.add(
+          InkWell(
+            onTap: _busy
+                ? null
+                : () {
+                    if (hidden) {
+                      setState(() => _revealed.add("m:${m.id}"));
+                      return;
+                    }
+                    unawaited(_showMemoryV5Actions(m, longTerm: e.value));
+                  },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.only(top: 7, right: 10),
+                    child: Container(
+                      width: 5,
+                      height: 5,
+                      decoration: BoxDecoration(
+                          color: p.textMuted, shape: BoxShape.circle),
+                    ),
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text.rich(
+                          TextSpan(
+                            children: <InlineSpan>[
+                              TextSpan(
+                                  text: hidden ? "••••••（敏感内容，点按查看）" : m.text),
+                              if (e.value)
+                                WidgetSpan(
+                                  alignment: PlaceholderAlignment.middle,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(left: 6),
+                                    child: _pill(p, "一直记着",
+                                        solid: true, dark: dark),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          style: TextStyle(
+                              fontSize: 14,
+                              height: 1.45,
+                              color: hidden ? p.textMuted : p.textPrimary),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          <String>[
+                            if (m.sourceLabel.isNotEmpty) m.sourceLabel,
+                            if (_dotDate(m.meta).isNotEmpty) _dotDate(m.meta),
+                          ].join(" · "),
+                          style: TextStyle(
+                              fontSize: 10.5, height: 1.35, color: p.textMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: _moreDots(p)),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+      out.add(
+        MobileGlassPanel(
+          radius: BorderRadius.circular(20),
+          child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 10, 14),
+              child: Column(children: rows)),
+        ),
+      );
+    }
+    out.add(const SizedBox(height: 16));
+    out.add(
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Text(
+          "只记我和他之间发生过的事 · 要办的事在「日程」「目标」",
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 10.5, height: 1.5, color: p.textMuted),
+        ),
+      ),
+    );
+    return out;
+  }
+
+  Future<void> _showMemoryV5Actions(MemoryCenterMemory m,
+      {required bool longTerm}) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.search_rounded),
+              title: const Text("看原话与依据"),
+              onTap: () {
+                Navigator.pop(ctx);
+                _showEvidence(
+                  title: m.text,
+                  sourceLabel: m.sourceLabel,
+                  evidenceCount: 0,
+                  reason: _shortDate(m.meta).isEmpty
+                      ? ""
+                      : "记于 ${_shortDate(m.meta)}",
+                );
+              },
+            ),
+            if (longTerm)
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text("改成应该记成的样子"),
+                subtitle: const Text("旧版本进入历史，不会直接改原文"),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(_correct(m.id, m.text));
+                },
+              ),
+            ListTile(
+              leading: Icon(Icons.delete_outline_rounded,
+                  color: Theme.of(ctx).colorScheme.error),
+              title: Text("忘掉",
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(_confirmForget(
+                  what: m.text,
+                  id: longTerm ? m.id : "episodic:${m.id}",
+                  text: m.text,
+                  impacts: longTerm
+                      ? const <String>[
+                          "从长期记忆列表和召回索引中移除",
+                          "相关的记忆投影入口一并失效",
+                          "对话原文仍保留",
+                        ]
+                      : const <String>["从事件记忆与召回中移除", "相关画像投影不再引用这件事"],
+                ));
+              },
             ),
           ],
         ),
       ),
-      const SizedBox(height: 22),
+    );
+  }
 
-      _section(
-        p,
-        title: "已确认",
-        subtitle: "当前会用在回答里的稳定信息",
-        count: confirmed.length,
-        children: confirmed.isEmpty
-            ? <Widget>[_emptyHint(p, "还没有确认过的信息。多聊聊会自动长出来，也可以直接在对话里说。")]
-            : <Widget>[
-                for (final MemoryCenterItem item in confirmed) _itemRow(p, item, revealKey: "c:${item.id}"),
-                if (suppressed.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 6),
-                  Text(
-                    "已暂不使用 ${suppressed.length} 条（可在条目菜单里恢复）",
-                    style: TextStyle(fontSize: 11, color: p.textMuted),
+  String _monthLabel(String raw) {
+    final DateTime? t = DateTime.tryParse(raw)?.toLocal();
+    if (t == null) return "更早";
+    return "${t.month}月";
+  }
+
+  /// 10.02：当年省略年份。
+  String _dotDate(String raw) {
+    final DateTime? t = DateTime.tryParse(raw)?.toLocal();
+    if (t == null) return "";
+    final String mm = t.month.toString().padLeft(2, "0");
+    final String dd = t.day.toString().padLeft(2, "0");
+    if (t.year == DateTime.now().year) return "$mm.$dd";
+    return "${(t.year % 100).toString().padLeft(2, "0")}.$mm.$dd";
+  }
+
+  // ── 03 画像：封面（我平时叫他 + 人物形象位）+ 档案格 + 新学到 / 待确认 ──
+
+  List<Widget> _buildProfile(MobilePalette p, MemoryCenterData data) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    _ensureVm(data);
+    final List<MemoryCenterItem> confirmed = _vmConfirmed;
+    final List<MemoryCenterItem> suppressed = _vmSuppressed;
+
+    // 称呼：优先 field/topic 标记为称呼的条目
+    String alias = "";
+    for (final MemoryCenterItem item in confirmed) {
+      final String hay =
+          "${item.field} ${item.topic} ${item.section} ${item.sectionTitle}";
+      if (hay.contains("称呼") ||
+          hay.contains("alias") ||
+          hay.toUpperCase().contains("ALIAS")) {
+        alias = _aliasOf(item.text);
+        if (alias.isNotEmpty) break;
+      }
+    }
+    if (alias.isEmpty) {
+      for (final MemoryCenterItem item in confirmed) {
+        if (item.text.startsWith("称呼")) {
+          alias = _aliasOf(item.text);
+          if (alias.isNotEmpty) break;
+        }
+      }
+    }
+    // 认识天数：最早一条已确认 / 新学到的 firstSeenAt
+    DateTime? first;
+    for (final MemoryCenterItem item in <MemoryCenterItem>[
+      ...confirmed,
+      ...data.recent
+    ]) {
+      final DateTime? t = DateTime.tryParse(item.firstSeenAt ?? "");
+      if (t != null && (first == null || t.isBefore(first))) first = t;
+    }
+    final int knownCount = confirmed.length;
+    final String metaLine = <String>[
+      if (first != null && DateTime.now().difference(first).inDays > 0)
+        "认识 ${DateTime.now().difference(first).inDays} 天",
+      "已了解 $knownCount 条",
+    ].join(" · ");
+
+    final List<Widget> out = <Widget>[
+      _pageHead(p, "画像 · PROFILE", "画像"),
+      // 封面：左侧文字，右侧整列留给人物形象（3D 高斯渲染形象居中放置，不放任何其他元素）
+      MobileGlassPanel(
+        radius: BorderRadius.circular(22),
+        child: SizedBox(
+          height: 112,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text("我平时叫他",
+                          style: TextStyle(
+                              fontSize: 10.5,
+                              letterSpacing: 0.3,
+                              color: p.textMuted)),
+                      const SizedBox(height: 3),
+                      Text(
+                        alias.isEmpty ? "还没问到" : alias,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 27,
+                            fontWeight: FontWeight.w700,
+                            height: 1.2,
+                            color: p.textPrimary),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(metaLine,
+                          style: TextStyle(
+                              fontSize: 11.5, color: p.textSecondary)),
+                    ],
                   ),
-                  for (final MemoryCenterItem item in suppressed) _itemRow(p, item, revealKey: "s:${item.id}", dim: true),
+                ),
+              ),
+              Container(
+                width: 118,
+                decoration: BoxDecoration(
+                  color: _tileBg(dark),
+                  border:
+                      Border(left: BorderSide(color: _hair(dark), width: 0.8)),
+                ),
+                // 人物形象位：之后只在这里居中放一张 3D 高斯渲染的人物形象图。
+                child: const SizedBox.shrink(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ];
+
+    // 分区（分组结果已缓存，见 _ensureVm）
+    final Map<String, List<MemoryCenterItem>> grouped = _vmGroups;
+    final List<MemoryCenterItem> loc =
+        grouped["居住与位置"] ?? const <MemoryCenterItem>[];
+    final List<MemoryCenterItem> hobby =
+        grouped["兴趣与习惯"] ?? <MemoryCenterItem>[];
+    final List<MemoryCenterItem> talk = grouped["沟通偏好"] ?? <MemoryCenterItem>[];
+    final List<MemoryCenterItem> edge =
+        grouped["备注与边界"] ?? <MemoryCenterItem>[];
+    final List<MemoryCenterItem> other = grouped["其他"] ?? <MemoryCenterItem>[];
+
+    out.add(
+      _secHead(
+        p,
+        "我了解他的",
+        meta: confirmed.isEmpty ? null : "点格子看全部",
+        onMeta: confirmed.isEmpty
+            ? null
+            : () => _showCategorySheet(p, "我了解他的", confirmed),
+      ),
+    );
+
+    if (confirmed.isEmpty && data.observations.isEmpty) {
+      out.add(_emptyCard(p, "我还不太了解他。多聊聊，或者直接在对话里告诉我。"));
+    } else {
+      final List<Widget> tiles = <Widget>[];
+      if (loc.isNotEmpty || data.observations.isNotEmpty) {
+        tiles.add(_wideLocTile(p, loc, data.observations));
+        tiles.add(const SizedBox(height: 12));
+      }
+      if (hobby.isNotEmpty || talk.isNotEmpty) {
+        tiles.add(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                  child: _halfTile(p,
+                      title: "兴趣与习惯",
+                      icon: Icons.star_border_rounded,
+                      items: hobby)),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: _halfTile(p,
+                      title: "沟通偏好",
+                      icon: Icons.chat_bubble_outline_rounded,
+                      items: talk)),
+            ],
+          ),
+        );
+        tiles.add(const SizedBox(height: 12));
+      }
+      if (edge.isNotEmpty) {
+        tiles.add(_wideTextTile(p,
+            title: "备注与边界", icon: Icons.shield_outlined, items: edge));
+        tiles.add(const SizedBox(height: 12));
+      }
+      if (other.isNotEmpty) {
+        tiles.add(_wideTextTile(p,
+            title: "其他", icon: Icons.label_outline_rounded, items: other));
+      }
+      out.addAll(tiles);
+    }
+
+    // 最近新学到
+    if (data.recent.isNotEmpty) {
+      out.add(_secHead(p, "最近新学到",
+          count: data.recent.length, desc: "近 7 天听到的，还没固定"));
+      for (int i = 0; i < data.recent.length; i++) {
+        final MemoryCenterItem item = data.recent[i];
+        if (i > 0) out.add(const SizedBox(height: 10));
+        out.add(_sproutCard(p, item, dark));
+      }
+    }
+
+    // 等你确认
+    if (data.pending.isNotEmpty) {
+      out.add(
+          _secHead(p, "等他确认", count: data.pending.length, desc: "他点头才会写进去"));
+      for (int i = 0; i < data.pending.length; i++) {
+        final MemoryCenterPending item = data.pending[i];
+        if (i > 0) out.add(const SizedBox(height: 10));
+        out.add(_pendingCard(p, item, dark));
+      }
+    }
+
+    // 折叠行：历史 / 暂不使用 / 自动学习
+    if (data.history.isNotEmpty) {
+      final bool open = _expanded.contains("history");
+      out.add(const SizedBox(height: 14));
+      out.add(_foldRow(p,
+          key: "history",
+          title: "历史与已遗忘",
+          trailing: "${data.history.length} 条",
+          open: open));
+      if (open) out.add(_historyPanel(p, data.history));
+    }
+    if (suppressed.isNotEmpty) {
+      final bool open = _expanded.contains("suppressed");
+      out.add(const SizedBox(height: 4));
+      out.add(_foldRow(p,
+          key: "suppressed",
+          title: "已暂不使用",
+          trailing: "${suppressed.length} 条",
+          open: open));
+      if (open) {
+        out.add(
+          MobileGlassPanel(
+            radius: BorderRadius.circular(18),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: Column(
+                children: <Widget>[
+                  for (final MemoryCenterItem item in suppressed)
+                    _itemRow(p, item, revealKey: "s:${item.id}", dim: true),
                 ],
-              ],
-      ),
-
-      _section(
-        p,
-        title: "最近学到",
-        subtitle: "近 7 天后台新学到的低风险内容，尚未由你固定",
-        count: data.recent.length,
-        children: data.recent.isEmpty
-            ? <Widget>[_emptyHint(p, "最近没有新学到的内容。")]
-            : <Widget>[
-                for (final MemoryCenterItem item in data.recent) _itemRow(p, item, revealKey: "r:${item.id}", quickPin: true),
-              ],
-      ),
-
-      _section(
-        p,
-        title: "待确认",
-        subtitle: "需要你点头才会写入，或自动学习暂停时排队的候选",
-        count: data.pending.length,
-        children: data.pending.isEmpty
-            ? <Widget>[_emptyHint(p, "没有等待确认的内容。")]
-            : <Widget>[for (final MemoryCenterPending item in data.pending) _pendingRow(p, item)],
-      ),
-
-      if (data.history.isNotEmpty)
-        _section(
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    {
+      final bool open = _expanded.contains("learning");
+      out.add(const SizedBox(height: 4));
+      out.add(
+        _foldRow(
           p,
-          title: "历史",
-          subtitle: "被替代或已遗忘的旧值，回答时不再使用",
-          count: data.history.length,
+          key: "learning",
+          title: "自动学习",
+          trailing: data.learningEnabled ? "已开启" : "已暂停",
+          open: open,
+        ),
+      );
+      if (open) {
+        out.add(
+          MobileGlassPanel(
+            radius: BorderRadius.circular(18),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      data.learningEnabled
+                          ? "聊到稳定信息会在后台自动记下；低风险的进「最近新学到」，拿不准的进「等他确认」"
+                          : "已暂停：新内容只进「等他确认」，不会自动写入",
+                      style: TextStyle(
+                          fontSize: 11.5, height: 1.45, color: p.textMuted),
+                    ),
+                  ),
+                  Switch(
+                    value: data.learningEnabled,
+                    onChanged: _busy
+                        ? null
+                        : (bool v) =>
+                            unawaited(_run(() => _api.setLearningEnabled(v))),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+    }
+
+    // 数据管理（第六阶段）：导出画像与记忆 / 按类别清空记忆
+    {
+      final bool open = _expanded.contains("data");
+      out.add(const SizedBox(height: 4));
+      out.add(
+        _foldRow(
+          p,
+          key: "data",
+          title: "数据管理",
+          trailing: "导出 · 清空",
+          open: open,
+        ),
+      );
+      if (open) out.add(_dataPanel(p));
+    }
+
+    return out;
+  }
+
+  Widget _dataPanel(MobilePalette p) {
+    void clear(String scope, String label) =>
+        unawaited(_confirmClear(scope, label));
+    return MobileGlassPanel(
+      radius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            for (final MemoryCenterHistory item in data.history)
+            Text(
+              "导出当前画像与记忆留底；或按类别清空记忆。清空只影响你自己，且不可撤销。",
+              style:
+                  TextStyle(fontSize: 11.5, height: 1.45, color: p.textMuted),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                _smallAction(p,
+                    label: "导出画像与记忆",
+                    solid: true,
+                    onTap: _busy
+                        ? null
+                        : () => unawaited(_exportMemoryMarkdown())),
+                _smallAction(p,
+                    label: "清空待确认",
+                    onTap: _busy ? null : () => clear("pending", "待确认")),
+                _smallAction(p,
+                    label: "清空事件",
+                    onTap: _busy ? null : () => clear("episodic", "事件记忆")),
+                _smallAction(p,
+                    label: "清空承诺",
+                    onTap: _busy ? null : () => clear("commitments", "承诺与跟进")),
+                _smallAction(p,
+                    label: "清空长期记忆",
+                    onTap: _busy ? null : () => clear("long_term", "长期记忆")),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _exportMemoryMarkdown() async {
+    final String? markdown = await _api.exportMarkdown();
+    if (!mounted) return;
+    if (markdown == null || markdown.isEmpty) {
+      _toast("导出没成功，稍后再试");
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: markdown));
+    if (!mounted) return;
+    _toast("已复制画像与记忆（Markdown）");
+  }
+
+  Future<void> _confirmClear(String scope, String label) async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: Text("清空$label？"),
+        content: Text("会清掉你所有的$label记录，且不能撤销。"),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text("取消")),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text("清空")),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await _run(() => _api.clearScope(scope));
+  }
+
+  String _aliasOf(String text) {
+    String t = text.trim();
+    for (final String sep in <String>["：", ":", "叫", "称呼为"]) {
+      final int idx = t.lastIndexOf(sep);
+      if (idx >= 0 && idx < t.length - 1) {
+        t = t.substring(idx + sep.length).trim();
+        break;
+      }
+    }
+    const String trims = "「」“”\"'";
+    while (t.isNotEmpty && trims.contains(t[0])) {
+      t = t.substring(1);
+    }
+    while (t.isNotEmpty && trims.contains(t[t.length - 1])) {
+      t = t.substring(0, t.length - 1);
+    }
+    return t.trim();
+  }
+
+  String _categoryOf(MemoryCenterItem item) {
+    final String hay =
+        "${item.section} ${item.sectionTitle} ${item.field} ${item.topic} ${item.text}"
+            .toLowerCase();
+    for (final (String name, List<String> kws) in _profileCats) {
+      for (final String kw in kws) {
+        if (hay.contains(kw)) return name;
+      }
+    }
+    return "其他";
+  }
+
+  Widget _tileHead(MobilePalette p,
+      {required IconData icon,
+      required String title,
+      required int count,
+      bool chevron = false}) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return Row(
+      children: <Widget>[
+        Container(
+          width: 26,
+          height: 26,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+              color: _tileBg(dark), borderRadius: BorderRadius.circular(9)),
+          child: Icon(icon, size: 14, color: p.textSecondary),
+        ),
+        const SizedBox(width: 9),
+        Expanded(
+            child: Text(title,
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary))),
+        if (count > 0)
+          Text("$count", style: TextStyle(fontSize: 11, color: p.textMuted)),
+        if (chevron) _chevron(p),
+      ],
+    );
+  }
+
+  /// 位置行的短标签：优先用条目自带的 topic / field，否则归为「常去」。
+  String _placeLabelOf(MemoryCenterItem item) {
+    for (final String raw in <String>[
+      item.topic,
+      item.field,
+      item.sectionTitle
+    ]) {
+      final String v = raw.trim();
+      if (v.isEmpty || v.length > 4) continue;
+      if (const <String>["位置", "居住", "地点", "location", "place", "address"]
+          .contains(v.toLowerCase())) {
+        continue;
+      }
+      return v;
+    }
+    return "常去";
+  }
+
+  Widget _wideLocTile(MobilePalette p, List<MemoryCenterItem> items,
+      List<MapEntry<String, String>> observations) {
+    final int count = items.length + observations.length;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: items.isEmpty ? null : () => _showCategorySheet(p, "居住与位置", items),
+      child: MobileGlassPanel(
+        radius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              _tileHead(p,
+                  icon: Icons.location_on_outlined,
+                  title: "居住与位置",
+                  count: count,
+                  chevron: items.isNotEmpty),
+              // 定格页面只放「常住地」一条；其余地点（上班 / 上学 / 常去）左右滑动或点进卡片看全部。
+              if (items.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 10),
+                if (items.length <= 1)
+                  _locRows(p, items, 0, 1)
+                else
+                  SizedBox(
+                    height: 46,
+                    child: PageView.builder(
+                      controller: _locCtrl,
+                      itemCount: _locPageCount(items.length),
+                      onPageChanged: (int i) => setState(() => _locPage = i),
+                      itemBuilder: (_, int page) => Align(
+                        alignment: Alignment.topLeft,
+                        child: page == 0
+                            ? _locRows(p, items, 0, 1)
+                            : _locRows(p, items, 1 + (page - 1) * 2,
+                                1 + (page - 1) * 2 + 2),
+                      ),
+                    ),
+                  ),
+              ],
+              for (final MapEntry<String, String> obs
+                  in observations) ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Row(
+                    children: <Widget>[
+                      const SizedBox(width: 4),
+                      Container(
+                        width: 5,
+                        height: 5,
+                        decoration: const BoxDecoration(
+                            color: Color(0xFF34C759), shape: BoxShape.circle),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                          width: 36,
+                          child: Text("此刻",
+                              style:
+                                  TextStyle(fontSize: 11, color: p.textMuted))),
+                      Expanded(
+                        child: Text(
+                          obs.key,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 13, color: p.textPrimary),
+                        ),
+                      ),
+                      Text(
+                        obs.value,
+                        style: TextStyle(fontSize: 10, color: p.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (items.length > 1)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      for (int i = 0; i < _locPageCount(items.length); i++)
+                        Container(
+                          width: 5,
+                          height: 5,
+                          margin: const EdgeInsets.symmetric(horizontal: 2.5),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: i == _locPage
+                                ? p.textPrimary
+                                : p.textMuted.withValues(alpha: 0.25),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 第 0 页固定只有常住地，其余每页两条。
+  int _locPageCount(int total) {
+    if (total <= 1) return 1;
+    return 1 + ((total - 1) + 1) ~/ 2;
+  }
+
+  Widget _locRows(
+      MobilePalette p, List<MemoryCenterItem> items, int start, int endRaw) {
+    final int end = endRaw > items.length ? items.length : endRaw;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        for (int i = start; i < end; i++)
+          Padding(
+            padding: EdgeInsets.only(top: i == start ? 0 : 8),
+            child: Row(
+              children: <Widget>[
+                SizedBox(
+                    width: 52,
+                    child: Text(i == 0 ? "常住地" : _placeLabelOf(items[i]),
+                        style: TextStyle(fontSize: 11, color: p.textMuted))),
+                Expanded(
+                  child: Text(
+                    items[i].text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: p.textPrimary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _halfTile(MobilePalette p,
+      {required String title,
+      required IconData icon,
+      required List<MemoryCenterItem> items}) {
+    final bool empty = items.isEmpty;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: empty ? null : () => _showCategorySheet(p, title, items),
+      child: MobileGlassPanel(
+        radius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 12, 13),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              _tileHead(p, icon: icon, title: title, count: items.length),
+              const SizedBox(height: 10),
+              Text(
+                empty ? "还没发现" : items.first.text,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 13.5,
+                    height: 1.4,
+                    fontWeight: FontWeight.w500,
+                    color: empty ? p.textMuted : p.textPrimary),
+              ),
+              if (!empty && items.length > 1) ...<Widget>[
+                const SizedBox(height: 3),
+                Text(
+                  items[1].text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: p.textMuted),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _wideTextTile(MobilePalette p,
+      {required String title,
+      required IconData icon,
+      required List<MemoryCenterItem> items}) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _showCategorySheet(p, title, items),
+      child: MobileGlassPanel(
+        radius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 12, 13),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              _tileHead(p,
+                  icon: icon, title: title, count: items.length, chevron: true),
+              const SizedBox(height: 9),
+              Text(
+                items.map((MemoryCenterItem e) => e.text).take(2).join("；"),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 13.5,
+                    height: 1.4,
+                    fontWeight: FontWeight.w500,
+                    color: p.textPrimary),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showCategorySheet(
+      MobilePalette p, String title, List<MemoryCenterItem> items) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (BuildContext ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints:
+              BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.62),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 5),
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 6),
+                child: Text("$title · ${items.length}",
+                    style: const TextStyle(
+                        fontSize: 15, fontWeight: FontWeight.w600)),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(12, 0, 8, 12),
+                  children: <Widget>[
+                    for (final MemoryCenterItem item in items)
+                      _itemRow(p, item, revealKey: "c:${item.id}"),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sproutCard(MobilePalette p, MemoryCenterItem item, bool dark) {
+    final bool hidden = item.isSensitive && !_revealed.contains("r:${item.id}");
+    final String when =
+        _dotDate(item.lastConfirmedAt ?? item.firstSeenAt ?? "");
+    final String src = item.sourceLabel.isEmpty || item.sourceLabel == "来自对话"
+        ? "对话里说的"
+        : item.sourceLabel;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _busy
+          ? null
+          : () {
+              if (hidden) {
+                setState(() => _revealed.add("r:${item.id}"));
+                return;
+              }
+              unawaited(_showItemActions(item));
+            },
+      child: MobileGlassPanel(
+        radius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 12, 13),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  _pill(p, "新", solid: true, dark: dark),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      <String>[if (when.isNotEmpty) when, src].join(" · "),
+                      style: TextStyle(fontSize: 10.5, color: p.textMuted),
+                    ),
+                  ),
+                  if (!item.pinned)
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _busy
+                          ? null
+                          : () => unawaited(_run(() => _api.pinClaim(
+                              item.claimId.isNotEmpty ? item.claimId : item.id,
+                              pinned: true))),
+                      child: _pill(p, "固定", dark: dark),
+                    )
+                  else
+                    _pill(p, "已固定", dark: dark),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                hidden ? "••••••（敏感内容，点按查看）" : item.text,
+                style: TextStyle(
+                    fontSize: 14.5,
+                    height: 1.45,
+                    fontWeight: FontWeight.w500,
+                    color: hidden ? p.textMuted : p.textPrimary),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                <String>[
+                  if (item.evidenceCount > 0) "依据 ${item.evidenceCount} 次",
+                  "点按可改成准确的",
+                ].join(" · "),
+                style: TextStyle(fontSize: 10.5, color: p.textMuted),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pendingCard(MobilePalette p, MemoryCenterPending item, bool dark) {
+    final bool hidden = item.isSensitive && !_revealed.contains("p:${item.id}");
+    final String when = _shortDate(item.at);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _busy
+          ? null
+          : () {
+              if (hidden) {
+                setState(() => _revealed.add("p:${item.id}"));
+                return;
+              }
+              unawaited(_showPendingActions(item));
+            },
+      child: MobileGlassPanel(
+        radius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 12, 13),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: const BoxDecoration(
+                        color: Color(0xFFFFB020), shape: BoxShape.circle),
+                  ),
+                  const SizedBox(width: 6),
+                  Text("待确认",
+                      style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: p.textSecondary)),
+                  const Spacer(),
+                  if (when.isNotEmpty)
+                    Text(when,
+                        style: TextStyle(fontSize: 10.5, color: p.textMuted)),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                hidden ? "••••••（敏感内容，点按查看）" : item.text,
+                style: TextStyle(
+                    fontSize: 14.5,
+                    height: 1.45,
+                    fontWeight: FontWeight.w500,
+                    color: hidden ? p.textMuted : p.textPrimary),
+              ),
+              if (!hidden && item.evidence.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  "原话：“${item.evidence.first}”",
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 11.5, height: 1.4, color: p.textSecondary),
+                ),
+              ],
+              if (!hidden &&
+                  (item.confidenceLabel.isNotEmpty ||
+                      item.confidenceReasons.isNotEmpty)) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  item.confidenceReasons.isNotEmpty
+                      ? "判断依据：${item.confidenceLabel.isEmpty ? "" : "${item.confidenceLabel} · "}${item.confidenceReasons.join("；")}"
+                      : "确定程度：${item.confidenceLabel}",
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style:
+                      TextStyle(fontSize: 11, height: 1.4, color: p.textMuted),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  _smallAction(
+                    p,
+                    label: "确认准确",
+                    solid: true,
+                    onTap: _busy
+                        ? null
+                        : () =>
+                            unawaited(_run(() => _api.confirmClaim(item.id))),
+                  ),
+                  if (item.kind == "understanding") ...<Widget>[
+                    const SizedBox(width: 8),
+                    _smallAction(
+                      p,
+                      label: "改一下",
+                      onTap: _busy
+                          ? null
+                          : () => unawaited(_correct(item.id, item.text)),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _busy
+                        ? null
+                        : () => unawaited(_run(
+                            () => _api.forgetClaim(item.id, text: item.text))),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 5),
+                      child: Text("不用了",
+                          style: TextStyle(fontSize: 11.5, color: p.textMuted)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _foldRow(MobilePalette p,
+      {required String key,
+      required String title,
+      required String trailing,
+      required bool open}) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => setState(() {
+        if (open) {
+          _expanded.remove(key);
+        } else {
+          _expanded.add(key);
+        }
+      }),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+        child: Row(
+          children: <Widget>[
+            Container(
+              width: 5,
+              height: 5,
+              decoration:
+                  BoxDecoration(color: p.textMuted, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+                child: Text(title,
+                    style: TextStyle(fontSize: 12.5, color: p.textSecondary))),
+            Text(trailing,
+                style: TextStyle(fontSize: 11.5, color: p.textMuted)),
+            const SizedBox(width: 2),
+            Icon(open ? Icons.expand_more_rounded : Icons.chevron_right_rounded,
+                size: 18, color: p.textMuted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _historyPanel(MobilePalette p, List<MemoryCenterHistory> history) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return MobileGlassPanel(
+      radius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            for (int i = 0; i < history.length; i++) ...<Widget>[
+              if (i > 0) Divider(height: 1, color: _hair(dark)),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 9),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      item.label.isEmpty ? "已更新" : item.label,
-                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                      <String>[
+                        history[i].label.isEmpty ? "已更新" : history[i].label,
+                        if (_shortDate(history[i].at ?? "").isNotEmpty)
+                          _shortDate(history[i].at ?? ""),
+                      ].join(" · "),
+                      style: TextStyle(fontSize: 10.5, color: p.textMuted),
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      item.successor != null && item.successor!.isNotEmpty
-                          ? "${item.text}  →  ${item.successor}"
-                          : item.text,
-                      style: TextStyle(fontSize: 13, height: 1.45, color: p.textSecondary),
+                      history[i].successor != null &&
+                              history[i].successor!.isNotEmpty
+                          ? "${history[i].text}  →  ${history[i].successor}"
+                          : history[i].text,
+                      style: TextStyle(
+                          fontSize: 13, height: 1.45, color: p.textSecondary),
                     ),
                   ],
                 ),
               ),
+            ],
           ],
         ),
-
-      if (data.observations.isNotEmpty)
-        _section(
-          p,
-          title: "观察",
-          subtitle: "系统自动感知，只读，不写进画像",
-          count: data.observations.length,
-          children: <Widget>[
-            for (final MapEntry<String, String> obs in data.observations)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Expanded(
-                      child: Text(obs.key, style: TextStyle(fontSize: 13, height: 1.4, color: p.textPrimary)),
-                    ),
-                    if (obs.value.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 8, top: 1),
-                        child: Text(obs.value, style: TextStyle(fontSize: 11, color: p.textMuted)),
-                      ),
-                  ],
-                ),
-              ),
-          ],
-        ),
-    ];
+      ),
+    );
   }
 
   Widget _itemRow(
@@ -673,24 +2266,23 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  if (item.sectionTitle.isNotEmpty && item.type == "line")
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 2),
-                    child: Text(item.sectionTitle, style: TextStyle(fontSize: 10.5, color: p.textMuted)),
+                  Text(
+                    hidden ? "••••••（敏感内容，点按查看）" : item.text,
+                    style: TextStyle(
+                      fontSize: 14,
+                      height: 1.45,
+                      color: hidden
+                          ? p.textMuted
+                          : (dim ? p.textMuted : p.textPrimary),
+                    ),
                   ),
-                Text(
-                  hidden ? "••••••（敏感内容，点按查看）" : item.text,
-                  style: TextStyle(
-                    fontSize: 14,
-                    height: 1.45,
-                    color: hidden ? p.textMuted : (dim ? p.textMuted : p.textPrimary),
-                  ),
-                ),
-                if (trace.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 3),
-                  Text(trace, style: TextStyle(fontSize: 11, height: 1.35, color: p.textMuted)),
+                  if (trace.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 3),
+                    Text(trace,
+                        style: TextStyle(
+                            fontSize: 10.5, height: 1.35, color: p.textMuted)),
+                  ],
                 ],
-              ],
               ),
             ),
           ),
@@ -698,13 +2290,19 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
             IconButton(
               tooltip: "确认并固定",
               visualDensity: VisualDensity.compact,
-              icon: Icon(Icons.push_pin_outlined, size: 18, color: p.textSecondary),
-              onPressed: _busy ? null : () => unawaited(_run(() => _api.pinClaim(item.claimId.isNotEmpty ? item.claimId : item.id, pinned: true))),
+              icon: Icon(Icons.push_pin_outlined,
+                  size: 18, color: p.textSecondary),
+              onPressed: _busy
+                  ? null
+                  : () => unawaited(_run(() => _api.pinClaim(
+                      item.claimId.isNotEmpty ? item.claimId : item.id,
+                      pinned: true))),
             ),
           IconButton(
             tooltip: "操作",
             visualDensity: VisualDensity.compact,
-            icon: Icon(Icons.more_horiz_rounded, size: 20, color: p.textSecondary),
+            icon: Icon(Icons.more_horiz_rounded,
+                size: 20, color: p.textSecondary),
             onPressed: _busy
                 ? null
                 : () {
@@ -716,463 +2314,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                   },
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _pendingRow(MobilePalette p, MemoryCenterPending item) {
-    final bool hidden = item.isSensitive && !_revealed.contains("p:${item.id}");
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 7),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  hidden ? "••••••（敏感内容，点按查看）" : item.text,
-                  style: TextStyle(fontSize: 14, height: 1.45, color: hidden ? p.textMuted : p.textPrimary),
-                ),
-              ),
-              IconButton(
-                tooltip: "查看或改",
-                visualDensity: VisualDensity.compact,
-                icon: Icon(Icons.more_horiz_rounded, size: 20, color: p.textSecondary),
-                onPressed: _busy
-                    ? null
-                    : () {
-                        if (hidden) {
-                          setState(() => _revealed.add("p:${item.id}"));
-                          return;
-                        }
-                        unawaited(_showPendingActions(item));
-                      },
-              ),
-            ],
-          ),
-          if (item.sourceLabel.isNotEmpty || item.reason.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 2),
-            Text(
-              <String>[
-                if (item.sourceLabel.isNotEmpty) item.sourceLabel,
-                if (item.reason.isNotEmpty) item.reason,
-              ].join(" · "),
-              style: TextStyle(fontSize: 11, height: 1.4, color: p.textMuted),
-            ),
-          ],
-          if (!hidden && item.evidence.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                "原话：“${item.evidence.first}”",
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11.5, height: 1.4, color: p.textSecondary),
-              ),
-            ),
-          const SizedBox(height: 6),
-          Row(
-            children: <Widget>[
-              _smallAction(
-                p,
-                label: "确认准确",
-                onTap: _busy ? null : () => unawaited(_run(() => _api.confirmClaim(item.id))),
-              ),
-              if (item.kind == "understanding") ...<Widget>[
-                const SizedBox(width: 8),
-                _smallAction(
-                  p,
-                  label: "改成",
-                  onTap: _busy ? null : () => unawaited(_correct(item.id, item.text)),
-                ),
-              ],
-              const SizedBox(width: 8),
-              _smallAction(
-                p,
-                label: "不用了",
-                onTap: _busy ? null : () => unawaited(_run(() => _api.forgetClaim(item.id, text: item.text))),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ── 记忆页：事件 / 承诺 / 长期记忆（语义纠错 + 遗忘影响预览）──
-
-  List<Widget> _buildMemory(MobilePalette p, MemoryCenterData data) {
-    return <Widget>[
-      _section(
-        p,
-        title: "事件",
-        subtitle: "最近发生的事；会随有效期自然淡出",
-        count: data.episodic.length,
-        children: data.episodic.isEmpty
-            ? <Widget>[_emptyHint(p, "最近没有记下事件。")]
-            : <Widget>[
-                for (final MemoryCenterMemory m in data.episodic)
-                  _memoryRow(p, m, onTap: _busy ? null : () => _showMemoryActions(m, kind: "episodic")),
-              ],
-      ),
-      _section(
-        p,
-        title: "承诺与跟进",
-        subtitle: "你提过的将来事项，到点会提醒你",
-        count: data.commitments.length,
-        children: data.commitments.isEmpty
-            ? <Widget>[_emptyHint(p, "没有进行中的跟进。")]
-            : <Widget>[
-                for (final MemoryCenterMemory m in data.commitments)
-                  _memoryRow(p, m, statusText: m.status, onTap: _busy ? null : () => _showMemoryActions(m, kind: "commitment")),
-              ],
-      ),
-      _section(
-        p,
-        title: "长期记忆",
-        subtitle: "从对话里固化下来的回忆；改成你希望记成的样子",
-        count: data.longTerm.length,
-        children: data.longTerm.isEmpty
-            ? <Widget>[_emptyHint(p, "还没有长期记忆。")]
-            : <Widget>[
-                for (final MemoryCenterMemory m in data.longTerm)
-                  _memoryRow(p, m, onTap: _busy ? null : () => _showMemoryActions(m, kind: "longTerm")),
-              ],
-      ),
-    ];
-  }
-
-  Widget _memoryRow(MobilePalette p, MemoryCenterMemory m, {String statusText = "", VoidCallback? onTap}) {
-    final bool hidden = m.sensitive && !_revealed.contains("m:${m.id}");
-    return InkWell(
-      onTap: () {
-        if (hidden) {
-          setState(() => _revealed.add("m:${m.id}"));
-        } else {
-          onTap?.call();
-        }
-      },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    hidden ? "••••••（敏感内容，点按查看）" : m.text,
-                    style: TextStyle(fontSize: 14, height: 1.45, color: hidden ? p.textMuted : p.textPrimary),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    <String>[
-                      if (m.sourceLabel.isNotEmpty) m.sourceLabel,
-                      if (statusText.isNotEmpty) statusText,
-                      if (_shortDate(m.meta).isNotEmpty) _shortDate(m.meta),
-                    ].join(" · "),
-                    style: TextStyle(fontSize: 11, color: p.textMuted),
-                  ),
-                ],
-              ),
-            ),
-            if (onTap != null && !hidden)
-              Padding(
-                padding: const EdgeInsets.only(left: 6),
-                child: Icon(Icons.more_horiz_rounded, size: 20, color: p.textSecondary),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _showMemoryActions(MemoryCenterMemory m, {required String kind}) async {
-    if (kind == "longTerm") {
-      await showModalBottomSheet<void>(
-        context: context,
-        showDragHandle: true,
-        builder: (BuildContext ctx) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              ListTile(
-                leading: const Icon(Icons.edit_outlined),
-                title: const Text("改成应该记成的样子"),
-                subtitle: const Text("旧版本进入历史，不会直接改原文"),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  unawaited(_correct(m.id, m.text));
-                },
-              ),
-              ListTile(
-                leading: Icon(Icons.delete_outline_rounded, color: Theme.of(ctx).colorScheme.error),
-                title: Text("忘掉", style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  unawaited(_confirmForget(
-                    what: m.text,
-                    id: m.id,
-                    impacts: const <String>[
-                      "从长期记忆列表和召回索引中移除",
-                      "相关的记忆投影入口一并失效",
-                      "对话原文仍保留",
-                    ],
-                  ));
-                },
-              ),
-            ],
-          ),
-        ),
-      );
-      return;
-    }
-    await _confirmForget(
-      what: m.text,
-      id: kind == "episodic" ? "episodic:${m.id}" : "commitment:${m.id}",
-      text: m.text,
-      impacts: kind == "episodic"
-          ? const <String>["从事件记忆与召回中移除", "相关画像投影不再引用这件事"]
-          : const <String>["取消这条跟进承诺，不再提醒", "相关记忆与召回一并移除"],
-    );
-  }
-
-  // ── 人设页：核心人格只读 + 相处设置可编辑 ─────────────────
-
-  List<Widget> _buildPersona(MobilePalette p, MemoryCenterData data) {
-    return <Widget>[
-      _section(
-        p,
-        title: "核心人格",
-        subtitle: "根设定，只读；不会因为聊天被自动改写",
-        count: data.core.length,
-        children: data.core.isEmpty
-            ? <Widget>[_emptyHint(p, "没读到核心人格设定。")]
-            : <Widget>[
-                for (final MemoryCenterCoreSection section in data.core) ...<Widget>[
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8, bottom: 4),
-                    child: Text(
-                      section.section,
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: p.textSecondary),
-                    ),
-                  ),
-                  for (final String line in section.lines)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Text(line, style: TextStyle(fontSize: 13.5, height: 1.45, color: p.textPrimary)),
-                    ),
-                ],
-              ],
-      ),
-      _section(
-        p,
-        title: "相处设置",
-        subtitle: "称呼、回复长短、主动提醒边界——由你决定，改完立刻生效",
-        count: data.settings.length,
-        children: <Widget>[
-          if (data.settings.isEmpty) _emptyHint(p, "还没有相处设置。点下面新增一条。"),
-          for (final MapEntry<String, String> entry in data.settings) _settingRow(p, entry),
-          _addSettingRow(p),
-        ],
-      ),
-      Padding(
-        padding: const EdgeInsets.only(left: 4, top: 2),
-        child: Text(
-          "画像学习管的是「它了解你什么」；这里管的是「它怎么跟你相处」，两者分开。",
-          style: TextStyle(fontSize: 11.5, height: 1.5, color: p.textMuted),
-        ),
-      ),
-    ];
-  }
-
-  Widget _settingRow(MobilePalette p, MapEntry<String, String> entry) {
-    if (_editingSettingKey == entry.key) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
-          children: <Widget>[
-            Text("${entry.key}：", style: TextStyle(fontSize: 13, color: p.textSecondary)),
-            Expanded(
-              child: TextField(
-                controller: _settingCtrl,
-                autofocus: true,
-                style: TextStyle(fontSize: 13.5, color: p.textPrimary),
-                decoration: const InputDecoration(isDense: true, border: InputBorder.none),
-                onSubmitted: (String v) => unawaited(_saveSetting(entry.key, v)),
-                onTapOutside: (_) => unawaited(_saveSetting(entry.key, _settingCtrl?.text ?? "")),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-    return InkWell(
-      onTap: _busy ? null : () => _startSettingEdit(entry.key, entry.value),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 9),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text("${entry.key}：", style: TextStyle(fontSize: 13.5, color: p.textSecondary)),
-            Expanded(
-              child: Text(entry.value, style: TextStyle(fontSize: 13.5, height: 1.45, color: p.textPrimary)),
-            ),
-            Icon(Icons.edit_outlined, size: 15, color: p.textMuted),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _startSettingEdit(String key, String value) {
-    _settingCtrl?.dispose();
-    setState(() {
-      _editingSettingKey = key;
-      _settingCtrl = TextEditingController(text: value);
-    });
-  }
-
-  Future<void> _saveSetting(String key, String raw) async {
-    final String value = raw.trim();
-    _settingCtrl?.dispose();
-    _settingCtrl = null;
-    if (!mounted) return;
-    setState(() => _editingSettingKey = null);
-    if (value.isEmpty) return;
-    await _run(() async {
-      final bool ok = await _archiveApi.saveSoul(key: key, value: value);
-      return MemoryCenterActionResult(ok: ok, error: ok ? "" : "没保存成功，再试一次");
-    });
-  }
-
-  Widget _addSettingRow(MobilePalette p) {
-    return InkWell(
-      onTap: _busy ? null : () => unawaited(_addSetting()),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Row(
-          children: <Widget>[
-            Icon(Icons.add_rounded, size: 16, color: p.textMuted),
-            const SizedBox(width: 6),
-            Text("新增一条相处设置", style: TextStyle(fontSize: 13, color: p.textMuted)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _addSetting() async {
-    final TextEditingController keyCtrl = TextEditingController();
-    final TextEditingController valCtrl = TextEditingController();
-    final bool? ok = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text("新增相处设置"),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            TextField(controller: keyCtrl, autofocus: true, decoration: const InputDecoration(labelText: "项目（如：称呼你 / 回复长短）")),
-            TextField(controller: valCtrl, decoration: const InputDecoration(labelText: "怎么相处（如：叫我老王 / 先给结论）")),
-          ],
-        ),
-        actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("取消")),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text("添加")),
-        ],
-      ),
-    );
-    final String key = keyCtrl.text.trim();
-    final String value = valCtrl.text.trim();
-    keyCtrl.dispose();
-    valCtrl.dispose();
-    if (ok != true || key.isEmpty || value.isEmpty) return;
-    await _run(() async {
-      final bool saved = await _archiveApi.saveSoul(key: key, value: value);
-      return MemoryCenterActionResult(ok: saved, error: saved ? "" : "没保存成功（名称或内容太长）");
-    });
-  }
-
-  // ── 公共小部件 ─────────────────────────────────────────────
-
-  Widget _section(
-    MobilePalette p, {
-    required String title,
-    required String subtitle,
-    required int count,
-    required List<Widget> children,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 22),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.only(left: 4, bottom: 2),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: <Widget>[
-                Text(
-                  title,
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, letterSpacing: 0.4, color: p.textSecondary),
-                ),
-                if (count > 0) ...<Widget>[
-                  const SizedBox(width: 6),
-                  Text("$count 条", style: TextStyle(fontSize: 11, color: p.textMuted)),
-                ],
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(left: 4, right: 4, bottom: 8),
-            child: Text(subtitle, style: TextStyle(fontSize: 11, height: 1.45, color: p.textMuted)),
-          ),
-          MobileGlassPanel(
-            radius: BorderRadius.circular(16),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 6, 8, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  for (int i = 0; i < children.length; i++) ...<Widget>[
-                    if (i > 0) Divider(height: 1, color: p.divider.withValues(alpha: 0.5)),
-                    children[i],
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _card(MobilePalette p, {required Widget child}) {
-    return MobileGlassPanel(
-      radius: BorderRadius.circular(16),
-      child: Padding(padding: const EdgeInsets.fromLTRB(14, 12, 10, 12), child: child),
-    );
-  }
-
-  Widget _emptyHint(MobilePalette p, String text) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Text(text, style: TextStyle(fontSize: 12.5, height: 1.45, color: p.textMuted)),
-      );
-
-  Widget _smallAction(MobilePalette p, {required String label, VoidCallback? onTap}) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: p.textMuted.withValues(alpha: 0.08),
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: Text(label, style: TextStyle(fontSize: 12, color: p.textPrimary)),
       ),
     );
   }

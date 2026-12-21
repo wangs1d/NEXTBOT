@@ -368,6 +368,9 @@ void main() {
     ApiConfig.runtimeUserId = "user@test.local";
     final _EmptyHistoryStore store = _EmptyHistoryStore();
     await store.savePreference("chat_wal_after_seq:user@test.local", 12);
+    // 本用例验证「游标同步自愈」而非升级迁移：标记历史 ID 统一自愈已完成，
+    // 避免一次性全量对账把首次拉取改写成 afterSeq=0。
+    await store.savePreference("chat_history_heal_version", 2);
 
     final MobileChatController controller = MobileChatController(
       wsBaseUrl: "ws://127.0.0.1:${_wsServer!.port}",

@@ -13,6 +13,7 @@ import "mobile_logistics_data.dart";
 import "mobile_logistics_page.dart";
 import "mobile_page_cache.dart";
 import "mobile_subscriptions_page.dart";
+import "mobile_tab_top.dart";
 import "mobile_theme.dart";
 import "../core/services/nb_http.dart";
 import "../core/services/user_settings_store.dart";
@@ -102,6 +103,12 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
   /// 正在拉取：合并并发刷新（tab 切换、同步事件、空闲定时可能同时触发）。
   bool _fetching = false;
+
+  /// [_data] 归属的账号：换号后旧账号的数据/在途响应一律作废，防止串号展示。
+  String? _dataActor;
+
+  /// 拉取代次：换号时递增，旧代次的响应回来直接丢弃（含失败分支）。
+  int _fetchGeneration = 0;
 
   /// true = 有卡片正在被长按拖拽。轮播在拖拽期间暂停自动翻页，
   /// 松手恢复——既保证拖拽不被翻页打断，也让 FakeAsync 测试时序确定。
@@ -197,22 +204,46 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       _layoutSavedThisSession = false;
     }
     if (!_layoutSavedThisSession) unawaited(_loadLayout());
-    if (!_loading) unawaited(_load(silent: _data.isNotEmpty));
+    final bool switched = _dataActor != null && _dataActor != actor;
+    if (switched) {
+      // 身份切换：上一账号的页面数据与在途响应立刻作废，按新账号重新完整加载。
+      _resetForActorSwitch();
+    }
+    if (switched || !_loading) {
+      unawaited(_load(silent: !switched && _data.isNotEmpty));
+    }
   }
 
-  /// 磁盘缓存 key：上次成功响应体原样落盘（stale-while-revalidate 用）。
-  static String get _cacheKey => "dynamics_${ApiConfig.effectiveActorId}";
+  /// 账号切换时清空页面数据与在途请求归属（避免把旧账号内容带进新账号）。
+  void _resetForActorSwitch() {
+    _dataActor = null;
+    _data = const <String, dynamic>{};
+    _error = null;
+    _loading = true;
+    _fetchGeneration += 1;
+    _fetching = false;
+    if (mounted) setState(() {});
+  }
+
+  /// 磁盘缓存 key：按账号分桶，上次成功响应体原样落盘（stale-while-revalidate 用）。
+  static String _cacheKeyFor(String actor) => "dynamics_$actor";
 
   /// [silent]=true 时已有数据保持展示，成功换数据、失败不闪错误页。
   Future<void> _load({bool silent = false}) async {
+    final String actor = ApiConfig.effectiveActorId;
+    // 身份已变（登录晚于首帧、切账号等）：旧账号数据立即清掉，绝不残留展示。
+    if (_dataActor != null && _dataActor != actor) {
+      _resetForActorSwitch();
+    }
     if (!silent && _data.isEmpty) {
       if (_error == null) {
         final Map<String, dynamic>? cached =
-            await MobilePageCache.instance.read(_cacheKey);
-        if (!mounted) return;
+            await MobilePageCache.instance.read(_cacheKeyFor(actor));
+        if (!mounted || actor != ApiConfig.effectiveActorId) return;
         if (cached != null) {
           setState(() {
             _data = cached;
+            _dataActor = actor;
             _loading = false;
             _reconcileLayout();
           });
@@ -231,9 +262,11 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   Future<void> _fetch({required bool silent}) async {
     if (_fetching) return;
     _fetching = true;
+    final int gen = ++_fetchGeneration;
+    final String actor = ApiConfig.effectiveActorId;
     try {
       final Uri uri = Uri.parse(
-          "${ApiConfig.httpBase}/api/dynamics?userId=${Uri.encodeQueryComponent(ApiConfig.effectiveActorId)}");
+          "${ApiConfig.httpBase}/api/dynamics?userId=${Uri.encodeQueryComponent(actor)}");
       final http.Response res = await (widget.client ?? NbClient())
           .get(uri)
           .timeout(const Duration(seconds: 20));
@@ -245,16 +278,23 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       if (body["ok"] != true) {
         throw Exception(body["error"]?.toString() ?? "未知错误");
       }
-      MobilePageCache.instance.write(_cacheKey, body);
+      // 身份在请求期间变了：响应归属旧账号，丢弃不写缓存也不上屏。
+      if (actor != ApiConfig.effectiveActorId || gen != _fetchGeneration) return;
+      MobilePageCache.instance.write(_cacheKeyFor(actor), body);
       if (!mounted) return;
       setState(() {
         _data = body;
+        _dataActor = actor;
         _loading = false;
         _error = null;
         _reconcileLayout();
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted ||
+          actor != ApiConfig.effectiveActorId ||
+          gen != _fetchGeneration) {
+        return;
+      }
       // 静默刷新失败：已有数据保持展示（不闪错误页）；无数据才落到错误态。
       if (silent && _data.isNotEmpty) return;
       setState(() {
@@ -262,7 +302,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         _loading = false;
       });
     } finally {
-      _fetching = false;
+      if (gen == _fetchGeneration) _fetching = false;
     }
   }
 
@@ -292,7 +332,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   Future<void> _loadLayout() async {
     final String actor = ApiConfig.effectiveActorId;
     final _DynamicsLayout layout = await _DynamicsLayoutStore.load(actor);
-    if (!mounted) return;
+    if (!mounted || actor != ApiConfig.effectiveActorId) return;
     // 加载在途时用户已拖过（磁盘是旧值）：不覆盖用户刚做的操作。
     if (_layoutSavedThisSession) return;
     _layoutActor = actor;
@@ -711,15 +751,19 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       onPointerDown: (_) => _scheduleIdleRefresh(),
       child: Scaffold(
         backgroundColor: p.background,
-        appBar: _GlassAppBar(title: "动态"),
-        body: _loading
-            ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-            : _error != null
-                ? _buildError(p)
-                : RefreshIndicator(
-                    onRefresh: () => _load(silent: true),
-                    child: _buildBody(p),
-                  ),
+        // 2026-12-20 顶部与主界面对齐：去掉「动态」玻璃 AppBar，页面从物理
+        // 屏幕顶端铺满；悬浮顶栏（菜单 + 数字人头像/名字胶囊）由主壳统一
+        // 叠加（MobileTabTopBar）。这里只给可滚动内容包上同款顶部渐隐。
+        body: MobileTabFade(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+              : _error != null
+                  ? _buildError(p)
+                  : RefreshIndicator(
+                      onRefresh: () => _load(silent: true),
+                      child: _buildBody(p),
+                    ),
+        ),
       ),
     );
   }
@@ -751,7 +795,15 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     final List<_TopStory> stories = _topStories();
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.only(top: 10, bottom: 24),
+      // 顶部留白 = 状态栏 + 悬浮顶栏（128）+ 12 + 原有 10：默认内容起点在
+      // 头像/名字胶囊下方一点；向上滚动穿过顶栏下方由 MobileTabFade 渐隐。
+      padding: EdgeInsets.only(
+        top: MediaQuery.paddingOf(context).top +
+            kMobileTopBarHeight +
+            kMobileTopContentGap +
+            10,
+        bottom: 24,
+      ),
       children: <Widget>[
         _buildTopStories(p, stories),
         const SizedBox(height: 6),

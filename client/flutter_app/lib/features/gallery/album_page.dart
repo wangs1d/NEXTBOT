@@ -9,6 +9,7 @@ import "../chat/media_disk_cache.dart";
 import "album_bursts_page.dart";
 import "album_cleanup_page.dart";
 import "album_sources.dart";
+import "device_album_cache.dart";
 import "grading_sheet.dart";
 import "recrop_sheet.dart";
 
@@ -486,6 +487,63 @@ String _formatTakenAt(DateTime time) {
   return "${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}";
 }
 
+// ── 大图预览 LRU（流畅度，2026-12-20） ──────────────────────────────────
+// 查看器当前页 + 相邻页的 2048px 预览字节缓存（按 item.id）。作用：
+// 1. 相邻预取：翻页前邻图已从平台通道取回，左右滑过去直接出图不转圈；
+// 2. 回翻/从大图进调色重裁：同一张不再重复向系统相册要一次全尺寸预览。
+const int _albumPreviewCacheCap = 6;
+final Map<String, Future<Uint8List?>> _albumPreviewFutures =
+    <String, Future<Uint8List?>>{};
+final List<String> _albumPreviewOrder = <String>[];
+
+Future<Uint8List?> _loadAlbumPreview(AlbumItem item) {
+  final Future<Uint8List?>? running = _albumPreviewFutures[item.id];
+  if (running != null) return running;
+  final Future<Uint8List?>? fetch = item.fullBytes?.call();
+  if (fetch == null) return Future<Uint8List?>.value(null);
+  final Future<Uint8List?> fut = fetch.then<Uint8List?>(
+    (Uint8List? bytes) {
+      if (bytes == null) _albumPreviewFutures.remove(item.id);
+      return bytes;
+    },
+    onError: (Object e, StackTrace s) {
+      _albumPreviewFutures.remove(item.id);
+      return null;
+    },
+  );
+  _albumPreviewFutures[item.id] = fut;
+  _albumPreviewOrder.remove(item.id);
+  _albumPreviewOrder.add(item.id);
+  while (_albumPreviewOrder.length > _albumPreviewCacheCap) {
+    final String oldest = _albumPreviewOrder.removeAt(0);
+    _albumPreviewFutures.remove(oldest);
+  }
+  return fut;
+}
+
+/// 打开相册大图查看器（左右滑切换、双指缩放、删除进系统回收站）。
+/// 与相册页共用同一实现；资料库「图库」chip 等入口直接复用，不再另造查看器。
+/// [items] 传入可写列表：查看器删除后会从该列表移除元素，调用方在
+/// [onDeleted] 里同步自己的状态即可。
+Future<void> showAlbumViewer(
+  BuildContext context, {
+  required AlbumSource source,
+  required List<AlbumItem> items,
+  int initialIndex = 0,
+  ValueChanged<AlbumItem>? onDeleted,
+}) {
+  return Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(
+      builder: (_) => _AlbumViewer(
+        source: source,
+        items: items,
+        initialIndex: initialIndex,
+        onDeleted: onDeleted ?? (AlbumItem _) {},
+      ),
+    ),
+  );
+}
+
 /// 全屏看图：左右滑动切换、双指缩放；手机相册来源支持删除（系统回收站）。
 class _AlbumViewer extends StatefulWidget {
   const _AlbumViewer({
@@ -521,7 +579,34 @@ class _AlbumViewerState extends State<_AlbumViewer> {
   Future<Uint8List?> _currentBytes() async {
     final AlbumItem? item = _current;
     if (item?.fullBytes == null) return null;
-    return item!.fullBytes!();
+    return _loadAlbumPreview(item!);
+  }
+
+  /// 相邻页预取：先等当前页的 2048px 预览回来（不和当前图抢平台通道），
+/// 再后台取左右各一张放进预览 LRU；用户滑过去时直接命中，不再转圈。
+  void _scheduleNeighborPrefetch() {
+    final int baseIndex = _index;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final AlbumItem? cur = baseIndex >= 0 && baseIndex < widget.items.length
+          ? widget.items[baseIndex]
+          : null;
+      if (cur?.fullBytes != null) {
+        try {
+          await _loadAlbumPreview(cur!);
+        } catch (_) {
+          // 当前页失败不影响邻图预取。
+        }
+      }
+      if (!mounted || _index != baseIndex) return;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      if (!mounted || _index != baseIndex) return;
+      for (final int i in <int>[baseIndex - 1, baseIndex + 1]) {
+        if (i < 0 || i >= widget.items.length) continue;
+        final AlbumItem item = widget.items[i];
+        if (item.fullBytes != null) unawaited(_loadAlbumPreview(item));
+      }
+    });
   }
 
   Future<void> _openRecrop() async {
@@ -570,6 +655,7 @@ class _AlbumViewerState extends State<_AlbumViewer> {
     super.initState();
     _index = widget.initialIndex;
     _controller = PageController(initialPage: _index);
+    _scheduleNeighborPrefetch();
   }
 
   @override
@@ -640,153 +726,215 @@ class _AlbumViewerState extends State<_AlbumViewer> {
     }
   }
 
+  /// 底部工具条的单个动作（主流相册样式：图标在上、小字在下）。
+  Widget _actionButton({
+    required IconData icon,
+    required String label,
+    required VoidCallback? onTap,
+    Color color = Colors.white,
+  }) {
+    final bool disabled = onTap == null;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              icon,
+              size: 23,
+              color: color.withValues(alpha: disabled ? 0.35 : 1),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: color.withValues(alpha: disabled ? 0.35 : 0.86),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final AlbumItem? current = widget.items.isEmpty
         ? null
         : widget.items[_index.clamp(0, widget.items.length - 1).toInt()];
     final DateTime? takenAt = current?.takenAt;
+    final bool hasTools = current?.fullBytes != null;
     return Scaffold(
       backgroundColor: Colors.black,
-      body: Stack(
+      // 2026-12-20 布局调整（对齐主流相册）：
+      // - 顶部只留返回 + 页码，不再把重新构图/调色/删除挤在右上角；
+      // - 操作按钮放到底部图片下方（图标 + 文字），删除标红；
+      // - 图片区只占底部工具条以上的空间（Column + Expanded），画面重心整体
+      //   上移，不再被底部信息压在画面里。
+      body: Column(
         children: <Widget>[
-          if (widget.items.isEmpty)
-            const Center(
-              child: Text("没有照片", style: TextStyle(color: Colors.white54)),
-            )
-          else
-            PageView.builder(
-              controller: _controller,
-              // 放大后禁用翻页，把横向拖动手势留给图片平移。
-              physics: _zoomed
-                  ? const NeverScrollableScrollPhysics()
-                  : const PageScrollPhysics(),
-              itemCount: widget.items.length,
-              onPageChanged: (int index) => setState(() {
-                _index = index;
-                _zoomed = false;
-              }),
-              itemBuilder: (BuildContext context, int index) {
-                final AlbumItem item = widget.items[index];
-                return _ZoomablePhoto(
-                  key: ValueKey<String>(item.id),
-                  item: item,
-                  onZoomChanged: (bool zoomed) {
-                    if (!mounted || _zoomed == zoomed) return;
-                    setState(() => _zoomed = zoomed);
-                  },
-                );
-              },
-            ),
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            child: Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: <Color>[Color(0x99000000), Color(0x00000000)],
-                ),
-              ),
-              child: SafeArea(
-                bottom: false,
-                child: SizedBox(
-                  height: 48,
-                  child: Row(
-                    children: <Widget>[
-                      IconButton(
-                        onPressed: () => Navigator.of(context).maybePop(),
-                        icon: const Icon(
-                          Icons.arrow_back_ios_new_rounded,
-                          color: Colors.white,
-                          size: 20,
+          Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                if (widget.items.isEmpty)
+                  const Center(
+                    child: Text("没有照片",
+                        style: TextStyle(color: Colors.white54)),
+                  )
+                else
+                  PageView.builder(
+                    controller: _controller,
+                    // 放大后禁用翻页，把横向拖动手势留给图片平移。
+                    physics: _zoomed
+                        ? const NeverScrollableScrollPhysics()
+                        : const PageScrollPhysics(),
+                    itemCount: widget.items.length,
+                    onPageChanged: (int index) {
+                      setState(() {
+                        _index = index;
+                        _zoomed = false;
+                      });
+                      _scheduleNeighborPrefetch();
+                    },
+                    itemBuilder: (BuildContext context, int index) {
+                      final AlbumItem item = widget.items[index];
+                      return _ZoomablePhoto(
+                        key: ValueKey<String>(item.id),
+                        item: item,
+                        onZoomChanged: (bool zoomed) {
+                          if (!mounted || _zoomed == zoomed) return;
+                          setState(() => _zoomed = zoomed);
+                        },
+                      );
+                    },
+                  ),
+                // 顶部渐变：返回 + 页码（右侧占位与返回等宽，页码真正居中）。
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: <Color>[Color(0x99000000), Color(0x00000000)],
+                      ),
+                    ),
+                    child: SafeArea(
+                      bottom: false,
+                      child: SizedBox(
+                        height: 48,
+                        child: Row(
+                          children: <Widget>[
+                            IconButton(
+                              onPressed: () => Navigator.of(context).maybePop(),
+                              icon: const Icon(
+                                Icons.arrow_back_ios_new_rounded,
+                                color: Colors.white,
+                                size: 20,
+                              ),
+                            ),
+                            Expanded(
+                              child: Text(
+                                "${_index + 1} / ${widget.items.length}",
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 48),
+                          ],
                         ),
                       ),
-                      Expanded(
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          // 底部：拍摄时间 + 操作按钮（图片下方，独立黑底条不遮图）。
+          Container(
+            color: Colors.black,
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 8, bottom: 6),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (takenAt != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
                         child: Text(
-                          "${_index + 1} / ${widget.items.length}",
+                          _formatTakenAt(takenAt),
                           textAlign: TextAlign.center,
                           style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
+                            color: Colors.white60,
+                            fontSize: 12,
                           ),
                         ),
                       ),
-                      if (current?.fullBytes != null) ...<Widget>[
-                        IconButton(
-                          tooltip: "重新构图",
-                          onPressed: _editing ? null : _openRecrop,
-                          icon: const Icon(
-                            Icons.crop_rounded,
-                            color: Colors.white,
-                            size: 21,
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: "七轴调色",
-                          onPressed: _editing ? null : _openGrading,
-                          icon: const Icon(
-                            Icons.tune_rounded,
-                            color: Colors.white,
-                            size: 21,
-                          ),
-                        ),
-                      ],
-                      if (widget.source.canDelete)
-                        _deleting
-                            ? const Padding(
-                                padding: EdgeInsets.all(12),
-                                child: SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
+                    // 操作按钮收拢进一枚横向长胶囊（深色玻璃底 + 细描边），居中放在
+                    // 图片下方；拍摄时间在胶囊上方一行。
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: <Widget>[
+                        if (hasTools || widget.source.canDelete)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1C1C1E),
+                              borderRadius: BorderRadius.circular(36),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.08),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                if (hasTools) ...<Widget>[
+                                  _actionButton(
+                                    icon: Icons.crop_rounded,
+                                    label: "重新构图",
+                                    onTap: _editing ? null : _openRecrop,
                                   ),
-                                ),
-                              )
-                            : IconButton(
-                                onPressed: _deleteCurrent,
-                                icon: const Icon(
-                                  Icons.delete_outline_rounded,
-                                  color: Colors.white,
-                                  size: 22,
-                                ),
-                              )
-                      else
-                        const SizedBox(width: 48),
-                    ],
-                  ),
+                                  _actionButton(
+                                    icon: Icons.tune_rounded,
+                                    label: "调色",
+                                    onTap: _editing ? null : _openGrading,
+                                  ),
+                                ],
+                                if (widget.source.canDelete)
+                                  _actionButton(
+                                    icon: Icons.delete_outline_rounded,
+                                    label: _deleting ? "删除中…" : "删除",
+                                    color: const Color(0xFFFF5A5F),
+                                    onTap: (_deleting || _editing)
+                                        ? null
+                                        : _deleteCurrent,
+                                  ),
+                              ],
+                            ),
+                          )
+                        else
+                          const SizedBox(height: 44),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
-          if (takenAt != null)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: Container(
-                padding: const EdgeInsets.only(top: 24, bottom: 8),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.bottomCenter,
-                    end: Alignment.topCenter,
-                    colors: <Color>[Color(0x99000000), Color(0x00000000)],
-                  ),
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Text(
-                    _formatTakenAt(takenAt),
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                ),
-              ),
-            ),
         ],
       ),
     );
@@ -852,17 +1000,29 @@ class _FullPhoto extends StatefulWidget {
 class _FullPhotoState extends State<_FullPhoto> {
   Future<Uint8List?>? _future;
 
+  /// 相册网格已解码在内存里的 340px 缩略图：作为大图就绪前的占位，
+  /// 点开瞬间先看到照片本身（低清）而不是转圈，2048px 回来后原地换高清。
+  Uint8List? _placeholder;
+
   @override
   void initState() {
     super.initState();
-    _future = widget.item.fullBytes?.call();
+    _placeholder = DeviceAlbumCache.instance
+        .peek(widget.item.id, size: DeviceAlbumCache.gridThumbSize);
+    _future = widget.item.fullBytes == null
+        ? null
+        : _loadAlbumPreview(widget.item);
   }
 
   @override
   void didUpdateWidget(covariant _FullPhoto oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.item.id != widget.item.id) {
-      _future = widget.item.fullBytes?.call();
+      _placeholder = DeviceAlbumCache.instance
+          .peek(widget.item.id, size: DeviceAlbumCache.gridThumbSize);
+      _future = widget.item.fullBytes == null
+          ? null
+          : _loadAlbumPreview(widget.item);
     }
   }
 
@@ -875,11 +1035,21 @@ class _FullPhotoState extends State<_FullPhoto> {
         builder: (BuildContext context, AsyncSnapshot<Uint8List?> snapshot) {
           final Uint8List? bytes = snapshot.data;
           if (bytes != null) {
-            return Image.memory(bytes, fit: BoxFit.contain, gaplessPlayback: true);
+            return Image.memory(bytes,
+                fit: BoxFit.contain, gaplessPlayback: true);
           }
           if (snapshot.hasError ||
               snapshot.connectionState == ConnectionState.done) {
             return _broken();
+          }
+          final Uint8List? placeholder = _placeholder;
+          if (placeholder != null) {
+            return Image.memory(
+              placeholder,
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+              filterQuality: FilterQuality.low,
+            );
           }
           return _spinner();
         },

@@ -29,9 +29,18 @@ export type MediaTurnInfo = {
   turnId?: string;
   /** 用户请求原文片段（≤40 字），资料库卡片标题 */
   title?: string;
+  /** 图片来源：camera（手机直拍）/ gallery（相册或文件选择）/ generated / search（缺省按 generated） */
+  source?: string;
 };
 
-type MediaSessionEntry = { sessionId: string; at: string; hidden?: boolean; turnId?: string; title?: string };
+type MediaSessionEntry = {
+  sessionId: string;
+  at: string;
+  hidden?: boolean;
+  turnId?: string;
+  title?: string;
+  source?: string;
+};
 type LibraryMetaFile = {
   images?: Record<string, MediaSessionEntry>;
   files?: Record<string, MediaSessionEntry>;
@@ -80,12 +89,14 @@ export function recordMediaSession(
   if (!sid && !hidden) return;
   const turnId = turn?.turnId?.trim();
   const title = turn?.title?.trim();
+  const source = turn?.source?.trim();
   setEntry(actorId, kind, name, {
     sessionId: sid ?? "",
     at: new Date().toISOString(),
     ...(hidden ? { hidden: true } : {}),
     ...(turnId ? { turnId } : {}),
     ...(title ? { title } : {}),
+    ...(source ? { source } : {}),
   });
 }
 
@@ -113,6 +124,7 @@ export function setMediaHidden(
     at: prev?.at ?? new Date().toISOString(),
     ...(prev?.turnId ? { turnId: prev.turnId } : {}),
     ...(prev?.title ? { title: prev.title } : {}),
+    ...(prev?.source ? { source: prev.source } : {}),
     ...(hidden ? { hidden: true } : {}),
   });
 }

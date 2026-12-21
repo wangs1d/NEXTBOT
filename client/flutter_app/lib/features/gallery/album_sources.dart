@@ -61,6 +61,7 @@ class AlbumSourcePage {
 class AlbumItem {
   const AlbumItem({
     required this.id,
+    this.title = "",
     this.takenAt,
     this.thumbBytes,
     this.thumbUrl,
@@ -69,6 +70,9 @@ class AlbumItem {
   });
 
   final String id;
+
+  /// 文件名（设备相册资源 title，如 IMG_1234.jpg；搜索与无障碍用）。
+  final String title;
   final DateTime? takenAt;
 
   final Future<Uint8List?> Function()? thumbBytes;
@@ -76,6 +80,36 @@ class AlbumItem {
 
   final Future<Uint8List?> Function()? fullBytes;
   final String? fullUrl;
+}
+
+/// 设备相册资源 → 相册网格项（[DeviceAlbumSource.load] 与资料库「图库」首屏
+/// 秒显共用同一构造口径，避免两处字段漂移）。
+AlbumItem albumItemFromAsset(AssetEntity a) {
+  return AlbumItem(
+    id: a.id,
+    title: a.title ?? "",
+    takenAt: a.createDateTime,
+    thumbBytes: () => DeviceAlbumCache.instance.thumbFor(a),
+    // 查看器按屏幕尺寸取 2048 预览：12MP 原图整张解码会占几十 MB，
+    // 放大 4 倍也看不出差别。需要原图时仍可按 id 从系统相册取。
+    fullBytes: () => a.thumbnailDataWithSize(
+      const ThumbnailSize(
+        DeviceAlbumCache.previewSize,
+        DeviceAlbumCache.previewSize,
+      ),
+      quality: DeviceAlbumCache.previewQuality,
+    ),
+  );
+}
+
+/// 同步读取附件面板 / 启动预热灌好的设备相册首页（[start, end) → AlbumItem）。
+/// 未预热或非手机平台返回空列表；资料库「图库」用它同步铺首屏，不等平台通道。
+List<AlbumItem> cachedDeviceAlbumItems({int start = 0, int end = 60}) {
+  if (!(Platform.isAndroid || Platform.isIOS)) return const <AlbumItem>[];
+  return <AlbumItem>[
+    for (final AssetEntity a in DeviceAlbumCache.instance.cachedRange(start, end))
+      albumItemFromAsset(a),
+  ];
 }
 
 /// 手机端只保留本地相册（云端图库已从手机相册页移除）；
@@ -121,21 +155,7 @@ class DeviceAlbumSource extends AlbumSource {
     unawaited(DeviceAlbumCache.instance.warm(assets));
     return AlbumSourcePage(
       items: <AlbumItem>[
-        for (final AssetEntity a in assets)
-          AlbumItem(
-            id: a.id,
-            takenAt: a.createDateTime,
-            thumbBytes: () => DeviceAlbumCache.instance.thumbFor(a),
-            // 查看器按屏幕尺寸取 2048 预览：12MP 原图整张解码会占几十 MB，
-            // 放大 4 倍也看不出差别。需要原图时仍可按 id 从系统相册取。
-            fullBytes: () => a.thumbnailDataWithSize(
-              const ThumbnailSize(
-                DeviceAlbumCache.previewSize,
-                DeviceAlbumCache.previewSize,
-              ),
-              quality: DeviceAlbumCache.previewQuality,
-            ),
-          ),
+        for (final AssetEntity a in assets) albumItemFromAsset(a),
       ],
       nextPageToken:
           assets.length < _pageSize ? null : (start + _pageSize).toString(),

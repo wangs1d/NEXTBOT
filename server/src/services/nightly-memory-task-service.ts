@@ -27,6 +27,7 @@ import { UserFactStore } from "./user-fact-store.js";
 import { mkdir } from "node:fs/promises";
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { getHeapStatistics } from "node:v8";
 
 import { writeJsonAtomic } from "../storage/atomic-json.js";
 import { isEvalActorId } from "../agentic-memory/eval-actor-purge.js";
@@ -110,6 +111,24 @@ const DEFAULT_CONFIG: NightModeConfig = {
   timezone: "Asia/Shanghai",
   consolidationBatchSize: 50,
 };
+
+/**
+ * 单 actor 每晚夜间任务最多尝试次数（2026-12-21 崩溃循环加固）。
+ * 尝试计数在任务开始前落盘：即便任务把进程打崩（如原生 OOM 无法 catch），
+ * 重启后也不会无限重跑同一毒丸 actor，达到上限当日隔离跳过。
+ */
+const MAX_ACTOR_ATTEMPTS_PER_DAY = 3;
+/** 失败重试退避：5min 起步指数增长，封顶 6 小时 */
+const ACTOR_RETRY_BASE_MS = 5 * 60_000;
+const ACTOR_RETRY_MAX_MS = 6 * 3600_000;
+
+type ActorAttemptState = { day: string; attempts: number; nextRetryAt: number };
+
+/** 夜间任务内存预算闸：堆使用率超过阈值时跳过最重的睡眠巩固阶段，避免打穿 V8 堆 */
+function nightlyHeapGuardRatio(): number {
+  const raw = Number.parseFloat(process.env.NIGHTLY_HEAP_GUARD_RATIO ?? "");
+  return Number.isFinite(raw) && raw > 0 && raw < 1 ? raw : 0.78;
+}
 
 /**
  * 固化噪音行过滤（P2-6）：U/A 闲聊/语气填充行不进入长期记忆，避免固化噪音污染召回。
@@ -513,6 +532,8 @@ export class NightlyMemoryTaskService {
    * 每个 actor 独立补跑自己的当日 journal。
    */
   private lastProcessedDayByActor = new Map<string, string>();
+  /** per-actor 失败/尝试账本（崩溃安全：尝试前落盘，成功后清除） */
+  private actorAttempts = new Map<string, ActorAttemptState>();
   /**
    * 水位是否已从磁盘加载（2026-11-12 幂等加固）。
    * 原来只存内存：进程重启后同一晚会再跑一遍——实测 2026-10-21 15:02 与 16:01
@@ -899,9 +920,22 @@ export class NightlyMemoryTaskService {
     this.runStateLoaded = true;
     try {
       const raw = readFileSync(this.runStatePath(), "utf8");
-      const parsed = JSON.parse(raw) as { lastProcessedDay?: Record<string, string> };
+      const parsed = JSON.parse(raw) as {
+        lastProcessedDay?: Record<string, string>;
+        actorAttempts?: Record<string, ActorAttemptState>;
+      };
       for (const [actorId, day] of Object.entries(parsed.lastProcessedDay ?? {})) {
         if (typeof day === "string" && day) this.lastProcessedDayByActor.set(actorId, day);
+      }
+      for (const [actorId, state] of Object.entries(parsed.actorAttempts ?? {})) {
+        if (
+          state &&
+          typeof state.day === "string" &&
+          typeof state.attempts === "number" &&
+          typeof state.nextRetryAt === "number"
+        ) {
+          this.actorAttempts.set(actorId, state);
+        }
       }
     } catch {
       /* 首次运行/文件缺失：从空水位开始 */
@@ -915,7 +949,11 @@ export class NightlyMemoryTaskService {
       writeFileSync(
         path,
         JSON.stringify(
-          { version: 1, lastProcessedDay: Object.fromEntries(this.lastProcessedDayByActor) },
+          {
+            version: 2,
+            lastProcessedDay: Object.fromEntries(this.lastProcessedDayByActor),
+            actorAttempts: Object.fromEntries(this.actorAttempts),
+          },
           null,
           2,
         ),
@@ -926,55 +964,120 @@ export class NightlyMemoryTaskService {
     }
   }
 
+  /**
+   * actor 当晚是否仍可执行：已处理 / 处理中 / 达到尝试上限 / 处于退避冷却 一律跳过。
+   * 该判定同时被启动补跑与调度使用，保证毒丸 actor 不会引发崩溃-重启死循环。
+   */
+  private isActorRunnable(actorId: string, today: string, now = Date.now()): boolean {
+    if (!actorId || actorId === "system") return false;
+    if (this.actorsInFlight.has(actorId)) return false;
+    if (this.lastProcessedDayByActor.get(actorId) === today) return false;
+    const attempt = this.actorAttempts.get(actorId);
+    if (attempt && attempt.day === today) {
+      if (attempt.attempts >= MAX_ACTOR_ATTEMPTS_PER_DAY) return false;
+      if (now < attempt.nextRetryAt) return false;
+    }
+    return true;
+  }
+
+  /** 任务开始前落盘尝试计数（崩溃安全：进程被打崩也能留下证据并最终隔离） */
+  private beginActorAttempt(actorId: string, today: string): number {
+    const prev = this.actorAttempts.get(actorId);
+    const attempts = prev && prev.day === today ? prev.attempts + 1 : 1;
+    this.actorAttempts.set(actorId, { day: today, attempts, nextRetryAt: 0 });
+    this.persistRunState();
+    return attempts;
+  }
+
+  private failActorAttempt(actorId: string, today: string, error: unknown): void {
+    const prev = this.actorAttempts.get(actorId);
+    const attempts = prev && prev.day === today ? prev.attempts : 1;
+    const backoffMs = Math.min(ACTOR_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1), ACTOR_RETRY_MAX_MS);
+    this.actorAttempts.set(actorId, { day: today, attempts, nextRetryAt: Date.now() + backoffMs });
+    this.persistRunState();
+    const quarantined = attempts >= MAX_ACTOR_ATTEMPTS_PER_DAY;
+    console.error(
+      `[NightlyMemory] actor=${actorId} 夜间任务失败（第 ${attempts}/${MAX_ACTOR_ATTEMPTS_PER_DAY} 次` +
+        (quarantined ? "，今晚已隔离跳过" : `，${Math.round(backoffMs / 60_000)} 分钟后重试`) +
+        `）:`,
+      error,
+    );
+  }
+
   private async runNightTasks(actorIds?: string[]): Promise<void> {
     this.loadRunState();
     const today = this.getTodayKey();
-    const candidates = (actorIds ?? this.getAllActorIds()).filter(
-      (id) => this.lastProcessedDayByActor.get(id) !== today && !this.actorsInFlight.has(id),
+    const now = Date.now();
+    const candidates = [...new Set(actorIds ?? this.getAllActorIds())].filter((id) =>
+      this.isActorRunnable(id, today, now),
     );
     if (candidates.length === 0) return;
 
-    // 先占位避免并发重入；失败时回滚，允许下一次补跑
-    for (const id of candidates) this.actorsInFlight.add(id);
-    this.lastJournalFixation = null;
-    this.lastCompileMetrics = { appliedOps: 0, duplicatedOps: 0, replayedRuns: 0 };
-
     console.log(`[NightlyMemory] Running night tasks for ${candidates.join(",")} (${today})`);
 
-    try {
-      // 巩固管线（episodic → semantic）：journal 固化前先把日志批处理成稳定事实
-      // （写入结构化槽位，latest-wins 归并）。夜间常规只有这一次 LLM 调用；
-      // 无 LLM 时退化为 journal fact/prefer/commit 标签行的确定性落库（M1-④）。
-      await this.extractFactsFromJournals(candidates);
-      await this.consolidateUserProfiles(candidates);
-      await this.runSoulReflectionIfDue(candidates);
-      // 顺序修复（M1-②）：摘要巩固读 journal 必须在 journal 删除之前。
-      await this.consolidateSummaries(candidates);
-      await this.consolidateDailyJournals(candidates);
-      await this.runDreamPhase(candidates);
-      await this.migrateLegacyTailFacts(candidates);
-      // M3：提交后不变量自检（同 kind+subject 不得双 active / active 必须有非空证据值）。
-      await this.auditFactStoreInvariants(candidates);
-      await this.cleanupOldStorage();
-      for (const id of candidates) {
-        this.lastProcessedDayByActor.set(id, today);
-        this.actorsInFlight.delete(id);
+    // 逐 actor 执行与隔离：一个账号失败/崩溃不会拖垮其他账号，也不会导致
+    // 整批水位不推进、每次重启重复踩雷。每个 actor 独立水位、独立尝试计数。
+    let succeeded = 0;
+    let failed = 0;
+    for (const actorId of candidates) {
+      if (!this.isActorRunnable(actorId, today)) continue;
+      this.beginActorAttempt(actorId, today);
+      this.actorsInFlight.add(actorId);
+      try {
+        await this.runNightTasksForActor(actorId);
+        this.lastProcessedDayByActor.set(actorId, today);
+        this.actorAttempts.delete(actorId);
+        this.actorsInFlight.delete(actorId);
+        this.persistRunState();
+        succeeded += 1;
+      } catch (err) {
+        this.actorsInFlight.delete(actorId);
+        this.failActorAttempt(actorId, today, err);
+        failed += 1;
       }
-      this.persistRunState();
-      console.log("[NightlyMemory] All night tasks completed successfully");
-    } catch (err) {
-      for (const id of candidates) this.actorsInFlight.delete(id);
-      console.error("[NightlyMemory] Night tasks error:", err);
     }
+    // 全局存量清理与账号无关，整轮成功后跑一次即可（失败不影响任务结果）
+    try {
+      await this.cleanupOldStorage();
+    } catch (err) {
+      console.warn("[NightlyMemory] 存量清理失败（忽略）:", err);
+    }
+    if (failed === 0) {
+      console.log("[NightlyMemory] All night tasks completed successfully");
+    } else {
+      console.warn(
+        `[NightlyMemory] Night tasks finished with failures: ok=${succeeded} failed=${failed}`,
+      );
+    }
+  }
+
+  /** 单个 actor 的完整夜间管线（所有阶段只传 [actorId]，不接触其他账号数据） */
+  private async runNightTasksForActor(actorId: string): Promise<void> {
+    const ids = [actorId];
+    this.lastJournalFixation = null;
+    this.lastExtractionMetrics = null;
+    this.lastCompileMetrics = { appliedOps: 0, duplicatedOps: 0, replayedRuns: 0 };
+    // 巩固管线（episodic → semantic）：journal 固化前先把日志批处理成稳定事实
+    // （写入结构化槽位，latest-wins 归并）。夜间常规只有这一次 LLM 调用；
+    // 无 LLM 时退化为 journal fact/prefer/commit 标签行的确定性落库（M1-④）。
+    await this.extractFactsFromJournals(ids);
+    await this.consolidateUserProfiles(ids);
+    await this.runSoulReflectionIfDue(ids);
+    // 顺序修复（M1-②）：摘要巩固读 journal 必须在 journal 删除之前。
+    await this.consolidateSummaries(ids);
+    await this.consolidateDailyJournals(ids);
+    await this.runDreamPhase(ids);
+    await this.migrateLegacyTailFacts(ids);
+    // M3：提交后不变量自检（同 kind+subject 不得双 active / active 必须有非空证据值）。
+    await this.auditFactStoreInvariants(ids);
   }
 
   /** 是否存在今天尚未处理的 actor（昼夜切换兜底 / 调度判定用） */
   private hasDueActors(): boolean {
     this.loadRunState();
     const today = this.getTodayKey();
-    return this.getAllActorIds().some(
-      (id) => this.lastProcessedDayByActor.get(id) !== today && !this.actorsInFlight.has(id),
-    );
+    const now = Date.now();
+    return this.getAllActorIds().some((id) => this.isActorRunnable(id, today, now));
   }
 
   /**
@@ -1339,8 +1442,9 @@ export class NightlyMemoryTaskService {
     questionsClosed: number;
     decay: { scanned: number; decayed: number; pruned: number };
   }> {
-    const questionsClosed = getShortTermMemoryGatewayService()?.closePendingQuestions() ?? 0;
     const targets = actorIds ?? this.getAllActorIds();
+    // 按目标账号收口悬空问句：禁止一次夜间巩固把其他用户的会话状态一并清掉
+    const questionsClosed = getShortTermMemoryGatewayService()?.closePendingQuestions(targets) ?? 0;
 
     const digest = getDailyDigestService();
     let recaps = 0;
@@ -2062,6 +2166,19 @@ export class NightlyMemoryTaskService {
     );
     if (targets.length === 0) return pipeline;
 
+    // 内存预算闸（2026-12-21 事故加固）：最重的睡眠巩固阶段前检查 V8 堆水位，
+    // 超阈值直接跳过并告警，避免在主服务进程里打穿堆上限导致整站重启。
+    const heap = getHeapStatistics();
+    const heapRatio = process.memoryUsage().heapUsed / Math.max(heap.heap_size_limit, 1);
+    const guardRatio = nightlyHeapGuardRatio();
+    if (heapRatio > guardRatio) {
+      console.warn(
+        `[NightlyMemory] 内存水位 ${(heapRatio * 100).toFixed(1)}% 超过阈值 ${(guardRatio * 100).toFixed(0)}%，` +
+          `跳过本轮睡眠巩固（actors=${targets.length}），避免打穿 V8 堆`,
+      );
+      return pipeline;
+    }
+
     console.log(
       `[NightlyMemory] Sleep agent phase: cleanup -> merge -> reinforce -> weaken for ${targets.length} actors`,
     );
@@ -2179,18 +2296,20 @@ export class NightlyMemoryTaskService {
   private getAllActorIds(): string[] {
     const actorIds = new Set<string>();
     for (const actorId of this.memorySync?.listSessionIds?.() ?? []) {
-      if (actorId && actorId !== "system") actorIds.add(actorId);
+      if (actorId && actorId !== "system" && !isEvalActorId(actorId)) actorIds.add(actorId);
     }
     // journal 目录兜底：digest 依赖移除后，用当日/历史 journal 目录补充 actor 列表
     for (const actorId of getDailyJournalService()?.listActorIds?.() ?? []) {
-      if (actorId) actorIds.add(actorId);
+      if (actorId && actorId !== "system" && !isEvalActorId(actorId)) actorIds.add(actorId);
     }
     // turn-wal 兜底（2026-12-01）：画像抽取的唯一输入源就是 turn-wal，而上面两个
     // 枚举源都可能漏掉「只在对话里出现、没有 journal/session 索引」的 actor
     // （实测 local_user 即此类）。只取近期有画像候选标记的 actor，避免把纯测试流
-    // 拉进夜间 LLM。
+    // 拉进夜间 LLM（同时统一剔除评测/测试身份，2026-12-21）。
     try {
-      for (const actorId of listWalActorIdsSync()) actorIds.add(actorId);
+      for (const actorId of listWalActorIdsSync()) {
+        if (actorId && actorId !== "system" && !isEvalActorId(actorId)) actorIds.add(actorId);
+      }
     } catch {
       /* WAL 不可读不阻塞其它枚举源 */
     }

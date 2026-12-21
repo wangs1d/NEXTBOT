@@ -33,6 +33,10 @@ export interface MemoryWriteSample {
   processingMs: number;
   /** 抽取器版本（按时段对比评估） */
   extractorRevision: string;
+  /** 第六阶段：有效置信度（可解释，0-1；缺省=旧样本） */
+  confidence?: number | null;
+  /** 第六阶段：策略裁决原因（如 low_confidence / 自动学习已暂停） */
+  reason?: string;
 }
 
 const MAX_SAMPLES = 2000;
@@ -93,6 +97,10 @@ interface LatencyStats {
   avg: number;
 }
 
+function round4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
 function latencyStats(values: number[]): LatencyStats {
   if (values.length === 0) return { p50: 0, p95: 0, max: 0, avg: 0 };
   const sorted = [...values].sort((a, b) => a - b);
@@ -129,6 +137,15 @@ export interface MemoryWriteMetricsSnapshot {
     correctionRate: number | null;
   };
   byKind: Record<string, { processed: number; committed: number; pending: number; rejected: number }>;
+  /** 第六阶段：有效置信度观测（低置信度转待确认是入口质量信号） */
+  confidence: {
+    samples: number;
+    avg: number | null;
+    min: number | null;
+    p50: number | null;
+    /** 因低置信度进入待确认的候选数 */
+    lowConfidencePending: number;
+  };
   /** 最近 20 条样本（已去标识） */
   recent: MemoryWriteSample[];
 }
@@ -162,6 +179,16 @@ export function memoryWriteMetricsSnapshot(): MemoryWriteMetricsSnapshot {
     else if (sample.outcome === "rejected") bucket.rejected += 1;
     else bucket.pending += 1;
   }
+  const confidenceValues = samples
+    .map((sample) => sample.confidence)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const confidenceSorted = [...confidenceValues].sort((a, b) => a - b);
+  const confidenceAvg = confidenceSorted.length > 0
+    ? round4(confidenceSorted.reduce((sum, value) => sum + value, 0) / confidenceSorted.length)
+    : null;
+  const confidenceP50 = confidenceSorted.length > 0
+    ? round4(confidenceSorted[Math.floor((confidenceSorted.length - 1) * 0.5)]!)
+    : null;
   const since = samples[0]?.at ?? null;
   const until = samples[samples.length - 1]?.at ?? null;
   return {
@@ -178,6 +205,13 @@ export function memoryWriteMetricsSnapshot(): MemoryWriteMetricsSnapshot {
       correctionRate: counts.committed > 0 ? counts.userCorrections / counts.committed : null,
     },
     byKind,
+    confidence: {
+      samples: confidenceValues.length,
+      avg: confidenceAvg,
+      min: confidenceSorted.length > 0 ? round4(confidenceSorted[0]!) : null,
+      p50: confidenceP50,
+      lowConfidencePending: samples.filter((sample) => sample.outcome === "pending_review" && sample.reason === "low_confidence").length,
+    },
     recent,
   };
 }

@@ -264,16 +264,16 @@ test("done：定稿与流式一致 → 原样沿用", () => {
   const out = composeDoneBubbles({
     streamed,
     finalText: "今天天气不错，出去走走吧。",
-    extraBubbleId: "a-bf",
+    extraBubbleId: "a-b2",
   });
   assert.deepEqual(out, streamed);
 });
 
 test("done：叙述段 + ai-search Markdown（不同源）→ 追加一个整泡承载文档，过程话保留", () => {
   const out = composeDoneBubbles({
-    streamed: [{ id: "a-b1", text: "我帮你查一下成都的安排。" }],
+    streamed: [{ id: "a", text: "我帮你查一下成都的安排。" }],
     finalText: "## 成都三日游\n\n### 交通\n兴义南高铁到成都东。\n\n| 项目 | 预算 |\n| --- | --- |\n| 高铁 | 640 |",
-    extraBubbleId: "a-bf",
+    extraBubbleId: "a-b2",
   });
   assert.equal(out.length, 2, "不得撤掉过程话泡，也不得把文档并进过程话");
   assert.equal(out[0].text, "我帮你查一下成都的安排。");
@@ -283,9 +283,9 @@ test("done：叙述段 + ai-search Markdown（不同源）→ 追加一个整泡
 
 test("done：定稿是已流文本的延续（单泡）→ 就地扩写，不新增泡", () => {
   const out = composeDoneBubbles({
-    streamed: [{ id: "a-b1", text: "## 行程\n1. 宽窄巷子" }],
+    streamed: [{ id: "a", text: "## 行程\n1. 宽窄巷子" }],
     finalText: "## 行程\n1. 宽窄巷子\n2. 人民公园\n3. 博物馆",
-    extraBubbleId: "a-bf",
+    extraBubbleId: "a-b2",
   });
   assert.equal(out.length, 1);
   assert.ok(out[0].text.includes("3. 博物馆"));

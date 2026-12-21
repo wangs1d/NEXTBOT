@@ -598,6 +598,37 @@ function inferSceneTags(source: string, context: MemoryContextKind, domainId: st
   return uniqueStrings([context, domainId, source.split(":")[0] ?? source], 8);
 }
 
+/**
+ * 单条记忆摘要硬上限（字符）。
+ * 2026-12-21 线 OOM 事故：knowledge_promotion 把社区摘要整段拼接入库，新节点又进入
+ * 社区被再次拼接，逐夜指数膨胀出 5MB 级节点，睡眠巩固瞬间撑爆 V8 堆导致服务
+ * 每 2~3 分钟崩溃重启。所有写入/加载路径统一按此上限截断，杜绝巨型节点。
+ */
+const MAX_MEMORY_SUMMARY_CHARS = 4000;
+/** 社区提炼素材的单条摘要上限与最多参与条数：只取近期少量短句，禁止整库拼接 */
+const MAX_COMMUNITY_LINE_CHARS = 240;
+const MAX_COMMUNITY_SOURCE_LINES = 20;
+/** 确定性社区提炼产物上限 */
+const MAX_PROMOTED_SUMMARY_CHARS = 1200;
+
+/**
+ * 派生记忆判定（数据分层，2026-12-21）：睡眠巩固产出的主题知识属于 derived，
+ * 不是用户原始观察。派生层不得再作为汇总/提炼素材回灌（否则形成自我复制的
+ * 正反馈循环）。同时兼容历史节点：来源为 system:knowledge_promotion 即视为派生。
+ */
+function isDerivedMemoryNode(node: MemoryNodeRecord): boolean {
+  return node.source === "system:knowledge_promotion" || node.metadata?.derived === true;
+}
+
+/** 可参与社区提炼的原始记忆：必须是原始层、且未超过摘要硬上限 */
+function isPromotableSourceNode(node: MemoryNodeRecord): boolean {
+  return (
+    !isDerivedMemoryNode(node) &&
+    typeof node.summary === "string" &&
+    node.summary.length <= MAX_MEMORY_SUMMARY_CHARS
+  );
+}
+
 /** community 内容指纹：成员摘要集合未变化的 community 不值得再次提炼经验 */
 function communityContentFingerprint(label: string, summaries: string[]): string {
   return createHash("sha1").update(`${label}|${[...summaries].sort().join("§")}`).digest("hex").slice(0, 16);
@@ -615,7 +646,12 @@ const GENERIC_META_KEYWORD_RE =
  * 产生，不依赖模型；同内容指纹已处理则跳过，避免重复提级。
  */
 function deterministicCommunitySummary(label: string, lines: string[]): string {
-  const cleaned = dedupeMemoryLines(lines, { preferLatest: true })
+  const cleaned = dedupeMemoryLines(
+    lines
+      .slice(-MAX_COMMUNITY_SOURCE_LINES)
+      .map((line) => line.slice(0, MAX_COMMUNITY_LINE_CHARS)),
+    { preferLatest: true },
+  )
     .map((line) => line.replace(/^\[[^\]]+\]\s*/, "").trim())
     .filter(Boolean);
   if (cleaned.length < 2) return "";
@@ -623,8 +659,10 @@ function deterministicCommunitySummary(label: string, lines: string[]): string {
     cleaned.flatMap((line) => extractKeywords(line)),
     6,
   );
-  const body = cleaned.slice(-3).join("；");
-  return common.length > 0 ? `主题「${label}」：${body}（共性：${common.join("、")}）` : `主题「${label}」：${body}`;
+  const body = cleaned.slice(-3).join("；").slice(0, MAX_PROMOTED_SUMMARY_CHARS);
+  const summary =
+    common.length > 0 ? `主题「${label}」：${body}（共性：${common.join("、")}）` : `主题「${label}」：${body}`;
+  return summary.slice(0, MAX_PROMOTED_SUMMARY_CHARS);
 }
 
 export class HumanLikeMemoryService {
@@ -761,7 +799,7 @@ export class HumanLikeMemoryService {
     // 抓不到第二个写者。
     assertMemoryWriter("cognition_graph", opts?.writer ?? "HumanLikeMemoryService");
     const start = Date.now();
-    const summary = text.trim().replace(/\s+/g, " ");
+    const summary = text.trim().replace(/\s+/g, " ").slice(0, MAX_MEMORY_SUMMARY_CHARS);
     // 准入裁决只归写入门（ltm-write-gate）：图是执行者，不得另设长度门槛。
     // 此前这里的 <6 私门槛与门的 <4 底线在 [4,6) 区间打架，「哥帅吗？」被门放行
     // 却被图退回，bridge 把退回判成硬失败，生命周期账本每分钟重放、永不收敛。
@@ -1096,7 +1134,7 @@ export class HumanLikeMemoryService {
     const domainId = opts?.explicitDomain ?? inferDomain(cleanedQuery, opts?.source ?? "chat", opts?.context ?? "main");
     const detailLevel = opts?.detailLevel ?? "summary";
     const limit = Math.max(1, opts?.limit ?? this.policy.retrieval.maxRecallItems);
-    const mode = this.resolveRecallMode(cleanedQuery, domainId, opts?.crossDomain === true);
+    const mode = this.resolveRecallMode(actorId, cleanedQuery, domainId, opts?.crossDomain === true);
     if (mode === "single_domain") this.telemetry.routeSingleDomain += 1;
     else this.telemetry.routeCrossDomain += 1;
 
@@ -1150,8 +1188,13 @@ export class HumanLikeMemoryService {
 
   async runSleepCycleForActors(actorIds: string[]): Promise<HumanLikeMemorySleepReport[]> {
     const reports: HumanLikeMemorySleepReport[] = [];
-    for (const actorId of actorIds) {
-      reports.push(await this.runSleepCycle(actorId));
+    // 逐 actor 隔离：单账号巩固失败只跳过该账号并记录，不中断其他账号。
+    for (const actorId of [...new Set(actorIds)].filter((id) => typeof id === "string" && id.trim())) {
+      try {
+        reports.push(await this.runSleepCycle(actorId));
+      } catch (err) {
+        console.error(`[HumanLikeMemory] sleep cycle failed for actor=${actorId}:`, err);
+      }
     }
     return reports;
   }
@@ -1684,6 +1727,32 @@ export class HumanLikeMemoryService {
     void this.enhanceNodeWithEmbedding(nodeId, summary);
   }
 
+  /**
+   * 加载后自愈：截断历史遗留的超大节点/版本摘要（2026-12-21 OOM 事故数据修复），
+   * 并调度落盘把清理结果写回 SQLite。
+   */
+  private clampOversizedSummaries(): void {
+    let repaired = 0;
+    for (const node of Object.values(this.store.nodes)) {
+      if (typeof node.summary === "string" && node.summary.length > MAX_MEMORY_SUMMARY_CHARS) {
+        node.summary = node.summary.slice(0, MAX_MEMORY_SUMMARY_CHARS);
+        repaired += 1;
+      }
+    }
+    for (const version of Object.values(this.store.versions)) {
+      if (typeof version.summary === "string" && version.summary.length > MAX_MEMORY_SUMMARY_CHARS) {
+        version.summary = version.summary.slice(0, MAX_MEMORY_SUMMARY_CHARS);
+        repaired += 1;
+      }
+    }
+    if (repaired > 0) {
+      console.log(
+        `[HumanLikeMemory] 已截断 ${repaired} 条超大记忆摘要（上限 ${MAX_MEMORY_SUMMARY_CHARS} 字符）`,
+      );
+      this.schedulePersist();
+    }
+  }
+
   private async loadStore(): Promise<void> {
     // P1-9：SQLite 行级持久化（hash-diff，AGENT_HUMAN_MEMORY_STORE=json 回退旧文件）
     if (resolveHumanMemoryStoreMode() === "sqlite") {
@@ -1699,6 +1768,7 @@ export class HumanLikeMemoryService {
           communities: (data?.communities ?? {}) as HumanLikeMemoryStoreShape["communities"],
         };
         this.graphPersist.setHashes(hashes);
+        this.clampOversizedSummaries();
         return;
       } catch (err) {
         console.warn("[HumanLikeMemory] SQLite 持久层初始化失败，回退 JSON:", err);
@@ -1716,6 +1786,7 @@ export class HumanLikeMemoryService {
         versions: parsed.versions ?? {},
         communities: parsed.communities ?? {},
       };
+      this.clampOversizedSummaries();
     } catch (error) {
       const code =
         error && typeof error === "object" && "code" in error
@@ -2009,14 +2080,29 @@ export class HumanLikeMemoryService {
     }
   }
 
-  private resolveRecallMode(query: string, domainId: string, explicitCrossDomain: boolean): RecallMode {
+  private resolveRecallMode(
+    actorId: string,
+    query: string,
+    domainId: string,
+    explicitCrossDomain: boolean,
+  ): RecallMode {
     if (explicitCrossDomain) return "cross_domain";
     const tokens = extractKeywords(query);
+    // 路由判定必须限定当前 actor：此前跨账号统计全库命中数，一个账号的热词会
+    // 改变另一个账号的 single/cross_domain 路由（用户隔离缺陷，2026-12-21 修复）。
     const domainHits = Object.values(this.store.nodes).filter(
-      (node) => node.domainId === domainId && node.deletionStage === "active" && tokens.some((token) => node.keywords.includes(token)),
+      (node) =>
+        node.actorId === actorId &&
+        node.domainId === domainId &&
+        node.deletionStage === "active" &&
+        tokens.some((token) => node.keywords.includes(token)),
     ).length;
     const crossHits = Object.values(this.store.nodes).filter(
-      (node) => node.domainId !== domainId && node.deletionStage === "active" && tokens.some((token) => node.keywords.includes(token)),
+      (node) =>
+        node.actorId === actorId &&
+        node.domainId !== domainId &&
+        node.deletionStage === "active" &&
+        tokens.some((token) => node.keywords.includes(token)),
     ).length;
     return crossHits > 0 && domainHits / Math.max(crossHits, 1) < this.policy.retrieval.routeCrossDomainConfidenceThreshold
       ? "cross_domain"
@@ -2376,7 +2462,10 @@ export class HumanLikeMemoryService {
     // 睡眠巩固全确定性：社区提炼/合并/规划均不再调用 LLM（每次夜间一次的
     // 结构化 LLM 抽取由 nightly-memory-task 承担），这里只读状态用于内容去重。
     await this.loadSleepCommunityState();
-    this.pendingCommunityFps.clear();
+    // 只清当前 actor 的待标记指纹：状态键带 actor 前缀，避免跨账号共享/串扰。
+    for (const key of [...this.pendingCommunityFps.keys()]) {
+      if (key.startsWith(`${actorId}:`)) this.pendingCommunityFps.delete(key);
+    }
 
     const actions: SleepAction[] = [];
     const now = Date.now();
@@ -2432,6 +2521,8 @@ export class HumanLikeMemoryService {
 
     const groupedByFingerprint = new Map<string, MemoryNodeRecord[]>();
     for (const node of nodes) {
+      // 派生节点不参与原始层去重合并：分层边界在睡眠循环入口统一收口
+      if (!isPromotableSourceNode(node)) continue;
       const key = `${node.domainId}:${node.semanticFingerprint}`;
       const bucket = groupedByFingerprint.get(key) ?? [];
       bucket.push(node);
@@ -2465,6 +2556,7 @@ export class HumanLikeMemoryService {
     const domainBuckets = new Map<string, string[]>();
     for (const node of nodes) {
       if (node.actorId !== actorId || node.deletionStage !== "active") continue;
+      if (!isPromotableSourceNode(node)) continue;
       const bucket = domainBuckets.get(node.domainId) ?? [];
       bucket.push(node.id);
       domainBuckets.set(node.domainId, bucket);
@@ -2486,9 +2578,15 @@ export class HumanLikeMemoryService {
 
     for (const community of communityGroups) {
       if (community.nodeIds.length >= 3) {
-        const summaries = community.nodeIds
-          .map((id) => this.store.nodes[id]?.summary)
-          .filter((value): value is string => Boolean(value));
+        // 过滤知识提升产物与超大节点：它们只是提炼结果，不能再当素材回灌，
+        // 否则每夜把上一夜的主题摘要再拼一遍 → 指数膨胀撑爆内存。
+        const sourceNodes = community.nodeIds
+          .map((id) => this.store.nodes[id])
+          .filter((node): node is MemoryNodeRecord => Boolean(node) && isPromotableSourceNode(node));
+        if (sourceNodes.length < 3) continue;
+        const summaries = sourceNodes
+          .slice(-MAX_COMMUNITY_SOURCE_LINES)
+          .map((node) => node.summary.slice(0, MAX_COMMUNITY_LINE_CHARS));
         // 内容未变化的 community 不再重复提炼（指纹相同即跳过）。
         const fp = communityContentFingerprint(community.label, summaries);
         if (this.sleepCommunityState.get(actorId)?.has(fp)) continue;
@@ -2497,10 +2595,10 @@ export class HumanLikeMemoryService {
         // 不依赖模型；LLM 只用于夜间一次的结构化事实抽取。
         const schema = deterministicCommunitySummary(community.label, summaries);
         if (schema) {
-          this.pendingCommunityFps.set(`community:${community.label}`, fp);
+          this.pendingCommunityFps.set(`${actorId}:community:${community.label}`, fp);
           actions.push({
             type: "promote_knowledge",
-            nodeIds: community.nodeIds.slice(0, 5),
+            nodeIds: sourceNodes.slice(0, 5).map((node) => node.id),
             stage: "promote_knowledge",
             reason: `community:${community.label}`,
             summary: schema,
@@ -2660,11 +2758,16 @@ export class HumanLikeMemoryService {
     if (action.type === "merge") {
       // 确定性合并（零 LLM）：同指纹/碎片簇按 preferLatest 去重，取重要度最高
       // 的节点作为 keeper，其余冷存。语义合并的质量由指纹聚类保证。
-      const fallback = dedupeMemoryLines(bucket.map((node) => node.summary), { preferLatest: true }).slice(-1);
-      const mergedLines = action.summary ? [action.summary] : fallback;
+      const fallback = dedupeMemoryLines(
+        bucket.map((node) => node.summary.slice(0, MAX_COMMUNITY_LINE_CHARS)),
+        { preferLatest: true },
+      ).slice(-1);
+      const mergedLines = (action.summary ? [action.summary] : fallback).map((line) =>
+        line.slice(0, MAX_PROMOTED_SUMMARY_CHARS),
+      );
       const keeper = bucket.sort((a, b) => b.importance - a.importance || b.confidence - a.confidence)[0]!;
       const versionId = this.appendVersion(keeper, mergedLines.join("；"), keeper.confidence, keeper.importance);
-      keeper.summary = mergedLines.join("；");
+      keeper.summary = mergedLines.join("；").slice(0, MAX_MEMORY_SUMMARY_CHARS);
       keeper.currentVersionId = versionId;
       keeper.kind = keeper.kind === "event" ? "knowledge" : keeper.kind;
       keeper.keywords = uniqueStrings([...keeper.keywords, ...extractKeywords(keeper.summary)], 14);
@@ -2677,19 +2780,30 @@ export class HumanLikeMemoryService {
       return true;
     }
 
-    const nodeSummary = action.summary;
+    const nodeSummary = (action.summary ?? "").slice(0, MAX_PROMOTED_SUMMARY_CHARS);
+    if (!nodeSummary) return false;
     const targetActor = bucket[0]!.actorId;
     const sourceNode = bucket[0]!;
     await this.ingest(targetActor, nodeSummary, "system:knowledge_promotion", {
       context: "main",
       domain: sourceNode.domainId === "temporary" ? "general" : sourceNode.domainId,
-      metadata: { highSignal: true, promotedFromNodeIds: action.nodeIds, procedural: sourceNode.kind === "procedure" },
+      // 显式派生层标记：store/睡眠循环据此把产物隔离在原始素材池之外。
+      metadata: {
+        highSignal: true,
+        promotedFromNodeIds: action.nodeIds,
+        derived: true,
+        derivation: "knowledge_promotion",
+        procedural: sourceNode.kind === "procedure",
+      },
     });
     report.knowledgePromotedCount += 1;
     report.monthlyAbstractedCount += 1;
     // P0-C：提升成功后把 community 内容指纹标记为已处理（下次内容未变化则跳过提炼，
-    // 避免 action 上限截断导致永久丢失——只在真实落库后标记）
-    const communityFp = this.pendingCommunityFps.get(action.reason);
+    // 避免 action 上限截断导致永久丢失——只在真实落库后标记）。键带 actor 前缀隔离。
+    const communityLabel = action.reason.startsWith("community:")
+      ? action.reason.slice("community:".length)
+      : action.reason;
+    const communityFp = this.pendingCommunityFps.get(`${targetActor}:${communityLabel}`);
     if (communityFp) {
       let seen = this.sleepCommunityState.get(targetActor);
       if (!seen) {

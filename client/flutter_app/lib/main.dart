@@ -36,6 +36,7 @@ import "core/models/wallet_models.dart";
 import "core/models/turn_state.dart";
 import "core/utils/agent_result_parser.dart";
 import "core/utils/assistant_text_sanitizer.dart";
+import "core/utils/chat_local_history_heal.dart";
 import "core/utils/server_history_parser.dart";
 import "core/utils/server_history_sync.dart";
 import "core/utils/content_summary_parser.dart";
@@ -108,9 +109,11 @@ import "features/chat/agent_profile_page.dart";
 import "features/chat/agent_home_page.dart";
 import "features/chat/chat_page.dart";
 import "features/chat/ride_map_3d_view.dart" show RideMapPrewarm;
+import "features/chat/ride_car_art.dart" show RideCarArtPrewarm;
 // v2 统一渲染信封（P4，2026-11-10 桌面端接入）：done 载荷抽信封块序列，
 // 与手机端 mobile_chat_controller 同一入口、同一挂载规则。
-import "features/chat/render_envelope_dispatcher.dart" show extractEnvelopeBlocks;
+import "features/chat/render_envelope_dispatcher.dart"
+    show extractEnvelopeBlocks;
 import "features/chat/history_media_warmer.dart";
 import "features/chat/local_media_store.dart";
 import "features/chat/composer_skill.dart";
@@ -209,7 +212,8 @@ void main() async {
       // 远程配置下发·地基（2026-11-10）：上次启动从控制面拉到的地址覆盖
       // 先于一切网络请求生效；随后后台静默刷新，只落盘不立即应用。
       await RemoteConfig.instance.applyCached();
-      _writeCrashLog("[BOOT]", "stage 1: before AccessCredentialStore.load", StackTrace.current);
+      _writeCrashLog("[BOOT]", "stage 1: before AccessCredentialStore.load",
+          StackTrace.current);
       await AccessCredentialStore.instance.load();
     }
     // 拉取失败 fail-open，行为不变。
@@ -255,7 +259,10 @@ void main() async {
     // 由 _loadAccountSession 统一收口。这样后台读盘是这些 store 的唯一入口，
     // 不会和首帧路径争抢 load() 的幂等位（_loaded 在 await 前置位，两处并发
     // load 会让后到的一路拿到尚未读出的空值）。
-    _writeCrashLog("[BOOT]", "stage 2: after cred load, before webview bootstrap", StackTrace.current);
+    _writeCrashLog(
+        "[BOOT]",
+        "stage 2: after cred load, before webview bootstrap",
+        StackTrace.current);
     // WebView2 环境进程内只初始化一次：共用浏览器 CDP 调试端口（默认开启，
     // Agent 比价/下单页面直接开在内置浏览器，登录态即本人）必须在这里传入，
     // 晚于首次环境初始化则不再生效。端口仅绑 127.0.0.1，与旅游面板共用
@@ -268,9 +275,13 @@ void main() async {
           sbDebugPort == null ? null : "--remote-debugging-port=$sbDebugPort",
     ));
     if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
-      _writeCrashLog("[BOOT]", "stage 3: before windowManager.ensureInitialized", StackTrace.current);
+      _writeCrashLog(
+          "[BOOT]",
+          "stage 3: before windowManager.ensureInitialized",
+          StackTrace.current);
       await windowManager.ensureInitialized();
-      _writeCrashLog("[BOOT]", "stage 4: before loadRestorableWindowBounds", StackTrace.current);
+      _writeCrashLog("[BOOT]", "stage 4: before loadRestorableWindowBounds",
+          StackTrace.current);
       // 「固定打开时的大小 + 每次打开都在桌面正中间」：首次启动（无历史）
       // 在默认 1280x800 基础上向外扩展 0.1 倍（→1408x880，屏幕放不下则
       // 钳到工作区内）；之后沿用上次关闭前的窗口大小与最大化状态，但
@@ -282,7 +293,8 @@ void main() async {
           : Size(savedBounds.width, savedBounds.height);
       final Offset? centeredPosition =
           await desktopCenteredPosition(initialSize);
-      _writeCrashLog("[BOOT]", "stage 5: before waitUntilReadyToShow", StackTrace.current);
+      _writeCrashLog(
+          "[BOOT]", "stage 5: before waitUntilReadyToShow", StackTrace.current);
       final WindowOptions options = WindowOptions(
         size: initialSize,
         // 必须是实色，不能用 Colors.transparent（2026-10-20 白屏根修）。
@@ -317,7 +329,10 @@ void main() async {
         // 点 X 后台驻留 + 系统托盘（隐藏时经托盘恢复/退出）。
         await AppTrayService.instance.init();
       });
-      _writeCrashLog("[BOOT]", "stage 6: after waitUntilReadyToShow, before runApp", StackTrace.current);
+      _writeCrashLog(
+          "[BOOT]",
+          "stage 6: after waitUntilReadyToShow, before runApp",
+          StackTrace.current);
     }
     // 编译期烤入错误（HTTP_BASE 漏烤）在根 State 字段初始化时才抛，根 element
     // 挂不上 → Release 下只剩无字灰屏，用户看到的只是白屏。这里提前探测一次，
@@ -447,22 +462,28 @@ void _writeCrashLog(String tag, Object error, [StackTrace? stack]) {
 /// 与 [NextbotChatLayout] 内部 `_dividerWidth` 保持一致。
 const double _kSidePanelDividerWidth = 8.0;
 
-// ===== 真·分绿泡（2026-09-28）：气泡拆分消息 id 工具 =====
-//
-// 服务端 BubbleTracker 给每个气泡分配独立 messageId：`assistant-<traceId>-b<N>`。
-// 刻意避开历史垫词气泡的 `interim-` 保留前缀（bootstrap 去重按该前缀剔除旧垫词条）。
+// ===== 消息 ID 统一（2026-12-20，与手机端 / 服务端同口径）=====
+// 每条助手消息只有一个持久化 id：首条 `assistant-<用户消息id>`，
+// 后续 `assistant-<用户消息id>-b2/-b3…`（旧 -b1 别名不再生成）。
 
-final RegExp _bubbleMessageIdPattern = RegExp(r"^assistant-(.+)-b(\d+)$");
+final RegExp _bubbleMessageIdPattern =
+    RegExp(r"^assistant-(.+?)(?:-b(\d+))?$");
 
-/// 是否为分泡消息 id（assistant-<traceId>-bN）。
-bool _isBubbleMessageId(String messageId) =>
-    _bubbleMessageIdPattern.hasMatch(messageId);
-
-/// 从分泡消息 id 提取轮次 traceId；非分泡 id 返回 null。
-String? _bubbleTraceOf(String messageId) {
-  final Match? m = _bubbleMessageIdPattern.firstMatch(messageId);
-  return m?.group(1);
+/// 是否为（规范）助手消息 id。
+bool _isBubbleMessageId(String messageId) {
+  if (messageId == "assistant-streaming" || messageId == "assistant-final") {
+    return false;
+  }
+  final RegExpMatch? m = _bubbleMessageIdPattern.firstMatch(messageId);
+  if (m == null) return false;
+  final String trace = m.group(1) ?? "";
+  return trace.isNotEmpty && !trace.startsWith("interim-");
 }
+
+/// 从助手消息 id 提取轮次 traceId；非助手 id 返回 null。
+String? _bubbleTraceOf(String messageId) => _isBubbleMessageId(messageId)
+    ? _bubbleMessageIdPattern.firstMatch(messageId)?.group(1)
+    : null;
 
 /// 冷启动路由决议结果（typed outcome，对齐主流 StartupOutcome 模式）。
 /// main() 在首帧前一次性决议，runApp 首帧直接按 outcome 渲染目标页，
@@ -470,6 +491,7 @@ String? _bubbleTraceOf(String messageId) {
 enum StartupOutcome {
   /// 本机有留存会话 → 首帧直接进主壳并播 启动纯黑过渡。
   authenticated,
+
   /// 无留存会话 → 首帧直接落登录页，不播动画。
   unauthenticated,
 }
@@ -478,7 +500,8 @@ enum StartupOutcome {
 /// 与 _PrivateAiAppState._resolveLocalIdentity 同语义；store 已在 main()
 /// 中 await 读完，这里同步读取即可。
 String? _resolveBootIdentity() {
-  final String mail = ApiConfig.normalizeIdentity(AccountSessionStore.instance.email);
+  final String mail =
+      ApiConfig.normalizeIdentity(AccountSessionStore.instance.email);
   if (mail.isNotEmpty) return mail;
   if (AccessCredentialStore.instance.hasCredentials) {
     final String fromToken =
@@ -521,12 +544,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   // 共享 GlobalKey 会触发 Navigator 收养重挂（见 _buildRegisterGate 注释）
   final GlobalKey<NavigatorState> _mobileMainNavigatorKey =
       GlobalKey<NavigatorState>();
+
   /// 手机主壳句柄：桌面小组件各区域的落点要靠它切 tab（PRD §5.3）。
   /// 只用现成的 `goToTab`，不 push 新路由——所以重复点按不会叠出第二份同页。
   final GlobalKey<MobileHomePageState> _mobileHomeKey =
       GlobalKey<MobileHomePageState>();
+
   /// 小组件落点去重闸：已在目标页就不再补一次切页（切页会顺带 refresh 那一屏）。
   final WidgetNavGate _widgetNavGate = WidgetNavGate();
+
   /// 手机主壳的对话控制器（2026-11-23 §8）：由根状态建好后注入主壳，
   /// 为的是「分享给管家」这类外部内容有一个不依赖页面层级的落点——
   /// 分享进来时用户可能停在任何 tab、甚至 App 刚被系统拉起，找不到也
@@ -670,6 +696,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 差值随 `ws.client_boot` 上报服务端：差值几十秒内 ≈ 上个进程崩溃/被杀，
   /// 几分钟以上 ≈ 冻结后解冻或正常冷启动。免 USB 即可远程判定断连根因分布。
   static const String _kLastAlivePrefKey = "client.lastAliveAtMs";
+
   /// 构建标记：随 `ws.client_boot` 上报，用来确认手机上跑的到底是不是
   /// 本次修复后的包（服务端日志直接可见，不再靠时间戳猜）。
   static const String _kClientDiagBuild = "2026-11-23-pushfix1";
@@ -777,7 +804,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 登录/注册成功进主壳、桌面端首次登录走完首启向导都播；它同时是对话历史/
   /// 头像/素材等预加载的遮罩时间。
   bool _playBootAnimation = false;
-  bool _bootAnimDone = false;   // 黑层是否已淡出收层（每次武装前重置）
+  bool _bootAnimDone = false; // 黑层是否已淡出收层（每次武装前重置）
 
   /// 本轮启动黑层等待的预加载是否已落地；与 [_isInitialized] 一起决定黑层
   /// 何时开始淡出，超时兜底见 [_kBootPreloadMaxWait]。
@@ -937,8 +964,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// taskId → 对话流内回执消息 id 的注册表；回执消息本身存在 _messages 里
   /// （contentType="task_receipt"，内存态不持久化）。状态迁移原地替换同一
   /// messageId 的消息对象，不在对话流里追加新条目。
-  final Map<String, String> _taskReceiptMessageIdByTaskId =
-      <String, String>{};
+  final Map<String, String> _taskReceiptMessageIdByTaskId = <String, String>{};
 
   /// 当前非终态（进行中/等待输入）的任务面任务 id，供状态带聚合展示。
   final TaskPlaneState _taskPlaneState = TaskPlaneState();
@@ -965,6 +991,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   // ignore: unused_field
   String? _phoneCallStatus;
   String? _phoneCallToActorId;
+
   /// 当前活跃通话的 callId（phone.call_hangup 等需携带；对话走 realtime 语音通路）
   String? _activeCallId;
 
@@ -978,6 +1005,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 通话中是否免提（与 ConnectedCallWindow 同步）
   // ignore: unused_field
   bool _phoneSpeakerOn = true;
+
   /// 手机端权限询问只发起一次的守卫：_completeWebAuth（登录/注册）与
   /// _loadAccountSession（冷启动恢复会话）会在相邻帧内都触发 bootstrap，
   /// 若两次都真去 request，Android 在系统框尚未销毁时会静默吞掉后一个请求
@@ -1032,7 +1060,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         Map<String, String> parameters,
       ) async {
         unawaited(Future<void>.sync(() => _performLogout()));
-        return developer.ServiceExtensionResponse.result(jsonEncode(<String, dynamic>{
+        return developer.ServiceExtensionResponse.result(
+            jsonEncode(<String, dynamic>{
           "ok": true,
         }));
       });
@@ -1046,7 +1075,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         final ClientUpdateCheckResult? result =
             await checkClientUpdate(forceRefresh: parameters["force"] == "1");
         sw.stop();
-        return developer.ServiceExtensionResponse.result(jsonEncode(<String, dynamic>{
+        return developer.ServiceExtensionResponse.result(
+            jsonEncode(<String, dynamic>{
           "status": result?.status.name,
           "localVersion": result?.localVersion,
           "elapsedMs": sw.elapsedMilliseconds,
@@ -1060,7 +1090,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       ) async {
         final String text = parameters["text"] ?? "在吗";
         unawaited(_sendMessage(text: text));
-        return developer.ServiceExtensionResponse.result(jsonEncode(<String, dynamic>{
+        return developer.ServiceExtensionResponse.result(
+            jsonEncode(<String, dynamic>{
           "ok": true,
           "sent": text,
         }));
@@ -1174,7 +1205,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 统一埋点会话：回前台开新会话，切后台结算时长（fail-open，不影响在场判定）。
     if (state == AppLifecycleState.resumed) {
       Analytics.instance.resume();
-    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
       Analytics.instance.pause();
     }
     // 记录生命周期切换：若随后进程退出，可据此区分「用户关了窗口/系统杀进程」与「崩溃」。
@@ -1182,7 +1214,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     _writeCrashLog("[LIFECYCLE]", "state=$state");
     // 进程存活时刻在切后台/退出瞬间补写一次：每 60s 的周期写盘可能刚好没赶上
     // 系统回收，补这一笔后下次启动的 lastAliveAgeMs 才能准确指到「被杀」时刻。
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
       unawaited(_writeAliveBeaconNow());
     }
     // 推送 token 注册自愈（2026-10-14）：回到前台时补一次注册——首装后 HMS
@@ -1298,6 +1331,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         unawaited(DigitalHumanLocalMatte.ensure());
       }
       RideMapPrewarm.warm();
+      // 车型矢量图录制缓存预热（叫车卡滑车时零构建开销）。
+      RideCarArtPrewarm.warmDefaultThemes();
     });
     // 后台保活（2026-11-10 根修）：App 切后台成为 cached 进程后会被系统冻结
     // （进程在、Dart 引擎全线程挂起），WS 心跳停摆 → 主动消息/提醒全部静默
@@ -1330,7 +1365,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     LocalNotificationService.onOpenChat = (Map<String, dynamic> data) {
       _queueNotificationOpen(payload: data);
     };
-    await LocalNotificationService.init(requestNotificationPermission: !_isMobile);
+    await LocalNotificationService.init(
+        requestNotificationPermission: !_isMobile);
     try {
       await _store.init();
     } catch (e) {
@@ -1528,6 +1564,30 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
     }
 
+    // 历史 ID 统一与自愈（2026-12-20）：旧基础 id / -b1 / -bf / -hist-N 归并，
+  // 并按时间线重排为规范 id（首泡=基础 id，后续=-b2…），旧行删库。
+  final ({
+    List<ChatMessage> kept,
+    List<String> removedIds,
+    List<ChatMessage> rewrites,
+  }) healed = healDuplicateAssistantVariants(contentDedupedMessages);
+  final List<ChatMessage> healedMessages = healed.kept;
+  for (final String messageId in healed.removedIds) {
+    try {
+      await _store.deleteMessage(messageId);
+      debugPrint("[chat] heal: removed legacy/duplicate messageId=$messageId");
+    } catch (e) {
+      debugPrint("[chat] heal cleanup failed for $messageId: $e");
+    }
+  }
+  for (final ChatMessage rewritten in healed.rewrites) {
+    try {
+      await _store.saveMessage(rewritten);
+    } catch (e) {
+      debugPrint("[chat] heal rewrite save failed for ${rewritten.messageId}: $e");
+    }
+  }
+
     // 旧 `assistant-briefing-*` / `morning-briefing-*` 残留不再清理，
     // 作为历史按普通文本气泡还原（晨报链路 2026-12-02 整体下线）。
 
@@ -1538,7 +1598,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 手机端有 MobileChatController 自己的媒体链路，这里跳过——否则冷启动
     // 要把历史里每张图全读进内存，拖慢首屏。
     if (!_isMobile) {
-      for (final ChatMessage m in contentDedupedMessages) {
+      for (final ChatMessage m in healedMessages) {
         if (m.localMediaPaths.isEmpty) continue;
         final List<Uint8List> imgs = <Uint8List>[];
         for (final String path in m.localMediaPaths) {
@@ -1559,7 +1619,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
 
     setState(() {
-      _messages.addAll(contentDedupedMessages);
+      _messages.addAll(healedMessages);
       // 关键：从缓存恢复后必须重建 assistant 消息索引，
       // 否则后续 chat.assistant_chunk / chat.assistant_done 事件按 messageId
       // 去重时找不到记录，会把同一条 agent 消息重复入列表，造成「同一条回复渲染两次」。
@@ -1573,7 +1633,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 冷启动媒体预热（2026-11-12）：桌面端此前完全没接预热，历史照片全靠
     // 滚到才现下——第一屏的图会一张张浮出来。与手机端共用同一份采集口径，
     // 后台通道预热，不抢占屏上正在渲染的图片下载通道。
-    warmChatHistoryMedia(contentDedupedMessages);
+    warmChatHistoryMedia(healedMessages);
 
     // 异步清理本地 store 里已剔除的重复消息（不阻塞首帧渲染）
     if (duplicateMessageIds.isNotEmpty) {
@@ -1586,8 +1646,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 不阻塞首帧：本地缓存先上屏，服务端增量随后补插；纯黑过渡会等它落地
     // （[_bootHistoryGate]）再放行，避免进主界面时历史还没渲染出来。
     final Future<void> bootServerHistoryPull = _pullServerHistoryIntoStream();
-    unawaited(bootServerHistoryPull.whenComplete(
-        () => _completeBootGate(_bootHistoryGate)));
+    unawaited(bootServerHistoryPull
+        .whenComplete(() => _completeBootGate(_bootHistoryGate)));
 
     // 桌面顶部灵动岛：原生窗口 + 控制器绑定（数据全部来自真实事件源）。
     setDynamicIslandActionHandler((String label) {
@@ -1645,8 +1705,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     }
     // 账号头像对账 + 推给数字人服务（见 [_syncAccountAvatar]）。黑层等它完成
     // （[_bootAvatarSyncGate]）再放行，保证头像素材进主界面前已就位。
-    unawaited(_syncAccountAvatar().whenComplete(
-        () => _completeBootGate(_bootAvatarSyncGate)));
+    unawaited(_syncAccountAvatar()
+        .whenComplete(() => _completeBootGate(_bootAvatarSyncGate)));
     // 端上抠图兜底（2026-12-04 更换历史定调）：手机/桌面只要本地没有当前
     // 头像的抠图素材，就用打包进 APK 的 Selfie Segmenter 现抠一份落历史
     // ——服务开不开，静态头像都是抠好图的那张，只是不动。
@@ -1756,7 +1816,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     });
     // 根通道：只收 rootOnly / both，手机端业务动作（聊天流、主动消息、
     // 提醒、定位）由聊天控制器的 chat 通道独占。
-    WsEventRouter.instance.rootEvents.listen((Map<String, dynamic> event) async {
+    WsEventRouter.instance.rootEvents
+        .listen((Map<String, dynamic> event) async {
       final String type = event["type"] as String? ?? "";
       final Map<String, dynamic> payload =
           (event["payload"] as Map?)?.cast<String, dynamic>() ??
@@ -1765,7 +1826,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         _syncAgentSphereFromWs(type, payload);
         // 服务端 CDP 直连共用浏览器干活（比价/下单页面任务）：面板若没开直接
         // 打开，让用户看到真实页面操作，而不是只在主界面看状态卡片。
-        if (type == "shared.browser.busy" && payload["busy"] == true && mounted) {
+        if (type == "shared.browser.busy" &&
+            payload["busy"] == true &&
+            mounted) {
           _openBrowserPanel();
         }
         // 共用浏览器桥（shared.browser.* / browser.bridge.*）与媒体播放闭环
@@ -1800,8 +1863,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         }
         if (type == "connection_error") {
           SphereEmbodimentMotionBridge.instance.setMainAgentLinked(false);
-          final bool hadPendingTurn =
-              _isAgentProcessing && ChatTurnController.instance.activeTraceId != null;
+          final bool hadPendingTurn = _isAgentProcessing &&
+              ChatTurnController.instance.activeTraceId != null;
           _disarmAgentReplyWatchdog();
           // 连接异常时排队消息可能已随服务端队列丢失：清空排队集合，
           // 重连后若服务端仍在处理，chat.turn_started 会走采纳规则自我修正。
@@ -1838,7 +1901,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           // 事件驱动断流：WS 断开期间启动 60s 兜底轮询校准站内信角标，
           // 重连成功（ws_connected）立即停并做一次全量校准。
           _startInboxFallbackPolling();
-          if (_isAgentProcessing && ChatTurnController.instance.activeTraceId != null) {
+          if (_isAgentProcessing &&
+              ChatTurnController.instance.activeTraceId != null) {
             _disarmAgentReplyWatchdog();
             _handleAgentReplyTimeout();
           }
@@ -1900,8 +1964,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           // 身份绑定类拒收由手机聊天控制器接管（它会把提示文案换成用户能读懂的
           // 「正在重新同步账号身份」并等重投结果），根分发器不再弹一份技术细节。
           final String errCode = payload["code"]?.toString() ?? "";
-          final bool identityReject = errCode == "FORBIDDEN" ||
-              errCode == "SESSION_REQUIRED";
+          final bool identityReject =
+              errCode == "FORBIDDEN" || errCode == "SESSION_REQUIRED";
           if (mounted && !(_isMobile && identityReject)) {
             ScaffoldMessenger.maybeOf(context)?.showSnackBar(
               SnackBar(content: Text(message)),
@@ -1912,7 +1976,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           if (_isAgentProcessing) {
             final String toolName = payload["toolName"]?.toString() ?? "";
             // 统一埋点：工具内部名记入功能偏好（fail-open，不影响渲染分支）。
-            if (toolName.isNotEmpty) unawaited(Analytics.instance.trackFeature(toolName));
+            if (toolName.isNotEmpty)
+              unawaited(Analytics.instance.trackFeature(toolName));
             // 浏览器承载的工具（比价/下单/共用浏览器操作等）：主界面不再渲染
             // 「我找找这件东西」这类进行时卡片，直接打开内置浏览器面板看真实
             // 操作（2026-10-28 用户要求）。工具徽标也不置位——输入框状态条
@@ -2019,7 +2084,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           // 子 Agent 收尾或网络排队把 _isAgentProcessing 重新点亮，导致底部
           // 「思考中」气泡和真实回复同框出现。
           final String? statusTraceId = payload["traceId"]?.toString();
-          final String? activeTraceId = ChatTurnController.instance.activeTraceId;
+          final String? activeTraceId =
+              ChatTurnController.instance.activeTraceId;
           if (statusTraceId == null ||
               statusTraceId.isEmpty ||
               activeTraceId == null ||
@@ -2069,7 +2135,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 结构化下发（文字随 done 单条落屏，不留空文本泡壳）。
         if (type == "chat.stream_reset") {
           final String? resetTraceId = payload["traceId"]?.toString();
-          final String? activeTraceId = ChatTurnController.instance.activeTraceId;
+          final String? activeTraceId =
+              ChatTurnController.instance.activeTraceId;
           if (resetTraceId == null ||
               resetTraceId.isEmpty ||
               (activeTraceId != null && resetTraceId != activeTraceId)) {
@@ -2125,6 +2192,34 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // chat.assistant_speech 已迁往 PureVoiceModeController 总线自订阅
         // （ensureBusSubscription）：帧只进语音通道，绝不落消息列表；
         // 迟到帧按 activeTraceId 过滤。main 不再接线。
+        // 生成中过程预览（2026-12-20 协议分层）：只更新本轮临时占位泡的展示，
+// 不进打字机缓冲、不写本地库；stream_reset 清空，done 用正式内容替换。
+        if (type == "chat.turn_progress") {
+          _resetAgentReplyWatchdog();
+          final String? progressTraceId = payload["traceId"]?.toString();
+          final String? activeTraceId =
+              ChatTurnController.instance.activeTraceId;
+          if (progressTraceId == null ||
+              progressTraceId.isEmpty ||
+              activeTraceId == null ||
+              progressTraceId != activeTraceId) {
+            return;
+          }
+          final String chunk = _sanitizeAssistantVisibleText(
+              payload["chunk"]?.toString() ?? "");
+          if (chunk.isEmpty) return;
+          _clearInterimAck();
+          if (!_isAgentProcessing) {
+            setState(() => _isAgentProcessing = true);
+            _notifyAgentProcessingUi(true);
+          }
+          _appendChunkToMessageList(
+            "assistant-$progressTraceId",
+            chunk,
+            persist: false,
+          );
+          warmIncomingTextMedia(chunk);
+        }
         if (type == "chat.assistant_chunk") {
           _resetAgentReplyWatchdog();
           // 丢弃「已结束轮次」的迟到 chunk：避免在 chat.assistant_done 之后
@@ -2132,7 +2227,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           final String? chunkAssistantMessageId =
               payload["messageId"]?.toString();
           final String? chunkTraceId = payload["traceId"]?.toString();
-          final String? activeTraceId = ChatTurnController.instance.activeTraceId;
+          final String? activeTraceId =
+              ChatTurnController.instance.activeTraceId;
           if (activeTraceId == null ||
               ((chunkTraceId == null || chunkTraceId.isEmpty) &&
                   (chunkAssistantMessageId == null ||
@@ -2171,7 +2267,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         if (type == "chat.media_ready") {
           final String? mediaMessageId = payload["messageId"]?.toString();
           final String? mediaTraceId = payload["traceId"]?.toString();
-          final String? activeTraceId = ChatTurnController.instance.activeTraceId;
+          final String? activeTraceId =
+              ChatTurnController.instance.activeTraceId;
           // 非当前轮次的迟到照片直接丢弃
           if (mediaTraceId != null &&
               mediaTraceId.isNotEmpty &&
@@ -2228,7 +2325,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             final String? dispatchedTraceId = payload["traceId"]?.toString();
             if (dispatchedTraceId != null &&
                 dispatchedTraceId.isNotEmpty &&
-                dispatchedTraceId == ChatTurnController.instance.activeTraceId) {
+                dispatchedTraceId ==
+                    ChatTurnController.instance.activeTraceId) {
               _takePendingAssistantChunkText();
               ChatTurnController.instance.activeTraceId = null;
               _disarmAgentReplyWatchdog();
@@ -2239,7 +2337,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             return;
           }
           final String? doneTraceId = payload["traceId"]?.toString();
-          final String? activeTraceId = ChatTurnController.instance.activeTraceId;
+          final String? activeTraceId =
+              ChatTurnController.instance.activeTraceId;
           if (doneTraceId != null &&
               doneTraceId.isNotEmpty &&
               activeTraceId != null &&
@@ -2300,13 +2399,17 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                   : "assistant-final");
           final String finalText = _sanitizeAssistantVisibleText(
               payload["finalText"]?.toString() ?? "");
+          // 协议分层（2026-12-20）：本轮流式内容若是 chat.turn_progress 预览，
+          // done 才是唯一正式正文，预览文字（bufferedText/占位泡）不得兜底成消息。
+          final bool progressPreview = payload["progressPreview"] == true;
           // 整段缓冲再净化一次：逐 chunk 正则抓不住跨 chunk 切开的协议标记。
-          final String sanitizedBuffered = _sanitizeAssistantVisibleText(bufferedText);
+          final String sanitizedBuffered =
+              _sanitizeAssistantVisibleText(bufferedText);
           // 服务端没有正文就是没有正文：不编一句「抱歉，暂时无法生成」塞进气泡。
           // 卡片轮（summaryCard / mediaCards / blocks）正文本就为空，由结构产出承载。
-          final String resolvedText = finalText.trim().isNotEmpty
+          final String resolvedText = progressPreview
               ? finalText
-              : sanitizedBuffered;
+              : (finalText.trim().isNotEmpty ? finalText : sanitizedBuffered);
           // 收口正文的内嵌图（行程成稿的景点实拍）即预热（2026-12-19，
           // 与手机端同口径）：正文一到就把图交给磁盘缓存后台通道，滚动到
           // 那一段时直接命中；chunk 阶段已入队的 URL 内部去重跳过。
@@ -2314,15 +2417,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           // 后台触达（2026-11-10）：用户发完消息切走，回复到达时应用内气泡
           // 不可见——系统通知弹横幅（类微信会话新消息）。正文为空的卡片轮
           // 不通知（无内容可弹）；回到前台即恢复应用内呈现，无重复打扰。
-          if (_isMobile &&
-              _appBackgrounded &&
-              resolvedText.trim().isNotEmpty) {
+          if (_isMobile && _appBackgrounded && resolvedText.trim().isNotEmpty) {
             final String trimmed = resolvedText.trim();
             unawaited(LocalNotificationService.show(
               title: (_agentName?.trim().isNotEmpty ?? false)
                   ? _agentName!.trim()
                   : "Agent",
-              body: trimmed.length > 120 ? "${trimmed.substring(0, 120)}…" : trimmed,
+              body: trimmed.length > 120
+                  ? "${trimmed.substring(0, 120)}…"
+                  : trimmed,
             ));
           }
           final String traceKey = (doneTraceId?.isNotEmpty == true)
@@ -2369,12 +2472,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
               extractEnvelopeBlocks(payload);
           // 「接下来你可以」接续建议（NEXT_UP 协议）：模型生成的下一步任务句，
           // 服务端已从正文剥离标记块。时机性内容不持久化，仅实时渲染。
-          final List<String>? followUpsFromPayload = payload["followups"] is List
-              ? (payload["followups"] as List)
-                  .map((e) => e.toString().trim())
-                  .where((e) => e.isNotEmpty)
-                  .toList()
-              : null;
+          final List<String>? followUpsFromPayload =
+              payload["followups"] is List
+                  ? (payload["followups"] as List)
+                      .map((e) => e.toString().trim())
+                      .where((e) => e.isNotEmpty)
+                      .toList()
+                  : null;
           // 真·分绿泡对账数组（2026-09-28）：服务端各气泡的 id+定稿文本。
           // 带该字段的轮次按泡收口（不走单泡 finalText 替换逻辑）。
           final List<Map<String, dynamic>>? bubblesFromPayload =
@@ -2404,135 +2508,141 @@ class _PrivateAiAppState extends State<PrivateAiApp>
               followUps: followUpsFromPayload,
               playUrl: playUrl,
               summaryCard: summaryCardFromPayload,
+              progressPreview: progressPreview,
             );
           } else {
-          // 撤回轮（chat.stream_reset，2026-11-25 车道架构）：服务端已撤回流式
-          // 块并清空气泡账本，done 不带 bubbles → 走本单条路径。
-          // 一轮一条呈现通道（2026-11-26 根因修复）：本帧 messageId 就是本轮基础
-          // id（撤回后 `outboundDoneMessageId` 回退 baseMessageId）且带整段正文时，
-          // 已落屏的分泡与它是同一份内容 → 整轮撤泡后单条落位；finalText 为空（纯
-          // 卡轮/异常收口）只撤空壳，保留已呈现的分泡。messageId 属于别的消息（后台
-          // 任务/子代理独立回复）不动本 trace 的泡——那是另一条消息。
-          String singleLaneId = messageId;
-          if (doneTraceId != null && doneTraceId.isNotEmpty) {
-            final bool speaksForTurn =
-                messageId == "assistant-$doneTraceId" ||
-                _bubbleTraceOf(messageId) == doneTraceId;
-            if (speaksForTurn && resolvedText.trim().isNotEmpty) {
-              _retractTraceBubbles(doneTraceId);
-              // done 的 id 指向已撤走的末泡时按本轮基础 id 落位，别把撤掉的
-              // 泡 id 再挂一条回屏。
-              singleLaneId = "assistant-$doneTraceId";
-            } else {
-              final List<String> shellIds = <String>[];
-              setState(() {
-                _messages.removeWhere((m) {
-                  final bool hit = m.streaming &&
-                      m.text.trim().isEmpty &&
-                      _isBubbleMessageId(m.messageId) &&
-                      _bubbleTraceOf(m.messageId) == doneTraceId;
-                  if (hit) {
-                    _assistantMessageIndexById.remove(m.messageId);
-                    shellIds.add(m.messageId);
-                  }
-                  return hit;
+            // 撤回轮（chat.stream_reset，2026-11-25 车道架构）：服务端已撤回流式
+            // 块并清空气泡账本，done 不带 bubbles → 走本单条路径。
+            // 一轮一条呈现通道（2026-11-26 根因修复）：本帧 messageId 就是本轮基础
+            // id（撤回后 `outboundDoneMessageId` 回退 baseMessageId）且带整段正文时，
+            // 已落屏的分泡与它是同一份内容 → 整轮撤泡后单条落位；finalText 为空（纯
+            // 卡轮/异常收口）只撤空壳，保留已呈现的分泡。messageId 属于别的消息（后台
+            // 任务/子代理独立回复）不动本 trace 的泡——那是另一条消息。
+            String singleLaneId = messageId;
+            if (doneTraceId != null && doneTraceId.isNotEmpty) {
+              final bool speaksForTurn =
+                  messageId == "assistant-$doneTraceId" ||
+                      _bubbleTraceOf(messageId) == doneTraceId;
+              if (speaksForTurn && resolvedText.trim().isNotEmpty) {
+                _retractTraceBubbles(doneTraceId);
+                // done 的 id 指向已撤走的末泡时按本轮基础 id 落位，别把撤掉的
+                // 泡 id 再挂一条回屏。
+                singleLaneId = "assistant-$doneTraceId";
+              } else {
+                final List<String> shellIds = <String>[];
+                setState(() {
+                  _messages.removeWhere((m) {
+                    final bool hit = m.streaming &&
+                        m.text.trim().isEmpty &&
+                        _isBubbleMessageId(m.messageId) &&
+                        _bubbleTraceOf(m.messageId) == doneTraceId;
+                    if (hit) {
+                      _assistantMessageIndexById.remove(m.messageId);
+                      shellIds.add(m.messageId);
+                    }
+                    return hit;
+                  });
                 });
-              });
-              for (final String id in shellIds) {
-                try {
-                  await _store.deleteMessage(id);
-                } catch (e) {
-                  debugPrint("[chat] retracted bubble shell delete failed: $e");
+                for (final String id in shellIds) {
+                  try {
+                    await _store.deleteMessage(id);
+                  } catch (e) {
+                    debugPrint(
+                        "[chat] retracted bubble shell delete failed: $e");
+                  }
                 }
               }
             }
-          }
-          final int? idx = _messageIndexById(singleLaneId);
-          if (idx != null) {
-            final ChatMessage previous = _messages[idx];
-            // 整轮既无正文也无结构产出 → 撤掉流式阶段留下的空泡。
-            // 失败由 error.event 表达；这里既不落空白气泡，也不填假文案。
-            final bool nothingToShow = resolvedText.trim().isEmpty &&
-                previous.text.trim().isEmpty &&
-                !hasStructuredReply;
-            if (nothingToShow) {
-              setState(() {
-                _messages.removeAt(idx);
-                _rebuildAssistantIndex();
-              });
-              try {
-                await _store.deleteMessage(previous.messageId);
-              } catch (e) {
-                debugPrint("[chat] empty bubble deleteMessage failed: $e");
+            final int? idx = _messageIndexById(singleLaneId);
+            if (idx != null) {
+              final ChatMessage previous = _messages[idx];
+              // 整轮既无正文也无结构产出 → 撤掉流式阶段留下的空泡。
+              // 失败由 error.event 表达；这里既不落空白气泡，也不填假文案。
+              final bool nothingToShow = resolvedText.trim().isEmpty &&
+                  (progressPreview || previous.text.trim().isEmpty) &&
+                  !hasStructuredReply;
+              if (nothingToShow) {
+                setState(() {
+                  _messages.removeAt(idx);
+                  _rebuildAssistantIndex();
+                });
+                try {
+                  await _store.deleteMessage(previous.messageId);
+                } catch (e) {
+                  debugPrint("[chat] empty bubble deleteMessage failed: $e");
+                }
+              } else {
+                // 默认保留流式阶段已经显示出来的正文，避免 done 到来时整段闪烁替换；
+                // 但如果 finalText 明显更“最终态”（例如带结构化卡片标记，或当前文本是原始 JSON），
+                // 则应覆盖中间态文本，否则会把工具原始返回错误地留在聊天气泡里。
+                setState(() {
+                  final String currentText = previous.text;
+                  // 摘要卡轮：卡内已是全文，done 的 finalText 为空——此时流式阶段
+                  // 显示过的长文若留在气泡里，就成了卡内卡外同一段话读两遍。
+                  final bool cardReplacesStream =
+                      summaryCardFromPayload != null &&
+                          resolvedText.trim().isEmpty;
+                  final String nextText = (progressPreview ||
+                          cardReplacesStream ||
+                          _shouldReplaceAssistantTextOnDone(
+                              currentText, resolvedText))
+                      ? resolvedText
+                      : currentText;
+                  final String? existingPlayUrl = previous.playUrl;
+                  final List<Map<String, dynamic>>? existingMediaCards =
+                      previous.mediaCards;
+                  // 优先使用 WS 下发的 mediaCards，若没有则保留已有（流式阶段已注入的）
+                  final List<Map<String, dynamic>>? resolvedMediaCards =
+                      mediaCardsFromPayload ?? existingMediaCards;
+                  _messages[idx] = ChatMessage(
+                    messageId: previous.messageId,
+                    sessionId: previous.sessionId,
+                    role: previous.role,
+                    text: nextText,
+                    timestamp: previous.timestamp,
+                    attachmentImageCount: previous.attachmentImageCount,
+                    playUrl: playUrl ?? existingPlayUrl,
+                    attachments: previous.attachments,
+                    contentType: previous.contentType,
+                    durationMs: previous.durationMs,
+                    waveform: previous.waveform,
+                    mediaCards: resolvedMediaCards,
+                    summaryCard: summaryCardFromPayload ?? previous.summaryCard,
+                    renderBlocks: renderBlocksFromPayload,
+                    replyBlocks: replyBlocksFromPayload,
+                    envelopeBlocks:
+                        envelopeBlocksFromPayload ?? previous.envelopeBlocks,
+                    followUpPrompts: followUpsFromPayload,
+                  );
+                });
+                await _store.saveMessage(_messages[idx]);
               }
+            } else if (resolvedText.trim().isEmpty && !hasStructuredReply) {
+              // 只收到 done、正文与结构产出都为空：不落气泡（服务端经 error.event 告知）
+              debugPrint(
+                  "[chat] done with no text and no cards: nothing to render");
             } else {
-              // 默认保留流式阶段已经显示出来的正文，避免 done 到来时整段闪烁替换；
-              // 但如果 finalText 明显更“最终态”（例如带结构化卡片标记，或当前文本是原始 JSON），
-              // 则应覆盖中间态文本，否则会把工具原始返回错误地留在聊天气泡里。
+              // 极端边界：完全没收到任何 chunk（只收到 done），按 done 载荷落消息
+              final ChatMessage finalMessage = ChatMessage(
+                messageId: singleLaneId,
+                sessionId: ApiConfig.effectiveActorId,
+                role: "assistant",
+                text: resolvedText,
+                timestamp: DateTime.now(),
+                playUrl: playUrl,
+                mediaCards: mediaCardsFromPayload,
+                summaryCard: summaryCardFromPayload,
+                renderBlocks: renderBlocksFromPayload,
+                replyBlocks: replyBlocksFromPayload,
+                envelopeBlocks: envelopeBlocksFromPayload,
+                followUpPrompts: followUpsFromPayload,
+              );
               setState(() {
-                final String currentText = previous.text;
-                // 摘要卡轮：卡内已是全文，done 的 finalText 为空——此时流式阶段
-                // 显示过的长文若留在气泡里，就成了卡内卡外同一段话读两遍。
-                final bool cardReplacesStream =
-                    summaryCardFromPayload != null && resolvedText.trim().isEmpty;
-                final String nextText = (cardReplacesStream ||
-                        _shouldReplaceAssistantTextOnDone(currentText, resolvedText))
-                    ? resolvedText
-                    : currentText;
-                final String? existingPlayUrl = previous.playUrl;
-                final List<Map<String, dynamic>>? existingMediaCards =
-                    previous.mediaCards;
-                // 优先使用 WS 下发的 mediaCards，若没有则保留已有（流式阶段已注入的）
-                final List<Map<String, dynamic>>? resolvedMediaCards =
-                    mediaCardsFromPayload ?? existingMediaCards;
-                _messages[idx] = ChatMessage(
-                  messageId: previous.messageId,
-                  sessionId: previous.sessionId,
-                  role: previous.role,
-                  text: nextText,
-                  timestamp: previous.timestamp,
-                  attachmentImageCount: previous.attachmentImageCount,
-                  playUrl: playUrl ?? existingPlayUrl,
-                  attachments: previous.attachments,
-                  contentType: previous.contentType,
-                  durationMs: previous.durationMs,
-                  waveform: previous.waveform,
-                  mediaCards: resolvedMediaCards,
-                  summaryCard: summaryCardFromPayload ?? previous.summaryCard,
-                  renderBlocks: renderBlocksFromPayload,
-                  replyBlocks: replyBlocksFromPayload,
-                  envelopeBlocks:
-                      envelopeBlocksFromPayload ?? previous.envelopeBlocks,
-                  followUpPrompts: followUpsFromPayload,
-                );
+                _messages.add(finalMessage);
+                _assistantMessageIndexById[singleLaneId] = _messages.length - 1;
               });
-              await _store.saveMessage(_messages[idx]);
+              await _store.saveMessage(finalMessage);
             }
-          } else if (resolvedText.trim().isEmpty && !hasStructuredReply) {
-            // 只收到 done、正文与结构产出都为空：不落气泡（服务端经 error.event 告知）
-            debugPrint("[chat] done with no text and no cards: nothing to render");
-          } else {
-            // 极端边界：完全没收到任何 chunk（只收到 done），按 done 载荷落消息
-            final ChatMessage finalMessage = ChatMessage(
-              messageId: singleLaneId,
-              sessionId: ApiConfig.effectiveActorId,
-              role: "assistant",
-              text: resolvedText,
-              timestamp: DateTime.now(),
-              playUrl: playUrl,
-              mediaCards: mediaCardsFromPayload,
-              summaryCard: summaryCardFromPayload,
-              renderBlocks: renderBlocksFromPayload,
-              replyBlocks: replyBlocksFromPayload,
-              envelopeBlocks: envelopeBlocksFromPayload,
-              followUpPrompts: followUpsFromPayload,
-            );
-            setState(() {
-              _messages.add(finalMessage);
-              _assistantMessageIndexById[singleLaneId] = _messages.length - 1;
-            });
-            await _store.saveMessage(finalMessage);
-          }
           } // 真·分绿泡：单泡兜底 else 分支收口
           // 行程卡预热/自动展开（2026-09-25）：本轮产出 travel_itinerary 卡即把
           // 载荷预注入规划窗口（常驻进程换载或隐藏拉起），用户点「打开行程规划」
@@ -2554,7 +2664,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           // 纯语音模式（岛=唯一视觉）：回复已落聊天流 → 简洁弹窗 + TTS 播报
           // + 追问窗口。弹窗/播报失败静默降级，岛条目始终反映当前阶段。
           if (PureVoiceModeController.instance.isActive.value) {
-            unawaited(PureVoiceModeController.instance.notifyReply(resolvedText));
+            unawaited(
+                PureVoiceModeController.instance.notifyReply(resolvedText));
           }
         }
         // ====== 站内信 / Agent 间消息：均归 AmbientFeedsController 总线自订阅 ======
@@ -2626,7 +2737,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             // 应用内展示即 impression：上报 viewed（服务端记为"已展示"，不算忽略，
             // 也不进接受率分母——决策卡删除后应用内无独立确认动作）
             if (deliveryId.isNotEmpty) {
-              AmbientFeedsController.instance.sendProactiveOutcome(deliveryId, "viewed");
+              AmbientFeedsController.instance
+                  .sendProactiveOutcome(deliveryId, "viewed");
             }
             // §4.3 步骤 3（与手机端 MobileChatController 同构）：通知栏里回的
             // 一句话作为**一条**用户气泡落进对话流。写入端只有服务端那一条
@@ -2637,8 +2749,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             final String replyUserText =
                 (payload["userText"]?.toString() ?? "").trim();
             if (replyRaw is Map && replyUserText.isNotEmpty) {
-              final String root =
-                  replyRaw["rootIntentId"]?.toString() ?? "";
+              final String root = replyRaw["rootIntentId"]?.toString() ?? "";
               final int? answeredRound =
                   int.tryParse(replyRaw["round"]?.toString() ?? "");
               if (root.isNotEmpty &&
@@ -2682,7 +2793,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                             channel: "websocket",
                             responded: true,
                             feedback: "positive",
-                            quietHours: AmbientFeedsController.instance.isQuietHoursNow(),
+                            quietHours: AmbientFeedsController.instance
+                                .isQuietHoursNow(),
                           );
                         },
                       )
@@ -2724,9 +2836,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         if (type == "agent.shopping_auto_ready") {
           final Object? card = payload["card"];
           if (card is Map) {
-            final Map<String, dynamic> cardMap = Map<String, dynamic>.from(card);
-            final String text = payload["text"]?.toString() ??
-                "登录搞定，价格帮你比好了——";
+            final Map<String, dynamic> cardMap =
+                Map<String, dynamic>.from(card);
+            final String text = payload["text"]?.toString() ?? "登录搞定，价格帮你比好了——";
             final String messageId = payload["messageId"]?.toString() ??
                 "shopping-auto-${DateTime.now().microsecondsSinceEpoch}";
             // 去重：重连 / 补投不得重复落卡
@@ -2776,7 +2888,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                       channel: "voice",
                       responded: true,
                       feedback: "positive",
-                      quietHours: AmbientFeedsController.instance.isQuietHoursNow(),
+                      quietHours:
+                          AmbientFeedsController.instance.isQuietHoursNow(),
                     );
                   },
                 ),
@@ -2890,8 +3003,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         if (!ApiConfig.isOssEdition && type == "agent.phone.call_connecting") {
           final String callerLabel =
               PhoneCallController.resolveCallerLabel(payload);
-          final String connectingCallId =
-              payload["callId"]?.toString() ?? "";
+          final String connectingCallId = payload["callId"]?.toString() ?? "";
 
           if (!mounted) return;
           setState(() {
@@ -2955,8 +3067,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         if (type == "reminder_popup") {
           final String title = payload["title"]?.toString() ?? "提醒";
           final String message = payload["message"]?.toString() ?? "";
-          final String attentionId =
-              payload["attentionId"]?.toString() ?? "";
+          final String attentionId = payload["attentionId"]?.toString() ?? "";
 
           // 后台触达由 MobileChatController 发系统通知（手机端唯一 owner，
           // 见 ws_event_router.dart 归属表），本分支（桌面）只负责落对话流
@@ -2974,9 +3085,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
               }
             }());
           }
-          final String reminderBody = message.trim().isNotEmpty
-              ? message.trim()
-              : title.trim();
+          final String reminderBody =
+              message.trim().isNotEmpty ? message.trim() : title.trim();
           if (mounted && reminderBody.isNotEmpty) {
             _appendAssistantText("assistant-reminder", reminderBody,
                 persist: true);
@@ -3049,7 +3159,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         if (!ApiConfig.isOssEdition && type == "agent.phone.voice_reply") {
           final String vrTranscript = payload["transcript"]?.toString() ?? "";
           if (!mounted) return;
-          PhoneCallSession.instance.appendAgentVoice(transcriptText: vrTranscript);
+          PhoneCallSession.instance
+              .appendAgentVoice(transcriptText: vrTranscript);
           final Object? vrTts = payload["tts"];
           String? vrBase64;
           if (vrTts is Map) {
@@ -3175,7 +3286,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 注意须同时看外呼窗可见性：点呼叫后 _phoneCallStatus 要等服务端
         // ringing 事件才置位，即时拒绝发生时它还是 null。
         if (type == "error.event" &&
-            (_phoneCallStatus != null || OutgoingCallLauncher.isVisible.value)) {
+            (_phoneCallStatus != null ||
+                OutgoingCallLauncher.isVisible.value)) {
           final String callErrCode = payload["code"]?.toString() ?? "";
           if (callErrCode == "PHONE_CALL_FAILED") {
             if (!mounted) return;
@@ -3276,9 +3388,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     try {
       final List<ScheduleEvent> events = await _loadTodayScheduleFuture();
       final DateTime now = DateTime.now();
-      final List<ScheduleEvent> sorted =
-          List<ScheduleEvent>.from(events)
-            ..sort((a, b) => a.startAt.compareTo(b.startAt));
+      final List<ScheduleEvent> sorted = List<ScheduleEvent>.from(events)
+        ..sort((a, b) => a.startAt.compareTo(b.startAt));
       ScheduleEvent? next;
       final List<Map<String, Object?>> agenda = <Map<String, Object?>>[];
       for (final ScheduleEvent e in sorted) {
@@ -3300,8 +3411,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         nextMap = <String, Object?>{
           "title": focus.shortTitle ?? simplifyScheduleTitle(focus.title),
           "minutesAhead": minutesAhead,
-          "trailing": IslandReminderPolicy.trailingFor(
-              minutesAhead, 0, 1),
+          "trailing": IslandReminderPolicy.trailingFor(minutesAhead, 0, 1),
           // 预告窗口提前量（服务端任务计划推导，null=不预告）：
           // 胶囊倒计时只在窗口内出场，2026-10-13 定调见 previewLeadMinutesFromTask。
           "previewLeadMinutes": focus.previewLeadMinutes,
@@ -3352,6 +3462,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     String messageId,
     String chunk, {
     bool streaming = true,
+    bool persist = true,
   }) {
     if (chunk.isEmpty) return;
     // 用带兜底的索引查询：即使索引失真也能命中已存在的消息，避免重复插入
@@ -3398,9 +3509,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         _messages.add(newMsg);
         _assistantMessageIndexById[messageId] = _messages.length - 1;
       });
-      unawaited(_store.saveMessage(newMsg).catchError((Object e) {
-        debugPrint("[chat] chunk saveMessage failed: $e");
-      }));
+      // 过程预览（chat.turn_progress）是瞬态内容：只在内存里显示，绝不落库。
+      if (persist) {
+        unawaited(_store.saveMessage(newMsg).catchError((Object e) {
+          debugPrint("[chat] chunk saveMessage failed: $e");
+        }));
+      }
     }
   }
 
@@ -3490,6 +3604,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     required List<Map<String, dynamic>>? envelopeBlocks,
     required List<String>? followUps,
     required String? playUrl,
+    bool progressPreview = false,
   }) async {
     final bool multiBubble = bubbles.length > 1;
     // 出口一次性分泡（2026-11-23）：本轮没有流式 chunk，turn_started 留下的
@@ -3503,23 +3618,21 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       _messages.removeWhere(
         (ChatMessage m) =>
             m.streaming &&
-            m.text.trim().isEmpty &&
+            (m.text.trim().isEmpty || progressPreview) &&
             (placeholderId == null || m.messageId == placeholderId),
       );
     });
     // 多泡时块序列只留卡片/媒体块；单泡（整轮一泡）块即全文视图，原样挂。
     List<Map<String, dynamic>>? lastReplyBlocks = replyBlocks;
     if (multiBubble && replyBlocks != null) {
-      final List<Map<String, dynamic>> cardOnly = replyBlocks
-          .where((b) => b["type"]?.toString() != "text")
-          .toList();
+      final List<Map<String, dynamic>> cardOnly =
+          replyBlocks.where((b) => b["type"]?.toString() != "text").toList();
       lastReplyBlocks = cardOnly.isEmpty ? null : cardOnly;
     }
     List<Map<String, dynamic>>? lastRenderBlocks = renderBlocks;
     if (multiBubble && renderBlocks != null) {
-      final List<Map<String, dynamic>> mediaOnly = renderBlocks
-          .where((b) => b["type"]?.toString() != "text")
-          .toList();
+      final List<Map<String, dynamic>> mediaOnly =
+          renderBlocks.where((b) => b["type"]?.toString() != "text").toList();
       lastRenderBlocks = mediaOnly.isEmpty ? null : mediaOnly;
     }
     // v2 信封块（P4，2026-11-10 桌面端接入，与手机端 _finalizeBubbles 同规则）：
@@ -3537,8 +3650,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           final List<Map<String, dynamic>> mediaOnlySegs = segs
               .whereType<Map>()
               .map((Map m) => Map<String, dynamic>.from(m))
-              .where((Map<String, dynamic> s) =>
-                  s["type"]?.toString() == "media")
+              .where(
+                  (Map<String, dynamic> s) => s["type"]?.toString() == "media")
               .toList(growable: false);
           if (mediaOnlySegs.isEmpty) continue;
           noText.add(<String, dynamic>{
@@ -3586,8 +3699,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                 : previous.summaryCard,
             renderBlocks: isLast ? lastRenderBlocks : previous.renderBlocks,
             replyBlocks: isLast ? lastReplyBlocks : previous.replyBlocks,
-            envelopeBlocks:
-                isLast ? (lastEnvelopeBlocks ?? previous.envelopeBlocks) : previous.envelopeBlocks,
+            envelopeBlocks: isLast
+                ? (lastEnvelopeBlocks ?? previous.envelopeBlocks)
+                : previous.envelopeBlocks,
             followUpPrompts: isLast ? followUps : previous.followUpPrompts,
             // streaming 不带 → false：定稿
           );
@@ -3614,15 +3728,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           playUrl: isLast ? playUrl : null,
           mediaCards: isLast ? mediaCards : null,
           summaryCard: isLast ? summaryCard : null,
-        renderBlocks: isLast ? lastRenderBlocks : null,
-        replyBlocks: isLast ? lastReplyBlocks : null,
-        envelopeBlocks: isLast ? lastEnvelopeBlocks : null,
-        followUpPrompts: isLast ? followUps : null,
-      );
-      setState(() {
-        _messages.add(rebuilt);
-        _assistantMessageIndexById[id] = _messages.length - 1;
-      });
+          renderBlocks: isLast ? lastRenderBlocks : null,
+          replyBlocks: isLast ? lastReplyBlocks : null,
+          envelopeBlocks: isLast ? lastEnvelopeBlocks : null,
+          followUpPrompts: isLast ? followUps : null,
+        );
+        setState(() {
+          _messages.add(rebuilt);
+          _assistantMessageIndexById[id] = _messages.length - 1;
+        });
         toSave.add(rebuilt);
       }
     }
@@ -4093,8 +4207,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     unawaited(
       LocalMediaStore.instance.saveAll(images).then((List<String> paths) {
         if (paths.isEmpty || !mounted) return;
-        final int idx =
-            _messages.indexWhere((m) => m.messageId == messageId);
+        final int idx = _messages.indexWhere((m) => m.messageId == messageId);
         if (idx < 0) return;
         setState(() {
           _messages[idx] = _messages[idx].copyWith(localMediaPaths: paths);
@@ -4167,8 +4280,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     unawaited(_flushScheduleOfflineDeletes());
     // 闹钟服务端对账（2026-10-13）：每次 WS 连上（含断线重连）都拉一次服务端
     // 活跃闹钟补挂本地——建钟那一刻不在线的闹钟由此收敛进本地库。
-    if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.iOS)) {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
       unawaited(AlarmEngine.instance.syncFromServer());
       // 推送 token 重注册：登录后 effectiveActorId 才是真实身份，连接成功
       // 时补一次（内部按 actorId 去重，同身份不重复上报）。
@@ -4192,10 +4306,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 只对注册账号自检（产品规则：所有用户都必须注册，不存在游客推送通道）。
     if (!actorId.contains("@")) return;
     try {
-      final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/proactivity/push/status");
-      final http.Response res = await NbHttp
-          .get(uri)
-          .timeout(const Duration(seconds: 12));
+      final Uri uri =
+          Uri.parse("${ApiConfig.httpBase}/api/proactivity/push/status");
+      final http.Response res =
+          await NbHttp.get(uri).timeout(const Duration(seconds: 12));
       if (res.statusCode != 200) return;
       final Map<String, dynamic> body =
           jsonDecode(res.body) as Map<String, dynamic>;
@@ -4233,7 +4347,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 字段从未上过线——用户「明明授权了」却无法远程核实。
         bool listenerEnabled = false;
         try {
-          listenerEnabled = await PhoneCaptureService.instance.isListenerEnabled();
+          listenerEnabled =
+              await PhoneCaptureService.instance.isListenerEnabled();
         } catch (_) {
           // 非 Android / 通道未就绪：按未授权处理
         }
@@ -4352,7 +4467,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       _persistSentMediaLocally(
         userMessage.messageId,
         <Uint8List>[
-          for (final VisionWireFrame f in attachmentFrames) _asUint8List(f.bytes),
+          for (final VisionWireFrame f in attachmentFrames)
+            _asUint8List(f.bytes),
         ],
       );
     }
@@ -4461,8 +4577,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         RegExp(r"\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]");
     // 与手机端同口径：卡只活在结构化块里，text 是气泡正文。无标记块时不得
     // 把卡 JSON 追加进 text（分泡轮信封只剩卡块、正文回退直读 text，追加即泄漏）。
-    final String nextText =
-        marker.hasMatch(msg.text) ? msg.text.replaceFirst(marker, block) : msg.text;
+    final String nextText = marker.hasMatch(msg.text)
+        ? msg.text.replaceFirst(marker, block)
+        : msg.text;
     final ChatMessage replaced = msg.copyWith(
       text: nextText,
       renderBlocks: msg.renderBlocks == null
@@ -4491,9 +4608,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   ) {
     final List<Map<String, dynamic>> out = <Map<String, dynamic>>[
       for (final Map<String, dynamic> b in blocks)
-        b["type"] == "card"
-            ? <String, dynamic>{...b, "card": cardMap}
-            : b,
+        b["type"] == "card" ? <String, dynamic>{...b, "card": cardMap} : b,
     ];
     if (!out.any((Map<String, dynamic> b) => b["type"] == "card")) {
       out.add(<String, dynamic>{"type": "card", "card": cardMap});
@@ -4690,8 +4805,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// WS 一恢复（或轮询发现自己已连上）立即停。
   void _startInboxFallbackPolling() {
     if (_inboxFallbackTimer != null) return;
-    _inboxFallbackTimer =
-        Timer.periodic(const Duration(seconds: 60), (_) {
+    _inboxFallbackTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       if (_ws.isConnected) {
         _stopInboxFallbackPolling();
         return;
@@ -5004,8 +5118,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   Future<void> _handleTaskPlaneResultDone(Map<String, dynamic> payload) async {
     final String messageId = payload["messageId"]?.toString() ??
         "assistant-task-${DateTime.now().microsecondsSinceEpoch}";
-    final String finalText = _sanitizeAssistantVisibleText(
-        payload["finalText"]?.toString() ?? "");
+    final String finalText =
+        _sanitizeAssistantVisibleText(payload["finalText"]?.toString() ?? "");
     // 后台任务结果里的正文内嵌图同样即预热（2026-12-19）：任务面产出的
     // 行程/图文结果与前台轮次共用同一套媒体缓存链路。
     warmIncomingTextMedia(finalText);
@@ -5026,12 +5140,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 回复信封块：任务面 done 与前台轮次同构，服务端已把卡片标记确定性拆成
     // text/card 序列（行程卡收尾独立成块）——优先按 blocks 渲染，
     // 消除文本解析漂移导致的漏卡。
-    final List<Map<String, dynamic>>? replyBlocksFromPayload =
-        payload["blocks"] is List
-            ? (payload["blocks"] as List)
-                .whereType<Map<String, dynamic>>()
-                .toList()
-            : null;
+    final List<Map<String, dynamic>>? replyBlocksFromPayload = payload["blocks"]
+            is List
+        ? (payload["blocks"] as List).whereType<Map<String, dynamic>>().toList()
+        : null;
     // v2 统一信封块（P4，2026-11-10 桌面端接入，对齐前台轮次）：非 v2 帧为 null。
     final List<Map<String, dynamic>>? envelopeBlocksFromPayload =
         extractEnvelopeBlocks(payload);
@@ -5080,16 +5192,17 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 行程载荷预注入规划窗口（常驻换载或隐藏拉起），点「打开行程规划」零等待。
     // 与前台轮次 done 分支的预热同款；只认 blocks 里的行程卡（text 已被
     // 服务端收口，标记仍在，双路解析等价，这里走 blocks 与渲染同源）。
-    final Map<String, dynamic>? travelCardJson = (replyBlocksFromPayload ?? const <Map<String, dynamic>>[])
-        .where((b) => b["type"]?.toString() == "card")
-        .map((b) => b["card"] as Map<String, dynamic>?)
-        .firstWhere(
-          (c) => c?["cardType"]?.toString() == "travel_itinerary",
-          orElse: () => null,
-        );
+    final Map<String, dynamic>? travelCardJson =
+        (replyBlocksFromPayload ?? const <Map<String, dynamic>>[])
+            .where((b) => b["type"]?.toString() == "card")
+            .map((b) => b["card"] as Map<String, dynamic>?)
+            .firstWhere(
+              (c) => c?["cardType"]?.toString() == "travel_itinerary",
+              orElse: () => null,
+            );
     if (travelCardJson != null) {
-      unawaited(
-          TravelPlanWindowLauncher.warm(AgentResultData.fromJson(travelCardJson)));
+      unawaited(TravelPlanWindowLauncher.warm(
+          AgentResultData.fromJson(travelCardJson)));
     }
   }
 
@@ -5153,14 +5266,14 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         messageIds: turnIds,
       ));
     } else {
-      unawaited(_notifyServerDeleteTurn(messageId, null,
-          messageIds: turnIds));
+      unawaited(_notifyServerDeleteTurn(messageId, null, messageIds: turnIds));
     }
 
     if (!mounted) return;
     final Set<String> removedIds = turnIds.toSet();
     setState(() {
-      _messages.removeWhere((ChatMessage m) => removedIds.contains(m.messageId));
+      _messages
+          .removeWhere((ChatMessage m) => removedIds.contains(m.messageId));
       // 本轮可能挂着后台任务回执 / 排队中的追问，一并清索引，避免删完后
       // 回执按 messageId 找不到宿主消息、排队集合里残留已消失的 id。
       _taskReceiptMessageIdByTaskId
@@ -5186,32 +5299,28 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     List<String>? messageIds,
   }) async {
     try {
-      final http.Response res = await NbHttp
-          .post(
-            Uri.parse("${ApiConfig.httpBase}/api/chat-data/delete-turn"),
-            headers: <String, String>{
-              "Content-Type": "application/json",
-              ...AccessCredentialStore.instance.authHeaders,
-            },
-            body: jsonEncode(<String, dynamic>{
-              "sessionId": ApiConfig.effectiveActorId,
-              "messageId": userMessageId,
-              if (messageIds != null && messageIds.isNotEmpty)
-                "messageIds": messageIds,
-              if (userText != null && userText.trim().isNotEmpty)
-                "text": userText.trim(),
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
+      final http.Response res = await NbHttp.post(
+        Uri.parse("${ApiConfig.httpBase}/api/chat-data/delete-turn"),
+        headers: <String, String>{
+          "Content-Type": "application/json",
+          ...AccessCredentialStore.instance.authHeaders,
+        },
+        body: jsonEncode(<String, dynamic>{
+          "sessionId": ApiConfig.effectiveActorId,
+          "messageId": userMessageId,
+          if (messageIds != null && messageIds.isNotEmpty)
+            "messageIds": messageIds,
+          if (userText != null && userText.trim().isNotEmpty)
+            "text": userText.trim(),
+        }),
+      ).timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) {
-        debugPrint(
-            "[chat] delete-turn HTTP ${res.statusCode}: ${res.body}");
+        debugPrint("[chat] delete-turn HTTP ${res.statusCode}: ${res.body}");
         return;
       }
       final Object? decoded = jsonDecode(res.body);
       if (decoded is Map && decoded["ok"] != true) {
-        debugPrint(
-            "[chat] delete-turn 服务端未命中: reason=${decoded["reason"]}");
+        debugPrint("[chat] delete-turn 服务端未命中: reason=${decoded["reason"]}");
       }
     } catch (e) {
       // 服务端不可达：本地删除已生效，忽略（下次对话由线程自然重建）
@@ -5287,9 +5396,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           "full": "1",
           if (afterSeq != null) "afterSeq": "$afterSeq",
         });
-        final http.Response res = await NbHttp
-            .get(uri)
-            .timeout(const Duration(seconds: 15));
+        final http.Response res =
+            await NbHttp.get(uri).timeout(const Duration(seconds: 15));
         if (res.statusCode != 200) return;
         final Map<String, dynamic> body =
             jsonDecode(res.body) as Map<String, dynamic>;
@@ -5298,12 +5406,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 凭据未就绪被裁决成 guest）说明拉到的不是当前身份的历史——
         // 跳过本次回填，等凭据/触发面恢复后再补。桌面端无闸门，return
         // 即重试；旧服务端不下发 actorId 时空串跳过校验（兼容）。
-        final String expectedActor =
-            (AccessCredentialStore.instance.hasCredentials &&
-                    (AccessCredentialStore.instance.userId?.isNotEmpty ??
-                        false))
-                ? AccessCredentialStore.instance.userId!
-                : ApiConfig.effectiveActorId;
+        final String expectedActor = (AccessCredentialStore
+                    .instance.hasCredentials &&
+                (AccessCredentialStore.instance.userId?.isNotEmpty ?? false))
+            ? AccessCredentialStore.instance.userId!
+            : ApiConfig.effectiveActorId;
         final String echoedActor = body["actorId"]?.toString() ?? "";
         if (echoedActor.isNotEmpty && echoedActor != expectedActor) {
           debugPrint(
@@ -5341,8 +5448,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 删除 / 清空标记（2026-12-13）：别的设备删掉的轮次、清空掉的历史，
       // 本机一并移除。清空只应用比本机已应用过更新的那一次。
       bool removedAny = false;
-      final int appliedClearedAt = readHistorySeqCursor(await _store
-              .getPreference(historyClearedAtPrefKey(actorId))) ??
+      final int appliedClearedAt = readHistorySeqCursor(
+              await _store.getPreference(historyClearedAtPrefKey(actorId))) ??
           0;
       final int clearBefore = clearedAt > appliedClearedAt ? clearedAt : 0;
       if (deletedTurnIds.isNotEmpty || clearBefore > 0) {
@@ -5351,8 +5458,7 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           final String? anchor = turnAnchorOfMessage(m);
           if (deletedTurnIds.contains(m.messageId) ||
               (anchor != null && deletedTurnIds.contains(anchor)) ||
-              (clearBefore > 0 &&
-                  chatMessageTimelineKey(m) <= clearBefore)) {
+              (clearBefore > 0 && chatMessageTimelineKey(m) <= clearBefore)) {
             doomed.add(m.messageId);
           }
         }
@@ -5414,17 +5520,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         }
       }
 
-      // 轮次归属：回填的回复行同样内嵌本轮锚点（assistant-<anchorId>-hist-N），
-      // 删除这一轮时按 id 归属才能精确摘除；无锚的孤儿轮保持自身临时 id。
-      for (final List<ChatMessage> turn in turns) {
-        if (turn.first.role != "user") continue;
-        final String anchorId = turn.first.messageId;
-        for (int i = 1; i < turn.length; i++) {
-          turn[i] = turn[i].copyWith(
-            messageId: "assistant-$anchorId-hist-${i - 1}",
-          );
-        }
-      }
+      // 轮次归属（2026-12-20 ID 统一）：回填解析器已直接给出规范消息 id
+      // （首条 `assistant-<本轮锚id>`，后续 `-b2/-b3…`），不再重写成旧
+      // `-hist-N` 别名；轮次归属由 turnAnchorOfMessage 按规范后缀精确判定。
 
       // 分泡回填消息的最终 id 集合（2026-11-13）：锚定 id 重写完成后收集，
       // 传给 assistantKnown 调整去重口径（同文分泡是刻意形态，不互相吞并）。
@@ -5509,12 +5607,34 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             .toList();
       }
 
+      // 分泡 id 与单泡基础 id 等价：`assistant-<mid>-bN` ↔ `assistant-<mid>`。
+      // 旧版历史回填把单泡存成基础 id，新版实时/回填均为 `-bN`，两侧互认防重复。
+      final RegExp bubbleSuffixRe = RegExp(r"(?:-b\d+|-bf|-hist-\d+)$");
+      bool assistantIdMatchesLocal(String id) {
+        if (id.isEmpty) return false;
+        if (localAssistantIds.contains(id)) return true;
+        final String base = id.replaceFirst(bubbleSuffixRe, "");
+        if (base != id && localAssistantIds.contains(base)) return true;
+        for (final String lid in localAssistantIds) {
+          if (lid.replaceFirst(bubbleSuffixRe, "") == id) return true;
+        }
+        return false;
+      }
+
+      // 助手消息 id → 所属轮的用户锚 id：`assistant-<uid>` / `assistant-<uid>-bN`。
+      String userAnchorIdOfAssistant(String assistantId) {
+        if (!assistantId.startsWith("assistant-")) return "";
+        return assistantId
+            .substring("assistant-".length)
+            .replaceFirst(RegExp(r"(?:-b(f|\d+)|-hist-\d+)$"), "");
+      }
+
       bool assistantKnown(ChatMessage m, {ChatMessage? anchor}) {
         final String text = m.text.trim();
         // 稳定 id 命中 = 同一条消息（2026-12-14 统一消息日志，主流口径）：
         // 历史下发的 `assistant-<用户消息 id>` 与直播流助手泡同 id，
         // 文本包含关系降级为旧服务端/旧数据的兜底。
-        if (m.messageId.isNotEmpty && localAssistantIds.contains(m.messageId)) {
+        if (m.messageId.isNotEmpty && assistantIdMatchesLocal(m.messageId)) {
           return true;
         }
         // 纯媒体卡轮正文为空：空正文不能参与文本去重（会把所有图片消息
@@ -5524,15 +5644,15 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         }
         final bool fromBubbles = bubbleBackfillIds.contains(m.messageId);
         // 分泡回填消息跳过批量内精确文本去重：同文分泡是刻意形态，逐泡都要落。
-        if (!fromBubbles && backfilledAssistantTexts.contains(text)) return true;
+        if (!fromBubbles && backfilledAssistantTexts.contains(text))
+          return true;
         Iterable<ChatMessage> dedupeScope = fromBubbles
             ? localAssistants.take(preexistingAssistantCount)
             : localAssistants;
         // 包含关系去重只认同一轮：跨轮会把「同一句问两遍→同样的短回复」
         // 第二条误判为重复吞掉（2026-12-19 根修）。
         if (anchor != null) {
-          final List<ChatMessage> sameTurn =
-              localAssistantsOfTurn(anchor);
+          final List<ChatMessage> sameTurn = localAssistantsOfTurn(anchor);
           dedupeScope = isAuthoritativeAnchorId(anchor.messageId.trim())
               ? sameTurn
               : sameTurn.isNotEmpty
@@ -5604,10 +5724,62 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
 
       bool mutated = removedAny;
+      // 服务端已撤回的泡不在本地留残影（2026-12-20，与手机端同口径）：本批
+      // 历史带了用户锚 uid 的权威记录、但该锚下没有任何助手成品 → 该轮服务端
+      // 只有语音条等无正文回复（语音投递轮 done 前已 stream_reset 撤回垫话），
+      // 本地当时直播落盘的 `assistant-<uid>-bN` 垫话泡一并清掉。
+      if (!merged.any((m) => m.streaming)) {
+        final Set<String> authoritativeUserAnchors = <String>{};
+        final Set<String> anchorsWithServerAssistant = <String>{};
+        for (final ChatMessage m in incoming) {
+          if (m.role == "user" && m.messageId.isNotEmpty) {
+            authoritativeUserAnchors.add(m.messageId);
+          } else if (m.role == "assistant") {
+            final String uid = userAnchorIdOfAssistant(m.messageId);
+            if (uid.isNotEmpty) anchorsWithServerAssistant.add(uid);
+          }
+        }
+        final List<ChatMessage> staleRetracted = <ChatMessage>[];
+        for (final ChatMessage m in merged) {
+          if (m.role != "assistant" || m.text.trim().isEmpty) continue;
+          final String uid = userAnchorIdOfAssistant(m.messageId);
+          if (uid.isEmpty) continue;
+          if (!authoritativeUserAnchors.contains(uid)) continue;
+          if (anchorsWithServerAssistant.contains(uid)) continue;
+          staleRetracted.add(m);
+        }
+        for (final ChatMessage m in staleRetracted) {
+          merged.removeWhere((x) => x.messageId == m.messageId);
+          localAssistantIds.remove(m.messageId);
+          localAssistants.removeWhere((x) => x.messageId == m.messageId);
+          unawaited(_store.deleteMessage(m.messageId).catchError((Object e) {
+            debugPrint("[chat] retracted bubble cleanup failed: $e");
+          }));
+        }
+        if (staleRetracted.isNotEmpty) mutated = true;
+      }
       for (final List<ChatMessage> turn in turns) {
         if (turnExistsLocally(turn)) continue;
+        final ChatMessage? turnAnchor =
+            turn.first.role == "user" ? turn.first : null;
         for (final ChatMessage m in turn) {
-          if (m.role == "assistant" && assistantKnown(m, anchor: turn.first)) {
+          // 助手独立成组时 turn 里没有 user 锚：从消息 id 反推用户锚再定位
+          // 同轮本地助手消息（把助手自己当锚会让去重范围变空集 → 重启后
+          // 同一句话多渲染一遍，2026-12-20 根修）。
+          ChatMessage? anchor = turnAnchor;
+          if (anchor == null && m.role == "assistant") {
+            final String uid = userAnchorIdOfAssistant(m.messageId);
+            if (uid.isNotEmpty && localUserIds.contains(uid)) {
+              anchor = ChatMessage(
+                messageId: uid,
+                sessionId: m.sessionId,
+                role: "user",
+                text: "",
+                timestamp: m.timestamp,
+              );
+            }
+          }
+          if (m.role == "assistant" && assistantKnown(m, anchor: anchor)) {
             if (upgradeSameIdAssistant(m)) mutated = true;
             if (upgradePartialAssistant(m)) mutated = true;
             continue;
@@ -5737,8 +5909,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// AmbientFeedsController 端口装配：编排层在控制器，呈现层留这里。
   void _configureAmbientFeeds() {
     final AmbientFeedsController c = AmbientFeedsController.instance;
-    c.removeScheduleForDeletedTask = (String taskId) =>
-        removeLocalScheduleForDeletedTask(_store, taskId);
+    c.removeScheduleForDeletedTask =
+        (String taskId) => removeLocalScheduleForDeletedTask(_store, taskId);
     c.syncSchedule = _syncScheduleFromServer;
     // 到点提醒落对话流（2026-11-23）：桌面端提醒文字进上下文的唯一出口，
     // 与手机端 agent.proactive_message(schedule_reminder) 落流同形态。
@@ -5778,9 +5950,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                     _inboxState.applyRead(ids: [messageId]);
                     _publishInboxState();
                     unawaited(
-                      _inboxApi
-                          .markRead(ids: [messageId])
-                          .then((_) => _refreshInboxSnapshot()),
+                      _inboxApi.markRead(ids: [messageId]).then(
+                          (_) => _refreshInboxSnapshot()),
                     );
                   },
                 ),
@@ -6240,8 +6411,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     );
   }
 
-  Future<void> _handleUpdateAvailablePush(Map<String, dynamic> manifestJson) async {
-    if (kIsWeb || !(Platform.isWindows || Platform.isAndroid) || kDebugMode) return;
+  Future<void> _handleUpdateAvailablePush(
+      Map<String, dynamic> manifestJson) async {
+    if (kIsWeb || !(Platform.isWindows || Platform.isAndroid) || kDebugMode)
+      return;
     if (manifestJson.isEmpty) return;
     final manifest = ClientManifest.fromJson(manifestJson);
     unawaited(InstallIdentity.instance.saveChannel(manifest.channel));
@@ -6478,7 +6651,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 配置到达先补报一次：否则最长要等一个间隔（缺省 5 分钟）服务端才有新坐标。
     // 重连风暴会重复下发配置，1 分钟内已报过就不再触发一次新 GPS。
     final DateTime? last = _lastContinuousReportAt;
-    if (last == null || DateTime.now().difference(last) > const Duration(minutes: 1)) {
+    if (last == null ||
+        DateTime.now().difference(last) > const Duration(minutes: 1)) {
       unawaited(_reportContinuousLocation());
     }
   }
@@ -6536,7 +6710,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       );
       return;
     }
-    _serverContinuousActive = await ClientLocationService.startServerContinuousTracking(
+    _serverContinuousActive =
+        await ClientLocationService.startServerContinuousTracking(
       onFix: _sendContinuousReport,
     );
   }
@@ -6556,12 +6731,14 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         _stopContinuousLocationTracking();
         return;
       }
-      final AppLifecycleState? lifecycle = WidgetsBinding.instance.lifecycleState;
+      final AppLifecycleState? lifecycle =
+          WidgetsBinding.instance.lifecycleState;
       final bool foreground =
           lifecycle == null || lifecycle == AppLifecycleState.resumed;
       if (!foreground) {
         final DateTime now = DateTime.now();
-        final ClientLocationPayload? last = ClientLocationService.lastKnownPayload;
+        final ClientLocationPayload? last =
+            ClientLocationService.lastKnownPayload;
         final DateTime? lastAt = last == null
             ? null
             : DateTime.tryParse(last.capturedAt ?? "") ??
@@ -6655,7 +6832,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       }
       final DynamicIslandLauncher launcher = DynamicIslandLauncher.instance;
       await launcher.setAgenda(agenda);
-      final DynamicIslandController controller = DynamicIslandController.instance;
+      final DynamicIslandController controller =
+          DynamicIslandController.instance;
       final ScheduleEvent? focus = next;
       if (focus != null) {
         final int minutesAhead =
@@ -6689,8 +6867,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 黑层放行条件：过渡最短停留/淡出走完（onAnimationComplete →
     // _bootAnimDone）由 [BootAnimation.ready] 把关；ready 需初始化与预加载
     // 都落地（或超时兜底），否则黑层保持不透明遮罩。
-    final bool bootReady = _bootPreloadTimedOut ||
-        (_isInitialized && _bootPreloadDone);
+    final bool bootReady =
+        _bootPreloadTimedOut || (_isInitialized && _bootPreloadDone);
     final bool hideBoot = !_playBootAnimation || _bootAnimDone;
     final int bootEpoch = _bootEpoch;
     // 根部 Stack（boot 动画覆盖层）位于 MaterialApp 之上，须自带 Directionality，
@@ -6759,14 +6937,13 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 的旧偏好把语音已读集合（voicePlaybackReadIds）冲掉，表现为听完语音
         // 消掉红点，重启/重新登录又全部变回未读红点。
         final MobileChatController? existing = _mobileChatController;
-        final MobileChatController chat =
-            existing ??
-                MobileChatController(
-                  historyStore: _store,
-                  // 新注册账号无历史可等：空缓存直接放行显示空态；
-                  // 老账号重新登录（重装场景）本地为空要等首次服务端回填。
-                  awaitServerHistoryOnEmpty: !_freshAccountLogin,
-                );
+        final MobileChatController chat = existing ??
+            MobileChatController(
+              historyStore: _store,
+              // 新注册账号无历史可等：空缓存直接放行显示空态；
+              // 老账号重新登录（重装场景）本地为空要等首次服务端回填。
+              awaitServerHistoryOnEmpty: !_freshAccountLogin,
+            );
         if (existing == null) {
           _mobileChatController = chat;
           _attachMobileBootGate(chat);
@@ -6917,7 +7094,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
   /// 消费一轮全部待处理的通知打开请求（主会话归位 → 消息落流 → 切对话页 →
   /// 权威内容对账 → 绘制帧落地）。返回时首屏内容已经具备上屏条件。
-  Future<void> _consumePendingNotificationOpen(MobileChatController chat) async {
+  Future<void> _consumePendingNotificationOpen(
+      MobileChatController chat) async {
     while (_hasPendingNotificationOpen) {
       if (!mounted || _mobileChatController != chat) return;
       final Map<String, dynamic>? payload = _pendingNotificationPayload;
@@ -6958,7 +7136,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 切到对话 tab，并等这一帧真正画出来（上面所有 setState 的数据）。
       _applyWidgetRoute("chat");
       await _waitMainShellFirstFrames();
-      debugPrint("[notification-open] 已消费 intent=${intentId.isEmpty ? "-" : intentId} "
+      debugPrint(
+          "[notification-open] 已消费 intent=${intentId.isEmpty ? "-" : intentId} "
           "delivery=${deliveryId.isEmpty ? "-" : deliveryId}");
     }
   }
@@ -7112,62 +7291,67 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                       child: Stack(
                         clipBehavior: Clip.none,
                         children: <Widget>[
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        AppSidebar(
-                          tabIndex: _tabIndex,
-                          onTabSelected: _selectTab,
-                          currentTheme: _themeChoice,
-                          onSetLightTheme: _setLightTheme,
-                          onSetDarkTheme: _setDarkTheme,
-                          onSetSystemTheme: _setSystemTheme,
-                          inboxUnread: _inboxUnread,
-                          onInboxUnreadChanged: (int unread) {
-                            if (mounted) {
-                              _inboxState.applyUnreadCount(unread);
-                              setState(() => _inboxUnread = _inboxState.unreadCount);
-                            }
-                          },
-                          onOpenSettings: _openSettings,
-                          onCheckUpdate: _checkForUpdateManually,
-                          onOpenUserMenuFeedback: _openUserMenuFeedback,
-                          onOpenDevices: _openDevicesPage,
-                          userName: _accountEmail?.split("@").first ?? "king",
-                          userAvatarUrl: UserAvatarApi.resolveUrl(_userAvatarPath),
-                          onSetAvatar: _setUserAvatar,
-                          onLogout: _logout,
-                        ),
-                        VerticalDivider(
-                          width: 1,
-                          thickness: 1,
-                          color: AppPalette.resolveSidebarSeparator(variant),
-                        ),
-                        Expanded(
-                          child: RepaintBoundary(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                                // 对话 Tab 顶部原有一条 40px 空 AppBar（kTabTitles
-                                // 全为空串，纯占位）。2026-11-27 起删除：让桌面
-                                // 数字人头像+名字直接顶到对话区最上方。自绘标题栏
-                                // AppWindowTitleBar 保留，窗口拖拽/关闭不受影响。
-                                Expanded(
-                                  child: MainPanel(
-                                    child: _buildMainContent(),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              AppSidebar(
+                                tabIndex: _tabIndex,
+                                onTabSelected: _selectTab,
+                                currentTheme: _themeChoice,
+                                onSetLightTheme: _setLightTheme,
+                                onSetDarkTheme: _setDarkTheme,
+                                onSetSystemTheme: _setSystemTheme,
+                                inboxUnread: _inboxUnread,
+                                onInboxUnreadChanged: (int unread) {
+                                  if (mounted) {
+                                    _inboxState.applyUnreadCount(unread);
+                                    setState(() =>
+                                        _inboxUnread = _inboxState.unreadCount);
+                                  }
+                                },
+                                onOpenSettings: _openSettings,
+                                onCheckUpdate: _checkForUpdateManually,
+                                onOpenUserMenuFeedback: _openUserMenuFeedback,
+                                onOpenDevices: _openDevicesPage,
+                                userName:
+                                    _accountEmail?.split("@").first ?? "king",
+                                userAvatarUrl:
+                                    UserAvatarApi.resolveUrl(_userAvatarPath),
+                                onSetAvatar: _setUserAvatar,
+                                onLogout: _logout,
+                              ),
+                              VerticalDivider(
+                                width: 1,
+                                thickness: 1,
+                                color:
+                                    AppPalette.resolveSidebarSeparator(variant),
+                              ),
+                              Expanded(
+                                child: RepaintBoundary(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: <Widget>[
+                                      // 对话 Tab 顶部原有一条 40px 空 AppBar（kTabTitles
+                                      // 全为空串，纯占位）。2026-11-27 起删除：让桌面
+                                      // 数字人头像+名字直接顶到对话区最上方。自绘标题栏
+                                      // AppWindowTitleBar 保留，窗口拖拽/关闭不受影响。
+                                      Expanded(
+                                        child: MainPanel(
+                                          child: _buildMainContent(),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
-                        ),
-                      ],
-                    ),
-                    // 右侧面板：顶到自绘标题栏下沿（Stack 顶端），
-                    // 在面板宽度范围内覆盖 AppBar / 主内容。
-                    // side 模式 288px，split 模式动态宽度。
-                    // 仅在 chat tab + 宽屏时显示。
-                    _buildRightPanelOverlay(),
+                          // 右侧面板：顶到自绘标题栏下沿（Stack 顶端），
+                          // 在面板宽度范围内覆盖 AppBar / 主内容。
+                          // side 模式 288px，split 模式动态宽度。
+                          // 仅在 chat tab + 宽屏时显示。
+                          _buildRightPanelOverlay(),
                         ],
                       ),
                     ),
@@ -7409,7 +7593,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   ///
   /// 黑层先保证最短停留（见 [BootAnimation]），再等 [waitFor] 里本轮要遮的
   /// 预加载（对话历史/头像等）全部落地；超过 [_kBootPreloadMaxWait] 强制放行。
-  void _armBootTransition({List<Future<void>> waitFor = const <Future<void>>[]}) {
+  void _armBootTransition(
+      {List<Future<void>> waitFor = const <Future<void>>[]}) {
     final int epoch = ++_bootEpoch;
     _playBootAnimation = true;
     _bootAnimDone = false;
@@ -7453,9 +7638,9 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   }
 
   /// 手机主壳控制器首次创建：把它接入本轮启动闸门（2026-12-17 对齐主流：
-/// 「本地数据 + 点通知打开请求 + 真实绘制帧」三者齐了才放行黑层）。
-///
-/// 顺序：
+  /// 「本地数据 + 点通知打开请求 + 真实绘制帧」三者齐了才放行黑层）。
+  ///
+  /// 顺序：
   ///   1. 本地历史恢复落地（[MobileChatController.bootPreloadReady]）；
   ///   2. 原生中转队列首批取件（厂商推送点开/路由都在这条队列里）+ 通知插件
   ///      初始化（本地通知冷启动的启动载荷在 init 里读出）——先知道是不是
@@ -7557,7 +7742,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// 首启向导仅在 [freshCreated]（本次回连真正新建了账号）时触发：
   /// 已注册邮箱在任意机器登录都直达主界面（2026-10-16），称呼/名字等
   /// 账号级配置随账号走，模型接入可事后在设置页补配。
-  Future<void> _completeWebAuth(String email, {bool freshCreated = false}) async {
+  Future<void> _completeWebAuth(String email,
+      {bool freshCreated = false}) async {
     final String mail = email.trim();
     // 手机端登录成功即刻进入黑层过渡（2026-12-18 用户要求：黑层必须在点击
     // 登录之后马上出现，不能先闪回登录页）：save 内部先同步写入内存登录态
@@ -7575,12 +7761,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     unawaited(ControlPlaneAccount.ensureRegistered());
     if (!mounted) return;
     // 手机端登录/注册成功同样压纯黑过渡（2026-12-18 与已登录冷启动统一）：
-  // 此前手机端登录不压黑层，点击登录后主壳直接露出，当时本地历史还没来得及
-  // 恢复、重装场景还要等首次服务端回填，表现为「主界面内容没渲染出来/过一会
-  // 才跳出来」。现在登录成功与冷启动走同一道闸门（[ _attachMobileBootGate ]：
-  // 本地历史 / 空缓存首次回填 + 通知进入请求 + 真实绘制帧），黑层撤掉时
-  // 首屏内容已经就绪。桌面端维持原闸门+过渡（新建账号由首启向导把关）。
-  final bool playBlack = _isMobile || !freshCreated;
+    // 此前手机端登录不压黑层，点击登录后主壳直接露出，当时本地历史还没来得及
+    // 恢复、重装场景还要等首次服务端回填，表现为「主界面内容没渲染出来/过一会
+    // 才跳出来」。现在登录成功与冷启动走同一道闸门（[ _attachMobileBootGate ]：
+    // 本地历史 / 空缓存首次回填 + 通知进入请求 + 真实绘制帧），黑层撤掉时
+    // 首屏内容已经就绪。桌面端维持原闸门+过渡（新建账号由首启向导把关）。
+    final bool playBlack = _isMobile || !freshCreated;
     _freshAccountLogin = freshCreated;
     final Completer<void> avatarGate = Completer<void>();
     final Completer<void> historyGate = Completer<void>();
@@ -7600,8 +7786,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     } else {
       mobileHistoryGate.complete();
     }
-    final Future<void> historyReload = _reloadHistoryForActor(mail).whenComplete(
-        () => _completeBootGate(historyGate));
+    final Future<void> historyReload = _reloadHistoryForActor(mail)
+        .whenComplete(() => _completeBootGate(historyGate));
     setState(() {
       _accountEmail = mail;
       _needsOnboarding = freshCreated;
@@ -7619,8 +7805,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 数字人头像账号对账（2026-12-08）：重装后首启的启动对账跑的是登录前
     // 的 guest 身份（被跳过），登录完成这里身份才可用，必须当场补一次——
     // 否则本次会话头像要等下次冷启动才回来。黑层等它完成再放行。
-    unawaited(_syncAccountAvatar().whenComplete(
-        () => _completeBootGate(_bootAvatarSyncGate)));
+    unawaited(_syncAccountAvatar()
+        .whenComplete(() => _completeBootGate(_bootAvatarSyncGate)));
     // 登录成功即刻拉一次 agent 档案（2026-11-12 修复）：_loadAgentProfile
     // 此前只在 _bootstrap 跑一次，首次登录时那一次用的是登录前的 guest 身份
     // （inst_… 名下没有 agentProfile）——服务端账号名下的名字（改名管道写
@@ -7861,7 +8047,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
                   decoration: BoxDecoration(
                     color: cs.surface,
                     border: Border(
-                      top: BorderSide(color: cs.outline.withValues(alpha: 0.25)),
+                      top:
+                          BorderSide(color: cs.outline.withValues(alpha: 0.25)),
                     ),
                   ),
                   child: _buildRightPanelContent(),
@@ -8073,9 +8260,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       // 光球头像单击 → 右侧双栏面板打开 Agent 主页（窄窗口退化为全屏路由页）
       onOpenAgentHome: _openAgentHomePanel,
       // 桌面数字人头像单击 → 右侧 Agent 页面板（仅桌面宽屏渲染该入口）
-      onOpenDigitalHuman: MediaQuery.sizeOf(context).width >= kWideLayoutBreakpoint
-          ? _openDigitalHumanPanel
-          : null,
+      onOpenDigitalHuman:
+          MediaQuery.sizeOf(context).width >= kWideLayoutBreakpoint
+              ? _openDigitalHumanPanel
+              : null,
       // 任务面回执聚合（状态带「N 个任务后台进行中」）+ 逐任务取消入口
       backgroundTaskCount: _taskPlaneState.activeCount,
       onCancelBackgroundTask: _cancelBackgroundTask,
@@ -8109,4 +8297,3 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     );
   }
 }
-

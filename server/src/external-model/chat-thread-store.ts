@@ -2084,7 +2084,10 @@ export class ChatThreadStore {
       console.log("[chat-thread-store] appendTurn: dropped recap echo assistant text");
       return;
     }
-    if (!trimmed) return;
+    // 空正文不再整轮丢弃（2026-12-20 根修）：plan-execute 分支（如纯语音条回复）
+    // 的 finalText 为空时，这里若直接 return，user 轮次也不会落线程，旁聊
+    // threadSummary 恒为 0 条 → 点「新建旁聊」永远复用到同一条旧会话。
+    // 无正文时只落 user 消息（不追加空 assistant，避免污染模型上下文）。
     const msgs = this.thread(sessionId, defaultSystemPrompt);
     // turn 级幂等（2026-10-09 发言模型 I5）：同一 clientMessageId 的轮次已经落库
     // （user 消息带该 id，且其后已有 assistant 回复）→ 不再重复追加。
@@ -2115,8 +2118,10 @@ export class ChatThreadStore {
       tagUserMessageClientId(userMsg, clientMessageId);
       msgs.push(userMsg);
     }
-    const assistantMsg: ChatCompletionMessageParam = { role: "assistant", content: trimmed };
-    msgs.push(annotateMessageTimeMeta(assistantMsg, assistantAt));
+    if (trimmed) {
+      const assistantMsg: ChatCompletionMessageParam = { role: "assistant", content: trimmed };
+      msgs.push(annotateMessageTimeMeta(assistantMsg, assistantAt));
+    }
     this.trimThread(msgs, maxThreadMessages, sessionId);
     this.persistence?.scheduleSave(sessionId, msgs);
   }

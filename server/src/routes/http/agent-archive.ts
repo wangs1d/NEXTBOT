@@ -3,6 +3,7 @@
 //   GET  /api/agent-archive/soul
 //        → { doc: SOUL.md 的分层结构, entries: 演化层键值 }
 //   POST /api/agent-archive/soul        {key,value}           改一条处事层默契
+//   POST /api/agent-archive/soul/delete {key}                 删一条处事层默契
 //   POST /api/agent-archive/soul-doc    {section,line,text}   改冻结层某一句
 //
 // 边界：
@@ -18,6 +19,7 @@ import { requireActor } from "../../http/request-actor.js";
 import {
   readDispositionEntries,
   readSoulDoc,
+  removeDispositionEntry,
   updateSoulDocLine,
   upsertDispositionEntry,
 } from "../../agent/soul-store.js";
@@ -46,6 +48,19 @@ export function registerAgentArchiveRoutes(app: FastifyInstance): void {
         ok: false,
         error: "键 1-12 字、值 1-60 字；条目上限 12 条",
       });
+    }
+    return { ok: true, entries };
+  });
+
+  app.post("/api/agent-archive/soul/delete", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const body = (request.body ?? {}) as { key?: unknown };
+    const key = String(body.key ?? "").trim();
+    if (!key) return reply.code(400).send({ ok: false, error: "key required" });
+    const entries = removeDispositionEntry(key, actorId);
+    if (!entries) {
+      return reply.code(400).send({ ok: false, error: "key required" });
     }
     return { ok: true, entries };
   });

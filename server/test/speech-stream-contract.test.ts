@@ -189,19 +189,32 @@ test("撤回路径：recap echo 触发 stream_reset 并清账，done 回单条",
 
 // ── 通道与语音契约（不变量保持） ───────────────────────────────────────────
 
-test("文字块流式：chunk 携带块 id，done 用同源 bubbles 对账", () => {
+test("过程预览与正式消息分层：流式帧是瞬态 chat.turn_progress，done 用 bubbles 定稿", () => {
   assert.match(
-    publisher,
-    /type:\s*ServerEventType\.ChatAssistantChunk/,
-    "正文必须实时下发文字块（复用既有事件类型，不新开通道）",
+    protocol,
+    /ChatTurnProgress:\s*"chat\.turn_progress"/,
+    "过程预览事件必须在协议包登记",
   );
-  assert.match(handler, /buildChunkFrame\(\s*\{/, "handler 的文字块必须经统一帧构造外发");
+  assert.match(
+    handler,
+    /type:\s*ServerEventType\.ChatTurnProgress/,
+    "主链路生成中文本下发瞬态预览帧（不携带块 id/order）",
+  );
+  assert.doesNotMatch(
+    handler,
+    /buildChunkFrame\(/,
+    "消息通道不再把未定稿的流式文本当正式气泡外发",
+  );
+  assert.match(
+    handler,
+    /dropProvisionalPreview\(/,
+    "工具边界必须作废过程预览（过程话永远不进正式消息轨道）",
+  );
   assert.match(
     handler,
     /bubbleTracker\.appendStreamBlock\(/,
-    "流式块 id 必须由 BubbleTracker 统一分配",
+    "定稿分泡 id 仍由 BubbleTracker 统一分配",
   );
-  assert.match(handler, /messageId: blockId/, "chunk 的 messageId 必须是块 id");
   assert.match(
     handler,
     /messageId: bubbleTracker\.outboundDoneMessageId/,

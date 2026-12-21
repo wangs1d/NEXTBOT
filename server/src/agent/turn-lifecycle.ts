@@ -286,25 +286,9 @@ export class TurnLifecycle {
 
     // 统一消息日志（2026-12-14）：旁聊 / 笔记也落同一份 per-actor 日志，行上带
     // threadId 做线程隔离；接入时写入的图片 URL 由出口 replace 回填，不受影响。
-    void getTurnWalService()
-      .appendOrUpdateAssistant({
-        ts,
-        actorId: input.actorId,
-        threadId: input.sessionId?.trim() || input.actorId,
-        userText: input.userText,
-        assistantText: full,
-        highSignal: signal.isHighSignal,
-        messageId: input.messageId,
-        replyTs: Date.now(),
-        planExecuteUsed: input.planExecuteUsed,
-        context: memContext,
-      })
-      .catch((walErr) => {
-        console.log(`[TurnLifecycle] WAL 落盘失败（后续出口回写仍会补行）: ${walErr}`);
-      });
-
     // 事件记忆（L0）：与 WAL 同源、同一写点，失败静默；隐身/临时 actor 不写。
-    // 返回的事件 id 作为本轮记忆候选的来源标识（LTM 条目带 event_time/source_event_id）。
+    // 返回的事件 id 作为本轮记忆候选的来源标识（LTM 条目带 event_time/source_event_id），
+    // 同时随 WAL patch 行落盘（payload.eventId）——T2 夜间批据此跳过实时路径已处理的轮次。
     let provenance: TurnEventProvenance | undefined;
     if (!incognito && !isEphemeralActorId(input.actorId)) {
       const event = recordTurnEventSafely({
@@ -326,6 +310,23 @@ export class TurnLifecycle {
         }
       }
     }
+    void getTurnWalService()
+      .appendOrUpdateAssistant({
+        ts,
+        actorId: input.actorId,
+        threadId: input.sessionId?.trim() || input.actorId,
+        userText: input.userText,
+        assistantText: full,
+        highSignal: signal.isHighSignal,
+        messageId: input.messageId,
+        replyTs: Date.now(),
+        planExecuteUsed: input.planExecuteUsed,
+        context: memContext,
+        ...(provenance ? { payload: { eventId: provenance.eventId } } : {}),
+      })
+      .catch((walErr) => {
+        console.log(`[TurnLifecycle] WAL 落盘失败（后续出口回写仍会补行）: ${walErr}`);
+      });
 
     getDailyDigestService().observeTurn(input.actorId, input.userText, full, {
       priorityLines: signal.isHighSignal ? signal.extractLines : undefined,

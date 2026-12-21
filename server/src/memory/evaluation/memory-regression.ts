@@ -555,7 +555,8 @@ export function summarizeMemoryRegression(
   const duplicateCandidates = rows.reduce((n, row) => n + row.duplicates, 0);
 
   const decisionRows = evaluated.filter((row) => row.expectedDecision !== null);
-  const decisionHits = decisionRows.filter((row) => row.decision === row.expectedDecision).length;
+  // 与 violation 判定同口径：reject/decay 同属「不进长期记忆」，桶内差异不算错。
+  const decisionHits = decisionRows.filter((row) => row.decision !== null && decisionMatches(row.expectedDecision ?? "", row.decision)).length;
 
   const projectionRows = evaluated.filter((row) => row.projection.checked > 0);
   const projectionChecked = projectionRows.reduce((n, row) => n + row.projection.checked, 0);
