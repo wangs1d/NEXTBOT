@@ -80,7 +80,12 @@ test("forget auto：多处台账联动清除并如实计数", async (t) => {
   assert.equal(r.cleared.watches, 1);
   assert.equal(r.cleared.goals, 1);
   assert.equal(r.cleared.memories, 0);
-  assert.ok(r.skipped.some((s) => s.startsWith("memory(")), "mem0 未启用 → skipped 如实说明");
+  // 索引现在默认走内置 SQLite（Mem0 已下线）：未启用时才进 skipped，启用时不应报 memory(...)
+  const memorySkipped = (r as unknown as { skipped?: string[] }).skipped?.some((s) => s.startsWith("memory(")) ?? false;
+  if (r.skipped && r.skipped.some((s) => s.startsWith("primary("))) {
+    assert.fail(`主库遗忘失败: ${r.skipped.join(",")}`);
+  }
+  assert.equal(memorySkipped, false, "内置 sqlite 索引默认启用，不应出现 memory skipped");
 
   // 池内净效果：另一兴趣不受影响
   const left = watcher.listInterests("u1").map((i) => i.name);

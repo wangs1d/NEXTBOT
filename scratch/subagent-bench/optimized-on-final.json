@@ -1,0 +1,523 @@
+{
+  "label": "optimized-on-final",
+  "mode": "on",
+  "model": "deepseek-flash",
+  "dataDir": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\nextbot-subagent-bench-optimized-on-final-1798047443718",
+  "finishedAt": "2026-12-23T17:38:55.039Z",
+  "overall": {
+    "main": {
+      "calls": 17,
+      "apiPromptTokens": 282238,
+      "apiCompletionTokens": 1280,
+      "apiTotalTokens": 283518,
+      "estInputTokens": 511205,
+      "estOutputTokens": 743,
+      "toolsChars": 0,
+      "inputChars": 681602
+    },
+    "specialist": {
+      "calls": 0,
+      "apiPromptTokens": 0,
+      "apiCompletionTokens": 0,
+      "apiTotalTokens": 0,
+      "estInputTokens": 0,
+      "estOutputTokens": 0,
+      "toolsChars": 0,
+      "inputChars": 0
+    },
+    "totalApiTokens": 283518
+  },
+  "totalWallMs": 43852,
+  "results": [
+    {
+      "group": "meta",
+      "idx": 1,
+      "prompt": "帮我读取这张本地图片的元数据信息（格式、尺寸、文件大小）：C:\\Users\\Administrator\\AppData\\Local\\Temp\\nextbot-subagent-bench-optimized-on-final-1798047443718\\bench-sample.png",
+      "sessionId": "bench-optimized-on-final-meta-1798047452331",
+      "ackMs": 12,
+      "ttftMs": null,
+      "doneMs": 3869,
+      "finalText": "| 项目 | 值 |\n|---|---|\n| 格式 | PNG |\n| 尺寸 | 80 × 60 像素 |\n| 文件大小 | 10,061 字节（约 9.8 KB） |\n\n另外：色彩空间是 sRGB，不含透明通道。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 1,
+        "chat.execution_event": 2,
+        "tool.result": 1,
+        "chat.assistant_speech": 7,
+        "chat.turn_progress": 6
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "picture",
+          "action": "metadata"
+        },
+        {
+          "type": "tool.result",
+          "name": "picture"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 31118,
+          "apiCompletionTokens": 152,
+          "apiTotalTokens": 31270,
+          "estInputTokens": 57374,
+          "estOutputTokens": 99,
+          "toolsChars": 0,
+          "inputChars": 76498
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 31270
+      }
+    },
+    {
+      "group": "memory_flow",
+      "idx": 2,
+      "prompt": "帮我记住一件事：我对海鲜过敏。请记入长期记忆。",
+      "sessionId": "bench-optimized-on-final-memory_flow-1798047460524",
+      "ackMs": 7,
+      "ttftMs": null,
+      "doneMs": 3380,
+      "finalText": "记下了。以后推荐餐厅或者帮你点外卖，我会先避开海鲜。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 1,
+        "chat.execution_event": 2,
+        "tool.result": 1,
+        "chat.assistant_speech": 3,
+        "chat.turn_progress": 2
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "memory",
+          "action": "remember"
+        },
+        {
+          "type": "tool.result",
+          "name": "memory"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 32063,
+          "apiCompletionTokens": 91,
+          "apiTotalTokens": 32154,
+          "estInputTokens": 58204,
+          "estOutputTokens": 20,
+          "toolsChars": 0,
+          "inputChars": 77605
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 32154
+      }
+    },
+    {
+      "group": "memory_flow",
+      "idx": 3,
+      "prompt": "我刚才说我吃什么会过敏？帮我查一下记忆。",
+      "sessionId": "bench-optimized-on-final-memory_flow-1798047460524",
+      "ackMs": 5,
+      "ttftMs": null,
+      "doneMs": 5311,
+      "finalText": "海鲜，你说过对海鲜过敏。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "chat.assistant_speech": 2,
+        "chat.turn_progress": 1
+      },
+      "toolHints": [],
+      "usage": {
+        "main": {
+          "calls": 1,
+          "apiPromptTokens": 16972,
+          "apiCompletionTokens": 8,
+          "apiTotalTokens": 16980,
+          "estInputTokens": 30418,
+          "estOutputTokens": 9,
+          "toolsChars": 0,
+          "inputChars": 40557
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 16980
+      }
+    },
+    {
+      "group": "memory_flow",
+      "idx": 4,
+      "prompt": "看看最近你帮我做过什么事，给我看一下时间线。",
+      "sessionId": "bench-optimized-on-final-memory_flow-1798047460524",
+      "ackMs": 5,
+      "ttftMs": null,
+      "doneMs": 4566,
+      "finalText": "时间线是空的，台账里一条记录都没有。\n\n不过今天凌晨你让我干过两件事：读了一张图片的元数据，还有把海鲜过敏记进长期记忆。这两条没进到那本台账里。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 1,
+        "chat.execution_event": 2,
+        "tool.result": 1,
+        "chat.assistant_speech": 4,
+        "chat.turn_progress": 3
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "memory",
+          "action": "timeline"
+        },
+        {
+          "type": "tool.result",
+          "name": "memory"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 34085,
+          "apiCompletionTokens": 100,
+          "apiTotalTokens": 34185,
+          "estInputTokens": 61410,
+          "estOutputTokens": 54,
+          "toolsChars": 0,
+          "inputChars": 81880
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 34185
+      }
+    },
+    {
+      "group": "gallery",
+      "idx": 5,
+      "prompt": "看看我的照片图库里现在有多少张照片、有哪些照片。",
+      "sessionId": "bench-optimized-on-final-gallery-1798047486728",
+      "ackMs": 6,
+      "ttftMs": null,
+      "doneMs": 7255,
+      "finalText": "图库是空的，0 张。\n一张都没有，所以也没啥可看的。是不是还没往里导过照片？",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 1,
+        "chat.execution_event": 2,
+        "tool.result": 1,
+        "chat.assistant_speech": 4,
+        "chat.turn_progress": 3
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "picture",
+          "action": "gallery"
+        },
+        {
+          "type": "tool.result",
+          "name": "picture"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 34344,
+          "apiCompletionTokens": 92,
+          "apiTotalTokens": 34436,
+          "estInputTokens": 61958,
+          "estOutputTokens": 52,
+          "toolsChars": 0,
+          "inputChars": 82610
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 34436
+      }
+    },
+    {
+      "group": "plan",
+      "idx": 6,
+      "prompt": "帮我把‘下周去厦门玩三天’拆成多步任务计划并写下来。",
+      "sessionId": "bench-optimized-on-final-plan-1798047498299",
+      "ackMs": 6,
+      "ttftMs": null,
+      "doneMs": 5720,
+      "finalText": "计划写好了，共 7 步：\n\n1. 定日期：确定下周具体哪三天去，并查看机票、高铁和酒店价格\n2. 订往返交通：从出发地到厦门，确定去程和回程时间\n3. 订住宿：按行程选区域（思明区、中山路或曾厝垵一带），订两晚或三晚\n4. 排行程：鼓浪屿、环岛路、沙坡尾、曾厝垵、厦门大学、南普陀等，按天分配\n5. 预约门票：鼓浪屿船票、厦大预约等需提前订的项目\n6. 准备清单：证件、防晒、雨具、充电宝，出发前一天打包\n7. 出发提醒：出发当天提前出发，并设置值机、检票提醒\n\n现在进度为 0/7。要不要我先帮你查下周的机票和酒店价格？",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 2,
+        "chat.execution_event": 9,
+        "tool.result": 2,
+        "chat.assistant_speech": 12,
+        "chat.turn_progress": 11
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "plan",
+          "action": "plan_write"
+        },
+        {
+          "type": "tool.result",
+          "name": "plan"
+        },
+        {
+          "type": "tool.call",
+          "name": "travel.plan-itinerary"
+        },
+        {
+          "type": "tool.result",
+          "name": "travel.plan-itinerary"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 33031,
+          "apiCompletionTokens": 473,
+          "apiTotalTokens": 33504,
+          "estInputTokens": 59861,
+          "estOutputTokens": 263,
+          "toolsChars": 0,
+          "inputChars": 79814
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 33504
+      }
+    },
+    {
+      "group": "code_list",
+      "idx": 7,
+      "prompt": "用代码工作区工具看看当前沙箱工作区里有哪些文件。",
+      "sessionId": "bench-optimized-on-final-code_list-1798047508328",
+      "ackMs": 5,
+      "ttftMs": null,
+      "doneMs": 5810,
+      "finalText": "工作区里登不进去，那个目录根本不存在，`default` 这个工作区没建起来。\n所以现在看不到任何文件。要么工作区名字不是这个，要么还没初始化过。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 1,
+        "chat.execution_event": 2,
+        "tool.result": 1,
+        "chat.assistant_speech": 4,
+        "chat.turn_progress": 3
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "code",
+          "action": "list"
+        },
+        {
+          "type": "tool.result",
+          "name": "code"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 35466,
+          "apiCompletionTokens": 95,
+          "apiTotalTokens": 35561,
+          "estInputTokens": 63342,
+          "estOutputTokens": 55,
+          "toolsChars": 0,
+          "inputChars": 84455
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 35561
+      }
+    },
+    {
+      "group": "alarm",
+      "idx": 8,
+      "prompt": "我现在设置了哪些闹钟？",
+      "sessionId": "bench-optimized-on-final-alarm-1798047518462",
+      "ackMs": 6,
+      "ttftMs": null,
+      "doneMs": 3559,
+      "finalText": "一个都没有，你目前没设置任何闹钟。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "tool.call": 1,
+        "chat.execution_event": 2,
+        "tool.result": 1,
+        "chat.assistant_speech": 2,
+        "chat.turn_progress": 1
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "alarm",
+          "action": "alarm_list"
+        },
+        {
+          "type": "tool.result",
+          "name": "alarm"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 32808,
+          "apiCompletionTokens": 66,
+          "apiTotalTokens": 32874,
+          "estInputTokens": 59380,
+          "estOutputTokens": 13,
+          "toolsChars": 0,
+          "inputChars": 79173
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 32874
+      }
+    },
+    {
+      "group": "meta_repeat",
+      "idx": 9,
+      "prompt": "再帮我看一次这张图片的元数据：C:\\Users\\Administrator\\AppData\\Local\\Temp\\nextbot-subagent-bench-optimized-on-final-1798047443718\\bench-sample.png",
+      "sessionId": "bench-optimized-on-final-meta_repeat-1798047526337",
+      "ackMs": 6,
+      "ttftMs": null,
+      "doneMs": 4382,
+      "finalText": "又读了一遍，结果和上次一致：\n\n| 项目 | 值 |\n|---|---|\n| 文件名 | bench-sample.png |\n| 格式 | PNG |\n| 尺寸 | 80 × 60 像素 |\n| 色彩空间 | sRGB |\n| 透明通道 | 无 |\n| 文件大小 | 10,061 字节（约 9.8 KB） |\n| SHA-256 | 8833aba0…9cebb66 |\n\nEXIF 之类的拍摄信息没查到，这文件里没有。",
+      "eventCounts": {
+        "agent.embodiment.patch": 2,
+        "chat.turn_started": 1,
+        "chat.intent_detected": 1,
+        "agent.location_request": 1,
+        "chat.execution_event": 6,
+        "tool.call": 1,
+        "tool.result": 1,
+        "chat.assistant_speech": 12,
+        "chat.turn_progress": 11
+      },
+      "toolHints": [
+        {
+          "type": "tool.call",
+          "name": "picture",
+          "action": "metadata"
+        },
+        {
+          "type": "tool.result",
+          "name": "picture"
+        }
+      ],
+      "usage": {
+        "main": {
+          "calls": 2,
+          "apiPromptTokens": 32351,
+          "apiCompletionTokens": 203,
+          "apiTotalTokens": 32554,
+          "estInputTokens": 59258,
+          "estOutputTokens": 178,
+          "toolsChars": 0,
+          "inputChars": 79010
+        },
+        "specialist": {
+          "calls": 0,
+          "apiPromptTokens": 0,
+          "apiCompletionTokens": 0,
+          "apiTotalTokens": 0,
+          "estInputTokens": 0,
+          "estOutputTokens": 0,
+          "toolsChars": 0,
+          "inputChars": 0
+        },
+        "totalApiTokens": 32554
+      }
+    }
+  ]
+}

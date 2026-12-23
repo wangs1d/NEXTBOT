@@ -258,6 +258,13 @@ export interface DynamicsRouteDeps {
   subscriptionVisionExtract?: SubscriptionVisionExtract | null;
   /** 降价监控（动态页「价格监控」大卡片；未注入时区块为空） */
   shoppingCompare?: { listWatches(actorId: string): PriceWatch[] } | null;
+  /** 想法建议（2026-12-21 起在动态页最顶部卡片槽展示；未注入时 ideas 区块为空） */
+  ideas?: {
+    list(
+      actorId: string,
+      limit?: number,
+    ): Array<{ id: string; text: string; topic: string; basis?: string; createdAt: number }>;
+  } | null;
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -526,6 +533,13 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         createdAt: w.createdAt,
       }));
 
+    let ideas: Array<{ id: string; text: string; topic: string; basis?: string; createdAt: number }> = [];
+    try {
+      ideas = deps.ideas?.list(actorId, 30) ?? [];
+    } catch {
+      ideas = [];
+    }
+
     return {
       ok: true,
       generatedAt: Date.now(),
@@ -578,6 +592,17 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       priceWatches: {
         count: priceWatches.length,
         items: priceWatches,
+      },
+      // 想法建议（新→旧）：动态页把它放在最顶部的卡片槽里（卡面不写「想法」文案）
+      ideas: {
+        count: ideas.length,
+        items: ideas.map((i) => ({
+          id: i.id,
+          title: i.text,
+          text: i.text,
+          topic: i.topic,
+          createdAt: i.createdAt,
+        })),
       },
     };
   });

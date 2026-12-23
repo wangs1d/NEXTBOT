@@ -1,4 +1,5 @@
 import { getDataDir } from "../config/data-dir.js";
+import { decideMemoryAdmission } from "../memory-hub/admission.js";
 import type { MemoryManagerService } from "./memory-manager-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { NarrativeMemoryPort } from "./narrative-memory-port.js";
@@ -553,6 +554,8 @@ export class NightlyMemoryTaskService {
   private tailFactLinker: TailFactLinker | null = null;
   private memorySync: AgentMemorySyncService | null = null;
   private narrativeMemory: NarrativeMemoryPort | null = null;
+  /** 中心站生命周期维护（准入分层回收/纠正覆盖/去重/配额），装配层注入 */
+  private hubLifecycleRunner: ((actorIds?: string[]) => Promise<Record<string, unknown>>) | null = null;
   /**
    * AwarenessCortex 引用（可选）。
    * 注入后，dreaming 触发条件从"仅时间窗"升级为"时间窗 + sleeping 状态"双条件，
@@ -605,6 +608,21 @@ export class NightlyMemoryTaskService {
     this.memoryManager = memoryManager;
     this.memorySync = memorySync;
     this.narrativeMemory = narrativeMemory ?? null;
+  }
+
+  /** 注入中心站生命周期维护（夜间固化完成后清理过期时间线/派生噪声/冲突覆盖/配额） */
+  setHubLifecycleRunner(runner: ((actorIds?: string[]) => Promise<Record<string, unknown>>) | null): void {
+    this.hubLifecycleRunner = runner;
+  }
+
+  private async runHubLifecycle(actorIds?: string[]): Promise<void> {
+    if (!this.hubLifecycleRunner) return;
+    try {
+      const report = await this.hubLifecycleRunner(actorIds);
+      console.log(`[NightlyMemory] hub lifecycle: ${JSON.stringify(report)}`);
+    } catch (err) {
+      console.log(`[NightlyMemory] hub lifecycle failed (ignored): ${err}`);
+    }
   }
 
   /**
@@ -750,6 +768,7 @@ export class NightlyMemoryTaskService {
       // 对同批当天对话双写长期记忆，已移除——白天只写 journal 一份原始流水。
       result.archived = true;
       result.pipeline = await this.runDreamPhase();
+      await this.runHubLifecycle();
       result.consolidated = true;
     } catch (err) {
       result.error = err instanceof Error ? err.message : String(err);
@@ -1070,6 +1089,7 @@ export class NightlyMemoryTaskService {
     await this.migrateLegacyTailFacts(ids);
     // M3：提交后不变量自检（同 kind+subject 不得双 active / active 必须有非空证据值）。
     await this.auditFactStoreInvariants(ids);
+    await this.runHubLifecycle(ids);
   }
 
   /** 是否存在今天尚未处理的 actor（昼夜切换兜底 / 调度判定用） */
@@ -1290,6 +1310,12 @@ export class NightlyMemoryTaskService {
               target: `${time}|${role}|${dedupeKey}`,
               eventTime: `${dateKey}T${time}:00`,
             };
+            // 中心站准入：元评论/路由/主题词在固化前丢弃（仍记 op，避免整天重跑）
+            if (decideMemoryAdmission({ text: content, source: "journal:consolidate", sourceRole: role === "U" ? "user" : role }).destination === "drop") {
+              ledger.markOp(fixationOp);
+              noiseSkipped += 1;
+              continue;
+            }
             if (ledger.hasOp(fixationOp)) {
               duplicateSkipped += 1;
               compile.duplicatedOps += 1;
@@ -2084,11 +2110,24 @@ export class NightlyMemoryTaskService {
       let rejected = 0;
       const validKind = (k: unknown, allowed: string[]): k is string =>
         typeof k === "string" && allowed.includes(k);
+      // 证据行角色校验（2026-12-23）：行号必须落在用户侧日志行（U/fact/prefer）上，
+      // 不能指向 A/commit（助手发言）。提示词已写规则，这里做确定性兜底。
+      const evidenceEligibleLine = (n: number): boolean => {
+        const line = lines[n - 1] ?? "";
+        const roleMatch = line.match(/\[[^\]]*\s(U|A|fact|prefer|commit)\]\s/);
+        const role = roleMatch?.[1];
+        return role === "U" || role === "fact" || role === "prefer";
+      };
       const hasEvidence = (evidence: unknown): boolean =>
         Array.isArray(evidence) &&
         evidence.length > 0 &&
         evidence.every(
-          (n) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= maxEvidenceId,
+          (n) =>
+            typeof n === "number" &&
+            Number.isInteger(n) &&
+            n >= 1 &&
+            n <= maxEvidenceId &&
+            evidenceEligibleLine(n),
         );
 
       const facts: NightlyExtractedFact[] = [];

@@ -35,6 +35,23 @@ abstract class AlbumSource {
   /// 首页 / 下一页。[pageToken] 为 null 表示从头开始。
   Future<AlbumSourcePage> load({String? pageToken});
 
+  /// 访问授权入口：默认无需授权；设备相册覆写为统一相册权限入口。
+  Future<bool> ensureAccess() async => true;
+
+  /// 一次取回全部条目（图库大类总览用来算各分类数量与封面）。
+  /// 默认逐页拉完；设备相册走 [DeviceAlbumCache.galleryAll] 一次枚举元数据。
+  Future<List<AlbumItem>> loadAll() async {
+    final List<AlbumItem> out = <AlbumItem>[];
+    String? token;
+    for (int guard = 0; guard < 500; guard++) {
+      final AlbumSourcePage page = await load(pageToken: token);
+      out.addAll(page.items);
+      token = page.nextPageToken;
+      if (token == null || page.items.isEmpty) break;
+    }
+    return out;
+  }
+
   /// 下拉刷新时清掉来源缓存，强制重新枚举。
   void invalidateCache() {}
 
@@ -56,6 +73,58 @@ class AlbumSourcePage {
   final String? nextPageToken;
 }
 
+/// 图库大类（对齐主流相册的分类口径）：全部 / 图片 / 视频 / 截图。
+/// 图片与截图互斥，四类相加 = 全部。
+enum GalleryMediaCategory { all, image, video, screenshot }
+
+extension GalleryMediaCategoryInfo on GalleryMediaCategory {
+  String get label => switch (this) {
+        GalleryMediaCategory.all => "全部",
+        GalleryMediaCategory.image => "图片",
+        GalleryMediaCategory.video => "视频",
+        GalleryMediaCategory.screenshot => "截图",
+      };
+
+  IconData get icon => switch (this) {
+        GalleryMediaCategory.all => Icons.photo_library_outlined,
+        GalleryMediaCategory.image => Icons.photo_outlined,
+        GalleryMediaCategory.video => Icons.videocam_outlined,
+        GalleryMediaCategory.screenshot => Icons.screenshot_outlined,
+      };
+
+  bool matches(AlbumItem item) {
+    switch (this) {
+      case GalleryMediaCategory.all:
+        return true;
+      case GalleryMediaCategory.image:
+        return !item.isVideo && !item.isScreenshot;
+      case GalleryMediaCategory.video:
+        return item.isVideo;
+      case GalleryMediaCategory.screenshot:
+        return !item.isVideo && item.isScreenshot;
+    }
+  }
+}
+
+/// 文件名 / 路径像不像系统截图（Android 常见 Screenshot_*.png / 截屏、截圖；
+/// iOS 通过 PHAssetMediaSubtypePhotoScreenshot=1<<2 判断，见 [albumItemFromAsset]）。
+bool looksLikeScreenshotName({String? title, String? relativePath}) {
+  String norm(String? value) => (value ?? "").toLowerCase();
+  final String name = norm(title);
+  final String path = norm(relativePath);
+  if (name.contains("screenshot") ||
+      name.contains("screen_shot") ||
+      name.contains("screen-shot") ||
+      name.contains("screencap") ||
+      name.contains("screen_capture")) {
+    return true;
+  }
+  for (final String zh in const <String>["截屏", "截图", "截圖", "屏幕截图", "屏幕截圖"]) {
+    if (name.contains(zh) || path.contains(zh)) return true;
+  }
+  return path.contains("screenshot") || path.contains("screenshots");
+}
+
 /// 相册网格里的一张。设备来源走缩略图字节；保留 URL 字段是为了以后接入
 /// 其他来源（收藏、AI 拍照等）时无需改相册页。
 class AlbumItem {
@@ -67,6 +136,10 @@ class AlbumItem {
     this.thumbUrl,
     this.fullBytes,
     this.fullUrl,
+    this.isVideo = false,
+    this.isScreenshot = false,
+    this.duration,
+    this.videoPath,
   });
 
   final String id;
@@ -80,15 +153,40 @@ class AlbumItem {
 
   final Future<Uint8List?> Function()? fullBytes;
   final String? fullUrl;
+
+  /// 是否视频（缩略图仍是封面帧字节，播放在查看器里走 [videoPath]）。
+  final bool isVideo;
+
+  /// 是否系统截图（仅图片；与视频互斥）。
+  final bool isScreenshot;
+
+  /// 视频时长（图片为 null）。
+  final Duration? duration;
+
+  /// 视频本地文件路径（仅设备视频；null = 暂不可播放）。
+  final Future<String?> Function()? videoPath;
 }
 
 /// 设备相册资源 → 相册网格项（[DeviceAlbumSource.load] 与资料库「图库」首屏
 /// 秒显共用同一构造口径，避免两处字段漂移）。
 AlbumItem albumItemFromAsset(AssetEntity a) {
+  final bool isVideo = a.type == AssetType.video;
+  // iOS Photokit：PHAssetMediaSubtypePhotoScreenshot = 1 << 2。
+  final bool iosScreenshot = Platform.isIOS && (a.subtype & (1 << 2)) != 0;
+  final bool screenshot = !isVideo &&
+      (iosScreenshot ||
+          looksLikeScreenshotName(
+            title: a.title,
+            relativePath: a.relativePath,
+          ));
   return AlbumItem(
     id: a.id,
     title: a.title ?? "",
     takenAt: a.createDateTime,
+    isVideo: isVideo,
+    isScreenshot: screenshot,
+    duration: isVideo ? Duration(seconds: a.duration) : null,
+    videoPath: isVideo ? () async => (await a.file)?.path : null,
     thumbBytes: () => DeviceAlbumCache.instance.thumbFor(a),
     // 查看器按屏幕尺寸取 2048 预览：12MP 原图整张解码会占几十 MB，
     // 放大 4 倍也看不出差别。需要原图时仍可按 id 从系统相册取。
@@ -112,9 +210,14 @@ List<AlbumItem> cachedDeviceAlbumItems({int start = 0, int end = 60}) {
   ];
 }
 
+/// 测试 / 设计预览注入用：非 null 时覆盖 [albumSources]。
+List<AlbumSource>? debugAlbumSourcesOverride;
+
 /// 手机端只保留本地相册（云端图库已从手机相册页移除）；
 /// 桌面端没有 photo_manager，继续用云端图库。
 List<AlbumSource> get albumSources {
+  final List<AlbumSource>? override = debugAlbumSourcesOverride;
+  if (override != null) return override;
   if (Platform.isAndroid || Platform.isIOS) {
     return const <AlbumSource>[DeviceAlbumSource()];
   }
@@ -146,10 +249,13 @@ class DeviceAlbumSource extends AlbumSource {
   String get deleteHint => "删除后进入系统回收站，可恢复。";
 
   @override
+  Future<bool> ensureAccess() => DeviceAlbumCache.instance.ensureAccess();
+
+  @override
   Future<AlbumSourcePage> load({String? pageToken}) async {
     final int start = int.tryParse(pageToken ?? "") ?? 0;
     final List<AssetEntity> assets = await DeviceAlbumCache.instance
-        .range(start, start + _pageSize);
+        .galleryRange(start, start + _pageSize);
     // 与云端来源同一约定：本页一返回就把缩略图灌进共享缓存，
     // 滚动到这一页时直接命中，不再逐张转圈。
     unawaited(DeviceAlbumCache.instance.warm(assets));
@@ -160,6 +266,15 @@ class DeviceAlbumSource extends AlbumSource {
       nextPageToken:
           assets.length < _pageSize ? null : (start + _pageSize).toString(),
     );
+  }
+
+  @override
+  Future<List<AlbumItem>> loadAll() async {
+    final List<AssetEntity> assets =
+        await DeviceAlbumCache.instance.galleryAll();
+    return <AlbumItem>[
+      for (final AssetEntity a in assets) albumItemFromAsset(a),
+    ];
   }
 
   @override

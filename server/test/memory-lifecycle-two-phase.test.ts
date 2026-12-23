@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 import { AgenticMemoryLifecycleService } from "../src/agentic-memory/memory-lifecycle.js";
 import {
@@ -193,7 +193,7 @@ test("召回过滤：已归档记忆不再出现在检索结果中", async () =>
       search: async () => ({
         results: [
           { id: "archived_1", memory: "旧的手机号 13800000000", score: 0.95, metadata: { context: "main" } },
-          { id: "live_1", memory: "用户喜欢手冲咖啡", score: 0.9, metadata: { context: "main" } },
+          { id: "live_1", memory: "用户喜欢手冲咖啡", score: 0.9, metadata: { context: "main", sourceRole: "user" } },
         ],
       }),
     } as unknown as Memory;

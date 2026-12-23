@@ -68,9 +68,11 @@ const GOLDEN: GoldenCase[] = [
   { query: "明天早上九点提醒我开会", expect: ["calendar"], topK: 3 },
   { query: "我有哪些日程", expect: ["calendar"], topK: 3 },
   { query: "取消明天那个提醒", expect: ["calendar", "calendar"], topK: 3 },
-  { query: "到家的时候提醒我拿快递", expect: ["geofence"], topK: 3 },
+  // 全量收编（2026-12-23）：geofence 已不属主 Agent 工具面；位置提醒归 calendar 槽
+  { query: "到家的时候提醒我拿快递", expect: ["calendar"], topK: 3 },
   { query: "每天提醒我喝水", expect: ["calendar"], topK: 3 },
-  { query: "帮我盯着这款耳机降价", expect: ["watch.track"], topK: 3 },
+  // 降价监控归购物专家槽（watch_add）
+  { query: "帮我盯着这款耳机降价", expect: ["shopping"], topK: 3 },
 ];
 
 type DiscoverMatch = { name: string; routing?: { confidence?: number } };

@@ -1,0 +1,153 @@
+{
+  "ok": true,
+  "summary": "「小米充电宝10000mAh」已比价 1 家，聚合出 3 组报价；淘宝、京东、拼多多这次没取到报价（无匹配或读取失败）\n【已取到报价】\n- 苏宁易购 ¥69 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源 https://product.suning.com/0070977076/12453905288.html\n- 苏宁易购 ¥159 小米磁吸自带线充电宝10000 33W灰色快充大容量超薄小巧迷你移动电源 https://product.suning.com/0070977076/12453880372.html\n- 苏宁易购 ¥159 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机 https://product.suning.com/0070977076/12453989643.html\n【未取到报价的平台】\n- 淘宝：需要登录（未完成）\n- 京东：需要登录（未完成）\n- 拼多多：需要登录（未完成）\n【约束】只能复述上面清单里的价格；清单里没有的平台绝对不要给出价格；不要为未取到报价的平台估算或编造价格。",
+  "query": "小米充电宝10000mAh",
+  "platforms": [
+    "suning",
+    "taobao",
+    "jd",
+    "pdd"
+  ],
+  "searchedPlatforms": [
+    "suning"
+  ],
+  "groups": [
+    {
+      "normalizedTitle": "小米充电宝10000大容量22.5w黑色自带线轻薄小巧便携快充移动电源",
+      "matchType": "exact",
+      "confidence": 1,
+      "minPriceCny": 69,
+      "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e",
+      "specTokens": [
+        "22.5w"
+      ],
+      "offers": [
+        {
+          "platform": "suning",
+          "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+          "priceCny": 69,
+          "url": "https://product.suning.com/0070977076/12453905288.html",
+          "itemId": "12453905288",
+          "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e",
+          "fetchedAt": 1798005544418
+        },
+        {
+          "platform": "suning",
+          "title": "小米充电宝10000大容量22.5W银色自带线轻薄小巧便携快充移动电源",
+          "priceCny": 79.9,
+          "url": "https://product.suning.com/0010328335/12453905286.html",
+          "itemId": "12453905286",
+          "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+          "fetchedAt": 1798005544418
+        }
+      ]
+    },
+    {
+      "normalizedTitle": "小米磁吸自带线充电宝10000 33w灰色快充大容量超薄小巧迷你移动电源",
+      "matchType": "exact",
+      "confidence": 1,
+      "minPriceCny": 159,
+      "imageUrl": "https://imgservice3.suning.cn/uimg1/b2c/image/As3P_l62wbv9hZGee1xadA.jpg_400w_400h_4e",
+      "specTokens": [
+        "33w"
+      ],
+      "offers": [
+        {
+          "platform": "suning",
+          "title": "小米磁吸自带线充电宝10000 33W灰色快充大容量超薄小巧迷你移动电源",
+          "priceCny": 159,
+          "url": "https://product.suning.com/0070977076/12453880372.html",
+          "itemId": "12453880372",
+          "imageUrl": "https://imgservice3.suning.cn/uimg1/b2c/image/As3P_l62wbv9hZGee1xadA.jpg_400w_400h_4e",
+          "fetchedAt": 1798005544418
+        }
+      ]
+    },
+    {
+      "normalizedTitle": "小米自带线屏显充电宝10000 45w绿色自带线小巧便携移动电源lcd智能屏显旅行快充大容量可上飞机",
+      "matchType": "exact",
+      "confidence": 1,
+      "minPriceCny": 159,
+      "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/AWNICCprAR3C_UP9-5WdRA.jpg_400w_400h_4e",
+      "specTokens": [
+        "45w"
+      ],
+      "offers": [
+        {
+          "platform": "suning",
+          "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+          "priceCny": 159,
+          "url": "https://product.suning.com/0070977076/12453989643.html",
+          "itemId": "12453989643",
+          "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/AWNICCprAR3C_UP9-5WdRA.jpg_400w_400h_4e",
+          "fetchedAt": 1798005544418
+        },
+        {
+          "platform": "suning",
+          "title": "小米磁吸自带线充电宝10000 45W白色快充超薄大容量便携移动电源",
+          "priceCny": 249,
+          "url": "https://product.suning.com/0010328335/12453905291.html",
+          "itemId": "12453905291",
+          "imageUrl": "https://imgservice3.suning.cn/uimg1/b2c/image/D9_cP8Rjg_a3RgVTcKuS-Q.jpg_400w_400h_4e",
+          "fetchedAt": 1798005544418
+        }
+      ]
+    }
+  ],
+  "bestOffer": {
+    "platform": "suning",
+    "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+    "priceCny": 69,
+    "url": "https://product.suning.com/0070977076/12453905288.html",
+    "itemId": "12453905288",
+    "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e",
+    "fetchedAt": 1798005544418
+  },
+  "bestIndex": null,
+  "fetchedAt": 1798005544423,
+  "factSheet": "【已取到报价】\n- 苏宁易购 ¥69 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源 https://product.suning.com/0070977076/12453905288.html\n- 苏宁易购 ¥159 小米磁吸自带线充电宝10000 33W灰色快充大容量超薄小巧迷你移动电源 https://product.suning.com/0070977076/12453880372.html\n- 苏宁易购 ¥159 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机 https://product.suning.com/0070977076/12453989643.html\n【未取到报价的平台】\n- 淘宝：需要登录（未完成）\n- 京东：需要登录（未完成）\n- 拼多多：需要登录（未完成）\n【约束】只能复述上面清单里的价格；清单里没有的平台绝对不要给出价格；不要为未取到报价的平台估算或编造价格。",
+  "quotedPlatforms": [
+    "suning"
+  ],
+  "missingPlatforms": [
+    {
+      "platform": "taobao",
+      "label": "淘宝",
+      "reason": "login"
+    },
+    {
+      "platform": "jd",
+      "label": "京东",
+      "reason": "login"
+    },
+    {
+      "platform": "pdd",
+      "label": "拼多多",
+      "reason": "login"
+    }
+  ],
+  "coverage": 1,
+  "unavailablePlatforms": [
+    {
+      "platform": "taobao",
+      "label": "淘宝",
+      "reason": "login",
+      "humanRequired": false,
+      "detail": "需要登录（尚未完成）"
+    },
+    {
+      "platform": "jd",
+      "label": "京东",
+      "reason": "login",
+      "humanRequired": false,
+      "detail": "需要登录（尚未完成）"
+    },
+    {
+      "platform": "pdd",
+      "label": "拼多多",
+      "reason": "login",
+      "humanRequired": false,
+      "detail": "需要登录（尚未完成）"
+    }
+  ]
+}

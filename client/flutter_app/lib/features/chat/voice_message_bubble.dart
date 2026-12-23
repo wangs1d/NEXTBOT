@@ -2,9 +2,9 @@ import "dart:async";
 
 import "package:flutter/material.dart";
 
-import "../../core/config/media_url.dart";
 import "../../core/services/tts_player.dart";
 import "../../core/services/voice_playback_queue.dart";
+import "voice_local_playback.dart";
 
 /// 微信式可重播语音消息气泡（手机端 / 桌面端共用）。
 ///
@@ -209,9 +209,12 @@ class _VoiceMessageBubbleState extends State<VoiceMessageBubble> {
       _playerDuration = null;
     });
 
-    final String fullUrl = MediaUrl.resolve(widget.mediaUrl);
-    final bool ok =
-        await TtsPlayer.instance.playFromUrl(fullUrl, owner: _playOwner);
+    // 本地归档优先（2026-12-21）：命中即零网络播放，未命中先归档再播，
+    // 归档不可用才退回流式 URL——语音要能永久回放，不能只靠服务端文件。
+    final bool ok = await playVoiceLocalFirst(
+      widget.mediaUrl,
+      owner: _playOwner,
+    );
     if (!mounted) return;
     if (!ok) {
       setState(() {

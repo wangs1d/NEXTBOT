@@ -1,0 +1,397 @@
+[
+  {
+    "turn": "我现在对花生过敏，帮我记到长期记忆里。",
+    "events": [
+      {
+        "ms": 12,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 17,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 17,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 35,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 3239,
+        "type": "tool.call",
+        "info": "memory"
+      },
+      {
+        "ms": 3240,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3260,
+        "type": "tool.result",
+        "info": "memory"
+      },
+      {
+        "ms": 3260,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3641,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 3642,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4113,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4113,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4120,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4127,
+        "type": "chat.assistant_done",
+        "len": 32
+      }
+    ]
+  },
+  {
+    "turn": "我对什么过敏？",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 11,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 4765,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4765,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4772,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4772,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4784,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4796,
+        "type": "chat.assistant_done",
+        "len": 20
+      }
+    ]
+  },
+  {
+    "turn": "我现在设置了哪些闹钟？",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 9,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 3610,
+        "type": "tool.call",
+        "info": "alarm"
+      },
+      {
+        "ms": 3610,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3615,
+        "type": "tool.result",
+        "info": "alarm"
+      },
+      {
+        "ms": 3615,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3991,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 3991,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4011,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4022,
+        "type": "chat.assistant_done",
+        "len": 12
+      }
+    ]
+  },
+  {
+    "turn": "把下周去厦门玩三天拆成多步任务计划并写下来。",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 10,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 3635,
+        "type": "tool.call",
+        "info": "plan"
+      },
+      {
+        "ms": 3635,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3639,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3639,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3639,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3639,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3639,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3639,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 3641,
+        "type": "tool.result",
+        "info": "plan"
+      },
+      {
+        "ms": 3641,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 4030,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4030,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4044,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4044,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4084,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4084,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4131,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4131,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4180,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4180,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4235,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4235,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4290,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4291,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4330,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4330,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4362,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4362,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4464,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 4464,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4465,
+        "type": "tool.call",
+        "info": "travel.plan-itinerary"
+      },
+      {
+        "ms": 37441,
+        "type": "tool.result",
+        "info": "travel.plan-itinerary"
+      },
+      {
+        "ms": 37446,
+        "type": "chat.assistant_speech",
+        "info": ""
+      },
+      {
+        "ms": 37446,
+        "type": "chat.stream_reset",
+        "info": ""
+      },
+      {
+        "ms": 37451,
+        "type": "chat.assistant_done",
+        "len": 715
+      }
+    ]
+  }
+]

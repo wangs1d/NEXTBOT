@@ -115,7 +115,7 @@ const SUGGESTION_POOL: SuggestionPoolEntry[] = [
     tag: "购物",
     prompt: "帮我比比价，选台性价比高的空气炸锅",
     usedPrompt: "再帮我比比价，看看最近想买的降没降价",
-    toolSignals: ["shopping.compare"],
+    toolSignals: ["shopping.compare", "shopping"],
     interestKey: "shopping",
     interestWeight: 1.2,
     core: true,

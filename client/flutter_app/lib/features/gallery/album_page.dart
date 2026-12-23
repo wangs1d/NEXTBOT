@@ -1,7 +1,9 @@
 import "dart:async";
+import "dart:io" show File;
 import "dart:typed_data";
 
 import "package:flutter/material.dart";
+import "package:video_player/video_player.dart";
 
 import "../../core/config/api_config.dart";
 import "../camera_guidance/photo_capture_ledger.dart";
@@ -10,7 +12,6 @@ import "album_bursts_page.dart";
 import "album_cleanup_page.dart";
 import "album_sources.dart";
 import "device_album_cache.dart";
-import "grading_sheet.dart";
 import "recrop_sheet.dart";
 
 /// 相册（2026-12-08）。
@@ -430,7 +431,38 @@ class _AlbumTile extends StatelessWidget {
     return GestureDetector(
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
-      child: _buildImage(),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          _buildImage(),
+          if (item.isVideo) ...<Widget>[
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill_rounded,
+                color: Colors.white70,
+                size: 28,
+              ),
+            ),
+            if (item.duration != null)
+              Positioned(
+                right: 4,
+                bottom: 4,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    formatVideoDuration(item.duration!),
+                    style: const TextStyle(color: Colors.white, fontSize: 9.5),
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -485,6 +517,16 @@ String _formatTakenAt(DateTime time) {
   final DateTime t = time.toLocal();
   String two(int value) => value.toString().padLeft(2, "0");
   return "${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}";
+}
+
+/// 视频时长角标文案：`0:32` / `1:05:09`。
+String formatVideoDuration(Duration duration) {
+  final int total = duration.inSeconds;
+  final int h = total ~/ 3600;
+  final int m = (total % 3600) ~/ 60;
+  final int s = total % 60;
+  String two(int v) => v.toString().padLeft(2, "0");
+  return h > 0 ? "$h:${two(m)}:${two(s)}" : "$m:${two(s)}";
 }
 
 // ── 大图预览 LRU（流畅度，2026-12-20） ──────────────────────────────────
@@ -610,7 +652,7 @@ class _AlbumViewerState extends State<_AlbumViewer> {
   }
 
   Future<void> _openRecrop() async {
-    if (_editing) return;
+    if (_editing || (_current?.isVideo ?? false)) return;
     final Uint8List? bytes = await _currentBytes();
     if (!mounted) return;
     if (bytes == null) {
@@ -622,32 +664,6 @@ class _AlbumViewerState extends State<_AlbumViewer> {
     setState(() => _editing = true);
     await RecropSheet.show(context, bytes: bytes);
     if (mounted) setState(() => _editing = false);
-  }
-
-  Future<void> _openGrading() async {
-    if (_editing) return;
-    final AlbumItem? item = _current;
-    final Uint8List? bytes = await _currentBytes();
-    if (!mounted) return;
-    if (bytes == null || item == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("这张照片暂时无法读取")),
-      );
-      return;
-    }
-    setState(() => _editing = true);
-    final bool changed = await GradingSheet.show(
-      context,
-      bytes: bytes,
-      photoKey: item.id,
-    );
-    if (!mounted) return;
-    setState(() => _editing = false);
-    if (changed) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("调色参数已保存，原图未修改")),
-      );
-    }
   }
 
   @override
@@ -768,7 +784,9 @@ class _AlbumViewerState extends State<_AlbumViewer> {
         ? null
         : widget.items[_index.clamp(0, widget.items.length - 1).toInt()];
     final DateTime? takenAt = current?.takenAt;
-    final bool hasTools = current?.fullBytes != null;
+    // 构图（手动裁剪）只对图片开放；视频不提供裁剪入口。
+    final bool hasTools =
+        current?.fullBytes != null && current?.isVideo != true;
     return Scaffold(
       backgroundColor: Colors.black,
       // 2026-12-20 布局调整（对齐主流相册）：
@@ -804,6 +822,12 @@ class _AlbumViewerState extends State<_AlbumViewer> {
                     },
                     itemBuilder: (BuildContext context, int index) {
                       final AlbumItem item = widget.items[index];
+                      if (item.isVideo) {
+                        return _VideoPhoto(
+                          key: ValueKey<String>("video:${item.id}"),
+                          item: item,
+                        );
+                      }
                       return _ZoomablePhoto(
                         key: ValueKey<String>(item.id),
                         item: item,
@@ -905,13 +929,8 @@ class _AlbumViewerState extends State<_AlbumViewer> {
                                 if (hasTools) ...<Widget>[
                                   _actionButton(
                                     icon: Icons.crop_rounded,
-                                    label: "重新构图",
+                                    label: "构图",
                                     onTap: _editing ? null : _openRecrop,
-                                  ),
-                                  _actionButton(
-                                    icon: Icons.tune_rounded,
-                                    label: "调色",
-                                    onTap: _editing ? null : _openGrading,
                                   ),
                                 ],
                                 if (widget.source.canDelete)
@@ -1076,4 +1095,179 @@ class _FullPhotoState extends State<_FullPhoto> {
   Widget _broken() => const Center(
         child: Icon(Icons.broken_image_outlined, color: Colors.white38, size: 40),
       );
+}
+
+/// 视频页：封面帧占位 → 本地文件就绪后播放；点画面暂停 / 继续。
+class _VideoPhoto extends StatefulWidget {
+  const _VideoPhoto({super.key, required this.item});
+
+  final AlbumItem item;
+
+  @override
+  State<_VideoPhoto> createState() => _VideoPhotoState();
+}
+
+class _VideoPhotoState extends State<_VideoPhoto> {
+  VideoPlayerController? _controller;
+  bool _failed = false;
+  bool _initializing = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_init());
+  }
+
+  Future<void> _init() async {
+    final Future<String?> Function()? pathFn = widget.item.videoPath;
+    if (pathFn == null) {
+      if (mounted) {
+        setState(() {
+          _initializing = false;
+          _failed = true;
+        });
+      }
+      return;
+    }
+    try {
+      final String? path = await pathFn();
+      if (!mounted) return;
+      if (path == null || path.isEmpty) {
+        setState(() {
+          _initializing = false;
+          _failed = true;
+        });
+        return;
+      }
+      final VideoPlayerController controller =
+          VideoPlayerController.file(File(path));
+      await controller.initialize();
+      await controller.setLooping(true);
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      setState(() {
+        _controller = controller;
+        _initializing = false;
+      });
+      unawaited(controller.play());
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _initializing = false;
+          _failed = true;
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_controller?.dispose());
+    super.dispose();
+  }
+
+  void _togglePlay() {
+    final VideoPlayerController? c = _controller;
+    if (c == null) return;
+    if (c.value.isPlaying) {
+      unawaited(c.pause());
+    } else {
+      unawaited(c.play());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final VideoPlayerController? controller = _controller;
+    if (controller == null) {
+      return Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          _FullPhoto(item: widget.item),
+          Center(
+            child: _failed
+                ? const Text(
+                    "这个视频暂时无法播放",
+                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  )
+                : _initializing
+                    ? const SizedBox(
+                        width: 26,
+                        height: 26,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white70,
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+          ),
+        ],
+      );
+    }
+    return ValueListenableBuilder<VideoPlayerValue>(
+      valueListenable: controller,
+      builder: (BuildContext context, VideoPlayerValue value, Widget? _) {
+        final double aspect = value.aspectRatio > 0 ? value.aspectRatio : 16 / 9;
+        final double progress = value.duration.inMilliseconds > 0
+            ? (value.position.inMilliseconds / value.duration.inMilliseconds)
+                .clamp(0.0, 1.0)
+                .toDouble()
+            : 0;
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _togglePlay,
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Center(
+                child: AspectRatio(
+                  aspectRatio: aspect,
+                  child: VideoPlayer(controller),
+                ),
+              ),
+              if (!value.isPlaying)
+                const Center(
+                  child: Icon(
+                    Icons.play_circle_fill_rounded,
+                    color: Colors.white70,
+                    size: 64,
+                  ),
+                ),
+              Positioned(
+                left: 24,
+                right: 24,
+                bottom: 16,
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(2),
+                        child: LinearProgressIndicator(
+                          value: progress,
+                          minHeight: 3,
+                          backgroundColor:
+                              Colors.white.withValues(alpha: 0.24),
+                          valueColor: const AlwaysStoppedAnimation<Color>(
+                              Colors.white),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      "${formatVideoDuration(value.position)} / "
+                      "${formatVideoDuration(value.duration)}",
+                      style:
+                          const TextStyle(color: Colors.white70, fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }

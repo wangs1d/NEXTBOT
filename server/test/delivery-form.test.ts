@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detectDeliveryForm, DeliveryFormTracker, composeDoneBubbles } from "../src/agent/delivery-form.js";
+import { detectDeliveryForm, DeliveryFormTracker, composeDoneBubbles, stripBubbleSplitMarkers } from "../src/agent/delivery-form.js";
 import { StreamSegmenter, type StreamSegmentEmitMeta } from "../src/agent/stream-segmenter.js";
 import { createStreamMarkerGuard } from "../src/utils/stream-marker-guard.js";
 import { getToolResultProcessor } from "../src/services/tool-result-processor.js";
@@ -155,15 +155,104 @@ test("分段器：文档型 Markdown 只开一个泡（其后全部 continue 追
   assert.ok(joined.includes("3. 成都博物馆"));
 });
 
-test("分段器：显式 chat 声明才按句分泡（多个 new），声明行不进入正文", async () => {
+test("stripBubbleSplitMarkers：独占一行的分隔符（含跨模型变体）整行剥掉，行内 token 也不外泄", () => {
+  assert.equal(
+    stripBubbleSplitMarkers("哈哈这个问得好。\n<<<SPLIT>>>\n然后呢？"),
+    "哈哈这个问得好。\n然后呢？",
+  );
+  assert.equal(
+    stripBubbleSplitMarkers("第一句。\n  <<<split>>>  \n第二句。"),
+    "第一句。\n第二句。",
+  );
+  // 2026-12-22 跨模型加固：不同模型写歪的分隔符变体同样不能出现在定稿/历史/语音里
+  assert.equal(
+    stripBubbleSplitMarkers("第一句。\n<<< SPLIT >>>\n第二句。"),
+    "第一句。\n第二句。",
+  );
+  assert.equal(
+    stripBubbleSplitMarkers("第一句。\n`<<<split>>>`\n第二句。"),
+    "第一句。\n第二句。",
+  );
+  assert.equal(
+    stripBubbleSplitMarkers("第一句。\n＜＜＜SPLIT＞＞＞\n第二句。"),
+    "第一句。\n第二句。",
+  );
+  // 行内 token 也剥掉（不再原样透出到屏幕）
+  assert.equal(
+    stripBubbleSplitMarkers("行内出现的<<<SPLIT>>>不算分隔符"),
+    "行内出现的不算分隔符",
+  );
+});
+
+test("composeDoneBubbles：定稿原文含分隔符时先剥离再对账，不重复追加一泡", () => {
+  const streamed = [
+    { id: "m", text: "哈哈这个问得好。" },
+    { id: "m-b2", text: "## 行程\n- 第一天\n- 第二天\n- 第三天" },
+  ];
+  const raw =
+    "哈哈这个问得好。\n<<<SPLIT>>>\n## 行程\n- 第一天\n- 第二天\n- 第三天";
+  const finalText = stripBubbleSplitMarkers(raw);
+  const done = composeDoneBubbles({
+    streamed,
+    finalText,
+    extraBubbleId: "m-b3",
+  });
+  assert.equal(done.length, 2, "剥掉分隔符后与流式两泡一致，不得追加第三泡");
+  assert.ok(!done.map((b) => b.text).join("").includes("<<<SPLIT>>>"));
+  // 对照：不剥分隔符会因定稿≠已流文本被误判成独立正文，重复追加一整条
+  const leaked = composeDoneBubbles({
+    streamed,
+    finalText: raw,
+    extraBubbleId: "m-b3",
+  });
+  assert.equal(leaked.length, 3, "未剥离时分隔符会破坏对账（这就是必须在出口剥离的原因）");
+});
+
+test("分段器：真实流式并发（多次同步 feed + 半截形态声明跨 tick）不丢前缀、不漏正文", async () => {
   const { seg, out } = makeSegmenter();
-  seg.feed("[RENDER_HINT:chat]\n你好呀。今天过得怎么样？要不要一起出去走走。");
+  // 真机 SSE 一个网络包里可能连发多个 delta：半截声明期间会排队多个 flush
+  for (const d of ["[", "RE", "NDER", "_HINT"]) seg.feed(d);
+  await new Promise((r) => setTimeout(r, 10));
+  seg.feed(":structured]\n各位同事：");
+  seg.feed("\n周会改到明天上午 10:00。");
+  await seg.flushFinal();
+  const joined = out.map((e) => e.text).join("");
+  assert.ok(
+    !/RENDER_HINT|_HINT|chat\]|structured\]/u.test(joined),
+    `声明残留不得漏进气泡：${JSON.stringify(joined)}`,
+  );
+  assert.ok(joined.includes("各位同事："), "声明之后的正文不丢");
+  assert.equal(out.filter((e) => e.bubble === "new").length, 1);
+});
+
+test("分段器：显式分隔符才分条（<<<SPLIT>>>），声明行不进入正文", async () => {
+  const { seg, out } = makeSegmenter();
+  seg.feed(
+    "[RENDER_HINT:chat]\n你好呀。\n<<<SPLIT>>>\n今天过得怎么样？\n<<<SPLIT>>>\n要不要一起出去走走。",
+  );
   await seg.flushFinal();
 
   const news = out.filter((e) => e.bubble === "new");
-  assert.ok(news.length >= 2, `闲聊应分多泡，实际 ${news.length}`);
+  assert.equal(news.length, 3, `两个分隔符应分三泡，实际 ${news.length}`);
+  assert.deepEqual(
+    news.map((e) => e.text),
+    ["你好呀。", "今天过得怎么样？", "要不要一起出去走走。"],
+  );
   const joined = out.map((e) => e.text).join("");
   assert.ok(!joined.includes("RENDER_HINT"), "声明标记不得进入气泡正文");
+  assert.ok(!joined.includes("<<<SPLIT>>>"), "分隔符不得进入气泡正文");
+});
+
+test("分段器：没有分隔符就整轮一条消息（换行/多句都留在一个泡里）", async () => {
+  const { seg, out } = makeSegmenter();
+  seg.feed("[RENDER_HINT:chat]\n这是一段译文。今天天气很好，我们去公园散了步。\n晚饭吃的火锅。");
+  await seg.flushFinal();
+  const news = out.filter((e) => e.bubble === "new");
+  assert.equal(news.length, 1, `无分隔符应整轮一泡，实际 ${news.length}`);
+  assert.equal(
+    out.map((e) => e.text).join(""),
+    "这是一段译文。今天天气很好，我们去公园散了步。\n晚饭吃的火锅。",
+  );
 });
 
 test("底层保证：无任何声明 → 永不拆泡（失败安全整泡）", async () => {
@@ -196,13 +285,17 @@ test("底层保证：声明 structured 后与正文排版无关，永不拆泡�
   assert.ok(joined.includes("第三段继续纯文字"));
 });
 
-test("混排回复：chat 段分泡 + structured 段整泡 + chat 段继续分泡（块级切换）", async () => {
+test("混排回复：分隔符切条 + 形态声明只管渲染形态（两套信号互不干扰）", async () => {
   const { seg, out } = makeSegmenter();
   const text =
     "[RENDER_HINT:chat]\n" +
-    "哈哈这个问得好。我给你整理一下。\n" +
+    "哈哈这个问得好。\n" +
+    "<<<SPLIT>>>\n" +
+    "我给你整理一下。\n" +
+    "<<<SPLIT>>>\n" +
     "[RENDER_HINT:structured]\n" +
     "## 行程\n- 第一天宽窄巷子\n- 第二天人民公园\n- 第三天博物馆\n" +
+    "<<<SPLIT>>>\n" +
     "[RENDER_HINT:chat]\n" +
     "要帮你按这个订吗？\n";
   for (let i = 0; i < text.length; i += 4) {
@@ -215,18 +308,19 @@ test("混排回复：chat 段分泡 + structured 段整泡 + chat 段继续分�
     if (e.bubble === "new" || delivered.length === 0) delivered.push(e.text);
     else delivered[delivered.length - 1] += e.text;
   }
-  // 闲聊段拆成多条，文档段完整一泡，文档后的闲聊继续独立成泡
-  assert.ok(delivered.length >= 4, `混排应有多条闲聊泡 + 1 个文档泡，实际 ${delivered.length}`);
+  // 闲聊各条独立成泡，文档段完整一泡，文档后的闲聊独立成泡
+  assert.equal(delivered.length, 4, `分隔符切出 4 条消息，实际 ${delivered.length}`);
   const docBubbles = delivered.filter((t) => t.includes("## 行程"));
   assert.equal(docBubbles.length, 1, "文档必须完整在一个泡里");
   assert.ok(docBubbles[0]!.includes("第三天博物馆"));
   assert.ok(!delivered.join("").includes("RENDER_HINT"), "声明标记不外泄");
+  assert.ok(!delivered.join("").includes("<<<SPLIT>>>"), "分隔符不外泄");
 });
 
-test("多波工具轮：先声明 chat 的确认语可拆泡，后声明 structured 的正文整体一个泡", async () => {
+test("多波工具轮：确认语与正文各自成泡（分隔符切条），声明标记不外泄", async () => {
   const { seg, out } = makeSegmenter();
   const text =
-    "[RENDER_HINT:chat]\n我查一下最新消息。\n" +
+    "[RENDER_HINT:chat]\n我查一下最新消息。\n<<<SPLIT>>>\n" +
     "[RENDER_HINT:structured]\n## 最新动态\n- 第一条\n- 第二条\n- 第三条\n";
   for (let i = 0; i < text.length; i += 4) {
     seg.feed(text.slice(i, i + 4));
@@ -391,4 +485,62 @@ test("解析：混排声明 + 卡片块的定稿能解析出完整 JSON 且无�
   const parsed = JSON.parse(biome![1]!.trim());
   assert.equal(parsed.cardType, "steps");
   assert.equal(parsed.items[0].text, "开会");
+});
+
+test("分段器：气泡末尾换行不残留（分隔符前后的空行/换行被丢弃，泡内空行保留）", async () => {
+  const { seg, out } = makeSegmenter();
+  const raw =
+    "[RENDER_HINT:chat]\n第一句。\n\n<<<SPLIT>>>\n\n第二句。\n\n<<<SPLIT>>>\n第三句。\n\n";
+  for (let i = 0; i < raw.length; i += 1) seg.feed(raw[i]!);
+  await seg.flushFinal();
+  const bubbles: string[] = [];
+  for (const e of out) {
+    if (e.bubble === "new" || bubbles.length === 0) bubbles.push(e.text);
+    else bubbles[bubbles.length - 1] += e.text;
+  }
+  assert.deepEqual(bubbles, ["第一句。", "第二句。", "第三句。"]);
+});
+
+test("分段器：文档气泡末尾不留换行、内部空行不丢", async () => {
+  const { seg, out } = makeSegmenter();
+  const raw = "[RENDER_HINT:structured]\n## 标题\n\n正文第一段。\n\n- 项一\n- 项二\n\n";
+  for (let i = 0; i < raw.length; i += 1) seg.feed(raw[i]!);
+  await seg.flushFinal();
+  const text = out.map((e) => e.text).join("");
+  assert.equal(text, "## 标题\n\n正文第一段。\n\n- 项一\n- 项二");
+  assert.equal(out.filter((e) => e.bubble === "new").length, 1);
+});
+
+test("分段器：文末 NEXT_UP 块被出口吞掉后，气泡末尾不残留空行（真实链路 segmenter→guard）", async () => {
+  const out: Emitted[] = [];
+  const guard = createStreamMarkerGuard();
+  const raw =
+    "[RENDER_HINT:structured]\n## 标题\n\n正文。\n\n[NEXT_UP_START]\n追问一\n追问二\n[NEXT_UP_END]\n";
+  // 真实链路：段器 emit → streamMarkerGuard 净化
+  const frames: string[] = [];
+  const seg2 = new StreamSegmenter(
+    (text, _phase, meta?: StreamSegmentEmitMeta) => {
+      const cleaned = guard.feed(text);
+      frames.push(cleaned);
+      out.push({ text: cleaned, bubble: meta?.bubble });
+    },
+    {
+      bubbleMode: true,
+      pauseMs: 0,
+      minSegmentChars: 0,
+      interimReplyGapMs: 0,
+      segmentationEnabled: true,
+      holdFirstSentence: false,
+      bubbleGapMinMs: 0,
+      bubbleGapMaxMs: 0,
+      bubbleGapPerCharMs: 0,
+    },
+  );
+  for (let i = 0; i < raw.length; i += 2) seg2.feed(raw.slice(i, i + 2));
+  await seg2.flushFinal();
+  const tail = guard.flush();
+  if (tail) frames.push(tail);
+  const text = frames.join("");
+  assert.equal(text, "## 标题\n\n正文。");
+  assert.ok(!/NEXT_UP|追问/u.test(text), `协议块不得外泄：${text}`);
 });

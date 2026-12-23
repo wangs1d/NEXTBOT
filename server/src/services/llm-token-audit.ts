@@ -17,6 +17,8 @@ export type LlmAuditStage =
   | "main_chat"
   /** 主对话工具循环（每次 LLM round 记一条） */
   | "main_chat_tools"
+  /** 专家子 Agent 多步大脑 LLM 调用（每次实际模型请求记一条） */
+  | "subagent_specialist"
   /** 情绪推断（每轮用户消息异步触发一次） */
   | "mood_inference"
   /** 记忆写决策（启发式不置信时兜底调用 LLM） */

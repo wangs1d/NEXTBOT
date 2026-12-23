@@ -18,7 +18,9 @@ import "media_disk_cache.dart";
 /// 这些图既不进 mediaCards 也不进 renderBlocks——不采正文，成稿里的图就永远
 /// 是"消息已经发出来了、图还在现下"（用户投诉的正是这个）。采集地址与
 /// [MediaThumbnail] 渲染同口径走 [MediaArchive.cardThumbUrl]，预热不白做。
-void warmChatHistoryMedia(Iterable<ChatMessage> messages, {int cap = 300}) {
+///
+/// 返回值 = 本次真正交给预热的地址列表（去重后、与渲染同键），供测试与排查。
+List<String> warmChatHistoryMedia(Iterable<ChatMessage> messages, {int cap = 300}) {
   final List<String> urls = <String>[];
   final Set<String> seen = <String>{};
 
@@ -37,10 +39,26 @@ void warmChatHistoryMedia(Iterable<ChatMessage> messages, {int cap = 300}) {
         "");
   }
 
+  /// 原图口径（不拼 `?w=`）：用户照片的渲染端拉的就是原图（客户端按
+  /// cacheWidth 缩放解码），预热必须同键，否则白预热、滑到才现下。
+  void collectOriginal(String raw) {
+    if (urls.length >= cap) return;
+    final String resolved = LinkUtils.resolveMediaUrlForHeaders(raw);
+    if (resolved.isEmpty || !resolved.startsWith("http")) return;
+    if (!seen.add(resolved)) return;
+    urls.add(resolved);
+  }
+
   for (final ChatMessage m in messages) {
     if (urls.length >= cap) break;
     m.mediaCards?.forEach(collectCard);
     m.pendingMediaCards?.forEach(collectCard);
+    // 用户自己发的照片（2026-12-21 起独立域 /agent/user-images/）：历史恢复
+    // 后走 userImageUrls 渲染，换设备时也要提前拉回并归档。
+    for (final String u in m.userImageUrls) {
+      if (urls.length >= cap) break;
+      collectOriginal(u);
+    }
     // 正文 markdown 图（行程成稿的景点实拍）：与卡片同一采集/预热口径。
     collectTextImageUrls(m.text, collectUrl, cap - urls.length);
     final List<Map<String, dynamic>>? blocks = m.renderBlocks;
@@ -53,8 +71,38 @@ void warmChatHistoryMedia(Iterable<ChatMessage> messages, {int cap = 300}) {
     }
   }
 
-  if (urls.isEmpty) return;
+  if (urls.isEmpty) return urls;
   MediaDiskCache.instance.warm(urls);
+  return urls;
+}
+
+/// 历史语音条预热归档（2026-12-21，用户口径：语音也要落本地永久保存）。
+///
+/// 语音此前纯流式播放：重开应用、换设备、或服务端文件异常时，历史里的语音条
+/// 就点不动了。历史一恢复到内存就把这些音频交后台通道落永久归档，
+/// 之后点播走本地字节（[playVoiceLocalFirst]），离线也能播。
+///
+/// 采集口径：`messages.voice` 的结构化载荷（`voiceMessage.mediaUrl`），
+/// 只收 `/agent/voice/messages/` 下的服务端资产；外链音频不归档。
+/// 上限 [cap] 条：语音短小，回填一屏（30 条）里通常只有几条，多设备同步也够用。
+void warmHistoryVoiceMedia(Iterable<ChatMessage> messages, {int cap = 12}) {
+  final List<String> urls = <String>[];
+  final Set<String> seen = <String>{};
+  for (final ChatMessage m in messages) {
+    if (urls.length >= cap) break;
+    for (final MessageAttachment a in m.attachments) {
+      if (a.type != MessageAttachmentType.audio) continue;
+      final String raw = a.url.trim();
+      if (raw.isEmpty) continue;
+      final String resolved = LinkUtils.resolveMediaUrlForHeaders(raw);
+      if (resolved.isEmpty || !MediaArchive.shouldArchive(resolved)) continue;
+      if (!seen.add(resolved)) continue;
+      urls.add(resolved);
+      break;
+    }
+  }
+  if (urls.isEmpty) return;
+  MediaArchive.instance.warm(urls);
 }
 
 /// 搜索结果卡到达即预热（2026-12-13）：把 mediaCards / renderBlocks 里的

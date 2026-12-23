@@ -1,0 +1,184 @@
+[data-dir] 数据根: C:\Users\Administrator\AppData\Roaming\Nextbot\data
+MICRO_BENCH_JSON_START
+{
+  "multiStepFace": {
+    "totalActions": 156,
+    "oldMulti": 58,
+    "newMulti": 22,
+    "perManifest": {
+      "travel": {
+        "total": 13,
+        "oldMulti": 2,
+        "newMulti": 2
+      },
+      "ride": {
+        "total": 4,
+        "oldMulti": 0,
+        "newMulti": 0
+      },
+      "shopping": {
+        "total": 12,
+        "oldMulti": 1,
+        "newMulti": 1
+      },
+      "flyai": {
+        "total": 8,
+        "oldMulti": 1,
+        "newMulti": 1
+      },
+      "bluetooth": {
+        "total": 14,
+        "oldMulti": 4,
+        "newMulti": 4
+      },
+      "home": {
+        "total": 9,
+        "oldMulti": 2,
+        "newMulti": 2
+      },
+      "alarm": {
+        "total": 6,
+        "oldMulti": 0,
+        "newMulti": 0
+      },
+      "finance": {
+        "total": 23,
+        "oldMulti": 6,
+        "newMulti": 6
+      },
+      "payment": {
+        "total": 12,
+        "oldMulti": 0,
+        "newMulti": 0
+      },
+      "code": {
+        "total": 16,
+        "oldMulti": 16,
+        "newMulti": 3
+      },
+      "picture": {
+        "total": 8,
+        "oldMulti": 7,
+        "newMulti": 0
+      },
+      "memory": {
+        "total": 12,
+        "oldMulti": 0,
+        "newMulti": 0
+      },
+      "plan": {
+        "total": 10,
+        "oldMulti": 10,
+        "newMulti": 1
+      },
+      "local_service": {
+        "total": 9,
+        "oldMulti": 9,
+        "newMulti": 2
+      }
+    }
+  },
+  "envelopeAndCache_small": {
+    "rawToolJsonChars": 149,
+    "modelVisibleToolMsgCharsPerCall": [
+      132,
+      146,
+      146,
+      146,
+      146
+    ],
+    "oldModelVisibleToolMsgCharsPerCall": [
+      149,
+      173,
+      173,
+      173,
+      173
+    ],
+    "innerToolExecutions": 1,
+    "expectedInnerIfNoCache": 5,
+    "cacheHits": 4,
+    "wallTimesMs": [
+      39.75,
+      0.59,
+      0.25,
+      0.25,
+      0.2
+    ],
+    "oldDedupeDistinctKeysFor5Phrasings": 5
+  },
+  "envelopeAndCache_medium": {
+    "rawToolJsonChars": 4861,
+    "modelVisibleToolMsgCharsPerCall": [
+      132,
+      146,
+      146,
+      146,
+      146
+    ],
+    "oldModelVisibleToolMsgCharsPerCall": [
+      512,
+      536,
+      536,
+      536,
+      536
+    ],
+    "innerToolExecutions": 1,
+    "expectedInnerIfNoCache": 5,
+    "cacheHits": 4,
+    "wallTimesMs": [
+      35.96,
+      0.19,
+      0.29,
+      0.46,
+      0.4
+    ],
+    "oldDedupeDistinctKeysFor5Phrasings": 5
+  },
+  "envelopeAndCache_large": {
+    "rawToolJsonChars": 79294,
+    "modelVisibleToolMsgCharsPerCall": [
+      132,
+      146,
+      146,
+      146,
+      146
+    ],
+    "oldModelVisibleToolMsgCharsPerCall": [
+      704,
+      728,
+      728,
+      728,
+      728
+    ],
+    "innerToolExecutions": 1,
+    "expectedInnerIfNoCache": 5,
+    "cacheHits": 4,
+    "wallTimesMs": [
+      35.6,
+      0.28,
+      0.19,
+      0.33,
+      0.22
+    ],
+    "oldDedupeDistinctKeysFor5Phrasings": 5
+  },
+  "missingParamShortCircuit": {
+    "elapsedMs": 0.38,
+    "outerOk": false,
+    "needsParams": true,
+    "paramSpec": [
+      "input(string*)：本地图片文件的绝对路径"
+    ],
+    "mainToolExecutions": 0,
+    "innerToolExecutions": 0,
+    "jobsCreated": 0
+  },
+  "schemaFace": {
+    "visibleCount": 19,
+    "rawChars": 31952,
+    "slimChars": 22470,
+    "baselineDocRawChars": 32971,
+    "baselineDocSlimChars": 23696
+  }
+}
+MICRO_BENCH_JSON_END

@@ -7,6 +7,7 @@ import "../core/config/api_config.dart";
 import "../core/services/agent_archive_api.dart";
 import "../core/services/memory_center_api.dart";
 import "mobile_glass.dart";
+import "mobile_memory_import_page.dart";
 import "mobile_page_cache.dart";
 import "mobile_soul_editor_page.dart";
 import "mobile_theme.dart";
@@ -547,9 +548,57 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                     ),
                   ),
                 ]
-              : null,
+              : widget.kind == AgentArchiveKind.memory
+                  ? <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.only(right: 12),
+                        child: Center(
+                          child: _glassPillButton(
+                            p,
+                            label: "导入记忆",
+                            icon: Icons.file_upload_outlined,
+                            onTap: _busy
+                                ? null
+                                : () => unawaited(_openImportMemory()),
+                          ),
+                        ),
+                      ),
+                    ]
+                  : null,
         ),
         body: _buildBody(p),
+      ),
+    );
+  }
+
+  /// 顶栏右上角的小椭圆按钮（记忆页「导入记忆」）。
+  Widget _glassPillButton(
+    MobilePalette p, {
+    required String label,
+    required IconData icon,
+    VoidCallback? onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: MobileGlassPanel(
+        radius: BorderRadius.circular(17),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(icon, size: 13, color: p.textPrimary),
+              const SizedBox(width: 5),
+              Text(label,
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      height: 1.2,
+                      color: p.textPrimary)),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1052,6 +1101,13 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
 
     final List<Widget> out = <Widget>[
       _pageHead(p, "记忆 · MEMORY", "记忆", "我和他之间发生过的事，都记在这本小本子里"),
+      if (data.milestones.isNotEmpty) ...<Widget>[
+        _secHead(p, "我记得的第一次",
+            desc: "我们之间开始的地方",
+            meta: "全部第一次 ›",
+            onMeta: () => _showAllMilestones(p, data.milestones)),
+        _milestoneStrip(p, data.milestones),
+      ],
       _secHead(p, "我记住的事", count: items.length, desc: "点一条可以改、可以看原话，也可以让我忘掉"),
     ];
     if (items.isEmpty) {
@@ -1180,6 +1236,197 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       ),
     );
     return out;
+  }
+
+  /// 我把对方当时的话说成一句情景（对应设计稿 ms-quote 的写法）。
+  String _milestoneLine(MemoryCenterMilestone m) {
+    final String q = m.quote.trim();
+    if (q.isEmpty) return "";
+    switch (m.id) {
+      case "first_meet":
+        return "他发来第一句「$q」";
+      case "first_laugh":
+        return "他回「$q」，笑了";
+      case "first_praise":
+        return "他回了句「$q」，我记到现在";
+      case "first_goodnight":
+        return "他回了句「$q」";
+      case "first_memory":
+        return "「$q」";
+      default:
+        return "「$q」";
+    }
+  }
+
+  Widget _milestoneStrip(MobilePalette p, List<MemoryCenterMilestone> list) {
+    final double screenW = MediaQuery.of(context).size.width;
+    return SizedBox(
+      height: 108,
+      child: OverflowBox(
+        minWidth: 0,
+        maxWidth: screenW,
+        alignment: Alignment.centerLeft,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: EdgeInsets.zero,
+          itemCount: list.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 9),
+          itemBuilder: (BuildContext context, int i) {
+            final MemoryCenterMilestone m = list[i];
+            final String line = _milestoneLine(m);
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _showAllMilestones(p, list),
+              child: SizedBox(
+                width: 152,
+                child: MobileGlassPanel(
+                  radius: BorderRadius.circular(18),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(13, 11, 10, 11),
+                    child: Stack(
+                      children: <Widget>[
+                        Positioned(
+                          top: -6,
+                          right: -2,
+                          child: Text(
+                            (i + 1).toString().padLeft(2, "0"),
+                            style: TextStyle(
+                              fontSize: 44,
+                              fontWeight: FontWeight.w800,
+                              height: 1,
+                              color: p.textPrimary.withValues(alpha: 0.06),
+                            ),
+                          ),
+                        ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(_dotDate(m.date),
+                                style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: p.textMuted)),
+                            const SizedBox(height: 2),
+                            Text(m.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                    height: 1.3,
+                                    color: p.textPrimary)),
+                            const SizedBox(height: 4),
+                            Text(line,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 10.5,
+                                    height: 1.45,
+                                    color: p.textSecondary)),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showAllMilestones(
+      MobilePalette p, List<MemoryCenterMilestone> list) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: MobileGlassPanel(
+              radius: BorderRadius.circular(22),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text("我记得的第一次",
+                        style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: p.textPrimary)),
+                    const SizedBox(height: 2),
+                    Text("我们之间开始的地方",
+                        style: TextStyle(fontSize: 11, color: p.textMuted)),
+                    const SizedBox(height: 10),
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: list.length,
+                        separatorBuilder: (_, __) =>
+                            Divider(height: 14, color: _hair(true)),
+                        itemBuilder: (BuildContext c, int i) {
+                          final MemoryCenterMilestone m = list[i];
+                          final String line = _milestoneLine(m);
+                          return Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              SizedBox(
+                                width: 44,
+                                child: Text(_dotDate(m.date),
+                                    style: TextStyle(
+                                        fontSize: 11.5, color: p.textMuted)),
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(m.label,
+                                        style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.textPrimary)),
+                                    if (line.isNotEmpty) ...<Widget>[
+                                      const SizedBox(height: 2),
+                                      Text(line,
+                                          style: TextStyle(
+                                              fontSize: 11.5,
+                                              height: 1.45,
+                                              color: p.textSecondary)),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _openImportMemory() async {
+    final bool? wrote = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => MemoryImportPage(api: _api),
+      ),
+    );
+    if (!mounted || wrote != true) return;
+    _cacheInvalidated = true;
+    await _load();
+    if (mounted) _toast("已写进记忆本");
   }
 
   Future<void> _showMemoryV5Actions(MemoryCenterMemory m,
@@ -1827,7 +2074,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                         style: TextStyle(fontSize: 11, color: p.textMuted))),
                 Expanded(
                   child: Text(
-                    items[i].text,
+                    _tilePreviewText(items[i]),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -1842,6 +2089,10 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       ],
     );
   }
+
+  /// 档案格预览：敏感项默认折叠成占位文字（点开格子后在条目上再点才能看原文）。
+  String _tilePreviewText(MemoryCenterItem item) =>
+      item.isSensitive ? "••••••（敏感内容，点按查看）" : item.text;
 
   Widget _halfTile(MobilePalette p,
       {required String title,
@@ -1861,19 +2112,23 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
               _tileHead(p, icon: icon, title: title, count: items.length),
               const SizedBox(height: 10),
               Text(
-                empty ? "还没发现" : items.first.text,
+                empty ? "还没发现" : _tilePreviewText(items.first),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                     fontSize: 13.5,
                     height: 1.4,
                     fontWeight: FontWeight.w500,
-                    color: empty ? p.textMuted : p.textPrimary),
+                    color: empty
+                        ? p.textMuted
+                        : (items.first.isSensitive
+                            ? p.textMuted
+                            : p.textPrimary)),
               ),
               if (!empty && items.length > 1) ...<Widget>[
                 const SizedBox(height: 3),
                 Text(
-                  items[1].text,
+                  _tilePreviewText(items[1]),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 11, color: p.textMuted),
@@ -1904,7 +2159,10 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                   icon: icon, title: title, count: items.length, chevron: true),
               const SizedBox(height: 9),
               Text(
-                items.map((MemoryCenterItem e) => e.text).take(2).join("；"),
+                items
+                    .map((MemoryCenterItem e) => _tilePreviewText(e))
+                    .take(2)
+                    .join("；"),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -1926,31 +2184,35 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (BuildContext ctx) => SafeArea(
-        child: ConstrainedBox(
-          constraints:
-              BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.62),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 6),
-                child: Text("$title · ${items.length}",
-                    style: const TextStyle(
-                        fontSize: 15, fontWeight: FontWeight.w600)),
-              ),
-              Flexible(
-                child: ListView(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(12, 0, 8, 12),
-                  children: <Widget>[
-                    for (final MemoryCenterItem item in items)
-                      _itemRow(p, item, revealKey: "c:${item.id}"),
-                  ],
+      builder: (BuildContext ctx) => StatefulBuilder(
+        builder: (BuildContext ctx, StateSetter setSheetState) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(ctx).size.height * 0.62),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 6),
+                  child: Text("$title · ${items.length}",
+                      style: const TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.w600)),
                 ),
-              ),
-            ],
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.fromLTRB(12, 0, 8, 12),
+                    children: <Widget>[
+                      for (final MemoryCenterItem item in items)
+                        _itemRow(p, item,
+                            revealKey: "c:${item.id}",
+                            onAfterReveal: () => setSheetState(() {})),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -2237,6 +2499,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     required String revealKey,
     bool quickPin = false,
     bool dim = false,
+    VoidCallback? onAfterReveal,
   }) {
     final bool hidden = item.isSensitive && !_revealed.contains(revealKey);
     final String trace = <String>[
@@ -2259,6 +2522,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                   : () {
                       if (hidden) {
                         setState(() => _revealed.add(revealKey));
+                        onAfterReveal?.call();
                         return;
                       }
                       unawaited(_showItemActions(item));

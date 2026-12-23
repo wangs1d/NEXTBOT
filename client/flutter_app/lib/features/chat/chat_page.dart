@@ -11,6 +11,7 @@ import "../../core/presentation/agent_avatar_catalog.dart";
 import "../../core/presentation/voice_call_ui_labels.dart";
 import "../../core/utils/agent_result_parser.dart";
 import "../../core/utils/content_summary_parser.dart";
+import "../../core/utils/server_history_sync.dart";
 import "../../core/services/image_preview_launcher.dart";
 import "../../core/theme/app_typography.dart";
 import "../../core/theme/app_theme.dart";
@@ -126,6 +127,11 @@ class ChatPage extends StatefulWidget {
     /// 持久化通道；null 时横滑条退化为纯内存治理。
     this.localStore,
 
+    /// 上滑加载更早的历史（2026-12-21）：父级按服务端键值游标取上一页。
+    this.onLoadOlderHistory,
+    this.hasMoreOlderHistory = false,
+    this.isLoadingOlderHistory = false,
+
     /// 挂在输入框上的技能（引导 chip 选中后由父级注入）；非 null 时
     /// 输入框上方渲染可移除的技能胶囊，占位提示改为该技能要补的参数。
     this.composerSkill,
@@ -144,6 +150,16 @@ class ChatPage extends StatefulWidget {
   /// 本地历史存储：「为你推荐」出现时机治理（频控/已知能力集合）的
   /// 持久化通道；null 时横滑条退化为纯内存治理。
   final LocalHistoryStore? localStore;
+
+  /// 上滑加载更早的历史（2026-12-21，对齐主流 IM 的历史分页）：
+  /// 父级负责按服务端键值游标取上一页；null 表示不接线（旧调用方兜底）。
+  final Future<void> Function()? onLoadOlderHistory;
+
+  /// 服务端是否还有更早的历史（false = 已翻到头，不再请求）。
+  final bool hasMoreOlderHistory;
+
+  /// 是否正在加载更早的一页（避免同一次滚动重复触发）。
+  final bool isLoadingOlderHistory;
 
   /// 用户在「选择型卡片」底部按钮上点击某个 action 的回调。
   /// 父级负责把 action 转成 user message 并发送到后端。
@@ -623,6 +639,20 @@ class _ChatPageState extends State<ChatPage>
     }
     if (_isAutoScrolling || _isRestoringPosition || _isPreviewAnchorActive) {
       return false;
+    }
+    // 上滑加载更早（2026-12-21，对齐主流 IM）：反向列表里更早的消息在滚动
+    // 正方向尽头（extentAfter → 0），阈值内预取下一页；翻到头/加载中不触发。
+    if (notification is ScrollUpdateNotification ||
+        notification is ScrollEndNotification) {
+      final ScrollMetrics metrics = notification.metrics;
+      if (shouldLoadOlderHistory(
+        hasMoreOlder: widget.hasMoreOlderHistory,
+        loading: widget.isLoadingOlderHistory,
+        extentAfter: metrics.extentAfter,
+      )) {
+        final Future<void> Function()? load = widget.onLoadOlderHistory;
+        if (load != null) unawaited(load());
+      }
     }
     _userTookOverViewport = notification.metrics.pixels > _stickToBottomEpsilon;
     return false;

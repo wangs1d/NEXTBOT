@@ -26,7 +26,6 @@ const ACTOR = "tail-graph-link@test.local";
 
 /** 建图会异步向量化（内置引擎加载模型要几十秒）；本测试只验结构性契约，先关掉。 */
 const EMBED_ENV_KEYS = [
-  "AGENT_LOCAL_EMBEDDING_DISABLED",
   "AGENT_EMBEDDING_BASE_URL",
   "AGENT_EMBEDDING_API_KEY",
   "OPENAI_API_KEY",
@@ -42,7 +41,6 @@ async function withWired(
 ): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "tail-graph-"));
   const savedEnv = new Map(EMBED_ENV_KEYS.map((k) => [k, process.env[k]] as const));
-  process.env.AGENT_LOCAL_EMBEDDING_DISABLED = "1";
   delete process.env.AGENT_EMBEDDING_BASE_URL;
   delete process.env.AGENT_EMBEDDING_API_KEY;
   delete process.env.OPENAI_API_KEY;

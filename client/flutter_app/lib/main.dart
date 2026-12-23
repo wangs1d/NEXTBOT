@@ -610,6 +610,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
 
   final List<ChatMessage> _messages = <ChatMessage>[];
   final Map<String, int> _assistantMessageIndexById = <String, int>{};
+
+  /// 上滑加载更早（2026-12-21，与手机端同一套两向同步模型）：
+  /// 首屏只取最近 [historyFirstPageLimit] 条，更早的历史按键值游标逐页翻。
+  HistoryOlderCursor? _historyOlderCursor;
+  bool _historyHasMoreOlder = false;
+  bool _historyLoadingOlder = false;
   final Map<String, String> _pendingPlayUrlByTraceId = <String, String>{};
   final List<WalletLedgerItem> _ledger = <WalletLedgerItem>[];
   double _balance = 1000;
@@ -1634,6 +1640,8 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 滚到才现下——第一屏的图会一张张浮出来。与手机端共用同一份采集口径，
     // 后台通道预热，不抢占屏上正在渲染的图片下载通道。
     warmChatHistoryMedia(healedMessages);
+    // 语音条归档预热（2026-12-21，与手机端同口径）：语音要落本地永久归档。
+    warmHistoryVoiceMedia(healedMessages);
 
     // 异步清理本地 store 里已剔除的重复消息（不阻塞首帧渲染）
     if (duplicateMessageIds.isNotEmpty) {
@@ -5383,18 +5391,36 @@ class _PrivateAiAppState extends State<PrivateAiApp>
       final String cursorKey = historySeqCursorPrefKey(actorId);
       int? afterSeq =
           readHistorySeqCursor(await _store.getPreference(cursorKey));
+      // 两向同步（2026-12-21，对齐主流 IM）：首屏只取最近一页，更早的历史由
+      // 用户上滑逐页翻（[_loadOlderHistoryIntoStream]）。本地已有数据 + 键值
+      // 游标时直接以本地为准、只补前进增量；本地空（换设备/重装）或还没游标
+      // （从单向下拉的旧版本升级）才补一次首屏。
+      final String olderKey = historyOldestCursorPrefKey(actorId);
+      final HistoryOlderCursor? storedOlder =
+          HistoryOlderCursor.decode(await _store.getPreference(olderKey));
+      final bool needFirstPage = _messages.isEmpty || storedOlder == null;
+      _historyOlderCursor = storedOlder;
+      final Object? storedHasMore =
+          await _store.getPreference(_historyOlderHasMoreKey(actorId));
+      _historyHasMoreOlder = storedOlder != null &&
+          (storedHasMore is int
+              ? storedHasMore != 0
+              : storedHasMore == true || storedHasMore == "1");
       final List<dynamic> raw = <dynamic>[];
       final Set<String> deletedTurnIds = <String>{};
       int clearedAt = 0;
       bool resynced = false;
-      for (int page = 0; page < historySyncMaxPages; page++) {
+      bool firstPageDone = !needFirstPage;
+      // 首屏 1 页 + 前进增量最多 historySyncMaxPages 页。
+      for (int page = 0; page < historySyncMaxPages + 1; page++) {
+        final bool tailPage = !firstPageDone;
         final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
             .replace(queryParameters: <String, String>{
           "userId": actorId,
-          // 2026-11-22 全量同步：文本极小，放开上限让换设备/清数据后能翻全部历史。
-          "limit": "200",
+          "limit":
+              "${tailPage ? historyFirstPageLimit : historyForwardPageLimit}",
           "full": "1",
-          if (afterSeq != null) "afterSeq": "$afterSeq",
+          if (!tailPage && afterSeq != null) "afterSeq": "$afterSeq",
         });
         final http.Response res =
             await NbHttp.get(uri).timeout(const Duration(seconds: 15));
@@ -5425,23 +5451,92 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           return;
         }
         final HistorySyncEnvelope env = parseHistorySyncEnvelope(body);
-        // 服务端历史被重置（本机游标越过服务端最新序号）：作废游标，全量重拉一次。
+        // 服务端历史被重置（本机游标越过服务端最新序号）：作废游标，重新取首屏。
         if (env.resync && !resynced) {
           resynced = true;
           afterSeq = null;
           raw.clear();
+          firstPageDone = false;
           await _store.savePreference(cursorKey, 0);
           continue;
         }
         raw.addAll(body["messages"] as List<dynamic>? ?? const <dynamic>[]);
         deletedTurnIds.addAll(env.deletedTurnIds);
         if (env.clearedAt > clearedAt) clearedAt = env.clearedAt;
-        // 推进游标：只前进不回退，且只推进到「整轮都已回传」的序号。
         final int? nextAfterSeq = env.nextAfterSeq;
+        if (tailPage) {
+          // 旧服务端兼容（灰度期，2026-12-21，与手机端同口径）：响应里没有
+          // hasMoreOlder 说明服务端还没上分页能力，只回最近一页会让换设备/
+          // 清数据后「只剩最近 30 条」。用一次「从头窗口」兜底补齐；新服务端
+          // 不会走这里。
+          if (!body.containsKey("hasMoreOlder")) {
+            // 尾部页与「从头窗口」必然重叠；按行身份键去重，既保住尾部页
+            // （存量超过兜底窗口上限时窗口覆盖不到最新的尾部）又不重复。
+            final Set<String> legacySeen = <String>{
+              for (final dynamic row in raw)
+                if (row is Map<String, dynamic>) historyRowDedupeKey(row),
+            };
+            int legacyAfterSeq = 0;
+            for (int i = 0; i < historySyncMaxPages; i++) {
+              final Uri legacyUri =
+                  Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
+                      .replace(queryParameters: <String, String>{
+                "userId": actorId,
+                "limit": "$historyForwardPageLimit",
+                "full": "1",
+                "afterSeq": "$legacyAfterSeq",
+              });
+              final http.Response legacyRes = await NbHttp.get(legacyUri)
+                  .timeout(const Duration(seconds: 15));
+              if (legacyRes.statusCode != 200) break;
+              final Map<String, dynamic> legacyBody =
+                  jsonDecode(legacyRes.body) as Map<String, dynamic>;
+              // 与主循环同口径：兜底请求也要过身份回执校验，避免把别的
+              // 身份的窗口写进当前对话流。
+              final String legacyActor =
+                  legacyBody["actorId"]?.toString() ?? "";
+              if (legacyActor.isNotEmpty && legacyActor != expectedActor) {
+                break;
+              }
+              final List<dynamic> legacyRows =
+                  legacyBody["messages"] as List<dynamic>? ?? const <dynamic>[];
+              for (final dynamic legacyRow in legacyRows) {
+                if (legacyRow is! Map<String, dynamic>) continue;
+                if (!legacySeen.add(historyRowDedupeKey(legacyRow))) continue;
+                raw.add(legacyRow);
+              }
+              final HistorySyncEnvelope legacyEnv =
+                  parseHistorySyncEnvelope(legacyBody);
+              deletedTurnIds.addAll(legacyEnv.deletedTurnIds);
+              if (legacyEnv.clearedAt > clearedAt) {
+                clearedAt = legacyEnv.clearedAt;
+              }
+              final int? legacyNext = legacyEnv.nextAfterSeq;
+              if (!legacyEnv.hasMore ||
+                  legacyNext == null ||
+                  legacyNext <= legacyAfterSeq) {
+                break;
+              }
+              legacyAfterSeq = legacyNext;
+            }
+          }
+          // 首屏（2026-12-21，对齐主流 IM）：只记「更早一页」的游标，之后由
+          // 用户上滑逐页翻；窗口尾序号仅作为前进增量的起点，不用它宣称
+          // 「窗口之前都已同步」（更早的历史由键值游标负责）。
+          await _persistHistoryOlderCursor(actorId, env);
+          firstPageDone = true;
+          if (nextAfterSeq != null && nextAfterSeq > (afterSeq ?? 0)) {
+            afterSeq = nextAfterSeq;
+            await _store.savePreference(cursorKey, nextAfterSeq);
+          }
+          if (afterSeq == null) break;
+          continue;
+        }
         if (nextAfterSeq != null && nextAfterSeq > (afterSeq ?? 0)) {
           afterSeq = nextAfterSeq;
           await _store.savePreference(cursorKey, nextAfterSeq);
         }
+        // 还有未同步的轮次：用新的游标接着拉，连续追平（中间不漏轮次）。
         if (!env.hasMore || nextAfterSeq == null) break;
       }
 
@@ -5817,6 +5912,149 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     } catch (e) {
       debugPrint("[chat] 服务端历史拉取失败(跳过跨端回填): $e");
     }
+  }
+
+  /// 「更早一页」的游标与「还有更早」在本地 store 的键（按 actor 隔离）。
+  String _historyOlderHasMoreKey(String actorId) =>
+      "chat_older_has_more:$actorId";
+
+  /// 落盘「更早一页」的游标：重启后上滑沿用同一位置继续翻，不重下已翻过的页。
+  Future<void> _persistHistoryOlderCursor(
+      String actorId, HistorySyncEnvelope env) async {
+    final HistoryOlderCursor? cursor = env.oldestCursor;
+    if (cursor != null) {
+      _historyOlderCursor = cursor;
+      await _store.savePreference(
+          historyOldestCursorPrefKey(actorId), cursor.encode());
+    }
+    _historyHasMoreOlder = env.hasMoreOlder;
+    await _store.savePreference(
+        _historyOlderHasMoreKey(actorId), env.hasMoreOlder ? 1 : 0);
+  }
+
+  /// 上滑加载更早一页（2026-12-21，对齐主流 IM 的历史分页，与手机端同口径）。
+  ///
+  /// 每次固定 [historyOlderPageLimit] 条；游标是键值（order/seq/index），
+  /// 翻页期间新消息不断落库也不会错位；服务端说没有了就置位不再请求。
+  /// 旧轮次按 messageId + 用户原文锚幂等去重，只补缺、不产生双份。
+  Future<int> _loadOlderHistoryIntoStream() async {
+    if (_isMobile) return 0;
+    if (_historyLoadingOlder) return 0;
+    if (!_historyHasMoreOlder) return 0;
+    final HistoryOlderCursor? cursor = _historyOlderCursor;
+    if (cursor == null) return 0;
+    await AccessCredentialStore.instance.ensureLoaded();
+    final String actorId = ApiConfig.effectiveActorId;
+    if (actorId.isEmpty) return 0;
+    _historyLoadingOlder = true;
+    int insertedTotal = 0;
+    try {
+      // 整页都已在本地时继续往前翻（升级前已缓存全量历史）：否则用户滑到
+      // 本地缓存尽头会「看不到任何变化」，以为历史断在这里。
+      for (int guard = 0; guard < _historyOlderSkipCachedMaxPages; guard++) {
+        final HistoryOlderCursor? cursor = _historyOlderCursor;
+        if (cursor == null || !_historyHasMoreOlder) break;
+        final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
+            .replace(queryParameters: <String, String>{
+          "userId": actorId,
+          "limit": "$historyOlderPageLimit",
+          "full": "1",
+          ...cursor.toQuery(),
+        });
+        final http.Response res =
+            await NbHttp.get(uri).timeout(const Duration(seconds: 15));
+        if (res.statusCode != 200) break;
+        final Map<String, dynamic> body =
+            jsonDecode(res.body) as Map<String, dynamic>;
+        // 身份回执校验（与首屏同一套）：不是当前身份的历史绝不写进本地库。
+        final String expectedActor =
+            (AccessCredentialStore.instance.hasCredentials &&
+                    (AccessCredentialStore.instance.userId?.isNotEmpty ?? false))
+                ? AccessCredentialStore.instance.userId!
+                : ApiConfig.effectiveActorId;
+        final String echoedActor = body["actorId"]?.toString() ?? "";
+        if (echoedActor.isNotEmpty && echoedActor != expectedActor) break;
+        final List<dynamic> raw =
+            body["messages"] as List<dynamic>? ?? const <dynamic>[];
+        final HistorySyncEnvelope env = parseHistorySyncEnvelope(body);
+        final ParsedServerHistory parsed =
+            parseServerHistoryMessages(raw: raw, sessionKey: actorId);
+        final bool hadMore = _historyHasMoreOlder;
+        final int inserted = await _insertOlderHistoryMessages(parsed.messages);
+        await _persistHistoryOlderCursor(actorId, env);
+        insertedTotal += inserted;
+        if (inserted > 0 || hadMore != _historyHasMoreOlder) {
+          if (mounted) setState(_rebuildAssistantIndex);
+        }
+        if (inserted > 0) {
+          // 「优先本地为主」（2026-12-21）：翻出来的更早历史要就地归档其
+          // 图片/语音 —— 服务端窗口只有 30 天，翻到过却没落本地的媒体，
+          // 窗口一过就永久没有副本了。预热幂等，已归档的直接跳过。
+          warmChatHistoryMedia(parsed.messages);
+          warmHistoryVoiceMedia(parsed.messages);
+          break;
+        }
+      }
+      return insertedTotal;
+    } catch (e) {
+      debugPrint("[chat] 加载更早历史失败: $e");
+      return insertedTotal;
+    } finally {
+      _historyLoadingOlder = false;
+    }
+  }
+
+  /// 「整页都已在本地」时一次调用最多往前跳过几页（防止循环拉爆）。
+  static const int _historyOlderSkipCachedMaxPages = 8;
+
+  /// 把一页更早的历史按时间线插进本地流（幂等：已存在的消息跳过）。
+  ///
+  /// 只做「缺就补」：更早的页不涉及正文升级/补卡（那是同步窗口内的事），
+  /// 所以不需要首屏那套重量级合并，插完重建索引即可。
+  Future<int> _insertOlderHistoryMessages(List<ChatMessage> incoming) async {
+    if (incoming.isEmpty) return 0;
+    // 分泡 id 与单泡基础 id 等价：`assistant-<mid>-bN` ↔ `assistant-<mid>`。
+    final RegExp bubbleSuffixRe = RegExp(r"(?:-b\d+|-bf|-hist-\d+)$");
+    final Set<String> knownIds = <String>{
+      for (final ChatMessage m in _messages)
+        if (m.messageId.isNotEmpty) m.messageId,
+    };
+    final Set<String> knownBases = <String>{
+      for (final String id in knownIds) id.replaceFirst(bubbleSuffixRe, ""),
+    };
+    final Set<String> knownUserTexts = <String>{
+      for (final ChatMessage m in _messages)
+        if (m.role == "user" && m.text.trim().isNotEmpty) m.text.trim(),
+    };
+    int inserted = 0;
+    for (final ChatMessage m in incoming) {
+      if (m.messageId.isNotEmpty && knownIds.contains(m.messageId)) continue;
+      final String base = m.messageId.replaceFirst(bubbleSuffixRe, "");
+      if (base.isNotEmpty && m.messageId != base && knownBases.contains(base)) {
+        continue;
+      }
+      // 旧 hist- 兜底 id 才允许按原文认账（权威 id 没命中就是另一轮）。
+      if (m.role == "user" &&
+          (m.messageId.isEmpty || m.messageId.startsWith("hist-")) &&
+          knownUserTexts.contains(m.text.trim())) {
+        continue;
+      }
+      final int index = chatMessageInsertIndex(_messages, m);
+      _messages.insert(index, m);
+      _assistantMessageIndexById[m.messageId] = index;
+      try {
+        await _store.saveMessage(m);
+      } catch (e) {
+        debugPrint("[chat] older-history persist failed: $e");
+      }
+      knownIds.add(m.messageId);
+      knownBases.add(base);
+      if (m.role == "user" && m.text.trim().isNotEmpty) {
+        knownUserTexts.add(m.text.trim());
+      }
+      inserted++;
+    }
+    return inserted;
   }
 
   /// 重建 assistant 消息索引（删除后索引失效需重建）
@@ -8274,6 +8512,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           (_currentToolName?.trim().isEmpty ?? true) &&
           _taskPlaneState.isEmpty,
       localStore: _store,
+      // 上滑加载更早（2026-12-21，对齐主流 IM）：按服务端键值游标逐页翻。
+      onLoadOlderHistory: _loadOlderHistoryIntoStream,
+      hasMoreOlderHistory: _historyHasMoreOlder,
+      isLoadingOlderHistory: _historyLoadingOlder,
       composerSkill: _composerSkill,
       onClearComposerSkill: () => setState(() => _composerSkill = null),
     );

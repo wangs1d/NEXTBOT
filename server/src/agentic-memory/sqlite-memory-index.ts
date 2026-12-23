@@ -28,6 +28,15 @@ export class SqliteMemoryIndex implements MemoryIndex {
     try { return fn(db); } finally { db.close(); }
   }
 
+  /**
+   * 远端 embedding 调用降级：超时/网络/限流不抛错，退回 null（该条走词面 bigram 检索），
+   * 避免一次 embedding 抖动把 index 写入/检索整体打失败（主库向量走 outbox 异步补算）。
+   */
+  private async safeEmbed(text: string): Promise<number[] | undefined> {
+    if (!this.embed) return undefined;
+    try { return await this.embed(text); } catch { return undefined; }
+  }
+
   async add(messages: Array<{ role: string; content: string }>, options: {
     userId: string; metadata?: Record<string, unknown>; infer?: boolean;
   }): Promise<{ results: MemoryIndexItem[] }> {
@@ -51,7 +60,7 @@ export class SqliteMemoryIndex implements MemoryIndex {
           String(options.metadata?.sourceRole ?? message.role)) as IndexRow | undefined);
       if (existing && existing.text !== text) throw new Error("Original index content was edited; refusing stale add");
       const id = existing?.id ?? contentId;
-      const vector = existing?.vector ? JSON.parse(existing.vector) as number[] : await this.embed?.(text);
+      const vector = existing?.vector ? JSON.parse(existing.vector) as number[] : await this.safeEmbed(text);
       if (vector && (!vector.length || vector.some((n) => !Number.isFinite(n)))) throw new Error("Invalid index vector");
       const at = new Date().toISOString();
       const prior = existing ? JSON.parse(existing.metadata) as Record<string, unknown> : {};
@@ -99,7 +108,7 @@ export class SqliteMemoryIndex implements MemoryIndex {
   async search(query: string, options?: MemoryIndexQuery): Promise<{ results: MemoryIndexItem[] }> {
     const rows = this.rows(options, true);
     if (!query.trim() || !rows.length) return { results: [] };
-    const vector = await this.embed?.(query);
+    const vector = await this.safeEmbed(query);
     if (vector && (!vector.length || vector.some((n) => !Number.isFinite(n)))) throw new Error("Invalid query vector");
     const results: MemoryIndexItem[] = [];
     const grams = (text: string) => {
@@ -130,16 +139,35 @@ export class SqliteMemoryIndex implements MemoryIndex {
     return { results: results.slice(0, Math.max(1, options?.topK ?? 20)) };
   }
 
-  async delete(id: string): Promise<void> {
-    this.use((db) => db.prepare("DELETE FROM memory_index WHERE id=? AND model=?").run(id, this.model));
+  async delete(id: string, actorId?: string): Promise<void> {
+    const res = actorId
+      ? this.use((db) => db.prepare("DELETE FROM memory_index WHERE id=? AND model=? AND actor_id=?")
+          .run(id, this.model, actorId).changes)
+      : this.use((db) => db.prepare("DELETE FROM memory_index WHERE id=? AND model=?").run(id, this.model).changes);
+    // 指定 actor 时未命中视为归属不符/不存在：抛错让调用方不把它记成「已删除」
+    if (actorId && !res) throw new Error("Memory index item not found for actor");
   }
 
-  async update(id: string, text: string): Promise<void> {
+  async getById(id: string, actorId?: string): Promise<MemoryIndexItem | null> {
+    const row = actorId
+      ? this.use((db) => db.prepare(
+          "SELECT id,text,metadata,created_at,updated_at FROM memory_index WHERE id=? AND model=? AND actor_id=?",
+        ).get(id, this.model, actorId) as IndexRow | undefined)
+      : this.use((db) => db.prepare(
+          "SELECT id,text,metadata,created_at,updated_at FROM memory_index WHERE id=? AND model=?",
+        ).get(id, this.model) as IndexRow | undefined);
+    return row ? this.item(row) : null;
+  }
+
+  async update(id: string, text: string, actorId?: string): Promise<void> {
     if (!text.trim()) throw new Error("Index update requires non-empty text");
-    const vector = await this.embed?.(text.trim());
+    const vector = await this.safeEmbed(text.trim());
     if (vector && (!vector.length || vector.some((n) => !Number.isFinite(n)))) throw new Error("Invalid index vector");
-    const updated = this.use((db) => db.prepare(`UPDATE memory_index SET text=?, vector=?, updated_at=? WHERE id=? AND model=?`)
-      .run(text.trim(), vector ? JSON.stringify(vector) : null, new Date().toISOString(), id, this.model).changes);
+    const updated = actorId
+      ? this.use((db) => db.prepare(`UPDATE memory_index SET text=?, vector=?, updated_at=? WHERE id=? AND model=? AND actor_id=?`)
+          .run(text.trim(), vector ? JSON.stringify(vector) : null, new Date().toISOString(), id, this.model, actorId).changes)
+      : this.use((db) => db.prepare(`UPDATE memory_index SET text=?, vector=?, updated_at=? WHERE id=? AND model=?`)
+          .run(text.trim(), vector ? JSON.stringify(vector) : null, new Date().toISOString(), id, this.model).changes);
     if (!updated) throw new Error("Memory index item not found");
   }
 
@@ -161,7 +189,7 @@ export class SqliteMemoryIndex implements MemoryIndex {
     for (const item of items) {
       const exists = this.use((db) => db.prepare("SELECT 1 FROM memory_index WHERE id=? AND model=?").get(item.id, this.model));
       if (exists) continue;
-      const vector = await this.embed?.(item.memory);
+      const vector = await this.safeEmbed(item.memory);
       if (vector && (!vector.length || vector.some((n) => !Number.isFinite(n)))) throw new Error("Invalid imported vector");
       const at = new Date().toISOString();
       imported += this.use((db) => db.prepare("INSERT INTO memory_index VALUES (?, ?, ?, ?, ?, ?, ?, ?)")

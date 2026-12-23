@@ -338,13 +338,51 @@ export function groupSameProducts(items: TaggedProduct[]): CompareGroup[] {
  * 从查询里提「拉丁主词」（英文/型号），用于丢弃平台搜索页里的无关推荐。
  * 搜「AirPods Pro 2」时苏宁会回漫步者/HUAWEI 耳机——那是相关推荐，不是同款。
  */
+/**
+ * 有界并发池（2026-12-23 压耗时）：同一轮比价的多个平台并行取价，但不无限
+ * 开页面——云端 2 核上并发 2~4 路是甜点（再多会让每家页面都变慢）。
+ */
+async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const size = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(
+    Array.from({ length: size }, async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        await worker(items[index]!);
+      }
+    }),
+  );
+}
+
 export function latinCoreToken(query: string): string {
   const lowered = query.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, " ").trim();
-  const latin = lowered
+  // 中英混写必须拆开：旧实现按空格分词，把「小米充电宝10000mAh」整段当成一个
+  // 「拉丁词」，再要求商品标题包含整段串 → 苏宁标题「小米自带线充电宝10000 33W…」
+  // 全被误杀成 no_data（2026-12-23 实测）。先抽出纯拉丁/数字 run 再取最长。
+  const runs = lowered
     .split(/\s+/)
-    .filter((t) => /[a-z0-9]/.test(t) && t.length >= 2)
+    .flatMap((seg) => seg.match(/[a-z0-9]+/g) ?? []);
+  const latin = runs
+    .filter((t) => /[a-z]/.test(t) && t.length >= 2)
     .sort((a, b) => b.length - a.length);
   return latin[0] ?? "";
+}
+
+/**
+ * 「10000mah / 250ml / 16gb」这类数字+单位的拉丁主词：平台标题经常省略单位
+ * （苏宁「充电宝10000 33W」），也常写中文单位（10000毫安）。命中数字即可认作
+ * 同一规格线索；其余拉丁词（airpods / 1000xm5）仍要求完整包含。
+ */
+const DIGIT_UNIT_TOKEN = /^\d+[a-z]{1,4}$/;
+function titleMatchesLatin(lowerTitle: string, latin: string): boolean {
+  if (!latin) return true;
+  if (lowerTitle.includes(latin)) return true;
+  if (!DIGIT_UNIT_TOKEN.test(latin)) return false;
+  const digits = latin.match(/^\d+/)?.[0] ?? "";
+  return digits.length >= 2 && lowerTitle.includes(digits);
 }
 
 /**
@@ -402,7 +440,7 @@ export function filterSameProduct(query: string, products: ProductSummary[]): Pr
     // 有主词就全部要命中：搜「蒙牛纯牛奶 250ml」时，伊利虽然也含 250ml，
     // 但没有「蒙牛」，是另一个牌子的同规格商品，不能混进同款比价。
     const checks: boolean[] = [];
-    if (latin.length >= 2) checks.push(title.includes(latin));
+    if (latin.length >= 2) checks.push(titleMatchesLatin(title, latin));
     if (cn.length >= 2) checks.push(p.title.includes(cn));
     if (checks.length > 0) return checks.every(Boolean);
     return diceSimilarity(normQuery, normalizeTitle(p.title)) >= 0.3;
@@ -634,32 +672,43 @@ export class ShoppingCompareService {
     if (!store) return;
     const cache = new Map<string, string>();
     const tasks: Array<() => Promise<void>> = [];
+    // 只落每组首图（卡片货架展示的就是组代表图；组内其它 offer 图保持原 URL）。
     for (const g of groups) {
-      for (const o of g.offers) {
-        const remote = o.imageUrl;
-        if (!remote || !/^https?:\/\//.test(remote)) continue;
-        tasks.push(async () => {
-          let local = cache.get(remote);
-          if (!local) {
-            try {
-              // 商品图只服务比价卡片，不进资料库（购物数据不参与「对话产出」归档）。
-              local = await store.downloadAndStorePng(remote, actorId, 8_000, undefined, {
-                libraryHidden: true,
-              });
-              cache.set(remote, local);
-            } catch {
-              return; // 落地失败：保留原 URL
-            }
+      const o = g.offers.find((item) => item.imageUrl && /^https?:\/\//.test(item.imageUrl));
+      const remote = o?.imageUrl;
+      if (!o || !remote) continue;
+      tasks.push(async () => {
+        let local = cache.get(remote);
+        if (!local) {
+          try {
+            // 商品图只服务比价卡片，不进资料库（购物数据不参与「对话产出」归档）。
+            local = await store.downloadAndStorePng(remote, actorId, 4_000, undefined, {
+              libraryHidden: true,
+            });
+            cache.set(remote, local);
+          } catch {
+            return; // 落地失败：保留原 URL
           }
-          o.imageUrl = local;
-        });
-      }
+        }
+        o.imageUrl = local;
+      });
     }
     if (tasks.length === 0) return;
-    const capped = tasks.slice(0, 12);
-    for (let i = 0; i < capped.length; i += 3) {
-      await Promise.allSettled(capped.slice(i, i + 3).map((run) => run()));
-    }
+    const capped = tasks.slice(0, 8);
+    // 并发 6 + 整段 8s 总预算：超时未完成的图保留原 URL，不阻塞候选卡交付。
+    const work = (async () => {
+      for (let i = 0; i < capped.length; i += 6) {
+        await Promise.allSettled(capped.slice(i, i + 6).map((run) => run()));
+      }
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, readEnvInt("SHOPPING_COMPARE_IMAGE_BUDGET_MS", 3_000)));
+        timer.unref?.();
+      }),
+    ]).finally(() => { if (timer) clearTimeout(timer); });
     // 组代表图是 groupSameProducts 时的快照，offer 换成本地图后要重算
     for (const g of groups) {
       const rep = g.offers.find((o) => o.imageUrl)?.imageUrl;
@@ -977,22 +1026,59 @@ export class ShoppingCompareService {
     //   · 已知仍需登录的平台 → 不取价，记入「未取到（需要登录）」
     // 这两类平台**不进预检、不进闸门**：用户已经表过态了，再拦一次就是
     // 「不让人把流程走完」。
+    // 缺省轮（2026-12-23 用户定稿：「未登录也先出真实候选价」+ 压耗时）：
+    // 无 Cookie 的登录探测平台**不进浏览器、不推码、不等待**——它们在池里占位，回执
+    // missingPlatforms 里标 login，客户端候选卡渲染「登录后补价」占位卡；用户点占位卡
+    // 或点名平台再走登录扫码（非缺省轮仍保留预检+推码闸门）。这样首轮不再被登录预检
+    // （>10s）与探测扫码短等（30s/家）拖住，免登录源先出真实价。
+    if (isDefaultRound) {
+      for (const p of loginProbePlatforms) assumeLoginSet.add(p);
+    }
     const bypassPlatforms = new Set<string>([...assumeLoginSet, ...skippedSet]);
     const probeQueue = loginQueue.filter((p) => !bypassPlatforms.has(p));
     const fetchNonLoginPlatforms = nonLoginPlatforms.filter((p) => !skippedSet.has(p));
 
     const outcomes: Array<{ platform: string; quotes: PlatformQuotes }> = [];
     let handoffPending = false;
-    const tryFetch = async (platform: string, preferVisible: boolean): Promise<void> => {
+    // 免登录源单平台硬超时（2026-12-23）：免登录站点（苏宁/什么值得买）偶发慢页/空页
+    // （实测值得买可达 ~90s、苏宁偶发 no_data），一家慢就把整张候选卡拖死。给免登录源
+    // 设独立预算，到点如实标「取价超时」进未取到清单，不再拖住整轮。
+    const anonymousPlatformSet = new Set(listDefaultComparePlatforms());
+    const anonymousTimeoutMs = readEnvInt("SHOPPING_COMPARE_ANONYMOUS_TIMEOUT_MS", 25_000);
+    // 登录族平台也有硬超时（2026-12-23）：页面打不开/风控挂死时一家就能把整轮拖到
+    // 分钟级。到点如实标「取价超时」进未取到清单——登录扫码等待本身在 20s 档内。
+    const loginPlatformTimeoutMs = readEnvInt("SHOPPING_COMPARE_LOGIN_TIMEOUT_MS", 40_000);
+    const fetchQuotesForPlatform = async (platform: string, preferVisible: boolean): Promise<PlatformQuotes> => {
       const waitOverride = waitOverrideFor(platform);
+      const promise = this.fetchPlatformQuotes(ctx, platform, q, {
+        ...fetchOpts,
+        preferVisible,
+        ...(waitOverride ? { loginWaitMsOverride: waitOverride } : {}),
+      });
+      const isAnonymous = anonymousPlatformSet.has(platform);
+      const timeoutMs = isAnonymous ? anonymousTimeoutMs : loginPlatformTimeoutMs;
+      if (timeoutMs <= 0) return promise;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<PlatformQuotes>((resolve) => {
+            timer = setTimeout(
+              () => resolve({ products: [], error: `取价超时（${Math.round(timeoutMs / 1000)}s 内未返回）` }),
+              timeoutMs,
+            );
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const tryFetch = async (platform: string, preferVisible: boolean): Promise<void> => {
       try {
         outcomes.push({
           platform,
-          quotes: await this.fetchPlatformQuotes(ctx, platform, q, {
-            ...fetchOpts,
-            preferVisible,
-            ...(waitOverride ? { loginWaitMsOverride: waitOverride } : {}),
-          }),
+          quotes: await fetchQuotesForPlatform(platform, preferVisible),
         });
       } catch (reason) {
         outcomes.push({
@@ -1007,7 +1093,10 @@ export class ShoppingCompareService {
     // 旧流程是「边取边撞墙」——免登录平台取完价就返回 ok:true，LLM 拿到数据
     // 直接总结输出，用户看到的是**半成品答案**（+一句"京东要登录，之后补"）。
     // 前置预检让「登录」成为任务的第一阶段而不是中途打断。
-    const preflight = this.preflightLoginMode
+    // 预检只服务「用户显式点名登录平台」的推码闸门（非缺省轮）。缺省轮已把无 Cookie
+    // 登录探测平台移出取价队列，剩下的登录族平台都是已有 Cookie 的（预检只会空跑一遍
+    // 导航），直接进 ready，省下预检浏览器导航的 9~20s。
+    const preflight = this.preflightLoginMode && !isDefaultRound
       ? await this.preflightLogin(ctx, probeQueue, q, { preferVisible: visible })
       : { needsLogin: [] as string[], ready: probeQueue };
     const preflightBlocked = preflight.needsLogin.length > 0 && !isResume;
@@ -1115,6 +1204,7 @@ export class ShoppingCompareService {
     }
 
     // 免登录平台先取价：它们是本轮报价主体，不该被登录等待拖住。
+    let parallelFetched = new Set<string>();
     if (visible) {
       // 可见面板只有一个：被登录墙/验证码拦住的平台留在面板上等用户操作，
       // 其余平台回落**无头**通道继续取数（不抢面板），最后仍合并成一次交接。
@@ -1124,15 +1214,23 @@ export class ShoppingCompareService {
         if (last?.loginRequired || last?.humanRequired) handoffPending = true;
       }
     } else {
-      const settled = await Promise.allSettled(
-        fetchNonLoginPlatforms.map(async (platform) => ({
-          platform,
-          quotes: await this.fetchPlatformQuotes(ctx, platform, q, fetchOpts),
-        })),
-      );
-      for (const s of settled) {
-        if (s.status === "fulfilled") outcomes.push(s.value);
-      }
+      // 无头通道全部并行（2026-12-23）：免登录源 + 缺省轮里已有 Cookie 的登录平台
+      // （无需推码等待），并发上限 4（云端 2 核的经验上限，再多页面会互相抢 CPU）。
+      const parallelPlatforms = [
+        ...fetchNonLoginPlatforms,
+        ...(isDefaultRound ? preflight.ready : []),
+      ];
+      parallelFetched = new Set(parallelPlatforms);
+      await runPool(parallelPlatforms, 4, async (platform) => {
+        try {
+          outcomes.push({ platform, quotes: await fetchQuotesForPlatform(platform, false) });
+        } catch (reason) {
+          outcomes.push({
+            platform,
+            quotes: { products: [], error: reason instanceof Error ? reason.message : String(reason) },
+          });
+        }
+      });
     }
 
     // 登录族平台串行过推码预算：撞墙即停（后续延后），没撞墙（匿名可读或
@@ -1143,18 +1241,43 @@ export class ShoppingCompareService {
     // 要扫三轮才能比完。现在一次把要登录的几家全推出去（合并成一张登录卡，
     // 卡内分区展示），用户扫任意一张即可全部放行。
     //
-    // 2026-11-13 P1：队列换成 probeQueue——续跑时「用户跳过的 / 仍需登录的」
-    // 已经在 bypassPlatforms 里，不该再被推码打扰。
-    for (const platform of preflight.ready) {
-      if (qrBudgetUsed && !this.loginBatchMode) {
-        deferredLoginPlatforms.push(platform);
-        continue;
-      }
-      await tryFetch(platform, visible && !handoffPending);
-      const quotes = outcomes[outcomes.length - 1]?.quotes;
-      if (quotes?.loginRequired || quotes?.humanRequired || quotes?.loginQrImage) {
-        qrBudgetUsed = true;
-        handoffPending = true;
+    // 剩余登录族平台：可见面板（桌面内置浏览器）只有一个，必须串行；无头通道
+    // （手机端）没有面板争抢——并发 2 路取价（2026-11-20 实测 2 路是 2 核机器最优点），
+    // 不再「一家一家 × 各自最长 20s 扫码等待」串行累加（旧实现 3 家登录态过期时
+    // 一轮要 40~60s，用户体感就是「比价要等二十多秒甚至一两分钟」）。
+    const serialOrParallelLogin = preflight.ready.filter((p) => !parallelFetched.has(p));
+    if (!visible && this.loginBatchMode) {
+      // 无头 + 批量模式：并发 2 路取价（各自独立 page/context），不再串行累加扫码等待。
+      // 批量模式语义：所有登录平台都尝试、二维码合并成一张卡，不存在「首个撞墙即停」。
+      await runPool(serialOrParallelLogin, 2, async (platform) => {
+        try {
+          const quotes = await fetchQuotesForPlatform(platform, false);
+          outcomes.push({ platform, quotes });
+          if (quotes.loginRequired || quotes.humanRequired || quotes.loginQrImage) {
+            qrBudgetUsed = true;
+            handoffPending = true;
+          }
+        } catch (reason) {
+          outcomes.push({
+            platform,
+            quotes: { products: [], error: reason instanceof Error ? reason.message : String(reason) },
+          });
+        }
+      });
+    } else {
+      // 可见面板只有一个 → 串行；单张推码回退模式（SHOPPING_COMPARE_LOGIN_BATCH=0）
+      // 也要「首个撞墙即停」，同样走串行预算控制。
+      for (const platform of serialOrParallelLogin) {
+        if (qrBudgetUsed && !this.loginBatchMode) {
+          deferredLoginPlatforms.push(platform);
+          continue;
+        }
+        await tryFetch(platform, visible && !handoffPending);
+        const quotes = outcomes[outcomes.length - 1]?.quotes;
+        if (quotes?.loginRequired || quotes?.humanRequired || quotes?.loginQrImage) {
+          qrBudgetUsed = true;
+          handoffPending = true;
+        }
       }
     }
 
@@ -1310,12 +1433,14 @@ export class ShoppingCompareService {
 
     // 跨平台同款归一聚合（组内 offers 已按价格升序）
     const groups = groupSameProducts(tagged);
+    // 按组内最低价升序（先排序再落图：落图只需覆盖前几张最相关主图，不再等全量）
+    groups.sort((a, b) => (a.minPriceCny ?? Number.MAX_SAFE_INTEGER) - (b.minPriceCny ?? Number.MAX_SAFE_INTEGER));
     // 主图落地：外部图源（防盗链/协议相对/WebP）→ 本机 PNG 静态路径。
     // 手机端是「云端浏览器取价、聊天里看图」，客户端只跟自己服务端取图，
     // 不去直连京东/苏宁/值得买的图床。失败保留原 URL（卡片仍有可视图）。
+    // 2026-12-23 压耗时：只落各组首图（最多 8 张）、并发 6、单张 6s、整段总预算 8s；
+    // 图是增强不是结果，宁可个别保留原 URL，也不让候选卡等图。
     await this.localizeGroupImages(actorId, groups);
-    // 按组内最低价升序
-    groups.sort((a, b) => (a.minPriceCny ?? Number.MAX_SAFE_INTEGER) - (b.minPriceCny ?? Number.MAX_SAFE_INTEGER));
 
     // 跨组可比性：数字规格 token（数量/容量，如 2罐 vs 24瓶）必须各组完全一致，
     // 型号 token 互为子集即可（写法繁简）；任一组无规格而他组有 → 无法验证同数量；

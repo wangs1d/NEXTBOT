@@ -75,7 +75,12 @@ export function listSupportedPlatforms(): string[] {
  */
 export function listDefaultComparePlatforms(): string[] {
   return Object.keys(adapters).filter(
-    (p) => adapters[p]!.category === "general" && adapters[p]!.authMode === "anonymous",
+    (p) =>
+      adapters[p]!.category === "general"
+      && adapters[p]!.authMode === "anonymous"
+      // 被 WAF 挡掉/改版成空壳的匿名源置 defaultCompare=false 后不进缺省池
+      // （用户点名时仍可尝试）：2026-12-23 实测什么值得买 search 返回 202 空白挑战页
+      && adapters[p]!.defaultCompare !== false,
   );
 }
 

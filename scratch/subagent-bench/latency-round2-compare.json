@@ -1,0 +1,198 @@
+{
+  "BEFORE": {
+    "turns": [
+      {
+        "turn": 1,
+        "q": "我现在对花生过敏，帮我记到长期记忆里。",
+        "doneMs": 4424,
+        "firstSpeechMs": 3792,
+        "tools": [
+          "memory"
+        ],
+        "resets": 0,
+        "llmCalls": 2,
+        "stages": [
+          "main_chat_tools",
+          "main_chat_tools"
+        ],
+        "prompt": 30797,
+        "comp": 165,
+        "hit": 27904,
+        "miss": 2893,
+        "hitRate": 90.6,
+        "bgStages": []
+      },
+      {
+        "turn": 2,
+        "q": "我对什么过敏？",
+        "doneMs": 5035,
+        "firstSpeechMs": 4963,
+        "tools": [],
+        "resets": 0,
+        "llmCalls": 1,
+        "stages": [
+          "main_chat_tools"
+        ],
+        "prompt": 16367,
+        "comp": 19,
+        "hit": 13440,
+        "miss": 2927,
+        "hitRate": 82.1,
+        "bgStages": []
+      },
+      {
+        "turn": 3,
+        "q": "我现在设置了哪些闹钟？",
+        "doneMs": 3734,
+        "firstSpeechMs": 3708,
+        "tools": [
+          "alarm"
+        ],
+        "resets": 0,
+        "llmCalls": 2,
+        "stages": [
+          "main_chat_tools",
+          "main_chat_tools"
+        ],
+        "prompt": 31498,
+        "comp": 62,
+        "hit": 27136,
+        "miss": 4362,
+        "hitRate": 86.2,
+        "bgStages": []
+      },
+      {
+        "turn": 4,
+        "q": "把下周去厦门玩三天拆成多步任务计划并写下来。",
+        "doneMs": 36487,
+        "firstSpeechMs": 3980,
+        "tools": [
+          "plan",
+          "travel.plan-itinerary"
+        ],
+        "resets": 1,
+        "llmCalls": 2,
+        "stages": [
+          "main_chat_tools",
+          "main_chat_tools"
+        ],
+        "prompt": 31810,
+        "comp": 452,
+        "hit": 27264,
+        "miss": 4546,
+        "hitRate": 85.7,
+        "bgStages": [
+          "ideas_generate(1660)",
+          "memory_unified_extract(3249)"
+        ]
+      }
+    ],
+    "total": {
+      "doneMs": 49680,
+      "avgDoneMs": 12420,
+      "avgFirstSpeechMs": 4110.8,
+      "prompt": 110472,
+      "hit": 95744,
+      "miss": 14728,
+      "comp": 698,
+      "llmCalls": 7,
+      "hitRate": 86.7
+    }
+  },
+  "AFTER": {
+    "turns": [
+      {
+        "turn": 1,
+        "q": "我现在对花生过敏，帮我记到长期记忆里。",
+        "doneMs": 2882,
+        "firstSpeechMs": 2376,
+        "tools": [
+          "memory"
+        ],
+        "resets": 0,
+        "llmCalls": 2,
+        "stages": [
+          "main_chat_tools",
+          "main_chat_tools"
+        ],
+        "prompt": 30805,
+        "comp": 153,
+        "hit": 28800,
+        "miss": 2005,
+        "hitRate": 93.5,
+        "bgStages": []
+      },
+      {
+        "turn": 2,
+        "q": "我对什么过敏？",
+        "doneMs": 1079,
+        "firstSpeechMs": 569,
+        "tools": [],
+        "resets": 0,
+        "llmCalls": 1,
+        "stages": [
+          "main_chat_tools"
+        ],
+        "prompt": 15510,
+        "comp": 24,
+        "hit": 13440,
+        "miss": 2070,
+        "hitRate": 86.7,
+        "bgStages": []
+      },
+      {
+        "turn": 3,
+        "q": "我现在设置了哪些闹钟？",
+        "doneMs": 1719,
+        "firstSpeechMs": 1179,
+        "tools": [
+          "alarm"
+        ],
+        "resets": 0,
+        "llmCalls": 2,
+        "stages": [
+          "main_chat_tools",
+          "main_chat_tools"
+        ],
+        "prompt": 31469,
+        "comp": 77,
+        "hit": 29056,
+        "miss": 2413,
+        "hitRate": 92.3,
+        "bgStages": []
+      },
+      {
+        "turn": 4,
+        "q": "把下周去厦门玩三天拆成多步任务计划并写下来。",
+        "doneMs": 2753,
+        "firstSpeechMs": 2492,
+        "tools": [
+          "plan"
+        ],
+        "resets": 0,
+        "llmCalls": 2,
+        "stages": [
+          "main_chat_tools",
+          "main_chat_tools"
+        ],
+        "prompt": 31770,
+        "comp": 243,
+        "hit": 29184,
+        "miss": 2586,
+        "hitRate": 91.9,
+        "bgStages": []
+      }
+    ],
+    "total": {
+      "doneMs": 8433,
+      "avgDoneMs": 2108.3,
+      "avgFirstSpeechMs": 1654,
+      "prompt": 109554,
+      "hit": 100480,
+      "miss": 9074,
+      "comp": 497,
+      "llmCalls": 7,
+      "hitRate": 91.7
+    }
+  }
+}

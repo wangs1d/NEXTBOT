@@ -119,14 +119,7 @@ class _IdeaSuggestionCardState extends State<IdeaSuggestionCard> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                Text(
-                  "想法",
-                  style: TextStyle(
-                    color: p.textSecondary,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
+                // 「想法」这个文案已按用户要求删除（2026-12-21）：只留灯泡徽标，不写卡片名字。
                 const Spacer(),
                 if (createdAt > 0)
                   Text(

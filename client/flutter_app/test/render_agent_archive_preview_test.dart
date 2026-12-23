@@ -14,6 +14,7 @@ import "package:path_provider_platform_interface/path_provider_platform_interfac
 import "package:nextbot/core/services/agent_archive_api.dart";
 import "package:nextbot/core/services/memory_center_api.dart";
 import "package:nextbot/mobile_ui/mobile_agent_archive_page.dart";
+import "package:nextbot/mobile_ui/mobile_memory_import_page.dart";
 import "package:nextbot/mobile_ui/mobile_soul_editor_page.dart";
 
 import "helpers/temp_path_provider.dart";
@@ -201,6 +202,26 @@ Map<String, dynamic> _sample({bool soulDoc = true}) {
           "updatedAt": "2026-12-19T11:00:00.000Z",
         },
       ],
+      "milestones": <Map<String, dynamic>>[
+        <String, dynamic>{
+          "id": "first_meet",
+          "label": "第一次见面",
+          "date": "2026-10-02T04:00:00.000Z",
+          "quote": "在吗",
+        },
+        <String, dynamic>{
+          "id": "first_laugh",
+          "label": "第一次逗笑他",
+          "date": "2026-10-14T06:00:00.000Z",
+          "quote": "别贫了",
+        },
+        <String, dynamic>{
+          "id": "first_praise",
+          "label": "第一次被夸",
+          "date": "2026-10-20T06:00:00.000Z",
+          "quote": "不错不错",
+        },
+      ],
       "longTerm": <Map<String, dynamic>>[
         <String, dynamic>{
           "id": "l1",
@@ -328,6 +349,69 @@ Future<void> _shootEditor(
   await _capture(tester, shotKey, slug, dark);
 }
 
+Future<void> _shootImport(WidgetTester tester, {required bool dark}) async {
+  tester.view.physicalSize = const Size(1170, 2532);
+  tester.view.devicePixelRatio = 3.0;
+  tester.view.padding = const FakeViewPadding(top: 132, bottom: 102);
+  addTearDown(tester.view.reset);
+
+  final ValueKey<String> shotKey =
+      ValueKey<String>("import_shot_${dark ? "dark" : "light"}");
+  await tester.pumpWidget(MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      brightness: dark ? Brightness.dark : Brightness.light,
+      fontFamily: "MiSans",
+      scaffoldBackgroundColor: Colors.transparent,
+    ),
+    home: RepaintBoundary(
+      key: shotKey,
+      child: MemoryImportPage(api: MemoryCenterApi()),
+    ),
+  ));
+  await tester.pumpAndSettle();
+  await _capture(tester, shotKey, "memory_import", dark);
+}
+
+Future<void> _shootImportReview(WidgetTester tester,
+    {required bool dark}) async {
+  tester.view.physicalSize = const Size(1170, 2532);
+  tester.view.devicePixelRatio = 3.0;
+  tester.view.padding = const FakeViewPadding(top: 132, bottom: 102);
+  addTearDown(tester.view.reset);
+
+  const MemoryImportPreview preview = MemoryImportPreview(
+    ok: true,
+    skippedSensitive: 1,
+    facts: <MemoryImportFact>[
+      MemoryImportFact(text: "用户住在贵州兴义。"),
+      MemoryImportFact(text: "用户是一名软件开发者，主要做全栈与 Agent 方向。"),
+      MemoryImportFact(text: "用户称呼自己的助手为「king」。"),
+      MemoryImportFact(text: "用户喜欢精简直接、不绕弯的回答。"),
+      MemoryImportFact(text: "用户在做一个叫 NEXTBOT 的私人管家 Agent 项目。"),
+      MemoryImportFact(text: "用户周末常带家人去万峰林转一圈。"),
+      MemoryImportFact(text: "用户养了一只叫年糕的猫。", duplicate: true),
+      MemoryImportFact(text: "用户的出生地是贵阳。", duplicate: true),
+    ],
+  );
+  final ValueKey<String> shotKey =
+      ValueKey<String>("import_review_shot_${dark ? "dark" : "light"}");
+  await tester.pumpWidget(MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      brightness: dark ? Brightness.dark : Brightness.light,
+      fontFamily: "MiSans",
+      scaffoldBackgroundColor: Colors.transparent,
+    ),
+    home: RepaintBoundary(
+      key: shotKey,
+      child: MemoryImportReviewPage(preview: preview, api: MemoryCenterApi()),
+    ),
+  ));
+  await tester.pumpAndSettle();
+  await _capture(tester, shotKey, "memory_import_review", dark);
+}
+
 void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -366,6 +450,14 @@ void main() {
     testWidgets("render persona diff ${dark ? "dark" : "light"}",
         (WidgetTester tester) async {
       await _shootEditor(tester, slug: "persona_diff", dark: dark, diff: true);
+    });
+    testWidgets("render memory import ${dark ? "dark" : "light"}",
+        (WidgetTester tester) async {
+      await _shootImport(tester, dark: dark);
+    });
+    testWidgets("render memory import review ${dark ? "dark" : "light"}",
+        (WidgetTester tester) async {
+      await _shootImportReview(tester, dark: dark);
     });
   }
 }

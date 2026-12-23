@@ -24,7 +24,7 @@
  */
 
 import { getMemoryComponents } from "../agentic-memory/index.js";
-import { embedViaLocalEndpoint } from "../agentic-memory/local-embedding/local-embedding-endpoint.js";
+import { embedTexts } from "../services/openai-embedding-client.js";
 import type { StructuredFact } from "../agentic-memory/structured-fact-store.js";
 import { contentRevision } from "../agentic-memory/claim-metadata.js";
 import { cosineSimilarity } from "./profile-context-recall.js";
@@ -146,7 +146,7 @@ export async function prefetchProfileRecall(actorId: string, query: string): Pro
     if (!actorId || !q) return;
     const facts = profileFactPool(actorId);
     if (facts.length === 0) return;
-    const hits = await semanticRecallFactFields(facts, q, embedViaLocalEndpoint);
+    const hits = await semanticRecallFactFields(facts, q, embedTexts);
     const key = contentRevision([actorId, q, getMemoryComponents().factStore?.getRevision(actorId)]);
     recallCache.set(key, {
       query: q,

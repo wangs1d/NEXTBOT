@@ -12,6 +12,9 @@ import { recordToolUsageForPromotion } from "../../tools/tool-search/tool-promot
 import { recordPreloadExecution } from "../../tools/tool-search/preload-feedback.js";
 import { resolveCompositeCall, resolveEffectiveToolName } from "../../external-model/composite-chat-tools.js";
 import { isSensitiveTool, stableStringify } from "../../services/tool-call-guard.js";
+import { formatDelegationReceipt } from "../../agents/protocol.js";
+import { DELEGATION_MODEL_RESULT_KEY } from "../../agents/envelope.js";
+import type { DelegationPlane } from "../../delegation/plane.js";
 
 export type ToolExecutionAccess = {
   agentAccessMode?: AgentAccessMode;
@@ -66,6 +69,8 @@ export type ToolContextFactoryDeps = {
     toolName: string;
     args: Record<string, unknown>;
   }) => { taskId: string } | null;
+  /** 专家子 Agent 委派编排面（AGENT_SUBAGENT=observe|on 时由 agent-core 注入） */
+  delegation?: DelegationPlane;
 };
 
 export type ToolContextCallbacks = {
@@ -76,7 +81,12 @@ export type ToolContextCallbacks = {
 
 export class ToolContextFactory {
   private readonly inflight = new Map<string, Promise<{ ok: boolean; result: Record<string, unknown> }>>();
+  private delegation?: DelegationPlane;
   constructor(private readonly deps: ToolContextFactoryDeps) {}
+  /** 晚绑定委派编排面（编排面的 invokeTool 依赖本工厂，构造期互相引用） */
+  setDelegation(plane: DelegationPlane | undefined): void {
+    this.delegation = plane;
+  }
 
   create(base: ToolExecutionBase, callbacks: ToolContextCallbacks = {}): ChatToolExecutionContext {
     return {
@@ -168,11 +178,166 @@ export class ToolContextFactory {
       return out;
     }
 
+    // 专家子 Agent 委派：命中常驻槽位 → 交编排面（inline / async / observe）；未命中或参数不全走原路径
+    const delegated = await this.tryDelegated(name, args, base, signal);
+    if (delegated) {
+      guard?.record(base.actorId, name, args, delegated.ok, delegated.result);
+      recordToolUsageForPromotion(base.actorId, name, delegated.ok);
+      recordPreloadExecution(name, delegated.ok);
+      return delegated;
+    }
+
     const out = await this.deps.toolRegistry.execute(name, args, this.toToolContext(base, signal));
     guard?.record(base.actorId, name, args, out.ok, out.result);
     recordToolUsageForPromotion(base.actorId, name, out.ok);
     recordPreloadExecution(name, out.ok);
     return out;
+  }
+
+  private async tryDelegated(
+    name: string,
+    args: Record<string, unknown>,
+    base: ToolExecutionBase,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; result: Record<string, unknown> } | null> {
+    const plane = this.delegation ?? this.deps.delegation;
+    if (!plane || plane.mode === "off") return null;
+    // 子 Agent 私有执行与后台任务面（避免递归委派）
+    if (base.source === "subagent" || base.source === "auto_background_tool") return null;
+    const action = typeof args.action === "string" ? args.action : undefined;
+    const dBase = {
+      actorId: base.actorId,
+      sessionId: base.sessionId,
+      ...(base.chatUserMessageId ? { chatUserMessageId: base.chatUserMessageId } : {}),
+      ...(base.userText ? { userText: base.userText } : {}),
+      ...(base.chatUserMessageId ? { parentTurnId: base.chatUserMessageId } : {}),
+    };
+    const plan = plane.planCall({ toolName: name, action, args, base: dBase });
+    if (!plan) return null;
+
+    if (plane.mode === "observe") {
+      const out = await this.deps.toolRegistry.execute(name, args, this.toToolContext(base, signal));
+      plane.observe(plan, out);
+      return out;
+    }
+    if (!plan.briefOk) {
+      // 命中专家但参数不全：直接回精确缺参说明给主模型补参，不回退主面旧工具（避免旧路径报错+2次确定性盲重试）
+      const required = plan.manifest.requiredParams?.[plan.action] ?? [];
+      const spec = plan.manifest.actionParams?.[plan.action] ?? {};
+      const specText = Object.entries(spec).map(([k, v]) => `${k}(${v.type ?? "any"}${required.includes(k) ? "*" : ""})：${v.description ?? ""}`);
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          needsParams: true,
+          error: `调用「${plan.manifest.id}」的 ${plan.action} 参数不完整：${plan.briefErrors.join("；")}`,
+          missing: required,
+          action: plan.action,
+          agent: plan.manifest.id,
+          ...(specText.length ? { paramSpec: specText } : {}),
+          hint: "请补齐上述参数后重新调用本工具（原样重发相同参数不会成功）",
+        },
+      };
+    }
+
+    // async 预判：移交现有后台任务面（TaskHub + 线程并入 + WS 推送），编排面只留工单台账
+    if (plan.mode === "async" && this.deps.dispatchBackgroundTool) {
+      const handoff = this.deps.dispatchBackgroundTool({
+        actorId: base.actorId,
+        sessionId: base.sessionId,
+        ...(base.chatUserMessageId ? { chatUserMessageId: base.chatUserMessageId } : {}),
+        ...(base.userText ? { userText: base.userText } : {}),
+        toolName: name,
+        args,
+      });
+      if (handoff) {
+        const { jobId, job } = plane.recordHandoff(plan, dBase, handoff.taskId);
+        const envelope = plane.buildAcceptedEnvelope(
+          job,
+          { action: plan.action, manifest: plan.manifest, etaMs: plan.manifest.latency.p50Ms },
+          handoff.taskId,
+        );
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            accepted: true,
+            async: true,
+            jobId,
+            taskId: handoff.taskId,
+            agent: plan.manifest.id,
+            action: plan.action,
+            message: `已交给${plan.manifest.displayName}在后台处理，完成后会自动把结果推给你。`,
+            delegation: {
+              jobId,
+              agent: plan.manifest.id,
+              mode: "async",
+              handoffTaskId: handoff.taskId,
+              receipt: formatDelegationReceipt(envelope),
+            },
+          },
+        };
+      }
+      // 后台面不可用（无可用模型/预算超限）→ 退回内联专家单发，结果不丢
+    }
+
+    const result = await plane.invokePlan(plan, dBase, signal ? { signal } : {});
+    if (result.kind === "rejected") return null;
+    if (result.kind === "accepted") {
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          accepted: true,
+          async: true,
+          timedOut: result.mode === "inline-timeout",
+          jobId: result.jobId,
+          agent: result.agent,
+          action: plan.action,
+          message: result.message,
+          delegation: {
+            jobId: result.jobId,
+            agent: result.agent,
+            mode: result.mode,
+            receipt: formatDelegationReceipt(result.receipt),
+          },
+        },
+      };
+    }
+    const env = result.envelope;
+    const raw = result.rawOutcome;
+    // 双通道回执：
+    // - DELEGATION_MODEL_RESULT_KEY 是给 LLM 的精简模型信封（tool-loop 识别后只把它写进 messages）；
+    // - 返回 result 的其余部分保留完整原始工具字段（供 onToolExecuted / 前端卡片 / 直跑消费，缓存命中与首次同构）。
+    const modelEnvelope: Record<string, unknown> = {
+      ok: env.status !== "failed" && raw?.ok !== false,
+      status: env.status,
+      ...(env.delivery && env.delivery !== "data" ? { delivery: env.delivery } : {}),
+      digest: env.digest,
+      ...(env.facts?.length ? { facts: env.facts } : {}),
+      ...(env.artifacts?.length ? { artifacts: env.artifacts } : {}),
+      ...(env.next ? { next: env.next } : {}),
+      ...(env.error ? { error: env.error.message } : {}),
+      ...(result.cached ? { cached: true } : {}),
+    };
+    const failed = env.status === "failed";
+    return {
+      ok: raw ? raw.ok && raw.result?.ok !== false : !failed,
+      result: {
+        ...(raw?.result ?? {}),
+        ...(result.cached ? { delegationCached: true } : {}),
+        digest: env.digest,
+        facts: env.facts,
+        delegation: {
+          jobId: result.jobId,
+          agent: result.agent,
+          mode: "inline",
+          status: env.status,
+          delivery: env.delivery,
+        },
+        [DELEGATION_MODEL_RESULT_KEY]: modelEnvelope,
+      },
+    };
   }
 
   private checkSafety(name: string, args: Record<string, unknown>, base: ToolExecutionBase): { ok: false; result: Record<string, unknown> } | null {

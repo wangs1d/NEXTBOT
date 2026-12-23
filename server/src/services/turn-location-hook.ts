@@ -56,6 +56,19 @@ export type TurnLocationHookOptions = {
 };
 
 /**
+ * 本轮是否真的需要「同步等一次最新 GPS」（2026-12-24 延迟治理）：
+ * - 位置敏感诉求（我在哪/附近/多远/导航/路线/天气/门店等）→ 返回 true，保留原预算等待，保证定位/工具参数准确；
+ * - 其余普通对话与任务（记记忆、问记忆、写代码、闹钟、拆计划、闲聊等）→ 返回 false，
+ *   调用方传 budgetMs:0：后台照常刷新位置写快照供下一轮使用，本轮立即读现有快照，不再每条消息白等 2.6s。
+ */
+const LOCATION_SENSITIVE_TURN_RE =
+  /我.{0,4}(在哪里|在哪儿|在哪)|我的位置|当前位置|现在位置|定位|附近|周边|周围|旁边|离我|距离我|多远|怎么去|怎么走|路线|导航|路况|堵车|塞车|地铁|公交|打车|去哪吃|去哪儿吃|哪家店|门店|附近吃|好玩的地方|附近景点|天气|下雨|气温|台风/;
+export function shouldAwaitTurnLocationRefresh(text: string | undefined): boolean {
+  if (!text) return false;
+  return LOCATION_SENSITIVE_TURN_RE.test(text);
+}
+
+/**
  * 本轮位置可用性快照（给调用方/日志用，不参与 prompt 文本拼装）。
  *
  * - `fresh`     快照在新鲜窗口内，无需请求

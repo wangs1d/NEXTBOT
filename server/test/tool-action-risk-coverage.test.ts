@@ -11,6 +11,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CALENDAR_CHAT_TOOLS } from "../src/external-model/builtin-chat-tools.js";
+import { BLUETOOTH_CHAT_TOOLS } from "../src/tools/capability-modules/bluetooth/chat-tools.js";
+import { HOME_CHAT_TOOLS } from "../src/tools/capability-modules/home/chat-tools.js";
 import { classifyToolRisk, listActionRiskOverrides } from "../src/services/tool-risk.js";
 
 type ActionSchema = {
@@ -29,6 +31,8 @@ function actionEnumOf(tools: ActionSchema[], name: string): string[] {
 
 const CASES: Array<{ name: string; actions: string[] }> = [
   { name: "calendar", actions: actionEnumOf(CALENDAR_CHAT_TOOLS as ActionSchema[], "calendar") },
+  { name: "bluetooth", actions: actionEnumOf(BLUETOOTH_CHAT_TOOLS as ActionSchema[], "bluetooth") },
+  { name: "home", actions: actionEnumOf(HOME_CHAT_TOOLS as ActionSchema[], "home") },
 ];
 
 test("每个声明的 action 都必须在风险表里显式登记", () => {
@@ -63,6 +67,19 @@ test("关键 action 的分级符合语义（写操作不得被判成只读）", 
   // 2026-12-01 补登记：这两个此前落到按名兜底，靠默认值侥幸算 write。
   assert.equal(classifyToolRisk("calendar", { action: "skip_occurrence" }), "write");
   assert.equal(classifyToolRisk("calendar", { action: "reschedule_occurrence" }), "write");
+  // 蓝牙复合工具（2026-12-22）：扫描/读取只读；写入/配对/串口收发是写操作
+  assert.equal(classifyToolRisk("bluetooth", { action: "scan" }), "read_only");
+  assert.equal(classifyToolRisk("bluetooth", { action: "info" }), "read_only");
+  assert.equal(classifyToolRisk("bluetooth", { action: "write" }), "write");
+  assert.equal(classifyToolRisk("bluetooth", { action: "rfcomm" }), "write");
+  // 智能家居复合工具（2026-12-22，Home Assistant）：查询只读；控制设备/执行场景/写配置是写操作
+  assert.equal(classifyToolRisk("home", { action: "status" }), "read_only");
+  assert.equal(classifyToolRisk("home", { action: "entities" }), "read_only");
+  assert.equal(classifyToolRisk("home", { action: "state" }), "read_only");
+  assert.equal(classifyToolRisk("home", { action: "link" }), "read_only");
+  assert.equal(classifyToolRisk("home", { action: "control" }), "write");
+  assert.equal(classifyToolRisk("home", { action: "run_scene" }), "write");
+  assert.equal(classifyToolRisk("home", { action: "configure" }), "write");
 });
 
 test("未登记的 action 不会静默升级为只读", () => {

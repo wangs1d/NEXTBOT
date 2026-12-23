@@ -11,15 +11,41 @@ import { getHumanLikeMemoryService } from "../services/human-like-memory-service
 import { resolveHumanMemoryStoreMode } from "../services/graph-sqlite-store.js";
 import { getMemoryRerankerMode } from "./env.js";
 
-export function getMemoryHealthSnapshot(): Record<string, unknown> {
+export function getMemoryHealthSnapshot(actorId?: string): Record<string, unknown> {
   const runtime = getAgenticMemoryRuntime();
-  const { ledger, provenance, bridge, understandingStore, factStore, fts } =
+  const { ledger, provenance, bridge, understandingStore, factStore, fts, primary } =
     getMemoryComponents();
   const humanLike = getHumanLikeMemoryService();
+  const scoped = typeof actorId === "string" && actorId.trim().length > 0;
+  const actor = scoped ? actorId.trim() : null;
+
+  if (actor) {
+    // 按请求者收口：只回报该 actor 自己的规模，不暴露全库/其他用户计数
+    const links = bridge ? bridge.listLinks() : [];
+    return {
+      generatedAt: new Date().toISOString(),
+      index: { enabled: Boolean(runtime), provider: runtime?.memory.provider ?? null },
+      primary: primary ? primary.getStats(actor) : null,
+      graph: {
+        persistence: resolveHumanMemoryStoreMode(),
+        nodeCount: humanLike ? countGraphNodes(humanLike, actor) : null,
+      },
+      bridge: bridge
+        ? {
+            activeLinks: links.filter((l) => l.actorId === actor && !l.forgottenAt).length,
+            totalLinks: links.filter((l) => l.actorId === actor).length,
+          }
+        : null,
+      structuredFacts: factStore ? factStore.stats(actor) : null,
+      reranker: { mode: getMemoryRerankerMode() },
+    };
+  }
 
   return {
     generatedAt: new Date().toISOString(),
-    mem0: runtime ? { enabled: true } : { enabled: false },
+    // 长期语义索引（原 Mem0 已下线）：仅作读侧投影，权威源见 primary
+    index: { enabled: Boolean(runtime), provider: runtime?.memory.provider ?? null },
+    primary: primary ? primary.getStats() : null,
     graph: {
       persistence: resolveHumanMemoryStoreMode(),
       telemetry: humanLike?.getTelemetrySnapshot() ?? null,
@@ -41,10 +67,16 @@ export function getMemoryHealthSnapshot(): Record<string, unknown> {
   };
 }
 
-function countGraphNodes(service: NonNullable<ReturnType<typeof getHumanLikeMemoryService>>): number {
+function countGraphNodes(
+  service: NonNullable<ReturnType<typeof getHumanLikeMemoryService>>,
+  actorId?: string | null,
+): number {
   try {
-    const store = (service as unknown as { store?: { nodes?: Record<string, unknown> } }).store;
-    return store?.nodes ? Object.keys(store.nodes).length : 0;
+    const store = (service as unknown as { store?: { nodes?: Record<string, { actorId?: string }> } }).store;
+    if (!store?.nodes) return 0;
+    const nodes = Object.values(store.nodes);
+    if (actorId) return nodes.filter((n) => n?.actorId === actorId).length;
+    return nodes.length;
   } catch {
     return 0;
   }

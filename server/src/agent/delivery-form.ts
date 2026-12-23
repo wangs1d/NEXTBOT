@@ -24,6 +24,7 @@
 
 import {
   RENDER_DECL_TOKEN_SOURCE,
+  canonicalizeRenderDeclarations,
   partialRenderDeclarationTail,
   renderDeclFromMatch,
 } from "../utils/render-declaration.js";
@@ -32,6 +33,48 @@ export type DeliveryForm = "document" | "chat";
 
 function formOfDeclValue(value: string): DeliveryForm {
   return value.toLowerCase() === "chat" ? "chat" : "document";
+}
+
+/** 分泡协议分隔行（v2 · 消息即气泡）：模型在相邻两条消息之间单独一行写它；
+ *  服务端流式切条与定稿/历史剥离共用同一口径。
+ *  跨模型容错（2026-12-22）：不同模型会写 `<<< SPLIT >>>`、`<<<split>>>`、
+ *  全角 `＜＜＜SPLIT＞＞＞`、markdown 包裹的 `` `<<<SPLIT>>>` `` / `**<<<SPLIT>>>**`
+ *  ——统一按「三角括号 + SPLIT + 三角括号」识别，装饰符与内部空白忽略。 */
+export const BUBBLE_SPLIT_TOKEN = "<<<SPLIT>>>";
+const BUBBLE_SPLIT_CORE_SOURCE = "(?:<|＜|﹤|《){3}[ \\t]*SPLIT[ \\t]*(?:>|＞|﹥|》){3}";
+export const BUBBLE_SPLIT_LINE_RE = new RegExp(
+  "^[ \\t]*(?:[`*_~]{0,3}[ \\t]*)?" +
+    BUBBLE_SPLIT_CORE_SOURCE +
+    "(?:[ \\t]*[`*_~]{0,3})?[ \\t]*$",
+  "iu",
+);
+export const BUBBLE_SPLIT_TOKEN_GLOBAL_RE = new RegExp(BUBBLE_SPLIT_CORE_SOURCE, "giu");
+
+/** 流式半截判断：当前未断行的尾巴是否仍可能长成分隔行（含全角/空白/装饰写法）。 */
+export function couldBecomeBubbleSplitLine(tail: string): boolean {
+  const norm = tail
+    .replace(/^[ \t`*_~]+/u, "")
+    .replace(/[＜﹤]/g, "<")
+    .replace(/[＞﹥]/g, ">")
+    .replace(/[ \t`*_~]/g, "")
+    .toUpperCase();
+  if (!norm || norm[0] !== "<") return false;
+  return BUBBLE_SPLIT_TOKEN.startsWith(norm);
+}
+
+/** 从定稿/历史/语音用的完整正文里剥掉分隔符（标记本身不是内容，绝不能外泄）。
+ *  独占一行的任意写法整行删除；违反协议写在行内的 token 也一并剥掉（宁可正文
+ *  少个分隔符，也不让协议词透到用户屏幕）。 */
+export function stripBubbleSplitMarkers(text: string): string {
+  if (!text || !/SPLIT/iu.test(text) || !/[<＜﹤]/.test(text)) return text;
+  const kept = text.split("\n").filter((line) => !BUBBLE_SPLIT_LINE_RE.test(line));
+  let out = kept.join("\n");
+  out = out.replace(BUBBLE_SPLIT_TOKEN_GLOBAL_RE, "");
+  // token 被剥后只剩 markdown 装饰的行（`**` 等）整行删掉
+  return out
+    .split("\n")
+    .filter((line) => !(line.trim() && /^[`*_~\s]+$/.test(line.trim())))
+    .join("\n");
 }
 
 export type DeliveryEvent =
@@ -48,7 +91,9 @@ export function parseDeliveryEvents(text: string): {
   pendingTail: string;
 } {
   const pendingTail = partialRenderDeclarationTail(text);
-  const core = pendingTail ? text.slice(0, text.length - pendingTail.length) : text;
+  const rawCore = pendingTail ? text.slice(0, text.length - pendingTail.length) : text;
+  // 跨模型变体（全角/小写/连字符）先归一成规范形，下方只认规范形
+  const core = canonicalizeRenderDeclarations(rawCore);
   const events: DeliveryEvent[] = [];
   let buf = "";
   const flushText = (): void => {
@@ -57,17 +102,41 @@ export function parseDeliveryEvents(text: string): {
       buf = "";
     }
   };
+  const declOnly = (line: string): boolean => {
+    const re = new RegExp(RENDER_DECL_TOKEN_SOURCE, "gi");
+    const matches = Array.from(line.matchAll(re));
+    if (matches.length === 0) return false;
+    const residual = line.replace(re, "").trim();
+    return residual === "" || /^[`*_~\s]+$/.test(residual);
+  };
+  const fenceOpen = (line: string): boolean => /^[ \t]*(`{3,}|~{3,})/.test(line);
+  const fenceClose = (line: string): boolean => /^[ \t]*(?:`{3,}[ \t]*|~{3,}[ \t]*)$/.test(line);
   const lines = core.split("\n");
   for (let li = 0; li < lines.length; li++) {
     const line = lines[li]!;
-    const re = new RegExp(RENDER_DECL_TOKEN_SOURCE, "gu");
+    // 声明被模型单独包进空代码围栏（```json\n[RENDER_HINT:chat]\n```）：连围栏一起吞
+    if (
+      fenceOpen(line) &&
+      li + 2 < lines.length &&
+      declOnly(lines[li + 1] ?? "") &&
+      fenceClose(lines[li + 2] ?? "")
+    ) {
+      flushText();
+      for (const m of (lines[li + 1] ?? "").matchAll(new RegExp(RENDER_DECL_TOKEN_SOURCE, "gi"))) {
+        events.push({ kind: "form", form: formOfDeclValue(renderDeclFromMatch(m).value) });
+      }
+      li += 2;
+      continue;
+    }
+    const re = new RegExp(RENDER_DECL_TOKEN_SOURCE, "gi");
     const matches = Array.from(line.matchAll(re));
     if (matches.length === 0) {
       buf += line + (li < lines.length - 1 ? "\n" : "");
       continue;
     }
-    if (line.replace(re, "").trim() === "") {
-      // 声明独占一行：把该行之前累积的正文先输出，再依序输出声明
+    const residual = line.replace(re, "").trim();
+    if (residual === "" || /^[`*_~\s]+$/.test(residual)) {
+      // 声明独占一行（或仅被 markdown 装饰包裹）：把该行之前累积的正文先输出，再依序输出声明
       flushText();
       for (const m of matches) {
         events.push({
@@ -194,7 +263,7 @@ export function isStructuralTitleLine(line: string): boolean {
  */
 export function detectDeliveryForm(text: string): DeliveryForm {
   if (!text) return "chat";
-  if (RENDER_FORM_DECL_RE.test(text)) return "document";
+  if (RENDER_FORM_DECL_RE.test(canonicalizeRenderDeclarations(text))) return "document";
   let headings = 0;
   let tableRows = 0;
   let fences = 0;

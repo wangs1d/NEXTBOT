@@ -32,7 +32,11 @@ const { prepareToolsWithToolSearch, executeToolSearchBridge } = await import(
 );
 const { describeDeferredTool } = await import("../src/tools/tool-search/catalog.js");
 import type { DeferredToolCatalog } from "../src/tools/tool-search/catalog.js";
+const { resolveChatToolPlanForStream } = await import("../src/external-model/resolve-chat-tools.js");
+const { residentToolNames, LOOP_META_TOOL_NAMES } = await import("../src/tools/exposure/residency.js");
+const { subagentOwnedToolNames } = await import("../src/agents/registry.js");
 
+// 全量语料（用于 B/C 检索覆盖验证）
 const prepared = prepareToolsWithToolSearch([], getBuiltinAgentChatTools());
 const catalog: DeferredToolCatalog = prepared.deferredCatalog;
 
@@ -66,24 +70,44 @@ async function recallTop10(query: string): Promise<Set<string>> {
   return new Set(matches.map((m) => m.name));
 }
 
-test("A. 快速通道可见集仅桥工具——业务工具不靠全量 schema", () => {
-  assert.equal(prepared.toolSearchActive, true, "延迟目录应激活");
-  // 全量业务 schema 必须都进延迟目录（复合工具面后工具数不再写死，防漏建索引）
-  assert.equal(
-    prepared.deferredToolCount,
-    getBuiltinAgentChatTools().length,
-    `延迟目录应覆盖全部业务工具（实际 ${prepared.deferredToolCount}）`,
-  );
-  const visibleNames = prepared.visibleTools
+test("A. 全量收编：主 Agent 可见面 = 24 常驻槽（+循环元工具），延迟目录 0、无桥注入、无专家私有工具", () => {
+  // 走生产同款可视面装配（contextual 档，默认 AGENT_SUBAGENT=on）
+  const plan = resolveChatToolPlanForStream("帮我看下明天天气");
+  const visibleNames = plan.visibleTools
     .map((t) => (t.type === "function" ? t.function?.name : null))
     .filter((n): n is string => Boolean(n));
-  const nonBridge = visibleNames.filter((n) => !BRIDGE_TOOLS.has(n));
-  assert.deepEqual(
-    nonBridge,
-    [],
-    `可见集必须只含桥工具，混入了业务 schema: ${nonBridge.join(", ")}`,
+  const resident = new Set(residentToolNames());
+  // 测试环境未注入 capability modules（browser_task 等由 bootstrap 注入）：只断言语料内存在的常驻槽
+  const corpusNames = new Set(
+    getBuiltinAgentChatTools().map((t) => (t.type === "function" ? t.function?.name : "")).filter(Boolean),
   );
-  assert.ok(visibleNames.includes("tool_discover"), "单一通道：只应产出 tool_discover 桥");
+  const expectedResidentPresent = [...resident].filter((n) => corpusNames.has(n));
+  for (const n of expectedResidentPresent) {
+    assert.ok(visibleNames.includes(n), `常驻槽 ${n} 应在可见面`);
+  }
+  assert.ok(expectedResidentPresent.length >= 15, `测试语料应含常驻槽（实际 ${expectedResidentPresent.length}）`);
+  assert.deepEqual(
+    visibleNames.filter((n) => !resident.has(n) && !LOOP_META_TOOL_NAMES.includes(n)),
+    [],
+    "可见面不得混入常驻槽之外的业务 schema",
+  );
+  assert.equal(visibleNames.includes("tool_discover"), false, "延迟目录为 0 时不得注入 tool_discover 桥");
+  assert.equal(visibleNames.includes("tool_invoke"), false, "延迟目录为 0 时不得注入 tool_invoke 桥");
+
+  const owned = subagentOwnedToolNames();
+  const searchableNames = plan.searchableTools
+    .map((t) => (t.type === "function" ? t.function?.name : null))
+    .filter((n): n is string => Boolean(n));
+  assert.equal(
+    searchableNames.some((n) => owned.has(n) && !resident.has(n)),
+    false,
+    "专家私有工具不得回流主 Agent 可检索语料",
+  );
+  const runtimePrepared = prepareToolsWithToolSearch(plan.visibleTools, plan.searchableTools);
+  assert.equal(runtimePrepared.toolSearchActive, false, "延迟目录为空时工具检索桥不应激活");
+  assert.equal(runtimePrepared.deferredToolCount, 0, `延迟目录应为 0（实际 ${runtimePrepared.deferredToolCount}）`);
+  // 旧前提（全量业务 schema 都进延迟目录）已由全量收编替代：B/C 继续对全量语料验证检索覆盖
+  assert.ok(prepared.deferredToolCount > 0 && BRIDGE_TOOLS.size > 0);
 });
 
 test("B. 全目录检索召回覆盖：每个工具至少一条用户式查询可召回进 top-10", async () => {

@@ -429,3 +429,57 @@ export function applyPromptCacheMessages(
   const base = [...requestSystemMessages, ...messages.slice(1)];
   return tailDynamicContext ? applyTailDynamicContext(base, tailDynamicContext) : base;
 }
+
+/**
+ * 多波工具循环专用请求组装（2026-12-24 前缀缓存命中治理）：
+ * 旧布局 wave0 = `[..., u_last, tail]`，wave1 把 `[本轮进度]` 拼进 u_last 再把 tail 追加到 tool 结果之后
+ * → 变成 `[..., u_last+进度, assistant, tool, tail]`，u_last 与 tail 双双被改写/移位，
+ * DeepSeek 隐式缓存只能命中到历史对话末尾，每波都要为 ~1.8k token 的 tail 重新付 miss。
+ *
+ * 新布局把轮内内容恒定的 tail 锚定在「最后一条 user 紧后面」，本轮进度行作为独立尾部 system 消息
+ * 放在所有 assistant/tool 之后：
+ * - wave0: `[sys..., history, u_last, tail]`
+ * - wave1: `[sys..., history, u_last, tail, assistant(tool_calls), tool(result), progress]`
+ * 第 2 波及之后的前缀 `[sys + history + u_last + tail]` 与第 1 波逐字节一致，完整复用缓存；
+ * 动态上下文对模型全程可见且内容一字未删，阅读顺序（用户诉求→动态背景→工具往返）也更自然。
+ */
+export function applyToolWaveCacheMessages(
+  messages: ChatCompletionMessageParam[],
+  requestSystemMessages: ChatCompletionMessageParam[],
+  tailDynamicContext?: string,
+  progressLine?: string,
+): ChatCompletionMessageParam[] {
+  if (messages.length === 0) {
+    const base = [...requestSystemMessages];
+    return progressLine ? [...base, { role: "system", content: progressLine }] : base;
+  }
+  const body = messages[0]?.role === "system" ? messages.slice(1) : messages;
+  const base = [...requestSystemMessages, ...body];
+  const tailBlock: ChatCompletionMessageParam | null =
+    tailDynamicContext && tailContextMode() === "append"
+      ? { role: "system", content: standaloneTailDynamicContext(tailDynamicContext) }
+      : null;
+
+  let withContext: ChatCompletionMessageParam[];
+  if (tailBlock) {
+    let lastUserIdx = -1;
+    for (let i = base.length - 1; i >= 0; i -= 1) {
+      if (base[i]?.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    withContext =
+      lastUserIdx >= 0
+        ? [...base.slice(0, lastUserIdx + 1), tailBlock, ...base.slice(lastUserIdx + 1)]
+        : [...base, tailBlock];
+  } else if (tailDynamicContext) {
+    withContext = applyTailDynamicContext(base, tailDynamicContext);
+  } else {
+    withContext = base;
+  }
+
+  return progressLine
+    ? [...withContext, { role: "system", content: progressLine }]
+    : withContext;
+}

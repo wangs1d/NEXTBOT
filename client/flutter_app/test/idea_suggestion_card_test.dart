@@ -67,7 +67,8 @@ void main() {
     )));
     await tester.pumpAndSettle();
 
-    expect(find.text("想法"), findsOneWidget);
+    // 2026-12-21：卡面不再写「想法」这个名字，只留灯泡徽标。
+    expect(find.text("想法"), findsNothing);
     expect(find.text("这周外卖偏多，晚饭可以多在家做"), findsOneWidget);
     expect(find.text("让它去办"), findsOneWidget);
 

@@ -117,6 +117,7 @@ class ChatMessage {
     this.replyBlocks,
     this.envelopeBlocks,
     this.pendingMediaCards,
+    this.pendingStructuredCards,
     this.followUpPrompts,
     this.notifyActions,
     this.why,
@@ -250,6 +251,14 @@ class ChatMessage {
   /// 以 `renderBlocks` 的最终顺序渲染，此字段被清空。
   final List<Map<String, dynamic>>? pendingMediaCards;
 
+  /// 流式阶段临时挂上的结构化结果卡（瞬态，不持久化）。
+  ///
+  /// 服务端工具一返回就把结构化卡（如购物比价候选卡）经 `chat.media_ready`
+  /// 的 `cards` 里 `type:"card"` 项即时推来，不等 done 帧；前端按结果卡
+  /// （气泡外独立卡）实时渲染，`chat.assistant_done` 到达后由 done 的
+  /// 信封块定稿接管，此字段被清空。
+  final List<Map<String, dynamic>>? pendingStructuredCards;
+
   /// 「接下来你可以」接续建议（NEXT_UP 协议，瞬态不持久化）。
   ///
   /// 来自服务端 `chat.assistant_done` 的 `followups` 字段：模型在回复末尾按需
@@ -353,6 +362,8 @@ class ChatMessage {
     List<Map<String, dynamic>>? replyBlocks,
     List<Map<String, dynamic>>? envelopeBlocks,
     List<Map<String, dynamic>>? pendingMediaCards,
+    List<Map<String, dynamic>>? pendingStructuredCards,
+    bool clearPendingStructuredCards = false,
     List<String>? followUpPrompts,
     bool clearFollowUps = false,
     List<NotifyAction>? notifyActions,
@@ -390,6 +401,9 @@ class ChatMessage {
       replyBlocks: replyBlocks ?? this.replyBlocks,
       envelopeBlocks: envelopeBlocks ?? this.envelopeBlocks,
       pendingMediaCards: pendingMediaCards ?? this.pendingMediaCards,
+      pendingStructuredCards: clearPendingStructuredCards
+          ? null
+          : (pendingStructuredCards ?? this.pendingStructuredCards),
       followUpPrompts:
           clearFollowUps ? null : (followUpPrompts ?? this.followUpPrompts),
       notifyActions: notifyActions ?? this.notifyActions,

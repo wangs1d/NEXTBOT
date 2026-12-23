@@ -50,6 +50,7 @@ import { registerProactivitySuppressionRoutes } from "./proactivity-suppression.
 import { registerProactivityPipelineRoutes, registerAutonomyRoutes } from "./proactivity.js";
 import { registerPushReceiptWebhook } from "./push-receipt-webhook.js";
 import { registerCapabilityReadinessRoutes } from "./capability-readiness.js";
+import { registerHomeRoutes } from "./home.js";
 import { registerBrowserHealthRoutes } from "./browser-health.js";
 import { registerChatSuggestionRoutes } from "./chat-suggestions.js";
 import { registerMemoryCrudRoutes } from "./memory-crud.js";
@@ -198,6 +199,13 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     voiceMessageService: deps.voiceMessageService,
   });
   registerImageFileRoutes(app, { imageGenerationService: deps.imageGenerationService });
+  // 用户照片独立域（2026-12-21）：与生成图分开目录、分开 TTL（30 天 vs 7 天），
+  // 换设备/重装超过 7 天时自己发过的照片仍能拉回。
+  registerImageFileRoutes(
+    app,
+    { imageGenerationService: deps.imageGenerationService },
+    { kind: "user-images" },
+  );
   registerPictureRoutes(app, { pictureKits: deps.pictureKits });
   // 3D 照片墙（自包含页面 + 贴墙布局 + 视觉分析触发；见 gallery-wall.ts）
   registerGalleryWallRoutes(app, { pictureKits: deps.pictureKits });
@@ -298,6 +306,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   }
   // 能力就绪状态（渐进式解锁卡片）+ 记忆管理 + 支付护栏/回执（自包含，无 deps）
   registerCapabilityReadinessRoutes(app);
+  // 智能家居（Home Assistant）手机端最简绑定：OAuth 授权/换票、品牌向导深链、卡片状态
+  registerHomeRoutes(app);
   // 云端无头浏览器自检（手机端比价/下单/预订的唯一执行通道，部署终验用）
   registerBrowserHealthRoutes(app);
   // 聊天推荐项（「为你推荐」，联查能力就绪状态后抽样）
@@ -434,6 +444,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     parcelTracking: deps.parcelTrackingService ?? null,
     wakeParcelTracking: deps.wakeParcelTracking ?? null,
     shoppingCompare: deps.shoppingCompareService ?? null,
+    // 想法建议（动态页顶部想法卡；2026-12-21 从主对话改回动态页）
+    ideas: deps.ideasService ?? null,
   });
   // 今日看板（常驻通知 + 桌面小组件共用；2026-12-12 起只出一句安心话）
   registerTodayBoardRoutes(app);

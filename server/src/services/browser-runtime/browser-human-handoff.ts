@@ -20,6 +20,8 @@ export interface BrowserHumanHandoffInput {
   goal?: string;
   /** 第二步文案（默认「继续原来的任务」；购物等可传「继续抓取报价」） */
   continueStep?: string;
+  /** 覆盖默认交接指引（例如 home.link 自带深链、且未必走内置浏览器时自行描述） */
+  instruction?: string;
   /**
    * 自动检测配置（2026-11-02 用户拍板：handoff 不要求用户点按钮）。
    * 传入后 checkMode=probe：TaskPlanProbeRunner 按 probeGapMs 轮询探测工具，
@@ -73,14 +75,14 @@ export function requestBrowserHumanHandoff(
 
   const step = written.plan.steps[0];
   const autoDetect = input.probe != null;
-  const instruction = autoDetect
+  const instruction = String(input.instruction ?? "").trim() || (autoDetect
     ? reason === "login"
       ? `已在内置浏览器打开${label}的页面并弹出登录框：请你在前台页面完成扫码或账号登录（我不会接触你的账号密码）。我会自动检测登录状态——检测到登录成功就自动继续：${continueStep}，你不需要回来点任何按钮。若等久了也可点「我已完成」提醒我。`
       : `${label}需要完成安全验证（滑块/验证码），页面已停在前台：请你在页面上完成验证。我会自动检测——验证通过就自动继续：${continueStep}，你不需要回来点任何按钮。若等久了也可点「我已完成」提醒我。`
     : reason === "login"
       ? `在内置浏览器里登录${label}（页面已经打开），登录完点「我已完成」（或回我一句“好了”），我接着继续：${continueStep}。`
       : `${label}需要你本人完成安全验证（滑块/验证码），页面已经停在那里，` +
-        `验证完点「我已完成」（或回我一句“好了”），我接着继续：${continueStep}。`;
+        `验证完点「我已完成」（或回我一句“好了”），我接着继续：${continueStep}。`);
   const probe = input.probe
     ? {
         tool: input.probe.tool,

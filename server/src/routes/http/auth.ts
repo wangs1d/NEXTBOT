@@ -90,7 +90,6 @@ const PUBLIC_EXACT_PATHS = new Set([
   "/accounts/me", // 注册探活（未配对时唯一能问「这个邮箱注册过吗」的入口）
   // ② 健康探针
   "/api/resource/health-check",
-  "/api/memory/health",
   "/api/browser/health", // 云端无头浏览器自检（无用户数据、无副作用，部署终验用）
   "/api/payment/status", // 支付通道就绪自检（只出模式布尔值，无用户数据、无密钥）
   // 官网支付（webpay）：页面壳与支付宝同步回跳 / 异步通知都由支付网关或浏览器
@@ -116,6 +115,9 @@ const PUBLIC_EXACT_PATHS = new Set([
   // 没有登录态；安全边界是已注册的 push token 比对（见 routes/http/proactivity.ts），
   // 且该接口只写在场状态、不返回任何用户数据。
   "/api/proactivity/phone-presence",
+  // Home Assistant OAuth client_id 落地页（2026-12-22）：HA 服务端抓取前 10KB 找
+  // <link rel="redirect_uri" href="nextbot://home-auth">，不带任何设备凭据、不含用户数据。
+  "/api/home/oauth/client",
 ]);
 
 const PUBLIC_PATH_PREFIXES = [

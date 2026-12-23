@@ -264,6 +264,60 @@ test("统一写入者: sourceRole 随候选透传到 writeDecided", { timeout: 3
   }
 });
 
+test("统一写入者: 同一 flush 内多条高信号用户候选合并为一次统一抽取", { timeout: 30_000 }, async () => {
+  resetMemoryConsolidationForTests();
+  resetMemoryEchoGuard();
+  const dir = await mkdtemp(join(tmpdir(), "consolidation-hs-batch-"));
+  process.env.AGENT_MEMORY_UNIFIED_EXTRACT_ENABLED = "1";
+  try {
+    const { port, calls } = makeFakeNarrativePort();
+    const service = new MemoryConsolidationService({
+      narrative: port,
+      kvSync: null,
+      memory: null,
+      filePath: join(dir, "candidates.json"),
+    });
+    let llmCalls = 0;
+    service.setUnifiedClient({
+      chat: {
+        completions: {
+          async create() {
+            llmCalls += 1;
+            return {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      decision: "remember",
+                      semanticClass: "偏好",
+                      memories: ["用户喜欢喝美式咖啡", "用户每周五晚上打羽毛球"],
+                      commitments: [],
+                      corrections: [],
+                      understandings: [],
+                    }),
+                  },
+                },
+              ],
+            };
+          },
+        },
+      },
+    });
+
+    submitCandidate(service, { text: "记住，我喜欢喝美式咖啡", source: "chat:fast_path", sourceRole: "user" });
+    submitCandidate(service, { text: "记住，我每周五晚上打羽毛球", source: "chat:fast_path", sourceRole: "user" });
+    await service.flushAll();
+
+    assert.equal(llmCalls, 1, "两条高信号用户候选应合并为一次统一抽取");
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0]!.text.includes("美式咖啡") && calls[0]!.text.includes("羽毛球"));
+    assert.equal(calls[0]!.opts.sourceRole, "user");
+  } finally {
+    process.env.AGENT_MEMORY_UNIFIED_EXTRACT_ENABLED = "0";
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
+});
+
 test("统一写入者: reject 候选既不入长期图也不写 KV", { timeout: 30_000 }, async () => {
   resetMemoryConsolidationForTests();
   resetMemoryEchoGuard();

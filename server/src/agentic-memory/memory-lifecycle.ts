@@ -1,9 +1,5 @@
 import type { MemoryIndex as Memory } from "./memory-index.js";
-import Database from "better-sqlite3";
-import { existsSync } from "node:fs";
 import { actorIdVariants } from "./actor-key.js";
-import { buildAgenticMemoryConfig, resolveAgenticVectorDbPath } from "./config.js";
-import { isMemoryScanWorkerEnabled, scanVectorDbInWorker } from "../services/memory-scan-worker-host.js";
 
 import {
   getMemoryTTLDays,
@@ -19,7 +15,7 @@ import {
 } from "./env.js";
 import type { MemoryReinforcementStore } from "./memory-reinforcement.js";
 
-interface Mem0MemoryItem {
+interface IndexMemoryItem {
   id: string;
   memory: string;
   metadata?: Record<string, unknown>;
@@ -28,15 +24,15 @@ interface Mem0MemoryItem {
   score?: number;
 }
 
-interface Mem0GetAllResult {
-  results: Mem0MemoryItem[];
+interface IndexGetAllResult {
+  results: IndexMemoryItem[];
 }
 
-interface Mem0SearchResult {
+interface IndexSearchResult {
   results?: Array<{ id: string; score?: number; metadata?: Record<string, unknown> }>;
 }
 
-export type Mem0DeletedNotifier = (deletedIds: string[]) => void;
+export type MemoryIndexDeletedNotifier = (deletedIds: string[]) => void;
 
 export type LifecycleCycleResult = {
   /** 本轮新归档数（两阶段第一阶段；等于 archived，保留字段名兼容旧调用方） */
@@ -45,6 +41,12 @@ export type LifecycleCycleResult = {
   archived: number;
   /** 本轮物理删除的到期归档数（两阶段第二阶段） */
   purged: number;
+  /** 本轮物理清理的过期 L0 事件数（主库维护） */
+  purgedEvents?: number;
+  /** 本轮主库向量 outbox 补齐成功数 */
+  vectorEmbedded?: number;
+  /** 本轮主库向量 outbox 补齐失败数 */
+  vectorFailed?: number;
   /** 语义去重合并（物理删除）数 */
   merged: number;
   /** LLM 审查覆盖的条数（0=本轮未到审查窗口/未启用） */
@@ -63,19 +65,19 @@ const NEUTRAL_IMPORTANCE = 0.5;
 const KV_DEDUP_CURSOR = "lifecycle.dedup_cursor_ms";
 const KV_LLM_REVIEW_LAST = "lifecycle.llm_review_last_ms";
 
-function importanceOf(item: Mem0MemoryItem): number {
+function importanceOf(item: IndexMemoryItem): number {
   const raw = Number(item.metadata?.importance);
   if (Number.isFinite(raw)) return Math.max(0, Math.min(1, raw));
   // 旧数据无连续分：高信号按 0.85，其余中性
   return item.metadata?.highSignal === true ? 0.85 : NEUTRAL_IMPORTANCE;
 }
 
-function semanticClassOf(item: Mem0MemoryItem): string {
+function semanticClassOf(item: IndexMemoryItem): string {
   const raw = item.metadata?.memorySemanticClass;
   return typeof raw === "string" ? raw : "";
 }
 
-function actorIdOf(item: Mem0MemoryItem): string {
+function actorIdOf(item: IndexMemoryItem): string {
   const a = item.metadata?.actorId;
   if (typeof a === "string" && a) return a;
   const u = item.metadata?.user_id;
@@ -87,11 +89,11 @@ function actorIdOf(item: Mem0MemoryItem): string {
  * importance ≥ 0.8，或 stable_* 语义类（stable_preference/identity/constraint）。
  * 旧数据无语义类时由 highSignal→0.85 兜住。
  */
-function isPermanentMemory(item: Mem0MemoryItem): boolean {
+function isPermanentMemory(item: IndexMemoryItem): boolean {
   return importanceOf(item) >= 0.8 || semanticClassOf(item).startsWith("stable_");
 }
 
-function effectiveTimestamp(item: Mem0MemoryItem): number {
+function effectiveTimestamp(item: IndexMemoryItem): number {
   const created = parseTimestamp(item.createdAt);
   const updated = parseTimestamp(item.updatedAt);
   return Math.max(created, updated);
@@ -116,7 +118,7 @@ const LLM_REVIEW_SYSTEM_PROMPT = [
 
 export class AgenticMemoryLifecycleService {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private deletedNotifier: Mem0DeletedNotifier | null = null;
+  private deletedNotifier: MemoryIndexDeletedNotifier | null = null;
   /**
    * 语义去重增量游标：只处理 updatedAt 晚于游标的记忆（新写入/被强化的），
    * 每轮至多 getDedupMaxChecksPerCycle() 次向量检索，存量首轮逐步消化。
@@ -146,16 +148,16 @@ export class AgenticMemoryLifecycleService {
    * tombstone 摘空的链接），否则 bridge_links 里会积累永远扫不完的僵尸链接。
    * 归档不删向量记录，不触发通知；到期物理删时才走 deleteConfirmed。
    */
-  setDeletedNotifier(notifier: Mem0DeletedNotifier | null): void {
+  setDeletedNotifier(notifier: MemoryIndexDeletedNotifier | null): void {
     this.deletedNotifier = notifier;
   }
 
   /** 仅对「确认删除成功」的 id 发通知 + 回收强化侧表行（删除失败不通知，防 bridge 摘空）。 */
-  private async deleteConfirmed(ids: string[]): Promise<string[]> {
+  private async deleteConfirmed(ids: string[], actorId?: string): Promise<string[]> {
     const deleted: string[] = [];
     for (const id of ids) {
       try {
-        await this.memory.delete(id);
+        await this.memory.delete(id, actorId);
         deleted.push(id);
       } catch (err) {
         console.warn(
@@ -171,9 +173,10 @@ export class AgenticMemoryLifecycleService {
     return deleted;
   }
 
-  /** 手动删除（记忆管理端点）：与 TTL 物理删除同一条级联（bridge 调和 + 强化侧表回收） */
-  async deleteByIds(ids: string[]): Promise<string[]> {
-    return this.deleteConfirmed(ids);
+  /** 手动删除（记忆管理端点）：与 TTL 物理删除同一条级联（bridge 调和 + 强化侧表回收）。
+   *  `actorId` 传入时由索引层按归属过滤（只删该 actor 名下的行，归属不符不记删除）。 */
+  async deleteByIds(ids: string[], opts?: { actorId?: string }): Promise<string[]> {
+    return this.deleteConfirmed(ids, opts?.actorId);
   }
 
   private notifyDeleted(ids: string[]): void {
@@ -231,6 +234,16 @@ export class AgenticMemoryLifecycleService {
 
   async runCycle(): Promise<LifecycleCycleResult> {
     const startedAt = Date.now();
+    // 2026-12-23：内置 SQLite 索引（provider=sqlite）只是读侧投影，不再跑旧 Mem0 的
+    // TTL 归档 / 语义去重 / LLM 审查（会与 memory-primary 主库的 supersede/墓碑/TTL
+    // 生命周期互相打架）；改为统一执行主库维护（情景 TTL 归档 + 遗忘清理 + L0 过期事件
+    // + 向量 outbox 补齐）。测试里的 fake memory 无 provider 字段，仍走下方旧逻辑。
+    if (this.memory.provider === "sqlite") {
+      const result = await this.runPrimaryMaintenanceCycle();
+      this.lastCycleAt = startedAt;
+      this.lastCycleResult = result;
+      return result;
+    }
     // 快照先取（TTL/去重/审查共用），但物理删发生在本轮内——被删 id 需从
     // live 集合排除，否则 pruneExpired 会对已消失的向量记录重建僵尸归档行。
     const allMemories = await this.fetchAll();
@@ -276,45 +289,56 @@ export class AgenticMemoryLifecycleService {
     return result;
   }
 
-  private async fetchAll(): Promise<Mem0MemoryItem[] | null> {
-    // mem0ai v3 的 getAll 强制 filters.user_id（裸 topK 必抛，2026-10-04 前本轮
-    // 周期审查整体静默失效），跨 actor 扫描改为按 reinforcement 登记的 actor
-    // 逐形式扫。盲区=从未被召回/归档过的记忆（其 actor 无登记行，首次召回后入列）；
+  /** 主库统一维护周期（内存索引/旧生命周期退休后的唯一维护入口）。 */
+  private async runPrimaryMaintenanceCycle(): Promise<LifecycleCycleResult> {
+    const empty: LifecycleCycleResult = { pruned: 0, archived: 0, purged: 0, merged: 0, llmReviewed: 0, scanned: 0 };
+    try {
+      const { getMemoryComponents } = await import("./index.js");
+      const primary = getMemoryComponents().primary;
+      if (!primary) return empty;
+      const m = primary.runMaintenance();
+      let vectorEmbedded = 0;
+      let vectorFailed = 0;
+      try {
+        const flush = await primary.flushVectorOutbox(64);
+        vectorEmbedded = flush.embedded;
+        vectorFailed = flush.failed;
+      } catch {
+        /* 向量补齐失败不影响维护结果 */
+      }
+      return {
+        pruned: 0,
+        archived: m.archivedEpisodes,
+        purged: m.purgedForgotten,
+        purgedEvents: m.purgedEvents,
+        vectorEmbedded,
+        vectorFailed,
+        merged: 0,
+        llmReviewed: 0,
+        scanned: 0,
+      };
+    } catch (err) {
+      console.warn("[memory-lifecycle] 主库维护失败（忽略）:", err instanceof Error ? err.message : err);
+      return empty;
+    }
+  }
+
+  private async fetchAll(): Promise<IndexMemoryItem[] | null> {
+    // 按 reinforcement 登记的 actor 逐形式扫（索引 getAll 强制要求 filters.user_id）。
+    // 盲区=从未被召回/归档过的记忆（其 actor 无登记行，首次召回后入列）；
     // 去重/合并/归档本来就按 actor 分组，逐 actor 扫描语义不变。
     const actorCandidates = this.reinforcement
       ? [...new Set(this.reinforcement.listActorIds().flatMap((a) => actorIdVariants(a)))]
       : [];
     if (actorCandidates.length === 0) return null;
 
-    // 快路径（2026-11-01 主线程阻塞根治）：直读本地向量库 SQLite 的 id/payload。
-    // mem0 的 `list()` 是 `SELECT * FROM vectors` —— 把每一行的向量 BLOB 也读出来、
-    // JSON.parse 再转 Float32Array，然后才按 user_id 过滤；且它是**按 actor 调用**的，
-    // N 个 actor 就是把整张表解码 N 遍（实测单次扫描阻塞主线程 1s~7.9s）。
-    //
-    // 任务级隔离（C 方案）：能拿到本地库路径时优先交给 worker 只读扫描（主线程只等
-    // IPC，不解析 JSON）；worker 不可用/超时则回退主进程直读。写操作始终留在主进程。
-    const dbPath = this.memory.provider === "sqlite" ? null : resolveAgenticVectorDbPath();
-    if (dbPath && isMemoryScanWorkerEnabled()) {
-      try {
-        const rows = await scanVectorDbInWorker(dbPath, actorCandidates);
-        return rows as Mem0MemoryItem[];
-      } catch (err) {
-        console.warn(
-          "[memory-lifecycle] worker 扫描失败（回退主进程直读）:",
-          err instanceof Error ? err.message : err,
-        );
-      }
-    }
-    const fast = this.memory.provider === "sqlite" ? null : await this.fetchAllViaVectorDb(actorCandidates);
-    if (fast) return fast;
-
     try {
-      const allMemories: Mem0MemoryItem[] = [];
+      const allMemories: IndexMemoryItem[] = [];
       for (const variant of actorCandidates) {
         const allResult = (await this.memory.getAll({
           topK: GET_ALL_TOP_K,
           filters: { user_id: variant },
-        })) as unknown as Mem0GetAllResult;
+        })) as unknown as IndexGetAllResult;
         allMemories.push(...(allResult.results ?? []));
         // 回退路径同样让出事件循环，避免连续 actor 叠成一段长阻塞
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -335,107 +359,6 @@ export class AgenticMemoryLifecycleService {
     }
   }
 
-  /**
-   * 直读 mem0 本地向量库（`vectors` 表的 id/payload），形状与 mem0 getAll 的
-   * 返回项对齐（memory=payload.data、metadata=payload 去掉保留键）。
-   * 仅当 vectorStore 为本地 memory（SQLite）时可用；Qdrant / 读失败返回 null，
-   * 调用方回退 mem0 getAll 路径（行为不变，只是慢）。
-   */
-  private async fetchAllViaVectorDb(
-    actorVariants: string[],
-  ): Promise<Mem0MemoryItem[] | null> {
-    if (this.memory.provider === "sqlite") return null;
-    try {
-      const cfg = buildAgenticMemoryConfig();
-      const vs = cfg?.vectorStore as
-        | { provider?: string; config?: { dbPath?: string } }
-        | undefined;
-      if (!vs || vs.provider !== "memory") return null;
-      const dbPath = vs.config?.dbPath;
-      if (!dbPath || !existsSync(dbPath)) return null;
-
-      const allowed = new Set(actorVariants);
-      const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-      let rows: Array<{ id: string; payload: string }>;
-      try {
-        rows = db.prepare("SELECT id, payload FROM vectors").all() as Array<{
-          id: string;
-          payload: string;
-        }>;
-      } finally {
-        db.close();
-      }
-
-      const EXCLUDED = new Set([
-        "user_id",
-        "agent_id",
-        "run_id",
-        "hash",
-        "data",
-        "createdAt",
-        "updatedAt",
-        "textLemmatized",
-        "attributedTo",
-      ]);
-      const out: Mem0MemoryItem[] = [];
-      for (let i = 0; i < rows.length; i += 1) {
-        const row = rows[i]!;
-        let payload: Record<string, unknown>;
-        try {
-          payload = JSON.parse(row.payload) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        // 与 mem0 normalizePayload 一致：camel → snake（仅三个实体键）
-        if ("userId" in payload && !("user_id" in payload)) {
-          payload.user_id = payload.userId;
-          delete payload.userId;
-        }
-        if ("agentId" in payload && !("agent_id" in payload)) {
-          payload.agent_id = payload.agentId;
-          delete payload.agentId;
-        }
-        if ("runId" in payload && !("run_id" in payload)) {
-          payload.run_id = payload.runId;
-          delete payload.runId;
-        }
-        const uid = typeof payload.user_id === "string" ? payload.user_id : "";
-        if (!uid || !allowed.has(uid)) continue;
-        const metadata: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(payload)) {
-          if (!EXCLUDED.has(key)) metadata[key] = value;
-        }
-        out.push({
-          id: row.id,
-          memory: typeof payload.data === "string" ? payload.data : "",
-          createdAt:
-            typeof payload.createdAt === "string"
-              ? payload.createdAt
-              : typeof payload.created_at === "string"
-                ? payload.created_at
-                : undefined,
-          updatedAt:
-            typeof payload.updatedAt === "string"
-              ? payload.updatedAt
-              : typeof payload.updated_at === "string"
-                ? payload.updated_at
-                : undefined,
-          metadata,
-        });
-        // 每 200 行让出一次事件循环：即使表很大也不会把主线程一次性焊住
-        if (i > 0 && i % 200 === 0) {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-      }
-      return out;
-    } catch (err) {
-      console.warn(
-        "[memory-lifecycle] 向量库快速扫描失败（回退 mem0 getAll）:",
-        err instanceof Error ? err.message : err,
-      );
-      return null;
-    }
-  }
 
   /**
    * TTL 过期处理（两阶段遗忘第一阶段 + 分类 TTL）：
@@ -448,7 +371,7 @@ export class AgenticMemoryLifecycleService {
    *     getMemoryArchiveRetentionDays() 天后才由 purgeExpiredArchives 物理删除。
    * 强化存储关闭时退回旧路径（直接物理删除）。
    */
-  private async pruneExpired(allMemories: Mem0MemoryItem[], ttlDays: number): Promise<number> {
+  private async pruneExpired(allMemories: IndexMemoryItem[], ttlDays: number): Promise<number> {
     const now = Date.now();
     const baseTtlMs = ttlDays * 86_400_000;
     const tempTtlMs = getMemoryTTLTemporaryDays() * 86_400_000;
@@ -461,7 +384,7 @@ export class AgenticMemoryLifecycleService {
       ? this.reinforcement!.getStats(candidates.map((m) => m.id))
       : null;
 
-    const expired: Mem0MemoryItem[] = [];
+    const expired: IndexMemoryItem[] = [];
     for (const mem of candidates) {
       const importance = importanceOf(mem);
       const classTtlMs = semanticClassOf(mem) === "temporary_context" ? tempTtlMs : baseTtlMs;
@@ -530,7 +453,7 @@ export class AgenticMemoryLifecycleService {
    * 动态导入避免 index ⇄ lifecycle 静态循环；任何失败返回空表（回退旧行为）。
    */
   private async loadCurrentProfileFacts(
-    items: Mem0MemoryItem[],
+    items: IndexMemoryItem[],
   ): Promise<Map<string, Record<string, string>>> {
     const out = new Map<string, Record<string, string>>();
     try {
@@ -558,7 +481,7 @@ export class AgenticMemoryLifecycleService {
    * AGENT_MEMORY_LLM_REVIEW_INTERVAL_H（默认 24h）判定；无 LLM 渠道时静默跳过，
    * 下轮再试。
    */
-  private async maybeLlmReview(liveMemories: Mem0MemoryItem[] | null): Promise<number> {
+  private async maybeLlmReview(liveMemories: IndexMemoryItem[] | null): Promise<number> {
     if (!liveMemories || liveMemories.length === 0) return 0;
     if (!isMemoryLlmReviewEnabled() || !this.reinforcement || !isMemoryReinforcementEnabled()) {
       return 0;
@@ -588,7 +511,7 @@ export class AgenticMemoryLifecycleService {
     if (chosen.length === 0) return 0;
 
     // 按账号分组：审查用各账号自己的绑定模型，跨账号不混一次调用。
-    const memsByActor = new Map<string, Mem0MemoryItem[]>();
+    const memsByActor = new Map<string, IndexMemoryItem[]>();
     for (const mem of chosen) {
       const actorId = actorIdOf(mem);
       if (!actorId) continue;
@@ -697,12 +620,12 @@ export class AgenticMemoryLifecycleService {
    * 按 actor 分组检索（search 带 user_id 过滤），天然杜绝跨用户互删；
    * 缺失 actorId 的旧数据跳过去重（宁保留不误删）。
    */
-  private async deduplicate(allMemories: Mem0MemoryItem[]): Promise<number> {
+  private async deduplicate(allMemories: IndexMemoryItem[]): Promise<number> {
     const threshold = getDedupSimilarityThreshold();
     if (threshold <= 0) return 0;
 
     const cycleStart = Date.now();
-    const byActor = new Map<string, Mem0MemoryItem[]>();
+    const byActor = new Map<string, IndexMemoryItem[]>();
     for (const mem of allMemories) {
       const actorId = actorIdOf(mem);
       if (!actorId) continue;
@@ -712,7 +635,7 @@ export class AgenticMemoryLifecycleService {
     }
 
     // 收集游标之后的待检项，按时间升序（先消化最旧的存量），全局限次
-    const pending: Array<{ actorId: string; mem: Mem0MemoryItem; ts: number }> = [];
+    const pending: Array<{ actorId: string; mem: IndexMemoryItem; ts: number }> = [];
     for (const [actorId, group] of byActor) {
       for (const mem of group) {
         const ts = effectiveTimestamp(mem);
@@ -743,15 +666,15 @@ export class AgenticMemoryLifecycleService {
 
   private async dedupeOneMemory(
     actorId: string,
-    mem: Mem0MemoryItem,
+    mem: IndexMemoryItem,
     threshold: number,
   ): Promise<number> {
-    let result: Mem0SearchResult;
+    let result: IndexSearchResult;
     try {
       result = (await this.memory.search(mem.memory, {
         filters: { user_id: actorId },
         topK: 6,
-      })) as unknown as Mem0SearchResult;
+      })) as unknown as IndexSearchResult;
     } catch (err) {
       console.warn(
         "[memory-lifecycle] 去重检索失败（该条下轮重试）:",

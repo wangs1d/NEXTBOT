@@ -18,7 +18,28 @@ import type { PendingActionConfirmation, ProactivityHub } from "../proactivity/p
 import type { AgentActivity } from "../proactivity/activity-store.js";
 import type { AgentTask, AgentTaskStatus } from "./agent-task-types.js";
 
-export type ApprovalSource = "proactivity" | "task";
+export type ApprovalSource = "proactivity" | "task" | "delegation";
+
+/** 委派编排面（专家子 Agent 待确认工单）的最小面（2026-12-23 Phase 2 审批流接线） */
+export interface DelegationPendingApprovalItem {
+  jobId: string;
+  agentId: string;
+  agent: string;
+  action: string;
+  title: string;
+  summary: string;
+  sessionId: string;
+  createdAt: number;
+  expiresAt: number;
+}
+export type DelegationApprovalPlaneLike = {
+  listPendingApprovals: (actorId: string) => DelegationPendingApprovalItem[];
+  resolvePendingApproval: (
+    actorId: string,
+    jobId: string,
+    decision: "approve" | "decline",
+  ) => Promise<{ ok: boolean; detail?: string }>;
+};
 
 /** 收件箱条目（payload 只含可安全展示的小子集：不含工具参数等敏感内容） */
 export interface ApprovalInboxItem {
@@ -92,6 +113,8 @@ export class ApprovalInboxService {
       activityLimit?: number;
       /** 分级触达路由（resolve 时同步闭合关联注意力记录） */
       reachRouter?: { resolveByConfirmId: (confirmId: string, note?: string) => unknown } | null;
+      /** 专家子 Agent 待确认工单（confirm_required；批准/拒绝 → 面内签发 token + 续跑） */
+      delegationPlane?: DelegationApprovalPlaneLike | null;
     } = {},
   ) {}
 
@@ -113,6 +136,24 @@ export class ApprovalInboxService {
     if (task) {
       for (const t of task.list({ actorId, status: "awaiting_approval" })) {
         items.push(toItemFromAgentTask(t));
+      }
+    }
+    // 专家子 Agent 挂起确认（2026-12-23）：confirm_required 工单进收件箱，批准后真续跑
+    const delegation = this.deps.delegationPlane;
+    if (delegation) {
+      for (const p of delegation.listPendingApprovals(actorId)) {
+        items.push({
+          id: p.jobId,
+          source: "delegation",
+          kind: "delegation_confirm",
+          title: `需要确认：${p.summary.slice(0, 60)}`,
+          summary: p.summary,
+          actorId,
+          createdAt: new Date(p.createdAt).toISOString(),
+          expiresAt: new Date(p.expiresAt).toISOString(),
+          spend: true,
+          payload: { jobId: p.jobId, agentId: p.agentId, agent: p.agent, action: p.action },
+        });
       }
     }
     items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
@@ -146,6 +187,12 @@ export class ApprovalInboxService {
         ok: true,
         detail: decision === "approve" ? "已批准，任务继续执行" : "已拒绝，任务已终止",
       };
+    }
+    if (source === "delegation") {
+      const plane = this.deps.delegationPlane;
+      if (!plane) return { ok: false, detail: "专家委派编排面未装配" };
+      const result = await plane.resolvePendingApproval(actorId, id, decision);
+      return result.ok ? { ok: true, detail: result.detail } : { ok: false, detail: result.detail ?? "确认解析失败" };
     }
     if (source !== "proactivity") {
       return { ok: false, detail: `未知来源：${source}` };

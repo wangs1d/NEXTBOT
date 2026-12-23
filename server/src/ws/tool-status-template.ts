@@ -139,6 +139,17 @@ export function renderToolStatusLine(
   }
 
   // ── 购物 / 消费 ──
+  // shopping：购物统一复合入口（2026-12-23）——按 action 区分进行时文案。
+  if (tool === "shopping") {
+    const act = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+    const goods = query ?? product;
+    if (act === "prices" || act === "research") return goods ? `我在比「${goods}」的价` : null;
+    if (act === "watch_add" || act === "watch_remove" || act === "watch_list") return goods ? `我在管「${goods}」的降价监控` : null;
+    if (act === "order_place" || act === "order_track" || act === "order_cancel") return goods ? `我在处理「${goods}」这一单` : null;
+    if (act === "order_search") return goods ? `我在搜「${goods}」` : null;
+    if (act === "order_list" || act === "pay_submit" || act === "pay_check") return goods ? `我在翻「${goods}」的订单` : "我在翻订单";
+    return null;
+  }
   if (hasPrefix(tool, ["shopping.compare"])) {
     return product ? `我在比「${product}」的价` : null;
   }

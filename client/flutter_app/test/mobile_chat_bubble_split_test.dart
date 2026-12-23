@@ -214,6 +214,59 @@ void main() {
     expect(c.messages.first.pendingMediaCards, isNotNull);
   });
 
+  test("结构化卡流式推送：media_ready 的 type=card 挂 pendingStructuredCards，done 后清空", () {
+    final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
+    addTearDown(c.dispose);
+    c.debugHandleWsEvent(turnStarted());
+    final Map<String, dynamic> liveCard = <String, dynamic>{
+      "type": "card",
+      "cardType": "price_compare",
+      "cardId": "card_live_1",
+      "title": "比价结果：小米充电宝",
+      "items": <Map<String, dynamic>>[],
+      "footer": "",
+      "extra": <String, dynamic>{
+        "shopping": <String, dynamic>{
+          "stage": "candidates",
+          "title": "小米充电宝 · 2选一",
+          "items": <Map<String, dynamic>>[],
+        },
+      },
+    };
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "chat.media_ready",
+      "payload": <String, dynamic>{
+        "messageId": "assistant-trace-1",
+        "traceId": "trace-1",
+        "cards": <Map<String, dynamic>>[liveCard],
+      },
+    });
+    expect(c.messages.length, 1);
+    expect(c.messages.first.pendingMediaCards, isNull,
+        reason: "结构化卡不得混进照片通道");
+    expect(c.messages.first.pendingStructuredCards, isNotNull,
+        reason: "工具一返回即推的结构化卡先挂流式消息");
+    expect(c.messages.first.pendingStructuredCards!.first["cardId"], "card_live_1");
+    // 重复推送同一张卡（同 cardId）幂等不叠加
+    c.debugHandleWsEvent(<String, dynamic>{
+      "type": "chat.media_ready",
+      "payload": <String, dynamic>{
+        "messageId": "assistant-trace-1",
+        "traceId": "trace-1",
+        "cards": <Map<String, dynamic>>[liveCard],
+      },
+    });
+    expect(c.messages.first.pendingStructuredCards!.length, 1);
+    // done 定稿：临时卡清空，卡片改由 done 信封/正文块承载
+    c.debugHandleWsEvent(done(
+      messageId: "assistant-trace-1",
+      finalText: "只查到了苏宁的价。",
+    ));
+    expect(c.messages.first.streaming, isFalse);
+    expect(c.messages.first.pendingStructuredCards, isNull,
+        reason: "done 后临时结构化卡必须清空，由定稿卡接管");
+  });
+
   test("照片流式挂占位、done 后清空，最终卡片只挂末泡渲染一次", () {
     final MobileChatController c = MobileChatController(wsBaseUrl: wsUrl(), historyStore: EmptyHistoryStoreForTest());
     addTearDown(c.dispose);

@@ -7,10 +7,13 @@ import "../core/config/api_config.dart";
 import "../core/services/alarm_access_service.dart";
 import "../core/services/call_log_access_service.dart";
 import "../core/services/capability_restore_service.dart";
+import "../core/services/ha_mdns_discovery.dart";
+import "../core/services/home_smart_service.dart";
 import "../core/services/model_api_tester.dart";
 import "../core/services/sms_access_service.dart";
 import "../core/services/phone_bridge_service.dart";
 import "../features/alarm/alarm_engine.dart";
+import "../features/home/home_oauth_webview_page.dart";
 import "mobile_glass.dart";
 import "mobile_page_cache.dart";
 import "mobile_theme.dart";
@@ -60,6 +63,19 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
 
   Map<String, dynamic> _mailStatus = <String, dynamic>{};
 
+  /// 智能家居（Home Assistant）连接状态与面板（2026-12-22）：
+  /// 连接 = 服务端已存 HA OAuth 令牌（或长期令牌）+ 读数成功。
+  final TextEditingController _haUrl =
+      TextEditingController(text: "http://homeassistant.local:8123");
+  Map<String, dynamic> _homeStatus = <String, dynamic>{};
+  bool _homeReady = false;
+  bool _homeExpanded = false;
+  bool _homeBusy = false;
+  String? _homeMessage;
+  bool _homeMessageError = false;
+  List<HaDiscoveredInstance> _haDiscovered = <HaDiscoveredInstance>[];
+  bool _haDiscovering = false;
+
   /// 邮箱状态是否已就绪（缓存或网络任一来源到达）。与 [_ready] 分离：
   /// 邮箱走网络，不让它拖住本地权限卡片的转圈门。
   bool _mailReady = false;
@@ -80,6 +96,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _mailPass.dispose();
+    _haUrl.dispose();
     super.dispose();
   }
 
@@ -130,6 +147,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     );
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
     unawaited(_refreshMail());
+    unawaited(_refreshHome());
   }
 
   /// 邮箱绑定状态按账号分桶：缓存里有邮箱地址，换号后绝不能复用上一账号的。
@@ -283,6 +301,320 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
 
   String get _mailUser => (_mailStatus["user"] ?? "").toString();
 
+  // ── 智能家居（Home Assistant）：mDNS 发现 → OAuth 授权（WebView 拦截回调）→ 厂商账号绑定 ──
+
+  bool get _homeConnected => _homeStatus["connected"] == true;
+
+  bool get _homeNeedsReauth => _homeStatus["needs_reauth"] == true;
+
+  Future<void> _refreshHome() async {
+    final Map<String, dynamic> st = await HomeSmartService.instance.status();
+    if (!mounted) return;
+    // 刷新失败（ok:false，网络抖动）保留已有状态，不把「已连接」冲掉
+    if (st["ok"] == false) {
+      if (!_homeReady) setState(() => _homeReady = true);
+      return;
+    }
+    setState(() {
+      _homeStatus = st;
+      _homeReady = true;
+    });
+  }
+
+  void _toggleHomePanel() {
+    setState(() {
+      _homeExpanded = !_homeExpanded;
+      _homeMessage = null;
+    });
+    if (_homeExpanded && !_homeConnected && _haDiscovered.isEmpty) {
+      unawaited(_discoverHa());
+    }
+  }
+
+  Future<void> _discoverHa() async {
+    if (_haDiscovering) return;
+    setState(() => _haDiscovering = true);
+    final List<HaDiscoveredInstance> found = await HomeSmartService.instance.discoverHa();
+    if (!mounted) return;
+    setState(() {
+      _haDiscovered = found;
+      _haDiscovering = false;
+      if (found.isNotEmpty && (_haUrl.text.trim().isEmpty || _haUrl.text.contains("homeassistant.local"))) {
+        _haUrl.text = found.first.url;
+      }
+    });
+  }
+
+  /// 两次点击之一：① 打开 HA OAuth 页 → 用户登录并点「允许」→ WebView 拦到 code → 服务端换票。
+  Future<void> _connectHome({String? url}) async {
+    if (_homeBusy) return;
+    final String target = (url ?? _haUrl.text).trim();
+    if (target.isEmpty) {
+      setState(() {
+        _homeMessage = "先填 Home Assistant 地址（如 http://192.168.1.10:8123）";
+        _homeMessageError = true;
+      });
+      return;
+    }
+    setState(() {
+      _homeBusy = true;
+      _homeMessage = "正在连接 Home Assistant…";
+      _homeMessageError = false;
+    });
+    final Map<String, dynamic> started = await HomeSmartService.instance.startOAuth(target);
+    if (!mounted) return;
+    if (started["ok"] != true) {
+      setState(() {
+        _homeBusy = false;
+        _homeMessage = (started["error"] ?? "连接失败").toString();
+        _homeMessageError = true;
+      });
+      return;
+    }
+    final String authorizeUrl = (started["authorize_url"] ?? "").toString();
+    setState(() => _homeBusy = false);
+    if (authorizeUrl.isEmpty) {
+      setState(() {
+        _homeMessage = "服务端没有返回授权链接";
+        _homeMessageError = true;
+      });
+      return;
+    }
+    final Object? popped = await Navigator.of(context).push<Object?>(
+      MaterialPageRoute<Object?>(
+        builder: (_) => HomeOAuthWebViewPage(initialUrl: authorizeUrl),
+      ),
+    );
+    if (!mounted) return;
+    if (popped is! HomeAuthCallback || popped.code == null || popped.code!.isEmpty) {
+      setState(() {
+        _homeMessage = "已取消 Home Assistant 授权";
+        _homeMessageError = true;
+      });
+      return;
+    }
+    setState(() {
+      _homeBusy = true;
+      _homeMessage = "已允许，正在完成连接…";
+      _homeMessageError = false;
+    });
+    final Map<String, dynamic> done = await HomeSmartService.instance.exchangeCode(
+          code: popped.code!,
+          state: popped.state ?? (started["state"] ?? "").toString(),
+        );
+    if (!mounted) return;
+    if (done["ok"] != true) {
+      setState(() {
+        _homeBusy = false;
+        _homeMessage = (done["error"] ?? "换取令牌失败").toString();
+        _homeMessageError = true;
+      });
+      return;
+    }
+    await _refreshHome();
+    if (!mounted) return;
+    setState(() {
+      _homeBusy = false;
+      final String loc = (done["location_name"] ?? "Home").toString();
+      final Object? n = done["entity_count"];
+      _homeMessage = "已连接「$loc」· ${n ?? 0} 个设备。接下来可绑定米家 / 美的等厂商账号";
+      _homeMessageError = false;
+    });
+  }
+
+  /// 两次点击之二：厂商账号绑定（米家/美的/海尔/格力/涂鸦）——在同一个 HA 登录态的 WebView 里
+  /// 打开一步直达配置向导深链，完成后由服务端复查绑定状态。
+  Future<void> _openBrand(String brand) async {
+    if (_homeBusy) return;
+    setState(() {
+      _homeBusy = true;
+      _homeMessage = "正在准备「$brand」绑定…";
+      _homeMessageError = false;
+    });
+    final Map<String, dynamic> info = await HomeSmartService.instance.brand(brand);
+    if (!mounted) return;
+    if (info["ok"] != true) {
+      setState(() {
+        _homeBusy = false;
+        _homeMessage = (info["error"] ?? "查询绑定状态失败").toString();
+        _homeMessageError = true;
+      });
+      return;
+    }
+    final String label = (info["label"] ?? brand).toString();
+    if (info["linked"] == true) {
+      setState(() {
+        _homeBusy = false;
+        _homeMessage = "「$label」已绑定，可以直接在对话里让它控制设备";
+        _homeMessageError = false;
+      });
+      return;
+    }
+    final String url = (info["url"] ?? "").toString();
+    if (url.isEmpty) {
+      setState(() {
+        _homeBusy = false;
+        _homeMessage = (info["summary"] ?? "暂时拿不到「$label」的配置向导链接").toString();
+        _homeMessageError = true;
+      });
+      return;
+    }
+    setState(() => _homeBusy = false);
+    final Object? popped = await Navigator.of(context).push<Object?>(
+      MaterialPageRoute<Object?>(
+        builder: (_) => HomeOAuthWebViewPage(
+          initialUrl: url,
+          title: "绑定$label",
+          waitForCallback: false,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (popped != true) return;
+    setState(() {
+      _homeBusy = true;
+      _homeMessage = "正在确认「$label」绑定状态…";
+      _homeMessageError = false;
+    });
+    final Map<String, dynamic> after = await HomeSmartService.instance.brand(brand);
+    await _refreshHome();
+    if (!mounted) return;
+    setState(() {
+      _homeBusy = false;
+      if (after["linked"] == true) {
+        _homeMessage = "「$label」已绑定成功，已同步设备";
+        _homeMessageError = false;
+      } else {
+        _homeMessage = "还没检测到「$label」绑定完成：如果已经登录授权，稍等几秒再点一次「$label」查看";
+        _homeMessageError = true;
+      }
+    });
+  }
+
+  Widget _homePanel(MobilePalette p) {
+    final bool connected = _homeConnected;
+    final String loc = (connected ? _homeStatus["location_name"] : null)?.toString() ?? "";
+    final Object? count = connected ? _homeStatus["entity_count"] : null;
+    final String haUrl = (_homeStatus["url"] ?? "").toString();
+    final TextStyle fieldStyle = TextStyle(fontSize: 12.5, color: p.textPrimary);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Divider(height: 1, color: p.divider),
+          const SizedBox(height: 12),
+          if (!connected) ...<Widget>[
+            Text(
+              _homeNeedsReauth
+                  ? "Home Assistant 授权已失效：重新连接一次（点下方链接授权即可，无需手贴令牌）。"
+                  : "自动搜索同一 WiFi 下的 Home Assistant；没搜到就填地址。点「连接」后会打开登录页，登录你自己的 HA 账号并点一次「允许」即可。",
+              style: TextStyle(fontSize: 12, height: 1.55, color: p.textSecondary),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                OutlinedButton.icon(
+                  onPressed: _haDiscovering ? null : () => unawaited(_discoverHa()),
+                  icon: _haDiscovering
+                      ? SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: p.link),
+                        )
+                      : const Icon(Icons.wifi_find_outlined, size: 17),
+                  label: Text(_haDiscovering ? "搜索中…" : "搜索附近的 Home Assistant"),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: p.link,
+                    minimumSize: const Size(0, 36),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                ),
+              ],
+            ),
+            if (_haDiscovered.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _haDiscovered
+                    .map(
+                      (HaDiscoveredInstance d) => ActionChip(
+                        avatar: Icon(Icons.home_outlined, size: 16, color: p.online),
+                        label: Text("${d.name} · ${d.url}", style: const TextStyle(fontSize: 12)),
+                        onPressed: _homeBusy ? null : () => unawaited(_connectHome(url: d.url)),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              controller: _haUrl,
+              enabled: !_homeBusy,
+              style: fieldStyle,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: "Home Assistant 地址，如 http://192.168.1.10:8123",
+                hintStyle: TextStyle(fontSize: 12.5, color: p.textMuted),
+                border: const OutlineInputBorder(),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton(
+                onPressed: _homeBusy ? null : () => unawaited(_connectHome()),
+                style: FilledButton.styleFrom(minimumSize: const Size(0, 36)),
+                child: _homeBusy
+                    ? SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: p.onAccent),
+                      )
+                    : const Text("连接并授权"),
+              ),
+            ),
+          ],
+          if (connected) ...<Widget>[
+            Text(
+              "已连接「$loc」· ${count ?? 0} 个设备${haUrl.isNotEmpty ? "（$haUrl）" : ""}",
+              style: TextStyle(fontSize: 12.5, height: 1.5, color: p.textSecondary),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              "绑定厂商账号后，小米/米家、美的、海尔、格力等设备会自动同步进来：",
+              style: TextStyle(fontSize: 12, height: 1.5, color: p.textMuted),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                for (final String b in const <String>["米家", "美的", "海尔", "格力", "涂鸦"])
+                  ActionChip(
+                    avatar: Icon(Icons.add_link_outlined, size: 16, color: p.link),
+                    label: Text("绑定$b", style: const TextStyle(fontSize: 12)),
+                    onPressed: _homeBusy ? null : () => unawaited(_openBrand(b)),
+                  ),
+              ],
+            ),
+          ],
+          if (_homeMessage != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Text(
+              _homeMessage!,
+              style: TextStyle(fontSize: 12, height: 1.45, color: _homeMessageError ? Colors.redAccent : p.online),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   /// 已连接 = 授权码已绑定（configured），而不是盯梢进程是否在跑：
   /// 部署侧盯梢开关不该让「已连接」回显消失（与订阅页口径一致）。
   bool get _mailConnected =>
@@ -390,6 +722,27 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
               onGrantedTap: () => setState(() => _mailExpanded = !_mailExpanded),
             ),
             body: _mailExpanded ? _mailPanel(p) : null,
+          ),
+          const SizedBox(height: 12),
+          _connectorCard(
+            p: p,
+            icon: Icons.home_outlined,
+            iconColor: p.link,
+            title: "智能家居",
+            desc: _homeConnected
+                ? "${(_homeStatus["location_name"] ?? "Home").toString()} · ${_homeStatus["entity_count"] ?? 0} 个设备，支持米家 / 美的 / 海尔 / 格力等"
+                : _homeNeedsReauth
+                    ? "Home Assistant 授权已过期，点「连接」重新授权"
+                    : "连接 Home Assistant，语音/对话控制米家、美的、海尔、格力等设备",
+            trailing: _trailing(
+              p,
+              granted: _homeConnected,
+              busy: _homeBusy,
+              loading: !_homeReady,
+              onTap: _toggleHomePanel,
+              onGrantedTap: _toggleHomePanel,
+            ),
+            body: _homeExpanded ? _homePanel(p) : null,
           ),
           const SizedBox(height: 16),
           Text(

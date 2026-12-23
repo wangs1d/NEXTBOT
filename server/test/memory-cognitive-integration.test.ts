@@ -209,7 +209,9 @@ test("场景 D: recall → 异步触发 spreading activation", async () => {
 
   // 注册 narrative mock 让 recall 返回非空 items
   brain.registerNarrative(
-    makeNarrativeMock({ narrativeText: "餐厅点餐流程：进门→点餐→吃饭→结账" }) as never,
+    makeNarrativeMock({
+      narrativeText: "1. [episodic/fact] （用户说的）餐厅点餐流程：进门→点餐→吃饭→结账（记于 2026-12-20）",
+    }) as never,
   );
 
   // 注册 AssociativeGraph（注入 mock humanLike，追踪 getAllEdges 调用）

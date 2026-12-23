@@ -26,6 +26,8 @@ export const CAPABILITY_DOMAINS = [
   "home_services",
   "restaurant_booking",
   "travel_booking",
+  "bluetooth",
+  "home",
 ] as const;
 export type CapabilityDomain = (typeof CAPABILITY_DOMAINS)[number] | "all";
 
@@ -51,6 +53,8 @@ export const DOMAIN_LABELS: Record<CapabilityDomain, string> = {
   home_services: "家政/本地生活预订（保洁/维修/搬家/美容/宠物，搜索/下单/改期/取消）",
   restaurant_booking: "餐厅预订（附近搜索/订座/状态/取消）",
   travel_booking: "机票/火车票/酒店预订（多源报价比价/下单/支付/出票/取消）",
+  bluetooth: "蓝牙设备（扫描附近蓝牙/已配对设备、BLE 读写通知、经典配对、RFCOMM 串口、别名与预设）",
+  home: "智能家居（Home Assistant 适配：房间/设备/状态查询、控制灯空调插座窗帘扫地机等、场景列表与执行）",
   all: "全部领域",
 };
 
@@ -157,31 +161,37 @@ function buildStaticSections(): CapabilitySection[] {
     {
       domain: "shopping_order",
       lines: [
-        "🛒 购物/下单（优先用户可见的内置浏览器，无头兜底，代用户真实下单）：",
-        "   - shopping.order.search（搜索商品）：内置浏览器/Playwright 打开平台搜索页，读取商品列表（名称/价格/链接）",
-        "   - shopping.order.place（下单）：两阶段确认。confirm=false 走到结算页返回订单摘要+确认 token+截图；confirm=true+token 完成提交订单（落本地表，返回 localOrderId）",
-        "   - shopping.order.track（查订单/查快递）：打开平台订单页（内置浏览器实时刷新）看订单状态/物流实时信息，支持本地单号 so_*；平台不可达时回退本地记录",
-        "   - shopping.order.cancel（取消订单）：两阶段确认取消",
-        "   - shopping.order.list（本地订单列表）：零副作用读取本地订单表（我买过什么）",
-        "   - shopping.pay.submit（支付宝代付）：仅限捕获到支付宝收银台链接的订单；内置浏览器在线时直接打开收银台并推收款二维码，否则经用户本人支付宝钱包确认扣款",
-        "   - shopping.pay.check（支付状态）：查钱包支付状态 + 平台侧刷新，回写本地订单表",
-        "   - 平台：taobao/tmall/jd/meituan/pdd/douyin/damai(演出票)/maoyan(演出票)；杂货/日用品建议 meituan 或 jd",
+        "🛒 购物/下单（统一走购物复合入口 shopping，按 action 分流；真实下单走用户可见内置浏览器/无头兜底）：",
+        "   - shopping（action=order_search, platform=平台, query=关键词）：内置浏览器/Playwright 打开平台搜索页，读取商品列表（名称/价格/链接）",
+        "   - shopping（action=prices, query=关键词）：跨平台同款比价找最低价（免登录源与已登录平台自动组池，未登录也能先出真实候选价），价格只认回执里的真实抓取",
+        "   - shopping（action=research, topic=主题）：保险/服务类调研对比（web 检索权威来源，由你汇总成对比表，注明以官方条款为准）",
+        "   - shopping（action=watch_add/watch_remove/watch_list）：降价监控（关注某平台某商品目标价，后台定时复查默认 60min，到价且为新低价时主动提醒）",
+        "   - shopping（action=order_place, platform=平台, item=商品）：真实下单，两阶段确认。confirm=false 走到结算页返回订单摘要+确认 token+截图；confirm=true+token 完成提交订单（落本地表，返回 localOrderId）",
+        "   - shopping（action=order_track, platform=平台, orderId=订单号）：查订单/查快递，支持本地单号 so_*；平台不可达时回退本地记录",
+        "   - shopping（action=order_cancel, platform=平台, orderId=订单号）：取消订单，两阶段确认取消",
+        "   - shopping（action=order_list, platform=平台）：零副作用读取本地订单表（我买过什么）",
+        "   - shopping（action=pay_submit, orderId=单号）：支付宝代付，仅限捕获到支付宝收银台链接的订单；内置浏览器在线时直接打开收银台并推收款二维码，否则经用户本人支付宝钱包确认扣款",
+        "   - shopping（action=pay_check, orderId=单号）：查钱包支付状态 + 平台侧刷新，回写本地订单表",
+        "   - 平台：taobao/tmall/jd/meituan/pdd/douyin/suning/smzdm/damai(演出票)/maoyan(演出票)；杂货/日用品建议 meituan 或 jd",
         "   - 演出票（damai/maoyan）多为实名制：观演人须已在用户账号内添加，agent 不代填证件信息",
         "   - 登录态：优先用客户端内置浏览器的用户登录态（免 Cookie）；遇到登录页自动推二维码给用户并等待扫码后继续；也可导入平台 Cookie 并授权 agentAllowed（POST /integrations/browser-sessions/import + /consent）作为无头兜底",
         "   - 一次登录长期有效：扫码/内置浏览器登录成功后平台 Cookie 自动加密持久化（授权只升不降），运行期刷新的 Cookie 自动回写——之后的查询/下单在客户端离线时也能走无头兜底，无需重复登录",
         "   - 安全护栏不依赖访问模式：Cookie 双重门禁 + 两阶段确认 + 单笔上限 SHOPPING_ORDER_MAX_AMOUNT_CNY（默认 5000，可按平台覆盖）+ 单日预算 SHOPPING_ORDER_DAILY_BUDGET_CNY（默认 10000）",
         "   - 支付边界：只提交订单不支付；支付宝收银台可代付（用户本人确认扣款），其余平台引导用户 App 内支付",
-        "   - 与 browser.fetch_page（只读读价）/ payment.*（真实提交/记账）的区别：本工具真实提交订单",
+        "   - 与 web_search/web_fetch（只读读网页）/ payment.*（真实提交/记账）的区别：本入口真实提交订单",
         "   - 下单前必须先返回确认摘要让用户确认，得到用户明确同意后再带 confirm=true+token 执行",
+        "   - 比价与下单的分界：比完价用户确认后再下单；prices/research/watch_* 是只读/本地监控，不产生订单或支付",
       ],
     },
     {
       domain: "shopping_compare",
       lines: [
-        "🏷️ 购物比价（只读零副作用：比价/降价监控/调研对比，不下单）：",
-        "   - shopping.compare（复合工具，必填 action）：action=prices 跨平台比价（并行搜多平台、同款归一聚合、按价格升序返回分组报价，低置信组标注「疑似同款」）；action=research 保险/服务调研比价（web 检索权威来源，由你汇总成对比表，资料清单只作素材、不复述标题/链接，注明以官方条款为准）；action=watch_add/watch_remove/watch_list 降价监控（关注某平台某商品目标价，后台定时复查默认 60min，到价且为新低价时主动提醒）",
-        "   - 手机端没有可视浏览器但能力与桌面端一致：直接走服务端浏览器通道（已导入 Cookie 自动注入；登录墙/验证码会把二维码推到聊天，扫码后继续），不要改用 web_search（action=web）凑价格",
-        "   - 与 shopping.order.*（真实下单）的边界：比完价用户确认后再下单；本模块不产生订单或支付",
+        "🏷️ 购物比价（统一走购物复合入口 shopping 的只读 action：比价/降价监控/调研对比，不下单）：",
+        "   - shopping（action=prices）：跨平台同款比价（并行搜多平台、同款归一聚合、按价格升序返回分组报价，低置信组标注「疑似同款」；回执 missingPlatforms 如实标注缺登录态/超时平台，未登录也能先出免登录源的真实候选价）",
+        "   - shopping（action=research）：保险/服务调研比价（web 检索权威来源，由你汇总成对比表，资料清单只作素材、不复述标题/链接，注明以官方条款为准）",
+        "   - shopping（action=watch_add/watch_remove/watch_list）：降价监控（关注某平台某商品目标价，后台定时复查默认 60min，到价且为新低价时主动提醒）",
+        "   - 手机端没有可视浏览器但能力与桌面端一致：直接走服务端浏览器通道（已导入 Cookie 自动注入；登录墙/验证码会把二维码推到聊天，扫码后继续），不要改用 web_search（action=web）凑价格；价格只认回执里的真实抓取（带平台/链接/抓取时刻），没取到就如实说没取到，绝不编价",
+        "   - 与 shopping（action=order_place）真实下单的边界：比完价用户确认后再下单，不能自行发起",
       ],
     },
     {
@@ -270,6 +280,22 @@ function buildStaticSections(): CapabilitySection[] {
         "   - 安全护栏与 ride_hailing 相同（单笔/单日限额 + 两阶段确认 + 审计）；Agent 不代付、不持有支付凭证",
         "   - 【诚实边界】必须向用户如实转述价格来源与「以平台实价为准」；估算价（estimated）不得当作实价汇报，缺实时报价时先引导用户确认基准价或说明是估算",
         "   - 与 ride_hailing.*（市内打车）的区别：本工具为城际交通票务与酒店住宿的报价比价与预订；行程规划（travel.plan-itinerary / travel.search-poi）只出候选不下单——规划结果里的订酒店/机票一律由本工具承接（travel_booking.search 飞猪实时比价 → travel_booking.book 两阶段下单）",
+      ],
+    },
+    {
+      domain: "bluetooth",
+      lines: [
+        "🔵 蓝牙设备（本机 Windows 蓝牙适配器）：bluetooth（复合工具，必填 action：scan=扫描附近蓝牙设备（transport=ble|classic|both）/ paired=查系统已配对设备 / info=连接 BLE 设备列出 GATT 服务与特征（values=true 顺带读值）/ read=读 BLE 特征 / write=写 BLE 特征（hex 或 text）/ notify=订阅通知 N 秒 / pair=配对经典蓝牙（PIN 常见 1234）/ unpair=取消配对（仅用户明确要求时）/ rfcomm=经典蓝牙 SPP 串口收发 / alias·aliases·forget=设备别名 / presets·run=预设指令序列）",
+        "   · 流程：先 scan（或 paired）拿准确地址 → 可先 alias 存别名 → info 摸清特征（回执 capabilities 里有 writable/readable/notify 候选）→ write / read / notify；经典串口模块：pair → rfcomm。",
+        "   · 边界：只支持明文 GATT / RFCOMM 设备；米家 BLE、涂鸦的 BLE Mesh 等加密私有协议不支持，要如实告知用户；同一 BLE 设备同一时刻只能被一个主机连接（手机 App 占着时先断开手机）；没执行成功不得说成已完成。",
+      ],
+    },
+    {
+      domain: "home",
+      lines: [
+        "🏠 智能家居（Home Assistant 适配层）：home（复合工具，必填 action：status=查 HA 连接状态（版本/实体数/已接入集成）/ configure=连接或更换 HA（url + token，先校验再保存）/ areas=列房间及各房间设备 / entities=找设备（domain/area/keyword 过滤，默认只列可控设备）/ state=看某实体状态与属性 / control=控制设备（entity + state|temperature|hvacMode|fanMode|swingMode|presetMode|brightness|colorTemp|rgb|position|volume|source|speed|humidity|operation 等）/ scenes=列场景与脚本 / run_scene=执行场景（scene=名称或 entity_id））",
+        "   · 流程：不确定实体名 → entities（可带 keyword/area）→ state 看能力与当前值 → control 控制；回执带 before/after/verified，verified=false 说明「已发送但未确认生效」，不得说成已完成；同一次可组合字段（如 temperature + hvacMode + fanMode）。",
+        "   · 边界：只控制已接入 Home Assistant 的设备（米家/美的/格力/海尔/Aqara/涂鸦等集成在 HA 里装好并登录厂商账号）；HA 里没有的实体如实返回找不到，不要编造；未配置 HA 时先 configure 或让用户在 NextBot 数据目录的 home-assistant.json 填 url/token；控设备是写操作，门锁等高风险设备须用户明确要求。",
       ],
     },
   ];

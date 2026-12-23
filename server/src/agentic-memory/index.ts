@@ -1,11 +1,9 @@
-import { Memory } from "mem0ai/oss";
 import { join } from "node:path";
 import type { MemoryIndex } from "./memory-index.js";
 import { SqliteMemoryIndex, memoryIndexNamespace } from "./sqlite-memory-index.js";
 import { getAgenticMemoryDir } from "./env.js";
 import { resolveEmbeddingEndpoint, fetchOpenAiCompatibleEmbedding } from "../services/openai-embedding-client.js";
 
-import { buildAgenticMemoryConfig } from "./config.js";
 import { isAgenticMemoryEnabled } from "./env.js";
 import { AgenticMemoryIngestService } from "./ingest.js";
 import { AgenticMemoryRetrievalService } from "./retrieval.js";
@@ -34,23 +32,34 @@ export function getAgenticMemoryRuntime(): AgenticMemoryRuntime | null {
     return null;
   }
 
-  const provider = process.env.AGENT_MEMORY_INDEX_PROVIDER?.trim() || "mem0";
-  if (provider !== "mem0" && provider !== "sqlite") throw new Error(`Unknown memory index provider: ${provider}`);
-  const config = provider === "mem0" ? buildAgenticMemoryConfig() : null;
-  if (provider === "mem0" && !config) {
-    console.warn("[agentic-memory] disabled: OPENAI_API_KEY required for Mem0 OSS");
-    singleton = null;
-    return null;
+  // 2026-12-23：默认索引从 Mem0 OSS 切到内置 SQLite 索引（Mem0 已下线，不再实例化/拉取）。
+  // 唯一权威源是 memory-primary 主库；这里只是旧读路径兼容的轻量索引用。
+  const requested = process.env.AGENT_MEMORY_INDEX_PROVIDER?.trim();
+  if (requested === "mem0") {
+    console.warn("[agentic-memory] AGENT_MEMORY_INDEX_PROVIDER=mem0 已下线（2026-12-23），自动改用内置 sqlite 索引 + memory-primary 主库");
+  } else if (requested && requested !== "sqlite") {
+    console.warn(`[agentic-memory] 未知 AGENT_MEMORY_INDEX_PROVIDER=${requested}，使用内置 sqlite 索引`);
   }
 
   try {
-    const endpoint = provider === "sqlite" ? resolveEmbeddingEndpoint() : null;
+    const endpoint = resolveEmbeddingEndpoint();
     const namespace = memoryIndexNamespace(endpoint, process.env.AGENT_MEMORY_EMBEDDING_REVISION ?? "1");
-    const memory: MemoryIndex = provider === "sqlite"
-      ? new SqliteMemoryIndex(join(getAgenticMemoryDir(), "native-index.db"), namespace,
-        endpoint ? async (text) => (await fetchOpenAiCompatibleEmbedding({ input: text, baseUrl: endpoint.baseUrl,
-          model: endpoint.model, apiKey: endpoint.apiKey, timeoutMs: 3000 })).vector : undefined)
-      : new Memory(config!);
+    const memory: MemoryIndex = new SqliteMemoryIndex(
+      join(getAgenticMemoryDir(), "native-index.db"),
+      namespace,
+      endpoint
+        ? async (text) =>
+            (
+              await fetchOpenAiCompatibleEmbedding({
+                input: text,
+                baseUrl: endpoint.baseUrl,
+                model: endpoint.model,
+                apiKey: endpoint.apiKey,
+                timeoutMs: 3000,
+              })
+            ).vector
+        : undefined,
+    );
 
     // 召回强化侧表（SQLite）：初始化失败仅降级（TTL 回退纯时间判据），不阻塞 runtime
     let reinforcement: MemoryReinforcementStore | null = null;
@@ -67,9 +76,8 @@ export function getAgenticMemoryRuntime(): AgenticMemoryRuntime | null {
     configureMemoryReinforcement(reinforcement);
 
     const lifecycle = new AgenticMemoryLifecycleService(memory, reinforcement);
-    // The native adapter is a projection: graph/lifecycle operations own its
-    // deletion. Do not start another independent TTL/LLM-dedup policy for it.
-    if (provider === "mem0") lifecycle.start();
+    // 内置 SQLite 索引只是读侧投影：TTL/归档/配额由 memory-primary 生命周期统一负责，
+    // 不再启动第二套独立的 Mem0 TTL/去重策略。
 
     singleton = {
       memory,
@@ -78,7 +86,7 @@ export function getAgenticMemoryRuntime(): AgenticMemoryRuntime | null {
       lifecycle,
       compressor: new AgenticMemoryRecallCompressor(),
     };
-    console.info(`[agentic-memory] ${provider} index ready (application-owned extraction and authority)`);
+    console.info("[agentic-memory] sqlite index ready (mem0 retired; authority = memory-primary)");
     return singleton;
   } catch (e) {
     console.warn(
@@ -122,6 +130,8 @@ export interface AgenticMemoryComponents {
   fts: import("./fts-store.js").AgenticMemoryFtsStore | null;
   /** 用户生活模型（实体/关系/图式/信念）——第 ④ 层建模，purge 级联与 prompt 注入消费 */
   lifeModel: import("./life-model-store.js").LifeModelStore | null;
+  /** 独立事实主库（memory-primary，2026-12-23）：唯一权威源，L0 证据 / L1 事实 / L2 情景 / L3 关系 */
+  primary: import("../memory-primary/index.js").MemoryPrimaryService | null;
 }
 
 const components: AgenticMemoryComponents = {
@@ -132,6 +142,7 @@ const components: AgenticMemoryComponents = {
   factStore: null,
   fts: null,
   lifeModel: null,
+  primary: null,
 };
 
 export function registerMemoryComponents(part: Partial<AgenticMemoryComponents>): void {

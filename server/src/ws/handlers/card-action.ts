@@ -749,7 +749,14 @@ export async function handleCardActionEvent(
           if (await sendLoginCard("shopping.place.start", true)) return true;
         }
         const card = result.ok
-          ? buildToolCard("shopping.order.place", result as unknown as Record<string, unknown>)
+          ? buildToolCard("shopping.order.place", {
+              ...(result as unknown as Record<string, unknown>),
+              // 商品摘要从商品页透传过来（图/店铺），确认卡与后续汇总卡复用；不编。
+              ...(str(data.image) ? { itemImage: str(data.image) } : {}),
+              ...(str((result as { itemTitle?: unknown }).itemTitle) === "" && str(data.title)
+                ? { itemTitle: str(data.title) }
+                : {}),
+            })
           : null;
         if (!card) {
           // 只透传 placeOrder 的真实错误，不写死「没走到结算页」这类警示文案
@@ -771,6 +778,30 @@ export async function handleCardActionEvent(
         const rawSpecs = (specResult as { specs?: unknown }).specs;
         const specs = Array.isArray(rawSpecs) ? (rawSpecs as Array<Record<string, unknown>>) : [];
         if (specResult.ok && specs.length > 0) {
+          // 商品页（V5）：把候选卡带过来的商品上下文（图/价/店铺/四平台报价）原样
+          // 回显；「哪里买」只摆真实有价的报价，不编。
+          const productTitle =
+            str((specResult as { itemTitle?: unknown }).itemTitle) ||
+            str(data.title) ||
+            "选规格";
+          const ctxImage = str(data.image);
+          const ctxPrice = num(data.price);
+          const ctxShop = str(data.shop);
+          const ctxLabel = str(data.platformLabel) || platformLabel;
+          const ctxUrl = str(data.url) || item;
+          const ctxClock = str(data.fetchedAtLabel);
+          const sellers = (Array.isArray(data.offers) ? data.offers : [])
+            .map((o) => (o ?? {}) as Record<string, unknown>)
+            .filter((o) => num(o.price) != null && str(o.platform))
+            .slice(0, 6)
+            .map((o) => ({
+              platform: str(o.platform),
+              platformLabel: str(o.platformLabel) || str(o.platform),
+              ...(str(o.shop) ? { shop: str(o.shop) } : {}),
+              price: num(o.price),
+              ...(str(o.url) ? { url: str(o.url) } : {}),
+              orderable: o.orderable !== false,
+            }));
           send({
             ok: true,
             card: {
@@ -781,18 +812,34 @@ export async function handleCardActionEvent(
               extra: {
                 shopping: {
                   stage: "spec",
-                  title:
-                    str((specResult as { itemTitle?: unknown }).itemTitle) ||
-                    str(data.title) ||
-                    "选规格",
+                  title: productTitle,
                   subtitle: "选好组合，去结算",
                   specs,
+                  ...(ctxImage ? { image: ctxImage } : {}),
+                  ...(ctxPrice != null ? { price: ctxPrice } : {}),
+                  ...(ctxShop ? { shop: ctxShop } : {}),
+                  platformLabel: ctxLabel,
+                  ...(ctxImage ? { image: ctxImage } : {}),
+                  ...(ctxPrice != null ? { price: ctxPrice } : {}),
+                  ...(ctxShop ? { shop: ctxShop } : {}),
+                  ...(ctxClock ? { fetchedAtLabel: ctxClock } : {}),
+                  ...(sellers.length > 0 ? { sellers } : {}),
                   note: "无货的组合已标灰 · 最终金额以结算页为准",
                   primaryLabel: "就这个，去结算",
                   secondaryLabel: "先不买",
                   primaryAction: "shopping.place.start",
                   secondaryAction: "local.dismiss",
-                  actions: { platform, item, quantity },
+                  actions: {
+                    platform,
+                    item,
+                    quantity,
+                    url: ctxUrl,
+                    title: productTitle,
+                    platformLabel: ctxLabel,
+                    ...(ctxImage ? { image: ctxImage } : {}),
+                    ...(ctxPrice != null ? { price: ctxPrice } : {}),
+                    ...(ctxShop ? { shop: ctxShop } : {}),
+                  },
                 },
               },
             },
@@ -1383,20 +1430,97 @@ export async function handleCardActionEvent(
       }
 
       // 阶段二：确认提交（带阶段一 token）。
+      // 异步两段（Grok Bot 视频同流程）：点确认后先把卡换成「正在下单」进度行，
+      // 真实提交结果回来后再换卡——成功出「下单汇总卡」，失败如实报错。
       case "shopping.place.confirm": {
         const token = str(data.confirmationToken);
         if (!platform || !token) {
           send({ ok: false, error: "确认凭据已失效，请重新选择商品" });
           return true;
         }
+        const ctxTitle = str(data.title);
+        const ctxImage = str(data.image);
+        // ① 立即回「正在下单」中间卡（不等平台提交，用户马上有反馈）
+        send({
+          ok: true,
+          card: {
+            title: "正在下单",
+            items: [],
+            cardType: "shopping_order",
+            extra: {
+              shopping: {
+                stage: "buying",
+                text: ctxTitle ? `正在下单 · ${ctxTitle.slice(0, 24)}` : "正在下单…",
+              },
+            },
+          },
+        });
+        // ② 真实提交（阶段二：带 confirmationToken）
         const result = await shoppingService.placeOrder(toolContext, platform, item, quantity, true, token);
-        const card = buildToolCard("shopping.order.place", result as unknown as Record<string, unknown>);
-        if (!card) {
-          // 不再兜底写死警示文案（2026-11-06 用户定稿：服务端不编话，由真实错误如实透出）
-          send({ ok: false, error: str((result as { error?: unknown }).error) });
+        if (!result.ok) {
+          send({ ok: false, error: str((result as { error?: unknown }).error) || "提交订单失败" });
           return true;
         }
-        send({ ok: true, card });
+        const res = result as unknown as Record<string, unknown>;
+        const total = num(res.totalPrice);
+        const unit = num(res.unitPrice);
+        const qty = num(res.quantity) ?? quantity;
+        const title = str(res.itemTitle) || ctxTitle || "订单";
+        const orderNo = str(res.orderId);
+        const fmtMoney = (n: number): string =>
+          Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+        const summaryLines: Array<{ label: string; value: string; muted?: boolean }> = [];
+        if (unit != null) summaryLines.push({ label: `${qty} 件`, value: `¥${fmtMoney(unit)}` });
+        else if (total != null) summaryLines.push({ label: `${qty} 件`, value: `¥${fmtMoney(total)}` });
+        if (unit != null && total != null) {
+          // 差额只做真实减法：正数 = 运费等加项，负数 = 优惠等减项，不编名目。
+          const diff = Math.round((total - unit * qty) * 100) / 100;
+          if (diff > 0.005) summaryLines.push({ label: "运费等", value: `+¥${fmtMoney(diff)}`, muted: true });
+          else if (diff < -0.005) summaryLines.push({ label: "优惠等", value: `-¥${fmtMoney(-diff)}`, muted: true });
+        }
+        const platformDomains: Record<string, string> = {
+          jd: "jd.com",
+          taobao: "taobao.com",
+          tmall: "tmall.com",
+          pdd: "pinduoduo.com",
+          suning: "suning.com",
+          douyin: "douyin.com",
+          meituan: "meituan.com",
+          damai: "damai.cn",
+          maoyan: "maoyan.com",
+          smzdm: "smzdm.com",
+        };
+        const labelNow =
+          (BROWSER_SESSION_SITES as Record<string, { label?: string } | undefined>)[platform]?.label ??
+          platform;
+        const storeName = labelNow || platformLabel || "订单";
+        const totalText = total != null ? `¥${fmtMoney(total)}` : "—";
+        send({
+          ok: true,
+          card: {
+            title: "下单结果",
+            items: [
+              { type: "check", text: title },
+              ...(total != null ? [{ type: "num" as const, text: `合计 ${totalText}` }] : []),
+            ],
+            footer: `订单已提交、待支付${orderNo ? ` · 订单号 ${orderNo}` : ""} · 请在${storeName} App 内完成支付`,
+            cardType: "shopping_order",
+            extra: {
+              shopping: {
+                stage: "order",
+                storeName,
+                storeInitial: storeName.slice(0, 1),
+                ...(platformDomains[platform] ? { storeDomain: platformDomains[platform] } : {}),
+                ...(ctxImage ? { image: ctxImage } : {}),
+                title,
+                lines: summaryLines,
+                total: totalText,
+                ...(orderNo ? { orderNo } : {}),
+                note: `订单已提交、待支付${orderNo ? ` · 订单号 ${orderNo}` : ""} · 请在${storeName} App 内完成支付`,
+              },
+            },
+          },
+        });
         return true;
       }
 

@@ -195,3 +195,25 @@ test("对照：只说时间没给时长的睡觉提醒也不该被当成每天",
   assert.equal(parsed.matched, true);
   if (parsed.matched) assert.equal(parsed.draft.recurrence, "none");
 });
+
+test("夜间「12点叫我睡觉」= 午夜 0 点，不是次日中午 12 点", () => {
+  const at2340 = new Date("2026-12-22T15:40:00.000Z"); // 12-22 23:40 北京时间
+  assertLocalIso(
+    parseScheduleTimeFromPrompt("12点叫我睡觉", "Asia/Shanghai", at2340),
+    "2026-12-22T16:00:00.000Z",
+    "23:40 说 12点叫我睡觉 → 20 分钟后（12-23 00:00）",
+  );
+  assertLocalIso(
+    parseScheduleTimeFromPrompt("晚上12点提醒我交作业", "Asia/Shanghai", at2340),
+    "2026-12-22T16:00:00.000Z",
+    "晚上12点 → 午夜 0 点",
+  );
+});
+
+test("白天「12点叫我睡觉」仍按中午 12 点解释（没有夜间语境不抢跑）", () => {
+  assertLocalIso(
+    parseScheduleTimeFromPrompt("12点叫我午睡", "Asia/Shanghai", AT_09),
+    "2026-10-13T04:00:00.000Z",
+    "09:00 说 12点午睡 → 当天 12:00",
+  );
+});

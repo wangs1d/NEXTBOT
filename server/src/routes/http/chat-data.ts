@@ -50,16 +50,26 @@ export function selectHistoryGroups<T>(
   const { afterSeq, limit } = opts;
   void opts.sinceMs;
   if (afterSeq !== null) {
-    // 只取序号大于游标的轮次（没有序号的旧行只在全量时下发）
+    // 从头扫（afterSeq=0）时把「无到达序号」的存量轮次一并纳入（2026-12-21）：
+    // 序号机制 2026-12-13 才上线，之前的行没有 seq，纯 `seq > afterSeq` 会把
+    // 它们永久跳过——线上主账号 722 轮里有 572 轮属于这一类（79%），只有恰好
+    // 落在最近 200 条窗口里的那几轮能拿到，其余重启/换设备后再也拉不回。
+    // 冷启动全量对账走的就是 afterSeq=0，所以「写入了就必须能拉回」在这里兜底：
+    // 存量轮次不占 limit 配额，一次对账全量补齐（它们只在这第一次生效，游标
+    // 推进后不会再重复下发）。
+    const legacy = afterSeq === 0 ? groups.filter((group) => group.seq == null) : [];
+    // 只取序号大于游标的轮次
     const rest = groups.filter((group) => group.seq != null && group.seq > afterSeq);
-    const selected: Array<{ seq: number | null; items: T[] }> = [];
-    let count = 0;
+    const selected: Array<{ seq: number | null; items: T[] }> = [...legacy];
+    let count = legacy.reduce((sum, group) => sum + group.items.length, 0);
     for (const group of rest) {
-      if (count + group.items.length > limit && selected.length > 0) break;
+      // 至少纳入一个带序号的轮次，保证 nextAfterSeq 一定能推进（否则
+      // 存量轮次挤满配额时游标停在 0，客户端会原地重拉同一页）。
+      if (count + group.items.length > limit && selected.length > legacy.length) break;
       selected.push(group);
       count += group.items.length;
     }
-    return { selected, hasMore: selected.length < rest.length };
+    return { selected, hasMore: selected.length < legacy.length + rest.length };
   }
   let count = 0;
   let start = groups.length;
@@ -69,7 +79,92 @@ export function selectHistoryGroups<T>(
     start = i;
     count += size;
   }
-  return { selected: groups.slice(start), hasMore: false };
+  // 全量只回最近一段，start>0 说明还有更早的历史——客户端据此转向
+  // afterSeq=0 从头扫（2026-12-21）。此前恒为 false，客户端无从得知
+  // 「窗口外还有」，只能靠「本页装满脸 200 条」猜，短历史账号永远不补。
+  return { selected: groups.slice(start), hasMore: start > 0 };
+}
+
+/** 更早一页的边界游标（2026-12-21，对齐主流 IM 的「上滑加载历史」）。 */
+export type HistoryOlderCursor = { order: number; seq: number; index: number };
+
+/** 轮次组的排序键：行 order 优先，旧行退回 ts。 */
+function groupSortKey<T>(group: { key?: number; items: T[] }): number {
+  return typeof group.key === "number" ? group.key : 0;
+}
+
+/**
+ * 取「比游标更早」的一页（2026-12-21，对齐主流 IM 的历史分页）。
+ *
+ * 主流做法：首次只给固定条数的最近消息，用户上滑再按游标向前翻页——
+ * 不在登录时把整段历史一次性拉回（那是导出，不是聊天）。游标必须是
+ * **键值（keyset）** 而不是 offset：新消息只追加在尾部，翻旧页期间不断
+ * 有新消息落库也不会让已翻过的页错位。
+ *
+ * 游标 = 上一页最老一组的 (key, seq, index)：
+ * - index 是同口径列表里的下标，命中即 O(1)，且能区分 key/seq 完全相同的
+ *   旧行（存量无 order 行可能同 ts）；
+ * - WAL 被裁剪/重置导致下标漂移时退回按 (key, seq) 定位，宁可多回一条
+ *   （客户端按 messageId 幂等去重）也不跳过。
+ *
+ * `cursor === null` 表示「最近一页」（首屏）。
+ */
+export function selectOlderHistoryPage<T>(
+  groups: Array<{ seq: number | null; items: T[]; key?: number }>,
+  cursor: HistoryOlderCursor | null,
+  limit: number,
+): {
+  selected: Array<{ seq: number | null; items: T[]; key?: number }>;
+  hasMoreOlder: boolean;
+  oldestCursor: HistoryOlderCursor | null;
+} {
+  // 空组（入口行写了但还没回填内容）不占分页位置，否则会出现「翻一页全空」。
+  const page = groups.filter((group) => group.items.length > 0);
+  let end = page.length;
+  if (cursor) {
+    const at = cursor.index;
+    const indexed =
+      Number.isInteger(at) && at >= 0 && at < page.length &&
+      groupSortKey(page[at]!) === cursor.order &&
+      (page[at]!.seq ?? 0) === cursor.seq;
+    if (indexed) {
+      end = at;
+    } else {
+      // 游标键失效：找第一个「不早于游标」的组，它之前的就是更早的一页。
+      const found = page.findIndex(
+        (group) =>
+          groupSortKey(group) > cursor.order ||
+          (groupSortKey(group) === cursor.order && (group.seq ?? 0) >= cursor.seq),
+      );
+      if (found >= 0) {
+        end = found;
+      } else {
+        // 没找到「不早于游标」的组，只有两种可能：
+        // - 游标比最老一组还老（本地缓存比服务端保留期更久）→ 没有更早的了，
+        //   必须回空页 + hasMoreOlder=false；退回去把最新一页当「更早」发会让
+        //   客户端原地打转；
+        // - 游标比最新一组还新（陈旧游标，服务端数据被重置过）→ 全部组都算更早，
+        //   按最新一页返回，让客户端从那里继续往前翻。
+        const oldestKey = page.length > 0 ? groupSortKey(page[0]!) : 0;
+        end = page.length === 0 || cursor.order < oldestKey ? 0 : page.length;
+      }
+    }
+  }
+  let count = 0;
+  let start = end;
+  for (let i = end - 1; i >= 0; i--) {
+    const size = page[i]!.items.length;
+    // 至少给一组，避免单组超过 limit 时永远空页（死循环）。
+    if (count + size > limit && start < end) break;
+    start = i;
+    count += size;
+  }
+  const selected = page.slice(start, end);
+  const oldestCursor =
+    selected.length > 0
+      ? { order: groupSortKey(page[start]!), seq: page[start]!.seq ?? 0, index: start }
+      : null;
+  return { selected, hasMoreOlder: start > 0, oldestCursor };
 }
 
 /**
@@ -311,7 +406,7 @@ export function registerChatDataRoutes(
    *   换设备/清数据后也能回全量。客户端按 clientMessageId + 用户原文锚去重，
    *   与线程口径的回填走同一套合并逻辑。
    */
-  app.get<{ Querystring: { userId?: string; sessionId?: string; limit?: string; full?: string; since?: string; afterSeq?: string } }>(
+  app.get<{ Querystring: { userId?: string; sessionId?: string; limit?: string; full?: string; since?: string; afterSeq?: string; beforeOrder?: string; beforeSeq?: string; beforeIndex?: string } }>(
     "/api/chat-data/history",
     async (request, reply) => {
       const query = request.query ?? {};
@@ -320,7 +415,7 @@ export function registerChatDataRoutes(
       const actorId = requireActor(request, reply, { mode: "device" });
       if (!actorId) return;
       // 回放上限 200 条（2026-11-22 恢复）：全量文本历史保留在手机/电脑本地，
-      // 服务端只回放最近 200 条（约 100 轮）+ WAL 90 天，控制 ECS 内存与读盘。
+      // 服务端只回放最近 200 条（约 100 轮）+ WAL 30 天，控制 ECS 内存与读盘。
       // 换设备时云端只回填最近一段，更早历史仍在本机本地库。
       const limitRaw = Number.parseInt(query.limit ?? "", 10);
       const limit =
@@ -357,6 +452,26 @@ export function registerChatDataRoutes(
         return reply.code(403).send({ ok: false, message: "unknown session" });
       }
       const isMainThread = threadKey === primaryThread;
+      // 上滑加载更早（2026-12-21，对齐主流 IM 的历史分页）：before* 是上一页
+      // 最老一组的游标。带它就只回「这段之前」的固定条数；不带则是首屏
+      // （最近一页）或 afterSeq 增量。
+      const beforeOrderRaw = Number.parseInt(query.beforeOrder ?? "", 10);
+      const beforeSeqRaw = Number.parseInt(query.beforeSeq ?? "", 10);
+      const beforeIndexRaw = Number.parseInt(query.beforeIndex ?? "", 10);
+      const olderCursor: HistoryOlderCursor | null =
+        Number.isFinite(beforeOrderRaw) && beforeOrderRaw > 0
+          ? {
+              order: beforeOrderRaw,
+              seq:
+                Number.isFinite(beforeSeqRaw) && beforeSeqRaw > 0
+                  ? beforeSeqRaw
+                  : 0,
+              index:
+                Number.isFinite(beforeIndexRaw) && beforeIndexRaw >= 0
+                  ? beforeIndexRaw
+                  : -1,
+            }
+          : null;
 
       // 所有线程统一走 WAL：主对话 full=1 全量回放；旁聊/笔记等显式线程一律
       // 按线程键读取（旧客户端不带 full 也读 WAL）。WAL 无记录时才回退线程存储
@@ -377,14 +492,20 @@ export function registerChatDataRoutes(
         type HistoryItem = ThreadHistoryItem;
         // 一轮的全部气泡为一组：截断只按整轮截，游标只推进到「整轮都已回传」的序号，
         // 绝不会把只回传了一半的轮次标成已同步。
-        const groups: Array<{ seq: number | null; items: HistoryItem[] }> = [];
+        //
+        // 过滤（增量/旧 since 语义）放在组外做（2026-12-21）：分页需要「全部轮次」
+        // 作为键值游标的坐标系，增量只是取其一个子集，两套选择器共用同一份组。
+        const groups: Array<{
+          seq: number | null;
+          items: HistoryItem[];
+          key: number;
+          ts: number | null;
+        }> = [];
         for (const turn of turns) {
           // 同步序号 = max(到达序号, 回填版本序号)：入口行先落、收尾回填后
           // seq 不变但 updatedSeq 推进——只按 seq 过滤会把「先拉到入口行、
           // 游标已推过、之后才补全的回复」永久跳过（回复被吞）。
           const syncSeq = Math.max(turn.seq ?? 0, turn.updatedSeq ?? 0);
-          if (afterSeq !== null && (syncSeq <= 0 || syncSeq <= afterSeq)) continue;
-          if (afterSeq === null && sinceMs !== null && (turn.ts ?? 0) <= sinceMs) continue;
           const items: HistoryItem[] = [];
           // 用户轮只要“有文字或有图”就必须下发：纯图轮（文字被视觉管线
           // 置空）只靠 userImageUrls 承载内容，按文字判空会把整条用户
@@ -425,11 +546,13 @@ export function registerChatDataRoutes(
           if (hasAssistantPayload) {
             const assistantItem: HistoryItem = {
               role: "assistant",
-              text: hasVoiceMedia
-                ? ""
-                : turn.assistantText
-                  ? capAssistantTextForHistory(turn.assistantText)
-                  : "",
+              // 语音条轮的正文（2026-12-21 根修）：写入侧语音行 assistantText
+              // 恒为空（内容在 voiceMessage 里），所以保留正文不会与语音转写
+              // 重复；但同轮真有正文时必须保留——此前 hasVoiceMedia 一律置空
+              // 会把「先语音、后文字」那轮的文字说明整段吞掉。
+              text: turn.assistantText
+                ? capAssistantTextForHistory(turn.assistantText)
+                : "",
               // 同轮 user/assistant 共享同一 ts（同一毫秒）会让客户端渲染层
               // 的不稳定排序随机翻序（回复冒到提问上面）——assistant 恒 +1ms
               // 保证「问在上、答在下」的次序在一切排序下确定（2026-10-16）；
@@ -496,28 +619,81 @@ export function registerChatDataRoutes(
             }
             items.push(assistantItem);
           }
-          groups.push({ seq: syncSeq > 0 ? syncSeq : null, items });
+          groups.push({
+            seq: syncSeq > 0 ? syncSeq : null,
+            items,
+            // 统一时间线键：行 order 优先，旧行退回 ts（与客户端同一比较口径）。
+            key: turn.order ?? turn.ts ?? 0,
+            ts: turn.ts,
+          });
         }
-        // 增量按同步序号升序处理：补全过的旧轮次会带着更大的 updatedSeq
-        // 跳回队尾，排好序才能保证游标推进是「前缀完整」的（不漏、不双拉）。
-        if (afterSeq !== null) {
-          groups.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+        // 请求分三类（2026-12-21，对齐主流 IM）：
+        // 1) 上滑加载更早：带 before* 游标 → 取「游标之前」的固定条数；
+        // 2) 前进增量：afterSeq → 只取序号大于游标的整轮，客户端连续追平；
+        // 3) 首屏：都不带 → 只取最近一页（客户端上滑再翻）。
+        let selected: Array<{ seq: number | null; items: HistoryItem[]; key?: number }>;
+        let hasMore = false;
+        let hasMoreOlder = false;
+        let oldestCursor: HistoryOlderCursor | null = null;
+        if (olderCursor) {
+          const page = selectOlderHistoryPage(groups, olderCursor, limit);
+          selected = page.selected;
+          hasMoreOlder = page.hasMoreOlder;
+          oldestCursor = page.oldestCursor;
+        } else if (afterSeq !== null) {
+          // 增量过滤：无到达序号的存量行只在 afterSeq=0「从头对账」时放行
+          // （序号机制 2026-12-13 才上线，否则 79% 的旧轮次永远拉不回）；
+          // 游标一旦推进就不再重复下发。
+          const filtered = groups.filter((group) => {
+            const syncSeq = group.seq ?? 0;
+            if (syncSeq <= 0) return afterSeq === 0;
+            return syncSeq > afterSeq;
+          });
+          // 按同步序号升序：补全过的旧轮次会带更大的 updatedSeq 跳回队尾，
+          // 排好序才能保证游标推进是「前缀完整」的（不漏、不双拉）。
+          filtered.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+          const picked = selectHistoryGroups(filtered, { afterSeq, sinceMs, limit });
+          selected = picked.selected;
+          hasMore = picked.hasMore;
+        } else {
+          // 旧客户端兼容：不带 afterSeq 但带 since 时，仍按内容时间戳裁窗口。
+          const tailGroups =
+            sinceMs !== null
+              ? groups.filter((group) => (group.ts ?? 0) > sinceMs)
+              : groups;
+          const page = selectOlderHistoryPage(tailGroups, null, limit);
+          selected = page.selected;
+          hasMoreOlder = page.hasMoreOlder;
+          oldestCursor = page.oldestCursor;
+          // 旧客户端兼容：全量分支的 hasMore 一直表示「窗口外还有更早历史」，
+          // 沿用同一含义（新客户端只认 hasMoreOlder，不受影响）。
+          hasMore = page.hasMoreOlder;
         }
-        // 整轮截断（见 selectHistoryGroups）：增量从最早的未同步轮次按序取，全量取最近一段
-        const { selected, hasMore } = selectHistoryGroups(groups, { afterSeq, sinceMs, limit });
         const walMessages = selected.flatMap((group) => group.items);
         // 存量线程历史并集（2026-12-14）：升级前的旁聊/笔记轮次只在 chat
         // thread store 里。WAL 有记录后不再整体回退到线程存储，若不并集，
         // 换设备/重装后这条线程就只剩升级后的新消息——旧轮次被静默吞掉。
-        // 只做「全量拉取」并集（增量按序号，旧轮次没有序号）；按用户锚
-        // （clientMessageId / 原文）判断该轮是否已在 WAL 里，避免双份。
+        // 只做「全量拉取」并集（增量按序号，旧轮次没有序号）；afterSeq=0 是从头
+        // 对账，同样要并集，否则旁聊/笔记里升级前的旧轮次永远补不上（2026-12-21）。
         const legacyOnly: ThreadHistoryItem[] = [];
-        if (!isMainThread && afterSeq === null) {
+        // 增量只在 afterSeq=0（从最早一轮追平）或首屏/翻旧页且 WAL 已翻到头时
+        // 才需要并集：旧轮次全部早于 WAL 现存内容，翻到最后一页才能接上。
+        const needLegacyUnion = olderCursor
+          ? !hasMoreOlder
+          : afterSeq === null
+            ? true
+            : afterSeq === 0;
+        if (!isMainThread && needLegacyUnion) {
           const legacyAll = collectThreadStoreHistoryItems(threadKey);
           if (legacyAll.length > 0) {
             const walUserIds = new Set<string>();
             const walUserTexts = new Set<string>();
-            for (const item of walMessages) {
+            // 锚点用「整段 WAL」而不是当前一页：翻旧页时当前页只是其中的一段，
+            // 只按本页判重会把前面几页已经回传过的轮次再并一遍。
+            const anchorItems = olderCursor
+              ? groups.flatMap((group) => group.items)
+              : walMessages;
+            for (const item of anchorItems) {
               if (item.role !== "user") continue;
               if (item.clientMessageId) walUserIds.add(item.clientMessageId);
               const t = item.text.trim();
@@ -554,8 +730,11 @@ export function registerChatDataRoutes(
         // 时间戳游标（旧客户端兼容）：只推进到本次真正回传的最后一条。
         const nextSince =
           messages.length > 0 ? Math.max(...messages.map((m) => m.ts ?? 0)) : sinceMs;
-        // 序号游标：只推进到最后一个整轮回传的序号（未回传任何新轮次时保持原值）。
-        const nextAfterSeq = selected.length > 0 ? (selected[selected.length - 1]!.seq ?? afterSeq) : afterSeq;
+        // 序号游标：只推进到最后一个「带序号且整轮回传」的序号（2026-12-21）。
+        // 存量无序号轮次排在最前，若取 selected 末组会拿到 null/0，游标原地不动
+        // → 客户端重拉同一页。所以从尾部找第一个有 seq 的组。
+        const lastSeqGroup = [...selected].reverse().find((group) => group.seq != null);
+        const nextAfterSeq = lastSeqGroup ? (lastSeqGroup.seq ?? afterSeq) : afterSeq;
         // 最新序号按线程口径：主对话取全账号计数（主动推送等无线程行也算），
         // 独立线程只认该线程自己的行——否则别的线程在写会让本线程的
         // resync 判定永远为 false。
@@ -571,13 +750,23 @@ export function registerChatDataRoutes(
           actorId,
           sessionId: threadKey,
           source: "wal",
-          messages: messages.length > limit ? messages.slice(-limit) : messages,
+          // 不再按 limit 二次截断（2026-12-21）：截断发生在整轮选择之后，会静默
+          // 砍掉头部条目，而 nextAfterSeq 已越过它们 → 被砍的条目永久丢失。
+          // 条数由选择器按整轮控制。
+          messages,
           nextSince,
-          nextAfterSeq,
+          // 翻旧页不回序号游标（2026-12-21）：它只表示「这段之前的历史」，
+          // 与「已同步到哪个序号」是两件事，混用会让前进增量跳过窗口前的轮次。
+          nextAfterSeq: olderCursor ? null : nextAfterSeq,
           latestSeq,
           hasMore,
+          // 上滑加载更早（2026-12-21，对齐主流 IM）：首屏与翻旧页都如实告知
+          // 「前面还有没有」，客户端据此决定是否继续翻；oldestCursor 是下一页的
+          // 键值游标，为 null 表示已经翻到头。
+          hasMoreOlder,
+          oldestCursor,
           // 本地游标已越过服务端最新序号 = 服务端历史被重置，客户端应作废游标全量重拉
-          resync: afterSeq !== null && afterSeq > latestSeq,
+          resync: olderCursor === null && afterSeq !== null && afterSeq > latestSeq,
           // 删除标记随增量下发：别的设备删掉/清空的轮次，本机同步时一并移除
           deletedTurnIds: marks.deletedMessageIds,
           ...(marks.clearedAt > 0 ? { clearedAt: marks.clearedAt } : {}),

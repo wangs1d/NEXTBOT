@@ -11,7 +11,6 @@
  * 所有对外函数都不抛错：sidecar 不可用 = 质量降级，不是故障。
  */
 import { getToolSearchConfig } from "./env.js";
-import { ensureLocalEmbeddingEndpoint, getLocalEmbeddingEndpoint } from "../../agentic-memory/local-embedding/local-embedding-endpoint.js";
 import { ensureLocalRerankerEndpoint, getLocalRerankerEndpoint } from "./local-reranker/local-reranker-endpoint.js";
 import {
   toolSearchMetrics,
@@ -127,40 +126,23 @@ function isTimedOut(error: unknown): boolean {
 }
 
 /**
- * 2026-11-20 根修：此前的 embed 一律打 `cfg.neuralSidecarUrl`（默认 8790 的
- * FastAPI 侧车），但本部署根本没有那个服务——所有神经召回静默降级成纯 BM25
- * （实证：tool-embeddings.json 从未生成、日志只有「embed 调用失败」）。
- * 现改为：进程内 bge 侧车（getLocalEmbeddingEndpoint，OpenAI 兼容 /v1）优先，
- * 它有 512 维中文小模型、云端离线可用；没有才回退旧 URL。
+ * 2026-12-23：本地 bge-small 已下线，embed 统一走远端 BAAI/bge-m3（OpenAI 兼容）。
+ * 这里仅作为 auto 模式下 sidecar 不可用时的远端兜底。
  */
 async function embedTextsOnce(texts: string[], timeoutMs: number): Promise<NeuralEmbedResult | null> {
-  const localTimeout = Math.max(timeoutMs, 2_000);
-  // 侧车未拉起时等它就绪（幂等；bootstrap 早期调用的预热正需要这个）
-  const local = getLocalEmbeddingEndpoint() ?? (await ensureLocalEmbeddingEndpoint());
-  if (local) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(`${local.baseUrl.replace(/\/+$/, "")}/embeddings`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(local.apiKey ? { Authorization: `Bearer ${local.apiKey}` } : {}),
-        },
-        body: JSON.stringify({ model: local.model, input: texts }),
-        signal: AbortSignal.timeout(localTimeout),
-      });
-      if (!res.ok) throw new Error(`local embedding HTTP ${res.status}`);
-      const json = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
-      const vectors = (json.data ?? []).map((d) => d.embedding ?? []).filter((v) => v.length > 0);
-      if (vectors.length !== texts.length) throw new Error(`local embedding 数量不匹配 ${vectors.length}/${texts.length}`);
-      return { model: local.model, dim: vectors[0]?.length ?? 0, vectors };
-    } catch (e) {
-      console.info(`[tool-search:neural] 本地 bge 侧车失败（attempt ${attempt + 1}）：${e instanceof Error ? e.message : String(e)}`);
-      await new Promise((r2) => setTimeout(r2, 800));
-    }
-    }
+  const cfg = getToolSearchConfig();
+  try {
+    const { fetchOpenAiCompatibleEmbeddings } = await import("../../services/openai-embedding-client.js");
+    const out = await fetchOpenAiCompatibleEmbeddings({
+      inputs: texts,
+      model: cfg.embeddingModel,
+      timeoutMs: Math.max(timeoutMs, 3_000),
+    });
+    if (!out || out.vectors.length !== texts.length) return null;
+    return { model: cfg.embeddingModel, dim: out.vectors[0]?.length ?? 0, vectors: out.vectors };
+  } catch {
+    return null;
   }
-  return null;
 }
 async function postJson<T>(
   path: string,
@@ -222,9 +204,9 @@ const SIDECAR_MAX_BATCH = 64;
 export async function neuralEmbedTextsBulk(texts: string[]): Promise<NeuralEmbedResult | null> {
   const cfg = getToolSearchConfig();
   const timeoutMs = cfg.neuralEmbedBulkTimeoutMs;
-  // provider=openai（2026-11-20）：查询与工具向量必须同模型同维度——
-  // 本地 bge(512) 与 SiliconFlow bge-large(1024) 不能互算余弦。走远端缓存通道。
-  if (cfg.embeddingProvider === "openai") {
+  // provider=openai（2026-11-20）：查询与工具向量必须同模型同维度。
+  // 2026-12-23：本地引擎已删除，openai/local 都走远端 bge-m3。
+  if (cfg.embeddingProvider !== "auto") {
     const { fetchOpenAiCompatibleEmbeddings } = await import("../../services/openai-embedding-client.js");
     const out = await guardedCall("embed", () =>
       fetchOpenAiCompatibleEmbeddings({ inputs: texts, model: cfg.embeddingModel, timeoutMs: Math.max(timeoutMs, 3_000) }),
@@ -239,7 +221,6 @@ export async function neuralEmbedTextsBulk(texts: string[]): Promise<NeuralEmbed
   for (let i = 0; i < texts.length; i += 32) {
     const chunk = texts.slice(i, i + 32);
     let part = await guardedCall("embed", () => embedTextsOnce(chunk, timeoutMs));
-    if (!part && cfg.embeddingProvider === "local") return null;
     part ??= await guardedCall("embed", () =>
       postJson<NeuralEmbedResult>("/embed", { texts: chunk }, timeoutMs),
     );
@@ -257,9 +238,9 @@ export async function neuralEmbedTextsBulk(texts: string[]): Promise<NeuralEmbed
 export async function neuralEmbedTexts(texts: string[]): Promise<NeuralEmbedResult | null> {
   const cfg = getToolSearchConfig();
   const timeoutMs = cfg.neuralEmbedTimeoutMs;
-  // provider=openai（2026-11-20）：查询与工具向量必须同模型同维度——
-  // 本地 bge(512) 与 SiliconFlow bge-large(1024) 不能互算余弦。走远端缓存通道。
-  if (cfg.embeddingProvider === "openai") {
+  // provider=openai（2026-11-20）：查询与工具向量必须同模型同维度。
+  // 2026-12-23：本地引擎已删除，openai/local 都走远端 bge-m3。
+  if (cfg.embeddingProvider !== "auto") {
     const { fetchOpenAiCompatibleEmbeddings } = await import("../../services/openai-embedding-client.js");
     const out = await guardedCall("embed", () =>
       fetchOpenAiCompatibleEmbeddings({ inputs: texts, model: cfg.embeddingModel, timeoutMs: Math.max(timeoutMs, 3_000) }),
@@ -274,7 +255,6 @@ export async function neuralEmbedTexts(texts: string[]): Promise<NeuralEmbedResu
   for (let i = 0; i < texts.length; i += SIDECAR_MAX_BATCH) {
     const chunk = texts.slice(i, i + SIDECAR_MAX_BATCH);
     let part = await guardedCall("embed", () => embedTextsOnce(chunk, timeoutMs));
-    if (!part && cfg.embeddingProvider === "local") return null;
     part ??= await guardedCall("embed", () =>
       postJson<NeuralEmbedResult>("/embed", { texts: chunk }, timeoutMs),
     );
@@ -341,26 +321,9 @@ export async function neuralRerank(
 export async function probeNeuralSidecar(timeoutMs = 750): Promise<boolean> {
   const cfg = getToolSearchConfig();
   if (cfg.embeddingProvider === "local" && cfg.neuralEmbedEnabled === "off") return false;
-  if (cfg.embeddingProvider !== "openai" && cfg.neuralEmbedEnabled !== "off") {
-    const local = getLocalEmbeddingEndpoint() ?? (await ensureLocalEmbeddingEndpoint());
-    if (local) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        try {
-          const res = await fetch(`${local.baseUrl}/health`, {
-            signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { ok?: boolean };
-            if (data.ok) return true;
-          }
-        } catch {
-          // 模型仍在装载，继续等到本次探测预算耗尽
-        }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))));
-      }
-    }
-    if (cfg.embeddingProvider === "local") return false;
+  if (cfg.embeddingProvider === "local") {
+    const { resolveEmbeddingEndpoint } = await import("../../services/openai-embedding-client.js");
+    return Boolean(resolveEmbeddingEndpoint());
   }
 
   try {

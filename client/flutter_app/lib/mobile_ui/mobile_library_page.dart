@@ -3,6 +3,7 @@ import "dart:convert";
 import "dart:io" show File;
 import "dart:typed_data";
 
+import "package:flutter/foundation.dart" show SynchronousFuture;
 import "package:flutter/material.dart";
 import "package:http/http.dart" as http;
 import "package:permission_handler/permission_handler.dart"
@@ -18,7 +19,8 @@ import "../features/chat/media_archive.dart";
 import "../features/chat/media_disk_cache.dart";
 import "../features/chat/travel_plan_mobile_page.dart";
 import "../features/chat/travel_plan_models.dart";
-import "../features/gallery/album_page.dart" show showAlbumViewer;
+import "../features/gallery/album_page.dart"
+    show showAlbumViewer, formatVideoDuration;
 import "../features/gallery/album_sources.dart";
 import "../features/gallery/device_album_cache.dart";
 import "mobile_page_cache.dart";
@@ -33,8 +35,9 @@ import "startup_media_prefetch.dart";
 ///   计数按资料条目数统计，与卡面「N 张图片」口径一致；「图库」与「图片」互斥：
 ///   手机端「图库」= 手机原生相册（经 albumSources / DeviceAlbumCache 统一接口，
 ///   与主界面「+」附件面板同一套相册权限与缓存；桌面端回退到服务端保存的用户
-///   照片），「图片」= 搜到 / 转存 / AI 生成等保存下来的图片）；图库/图片分类走懒构建
-///   SliverGrid + 缩略图磁盘 / 解码预热（2026-12-20 流畅度）；
+///   照片），「图片」= 搜到 / 转存 / AI 生成等保存下来的图片）；
+///   「图库」首页按主流相册分大类（全部 / 图片 / 视频 / 截图），点进某类再看按
+///   日期分段的 3 列网格；图片分类走懒构建 SliverGrid + 缩略图磁盘 / 解码预热；
 /// - 全部：按「今天 / 本周 / 更早」时间流混排四类资料，每类一步直达：
 ///   行程 = 封面大卡（看行程）；图片 = 相册卡（点缩略图直接全屏、点底栏进图集）；
 ///   文件 = 后缀字标行卡（打开）；笔记 = 便签卡（正文预览，点开看全文）；
@@ -104,25 +107,26 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
   // ── 图库（手机原生相册）：经 albumSources 统一接口 + DeviceAlbumCache 接入 ──
   // 与主界面「+」附件面板同一套权限入口（DeviceAlbumCache.ensureAccess）与
   // 同一份相册缓存（预热过的首屏/缩略图直接复用，不重复走平台通道）。
-  static const int _devicePageSize = 60;
+  // 2026-12-21 改版：首页只列大类卡片（全部 / 图片 / 视频 / 截图），
+  // 点进某一类再看按日期分段的 3 列网格（主流相册结构）。
   final List<AlbumItem> _deviceItems = <AlbumItem>[];
-  final Set<String> _deviceThumbRequested = <String>{};
+  final Map<String, Future<Uint8List?>> _deviceThumbFutures =
+      <String, Future<Uint8List?>>{};
   bool _deviceLoading = false;
-  bool _deviceLoadingMore = false;
   bool _deviceDenied = false;
   bool _deviceFailed = false;
   bool _deviceInitialized = false;
 
-  /// 「图库」加载流程（缓存铺屏 → 统一授权 → 枚举首屏）是否正在执行。
+  /// 当前钻入的大类；null = 图库大类总览。
+  GalleryMediaCategory? _deviceCategory;
+
+  /// 「图库」加载流程（授权 → 枚举全部图片+视频元数据）是否正在执行。
   /// 独立于 UI 的 [_deviceLoading]：chips 点击会预置 loading 态（避免先闪
   /// 一下「相册里还没有照片」），若拿 [_deviceLoading] 当重入锁，
   /// postFrame 触发的 [_ensureDeviceGallery] 就会被自己刚设置的 loading
   /// 挡在门外不执行，图库永远停留在转圈（2026-12-21 修复：授权后照片
   /// 加载不出来的根因）。
   bool _deviceEnsureInFlight = false;
-
-  bool _deviceThumbRefreshScheduled = false;
-  String? _deviceNextToken;
 
   /// 手机端返回 `DeviceAlbumSource`（统一相册来源注册表条目）；桌面端/测试
   /// 环境没有 photo_manager，返回 null → 「图库」回退到服务端保存的用户照片。
@@ -140,7 +144,6 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
   void initState() {
     super.initState();
     _search.addListener(() => setState(() {}));
-    _scroll.addListener(_onScrollForMore);
     unawaited(_load());
   }
 
@@ -160,49 +163,26 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
 
   // ── 图库：手机原生相册（统一 albumSources / DeviceAlbumCache 接口） ──
 
-  void _onScrollForMore() {
-    if (!_deviceGalleryActive || !_scroll.hasClients) return;
-    final double gap = _scroll.position.maxScrollExtent - _scroll.position.pixels;
-    if (gap < 600) unawaited(_loadMoreDeviceGallery());
-  }
-
-  /// 进入「图库」时调用：先同步铺出共享缓存里预热好的首屏（与「+」面板
-  /// 同一份缓存，秒出不等平台通道），再经统一权限入口确认授权并刷新。
+  /// 进入「图库」时调用：先经统一权限入口确认授权，再枚举全部图片+视频
+  /// 元数据（不预热全部缩略图，按可见格子再取）。
   ///
   /// 重入保护用 [_deviceEnsureInFlight]，不能用 [_deviceLoading]：chips 点击
   /// 会先把 loading 置 true（防闪空态），若以它为闸门，本方法会在入口直接
   /// return，授权弹窗与相册枚举都不会发生，网格永远转圈。
   Future<void> _ensureDeviceGallery() async {
     final AlbumSource? source = _deviceAlbumSource;
-    if (source == null || _deviceEnsureInFlight || _deviceLoadingMore) return;
+    if (source == null || _deviceEnsureInFlight) return;
     _deviceEnsureInFlight = true;
     try {
-      if (_deviceItems.isEmpty) {
-        final List<AlbumItem> cached =
-            cachedDeviceAlbumItems(start: 0, end: _devicePageSize);
-        if (cached.isNotEmpty) {
-          if (mounted) {
-            setState(() {
-              _deviceItems.addAll(cached);
-              _deviceNextToken =
-                  cached.length >= _devicePageSize ? "${cached.length}" : null;
-              _deviceInitialized = true;
-              _deviceLoading = false;
-              _deviceDenied = false;
-              _deviceFailed = false;
-            });
-          }
-          _warmDeviceThumbs(cached.take(24));
-        } else if (mounted && !_deviceInitialized) {
-          setState(() {
-            _deviceInitialized = true;
-            _deviceLoading = true;
-            _deviceDenied = false;
-            _deviceFailed = false;
-          });
-        }
+      if (_deviceItems.isEmpty && mounted && !_deviceInitialized) {
+        setState(() {
+          _deviceInitialized = true;
+          _deviceLoading = true;
+          _deviceDenied = false;
+          _deviceFailed = false;
+        });
       }
-      final bool ok = await DeviceAlbumCache.instance.ensureAccess();
+      final bool ok = await source.ensureAccess();
       if (!mounted) return;
       if (!ok) {
         setState(() {
@@ -211,7 +191,7 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
         });
         return;
       }
-      await _reloadDeviceGallery();
+      await _reloadDeviceGallery(force: true);
     } finally {
       _deviceEnsureInFlight = false;
     }
@@ -230,45 +210,30 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
       });
     }
     try {
-      final AlbumSourcePage page = await source.load();
+      final List<AlbumItem> items = await source.loadAll();
       if (!mounted) return;
+      items.sort((AlbumItem a, AlbumItem b) {
+        final DateTime ta = a.takenAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final DateTime tb = b.takenAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+        return tb.compareTo(ta);
+      });
       setState(() {
         _deviceItems
           ..clear()
-          ..addAll(page.items);
-        _deviceNextToken = page.nextPageToken;
+          ..addAll(items);
         _deviceLoading = false;
+        // 当前钻入的大类刷新后为空（例如刚把截图全删了）→ 退回大类总览。
+        if (_deviceCategory != null &&
+            !_deviceItems.any((AlbumItem it) => _deviceCategory!.matches(it))) {
+          _deviceCategory = null;
+        }
       });
-      _warmDeviceThumbs(page.items.take(24));
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _deviceLoading = false;
         _deviceFailed = _deviceItems.isEmpty;
       });
-    }
-  }
-
-  Future<void> _loadMoreDeviceGallery() async {
-    final AlbumSource? source = _deviceAlbumSource;
-    if (source == null ||
-        _deviceLoading ||
-        _deviceLoadingMore ||
-        _deviceNextToken == null) {
-      return;
-    }
-    setState(() => _deviceLoadingMore = true);
-    try {
-      final AlbumSourcePage page =
-          await source.load(pageToken: _deviceNextToken);
-      if (!mounted) return;
-      setState(() {
-        _deviceItems.addAll(page.items);
-        _deviceNextToken = page.nextPageToken;
-        _deviceLoadingMore = false;
-      });
-    } catch (_) {
-      if (mounted) setState(() => _deviceLoadingMore = false);
     }
   }
 
@@ -281,7 +246,7 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
         _deviceLoading = true;
       });
     }
-    final bool ok = await DeviceAlbumCache.instance.ensureAccess();
+    final bool ok = await _deviceAlbumSource?.ensureAccess() ?? false;
     if (!mounted) return;
     if (!ok) {
       setState(() {
@@ -293,50 +258,43 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
     await _reloadDeviceGallery();
   }
 
-  /// 缩略图预热统一走 DeviceAlbumCache（340px 网格尺寸，与相册页/「+」面板
-  /// 共用内存 LRU）；同图只请求一次，回来后合并成一帧刷新。
-  void _warmDeviceThumbs(Iterable<AlbumItem> items) {
-    for (final AlbumItem it in items) {
-      if (DeviceAlbumCache.instance.peek(it.id,
-              size: DeviceAlbumCache.gridThumbSize) !=
-          null) {
-        continue;
-      }
-      if (!_deviceThumbRequested.add(it.id)) continue;
-      it.thumbBytes
-          ?.call()
-          .then<void>((_) => _scheduleDeviceThumbRefresh())
-          .catchError((Object _) {});
-    }
+  /// 取一张设备相册缩略图（340px 网格尺寸，经 DeviceAlbumCache 共享内存 LRU；
+  /// 同图只请求一次，FutureBuilder 在字节回来时自行重建，无需页面级 setState）。
+  Future<Uint8List?>? _deviceThumbFuture(AlbumItem item) {
+    final Uint8List? hit = DeviceAlbumCache.instance
+        .peek(item.id, size: DeviceAlbumCache.gridThumbSize);
+    if (hit != null) return SynchronousFuture<Uint8List?>(hit);
+    final Future<Uint8List?>? cached = _deviceThumbFutures[item.id];
+    if (cached != null) return cached;
+    final Future<Uint8List?> Function()? fetch = item.thumbBytes;
+    if (fetch == null) return null;
+    final Future<Uint8List?> future = fetch();
+    _deviceThumbFutures[item.id] = future;
+    return future;
   }
 
-  void _scheduleDeviceThumbRefresh() {
-    if (_deviceThumbRefreshScheduled || !mounted) return;
-    _deviceThumbRefreshScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _deviceThumbRefreshScheduled = false;
-      if (mounted) setState(() {});
-    });
-  }
-
-  Future<void> _openDevicePhoto(AlbumItem item) async {
+  Future<void> _openDevicePhoto(List<AlbumItem> visible, AlbumItem item) async {
     final AlbumSource? source = _deviceAlbumSource;
-    if (source == null || _deviceItems.isEmpty) return;
-    final int idx =
-        _deviceItems.indexWhere((AlbumItem e) => e.id == item.id);
+    if (source == null || visible.isEmpty) return;
+    final int idx = visible.indexWhere((AlbumItem e) => e.id == item.id);
     if (idx < 0) return;
+    // 查看器内部删除后直接从传入列表移除；这里传当前可见列表（当前大类 /
+    // 搜索结果），左右滑动只在本大类内切换，和主流相册一致。
+    final List<AlbumItem> viewerItems = List<AlbumItem>.of(visible);
     await showAlbumViewer(
       context,
       source: source,
-      // 传真实列表：查看器里删除后同步移出资料库图库网格。
-      items: _deviceItems,
+      items: viewerItems,
       initialIndex: idx,
       onDeleted: (AlbumItem deleted) {
+        viewerItems.removeWhere((AlbumItem e) => e.id == deleted.id);
         if (!mounted) return;
         setState(() {
           _deviceItems.removeWhere((AlbumItem e) => e.id == deleted.id);
-          if (_deviceNextToken != null) {
-            _deviceNextToken = _deviceItems.length.toString();
+          if (_deviceCategory != null &&
+              !_deviceItems
+                  .any((AlbumItem it) => _deviceCategory!.matches(it))) {
+            _deviceCategory = null;
           }
         });
       },
@@ -1123,6 +1081,10 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
               _selecting = false;
               _selectedUrls.clear();
             }
+            if (filter == _LibFilter.gallery) {
+              // 从别的分类切回图库：回到大类总览。
+              _deviceCategory = null;
+            }
             // 切到手机端「图库」：若还没数据，立刻进入加载态（避免先闪一下
             // 「相册里还没有照片」再转圈）。
             if (filter == _LibFilter.gallery &&
@@ -1434,12 +1396,64 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
         ),
       ));
     } else {
+      final GalleryMediaCategory? cat = _deviceCategory;
+      final Iterable<AlbumItem> base =
+          cat == null ? _deviceItems : _deviceItems.where(cat.matches);
       final List<AlbumItem> visible = q.isEmpty
-          ? List<AlbumItem>.of(_deviceItems)
-          : _deviceItems
-              .where((AlbumItem it) => _deviceMatches(it, q))
-              .toList();
-      if (visible.isEmpty) {
+          ? base.toList(growable: false)
+          : base.where((AlbumItem it) => _deviceMatches(it, q)).toList();
+      if (cat == null && q.isEmpty) {
+        // 大类总览（主流相册结构）：全部 / 图片 / 视频 / 截图 四张大卡，
+        // 点进某一类再看按日期分段的网格，不再把每张图直接平铺在最外层。
+        slivers.add(SliverPadding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+          sliver: SliverGrid(
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: 1.0,
+            ),
+            delegate: SliverChildBuilderDelegate(
+              (BuildContext context, int i) {
+                final GalleryMediaCategory c = GalleryMediaCategory.values[i];
+                final List<AlbumItem> list = _deviceItems
+                    .where(c.matches)
+                    .toList(growable: false);
+                return _deviceCategoryCard(
+                  p,
+                  dark,
+                  category: c,
+                  count: list.length,
+                  cover: list.isEmpty ? null : list.first,
+                  onTap: list.isEmpty
+                      ? null
+                      : () {
+                          setState(() => _deviceCategory = c);
+                          if (_scroll.hasClients) _scroll.jumpTo(0);
+                        },
+                );
+              },
+              childCount: GalleryMediaCategory.values.length,
+              addAutomaticKeepAlives: false,
+            ),
+          ),
+        ));
+        slivers.add(SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 18),
+            child: Text(
+              "点分类查看 · 图片、视频、截图分别归档",
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: p.textMuted,
+                fontSize: 11.5,
+                letterSpacing: 0.2,
+              ),
+            ),
+          ),
+        ));
+      } else if (visible.isEmpty) {
         slivers.add(SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 44, 20, 0),
@@ -1471,6 +1485,66 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
           final DateTime tb = b.takenAt ?? DateTime.fromMillisecondsSinceEpoch(0);
           return tb.compareTo(ta);
         });
+        // 分类详情 / 搜索结果标题行：分类详情带「返回图库」与分类名、数量。
+        slivers.add(SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(cat == null ? 22 : 12, 2, 20, 8),
+            child: Row(
+              children: <Widget>[
+                if (cat != null)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      setState(() => _deviceCategory = null);
+                      if (_scroll.hasClients) _scroll.jumpTo(0);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 4, 6, 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(Icons.arrow_back_ios_new_rounded,
+                              size: 13, color: p.textPrimary),
+                          const SizedBox(width: 2),
+                          Text(
+                            "图库",
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                if (cat != null)
+                  Icon(cat.icon, size: 16, color: p.textPrimary),
+                if (cat != null) const SizedBox(width: 5),
+                Text(
+                  cat != null ? cat.label : "搜索结果",
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  cat == GalleryMediaCategory.video
+                      ? "${visible.length} 个视频"
+                      : "${visible.length} 张",
+                  style: TextStyle(
+                    color: p.textMuted,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ));
         final DateTime now = DateTime.now();
         final Map<String, List<AlbumItem>> sections =
             <String, List<AlbumItem>>{};
@@ -1493,7 +1567,7 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
           final bool isFirst = sectionIndex == 0;
           slivers.add(SliverToBoxAdapter(
             child: Padding(
-              padding: EdgeInsets.fromLTRB(22, isFirst ? 2 : 16, 20, 8),
+              padding: EdgeInsets.fromLTRB(22, isFirst ? 0 : 14, 20, 8),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
@@ -1508,7 +1582,9 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    "${list.length} 张",
+                    cat == GalleryMediaCategory.video
+                        ? "${list.length} 个"
+                        : "${list.length} 张",
                     style: TextStyle(
                       color: p.textMuted,
                       fontSize: 11.5,
@@ -1529,10 +1605,11 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
                 mainAxisExtent: cell,
               ),
               delegate: SliverChildBuilderDelegate(
-                (BuildContext context, int i) =>
-                    _deviceGalleryCell(p, list[i], () {
-                  unawaited(_openDevicePhoto(list[i]));
-                }),
+                (BuildContext context, int i) => _deviceGalleryCell(
+                  p,
+                  list[i],
+                  () => unawaited(_openDevicePhoto(visible, list[i])),
+                ),
                 childCount: list.length,
                 addAutomaticKeepAlives: false,
               ),
@@ -1543,22 +1620,16 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
         slivers.add(SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.only(top: 18),
-            child: Center(
-              child: _deviceLoadingMore
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Text(
-                      "点图片直接看大图 · 左右滑动切换 · 右上角可删除（进系统回收站）",
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: p.textMuted,
-                        fontSize: 11.5,
-                        letterSpacing: 0.2,
-                      ),
-                    ),
+            child: Text(
+              cat == GalleryMediaCategory.video
+                  ? "点视频播放 · 左右滑动切换 · 可删除（进系统回收站）"
+                  : "点图片直接看大图 · 左右滑动切换 · 可删除（进系统回收站）",
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: p.textMuted,
+                fontSize: 11.5,
+                letterSpacing: 0.2,
+              ),
             ),
           ),
         ));
@@ -1572,31 +1643,190 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
     );
   }
 
-  Widget _deviceGalleryCell(MobilePalette p, AlbumItem item, VoidCallback onTap) {
-    final Uint8List? bytes = DeviceAlbumCache.instance
-        .peek(item.id, size: DeviceAlbumCache.gridThumbSize);
-    if (bytes == null) {
-      // 未命中内存 LRU：请求同一份共享缓存，回来后合并成一帧刷新。
-      if (_deviceThumbRequested.add(item.id)) {
-        item.thumbBytes
-            ?.call()
-            .then<void>((_) => _scheduleDeviceThumbRefresh())
-            .catchError((Object _) {});
-      }
+  Widget _deviceCategoryCard(
+    MobilePalette p,
+    bool dark, {
+    required GalleryMediaCategory category,
+    required int count,
+    required AlbumItem? cover,
+    VoidCallback? onTap,
+  }) {
+    if (cover == null) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: _borderStrong(dark)),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(category.icon, size: 34, color: p.textMuted),
+              const SizedBox(height: 10),
+              Text(
+                category.label,
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                "暂无",
+                style: TextStyle(color: p.textMuted, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      );
     }
+    final Future<Uint8List?>? thumbFuture = _deviceThumbFuture(cover);
+    final String countText = category == GalleryMediaCategory.video
+        ? "$count 个视频"
+        : (category == GalleryMediaCategory.all ? "$count 项" : "$count 张");
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (thumbFuture == null)
+              ColoredBox(color: p.innerFieldBackground)
+            else
+              FutureBuilder<Uint8List?>(
+                future: thumbFuture,
+                builder: (BuildContext context,
+                    AsyncSnapshot<Uint8List?> snapshot) {
+                  final Uint8List? bytes = snapshot.data;
+                  if (bytes == null) {
+                    return ColoredBox(color: p.innerFieldBackground);
+                  }
+                  return Image.memory(
+                    bytes,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.low,
+                  );
+                },
+              ),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  stops: <double>[0.45, 1.0],
+                  colors: <Color>[Color(0x00000000), Color(0xB3000000)],
+                ),
+              ),
+            ),
+            Positioned(
+              left: 14,
+              right: 14,
+              bottom: 12,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(category.icon, size: 16, color: Colors.white),
+                      const SizedBox(width: 5),
+                      Text(
+                        category.label,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    countText,
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _deviceGalleryCell(MobilePalette p, AlbumItem item, VoidCallback onTap) {
+    final Future<Uint8List?>? thumbFuture = _deviceThumbFuture(item);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12),
-        child: bytes == null
-            ? ColoredBox(color: p.innerFieldBackground)
-            : Image.memory(
-                bytes,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                filterQuality: FilterQuality.low,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (thumbFuture == null)
+              ColoredBox(color: p.innerFieldBackground)
+            else
+              FutureBuilder<Uint8List?>(
+                future: thumbFuture,
+                builder: (BuildContext context,
+                    AsyncSnapshot<Uint8List?> snapshot) {
+                  final Uint8List? bytes = snapshot.data;
+                  if (bytes == null) {
+                    return ColoredBox(color: p.innerFieldBackground);
+                  }
+                  return Image.memory(
+                    bytes,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    filterQuality: FilterQuality.low,
+                  );
+                },
               ),
+            if (item.isVideo) ...<Widget>[
+              const Center(
+                child: Icon(
+                  Icons.play_circle_fill_rounded,
+                  color: Colors.white70,
+                  size: 26,
+                ),
+              ),
+              if (item.duration != null)
+                Positioned(
+                  right: 5,
+                  bottom: 5,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      formatVideoDuration(item.duration!),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ],
+        ),
       ),
     );
   }

@@ -92,9 +92,26 @@ export class AgenticMemoryFtsStore {
           content UNINDEXED,
           created_at UNINDEXED,
           high_signal UNINDEXED,
-          importance UNINDEXED
+          importance UNINDEXED,
+          source_role UNINDEXED
         );
       `);
+      // 旧库迁移：FTS5 虚拟表不支持 ALTER ADD COLUMN，需重建表并拷贝已有行
+      // （source_role 迁移前为空，读取侧会按正文回退分类）
+      const cols = this.db.prepare(`PRAGMA table_info(mem_fts)`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "source_role")) {
+        this.db.exec(`
+          CREATE VIRTUAL TABLE mem_fts_new USING fts5(
+            tokens, memory_id UNINDEXED, actor_id UNINDEXED, context UNINDEXED,
+            content UNINDEXED, created_at UNINDEXED, high_signal UNINDEXED,
+            importance UNINDEXED, source_role UNINDEXED
+          );
+          INSERT INTO mem_fts_new (tokens, memory_id, actor_id, context, content, created_at, high_signal, importance, source_role)
+            SELECT tokens, memory_id, actor_id, context, content, created_at, high_signal, importance, NULL FROM mem_fts;
+          DROP TABLE mem_fts;
+          ALTER TABLE mem_fts_new RENAME TO mem_fts;
+        `);
+      }
       this.ftsUnavailable = false;
     } catch (err) {
       console.warn(
@@ -112,8 +129,8 @@ export class AgenticMemoryFtsStore {
   indexMemories(actorId: string, items: FtsIndexItem[]): void {
     if (this.ftsUnavailable || items.length === 0) return;
     const insert = this.db.prepare(`
-      INSERT INTO mem_fts (tokens, memory_id, actor_id, context, content, created_at, high_signal, importance)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO mem_fts (tokens, memory_id, actor_id, context, content, created_at, high_signal, importance, source_role)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const deleteById = this.db.prepare(`DELETE FROM mem_fts WHERE memory_id = ?`);
     const run = this.db.transaction((rows: FtsIndexItem[]) => {
@@ -141,6 +158,7 @@ export class AgenticMemoryFtsStore {
           record?.createdAt ?? item.createdAt ?? (typeof meta.createdAt === "string" ? meta.createdAt : null),
           meta.highSignal === true ? 1 : 0,
           Number.isFinite(Number(meta.importance)) ? Number(meta.importance) : null,
+          sourceRole,
         );
       }
     });
@@ -212,7 +230,7 @@ export class AgenticMemoryFtsStore {
     const fetchLimit = context === "notes" ? topK : topK * 3;
 
     const selectBase = `
-      SELECT memory_id, context, content, created_at, high_signal, importance,
+      SELECT memory_id, context, content, created_at, high_signal, importance, source_role,
              bm25(mem_fts) AS rank_score
       FROM mem_fts
       WHERE mem_fts MATCH ? AND actor_id = ?
@@ -235,7 +253,9 @@ export class AgenticMemoryFtsStore {
             memoryId: String(row.memory_id ?? ""),
             content: String(row.content ?? ""),
             score,
-            sourceRole: classifyMemorySourceRole(String(row.content ?? "")),
+            sourceRole:
+              normalizeMemorySourceRole(row.source_role) ??
+              classifyMemorySourceRole(String(row.content ?? "")),
             ...(typeof row.created_at === "string" && row.created_at ? { createdAt: row.created_at } : {}),
             ...(row.high_signal === 1 ? { highSignal: true } : {}),
             ...(Number.isFinite(Number(row.importance)) ? { importance: Number(row.importance) } : {}),

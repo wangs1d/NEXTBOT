@@ -64,9 +64,7 @@ const CASES: Case[] = [
   { tool: "web_fetch", action: "inspect", query: "这个网页说了什么 https://example.com", args: { url: "https://example.com", question: "报名时间" } },
   { tool: "web_fetch", action: "navigate", query: "在这个网站里找一下报名入口 https://example.com", args: { url: "https://example.com", goal: "报名" } },
   { tool: "web_fetch", action: "raw", query: "调用这个接口拿数据 https://api.example.com", args: { url: "https://api.example.com", method: "POST", body: { a: 1 } } },
-  // phone
-  { tool: "phone", action: "number", query: "我的虚拟号码是多少", args: {} },
-  { tool: "phone", action: "call", query: "给我打个电话", args: { reason: "提醒开会" } },
+  // phone 复合入口已随虚拟号码能力下线移除（2026-12 架构收敛）
   // agent
   { tool: "agent", action: "capabilities", query: "你能做什么", args: {} },
   { tool: "agent", action: "tasks", query: "我之前让你办的事到哪了", args: { status: "all" } },
@@ -208,7 +206,7 @@ test(`转发正确：${CASES.length} 个 action 全部落到对应执行器，�
   }
 });
 
-test("天气丢参回归（2026-11-14 真机事故）：city/days 必须透传，旧字段名 location 归一成 city", async () => {
+test("天气丢参回归（2026-11-14 真机事故）：place/city/days 必须透传，旧字段名 location 归一成 place", async () => {
   const executed: Array<{ tool: string; input: Record<string, unknown> }> = [];
   const handlers = new Map<string, (input: Record<string, unknown>, ctx: unknown) => Promise<unknown>>();
   const fakeRegistry = {
@@ -222,15 +220,16 @@ test("天气丢参回归（2026-11-14 真机事故）：city/days 必须透传�
   };
   registerCompositeTools(fakeRegistry as never);
 
-  // 标准字段名：city + days 原样透传（「北海一周天气」）
-  await handlers.get("web_search")!({ action: "weather", city: "北海", days: 7 }, {});
+  // 标准字段名：place + city + days 原样透传（「北海一周天气」）
+  await handlers.get("web_search")!({ action: "weather", place: "北海", city: "北海", days: 7 }, {});
   assert.equal(executed[0]!.tool, "weather.get_local");
+  assert.equal(executed[0]!.input.place, "北海", "place 不能在映射层丢失");
   assert.equal(executed[0]!.input.city, "北海", "city 不能在映射层丢失");
   assert.equal(executed[0]!.input.days, 7, "days 不能在映射层丢失");
 
-  // 旧字段名习惯：location 归一成 city，不再静默丢弃
+  // 旧字段名习惯：location 归一成 place（2026-12-11 起地点统一走 place，city 只作同名消歧）
   await handlers.get("web_search")!({ action: "weather", location: "北海" }, {});
-  assert.equal(executed[1]!.input.city, "北海", "location 应归一成 city");
+  assert.equal(executed[1]!.input.place, "北海", "location 应归一成 place");
   assert.ok(!("location" in executed[1]!.input), "归一后不应残留 location");
 });
 
@@ -293,7 +292,7 @@ test("非法 action：明确报错并列出可选值，不静默降级也不误�
     };
     assert.equal(out.ok, false, `${spec.name} 非法 action 必须报错`);
     assert.match(String(out.error), /nonsense/, `${spec.name} 错误信息应回显非法值`);
-    assert.match(String(out.error), /可用/, `${spec.name} 错误信息应列出可选 action`);
+    assert.match(String(out.error), /按用途选一个/, `${spec.name} 错误信息应列出可选 action`);
     assert.deepEqual(executed, [], `${spec.name} 非法 action 不应触达任何底层执行器`);
   }
 });

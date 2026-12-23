@@ -24,12 +24,7 @@ import { createHash } from "node:crypto";
 
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
-import {
-  LOCAL_EMBEDDING_DIMS,
-  LOCAL_EMBEDDING_MODEL_ID,
-} from "../../agentic-memory/local-embedding/local-embedding-engine.js";
-import { getLocalEmbeddingEndpoint } from "../../agentic-memory/local-embedding/local-embedding-endpoint.js";
-import { fetchOpenAiCompatibleEmbedding } from "../../services/openai-embedding-client.js";
+import { fetchOpenAiCompatibleEmbedding, resolveEmbeddingModel } from "../../services/openai-embedding-client.js";
 import { getToolSearchConfig } from "./env.js";
 import { getToolIntentMetadata } from "./intent-metadata.js";
 import { neuralEmbedTexts, neuralEmbedTextsBulk } from "./neural-sidecar.js";
@@ -98,21 +93,14 @@ let _lastLocalEmbedModel: string | null = null;
 /** 当前 provider 链期望产出向量的模型名（决定 query LRU 的键与命中判定）。 */
 function expectedQueryModel(): string {
   const cfg = getToolSearchConfig();
-  if (cfg.embeddingProvider === "openai") return getModel();
-  if (cfg.embeddingProvider === "local") {
-    return getLocalEmbeddingEndpoint()?.model ?? LOCAL_EMBEDDING_MODEL_ID;
-  }
-  if (cfg.neuralEmbedEnabled !== "off") {
-    return _lastLocalEmbedModel ?? getLocalEmbeddingEndpoint()?.model ?? LOCAL_EMBEDDING_MODEL_ID;
-  }
+  // 2026-12-23：本地 bge-small 已删除，provider=local 仅为旧配置兼容别名，统一走远端 bge-m3。
+  if (cfg.embeddingProvider !== "auto") return getModel();
+  if (cfg.neuralEmbedEnabled !== "off" && _lastLocalEmbedModel) return _lastLocalEmbedModel;
   return getModel();
 }
 
 function activeCacheIdentity(): { model: string; dimension: number | null } {
   const model = expectedQueryModel();
-  if (model === LOCAL_EMBEDDING_MODEL_ID) {
-    return { model, dimension: LOCAL_EMBEDDING_DIMS };
-  }
   const cache = getToolEmbeddingCache();
   return {
     model,
@@ -204,8 +192,8 @@ export function getToolEmbeddingCacheRevision(): string {
 export function isEmbeddingSearchEnabled(): boolean {
   const cfg = getToolSearchConfig();
   if (cfg.embedding === "off") return false;
+  if (cfg.embeddingProvider === "local") return Boolean(getApiKey());
   if (cfg.embeddingProvider === "openai") return Boolean(getApiKey());
-  if (cfg.embeddingProvider === "local") return cfg.neuralEmbedEnabled !== "off";
   return cfg.neuralEmbedEnabled !== "off" || Boolean(getApiKey());
 }
 
@@ -271,8 +259,8 @@ export async function ensureToolEmbeddings(
     const cache = getToolEmbeddingCache();
     const cfg = getToolSearchConfig();
     const openaiModel = getModel();
-    const useOpenai = cfg.embeddingProvider !== "local" && Boolean(getApiKey());
-    const useSidecar = cfg.embeddingProvider !== "openai" && cfg.neuralEmbedEnabled !== "off";
+    const useOpenai = Boolean(getApiKey());
+    const useSidecar = cfg.embeddingProvider === "auto" && cfg.neuralEmbedEnabled !== "off";
     if (!useSidecar && !useOpenai) {
       return { computed: 0, reused: 0, failed: 0 };
     }
@@ -624,8 +612,8 @@ export async function getQueryEmbedding(query: string): Promise<Float32Array | n
   if (inflight) return inflight;
 
   const promise = (async () => {
-    // provider 1：本地 sidecar（sidecar 已归一化，仍防御性归一）
-    if (cfg.embeddingProvider !== "openai" && cfg.neuralEmbedEnabled !== "off") {
+    // provider 1：侧车（仅 auto + 未被关闭时）
+    if (cfg.embeddingProvider === "auto" && cfg.neuralEmbedEnabled !== "off") {
       const res = await neuralEmbedTexts([query.slice(0, 2000)]);
       if (res && res.vectors.length === 1 && res.dim > 0) {
         _lastLocalEmbedModel = res.model;
@@ -640,7 +628,6 @@ export async function getQueryEmbedding(query: string): Promise<Float32Array | n
       }
     }
 
-    if (cfg.embeddingProvider === "local") return null;
     _lastLocalEmbedModel = null;
 
     // provider 2：OpenAI 兼容 API

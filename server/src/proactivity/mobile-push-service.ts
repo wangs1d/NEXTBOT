@@ -16,6 +16,8 @@ import { readJson, writeJson } from "./persist-file.js";
 import { notificationIdFor } from "./notification-id.js";
 import type { ClientActionIntent } from "./action-intent-service.js";
 import { PushDeliveryLedger, actorScopedPushKey, pushDedupeKey } from "./push-delivery-ledger.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
+import { stripUnknownProtocolTags } from "../utils/protocol-markers.js";
 
 export type PushInput = {
   actorId: string;
@@ -708,15 +710,25 @@ export class MobilePushService {
    *   - 判重返回 deduped=true，调用方据此跳过对话镜像写穿（同一句不落两条）。
    */
   async push(input: PushInput): Promise<PushAttemptResult> {
+    // 系统通知/锁屏横幅也是用户可见出口：统一清展示协议与自造协议标签，
+    // 防止模型文本未经 guard 直接进通知标题/正文（含离线镜像 wire 字段）。
+    const cleanTitle = stripDisplayProtocol(input.title).replace(/\s+/g, " ").trim();
+    const cleanBody = stripDisplayProtocol(input.body);
+    const cleanInput: PushInput = {
+      ...input,
+      title: cleanTitle,
+      body: cleanBody,
+      ...(input.wire ? { wire: stripUnknownProtocolTags(input.wire) } : {}),
+    };
     // 幂等键按账号隔离（2026-12-12 根修，口径收敛在 pushDedupeKey 内）：
     // stableKey 是跨账号共享的语义键（如 evening-digest-2026-12-12），此前
     // 只按语义键记账——多账号同晚触发时，先推送的账号把键写进账本，后一个
     // 账号被判 dedup 静默短路，厂商通道完全没发（实盘 22:35/22:48）。
-    const key = pushDedupeKey(input.actorId, input);
+    const key = pushDedupeKey(cleanInput.actorId, cleanInput);
     if (this.ledger.wasPushed(key)) return { ok: true, provider: "dedup", deduped: true };
     const running = this.inFlight.get(key);
     if (running) return running;
-    const task = this.pushOnce(input, key);
+    const task = this.pushOnce(cleanInput, key);
     this.inFlight.set(key, task);
     try {
       return await task;

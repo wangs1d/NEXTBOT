@@ -1,0 +1,177 @@
+{
+  "title": "比价结果：小米充电宝10000mAh",
+  "items": [
+    {
+      "type": "num",
+      "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+      "thumbnailUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e"
+    },
+    {
+      "type": "num",
+      "text": "¥159 [苏宁易购] 小米磁吸自带线充电宝10000 33W灰色快充大容量超薄小巧迷你移动电源",
+      "thumbnailUrl": "https://imgservice3.suning.cn/uimg1/b2c/image/As3P_l62wbv9hZGee1xadA.jpg_400w_400h_4e"
+    },
+    {
+      "type": "num",
+      "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏  等2家",
+      "thumbnailUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/AWNICCprAR3C_UP9-5WdRA.jpg_400w_400h_4e"
+    }
+  ],
+  "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+  "cardType": "price_compare",
+  "extra": {
+    "shopping": {
+      "stage": "candidates",
+      "title": "小米充电宝10000mAh · 3选一",
+      "sortLabel": "按到手价",
+      "bestIndex": null,
+      "items": [
+        {
+          "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+          "price": 69,
+          "platform": "suning",
+          "platformLabel": "苏宁易购",
+          "image": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e",
+          "url": "https://product.suning.com/0070977076/12453905288.html",
+          "fetchedAt": 1798005544418,
+          "fetchedAtLabel": "13:59",
+          "offers": [
+            {
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "price": 69,
+              "url": "https://product.suning.com/0070977076/12453905288.html",
+              "image": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e",
+              "orderable": false
+            },
+            {
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "price": 79.9,
+              "url": "https://product.suning.com/0010328335/12453905286.html",
+              "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+              "orderable": false
+            }
+          ],
+          "orderable": false
+        },
+        {
+          "title": "小米磁吸自带线充电宝10000 33W灰色快充大容量超薄小巧迷你移动电源",
+          "price": 159,
+          "platform": "suning",
+          "platformLabel": "苏宁易购",
+          "image": "https://imgservice3.suning.cn/uimg1/b2c/image/As3P_l62wbv9hZGee1xadA.jpg_400w_400h_4e",
+          "url": "https://product.suning.com/0070977076/12453880372.html",
+          "fetchedAt": 1798005544418,
+          "fetchedAtLabel": "13:59",
+          "offers": [
+            {
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "price": 159,
+              "url": "https://product.suning.com/0070977076/12453880372.html",
+              "image": "https://imgservice3.suning.cn/uimg1/b2c/image/As3P_l62wbv9hZGee1xadA.jpg_400w_400h_4e",
+              "orderable": false
+            }
+          ],
+          "orderable": false
+        },
+        {
+          "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+          "price": 159,
+          "platform": "suning",
+          "platformLabel": "苏宁易购",
+          "image": "https://imgservice4.suning.cn/uimg1/b2c/image/AWNICCprAR3C_UP9-5WdRA.jpg_400w_400h_4e",
+          "url": "https://product.suning.com/0070977076/12453989643.html",
+          "fetchedAt": 1798005544418,
+          "fetchedAtLabel": "13:59",
+          "offers": [
+            {
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "price": 159,
+              "url": "https://product.suning.com/0070977076/12453989643.html",
+              "image": "https://imgservice4.suning.cn/uimg1/b2c/image/AWNICCprAR3C_UP9-5WdRA.jpg_400w_400h_4e",
+              "orderable": false
+            },
+            {
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "price": 249,
+              "url": "https://product.suning.com/0010328335/12453905291.html",
+              "image": "https://imgservice3.suning.cn/uimg1/b2c/image/D9_cP8Rjg_a3RgVTcKuS-Q.jpg_400w_400h_4e",
+              "orderable": false
+            }
+          ],
+          "orderable": false
+        }
+      ],
+      "missingPlatforms": [
+        {
+          "platform": "taobao",
+          "platformLabel": "淘宝",
+          "reason": "login"
+        },
+        {
+          "platform": "jd",
+          "platformLabel": "京东",
+          "reason": "login"
+        },
+        {
+          "platform": "pdd",
+          "platformLabel": "拼多多",
+          "reason": "login"
+        }
+      ],
+      "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+    }
+  },
+  "priceCompare": {
+    "query": "小米充电宝10000mAh",
+    "groups": [
+      {
+        "priceCny": 69,
+        "platform": "suning",
+        "platformLabel": "苏宁易购",
+        "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/PWMGIeOYKu1ySNC4a1Ys5g.jpg_400w_400h_4e",
+        "specTokens": [
+          "22.5w"
+        ],
+        "offerCount": 2,
+        "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+        "fetchedAt": 1798005544418,
+        "orderable": false
+      },
+      {
+        "priceCny": 159,
+        "platform": "suning",
+        "platformLabel": "苏宁易购",
+        "title": "小米磁吸自带线充电宝10000 33W灰色快充大容量超薄小巧迷你移动电源",
+        "image": "https://imgservice3.suning.cn/uimg1/b2c/image/As3P_l62wbv9hZGee1xadA.jpg_400w_400h_4e",
+        "specTokens": [
+          "33w"
+        ],
+        "offerCount": 1,
+        "sourceUrl": "https://product.suning.com/0070977076/12453880372.html",
+        "fetchedAt": 1798005544418,
+        "orderable": false
+      },
+      {
+        "priceCny": 159,
+        "platform": "suning",
+        "platformLabel": "苏宁易购",
+        "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/AWNICCprAR3C_UP9-5WdRA.jpg_400w_400h_4e",
+        "specTokens": [
+          "45w"
+        ],
+        "offerCount": 2,
+        "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+        "fetchedAt": 1798005544418,
+        "orderable": false
+      }
+    ],
+    "bestIndex": null
+  }
+}

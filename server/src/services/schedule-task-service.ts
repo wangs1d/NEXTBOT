@@ -239,6 +239,21 @@ export function taskEndMs(startMs: number, durationMinutes?: number): number {
  * 岛的提前预示此前靠客户端关键词 Timer 撑着；该客户端调度器已按
  * 「提醒统一信服务端」定调（2026-10-05）删除，ics 纳入本策略补位。
  */
+/**
+ * 旧版兜底提前段识别（2026-12-22 迁移）：`normal/unknown`、`normal/near`、`high/near`
+ * 的提醒曾被策略层无条件塞一段 label=「提前提醒」的固定 10/15 分钟 depart；
+ * 它是「定时提醒却提前 15 分钟」的根因，加载时剥掉（真路程段 label 是「该出门了」/
+ * 「提前上线」）。不区分来源：ics 等外部事件也不该带这条固定兜底。
+ */
+function isLegacyFixedAdvanceFallback(
+  task: Pick<ScheduleTaskRecord, "reminderPolicy" | "preReminders">,
+): boolean {
+  const policy = task.reminderPolicy ?? "";
+  if (!/^(?:normal\/unknown|normal\/near|high\/near)(?:\/route:.*)?$/.test(policy)) return false;
+  const stages = task.preReminders ?? [];
+  return stages.length > 0 && stages.every((p) => p.label === "提前提醒");
+}
+
 function isReminderPolicyEligible(
   task: Pick<
     ScheduleTaskRecord,
@@ -511,6 +526,16 @@ export class ScheduleTaskService {
           // description 是必填字符串，存量占位词置空而不是 undefined
           if (isPlaceholderCopy(task.description)) {
             task.description = "";
+            sanitizedCopy = true;
+          }
+          // 存量清洗（2026-12-22）：旧策略层对 unknown/near 的普通提醒保底塞过
+          // 一段固定 15 分钟的「提前提醒」（「12点叫我睡觉」23:45 就响的根因）。
+          // 加载时剥掉这份伪计划，让存量任务也回到「定时提醒只在到点响」。
+          if (isLegacyFixedAdvanceFallback(task)) {
+            task.preReminders = undefined;
+            task.remindBeforeMinutes = undefined;
+            task.reminderPolicy = undefined;
+            task.firedPreReminderOffsets = undefined;
             sanitizedCopy = true;
           }
           // 老数据没有 rule：按 runAt + 枚举补一条 RRULE（确定性换算，不算"猜"）。

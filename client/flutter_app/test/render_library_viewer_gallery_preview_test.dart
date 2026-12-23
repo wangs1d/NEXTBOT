@@ -2,8 +2,8 @@
 //   flutter test test/render_library_viewer_gallery_preview_test.dart
 // 输出 test/goldens/library_viewer_gallery.png。
 //
-// 走与相册页共用的 showAlbumViewer：纯黑全屏、顶部返回 + 「1 / 3」+ 重新构图 /
-// 七轴调色 / 删除（进系统回收站），中间双指缩放，底部拍摄时间。
+// 走与相册页共用的 showAlbumViewer：纯黑全屏、顶部返回 + 「1 / 3」+ 构图 /
+// 删除（进系统回收站），中间双指缩放，底部拍摄时间。
 library;
 
 import "dart:async";
@@ -130,6 +130,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await _settle(tester);
     expect(find.text("1 / 3"), findsOneWidget);
+    // 底部工具条：构图（手动裁剪）保留；调色已整体移除。
+    expect(find.text("构图"), findsOneWidget);
+    expect(find.text("调色"), findsNothing);
     await _capture(tester, "gallery");
   });
 }

@@ -65,9 +65,11 @@ test("束投影等价性：域投影 ⊇ 旧前缀表；media/write 精确等价
       search: ["internet.", "web_search", "web_fetch"],
       // 复合工具面（2026-11）：calendar/voice 由整族收编为裸名，
       // 旧前缀表只认带点号的细名，故裸名同样记为有意识超集。
-      write: ["calendar", "voice", "finance", "payment"],
-      // media 束：复合后图片/视频检索统一走 web_search，属有意识超集。
-      media: ["video.grab", "web_search"],
+      // write：2026-12-23 shopping 复合槽（含两阶段下单/支付，归写束）由裸名补入有意识超集。
+      write: ["calendar", "voice", "finance", "payment", "shopping"],
+      // media 束：复合后图片/视频检索统一走 web_search；2026-12-23 全量收编后
+      // 图片图库专家入口 picture 归 media 域（常驻复合槽），属有意识超集。
+      media: ["video.grab", "web_search", "picture"],
     };
     const allowed = conscious[cap] ?? [];
     const stray = extra.filter((n) => !allowed.some((a) => n === a || n.startsWith(a)));

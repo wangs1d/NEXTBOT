@@ -1,0 +1,44 @@
+{
+  "type": "card",
+  "cardType": "shopping_login",
+  "title": "请登录（京东、拼多多）",
+  "items": [],
+  "footer": "任意扫一个，登录完我接着比",
+  "extra": {
+    "shopping": {
+      "stage": "login",
+      "title": "请登录（京东、拼多多）",
+      "multiLogin": true,
+      "qrItems": [
+        {
+          "platform": "jd",
+          "platformLabel": "京东",
+          "qrImage": "/agent/images/probe-mobile-shopping-mxys3h7l/1797948482127-3e94be9d.png",
+          "issuedAt": 1797948482203,
+          "qrLink": "openapp.jdmobile://virtual?params=%7B%22category%22%3A%22jump%22%2C%22des%22%3A%22url%22%2C%22url%22%3A%22https%3A%2F%2Fqr.m.jd.com%2Fp%3Fk%3DAAEAIK3B4HcDGqRHtPHxrtndy6clNuXLOT-vGvv2Dy2SZpl0%26appid%3D133%22%7D",
+          "width": 652,
+          "height": 652
+        },
+        {
+          "platform": "pdd",
+          "platformLabel": "拼多多",
+          "qrImage": "/agent/images/probe-mobile-shopping-mxys3h7l/1797948482204-96cf8ade.png",
+          "issuedAt": 1797948482278,
+          "width": 774,
+          "height": 774
+        }
+      ],
+      "note": "任意扫一个，登录完我接着比",
+      "primaryLabel": "我扫好了（不点也行）",
+      "secondaryLabel": "先不比了",
+      "primaryAction": "shopping.login.check",
+      "secondaryAction": "local.dismiss",
+      "actions": {
+        "platforms": [
+          "jd",
+          "pdd"
+        ]
+      }
+    }
+  }
+}

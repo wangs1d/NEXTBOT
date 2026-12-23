@@ -68,11 +68,17 @@ export const BRAIN_REMEMBER_TOOL: ChatCompletionTool = {
   function: {
     name: "brain.remember",
     description:
-      "写入记忆：把一条信息存入记忆系统。当用户提到重要信息（偏好、事实、计划等）、或需要记住某件事时调用。",
+      "写入记忆：把一条信息存入记忆系统。只有当用户本人明确陈述/要求记住某件事时调用；" +
+      "必须附上用户本轮消息里逐字摘抄的原话片段作为证据（evidence_quote）。" +
+      "助手自己的推断、猜测、总结、承诺不得用本工具当作用户记忆写入。",
     parameters: {
       type: "object",
       properties: {
         content: { type: "string", description: "记忆内容，自然语言。" },
+        evidence_quote: {
+          type: "string",
+          description: "支撑这条记忆的用户原话片段，必须逐字摘自用户本轮消息；用户没说过的信息不要调用本工具。",
+        },
         kind: {
           type: "string",
           enum: ["task", "fact", "preference", "event", "commitment", "knowledge", "experience", "procedure"],
@@ -95,11 +101,19 @@ export const BRAIN_REMEMBER_TOOL: ChatCompletionTool = {
         },
         sessionId: { type: "string", description: "会话 ID（工作记忆用）。" },
       },
-      required: ["content"],
+      required: ["content", "evidence_quote"],
       additionalProperties: false,
     },
   },
 };
+
+/** 证据原话比对归一：去空白、去引号、忽略大小写（标点差异不算编造）。 */
+function normalizeEvidenceText(raw: string): string {
+  return raw
+    .replace(/\s+/g, "")
+    .replace(/["'“”‘’「」『』]/g, "")
+    .toLowerCase();
+}
 
 /** brain.recall —— 记忆召回 */
 export const BRAIN_RECALL_TOOL: ChatCompletionTool = {
@@ -466,6 +480,26 @@ export function registerBrainTools(
       if (!content) {
         return { ok: false, error: "缺少必填字段：content（记忆内容）" };
       }
+      const evidenceQuote = String(input.evidence_quote ?? "").trim();
+      if (!evidenceQuote) {
+        return {
+          ok: false,
+          error: "缺少必填字段：evidence_quote（必须逐字摘抄用户本轮消息里的原话片段）",
+        };
+      }
+      // 写入角色根治（2026-12-23）：agent 工具写的记忆必须能在用户本轮原话里找到证据，
+      // 找不到就不写——否则助手推断/转述的一句会变成无主事实，下轮被当用户事实复述。
+      const userText = typeof context.userText === "string" ? context.userText : "";
+      const haystack = normalizeEvidenceText(userText);
+      const needle = normalizeEvidenceText(evidenceQuote);
+      if (needle.length < 2 || haystack.length === 0 || !haystack.includes(needle)) {
+        return {
+          ok: false,
+          error:
+            "用户本轮消息里找不到 evidence_quote 对应的原话，未写入长期记忆。" +
+            "只摘抄用户原话（不要用自己的总结/推测）；若用户没明确说过，不要调用 brain.remember。",
+        };
+      }
       const actorId = resolveActorId(context);
       const kind = typeof input.kind === "string" ? input.kind.trim() : "";
       const domain =
@@ -485,9 +519,14 @@ export function registerBrainTools(
         content,
         domain: domain as MemoryDomainKind | undefined,
         importance: importance as MemoryItem["importance"],
-        source: source as MemoryItem["source"],
+        source: (source || "chat") as MemoryItem["source"],
         sessionId,
         timestamp: new Date().toISOString(),
+        metadata: {
+          sourceRole: "user",
+          evidenceQuote,
+          sourceChannel: "brain.remember",
+        },
       };
 
       await brainCenter.remember(actorId, item);

@@ -1,0 +1,80 @@
+Widget candidatesChildren({required bool partial}) {
+    return Builder(builder: (BuildContext c) {
+      final ShopV3Tokens t = ShopV3Tokens.of(c);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          const _UserBubble("帮我搜一下 小米充电宝 10000mAh，列几个候选给我挑。"),
+          const SizedBox(height: 8),
+          _AssistantBubble(
+            partial
+                ? "先拿苏宁的 2 款挑着，京东还在比价，拼多多登录后我顺手补上。"
+                : "苏宁上挑到 4 款 10000mAh，按价格从低到高排好了，左右滑着看，点卡片看详情和各平台比价。",
+          ),
+          const SizedBox(height: 12),
+          ShopV5CandidatesCarousel(
+            tokens: t,
+            items: _items(count: partial ? 2 : 4),
+            pending: partial
+                ? const <ShopV5PendingSlot>[
+                    ShopV5PendingSlot(platform: "jd", label: "京东", state: "loading"),
+                    ShopV5PendingSlot(platform: "pdd", label: "拼多多", state: "needLogin"),
+                  ]
+                : const <ShopV5PendingSlot>[],
+            statusLine: partial ? "已出 1 家报价，还有 2 家正在补…" : null,
+            busy: partial,
+            refreshLabel: partial ? null : "换一批",
+            footerNote: partial
+                ? "实时抓取 22:10 · 到齐自动更新"
+                : "实时抓取 22:10 · 以下单结算页为准",
+            loginHint: partial ? "登录拼多多，补齐价格" : null,
+            onTap: (_) {},
+            onPendingTap: (_) {},
+            onRefresh: () {},
+            onLoginHint: () {},
+          ),
+        ],
+      );
+    });
+  }
+
+  testWidgets("V5 候选货架 · 浅色", (WidgetTester tester) async {
+    await pumpShot(
+      tester,
+      themed(dark: false, child: _ChatScene(children: <Widget>[candidatesChildren(partial: false)])),
+      "shop_v5_candidates_light.png",
+    );
+  });
+
+  testWidgets("V5 候选货架 · 深色", (WidgetTester tester) async {
+    await pumpShot(
+      tester,
+      themed(dark: true, child: _ChatScene(children: <Widget>[candidatesChildren(partial: false)])),
+      "shop_v5_candidates_dark.png",
+    );
+  });
+
+  testWidgets("V5 候选货架 · 比价中（部分结果）· 深色", (WidgetTester tester) async {
+    await pumpShot(
+      tester,
+      themed(dark: true, child: _ChatScene(children: <Widget>[candidatesChildren(partial: true)])),
+      "shop_v5_candidates_partial_dark.png",
+    );
+  });
+
+  testWidgets("V5 商品页 · 顶部 · 深色", (WidgetTester tester) async {
+    await pumpShot(
+      tester,
+      themed(dark: true, child: const _ProductScene()),
+      "shop_v5_product_dark.png",
+    );
+  });
+
+  testWidgets("V5 商品页 · 哪里买 · 深色", (WidgetTester tester) async {
+    await pumpShot(
+      tester,
+      themed(dark: true, child: const _ProductScene(scrollOffset: 300)),
+      "shop_v5_product_where_dark.png",
+    );
+  });
+}

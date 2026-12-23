@@ -472,9 +472,9 @@ export const AGENT_CAPABILITY_QUERY_CHAT_TOOLS: ChatCompletionTool[] = [  {
         properties: {
           domain: {
             type: "string",
-            enum: ["wallet", "calendar", "weather", "market", "sub_agent", "web", "voice", "entertainment", "agent_account", "system", "finance_deep", "code_sandbox", "shopping_order", "shopping_compare", "browser", "shared_browser", "ride_hailing", "home_services", "restaurant_booking", "travel_booking", "all"],
+            enum: ["wallet", "calendar", "weather", "market", "sub_agent", "web", "voice", "entertainment", "agent_account", "system", "finance_deep", "code_sandbox", "shopping_order", "shopping_compare", "browser", "shared_browser", "ride_hailing", "home_services", "restaurant_booking", "travel_booking", "bluetooth", "home", "all"],
             description:
-              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, market=行情, sub_agent=子Agent委派, web=网页浏览, voice=语音, entertainment=娱乐互动, agent_account=账号注册, system=系统管理, finance_deep=财务, code_sandbox=代码沙盒, shopping_order=购物下单, shopping_compare=购物比价, browser/shared_browser=浏览器, ride_hailing=打车, home_services=家政, restaurant_booking=餐厅预订, travel_booking=机票酒店。",
+              "能力领域过滤。不传或传 'all' 返回全部宿主域；传具体域名仅返回该域。建议优先指定领域以减少 token 消耗：wallet=钱包, calendar=日程, weather=天气, market=行情, sub_agent=子Agent委派, web=网页浏览, voice=语音, entertainment=娱乐互动, agent_account=账号注册, system=系统管理, finance_deep=财务, code_sandbox=代码沙盒, shopping_order=购物下单, shopping_compare=购物比价, browser/shared_browser=浏览器, ride_hailing=打车, home_services=家政, restaurant_booking=餐厅预订, travel_booking=机票酒店, bluetooth=蓝牙设备（扫描/配对/BLE读写/串口）, home=智能家居（Home Assistant：房间/设备/状态/控制/场景）。",
           },
         },
         additionalProperties: false,

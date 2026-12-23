@@ -19,6 +19,25 @@ import {
 import type { EnvelopeBlock, RenderEnvelope } from "../render/protocol.js";
 import { splitSentences } from "../utils/text.js";
 import type { MediaCardItem } from "../services/tool-result-processor.js";
+import { stripUnknownProtocolTags } from "../utils/protocol-markers.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
+
+/**
+ * 统一 wire 出口不变式：所有 chat.assistant_chunk / chat.assistant_done 都必须
+ * 经过这一层。已知展示协议（卡片块等）留给客户端；模型自造的方括号协议标签
+ * 一律在序列化前剥掉——任何调用方（对话、主动推送、引导、离线镜像）漏接 guard
+ * 也不可能把自造协议发到用户眼前。
+ */
+function sanitizeWireValue<T>(value: T): T {
+  if (typeof value === "string") return stripUnknownProtocolTags(value) as T;
+  if (Array.isArray(value)) return value.map((item) => sanitizeWireValue(item)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = sanitizeWireValue(v);
+    return out as T;
+  }
+  return value;
+}
 
 /**
  * 分泡：一句一泡太碎、整段一泡没节奏——两句一泡，最多三泡。
@@ -87,8 +106,11 @@ export function buildAssistantTurnFrames(input: AssistantTurnInput): {
   frames: string[];
   messageId: string;
   bubbles: number;
-} {  const envelope = buildRenderEnvelope({
-    finalText: input.finalText,
+} {
+  // 主动消息成稿也走统一出口：先清已知展示协议与自造协议标签，再分泡/做信封
+  const cleanFinalText = stripDisplayProtocol(input.finalText ?? "");
+  const envelope = buildRenderEnvelope({
+    finalText: cleanFinalText,
     ...(input.mediaCards?.length ? { mediaCards: input.mediaCards } : {}),
     ...(input.renderBlocks?.length ? { renderBlocks: input.renderBlocks } : {}),
     ...(input.pushedCards?.length ? { pushedCards: input.pushedCards } : {}),
@@ -134,7 +156,9 @@ export function buildChunkFrame(input: {
   /** 统一时间线排序键（epoch ms，2026-12-16 顺序统一）。 */
   order?: number;
 }): string {
-  return JSON.stringify({ type: ServerEventType.ChatAssistantChunk, payload: input });
+  return JSON.stringify(
+    sanitizeWireValue({ type: ServerEventType.ChatAssistantChunk, payload: input }),
+  );
 }
 
 /**
@@ -196,21 +220,23 @@ export function buildDoneFrame(input: {
 }): string {
   // A2：带分泡时只让泡承载正文（顶层 finalText / legacy blocks 照旧下发兜底）。
   const wireEnvelope = stripEnvelopeTextCoveredByBubbles(input.envelope, input.bubbles);
-  return JSON.stringify({
-    type: ServerEventType.ChatAssistantDone,
-    payload: {
-      sessionId: input.sessionId,
-      ...expandEnvelopeToDoneFields(input.envelope),
-      renderEnvelope: compactEnvelopeForWire(wireEnvelope),
-      messageId: input.messageId,
-      traceId: input.traceId,
-      ...(input.threadId ? { threadId: input.threadId } : {}),
-      ...(typeof input.order === "number" ? { order: input.order } : {}),
-      ...(input.bubbles?.length ? { bubbles: input.bubbles } : {}),
-      ...(input.proactive ? { proactive: input.proactive } : {}),
-      ...(input.extra ?? {}),
-    },
-  });
+  return JSON.stringify(
+    sanitizeWireValue({
+      type: ServerEventType.ChatAssistantDone,
+      payload: {
+        sessionId: input.sessionId,
+        ...expandEnvelopeToDoneFields(input.envelope),
+        renderEnvelope: compactEnvelopeForWire(wireEnvelope),
+        messageId: input.messageId,
+        traceId: input.traceId,
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ...(typeof input.order === "number" ? { order: input.order } : {}),
+        ...(input.bubbles?.length ? { bubbles: input.bubbles } : {}),
+        ...(input.proactive ? { proactive: input.proactive } : {}),
+        ...(input.extra ?? {}),
+      },
+    }),
+  );
 }
 
 /**

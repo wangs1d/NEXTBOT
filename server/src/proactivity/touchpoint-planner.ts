@@ -139,6 +139,8 @@ const SLOT_PREFERENCE: Record<string, TouchpointSlotKind[]> = {
   sleep_boundary: ["tomorrow_preview"],
   drowsy_driving: ["tomorrow_preview"],
   agent_pulse: ["midday", "leave_work", "tomorrow_preview"],
+  // 通道 B 主动闲聊（2026-12-22）：与社交类同槽；主动/黏人档由管道豁免排槽即时开口
+  agent_chat: ["midday", "leave_work", "tomorrow_preview"],
   // 情报（2026-11-25 接缝 3）：除 must 外不再即时弹，进白天与收尾时段合并说
   intel: ["midday", "leave_work", "tomorrow_preview"],
   intel_service: ["midday", "leave_work", "tomorrow_preview"],

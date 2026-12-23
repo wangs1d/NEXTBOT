@@ -1,0 +1,910 @@
+{
+  "note": "历史遗留的无 actor 过滤用户数据 SQL（内部维护/按全局唯一 id）。新增语句应带 actor 过滤，不要往这里加。",
+  "entries": [
+    {
+      "file": "agent/memory-injection-trace.ts",
+      "hash": "8b3de6fb578f7fcd",
+      "sql": "SELECT COUNT(*) AS traces, COALESCE(AVG(chars),0) AS avgChars FROM memory_injection_traces WHERE created_at >= ?"
+    },
+    {
+      "file": "agent/memory-injection-trace.ts",
+      "hash": "9c989b5296c99e8b",
+      "sql": "SELECT selected_ids, decisions FROM memory_injection_traces WHERE created_at >= ?"
+    },
+    {
+      "file": "agent/memory-injection-trace.ts",
+      "hash": "dfb3f7b5992bda69",
+      "sql": "DELETE FROM memory_injection_traces WHERE created_at < ?"
+    },
+    {
+      "file": "agentic-memory/event-store.ts",
+      "hash": "601828e1a70e1b08",
+      "sql": "DELETE FROM memory_events WHERE event_time < ? AND json_extract(payload_json, '$.tier') = 'ephemeral'"
+    },
+    {
+      "file": "agentic-memory/event-store.ts",
+      "hash": "925c6439aff88cf8",
+      "sql": "SELECT * FROM memory_events WHERE ${wheres.join(\" AND \")} ORDER BY event_time DESC LIMIT ?"
+    },
+    {
+      "file": "agentic-memory/event-store.ts",
+      "hash": "a676d238677282b8",
+      "sql": "SELECT * FROM memory_events WHERE id IN (${ids.map(() => \"?\").join(\",\")}) AND ${wheres.join(\" AND \")}"
+    },
+    {
+      "file": "agentic-memory/event-store.ts",
+      "hash": "a7d8ab770e225599",
+      "sql": "SELECT count(*) AS n FROM memory_events"
+    },
+    {
+      "file": "agentic-memory/event-store.ts",
+      "hash": "d55032409322d52b",
+      "sql": "UPDATE memory_events SET answer_text = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/event-store.ts",
+      "hash": "e90f483fd3b4634f",
+      "sql": "SELECT kind, status, user_text, entities_json FROM memory_events WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "03f4b6cb38b8245d",
+      "sql": "SELECT * FROM ledger_records WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "3fdad40235554f54",
+      "sql": "UPDATE ledger_records SET superseded_by = ?, superseded_at = ?, supersede_reason = ? WHERE id = ? AND superseded_by IS NULL"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "45f73039e060ae4e",
+      "sql": "DELETE FROM ledger_records WHERE id IN (${expired.map(() => \"?\").join(\",\")})"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "6609c1b646f258b0",
+      "sql": "SELECT id FROM ledger_records WHERE superseded_by IS NOT NULL AND superseded_at < ?"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "9ce70a850309590c",
+      "sql": "SELECT * FROM ledger_records WHERE source_ref = ? ORDER BY created_at ASC, id ASC"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "ef6823ca67e2ffb3",
+      "sql": "SELECT * FROM ledger_records WHERE source_ref = ? AND superseded_by IS NULL ORDER BY created_at ASC, id ASC"
+    },
+    {
+      "file": "agentic-memory/ledger.ts",
+      "hash": "ff205eeb063ccb73",
+      "sql": "SELECT COUNT(*) AS total, SUM(CASE WHEN superseded_by IS NULL THEN 1 ELSE 0 END) AS active FROM ledger_records"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "064660fe2ae5e0c2",
+      "sql": "SELECT COUNT(*) AS n FROM life_episodes"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "31863eb2b7407c39",
+      "sql": "SELECT * FROM life_edges WHERE ${clauses.join(\" AND \")} ORDER BY updated_at DESC"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "46470263656e6775",
+      "sql": "SELECT COUNT(*) AS n FROM life_entities"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "76d834556688a0ef",
+      "sql": "SELECT COUNT(*) AS n FROM life_beliefs"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "80add767dcfcff42",
+      "sql": "SELECT COUNT(*) AS n FROM life_edges"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "afd08f42bc476376",
+      "sql": "UPDATE life_edges SET intimacy = ?, sentiment = ?, valid_from = COALESCE(?, valid_from), valid_to = COALESCE(?, valid_to), status = ?, confidence = COALESCE(?, confidence), source_refs_json = ?, sensitivity = ?, updated_at = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "e5f3ab114e2de066",
+      "sql": "UPDATE life_entities SET aliases_json = ?, last_seen_at = ?, confidence = ?, source_refs_json = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/life-model-store.ts",
+      "hash": "fca7b299d99c7704",
+      "sql": "SELECT COUNT(*) AS n FROM life_patterns"
+    },
+    {
+      "file": "agentic-memory/memory-bridge-service.ts",
+      "hash": "2166a2a98a0efff8",
+      "sql": "SELECT * FROM bridge_links ORDER BY id ASC"
+    },
+    {
+      "file": "agentic-memory/memory-bridge-service.ts",
+      "hash": "9c13dd00158b1b99",
+      "sql": "SELECT * FROM bridge_links WHERE forgotten_at IS NULL ORDER BY id ASC"
+    },
+    {
+      "file": "agentic-memory/memory-bridge-service.ts",
+      "hash": "bdc3294e551e9cf2",
+      "sql": "UPDATE bridge_links SET forgotten_at = ?, last_stage = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-bridge-service.ts",
+      "hash": "c469dc1627f35f84",
+      "sql": "UPDATE bridge_links SET mem0_ids = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-bridge-service.ts",
+      "hash": "cd77a1dcd12a7913",
+      "sql": "UPDATE bridge_links SET last_stage = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-bridge-service.ts",
+      "hash": "eb5dae55946c4909",
+      "sql": "SELECT id, mem0_ids FROM bridge_links WHERE forgotten_at IS NULL"
+    },
+    {
+      "file": "agentic-memory/memory-compile-ledger.ts",
+      "hash": "554bdfb5c8abc283",
+      "sql": "UPDATE memory_compile_runs SET status = 'completed', applied = ?, duplicated = ?, finished_at = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-compile-ledger.ts",
+      "hash": "77824a414bf28b7a",
+      "sql": "UPDATE memory_compile_runs SET status = 'running', started_at = ?, finished_at = NULL WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-compile-ledger.ts",
+      "hash": "d1a145bfec92cb62",
+      "sql": "DELETE FROM memory_compile_ops WHERE day < ?"
+    },
+    {
+      "file": "agentic-memory/memory-inbox.ts",
+      "hash": "1b62e77e088923b7",
+      "sql": "DELETE FROM memory_inbox WHERE id=?"
+    },
+    {
+      "file": "agentic-memory/memory-inbox.ts",
+      "hash": "1ee026bb6c950bfe",
+      "sql": "SELECT state, COUNT(*) AS count FROM memory_inbox GROUP BY state"
+    },
+    {
+      "file": "agentic-memory/memory-inbox.ts",
+      "hash": "3cf3f42a83af39b8",
+      "sql": "SELECT payload FROM memory_inbox WHERE state='pending' ORDER BY rowid"
+    },
+    {
+      "file": "agentic-memory/memory-inbox.ts",
+      "hash": "8b3f2e7e2ae97e62",
+      "sql": "INSERT INTO memory_inbox VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, state=excluded.state, error=excluded.error, updated_at=excluded.updated_at"
+    },
+    {
+      "file": "agentic-memory/memory-inbox.ts",
+      "hash": "a327f44b6ec14e60",
+      "sql": "DELETE FROM memory_inbox WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-inbox.ts",
+      "hash": "d6cd321a1b513e01",
+      "sql": "UPDATE memory_inbox SET state = 'pending' WHERE state = 'running'"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "1945579367c9bfad",
+      "sql": "UPDATE memory_lifecycle_ops SET status='pending' WHERE status='running'"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "604ff8f46a1fa258",
+      "sql": "SELECT * FROM memory_lifecycle_ops WHERE status IN ('pending', 'failed') AND op_id > ? ORDER BY op_id ASC LIMIT ?"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "6a9f35737285b01f",
+      "sql": "UPDATE memory_lifecycle_ops SET status = 'failed', error = ?, updated_at = ? WHERE op_id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "741194b87c4df6df",
+      "sql": "SELECT * FROM memory_lifecycle_ops WHERE op_id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "a39776be059e0a6d",
+      "sql": "UPDATE memory_lifecycle_ops SET status = 'completed', result_json = ?, error = NULL, updated_at = ? WHERE op_id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "a4e44f56b424707b",
+      "sql": "UPDATE memory_lifecycle_ops SET updated_at = ? WHERE op_id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-lifecycle-ops.ts",
+      "hash": "e83a72de6140dd4d",
+      "sql": "UPDATE memory_lifecycle_ops SET status = 'running', error = NULL, updated_at = ? WHERE op_id = ?"
+    },
+    {
+      "file": "agentic-memory/memory-projection-outbox.ts",
+      "hash": "09b117486e4ad7cc",
+      "sql": "SELECT 1 FROM memory_projection_outbox WHERE id=?"
+    },
+    {
+      "file": "agentic-memory/memory-projection-outbox.ts",
+      "hash": "0ac742685c35458a",
+      "sql": "DELETE FROM memory_projection_outbox WHERE id=?"
+    },
+    {
+      "file": "agentic-memory/memory-projection-outbox.ts",
+      "hash": "4928335b73fefe5f",
+      "sql": "SELECT * FROM memory_projection_outbox WHERE next_at<=? ORDER BY created_at, rowid LIMIT ?"
+    },
+    {
+      "file": "agentic-memory/memory-projection-outbox.ts",
+      "hash": "7ce21b773e671c9a",
+      "sql": "SELECT count(*) AS n FROM memory_projection_outbox"
+    },
+    {
+      "file": "agentic-memory/memory-projection-outbox.ts",
+      "hash": "dbd368582a6e8795",
+      "sql": "UPDATE memory_projection_outbox SET attempts=attempts+1,next_at=?,error=? WHERE id=?"
+    },
+    {
+      "file": "agentic-memory/memory-reinforcement.ts",
+      "hash": "36b537a4034980b7",
+      "sql": "UPDATE memory_reinforcement SET archived_at = ? WHERE mem0_id = ? AND archived_at IS NULL"
+    },
+    {
+      "file": "agentic-memory/memory-reinforcement.ts",
+      "hash": "5f4774f8a974a1c7",
+      "sql": "SELECT COUNT(*) AS n FROM memory_reinforcement WHERE archived_at IS NOT NULL"
+    },
+    {
+      "file": "agentic-memory/memory-reinforcement.ts",
+      "hash": "66e85852937c551d",
+      "sql": "SELECT mem0_id, access_count, last_access_at FROM memory_reinforcement WHERE mem0_id IN (${placeholders})"
+    },
+    {
+      "file": "agentic-memory/memory-reinforcement.ts",
+      "hash": "71efbfaf33fe39f5",
+      "sql": "SELECT mem0_id FROM memory_reinforcement WHERE archived_at IS NOT NULL AND mem0_id IN (${placeholders})"
+    },
+    {
+      "file": "agentic-memory/memory-reinforcement.ts",
+      "hash": "b78c3cefa0f807e6",
+      "sql": "DELETE FROM memory_reinforcement WHERE mem0_id IN (${placeholders})"
+    },
+    {
+      "file": "agentic-memory/memory-reinforcement.ts",
+      "hash": "cea1616ce0d6d63b",
+      "sql": "SELECT mem0_id FROM memory_reinforcement WHERE archived_at IS NOT NULL AND archived_at < ?"
+    },
+    {
+      "file": "agentic-memory/memory-suppression.ts",
+      "hash": "d478e1ebe9642e5c",
+      "sql": "INSERT OR IGNORE INTO memory_forgotten_identities VALUES (?,?,?)"
+    },
+    {
+      "file": "agentic-memory/provenance.ts",
+      "hash": "18eeebe4b1371ab6",
+      "sql": "UPDATE provenance_edges SET invalidated_at = ?, invalidated_by = ? WHERE derived_kind = 'ledger' AND derived_id = ? AND invalidated_at IS NULL"
+    },
+    {
+      "file": "agentic-memory/provenance.ts",
+      "hash": "231feff4574f8cf9",
+      "sql": "SELECT * FROM provenance_edges WHERE source_ref = ? ORDER BY created_at ASC, id ASC"
+    },
+    {
+      "file": "agentic-memory/provenance.ts",
+      "hash": "434d5c4d305ea14f",
+      "sql": "SELECT * FROM provenance_edges WHERE source_ref = ? AND invalidated_at IS NULL ORDER BY created_at ASC, id ASC"
+    },
+    {
+      "file": "agentic-memory/provenance.ts",
+      "hash": "842d207c043219b6",
+      "sql": "SELECT * FROM provenance_edges WHERE derived_kind = ? AND derived_id = ? AND invalidated_at IS NULL"
+    },
+    {
+      "file": "agentic-memory/provenance.ts",
+      "hash": "9ac7552f1b22d43b",
+      "sql": "SELECT COUNT(*) AS total, SUM(CASE WHEN invalidated_at IS NULL THEN 1 ELSE 0 END) AS active FROM provenance_edges"
+    },
+    {
+      "file": "agentic-memory/sqlite-memory-index.ts",
+      "hash": "3bb2524e1e6c0a39",
+      "sql": "INSERT INTO memory_index VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "file": "agentic-memory/sqlite-memory-index.ts",
+      "hash": "517e89613f9ace57",
+      "sql": "UPDATE memory_index SET text=?, vector=?, updated_at=? WHERE id=? AND model=?"
+    },
+    {
+      "file": "agentic-memory/sqlite-memory-index.ts",
+      "hash": "675c7ce90d8a9a18",
+      "sql": "SELECT id,text,metadata,created_at,updated_at FROM memory_index WHERE id=? AND model=?"
+    },
+    {
+      "file": "agentic-memory/sqlite-memory-index.ts",
+      "hash": "b3fa1b57a95ff241",
+      "sql": "DELETE FROM memory_index WHERE id=? AND model=?"
+    },
+    {
+      "file": "agentic-memory/sqlite-memory-index.ts",
+      "hash": "b552e1f883f34276",
+      "sql": "SELECT 1 FROM memory_index WHERE id=? AND model=?"
+    },
+    {
+      "file": "agentic-memory/sqlite-memory-index.ts",
+      "hash": "e4839f497812dbf5",
+      "sql": "INSERT INTO memory_index VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id,model) DO UPDATE SET metadata=excluded.metadata, vector=excluded.vector, updated_at=excluded.updated_at"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "050f138de3c2673d",
+      "sql": "SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active FROM structured_facts"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "0b2157afc6b283d5",
+      "sql": "SELECT * FROM structured_facts WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "3efac96433694229",
+      "sql": "DELETE FROM structured_facts WHERE id = ? AND status = 'active'"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "494a2e5d9c9d2f1b",
+      "sql": "UPDATE structured_facts SET updated_at = ?, confidence = COALESCE(?, confidence), event_time = COALESCE(?, event_time), valid_from = COALESCE(?, valid_from), valid_to = COALESCE(?, valid_to), observed_at = COALESCE(observed_at, ?) WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "4f211e35f0e71ae3",
+      "sql": "UPDATE structured_facts SET category = NULL"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "55e46568590f2d77",
+      "sql": "UPDATE structured_facts SET observed_at = created_at WHERE observed_at IS NULL"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "5727b14b645a7bad",
+      "sql": "UPDATE structured_facts SET metadata_json = ?, confirm_count = ?, confidence = CASE WHEN ? >= ? THEN max(COALESCE(confidence, 0), ?) ELSE confidence END WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "7fbf90b786148bb6",
+      "sql": "UPDATE structured_facts SET status = 'planned' WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "85b7e6067bd97b2f",
+      "sql": "UPDATE structured_facts SET updated_at = ?, confidence = max(COALESCE(confidence, 0), COALESCE(?, 0)), event_time = COALESCE(?, event_time), valid_from = COALESCE(?, valid_from), valid_to = COALESCE(?, valid_to), observed_at = COALESCE(observed_at, ?) WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "96609d2a8f4b1fa9",
+      "sql": "SELECT id, event_time FROM structured_facts WHERE valid_from IS NULL AND event_time IS NOT NULL"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "98f0503aada696f5",
+      "sql": "DELETE FROM memory_projection_outbox WHERE id=?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "a709a29fae489225",
+      "sql": "UPDATE structured_facts SET status = ?, superseded_at = ?, superseded_by = ?, valid_to = COALESCE(valid_to, ?) WHERE id = ? AND status = 'active'"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "b14a26273bec8464",
+      "sql": "UPDATE structured_facts SET valid_from = ?, valid_to = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "b540586d8a2e26f8",
+      "sql": "DELETE FROM structured_facts WHERE id = ? AND status NOT IN ('active','planned','lapsed')"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "c23124e5da5c884c",
+      "sql": "SELECT id, field FROM structured_facts WHERE category IS NULL"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "d2e9b508df98cc25",
+      "sql": "UPDATE structured_facts SET category = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "e578605bdc3b0bb7",
+      "sql": "UPDATE structured_facts SET status = 'confirmed_plan' WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/structured-fact-store.ts",
+      "hash": "f078ca16e2a6d876",
+      "sql": "UPDATE structured_facts SET status = 'superseded', superseded_at = ?, superseded_by = 'forget' WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/user-understanding-store.ts",
+      "hash": "6e65975b123a1239",
+      "sql": "UPDATE user_understanding SET status = 'reviewed', superseded_at = ?, superseded_by = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/user-understanding-store.ts",
+      "hash": "71651185dd929d9a",
+      "sql": "UPDATE user_understanding SET status = 'superseded', superseded_at = ?, superseded_by = ? WHERE id = ? AND status = ?"
+    },
+    {
+      "file": "agentic-memory/user-understanding-store.ts",
+      "hash": "86600bf38ac11cce",
+      "sql": "UPDATE user_understanding SET last_confirmed_at = ?, confidence = COALESCE(?, confidence), metadata_json = ? WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/user-understanding-store.ts",
+      "hash": "9344afc7926fb39a",
+      "sql": "UPDATE user_understanding SET status = 'superseded', superseded_at = ?, superseded_by = 'forget' WHERE id = ?"
+    },
+    {
+      "file": "agentic-memory/user-understanding-store.ts",
+      "hash": "d8af07bed2258a45",
+      "sql": "SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN status = 'reviewed' THEN 1 ELSE 0 END) AS reviewed, SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded FROM user_und"
+    },
+    {
+      "file": "agentic-memory/user-understanding-store.ts",
+      "hash": "f2aedfd89192c95f",
+      "sql": "SELECT * FROM user_understanding WHERE id = ?"
+    },
+    {
+      "file": "memory-primary/legacy-migration.ts",
+      "hash": "64e8df4882d6166b",
+      "sql": "SELECT * FROM structured_facts ORDER BY ${orderBy}"
+    },
+    {
+      "file": "memory-primary/legacy-migration.ts",
+      "hash": "e2817c214fcbf461",
+      "sql": "SELECT * FROM life_episodes ORDER BY created_at ASC"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "0ea114d158a3d5b9",
+      "sql": "SELECT COUNT(*) AS n FROM memory_episodes WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "257d55a2d32ed1b0",
+      "sql": "DELETE FROM memory_vectors WHERE owner_kind = ? AND owner_id = ? AND model = ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "44569a5c18645cc8",
+      "sql": "DELETE FROM memory_source_events WHERE expires_at IS NOT NULL AND expires_at <= ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "495d39d85806dcc9",
+      "sql": "SELECT COUNT(*) AS n FROM memory_vector_outbox WHERE status = 'pending'"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "5597315105b6410c",
+      "sql": "SELECT COUNT(*) AS n FROM memory_source_events"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "7424c0e610843e21",
+      "sql": "SELECT COUNT(*) AS n FROM memory_episodes WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "7ce1be452b5947fe",
+      "sql": "SELECT * FROM memory_episodes WHERE ${where.join(\" AND \")} ORDER BY occurred_at DESC LIMIT ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "a0042ae4382b03ed",
+      "sql": "SELECT status, COUNT(*) AS n FROM memory_facts GROUP BY status"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "ad5a8ca7fa66dc1b",
+      "sql": "UPDATE memory_vector_outbox SET attempts = attempts + 1, last_error = ?, status = CASE WHEN attempts + 1 >= 3 THEN 'failed' ELSE 'pending' END, updated_at = ? WHERE owner_kind = ? AND owner_id = ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "b56e516aaf8d7283",
+      "sql": "SELECT * FROM memory_vector_outbox WHERE status = 'pending' ORDER BY updated_at ASC LIMIT ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "c022637ffdeee4af",
+      "sql": "UPDATE memory_vector_outbox SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE owner_kind = ? AND owner_id = ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "cd840366857d5f79",
+      "sql": "SELECT * FROM memory_facts WHERE ${where.join(\" AND \")} ORDER BY updated_at DESC LIMIT ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "dc4b6a9fd7dfee92",
+      "sql": "DELETE FROM memory_vectors WHERE owner_kind = ? AND owner_id = ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "f1b0229367e9c664",
+      "sql": "SELECT COUNT(*) AS n FROM memory_vectors"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "1b1ed9287114d7dd",
+      "sql": "UPDATE intents SET ${sets.join(\", \")} WHERE id = @id"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "328331e8ace83169",
+      "sql": "INSERT INTO intents (${INTENT_COLUMNS.join(\", \")}) VALUES (${INTENT_COLUMNS.map((c) =>"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "3a818b345a57d38f",
+      "sql": "SELECT * FROM authorizations WHERE id = ?"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "42f883c8c1e2e896",
+      "sql": "SELECT * FROM intents WHERE channel = ? AND channel_order_id = ? ORDER BY created_at DESC LIMIT 1"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "45696c595f832177",
+      "sql": "SELECT * FROM intents WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "46db27d9deb7fdc8",
+      "sql": "SELECT * FROM intents WHERE id = ?"
+    },
+    {
+      "file": "payments/store.ts",
+      "hash": "5ae538e6399b7e32",
+      "sql": "UPDATE authorizations SET last_used_at = ? WHERE id = ?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "039dbba26aeedcc7",
+      "sql": "AND batch_id IN (SELECT id FROM proactive_batches WHERE state="
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "08137346ef5f1d01",
+      "sql": "UPDATE proactive_findings SET state='pending',batch_id=NULL,available_at=?,updated_at=? WHERE state IN ('claimed','selected') AND batch_id IN (SELECT id FROM proactive_batches WHERE state='invalidated')"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "1236692f11616e27",
+      "sql": "INSERT INTO proactive_batches VALUES (?,?,?,'reviewing',?,NULL,NULL,?)"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "172406bd27f53c34",
+      "sql": "INSERT OR IGNORE INTO proactive_barriers VALUES (?,?,?,?)"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "193a2688fac3380a",
+      "sql": ") AND batch_id IN (SELECT id FROM proactive_batches WHERE state="
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "19d72cac62ec622c",
+      "sql": "SELECT * FROM proactive_findings WHERE batch_id=? AND state='selected'"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "1f3615f1d17eea9a",
+      "sql": "UPDATE proactive_batches SET state='failed',error='lease_expired' WHERE state='reviewing' AND lease_until<=?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "2c5195e3b74a80a1",
+      "sql": "UPDATE proactive_findings SET state='claimed',batch_id=?,attempts=attempts+1,updated_at=? WHERE id=?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "311e0a4976042ad7",
+      "sql": "SELECT 1 FROM proactive_findings WHERE batch_id=? AND state IN ('claimed','selected') AND expires_at<=?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "336f4da93c893fab",
+      "sql": "UPDATE proactive_findings SET state='drop',reason=?,updated_at=? WHERE id=? AND state='pending'"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "369a609e397710f9",
+      "sql": "SELECT state FROM proactive_batches WHERE id=?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "3a386a6d4a8cd513",
+      "sql": "DELETE FROM proactive_batches WHERE created_at<? AND state NOT IN ('reviewing','ready','handed_off')"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "41a81ce015d80abc",
+      "sql": "UPDATE proactive_findings SET state='pending',batch_id=NULL,available_at=?,updated_at=? WHERE state='claimed' AND batch_id IN (SELECT id FROM proactive_batches WHERE state='reviewing' AND lease_until<=?)"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "68c31efde86ddc6a",
+      "sql": "UPDATE proactive_findings SET state=? WHERE batch_id=? AND state='selected'"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "82ee0803fd28eb39",
+      "sql": "UPDATE proactive_batches SET state=?,proposal=? WHERE id=?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "85bc716f4502c251",
+      "sql": "UPDATE proactive_findings SET state=CASE WHEN ? THEN 'quarantined' WHEN attempts>=3 THEN 'drop' ELSE 'pending' END,batch_id=NULL,reason=?,available_at=?,updated_at=? WHERE batch_id=? AND state='claimed'"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "a338d435c7f0bdf8",
+      "sql": "UPDATE proactive_findings SET state=CASE WHEN ?='defer' THEN CASE WHEN attempts>=3 THEN 'silent' ELSE 'pending' END ELSE ? END,reason=?,available_at=?,updated_at=? WHERE id=? AND state='claimed'"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "a7f8b63e3c6d012e",
+      "sql": "DELETE FROM proactive_findings WHERE expires_at<? AND state NOT IN ('pending','claimed','selected')"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "ab9a58b0ea2230a2",
+      "sql": "UPDATE proactive_batches SET state=?,error=? WHERE id=? AND state='reviewing'"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "bda230d776103542",
+      "sql": "SELECT * FROM proactive_findings WHERE state='pending' AND available_at<=? ORDER BY origin_at,id"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "c0ea3658de0eb8a9",
+      "sql": "SELECT 1 FROM proactive_findings WHERE id=?"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "c9022e449ba832e2",
+      "sql": "UPDATE proactive_batches SET state=? WHERE id=? AND state IN ('ready','handed_off')"
+    },
+    {
+      "file": "proactivity/review-store.ts",
+      "hash": "f40154a66cab94d0",
+      "sql": "UPDATE proactive_findings SET state='expired',updated_at=? WHERE state IN ('pending','claimed','selected') AND expires_at<=?"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "1304fea035fe25e3",
+      "sql": "AND id < (SELECT id FROM client_events WHERE name ="
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "1a5551a9a729b88e",
+      "sql": "SELECT COUNT(*) AS c FROM clients"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "3f2df1b56f07898f",
+      "sql": "SELECT COUNT(*) AS c FROM clients WHERE failures > 0"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "546371bea575b876",
+      "sql": "SELECT COALESCE(app_version,'') AS version, COUNT(*) AS count FROM clients GROUP BY app_version ORDER BY count DESC"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "6f6e913a3f5fc781",
+      "sql": "DELETE FROM client_events WHERE name = 'chat_turn_timing' AND id < (SELECT id FROM client_events WHERE name = 'chat_turn_timing' ORDER BY id DESC LIMIT 1 OFFSET 49999)"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "84af8cc37c7fb173",
+      "sql": "SELECT COALESCE(channel,'') AS c, COUNT(*) AS n FROM clients GROUP BY channel"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "b788b15cef46a38e",
+      "sql": "SELECT COUNT(*) AS c FROM clients ${whereSql}"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "d63cfe2d435b2662",
+      "sql": "DELETE FROM client_events WHERE id IN (SELECT id FROM client_events WHERE name = 'chat_turn_timing' AND received_at < ? LIMIT 1000)"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "de59fba56f8d121c",
+      "sql": "SELECT boot_status AS s, COUNT(*) AS c FROM clients GROUP BY boot_status"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "e4ea97cb4539b913",
+      "sql": "SELECT COUNT(*) AS c FROM clients WHERE last_boot_at >= ?"
+    },
+    {
+      "file": "routes/http/client-telemetry.ts",
+      "hash": "efcdd94f546420ba",
+      "sql": "SELECT boot_ms AS ms FROM clients WHERE boot_status IN ('bundledStarted','bundledAlreadyRunning') AND boot_ms IS NOT NULL ORDER BY boot_ms"
+    },
+    {
+      "file": "routes/http/feedback.ts",
+      "hash": "09184805260de3ba",
+      "sql": "SELECT COUNT(*) AS c FROM feedback"
+    },
+    {
+      "file": "routes/http/feedback.ts",
+      "hash": "46b24690d6bae5ff",
+      "sql": "SELECT COUNT(*) AS c FROM feedback ${whereSql}"
+    },
+    {
+      "file": "routes/http/feedback.ts",
+      "hash": "946baa288423d2c5",
+      "sql": "SELECT id FROM feedback WHERE id = ?"
+    },
+    {
+      "file": "routes/http/feedback.ts",
+      "hash": "bb41f0d21799d638",
+      "sql": "SELECT status, COUNT(*) AS c FROM feedback GROUP BY status"
+    },
+    {
+      "file": "routes/http/feedback.ts",
+      "hash": "c4d8087225f8dd49",
+      "sql": "UPDATE feedback SET status = @status, reply_note = COALESCE(@replyNote, reply_note), updated_at = @updatedAt WHERE id = @id"
+    },
+    {
+      "file": "routes/http/feedback.ts",
+      "hash": "df025742f6677aa8",
+      "sql": "SELECT MIN(created_at) AS t FROM feedback WHERE status = 'open'"
+    },
+    {
+      "file": "services/commitment-store.ts",
+      "hash": "54496368e19d6657",
+      "sql": "UPDATE commitments SET status = ?, updated_at = ?, fulfilled_at = ?, cancelled_at = ? WHERE id = ? AND status = 'active'"
+    },
+    {
+      "file": "services/commitment-store.ts",
+      "hash": "c5dda0751ac552a2",
+      "sql": "UPDATE commitments SET reminder_sent_at = ?, updated_at = ? WHERE id = ? AND kind = 'follow_up'"
+    },
+    {
+      "file": "services/commitment-store.ts",
+      "hash": "d57fbb1369251436",
+      "sql": "UPDATE commitments SET status = ?, updated_at = ?, fulfilled_at = ?, cancelled_at = ? WHERE id = ? AND kind = 'follow_up' AND status = 'active'"
+    },
+    {
+      "file": "services/followup-store.ts",
+      "hash": "f7dc434cb726bd61",
+      "sql": "SELECT * FROM commitments WHERE id = ? AND kind = 'follow_up' LIMIT 1"
+    },
+    {
+      "file": "services/geofence-service.ts",
+      "hash": "0dd9e01f5e5ed535",
+      "sql": "UPDATE geofence_states SET last_event = ?, last_event_at = ? WHERE fence_id = ?"
+    },
+    {
+      "file": "services/geofence-service.ts",
+      "hash": "39ddf652de071e44",
+      "sql": "SELECT * FROM geofence_states WHERE fence_id = ?"
+    },
+    {
+      "file": "services/geofence-service.ts",
+      "hash": "54d581fd6b18817b",
+      "sql": "DELETE FROM geofence_states WHERE fence_id = ?"
+    },
+    {
+      "file": "services/location-history-service.ts",
+      "hash": "93be78c3cbd05a0e",
+      "sql": "SELECT latitude, longitude, label FROM location_samples WHERE id = ?"
+    },
+    {
+      "file": "services/location-history-service.ts",
+      "hash": "c68163bb488c27de",
+      "sql": "DELETE FROM location_samples WHERE recorded_at < ?"
+    },
+    {
+      "file": "services/location-history-service.ts",
+      "hash": "c6bcfc586a947433",
+      "sql": "UPDATE location_samples SET label = COALESCE(?, label), city = COALESCE(NULLIF(city, ''), ?), district = COALESCE(NULLIF(district, ''), ?), region = COALESCE(NULLIF(region, ''), ?), country = COALESCE(NULLIF(country, ''), ?), timezone = COALESCE(NULLIF(timezone, ''), ?) WHERE id = ?"
+    },
+    {
+      "file": "services/memory-write-service.ts",
+      "hash": "152d8f0397437e6d",
+      "sql": "SELECT idempotency_key, candidate_id FROM memory_write_candidates"
+    },
+    {
+      "file": "services/memory-write-service.ts",
+      "hash": "36340032bcb0e9ca",
+      "sql": "UPDATE memory_write_candidates SET state=?, reason=?, claim_id=COALESCE(?, claim_id), updated_at=? WHERE candidate_id=?"
+    },
+    {
+      "file": "services/memory-write-service.ts",
+      "hash": "4cbc51728610a6ab",
+      "sql": "SELECT COUNT(*) AS count FROM memory_write_candidates WHERE state IN ('candidate','pending_review','pending_confirmation')"
+    },
+    {
+      "file": "services/memory-write-service.ts",
+      "hash": "f81efff67e25b6ca",
+      "sql": "SELECT * FROM memory_write_candidates WHERE state='candidate' ORDER BY updated_at, rowid"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "376fed7e1f04ea30",
+      "sql": "SELECT c.platform AS platform, COUNT(DISTINCT c.conversation_id) AS conversations, (SELECT COUNT(*) FROM mh_messages m WHERE m.platform = c.platform) AS messages FROM mh_conversations c GROUP BY c.platform ORDER BY messages DESC"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "618e2cbb9cbacc5c",
+      "sql": "SELECT COUNT(*) AS n FROM mh_messages"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "712dd867ae14e330",
+      "sql": "SELECT COUNT(*) AS n FROM mh_messages WHERE date(created_at, 'localtime') = date('now', 'localtime')"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "c5104d286f1decaa",
+      "sql": "SELECT COALESCE(SUM(direction = 'outbound'), 0) AS outbound, COALESCE(SUM(direction = 'inbound'), 0) AS inbound FROM mh_messages"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "c625b0e8613929a6",
+      "sql": "DELETE FROM mh_messages WHERE created_at < ?"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "d32bb85d6aac3472",
+      "sql": "SELECT date(created_at, 'localtime') AS day, COUNT(*) AS n FROM mh_messages WHERE created_at >= datetime('now', 'localtime', ?) GROUP BY day"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "db0480e563e19b50",
+      "sql": "SELECT * FROM mh_messages WHERE ${conds.join(\" AND \")} ORDER BY created_at DESC LIMIT ?"
+    },
+    {
+      "file": "services/message-hub-sqlite-store.ts",
+      "hash": "dd654c1de680bd5a",
+      "sql": "SELECT COUNT(*) AS n FROM mh_conversations"
+    },
+    {
+      "file": "services/payment-order-ledger.ts",
+      "hash": "b6335f656f9acb45",
+      "sql": "UPDATE orders SET status = @status, paid_at = COALESCE(@paidAt, paid_at), updated_at = @updatedAt WHERE out_trade_no = @outTradeNo"
+    },
+    {
+      "file": "services/payment-order-ledger.ts",
+      "hash": "c1acbff8b5c7e446",
+      "sql": "DELETE FROM orders WHERE mode = 'mock'"
+    },
+    {
+      "file": "services/payment-order-ledger.ts",
+      "hash": "fbe0db72beb9060e",
+      "sql": "SELECT mode, status, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS amountSum FROM orders"
+    }
+  ]
+}

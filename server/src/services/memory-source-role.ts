@@ -85,3 +85,51 @@ export function classifyMemorySourceRole(rawText: string): MemorySourceRole {
   if (TURN_ARCHIVE_RE.test(stripped) || /user[:=].+agent[:=]/i.test(stripped)) return "mixed";
   return "unknown";
 }
+
+/**
+ * 来源通道兜底（2026-12-23 写入角色根治）：文本形态猜不出角色时，按写入通道归属。
+ * 只认确定性通道前缀，猜不出仍是 unknown（不再把"没标记"默认当用户事实）。
+ */
+export function classifySourceChannelRole(source: string | undefined): MemorySourceRole {
+  const s = (source ?? "").trim().toLowerCase();
+  if (!s) return "unknown";
+  // 用户输入通道：真实用户侧归档/对话时间线/短期流水（2026-12-23：裸 chat 通道不再兜底成
+  // user——未标角色的 chat 写入很可能是助手/整合/回显文本，冒认用户事实会污染长期层；
+  // 带子通道的 chat:<turn/xxx> 视为用户通道，chat:assistant/tool/system 除外）
+  if (/^(user|conversation:timeline|short_term)/.test(s)) return "user";
+  if (/^chat:/.test(s) && !/^chat:(?:assistant|tool|system|mixed|unknown)/.test(s)) return "user";
+  if (/^(tool)/.test(s)) return "tool";
+  if (
+    /^(system|evolution|dream|write_association|association|knowledge_promotion|nightly|schema|memory:)/.test(
+      s,
+    )
+  ) {
+    return "system";
+  }
+  return "unknown";
+}
+
+/** 写入角色解析：显式 metadata 优先 → 文本标记 → 来源通道兜底。 */
+export function resolveMemorySourceRole(
+  rawRole: unknown,
+  text: string,
+  source?: string,
+): MemorySourceRole {
+  const explicit = normalizeMemorySourceRole(rawRole);
+  // 显式 unknown 等同于"没打标"：继续走文本/通道兜底（上游常把未判定的记录写成 unknown）
+  if (explicit && explicit !== "unknown") return explicit;
+  const classified = classifyMemorySourceRole(text);
+  if (classified !== "unknown") return classified;
+  return classifySourceChannelRole(source);
+}
+
+/**
+ * 召回白名单（2026-12-23）：默认只有"用户侧事实"可以进召回主列表。
+ *   - user：用户本人说过/确认过的；
+ *   - system：派生/巩固层（知识提升、联想、画像摘要）——带 derived 标记，按低权重参与；
+ *     assistant / mixed / tool / unknown 一律不进（除非用户明确问"你说过什么"）。
+ * 历史遗留的 unknown 桶（工具/旧归档/模型自写）由此不再冒充用户事实。
+ */
+export function isRecallEligibleRole(role: MemorySourceRole): boolean {
+  return role === "user" || role === "system";
+}

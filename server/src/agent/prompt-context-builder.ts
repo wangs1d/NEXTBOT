@@ -46,6 +46,7 @@ import { compileMemoryContext } from "./memory-context-compiler.js";
 import { markInjectedMemory } from "../services/memory-echo-guard.js";
 import type { ShortTermMemoryGatewayService } from "../services/short-term-memory-gateway.js";
 import { redactSensitiveText } from "../utils/redact.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
 import { hasRealProfileContent } from "../services/user-personalization/user-profile-store.js";
 
 /**
@@ -94,7 +95,7 @@ export function buildDeviceEnvironmentBlock(
       "回复保持口语短句，不写长文/多级列表；但数据类内容（行情、指标、多对象对比）" +
       "仍用紧凑的 markdown 表格交付——小屏读表格比读段落清楚，这条不随端收窄。" +
       "手机端没有可视内置浏览器，但浏览器能力与桌面端一致：" +
-      "购物比价/找最低价一律用 shopping.compare（action=prices；服务端浏览器执行，已导入 Cookie 自动注入；" +
+      "购物比价/找最低价一律用 shopping（action=prices；服务端浏览器执行，免登录源与已登录平台自动组池，未登录也先出真实候选价，已导入 Cookie 自动注入；" +
       "撞到登录墙会把二维码推到聊天，用户扫码后继续），不要用 web_search（action=web）凑答案；" +
       "需要在网页上动手（登录态、点按钮、翻页、填表单）用 browser_task：只写 goal（要拿到什么），执行交给浏览器子 Agent，" +
       "结果与证据回到聊天——不要自己编排 click/type 步骤；" +
@@ -719,13 +720,21 @@ export class PromptContextBuilder {
     // 的 slice(0,4) 当作召回条目丢弃，或块结构被拍平、hint 被正则误杀。
     // 追问场景适度压缩（仍注入，保留指代消解线索），非追问保持原长度。
     const workingMemorySummaryLimit = followUpTurn ? 300 : 600;
-    const workingMemorySummary = compactPromptBlock(input.workingMemorySummary, workingMemorySummaryLimit);
+    const workingMemorySummary = compactPromptBlock(
+      input.workingMemorySummary ? stripDisplayProtocol(input.workingMemorySummary) : input.workingMemorySummary,
+      workingMemorySummaryLimit,
+    );
     const recentConversationHistoryLimit = followUpTurn ? 500 : 900;
     const recentConversationHistory = compactPromptBlock(
-      input.recentConversationHistory,
+      input.recentConversationHistory
+        ? stripDisplayProtocol(input.recentConversationHistory)
+        : input.recentConversationHistory,
       recentConversationHistoryLimit,
     );
-    const compactDailyDigest = compactPromptBlock(dailyDigest, 420);
+    const compactDailyDigest = compactPromptBlock(
+      dailyDigest ? stripDisplayProtocol(dailyDigest) : dailyDigest,
+      420,
+    );
     // followUpAnchor 追问场景扩容：180 → 400 字，增加指代消解线索
     const followUpAnchorLimit = followUpTurn ? 400 : 180;
     const compactFollowUpAnchor = compactPromptBlock(followUpAnchor, followUpAnchorLimit);

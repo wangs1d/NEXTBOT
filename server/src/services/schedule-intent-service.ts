@@ -197,7 +197,7 @@ export class ScheduleIntentService {
       '    "recurrence": "none|daily|weekly|yearly",',
       '    "durationMinutes": "事件时长（分钟，整数，可选）。用户说了起止时间（如「9点到10点半开会」→ 90）或明确时长（「开会1小时」→ 60）时必须填写；只说「X点提醒我做某事」没有时长概念时省略",',
       '    "location": "事件地点（可选）。用户说了具体地点（如「去协和医院看牙」「首都机场T3」）就填；据此估算路程并安排提前提醒；没说地点就不填",',
-      '    "remindBeforeMinutes": "提前量提醒（分钟数组，可选）。仅当用户明确说出提前量（如「提前15分钟提醒我开会」→ [15]）时填写；用户没说就省略——提前量由服务端按事项时间/重要程度/地点决定，不要替用户默认填 [15]",',
+      '    "remindBeforeMinutes": "提前量提醒（分钟数组，可选）。仅当用户明确说出提前量（如「提前15分钟提醒我开会」→ [15]）时才填写；用户没说就省略——定时提醒只在 runAt 到点响，只有识别出真实路程/线上会议时服务端才会自动加出发提前段，绝不默认填 [15]，也不要把「12点叫我睡觉」这类定时提醒当成需要提前的事项",',
       '    "action": { "url": "https://...", "method": "POST", "body": {} }',
       "  }",
       "}",
@@ -680,6 +680,9 @@ function parseChineseHourToken(token: string): number | null {
 
 /** 根据 早上/下午/晚上 等修饰词将 1–11 点映射到 24 小时制（今晚/明晚 也按晚上算） */
 function applyDayPeriodHint(hours: number, text: string): number {
+  // 「晚上12点/半夜12点/凌晨12点」= 午夜 0 点（不是中午 12 点）——「中午12点/
+  // 下午12点/上午12点」保持 12。12点睡觉在夜间语境里唯一自然的解释就是 0 点。
+  if (/今晚|明晚|晚上|夜间|半夜|午夜|凌晨/.test(text) && hours === 12) return 0;
   if (/今晚|明晚|晚上|夜间|半夜|傍晚/.test(text) && hours >= 1 && hours <= 11) return hours + 12;
   if (/下午/.test(text) && hours >= 1 && hours <= 11) return hours + 12;
   return hours;
@@ -819,9 +822,19 @@ function parseDateTimeFromPrompt(text: string, timezone?: string, now: Date = ne
 
   const hm = parseHourMinuteFromPrompt(anchorText);
   if (!hm) return null;
-  const { hours, minutes } = hm;
+  let { hours, minutes } = hm;
   const tz = timezone?.trim();
   const base = tz ? getLocalDateInTimezone(now, tz) : now;
+  // 裸「12点」+ 睡觉语境（「12点叫我睡觉」）：夜间说这句话指的是午夜 0 点，
+  // 不是次日中午 12 点。旧解析会落到明天 12:00（提前 12 小时），夜间即时提醒必错。
+  if (
+    hours === 12 &&
+    /睡觉|入睡|睡了|就寝/.test(anchorText) &&
+    !/中午|午睡|上午|早上|明早|晚上|夜间|半夜|午夜|凌晨|今晚|明晚/.test(anchorText)
+  ) {
+    const nowClock = localClockOf(now.toISOString(), tz || "Asia/Shanghai");
+    if (nowClock && (nowClock.hour >= 18 || nowClock.hour < 5)) hours = 0;
+  }
   const target = new Date(
     base.getFullYear(),
     base.getMonth(),

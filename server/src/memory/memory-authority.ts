@@ -49,7 +49,8 @@ export type MemorySlotId =
   | "life_models"
   | "memory_events"
   | "commitments"
-  | "mem0"
+  | "memory_index"
+  | "memory_primary"
   | "cognition_graph"
   | "agent_name";
 
@@ -207,13 +208,15 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
   },
 
   // ───────────────────────── 长期域 ─────────────────────────
-  mem0: {
+  // 长期语义索引（原 Mem0 OSS 已下线，2026-12-23 起为内置 SQLite 索引 native-index.db）：
+  // 只是读侧投影/兼容检索面，不是权威源。
+  memory_index: {
     domain: "longterm",
-    authority: "mem0:default",
+    authority: "sqlite:native-index.db#memory_index",
     owner: "agentic-memory/ingest.ts",
     producers: [
       { id: "AgenticMemoryIngestService", file: "agentic-memory/ingest.ts" },
-      // 统一写入者 → 认知图 + Mem0 一次完成
+      // 统一写入者 → 认知图 + 长期索引一次完成
       { id: "MemoryBridgeService", file: "agentic-memory/memory-bridge-service.ts" },
       // 叙事门面的直写入口（无 bridge 时的降级路径）
       { id: "NarrativeMemoryFacade", file: "services/narrative-memory-port.ts" },
@@ -223,6 +226,23 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
     ],
     readers: ["MemoryCortex", "MemoryBridgeService", "MemoryLifecycleService"],
     forbiddenWrites: ["json:user-facts/*.json"],
+  },
+  // 独立事实主库（memory-primary）：L0 证据 / L1 事实 / L2 情景 / L3 关系的唯一权威物理源。
+  memory_primary: {
+    domain: "longterm",
+    authority: "sqlite:memory-primary.db#memory_facts",
+    owner: "memory-primary/store.ts",
+    producers: [
+      { id: "MemoryPrimaryStore", file: "memory-primary/store.ts" },
+      { id: "MemoryPrimaryService", file: "memory-primary/service.ts" },
+    ],
+    readers: [
+      "NarrativeMemoryPort",
+      "MemoryCenterRoute",
+      "MemoryClearService",
+      "MemoryForgetService",
+      "MemoryHealth",
+    ],
   },
   cognition_graph: {
     domain: "longterm",

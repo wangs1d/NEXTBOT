@@ -44,6 +44,7 @@ import {
   getLowSignalBufferMaxChars,
 } from "../agentic-memory/env.js";
 import { unifiedLlmClient } from "../external-model/unified-llm.js";
+import { decideMemoryAdmission } from "../memory-hub/admission.js";
 
 export type MemoryCandidate = {
   id?: string;
@@ -156,10 +157,14 @@ export class MemoryConsolidationService {
     actorId: string,
     text: string,
     highSignal: boolean,
+    cache?: Map<string, string | null>,
   ): Promise<{ currentProfile: string } | undefined> {
     if (!this.profileSnapshot) return undefined;
     if (!highSignal && !isProfileExtractHint(text)) return undefined;
+    // 同一 flush 内多次抽取复用同一份画像快照，避免每条候选重复读库/拼 markdown
+    if (cache?.has(actorId)) return { currentProfile: cache.get(actorId) ?? "" };
     const currentProfile = await this.profileSnapshot(actorId).catch(() => null);
+    cache?.set(actorId, currentProfile);
     return { currentProfile: currentProfile ?? "" };
   }
 
@@ -353,32 +358,111 @@ export class MemoryConsolidationService {
     const decided: DecidedCandidate[] = batch.filter((c) => c.prepared).map((candidate) => ({ candidate, ...candidate.prepared! }));
 
     // 回声过滤：注入过的记忆被模型复述的候选不入库
-    const accepted = batch.filter((c) => !c.prepared && !isMemoryEcho(actorId, c.text));
+    // 中心站准入：联想元评论/演化日志/路由噪声/主题词候选在进入抽取前直接丢弃（不烧 LLM）
+    const accepted = batch.filter((c) => {
+      if (c.prepared || isMemoryEcho(actorId, c.text)) return false;
+      const admission = decideMemoryAdmission({
+        text: c.text,
+        source: c.source,
+        sourceRole: c.sourceRole,
+        highSignal: c.highSignal,
+      });
+      return admission.destination !== "drop";
+    });
 
     // 统一抽取协议（高低信号同轨，消灭「低信号事实必须命中关键词才被
     // 结构化对待」的双轨根因）：高信号逐条抽取；低信号按 context 分桶
     // 合并后一次抽取（抽取产物 memories 即压缩后的独立陈述，不再单独摘要）。
     // 抽取不可用（无 key/LLM 失败）时回退旧路径：高信号 decideMemoryWrite、
     // 低信号 summarizeLowSignal + 启发式裁决。
+    const profileCache = new Map<string, string | null>();
     const high = accepted.filter((c) => c.highSignal);
-    for (const candidate of high) {
+    const nonUserHighDecided: DecidedCandidate[] = [];
+    for (const candidate of high.filter((c) => c.sourceRole !== "user")) {
+      nonUserHighDecided.push({
+        candidate,
+        decision: {
+          decision: "remember",
+          confidence: 0.9,
+          semanticClass: "temporary_context",
+          reasons: ["non_user_source_timeline"],
+          importance: 0.3,
+        },
+        text: candidate.text,
+      });
+    }
+    // 同一 flush 内的多条高信号用户候选合并成一次 extractUnified（与低信号桶同构）：
+    // 此前逐条调用，每句「记住…」都是一次 3.7k system prompt + 1.8k 画像指令的全量请求。
+    // 单条时保持原有 sourceEventId 精确回灌；多条时按 memberIds/sourceEventIds 聚合，
+    // 失败整批回灌（提取产物会缓存在 prepared 里，重试不再调 LLM）。
+    const highUser = high.filter((c) => c.sourceRole === "user");
+    if (highUser.length > 1) {
+      const sorted = [...highUser].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const combined = clampText(sorted.map((e) => `[${e.source}] ${e.text}`).join("\n\n---\n\n"));
       try {
-        if (candidate.sourceRole !== "user") {
-          decided.push({
-            candidate,
-            decision: {
-              decision: "remember",
-              confidence: 0.9,
-              semanticClass: "temporary_context",
-              reasons: ["non_user_source_timeline"],
-              importance: 0.3,
-            },
-            text: candidate.text,
-          });
-          continue;
-        }
         const profileContext = isMemoryUnifiedExtractEnabled()
-          ? await this.resolveProfileContext(actorId, candidate.text, true)
+          ? await this.resolveProfileContext(actorId, combined, true, profileCache)
+          : undefined;
+        const unified = isMemoryUnifiedExtractEnabled()
+          ? await extractUnified(combined, {
+              client: this.unifiedClient ?? undefined,
+              actorId,
+              sourceRef: sorted[0]!.source,
+              sources: sorted.map((candidate) => ({
+                id: candidate.eventId ?? candidate.id!,
+                text: candidate.text,
+                sourceRef: candidate.source,
+                observedAt: candidate.createdAt,
+                role: "user" as const,
+              })),
+              ...(profileContext ? { profileContext } : {}),
+            })
+          : null;
+        if (unified) {
+          const persistedText =
+            unified.memories.length > 0 ? unified.memories.join("\n") : combined.slice(0, 2000);
+          decided.push({
+            candidate: {
+              ...sorted[0]!,
+              memberIds: sorted.map((c) => c.id!),
+              sourceEventIds: sorted.flatMap((c) => (c.eventId ? [c.eventId] : [])),
+              text: persistedText,
+            },
+            decision: unifiedDecisionResult(unified),
+            text: persistedText,
+            unified,
+          });
+        } else {
+          for (const candidate of sorted) {
+            try {
+              const decision = await decideMemoryWrite(candidate.text, {
+                actorId,
+                source: candidate.source,
+                heuristicHint: "remember",
+              });
+              decided.push({ candidate, decision, text: candidate.text });
+            } catch (err) {
+              failed.push(candidate);
+              console.warn(
+                "[memory-consolidation] 高信号候选整合失败（单独回灌）:",
+                err instanceof Error ? err.message : err,
+              );
+            }
+          }
+        }
+      } catch (err) {
+        failed.push(...sorted);
+        console.warn(
+          "[memory-consolidation] 高信号合批整合失败（整批回灌）:",
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    if (highUser.length === 1) {
+      const candidate = highUser[0]!;
+      try {
+        const profileContext = isMemoryUnifiedExtractEnabled()
+          ? await this.resolveProfileContext(actorId, candidate.text, true, profileCache)
           : undefined;
         const unified = isMemoryUnifiedExtractEnabled()
           ? await extractUnified(candidate.text, {
@@ -412,6 +496,7 @@ export class MemoryConsolidationService {
         );
       }
     }
+    decided.push(...nonUserHighDecided);
 
     const low = accepted.filter((c) => !c.highSignal);
     const lowByContext = new Map<string, MemoryCandidate[]>();
@@ -430,7 +515,7 @@ export class MemoryConsolidationService {
 
       try {
         const profileContext = isMemoryUnifiedExtractEnabled()
-          ? await this.resolveProfileContext(actorId, combined, false)
+          ? await this.resolveProfileContext(actorId, combined, false, profileCache)
           : undefined;
         const unified = isMemoryUnifiedExtractEnabled()
           ? await extractUnified(combined, {
@@ -503,13 +588,25 @@ export class MemoryConsolidationService {
   /** 唯一落库出口：海马体 + Mem0（经 narrative port）+ KV summary 行。返回写失败需回灌的候选。 */
   private async egress(actorId: string, decided: DecidedCandidate[]): Promise<MemoryCandidate[]> {
     const egressFailed: MemoryCandidate[] = [];
-    const provenanceOf = (c: MemoryCandidate) => ({
-      sourceRole: c.record?.sourceRole ?? c.sourceRole ?? classifyMemorySourceRole(c.text),
-      ...(c.record ? { record: c.record } : {}),
-      ...(c.eventId ? { sourceEventId: c.eventId } : {}),
-      ...(c.sourceEventIds?.length ? { sourceEventIds: c.sourceEventIds } : {}),
-      ...(c.eventTime ? { eventTime: c.eventTime } : {}),
-    });
+    const provenanceOf = (c: MemoryCandidate) => {
+      const sourceRole = c.record?.sourceRole ?? c.sourceRole ?? classifyMemorySourceRole(c.text);
+      const admission = decideMemoryAdmission({
+        text: c.text,
+        source: c.source,
+        sourceRole,
+        highSignal: c.highSignal,
+      });
+      return {
+        sourceRole,
+        ...(c.record ? { record: c.record } : {}),
+        ...(c.eventId ? { sourceEventId: c.eventId } : {}),
+        ...(c.sourceEventIds?.length ? { sourceEventIds: c.sourceEventIds } : {}),
+        ...(c.eventTime ? { eventTime: c.eventTime } : {}),
+        ...(admission.tier ? { memoryTier: admission.tier } : {}),
+        hubReason: admission.reason,
+        ...(admission.expiresAt ? { expiresAt: admission.expiresAt } : {}),
+      };
+    };
     // Supersession：overwrite/mutable_fact 语义的候选先退役语义重合的旧记忆
     // Structured unified facts have exact supersession hooks. Never delete a
     // merely similar memory before the replacement has actually committed.
@@ -562,23 +659,25 @@ export class MemoryConsolidationService {
     }
     for (const group of legacyGroups.values()) {
       if (!this.deps.narrative) { egressFailed.push(...group.map((d) => d.candidate)); continue; }
-      const body = group.map((d) => d.text).join("\n");
-      const first = group[0]!.candidate;
-      try {
-        const outcome = await this.deps.narrative.writeDecided(actorId, body, first.source, {
-          context: first.context,
-          highSignal: true,
-          ...provenanceOf(first),
-        });
-        if (outcome?.persisted === false) throw new Error("Memory write not committed");
-        // A similarity hit is not proof of contradiction. Exact field/source
-        // supersession belongs to the lifecycle service, never fuzzy deletion.
-      } catch (err) {
-        egressFailed.push(...group.map((d) => d.candidate));
-        console.warn(
-          "[memory-consolidation] legacy 批量落库失败（候选回灌）:",
-          err instanceof Error ? err.message : err,
-        );
+      // 2026-12-23 修复：旧回退路径不再把多条候选拼成大 body 并硬编码 highSignal:true
+      // （低信号事件被抬成事实）；逐条按各自的 highSignal 真实落库，失败只回灌该条。
+      for (const d of group) {
+        try {
+          const outcome = await this.deps.narrative.writeDecided(actorId, d.text, d.candidate.source, {
+            context: d.candidate.context,
+            highSignal: d.candidate.highSignal,
+            ...provenanceOf(d.candidate),
+          });
+          if (outcome?.persisted === false) throw new Error("Memory write not committed");
+          // A similarity hit is not proof of contradiction. Exact field/source
+          // supersession belongs to the lifecycle service, never fuzzy deletion.
+        } catch (err) {
+          egressFailed.push(d.candidate);
+          console.warn(
+            "[memory-consolidation] legacy 批量落库失败（候选回灌）:",
+            err instanceof Error ? err.message : err,
+          );
+        }
       }
     }
 

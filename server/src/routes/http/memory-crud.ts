@@ -24,18 +24,45 @@ import { actorIdVariants } from "../../agentic-memory/actor-key.js";
 import { getGlobalMemoryInventory } from "../../brain/memory-inventory.js";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
+import {
+  forgetManualDerivedFromPrimary,
+  writeManualFactsToPrimary,
+} from "../../memory-primary/index.js";
 
 /**
- * 这条记忆 id 是否属于 `actorId`（按 mem0 的 user_id 分区逐变体确认）。
+ * 这条记忆 id 是否属于 `actorId`（按索引 actor_id 分区逐变体确认）。
  *
- * 读失败/查不到 → 视为不属于（fail-closed）：编辑和删除是破坏性操作，
- * 宁可回 404 也不赌。MemoryIndex 没有按 id 单查，只能逐变体翻自己的分区
- * （分区规模 = 单个用户的记忆条数，逐页翻到命中即停）。
+ * 优先用 MemoryIndex.getById(id, variant) 做带 actor 过滤的 O(1) 查询；实现不支持
+ * getById 时退回逐变体分页扫描。读失败/查不到 → 视为不属于（fail-closed）：编辑和
+ * 删除是破坏性操作，宁可回 404 也不赌。
  */
-async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolean> {
+async function findOwnedMemoryRecord(
+  actorId: string,
+  id: string,
+): Promise<{ record: Mem0Record; variant: string } | null> {
   const runtime = getAgenticMemoryRuntime();
-  if (!runtime?.memory) return false;
+  if (!runtime?.memory?.getById) return null;
+  const variants = new Set(actorIdVariants(actorId));
+  for (const variant of actorIdVariants(actorId)) {
+    try {
+      const item = (await runtime.memory.getById(id, variant)) as Mem0Record | null;
+      if (!item) continue;
+      const metaActor = item.metadata?.actorId;
+      if (metaActor && !variants.has(metaActor)) continue;
+      return { record: item, variant };
+    } catch {
+      /* 逐变体失败继续 */
+    }
+  }
+  return null;
+}
+
+async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolean> {
+  if (await findOwnedMemoryRecord(actorId, id)) return true;
+  const runtime = getAgenticMemoryRuntime();
+  if (!runtime?.memory || runtime.memory.getById) return false;
   const PAGE = 500;
+  const variants = new Set(actorIdVariants(actorId));
   for (const variant of actorIdVariants(actorId)) {
     try {
       for (let offset = 0; ; offset += PAGE) {
@@ -45,7 +72,7 @@ async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolea
           offset,
         })) as { results?: Mem0Record[] };
         const rows = page.results ?? [];
-        if (rows.some((r) => r.id === id)) return true;
+        if (rows.some((r) => r.id === id && (!r.metadata?.actorId || variants.has(r.metadata.actorId)))) return true;
         if (rows.length < PAGE) break;
       }
     } catch {
@@ -122,10 +149,17 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
     }
     try {
-      // 归属校验：只能改自己名下的记忆（mem0 按 user_id 分区，先确认这条 id 属于我）
-      const owned = await memoryEntryBelongsTo(actorId, id);
+      // 归属校验：只能改自己名下的记忆（索引层按 actor_id 过滤，逐变体确认归属）
+      const owned = await findOwnedMemoryRecord(actorId, id);
       if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在" });
-      await runtime.memory.update(id, content);
+      const before = owned.record;
+      await runtime.memory.update(id, content, owned.variant);
+      // 主库同步（唯一权威源）：旧文本承载的事实撤下，新值重新落 L1
+      const primary = getMemoryComponents().primary;
+      if (primary && before?.memory && before.memory.trim() !== content.trim()) {
+        forgetManualDerivedFromPrimary(primary, actorId, before.memory, "manual_edit");
+        writeManualFactsToPrimary(primary, actorId, content, { sourceRef: `memory-crud:update:${id}` });
+      }
       getGlobalMemoryInventory()?.invalidate(actorId);
       return { ok: true, id };
     } catch (err) {
@@ -147,13 +181,17 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
     }
     try {
-      // 归属校验：不能凭一个 id 删掉别人的记忆
-      const owned = await memoryEntryBelongsTo(actorId, id);
+      // 归属校验：不能凭一个 id 删掉别人的记忆（删除也带 actor 过滤，归属不符不记删除）
+      const owned = await findOwnedMemoryRecord(actorId, id);
       if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
-      const deleted = await runtime.lifecycle.deleteByIds([id]);
+      const before = owned.record;
+      const deleted = await runtime.lifecycle.deleteByIds([id], { actorId: owned.variant });
       if (deleted.length === 0) {
         return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
       }
+      // 主库同步：这条记忆承载的 L1 事实/情景一并遗忘
+      const primary = getMemoryComponents().primary;
+      if (primary && before?.memory) forgetManualDerivedFromPrimary(primary, actorId, before.memory, "manual_delete");
       getGlobalMemoryInventory()?.invalidate(actorId);
       return { ok: true, id };
     } catch (err) {
@@ -361,7 +399,9 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   // ─── 软抑制："别再提这个"（不删源，只降低主动提及）───
 
   /** 精排门控观测（P0-3）：跑几天真实对话后据此决定 adaptive 是否设默认 */
-  app.get("/api/memory/rerank-stats", async () => {
+  app.get("/api/memory/rerank-stats", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     return { ok: true, stats: getRerankStatsSnapshot() };
   });
 

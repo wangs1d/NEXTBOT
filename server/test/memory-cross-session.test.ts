@@ -60,6 +60,7 @@ test("跨会话：夜晚 journal 固化进长期图，新会话 recall 可命中
       if (!m) continue;
       await facade.ingest(actorId, `[日志固化 ${dateKey} ${m[1]}] ${m[3]}`, "journal:consolidate", {
         highSignal: false,
+        sourceRole: "user",
       });
     }
     await journal.markConsolidated(actorId, [dateKey]);

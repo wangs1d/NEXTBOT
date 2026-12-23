@@ -118,10 +118,12 @@ class AgentResultCard extends StatelessWidget {
         case "shopping_pay":
         case "shopping_shipment":
         case "shopping_login":
-          // 手机端购物卡族（2026-11-06 设计稿定稿）：候选轮播 / 规格 /
-          // 确认下单 / 支付 / 物流。载荷在 extra.shopping，按 stage 分发；
+        case "shopping_order":
+          // 手机端购物卡族：候选货架 / 商品页 / 支付前确认 / 支付 / 下单中+
+          // 下单汇总 / 物流。载荷在 extra.shopping，按 stage 分发；
           // 载荷缺失（旧服务端或历史消息）时回退既有卡，不炸也不空。
           final Widget? shoppingCard = buildShoppingCard(
+            context: context,
             data: data,
             cs: cs,
             onUserAction: onUserAction,
@@ -243,6 +245,7 @@ class AgentResultCard extends StatelessWidget {
           // 竖直列表卡已于 2026-11-13 删除：比价只有这一种形态。
           // 载荷缺失时（历史消息 / 旧服务端回执）回退通用卡，不白屏即可。
           final Widget? shoppingCompare = buildShoppingCard(
+            context: context,
             data: data,
             cs: cs,
             onUserAction: onUserAction,

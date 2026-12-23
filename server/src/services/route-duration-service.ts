@@ -40,7 +40,10 @@ export type TravelModeHint = "auto" | TravelMode;
 /** 坐标来源坐标系：客户端 GPS 是 WGS-84，高德要 GCJ-02 */
 export type CoordSystem = "wgs84" | "gcj02";
 
-/** 超过该时长（分钟）的路程视为跨城长途，超出「出发预留」策略的适用域 → 回退静态表 */
+/**
+ * 超过该时长（分钟）的路程视为跨城长途，超出「出发预留」策略的适用域 → 回退静态表。
+ * 注意：只用于出发预留策略，不能拿来拒绝路线估算本身（跨城长途是合法路线）。
+ */
 export const MAX_ROUTE_MINUTES = 480;
 
 /** auto 模式的步行阈值（与行程编排 amapTransport 同口径） */
@@ -708,7 +711,7 @@ export async function estimateTravelTime(input: TravelTimeInput): Promise<Travel
         mode === "walking"
           ? await amapWalkingRoute(originGeo, destGeo)
           : await amapDrivingRoute(originGeo, destGeo);
-      if (r && r.durationMin > 0 && r.durationMin <= MAX_ROUTE_MINUTES) {
+      if (r && Number.isFinite(r.durationMin) && r.durationMin > 0) {
         return {
           durationMin: r.durationMin,
           distanceKm: r.distanceKm,
@@ -723,7 +726,7 @@ export async function estimateTravelTime(input: TravelTimeInput): Promise<Travel
     if (input.osrmFallback) {
       const from: GeoPoint | string = originPoint ?? originText!;
       const r = await input.osrmFallback(from, destText);
-      if (r && typeof r.durationMin === "number" && r.durationMin > 0 && r.durationMin <= MAX_ROUTE_MINUTES) {
+      if (r && typeof r.durationMin === "number" && Number.isFinite(r.durationMin) && r.durationMin > 0) {
         return {
           durationMin: Math.round(r.durationMin),
           distanceKm: Math.round((Number(r.distanceKm) || 0) * 10) / 10,

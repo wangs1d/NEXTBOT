@@ -28,7 +28,7 @@
  */
 
 import { canonicalFactField } from "../../agentic-memory/profile-field-registry.js";
-import { embedViaLocalEndpoint } from "../../agentic-memory/local-embedding/local-embedding-endpoint.js";
+import { embedTexts } from "../openai-embedding-client.js";
 import { cosineSimilarity } from "../../brain/profile-context-recall.js";
 import type { ProfileOp, ProfileSectionKey } from "../../brain/user-profile-aggregator.js";
 import { parseFieldLine } from "./profile-fact-authority.js";
@@ -164,7 +164,7 @@ export interface ProfileIdentityOptions {
 export async function resolveProfileWriteIdentity(
   currentProfile: string,
   ops: readonly ProfileOp[],
-  embed: EmbedFn = embedViaLocalEndpoint,
+  embed: EmbedFn = embedTexts,
   options: ProfileIdentityOptions = {},
 ): Promise<ProfileWriteIdentityResult> {
   const decisions: string[] = [];

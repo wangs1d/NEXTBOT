@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  IDEAS_SYSTEM_RULES,
   IdeasService,
   overlapsBlockedText,
   parseIdeasOutput,
@@ -437,4 +438,14 @@ test("重合判定与输出解析的边界", () => {
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0]!.text, "这周外卖点得有点多，晚饭可以多在家做");
   assert.deepEqual(parseIdeasOutput("not json"), []);
+});
+
+test("系统规则：朗读/配音等素材不得当作本人情绪，重复请求不得过度解读", () => {
+  // 2026-12-21 线上实盘：用户三次让 Agent 把一段告别文案读成语音，想法却推成
+  // 「连着听了三遍、心里还没放下、晚上别闷着」——规则必须锁死这类越界解读。
+  assert.match(IDEAS_SYSTEM_RULES, /朗读、配音、翻译、改写、转发、引用、续写/);
+  assert.match(IDEAS_SYSTEM_RULES, /不代表他本人的经历或心情/);
+  assert.match(IDEAS_SYSTEM_RULES, /重复请求 ≠ 执着/);
+  assert.match(IDEAS_SYSTEM_RULES, /情绪\/人际类只认用户本人的明确表达/);
+  assert.match(IDEAS_SYSTEM_RULES, /时间以输入标注为准/);
 });

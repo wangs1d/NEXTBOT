@@ -9,6 +9,8 @@ import "package:http/http.dart" as http;
 import "package:path_provider/path_provider.dart";
 
 import "../core/config/api_config.dart";
+import "mobile_ideas_card.dart";
+import "mobile_ideas_page.dart";
 import "mobile_logistics_data.dart";
 import "mobile_logistics_page.dart";
 import "mobile_page_cache.dart";
@@ -215,6 +217,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   /// 账号切换时清空页面数据与在途请求归属（避免把旧账号内容带进新账号）。
+  /// 布局同账号分桶：旧布局若没跟着换桶，新账号首帧会拿旧账号的顺序/置顶
+  /// 展示并写脏新桶——这里一并清掉并按当前 actor 重读。
   void _resetForActorSwitch() {
     _dataActor = null;
     _data = const <String, dynamic>{};
@@ -222,6 +226,16 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     _loading = true;
     _fetchGeneration += 1;
     _fetching = false;
+    final String actor = ApiConfig.effectiveActorId;
+    if (_layoutActor != actor) {
+      _layoutActor = null;
+      _layoutSavedThisSession = false;
+      _order = <String>[];
+      _pins = <String?>[null, null];
+      _pinsTouched = false;
+      _autoExcluded = <String>{};
+      unawaited(_loadLayout());
+    }
     if (mounted) setState(() {});
   }
 
@@ -352,32 +366,285 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     });
   }
 
+  /// 布局对账（2026-12-21，**非破坏式**）：
+  /// 合法 id = 想法卡 + 顶部推荐故事（待取件 / 订阅将扣款）+ 中部大类卡
+  /// （快递/物流、账单、订阅、价格监控）+ 消息要事卡。
+  ///
+  /// 只做两件事：
+  ///  1. 清掉旧版本已永久下线的卡 id（mail / sms 等）；
+  ///  2. 把「当前合法但还没进 [_order]」的新卡并进来（顶部类排最前、其余排末尾）。
+  ///
+  /// **不删**当前数据里暂时缺席的合法卡 id（想法建议暂时为空、价格监控暂时没数据、
+  /// 待取件已取走、数据还没拉回来……）：它只从展示层过滤掉，位置/置顶/排除项
+  /// 原样留在布局里，数据回来时回到用户摆放的位置。
+  ///
+  /// 数据未到位（[_dataActor] == null）时直接跳过：启动首帧 [_loadLayout] 先于
+  /// 网络/缓存数据完成，此时 [_allCardIds] 只有固定大卡，拿它裁剪会把
+  /// idea / priceWatches / parcel:* / tracked:* / sub:* 全部洗掉——这就是
+  /// 「每次重启布局/顺序都回到默认」的根因（2026-12-21 修）。
   void _reconcileLayout() {
-    final List<_DynamicsCard> cards = _cards;
-    final Set<String> validIds =
-        cards.map((_DynamicsCard card) => card.id).toSet();
+    if (_dataActor == null) return;
+    final List<String> valid = _allCardIds();
+    final Set<String> validSet = valid.toSet();
+    bool known(String id) => validSet.contains(id) || _isKnownCardId(id);
     final Set<String> seen = <String>{};
-    final List<String> nextOrder = <String>[];
+    final List<String> kept = <String>[];
     for (final String id in _order) {
-      if (validIds.contains(id) && seen.add(id)) nextOrder.add(id);
+      if (known(id) && seen.add(id)) kept.add(id);
     }
-    for (final _DynamicsCard card in cards) {
-      if (seen.add(card.id)) nextOrder.add(card.id);
+    // 新出现的卡：顶部类（想法卡 / 推荐故事）插到信息流最前，其余补在末尾。
+    final List<String> newTop = <String>[];
+    final List<String> newTail = <String>[];
+    for (final String id in valid) {
+      if (!seen.add(id)) continue;
+      if (_isTopSlotKind(id)) {
+        newTop.add(id);
+      } else {
+        newTail.add(id);
+      }
     }
-    _order = nextOrder;
+    _order = <String>[...newTop, ...kept, ...newTail];
 
+    // 置顶 / 排除项只剔除永久下线 id；当前无数据的合法卡保留，避免
+    // 「移出的卡下次自动补位又抓回槽位 / 顶上去的卡重启后掉下来」。
     final Set<String> usedPins = <String>{};
     _pins = <String?>[
       for (int i = 0; i < 2; i++)
         if (i < _pins.length &&
             _pins[i] != null &&
-            validIds.contains(_pins[i]) &&
+            known(_pins[i]!) &&
             usedPins.add(_pins[i]!))
           _pins[i]
         else
           null,
     ];
-    _autoExcluded = _autoExcluded.intersection(validIds);
+    _autoExcluded = _autoExcluded.where(known).toSet();
+  }
+
+  /// 是否属于当前动态页的卡片 id 家族（含依赖服务端数据、可能暂时缺数据的卡）。
+  /// 用于布局对账时区分「暂时没数据的合法卡」与「旧版本已下线的废 id」。
+  static bool _isKnownCardId(String id) =>
+      _isTopSlotKind(id) ||
+      id == "parcel" ||
+      id == "bill" ||
+      id == "subscription" ||
+      id == "priceWatches" ||
+      id == "digest";
+
+  // —— 2026-12-21 动态页新版布局（想法卡回顶部槽 + 全部卡片可拖动互换）——
+
+  /// 想法建议（服务端 /api/dynamics 的 ideas 区块）：归一到 `{id,title,createdAt}`，
+  /// 兼容旧字段 text。为空表示当前没有建议，不出想法卡。
+  List<Map<String, dynamic>> get _ideaItems {
+    final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+    for (final Map<String, dynamic> raw in _listOf("ideas", "items")) {
+      final String title =
+          ((raw["title"] ?? raw["text"] ?? "") as Object? ?? "").toString();
+      if (title.trim().isEmpty) continue;
+      out.add(<String, dynamic>{
+        "id": raw["id"]?.toString() ?? "",
+        "title": title,
+        "createdAt": (raw["createdAt"] as num?)?.toInt() ?? 0,
+      });
+    }
+    return out;
+  }
+
+  static bool _isTopSlotKind(String id) =>
+      id == "idea" ||
+      id.startsWith("parcel:") ||
+      id.startsWith("tracked:") ||
+      id.startsWith("sub:");
+
+  /// 当前页面里全部卡片 id（默认顺序）：想法卡 → 顶部故事 → 大类卡 → 消息要事。
+  List<String> _allCardIds() {
+    final List<String> out = <String>[];
+    if (_ideaItems.isNotEmpty) out.add("idea");
+    for (final _TopStory s in _allStories()) {
+      if (!out.contains(s.id)) out.add(s.id);
+    }
+    out.addAll(<String>["parcel", "bill", "subscription"]);
+    if (_listOf("priceWatches", "items").isNotEmpty) out.add("priceWatches");
+    out.add("digest");
+    return out;
+  }
+
+  /// 顶部两个槽位：手动置顶优先；其余槽位由想法卡（永远占最前）和推荐故事
+  /// 按优先级自动补位（排除用户拖出去的卡）。大类卡只在被用户拖进槽时才进槽。
+  List<String?> get _layoutSlotIds {
+    final Set<String> validSet = _allCardIds().toSet();
+    final List<String?> slots = <String?>[null, null];
+    final Set<String> used = <String>{};
+    for (int i = 0; i < 2; i++) {
+      final String? id = i < _pins.length ? _pins[i] : null;
+      if (id != null && validSet.contains(id) && used.add(id)) slots[i] = id;
+    }
+    final List<_SlotCandidate> candidates = <_SlotCandidate>[];
+    if (validSet.contains("idea") &&
+        !used.contains("idea") &&
+        !_autoExcluded.contains("idea")) {
+      final List<Map<String, dynamic>> ideas = _ideaItems;
+      final int at = ideas.isEmpty
+          ? 0
+          : ((ideas.first["createdAt"] as num?) ?? 0).toInt();
+      candidates.add(_SlotCandidate("idea", 2000, 0, at));
+    }
+    for (final _TopStory s in _allStories()) {
+      if (used.contains(s.id) ||
+          _autoExcluded.contains(s.id) ||
+          !validSet.contains(s.id)) {
+        continue;
+      }
+      candidates.add(_SlotCandidate(s.id, s.priority, 0, s.at));
+    }
+    candidates.sort((_SlotCandidate a, _SlotCandidate b) {
+      final int byPriority = b.priority.compareTo(a.priority);
+      return byPriority != 0 ? byPriority : b.at.compareTo(a.at);
+    });
+    for (final _SlotCandidate c in candidates) {
+      final int empty = slots.indexOf(null);
+      if (empty < 0) break;
+      slots[empty] = c.id;
+      used.add(c.id);
+    }
+    return slots;
+  }
+
+  /// 信息流 = 全部卡 − 槽位占用的卡（同 id 不会既在槽里又在下面重复）。
+  /// 以用户保存的 [_order] 为准；[_order] 里暂时缺席的合法卡（数据未落地、
+  /// 刚并入等）按默认顺序兜底补在末尾，保证一张卡都不会漏显示。
+  List<String> get _layoutFeedIds {
+    final List<String?> slots = _layoutSlotIds;
+    final List<String> valid = _allCardIds();
+    final Set<String> validSet = valid.toSet();
+    final Set<String> emitted = <String>{};
+    final List<String> out = <String>[];
+    for (final String id in _order) {
+      if (validSet.contains(id) && !slots.contains(id) && emitted.add(id)) {
+        out.add(id);
+      }
+    }
+    for (final String id in valid) {
+      if (!_order.contains(id) && !slots.contains(id) && emitted.add(id)) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+
+  _TopStory? _storyById(String id) {
+    for (final _TopStory s in _allStories()) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  /// 拼一张大类卡的顶部小卡形态（拖进顶部槽或被挤出槽后回落信息流用）。
+  _TopStory _storyFromBig(_BigCardData d, String id) => _TopStory(
+        id: id,
+        eyebrow: d.label,
+        title: d.headline,
+        subtitle: d.subline,
+        priority: 0,
+        at: 0,
+        onTap: d.onTap,
+      );
+
+  _TopStory _digestStory() {
+    final List<Map<String, dynamic>> merged = _digestItems;
+    final List<Map<String, dynamic>> mail = _mailItems;
+    final List<Map<String, dynamic>> sms = _smsItems;
+    final String cap = merged.isEmpty
+        ? "暂无消息要事"
+        : <String>[
+            if (mail.isNotEmpty) "邮件 ${mail.length} 封",
+            if (sms.isNotEmpty) "短信 ${sms.length} 条",
+          ].join(" · ");
+    final String first = merged.isEmpty
+        ? ""
+        : (merged.first["title"]?.toString() ?? "").trim();
+    return _TopStory(
+      id: "digest",
+      eyebrow: "消息要事",
+      title: cap,
+      subtitle: first.isNotEmpty ? first : "点开查看全部消息",
+      priority: 0,
+      at: 0,
+      onTap: () => _openMessageDigest(),
+    );
+  }
+
+  /// 顶部/槽位里的小卡形态。
+  Widget _buildCompactCard(MobilePalette p, String id) {
+    if (id == "idea") {
+      final List<Map<String, dynamic>> ideas = _ideaItems;
+      if (ideas.isNotEmpty) {
+        return _IdeaCompactCard(
+          p: p,
+          item: ideas.first,
+          more: ideas.length - 1,
+          onTap: () => unawaited(_openIdeas()),
+        );
+      }
+    }
+    final _TopStory? story = _storyById(id);
+    if (story != null) return _TopStoryCard(p: p, story: story);
+    if (id == "digest") return _TopStoryCard(p: p, story: _digestStory());
+    final _BigCardData? big = _bigCardData()[id];
+    if (big != null) return _TopStoryCard(p: p, story: _storyFromBig(big, id));
+    return _TopStoryEmptySlot(p: p);
+  }
+
+  /// 信息流里的全宽卡形态（想法卡 = 单层圆角卡 MobileIdeasCard，不写名字、无按钮）。
+  Widget _buildLargeCardFor(MobilePalette p, String id) {
+    if (id == "idea") {
+      final List<Map<String, dynamic>> ideas = _ideaItems;
+      if (ideas.isEmpty) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        child: MobileIdeasCard(
+          items: ideas,
+          onOpen: () => unawaited(_openIdeas()),
+        ),
+      );
+    }
+    final _TopStory? story = _storyById(id);
+    if (story != null) {
+      final bool parcelStory =
+          id.startsWith("parcel:") || id.startsWith("tracked:");
+      return _LargeDynamicCard(
+        p: p,
+        icon: parcelStory
+            ? Icons.local_shipping_outlined
+            : Icons.autorenew_outlined,
+        label: story.eyebrow,
+        headline: story.title,
+        subline: story.subtitle,
+        onTap: story.onTap,
+      );
+    }
+    final _BigCardData? big = _bigCardData()[id];
+    if (big != null) {
+      return _LargeDynamicCard(
+        p: p,
+        icon: big.icon,
+        label: big.label,
+        headline: big.headline,
+        subline: big.subline,
+        onTap: big.onTap,
+      );
+    }
+    if (id == "digest") return _buildMessageDigestEntry(p);
+    return const SizedBox.shrink();
+  }
+
+  Future<void> _openIdeas() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MobileIdeasPage(client: widget.client),
+      ),
+    );
+    if (mounted) unawaited(_load(silent: true));
   }
 
   // —— 一类一卡：快递/物流、账单、邮件、短信、订阅各只有一张聚合卡 ——
@@ -653,8 +920,8 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   /// 信息流卡拖入槽位。原占位卡回落信息流并进入排除集——不排除的话它作为
   /// 最高优先级候选会在下一帧被自动补位抓回槽位，用户「移出」的意图就丢了。
   void _pinCard(String id, int slot) {
-    if (slot < 0 || slot > 1 || _slotIds[slot] == id) return;
-    final String? displaced = _slotIds[slot];
+    if (slot < 0 || slot > 1 || _layoutSlotIds[slot] == id) return;
+    final String? displaced = _layoutSlotIds[slot];
     setState(() {
       _pinsTouched = true;
       final List<String?> nextPins = List<String?>.of(_pins);
@@ -671,9 +938,9 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
   /// 槽位卡拖到另一个槽位：两槽互换。
   void _moveTopCardToSlot(String id, int targetSlot) {
-    final int sourceSlot = _slotIds.indexOf(id);
+    final int sourceSlot = _layoutSlotIds.indexOf(id);
     if (sourceSlot < 0 || sourceSlot == targetSlot) return;
-    final String? displaced = _slotIds[targetSlot];
+    final String? displaced = _layoutSlotIds[targetSlot];
     setState(() {
       _pinsTouched = true;
       final List<String?> nextPins = List<String?>.of(_pins);
@@ -701,9 +968,9 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   /// 槽位卡拖到信息流空白处（卡与卡之间的缝、末尾或信息流已空）：
   /// 同样移出置顶，按落点位置插进信息流；落点在哪张卡上半区之前就插到它前面。
   void _unpinToFeed(String id, int index) {
-    final List<_DynamicsCard> feed = _feedCards;
+    final List<String> feed = _layoutFeedIds;
     final String? beforeId =
-        index >= 0 && index < feed.length ? feed[index].id : null;
+        index >= 0 && index < feed.length ? feed[index] : null;
     setState(() {
       _pinsTouched = true;
       _pins = <String?>[
@@ -792,7 +1059,7 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
   }
 
   Widget _buildBody(MobilePalette p) {
-    final List<_TopStory> stories = _topStories();
+    final double screenW = MediaQuery.sizeOf(context).width;
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       // 顶部留白 = 状态栏 + 悬浮顶栏（128）+ 12 + 原有 10：默认内容起点在
@@ -805,15 +1072,211 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         bottom: 24,
       ),
       children: <Widget>[
-        _buildTopStories(p, stories),
+        _buildTopSlots(p, screenW),
         const SizedBox(height: 6),
-        ..._buildLargeCards(p),
-        _buildMessageDigestEntry(p),
+        ..._buildFeedList(p, screenW),
+        _buildFeedTail(p),
       ],
     );
   }
 
-  // —— 新布局（2026-12-19）：顶部两张自动推荐小卡 + 中部全宽大类卡 + 底部消息要事 ——
+  // —— 新布局（2026-12-21）：顶部两槽（想法卡优先 + 推荐故事）+ 全宽卡信息流 ——
+  // 所有卡片都长按可拖：槽位卡 ↔ 槽位卡互换、信息流卡拖进槽位置顶（原卡回落
+  // 信息流）、槽位卡拖到信息流卡上或尾部移出置顶、信息流卡之间拖到目标卡上换序。
+
+  Widget _buildTopSlots(MobilePalette p, double screenW) {
+    final List<String?> slots = _layoutSlotIds;
+    if (slots[0] == null && slots[1] == null) {
+      return DragTarget<_TopDragData>(
+        key: const ValueKey<String>("dynamics-slot-empty"),
+        onWillAcceptWithDetails: (DragTargetDetails<_TopDragData> details) =>
+            details.data.slot < 0,
+        onAcceptWithDetails: (DragTargetDetails<_TopDragData> details) {
+          _pinCard(details.data.id, 0);
+        },
+        builder: (BuildContext context, List<_TopDragData?> candidateData,
+            List<dynamic> rejectedData) {
+          final bool highlighted = candidateData.isNotEmpty;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: Container(
+              height: 76,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: highlighted
+                      ? p.textPrimary
+                      : p.divider.withValues(alpha: 0.65),
+                  width: highlighted ? 1.5 : 1,
+                ),
+              ),
+              child: Text(
+                "暂时没有新动态 · 有变化会出现在这里",
+                style: TextStyle(color: p.textMuted, fontSize: 12),
+              ),
+            ),
+          );
+        },
+      );
+    }
+    final double slotWidth = (screenW - 32 - 10) / 2;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+      child: SizedBox(
+        height: 102,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Expanded(child: _buildSlotTarget(p, 0, slots[0], slotWidth)),
+            const SizedBox(width: 10),
+            Expanded(child: _buildSlotTarget(p, 1, slots[1], slotWidth)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSlotTarget(
+      MobilePalette p, int slot, String? id, double width) {
+    return DragTarget<_TopDragData>(
+      key: ValueKey<String>("dynamics-slot-$slot"),
+      onWillAcceptWithDetails: (DragTargetDetails<_TopDragData> details) =>
+          details.data.id != id,
+      onAcceptWithDetails: (DragTargetDetails<_TopDragData> details) {
+        if (details.data.slot >= 0) {
+          _moveTopCardToSlot(details.data.id, slot);
+        } else {
+          _pinCard(details.data.id, slot);
+        }
+      },
+      builder: (BuildContext context, List<_TopDragData?> candidateData,
+          List<dynamic> rejectedData) {
+        final bool highlighted = candidateData.isNotEmpty;
+        if (id == null) {
+          return AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: highlighted ? p.textMuted : Colors.transparent,
+                width: 1.5,
+              ),
+            ),
+            child: _TopStoryEmptySlot(p: p),
+          );
+        }
+        return AnimatedScale(
+          duration: const Duration(milliseconds: 160),
+          scale: highlighted ? 1.015 : 1,
+          child: LongPressDraggable<_TopDragData>(
+            key: ValueKey<String>("dynamics-slot-card-$id"),
+            data: _TopDragData(id, slot),
+            delay: const Duration(milliseconds: 220),
+            onDragStarted: () {
+              _dragPause.value = true;
+              _slotDrag.value = true;
+            },
+            onDragUpdate: (DragUpdateDetails details) {
+              _dragGlobal = details.globalPosition;
+            },
+            onDragEnd: (_) {
+              _dragPause.value = false;
+              _slotDrag.value = false;
+              _dragGlobal = null;
+            },
+            feedback: _dragFeedback(
+              content: _buildCompactCard(p, id),
+              width: width,
+              height: 102,
+            ),
+            childWhenDragging:
+                _dragPlaceholder(context, _buildCompactCard(p, id)),
+            child: _buildCompactCard(p, id),
+          ),
+        );
+      },
+    );
+  }
+
+  List<Widget> _buildFeedList(MobilePalette p, double screenW) {
+    return <Widget>[
+      for (final String id in _layoutFeedIds)
+        _wrapFeedCard(p, id, () => _buildLargeCardFor(p, id), screenW),
+    ];
+  }
+
+  /// 信息流卡：长按拖动 + 作为落点接住其它卡（信息流卡换序 / 槽位卡移出置顶）。
+  Widget _wrapFeedCard(
+    MobilePalette p,
+    String id,
+    Widget Function() build,
+    double width,
+  ) {
+    return DragTarget<_TopDragData>(
+      key: ValueKey<String>("dynamics-feed-$id"),
+      onWillAcceptWithDetails: (DragTargetDetails<_TopDragData> details) =>
+          details.data.id != id,
+      onAcceptWithDetails: (DragTargetDetails<_TopDragData> details) {
+        final _TopDragData data = details.data;
+        if (data.slot >= 0) {
+          _moveTopCardToFeed(data.id, id);
+        } else {
+          setState(() => _moveOrderBefore(data.id, id));
+          _saveLayout();
+        }
+      },
+      builder: (BuildContext context, List<_TopDragData?> candidateData,
+          List<dynamic> rejectedData) {
+        final bool highlighted = candidateData.isNotEmpty;
+        return LongPressDraggable<_TopDragData>(
+          data: _TopDragData(id, -1),
+          delay: const Duration(milliseconds: 220),
+          onDragStarted: () => _dragPause.value = true,
+          onDragUpdate: (DragUpdateDetails details) {
+            _dragGlobal = details.globalPosition;
+          },
+          onDragEnd: (_) {
+            _dragPause.value = false;
+            _slotDrag.value = false;
+            _dragGlobal = null;
+          },
+          feedback: _dragFeedback(content: build(), width: width),
+          childWhenDragging: _dragPlaceholder(context, build()),
+          child: AnimatedScale(
+            duration: const Duration(milliseconds: 160),
+            scale: highlighted ? 1.015 : 1,
+            child: build(),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 拖拽槽位卡时，信息流末尾露出的「移出置顶」落点。
+  Widget _buildFeedTail(MobilePalette p) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _slotDrag,
+      builder: (BuildContext context, bool dragging, Widget? _) {
+        if (!dragging) return const SizedBox.shrink();
+        return DragTarget<_TopDragData>(
+          key: const ValueKey<String>("dynamics-feed-drop"),
+          onWillAcceptWithDetails: (DragTargetDetails<_TopDragData> details) =>
+              details.data.slot >= 0,
+          onAcceptWithDetails: (DragTargetDetails<_TopDragData> details) {
+            _unpinToFeed(details.data.id, _layoutFeedIds.length);
+          },
+          builder: (BuildContext context, List<_TopDragData?> candidateData,
+              List<dynamic> rejectedData) {
+            return _buildFeedDropTail(p, _layoutFeedIds.isEmpty);
+          },
+        );
+      },
+    );
+  }
+
+  // —— 当前卡片的展示数据与构建 ——
 
   List<Map<String, dynamic>> get _mailItems => _listOf("mail", "recent");
   List<Map<String, dynamic>> get _smsItems => _listOf("sms", "recent");
@@ -840,10 +1303,10 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     return 0;
   }
 
-  /// 顶部两张卡：从「待取件 / 订阅将扣款」里自动挑最要紧的两件，
-  /// 不做手动置顶——时间变化、处理完、跨天后每次刷新自动换。
+  /// 推荐故事全集（待取件 / 订阅 7 天内将扣款），按优先级排；
+  /// 顶部槽只取最靠前的（见 [_layoutSlotIds]），其余留作可拖回信息流的大卡。
   /// （邮件 / 短信不进顶部推荐，统一在底部合并的「消息要事」卡里。）
-  List<_TopStory> _topStories() {
+  List<_TopStory> _allStories() {
     final List<_TopStory> candidates = <_TopStory>[];
     final List<Map<String, dynamic>> parcels = _listOf("parcels", "recent");
     final List<Map<String, dynamic>> tracked = _listOf("parcels", "tracked");
@@ -916,55 +1379,17 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
     final Set<String> seen = <String>{};
     for (final _TopStory s in candidates) {
       if (seen.add(s.id)) out.add(s);
-      if (out.length >= 2) break;
     }
     return out;
   }
 
-  Widget _buildTopStories(MobilePalette p, List<_TopStory> stories) {
-    if (stories.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-        child: Container(
-          height: 76,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: p.divider.withValues(alpha: 0.65)),
-          ),
-          child: Text(
-            "暂时没有新动态 · 有变化会出现在这里",
-            style: TextStyle(color: p.textMuted, fontSize: 12),
-          ),
-        ),
-      );
-    }
-    final List<Widget> children = <Widget>[];
-    for (final _TopStory story in stories) {
-      if (children.isNotEmpty) children.add(const SizedBox(width: 10));
-      children.add(Expanded(child: _TopStoryCard(p: p, story: story)));
-    }
-    if (stories.length == 1) {
-      children.add(const SizedBox(width: 10));
-      children.add(Expanded(child: _TopStoryEmptySlot(p: p)));
-    }
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-      child: SizedBox(
-        height: 102,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: children,
-        ),
-      ),
-    );
-  }
-
   /// 中部大类卡：快递 / 物流、账单、订阅、价格监控。每类一张全宽大卡，
   /// 卡面只放一句现状 + 一句变化，点开进各自的详情页。
-  List<Widget> _buildLargeCards(MobilePalette p) {
-    final List<Widget> out = <Widget>[];
+  /// 中部大类卡的展示数据（快递 / 物流、账单、订阅、价格监控）。每类一张全宽
+  /// 大卡，卡面只放一句现状 + 一句变化，点开进各自的详情页。同一份数据也用来
+  /// 生成顶部小卡形态（用户把大类卡拖进顶部槽位时）。
+  Map<String, _BigCardData> _bigCardData() {
+    final Map<String, _BigCardData> out = <String, _BigCardData>{};
 
     // —— 快递 / 物流 ——
     final List<Map<String, dynamic>> recent = _listOf("parcels", "recent");
@@ -1029,14 +1454,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       parcelHeadline = "暂无快递动态";
       parcelSub = "有包裹变化会出现在这里";
     }
-    out.add(_LargeDynamicCard(
-      p: p,
+    out["parcel"] = _BigCardData(
       icon: Icons.local_shipping_outlined,
       label: "快递 / 物流",
       headline: parcelHeadline,
       subline: parcelSub,
       onTap: () => _openLogisticsDetail(context, recent),
-    ));
+    );
 
     // —— 账单 ——
     final _MonthlyView? m = _monthly == null ? null : _MonthlyView(_monthly!);
@@ -1055,14 +1479,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       billHeadline = "暂无账单";
       billSub = "连接邮箱后账单自动入账";
     }
-    out.add(_LargeDynamicCard(
-      p: p,
+    out["bill"] = _BigCardData(
       icon: Icons.receipt_outlined,
       label: "账单",
       headline: billHeadline,
       subline: billSub,
       onTap: () => unawaited(_openBillsPage(context)),
-    ));
+    );
 
     // —— 订阅 ——
     final List<Map<String, dynamic>> subs = _listOf("subscriptions", "items");
@@ -1089,14 +1512,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
       subHeadline = "暂无订阅";
       subSub = "点开管理订阅";
     }
-    out.add(_LargeDynamicCard(
-      p: p,
+    out["subscription"] = _BigCardData(
       icon: Icons.autorenew_outlined,
       label: "订阅",
       headline: subHeadline,
       subline: subSub,
       onTap: () => unawaited(_openSubscriptions(context)),
-    ));
+    );
 
     // —— 价格监控（有监控才出卡；没数据不占位）——
     final List<Map<String, dynamic>> watches = _listOf("priceWatches", "items");
@@ -1119,14 +1541,13 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
         watchHeadline = "${watches.length} 个商品在盯价";
         watchSub = "「$query」目标 ¥${_fmtAmount(target ?? 0)}";
       }
-      out.add(_LargeDynamicCard(
-        p: p,
+      out["priceWatches"] = _BigCardData(
         icon: Icons.trending_down_rounded,
         label: "价格监控",
         headline: watchHeadline,
         subline: watchSub,
         onTap: () => _openPriceWatches(watches),
-      ));
+      );
     }
     return out;
   }
@@ -1191,16 +1612,23 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
 
   /// 底部「消息要事」：邮件 + 短信合并成**一张**全宽大卡（2026-12-20 用户定），
 /// 卡内按时间新→旧平铺最新 3 条（每条带「邮件 / 短信」来源标），点卡进统一消息流。
-Widget _buildMessageDigestEntry(MobilePalette p) {
+/// 邮件 + 短信合并成一条按时间新→旧的消息流（消息要事大卡与顶部小卡共用）。
+  List<Map<String, dynamic>> get _digestItems {
+    final List<Map<String, dynamic>> mail = _mailItems;
+    final List<Map<String, dynamic>> sms = _smsItems;
+    return <Map<String, dynamic>>[
+      for (final Map<String, dynamic> m in mail)
+        <String, dynamic>{...m, "_source": "邮件"},
+      for (final Map<String, dynamic> m in sms)
+        <String, dynamic>{...m, "_source": "短信"},
+    ]..sort((a, b) =>
+        ((b["at"] as num?) ?? 0).compareTo((a["at"] as num?) ?? 0));
+  }
+
+  Widget _buildMessageDigestEntry(MobilePalette p) {
   final List<Map<String, dynamic>> mail = _mailItems;
   final List<Map<String, dynamic>> sms = _smsItems;
-  final List<Map<String, dynamic>> merged = <Map<String, dynamic>>[
-    for (final Map<String, dynamic> m in mail)
-      <String, dynamic>{...m, "_source": "邮件"},
-    for (final Map<String, dynamic> m in sms)
-      <String, dynamic>{...m, "_source": "短信"},
-  ]..sort((a, b) =>
-      ((b["at"] as num?) ?? 0).compareTo((a["at"] as num?) ?? 0));
+  final List<Map<String, dynamic>> merged = _digestItems;
 
   final List<Widget> children = <Widget>[
     Padding(
@@ -1975,7 +2403,128 @@ void _openMessageDigest({String initialFilter = "全部"}) {
 
 /// 一个消息来源（邮件 / 短信…）已在数据面用 `_source` 标记，这里不再单列来源类。
 
-/// 顶部小卡的展示数据（由当前动态数据自动算出，不落盘、不可手动置顶）。
+/// 中部大类卡的展示数据（全宽大卡与顶部小卡形态共用）。
+class _BigCardData {
+  const _BigCardData({
+    required this.icon,
+    required this.label,
+    required this.headline,
+    required this.subline,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final String headline;
+  final String subline;
+  final VoidCallback onTap;
+}
+
+/// 顶部槽位自动补位候选（想法卡 / 推荐故事）。
+class _SlotCandidate {
+  const _SlotCandidate(this.id, this.priority, this.tier, this.at);
+
+  final String id;
+  final int priority;
+
+  /// 预留的层级位（目前按 priority 比较）。
+  final int tier;
+  final int at;
+}
+
+/// 顶部槽里的想法卡小卡形态（2026-12-21）：灯泡徽标 + 相对时间 + 正文最多 3 行，
+/// 不写「想法」文案、不放「让它去办」按钮（它只是建议，不是待办）；点开看全部。
+class _IdeaCompactCard extends StatelessWidget {
+  const _IdeaCompactCard({
+    required this.p,
+    required this.item,
+    required this.more,
+    this.onTap,
+  });
+
+  final MobilePalette p;
+  final Map<String, dynamic> item;
+  final int more;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final String title = item["title"]?.toString() ?? "";
+    final int at = (item["createdAt"] as num?)?.toInt() ?? 0;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(14, 9, 12, 9),
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: p.divider.withValues(alpha: 0.65)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Icon(Icons.lightbulb_outline,
+                      size: 15, color: p.textPrimary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _ideaAgo(at),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: p.textMuted, fontSize: 11),
+                    ),
+                  ),
+                  if (more > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 2),
+                      child: Text(
+                        "还有 $more 条",
+                        style: TextStyle(color: p.textMuted, fontSize: 11),
+                      ),
+                    ),
+                  Icon(Icons.chevron_right_rounded,
+                      size: 18, color: p.textMuted),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    height: 1.3,
+                    letterSpacing: -0.1,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _ideaAgo(int at) {
+  if (at <= 0) return "";
+  final int min = (DateTime.now().millisecondsSinceEpoch - at) ~/ 60000;
+  if (min < 1) return "刚刚";
+  if (min < 60) return "$min 分钟前";
+  final int hours = min ~/ 60;
+  if (hours < 24) return "$hours 小时前";
+  return "${hours ~/ 24} 天前";
+}
+
+/// 顶部小卡的展示数据（由当前动态数据自动算出，顶部槽位可拖拽换位、落盘）。
 class _TopStory {
   const _TopStory({
     required this.id,

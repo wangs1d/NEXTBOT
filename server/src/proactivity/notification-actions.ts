@@ -73,7 +73,7 @@ export const MAX_REPLY_ROUNDS = 3;
  * 值得给「回复」输入框的主动消息种类（§4.2 表「跟进 / 闲聊」那一行）。
  * 判定集中在这里：新增种类加一行即可，别处不写字面量。
  */
-export const REPLYABLE_KINDS: ReadonlySet<string> = new Set(["agent_pulse", "task_followup"]);
+export const REPLYABLE_KINDS: ReadonlySet<string> = new Set(["agent_pulse", "task_followup", "agent_chat"]);
 
 /** 构造回复/打开对话按钮只需要这两样（提案本体结构上就满足，执行器在后续轮次
  *  手上只有意图，所以类型放轻到这里） */

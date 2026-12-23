@@ -1,4 +1,5 @@
 import { getDataDir } from "../config/data-dir.js";
+import { DELEGATION_MODEL_RESULT_KEY } from "../agents/envelope.js";
 // P3 时序归一：生成前跑一次场景 pre-plan，让场景持有的内容边界真正进 prompt
 import {
   planPreRenderScene,
@@ -99,6 +100,7 @@ import { guardImagePartsForModel } from "../vision/image-normalize.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { compactToolOutputForLlm } from "../tokenjuice/compactor.js";
 import { slimToolForModel } from "../tools/tool-search/schema-slimmer.js";
+import { buildExpertEntryChatTools } from "../agents/entry-tools.js";
 import {
   executeBridge,
   isToolFaceMetaName,
@@ -120,7 +122,7 @@ import {
   sanitizeChatMessagesForApi,
 } from "./chat-thread-sanitize.js";
 import {
-  applyPromptCacheMessages,
+  applyToolWaveCacheMessages,
   type PrefixCacheRequest,
 } from "./prefix-cache.js";
 import {
@@ -404,6 +406,9 @@ function resolveBaseToolExecutionTimeoutMs(registryToolName: string): number {
   // 搜索+提取），不在线时并行 headless；登录门还可能在工具调用内等用户扫码
   // （SHOPPING_LOGIN_WAIT_MS 默认 120s）——「停下等人」是流程的一部分，预算必须覆盖，
   // 绝不 30s 腰斩。复合后无法按动作区分，统一取最长的 prices 档。
+  // shopping：购物统一复合入口（2026-12-23）——prices 比价、order_place 两阶段下单都在
+  // 同一入口下；复合后按入口名取最长档（与下方按有效工具名的档位等价，保留旧档作兜底）。
+  if (registryToolName === "shopping") return 300_000;
   if (registryToolName === "shopping.compare") return 300_000;
   if (registryToolName === "shopping.order.search") return 90_000;
   if (registryToolName === "shopping.order.place") return 180_000;
@@ -453,6 +458,23 @@ function resolveBaseToolExecutionTimeoutMs(registryToolName: string): number {
       10,
     );
     return Math.max(defaultMs, Number.isFinite(navMs) && navMs > 0 ? navMs : 60_000);
+  }
+  // bluetooth 是复合工具（2026-12-22；scan/paired/info/read/write/notify/pair/rfcomm/...）：
+  // 复合后无法按 action 区分预算（同 travel / shopping.compare 口径），统一取最长档——
+  // scan(transport=both) 两段扫描 + python 冷启动实测可到 20s+，notify 默认 10s、
+  // pair 默认 30s、rfcomm 连接+监听可到 30s+；handler 内部已按 action 计算子进程超时
+  // 并上限 55s，外层给 65s 兜底，避免外层先超时产生孤儿进程。
+  if (registryToolName === "bluetooth") {
+    const btMs = Number.parseInt(process.env.TOOL_TIMEOUT_BLUETOOTH_MS ?? "65000", 10);
+    return Math.max(defaultMs, Number.isFinite(btMs) && btMs > 0 ? btMs : 65_000);
+  }
+  // home 是复合工具（2026-12-22；Home Assistant 适配：status/configure/areas/entities/state/
+  // control/scenes/run_scene）：单次 HA REST 请求 12s 超时，control 可能串行多次服务调用 + 最多
+  // 5s 状态轮询校验（verify 等待），冷启动/HA 在树莓派上慢时叠加可到 20s+。外层给 45s 兜底，
+  // 避免外层先超时把已发出的控制打成失败；handler 内部每步都有自己的超时。
+  if (registryToolName === "home") {
+    const homeMs = Number.parseInt(process.env.TOOL_TIMEOUT_HOME_MS ?? "45000", 10);
+    return Math.max(defaultMs, Number.isFinite(homeMs) && homeMs > 0 ? homeMs : 45_000);
   }
   // 按工具类别分级超时：快工具给短超时，防止上游慢响应把整个 turn 卡到 30s
   const classTimeouts: Record<string, number> = {
@@ -948,6 +970,15 @@ function sortedByName(tools: ChatCompletionTool[]): ChatCompletionTool[] {
   return [...tools].sort((a, b) => apiToolNameOf(a).localeCompare(apiToolNameOf(b)));
 }
 
+function extractUiToolResult(result: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!result || typeof result !== "object") return {};
+  if (DELEGATION_MODEL_RESULT_KEY in result) {
+    const { [DELEGATION_MODEL_RESULT_KEY]: _omit, ...rest } = result;
+    return rest;
+  }
+  return result;
+}
+
 function snapshotOf(tools: ChatCompletionTool[]): SessionToolSnapshot {
   return { tools, byName: new Map(tools.map((t, i) => [apiToolNameOf(t), i])) };
 }
@@ -1188,6 +1219,9 @@ export function getBuiltinAgentChatTools(): ChatCompletionTool[] {
       );
     }),
     ...COMPOSITE_CHAT_TOOLS,
+    // 2026-12-23 全量收编：无现役复合入口的专家（code/picture/memory/plan/local_service）
+    // 由 manifest.actionTools 派生入口 schema，作为主 Agent 常驻复合槽暴露。
+    ...buildExpertEntryChatTools(),
   ];
   return _builtinToolsCache;
 }
@@ -1524,12 +1558,6 @@ async function* singleChunkSource(chunk: NormalChatChunk): AsyncGenerator<Normal
 /**
  * 工具结果充分性提示：明确告诉 LLM「结果已完整」，减少不确定驱动的重复调用。
  */
-/**
- * 把一行「本轮进度」事实贴到最后一条 user 消息尾部（不改原数组）。
- *
- * 为什么贴尾部而不是 system：system 每波变化会让整段前缀失效；尾部追加只让
- * 最后一条消息变新，前面的 system + 历史仍是同一前缀，缓存照常命中。
- */
 /** 台账摘要字段优先序：先找工具自己声明的结论字段，再退到通用文本字段（content 兜底）。 */
 const LEDGER_BRIEF_FIELDS = ["summary", "digest", "answer", "reply", "text", "content", "message", "title", "error"] as const;
 
@@ -1568,30 +1596,6 @@ function briefToolOutcome(result: unknown, ok: boolean): string {
  */
 const EMPTY_FINALIZE_INSTRUCTION =
   "工具已经执行完毕，结果就在上面的对话里。请直接回答用户的问题：给出结论和关键数据，不要再调用工具。";
-
-function injectTurnProgressLine(
-  msgs: ChatCompletionMessageParam[],
-  line: string,
-): ChatCompletionMessageParam[] {
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (!msg || msg.role !== "user") continue;
-    const out = msgs.slice();
-    const content = msg.content;
-    if (typeof content === "string") {
-      out[i] = { ...msg, content: `${content}\n\n${line}` } as ChatCompletionMessageParam;
-    } else if (Array.isArray(content)) {
-      out[i] = {
-        ...msg,
-        content: [...content, { type: "text" as const, text: line }],
-      } as ChatCompletionMessageParam;
-    } else {
-      return msgs;
-    }
-    return out;
-  }
-  return msgs;
-}
 
 function buildToolSufficiencyHint(toolName: string, content: string | undefined): string {
   if (!content || content.length < 8) return "";
@@ -2243,10 +2247,18 @@ export async function streamCompletionWithTools(
       } catch (e) {
         exec = { ok: false, result: { error: (e as Error)?.message ?? String(e), ...(isToolExecutionTimeoutError(e) ? { timeout: true, errorCode: "TOOL_TIMEOUT" } : {}) } };
       }
+      const detDelegatedResult =
+        exec.result && typeof exec.result === "object"
+          ? (exec.result as Record<string, unknown>)[DELEGATION_MODEL_RESULT_KEY]
+          : undefined;
+      const detResultForLlm =
+        detDelegatedResult && typeof detDelegatedResult === "object"
+          ? (detDelegatedResult as Record<string, unknown>)
+          : exec.result;
       const compacted = await compactToolOutputForLlm({
         toolName: registryName,
         ok: exec.ok,
-        result: exec.ok ? exec.result : { error: exec.result.error ?? exec.result },
+        result: exec.ok ? detResultForLlm : { error: exec.result.error ?? exec.result },
         preferredMaxChars: budgetForTool(registryName),
         stripKeys: getToolResultStripKeys(registryName),
       });
@@ -2407,23 +2419,10 @@ export async function streamCompletionWithTools(
           logPrefix: "[openai-tool-loop]",
         },
       );
-      let requestMessages = options?.requestSystemMessages
-        ? applyPromptCacheMessages(
-            sanitizedMessages,
-            options.requestSystemMessages,
-            options.tailDynamicContext,
-          )
-        : sanitizedMessages;
-      // 请求层图片守卫（2026-12-14 根修）：存量会话历史里可能已存着超过 8192px
-      // 的图（入站旧校验只查字节数），它会让本波请求直接 400「image too large」，
-      // 整轮降级成 agent 回「没见着正文/接收不到」。发出前就地归一化，不动落盘数据。
-      requestMessages = await guardImagePartsForModel(requestMessages);
       // ── 本轮进度/预算事实注入（2026-12-19）──
-      // 依据：Anthropic《Unhobbling agent harnesses》(2026-12-08) 把「隐藏或扭曲
-      // 资源信号」列为独立一类反模式——只设超时不告诉已用时间，模型会提前收工，
-      // 或接下做不完的活。这里只注入**事实**（耗时/已执行工具数/波次），不给行为
-      // 指令；贴在最后一条 user 消息尾部，system 与历史不动，前缀缓存仍然命中。
-      // 第 0 波不注入（尚无「已用」可言，纯占 token）。
+      // 2026-12-24 前缀缓存治理：进度行改为尾部独立 system 消息（不再改写 u_last），
+      // tailDynamicContext 锚定在 u_last 之后、全轮内容不变 → 第 2 波起完整复用第 1 波前缀缓存。
+      let progressLine: string | undefined;
       if (wave >= 1) {
         const elapsedSec = Math.max(0, Math.round((Date.now() - traceStartTs) / 1000));
         const progressParts = [
@@ -2433,8 +2432,7 @@ export async function streamCompletionWithTools(
         if (waveLimit !== undefined) {
           progressParts.push(`波次 ${wave + 1}/${waveLimit}`);
         }
-        // 已完成台账：给模型「这一轮我做过什么、拿到什么」的自证清单。与进度行一样
-        // 只给事实、不给指令；贴同一处尾部，system 与历史不动。
+        // 已完成台账：给模型「这一轮我做过什么、拿到什么」的自证清单。
         const ledgerParts: string[] = [`[本轮进度] ${progressParts.join(" · ")}。`];
         if (turnLedger.length > 0) {
           const shown = turnLedger.slice(-6);
@@ -2443,20 +2441,27 @@ export async function streamCompletionWithTools(
             `[本轮已完成] ${shown.join("；")}${overflow > 0 ? `；另有 ${overflow} 项未列` : ""}`,
           );
         }
-        // 重复调用预警（确定性事实，不是指令）：上一波与再上一波同工具同参且结果
-        // 无变化时，把「你在重复」这个事实明确告诉模型，让它自己选择换参数/换工具/
-        // 直接作答。只陈述观测到的事，不替模型判断「答案够不够」——这是删掉充分性
-        // 探测后用「给事实」替代「框架二次推理」的做法（Anthropic #7 的正面形式）。
-        // 时机必须在**切断之前**：streak=1 就开始提示（模型从第 3 次调用起看得到），
-        // 留出两波自我纠正机会；streak>=3 才硬切断。若等到 streak=2 才提示，
-        // 提示与切断落在同一波，模型看到预警却没有回应的机会，等于没给。
         if (noProgressStreak >= 1) {
           ledgerParts.push(
             "[重复调用] 最近几波用了完全相同的工具和参数，返回的内容也没有变化。下一步要么换参数或换工具，要么直接回答用户。",
           );
         }
-        requestMessages = injectTurnProgressLine(requestMessages, ledgerParts.join("\n"));
+        progressLine = ledgerParts.join("\n");
       }
+      let requestMessages = options?.requestSystemMessages
+        ? applyToolWaveCacheMessages(
+            sanitizedMessages,
+            options.requestSystemMessages,
+            options.tailDynamicContext,
+            progressLine,
+          )
+        : progressLine
+          ? [...sanitizedMessages, { role: "system" as const, content: progressLine }]
+          : sanitizedMessages;
+      // 请求层图片守卫（2026-12-14 根修）：存量会话历史里可能已存着超过 8192px
+      // 的图（入站旧校验只查字节数），它会让本波请求直接 400「image too large」，
+      // 整轮降级成 agent 回「没见着正文/接收不到」。发出前就地归一化，不动落盘数据。
+      requestMessages = await guardImagePartsForModel(requestMessages);
       headFps = fingerprintRequestHead({ tools: stableApiTools, messages: requestMessages });
       // 前缀分叉定位（PREFIX_DEBUG=1 开启，默认关）：与**本进程内上一次请求**
       // 逐条比对，直接报出「第几条消息开始不一样」。
@@ -3540,7 +3545,14 @@ export async function streamCompletionWithTools(
           const isUnknownToolFailure =
             (exec.result as Record<string, unknown> | undefined)?.errorCode ===
             UnifiedErrorCode.ToolUnknown;
-          if (!exec.ok && !isTimeoutFailure && !isUnknownToolFailure) {
+          // 确定性参数/业务校验/路径不存在失败（tryDelegated 已附精确 paramSpec 或工具返回明确业务校验错）：
+          // 原样盲重试 100% 同样失败（还会白等退避并重复建专家工单），直接交模型补参或如实告知
+          const failResult = exec.result as Record<string, unknown> | undefined;
+          const failMsg = typeof failResult?.error === "string" ? failResult.error : typeof failResult?.digest === "string" ? failResult.digest : "";
+          const isParamMissingFailure =
+            failResult?.needsParams === true ||
+            /至少写\s*1\s*个步骤|缺少必填参数|ENOENT|no such file/i.test(failMsg);
+          if (!exec.ok && !isTimeoutFailure && !isUnknownToolFailure && !isParamMissingFailure) {
             const retryDelaysMs = [0, 500];
             for (let attempt = 0; attempt < retryDelaysMs.length; attempt++) {
               const delay = retryDelaysMs[attempt];
@@ -3625,7 +3637,14 @@ export async function streamCompletionWithTools(
         
         let injectFrames: VisionFrame[] | undefined;
         let resultForWire: Record<string, unknown>;
-        if (
+        const delegatedModelResult =
+          exec.result && typeof exec.result === "object"
+            ? (exec.result as Record<string, unknown>)[DELEGATION_MODEL_RESULT_KEY]
+            : undefined;
+        if (delegatedModelResult && typeof delegatedModelResult === "object") {
+          // 委派结果双通道：LLM 只吃精简 envelope；onToolExecuted/allToolExecResults（卡片等）拿完整原始字段
+          resultForWire = { ...(delegatedModelResult as Record<string, unknown>) };
+        } else if (
           exec.ok &&
           exec.result &&
           Array.isArray((exec.result as Record<string, unknown>)[TOOL_RESULT_VISION_INJECT_KEY])
@@ -3793,11 +3812,12 @@ export async function streamCompletionWithTools(
                   // 单独标注供「幻觉转正率」观测与晋升闭环对账。
                   "hallucination_promoted",
       });
+      const resultForUiValue = extractUiToolResult(exec.result);
       ctx.onToolExecuted?.({
         toolName: wireToolName,
         input: item.parsedArgs,
         ok: exec.ok,
-        result: settled.status === "fulfilled" ? settled.value.resultForWire : exec.result,
+        result: resultForUiValue,
         effectiveTool: resolveEffectiveToolName(wireToolName, item.parsedArgs),
       });
       // 累积工具结果供 summary 调用做策略评估（input 供升级继承记录关键入参）。
@@ -3810,7 +3830,7 @@ export async function streamCompletionWithTools(
           toolName: resolveEffectiveToolName(wireToolName, item.parsedArgs),
           ok: exec.ok,
           input: item.parsedArgs,
-          result: settled.status === "fulfilled" ? settled.value.resultForWire : exec.result,
+          result: resultForUiValue,
         });
       }
       const toolContent = compacted.content;

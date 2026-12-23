@@ -72,8 +72,8 @@ function buildToolSearchConfig() {
      *   - off: 禁用，仅用 BM25
      */
     embedding: parseEmbeddingMode(process.env.AGENT_TOOL_SEARCH_EMBEDDING),
-    /** 工具 embedding 召回用的模型；缺省 text-embedding-3-small（1536 维） */
-    embeddingModel: process.env.AGENT_TOOL_SEARCH_EMBEDDING_MODEL?.trim() || "text-embedding-3-small",
+    /** 工具 embedding 召回用的模型；缺省 BAAI/bge-m3（1024 维，与记忆/画像同一向量空间） */
+    embeddingModel: process.env.AGENT_TOOL_SEARCH_EMBEDDING_MODEL?.trim() || "BAAI/bge-m3",
     /** 缓存文件路径，缺省 data/tool-embeddings.json */
     embeddingCachePath: process.env.AGENT_TOOL_SEARCH_EMBEDDING_CACHE?.trim() || "",
     /** 召回融合时 embedding ranking 的权重（0~1，剩余权重给 BM25 + 其他 ranking） */
@@ -106,7 +106,7 @@ function buildToolSearchConfig() {
     neuralSidecarUrl:
       (process.env.AGENT_NEURAL_SIDECAR_URL?.trim() || "http://127.0.0.1:8790").replace(/\/+$/, ""),
     /** 本地 embedding 模型名（缓存键用；以本地端点返回为准，此值仅作首查前提示） */
-    neuralEmbedModel: process.env.AGENT_NEURAL_EMBED_MODEL?.trim() || "bge-small-zh-v1.5",
+    neuralEmbedModel: process.env.AGENT_NEURAL_EMBED_MODEL?.trim() || "BAAI/bge-m3",
     /** N1/N2/N3 各自独立开关（off = 注入点直接不挂载，回滚用） */
     neuralEmbedEnabled: parseNeuralFeatureMode(process.env.AGENT_NEURAL_EMBED_ENABLED),
     neuralRerankEnabled: parseNeuralFeatureMode(process.env.AGENT_NEURAL_RERANK_ENABLED),

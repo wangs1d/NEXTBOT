@@ -22,7 +22,7 @@ import type { PlaceSemanticsService } from "./place-semantics-service.js";
 import type { TaskCompletionPushPort } from "./task-completion-push.js";
 import { getHistoryLanding } from "../proactivity/history-landing.js";
 import type { TurnLocationHook } from "./turn-location-hook.js";
-import { selectPromptLocation } from "./turn-location-hook.js";
+import { selectPromptLocation, shouldAwaitTurnLocationRefresh } from "./turn-location-hook.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "../agent/recall-planner.js";
 import { seedIdentityMarkdown } from "../agent/identity-markdown-seeder.js";
@@ -254,6 +254,11 @@ import { getTaskHub } from "../task-plane/task-hub.js";
 import { broadcastTaskUpdate } from "../task-plane/task-events.js";
 import { acquireBgTaskSlots } from "./actor-quota.js";
 import { ToolContextFactory } from "../agent/execution/tool-context-factory.js";
+import { createDelegationPlane } from "../delegation/bootstrap.js";
+import { filterSubagentOwnedTools, isSubagentFaceActive } from "../agents/face.js";
+import { subagentSlotForPrivateTool } from "../agents/registry.js";
+import { resolveSubagentMode, type DelegationPlane } from "../delegation/plane.js";
+import { CODE_SANDBOX_CHAT_TOOLS } from "../tools/capability-modules/code-sandbox/chat-tools.js";
 import { getToolCallGuard } from "./tool-call-guard.js";
 import { TurnFinalizer } from "../agent/execution/turn-finalizer.js";
 import { ToolPolicyResolver } from "../agent/execution/tool-policy-resolver.js";
@@ -268,6 +273,34 @@ export type { AgentReply } from "../agent/types.js";
  * 模型侧只暴露复合工具（`travel` + action=plan）。按名精确匹配前先归一到复合
  * 宿主工具名，保证「点名了就必须在手上」对复合收编技能同样成立。
  */
+function createPrivateToolSchemaResolver(toolRegistry: ToolRegistry | undefined): (tool: string) => Record<string, unknown> | undefined {
+  let cache: Map<string, Record<string, unknown>> | null = null;
+  return (tool: string) => {
+    if (!cache) {
+      cache = new Map<string, Record<string, unknown>>();
+      const ingest = (list: Array<{ function?: { name?: string; parameters?: unknown } }>) => {
+        for (const item of list) {
+          const name = item.function?.name;
+          const params = item.function?.parameters;
+          if (name && params && typeof params === "object") cache!.set(name, params as Record<string, unknown>);
+        }
+      };
+      try { ingest(getBuiltinAgentChatTools() as never); } catch { /* 忽略单源异常 */ }
+      try { ingest(CODE_SANDBOX_CHAT_TOOLS as never); } catch { /* 忽略 */ }
+      const sm = toolRegistry?.getSkillManager();
+      if (sm) {
+        for (const manifest of sm.list(true)) {
+          const params = (manifest as unknown as { parameters?: unknown }).parameters;
+          if (manifest.name && params && typeof params === "object" && !cache.has(manifest.name)) {
+            cache.set(manifest.name, params as Record<string, unknown>);
+          }
+        }
+      }
+    }
+    return cache.get(tool);
+  };
+}
+
 function resolveForcedToolNames(forcedSkills: readonly string[] | undefined): Set<string> {
   const wanted = new Set<string>();
   for (const raw of forcedSkills ?? []) {
@@ -395,6 +428,8 @@ export class AgentCore {
   private readonly promptContextBuilder: PromptContextBuilder;
   private readonly turnLifecycle: TurnLifecycle;
   private readonly toolContextFactory: ToolContextFactory;
+  /** 专家子 Agent 委派编排面（AGENT_SUBAGENT=observe|on 才装配；默认 off 灰度关闭） */
+  private delegationPlane?: DelegationPlane;
   /** 自动转后台工具调用的取消句柄（taskId → AbortController） */
   private readonly backgroundToolAborts = new Map<string, AbortController>();
   private readonly turnFinalizer: TurnFinalizer;
@@ -467,6 +502,45 @@ export class AgentCore {
       // 工具级后台配置：chat 面命中长工具时，由工具循环直接转后台（不走 LLM 重决策）
       dispatchBackgroundTool: (input) => this.dispatchAutoBackgroundTool(input),
     });
+    // 专家子 Agent 试点（travel）：重域长 action 交后台任务面（复用 TaskHub 回灌），轻 action 内联单发 + 信封回执。
+    // 开关 AGENT_SUBAGENT=off(默认) | observe | on；off 时不装配，运行时与旧路径完全一致。
+    const subagentMode = resolveSubagentMode();
+    if (subagentMode !== "off") {
+      const plane = createDelegationPlane({
+        mode: subagentMode,
+        invokeTool: (tool, args, call) =>
+          this.toolContextFactory.execute(
+            tool,
+            args,
+            {
+              actorId: call.actorId,
+              sessionId: call.sessionId,
+              source: "subagent",
+              ...(call.chatUserMessageId ? { chatUserMessageId: call.chatUserMessageId } : {}),
+              ...(call.userText ? { userText: call.userText } : {}),
+            },
+            call.signal,
+          ),
+        privateToolSchemaFor: createPrivateToolSchemaResolver(this.toolRegistry),
+        onCompleted: (job) => {
+          if (job.envelope) {
+            const errMsg =
+              job.envelope.status !== "completed" && job.envelope.error?.message
+                ? ` err=${String(job.envelope.error.message).replace(/\s+/g, " ").slice(0, 160)}`
+                : "";
+            const digestMsg =
+              job.envelope.status !== "completed" && job.envelope.digest
+                ? ` digest=${String(job.envelope.digest).replace(/\s+/g, " ").slice(0, 160)}`
+                : "";
+            console.info(
+              `[Delegation] job=${job.jobId} agent=${job.agentId} status=${job.envelope.status} delivery=${job.envelope.delivery} ms=${job.envelope.cost.ms}${errMsg}${digestMsg}`,
+            );
+          }
+        },
+      });
+      this.delegationPlane = plane;
+      this.toolContextFactory.setDelegation(plane);
+    }
     this.toolPolicyResolver = new ToolPolicyResolver({
       getBrainCenter: () => this.brainCenter,
     });
@@ -487,6 +561,11 @@ export class AgentCore {
       // 已删除。任务面唯一引擎 = 工具循环（波内一次性规划 + 并行工具 + 出口自检续波），
       // 显式 plan 调用仅在 AGENT_PLAN_EXECUTE_LOOP 开启时叠加（见 runStandardLlmPath）。
     }
+  }
+
+  /** 专家子 Agent 委派编排面（未开启 AGENT_SUBAGENT 时为 undefined；供路由/健康检查/基准读取）。 */
+  getDelegationPlane(): DelegationPlane | undefined {
+    return this.delegationPlane;
   }
 
   /** 注入按 actor 的用户自有模型绑定仓（云端连接版 BYOK；bootstrap 装配）。 */
@@ -1105,11 +1184,16 @@ export class AgentCore {
     // 每轮位置钩子（2026-11-22）：位置不再只是「上次上报的快照」，而是和
     // 【当前时间】同级的本轮感知——并行发起（不串行拖慢记忆/画像装配），
     // 位置块解析等它结束后再读快照，保证拿到的是本轮刷新后的状态。
+    // 2026-12-24 延迟治理：仅位置敏感诉求（或消息自带位置需对齐语义）同步等待设备 GPS；
+    // 普通短任务/记忆问答 budgetMs=0 后台刷新、立即读当前快照，消除每轮固定 2.6s 空等。
+    const locationBudgetMs =
+      opts?.clientLocation || shouldAwaitTurnLocationRefresh(text) ? undefined : 0;
     const locationRefresh = this.turnLocationHook
       ? ctxTiming(
           "locationHook",
           this.turnLocationHook.run(actorId, {
             reason: route.plane === "task" ? "task" : "chat",
+            ...(locationBudgetMs !== undefined ? { budgetMs: locationBudgetMs } : {}),
           }),
         )
       : null;
@@ -2098,10 +2182,12 @@ if (route.plane === "task") {
       // 任务面语料 [...chatToolsBuiltin, ...chatToolsExtra] 不受影响，故只有
       // 对话面复现。修复：语料并集 = builtin ∪ sessionSkillTools，按名去重。
       const chatSkillTools = this.promptContextBuilder.getChatSkillTools(actorId);
-      const corpusMerged = filterDeviceUnavailableTools(dedupeToolsByName([
+      // 2026-12-23 全量收编：AGENT_SUBAGENT=on 时专家私有工具整体退出主 Agent 语料
+      // （私有工具只在所属专家上下文可见），主 Agent 可见面只由 24 常驻槽 + 循环元工具构成。
+      const corpusMerged = filterSubagentOwnedTools(filterDeviceUnavailableTools(dedupeToolsByName([
         ...getBuiltinAgentChatTools(),
         ...chatSkillTools,
-      ]));
+      ])));
       const corpusSafe = webForbidden
         ? filterWebSearchTools(corpusMerged)
         : corpusMerged;
@@ -2112,7 +2198,12 @@ if (route.plane === "task") {
         ? filterMediaModalityTools(filterTextSearchTools(corpusSafe), text)
         : corpusSafe;
       const coreTools = buildResidentTools(corpusLane);
-      const coreFiltered = webForbidden ? filterWebSearchTools(coreTools) : coreTools;
+      const coreFilteredRaw = webForbidden ? filterWebSearchTools(coreTools) : coreTools;
+      // 循环元工具 obs_recall 不占 24 常驻槽，但压缩结果的原文读回句柄必须固定可见。
+      const obsPinTools = corpusLane.filter(
+        (t) => t.type === "function" && t.function?.name === "obs_recall",
+      );
+      const coreFiltered = dedupeToolsByName([...coreFilteredRaw, ...obsPinTools]);
       const coreNames = new Set(
         coreFiltered
           .map((d) => (d.type === "function" ? d.function?.name : ""))
@@ -2150,6 +2241,12 @@ if (route.plane === "task") {
       const forcedSkillTools = (() => {
         const wanted = resolveForcedToolNames(ctx.forcedSkills);
         if (wanted.size === 0) return [] as ChatCompletionTool[];
+        // 2026-12-23 全量收编：被点名的细分技能若已归专家私有（如 travel.plan 收进
+        // travel 槽、picture.* 收进 picture 槽），映射到宿主专家槽名保证本轮直达。
+        for (const n of [...wanted]) {
+          const slot = subagentSlotForPrivateTool(n);
+          if (slot) wanted.add(slot);
+        }
         // travel.* 等细分技能名已被复合工具收编（模型侧只有 travel，action=plan），
         // 必须按宿主复合工具名匹配，否则点名「保证可见」是空操作。
         return corpusLane.filter(
@@ -2536,10 +2633,10 @@ if (route.plane === "task") {
     // 转正进执行轮可见集）。此前编排器路径绕过整个可见集组装，可见集退化成
     // 「全量 builtin 直塞」，预载/晋升在编排器轮全部失活。
     if (this.isTaskMode(mode)) {
-      const corpus = filterDeviceUnavailableTools([
+      const corpus = filterSubagentOwnedTools(filterDeviceUnavailableTools([
         ...(streamOpts.chatToolsBuiltin ?? getBuiltinAgentChatTools()),
         ...(streamOpts.chatToolsExtra ?? []),
-      ]);
+      ]));
       if (isStaticToolArchEnabled()) {
         // 显式禁网轮（2026-09-23）：束与目录语料一并剥联网检索族，防 tool_discover
         // 把搜索工具召回回来绕过开关。
@@ -2564,11 +2661,21 @@ if (route.plane === "task") {
               // 在「确定性可达」，schema 瘦身省下的 token 抵不过参数错误的重试。
               toolsMatchingCapabilityBeam(corpusSafe, caps)
             : [];
+        // 2026-12-23 全量收编：任务面恒并入 24 常驻槽（+ obs_recall pin）——束轮/预载轮
+        // 不再只给束或瘦身常驻，主 Agent 每轮都握着完整 24 槽专家入口。
+        const residentCore = (): ChatCompletionTool[] => {
+          if (!isSubagentFaceActive()) return [];
+          const res = buildResidentTools(corpusSafe);
+          const obs = corpusSafe.filter(
+            (t) => t.type === "function" && t.function?.name === "obs_recall",
+          );
+          return dedupeToolsByName([...res, ...obs]);
+        };
         if (lightBeam.length > 0 && !isSessionBudgetExceeded(ctx.sessionId ?? undefined, actorId)) {
           execStreamOpts = {
             ...streamOpts,
             toolExposureProfile: "explicit",
-            chatToolsBuiltin: lightBeam,
+            chatToolsBuiltin: dedupeToolsByName([...residentCore(), ...lightBeam]),
             chatToolsExtra: corpusSafe,
           };
         } else {
@@ -2596,6 +2703,11 @@ if (route.plane === "task") {
           const forcedSkillTools = (() => {
             const wanted = resolveForcedToolNames(ctx.forcedSkills);
             if (wanted.size === 0) return [] as ChatCompletionTool[];
+            // 2026-12-23 全量收编：被点名细分技能映射到宿主专家槽名保证本轮直达。
+            for (const n of [...wanted]) {
+              const slot = subagentSlotForPrivateTool(n);
+              if (slot) wanted.add(slot);
+            }
             return corpusSafe.filter(
               (t) => t.type === "function" && wanted.has(t.function?.name ?? ""),
             );
@@ -2610,6 +2722,7 @@ if (route.plane === "task") {
             ...streamOpts,
             toolExposureProfile: "explicit",
             chatToolsBuiltin: dedupeToolsByName([
+              ...residentCore(),
               ...domainPreload,
               ...travelForcePreload,
               ...forcedSkillTools,

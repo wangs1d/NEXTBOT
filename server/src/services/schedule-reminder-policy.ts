@@ -18,8 +18,20 @@
  *   night_before：前晚 21:00 睡前备忘（仅 high——普通安排睡前不值得打扰）。
  *                 有作息画像时改为用户实际入睡点前 1 小时（夜猫子的 21:00 备忘
  *                 说了等于没说）。
- *   depart：      出发预留：线上=提前10分钟候场；未识别=15分钟（与历史模型
- *                 默认 [15] 一致，保底不倒退）；识别出地点按路程估时。
+ *   depart：      出发预留：线上=提前10分钟候场；识别出需要出行的地点（或拿到
+ *                 真实路程估时）按路程估时；家/公司附近与未识别地点不估路程、
+ *                 不生成出发段。
+ *
+ * 2026-12-22 根修「12点叫我睡觉却提前15分钟提醒」：定时提醒的语义是「到点才响」，
+ * 旧版对 unknown venue 保底塞一个固定 15 分钟的「提前提醒」段，把任何非 trivia
+ * 提醒都当成有路程的日程——纯时刻提醒（睡觉/喝水/交作业）因此被凭空加了一段
+ * 提前 15 分钟。现在没有任何出行证据就不产出 depart 段，只有到点那一次；
+ * 提前提醒要么来自用户显式 remindBeforeMinutes，要么来自真实的路程/线上候场。
+ *
+ * 铁律（2026-12-23 用户定调，防回归）：本层**所有**提前段都必须由因子/证据推导，
+ * 禁止为了「兼容历史观感」给任何来源补固定默认提前量（包括 ics 订阅日历）。
+ * 无出行证据（unknown/near 且无路程估时）→ 不生成任何提前段。回归契约见
+ * `server/test/schedule-reminder-dynamic-contract.test.ts`，改本文件必须过该测试。
  *
  * 起床闹钟段已停用（2026-11-05）：倒推叫醒时刻强依赖路程估时与个人起床习惯，
  * 误差直接落在用户身上，且与手机自带闹钟职责重叠。`ReminderStage` 仍保留
@@ -57,7 +69,7 @@ export type SchedulePreReminder = {
 export type ScheduleEventFactors = {
   importance: ScheduleEventImportance;
   venue: ScheduleVenueKind;
-  /** 路上耗时估计（分钟）；0=线上/无需出行 */
+  /** 路上耗时估计（分钟）；0=线上/无需出行/未识别（未估出路程） */
   travelMinutes: number;
   /** 起床到出门的准备时间（分钟） */
   prepMinutes: number;
@@ -185,13 +197,17 @@ const VENUE_NEAR_PATTERN = /家里|在家|楼下|小区|附近|隔壁|公司|办
 const VENUE_ONLINE_PATTERN =
   /线上|远程|视频会议|电话会议|电话沟通|腾讯会议|zoom|teams|会议链接|网课|在线会议|直播/;
 
-/** 路程估时（分钟）：venue × importance。未知地点按普通 15（历史模型默认）/重要 30 保底。 */
+/**
+ * 路程估时（分钟）：venue × importance。
+ * near（家/公司附近）与 unknown（未识别地点）不估路程 → 0：没有出行证据就不该
+ * 生成出发段。旧版 unknown 固定 15 分钟是「任何提醒都提前 15 分钟」的根源。
+ */
 const TRAVEL_MINUTES: Record<ScheduleVenueKind, Record<ScheduleEventImportance, number>> = {
   far: { normal: 120, high: 150 },
   mid: { normal: 45, high: 60 },
-  near: { normal: 10, high: 15 },
+  near: { normal: 0, high: 0 },
   online: { normal: 0, high: 0 },
-  unknown: { normal: 15, high: 30 },
+  unknown: { normal: 0, high: 0 },
 };
 
 export function assessScheduleEventFactors(input: {
@@ -317,10 +333,15 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
     }
   }
 
-  // 出发预留：线上=提前上线候场；识别出地点按路程估时；未识别/家附近保持历史模板
-  const departOffset = factors.travelMinutes > 0 ? factors.travelMinutes : DEPART_ONLINE_LEAD_MINUTES;
+  // 出发预留：只有「真的需要出门/上线」才生成提前段。
+  //   - online：提前 10 分钟进会议候场（travelMinutes=0 是设计值，不是没估出来）；
+  //   - far/mid（或带真实路程估时的未知地点）：按路程估时「该出门了」；
+  //   - 其余（near/unknown 且无路程）：0 → 不生成，只有到点那一次。
+  // 不区分来源（来源不是固定提前量的借口）；ics 等外部事件也按因子走。
+  const departOffset =
+    factors.venue === "online" ? DEPART_ONLINE_LEAD_MINUTES : factors.travelMinutes;
   const departMs = runAtMs - departOffset * 60_000;
-  if (departMs > nowMs && departOffset > 0 && departOffset <= MAX_OFFSET_MINUTES) {
+  if (departOffset > 0 && departMs > nowMs && departOffset <= MAX_OFFSET_MINUTES) {
     if (factors.venue === "online") {
       stages.push({
         offsetMinutes: departOffset,
@@ -328,7 +349,7 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
         label: "提前上线",
         message: `【提前上线】${eventHm}开始的「${subject}」快到了，提前${departOffset}分钟进会议候场。`,
       });
-    } else if (factors.importance === "high" && (factors.venue === "far" || factors.venue === "mid")) {
+    } else {
       // 2026-10-25 口吻对齐用户定调：预告=出发时刻的当下行动指令，回指用户原话
       // （「你说的今天10点…现在可以出发了」），不再用【该出门了】报数机器腔；
       // 估算路程不再写进文案（无地点时是估算值，写实了反而像承诺）。
@@ -345,14 +366,6 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
         stage: "depart",
         label: "该出门了",
         message: `你说的${dayWord}${eventHm}有「${subject}」，现在可以出发了。`,
-      });
-    } else {
-      // 保底：与历史「【提前X分钟】」模板一致，普通提醒的观感不变
-      stages.push({
-        offsetMinutes: departOffset,
-        stage: "depart",
-        label: "提前提醒",
-        message: `【提前${departOffset}分钟】${subject}`,
       });
     }
   }

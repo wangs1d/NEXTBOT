@@ -125,9 +125,15 @@ class MediaArchive {
     if (!(t.startsWith("http://") || t.startsWith("https://"))) return false;
     final Uri? uri = Uri.tryParse(t);
     final String path = uri?.path ?? "";
+    // 语音条（2026-12-21）：`/agent/voice/messages/<actor>/<uuid>.mp3` 必须
+    // 进永久归档。此前它只在服务端有文件、手机端纯流式播放——换设备或服务端
+    // 文件异常后，历史里的语音条就点不动了。用户口径：语音也是要本地永久保存
+    // 的媒体，与资料库图片同一待遇。
     return path.contains("/agent/images/") ||
+        path.contains("/agent/user-images/") ||
         path.contains("/agent/travel-media/") ||
-        path.contains("/travel/media/assets/");
+        path.contains("/travel/media/assets/") ||
+        path.contains("/agent/voice/messages/");
   }
 
   /// 缩略图地址（服务端按需压 400px webp）。
@@ -138,14 +144,15 @@ class MediaArchive {
   ///
   /// 渲染侧（MediaThumbnail）与预热侧（warmMediaCards）必须共用本方法，
   /// 否则预热原图、渲染缩略图会因 stableUrl 键不同而白预热（首帧照样闪）。
-  /// 只对 /agent/images/ 与 /agent/travel-media/ 拼 ?w=400；外部图、已带
-  /// w= 的地址原样返回。二维码由调用方跳过（缩略会糊到扫不出）。
+  /// 只对服务端图片域（生成图 / 用户照片 / 旅行媒体）拼 ?w=400；外部图、
+  /// 已带 w= 的地址原样返回。二维码由调用方跳过（缩略会糊到扫不出）。
   static String cardThumbUrl(String url) {
     final String t = url.trim();
     final Uri? uri = Uri.tryParse(t);
     if (uri == null) return t;
     final String path = uri.path;
     if (!path.contains("/agent/images/") &&
+        !path.contains("/agent/user-images/") &&
         !path.contains("/agent/travel-media/")) {
       return t;
     }
@@ -721,6 +728,12 @@ class MediaArchive {
     "webp",
     "gif",
     "bmp",
+    // 语音（2026-12-21）：归档文件保留真实扩展名，播放侧按扩展名给格式提示。
+    "mp3",
+    "m4a",
+    "aac",
+    "wav",
+    "ogg",
   };
 
   static String _extOf(String url) {

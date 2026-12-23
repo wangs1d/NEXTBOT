@@ -63,6 +63,8 @@ export function reportChatToolDrift(opts: {
     if (registryNames.has(name)) continue;
     // 别名归一后命中
     if (registryNames.has(resolveRegistryToolName(name))) continue;
+    // API 侧下划线名 → 注册名点号（仅首个下划线作命名空间分隔：camera_take_photo → camera.take_photo）
+    if (registryNames.has(name.replace(/^([a-z0-9]+)_/i, "$1."))) continue;
     // API 侧下划线名注册的场景（历史路径）
     if (registryNames.has(apiSideName(name))) continue;
     schemaOnly.push(name);

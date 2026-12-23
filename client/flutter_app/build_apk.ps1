@@ -4,6 +4,12 @@
 #       .\build_apk.ps1 -Bump（pubspec 版本 0.2.9+19 → 0.2.10+20）
 # 效果：flutter build apk --release 后，把产物统一命名为 NEXTBOT.apk（不带版本号）放到桌面
 #
+# 定位（2026-12-21 用户定稿）：**本脚本只服务本地测试打包** —— 只做「构建 + 拷桌面」，
+# 不生成 blockmap / 差量补丁，不打印 client-manifest 片段，不碰服务器与线上清单。
+# 推送新版本是独立的一步，必须等用户明确要求后才做，届时另行执行：
+#   node scripts/release/make-apk-blockmap.mjs <交付包.apk> --version x.y.z
+# 再上传 APK/blockmap 并更新 server/config/client-manifest.android.json。
+#
 # 后端地址必须烤入（--dart-define），否则 ApiConfig.httpBase 回落
 # http://127.0.0.1:3000 —— 在真机上那是手机自己，登录/发验证码必然「网络错误」。
 # 默认烤入生产 https 域名（2026-11-10 起）：api.nextbot.top 443 由 nginx 反代到
@@ -23,9 +29,6 @@ param(
   [int] $Port = 3000,
   # 本机联调开关：烤入 http://<局域网IP>:3000（明文，需白名单内 IP）
   [switch] $Lan,
-  # 块级差分（blockmap）：构建完自动为新包生成块索引并打印可直接粘进
-  # client-manifest.android.json 的 JSON 片段；传上一版 APK 路径额外打印复用估算
-  [string] $BaseApk = "",
   # 仅在明确要发新版本时传这个开关：pubspec 版本 patch 位与 build 位同时 +1
   # （0.2.7+17 → 0.2.8+18）。不传则版本完全不动，打出来就是当前 pubspec 的版本
   # ——默认不自动递增，避免联调/重复构建把版本号刷高。
@@ -94,7 +97,7 @@ if ([string]::IsNullOrWhiteSpace($DigitalHumanBase)) {
 # APK 的 versionName/versionCode 唯一来源是 pubspec.yaml 的 version 字段，
 # flutter 构建不会自己改它。更新弹窗判定是「latest 严格大于本地版本」且忽略
 # +build（compareVersions），所以发新包时 x.y.z 必须真的变大。
-# 默认不改 pubspec：同一版本反复构建（联调、补打补丁基线）版本号保持不变；
+# 默认不改 pubspec：同一版本反复构建（联调、本机测试）版本号保持不变；
 # 明确要发新版本时传 -Bump，patch 位与 build 位同时进一
 # （0.2.7+17 → 0.2.8+18），保证新包版本号严格大于上一包。
 $pubspecPath = Join-Path $PSScriptRoot "pubspec.yaml"
@@ -110,7 +113,6 @@ if ($Bump) {
   [System.IO.File]::WriteAllText($pubspecPath, $pubspec, (New-Object System.Text.UTF8Encoding($false)))
   Write-Host "版本递增（-Bump）：$prevVersion → $newVersion" -ForegroundColor Cyan
 } else {
-  $buildVersion = $prevVersion
   Write-Host "版本保持不变：$prevVersion（要发新版请传 -Bump）" -ForegroundColor DarkGray
 }
 
@@ -236,19 +238,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $apkOutDir = Join-Path $PSScriptRoot "build\app\outputs\flutter-apk"
-$blockmapScript = Join-Path $PSScriptRoot "..\..\scripts\release\make-apk-blockmap.mjs"
 $desktop = [Environment]::GetFolderPath("Desktop")
-
-# 块级差分索引：只需新版 APK 生成一份（任意旧版本通用），--base 仅用于打印复用估算。
-function New-Blockmap($newApk, $baseApk) {
-  if (-not (Test-Path -LiteralPath $blockmapScript)) { throw "blockmap 脚本不存在: $blockmapScript" }
-  $bmArgs = @($blockmapScript, $newApk, "--version", $buildVersion)
-  if (-not [string]::IsNullOrWhiteSpace($baseApk)) {
-    $bmArgs += @("--base", $baseApk)
-  }
-  node @bmArgs
-  if ($LASTEXITCODE -ne 0) { throw "blockmap 生成失败: $newApk" }
-}
 
 # 通用校验+打印：拷贝到桌面后回显大小与 SHA1。
 function Show-Shipped($src, $dst) {
@@ -266,27 +256,11 @@ if ($SplitAbi) {
   foreach ($abi in $abis) {
     $srcApk = Join-Path $apkOutDir "app-$abi-release.apk"
     if (-not (Test-Path $srcApk)) { throw "ABI 构建产物不存在: $srcApk" }
-    $dstApk = Join-Path $desktop "NEXTBOT-$abi.apk"
-    Show-Shipped $srcApk $dstApk
-    # 新包生成块索引（每版一份，任意旧版本通用）；-BaseApk 仅用于估算复用率。
-    $abiBase = ""
-    if (-not [string]::IsNullOrWhiteSpace($BaseApk)) {
-      $abiBase = $BaseApk
-      if ($BaseApk -match 'NEXTBOT\.apk$') {
-        $abiBase = $BaseApk -replace 'NEXTBOT\.apk$', "NEXTBOT-$abi.apk"
-      }
-      if (-not (Test-Path -LiteralPath $abiBase)) {
-        Write-Warning "ABI $abi 基线不存在（$abiBase），跳过复用估算"
-        $abiBase = ""
-      }
-    }
-    New-Blockmap $dstApk $abiBase
+    Show-Shipped $srcApk (Join-Path $desktop "NEXTBOT-$abi.apk")
   }
 } else {
   $src = Join-Path $apkOutDir "app-release.apk"
   if (-not (Test-Path $src)) { throw "构建产物不存在: $src" }
   $apkName = if ($Emulator) { "NEXTBOT-emulator.apk" } else { "NEXTBOT.apk" }
-  $dst = Join-Path $desktop $apkName
-  Show-Shipped $src $dst
-  if (-not $Emulator) { New-Blockmap $dst $BaseApk }
+  Show-Shipped $src (Join-Path $desktop $apkName)
 }

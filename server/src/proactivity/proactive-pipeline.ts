@@ -325,7 +325,10 @@ export class ProactivePipeline {
       // 想法（2026-12-20）：IdeasService 自己按不定随机间隔+每日上限决定何时冒出一条，
       // 生成后直接走主动消息卡片（speakDirect），不再进简报批审——批审会把它压成
       // 「建议/静默」，用户要的是隔段时间在主界面收到一张想法卡。
-      !["confirm-flow", "topic_dismiss", "notification_reply", "ideas"].includes(p.source);
+      !["confirm-flow", "topic_dismiss", "notification_reply", "ideas"].includes(p.source) &&
+      // 通道 B 主动闲聊（2026-12-22）：模型已在统一上下文上做完「想不想说」的判断，
+      // 直接进管道走排槽/频控/仲裁，不再当成扫描事实丢进简报批审。
+      p.kind !== "agent_chat";
   }
 
   start(): void {
@@ -468,9 +471,10 @@ export class ProactivePipeline {
         // 即时开口仍只在 8-22 点：文档保留的唯一时段约束，不能让「主动」档
         // 把半夜扫到的材料直接弹到用户脸上。
         const hour = new Date(now).getHours();
+        // 通道 B 主动闲聊同属「Agent 自己的开口」，同样按档位决定是否豁免排槽。
         const chattyPulse = this.deps.pulseImmediate?.(p.actorId) === true
           && hour >= 8 && hour < 22
-          && (p.kind === "agent_pulse" || p.reviewedBatchId !== undefined);
+          && (p.kind === "agent_pulse" || p.kind === "agent_chat" || p.reviewedBatchId !== undefined);
         const at = planner.assign(
           p.actorId,
           p,

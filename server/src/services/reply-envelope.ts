@@ -36,6 +36,8 @@
 
 import type { MediaCardItem, RenderBlock } from "./tool-result-processor.js";
 import { stripRenderDeclarations } from "../utils/render-declaration.js";
+import { canonicalizeDisplayMarkers, stripUnknownProtocolTags } from "../utils/protocol-markers.js";
+import { stripBubbleSplitMarkers } from "../agent/delivery-form.js";
 
 /** 文本块：一段普通正文（内联 markdown，前端按既有正文样式渲染） */
 export interface ReplyTextBlock {
@@ -107,7 +109,7 @@ export function stripRenderHintDeclarations(text: string): string {
  *   - 无卡片块时仅返回声明剥离后的文本（零额外开销）。
  */
 export function normalizeReplyCardLayout(text: string): string {
-  const source = stripRenderHintDeclarations(text ?? "");
+  const source = stripRenderHintDeclarations(canonicalizeDisplayMarkers(text ?? ""));
   if (!source.includes(CARD_START)) return source;
 
   const proseSegments: string[] = [];
@@ -185,7 +187,7 @@ export function buildReplyBlocks(
   finalText: string,
   mediaSegments?: RenderBlock[],
 ): ReplyBlock[] | null {
-  const text = finalText ?? "";
+  const text = canonicalizeDisplayMarkers(finalText ?? "");
 
   // v2：媒体在场 → 以交错序列为基底层析卡片标记
   if (mediaSegments && mediaSegments.length > 0) {
@@ -202,7 +204,7 @@ export function buildReplyBlocks(
         continue;
       }
       // text 段：扫卡片标记；残缺标记/坏 JSON → 整体降级（与 v1 同口径）
-      const scanned = scanCardSegments(seg.text);
+      const scanned = scanCardSegments(canonicalizeDisplayMarkers(seg.text));
       if (scanned === null) return null;
       blocks.push(...scanned);
     }
@@ -354,15 +356,44 @@ function stripTrailingFollowupEcho(text: string, followups: string[]): string {
   return lines.join("\n");
 }
 
+/** 裸 JSON 接续建议（模型漏写 [NEXT_UP_START]/[END]、直接吐 {"next_up":[…]}`） */
+function extractJsonNextUp(
+  text: string,
+): { text: string; followups: string[] } | null {
+  const re = /\{\s*"(?:next_up|nextUp|followups|suggestions)"\s*:\s*\[([\s\S]*?)\]\s*\}/i;
+  const m = re.exec(text);
+  if (!m) return null;
+  const after = text.slice(m.index + m[0].length).trim();
+  if (after) return null; // 只认挂在末尾的建议块
+  try {
+    const raw: unknown = JSON.parse(`[${m[1] ?? ""}]`);
+    if (!Array.isArray(raw)) return null;
+    const followups = raw
+      .filter((x): x is string => typeof x === "string")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s.length <= 40)
+      .slice(0, 3);
+    if (followups.length === 0) return null;
+    const remaining = text.slice(0, m.index).trim();
+    return { text: remaining, followups };
+  } catch {
+    return null;
+  }
+}
+
 export function extractNextUpSuggestions(
   text: string,
 ): { text: string; followups: string[] } {
+  // 跨模型变体归一（全角/小写/隔写）后统一走原有识别
+  text = canonicalizeDisplayMarkers(text ?? "");
   if (!text) {
     return { text, followups: <string[]>[] };
   }
   const start = NEXT_UP_START_RE.exec(text);
   if (!start) {
-    // 无 START 也要清理错写/孤立的 END（`[NOEXTUP_END]` 曾原样透出）。
+    // 无 START：先兜底裸 JSON 建议块，再清理错写/孤立的 END（`[NOEXTUP_END]` 曾原样透出）。
+    const jsonNext = extractJsonNextUp(text);
+    if (jsonNext) return jsonNext;
     return { text: stripProtocolTokenLines(text), followups: <string[]>[] };
   }
   const startIndex = start.index;
@@ -430,7 +461,7 @@ export function extractNextUpSuggestions(
  *     解析失败整块丢弃（绝不透出原始 JSON）。
  */
 export function stripMarkersToPlainText(text: string): string {
-  let out = text ?? "";
+  let out = canonicalizeDisplayMarkers(text ?? "");
 
   // 1. 卡片块 → 可读纯文本
   const cardRe =
@@ -468,6 +499,7 @@ export function stripMarkersToPlainText(text: string): string {
     "",
   );
   out = out.replace(NEXT_UP_TOKEN_GLOBAL_RE, "");
+  out = stripBubbleSplitMarkers(out);
 
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -540,10 +572,11 @@ function blockToPlainText(rawJson: string): string {
  *    渲染者，残 JSON 只会漏到用户屏幕）。
  */
 export function stripProtocolMarkersForDirectOut(text: string): string {
-  let out = stripRenderDeclarations(text ?? "", ["HINT", "AS"]);
+  let out = stripRenderDeclarations(canonicalizeDisplayMarkers(text ?? ""), ["HINT", "AS"]);
   out = extractNextUpSuggestions(out).text;
   for (const name of [
     "AGENT_RESULT_CARD",
+    "AGENT_DIGEST",
     "IMAGE_RESULT",
     "DATA_BRIEF",
     "VIDEO_MEDIA",
@@ -554,5 +587,7 @@ export function stripProtocolMarkersForDirectOut(text: string): string {
       .replace(new RegExp(`\\[${name}_START\\][\\s\\S]*?\\[${name}_END\\]`, "g"), "")
       .replace(new RegExp(`\\[${name}_(?:START|END)\\]`, "g"), "");
   }
+  out = stripBubbleSplitMarkers(out);
+  out = stripUnknownProtocolTags(out);
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }

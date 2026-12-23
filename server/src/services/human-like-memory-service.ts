@@ -20,11 +20,14 @@ import {
   hmStageAfterRestore,
   RETENTION_RESTORE_BOOST,
 } from "../memory/retention-policy.js";
+import { applyHubLifecyclePlan, planHubLifecycle } from "../memory-hub/hub-lifecycle.js";
 import {
   classifyMemorySourceRole,
   extractEchoQueryFromAssistantReply,
   isAssistantVoiceQuery,
+  isRecallEligibleRole,
   normalizeMemorySourceRole,
+  resolveMemorySourceRole,
   type MemorySourceRole,
 } from "./memory-source-role.js";
 import {
@@ -876,10 +879,16 @@ export class HumanLikeMemoryService {
     if (domainPolicy?.enabled === false || domainPolicy?.retired === true) return null;
 
     const kind = inferNodeKind(summary, source);
+    // 来源角色打标（root fix）：显式 metadata 优先，其次文本形态，再次来源通道兜底；
+    // 三者都判不出仍是 unknown（召回白名单不会放行）
+    const sourceRole = resolveMemorySourceRole(opts?.metadata?.sourceRole, summary, source);
     const fingerprint = semanticFingerprint(summary) || normalizeMemoryLine(summary);
     let existing = Object.values(this.store.nodes).find(
       (node) => node.actorId === actorId && node.domainId === domainId && node.semanticFingerprint === fingerprint,
     );
+    // 角色隔离（2026-12-23）：不同说话人的内容绝不合并进同一节点——否则用户节点被
+    // 助手文本覆盖后仍挂着 user 标签，等于把助手发言洗成用户事实。
+    if (existing && resolveNodeRole(existing) !== sourceRole) existing = undefined;
     // P1-2：指纹只抓「字面/词集完全相同」的重述。换说法的同一事实靠真向量近重复合并，
     // 避免同一事实在长期库里堆成多条（每条都要单独衰减/召回/占预算）。
     // 没有可比向量时（离线/首次运行）不做嵌入调用，保持写入路径零额外延迟。
@@ -887,7 +896,7 @@ export class HumanLikeMemoryService {
     if (!existing) {
       incomingVector = await this.computeMergeVectorIfComparable(actorId, domainId, kind, summary);
       if (incomingVector) {
-        existing = this.findNearDuplicateNode(actorId, domainId, kind, summary, incomingVector);
+        existing = this.findNearDuplicateNode(actorId, domainId, kind, summary, incomingVector, sourceRole);
       }
     }
 
@@ -896,9 +905,6 @@ export class HumanLikeMemoryService {
     if (suppression?.isBeforeActorClear(actorId, recordAt ?? new Date(start).toISOString())) return null;
     if (identityBlocked()) return null;
     const confidence = this.computeConfidence(summary, opts?.metadata);
-    // 来源角色打标（root fix）：显式 metadata 优先，旧链路才按文本形态兜底。
-    const sourceRole =
-      normalizeMemorySourceRole(opts?.metadata?.sourceRole) ?? classifyMemorySourceRole(summary);
     // 情感标记（P0 统一出入口）：外部显式传入优先，否则用共享词表推断。
     // 只在高光/至暗等有明显情绪时落 metadata，避免给每条记忆都挂噪音标签。
     const explicitEmotion = emotionFromMetadata(opts?.metadata);
@@ -936,13 +942,12 @@ export class HumanLikeMemoryService {
       existing.sceneTags = uniqueStrings([...existing.sceneTags, ...inferSceneTags(source, context, domainId)], 8);
       existing.emotionTags = uniqueStrings([...existing.emotionTags, ...extractEmotionTags(summary)], 8);
       existing.emotionTags = uniqueStrings([...existing.emotionTags, ...inferredEmotion.tags], 8);
-      // P1-2：换说法合并到旧节点时留痕（可观测重复率下降，不改变语义）
-      const existingRole = normalizeMemorySourceRole(existing.metadata?.sourceRole);
-      const mergedRole =
-        existingRole === "user" || sourceRole === "user" ? "user" : (existingRole ?? sourceRole);
+      // P1-2：换说法合并到旧节点时留痕（可观测重复率下降，不改变语义）。
+      // 角色已由上面的合并守卫保证一致，这里不再做「任一方是 user 就并成 user」的
+      // 洗白逻辑（原 mergedRole 会把助手内容洗成用户事实）。
       existing.metadata = {
         ...(existing.metadata ?? {}),
-        sourceRole: mergedRole,
+        sourceRole,
         mergeCount: Number(existing.metadata?.mergeCount ?? 0) + 1,
         ...emotionPatch,
       };
@@ -1050,12 +1055,15 @@ export class HumanLikeMemoryService {
     kind: MemoryNodeKind,
     summary: string,
     vector: number[],
+    sourceRole?: MemorySourceRole,
   ): MemoryNodeRecord | undefined {
     const incomingTokens = contentTokenSet(summary);
     let best: { node: MemoryNodeRecord; score: number } | null = null;
     for (const node of Object.values(this.store.nodes)) {
       if (node.actorId !== actorId || node.domainId !== domainId || node.kind !== kind) continue;
       if (node.deletionStage === "soft_deleted" || node.deletionStage === "hard_deleted") continue;
+      // 角色隔离：不同说话人的内容不做近重复合并
+      if (sourceRole && resolveNodeRole(node) !== sourceRole) continue;
       if (areLinesConflicting(node.summary, summary)) continue;
       const nodeVec = parseVectorFingerprint(node.vectorFingerprint);
       if (!nodeVec || nodeVec.length !== vector.length) continue;
@@ -1242,6 +1250,70 @@ export class HumanLikeMemoryService {
       recalledNodeIds: selected.map((item) => item.node.id),
       confidence,
       text: this.reconstructRecall(cleanedQuery, domainId, selected.map((item) => item.node), mode, detailLevel, confidence),
+    };
+  }
+
+  /**
+   * 记忆中心站生命周期维护（确定性、零 LLM）：夜间固化完成后执行。
+   * 退役噪声来源/不可召回角色 → 时间线 TTL 过期 → 同事实覆盖 → 去重 → 每账号语义配额 → 到期物理删除。
+   * 返回动作统计与 retiredIds（供 Mem0/FTS 投影同步清理）。
+   */
+  runHubLifecycle(opts?: {
+    actorIds?: string[];
+    now?: number;
+    maxSemanticPerActor?: number;
+    purgeAfterDays?: number;
+  }): {
+    mutated: number;
+    keptActive: number;
+    retiredIds: string[];
+    hardDeleteIds: string[];
+    stats: Record<string, number>;
+  } {
+    const now = opts?.now ?? Date.now();
+    const scoped = Object.values(this.store.nodes)
+      .filter((n) => !opts?.actorIds || opts.actorIds.includes(n.actorId))
+      .filter((n) => n.deletionStage !== "hard_deleted");
+    const plan = planHubLifecycle(
+      scoped as unknown as Parameters<typeof planHubLifecycle>[0],
+      {
+        now,
+        maxSemanticPerActor: opts?.maxSemanticPerActor,
+        purgeAfterDays: opts?.purgeAfterDays,
+      },
+    );
+    if (plan.actions.length === 0) {
+      return { mutated: 0, keptActive: plan.stats.keptActive, retiredIds: [], hardDeleteIds: [], stats: plan.stats };
+    }
+    const { mutated } = applyHubLifecyclePlan(
+      this.store.nodes as unknown as Parameters<typeof applyHubLifecyclePlan>[0],
+      plan,
+      now,
+    );
+    const hardSet = new Set(plan.hardDeleteIds);
+    if (hardSet.size > 0) {
+      // 物理删除：节点已从 store.nodes 移除，这里同步清边与版本引用
+      for (const [edgeId, edge] of Object.entries(this.store.edges ?? {})) {
+        const raw = JSON.stringify(edge);
+        if ([...hardSet].some((id) => raw.includes(id))) delete (this.store.edges as Record<string, unknown>)[edgeId];
+      }
+      for (const versionId of Object.keys(this.store.versions ?? {})) {
+        const v = this.store.versions[versionId];
+        if (v && hardSet.has(String((v as unknown as { nodeId?: string }).nodeId ?? ""))) {
+          delete (this.store.versions as Record<string, unknown>)[versionId];
+        }
+      }
+    }
+    this.schedulePersist();
+    console.log(
+      `[HumanLikeMemory] hub lifecycle: ${JSON.stringify({ ...plan.stats, mutated })}`,
+    );
+    return {
+      mutated,
+      keptActive: plan.stats.keptActive,
+      retiredIds: plan.retiredIds,
+      hardDeleteIds: plan.hardDeleteIds,
+      stats: plan.stats,
     };
   }
 
@@ -1799,6 +1871,7 @@ export class HumanLikeMemoryService {
     let derived = 0;
     let fps = 0;
     let vecs = 0;
+    let roleFixed = 0;
     for (const node of Object.values(this.store.nodes)) {
       if (!node || typeof node !== "object") continue;
       if (typeof node.summary === "string" && node.summary.length > MAX_MEMORY_SUMMARY_CHARS) {
@@ -1808,6 +1881,22 @@ export class HumanLikeMemoryService {
       if (isDerivedMemoryNode(node) && node.metadata?.derived !== true) {
         node.metadata = { ...(node.metadata ?? {}), derived: true, authority: "derived" };
         derived += 1;
+      }
+      // 来源角色迁移（2026-12-23）：旧节点缺 metadata.sourceRole 或仍为 unknown 时，
+      // 按文本形态 / 来源通道补标；仍判不出的保持 unknown（召回白名单不放行）。
+      if (typeof node.summary === "string" && node.summary.length > 0) {
+        const pinnedRole = normalizeMemorySourceRole(node.metadata?.sourceRole);
+        if (!pinnedRole || pinnedRole === "unknown") {
+          const resolvedRole = resolveMemorySourceRole(
+            isDerivedMemoryNode(node) ? "system" : undefined,
+            node.summary,
+            node.source,
+          );
+          if (resolvedRole !== (pinnedRole ?? "unknown")) {
+            node.metadata = { ...(node.metadata ?? {}), sourceRole: resolvedRole };
+            roleFixed += 1;
+          }
+        }
       }
       if (typeof node.summary === "string" && node.summary.length > 0) {
         const fp = semanticFingerprint(node.summary) || normalizeMemoryLine(node.summary);
@@ -1845,9 +1934,10 @@ export class HumanLikeMemoryService {
       );
     }
     if (derived > 0) console.log(`[HumanLikeMemory] 已补标 ${derived} 条派生层记忆（derived=true）`);
+    if (roleFixed > 0) console.log(`[HumanLikeMemory] 已补标 ${roleFixed} 条旧记忆的来源角色`);
     if (fps > 0) console.log(`[HumanLikeMemory] 已哈希化 ${fps} 条语义指纹（旧 token 串 → sha1 16 位）`);
     if (vecs > 0) console.log(`[HumanLikeMemory] 已量化 ${vecs} 条记忆向量（JSON 文本 → int8 base64）`);
-    if (repaired + derived + fps + vecs > 0) {
+    if (repaired + derived + fps + vecs + roleFixed > 0) {
       this.schedulePersist();
     }
   }
@@ -2028,14 +2118,25 @@ export class HumanLikeMemoryService {
         versions: this.store.versions,
         communities: this.store.communities,
       };
-      this.persistChain = this.persistChain.catch(() => {}).then(async () => {
-        await this.graphPersist!.save(snapshot);
-      });
+      this.persistChain = this.persistChain
+        .catch(() => {})
+        .then(async () => {
+          await this.graphPersist!.save(snapshot);
+        })
+        .catch((err) => {
+          // 落盘失败只记录，不产生未处理 rejection（临时目录清理/磁盘抖动不应打崩进程）
+          console.log(`[HumanLikeMemory] 后台持久化失败（忽略）: ${err}`);
+        });
       return;
     }
-    this.persistChain = this.persistChain.catch(() => {}).then(async () => {
-      await writeJsonAtomic(this.filePath, this.store);
-    });
+    this.persistChain = this.persistChain
+      .catch(() => {})
+      .then(async () => {
+        await writeJsonAtomic(this.filePath, this.store);
+      })
+      .catch((err) => {
+        console.log(`[HumanLikeMemory] 后台持久化失败（忽略）: ${err}`);
+      });
   }
 
   private appendVersion(node: MemoryNodeRecord, summary: string, confidence: number, importance: number): string {
@@ -2360,26 +2461,34 @@ export class HumanLikeMemoryService {
         //   - 关系主题的"摇摆/求证"发言（到底哪位是正主…）与"同一问题我上次怎么答的"
         //     回声节点直接剔除（它们正是敷衍回复自我强化的回声源头）；
         //   - 其余助手发言整体降权，不再与用户断言同权竞争。
-        if (resolveNodeRole(node) === "assistant") {
+        const nodeRole = resolveNodeRole(node);
+        if (nodeRole === "assistant") {
           if (isRelationshipHedgeLine(node.summary)) return null;
           if (this.isEchoReplyNode(node.summary, queryKeywords, query)) return null;
           // 跟修（2026-11-12）：助手自己的历史发言默认不进召回。用户问「我叫什么」时，
           // 当时助手一句「二十岁，喊你大哥那位」会被高相似度拖回来当成用户事实复述。
           // 只有用户明确在问「你说过/答应过什么」时才放行（放行后仍整体降权）。
           if (!isAssistantVoiceQuery(query)) return null;
+        } else if (!isRecallEligibleRole(nodeRole) && !isAssistantVoiceQuery(query)) {
+          // 白名单（2026-12-23）：mixed/tool/unknown 默认不进召回——历史遗留的
+          // unknown 桶（工具输出/旧归档/模型自写）不得冒充用户事实。
+          return null;
         }
-        const assistantPenalty = resolveNodeRole(node) === "assistant" ? ASSISTANT_ROLE_RECALL_PENALTY : 0;
+        const assistantPenalty = nodeRole === "assistant" ? ASSISTANT_ROLE_RECALL_PENALTY : 0;
+        // 派生层（联想/知识提升/梦境）是推断而非用户原话，排序上固定让位给用户事实
+        const derivedFactor = node.metadata?.derived === true ? 0.85 : 1;
         const finalScore =
-          structureScore +
-          keywordScore +
-          vectorScore +
-          confirmedBoost - // confirmed 节点召回优先（流程回复能稳定记住）
-          assistantPenalty - // 助手发言降权（不是用户事实）
-          inactivityPenalty - // W2 新增：未命中惩罚
-          (node.correctness === "rejected" ? 0.6 : 0) -
-          (node.correctness === "suspected_error" ? 0.25 : 0) -
-          (node.deletionStage === "cold" ? 0.18 : 0) -
-          (node.userFeedbackScore < 0.5 ? this.policy.retrieval.userNegativeFeedbackPenalty : 0);
+          (structureScore +
+            keywordScore +
+            vectorScore +
+            confirmedBoost - // confirmed 节点召回优先（流程回复能稳定记住）
+            assistantPenalty - // 助手发言降权（不是用户事实）
+            inactivityPenalty - // W2 新增：未命中惩罚
+            (node.correctness === "rejected" ? 0.6 : 0) -
+            (node.correctness === "suspected_error" ? 0.25 : 0) -
+            (node.deletionStage === "cold" ? 0.18 : 0) -
+            (node.userFeedbackScore < 0.5 ? this.policy.retrieval.userNegativeFeedbackPenalty : 0)) *
+          derivedFactor;
         return { node, structureScore, keywordScore, vectorScore, finalScore };
       })
       .filter((candidate): candidate is HybridRetrievalCandidate => candidate !== null)
@@ -2461,6 +2570,8 @@ export class HumanLikeMemoryService {
           const node = this.store.nodes[neighborId];
           if (!node || node.deletionStage === "hard_deleted" || node.deletionStage === "soft_deleted") continue;
           if (node.validTo && Date.parse(node.validTo) <= Date.now()) continue;
+          // 图扩散同样守角色白名单：助手/混合/工具/未知节点不得借边进召回
+          if (!isRecallEligibleRole(resolveNodeRole(node))) continue;
           seen.add(neighborId);
           nextFrontier.push(neighborId);
           results.push({

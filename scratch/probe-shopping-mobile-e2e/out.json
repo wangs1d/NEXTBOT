@@ -1,0 +1,2636 @@
+{
+  "code": "done",
+  "sessionId": "probe-mobile-shopping-mxzq4e5j",
+  "text": "帮我看看小米充电宝10000mAh现在哪个平台便宜，给我几个候选挑一下",
+  "elapsedMs": 13850,
+  "done": {
+    "sessionId": "probe-mobile-shopping-mxzq4e5j",
+    "finalText": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米充电宝 10000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\"},{\"type\":\"num\",\"text\":\"¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\"},{\"type\":\"num\",\"text\":\"¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_a73e2e6c1c49\",\"priceCompare\":{\"query\":\"小米充电宝 10000mAh\",\"groups\":[{\"priceCny\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"specTokens\":[\"45w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"specTokens\":[\"55w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米充电宝 10000mAh · 3选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"price\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":69,\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":79.9,\"url\":\"https://product.suning.com/0010328335/12453905286.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"price\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":159,\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"price\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861033.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861036.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+    "cards": [
+      {
+        "avatar": "NB",
+        "avatarStyle": "default",
+        "title": "比价结果：小米充电宝 10000mAh",
+        "items": [
+          {
+            "type": "num",
+            "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+          }
+        ],
+        "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+        "cardType": "price_compare",
+        "actions": [],
+        "speak": "",
+        "cardId": "card_a73e2e6c1c49",
+        "priceCompare": {
+          "query": "小米充电宝 10000mAh",
+          "groups": [
+            {
+              "priceCny": 69,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+              "specTokens": [
+                "22.5w"
+              ],
+              "offerCount": 2,
+              "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+              "fetchedAt": 1798005629822,
+              "orderable": false
+            },
+            {
+              "priceCny": 159,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+              "specTokens": [
+                "45w"
+              ],
+              "offerCount": 1,
+              "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+              "fetchedAt": 1798005629822,
+              "orderable": false
+            },
+            {
+              "priceCny": 299,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+              "specTokens": [
+                "55w"
+              ],
+              "offerCount": 3,
+              "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+              "fetchedAt": 1798005629822,
+              "orderable": false
+            }
+          ],
+          "bestIndex": null
+        },
+        "extra": {
+          "shopping": {
+            "stage": "candidates",
+            "title": "小米充电宝 10000mAh · 3选一",
+            "sortLabel": "按到手价",
+            "bestIndex": null,
+            "items": [
+              {
+                "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                "price": 69,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                "url": "https://product.suning.com/0070977076/12453905288.html",
+                "fetchedAt": 1798005629822,
+                "fetchedAtLabel": "14:00",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 69,
+                    "url": "https://product.suning.com/0070977076/12453905288.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 79.9,
+                    "url": "https://product.suning.com/0010328335/12453905286.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                "price": 159,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                "url": "https://product.suning.com/0070977076/12453989643.html",
+                "fetchedAt": 1798005629822,
+                "fetchedAtLabel": "14:00",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 159,
+                    "url": "https://product.suning.com/0070977076/12453989643.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                "price": 299,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                "url": "https://product.suning.com/0010328335/12453861035.html",
+                "fetchedAt": 1798005629822,
+                "fetchedAtLabel": "14:00",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 299,
+                    "url": "https://product.suning.com/0010328335/12453861035.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 299,
+                    "url": "https://product.suning.com/0070977076/12453861033.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 299,
+                    "url": "https://product.suning.com/0070977076/12453861036.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              }
+            ],
+            "missingPlatforms": [
+              {
+                "platform": "taobao",
+                "platformLabel": "淘宝",
+                "reason": "login"
+              },
+              {
+                "platform": "jd",
+                "platformLabel": "京东",
+                "reason": "login"
+              },
+              {
+                "platform": "pdd",
+                "platformLabel": "拼多多",
+                "reason": "login"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+          }
+        }
+      }
+    ],
+    "blocks": [
+      {
+        "type": "card",
+        "card": {
+          "avatar": "NB",
+          "avatarStyle": "default",
+          "title": "比价结果：小米充电宝 10000mAh",
+          "items": [
+            {
+              "type": "num",
+              "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+            },
+            {
+              "type": "num",
+              "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+            },
+            {
+              "type": "num",
+              "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+            }
+          ],
+          "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+          "cardType": "price_compare",
+          "actions": [],
+          "speak": "",
+          "cardId": "card_a73e2e6c1c49",
+          "priceCompare": {
+            "query": "小米充电宝 10000mAh",
+            "groups": [
+              {
+                "priceCny": 69,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                "specTokens": [
+                  "22.5w"
+                ],
+                "offerCount": 2,
+                "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+                "fetchedAt": 1798005629822,
+                "orderable": false
+              },
+              {
+                "priceCny": 159,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                "specTokens": [
+                  "45w"
+                ],
+                "offerCount": 1,
+                "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+                "fetchedAt": 1798005629822,
+                "orderable": false
+              },
+              {
+                "priceCny": 299,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                "specTokens": [
+                  "55w"
+                ],
+                "offerCount": 3,
+                "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+                "fetchedAt": 1798005629822,
+                "orderable": false
+              }
+            ],
+            "bestIndex": null
+          },
+          "extra": {
+            "shopping": {
+              "stage": "candidates",
+              "title": "小米充电宝 10000mAh · 3选一",
+              "sortLabel": "按到手价",
+              "bestIndex": null,
+              "items": [
+                {
+                  "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                  "price": 69,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                  "url": "https://product.suning.com/0070977076/12453905288.html",
+                  "fetchedAt": 1798005629822,
+                  "fetchedAtLabel": "14:00",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 69,
+                      "url": "https://product.suning.com/0070977076/12453905288.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 79.9,
+                      "url": "https://product.suning.com/0010328335/12453905286.html",
+                      "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                },
+                {
+                  "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                  "price": 159,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                  "url": "https://product.suning.com/0070977076/12453989643.html",
+                  "fetchedAt": 1798005629822,
+                  "fetchedAtLabel": "14:00",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 159,
+                      "url": "https://product.suning.com/0070977076/12453989643.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                },
+                {
+                  "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                  "price": 299,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                  "url": "https://product.suning.com/0010328335/12453861035.html",
+                  "fetchedAt": 1798005629822,
+                  "fetchedAtLabel": "14:00",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 299,
+                      "url": "https://product.suning.com/0010328335/12453861035.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 299,
+                      "url": "https://product.suning.com/0070977076/12453861033.html",
+                      "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 299,
+                      "url": "https://product.suning.com/0070977076/12453861036.html",
+                      "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                }
+              ],
+              "missingPlatforms": [
+                {
+                  "platform": "taobao",
+                  "platformLabel": "淘宝",
+                  "reason": "login"
+                },
+                {
+                  "platform": "jd",
+                  "platformLabel": "京东",
+                  "reason": "login"
+                },
+                {
+                  "platform": "pdd",
+                  "platformLabel": "拼多多",
+                  "reason": "login"
+                }
+              ],
+              "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+            }
+          }
+        }
+      },
+      {
+        "type": "text",
+        "text": "淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。"
+      }
+    ],
+    "followups": [
+      "登录京东和淘宝再比一轮",
+      "看 69 那款详情",
+      "那款值得买吗"
+    ],
+    "renderEnvelope": {
+      "version": 2,
+      "blocks": [
+        {
+          "type": "card",
+          "card": {
+            "avatar": "NB",
+            "avatarStyle": "default",
+            "title": "比价结果：小米充电宝 10000mAh",
+            "items": [
+              {
+                "type": "num",
+                "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+            "cardType": "price_compare",
+            "actions": [],
+            "speak": "",
+            "cardId": "card_a73e2e6c1c49",
+            "priceCompare": {
+              "query": "小米充电宝 10000mAh",
+              "groups": [
+                {
+                  "priceCny": 69,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                  "specTokens": [
+                    "22.5w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+                  "fetchedAt": 1798005629822,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 159,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                  "specTokens": [
+                    "45w"
+                  ],
+                  "offerCount": 1,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+                  "fetchedAt": 1798005629822,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 299,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                  "specTokens": [
+                    "55w"
+                  ],
+                  "offerCount": 3,
+                  "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+                  "fetchedAt": 1798005629822,
+                  "orderable": false
+                }
+              ],
+              "bestIndex": null
+            },
+            "extra": {
+              "shopping": {
+                "stage": "candidates",
+                "title": "小米充电宝 10000mAh · 3选一",
+                "sortLabel": "按到手价",
+                "bestIndex": null,
+                "items": [
+                  {
+                    "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                    "price": 69,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                    "url": "https://product.suning.com/0070977076/12453905288.html",
+                    "fetchedAt": 1798005629822,
+                    "fetchedAtLabel": "14:00",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 69,
+                        "url": "https://product.suning.com/0070977076/12453905288.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 79.9,
+                        "url": "https://product.suning.com/0010328335/12453905286.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                    "price": 159,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                    "url": "https://product.suning.com/0070977076/12453989643.html",
+                    "fetchedAt": 1798005629822,
+                    "fetchedAtLabel": "14:00",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 159,
+                        "url": "https://product.suning.com/0070977076/12453989643.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                    "price": 299,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                    "url": "https://product.suning.com/0010328335/12453861035.html",
+                    "fetchedAt": 1798005629822,
+                    "fetchedAtLabel": "14:00",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 299,
+                        "url": "https://product.suning.com/0010328335/12453861035.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 299,
+                        "url": "https://product.suning.com/0070977076/12453861033.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 299,
+                        "url": "https://product.suning.com/0070977076/12453861036.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  }
+                ],
+                "missingPlatforms": [
+                  {
+                    "platform": "taobao",
+                    "platformLabel": "淘宝",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "jd",
+                    "platformLabel": "京东",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "pdd",
+                    "platformLabel": "拼多多",
+                    "reason": "login"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+              }
+            }
+          },
+          "cardType": "price_compare"
+        },
+        {
+          "type": "followups",
+          "items": [
+            "登录京东和淘宝再比一轮",
+            "看 69 那款详情",
+            "那款值得买吗"
+          ]
+        }
+      ],
+      "meta": {
+        "sceneId": "tool_cards",
+        "failures": [],
+        "cardTypes": [
+          "price_compare"
+        ],
+        "forms": [],
+        "blockTypes": [
+          "card",
+          "text",
+          "followups"
+        ],
+        "preSceneIds": [],
+        "bodyRewritten": false,
+        "v1Compatible": true
+      }
+    },
+    "messageId": "assistant-probe-mxzq4iwm-b3",
+    "traceId": "probe-mxzq4iwm",
+    "threadId": "probe-mobile-shopping-mxzq4e5j",
+    "order": 1798005630628,
+    "bubbles": [
+      {
+        "id": "assistant-probe-mxzq4iwm",
+        "text": "淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。",
+        "order": 1798005630628
+      },
+      {
+        "id": "assistant-probe-mxzq4iwm-b2",
+        "text": "想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+        "order": 1798005631761
+      },
+      {
+        "id": "assistant-probe-mxzq4iwm-b3",
+        "text": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米充电宝 10000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\"},{\"type\":\"num\",\"text\":\"¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\"},{\"type\":\"num\",\"text\":\"¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_a73e2e6c1c49\",\"priceCompare\":{\"query\":\"小米充电宝 10000mAh\",\"groups\":[{\"priceCny\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"specTokens\":[\"45w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"specTokens\":[\"55w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米充电宝 10000mAh · 3选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"price\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":69,\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":79.9,\"url\":\"https://product.suning.com/0010328335/12453905286.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"price\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":159,\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"price\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861033.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861036.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+        "order": 1798005631771
+      }
+    ],
+    "progressPreview": true,
+    "utterance": {
+      "id": "probe-mxzq4iwm",
+      "segments": 1,
+      "keptSegments": 1,
+      "collapse": false,
+      "collapseReason": "none",
+      "bookkeepingOnly": false
+    },
+    "toolCalls": []
+  },
+  "toolCalls": [
+    {
+      "t": "+9.2s",
+      "name": "shopping",
+      "args": "\"\""
+    }
+  ],
+  "cards": [
+    {
+      "avatar": "NB",
+      "avatarStyle": "default",
+      "title": "比价结果：小米充电宝 10000mAh",
+      "items": [
+        {
+          "type": "num",
+          "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+        },
+        {
+          "type": "num",
+          "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+        },
+        {
+          "type": "num",
+          "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+        }
+      ],
+      "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+      "cardType": "price_compare",
+      "actions": [],
+      "speak": "",
+      "cardId": "card_a73e2e6c1c49",
+      "priceCompare": {
+        "query": "小米充电宝 10000mAh",
+        "groups": [
+          {
+            "priceCny": 69,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+            "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+            "specTokens": [
+              "22.5w"
+            ],
+            "offerCount": 2,
+            "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+            "fetchedAt": 1798005629822,
+            "orderable": false
+          },
+          {
+            "priceCny": 159,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+            "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+            "specTokens": [
+              "45w"
+            ],
+            "offerCount": 1,
+            "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+            "fetchedAt": 1798005629822,
+            "orderable": false
+          },
+          {
+            "priceCny": 299,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+            "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+            "specTokens": [
+              "55w"
+            ],
+            "offerCount": 3,
+            "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+            "fetchedAt": 1798005629822,
+            "orderable": false
+          }
+        ],
+        "bestIndex": null
+      },
+      "extra": {
+        "shopping": {
+          "stage": "candidates",
+          "title": "小米充电宝 10000mAh · 3选一",
+          "sortLabel": "按到手价",
+          "bestIndex": null,
+          "items": [
+            {
+              "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+              "price": 69,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+              "url": "https://product.suning.com/0070977076/12453905288.html",
+              "fetchedAt": 1798005629822,
+              "fetchedAtLabel": "14:00",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 69,
+                  "url": "https://product.suning.com/0070977076/12453905288.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 79.9,
+                  "url": "https://product.suning.com/0010328335/12453905286.html",
+                  "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            },
+            {
+              "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+              "price": 159,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+              "url": "https://product.suning.com/0070977076/12453989643.html",
+              "fetchedAt": 1798005629822,
+              "fetchedAtLabel": "14:00",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 159,
+                  "url": "https://product.suning.com/0070977076/12453989643.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            },
+            {
+              "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+              "price": 299,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+              "url": "https://product.suning.com/0010328335/12453861035.html",
+              "fetchedAt": 1798005629822,
+              "fetchedAtLabel": "14:00",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 299,
+                  "url": "https://product.suning.com/0010328335/12453861035.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 299,
+                  "url": "https://product.suning.com/0070977076/12453861033.html",
+                  "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 299,
+                  "url": "https://product.suning.com/0070977076/12453861036.html",
+                  "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            }
+          ],
+          "missingPlatforms": [
+            {
+              "platform": "taobao",
+              "platformLabel": "淘宝",
+              "reason": "login"
+            },
+            {
+              "platform": "jd",
+              "platformLabel": "京东",
+              "reason": "login"
+            },
+            {
+              "platform": "pdd",
+              "platformLabel": "拼多多",
+              "reason": "login"
+            }
+          ],
+          "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+        }
+      }
+    },
+    {
+      "type": "card",
+      "card": {
+        "avatar": "NB",
+        "avatarStyle": "default",
+        "title": "比价结果：小米充电宝 10000mAh",
+        "items": [
+          {
+            "type": "num",
+            "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+          }
+        ],
+        "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+        "cardType": "price_compare",
+        "actions": [],
+        "speak": "",
+        "cardId": "card_a73e2e6c1c49",
+        "priceCompare": {
+          "query": "小米充电宝 10000mAh",
+          "groups": [
+            {
+              "priceCny": 69,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+              "specTokens": [
+                "22.5w"
+              ],
+              "offerCount": 2,
+              "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+              "fetchedAt": 1798005629822,
+              "orderable": false
+            },
+            {
+              "priceCny": 159,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+              "specTokens": [
+                "45w"
+              ],
+              "offerCount": 1,
+              "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+              "fetchedAt": 1798005629822,
+              "orderable": false
+            },
+            {
+              "priceCny": 299,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+              "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+              "specTokens": [
+                "55w"
+              ],
+              "offerCount": 3,
+              "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+              "fetchedAt": 1798005629822,
+              "orderable": false
+            }
+          ],
+          "bestIndex": null
+        },
+        "extra": {
+          "shopping": {
+            "stage": "candidates",
+            "title": "小米充电宝 10000mAh · 3选一",
+            "sortLabel": "按到手价",
+            "bestIndex": null,
+            "items": [
+              {
+                "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                "price": 69,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                "url": "https://product.suning.com/0070977076/12453905288.html",
+                "fetchedAt": 1798005629822,
+                "fetchedAtLabel": "14:00",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 69,
+                    "url": "https://product.suning.com/0070977076/12453905288.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 79.9,
+                    "url": "https://product.suning.com/0010328335/12453905286.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                "price": 159,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                "url": "https://product.suning.com/0070977076/12453989643.html",
+                "fetchedAt": 1798005629822,
+                "fetchedAtLabel": "14:00",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 159,
+                    "url": "https://product.suning.com/0070977076/12453989643.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                "price": 299,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                "url": "https://product.suning.com/0010328335/12453861035.html",
+                "fetchedAt": 1798005629822,
+                "fetchedAtLabel": "14:00",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 299,
+                    "url": "https://product.suning.com/0010328335/12453861035.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 299,
+                    "url": "https://product.suning.com/0070977076/12453861033.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 299,
+                    "url": "https://product.suning.com/0070977076/12453861036.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              }
+            ],
+            "missingPlatforms": [
+              {
+                "platform": "taobao",
+                "platformLabel": "淘宝",
+                "reason": "login"
+              },
+              {
+                "platform": "jd",
+                "platformLabel": "京东",
+                "reason": "login"
+              },
+              {
+                "platform": "pdd",
+                "platformLabel": "拼多多",
+                "reason": "login"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+          }
+        }
+      },
+      "cardType": "price_compare"
+    }
+  ],
+  "events": [
+    {
+      "t": "+0.5s",
+      "type": "agent.location_tracking_config",
+      "payload": {
+        "mode": "continuous",
+        "intervalSec": 300
+      }
+    },
+    {
+      "t": "+0.5s",
+      "type": "agent.geofence_sync",
+      "payload": {
+        "fences": [],
+        "syncedAt": "2026-12-23T06:00:18.807Z"
+      }
+    },
+    {
+      "t": "+0.5s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "finalText": "嗨，我是你的私人管家，以后生活中的事情交给我就好 😊",
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [
+            {
+              "type": "text",
+              "text": "嗨，我是你的私人管家，以后生活中的事情交给我就好 😊"
+            }
+          ],
+          "meta": {
+            "sceneId": "none",
+            "failures": [],
+            "cardTypes": [],
+            "forms": [],
+            "blockTypes": [
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-onboarding-1798005618809",
+        "traceId": "onboarding-1798005618809",
+        "proactive": {
+          "deliveryId": "",
+          "title": "",
+          "kind": "first_meeting_intro"
+        }
+      }
+    },
+    {
+      "t": "+1.2s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "finalText": "你想叫我什么呢，之后你也可以修改。",
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [
+            {
+              "type": "text",
+              "text": "你想叫我什么呢，之后你也可以修改。"
+            }
+          ],
+          "meta": {
+            "sceneId": "none",
+            "failures": [],
+            "cardTypes": [],
+            "forms": [],
+            "blockTypes": [
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-onboarding-1798005619525",
+        "traceId": "onboarding-1798005619525",
+        "proactive": {
+          "deliveryId": "",
+          "title": "",
+          "kind": "first_meeting_intro"
+        }
+      }
+    },
+    {
+      "t": "+1.2s",
+      "type": "onboarding.name_choices",
+      "payload": {
+        "messageId": "assistant-onboarding-1798005619525",
+        "title": "你想叫我什么呢，之后你也可以修改。",
+        "choices": [
+          "残响",
+          "17赫兹",
+          "晚潮"
+        ]
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "mood": "listening",
+        "energy": 0.65,
+        "caption": "正在聆听…",
+        "source": "user_message"
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "chat.message_received",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "probe-mxzq4fbs",
+        "receivedAt": 1798005619874,
+        "order": 1798005619868
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "identity_renamed",
+      "payload": {
+        "displayName": "小北",
+        "handle": "",
+        "origin": "user"
+      }
+    },
+    {
+      "t": "+1.6s",
+      "type": "chat.turn_started",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "t0": 1798005619893
+      }
+    },
+    {
+      "t": "+1.6s",
+      "type": "chat.intent_detected",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "mode": "chat",
+        "reasons": [
+          "unified_turn"
+        ]
+      }
+    },
+    {
+      "t": "+1.6s",
+      "type": "agent.location_request",
+      "payload": {
+        "jobId": "e8ce5be5-3724-45c1-a20d-5b724a36cdd4",
+        "reason": "turn:chat"
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4fbs",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "行，小北就小北。",
+        "sequence": 1,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4fbs",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "行，小北就小北。",
+        "sequence": 1,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.5s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4fbs",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "记下了，以后就这么叫。",
+        "sequence": 2,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.5s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4fbs",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "记下了，以后就这么叫。",
+        "sequence": 2,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.5s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "mood": "happy",
+        "energy": 0.55,
+        "caption": null,
+        "source": "assistant_done"
+      }
+    },
+    {
+      "t": "+5.5s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4fbs",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "",
+        "sequence": 3,
+        "phase": "stream",
+        "final": true,
+        "finalText": "行，小北就小北。\n记下了，以后就这么叫。",
+        "hasIncrements": true
+      }
+    },
+    {
+      "t": "+5.5s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "finalText": "行，小北就小北。\n记下了，以后就这么叫。",
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [],
+          "meta": {
+            "sceneId": "markdown",
+            "failures": [],
+            "cardTypes": [],
+            "forms": [],
+            "blockTypes": [
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-probe-mxzq4fbs-b2",
+        "traceId": "probe-mxzq4fbs",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "order": 1798005623357,
+        "bubbles": [
+          {
+            "id": "assistant-probe-mxzq4fbs",
+            "text": "行，小北就小北。",
+            "order": 1798005623357
+          },
+          {
+            "id": "assistant-probe-mxzq4fbs-b2",
+            "text": "记下了，以后就这么叫。",
+            "order": 1798005623871
+          }
+        ],
+        "progressPreview": true,
+        "utterance": {
+          "id": "probe-mxzq4fbs",
+          "segments": 1,
+          "keptSegments": 1,
+          "collapse": false,
+          "collapseReason": "none",
+          "bookkeepingOnly": false
+        },
+        "toolCalls": []
+      }
+    },
+    {
+      "t": "+6.2s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "mood": "listening",
+        "energy": 0.65,
+        "caption": "正在聆听…",
+        "source": "user_message"
+      }
+    },
+    {
+      "t": "+6.2s",
+      "type": "chat.message_received",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "probe-mxzq4iwm",
+        "receivedAt": 1798005624513,
+        "order": 1798005624505
+      }
+    },
+    {
+      "t": "+6.2s",
+      "type": "chat.turn_started",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "t0": 1798005624514
+      }
+    },
+    {
+      "t": "+6.2s",
+      "type": "chat.intent_detected",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "mode": "chat",
+        "reasons": [
+          "unified_turn"
+        ]
+      }
+    },
+    {
+      "t": "+9.2s",
+      "type": "tool.call",
+      "payload": {
+        "toolName": "shopping",
+        "input": {
+          "action": "prices",
+          "query": "小米充电宝 10000mAh",
+          "limit": 10
+        },
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j"
+      }
+    },
+    {
+      "t": "+9.2s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "eventId": "evt-1798005627531-1",
+        "kind": "tool_call",
+        "at": 1798005627531,
+        "toolCall": {
+          "id": "probe-mxzq4iwm:shopping",
+          "name": "shopping",
+          "argsPreview": "{\"action\":\"prices\",\"query\":\"小米充电宝 10000mAh\",\"limit\":10}"
+        }
+      }
+    },
+    {
+      "t": "+10.7s",
+      "type": "agent.browser.preview",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "action": "stream",
+        "url": "https://search.suning.com/%E5%B0%8F%E7%B1%B3%E5%85%85%E7%94%B5%E5%AE%9D%2010000mAh/",
+        "imageBase64": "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XAvmL+5ehoazC1uEAWAAsAhAcCHNuDkQeKCrJO90D9zNGXggB4bdoJNra6+nksEVfLLG/pR4ywbtrW54iSADn/YV90bHgh8bXB2oIBujY2NILY2gjIWAyQa+qrpw+NtOAHOBuC3FZw1FliG0KwykfZ2Fv+2QDm4c+wccrd62xjY7FeNpxZOuBn3qO4hwhu5ZYCwGEackGui2jM6sax89OGO4ADLTLr3vny4aLanULywvfDmMrr3igIOKJpwQeEmxOWXYqklTNvpI2YQGuaL2vqe9W7Am+HPnZeOYx1sTAbHELgZHmgqU9VLJLZxjwhrbkOvmSfecsld4hQ3bLtO7bduhsMlPjogw1UzoWAtMbbm2OQ2a3t7VhlqpBRNnYy5Odm2cDyGo19atnPUXXmFt2nALt0NtEFI1M/ixe0jEGYs2g39Ry9avNxYBj61s8rKDoIX3xQsdc3N2g3Kk1rWMwsaGtGgAsECQuEbiy2IC4uLqtLO800phmjc8Nye1twDwFr5lWiA5pDm3ByIPFeOjY4EOjaQ7M3AzQa9lfK7G0ujLsJwBrc8WVtTxulZXTgRiAASODgQRfC4cO1X2xRsthja3CLCzRkvSxhJJYCTkTbVBqW7QrHSEdDK1vsyAc3DS/dx4KTNozGqa109M1jgMrDLS/wDHfiRpw0Wx8XhDQ0QMwgWAwi1v7JWSwuDhzGQQenULl/DvyFJ+J3wC6jiuX8O/IUn4nfAIOPREQfWEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBcv4d+QpPxO+AXULlPDzqUXe/+lBySKQjJZjJAbe1yvHtLHFrtQmx9XREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQEREBERAREQFynh51aLvf8A0rq1yvh2Ru6IWzu/P1IOXfM11JHEGWc0kl3O6jUSCWUva3CCBksaKRWIXb6wiIqgiIgIiICIiAiIgIiICIiAiIgIiICIiAiIgIiICIiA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",
+        "mode": "headless",
+        "browserSessionId": "shop-suning-1798005629022"
+      }
+    },
+    {
+      "t": "+11.6s",
+      "type": "tool.result",
+      "payload": {
+        "toolName": "shopping",
+        "ok": true,
+        "result": {
+          "ok": true,
+          "summary": "「小米充电宝 10000mAh」已比价 1 家，聚合出 3 组报价；淘宝、京东、拼多多这次没取到报价（无匹配或读取失败）\n【已取到报价】\n- 苏宁易购 ¥69 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源 https://product.suning.com/0070977076/12453905288.html\n- 苏宁易购 ¥159 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机 https://product.suning.com/0070977076/12453989643.html\n- 苏宁易购 ¥299 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源 https://product.suning.com/0010328335/12453861035.html\n【未取到报价的平台】\n- 淘宝：需要登录（未完成）\n- 京东：需要登录（未完成）\n- 拼多多：需要登录（未完成）\n【约束】只能复述上面清单里的价格；清单里没有的平台绝对不要给出价格；不要为未取到报价的平台估算或编造价格。",
+          "query": "小米充电宝 10000mAh",
+          "platforms": [
+            "suning",
+            "taobao",
+            "jd",
+            "pdd"
+          ],
+          "searchedPlatforms": [
+            "suning"
+          ],
+          "groups": [
+            {
+              "normalizedTitle": "小米充电宝10000大容量22.5w黑色自带线轻薄小巧便携快充移动电源",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 69,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+              "specTokens": [
+                "22.5w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                  "priceCny": 69,
+                  "url": "https://product.suning.com/0070977076/12453905288.html",
+                  "itemId": "12453905288",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                  "fetchedAt": 1798005629822
+                },
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝10000大容量22.5W银色自带线轻薄小巧便携快充移动电源",
+                  "priceCny": 79.9,
+                  "url": "https://product.suning.com/0010328335/12453905286.html",
+                  "itemId": "12453905286",
+                  "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                  "fetchedAt": 1798005629822
+                }
+              ]
+            },
+            {
+              "normalizedTitle": "小米自带线屏显充电宝10000 45w绿色自带线小巧便携移动电源lcd智能屏显旅行快充大容量可上飞机",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 159,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+              "specTokens": [
+                "45w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                  "priceCny": 159,
+                  "url": "https://product.suning.com/0070977076/12453989643.html",
+                  "itemId": "12453989643",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                  "fetchedAt": 1798005629822
+                }
+              ]
+            },
+            {
+              "normalizedTitle": "新国标认证小米伸缩线充电宝10000 55w钛金色闪充大容量移动电源",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 299,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+              "specTokens": [
+                "55w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                  "priceCny": 299,
+                  "url": "https://product.suning.com/0010328335/12453861035.html",
+                  "itemId": "12453861035",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                  "fetchedAt": 1798005629822
+                },
+                {
+                  "platform": "suning",
+                  "title": "2026新国标认证小米伸缩线充电宝10000 55W深锖色闪充大容量移动电源",
+                  "priceCny": 299,
+                  "url": "https://product.suning.com/0070977076/12453861033.html",
+                  "itemId": "12453861033",
+                  "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                  "fetchedAt": 1798005629822
+                },
+                {
+                  "platform": "suning",
+                  "title": "2026新国标认证小米伸缩线充电宝10000 55W鸢尾紫闪充大容量移动电源",
+                  "priceCny": 299,
+                  "url": "https://product.suning.com/0070977076/12453861036.html",
+                  "itemId": "12453861036",
+                  "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                  "fetchedAt": 1798005629822
+                }
+              ]
+            }
+          ],
+          "bestOffer": {
+            "platform": "suning",
+            "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+            "priceCny": 69,
+            "url": "https://product.suning.com/0070977076/12453905288.html",
+            "itemId": "12453905288",
+            "imageUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+            "fetchedAt": 1798005629822
+          },
+          "bestIndex": null,
+          "fetchedAt": 1798005629925,
+          "factSheet": "【已取到报价】\n- 苏宁易购 ¥69 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源 https://product.suning.com/0070977076/12453905288.html\n- 苏宁易购 ¥159 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机 https://product.suning.com/0070977076/12453989643.html\n- 苏宁易购 ¥299 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源 https://product.suning.com/0010328335/12453861035.html\n【未取到报价的平台】\n- 淘宝：需要登录（未完成）\n- 京东：需要登录（未完成）\n- 拼多多：需要登录（未完成）\n【约束】只能复述上面清单里的价格；清单里没有的平台绝对不要给出价格；不要为未取到报价的平台估算或编造价格。",
+          "quotedPlatforms": [
+            "suning"
+          ],
+          "missingPlatforms": [
+            {
+              "platform": "taobao",
+              "label": "淘宝",
+              "reason": "login"
+            },
+            {
+              "platform": "jd",
+              "label": "京东",
+              "reason": "login"
+            },
+            {
+              "platform": "pdd",
+              "label": "拼多多",
+              "reason": "login"
+            }
+          ],
+          "coverage": 1,
+          "unavailablePlatforms": [
+            {
+              "platform": "taobao",
+              "label": "淘宝",
+              "reason": "login",
+              "humanRequired": false,
+              "detail": "需要登录（尚未完成）"
+            },
+            {
+              "platform": "jd",
+              "label": "京东",
+              "reason": "login",
+              "humanRequired": false,
+              "detail": "需要登录（尚未完成）"
+            },
+            {
+              "platform": "pdd",
+              "label": "拼多多",
+              "reason": "login",
+              "humanRequired": false,
+              "detail": "需要登录（尚未完成）"
+            }
+          ],
+          "decisionPageUrl": "/shopping/decision-page?id=0b46861c87e84adf"
+        },
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j"
+      }
+    },
+    {
+      "t": "+11.6s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "eventId": "evt-1798005629929-2",
+        "kind": "tool_result",
+        "at": 1798005629929,
+        "toolResult": {
+          "id": "probe-mxzq4iwm:shopping",
+          "name": "shopping",
+          "ok": true,
+          "elapsedMs": 0
+        }
+      }
+    },
+    {
+      "t": "+12.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。",
+        "sequence": 1,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.3s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。",
+        "sequence": 1,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "先看这几条：",
+        "sequence": 2,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.3s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "先看这几条：",
+        "sequence": 2,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n\n| 款式 | 价格 |",
+        "sequence": 3,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.4s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n\n| 款式 | 价格 |",
+        "sequence": 3,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n|---|---|",
+        "sequence": 4,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.4s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n|---|---|",
+        "sequence": 4,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 10000mAh 22.5W 黑色自带线 | ¥69 |",
+        "sequence": 5,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.4s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 10000mAh 22.5W 黑色自带线 | ¥69 |",
+        "sequence": 5,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.5s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |",
+        "sequence": 6,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.5s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |",
+        "sequence": 6,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.5s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 自带线屏显 10000 45W 绿 | ¥159 |",
+        "sequence": 7,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.5s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 自带线屏显 10000 45W 绿 | ¥159 |",
+        "sequence": 7,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.6s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |",
+        "sequence": 8,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.6s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |",
+        "sequence": 8,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.7s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n\n黑色 69 那款最便宜，日常用够了。",
+        "sequence": 9,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.7s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "\n\n黑色 69 那款最便宜，日常用够了。",
+        "sequence": 9,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.8s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "想要能看电量、充得快一点的，就选 159 的 45W。",
+        "sequence": 10,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+12.8s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "想要能看电量、充得快一点的，就选 159 的 45W。",
+        "sequence": 10,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+13.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+        "sequence": 11,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+13.4s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+        "sequence": 11,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+13.4s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "mood": "happy",
+        "energy": 0.55,
+        "caption": null,
+        "source": "assistant_done"
+      }
+    },
+    {
+      "t": "+13.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "messageId": "assistant-probe-mxzq4iwm",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "chunk": "",
+        "sequence": 12,
+        "phase": "stream",
+        "final": true,
+        "finalText": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米充电宝 10000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\"},{\"type\":\"num\",\"text\":\"¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\"},{\"type\":\"num\",\"text\":\"¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_a73e2e6c1c49\",\"priceCompare\":{\"query\":\"小米充电宝 10000mAh\",\"groups\":[{\"priceCny\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"specTokens\":[\"45w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"specTokens\":[\"55w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米充电宝 10000mAh · 3选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"price\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":69,\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":79.9,\"url\":\"https://product.suning.com/0010328335/12453905286.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"price\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":159,\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"price\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861033.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861036.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+        "hasIncrements": true
+      }
+    },
+    {
+      "t": "+13.4s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzq4e5j",
+        "finalText": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米充电宝 10000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\"},{\"type\":\"num\",\"text\":\"¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\"},{\"type\":\"num\",\"text\":\"¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_a73e2e6c1c49\",\"priceCompare\":{\"query\":\"小米充电宝 10000mAh\",\"groups\":[{\"priceCny\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"specTokens\":[\"45w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"specTokens\":[\"55w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米充电宝 10000mAh · 3选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"price\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":69,\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":79.9,\"url\":\"https://product.suning.com/0010328335/12453905286.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"price\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":159,\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"price\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861033.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861036.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+        "cards": [
+          {
+            "avatar": "NB",
+            "avatarStyle": "default",
+            "title": "比价结果：小米充电宝 10000mAh",
+            "items": [
+              {
+                "type": "num",
+                "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+            "cardType": "price_compare",
+            "actions": [],
+            "speak": "",
+            "cardId": "card_a73e2e6c1c49",
+            "priceCompare": {
+              "query": "小米充电宝 10000mAh",
+              "groups": [
+                {
+                  "priceCny": 69,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                  "specTokens": [
+                    "22.5w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+                  "fetchedAt": 1798005629822,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 159,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                  "specTokens": [
+                    "45w"
+                  ],
+                  "offerCount": 1,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+                  "fetchedAt": 1798005629822,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 299,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                  "specTokens": [
+                    "55w"
+                  ],
+                  "offerCount": 3,
+                  "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+                  "fetchedAt": 1798005629822,
+                  "orderable": false
+                }
+              ],
+              "bestIndex": null
+            },
+            "extra": {
+              "shopping": {
+                "stage": "candidates",
+                "title": "小米充电宝 10000mAh · 3选一",
+                "sortLabel": "按到手价",
+                "bestIndex": null,
+                "items": [
+                  {
+                    "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                    "price": 69,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                    "url": "https://product.suning.com/0070977076/12453905288.html",
+                    "fetchedAt": 1798005629822,
+                    "fetchedAtLabel": "14:00",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 69,
+                        "url": "https://product.suning.com/0070977076/12453905288.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 79.9,
+                        "url": "https://product.suning.com/0010328335/12453905286.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                    "price": 159,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                    "url": "https://product.suning.com/0070977076/12453989643.html",
+                    "fetchedAt": 1798005629822,
+                    "fetchedAtLabel": "14:00",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 159,
+                        "url": "https://product.suning.com/0070977076/12453989643.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                    "price": 299,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                    "url": "https://product.suning.com/0010328335/12453861035.html",
+                    "fetchedAt": 1798005629822,
+                    "fetchedAtLabel": "14:00",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 299,
+                        "url": "https://product.suning.com/0010328335/12453861035.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 299,
+                        "url": "https://product.suning.com/0070977076/12453861033.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 299,
+                        "url": "https://product.suning.com/0070977076/12453861036.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  }
+                ],
+                "missingPlatforms": [
+                  {
+                    "platform": "taobao",
+                    "platformLabel": "淘宝",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "jd",
+                    "platformLabel": "京东",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "pdd",
+                    "platformLabel": "拼多多",
+                    "reason": "login"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+              }
+            }
+          }
+        ],
+        "blocks": [
+          {
+            "type": "card",
+            "card": {
+              "avatar": "NB",
+              "avatarStyle": "default",
+              "title": "比价结果：小米充电宝 10000mAh",
+              "items": [
+                {
+                  "type": "num",
+                  "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+                },
+                {
+                  "type": "num",
+                  "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+                },
+                {
+                  "type": "num",
+                  "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+                }
+              ],
+              "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+              "cardType": "price_compare",
+              "actions": [],
+              "speak": "",
+              "cardId": "card_a73e2e6c1c49",
+              "priceCompare": {
+                "query": "小米充电宝 10000mAh",
+                "groups": [
+                  {
+                    "priceCny": 69,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                    "specTokens": [
+                      "22.5w"
+                    ],
+                    "offerCount": 2,
+                    "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+                    "fetchedAt": 1798005629822,
+                    "orderable": false
+                  },
+                  {
+                    "priceCny": 159,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                    "specTokens": [
+                      "45w"
+                    ],
+                    "offerCount": 1,
+                    "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+                    "fetchedAt": 1798005629822,
+                    "orderable": false
+                  },
+                  {
+                    "priceCny": 299,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                    "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                    "specTokens": [
+                      "55w"
+                    ],
+                    "offerCount": 3,
+                    "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+                    "fetchedAt": 1798005629822,
+                    "orderable": false
+                  }
+                ],
+                "bestIndex": null
+              },
+              "extra": {
+                "shopping": {
+                  "stage": "candidates",
+                  "title": "小米充电宝 10000mAh · 3选一",
+                  "sortLabel": "按到手价",
+                  "bestIndex": null,
+                  "items": [
+                    {
+                      "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                      "price": 69,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                      "url": "https://product.suning.com/0070977076/12453905288.html",
+                      "fetchedAt": 1798005629822,
+                      "fetchedAtLabel": "14:00",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 69,
+                          "url": "https://product.suning.com/0070977076/12453905288.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 79.9,
+                          "url": "https://product.suning.com/0010328335/12453905286.html",
+                          "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    },
+                    {
+                      "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                      "price": 159,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                      "url": "https://product.suning.com/0070977076/12453989643.html",
+                      "fetchedAt": 1798005629822,
+                      "fetchedAtLabel": "14:00",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 159,
+                          "url": "https://product.suning.com/0070977076/12453989643.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    },
+                    {
+                      "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                      "price": 299,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                      "url": "https://product.suning.com/0010328335/12453861035.html",
+                      "fetchedAt": 1798005629822,
+                      "fetchedAtLabel": "14:00",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 299,
+                          "url": "https://product.suning.com/0010328335/12453861035.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 299,
+                          "url": "https://product.suning.com/0070977076/12453861033.html",
+                          "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 299,
+                          "url": "https://product.suning.com/0070977076/12453861036.html",
+                          "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    }
+                  ],
+                  "missingPlatforms": [
+                    {
+                      "platform": "taobao",
+                      "platformLabel": "淘宝",
+                      "reason": "login"
+                    },
+                    {
+                      "platform": "jd",
+                      "platformLabel": "京东",
+                      "reason": "login"
+                    },
+                    {
+                      "platform": "pdd",
+                      "platformLabel": "拼多多",
+                      "reason": "login"
+                    }
+                  ],
+                  "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+                }
+              }
+            }
+          },
+          {
+            "type": "text",
+            "text": "淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。"
+          }
+        ],
+        "followups": [
+          "登录京东和淘宝再比一轮",
+          "看 69 那款详情",
+          "那款值得买吗"
+        ],
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [
+            {
+              "type": "card",
+              "card": {
+                "avatar": "NB",
+                "avatarStyle": "default",
+                "title": "比价结果：小米充电宝 10000mAh",
+                "items": [
+                  {
+                    "type": "num",
+                    "text": "¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp"
+                  },
+                  {
+                    "type": "num",
+                    "text": "¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp"
+                  },
+                  {
+                    "type": "num",
+                    "text": "¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+                "cardType": "price_compare",
+                "actions": [],
+                "speak": "",
+                "cardId": "card_a73e2e6c1c49",
+                "priceCompare": {
+                  "query": "小米充电宝 10000mAh",
+                  "groups": [
+                    {
+                      "priceCny": 69,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                      "specTokens": [
+                        "22.5w"
+                      ],
+                      "offerCount": 2,
+                      "sourceUrl": "https://product.suning.com/0070977076/12453905288.html",
+                      "fetchedAt": 1798005629822,
+                      "orderable": false
+                    },
+                    {
+                      "priceCny": 159,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                      "specTokens": [
+                        "45w"
+                      ],
+                      "offerCount": 1,
+                      "sourceUrl": "https://product.suning.com/0070977076/12453989643.html",
+                      "fetchedAt": 1798005629822,
+                      "orderable": false
+                    },
+                    {
+                      "priceCny": 299,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                      "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                      "specTokens": [
+                        "55w"
+                      ],
+                      "offerCount": 3,
+                      "sourceUrl": "https://product.suning.com/0010328335/12453861035.html",
+                      "fetchedAt": 1798005629822,
+                      "orderable": false
+                    }
+                  ],
+                  "bestIndex": null
+                },
+                "extra": {
+                  "shopping": {
+                    "stage": "candidates",
+                    "title": "小米充电宝 10000mAh · 3选一",
+                    "sortLabel": "按到手价",
+                    "bestIndex": null,
+                    "items": [
+                      {
+                        "title": "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源",
+                        "price": 69,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                        "url": "https://product.suning.com/0070977076/12453905288.html",
+                        "fetchedAt": 1798005629822,
+                        "fetchedAtLabel": "14:00",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 69,
+                            "url": "https://product.suning.com/0070977076/12453905288.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 79.9,
+                            "url": "https://product.suning.com/0010328335/12453905286.html",
+                            "image": "https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      },
+                      {
+                        "title": "新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机",
+                        "price": 159,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                        "url": "https://product.suning.com/0070977076/12453989643.html",
+                        "fetchedAt": 1798005629822,
+                        "fetchedAtLabel": "14:00",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 159,
+                            "url": "https://product.suning.com/0070977076/12453989643.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      },
+                      {
+                        "title": "2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源",
+                        "price": 299,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                        "url": "https://product.suning.com/0010328335/12453861035.html",
+                        "fetchedAt": 1798005629822,
+                        "fetchedAtLabel": "14:00",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 299,
+                            "url": "https://product.suning.com/0010328335/12453861035.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 299,
+                            "url": "https://product.suning.com/0070977076/12453861033.html",
+                            "image": "https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 299,
+                            "url": "https://product.suning.com/0070977076/12453861036.html",
+                            "image": "https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      }
+                    ],
+                    "missingPlatforms": [
+                      {
+                        "platform": "taobao",
+                        "platformLabel": "淘宝",
+                        "reason": "login"
+                      },
+                      {
+                        "platform": "jd",
+                        "platformLabel": "京东",
+                        "reason": "login"
+                      },
+                      {
+                        "platform": "pdd",
+                        "platformLabel": "拼多多",
+                        "reason": "login"
+                      }
+                    ],
+                    "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+                  }
+                }
+              },
+              "cardType": "price_compare"
+            },
+            {
+              "type": "followups",
+              "items": [
+                "登录京东和淘宝再比一轮",
+                "看 69 那款详情",
+                "那款值得买吗"
+              ]
+            }
+          ],
+          "meta": {
+            "sceneId": "tool_cards",
+            "failures": [],
+            "cardTypes": [
+              "price_compare"
+            ],
+            "forms": [],
+            "blockTypes": [
+              "card",
+              "text",
+              "followups"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-probe-mxzq4iwm-b3",
+        "traceId": "probe-mxzq4iwm",
+        "threadId": "probe-mobile-shopping-mxzq4e5j",
+        "order": 1798005630628,
+        "bubbles": [
+          {
+            "id": "assistant-probe-mxzq4iwm",
+            "text": "淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。",
+            "order": 1798005630628
+          },
+          {
+            "id": "assistant-probe-mxzq4iwm-b2",
+            "text": "想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+            "order": 1798005631761
+          },
+          {
+            "id": "assistant-probe-mxzq4iwm-b3",
+            "text": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米充电宝 10000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥69 [苏宁易购] 小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\"},{\"type\":\"num\",\"text\":\"¥159 [苏宁易购] 新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\"},{\"type\":\"num\",\"text\":\"¥299 [苏宁易购] 2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_a73e2e6c1c49\",\"priceCompare\":{\"query\":\"小米充电宝 10000mAh\",\"groups\":[{\"priceCny\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"specTokens\":[\"45w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"orderable\":false},{\"priceCny\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"specTokens\":[\"55w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米充电宝 10000mAh · 3选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源\",\"price\":69,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":69,\"url\":\"https://product.suning.com/0070977076/12453905288.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629923-35ec9f0d.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":79.9,\"url\":\"https://product.suning.com/0010328335/12453905286.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/Z4aKLAAmS6edXIZxRQsTOA.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"新品小米自带线屏显充电宝10000 45W绿色自带线小巧便携移动电源LCD智能屏显旅行快充大容量可上飞机\",\"price\":159,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":159,\"url\":\"https://product.suning.com/0070977076/12453989643.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-cf306994.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"2026新国标认证小米伸缩线充电宝10000 55W钛金色闪充大容量移动电源\",\"price\":299,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"fetchedAt\":1798005629822,\"fetchedAtLabel\":\"14:00\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0010328335/12453861035.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzq4e5j/1798005629909-644027bc.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861033.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/K_6xKhjFdPz9kU_qlgSHnQ.jpg_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":299,\"url\":\"https://product.suning.com/0070977076/12453861036.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/FKMqmlhlymadNw5gg-FK7Q.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n淘宝、京东、拼多多都要登录，没取到价，只查到苏宁的。先看这几条：\n\n| 款式 | 价格 |\n|---|---|\n| 10000mAh 22.5W 黑色自带线 | ¥69 |\n| 10000mAh 22.5W 银色自带线 | ¥79.9 |\n| 自带线屏显 10000 45W 绿 | ¥159 |\n| 伸缩线 10000 55W 钛金/深锖/鸢尾紫 | ¥299 |\n\n黑色 69 那款最便宜，日常用够了。想要能看电量、充得快一点的，就选 159 的 45W。\n\n想的话我去京东和淘宝再比一轮，不过得你扫码登录一下。",
+            "order": 1798005631771
+          }
+        ],
+        "progressPreview": true,
+        "utterance": {
+          "id": "probe-mxzq4iwm",
+          "segments": 1,
+          "keptSegments": 1,
+          "collapse": false,
+          "collapseReason": "none",
+          "bookkeepingOnly": false
+        },
+        "toolCalls": []
+      }
+    }
+  ]
+}

@@ -18,6 +18,7 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { sanitizeActorKey } from "../agentic-memory/actor-key.js";
 import { stripRenderDeclarationsInline } from "../utils/render-declaration.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
 import {
   TurnLedgerStore,
   type MemoryTurnRecord,
@@ -247,7 +248,9 @@ export class DailyJournalService {
     const dateKey = toDateKey(now);
     const time = toTimeLabel(now);
     const userFull = normalizeLine(userText);
-    const assistantFull = normalizeLine(assistantText);
+    // L0 真相源落库前统一清协议残渣：原文进 hm_turns/夜间固化后会被注入 prompt，
+    // 残留 [RENDER_HINT:chat] 等会让模型持续模仿出新的方括号协议标签。
+    const assistantFull = normalizeLine(stripDisplayProtocol(assistantText));
     if (!userFull && !assistantFull) return;
 
     // 幂等防抖：同轮（同 session + 同全文）在窗口内重复出现 → 跳过，避免重复轮次污染
@@ -650,6 +653,11 @@ export class DailyJournalService {
         }
       }
     }
+  }
+
+  /** 读取该 actor 的原始轮次（时间升序；只读，给记忆页「第一次」里程碑派生用）。 */
+  listTurns(actorId: string, limit = 5000): MemoryTurnRecord[] {
+    return this.ledger.listTurns(actorId, limit);
   }
 
   /** 关闭真相层连接（测试清理 / 进程退出；md 派生视图无需关闭）。 */

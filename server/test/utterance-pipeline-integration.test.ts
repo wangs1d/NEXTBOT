@@ -60,7 +60,8 @@ function buildTurn(trace: string) {
 test("记账轮（王爷事故形态）：前导话 + 结论 → 塌缩为一条发言", async () => {
   const turn = buildTurn("turn-accident");
 
-  turn.feed("好的王爷，记下了。");
+  // 分泡协议 v2：<<<SPLIT>>> 才是消息边界；前导话独立成条
+  turn.feed("好的王爷，记下了。\n<<<SPLIT>>>\n");
   await turn.pending();
   turn.utterance.noteToolStart("profile.update");
   turn.utterance.noteToolExecuted("profile.update");
@@ -82,7 +83,7 @@ test("记账轮（王爷事故形态）：前导话 + 结论 → 塌缩为一条
 test("检索轮：前导话 + 结论 → 同一条发言的两个分段（节奏与内容都保留）", async () => {
   const turn = buildTurn("turn-search");
 
-  turn.feed("我帮您查一下。");
+  turn.feed("我帮您查一下。\n<<<SPLIT>>>\n");
   await turn.pending();
   turn.utterance.noteToolStart("search_web");
   turn.utterance.noteToolExecuted("search_web");
@@ -112,10 +113,10 @@ test("单波直答：只有一个分段，不塌缩", async () => {
 test("I1/I4 集成：一轮内所有分段共享同一个发言身份", async () => {
   const turn = buildTurn("turn-identity");
 
-  turn.feed("好的，我看下。");
+  turn.feed("好的，我看下。\n<<<SPLIT>>>\n");
   await turn.pending();
   turn.utterance.noteToolStart("search_web");
-  turn.feed("第一条。");
+  turn.feed("第一条。\n<<<SPLIT>>>\n");
   turn.feed("第二条。");
   await turn.flush();
 

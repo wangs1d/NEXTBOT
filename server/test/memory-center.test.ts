@@ -124,6 +124,24 @@ test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revis
     const center4 = await getCenter();
     assert.equal(center4.profile.confirmed.some((i: any) => i.claimId === factItem.claimId), false);
     assert.notEqual(center4.revision, center3.revision);
+
+    // 6) 导入记忆：预览解析（不落库）+ 空输入 400 + 未启用长期记忆时确认 503
+    const impPreview = await post("/api/memory-center/memories/import", {
+      markdown: "# 关于用户\n## 偏好\n- 用户偏好简短回答。\n- 用户有高血压，在吃药。\n- 用户住在贵州兴义。",
+    });
+    assert.equal(impPreview.statusCode, 200, impPreview.body);
+    const imp = impPreview.json();
+    assert.equal(imp.ok, true);
+    assert.deepEqual(imp.facts.map((f: any) => f.text), ["用户偏好简短回答。", "用户住在贵州兴义。"]);
+    assert.equal(imp.counts.skippedSensitive, 1);
+    assert.equal(imp.counts.fresh, 2);
+    const impBad = await post("/api/memory-center/memories/import", { markdown: "" });
+    assert.equal(impBad.statusCode, 400);
+    const impConfirm = await post("/api/memory-center/memories/import", {
+      confirm: true,
+      facts: ["用户住在贵州兴义。"],
+    });
+    assert.equal(impConfirm.statusCode, 503);
   } finally {
     await app.close();
     configureMemoryWriteService(null);

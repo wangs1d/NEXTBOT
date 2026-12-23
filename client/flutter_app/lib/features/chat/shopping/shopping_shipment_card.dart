@@ -1,10 +1,11 @@
 import "package:flutter/material.dart";
 
 import "../../../core/utils/agent_result_parser.dart";
-import "shopping_candidates_card.dart";
 import "shopping_checkout_cards.dart";
 import "shopping_login_card.dart";
 import "shopping_shared.dart";
+import "shopping_v5_cards.dart";
+import "shop_cards_v3.dart";
 
 /// 物流追踪卡（设计稿 05 屏）。
 ///
@@ -239,6 +240,7 @@ class _NodeRow extends StatelessWidget {
 /// 载荷缺失/形态未知时返回 null，由 `AgentResultCard` 回退到既有专用卡，
 /// 保证历史消息与旧服务端回执都不炸。
 Widget? buildShoppingCard({
+  required BuildContext context,
   required AgentResultData data,
   required ColorScheme cs,
   void Function(AgentResultAction,
@@ -251,25 +253,28 @@ Widget? buildShoppingCard({
       e.key.toString(): e.value,
   };
   final String stage = shopStr(payload["stage"]);
+  final ShopV3Tokens tokens = ShopV3Tokens.of(context);
   return switch (stage) {
-    "candidates" => ShoppingCandidatesCard(
-        cs: cs,
+    "candidates" => ShoppingCandidatesV5(
+        tokens: tokens,
         payload: payload,
-        onUserAction: onUserAction,
         cardData: data,
+        onUserAction: onUserAction,
       ),
-    "spec" => ShoppingSpecCard(
-        cs: cs,
+    "spec" => ShoppingSpecV5(
+        tokens: tokens,
         payload: payload,
-        onUserAction: onUserAction,
         cardData: data,
+        onUserAction: onUserAction,
       ),
-    "confirm" => ShoppingConfirmCard(
-        cs: cs,
+    "confirm" => ShoppingConfirmV5(
+        tokens: tokens,
         payload: payload,
-        onUserAction: onUserAction,
         cardData: data,
+        onUserAction: onUserAction,
       ),
+    "buying" => ShoppingBuyingV5(tokens: tokens, payload: payload),
+    "order" => ShoppingOrderSummaryV5(tokens: tokens, payload: payload),
     "pay" => ShoppingPayCard(
         cs: cs,
         payload: payload,
@@ -282,11 +287,12 @@ Widget? buildShoppingCard({
         onUserAction: onUserAction,
         cardData: data,
       ),
-    "shipment" => ShoppingShipmentCard(
+    "shipment" => ShoppingShipmentV5(
         cs: cs,
+        tokens: tokens,
         payload: payload,
-        onUserAction: onUserAction,
         cardData: data,
+        onUserAction: onUserAction,
       ),
     _ => null,
   };

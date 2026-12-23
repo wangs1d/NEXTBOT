@@ -104,7 +104,7 @@ const okProduct = (platform: string): StubProduct => ({
   price: 55,
 });
 
-test("缺省轮：免登录平台 + 登录探测平台（淘宝推码），探测平台用短等待", async () => {
+test("缺省轮（2026-12-23 改版）：未登录也先出免登录源真实价，无 Cookie 登录平台不推码不等待、标 login 待补价", async () => {
   const calls: SearchCall[] = [];
   const stub = makeStubOrderService(SUPPORTED, {
     okPlatforms: { suning: [okProduct("suning")], smzdm: [okProduct("smzdm")] },
@@ -114,36 +114,32 @@ test("缺省轮：免登录平台 + 登录探测平台（淘宝推码），探�
   try {
     const res = (await service.comparePrices(makeCtx(), QUERY, {})) as Record<string, unknown>;
     const platforms = calls.map((c) => c.platform).sort();
-    assert.deepEqual(platforms, ["smzdm", "suning", "taobao"], `三平台都应被尝试：${platforms.join(",")}`);
-
-    // 登录探测平台用短等待（缺省 30s），免登录平台走常规 20s（无推送通道）
-    const taobaoCall = calls.find((c) => c.platform === "taobao");
-    assert.equal(taobaoCall?.innerOpts?.loginWaitMs, 30_000, "探测平台应使用 30s 短等待");
+    // 缺省轮只取缺省免登录源（suning；smzdm 因 WAF 202 已降级出缺省池），
+    // 且并行无头取价；登录探测平台（taobao）不进浏览器、不占 30s 扫码等待
+    assert.deepEqual(platforms, ["suning"], `缺省轮只取免登录源：${platforms.join(",")}`);
     const suningCall = calls.find((c) => c.platform === "suning");
     assert.equal(suningCall?.innerOpts?.loginWaitMs, 20_000);
 
-    // 回执：淘宝如实标 login + 二维码地址 + 交接指引
-    const unavailable = (res.unavailablePlatforms as Array<{ platform: string; reason: string }>) ?? [];
-    const taobaoUnavailable = unavailable.find((u) => u.platform === "taobao");
-    assert.equal(taobaoUnavailable?.reason, "login");
-    assert.equal(res.loginRequired ? (res.loginRequired as { platform?: string }).platform : undefined, "taobao");
-    const handoff = res.handoff as { instruction?: string; reason?: string } | undefined;
-    assert.ok(handoff, "登录墙应合成一次统一 handoff");
-    assert.equal(handoff?.reason, "login");
-    assert.ok(handoff?.instruction?.includes("二维码已推到聊天"), `指引应说明二维码已推：${handoff?.instruction}`);
-
-    // 免登录平台照常出价
+    // 候选卡先出真实价：ok=true + groups
+    assert.equal(res.ok, true, "缺省轮未登录也要先出候选卡");
     const groups = res.groups as Array<{ offers: Array<{ platform: string }> }>;
     assert.ok(groups.length >= 1, "免登录平台应有报价组");
     assert.ok(groups.some((g) => g.offers.some((o) => o.platform === "suning")));
+
+    // 登录平台如实进 missingPlatforms（reason=login → 客户端 V5 渲染「登录后补价」占位卡），
+    // 首轮不再推码、不合成 handoff 挡路
+    const missing = (res.missingPlatforms as Array<{ platform: string; reason: string }>) ?? [];
+    assert.equal(missing.find((u) => u.platform === "taobao")?.reason, "login");
+    assert.equal(res.handoff, undefined, "缺省轮不应合成登录 handoff（候选卡先出）");
+    assert.equal(res.loginRequired, undefined);
   } finally {
     await cleanup();
   }
 });
 
-test("缺省轮：已有 Cookie 的登录平台自动并入，无 Cookie 的探测平台仍带一家", async () => {
+test("缺省轮：已有 Cookie 的登录平台自动并入并行取价，无 Cookie 的探测平台标 login", async () => {
   const calls: SearchCall[] = [];
-  // jd 有 Cookie、taobao 没有 → 池 = suning + smzdm + jd(Cookie) + taobao(探测)
+  // jd 有 Cookie、taobao 没有 → 池 = suning + smzdm + jd(Cookie) + taobao(探测占位)
   const stub = makeStubOrderService(
     [...SUPPORTED, "jd"],
     {
@@ -159,13 +155,15 @@ test("缺省轮：已有 Cookie 的登录平台自动并入，无 Cookie 的探�
   );
   const { service, cleanup } = await makeService(stub);
   try {
-    await service.comparePrices(makeCtx(), QUERY, {});
+    const res = (await service.comparePrices(makeCtx(), QUERY, {})) as Record<string, unknown>;
     const platforms = calls.map((c) => c.platform).sort();
     assert.deepEqual(
       platforms,
-      ["jd", "smzdm", "suning", "taobao"],
-      `Cookie 平台并入 + 探测平台带上：${platforms.join(",")}`,
+      ["jd", "suning"],
+      `Cookie 平台并入取价；无 Cookie 的探测平台不进浏览器：${platforms.join(",")}`,
     );
+    const missing = (res.missingPlatforms as Array<{ platform: string; reason: string }>) ?? [];
+    assert.equal(missing.find((u) => u.platform === "taobao")?.reason, "login");
   } finally {
     await cleanup();
   }
@@ -182,7 +180,7 @@ test("显式点名全登录平台且无 Cookie：不再回退，点名平台照�
     const res = (await service.comparePrices(makeCtx(), QUERY, { platforms: ["taobao"] })) as Record<string, unknown>;
     const platforms = calls.map((c) => c.platform).sort();
     // 旧实现此处只有 suning/smzdm（taobao 被整体替换掉）——回归锁：taobao 必须被尝试
-    assert.deepEqual(platforms, ["smzdm", "suning", "taobao"], `点名平台不得被替换：${platforms.join(",")}`);
+    assert.deepEqual(platforms, ["suning", "taobao"], `点名平台不得被替换 + 免登录保底(suning)：${platforms.join(",")}`);
 
     const unavailable = (res.unavailablePlatforms as Array<{ platform: string; reason: string }>) ?? [];
     assert.equal(unavailable.find((u) => u.platform === "taobao")?.reason, "login");
@@ -225,7 +223,10 @@ test("登录批量模式（2026-11-13 P0-2）：登录族平台不再「首个�
   );
   const { service, cleanup } = await makeService(stub);
   try {
-    const res = (await service.comparePrices(makeCtx(), QUERY, {})) as Record<string, unknown>;
+    // 用户显式点名多家登录平台（缺省轮已不自动取登录平台，推码批量模式走显式点名路径）
+    const res = (await service.comparePrices(makeCtx(), QUERY, {
+      platforms: ["taobao", "jd", "pdd"],
+    })) as Record<string, unknown>;
 
     // 2026-11-13 改版：登录族平台**全部**尝试（不再首个撞墙就停）。
     // 用户投诉「说让我补京东的登录之后再补」——一次一张的预算让用户要扫三轮
@@ -237,12 +238,12 @@ test("登录批量模式（2026-11-13 P0-2）：登录族平台不再「首个�
     );
     assert.equal(
       calls.find((c) => c.platform === "taobao")?.innerOpts?.loginWaitMs,
-      30_000,
-      "探测平台应用 30s 短等待",
+      20_000,
+      "显式点名登录平台的取价等待走常规档（无推送通道 20s）",
     );
-    // tmall 与淘宝同 SSO：不单独探测；免登录保底两家都活着
+    // tmall 与淘宝同 SSO：不单独探测；点名全登录平台时免登录保底（suning）照常并入
     assert.ok(!calls.some((c) => c.platform === "tmall"), "tmall 不应单独探测");
-    assert.ok(calls.some((c) => c.platform === "suning") && calls.some((c) => c.platform === "smzdm"));
+    assert.ok(calls.some((c) => c.platform === "suning"));
 
     // 三家撞登录墙 → 合并成**一次** handoff，三家都在名单里
     const handoff = res.handoff as { labels?: string[]; reason?: string } | undefined;
@@ -279,7 +280,7 @@ test("旧的一次一张模式可回退：SHOPPING_COMPARE_LOGIN_BATCH=0 时首�
   const dir = await mkdtemp(join(tmpdir(), "shopping-compare-batch0-"));
   try {
     const svc = new ShoppingCompareService({ shoppingOrderService: stub, dataDir: dir });
-    await svc.comparePrices(makeCtx(), QUERY, {});
+    await svc.comparePrices(makeCtx(), QUERY, { platforms: ["taobao", "jd", "pdd"] });
     const loginCalls = calls.filter((c) => ["taobao", "jd", "pdd", "tmall"].includes(c.platform));
     assert.deepEqual(
       loginCalls.map((c) => c.platform),
@@ -301,13 +302,16 @@ test("普通空结果平台：回执带 retryHint 指引通用浏览器自主兜
   }, calls);
   const { service, cleanup } = await makeService(stub);
   try {
-    const res = (await service.comparePrices(makeCtx(), QUERY, {})) as Record<string, unknown>;
+    // 用户显式点名 smzdm（已降级出缺省池的匿名源仍可点名尝试）
+    const res = (await service.comparePrices(makeCtx(), QUERY, {
+      platforms: ["suning", "smzdm"],
+    })) as Record<string, unknown>;
     const hint = res.retryHint as string | undefined;
     assert.ok(hint, "空结果平台应触发 retryHint");
     assert.ok(hint.includes("什么值得买"), `hint 应点名失败平台：${hint}`);
     assert.ok(hint.includes("通用多步浏览器"), `hint 应指明自主兜底路径：${hint}`);
-    // 登录探测平台也带上了（缺省轮行为不变）
-    assert.ok(calls.some((c) => c.platform === "taobao"));
+    // 缺省轮不再自动取登录探测平台：只标 login 待补价，不白等扫码
+    assert.ok(!calls.some((c) => c.platform === "taobao"), "未进登录平台浏览器");
   } finally {
     await cleanup();
   }

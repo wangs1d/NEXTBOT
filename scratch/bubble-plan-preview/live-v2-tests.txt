@@ -1,0 +1,211 @@
+test("分泡协议 v2（消息即气泡）：不写分隔符 = 整轮一条消息 = 一个整段气泡（换行/句号/空行都不拆）", async () => {
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
+  const reply =
+    "翻译如下：\n今天的会议改到下午三点。\n请准时参加。\n\n谢谢大家。";
+  seg.feed(reply);
+  await seg.chain;
+  await seg.flushFinal();
+  const delivered = deliveredBubbles(bubbles);
+  assert.equal(delivered.length, 1, `无分隔符必须恰好一个泡（实际 ${delivered.length} 泡）`);
+  assert.equal(delivered[0], reply, "整段正文原样落在一个泡里，换行与空行都保留");
+});
+
+test("分泡协议 v2：写 <<<SPLIT>>> 才分条——每条消息独立成泡（new 开泡）", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("哎在呢。\n<<<SPLIT>>>\n今天想安排点什么？");
+  await seg.chain;
+  await seg.flushFinal();
+  const delivered = deliveredBubbles(bubbles);
+  assert.deepEqual(delivered, ["哎在呢。", "今天想安排点什么？"]);
+  const newCount = bubbles.filter((b) => b.bubble === "new").length;
+  assert.equal(newCount, 2, "两条消息各开一泡，分隔符本身不流出");
+  assert.ok(
+    !bubbles.some((b) => b.text.includes("<<<") || b.text.includes("SPLIT")),
+    "分隔符绝不出现在任何一泡正文里",
+  );
+});
+
+test("分泡协议 v2：多条极短消息（嗯/？/🙂）照分不并泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("嗯\n<<<SPLIT>>>\n？\n<<<SPLIT>>>\n🙂\n<<<SPLIT>>>\n那你要不要先睡？");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(
+    deliveredBubbles(bubbles),
+    ["嗯", "？", "🙂", "那你要不要先睡？"],
+    "模型显式分条后每条只几个字也照发，不再并泡",
+  );
+});
+
+test("分泡协议 v2：逐字流式不把分隔符碎片当正文流出，每条消息 new→continue 逐步显现", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  for (const ch of "第一句说完再说一点。\n<<<SPLIT>>>\n第二句在这里。") {
+    seg.feed(ch);
+    await seg.chain;
+  }
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), [
+    "第一句说完再说一点。",
+    "第二句在这里。",
+  ]);
+  assert.ok(
+    !bubbles.some((b) => b.text.includes("<") || b.text.includes("SPLIT")),
+    `分隔符碎片不得漏进正文：${JSON.stringify(bubbles.map((b) => b.text))}`,
+  );
+  // 同一泡内：首帧 new，后续帧只能是 continue
+  const newIdx = bubbles.findIndex((b) => b.bubble === "new");
+  const secondNewIdx = bubbles.findIndex((b, i) => i > newIdx && b.bubble === "new");
+  assert.ok(newIdx >= 0 && secondNewIdx > newIdx, "两条消息各有一个 new 首帧");
+  for (let i = newIdx + 1; i < secondNewIdx; i++) {
+    assert.equal(bubbles[i].bubble, "continue", "泡内续写帧必须是 continue");
+  }
+});
+
+test("分泡协议 v2：消息内部多行/空行原样保留，不构成分条", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("好的呀\n\n\n那我等你");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["好的呀\n\n\n那我等你"]);
+});
+
+test("分泡协议 v2：未成形的前缀 <<<SP 被按住，补齐后按分隔边界处理", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句。\n<<<SP");
+  await seg.chain;
+  assert.ok(
+    !bubbles.some((b) => b.text.includes("<")),
+    `分隔符前缀不得流出：${JSON.stringify(bubbles.map((b) => b.text))}`,
+  );
+  seg.feed("LIT>>>\n第二句。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["第一句。", "第二句。"]);
+});
+
+test("分泡协议 v2：分隔行大小写与两侧空白容错", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句。\n  <<<split>>>  \n第二句。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["第一句。", "第二句。"]);
+});
+
+test("分泡协议 v2：空消息不成泡（连续分隔符/纯空行被忽略）", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句。\n<<<SPLIT>>>\n\n<<<SPLIT>>>\n   \n<<<SPLIT>>>\n第二句。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["第一句。", "第二句。"]);
+});
+
+test("分泡协议 v2：流尾分隔符不产生空泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("就一句。\n<<<SPLIT>>>\n");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["就一句。"]);
+});
+
+test("分泡协议 v2：短回复（无分隔符）随流先出字，整轮仍只有一个 new 泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("嗯。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.equal(bubbles.length, 1);
+  assert.equal(bubbles[0].bubble, "new");
+  assert.equal(bubbles[0].text, "嗯。");
+});
+
+test("分泡协议 v2：流尾残差以 continue 续写同一泡，不另开新泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("在呢。\n这是还没写完的尾巴");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["在呢。\n这是还没写完的尾巴"]);
+  assert.equal(
+    bubbles.filter((b) => b.bubble === "new").length,
+    1,
+    "没有分隔符就只有一个泡",
+  );
+});
+
+test("分泡协议 v2：表情独立成条——显式分隔后不夹带换行/正文", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("🙂\n<<<SPLIT>>>\n有正事就说，没正事我劝你早点睡——煤球这会儿估计都摊成一张饼了。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), [
+    "🙂",
+    "有正事就说，没正事我劝你早点睡——煤球这会儿估计都摊成一张饼了。",
+  ]);
+});
+
+test("分泡协议 v2：maxBubbles 封顶——超限消息以单换行并入末泡（continue）", async () => {
+  const { seg, bubbles } = createBubbleRecorder({ maxBubbles: 2 });
+  seg.feed(
+    "第一条消息。\n<<<SPLIT>>>\n第二条消息。\n<<<SPLIT>>>\n第三条消息。\n<<<SPLIT>>>\n第四条消息。",
+  );
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), [
+    "第一条消息。",
+    "第二条消息。\n第三条消息。\n第四条消息。",
+  ]);
+  assert.equal(
+    bubbles.filter((b) => b.bubble === "new").length,
+    2,
+    "封顶 2 泡后不得再开新泡",
+  );
+});
+
+test("分泡协议 v2：默认不封顶——多条消息全部独立成泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  const lines = [1, 2, 3, 4, 5, 6].map((i) => `第${i}条消息内容足够长可以单独成泡。`);
+  seg.feed(lines.join("\n<<<SPLIT>>>\n"));
+  await seg.chain;
+  await seg.flushFinal();
+  assert.equal(bubbles.filter((b) => b.bubble === "new").length, 6);
+  assert.deepEqual(deliveredBubbles(bubbles), lines);
+});
+
+test("分泡协议 v2：泡间停顿只在泡与泡之间（首泡零停顿）", async () => {
+  const { seg, bubbles } = createBubbleRecorder({
+    bubbleGapMinMs: 40,
+    bubbleGapMaxMs: 60,
+  });
+  const t0 = Date.now();
+  seg.feed("先应一句。\n<<<SPLIT>>>\n再说细节，补一点。");
+  await seg.chain;
+  assert.equal(bubbles.length, 2, `分隔符两侧各一泡（实际 ${bubbles.length}）`);
+  assert.ok(bubbles[0].at - t0 < 35, "首泡零停顿直出");
+  const gap = bubbles[1].at - bubbles[0].at;
+  assert.ok(gap >= 35, `第二泡前应有泡间停顿（实际 ${gap}ms）`);
+  assert.ok(gap < 500, `停顿不应失控（实际 ${gap}ms）`);
+});
+
+test("分泡协议 v2：消息文本原样透传（不做句级去重改写）", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("在呢。怎么了？\n<<<SPLIT>>>\n在呢。又说了一遍。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["在呢。怎么了？", "在呢。又说了一遍。"]);
+});
+
+test("分泡协议 v2：分隔符是唯一消息边界（车道在 T0 定死，无运行时翻转）", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句切条正常。\n<<<SPLIT>>>\n第二句也足够长足够过线了。");
+  await seg.chain;
+  const newCount = bubbles.filter((b) => b.bubble === "new").length;
+  assert.equal(newCount, 2, `分隔符处应已切出新泡（实际 ${newCount}）`);
+  await seg.flushFinal();
+});
+
+test("分泡：discard 后不再推送任何泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一泡。");
+  seg.discard();
+  await seg.chain;
+  await seg.flushFinal();
+  assert.equal(bubbles.length, 0);
+});

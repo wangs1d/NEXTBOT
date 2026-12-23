@@ -1,0 +1,223 @@
+TAP version 13
+# Subtest: extractJsonObject：容忍代码围栏与前后噪声，取第一个平衡对象
+ok 1 - extractJsonObject：容忍代码围栏与前后噪声，取第一个平衡对象
+  ---
+  duration_ms: 1.7515
+  type: 'test'
+  ...
+# Subtest: parseSpecialistDecision：tool 白名单校验 / final 字段裁剪 / needs_input
+ok 2 - parseSpecialistDecision：tool 白名单校验 / final 字段裁剪 / needs_input
+  ---
+  duration_ms: 2.2978
+  type: 'test'
+  ...
+# Subtest: 多步大脑：两步决策（私有工具 → final）经 runSpecialist 完成并累计 token
+ok 3 - 多步大脑：两步决策（私有工具 → final）经 runSpecialist 完成并累计 token
+  ---
+  duration_ms: 2.4991
+  type: 'test'
+  ...
+# Subtest: 多步大脑：首轮输出非法 → 带校验原因重试一次后成功
+ok 4 - 多步大脑：首轮输出非法 → 带校验原因重试一次后成功
+  ---
+  duration_ms: 0.2932
+  type: 'test'
+  ...
+# Subtest: 多步大脑：连续越界工具 → BRAIN_FORMAT failed（隔离栅栏不放行）
+ok 5 - 多步大脑：连续越界工具 → BRAIN_FORMAT failed（隔离栅栏不放行）
+  ---
+  duration_ms: 0.2776
+  type: 'test'
+  ...
+# Subtest: 韧性回落：多步大脑首步抛错（无模型配置）→ 回落单发 direct 完成
+ok 6 - 韧性回落：多步大脑首步抛错（无模型配置）→ 回落单发 direct 完成
+  ---
+  duration_ms: 1.2228
+  type: 'test'
+  ...
+# Subtest: 韧性回落：已执行步骤后 primary 抛错不重放（交 runSpecialist 记 failed）
+ok 7 - 韧性回落：已执行步骤后 primary 抛错不重放（交 runSpecialist 记 failed）
+  ---
+  duration_ms: 0.5392
+  type: 'test'
+  ...
+# Subtest: wantsMultiStepBrain：仅多步有价值的动作启用（策略来自 manifest 声明，无专家硬编码）
+ok 8 - wantsMultiStepBrain：仅多步有价值的动作启用（策略来自 manifest 声明，无专家硬编码）
+  ---
+  duration_ms: 0.2073
+  type: 'test'
+  ...
+# Subtest: P0-4 步骤级审批与断点续跑：自填 confirmed 无效，批准后续跑不重放已完成步骤，全量 token 入账
+ok 9 - P0-4 步骤级审批与断点续跑：自填 confirmed 无效，批准后续跑不重放已完成步骤，全量 token 入账
+  ---
+  duration_ms: 12.2804
+  type: 'test'
+  ...
+# Subtest: P0-3 逐轮 usage 入账：needs_input/partial 不漏 token，循环轮上限给最后一次 final 留机会
+ok 10 - P0-3 逐轮 usage 入账：needs_input/partial 不漏 token，循环轮上限给最后一次 final 留机会
+  ---
+  duration_ms: 0.9952
+  type: 'test'
+  ...
+# Subtest: P0-1/P1-6 双通道回执与路径归一：主上下文信封精简、顶层保留 UI 原始字段，首次与缓存同构
+ok 11 - P0-1/P1-6 双通道回执与路径归一：主上下文信封精简、顶层保留 UI 原始字段，首次与缓存同构
+  ---
+  duration_ms: 3.9355
+  type: 'test'
+  ...
+# Subtest: P1-5/P0-4 边界：缺参 paramSpec 短路不执行旧工具；assessToolStepRisk 不误伤普通标签操作；描述不截断约束
+ok 12 - P1-5/P0-4 边界：缺参 paramSpec 短路不执行旧工具；assessToolStepRisk 不误伤普通标签操作；描述不截断约束
+  ---
+  duration_ms: 0.6091
+  type: 'test'
+  ...
+# Subtest: 协议：AgentManifest 校验与隔离栅栏
+ok 13 - 协议：AgentManifest 校验与隔离栅栏
+  ---
+  duration_ms: 4.6891
+  type: 'test'
+  ...
+# Subtest: 协议：TaskBrief 拒绝空泛 intent 与空 params；ResultEnvelope 拒绝脏数据
+ok 14 - 协议：TaskBrief 拒绝空泛 intent 与空 params；ResultEnvelope 拒绝脏数据
+  ---
+  duration_ms: 2.425
+  type: 'test'
+  ...
+# Subtest: 协议：dedupeKey 稳定且忽略易变字段；回执 ≤ digest+facts
+ok 15 - 协议：dedupeKey 稳定且忽略易变字段；回执 ≤ digest+facts
+  ---
+  duration_ms: 0.8721
+  type: 'test'
+  ...
+# Subtest: AgentRegistry：只认常驻槽位与声明的别名，未声明 action 不劫持
+ok 16 - AgentRegistry：只认常驻槽位与声明的别名，未声明 action 不劫持
+  ---
+  duration_ms: 3.2863
+  type: 'test'
+  ...
+# Subtest: resolveSubagentMode：全量收编后默认 on；off/observe 显式回滚
+ok 17 - resolveSubagentMode：全量收编后默认 on；off/observe 显式回滚
+  ---
+  duration_ms: 0.1484
+  type: 'test'
+  ...
+# Subtest: 子 Agent 运行时：越界工具被隔离栅栏拒绝
+ok 18 - 子 Agent 运行时：越界工具被隔离栅栏拒绝
+  ---
+  duration_ms: 0.7886
+  type: 'test'
+  ...
+# Subtest: 子 Agent 运行时：连续无进展 3 步熔断为 partial
+ok 19 - 子 Agent 运行时：连续无进展 3 步熔断为 partial
+  ---
+  duration_ms: 0.6565
+  type: 'test'
+  ...
+# Subtest: 子 Agent 运行时：工具调用预算用尽返回 partial；abort 返回 cancelled
+ok 20 - 子 Agent 运行时：工具调用预算用尽返回 partial；abort 返回 cancelled
+  ---
+  duration_ms: 0.3543
+  type: 'test'
+  ...
+# Subtest: 编排面 inline：轻 action 直接完成，原回执保留 + 信封受信，主上下文回执不含正文
+ok 21 - 编排面 inline：轻 action 直接完成，原回执保留 + 信封受信，主上下文回执不含正文
+  ---
+  duration_ms: 7.6256
+  type: 'test'
+  ...
+# Subtest: 编排面 async：plan 立即回 accepted 回执，后台完成并触发 onCompleted；规划类非白名单动作不命中 completed 缓存
+ok 22 - 编排面 async：plan 立即回 accepted 回执，后台完成并触发 onCompleted；规划类非白名单动作不命中 completed 缓存
+  ---
+  duration_ms: 24.7988
+  type: 'test'
+  ...
+# Subtest: 编排面缓存治理：cacheableActions 白名单只读动作命中缓存且回执同构，写动作不被缓存吞掉
+ok 23 - 编排面缓存治理：cacheableActions 白名单只读动作命中缓存且回执同构，写动作不被缓存吞掉
+  ---
+  duration_ms: 4.7646
+  type: 'test'
+  ...
+# Subtest: 编排面：inline 超过 deadline 自动转 async（不重派、进度不丢）
+ok 24 - 编排面：inline 超过 deadline 自动转 async（不重派、进度不丢）
+  ---
+  duration_ms: 12086.0593
+  type: 'test'
+  ...
+# Subtest: 编排面：相同 dedupeKey 并发挂接同一工单，不重复创建
+ok 25 - 编排面：相同 dedupeKey 并发挂接同一工单，不重复创建
+  ---
+  duration_ms: 16.0737
+  type: 'test'
+  ...
+# Subtest: 审批：needsUserConfirm 动作先停在 confirm_required，只认绑定 jobId+action+argsHash 的一次性 token
+ok 26 - 审批：needsUserConfirm 动作先停在 confirm_required，只认绑定 jobId+action+argsHash 的一次性 token
+  ---
+  duration_ms: 4.0935
+  type: 'test'
+  ...
+# Subtest: 续跑：needs_input → 用户补充 → 同 jobId 重入完成；cancel 立即转 cancelled
+ok 27 - 续跑：needs_input → 用户补充 → 同 jobId 重入完成；cancel 立即转 cancelled
+  ---
+  duration_ms: 27.2512
+  type: 'test'
+  ...
+# Subtest: JobStore：终态落盘可读回；过期清理
+ok 28 - JobStore：终态落盘可读回；过期清理
+  ---
+  duration_ms: 6.2205
+  type: 'test'
+  ...
+# Subtest: observe 模式：执行路径不变，仅估算主上下文可省 token
+ok 29 - observe 模式：执行路径不变，仅估算主上下文可省 token
+  ---
+  duration_ms: 1.6396
+  type: 'test'
+  ...
+# Subtest: ToolContextFactory × 委派：off 保持旧路径；on 的 plan 移交后台任务面；route 内联单发并附委派标签
+not ok 30 - ToolContextFactory × 委派：off 保持旧路径；on 的 plan 移交后台任务面；route 内联单发并附委派标签
+  ---
+  duration_ms: 5.4397
+  type: 'test'
+  location: 'E:\\ws-project\\NextBot\\server\\test\\subagent-orchestration.test.ts:1:25923'
+  failureType: 'testCodeFailure'
+  error: "Cannot read properties of undefined (reading 'agent')"
+  code: 'ERR_TEST_FAILURE'
+  name: 'TypeError'
+  stack: |-
+    TestContext.<anonymous> (E:\ws-project\NextBot\server\test\subagent-orchestration.test.ts:670:67)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: ToolContextFactory × 委派：observe 不改变回执，只累计可省 token
+ok 31 - ToolContextFactory × 委派：observe 不改变回执，只累计可省 token
+  ---
+  duration_ms: 1.3192
+  type: 'test'
+  ...
+# Subtest: 单发专家：rawOutcome 原样保留，渲染链路字段不丢
+ok 32 - 单发专家：rawOutcome 原样保留，渲染链路字段不丢
+  ---
+  duration_ms: 1.6977
+  type: 'test'
+  ...
+# Subtest: 全量收编：默认注册表含 14 个内置专家，24 常驻槽全部有归属或直管
+ok 33 - 全量收编：默认注册表含 14 个内置专家，24 常驻槽全部有归属或直管
+  ---
+  duration_ms: 0.8678
+  type: 'test'
+  ...
+# Subtest: 全量收编：actionTools 路由把入口 action 剥掉并转发 forwardAction
+ok 34 - 全量收编：actionTools 路由把入口 action 剥掉并转发 forwardAction
+  ---
+  duration_ms: 5.1014
+  type: 'test'
+  ...
+1..34
+# tests 34
+# suites 0
+# pass 33
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 12864.6022

@@ -12,7 +12,8 @@ import { getBuiltinAgentChatTools } from "./openai-compatible-tool-loop.js";
 import type { AgentStreamOptions, ToolExposureProfile } from "./types.js";
 // 从 tool-search/catalog 具体模块导入而非 gateway/index 大桶——本模块被 abstract-chat-provider 引用，经桶文件会回连 providers/* 形成循环
 import { applyVisibleToolBudget } from "./visible-tool-stabilizer.js";
-import { residentToolNames } from "../tools/exposure/residency.js";
+import { LOOP_META_TOOL_NAMES, residentToolNames } from "../tools/exposure/residency.js";
+import { filterSubagentOwnedTools } from "../agents/face.js";
 import { computeToolsSignature } from "../tools/tool-search/catalog-version.js";
 
 export type ResolvedChatToolPlan = {
@@ -161,7 +162,8 @@ function filterToolsByCapabilities(
 
 /** 可视面装配：统一常驻面 ∩ 候选集，注册表缺失的工具自动跳过。 */
 function residencyFaceForTools(tools: ChatCompletionTool[]): ChatCompletionTool[] {
-  const wanted = new Set(residentToolNames());
+  // 循环元工具（obs_recall）不占 24 常驻槽，但任何档位都要钉在可见面。
+  const wanted = new Set<string>([...residentToolNames(), ...LOOP_META_TOOL_NAMES]);
   return tools.filter((t) => t.type === "function" && wanted.has(t.function?.name ?? ""));
 }
 
@@ -224,8 +226,10 @@ function resolveChatToolPlanForStreamInner(
     mediaOnly
       ? filterMediaModalityTools(filterTextSearchTools(tools), userText ?? "")
       : tools;
-  const builtin = scopeMedia(rawBuiltin);
-  const extra = scopeMedia(rawExtra);
+  // 2026-12-23 全量收编：AGENT_SUBAGENT=on 时，专家私有工具从主 Agent 的可见面/延迟目录
+  // 语料里整体剔除（私有工具只在所属专家上下文可见，不再靠主 Agent 延迟目录兜底）。
+  const builtin = filterSubagentOwnedTools(scopeMedia(rawBuiltin));
+  const extra = filterSubagentOwnedTools(scopeMedia(rawExtra));
   const merged = [...builtin, ...extra];
   // explicit（2026-09-05 前后台架构）：chatToolsBuiltin 即最终可见工具集（精确
   // 白名单，可能是前台的 dispatch+快查，也可能是任务面 plan 点名的工具），跳过
@@ -258,21 +262,27 @@ function resolveChatToolPlanForStreamInner(
     const accessCtx: ChatToolsAccessContext = {
       phoneBridgeOnline: streamOpts?.phoneBridgeOnline,
     };
-    const searchableTools = mergeChatToolsForAccessMode(
-      merged,
-      parseAgentAccessMode(streamOpts?.agentAccessMode),
-      accessCtx,
+    const accessFiltered = filterSubagentOwnedTools(
+      mergeChatToolsForAccessMode(
+        merged,
+        parseAgentAccessMode(streamOpts?.agentAccessMode),
+        accessCtx,
+      ),
     );
-    return { visibleTools: hit, searchableTools };
+    return { visibleTools: hit, searchableTools: accessFiltered };
   }
 
   const accessCtx: ChatToolsAccessContext = {
     phoneBridgeOnline: streamOpts?.phoneBridgeOnline,
   };
-  const accessFiltered = mergeChatToolsForAccessMode(
-    merged,
-    parseAgentAccessMode(streamOpts?.agentAccessMode),
-    accessCtx,
+  // 2026-12-23 P0-3：mergeChatToolsForAccessMode 会补回遗留高权限工具（browser.fetch_page 等），
+  // 补回后必须再过一次专家私有过滤，否则它会以「未归属」身份落进延迟目录、把 tool_discover 桥回流。
+  const accessFiltered = filterSubagentOwnedTools(
+    mergeChatToolsForAccessMode(
+      merged,
+      parseAgentAccessMode(streamOpts?.agentAccessMode),
+      accessCtx,
+    ),
   );
   const result = applyToolExposureProfile(
     accessFiltered,

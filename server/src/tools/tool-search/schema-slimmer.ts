@@ -26,8 +26,8 @@ import { getRegisteredDisplayParameters } from "./schema-display-registry.js";
 import { actionClauseOf } from "./schema-slim.js";
 
 const MAX_DESCRIPTION_CHARS = 100;
-/** 复合工具动作清单保留上限（实测最长 finance 595 字，720 完整保留全部分支）。 */
-const MAX_ACTION_CLAUSE_CHARS = 720;
+/** 复合/专家入口工具动作清单保留上限（2026-12-23：统一入口协议动作清单 ≤1100 字，完整保留全部分支）。 */
+const MAX_ACTION_CLAUSE_CHARS = 1100;
 /** 分行式动作说明的单支上限：只留一句定位语义。 */
 const MAX_ACTION_LINE_CHARS = 40;
 /**

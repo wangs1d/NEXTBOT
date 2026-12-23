@@ -33,7 +33,8 @@ const { getBuiltinAgentChatTools } = await import(
 const { prepareToolsWithToolSearch, topToolMatchesForQuery, priorDirectMatchesForQuery } =
   await import("../src/tools/tool-search/index.js");
 const { executeToolSearchBridge } = await import("../src/tools/tool-search/index.js");
-const { isCoreToolRegistryName } = await import("../src/tools/tool-search/core-tool-library.js");
+const { isResident, residentToolNames } = await import("../src/tools/exposure/residency.js");
+const { createDefaultAgentRegistry } = await import("../src/agents/registry.js");
 const { skillManifestToChatTool } = await import("../src/skills/skill-openai-bridge.js");
 const { createTravelPlanningBuiltinSkills } = await import(
   "../src/skills/travel-planning/travel-planning-skills.js"
@@ -64,22 +65,23 @@ const ALL_TOOLS = [
   ...RIDE_HAILING_CHAT_TOOLS,
 ];
 
-// ======================== 1. 延迟目录归属 ========================
+// ======================== 1. 归属（全量收编后） ========================
 
-test("路线两件套属延迟目录（未进 CORE_TOOL_LIBRARY），核心注入里看不到", () => {
+test("路线两件套属出行专家私有工具（不占主 Agent 24 常驻槽），主 Agent 语料可经检索/专家槽覆盖", () => {
+  const travel = createDefaultAgentRegistry().get("travel");
+  assert.ok(travel, "缺少 travel 专家");
   for (const name of [ROUTE, DEPART]) {
-    assert.equal(isCoreToolRegistryName(name), false, `${name} 不应是核心常驻工具`);
+    assert.equal(isResident(name), false, `${name} 不应占主 Agent 常驻槽`);
+    assert.ok(travel!.tools.includes(name), `${name} 应在 travel 专家私有工具面`);
   }
-
-  const coreTools = ALL_TOOLS.filter(
-    (t) => t.type === "function" && isCoreToolRegistryName(t.function.name),
+  // 主 Agent 可见面（24 常驻槽）里没有私有工具；用常驻集做 visible 时它们落在 deferred（可检索语料）
+  const residentTools = ALL_TOOLS.filter(
+    (t) => t.type === "function" && isResident(t.function.name),
   );
-  const prepared = prepareToolsWithToolSearch(coreTools, ALL_TOOLS);
+  const prepared = prepareToolsWithToolSearch(residentTools, ALL_TOOLS);
   const deferredNames = new Set(prepared.deferredCatalog.entries.map((e) => e.registryName));
-
-  assert.ok(deferredNames.has(ROUTE), "compute-route 必须在延迟目录中");
-  assert.ok(deferredNames.has(DEPART), "departure-advice 必须在延迟目录中");
-  assert.ok(prepared.deferredToolCount > 0, "延迟目录不应为空");
+  assert.ok(deferredNames.has(ROUTE), "compute-route 应在可检索语料中");
+  assert.ok(deferredNames.has(DEPART), "departure-advice 应在可检索语料中");
 });
 
 // ======================== 2. 召回 ========================
@@ -119,10 +121,11 @@ test("负例不误召：叫车/行程规划不会被路线工具抢走", () => {
 });
 
 test("tool_discover 能把这个延迟工具连同可调 schema 一起交给模型", async () => {
-  const coreTools = ALL_TOOLS.filter(
-    (t) => t.type === "function" && isCoreToolRegistryName(t.function.name),
+  const residentSet = new Set(residentToolNames());
+  const residentTools = ALL_TOOLS.filter(
+    (t) => t.type === "function" && residentSet.has(t.function.name),
   );
-  const prepared = prepareToolsWithToolSearch(coreTools, ALL_TOOLS);
+  const prepared = prepareToolsWithToolSearch(residentTools, ALL_TOOLS);
 
   const discovered = await executeToolSearchBridge(
     "tool_discover",

@@ -1,0 +1,143 @@
+/** 气泡拆分模式：按「显式消息边界」逐条分发（模型写一条、服务端发一泡）。
+   *
+   * 分泡协议 v2（2026-12-22 定稿 —— 消息即气泡）：
+   * - 全协议只有一个分泡信号：模型想分条时，在相邻两条消息之间**单独一行**
+   *   写 `<<<SPLIT>>>`（= 按下"发送"）。换行、句号、空行、标题、列表、表格、
+   *   代码块都只是同一条消息内部的正文排版，服务端一概不据此切泡。
+   * - 不写分隔符 = 整轮一条消息 = 一个整段气泡，永不拆（翻译/讲解/清单/照录
+   *   天然落在这里，不需要任何内容分类规则）。
+   * - 每条消息独立成泡：首帧 new 开泡、后续帧 continue 续写（流式逐步显现）；
+   *   泡间按泡长动态停顿（bubblePauseMs），首泡之前零停顿（TTFT 不受影响）。
+   * - 封顶（显式配置 maxBubbles）：达到上限后分隔符只作消息边界丢弃，后续
+   *   消息以单换行并入末泡（continue）。
+   */
+  private async flushSplitBuffer(final: boolean): Promise<void> {
+    while (!this.disposed) {
+      const buf = this.splitBuf;
+      if (!buf) break;
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        const line = buf.slice(0, nl);
+        if (BUBBLE_SPLIT_LINE_RE.test(line)) {
+          this.splitBuf = buf.slice(nl + 1);
+          this.closeSplitMessage();
+          continue;
+        }
+        this.splitBuf = buf.slice(nl + 1);
+        const body = line.replace(/[ \t]+$/u, "");
+        const chunk = this.splitLineOpen
+          ? body
+          : (this.splitMsgHasContent ? "\n" : "") + body;
+        this.splitLineOpen = false;
+        if (chunk) await this.emitSplitChunk(chunk);
+        continue;
+      }
+      if (final) {
+        this.splitBuf = "";
+        if (BUBBLE_SPLIT_LINE_RE.test(buf)) {
+          this.closeSplitMessage();
+          break;
+        }
+        const body = buf.replace(/[ \t]+$/u, "");
+        const chunk = this.splitLineOpen
+          ? body
+          : (this.splitMsgHasContent ? "\n" : "") + body;
+        this.splitLineOpen = false;
+        if (chunk) await this.emitSplitChunk(chunk);
+        break;
+      }
+      // 流式中：未换行的尾巴若仍可能是分隔符行的前半截 → 按住等后续，
+      // 绝不把分隔符碎片当正文流出；否则（已不可能成为分隔符）到提前量
+      // （够长或停在句读标点）就先流出，保 TTFT，不必等整条写完。
+      if (this.couldBecomeSplitLine(buf)) break;
+      const tail = buf.replace(/[ \t]+$/u, "");
+      if (
+        !tail ||
+        (buf.length < BUBBLE_PARTIAL_FLUSH_CHARS &&
+          !BUBBLE_PARTIAL_FLUSH_TAIL_RE.test(tail))
+      ) {
+        break;
+      }
+      this.splitBuf = "";
+      const chunk = this.splitLineOpen
+        ? tail
+        : (this.splitMsgHasContent ? "\n" : "") + tail;
+      this.splitLineOpen = true;
+      await this.emitSplitChunk(chunk);
+    }
+  }
+
+  /** 未换行的尾巴是否仍可能是分隔符行（允许前导空白；按前缀匹配）。 */
+  private couldBecomeSplitLine(tail: string): boolean {
+    const t = tail.replace(/^[ \t]+/u, "").toUpperCase();
+    if (t === "") return true;
+    return BUBBLE_SPLIT_TOKEN.startsWith(t);
+  }
+
+  /** 消息边界：关闭当前消息，下一条内容以 new 泡重新开；
+   *  已达 maxBubbles 上限则忽略边界，后续内容并入当前末泡。 */
+  private closeSplitMessage(): void {
+    if (this.bubbleCount < this.maxBubbles) {
+      this.splitLineOpen = false;
+      this.splitMsgHasContent = false;
+    }
+  }
+
+  /** 向当前消息流出一段文本：消息首帧开新泡（带泡间停顿），其后 continue 续写。 */
+  private async emitSplitChunk(chunk: string): Promise<void> {
+    if (!chunk || this.disposed) return;
+    if (!this.splitMsgHasContent) {
+      // 分隔符之间只有空白不构成一条消息（空行不成泡）
+      if (!chunk.trim()) return;
+      if (this.bubbleCount > 0) {
+        await sleep(this.bubblePauseMs(this.splitMessageLookahead(chunk)));
+        if (this.disposed) return;
+      }
+      this.bubbleCount += 1;
+      this.splitMsgHasContent = true;
+      this.emit(chunk, "stream", { bubble: "new" });
+      return;
+    }
+    this.emit(chunk, "stream", { bubble: "continue" });
+  }
+
+  /** 估算当前消息总量（首帧 + 尚未流出的剩余正文，到下一个分隔行为止），
+   *  用于按泡长算泡间停顿——首帧先到也能按整条消息的动态长度停顿。 */
+  private splitMessageLookahead(chunk: string): string {
+    const rest = this.splitBuf;
+    if (!rest) return chunk;
+    const lines = rest.split("\n");
+    let end = 0;
+    for (const line of lines) {
+      if (BUBBLE_SPLIT_LINE_RE.test(line)) break;
+      end += line.length + 1;
+    }
+    return chunk + rest.slice(0, end);
+  }
+
+  /**
+   * 泡间停顿（2026-11-06 用户定稿）：按**即将发出的这条泡**的可见字数动态
+   * 计算——字多的泡前停久一点（像真人打字），字少的停顿短，再叠加随机抖动
+   * 去机械感。夹在 bubbleGapMinMs~bubbleGapMaxMs 之间。
+   */
+  private bubblePauseMs(text: string): number {
+    let visible = 0;
+    for (const ch of text) if (BUBBLE_VISIBLE_CHAR_RE.test(ch)) visible += 1;
+    const raw = visible * this.bubbleGapPerCharMs + Math.floor(Math.random() * 150);
+    return Math.max(this.bubbleGapMinMs, Math.min(this.bubbleGapMaxMs, raw));
+  }
+
+  /** 气泡拆分模式：消费事件流里的正文片段（形态声明由解析器剥离，不参与分泡——
+   *  分不分条只由模型写没写分隔符决定，与交付形态无关）。 */
+  private async flushCompleteBubbles(): Promise<void> {
+    if (this.disposed) return;
+    const { events, pendingTail } = parseDeliveryEvents(this.rawInput);
+    this.rawInput = "";
+    this.declTail = pendingTail;
+    for (const ev of events) {
+      if (this.disposed) return;
+      if (ev.kind !== "text") continue;
+      this.splitBuf += ev.text;
+      await this.flushSplitBuffer(false);
+    }
+  }

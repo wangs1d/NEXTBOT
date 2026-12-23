@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -71,17 +71,118 @@ test("截图场景：当天凌晨创建当天上午牙医 → 前晚备忘已过
   assert.deepEqual(plan.remindBeforeMinutes, [60]);
 });
 
-test("无任何信号的普通提醒 → 仅出发段 15 分钟保底（历史模型默认观感不变）", () => {
+test("纯时刻提醒（无地点/无路程信号）→ 不生成提前段，只在到点响", () => {
   const plan = buildReminderPolicy({
     runAt: DENTIST_RUN_AT,
     timezone: "Asia/Shanghai",
     description: "提醒我交作业",
     now: new Date(CREATED_DAYS_AHEAD),
   });
+  assert.equal(plan, null, "没有出行证据就不该凭空加固定 15 分钟的提前提醒");
+});
+
+test("12点叫我睡觉 → 不生成提前 15 分钟（定时提醒=到点响）", async () => {
+  const now = new Date("2026-12-22T15:40:00.000Z"); // 23:40 北京时间
+  const start = Date.parse("2026-12-22T16:00:00.000Z"); // 00:00 北京时间
+  const plan = buildReminderPolicy({
+    runAt: new Date(start).toISOString(),
+    timezone: "Asia/Shanghai",
+    description: "12点叫我睡觉",
+    now,
+  });
+  assert.equal(plan, null);
+  // 结构化分支模型漏传 category（undefined）也不许再被当成普通日程塞提前段
+  await withTempScheduleFile(async (service) => {
+    const task = await service.createTask({
+      sessionId: "sleep-session",
+      description: "睡觉",
+      reminderMessage: "该睡觉了",
+      kind: "reminder",
+      recurrence: "none",
+      runAt: DENTIST_RUN_AT,
+      timezone: "Asia/Shanghai",
+    });
+    assert.equal(task.preReminders?.length ?? 0, 0);
+    assert.deepEqual(task.remindBeforeMinutes ?? [], []);
+  });
+});
+
+test("家/公司附近（near）普通提醒 → 不生成提前段", () => {
+  const plan = buildReminderPolicy({
+    runAt: DENTIST_RUN_AT,
+    timezone: "Asia/Shanghai",
+    description: "提醒我在家收拾房间",
+    now: new Date(CREATED_DAYS_AHEAD),
+  });
+  assert.equal(plan, null);
+});
+
+test("存量任务加载清洗：旧版 normal/unknown 固定 15 分钟提前段被剥掉，只保留到点", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-legacy-clean-"));
+  const file = join(dir, "schedule-tasks.json");
+  const runAt = "2099-01-10T02:00:00.000Z";
+  await writeFile(
+    file,
+    JSON.stringify({
+      tasks: [
+        {
+          taskId: "legacy-sleep",
+          sessionId: "legacy-session",
+          description: "12点叫我睡觉",
+          reminderMessage: "该睡觉了",
+          kind: "reminder",
+          category: "itinerary",
+          recurrence: "none",
+          timezone: "Asia/Shanghai",
+          runAt,
+          nextRunAt: runAt,
+          status: "active",
+          remindBeforeMinutes: [15],
+          preReminders: [
+            {
+              offsetMinutes: 15,
+              stage: "depart",
+              label: "提前提醒",
+              message: "【提前15分钟】12点叫我睡觉",
+            },
+          ],
+          reminderPolicy: "normal/unknown",
+          createdAt: runAt,
+          updatedAt: runAt,
+        },
+      ],
+      runs: [],
+    }),
+    "utf8",
+  );
+  try {
+    const service = new ScheduleTaskService({ persistPath: file });
+    await service.load();
+    const task = service.listAllTasks().find((t) => t.taskId === "legacy-sleep");
+    assert.ok(task);
+    assert.equal(task.preReminders, undefined);
+    assert.equal(task.remindBeforeMinutes, undefined);
+    assert.equal(task.reminderPolicy, undefined);
+    const persisted = JSON.parse(await readFile(file, "utf8")) as {
+      tasks: Array<Record<string, unknown>>;
+    };
+    assert.equal(persisted.tasks[0]!.preReminders, undefined, "清洗结果应落盘");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("普通市内正事（去银行办事）→ 仍按路程生成该出门了", () => {
+  const plan = buildReminderPolicy({
+    runAt: DENTIST_RUN_AT,
+    timezone: "Asia/Shanghai",
+    description: "上午十点去银行办事",
+    now: new Date(CREATED_DAYS_AHEAD),
+  });
   assert.ok(plan);
-  assert.equal(plan.policyName, "normal/unknown");
-  assert.deepEqual(plan.remindBeforeMinutes, [15]);
-  assert.equal(plan.preReminders[0]!.message, "【提前15分钟】提醒我交作业");
+  assert.equal(plan.policyName, "normal/mid");
+  assert.deepEqual(stageLabels(plan), ["该出门了"]);
+  assert.deepEqual(plan.remindBeforeMinutes, [45]);
 });
 
 test("线上会议 → 提前10分钟候场，不叫起床（普通重要度）", () => {
@@ -218,13 +319,12 @@ test("createTask：牙医提醒自动生成两段计划；显式提前量/trivia
     });
     assert.equal(daily.preReminders, undefined);
 
-    // ics 日历事件：事件本身无提醒数据，纳入分级策略补位
-    // （客户端关键词 Timer 已按「提醒统一信服务端」定调删除）
+    // ics 日历事件：按因子动态出提前段（线上会议→提前上线候场）；无证据则不出
     const ics = await service.createTask({
       ...base,
       category: "itinerary" as const,
-      description: "日历订阅「工作」自动导入",
-      reminderMessage: "团队周会",
+      description: "腾讯会议周会（日历订阅导入）",
+      reminderMessage: "腾讯会议周会",
       runAt: DENTIST_RUN_AT,
       source: "ics" as const,
       sourceRefId: "ics-evt-1",
@@ -232,6 +332,19 @@ test("createTask：牙医提醒自动生成两段计划；显式提前量/trivia
     assert.ok(ics.preReminders?.length);
     assert.ok(ics.remindBeforeMinutes?.length);
     assert.ok(ics.reminderPolicy);
+
+    // ics 无地点/线上信号 → 不再补固定 15 分钟（所有来源统一按因子走）
+    const icsPlain = await service.createTask({
+      ...base,
+      category: "itinerary" as const,
+      description: "日历订阅「工作」自动导入",
+      reminderMessage: "团队周会",
+      runAt: "2099-02-02T02:00:00.000Z",
+      source: "ics" as const,
+      sourceRefId: "ics-evt-2",
+    });
+    assert.equal(icsPlain.preReminders, undefined);
+    assert.equal(icsPlain.reminderPolicy, undefined);
   });
 });
 

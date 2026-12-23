@@ -24,8 +24,8 @@
  * 动作清单是复合工具的唯一分支语义，必须与首句一起保留。
  */
 const ACTION_CLAUSE_RE = /(?:^|\n)\s*(动作[：:][^\n]*)/;
-/** 动作清单保留上限：仅复合工具命中；实测最长 finance 595 字，720 可完整保留全部分支。 */
-const ACTION_CLAUSE_MAX_CHARS = 720;
+/** 动作清单保留上限（与 schema-slimmer 一致：专家入口动作清单最长 1100 字）。 */
+const ACTION_CLAUSE_MAX_CHARS = 1500;
 
 export function actionClauseOf(text: string): string {
   const m = ACTION_CLAUSE_RE.exec(text ?? "");

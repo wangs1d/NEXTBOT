@@ -23,7 +23,7 @@ import type { AgenticMemoryCandidate } from "../src/agentic-memory/retrieval.js"
 import { HumanLikeMemoryService } from "../src/services/human-like-memory-service.js";
 import { NarrativeMemoryFacade } from "../src/services/narrative-memory-port.js";
 import { openAgenticSqlite } from "../src/agentic-memory/sqlite-store.js";
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 /** LLM 密钥环境变量：测试必须封闭（不依赖外部 API） */
 const LLM_ENV_KEYS = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "AGENT_EMBEDDING_API_KEY"] as const;
@@ -180,8 +180,8 @@ test("searchFused：双通道命中同一内容标记 both，RRF 排序生效", 
 
     // Mem0 侧召回：一条与认知图同义（应合并为 both），一条独有
     retrievalState.candidates = [
-      { content: "用户喜欢在周末爬山", score: 0.9, highSignal: true },
-      { content: "用户在成都工作，做后端开发", score: 0.7, highSignal: false },
+      { content: "用户喜欢在周末爬山", score: 0.9, highSignal: true, sourceRole: "user" },
+      { content: "用户在成都工作，做后端开发", score: 0.7, highSignal: false, sourceRole: "user" },
     ];
 
     const fused = await bridge.searchFused("user-1", "周末爬山 用户工作");
@@ -281,7 +281,9 @@ test("NarrativeMemoryFacade：注入 bridge 后写入与召回都走桥接", asy
     assert.equal(calls.add.length, 1);
     assert.equal(graph.getAllNodes("user-1").length, 1);
 
-    retrievalState.candidates = [{ content: "用户养了一只叫布丁的猫", score: 0.8, highSignal: false }];
+    retrievalState.candidates = [
+      { content: "用户养了一只叫布丁的猫", score: 0.8, highSignal: false, sourceRole: "user" },
+    ];
     const recall = await facade.buildNarrativeRecall("user-1", "布丁 猫");
     assert.match(recall, /融合召回|布丁/, "融合召回应命中 Mem0 或认知图内容");
   });

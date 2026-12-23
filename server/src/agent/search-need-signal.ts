@@ -54,6 +54,19 @@ const CHITCHAT_RE =
 const LOCAL_TOOL_RE =
   /提醒|闹钟|叫我|日程|日程表|日历|备忘|记一下|记着|导航|路线|怎么走|怎么去|多远|打车|叫车|快递|到哪了|签收|发票|账单|记账|天气|气温|下雨/;
 
+/**
+ * 个人记忆 / 个人信息 / 本地资产语境（2026-12-24 根因修复）：
+ * 像「我对什么过敏？」会命中 QUESTION_RE 的「什么」，「帮我查一下记忆」会命中
+ * EXPLICIT_LOOKUP_RE 的「查一下」——但它们问的是用户自己的长期记忆或本地资产，
+ * 联网搜「我对什么过敏 最新」既白耗 2s+ 阻塞首字，又把网页上陌生人的建议塞进
+ * prompt（约 3k 字符）干扰记忆回答并打穿缓存。
+ * 仅当用户没有明确要求「上网/百度/谷歌」等公网动作时，前置排除在联网预搜之外；
+ * 模型仍可在工具循环内自主调用记忆/图库工具，回答质量不受任何影响。
+ */
+const PERSONAL_OR_LOCAL_CONTEXT_RE =
+  /(我|本人)(对什么|吃什么|对哪种|对啥).{0,6}过敏|我.{0,4}的过敏[原源]|我喜欢什么|我讨厌什么|我怕什么|我的(生日|手机号|电话号码|住址|家庭住址|鞋码|血型|身高|体重)(是多少|是什么)?|你(还)?记得我|记不记得我|我(跟你|和你|向您|向你)(说过|提过|讲过|说过)|我告诉过你|我(上次|刚才|刚刚|之前|以前)(说|讲|提)(过|的)|查(一下|下|查)(我的)?(长期记忆|记忆|记忆库)|我的长期记忆|记忆库里|长期记忆里|(图库里|相册里|照片图库|图片库里|本地相册).{0,12}(哪些|什么|有|找)|工作区里有哪些(文件|代码)/;
+const EXPLICIT_PUBLIC_WEB_RE = /上网|网上搜|搜网页|百度|谷歌|google|bing|必应/i;
+
 /** 时间问句：当前时刻/日期/星期是本地时钟的管辖范围，绝不入搜索引擎。 */
 const CLOCK_RE =
   /^(现在|当前|今天|现在到底)?(几点|几点了|什么时间|什么时刻|几号|星期几|周几|是几月|日期是什么|是哪一天|今天是|今天是多少号)/;
@@ -86,6 +99,9 @@ export function assessSearchNeed(text: string | undefined): SearchNeedAssessment
   const t = (text ?? "").replace(/\s+/g, " ").trim();
   if (t.length < MIN_LENGTH) return { search: false, reason: "none" };
   if (CLOCK_RE.test(t)) return { search: false, reason: "none" };
+  if (PERSONAL_OR_LOCAL_CONTEXT_RE.test(t) && !EXPLICIT_PUBLIC_WEB_RE.test(t)) {
+    return { search: false, reason: "none" };
+  }
   if (EXPLICIT_LOOKUP_RE.test(t)) return { search: true, reason: "explicit" };
   const topics = detectFreshnessTopics(t);
   if (topics.length > 0) return { search: true, reason: "freshness", topics };

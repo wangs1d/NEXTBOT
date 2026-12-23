@@ -16,6 +16,7 @@ import {
   extractLeadingRenderHint,
   stripRenderDeclarations,
 } from "../utils/render-declaration.js";
+import { canonicalizeDisplayMarkers, stripUnknownProtocolTags } from "../utils/protocol-markers.js";
 
 /** 摘要折叠字数阈值（与 content-summary-service / render-hint-service 保持一致：800。
  *  2026-10-28 定版：正文须超过 800 字才折叠——400 门槛把日常比价/问答回复也折进卡里，
@@ -56,9 +57,11 @@ const MODEL_CARD_ITEM_FIELDS = [
  * 纯文本/服务端生成的块（已带 cardId）经此函数幂等不变（重新序列化语义相同）。
  */
 export function sanitizeModelCardBlocks(text: string): string {
-  if (!text.includes(CARD_MARKER_START)) return text;
+  // 跨模型变体归一（全角/小写/隔写）：`【AGENT_RESULT_CARD_START】` 等也按卡片块处理
+  const canon = canonicalizeDisplayMarkers(text);
+  if (!canon.includes(CARD_MARKER_START)) return canon;
   let out = "";
-  let rest = text;
+  let rest = canon;
   for (let guard = 0; guard < 20; guard++) {
     const si = rest.indexOf(CARD_MARKER_START);
     if (si === -1) break;
@@ -80,6 +83,129 @@ export function sanitizeModelCardBlocks(text: string): string {
   }
   out += rest;
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** 模型卡片 JSON 允许的顶层键（裸 JSON 升级时用于确认「这是卡片而不是普通数据」） */
+const BARE_CARD_TOP_KEYS = new Set([
+  "cardType",
+  "title",
+  "items",
+  "footer",
+  "avatar",
+  "avatarStyle",
+  "actions",
+  "speak",
+  "cardId",
+]);
+
+/** 从 text[start] === "{" 找配对右括号；返回右括号后一位或 -1。 */
+function scanBareJsonObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 跨模型兜底：模型漏写 [AGENT_RESULT_CARD_START]/[END] 标记、直接吐出一段卡片
+ * JSON（含被 ```json 围栏包着）时，把它升格成规范卡片块，走既有卡片渲染，
+ * 绝不让原始 JSON 漏到用户屏幕。
+ *
+ * 命中条件严格（避免误伤用户要的普通 JSON）：顶层键全部属于卡片 schema、
+ * 必带 cardType + title + 非空 items（条目含 text），且 normalizeModelCardJson 通过。
+ * 返回 null 表示未命中（调用方原样继续）。
+ */
+export function promoteBareCardJson(text: string): string | null {
+  if (!text || !text.includes("{") || !text.includes("items")) return null;
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("{", i);
+    if (start < 0) break;
+    // 已在规范卡片标记块内的 JSON 不再二次升格（否则会套娃）
+    const lastMarkerStart = text.lastIndexOf(CARD_MARKER_START, start);
+    const lastMarkerEnd = text.lastIndexOf(CARD_MARKER_END, start);
+    if (lastMarkerStart !== -1 && lastMarkerStart > lastMarkerEnd) {
+      i = start + 1;
+      continue;
+    }
+    const end = scanBareJsonObjectEnd(text, start);
+    if (end < 0) break;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text.slice(start, end));
+    } catch {
+      i = start + 1;
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      i = start + 1;
+      continue;
+    }
+    const obj = parsed as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    const looksLikeCard =
+      typeof obj.cardType === "string" &&
+      obj.cardType.trim().length > 0 &&
+      typeof obj.title === "string" &&
+      Array.isArray(obj.items) &&
+      obj.items.length > 0 &&
+      keys.every((k) => BARE_CARD_TOP_KEYS.has(k));
+    if (!looksLikeCard) {
+      i = start + 1;
+      continue;
+    }
+    const normalized = normalizeModelCardJson(text.slice(start, end).trim());
+    if (!normalized) {
+      i = start + 1;
+      continue;
+    }
+    const block = `${CARD_MARKER_START}\n${normalized}\n${CARD_MARKER_END}`;
+    // 若 JSON 独占一个 ``` / ```json 围栏块，连同围栏一起替换
+    let replaceStart = start;
+    let replaceEnd = end;
+    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+    const lineEndRaw = text.indexOf("\n", end);
+    const lineEnd = lineEndRaw < 0 ? text.length : lineEndRaw;
+    const atLineStart = text.slice(lineStart, start).trim() === "";
+    const atLineEnd = text.slice(end, lineEnd).trim() === "";
+    if (atLineStart && atLineEnd && lineStart > 0 && lineEndRaw >= 0) {
+      const prevLineEnd = lineStart - 1;
+      const prevLineStart = text.lastIndexOf("\n", prevLineEnd - 1) + 1;
+      const prevLine = text.slice(prevLineStart, prevLineEnd).trim();
+      const nextLineEndRaw = text.indexOf("\n", lineEndRaw + 1);
+      const nextLineEnd = nextLineEndRaw < 0 ? text.length : nextLineEndRaw;
+      const nextLine = text.slice(lineEndRaw + 1, nextLineEnd).trim();
+      if (/^```[A-Za-z0-9_-]*$/.test(prevLine) && /^```$/.test(nextLine)) {
+        replaceStart = prevLineStart;
+        replaceEnd = nextLineEnd;
+      }
+    }
+    const before = text.slice(0, replaceStart).trimEnd();
+    const after = text.slice(replaceEnd).trimStart();
+    return `${before ? `${before}\n\n` : ""}${block}${after ? `\n\n${after}` : ""}`;
+  }
+  return null;
 }
 
 /** 单个模型卡片 JSON 的校验与归一化；不可用返回 null（调用方整块丢弃） */
@@ -926,12 +1052,20 @@ export class ToolResultProcessor {
       cleanedText = cleaned;
     }
 
+    // 跨模型变体归一（全角/小写/隔写展示标记）：下游全部按规范形消费
+    cleanedText = canonicalizeDisplayMarkers(cleanedText);
+    // 模型自造协议标签（如 [REMEDY]）在进入形态决策前统一剥掉
+    cleanedText = stripUnknownProtocolTags(cleanedText);
+
     // ② 模型自声明的形态（[RENDER_HINT:]）与卡片块：只是决策层输入之一。
     const { rawHint: llmHint, cleanText: textAfterLlmHint } =
       extractLlmRenderHint(cleanedText);
-    const workingText = stripResidualRenderDeclarations(
+    let workingText = stripResidualRenderDeclarations(
       sanitizeModelCardBlocks(textAfterLlmHint),
     );
+    // 模型漏写卡片标记、直接吐卡片 JSON（含 ```json 围栏）→ 升格为规范卡片块
+    const promotedCard = promoteBareCardJson(workingText);
+    if (promotedCard !== null) workingText = promotedCard;
     const trimmed = workingText.trim();
     // 空文本返回"消毒后"的 workingText（模型坏卡块已被丢弃），不能返回原文。
     if (!trimmed) return { kind: "bail", text: workingText };

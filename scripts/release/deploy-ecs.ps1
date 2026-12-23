@@ -99,6 +99,11 @@ if (-not $SkipPackage) {
     # 路由按 serverRoot()/web/ 读文件，不随 dist 编译——漏打包线上就是 404。
     'server/web',
     'server/scripts/admin-set-password.mjs',
+    # agent/SOUL.md：人格冻结层唯一来源（soul-store.ts 读 <serverRoot>/agent/SOUL.md
+    # 或 <serverRoot>/../agent/SOUL.md）。2026-12-22 实证：清单缺它 → 线上 readSoulDoc()
+    # 恒 null → 人设页 SOUL 空白、对话【人格】prompt 只剩名字+处事。解包后落
+    # /opt/nextbot/agent/SOUL.md，正好命中第二个候选路径。
+    'agent/SOUL.md',
     # agent-world/*（package/dist/config/deps/data）：模块已于 2026-12-14 下午整块下线
     # （commit 02b350e8 / bc813155），目录在仓库里已不存在——清单留着会让 tar 直接
     # 报「Couldn't visit directory」整包失败。以后再加同族模块记得同步这张表。
@@ -106,16 +111,10 @@ if (-not $SkipPackage) {
     'packages/picture/package.json', 'packages/picture/dist'
   )
   if (Test-Path -LiteralPath (Join-Path $Repo 'server\.env.local')) { $packList += 'server/.env.local' }
-  # 本地内置向量引擎的模型资产（2026-12-04）：模型不在 dist 里，packList 也从未带过
-  # server/models —— 云端日志长期是「[local-embedding] 内置向量引擎不可用（模型资产
-  # 缺失 models/bge-small-zh-v1.5）→ 记忆向量化禁用、agentic-memory 禁用、工具神经
-  # 检索降级」。dev 机上一切正常，正是因为模型文件只在 dev 机的 server/models 下。
-  # 只带 bge-small-zh-v1.5（int8 量化 24MB，512 维）；bge-reranker-base（283MB）在
-  # AGENT_MEMORY_RERANKER=llm、AGENT_NEURAL_RERANK_ENABLED=off 时云端用不到，要开
-  # 本地重排再显式加进清单，别让每次部署白扛 283MB。
-  if (Test-Path -LiteralPath (Join-Path $Repo 'server\models\bge-small-zh-v1.5')) {
-    $packList += 'server/models/bge-small-zh-v1.5'
-  }
+  # 2026-12-23：本地 bge-small 向量引擎已删除，向量统一走远端 BAAI/bge-m3
+  # （由 server/.env.local 的 AGENT_EMBEDDING_BASE_URL/API_KEY/MODEL 提供），
+  # 不再向 ECS 打包 server/models。bge-reranker-base（283MB）仍仅在显式开启
+  # 本地重排时才需要，不默认打包。
   & tar -czf windows_dist/ecs-deploy/nextbot-ecs.tar.gz @packList
   Pop-Location
   if ($LASTEXITCODE -ne 0) { throw 'tar 打包失败' }

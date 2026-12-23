@@ -26,7 +26,9 @@ import { isEphemeralActorId } from "./actor-id.js";
 import { recordTurnEventSafely, type EventToolTrace } from "../agentic-memory/event-store.js";
 import { buildEventJournalEntry } from "../agentic-memory/event-builder.js";
 import { createMemoryRecord } from "../agentic-memory/memory-record.js";
+import { classifyMemorySourceRole, type MemorySourceRole } from "../services/memory-source-role.js";
 import { getDailyJournalService } from "../services/daily-journal-service.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
 
 export type FinalizeTurnInput = {
   actorId: string;
@@ -113,6 +115,20 @@ export class TurnLifecycle {
       ? selectHotPathMemoryLines(signal.extractLines).join("\n")
       : buildTurnArchiveSnapshot(userText, assistantText, signal);
     if (!body) return;
+    // 来源角色（2026-12-23 根治）：高信号热路径已由 selectHotPathMemoryLines 只留
+    // 用户原话（无 Agent 行）→ user；低信号快照 "Turn | user: …" → user。
+    // 任何含 Agent 承诺/结论或 agent 字段的 body 一律不得标成 user，否则会把助手
+    // 发言洗成用户事实（此前此分支硬编码 sourceRole: "user"）。
+    const hasAgentVoice = /^\s*\[Agent 承诺\/结论\]/m.test(body) || /\|\s*Agent\s*[:：]/i.test(body);
+    const sourceRole: MemorySourceRole = hasAgentVoice
+      ? classifyMemorySourceRole(body) === "assistant"
+        ? "assistant"
+        : "mixed"
+      : signal.isHighSignal
+        ? "user"
+        : classifyMemorySourceRole(body) === "unknown"
+          ? "user"
+          : classifyMemorySourceRole(body);
 
     // 统一写入者：候选只入队，裁决/回声过滤/supersession/落库都在整合链路单点完成
     const consolidation = getMemoryConsolidationService();
@@ -121,7 +137,7 @@ export class TurnLifecycle {
       actorId,
       sourceRef: provenance?.eventId ? `event:${provenance.eventId}` : "chat:turn_archive",
       text: body,
-      sourceRole: "user",
+      sourceRole,
       kind: signal.isHighSignal ? "fact" : "event",
       createdAt,
       sourceEventId: provenance?.eventId,
@@ -231,7 +247,11 @@ export class TurnLifecycle {
   }
 
   finalizeTurn(input: FinalizeTurnInput): FinalizeTurnResult {
-    const full = input.assistantText.trim();
+    const rawFull = input.assistantText.trim();
+    // 所有记忆/摘要/WAL/画像出口统一剥展示协议标记与自造协议标签：模型原文里的
+    // [RENDER_HINT:chat] 等如果进了 hm_turns/digest，会每轮注回 prompt 被模型模仿
+    // （2026-12-22 [REMEDY] 泄漏事故的污染源正是这些记忆里的原始协议标记）。
+    const full = stripDisplayProtocol(rawFull);
     // 隐身会话（incognito: 前缀）：画像观察整体跳过——聊可以，画像不长
     const incognito = isIncognitoChatSessionId(input.sessionId);
     // 作息自述捕获（分级提醒的冷启动习惯源）：用户说「我一般1点半睡8点起」即入档，
@@ -242,7 +262,7 @@ export class TurnLifecycle {
       getPresenceFootprintStore()?.record(input.actorId);
       getScheduleHabitStore()?.captureFromUserText(input.actorId, input.userText);
     }
-    if (!full) {
+    if (!rawFull) {
       // 空回复轮也喂画像聚合器：用户半边仍入队（与原 brain-center 阶段3.6.1 行为对齐）
       if (!incognito) {
         this.deps.getUserProfileAggregator?.()?.observeTurn(input.actorId, input.userText, "");

@@ -357,11 +357,8 @@ foreach ($nmRoot in @($StageRuntime, (Join-Path $StageRuntime 'dist'))) {
   Get-ChildItem $nm -Recurse -File -Include '*.map' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-# 3.7 本地内置向量引擎模型资产（零配置记忆底座）：bge-small-zh-v1.5 int8 ONNX
-# （~24MB，512 维）。dev 在 server\models\bge-small-zh-v1.5，捆绑为 runtime\models\
-# bge-small-zh-v1.5——引擎按模块相对路径解析（dist/agentic-memory/local-embedding
-# 上三级即 runtime 根），与 load-server-env 的 serverRoot 口径一致。
-Copy-Item (Join-Path $Repo 'server\models\bge-small-zh-v1.5') (Join-Path $StageRuntime 'models\bge-small-zh-v1.5') -Recurse -Force
+# 3.7 重排模型资产：bge-reranker-base（2026-12-23 起本地 bge-small 向量引擎已删除，
+# 向量统一走远端 BAAI/bge-m3，安装包不再捆绑 embedding 模型）。
 Copy-Item (Join-Path $Repo 'server\models\bge-reranker-base') (Join-Path $StageRuntime 'models\bge-reranker-base') -Recurse -Force
 
 # 3.8 旅行知识种子数据（68KB）：travel 技能的离线底座（poi/坐标/目的地/国内关键词）。
@@ -488,8 +485,6 @@ foreach ($f in (Join-Path $StageApp 'NEXTBOT.exe'),
                (Join-Path $StageRuntime 'dist\bundle\local-reranker-host.js'),
                (Join-Path $StageRuntime 'node_modules\@nextbot\agent-world\dist'),
                (Join-Path $StageRuntime 'node_modules\onnxruntime-node\bin\napi-v6\win32\x64'),
-               (Join-Path $StageRuntime 'models\bge-small-zh-v1.5\model_quantized.onnx'),
-               (Join-Path $StageRuntime 'models\bge-small-zh-v1.5\vocab.txt'),
                (Join-Path $StageRuntime 'models\bge-reranker-base\model_quantized.onnx'),
                (Join-Path $StageRuntime 'models\bge-reranker-base\tokenizer.json'),
                (Join-Path $StageRuntime 'models\bge-reranker-base\tokenizer_config.json'),
@@ -587,19 +582,14 @@ if (-not $ready) {
   Get-Content "$smokeLog.err" -Tail 40 -ErrorAction SilentlyContinue
   throw 'runtime 启动冒烟失败：捆绑布局下服务未通过健康检查'
 }
-# 零配置记忆底座断言：捆绑冒烟环境无任何远端 Embedding 配置，内置向量引擎
-# 必须自动点亮——模型资产/原生库/解析路径任何一环断了都会在这里暴露。
+# 2026-12-23：本地 bge-small 向量引擎已删除，统一走远端 BAAI/bge-m3。
+# 冒烟环境未配置远端嵌入端点时，启动日志应打印 [embedding] 降级提示且服务可用。
 $smokeTextAll = (Get-Content $smokeLog -Raw -ErrorAction SilentlyContinue) + (Get-Content "$smokeLog.err" -Raw -ErrorAction SilentlyContinue)
-if (-not $smokeTextAll.Contains('[local-embedding]')) {
+if (-not $smokeTextAll.Contains('[embedding]')) {
   Write-Host '--- 冒烟 stdout（尾部）---'
   Get-Content $smokeLog -Tail 40 -ErrorAction SilentlyContinue
-  throw '捆绑门禁失败：冒烟日志未出现 [local-embedding] 横幅，本地向量引擎未随包点亮（检查 models 资产与 onnxruntime-node 裁剪）'
+  throw '捆绑门禁失败：冒烟日志未出现 [embedding] 横幅（embedding 端点解析未跑通）'
 }
-if ($smokeTextAll.Contains('内置向量引擎不可用')) {
-  throw '捆绑门禁失败：本地向量引擎装载失败（模型缺失或 ONNX 会话创建异常），详见冒烟日志'
-}
-if ($smokeTextAll.Contains('向量宿主退出')) {
-  throw '捆绑门禁失败：本地向量引擎宿主进程异常退出（原生库崩溃或端口被占），详见冒烟日志'
 }
 if (-not $smokeTextAll.Contains('Mem0 OSS runtime ready')) {
   Write-Host '--- 冒烟 stdout（尾部）---'

@@ -24,9 +24,11 @@ import { buildToolCard } from "../src/services/tool-card-registry.js";
 import { applyCards } from "../src/render/cards.js";
 import type { ProductSummary } from "../src/services/shopping-platforms/types.js";
 
-test("缺省比价集合只含匿名可读平台（苏宁/什么值得买），登录平台另列", () => {
+test("缺省比价集合只含匿名可读且稳定的平台（苏宁），登录平台另列", () => {
   const defaults = listDefaultComparePlatforms();
-  assert.deepEqual(defaults.sort(), ["smzdm", "suning"]);
+  // 2026-12-23 实测什么值得买 search 返回 202 WAF 空白页 → 降级出缺省池（点名仍可试）
+  assert.deepEqual(defaults.sort(), ["suning"]);
+  assert.ok(listSupportedPlatforms().includes("smzdm"), "smzdm 仍可显式点名尝试");
   // 登录类平台不在缺省里，但仍是「可实现平台」——用户显式指定时照常可用
   const loginOnly = listLoginRequiredL1Platforms();
   for (const p of ["taobao", "tmall", "jd", "pdd", "douyin"]) {
@@ -36,10 +38,22 @@ test("缺省比价集合只含匿名可读平台（苏宁/什么值得买），�
   }
 });
 
-test("latinCoreToken 取最长的字母数字词（型号/品牌）", () => {
+test("latinCoreToken 取最长的字母数字词（型号/品牌），中英混写按字母数字 run 拆", () => {
   assert.equal(latinCoreToken("AirPods Pro 2"), "airpods");
   assert.equal(latinCoreToken("伊利纯牛奶 250ml*24盒"), "250ml");
+  assert.equal(latinCoreToken("小米充电宝10000mAh"), "10000mah");
   assert.equal(latinCoreToken("保温杯"), "");
+});
+
+test("filterSameProduct：数字+单位主词容忍平台标题省略单位（2026-12-23 实测回归）", () => {
+  // 苏宁标题写「充电宝10000 22.5W」不带 mAh——旧实现拿整段混合串匹配把真实价全误杀
+  const kept = filterSameProduct("小米充电宝10000mAh", [
+    { title: "小米充电宝10000大容量22.5W黑色自带线轻薄小巧便携快充移动电源", price: 69 },
+    { title: "华为充电宝10000mah 22.5W", price: 99 },
+    { title: "小米充电宝20000大容量 50W", price: 129 },
+  ]);
+  assert.equal(kept.length, 1, "只应保留 10000 规格的小米款");
+  assert.equal(kept[0]!.price, 69);
 });
 
 test("filterSameProduct 丢弃相关推荐与无价条目", () => {

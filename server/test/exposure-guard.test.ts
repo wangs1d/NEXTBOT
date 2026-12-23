@@ -15,11 +15,24 @@ import { RESIDENT_TOOLS } from "../src/tools/exposure/residency.js";
 import { prepareToolsWithToolSearch } from "../src/tools/tool-search/index.js";
 import { resetToolSearchConfigForTests } from "../src/tools/tool-search/env.js";
 
-/** 冻结快照（2026-12-14 车道拆除后统一常驻面；同日加入 voice.* 语音合成推送族；2026-12-15 加入出行复合入口 travel + 专门导航 travel.navigate）：改常驻名单必须同步这里，评审可见 diff。 */
+/**
+ * 冻结快照（2026-12-23 全量收编 · 24 常驻槽定型）：改常驻名单必须同步这里，评审可见 diff。
+ *
+ * 全量收编后：延迟目录里 94 个静态工具 + 9 brain.* + 4 body.* 全部迁入 14 个专家子 Agent
+ * 私有工具面（agents/registry.ts），主 Agent 只留本表 24 槽：
+ *   - 直接/基础设施 9：agent、background_task、brain.recall、browser_task、calendar、
+ *     clock.get_user_location、voice.send_message、web_fetch、web_search；
+ *   - 专家复合槽 15：travel、travel.navigate、ride_hailing、shopping、flyai、bluetooth、
+ *     home、alarm、finance、payment、code、picture、memory、plan、local_service。
+ * 循环元工具（obs_recall / tool_discover / tool_invoke）不占 24 槽：
+ *   obs_recall 由装配层固定 pin；tool_discover/tool_invoke 仅在延迟目录非空时注入。
+ */
 const GOLDEN_RESIDENT = [
-  "agent", "background_task", "brain.recall", "browser_task", "calendar", "clock.get_user_location", "obs_recall",
-  "ride_hailing", "tool_discover", "tool_invoke", "travel", "travel.navigate",
-  "voice.send_message", "web_fetch", "web_search",
+  "agent", "alarm", "background_task", "bluetooth", "brain.recall", "browser_task",
+  "calendar", "clock.get_user_location", "code", "finance", "flyai", "home",
+  "local_service", "memory", "payment", "picture", "plan",
+  "ride_hailing", "shopping",
+  "travel", "travel.navigate", "voice.send_message", "web_fetch", "web_search",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();

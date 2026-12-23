@@ -100,6 +100,18 @@ import {
   registerTravelTools,
 } from "./travel/index.js";
 import {
+  BLUETOOTH_CHAT_TOOLS,
+  BLUETOOTH_INTENT_RULES,
+  BLUETOOTH_CATEGORY_MAPPING,
+  registerBluetoothTools,
+} from "./bluetooth/index.js";
+import {
+  HOME_CHAT_TOOLS,
+  HOME_INTENT_RULES,
+  HOME_CATEGORY_MAPPING,
+  registerHomeTools,
+} from "./home/index.js";
+import {
   PICTURE_INTENT_RULES,
   registerPictureModuleTools,
 } from "./picture/index.js";
@@ -338,6 +350,32 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
       intentRules: TRAVEL_INTENT_RULES,
       register: (registry) => registerTravelTools(registry),
       category: TRAVEL_CATEGORY_MAPPING,
+    },
+    // 蓝牙复合入口（2026-12-22）：一个 bluetooth 工具覆盖扫描/已配对/GATT 读写通知/
+    // 经典配对/RFCOMM 串口/别名/预设（14 个 action）。按 residency.ts 准入规则，
+    // 控设备属写操作、默认不常驻，走延迟目录（description + 意图别名 + category +
+    // tool-category 的 bluetooth 域四条通道召回）。技能本体在项目 .agents/skills/bluetooth-control。
+    {
+      domain: "bluetooth",
+      label: "蓝牙（复合入口：扫描/配对/BLE 读写通知/经典串口）",
+      chatTools: BLUETOOTH_CHAT_TOOLS,
+      intentRules: BLUETOOTH_INTENT_RULES,
+      register: (registry) => registerBluetoothTools(registry),
+      category: BLUETOOTH_CATEGORY_MAPPING,
+    },
+    // 智能家居复合入口（2026-12-22）：一个 home 工具经 Home Assistant 适配层覆盖
+    // status/configure/areas/entities/state/control/scenes/run_scene（8 个 action）。
+    // 米家/美的/格力/海尔/Aqara/涂鸦等厂商集成都在 HA 里装好并登录用户账号；NextBot
+    // 只维护 HA 长期令牌（<数据根>/home-assistant.json 或 NEXTBOT_HOME_ASSISTANT_URL/TOKEN）。
+    // 控设备属写操作、默认不常驻，走延迟目录（description + 意图别名 + category +
+    // tool-category 的 home 域四条通道召回）。
+    {
+      domain: "home",
+      label: "智能家居（复合入口：Home Assistant 适配 / 查设备 / 控制 / 场景）",
+      chatTools: HOME_CHAT_TOOLS,
+      intentRules: HOME_INTENT_RULES,
+      register: (registry) => registerHomeTools(registry, { sharedBrowserCoordinator: deps.sharedBrowserCoordinator }),
+      category: HOME_CATEGORY_MAPPING,
     },
     {
       domain: "picture",

@@ -229,13 +229,15 @@ function isWalDayFile(name: string): boolean {
 }
 
 /**
- * 服务端 WAL 转史回溯天数（2026-11-22 恢复为 90 天）。
+ * 服务端 WAL 转史回溯天数（2026-12-21 与保留窗口对齐，90 → 30 天）。
  *
- * 全量聊天文本保存在手机/电脑本地；服务端只回溯最近 90 天，与回放上限
- * 200 条一起控制 ECS 在 12 并发下的读盘与内存开销。换设备时云端只回填
- * 最近一段，更早历史仍在本机本地库。保留上限防止误配成无限读爆目录。
+ * 全量聊天文本保存在手机/电脑本地；服务端 WAL 只保留 30 天
+ * （media-retention-service 每日裁剪），回溯窗口必须同窗口——
+ * 写更长只会在缺日期的文件上白读。与回放上限 200 条一起控制
+ * ECS 在 12 并发下的读盘与内存开销。换设备时云端只回填最近一段，
+ * 更早历史仍在本机本地库。保留上限防止误配成无限读爆目录。
  */
-const DEFAULT_WAL_MAX_DAYS = 90;
+const DEFAULT_WAL_MAX_DAYS = 30;
 
 /**
  * 「清空对话」可见性标记（2026-10-16）：WAL 是 append-only 审计日志，清空
@@ -679,7 +681,7 @@ async function readActorTranscriptMarksFromWal(dir: string, actorId: string): Pr
   };
 }
 
-/** 生产路径：默认 WAL 目录下读某 actor 的转史（近 90 天回溯，见 DEFAULT_WAL_MAX_DAYS）。 */
+/** 生产路径：默认 WAL 目录下读某 actor 的转史（近 30 天回溯，见 DEFAULT_WAL_MAX_DAYS）。 */
 export function readActorTranscript(
   actorId: string,
   maxDays = DEFAULT_WAL_MAX_DAYS,

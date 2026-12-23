@@ -146,13 +146,8 @@ test("readActorTranscriptFromWal：bubbles 字段透传为 turn.bubbles，脏结
   assert.equal(turns[2].bubbles, undefined, "非数组脏结构静默忽略");
 });
 
-/** 6 行 ≥12 可见字的消息行，行间空行（模型原文段落间隙）。 */
-function longMultiParagraphReply(): string {
-  const line = (i: number) => `第${i}条消息内容足够长可以单独成泡。`;
-  return [1, 2, 3, 4, 5, 6].map(line).join("\n\n");
-}
 
-test("StreamSegmenter bubbleMode：maxBubbles 封顶后的多段残差并入末泡时无空行（P0-B 真机取证回归）", async () => {
+test("StreamSegmenter bubbleMode：maxBubbles 封顶后超限消息并入末泡（单换行衔接、无空行）", async () => {
   const emits: Array<{ text: string; meta?: { bubble?: "new" | "continue" } }> = [];
   const seg = new StreamSegmenter((segment, _phase, meta) => {
     emits.push({ text: segment, meta });
@@ -161,30 +156,32 @@ test("StreamSegmenter bubbleMode：maxBubbles 封顶后的多段残差并入末�
     bubbleGapMinMs: 1,
     bubbleGapMaxMs: 2,
     bubbleGapPerCharMs: 0,
-    // 本用例专测「封顶后尾部并入末泡」的空行折叠，显式设 4 泡复现该形态
+    // 本用例专测「封顶后尾部并入末泡」，显式设 4 泡复现该形态
     // （默认已不设上限，见 stream-segmenter-live 的默认不封顶用例）。
     maxBubbles: 4,
   });
 
-  seg.feed(`[RENDER_HINT:chat]\n${longMultiParagraphReply()}`);
+  const messages = [1, 2, 3, 4, 5, 6].map(
+    (i) => `第${i}条消息内容足够长可以单独成泡。`,
+  );
+  seg.feed(`[RENDER_HINT:chat]\n${messages.join("\n<<<SPLIT>>>\n")}`);
   await seg.flushFinal();
 
   const newBubbles = emits.filter((e) => e.meta?.bubble === "new");
   assert.equal(newBubbles.length, 4, "maxBubbles=4：封顶前切出 4 个独立泡");
-  const tail = emits[emits.length - 1];
-  assert.equal(tail.meta?.bubble, "continue", "超出上限的残差并入末泡");
-  assert.equal(
-    BLANK_LINE_RE.test(tail.text),
-    false,
-    `末泡不得含空行（实际：${JSON.stringify(tail.text)}）`,
-  );
-  assert.equal(
-    tail.text,
-    "第5条消息内容足够长可以单独成泡。\n第6条消息内容足够长可以单独成泡。",
-    "泡内空行折叠为单换行（两条消息边界保留为单换行）",
-  );
+  const delivered: string[] = [];
   for (const e of emits) {
-    assert.equal(BLANK_LINE_RE.test(e.text), false, `所有泡都不得含空白段：${JSON.stringify(e.text)}`);
+    if (e.meta?.bubble === "new" || delivered.length === 0) delivered.push(e.text);
+    else delivered[delivered.length - 1] += e.text;
+  }
+  assert.equal(delivered.length, 4, "封顶后不得再开新泡");
+  assert.equal(
+    delivered[3],
+    messages.slice(3).join("\n"),
+    "超限消息以单换行并入末泡（原消息边界保留为单换行）",
+  );
+  for (const t of delivered) {
+    assert.equal(BLANK_LINE_RE.test(t), false, `所有泡都不得含空白段：${JSON.stringify(t)}`);
   }
 });
 

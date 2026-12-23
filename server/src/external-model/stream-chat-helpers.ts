@@ -23,6 +23,8 @@
  * 1. Provider-agnostic chunk 形态                                    *
  * ------------------------------------------------------------------ */
 
+import { isDisplayProtocolMarkerName, stripUnknownProtocolTags } from "../utils/protocol-markers.js";
+
 export type NormalToolCall = {
   /** stream 里 tool_calls 的 index（同一 index 跨 chunk 累积） */
   index: number;
@@ -469,6 +471,10 @@ function lookupKnownToolAlias(raw: string, aliases: ToolAliasIndex): string | nu
  */
 function isToolishBracketName(name: string, aliases: ToolAliasIndex): boolean {
   if (!BRACKET_TOOL_NAME_RE.test(name)) return false;
+  // 展示协议标记（[AGENT_RESULT_CARD_START] / [NEXT_UP_END] 等）是渲染层的
+  // 服务端协议，不是要执行的工具——若不排除，方括号解析器会把整块卡片当
+  // 「工具调用」吞掉（连同其后的正文），done 前还多出一次不存在的工具执行。
+  if (isDisplayProtocolMarkerName(name)) return false;
   if (lookupKnownToolAlias(name, aliases)) return true;
   return /^[A-Za-z][A-Za-z0-9]*[_.][A-Za-z0-9_.-]*$/.test(name);
 }
@@ -569,6 +575,8 @@ function parseBracketToolBlocks(
     const rawHeader = parseRawBracketHeaderLine(lines[i] ?? "");
     if (!rawHeader) continue;
     const { name, rest } = rawHeader;
+    // 展示协议标记不入工具块扫描（否则卡片块会被当工具调用整段吞掉）
+    if (isDisplayProtocolMarkerName(name)) continue;
     const toolish = isToolishBracketName(name, aliases);
     const inlineRest = rest.trim();
     // 单单词普通标签（[Chorus] 等）只有当同行或块体确实像参数载荷时才升级为协议块
@@ -657,6 +665,339 @@ export function stripBracketToolCallMarkup(
     return !(header && !header.rest.trim());
   });
   return kept.join("\n");
+}
+
+/**
+ * ── JSON 文本形态工具调用（BYOK 跨模型兜底，2026-12-22） ──────────────
+ *
+ * 内测模型全部走用户自接 API：部分模型/代理不支持结构化 function calling，
+ * 或网关把 tool_calls 退化成 content 里的 JSON —— 模型会直接输出
+ *   {"tool_calls":[{"name":"search_web","arguments":{"query":"天气"}}]}
+ *   {"name":"search_web","arguments":{"query":"天气"}}
+ *   {"function":{"name":"search_web","arguments":"{\"query\":\"天气\"}"}}
+ * 若不识别：函数不执行，整段 JSON 原样流到用户气泡（「对话里冒出 JSON」）。
+ * 本段按「结构严格 + 工具名命中已知/工具样式」两道门识别：
+ *   - 只认顶层键完全符合工具调用形状的对象，普通 JSON 讲解/数据不受影响；
+ *   - 识别到的调用并入统一文本工具调用提取（会真正执行）；
+ *   - 流式阶段同样从源头扣住，不靠流末补救。
+ */
+
+const JSON_TOP_KEYS = new Set([
+  "name",
+  "arguments",
+  "parameters",
+  "input",
+  "id",
+  "type",
+  "function",
+  "index",
+  "tool_call_id",
+  "tool_calls",
+  "tool_call",
+  "object",
+]);
+
+/** 从 text[start] === "{" 开始找配对右括号（跳过字符串字面量）；返回右括号后一位下标或 -1。 */
+function scanJsonObjectEnd(text: string, start: number): number {
+  if (text[start] !== "{") return -1;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function normalizeJsonToolArgs(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return "{}";
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    if (!t) return "{}";
+    try {
+      const parsed = JSON.parse(t);
+      return JSON.stringify(parsed ?? {});
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "object") return JSON.stringify(raw);
+  return null;
+}
+
+function parseJsonToolCallEntry(
+  entry: unknown,
+  aliases: ToolAliasIndex,
+  strictBare: boolean,
+): { name: string; args: string } | null {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const rec = entry as Record<string, unknown>;
+  if (strictBare && Object.keys(rec).some((k) => !JSON_TOP_KEYS.has(k))) return null;
+  let nameRaw: unknown = rec.name;
+  let argsRaw: unknown = rec.arguments ?? rec.parameters ?? rec.input;
+  const fn = rec.function;
+  if (fn && typeof fn === "object" && !Array.isArray(fn)) {
+    const fr = fn as Record<string, unknown>;
+    if (nameRaw == null) nameRaw = fr.name;
+    if (argsRaw === undefined) argsRaw = fr.arguments ?? fr.parameters ?? fr.input;
+  } else if (typeof fn === "string" && nameRaw == null) {
+    nameRaw = fn;
+  }
+  if (typeof nameRaw !== "string") return null;
+  const rawName = nameRaw.trim();
+  if (!rawName) return null;
+  const known = lookupKnownToolAlias(rawName, aliases);
+  if (!known) {
+    // 未知名：与方括号解析同口径，必须像工具名（含 `_` / `.`）
+    if (!/^[A-Za-z][A-Za-z0-9]*[_.][A-Za-z0-9_.-]+$/.test(rawName)) return null;
+  }
+  if (strictBare && argsRaw === undefined) return null;
+  const args = normalizeJsonToolArgs(argsRaw);
+  if (args === null) return null;
+  return { name: known ?? rawName, args };
+}
+
+function collectJsonToolCallsFromObject(
+  obj: unknown,
+  aliases: ToolAliasIndex,
+  strictBare: boolean,
+): Array<{ name: string; args: string }> | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const rec = obj as Record<string, unknown>;
+  if (Array.isArray(rec.tool_calls)) {
+    if (Object.keys(rec).some((k) => k !== "tool_calls" && k !== "id" && k !== "object")) {
+      return null;
+    }
+    const out: Array<{ name: string; args: string }> = [];
+    for (const e of rec.tool_calls) {
+      const call = parseJsonToolCallEntry(e, aliases, false);
+      if (!call) return null;
+      out.push(call);
+    }
+    return out.length > 0 ? out : null;
+  }
+  const single = rec.tool_call ?? rec.function ?? rec;
+  const call = parseJsonToolCallEntry(single, aliases, strictBare);
+  if (!call) return null;
+  if (strictBare && !(typeof rec.name === "string" || rec.function !== undefined || rec.tool_call !== undefined)) {
+    // 顶层对象必须是裸调用形状（`name` / `function` / `tool_call` 之一）
+    if (!(typeof (rec as Record<string, unknown>).name === "string")) return null;
+  }
+  return [call];
+}
+
+/** 提取正文里的 JSON 文本形态工具调用。 */
+export function extractJsonToolCalls(
+  content: string,
+  options?: TextualToolParseOptions,
+): NormalToolCall[] {
+  if (!content || !content.includes("{")) return [];
+  const aliases = buildToolAliasIndex(options);
+  const calls: NormalToolCall[] = [];
+  let i = 0;
+  while (i < content.length) {
+    const start = content.indexOf("{", i);
+    if (start < 0) break;
+    const end = scanJsonObjectEnd(content, start);
+    if (end < 0) {
+      i = start + 1;
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content.slice(start, end));
+    } catch {
+      i = start + 1;
+      continue;
+    }
+    const found = collectJsonToolCallsFromObject(parsed, aliases, true);
+    if (found && found.length > 0) {
+      for (const call of found) {
+        calls.push({
+          index: calls.length,
+          id: `json_call_${Date.now().toString(36)}_${calls.length}`,
+          name: call.name,
+          argumentsChunk: call.args,
+        });
+      }
+      i = end;
+    } else {
+      i = start + 1;
+    }
+  }
+  return calls;
+}
+
+/** 从可见正文剥掉 JSON 文本形态工具调用（含未闭合的截断残块与空代码围栏）。 */
+export function stripJsonToolCallMarkup(
+  content: string,
+  options?: TextualToolParseOptions,
+): string {
+  if (!content || !content.includes("{")) return content;
+  const aliases = buildToolAliasIndex(options);
+  const spans: Array<{ start: number; end: number }> = [];
+  let i = 0;
+  while (i < content.length) {
+    const start = content.indexOf("{", i);
+    if (start < 0) break;
+    const end = scanJsonObjectEnd(content, start);
+    if (end < 0) {
+      i = start + 1;
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content.slice(start, end));
+    } catch {
+      i = start + 1;
+      continue;
+    }
+    const found = collectJsonToolCallsFromObject(parsed, aliases, true);
+    if (found && found.length > 0) {
+      spans.push({ start, end });
+      i = end;
+    } else {
+      i = start + 1;
+    }
+  }
+  let out = content;
+  for (let k = spans.length - 1; k >= 0; k--) {
+    const s = spans[k]!;
+    out = out.slice(0, s.start) + out.slice(s.end);
+  }
+  if (spans.length > 0) {
+    // 被剥空的 ```json … ``` 围栏
+    out = out.replace(
+      /(^|\n)[ \t]*```[A-Za-z0-9_-]*[ \t]*\n(?:[ \t]*\n)*[ \t]*```[ \t]*(?=\n|$)/g,
+      "$1",
+    );
+    out = out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  // 流被截断的 JSON 残块：{"tool_calls":[… 未闭合 → 从残块起到末尾丢弃
+  out = out.replace(/\{\s*"tool_calls"\s*:\s*\[[\s\S]*$/, "").trimEnd();
+  // 裸调用残块（已知工具名 + 至少写了 name/arguments 键）
+  if (options?.knownToolNames) {
+    for (const raw of options.knownToolNames) {
+      const name = String(raw ?? "").trim();
+      if (!name) continue;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(
+        `\\{\\s*"name"\\s*:\\s*"${escaped}"\\s*,[\\s\\S]*$`,
+        "i",
+      );
+      if (re.test(out)) {
+        out = out.replace(re, "").trimEnd();
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** 流式 JSON 工具调用守卫：遇到疑似工具调用的 JSON 对象先扣住，确认即整块丢弃，证伪原样放行。 */
+export function createStreamJsonToolCallSanitizer(
+  options: TextualToolParseOptions = {},
+) {
+  const aliases = buildToolAliasIndex(options);
+  const HOLD_LIMIT = 16 * 1024;
+  let buf = "";
+
+  const classifyStart = (probe: string): "hold" | "reject" => {
+    if (!probe) return "hold";
+    if (probe[0] !== '"') return "reject";
+    const close = probe.indexOf('"', 1);
+    const keys = ["tool_calls", "name", "function", "tool_call"];
+    if (close < 0) {
+      const partial = probe.slice(1).toLowerCase();
+      return keys.some((k) => k.startsWith(partial)) ? "hold" : "reject";
+    }
+    const key = probe.slice(1, close).toLowerCase();
+    return keys.includes(key) ? "hold" : "reject";
+  };
+
+  const drain = (final: boolean): string => {
+    let out = "";
+    while (buf.length > 0) {
+      const start = buf.indexOf("{");
+      if (start < 0) {
+        out += buf;
+        buf = "";
+        break;
+      }
+      if (start > 0) {
+        out += buf.slice(0, start);
+        buf = buf.slice(start);
+        continue;
+      }
+      const probe = buf.slice(1).trimStart();
+      const verdict = classifyStart(probe);
+      if (verdict === "reject") {
+        out += "{";
+        buf = buf.slice(1);
+        continue;
+      }
+      const end = scanJsonObjectEnd(buf, 0);
+      if (end < 0) {
+        if (final) {
+          // 截断的疑似工具调用 JSON：整段丢弃（残缺 JSON 不透出）
+          buf = "";
+          break;
+        }
+        if (buf.length > HOLD_LIMIT) {
+          out += buf.slice(0, 1);
+          buf = buf.slice(1);
+          continue;
+        }
+        break;
+      }
+      const candidate = buf.slice(0, end);
+      let parsed: unknown;
+      let ok = true;
+      try {
+        parsed = JSON.parse(candidate);
+      } catch {
+        ok = false;
+      }
+      const found = ok ? collectJsonToolCallsFromObject(parsed, aliases, true) : null;
+      if (found && found.length > 0) {
+        // 工具调用 JSON：整块吞掉（提取仍从 rawContent 做）
+        buf = buf.slice(end);
+        continue;
+      }
+      out += candidate;
+      buf = buf.slice(end);
+    }
+    return out;
+  };
+
+  return {
+    feed(delta: string): string {
+      if (!delta) return "";
+      buf += delta;
+      return drain(false);
+    },
+    flush(): string {
+      return drain(true);
+    },
+  };
 }
 
 /* -- 结构启发式兜底（未注册格式的最后一道网） -- */
@@ -762,6 +1103,7 @@ export function extractAllTextualToolCalls(
     ...extractTextualToolCalls(content),
     ...extractBracketToolCalls(content, options),
     ...extractHeuristicToolCalls(content),
+    ...extractJsonToolCalls(content, options),
   ];
   if (merged.length <= 1) return merged;
   const seen = new Set<string>();
@@ -861,6 +1203,11 @@ export async function consumeNormalizedStream(
   const bracketSanitizer = createStreamBracketToolCallSanitizer({
     knownToolNames: options.knownToolNames,
   });
+  // JSON 文本形态伪工具调用（{"tool_calls":…}/{"name":…,"arguments":…}）的跨 chunk 守卫：
+  // BYOK 模型在 API 不支持/网关降级 function calling 时常把调用写成 JSON 正文。
+  const jsonToolSanitizer = createStreamJsonToolCallSanitizer({
+    knownToolNames: options.knownToolNames,
+  });
 
   const idleMs = resolveIdleTimeoutMs(options.idleTimeoutMs);
   const useIdleGuard = idleMs > 0;
@@ -910,7 +1257,8 @@ export async function consumeNormalizedStream(
         if (visibleDelta) {
           rawContent += visibleDelta;
           const dsmlDelta = dsmlSanitizer.feed(visibleDelta);
-          const emitDelta = dsmlDelta ? bracketSanitizer.feed(dsmlDelta) : "";
+          const bracketDelta = dsmlDelta ? bracketSanitizer.feed(dsmlDelta) : "";
+          const emitDelta = bracketDelta ? jsonToolSanitizer.feed(bracketDelta) : "";
           if (emitDelta) {
             content += emitDelta;
             options.onContentDelta?.(emitDelta);
@@ -962,7 +1310,8 @@ export async function consumeNormalizedStream(
   if (thinkTail) {
     rawContent += thinkTail;
     const thinkDsmlOut = dsmlSanitizer.feed(thinkTail);
-    const thinkTailOut = thinkDsmlOut ? bracketSanitizer.feed(thinkDsmlOut) : "";
+    const thinkBracketOut = thinkDsmlOut ? bracketSanitizer.feed(thinkDsmlOut) : "";
+    const thinkTailOut = thinkBracketOut ? jsonToolSanitizer.feed(thinkBracketOut) : "";
     if (thinkTailOut) {
       content += thinkTailOut;
       options.onContentDelta?.(thinkTailOut);
@@ -971,7 +1320,9 @@ export async function consumeNormalizedStream(
   const dsmlTail = dsmlSanitizer.flush();
   const fromDsmlTail = dsmlTail ? bracketSanitizer.feed(dsmlTail) : "";
   const bracketTail = bracketSanitizer.flush();
-  const tailOut = fromDsmlTail + bracketTail;
+  const preJsonTail = fromDsmlTail + bracketTail;
+  const jsonTail = preJsonTail ? jsonToolSanitizer.feed(preJsonTail) : "";
+  const tailOut = jsonTail + jsonToolSanitizer.flush();
   if (tailOut) {
     content += tailOut;
     options.onContentDelta?.(tailOut);
@@ -1334,6 +1685,7 @@ function isBracketLineInProgress(buf: string, aliases: ToolAliasIndex): boolean 
   if (closeIdx >= 0) {
     const raw = parseRawBracketHeaderLine(t);
     if (!raw) return false;
+    if (isDisplayProtocolMarkerName(raw.name)) return false;
     if (isToolishBracketName(raw.name, aliases)) return true;
     if (looksLikeBracketPayloadStart(raw.rest)) return true;
     return !raw.rest.trim();
@@ -1347,6 +1699,7 @@ function isBracketProtocolResidueTail(tail: string, aliases: ToolAliasIndex): bo
   if (!t || (t[0] !== "[" && t[0] !== "【")) return false;
   const raw = parseRawBracketHeaderLine(t);
   if (raw) {
+    if (isDisplayProtocolMarkerName(raw.name)) return false;
     if (isToolishBracketName(raw.name, aliases)) return true;
     return looksLikeBracketPayloadStart(raw.rest);
   }
@@ -1384,6 +1737,10 @@ export function createStreamBracketToolCallSanitizer(
       const raw = parseRawBracketHeaderLine(line);
       if (raw) {
         const restTrim = raw.rest.trim();
+        // 展示协议标记直通（由展示层 guard/信封处理）——绝不能当工具块吞掉
+        if (isDisplayProtocolMarkerName(raw.name)) {
+          return line + eol;
+        }
         if (isToolishBracketName(raw.name, aliases)) {
           state = restTrim ? "inBlock" : "afterHeader";
           return "";
@@ -1667,7 +2024,10 @@ export function stripDsmlToolCallMarkup(
     /<\s*\/?\s*(?:minimax\s*:\s*)?(?:tool_call|invoke|parameter)\b/i.test(content);
   // 未注册格式：结构启发式探测（词根标签 + name 属性/JSON 载荷定性）
   const hasHeuristicMarkup = HEURISTIC_STRIP_PROBE_RE.test(content);
-  if (!hasDsml && !hasTextualMarkup && !hasHeuristicMarkup) return content;
+  if (!hasDsml && !hasTextualMarkup && !hasHeuristicMarkup) {
+    // 只剩 JSON 文本形态工具调用（BYOK 不支持 function calling 的常见退路）
+    return stripJsonToolCallMarkup(content, options);
+  }
   let cleaned = content;
 
   const dsmlToolCallsBlock = new RegExp(
@@ -1803,6 +2163,10 @@ export function stripDsmlToolCallMarkup(
     );
   }
 
+  // JSON 文本形态工具调用（放在 XML/启发式剥离之后：先删 JSON 会把外层
+  // <function_call>{...}</function_call> 变成空壳导致容器标签漏出）
+  cleaned = stripJsonToolCallMarkup(cleaned, options);
+
   // 合并多余空行/收尾空白
   cleaned = cleaned.replace(/\n{3,}/g, "\n\n").replace(/[ \t]+\n/g, "\n").trim();
   return cleaned;
@@ -1845,7 +2209,9 @@ export function sanitizeAssistantVisibleText(
   options?: TextualToolParseOptions,
 ): string {
   if (!content) return content;
-  return stripDsmlToolCallMarkup(content, options);
+  // 工具调用类标记（DSML/XML/方括号伪调用/裸 JSON）与模型自造协议标签
+  // （[REMEDY] 这类无白名单的方括号大写标签）一起在统一出口清除。
+  return stripUnknownProtocolTags(stripDsmlToolCallMarkup(content, options));
 }
 
 /**
@@ -1857,12 +2223,21 @@ export function detectToolProtocolResidue(
   options?: TextualToolParseOptions,
 ): boolean {
   if (!content) return false;
+  // 模型自造的方括号协议标签（如 [REMEDY]）同样属于应拦截的协议残渣
+  if (stripUnknownProtocolTags(content) !== content) return true;
   if (/DSML/i.test(content)) return true;
   if (/<\s*\/?\s*(?:[A-Za-z][\w.-]*\s*:\s*)?(?:tool_call|invoke|parameter|function_call)\b/i.test(content)) {
     return true;
   }
   if (
-    /["']?name["']?\s*:\s*["'][^"']+["']\s*,\s*["']?(?:arguments|parameters)["']?\s*:/.test(
+    /\{\s*"tool_calls"\s*:\s*\[/.test(content) ||
+    /\{\s*"tool_call"\s*:\s*\{/.test(content) ||
+    /\{\s*"function"\s*:\s*\{\s*"name"\s*:/.test(content)
+  ) {
+    return true;
+  }
+  if (
+    /["']?name["']?\s*:\s*["'][^"']+["']\s*,\s*["']?(?:arguments|parameters|input)["']?\s*:/.test(
       content,
     )
   ) {
@@ -1874,6 +2249,7 @@ export function detectToolProtocolResidue(
     for (let i = 0; i < lines.length; i++) {
       const raw = parseRawBracketHeaderLine(lines[i] ?? "");
       if (!raw) continue;
+      if (isDisplayProtocolMarkerName(raw.name)) continue;
       if (isToolishBracketName(raw.name, aliases)) return true;
       if (looksLikeBracketPayloadStart(raw.rest)) return true;
       if (

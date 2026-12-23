@@ -264,6 +264,22 @@ class MobileChatController extends ChangeNotifier {
   final Map<String, Future<int>> _serverHistoryInflight =
       <String, Future<int>>{};
 
+  /// 上滑加载更早（2026-12-21 两向同步模型）：每线程一份键值游标 + 是否还有更早。
+  ///
+  /// 首屏只取最近 [historyFirstPageLimit] 条（本地有缓存则直接以缓存为准，
+  /// 只补前进增量），更早的历史由用户上滑逐页翻（[loadOlderHistory]）——
+  /// 这是主流 IM 的做法，也避免了「登录即把整段历史拉回」的流量与内存尖峰。
+  final Map<String, HistoryOlderCursor?> _olderCursor =
+      <String, HistoryOlderCursor?>{};
+  final Map<String, bool> _hasMoreOlder = <String, bool>{};
+  final Map<String, bool> _olderLoading = <String, bool>{};
+
+  /// 界面是否正在加载更早的消息（弹顶部加载指示）。
+  bool get isLoadingOlderHistory => _olderLoading[_activeSessionKey] == true;
+
+  /// 服务端是否还有更早的历史（false = 已经翻到头，上滑不再请求）。
+  bool get hasMoreOlderHistory => _hasMoreOlder[_activeSessionKey] == true;
+
   _ServerHistorySync _syncStateFor(String key) =>
       _serverHistorySync.putIfAbsent(key, _ServerHistorySync.new);
 
@@ -274,14 +290,13 @@ class MobileChatController extends ChangeNotifier {
   String _walSeqCursorPrefKeyFor(String key) =>
       historySeqCursorPrefKey(ApiConfig.effectiveActorId, key);
 
+  /// 更早一页的键值游标在本地 store 的键（按 actor + 线程隔离）。
+  String _olderCursorPrefKeyFor(String key) =>
+      historyOldestCursorPrefKey(ApiConfig.effectiveActorId, key);
+
   /// 本机已应用过的「清空历史」时间点（按 actor 隔离）。
   String get _walClearedAtPrefKey =>
       historyClearedAtPrefKey(ApiConfig.effectiveActorId);
-
-  /// 一次性本地历史自愈版本（2026-12-20）：新版本首次启动把主会话游标清零
-  /// 走一次全量对账，让服务端已撤回的旧垫话泡/本地存量重复按权威历史清掉。
-  static const String _historyHealVersionPrefKey = "chat_history_heal_version";
-  static const int _historyHealVersion = 2;
 
   /// 本地历史是否已加载完（2026-11-24「每次进 App 同一张卡重复弹」根修）。
   ///
@@ -1396,6 +1411,9 @@ class MobileChatController extends ChangeNotifier {
   /// 采集口径（2026-11-12：桌面端此前完全没有预热，冷启动历史照片全靠现下）。
   void _warmHistoryMedia(List<ChatMessage> msgs) {
     warmChatHistoryMedia(msgs);
+    // 语音条单独预热（2026-12-21）：图片走 LRU 派生缓存，语音要落永久归档，
+    // 两条通道不同，不能混在一个采集函数里。
+    warmHistoryVoiceMedia(msgs);
   }
 
   /// 卡片就地更新（card.update）——把服务端回传的新卡写回**同一条消息**。
@@ -1668,34 +1686,39 @@ class MobileChatController extends ChangeNotifier {
       // 清数据）才全量。序号由服务端在落库时分配、严格递增，所以增量不依赖
       // 内容时间戳，也不需要重叠窗口；重复仍由合并层按 messageId/原文去重。
       // 一次性历史自愈重拉（2026-12-20）：旧版 App 可能已把游标推过被清理
-      // 轮次的 updatedSeq，增量永远拉不到那轮，服务端撤回的垫话/本地重复就
-      // 清不掉。新版本首次启动把主会话游标清零走一次冷启动全量对账。
-      if (isMain) {
-        final int healedVersion = readHistorySeqCursor(
-                await _store.getPreference(_historyHealVersionPrefKey)) ??
-            0;
-        if (healedVersion < _historyHealVersion) {
-          await _store.savePreference(cursorPrefKey, 0);
-          await _store.savePreference(
-              _historyHealVersionPrefKey, _historyHealVersion);
-        }
-      }
       int? afterSeq =
           readHistorySeqCursor(await _store.getPreference(cursorPrefKey));
-      final bool coldStart = afterSeq == null;
+      // 两向同步模型（2026-12-21，对齐主流 IM）：首屏只取最近一页，更早的
+      // 历史由用户上滑逐页翻（[loadOlderHistory]）。本地已有缓存 + 键值游标时
+      // 直接用缓存秒开、只补前进增量；本地空（换设备/重装）或还没有游标
+      // （从单向下拉的旧版本升级）才补一次首屏。
+      final HistoryOlderCursor? storedOlderCursor = HistoryOlderCursor.decode(
+          await _store.getPreference(_olderCursorPrefKeyFor(key)));
+      final int localCount =
+          (_sessionMessages[key] ?? const <ChatMessage>[]).length;
+      final bool needFirstPage = localCount == 0 || storedOlderCursor == null;
+      _olderCursor[key] = storedOlderCursor;
+      final Object? storedHasMore =
+          await _store.getPreference(_olderHasMorePrefKeyFor(key));
+      _hasMoreOlder[key] = storedOlderCursor != null &&
+          (storedHasMore is int
+              ? storedHasMore != 0
+              : storedHasMore == true || storedHasMore == "1");
       final List<dynamic> raw = <dynamic>[];
       bool resynced = false;
-      bool sweptFromStart = false;
-      final int pageCap =
-          coldStart ? historyColdStartSweepMaxPages : historySyncMaxPages;
+      bool firstPageDone = !needFirstPage;
+      // 首屏 1 页 + 前进增量最多 historySyncMaxPages 页（追平新消息）。
+      final int pageCap = historySyncMaxPages + 1;
       for (int page = 0; page < pageCap; page++) {
+        final bool tailPage = !firstPageDone;
         final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
             .replace(queryParameters: <String, String>{
           "userId": ApiConfig.effectiveActorId,
-          "limit": "200",
+          "limit":
+              "${tailPage ? historyFirstPageLimit : historyForwardPageLimit}",
           if (!isMain) "sessionId": key,
           "full": "1",
-          if (afterSeq != null) "afterSeq": "$afterSeq",
+          if (!tailPage && afterSeq != null) "afterSeq": "$afterSeq",
         });
         final http.Response res = await NbHttp.get(uri,
                 headers: AccessCredentialStore.instance.authHeaders)
@@ -1756,14 +1779,15 @@ class MobileChatController extends ChangeNotifier {
         raw.addAll(body["messages"] as List<dynamic>? ?? const <dynamic>[]);
 
         final HistorySyncEnvelope env = parseHistorySyncEnvelope(body);
-        // 服务端历史被重置（本机游标越过服务端最新序号）：作废游标，全量重拉一次。
+        // 服务端历史被重置（本机游标越过服务端最新序号）：作废游标，重新取首屏。
         if (env.resync && !resynced) {
           resynced = true;
           afterSeq = null;
           raw.clear();
+          firstPageDone = false;
           await _store.savePreference(cursorPrefKey, 0);
           // 遥测（2026-12-13 P1）：游标与服务端序号出现缺口（服务端重置/换号/
-          // 数据迁移），全量 resync 自愈。常态化非零说明游标生命周期有问题。
+          // 数据迁移），首屏重拉自愈。常态化非零说明游标生命周期有问题。
           ClientEventTelemetry.track(
             "history_cursor_gap_resync",
             props: <String, Object>{"kind": isMain ? "main" : "thread"},
@@ -1772,25 +1796,83 @@ class MobileChatController extends ChangeNotifier {
         }
         // 删除 / 清空标记：别的设备删掉的轮次，本机一并移除。
         await _applyServerHistoryMarks(key, env);
-        // 推进游标：只前进不回退，且只推进到「整轮都已回传」的序号。
         final int? nextAfterSeq = env.nextAfterSeq;
+        if (tailPage) {
+          // 旧服务端兼容（灰度期，2026-12-21）：响应里没有 hasMoreOlder 说明
+          // 服务端还没上分页能力，此时只回最近一页会让换设备/清数据后「只剩
+          // 最近 30 条」。用一次「从头窗口」兜底把历史补齐；新服务端不会走这里。
+          if (!body.containsKey("hasMoreOlder")) {
+            // 尾部页的窗口与「从头窗口」必然重叠，但**不能**清掉尾部页：
+            // 存量超过兜底窗口上限（200×6）时，从头窗口覆盖不到最新的尾部。
+            // 按行身份键去重，既保住尾部又不重复。
+            final Set<String> legacySeen = <String>{
+              for (final dynamic row in raw)
+                if (row is Map<String, dynamic>) historyRowDedupeKey(row),
+            };
+            int legacyAfterSeq = 0;
+            for (int i = 0; i < historySyncMaxPages; i++) {
+              final Uri legacyUri =
+                  Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
+                      .replace(queryParameters: <String, String>{
+                "userId": ApiConfig.effectiveActorId,
+                "limit": "$historyForwardPageLimit",
+                if (!isMain) "sessionId": key,
+                "full": "1",
+                "afterSeq": "$legacyAfterSeq",
+              });
+              final http.Response legacyRes = await NbHttp.get(legacyUri,
+                      headers: AccessCredentialStore.instance.authHeaders)
+                  .timeout(const Duration(seconds: 15));
+              if (legacyRes.statusCode != 200) break;
+              final Map<String, dynamic> legacyBody =
+                  jsonDecode(legacyRes.body) as Map<String, dynamic>;
+              // 兜底请求也必须过身份 / 线程归属校验：这条路径不进主循环的
+              // 回执检查，漏掉就会把别的身份的窗口写进当前线程。
+              final String legacyActor =
+                  legacyBody["actorId"]?.toString() ?? "";
+              if (legacyActor.isNotEmpty && legacyActor != expectedActor) {
+                break;
+              }
+              final String legacySession =
+                  legacyBody["sessionId"]?.toString() ?? "";
+              if (!isMain && legacySession != key) break;
+              final List<dynamic> legacyRows =
+                  legacyBody["messages"] as List<dynamic>? ?? const <dynamic>[];
+              for (final dynamic legacyRow in legacyRows) {
+                if (legacyRow is! Map<String, dynamic>) continue;
+                if (!legacySeen.add(historyRowDedupeKey(legacyRow))) continue;
+                raw.add(legacyRow);
+              }
+              final HistorySyncEnvelope legacyEnv =
+                  parseHistorySyncEnvelope(legacyBody);
+              final int? legacyNext = legacyEnv.nextAfterSeq;
+              if (!legacyEnv.hasMore ||
+                  legacyNext == null ||
+                  legacyNext <= legacyAfterSeq) {
+                break;
+              }
+              legacyAfterSeq = legacyNext;
+            }
+          }
+          // 首屏（2026-12-21，对齐主流 IM）：只记「更早一页」的游标，之后由
+          // 用户上滑逐页翻。窗口尾序号仅作为前进增量的起点——更早的历史由
+          // 键值游标负责，不能用它宣称「窗口之前都已同步」。
+          await _persistOlderCursor(key, env);
+          firstPageDone = true;
+          if (nextAfterSeq != null && nextAfterSeq > (afterSeq ?? 0)) {
+            afterSeq = nextAfterSeq;
+            await _store.savePreference(cursorPrefKey, nextAfterSeq);
+          }
+          // 旧服务端不给序号：没有前进增量可做，首屏即完成。
+          if (afterSeq == null) break;
+          continue;
+        }
         if (nextAfterSeq != null && nextAfterSeq > (afterSeq ?? 0)) {
           afterSeq = nextAfterSeq;
           await _store.savePreference(cursorPrefKey, nextAfterSeq);
         }
         // 还有未同步的轮次：用新的游标接着拉，连续追平（中间不漏轮次）。
         if (env.hasMore && nextAfterSeq != null) continue;
-        // 冷启动追全量（2026-12-14）：第一页是「最近窗口 + 旧行」，再用
-        // afterSeq=0 从最早一轮向前扫到尾——最近 200 条之外的更早轮次
-        // （含随行照片 URL）也一并拉出，写入了就能全部拉出。
-        if (coldStart &&
-            !sweptFromStart &&
-            nextAfterSeq != null &&
-            raw.length >= 200) {
-          sweptFromStart = true;
-          afterSeq = 0;
-          continue;
-        }
         break;
       }
       // 载荷解析走共享纯函数（2026-11-13）：与桌面端 main.dart 同一份实现，
@@ -1860,6 +1942,112 @@ class MobileChatController extends ChangeNotifier {
       return 0;
     }
   }
+
+  /// 「更早一页」游标与「还有更早」的持久化键（按 actor + 线程隔离）。
+  String _olderHasMorePrefKeyFor(String key) =>
+      "chat_older_has_more:${ApiConfig.effectiveActorId}:$key";
+
+  /// 落盘「更早一页」的游标：重启后上滑沿用同一位置继续翻，不重下已翻过的页。
+  Future<void> _persistOlderCursor(String key, HistorySyncEnvelope env) async {
+    final HistoryOlderCursor? cursor = env.oldestCursor;
+    if (cursor != null) {
+      _olderCursor[key] = cursor;
+      await _store.savePreference(_olderCursorPrefKeyFor(key), cursor.encode());
+    }
+    _hasMoreOlder[key] = env.hasMoreOlder;
+    await _store.savePreference(
+        _olderHasMorePrefKeyFor(key), env.hasMoreOlder ? 1 : 0);
+  }
+
+  /// 上滑加载更早一页（2026-12-21，对齐主流 IM 的历史分页）。
+  ///
+  /// - 每次固定 [historyOlderPageLimit] 条（服务端按整轮截，可能略多几条）；
+  /// - 游标是键值（order/seq/index），翻页期间不断有新消息落库也不会错位；
+  /// - 翻到头（hasMoreOlder=false）后置位，之后不再发请求；
+  /// - 与首屏/增量共用 [_mergeServerTurnsFor]：按 messageId 幂等去重，
+  ///   重复页只补缺、不产生双份；旧服务端不认 before* 时直接收敛为「没有了」。
+  Future<int> loadOlderHistory({String? threadKey}) async {
+    final String key = (threadKey ?? _activeSessionKey).trim();
+    if (key.isEmpty) return 0;
+    if (_olderLoading[key] == true) return 0;
+    if (_hasMoreOlder[key] != true) return 0;
+    final HistoryOlderCursor? cursor = _olderCursor[key];
+    if (cursor == null) return 0;
+    _olderLoading[key] = true;
+    notifyListeners();
+    int mergedTotal = 0;
+    try {
+      await AccessCredentialStore.instance.ensureLoaded();
+      final bool isMain = key == _mainSessionKey;
+      // 整页都已在本地时继续往前翻（升级前已缓存全量历史的老用户）：否则
+      // 用户滑到本地缓存尽头会「看不到任何变化」，以为历史断在这里。
+      for (int guard = 0; guard < _olderSkipCachedMaxPages; guard++) {
+        final HistoryOlderCursor? cursor = _olderCursor[key];
+        if (cursor == null || _hasMoreOlder[key] != true) break;
+        final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/chat-data/history")
+            .replace(queryParameters: <String, String>{
+          "userId": ApiConfig.effectiveActorId,
+          "limit": "$historyOlderPageLimit",
+          if (!isMain) "sessionId": key,
+          "full": "1",
+          ...cursor.toQuery(),
+        });
+        final http.Response res = await NbHttp.get(uri,
+                headers: AccessCredentialStore.instance.authHeaders)
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode != 200) break;
+        final Map<String, dynamic> body =
+            jsonDecode(res.body) as Map<String, dynamic>;
+        // 身份 / 线程归属回执校验（与首屏同一套，防止翻页翻到别人的线程）：
+        // 身份不一致或线程不匹配时丢弃本页，不写进本地库。
+        final String expectedActor =
+            AccessCredentialStore.instance.hasCredentials &&
+                    (AccessCredentialStore.instance.userId?.isNotEmpty ?? false)
+                ? AccessCredentialStore.instance.userId!
+                : ApiConfig.effectiveActorId;
+        final String echoedActor = body["actorId"]?.toString() ?? "";
+        if (echoedActor.isNotEmpty && echoedActor != expectedActor) break;
+        final String returnedSessionId = body["sessionId"]?.toString() ?? "";
+        if (!isMain && returnedSessionId != key) break;
+        final List<dynamic> raw =
+            body["messages"] as List<dynamic>? ?? const <dynamic>[];
+        final HistorySyncEnvelope env = parseHistorySyncEnvelope(body);
+        final ParsedServerHistory parsed =
+            parseServerHistoryMessages(raw: raw, sessionKey: key);
+        final Set<String> bubbleBackfillIds = <String>{
+          for (int i = 0; i < parsed.messages.length; i++)
+            if (parsed.fromBubbles[i]) parsed.messages[i].messageId,
+        };
+        final int merged = _mergeServerTurnsFor(
+          key,
+          parsed.messages,
+          bubbleBackfillIds: bubbleBackfillIds,
+          turnIndexOf: parsed.turnIndexOf,
+        );
+        // 服务端说没有了就置位；旧服务端不回 hasMoreOlder 时也收敛（否则上滑
+        // 会无限重试同一页）。游标不动 → 下次调用直接返回 0。
+        await _persistOlderCursor(key, env);
+        mergedTotal += merged;
+        if (merged > 0) {
+          // 「优先本地为主」（2026-12-21）：翻出来的更早历史要就地归档其
+          // 图片/语音。服务端窗口只有 30 天，翻到过却没落本地的媒体，
+          // 窗口一过就永久没有副本了。预热幂等，已归档的直接跳过。
+          _warmHistoryMedia(parsed.messages);
+          break;
+        }
+      }
+      return mergedTotal;
+    } catch (e) {
+      debugPrint("[MobileChatController] 加载更早历史失败: $e");
+      return mergedTotal;
+    } finally {
+      _olderLoading[key] = false;
+      notifyListeners();
+    }
+  }
+
+  /// 「整页都已在本地」时一次调用最多往前跳过几页（防止循环拉爆）。
+  static const int _olderSkipCachedMaxPages = 8;
 
   /// 同步失败退避重试（2026-12-13 根修）：2s / 4s / 8s 三次，封顶后交给
   /// 既有触发面（回前台 / WS 重连补偿 / 点通知对账）。成功后计数清零。
@@ -3436,6 +3624,7 @@ class MobileChatController extends ChangeNotifier {
       order: prev.order,
       streaming: true,
       pendingMediaCards: prev.pendingMediaCards,
+      pendingStructuredCards: prev.pendingStructuredCards,
     );
     t.processing = true;
     if (threadKey == _activeSessionKey) {
@@ -4715,7 +4904,8 @@ class MobileChatController extends ChangeNotifier {
       if (pIdx >= 0) {
         final ChatMessage p = list[pIdx];
         final bool hasVisibleContent = p.text.trim().isNotEmpty ||
-            (p.pendingMediaCards?.isNotEmpty ?? false);
+            (p.pendingMediaCards?.isNotEmpty ?? false) ||
+            (p.pendingStructuredCards?.isNotEmpty ?? false);
         final bool backdated = msg.order == null &&
             msg.timestamp.isBefore(p.timestamp);
         if (p.streaming && !hasVisibleContent && !backdated) {
@@ -4799,8 +4989,9 @@ class MobileChatController extends ChangeNotifier {
           : prev.timestamp,
       order: updatedOrder,
       streaming: true,
-      // 保留已挂上的「边说边出图」临时照片，避免后续 chunk 覆盖丢失。
+      // 保留已挂上的「边说边出图」临时照片 / 流式推来的结构化卡，避免后续 chunk 覆盖丢失。
       pendingMediaCards: prev.pendingMediaCards,
+      pendingStructuredCards: prev.pendingStructuredCards,
     );
     if (updatedOrder != (prev.order ?? prev.timestamp.millisecondsSinceEpoch)) {
       list.removeAt(idx);
@@ -5113,6 +5304,7 @@ class MobileChatController extends ChangeNotifier {
         replyBlocks:
             m.replyBlocks ?? att["replyBlocks"] as List<Map<String, dynamic>>?,
         pendingMediaCards: m.pendingMediaCards,
+        pendingStructuredCards: m.pendingStructuredCards,
       );
       changed = true;
     }
@@ -5125,11 +5317,21 @@ class MobileChatController extends ChangeNotifier {
   void _handleMediaReady(Map<String, dynamic> payload, String threadKey) {
     final List<dynamic>? rawCards = payload["cards"] as List<dynamic>?;
     if (rawCards == null || rawCards.isEmpty) return;
-    final List<Map<String, dynamic>> cards =
+    final List<Map<String, dynamic>> all =
         rawCards.whereType<Map<String, dynamic>>().toList(growable: false);
-    if (cards.isEmpty) return;
-    // 边说边出图：卡片渲染前即预热缩略图（2026-12-13），让照片在卡片里秒出。
-    warmIncomingMediaCards(cards);
+    if (all.isEmpty) return;
+    // 结构化卡（type:"card"）：工具一返回即推的结果卡（购物比价候选卡等），
+    // 挂到流式消息的 pendingStructuredCards 上，由手机端「气泡外独立卡」
+    // 路径实时渲染；done 信封定稿后由最终消息接管、此字段清空。
+    final List<Map<String, dynamic>> structuredCards = all
+        .where((Map<String, dynamic> c) => c["type"]?.toString() == "card")
+        .map((Map<String, dynamic> c) => Map<String, dynamic>.from(c))
+        .toList(growable: false);
+    // 媒体照片（边说边出图）：卡片渲染前即预热缩略图（2026-12-13），秒出。
+    final List<Map<String, dynamic>> mediaCards = all
+        .where((Map<String, dynamic> c) => c["type"]?.toString() != "card")
+        .toList(growable: false);
+    if (mediaCards.isNotEmpty) warmIncomingMediaCards(mediaCards);
     final _ThreadTurnState t = _turnOf(threadKey);
     final List<ChatMessage> list = _sessionMessages.putIfAbsent(
       threadKey,
@@ -5137,43 +5339,50 @@ class MobileChatController extends ChangeNotifier {
     );
     // 真·分绿泡：分泡轮次媒体照片挂到当前流式泡上（media_ready 的 messageId
     // 由服务端指向当前末泡 id；流式泡缺失时回落基础 id 开占位消息）
+    int idx = -1;
     if (t.streamingMessageId != null && _isBubbleId(t.streamingMessageId!)) {
-      final int bIdx = list.indexWhere(
-        (m) => m.messageId == t.streamingMessageId,
-      );
-      if (bIdx >= 0) {
-        final ChatMessage prev = list[bIdx];
-        list[bIdx] = ChatMessage(
-          messageId: prev.messageId,
-          sessionId: prev.sessionId,
-          role: prev.role,
-          text: prev.text,
-          timestamp: prev.timestamp,
-          order: prev.order,
-          streaming: prev.streaming,
-          pendingMediaCards: cards,
-        );
-        if (threadKey == _activeSessionKey) notifyListeners();
-        return;
-      }
+      idx = list.indexWhere((m) => m.messageId == t.streamingMessageId);
     }
-    _openStreamingMessage(payload, threadKey);
-    final int idx = list.indexWhere(
-      (m) => m.messageId == t.streamingMessageId,
-    );
+    if (idx < 0) {
+      _openStreamingMessage(payload, threadKey);
+      idx = list.indexWhere((m) => m.messageId == t.streamingMessageId);
+    }
     if (idx < 0) return;
     final ChatMessage prev = list[idx];
-    list[idx] = ChatMessage(
-      messageId: prev.messageId,
-      sessionId: prev.sessionId,
-      role: prev.role,
-      text: prev.text,
-      timestamp: prev.timestamp,
-      order: prev.order,
-      streaming: true,
-      pendingMediaCards: cards,
+    list[idx] = prev.copyWith(
+      pendingMediaCards: mediaCards.isEmpty
+          ? prev.pendingMediaCards
+          : <Map<String, dynamic>>[
+              ...?prev.pendingMediaCards,
+              ...mediaCards,
+            ],
+      pendingStructuredCards: structuredCards.isEmpty
+          ? prev.pendingStructuredCards
+          : _mergePendingStructuredCards(
+              prev.pendingStructuredCards,
+              structuredCards,
+            ),
     );
     if (threadKey == _activeSessionKey) notifyListeners();
+  }
+
+  /// 合并流式推来的结构化卡（按 cardId 去重，缺 cardId 时按卡型+标题）。
+  List<Map<String, dynamic>> _mergePendingStructuredCards(
+    List<Map<String, dynamic>>? prev,
+    List<Map<String, dynamic>> incoming,
+  ) {
+    final List<Map<String, dynamic>> out = <Map<String, dynamic>>[...?prev];
+    String keyOf(Map<String, dynamic> c) {
+      final String id = (c["cardId"] ?? "").toString();
+      if (id.isNotEmpty) return id;
+      return "${c["cardType"] ?? ""}|${c["title"] ?? ""}";
+    }
+
+    final Set<String> seen = out.map(keyOf).toSet();
+    for (final Map<String, dynamic> c in incoming) {
+      if (seen.add(keyOf(c))) out.add(c);
+    }
+    return out;
   }
 
   /// 从 `chat.assistant_done` 载荷解析结构化媒体卡片/交错渲染块。
@@ -5693,6 +5902,7 @@ class MobileChatController extends ChangeNotifier {
               : prev.envelopeBlocks,
           followUpPrompts: isLast ? followUps : null,
           pendingMediaCards: isLast ? null : prev.pendingMediaCards,
+          pendingStructuredCards: isLast ? null : prev.pendingStructuredCards,
           notifyActions: isLast
               ? (_proactiveActionsOf(payload) ?? prev.notifyActions)
               : prev.notifyActions,

@@ -64,11 +64,21 @@ class UserSettingsStore {
   Timer? _pushTimer;
   String? _pushActor;
 
+  /// 仅单测：注入内存后端（绕过 [_isTestEnv] 空实现与磁盘 IO），用于覆盖
+  /// 「保存 → 重建页面（模拟重启）→ 读回」的端到端持久化链路。
+  @visibleForTesting
+  static Map<String, Map<String, dynamic>>? debugMemoryStore;
+
   // —— 读 —— //
 
   /// 读一个设置项。无值返回 null；返回副本，调用方改它不影响缓存。
   Future<Map<String, dynamic>?> read(String key, {String? actorId}) async {
     final String actor = actorId ?? ApiConfig.effectiveActorId;
+    final Map<String, Map<String, dynamic>>? mem = debugMemoryStore;
+    if (mem != null) {
+      final Object? v = mem[actor]?[key];
+      return v is Map<String, dynamic> ? Map<String, dynamic>.of(v) : null;
+    }
     final Map<String, dynamic>? all = await _loadActor(actor);
     if (all == null) return null;
     final Object? v = all[key];
@@ -84,7 +94,16 @@ class UserSettingsStore {
     String? actorId,
   }) async {
     final String actor = actorId ?? ApiConfig.effectiveActorId;
-    final Map<String, dynamic>? all = await _loadActor(actor);
+    final Map<String, Map<String, dynamic>>? mem = debugMemoryStore;
+    if (mem != null) {
+      (mem[actor] ??= <String, dynamic>{})[key] =
+          Map<String, dynamic>.of(value);
+      return;
+    }
+    Map<String, dynamic>? all = await _loadActor(actor);
+    // 读盘超时（冷启动磁盘忙）时无缓存可写：再给一次机会，避免「拖完布局
+    // 没保存上，下次启动又回默认」。两次都失败才放弃（下次写会再自愈）。
+    all ??= await _loadActor(actor);
     if (all == null) return;
     all[key] = Map<String, dynamic>.of(value);
     unawaited(_persist(actor));
@@ -171,7 +190,30 @@ class UserSettingsStore {
     }
   }
 
+  /// 同一 actor 的落盘串行化：连续拖拽会连发多次 [_persist]，并发写同一个
+  /// `.tmp` 再 rename 会互相踩（rename 失败/旧快照后落盘），表现为「拖完
+  /// 立刻重启，布局回到上一次甚至默认」。落盘中又来新写入 → 本轮结束后
+  /// 再补写一轮（读最新内存态）。
+  final Set<String> _persisting = <String>{};
+  final Set<String> _persistDirty = <String>{};
+
   Future<void> _persist(String actor) async {
+    if (_persisting.contains(actor)) {
+      _persistDirty.add(actor);
+      return;
+    }
+    _persisting.add(actor);
+    try {
+      do {
+        _persistDirty.remove(actor);
+        await _writeSnapshot(actor);
+      } while (_persistDirty.remove(actor));
+    } finally {
+      _persisting.remove(actor);
+    }
+  }
+
+  Future<void> _writeSnapshot(String actor) async {
     try {
       final Map<String, dynamic>? all = _mem[actor];
       if (all == null) return;
@@ -213,6 +255,7 @@ class UserSettingsStore {
     };
     _pendingPushKeys.clear();
     if (payload.isEmpty) return;
+    bool ok = false;
     try {
       final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/user-settings");
       final http.Response res = await NbHttp.put(
@@ -220,11 +263,18 @@ class UserSettingsStore {
         headers: const <String, String>{"content-type": "application/json"},
         body: jsonEncode(<String, dynamic>{"userId": actor, "settings": payload}),
       ).timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200) {
+      ok = res.statusCode == 200;
+      if (!ok) {
         debugPrint("[UserSettings] 推送设置失败: ${res.statusCode}");
       }
     } catch (e) {
       debugPrint("[UserSettings] 推送设置异常(静默): $e");
+    }
+    // 推送失败（离线/超时）：把 key 放回待推队列，下次写设置或 flushPush 时
+    // 再推——否则云侧永远停留在旧布局，重装/换机恢复出来的就是旧顺序。
+    if (!ok) {
+      _pendingPushKeys.addAll(payload.keys);
+      _pushActor = actor;
     }
   }
 

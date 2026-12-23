@@ -411,7 +411,7 @@ export class AgenticMemoryIngestService {
         if (factFields.length >= 4) break;
       }
       try {
-        assertMemoryWriter("mem0", "AgenticMemoryIngestService");
+        assertMemoryWriter("memory_index", "AgenticMemoryIngestService");
         const addResult = (await this.memory.add([{ role: "user", content: trimmed }], {
           userId: actorId,
           metadata: {
@@ -551,7 +551,7 @@ export class AgenticMemoryIngestService {
     });
     const sourceRole = record.sourceRole;
     if (peekMemorySuppressionStore()?.isBeforeActorClear(actorId, record.createdAt)) return [];
-    assertMemoryWriter("mem0", "AgenticMemoryIngestService");
+    assertMemoryWriter("memory_index", "AgenticMemoryIngestService");
     const addResult = (await this.memory.add(
       [{ role: sourceRole === "assistant" ? "assistant" : "user", content: trimmed }],
       {

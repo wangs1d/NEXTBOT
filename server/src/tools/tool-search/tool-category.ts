@@ -53,9 +53,10 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
   },
   {
     name: "media",
-    summary: "找图/找视频/壁纸/摄像头画面",
+    summary: "找图/找视频/壁纸/摄像头画面/图库图片处理",
     prefixes: ["photo"],
-    secondaryTools: ["web_search"],
+    // picture：图片图库专家入口（2026-12-23 全量收编，picture.* 全族的常驻复合槽）
+    secondaryTools: ["web_search", "picture"],
   },
   {
     name: "calendar",
@@ -94,9 +95,11 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
   },
   {
     name: "shopping",
-    summary: "购物推荐/比价/订单状态",
+    summary: "购物推荐/比价/降价监控/搜商品/两阶段下单/查单物流/取消/支付状态",
     prefixes: ["shopping."],
-    secondaryTools: ["order.status"],
+    // shopping：购物复合入口（2026-12-23，无点号）——同 travel/bluetooth/home，
+    // 前缀派生归不到域，必须显式挂，否则 tool_discover({domain:"shopping"}) 拉不到它。
+    secondaryTools: ["order.status", "shopping"],
   },
   {
     name: "wechat",
@@ -148,10 +151,52 @@ export const DOMAIN_REGISTRY: DomainDef[] = [
     secondaryTools: ["flyai", "travel"],
   },
   {
+    name: "bluetooth",
+    summary:
+      "蓝牙设备（复合入口：扫描附近蓝牙/已配对设备、BLE GATT 读写通知、经典蓝牙配对、" +
+      "RFCOMM/SPP 串口收发、设备别名与预设指令）",
+    prefixes: ["bluetooth."],
+    // bluetooth：蓝牙复合工具（2026-12-22，无点号）——同 travel，前缀派生归不到域，
+    // 必须显式挂，否则 tool_discover({domain:"bluetooth"}) 与域卡拉不到它。
+    secondaryTools: ["bluetooth"],
+  },
+  {
+    name: "home",
+    summary:
+      "智能家居（复合入口，经 Home Assistant 适配层：查连接/配置、房间、设备实体、状态查询、" +
+      "控制灯/空调/插座/窗帘/扫地机/风扇/门锁/热水器/媒体播放器等、场景列表与执行）",
+    prefixes: ["home."],
+    // home：智能家居复合工具（2026-12-22，无点号）——同 travel/bluetooth，前缀派生归不到域，
+    // 必须显式挂，否则 tool_discover({domain:"home"}) 与域卡拉不到它。
+    secondaryTools: ["home"],
+  },
+  {
     name: "code",
-    summary: "代码沙箱（运行/读写文件，生产环境可见）",
+    summary: "代码沙箱与共用浏览器执行（运行/读写文件、用户可见浏览器代操作）",
     prefixes: ["code."],
-    secondaryTools: [],
+    // code：代码与浏览器执行专家入口（2026-12-23 全量收编：code.* + shared_browser.*）
+    secondaryTools: ["code"],
+  },
+  {
+    name: "memory",
+    summary: "记忆与自我内核（记忆回溯/遗忘、行为时间线、技能管理、认知与身体状态）",
+    prefixes: ["memory.", "skill.", "brain.", "body."],
+    // memory：记忆与自我内核专家入口（2026-12-23 全量收编）
+    secondaryTools: ["memory"],
+  },
+  {
+    name: "plan",
+    summary: "任务计划与长期目标、闹钟（会话计划/目标推进/本应用闹钟）",
+    prefixes: ["plan.", "goal.plan."],
+    // plan：计划专家入口；alarm：闹钟专家入口（均 2026-12-23 全量收编）
+    secondaryTools: ["plan", "alarm"],
+  },
+  {
+    name: "local_service",
+    summary: "本地生活预订（餐厅订座 + 家政/上门服务预约）",
+    prefixes: ["restaurant.", "home_service."],
+    // local_service：本地生活预订专家入口（2026-12-23 全量收编）
+    secondaryTools: ["local_service"],
   },
   {
     name: "misc",

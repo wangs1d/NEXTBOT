@@ -1,0 +1,3331 @@
+{
+  "code": "done",
+  "sessionId": "probe-mobile-shopping-mxzqx6kx",
+  "text": "帮我搜一下 小米移动电源 20000mAh 现在各平台多少钱，列几个候选给我挑。",
+  "elapsedMs": 11729,
+  "done": {
+    "sessionId": "probe-mobile-shopping-mxzqx6kx",
+    "finalText": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米移动电源 20000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\"},{\"type\":\"num\",\"text\":\"¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_c02ac978cfb2\",\"priceCompare\":{\"query\":\"小米移动电源 20000mAh\",\"groups\":[{\"priceCny\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"specTokens\":[\"45w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"specTokens\":[\"165w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"specTokens\":[\"67w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米移动电源 20000mAh · 4选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"price\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":118,\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":119,\"url\":\"https://product.suning.com/0010328335/12453911722.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":199,\"url\":\"https://product.suning.com/0070977076/12453579871.html\",\"image\":\"https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":229,\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":239,\"url\":\"https://product.suning.com/0010328335/12453588900.html\",\"image\":\"https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":289,\"url\":\"https://product.suning.com/0010328335/12453644867.html\",\"image\":\"https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+    "cards": [
+      {
+        "avatar": "NB",
+        "avatarStyle": "default",
+        "title": "比价结果：小米移动电源 20000mAh",
+        "items": [
+          {
+            "type": "num",
+            "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+          }
+        ],
+        "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+        "cardType": "price_compare",
+        "actions": [],
+        "speak": "",
+        "cardId": "card_c02ac978cfb2",
+        "priceCompare": {
+          "query": "小米移动电源 20000mAh",
+          "groups": [
+            {
+              "priceCny": 118,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+              "specTokens": [
+                "22.5w"
+              ],
+              "offerCount": 3,
+              "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            },
+            {
+              "priceCny": 229,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+              "specTokens": [
+                "45w"
+              ],
+              "offerCount": 2,
+              "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            },
+            {
+              "priceCny": 269,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+              "specTokens": [
+                "165w"
+              ],
+              "offerCount": 1,
+              "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            },
+            {
+              "priceCny": 269,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+              "specTokens": [
+                "67w"
+              ],
+              "offerCount": 2,
+              "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            }
+          ],
+          "bestIndex": null
+        },
+        "extra": {
+          "shopping": {
+            "stage": "candidates",
+            "title": "小米移动电源 20000mAh · 4选一",
+            "sortLabel": "按到手价",
+            "bestIndex": null,
+            "items": [
+              {
+                "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                "price": 118,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                "url": "https://product.suning.com/0070977076/12453911721.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 118,
+                    "url": "https://product.suning.com/0070977076/12453911721.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 119,
+                    "url": "https://product.suning.com/0010328335/12453911722.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 199,
+                    "url": "https://product.suning.com/0070977076/12453579871.html",
+                    "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                "price": 229,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                "url": "https://product.suning.com/0070977076/12453588898.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 229,
+                    "url": "https://product.suning.com/0070977076/12453588898.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 239,
+                    "url": "https://product.suning.com/0010328335/12453588900.html",
+                    "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                "price": 269,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                "url": "https://product.suning.com/0010328335/12453479463.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 269,
+                    "url": "https://product.suning.com/0010328335/12453479463.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                "price": 269,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                "url": "https://product.suning.com/0070977076/12453644869.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 269,
+                    "url": "https://product.suning.com/0070977076/12453644869.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 289,
+                    "url": "https://product.suning.com/0010328335/12453644867.html",
+                    "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              }
+            ],
+            "missingPlatforms": [
+              {
+                "platform": "taobao",
+                "platformLabel": "淘宝",
+                "reason": "login"
+              },
+              {
+                "platform": "jd",
+                "platformLabel": "京东",
+                "reason": "login"
+              },
+              {
+                "platform": "pdd",
+                "platformLabel": "拼多多",
+                "reason": "login"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+          }
+        }
+      }
+    ],
+    "blocks": [
+      {
+        "type": "card",
+        "card": {
+          "avatar": "NB",
+          "avatarStyle": "default",
+          "title": "比价结果：小米移动电源 20000mAh",
+          "items": [
+            {
+              "type": "num",
+              "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+            },
+            {
+              "type": "num",
+              "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+            },
+            {
+              "type": "num",
+              "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+            },
+            {
+              "type": "num",
+              "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+              "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+            }
+          ],
+          "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+          "cardType": "price_compare",
+          "actions": [],
+          "speak": "",
+          "cardId": "card_c02ac978cfb2",
+          "priceCompare": {
+            "query": "小米移动电源 20000mAh",
+            "groups": [
+              {
+                "priceCny": 118,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                "specTokens": [
+                  "22.5w"
+                ],
+                "offerCount": 3,
+                "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+                "fetchedAt": 1798006970789,
+                "orderable": false
+              },
+              {
+                "priceCny": 229,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                "specTokens": [
+                  "45w"
+                ],
+                "offerCount": 2,
+                "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+                "fetchedAt": 1798006970789,
+                "orderable": false
+              },
+              {
+                "priceCny": 269,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                "specTokens": [
+                  "165w"
+                ],
+                "offerCount": 1,
+                "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+                "fetchedAt": 1798006970789,
+                "orderable": false
+              },
+              {
+                "priceCny": 269,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                "specTokens": [
+                  "67w"
+                ],
+                "offerCount": 2,
+                "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+                "fetchedAt": 1798006970789,
+                "orderable": false
+              }
+            ],
+            "bestIndex": null
+          },
+          "extra": {
+            "shopping": {
+              "stage": "candidates",
+              "title": "小米移动电源 20000mAh · 4选一",
+              "sortLabel": "按到手价",
+              "bestIndex": null,
+              "items": [
+                {
+                  "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                  "price": 118,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                  "url": "https://product.suning.com/0070977076/12453911721.html",
+                  "fetchedAt": 1798006970789,
+                  "fetchedAtLabel": "14:22",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 118,
+                      "url": "https://product.suning.com/0070977076/12453911721.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 119,
+                      "url": "https://product.suning.com/0010328335/12453911722.html",
+                      "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 199,
+                      "url": "https://product.suning.com/0070977076/12453579871.html",
+                      "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                },
+                {
+                  "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "price": 229,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                  "url": "https://product.suning.com/0070977076/12453588898.html",
+                  "fetchedAt": 1798006970789,
+                  "fetchedAtLabel": "14:22",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 229,
+                      "url": "https://product.suning.com/0070977076/12453588898.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 239,
+                      "url": "https://product.suning.com/0010328335/12453588900.html",
+                      "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                },
+                {
+                  "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                  "price": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                  "url": "https://product.suning.com/0010328335/12453479463.html",
+                  "fetchedAt": 1798006970789,
+                  "fetchedAtLabel": "14:22",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 269,
+                      "url": "https://product.suning.com/0010328335/12453479463.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                },
+                {
+                  "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "price": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                  "url": "https://product.suning.com/0070977076/12453644869.html",
+                  "fetchedAt": 1798006970789,
+                  "fetchedAtLabel": "14:22",
+                  "offers": [
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 269,
+                      "url": "https://product.suning.com/0070977076/12453644869.html",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                      "orderable": false
+                    },
+                    {
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "price": 289,
+                      "url": "https://product.suning.com/0010328335/12453644867.html",
+                      "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                      "orderable": false
+                    }
+                  ],
+                  "orderable": false
+                }
+              ],
+              "missingPlatforms": [
+                {
+                  "platform": "taobao",
+                  "platformLabel": "淘宝",
+                  "reason": "login"
+                },
+                {
+                  "platform": "jd",
+                  "platformLabel": "京东",
+                  "reason": "login"
+                },
+                {
+                  "platform": "pdd",
+                  "platformLabel": "拼多多",
+                  "reason": "login"
+                }
+              ],
+              "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+            }
+          }
+        }
+      },
+      {
+        "type": "text",
+        "text": "只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。"
+      }
+    ],
+    "renderEnvelope": {
+      "version": 2,
+      "blocks": [
+        {
+          "type": "card",
+          "card": {
+            "avatar": "NB",
+            "avatarStyle": "default",
+            "title": "比价结果：小米移动电源 20000mAh",
+            "items": [
+              {
+                "type": "num",
+                "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+            "cardType": "price_compare",
+            "actions": [],
+            "speak": "",
+            "cardId": "card_c02ac978cfb2",
+            "priceCompare": {
+              "query": "小米移动电源 20000mAh",
+              "groups": [
+                {
+                  "priceCny": 118,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                  "specTokens": [
+                    "22.5w"
+                  ],
+                  "offerCount": 3,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 229,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                  "specTokens": [
+                    "45w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                  "specTokens": [
+                    "165w"
+                  ],
+                  "offerCount": 1,
+                  "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                  "specTokens": [
+                    "67w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                }
+              ],
+              "bestIndex": null
+            },
+            "extra": {
+              "shopping": {
+                "stage": "candidates",
+                "title": "小米移动电源 20000mAh · 4选一",
+                "sortLabel": "按到手价",
+                "bestIndex": null,
+                "items": [
+                  {
+                    "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                    "price": 118,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                    "url": "https://product.suning.com/0070977076/12453911721.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 118,
+                        "url": "https://product.suning.com/0070977076/12453911721.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 119,
+                        "url": "https://product.suning.com/0010328335/12453911722.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 199,
+                        "url": "https://product.suning.com/0070977076/12453579871.html",
+                        "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "price": 229,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                    "url": "https://product.suning.com/0070977076/12453588898.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 229,
+                        "url": "https://product.suning.com/0070977076/12453588898.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 239,
+                        "url": "https://product.suning.com/0010328335/12453588900.html",
+                        "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                    "price": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                    "url": "https://product.suning.com/0010328335/12453479463.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 269,
+                        "url": "https://product.suning.com/0010328335/12453479463.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "price": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                    "url": "https://product.suning.com/0070977076/12453644869.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 269,
+                        "url": "https://product.suning.com/0070977076/12453644869.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 289,
+                        "url": "https://product.suning.com/0010328335/12453644867.html",
+                        "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  }
+                ],
+                "missingPlatforms": [
+                  {
+                    "platform": "taobao",
+                    "platformLabel": "淘宝",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "jd",
+                    "platformLabel": "京东",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "pdd",
+                    "platformLabel": "拼多多",
+                    "reason": "login"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+              }
+            }
+          },
+          "cardType": "price_compare"
+        }
+      ],
+      "meta": {
+        "sceneId": "tool_cards",
+        "failures": [],
+        "cardTypes": [
+          "price_compare"
+        ],
+        "forms": [],
+        "blockTypes": [
+          "card",
+          "text"
+        ],
+        "preSceneIds": [],
+        "bodyRewritten": false,
+        "v1Compatible": true
+      }
+    },
+    "messageId": "assistant-probe-mxzqxawi-b3",
+    "traceId": "probe-mxzqxawi",
+    "threadId": "probe-mobile-shopping-mxzqx6kx",
+    "order": 1798006971479,
+    "bubbles": [
+      {
+        "id": "assistant-probe-mxzqxawi",
+        "text": "只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。",
+        "order": 1798006971479
+      },
+      {
+        "id": "assistant-probe-mxzqxawi-b2",
+        "text": "日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+        "order": 1798006972867
+      },
+      {
+        "id": "assistant-probe-mxzqxawi-b3",
+        "text": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米移动电源 20000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\"},{\"type\":\"num\",\"text\":\"¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_c02ac978cfb2\",\"priceCompare\":{\"query\":\"小米移动电源 20000mAh\",\"groups\":[{\"priceCny\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"specTokens\":[\"45w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"specTokens\":[\"165w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"specTokens\":[\"67w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米移动电源 20000mAh · 4选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"price\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":118,\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":119,\"url\":\"https://product.suning.com/0010328335/12453911722.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":199,\"url\":\"https://product.suning.com/0070977076/12453579871.html\",\"image\":\"https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":229,\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":239,\"url\":\"https://product.suning.com/0010328335/12453588900.html\",\"image\":\"https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":289,\"url\":\"https://product.suning.com/0010328335/12453644867.html\",\"image\":\"https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+        "order": 1798006972873
+      }
+    ],
+    "progressPreview": true,
+    "utterance": {
+      "id": "probe-mxzqxawi",
+      "segments": 1,
+      "keptSegments": 1,
+      "collapse": false,
+      "collapseReason": "none",
+      "bookkeepingOnly": false
+    },
+    "toolCalls": []
+  },
+  "toolCalls": [
+    {
+      "t": "+6.9s",
+      "name": "shopping",
+      "args": "\"\""
+    }
+  ],
+  "cards": [
+    {
+      "avatar": "NB",
+      "avatarStyle": "default",
+      "title": "比价结果：小米移动电源 20000mAh",
+      "items": [
+        {
+          "type": "num",
+          "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+        },
+        {
+          "type": "num",
+          "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+        },
+        {
+          "type": "num",
+          "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+        },
+        {
+          "type": "num",
+          "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+          "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+        }
+      ],
+      "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+      "cardType": "price_compare",
+      "actions": [],
+      "speak": "",
+      "cardId": "card_c02ac978cfb2",
+      "priceCompare": {
+        "query": "小米移动电源 20000mAh",
+        "groups": [
+          {
+            "priceCny": 118,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+            "specTokens": [
+              "22.5w"
+            ],
+            "offerCount": 3,
+            "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+            "fetchedAt": 1798006970789,
+            "orderable": false
+          },
+          {
+            "priceCny": 229,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+            "specTokens": [
+              "45w"
+            ],
+            "offerCount": 2,
+            "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+            "fetchedAt": 1798006970789,
+            "orderable": false
+          },
+          {
+            "priceCny": 269,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+            "specTokens": [
+              "165w"
+            ],
+            "offerCount": 1,
+            "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+            "fetchedAt": 1798006970789,
+            "orderable": false
+          },
+          {
+            "priceCny": 269,
+            "platform": "suning",
+            "platformLabel": "苏宁易购",
+            "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+            "specTokens": [
+              "67w"
+            ],
+            "offerCount": 2,
+            "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+            "fetchedAt": 1798006970789,
+            "orderable": false
+          }
+        ],
+        "bestIndex": null
+      },
+      "extra": {
+        "shopping": {
+          "stage": "candidates",
+          "title": "小米移动电源 20000mAh · 4选一",
+          "sortLabel": "按到手价",
+          "bestIndex": null,
+          "items": [
+            {
+              "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+              "price": 118,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+              "url": "https://product.suning.com/0070977076/12453911721.html",
+              "fetchedAt": 1798006970789,
+              "fetchedAtLabel": "14:22",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 118,
+                  "url": "https://product.suning.com/0070977076/12453911721.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 119,
+                  "url": "https://product.suning.com/0010328335/12453911722.html",
+                  "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 199,
+                  "url": "https://product.suning.com/0070977076/12453579871.html",
+                  "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            },
+            {
+              "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+              "price": 229,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+              "url": "https://product.suning.com/0070977076/12453588898.html",
+              "fetchedAt": 1798006970789,
+              "fetchedAtLabel": "14:22",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 229,
+                  "url": "https://product.suning.com/0070977076/12453588898.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 239,
+                  "url": "https://product.suning.com/0010328335/12453588900.html",
+                  "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            },
+            {
+              "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+              "price": 269,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+              "url": "https://product.suning.com/0010328335/12453479463.html",
+              "fetchedAt": 1798006970789,
+              "fetchedAtLabel": "14:22",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 269,
+                  "url": "https://product.suning.com/0010328335/12453479463.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            },
+            {
+              "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+              "price": 269,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+              "url": "https://product.suning.com/0070977076/12453644869.html",
+              "fetchedAt": 1798006970789,
+              "fetchedAtLabel": "14:22",
+              "offers": [
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 269,
+                  "url": "https://product.suning.com/0070977076/12453644869.html",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                  "orderable": false
+                },
+                {
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "price": 289,
+                  "url": "https://product.suning.com/0010328335/12453644867.html",
+                  "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                  "orderable": false
+                }
+              ],
+              "orderable": false
+            }
+          ],
+          "missingPlatforms": [
+            {
+              "platform": "taobao",
+              "platformLabel": "淘宝",
+              "reason": "login"
+            },
+            {
+              "platform": "jd",
+              "platformLabel": "京东",
+              "reason": "login"
+            },
+            {
+              "platform": "pdd",
+              "platformLabel": "拼多多",
+              "reason": "login"
+            }
+          ],
+          "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+        }
+      }
+    },
+    {
+      "type": "card",
+      "card": {
+        "avatar": "NB",
+        "avatarStyle": "default",
+        "title": "比价结果：小米移动电源 20000mAh",
+        "items": [
+          {
+            "type": "num",
+            "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+          },
+          {
+            "type": "num",
+            "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+            "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+          }
+        ],
+        "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+        "cardType": "price_compare",
+        "actions": [],
+        "speak": "",
+        "cardId": "card_c02ac978cfb2",
+        "priceCompare": {
+          "query": "小米移动电源 20000mAh",
+          "groups": [
+            {
+              "priceCny": 118,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+              "specTokens": [
+                "22.5w"
+              ],
+              "offerCount": 3,
+              "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            },
+            {
+              "priceCny": 229,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+              "specTokens": [
+                "45w"
+              ],
+              "offerCount": 2,
+              "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            },
+            {
+              "priceCny": 269,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+              "specTokens": [
+                "165w"
+              ],
+              "offerCount": 1,
+              "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            },
+            {
+              "priceCny": 269,
+              "platform": "suning",
+              "platformLabel": "苏宁易购",
+              "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+              "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+              "specTokens": [
+                "67w"
+              ],
+              "offerCount": 2,
+              "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+              "fetchedAt": 1798006970789,
+              "orderable": false
+            }
+          ],
+          "bestIndex": null
+        },
+        "extra": {
+          "shopping": {
+            "stage": "candidates",
+            "title": "小米移动电源 20000mAh · 4选一",
+            "sortLabel": "按到手价",
+            "bestIndex": null,
+            "items": [
+              {
+                "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                "price": 118,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                "url": "https://product.suning.com/0070977076/12453911721.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 118,
+                    "url": "https://product.suning.com/0070977076/12453911721.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 119,
+                    "url": "https://product.suning.com/0010328335/12453911722.html",
+                    "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 199,
+                    "url": "https://product.suning.com/0070977076/12453579871.html",
+                    "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                "price": 229,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                "url": "https://product.suning.com/0070977076/12453588898.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 229,
+                    "url": "https://product.suning.com/0070977076/12453588898.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 239,
+                    "url": "https://product.suning.com/0010328335/12453588900.html",
+                    "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                "price": 269,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                "url": "https://product.suning.com/0010328335/12453479463.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 269,
+                    "url": "https://product.suning.com/0010328335/12453479463.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              },
+              {
+                "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                "price": 269,
+                "platform": "suning",
+                "platformLabel": "苏宁易购",
+                "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                "url": "https://product.suning.com/0070977076/12453644869.html",
+                "fetchedAt": 1798006970789,
+                "fetchedAtLabel": "14:22",
+                "offers": [
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 269,
+                    "url": "https://product.suning.com/0070977076/12453644869.html",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                    "orderable": false
+                  },
+                  {
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "price": 289,
+                    "url": "https://product.suning.com/0010328335/12453644867.html",
+                    "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                    "orderable": false
+                  }
+                ],
+                "orderable": false
+              }
+            ],
+            "missingPlatforms": [
+              {
+                "platform": "taobao",
+                "platformLabel": "淘宝",
+                "reason": "login"
+              },
+              {
+                "platform": "jd",
+                "platformLabel": "京东",
+                "reason": "login"
+              },
+              {
+                "platform": "pdd",
+                "platformLabel": "拼多多",
+                "reason": "login"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+          }
+        }
+      },
+      "cardType": "price_compare"
+    }
+  ],
+  "events": [
+    {
+      "t": "+0.4s",
+      "type": "agent.location_tracking_config",
+      "payload": {
+        "mode": "continuous",
+        "intervalSec": 300
+      }
+    },
+    {
+      "t": "+0.4s",
+      "type": "agent.geofence_sync",
+      "payload": {
+        "fences": [],
+        "syncedAt": "2026-12-23T06:22:41.967Z"
+      }
+    },
+    {
+      "t": "+0.4s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "finalText": "嗨，我是你的私人管家，以后生活中的事情交给我就好 😊",
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [
+            {
+              "type": "text",
+              "text": "嗨，我是你的私人管家，以后生活中的事情交给我就好 😊"
+            }
+          ],
+          "meta": {
+            "sceneId": "none",
+            "failures": [],
+            "cardTypes": [],
+            "forms": [],
+            "blockTypes": [
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-onboarding-1798006961967",
+        "traceId": "onboarding-1798006961967",
+        "proactive": {
+          "deliveryId": "",
+          "title": "",
+          "kind": "first_meeting_intro"
+        }
+      }
+    },
+    {
+      "t": "+1.1s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "finalText": "你想叫我什么呢，之后你也可以修改。",
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [
+            {
+              "type": "text",
+              "text": "你想叫我什么呢，之后你也可以修改。"
+            }
+          ],
+          "meta": {
+            "sceneId": "none",
+            "failures": [],
+            "cardTypes": [],
+            "forms": [],
+            "blockTypes": [
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-onboarding-1798006962668",
+        "traceId": "onboarding-1798006962668",
+        "proactive": {
+          "deliveryId": "",
+          "title": "",
+          "kind": "first_meeting_intro"
+        }
+      }
+    },
+    {
+      "t": "+1.1s",
+      "type": "onboarding.name_choices",
+      "payload": {
+        "messageId": "assistant-onboarding-1798006962668",
+        "title": "你想叫我什么呢，之后你也可以修改。",
+        "choices": [
+          "残响",
+          "17赫兹",
+          "晚潮"
+        ]
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "mood": "listening",
+        "energy": 0.65,
+        "caption": "正在聆听…",
+        "source": "user_message"
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "chat.message_received",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "probe-mxzqx7r0",
+        "receivedAt": 1798006963074,
+        "order": 1798006963069
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "identity_renamed",
+      "payload": {
+        "displayName": "小北",
+        "handle": "",
+        "origin": "user"
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "chat.turn_started",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "t0": 1798006963081
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "chat.intent_detected",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "mode": "chat",
+        "reasons": [
+          "unified_turn"
+        ]
+      }
+    },
+    {
+      "t": "+1.5s",
+      "type": "agent.location_request",
+      "payload": {
+        "jobId": "da44b782-3fe1-4d7c-9a84-a378e3a632ca",
+        "reason": "turn:chat"
+      }
+    },
+    {
+      "t": "+2.8s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqx7r0",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "行，小北就小北。",
+        "sequence": 1,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+2.8s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqx7r0",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "行，小北就小北。",
+        "sequence": 1,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqx7r0",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "不过我本来也叫这个，你是忘了吧。",
+        "sequence": 2,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqx7r0",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "不过我本来也叫这个，你是忘了吧。",
+        "sequence": 2,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "mood": "happy",
+        "energy": 0.55,
+        "caption": null,
+        "source": "assistant_done"
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqx7r0",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "",
+        "sequence": 3,
+        "phase": "stream",
+        "final": true,
+        "finalText": "行，小北就小北。\n不过我本来也叫这个，你是忘了吧。",
+        "hasIncrements": true
+      }
+    },
+    {
+      "t": "+5.0s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "finalText": "行，小北就小北。\n不过我本来也叫这个，你是忘了吧。",
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [],
+          "meta": {
+            "sceneId": "markdown",
+            "failures": [],
+            "cardTypes": [],
+            "forms": [],
+            "blockTypes": [
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-probe-mxzqx7r0-b2",
+        "traceId": "probe-mxzqx7r0",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "order": 1798006964369,
+        "bubbles": [
+          {
+            "id": "assistant-probe-mxzqx7r0",
+            "text": "行，小北就小北。",
+            "order": 1798006964369
+          },
+          {
+            "id": "assistant-probe-mxzqx7r0-b2",
+            "text": "不过我本来也叫这个，你是忘了吧。",
+            "order": 1798006966537
+          }
+        ],
+        "progressPreview": true,
+        "utterance": {
+          "id": "probe-mxzqx7r0",
+          "segments": 1,
+          "keptSegments": 1,
+          "collapse": false,
+          "collapseReason": "none",
+          "bookkeepingOnly": false
+        },
+        "toolCalls": []
+      }
+    },
+    {
+      "t": "+5.6s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "mood": "listening",
+        "energy": 0.65,
+        "caption": "正在聆听…",
+        "source": "user_message"
+      }
+    },
+    {
+      "t": "+5.6s",
+      "type": "chat.message_received",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "probe-mxzqxawi",
+        "receivedAt": 1798006967159,
+        "order": 1798006967155
+      }
+    },
+    {
+      "t": "+5.6s",
+      "type": "chat.turn_started",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "t0": 1798006967160
+      }
+    },
+    {
+      "t": "+5.6s",
+      "type": "chat.intent_detected",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "mode": "chat",
+        "reasons": [
+          "unified_turn"
+        ]
+      }
+    },
+    {
+      "t": "+6.9s",
+      "type": "tool.call",
+      "payload": {
+        "toolName": "shopping",
+        "input": {
+          "action": "prices",
+          "query": "小米移动电源 20000mAh",
+          "limit": 10
+        },
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx"
+      }
+    },
+    {
+      "t": "+6.9s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "eventId": "evt-1798006968436-3",
+        "kind": "tool_call",
+        "at": 1798006968436,
+        "toolCall": {
+          "id": "probe-mxzqxawi:shopping",
+          "name": "shopping",
+          "argsPreview": "{\"action\":\"prices\",\"query\":\"小米移动电源 20000mAh\",\"limit\":10}"
+        }
+      }
+    },
+    {
+      "t": "+8.6s",
+      "type": "agent.browser.preview",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "action": "stream",
+        "url": "https://search.suning.com/%E5%B0%8F%E7%B1%B3%E7%A7%BB%E5%8A%A8%E7%94%B5%E6%BA%90%2020000mAh/",
+        "imageBase64": "/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDABIMDRANCxIQDhAUExIVGywdGxgYGzYnKSAsQDlEQz85Pj1HUGZXR0thTT0+WXlaYWltcnNyRVV9hnxvhWZwcm7/2wBDARMUFBsXGzQdHTRuST5Jbm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm7/wAARCAH6AtADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ALgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/2Q==",
+        "mode": "headless",
+        "browserSessionId": "shop-suning-1798006970030"
+      }
+    },
+    {
+      "t": "+9.3s",
+      "type": "tool.result",
+      "payload": {
+        "toolName": "shopping",
+        "ok": true,
+        "result": {
+          "ok": true,
+          "summary": "「小米移动电源 20000mAh」已比价 1 家，聚合出 4 组报价；淘宝、京东、拼多多这次没取到报价（无匹配或读取失败）\n【已取到报价】\n- 苏宁易购 ¥118 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源 https://product.suning.com/0070977076/12453911721.html\n- 苏宁易购 ¥229 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量 https://product.suning.com/0070977076/12453588898.html\n- 苏宁易购 ¥269 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证 https://product.suning.com/0010328335/12453479463.html\n- 苏宁易购 ¥269 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量 https://product.suning.com/0070977076/12453644869.html\n【未取到报价的平台】\n- 淘宝：需要登录（未完成）\n- 京东：需要登录（未完成）\n- 拼多多：需要登录（未完成）\n【约束】只能复述上面清单里的价格；清单里没有的平台绝对不要给出价格；不要为未取到报价的平台估算或编造价格。",
+          "query": "小米移动电源 20000mAh",
+          "platforms": [
+            "suning",
+            "taobao",
+            "jd",
+            "pdd"
+          ],
+          "searchedPlatforms": [
+            "suning"
+          ],
+          "groups": [
+            {
+              "normalizedTitle": "小米自带线充电宝 0 22.5w浅灰色双向快充小巧大容量便携移动电源",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 118,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+              "specTokens": [
+                "22.5w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                  "priceCny": 118,
+                  "url": "https://product.suning.com/0070977076/12453911721.html",
+                  "itemId": "12453911721",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                  "fetchedAt": 1798006970789
+                },
+                {
+                  "platform": "suning",
+                  "title": "小米自带线充电宝20000 22.5W深灰色双向快充小巧大容量便携移动电源",
+                  "priceCny": 119,
+                  "url": "https://product.suning.com/0010328335/12453911722.html",
+                  "itemId": "12453911722",
+                  "imageUrl": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                  "fetchedAt": 1798006970789
+                },
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝自带线 20000 22.5W深灰色自带线双向快充线小巧2026新国标移动电源3C认证可上飞机",
+                  "priceCny": 199,
+                  "url": "https://product.suning.com/0070977076/12453579871.html",
+                  "itemId": "12453579871",
+                  "imageUrl": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                  "fetchedAt": 1798006970789
+                }
+              ]
+            },
+            {
+              "normalizedTitle": "小米充电宝自带线 0 45w浅咖色可上飞机3c认证 移动电源充电快充大容量",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 229,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+              "specTokens": [
+                "45w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "priceCny": 229,
+                  "url": "https://product.suning.com/0070977076/12453588898.html",
+                  "itemId": "12453588898",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                  "fetchedAt": 1798006970789
+                },
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝自带线20000 45W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "priceCny": 239,
+                  "url": "https://product.suning.com/0010328335/12453588900.html",
+                  "itemId": "12453588900",
+                  "imageUrl": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                  "fetchedAt": 1798006970789
+                }
+              ]
+            },
+            {
+              "normalizedTitle": "小米自带线充电宝 0 165w可带飞机自带线快充移动电源3c认证",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 269,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+              "specTokens": [
+                "165w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                  "priceCny": 269,
+                  "url": "https://product.suning.com/0010328335/12453479463.html",
+                  "itemId": "12453479463",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                  "fetchedAt": 1798006970789
+                }
+              ]
+            },
+            {
+              "normalizedTitle": "小米充电宝自带线 0 67w浅蓝色可上飞机3c认证 移动电源充电快充大容量",
+              "matchType": "exact",
+              "confidence": 1,
+              "minPriceCny": 269,
+              "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+              "specTokens": [
+                "67w"
+              ],
+              "offers": [
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "priceCny": 269,
+                  "url": "https://product.suning.com/0070977076/12453644869.html",
+                  "itemId": "12453644869",
+                  "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                  "fetchedAt": 1798006970789
+                },
+                {
+                  "platform": "suning",
+                  "title": "小米充电宝自带线20000 67W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "priceCny": 289,
+                  "url": "https://product.suning.com/0010328335/12453644867.html",
+                  "itemId": "12453644867",
+                  "imageUrl": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                  "fetchedAt": 1798006970789
+                }
+              ]
+            }
+          ],
+          "bestOffer": {
+            "platform": "suning",
+            "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+            "priceCny": 118,
+            "url": "https://product.suning.com/0070977076/12453911721.html",
+            "itemId": "12453911721",
+            "imageUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+            "fetchedAt": 1798006970789
+          },
+          "bestIndex": null,
+          "fetchedAt": 1798006970877,
+          "factSheet": "【已取到报价】\n- 苏宁易购 ¥118 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源 https://product.suning.com/0070977076/12453911721.html\n- 苏宁易购 ¥229 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量 https://product.suning.com/0070977076/12453588898.html\n- 苏宁易购 ¥269 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证 https://product.suning.com/0010328335/12453479463.html\n- 苏宁易购 ¥269 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量 https://product.suning.com/0070977076/12453644869.html\n【未取到报价的平台】\n- 淘宝：需要登录（未完成）\n- 京东：需要登录（未完成）\n- 拼多多：需要登录（未完成）\n【约束】只能复述上面清单里的价格；清单里没有的平台绝对不要给出价格；不要为未取到报价的平台估算或编造价格。",
+          "quotedPlatforms": [
+            "suning"
+          ],
+          "missingPlatforms": [
+            {
+              "platform": "taobao",
+              "label": "淘宝",
+              "reason": "login"
+            },
+            {
+              "platform": "jd",
+              "label": "京东",
+              "reason": "login"
+            },
+            {
+              "platform": "pdd",
+              "label": "拼多多",
+              "reason": "login"
+            }
+          ],
+          "coverage": 1,
+          "unavailablePlatforms": [
+            {
+              "platform": "taobao",
+              "label": "淘宝",
+              "reason": "login",
+              "humanRequired": false,
+              "detail": "需要登录（尚未完成）"
+            },
+            {
+              "platform": "jd",
+              "label": "京东",
+              "reason": "login",
+              "humanRequired": false,
+              "detail": "需要登录（尚未完成）"
+            },
+            {
+              "platform": "pdd",
+              "label": "拼多多",
+              "reason": "login",
+              "humanRequired": false,
+              "detail": "需要登录（尚未完成）"
+            }
+          ],
+          "decisionPageUrl": "/shopping/decision-page?id=e4baf0ea07f6451a"
+        },
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx"
+      }
+    },
+    {
+      "t": "+9.3s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "eventId": "evt-1798006970879-4",
+        "kind": "tool_result",
+        "at": 1798006970879,
+        "toolResult": {
+          "id": "probe-mxzqxawi:shopping",
+          "name": "shopping",
+          "ok": true,
+          "elapsedMs": 0
+        }
+      }
+    },
+    {
+      "t": "+9.3s",
+      "type": "chat.media_ready",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "cards": [
+          {
+            "type": "card",
+            "avatar": "NB",
+            "avatarStyle": "default",
+            "title": "比价结果：小米移动电源 20000mAh",
+            "items": [
+              {
+                "type": "num",
+                "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+            "cardType": "price_compare",
+            "actions": [],
+            "speak": "",
+            "cardId": "card_c02ac978cfb2",
+            "priceCompare": {
+              "query": "小米移动电源 20000mAh",
+              "groups": [
+                {
+                  "priceCny": 118,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                  "specTokens": [
+                    "22.5w"
+                  ],
+                  "offerCount": 3,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 229,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                  "specTokens": [
+                    "45w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                  "specTokens": [
+                    "165w"
+                  ],
+                  "offerCount": 1,
+                  "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                  "specTokens": [
+                    "67w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                }
+              ],
+              "bestIndex": null
+            },
+            "extra": {
+              "shopping": {
+                "stage": "candidates",
+                "title": "小米移动电源 20000mAh · 4选一",
+                "sortLabel": "按到手价",
+                "bestIndex": null,
+                "items": [
+                  {
+                    "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                    "price": 118,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                    "url": "https://product.suning.com/0070977076/12453911721.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 118,
+                        "url": "https://product.suning.com/0070977076/12453911721.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 119,
+                        "url": "https://product.suning.com/0010328335/12453911722.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 199,
+                        "url": "https://product.suning.com/0070977076/12453579871.html",
+                        "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "price": 229,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                    "url": "https://product.suning.com/0070977076/12453588898.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 229,
+                        "url": "https://product.suning.com/0070977076/12453588898.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 239,
+                        "url": "https://product.suning.com/0010328335/12453588900.html",
+                        "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                    "price": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                    "url": "https://product.suning.com/0010328335/12453479463.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 269,
+                        "url": "https://product.suning.com/0010328335/12453479463.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "price": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                    "url": "https://product.suning.com/0070977076/12453644869.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 269,
+                        "url": "https://product.suning.com/0070977076/12453644869.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 289,
+                        "url": "https://product.suning.com/0010328335/12453644867.html",
+                        "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  }
+                ],
+                "missingPlatforms": [
+                  {
+                    "platform": "taobao",
+                    "platformLabel": "淘宝",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "jd",
+                    "platformLabel": "京东",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "pdd",
+                    "platformLabel": "拼多多",
+                    "reason": "login"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "t": "+9.9s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。",
+        "sequence": 1,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+9.9s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。",
+        "sequence": 1,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.0s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "苏宁这几个都是 20000mAh 自带线款：",
+        "sequence": 2,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.0s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "苏宁这几个都是 20000mAh 自带线款：",
+        "sequence": 2,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.0s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n\n| 型号 | 功率 | 颜色 | 价格 |",
+        "sequence": 3,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.0s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n\n| 型号 | 功率 | 颜色 | 价格 |",
+        "sequence": 3,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.1s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n|---|---|---|---|",
+        "sequence": 4,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.1s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n|---|---|---|---|",
+        "sequence": 4,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.2s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |",
+        "sequence": 5,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.2s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |",
+        "sequence": 5,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.2s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |",
+        "sequence": 6,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.2s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |",
+        "sequence": 6,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 45W | 浅咖 | ¥229 |",
+        "sequence": 7,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.3s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 45W | 浅咖 | ¥229 |",
+        "sequence": 7,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |",
+        "sequence": 8,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.3s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |",
+        "sequence": 8,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 165W | — | ¥269 |",
+        "sequence": 9,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.4s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 165W | — | ¥269 |",
+        "sequence": 9,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.4s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |",
+        "sequence": 10,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.4s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |",
+        "sequence": 10,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.7s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。",
+        "sequence": 11,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+10.7s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。",
+        "sequence": 11,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。",
+        "sequence": 12,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。",
+        "sequence": 12,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "要我在淘宝京东也查一遍，得先扫码登录。",
+        "sequence": 13,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "要我在淘宝京东也查一遍，得先扫码登录。",
+        "sequence": 13,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "mood": "happy",
+        "energy": 0.55,
+        "caption": null,
+        "source": "assistant_done"
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "messageId": "assistant-probe-mxzqxawi",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "chunk": "",
+        "sequence": 14,
+        "phase": "stream",
+        "final": true,
+        "finalText": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米移动电源 20000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\"},{\"type\":\"num\",\"text\":\"¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_c02ac978cfb2\",\"priceCompare\":{\"query\":\"小米移动电源 20000mAh\",\"groups\":[{\"priceCny\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"specTokens\":[\"45w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"specTokens\":[\"165w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"specTokens\":[\"67w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米移动电源 20000mAh · 4选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"price\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":118,\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":119,\"url\":\"https://product.suning.com/0010328335/12453911722.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":199,\"url\":\"https://product.suning.com/0070977076/12453579871.html\",\"image\":\"https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":229,\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":239,\"url\":\"https://product.suning.com/0010328335/12453588900.html\",\"image\":\"https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":289,\"url\":\"https://product.suning.com/0010328335/12453644867.html\",\"image\":\"https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+        "hasIncrements": true
+      }
+    },
+    {
+      "t": "+11.3s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-mobile-shopping-mxzqx6kx",
+        "finalText": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米移动电源 20000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\"},{\"type\":\"num\",\"text\":\"¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_c02ac978cfb2\",\"priceCompare\":{\"query\":\"小米移动电源 20000mAh\",\"groups\":[{\"priceCny\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"specTokens\":[\"45w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"specTokens\":[\"165w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"specTokens\":[\"67w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米移动电源 20000mAh · 4选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"price\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":118,\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":119,\"url\":\"https://product.suning.com/0010328335/12453911722.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":199,\"url\":\"https://product.suning.com/0070977076/12453579871.html\",\"image\":\"https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":229,\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":239,\"url\":\"https://product.suning.com/0010328335/12453588900.html\",\"image\":\"https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":289,\"url\":\"https://product.suning.com/0010328335/12453644867.html\",\"image\":\"https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+        "cards": [
+          {
+            "avatar": "NB",
+            "avatarStyle": "default",
+            "title": "比价结果：小米移动电源 20000mAh",
+            "items": [
+              {
+                "type": "num",
+                "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+              },
+              {
+                "type": "num",
+                "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+                "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+              }
+            ],
+            "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+            "cardType": "price_compare",
+            "actions": [],
+            "speak": "",
+            "cardId": "card_c02ac978cfb2",
+            "priceCompare": {
+              "query": "小米移动电源 20000mAh",
+              "groups": [
+                {
+                  "priceCny": 118,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                  "specTokens": [
+                    "22.5w"
+                  ],
+                  "offerCount": 3,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 229,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                  "specTokens": [
+                    "45w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                  "specTokens": [
+                    "165w"
+                  ],
+                  "offerCount": 1,
+                  "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                },
+                {
+                  "priceCny": 269,
+                  "platform": "suning",
+                  "platformLabel": "苏宁易购",
+                  "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                  "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                  "specTokens": [
+                    "67w"
+                  ],
+                  "offerCount": 2,
+                  "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+                  "fetchedAt": 1798006970789,
+                  "orderable": false
+                }
+              ],
+              "bestIndex": null
+            },
+            "extra": {
+              "shopping": {
+                "stage": "candidates",
+                "title": "小米移动电源 20000mAh · 4选一",
+                "sortLabel": "按到手价",
+                "bestIndex": null,
+                "items": [
+                  {
+                    "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                    "price": 118,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                    "url": "https://product.suning.com/0070977076/12453911721.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 118,
+                        "url": "https://product.suning.com/0070977076/12453911721.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 119,
+                        "url": "https://product.suning.com/0010328335/12453911722.html",
+                        "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 199,
+                        "url": "https://product.suning.com/0070977076/12453579871.html",
+                        "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "price": 229,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                    "url": "https://product.suning.com/0070977076/12453588898.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 229,
+                        "url": "https://product.suning.com/0070977076/12453588898.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 239,
+                        "url": "https://product.suning.com/0010328335/12453588900.html",
+                        "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                    "price": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                    "url": "https://product.suning.com/0010328335/12453479463.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 269,
+                        "url": "https://product.suning.com/0010328335/12453479463.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  },
+                  {
+                    "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "price": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                    "url": "https://product.suning.com/0070977076/12453644869.html",
+                    "fetchedAt": 1798006970789,
+                    "fetchedAtLabel": "14:22",
+                    "offers": [
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 269,
+                        "url": "https://product.suning.com/0070977076/12453644869.html",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                        "orderable": false
+                      },
+                      {
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "price": 289,
+                        "url": "https://product.suning.com/0010328335/12453644867.html",
+                        "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                        "orderable": false
+                      }
+                    ],
+                    "orderable": false
+                  }
+                ],
+                "missingPlatforms": [
+                  {
+                    "platform": "taobao",
+                    "platformLabel": "淘宝",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "jd",
+                    "platformLabel": "京东",
+                    "reason": "login"
+                  },
+                  {
+                    "platform": "pdd",
+                    "platformLabel": "拼多多",
+                    "reason": "login"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+              }
+            }
+          }
+        ],
+        "blocks": [
+          {
+            "type": "card",
+            "card": {
+              "avatar": "NB",
+              "avatarStyle": "default",
+              "title": "比价结果：小米移动电源 20000mAh",
+              "items": [
+                {
+                  "type": "num",
+                  "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+                },
+                {
+                  "type": "num",
+                  "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+                },
+                {
+                  "type": "num",
+                  "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+                },
+                {
+                  "type": "num",
+                  "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+                  "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+                }
+              ],
+              "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+              "cardType": "price_compare",
+              "actions": [],
+              "speak": "",
+              "cardId": "card_c02ac978cfb2",
+              "priceCompare": {
+                "query": "小米移动电源 20000mAh",
+                "groups": [
+                  {
+                    "priceCny": 118,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                    "specTokens": [
+                      "22.5w"
+                    ],
+                    "offerCount": 3,
+                    "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+                    "fetchedAt": 1798006970789,
+                    "orderable": false
+                  },
+                  {
+                    "priceCny": 229,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                    "specTokens": [
+                      "45w"
+                    ],
+                    "offerCount": 2,
+                    "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+                    "fetchedAt": 1798006970789,
+                    "orderable": false
+                  },
+                  {
+                    "priceCny": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                    "specTokens": [
+                      "165w"
+                    ],
+                    "offerCount": 1,
+                    "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+                    "fetchedAt": 1798006970789,
+                    "orderable": false
+                  },
+                  {
+                    "priceCny": 269,
+                    "platform": "suning",
+                    "platformLabel": "苏宁易购",
+                    "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                    "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                    "specTokens": [
+                      "67w"
+                    ],
+                    "offerCount": 2,
+                    "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+                    "fetchedAt": 1798006970789,
+                    "orderable": false
+                  }
+                ],
+                "bestIndex": null
+              },
+              "extra": {
+                "shopping": {
+                  "stage": "candidates",
+                  "title": "小米移动电源 20000mAh · 4选一",
+                  "sortLabel": "按到手价",
+                  "bestIndex": null,
+                  "items": [
+                    {
+                      "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                      "price": 118,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                      "url": "https://product.suning.com/0070977076/12453911721.html",
+                      "fetchedAt": 1798006970789,
+                      "fetchedAtLabel": "14:22",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 118,
+                          "url": "https://product.suning.com/0070977076/12453911721.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 119,
+                          "url": "https://product.suning.com/0010328335/12453911722.html",
+                          "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 199,
+                          "url": "https://product.suning.com/0070977076/12453579871.html",
+                          "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    },
+                    {
+                      "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                      "price": 229,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                      "url": "https://product.suning.com/0070977076/12453588898.html",
+                      "fetchedAt": 1798006970789,
+                      "fetchedAtLabel": "14:22",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 229,
+                          "url": "https://product.suning.com/0070977076/12453588898.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 239,
+                          "url": "https://product.suning.com/0010328335/12453588900.html",
+                          "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    },
+                    {
+                      "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                      "price": 269,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                      "url": "https://product.suning.com/0010328335/12453479463.html",
+                      "fetchedAt": 1798006970789,
+                      "fetchedAtLabel": "14:22",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 269,
+                          "url": "https://product.suning.com/0010328335/12453479463.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    },
+                    {
+                      "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                      "price": 269,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                      "url": "https://product.suning.com/0070977076/12453644869.html",
+                      "fetchedAt": 1798006970789,
+                      "fetchedAtLabel": "14:22",
+                      "offers": [
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 269,
+                          "url": "https://product.suning.com/0070977076/12453644869.html",
+                          "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                          "orderable": false
+                        },
+                        {
+                          "platform": "suning",
+                          "platformLabel": "苏宁易购",
+                          "price": 289,
+                          "url": "https://product.suning.com/0010328335/12453644867.html",
+                          "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                          "orderable": false
+                        }
+                      ],
+                      "orderable": false
+                    }
+                  ],
+                  "missingPlatforms": [
+                    {
+                      "platform": "taobao",
+                      "platformLabel": "淘宝",
+                      "reason": "login"
+                    },
+                    {
+                      "platform": "jd",
+                      "platformLabel": "京东",
+                      "reason": "login"
+                    },
+                    {
+                      "platform": "pdd",
+                      "platformLabel": "拼多多",
+                      "reason": "login"
+                    }
+                  ],
+                  "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+                }
+              }
+            }
+          },
+          {
+            "type": "text",
+            "text": "只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。"
+          }
+        ],
+        "renderEnvelope": {
+          "version": 2,
+          "blocks": [
+            {
+              "type": "card",
+              "card": {
+                "avatar": "NB",
+                "avatarStyle": "default",
+                "title": "比价结果：小米移动电源 20000mAh",
+                "items": [
+                  {
+                    "type": "num",
+                    "text": "¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp"
+                  },
+                  {
+                    "type": "num",
+                    "text": "¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp"
+                  },
+                  {
+                    "type": "num",
+                    "text": "¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp"
+                  },
+                  {
+                    "type": "num",
+                    "text": "¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家",
+                    "thumbnailUrl": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp"
+                  }
+                ],
+                "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准",
+                "cardType": "price_compare",
+                "actions": [],
+                "speak": "",
+                "cardId": "card_c02ac978cfb2",
+                "priceCompare": {
+                  "query": "小米移动电源 20000mAh",
+                  "groups": [
+                    {
+                      "priceCny": 118,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                      "specTokens": [
+                        "22.5w"
+                      ],
+                      "offerCount": 3,
+                      "sourceUrl": "https://product.suning.com/0070977076/12453911721.html",
+                      "fetchedAt": 1798006970789,
+                      "orderable": false
+                    },
+                    {
+                      "priceCny": 229,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                      "specTokens": [
+                        "45w"
+                      ],
+                      "offerCount": 2,
+                      "sourceUrl": "https://product.suning.com/0070977076/12453588898.html",
+                      "fetchedAt": 1798006970789,
+                      "orderable": false
+                    },
+                    {
+                      "priceCny": 269,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                      "specTokens": [
+                        "165w"
+                      ],
+                      "offerCount": 1,
+                      "sourceUrl": "https://product.suning.com/0010328335/12453479463.html",
+                      "fetchedAt": 1798006970789,
+                      "orderable": false
+                    },
+                    {
+                      "priceCny": 269,
+                      "platform": "suning",
+                      "platformLabel": "苏宁易购",
+                      "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                      "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                      "specTokens": [
+                        "67w"
+                      ],
+                      "offerCount": 2,
+                      "sourceUrl": "https://product.suning.com/0070977076/12453644869.html",
+                      "fetchedAt": 1798006970789,
+                      "orderable": false
+                    }
+                  ],
+                  "bestIndex": null
+                },
+                "extra": {
+                  "shopping": {
+                    "stage": "candidates",
+                    "title": "小米移动电源 20000mAh · 4选一",
+                    "sortLabel": "按到手价",
+                    "bestIndex": null,
+                    "items": [
+                      {
+                        "title": "小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源",
+                        "price": 118,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                        "url": "https://product.suning.com/0070977076/12453911721.html",
+                        "fetchedAt": 1798006970789,
+                        "fetchedAtLabel": "14:22",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 118,
+                            "url": "https://product.suning.com/0070977076/12453911721.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 119,
+                            "url": "https://product.suning.com/0010328335/12453911722.html",
+                            "image": "https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 199,
+                            "url": "https://product.suning.com/0070977076/12453579871.html",
+                            "image": "https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      },
+                      {
+                        "title": "小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量",
+                        "price": 229,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                        "url": "https://product.suning.com/0070977076/12453588898.html",
+                        "fetchedAt": 1798006970789,
+                        "fetchedAtLabel": "14:22",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 229,
+                            "url": "https://product.suning.com/0070977076/12453588898.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 239,
+                            "url": "https://product.suning.com/0010328335/12453588900.html",
+                            "image": "https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      },
+                      {
+                        "title": "小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证",
+                        "price": 269,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                        "url": "https://product.suning.com/0010328335/12453479463.html",
+                        "fetchedAt": 1798006970789,
+                        "fetchedAtLabel": "14:22",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 269,
+                            "url": "https://product.suning.com/0010328335/12453479463.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      },
+                      {
+                        "title": "小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量",
+                        "price": 269,
+                        "platform": "suning",
+                        "platformLabel": "苏宁易购",
+                        "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                        "url": "https://product.suning.com/0070977076/12453644869.html",
+                        "fetchedAt": 1798006970789,
+                        "fetchedAtLabel": "14:22",
+                        "offers": [
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 269,
+                            "url": "https://product.suning.com/0070977076/12453644869.html",
+                            "image": "/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp",
+                            "orderable": false
+                          },
+                          {
+                            "platform": "suning",
+                            "platformLabel": "苏宁易购",
+                            "price": 289,
+                            "url": "https://product.suning.com/0010328335/12453644867.html",
+                            "image": "https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e",
+                            "orderable": false
+                          }
+                        ],
+                        "orderable": false
+                      }
+                    ],
+                    "missingPlatforms": [
+                      {
+                        "platform": "taobao",
+                        "platformLabel": "淘宝",
+                        "reason": "login"
+                      },
+                      {
+                        "platform": "jd",
+                        "platformLabel": "京东",
+                        "reason": "login"
+                      },
+                      {
+                        "platform": "pdd",
+                        "platformLabel": "拼多多",
+                        "reason": "login"
+                      }
+                    ],
+                    "footer": "各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准"
+                  }
+                }
+              },
+              "cardType": "price_compare"
+            }
+          ],
+          "meta": {
+            "sceneId": "tool_cards",
+            "failures": [],
+            "cardTypes": [
+              "price_compare"
+            ],
+            "forms": [],
+            "blockTypes": [
+              "card",
+              "text"
+            ],
+            "preSceneIds": [],
+            "bodyRewritten": false,
+            "v1Compatible": true
+          }
+        },
+        "messageId": "assistant-probe-mxzqxawi-b3",
+        "traceId": "probe-mxzqxawi",
+        "threadId": "probe-mobile-shopping-mxzqx6kx",
+        "order": 1798006971479,
+        "bubbles": [
+          {
+            "id": "assistant-probe-mxzqxawi",
+            "text": "只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。",
+            "order": 1798006971479
+          },
+          {
+            "id": "assistant-probe-mxzqxawi-b2",
+            "text": "日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+            "order": 1798006972867
+          },
+          {
+            "id": "assistant-probe-mxzqxawi-b3",
+            "text": "[AGENT_RESULT_CARD_START]\n{\"avatar\":\"NB\",\"avatarStyle\":\"default\",\"title\":\"比价结果：小米移动电源 20000mAh\",\"items\":[{\"type\":\"num\",\"text\":\"¥118 [苏宁易购] 小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源  等3家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\"},{\"type\":\"num\",\"text\":\"¥229 [苏宁易购] 小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\"},{\"type\":\"num\",\"text\":\"¥269 [苏宁易购] 小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电  等2家\",\"thumbnailUrl\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\",\"cardType\":\"price_compare\",\"actions\":[],\"speak\":\"\",\"cardId\":\"card_c02ac978cfb2\",\"priceCompare\":{\"query\":\"小米移动电源 20000mAh\",\"groups\":[{\"priceCny\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"specTokens\":[\"22.5w\"],\"offerCount\":3,\"sourceUrl\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"specTokens\":[\"45w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"specTokens\":[\"165w\"],\"offerCount\":1,\"sourceUrl\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"orderable\":false},{\"priceCny\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"specTokens\":[\"67w\"],\"offerCount\":2,\"sourceUrl\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"orderable\":false}],\"bestIndex\":null},\"extra\":{\"shopping\":{\"stage\":\"candidates\",\"title\":\"小米移动电源 20000mAh · 4选一\",\"sortLabel\":\"按到手价\",\"bestIndex\":null,\"items\":[{\"title\":\"小米自带线充电宝20000 22.5W浅灰色双向快充小巧大容量便携移动电源\",\"price\":118,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":118,\"url\":\"https://product.suning.com/0070977076/12453911721.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970862-826a7361.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":119,\"url\":\"https://product.suning.com/0010328335/12453911722.html\",\"image\":\"https://imgservice4.suning.cn/uimg1/b2c/image/1n8k8MPW0aGs_egI19iNKw.png_400w_400h_4e\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":199,\"url\":\"https://product.suning.com/0070977076/12453579871.html\",\"image\":\"https://imgservice2.suning.cn/uimg1/b2c/image/z6FQ4L9RlujGFYhIDkwwXg.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 45W浅咖色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":229,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":229,\"url\":\"https://product.suning.com/0070977076/12453588898.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970867-dc607d74.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":239,\"url\":\"https://product.suning.com/0010328335/12453588900.html\",\"image\":\"https://imgservice3.suning.cn/uimg1/b2c/image/wTLQEbrEyfBpFq_BLk5BkQ.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米自带线充电宝20000 165W可带飞机自带线快充移动电源3C认证\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0010328335/12453479463.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970876-54db2044.webp\",\"orderable\":false}],\"orderable\":false},{\"title\":\"小米充电宝自带线20000 67W浅蓝色可上飞机3c认证2026新款移动电源充电快充大容量\",\"price\":269,\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"fetchedAt\":1798006970789,\"fetchedAtLabel\":\"14:22\",\"offers\":[{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":269,\"url\":\"https://product.suning.com/0070977076/12453644869.html\",\"image\":\"/agent/images/probe-mobile-shopping-mxzqx6kx/1798006970841-20ca1450.webp\",\"orderable\":false},{\"platform\":\"suning\",\"platformLabel\":\"苏宁易购\",\"price\":289,\"url\":\"https://product.suning.com/0010328335/12453644867.html\",\"image\":\"https://imgservice1.suning.cn/uimg1/b2c/image/woHP89HN3eDCk1cUpGLBbw.jpg_400w_400h_4e\",\"orderable\":false}],\"orderable\":false}],\"missingPlatforms\":[{\"platform\":\"taobao\",\"platformLabel\":\"淘宝\",\"reason\":\"login\"},{\"platform\":\"jd\",\"platformLabel\":\"京东\",\"reason\":\"login\"},{\"platform\":\"pdd\",\"platformLabel\":\"拼多多\",\"reason\":\"login\"}],\"footer\":\"各组规格不一致（如容量/数量不同），仅列报价不作最低价结论 · 信息为实时抓取，以下单结算页为准\"}}}\n[AGENT_RESULT_CARD_END]\n\n只拿到苏宁的价，淘宝、京东、拼多多都要登录，没取到。苏宁这几个都是 20000mAh 自带线款：\n\n| 型号 | 功率 | 颜色 | 价格 |\n|---|---|---|---|\n| 自带线 20000 | 22.5W | 浅灰 | ¥118 |\n| 自带线 20000 | 22.5W | 深灰 | ¥119 |\n| 自带线 20000 | 45W | 浅咖 | ¥229 |\n| 自带线 20000 | 45W | 浅蓝 | ¥239 |\n| 自带线 20000 | 165W | — | ¥269 |\n| 自带线 20000 | 67W | 浅蓝 | ¥269 |\n\n同款不同色还有 22.5W 的 ¥199 和 45W 的 ¥239，差价挺怪，像是不同批次。\n日常用 22.5W 那款 ¥118 就够了；想快点充笔记本电脑，再上 45W 或 165W 的。要我在淘宝京东也查一遍，得先扫码登录。",
+            "order": 1798006972873
+          }
+        ],
+        "progressPreview": true,
+        "utterance": {
+          "id": "probe-mxzqxawi",
+          "segments": 1,
+          "keptSegments": 1,
+          "collapse": false,
+          "collapseReason": "none",
+          "bookkeepingOnly": false
+        },
+        "toolCalls": []
+      }
+    }
+  ]
+}

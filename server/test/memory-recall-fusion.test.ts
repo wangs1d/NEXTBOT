@@ -128,7 +128,11 @@ async function withFusionHarness(
   try {
     fts.indexMemories(
       "user-1",
-      GOLDEN_CORPUS.map((m) => ({ id: m.id, memory: m.content, metadata: { context: "main" } })),
+      GOLDEN_CORPUS.map((m) => ({
+        id: m.id,
+        memory: m.content,
+        metadata: { context: "main", sourceRole: "user" },
+      })),
     );
 
     const idOf = (content: string): string =>
@@ -155,6 +159,7 @@ async function withFusionHarness(
           content: GOLDEN_CORPUS.find((m) => m.id === id)!.content,
           score: 0.5,
           highSignal: false,
+          sourceRole: "user",
         })),
       };
       const fakeRetrieval = {

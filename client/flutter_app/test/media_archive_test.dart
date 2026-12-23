@@ -61,6 +61,42 @@ void main() {
       expect(MediaArchive.shouldArchive("/agent/images/u/a.png"), isFalse);
     });
 
+    test("语音条进归档（2026-12-21：语音也要本地永久保存）", () {
+      expect(
+        MediaArchive.shouldArchive(
+          "https://api.nextbot.top/agent/voice/messages/u/9f1c.mp3",
+        ),
+        isTrue,
+      );
+      // 其他音视频不误收：归档只认语音条这条路径。
+      expect(MediaArchive.shouldArchive("http://h/media/a.mp4"), isFalse);
+      expect(MediaArchive.shouldArchive("http://h/agent/voice/a.mp3"), isFalse);
+    });
+
+    test("用户照片进归档（2026-12-21：独立域 90 天，本地永久）", () {
+      // 服务端把用户照片从生成图中拆出来（/agent/user-images/），归档白名单
+      // 必须同步，否则换设备拉回的照片只进可淘汰缓存，空间一紧就没了。
+      expect(
+        MediaArchive.shouldArchive(
+          "https://api.nextbot.top/agent/user-images/u/a.webp",
+        ),
+        isTrue,
+      );
+      expect(
+        MediaArchive.shouldArchive(
+          "https://api.nextbot.top/agent/user-images/u/a.webp?w=400",
+        ),
+        isTrue,
+      );
+      // 缩略图地址也要走同一套（聊天卡片 / 资料库网格拼 w=400）。
+      expect(
+        MediaArchive.cardThumbUrl(
+          "https://api.nextbot.top/agent/user-images/u/a.webp",
+        ),
+        "https://api.nextbot.top/agent/user-images/u/a.webp?w=400",
+      );
+    });
+
     test("token / userId 进不了归档键（换 token 不重下）", () {
       expect(
         MediaArchive.stableUrl(
@@ -107,9 +143,10 @@ void main() {
       );
       expect(f, isNotNull);
       expect(f!.lengthSync(), png.length);
-      // 归档必须落在「本地文件夹」（外部应用目录下的 media_archive/），
-      // 不是系统相册、也不是文件管理器看不见的私有沙盒。
-      expect(f.path, contains("external"));
+      // 归档必须落在 media_archive/ 目录，不是系统相册。
+      // 真机 Android 由 _baseDir() 优先 getExternalStorageDirectory()（外部
+      // 应用目录，文件管理器可见）；桌面 / 无外部存储的环境回退应用支持目录，
+      // 所以这里只断言归档根目录名，不把平台路径写死。
       expect(f.path, contains("media_archive"));
     });
 

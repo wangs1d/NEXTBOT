@@ -53,4 +53,4 @@ jobs:
           docker build -f client/web/Dockerfile -t nextbot-web-engineering client/web
       - name: Verify runtime workspace links, worker script and static assets
         run: |
-          docker run --rm --entrypoint node nextbot-engineering --input-type=module -e 'import fs from "node:fs"; for (const name of ["@nextbot/agent-world", "@nextbot/agent-protocol", "@nextbot/picture"]) console.log(import.meta.resolve(name)); for (const path of ["dist/index.js", "dist/services/workers/image-worker.mjs", "web/chat/index.html", "models/bge-small-zh-v1.5/vocab.txt"]) fs.accessSync(path);'
+          docker run --rm --entrypoint node nextbot-engineering --input-type=module -e 'import fs from "node:fs"; for (const name of ["@nextbot/agent-world", "@nextbot/agent-protocol", "@nextbot/picture"]) console.log(import.meta.resolve(name)); for (const path of ["dist/index.js", "dist/services/workers/image-worker.mjs", "web/chat/index.html"]) fs.accessSync(path);'

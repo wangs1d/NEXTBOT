@@ -508,8 +508,8 @@ export class ShoppingOrderService {
     let leaseTransferred = false;
 
     try {
-      // 落页稳定后再过登录门（SPA/跳转需要时间）
-      await lease.page.waitForTimeout(2_500).catch(() => {});
+      // 落页稳定后再过登录门（SPA/跳转需要时间）；匿名只读取数不等登录门也不白等这 2.5s
+      if (!opts.skipLoginGate) await lease.page.waitForTimeout(2_500).catch(() => {});
       const tSettle = Date.now();
       const gate = opts.skipLoginGate
         ? null
@@ -1210,6 +1210,8 @@ export class ShoppingOrderService {
       suppressHandoff,
       // 免登录站点（苏宁/什么值得买）不因「没有 Cookie」被门禁挡住
       allowAnonymous: adapter.authMode === "anonymous",
+      // 匿名站没有登录墙：跳过登录门（detectLoginPage + 1.5s 二次检测），省 ~4s/家
+      skipLoginGate: adapter.authMode === "anonymous",
     });
   }
 
@@ -1963,6 +1965,8 @@ export class ShoppingOrderService {
         orderId: submitResult.orderId,
         localOrderId,
         itemTitle: pending.snapshot.itemTitle,
+        unitPrice: pending.snapshot.unitPrice,
+        quantity: pending.snapshot.quantity,
         totalPrice: pending.snapshot.totalPrice,
         currency: pending.snapshot.currency,
         paymentUrl: submitResult.paymentUrl,

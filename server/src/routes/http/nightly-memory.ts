@@ -4,7 +4,7 @@ import { getNightlyMemoryTaskService } from "../../services/nightly-memory-task-
 import { getDailyChatSyncService } from "../../services/daily-chat-sync-service.js";
 import type { ChatSyncRecord } from "../../services/daily-chat-sync-service.js";
 import { getHumanLikeMemoryService } from "../../services/human-like-memory-service.js";
-import { getAgenticMemoryRuntime } from "../../agentic-memory/index.js";
+import { getAgenticMemoryRuntime, getMemoryComponents } from "../../agentic-memory/index.js";
 import { getMemoryConsolidationService } from "../../services/memory-consolidation-service.js";
 
 export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
@@ -51,7 +51,20 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
     }
   });
 
-  app.get("/api/nightly-memory/reports/latest", async (_request, reply) => {
+  // 夜间报告按请求者裁剪：只返回该 actor 自己的条目（其他 actor 的 id / stage notes 不出现）
+  const scopeReportToActor = (report: any, actorId: string) => {
+    if (!report) return null;
+    const actorIds: string[] = Array.isArray(report.actorIds) ? report.actorIds : [];
+    const reports = Array.isArray(report.reports)
+      ? report.reports.filter((r: { actorId?: string }) => r?.actorId === actorId)
+      : [];
+    if (!actorIds.includes(actorId) && reports.length === 0) return null;
+    return { runAt: report.runAt, actorIds: [actorId], reports };
+  };
+
+  app.get("/api/nightly-memory/reports/latest", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const service = getNightlyMemoryTaskService();
     if (!service) {
       return reply.status(503).send({
@@ -59,26 +72,34 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
       });
     }
     return {
-      report: service.getLatestReport(),
+      report: scopeReportToActor(service.getLatestReport(), actorId),
       timestamp: new Date().toISOString(),
     };
   });
 
-  app.get("/api/nightly-memory/reports", async (_request, reply) => {
+  app.get("/api/nightly-memory/reports", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const service = getNightlyMemoryTaskService();
     if (!service) {
       return reply.status(503).send({
         error: "Nightly memory service not initialized",
       });
     }
+    const reports = service
+      .getRecentReports()
+      .map((report) => scopeReportToActor(report, actorId))
+      .filter((report): report is NonNullable<typeof report> => report !== null);
     return {
-      reports: service.getRecentReports(),
-      count: service.getRecentReports().length,
+      reports,
+      count: reports.length,
       timestamp: new Date().toISOString(),
     };
   });
 
-  app.get("/api/nightly-memory/policy", async (_request, reply) => {
+  app.get("/api/nightly-memory/policy", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const memory = getHumanLikeMemoryService();
     if (!memory) {
       return reply.status(503).send({ error: "Human-like memory service not initialized" });
@@ -90,7 +111,9 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.get("/api/nightly-memory/stats", async (_request, reply) => {
+  app.get("/api/nightly-memory/stats", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const service = getNightlyMemoryTaskService();
 
     if (!service) {
@@ -101,7 +124,8 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
 
     try {
       // 统计来自 daily-chat-sync 持久层（原实现误用浏览器 localStorage，服务端必然 500）
-      const sync = getDailyChatSyncService().getSyncStatus();
+      // 隔离收尾：只统计请求者自己的同步记录
+      const sync = getDailyChatSyncService().getSyncStatus(actorId);
       const actorStats = sync.actorStats ?? [];
       const days = new Set(actorStats.map((s) => s.day));
       const today = new Date().toISOString().split("T")[0];
@@ -124,6 +148,9 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
   });
 
   app.post<{ Body: ChatSyncRecord }>("/api/chat/sync", async (request, reply) => {
+    // 身份从请求凭据裁决：不接受客户端自报 actorId，避免把记录写进别人的同步分区
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const syncService = getDailyChatSyncService();
     
     if (!syncService) {
@@ -134,9 +161,9 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
     }
 
     try {
-      const record = request.body;
+      const record = { ...(request.body ?? {}), actorId } as ChatSyncRecord;
       
-      if (!record.actorId || !record.day || !Array.isArray(record.messages)) {
+      if (!record.day || !Array.isArray(record.messages)) {
         return reply.status(400).send({
           error: "Invalid sync record format",
           success: false,
@@ -172,7 +199,7 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
     return syncService.getSyncStatus(actorId);
   });
 
-  // ─── 记忆管理层手动触发（lifecycle 巡检 / 统一写入者固化） ───
+  // ─── 记忆管理层手动触发（主库维护：情景 TTL 归档 / 遗忘清理 / L0 过期事件 / 向量 outbox 补齐） ───
 
   app.post("/api/memory/lifecycle/run", async (_request, reply) => {
     const runtime = getAgenticMemoryRuntime();
@@ -183,6 +210,8 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
       });
     }
     try {
+      // SQLite 索引（唯一运行档）下 runCycle 直接委托 memory-primary.runMaintenance()，
+      // 不再执行旧 Mem0 的 TTL 归档 / 语义去重 / LLM 审查。
       const result = await runtime.lifecycle.runCycle();
       return { success: true, result, triggeredAt: new Date().toISOString() };
     } catch (err) {
@@ -193,16 +222,23 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
     }
   });
 
-  // 遗忘可观测：上一轮 cycle 结果 / 去重游标 / LLM 审查时间 / 当前归档量
-  app.get("/api/memory/lifecycle/stats", async (_request, reply) => {
+  // 遗忘/维护可观测：只回报请求者自己的主库规模（跨用户聚合计数不再下发）
+  app.get("/api/memory/lifecycle/stats", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
     const runtime = getAgenticMemoryRuntime();
     if (!runtime) {
       return reply.status(503).send({
         error: "Agentic memory runtime not initialized",
       });
     }
+    const snapshot = runtime.lifecycle.getStatsSnapshot();
     return {
-      stats: runtime.lifecycle.getStatsSnapshot(),
+      stats: {
+        lastCycleAt: snapshot.lastCycleAt,
+        llmReviewLastAt: snapshot.llmReviewLastAt,
+      },
+      primary: getMemoryComponents().primary?.getStats(actorId) ?? null,
       timestamp: new Date().toISOString(),
     };
   });

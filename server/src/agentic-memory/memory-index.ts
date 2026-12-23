@@ -21,6 +21,9 @@ export interface MemoryIndex {
   }): Promise<{ results?: MemoryIndexItem[] }>;
   search(query: string, options?: MemoryIndexQuery): Promise<{ results?: MemoryIndexItem[] }>;
   getAll(options?: MemoryIndexQuery): Promise<{ results?: MemoryIndexItem[] }>;
-  delete(id: string): Promise<unknown>;
-  update(id: string, text: string): Promise<unknown>;
+  /** `actorId` 可选：传入时只删除归属于该 actor 的行（防御性隔离，未命中抛错/无变化） */
+  delete(id: string, actorId?: string): Promise<unknown>;
+  update(id: string, text: string, actorId?: string): Promise<unknown>;
+  /** 可选：按 id 取单条（只读投影的 O(1) 归属校验/删除前读取原文用；传 actorId 时只返回归属该 actor 的行） */
+  getById?(id: string, actorId?: string): Promise<MemoryIndexItem | null>;
 }

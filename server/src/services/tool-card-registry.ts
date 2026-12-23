@@ -637,6 +637,12 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
       const rec = (g ?? {}) as Record<string, unknown>;
       const offers = Array.isArray(rec.offers) ? rec.offers : [];
       if (offers.length === 0) continue;
+      // 抓取时刻按北京时间 HH:mm 下发（V5 卡面「实时抓取 22:10」），不写死。
+      const clockOf = (ms: unknown): string => {
+        if (typeof ms !== "number" || ms <= 0) return "";
+        const d = new Date(ms + 8 * 3600_000);
+        return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+      };
       const best = (offers[0] ?? {}) as Record<string, unknown>;
       const price = num(best.priceCny);
       const platform = str(best.platform);
@@ -693,6 +699,23 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
         ...(str(best.url) ? { url: str(best.url) } : {}),
         // 抓取时刻：卡片标注「价格来自哪、什么时候抓的」
         ...(typeof best.fetchedAt === "number" ? { fetchedAt: best.fetchedAt } : {}),
+        ...(clockOf(best.fetchedAt) ? { fetchedAtLabel: clockOf(best.fetchedAt) } : {}),
+        // 跨平台报价（V5 商品页「哪里买」真实卖家列表）：只收有真实价格的条目。
+        offers: offers
+          .map((o) => (o ?? {}) as Record<string, unknown>)
+          .filter((o) => num(o.priceCny) != null)
+          .map((o) => {
+            const op = str(o.platform);
+            return {
+              platform: op,
+              platformLabel: labelOf(op),
+              ...(str(o.shop) ? { shop: str(o.shop).slice(0, 12) } : {}),
+              price: num(o.priceCny),
+              ...(str(o.url) ? { url: str(o.url) } : {}),
+              ...(str(o.imageUrl) ? { image: str(o.imageUrl) } : {}),
+              orderable: platformSupportsCheckout(op),
+            };
+          }),
         // 这家能不能真的下单（2026-11-06 改判据）：看 adapter 的 supportsCheckout
         // ——只有情报站（什么值得买）不可下单。苏宁这类「搜索免登录、结算要登录」
         // 的平台依然 true：登录在卡内扫码完成，不再一票否决（否则免登录源全被
@@ -863,6 +886,8 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
             ? { expiresAt: new Date(expiresAt).toISOString() }
             : {}),
           rows,
+          platformLabel,
+          ...(str(r.itemImage) ? { image: str(r.itemImage) } : {}),
           ...(total != null ? { total: `¥${total}`, totalLabel: "合计" } : {}),
           note: "确认令牌有时效，过期需重新生成 · 确认后只提交订单，扣款在支付环节由你确认",
           // cardAction 是卡内动作的**唯一**触发凭据（2026-11-06）：客户端点击后
@@ -876,6 +901,10 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
             platform,
             ...(str(r.item) ? { item: str(r.item) } : {}),
             ...(str(r.confirmationToken) ? { confirmationToken: str(r.confirmationToken) } : {}),
+            // 商品摘要在确认 → 下单 → 汇总卡之间透传（客户端原样回传，不做解释）
+            ...(itemTitle ? { title: itemTitle } : {}),
+            ...(str(r.itemImage) ? { image: str(r.itemImage) } : {}),
+            quantity: qty,
           },
         },
       },
@@ -942,6 +971,17 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
           title,
           statusLabel,
           nodes,
+          // V5/V3 物流卡需要金额与单号；平台没回吐就不给（客户端回退旧卡），不编造。
+          ...(num(first.totalPrice) != null ? { price: num(first.totalPrice) } : {}),
+          ...(str(first.orderId) ? { orderNo: str(first.orderId) } : {}),
+          ...(str(r.platform)
+            ? {
+                platformLabel:
+                  (BROWSER_SESSION_SITES as Record<string, { label: string } | undefined>)[
+                    str(r.platform)
+                  ]?.label ?? str(r.platform),
+              }
+            : {}),
         },
       },
     };
@@ -1679,12 +1719,19 @@ function containsStructuredMarker(text: string): boolean {
  * 同一张卡跨阶段重算（full 主链路 + done 兜底）cardId 恒一致，附卡去重
  * 才能幂等；时间戳随机 id 曾致提醒确认卡两端双卡。
  */
-export function buildCardMarker(payload: ToolCardPayload, leadText: string): string {
+/**
+ * ToolCardPayload → 客户端 AgentResultData JSON（与 buildCardMarker 内嵌的
+ * 卡 JSON 逐字段一致，含内容寻址 cardId）。供「工具一返回就推结构化卡」
+ * 的流式推卡与 done 帧定稿共用同一形态，两端渲染/动作回传不断层。
+ */
+export function toClientCardJson(
+  payload: ToolCardPayload,
+): Record<string, unknown> {
   // 场景自带语义 cardId（如行程需求卡 req_days）时保留；否则内容寻址生成
   const selfId = (payload as unknown as Record<string, unknown>).cardId;
   const cardId =
     typeof selfId === "string" && selfId.trim() ? selfId : stableCardId(payload);
-  const json = JSON.stringify({
+  return {
     avatar: "NB",
     avatarStyle: "default",
     title: payload.title,
@@ -1707,7 +1754,11 @@ export function buildCardMarker(payload: ToolCardPayload, leadText: string): str
     ...(payload.priceCompare ? { priceCompare: payload.priceCompare } : {}),
     ...(payload.extra ? { extra: payload.extra } : {}),
     ...(payload.travelNav ? { travelNav: payload.travelNav } : {}),
-  });
+  };
+}
+
+export function buildCardMarker(payload: ToolCardPayload, leadText: string): string {
+  const json = JSON.stringify(toClientCardJson(payload));
   const parts: string[] = [];
   if (leadText.trim()) parts.push(leadText.trim());
   parts.push(`[AGENT_RESULT_CARD_START]\n${json}\n[AGENT_RESULT_CARD_END]`);

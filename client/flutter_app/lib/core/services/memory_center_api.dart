@@ -244,6 +244,33 @@ class MemoryCenterMemory {
   }
 }
 
+/// 记忆页「我记得的第一次」里程碑（服务端从对话轮次派生，无独立存储）。
+class MemoryCenterMilestone {
+  const MemoryCenterMilestone({
+    required this.id,
+    required this.label,
+    required this.date,
+    this.quote = "",
+  });
+
+  final String id;
+  final String label;
+
+  /// ISO 时间字符串（客户端格式化为 MM.DD）。
+  final String date;
+
+  /// 对方当时的原话片段（不带引号）。
+  final String quote;
+
+  static MemoryCenterMilestone fromJson(Map<String, dynamic> json) =>
+      MemoryCenterMilestone(
+        id: json["id"]?.toString() ?? "",
+        label: json["label"]?.toString() ?? "",
+        date: json["date"]?.toString() ?? "",
+        quote: json["quote"]?.toString() ?? "",
+      );
+}
+
 /// GET /api/memory-center 全量数据。
 class MemoryCenterData {
   const MemoryCenterData({
@@ -261,6 +288,7 @@ class MemoryCenterData {
     this.episodic = const <MemoryCenterMemory>[],
     this.commitments = const <MemoryCenterMemory>[],
     this.longTerm = const <MemoryCenterMemory>[],
+    this.milestones = const <MemoryCenterMilestone>[],
   });
 
   final String revision;
@@ -280,6 +308,9 @@ class MemoryCenterData {
   final List<MemoryCenterMemory> episodic;
   final List<MemoryCenterMemory> commitments;
   final List<MemoryCenterMemory> longTerm;
+
+  /// 我记得的第一次（服务端读模型派生；旧服务端不返回时为空）。
+  final List<MemoryCenterMilestone> milestones;
 
   static MemoryCenterData fromJson(Map<String, dynamic> json) {
     final Map<String, dynamic> learning =
@@ -364,6 +395,12 @@ class MemoryCenterData {
               MemoryCenterMemory.fromJson(e, kind: "longTerm"))
           .where((MemoryCenterMemory m) => m.text.isNotEmpty)
           .toList(),
+      milestones: ((memories["milestones"] as List<dynamic>?) ?? <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .map(MemoryCenterMilestone.fromJson)
+          .where((MemoryCenterMilestone m) =>
+              m.label.isNotEmpty && m.date.isNotEmpty)
+          .toList(),
     );
   }
 }
@@ -416,6 +453,34 @@ class MemoryCenterActionResult {
       error: json["error"]?.toString() ?? "",
     );
   }
+}
+
+/// 导入记忆预览出来的一条事实（POST /api/memory-center/memories/import 非确认态）。
+class MemoryImportFact {
+  const MemoryImportFact({required this.text, this.duplicate = false});
+
+  final String text;
+
+  /// 长期记忆里已经有同一句（确认写入时会跳过）。
+  final bool duplicate;
+}
+
+/// 导入记忆预览结果。
+class MemoryImportPreview {
+  const MemoryImportPreview({
+    required this.ok,
+    this.facts = const <MemoryImportFact>[],
+    this.skippedSensitive = 0,
+    this.error = "",
+  });
+
+  final bool ok;
+  final List<MemoryImportFact> facts;
+  final int skippedSensitive;
+  final String error;
+
+  int get freshCount =>
+      facts.where((MemoryImportFact f) => !f.duplicate).length;
 }
 
 /// 缓存是否过期：只有双方都有 revision 且不一致才算过期。
@@ -541,4 +606,60 @@ class MemoryCenterApi {
   /// 第六阶段：按类别一键清空记忆（episodic / commitments / long_term / pending）。
   Future<MemoryCenterActionResult> clearScope(String scope) =>
       _post("/api/memory-center/clear", <String, dynamic>{"scope": scope});
+
+  /// 导入记忆第一步：把别的 AI 整理好的 Markdown 记忆快照解析成可确认的事实句（不落库）。
+  Future<MemoryImportPreview> previewMemoryImport(String markdown) async {
+    try {
+      final Uri uri =
+          Uri.parse("$_baseUrl/api/memory-center/memories/import");
+      final http.Response res = await _client
+          .post(
+            uri,
+            headers: _headers(uri),
+            body: jsonEncode(<String, dynamic>{
+              "actorId": ApiConfig.effectiveActorId,
+              "markdown": markdown,
+              "confirm": false,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
+      final Map<String, dynamic> json =
+          decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+      final List<MemoryImportFact> facts =
+          ((json["facts"] as List<dynamic>?) ?? <dynamic>[])
+              .whereType<Map<String, dynamic>>()
+              .map((Map<String, dynamic> e) => MemoryImportFact(
+                    text: e["text"]?.toString() ?? "",
+                    duplicate: e["duplicate"] == true,
+                  ))
+              .where((MemoryImportFact f) => f.text.isNotEmpty)
+              .toList();
+      final dynamic counts = json["counts"];
+      final int skipped = (json["skippedSensitive"] as num?)?.toInt() ??
+          (counts is Map<String, dynamic>
+              ? (counts["skippedSensitive"] as num?)?.toInt() ?? 0
+              : 0);
+      return MemoryImportPreview(
+        ok: json["ok"] == true && facts.isNotEmpty,
+        facts: facts,
+        skippedSensitive: skipped,
+        error: json["error"]?.toString() ?? "",
+      );
+    } catch (e) {
+      return const MemoryImportPreview(ok: false, error: "读不出来，检查一下网络再试");
+    }
+  }
+
+  /// 导入记忆第二步：用户过目确认后写入长期记忆（服务端按文本去重，幂等）。
+  Future<MemoryCenterActionResult> confirmMemoryImport(
+    List<String> facts, {
+    String? idempotencyKey,
+  }) =>
+      _post("/api/memory-center/memories/import", <String, dynamic>{
+        "confirm": true,
+        "facts": facts,
+        if (idempotencyKey != null && idempotencyKey.isNotEmpty)
+          "idempotencyKey": idempotencyKey,
+      });
 }

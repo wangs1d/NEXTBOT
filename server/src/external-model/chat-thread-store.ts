@@ -1,5 +1,7 @@
 import type { ChatCompletionContentPart, ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { hasRenderDeclaration, stripRenderDeclarations } from "../utils/render-declaration.js";
+import { canonicalizeDisplayMarkers, stripUnknownProtocolTags } from "../utils/protocol-markers.js";
+import { stripBubbleSplitMarkers } from "../agent/delivery-form.js";
 
 import { adoptLegacyMasterDelegateThread, adoptPrimaryThreadFromMasterThread } from "./chat-thread-adopt.js";
 import { masterChatSessionId } from "../agent/master-chat-session.js";
@@ -77,9 +79,15 @@ function stripProtocolMarkersForThread(text: string): string {
   // 落库即成永久上下文污染——下一轮模型看到「自己说过」，再复读，自我维持。
   // 线程是 LLM 上下文的唯一事实源，必须在写入前剥干净。
   let out = stripSystemReminderBlocks(text);
+  // 跨模型变体归一：全角/小写/隔写的展示标记统一成规范形再落上下文
+  out = canonicalizeDisplayMarkers(out);
   out = out.replace(THREAD_NEXT_UP_BLOCK_RE, "");
   out = out.replace(THREAD_NEXT_UP_ORPHAN_RE, "");
+  // 分泡分隔符是流式切条信号，不是模型该在历史里复读的内容
+  out = stripBubbleSplitMarkers(out);
   out = stripRenderDeclarations(out, ["HINT", "AS"]);
+  // 模型自造协议标签（[REMEDY] 等）也不能写进线程历史，否则下一轮继续被模仿
+  out = stripUnknownProtocolTags(out);
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -2334,7 +2342,9 @@ export class ChatThreadStore {
         m &&
         m.role === "assistant" &&
         typeof m.content === "string" &&
-        (THREAD_PROTOCOL_ANY_RE.test(m.content) || hasRenderDeclaration(m.content))
+        (THREAD_PROTOCOL_ANY_RE.test(m.content) ||
+          hasRenderDeclaration(m.content) ||
+          /[<＜﹤《]{3}\s*SPLIT\s*[>＞﹥》]{3}/i.test(m.content))
       ) {
         annotated[i] = { ...m, content: stripProtocolMarkersForThread(m.content) };
       }

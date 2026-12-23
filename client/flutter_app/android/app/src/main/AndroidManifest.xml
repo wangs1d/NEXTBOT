@@ -118,6 +118,15 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="nextbot" android:host="push"/>
             </intent-filter>
+            <!-- 智能家居 Home Assistant OAuth 回调（2026-12-22）：HA 授权页 302 到
+                 nextbot://home-auth?code=...&state=...；应用内 WebView 也会直接拦截，
+                 这里注册给系统浏览器兜底时把 App 拉回前台。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="nextbot" android:host="home-auth"/>
+            </intent-filter>
             <!-- 图标长按快捷方式（2026-11-23 §8.1）：记一下 / 拍一下 / 问一下。
                  静态 shortcuts 不需要运行时注册，也就没有「第一次装好长按没入口」
                  那种要等 Launcher 拉一遍的时序问题。 -->

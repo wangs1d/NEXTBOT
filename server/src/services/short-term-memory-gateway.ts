@@ -4,6 +4,7 @@ import { writeJsonAtomic } from "../storage/atomic-json.js";
 import { join } from "node:path";
 import { Bm25LiteIndex } from "../agent/retrieval/bm25-lite.js";
 import { unifiedMemoryScore } from "./memory-record-utils.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
 import { USER_FACT_RE, USER_PREFERENCE_RE, classifyMemorySentence } from "./memory-signal-rules.js";
 import {
   emotionalSalience,
@@ -524,32 +525,35 @@ export class ShortTermMemoryGatewayService {
   }
 
   reconcileTaskAfterTurn(sessionId: string, userText: string, assistantText: string): TaskTurnDisposition {
+    // 进入短期记忆前统一净化：carryForward/episodic 原文会被每轮注回 prompt，
+    // 不能把 [RENDER_HINT] / 模型自造协议标签一起存进去。
+    const cleanAssistantText = stripDisplayProtocol(assistantText);
     const state = this.getSessionState(sessionId);
     const active = state.tasks.find((task) => task.taskId === state.activeTaskId) ?? null;
     if (!active) {
-      this.observeConversationTurn(sessionId, userText, assistantText, { action: "none" });
+      this.observeConversationTurn(sessionId, userText, cleanAssistantText, { action: "none" });
       return { action: "none" };
     }
 
     const normalizedUser = normalizeInput(userText);
-    const normalizedAssistant = normalizeInput(assistantText);
+    const normalizedAssistant = normalizeInput(cleanAssistantText);
 
     if (shouldCompleteFromUserText(normalizedUser) || shouldCompleteFromAssistantText(normalizedAssistant)) {
       this.completeTask(sessionId, active.taskId);
       const disposition = { action: "complete", reason: "turn_completed" } as const;
-      this.observeConversationTurn(sessionId, userText, assistantText, disposition);
+      this.observeConversationTurn(sessionId, userText, cleanAssistantText, disposition);
       return disposition;
     }
 
     if (shouldPauseFromUserText(normalizedUser) || shouldPauseFromAssistantText(normalizedAssistant)) {
       this.pauseActiveTask(sessionId, normalizedUser.slice(0, 180) || active.contextSummary);
       const disposition = { action: "pause", reason: "turn_paused" } as const;
-      this.observeConversationTurn(sessionId, userText, assistantText, disposition);
+      this.observeConversationTurn(sessionId, userText, cleanAssistantText, disposition);
       return disposition;
     }
 
     const disposition = { action: "none" } as const;
-    this.observeConversationTurn(sessionId, userText, assistantText, disposition);
+    this.observeConversationTurn(sessionId, userText, cleanAssistantText, disposition);
     return disposition;
   }
 
@@ -686,7 +690,8 @@ export class ShortTermMemoryGatewayService {
     const { coreLines, compressedLines } = this.compressContext(lines);
     const merged = [...coreLines, ...compressedLines].slice(0, 12);
     if (merged.length === 0) return undefined;
-    return ["STM project memory:", ...merged.map((line) => `- ${line}`)].join("\n");
+    // 读侧兜底：历史存量里若已混入协议标记，注入 prompt 前再剥一次
+    return stripDisplayProtocol(["STM project memory:", ...merged.map((line) => `- ${line}`)].join("\n"));
   }
 
   /**

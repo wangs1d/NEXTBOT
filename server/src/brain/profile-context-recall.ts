@@ -1,6 +1,6 @@
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { contentRevision } from "../agentic-memory/claim-metadata.js";
-import { embedViaLocalEndpoint, getLocalEmbeddingEndpoint } from "../agentic-memory/local-embedding/local-embedding-endpoint.js";
+import { embedTexts, embeddingEndpointIdentity } from "../services/openai-embedding-client.js";
 import { rerankTexts } from "../agentic-memory/reranker.js";
 import { deriveMemoryNeeds, profileFieldMatchesNeed, sensitiveMemoryAllowed } from "../agent/memory-needs.js";
 import type { StructuredFact, StructuredFactStore } from "../agentic-memory/structured-fact-store.js";
@@ -72,7 +72,7 @@ export async function rankProfileCandidates(
   const texts = pool.map((item) => `${item.text}${item.metadata?.scope ? `；适用场景：${item.metadata.scope}` : ""}`);
   const keys = texts.map((text) => `${model}:${contentRevision(text)}`);
   const missing = keys.map((key, index) => ({ key, index })).filter(({ key }) => !vectors.has(key));
-  const embed = options.embed ?? embedViaLocalEndpoint;
+  const embed = options.embed ?? embedTexts;
   const embedded = await embed([...needs.queries, ...missing.map(({ index }) => texts[index]!)]).catch(() => null);
   const valid = embedded?.length === needs.queries.length + missing.length;
   if (valid) missing.forEach(({ key }, index) => {
@@ -121,8 +121,8 @@ export function profileRecallRevision(actorId: string): string {
 
 /** Identifies the vector space; a packet must not survive an embedding/config change. */
 export function profileEmbeddingRevision(): string {
-  const endpoint = getLocalEmbeddingEndpoint();
-  return contentRevision([endpoint?.baseUrl ?? "none", endpoint?.model ?? "unavailable", endpoint?.dims ?? 0,
+  const endpoint = embeddingEndpointIdentity();
+  return contentRevision([endpoint?.baseUrl ?? "none", endpoint?.model ?? "unavailable",
     process.env.AGENT_MEMORY_EMBEDDING_REVISION ?? "1"]);
 }
 

@@ -75,13 +75,18 @@ const TOOL_TO_CATEGORY: Record<string, ToolCategory> = {
   "shared_browser.type": "web",
   "shared_browser.scroll": "web",
   "shared_browser.read_page": "web",
-  // shopping
+  // shopping（复合：prices/research/watch_*/order_search/order_place/order_track/order_cancel/order_list/pay_submit/pay_check）
+  "shopping": "life",
   "shopping.order.search": "life",
   "shopping.order.place": "life",
   "shopping.order.track": "life",
   "shopping.order.cancel": "life",
   // ride（复合：quote/book/status/cancel）
   "ride_hailing": "life",
+  // bluetooth（复合：scan/paired/info/read/write/notify/pair/unpair/rfcomm/alias/aliases/forget/presets/run）
+  "bluetooth": "life",
+  // home（复合，Home Assistant 适配：status/configure/areas/entities/state/control/scenes/run_scene）
+  "home": "life",
   // 复合工具（细分入口已收编进各自 action）
   agent: "agent",
 };
@@ -110,6 +115,7 @@ const TOOL_ALTERNATIVES: Record<string, string[]> = {
 
 // 需要"禁止假成功"强约束的工具（用户易感知成败）
 const HONEST_FAILURE_TOOLS = new Set<string>([
+  "shopping",
   "shopping.order.place",
   // 提醒/日程创建（2026-10-12）：matched=false（时间解析不出/周期需确认）时
   // 严禁转述成「已设置」——用户据此以为到点会提醒，实际什么都没创建
@@ -119,6 +125,10 @@ const HONEST_FAILURE_TOOLS = new Set<string>([
   "ride_hailing.book",
   "home_service.book",
   "restaurant.book",
+  // 蓝牙设备控制（2026-12-22）：扫描/读失败如实报，写/配对/串口失败更不能说成「已打开/已发送」
+  "bluetooth",
+  // 智能家居控制（2026-12-22，Home Assistant）：控制失败/verified=false 必须如实报，不能说成「已打开/已调到 26 度」
+  "home",
 ]);
 
 // ────────────────────────────────────────────────────────────
@@ -159,6 +169,12 @@ export function getToolMetadata(toolName: string): ToolMetadata {
 }
 
 function inferSideEffect(toolName: string): ToolMetadata["sideEffect"] {
+  // 蓝牙复合工具（2026-12-22）：单入口里混着只读（scan/read）与写操作（write/pair/rfcomm/run），
+  // 按名正则看不到 write；保守判 external，保证「宣称已控制设备」的时候确实执行过有副作用的调用。
+  if (toolName === "bluetooth") return "external";
+  // 智能家居复合工具（2026-12-22）：status/areas/entities/state/scenes 只读，control/run_scene/configure 有副作用；
+  // 单入口无法按名区分，保守判 external，保证「已控制设备」的宣称背后确实执行过工具调用。
+  if (toolName === "home") return "external";
   if (/transfer|purchase|place|cancel|create|send|call|control|run_|open|automation|input|book|reminder|update|delete|write|profile|forget/.test(toolName)) {
     return "external";
   }

@@ -28,6 +28,12 @@ export class SmzdmAdapter implements ShoppingPlatformAdapter {
   readonly platform = "smzdm";
   readonly category = "general" as const;
   readonly authMode = "anonymous" as const;
+  /**
+   * 2026-12-23 实测：search.smzdm.com 对无头浏览器返回 202 + `x-waf-captcha-referer`，
+   * 响应体为空（JS 挑战/风控），页面永远 0 条 → 留在缺省池里只会白等超时。
+   * 降级出缺省池（defaultCompare=false）：用户显式点名 smzdm 仍可尝试。
+   */
+  readonly defaultCompare = false;
 
   searchUrl(query: string, _filters?: SearchFilters): string {
     return `https://search.smzdm.com/?c=home&s=${encodeURIComponent(query)}`;

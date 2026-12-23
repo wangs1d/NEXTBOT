@@ -631,6 +631,10 @@ class IsarLocalHistoryStore implements LocalHistoryStore {
       role: message.role,
       text: encrypted,
       timestamp: message.timestamp,
+      // 统一时间线排序键必须跟着落盘（2026-12-21）：此前 masked 漏传 order，
+      // _encodeMessage 又只在 order 非空时写盘——重启后所有消息的 order 全丢，
+      // 只剩 timestamp，语音条与正文的先后、同轮多泡的顺序都会退化。
+      order: message.order,
       contentType: message.contentType,
       attachmentImageCount: message.attachmentImageCount,
       userImageUrls: message.userImageUrls,

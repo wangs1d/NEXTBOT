@@ -26,6 +26,7 @@ import {
   unifiedMemoryScore,
 } from "./memory-record-utils.js";
 import { redactSensitiveText } from "../utils/redact.js";
+import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
 
 type DigestRecord = {
   day: string;
@@ -215,7 +216,7 @@ export class DailyDigestService {
   getPromptDigest(actorId: string, day = getCalendarDay()): string | undefined {
     if (!this.config.digestEnabled) return undefined;
     const rec = this.data.digests[digestKey(actorId, day)];
-    const raw = rec ? materializeDigestText(rec) : "";
+    const raw = rec ? stripDisplayProtocol(materializeDigestText(rec)) : "";
     if (!raw.trim()) return undefined;
     const max = this.config.digestPromptMaxChars;
     const body = raw.trim();
@@ -231,7 +232,7 @@ export class DailyDigestService {
   ): string | undefined {
     if (!this.config.digestEnabled) return undefined;
     const rec = this.data.digests[digestKey(actorId, day)];
-    const raw = rec ? materializeDigestText(rec) : "";
+    const raw = rec ? stripDisplayProtocol(materializeDigestText(rec)) : "";
     if (!raw.trim()) return undefined;
 
     const lines = raw
@@ -328,13 +329,14 @@ export class DailyDigestService {
     }).format(new Date());
 
     const lines: string[] = [];
+    const cleanAssistantText = stripDisplayProtocol(assistantText);
     if (opts?.priorityLines?.length) {
       for (const line of opts.priorityLines) {
-        lines.push(redactSensitiveText(line));
+        lines.push(redactSensitiveText(stripDisplayProtocol(line)));
       }
     }
     lines.push(
-      `[${timeLabel}] 用户: ${firstLine(userText, 120)} | Agent: ${firstLine(assistantText, 120)}`,
+      `[${timeLabel}] 用户: ${firstLine(userText, 120)} | Agent: ${firstLine(cleanAssistantText, 120)}`,
     );
 
     const nextRec: DigestRecord = prev ?? {

@@ -149,6 +149,10 @@ export type AppServices = {
   attentionStore: import("../proactivity/attention-store.js").AttentionStore;
   /** 分级触达路由（矩阵路由 + 升级计时 + 专注降级） */
   reachRouter: import("../proactivity/reach-router.js").ReachRouter;
+  /** 统一上下文入口（Context Packet）：所有主动性判断共用的唯一读取口 */
+  proactiveContext: import("../proactivity/context/index.js").ProactiveContextService;
+  /** 通道 B · 主动闲聊诊断入口（立即巡检一轮；force 绕过冷却） */
+  agentChatCheck?: (opts?: { actorId?: string; force?: boolean }) => Promise<import("../proactivity/agent-chat.js").AgentChatCheckResult>;
   /** 期望效用触达决策层（voice.* / phone.* 共用；诊断接口读取决策留痕与配置） */
   reachDecisionService: import("../proactivity/reach-decision-service.js").ReachDecisionService;
   /** Agent Brain Center —— 大脑中心外观（BRAIN_CENTER_ENABLED=0 时为 null） */

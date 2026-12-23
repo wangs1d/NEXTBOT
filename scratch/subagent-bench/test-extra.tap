@@ -1,0 +1,1163 @@
+TAP version 13
+# Subtest: 单入口 schema：名字 bluetooth、action 枚举完整、必填 action
+ok 1 - 单入口 schema：名字 bluetooth、action 枚举完整、必填 action
+  ---
+  duration_ms: 1.5851
+  type: 'test'
+  ...
+# Subtest: action 参数映射：14 个动作逐个对上 bt.py 的 argv
+ok 2 - action 参数映射：14 个动作逐个对上 bt.py 的 argv
+  ---
+  duration_ms: 3.4955
+  type: 'test'
+  ...
+# Subtest: 模型常见写法归一：action 别名、字段别名、snake_case、options 合并、顶层优先
+ok 3 - 模型常见写法归一：action 别名、字段别名、snake_case、options 合并、顶层优先
+  ---
+  duration_ms: 0.5055
+  type: 'test'
+  ...
+# Subtest: 缺必填 / 互斥冲突 / 未知 action：给可自愈错误，不执行命令
+ok 4 - 缺必填 / 互斥冲突 / 未知 action：给可自愈错误，不执行命令
+  ---
+  duration_ms: 0.6527
+  type: 'test'
+  ...
+# Subtest: 回执整形：info 给 capabilities 候选；scan 给 summary+next；错误带 hint
+ok 5 - 回执整形：info 给 capabilities 候选；scan 给 summary+next；错误带 hint
+  ---
+  duration_ms: 1.6421
+  type: 'test'
+  ...
+# Subtest: 命中率：中文口语 query 经延迟目录检索能把 bluetooth 召回
+ok 6 - 命中率：中文口语 query 经延迟目录检索能把 bluetooth 召回
+  ---
+  duration_ms: 14.027
+  type: 'test'
+  ...
+# Subtest: 域归属与注册：bluetooth 自成一域可整族拉取，handler 注册进 ToolRegistry
+ok 7 - 域归属与注册：bluetooth 自成一域可整族拉取，handler 注册进 ToolRegistry
+  ---
+  duration_ms: 0.7815
+  type: 'test'
+  ...
+# Subtest: 匿名请求的清单不带下载地址；有效 token 的清单带地址
+ok 8 - 匿名请求的清单不带下载地址；有效 token 的清单带地址
+  ---
+  duration_ms: 154.0308
+  type: 'test'
+  ...
+# Subtest: android 清单：合法 blockmap 保留，字段不完整的 blockmap 丢弃
+ok 9 - android 清单：合法 blockmap 保留，字段不完整的 blockmap 丢弃
+  ---
+  duration_ms: 11.0899
+  type: 'test'
+  ...
+# Subtest: 清单文件缺失：照常返回清单，blockmap 为空
+ok 10 - 清单文件缺失：照常返回清单，blockmap 为空
+  ---
+  duration_ms: 3.3552
+  type: 'test'
+  ...
+# Subtest: ABI 变体：合法变体保留（含各自 blockmap），无 url 的变体丢弃
+ok 11 - ABI 变体：合法变体保留（含各自 blockmap），无 url 的变体丢弃
+  ---
+  duration_ms: 3.1431
+  type: 'test'
+  ...
+# Subtest: 按账号灰度：名单内看新版本，名单外与匿名看 defaultLatest 且无 blockmap
+ok 12 - 按账号灰度：名单内看新版本，名单外与匿名看 defaultLatest 且无 blockmap
+  ---
+  duration_ms: 6.094
+  type: 'test'
+  ...
+# Subtest: 灰度字段缺失或名单为空：保持旧行为，所有人看同一清单
+ok 13 - 灰度字段缺失或名单为空：保持旧行为，所有人看同一清单
+  ---
+  duration_ms: 7.2703
+  type: 'test'
+  ...
+# Subtest: schema：calendar 只占 1 个函数名，action enum 覆盖原全部子能力
+ok 14 - schema：calendar 只占 1 个函数名，action enum 覆盖原全部子能力
+  ---
+  duration_ms: 1.2914
+  type: 'test'
+  ...
+# [alarm-intent-debug] calendar.create text="" alarmIntent=undefined kind="" runAt="2099-03-05T10:00:00"
+# [alarm-intent-debug] calendar.create 结果 alarmId=null linkedAlarm=NO
+# Subtest: calendar：create → list_tasks → update_task → delete_task 各走各的分支
+ok 15 - calendar：create → list_tasks → update_task → delete_task 各走各的分支
+  ---
+  duration_ms: 34.2991
+  type: 'test'
+  ...
+# Subtest: calendar：batch_create / find_free_slots 分流不串台
+ok 16 - calendar：batch_create / find_free_slots 分流不串台
+  ---
+  duration_ms: 16.7312
+  type: 'test'
+  ...
+# Subtest: calendar：缺 action 与未知 action 都给出可读错误
+ok 17 - calendar：缺 action 与未知 action 都给出可读错误
+  ---
+  duration_ms: 2.0498
+  type: 'test'
+  ...
+# Subtest: schema 完整：action 都在 enum 与展示描述里，原工具名/触发语在检索旁路里
+ok 18 - schema 完整：action 都在 enum 与展示描述里，原工具名/触发语在检索旁路里
+  ---
+  duration_ms: 2.103
+  type: 'test'
+  ...
+# Subtest: 召回可达：24 个 action 的代表性措辞都把所属复合工具排到第 1
+ok 19 - 召回可达：24 个 action 的代表性措辞都把所属复合工具排到第 1
+  ---
+  duration_ms: 212.0402
+  type: 'test'
+  ...
+# Subtest: 兜底路由：漏填 action 时只按参数签名或只读默认分支落位
+ok 20 - 兜底路由：漏填 action 时只按参数签名或只读默认分支落位
+  ---
+  duration_ms: 0.6926
+  type: 'test'
+  ...
+# Subtest: 转发正确：24 个 action 全部落到对应执行器，且 action 字段不透传
+ok 21 - 转发正确：24 个 action 全部落到对应执行器，且 action 字段不透传
+  ---
+  duration_ms: 2.1059
+  type: 'test'
+  ...
+# Subtest: 天气丢参回归（2026-11-14 真机事故）：place/city/days 必须透传，旧字段名 location 归一成 place
+ok 22 - 天气丢参回归（2026-11-14 真机事故）：place/city/days 必须透传，旧字段名 location 归一成 place
+  ---
+  duration_ms: 0.3159
+  type: 'test'
+  ...
+# Subtest: 接线审计回归（2026-11-14）：quote/images/raw/navigate 的参数必须落到执行器字段名
+ok 23 - 接线审计回归（2026-11-14）：quote/images/raw/navigate 的参数必须落到执行器字段名
+  ---
+  duration_ms: 0.3582
+  type: 'test'
+  ...
+# Subtest: 非法 action：明确报错并列出可选值，不静默降级也不误触写操作
+ok 24 - 非法 action：明确报错并列出可选值，不静默降级也不误触写操作
+  ---
+  duration_ms: 0.8232
+  type: 'test'
+  ...
+# Subtest: 复合名归一：web_search 的 action 映射到真实执行器
+ok 25 - 复合名归一：web_search 的 action 映射到真实执行器
+  ---
+  duration_ms: 1.1167
+  type: 'test'
+  ...
+# Subtest: 复合名归一：漏填 action 落默认分支，非复合工具原样返回
+ok 26 - 复合名归一：漏填 action 落默认分支，非复合工具原样返回
+  ---
+  duration_ms: 0.2748
+  type: 'test'
+  ...
+# Subtest: 旧工具名当 action 传入时归一（兼容旧提示词习惯）
+ok 27 - 旧工具名当 action 传入时归一（兼容旧提示词习惯）
+  ---
+  duration_ms: 0.1068
+  type: 'test'
+  ...
+# Subtest: 显式非法 action 不再静默降级，返回 null 交由 handler 报错
+ok 28 - 显式非法 action 不再静默降级，返回 null 交由 handler 报错
+  ---
+  duration_ms: 0.1364
+  type: 'test'
+  ...
+# Subtest: 媒体卡提取：必须用还原后的执行器名，复合名直接调用拿不到卡
+ok 29 - 媒体卡提取：必须用还原后的执行器名，复合名直接调用拿不到卡
+  ---
+  duration_ms: 0.4774
+  type: 'test'
+  ...
+# Subtest: 白名单成员必须真实存在于被收编集合（幽灵名防护）
+ok 30 - 白名单成员必须真实存在于被收编集合（幽灵名防护）
+  ---
+  duration_ms: 1.242
+  type: 'test'
+  ...
+# Subtest: 白名单成员必须真正进入模型可见面（假保险防护）
+ok 31 - 白名单成员必须真正进入模型可见面（假保险防护）
+  ---
+  duration_ms: 0.2191
+  type: 'test'
+  ...
+# Subtest: 每个复合的 defaultAction 必须是它自己声明的合法 action
+ok 32 - 每个复合的 defaultAction 必须是它自己声明的合法 action
+  ---
+  duration_ms: 0.1348
+  type: 'test'
+  ...
+# Subtest: 别名归一必须自洽：唯一原名归一，共用执行器的歧义别名必须拒绝
+ok 33 - 别名归一必须自洽：唯一原名归一，共用执行器的歧义别名必须拒绝
+  ---
+  duration_ms: 0.5315
+  type: 'test'
+  ...
+# Subtest: resolveEffectiveToolName 必须与 spec 声明的 tool 一致（下游按真实名消费）
+ok 34 - resolveEffectiveToolName 必须与 spec 声明的 tool 一致（下游按真实名消费）
+  ---
+  duration_ms: 0.4808
+  type: 'test'
+  ...
+# Subtest: 白名单工具的复合等价路径必须归一到同一执行器（双入口不分裂）
+ok 35 - 白名单工具的复合等价路径必须归一到同一执行器（双入口不分裂）
+  ---
+  duration_ms: 0.1349
+  type: 'test'
+  ...
+# Subtest: 复合工具的原工具名必须保留在检索语料里（检索入口防护）
+ok 36 - 复合工具的原工具名必须保留在检索语料里（检索入口防护）
+  ---
+  duration_ms: 0.4247
+  type: 'test'
+  ...
+# Subtest: 复合 action 声明透传的 params 必须在 schema properties 里有定义
+ok 37 - 复合 action 声明透传的 params 必须在 schema properties 里有定义
+  ---
+  duration_ms: 0.3006
+  type: 'test'
+  ...
+# Subtest: 天气复合分支必须暴露 focus（回执收窄参数，防今日/明日温度打架）
+ok 38 - 天气复合分支必须暴露 focus（回执收窄参数，防今日/明日温度打架）
+  ---
+  duration_ms: 0.3652
+  type: 'test'
+  ...
+# Subtest: 复合 schema 的 action enum 必须与 spec 的 action 列表同步
+ok 39 - 复合 schema 的 action enum 必须与 spec 的 action 列表同步
+  ---
+  duration_ms: 0.4324
+  type: 'test'
+  ...
+# Subtest: bridge: 白名单外的流/空 delta/无归属/intelSkip 全部过滤并计数（low 显著度不再预筛）
+ok 40 - bridge: 白名单外的流/空 delta/无归属/intelSkip 全部过滤并计数（low 显著度不再预筛）
+  ---
+  duration_ms: 1.3937
+  type: 'test'
+  ...
+# Subtest: bridge: 入板形状 source=sensor:<stream>，externalId=签名，eventKey/from/title 透传
+ok 41 - bridge: 入板形状 source=sensor:<stream>，externalId=签名，eventKey/from/title 透传
+  ---
+  duration_ms: 0.2628
+  type: 'test'
+  ...
+# Subtest: bridge: 每流每小时上限默认 20，窗口滚过后恢复
+ok 42 - bridge: 每流每小时上限默认 20，窗口滚过后恢复
+  ---
+  duration_ms: 0.3147
+  type: 'test'
+  ...
+# Subtest: bridge: ingest 抛错计入 failed，不影响后续信号
+ok 43 - bridge: ingest 抛错计入 failed，不影响后续信号
+  ---
+  duration_ms: 0.1402
+  type: 'test'
+  ...
+# Subtest: registry: cadence 到期才拉取，条目强制回填 actorId/source，游标推进
+ok 44 - registry: cadence 到期才拉取，条目强制回填 actorId/source，游标推进
+  ---
+  duration_ms: 5.955
+  type: 'test'
+  ...
+# Subtest: registry: poll 失败 → since 不推进（下轮重拉）、lastError 记录、错误视同空轮按退避间隔重试
+ok 45 - registry: poll 失败 → since 不推进（下轮重拉）、lastError 记录、错误视同空轮按退避间隔重试
+  ---
+  duration_ms: 4.5736
+  type: 'test'
+  ...
+# Subtest: registry: INTEL_SOURCE_<ID>=0 环境开关停用源；游标落盘可重载
+ok 46 - registry: INTEL_SOURCE_<ID>=0 环境开关停用源；游标落盘可重载
+  ---
+  duration_ms: 5.0095
+  type: 'test'
+  ...
+# Subtest: registry: hook 优先守卫 —— 纯轮询源无 fallbackReason 且无 probe 时拒绝注册
+ok 47 - registry: hook 优先守卫 —— 纯轮询源无 fallbackReason 且无 probe 时拒绝注册
+  ---
+  duration_ms: 0.5539
+  type: 'test'
+  ...
+# Subtest: registry: hook 推送入口 notify 即时入板、重置退避、推进游标并计数
+ok 48 - registry: hook 推送入口 notify 即时入板、重置退避、推进游标并计数
+  ---
+  duration_ms: 0.4926
+  type: 'test'
+  ...
+# Subtest: 束投影等价性：域投影 ⊇ 旧前缀表；media/write 精确等价；search 仅有意识超集 internet.*
+ok 49 - 束投影等价性：域投影 ⊇ 旧前缀表；media/write 精确等价；search 仅有意识超集 internet.*
+  ---
+  duration_ms: 1.9341
+  type: 'test'
+  ...
+# Subtest: 覆盖完整性：全量工具 ≥1 域归属；misc 兜底 ≤ 8 个
+ok 50 - 覆盖完整性：全量工具 ≥1 域归属；misc 兜底 ≤ 8 个
+  ---
+  duration_ms: 0.3091
+  type: 'test'
+  ...
+# Subtest: 注册表自洽：域名唯一；束域引用全部存在；misc 无前缀
+ok 51 - 注册表自洽：域名唯一；束域引用全部存在；misc 无前缀
+  ---
+  duration_ms: 0.2014
+  type: 'test'
+  ...
+# Subtest: 确定性：同一工具名多次查询恒同归属（域卡/域拉取的字节稳定性前提）
+ok 52 - 确定性：同一工具名多次查询恒同归属（域卡/域拉取的字节稳定性前提）
+  ---
+  duration_ms: 0.2007
+  type: 'test'
+  ...
+# Subtest: full 束与空束不投影；桥工具无归属
+ok 53 - full 束与空束不投影；桥工具无归属
+  ---
+  duration_ms: 0.2131
+  type: 'test'
+  ...
+# (node:26800) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# ✅ Skill 已注册: travel.plan-itinerary v1.0.0
+# ✅ Skill 已注册: travel.search-poi v1.0.0
+# ✅ Skill 已注册: travel.destination-info v1.0.0
+# ✅ Skill 已注册: travel.compute-route v1.1.0
+# ✅ Skill 已注册: travel.get-itinerary v1.0.0
+# ✅ Skill 已注册: travel.pickup-answer v1.0.0
+# ✅ Skill 已注册: travel.edit-itinerary v1.1.0
+# ✅ Skill 已注册: travel.approve-plan v1.0.0
+# ✅ Skill 已注册: booking.travel-pay v1.0.0
+# ✅ Skill 已注册: booking.travel-pay-check v1.0.0
+# ✅ Skill 已注册: booking.travel-issue v1.0.0
+# ✅ Skill 已注册: alipay.merchant-list v1.0.0
+# ✅ Skill 已注册: alipay.merchant-order v1.0.0
+# ✅ Skill 已注册: alipay.check-wallet v1.0.0
+# ✅ Skill 已注册: alipay.apply-wallet v1.0.0
+# ✅ Skill 已注册: alipay.bind-wallet v1.0.0
+# ✅ Skill 已注册: alipay.submit-payment v1.0.0
+# ✅ Skill 已注册: alipay.query-payment v1.0.0
+# ✅ Skill 已注册: alipay.pay-402 v1.0.0
+# ✅ Skill 已注册: alipay.proxy-trade v1.0.0
+# ✅ Skill 已注册: picture.gallery v1.0.0
+# ✅ Skill 已注册: picture.process v1.0.0
+# ✅ Skill 已注册: picture.analyze v1.0.0
+# ✅ Skill 已注册: picture.evaluate v1.0.0
+# ✅ Skill 已注册: picture.store v1.0.0
+# ✅ Skill 已注册: picture.stylize v1.0.0
+# ✅ Skill 已注册: picture.housekeeping v1.0.0
+# ✅ Skill 已注册: picture.memories v1.0.0
+# ✅ Skill 已注册: travel.arrival-monitor v1.0.0
+# ✅ Skill 已注册: travel.arrival-status v1.0.0
+# ✅ Skill 已注册: travel.pickup-set v1.0.0
+# ✅ Skill 已注册: travel.pickup-send v1.0.0
+# ✅ Skill 已注册: travel.arrival-ride v1.0.0
+# ✅ Skill 已注册: finance.ingest-guide v1.0.0
+# ✅ Skill 已注册: finance.bind-ingest-email v1.0.0
+# ✅ Skill 已注册: finance.ingest-text v1.0.0
+# ✅ Skill 已注册: finance.ingest-status v1.0.0
+# Subtest: 技能族域归属完整性（真实装配链语料）：无族落 misc、misc 规模受控
+ok 54 - 技能族域归属完整性（真实装配链语料）：无族落 misc、misc 规模受控
+  ---
+  duration_ms: 141.3808
+  type: 'test'
+  ...
+# Subtest: travel.plan-itinerary 归一到复合工具 travel(action=plan)
+ok 55 - travel.plan-itinerary 归一到复合工具 travel(action=plan)
+  ---
+  duration_ms: 1.0753
+  type: 'test'
+  ...
+# Subtest: 全部被收编的 travel.* 动作技能名都能反查到宿主复合工具与对应 action
+ok 56 - 全部被收编的 travel.* 动作技能名都能反查到宿主复合工具与对应 action
+  ---
+  duration_ms: 0.3338
+  type: 'test'
+  ...
+# Subtest: travel 复合工具在常驻可视面，且 schema 的 action 枚举含 plan
+ok 57 - travel 复合工具在常驻可视面，且 schema 的 action 枚举含 plan
+  ---
+  duration_ms: 0.2091
+  type: 'test'
+  ...
+# Subtest: 复合工具自身名与未知技能名不做别名化
+ok 58 - 复合工具自身名与未知技能名不做别名化
+  ---
+  duration_ms: 0.0675
+  type: 'test'
+  ...
+# Subtest: 社交预算：标准档第 10 条后拒绝（额度只当上限）
+ok 59 - 社交预算：标准档第 10 条后拒绝（额度只当上限）
+  ---
+  duration_ms: 1.1089
+  type: 'test'
+  ...
+# Subtest: 社交预算：闲聊满了不影响事务提醒（分账的关键）
+ok 60 - 社交预算：闲聊满了不影响事务提醒（分账的关键）
+  ---
+  duration_ms: 0.1597
+  type: 'test'
+  ...
+# Subtest: 社交预算：事务打满总预算后，社交也被拦（总闸仍在）
+ok 61 - 社交预算：事务打满总预算后，社交也被拦（总闸仍在）
+  ---
+  duration_ms: 0.1114
+  type: 'test'
+  ...
+# Subtest: 社交预算：跨天自动重置（闲聊不该带昨天的账）
+ok 62 - 社交预算：跨天自动重置（闲聊不该带昨天的账）
+  ---
+  duration_ms: 0.1832
+  type: 'test'
+  ...
+# Subtest: 社交预算：快照与恢复保留 socialCount（重启不吃掉额度）
+ok 63 - 社交预算：快照与恢复保留 socialCount（重启不吃掉额度）
+  ---
+  duration_ms: 0.3511
+  type: 'test'
+  ...
+# Subtest: 社交预算：旧快照（无 socialCount）按 0 恢复，不炸
+ok 64 - 社交预算：旧快照（无 socialCount）按 0 恢复，不炸
+  ---
+  duration_ms: 0.1557
+  type: 'test'
+  ...
+# Subtest: 预算快照：usageSnapshot 同时暴露两类用量
+ok 65 - 预算快照：usageSnapshot 同时暴露两类用量
+  ---
+  duration_ms: 0.2508
+  type: 'test'
+  ...
+# Subtest: 单入口 schema：名字 home、action 枚举完整、必填 action、说明覆盖每个 action
+ok 66 - 单入口 schema：名字 home、action 枚举完整、必填 action、说明覆盖每个 action
+  ---
+  duration_ms: 1.4759
+  type: 'test'
+  ...
+# Subtest: status：返回版本/实体计数/域分布/已接入集成，过滤基础集成
+ok 67 - status：返回版本/实体计数/域分布/已接入集成，过滤基础集成
+  ---
+  duration_ms: 1.6264
+  type: 'test'
+  ...
+# Subtest: status：连不上 HA 时如实失败并带 hint
+ok 68 - status：连不上 HA 时如实失败并带 hint
+  ---
+  duration_ms: 0.2714
+  type: 'test'
+  ...
+# Subtest: entities：默认只列可控设备；domain/area/keyword/all/limit 过滤
+ok 69 - entities：默认只列可控设备；domain/area/keyword/all/limit 过滤
+  ---
+  duration_ms: 11.8697
+  type: 'test'
+  ...
+# Subtest: areas：按房间聚合设备，可控优先；模板不可用时降级给出提示
+ok 70 - areas：按房间聚合设备，可控优先；模板不可用时降级给出提示
+  ---
+  duration_ms: 1.005
+  type: 'test'
+  ...
+# Subtest: state：按名称/entity_id 查状态，名称歧义给候选，未知实体给 hint
+ok 71 - state：按名称/entity_id 查状态，名称歧义给候选，未知实体给 hint
+  ---
+  duration_ms: 1.6786
+  type: 'test'
+  ...
+# Subtest: control：空调/灯/开关/窗帘/扫地机/门锁/媒体/风扇/加湿器/场景/脚本/input_* 逐个映射到 HA 服务
+ok 72 - control：空调/灯/开关/窗帘/扫地机/门锁/媒体/风扇/加湿器/场景/脚本/input_* 逐个映射到 HA 服务
+  ---
+  duration_ms: 9.8492
+  type: 'test'
+  ...
+# Subtest: control：before/after 展示真实反馈（空调 26→24 制冷）
+ok 73 - control：before/after 展示真实反馈（空调 26→24 制冷）
+  ---
+  duration_ms: 0.3757
+  type: 'test'
+  ...
+# Subtest: control：幂等（原本就是目标状态）→ verified=true + changed=false 并说明
+ok 74 - control：幂等（原本就是目标状态）→ verified=true + changed=false 并说明
+  ---
+  duration_ms: 0.5429
+  type: 'test'
+  ...
+# Subtest: control：服务成功但状态没变 → verified=false + warning（不得假报成功）
+ok 75 - control：服务成功但状态没变 → verified=false + warning（不得假报成功）
+  ---
+  duration_ms: 0.5831
+  type: 'test'
+  ...
+# Subtest: control：HA 服务报错 → ok=false，带服务名与 hint，不谎报成功
+ok 76 - control：HA 服务报错 → ok=false，带服务名与 hint，不谎报成功
+  ---
+  duration_ms: 0.4949
+  type: 'test'
+  ...
+# Subtest: control：参数校验错误（温度范围/模式/亮度/开合度/只读实体/缺动作）可自愈且不发服务调用
+ok 77 - control：参数校验错误（温度范围/模式/亮度/开合度/只读实体/缺动作）可自愈且不发服务调用
+  ---
+  duration_ms: 2.9085
+  type: 'test'
+  ...
+# Subtest: control：options 透传（transition/effect）+ 顶层优先 + snake_case 字段别名
+ok 78 - control：options 透传（transition/effect）+ 顶层优先 + snake_case 字段别名
+  ---
+  duration_ms: 0.776
+  type: 'test'
+  ...
+# Subtest: scenes / run_scene：列场景 → 按名称执行 → 场景状态变化 verified=true；未知场景给可用列表
+ok 79 - scenes / run_scene：列场景 → 按名称执行 → 场景状态变化 verified=true；未知场景给可用列表
+  ---
+  duration_ms: 1.3869
+  type: 'test'
+  ...
+# Subtest: 模型常见写法归一：action 别名、中文操作词、options 合并
+ok 80 - 模型常见写法归一：action 别名、中文操作词、options 合并
+  ---
+  duration_ms: 1.5252
+  type: 'test'
+  ...
+# Subtest: 未知 action / 缺 action 给可选清单与下一步提示
+ok 81 - 未知 action / 缺 action 给可选清单与下一步提示
+  ---
+  duration_ms: 0.2056
+  type: 'test'
+  ...
+# Subtest: 未配置 HA：status 返回 configured=false + configure 提示；不依赖客户端
+ok 82 - 未配置 HA：status 返回 configured=false + configure 提示；不依赖客户端
+  ---
+  duration_ms: 0.8755
+  type: 'test'
+  ...
+# Subtest: configure：缺 url/token 报错；校验通过才写配置；地址归一；401 不写文件
+ok 83 - configure：缺 url/token 报错；校验通过才写配置；地址归一；401 不写文件
+  ---
+  duration_ms: 14.47
+  type: 'test'
+  ...
+# Subtest: 命中率：中文口语 query 经延迟目录检索能把 home 召回；家政/无关 query 不召回
+ok 84 - 命中率：中文口语 query 经延迟目录检索能把 home 召回；家政/无关 query 不召回
+  ---
+  duration_ms: 22.2331
+  type: 'test'
+  ...
+# Subtest: 域归属与注册：home 自成一域可整族拉取，handler 注册进 ToolRegistry，元数据正确
+ok 85 - 域归属与注册：home 自成一域可整族拉取，handler 注册进 ToolRegistry，元数据正确
+  ---
+  duration_ms: 0.6451
+  type: 'test'
+  ...
+# Subtest: HTTP 客户端：401/404/网络错误 映射成中文可自愈错误；getStates 过滤脏数据
+ok 86 - HTTP 客户端：401/404/网络错误 映射成中文可自愈错误；getStates 过滤脏数据
+  ---
+  duration_ms: 2.1241
+  type: 'test'
+  ...
+# Subtest: link：已绑定品牌返回 linked=true，不产生 user_action
+ok 87 - link：已绑定品牌返回 linked=true，不产生 user_action
+  ---
+  duration_ms: 0.774
+  type: 'test'
+  ...
+# Subtest: link：已装未登录（HACS 自定义集成未加载，只在 flow_handlers 里）→ user_action 深链 + 步骤，不索要密码、不调用服务
+ok 88 - link：已装未登录（HACS 自定义集成未加载，只在 flow_handlers 里）→ user_action 深链 + 步骤，不索要密码、不调用服务
+  ---
+  duration_ms: 0.6691
+  type: 'test'
+  ...
+# Subtest: link：needs_login 时把配置向导推进内置浏览器 + 登记自动检测等待步（最简绑定：点一下→弹出→登录完自动继续）
+ok 89 - link：needs_login 时把配置向导推进内置浏览器 + 登记自动检测等待步（最简绑定：点一下→弹出→登录完自动继续）
+  ---
+  duration_ms: 0.3672
+  type: 'test'
+  ...
+# Subtest: link：内置浏览器未打开 → 回退为可点击链接，仍登记自动检测（openedInline=false）
+ok 90 - link：内置浏览器未打开 → 回退为可点击链接，仍登记自动检测（openedInline=false）
+  ---
+  duration_ms: 0.2777
+  type: 'test'
+  ...
+# Subtest: link：已绑定时不推浏览器、不登记交接
+ok 91 - link：已绑定时不推浏览器、不登记交接
+  ---
+  duration_ms: 0.2494
+  type: 'test'
+  ...
+# Subtest: link：未安装集成 → status=not_installed，步骤包含安装指引与官方仓库
+ok 92 - link：未安装集成 → status=not_installed，步骤包含安装指引与官方仓库
+  ---
+  duration_ms: 0.6043
+  type: 'test'
+  ...
+# Subtest: link：集成条目异常（setup_error）→ needs_reauth，引导重新登录
+ok 93 - link：集成条目异常（setup_error）→ needs_reauth，引导重新登录
+  ---
+  duration_ms: 0.3811
+  type: 'test'
+  ...
+# Subtest: link：总览列出各支持品牌状态；未知品牌可自愈；指定 domain 可查任意集成
+ok 94 - link：总览列出各支持品牌状态；未知品牌可自愈；指定 domain 可查任意集成
+  ---
+  duration_ms: 0.6314
+  type: 'test'
+  ...
+# Subtest: link：未配置 HA 时返回 configured=false 与 configure 提示
+ok 95 - link：未配置 HA 时返回 configured=false 与 configure 提示
+  ---
+  duration_ms: 0.7768
+  type: 'test'
+  ...
+# [BudgetGuard] 单日 token 达告警线（85/100）actor=budget-alert-user|2026-12-24
+# [BudgetGuard] 单日 token 超限（115/100）actor=budget-alert-user|2026-12-24
+# [BudgetGuard] 单日 token 超限（100/100）actor=boom-user|2026-12-24
+# Subtest: 日预算告警：80% warn 一次 → 100% exceeded 一次 → 同档不重复
+ok 96 - 日预算告警：80% warn 一次 → 100% exceeded 一次 → 同档不重复
+  ---
+  duration_ms: 1.834
+  type: 'test'
+  ...
+# Subtest: 告警出口抛错不影响记账主流程（hit 列表照常返回）
+ok 97 - 告警出口抛错不影响记账主流程（hit 列表照常返回）
+  ---
+  duration_ms: 0.3277
+  type: 'test'
+  ...
+# Subtest: A 两个用户各盯各的邮箱：同一个 UID 不互相顶掉，新邮件只落自己名下
+not ok 98 - A 两个用户各盯各的邮箱：同一个 UID 不互相顶掉，新邮件只落自己名下
+  ---
+  duration_ms: 17.2405
+  type: 'test'
+  location: 'E:\\ws-project\\NextBot\\server\\test\\mail-watch-registry.test.ts:1:2831'
+  failureType: 'testCodeFailure'
+  error: |-
+    两人都收到自己那封：归属与收件地址都不得顶包
+    + actual - expected
+    
+    + []
+    - [
+    -   {
+    -     actorId: 'a@qq.com',
+    -     subject: 'A 的验证码 1234',
+    -     to: 'a@qq.com'
+    -   },
+    -   {
+    -     actorId: 'b@qq.com',
+    -     subject: 'B 的验证码 5678',
+    -     to: 'b@qq.com'
+    -   }
+    - ]
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+    0:
+      actorId: 'a@qq.com'
+      subject: 'A 的验证码 1234'
+      to: 'a@qq.com'
+    1:
+      actorId: 'b@qq.com'
+      subject: 'B 的验证码 5678'
+      to: 'b@qq.com'
+  actual:
+  operator: 'deepStrictEqual'
+  stack: |-
+    TestContext.<anonymous> (E:\ws-project\NextBot\server\test\mail-watch-registry.test.ts:139:10)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)
+  ...
+# Subtest: B accounts.json 只落非机密字段，授权码明文不进任何明文文件
+ok 99 - B accounts.json 只落非机密字段，授权码明文不进任何明文文件
+  ---
+  duration_ms: 52.1656
+  type: 'test'
+  ...
+# Subtest: C 云端形态：没带账号身份的授权码一律拒，不替任何人收凭据
+ok 100 - C 云端形态：没带账号身份的授权码一律拒，不替任何人收凭据
+  ---
+  duration_ms: 0.8613
+  type: 'test'
+  ...
+# Subtest: C 单机装机形态：允许把无身份的提交认给本机唯一账号
+ok 101 - C 单机装机形态：允许把无身份的提交认给本机唯一账号
+  ---
+  duration_ms: 51.3521
+  type: 'test'
+  ...
+# Subtest: C 会话号身份可用但推不出邮箱地址：如实要 email，不乱猜
+ok 102 - C 会话号身份可用但推不出邮箱地址：如实要 email，不乱猜
+  ---
+  duration_ms: 1.0112
+  type: 'test'
+  ...
+# Subtest: D 未收录邮箱域不猜 host；显式填了 host 才接
+ok 103 - D 未收录邮箱域不猜 host；显式填了 host 才接
+  ---
+  duration_ms: 2.1701
+  type: 'test'
+  ...
+# Subtest: E 主密钥缺失：拒写盘，只在本次运行内生效，并在返回里如实说明
+ok 104 - E 主密钥缺失：拒写盘，只在本次运行内生效，并在返回里如实说明
+  ---
+  duration_ms: 2.6158
+  type: 'test'
+  ...
+# Subtest: E 主密钥齐备：密文落盘、明文不在文件里，新实例（重启）读回并起盯
+ok 105 - E 主密钥齐备：密文落盘、明文不在文件里，新实例（重启）读回并起盯
+  ---
+  duration_ms: 96.7082
+  type: 'test'
+  ...
+# Subtest: I 删账号连密文一起清；env 自用邮箱不许用户侧删
+ok 106 - I 删账号连密文一起清；env 自用邮箱不许用户侧删
+  ---
+  duration_ms: 51.1971
+  type: 'test'
+  ...
+# Subtest: F MAIL_WATCH_ENABLED=0 是部署级硬闸：接入的账号也不点亮轮询
+ok 107 - F MAIL_WATCH_ENABLED=0 是部署级硬闸：接入的账号也不点亮轮询
+  ---
+  duration_ms: 2.305
+  type: 'test'
+  ...
+# Subtest: G 没绑邮箱的账号查状态：只看得到自己那份，别人的地址不泄漏
+ok 108 - G 没绑邮箱的账号查状态：只看得到自己那份，别人的地址不泄漏
+  ---
+  duration_ms: 1.692
+  type: 'test'
+  ...
+# Subtest: H env 里孤悬的授权码：整机唯一自动接入账号才收编，多账号时谁都不给
+ok 109 - H env 里孤悬的授权码：整机唯一自动接入账号才收编，多账号时谁都不给
+  ---
+  duration_ms: 4.823
+  type: 'test'
+  ...
+# Subtest: H 多账号机器点名 MAIL_WATCH_PASS_OWNER：机器级授权码只认给他，并即刻按 actor 加密落盘
+ok 110 - H 多账号机器点名 MAIL_WATCH_PASS_OWNER：机器级授权码只认给他，并即刻按 actor 加密落盘
+  ---
+  duration_ms: 102.0707
+  type: 'test'
+  ...
+# Subtest: H 自动接入不覆盖用户已自助改过的邮箱；同一只邮箱不挂第二份引擎
+ok 111 - H 自动接入不覆盖用户已自助改过的邮箱；同一只邮箱不挂第二份引擎
+  ---
+  duration_ms: 3.0181
+  type: 'test'
+  ...
+# Subtest: I 单机存量 processed-uids.json：整机唯一账号才收编，多账号时留着不动
+ok 112 - I 单机存量 processed-uids.json：整机唯一账号才收编，多账号时留着不动
+  ---
+  duration_ms: 4.159
+  type: 'test'
+  ...
+# Subtest: 请求头口令放行
+ok 113 - 请求头口令放行
+  ---
+  duration_ms: 0.9056
+  type: 'test'
+  ...
+# Subtest: query 口令不再参与授权：只认 x-manifest-event-token 头
+ok 114 - query 口令不再参与授权：只认 x-manifest-event-token 头
+  ---
+  duration_ms: 0.1878
+  type: 'test'
+  ...
+# Subtest: 口令不符 / 缺失 / 头是数组都拒
+ok 115 - 口令不符 / 缺失 / 头是数组都拒
+  ---
+  duration_ms: 0.1227
+  type: 'test'
+  ...
+# Subtest: 未配置 MANIFEST_EVENT_TOKEN 时端点整体禁用（即使带上看起来对的口令）
+ok 116 - 未配置 MANIFEST_EVENT_TOKEN 时端点整体禁用（即使带上看起来对的口令）
+  ---
+  duration_ms: 0.0791
+  type: 'test'
+  ...
+# Subtest: 订阅端构造的目标 URL 不含口令，口令单独成字段
+ok 117 - 订阅端构造的目标 URL 不含口令，口令单独成字段
+  ---
+  duration_ms: 0.3922
+  type: 'test'
+  ...
+# Subtest: 源地址或口令任一缺失则不订阅
+ok 118 - 源地址或口令任一缺失则不订阅
+  ---
+  duration_ms: 0.1488
+  type: 'test'
+  ...
+# Subtest: 清单变化沿订阅链广播给在线连接：首帧只入缓存、变化即广播、同内容静默
+ok 119 - 清单变化沿订阅链广播给在线连接：首帧只入缓存、变化即广播、同内容静默
+  ---
+  duration_ms: 407.4228
+  type: 'test'
+  ...
+# Subtest: android 清单只下发手机端：桌面端不会收到 .apk 下载地址
+ok 120 - android 清单只下发手机端：桌面端不会收到 .apk 下载地址
+  ---
+  duration_ms: 228.9228
+  type: 'test'
+  ...
+# Subtest: 停机终止订阅并掐断自己在握的长连接（否则 app.close() 拖到 SIGKILL）
+ok 121 - 停机终止订阅并掐断自己在握的长连接（否则 app.close() 拖到 SIGKILL）
+  ---
+  duration_ms: 3462.0054
+  type: 'test'
+  ...
+# [update-pusher] 清单事件流被拒绝（HTTP 403），订阅终止——核对 MANIFEST_EVENT_TOKEN 与 UPDATE_MANIFEST_EVENT_TOKEN 是否同值、源地址是否为控制面
+# Subtest: 口令被控制面拒绝（403）时终止订阅，不再每 3 秒空转重连
+ok 122 - 口令被控制面拒绝（403）时终止订阅，不再每 3 秒空转重连
+  ---
+  duration_ms: 3432.6262
+  type: 'test'
+  ...
+# Subtest: shopping 复合入口：schema 存在且动作清单覆盖比价/监控/下单/查单/支付
+ok 123 - shopping 复合入口：schema 存在且动作清单覆盖比价/监控/下单/查单/支付
+  ---
+  duration_ms: 0.6904
+  type: 'test'
+  ...
+# Subtest: shopping 复合入口：action 分流到真实执行器，且 action 字段不透传
+ok 124 - shopping 复合入口：action 分流到真实执行器，且 action 字段不透传
+  ---
+  duration_ms: 0.9938
+  type: 'test'
+  ...
+# Subtest: shopping 复合入口：必填字段缺失 / 非法 action 必须明确报错，不落到执行器
+ok 125 - shopping 复合入口：必填字段缺失 / 非法 action 必须明确报错，不落到执行器
+  ---
+  duration_ms: 0.7146
+  type: 'test'
+  ...
+# Subtest: shopping 复合入口：敏感分级按 action 走（只读不拦，下单/代付为 money 进幂等闸）
+ok 126 - shopping 复合入口：敏感分级按 action 走（只读不拦，下单/代付为 money 进幂等闸）
+  ---
+  duration_ms: 0.2372
+  type: 'test'
+  ...
+# Subtest: shopping 复合入口：位于可视面常驻名单（RESIDENT_TOOLS）
+ok 127 - shopping 复合入口：位于可视面常驻名单（RESIDENT_TOOLS）
+  ---
+  duration_ms: 0.1092
+  type: 'test'
+  ...
+# (node:3616) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# ✅ Skill 已注册: travel.plan-itinerary v1.0.0
+# ✅ Skill 已注册: travel.search-poi v1.0.0
+# ✅ Skill 已注册: travel.destination-info v1.0.0
+# ✅ Skill 已注册: travel.compute-route v1.1.0
+# ✅ Skill 已注册: travel.get-itinerary v1.0.0
+# ✅ Skill 已注册: travel.pickup-answer v1.0.0
+# ✅ Skill 已注册: travel.edit-itinerary v1.1.0
+# ✅ Skill 已注册: travel.approve-plan v1.0.0
+# ✅ Skill 已注册: travel.departure-advice v1.1.0
+# ✅ Skill 已注册: travel.parse-ticket v1.0.0
+# ✅ Skill 已注册: travel.list-tickets v1.0.0
+# ✅ Skill 已注册: travel.packing-list v1.0.0
+# ✅ Skill 已注册: picture.gallery v1.0.0
+# ✅ Skill 已注册: picture.process v1.0.0
+# ✅ Skill 已注册: picture.analyze v1.0.0
+# ✅ Skill 已注册: picture.evaluate v1.0.0
+# ✅ Skill 已注册: picture.store v1.0.0
+# ✅ Skill 已注册: picture.stylize v1.0.0
+# ✅ Skill 已注册: picture.housekeeping v1.0.0
+# ✅ Skill 已注册: picture.memories v1.0.0
+# ✅ Skill 已注册: booking.travel-pay v1.0.0
+# ✅ Skill 已注册: booking.travel-pay-check v1.0.0
+# ✅ Skill 已注册: booking.travel-issue v1.0.0
+# ✅ Skill 已注册: finance.ingest-guide v1.0.0
+# ✅ Skill 已注册: finance.bind-ingest-email v1.0.0
+# ✅ Skill 已注册: finance.ingest-text v1.0.0
+# ✅ Skill 已注册: finance.ingest-status v1.0.0
+# ✅ Skill 已注册: alipay.merchant-list v1.0.0
+# ✅ Skill 已注册: alipay.merchant-order v1.0.0
+# ✅ Skill 已注册: alipay.check-wallet v1.0.0
+# ✅ Skill 已注册: alipay.apply-wallet v1.0.0
+# ✅ Skill 已注册: alipay.bind-wallet v1.0.0
+# ✅ Skill 已注册: alipay.submit-payment v1.0.0
+# ✅ Skill 已注册: alipay.query-payment v1.0.0
+# ✅ Skill 已注册: alipay.pay-402 v1.0.0
+# ✅ Skill 已注册: alipay.proxy-trade v1.0.0
+# ✅ Skill 已注册: travel.arrival-monitor v1.0.0
+# ✅ Skill 已注册: travel.arrival-status v1.0.0
+# ✅ Skill 已注册: travel.pickup-set v1.0.0
+# ✅ Skill 已注册: travel.pickup-send v1.0.0
+# ✅ Skill 已注册: travel.arrival-ride v1.0.0
+# Subtest: 真实注册链产出技能 manifest（语料非手搓）
+ok 128 - 真实注册链产出技能 manifest（语料非手搓）
+  ---
+  duration_ms: 0.7447
+  type: 'test'
+  ...
+# Subtest: 存在声明 >30s 的慢技能（声明机制本身存在，未被整体移除）
+ok 129 - 存在声明 >30s 的慢技能（声明机制本身存在，未被整体移除）
+  ---
+  duration_ms: 0.271
+  type: 'test'
+  ...
+# Subtest: 逐技能：工具循环实取超时 ≥ 技能声明（不得被 30s 默认值钳制）
+ok 130 - 逐技能：工具循环实取超时 ≥ 技能声明（不得被 30s 默认值钳制）
+  ---
+  duration_ms: 0.8867
+  type: 'test'
+  ...
+# Subtest: 关键慢技能（实盘事故面）逐一断言
+ok 131 - 关键慢技能（实盘事故面）逐一断言
+  ---
+  duration_ms: 0.9125
+  type: 'test'
+  ...
+# Subtest: 钳制语义未被破坏：未声明/快工具仍走兜底档，不因声明层被放大
+ok 132 - 钳制语义未被破坏：未声明/快工具仍走兜底档，不因声明层被放大
+  ---
+  duration_ms: 0.3092
+  type: 'test'
+  ...
+# Subtest: weather: full fields → weather card payload
+ok 133 - weather: full fields → weather card payload
+  ---
+  duration_ms: 1.0898
+  type: 'test'
+  ...
+# Subtest: weather: missing weather fields → null（回退文本路由）
+ok 134 - weather: missing weather fields → null（回退文本路由）
+  ---
+  duration_ms: 0.3648
+  type: 'test'
+  ...
+# Subtest: calendar: tasks → schedule card，时间截取格式化（跨时区稳定）
+ok 135 - calendar: tasks → schedule card，时间截取格式化（跨时区稳定）
+  ---
+  duration_ms: 0.8361
+  type: 'test'
+  ...
+# Subtest: calendar: 空 tasks → null
+ok 136 - calendar: 空 tasks → null
+  ---
+  duration_ms: 0.0894
+  type: 'test'
+  ...
+# Subtest: unregistered tool → null
+ok 137 - unregistered tool → null
+  ---
+  duration_ms: 0.0747
+  type: 'test'
+  ...
+# Subtest: shopping.pay.submit: ok → 支付确认按钮卡（actions 非空）
+ok 138 - shopping.pay.submit: ok → 支付确认按钮卡（actions 非空）
+  ---
+  duration_ms: 0.2332
+  type: 'test'
+  ...
+# Subtest: tryAttach: 前导正文 + 卡标记；异常输入 → null
+ok 139 - tryAttach: 前导正文 + 卡标记；异常输入 → null
+  ---
+  duration_ms: 0.6753
+  type: 'test'
+  ...
+# Subtest: tryAttach: 正文已含结构化标记 → null（防双重包裹）
+ok 140 - tryAttach: 正文已含结构化标记 → null（防双重包裹）
+  ---
+  duration_ms: 0.1321
+  type: 'test'
+  ...
+# Subtest: attachWeatherFromExecuted: tool-loop 天气回执 → weather 卡
+ok 141 - attachWeatherFromExecuted: tool-loop 天气回执 → weather 卡
+  ---
+  duration_ms: 0.4374
+  type: 'test'
+  ...
+# Subtest: 天气卡：低概率且无时段 → 不给降水行；高概率无时段 → 退整天口径
+ok 142 - 天气卡：低概率且无时段 → 不给降水行；高概率无时段 → 退整天口径
+  ---
+  duration_ms: 0.4336
+  type: 'test'
+  ...
+# Subtest: 天气卡：focusDay=tomorrow 明日聚焦回执 → 只构建明天的行，不掺今天与实况
+ok 143 - 天气卡：focusDay=tomorrow 明日聚焦回执 → 只构建明天的行，不掺今天与实况
+  ---
+  duration_ms: 0.1922
+  type: 'test'
+  ...
+# Subtest: attachWeatherFromExecuted: 多地调用 → 合并为一张多地卡
+ok 144 - attachWeatherFromExecuted: 多地调用 → 合并为一张多地卡
+  ---
+  duration_ms: 0.2237
+  type: 'test'
+  ...
+# Subtest: attachWeatherFromExecuted: 无天气回执/正文已带标记 → 原文返回
+ok 145 - attachWeatherFromExecuted: 无天气回执/正文已带标记 → 原文返回
+  ---
+  duration_ms: 0.0811
+  type: 'test'
+  ...
+# Subtest: 描述瘦身：只留首句，行为硬约束一律不进展示面
+ok 146 - 描述瘦身：只留首句，行为硬约束一律不进展示面
+  ---
+  duration_ms: 0.7743
+  type: 'test'
+  ...
+# Subtest: 参数瘦身：保留 required/enum/类型，压掉字段级长说明与装饰键
+ok 147 - 参数瘦身：保留 required/enum/类型，压掉字段级长说明与装饰键
+  ---
+  duration_ms: 1.2689
+  type: 'test'
+  ...
+# Subtest: 工具级瘦身：形状不变，token 明显下降
+ok 148 - 工具级瘦身：形状不变，token 明显下降
+  ---
+  duration_ms: 0.2893
+  type: 'test'
+  ...
+# Subtest: 复合工具：展示面没有触发语，检索旁路里必须还在
+ok 149 - 复合工具：展示面没有触发语，检索旁路里必须还在
+  ---
+  duration_ms: 0.1459
+  type: 'test'
+  ...
+# Subtest: 复合工具：出站描述必须保留动作清单（分支语义不能随首句截断丢掉）
+ok 150 - 复合工具：出站描述必须保留动作清单（分支语义不能随首句截断丢掉）
+  ---
+  duration_ms: 0.9508
+  type: 'test'
+  ...
+# Subtest: 检索索引仍按原文构建（瘦身不打穿召回）
+ok 151 - 检索索引仍按原文构建（瘦身不打穿召回）
+  ---
+  duration_ms: 13.2135
+  type: 'test'
+  ...
+# Subtest: P1-3：calendar 长尾参数退出展示面，核心参数保留且可透传
+ok 152 - P1-3：calendar 长尾参数退出展示面，核心参数保留且可透传
+  ---
+  duration_ms: 9.37
+  type: 'test'
+  ...
+# Subtest: P1-3：复合工具可选参数出站去描述，required 联集保留，原始 schema 不动
+ok 153 - P1-3：复合工具可选参数出站去描述，required 联集保留，原始 schema 不动
+  ---
+  duration_ms: 3.9443
+  type: 'test'
+  ...
+# Subtest: 延迟目录工具都能被自己的别名召回（含此前零召回的三个）
+ok 154 - 延迟目录工具都能被自己的别名召回（含此前零召回的三个）
+  ---
+  duration_ms: 95.1233
+  type: 'test'
+  ...
+# Subtest: budget: 无行程/无预算档/不在行程日期/未超支 → 全部 null
+ok 155 - budget: 无行程/无预算档/不在行程日期/未超支 → 全部 null
+  ---
+  duration_ms: 4.7469
+  type: 'test'
+  ...
+# Subtest: budget: travel 域订单超档 → alert（跨单合计，第几天正确）
+ok 156 - budget: travel 域订单超档 → alert（跨单合计，第几天正确）
+  ---
+  duration_ms: 1.4556
+  type: 'test'
+  ...
+# Subtest: budget: 非旅行域不计入；cancelled 不计入；其他 actor 不串账
+ok 157 - budget: 非旅行域不计入；cancelled 不计入；其他 actor 不串账
+  ---
+  duration_ms: 0.8123
+  type: 'test'
+  ...
+# Subtest: 两个出行工具都在统一常驻面
+ok 158 - 两个出行工具都在统一常驻面
+  ---
+  duration_ms: 1.0288
+  type: 'test'
+  ...
+# Subtest: action 参数映射：13 个动作逐个对上原 skill
+ok 159 - action 参数映射：13 个动作逐个对上原 skill
+  ---
+  duration_ms: 1.7482
+  type: 'test'
+  ...
+# Subtest: 复合回执：时长补人类可读 durationText（模型不用自己换算）
+ok 160 - 复合回执：时长补人类可读 durationText（模型不用自己换算）
+  ---
+  duration_ms: 0.2708
+  type: 'test'
+  ...
+# Subtest: 缺必填/未知 action：给可自愈错误，不调 skill
+ok 161 - 缺必填/未知 action：给可自愈错误，不调 skill
+  ---
+  duration_ms: 0.3074
+  type: 'test'
+  ...
+# Subtest: 导航：真实路网 + WGS 坐标 + 卡片坐标不进正文
+ok 162 - 导航：真实路网 + WGS 坐标 + 卡片坐标不进正文
+  ---
+  duration_ms: 5.9366
+  type: 'test'
+  ...
+# Subtest: 导航：拿不到定位时如实要起点，绝不编造
+ok 163 - 导航：拿不到定位时如实要起点，绝不编造
+  ---
+  duration_ms: 0.4306
+  type: 'test'
+  ...
+# Subtest: 导航目的地：本地同名 POI 就近取（街心花园不落到外省乡镇）
+ok 164 - 导航目的地：本地同名 POI 就近取（街心花园不落到外省乡镇）
+  ---
+  duration_ms: 2.4229
+  type: 'test'
+  ...
+# Subtest: 导航目的地：城市名走地理编码，不被同城店名抢走
+ok 165 - 导航目的地：城市名走地理编码，不被同城店名抢走
+  ---
+  duration_ms: 1.853
+  type: 'test'
+  ...
+# Subtest: 复合工具的 plan 回执被行程链路识别
+ok 166 - 复合工具的 plan 回执被行程链路识别
+  ---
+  duration_ms: 0.286
+  type: 'test'
+  ...
+# (node:16872) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: 预算卡：LLM 漏给 placeholder/allowNote 时确定性补上自由填写入口
+ok 167 - 预算卡：LLM 漏给 placeholder/allowNote 时确定性补上自由填写入口
+  ---
+  duration_ms: 1.208
+  type: 'test'
+  ...
+# Subtest: 预算卡：LLM 把 id 写成「预算」也归一成 budget
+ok 168 - 预算卡：LLM 把 id 写成「预算」也归一成 budget
+  ---
+  duration_ms: 0.2578
+  type: 'test'
+  ...
+# Subtest: 非预算卡的 placeholder/allowNote 不被预算兜底污染
+ok 169 - 非预算卡的 placeholder/allowNote 不被预算兜底污染
+  ---
+  duration_ms: 0.2268
+  type: 'test'
+  ...
+# Subtest: budgetTierHintOf：自报金额补写答案靠档位词落到引擎档
+ok 170 - budgetTierHintOf：自报金额补写答案靠档位词落到引擎档
+  ---
+  duration_ms: 0.227
+  type: 'test'
+  ...
+# Subtest: closeAll 用 1001 + server_restart 关闭全部连接并清空登记
+ok 171 - closeAll 用 1001 + server_restart 关闭全部连接并清空登记
+  ---
+  duration_ms: 1.224
+  type: 'test'
+  ...
+1..171
+# tests 171
+# suites 0
+# pass 170
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 24174.2611

@@ -39,7 +39,7 @@ import {
 } from "../src/services/memory-consolidation-service.js";
 import { resetMemoryEchoGuard } from "../src/services/memory-echo-guard.js";
 import type { NarrativeMemoryPort } from "../src/services/narrative-memory-port.js";
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 async function withStore(fn: (store: UserUnderstandingStore) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "user-understanding-"));

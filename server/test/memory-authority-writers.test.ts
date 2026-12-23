@@ -81,10 +81,16 @@ function allowedFor(rule: WriteRule): string[] {
 
 const WRITE_RULES: readonly WriteRule[] = [
   {
-    slot: "mem0",
+    slot: "memory_index",
     scope: "owner",
     pattern: /\bmemory\.add\(/g,
-    why: "Mem0 的唯一物理写入口。其它模块要写必须经 ingest 的 writer 契约参数，不得直接调 memory.add",
+    why: "长期语义索引（native-index.db）的唯一物理写入口。其它模块要写必须经 ingest 的 writer 契约参数，不得直接调 memory.add",
+  },
+  {
+    slot: "memory_primary",
+    scope: "owner",
+    pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+memory_(?:facts|source_events|episodes)\b/g,
+    why: "独立事实主库（memory-primary.db）是长期记忆唯一权威源，直接 SQL 写只允许权威 store 自己；其它模块必须走 MemoryPrimaryService",
   },
   {
     slot: "structured_facts",

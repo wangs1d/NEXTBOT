@@ -1,5 +1,5 @@
 import { getMemoryLifecycleService } from "../agentic-memory/memory-lifecycle-controller.js";
-import { getAgenticMemoryRuntime } from "../agentic-memory/index.js";
+import { getAgenticMemoryRuntime, getMemoryComponents } from "../agentic-memory/index.js";
 
 export interface MemoryForgetResult {
   target: string;
@@ -36,6 +36,19 @@ export async function forgetMemoryTarget(actorId: string, target: string): Promi
   result.understandings = Number((lifecycle.actions["forget:understandings"] as { understandings?: number } | undefined)?.understandings ?? 0);
   result.memories = Number((lifecycle.actions["forget:vector"] as { memories?: number } | undefined)?.memories ?? 0);
   result.graphNodes = Number((lifecycle.actions["forget:graph"] as { graphNodes?: number } | undefined)?.graphNodes ?? 0);
-  if (!getAgenticMemoryRuntime()?.memory) result.skipped.push("memory(Mem0 未启用，向量记忆未清除)");
+  // 独立事实主库（唯一权威源）：同一关键词同步立墓碑 + 立即撤下 FTS/向量/关系投影
+try {
+    const primaryForgot = getMemoryComponents().primary?.forget(actorId, {
+      keyword,
+      reason: "user_forget",
+    });
+    if (primaryForgot) {
+      result.facts += primaryForgot.forgottenFacts;
+      result.graphNodes += primaryForgot.forgottenEpisodes;
+    }
+  } catch (err) {
+    result.skipped.push(`primary(${err instanceof Error ? err.message : "forget failed"})`);
+  }
+  if (!getAgenticMemoryRuntime()?.memory) result.skipped.push("memory(本地 sqlite 索引未启用，向量记忆未清除)");
   return result;
 }

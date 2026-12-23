@@ -1,7 +1,9 @@
 import { stripSentencesAlreadySaid } from "../utils/text.js";
+import { canonicalizeDisplayMarkers } from "../utils/protocol-markers.js";
 import {
-  DeliveryFormTracker,
-  isStructuralTitleLine,
+  BUBBLE_SPLIT_LINE_RE as SPLIT_LINE_RE,
+  BUBBLE_SPLIT_TOKEN as SPLIT_TOKEN,
+  couldBecomeBubbleSplitLine,
   parseDeliveryEvents,
 } from "./delivery-form.js";
 
@@ -54,11 +56,12 @@ export type StreamSegmenterOptions = {
    */
   holdFirstSentence?: boolean;
   /**
-   * 气泡拆分模式（真·分绿泡，2026-09-28）：信息块直接升级为独立气泡——
-   * 每个信息块推成一条独立消息（emit 带 bubble:"new"），而不是同一气泡里的
-   * 分段递进。切泡只认句末边界/换行（句中逗号永不截断，字数仅做短句并泡的
-   * 下限），模拟真人连发几条短消息的节奏。语音轮次禁止开启（done 会被泡间
-   * 停顿拖慢，且 TTS 链路不消费气泡边界）。
+   * 气泡拆分模式（消息即气泡）：按模型**显式写下的消息边界**切泡——
+   * 相邻两条消息之间单独一行写 `<<<SPLIT>>>`（= 按下"发送"）；不写分隔符
+   * 就等于整轮只发一条消息 = 一个整段气泡，**永不拆**。
+   * （2026-12-22 协议定稿 v2：模型只回答"这条回复我是一条说完，还是分几条发"，
+   *  不需要也不可能去分类内容；换行/句号/空行/列表/表格/代码块全部只是同一条
+   *  消息内部的正文排版，服务端一概不据此切泡。）
    */
   bubbleMode?: boolean;
   /** 气泡拆分模式：相邻两泡之间的停顿下限/上限（毫秒）。默认 400~1500。 */
@@ -88,61 +91,27 @@ const TOPIC_SHIFT_RE =
 const LIST_ITEM_BREAK_RE =
   /^\s*(?:[（(]?\d+[\.、)）]|[一二三四五六七八九十]+[\.、)）]|[-*•])\s*/u;
 
-/** 气泡拆分模式：强边界（句末标点/换行，命中且可见字达标即切新泡）。
- *  切泡只认句末——逗号/顿号等句中位置永不切（见 flushCompleteBubbles）。 */
-const BUBBLE_STRONG_BREAK_RE = /[。！？!?；;\n]/u;
+/** 分泡协议分隔符（v2 · 消息即气泡）：单独一行写这个标记 = 「下一条消息开始了」。
+ *  这是全协议唯一的分泡信号；不写 = 整轮一条消息 = 一个整段气泡。
+ *  （常量与定稿剥离共用 delivery-form.ts 的同一份口径。） */
+const BUBBLE_SPLIT_TOKEN = SPLIT_TOKEN;
+const BUBBLE_SPLIT_LINE_RE = SPLIT_LINE_RE;
 
-/** 气泡拆分模式：首泡强边界切泡所需的最少可见字数（单字句如"嗯。"不单独成泡）。
- *  首泡保持细粒度：TTFT 优先（"哎，在呢。"随到随出），短应答场景也能两泡连发。 */
-const BUBBLE_MIN_STRONG_CHARS = 2;
-/** 气泡拆分模式：后续泡的最少可见字数（2026-09-28 用户反馈"分得太多"）：
- *  首泡之后的边界必须攒够该字数才切——泡更饱满、数量自然收敛（短句不再
- *  逐条碎裂），也避免末泡硬扛大段剩余内容。 */
-const BUBBLE_MIN_CHARS = 12;
+/** 一行还没写完时的提前放行量：尾巴已不可能成为分隔符行、且够长或停在
+ *  句读标点时，先把这一行流出去（保 TTFT，不必等整行/整条写完）。 */
+const BUBBLE_PARTIAL_FLUSH_CHARS = 24;
+const BUBBLE_PARTIAL_FLUSH_TAIL_RE = /[。！？!?；;：:，,]$/u;
 
 /** 可见字符（字母/数字/汉字），用于气泡长度裁决——标点与空白不计。 */
 const BUBBLE_VISIBLE_CHAR_RE = /[\p{L}\p{N}]/u;
-
-/** 表格行特征：行首（允许空白）竖线。markdown 表格由连续表格行构成。 */
-const TABLE_ROW_LINE_RE = /^[ \t]*\|/;
+/** 独占一行的协议块起始标记（下一步建议/卡片/媒体块等）：由出口 streamMarkerGuard
+ *  整块吞掉、对用户不可见。分泡时遇到此类行不补发前面扣留的换行，避免气泡末尾
+ *  残留空行（如文档末尾「…\n\n[NEXT_UP_START]…」被吞掉块后留下 "\n\n"）。 */
+const INVISIBLE_BLOCK_START_LINE_RE =
+  /^\[(?:NEXT_UP|AGENT_RESULT_CARD|DATA_BRIEF|VIDEO_MEDIA|CONTENT_SUMMARY_V2|CHAT_MEDIA|IMAGE_RESULT)_START\]$/u;
 
 /** 围栏行（``` 或 ~~~，行首允许空白）。 */
 const FENCE_LINE_RE = /^[ \t]*(`{3,}|~{3,})/;
-
-/** ATX 标题行。 */
-const HEADING_LINE_RE = /^[ \t]*#{1,6}[ \t]/;
-
-/** 列表项行（- / * / + / • / · / → / 1. / 1) / 1、 / （1） / 一、），与客户端渲染器口径一致。 */
-const LIST_ITEM_LINE_RE =
-  /^[ \t]*(?:[-*+•·→▸‣⁃◦▪▫]|\d+[.)、．]|[（(]\d+[)）]|[一二三四五六七八九十]+[、.．)）])[ \t]*\S/u;
-
-/** 列表行或其流式半截（"2"、"2."、"-"）：下一行还是它时不能切，防列表被切断。 */
-const LIST_LIKE_OR_PREFIX_RE =
-  /^[ \t]*(?:(?:\d+[.)、．]?|[（(]\d+[)）]?|[-*+•·→▸‣⁃◦▪▫]|[一二三四五六七八九十]+[、.．)）]?)(?:[ \t]+\S|[ \t]*$))/u;
-
-/**
- * 切点合法性判定的结构状态：切点只允许落在「所有已开启结构都已闭合」的位置。
- * 围栏与行内跨度未闭合时该位置不是切点；不认识的结构按未闭合处理（fail-closed）。
- */
-type MdScanState = {
-  inFence: "```" | "~~~" | null;
-  openInline: "**" | "`" | "~~" | null;
-  atLineStart: boolean;
-  closingFenceLine: boolean;
-};
-
-function freshMdState(): MdScanState {
-  return { inFence: null, openInline: null, atLineStart: true, closingFenceLine: false };
-}
-
-/** 泡内是否含可见内容：剥掉 markdown 语法符号与空白后非空。
- *  纯语法碎片（"**"、"##"、"---"）不构成一条消息。 */
-function hasBubbleContent(text: string): boolean {
-  return /[^\s#*`~>|_\-]/.test(text);
-}
-
-/** 泡尾/泡首需要剥掉的悬挂标点与空白（真人消息不以逗号开头/结尾）。 */
-const BUBBLE_EDGE_STRIP_RE = /^[\s，,、]+|[\s，,、]+$/gu;
 
 /**
  * 泡内空白段折叠（2026-11-13 P0-B，真机取证：单泡中间隔一个空段）：
@@ -215,12 +184,15 @@ export class StreamSegmenter {
   private maxBubbles: number;
   /** 已推送的气泡数。 */
   private bubbleCount = 0;
-  /** 上一次切泡是否跨过了换行（换行 = 模型分条的边界）。
-   *  flushFinal 据此把"换行之后剩下的尾句"当成新的一条消息独立成泡，
-   *  而不是硬并进上一条（否则短尾句又变成泡内分段）。 */
-  private lastCutWasNewline = false;
-  /** 当前缓冲起点处的结构状态（切点合法性判定用，随消费单调推进）。 */
-  private mdState: MdScanState = freshMdState();
+  /** 分泡协议：当前消息尚未流出的原始文本。 */
+  private splitBuf = "";
+  /** 分泡协议：当前行是否已流出过片段（同一行续写直接拼接，不再补换行）。 */
+  private splitLineOpen = false;
+  /** 分泡协议：当前消息是否已开泡（决定下一帧是 new 开泡还是 continue 续写）。 */
+  private splitMsgHasContent = false;
+  /** 分泡协议：已扣留、尚未流出的换行数（行尾/空行）。等下一行正文到达才补发，
+   *  这样气泡末尾的换行在遇到分隔符或流结束时被直接丢弃，不残留进气泡。 */
+  private pendingNewlines = 0;
   /** 串行队列：保证 feed 的异步停顿不交错、乱序 */
   private chain: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -233,17 +205,6 @@ export class StreamSegmenter {
   private streamBlockCount = 0;
   /** 累积的已推送文本，用于句级增量去重。 */
   private emittedText = "";
-  /**
-   * 交付形态裁决（2026-12-14 统一机制）：文档型正文整段一个泡，叙述型才按句分泡。
-   * 与 done 出口共用同一套 detectDeliveryForm，避免流式/定稿两套粒度。
-   */
-  private readonly formTracker = new DeliveryFormTracker();
-  /**
-   * 文档泡是否已开（2026-12-14 修正）：叙述段之后才出现结构时，必须**当场
-   * 开一个新泡**承载后续整个文档，而不是并进叙述末泡——更关键的是 done 不得
-   * 回头撤泡重发，否则用户会看到「先分泡、末尾突然并成一条」的跳变。
-   */
-  private documentBubbleStarted = false;
 
   constructor(
     private readonly emit: (
@@ -282,7 +243,10 @@ export class StreamSegmenter {
    */
   feed(delta: string): void {
     if (!delta || this.disposed) return;
-    if (this.bubbleMode) this.rawInput += this.declTail + delta;
+    // 气泡模式直接续写 rawInput：未成形的声明前缀由 flushCompleteBubbles 留在
+    // rawInput 里等下一段补齐（不能挪到 declTail 让 feed 在调用时拼——真模型
+    // 流式下 feed 会与链上的异步 flush 并发，挪出去的前缀会被后续空 flush 清掉）。
+    if (this.bubbleMode) this.rawInput += delta;
     else this.buffer += this.declTail + delta;
     this.declTail = "";
     this.chain = this.chain
@@ -315,57 +279,12 @@ export class StreamSegmenter {
       return;
     }
 
-    // 气泡拆分模式：残差裁决——完整句残差且泡数未封顶 → 开新泡（真人连发的
-    // 最后一条完整消息，带泡间停顿）；碎片残差（无句末边界）或已封顶 →
-    // 追加到当前末气泡（不开新泡）；全程未推出过泡（整段回复无切泡点）时
-    // 作为唯一的"new"泡发出。
+    // 气泡拆分模式：流尾把未闭合的最后一条消息收口。
+    // 无分隔符就整轮一条消息（一个整段泡）；有分隔符则每条消息各自成泡；
+    // 正在成形/未闭合的分隔符半截已被按住，不会被误当正文流出。
     if (this.bubbleMode) {
-      if (!combined) return;
-      // 流结束仍无形态声明/未触发失败安全：按整泡收口（永不分泡）。
-      if (this.formTracker.decided === null) this.formTracker.lockUndocumented();
-      // 文档型：残差一律追加进同一泡，不开新泡（结构块必须整段同泡）。
-      if (this.formTracker.isDocument) {
-        const restDoc = stripSentencesAlreadySaid(this.emittedText, combined).trim();
-        if (!restDoc) return;
-        const openNew = !this.documentBubbleStarted;
-        this.trackEmitted(restDoc);
-        if (openNew) {
-          this.documentBubbleStarted = true;
-          this.bubbleCount += 1;
-        }
-        this.emit(restDoc, "stream", { bubble: openNew ? "new" : "continue" });
-        return;
-      }
-      // 泡内空行折叠（P0-B）：残差整块并入末泡/独立成泡前，先剥掉原文
-      // 段落间空行——真人单条消息里不该有空白段（见 collapseIntraBubbleBlankLines）。
-      const deduped = collapseIntraBubbleBlankLines(
-        stripSentencesAlreadySaid(this.emittedText, combined).trim(),
-      );
-      // 纯语法碎片（"**"/"##"）不是一条消息
-      if (!deduped || !hasBubbleContent(deduped)) return;
-      // 残差起点仍处在未闭合结构里（围栏/行内跨度）→ 只能并回末泡，
-      // 开新泡会把结构切断。
-      const residualOpen = this.mdState.inFence !== null || this.mdState.openInline !== null;
-      // 残差成新泡的条件：上次切泡跨了换行（模型用换行分条，尾句是新一条
-      // 消息，哪怕只有"嗯"两个字），或残差本身含句末边界。碎片残差
-      // （无边界、且紧接同一句）仍并入末泡。
-      const canOpenNew =
-        !residualOpen &&
-        this.bubbleCount > 0 &&
-        this.bubbleCount < this.maxBubbles &&
-        (this.lastCutWasNewline || BUBBLE_STRONG_BREAK_RE.test(deduped));
-      if (this.bubbleCount === 0 || canOpenNew) {
-        if (this.bubbleCount > 0) {
-          await sleep(this.bubblePauseMs(deduped));
-          if (this.disposed) return;
-        }
-        this.trackEmitted(deduped);
-        this.bubbleCount += 1;
-        this.emit(deduped, "stream", { bubble: "new" });
-        return;
-      }
-      this.trackEmitted(deduped);
-      this.emit(deduped, "stream", { bubble: "continue" });
+      await this.flushSplitBuffer(true);
+      this.rawInput = "";
       return;
     }
 
@@ -434,13 +353,13 @@ export class StreamSegmenter {
     this.declTail = "";
     this.heldFirst = null;
     this.interimDone = !this.holdFirstSentence;
-    this.mdState = freshMdState();
     this.bubbleCount = 0;
-    this.lastCutWasNewline = false;
+    this.splitBuf = "";
+    this.splitLineOpen = false;
+    this.splitMsgHasContent = false;
+    this.pendingNewlines = 0;
     this.emittedText = "";
     this.streamBlockCount = 0;
-    this.formTracker.reset();
-    this.documentBubbleStarted = false;
   }
 
   /** 丢弃缓冲并停止后续推送（例如 turn 过期）。 */
@@ -452,9 +371,10 @@ export class StreamSegmenter {
     this.tailBuffer = "";
     this.heldFirst = null;
     this.interimDone = !this.holdFirstSentence;
-    this.mdState = freshMdState();
-    this.formTracker.reset();
-    this.documentBubbleStarted = false;
+    this.splitBuf = "";
+    this.splitLineOpen = false;
+    this.splitMsgHasContent = false;
+    this.pendingNewlines = 0;
     this.declTail = "";
   }
 
@@ -465,49 +385,142 @@ export class StreamSegmenter {
     return this.flushCompleteBlocks();
   }
 
-  /** 气泡拆分模式：按切泡粒度逐泡分发，串行、泡间随机停顿。
+  /** 气泡拆分模式：按「显式消息边界」逐条分发（模型写一条、服务端发一泡）。
    *
-   * 切泡规则（2026-09-29 定稿，替代 09-28「首泡逗号可切」粒度）：
-   * - 只在句末边界（。！？!?；;\n）切泡，逗号/顿号等句中位置永不切——
-   *   一段话必须正确讲完才发，不靠字数在句中随便截断（09-29 用户反馈，
-   *   事故样例："国庆哪都人多，这是定律，/ 躲不掉的。"被逗号阈值拦腰
-   *   切成两条，第二条以依附半句"躲不掉的。"开头）。
-   * - 句末边界的字数只是"短句并泡"的下限：首泡 ≥2 可见字（短应答
-   *   "好的。"随到随出、TTFT 优先），后续泡 ≥12 可见字（短句合并成
-   *   饱满的泡，数量自然收敛，不再逐句碎裂）。
-   * - 换行无条件切（段落/分行是模型刻意的结构分组，永远该换泡）。
-   * - 泡尾/泡首剥悬挂逗号与空白（真人消息不以逗号开头/结尾）。
-   * - 首泡之前零停顿（TTFT 不受影响），第 2 泡起按泡长动态停顿
-   *   （bubblePauseMs：字多停久点 + 抖动，min~max 夹逼），末泡之后无停顿。
-   * - 默认不设泡数上限，全部内容按句成泡发完；显式配置 maxBubbles 时，
-   *   超过上限后不再切泡，剩余内容留在缓冲，由 flushFinal 以 "continue"
-   *   并入末泡（防刷屏阀）。
+   * 分泡协议 v2（2026-12-22 定稿 —— 消息即气泡）：
+   * - 全协议只有一个分泡信号：模型想分条时，在相邻两条消息之间**单独一行**
+   *   写 `<<<SPLIT>>>`（= 按下"发送"）。换行、句号、空行、标题、列表、表格、
+   *   代码块都只是同一条消息内部的正文排版，服务端一概不据此切泡。
+   * - 不写分隔符 = 整轮一条消息 = 一个整段气泡，永不拆（翻译/讲解/清单/照录
+   *   天然落在这里，不需要任何内容分类规则）。
+   * - 每条消息独立成泡：首帧 new 开泡、后续帧 continue 续写（流式逐步显现）；
+   *   泡间按泡长动态停顿（bubblePauseMs），首泡之前零停顿（TTFT 不受影响）。
+   * - 封顶（显式配置 maxBubbles）：达到上限后分隔符只作消息边界丢弃，后续
+   *   消息以单换行并入末泡（continue）。
    */
-  /**
-   * 文档型整泡分发：把当前缓冲整段追加进**同一个**气泡。
-   *
-   * 与叙述型切泡的区别只有一处——不开新泡：首块以 "new" 开泡，其后全部
-   * "continue" 追加。表格/列表/标题因此永远落在同一泡内，结构不散；客户端
-   * 侧仍是逐 delta 逐步显现（不是等全文到齐才出），TTFT 不受影响。
-   */
-  private flushDocumentBubble(force = false): void {
-    if (!this.buffer) return;
-    // 攒到「完整一行」或一段体量再发：逐 delta 一帧会把半截结构（"#"、"|"）
-    // 单独成帧、在泡内重复拼接；按行/段边界成帧既保留逐步显现，又不碎结构。
-    const ready = force || this.buffer.includes("\n") || this.buffer.length >= 160;
-    if (!ready) return;
-    const openNew = !this.documentBubbleStarted;
-    let chunk = this.buffer;
-    this.buffer = "";
-    if (openNew) chunk = chunk.replace(/^\s+/, "");
-    if (force) chunk = chunk.replace(/\s+$/u, "");
-    if (!chunk.trim()) return;
-    // 文档形态首次释放：开新泡；此后整个文档块都在这一泡内 continue 追加，
-    // 绝不撤泡重排，也绝不拆成第二个文档泡。
-    this.documentBubbleStarted = true;
-    this.trackEmitted(chunk);
-    if (openNew) this.bubbleCount += 1;
-    this.emit(chunk, "stream", { bubble: openNew ? "new" : "continue" });
+  private async flushSplitBuffer(final: boolean): Promise<void> {
+    while (!this.disposed) {
+      const buf = this.splitBuf;
+      if (!buf) break;
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        const line = buf.slice(0, nl);
+        if (BUBBLE_SPLIT_LINE_RE.test(line)) {
+          this.splitBuf = buf.slice(nl + 1);
+          this.closeSplitMessage();
+          continue;
+        }
+        this.splitBuf = buf.slice(nl + 1);
+        await this.consumeSplitLine(line);
+        continue;
+      }
+      if (final) {
+        this.splitBuf = "";
+        if (BUBBLE_SPLIT_LINE_RE.test(buf)) {
+          this.closeSplitMessage();
+          break;
+        }
+        await this.consumeSplitLine(buf);
+        break;
+      }
+      // 流式中：未换行的尾巴若仍可能是分隔符行的前半截 → 按住等后续，
+      // 绝不把分隔符碎片当正文流出；否则（已不可能成为分隔符）到提前量
+      // （够长或停在句读标点）就先流出，保 TTFT，不必等整条写完。
+      if (this.couldBecomeSplitLine(buf)) break;
+      const tail = buf.trimEnd();
+      if (
+        !tail ||
+        (buf.length < BUBBLE_PARTIAL_FLUSH_CHARS &&
+          !BUBBLE_PARTIAL_FLUSH_TAIL_RE.test(tail))
+      ) {
+        break;
+      }
+      this.splitBuf = "";
+      const chunk = this.splitLineOpen
+        ? buf
+        : (this.splitMsgHasContent ? "\n".repeat(this.pendingNewlines) : "") + buf;
+      this.splitLineOpen = true;
+      this.pendingNewlines = 0;
+      await this.emitSplitChunk(chunk);
+    }
+  }
+
+  /** 消费一条已完整读到的行（可能由「提前流出的前半截 + 续写」组成）。
+   *  行尾换行与空行先记入 pendingNewlines，等下一行正文到达才补发：
+   *  气泡末尾的换行因此自然被丢弃，不残留进气泡正文。 */
+  private async consumeSplitLine(line: string): Promise<void> {
+    if (this.splitLineOpen) {
+      // 同一行续写：上一帧已流出前半截，直接拼接，不补换行
+      this.splitLineOpen = false;
+      if (line !== "") {
+        this.pendingNewlines = 1;
+        await this.emitSplitChunk(line);
+      } else {
+        this.pendingNewlines = 1;
+      }
+      return;
+    }
+    if (!line.trim()) {
+      // 空行：已开泡才累计为待发换行；消息开头的空行直接忽略
+      if (this.splitMsgHasContent) this.pendingNewlines += 1;
+      return;
+    }
+    // 出口 guard 会整块吞掉的协议标记行：原样传给下游（让它进入丢弃态），
+    // 但不补发扣留的换行、也不动 pendingNewlines——块若在文末，空行随之丢弃
+    if (this.splitMsgHasContent && INVISIBLE_BLOCK_START_LINE_RE.test(canonicalizeDisplayMarkers(line.trim()))) {
+      await this.emitSplitChunk(line);
+      return;
+    }
+    const prefix = this.splitMsgHasContent ? "\n".repeat(this.pendingNewlines) : "";
+    this.pendingNewlines = 1;
+    await this.emitSplitChunk(prefix + line);
+  }
+
+  /** 未换行的尾巴是否仍可能是分隔符行（允许前导空白/全角/空白/装饰变体）。 */
+  private couldBecomeSplitLine(tail: string): boolean {
+    return couldBecomeBubbleSplitLine(tail);
+  }
+
+  /** 消息边界：关闭当前消息，下一条内容以 new 泡重新开；
+   *  已达 maxBubbles 上限则忽略边界，后续内容并入当前末泡。 */
+  private closeSplitMessage(): void {
+    if (this.bubbleCount < this.maxBubbles) {
+      this.splitLineOpen = false;
+      this.splitMsgHasContent = false;
+      this.pendingNewlines = 0;
+    }
+  }
+
+  /** 向当前消息流出一段文本：消息首帧开新泡（带泡间停顿），其后 continue 续写。 */
+  private async emitSplitChunk(chunk: string): Promise<void> {
+    if (!chunk || this.disposed) return;
+    if (!this.splitMsgHasContent) {
+      // 分隔符之间只有空白不构成一条消息（空行不成泡）
+      if (!chunk.trim()) return;
+      if (this.bubbleCount > 0) {
+        await sleep(this.bubblePauseMs(this.splitMessageLookahead(chunk)));
+        if (this.disposed) return;
+      }
+      this.bubbleCount += 1;
+      this.splitMsgHasContent = true;
+      this.emit(chunk, "stream", { bubble: "new" });
+      return;
+    }
+    this.emit(chunk, "stream", { bubble: "continue" });
+  }
+
+  /** 估算当前消息总量（首帧 + 尚未流出的剩余正文，到下一个分隔行为止），
+   *  用于按泡长算泡间停顿——首帧先到也能按整条消息的动态长度停顿。 */
+  private splitMessageLookahead(chunk: string): string {
+    const rest = this.splitBuf;
+    if (!rest) return chunk;
+    const lines = rest.split("\n");
+    let end = 0;
+    for (const line of lines) {
+      if (BUBBLE_SPLIT_LINE_RE.test(line)) break;
+      end += line.length + 1;
+    }
+    return chunk + rest.slice(0, end);
   }
 
   /**
@@ -522,325 +535,22 @@ export class StreamSegmenter {
     return Math.max(this.bubbleGapMinMs, Math.min(this.bubbleGapMaxMs, raw));
   }
 
-  /** 气泡块内部的按句/换行切泡（仅 chat 段调用）。 */
-  private async flushChatBuffer(): Promise<void> {
-    while (!this.disposed) {
-      if (this.bubbleCount >= this.maxBubbles) break;
-      const firstBubble = this.bubbleCount === 0;
-      const buf = this.buffer;
-      const brk = this.findBubbleBreak(
-        buf,
-        firstBubble ? BUBBLE_MIN_STRONG_CHARS : BUBBLE_MIN_CHARS,
-      );
-      if (!brk) break; // 暂无结构闭合的切泡点
-      const boundary = buf[brk.index];
-      const restRaw = buf.slice(brk.index + 1);
-      const raw = buf.slice(0, brk.index + 1);
-      // 换行即分条：边界本身是换行，或边界后的空白里还有换行，
-      // 都说明接下来这段属于新的一条消息（flushFinal 据此不并末泡）。
-      this.lastCutWasNewline = boundary === "\n" || /^\s*\n/u.test(restRaw);
-      // 消费边界字符，并剥掉余文的leading逗号/顿号/空白
-      this.buffer = restRaw.replace(/^[\s，,、]+/u, "");
-      this.mdState = { ...brk.states[buf.length - this.buffer.length] };
-      const text = raw.replace(BUBBLE_EDGE_STRIP_RE, "");
-      // 空行/纯悬挂标点不成泡；其余（含"嗯""？""🙂"这种极短条）都算一条
-      // 真实消息——模型原生分条短到几个字也要照发，不再做并泡。
-      if (!text) continue;
-      const deduped = stripSentencesAlreadySaid(this.emittedText, text).trim();
-      if (!deduped) continue; // 句级去重后为空（整句已说过）→ 不成泡
-      if (this.bubbleCount > 0) {
-        await sleep(this.bubblePauseMs(deduped));
-        if (this.disposed) return;
-      }
-      this.trackEmitted(deduped);
-      this.bubbleCount += 1;
-      this.emit(deduped, "stream", { bubble: "new" });
-    }
-  }
-
-  /** chat 段结束（遇下一个声明/流尾）时把残留文本收口成一泡或并入末泡。 */
-  private async flushChatBoundary(): Promise<void> {
-    const combined = (this.buffer + this.tailBuffer).trim();
-    this.buffer = "";
-    this.tailBuffer = "";
-    if (!combined) return;
-    const deduped = collapseIntraBubbleBlankLines(
-      stripSentencesAlreadySaid(this.emittedText, combined).trim(),
-    );
-    if (!deduped || !hasBubbleContent(deduped)) return;
-    const residualOpen = this.mdState.inFence !== null || this.mdState.openInline !== null;
-    const canOpenNew =
-      !residualOpen &&
-      this.bubbleCount > 0 &&
-      this.bubbleCount < this.maxBubbles &&
-      (this.lastCutWasNewline || BUBBLE_STRONG_BREAK_RE.test(deduped));
-    if (this.bubbleCount === 0 || canOpenNew) {
-      if (this.bubbleCount > 0) {
-        await sleep(this.bubblePauseMs(deduped));
-        if (this.disposed) return;
-      }
-      this.trackEmitted(deduped);
-      this.bubbleCount += 1;
-      this.emit(deduped, "stream", { bubble: "new" });
-      return;
-    }
-    this.trackEmitted(deduped);
-    this.emit(deduped, "stream", { bubble: "continue" });
-  }
-
-  /** 段切换到下一个形态前，把当前段缓冲完整收口。 */
-  private async flushCurrentBlockAtBoundary(): Promise<void> {
-    if (!this.buffer) return;
-    if (this.formTracker.decided === null) {
-      if (this.buffer.trim().length > 0) this.formTracker.lockUndocumented();
-      else {
-        this.buffer = "";
-        return;
-      }
-    }
-    if (this.formTracker.isDocument) {
-      this.flushDocumentBubble(true);
-      return;
-    }
-    await this.flushChatBuffer();
-    if (this.disposed) return;
-    await this.flushChatBoundary();
-  }
-
-  /** 当前段正文进入分发：document 进同一文档泡，chat 按句/换行切泡。 */
-  private async appendAndEmitText(text: string, boundary: boolean): Promise<void> {
-    if (!text) return;
-    if (this.formTracker.decided === null && text.trim().length > 0) {
-      this.formTracker.lockUndocumented();
-    }
-    this.buffer += text;
-    if (this.formTracker.isDocument) {
-      this.flushDocumentBubble(boundary);
-      return;
-    }
-    await this.flushChatBuffer();
-    if (boundary && !this.disposed) await this.flushChatBoundary();
-  }
-
-  /**
-   * 流式事件消费（2026-12-16 块级契约）：正文与形态声明按出现顺序处理。
-   * - 声明 chat：进入分泡段；声明 structured/brief（及未知）：进入整泡段；
-   * - 连续 document 声明合并在同一文档泡，chat 声明结束文档块；
-   * - 没有任何声明的正文 → 失败安全整泡（永不分泡）。
-   */
+  /** 气泡拆分模式：消费事件流里的正文片段（形态声明由解析器剥离，不参与分泡——
+   *  分不分条只由模型写没写分隔符决定，与交付形态无关）。 */
   private async flushCompleteBubbles(): Promise<void> {
     if (this.disposed) return;
+    // 未完的声明前缀留在 rawInput 尾部等后续 delta 补齐（见 feed 注释——
+    // 不挪到 declTail，避免并发 feed/flush 竞态把 "[RENDER_HINT:" 前缀弄丢，
+    // 残下的 "chat]\n..." 会被当成正文流进气泡）。
     const { events, pendingTail } = parseDeliveryEvents(this.rawInput);
-    this.rawInput = "";
-    this.declTail = pendingTail;
-    for (let i = 0; i < events.length; i++) {
+    this.rawInput = pendingTail;
+    for (const ev of events) {
       if (this.disposed) return;
-      const ev = events[i]!;
-      if (ev.kind === "form") {
-        await this.flushCurrentBlockAtBoundary();
-        if (this.disposed) return;
-        const prevForm = this.formTracker.decided;
-        const prevDocSeq = this.formTracker.documentBlockSeq;
-        this.formTracker.applyDeclaration(ev.form);
-        if (ev.form === "chat") {
-          // chat 声明结束当前文档块；进入新的 chat 段时结构扫描状态重置
-          if (prevForm !== "chat") {
-            this.mdState = freshMdState();
-            this.lastCutWasNewline = false;
-          }
-        } else if (this.formTracker.documentBlockSeq !== prevDocSeq) {
-          // 进入新的文档块：开新文档泡
-          this.documentBubbleStarted = false;
-        }
-        continue;
-      }
-      const nextIsForm = i + 1 < events.length && events[i + 1]!.kind === "form";
-      await this.appendAndEmitText(ev.text, nextIsForm);
+      if (ev.kind !== "text") continue;
+      this.splitBuf += ev.text;
+      await this.flushSplitBuffer(false);
     }
   }
-
-  /**
-   * 按结构状态扫描缓冲，返回状态数组（states[i] = 消费 buf[..i-1] 之后的状态）。
-   * 围栏与行内跨度在扫描中进出；不认识的结构按未闭合处理。
-   */
-  private scanMdStates(buf: string): MdScanState[] {
-    const states: MdScanState[] = new Array(buf.length + 1);
-    let s: MdScanState = { ...this.mdState };
-    states[0] = { ...s };
-    let i = 0;
-    while (i < buf.length) {
-      if (s.atLineStart) {
-        let nl = buf.indexOf("\n", i);
-        if (nl < 0) nl = buf.length;
-        const fence = FENCE_LINE_RE.exec(buf.slice(i, nl));
-        if (s.inFence) {
-          s.closingFenceLine = !!fence && fence[1][0] === s.inFence[0];
-        } else if (fence) {
-          s.inFence = fence[1][0] === "`" ? "```" : "~~~";
-          s.closingFenceLine = false;
-        }
-        s.atLineStart = false;
-      }
-      const ch = buf[i];
-      if (s.inFence) {
-        if (ch === "\n") {
-          if (s.closingFenceLine) {
-            s.inFence = null;
-            s.closingFenceLine = false;
-          }
-          s.atLineStart = true;
-        }
-        i += 1;
-        states[i] = { ...s };
-        continue;
-      }
-      if (ch === "\n") {
-        s.atLineStart = true;
-        i += 1;
-        states[i] = { ...s };
-        continue;
-      }
-      const next = buf[i + 1];
-      if (!s.openInline && ch === "*" && next === "*") {
-        s.openInline = "**";
-        i += 2;
-        states[i - 1] = { ...s };
-        states[i] = { ...s };
-        continue;
-      }
-      if (s.openInline === "**" && ch === "*" && next === "*") {
-        s.openInline = null;
-        i += 2;
-        states[i - 1] = { ...s };
-        states[i] = { ...s };
-        continue;
-      }
-      if (!s.openInline && ch === "~" && next === "~") {
-        s.openInline = "~~";
-        i += 2;
-        states[i - 1] = { ...s };
-        states[i] = { ...s };
-        continue;
-      }
-      if (s.openInline === "~~" && ch === "~" && next === "~") {
-        s.openInline = null;
-        i += 2;
-        states[i - 1] = { ...s };
-        states[i] = { ...s };
-        continue;
-      }
-      if (ch === "`") {
-        if (s.openInline === "`") s.openInline = null;
-        else if (!s.openInline) s.openInline = "`";
-      }
-      i += 1;
-      states[i] = { ...s };
-    }
-    states[buf.length] = { ...s };
-    return states;
-  }
-
-  /** 从缓冲中找第一个结构闭合的切泡点（不含则 null）。
-   *
-   *  切点只允许落在「所有已开启结构都已闭合」的位置：
-   *  - 围栏内部不切，围栏闭合行的换行才可切；
-   *  - 行内跨度（**加粗/`代码`/~~删除~~）未闭合处，句末标点不算切点；
-   *  - 标题行不以换行结尾成泡（标题与它的正文段同属一条消息）；
-   *  - 列表项行连续时不逐行切（列表是一份数据，不是多条消息）；
-   *  - 表格内部不切（沿用既有原子性规则）；
-   *  - 剥掉语法符号后没有可见内容的边界不成泡（"**"/"##"/"---" 不是消息）。
-   *  句末标点仍须边界前可见字达标（首泡/后续泡两档下限），换行不受字数限制。 */
-  private findBubbleBreak(
-    buf: string,
-    minStrongChars: number,
-  ): { index: number; states: MdScanState[] } | null {
-    const states = this.scanMdStates(buf);
-    let visible = 0;
-    let lineStart = 0;
-    for (let i = 0; i < buf.length; i++) {
-      const s = states[i];
-      const ch = buf[i];
-      const curLine = buf.slice(lineStart, i);
-      /** 切点前最后一个非空行（标题/表格/列表的归属判定）。 */
-      const prevContentLine = (): string => {
-        let start = lineStart;
-        let end = i;
-        for (;;) {
-          const line = buf.slice(start, end);
-          if (line.trim()) return line;
-          if (start === 0) return "";
-          end = start - 1;
-          // end === 0 时没有更早的行（lastIndexOf 对负 fromIndex 会回绕到 0）
-          start = end === 0 ? 0 : buf.lastIndexOf("\n", end - 1) + 1;
-        }
-      };
-      /** 切点后第一个非空行；缓冲里还没有内容时返回 null（未知）。 */
-      const nextContentLine = (): string | null => {
-        let start = i + 1;
-        while (start <= buf.length) {
-          const nl = buf.indexOf("\n", start);
-          const line = buf.slice(start, nl < 0 ? buf.length : nl);
-          if (line.trim()) return line;
-          if (nl < 0) return null;
-          start = nl + 1;
-        }
-        return null;
-      };
-      if (ch === "\n") {
-        if (s.inFence) {
-          if (s.closingFenceLine && hasBubbleContent(buf.slice(0, i + 1))) {
-            return { index: i, states };
-          }
-          lineStart = i + 1;
-          continue;
-        }
-        const prevLine = prevContentLine();
-        // 标题与其后的正文/列表/表格同属一段文档单元：标题行后的换行永不切。
-        // 标题口径与交付形态裁决一致（ATX / 加粗独行 / emoji 短标题 / 「标题：」）。
-        if (HEADING_LINE_RE.test(prevLine) || isStructuralTitleLine(prevLine)) {
-          lineStart = i + 1;
-          continue;
-        }
-        // 表格行/列表项：下一行未知（流式未到）或仍是同类行时不切——
-        // 结构块可能还在继续，提前切会把表格/列表撕成两个泡。
-        const prevIsTable = TABLE_ROW_LINE_RE.test(prevLine);
-        const prevIsList = LIST_ITEM_LINE_RE.test(prevLine);
-        if (prevIsTable || prevIsList) {
-          const nextLine = nextContentLine();
-          if (nextLine !== null) {
-            const nextSameKind = prevIsTable
-              ? TABLE_ROW_LINE_RE.test(nextLine)
-              : LIST_LIKE_OR_PREFIX_RE.test(nextLine);
-            if (!nextSameKind && !s.openInline && hasBubbleContent(buf.slice(0, i))) {
-              lineStart = i + 1;
-              return { index: i, states };
-            }
-          }
-          lineStart = i + 1;
-          continue;
-        }
-        lineStart = i + 1;
-        if (s.openInline) continue;
-        if (!hasBubbleContent(buf.slice(0, i))) continue;
-        return { index: i, states };
-      }
-      if (s.inFence) continue;
-      if (BUBBLE_STRONG_BREAK_RE.test(ch) && !s.openInline) {
-        // 结构行（标题/表格行/列表项）内部的标点不切：这些行是一个整体块，
-        // 块内句号不能把行撕成两半。
-        const structuralLine =
-          HEADING_LINE_RE.test(curLine) ||
-          TABLE_ROW_LINE_RE.test(curLine) ||
-          LIST_ITEM_LINE_RE.test(curLine);
-        if (!structuralLine && visible >= minStrongChars && hasBubbleContent(buf.slice(0, i + 1))) {
-          return { index: i, states };
-        }
-      }
-      if (BUBBLE_VISIBLE_CHAR_RE.test(ch)) visible += 1;
-    }
-    return null;
-  }
-
   /** 按信息块逐块分发：每个完整语义块单独作为一段，串行、带块间停顿。
    *  禁用分段时直接返回，不切块。 */
   private async flushCompleteBlocks(): Promise<void> {

@@ -1,0 +1,6 @@
+# bluetooth-control dependencies (Windows)
+bleak>=3.0
+winrt-Windows.Devices.Bluetooth.Rfcomm
+winrt-Windows.Networking.Sockets
+winrt-Windows.Networking
+winrt-Windows.Storage.Streams

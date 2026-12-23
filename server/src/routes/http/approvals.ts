@@ -15,7 +15,7 @@ import { requireActor } from "../../http/request-actor.js";
 import type { ApprovalInboxService, ApprovalSource } from "../../services/approval-inbox-service.js";
 
 const APPROVAL_DECISIONS: ReadonlySet<string> = new Set(["approve", "decline"]);
-const APPROVAL_SOURCES: ReadonlySet<string> = new Set(["proactivity", "task"]);
+const APPROVAL_SOURCES: ReadonlySet<string> = new Set(["proactivity", "task", "delegation"]);
 
 export interface ApprovalRouteDeps {
   approvalInboxService: ApprovalInboxService;
@@ -49,7 +49,7 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: ApprovalRoute
     const id = typeof body.id === "string" ? body.id.trim() : "";
     const decision = typeof body.decision === "string" ? body.decision.trim() : "";
     if (!APPROVAL_SOURCES.has(source)) {
-      return reply.code(400).send({ ok: false, error: "source 必须是：proactivity / task" });
+      return reply.code(400).send({ ok: false, error: "source 必须是：proactivity / task / delegation" });
     }
     if (!id) return reply.code(400).send({ ok: false, error: "缺少 id" });
     if (!APPROVAL_DECISIONS.has(decision)) {

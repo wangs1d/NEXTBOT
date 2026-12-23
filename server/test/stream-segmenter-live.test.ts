@@ -154,207 +154,206 @@ function deliveredBubbles(frames: BubbleRecord[]): string[] {
   return out;
 }
 
-test("分泡：用户样例「哎，在呢。有什么事？」切成两泡，首句强边界即切", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("哎，在呢。有什么事？");
+test("分泡协议 v2（消息即气泡）：不写分隔符 = 整轮一条消息 = 一个整段气泡（换行/句号/空行都不拆）", async () => {
+  const { seg, bubbles } = createBubbleRecorder({ declaration: "structured" });
+  const reply =
+    "翻译如下：\n今天的会议改到下午三点。\n请准时参加。\n\n谢谢大家。";
+  seg.feed(reply);
   await seg.chain;
-  // 首泡细粒度即切；"有什么事？"仅 4 可见字（后续泡粗粒度）留缓冲
-  assert.equal(bubbles.length, 1, "首句应立即成泡");
-  assert.equal(bubbles[0].text, "哎，在呢。");
-  assert.equal(bubbles[0].bubble, "new");
   await seg.flushFinal();
-  assert.equal(bubbles.length, 2, "完整句残差开新泡成第二泡");
-  assert.equal(bubbles[1].bubble, "new");
-  assert.equal(bubbles[1].text, "有什么事？");
+  const delivered = deliveredBubbles(bubbles);
+  assert.equal(delivered.length, 1, `无分隔符必须恰好一个泡（实际 ${delivered.length} 泡）`);
+  assert.equal(delivered[0], reply, "整段正文原样落在一个泡里，换行与空行都保留");
 });
 
-test("分泡：逗号句中不切，整句讲完才发（2026-09-29 用户反馈）", async () => {
+test("分泡协议 v2：写 <<<SPLIT>>> 才分条——每条消息独立成泡（new 开泡）", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("今天下午三点有个会，别忘了。");
+  seg.feed("哎在呢。\n<<<SPLIT>>>\n今天想安排点什么？");
   await seg.chain;
-  assert.equal(bubbles.length, 1, "逗号处不切，整句一个泡");
-  assert.equal(bubbles[0].text, "今天下午三点有个会，别忘了。");
   await seg.flushFinal();
-  assert.equal(bubbles.length, 1, "flushFinal 无残差");
+  const delivered = deliveredBubbles(bubbles);
+  assert.deepEqual(delivered, ["哎在呢。", "今天想安排点什么？"]);
+  const newCount = bubbles.filter((b) => b.bubble === "new").length;
+  assert.equal(newCount, 2, "两条消息各开一泡，分隔符本身不流出");
+  assert.ok(
+    !bubbles.some((b) => b.text.includes("<<<") || b.text.includes("SPLIT")),
+    "分隔符绝不出现在任何一泡正文里",
+  );
 });
 
-test("分泡：截图回归——「这是定律，躲不掉的。」不再被逗号拦腰截断", async () => {
+test("分泡协议 v2：多条极短消息（嗯/？/🙂）照分不并泡", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("国庆哪都人多，这是定律，躲不掉的。");
+  seg.feed("嗯\n<<<SPLIT>>>\n？\n<<<SPLIT>>>\n🙂\n<<<SPLIT>>>\n那你要不要先睡？");
   await seg.chain;
-  assert.equal(bubbles.length, 1, "首泡=完整句，不在逗号处切");
-  assert.equal(bubbles[0].text, "国庆哪都人多，这是定律，躲不掉的。");
-  seg.feed("但能躲掉“最挤的那几个地方”。");
-  await seg.chain;
-  assert.equal(bubbles.length, 2, "下一完整句 ≥12 可见字即切第二泡");
-  assert.equal(bubbles[1].text, "但能躲掉“最挤的那几个地方”。");
-  assert.equal(bubbles[1].bubble, "new");
   await seg.flushFinal();
-  assert.equal(bubbles.length, 2, "无残差");
+  assert.deepEqual(
+    deliveredBubbles(bubbles),
+    ["嗯", "？", "🙂", "那你要不要先睡？"],
+    "模型显式分条后每条只几个字也照发，不再并泡",
+  );
 });
 
-test("分泡：单字句不足 2 可见字不单独成泡，向后并入", async () => {
+test("分泡协议 v2：逐字流式不把分隔符碎片当正文流出，每条消息 new→continue 逐步显现", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("嗯。好的。");
-  await seg.chain;
-  assert.equal(bubbles.length, 1, "「嗯。」不切，整段成单泡");
-  assert.equal(bubbles[0].text, "嗯。好的。");
+  for (const ch of "第一句说完再说一点。\n<<<SPLIT>>>\n第二句在这里。") {
+    seg.feed(ch);
+    await seg.chain;
+  }
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), [
+    "第一句说完再说一点。",
+    "第二句在这里。",
+  ]);
+  assert.ok(
+    !bubbles.some((b) => b.text.includes("<") || b.text.includes("SPLIT")),
+    `分隔符碎片不得漏进正文：${JSON.stringify(bubbles.map((b) => b.text))}`,
+  );
+  // 同一泡内：首帧 new，后续帧只能是 continue
+  const newIdx = bubbles.findIndex((b) => b.bubble === "new");
+  const secondNewIdx = bubbles.findIndex((b, i) => i > newIdx && b.bubble === "new");
+  assert.ok(newIdx >= 0 && secondNewIdx > newIdx, "两条消息各有一个 new 首帧");
+  for (let i = newIdx + 1; i < secondNewIdx; i++) {
+    assert.equal(bubbles[i].bubble, "continue", "泡内续写帧必须是 continue");
+  }
 });
 
-test("分泡：无切泡点的短回复由 flushFinal 以 new 兜底成泡", async () => {
+test("分泡协议 v2：消息内部多行/空行原样保留，不构成分条", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("好的呀\n\n\n那我等你");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["好的呀\n\n\n那我等你"]);
+});
+
+test("分泡协议 v2：未成形的前缀 <<<SP 被按住，补齐后按分隔边界处理", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句。\n<<<SP");
+  await seg.chain;
+  assert.ok(
+    !bubbles.some((b) => b.text.includes("<")),
+    `分隔符前缀不得流出：${JSON.stringify(bubbles.map((b) => b.text))}`,
+  );
+  seg.feed("LIT>>>\n第二句。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["第一句。", "第二句。"]);
+});
+
+test("分泡协议 v2：分隔行大小写与两侧空白容错", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句。\n  <<<split>>>  \n第二句。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["第一句。", "第二句。"]);
+});
+
+test("分泡协议 v2：空消息不成泡（连续分隔符/纯空行被忽略）", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("第一句。\n<<<SPLIT>>>\n\n<<<SPLIT>>>\n   \n<<<SPLIT>>>\n第二句。");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["第一句。", "第二句。"]);
+});
+
+test("分泡协议 v2：流尾分隔符不产生空泡", async () => {
+  const { seg, bubbles } = createBubbleRecorder();
+  seg.feed("就一句。\n<<<SPLIT>>>\n");
+  await seg.chain;
+  await seg.flushFinal();
+  assert.deepEqual(deliveredBubbles(bubbles), ["就一句。"]);
+});
+
+test("分泡协议 v2：短回复（无分隔符）随流先出字，整轮仍只有一个 new 泡", async () => {
   const { seg, bubbles } = createBubbleRecorder();
   seg.feed("嗯。");
   await seg.chain;
-  assert.equal(bubbles.length, 0, "流中不推");
   await seg.flushFinal();
   assert.equal(bubbles.length, 1);
   assert.equal(bubbles[0].bubble, "new");
   assert.equal(bubbles[0].text, "嗯。");
 });
 
-test("分泡：flushFinal 完整句残差开新泡，碎片残差才并末泡", async () => {
+test("分泡协议 v2：流尾残差以 continue 续写同一泡，不另开新泡", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("在呢。");
+  seg.feed("在呢。\n这是还没写完的尾巴");
   await seg.chain;
-  assert.equal(bubbles.length, 1);
-  // 碎片残差（无句末边界）→ continue 追加
-  seg.feed("末尾半截");
   await seg.flushFinal();
-  assert.equal(bubbles.length, 2);
-  assert.equal(bubbles[1].bubble, "continue");
-  assert.equal(bubbles[1].text, "末尾半截");
-});
-
-test("分泡：完整句残差在 flushFinal 开新泡（后续泡粗粒度下不再逐句碎裂）", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("在呢。");
-  await seg.chain;
-  assert.equal(bubbles.length, 1);
-  // "你说。"仅 2 可见字 < 12（后续泡粗粒度），流中不切，留到 flushFinal
-  seg.feed("你说。");
-  await seg.chain;
-  assert.equal(bubbles.length, 1, "后续泡不足 12 字不在流中切");
-  await seg.flushFinal();
-  assert.equal(bubbles.length, 2, "完整句残差开新泡");
-  assert.equal(bubbles[1].bubble, "new");
-  assert.equal(bubbles[1].text, "你说。");
-});
-
-test("分泡：后续泡 ≥12 字才切，短句合并成饱满的泡", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("第一句。短句甲。短句乙。这句足够长足够长足够长了。");
-  await seg.chain;
-  // 首泡细粒度："第一句。"（3 可见字 ≥2）即切；随后短句攒不够 12 字不切，
-  // 与后面的长句合并成一个饱满的泡
-  assert.equal(bubbles.length, 2, `应两泡（实际 ${bubbles.length}）`);
-  assert.equal(bubbles[0].text, "第一句。");
+  assert.deepEqual(deliveredBubbles(bubbles), ["在呢。\n这是还没写完的尾巴"]);
   assert.equal(
-    bubbles[1].text,
-    "短句甲。短句乙。这句足够长足够长足够长了。",
-    "短句合并进后续泡，不逐条碎裂",
+    bubbles.filter((b) => b.bubble === "new").length,
+    1,
+    "没有分隔符就只有一个泡",
   );
 });
 
-test("分泡：独立一行的表情不并进下一泡，避免绿泡内分段（2026-11-08 用户反馈）", async () => {
+test("分泡协议 v2：表情独立成条——显式分隔后不夹带换行/正文", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("🙂\n\n有正事就说，没正事我劝你早点睡——煤球这会儿估计都摊成一张饼了。");
-  await seg.chain;
-  assert.equal(bubbles.length, 2, `表情独立成泡，正文再成一泡（实际 ${bubbles.length}）`);
-  assert.equal(bubbles[0].text, "🙂", "表情泡不夹带换行/正文");
-  assert.equal(bubbles[0].bubble, "new");
-  assert.ok(!bubbles[1].text.includes("\n"), "正文泡内不再有分段空行");
-  assert.ok(bubbles[1].text.startsWith("有正事就说"));
-});
-
-test("分泡：一行一条消息——极短条（嗯/？/表情）各自成泡，不再并泡", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("嗯\n？\n🙂\n那你要不要先睡？");
+  seg.feed("🙂\n<<<SPLIT>>>\n有正事就说，没正事我劝你早点睡——煤球这会儿估计都摊成一张饼了。");
   await seg.chain;
   await seg.flushFinal();
-  assert.deepEqual(
-    bubbles.map((b) => b.text),
-    ["嗯", "？", "🙂", "那你要不要先睡？"],
-    "模型分条后每条只几个字也要照发，不被 12 字门槛并泡",
-  );
+  assert.deepEqual(deliveredBubbles(bubbles), [
+    "🙂",
+    "有正事就说，没正事我劝你早点睡——煤球这会儿估计都摊成一张饼了。",
+  ]);
 });
 
-test("分泡：换行后的短尾句不并进上一条消息", async () => {
-  const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("今天别熬夜了。\n嗯");
-  await seg.chain;
-  assert.equal(bubbles.length, 1);
-  assert.equal(bubbles[0].text, "今天别熬夜了。");
-  await seg.flushFinal();
-  assert.equal(bubbles.length, 2, "换行后的「嗯」独立成泡");
-  assert.equal(bubbles[1].bubble, "new");
-  assert.equal(bubbles[1].text, "嗯");
-});
-
-test("分泡：泡数封顶，超出内容以 continue 并入末泡", async () => {
+test("分泡协议 v2：maxBubbles 封顶——超限消息以单换行并入末泡（continue）", async () => {
   const { seg, bubbles } = createBubbleRecorder({ maxBubbles: 2 });
-  seg.feed("第一句相当长足够过线了。第二句也足够长足够过线了。第三句还是足够长足够过线。第四句依旧足够长足够过线。");
+  seg.feed(
+    "第一条消息。\n<<<SPLIT>>>\n第二条消息。\n<<<SPLIT>>>\n第三条消息。\n<<<SPLIT>>>\n第四条消息。",
+  );
   await seg.chain;
-  assert.equal(bubbles.length, 2, `封顶 2 泡（实际 ${bubbles.length}）`);
   await seg.flushFinal();
-  assert.equal(bubbles.length, 3, "超出内容以 continue 标记推出");
-  assert.equal(bubbles[2].bubble, "continue", "封顶后不开新泡，客户端并入末泡");
-  assert.ok(bubbles[2].text.includes("第三句"), "超出内容并入末泡");
+  assert.deepEqual(deliveredBubbles(bubbles), [
+    "第一条消息。",
+    "第二条消息。\n第三条消息。\n第四条消息。",
+  ]);
+  assert.equal(
+    bubbles.filter((b) => b.bubble === "new").length,
+    2,
+    "封顶 2 泡后不得再开新泡",
+  );
 });
 
-test("分泡：默认不封顶——长回复全部独立成泡，不再在第 4 泡合并剩余内容（2026-12-11 用户定稿）", async () => {
+test("分泡协议 v2：默认不封顶——多条消息全部独立成泡", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  const lines = [1, 2, 3, 4, 5, 6].map(
-    (i) => `第${i}条消息内容足够长可以单独成泡。`,
-  );
-  seg.feed(lines.join("\n"));
+  const lines = [1, 2, 3, 4, 5, 6].map((i) => `第${i}条消息内容足够长可以单独成泡。`);
+  seg.feed(lines.join("\n<<<SPLIT>>>\n"));
   await seg.chain;
   await seg.flushFinal();
-  assert.equal(bubbles.length, 6, `应 6 个独立泡（实际 ${bubbles.length}）`);
-  assert.ok(
-    bubbles.every((b) => b.bubble === "new"),
-    "全部为 new 泡，不得出现 continue 合并末泡",
-  );
-  assert.deepEqual(bubbles.map((b) => b.text), lines);
+  assert.equal(bubbles.filter((b) => b.bubble === "new").length, 6);
+  assert.deepEqual(deliveredBubbles(bubbles), lines);
 });
 
-test("分泡：泡间停顿真实生效且只发生在泡与泡之间", async () => {
+test("分泡协议 v2：泡间停顿只在泡与泡之间（首泡零停顿）", async () => {
   const { seg, bubbles } = createBubbleRecorder({
     bubbleGapMinMs: 40,
     bubbleGapMaxMs: 60,
   });
   const t0 = Date.now();
-  seg.feed("先应一句。再说细节，补一点。");
+  seg.feed("先应一句。\n<<<SPLIT>>>\n再说细节，补一点。");
   await seg.chain;
-  // 首泡零停顿直出；第二泡（完整句残差）在 flushFinal 开新泡前带泡间停顿
-  assert.ok(bubbles.length >= 1, `首泡应已发出（实际 ${bubbles.length}）`);
+  assert.equal(bubbles.length, 2, `分隔符两侧各一泡（实际 ${bubbles.length}）`);
   assert.ok(bubbles[0].at - t0 < 35, "首泡零停顿直出");
-  await seg.flushFinal();
-  assert.equal(bubbles.length, 2);
   const gap = bubbles[1].at - bubbles[0].at;
   assert.ok(gap >= 35, `第二泡前应有泡间停顿（实际 ${gap}ms）`);
   assert.ok(gap < 500, `停顿不应失控（实际 ${gap}ms）`);
 });
 
-test("分泡：句级去重不丢新句、不重复旧句", async () => {
+test("分泡协议 v2：消息文本原样透传（不做句级去重改写）", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("在呢。怎么了？");
-  await seg.chain;
-  seg.feed("在呢。又说了一遍。");
+  seg.feed("在呢。怎么了？\n<<<SPLIT>>>\n在呢。又说了一遍。");
   await seg.chain;
   await seg.flushFinal();
-  const total = bubbles.map((b) => b.text).join("");
-  assert.equal(total.split("在呢").length - 1, 1, "重复句只保留一次");
-  assert.ok(total.includes("又说了一遍"), "新句不丢");
+  assert.deepEqual(deliveredBubbles(bubbles), ["在呢。怎么了？", "在呢。又说了一遍。"]);
 });
 
-test("分泡：disableBubbleMode 流中途关泡已退役（车道在 T0 定死，无运行时翻转）", async () => {
-  // 运行时 enable/disableBubbleMode 已随 done 裁决一并删除：分泡模式只在
-  // 构造参数上，流中途不存在「关泡再开」的第二裁决。本用例只保留回归占位。
+test("分泡协议 v2：分隔符是唯一消息边界（车道在 T0 定死，无运行时翻转）", async () => {
   const { seg, bubbles } = createBubbleRecorder();
-  seg.feed("第一句切泡正常。第二句也足够长足够过线了。");
+  seg.feed("第一句切条正常。\n<<<SPLIT>>>\n第二句也足够长足够过线了。");
   await seg.chain;
   const newCount = bubbles.filter((b) => b.bubble === "new").length;
-  assert.ok(newCount >= 1, `正常分泡应已切出新泡（实际 ${newCount}）`);
+  assert.equal(newCount, 2, `分隔符处应已切出新泡（实际 ${newCount}）`);
   await seg.flushFinal();
 });
 
@@ -366,7 +365,6 @@ test("分泡：discard 后不再推送任何泡", async () => {
   await seg.flushFinal();
   assert.equal(bubbles.length, 0);
 });
-
 test("句级去重保留原文换行：列表项不再被压成「… - xxx」流水", () => {
   const incoming =
     "大哥，算是开放了。\n\n- **11月21日**，开始推送 V15\n- 只支持 **HW4** 车型\n- 大规模推送要等到12月";
@@ -388,14 +386,16 @@ test("分泡：截图同形态长回复——列表块保留换行，不被句�
   seg.feed(reply);
   await seg.chain;
   await seg.flushFinal();
-  const listBubble = bubbles.find((b) => b.text.includes("11月21日"));
+  const delivered = deliveredBubbles(bubbles);
+  assert.equal(delivered.length, 1, `无分隔符整段一个泡（实际 ${delivered.length} 泡）`);
+  const listBubble = delivered.find((t) => t.includes("11月21日"));
   assert.ok(listBubble, "列表内容必须成泡");
   assert.ok(
-    listBubble.text.includes("\n- 马斯克说") || listBubble.text.startsWith("- "),
-    `列表项必须按行保留（实际 ${JSON.stringify(listBubble.text)}）`,
+    listBubble.includes("\n- 马斯克说") || listBubble.startsWith("- "),
+    `列表项必须按行保留（实际 ${JSON.stringify(listBubble)}）`,
   );
   assert.ok(
-    !/成员，在美国 - /.test(listBubble.text),
+    !/成员，在美国 - /.test(listBubble),
     "不得出现「…在美国 - 」这种换行被压成空格的形态",
   );
 });
@@ -418,18 +418,19 @@ test("分泡：表格原子性——整表成单泡，不逐行撕碎", async ()
   await seg.chain;
   await seg.flushFinal();
   // 没有任何一泡只含表格的一部分：含表头的泡必须含末行
-  const tableBubbles = bubbles.filter((b) => b.text.includes("|---|"));
+  const delivered = deliveredBubbles(bubbles);
+  const tableBubbles = delivered.filter((t) => t.includes("|---|"));
   assert.equal(tableBubbles.length, 1, "表格恰好出现在一个泡里");
   assert.ok(
-    tableBubbles[0].text.includes("标普500"),
+    tableBubbles[0].includes("标普500"),
     "该泡包含表格末行（整表完整）",
   );
   // 表格行不会单独成泡（孤行渲染不出表）
-  for (const b of bubbles) {
-    const rowLines = b.text.split("\n").filter((l) => l.trimStart().startsWith("|"));
+  for (const b of delivered) {
+    const rowLines = b.split("\n").filter((l) => l.trimStart().startsWith("|"));
     assert.ok(
       rowLines.length === 0 || rowLines.length >= 3,
-      `泡内表格行要么为 0 要么整表（≥3 行），实际 ${rowLines.length}：${b.text.slice(0, 60)}`,
+      `泡内表格行要么为 0 要么整表（≥3 行），实际 ${rowLines.length}：${b.slice(0, 60)}`,
     );
   }
 });
@@ -445,10 +446,10 @@ test("分泡：表格单元格里的句末标点不切泡", async () => {
   seg.feed(`今日板块：\n${table}`);
   await seg.chain;
   await seg.flushFinal();
-  const tableBubble = bubbles.find((b) => b.text.includes("|---|"));
+  const tableBubble = deliveredBubbles(bubbles).find((t) => t.includes("|---|"));
   assert.ok(tableBubble, "表格成泡");
   assert.ok(
-    tableBubble!.text.includes("银行"),
+    tableBubble!.includes("银行"),
     "单元格内的「。」未把表格拦腰切断（末行仍在同泡）",
   );
 });
@@ -488,12 +489,12 @@ test("结构闭合：截图回归——加粗不再被句号拦腰切断，不�
   }
   await seg.chain;
   await seg.flushFinal();
-  const texts = bubbles.map((b) => b.text);
+  const texts = deliveredBubbles(bubbles);
   assert.ok(!texts.some((t) => t.trim() === "**"), `不应有只含 ** 的泡：${JSON.stringify(texts)}`);
-  const bold = bubbles.find((b) => b.text.includes("这件事的关键不在价格"));
+  const bold = texts.find((t) => t.includes("这件事的关键不在价格"));
   assert.ok(bold, "加粗句必须成泡");
   assert.ok(
-    bold!.text.includes("**这件事的关键不在价格，而在时间窗口。**"),
+    bold!.includes("**这件事的关键不在价格，而在时间窗口。**"),
     "加粗标记成对留在同一泡（句号在加粗内也不切断）",
   );
   for (const t of texts) {
@@ -501,9 +502,9 @@ test("结构闭合：截图回归——加粗不再被句号拦腰切断，不�
     assert.equal(marks % 2, 0, `泡内 ** 必须成对：${JSON.stringify(t)}`);
     assert.ok(!/^#{1,6}\s+\S+$/.test(t.trim()), `标题不能单独成泡：${JSON.stringify(t)}`);
   }
-  const listBubble = bubbles.find((b) => b.text.includes("价格已经回落"));
+  const listBubble = texts.find((t) => t.includes("价格已经回落"));
   assert.ok(listBubble, "列表留在标题泡里");
-  assert.ok(listBubble!.text.includes("团队还在原地打转"), "有序列表不因流式分块被切开");
+  assert.ok(listBubble!.includes("团队还在原地打转"), "有序列表不因流式分块被切开");
 });
 
 test("结构闭合：逐字喂入且每字等分发（真实流式粒度）结构与节奏不变", async () => {
@@ -530,9 +531,9 @@ test("结构闭合：逐字喂入时表格不被流式分块撕开", async () =>
   }
   await seg.chain;
   await seg.flushFinal();
-  const tableBubbles = bubbles.filter((b) => b.text.includes("|---|"));
-  assert.equal(tableBubbles.length, 1, `表格只出现在一个泡：${JSON.stringify(bubbles.map((b) => b.text))}`);
-  assert.ok(tableBubbles[0].text.includes("标普500"), "逐字喂入时表格末行仍在同泡");
+  const tableBubbles = deliveredBubbles(bubbles).filter((t) => t.includes("|---|"));
+  assert.equal(tableBubbles.length, 1, `表格只出现在一个泡：${JSON.stringify(deliveredBubbles(bubbles))}`);
+  assert.ok(tableBubbles[0].includes("标普500"), "逐字喂入时表格末行仍在同泡");
 });
 
 test("结构闭合：标题与正文段同泡，换行不把标题单独切出去", async () => {
@@ -540,9 +541,10 @@ test("结构闭合：标题与正文段同泡，换行不把标题单独切出�
   seg.feed("## 结论\n先给结论：整体还行，但有两个点要留意。");
   await seg.chain;
   await seg.flushFinal();
-  assert.ok(bubbles.length >= 1);
-  assert.ok(bubbles[0].text.startsWith("## 结论"), "标题留在首泡");
-  assert.ok(bubbles[0].text.includes("有两个点要留意"), "标题与正文同泡");
+  const delivered = deliveredBubbles(bubbles);
+  assert.equal(delivered.length, 1, `无分隔符整段一个泡（实际 ${delivered.length} 泡）`);
+  assert.ok(delivered[0].startsWith("## 结论"), "标题留在同泡开头");
+  assert.ok(delivered[0].includes("有两个点要留意"), "标题与正文同泡");
 });
 
 test("结构闭合：代码块原子——整块成泡，块内空行与句号不切", async () => {
@@ -561,14 +563,14 @@ test("结构闭合：代码块原子——整块成泡，块内空行与句号�
   for (const ch of code) seg.feed(ch);
   await seg.chain;
   await seg.flushFinal();
-  const codeBubble = bubbles.find((b) => b.text.includes("```ts"));
+  const codeBubble = deliveredBubbles(bubbles).find((t) => t.includes("```ts"));
   assert.ok(codeBubble, "代码块成泡");
-  assert.ok(codeBubble!.text.includes('console.log("好了。");'), "块内句号不切");
-  assert.ok(codeBubble!.text.includes("const a = 1;") && codeBubble!.text.includes("\n\n"), "块内空行保留");
-  const fenceMarks = codeBubble!.text.split("```").length - 1;
+  assert.ok(codeBubble!.includes('console.log("好了。");'), "块内句号不切");
+  assert.ok(codeBubble!.includes("const a = 1;") && codeBubble!.includes("\n\n"), "块内空行保留");
+  const fenceMarks = codeBubble!.split("```").length - 1;
   assert.equal(fenceMarks, 2, "围栏成对留在同一泡");
-  for (const b of bubbles) {
-    assert.notEqual(b.text.trim(), "```ts", "围栏行不单独成泡");
+  for (const b of deliveredBubbles(bubbles)) {
+    assert.notEqual(b.trim(), "```ts", "围栏行不单独成泡");
   }
 });
 
@@ -577,12 +579,13 @@ test("结构闭合：列表块原子——连续列表项不逐行成泡", async
   seg.feed("- 价格已经回落。\n- 时间窗口只剩两周。\n- 团队还在原地打转。\n\n结论如上。");
   await seg.chain;
   await seg.flushFinal();
-  const listBubble = bubbles.find((b) => b.text.includes("价格已经回落"));
+  const delivered = deliveredBubbles(bubbles);
+  const listBubble = delivered.find((t) => t.includes("价格已经回落"));
   assert.ok(listBubble, "列表成泡");
-  assert.ok(listBubble!.text.includes("团队还在原地打转"), "三个列表项在同一泡");
-  for (const b of bubbles) {
-    const items = b.text.split("\n").filter((l) => /^- /.test(l.trim()));
-    assert.ok(items.length === 0 || items.length >= 3, `列表不残缺：${JSON.stringify(b.text)}`);
+  assert.ok(listBubble!.includes("团队还在原地打转"), "三个列表项在同一泡");
+  for (const b of delivered) {
+    const items = b.split("\n").filter((l) => /^- /.test(l.trim()));
+    assert.ok(items.length === 0 || items.length >= 3, `列表不残缺：${JSON.stringify(b)}`);
   }
 });
 

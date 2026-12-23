@@ -15,6 +15,7 @@ import { dedupeMemoryLines, semanticFingerprint } from "../services/memory-recor
 import {
   classifyMemorySourceRole,
   isAssistantVoiceQuery,
+  isRecallEligibleRole,
   normalizeMemorySourceRole,
   type MemorySourceRole,
 } from "../services/memory-source-role.js";
@@ -334,7 +335,7 @@ export class AgenticMemoryRetrievalService {
 
     const allowAssistant = isAssistantVoiceQuery(query);
     const items = this.filterArchived(result.results ?? []).filter(
-      (item) => visibleMemory(actorId, item) && (allowAssistant || itemSourceRole(item) !== "assistant"),
+      (item) => visibleMemory(actorId, item) && (allowAssistant || isRecallEligibleRole(itemSourceRole(item))),
     );
     if (!items.length) return "";
 
@@ -465,7 +466,7 @@ export class AgenticMemoryRetrievalService {
       (item) =>
         visibleMemory(actorId, item) &&
         contextMatches(item.metadata?.context, context) &&
-        (allowAssistant || itemSourceRole(item) !== "assistant"),
+        (allowAssistant || isRecallEligibleRole(itemSourceRole(item))),
     );
     if (!items.length) return [];
 

@@ -112,10 +112,12 @@ function makeCtx(outcomes: Record<string, string>) {
   };
 }
 
-function lastUserMessage(requests: Array<Record<string, unknown>>, index: number) {
+// 2026-12-24 前缀缓存治理后，进度/台账行作为尾部独立 system 消息注入（不改写 u_last），
+// 因此这里取最后一条 system 消息校验其内容与措辞契约。
+function progressTailMessage(requests: Array<Record<string, unknown>>, index: number) {
   const msgs = requests[index]!.messages as Array<{ role: string; content: unknown }>;
   for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    if (msgs[i]!.role === "user") return msgs[i]!.content as string;
+    if (msgs[i]!.role === "system") return msgs[i]!.content as string;
   }
   return "";
 }
@@ -149,11 +151,11 @@ test("第 1 波注入台账：含工具名与结论，且不带指令性措辞",
 
   assert.equal(requests.length, 3, "应为 3 次请求（wave0 / wave1 / 收尾）");
   assert.ok(
-    !lastUserMessage(requests, 0).includes("[本轮已完成]"),
+    !progressTailMessage(requests, 0).includes("[本轮已完成]"),
     "第 0 波不应注入台账（尚无已完成项）",
   );
 
-  const wave1User = lastUserMessage(requests, 1);
+  const wave1User = progressTailMessage(requests, 1);
   assert.match(wave1User, /\[本轮进度\]/, "第 1 波应带进度行");
   assert.match(wave1User, /\[本轮已完成\]/, "第 1 波应带已完成台账");
   assert.match(wave1User, /bench_search.*特斯拉 Q2 交付 46\.6 万辆/, "台账要带工具名与结论片段");

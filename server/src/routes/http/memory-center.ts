@@ -36,8 +36,19 @@ import { getUserPreferences } from "./user-preferences.js";
 import { ActorContextService } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
+import {
+  forgetManualDerivedFromPrimary,
+  writeManualFactsToPrimary,
+} from "../../memory-primary/index.js";
 import { getMemoryWriteService, type MemoryCandidate } from "../../services/memory-write-service.js";
 import { recordUserMemoryAction } from "../../services/memory-write-metrics.js";
+import {
+  extractImportFacts,
+  importFactKey,
+  sanitizeConfirmedFacts,
+} from "../../services/memory-import.js";
+import { deriveMilestones, type MemoryMilestone } from "../../services/memory-milestones.js";
+import { getDailyJournalService } from "../../services/daily-journal-service.js";
 import { deleteFollowUpsForActor, listFollowUps } from "../../services/followup-store.js";
 import {
   parseFieldLine,
@@ -143,11 +154,14 @@ type Mem0Record = {
   metadata?: { actorId?: string; source?: string; importance?: number; highSignal?: boolean; sensitivity?: string };
   createdAt?: string;
   updatedAt?: string;
+  /** 存储分区（actor_id 列）里实际命中的变体，用于按归属过滤删除/更新 */
+  storedActorId?: string;
 };
 
 async function mem0RecordsFor(actorId: string, limit = 200): Promise<Mem0Record[]> {
   const runtime = getAgenticMemoryRuntime();
   if (!runtime?.memory) return [];
+  const variants = new Set(actorIdVariants(actorId));
   const records: Mem0Record[] = [];
   for (const variant of actorIdVariants(actorId)) {
     try {
@@ -155,23 +169,52 @@ async function mem0RecordsFor(actorId: string, limit = 200): Promise<Mem0Record[
         topK: 500,
         filters: { user_id: variant },
       })) as { results?: Mem0Record[] };
-      records.push(...(all.results ?? []));
+      records.push(...(all.results ?? []).map((r) => ({ ...r, storedActorId: variant })));
     } catch {
       /* 单个变体失败不影响其他变体 */
     }
   }
   const seen = new Set<string>();
   return records
-    .filter((m) => (m.metadata?.actorId ?? actorId) === actorId)
+    .filter((m) => !m.metadata?.actorId || variants.has(m.metadata.actorId))
     .filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)))
     .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")))
     .slice(0, limit);
 }
 
-async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolean> {
+/**
+ * 按 id 查归属于 `actorId` 的索引记录（O(1)/变体，带 actor_id 过滤）。
+ * 命中返回记录与实际存储变体，后续 update/delete 必须用同一变体再过一次隔离过滤。
+ */
+async function findOwnedMemoryRecord(
+  actorId: string,
+  id: string,
+): Promise<{ record: Mem0Record; variant: string } | null> {
   const runtime = getAgenticMemoryRuntime();
-  if (!runtime?.memory) return false;
+  if (!runtime?.memory?.getById) return null;
+  const variants = new Set(actorIdVariants(actorId));
+  for (const variant of actorIdVariants(actorId)) {
+    try {
+      const item = (await runtime.memory.getById(id, variant)) as Mem0Record | null;
+      if (!item) continue;
+      const metaActor = item.metadata?.actorId;
+      if (metaActor && !variants.has(metaActor)) continue;
+      return { record: { ...item, storedActorId: variant }, variant };
+    } catch {
+      /* 逐变体失败继续 */
+    }
+  }
+  return null;
+}
+
+async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolean> {
+  const owned = await findOwnedMemoryRecord(actorId, id);
+  if (owned) return true;
+  // 索引实现不支持 getById 时退回逐变体分页扫描（兼容旧实现/测试 fake）
+  const runtime = getAgenticMemoryRuntime();
+  if (!runtime?.memory || runtime.memory.getById) return false;
   const PAGE = 500;
+  const variants = new Set(actorIdVariants(actorId));
   for (const variant of actorIdVariants(actorId)) {
     try {
       for (let offset = 0; ; offset += PAGE) {
@@ -181,7 +224,7 @@ async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolea
           offset,
         })) as { results?: Mem0Record[] };
         const rows = page.results ?? [];
-        if (rows.some((r) => r.id === id)) return true;
+        if (rows.some((r) => r.id === id && (!r.metadata?.actorId || variants.has(r.metadata.actorId)))) return true;
         if (rows.length < PAGE) break;
       }
     } catch {
@@ -438,7 +481,11 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       id: m.id,
       text: String(m.memory ?? ""),
       source,
-      sourceLabel: source.includes("log") || source.includes("freeze") ? "对话日志固化" : "对话里记下的",
+      sourceLabel: source.startsWith("import")
+        ? "从别的 AI 导入"
+        : source.includes("log") || source.includes("freeze")
+          ? "对话日志固化"
+          : "对话里记下的",
       updatedAt: m.updatedAt ?? m.createdAt ?? null,
       createdAt: m.createdAt ?? null,
       importance: m.metadata?.importance ?? null,
@@ -459,6 +506,20 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     })).filter((event) => Boolean(event.text));
   } catch {
     /* 事件记忆未启用 */
+  }
+
+  // ── 我记得的第一次：从对话轮次（hm_turns）派生，不新增存储；无轮次时退回最早的长期记忆 ──
+  let milestones: MemoryMilestone[] = [];
+  try {
+    const turns = getDailyJournalService()?.listTurns(actorId, 5000) ?? [];
+    milestones = deriveMilestones(turns);
+    if (milestones.length === 0 && longTerm.length > 0) {
+      milestones = deriveMilestones([], {
+        longTerm: longTerm.map((m) => ({ text: m.text, createdAt: m.createdAt })),
+      });
+    }
+  } catch {
+    /* 轮次账本不可用：里程碑留空，不阻塞记忆页 */
   }
 
   let commitments: Array<Record<string, unknown>> = [];
@@ -488,7 +549,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     },
     persona: { core, preferences: disposition, disposition, soulDoc: soulOwner },
     profile: { confirmed, recent, pending, history, observations },
-    memories: { episodic, commitments, longTerm },
+    memories: { episodic, commitments, longTerm, milestones },
     baseRevision: profileFilesRevision(actorId),
   };
   data.revision = contentRevision({ ...data, generatedAt: undefined });
@@ -543,6 +604,120 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         error: `读取记忆中心失败: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/memory-center/memories/import", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const body = request.body ?? {};
+    const confirm = body.confirm === true;
+
+    // 旧长期记忆文本指纹：预览标「已记过」，确认时跳过，天然幂等。
+    const existingKeys = new Set<string>();
+    try {
+      for (const m of await mem0RecordsFor(actorId, 500)) {
+        const k = importFactKey(String(m.memory ?? ""));
+        if (k) existingKeys.add(k);
+      }
+    } catch {
+      /* 读不到旧记忆时不做去重，不阻塞导入 */
+    }
+
+    if (!confirm) {
+      const markdown = typeof body.markdown === "string" ? body.markdown : "";
+      if (markdown.trim().length < 4) {
+        return reply.code(400).send({ ok: false, error: "把别的 AI 整理好的记忆粘贴进来再试" });
+      }
+      const extracted = extractImportFacts(markdown);
+      if (extracted.facts.length === 0) {
+        return reply.code(422).send({
+          ok: false,
+          error: "没读出能长期记住的事（可能只有标题，或内容都属敏感信息）",
+          skippedSensitive: extracted.skippedSensitive,
+        });
+      }
+      const facts = extracted.facts.map((text) => ({
+        text,
+        duplicate: existingKeys.has(importFactKey(text)),
+      }));
+      return {
+        ok: true,
+        facts,
+        counts: {
+          total: facts.length,
+          fresh: facts.filter((f) => !f.duplicate).length,
+          duplicate: facts.filter((f) => f.duplicate).length,
+          skippedSensitive: extracted.skippedSensitive,
+        },
+      };
+    }
+
+    const facts = sanitizeConfirmedFacts(body.facts);
+    if (facts.length === 0) {
+      return reply.code(400).send({ ok: false, error: "没有要写入的条目" });
+    }
+    const runtime = getAgenticMemoryRuntime();
+    if (!runtime?.ingest) {
+      return reply.code(503).send({ ok: false, error: "长期记忆未启用" });
+    }
+    const idempotencyKey =
+      (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim().slice(0, 64)) ||
+      randomUUID();
+    const nowIso = new Date().toISOString();
+    let written = 0;
+    let skippedDuplicate = 0;
+    let skippedSensitive = 0;
+    let failed = 0;
+    for (const text of facts) {
+      const key = importFactKey(text);
+      if (existingKeys.has(key)) {
+        skippedDuplicate++;
+        continue;
+      }
+      if (classifySensitiveText(text) !== "normal") {
+        skippedSensitive++;
+        continue;
+      }
+      try {
+        // 走统一写入出口（writer 契约），不再绕过 ingest 直调 runtime.memory.add
+        const writtenItems = await runtime.ingest.writeDecidedDetailed(actorId, `import:${idempotencyKey}`, text, "main", true, {
+          context: "main",
+          highSignal: true,
+          sourceRole: "user",
+          memoryDecision: "remember",
+          importance: 0.7,
+          imported: true,
+          importedAt: nowIso,
+        });
+        if (writtenItems.some((r) => Boolean(r?.id))) {
+          written++;
+          existingKeys.add(key);
+          // 主库同步：导入的用户事实同时落 L1（manual=true），Prompt 主库上下文立即可见
+          writeManualFactsToPrimary(getMemoryComponents().primary, actorId, text, {
+            sourceRef: `memory-center:import:${idempotencyKey}`,
+            extraMetadata: { imported: true, importedAt: nowIso },
+          });
+        } else {
+          failed++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+    if (written === 0 && failed > 0) {
+      return reply.code(502).send({ ok: false, error: "写入长期记忆失败，稍后再试" });
+    }
+    const snapshot = await buildMemoryCenter(actorId);
+    return {
+      ok: true,
+      written,
+      skippedDuplicate,
+      skippedSensitive,
+      failed,
+      revision: snapshot.revision,
+      change: { type: "import", written },
+      affects: { recall: true, prompt: true },
+    };
   });
 
   app.post<{ Body: Record<string, unknown> }>("/api/memory/settings/learning", async (request, reply) => {
@@ -724,10 +899,22 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
       if (resolved.kind === "memory") {
         const runtime = getAgenticMemoryRuntime();
         if (!runtime?.memory) return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
-        if (!(await memoryEntryBelongsTo(actorId, resolved.raw))) {
+        const owned = await findOwnedMemoryRecord(actorId, resolved.raw);
+        if (!owned) {
           return reply.code(404).send({ ok: false, error: "记忆不存在" });
         }
-        await runtime.memory.update(resolved.raw, value);
+        const before = owned.record;
+        // 更新带归属变体过滤：索引层只改 actor_id 匹配的行
+        await runtime.memory.update(resolved.raw, value, owned.variant);
+        // 主库同步（唯一权威源）：旧文本承载的事实撤下，新值按规则重新落 L1
+        const primary = getMemoryComponents().primary;
+        if (before?.memory && before.memory.trim() !== value.trim()) {
+          forgetManualDerivedFromPrimary(primary, actorId, before.memory, "manual_edit");
+          writeManualFactsToPrimary(primary, actorId, value, {
+            sourceRef: `memory-center:edit:${resolved.raw}`,
+            extraMetadata: { editedFrom: before.memory.slice(0, 120) },
+          });
+        }
         recordUserMemoryAction("correct");
         const snapshot = await buildMemoryCenter(actorId);
         return {
@@ -908,11 +1095,17 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
       if (resolved.kind === "memory") {
         const runtime = getAgenticMemoryRuntime();
         if (!runtime?.lifecycle) return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
-        if (!(await memoryEntryBelongsTo(actorId, resolved.raw))) {
+        const owned = await findOwnedMemoryRecord(actorId, resolved.raw);
+        if (!owned) {
           return reply.code(404).send({ ok: false, error: "记忆不存在" });
         }
-        const deleted = await runtime.lifecycle.deleteByIds([resolved.raw]);
+        const oldText = owned.record.memory ?? "";
+        // 删除带归属变体过滤：归属不符索引层不删、不记删除
+        const deleted = await runtime.lifecycle.deleteByIds([resolved.raw], { actorId: owned.variant });
         if (deleted.length === 0) return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
+        // 主库同步：这条记忆承载的 L1 事实/情景一并遗忘（关键词级墓碑，防再学习）
+        const primary = getMemoryComponents().primary;
+        if (primary && oldText) forgetManualDerivedFromPrimary(primary, actorId, oldText, "manual_delete");
         recordUserMemoryAction("forget");
         const snapshot = await buildMemoryCenter(actorId);
         return {
@@ -995,9 +1188,26 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         const runtime = getAgenticMemoryRuntime();
         if (!runtime?.lifecycle) return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
         const records = await mem0RecordsFor(actorId, 500);
-        const ids = records.map((record) => record.id).filter(Boolean);
-        const deleted = ids.length > 0 ? await runtime.lifecycle.deleteByIds(ids) : [];
-        cleared.longTerm = deleted.length;
+        // 按实际存储变体分组删除，每批都带 actor 过滤（隔离收尾）
+        const byVariant = new Map<string, string[]>();
+        for (const record of records) {
+          if (!record.id) continue;
+          const variant = record.storedActorId ?? actorId;
+          const list = byVariant.get(variant) ?? [];
+          list.push(record.id);
+          byVariant.set(variant, list);
+        }
+        let deletedCount = 0;
+        for (const [variant, ids] of byVariant) {
+          const deleted = await runtime.lifecycle.deleteByIds(ids, { actorId: variant });
+          deletedCount += deleted.length;
+        }
+        cleared.longTerm = deletedCount;
+        // 长期记忆清空必须连唯一权威源（memory-primary 主库）一起清，否则 Prompt 主库上下文仍残留
+        const primary = getMemoryComponents().primary;
+        if (primary) {
+          for (const variant of actorIdVariants(actorId)) primary.purgeActor(variant);
+        }
       } else if (scope === "pending") {
         const writer = getMemoryWriteService();
         let rejectedCandidates = 0;

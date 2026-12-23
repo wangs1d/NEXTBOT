@@ -54,6 +54,7 @@ import { planMemoryRecall, type MemoryRecallPlan } from "../agent/recall-planner
 import {
   classifyMemorySourceRole,
   isAssistantVoiceQuery,
+  isRecallEligibleRole,
   normalizeMemorySourceRole,
   type MemorySourceRole,
 } from "../services/memory-source-role.js";
@@ -67,7 +68,6 @@ import {
   MemoryStrengthModel,
   type MemoryFeedbackInput,
 } from "./memory-strength-model.js";
-import type { MemoryAssociationSynthesizer } from "./memory-cognitive/memory-association-synthesizer.js";
 import {
   SessionEpitomeStore,
   type SessionEpitomeEntries,
@@ -529,7 +529,6 @@ export class MemoryCortex {
   // ---- 记忆认知架构升级（推理引擎）：多线索交叉推理 -----------------------
   private inferenceEngine: MemoryInferenceEngine | null = null;
   // ---- 记忆联想性增强：LLM 合成跨记忆新关联（异步，不阻塞 recall）----
-  private associationSynthesizer: MemoryAssociationSynthesizer | null = null;
   /** 联想合成冷却（per-actor）：合成是异步 LLM 调用且结论回灌记忆图，无冷却会自我增殖烧 token */
   private associationSynthLastRun = new Map<string, number>();
   // ---- 三层记忆通道统一仲裁（agentic / humanLike / narrative / kvSummary）----
@@ -696,12 +695,6 @@ export class MemoryCortex {
     console.log("[MemoryCortex] 已注册 MemoryInferenceEngine（推理引擎）");
   }
 
-  /** 注册 LLM 记忆联想合成器（跨记忆新关联）。未启用时 recall 跳过联想触发。 */
-  registerAssociationSynthesizer(svc: MemoryAssociationSynthesizer | null): void {
-    this.associationSynthesizer = svc;
-    console.log("[MemoryCortex] 已注册 MemoryAssociationSynthesizer（联想合成器）");
-  }
-
   /** 注册记忆目录（元认知层：统计 + 自然语言目录摘要）。 */
   registerMemoryInventory(inventory: MemoryInventory | null): void {
     this.memoryInventory = inventory;
@@ -854,127 +847,8 @@ export class MemoryCortex {
     });
   }
 
-  /**
-   * 写入时在线关联分析（P0-2）：新记忆落库后，立即检索与之相关的旧记忆，
-   * 让 LLM 合成"新记忆 × 旧记忆"的跨时空关联，高置信结论回灌 humanLike 图。
-   *
-   * 与 recall 时的 triggerAssociationSynthesis 互补：
-   *   - recall 时：对"本次召回的多条记忆"做关联（消费侧联想）；
-   *   - 写入时：对"新记忆与历史记忆"做关联（生产侧联想）——像人一样
-   *     "刚发生的事让我想起了以前的事"，新知识即时挂接到已有知识网。
-   *
-   * 节流：按 actor 最小间隔（默认 45s，env MEMORY_WRITE_ASSOCIATION_INTERVAL_MS），
-   * 高频写入（感官事件流）不会打爆 LLM；失败静默降级。
-   */
-  private triggerWriteTimeAssociation(actorId: string, newContent: string): void {
-    const synthesizer = this.associationSynthesizer;
-    if (!synthesizer || !synthesizer.enabled) return;
-    const content = newContent.trim();
-    if (content.length < 8) return; // 太短的写入（如纯符号）不值得分析
-
-    const last = this.writeAssociationAt.get(actorId) ?? 0;
-    const now = Date.now();
-    if (now - last < this.writeAssociationMinIntervalMs) return;
-    this.writeAssociationAt.set(actorId, now);
-
-    void (async () => {
-      try {
-        // 检索与新记忆相关的旧记忆（优先 agentic 混合检索）
-        let relatedText: string | null = null;
-        if (this.agentic) {
-          relatedText = await this.safeRecall(() =>
-            this.agentic!.retrieval.buildRecall(actorId, content),
-          );
-        }
-        const relatedItems = this.parseRecallTextToItems(relatedText ?? "", "agentic")
-          .slice(0, 4)
-          .map((it) => ({ content: it.content, score: it.score }));
-        if (relatedItems.length < 1) return; // 没有旧记忆可关联（冷启动）
-
-        // 新记忆放在首位参与合成
-        const inputs = [{ content, score: 1 }, ...relatedItems];
-        const associations = await synthesizer.synthesize(inputs, content, actorId);
-        if (associations.length === 0 || !this.humanLike) return;
-        for (const assoc of associations) {
-          try {
-            void this.humanLike.ingest(actorId, assoc.conclusion, "write_association", {
-              domain: "semantic",
-              writer: "MemoryCortex",
-              metadata: {
-                associated: true,
-                authority: "derived",
-                derived: true,
-                sourceRole: "system",
-                derivedFrom: this.humanLike.findNodeIdsByContent?.(actorId, inputs.map((i) => i.content), 1) ?? [],
-                associationConfidence: assoc.confidence,
-                associationReasoning: assoc.reasoning,
-                writeTimeAssociation: true,
-              },
-            }).catch(() => {
-              /* 回灌失败静默降级 */
-            });
-          } catch {
-            /* 单条回灌失败不影响其余 */
-          }
-        }
-        console.log(
-          `[MemoryCortex] 写入时关联分析完成: ${actorId} (新记忆关联 ${relatedItems.length} 条旧记忆, 合成 ${associations.length} 条联想)`,
-        );
-      } catch {
-        /* 写入时关联失败静默降级 */
-      }
-    })();
-  }
-
-  /** 从召回记忆中异步合成跨记忆关联，高置信结论回灌 humanLike 记忆图。 */
-  private triggerAssociationSynthesis(
-    actorId: string,
-    items: MemoryRecallItem[],
-    query: string,
-  ): void {
-    const synthesizer = this.associationSynthesizer;
-    if (!synthesizer || !synthesizer.enabled || items.length < 2) return;
-    const cooldownRaw = Number(process.env.MEMORY_ASSOCIATION_SYNTH_COOLDOWN_MS);
-    const cooldownMs =
-      Number.isFinite(cooldownRaw) && cooldownRaw >= 0 ? cooldownRaw : 5 * 60_000;
-    const lastRun = this.associationSynthLastRun.get(actorId) ?? 0;
-    if (Date.now() - lastRun < cooldownMs) return;
-    this.associationSynthLastRun.set(actorId, Date.now());
-    // 只取前 5 条参与合成（限制 prompt 规模）
-    const inputs = items
-      .slice(0, 5)
-      .map((it) => ({ content: it.content, score: it.score }));
-    void synthesizer
-      .synthesize(inputs, query, actorId)
-      .then((associations) => {
-        if (associations.length === 0 || !this.humanLike) return;
-        for (const assoc of associations) {
-          try {
-            // 以「联想推测」身份回灌 humanLike 记忆图，后续轮次可被召回
-            void this.humanLike.ingest(actorId, assoc.conclusion, "association", {
-              domain: "semantic",
-              writer: "MemoryCortex",
-              metadata: {
-                associated: true,
-                authority: "derived",
-                derived: true,
-                sourceRole: "system",
-                derivedFrom: this.humanLike.findNodeIdsByContent?.(actorId, inputs.map((i) => i.content), 1) ?? [],
-                associationConfidence: assoc.confidence,
-                associationReasoning: assoc.reasoning,
-              },
-            }).catch(() => {
-              /* 回灌失败静默降级 */
-            });
-          } catch {
-            /* 单条回灌失败不影响其余 */
-          }
-        }
-      })
-      .catch(() => {
-        /* 联想合成失败静默降级（不阻塞 recall） */
-      });
-  }
+  // 持久化 LLM 联想合成（写时/读时回灌长期库）已移除（2026-12-23 中心站收敛）：
+  // 实测 44 条联想节点历史召回 0 次；关联能力只保留检索层图扩散，不再让 LLM 生成新记忆落库。
 
   /**
    * 从多条线索推理出新结论。
@@ -1239,7 +1113,6 @@ export class MemoryCortex {
           /* fire 失败不影响主流程 */
         }
         // 写入时在线关联分析（P0-2）：新记忆 × 相关旧记忆 → LLM 合成联想
-        this.triggerWriteTimeAssociation(actorId, effectiveContent);
         // 图式形成（记忆建立联系）：同 sceneTag 经验达标后异步抽取公共步骤
         this.scheduleSchemaFormation(actorId, effectiveMetadata);
         // 记忆目录缓存失效（新增记忆后目录统计需要刷新）
@@ -1269,7 +1142,6 @@ export class MemoryCortex {
         } catch {
           /* fire 失败不影响主流程 */
         }
-        this.triggerWriteTimeAssociation(actorId, effectiveContent);
         this.scheduleSchemaFormation(actorId, effectiveMetadata);
         this.memoryInventory?.invalidate(actorId);
         return;
@@ -1297,7 +1169,6 @@ export class MemoryCortex {
           /* fire 失败不影响主流程 */
         }
         // 写入时在线关联分析（同 narrative 路径）
-        this.triggerWriteTimeAssociation(actorId, effectiveContent);
         this.scheduleSchemaFormation(actorId, effectiveMetadata);
         this.memoryInventory?.invalidate(actorId);
       } catch (err) {
@@ -1418,13 +1289,14 @@ export class MemoryCortex {
       const text = this.narrative
         ? (await this.safeRecall(() => this.narrative!.buildNarrativeRecall(actorId, query))) ?? ""
         : "";
+      const parsed = this.recallTextLinesToItems(text, "narrative");
       return {
         actorId,
         query,
         items: await this.finalizeRecallItems(
           actorId,
           query,
-          this.textToRecallItems(text, "narrative"),
+          parsed.length > 0 ? parsed : this.textToRecallItems(text, "narrative"),
           opts,
         ),
         domain: "narrative",
@@ -2145,9 +2017,10 @@ export class MemoryCortex {
    *  通用召回侧向量相关性天然只带出近邻条目），不再靠词表守门。 */
 
   /**
-   * 召回收口处过滤「助手自己的历史发言」。
-   * 仅在用户明确询问助手说过/答应过什么时放行；其余场景下助手发言是行为记录，
-   * 不是用户事实证据，混进召回会被当成用户自述复述（2026-11-12 事故）。
+   * 召回收口处做来源角色白名单（2026-12-23 升级为白名单）。
+   * 默认只放行 user（用户本人事实）与 system（派生/巩固层，排序已降权）；
+   * assistant / mixed / tool / unknown（工具输出、旧归档、模型自写）默认不进召回，
+   * 只有用户明确问「你说过/答应过什么」时才作为历史线索放行。
    */
   private dropAssistantVoiceItems(items: MemoryRecallItem[], query: string): MemoryRecallItem[] {
     if (isAssistantVoiceQuery(query)) return items;
@@ -2155,7 +2028,7 @@ export class MemoryCortex {
       const content = typeof item.content === "string" ? item.content : "";
       if (!content.trim()) return false;
       const role = normalizeMemorySourceRole(item.sourceRole) ?? classifyMemorySourceRole(content);
-      return role !== "assistant";
+      return isRecallEligibleRole(role);
     });
   }
 
@@ -2197,7 +2070,6 @@ export class MemoryCortex {
 
     // 记忆联想性增强：命中 ≥ 2 条时异步用 LLM 合成跨记忆新关联（高置信回灌 humanLike 图）
     if (finalItems.length >= 2) {
-      this.triggerAssociationSynthesis(actorId, finalItems, query);
     }
 
     // 引用锚点记录（记忆连续性诊断）：记录本轮注入的记忆锚点
@@ -2697,7 +2569,12 @@ export class MemoryCortex {
     // 解析成功 → 返回多条带 score 的 item
     if (scoredItems.length > 0) return scoredItems;
 
-    // 回退：非「相关度 N%」格式（如 humanLike 重构文本），用单条 item 兜底
+    // 回退：非「相关度 N%」格式。humanLike 重构文本（带编号+说话人标签）按行结构化拆条，
+    // 保留来源角色；仍解析不出则整段单条兜底（未知角色会被召回白名单挡住）。
+    const structuredLines = this.recallTextLinesToItems(trimmed, "semantic");
+    if (structuredLines.length > 0) {
+      return structuredLines.map((it) => ({ ...it, source }));
+    }
     return this.textToRecallItems(trimmed, "semantic").map((it) => ({ ...it, source }));
   }
 
@@ -2710,27 +2587,43 @@ export class MemoryCortex {
     // 跟修（2026-11-12）：按编号事实行逐条拆成独立 item，不再把整段重构文本折叠成
     // 一条。折叠时 finalizeRecallItems 的去重/精排/配额/遗忘梯度只能看到 1 个巨型
     // item，等于对这条召回全部失效——模型于是拿到「一次塞满的全部记忆」。
-    const factLines = result.text
+    const parsed = this.recallTextLinesToItems(result.text, domain);
+    if (parsed.length > 0) {
+      return parsed.map((it, index) => ({
+        ...it,
+        // 重构结果只给整体置信度：按原排序轻微递减，保持条目只做相对排序用。
+        score: Math.max(0, result.confidence - index * 0.01),
+      }));
+    }
+    return [{ content: result.text, domain, score: result.confidence }];
+  }
+
+  /**
+   * 解析 humanLike 重构文本（`1. [domain/kind] （用户说的）…（记于 YYYY-MM-DD）`）。
+   * 结构化映射说话人角色，不再靠 classify 文本反推；未打标的是派生/系统节点。
+   */
+  private recallTextLinesToItems(text: string, domain: MemoryDomainKind): MemoryRecallItem[] {
+    if (!text || !text.trim()) return [];
+    const factLines = text
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => /^\d+\.\s*\[[^\]]+\]/.test(line));
-    if (factLines.length === 0) {
-      return [{ content: result.text, domain, score: result.confidence }];
-    }
+    if (factLines.length === 0) return [];
     return factLines.map((line, index) => {
       const parsed = line.match(/^\d+\.\s*\[([^/\]]+)\/[^\]]+\]\s*(.+)$/);
       const content = (parsed?.[2] ?? line).trim();
-      const sourceRole = line.includes("助手当时说的")
+      const sourceRole: MemorySourceRole = line.includes("助手当时说的")
         ? "assistant"
         : line.includes("用户说的")
           ? "user"
-          : classifyMemorySourceRole(content);
+          : line.includes("对话记录，含用户与助手")
+            ? "mixed"
+            : "system";
       return {
         content,
         domain: this.asMemoryDomainKind(parsed?.[1]) ?? domain,
         sourceRole,
-        // 重构结果只给整体置信度：按原排序轻微递减，保持条目只做相对排序用。
-        score: Math.max(0, result.confidence - index * 0.01),
+        score: Math.max(0, 1 - index * 0.01),
       };
     });
   }

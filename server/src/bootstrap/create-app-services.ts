@@ -57,11 +57,7 @@ import { createNarrativeMemoryPort, type NarrativeMemoryPort } from "../services
 import { initMemoryManagerService, getMemoryManagerService } from "../services/memory-manager-service.js";
 import { initHumanLikeMemoryService } from "../services/human-like-memory-service.js";
 import { getAgenticMemoryRuntime, registerMemoryComponents } from "../agentic-memory/index.js";
-import {
-  embedViaLocalEndpoint,
-  ensureLocalEmbeddingEndpoint,
-  warmLocalEmbedding,
-} from "../agentic-memory/local-embedding/local-embedding-endpoint.js";
+import { embedTexts, resolveEmbeddingEndpoint } from "../services/openai-embedding-client.js";
 import {
   ensureLocalRerankerEndpoint,
   warmLocalReranker,
@@ -88,7 +84,7 @@ import { createMemoryFtsStoreIfEnabled } from "../agentic-memory/fts-store.js";
 import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor, startMemoryLifecycleRetryWorker } from "../agentic-memory/memory-lifecycle-controller.js";
 import { attachProactiveMemoryLifecycle } from "../proactivity/memory-lifecycle-bridge.js";
 import { readProactiveMemories, readIdeaMemories, proactiveMemoryRevision, isProactiveEvidenceAllowed } from "../proactivity/memory-context.js";
-import { isEssentialProactive, policyOf, reviewGuideOf } from "../proactivity/frequency-policy.js";
+import { chatGuideOf, isEssentialProactive, policyOf, reviewGuideOf } from "../proactivity/frequency-policy.js";
 import { createMemoryRecord } from "../agentic-memory/memory-record.js";
 import {
   AppendSlotStore,
@@ -138,6 +134,11 @@ import { RhythmProfileStore } from "../rhythm/profile-store.js";
 import { UserTimingService } from "../proactivity/user-timing-service.js";
 import { TouchpointPlanner } from "../proactivity/touchpoint-planner.js";
 import { BriefingEvaluator } from "../proactivity/briefing-evaluator.js";
+import {
+  ProactiveContextService,
+  registerBuiltinContextProviders,
+  renderContextPromptLines,
+} from "../proactivity/context/index.js";
 import { NightlyRhythmAnalyzer } from "../rhythm/nightly-rhythm-analyzer.js";
 import { SleepWindowSensor } from "../rhythm/sensors/sleep-window-sensor.js";
 import { PhoneUsageSensor, type PhoneBucketReader } from "../rhythm/sensors/phone-usage-sensor.js";
@@ -323,6 +324,7 @@ import { formatNextRunAtLocal, registerCalendarTools } from "../tools/calendar-t
 import { registerClockTools } from "../tools/clock-tools.js";
 import { registerLifeTools } from "../tools/life-tools.js";
 import { registerCompositeTools } from "../external-model/composite-chat-tools.js";
+import { registerExpertEntryTools } from "../agents/entry-tools.js";
 import { DeviceRegistry } from "../device-bus/device-registry.js";
 import { createPhoneAdapterFactory } from "../device-bus/adapters/phone-adapter.js";
 import { createTabletAdapterFactory } from "../device-bus/adapters/tablet-adapter.js";
@@ -331,7 +333,7 @@ import { createCameraAdapterFactory } from "../device-bus/adapters/camera-adapte
 import { DevicePairingService } from "../services/device-pairing-service.js";
 import { AccessAuthService } from "../services/access-auth-service.js";
 import { registerAccessAuthHook } from "../routes/http/auth.js";
-import { ActorResolutionError } from "../http/request-actor.js";
+import { ActorResolutionError, requireActor } from "../http/request-actor.js";
 import { ApprovalInboxService, isSpendConfirmation } from "../services/approval-inbox-service.js";
 import { registerWeatherTools } from "../tools/weather-tools.js";
 import { ToolRegistry } from "../tools/tool-registry.js";
@@ -467,7 +469,6 @@ import {
   type BodyModuleSnapshot,
 } from "../body/index.js";
 import { Eye } from "../body/eye.js";
-import { createMemoryAssociationSynthesizer } from "../brain/memory-cognitive/memory-association-synthesizer.js";
 import { SemanticAwarenessInferrerImpl } from "../brain/semantic-awareness-inferrer.js";
 // 记忆模块整体优化：画像聚合 / 查询扩展 / 隐式反馈 / 记忆目录
 import { createUserProfileAggregator } from "../brain/user-profile-aggregator.js";
@@ -524,6 +525,7 @@ import { AttentionStore } from "../proactivity/attention-store.js";
 import { ReachRouter, type ReachChannelDeps } from "../proactivity/reach-router.js";
 import { OutcomeStore } from "../proactivity/outcome-store.js";
 import { AgentPulseService } from "../proactivity/agent-pulse.js";
+import { AgentChatService } from "../proactivity/agent-chat.js";
 // 共享上下文快照（2026-11-25 接缝 2）：pulse 与情报判断吃同一份事实
 import {
   buildSharedContext,
@@ -614,7 +616,6 @@ import {
   type IdeasScanItem,
   type IdeasTurn,
 } from "../proactivity/ideas/ideas-service.js";
-import { buildIdeaCard } from "../proactivity/ideas/idea-card.js";
 import { readWalTurns } from "../services/profile-write-scheduler.js";
 import { createIntelComposer } from "../proactivity/intel/intel-compose.js";
 import { createChatProviderResolver } from "../external-model/chat-provider-resolver.js";
@@ -1983,12 +1984,16 @@ export async function createAppServices(
   const featureCatalog = new FeatureCatalog(toolRegistry, skillManager, mcpClientService);
   registerCapabilityQueryTools(toolRegistry, { skillManager, virtualPhoneService });
 
-  // 记忆装配要读嵌入端点：本地内置引擎已升为首选（手机云端部署形态不能依赖
-  // 远端供应商账户状态），无论远端是否配置都要先拉起（典型 ~150ms，加载失败
-  // 返回 null 时按 AGENT_EMBEDDING_BASE_URL 远端兜底，再不行走既有降级路径）。
-  // 确实只想用远端可设 AGENT_LOCAL_EMBEDDING_DISABLED=1。listen 不依赖这一段。
-  await ensureLocalEmbeddingEndpoint();
-  void warmLocalEmbedding();
+  // 2026-12-23：本地 bge-small-zh 引擎已下线删除，统一使用远端 BAAI/bge-m3
+  // （AGENT_EMBEDDING_BASE_URL + AGENT_EMBEDDING_API_KEY，默认 1024 维）。
+  const embeddingEndpoint = resolveEmbeddingEndpoint();
+  if (embeddingEndpoint) {
+    console.info(
+      `[embedding] 远端向量端点已配置 model=${embeddingEndpoint.model} base=${embeddingEndpoint.baseUrl}`,
+    );
+  } else {
+    console.warn("[embedding] 未配置远端向量端点（AGENT_EMBEDDING_BASE_URL/API_KEY）；向量化通道降级为词法");
+  }
   void ensureLocalRerankerEndpoint().then((endpoint) => endpoint ? warmLocalReranker() : false);
 
   const agenticMemoryRuntime = getAgenticMemoryRuntime();
@@ -2027,6 +2032,65 @@ export async function createAppServices(
   });
   const userUnderstandingStore = createUserUnderstandingStoreIfEnabled();
   const structuredFactStore = createStructuredFactStoreIfEnabled();
+  // ─── 独立事实主库（memory-primary，2026-12-23）───
+  // L0 证据事件 / L1 事实（唯一权威源）/ L2 情景 / L3 关系投影，全部按 actor 隔离。
+  // 首次启动且主库为空时，自动从旧 structured_facts / life_episodes / hm_nodes 幂等迁移。
+  let primaryMemoryService: import("../memory-primary/index.js").MemoryPrimaryService | null = null;
+  try {
+    const { getMemoryPrimaryService, isMemoryPrimaryEnabled, migrateLegacyMemory, resolvePrimaryMemoryDbPath } =
+      await import("../memory-primary/index.js");
+    if (isMemoryPrimaryEnabled()) {
+      primaryMemoryService = getMemoryPrimaryService();
+      const stats = primaryMemoryService.getStats();
+      if (stats.factsActive + stats.factsSuperseded + stats.episodesActive === 0) {
+        const { getAgenticMemoryDir } = await import("../agentic-memory/env.js");
+        const report = migrateLegacyMemory(primaryMemoryService, {
+          legacyAgenticDbPath: process.env.AGENT_AGENTIC_MEMORY_DB?.trim() || join(getAgenticMemoryDir(), "agentic-memory.db"),
+          legacyHumanDbPath: process.env.AGENT_HUMAN_MEMORY_DB?.trim() || join(process.cwd(), "data", "human-memory.sqlite"),
+        });
+        console.info(
+          `[memory-primary] 旧库迁移完成 db=${resolvePrimaryMemoryDbPath()} ` +
+            `facts(active=${report.legacy.structuredFacts.migratedActive},history=${report.legacy.structuredFacts.migratedHistory},superseded=${report.legacy.structuredFacts.markedSuperseded}) ` +
+            `episodes=${report.legacy.episodes.migrated} hmNodes=${report.legacy.hmNodes.migrated} ` +
+            `skipped(synthetic=${report.legacy.structuredFacts.syntheticSkipped + report.legacy.episodes.syntheticSkipped + report.legacy.hmNodes.syntheticSkipped},junk=${report.legacy.hmNodes.junkSkipped})`,
+        );
+      } else {
+        console.info(
+          `[memory-primary] 已启用 db=${resolvePrimaryMemoryDbPath()} ` +
+            `facts(active=${stats.factsActive},superseded=${stats.factsSuperseded}) episodes=${stats.episodesActive} vectors=${stats.vectors}`,
+        );
+      }
+      // 后台回填向量投影（幂等，只处理 outbox 待办）
+      const vectorTimer = setTimeout(() => {
+        void primaryMemoryService?.flushVectorOutbox(64).then((r) => {
+          if (r.embedded > 0 || r.failed > 0) {
+            console.info(`[memory-primary] 向量回填 embedded=${r.embedded} failed=${r.failed}`);
+          }
+        }).catch(() => {});
+      }, 8_000);
+      vectorTimer.unref();
+      // 周期维护：情景 TTL 归档投影 + 遗忘 30 天后物理清理 + 向量 outbox 补齐
+      const maintenanceTimer = setInterval(() => {
+        void (async () => {
+          try {
+            const r = primaryMemoryService?.runMaintenance();
+            if (r && (r.archivedEpisodes > 0 || r.purgedForgotten > 0 || r.purgedEvents > 0)) {
+              console.info(
+                `[memory-primary] 维护完成 archivedEpisodes=${r.archivedEpisodes} purgedForgotten=${r.purgedForgotten} purgedEvents=${r.purgedEvents}`,
+              );
+            }
+            await primaryMemoryService?.flushVectorOutbox(64);
+          } catch (err) {
+            console.warn("[memory-primary] 维护失败（忽略）:", err instanceof Error ? err.message : err);
+          }
+        })();
+      }, 6 * 60 * 60 * 1000);
+      maintenanceTimer.unref();
+    }
+  } catch (err) {
+    console.warn("[memory-primary] 初始化失败（降级，不影响旧记忆链路）:", err instanceof Error ? err.message : err);
+    primaryMemoryService = null;
+  }
   // 用户生活模型（Life Model，2026-10-20）：记忆四层金字塔第 ④ 层——把散在
   // 结构化事实 / 图式 / 经验学习 / 关系图谱里的产出收敛为「实体-关系-时间」模型。
   // 与其余 agentic-memory 表共用同一 SQLite（隐私级联天然覆盖）；初始化失败降级 null。
@@ -2337,8 +2401,8 @@ export async function createAppServices(
     if (projectionFailures.length) throw new AggregateError(projectionFailures, "Authoritative memory projections failed");
   }, { critical: true });
 
-  // ─── P0-3/P2-15：lifecycle 删除调和 + 存量 linkage 回填 ───
-  // lifecycle 绕过 bridge 删 Mem0（TTL/去重）→ 通知 bridge 摘除 linkage + FTS 摘除索引；
+  // ─── P0-3/P2-15：索引删除调和 + 存量 linkage 回填 ───
+  // 索引记录被删（旧生命周期/记忆中心删除）→ 通知 bridge 摘除 linkage + FTS 摘除索引；
   // 启动后 30s 做一次存量回填（旧记忆没有 linkage/词面索引，同步/召回都扫不到）。
   agenticMemoryRuntime?.lifecycle.setDeletedNotifier((ids) => {
     memoryBridge?.handleMem0Deleted(ids);
@@ -2389,6 +2453,7 @@ export async function createAppServices(
     factStore: structuredFactStore,
     fts: memoryFtsStore,
     lifeModel: lifeModelStore,
+    primary: primaryMemoryService,
   });
 
   // ─── 档案字段单一权威源：启动期一次性收敛（2026-10-09）───
@@ -2459,6 +2524,7 @@ export async function createAppServices(
     compressor: agenticMemoryRuntime?.compressor ?? null,
     humanLikeMemory,
     bridge: memoryBridge,
+    primary: primaryMemoryService,
     onWrite: (actorId, text, source) => {
       void preferenceChangeTrigger.noteMemoryWrite(actorId, text, { sourceRef: source });
     },
@@ -2649,6 +2715,20 @@ export async function createAppServices(
     nightlyMemoryService.setGraphRelinker((actorId, limit) =>
       humanLikeMemory.relinkIsolatedNodes(actorId, limit),
     );
+    // 记忆中心站生命周期：准入分层回收（时间线 TTL）、派生噪声退役、同事实覆盖、去重、每账号配额
+    nightlyMemoryService.setHubLifecycleRunner(async (actorIds) => {
+      const report = humanLikeMemory.runHubLifecycle({ actorIds });
+      await humanLikeMemory.flushPersistence().catch(() => {});
+      // 退役节点同步删除读侧投影（Mem0 + FTS），保证软删的记忆不会从向量/词法路继续被召回
+      try {
+        const { getMemoryComponents } = await import("../agentic-memory/index.js");
+        const sync = await getMemoryComponents().bridge?.syncForgetting();
+        if (sync) console.log(`[MemoryHub] projection forgetting sync: ${JSON.stringify(sync)}`);
+      } catch (err) {
+        console.log(`[MemoryHub] projection sync failed (ignored): ${err}`);
+      }
+      return report.stats;
+    });
     nightlyMemoryService.startScheduler();
     app.log.info(
       `[NightlyMemory] Night mode: ${nightlyMemoryService.isInNightMode() ? "🌙 ON" : "☀️ OFF"} (${stmConfig.digestTimezone})`,
@@ -3426,6 +3506,32 @@ export async function createAppServices(
 
   // 复合工具层：把同链路的细分执行器收进 action 分流（模型只见复合入口）。
   registerCompositeTools(toolRegistry);
+  // 专家入口工具（2026-12-23 全量收编）：code/picture/memory/plan/local_service 等
+  // 新建复合槽的执行器（按 manifest.actionTools 路由到私有工具）。
+  registerExpertEntryTools(toolRegistry);
+  // P0-3 动态技能固定槽（2026-12-23）：用户自建/进化技能不再直接进主 Agent 工具面
+  // （防延迟目录桥回流），统一经常驻 memory 槽的 skill_run 动作执行：按 name 找到已启用技能并
+  // 转发到其注册工具（args 为技能参数对象）。
+  toolRegistry.register("skill.run", async (input, context) => {
+    const skillName = typeof input.name === "string" ? input.name.trim() : "";
+    if (!skillName) return { ok: false, error: "skill.run 缺少必填参数 name（技能名来自 skill_list/skill_view）" };
+    const enabled = skillManager.list(true);
+    if (!enabled.some((s) => s.name === skillName)) {
+      return { ok: false, error: `未找到已启用的技能「${skillName}」；先调 memory(action=skill_list) 查看可用技能名` };
+    }
+    const rawArgs = input.args;
+    const skillArgs =
+      rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+    const out = await toolRegistry.execute(skillName, skillArgs, context);
+    if (out.ok !== false) return out.result;
+    const payload =
+      out.result && typeof out.result === "object" && !Array.isArray(out.result)
+        ? (out.result as Record<string, unknown>)
+        : { error: String(out.result ?? "技能执行失败") };
+    return { ...payload, ok: false };
+  });
   const promptContextBuilder = new PromptContextBuilder({
     agentMemorySyncService,
     skillManager,
@@ -5070,15 +5176,6 @@ export async function createAppServices(
           inferenceEngine,
         });
 
-        // 记忆联想性增强：LLM 跨记忆关联合成器（无 API key 时返回 null，静默降级）。
-        // 不传显式 key，由工厂内部 resolvePrimaryLlmClientConfig 解析当前主 provider
-        // （auto 模式 Moonshot 优先），避免 OPENAI key 与 Moonshot baseURL 错配。
-        // recall 命中 ≥2 条时异步合成新关联，高置信结论回灌 humanLike 记忆图；
-        // remember 写入后（节流 45s）也做"新记忆 × 旧记忆"在线关联分析（P0-2）。
-        memoryCortex.registerAssociationSynthesizer(
-          createMemoryAssociationSynthesizer(),
-        );
-
         // 图式形成注册（2026-10-22 重新接线）：写入侧 scheduleSchemaFormation 触发抽取，
         // 读出侧 recall 经 attachSchemaHint 返回图式提示（此前实例化后从未 register）。
         memoryCortex.registerSchemaFormation(schemaFormation);
@@ -5636,9 +5733,7 @@ export async function createAppServices(
   // 后台每 tick 拉一次实时热搜（微博/百度/知乎/B站聚合），命中用户兴趣 →
   // 指纹去重 + 2h 间隔 → onInterestAlert → hub 直达通道模板直投（零 LLM）。
   // 频控双层：本模块同兴趣去重 + FrequencyGovernor（interest_alert 4h 冷却/每日预算）。
-  // 语义兜底（2026-10-01）：字面包含未命中时复用本地 bge-small-zh ONNX 引擎
-  // 做余弦匹配（「苹果手机」对「iPhone 17」类换说法），本地推理零边际成本；
-  // 引擎不可用/INTEREST_SEMANTIC_MATCH=0 时自动退回纯字面。
+  // 语义兜底（2026-12-23）：字面包含未命中时走统一远端 bge-m3（1024 维）余弦匹配
   const interestWatcher = new InterestWatcher({
     persistPath:
       process.env.INTEREST_WATCH_FILE ??
@@ -5654,9 +5749,9 @@ export async function createAppServices(
     },
     embed: async (texts) => {
       try {
-        return await embedViaLocalEndpoint(texts);
+        return await embedTexts(texts);
       } catch (err) {
-        console.log(`[InterestWatcher] 本地嵌入引擎不可用（退回字面匹配）: ${err}`);
+        console.log(`[InterestWatcher] 嵌入端点不可用（退回字面匹配）: ${err}`);
         return null;
       }
     },
@@ -5738,12 +5833,16 @@ export async function createAppServices(
   const briefingEvaluatorRef: { current?: BriefingEvaluator } = {};
   // 简报评审：按 actorId 取 provider（原实现每次 createExternalChatProviderFromEnv() 新建
   // 一个平台 provider——绕过热替换与 BYOK，用户 A 的选题成稿却烧平台额度，已修）。
-  const completeProactiveReview = async (prompt: string, actorId: string): Promise<string> => {
+  const completeProactiveReview = async (
+    prompt: string,
+    actorId: string,
+    auditStage = "proactive_review",
+  ): Promise<string> => {
     const provider = resolveChatProvider(actorId);
     if (!provider?.isEnabled()) throw new Error("proactive_review_model_unavailable");
     return (await provider.streamCompletion(
       `proactive-review-${Date.now()}`, { text: prompt }, () => {}, undefined,
-      { ephemeralTurn: true, disableThinking: true, maxThreadMessages: 0, auditStage: "proactive_review" },
+      { ephemeralTurn: true, disableThinking: true, maxThreadMessages: 0, auditStage },
     )) ?? "";
   };
   /** 管道 outcome 存储（提升为命名引用：CostCalibrator 定时读取） */
@@ -6086,6 +6185,15 @@ export async function createAppServices(
     });
   };
 
+  // ─── 统一上下文入口（2026-12-22）───
+  // 所有判断入口（通道 A 信息评审 / 通道 B 主动闲聊 / 情报判断）只读这一份 packet，
+  // 不再各自手拼字段。采集侧（SensorKernel / SourceStore / WorldBoard）+ 节律侧 +
+  // 画像/记忆/预算由 Provider 注册制统一汇总；睡眠/专注/通勤等需物理设备的层先留位不产数。
+  registerBuiltinContextProviders({ readShared: (actorId) => readSharedContext(actorId) });
+  const proactiveContext = new ProactiveContextService({ now: () => Date.now() });
+  // 状态板一变就作废当前缓存（下次取 packet 重新汇总）
+  worldBoard.onChange((actorId) => proactiveContext.invalidate(actorId));
+
   // 主动性模块的消息聚合开口（2026-10-25 取代 digest_beat 固定节拍「心跳回顾」）：
   // 聚合同一批程序数据（日程/课表/未读/就绪目标/关注话题/活动目标，**不含天气**——
   // 天气归晚间 digest 的明日预告），材料有新增且过了打扰闸（最小间隔/
@@ -6280,25 +6388,9 @@ export async function createAppServices(
         });
         intaken += 1;
       }
-      if (opportunity.socialPath && aggregate.presence && !aggregate.presence.startsWith("offline")) {
-        // 牵挂账本是社交开口的唯一理由：把账本条目原样交给评审，而不是只递一句
-        // 「没有新事件」——那样模型只能沉默，账本有内容也白有。
-        const loops = (aggregate.openLoops ?? [])
-          .map((v) => String(v).trim())
-          .filter(Boolean)
-          .slice(0, 3);
-        evaluator.intakeProposal({
-          proposalId: `social:${actorId}:${opportunity.at}`, actorId, kind: "social_opportunity", tier: "social", importance: "low",
-          dedupKey: `social:${actorId}:${Math.floor(opportunity.at / (4 * 3600_000))}`,
-          // sourceVersion 钉在 4h 桶上：同一桶内每 10 分钟一次的巡检只会刷新同一条，
-          // 不会因为在场时长/账本文案变化而堆出几十条社交候选。
-          sourceKey: `social:${actorId}:${Math.floor(opportunity.at / (4 * 3600_000))}`,
-          sourceVersion: Math.floor(opportunity.at / (4 * 3600_000)),
-          title: "", summary: `当前在场：${aggregate.presence}。没有新事件；牵挂账本上还挂着：${loops.length ? loops.join("；") : "（空）"}。有值得接的话就自然接一句，没有就保持沉默，别硬找话，也别凭空编造进展。`,
-          evidence: ["social_clock"], createdAt: opportunity.at, originAt: opportunity.at, expiresAt: opportunity.at + 30 * 60_000, source: "pulse_social",
-        });
-        intaken += 1;
-      }
+      // 注（2026-12-22）：旧的 social_opportunity 伪发现不再入队——「没材料也想说句话」
+      // 已独立为通道 B（AgentChatService：统一上下文入口 → 对话同构上下文 → 统一管道），
+      // 不再跟后台发现抢同一个评审批次，也不再把「想聊天」伪装成一条事实。
       return intaken;
     },
     // Fixture diagnostics retain their isolated reviewer; production uses the raw intake above.
@@ -8200,6 +8292,59 @@ export async function createAppServices(
   });
   const removeProactiveMemoryBarrier = attachProactiveMemoryLifecycle(briefingEvaluatorRef.current.store);
 
+  // ─── 通道 B · 主动闲聊（2026-12-22）───
+  // 与通道 A（后台发现评审）区分：这里不依赖任何扫描事实，由统一上下文入口汇总
+  // 此刻能感知到的全部信息 → 对话同构的提示词（人格/记忆/最近对话/状态/今天说过的话）→
+  // 模型先冒念头再决定说不说 → 统一管道投递（kind=agent_chat，social 层，与其它主动消息
+  // 共享仲裁/频控/去重/静默/回执）。同一时刻的扫描事实仍走通道 A，互不挤占额度。
+  const agentChatService = new AgentChatService({
+    actors: () =>
+      proactivityHub
+        .exportActors()
+        .filter((a) => a.actorId.includes("@") && Date.now() - a.lastInteractionAt < 30 * 24 * 60 * 60_000)
+        .map((a) => a.actorId),
+    context: async (actorId) => {
+      const packet = await proactiveContext.getPacket(actorId);
+      const lines = renderContextPromptLines(packet);
+      const dayStart = new Date();
+      dayStart.setHours(0, 0, 0, 0);
+      const spokenToday = (worldBoard.read<Array<{ at?: number; text?: string }>>(actorId, "session", "proactiveSpoken") ?? [])
+        .filter((x) => (x.at ?? 0) >= dayStart.getTime())
+        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+        .slice(0, 6)
+        .map((x) => {
+          const d = new Date(x.at ?? Date.now());
+          const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+          return `${hhmm} ${String(x.text ?? "").replace(/\s+/g, " ").slice(0, 80)}`;
+        })
+        .filter((line) => line.trim().length > 0);
+      const memories = readProactiveMemories(actorId, [lines.join(" "), "近况 心情 关心 约定"].join(" "))
+        .slice(0, 5)
+        .map((m) => m.text);
+      // 统一五档频率：档位 + 评审口径写进提示词（由模型按档位把握开口门槛）；
+      // 预算 / 排槽 / 即时开口豁免全部由管道侧 FrequencyGovernor + TouchpointPlanner 统一执行。
+      const tier = getUserFrequencyTier(actorId);
+      return {
+        lines,
+        persona: personaSoulProviderRef.current?.(actorId) ?? null,
+        memories,
+        spokenToday,
+        contextVersion: packet.version,
+        evidence: packet.evidence,
+        frequencyTier: tier,
+        frequencyLabel: policyOf(tier).label,
+        frequencyGuide: chatGuideOf(tier),
+      };
+    },
+    llmComplete: (prompt, actorId) => completeProactiveReview(prompt, actorId, "agent_chat"),
+    submitProposal: (p) => proactivePipeline.submitProposal(p),
+    // 与 AgentPulse 同一门控：平台模型未启用时整条通道关闭（纯 BYOK 部署同 pulse 行为）
+    enabled: () => process.env.AGENT_CHAT !== "0" && !!externalChat?.isEnabled(),
+    // 评估节流 = 该用户五档的合并窗口（安静 2h / 克制 1h / 标准 30min / 主动 15min / 黏人 10min）
+    evalGapMsOf: (actorId) => proactivityGovernor.mergeWindowMsOf(actorId),
+    statePath: join(proactivityFabricPath, "agent-chat.json"),
+  });
+
   // ─── 想法建议（2026-12-20 起不再进动态页：生成后以主动消息卡片发到主对话）───
   // 同样是「后台扫描信息源 + 最近对话」两路输入，动态熬出给用户的关心建议；
   // 日程 / 目标 / 动态页卡片 / 已主动说过的话都作为「禁止重复清单」喂给模型，
@@ -8366,33 +8511,21 @@ export async function createAppServices(
       }
     },
     blockedSurfaces: collectIdeasBlockedSurfaces,
-    // 想法不再进动态页：生成后直接在主界面以「主动消息 + 卡片」发放（2026-12-20）。
-    // 走 speakDirect（必达直投）：节流已由 IdeasService 的不定随机间隔 + 每日上限负责，
-    // 出口只保留去重闸，不再让仲裁/批审把想法压成「建议」。
+    // 想法卡片回到「动态」页（2026-12-21 用户改回）：不再在主对话里发主动消息 +
+    // 想法卡，生成后只推一条 DynamicsUpdated，让在线客户端的动态页静默重拉——
+    // 想法卡由 /api/dynamics 的 ideas 区块承载，默认占动态页最顶部的卡片槽。
     onCreated: (actorId, ideas) => {
-      const pipeline = proactivePipelineRef.current;
-      if (!pipeline) return;
-      for (const idea of ideas) {
-        pipeline.speakDirect({
-          proposalId: `idea:${idea.id}`,
+      if (!ideas.length) return;
+      try {
+        wsConnectionRegistry.trySend(
           actorId,
-          kind: "idea_suggestion",
-          tier: "social",
-          importance: "medium",
-          dedupKey: `ideas:${actorId}:${idea.id}`,
-          title: "想法",
-          summary: idea.basis ? `${idea.topic}：${idea.basis}` : `${idea.topic}：${idea.text}`,
-          evidence: ["ideas", `topic=${idea.topic}`, ...(idea.basis ? [`basis=${idea.basis}`] : [])],
-          directText: idea.text,
-          createdAt: idea.createdAt,
-          originAt: idea.createdAt,
-          source: "ideas",
-          sourceKey: `idea:${idea.id}`,
-          topicId: `idea:${idea.id}`,
-          subject: idea.topic,
-          suppressDefaultActions: true,
-          card: buildIdeaCard(idea),
-        });
+          JSON.stringify({
+            type: ServerEventType.DynamicsUpdated,
+            payload: { source: "ideas", count: ideas.length, at: new Date().toISOString() },
+          }),
+        );
+      } catch {
+        /* 推送失败不影响已落盘的想法，动态页打开时会重新拉取 */
       }
     },
     persona: (actorId) => personaSoulProviderRef.current?.(actorId) ?? null,
@@ -8658,6 +8791,7 @@ export async function createAppServices(
   mappingExecutor.start();
   arbiterV2.start();
   agentPulseService.start();
+  agentChatService.start();
 
   // 方案 E 回填：统一管道就绪后，偏好变更触发的提案开始进入仲裁链
   proactiveSubmitRef.current = (p) => {
@@ -8845,8 +8979,12 @@ export async function createAppServices(
     void voidToken;
   });
 
-  // ─── P2-16：记忆系统健康快照（调试用）───
-  app.get("/api/memory/health", async () => getMemoryHealthSnapshot());
+  // ─── P2-16：记忆系统健康快照（调试用；隔离收尾后改为按请求者收口 + 需设备凭据）───
+  app.get("/api/memory/health", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    return getMemoryHealthSnapshot(actorId);
+  });
 
   // 待确认收件箱外观：花钱类主动确认（需点确认）+ 主动动作台账（只读），
   // 统一 list/resolve（/api/approvals）。spend 判定用能力目录 risk=spend。
@@ -8859,6 +8997,15 @@ export async function createAppServices(
     taskStore: getAgentTaskStore(),
     taskOrchestrator: getAgentTaskOrchestrator(),
     reachRouter,
+    // 专家子 Agent 待确认工单（2026-12-23 Phase 2）：confirm_required → 收件箱 → 批准续跑
+    delegationPlane: {
+      listPendingApprovals: (actorId) => agentCore.getDelegationPlane()?.listPendingApprovals(actorId) ?? [],
+      resolvePendingApproval: async (actorId, jobId, decision) => {
+        const plane = agentCore.getDelegationPlane();
+        if (!plane) return { ok: false, detail: "专家委派编排面未装配" };
+        return plane.resolvePendingApproval(actorId, jobId, decision);
+      },
+    },
   });
 
   // 设备自绑定鉴权周界（**始终挂载**：分级裁决 token / guest / 拒伪造）。
@@ -9333,6 +9480,8 @@ export async function createAppServices(
     subscriptionDeviceScanService: subscriptionDeviceScanRef,
     subscriptionVisionExtract: ingestVisionExtract,
     sourceStore,
+    // 想法建议（2026-12-21 起回到动态页顶部卡片槽；/api/dynamics 的 ideas 区块数据源）
+    ideasService,
     brainCenter,
     bodyCenter,
     reflexArc,
@@ -9445,6 +9594,7 @@ export async function createAppServices(
     removeProactiveMemoryBarrier();
     await briefingEvaluatorRef.current?.stop();
   } });
+  shutdownModules.add({ name: "agentChat", stop: async () => { agentChatService.stop(); } });
   shutdownModules.add({ name: "mood-persistence", stop: async () => { await moodInferenceService.flush(); } });
   shutdownModules.add({ name: "worker-pool", stop: () => workerPool.terminate() });
   shutdownModules.add({ name: "locationHistoryService", stop: async () => { await locationHistoryService?.close(); } });
@@ -9542,6 +9692,9 @@ export async function createAppServices(
     attentionStore,
     reachRouter,
     reachDecisionService,
+    proactiveContext,
+    /** 通道 B · 主动闲聊诊断入口（立即巡检一轮；force 绕过冷却） */
+    agentChatCheck: (opts) => agentChatService.check(opts),
     brainCenter,
     bodyCenter,
     reflexArc,

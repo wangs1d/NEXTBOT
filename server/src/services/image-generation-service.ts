@@ -59,15 +59,29 @@ async function encodeForStorage(buf: Buffer): Promise<{ data: Buffer; ext: "webp
  *   - 图片下载/落盘到本地，避免上游链接 24h 过期问题
  *   - HTTP 拉流走 `/agent/images/:actorId/:fileName`（与 voice-messages 同模式）
  */
+/**
+ * 图片存储域：
+ *   - `images`      AI 生成 / 图搜转存，7 天短保留（本地已归档，服务端只做中转）
+ *   - `user-images` 用户自己发进对话的照片，30 天保留（与 WAL 同窗口）
+ *
+ * 两个域必须分开目录：用户照片和生成图共用 `data/images/` 会被同一条 7 天
+ * TTL 一刀切——换设备/重装超过 7 天，自己发过的照片就永久拉不回了。
+ */
+export type ImageStorageKind = "images" | "user-images";
+
 export class ImageGenerationService {
   private readonly storageRoot: string;
+  /** 用户照片独立根目录；TTL 与 images 不同，见 media-retention-service。 */
+  private readonly userStorageRoot: string;
   private readonly providers: ImageGenerationProvider[] = [];
 
   constructor(opts: {
     storageRoot?: string;
+    userStorageRoot?: string;
     providers?: ImageGenerationProvider[];
   } = {}) {
     this.storageRoot = opts.storageRoot ?? join(getDataDir(), "images");
+    this.userStorageRoot = opts.userStorageRoot ?? join(getDataDir(), "user-images");
     // 默认装载内置 provider（未配置对应 key 则各自跳过）
     const openaiCompat = new OpenAICompatibleImageProvider();
     if (openaiCompat.isEnabled()) this.providers.push(openaiCompat);
@@ -79,6 +93,11 @@ export class ImageGenerationService {
 
   isEnabled(): boolean {
     return this.providers.length > 0;
+  }
+
+  /** 取某个存储域的根目录。 */
+  private rootFor(kind: ImageStorageKind): string {
+    return kind === "user-images" ? this.userStorageRoot : this.storageRoot;
   }
 
   /**
@@ -211,25 +230,28 @@ export class ImageGenerationService {
   }
 
   /**
-   * 把图片 buffer 统一转成 PNG 落盘（Gemini 系直接返回 base64 数据时使用），
-   * 复用 data/images/{actorId}/ 目录与 /agent/images/ 静态拉流路由。
+   * 把图片 buffer 统一转成 PNG/WebP 落盘（Gemini 系直接返回 base64 数据时使用）。
+   *
+   * `durable: true` 落 `data/user-images/`（用户自己发的照片，30 天保留）；
+   * 缺省落 `data/images/`（AI 生成/图搜转存，7 天中转）。
    */
   async saveImageBuffer(
     actorId: string,
     buf: Buffer,
     sessionId?: string,
     turn?: MediaTurnInfo,
-    opts: { libraryHidden?: boolean } = {},
+    opts: { libraryHidden?: boolean; durable?: boolean } = {},
   ): Promise<string> {
+    const kind: ImageStorageKind = opts.durable === true ? "user-images" : "images";
     const safeActorId = actorId.replace(/[^a-zA-Z0-9_-]/g, "_") || "anonymous";
-    const dir = join(this.storageRoot, safeActorId);
+    const dir = join(this.rootFor(kind), safeActorId);
     await mkdir(dir, { recursive: true });
     const { data, ext } = await encodeForStorage(buf);
     const fileName = `${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`;
     await writeFile(join(dir, fileName), data);
     // libraryHidden=true：用户聊天照片是附件不是能力产物，不进资料库卡片流
     recordMediaSession(actorId, "images", fileName, sessionId, opts.libraryHidden === true, turn);
-    return `/agent/images/${safeActorId}/${fileName}`;
+    return `/agent/${kind}/${safeActorId}/${fileName}`;
   }
 
   /**
@@ -292,14 +314,19 @@ export class ImageGenerationService {
   }
 
   /** 静态拉流时校验路径并返回绝对路径；不通过返回 null。 */
-  resolveFilePath(actorId: string, fileName: string): string | null {
+  resolveFilePath(
+    actorId: string,
+    fileName: string,
+    kind: ImageStorageKind = "images",
+  ): string | null {
     const safeActorId = actorId.replace(/[^a-zA-Z0-9_-]/g, "_") || "anonymous";
     // 文件名严格校验：时间戳-uuid8.png|webp（webp 为 2026-11 起的新默认落盘格式）
     if (!/^\d+-[a-f0-9]{8}\.(?:png|webp)$/.test(fileName)) return null;
-    const full = join(this.storageRoot, safeActorId, fileName);
+    const root = this.rootFor(kind);
+    const full = join(root, safeActorId, fileName);
     // 路径穿越防护
     const normalized = full.normalize();
-    const baseDir = join(this.storageRoot, safeActorId).normalize();
+    const baseDir = join(root, safeActorId).normalize();
     if (!normalized.startsWith(baseDir)) return null;
     return full;
   }
@@ -327,8 +354,13 @@ export class ImageGenerationService {
    *
    * 失败（sharp 不可用 / 解码失败）返回 null，调用方回退原图，展示不受影响。
    */
-  async thumbnailPath(actorId: string, fileName: string, width: number): Promise<string | null> {
-    const source = this.resolveFilePath(actorId, fileName);
+  async thumbnailPath(
+    actorId: string,
+    fileName: string,
+    width: number,
+    kind: ImageStorageKind = "images",
+  ): Promise<string | null> {
+    const source = this.resolveFilePath(actorId, fileName, kind);
     if (!source) return null;
     const safeActorId = actorId.replace(/[^a-zA-Z0-9_-]/g, "_") || "anonymous";
     const dir = join(`${this.storageRoot}-thumbs`, safeActorId);
@@ -353,8 +385,9 @@ export class ImageGenerationService {
 
   /**
    * 列出该 actor 名下的图片（资料库聚合用）：按修改时间倒序。
-   * 生成图与图搜转存图共用本目录，故一个列表即覆盖「创建过 / 搜索过」的照片。
-   * 只读元数据，不读文件内容；仅返回可经 /agent/images/ 拉流的合法 PNG。
+   *
+   * 2026-12-21 起用户照片落独立目录 `user-images/`（30 天保留），资料库要
+   * 两个域一起扫，否则用户自己发的照片会从相册里消失。
    */
   listImages(actorId: string, limit = 200): Array<{
     name: string;
@@ -371,9 +404,11 @@ export class ImageGenerationService {
     source: string;
   }> {
     const safeActorId = actorId.replace(/[^a-zA-Z0-9_-]/g, "_") || "anonymous";
-    const dir = join(this.storageRoot, safeActorId);
+    const sources: Array<{ dir: string; urlBase: string }> = [
+      { dir: join(this.storageRoot, safeActorId), urlBase: "/agent/images" },
+      { dir: join(this.userStorageRoot, safeActorId), urlBase: "/agent/user-images" },
+    ];
     try {
-      if (!existsSync(dir)) return [];
       const out: Array<{
         name: string;
         size: number;
@@ -384,27 +419,30 @@ export class ImageGenerationService {
         turnTitle: string;
         source: string;
       }> = [];
-      for (const name of readdirSync(dir)) {
-        // 与 resolveFilePath 校验一致：只收时间戳-uuid8.{png,webp}，避免脏文件拉流 404。
-        if (!/^\d+-[a-f0-9]{8}\.(?:png|webp)$/.test(name)) continue;
-        // 购物比价商品图、扫码截图等工具性图片不进资料库。
-        if (isMediaHidden(actorId, "images", name)) continue;
-        try {
-          const st = statSync(join(dir, name));
-          if (!st.isFile()) continue;
-          const entry = mediaEntryOf(actorId, "images", name);
-          out.push({
-            name,
-            size: st.size,
-            updatedAt: st.mtime.toISOString(),
-            url: `/agent/images/${safeActorId}/${name}`,
-            sessionId: entry?.sessionId ?? "",
-            turnId: entry?.turnId ?? "",
-            turnTitle: entry?.title ?? "",
-            source: entry?.source ?? "generated",
-          });
-        } catch {
-          // 单个文件 stat 失败跳过
+      for (const { dir, urlBase } of sources) {
+        if (!existsSync(dir)) continue;
+        for (const name of readdirSync(dir)) {
+          // 与 resolveFilePath 校验一致：只收时间戳-uuid8.{png,webp}，避免脏文件拉流 404。
+          if (!/^\d+-[a-f0-9]{8}\.(?:png|webp)$/.test(name)) continue;
+          // 购物比价商品图、扫码截图等工具性图片不进资料库。
+          if (isMediaHidden(actorId, "images", name)) continue;
+          try {
+            const st = statSync(join(dir, name));
+            if (!st.isFile()) continue;
+            const entry = mediaEntryOf(actorId, "images", name);
+            out.push({
+              name,
+              size: st.size,
+              updatedAt: st.mtime.toISOString(),
+              url: `${urlBase}/${safeActorId}/${name}`,
+              sessionId: entry?.sessionId ?? "",
+              turnId: entry?.turnId ?? "",
+              turnTitle: entry?.title ?? "",
+              source: entry?.source ?? "generated",
+            });
+          } catch {
+            // 单个文件 stat 失败跳过
+          }
         }
       }
       out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

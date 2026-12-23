@@ -134,8 +134,8 @@ test("长期记忆闭环：ingest 打情绪标记 + 情绪边 + findEmotionalNod
       join(dir, "policy.json"),
     );
     const actor = "u-emotion";
-    await service.ingest(actor, "上次下雨天我被裁员了，那天特别难过", "chat");
-    await service.ingest(actor, "最近工作有点烦，压力很大", "chat");
+    await service.ingest(actor, "上次下雨天我被裁员了，那天特别难过", "chat:user");
+    await service.ingest(actor, "最近工作有点烦，压力很大", "chat:user");
 
     const queryEmotion = inferEmotionFromText("今天又下雨了，我好难过");
     const emotional = service.findEmotionalNodes(actor, queryEmotion, 3);

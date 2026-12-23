@@ -29,6 +29,10 @@ import { BILL_PARCEL_CHAT_TOOLS } from "../tools/bill-parcel-tools.js";
 import { ALARM_TOOL_PROPERTIES } from "../tools/alarm-tools.js";
 import { FINANCE_DEEP_CHAT_TOOLS } from "../tools/capability-modules/finance-deep/chat-tools.js";
 import { TRAVEL_ACTION_SKILLS, TRAVEL_CHAT_TOOLS, TRAVEL_TOOL_NAME } from "../tools/capability-modules/travel/chat-tools.js";
+import {
+  SHOPPING_PLATFORM_ENUM,
+  shoppingPlatformGlossary,
+} from "../tools/capability-modules/shopping-order/chat-tools.js";
 import type { ToolHandler, ToolRegistry } from "../tools/tool-registry.js";
 import { validateCapabilityInput, type ActionResolution, type ApprovalPolicy, type CapabilityManifest, type CapabilitySensitivity, type ToolRiskClass } from "../tools/capability-contract.js";
 import { slimDescription } from "../tools/tool-search/schema-slimmer.js";
@@ -940,6 +944,193 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       poiLevel: { type: "number", description: "景点等级 1-5（可选）；用户说「5A 景区」时填 5。" },
       category: { type: "string", description: "景点类型（可选）：nature/theme park/water park/museum/zoo/aquarium/ancient town/hot spring 等。" },
       limit: { type: "number", description: "最多返回条数（可选，默认 12，上限 20）。" },
+    },
+  },
+  {
+    // 购物统一复合入口（2026-12-23 用户定稿）：把 shopping.compare（比价/调研/降价监控）
+    // 与 shopping.order.* / shopping.pay.*（搜商品/两阶段下单/查单/取消/支付）收编成
+    // 单个常驻入口，按 action 分流。执行器名保持不变（resolveEffectiveToolName 仍归一到
+    // shopping.compare / shopping.order.* / shopping.pay.*），下游按真实执行器名消费的
+    // 卡片/审计/幂等闸/敏感动作分级不受影响。
+    name: "shopping",
+    description:
+      "🛒 购物统一入口：比价找货、降价监控、搜商品、真实下单（两阶段确认）、查订单物流、取消订单、支付状态。\n" +
+      "价格只认工具回执里真实抓取的结果（带平台/链接/抓取时刻），没取到就如实说没取到，绝不能编价。\n" +
+      "默认 action=prices 只读比价：用户说「比价/哪个平台便宜/帮我看看多少钱」直接走它，不要先去 web_search 凑价格；" +
+      "免登录平台与已登录平台自动组池，未登录也能先出真实候选价，需要登录的平台在回执 missingPlatforms 里如实标注。\n" +
+      "order_place / order_cancel 是两阶段确认：先 confirm=false 拿摘要+token 复述给用户，用户明确同意后再 confirm=true+token；" +
+      "pay_submit 代付前必须先复述订单摘要并得到用户明确同意。",
+    defaultAction: "prices",
+    actions: {
+      prices: {
+        risk: "read_only",
+        tool: "shopping.compare",
+        forwardAction: "prices",
+        desc: "跨平台同款比价找最低价",
+        keywords: ["比价", "哪个平台便宜", "哪家便宜", "最低价", "多少钱", "价格对比", "比一下价", "哪个划算"],
+        params: ["query", "platforms", "maxPrice", "sort", "limit"],
+      },
+      research: {
+        risk: "read_only",
+        required: ["topic"],
+        tool: "shopping.compare",
+        forwardAction: "research",
+        desc: "保险/服务类调研对比",
+        keywords: ["保险对比", "保险比价", "套餐对比", "服务对比", "条款对比", "宽带对比", "调研对比", "哪个好"],
+        params: ["topic", "limit"],
+      },
+      watch_add: {
+        risk: "write",
+        required: ["query", "platform", "targetPrice"],
+        tool: "shopping.compare",
+        forwardAction: "watch_add",
+        desc: "加降价监控，到价主动提醒",
+        keywords: ["降价提醒", "降到", "到价提醒", "盯着价格", "降了告诉我", "价格监控", "降价告诉我"],
+        params: ["query", "platform", "targetPrice"],
+      },
+      watch_remove: {
+        risk: "write",
+        tool: "shopping.compare",
+        forwardAction: "watch_remove",
+        desc: "移除一条降价监控",
+        keywords: ["取消降价监控", "别监控了", "移除监控", "删掉监控", "不用盯着了"],
+        params: ["watchId", "query"],
+      },
+      watch_list: {
+        risk: "read_only",
+        tool: "shopping.compare",
+        forwardAction: "watch_list",
+        desc: "查看当前降价监控列表",
+        keywords: ["监控列表", "我监控了哪些", "降价监控有哪些", "还在监控什么"],
+      },
+      order_search: {
+        risk: "read_only",
+        required: ["platform", "query"],
+        tool: "shopping.order.search",
+        desc: "在指定平台搜商品列表",
+        keywords: ["淘宝搜", "京东找", "去美团搜", "在拼多多找", "搜商品", "找一下这个商品", "单平台搜索"],
+        params: ["platform", "query", "filters"],
+      },
+      order_place: {
+        risk: "money",
+        sensitivity: "act_external",
+        approval: "two_phase",
+        required: ["platform", "item"],
+        tool: "shopping.order.place",
+        desc: "真实下单（两阶段确认）",
+        keywords: ["下单", "帮我买", "买这个", "去结算", "提交订单", "购买这个", "拍下"],
+        params: ["platform", "item", "quantity", "confirm", "confirmationToken"],
+      },
+      order_track: {
+        risk: "read_only",
+        required: ["platform"],
+        tool: "shopping.order.track",
+        desc: "查订单状态与物流进度",
+        keywords: ["物流", "快递到哪了", "订单状态", "查订单", "发货了吗", "到哪了"],
+        params: ["platform", "orderId"],
+      },
+      order_cancel: {
+        risk: "write",
+        sensitivity: "act_external",
+        approval: "two_phase",
+        required: ["platform", "orderId"],
+        tool: "shopping.order.cancel",
+        desc: "取消订单（两阶段确认）",
+        keywords: ["取消订单", "不想要了", "取消购买", "退掉订单", "别发货了"],
+        params: ["platform", "orderId", "confirm", "confirmationToken"],
+      },
+      order_list: {
+        risk: "read_only",
+        tool: "shopping.order.list",
+        desc: "查看本地订单列表（我买过什么）",
+        keywords: ["我买过什么", "订单列表", "我的订单", "之前下的单", "历史订单"],
+        params: ["platform", "includeFinished", "limit"],
+      },
+      pay_submit: {
+        risk: "money",
+        sensitivity: "act_external",
+        approval: "tool_enforced",
+        required: ["orderId"],
+        tool: "shopping.pay.submit",
+        desc: "支付宝收银台代付（用户本人确认扣款）",
+        keywords: ["代付", "支付宝付款", "去支付", "帮我付", "付款"],
+        params: ["orderId"],
+      },
+      pay_check: {
+        risk: "read_only",
+        required: ["orderId"],
+        tool: "shopping.pay.check",
+        desc: "查询订单支付状态并同步",
+        keywords: ["付了没", "支付状态", "付成功了吗", "确认支付结果", "订单付了吗"],
+        params: ["orderId"],
+      },
+    },
+    properties: {
+      query: {
+        type: "string",
+        description:
+          "商品关键词（prices / watch_add / order_search 必填）。prices 尽量带品牌+规格（如「伊利纯牛奶 250ml*24盒」）提高同款归一准确度。",
+      },
+      platforms: {
+        type: "array",
+        items: { type: "string", enum: SHOPPING_PLATFORM_ENUM },
+        description:
+          "prices 参比平台。**一般留空**：服务端自动组池（免登录平台保底出真实价 + 已登录平台 + 缺登录态平台在回执标注待登录）；" +
+          "仅当用户明确限定「只在某几家比」或外卖/演出票务时才传（外卖/闪购→meituan，演出→damai/maoyan）。",
+      },
+      maxPrice: { type: "number", description: "prices：价格上限（CNY），过滤超预算商品。" },
+      sort: {
+        type: "string",
+        enum: ["default", "price_asc", "price_desc", "sales"],
+        description: "prices / order_search：排序方式，默认 price_asc（价格升序）。",
+      },
+      limit: {
+        type: "integer",
+        description:
+          "prices 每平台条数（默认 5，最大 10）；research 资料条数（默认 8，最大 12）；order_list 返回条数（默认 10，最大 50）。",
+      },
+      topic: {
+        type: "string",
+        description: "research 必填：调研主题，写具体（如「平安 e 生保 vs 好医保 长期医疗 保费 对比」）。",
+      },
+      platform: {
+        type: "string",
+        enum: SHOPPING_PLATFORM_ENUM,
+        description:
+          `平台 id（watch_add / order_search / order_place / order_track / order_cancel 必填；order_list 可选过滤）。${shoppingPlatformGlossary()}。`,
+      },
+      targetPrice: { type: "number", description: "watch_add 必填：降价目标（CNY），当前价 ≤ 目标价时提醒。" },
+      watchId: { type: "string", description: "watch_remove：要移除的监控 id 或监控关键词。" },
+      filters: {
+        type: "object",
+        properties: {
+          maxPrice: { type: "number", description: "order_search：价格上限（CNY）。" },
+          sort: { type: "string", enum: ["default", "price_asc", "price_desc", "sales"], description: "order_search：排序方式。" },
+          limit: { type: "integer", description: "order_search：返回条数上限，默认 5，最大 10。" },
+        },
+        description: "order_search：过滤与排序（可选）。",
+      },
+      item: {
+        type: "string",
+        description:
+          "order_place 必填：商品描述或商品详情页 URL（URL 直接打开该商品页；描述则先按关键词找第一个匹配商品）。",
+      },
+      quantity: { type: "integer", description: "order_place：购买数量，默认 1，上限 99。" },
+      confirm: {
+        type: "boolean",
+        description:
+          "order_place / order_cancel：false 或缺省=阶段一（走到结算页/生成取消 token，返回摘要+token）；true=阶段二（带 confirmationToken 真实提交）。",
+      },
+      confirmationToken: {
+        type: "string",
+        description: "order_place / order_cancel 阶段一返回的确认 token，仅在 confirm=true 时必填。",
+      },
+      orderId: {
+        type: "string",
+        description:
+          "order_track：订单号（可选，不传返回最近订单）；order_cancel：要取消的订单号（必填）；pay_submit / pay_check：本地单号 so_*（pay_check 也支持平台单号）。",
+      },
+      includeFinished: { type: "boolean", description: "order_list：是否包含已完成/已取消/已失败终态订单，默认 true。" },
     },
   },
 ];

@@ -551,6 +551,18 @@ export class TurnLedgerStore {
     return rows.map(rowToTurn);
   }
 
+  /** 按时间升序取该 actor 的原始轮次（读模型派生「第一次」里程碑用；不写回）。 */
+  listTurns(actorId: string, limit = 5000): MemoryTurnRecord[] {
+    if (!actorId) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM hm_turns WHERE actor_id = ?
+         ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(actorId, Math.max(1, Math.min(limit, 20000))) as TurnRow[];
+    return rows.map(rowToTurn);
+  }
+
   /** 按 turn id 精确关闭（避免固化快照之后新写入的轮次被误标已处理）。 */
   markConsolidatedByTurnIds(actorId: string, turnIds: string[]): number {
     if (turnIds.length === 0) return 0;

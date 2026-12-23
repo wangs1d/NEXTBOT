@@ -38,6 +38,14 @@ class DeviceAlbumCache {
   AssetPathEntity? _path;
   Future<AssetPathEntity?>? _pathFuture;
 
+  /// 图库（资料库「图库」/ 相册页）：图片 + 视频共用一份枚举。
+  /// 与 [_path] 分开缓存——「+」附件面板只收图片，不能把视频混进去。
+  AssetPathEntity? _galleryPath;
+  Future<AssetPathEntity?>? _galleryPathFuture;
+  final List<AssetEntity> _galleryAssets = <AssetEntity>[];
+  bool _galleryAllLoaded = false;
+  Future<List<AssetEntity>>? _galleryAllFuture;
+
   /// 已预热首页的首图 id，用来跳过重复预热。
   String? _preloadedHeadId;
   Future<void>? _preloadFuture;
@@ -65,10 +73,10 @@ class DeviceAlbumCache {
   /// 调用方负责给出「去设置」引导，不再各自重复写 requestPermissionExtend。
   Future<bool> ensureAccess() async {
     try {
-      if (await path() != null) return true;
+      if (await path() != null || await galleryPath() != null) return true;
       final PermissionState state = await PhotoManager.requestPermissionExtend();
       if (!state.hasAccess && !state.isAuth) return false;
-      return await path() != null;
+      return await path() != null || await galleryPath() != null;
     } catch (_) {
       return false;
     }
@@ -93,6 +101,118 @@ class DeviceAlbumCache {
     } catch (_) {
       return null;
     }
+  }
+
+  /// 图库（图片 + 视频）的「所有」相册；权限被拒时返回 null。
+  Future<AssetPathEntity?> galleryPath() {
+    final AssetPathEntity? cached = _galleryPath;
+    if (cached != null) return Future<AssetPathEntity?>.value(cached);
+    final Future<AssetPathEntity?>? running = _galleryPathFuture;
+    if (running != null) return running;
+    final Future<AssetPathEntity?> future = _resolveGalleryPath();
+    _galleryPathFuture = future;
+    return future.whenComplete(() => _galleryPathFuture = null);
+  }
+
+  Future<AssetPathEntity?> _resolveGalleryPath() async {
+    try {
+      final PermissionState permission =
+          await PhotoManager.requestPermissionExtend();
+      if (!permission.hasAccess) return null;
+      final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
+        type: RequestType.common,
+        onlyAll: true,
+        filterOption: FilterOptionGroup(
+          orders: const <OrderOption>[
+            OrderOption(type: OrderOptionType.createDate),
+          ],
+        ),
+      );
+      if (paths.isEmpty) return null;
+      return _galleryPath = paths.first;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 图库是否已经把全部资源枚举完（分类总览用）。
+  bool get galleryAllLoaded => _galleryAllLoaded;
+
+  /// 全量枚举图库（图片 + 视频）元数据，按拍摄时间倒序。
+  ///
+  /// 只取 AssetEntity 列表，不预热缩略图——分类总览先算数量与封面，
+  /// 进入具体分类后再按可见格子取缩略图，避免一次把上千张图灌进平台通道。
+  Future<List<AssetEntity>> galleryAll({bool force = false}) {
+    if (!force && _galleryAllLoaded) {
+      return Future<List<AssetEntity>>.value(
+        List<AssetEntity>.unmodifiable(_galleryAssets),
+      );
+    }
+    if (force) {
+      _galleryAllLoaded = false;
+      _galleryAssets.clear();
+      _galleryAllFuture = null;
+    }
+    final Future<List<AssetEntity>>? running = _galleryAllFuture;
+    if (running != null) return running;
+    final Future<List<AssetEntity>> future = _loadGalleryAll();
+    _galleryAllFuture = future;
+    return future.whenComplete(() {
+      if (identical(_galleryAllFuture, future)) _galleryAllFuture = null;
+    });
+  }
+
+  Future<List<AssetEntity>> _loadGalleryAll() async {
+    final AssetPathEntity? path = await galleryPath();
+    if (path == null) return const <AssetEntity>[];
+    const int chunk = 200;
+    int total = 0;
+    try {
+      total = await path.assetCountAsync;
+    } catch (_) {
+      total = 0;
+    }
+    final List<AssetEntity> out = <AssetEntity>[];
+    int start = 0;
+    while (true) {
+      final List<AssetEntity> page = await path.getAssetListRange(
+        start: start,
+        end: start + chunk,
+      );
+      if (page.isEmpty) break;
+      out.addAll(page);
+      start += page.length;
+      if (page.length < chunk) break;
+      if (total > 0 && out.length >= total) break;
+      // 上限保护：异常平台返回值不能让循环无限跑。
+      if (start > 200000) break;
+    }
+    _galleryAssets
+      ..clear()
+      ..addAll(out);
+    _galleryAllLoaded = true;
+    return List<AssetEntity>.unmodifiable(out);
+  }
+
+  /// 图库区间读取（分页 / 相册页用）：全量已加载时直接切片，否则向系统要区间。
+  Future<List<AssetEntity>> galleryRange(int start, int end) async {
+    if (end <= start) return const <AssetEntity>[];
+    if (_galleryAllLoaded) {
+      if (start >= _galleryAssets.length) return const <AssetEntity>[];
+      final int stop =
+          end > _galleryAssets.length ? _galleryAssets.length : end;
+      return _galleryAssets.sublist(start, stop);
+    }
+    final AssetPathEntity? path = await galleryPath();
+    if (path == null) return const <AssetEntity>[];
+    final List<AssetEntity> page =
+        await path.getAssetListRange(start: start, end: end);
+    if (start == 0) {
+      _galleryAssets
+        ..clear()
+        ..addAll(page);
+    }
+    return page;
   }
 
   /// 按拍摄时间倒序取 [start, end) 区间的资源。
@@ -246,12 +366,16 @@ class DeviceAlbumCache {
   /// 删除后资源下标整体前移，旧区间缓存必须作废。
   void invalidateAssets() {
     _assets.clear();
+    _galleryAssets.clear();
+    _galleryAllLoaded = false;
+    _galleryAllFuture = null;
     _preloadedHeadId = null;
   }
 
   /// 删除单张后只摘掉它，保留其余已缓存区间，翻页下标继续对齐。
   void removeAsset(String assetId) {
     _assets.removeWhere((AssetEntity asset) => asset.id == assetId);
+    _galleryAssets.removeWhere((AssetEntity asset) => asset.id == assetId);
   }
 
   void forget(String assetId) {

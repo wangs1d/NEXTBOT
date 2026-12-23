@@ -68,6 +68,23 @@ export function reviewGuideOf(tier: FrequencyTier): string {
 }
 
 /**
+ * 档位 → 主动闲聊口径（通道 B · AgentChatService 用）。
+ * 与评审口径同一份五档、同一个「档位即门槛」语义，只是措辞换成聊天的分寸：
+ * 评审口径里的 idea / silent 是简报处置项，闲聊输出没有这两个选项，不能照搬。
+ */
+export const CHAT_TIER_GUIDE: Record<FrequencyTier, string> = {
+  quiet: "用户把主动频率设为「安静」：默认别开口；只有真的惦记他、确实值得说一句时才说，其余保持沉默。",
+  reserved: "用户把主动频率设为「克制」：大多数时候保持沉默，真想说什么时挑一句最值得说的。",
+  normal: "用户把主动频率设为「标准」：有真的想说的就自然说一句；没有就沉默，不硬找话。",
+  chatty: "用户把主动频率设为「主动」：不用等非说不可，有念头、有想接着聊的就可以随口搭一句。",
+  clingy: "用户把主动频率设为「黏人」：想聊就聊，随口搭话、分享自己的念头都可以；但仍不要没话找话、不要重复。",
+};
+
+export function chatGuideOf(tier: FrequencyTier): string {
+  return CHAT_TIER_GUIDE[tier] ?? CHAT_TIER_GUIDE.normal;
+}
+
+/**
  * 用户自己点名要的触达（闹钟/日程/行程/临会）与 critical：
  * 不受每日总量上限约束，也不参与「同一时段合并」的等待。
  */

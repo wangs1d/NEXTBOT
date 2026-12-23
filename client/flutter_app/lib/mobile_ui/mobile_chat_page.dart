@@ -1,5 +1,6 @@
 import "dart:async";
 import "dart:io";
+import "dart:math" as math;
 
 import "package:flutter/gestures.dart" show EagerGestureRecognizer;
 import "package:flutter/material.dart";
@@ -17,6 +18,7 @@ import "../core/services/side_chat_api.dart";
 import "../core/services/voice_playback_queue.dart";
 import "../core/theme/app_typography.dart";
 import "../core/utils/agent_result_parser.dart";
+import "../core/utils/server_history_sync.dart";
 import "../core/vision/pick_gallery_vision.dart";
 import "../core/vision/vision_user_limits.dart";
 import "../core/vision/vision_wire_frame.dart";
@@ -215,6 +217,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
         setState(() => _canSend = now);
       }
     });
+    // 上滑加载更早的历史（2026-12-21，对齐主流 IM）：反向列表里更早的消息在
+    // 滚动正方向尽头（extentAfter 趋近 0），提前一屏预取下一页，滚到底不空等。
+    _scroll.addListener(_maybeLoadOlderHistory);
     // 资料库空态示例指令 / 全屏看图「改图」的外部预填（2026-12-20）：
     // 控制器上的两个一次性信号 → 写进输入框 / 待发图片，并立刻清空信号。
     _controller.composerPrefill.addListener(_applyComposerPrefill);
@@ -277,6 +282,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     _controller.composerAttachments.removeListener(_applyComposerAttachments);
     _input.dispose();
     _composerFocus.dispose();
+    _scroll.removeListener(_maybeLoadOlderHistory);
     _scroll.dispose();
     _voiceInput.dispose();
     _voicePartial.dispose();
@@ -484,6 +490,24 @@ class _MobileChatPageState extends State<MobileChatPage> {
         curve: Curves.easeOut,
       );
     });
+  }
+
+  /// 滚动到「更早一端」附近时预取上一页（2026-12-21，对齐主流 IM）。
+  ///
+  /// 反向列表（reverse: true）里更早的消息在滚动正方向尽头，对应
+  /// `extentAfter` 趋近 0；阈值内提前一页预取，用户滑到底时不会空等。
+  /// 服务端已经翻到头 / 正在加载 / 开场介绍（正向列表）时都不触发。
+  void _maybeLoadOlderHistory() {
+    if (!mounted || !_scroll.hasClients) return;
+    if (!_hasUserMessage) return;
+    if (!shouldLoadOlderHistory(
+      hasMoreOlder: _controller.hasMoreOlderHistory,
+      loading: _controller.isLoadingOlderHistory,
+      extentAfter: _scroll.position.extentAfter,
+    )) {
+      return;
+    }
+    unawaited(_controller.loadOlderHistory());
   }
 
   /// 点输入框右侧「+」：就地展开/收起附件面板（拍照/相册/本地文件/打电话
@@ -1011,6 +1035,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
     final bool typing = openingOnly && _controller.isIntroTyping;
     final int flowOffset = showPlanFlow ? 1 : 0;
     final int messageCount = _controller.messages.length;
+    // 上滑加载更早：在「更早一端」（反向列表末尾）挂一个细加载条，
+    // 让翻页有可见反馈；不加载时不占位（不改变现有布局）。
+    final bool loadingOlder = _controller.isLoadingOlderHistory;
     // 长按/拖拽选中消息文字复制（与桌面端 SelectionArea 行为对齐）
     // reverse:true 底部锚定（2026-10-13）：index 0 = 最新消息（列表底部）,
     // 旧消息向视觉顶部延伸;offset 0 恒锚最新,重进不再需要滚位计算。
@@ -1022,7 +1049,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
           reverse: !openingOnly,
           padding: EdgeInsets.fromLTRB(MobileTheme.messageSidePadding,
               openingOnly ? 24 : 6, MobileTheme.messageSidePadding, 8),
-          itemCount: messageCount + flowOffset + (typing ? 1 : 0),
+          itemCount:
+              messageCount + flowOffset + (typing ? 1 : 0) + (loadingOlder ? 1 : 0),
           // 按消息 id 复用 Element（2026-11-11 闪卡根治）：reverse 列表下每追加
           // 一条消息（用户气泡 / turn_started 空占位），所有已有消息的 index 都
           // 后移一格；无 key 时 Sliver 按位置匹配，相邻消息 widget 结构不同就整
@@ -1062,6 +1090,21 @@ class _MobileChatPageState extends State<MobileChatPage> {
             final int viewIndex = index - flowOffset;
             if (typing && viewIndex == messageCount) {
               return _buildTypingBubble(p);
+            }
+            // 更早一端的加载条（2026-12-21）：反向列表里 index 最大 = 视觉最上。
+            if (loadingOlder &&
+                !openingOnly &&
+                viewIndex == messageCount + (typing ? 1 : 0)) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 10),
+                child: Center(
+                  child: SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                ),
+              );
             }
             // 正向列表（开场介绍）index 即消息顺序；reverse 列表 index 0 是最新。
             final ChatMessage m = _controller.messages[
@@ -1103,9 +1146,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
   Widget _buildMessageItemCore(
       BuildContext context, ChatMessage m, MobilePalette p) {
     final bool isUser = m.role == "user";
-    if (m.streaming && m.text.isEmpty) {
+    if (m.streaming &&
+        m.text.isEmpty &&
+        (m.pendingStructuredCards?.isEmpty ?? true)) {
       // 处理状态由输入框上方的状态条承载（对齐桌面端：占位不进消息流），
       // 这里只留空位，避免多出一个空气泡。
+      // 例外：工具一返回就推来的结构化卡（pendingStructuredCards）已挂上时
+      // 必须照常渲染——气泡外独立卡先弹出来，正文随后再到。
       return const SizedBox.shrink();
     }
     // 语音条（agent.voice.message）：微信式可重播气泡，点击播放/暂停。
@@ -2468,6 +2515,12 @@ List<AgentResultData> _standaloneCardsOf(ChatMessage m) {
       add(AgentResultData.fromJson(Map<String, dynamic>.from(cardJson)));
     }
   }
+  // 流式推来的结构化卡（工具一返回就弹，chat.media_ready 的 type:"card" 项）：
+  // 实时按气泡外独立卡渲染，done 定稿后由信封块接管（本字段同时被清空）。
+  for (final Map<String, dynamic> c
+      in m.pendingStructuredCards ?? const <Map<String, dynamic>>[]) {
+    add(AgentResultData.fromJson(c));
+  }
   // 正文标记解析（多卡全量，2026-11-12 丢卡根修）：塌缩轮/历史回填消息的
   // 卡写在 finalText 里，parseBlocks 按原位全部展开。此前用 parse() 单卡
   // 通道——一条消息含多个卡块时只保一张（优先 travel_itinerary，其余静默
@@ -2873,45 +2926,53 @@ class _ComposerCameraPainter extends CustomPainter {
     final double cx = w / 2;
 
     // 2026-12-21 用户两次反馈：①旧画法凸起只占 0.24~0.55w（中点 0.395w，
-    // 比机身轴心左偏 0.1w），看着「歪头」；②凸起两侧是两条斜直线，显得
-    // 「直上直下」、没有圆角。现在机身与凸起同轴（纵向 0.14h~0.86h 中心
-    // 正好 0.5h），且凸起两侧全部走圆角：与机身交接处一个小圆角（切向由
-    // 水平转竖直），再用三次贝塞尔收到顶边（切向由竖直转水平）——整条
-    // 轮廓没有直斜边，两侧都是圆角过渡。
-    final Rect body = Rect.fromLTRB(w * 0.05, h * 0.30, w * 0.95, h * 0.86);
+    // 比机身轴心左偏 0.1w），看着「歪头」；②凸起两侧是斜直线、几乎上下
+    // 垂直，显得「直上直下」、没有圆角。现在凸起与机身同轴（纵向
+    // 0.16h~0.84h，中心正好 0.5h），两侧改成「外撇 + 上下两个圆角」的肩部：
+    // 与机身交接处切向由水平转向外撇，中段是外撇侧壁，到顶边再切回水平，
+    // 整条轮廓不再有直上直下的硬边。
+    final Rect body = Rect.fromLTRB(w * 0.05, h * 0.30, w * 0.95, h * 0.84);
     final double r = w * 0.15;
-    final double humpTop = h * 0.14;
-    final double humpBaseHalf = w * 0.19;
-    final double humpTopHalf = w * 0.08;
-    final double humpR = w * 0.06;
-    // 交接圆角的出口（凸起侧壁起点）与肩部两个控制长度。
-    final double humpIn = humpBaseHalf - humpR;
-    final double shoulderDy = (body.top - humpR) - humpTop;
-    final double shoulderDx = humpIn - humpTopHalf;
+    final double humpTop = h * 0.16;
+    final double humpBaseHalf = w * 0.205; // 交接外沿半宽
+    final double humpTopHalf = w * 0.105; // 顶边直段半宽
+    final double humpBaseR = w * 0.10; // 交接圆角
+    final double humpTopR = w * 0.10; // 顶角圆角
+
+    // 侧壁单位向量与外撇角：圆角切向长度 = r / tan(45° + φ/2)，
+    // φ 为侧壁与竖直的夹角，这样圆角正好和水平边、侧壁相切。
+    final double run = humpBaseHalf - humpTopHalf;
+    final double rise = body.top - humpTop;
+    final double side = math.sqrt(run * run + rise * rise);
+    final double ux = run / side;
+    final double uy = -rise / side;
+    final double tangentK =
+        1 / math.tan(math.pi / 4 + math.atan(run / rise) / 2);
+    final double baseTangent = humpBaseR * tangentK;
+    final double topTangent = humpTopR * tangentK;
 
     // 机身与凸起画成一条闭合轮廓：凸起下方不会再多出一条横线。
     final Path shell = Path()
       ..moveTo(body.left + r, body.top)
-      // 左半：交接圆角 → 肩部曲线 → 顶边
-      ..lineTo(cx - humpBaseHalf, body.top)
-      ..quadraticBezierTo(cx - humpIn, body.top, cx - humpIn, body.top - humpR)
-      ..cubicTo(
-          cx - humpIn,
-          body.top - humpR - shoulderDy * 0.5,
-          cx - humpTopHalf - shoulderDx * 0.62,
-          humpTop,
-          cx - humpTopHalf,
-          humpTop)
-      ..lineTo(cx + humpTopHalf, humpTop)
-      // 右半：镜像的肩部曲线 → 交接圆角
-      ..cubicTo(
-          cx + humpTopHalf + shoulderDx * 0.62,
-          humpTop,
-          cx + humpIn,
-          body.top - humpR - shoulderDy * 0.5,
-          cx + humpIn,
-          body.top - humpR)
-      ..quadraticBezierTo(cx + humpIn, body.top, cx + humpBaseHalf, body.top)
+      // 左半：交接圆角 → 外撇侧壁 → 顶角圆角
+      ..lineTo(cx - humpBaseHalf - baseTangent, body.top)
+      ..quadraticBezierTo(
+          cx - humpBaseHalf,
+          body.top,
+          cx - humpBaseHalf + ux * baseTangent,
+          body.top + uy * baseTangent)
+      ..lineTo(
+          cx - humpTopHalf - ux * topTangent, humpTop - uy * topTangent)
+      ..quadraticBezierTo(cx - humpTopHalf, humpTop,
+          cx - humpTopHalf + topTangent, humpTop)
+      ..lineTo(cx + humpTopHalf - topTangent, humpTop)
+      // 右半：镜像的顶角圆角 → 外撇侧壁 → 交接圆角
+      ..quadraticBezierTo(cx + humpTopHalf, humpTop,
+          cx + humpTopHalf + ux * topTangent, humpTop - uy * topTangent)
+      ..lineTo(
+          cx + humpBaseHalf - ux * baseTangent, body.top + uy * baseTangent)
+      ..quadraticBezierTo(
+          cx + humpBaseHalf, body.top, cx + humpBaseHalf + baseTangent, body.top)
       ..lineTo(body.right - r, body.top)
       ..arcToPoint(Offset(body.right, body.top + r), radius: Radius.circular(r))
       ..lineTo(body.right, body.bottom - r)

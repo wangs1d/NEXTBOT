@@ -50,6 +50,7 @@ import { semanticFingerprint } from "../services/memory-record-utils.js";
 import {
   classifyMemorySourceRole,
   isAssistantVoiceQuery,
+  isRecallEligibleRole,
   normalizeMemorySourceRole,
   type MemorySourceRole,
 } from "../services/memory-source-role.js";
@@ -342,6 +343,9 @@ export class MemoryBridgeService {
       eventTime?: string;
       sourceRole?: MemorySourceRole;
       record?: MemoryRecord;
+      memoryTier?: "long_term" | "timeline";
+      hubReason?: string;
+      expiresAt?: string;
     },
     unified?: import("./unified-extractor.js").UnifiedExtraction,
   ): Promise<BridgeWriteResult> {
@@ -369,6 +373,9 @@ export class MemoryBridgeService {
     const provenance: Record<string, unknown> = {
       ...memoryRecordMetadata(record),
       ...(opts.sourceEventIds?.length ? { sourceEventIds: opts.sourceEventIds.join(",") } : {}),
+      ...(opts.memoryTier ? { memoryTier: opts.memoryTier } : {}),
+      ...(opts.hubReason ? { hubReason: opts.hubReason } : {}),
+      ...(opts.expiresAt ? { expiresAt: opts.expiresAt } : {}),
     };
     const baseMetadata = {
       highSignal: opts.highSignal, ...provenance,
@@ -494,8 +501,10 @@ export class MemoryBridgeService {
           candidates.filter(
             (candidate) =>
               allowAssistant ||
-              (normalizeMemorySourceRole(candidate.sourceRole) ??
-                classifyMemorySourceRole(candidate.content)) !== "assistant",
+              isRecallEligibleRole(
+                normalizeMemorySourceRole(candidate.sourceRole) ??
+                  classifyMemorySourceRole(candidate.content),
+              ),
           ),
         )
         .catch(() => [] as AgenticMemoryCandidate[]),
@@ -514,8 +523,10 @@ export class MemoryBridgeService {
           .filter(
             (candidate) =>
               allowAssistant ||
-              (normalizeMemorySourceRole(candidate.sourceRole) ??
-                classifyMemorySourceRole(candidate.content)) !== "assistant",
+              isRecallEligibleRole(
+                normalizeMemorySourceRole(candidate.sourceRole) ??
+                  classifyMemorySourceRole(candidate.content),
+              ),
           );
       } catch {
         ftsCandidates = [];
@@ -536,7 +547,9 @@ export class MemoryBridgeService {
     );
     const recalledNodeIds = allowAssistant
       ? graphRecall.recalledNodeIds
-      : graphRecall.recalledNodeIds.filter((nodeId) => nodeRoles.get(nodeId) !== "assistant");
+      : graphRecall.recalledNodeIds.filter((nodeId) =>
+          isRecallEligibleRole(nodeRoles.get(nodeId) ?? "unknown"),
+        );
 
     // 跨通道合并：先语义指纹精确匹配，再做包含关系匹配——
     // Mem0 infer 抽取的断言通常是认知图原文的子串（"用户喜欢在周末爬山" vs

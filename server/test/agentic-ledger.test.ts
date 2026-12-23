@@ -23,7 +23,7 @@ import {
 } from "../src/agentic-memory/ledger.js";
 import { AgenticMemoryIngestService } from "../src/agentic-memory/ingest.js";
 import { openAgenticSqlite } from "../src/agentic-memory/sqlite-store.js";
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 const LLM_ENV_KEYS = ["OPENAI_API_KEY", "OPENAI_BASE_URL"] as const;
 

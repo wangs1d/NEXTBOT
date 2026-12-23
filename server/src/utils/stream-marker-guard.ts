@@ -7,10 +7,16 @@
  * 这些标记在 assistant_done 的 finalText 里由前端确定性解析渲染，但流式阶段
  * delta 是原样推给用户打字机气泡的——标记/卡片 JSON 会以脏文本闪现在屏幕上。
  *
+ * 跨模型容错（2026-12-22）：内测模型全部 BYOK 接入，模型写法千奇百怪
+ * （全角括号/大小写/空格/连字符/markdown 包裹/<<< SPLIT >>> 变体）。每行裁决前
+ * 先把展示协议标记归一成规范形，卡片块/NEXT_UP/分泡 token 再无差别扣下；
+ * 行内卡片块（START…END 同行）整段丢弃，不只剥 token。
+ *
  * 本 guard 挂在 chunk 出口（sendAssistantChunk）：
  *   - 独占一行的标记：扣下不发（finalText 里权威存在，done 时统一渲染）；
  *   - 卡片 JSON 块：从 CARD_START 行进入丢弃态，直到 CARD_END 行，整块丢弃；
  *   - 行内嵌的完整标记 token：就地剥离，剩余文本照发；
+ *   - 分泡分隔符 <<<SPLIT>>>（含变体）绝不外泄；
  *   - 误伤保护：疑似半截标记的残段只扣留到断行/流结束，普通文本原样放行。
  *
  * 用法：
@@ -21,12 +27,18 @@
 
 import {
   partialRenderDeclarationTail,
+  stripRenderDeclarations,
   stripRenderDeclarationsInline,
 } from "./render-declaration.js";
+import { canonicalizeDisplayMarkers, couldBecomeProtocolTagTail, displayMarkerTokenGlobalRe, stripUnknownProtocolTags } from "./protocol-markers.js";
+import {
+  BUBBLE_SPLIT_LINE_RE,
+  BUBBLE_SPLIT_TOKEN_GLOBAL_RE,
+  couldBecomeBubbleSplitLine,
+} from "../agent/delivery-form.js";
 
-/** 完整标记 token（无论是否独占一行；形态声明由 render-declaration 统一剥离）。 */
-const MARKER_TOKEN_RE =
-  /\[(?:AGENT_RESULT_CARD_START|AGENT_RESULT_CARD_END|DATA_BRIEF_START|DATA_BRIEF_END|VIDEO_MEDIA_START|VIDEO_MEDIA_END|CONTENT_SUMMARY_V2_START|CONTENT_SUMMARY_V2_END|CHAT_MEDIA_START|CHAT_MEDIA_END|IMAGE_RESULT_START|IMAGE_RESULT_END|NEXT_UP_START|NEXT_UP_END)\]/g;
+/** 完整规范标记 token（无论是否独占一行；形态声明由 render-declaration 统一剥离）。 */
+const MARKER_TOKEN_RE = displayMarkerTokenGlobalRe();
 
 /** 独占一行的全大写方括号标记（半角/全角括号都算；防御未来新增的服务端标记类型） */
 const MARKER_LINE_RE = /^[ \t]*[\[【][A-Z0-9_ :\-]+[\]】][ \t]*$/;
@@ -35,7 +47,7 @@ const MARKER_LINE_RE = /^[ \t]*[\[【][A-Z0-9_ :\-]+[\]】][ \t]*$/;
  *  注意不含 NEXT_UP（只产 followups 字段，不改变正文渲染形态）与
  *  RENDER_HINT/RENDER_AS（文本形态声明，done 渲染与流式正文近似）。 */
 const STRUCTURAL_MARKER_TOKEN_RE =
-  /\[(?:AGENT_RESULT_CARD_(?:START|END)|DATA_BRIEF_(?:START|END)|VIDEO_MEDIA_(?:START|END)|CONTENT_SUMMARY_V2_(?:START|END)|CHAT_MEDIA_(?:START|END)|IMAGE_RESULT_(?:START|END))\]/;
+  /\[(?:AGENT_RESULT_CARD_(?:START|END)|AGENT_DIGEST_(?:START|END)|DATA_BRIEF_(?:START|END)|VIDEO_MEDIA_(?:START|END)|CONTENT_SUMMARY_V2_(?:START|END)|CHAT_MEDIA_(?:START|END)|IMAGE_RESULT_(?:START|END))\]/;
 
 /** 结构卡块：块内是 JSON，整块扣下不进流式正文 */
 const CARD_START_LINE = "[AGENT_RESULT_CARD_START]";
@@ -48,9 +60,9 @@ const NEXT_UP_END_RE = /[\[【][^\]】\n]*UP[^\]】\n]*END[^\]】\n]*[\]】]/i;
  *  （不含 UP）。只认全大写内容，避免误伤 [Weekend]/[append] 这类正文；排除
  *  结构化卡/媒体标记（AGENT_RESULT_CARD_END 等由各自的块剥离机制处理）。 */
 const BARE_END_RE =
-  /[【\[](?!AGENT_RESULT_CARD_|IMAGE_RESULT_|DATA_BRIEF_|VIDEO_MEDIA_|CHAT_MEDIA_|CONTENT_SUMMARY_V2_|RENDER_)[A-Z0-9_\- ]*END[A-Z0-9_\- ]*[】\]]/;
+  /[【\[](?!AGENT_RESULT_CARD_|AGENT_DIGEST_|IMAGE_RESULT_|DATA_BRIEF_|VIDEO_MEDIA_|CHAT_MEDIA_|CONTENT_SUMMARY_V2_|RENDER_)[A-Z0-9_\- ]*END[A-Z0-9_\- ]*[】\]]/;
 const BARE_END_GLOBAL_RE =
-  /[【\[](?!AGENT_RESULT_CARD_|IMAGE_RESULT_|DATA_BRIEF_|VIDEO_MEDIA_|CHAT_MEDIA_|CONTENT_SUMMARY_V2_|RENDER_)[A-Z0-9_\- ]*END[A-Z0-9_\- ]*[】\]]/g;
+  /[【\[](?!AGENT_RESULT_CARD_|AGENT_DIGEST_|IMAGE_RESULT_|DATA_BRIEF_|VIDEO_MEDIA_|CHAT_MEDIA_|CONTENT_SUMMARY_V2_|RENDER_)[A-Z0-9_\- ]*END[A-Z0-9_\- ]*[】\]]/g;
 const NEXT_UP_MARKER_TOKEN_RE =
   /[\[【][^\]】\n]*UP[^\]】\n]*(?:START|END)[^\]】\n]*[\]】]/gi;
 
@@ -58,27 +70,62 @@ const NEXT_UP_MARKER_TOKEN_RE =
  *  形态声明前缀统一由 partialRenderDeclarationTail 判定）。 */
 const MARKER_HEADS = [
   "[AGENT_RESULT_CARD_",
+  "[AGENT_DIGEST_",
   "[DATA_BRIEF_",
   "[VIDEO_MEDIA_",
   "[CONTENT_SUMMARY_V2_",
+  "[CONTENT_SUMMARY_",
   "[CHAT_MEDIA_",
   "[IMAGE_RESULT_",
   "[NEXT_UP_",
-  "[NEXTUP", "[NEXT ",
+  "[NEXTUP",
+  "[NEXT ",
   "[NOEXT", "【NEXT", "【NOEXT",
   "[AGENT_", "[DATA_", "[VIDEO_", "[CONTENT_", "[CHAT_", "[IMAGE_", "[NEXT_",
 ];
 
+/** 从 text[start] === "{" 找配对右括号（跳过字符串字面量）；无配对返回 -1。 */
+function scanBraceEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
 /** 尾部残段是否"可能正在变成标记"：只有最后一个 [ 尚未闭合、且前缀命中已知标记时才扣留。
  *  已闭合的完整标记 token（如 "[RENDER_HINT:brief] 后接正文"）交给 judgeLine 就地剥离，不扣留。 */
 function tailCouldBecomeMarker(text: string): boolean {
-  const idx = text.lastIndexOf("[");
+  const idx = Math.max(text.lastIndexOf("["), text.lastIndexOf("【"));
   if (idx === -1) return false;
   // 形态声明（含 [RENDER_HINT] 等待冒号/写歪变体）统一口径
   if (partialRenderDeclarationTail(text)) return true;
-  const tail = text.slice(idx);
-  if (tail.includes("]")) return false;
-  return MARKER_HEADS.some((h) => h.startsWith(tail) || tail.startsWith(h));
+  // 模型自造协议标签（[REMEDY] 等）：行首未闭合方括号残段先扣住，闭合后统一裁决
+  if (couldBecomeProtocolTagTail(text)) return true;
+  const tail = text.slice(idx).replace(/^【/, "[");
+  if (tail.includes("]") || tail.includes("】")) return false;
+  const upper = tail.toUpperCase();
+  return MARKER_HEADS.some((h) => h.startsWith(upper) || upper.startsWith(h));
 }
 
 export interface StreamMarkerGuard {
@@ -98,16 +145,136 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
   let inNextUpBlock = false; // 已见 NEXT_UP_START，丢弃直到 NEXT_UP_END（接续建议由 done 载荷承载）
   let sawStructured = false; // 流式期间见过结构化产出标记（done 将携带卡片/渲染块）
 
-  /** 裁决一行完整文本；返回 null 表示整行丢弃，否则返回可发文本（无换行符） */
-  const judgeLine = (line: string): string | null => {
-    if (inCardBlock) {
-      if (line.trim() === CARD_END_LINE) inCardBlock = false;
-      return null;
+  /* ── 裸卡片 JSON 流式过滤（跨模型兜底，2026-12-22） ──
+   * 有些模型不写 [AGENT_RESULT_CARD_START]/[END]，直接把卡片 JSON 吐进正文。
+   * 定稿 preClean 会把它升格成规范卡片块，但流式阶段如果不扣，JSON 会先在
+   * 气泡里刷一遍屏。这里按「对象顶层键属于卡片 schema」严格判定，命中整段
+   * 扣下（多行/跨 chunk 也扣），证伪原样放行。 */
+  const BARE_CARD_KEYS = [
+    "cardtype",
+    "title",
+    "items",
+    "avatar",
+    "avatarstyle",
+    "footer",
+    "actions",
+    "speak",
+    "cardid",
+  ];
+  let cardBuf = "";
+  const classifyCardStart = (probe: string): "hold" | "reject" => {
+    if (!probe) return "hold";
+    if (probe[0] !== '"') return "reject";
+    const close = probe.indexOf('"', 1);
+    if (close < 0) {
+      const partial = probe.slice(1);
+      if (!/^[A-Za-z_]*$/.test(partial)) return "reject";
+      return BARE_CARD_KEYS.some((k) => k.startsWith(partial.toLowerCase())) ? "hold" : "reject";
     }
-    if (line.trim() === CARD_START_LINE) {
-      inCardBlock = true;
+    const key = probe.slice(1, close).toLowerCase();
+    return BARE_CARD_KEYS.includes(key) ? "hold" : "reject";
+  };
+  const isBareCardObject = (obj: unknown): boolean => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    const rec = obj as Record<string, unknown>;
+    if (
+      typeof rec.cardType !== "string" ||
+      !rec.cardType.trim() ||
+      typeof rec.title !== "string" ||
+      !Array.isArray(rec.items) ||
+      rec.items.length === 0
+    ) {
+      return false;
+    }
+    return Object.keys(rec).every((k) => BARE_CARD_KEYS.includes(k.toLowerCase()));
+  };
+  const filterBareCard = (delta: string, final: boolean): string => {
+    cardBuf += delta;
+    let out = "";
+    while (cardBuf.length > 0) {
+      const start = cardBuf.indexOf("{");
+      if (start < 0) {
+        out += cardBuf;
+        cardBuf = "";
+        break;
+      }
+      if (start > 0) {
+        out += cardBuf.slice(0, start);
+        cardBuf = cardBuf.slice(start);
+        continue;
+      }
+      const probe = cardBuf.slice(1).trimStart();
+      if (classifyCardStart(probe) === "reject") {
+        out += "{";
+        cardBuf = cardBuf.slice(1);
+        continue;
+      }
+      const end = scanBraceEnd(cardBuf, 0);
+      if (end < 0) {
+        if (final) {
+          const p = probe.toLowerCase();
+          if (p.includes('"cardtype"') || p.includes('"items"')) {
+            cardBuf = ""; // 截断的疑似卡片 JSON：整段丢弃
+          } else {
+            out += cardBuf;
+            cardBuf = "";
+          }
+        }
+        break;
+      }
+      const candidate = cardBuf.slice(0, end);
+      let parsed: unknown;
+      let ok = true;
+      try {
+        parsed = JSON.parse(candidate);
+      } catch {
+        ok = false;
+      }
+      if (ok && isBareCardObject(parsed)) {
+        sawStructured = true;
+        cardBuf = cardBuf.slice(end); // 整块扣下（定稿会以卡片形态渲染）
+        continue;
+      }
+      out += candidate;
+      cardBuf = cardBuf.slice(end);
+    }
+    return out;
+  };
+
+  const cleanInline = (part: string): string =>
+    stripRenderDeclarationsInline(
+      part
+        .replace(MARKER_TOKEN_RE, "")
+        .replace(NEXT_UP_MARKER_TOKEN_RE, "")
+        .replace(BARE_END_GLOBAL_RE, "")
+        .replace(BUBBLE_SPLIT_TOKEN_GLOBAL_RE, ""),
+    );
+
+  /** 裁决一行完整文本；返回 null 表示整行丢弃，否则返回可发文本（无换行符） */
+  const judgeLine = (rawLine: string): string | null => {
+    // 跨模型变体归一（全角/小写/连字符）：只改协议 token，正文逐字不变
+    const line = canonicalizeDisplayMarkers(rawLine);
+    if (inCardBlock) {
+      const endIdx = line.indexOf(CARD_END_LINE);
+      if (endIdx === -1) return null;
+      inCardBlock = false;
+      return judgeLine(line.slice(endIdx + CARD_END_LINE.length));
+    }
+    // 卡片块：整行 START（常见）或行内 START…END（模型写歪成一行）
+    const cardStartIdx = line.indexOf(CARD_START_LINE);
+    if (cardStartIdx !== -1) {
       sawStructured = true;
-      return null;
+      const endIdx = line.indexOf(CARD_END_LINE, cardStartIdx + CARD_START_LINE.length);
+      if (endIdx !== -1) {
+        const merged =
+          cleanInline(line.slice(0, cardStartIdx)) +
+          cleanInline(line.slice(endIdx + CARD_END_LINE.length));
+        const trimmed = merged.trim();
+        return trimmed && !/^[`*_~\s]+$/.test(trimmed) ? merged : null;
+      }
+      inCardBlock = true;
+      const before = cleanInline(line.slice(0, cardStartIdx)).trim();
+      return before && !/^[`*_~\s]+$/.test(before) ? before : null;
     }
     // NEXT_UP 标记不再要求独占一行：模型实测会把 [NEXT_UP_START] 直接跟在正文
     // 句号后（违反「单独一行」协议），旧逻辑整行匹配不上 → 不进丢弃态，块内
@@ -124,13 +291,6 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
       endUp && endBare ? (endBare.index < endUp.index ? endBare : endUp) : (endUp ?? endBare);
     const startIdx = startMatch ? startMatch.index : -1;
     const endIdx = endMatch ? endMatch.index : -1;
-    const cleanInline = (part: string): string =>
-      stripRenderDeclarationsInline(
-        part
-          .replace(MARKER_TOKEN_RE, "")
-          .replace(NEXT_UP_MARKER_TOKEN_RE, "")
-          .replace(BARE_END_GLOBAL_RE, ""),
-      );
     if (inNextUpBlock) {
       if (endIdx === -1) return null;
       inNextUpBlock = false;
@@ -147,12 +307,14 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
       inNextUpBlock = true;
       return before.trim() ? before : null;
     }
-    const stripped = cleanInline(line);
+    const stripped = stripUnknownProtocolTags(cleanInline(line));
     if (stripped !== line) {
       if (STRUCTURAL_MARKER_TOKEN_RE.test(line)) sawStructured = true;
-      // 行内嵌标记被剥离：剩余纯空白则整行丢弃，否则发剩余文本
-      return stripped.trim() ? stripped : null;
+      // 行内嵌标记/未知协议标签被剥离：剩余纯空白/纯装饰整行丢弃，否则发剩余文本
+      const trimmed = stripped.trim();
+      return trimmed && !/^[`*_~\s]+$/.test(trimmed) ? stripped : null;
     }
+    if (BUBBLE_SPLIT_LINE_RE.test(line)) return null;
     if (MARKER_LINE_RE.test(line)) return null;
     return line;
   };
@@ -172,9 +334,14 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
       pending = "";
       return out;
     }
-    if (!isFinal && tailCouldBecomeMarker(rest)) {
-      // 残段可能是半截标记：整段扣留，等下一段 delta 补全后裁决
-      pending = rest;
+    if (tailCouldBecomeMarker(rest) || couldBecomeBubbleSplitLine(rest)) {
+      if (!isFinal) {
+        // 残段可能是半截标记/分隔符：整段扣留，等下一段 delta 补全后裁决
+        pending = rest;
+        return out;
+      }
+      // 流结束仍是半截标记/分隔符：宁可不发，也不能让协议残片透出
+      pending = "";
       return out;
     }
     const judged = judgeLine(rest);
@@ -186,22 +353,16 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
   return {
     feed(chunk: string): string {
       if (!chunk) return "";
-      return process(pending + chunk, false);
+      const filtered = filterBareCard(chunk, false);
+      return filtered ? process(pending + filtered, false) : "";
     },
     flush(): string {
-      if (inCardBlock) {
-        // 未闭合的卡片块：全部丢弃（残缺 JSON 不可透出）
-        pending = "";
-        inCardBlock = false;
-        return "";
-      }
-      inNextUpBlock = false; // 未闭合的接续建议块同样到流尾为止，内容不透出
-      if (!pending) return "";
-      const rest = pending;
+      const filtered = filterBareCard("", true);
+      const out = process(pending + filtered, true);
       pending = "";
-      if (tailCouldBecomeMarker(rest)) return ""; // 疑似半截标记，宁可不发
-      const judged = judgeLine(rest);
-      return judged ?? "";
+      inCardBlock = false; // 未闭合的卡片块：残缺 JSON 不可透出
+      inNextUpBlock = false; // 未闭合的接续建议块同样到流尾为止
+      return out;
     },
     get sawStructuredBlock(): boolean {
       return sawStructured;
@@ -213,14 +374,15 @@ export function createStreamMarkerGuard(): StreamMarkerGuard {
  * 出口纯文本化：把模型写进正文的全部展示协议内容剥成纯散文。
  * 轮面收口的兜底补漏（done seal 的「持有残段」计算）用它保证补漏文本
  * 永不携带标记/帧——与 createStreamMarkerGuard 同一册正则，不另立名单。
- * 覆盖：卡片块（含未闭合残块）、NEXT_UP 块、标记 token、独占行标记、
+ * 覆盖：卡片块（含未闭合残块）、NEXT_UP 块、分泡分隔符、标记 token、独占行标记、
  * RENDER 声明变体、裸 END token。
  */
 const CARD_BLOCK_STRIP_RE =
   /\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]/g;
 
 export function stripDisplayProtocol(text: string): string {
-  let out = text.replace(CARD_BLOCK_STRIP_RE, "");
+  let out = canonicalizeDisplayMarkers(text ?? "");
+  out = out.replace(CARD_BLOCK_STRIP_RE, "");
   // 未闭合的卡片残块：从 START 起整段丢弃（与 guard.flush 的丢弃语义一致）
   const startIdx = out.indexOf(CARD_START_LINE);
   if (startIdx !== -1) out = out.slice(0, startIdx);
@@ -232,15 +394,21 @@ export function stripDisplayProtocol(text: string): string {
     ),
     "",
   );
-  out = stripRenderDeclarationsInline(
-    out
-      .replace(MARKER_TOKEN_RE, "")
-      .replace(NEXT_UP_MARKER_TOKEN_RE, "")
-      .replace(BARE_END_GLOBAL_RE, ""),
-  );
+  out = out
+    .replace(MARKER_TOKEN_RE, "")
+    .replace(NEXT_UP_MARKER_TOKEN_RE, "")
+    .replace(BARE_END_GLOBAL_RE, "");
+  out = stripRenderDeclarations(out, ["HINT", "AS"]);
+  // 分泡分隔符：独占行整行删，行内 token 也剥掉
+  out = out
+    .split("\n")
+    .filter((line) => !BUBBLE_SPLIT_LINE_RE.test(line))
+    .join("\n")
+    .replace(BUBBLE_SPLIT_TOKEN_GLOBAL_RE, "");
   out = out
     .split("\n")
     .filter((line) => !MARKER_LINE_RE.test(line))
     .join("\n");
+  out = stripUnknownProtocolTags(out);
   return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }

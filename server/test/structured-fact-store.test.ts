@@ -34,7 +34,7 @@ import {
   parseJsonObject,
 } from "../src/agentic-memory/unified-extractor.js";
 import { AgenticMemoryIngestService } from "../src/agentic-memory/ingest.js";
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 async function withStore(fn: (store: StructuredFactStore) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "structured-facts-"));

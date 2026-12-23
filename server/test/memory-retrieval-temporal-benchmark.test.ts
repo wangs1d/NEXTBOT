@@ -43,7 +43,12 @@ interface Hit {
 }
 
 function fakeMemory(hits: Hit[]): { search: () => Promise<{ results: Hit[] }> } {
-  return { search: async () => ({ results: hits }) };
+  // 2026-12-23 角色白名单：测试候选模拟 Mem0 里正常的用户事实，需带 sourceRole=user
+  return {
+    search: async () => ({
+      results: hits.map((h) => ({ ...h, metadata: { sourceRole: "user", ...(h.metadata ?? {}) } })),
+    }),
+  };
 }
 
 /** 从召回输出里按出现顺序取出条目文本 */

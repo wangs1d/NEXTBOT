@@ -334,14 +334,18 @@ Agent 可以：
 
 ---
 
-## 记忆与压缩架构（OpenHuman 对齐）
+## 记忆与压缩架构
 
-### Mem0 记忆图（`server/src/agentic-memory/`）
+### 独立事实主库 + 自研语义索引（2026-12-23 起；Mem0 OSS 已下线）
 
-- **引擎**：Mem0 OSS（`mem0ai`），实体链接 + 语义/BM25 多信号融合检索
-- **写入**：对话归档、进化循环 observe、世界事件等经 `NarrativeMemoryFacade.ingest` → `memory.add(infer=true)`
-- **检索**：`memory.search` 按 actor 过滤 → 注入 system 的 `narrativeRecall`（文案块：「记忆图联想检索」）
-- **向量存储**：优先 Qdrant（`AGENT_QDRANT_URL` + `AGENT_AGENTIC_MEMORY_COLLECTION`）；无 Qdrant 时用本地 `MemoryVectorStore`
+- **唯一权威源**：`memory-primary`（`server/src/memory-primary/`，SQLite `memory-primary.db`），按 actor 严格隔离
+  - L0 `memory_source_events` 来源证据事件 → L1 `memory_facts` 事实（单值槽位 supersede、时态 valid_from/to、pinned、极性、墓碑）
+  - L2 `memory_episodes` 情景（短期流水 14 天 TTL + 重要事件 permanent）、L3 实体/关系投影
+  - 读侧投影：FTS5 `memory_fts` + `memory_vectors`（远端 `BAAI/bge-m3`，1024 维，outbox 异步补算）
+- **长期语义索引**：`server/src/agentic-memory/` 内置 `SqliteMemoryIndex`（`native-index.db`），仅作旧读路径兼容的读侧投影
+- **写入**：对话归档、进化循环 observe、世界事件等经 `NarrativeMemoryPort.ingest` / `writeDecided` → 统一抽取 → 主库 `recordFact`（证据必须是用户原话逐字子串）+ 长期索引/认知图；记忆中心导入/编辑/删除手动入口同步主库（`memory-primary/manual-sync.ts`）
+- **检索**：主库 `search` 三通道同量纲融合（精确寻址 + FTS BM25 + 向量余弦）+ `compileContext` 编译【当前状态】【计划中】【相关回忆】注入 system 的 `narrativeRecall`
+- **遗忘/维护**：`forget` 墓碑即时撤投影；`runMaintenance` 归档到期情景、物理清理 30 天前遗忘事实与到期 L0 事件；`/api/memory/lifecycle/run` 触发主库维护
 - **KV 慢变量**：`AgentMemorySyncService` 仍负责人格/价值观/能力/`memory_summary`；`AGENT_KV_SUMMARY_APPEND_MODE=minimal` 时世界事件不再重复写 KV 流水
 
 ### TokenJuice（`server/src/tokenjuice/`）
@@ -351,9 +355,9 @@ Agent 可以：
 
 ### 统一端口
 
-- `NarrativeMemoryFacade`（`narrative-memory-port.ts`）对外 `ingest` / `buildNarrativeRecall`；底层为 Mem0 记忆图
+- `NarrativeMemoryPort`（`narrative-memory-port.ts`）对外 `ingest` / `writeDecided` / `buildNarrativeRecall`；底层为主库 + 认知图 + 长期索引
 
 ---
 
-**最后更新：** 2026-05-21  
-**版本：** v2.2 - Mem0 记忆图 + TokenJuice
+**最后更新：** 2026-12-23  
+**版本：** v3.0 - memory-primary 事实主库 + 自研 SQLite 索引 + TokenJuice

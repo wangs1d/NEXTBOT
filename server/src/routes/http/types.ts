@@ -191,6 +191,8 @@ export type HttpRouteDeps = {
   subscriptionVisionExtract?: import("../../services/subscription-screenshot.js").SubscriptionVisionExtract | null;
   /** 跨源统一采集库（「动态」tab mail 要事区块数据源；未注入时区块为空） */
   sourceStore?: import("../../proactivity/source-store.js").SourceStore | null;
+  /** 想法建议（「动态」tab 顶部想法卡数据源；未注入时 ideas 区块为空） */
+  ideasService?: import("../../proactivity/ideas/ideas-service.js").IdeasService | null;
   /** 行为审计时间线（GET /agent/audit-timeline；可选，未注入时该端点 503） */
   auditTrailService?: import("../../proactivity/audit-timeline.js").AuditTrailService | null;
   /** 目标板（主页「盯着」小节数据源：track 类目标；未注入时该小节为空） */

@@ -1,0 +1,14 @@
+{
+  "ok": false,
+  "error": "所有平台均未返回「小米移动电源 20000mAh」的结果。可能登录态失效，请检查 Cookie 导入与授权",
+  "retryable": true,
+  "unavailablePlatforms": [
+    {
+      "platform": "suning",
+      "label": "苏宁易购",
+      "reason": "no_data",
+      "humanRequired": false
+    }
+  ],
+  "retryHint": "苏宁易购未取到结构化报价（无匹配或页面读取失败）。如用户坚持要这几家的价格，可改用通用多步浏览器操作自主打开其搜索页逐步提取（撞登录墙/验证码会自动推码交接），不要直接告知用户无法比价。"
+}

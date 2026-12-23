@@ -52,7 +52,7 @@ import { shouldUsePhasedAsyncConversation } from "../../agent/interim-ack.js";
 import { StreamSegmenter, type StreamSegmentEmitMeta } from "../../agent/stream-segmenter.js";
 import { BubbleTracker } from "../../agent/bubble-tracker.js";
 import { canonicalAssistantBubbleId } from "../../services/assistant-message-id.js";
-import { composeDoneBubbles } from "../../agent/delivery-form.js";
+import { composeDoneBubbles, stripBubbleSplitMarkers } from "../../agent/delivery-form.js";
 import { isVoiceDeliveryToolName } from "../../external-model/openai-compatible-tool-loop.js";
 import {
   UtteranceAssembler,
@@ -72,6 +72,7 @@ import { stripContentSummaryBlock, extractContentSummaryCard } from "../../servi
 import {
   buildToolCard,
   lookupToolCardBuilder,
+  toClientCardJson,
 } from "../../services/tool-card-registry.js";
 import {
   applyDeterministicCards,
@@ -595,6 +596,9 @@ export async function handleChatUserMessageEvent(
           Buffer.from(f.dataBase64, "base64"),
           msgActor,
           { turnId: data.messageId, source: photoSource, ...(userPhotoTitle ? { title: userPhotoTitle } : {}) },
+          // durable：用户照片落 data/user-images/（90 天），不被生成图的 7 天
+          // TTL 带走——换设备/重装超过 7 天后仍能拉回自己发过的照片。
+          { durable: true },
         );
         userImageUrls.push(url);
       }
@@ -1440,6 +1444,10 @@ async function processBatchedMessage(
   let executedTravelPlanAttempted = false;
   // 「边说边出图」已推送过的媒体地址集合：跨工具批去重，避免同一张图被推两次
   const sentEarlyMediaKeys = new Set<string>();
+  // 「工具一返回就弹结构化卡」已推送过的卡键（cardId|cardType）：工具结果一到
+  // 立即经 chat.media_ready 把结构化卡（type:"card"）推给客户端实时渲染，
+  // 不等 done 帧；done 由 applyDeterministicCards 走同一份回执重新建卡定稿。
+  const sentEarlyStructuredCardKeys = new Set<string>();
   // 「边说边出图」按组预算（2026-10-10）：与 done 阶段 trimMediaCardsByTopic 的
   // maxPerGroup=4 同规则、同分组键（groupTitle）跨批累计——保证最终 mediaCards
   // 恒为已早推内容的前缀（只增不换），根治「流式中一组照片、落定换成另一组」。
@@ -1680,6 +1688,43 @@ async function processBatchedMessage(
             toolName: effectiveTool,
             result: info.result as Record<string, unknown>,
           });
+          // 工具一返回就弹结构化卡（购物比价候选卡）：结果到手立即经
+          // chat.media_ready 推 type:"card" 的结构化卡，客户端实时按结果卡
+          // 渲染，不再等模型第二轮把 finalText + done 帧写完（省约 1.8s）。
+          // 不进 pushedMediaCards：done 帧由同一份回执经 applyDeterministicCards
+          // 重新建卡定稿（cardId 内容寻址，两端形态一致），避免双份卡。
+          if (
+            effectiveTool === "shopping.compare" ||
+            effectiveTool === "shopping.compare.prices"
+          ) {
+            try {
+              const payload = buildToolCard(
+                effectiveTool,
+                info.result as Record<string, unknown>,
+              );
+              const cardJson = payload ? toClientCardJson(payload) : null;
+              const cardKey = cardJson
+                ? `${String(cardJson.cardId ?? "")}|${String(cardJson.cardType ?? "")}`
+                : "";
+              if (cardJson && cardKey && !sentEarlyStructuredCardKeys.has(cardKey)) {
+                sentEarlyStructuredCardKeys.add(cardKey);
+                ctx.socket.send(
+                  JSON.stringify({
+                    type: ServerEventType.ChatMediaReady,
+                    payload: {
+                      sessionId: msgActor,
+                      messageId: bubbleTracker.outboundDoneMessageId,
+                      traceId: batched.originalMessageId,
+                      threadId,
+                      cards: [{ type: "card", ...cardJson }],
+                    },
+                  }),
+                );
+              }
+            } catch {
+              /* 流式推卡失败静默忽略：done 帧仍会正常带卡 */
+            }
+          }
         }
         // 捕获视频工具的真实结果，供 done 阶段附加 [RENDER_AS:video] 媒体标记
         // （video.grab=贴链接解析 / video.find=按内容找视频直接出可播流）
@@ -1776,7 +1821,7 @@ async function processBatchedMessage(
               messageId: info.messageId,
               traceId: batched.originalMessageId,
               threadId,
-              finalText: nextUp.text,
+              finalText: stripBubbleSplitMarkers(nextUp.text),
               toolCalls: [],
               source: info.source,
               ...(nextUp.followups.length > 0 ? { followups: nextUp.followups } : {}),
@@ -1960,6 +2005,11 @@ async function processBatchedMessage(
     }
 
     let finalText = reply.text.trim();
+    // 分泡协议 v2（2026-12-22）：<<<SPLIT>>> 是给流式切条用的协议标记，不是正文。
+    // 流式阶段由 StreamSegmenter 消费掉；定稿文本（done/信封/语音兜底/WAL/历史/
+    // 线程快照）用的是模型原文 reply.text，这里必须同口径剥掉，否则标记会随
+    // 定稿外泄，或让 composeDoneBubbles 误判「定稿≠已流文本」重复追加一泡。
+    finalText = stripBubbleSplitMarkers(finalText);
 
     // 错字归一化：模型偶发用单个「—」冒充量词「一」（deepseek 破折号习惯），
     // 发送前修掉（不动合法的「——」）。

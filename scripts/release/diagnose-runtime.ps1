@@ -78,8 +78,7 @@ $required = @(
   @{ P = 'runtime\config'; D = '默认配置清单' },
   @{ P = 'runtime\web'; D = '服务端静态页（行程地图 / 照片墙）' },
   @{ P = 'runtime\node_modules'; D = '根依赖' },
-  @{ P = 'runtime\dist\node_modules'; D = 'server 私有依赖（mem0ai / groq-sdk 等）' },
-  @{ P = 'runtime\models\bge-small-zh-v1.5'; D = '本地向量模型' }
+  @{ P = 'runtime\dist\node_modules'; D = 'server 私有依赖' }
 )
 foreach ($r in $required) {
   Verdict (Test-Path (Join-Path $Root $r.P)) $r.P $r.D

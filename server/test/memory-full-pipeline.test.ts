@@ -58,6 +58,8 @@ function makeMemoryItem(
     content,
     importance: "high",
     source: "chat",
+    // 2026-12-23 角色根治：用户事实写入必须带 sourceRole=user（召回白名单只放行 user/system）
+    metadata: { sourceRole: "user" },
     timestamp: new Date().toISOString(),
     ...opts,
   };

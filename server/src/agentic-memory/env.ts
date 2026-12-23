@@ -60,9 +60,8 @@ export function getAgenticMemoryEmbeddingDims(model: string): number {
   if (m.includes("text-embedding-3")) return 1536;
   if (m.includes("bge-m3")) return 1024;
   if (m.includes("bge-large")) return 1024;
-  if (m.includes("bge-small")) return 512;
   if (m.includes("m3e")) return 1024;
-  return 1536;
+  return 1024;
 }
 
 /**

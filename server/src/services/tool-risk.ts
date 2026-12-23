@@ -66,6 +66,37 @@ const COMPOSITE_ACTION_RISK: Record<string, Record<string, ToolRiskClass>> = {
     skip_occurrence: "write",
     reschedule_occurrence: "write",
   },
+  // 蓝牙复合工具（2026-12-22）：查询/发现类只读；控制、配对、串口收发、别名/预设写入按 write。
+  // unpair 会删除系统配对记录（可逆但需用户明确要求）→ 仍按 write，由模型按说明只在该场景调用。
+  bluetooth: {
+    scan: "read_only",
+    paired: "read_only",
+    info: "read_only",
+    read: "read_only",
+    aliases: "read_only",
+    presets: "read_only",
+    write: "write",
+    notify: "write",
+    pair: "write",
+    unpair: "write",
+    rfcomm: "write",
+    alias: "write",
+    forget: "write",
+    run: "write",
+  },
+  // 智能家居复合工具（2026-12-22，Home Assistant 适配层）：查连接/房间/设备/状态/场景只读；
+  // 配置连接（写本机配置文件）、控制设备、执行场景属写操作。
+  home: {
+    status: "read_only",
+    configure: "write",
+    link: "read_only",
+    areas: "read_only",
+    entities: "read_only",
+    state: "read_only",
+    control: "write",
+    scenes: "read_only",
+    run_scene: "write",
+  },
 };
 
 /**

@@ -15,7 +15,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { Memory } from "mem0ai/oss";
+import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 import { AgenticMemoryIngestService, type Mem0WriteEvent } from "../src/agentic-memory/ingest.js";
 import { extractUnified, type UnifiedLlmClient } from "../src/agentic-memory/unified-extractor.js";

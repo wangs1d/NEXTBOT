@@ -29,6 +29,7 @@ function makeItem(overrides: Partial<MemoryItem> = {}): MemoryItem {
     content: "测试记忆内容",
     importance: "high",
     source: "chat",
+    metadata: { sourceRole: "user" },
     timestamp: new Date().toISOString(),
     ...overrides,
   };
@@ -38,6 +39,7 @@ function makeRecallItem(overrides: Partial<MemoryRecallItem> = {}): MemoryRecall
   return {
     content: "测试召回条目内容，长度足够参与遗忘梯度计算",
     domain: "semantic",
+    sourceRole: "user",
     ...overrides,
   };
 };
@@ -55,7 +57,7 @@ test("留得住：写入走通长期链路，召回能取回原文（公共 API 
     ingest: async (_actorId, text) => {
       ingested.push(text);
     },
-    buildNarrativeRecall: async () => ingested.join("\n"),
+    buildNarrativeRecall: async () => `1. [narrative/fact] （用户说的）${ingested.join("\n")}（记于 2026-12-23）`,
     buildCrossContextRecall: async () => "",
     runSleepConsolidation: async () => [],
   } as never);

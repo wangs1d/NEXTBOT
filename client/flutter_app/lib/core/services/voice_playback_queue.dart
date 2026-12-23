@@ -5,6 +5,7 @@ import "package:flutter/foundation.dart"
 
 import "../db/local_history_store.dart";
 import "../models/chat_models.dart";
+import "../../features/chat/voice_local_playback.dart";
 import "tts_player.dart";
 
 /// 一条「可连播的语音消息」在播放队列里的快照。
@@ -203,7 +204,9 @@ class VoicePlaybackQueue {
     // playFromUrl 内部会 ++currentSeq；提前记下即将开始的代次，避免极短音频
     // 的完成回调早于 await 返回导致漏匹配。
     _expectedSeq = TtsPlayer.instance.currentSeq + 1;
-    final bool ok = await TtsPlayer.instance.playFromUrl(
+    // 本地归档优先（2026-12-21）：与单条气泡同一实现，连播也走本地文件，
+    // 离线/服务端文件异常时整段语音照样能顺序播完。
+    final bool ok = await playVoiceLocalFirst(
       item.mediaUrl,
       owner: ownerFor(item.messageId),
     );

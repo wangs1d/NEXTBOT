@@ -1,0 +1,114 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/><style>
+:root{
+  --bg:#0e1012; --panel:#15181b; --panel2:#1c2126; --line:#2a3037;
+  --text:#eceff2; --muted:#98a2ad; --green:#95ec69; --ink:#10240a;
+  --red:#ff9a9a; --amber:#ffd27a;
+}
+*{box-sizing:border-box}
+body{margin:0;padding:30px 26px 34px;background:var(--bg);color:var(--text);
+  font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",-apple-system,sans-serif;
+  -webkit-font-smoothing:antialiased}
+.wrap{width:1400px;margin:0 auto}
+.kicker{font-size:13px;color:var(--amber);letter-spacing:.4px;margin-bottom:6px;font-weight:600}
+h1{font-size:26px;margin:0 0 8px;letter-spacing:.2px}
+.sub{color:var(--muted);font-size:13.5px;margin-bottom:22px}
+.sub b{color:#cfd6dd}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.col{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 18px 16px;display:flex;flex-direction:column}
+.col.before{border-color:#4a3232}
+.col.after{border-color:#2e4a30}
+.col-head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.pill{font-size:12.5px;font-weight:700;padding:3px 11px;border-radius:999px;border:1px solid transparent}
+.pill.bad{background:rgba(255,154,154,.1);color:var(--red);border-color:rgba(255,154,154,.35)}
+.pill.good{background:rgba(149,236,105,.12);color:var(--green);border-color:rgba(149,236,105,.4)}
+.count{margin-left:auto;font-size:13px;font-weight:700;color:#cbd3dc}
+.col-note{font-size:12.5px;color:var(--muted);margin-bottom:12px;min-height:18px}
+.phone{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:16px 14px;flex:1}
+.chat{display:flex;flex-direction:column;gap:10px}
+.msg{display:flex;align-items:flex-start;gap:9px}
+.msg.user{justify-content:flex-end}
+.avatar{width:28px;height:28px;border-radius:50%;flex:0 0 28px;margin-top:2px;
+  background:radial-gradient(circle at 35% 30%,#fff,#cfd6dd 55%,#9aa3ad);box-shadow:0 0 10px rgba(255,255,255,.25)}
+.bubble{max-width:80%;background:var(--green);color:var(--ink);border-radius:4px 12px 12px 12px;
+  padding:9px 13px;font-size:14.5px;line-height:1.75;word-break:break-word}
+.bubble.user{background:#4d6f96;color:#f2f6fa;border-radius:12px 4px 12px 12px;max-width:78%;white-space:nowrap;flex:0 0 auto}
+.bubble .idx{display:inline-block;font-size:10.5px;font-weight:700;color:rgba(16,36,10,.55);
+  border:1px solid rgba(16,36,10,.25);border-radius:999px;padding:0 6px;margin-bottom:4px;margin-right:6px;vertical-align:1px}
+.photo{background:#f4efe2;border-radius:10px;padding:14px 14px 12px;margin-bottom:8px;color:#2b2b2b;
+  box-shadow:0 6px 18px rgba(0,0,0,.35);width:430px;max-width:100%;transform:rotate(-.6deg);align-self:flex-end}
+.note{font-family:"Segoe Print","Bradley Hand","Comic Sans MS",cursive;font-size:13.5px;line-height:1.6}
+.note-line{white-space:normal}
+.note-gap{height:6px}
+.note-sign{text-align:right;margin-top:2px}
+.points{margin:12px 2px 0;padding-left:18px;font-size:13px;line-height:1.85}
+.points.bad{color:#ffb3b3}
+.points.good{color:#b9f3a0}
+.points li{margin:1px 0}
+.foot{margin-top:16px;font-size:12px;color:var(--muted);line-height:1.7}
+
+    
+  </style></head><body><div class="wrap">
+  <div class="kicker">场景 ① · 本次事故复现</div>
+  <h1>拍图翻译：译文应当整段一个绿泡</h1>
+  <div class="sub">用户发来一张英文便签照片并说「<b>帮我翻译一下这张图</b>」　·　同一份译文正文，只改变「怎么分泡」</div>
+  <div class="grid">
+    
+  <div class="col before">
+    <div class="col-head">
+      <span class="pill bad">改前（当前线上）</span>
+      <span class="count">6 个绿泡</span>
+    </div>
+    <div class="col-note">模型声明 [RENDER_HINT:chat] → 换行逐条切 + 句号逐句切，不限泡数</div>
+    <div class="phone">
+      <div class="chat">
+        <div class="msg user">
+<div class="photo">
+  <div class="note">
+    <div class="note-line">To the team,</div>
+    <div class="note-gap"></div>
+    <div class="note-line">The weekly project meeting is moved to <b>10:00 a.m. tomorrow</b> in the 3F meeting room.</div>
+    <div class="note-gap"></div>
+    <div class="note-line">Please bring progress notes for your module — we'll go through them one by one. If you have a schedule conflict, reply to this message and I'll adjust.</div>
+    <div class="note-gap"></div>
+    <div class="note-line">Looking forward to seeing you all.</div>
+    <div class="note-line note-sign">— Xiaoyu</div>
+  </div>
+</div><div class="bubble user">帮我翻译一下这张图</div></div>
+        <div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 1</span>这是一张英文会议便签，译文如下：</div></div><div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 2</span>给团队：<br/>项目周会改到明天上午 10:00，在三楼会议室召开。</div></div><div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 3</span>请带上各自负责模块的进度说明，我们会逐项过一遍。</div></div><div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 4</span>如果时间上有冲突，请回复这条消息，我来调整。</div></div><div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 5</span>期待见到大家。</div></div><div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 6</span>—— 小雨</div></div>
+      </div>
+    </div>
+    <ul class="points bad">
+      <li>称呼、正文、落款全被切成一条条碎片</li><li>译文要一条条拼着读，上下文断掉</li><li>想复制整段译文得长按合并多次</li>
+    </ul>
+  </div>
+    
+  <div class="col after">
+    <div class="col-head">
+      <span class="pill good">改后（按此方案）</span>
+      <span class="count">1 个绿泡</span>
+    </div>
+    <div class="col-note">用户请求命中「翻译」→ 服务端硬锁整泡（无视模型声明）</div>
+    <div class="phone">
+      <div class="chat">
+        <div class="msg user">
+<div class="photo">
+  <div class="note">
+    <div class="note-line">To the team,</div>
+    <div class="note-gap"></div>
+    <div class="note-line">The weekly project meeting is moved to <b>10:00 a.m. tomorrow</b> in the 3F meeting room.</div>
+    <div class="note-gap"></div>
+    <div class="note-line">Please bring progress notes for your module — we'll go through them one by one. If you have a schedule conflict, reply to this message and I'll adjust.</div>
+    <div class="note-gap"></div>
+    <div class="note-line">Looking forward to seeing you all.</div>
+    <div class="note-line note-sign">— Xiaoyu</div>
+  </div>
+</div><div class="bubble user">帮我翻译一下这张图</div></div>
+        <div class="msg"><div class="avatar"></div><div class="bubble"><span class="idx">泡 1</span>这是一张英文会议便签，译文如下：<br/>给团队：<br/>项目周会改到明天上午 10:00，在三楼会议室召开。请带上各自负责模块的进度说明，我们会逐项过一遍。<br/>如果时间上有冲突，请回复这条消息，我来调整。<br/>期待见到大家。<br/>—— 小雨</div></div>
+      </div>
+    </div>
+    <ul class="points good">
+      <li>译文整段落在一个绿泡里，一次读完</li><li>长按即可整段复制 / 转发</li><li>原文照片在上、完整译文在下，观感干净</li>
+    </ul>
+  </div>
+  </div>
+  <div class="foot">改前由当前真实 <code>StreamSegmenter</code>（bubbleMode）按线上逻辑流式跑出；改后按方案规则模拟（整段交付意图硬锁 + chat 段一行一条 + structured 整段一泡）。</div></div></body></html>

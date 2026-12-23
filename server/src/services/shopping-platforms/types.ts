@@ -141,6 +141,13 @@ export interface ShoppingPlatformAdapter {
   supportsCheckout?: boolean;
 
   /**
+   * 是否进比价缺省平台池（默认 true）。anonymous 平台也会被 WAF 挡掉/改版变空壳，
+   * 此时置 false：保留适配器（用户点名时仍可尝试），但不放进缺省池拖慢/拖空整轮
+   * （2026-12-23 实测什么值得买 search.smzdm.com 返回 202 WAF 空白挑战页，已降级）。
+   */
+  defaultCompare?: boolean;
+
+  /**
    * 生成搜索 URL。
    * @param query 搜索关键词
    * @param filters 可选过滤条件（maxPrice/sort 可能无法在 URL 层面体现，由 extractProducts 二次过滤）

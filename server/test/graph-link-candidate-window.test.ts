@@ -52,7 +52,6 @@ function makeNode(id: string, keywords: string[], entityTags: string[], ageMs = 
 async function withGraph(fn: (graph: HumanLikeMemoryService) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "graph-window-"));
   const graph = new HumanLikeMemoryService(join(dir, "human-memory.json"));
-  process.env.AGENT_LOCAL_EMBEDDING_DISABLED = "1";
   try {
     await graph.load();
     await fn(graph);
