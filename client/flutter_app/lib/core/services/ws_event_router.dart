@@ -177,7 +177,6 @@ class WsEventRouter {
     "evening.digest": WsEventRoute.chatOnly,
     "agent.transfer_reminder": WsEventRoute.chatOnly,
     "identity_renamed": WsEventRoute.chatOnly,
-    "onboarding.name_choices": WsEventRoute.chatOnly,
 
     // ── 连接状态：两端各自维护自己的 UI / 重连策略，无一次性副作用 ──
     "ws_connected": WsEventRoute.both,

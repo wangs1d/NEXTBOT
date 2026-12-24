@@ -10,7 +10,8 @@
 //   node scripts/clean-workspace.mjs --apply --auto  每周 soft，每月头 7 天 deep
 //   node scripts/clean-workspace.mjs --json          机器可读（给定时任务汇报）
 //
-// 保留窗口：日志默认保留 7 天（--keep-days=N 可改），诊断快照按归档不删。
+// 保留窗口：日志默认保留 7 天（--keep-days=N 可改），诊断快照按归档不删；
+// 视频制作产物（videos/ 下的视频文件）按 TTL 到期直接删除（--video-ttl-days=N 可改）。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +29,7 @@ const value = (name, fallback) => {
 const APPLY = flag('apply');
 const JSON_OUT = flag('json');
 const KEEP_LOG_DAYS = Number(value('keep-days', '7'));
+const VIDEO_TTL_DAYS = Number(value('video-ttl-days', '7'));
 const requested = value('level', 'soft');
 const LEVEL = flag('auto')
   ? new Date().getDate() <= 7
@@ -59,6 +61,9 @@ const BUILD_CACHES = [
 /** 一次性临时产物。日志目录只按保留窗口裁剪，不整目录删。 */
 const SCRATCH_DIRS = ['.tmp-build'];
 const LOG_DIRS = ['logs'];
+/** 视频制作产物目录：视频文件按 TTL 到期直接删除（不入库，避免误推送与占盘）。 */
+const VIDEO_DIRS = ['videos'];
+const VIDEO_EXT_RE = /\.(?:mp4|mov|mkv|webm|avi)$/i;
 const TMP_GLOBS = [/^tmp-.*\.(png|jpg|jpeg|json)$/i];
 
 /** 根目录一次性诊断快照：归档到 scratch，不直接删（--purge 才删）。 */
@@ -177,6 +182,48 @@ const keepRecent = (rel, keepDays) => {
   walk(abs, 3);
 };
 
+const purgeStaleVideos = (rel, keepDays) => {
+  const abs = path.join(ROOT, rel);
+  if (!fs.existsSync(abs)) return;
+  const cutoff = Date.now() - keepDays * 86400_000;
+  const walk = (dir) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const p = path.join(dir, name);
+      let st;
+      try {
+        st = fs.lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(p);
+        continue;
+      }
+      if (!VIDEO_EXT_RE.test(name)) continue;
+      if (st.mtimeMs >= cutoff) continue;
+      const bytes = st.size;
+      const relPath = path.relative(ROOT, p).replace(/\\/g, '/');
+      if (APPLY) {
+        try {
+          fs.rmSync(p, { force: true });
+          record('deleted', relPath, bytes, `older than ${keepDays}d (video TTL)`);
+        } catch (e) {
+          record('failed', relPath, bytes, e.code || e.message);
+        }
+      } else {
+        record('would-delete', relPath, bytes, `older than ${keepDays}d (video TTL)`);
+      }
+    }
+  };
+  walk(abs);
+};
+
 const archiveDiagnostics = () => {
   const month = new Date().toISOString().slice(0, 7);
   const destRel = `scratch/diagnostics-archive/${month}`;
@@ -233,6 +280,8 @@ archiveDiagnostics();
 
 for (const rel of LOG_DIRS) keepRecent(rel, KEEP_LOG_DAYS);
 
+for (const rel of VIDEO_DIRS) purgeStaleVideos(rel, VIDEO_TTL_DAYS);
+
 if (LEVEL === 'deep') {
   for (const rel of BUILD_CACHES) {
     const abs = path.join(ROOT, rel);
@@ -266,6 +315,7 @@ if (JSON_OUT) {
         level: LEVEL,
         apply: APPLY,
         keepLogDays: KEEP_LOG_DAYS,
+        videoTtlDays: VIDEO_TTL_DAYS,
         freedBytes: freed,
         pendingBytes: pending,
         archivedBytes: archived,

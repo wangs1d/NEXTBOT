@@ -160,4 +160,7 @@ sphere-overlay-py/load_overlay_test.py
 
 # APK 构建产物不入库（2026-12-14 补）：单文件超 GitHub 100MB 限制，曾污染提交历史导致推送被拒
 *.apk
+# 视频成品不入库（2026-12-25 补）：成片 mp4 体积大且与代码无关，曾再次混入提交；本地按 TTL 自动清理
+*.mp4
+/videos/
 
