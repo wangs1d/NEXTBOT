@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // 顺嘴搭车队列（P1，2026-10-01）：low 级主动意图不再即时推送，
 // 挂起等用户下一轮对话，以受控方式织进回复末尾（括号旁注形态，P2 定稿）。
 //
@@ -97,7 +98,7 @@ export class TurnAsideQueue {
   private readonly nowFn: () => number;
   /** medium 条目过期升级回调（装配层接 hub 重投正常通道） */
   private onExpire: ((item: TurnAsideItem) => void) | null = null;
-  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private sweepTimer: (() => void) | null = null;
 
   constructor(opts?: { nowFn?: () => number }) {
     this.nowFn = opts?.nowFn ?? Date.now;
@@ -192,7 +193,7 @@ export class TurnAsideQueue {
 
   /** 停机/测试：停掉过期扫描定时器 */
   stop(): void {
-    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer?.();
     this.sweepTimer = null;
   }
 
@@ -209,13 +210,21 @@ export class TurnAsideQueue {
   /** 首次入队后启动过期扫描（medium 升级不能依赖用户恰好触发 take） */
   private ensureSweep(): void {
     if (this.sweepTimer) return;
-    this.sweepTimer = setInterval(() => {
-      try {
-        this.prune();
-      } catch (err) {
-        console.log(`[TurnAsideQueue] 过期扫描失败（忽略）: ${err}`);
-      }
-    }, ASIDE_SWEEP_MS);
-    if (typeof this.sweepTimer.unref === "function") this.sweepTimer.unref();
+    this.sweepTimer = backgroundRuntime.schedule({
+      name: `proactivity-turn-aside:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "proactivity",
+      criticality: "normal",
+      intervalMs: ASIDE_SWEEP_MS,
+      firstDelayMs: ASIDE_SWEEP_MS,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: () => {
+        try {
+          this.prune();
+        } catch (err) {
+          console.log(`[TurnAsideQueue] 过期扫描失败（忽略）: ${err}`);
+        }
+      },
+    });
   }
 }

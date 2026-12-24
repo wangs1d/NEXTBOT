@@ -109,6 +109,8 @@ export interface ProactivityHubDeps {
    * 整理进状态板——决策层不翻聊天原文，只看板上的会话层。
    */
   onConversationTurn?: (actorId: string, text: string) => void;
+  /** 用户原话入口 Hook（完整原文、同步、不阻塞）：供后台事件入箱（如重要日子 Outbox）使用。 */
+  onUserMessage?: (actorId: string, text: string) => void;
   /** 测试注入：自定义频控器（默认 new FrequencyGovernor()） */
   frequencyGovernor?: FrequencyGovernor;
   /**
@@ -365,6 +367,12 @@ export class ProactivityHub {
     ring.push(text);
     if (ring.length > this.RECENT_USER_TEXTS_LIMIT) ring.splice(0, ring.length - this.RECENT_USER_TEXTS_LIMIT);
     this.recentUserTexts.set(actorId, ring);
+    // 用户消息入口 Hook：完整原文同步交给装配层（只做关键词快筛 + 持久化入箱，不阻塞）
+    try {
+      this.deps.onUserMessage?.(actorId, text);
+    } catch {
+      /* Hook 失败不影响对话链路 */
+    }
     // 会话层入板：程序截断整理，供映射规则/诊断读取（不喂任何 LLM）
     try {
       this.deps.onConversationTurn?.(actorId, text.slice(0, 120));

@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 /**
  * GoalNightlyJob —— 目标夜间日批（L3）的调度与开口（2026-10-19）。
  *
@@ -20,8 +21,7 @@ import type { ExternalChatProvider } from "../external-model/types.js";
 
 /** 每晚执行时刻（本地时，默认 3 点） */
 const DEFAULT_HOUR_OF_DAY = 3;
-/** 轮询步长：每 10 分钟看一眼到点没有 */
-const TICK_MS = 10 * 60_000;
+/** 到点判定：由 BackgroundRuntime dailyAt 触发，不再做 10 分钟轮询空转 */
 
 export type GoalNightlyProposal = {
   actorId: string;
@@ -87,7 +87,7 @@ export class GoalNightlyJob {
   private readonly hourOfDay: number;
   private readonly env: Record<string, string | undefined>;
   private readonly log: (message: string) => void;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private lastDayKey = "";
   private running = false;
   private lastReport: GoalNightlyRunReport | null = null;
@@ -115,6 +115,16 @@ export class GoalNightlyJob {
     this.lastDayKey = key;
     void this.runOnce(`夜间日批 ${key}`);
     return true;
+  }
+
+  /** BackgroundRuntime 定点触发入口：等待本轮跑完，成功/失败才会被统一运行时真实计数。 */
+  async runScheduled(): Promise<GoalNightlyRunReport | null> {
+    const now = this.nowFn();
+    if (new Date(now).getHours() !== this.hourOfDay) return null;
+    const key = dayKeyOf(now);
+    if (key === this.lastDayKey) return this.lastReport;
+    this.lastDayKey = key;
+    return this.runOnce(`夜间日批 ${key}`);
   }
 
   /** 跑一轮：逐 actor 内省 → 需要开口的转提案 */
@@ -167,14 +177,22 @@ export class GoalNightlyJob {
       this.log("已按 GOAL_NIGHTLY=0 关闭");
       return;
     }
-    this.timer = setInterval(() => this.maybeRun(), TICK_MS);
-    if (typeof this.timer.unref === "function") this.timer.unref();
-    this.log(`已启动：每晚 ${this.hourOfDay}:00 内省在办目标`);
+    const hh = String(this.hourOfDay).padStart(2, "0");
+    this.timer = backgroundRuntime.schedule({
+      name: "proactivity-goal-nightly",
+      owner: "proactivity",
+      criticality: "normal",
+      dailyAt: `${hh}:00`,
+      skipWhenBusy: true,
+      timeoutMs: 10 * 60_000,
+      run: async () => { await this.runScheduled(); },
+    });
+    this.log(`已启动：每晚 ${this.hourOfDay}:00 内省在办目标（dailyAt 定点，不再 10 分钟空转）`);
   }
 
   stop(): void {
     if (!this.timer) return;
-    clearInterval(this.timer);
+    this.timer();
     this.timer = null;
   }
 

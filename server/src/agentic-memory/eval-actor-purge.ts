@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 /**
  * 评测/测试 actor 数据的识别与 TTL 自动清除（2026-12-02，用户决策）。
  *
@@ -432,7 +433,7 @@ export async function purgeEvalActors(opts: {
 
 /* ───────────────────── 服务端常驻扫描 ───────────────────── */
 
-let sweepTimer: ReturnType<typeof setInterval> | null = null;
+let sweepTimer: (() => void) | null = null;
 let sweepDb: SqliteDatabase | null = null;
 
 /**
@@ -449,14 +450,22 @@ export function startEvalActorTtlSweeper(opts: {
   const intervalMs = evalTtlSweepIntervalMs();
   if (process.env.AGENT_EVAL_TTL_SWEEP_MIN === "0") return;
   sweepDb = opts.openDb();
-  sweepTimer = setInterval(() => {
-    void purgeExpiredEvalActors({
-      db: sweepDb,
-      dataDir: opts.dataDir,
-      kv: opts.kv ?? null,
-      humanMemory: opts.humanMemory ?? null,
-    })
-      .then((summary) => {
+  sweepTimer = backgroundRuntime.schedule({
+    name: "eval-actor-ttl-sweep",
+    owner: "memory",
+    criticality: "low",
+    intervalMs,
+    firstDelayMs: intervalMs,
+    skipWhenBusy: true,
+    timeoutMs: 120_000,
+    run: async () => {
+      try {
+        const summary = await purgeExpiredEvalActors({
+          db: sweepDb,
+          dataDir: opts.dataDir,
+          kv: opts.kv ?? null,
+          humanMemory: opts.humanMemory ?? null,
+        });
         if (
           summary.dbActors > 0 || summary.humanActors > 0 || summary.kvSessions > 0 || summary.userFactFiles > 0 ||
           summary.profileDirs > 0 || summary.walLines > 0 || summary.journalEntries > 0
@@ -468,16 +477,17 @@ export function startEvalActorTtlSweeper(opts: {
               (summary.errors.length ? ` errors=[${summary.errors.join("; ")}]` : ""),
           );
         }
-      })
-      .catch((err) => console.warn("[eval-ttl] 扫描失败（忽略）:", err instanceof Error ? err.message : err));
-  }, intervalMs);
-  sweepTimer.unref?.();
+      } catch (err) {
+        console.warn("[eval-ttl] 扫描失败（忽略）:", err instanceof Error ? err.message : err);
+      }
+    },
+  });
   console.log(`[eval-ttl] 测试数据 TTL 扫描已启动（间隔 ${Math.round(intervalMs / 60_000)}min，TTL ${Math.round(evalActorTtlMs() / 60_000)}min）`);
 }
 
 export function stopEvalActorTtlSweeper(): void {
   if (sweepTimer) {
-    clearInterval(sweepTimer);
+    sweepTimer();
     sweepTimer = null;
   }
   try {

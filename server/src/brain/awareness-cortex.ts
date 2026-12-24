@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // Agent Brain Center —— 觉察皮层（AwarenessCortex）
 //
 // 职责：基于 LifeSignalHub / MoodInference / AnticipationEngine
@@ -204,7 +205,7 @@ export class AwarenessCortex {
   private persistDir: string | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   /** 周期刷新定时器：无信号时段（睡眠中）也能推进状态机 */
-  private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private refreshTimer: (() => void) | null = null;
   static readonly REFRESH_INTERVAL_MS = 10 * 60_000;
   private static readonly PERSIST_DEBOUNCE_MS = 30_000;
 
@@ -436,11 +437,16 @@ export class AwarenessCortex {
     }
     // 周期刷新：无信号时段（夜间睡眠中桌面零信号）状态机也能推进——
     // 否则 sleeping 永远进不去，睡眠窗口样本永远零积累（rhythm 断供根因①）
-    this.refreshTimer = setInterval(
-      () => this.refreshTrackedActors(),
-      AwarenessCortex.REFRESH_INTERVAL_MS,
-    );
-    if (typeof this.refreshTimer.unref === "function") this.refreshTimer.unref();
+    this.refreshTimer = backgroundRuntime.schedule({
+      name: "awareness-cortex-refresh",
+      owner: "brain",
+      criticality: "normal",
+      intervalMs: AwarenessCortex.REFRESH_INTERVAL_MS,
+      firstDelayMs: AwarenessCortex.REFRESH_INTERVAL_MS,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: () => this.refreshTrackedActors(),
+    });
     this.started = true;
     console.log("[AwarenessCortex] 启动完成");
   }
@@ -459,7 +465,7 @@ export class AwarenessCortex {
       this.bodyBusUnsubscribe = null;
     }
     if (this.refreshTimer) {
-      clearInterval(this.refreshTimer);
+      this.refreshTimer();
       this.refreshTimer = null;
     }
     // 停机前把睡眠样本落盘（进行中的 sleeping 会话起点也带上，重启后接续计时）

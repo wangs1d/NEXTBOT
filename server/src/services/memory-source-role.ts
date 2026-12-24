@@ -97,8 +97,11 @@ export function classifySourceChannelRole(source: string | undefined): MemorySou
   // user——未标角色的 chat 写入很可能是助手/整合/回显文本，冒认用户事实会污染长期层；
   // 带子通道的 chat:<turn/xxx> 视为用户通道，chat:assistant/tool/system 除外）
   if (/^(user|conversation:timeline|short_term)/.test(s)) return "user";
-  if (/^chat:/.test(s) && !/^chat:(?:assistant|tool|system|mixed|unknown)/.test(s)) return "user";
-  if (/^(tool)/.test(s)) return "tool";
+  // 只有明确归属用户发言的 chat 子通道才兜底 user；普通 chat:memory / chat 等未标角色通道
+  // 可能混入助手建议或转述文本，统一 unknown（只进带 TTL 的 timeline，不进用户 L1 事实）。
+  if (/^chat:(?:user|user_message|turn|turn_archive|archive|fast_path)\b/.test(s)) return "user";
+  if (/^chat:(?:assistant|assistant_reply|agent)\b/.test(s) || s === "assistant" || s.startsWith("assistant:")) return "assistant";
+  if (/^chat:(?:tool|tool_result|tool_call)\b/.test(s) || /^(tool)/.test(s)) return "tool";
   if (
     /^(system|evolution|dream|write_association|association|knowledge_promotion|nightly|schema|memory:)/.test(
       s,

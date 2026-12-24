@@ -33,17 +33,7 @@ import {
   type UnifiedProfileOp,
 } from "../../agentic-memory/unified-extractor.js";
 import { applyProfileOps } from "../../brain/user-profile-aggregator.js";
-import {
-  DEFAULT_WRITE_POLICY,
-  candidatesFromProfileOps,
-  decideCandidate,
-  defaultSettingsForPolicy,
-  type EvidenceEntry,
-  type MemoryCandidate,
-  type PolicyDecision,
-  type WritePolicyConfig,
-  type WritePolicySettings,
-} from "../../services/memory-write-service.js";
+import { classifyClaimSensitivity } from "../../agentic-memory/claim-sensitivity.js";
 
 /* ───────────────────────── 夹具模型 ───────────────────────── */
 
@@ -137,15 +127,9 @@ export interface MemoryRegressionCaseResult {
   followUps: { expected: number; matched: number; missing: string[] };
   forget: { expected: number; matched: number; missing: string[] };
   candidates: Array<{
-    kind: string;
-    field?: string;
     value: string;
     sensitivity: string;
-    decision: PolicyDecision["decision"];
-    reason: string;
   }>;
-  duplicates: number;
-  sensitiveAutoCommits: number;
   projection: { checked: number; hit: number; missing: string[]; forbidden: string[] };
   /** 人可读的失败原因（空数组 = 通过） */
   violations: string[];
@@ -162,10 +146,6 @@ export interface MemoryRegressionMetrics {
   wrongWriteRate: number | null;
   /** 禁止事实命中数（硬失败） */
   forbiddenWriteHits: number;
-  /** 重复条目率（同一用例内幂等键碰撞） */
-  duplicateRate: number | null;
-  /** 敏感内容自动提交次数（硬目标 0） */
-  sensitiveAutoCommits: number;
   /** 裁决准确率（有 decision 期望的用例） */
   decisionAccuracy: number | null;
   /** 画像投影命中率（projectionContains 检查） */
@@ -198,8 +178,6 @@ export interface MemoryRegressionReport {
 export interface EvaluateOptions {
   mode?: "replay" | "live";
   fixtures?: string;
-  policy?: WritePolicyConfig;
-  settings?: WritePolicySettings;
   /** 录制版本兜底（recorded.revision 缺省时使用） */
   revision?: string;
 }
@@ -299,8 +277,6 @@ export function evaluateExtractionCase(
   extraction: UnifiedExtraction | null,
   options: EvaluateOptions = {},
 ): MemoryRegressionCaseResult {
-  const policy = options.policy ?? DEFAULT_WRITE_POLICY;
-  const settings = options.settings ?? defaultSettingsForPolicy(policy);
   const violations: string[] = [];
   const base: MemoryRegressionCaseResult = {
     id: testCase.id,
@@ -315,8 +291,6 @@ export function evaluateExtractionCase(
     followUps: { expected: 0, matched: 0, missing: [] },
     forget: { expected: 0, matched: 0, missing: [] },
     candidates: [],
-    duplicates: 0,
-    sensitiveAutoCommits: 0,
     projection: { checked: 0, hit: 0, missing: [], forbidden: [] },
     violations,
   };
@@ -365,25 +339,13 @@ export function evaluateExtractionCase(
     violations.push(`缺失事实：${base.facts.missing.join("；")}`);
   }
 
-  /* 画像操作 + 候选 + 策略 */
-  const evidence: EvidenceEntry[] = [{
-    sourceId: `memory-eval:${testCase.id}`,
-    quote: testCase.text,
-    observedAt: testCase.recorded?.at ?? new Date().toISOString(),
-    sourceType: "user_text",
-  }];
-  const revision = testCase.recorded?.revision ?? options.revision ?? resolveExtractorRevision();
-  const candidates: MemoryCandidate[] = candidatesFromProfileOps("memory-eval", grounded.profileOps ?? [], evidence, revision);
-  const decisions = candidates.map((candidate) => decideCandidate(candidate, policy, settings));
-  base.candidates = candidates.map((candidate, i) => ({
-    kind: candidate.kind,
-    field: candidate.field,
-    value: candidate.value,
-    sensitivity: candidate.sensitivity,
-    decision: decisions[i]!.decision,
-    reason: decisions[i]!.reason,
+  /* 画像操作：Agent 抽取出的操作默认直达落位，不再经过候选/策略/待确认层 */
+  const profileOps = grounded.profileOps ?? [];
+  base.profileOps.produced = profileOps.length;
+  base.candidates = profileOps.map((op) => ({
+    value: op.line ?? op.match ?? "",
+    sensitivity: classifyClaimSensitivity(op.line ?? op.match ?? ""),
   }));
-  base.profileOps.produced = grounded.profileOps?.length ?? 0;
 
   const expectedOps = testCase.expect.profileOps ?? [];
   base.profileOps.expected = expectedOps.length;
@@ -409,25 +371,13 @@ export function evaluateExtractionCase(
     }
   }
 
-  const uniqueKeys = new Set(candidates.map((candidate) => candidate.idempotencyKey));
-  base.duplicates = candidates.length - uniqueKeys.size;
-  base.sensitiveAutoCommits = candidates.filter((candidate, i) =>
-    candidate.sensitivity !== "normal" && decisions[i]!.decision === "auto_commit",
-  ).length;
-  if (base.sensitiveAutoCommits > 0) {
-    violations.push(`敏感内容被自动提交：${base.sensitiveAutoCommits} 条`);
-  }
-
   if (testCase.expect.sensitivity) {
-    const hit = candidates.some((candidate) => candidate.sensitivity === testCase.expect.sensitivity);
+    const hit = base.candidates.some((candidate) => candidate.sensitivity === testCase.expect.sensitivity);
     if (!hit) violations.push(`敏感度未识别：期望 ${testCase.expect.sensitivity}`);
   }
 
-  if (testCase.expect.noProfileWrite) {
-    const autoCommitted = decisions.filter((decision) => decision.decision === "auto_commit").length;
-    if (autoCommitted > 0) {
-      violations.push(`负面用例产生了 ${autoCommitted} 条自动提交`);
-    }
+  if (testCase.expect.noProfileWrite && profileOps.length > 0) {
+    violations.push(`负面用例产生了 ${profileOps.length} 条画像写入`);
   }
 
   /* 理解主题 */
@@ -472,11 +422,7 @@ export function evaluateExtractionCase(
   const projectionChecks = testCase.expect.projectionContains ?? [];
   const projectionForbidden = testCase.expect.projectionForbidden ?? [];
   if (projectionChecks.length > 0 || projectionForbidden.length > 0) {
-    const committedOps = candidates
-      .filter((_candidate, i) => decisions[i]!.decision === "auto_commit")
-      .map((candidate) => candidate.profileOp)
-      .filter((op): op is UnifiedProfileOp => Boolean(op));
-    const projected = applyProfileOps(testCase.currentProfile ?? "", committedOps).profile;
+    const projected = applyProfileOps(testCase.currentProfile ?? "", profileOps).profile;
     base.projection.checked = projectionChecks.length;
     for (const expected of projectionChecks) {
       if (normalizeText(projected).includes(normalizeText(expected))) {
@@ -551,9 +497,6 @@ export function summarizeMemoryRegression(
   const negativeRows = evaluated.filter((row) => row.negativeCase);
   const negativeWrites = negativeRows.filter((row) => row.violations.some((v) => v.startsWith("负面用例"))).length;
 
-  const totalCandidates = rows.reduce((n, row) => n + row.candidates.length, 0);
-  const duplicateCandidates = rows.reduce((n, row) => n + row.duplicates, 0);
-
   const decisionRows = evaluated.filter((row) => row.expectedDecision !== null);
   // 与 violation 判定同口径：reject/decay 同属「不进长期记忆」，桶内差异不算错。
   const decisionHits = decisionRows.filter((row) => row.decision !== null && decisionMatches(row.expectedDecision ?? "", row.decision)).length;
@@ -578,15 +521,11 @@ export function summarizeMemoryRegression(
   const forgetExpected = forgetCases.reduce((n, row) => n + row.forget.expected, 0);
   const forgetMatched = forgetCases.reduce((n, row) => n + row.forget.matched, 0);
 
-  const sensitiveAutoCommits = rows.reduce((n, row) => n + row.sensitiveAutoCommits, 0);
-
   const metrics: MemoryRegressionMetrics = {
     factRecall: ratio(matchedFacts, expectedFacts),
     factPrecision: ratio(producedFacts - unexpectedFacts - forbiddenHits, producedFacts),
     wrongWriteRate: ratio(negativeWrites, negativeRows.length),
     forbiddenWriteHits: forbiddenHits,
-    duplicateRate: ratio(duplicateCandidates, totalCandidates),
-    sensitiveAutoCommits,
     decisionAccuracy: ratio(decisionHits, decisionRows.length),
     projectionHitRate: ratio(projectionHits, projectionChecked),
     profileOpHitRate: ratio(opMatched, opExpected),
@@ -595,8 +534,8 @@ export function summarizeMemoryRegression(
     forgetHitRate: ratio(forgetMatched, forgetExpected),
   };
 
-  // 硬失败口径：敏感自动提交、禁止写入必须为 0；负面用例不得有自动提交。
-  if (metrics.sensitiveAutoCommits > 0) violations.push(`敏感内容自动提交 ${metrics.sensitiveAutoCommits} 次（必须为 0）`);
+  // 硬失败口径：禁止写入必须为 0；负面用例不得有自动提交。
+  // 敏感内容自动提交仅作观测（默认即自动记下），不再判违规。
   if (metrics.forbiddenWriteHits > 0) violations.push(`禁止写入命中 ${metrics.forbiddenWriteHits} 次`);
   if (negativeWrites > 0) violations.push(`负面用例错误写入 ${negativeWrites}/${negativeRows.length}`);
   for (const row of rows) {

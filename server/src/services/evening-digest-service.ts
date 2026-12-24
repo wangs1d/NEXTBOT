@@ -25,6 +25,7 @@
  */
 
 import type { ScheduleTaskService } from "./schedule-task-service.js";
+import { advanceStagesOfPlan } from "./reminder-plan.js";
 import type { DdlItem } from "./ddl-radar-service.js";
 import { detectSevereWeatherAlerts } from "./weather-service.js";
 import type { WeatherService } from "./weather-service.js";
@@ -42,7 +43,7 @@ export interface EveningDigestScheduleItem {
   time?: string;
   /**
    * 该事项的预告段时刻（2026-10-13 口径：需要提前提醒的信息都进 prompt）。
-   * 来源 = 任务 preReminders 的唤醒/出发段（night_before 是今晚的睡前备忘
+   * 来源 = 任务 reminderPlan 的 advance 段（night_before 是今晚的睡前备忘
    * 本身，不重复进明日数据），预渲染成「7:20 叫你起床」式短句供 agent 消化。
    * 2026-10-26 用户拍板：advanceNotes 只进文案 prompt，不再上卡片
    * （卡上行程 = 时刻 + 简短标题两列，预告信息由 narration 承担）。
@@ -539,7 +540,7 @@ export class EveningDigestService {
           // 原封搬进卡片——顶部 narration 已承担活人描述。
           const title = clipItemTitle(t.shortTitle || t.title || "日程安排");
           // 预告段 → 绝对时刻短句（唤醒/出发段；night_before 排除）
-          const advanceNotes = (t.preReminders ?? [])
+          const advanceNotes = advanceStagesOfPlan(t.reminderPlan)
             .filter(
               (p) =>
                 p.stage !== "night_before" &&

@@ -118,17 +118,16 @@ test("GPS presence never establishes that a move plan happened", () => {
   } finally { db.close(); }
 });
 
-test("pending hypotheses cannot replace valid notes; separate scopes coexist and reviews are actor-scoped", () => {
+test("understanding notes are written directly; separate scopes coexist", () => {
   const db = new Database(":memory:");
   try {
     const store = new UserUnderstandingStore(db);
     for (const scope of ["邮件", "闲聊"]) store.applyUnderstanding({ actorId: "u", topic: "语气", note: `${scope}偏好`, kind: "preference", metadata: { ...metadata(scope), scope } });
-    const pending = store.applyUnderstanding({ actorId: "u", topic: "语气", note: "总是喜欢正式", kind: "other", metadata: { ...metadata("guess"), verification: "needs_review" } })!.note;
     assert.equal(store.getActiveUnderstandings("u").length, 2);
-    assert.equal(store.reviewPending("other", pending.id, "confirm", metadata("manual")), false);
-    assert.equal(store.reviewPending("u", pending.id, "reject", metadata("manual")), true);
-    assert.equal(store.getPendingUnderstandings("u").length, 0);
-    assert.equal(store.getActiveUnderstandings("u").length, 2);
+    // 新架构无待确认：needs_review 也直接生效，不再挂起等待审阅
+    const added = store.applyUnderstanding({ actorId: "u", topic: "语气", note: "总是喜欢正式", kind: "other", metadata: { ...metadata("guess"), verification: "needs_review" } })!.note;
+    assert.equal(store.getActiveUnderstandings("u").some((note) => note.id === added.id), true);
+    assert.equal(store.getActiveUnderstandings("u").length, 3);
   } finally { db.close(); }
 });
 

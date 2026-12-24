@@ -19,7 +19,7 @@ process.env.NEXTBOT_DATA_DIR = ROOT;
 const SOUL_DOC = join(ROOT, "SOUL.md");
 process.env.AGENT_SOUL_PATH = SOUL_DOC;
 
-const { buildPersonaPrompt, maybeRunSoulReflection, updateSoulDocLine } = await import(
+const { buildPersonaPrompt, maybeRunSoulReflection, readSoulDocForUi, updateSoulDocLine } = await import(
   "../src/agent/soul-store.js"
 );
 
@@ -62,13 +62,16 @@ test("buildPersonaPrompt：名字自我认知行排最前（覆盖冻结层里�
   assert.ok(body.startsWith("你现在的名字是「小来包」。"), prompt);
 });
 
-test("buildPersonaPrompt：用户起的名字替换正文 {{AGENT_NAME}}，未起名回落产品名", () => {
-  writeSoulDoc("# SOUL\n\n我是 {{AGENT_NAME}}。\n");
+test("buildPersonaPrompt：用户起的名字替换正文 {{AGENT_NAME}}，未起名时占位句不显示", () => {
+  writeSoulDoc("# SOUL\n\n我是 {{AGENT_NAME}}。\n\n你不是聊天机器人。\n");
   const named = buildPersonaPrompt({ actorId: ACTOR, selfName: "小来包" });
   assert.ok(named.includes("我是 小来包。"), named);
   assert.equal(named.includes("{{AGENT_NAME}}"), false, "占位符不得漏进 prompt");
   const unnamed = buildPersonaPrompt({ actorId: ACTOR });
-  assert.ok(unnamed.includes("我是 NEXTBOT。"), unnamed);
+  assert.equal(unnamed.includes("{{AGENT_NAME}}"), false, "没名字时占位符不得漏进 prompt");
+  assert.equal(unnamed.includes("我是 "), false, "没名字时占位句直接不显示");
+  assert.equal(unnamed.includes("NEXTBOT"), false, "不得回落产品名");
+  assert.ok(unnamed.includes("你不是聊天机器人。"), unnamed);
 });
 
 test("buildPersonaPrompt：演化层条目在标点处截成一句，残句整条丢掉", () => {
@@ -106,7 +109,9 @@ test("未设 AGENT_SOUL_PATH 时回落仓库 agent/SOUL.md（开发态与随包�
   try {
     const prompt = buildPersonaPrompt({ actorId: ACTOR });
     assert.ok(prompt.startsWith("【人格】"));
-    assert.ok(prompt.includes("你是 NEXTBOT"), `冻结层应来自仓库 SOUL.md：${prompt.slice(0, 80)}`);
+    assert.ok(prompt.includes("你不是聊天机器人"), `冻结层应来自仓库 SOUL.md：${prompt.slice(0, 80)}`);
+    assert.equal(prompt.includes("{{AGENT_NAME}}"), false, "未起名时占位符不得漏进 prompt");
+    assert.equal(prompt.includes("你是 NEXTBOT"), false, "未起名时不得回落产品名");
     assert.ok(prompt.includes("能内涵，能话里有话"));
   } finally {
     process.env.AGENT_SOUL_PATH = SOUL_DOC;
@@ -142,6 +147,24 @@ test("冻结层 SOUL.md 也按账号隔离：改 A 的句子不落进 B，模板
   assert.equal(bText.includes("A 账号专属的一句。"), false, "B 不得读到 A 改写后的人格");
   assert.ok(bText.includes("有什么说什么。"), "B 仍读随包模板");
   assert.ok(readFileSync(SOUL_DOC, "utf8").includes("有什么说什么。"), "模板本身不得被账号改写");
+});
+
+test("readSoulDocForUi：前端人设隐藏样子(few-shot)，系统提示词仍保留", () => {
+  writeSoulDoc(
+    "# SOUL\n\n我是 {{AGENT_NAME}}。\n\n## 说话\n\n像打字。\n\n## 分寸\n\n正事认真。\n\n## 样子\n\n对方：在吗\n我：在\n",
+  );
+  writeDisposition("# 处事层\n\n- 默契度: 正常\n");
+  const ui = readSoulDocForUi("ui-view@example.com");
+  assert.ok(ui);
+  assert.equal(ui.sections.some((s) => s.heading === "样子"), false, "样子段不得下发前端");
+  assert.deepEqual(
+    ui.sections.map((s) => s.heading),
+    ["", "说话", "分寸"],
+  );
+  const prompt = buildPersonaPrompt({ actorId: "ui-view@example.com", selfName: "小来包" });
+  assert.ok(prompt.includes("我是 小来包。"));
+  assert.ok(prompt.includes("对方：在吗"), "few-shot 仍必须进系统提示词");
+  assert.ok(prompt.includes("我：在"));
 });
 
 test("maybeRunSoulReflection：changelog 最近一条不足 7 天 → 冷却跳过", async () => {  writeSoulDoc("我是 NEXTBOT。\n");

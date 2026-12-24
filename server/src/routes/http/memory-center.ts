@@ -1,8 +1,6 @@
 // 手机端「记忆中心」聚合读写接口（记忆与画像架构优化方案 §8 / 第四阶段）
 //
-//   GET  /api/memory-center               统一读模型（revision + persona/profile/memories/learning）
-//   POST /api/memory/settings/learning    {enabled, autoCommitEnabled, pendingConfirmationEnabled}
-//   POST /api/memory/claims/:id/confirm   确认（候选 / 待确认理解 / 事实 / 画像行）
+//   GET  /api/memory-center               统一读模型（revision + persona/profile/memories）
 //   POST /api/memory/claims/:id/correct   {value} 语义纠正（事实 / 画像行 / 理解 / 长期记忆）
 //   POST /api/memory/claims/:id/pin       {pinned?: boolean} 固定（自动学习不得覆盖）
 //   POST /api/memory/claims/:id/suppress  {suppressed?: boolean} 暂不使用（软抑制）
@@ -10,7 +8,7 @@
 //
 // 归属一律来自 request-actor（requireActor），不信任 body/query 的 actorId；所有写操作
 // 都复用既有权威存储（StructuredFactStore / UserProfileAggregator / UserUnderstandingStore /
-// MemoryWriteService / 记忆生命周期），并在每个响应里回传最新 revision，客户端据此刷新。
+// 修改类操作按 actor 隔离（记忆生命周期），并在每个响应里回传最新 revision，客户端据此刷新。
 import type { FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 
@@ -19,7 +17,14 @@ import { getAgenticMemoryRuntime, getMemoryComponents } from "../../agentic-memo
 import { actorIdVariants } from "../../agentic-memory/actor-key.js";
 import { contentRevision, makeEvidence, type ClaimMetadata } from "../../agentic-memory/claim-metadata.js";
 import { classifySensitiveText } from "../../agentic-memory/claim-sensitivity.js";
+import {
+  assignProfileSlots,
+  classifyProfileCategories,
+  type ProfileCategory,
+  type ProfileSlot,
+} from "../../agentic-memory/profile-category.js";
 import { confidenceLabel } from "../../agentic-memory/effective-confidence.js";
+import { getMemoryDocStore } from "../../agentic-memory/memory-doc.js";
 import { getEventMemoryStore } from "../../agentic-memory/event-store.js";
 import { getMemoryLifecycleService } from "../../agentic-memory/memory-lifecycle-controller.js";
 import { getMemorySuppressionStore } from "../../agentic-memory/memory-suppression.js";
@@ -28,19 +33,26 @@ import {
   parseProfileLines,
   profileFilesRevision,
   readProfileMeta,
-  rebuildProfileMeta,
   updateProfileLineMeta,
 } from "../../brain/profile-lines-meta.js";
-import { isSoulDocOwner, readDispositionEntries, readSoulDoc } from "../../agent/soul-store.js";
+import {
+  ageInDays,
+  freshnessScore,
+  freshnessTier,
+  inferFreshnessDomain,
+  type FreshnessDomain,
+  type FreshnessTier,
+} from "../../agentic-memory/time-anchor.js";
+import { isSoulDocOwner, readDispositionEntries, readSoulDocForUi } from "../../agent/soul-store.js";
 import { getUserPreferences } from "./user-preferences.js";
-import { ActorContextService } from "../../services/actor-context-service.js";
+import { ActorContextService, locationDisplayName } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
 import {
   forgetManualDerivedFromPrimary,
+  replaceManualFactsInPrimary,
   writeManualFactsToPrimary,
 } from "../../memory-primary/index.js";
-import { getMemoryWriteService, type MemoryCandidate } from "../../services/memory-write-service.js";
 import { recordUserMemoryAction } from "../../services/memory-write-metrics.js";
 import {
   extractImportFacts,
@@ -93,9 +105,19 @@ interface MemoryCenterItem {
   sensitivity: "normal" | "private" | "restricted";
   firstSeenAt: string | null;
   lastConfirmedAt: string | null;
+  /** 时间锚生命周期分层：hot / warm / cold / archive / unknown */
+  freshness?: FreshnessTier;
+  freshnessDomain?: FreshnessDomain;
+  /** 动态新鲜度分值（0-1，按领域半衰期×复现次数连续衰减） */
+  freshnessScore?: number;
+  ageDays?: number;
   isNew: boolean;
   quotes?: string[];
   readOnly?: boolean;
+  /** 画像分格（服务端权威：Agent 语义归类结果；前端不再用关键词猜）。 */
+  category?: ProfileCategory;
+  /** 画像唯一落位（服务端权威：alias / sprout / profile / archived / suppressed）。 */
+  slot?: ProfileSlot;
 }
 
 function sensitivityOf(...parts: Array<string | null | undefined>): "normal" | "private" | "restricted" {
@@ -239,41 +261,24 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
   const components = getMemoryComponents();
   const factStore = components.factStore;
   const understandingStore = components.understandingStore;
-  const writer = getMemoryWriteService();
 
-  // ── 学习开关 / 待处理候选 ──
-  let learning = { enabled: true, autoCommitEnabled: true, pendingConfirmationEnabled: true };
-  if (writer) {
-    try {
-      learning = await writer.getLearningSettings(actorId);
-    } catch {
-      /* 设置读失败按默认开启 */
-    }
-  }
-  let pendingCandidates: MemoryCandidate[] = [];
-  if (writer) {
-    try {
-      const status = await writer.getUserCandidateStatus(actorId);
-      pendingCandidates = [...status.pending, ...status.pendingConfirmation, ...status.pendingReview];
-    } catch {
-      /* 候选队列不可用 */
-    }
-  }
-
+  // 画像能力默认始终开启（自动记下 + 事后纠正/忘掉），不再有学习开关。
   // ── 人设：底层冻结文档只对白名单账号（SOUL_DOC_OWNERS）下发；普通用户只见处事层 ──
   const soulOwner = isSoulDocOwner(actorId);
-  const soul = soulOwner ? readSoulDoc(actorId) : null;
-  // 每个账号的 agent 名字不同：模板里的 {{AGENT_NAME}} 按该账号自己的名字替换后再下发。
-  const selfName =
-    getUserPreferences(actorId)?.agentProfile?.displayName?.trim() || "NEXTBOT";
+  // 只下发人设可见段；`样子`（few-shot）留在 SOUL.md 里进系统提示词，不给前端。
+  const soul = soulOwner ? readSoulDocForUi(actorId) : null;
+  // 每个账号的 agent 名字不同：模板里的 {{AGENT_NAME}} 按该账号自己的名字替换后再下发；
+  // 用户还没取名时不兜底产品名，含占位符的整句直接不下发。
+  const selfName = getUserPreferences(actorId)?.agentProfile?.displayName?.trim() ?? "";
   const core: Array<Record<string, unknown>> = [];
   if (soul) {
     soul.sections.forEach((section, si) => {
       section.lines.forEach((line, li) => {
+        if (!selfName && line.includes("{{AGENT_NAME}}")) return;
         core.push({
           id: `core:s${si}l${li}`,
           section: section.heading || "本我",
-          text: line.split("{{AGENT_NAME}}").join(selfName),
+          text: selfName ? line.split("{{AGENT_NAME}}").join(selfName) : line,
           readOnly: true,
         });
       });
@@ -289,10 +294,16 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
   const nowIso = new Date().toISOString();
   const confirmed: MemoryCenterItem[] = [];
   const factFields = new Set<string>();
+  const seenTexts = new Set<string>();
+  const normText = (text: string): string => text.replace(/\s+/g, "").replace(/^[^：:]{1,14}[：:]/, "");
   const activeFacts = factStore?.getActiveFacts(actorId) ?? [];
   for (const fact of activeFacts) {
     factFields.add(fact.field);
     const sourceType = sourceTypeOfMetadata(fact.metadata, fact.sourceRef);
+    const confirmedAt = fact.updatedAt ?? fact.observedAt ?? null;
+    const domain = inferFreshnessDomain(`${fact.field}：${fact.value}`);
+    const climate = { domain, seenCount: fact.confirmCount ?? 1, firstSeenAt: fact.createdAt };
+    seenTexts.add(normText(`${fact.field}：${fact.value}`));
     confirmed.push({
       id: `fact:${fact.id}`,
       claimId: fact.id,
@@ -310,8 +321,12 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       suppressed: fact.metadata?.suppressed === true,
       sensitivity: sensitivityOf(fact.field, fact.value, fact.category),
       firstSeenAt: fact.createdAt ?? null,
-      lastConfirmedAt: fact.updatedAt ?? fact.observedAt ?? null,
-      isNew: isRecent(fact.updatedAt ?? fact.createdAt ?? null),
+      lastConfirmedAt: confirmedAt,
+      freshness: freshnessTier(confirmedAt, Date.now(), climate),
+      freshnessDomain: domain,
+      freshnessScore: freshnessScore(confirmedAt, Date.now(), climate) ?? undefined,
+      ageDays: ageInDays(confirmedAt),
+      isNew: isRecent(confirmedAt),
       quotes: (fact.metadata?.evidence ?? []).map((e) => e.quote).filter(Boolean).slice(0, 3),
     });
   }
@@ -319,8 +334,9 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
   let markdown = "";
   let meta: Awaited<ReturnType<typeof readProfileMeta>> = [];
   try {
+    // 只读：不再在 GET 时回填 meta。旧行缺少 meta 时时间保持 null（页面显示「时间未知」），
+    // 绝不用「当前时间」冒充刚刚记录——那会把几个月前的旧信息漂新。
     markdown = await new UserProfileAggregator().readProfile(actorId);
-    await rebuildProfileMeta(actorId, markdown);
     meta = await readProfileMeta(actorId);
   } catch {
     try {
@@ -337,10 +353,16 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     // 基本信息里的档案字段已由事实层投影，不重复出两条
     if (field && factFields.has(field)) continue;
     if (/^（.*）$/.test(line.trim())) continue; // 占位行
+    // 跨层去重：事实层已有同一内容（忽略字段前缀/空白差异）不再重复出第二条
+    if (seenTexts.has(normText(line))) continue;
+    seenTexts.add(normText(line));
     const rowMeta = metaByLine.get(`${section}::${line.trim()}`);
     const metadata = rowMeta?.metadata;
     const sourceType = sourceTypeOfMetadata(metadata);
     const claimId = rowMeta?.claimId ?? "";
+    const confirmedAt = rowMeta?.lastConfirmedAt ?? null;
+    const domain = inferFreshnessDomain(line, section);
+    const climate = { domain, seenCount: Math.max(1, rowMeta?.seenCount ?? 1), firstSeenAt: rowMeta?.firstSeenAt };
     confirmed.push({
       id: claimId ? `line:${claimId}` : `line:${sectionKey}:${line}`,
       claimId,
@@ -357,58 +379,53 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       suppressed: metadata?.suppressed === true,
       sensitivity: sensitivityOf(line),
       firstSeenAt: rowMeta?.firstSeenAt ?? null,
-      lastConfirmedAt: rowMeta?.lastConfirmedAt ?? null,
+      lastConfirmedAt: confirmedAt,
+      freshness: freshnessTier(confirmedAt, Date.now(), climate),
+      freshnessDomain: domain,
+      freshnessScore: freshnessScore(confirmedAt, Date.now(), climate) ?? undefined,
+      ageDays: ageInDays(confirmedAt),
       isNew: isRecent(rowMeta?.firstSeenAt ?? null),
       quotes: (metadata?.evidence ?? []).map((e) => e.quote).filter(Boolean).slice(0, 3),
     });
   }
 
-  // ── 最近学到：近 7 天自动学到的低风险、未被固定条目 ──
-  const recent = confirmed
-    .filter((item) => item.isNew && !item.pinned && !item.suppressed && item.sensitivity === "normal" && item.sourceType === "user_text")
-    .sort((a, b) => String(b.lastConfirmedAt ?? "").localeCompare(String(a.lastConfirmedAt ?? "")))
-    .slice(0, 12);
-
-  // ── 待确认：待核实理解 + 候选队列 ──
-  const pending: Array<Record<string, unknown>> = [];
-  if (understandingStore) {
-    for (const note of understandingStore.getPendingUnderstandings(actorId)) {
-      const quotes = (note.metadata?.evidence ?? []).map((e) => e.quote).filter(Boolean);
-      pending.push({
-        id: note.id,
-        kind: "understanding",
-        topic: note.topic,
-        text: note.note,
-        note: note.note,
-        confidence: note.confidence,
-        confidenceLabel: confidenceLabel(note.confidence),
-        evidence: quotes,
-        sourceLabel: "语境理解，待你确认",
-        reason: "这条理解可能带玩笑、称呼或语气，需要你确认是否准确",
-        sensitivity: sensitivityOf(note.topic, note.note),
-        at: note.createdAt,
-      });
-    }
-  }
-  for (const candidate of pendingCandidates) {
-    pending.push({
-      id: candidate.candidateId,
-      kind: "candidate",
-      topic: candidate.field ?? "",
-      text: candidate.profileOp?.line ?? candidate.value,
-      note: candidate.value,
-      confidence: candidate.confidence,
-      confidenceLabel: confidenceLabel(candidate.confidence),
-      confidenceReasons: candidate.confidenceReasons ?? [],
-      evidence: candidate.evidence.map((e) => e.quote).filter(Boolean),
-      sourceLabel: "后台抽取，待你确认",
-      reason: candidate.sensitivity !== "normal"
-        ? "涉及敏感内容，确认后才会写入"
-        : learning.enabled ? "需要你确认后再写入" : "自动学习已暂停",
-      sensitivity: candidate.sensitivity,
-      at: candidate.createdAt,
+  // ── 画像分格（统一权威源）：Agent 语义归类 + 服务端唯一落位 ──
+  // 前端只按 slot / category 渲染，不再各自用关键词猜类别、也不再重复展示新条目。
+  const slotOf = assignProfileSlots(confirmed);
+  const categoryByItemId = new Map<string, ProfileCategory>();
+  try {
+    const toClassify = confirmed.filter((item) => {
+      const slot = slotOf.get(item.id);
+      return slot !== "alias" && slot !== "suppressed";
     });
+    if (toClassify.length > 0) {
+      const classified = await classifyProfileCategories(
+        actorId,
+        toClassify.map((item) => ({
+          key: item.id,
+          text: item.text,
+          field: item.field,
+          section: item.sectionTitle || item.section,
+        })),
+      );
+      for (const [key, category] of classified) categoryByItemId.set(key, category);
+    }
+  } catch {
+    /* 归类失败不阻塞读模型：下面统一落「其他」 */
   }
+  for (const item of confirmed) {
+    item.slot = slotOf.get(item.id) ?? "profile";
+    item.category = categoryByItemId.get(item.id) ?? "其他";
+  }
+
+  // ── 最近学到（sprout）：与档案格同一权威源，按 slot 派生，不再独立过滤 ──
+  const recent = confirmed
+    .filter((item) => item.slot === "sprout")
+    .sort((a, b) => String(b.lastConfirmedAt ?? "").localeCompare(String(a.lastConfirmedAt ?? "")));
+
+  // ── 待确认：已从架构上移除（学到就默认记下，不再等用户逐条点头）──
+  // 字段保留为空数组仅兼容旧客户端解析；旧版积压由写入队列按新策略自动落位。
+  const pending: Array<Record<string, unknown>> = [];
 
   // ── 历史：被替代的理解 + 过去的事实 ──
   const history: Array<Record<string, unknown>> = [];
@@ -443,11 +460,8 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
   // ── 系统观察：位置快照 / 围栏（只读）──
   const observations: Array<Record<string, unknown>> = [];
   try {
-    const loc = new ActorContextService().get(actorId)?.location;
-    const place = loc
-      ? loc.label?.trim() ||
-        [loc.district?.trim(), loc.city?.trim(), loc.region?.trim()].filter((p) => p && p.length > 0).join(" · ")
-      : "";
+    // 只展示真实地名：label 若是客户端兜底的坐标串，回落到行政区拼接，绝不显示经纬度。
+    const place = locationDisplayName(new ActorContextService().get(actorId)?.location);
     if (place) {
       observations.push({
         id: "location:current",
@@ -537,18 +551,20 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     /* 承诺库不可用 */
   }
 
+  const freshnessCounts: Record<FreshnessTier, number> = { hot: 0, warm: 0, cold: 0, archive: 0, unknown: 0 };
+  for (const item of confirmed) freshnessCounts[item.freshness ?? "unknown"] += 1;
+  const activeCount = freshnessCounts.hot + freshnessCounts.warm + freshnessCounts.unknown;
+  const oldCount = freshnessCounts.cold + freshnessCounts.archive;
   const data: Record<string, any> = {
     actorId,
     generatedAt: nowIso,
-    learning: {
-      enabled: learning.enabled,
-      autoCommitEnabled: learning.autoCommitEnabled,
-      pendingConfirmationEnabled: learning.pendingConfirmationEnabled,
-      pendingCount: pending.length,
+    persona: { core, preferences: disposition, disposition, soulDoc: soulOwner },
+    profile: {
+      confirmed, recent, pending, history, observations,
+      freshness: freshnessCounts,
+      counts: { confirmed: confirmed.length, active: activeCount, old: oldCount },
       recentDays: RECENT_DAYS,
     },
-    persona: { core, preferences: disposition, disposition, soulDoc: soulOwner },
-    profile: { confirmed, recent, pending, history, observations },
     memories: { episodic, commitments, longTerm, milestones },
     baseRevision: profileFilesRevision(actorId),
   };
@@ -558,12 +574,11 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
 
 /* ───────────────────────── 写入辅助 ───────────────────────── */
 
-type IdKind = "fact" | "line" | "understanding" | "candidate" | "memory" | "unknown";
+type IdKind = "fact" | "line" | "understanding" | "memory" | "unknown";
 
 function classifyId(id: string): { kind: IdKind; raw: string } {
   if (id.startsWith("fact:")) return { kind: "fact", raw: id.slice(5) };
   if (id.startsWith("line:")) return { kind: "line", raw: id.slice(5) };
-  if (id.startsWith("cand_")) return { kind: "candidate", raw: id };
   if (id.startsWith("und:")) return { kind: "understanding", raw: id.slice(4) };
   return { kind: "unknown", raw: id };
 }
@@ -576,10 +591,7 @@ async function resolveId(actorId: string, id: string): Promise<{ kind: IdKind; r
   const lineMeta = (await readProfileMeta(actorId)).find((m) => m.claimId === id);
   if (lineMeta) return { kind: "line", raw: id, line: { claimId: id, line: lineMeta.line, section: lineMeta.section } };
   if (components.understandingStore) {
-    const found = [
-      ...components.understandingStore.getActiveUnderstandings(actorId),
-      ...components.understandingStore.getPendingUnderstandings(actorId),
-    ].find((note) => note.id === id);
+    const found = components.understandingStore.getActiveUnderstandings(actorId).find((note) => note.id === id);
     if (found) return { kind: "understanding", raw: id };
   }
   const runtime = getAgenticMemoryRuntime();
@@ -720,77 +732,6 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.post<{ Body: Record<string, unknown> }>("/api/memory/settings/learning", async (request, reply) => {
-    const actorId = requireActor(request, reply, { mode: "device" });
-    if (!actorId) return;
-    const body = request.body ?? {};
-    const writer = getMemoryWriteService();
-    if (!writer) return reply.code(503).send({ ok: false, error: "记忆写入服务未启用" });
-    const patch: Partial<{ enabled: boolean; autoCommitEnabled: boolean; pendingConfirmationEnabled: boolean }> = {};
-    if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
-    if (typeof body.autoCommitEnabled === "boolean") patch.autoCommitEnabled = body.autoCommitEnabled;
-    if (typeof body.pendingConfirmationEnabled === "boolean") patch.pendingConfirmationEnabled = body.pendingConfirmationEnabled;
-    if (Object.keys(patch).length === 0) {
-      return reply.code(400).send({ ok: false, error: "至少需要 enabled/autoCommitEnabled/pendingConfirmationEnabled 之一（布尔值）" });
-    }
-    await writer.updateLearningSettings(actorId, patch);
-    const snapshot = await buildMemoryCenter(actorId);
-    return {
-      ok: true,
-      revision: snapshot.revision,
-      learning: snapshot.learning,
-      change: { type: "learning", ...patch },
-      affects: { learning: true, profile: patch.enabled === false },
-    };
-  });
-
-  app.post<{ Params: { id: string }; Body: Record<string, unknown> }>(
-    "/api/memory/claims/:id/confirm",
-    async (request, reply) => {
-      const actorId = requireActor(request, reply, { mode: "device" });
-      if (!actorId) return;
-      const id = String(request.params?.id ?? "").trim();
-      if (!id) return reply.code(400).send({ ok: false, error: "claim id required" });
-      const resolved = await resolveId(actorId, id);
-      const components = getMemoryComponents();
-      const now = new Date().toISOString();
-      let changed = false;
-
-      if (resolved.kind === "candidate") {
-        const writer = getMemoryWriteService();
-        if (!writer) return reply.code(503).send({ ok: false, error: "记忆写入服务未启用" });
-        const result = await writer.userConfirmCandidate(actorId, resolved.raw, "confirm");
-        if (!result.success) return reply.code(409).send({ ok: false, error: "候选无法写入（可能已被处理或缺少证据）" });
-        changed = true;
-      } else if (resolved.kind === "line") {
-        const updated = await updateProfileLineMeta(actorId, resolved.raw, { confirm: true });
-        if (!updated) return reply.code(404).send({ ok: false, error: "claim not found" });
-        changed = true;
-      } else if (resolved.kind === "fact") {
-        const fact = components.factStore?.getActiveFactById(actorId, resolved.raw);
-        if (!fact) return reply.code(404).send({ ok: false, error: "fact not found" });
-        components.factStore?.updateFactMetadata(actorId, resolved.raw, { userConfirmedAt: now });
-        changed = true;
-      } else if (resolved.kind === "understanding") {
-        const store = components.understandingStore;
-        const pendingNote = store?.getPendingUnderstandings(actorId).find((note) => note.id === resolved.raw);
-        if (!store || !pendingNote) return reply.code(404).send({ ok: false, error: "待确认记录不存在或已处理" });
-        changed = store.reviewPending(actorId, resolved.raw, "confirm", manualMetadata(pendingNote.note, "memory-center:user-confirm"));
-      } else {
-        return reply.code(404).send({ ok: false, error: "claim not found" });
-      }
-
-      const snapshot = await buildMemoryCenter(actorId);
-      return {
-        ok: true,
-        changed,
-        revision: snapshot.revision,
-        change: { type: "confirm", id },
-        affects: { profile: true, prompt: true, recall: true },
-      };
-    },
-  );
-
   app.post<{ Params: { id: string }; Body: Record<string, unknown> }>(
     "/api/memory/claims/:id/correct",
     async (request, reply) => {
@@ -830,6 +771,17 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
             reason: "user_profile_edit",
           });
         }
+        const primary = getMemoryComponents().primary;
+        if (primary) {
+          const rep = replaceManualFactsInPrimary(
+            primary,
+            actorId,
+            `${target.field}：${target.value}`,
+            `${target.field}：${value}`,
+            { sourceRef: "memory-center:user-edit", extraMetadata: { factStoreId: result.fact.id } },
+          );
+          if (!rep.ok) return reply.code(409).send({ ok: false, error: "主库事实同步失败", rejected: rep.result.rejected });
+        }
         recordUserMemoryAction("correct");
         const snapshot = await buildMemoryCenter(actorId);
         return {
@@ -856,6 +808,16 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         if (!result.changed) {
           return reply.code(409).send({ ok: false, error: result.skipped[0] ? `未写入：${result.skipped[0]}` : "没有产生变更" });
         }
+        const primary = getMemoryComponents().primary;
+        if (primary && metaRow.line?.trim() && metaRow.line.trim() !== value) {
+          const labelMatch = /^([^：:\s]{1,12})\s*[：:]/.exec(metaRow.line);
+          const newLine = /[：:]/.test(value) || !labelMatch ? value : `${labelMatch[1]!.trim()}：${value}`;
+          const rep = replaceManualFactsInPrimary(primary, actorId, metaRow.line, newLine, {
+            sourceRef: "memory-center:user-edit",
+            extraMetadata: { profileClaimId: resolved.raw },
+          });
+          if (!rep.ok) return reply.code(409).send({ ok: false, error: "主库事实同步失败", rejected: rep.result.rejected });
+        }
         recordUserMemoryAction("correct");
         const snapshot = await buildMemoryCenter(actorId);
         return {
@@ -870,10 +832,7 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
       if (resolved.kind === "understanding") {
         const store = components.understandingStore;
         if (!store) return reply.code(503).send({ ok: false, error: "理解档案未启用" });
-        const target = [
-          ...store.getActiveUnderstandings(actorId),
-          ...store.getPendingUnderstandings(actorId),
-        ].find((note) => note.id === resolved.raw);
+        const target = store.getActiveUnderstandings(actorId).find((note) => note.id === resolved.raw);
         if (!target) return reply.code(404).send({ ok: false, error: "understanding not found" });
         const applied = store.applyUnderstanding({
           actorId,
@@ -904,17 +863,20 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
           return reply.code(404).send({ ok: false, error: "记忆不存在" });
         }
         const before = owned.record;
-        // 更新带归属变体过滤：索引层只改 actor_id 匹配的行
-        await runtime.memory.update(resolved.raw, value, owned.variant);
-        // 主库同步（唯一权威源）：旧文本承载的事实撤下，新值按规则重新落 L1
+        // 主库同步（唯一权威源）：先写新验成功再撤旧，失败关闭返回 409 而不是假 ok
         const primary = getMemoryComponents().primary;
-        if (before?.memory && before.memory.trim() !== value.trim()) {
-          forgetManualDerivedFromPrimary(primary, actorId, before.memory, "manual_edit");
-          writeManualFactsToPrimary(primary, actorId, value, {
+        const textChanged = Boolean(before?.memory && before.memory.trim() !== value.trim());
+        if (primary && before?.memory && textChanged) {
+          const rep = replaceManualFactsInPrimary(primary, actorId, before.memory, value, {
             sourceRef: `memory-center:edit:${resolved.raw}`,
             extraMetadata: { editedFrom: before.memory.slice(0, 120) },
           });
+          if (!rep.ok) {
+            return reply.code(409).send({ ok: false, error: "主库事实写入失败，已保留原记忆", rejected: rep.result.rejected });
+          }
         }
+        // 更新带归属变体过滤：索引层只改 actor_id 匹配的行
+        await runtime.memory.update(resolved.raw, value, owned.variant);
         recordUserMemoryAction("correct");
         const snapshot = await buildMemoryCenter(actorId);
         return {
@@ -942,8 +904,17 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
       const components = getMemoryComponents();
 
       if (resolved.kind === "fact") {
+        const fact = components.factStore?.getActiveFactById(actorId, resolved.raw);
         const updated = components.factStore?.updateFactMetadata(actorId, resolved.raw, { pinned });
         if (!updated) return reply.code(404).send({ ok: false, error: "fact not found" });
+        const primary = getMemoryComponents().primary;
+        if (primary && fact) {
+          for (const pf of primary.listFacts(actorId, { status: "active", limit: 500 })) {
+            if (pf.predicate === fact.field && pf.value === fact.value) {
+              primary.pinFact(actorId, pf.id, pinned);
+            }
+          }
+        }
       } else if (resolved.kind === "line") {
         const updated = await updateProfileLineMeta(actorId, resolved.raw, { pinned });
         if (!updated) return reply.code(404).send({ ok: false, error: "claim not found" });
@@ -981,6 +952,14 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         components.factStore?.updateFactMetadata(actorId, resolved.raw, { suppressed });
         if (suppressed) suppressStore?.add(actorId, "field", fact.field, "memory-center:suppressed");
         else suppressStore?.remove(actorId, "field", fact.field);
+        const primary = getMemoryComponents().primary;
+        if (primary) {
+          for (const pf of primary.listFacts(actorId, { status: "active", limit: 500 })) {
+            if (pf.predicate === fact.field && pf.value === fact.value) {
+              primary.setUsagePolicy(actorId, pf.id, suppressed ? "only_when_asked" : "background");
+            }
+          }
+        }
       } else if (resolved.kind === "line") {
         const metaRow = (await readProfileMeta(actorId)).find((m) => m.claimId === resolved.raw);
         if (!metaRow) return reply.code(404).send({ ok: false, error: "claim not found" });
@@ -1076,22 +1055,6 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         };
       }
 
-      if (resolved.kind === "candidate") {
-        const writer = getMemoryWriteService();
-        if (!writer) return reply.code(503).send({ ok: false, error: "记忆写入服务未启用" });
-        const result = await writer.userConfirmCandidate(actorId, resolved.raw, "reject", "user_forget");
-        if (!result.success) return reply.code(404).send({ ok: false, error: "候选不存在" });
-        recordUserMemoryAction("forget");
-        const snapshot = await buildMemoryCenter(actorId);
-        return {
-          ok: true,
-          changed: true,
-          revision: snapshot.revision,
-          change: { type: "forget", id },
-          affects: { pending: true },
-        };
-      }
-
       if (resolved.kind === "memory") {
         const runtime = getAgenticMemoryRuntime();
         if (!runtime?.lifecycle) return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
@@ -1172,7 +1135,7 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
     const scope = String(request.body?.scope ?? "").trim();
-    const allowed = ["episodic", "commitments", "long_term", "pending"] as const;
+    const allowed = ["episodic", "commitments", "long_term"] as const;
     if (!allowed.includes(scope as (typeof allowed)[number])) {
       return reply.code(400).send({ ok: false, error: `scope 仅支持 ${allowed.join(" / ")}` });
     }
@@ -1208,28 +1171,6 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         if (primary) {
           for (const variant of actorIdVariants(actorId)) primary.purgeActor(variant);
         }
-      } else if (scope === "pending") {
-        const writer = getMemoryWriteService();
-        let rejectedCandidates = 0;
-        if (writer) {
-          const status = await writer.getUserCandidateStatus(actorId);
-          for (const candidate of [...status.pending, ...status.pendingConfirmation, ...status.pendingReview]) {
-            const result = await writer.userConfirmCandidate(actorId, candidate.candidateId, "reject", "user_clear");
-            if (result.success) rejectedCandidates += 1;
-          }
-        }
-        let rejectedUnderstandings = 0;
-        const store = getMemoryComponents().understandingStore;
-        if (store) {
-          for (const note of store.getPendingUnderstandings(actorId)) {
-            if (store.reviewPending(actorId, note.id, "reject", manualMetadata(note.note, "memory-center:user-clear"))) {
-              rejectedUnderstandings += 1;
-            }
-          }
-        }
-        cleared.pendingCandidates = rejectedCandidates;
-        cleared.pendingUnderstandings = rejectedUnderstandings;
-        cleared.pending = rejectedCandidates + rejectedUnderstandings;
       }
 
       const snapshot = await buildMemoryCenter(actorId);
@@ -1237,9 +1178,7 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
         ? { episodic: true, recall: true }
         : scope === "commitments"
           ? { commitments: true }
-          : scope === "long_term"
-            ? { memories: true, recall: true }
-            : { pending: true, profile: false };
+          : { memories: true, recall: true };
       return {
         ok: true,
         scope,
@@ -1252,6 +1191,108 @@ export function registerMemoryCenterRoutes(app: FastifyInstance): void {
       return reply.code(500).send({
         ok: false,
         error: `清空失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  /* ───────────────────────── 「记忆」文件（memory-doc，只记我和他之间） ───────────────────────── */
+
+  app.get("/api/memory-center/memory-doc", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    try {
+      return getMemoryDocStore().getOrSeed(actorId);
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `读取记忆文件失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.put<{ Body: Record<string, unknown> }>("/api/memory-center/memory-doc", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const body = request.body ?? {};
+    if (typeof body.text !== "string") return reply.code(400).send({ ok: false, error: "text required" });
+    const baseRevision = typeof body.baseRevision === "number" && Number.isFinite(body.baseRevision)
+      ? body.baseRevision
+      : undefined;
+    try {
+      const res = getMemoryDocStore().save(actorId, body.text, baseRevision, "edit");
+      if (!res.ok) {
+        if (res.conflict) {
+          return reply.code(409).send({ ...res.snapshot, ok: false, conflict: true, error: res.error });
+        }
+        return reply.code(400).send({ ok: false, error: res.error });
+      }
+      return res.snapshot;
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `保存记忆文件失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/memory-center/memory-doc/import", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const text = typeof request.body?.text === "string" ? request.body.text : "";
+    try {
+      const res = getMemoryDocStore().importText(actorId, text);
+      if (!res.ok) return reply.code(422).send({ ok: false, error: res.error ?? "读不出内容" });
+      return { ...res.snapshot, added: res.added, skippedProfile: res.skippedProfile, skippedDuplicate: res.skippedDuplicate, skippedSensitive: res.skippedSensitive };
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `导入记忆文件失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.get("/api/memory-center/memory-doc/export", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    try {
+      const doc = getMemoryDocStore().getOrSeed(actorId);
+      return reply
+        .header("content-type", "text/markdown; charset=utf-8")
+        .header("content-disposition", 'attachment; filename="nextbot-memory.md"')
+        .send(doc.text ? `${doc.text}\n` : "");
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `导出记忆文件失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/memory-center/memory-doc/reset", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    try {
+      return getMemoryDocStore().reset(actorId);
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `清空记忆文件失败: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/memory-center/memory-doc/forget", async (request, reply) => {
+    const actorId = requireActor(request, reply, { mode: "device" });
+    if (!actorId) return;
+    const query = typeof request.body?.query === "string" ? request.body.query.trim() : "";
+    if (!query) return reply.code(400).send({ ok: false, error: "query required" });
+    try {
+      const res = getMemoryDocStore().forgetLines(actorId, query);
+      return { ...res.snapshot, removed: res.removed };
+    } catch (err) {
+      return reply.code(500).send({
+        ok: false,
+        error: `删除记忆条目失败: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   });
@@ -1292,8 +1333,6 @@ export function renderMemoryCenterMarkdown(snapshot: Record<string, any>, export
   lines.push(...markdownList(profile.confirmed ?? [], renderProfileItem, "暂无已确认画像"));
   lines.push("", "### 最近学到");
   lines.push(...markdownList(profile.recent ?? [], renderProfileItem, "最近 7 天没有新学到的内容"));
-  lines.push("", "### 待确认");
-  lines.push(...markdownList(profile.pending ?? [], (item) => `[${item.topic ?? "待确认"}] ${item.text ?? item.note ?? ""}${item.reason ? `（${item.reason}）` : ""}`, "暂无待确认"));
   lines.push("", "### 历史与变更");
   lines.push(...markdownList(profile.history ?? [], (item) => `${item.label ?? "历史"}：${item.text ?? ""}${item.at ? `（${item.at}）` : ""}`, "暂无历史"));
   if ((profile.observations ?? []).length > 0) {
@@ -1308,12 +1347,6 @@ export function renderMemoryCenterMarkdown(snapshot: Record<string, any>, export
   lines.push(...markdownList(memories.episodic ?? [], (item) => `${item.eventTime ?? ""} ${item.text ?? ""}`.trim(), "暂无事件记忆"));
   lines.push("", "### 承诺与跟进");
   lines.push(...markdownList(memories.commitments ?? [], (item) => `[${item.status ?? "active"}] ${item.text ?? ""}${item.followAt ? `（跟进时间 ${new Date(Number(item.followAt)).toISOString()}）` : ""}`, "暂无承诺与跟进"));
-
-  const learning = snapshot.learning ?? {};
-  lines.push("", "## 学习设置");
-  lines.push(`- 自动学习：${learning.enabled === false ? "已暂停" : "开启"}`);
-  lines.push(`- 自动提交：${learning.autoCommitEnabled === false ? "关闭" : "开启"}`);
-  lines.push(`- 敏感内容待确认：${learning.pendingConfirmationEnabled === false ? "关闭" : "开启"}`);
   lines.push("");
   return lines.join("\n");
 }

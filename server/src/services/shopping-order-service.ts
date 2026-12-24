@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 import { randomUUID } from "crypto";
 
 import type { Frame, Page } from "playwright";
@@ -215,7 +216,7 @@ export class ShoppingOrderService {
   /** 已弹过「保存登录态」统一征询的 actor（本进程内每人只问一次，不按平台重复问） */
   private readonly askedLoginConsent = new Set<string>();
   /** 定期清理过期 token + 关闭存活 Page */
-  private cleanupTimer: NodeJS.Timeout | null = null;
+  private cleanupTimer: (() => void) | null = null;
   /** 页面获取器（内置浏览器优先 + 无头兜底）；未注入时以缺省依赖构造（单测兼容） */
   private readonly browserExecutor: BrowserRuntime;
   /** 通用二维码/图片推送（登录页截图等）；未注入时按 imageStore 构造（单测兼容） */
@@ -306,14 +307,22 @@ export class ShoppingOrderService {
       });
     this.qrAssist = deps.qrAssist ?? new QrAssistService({ imageStore: deps.imageStore });
     // 每 60 秒清理一次过期确认 + 关闭存活 Page
-    this.cleanupTimer = setInterval(() => this.cleanupExpired(), 60_000);
-    this.cleanupTimer.unref?.();
+    this.cleanupTimer = backgroundRuntime.schedule({
+      name: `shopping-order-cleanup:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "shopping",
+      criticality: "low",
+      intervalMs: 60_000,
+      firstDelayMs: 60_000,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: () => this.cleanupExpired(),
+    });
   }
 
   /** 主动销毁：关闭所有存活 Page。 */
   async dispose(): Promise<void> {
     if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
+      this.cleanupTimer();
       this.cleanupTimer = null;
     }
     for (const pending of this.pendingConfirmations.values()) {

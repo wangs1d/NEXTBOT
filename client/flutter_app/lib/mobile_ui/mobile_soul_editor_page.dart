@@ -118,7 +118,10 @@ String buildSoulDocText(
     if (sec.lines.isEmpty) continue;
     final bool isSelf = sec.section == "本我" || sec.section.isEmpty;
     if (isSelf) {
-      b.writeln(sec.lines.join("\n"));
+      b.writeln("## 本我");
+      for (final String line in sec.lines) {
+        b.writeln(line);
+      }
       b.writeln();
     } else {
       b.writeln("## ${sec.section}");
@@ -150,7 +153,12 @@ _ParsedDoc _parseDoc(String raw) {
     if (t.isEmpty) continue;
     if (t.startsWith("## ")) {
       current = t.substring(3).trim();
-      sections.putIfAbsent(current, () => <String>[]);
+      if (current == "本我") {
+        // 「本我」是段落前的开场句，解析回 preamble，后端存储格式不变。
+        current = null;
+      } else {
+        sections.putIfAbsent(current, () => <String>[]);
+      }
       continue;
     }
     if (t.startsWith("# ")) continue;

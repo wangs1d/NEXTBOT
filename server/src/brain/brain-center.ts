@@ -1644,36 +1644,122 @@ export class BrainCenter {
     }
   }
 
-  /** 记忆召回：委托 MemoryCortex.recall；缺失时返回空召回结果 */
+  /** 记忆召回：统一事实主库（memory-primary）优先 + MemoryCortex 旧投影补充合并。 */
   async recall(
     actorId: string,
     query: string,
     opts?: { domain?: MemoryDomainKind; limit?: number },
   ): Promise<MemoryRecallResult> {
-    if (!this.memory) {
-      console.log("[BrainCenter] recall: MemoryCortex 缺失");
-      return {
-        actorId,
-        query,
-        items: [],
-        domain: opts?.domain ?? "semantic",
-        mode: "single_domain",
-        recalledAt: new Date().toISOString(),
-      };
-    }
+    const limit = Math.max(1, Math.min(30, opts?.limit ?? 8));
+    const recalledAt = new Date().toISOString();
+    const domain = opts?.domain ?? "semantic";
+
+    // 1) 主库召回（brain.recall 是模型显式查询工具：includeAsked=true，允许召 only_when_asked）
+    let primaryItems: MemoryRecallItem[] = [];
+    const primaryCompactTexts: string[] = [];
     try {
-      return await this.memory.recall(actorId, query, opts);
+      const { getMemoryComponents } = await import("../agentic-memory/index.js");
+      const { factText, parseAsOf } = await import("../memory-primary/service.js");
+      const primary = getMemoryComponents().primary;
+      if (primary && query.trim()) {
+        const asOf = parseAsOf(query) ?? undefined;
+        const includeHistory = /以前|之前|曾经|过去|去年|上个月|上月|当时/.test(query) || !!asOf;
+        // 多跳路径优先进入显式记忆工具结果
+        try {
+          const paths = primary.queryGraph(actorId, query, { maxHops: 3, asOf, limit: 3 });
+          for (const p of paths) {
+            if (opts?.domain && opts.domain !== "semantic" && opts.domain !== "relationship") continue;
+            primaryItems.push({
+              content: `关系链（${p.hops}跳${asOf ? `，${asOf.slice(0, 10)}时点` : ""}）：${p.text}`,
+              domain: "relationship" as MemoryDomainKind,
+              source: "memory_primary",
+              sourceRole: "user",
+              importance: "high",
+              score: 0.98,
+              timestamp: p.facts[0]!.observedAt,
+            });
+          }
+        } catch {
+          // 图检索失败继续普通召回
+        }
+        const found = await primary.search(actorId, query, { limit: Math.max(limit, 8), includeHistory, includeAsked: true, asOf });
+        const factDomains: MemoryDomainKind[] = ["semantic", "relationship", "narrative"];
+        const epDomains: MemoryDomainKind[] = ["episodic", "narrative"];
+        found.forEach((item, idx) => {
+          if (item.kind === "fact" && item.fact) {
+            if (opts?.domain && !factDomains.includes(opts.domain)) return;
+            const f = item.fact;
+            const core = f.status === "superseded" || (asOf && f.id)
+              ? `〔历史时点有效${asOf ? ` ${asOf.slice(0, 10)}` : ""}〕${factText(f)}`
+              : factText(f);
+            primaryCompactTexts.push(`${f.predicate}${f.value}`.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""));
+            primaryItems.push({
+              content: core,
+              domain: "semantic" as MemoryDomainKind,
+              source: "memory_primary",
+              sourceRole: "user",
+              importance: f.pinned ? "high" : "medium",
+              score: Math.max(0.65, 0.95 - primaryItems.length * 0.02),
+              timestamp: f.observedAt,
+            });
+          } else if (item.kind === "episode" && item.episode) {
+            if (opts?.domain && !epDomains.includes(opts.domain)) return;
+            const e = item.episode;
+            primaryItems.push({
+              content: `（${e.occurredAt.slice(0, 10)}）${e.summary}`,
+              domain: "episodic" as MemoryDomainKind,
+              source: "memory_primary",
+              sourceRole: "user",
+              importance: e.permanent ? "high" : "low",
+              score: Math.max(0.6, 0.88 - idx * 0.025),
+              timestamp: e.occurredAt,
+            });
+          }
+        });
+      }
     } catch (err) {
-      console.log(`[BrainCenter] recall 调用失败: ${err}`);
-      return {
-        actorId,
-        query,
-        items: [],
-        domain: opts?.domain ?? "semantic",
-        mode: "single_domain",
-        recalledAt: new Date().toISOString(),
-      };
+      console.log(`[BrainCenter] recall 主库召回失败（继续旧召回）: ${err}`);
     }
+
+    // 2) legacy MemoryCortex 召回（缺失/失败时仍返回主库结果）
+    let legacyItems: MemoryRecallItem[] = [];
+    let legacyBase: Partial<MemoryRecallResult> = {};
+    if (this.memory) {
+      try {
+        const res = await this.memory.recall(actorId, query, { ...opts, limit: Math.max(limit, opts?.limit ?? 8) });
+        legacyItems = res.items ?? [];
+        legacyBase = res;
+      } catch (err) {
+        console.log(`[BrainCenter] recall 调用失败: ${err}`);
+      }
+    }
+    // 去重：legacy 文本若包含主库同一 (predicate+value) 紧凑串，视为同一条旧投影，不重复占位
+    const compact = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    const seenContent = new Set<string>();
+    const merged: MemoryRecallItem[] = [];
+    for (const it of primaryItems) {
+      const k = compact(it.content);
+      if (seenContent.has(k)) continue;
+      seenContent.add(k);
+      merged.push(it);
+    }
+    for (const it of legacyItems) {
+      const k = compact(it.content);
+      if (!k || seenContent.has(k)) continue;
+      if (primaryCompactTexts.some((pk) => pk.length >= 3 && k.includes(pk))) continue;
+      seenContent.add(k);
+      merged.push(it);
+    }
+
+    return {
+      ...legacyBase,
+      actorId,
+      query,
+      items: merged.slice(0, limit),
+      domain,
+      mode: legacyBase.mode ?? (opts?.domain ? "single_domain" : "cross_domain"),
+      recalledAt,
+    };
   }
 
   /** 突触发射：委托 SynapseBus.fire 发布进程内事件；缺失时返回未投递信封 */

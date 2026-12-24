@@ -13,10 +13,28 @@ import type { MemoryRecord } from "../agentic-memory/memory-record.js";
 import { createMemoryRecord, memoryRecordMetadata } from "../agentic-memory/memory-record.js";
 import { prepareMemoryWrite } from "../agentic-memory/write-policy.js";
 import { admissionMetadata, decideMemoryAdmission, type MemoryTier } from "../memory-hub/admission.js";
-import type { MemoryPrimaryService } from "../memory-primary/index.js";
+import type { MemoryPrimaryService, SpeakerRole } from "../memory-primary/index.js";
 import { isJunkUtterance, isSyntheticActor } from "../memory-primary/service.js";
+import { extractDeterministicUserFacts } from "../agentic-memory/deterministic-facts.js";
+import { extractDeterministicRelationTriples, canonicalRelationPredicate, normalizeSubjectEntity, relationArity, type RelationTripleDraft } from "../agentic-memory/relation-triples.js";
+
+function predicateIsJunk(predicate: string): boolean {
+  const p = (predicate ?? "").trim();
+  return !p || p.length > 20 || /^(称呼|昵称)$/.test(p);
+}
 
 export type NarrativeMemoryContext = "main" | "notes";
+
+/** 合批前的单条原始来源候选：主库 L0 必须逐字写这些原始输入，不能写 LLM 摘要句。 */
+export type MemoryEvidenceSourceInput = {
+  id?: string;
+  sourceEventId?: string;
+  text: string;
+  sourceRef?: string;
+  eventTime?: string;
+  observedAt?: string;
+  role?: string;
+};
 
 /** 记忆条目的来源事件：LTM 结论可回溯到具体哪一轮、发生在何时（而非整理时间）。 */
 export type MemoryWriteProvenance = {
@@ -34,6 +52,10 @@ export type MemoryWriteProvenance = {
   memoryTier?: MemoryTier;
   hubReason?: string;
   expiresAt?: string;
+  /** 合批前的逐条原始候选（主库 L0 逐字落这些，L1 证据从这些里选原话子串） */
+  evidenceSources?: MemoryEvidenceSourceInput[];
+  /** 仅落带 TTL 的 L0 原始事件时间线，不写 L1/L2/旧长期图（LLM 判 reject 的普通用户输入也保留短期证据） */
+  l0Only?: boolean;
 };
 
 /** persisted=false 表示至少一个必需落库侧未提交，调用方必须保留源流水重试。 */
@@ -105,6 +127,7 @@ function pickProvenance(provenance: MemoryWriteProvenance): MemoryWriteProvenanc
     ...(provenance.memoryTier ? { memoryTier: provenance.memoryTier } : {}),
     ...(provenance.hubReason ? { hubReason: provenance.hubReason } : {}),
     ...(provenance.expiresAt ? { expiresAt: provenance.expiresAt } : {}),
+    ...(provenance.evidenceSources?.length ? { evidenceSources: provenance.evidenceSources } : {}),
   };
 }
 
@@ -145,87 +168,311 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
     private readonly primary: MemoryPrimaryService | null = null,
   ) {}
 
-  /** 写入独立事实主库（失败降级只记日志，不影响旧链路）。 */
+  /**
+   * 写入统一事实主库（返回是否成功提交主库写入；异常失败由 writeDecided 阻断旧库独写）。
+   * 原则：
+   *   1) L0 一律写原始候选原话（opts.evidenceSources），绝不把 `用户原话：“…”` 拼接摘要当用户原话；
+   *   2) L1 事实证据 quote 必须逐字出现在某条真实 user L0 中，且值在该 quote 中，找不到就不落 L1；
+   *   3) 显式遗忘/DELETE 先于新事实处理，新事实用新 L0 的 eventTime 触发重学；
+   *   4) 每条原始来源独立算准入 TTL；非 user 来源只落 L0（角色准确、带 TTL），绝不进 L1。
+   */
   private writePrimary(
     actorId: string,
     text: string,
     source: string,
-    opts: { sourceRole?: MemorySourceRole; eventTime?: string; highSignal?: boolean; record?: MemoryRecord; sourceEventId?: string } | undefined,
+    opts: {
+      sourceRole?: MemorySourceRole;
+      eventTime?: string;
+      highSignal?: boolean;
+      record?: MemoryRecord;
+      sourceEventId?: string;
+      sourceEventIds?: string[];
+      evidenceSources?: MemoryEvidenceSourceInput[];
+      l0Only?: boolean;
+    } | undefined,
     unified?: import("../agentic-memory/unified-extractor.js").UnifiedExtraction,
-  ): void {
+  ): boolean {
     const primary = this.primary;
-    if (!primary || !actorId || !text?.trim()) return;
+    if (!primary || !actorId) return true;
+    const rawSources: MemoryEvidenceSourceInput[] = (opts?.evidenceSources?.length
+      ? opts.evidenceSources
+      : [{
+          id: opts?.sourceEventId,
+          sourceEventId: opts?.sourceEventId,
+          text,
+          sourceRef: source,
+          eventTime: opts?.eventTime,
+          observedAt: opts?.eventTime,
+          role: opts?.sourceRole,
+        }]
+    ).filter((s) => s && typeof s.text === "string" && s.text.trim().length > 0);
+    if (!rawSources.length && !unified?.facts?.length && !unified?.profileOps?.length) return true;
+
     try {
-      // 2026-12-23 修复：调用方未显式带 sourceRole 时（如整合回退路径），按「文本标记 → 来源通道」
-      // 兜底解析角色；否则一律是 unknown，用户原话事实会被整批挡在 L1 之外。
-      const role = resolveMemorySourceRole(opts?.sourceRole, text, source);
-      const speakerRole =
-        role === "user" ? "user" : role === "assistant" ? "assistant" : role === "tool" ? "tool" : role === "system" ? "system" : "unknown";
-      // 确定性 eventId：同一轮写入被生命周期重放/重试时命中同一条 L0 事件，事实/情景不重复落库
-      const eventKey = [actorId, source, role, opts?.eventTime ?? "", opts?.sourceEventId ?? "", text].join("\u0001");
-      const eventId = `evt:${createHash("sha1").update(eventKey).digest("hex").slice(0, 32)}`;
-      const event = primary.recordEvent(actorId, {
-        eventId,
-        speakerRole,
-        messageKind: "chat",
-        text,
-        channel: source || "chat",
-        eventTime: opts?.eventTime,
-        observedAt: opts?.eventTime,
-      });
-      // 只有用户原话才可能进入 L1/L2；助手/工具/系统/测试账号/垃圾语料一律只留 L0
-      if (speakerRole !== "user" || isSyntheticActor(actorId) || isJunkUtterance(text)) return;
-      const facts = unified?.facts ?? [];
-      for (const f of facts) {
-        const quote = f.evidenceQuote && text.includes(f.evidenceQuote) ? f.evidenceQuote : text;
+      type EvRow = import("../memory-primary/types.js").MemorySourceEvent;
+      const l0ById = new Map<string, { event: EvRow; role: SpeakerRole; sourceInput: MemoryEvidenceSourceInput }>();
+      for (const s of rawSources) {
+        const channel = s.sourceRef ?? source ?? "chat";
+        const role = resolveMemorySourceRole(s.role ?? opts?.sourceRole, s.text, channel);
+        const speakerRole: SpeakerRole =
+          role === "user" ? "user" : role === "assistant" ? "assistant" : role === "tool" ? "tool" : role === "system" ? "system" : "unknown";
+        const admission = decideMemoryAdmission({
+          text: s.text,
+          source: channel,
+          sourceRole: speakerRole,
+          highSignal: opts?.highSignal,
+        });
+        if (admission.destination === "drop") continue;
+        const evTime = s.eventTime ?? s.observedAt ?? opts?.eventTime;
+        const eventKey = [actorId, channel, speakerRole, evTime ?? "", s.sourceEventId ?? s.id ?? "", s.text.trim()].join("\u0001");
+        const eventId = `evt:${createHash("sha1").update(eventKey).digest("hex").slice(0, 32)}`;
+        const event = primary.recordEvent(actorId, {
+          eventId,
+          speakerRole,
+          messageKind: speakerRole === "assistant" ? "assistant_reply" : speakerRole === "tool" ? "tool_result" : "chat",
+          text: s.text,
+          channel,
+          eventTime: evTime,
+          observedAt: s.observedAt ?? evTime,
+          expiresAt: admission.expiresAt ?? (speakerRole === "user" ? null : undefined),
+        });
+        l0ById.set(event.id, { event, role: speakerRole, sourceInput: s });
+      }
+      if (opts?.l0Only) return true;
+
+      // 显式遗忘 / DELETE 先行：墓碑立好后，本轮新事实用不早于墓碑的 eventTime 重学
+      const forgottenFields = new Set<string>();
+      const doForgetField = (rawField: string, reason: string) => {
+        const f = rawField.trim();
+        if (!f || forgottenFields.has(f)) return;
+        forgottenFields.add(f);
+        primary.forget(actorId, { predicate: f, reason });
+      };
+      for (const field of unified?.forget ?? []) if (field?.trim()) doForgetField(field, "unified_forget");
+      for (const op of unified?.profileOps ?? []) {
+        if (op.op !== "DELETE") continue;
+        const rawLabel = (op.line || op.match || "").split(/[：:]/)[0] ?? "";
+        if (rawLabel.trim()) doForgetField(rawLabel, "profile_op_delete");
+      }
+
+      const userL0s = [...l0ById.values()].filter((item) => item.role === "user" && !isJunkUtterance(item.event.text));
+      const normWs = (v: string) => v.replace(/\s+/g, " ").trim();
+      const compact = (x: string) => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+      const findUserL0ForQuote = (quote: string, preferSourceId?: string, value?: string) => {
+        const nq = normWs(quote);
+        if (!nq) return null;
+        const candidates = userL0s.filter((item) => normWs(item.event.text).includes(nq));
+        if (!candidates.length) return null;
+        const withValue = value ? candidates.filter((item) => compact(item.event.text).includes(compact(value))) : candidates;
+        const pool = withValue.length ? withValue : candidates;
+        if (preferSourceId) {
+          const exact = pool.find((item) =>
+            item.sourceInput.sourceEventId === preferSourceId || item.sourceInput.id === preferSourceId);
+          if (exact) return exact;
+        }
+        return pool[0]!;
+      };
+
+      const succeededFactKeys = new Set<string>();
+      const writeGroundedFact = (
+        field: string,
+        value: string,
+        evInput: { quote: string; sourceEventId?: string },
+        meta: Record<string, unknown> | undefined,
+        extra?: {
+          temporal?: import("../memory-primary/types.js").FactTemporal;
+          validFrom?: string | null;
+          validTo?: string | null;
+          confidence?: number;
+          valueArity?: import("../memory-primary/types.js").FactValueArity;
+          polarity?: import("../memory-primary/types.js").FactPolarity;
+          entity?: string;
+        },
+      ) => {
+        const target = findUserL0ForQuote(evInput.quote, evInput.sourceEventId, value);
+        if (!target) return false;
+        const epistemicStatus = meta?.epistemicStatus === "inferred" ? "inferred"
+          : meta?.epistemicStatus === "unverified" ? "unconfirmed" : "self_reported";
         const outcome = primary.recordFact(actorId, {
-          predicate: f.field,
-          value: f.value,
+          entity: extra?.entity,
+          predicate: field,
+          value,
+          polarity: extra?.polarity,
+          valueArity: extra?.valueArity,
+          temporal: extra?.temporal ?? "current",
+          validFrom: extra?.validFrom ?? null,
+          validTo: extra?.validTo ?? null,
+          observedAt: target.event.eventTime,
+          confidence: extra?.confidence ?? 0.85,
+          epistemic: epistemicStatus,
+          usagePolicy: meta?.usagePolicy === "only_when_asked" ? "only_when_asked" : "background",
+          allowExplicitRelearn: forgottenFields.has(field),
+          sourceEventId: target.event.id,
+          sourceRef: target.sourceInput.sourceRef ?? source ?? null,
+          evidence: {
+            quote: evInput.quote,
+            eventId: target.event.id,
+            sourceRole: "user",
+            observedAt: target.event.eventTime,
+          },
+          metadata: {
+            ...(meta ?? {}),
+            ...(extra?.entity && extra.entity !== "user" ? { objectIsEntity: meta?.objectIsEntity ?? false } : {}),
+            sourceEventIds: [...new Set([
+              ...(Array.isArray(opts?.sourceEventIds) ? opts.sourceEventIds : []),
+              target.sourceInput.sourceEventId ?? target.sourceInput.id ?? target.event.id,
+            ].filter(Boolean))],
+          },
+        });
+        if (outcome.ok) {
+          succeededFactKeys.add(`${field}::${value}::${extra?.polarity ?? "positive"}`);
+          return true;
+        }
+        console.log(`[memory-primary] 事实写入被拒（${outcome.reason}）：${field}`);
+        return false;
+      };
+
+      for (const f of unified?.facts ?? []) {
+        const quotePairs: Array<{ quote: string; sourceEventId?: string }> = [];
+        const seenQ = new Set<string>();
+        const pushQ = (q?: string, sid?: string) => {
+          const t = q?.trim();
+          if (!t || seenQ.has(`${sid ?? ""}|${t}`)) return;
+          seenQ.add(`${sid ?? ""}|${t}`);
+          quotePairs.push({ quote: t, ...(sid ? { sourceEventId: sid } : {}) });
+        };
+        for (const ev of f.metadata?.evidence ?? []) pushQ(ev.quote, ev.sourceEventId ?? undefined);
+        if (f.evidenceQuote) pushQ(f.evidenceQuote);
+        if (!quotePairs.length) {
+          console.warn(`[memory-primary] 跳过无逐字原话证据的 L1：${f.field}`);
+          continue;
+        }
+        const metaRec = (f.metadata as unknown as Record<string, unknown>) ?? undefined;
+        writeGroundedFact(f.field, f.value, quotePairs[0]!, metaRec, {
           temporal: f.temporal ?? "current",
           validFrom: f.validFrom ?? null,
           validTo: f.validTo ?? null,
-          observedAt: opts?.eventTime,
           confidence: typeof f.confidence === "number" ? f.confidence : 0.85,
-          sourceEventId: event.id,
-          sourceRef: source || null,
-          evidence: { quote, eventId: event.id, sourceRole: "user", observedAt: opts?.eventTime },
+          valueArity: (f as unknown as { valueArity?: import("../memory-primary/types.js").FactValueArity }).valueArity,
         });
-        if (!outcome.ok) {
-          console.log(`[memory-primary] 事实写入被拒（${outcome.reason}）：${f.field}`);
-        }
-      }
-      // 用户明确要求忘掉的字段 → 墓碑 + 立即撤投影
-      for (const field of unified?.forget ?? []) {
-        if (field?.trim()) primary.forget(actorId, { predicate: field });
-      }
-      // L2 情景：高重要性事件永久保留，其余为短期流水（14 天 TTL 自动过期）
-      const memories = (unified?.memories ?? []).slice(0, 2);
-      const importance = typeof unified?.importance === "number" ? unified.importance : 0.5;
-      if (memories.length > 0 && (unified?.decision === "remember" || opts?.highSignal)) {
-        for (let i = 0; i < memories.length; i++) {
-          const m = memories[i]!;
-          primary.addEpisode(actorId, {
-            episodeId: `ep:${event.id}:m${i}`,
-            summary: m.slice(0, 240),
-            occurredAt: opts?.eventTime,
-            topics: facts.map((f) => f.field).slice(0, 6),
-            salience: importance,
-            permanent: importance >= 0.75,
-            sourceEventIds: [event.id],
+        for (const extraQ of quotePairs.slice(1, 4)) {
+          writeGroundedFact(f.field, f.value, extraQ, metaRec, {
+            temporal: f.temporal ?? "current",
+            validFrom: f.validFrom ?? null,
+            validTo: f.validTo ?? null,
+            confidence: typeof f.confidence === "number" ? f.confidence : 0.85,
           });
         }
-      } else if (opts?.highSignal) {
-        primary.addEpisode(actorId, {
-          episodeId: `ep:${event.id}:hs`,
-          summary: text.slice(0, 200),
-          occurredAt: opts?.eventTime,
-          salience: 0.6,
-          permanent: false,
-          sourceEventIds: [event.id],
-        });
       }
+
+      for (const op of unified?.profileOps ?? []) {
+        if (op.op === "DELETE") continue;
+        const m = /^([^：:]{1,24})[：:]\s*(.+)$/.exec((op.line ?? "").trim());
+        if (!m) continue;
+        const field = m[1]!.trim();
+        const value = m[2]!.trim();
+        const evQuote = op.metadata?.evidence?.[0]?.quote ?? op.evidenceQuote ?? "";
+        const evSid = op.metadata?.evidence?.[0]?.sourceEventId ?? undefined;
+        if (!evQuote || succeededFactKeys.has(`${field}::${value}::positive`)) continue;
+        writeGroundedFact(field, value, { quote: evQuote, sourceEventId: evSid }, (op.metadata as unknown as Record<string, unknown>) ?? undefined);
+      }
+
+      // 确定性用户自述补充：LLM 漏抽开放式字段或降级无 unified 时，从逐字 user L0 补高置信 L1
+      for (const [evId, entry] of l0ById) {
+        if (entry.role !== "user" || isJunkUtterance(entry.event.text)) continue;
+        for (const d of extractDeterministicUserFacts(entry.event.text)) {
+          const pol = d.polarity ?? "positive";
+          if (succeededFactKeys.has(`${d.field}::${d.value}::${pol}`)) continue;
+          writeGroundedFact(
+            d.field,
+            d.value,
+            { quote: entry.event.text, sourceEventId: evId },
+            { origin: "deterministic_user_rule", epistemicStatus: "self_reported", verification: "grounded" },
+            { polarity: d.polarity, valueArity: d.field === "喜欢" ? "multi" : undefined },
+          );
+        }
+      }
+
+      // 实体关系三元组：LLM relations 主抽 + 确定性高置信补充；全部过 user L0 逐字证据与实体包含校验
+      const relationSeen = new Set<string>();
+      const writeTriple = (draft: RelationTripleDraft) => {
+        const subject = normalizeSubjectEntity(draft.subject);
+        const object = (draft.object ?? "").trim();
+        const predCanon = canonicalRelationPredicate(draft.predicate);
+        if (!subject || !object || subject.length > 40 || object.length > 40 || predicateIsJunk(predCanon)) return;
+        const dKey = `${subject}|${predCanon}|${object}`;
+        if (relationSeen.has(dKey)) return;
+        relationSeen.add(dKey);
+        // 证据原句必须同时包含主体（或主体为「我」）与宾语（quoteContainsValue 大小写/空白容忍）
+        const compactText = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+        const userL0sAll = [...userL0s];
+        const matched = draft.evidenceQuote
+          ? findUserL0ForQuote(draft.evidenceQuote, undefined, object) ?? userL0sAll.find((x) => compactText(x.event.text).includes(compactText(draft.evidenceQuote!)) && compactText(x.event.text).includes(compactText(object)))
+          : null;
+        const l0Pool = matched ? [matched, ...userL0sAll.filter((x) => x !== matched)] : userL0sAll;
+        const target = l0Pool.find((x) => {
+          const ct = compactText(x.event.text);
+          return ct.includes(compactText(object)) && (subject === "user" || ct.includes(compactText(subject)));
+        });
+        if (!target) return;
+        const quote = target.event.text;
+        writeGroundedFact(
+          predCanon.slice(0, 20),
+          object.slice(0, 60),
+          { quote, sourceEventId: target.event.id },
+          { origin: "relation_triple", objectIsEntity: true, epistemicStatus: "self_reported", verification: "grounded" },
+          {
+            entity: subject,
+            valueArity: predCanon === "居住地" ? "single" : relationArity(predCanon),
+            validFrom: draft.validFrom ?? null,
+          },
+        );
+      };
+      for (const r of unified?.relations ?? []) writeTriple(r);
+      for (const [evId, entry] of l0ById) {
+        if (entry.role !== "user" || isJunkUtterance(entry.event.text)) continue;
+        for (const d of extractDeterministicRelationTriples(entry.event.text)) writeTriple(d);
+      }
+
+      // 程序性记忆：从用户原话提炼显式做事规则（内部校验 user L0 与注入安全清洗）
+      for (const [evId, entry] of l0ById) {
+        if (entry.role !== "user") continue;
+        try {
+          primary.learnProceduresFromUtterance(actorId, entry.event);
+        } catch {
+          // 程序性学习失败不阻塞主事实写入
+        }
+      }
+
+      const memories = (unified?.memories ?? []).slice(0, 3);
+      const importance = typeof unified?.importance === "number" ? unified.importance : 0.5;
+      const userEventIds = [...l0ById.values()].filter((x) => x.role === "user").map((x) => x.event.id);
+      if (userEventIds.length > 0 && !isSyntheticActor(actorId)) {
+        const topics = [...new Set([...(unified?.facts ?? []).map((f) => f.field), ...[...succeededFactKeys].map((k) => k.split("::")[0]!)])].slice(0, 6);
+        if (memories.length > 0 && (unified?.decision === "remember" || opts?.highSignal)) {
+          memories.forEach((m, i) => {
+            const matchedIds = userEventIds.filter((eid) => {
+              const et = l0ById.get(eid)?.event.text.trim() ?? "";
+              return et.length >= 4 && m.includes(et.slice(0, Math.min(20, et.length)));
+            });
+            const linkedIds = matchedIds.length > 0 ? matchedIds : userEventIds;
+            const epKey = `${linkedIds.join(",")}:${m.slice(0, 80)}`;
+            primary.addEpisode(actorId, {
+              episodeId: `ep:${createHash("sha1").update(epKey).digest("hex").slice(0, 32)}:${i}`,
+              summary: m.slice(0, 240),
+              occurredAt: l0ById.get(linkedIds[0]!)!.event.eventTime,
+              topics,
+              salience: importance,
+              permanent: importance >= 0.75,
+              sourceEventIds: linkedIds,
+            });
+          });
+        }
+      }
+      return true;
     } catch (err) {
-      console.warn("[memory-primary] 写入失败（降级，不影响旧链路）:", err instanceof Error ? err.message : err);
+      console.warn("[memory-primary] 写入异常（触发上游回灌，不降级独写旧库）:", err instanceof Error ? (err.stack ?? err.message) : err);
+      return false;
     }
   }
 
@@ -276,12 +523,13 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
       highSignal: opts?.highSignal === true,
     });
     if (admission.destination === "drop") return;
-    this.writePrimary(actorId, text, source, {
+    const primaryOk = this.writePrimary(actorId, text, source, {
       sourceRole: opts?.sourceRole ?? record.sourceRole,
       highSignal: opts?.highSignal,
       eventTime: opts?.record?.eventTime,
       record,
     });
+    if (this.primary && !primaryOk) throw new Error("Primary memory write failed");
     const tierMeta = admissionMetadata(admission);
 
     if (this.bridge) {
@@ -353,7 +601,10 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
       highSignal: opts.highSignal,
     });
     if (admission.destination === "drop") return { persisted: true, dropped: true };
-    this.writePrimary(actorId, text, source, opts, unified);
+    // 主库优先且失败关闭：主库写异常时不继续写旧库，避免主库空/旧而旧库单独前进的「双轨漂移」。
+    const primaryOk = this.writePrimary(actorId, text, source, opts, unified);
+    if (this.primary && !primaryOk) return { persisted: false };
+    if (opts.l0Only) return { persisted: true };
     // 2026-12-23 修复：上游已裁决的 memoryTier 优先，重算准入不再覆盖它；
     // 仅当上游未给 tier 时采用准入结果；long_term 一律不设过期时间。
     const upstreamTier = opts.memoryTier === "timeline" || opts.memoryTier === "long_term" ? opts.memoryTier : null;

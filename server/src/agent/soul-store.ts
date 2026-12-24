@@ -289,6 +289,28 @@ export function readSoulDoc(actorId?: string): SoulDoc | null {
 }
 
 /**
+ * 只留在提示词里的段落：`样子` 是 few-shot 示例，不是人设条目。
+ * 它们仍原样写在 SOUL.md 里并由 buildPersonaPrompt 注入系统提示词，
+ * 但不下发给 App / 网页的人设页，也不在编辑器里展示。
+ */
+export const SOUL_PROMPT_ONLY_SECTIONS: ReadonlySet<string> = new Set(["样子"]);
+
+/**
+ * 给前端展示用的人格文档视图：过滤掉 SOUL_PROMPT_ONLY_SECTIONS。
+ *
+ * 当前这些段排在文档末尾，前面各段在数组里的下标与 readSoulDoc 原始下标一致，
+ * 所以编辑页按 sectionIndex 调 updateSoulDocLine 不会错位。
+ */
+export function readSoulDocForUi(actorId?: string): SoulDoc | null {
+  const doc = readSoulDoc(actorId);
+  if (!doc) return null;
+  return {
+    ...doc,
+    sections: doc.sections.filter((s) => !SOUL_PROMPT_ONLY_SECTIONS.has(s.heading.trim())),
+  };
+}
+
+/**
  * 改写冻结层的一句（按 readSoulDoc 的段落序 / 行序定位）。
  *
  * 只在原文对应行上做替换，标题、空行、其余段落一律原样不动；首次写入前
@@ -387,15 +409,14 @@ export type PersonaPromptInput = {
   selfName?: string;
 };
 
-/** 冻结层正文里的名字占位符；用户起名前回落到产品名 */
+/** 冻结层正文里的用户取名占位符；没有用户取名就整句不显示，绝不回落产品名。 */
 const SELF_NAME_TOKEN = "{{AGENT_NAME}}";
-const DEFAULT_SELF_NAME = "NEXTBOT";
 
 let personaCache: { key: string; text: string } | null = null;
 
 /**
  * 唯一的【人格】块：名字自我认知 + 冻结层正文 + 称呼行 + 演化层几条默契。
- * 冻结层正文里的 {{AGENT_NAME}} 按用户起的名字替换（缺省回落产品名）。
+ * 冻结层正文里的 {{AGENT_NAME}} 按用户起的名字替换；用户没起名时含占位符的句子整句不显示（不回落产品名）。
  * 演化层按 actor 分文件（2026-12-13 账号隔离：一个账号的默契/称呼习惯
  * 绝不能被另一个账号的 prompt 读到）。
  * 全空返回空串（零注入）。mtime 为缓存键，文件一动即重算。
@@ -414,7 +435,7 @@ export function buildPersonaPrompt(input: PersonaPromptInput = {}): string {
   }
   const alias = input.userAlias?.trim() ?? "";
   const identityLine = input.identityLine?.trim() ?? "";
-  const selfName = input.selfName?.trim() || DEFAULT_SELF_NAME;
+  const selfName = input.selfName?.trim() ?? "";
   const cacheKey = `${actorId ?? ""}|${soulStamp}|${dispositionStamp}|${alias}|${identityLine}|${selfName}`;
   if (personaCache?.key === cacheKey) return personaCache.text;
 
@@ -422,7 +443,13 @@ export function buildPersonaPrompt(input: PersonaPromptInput = {}): string {
   if (identityLine) sections.push(identityLine);
   if (soulPath) {
     try {
-      const raw = readFileSync(soulPath, "utf8").split(SELF_NAME_TOKEN).join(selfName);
+      const rawDoc = readFileSync(soulPath, "utf8");
+      const raw = selfName
+        ? rawDoc.split(SELF_NAME_TOKEN).join(selfName)
+        : rawDoc
+            .split("\n")
+            .filter((line) => !line.includes(SELF_NAME_TOKEN))
+            .join("\n");
       const prose = soulProse(raw);
       if (prose) sections.push(prose);
     } catch {

@@ -1,0 +1,289 @@
+TAP version 13
+# [llm-timing] tool-wave model=mock-model wave=0 firstRaw=2ms firstDelta=-ms total=3ms streamed=0 raw=0
+# [prefix-watchdog] cold stage=main_chat_tools sess=auto-bg-main_chat_tools|main_chat_tools tools=e3e36d77(1) system=d253601e
+# [llm-timing] tool-wave model=mock-model wave=1 firstRaw=1ms firstDelta=4ms total=5ms streamed=5 raw=5
+# [turn-trace] {"sessionId":"auto-bg-main_chat_tools","ts":1798049844244,"stage":"main_chat_tools","model":"mock-model","visibleTools":1,"deferredActive":false,"deferredCount":0,"waves":2,"toolCalls":[{"name":"browser_task","ok":true,"ms":35,"budgetMs":320000,"outcome":"success","timedOut":false,"viaRequestCard":false,"acquisition":"visible"}],"finalTextChars":5,"durationMs":52}
+# [llm-timing] tool-wave model=mock-model wave=0 firstRaw=2ms firstDelta=-ms total=2ms streamed=0 raw=0
+# [prefix-watchdog] cold stage=task_plane_fast sess=auto-bg-task_plane_fast|task_plane_fast tools=e3e36d77(1) system=d253601e
+# [llm-timing] tool-wave model=mock-model wave=1 firstRaw=1ms firstDelta=2ms total=2ms streamed=5 raw=5
+# [turn-trace] {"sessionId":"auto-bg-task_plane_fast","ts":1798049844300,"stage":"task_plane_fast","model":"mock-model","visibleTools":1,"deferredActive":false,"deferredCount":0,"waves":2,"toolCalls":[{"name":"browser_task","ok":true,"ms":3,"budgetMs":320000,"outcome":"success","timedOut":false,"viaRequestCard":false,"acquisition":"visible"}],"finalTextChars":5,"durationMs":9}
+# Subtest: 工具级后台配置
+    # Subtest: chat 面 browser_task 自动转后台：不内联执行，回执 queued + taskId
+    ok 1 - chat 面 browser_task 自动转后台：不内联执行，回执 queued + taskId
+      ---
+      duration_ms: 61.3649
+      type: 'test'
+      ...
+    # Subtest: task_plane 面不二次转后台（避免递归），按原逻辑内联执行
+    ok 2 - task_plane 面不二次转后台（避免递归），按原逻辑内联执行
+      ---
+      duration_ms: 10.7211
+      type: 'test'
+      ...
+    # Subtest: 策略：快 code.run 内联，长超时/大段代码/longRunning 转后台
+    ok 3 - 策略：快 code.run 内联，长超时/大段代码/longRunning 转后台
+      ---
+      duration_ms: 0.4552
+      type: 'test'
+      ...
+    1..3
+ok 1 - 工具级后台配置
+  ---
+  duration_ms: 73.9862
+  type: 'suite'
+  ...
+# Subtest: 审批收件箱：confirm_required 工单可列出且不暴露 resumeToken；仅归属人可见、过期后消失
+ok 2 - 审批收件箱：confirm_required 工单可列出且不暴露 resumeToken；仅归属人可见、过期后消失
+  ---
+  duration_ms: 14.7566
+  type: 'test'
+  ...
+# Subtest: 审批收件箱：approve → 面内签发 token 并只执行一次；重复确认与越权均失败
+ok 3 - 审批收件箱：approve → 面内签发 token 并只执行一次；重复确认与越权均失败
+  ---
+  duration_ms: 13.4059
+  type: 'test'
+  ...
+# Subtest: 审批收件箱：decline → 不执行副作用且工单转 cancelled；不存在/过期工单解析失败
+ok 4 - 审批收件箱：decline → 不执行副作用且工单转 cancelled；不存在/过期工单解析失败
+  ---
+  duration_ms: 7.3716
+  type: 'test'
+  ...
+# Subtest: ApprovalInboxService：delegation 来源进收件箱（spend=true）且 resolve 可批准/拒绝
+ok 5 - ApprovalInboxService：delegation 来源进收件箱（spend=true）且 resolve 可批准/拒绝
+  ---
+  duration_ms: 6.892
+  type: 'test'
+  ...
+# Subtest: 生产 manifest：关键资金/外部写动作已恢复 needsUserConfirm 且不与 autonomous 冲突
+ok 6 - 生产 manifest：关键资金/外部写动作已恢复 needsUserConfirm 且不与 autonomous 冲突
+  ---
+  duration_ms: 27.4564
+  type: 'test'
+  ...
+# Subtest: telemetry：空面快照全零；完成后统计状态/耗时/token/待确认数
+ok 7 - telemetry：空面快照全零；完成后统计状态/耗时/token/待确认数
+  ---
+  duration_ms: 21.1241
+  type: 'test'
+  ...
+# Subtest: 生成入口 schema 与 manifest 同构：action enum 全覆盖、required=[action]、仅 action 属性、带动作清单
+ok 8 - 生成入口 schema 与 manifest 同构：action enum 全覆盖、required=[action]、仅 action 属性、带动作清单
+  ---
+  duration_ms: 5.517
+  type: 'test'
+  ...
+# Subtest: 现役复合专家槽与统一协议对齐：action enum 覆盖 manifest 且描述含动作清单
+ok 9 - 现役复合专家槽与统一协议对齐：action enum 覆盖 manifest 且描述含动作清单
+  ---
+  duration_ms: 0.5488
+  type: 'test'
+  ...
+# Subtest: 入口执行错误协议：非法 action 回显+列全动作；缺必填参数点名缺失字段与动作说明
+ok 10 - 入口执行错误协议：非法 action 回显+列全动作；缺必填参数点名缺失字段与动作说明
+  ---
+  duration_ms: 0.9295
+  type: 'test'
+  ...
+# Subtest: schema 体积守卫：主 Agent 可见面出站瘦身后受控（不回涨）
+ok 11 - schema 体积守卫：主 Agent 可见面出站瘦身后受控（不回涨）
+  ---
+  duration_ms: 8.3251
+  type: 'test'
+  ...
+# Subtest: 路由评测集覆盖 14 专家槽与基础设施槽，语料为常驻 24 槽规模
+ok 12 - 路由评测集覆盖 14 专家槽与基础设施槽，语料为常驻 24 槽规模
+  ---
+  duration_ms: 11.4658
+  type: 'test'
+  ...
+# Subtest: 路由评测基线：top-3 ≥ 88%、top-1 ≥ 70%、动作合法性 100%
+ok 13 - 路由评测基线：top-3 ≥ 88%、top-1 ≥ 70%、动作合法性 100%
+  ---
+  duration_ms: 209.8803
+  type: 'test'
+  ...
+# Subtest: P0-4 步骤级审批与断点续跑：自填 confirmed 无效，批准后续跑不重放已完成步骤，全量 token 入账
+ok 14 - P0-4 步骤级审批与断点续跑：自填 confirmed 无效，批准后续跑不重放已完成步骤，全量 token 入账
+  ---
+  duration_ms: 38.3392
+  type: 'test'
+  ...
+# Subtest: P0-3 逐轮 usage 入账：needs_input/partial 不漏 token，循环轮上限给最后一次 final 留机会
+ok 15 - P0-3 逐轮 usage 入账：needs_input/partial 不漏 token，循环轮上限给最后一次 final 留机会
+  ---
+  duration_ms: 2.8219
+  type: 'test'
+  ...
+# Subtest: P0-1/P1-6 双通道回执与路径归一：主上下文信封精简、顶层保留 UI 原始字段，首次与缓存同构
+ok 16 - P0-1/P1-6 双通道回执与路径归一：主上下文信封精简、顶层保留 UI 原始字段，首次与缓存同构
+  ---
+  duration_ms: 9.5574
+  type: 'test'
+  ...
+# Subtest: P1-5/P0-4 边界：缺参 paramSpec 短路不执行旧工具；assessToolStepRisk 不误伤普通标签操作；描述不截断约束
+not ok 17 - P1-5/P0-4 边界：缺参 paramSpec 短路不执行旧工具；assessToolStepRisk 不误伤普通标签操作；描述不截断约束
+  ---
+  duration_ms: 4.3077
+  type: 'test'
+  location: 'E:\\ws-project\\NextBot\\server\\test\\subagent-optimization.test.ts:1:10445'
+  failureType: 'testCodeFailure'
+  error: |-
+    remember 参数约束说明应完整保留不被截断：【记忆与技能专家·专家入口】记备忘/记一下/记住用 remember 写入；回忆对话用 recall 系列。
+    动作：recall=查替用户做过的操作事件审计（非对话回忆，回忆事用…｜recall_episodic(query)=回查当前会话原始对话（必填 query；k）｜recall_history(query)=跨会话回查历史对话原文（必填 query；k）｜invalidate(reason)=作废一条记忆来源或断言（必填 reason…｜forget(target)=定向遗忘具体对象（必填 target；scope/reason）｜timeline=行为审计时间线（limit）｜skill_list=列出可用技能索引｜skill_view(name)=读技能详情（必填 name；mode/section）｜skill_manage(op,name)=管理技能（op=create/patch/delete；必填 name，patch 用 oldString/newString）｜skill_run(name)=执行已安装的技能（必填 name；参数放 args 对象）｜remember(content,evidence_quote)=记备忘/记一下/记住某事就写入长期记忆，不建日程…｜observe_user=用户活动状态推断
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: true
+  actual: false
+  operator: '=='
+  stack: |-
+    TestContext.<anonymous> (E:\ws-project\NextBot\server\test\subagent-optimization.test.ts:271:10)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1047:25)
+    Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+    Test.postRun (node:internal/test_runner/test:1173:19)
+    Test.run (node:internal/test_runner/test:1101:12)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: 协议：AgentManifest 校验与隔离栅栏
+ok 18 - 协议：AgentManifest 校验与隔离栅栏
+  ---
+  duration_ms: 10.4301
+  type: 'test'
+  ...
+# Subtest: 协议：TaskBrief 拒绝空泛 intent 与空 params；ResultEnvelope 拒绝脏数据
+ok 19 - 协议：TaskBrief 拒绝空泛 intent 与空 params；ResultEnvelope 拒绝脏数据
+  ---
+  duration_ms: 4.9779
+  type: 'test'
+  ...
+# Subtest: 协议：dedupeKey 稳定且忽略易变字段；回执 ≤ digest+facts
+ok 20 - 协议：dedupeKey 稳定且忽略易变字段；回执 ≤ digest+facts
+  ---
+  duration_ms: 2.495
+  type: 'test'
+  ...
+# Subtest: AgentRegistry：只认常驻槽位与声明的别名，未声明 action 不劫持
+ok 21 - AgentRegistry：只认常驻槽位与声明的别名，未声明 action 不劫持
+  ---
+  duration_ms: 11.5674
+  type: 'test'
+  ...
+# Subtest: resolveSubagentMode：全量收编后默认 on；off/observe 显式回滚
+ok 22 - resolveSubagentMode：全量收编后默认 on；off/observe 显式回滚
+  ---
+  duration_ms: 0.3074
+  type: 'test'
+  ...
+# Subtest: 子 Agent 运行时：越界工具被隔离栅栏拒绝
+ok 23 - 子 Agent 运行时：越界工具被隔离栅栏拒绝
+  ---
+  duration_ms: 1.2692
+  type: 'test'
+  ...
+# Subtest: 子 Agent 运行时：连续无进展 3 步熔断为 partial
+ok 24 - 子 Agent 运行时：连续无进展 3 步熔断为 partial
+  ---
+  duration_ms: 0.9613
+  type: 'test'
+  ...
+# Subtest: 子 Agent 运行时：工具调用预算用尽返回 partial；abort 返回 cancelled
+ok 25 - 子 Agent 运行时：工具调用预算用尽返回 partial；abort 返回 cancelled
+  ---
+  duration_ms: 0.7384
+  type: 'test'
+  ...
+# Subtest: 编排面 inline：轻 action 直接完成，原回执保留 + 信封受信，主上下文回执不含正文
+ok 26 - 编排面 inline：轻 action 直接完成，原回执保留 + 信封受信，主上下文回执不含正文
+  ---
+  duration_ms: 11.8373
+  type: 'test'
+  ...
+# Subtest: 编排面 async：plan 立即回 accepted 回执，后台完成并触发 onCompleted；规划类非白名单动作不命中 completed 缓存
+ok 27 - 编排面 async：plan 立即回 accepted 回执，后台完成并触发 onCompleted；规划类非白名单动作不命中 completed 缓存
+  ---
+  duration_ms: 23.6406
+  type: 'test'
+  ...
+# Subtest: 编排面缓存治理：cacheableActions 白名单只读动作命中缓存且回执同构，写动作不被缓存吞掉
+ok 28 - 编排面缓存治理：cacheableActions 白名单只读动作命中缓存且回执同构，写动作不被缓存吞掉
+  ---
+  duration_ms: 9.6153
+  type: 'test'
+  ...
+# Subtest: 编排面：inline 超过 deadline 自动转 async（不重派、进度不丢）
+ok 29 - 编排面：inline 超过 deadline 自动转 async（不重派、进度不丢）
+  ---
+  duration_ms: 12090.7053
+  type: 'test'
+  ...
+# Subtest: 编排面：相同 dedupeKey 并发挂接同一工单，不重复创建
+ok 30 - 编排面：相同 dedupeKey 并发挂接同一工单，不重复创建
+  ---
+  duration_ms: 16.4643
+  type: 'test'
+  ...
+# Subtest: 审批：needsUserConfirm 动作先停在 confirm_required，只认绑定 jobId+action+argsHash 的一次性 token
+ok 31 - 审批：needsUserConfirm 动作先停在 confirm_required，只认绑定 jobId+action+argsHash 的一次性 token
+  ---
+  duration_ms: 4.9035
+  type: 'test'
+  ...
+# Subtest: 续跑：needs_input → 用户补充 → 同 jobId 重入完成；cancel 立即转 cancelled
+ok 32 - 续跑：needs_input → 用户补充 → 同 jobId 重入完成；cancel 立即转 cancelled
+  ---
+  duration_ms: 25.8951
+  type: 'test'
+  ...
+# Subtest: JobStore：终态落盘可读回；过期清理
+ok 33 - JobStore：终态落盘可读回；过期清理
+  ---
+  duration_ms: 7.0197
+  type: 'test'
+  ...
+# Subtest: observe 模式：执行路径不变，仅估算主上下文可省 token
+ok 34 - observe 模式：执行路径不变，仅估算主上下文可省 token
+  ---
+  duration_ms: 1.6343
+  type: 'test'
+  ...
+# Subtest: ToolContextFactory × 委派：off 保持旧路径；on 的 plan 移交后台任务面；route 内联单发并附委派标签
+ok 35 - ToolContextFactory × 委派：off 保持旧路径；on 的 plan 移交后台任务面；route 内联单发并附委派标签
+  ---
+  duration_ms: 6.8517
+  type: 'test'
+  ...
+# Subtest: ToolContextFactory × 委派：observe 不改变回执，只累计可省 token
+ok 36 - ToolContextFactory × 委派：observe 不改变回执，只累计可省 token
+  ---
+  duration_ms: 1.9534
+  type: 'test'
+  ...
+# Subtest: 单发专家：rawOutcome 原样保留，渲染链路字段不丢
+ok 37 - 单发专家：rawOutcome 原样保留，渲染链路字段不丢
+  ---
+  duration_ms: 3.0972
+  type: 'test'
+  ...
+# Subtest: 全量收编：默认注册表含 14 个内置专家，24 常驻槽全部有归属或直管
+ok 38 - 全量收编：默认注册表含 14 个内置专家，24 常驻槽全部有归属或直管
+  ---
+  duration_ms: 1.367
+  type: 'test'
+  ...
+# Subtest: 全量收编：actionTools 路由把入口 action 剥掉并转发 forwardAction
+ok 39 - 全量收编：actionTools 路由把入口 action 剥掉并转发 forwardAction
+  ---
+  duration_ms: 7.6326
+  type: 'test'
+  ...
+1..39
+# tests 41
+# suites 1
+# pass 40
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 13446.706

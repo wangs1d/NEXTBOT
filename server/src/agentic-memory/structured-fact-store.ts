@@ -39,6 +39,7 @@ import { tokenize } from "../services/memory-record-utils.js";
 import { contentRevision, detachClaimSources, independentEvidenceCount, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 import { peekMemorySuppressionStore } from "./memory-suppression.js";
 import { rankFactsBySalience, renderElidedNotice } from "./fact-salience.js";
+import { inferFreshnessDomain, relativeAgeLabel, staleRecordHint } from "./time-anchor.js";
 
 /**
  * 事实时态（2026-10-19 时间锚定）：
@@ -1605,7 +1606,15 @@ export class StructuredFactStore {
       const muted = opts?.suppressedFields?.has(f.field)
         ? "〔用户要求别再主动提；他问起时才回答〕"
         : "";
-      return `- ${f.field}：${f.value}（${updatedAt} 记录${eventSuffix}）${historyLine}${grounded}${lowConfidence}${muted}`;
+      const age = relativeAgeLabel(f.updatedAt);
+      const climate = {
+        domain: inferFreshnessDomain(`${f.field}：${f.value}`),
+        seenCount: f.confirmCount,
+        firstSeenAt: f.createdAt,
+      };
+      const staleText = staleRecordHint(f.updatedAt, Date.now(), climate);
+      const stale = staleText ? `〔${staleText}〕` : "";
+      return `- ${f.field}：${f.value}（${updatedAt} 记录${age ? `，${age}` : ""}${eventSuffix}）${stale}${historyLine}${grounded}${lowConfidence}${muted}`;
     });
     const pastLines = pastOnly
       .slice(0, 8)

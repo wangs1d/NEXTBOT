@@ -27,14 +27,22 @@ const outIdx = args.indexOf("--out");
 const outPath = outIdx >= 0 ? args[outIdx + 1]! : path.resolve(`memory-e2e-${mode}.json`);
 
 const tmpDir = mkdtempSync(path.join(os.tmpdir(), `nb-mem-e2e-${mode}-`));
-process.env.NEXTBOT_DATA_DIR = tmpDir;
-process.env.PA_DATA_DIR = tmpDir;
-process.env.AGENT_AGENTIC_MEMORY_DIR = path.join(tmpDir, "agentic_memory");
 process.env.AGENT_MEMORY_UNIFIED_EXTRACT_ENABLED = "1";
 process.env.AGENT_MEMORY_CONSOLIDATION_DEBOUNCE_MS = "600000";
 
 const { loadServerEnv } = await import("../src/config/load-server-env.js");
 loadServerEnv();
+// 在切换到隔离数据目录前解析平台真实模型配置，再注册给统一模型层（llm 模式走真模型、记忆仍隔离在临时库）
+const { resolvePrimaryLlmClientConfig } = await import("../src/external-model/resolve-provider.js");
+const { registerPlatformLlmConfig } = await import("../src/external-model/unified-llm.js");
+const realPlatformCfg = resolvePrimaryLlmClientConfig();
+if (mode === "llm") {
+  registerPlatformLlmConfig(() =>
+    realPlatformCfg
+      ? { apiKey: realPlatformCfg.apiKey, baseURL: realPlatformCfg.baseURL, model: realPlatformCfg.model }
+      : null,
+  );
+}
 process.env.NEXTBOT_DATA_DIR = tmpDir;
 process.env.PA_DATA_DIR = tmpDir;
 process.env.AGENT_AGENTIC_MEMORY_DIR = path.join(tmpDir, "agentic_memory");

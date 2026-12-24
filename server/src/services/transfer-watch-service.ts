@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 /**
  * 接驳提醒调度器（travel-upgrade-plan P2，travel-transfer-watch）。
  *
@@ -86,7 +87,7 @@ const TYPE_LABEL: Record<TravelTransferSegment['type'], string> = {
 };
 
 export class TransferWatchService {
-  private timer: NodeJS.Timeout | null = null;
+  private timer: (() => void) | null = null;
   /** 已提醒表：`planId:no:phase` → true（内存；重启重问一次可接受，宁重勿失） */
   private readonly sent = new Set<string>();
 
@@ -94,11 +95,22 @@ export class TransferWatchService {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => this.tick().catch(() => {}), 60_000);
+    this.timer = backgroundRuntime.schedule({
+      name: `transfer-watch:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "travel",
+      criticality: "high",
+      intervalMs: 60_000,
+      firstDelayMs: 60_000,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: async () => {
+        await this.tick().catch(() => {});
+      },
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
   }
 

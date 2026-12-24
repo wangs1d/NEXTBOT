@@ -25,6 +25,12 @@ export interface ImportantDay {
   notes?: string;
   /** 距今天数：0=今天，1=明天…… */
   daysUntil: number;
+  /** 历法：solar 公历（默认）/ lunar 农历（date 为农历月日） */
+  calendar?: "solar" | "lunar";
+  /** 纪念日起始年份（「第 N 周年」） */
+  sinceYear?: number;
+  /** 下一次发生的公历日期（YYYY-MM-DD；农历由 ImportantDateService 换算后带上） */
+  nextSolarDate?: string;
 }
 
 /** AgentMemorySyncService 的最小依赖接口（读 important_dates KV，避免重类型耦合） */
@@ -73,6 +79,17 @@ export function daysUntilMMdd(mmdd: string, now: Date = new Date()): number {
   return Math.round((target.getTime() - todayStart.getTime()) / 86_400_000);
 }
 
+/** 计算 YYYY-MM-DD 距今天数（0=今天；负数返回 -1）。用于农历换算后的真实公历日期。 */
+export function daysUntilYmd(ymd: string, now: Date = new Date()): number {
+  const m = ymd.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!m) return -1;
+  const target = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (target.getTime() < 0 || Number.isNaN(target.getTime())) return -1;
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.round((target.getTime() - todayStart.getTime()) / 86_400_000);
+  return diff >= 0 ? diff : -1;
+}
+
 /**
  * 读取 7 天窗口内的近期重要日子（确定性，无 LLM）。
  * 存储缺失 / 格式异常 → 空数组（调用方整块省略）。
@@ -99,11 +116,19 @@ export function readUpcomingImportantDays(
         type?: unknown;
         relationship?: unknown;
         notes?: unknown;
+        calendar?: unknown;
+        sinceYear?: unknown;
+        nextSolarDate?: unknown;
       };
       if (typeof rec.name !== "string" || !rec.name.trim()) continue;
       if (typeof rec.date !== "string") continue;
-      const daysUntil = daysUntilMMdd(rec.date, now);
+      // 农历/跨年：优先用服务换算好的下一次公历日期算天数；没有时（旧数据）回退 MM-DD。
+      const daysUntil =
+        typeof rec.nextSolarDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.nextSolarDate)
+          ? daysUntilYmd(rec.nextSolarDate, now)
+          : daysUntilMMdd(rec.date, now);
       if (daysUntil < 0 || daysUntil > windowDays) continue;
+      const sinceYear = Number(rec.sinceYear);
       days.push({
         id: typeof rec.id === "string" && rec.id ? rec.id : `${rec.name}|${rec.date}`,
         name: rec.name.trim(),
@@ -114,6 +139,11 @@ export function readUpcomingImportantDays(
           : {}),
         ...(typeof rec.notes === "string" && rec.notes.trim() ? { notes: rec.notes.trim() } : {}),
         daysUntil,
+        ...(rec.calendar === "lunar" ? { calendar: "lunar" as const } : {}),
+        ...(Number.isInteger(sinceYear) && sinceYear >= 1900 && sinceYear <= 2100 ? { sinceYear } : {}),
+        ...(typeof rec.nextSolarDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rec.nextSolarDate)
+          ? { nextSolarDate: rec.nextSolarDate }
+          : {}),
       });
     }
     return days.sort((a, b) => a.daysUntil - b.daysUntil).slice(0, max);

@@ -206,7 +206,10 @@ class AgentArchiveApi {
 
   String _fillName(String text, String agentName) {
     final String name = agentName.trim();
-    if (name.isEmpty) return text;
+    if (name.isEmpty) {
+      // 用户还没给 agent 取名：占位句直接不显示，不用产品名兜底
+      return text.contains("{{AGENT_NAME}}") ? "" : text;
+    }
     return text.replaceAll("{{AGENT_NAME}}", name);
   }
 

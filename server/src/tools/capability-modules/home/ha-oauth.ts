@@ -1,91 +1,216 @@
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-
-import { getDataDir } from "../../../config/data-dir.js";
-
 /**
- * Home Assistant OAuth2（OAuth 2 + IndieAuth 扩展）授权链路（2026-12-22，手机端最简绑定）。
+ * Home Assistant OAuth 2.0 —— 每个用户自己的 HA 实例，各自授权、加密保存、自动续期。
  *
- * 为什么走 OAuth 而不是手贴长期令牌：
- *   - 主流手机 App（HA Companion 自身）就是 `/auth/authorize` → 登录/允许 → 回调带 code →
- *     `POST /auth/token` 换 access_token(30min) + refresh_token（90 天未用才过期）；
- *   - 用户只点一次「允许」，不需要去 HA 个人资料页找「长期访问令牌」复制粘贴 183 字符。
+ * 手机端标准 OAuth Authorization Code + PKCE(S256) 流程：
+ *   1. NextBot 服务端生成 state/verifier，打开 HA `/auth/authorize`；
+ *   2. 用户在自己的 HA 登录并授权，HA 回调 `nextbot://home-auth?code&state`；
+ *   3. App 把 code+state 交给本机 NextBot，服务端用 PKCE 换 access/refresh token；
+ *   4. access_token 到期前自动刷新；401 时也可强制刷新一次；
+ *   5. refresh token 支持撤销，断开连接后删除本用户的配置。
  *
- * HA 的 IndieAuth 规则（已对照 HA 2026.12.3 源码 `components/auth/indieauth.py` 核实）：
- *   - 没有 client 注册接口；client_id 必须是一个 http(s) URL（不能带 fragment），
- *     且 HA 服务端会 GET 该 URL 的前 10KB，找 `<link rel="redirect_uri" href="...">`
- *     或 OAuth Client ID Metadata Document（JSON）；原生 App 回调用自定义 scheme
- *     （`nextbot://home-auth`）正是靠这行 link 标签被放行；
- *   - refresh_token 绑定了授权时用的 client_id，刷新时必须带同一个 client_id。
- *
- * 因此本模块提供：
- *   1. `homeConfigFilePath()`：与 handlers 共用的配置文件路径；
- *   2. PKCE（S256）+ 一次性 state 的授权 URL 生成；
- *   3. code → token 兑换、refresh_token 续期、配置持久化；
- *   4. `client_id` 落地页 HTML（`/api/home/oauth/client` 路由直接返回它）。
+ * 存储安全：
+ *   - 默认按 actorId 哈希分文件，互不信任的用户不会读到同一个 HA 配置；
+ *   - access/refresh token 使用 AES-256-GCM 加密，URL/到期时间等元数据保持明文便于诊断；
+ *   - 旧版单文件、明文配置在第一次按 actor 读取时自动迁移；
+ *   - 显式 NEXTBOT_HOME_ASSISTANT_CONFIG_FILE 仍用于单用户兼容和自动化测试。
  */
+
+import {
+  existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync,
+} from "node:crypto";
+import { getDataDir } from "../../../config/data-dir.js";
+import type { HomeAssistantConfig } from "./handlers.js";
 
 export const HOME_CONFIG_FILENAME = "home-assistant.json";
 export const HA_OAUTH_PENDING_FILENAME = "home-oauth-pending.json";
-export const HA_OAUTH_REDIRECT_URI = "nextbot://home-auth";
-
-/** 授权链接有效期（state 超过 15 分钟即作废，需重新点「连接」） */
+export const HA_OAUTH_CALLBACK_SCHEME = "nextbot://home-auth";
+export const HA_OAUTH_REDIRECT_URI = HA_OAUTH_CALLBACK_SCHEME;
 export const HA_OAUTH_PENDING_TTL_MS = 15 * 60 * 1000;
+export const HA_OAUTH_PENDING_MAX = 20;
+export const HA_REFRESH_LEEWAY_MS = 60_000;
+export const HA_TOKEN_REQUEST_TIMEOUT_MS = 10_000;
+export const HA_OAUTH_CLIENT_ROUTE = "/api/home/oauth/client";
+export const HA_OAUTH_API_EXCHANGE_ROUTE = "/api/home/oauth/exchange";
 
-export function homeConfigFilePath(): string {
-  const override = process.env.NEXTBOT_HOME_ASSISTANT_CONFIG?.trim();
-  if (override) return resolve(override);
-  return join(getDataDir(), HOME_CONFIG_FILENAME);
-}
+const HOME_SCOPED_DIR = "home-assistant";
+const SECRET_ENV = "NEXTBOT_HOME_DATA_SECRET";
 
-export function haOAuthPendingFilePath(): string {
-  return join(dirname(homeConfigFilePath()), HA_OAUTH_PENDING_FILENAME);
-}
-
-/** 落盘的 HA 配置（长期令牌形态只有 url+token；OAuth 形态多 refresh_token / 过期时间 / client_id） */
 export type HaStoredConfig = {
   url: string;
+  auth?: "oauth" | "long_lived";
   token: string;
-  auth?: "oauth";
   refresh_token?: string;
-  /** access_token 过期时间（epoch ms） */
   expires_at?: number;
   client_id?: string;
   redirect_uri?: string;
+  /** 运行期归属，不写入配置文件 */
+  actor_id?: string;
 };
 
 export type HaOAuthPending = {
   state: string;
-  url: string;
   code_verifier: string;
+  ha_url?: string;
+  /** 兼容早期调用方；写入时同时保存 ha_url。 */
+  url?: string;
   client_id: string;
   redirect_uri: string;
-  actor_id: string;
   created_at: number;
+  expires_at: number;
+  actor_id?: string;
 };
 
-export function isHaOAuthConfig(cfg: { auth?: string }): boolean {
-  return cfg.auth === "oauth";
+type HaStoredConfigFile = {
+  version: 2;
+  url: string;
+  auth: "oauth" | "long_lived";
+  expires_at?: number;
+  client_id?: string;
+  redirect_uri?: string;
+  credentials_encrypted: string;
+};
+
+type HaOAuthResult = { ok: true; config: HaStoredConfig } | { ok: false; error: string; retryable?: boolean };
+type HaRefreshResult = { ok: true; config: HaStoredConfig; refreshed: boolean } | { ok: false; error: string; reauthRequired?: boolean };
+
+// ─────────────────────────── 路径 / 用户隔离 ───────────────────────────
+
+function actorKey(actorId?: string): string | null {
+  const id = actorId?.trim();
+  return id ? createHash("sha256").update(`nextbot-home-v1:${id}`).digest("hex").slice(0, 24) : null;
 }
 
-function base64url(buf: Buffer): string {
-  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+function configFileOverride(): string | undefined {
+  return process.env.NEXTBOT_HOME_ASSISTANT_CONFIG_FILE?.trim() || process.env.NEXTBOT_HOME_ASSISTANT_CONFIG?.trim() || undefined;
 }
 
-/** PKCE：verifier 64 字符（RFC 7636 允许 43–128 的 unreserved 字符），challenge = base64url(sha256(verifier)) */
-export function createHaPkce(): { verifier: string; challenge: string } {
-  const verifier = base64url(randomBytes(48));
-  const challenge = base64url(createHash("sha256").update(verifier, "ascii").digest());
-  return { verifier, challenge };
-}
-
-/** client_id 落地页 / client 标识：优先环境变量，其次由本次请求的公网地址推导 */
-export function resolveHaOAuthClientId(publicBase: string): string {
-  const override = process.env.NEXTBOT_HA_OAUTH_CLIENT_ID?.trim();
+export function homeConfigFilePath(actorId?: string): string {
+  const override = configFileOverride();
   if (override) return override;
-  const base = publicBase.trim().replace(/\/+$/, "");
-  return `${base}/api/home/oauth/client`;
+  const key = actorKey(actorId);
+  if (key) return join(getDataDir(), HOME_SCOPED_DIR, `${key}.json`);
+  return join(getDataDir(), HOME_CONFIG_FILENAME);
+}
+
+function legacyHomeConfigFilePath(): string {
+  return join(getDataDir(), HOME_CONFIG_FILENAME);
+}
+
+export function haOAuthPendingFilePath(actorId?: string): string {
+  const override = configFileOverride();
+  if (override) return join(dirname(override), HA_OAUTH_PENDING_FILENAME);
+  const key = actorKey(actorId);
+  if (key) return join(getDataDir(), HOME_SCOPED_DIR, `${key}.pending.json`);
+  return join(getDataDir(), HA_OAUTH_PENDING_FILENAME);
+}
+
+// ─────────────────────────── 加密 / 原子写入 ───────────────────────────
+
+function deriveHomeKey(): Buffer {
+  const secret =
+    process.env[SECRET_ENV]?.trim() ||
+    process.env.BROWSER_SESSION_SECRET?.trim() ||
+    process.env.SESSION_SECRET?.trim();
+  if (!secret && process.env.NODE_ENV === "production") {
+    throw new Error(`生产环境必须配置 ${SECRET_ENV}（或复用 BROWSER_SESSION_SECRET / SESSION_SECRET），不能用内建开发密钥保护家居令牌`);
+  }
+  return scryptSync(secret || "dev-insecure-nextbot-home-key-change-me", "nextbot-home-oauth-v1", 32);
+}
+
+function encryptCredentials(value: { token: string; refresh_token?: string }): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", deriveHomeKey(), iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(value), "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, encrypted]).toString("base64");
+}
+
+function decryptCredentials(payload: string): { token: string; refresh_token?: string } {
+  const buf = Buffer.from(payload, "base64");
+  if (buf.length < 28) throw new Error("无效的 HA 加密令牌载荷");
+  const decipher = createDecipheriv("aes-256-gcm", deriveHomeKey(), buf.subarray(0, 12));
+  decipher.setAuthTag(buf.subarray(12, 28));
+  const plain = Buffer.concat([
+    decipher.update(buf.subarray(28)),
+    decipher.final(),
+  ]);
+  return JSON.parse(plain.toString("utf8")) as { token: string; refresh_token?: string };
+}
+
+function atomicWriteJson(file: string, value: unknown): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(temp, file);
+  } finally {
+    if (existsSync(temp)) rmSync(temp, { force: true });
+  }
+}
+
+function readPendingFile(actorId?: string): HaOAuthPending[] {
+  const file = haOAuthPendingFilePath(actorId);
+  if (!existsSync(file)) return [];
+  try {
+    const arr = JSON.parse(readFileSync(file, "utf8")) as HaOAuthPending[];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingFile(list: HaOAuthPending[], actorId?: string): void {
+  atomicWriteJson(haOAuthPendingFilePath(actorId), list);
+}
+
+export function createHaOAuthPending(input: Omit<HaOAuthPending, "state" | "code_verifier" | "created_at" | "expires_at">): HaOAuthPending {
+  const now = Date.now();
+  const list = readPendingFile(input.actor_id).filter((p) => p.expires_at > now);
+  const pending: HaOAuthPending = {
+    ...input,
+    url: input.ha_url,
+    ha_url: input.ha_url,
+    state: randomBytes(24).toString("base64url"),
+    code_verifier: randomBytes(48).toString("base64url"),
+    created_at: now,
+    expires_at: now + HA_OAUTH_PENDING_TTL_MS,
+  };
+  list.push(pending);
+  while (list.length > HA_OAUTH_PENDING_MAX) list.shift();
+  writePendingFile(list, input.actor_id);
+  return pending;
+}
+
+/** 只读取并校验，不消费 state；actor 不匹配也绝不删除别人的授权。 */
+export function peekHaOAuthPending(state: string, actorId?: string): HaOAuthPending | null {
+  const now = Date.now();
+  const list = readPendingFile(actorId);
+  const hit = list.find((p) => p.state === state && p.expires_at > now && p.created_at + HA_OAUTH_PENDING_TTL_MS > now && (p.actor_id ?? "") === (actorId ?? ""));
+  return hit ? { ...hit } : null;
+}
+
+/** 仅在换票成功后调用；重复回调会得到 null。 */
+export function consumeHaOAuthPending(state: string, actorId?: string): HaOAuthPending | null {
+  const hit = peekHaOAuthPending(state, actorId);
+  if (!hit) return null;
+  writePendingFile(readPendingFile(actorId).filter((p) => p.state !== state), actorId);
+  return hit;
+}
+
+export function pkceChallengeS256(verifier: string): string {
+  return createHash("sha256").update(verifier, "ascii").digest("base64url");
+}
+
+export function createHaPkce(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(48).toString("base64url");
+  return { verifier, challenge: pkceChallengeS256(verifier) };
 }
 
 export function buildHaAuthorizeUrl(input: {
@@ -95,122 +220,267 @@ export function buildHaAuthorizeUrl(input: {
   state: string;
   codeChallenge: string;
 }): string {
-  const u = new URL(`${input.haUrl.replace(/\/+$/, "")}/auth/authorize`);
-  u.searchParams.set("response_type", "code");
-  u.searchParams.set("client_id", input.clientId);
-  u.searchParams.set("redirect_uri", input.redirectUri);
-  u.searchParams.set("state", input.state);
-  u.searchParams.set("code_challenge", input.codeChallenge);
-  u.searchParams.set("code_challenge_method", "S256");
-  return u.toString();
-}
-
-// ── pending state（一次性，落盘保证 dev 重启/多进程也能消费） ──
-
-function readPendingFile(): HaOAuthPending[] {
-  const file = haOAuthPendingFilePath();
-  if (!existsSync(file)) return [];
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (x): x is HaOAuthPending =>
-        Boolean(x) && typeof x === "object" && typeof (x as HaOAuthPending).state === "string",
-    );
-  } catch {
-    return [];
-  }
-}
-
-function writePendingFile(items: HaOAuthPending[]): void {
-  const file = haOAuthPendingFilePath();
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(items, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-}
-
-function prunePending(items: HaOAuthPending[], now = Date.now()): HaOAuthPending[] {
-  return items.filter((x) => typeof x.created_at === "number" && now - x.created_at < HA_OAUTH_PENDING_TTL_MS);
-}
-
-/** 生成一次授权：写 pending state，返回 authorize URL */
-export function createHaOAuthStart(input: {
-  haUrl: string;
-  actorId: string;
-  clientId: string;
-  redirectUri?: string;
-}): { authorizeUrl: string; state: string; redirectUri: string; clientId: string; expiresInMs: number } {
-  const pkce = createHaPkce();
-  const state = randomBytes(16).toString("hex");
-  const redirectUri = input.redirectUri ?? HA_OAUTH_REDIRECT_URI;
-  const pending: HaOAuthPending = {
-    state,
-    url: input.haUrl,
-    code_verifier: pkce.verifier,
+  const params = new URLSearchParams({
+    response_type: "code",
     client_id: input.clientId,
-    redirect_uri: redirectUri,
-    actor_id: input.actorId,
-    created_at: Date.now(),
-  };
-  const items = prunePending(readPendingFile());
-  items.push(pending);
-  writePendingFile(items.slice(-20));
-  const authorizeUrl = buildHaAuthorizeUrl({
-    haUrl: input.haUrl,
-    clientId: input.clientId,
-    redirectUri,
-    state,
-    codeChallenge: pkce.challenge,
+    redirect_uri: input.redirectUri,
+    state: input.state,
+    code_challenge: input.codeChallenge,
+    code_challenge_method: "S256",
   });
-  return { authorizeUrl, state, redirectUri, clientId: input.clientId, expiresInMs: HA_OAUTH_PENDING_TTL_MS };
+  return `${input.haUrl.replace(/\/+$/, "")}/auth/authorize?${params.toString()}`;
 }
 
-/** 消费 pending state（一次性：命中即从盘里删掉）。过期/不存在/actor 不符都返回 null */
-export function consumeHaOAuthPending(state: string, actorId?: string): HaOAuthPending | null {
-  const items = prunePending(readPendingFile());
-  const idx = items.findIndex((x) => x.state === state);
-  if (idx < 0) {
-    writePendingFile(items);
+export function resolveHaOAuthClientId(baseUrl: string): string {
+  return process.env.NEXTBOT_HA_OAUTH_CLIENT_ID?.trim() || `${baseUrl.replace(/\/+$/, "")}${HA_OAUTH_CLIENT_ROUTE}`;
+}
+
+/** 兼容服务装配层与既有测试：一次生成 pending、PKCE 和完整 authorize URL。 */
+export function createHaOAuthStart(input: { haUrl: string; actorId?: string; clientId: string }) {
+  const pending = createHaOAuthPending({
+    ha_url: input.haUrl.replace(/\/+$/, ""),
+    client_id: input.clientId,
+    redirect_uri: HA_OAUTH_CALLBACK_SCHEME,
+    actor_id: input.actorId,
+  });
+  return {
+    pending,
+    authorizeUrl: buildHaAuthorizeUrl({
+      haUrl: pending.ha_url ?? pending.url ?? input.haUrl,
+      clientId: pending.client_id,
+      redirectUri: pending.redirect_uri,
+      state: pending.state,
+      codeChallenge: pkceChallengeS256(pending.code_verifier),
+    }),
+    state: pending.state,
+    redirectUri: pending.redirect_uri,
+    clientId: pending.client_id,
+    expiresInMs: pending.expires_at - Date.now(),
+  };
+}
+
+export function renderHaOAuthClientPage(clientId = resolveHaOAuthClientId("http://127.0.0.1:3000")): string {
+  return buildHaOAuthClientPage(clientId, HA_OAUTH_CALLBACK_SCHEME);
+}
+
+// ─────────────────────────── 配置读取 / 旧版迁移 ───────────────────────────
+
+function decodeStoredConfig(raw: unknown, actorId?: string): HaStoredConfig | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.url !== "string" || !obj.url) return null;
+  try {
+    if (typeof obj.credentials_encrypted === "string") {
+      const credentials = decryptCredentials(obj.credentials_encrypted);
+      return {
+        url: obj.url,
+        auth: obj.auth === "oauth" ? "oauth" : "long_lived",
+        token: credentials.token,
+        refresh_token: credentials.refresh_token,
+        expires_at: typeof obj.expires_at === "number" ? obj.expires_at : undefined,
+        client_id: typeof obj.client_id === "string" ? obj.client_id : undefined,
+        redirect_uri: typeof obj.redirect_uri === "string" ? obj.redirect_uri : undefined,
+        actor_id: actorId,
+      };
+    }
+    // v1 明文：读取仍兼容；下一次保存自动升级为 v2 加密格式。
+    if (typeof obj.token !== "string" || (!obj.token && typeof obj.refresh_token !== "string")) return null;
+    return {
+      url: obj.url,
+      auth: obj.auth === "oauth" ? "oauth" : "long_lived",
+      token: obj.token,
+      refresh_token: typeof obj.refresh_token === "string" ? obj.refresh_token : undefined,
+      expires_at: typeof obj.expires_at === "number" ? obj.expires_at : undefined,
+      client_id: typeof obj.client_id === "string" ? obj.client_id : undefined,
+      redirect_uri: typeof obj.redirect_uri === "string" ? obj.redirect_uri : undefined,
+      actor_id: actorId,
+    };
+  } catch {
     return null;
   }
-  const [hit] = items.splice(idx, 1);
-  writePendingFile(items);
-  if (!hit) return null;
-  if (actorId && hit.actor_id && hit.actor_id !== actorId) return null;
-  return hit;
 }
 
-// ── 配置读写 ──
-
-export function readHaStoredConfig(): HaStoredConfig | null {
-  const file = homeConfigFilePath();
+function readConfigFile(file: string, actorId?: string): HaStoredConfig | null {
   if (!existsSync(file)) return null;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
-    const bag = parsed as Record<string, unknown>;
-    const url = typeof bag.url === "string" ? bag.url.trim() : "";
-    const token = typeof bag.token === "string" ? bag.token.trim() : "";
-    if (!url) return null;
-    const out: HaStoredConfig = { url, token };
-    if (bag.auth === "oauth") {
-      out.auth = "oauth";
-      if (typeof bag.refresh_token === "string" && bag.refresh_token.trim()) out.refresh_token = bag.refresh_token.trim();
-      if (typeof bag.expires_at === "number" && Number.isFinite(bag.expires_at)) out.expires_at = bag.expires_at;
-      if (typeof bag.client_id === "string" && bag.client_id.trim()) out.client_id = bag.client_id.trim();
-      if (typeof bag.redirect_uri === "string" && bag.redirect_uri.trim()) out.redirect_uri = bag.redirect_uri.trim();
-    }
-    if (!out.token && !(out.auth === "oauth" && out.refresh_token)) return null;
-    return out;
+    return decodeStoredConfig(JSON.parse(readFileSync(file, "utf8")), actorId);
   } catch {
     return null;
   }
+}
+
+export function readHaStoredConfig(actorId?: string): HaStoredConfig | null {
+  const scoped = homeConfigFilePath(actorId);
+  const direct = readConfigFile(scoped, actorId);
+  if (direct) return direct;
+
+  // 未显式指定配置文件的旧版单用户安装：第一个实际 actor 读取时独占迁移。
+  if (actorId && !configFileOverride()) {
+    const legacyFile = legacyHomeConfigFilePath();
+    const legacy = readConfigFile(legacyFile, actorId);
+    if (legacy) {
+      saveHaStoredConfig(legacy);
+      try {
+        renameSync(legacyFile, `${legacyFile}.migrated`);
+      } catch {
+        // 配置已安全复制到 actor 文件；旧文件若无法改名，后续仍以 actor 文件优先。
+      }
+      return legacy;
+    }
+  }
+  return null;
 }
 
 export function saveHaStoredConfig(cfg: HaStoredConfig): void {
-  const file = homeConfigFilePath();
-  mkdirSync(dirname(file), { recursive: true });
-  const ordered: HaStoredConfig = cfg.auth === "oauth"
-    ? {
+  const file = homeConfigFilePath(cfg.actor_id);
+  const payload: HaStoredConfigFile = {
+    version: 2,
+    url: cfg.url,
+    auth: cfg.auth ?? "long_lived",
+    ...(cfg.expires_at !== undefined ? { expires_at: cfg.expires_at } : {}),
+    ...(cfg.client_id ? { client_id: cfg.client_id } : {}),
+    ...(cfg.redirect_uri ? { redirect_uri: cfg.redirect_uri } : {}),
+    credentials_encrypted: encryptCredentials({ token: cfg.token, ...(cfg.refresh_token ? { refresh_token: cfg.refresh_token } : {}) }),
+  };
+  atomicWriteJson(file, payload);
+}
+
+export function deleteHaStoredConfig(actorId?: string): void {
+  rmSync(homeConfigFilePath(actorId), { force: true });
+  rmSync(haOAuthPendingFilePath(actorId), { force: true });
+}
+
+export function isHaOAuthConfig(cfg: { auth?: string }): boolean {
+  return cfg.auth === "oauth";
+}
+
+// ─────────────────────────── OAuth 换票 / 刷新 / 撤销 ───────────────────────────
+
+function safeTokenError(text: string, status: number): string {
+  const trimmed = text.replace(/\s+/g, " ").slice(0, 160);
+  return `Home Assistant 令牌接口返回 ${status}${trimmed ? `：${trimmed}` : ""}`;
+}
+
+export async function exchangeHaOAuthCode(
+  pendingOrInput: HaOAuthPending | { pending: HaOAuthPending; code: string; fetchImpl?: typeof fetch },
+  codeOrFetch?: string | typeof fetch,
+  fetchImpl?: typeof fetch,
+): Promise<HaOAuthResult> {
+  const wrapped = "pending" in pendingOrInput;
+  const pending = wrapped ? pendingOrInput.pending : pendingOrInput;
+  const code = wrapped ? pendingOrInput.code : typeof codeOrFetch === "string" ? codeOrFetch : "";
+  const fetcher = (wrapped ? pendingOrInput.fetchImpl : typeof codeOrFetch === "function" ? codeOrFetch : fetchImpl) ?? fetch;
+  const haUrl = pending.ha_url ?? pending.url;
+  if (!haUrl || !code) return { ok: false, error: "换票缺少 HA 地址或授权 code" };
+  let resp: Response;
+  try {
+    resp = await fetcher(`${haUrl}/auth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: pending.client_id,
+        redirect_uri: pending.redirect_uri,
+        code_verifier: pending.code_verifier,
+      }),
+      signal: AbortSignal.timeout(HA_TOKEN_REQUEST_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return { ok: false, error: `换票请求失败（网络不可达或超时）：${e instanceof Error ? e.message : String(e)}`, retryable: true };
+  }
+  const text = await resp.text();
+  if (!resp.ok) return { ok: false, error: safeTokenError(text, resp.status), retryable: resp.status >= 500 };
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return { ok: false, error: "Home Assistant 令牌接口返回的不是合法 JSON", retryable: true };
+  }
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    return { ok: false, error: "Home Assistant 令牌响应缺少 access_token" };
+  }
+  const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0 ? data.expires_in : 1800;
+  return {
+    ok: true,
+    config: {
+      url: haUrl,
+      auth: "oauth",
+      token: data.access_token,
+      refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : undefined,
+      expires_at: Date.now() + expiresIn * 1000,
+      client_id: pending.client_id,
+      redirect_uri: pending.redirect_uri,
+      actor_id: pending.actor_id,
+    },
+  };
+}
+
+const refreshFlights = new Map<string, Promise<HaRefreshResult>>();
+
+async function doRefreshHaOAuthConfig(cfg: HaStoredConfig, fetchImpl: typeof fetch): Promise<HaRefreshResult> {
+  if (!cfg.refresh_token) return { ok: false, error: "配置里没有 refresh_token，请重新授权" };
+  let resp: Response;
+  try {
+    resp = await fetchImpl(`${cfg.url}/auth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: cfg.refresh_token,
+        client_id: cfg.client_id ?? "",
+      }),
+      signal: AbortSignal.timeout(HA_TOKEN_REQUEST_TIMEOUT_MS),
+    });
+  } catch (e) {
+    return { ok: false, error: `刷新令牌请求失败：${e instanceof Error ? e.message : String(e)}` };
+  }
+  const text = await resp.text();
+  if (!resp.ok) return { ok: false, error: `刷新令牌被拒绝（${resp.status}），请重新授权：${text.replace(/\s+/g, " ").slice(0, 160)}`, reauthRequired: resp.status === 400 || resp.status === 401 };
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return { ok: false, error: "刷新令牌响应不是合法 JSON" };
+  }
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    return { ok: false, error: "刷新令牌响应缺少 access_token" };
+  }
+  const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0 ? data.expires_in : 1800;
+  const next: HaStoredConfig = {
+    ...cfg,
+    token: data.access_token,
+    refresh_token: typeof data.refresh_token === "string" && data.refresh_token ? data.refresh_token : cfg.refresh_token,
+    expires_at: Date.now() + expiresIn * 1000,
+  };
+  saveHaStoredConfig(next);
+  return { ok: true, config: next, refreshed: true };
+}
+
+export function refreshHaOAuthConfig(cfg: HaStoredConfig, fetchImpl: typeof fetch = fetch): Promise<HaRefreshResult> {
+  const key = homeConfigFilePath(cfg.actor_id);
+  const running = refreshFlights.get(key);
+  if (running) return running;
+  const flight = doRefreshHaOAuthConfig(cfg, fetchImpl).finally(() => refreshFlights.delete(key));
+  refreshFlights.set(key, flight);
+  return flight;
+}
+
+export type HaRuntimeConfig = Omit<HomeAssistantConfig, "source" | "auth"> & {
+  source?: "env" | "file";
+  auth?: "oauth" | "long_lived";
+};
+
+export async function ensureFreshHaConfig(
+  cfg: HaRuntimeConfig,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: true; config: HaRuntimeConfig } | { ok: false; error: string; reauthRequired?: boolean }> {
+  if (cfg.auth !== "oauth") return { ok: true, config: cfg };
+  const stored = readHaStoredConfig(cfg.actor_id);
+  const storedIsNewer = stored && stored.url === cfg.url && (stored.expires_at ?? 0) > (cfg.expires_at ?? 0);
+  const effective: HaStoredConfig = storedIsNewer && stored
+    ? { ...stored, auth: "oauth", actor_id: cfg.actor_id }
+    : {
         url: cfg.url,
         auth: "oauth",
         token: cfg.token,
@@ -218,146 +488,46 @@ export function saveHaStoredConfig(cfg: HaStoredConfig): void {
         expires_at: cfg.expires_at,
         client_id: cfg.client_id,
         redirect_uri: cfg.redirect_uri,
-      }
-    : { url: cfg.url, token: cfg.token };
-  writeFileSync(file, `${JSON.stringify(ordered, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+        actor_id: cfg.actor_id,
+      };
+  if (typeof effective.expires_at === "number" && Date.now() < effective.expires_at - HA_REFRESH_LEEWAY_MS) {
+    return { ok: true, config: { ...effective, auth: "oauth", source: cfg.source ?? "file" } };
+  }
+  const r = await refreshHaOAuthConfig(effective, fetchImpl);
+  if (!r.ok) return r;
+  return { ok: true, config: { ...r.config, auth: "oauth", source: cfg.source ?? "file" } };
 }
 
-// ── token 兑换与续期 ──
-
-type HaTokenResponse = {
-  access_token?: string;
-  token_type?: string;
-  refresh_token?: string;
-  expires_in?: number;
-  error?: string;
-  error_description?: string;
-};
-
-async function postHaToken(
-  haUrl: string,
-  params: Record<string, string>,
-  fetchImpl: typeof fetch,
-): Promise<{ ok: true; data: HaTokenResponse } | { ok: false; status?: number; error: string }> {
-  const body = new URLSearchParams(params);
-  let res: Response;
+export async function revokeHaOAuthConfig(cfg: HaStoredConfig, fetchImpl: typeof fetch = fetch): Promise<{ ok: boolean; error?: string }> {
+  if (cfg.auth !== "oauth" || !cfg.refresh_token) return { ok: true };
   try {
-    res = await fetchImpl(`${haUrl.replace(/\/+$/, "")}/auth/token`, {
+    const resp = await fetchImpl(`${cfg.url}/auth/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-      body: body.toString(),
-      signal: AbortSignal.timeout(10_000),
+      body: new URLSearchParams({ action: "revoke", token: cfg.refresh_token }),
+      signal: AbortSignal.timeout(HA_TOKEN_REQUEST_TIMEOUT_MS),
     });
+    if (!resp.ok) return { ok: false, error: `HA 撤销令牌返回 ${resp.status}` };
+    return { ok: true };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return { ok: false, error: `请求 HA token 端点失败：${msg}` };
+    return { ok: false, error: `HA 撤销令牌请求失败：${e instanceof Error ? e.message : String(e)}` };
   }
-  const text = await res.text();
-  let data: HaTokenResponse = {};
-  try {
-    data = JSON.parse(text) as HaTokenResponse;
-  } catch {
-    // 非 JSON 响应按错误处理
-  }
-  if (!res.ok || !data.access_token) {
-    const detail = data.error_description || data.error || text.slice(0, 200) || `HTTP ${res.status}`;
-    return { ok: false, status: res.status, error: `HA token 端点拒绝：${detail}` };
-  }
-  return { ok: true, data };
 }
 
-/** 用授权码 + PKCE verifier 换 access_token / refresh_token，得到可落盘的 OAuth 配置 */
-export async function exchangeHaOAuthCode(input: {
-  pending: HaOAuthPending;
-  code: string;
-  fetchImpl?: typeof fetch;
-}): Promise<{ ok: true; config: HaStoredConfig } | { ok: false; error: string }> {
-  const fetchImpl = input.fetchImpl ?? fetch;
-  const res = await postHaToken(
-    input.pending.url,
-    {
-      grant_type: "authorization_code",
-      code: input.code,
-      client_id: input.pending.client_id,
-      redirect_uri: input.pending.redirect_uri,
-      code_verifier: input.pending.code_verifier,
-    },
-    fetchImpl,
-  );
-  if (!res.ok) return res;
-  const d = res.data;
-  const expiresIn = typeof d.expires_in === "number" && d.expires_in > 0 ? d.expires_in : 1800;
-  return {
-    ok: true,
-    config: {
-      url: input.pending.url,
-      auth: "oauth",
-      token: d.access_token ?? "",
-      refresh_token: d.refresh_token,
-      expires_at: Date.now() + expiresIn * 1000,
-      client_id: input.pending.client_id,
-      redirect_uri: input.pending.redirect_uri,
-    },
-  };
-}
-
-/** 用 refresh_token 续期（HA 要求带与授权时相同的 client_id），成功后落盘 */
-export async function refreshHaOAuthConfig(
-  cfg: HaStoredConfig,
-  fetchImpl: typeof fetch = fetch,
-): Promise<{ ok: true; config: HaStoredConfig } | { ok: false; reauthRequired: boolean; error: string }> {
-  if (!cfg.refresh_token) {
-    return { ok: false, reauthRequired: true, error: "缺少 refresh_token，需要重新授权" };
-  }
-  const params: Record<string, string> = {
-    grant_type: "refresh_token",
-    refresh_token: cfg.refresh_token,
-  };
-  if (cfg.client_id) params.client_id = cfg.client_id;
-  const res = await postHaToken(cfg.url, params, fetchImpl);
-  if (!res.ok) {
-    const reauth = res.status === 400 || res.status === 401 || res.status === 403;
-    return { ok: false, reauthRequired: reauth, error: res.error };
-  }
-  const expiresIn = typeof res.data.expires_in === "number" && res.data.expires_in > 0 ? res.data.expires_in : 1800;
-  const next: HaStoredConfig = {
-    ...cfg,
-    token: res.data.access_token ?? "",
-    expires_at: Date.now() + expiresIn * 1000,
-  };
-  try {
-    saveHaStoredConfig(next);
-  } catch {
-    // 落盘失败不影响本次调用使用新 token
-  }
-  return { ok: true, config: next };
-}
-
-/** access_token 到期前 60s 主动续期；非 OAuth 配置（长期令牌）原样返回 */
-export async function ensureFreshHaConfig(
-  cfg: HaStoredConfig,
-  fetchImpl: typeof fetch = fetch,
-): Promise<{ ok: true; config: HaStoredConfig } | { ok: false; reauthRequired: boolean; error: string }> {
-  if (!isHaOAuthConfig(cfg)) return { ok: true, config: cfg };
-  const skewMs = 60_000;
-  const fresh = cfg.token && (!cfg.expires_at || cfg.expires_at - skewMs > Date.now());
-  if (fresh) return { ok: true, config: cfg };
-  return refreshHaOAuthConfig(cfg, fetchImpl);
-}
-
-/**
- * client_id 落地页：HA 服务端会抓这个页面前 10KB 找 `<link rel="redirect_uri">`。
- * 原生 App 的自定义 scheme 回调就是靠这一行被 HA 放行（IndieAuth 4.2.2）。
- */
-export function renderHaOAuthClientPage(redirectUri: string = HA_OAUTH_REDIRECT_URI): string {
-  const safe = redirectUri.replace(/"/g, "&quot;");
-  return (
-    "<!doctype html>\n" +
-    '<html lang="zh-CN"><head><meta charset="utf-8">' +
-    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    "<title>NextBot · Home Assistant OAuth Client</title>\n" +
-    `<link rel="redirect_uri" href="${safe}">\n` +
-    "</head><body><p>NextBot Home Assistant OAuth client. Redirect URI: " +
-    `<code>${safe.replace(/</g, "&lt;")}</code></p></body></html>\n`
-  );
+export function buildHaOAuthClientPage(clientId: string, redirectUri: string): string {
+  const esc = (s: string): string => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="redirect_uri" href="${esc(redirectUri)}">
+<title>NextBot · Home Assistant 授权</title>
+<style>body{font:16px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif;max-width:680px;margin:12vh auto;padding:0 24px;color:#1f2328;background:#f6f7f9}
+.card{background:#fff;border:1px solid #e2e5ea;border-radius:18px;padding:28px 32px;box-shadow:0 8px 30px #1f23280a}
+h1{font-size:24px;margin:0 0 12px}code{background:#f0f2f5;border-radius:6px;padding:2px 8px;word-break:break-all;font-size:13px}p{margin:12px 0;color:#4b5563}.ok{color:#15803d}</style></head>
+<body><div class="card"><h1>NextBot · 智能家居授权</h1>
+<p class="ok">✓ 这是 NextBot 智能家居能力的 OAuth client_id 身份页。</p>
+<p>此页面供你的 Home Assistant 校验授权应用身份，不需要在这里登录或输入任何密码。</p>
+<p><b>client_id</b><br><code>${esc(clientId)}</code></p>
+<p><b>redirect_uri</b><br><code>${esc(redirectUri)}</code></p>
+<p>授权只在你自己的 Home Assistant 页面里完成；NextBot 不会获取你的厂商账号密码。</p>
+</div></body></html>`;
 }

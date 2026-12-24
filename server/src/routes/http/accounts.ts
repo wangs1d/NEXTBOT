@@ -216,7 +216,7 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
     }
-    const { displayName } = parsed.data;
+    const displayName = parsed.data.displayName?.trim() ?? "";
     const actorId = accountActorFromBody(request, parsed.data);
     if (!actorId) return reply.code(400).send({ ok: false, error: "userId required" });
     // 测试身份禁止建号：显式前缀契约（actor-id.ts 的 test:/probe:/fixture: …）
@@ -282,10 +282,10 @@ export function registerAccountRoutes(app: FastifyInstance, deps: HttpRouteDeps)
       // 邮箱形态主体：账号邮箱一律与主键同值（防 userId 与 email 各写一个
       // 地址导致后台展示/财务收件映射错位；非邮箱形态主体 email 可空）
       const accountEmail = actorId.includes("@") ? actorId : email;
-      // 注册表单的「名称」是**用户称呼**（Agent 会这样叫你），不是 Agent 的名字：
-      // 只进 userAlias，displayName 留空等首启引导取名。2026-12-13 前这里
-      // 直接把称呼写成 displayName，取名一问再没送达时 Agent 就永久叫「你好」。
-      const account = await agentAccountService.register(actorId, "", accountEmail, displayName);
+      // displayName（老客户端传的用户称呼）→ userAlias；手机注册页已不再传，
+      // 称呼统一在首次会话的开场白里询问（用户回答「叫我X」再落 factStore）。
+      // displayName 留空等首启引导取名。
+      const account = await agentAccountService.register(actorId, "", accountEmail, displayName || undefined);
       await agentAccountService.markSetupComplete(actorId);
       return {
         ok: true,

@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // Agent Brain Center — BrainStem（脑干）
 //
 // 职责：自主节律调度。像脑干维持呼吸/心跳一样,维持 Agent 的持续感知节律。
@@ -179,7 +180,7 @@ export class BrainStem {
   /** 记忆整理累计统计 */
   private idleMemStats = { triggered: 0, skipped: 0, failed: 0 };
   private unsubscribe: (() => void) | null = null;
-  private sweepTimer: NodeJS.Timeout | null = null;
+  private sweepTimer: (() => void) | null = null;
   private started = false;
   /** 当前心跳采样间隔（ms）—— 由 adjustSampleRate 按用户活动状态动态调整 */
   private currentSampleInterval: number = SWEEP_INTERVAL_MS;
@@ -426,13 +427,7 @@ export class BrainStem {
     const prev = this.currentSampleInterval;
     this.currentSampleInterval = newInterval;
     if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = setInterval(() => {
-        void this.sweepOnce().catch((e) => {
-          console.error("[BrainStem] sweep 异常:", e);
-        });
-      }, newInterval);
-      this.sweepTimer.unref?.();
+      this.armSweepTimer(newInterval);
     }
     console.log(
       `[BrainStem] 注意力调整采样率 actorId=${actorId}: ${prev / 1000}s → ${newInterval / 1000}s (focus=${focus})`,
@@ -440,6 +435,26 @@ export class BrainStem {
   }
 
   // ---- 生命周期 --------------------------------------------------------
+
+  private armSweepTimer(intervalMs: number): void {
+    this.sweepTimer?.();
+    this.sweepTimer = backgroundRuntime.schedule({
+      name: "brain-stem-sweep",
+      owner: "brain",
+      criticality: "normal",
+      intervalMs,
+      firstDelayMs: intervalMs,
+      skipWhenBusy: false,
+      timeoutMs: 30_000,
+      run: async () => {
+        try {
+          await this.sweepOnce();
+        } catch (e) {
+          console.error("[BrainStem] sweep 异常:", e);
+        }
+      },
+    });
+  }
 
   async start(): Promise<void> {
     if (this.started) {
@@ -455,12 +470,7 @@ export class BrainStem {
       console.log("[BrainStem] LifeSignalHub 未注册,心跳仍运行但无已知 actor");
     }
     this.currentSampleInterval = SWEEP_INTERVAL_MS;
-    this.sweepTimer = setInterval(() => {
-      void this.sweepOnce().catch((e) => {
-        console.error("[BrainStem] sweep 异常:", e);
-      });
-    }, this.currentSampleInterval);
-    this.sweepTimer.unref?.();
+    this.armSweepTimer(this.currentSampleInterval);
     this.started = true;
     console.log("[BrainStem] 启动完成（心跳间隔 %ds）", this.currentSampleInterval / 1000);
   }
@@ -473,7 +483,7 @@ export class BrainStem {
     this.unsubscribe?.();
     this.unsubscribe = null;
     if (this.sweepTimer) {
-      clearTimeout(this.sweepTimer);
+      this.sweepTimer();
       this.sweepTimer = null;
     }
     this.busySince.clear();
@@ -685,13 +695,7 @@ export class BrainStem {
     const prev = this.currentSampleInterval;
     this.currentSampleInterval = newInterval;
     if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = setInterval(() => {
-        void this.sweepOnce().catch((e) => {
-          console.error("[BrainStem] sweep 异常:", e);
-        });
-      }, newInterval);
-      this.sweepTimer.unref?.();
+      this.armSweepTimer(newInterval);
     }
     console.log(
       "[BrainStem] 采样率调整: %ds -> %ds (activity=%s)",

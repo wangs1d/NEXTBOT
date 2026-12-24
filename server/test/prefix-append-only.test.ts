@@ -25,16 +25,14 @@ function msgJSON(messages: ChatCompletionMessageParam[]): string[] {
   return messages.map((m) => JSON.stringify(m));
 }
 
-/** 尾块 = 独立 system 消息（append 形态的最后一条）。 */
+/** 尾块 = 独立 system 消息（append 形态追加到数组**最末尾**，第四轮定稿布局）。 */
 function withoutTail(messages: ChatCompletionMessageParam[]): ChatCompletionMessageParam[] {
-  const last = messages[messages.length - 1];
-  if (last?.role === "system" && String(last.content).startsWith("[system-context]")) {
-    return messages.slice(0, -1);
-  }
-  return messages;
+  return messages.filter(
+    (m) => !(m.role === "system" && String(m.content).startsWith("[system-context]")),
+  );
 }
 
-test("append 形态：尾块是末尾独立 system 消息，历史消息一个字节都不动", () => {
+test("append 形态：尾块追加到数组最末尾，历史消息一个字节都不动", () => {
   const thread: ChatCompletionMessageParam[] = [
     SYSTEM,
     { role: "user", content: "第一问" },
@@ -66,6 +64,7 @@ test("append 形态：多模态 user 消息的 content parts 不被克隆改写"
     } as ChatCompletionMessageParam,
   ];
   const out = applyTailDynamicContext(thread, TAIL_1);
+  // 尾块追加到末尾，多模态 user 消息（含 content parts）原样保留、未被克隆改写
   assert.deepEqual(msgJSON(out.slice(0, -1)), msgJSON(thread));
 });
 
@@ -100,8 +99,12 @@ test("跨轮前缀性质：上一轮请求（去掉尾块）是本轮请求的�
     prevJSON,
     "上一轮请求必须逐字节成为本轮前缀，否则前缀缓存从分叉处全废",
   );
-  // 尾块内容每轮不同，但不影响上面的前缀（它恒在末尾）
-  assert.notEqual(r1[r1.length - 1]?.content, r2[r2.length - 1]?.content);
+  // 尾块内容每轮不同，但不影响上面的前缀（它恒在 u_last 之前、历史区之外）
+  assert.notEqual(
+    JSON.stringify(withoutTail(r1)),
+    JSON.stringify(withoutTail(r2)),
+    "历史本身随轮次增长",
+  );
 });
 
 test("inline 回滚通道：AGENT_TAIL_CONTEXT_MODE=inline 时仍拼回 user 尾部", () => {

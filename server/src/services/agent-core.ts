@@ -404,7 +404,7 @@ type ShortTermTurnContext = {
  * 自动转后台的直接工具结果 → 用户可读文本。
  * browser_task 回 answer、code.run 回 stdout/stderr；其余回退 JSON 摘要。
  */
-function formatBackgroundToolResult(
+export function formatBackgroundToolResult(
   _toolName: string,
   result: Record<string, unknown>,
 ): string {
@@ -415,7 +415,10 @@ function formatBackgroundToolResult(
     }
     return "";
   };
-  const direct = pick(["answer", "summary", "text", "output", "stdout", "content"]);
+  // 2026-12-24 根修：真实执行输出（stdout/output/content）优先于 summary 壳话。
+  // 此前 summary 排在 stdout 前，代码沙箱的「代码执行完成（exit=0）」摘要盖掉了
+  // 斐波那契真实结果 75025，后台交付只剩壳话。answer/text 这类面向用户的成稿仍最优先。
+  const direct = pick(["answer", "text", "stdout", "output", "content", "summary"]);
   const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
   const body = direct || stderr || JSON.stringify(result, null, 2);
   const clipped =

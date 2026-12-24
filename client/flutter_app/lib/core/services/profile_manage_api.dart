@@ -257,8 +257,7 @@ class ProfileManageApi {
   final String _baseUrl;
   final http.Client _client;
 
-  Future<bool> reviewClaim(String id, {required bool confirm}) => _postMutation("/api/profile/manage/claim/review", <String, dynamic>{"id": id, "action": confirm ? "confirm" : "reject"});
-
+  
   Future<bool> correctFact(String field, String value, {String? factId}) => _postMutation("/api/profile/manage/fact", <String, dynamic>{if (factId != null && factId.isNotEmpty) "factId": factId, "field": field, "value": value, "changeKind": "correction"});
 
   Future<bool> forgetFact(String factId) => _postMutation("/api/profile/manage/fact/forget", <String, dynamic>{"factId": factId});

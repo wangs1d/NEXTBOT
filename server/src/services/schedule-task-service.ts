@@ -10,7 +10,20 @@ import {
   requireOwnedSessionKey,
   sessionKeyBelongsToActor,
 } from "../security/session-ownership.js";
-import { buildReminderPolicy, type ScheduleHabitHints, type SchedulePreReminder } from "./schedule-reminder-policy.js";
+import { backgroundRuntime } from "./background-scheduler.js";
+import { buildReminderPolicy, type ScheduleHabitHints, type ReminderPolicyPlan } from "./schedule-reminder-policy.js";
+import {
+  advanceOffsetsOf,
+  advanceStagesOfPlan,
+  buildReminderPlan,
+  formatDurationZh,
+  mainStageOf,
+  normalizeAdvanceRemindersInput,
+  type AdvanceReminderInput,
+  type ReminderPlan,
+  type ReminderPlanStage,
+  type ReminderShape,
+} from "./reminder-plan.js";
 import {
   cleanDisplayText,
   extractReminderSubject,
@@ -101,28 +114,38 @@ export type ScheduleTaskRecord = {
   lastError?: string;
   /** 事件时长（分钟）；0/缺省 = 时间点提醒（无区间）。用于冲突检测与「今日安排」区间展示。 */
   durationMinutes?: number;
-  /** 提前量提醒（分钟数组，如 [15,5]）：到点前按各偏移各推一次，主触发前不打断。 */
+  /** 提前量提醒（分钟数组）：输入兼容/回执投影；执行唯一真源是 reminderPlan。 */
   remindBeforeMinutes?: number[];
   /** 事件地点（如「协和医院」「首都机场T3」）：提醒策略层据此估算路程并安排出发预留。 */
   location?: string;
-  /** 分级提醒脚本（提醒策略层写入，与 remindBeforeMinutes 按偏移一一对应；显式设置提前量时清除）。 */
-  preReminders?: SchedulePreReminder[];
-  /** 生成当前分段计划的因子指纹（如 "high/mid"），改期重算判定与排查用。 */
-  reminderPolicy?: string;
-  /** 来源标记：manual=用户/LLM 直建；booking=预订下单联动；ics=日历订阅导入；email=票务邮件提取；sms=票务/预约短信提取。 */
-  source?: "manual" | "booking" | "ics" | "email" | "ingest" | "sms";
+  /** 提醒形态（2026-12-24 架构改造）：point=纯时刻提醒只触发主提醒一次；event=事件预约可带提前段。 */
+  reminderShape?: ReminderShape;
+  /**
+   * 分级提醒计划唯一真源（2026-12-24 架构改造）：
+   *  - main stage 恒在；advance stages 仅由 Agent 显式传入（或来源显式提前量/存量迁移）产生；
+   *  - 服务端不再在 create/update 时用确定性规则自动追加提前段；
+   *  - 改期/事件时间变化时各段按相对偏移自动平移（默认行为，无需确认）。
+   */
+  reminderPlan?: ReminderPlan;
+  /** 本周期已发出的提前段 stageId（主触发后重置）；提前段已发记录的唯一真源。 */
+  firedStageIds?: string[];
+  /** 来源标记：manual=用户/LLM 直建；booking=预订下单联动；ics=日历订阅导入；email=票务邮件提取；sms=票务/预约短信提取；important_date=重要日子库物化出的年度提醒。 */
+  source?: "manual" | "booking" | "ics" | "email" | "ingest" | "sms" | "important_date";
+  /**
+   * 时间状态（2026-12-24）：tentative=还没定时间的待定事项（不入今天/近日要事/提醒调度，
+   * 只在「待定时间」卡片展示，确认时间后置 confirmed 并补 runAt）。
+   */
+  timeState?: "tentative" | "confirmed";
+  /** 关联外部/源记录 id：source=important_date 时为重要日子 id（删除级联/反向同步）；source=ics 时为「uid/occurrenceStartMs」事件键。 */
+  sourceRefId?: string;
   /** 关联的本地预订订单号（source=booking 时写入，用于取消/改期反向同步）。 */
   sourceBookingOrderId?: string;
-  /** 关联的外部引用 id（source=ics 时为「uid/occurrenceStartMs」事件键），用于反向同步。 */
-  sourceRefId?: string;
   /**
    * 关联的设备本地闹钟 id（calendar.create 带 alarmIntent=true 时双写出来的那条）。
    * 没有它 = 删日程只删一半：alarm 留在 alarms.json 里，手机 AlarmManager 到点照响。
    * 删除/改期/暂停都靠它级联，存量任务为空靠 label+nextRunAt 反查兜底。
    */
   linkedAlarmId?: string;
-  /** 本次待触发周期内已发出的提前提醒偏移（主触发后重置）。 */
-  firedPreReminderOffsets?: number[];
   createdAt: string;
   updatedAt: string;
   lastRunAt?: string;
@@ -161,8 +184,12 @@ export type CreateScheduleTaskInput = {
   agentTask?: ScheduleAgentTaskConfig;
   durationMinutes?: number;
   remindBeforeMinutes?: number[];
+  /** 显式提前段（Agent 决策）：[{ offsetMinutes, stage?, label?, message, reason? }]；空数组=清空提前段 */
+  advanceReminders?: AdvanceReminderInput[];
+  reminderShape?: ReminderShape;
   location?: string;
-  source?: "manual" | "booking" | "ics" | "email" | "ingest" | "sms";
+  source?: "manual" | "booking" | "ics" | "email" | "ingest" | "sms" | "important_date";
+  timeState?: "tentative" | "confirmed";
   sourceBookingOrderId?: string;
   sourceRefId?: string;
 };
@@ -182,8 +209,13 @@ export type UpdateScheduleTaskInput = {
   agentTask?: ScheduleAgentTaskConfig;
   durationMinutes?: number;
   remindBeforeMinutes?: number[];
+  /** 显式提前段（Agent 决策）：传 [] 表示清空所有提前段（回到纯时刻提醒） */
+  advanceReminders?: AdvanceReminderInput[];
+  reminderShape?: ReminderShape;
   location?: string;
   status?: Extract<ScheduleTaskStatus, "active" | "paused" | "cancelled">;
+  /** 待定 → 确认（补 runAt 后置 confirmed，重新进入调度与普通日程列表） */
+  timeState?: "tentative" | "confirmed";
 };
 
 export type WeatherBriefHandler = (task: ScheduleTaskRecord) => Promise<Record<string, unknown>>;
@@ -194,7 +226,14 @@ export type WeatherBriefHandler = (task: ScheduleTaskRecord) => Promise<Record<s
  *     客户端走轻触达（灵动岛），不走到点弹窗；
  *   - 缺省（到点）：任务到点时的一次提醒，客户端走到点弹窗（桌面原生玻璃卡）。
  */
-export type ScheduleReminderOptions = { preReminder?: boolean };
+export type ScheduleReminderOptions = {
+  preReminder?: boolean;
+  /** 提前段稳定身份（ReminderPlan.stageId）——多段预告按段区分 messageId/台账 */
+  stageId?: string;
+  stageLabel?: string;
+  /** 非落库的即时补推（重要日子晚发现）：走同一条 reminderHandler，但不挂依赖真实任务的按钮 */
+  adHoc?: boolean;
+};
 
 export type ScheduleReminderHandler = (
   task: ScheduleTaskRecord,
@@ -239,20 +278,6 @@ export function taskEndMs(startMs: number, durationMinutes?: number): number {
  * 岛的提前预示此前靠客户端关键词 Timer 撑着；该客户端调度器已按
  * 「提醒统一信服务端」定调（2026-10-05）删除，ics 纳入本策略补位。
  */
-/**
- * 旧版兜底提前段识别（2026-12-22 迁移）：`normal/unknown`、`normal/near`、`high/near`
- * 的提醒曾被策略层无条件塞一段 label=「提前提醒」的固定 10/15 分钟 depart；
- * 它是「定时提醒却提前 15 分钟」的根因，加载时剥掉（真路程段 label 是「该出门了」/
- * 「提前上线」）。不区分来源：ics 等外部事件也不该带这条固定兜底。
- */
-function isLegacyFixedAdvanceFallback(
-  task: Pick<ScheduleTaskRecord, "reminderPolicy" | "preReminders">,
-): boolean {
-  const policy = task.reminderPolicy ?? "";
-  if (!/^(?:normal\/unknown|normal\/near|high\/near)(?:\/route:.*)?$/.test(policy)) return false;
-  const stages = task.preReminders ?? [];
-  return stages.length > 0 && stages.every((p) => p.label === "提前提醒");
-}
 
 function isReminderPolicyEligible(
   task: Pick<
@@ -378,6 +403,14 @@ function normalizeReminderDisplayCopy(
   };
 }
 
+/** 待定草稿标题归一：全半角归一 + 去标点/空白，用于相似标题去重（2026-12-25） */
+function normalizeTentativeTitle(raw: string | undefined): string {
+  return (raw ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s，。,.!?！？、；;：:"'“”‘’（）()【】\[\]\-—~～]/g, "");
+}
+
 export class ScheduleTaskService {
   private readonly byTaskId = new Map<string, ScheduleTaskRecord>();
   private readonly runsByTaskId = new Map<string, ScheduleTaskRun[]>();
@@ -386,7 +419,7 @@ export class ScheduleTaskService {
   private readonly clock: () => Date;
   /** 持久化路径（构造时快照，见 ScheduleTaskServiceOptions.persistPath）。 */
   private readonly persistPathValue: string;
-  private tickHandle: NodeJS.Timeout | undefined;
+  private schedulerRunning = false;
   private weatherBriefHandler?: WeatherBriefHandler;
   private reminderHandler?: ScheduleReminderHandler;
   private agentTaskHandler?: AgentTaskHandler;
@@ -528,14 +561,42 @@ export class ScheduleTaskService {
             task.description = "";
             sanitizedCopy = true;
           }
-          // 存量清洗（2026-12-22）：旧策略层对 unknown/near 的普通提醒保底塞过
-          // 一段固定 15 分钟的「提前提醒」（「12点叫我睡觉」23:45 就响的根因）。
-          // 加载时剥掉这份伪计划，让存量任务也回到「定时提醒只在到点响」。
-          if (isLegacyFixedAdvanceFallback(task)) {
-            task.preReminders = undefined;
+          // 存量旧提醒规则数据清理（2026-12-24 用户拍板：旧规则直接删除，不做兼容剥离）：
+          // 从磁盘读到旧字段（preReminders / reminderPolicy / firedPreReminderOffsets）
+          // 一律删除并落盘；旧规则挂的提前段不再保留，任务本身（主提醒文案/时间/状态）
+          // 原样保留，ReminderPlan 收敛为仅 main 的 point 段。
+          if (task.kind === "reminder") {
+            const legacyFields = [
+              "preReminders",
+              "reminderPolicy",
+              "firedPreReminderOffsets",
+            ] as const;
+            for (const field of legacyFields) {
+              if ((task as unknown as Record<string, unknown>)[field] !== undefined) {
+                delete (task as unknown as Record<string, unknown>)[field];
+                sanitizedCopy = true;
+              }
+            }
+          }
+          const legacyAdvance =
+            task.kind === "reminder" &&
+            (!task.reminderPlan ||
+              (task.reminderPlan.decidedBy === "policy_legacy" &&
+                task.reminderPlan.stages.some((s) => s.role === "advance" && s.offsetMinutes > 0)));
+          if (legacyAdvance) {
             task.remindBeforeMinutes = undefined;
-            task.reminderPolicy = undefined;
-            task.firedPreReminderOffsets = undefined;
+            task.firedStageIds = undefined;
+            task.reminderPlan = buildReminderPlan({
+              shape: "point",
+              decidedBy: "policy_legacy",
+              decidedAt: task.updatedAt || task.createdAt || new Date().toISOString(),
+              baseMessage: task.reminderMessage || task.shortTitle || "",
+              advanceReminders: [],
+            });
+            task.reminderShape = "point";
+            sanitizedCopy = true;
+          } else if (task.kind === "reminder" && !task.reminderShape && task.reminderPlan) {
+            task.reminderShape = task.reminderPlan.shape;
             sanitizedCopy = true;
           }
           // 老数据没有 rule：按 runAt + 枚举补一条 RRULE（确定性换算，不算"猜"）。
@@ -577,10 +638,21 @@ export class ScheduleTaskService {
   }
 
   startScheduler(): void {
-    if (this.tickHandle) return;
-    this.tickHandle = setInterval(() => {
-      void this.tick();
-    }, 1000);
+    if (this.schedulerRunning) return;
+    this.schedulerRunning = true;
+    // 统一交给 BackgroundRuntime：critical（提醒必须准点，忙时不跳过、不抖动）
+    backgroundRuntime.schedule({
+      name: "schedule-task-reminder-tick",
+      owner: "schedule",
+      criticality: "critical",
+      intervalMs: 1000,
+      jitterRatio: 0,
+      skipWhenBusy: false,
+      timeoutMs: 30_000,
+      run: async () => {
+        await this.tick();
+      },
+    });
   }
 
   /** 手动驱动一次调度扫描（与 interval tick 同一条路径；管理操作/测试用）。 */
@@ -589,9 +661,9 @@ export class ScheduleTaskService {
   }
 
   stopScheduler(): void {
-    if (!this.tickHandle) return;
-    clearInterval(this.tickHandle);
-    this.tickHandle = undefined;
+    if (!this.schedulerRunning) return;
+    backgroundRuntime.cancel("schedule-task-reminder-tick");
+    this.schedulerRunning = false;
   }
 
   async persist(): Promise<void> {
@@ -639,6 +711,8 @@ export class ScheduleTaskService {
       .filter((task) => task.sessionId === sessionId)
       .filter((task) => {
         if (task.status === "cancelled") return false;
+        // 待定事项（还没定时间）只走「待定时间」通道，不进今天/近日要事/提醒调度
+        if (task.timeState === "tentative") return false;
         // 周期任务（daily/weekly/yearly/cron）：用展开器检查区间内是否有任何实例
         if (task.recurrence !== "none") {
           return this.occurrenceTimesInRange(task, from, toForRecurring).length > 0;
@@ -655,6 +729,49 @@ export class ScheduleTaskService {
           b.status === "completed" ? (b.lastRunAt ?? b.runAt) : (b.nextRunAt ?? b.runAt),
         ),
       );
+  }
+
+  /** 待定事项（还没定时间的约定）：active 的 tentative 草稿，按创建时间倒序 */
+  listTentativeTasksBySession(sessionId: string): ScheduleTaskRecord[] {
+    return Array.from(this.byTaskId.values())
+      .filter(
+        (task) =>
+          task.sessionId === sessionId && task.status === "active" && task.timeState === "tentative",
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /**
+   * 待定草稿生命周期（2026-12-25）：超龄（默认 14 天）或超量（默认保留最新 20 条）的
+   * 待定事项自动取消，防止「待定时间」卡片越堆越多。返回本轮被取消的任务。
+   */
+  async pruneTentativeTasks(
+    sessionId: string,
+    opts: { maxAgeDays?: number; maxCount?: number } = {},
+  ): Promise<ScheduleTaskRecord[]> {
+    const maxAgeDays = opts.maxAgeDays ?? 14;
+    const maxCount = opts.maxCount ?? 20;
+    const cutoff = this.now().getTime() - maxAgeDays * 24 * 60 * 60_000;
+    const list = this.listTentativeTasksBySession(sessionId);
+    const removed: ScheduleTaskRecord[] = [];
+    list.forEach((task, idx) => {
+      const tooOld = Date.parse(task.createdAt) < cutoff;
+      const overCount = idx >= maxCount;
+      if (!tooOld && !overCount) return;
+      const next: ScheduleTaskRecord = {
+        ...task,
+        status: "cancelled",
+        nextRunAt: null,
+        updatedAt: this.now().toISOString(),
+      };
+      this.byTaskId.set(task.taskId, next);
+      removed.push(next);
+    });
+    if (removed.length) {
+      await this.persist();
+      for (const task of removed) await this.emitTaskChange("updated", task);
+    }
+    return removed;
   }
 
   /**
@@ -827,6 +944,15 @@ export class ScheduleTaskService {
   ): Array<ScheduleTaskRecord & { occurrences: string[]; firedOccurrences: string[] }> {
     const sessionId = requireOwnedSessionKey(actorId, sessionKey);
     return this.listTaskViewsBySession(sessionId, range);
+  }
+
+  /** 待定事项（账号归属校验同其它 *ForActor 入口） */
+  listTentativeTasksForActor(
+    actorId: string,
+    sessionKey: string | null | undefined,
+  ): ScheduleTaskRecord[] {
+    const sessionId = requireOwnedSessionKey(actorId, sessionKey);
+    return this.listTentativeTasksBySession(sessionId);
   }
 
   async createTaskForActor(
@@ -1062,10 +1188,16 @@ export class ScheduleTaskService {
     return undefined;
   }
 
-  async deleteTask(taskId: string): Promise<ScheduleTaskRecord> {
+  async deleteTask(taskId: string, opts?: { internal?: boolean }): Promise<ScheduleTaskRecord> {
     const task = this.byTaskId.get(taskId);
     if (!task) {
       throw new Error("task not found");
+    }
+    // 单一主（2026-12-25）：重要日子物化出的年度提醒归重要日子库所有，
+    // 外部（工具/HTTP/普通调用方）不能直接删；只能通过 remove()/setRemindEnabled(false)
+    // 由 ImportantDateService 带 { internal: true } 撤销。
+    if (!opts?.internal && task.source === "important_date") {
+      throw new Error("该提醒由重要日子库统一管理，请到重要日子中修改或删除");
     }
     this.byTaskId.delete(taskId);
     this.runsByTaskId.delete(taskId);
@@ -1076,49 +1208,47 @@ export class ScheduleTaskService {
   }
 
   /**
-   * 提前段润色稿回填（2026-12-06）：建钟/改期后由装配层异步调用。
-   *
-   * 只更新对应偏移的 polishedMessage，不发 task change 事件（客户端不需要
-   * 因为一句润色就刷新日程表），也不触碰调度时间。任务已被删除/改期导致
-   * 偏移不存在时静默忽略。
+   * 用现有 reminderHandler 即时投递一条「非落库」提醒（重要日子晚发现补推）：
+   * 不新增定时器、不另起推送通道、不写任务表，只是把同一条 reminderHandler
+   * （WAL 留底 → WS reminder_fired → 离线/系统推送 → 手机气泡）当作发送管道。
    */
-  async setPreReminderPolishedMessage(
-    taskId: string,
-    offsetMinutes: number,
-    message: string,
-  ): Promise<boolean> {
-    const task = this.byTaskId.get(taskId);
-    if (!task?.preReminders?.length) return false;
-    const text = message.trim();
-    if (!text) return false;
-    let changed = false;
-    task.preReminders = task.preReminders.map((stage) => {
-      if (stage.offsetMinutes !== offsetMinutes || stage.polishedMessage === text) {
-        return stage;
-      }
-      changed = true;
-      return { ...stage, polishedMessage: text };
-    });
-    if (!changed) return false;
-    task.updatedAt = this.now().toISOString();
-    await this.persist();
+  async deliverAdHocReminder(input: {
+    sessionId: string;
+    taskId: string;
+    title: string;
+    shortTitle?: string;
+    description?: string;
+    reminderMessage: string;
+    timezone?: string;
+    now?: Date;
+  }): Promise<boolean> {
+    const handler = this.reminderHandler;
+    if (!handler) return false;
+    const firedIso = (input.now ?? this.now()).toISOString();
+    const task: ScheduleTaskRecord = {
+      taskId: input.taskId,
+      sessionId: input.sessionId,
+      title: input.title,
+      shortTitle: input.shortTitle ?? input.title.slice(0, 16),
+      description: input.description ?? input.reminderMessage,
+      kind: "reminder",
+      category: "itinerary",
+      recurrence: "none",
+      timezone: input.timezone ?? "Asia/Shanghai",
+      runAt: firedIso,
+      nextRunAt: firedIso,
+      status: "active",
+      reminderMessage: input.reminderMessage,
+      source: "important_date",
+      sourceRefId: input.taskId,
+      createdAt: firedIso,
+      updatedAt: firedIso,
+    };
+    await handler(task, input.reminderMessage, { preReminder: false, adHoc: true });
     return true;
   }
 
-  /**
-   * 待润色的提前段（启动扫描 / 建钟后回填共用）：只返回 active 且下一跳仍
-   * 在未来窗口内的任务，避免给早已过去的日程白花 LLM。
-   */
-  listPreRemindersNeedingPolish(withinMs = 7 * 24 * 60 * 60_000): ScheduleTaskRecord[] {
-    const now = this.now().getTime();
-    return Array.from(this.byTaskId.values()).filter((task) => {
-      if (task.status !== "active" || !task.preReminders?.length) return false;
-      const nextMs = new Date(task.nextRunAt ?? task.runAt).getTime();
-      if (!Number.isFinite(nextMs) || nextMs < now || nextMs - now > withinMs) return false;
-      return task.preReminders.some((stage) => !stage.polishedMessage?.trim());
-    });
-  }
-
+  
   /**
    * 回填/清除关联闹钟 id。创建闹钟在 createTask 之后，只能建完再补写；
    * 改期重建、删除级联后同样走这里清掉旧 id。
@@ -1161,6 +1291,7 @@ export class ScheduleTaskService {
     for (const task of this.byTaskId.values()) {
       if (task.sessionId !== input.sessionId || task.kind !== input.kind) continue;
       if (task.status !== "active" && task.status !== "paused") continue;
+      if (task.timeState === "tentative") continue; // 待定草稿不参与重复判定
       if (input.kind === "reminder") {
         // 提醒：只比事项（跨写入方的原句/文案差异不算两件事）。
         if (reminderSubjectKey(task.description, task.shortTitle) !== incomingSubjectKey) {
@@ -1203,7 +1334,20 @@ export class ScheduleTaskService {
 
   async createTask(input: CreateScheduleTaskInput): Promise<ScheduleTaskRecord> {
     const tz = input.timezone?.trim() || "Asia/Shanghai";
-    const schedule = this.resolveSchedule(input.runAt, input.recurrence, tz, input.cronExpression);
+    const tentative = input.timeState === "tentative";
+    const schedule = tentative
+      ? {
+          recurrence: "none" as ScheduleRecurrence,
+          // 待定事项还没有确定时间：runAt 仅作占位（用于展示排序），nextRunAt=null 不参与调度
+          runAt: (() => {
+            const raw = input.runAt?.trim();
+            const parsed = raw ? Date.parse(raw) : Number.NaN;
+            return Number.isFinite(parsed) ? new Date(parsed).toISOString() : this.now().toISOString();
+          })(),
+          nextRunAt: null as string | null,
+          cronExpression: undefined as string | undefined,
+        }
+      : this.resolveSchedule(input.runAt, input.recurrence, tz, input.cronExpression);
     const now = this.now().toISOString();
     this.validateKindPayload(input.kind, input.reminderMessage, input.action, input.agentTask);
     // 文案契约先归一再判重：幂等签名与落库值同源（见 findActiveDuplicate 注释）。
@@ -1217,6 +1361,25 @@ export class ScheduleTaskService {
     //（客户端本地镜像按 taskId 幂等，旧广播已存在，无需再发）。
     const duplicate = this.findActiveDuplicate(input, copy, schedule, tz);
     if (duplicate) return duplicate;
+    // 待定草稿去重（2026-12-25）：同会话里「周末请爸妈吃饭」与「周末请爸妈吃饭！」视为
+    // 同一条草稿（去标点/空格归一后比较），返回已有草稿，不重复堆卡片。
+    if (tentative) {
+      const incomingKey = normalizeTentativeTitle(copy.shortTitle ?? input.title);
+      if (incomingKey) {
+        for (const existing of this.byTaskId.values()) {
+          if (
+            existing.sessionId !== input.sessionId ||
+            existing.timeState !== "tentative" ||
+            existing.status !== "active"
+          ) {
+            continue;
+          }
+          if (normalizeTentativeTitle(existing.shortTitle ?? existing.title) === incomingKey) {
+            return existing;
+          }
+        }
+      }
+    }
     const task: ScheduleTaskRecord = {
       taskId: randomUUID(),
       sessionId: input.sessionId,
@@ -1241,15 +1404,20 @@ export class ScheduleTaskService {
       remindBeforeMinutes: normalizeRemindBeforeMinutes(input.remindBeforeMinutes),
       location: input.location?.trim() || undefined,
       source: input.source,
+      ...(tentative ? { timeState: "tentative" as const } : {}),
       sourceBookingOrderId: input.sourceBookingOrderId?.trim() || undefined,
       sourceRefId: input.sourceRefId?.trim() || undefined,
       createdAt: now,
       updatedAt: now,
     };
-    await this.applyReminderPolicyOnCreate(task, input);
+    await this.applyReminderPlanOnCreate(task, input, copy);
     this.byTaskId.set(task.taskId, task);
     await this.persist();
     await this.emitTaskChange("created", task);
+    if (tentative) {
+      // 写入即收口：每次新增待定草稿顺手清掉超龄/超量草稿
+      await this.pruneTentativeTasks(input.sessionId);
+    }
     return task;
   }
 
@@ -1270,17 +1438,22 @@ export class ScheduleTaskService {
     return null;
   }
 
-  /**
-   * 分级提醒策略（schedule-reminder-policy.ts）：用户没显式给提前量时，按事件
-   * 时间/重要程度/地点动态生成前晚备忘/起床闹钟/出发预留的分段计划。
-   * 显式 remindBeforeMinutes 优先（用户自己说了提前量），ics 上游
-   * 自带提醒分工不进策略层，trivia/周期任务不做分级。
-   */
-  private async applyReminderPolicyOnCreate(task: ScheduleTaskRecord, input: CreateScheduleTaskInput): Promise<void> {
-    if (input.remindBeforeMinutes != null) return;
-    if (!isReminderPolicyEligible(task)) return;
+  /** 因子顾问（schedule-reminder-policy.ts）出建议计划：只读，不落库。 */
+  private async computePolicyPlan(
+    task: Pick<
+      ScheduleTaskRecord,
+      "sessionId" | "runAt" | "timezone" | "description" | "reminderMessage" | "location" | "source"
+    >,
+  ): Promise<ReminderPolicyPlan | null> {
+    if (!isReminderPolicyEligible({
+      kind: "reminder",
+      recurrence: "none",
+      category: undefined,
+      source: task.source,
+      status: "active",
+    })) return null;
     const route = await this.routeFactorFor(task.sessionId, task.location);
-    const plan = buildReminderPolicy({
+    return buildReminderPolicy({
       runAt: task.runAt,
       timezone: task.timezone,
       description: task.description,
@@ -1296,16 +1469,180 @@ export class ScheduleTaskService {
         ? { travelMinutesOverride: route.durationMin, routeSource: route.source }
         : {}),
     });
-    if (!plan) return;
-    task.remindBeforeMinutes = plan.remindBeforeMinutes;
-    task.preReminders = plan.preReminders;
-    task.reminderPolicy = plan.policyName;
   }
 
-  async updateTask(taskId: string, input: UpdateScheduleTaskInput): Promise<ScheduleTaskRecord> {
+  /**
+   * 创建时编译 ReminderPlan（2026-12-24 架构改造）：
+   *  - advanceReminders 显式传入 → 原样编译（Agent 决策，decidedBy=agent）；空数组=纯时刻提醒；
+   *  - remindBeforeMinutes 显式提前量 → 用户/来源显式意愿，直接生效；
+   *  - 外部接入来源（email/sms/ics/booking，非 manual）且无显式提前量 → 因子顾问生成来源侧计划；
+   *  - 其余（对话/手动创建的定时提醒）→ 纯时刻 point，只有 main 一个 stage，绝不自动加段。
+   */
+  private async applyReminderPlanOnCreate(
+    task: ScheduleTaskRecord,
+    input: CreateScheduleTaskInput,
+    copy: { shortTitle?: string; reminderMessage?: string },
+  ): Promise<void> {
+    if (task.kind !== "reminder") return;
+    const nowIso = this.now().toISOString();
+    const baseMessage = copy.reminderMessage || copy.shortTitle || "";
+    if (input.advanceReminders !== undefined) {
+      const advance = normalizeAdvanceRemindersInput(input.advanceReminders) ?? [];
+      task.reminderPlan = buildReminderPlan({
+        shape: input.reminderShape ?? (advance.length > 0 ? "event" : "point"),
+        decidedBy: "agent",
+        decidedAt: nowIso,
+        baseMessage,
+        advanceReminders: advance,
+      });
+      task.reminderShape = task.reminderPlan.shape;
+      task.remindBeforeMinutes = advanceOffsetsOf(task.reminderPlan);
+      return;
+    }
+    if (input.remindBeforeMinutes != null) {
+      task.reminderPlan = buildReminderPlan({
+        shape: "event",
+        decidedBy: task.source && task.source !== "manual" ? "source_explicit" : "user_explicit",
+        decidedAt: nowIso,
+        baseMessage,
+        remindBeforeMinutes: input.remindBeforeMinutes,
+      });
+      task.reminderShape = task.reminderPlan.shape;
+      return;
+    }
+    // 外部接入事件（票务邮件/短信/ICS 订阅等）：以新的 ReminderPlan 作为唯一真源，
+    // 因子顾问只产出 plan stages（ReminderPolicyPlan.stages），不再有旧字段
+    if (isReminderPolicyEligible(task) && task.source && task.source !== "manual") {
+      const policyPlan = await this.computePolicyPlan(task);
+      if (policyPlan) {
+        task.reminderPlan = buildReminderPlan({
+          shape: "event",
+          decidedBy: "source_explicit",
+          decidedAt: nowIso,
+          baseMessage,
+          advanceReminders: policyPlan.stages.map((p) => ({
+            offsetMinutes: p.offsetMinutes,
+            stage: p.stage,
+            label: p.label,
+            message: p.message,
+            reason: `因子 ${policyPlan.policyName}`,
+          })),
+        });
+        task.reminderShape = task.reminderPlan.shape;
+        task.remindBeforeMinutes = advanceOffsetsOf(task.reminderPlan);
+        return;
+      }
+    }
+    task.reminderPlan = buildReminderPlan({
+      shape: input.reminderShape ?? "point",
+      decidedBy: "agent",
+      decidedAt: nowIso,
+      baseMessage,
+      advanceReminders: [],
+    });
+    task.reminderShape = task.reminderPlan.shape;
+    task.remindBeforeMinutes = undefined;
+  }
+
+  /**
+   * 旧任务兜底 → ReminderPlan：没有 ReminderPlan 的历史任务按 point/仅 main 处理，
+   * 旧规则字段已在 load 时删除，任务本身与主提醒保持不动。
+   */
+  private planFromLegacyTask(
+    task: Pick<
+      ScheduleTaskRecord,
+      "reminderMessage" | "shortTitle" | "updatedAt" | "createdAt"
+    >,
+  ): ReminderPlan {
+    const baseMessage = task.reminderMessage || task.shortTitle || "";
+    return buildReminderPlan({
+      shape: "point",
+      decidedBy: "policy_legacy",
+      decidedAt: task.updatedAt || task.createdAt || new Date().toISOString(),
+      baseMessage,
+      advanceReminders: [],
+    });
+  }
+
+  /**
+   * 只读顾问（calendar action=plan_reminder）：给 Agent 返回分级提醒的事实建议，
+   * 不写库。要不要采用、采用哪几段、每段文案，全部由 Agent 决定后经
+   * calendar.create/update_task 的 advanceReminders 传入。
+   */
+  async suggestReminderPlan(input: {
+    sessionId: string;
+    runAt: string;
+    timezone?: string;
+    description: string;
+    reminderMessage?: string;
+    location?: string;
+    source?: ScheduleTaskRecord["source"];
+    now?: Date;
+  }): Promise<{
+    shapeHint: ReminderShape;
+    suggestions: Array<{
+      stage: string;
+      label: string;
+      offsetMinutes: number;
+      offsetText: string;
+      fireAtLocal: string;
+      reason: string;
+      messageDraft: string;
+    }>;
+    summary?: string;
+    noAdvanceReason?: string;
+  }> {
+    const tz = input.timezone?.trim() || "Asia/Shanghai";
+    const route = await this.routeFactorFor(input.sessionId, input.location);
+    const plan = buildReminderPolicy({
+      runAt: input.runAt,
+      timezone: tz,
+      description: input.description,
+      reminderMessage: input.reminderMessage,
+      location: input.location,
+      source: input.source,
+      habits: this.habitHintsFor(input.sessionId),
+      rhythm: this.rhythmHintsFor(input.sessionId),
+      now: input.now ?? this.now(),
+      ...(route ? { travelMinutesOverride: route.durationMin, routeSource: route.source } : {}),
+    });
+    if (!plan) {
+      return {
+        shapeHint: "point",
+        suggestions: [],
+        noAdvanceReason: "没有出行/候场证据：按纯时刻提醒处理，到点只触发主提醒一次",
+      };
+    }
+    const runMs = Date.parse(input.runAt);
+    const factors = plan.factors;
+    return {
+      shapeHint: "event",
+      suggestions: plan.stages.map((p) => ({
+        stage: p.stage,
+        label: p.label,
+        offsetMinutes: p.offsetMinutes,
+        fireAtLocal: formatLocalDateTime(runMs - p.offsetMinutes * 60_000, tz),
+        reason: `因子 ${plan.policyName}：路面/候场预估 ${formatDurationZh(factors.travelMinutes)}、出门准备 ${formatDurationZh(factors.prepMinutes)}`,
+        offsetText: formatDurationZh(p.offsetMinutes),
+        messageDraft: p.message,
+      })),
+      summary: plan.summary,
+    };
+  }
+
+  async updateTask(
+    taskId: string,
+    input: UpdateScheduleTaskInput,
+    opts?: { internal?: boolean },
+  ): Promise<ScheduleTaskRecord> {
     const task = this.byTaskId.get(taskId);
     if (!task) {
       throw new Error("task not found");
+    }
+    // 单一主（2026-12-25）：重要日子物化的年度提醒不允许外部改期/改文案/暂停，
+    // 避免记录与任务脱钩（改完提醒还在、日子却改了）；内部同步走 { internal: true }。
+    if (!opts?.internal && task.source === "important_date") {
+      throw new Error("该提醒由重要日子库统一管理，请到重要日子中修改或删除");
     }
     if (task.status === "completed" || task.status === "cancelled") {
       throw new Error("task already ended");
@@ -1340,6 +1677,7 @@ export class ScheduleTaskService {
           : task.remindBeforeMinutes,
       location:
         input.location !== undefined ? input.location?.trim() || undefined : task.location,
+      ...(input.timeState !== undefined ? { timeState: input.timeState } : {}),
       updatedAt: this.now().toISOString(),
     };
     // 更新同样过文案契约闸（改期/改写不得把回声文案带进展示链）。
@@ -1376,7 +1714,7 @@ export class ScheduleTaskService {
         next.nextRunAt = null;
       }
     }
-    await this.reconcileReminderPolicy(task, next, input);
+    await this.reconcileReminderPlanOnUpdate(task, next, input);
     this.validateKindPayload(next.kind, next.reminderMessage, next.action, next.agentTask);
     this.byTaskId.set(taskId, next);
     await this.persist();
@@ -1429,16 +1767,14 @@ export class ScheduleTaskService {
     const mins = Math.min(Math.max(Math.round(Number(minutes) || 0), 1), 24 * 60);
     const nowMs = this.now().getTime();
     const runAt = new Date(nowMs + mins * 60_000).toISOString();
-    const allOffsets = [
-      ...(task.remindBeforeMinutes ?? []),
-      ...(task.preReminders ?? []).map((p) => p.offsetMinutes),
-    ];
+    const stageViews = this.advanceStageViewsFor(task);
+    const allStageIds = stageViews.map((s) => s.stageId);
     const next: ScheduleTaskRecord = {
       ...task,
       status: "active",
       runAt,
       nextRunAt: runAt,
-      firedPreReminderOffsets: allOffsets.length ? [...new Set(allOffsets)] : undefined,
+      firedStageIds: allStageIds.length ? [...new Set(allStageIds)] : undefined,
       updatedAt: new Date(nowMs).toISOString(),
     };
     this.byTaskId.set(taskId, next);
@@ -1482,117 +1818,137 @@ export class ScheduleTaskService {
   }
 
   /**
-   * 更新侧的策略对账：
-   *  - 用户显式给了 remindBeforeMinutes → 接管，清掉策略脚本与指纹（显式意愿优先）；
-   *  - 时间/内容/地点变了且任务原本是策略生成的（或本来就没有提前量）→ 按新值重算；
-   *  - 不再符合策略条件（改周期/改 trivia 等）→ 清掉整份计划。
+   * 更新侧的计划对账（2026-12-24 架构改造：服务端不再自动重算/追加提前段）：
+   *  - 显式传入 advanceReminders → 按 Agent 决策整体替换（[] = 清空提前段）；
+   *  - 显式传入 remindBeforeMinutes → 用户/来源显式提前量接管；
+   *  - 其余更新（改期/改内容/改地点）→ 保留现有计划；各段是相对 runAt 的偏移，
+   *    事件时间变化时自动平移（默认行为，无需确认），并清零本周期已发记录；
+   *    需要调整提前段时由 Agent 显式传 advanceReminders 替换。
    */
-  private async reconcileReminderPolicy(
+  private reconcileReminderPlanOnUpdate(
     previous: ScheduleTaskRecord,
     next: ScheduleTaskRecord,
     input: UpdateScheduleTaskInput,
-  ): Promise<void> {
-    if (input.remindBeforeMinutes !== undefined) {
-      next.preReminders = undefined;
-      next.reminderPolicy = undefined;
-      next.firedPreReminderOffsets = undefined;
+  ): void {
+    if (next.kind !== "reminder") return;
+    const nowIso = this.now().toISOString();
+    const baseMessage = next.reminderMessage || next.shortTitle || "";
+    const resetFired = () => {
+      next.firedStageIds = undefined;
+    };
+    if (input.advanceReminders !== undefined) {
+      const advance = normalizeAdvanceRemindersInput(input.advanceReminders) ?? [];
+      next.reminderPlan = buildReminderPlan({
+        shape: input.reminderShape ?? (advance.length > 0 ? "event" : "point"),
+        decidedBy: "agent",
+        decidedAt: nowIso,
+        baseMessage,
+        advanceReminders: advance,
+      });
+      next.reminderShape = next.reminderPlan.shape;
+      next.remindBeforeMinutes = advanceOffsetsOf(next.reminderPlan);
+      resetFired();
       return;
     }
-    const scheduleOrContentChanged =
+    if (input.remindBeforeMinutes !== undefined) {
+      next.reminderPlan = buildReminderPlan({
+        shape: "event",
+        decidedBy: next.source && next.source !== "manual" ? "source_explicit" : "user_explicit",
+        decidedAt: nowIso,
+        baseMessage,
+        remindBeforeMinutes: input.remindBeforeMinutes,
+      });
+      next.reminderShape = next.reminderPlan.shape;
+      next.remindBeforeMinutes = advanceOffsetsOf(next.reminderPlan);
+      resetFired();
+      return;
+    }
+    const planned = next.reminderPlan ?? this.planFromLegacyTask(next);
+    // 主段文案跟随任务 reminderMessage（Agent 改写文案后 main.message 同步）
+    const stages =
+      input.reminderMessage !== undefined
+        ? planned.stages.map((s) =>
+            s.role === "main" ? { ...s, message: baseMessage } : s,
+          )
+        : planned.stages;
+    next.reminderPlan = { ...planned, stages };
+    next.remindBeforeMinutes = advanceOffsetsOf(next.reminderPlan);
+    if (!next.reminderShape) next.reminderShape = planned.shape;
+    const scheduleChanged =
       (input.runAt !== undefined && input.runAt !== previous.runAt) ||
       (input.timezone !== undefined && input.timezone !== previous.timezone) ||
       (input.recurrence !== undefined && input.recurrence !== previous.recurrence) ||
-      (input.description !== undefined && input.description.trim() !== previous.description) ||
-      (input.reminderMessage !== undefined && input.reminderMessage.trim() !== (previous.reminderMessage ?? "")) ||
-      (input.location !== undefined && input.location.trim() !== (previous.location ?? "")) ||
-      (input.category !== undefined && input.category !== previous.category);
-    if (!scheduleOrContentChanged) return;
-    const wasPolicyGenerated =
-      next.reminderPolicy !== undefined || next.preReminders !== undefined;
-    if (!wasPolicyGenerated && next.remindBeforeMinutes !== undefined) return; // 显式提前量任务不碰
-    next.firedPreReminderOffsets = undefined;
-    if (!isReminderPolicyEligible(next)) {
-      next.preReminders = undefined;
-      next.reminderPolicy = undefined;
-      next.remindBeforeMinutes = undefined;
-      return;
-    }
-    const route = await this.routeFactorFor(next.sessionId, next.location);
-    const plan = buildReminderPolicy({
-      runAt: next.runAt,
-      timezone: next.timezone,
-      description: next.description,
-      reminderMessage: next.reminderMessage,
-      location: next.location,
-      source: next.source,
-      habits: this.habitHintsFor(next.sessionId),
-      rhythm: this.rhythmHintsFor(next.sessionId),
-      now: this.now(),
-      ...(route
-        ? { travelMinutesOverride: route.durationMin, routeSource: route.source }
-        : {}),
-    });
-    if (plan) {
-      next.remindBeforeMinutes = plan.remindBeforeMinutes;
-      next.preReminders = plan.preReminders;
-      next.reminderPolicy = plan.policyName;
-    } else {
-      next.preReminders = undefined;
-      next.reminderPolicy = undefined;
-      next.remindBeforeMinutes = undefined;
-    }
+      (input.cronExpression !== undefined && input.cronExpression !== previous.cronExpression);
+    if (scheduleChanged) resetFired();
   }
 
-  /** 提前量提醒：到点前按 remindBeforeMinutes 各偏移推送一次（不产生 run、不推进 nextRunAt）。 */
+  /** 汇总任务当前生效的提前段：唯一来源 reminderPlan.stages。 */
+  private advanceStageViewsFor(task: ScheduleTaskRecord): Array<{
+    stageId: string;
+    offsetMinutes: number;
+    stage?: string;
+    label: string;
+    message?: string;
+  }> {
+    const views: Array<{
+      stageId: string;
+      offsetMinutes: number;
+      stage?: string;
+      label: string;
+      message?: string;
+    }> = [];
+    const seenIds = new Set<string>();
+    for (const s of advanceStagesOfPlan(task.reminderPlan)) {
+      const id = s.stageId?.trim() || `${s.stage ?? "advance"}-${s.offsetMinutes}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      views.push({
+        stageId: id,
+        offsetMinutes: s.offsetMinutes,
+        stage: s.stage,
+        label: s.label,
+        message: s.message,
+      });
+    }
+    return views.sort((a, b) => b.offsetMinutes - a.offsetMinutes);
+  }
+
+  /** 提前量提醒：按计划的 advance stage 各推送一次（不产生 run、不推进 nextRunAt），每段只发一次。 */
   private async firePreReminders(now: number): Promise<void> {
     if (!this.reminderHandler) return;
     for (const task of Array.from(this.byTaskId.values())) {
       if (task.status !== "active" || !task.nextRunAt) continue;
       if (task.kind !== "reminder") continue;
-      const offsets = task.remindBeforeMinutes;
-      if (!offsets?.length) continue;
+      const stages = this.advanceStageViewsFor(task);
+      if (!stages.length) continue;
       const runMs = new Date(task.nextRunAt).getTime();
-      // 起床闹钟段已停用（2026-11-05）：存量任务里可能还带着该段的偏移与脚本，
-      // 投递时一并跳过，避免旧日程继续按闹钟叫醒人。同偏移若还有别的活段
-      // （如 depart 恰好撞上），按活段处理，不能连坐。
-      const isRetiredOffset = (o: number) => {
-        const segs = (task.preReminders ?? []).filter((p) => p.offsetMinutes === o);
-        return segs.length > 0 && segs.every((p) => p.stage === "wake_alarm");
-      };
-      // 全部到期偏移一次触发（tick 间隔大于偏移间隔时不漏提醒）
-      const dueOffsets = offsets.filter(
-        (o) =>
-          !isRetiredOffset(o) &&
-          !(task.firedPreReminderOffsets ?? []).includes(o) &&
-          now >= runMs - o * 60_000 &&
+      // 已发记录唯一真源：firedStageIds（按 stageId 段隔离）
+      const firedStageIds = new Set(task.firedStageIds ?? []);
+      const dueStages = stages.filter(
+        (s) =>
+          !firedStageIds.has(s.stageId) &&
+          now >= runMs - s.offsetMinutes * 60_000 &&
           now < runMs,
       );
-      if (dueOffsets.length === 0) continue;
+      if (dueStages.length === 0) continue;
       const updated: ScheduleTaskRecord = {
         ...task,
-        firedPreReminderOffsets: [...(task.firedPreReminderOffsets ?? []), ...dueOffsets],
+        firedStageIds: [...(task.firedStageIds ?? []), ...dueStages.map((s) => s.stageId)],
       };
       this.byTaskId.set(task.taskId, updated);
       await this.persist();
-      // 预告段底材同契约：只落模型手笔/中性事项词，缺失就留空（不拼「到点提醒」）
+      // 文案单一来源：Agent 写好的 stage.message 优先；没有专属文案时回落到主文案，不再拼【提前N分钟】机器前缀
       const base = task.reminderMessage || task.shortTitle || "";
-      for (const dueOffset of dueOffsets.sort((a, b) => b - a)) {
-        // 策略段有专属脚本（睡前备忘/起床闹钟/该出门了…），优先用建钟后
-        // 已异步润色好的稿子（2026-12-06）：到点不再调用 LLM，保证准时弹出。
-        // 还没润色完成时退回模板，宁早不晚。
-        const script = task.preReminders?.find((p) => p.offsetMinutes === dueOffset);
-        let message =
-          script?.polishedMessage?.trim() ||
-          script?.message ||
-          `【提前${dueOffset}分钟】${base}`;
+      for (const stageView of dueStages) {
+        let message = stageView.message?.trim() || base;
         // 出发段实时富化（2026-10-05）：触发瞬间重算一次「当前位置 × 目的地」
         // 的实时路程，文案带真实车程；实时路程+到场缓冲已超过剩余时间 → 升档
         // 走到点弹窗决策出口（轻触达拦不住迟到的出发）。
-        if (script?.stage === "depart" && task.location?.trim()) {
+        if (stageView.stage === "depart" && task.location?.trim()) {
           const estimate = await this.routeFactorFor(task.sessionId, task.location);
           const remainingMin = (runMs - now) / 60_000;
           if (estimate) {
-            const routeNote = `${task.location} 当前车程约 ${estimate.durationMin} 分钟${
+            const routeNote = `${task.location} 当前车程约 ${formatDurationZh(estimate.durationMin)}${
               estimate.source === "amap" ? "（含实时路况）" : ""
             }`;
             if (
@@ -1600,10 +1956,13 @@ export class ScheduleTaskService {
               estimate.durationMin > remainingMin + DEPART_ESCALATE_SLACK_MIN
             ) {
               message =
-                `现在就出发：${routeNote}，距开始只剩 ${Math.max(1, Math.round(remainingMin))} 分钟，` +
+                `现在就出发：${routeNote}，距开始只剩 ${formatDurationZh(Math.max(1, Math.round(remainingMin)))}，` +
                 `再不走就要迟到了。`;
               try {
-                await this.reminderHandler(updated, message);
+                await this.reminderHandler(updated, message, {
+                  stageId: stageView.stageId,
+                  stageLabel: stageView.label,
+                });
                 continue;
               } catch {
                 // 升档推送失败 → 退回轻触达，不吞掉提醒
@@ -1614,7 +1973,11 @@ export class ScheduleTaskService {
           }
         }
         try {
-          await this.reminderHandler(updated, message, { preReminder: true });
+          await this.reminderHandler(updated, message, {
+            preReminder: true,
+            stageId: stageView.stageId,
+            stageLabel: stageView.label,
+          });
         } catch {
           // 提前提醒推送失败不影响主触发链路
         }
@@ -1747,8 +2110,8 @@ export class ScheduleTaskService {
       ...task,
       lastRunAt: this.now().toISOString(),
       updatedAt: this.now().toISOString(),
-      // 主触发后重置提前提醒记录，下一周期可再次推送
-      firedPreReminderOffsets: undefined,
+      // 主触发后重置提前段已发记录，下一周期可再次推送
+      firedStageIds: undefined,
     };
     if (!wasSuccessful) {
       // 失败重试治理：指数退避（60s 起步，封顶 30min），连续失败达阈值进入死信
@@ -2161,6 +2524,35 @@ export class ScheduleTaskService {
   }
 }
 
+/**
+ * 待定草稿唯一写入入口（2026-12-25）：统一抽取写入钩子与 calendar.add_pending 工具
+ * 都走这里，避免两处各自拼 createTask 参数/各自去重；内部依赖 createTask 的归一化
+ * 相似标题去重，并在写入后顺手清理超龄/超量草稿。
+ */
+export async function addPendingScheduleTask(
+  service: ScheduleTaskService,
+  input: { sessionId: string; title: string; description?: string; timezone?: string },
+): Promise<{ task: ScheduleTaskRecord; duplicate: boolean }> {
+  const title = String(input.title ?? "").replace(/\s+/g, " ").trim();
+  if (!title) throw new Error("待定事项缺少标题");
+  const description = String(input.description ?? "").trim() || title;
+  const before = new Set(service.listTentativeTasksBySession(input.sessionId).map((t) => t.taskId));
+  const task = await service.createTask({
+    sessionId: input.sessionId,
+    title,
+    shortTitle: title,
+    description,
+    kind: "reminder",
+    category: "itinerary",
+    recurrence: "none",
+    timezone: input.timezone?.trim() || "Asia/Shanghai",
+    reminderMessage: description,
+    timeState: "tentative",
+  });
+  await service.pruneTentativeTasks(input.sessionId).catch(() => []);
+  return { task, duplicate: before.has(task.taskId) };
+}
+
 async function assertSafeActionUrl(rawUrl: string): Promise<void> {
   let url: URL;
   try {
@@ -2208,4 +2600,25 @@ function isPrivateOrLocalAddress(address: string): boolean {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168)
   );
+}
+
+/** 顾问建议里的触发时刻本地描述：「M月D日 HH:mm」（与策略摘要口径一致）。 */
+function formatLocalDateTime(utcMs: number, timezone: string): string {
+  if (!Number.isFinite(utcMs)) return "?";
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    })
+      .formatToParts(new Date(utcMs))
+      .filter((p) => p.type !== "literal")
+      .map((p) => [p.type, p.value]),
+  ) as Record<string, string>;
+  const hour = String(Number(parts.hour) % 24).padStart(2, "0");
+  return `${Number(parts.month)}月${Number(parts.day)}日 ${hour}:${parts.minute}`;
 }

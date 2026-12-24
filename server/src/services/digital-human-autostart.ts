@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 /**
  * 数字人服务（avatar-talk-service / uvicorn :8765）随后端进程常驻。
  *
@@ -127,7 +128,7 @@ function resolveUvicornLogPath(): string {
   return path.join(os.tmpdir(), name);
 }
 
-let patrolTimer: NodeJS.Timeout | null = null;
+let patrolTimer: (() => void) | null = null;
 let child: ReturnType<typeof spawn> | null = null;
 let respawnAttempts = 0;
 let stopping = false;
@@ -475,8 +476,16 @@ export function startDigitalHumanAutostart(): void {
         spawnService();
       }
       // 后端活着 = 数字人有守护：15s 巡检自愈。
-      patrolTimer = setInterval(() => void patrol(), 15_000);
-      patrolTimer.unref();
+      patrolTimer = backgroundRuntime.schedule({
+        name: "digital-human-autostart-patrol",
+        owner: "digital-human",
+        criticality: "low",
+        intervalMs: 15_000,
+        firstDelayMs: 15_000,
+        skipWhenBusy: true,
+        timeoutMs: 15_000,
+        run: () => patrol(),
+      });
     })();
   } catch {
     /* 数字人失败不阻断后端 */
@@ -486,7 +495,7 @@ export function startDigitalHumanAutostart(): void {
 export function stopDigitalHumanAutostart(): void {
   stopping = true;
   if (patrolTimer) {
-    clearInterval(patrolTimer);
+    patrolTimer();
     patrolTimer = null;
   }
 }

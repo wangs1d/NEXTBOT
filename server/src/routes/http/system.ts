@@ -12,6 +12,8 @@ import type { BrainCenter } from "../../brain/brain-center.js";
 import { runtimePerformanceSnapshot } from "../../runtime/performance-metrics.js";
 import { profileBacklogSnapshot } from "../../services/profile-consolidation-metrics.js";
 import { memoryWriteMetricsSnapshot } from "../../services/memory-write-metrics.js";
+import { backgroundRuntime } from "../../services/background-scheduler.js";
+import { getActiveDomainEventOutbox } from "../../services/domain-event-outbox.js";
 
 /**
  * 系统级：健康检查（根路径，便于探针与旧文档链接）。
@@ -39,6 +41,45 @@ export function registerSystemRoutes(
 
   app.get("/health/live", async () => ({ ok: true }));
   app.get("/system/performance", async () => ({ ok: true, ...runtimePerformanceSnapshot() }));
+  /**
+   * 后台运行时统一快照（2026-12-25 后台架构统一 P0）：
+   * 所有通过 BackgroundRuntime 注册的定时/心跳任务（归属、关键级、触发器、次数、失败、下次运行）。
+   */
+  app.get("/system/background", async () => {
+    const tasks = backgroundRuntime.snapshot();
+    const byOwner: Record<string, number> = {};
+    const byCriticality: Record<string, number> = {};
+    let totalSuccesses = 0;
+    let totalFailures = 0;
+    for (const t of tasks) {
+      byOwner[t.owner] = (byOwner[t.owner] ?? 0) + 1;
+      byCriticality[t.criticality] = (byCriticality[t.criticality] ?? 0) + 1;
+      totalSuccesses += t.successes;
+      totalFailures += t.failures;
+    }
+    const taskAttempts = totalSuccesses + totalFailures;
+    const outbox = getActiveDomainEventOutbox()?.stats() ?? null;
+    return {
+      ok: true,
+      summary: {
+        total: tasks.length,
+        running: tasks.filter((t) => t.running).length,
+        withFailures: tasks.filter((t) => t.failures > 0).length,
+        totalSuccesses,
+        totalFailures,
+        successRate: taskAttempts > 0 ? Number((totalSuccesses / taskAttempts).toFixed(4)) : null,
+        byOwner,
+        byCriticality,
+      },
+      outbox,
+      alerts: {
+        taskFailures: tasks.filter((t) => t.failures > 0).map((t) => t.name),
+        deadLetters: outbox?.dead ?? 0,
+        oldestOpenAt: outbox?.oldestOpenAt ?? null,
+      },
+      tasks,
+    };
+  });
   /**
    * 画像批抽取积压与趋势（2026-12-01）。
    *

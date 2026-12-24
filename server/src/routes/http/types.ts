@@ -62,6 +62,8 @@ export type HttpRouteDeps = {
   realFundsWallet: RealFundsWalletService;
   agentRelayService: AgentRelayService;
   scheduleTaskService: ScheduleTaskService;
+  /** 重要日子服务（唯一实例，装配层注入；路由与工具/扫描/晚览共用同一份） */
+  importantDateService?: import("../../services/important-date-service.js").ImportantDateService | null;
   scheduleIntentService: ScheduleIntentService;
   infoHubService: InfoHubService;
   upstreamSearchService: UpstreamSearchService;

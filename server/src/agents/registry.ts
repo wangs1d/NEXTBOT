@@ -501,7 +501,11 @@ export const CODE_MANIFEST: AgentManifest = {
   },
   resumable: { actions: ["list", "read", "workspace_map", "browser_read", "browser_sessions"] },
   delivery: "data",
-  asyncActions: ["run", "shell"],
+    // asyncActions（2026-12-24 修正）：run/shell 一刀切 async 会让外层委派平面把所有
+    // 脚本直接移交后台，绕过工具循环的「快脚本内联」策略；95ms 小脚本实测被丢成后台
+    // 壳话「代码执行完成」而非真实 stdout。移出 asyncActions 后走内联 + inlineMaxMs
+    // 超时自动转 async（不丢进度），长脚本仍由 AUTO_BACKGROUND_TOOL_POLICY 按参数转后台。
+    asyncActions: [],
   deliveryByAction: { browser_open: "card", browser_sessions: "card" },
   requiredParams: {
     run: ["code"],
@@ -786,7 +790,7 @@ export const MEMORY_MANIFEST: AgentManifest = {
     ],
   },
   whenToUse: [
-    "recall/recall_episodic/recall_history=回忆替用户做过的事 / 回查本会话或跨会话对话原文",
+    "remember/recall=记备忘/记一下/记住用 remember 写入；回忆对话用 recall 系列",
     "invalidate/forget/remember=记忆作废、定向遗忘、写入用户明确要求记住的事实",
     "timeline=行为审计时间线（最近帮用户干了什么）",
     "skill_list/skill_view/skill_manage(op=create/patch/delete)=查看与管理过程式技能文档",

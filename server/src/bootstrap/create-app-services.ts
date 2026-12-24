@@ -184,7 +184,19 @@ import { RealFundsWalletService } from "../services/real-funds-wallet-service.js
 import { PaymentService } from "../services/payment-service.js";
 import { AlipayBotService } from "../services/alipay-bot-service.js";
 import { ScheduleIntentService } from "../services/schedule-intent-service.js";
-import { ScheduleTaskService } from "../services/schedule-task-service.js";
+import { addPendingScheduleTask, ScheduleTaskService } from "../services/schedule-task-service.js";
+import { ImportantDateService } from "../services/important-date-service.js";
+import { ImportantDateScanService } from "../services/important-date-scan-service.js";
+import {
+  DomainEventOutbox,
+  setActiveDomainEventOutbox,
+} from "../services/domain-event-outbox.js";
+import { DomainEventWorker } from "../services/domain-event-worker.js";
+import {
+  IMPORTANT_DATE_EVENT_KINDS,
+  ImportantDateEventConsumer,
+} from "../services/important-date-event-consumer.js";
+import { backgroundRuntime } from "../services/background-scheduler.js";
 import { habitHintsFromSleepSamples } from "../services/schedule-reminder-policy.js";
 import {
   getScheduleHabitStore,
@@ -367,7 +379,6 @@ import { registerBrainTools, BRAIN_TOOLS } from "../tools/brain-tools.js";
 import { registerMemoryRecallTools, MEMORY_RECALL_CHAT_TOOLS } from "../tools/memory-recall-tools.js";
 import { MEMORY_INVALIDATION_CHAT_TOOLS } from "../tools/memory-invalidation-tools.js";
 import { configureMemoryConsolidation } from "../services/memory-consolidation-service.js";
-import { configureMemoryWriteService, createMemoryWriteService } from "../services/memory-write-service.js";
 import { registerBrowserTools } from "../tools/browser-tools.js";
 import { BrowserSessionService } from "../services/browser-session-service.js";
 import { registerSkillManageTools } from "../tools/skill-manage-tools.js";
@@ -818,6 +829,16 @@ export async function createAppServices(
   const computeQuotaService = new ComputeQuotaService();
   const companionService = new CompanionService();
   const agentMemorySyncService = new AgentMemorySyncService();
+  // 重要日子服务（2026-12-25 架构优化）：独立 SQLite 权威库（ImportantDateStore）+ 单一行锁写入，
+  // 不再整表读写 AgentMemorySyncService KV。全进程唯一实例：工具 / HTTP 路由 / 增量扫描 /
+  // 晚览读侧共用同一份；年度提醒任务由本服务物化并锁定所有权（外部 update/delete 被拒）。
+  const importantDateService = new ImportantDateService({
+    scheduleTaskService,
+  });
+  // 统一持久事件箱（2026-12-25 后台架构统一 P0）：所有重要日子相关 Hook 只入箱，
+  // 由 DomainEventWorker 毫秒级消费进唯一主链路；进程重启/崩溃不丢。
+  const domainEventOutbox = new DomainEventOutbox();
+  setActiveDomainEventOutbox(domainEventOutbox);
   const unifiedIdempotencyService = new UnifiedIdempotencyService();
   // ─── 安全边界（2026-12-11，Sentinel 式）───
   // 出口策略：花钱/不可逆动作必须有用户侧能力授权，其余放行并审计。
@@ -933,14 +954,22 @@ export async function createAppServices(
   skillManager.configureEvolvedSkillsDir(join(getDataDir(), "skills-evolved"));
   skillManager.configureProceduralSkillsDir(join(getDataDir(), "skills"));
   // SkillCurator 质量巡检：每小时归档长期未使用的 procedural 技能（磁盘保留，不物理删除）
-  const curatorTimer = setInterval(() => {
-    try {
-      skillManager.runCuratorGrooming();
-    } catch (e) {
-      console.warn("[SkillCurator] 巡检异常:", e);
-    }
-  }, 60 * 60 * 1000);
-  if (typeof curatorTimer.unref === "function") curatorTimer.unref();
+  backgroundRuntime.schedule({
+    name: "skill-curator-grooming",
+    owner: "skills",
+    criticality: "low",
+    intervalMs: 60 * 60 * 1000,
+    firstDelayMs: 60 * 60 * 1000,
+    skipWhenBusy: true,
+    timeoutMs: 60_000,
+    run: () => {
+      try {
+        skillManager.runCuratorGrooming();
+      } catch (e) {
+        console.warn("[SkillCurator] 巡检异常:", e);
+      }
+    },
+  });
   const skillMetadataValidator = {
     validateMetadata(metadata: unknown) {
       return SkillValidator.validateMetadata(metadata as SkillMetadata);
@@ -1493,10 +1522,6 @@ export async function createAppServices(
         ? scheduleWsPayloadDeleted(task.sessionId, task.taskId)
         : scheduleWsPayloadFromTask(task, action),
     );
-    // 新建/改期后立刻异步润色提前段（不阻塞当前轮，也不等到点再调 LLM）
-    if (task.kind === "reminder" && task.status === "active" && task.preReminders?.length) {
-      void polishPreRemindersForTask(task.taskId);
-    }
     // 待办权威源写路径（2026-11-12 根修）：此前 commitments 表只读不写，
     // 【待办与承诺】块恒空——提醒在对话面只有 scheduleSnapshot 一条命。
     // created/active → upsert；completed → fulfilled；cancelled/failed/deleted → cancelled。
@@ -1558,19 +1583,8 @@ export async function createAppServices(
         message: string,
         runAt: string,
         preReminder: boolean,
+        stageId?: string,
       ) => void)
-    | undefined;
-  // 分级预告段的表达层（晚绑定）：**只给事实，不给成文草案**。
-  // 2026-11-05 用户定调「预告与定时提醒都该由 agent 动态控制」：此前这里传的是
-  // 模板原文 draft（`【睡前备忘】明天11:00有「看牙」…`），模型只能照着润色语气，
-  // 段名与报数结构天然留在话里。现在 facts 只带事项/开始时间/地点，让 agent 自己
-  // 组织表达；draft 退化为 fallback（LLM 不可用/失败时才会原样出现）。
-  let preReminderPolish:
-    | ((input: {
-        sessionId: string;
-        draft: string;
-        facts: Record<string, unknown>;
-      }) => Promise<string>)
     | undefined;
   // 到点组稿兜底（2026-12-05 用户定调「到点提醒的回复一定要经过一次 LLM」）：
   // 存量任务/漏写路径没有模型手笔文案（reminderMessage 空）时，投递前用
@@ -1619,6 +1633,8 @@ export async function createAppServices(
     // 2026-10-05 定调提醒统一归灵动岛，桌面弹窗退役为纯决策出口）。
     // 预告段无 task.title 时给出段名，避免岛上只有泛化「提醒」。
     const preReminder = options?.preReminder === true;
+    // 提前段稳定身份（ReminderPlan.stageId）：多段预告按段区分 messageId/台账/推送 key
+    const stageId = preReminder ? options?.stageId?.trim() || undefined : undefined;
     // 事项标题回退链：shortTitle（模型产出的中性事项词）→ reminderMessage（模型手笔）
     // → title（原文兜底）。此前只取 shortTitle/title，模型只写 reminderMessage 时
     // 主动消息的标题是空串，锁屏/通知栏看不到是哪件事。
@@ -1642,9 +1658,8 @@ export async function createAppServices(
         }
       }
     }
-    // 预告段语气在**建钟/改期时**已经异步润色并落库（SchedulePreReminder.polishedMessage），
-    // 到点只做投递（2026-12-06）：把 LLM 从投递链摘出去，避免最长 8s 的润色把
-    // 「提前 30 分钟」的提醒拖到不合时宜的时刻。
+    // 文案单一来源（2026-12-24）：主文案与各提前段文案都由主 Agent 创建时一次写全并
+    // 存进 reminderPlan，到点/提前段只做投递，链路上不再有二次 LLM 润色。
     const outboundMessage = displayMessage;
     // ── Write-ahead 留痕（2026-12-09 架构定调）────────────────────────────
     // 到点提醒和对话回复、主动消息走**同一条**写前留痕链：先把正文写进 turn
@@ -1653,7 +1668,7 @@ export async function createAppServices(
     // 回填，因此任何一次投递失败/丢帧都不会让消息从历史里消失。
     // 预告档（preReminder）与主提醒同一口径（2026-12-13）：通知栏里出现过的每一条
     // 提醒，聊天记录里都能翻到。
-    const reminderDeliveryId = reminderStableMessageId(task.taskId, firedAtIso, preReminder);
+    const reminderDeliveryId = reminderStableMessageId(task.taskId, firedAtIso, preReminder, stageId);
     // 主提醒与预告档一律先落库（2026-12-13，对齐主流 IM「消息与通知分离」）：
     // 聊天记录里能翻到每一条提醒，有没有弹窗只取决于通知通道。
     getHistoryLanding().land({
@@ -1675,6 +1690,7 @@ export async function createAppServices(
           message: outboundMessage,
           reminderMessage: message,
           preReminder,
+          ...(stageId ? { stageId, stageLabel: options?.stageLabel } : {}),
           recurrence: task.recurrence,
           status: task.status,
           nextRunAt: task.nextRunAt,
@@ -1702,6 +1718,7 @@ export async function createAppServices(
         title: eventTitle || "提醒",
         runAt: firedAtIso,
         preReminder,
+        ...(stageId ? { stageId } : {}),
         channel: "desktop_island",
       });
     }
@@ -1718,6 +1735,7 @@ export async function createAppServices(
         outboundMessage,
         firedAtIso,
         preReminder,
+        stageId,
       );
     } else {
       if (!wsDelivered) {
@@ -1729,6 +1747,7 @@ export async function createAppServices(
           outboundMessage,
           firedAtIso,
           preReminder,
+          stageId,
         );
       }
       // 手机在线的到点主提醒：补一条定向手机的主动消息（2026-11-04）——
@@ -1754,7 +1773,7 @@ export async function createAppServices(
         };
         // 单次提醒才给按钮：重复提醒「完成」与「推迟」都会误改之后每一次的调度
         const intents = reminderActionIntentsRef.current;
-        if (intents && task.recurrence === "none" && !task.cronExpression) {
+        if (intents && task.recurrence === "none" && !task.cronExpression && options?.adHoc !== true) {
           try {
             const intent = intents.register({
               actorId: task.sessionId,
@@ -1791,6 +1810,7 @@ export async function createAppServices(
             title: eventTitle || "提醒",
             runAt: reminderRunAt,
             preReminder,
+            ...(stageId ? { stageId } : {}),
             channel: "mobile_bubble",
           });
         }
@@ -2032,6 +2052,67 @@ export async function createAppServices(
   });
   const userUnderstandingStore = createUserUnderstandingStoreIfEnabled();
   const structuredFactStore = createStructuredFactStoreIfEnabled();
+
+  // ─── 重要日子：Hook → Outbox → Worker 主链路 + 低频对账（2026-12-25 后台架构统一 P0）───
+  // 主链路：用户消息入口 / 统一抽取 / 账本写入 / 结构化事实 四个 Hook 同步入箱，
+  // DomainEventWorker 立即唤醒消费（通常毫秒级）→ 唯一 ImportantDateService。
+  // 兜底：ImportantDateScanService 退居对账（历史补偿 + 漏投递 + 提醒自愈），
+  // 由 BackgroundRuntime 统一注册：启动 12s 后跑一次，之后每小时一次（env 可调）。
+  const importantDateScanService = new ImportantDateScanService({
+    importantDateService,
+    ledger: agenticLedger,
+    factStore: structuredFactStore ?? null,
+    extraActorIds: () => agentMemorySyncService.listSessionIds(),
+  });
+  const importantDateEventConsumer = new ImportantDateEventConsumer({
+    importantDateService,
+    addPendingPlan: (input) => addPendingScheduleTask(scheduleTaskService, input),
+  });
+  const domainEventWorker = new DomainEventWorker({
+    outbox: domainEventOutbox,
+    handler: async (event) => {
+      await importantDateEventConsumer.handle(event);
+    },
+  });
+  domainEventWorker.start();
+  backgroundRuntime.schedule({
+    name: "domain-event-outbox-drain",
+    owner: "infra",
+    criticality: "high",
+    intervalMs: 5000,
+    firstDelayMs: 800,
+    skipWhenBusy: false,
+    timeoutMs: 30_000,
+    run: async () => {
+      await domainEventWorker.drainOnce();
+    },
+  });
+  const reconcileEnvRaw = Number(process.env.IMPORTANT_DATE_RECONCILE_INTERVAL_MS ?? "");
+  const importantDateReconcileMs =
+    process.env.IMPORTANT_DATE_RECONCILE_INTERVAL_MS !== undefined &&
+    Number.isFinite(reconcileEnvRaw)
+      ? reconcileEnvRaw
+      : 60 * 60_000;
+  if (importantDateReconcileMs > 0) {
+    backgroundRuntime.schedule({
+      name: "important-date-reconcile",
+      owner: "important-date",
+      criticality: "low",
+      intervalMs: importantDateReconcileMs,
+      firstDelayMs: 12_000,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        await importantDateScanService.scanAll();
+      },
+    });
+  }
+  app.addHook("onClose", async () => {
+    domainEventWorker.stop();
+    backgroundRuntime.cancel("domain-event-outbox-drain");
+    backgroundRuntime.cancel("important-date-reconcile");
+    setActiveDomainEventOutbox(null);
+  });
   // ─── 独立事实主库（memory-primary，2026-12-23）───
   // L0 证据事件 / L1 事实（唯一权威源）/ L2 情景 / L3 关系投影，全部按 actor 隔离。
   // 首次启动且主库为空时，自动从旧 structured_facts / life_episodes / hm_nodes 幂等迁移。
@@ -2060,6 +2141,15 @@ export async function createAppServices(
             `facts(active=${stats.factsActive},superseded=${stats.factsSuperseded}) episodes=${stats.episodesActive} vectors=${stats.vectors}`,
         );
       }
+      // 启动幂等补证据：为历史迁移/早期写入但缺证据行的 active 事实补建带来源说明的 L0 与证据行
+      try {
+        const repairedEvidence = primaryMemoryService.repairAllMissingEvidence();
+        if (repairedEvidence > 0) {
+          console.info(`[memory-primary] 启动补证据完成：补建 ${repairedEvidence} 条事实证据链`);
+        }
+      } catch (err) {
+        console.warn("[memory-primary] 启动补证据失败（忽略，不影响启动）:", err instanceof Error ? err.message : err);
+      }
       // 后台回填向量投影（幂等，只处理 outbox 待办）
       const vectorTimer = setTimeout(() => {
         void primaryMemoryService?.flushVectorOutbox(64).then((r) => {
@@ -2070,8 +2160,15 @@ export async function createAppServices(
       }, 8_000);
       vectorTimer.unref();
       // 周期维护：情景 TTL 归档投影 + 遗忘 30 天后物理清理 + 向量 outbox 补齐
-      const maintenanceTimer = setInterval(() => {
-        void (async () => {
+      backgroundRuntime.schedule({
+        name: "memory-primary-maintenance",
+        owner: "memory",
+        criticality: "normal",
+        intervalMs: 6 * 60 * 60 * 1000,
+        firstDelayMs: 6 * 60 * 60 * 1000,
+        skipWhenBusy: true,
+        timeoutMs: 10 * 60_000,
+        run: async () => {
           try {
             const r = primaryMemoryService?.runMaintenance();
             if (r && (r.archivedEpisodes > 0 || r.purgedForgotten > 0 || r.purgedEvents > 0)) {
@@ -2083,9 +2180,8 @@ export async function createAppServices(
           } catch (err) {
             console.warn("[memory-primary] 维护失败（忽略）:", err instanceof Error ? err.message : err);
           }
-        })();
-      }, 6 * 60 * 60 * 1000);
-      maintenanceTimer.unref();
+        },
+      });
     }
   } catch (err) {
     console.warn("[memory-primary] 初始化失败（降级，不影响旧记忆链路）:", err instanceof Error ? err.message : err);
@@ -2190,7 +2286,22 @@ export async function createAppServices(
         }
       });
     };
-    structuredFactStore.setFactObserver(() => { void drainFactProjections().catch((err) => console.warn("[memory-outbox] dispatch failed:", err)); });
+    structuredFactStore.setFactObserver((fact) => {
+      // Hook：结构化事实写入 → 重要日子 Outbox（只做关键词快筛 + 入箱，不阻塞投影）
+      try {
+        if (fact && /生日|纪念日/.test(`${fact.field} ${fact.value}`)) {
+          domainEventOutbox.enqueue({
+            actorId: fact.actorId,
+            kind: IMPORTANT_DATE_EVENT_KINDS.factClaim,
+            sourceRef: `fact:${fact.id}`,
+            payload: { factId: fact.id, field: fact.field, value: fact.value },
+          });
+        }
+      } catch (err) {
+        console.warn("[important-date] 事实 Hook 入箱失败（忽略）:", err);
+      }
+      void drainFactProjections().catch((err) => console.warn("[memory-outbox] dispatch failed:", err));
+    });
     void import("../services/background-scheduler.js").then(({ backgroundScheduler }) => {
       backgroundScheduler.schedule({ name: "memory-fact-projections", intervalMs: 10_000,
         firstDelayMs: 5000, skipWhenBusy: false, run: drainFactProjections });
@@ -2236,6 +2347,23 @@ export async function createAppServices(
             })),
           )
         : [];
+      // Hook：账本新增用户断言 → 重要日子 Outbox（用户原话，sourceRef=ledger:<id>）
+      if (records.length) {
+        for (const rec of records) {
+          try {
+            if (/生日|纪念日/.test(rec.claim)) {
+              domainEventOutbox.enqueue({
+                actorId: event.actorId,
+                kind: IMPORTANT_DATE_EVENT_KINDS.ledgerClaim,
+                sourceRef: `ledger:${rec.id}`,
+                payload: { ledgerId: rec.id, claim: rec.claim },
+              });
+            }
+          } catch (err) {
+            console.warn("[important-date] 账本 Hook 入箱失败（忽略）:", err);
+          }
+        }
+      }
       provenance?.recordDerivations(event.record?.sourceRef ?? event.sourceId, event.actorId, {
         mem0Ids: event.results.map((item) => item.id),
         ledgerIds: records.map((r) => r.id),
@@ -2711,6 +2839,12 @@ export async function createAppServices(
     nightlyMemoryService.setTailFactLinker((actorId, facts) =>
       humanLikeMemory.linkTailFactNodes(actorId, facts),
     );
+    // 重要日子夜间兜底扫描（2026-12-25）：改为委托同一个增量扫描器（水位线扫描 +
+// 结构化事实 + 自愈提醒），夜间巩固后立即补跑一次，与 10 分钟轻量定时器共用同一实例。
+    nightlyMemoryService.setImportantDateScanner(async (actorIds) => {
+      const result = await importantDateScanService.scanAll(actorIds);
+      return result.written;
+    });
     // 认知图孤立节点重连（存量补边）：建边不再截断候选，历史零边节点靠夜间收敛。
     nightlyMemoryService.setGraphRelinker((actorId, limit) =>
       humanLikeMemory.relinkIsolatedNodes(actorId, limit),
@@ -2900,20 +3034,8 @@ export async function createAppServices(
     // 主动消息从后台自动取位置：不依赖用户消息携带，也不要求场景自带 facts。
     locationBrief: (actorId) => turnLocationBriefRef.current?.(actorId) ?? null,
   });
-  // 日程分级预告段回填统一语气层（上方 reminderHandler 处晚绑定声明）：
-  // SpeechHub light 档（人格 + 画像浅层，必达不否决），
-  // 模板兜底不受熔断影响。
-  // 日程预告段交给 SpeechHub：facts 是事实材料，模板只作兜底。
-  // 禁 per-kind 提示词（记忆铁律）——kind 只决定 facts，不改指令块。
-  preReminderPolish = (input) =>
-    speechHub.speak({
-      kind: "schedule_pre_reminder",
-      sessionId: input.sessionId,
-      facts: input.facts,
-      fallback: input.draft,
-      tier: "light",
-      importance: "high",
-    });
+  // 文案单一来源（2026-12-24）：提前段文案由 Agent 决策建钟时一次写全，
+  // 旧的「建钟后二次 LLM 润色」已取消（它会让数字写法与主提醒漂移：十二点 vs 12点）。
   // 到点组稿兜底回填：同 SpeechHub light 档，kind 只进材料与审计（禁 per-kind 指令）。
   reminderFireCompose = (input) =>
     speechHub.speak({
@@ -2924,51 +3046,6 @@ export async function createAppServices(
       tier: "light",
       importance: "high",
     });
-
-  // 提前段润色（2026-12-06）：建钟/改期/冷启动时异步把每个 preReminder 的模板稿
-  // 过一遍 SpeechHub 并落库。到点投递只读落库稿，不再在必须准时的链路上等 LLM。
-  const preReminderPolishInFlight = new Set<string>();
-  async function polishPreRemindersForTask(taskId: string): Promise<void> {
-    if (preReminderPolishInFlight.has(taskId)) return;
-    preReminderPolishInFlight.add(taskId);
-    try {
-      const fresh = scheduleTaskService.getTask(taskId);
-      if (!fresh || fresh.status !== "active" || !fresh.preReminders?.length) return;
-      for (const stage of fresh.preReminders) {
-        if (stage.polishedMessage?.trim()) continue;
-        if (!preReminderPolish) return;
-        const polished = await preReminderPolish({
-          sessionId: fresh.sessionId,
-          draft: stage.message,
-          // 只给事实，不给成文草案：与到点投递时的口径一致
-          facts: {
-            事项: fresh.shortTitle || fresh.reminderMessage || fresh.title || fresh.description || "",
-            开始时间: formatNextRunAtLocal(
-              fresh.nextRunAt ?? fresh.runAt,
-              fresh.timezone || "Asia/Shanghai",
-            ),
-            ...(fresh.location?.trim() ? { 地点: fresh.location.trim() } : {}),
-            提醒性质: "比开始时间提前的一次预告，不是到点提醒",
-          },
-        }).catch(() => "");
-        if (polished.trim()) {
-          await scheduleTaskService.setPreReminderPolishedMessage(
-            taskId,
-            stage.offsetMinutes,
-            polished,
-          );
-        }
-      }
-    } finally {
-      preReminderPolishInFlight.delete(taskId);
-    }
-  }
-  // 冷启动补齐存量任务（只扫未来 7 天内还没润色的，避免给历史日程白花 LLM）
-  setTimeout(() => {
-    for (const task of scheduleTaskService.listPreRemindersNeedingPolish()) {
-      void polishPreRemindersForTask(task.taskId);
-    }
-  }, 15_000).unref?.();
   // 画像 v2 统一输出（ProfileRouter）：query/brief 视图 + profile.query 工具取数口。
   // 主对话按需注入（2026-11-12 根修）：意图词表路由与 identity 恒带层已退役，
   // 注入走 T2 字面命中 + T3 语义召回（brain/profile-semantic-recall.ts），Agent
@@ -3103,8 +3180,9 @@ export async function createAppServices(
       }),
     // DDL 三级梯度 L2 档：明天要交的 + 今天已过期的（睡前最该交代的一句）
     ddlRadar: ddlRadarService,
-    // 近期重要日子（2026-11-04 从晨报迁来）：7 天窗口，确定性读 important_dates KV
-    importantDaysStore: agentMemorySyncService,
+    // 近期重要日子（2026-11-04 从晨报迁来）：7 天窗口，读重要日子服务（KV important_dates，
+// 2026-12-24 起由 ImportantDateService 统一写入，不再是孤儿 KV）
+    importantDaysStore: importantDateService,
     llmComplete: externalChat?.isEnabled()
       ? async (prompt, opts) => {
           let full = "";
@@ -3380,7 +3458,7 @@ export async function createAppServices(
   const scheduleAssertionStore = new ScheduleAssertionStore({
     persistPath: join(getDataDir(), "proactivity", "schedule-assertions.json"),
   });
-  registerCalendarTools(toolRegistry, scheduleTaskService, scheduleIntentService, scheduleConflictService, () => alarmClockServiceRef, scheduleAssertionStore);
+  registerCalendarTools(toolRegistry, scheduleTaskService, scheduleIntentService, scheduleConflictService, () => alarmClockServiceRef, scheduleAssertionStore, () => importantDateService);
   // 盯梢任务（2026-10-22 Muse 对齐件）：任务由 HTTP 面板登记（对话创建入口已随工具删除），
   // 创建时一次 LLM 提取关键词，运行期匹配零 LLM；消费方 WatchTaskWatcher
   // 在主动性段装配。Muse 的"任务驱动盯梢"对齐件 + 截止×日历缺口推理。
@@ -5186,19 +5264,8 @@ export async function createAppServices(
         const userProfileAggregator = createUserProfileAggregator();
         userProfileAggregatorRef.current = userProfileAggregator;
         brainCenter.registerUserProfileAggregator(userProfileAggregator);
-        // 画像候选统一进入持久化 MemoryWriteService。聚合器只作为确定性落位
-        // 适配器存在，实时抽取和夜间批处理不再各自编排写入。
-        const memoryWriteService = createMemoryWriteService({
-          applyProfileCandidate: async (candidate) => {
-            if (!candidate.profileOp) return { success: false };
-            const success = await userProfileAggregator.applyProfileOpsFromUnified(
-              candidate.actorId,
-              [candidate.profileOp],
-            );
-            return { success };
-          },
-        });
-        configureMemoryWriteService(memoryWriteService);
+        // 画像写入直达落位：Agent 的统一抽取结果经聚合器确定性写进画像，
+        // 不再经过候选队列 / 待确认 / 人工审核层。总开关只保留「自动学习」。
         // 2026-10-21 抽取链路合并：画像增量与记忆/事实走同一次统一抽取调用。
         // ingest 侧读取当前画像快照并入 prompt，产物 profileOps 经写入钩子回到这里
         // 确定性落位——不再单独为画像跑一次 LLM。
@@ -5212,29 +5279,11 @@ export async function createAppServices(
         );
         agenticMemoryRuntime?.ingest.addWriteHook((event) => {
           if (!event.profileOps || event.profileOps.length === 0) return;
-          const sourceId = event.record?.sourceEventId ?? event.sourceId;
-          void (async () => {
-            const evidence = [{
-              sourceId,
-              // 统一抽取的 op.metadata.evidence 承载真实用户引文；这里的
-              // fallback 只提供来源句柄，避免把生成摘要伪装成用户原话。
-              quote: event.sourceId,
-              observedAt: event.record?.createdAt ?? new Date().toISOString(),
-              // hook 事件只带来源记录，不保证包含用户原句；没有
-              // op.metadata.evidence 时，候选应被证据闸门拒绝。
-              sourceType: "observation" as const,
-            }];
-            const candidates = memoryWriteService.convertFromUnifiedExtraction(
-              event.actorId,
-              { profileOps: event.profileOps },
-              evidence,
-            );
-            await memoryWriteService.submitCandidates(candidates);
-            await memoryWriteService.processCandidateQueue(event.actorId);
-          })().catch((err) => {
-            // 候选已经先持久化；本轮处理失败由下一次消费或运维重试接管。
-            console.warn("[memory-write] 画像候选已入队但本轮未完成:", err);
-          });
+          void userProfileAggregator
+            .applyProfileOpsFromUnified(event.actorId, event.profileOps)
+            .catch((err) => {
+              console.warn("[profile-write] 画像直写失败（下轮抽取会重新校正）:", err);
+            });
         });
         // 存量画像净噪（2026-10-20）：启动时一次性扫 data/user_profiles/*/USER_PROFILE.md，
         // 用确定性规则清掉历史坏行（疑问句/对助手的 meta 观察/临时行程/行为频率/
@@ -5494,6 +5543,22 @@ export async function createAppServices(
       // §10 需求八的自述口：「吃过了」「别再提醒我喝水」这类短答就地收口（判不准返回 null，
       // 不吞话、不改写，正常聊天链路完全不受影响）——这是用药打卡的第二条回执路径
       healthServiceRef.current?.captureFromUserText(actorId, text);
+    },
+    // 用户消息入口 Hook（主链路）：同步关键词快筛 + 入 Outbox，毫秒级异步消费；
+    // 不依赖这条消息是否通过长期记忆门控，也不阻塞对话响应。
+    onUserMessage: (actorId, text) => {
+      try {
+        if (!text || !/生日|纪念日/.test(text)) return;
+        const sourceRef = `message:${actorId}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`;
+        domainEventOutbox.enqueue({
+          actorId,
+          kind: IMPORTANT_DATE_EVENT_KINDS.userMessage,
+          sourceRef,
+          payload: { claim: text },
+        });
+      } catch (err) {
+        console.warn("[important-date] 消息入口 Hook 入箱失败（忽略）:", err);
+      }
     },
     // 防重记忆持久化：跨栈去重重启不失效
     dataPath: join(getDataDir(), "proactivity"),
@@ -7961,6 +8026,37 @@ export async function createAppServices(
       console.warn("[follow-up] 跟进事件落库失败（忽略）:", err);
     }
   });
+  // 重要日子 / 待定事项写入钩子（2026-12-24，2026-12-25 改为 Outbox 主链路）：
+  // 与统一抽取同一批产物、零额外 LLM 调用；Hook 本身只同步入箱（幂等、不丢），
+  // 由 DomainEventWorker 异步消费：importantDates → ImportantDateService.ingestLLM，
+  // pendingPlans → addPendingScheduleTask（唯一草稿入口，去重 + 清理都走它）。
+  agenticMemoryRuntime?.ingest.addWriteHook((event) => {
+    if (!event.importantDates?.length && !event.pendingPlans?.length) return;
+    const actorId = event.actorId;
+    const sourceRef = event.record?.sourceRef ?? event.sourceId;
+    try {
+      if (event.importantDates?.length) {
+        domainEventOutbox.enqueue({
+          actorId,
+          kind: IMPORTANT_DATE_EVENT_KINDS.llmCandidates,
+          sourceRef,
+          dedupeKey: "unified-extraction",
+          payload: { candidates: event.importantDates },
+        });
+      }
+      if (event.pendingPlans?.length) {
+        domainEventOutbox.enqueue({
+          actorId,
+          kind: IMPORTANT_DATE_EVENT_KINDS.pendingPlans,
+          sourceRef,
+          dedupeKey: "unified-extraction",
+          payload: { plans: event.pendingPlans },
+        });
+      }
+    } catch (err) {
+      console.warn("[important-date] 统一抽取 Hook 入箱失败（忽略）:", err);
+    }
+  });
   // ─── 轻量健康（PRD §10 需求八，P2）───
   // 用药提醒 / 作息周报 / 喝水久坐。三条硬口径（见 health-service.ts 头注释）：
   //  · 不新建存储：用药的「吃什么、几点、多久一次」唯一出处仍是上面的 ScheduleTaskService
@@ -8886,7 +8982,7 @@ export async function createAppServices(
   // 推送受理即完成，失败即丢弃：不入队、不重连补投、不重试。
   // 消息本身已在触发点先落库（history-landing 管线），这里只负责「通知外壳」：
   // 没有推送通道（非华为设备未接入 HMS）就不弹窗，聊天记录里仍然有这条提醒。
-  onReminderOfflineRedeliver = (taskId, sessionId, title, message, runAt, preReminder) => {
+  onReminderOfflineRedeliver = (taskId, sessionId, title, message, runAt, preReminder, stageId) => {
     void pushReminderDirectly(
       {
         push: (input) => pushWithChatMirror(input),
@@ -8899,6 +8995,7 @@ export async function createAppServices(
         title,
         message,
         preReminder,
+        stageId,
       },
     )
       .then((ok) => {
@@ -8911,6 +9008,7 @@ export async function createAppServices(
             title: title || "提醒",
             runAt,
             preReminder,
+            ...(stageId ? { stageId } : {}),
             channel: "mobile_push",
           });
         }
@@ -9097,6 +9195,7 @@ export async function createAppServices(
     realFundsWallet,
     paymentService,
     scheduleTaskService,
+    importantDateService,
     scheduleIntentService,
     proactivitySuppressionStore,
     proactivePipeline,
@@ -9143,6 +9242,7 @@ export async function createAppServices(
       // 内容源动态接入（2026-12-01 Muse 对齐件）：信号桥统计 + 轮询源清单
       intelSources: () => ({
         bridge: intelBridge.stats(),
+        metrics: contentSourceRegistry.metrics(),
         registry: contentSourceRegistry.list(),
       }),
       intelSourcePoll: () => contentSourceRegistry.tick(),

@@ -27,6 +27,8 @@ export type ReminderPushInput = {
   /** 到点触发时刻 ISO，仅用于日志/追踪，系统推送不展示原时间 */
   runAt: string;
   preReminder: boolean;
+  /** 提前段 stageId（ReminderPlan 段身份）；多段预告靠它区分 messageId，互不覆盖 */
+  stageId?: string;
 };
 
 export type ReminderPushDeps = {
@@ -49,9 +51,22 @@ export type ReminderPushDeps = {
   now?: () => number;
 };
 
-/** 提醒消息的稳定 messageId（与触发身份 taskId+runAt 绑定，跨通道一致） */
-export function reminderStableMessageId(taskId: string, runAt: string, preReminder: boolean): string {
-  return `reminder-${taskId}:${runAt}${preReminder ? ":pre" : ""}`;
+/**
+ * 提醒消息的稳定 messageId（与触发身份 taskId+occurrenceAt+stageId 绑定，跨通道一致）。
+ * 多段预告必须带 stageId（如 depart-60 / night_before-780），否则会共用 `:pre`
+ * 导致 WAL / 台账 / 推送 stableKey 互撞（后一段覆盖前一段）。
+ */
+export function reminderStableMessageId(
+  taskId: string,
+  runAt: string,
+  preReminder: boolean,
+  stageId?: string,
+): string {
+  if (preReminder) {
+    const suffix = stageId?.trim() ? `:${stageId.trim()}` : ":pre";
+    return `reminder-${taskId}:${runAt}${suffix}`;
+  }
+  return `reminder-${taskId}:${runAt}`;
 }
 
 /**
@@ -72,8 +87,8 @@ export async function pushReminderDirectly(
     kind: "schedule_reminder",
     deliveryId,
     // 透传写穿本地对话的稳定 id：同一条提醒只落一条（与落流那条消息同一口径）
-    stableKey: reminderStableMessageId(input.taskId, input.runAt, input.preReminder),
-    messageId: reminderStableMessageId(input.taskId, input.runAt, input.preReminder),
+    stableKey: reminderStableMessageId(input.taskId, input.runAt, input.preReminder, input.stageId),
+    messageId: reminderStableMessageId(input.taskId, input.runAt, input.preReminder, input.stageId),
     // 对话留痕不在这里写：提醒触发时已在同一处理点做过 write-ahead（turn WAL）。
     // 这里只是「手机不在场」的推送渠道，再写一次会留下两条 WAL 同一提醒。
     skipChatMirror: true,

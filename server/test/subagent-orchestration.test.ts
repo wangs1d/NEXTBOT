@@ -284,8 +284,9 @@ test("编排面 inline：轻 action 直接完成，原回执保留 + 信封受�
   assert.equal(stub.calls[0]?.tool, "travel");
   assert.equal(completed.length, 1);
   const types = seen.map((e) => e.type);
-  // 单发专家：decide(工具) → 执行 1 步（progress×1）→ decide(终态) → completed
-  assert.deepEqual(types, ["job.created", "job.started", "job.progress", "job.completed"]);
+  // direct 单发（2026-12-24 第四轮）：created/started/progress 瞬态广播被抑制
+  // （毫秒级直通调用，无消费者），仅保留终态 completed；工单审计与缓存不受影响。
+  assert.deepEqual(types, ["job.completed"]);
   const stats = plane.stats();
   assert.equal(stats.created, 1);
   assert.equal(stats.inlineCompleted, 1);

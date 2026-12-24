@@ -63,7 +63,7 @@ test("行程强制闸：拆任务计划不强制 travel.plan-itinerary，真正�
   assert.equal(looksLikeTravelPlanRequest("帮我做一份厦门三天旅游攻略"), true);
 });
 
-test("工具波次缓存：wave0 的全部消息序列是 wave1 的逐字节前缀（tail 不改写、不被移位）", () => {
+test("工具波次缓存：wave0 的历史段是 wave1 的前缀（尾部追加，tail 同轮恒定）", () => {
   const SYSTEM = { role: "system", content: "S".repeat(2000) } as ChatCompletionMessageParam;
   const tail = "DYNAMIC_MEMORY_AND_LOCATION".repeat(100);
   const user = { role: "user", content: "帮我查一下闹钟" } as ChatCompletionMessageParam;
@@ -84,23 +84,34 @@ test("工具波次缓存：wave0 的全部消息序列是 wave1 的逐字节前�
     "[本轮进度] 已用 3 秒 · 已执行 1 次工具调用。",
   );
 
-  // 序列化前缀逐字节一致（对应 DeepSeek 前缀缓存命中边界一直延伸到 tail 结束）
+  // 尾部追加布局：wave0 = [sys, u, tail]，wave1 = [sys, u, asst, tool, tail, progress]。
+  // 历史段（sys+u）逐字节一致，wave0 去尾块后是 wave1 的严格前缀；
+  // tail 同轮恒定，wave1 只在其后新增 assistant/tool/进度行（miss 仅一个块，
+  // 实测 167~380 token），而跨轮命中延伸到 tail 之前（实测省 2000+ token）。
   const ser = (arr: ChatCompletionMessageParam[]) => arr.map((m) => JSON.stringify(m)).join("\n");
-  assert.ok(ser(w1).startsWith(ser(w0)), "wave0 完整消息序列必须是 wave1 的前缀");
+  const noTail = (arr: ChatCompletionMessageParam[]) =>
+    arr.filter((m) => !(m.role === "system" && String(m.content).startsWith("[system-context]")));
+  assert.ok(ser(noTail(w1)).startsWith(ser(noTail(w0))), "wave0 去尾块后必须是 wave1 的前缀");
   // tail 与 u_last 内容逐字节未变
   const w0User = w0.find((m) => m.role === "user")!;
   const w1User = w1.find((m) => m.role === "user")!;
   assert.equal(w1User.content, w0User.content);
+  // tail 在 wave0 末尾，且在 wave1 中也完整出现（内容轮内恒定）
+  assert.match(String(w0[w0.length - 1]?.content), /\[system-context\]/);
+  assert.ok(w1.some((m) => m.role === "system" && String(m.content).startsWith("[system-context]")));
   // 进度行完整保留在最后一条，模型可见性不丢
   assert.match(String(w1[w1.length - 1]?.content), /\[本轮进度\] 已用 3 秒/);
 
-  // 对照旧函数：在 u_last 后插入 assistant/tool 消息后把 tail 移到末尾，wave0 序列不再是 wave1 前缀
+  // 对照组：手工构造「u_last 后插入 tail」布局——wave0 末尾是 tail，
+  // wave1 在 u_last 后插 assistant/tool 再追加 tail → wave0 完整序列不是 wave1 前缀。
+  // 这解释了为何「同轮严格前缀」与「跨轮命中」只能二选一，第四轮选择保跨轮。
   const asstTurn = {
     role: "assistant",
     content: null,
     tool_calls: [{ id: "c1", type: "function", function: { name: "alarm", arguments: "{}" } }],
   } as ChatCompletionMessageParam;
-  const oldW0 = applyPromptCacheMessages([SYSTEM, user], [SYSTEM], tail);
-  const oldW1 = applyPromptCacheMessages([SYSTEM, user, asstTurn], [SYSTEM], tail);
-  assert.equal(ser(oldW1).startsWith(ser(oldW0)), false, "对照组验证旧布局确实切断 wave0 前缀");
+  const tailMsg = { role: "system", content: tail } as ChatCompletionMessageParam;
+  const oldW0 = [...applyPromptCacheMessages([SYSTEM, user], [SYSTEM], undefined), tailMsg];
+  const oldW1 = [...applyPromptCacheMessages([SYSTEM, user, asstTurn], [SYSTEM], undefined), tailMsg];
+  assert.equal(ser(oldW1).startsWith(ser(oldW0)), false, "对照组：u_last 后插入 tail 切断 wave0 完整前缀");
 });

@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 import { randomBytes } from "node:crypto";
 import QRCode from "qrcode";
 
@@ -85,7 +86,7 @@ export class UnifiedPaymentService {
   private readonly channels: ChannelRegistry;
   private readonly baseUrl: () => string;
   private readonly paidListeners: Array<(intent: PaymentIntent) => void> = [];
-  private reconcileTimer: NodeJS.Timeout | null = null;
+  private reconcileTimer: (() => void) | null = null;
 
   constructor(options: UnifiedPaymentServiceOptions = {}) {
     this.store = options.store ?? getUnifiedPaymentStore();
@@ -1014,16 +1015,26 @@ export class UnifiedPaymentService {
   /** 后台对账：pending 意图持续向渠道核对，用户关页也不影响最终一致。 */
   startReconciliation(): void {
     if (this.reconcileTimer) return;
-    this.reconcileTimer = setInterval(() => {
-      void this.reconcileOnce().catch((err) => {
-        console.error("[unified-payment] reconcile failed:", err instanceof Error ? err.message : err);
-      });
-    }, RECONCILE_INTERVAL_MS);
-    this.reconcileTimer.unref();
+    this.reconcileTimer = backgroundRuntime.schedule({
+      name: `unified-payment-reconcile:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "payments",
+      criticality: "high",
+      intervalMs: RECONCILE_INTERVAL_MS,
+      firstDelayMs: RECONCILE_INTERVAL_MS,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: async () => {
+        try {
+          await this.reconcileOnce();
+        } catch (err) {
+          console.error("[unified-payment] reconcile failed:", err instanceof Error ? err.message : err);
+        }
+      },
+    });
   }
 
   stopReconciliation(): void {
-    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    this.reconcileTimer?.();
     this.reconcileTimer = null;
   }
 

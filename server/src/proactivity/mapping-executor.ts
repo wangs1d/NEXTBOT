@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // 映射执行器（MappingExecutor）—— 主动性「决策=程序对号入座」的落地（L2）。
 //
 // 设计定稿（2026-09-24 用户拍板）：LLM 不参与决策。规则表（mapping-rules.ts，
@@ -203,7 +204,7 @@ export class MappingExecutor {
   private readonly state = new Map<string, Map<string, unknown>>();
   private readonly eventFingerprints = new Map<string, number>(); // dedupKey:day → at（LRU）
   private readonly lastRunAt = new Map<string, number>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private readonly tickIntervalMs: number;
   private readonly nowFn: () => number;
   private readonly statePath: string | null;
@@ -241,21 +242,29 @@ export class MappingExecutor {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => {
-      try {
-        this.tickAll();
-      } catch (err) {
-        console.log(`[MappingExecutor] tick 失败（忽略）: ${err}`);
-      }
-    }, this.tickIntervalMs);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "proactivity-mapping-executor",
+      owner: "proactivity",
+      criticality: "normal",
+      intervalMs: this.tickIntervalMs,
+      firstDelayMs: this.tickIntervalMs,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: () => {
+        try {
+          this.tickAll();
+        } catch (err) {
+          console.log(`[MappingExecutor] tick 失败（忽略）: ${err}`);
+        }
+      },
+    });
     console.log(
       `[MappingExecutor] 已启动 rules=${this.opts.rules.length}（tick=${Math.round(this.tickIntervalMs / 1000)}s，状态板决策，零 LLM）`,
     );
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
     this.persistState(true);
   }

@@ -243,6 +243,10 @@ describe("foldOldWaveToolChains obs 句柄标注", () => {
       { role: "user", content: "换个角度再查" },
       assistantWithCalls("call_1", "search_web"),
       { role: "tool", tool_call_id: "call_1", content: "y".repeat(300) },
+      // 第 3 链（2026-12-24 保留最近 2 链契约）：chain1 成为旧链才被折叠，
+      // chain2/chain3 原样保留
+      assistantWithCalls("call_2", "fetch_web"),
+      { role: "tool", tool_call_id: "call_2", content: "z".repeat(300) },
     ] as unknown as ChatCompletionMessageParam[];
     const resolver = (callId: string) => (callId === "call_0" ? "obs_1" : undefined);
     const folded = foldOldWaveToolChains(msgs, 160, resolver) as ChatCompletionMessageParam[];
@@ -254,11 +258,11 @@ describe("foldOldWaveToolChains obs 句柄标注", () => {
       !annotated!.includes("obs_2"),
       "非归档结果不应生成句柄标注",
     );
-    // 当前波次链原样保留（含 call_1 的完整 tool 消息）
+    // 当前/上一波次链原样保留（含 call_1、call_2 的完整 tool 消息）
     const currentTool = folded.find(
       (m) => (m as { tool_call_id?: string }).tool_call_id === "call_1",
     );
-    assert.ok(currentTool, "当前波次 tool 消息应原样保留");
+    assert.ok(currentTool, "上一波 tool 消息应原样保留");
     // 不传 resolver 时行为与旧版一致（无标注）
     const plain = foldOldWaveToolChains(msgs) as ChatCompletionMessageParam[];
     const plainFold = plain
@@ -411,40 +415,31 @@ describe("obs_recall 端到端（假 client 驱动真实 tool loop）", () => {
     assert.ok(recallResult.totalChars > 4000);
   });
 
-  test("多波 replan：旧波折叠摘要携带 obs_recall 句柄标注", async () => {
-    const { streamCompletionWithTools } = await import(
+  test("多波 replan：旧波折叠摘要携带 obs_recall 句柄标注（保留最近 2 链）", async () => {
+    // 旧版用假 client 驱动「NEED_MORE_TOOLS 探测波」，该机制已于 2026-12-19 删除
+    // （循环只由「模型不再发 tool_calls」终止），多波时序无法再用脚本稳定复现。
+    // 这里直接对 foldOldWaveToolChains 验证：3 链时 wave0 链折叠为摘要并携带句柄，
+    // 与循环内 wave>0 的实际调用方式一致。
+    const { foldOldWaveToolChains } = await import(
       "../src/external-model/openai-compatible-tool-loop.js"
     );
-    const { OBS_RECALL_CHAT_TOOL } = await import(
-      "../src/external-model/builtin-chat-tools.js"
-    );
-    const script: FakeChunk[][] = [
-      [toolCallChunk(0, "call_0", "search_web", '{"query":"q1"}'), chunkFinishToolCalls()],
-      [contentChunk("NEED_MORE_TOOLS")],
-      [toolCallChunk(0, "call_1", "search_web", '{"query":"q2"}'), chunkFinishToolCalls()],
-      [contentChunk("NEED_MORE_TOOLS")],
-      // wave2 replan：wave0 链此时应被折叠并携带句柄标注
-      [contentChunk("两轮结果已收齐：\n整理如下。", "stop")],
-    ];
-    const { client, requests } = makeFakeClient(script);
-    await streamCompletionWithTools(
-      client as never,
-      "test-model",
-      [{ role: "user", content: "多角度对比盘点" } as never],
-      () => {},
-      {
-        executeTool: async (name, args) => {
-          if (name === "search_web") {
-            return { ok: true, result: bigSearchResult((args as { query: string }).query) };
-          }
-          return { ok: false, result: { error: "unexpected" } };
-        },
-      } as never,
-      { maxRounds: 4, tools: [SEARCH_TOOL_SCHEMA, OBS_RECALL_CHAT_TOOL] },
-    );
-    // wave2 的 replan 请求中，wave0 链应被折叠且带句柄标注
-    const wave2Contents = messageContents(requests[4]).join("\n");
-    assert.match(wave2Contents, /【历史工具结果摘要/);
-    assert.match(wave2Contents, /\[obs_recall id="obs_1" 可分页读回原文\]/);
+    const asst = (id: string) =>
+      ({ role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "search_web", arguments: "{}" } }] }) as unknown as ChatCompletionMessageParam;
+    const toolMsg = (id: string, body: string) =>
+      ({ role: "tool", tool_call_id: id, content: body }) as ChatCompletionMessageParam;
+    const msgs = [
+      { role: "user", content: "多角度对比盘点" },
+      asst("call_0"), toolMsg("call_0", JSON.stringify(bigSearchResult("q1"))),
+      asst("call_1"), toolMsg("call_1", JSON.stringify(bigSearchResult("q2"))),
+      asst("call_2"), toolMsg("call_2", JSON.stringify(bigSearchResult("q3"))),
+    ] as unknown as ChatCompletionMessageParam[];
+    const folded = foldOldWaveToolChains(msgs, 160, (id) => (id === "call_0" ? "obs_1" : undefined)) as ChatCompletionMessageParam[];
+    const texts = folded.map((m) => (typeof m.content === "string" ? m.content : ""));
+    const foldMsg = texts.find((t) => t.includes("【历史工具结果摘要"));
+    assert.ok(foldMsg, "wave0 链应折叠为摘要（3 链保留最近 2 链）");
+    assert.match(foldMsg!, /\[obs_recall id="obs_1" 可分页读回原文\]/);
+    // 最近 2 链原样保留
+    assert.ok(folded.some((m) => (m as { tool_call_id?: string }).tool_call_id === "call_1"));
+    assert.ok(folded.some((m) => (m as { tool_call_id?: string }).tool_call_id === "call_2"));
   });
 });

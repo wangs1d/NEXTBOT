@@ -375,8 +375,11 @@ function findLastUserMessage(
  * 把 volatile 动态上下文沉底注入，返回克隆后的消息数组（绝不改写调用方持有的
  * thread 消息对象——防污染会话历史）。
  *
- * - `append`（默认）：`[...messages, {role:"system", content: 包裹块}]`，末尾独立消息。
- *   历史逐字节不变 → 隐式前缀缓存的命中边界从「最后一条 user」推到「整段历史之后」。
+ * - `append`（默认）：追加到数组**最末尾**，作为独立 system 消息。
+ *   历史对话区（system + 历史 user/assistant + 本轮 user）零插入、逐字节不变；
+ *   上一轮 tail 位于「最新 user 之后」，而下一轮历史在该 user 处已延伸
+ *   （u_last → 落库 assistant 回复），上一轮 tail 落在「尚未发生的未来区域」，
+ *   不遮挡本轮前缀——跨轮命中边界一直延伸到本轮 tail 之前。
  * - `inline`（回滚）：拼到最后一条 user 消息尾部（string 追加 / content parts 追加 text）。
  * - 空 messages 或 inline 找不到 user 消息：回退为追加末尾 system，不丢语义。
  */
@@ -386,6 +389,12 @@ export function applyTailDynamicContext(
 ): ChatCompletionMessageParam[] {
   if (!tailDynamicContext) return messages;
   if (tailContextMode() === "append") {
+    // 尾部追加（2026-12-24 第四轮定稿）：tail 恒在数组**最末尾**。
+    // 跨轮时，上一轮 tail 位于「最新 user 之后」，而下一轮的历史在最新 user 处
+    // 就已延伸（u_last → assistant 落库回复），因此上一轮 tail 落在「尚未发生的
+    // 未来区域」，不构成对本轮前缀的遮挡——命中边界一直延伸到本轮 tail 之前。
+    // 若插在 u_last 之前，上一轮 tail（含每轮必变的当前时间）会在 u1 处就分叉，
+    // 历史段缓存 0 命中（prefix-dump.ndjson 实测 diffAt=1）。
     return [...messages, { role: "system", content: standaloneTailDynamicContext(tailDynamicContext) }];
   }
   const lastUser = findLastUserMessage(messages);
@@ -431,17 +440,17 @@ export function applyPromptCacheMessages(
 }
 
 /**
- * 多波工具循环专用请求组装（2026-12-24 前缀缓存命中治理）：
- * 旧布局 wave0 = `[..., u_last, tail]`，wave1 把 `[本轮进度]` 拼进 u_last 再把 tail 追加到 tool 结果之后
- * → 变成 `[..., u_last+进度, assistant, tool, tail]`，u_last 与 tail 双双被改写/移位，
- * DeepSeek 隐式缓存只能命中到历史对话末尾，每波都要为 ~1.8k token 的 tail 重新付 miss。
+ * 多波工具循环专用请求组装（2026-12-24 第四轮：跨轮断链修复定稿）。
  *
- * 新布局把轮内内容恒定的 tail 锚定在「最后一条 user 紧后面」，本轮进度行作为独立尾部 system 消息
- * 放在所有 assistant/tool 之后：
- * - wave0: `[sys..., history, u_last, tail]`
- * - wave1: `[sys..., history, u_last, tail, assistant(tool_calls), tool(result), progress]`
- * 第 2 波及之后的前缀 `[sys + history + u_last + tail]` 与第 1 波逐字节一致，完整复用缓存；
- * 动态上下文对模型全程可见且内容一字未删，阅读顺序（用户诉求→动态背景→工具往返）也更自然。
+ * 布局（tail 锚在最后一条 user 紧后面，时间轴/工具守则同样位于最新 user 之后）：
+ * - wave0: `[sys..., history, u_last, tail, turn-scaffolds]`
+ * - wave1: `[sys..., history, u_last, tail, turn-scaffolds, assistant/tool, progress]`
+ *
+ * 同轮：wave0 的完整消息序列是 wave1 的逐字节前缀，第二波只追加工具链与进度。
+ * 跨轮：历史对话区（u1→a1→…→u_last）不插入任何每轮变化的 system 块，
+ * 上一轮请求与下一轮请求可命中到「上一轮最新 user」边界；其后才是本轮新增内容。
+ * 时间轴必须从「u_last 之前」移到「u_last 之后」，否则它每轮增长会在历史区
+ * 制造分叉（第四轮请求体 dump 实测定位）。
  */
 export function applyToolWaveCacheMessages(
   messages: ChatCompletionMessageParam[],
@@ -462,6 +471,10 @@ export function applyToolWaveCacheMessages(
 
   let withContext: ChatCompletionMessageParam[];
   if (tailBlock) {
+    // tail 锚在「最后一条 user 紧后面」，位于本轮所有 assistant/tool 往返之前。
+    // 同轮：wave0 的完整消息序列是 wave1 的逐字节前缀（第二波只新增链与进度）。
+    // 跨轮：timeline/tail/工具守则都位于最新 user 之后，历史对话区零插入，
+    // 上一轮请求与下一轮请求可命中到「上一轮最新 user」边界。
     let lastUserIdx = -1;
     for (let i = base.length - 1; i >= 0; i -= 1) {
       if (base[i]?.role === "user") {

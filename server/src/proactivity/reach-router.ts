@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 /**
  * 分级触达路由（ReachRouter）—— 「多急 × 要不要拍板」决定打扰方式，响应归一。
  *
@@ -101,7 +102,7 @@ export function ladderFor(urgency: AttentionUrgency, decision: AttentionDecision
 }
 
 export class ReachRouter {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   /** 专注态延后中的记录（id → 首次延后时间） */
   private readonly deferred = new Map<string, number>();
 
@@ -112,12 +113,20 @@ export class ReachRouter {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), TICK_MS);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "proactivity-reach-router",
+      owner: "proactivity",
+      criticality: "normal",
+      intervalMs: TICK_MS,
+      firstDelayMs: TICK_MS,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: () => this.tick(),
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
   }
 

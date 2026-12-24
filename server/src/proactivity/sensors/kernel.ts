@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../../services/background-scheduler.js";
 // SensorKernel —— 常驻传感层内核（五层主动性架构 L1 的地基）。
 //
 // 职责：注册/轮询传感器 → 指纹去重 → 水位推进（重启续采）→ 落盘环形缓冲 →
@@ -56,7 +57,7 @@ export type SensorKernelOptions = {
 export class SensorKernel {
   private readonly runtimes = new Map<string, SensorRuntime>();
   private readonly listeners = new Set<(signal: Signal) => void>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private readonly nowFn: () => number;
   private readonly disablePersist: boolean;
   private readonly watermarksPath: string;
@@ -126,8 +127,16 @@ export class SensorKernel {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => this.tick(), KERNEL_TICK_MS);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: `proactivity-sensor-kernel:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "proactivity",
+      criticality: "normal",
+      intervalMs: KERNEL_TICK_MS,
+      firstDelayMs: KERNEL_TICK_MS,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: () => this.tick(),
+    });
     const pollers = [...this.runtimes.values()].filter((r) => r.health.mode === "poll");
     console.log(
       `[SensorKernel] 已启动 sensors=${this.runtimes.size}（轮询 ${pollers.length} / 推送 ${this.runtimes.size - pollers.length}）`,
@@ -135,7 +144,7 @@ export class SensorKernel {
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
     this.persistWatermarks();
   }

@@ -69,8 +69,12 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   bool _loading = true;
   String? _error;
 
-  /// 解析后的全部条目（今天零点起 30 天内，已滤掉 cancelled 与无法解析时刻的）。
+  /// 今日日程条目（来自服务端看板 board.today；仅用于 loading/error 判定与 hero 轮换）。
   List<_ScheduleEntry> _entries = <_ScheduleEntry>[];
+
+  /// 服务端看板（`GET /schedule/board`，2026-12-24 服务端权威聚合）：
+  /// 近日要事 / 出门准备 / 重要的日子 / 待定时间 全部由服务端算好，本页只渲染。
+  _BoardData? _board;
 
   /// 今日卡当前选中的事件 key（null = 跟随默认：下一件，否则当天最后一件）。
   String? _heroKey;
@@ -130,8 +134,9 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
         final Map<String, dynamic>? cached =
             await MobilePageCache.instance.read(_cacheKey);
         if (!mounted) return;
-        if (cached != null) {
-          _apply(_asList(cached["tasks"]));
+        final Object? cachedBoard = cached?["board"];
+        if (cachedBoard is Map) {
+          _applyBoard(cachedBoard.cast<String, dynamic>());
           unawaited(_fetch(silent: true));
           return;
         }
@@ -148,34 +153,168 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     final DateTime now = _now();
     final DateTime from = DateTime(now.year, now.month, now.day);
     final DateTime to = from.add(const Duration(days: _lookaheadDays));
-    final ScheduleApiResult<List<Map<String, dynamic>>> result =
-        await widget.scheduleApi.listScheduleTasksResult(
+    final ScheduleApiResult<Map<String, dynamic>> result =
+        await widget.scheduleApi.fetchScheduleBoardResult(
       widget.sessionId,
       from: from,
       to: to,
     );
     if (!mounted) return;
-    if (!result.ok) {
+    if (!result.ok || result.value == null) {
       if (silent && _entries.isNotEmpty) return;
       setState(() {
         _loading = false;
-        _error = result.error ?? "拉取日程失败";
+        _error = result.error ?? "拉取日程看板失败";
       });
       return;
     }
-    final List<Map<String, dynamic>> tasks =
-        result.value ?? const <Map<String, dynamic>>[];
+    final Map<String, dynamic> board = result.value!;
     MobilePageCache.instance.write(_cacheKey, <String, dynamic>{
-      "tasks": tasks,
+      "board": board,
     });
-    _apply(tasks);
+    _applyBoard(board);
   }
 
-  void _apply(List<Map<String, dynamic>> tasks) {
+  /// 服务端看板 JSON → 端上只读数据模型（不做任何语义判断/关键词匹配）。
+  static DateTime? _parseIso(Object? raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toLocal();
+  }
+
+  static _ScheduleEntry? _entryFromBoardRow(Map<String, dynamic> row) {
+    final DateTime? at = _parseIso(row["at"]);
+    if (at == null) return null;
+    final String title = (row["title"] ?? "").toString().trim();
+    if (title.isEmpty) return null;
+    final String? pill =
+        row["pillLabel"] is String && (row["pillLabel"] as String).isNotEmpty
+            ? row["pillLabel"] as String
+            : null;
+    return _ScheduleEntry(
+      id: (row["taskId"] ?? "").toString(),
+      at: at,
+      title: title,
+      location: (row["location"] ?? "").toString().trim(),
+      note: (row["note"] ?? "").toString().trim(),
+      completed: row["completed"] == true,
+      pillLabel: pill,
+    );
+  }
+
+  static int _asInt(Object? raw, [int fallback = 0]) {
+    if (raw is num) return raw.round();
+    return int.tryParse(raw?.toString() ?? "") ?? fallback;
+  }
+
+  static List<Map<String, dynamic>> _asMapList(Object? raw) {
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    return raw
+        .whereType<Map>()
+        .map((Map e) => e.cast<String, dynamic>())
+        .toList(growable: false);
+  }
+
+  _BoardData _parseBoard(Map<String, dynamic> board) {
     final DateTime now = _now();
-    final DateTime from = DateTime(now.year, now.month, now.day);
+    final List<_ScheduleEntry> today = <_ScheduleEntry>[];
+    for (final Map<String, dynamic> row in _asMapList(board["today"])) {
+      final _ScheduleEntry? e = _entryFromBoardRow(row);
+      if (e != null) today.add(e);
+    }
+    today.sort((_ScheduleEntry a, _ScheduleEntry b) => a.at.compareTo(b.at));
+
+    final List<_ScheduleEntry> next7 = <_ScheduleEntry>[];
+    final Object? next7Raw = board["next7"];
+    if (next7Raw is Map) {
+      for (final Map<String, dynamic> row in _asMapList(next7Raw["items"])) {
+        final _ScheduleEntry? e = _entryFromBoardRow(row);
+        if (e != null) next7.add(e);
+      }
+    }
+
+    _ScheduleEntry? prep;
+    DateTime? prepDeparture;
+    int prepMinutes = 20;
+    final Object? prepRaw = board["prep"];
+    if (prepRaw is Map) {
+      final _ScheduleEntry? e = _entryFromBoardRow(prepRaw.cast<String, dynamic>());
+      final DateTime? dep = _parseIso(prepRaw["departAt"]);
+      if (e != null && dep != null) {
+        prep = e;
+        prepDeparture = dep;
+        prepMinutes = _asInt(prepRaw["departMinutes"], 20);
+      }
+    }
+
+    _MemDay? mem;
+    final List<Map<String, dynamic>> impRows = _asMapList(board["importantDays"]);
+    if (impRows.isNotEmpty) {
+      final Map<String, dynamic> row = impRows.first;
+      final String date = (row["date"] ?? "").toString();
+      final String label = (row["label"] ?? row["name"] ?? "").toString().trim();
+      if (label.isNotEmpty) {
+        mem = _MemDay(
+          id: (row["id"] ?? "").toString(),
+          name: (row["name"] ?? "").toString().trim(),
+          type: (row["type"] ?? "").toString(),
+          date: date,
+          daysUntil: _asInt(row["daysUntil"]),
+          relationship: (row["relationship"] ?? "").toString().trim(),
+          notes: (row["notes"] ?? "").toString().trim(),
+          label: label,
+        );
+      }
+    }
+
+    final List<_ScheduleEntry> pending = <_ScheduleEntry>[];
+    int pendingTotal = 0;
+    final Object? pendingRaw = board["pending"];
+    if (pendingRaw is Map) {
+      pendingTotal = _asInt(pendingRaw["total"]);
+      for (final Map<String, dynamic> row in _asMapList(pendingRaw["items"])) {
+        final String title = (row["title"] ?? "").toString().trim();
+        if (title.isEmpty) continue;
+        pending.add(_ScheduleEntry(
+          id: (row["taskId"] ?? "").toString(),
+          at: _parseIso(row["createdAt"]) ?? now,
+          title: title,
+          location: "",
+          note: (row["note"] ?? "").toString().trim(),
+          completed: false,
+        ));
+      }
+      if (pendingTotal < pending.length) pendingTotal = pending.length;
+    }
+
+    final List<String> order = <String>[];
+    final Object? orderRaw = board["slotOrder"];
+    if (orderRaw is List) {
+      for (final Object? k in orderRaw) {
+        if (k is String && k.isNotEmpty) order.add(k);
+      }
+    }
+    if (order.isEmpty) order.add("next7");
+
+    return _BoardData(
+      today: today,
+      next7: next7,
+      next7Total: next7Raw is Map ? _asInt(next7Raw["total"], next7.length) : next7.length,
+      prep: prep,
+      prepDeparture: prepDeparture,
+      prepMinutes: prepMinutes,
+      mem: mem,
+      pending: pending,
+      pendingTotal: pendingTotal,
+      slotOrder: order,
+    );
+  }
+
+  void _applyBoard(Map<String, dynamic> board) {
+    final DateTime now = _now();
+    final _BoardData parsed = _parseBoard(board);
+    _board = parsed;
     setState(() {
-      _entries = _parse(tasks, from);
+      _entries = parsed.today;
       _heroKey = null;
       _slotIndex = 0;
       _slotSig = null;
@@ -184,135 +323,6 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     });
     // 卡组签名在首帧前就位：第一次轮播 tick 直接翻到第二张，而不是空转一轮。
     _slotSig = _derive(now).slotOrder.join(",");
-  }
-
-  static List<Map<String, dynamic>> _asList(Object? raw) {
-    return ((raw as List<dynamic>?) ?? const <dynamic>[])
-        .whereType<Map<String, dynamic>>()
-        .toList(growable: false);
-  }
-
-  /// 服务端分级提醒策略里的「出发」提前量（schedule-reminder-policy 的
-  /// preReminders.depart / 显式 remindBeforeMinutes）——出门准备卡优先按它倒推，
-  /// 这样页面上的出发时刻和服务端真实推送「该出门了」的时刻一致。
-  static int? _departLeadFromTask(Map<String, dynamic> task) {
-    final Object? pre = task["preReminders"];
-    if (pre is List) {
-      for (final Object? stage in pre) {
-        if (stage is! Map) continue;
-        if ((stage["stage"]?.toString() ?? "") != "depart") continue;
-        final num? offset = stage["offsetMinutes"] as num?;
-        if (offset == null) continue;
-        final int m = offset.round();
-        if (m > 0 && m <= 180) return m;
-      }
-    }
-    final Object? remindBefore = task["remindBeforeMinutes"];
-    if (remindBefore is List) {
-      int? best;
-      for (final Object? v in remindBefore) {
-        final num? n = v is num ? v : num.tryParse(v?.toString() ?? "");
-        if (n == null) continue;
-        final int m = n.round();
-        if (m > 0 && m <= 180 && (best == null || m > best)) best = m;
-      }
-      if (best != null) return best;
-    }
-    return null;
-  }
-
-  /// 无服务端计划、备注也没写字面提前量时的兜底估时：按事件场景给不同预留。
-  /// 机场/高铁留足值机安检时间，就医/面试留排队余量，聚餐/电影按市内通勤，
-  /// 运动/上课离家近就少留——避免所有事件都写死 20 分钟。
-  static int _heuristicPrepMinutes(_ScheduleEntry e) {
-    final String text = "${e.title} ${e.location} ${e.note}";
-    if (RegExp(r"机场|航班|乘机|值机|登机|候机|飞机").hasMatch(text)) return 90;
-    if (RegExp(r"高铁|火车站|动车|客运站|汽车站|码头|港口|候车").hasMatch(text)) {
-      return 45;
-    }
-    if (RegExp(r"医院|看牙|牙医|体检|复诊|门诊|看病|挂号|面试|考试|笔试|办证|签证|政务|银行")
-        .hasMatch(text)) {
-      return 40;
-    }
-    if (RegExp(r"聚餐|吃饭|晚饭|午饭|早饭|约会|咖啡|电影|演出|看展|展览|剧场|剧院|生日|婚礼|聚会|拜访")
-        .hasMatch(text)) {
-      return 25;
-    }
-    if (RegExp(r"健身|运动|跑步|游泳|瑜伽|球|上课|课程|培训").hasMatch(text)) {
-      return 15;
-    }
-    return 20;
-  }
-
-  /// 服务端任务记录 → 展示条目（口径同日历页：重复提醒按 occurrences 逐条展开，
-  /// 已响过的实例划线保留，绝不因为时间过去就消失）。
-  List<_ScheduleEntry> _parse(
-    List<Map<String, dynamic>> tasks,
-    DateTime rangeFrom,
-  ) {
-    final List<_ScheduleEntry> out = <_ScheduleEntry>[];
-    for (final Map<String, dynamic> t in tasks) {
-      final String status = t["status"]?.toString() ?? "active";
-      if (status == "cancelled") continue;
-      final bool taskCompleted = status == "completed";
-      final String title = (t["shortTitle"] ??
-              t["reminderMessage"] ??
-              t["title"] ??
-              t["description"] ??
-              "")
-          .toString()
-          .trim();
-      if (title.isEmpty) continue;
-      final String id = t["taskId"]?.toString() ?? "";
-      final String location = (t["location"]?.toString() ?? "").trim();
-      final String note =
-          (t["description"] ?? t["notes"] ?? "").toString().trim();
-      final int? departLead = _departLeadFromTask(t);
-
-      final Set<int> fired = <int>{};
-      final Object? rawFired = t["firedOccurrences"];
-      if (rawFired is List) {
-        for (final Object? raw in rawFired) {
-          if (raw is! String || raw.isEmpty) continue;
-          final DateTime? at = DateTime.tryParse(raw)?.toLocal();
-          if (at != null) fired.add(at.millisecondsSinceEpoch);
-        }
-      }
-
-      final List<String> isos = <String>[];
-      final Object? rawOccurrences = t["occurrences"];
-      if (rawOccurrences is List) {
-        for (final Object? raw in rawOccurrences) {
-          if (raw is String && raw.isNotEmpty) isos.add(raw);
-        }
-      }
-      if (isos.isEmpty) {
-        final String? iso = taskCompleted
-            ? ((t["lastRunAt"] ?? t["runAt"]) as String?)
-            : ((t["nextRunAt"] ?? t["runAt"]) as String?);
-        if (iso != null && iso.isNotEmpty) isos.add(iso);
-      }
-
-      final Set<DateTime> seen = <DateTime>{};
-      for (final String iso in isos) {
-        final DateTime? at = DateTime.tryParse(iso)?.toLocal();
-        if (at == null) continue;
-        if (at.isBefore(rangeFrom)) continue;
-        if (!seen.add(at)) continue;
-        out.add(_ScheduleEntry(
-          id: id,
-          at: at,
-          title: title,
-          location: location,
-          note: note,
-          completed: fired.contains(at.millisecondsSinceEpoch) ||
-              (taskCompleted && fired.isEmpty),
-          departLeadMinutes: departLead,
-        ));
-      }
-    }
-    out.sort((_ScheduleEntry a, _ScheduleEntry b) => a.at.compareTo(b.at));
-    return out;
   }
 
   // ═══════════ 轮播计时 ═══════════
@@ -351,37 +361,13 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     _restartSlotTimer();
   }
 
-  // ═══════════ 派生：全部文案由真实日程数据算出 ═══════════
-
-  static final RegExp _importantRe =
-      RegExp(r"生日|纪念日|周年|婚礼|满月|乔迁|七夕|情人节|母亲节|父亲节|中秋|端午|除夕");
-  static final RegExp _pendingRe = RegExp(r"待定|还没定时间|还没定日子|还没定哪天|还没约|抽空|找时间");
-  static final RegExp _cueRe = RegExp(r"还没|没定|待定|记得|帮我|订|预约|续|准备|安排");
-
-  bool _isPast(_ScheduleEntry e, DateTime now) =>
-      e.completed || !e.at.isAfter(now);
-
-  bool _isImportant(_ScheduleEntry e) =>
-      _importantRe.hasMatch(e.title) || _importantRe.hasMatch(e.note);
-
-  bool _isPending(_ScheduleEntry e) =>
-      _pendingRe.hasMatch(e.note) || _pendingRe.hasMatch(e.title);
-
-  bool _hasActionCue(_ScheduleEntry e) => _cueRe.hasMatch(e.note);
-
-  String? _actionPillLabel(_ScheduleEntry e) {
-    if (!_hasActionCue(e)) return null;
-    if (e.note.contains("订")) return "让它订";
-    if (e.note.contains("准备")) return "帮我准备";
-    if (e.note.contains("记得")) return "提醒我";
-    return "让它办";
-  }
+  // ═══════════ 派生：卡片数据全部来自服务端看板，端上只做 hero 轮换选中 ═══════════
 
   static String _entryKey(_ScheduleEntry e) =>
       "${e.id}|${e.at.millisecondsSinceEpoch}|${e.title}";
 
-  static bool _sameDay(DateTime a, DateTime b) =>
-      a.year == b.year && a.month == b.month && a.day == b.day;
+  bool _isPast(_ScheduleEntry e, DateTime now) =>
+      e.completed || !e.at.isAfter(now);
 
   /// 下一个「还没到点且未完成」的今日事件；无则 null。
   _ScheduleEntry? _nextEntryOf(List<_ScheduleEntry> today, DateTime now) {
@@ -393,14 +379,8 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   }
 
   _Derived _derive(DateTime now) {
-    final DateTime todayStart = DateTime(now.year, now.month, now.day);
-    final DateTime tomorrowStart = todayStart.add(const Duration(days: 1));
-    // 拉取窗口仍取满 30 天（供「重要的日子」等卡片识别更远的事项）。
-    // 「接下来 7 天」严格只收明天起 7 个自然日内的事件（12/20–12/26）。
-    final DateTime next7Cutoff = tomorrowStart.add(const Duration(days: 7));
-
-    final List<_ScheduleEntry> today =
-        _entries.where((_ScheduleEntry e) => _sameDay(e.at, now)).toList();
+    final _BoardData board = _board ?? _BoardData.empty();
+    final List<_ScheduleEntry> today = board.today;
     final _ScheduleEntry? current = _nextEntryOf(today, now);
     final _ScheduleEntry? defaultHero =
         current ?? (today.isNotEmpty ? today.last : null);
@@ -416,105 +396,20 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
       heroIndex = defaultHero == null ? 0 : today.indexOf(defaultHero);
     }
 
-    // 重要的日子：30 天内最近的生日/纪念日等（由日程标题/备注识别）。
-    final List<_ScheduleEntry> important = _entries
-        .where((_ScheduleEntry e) => !_isPast(e, now) && _isImportant(e))
-        .toList();
-    final _ScheduleEntry? mem = important.isNotEmpty ? important.first : null;
-
-    // 待定时间：备注/标题里标明「待定 / 还没定」的未到点事件。
-    final List<_ScheduleEntry> pending = _entries
-        .where((_ScheduleEntry e) => !_isPast(e, now) && _isPending(e))
-        .toList();
-
-    // 接下来 7 天：明天起 7 个自然日内，排除重要的日子/待定时间，同一任务只取最近一次。
-    // 不截断条数：卡片最多露出 4 条，超出部分由卡内滑窗上下滑动查看。
-    final Set<String> seenTask = <String>{};
-    final List<_ScheduleEntry> next7All = <_ScheduleEntry>[];
-    for (final _ScheduleEntry e in _entries) {
-      if (e.at.isBefore(tomorrowStart) || !e.at.isBefore(next7Cutoff)) continue;
-      if (_isPast(e, now)) continue;
-      if (_isPending(e) || _isImportant(e)) continue;
-      if (e.id.isNotEmpty && !seenTask.add(e.id)) continue;
-      next7All.add(e);
-    }
-    next7All.sort((_ScheduleEntry a, _ScheduleEntry b) {
-      final int sa = _hasActionCue(a) ? 0 : 1;
-      final int sb = _hasActionCue(b) ? 0 : 1;
-      if (sa != sb) return sa.compareTo(sb);
-      return a.at.compareTo(b.at);
-    });
-    final List<_ScheduleEntry> next7 =
-        List<_ScheduleEntry>.unmodifiable(next7All);
-
-    // 出门准备：针对下一件有地点或备注（需要详细安排）的日程。
-    _ScheduleEntry? prep;
-    DateTime? prepDeparture;
-    int prepMinutes = 20;
-    if (current != null &&
-        (current.location.isNotEmpty || current.note.isNotEmpty)) {
-      prep = current;
-      // 备注里写明了几点出发（如「18:05 出发」）→ 以它为准算提前量；
-      // 否则按「N 分钟」路程倒推；再否则用服务端提醒策略的出发提前量，
-      // 最后才按事件场景（机场/就医/聚餐/运动…）兜底估时。
-      final RegExpMatch? hm =
-          RegExp(r"(\d{1,2})[:：](\d{2})\s*出发").firstMatch(current.note);
-      if (hm != null) {
-        final int hh = int.parse(hm.group(1)!);
-        final int mm = int.parse(hm.group(2)!);
-        if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
-          DateTime candidate = DateTime(
-              current.at.year, current.at.month, current.at.day, hh, mm);
-          if (candidate.isAfter(current.at)) {
-            candidate = candidate.subtract(const Duration(days: 1));
-          }
-          final int diff = current.at.difference(candidate).inMinutes;
-          if (diff > 0 && diff <= 180) {
-            prepMinutes = diff;
-            prepDeparture = candidate;
-          }
-        }
-      }
-      if (prepDeparture == null) {
-        final RegExpMatch? m = RegExp(r"(\d+)\s*分钟").firstMatch(current.note);
-        if (m != null) {
-          final int? v = int.tryParse(m.group(1)!);
-          if (v != null && v > 0 && v <= 180) prepMinutes = v;
-        } else if (current.departLeadMinutes != null) {
-          prepMinutes = current.departLeadMinutes!;
-        } else {
-          prepMinutes = _heuristicPrepMinutes(current);
-        }
-        prepDeparture = current.at.subtract(Duration(minutes: prepMinutes));
-      }
-    }
-    // 事件临近：出发时刻前 60 分钟内（含已过出发时刻但事件还没开始）→ 置顶优先。
-    final bool prepUrgent = prep != null &&
-        current != null &&
-        current.at.isAfter(now) &&
-        !prepDeparture!.isAfter(now.add(const Duration(minutes: 60)));
-
-    final List<String> order = <String>[];
-    if (prep != null && prepUrgent) order.add("prep");
-    order.add("next7");
-    if (prep != null && !prepUrgent) order.add("prep");
-    if (mem != null) order.add("mem");
-    if (pending.isNotEmpty) order.add("todo");
-
     return _Derived(
       today: today,
       current: current,
       defaultHero: defaultHero,
       heroIndex: heroIndex,
-      next7: next7,
-      next7Total: next7All.length,
-      prep: prep,
-      prepDeparture: prepDeparture,
-      prepMinutes: prepMinutes,
-      mem: mem,
-      pending: pending.take(2).toList(growable: false),
-      pendingTotal: pending.length,
-      slotOrder: order,
+      next7: board.next7,
+      next7Total: board.next7Total,
+      prep: board.prep,
+      prepDeparture: board.prepDeparture,
+      prepMinutes: board.prepMinutes,
+      mem: board.mem,
+      pending: board.pending,
+      pendingTotal: board.pendingTotal,
+      slotOrder: board.slotOrder,
     );
   }
 
@@ -1710,7 +1605,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   }
 
   Widget _buildNext7Row(_C c, DateTime now, _ScheduleEntry e) {
-    final String? pillLabel = _actionPillLabel(e);
+    final String? pillLabel = e.pillLabel;
     final String days = _daysUntil(e.at, now);
     final String extra =
         e.note.isNotEmpty ? e.note : (e.location.isNotEmpty ? e.location : "");
@@ -1998,17 +1893,22 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
 
   // —— 重要的日子 ——
   Widget _buildMemCard(_C c, DateTime now, _Derived d) {
-    final _ScheduleEntry e = d.mem!;
-    final String note = e.note.isNotEmpty ? e.note : "要不要提前准备点什么？";
+    final _MemDay m = d.mem!;
+    final String note = m.notes.isNotEmpty ? m.notes : "要不要提前准备点什么？";
+    final DateTime at =
+        DateTime(now.year, now.month, now.day).add(Duration(days: m.daysUntil));
+    final String countdown = m.daysUntil <= 0
+        ? "就是今天"
+        : (m.daysUntil == 1 ? "明天" : "还有 ${m.daysUntil} 天");
     return _cardShell(
       c,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          _cardHead(c, "重要的日子", _daysUntil(e.at, now)),
+          _cardHead(c, "重要的日子", countdown),
           const SizedBox(height: 20),
           Text(
-            e.title,
+            m.label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -2021,7 +1921,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
           ),
           const SizedBox(height: 6),
           Text(
-            "${e.at.month}月${e.at.day}日 ${_weekday(e.at)}",
+            "${at.month}月${at.day}日 ${_weekday(at)}",
             style: TextStyle(
               fontSize: 13,
               color: c.text2,
@@ -2121,7 +2021,7 @@ class _ScheduleEntry {
     required this.location,
     required this.note,
     required this.completed,
-    this.departLeadMinutes,
+    this.pillLabel,
   });
 
   final String id;
@@ -2131,8 +2031,71 @@ class _ScheduleEntry {
   final String note;
   final bool completed;
 
-  /// 服务端提醒策略给出的出发提前量（分钟）；null=无计划，页面按场景兜底估时。
-  final int? departLeadMinutes;
+  /// 行动按钮文案（让它订 / 帮我准备 / 提醒我 / 让它办），服务端看板给，无则 null。
+  final String? pillLabel;
+}
+
+/// 重要的日子（来自服务端重要日子库，30 天窗口内最近一条）。
+class _MemDay {
+  const _MemDay({
+    required this.id,
+    required this.name,
+    required this.type,
+    required this.date,
+    required this.daysUntil,
+    required this.relationship,
+    required this.notes,
+    required this.label,
+  });
+
+  final String id;
+  final String name;
+  final String type;
+  final String date;
+  final int daysUntil;
+  final String relationship;
+  final String notes;
+  final String label;
+}
+
+/// 服务端看板（`GET /schedule/board` → board）解析结果：本页渲染的唯一数据源。
+class _BoardData {
+  const _BoardData({
+    required this.today,
+    required this.next7,
+    required this.next7Total,
+    required this.prep,
+    required this.prepDeparture,
+    required this.prepMinutes,
+    required this.mem,
+    required this.pending,
+    required this.pendingTotal,
+    required this.slotOrder,
+  });
+
+  factory _BoardData.empty() => const _BoardData(
+        today: <_ScheduleEntry>[],
+        next7: <_ScheduleEntry>[],
+        next7Total: 0,
+        prep: null,
+        prepDeparture: null,
+        prepMinutes: 20,
+        mem: null,
+        pending: <_ScheduleEntry>[],
+        pendingTotal: 0,
+        slotOrder: <String>["next7"],
+      );
+
+  final List<_ScheduleEntry> today;
+  final List<_ScheduleEntry> next7;
+  final int next7Total;
+  final _ScheduleEntry? prep;
+  final DateTime? prepDeparture;
+  final int prepMinutes;
+  final _MemDay? mem;
+  final List<_ScheduleEntry> pending;
+  final int pendingTotal;
+  final List<String> slotOrder;
 }
 
 class _Derived {
@@ -2161,7 +2124,7 @@ class _Derived {
   final _ScheduleEntry? prep;
   final DateTime? prepDeparture;
   final int prepMinutes;
-  final _ScheduleEntry? mem;
+  final _MemDay? mem;
   final List<_ScheduleEntry> pending;
   final int pendingTotal;
   final List<String> slotOrder;

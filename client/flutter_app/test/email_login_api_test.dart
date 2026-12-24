@@ -60,7 +60,8 @@ void main() {
         expect(req.url.path, "/accounts/register");
         expect(body["userId"], "a@b.com");
         expect(body["otpCode"], "123456");
-        expect(body["displayName"], "a");
+        expect(body.containsKey("displayName"), isFalse,
+            reason: "手机注册不再带名称，称呼统一由开场白询问");
         expect(body["mode"], "register");
         return _json(<String, dynamic>{"ok": true}, 200);
       }),

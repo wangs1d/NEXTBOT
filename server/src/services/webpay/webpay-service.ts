@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../background-scheduler.js";
 import crypto from "node:crypto";
 import { AlipaySdk } from "alipay-sdk";
 import type { AlipaySdkCommonResult, IPageExecuteParams, IRequestParams } from "alipay-sdk";
@@ -63,7 +64,7 @@ function sellerMatches(config: WebpayConfig, params: Record<string, string>): bo
 }
 
 export class WebpayService {
-  private reconcileTimer: NodeJS.Timeout | null = null;
+  private reconcileTimer: (() => void) | null = null;
 
   private requireConfig(): WebpayConfig {
     const config = loadWebpayConfig();
@@ -414,12 +415,22 @@ export class WebpayService {
   /** 后台对账：未决订单持续查单、未决退款延迟查询；用户关页不影响收敛 */
   startReconciliation(): void {
     if (this.reconcileTimer) return;
-    this.reconcileTimer = setInterval(() => {
-      void this.reconcileOnce().catch((err) => {
-        console.error("[webpay] reconcile failed:", err instanceof Error ? err.message : err);
-      });
-    }, 15_000);
-    this.reconcileTimer.unref();
+    this.reconcileTimer = backgroundRuntime.schedule({
+      name: `webpay-reconcile:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "payments",
+      criticality: "high",
+      intervalMs: 15_000,
+      firstDelayMs: 15_000,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: async () => {
+        try {
+          await this.reconcileOnce();
+        } catch (err) {
+          console.error("[webpay] reconcile failed:", err instanceof Error ? err.message : err);
+        }
+      },
+    });
   }
 
   async reconcileOnce(): Promise<void> {

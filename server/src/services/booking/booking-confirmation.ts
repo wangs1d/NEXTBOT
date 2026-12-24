@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../background-scheduler.js";
 /**
  * 预订层统一两阶段确认（ask_first 分支）。
  *
@@ -43,7 +44,7 @@ export class BookingConfirmationStore {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly pendings = new Map<string, BookingPendingConfirmation>();
-  private cleanupTimer: NodeJS.Timeout | null = null;
+  private cleanupTimer: (() => void) | null = null;
 
   constructor(opts: BookingConfirmationStoreOptions = {}) {
     this.ttlMs = opts.ttlMs ?? 300_000;
@@ -154,18 +155,26 @@ export class BookingConfirmationStore {
 
   private startCleanup(): void {
     if (this.cleanupTimer) return;
-    this.cleanupTimer = setInterval(() => {
-      const nowMs = this.now();
-      for (const [token, pending] of this.pendings) {
-        if (nowMs > pending.expiresAt) this.pendings.delete(token);
-      }
-    }, 60_000);
-    this.cleanupTimer.unref?.();
+    this.cleanupTimer = backgroundRuntime.schedule({
+      name: `booking-confirmation-cleanup:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "travel",
+      criticality: "low",
+      intervalMs: 60_000,
+      firstDelayMs: 60_000,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: () => {
+        const nowMs = this.now();
+        for (const [token, pending] of this.pendings) {
+          if (nowMs > pending.expiresAt) this.pendings.delete(token);
+        }
+      },
+    });
   }
 
   dispose(): void {
     if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
+      this.cleanupTimer();
       this.cleanupTimer = null;
     }
     this.pendings.clear();

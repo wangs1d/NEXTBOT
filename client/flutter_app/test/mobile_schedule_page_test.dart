@@ -1,9 +1,10 @@
-// 手机端「日程」首页 widget 测试（v8 定稿）：
+// 手机端「日程」首页 widget 测试（v8 定稿；2026-12-24 改读服务端看板 /schedule/board）：
 // 顶栏数字人头像 + 名字胶囊、今日日程上下半隐事件卡、重回当前、过去划线、
-// 下方轮播卡位（默认接下来 7 天 / 临近出门准备置顶 / 自动轮播）、动态文案。
+// 下方轮播卡位（默认近日要事 / 临近出门准备置顶 / 自动轮播）、四卡数据全部来自服务端看板。
 library;
 
 import "dart:convert";
+import "dart:io";
 
 import "package:flutter/material.dart";
 import "package:flutter_test/flutter_test.dart";
@@ -13,18 +14,23 @@ import "package:nextbot/core/services/schedule_api_client.dart";
 import "package:nextbot/features/chat/digital_human_rtc_view.dart";
 import "package:nextbot/mobile_ui/mobile_schedule_page.dart";
 
+/// 同时 mock `/schedule/board`（看板）与 `/schedule/tasks`（二级「全部日程」页）。
 class _MockScheduleHttp extends http.BaseClient {
-  _MockScheduleHttp(this.tasks);
+  _MockScheduleHttp(this.board, {this.tasks = const <Map<String, dynamic>>[]});
+  Map<String, dynamic> board;
   final List<Map<String, dynamic>> tasks;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    if (request.url.path.endsWith("/schedule/tasks")) {
+    Map<String, dynamic>? payload;
+    if (request.url.path.endsWith("/schedule/board")) {
+      payload = <String, dynamic>{"ok": true, "board": board};
+    } else if (request.url.path.endsWith("/schedule/tasks")) {
+      payload = <String, dynamic>{"ok": true, "tasks": tasks};
+    }
+    if (payload != null) {
       return http.StreamedResponse(
-        Stream<List<int>>.value(utf8.encode(jsonEncode(<String, dynamic>{
-          "ok": true,
-          "tasks": tasks,
-        }))),
+        Stream<List<int>>.value(utf8.encode(jsonEncode(payload))),
         200,
         headers: const <String, String>{
           "content-type": "application/json; charset=utf-8",
@@ -42,6 +48,93 @@ class _MockScheduleHttp extends http.BaseClient {
 
 String _iso(DateTime local) => local.toUtc().toIso8601String();
 
+Map<String, dynamic> _todayRow(
+  String id,
+  String title,
+  DateTime at, {
+  bool completed = false,
+  String? location,
+  String? note,
+}) {
+  return <String, dynamic>{
+    "taskId": id,
+    "title": title,
+    "at": _iso(at),
+    "completed": completed,
+    if (location != null) "location": location,
+    if (note != null) "note": note,
+  };
+}
+
+Map<String, dynamic> _next7Item(
+  String id,
+  String title,
+  DateTime at, {
+  String? location,
+  String? note,
+  String? pillLabel,
+}) {
+  return <String, dynamic>{
+    "taskId": id,
+    "title": title,
+    "at": _iso(at),
+    if (location != null) "location": location,
+    if (note != null) "note": note,
+    if (pillLabel != null) "pillLabel": pillLabel,
+  };
+}
+
+Map<String, dynamic> _prepCard(
+  String id,
+  String title,
+  DateTime at,
+  DateTime departAt, {
+  required int departMinutes,
+  bool urgent = false,
+  String? location,
+  String? note,
+}) {
+  return <String, dynamic>{
+    "taskId": id,
+    "title": title,
+    "at": _iso(at),
+    if (location != null) "location": location,
+    if (note != null) "note": note,
+    "departAt": _iso(departAt),
+    "departMinutes": departMinutes,
+    "urgent": urgent,
+  };
+}
+
+Map<String, dynamic> _board({
+  List<Map<String, dynamic>> today = const <Map<String, dynamic>>[],
+  List<Map<String, dynamic>> next7 = const <Map<String, dynamic>>[],
+  int? next7Total,
+  Map<String, dynamic>? prep,
+  List<Map<String, dynamic>> importantDays = const <Map<String, dynamic>>[],
+  List<Map<String, dynamic>> pending = const <Map<String, dynamic>>[],
+  int? pendingTotal,
+  List<String> slotOrder = const <String>["next7"],
+}) {
+  return <String, dynamic>{
+    "generatedAt": _iso(DateTime(2026, 12, 19, 16, 42)),
+    "timezone": "Asia/Shanghai",
+    "today": today,
+    "next7": <String, dynamic>{
+      "total": next7Total ?? next7.length,
+      "items": next7,
+    },
+    "prep": prep,
+    "importantDays": importantDays,
+    "pending": <String, dynamic>{
+      "total": pendingTotal ?? pending.length,
+      "items": pending,
+    },
+    "slotOrder": slotOrder,
+  };
+}
+
+/// 原始任务列表（只给二级「全部日程」页用）。
 Map<String, dynamic> _task(
   String id,
   String title,
@@ -75,14 +168,19 @@ List<Map<String, dynamic>> _sampleTasks() {
     _task("t3", "和小林吃晚饭", at(19, 18, 30),
         location: "一坐一忘 · 云岩区", description: "管家已订好 2 人位，18:05 出发刚好"),
     _task("t4", "英语打卡 30 分钟", at(19, 20, 30)),
-    _task("t5", "周末请爸妈吃饭", at(20, 12, 0), description: "来自 12/16 的对话 · 还没定时间"),
-    _task("t6", "车险到期续保", at(21, 10, 0), description: "去年 4,200 元"),
-    _task("t7", "和小林约看展", at(22, 15, 0), description: "来自 12/18 的对话 · 还没定日子"),
-    _task("t8", "妈妈生日", at(24, 9, 0),
-        description: "礼物还没准备，要不要一起想想？\n上次送她的围巾她很喜欢，这次可以换样别的。"),
-    _task("t9", "平安夜 · 家庭聚餐", at(24, 18, 0), description: "订餐厅还没定"),
-    _task("t10", "信用卡还款 ¥1,860", at(31, 10, 0), description: "本期账单已出"),
   ];
+}
+
+/// 服务端看板的样例返回（对应旧端上派生场景的同一份事实，2026-12-19 16:42）。
+///
+/// 2026-12-25 契约夹具单一来源：直接读仓库共享夹具
+/// `shared/fixtures/schedule-board.fixture.json`（由服务端 buildScheduleBoard
+/// 用固定输入生成；服务端契约测试断言实现输出字段集 == 本夹具）。服务端改字段
+/// 而客户端解析没跟上时，服务端契约测试与这里的 widget 解析都会红。
+Map<String, dynamic> _sampleBoard() {
+  final String raw = File("../../shared/fixtures/schedule-board.fixture.json").readAsStringSync();
+  final Map<String, dynamic> root = jsonDecode(raw) as Map<String, dynamic>;
+  return (root["board"] as Map).cast<String, dynamic>();
 }
 
 void _useDevice(WidgetTester tester) {
@@ -92,7 +190,8 @@ void _useDevice(WidgetTester tester) {
 }
 
 Widget _wrap(
-  List<Map<String, dynamic>> tasks, {
+  Map<String, dynamic> board, {
+  List<Map<String, dynamic>> tasks = const <Map<String, dynamic>>[],
   VoidCallback? onGoToChat,
   GlobalKey<MobileSchedulePageState>? key,
   DateTime Function()? now,
@@ -107,7 +206,7 @@ Widget _wrap(
         key: key,
         scheduleApi: ScheduleApiClient(
           baseUrl: "http://localhost:3000",
-          client: _MockScheduleHttp(tasks),
+          client: _MockScheduleHttp(board, tasks: tasks),
         ),
         sessionId: "test-actor",
         onGoToChat: onGoToChat,
@@ -134,7 +233,7 @@ void main() {
   testWidgets("顶栏由主壳统一叠加：页内无自绘头像/名字与「日程」标题；今日 hero 上下半隐事件与默认下一件",
       (WidgetTester tester) async {
     _useDevice(tester);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
+    await tester.pumpWidget(_wrap(_sampleBoard(), now: () => defaultNow));
     await tester.pumpAndSettle();
 
     // 2026-12-20 顶部与主界面对齐：头像 + 名字胶囊 + 菜单圆框移入主壳
@@ -164,7 +263,7 @@ void main() {
 
   testWidgets("上滑/点上下卡切换事件；滑离当前后出现「回到当前」，点它回到下一件", (WidgetTester tester) async {
     _useDevice(tester);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
+    await tester.pumpWidget(_wrap(_sampleBoard(), now: () => defaultNow));
     await tester.pumpAndSettle();
 
     // 点下方半隐卡 → 切到 20:30 英语打卡
@@ -200,7 +299,7 @@ void main() {
   testWidgets("按下即反馈：pointer down 当帧主卡缩放，松手/取消立即回弹",
       (WidgetTester tester) async {
     _useDevice(tester);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
+    await tester.pumpWidget(_wrap(_sampleBoard(), now: () => defaultNow));
     await tester.pumpAndSettle();
 
     final Finder innerScale = find
@@ -224,7 +323,7 @@ void main() {
 
   testWidgets("事件切换走过渡动画：切换当帧新旧卡同时在树里，动画结束后只剩新卡", (WidgetTester tester) async {
     _useDevice(tester);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
+    await tester.pumpWidget(_wrap(_sampleBoard(), now: () => defaultNow));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text("英语打卡 30 分钟"));
@@ -243,24 +342,21 @@ void main() {
     expect(find.text("和小林吃晚饭"), findsOneWidget);
   });
 
-  testWidgets("下方轮播卡位：默认第一张「近日要事」按优先级排序且文案由数据派生，共 4 张",
+  testWidgets("下方轮播卡位：默认第一张「近日要事」按服务端顺序渲染，共 4 张",
       (WidgetTester tester) async {
     _useDevice(tester);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
+    await tester.pumpWidget(_wrap(_sampleBoard(), now: () => defaultNow));
     await tester.pumpAndSettle();
 
     expect(find.text("近日要事"), findsOneWidget);
     expect(find.text("2 件"), findsOneWidget);
-    // 带行动线索的平安夜聚餐排第一（本来 12/24 晚于 12/21 的车险）
+    // 服务端已按「行动线索优先 + 时间升序」排好：平安夜聚餐在车险之前
     expect(find.text("平安夜 · 家庭聚餐"), findsOneWidget);
     expect(find.text("还有 5 天 · 订餐厅还没定"), findsOneWidget);
     expect(find.text("让它订"), findsOneWidget);
     expect(find.text("车险到期续保"), findsOneWidget);
     expect(find.text("还有 2 天 · 去年 4,200 元"), findsOneWidget);
-    // 严格只收 7 天内（明天起 7 个自然日）：12/31 的信用卡还款不出现
-    expect(find.text("信用卡还款 ¥1,860"), findsNothing);
-    expect(find.text("还有 12 天 · 本期账单已出"), findsNothing);
-    // 重要的日子 / 待定时间 不重复出现在 7 天列表里
+    // 重要的日子 / 待定时间 不进近日要事（由服务端分组）
     expect(find.text("妈妈生日"), findsNothing);
     expect(find.text("周末请爸妈吃饭"), findsNothing);
   });
@@ -270,14 +366,14 @@ void main() {
     DateTime at(int day, int hour, int minute) =>
         DateTime(2026, 12, day, hour, minute);
     final List<Map<String, dynamic>> many = <Map<String, dynamic>>[
-      _task("n1", "牙医复诊", at(20, 10, 0)),
-      _task("n2", "车险到期续保", at(21, 10, 0)),
-      _task("n3", "部门例会", at(22, 10, 0)),
-      _task("n4", "取干洗衣服", at(23, 10, 0)),
-      _task("n5", "健身私教课", at(24, 10, 0)),
-      _task("n6", "交电费", at(25, 10, 0)),
+      _next7Item("n1", "牙医复诊", at(20, 10, 0)),
+      _next7Item("n2", "车险到期续保", at(21, 10, 0)),
+      _next7Item("n3", "部门例会", at(22, 10, 0)),
+      _next7Item("n4", "取干洗衣服", at(23, 10, 0)),
+      _next7Item("n5", "健身私教课", at(24, 10, 0)),
+      _next7Item("n6", "交电费", at(25, 10, 0)),
     ];
-    await tester.pumpWidget(_wrap(many, now: () => defaultNow));
+    await tester.pumpWidget(_wrap(_board(next7: many), now: () => defaultNow));
     await tester.pumpAndSettle();
 
     expect(find.text("6 件 · 上下滑"), findsOneWidget);
@@ -302,11 +398,11 @@ void main() {
         lessThanOrEqualTo(winRect.bottom + 0.5));
   });
 
-  testWidgets("待定时间 / 重要的日子 / 出门准备卡由数据派生，自动轮播依次切换",
+  testWidgets("待定时间 / 重要的日子 / 出门准备卡按服务端看板渲染，自动轮播依次切换",
       (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(
-      _sampleTasks(),
+      _sampleBoard(),
       now: () => defaultNow,
       enableAutoRotate: true,
     ));
@@ -349,7 +445,10 @@ void main() {
   testWidgets("事件临近（出发前 60 分钟内）：「出门准备」提到第一位优先展示", (WidgetTester tester) async {
     _useDevice(tester);
     final DateTime nearNow = DateTime(2026, 12, 19, 17, 47);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => nearNow));
+    final Map<String, dynamic> board = _sampleBoard();
+    board["slotOrder"] = <String>["prep", "next7", "mem", "todo"];
+    (board["prep"] as Map<String, dynamic>)["urgent"] = true;
+    await tester.pumpWidget(_wrap(board, now: () => nearNow));
     await tester.pumpAndSettle();
 
     // 第一张即出门准备，且倒计时变成 43 分钟
@@ -364,24 +463,30 @@ void main() {
     expect(find.text("近日要事"), findsOneWidget);
   });
 
-  testWidgets("出门准备按事件场景动态给提前量（机场 90 分钟），不再一律 20 分钟",
+  testWidgets("出门准备按服务端给出的出发时刻与预留分钟渲染（机场 90 分钟）",
       (WidgetTester tester) async {
     _useDevice(tester);
     final DateTime morning = DateTime(2026, 12, 19, 8, 0);
-    final Map<String, dynamic> airport = _task(
-      "a1",
-      "飞北京",
-      DateTime(2026, 12, 19, 10, 0),
-      location: "贵阳龙洞堡机场 T3",
-      description: "值机别误了",
+    final Map<String, dynamic> board = _board(
+      today: <Map<String, dynamic>>[
+        _todayRow("a0", "晨会", DateTime(2026, 12, 19, 7, 0), completed: true),
+        _todayRow("a1", "飞北京", DateTime(2026, 12, 19, 10, 0),
+            location: "贵阳龙洞堡机场 T3", note: "值机别误了"),
+        _todayRow("a2", "英语打卡", DateTime(2026, 12, 19, 20, 30)),
+      ],
+      prep: _prepCard(
+        "a1",
+        "飞北京",
+        DateTime(2026, 12, 19, 10, 0),
+        DateTime(2026, 12, 19, 8, 30),
+        departMinutes: 90,
+        urgent: true,
+        location: "贵阳龙洞堡机场 T3",
+        note: "值机别误了",
+      ),
+      slotOrder: <String>["prep", "next7"],
     );
-    final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[
-      _task("a0", "晨会", DateTime(2026, 12, 19, 7, 0),
-          status: "completed", fired: true),
-      airport,
-      _task("a2", "英语打卡", DateTime(2026, 12, 19, 20, 30)),
-    ];
-    await tester.pumpWidget(_wrap(tasks, now: () => morning));
+    await tester.pumpWidget(_wrap(board, now: () => morning));
     await tester.pumpAndSettle();
 
     expect(find.text("出门准备"), findsOneWidget);
@@ -393,26 +498,26 @@ void main() {
   testWidgets("出门准备优先采用服务端提醒策略的出发提前量", (WidgetTester tester) async {
     _useDevice(tester);
     final DateTime now = DateTime(2026, 12, 19, 17, 40);
-    final Map<String, dynamic> dinner = _task(
-      "s1",
-      "和小林吃晚饭",
-      DateTime(2026, 12, 19, 18, 30),
-      location: "一坐一忘 · 云岩区",
+    final Map<String, dynamic> board = _board(
+      today: <Map<String, dynamic>>[
+        _todayRow("s0", "客户电话会", DateTime(2026, 12, 19, 14, 0),
+            completed: true),
+        _todayRow("s1", "和小林吃晚饭", DateTime(2026, 12, 19, 18, 30),
+            location: "一坐一忘 · 云岩区"),
+        _todayRow("s2", "英语打卡", DateTime(2026, 12, 19, 20, 30)),
+      ],
+      prep: _prepCard(
+        "s1",
+        "和小林吃晚饭",
+        DateTime(2026, 12, 19, 18, 30),
+        DateTime(2026, 12, 19, 17, 55),
+        departMinutes: 35,
+        urgent: true,
+        location: "一坐一忘 · 云岩区",
+      ),
+      slotOrder: <String>["prep", "next7"],
     );
-    dinner["preReminders"] = <Map<String, dynamic>>[
-      <String, dynamic>{
-        "offsetMinutes": 35,
-        "stage": "depart",
-        "label": "该出门了"
-      },
-    ];
-    final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[
-      _task("s0", "客户电话会", DateTime(2026, 12, 19, 14, 0),
-          status: "completed", fired: true),
-      dinner,
-      _task("s2", "英语打卡", DateTime(2026, 12, 19, 20, 30)),
-    ];
-    await tester.pumpWidget(_wrap(tasks, now: () => now));
+    await tester.pumpWidget(_wrap(board, now: () => now));
     await tester.pumpAndSettle();
 
     expect(find.text("出门准备"), findsOneWidget);
@@ -424,7 +529,7 @@ void main() {
   testWidgets("非前台 tab 不自动轮播", (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(
-      _sampleTasks(),
+      _sampleBoard(),
       now: () => defaultNow,
       enableAutoRotate: true,
       isActive: () => false,
@@ -440,7 +545,7 @@ void main() {
     _useDevice(tester);
     int calls = 0;
     await tester.pumpWidget(_wrap(
-      _sampleTasks(),
+      _sampleBoard(),
       now: () => defaultNow,
       onGoToChat: () => calls++,
     ));
@@ -452,7 +557,11 @@ void main() {
 
   testWidgets("查看全部日程进入二级页（旧版周条 + 一天一页）", (WidgetTester tester) async {
     _useDevice(tester);
-    await tester.pumpWidget(_wrap(_sampleTasks(), now: () => defaultNow));
+    await tester.pumpWidget(_wrap(
+      _sampleBoard(),
+      tasks: _sampleTasks(),
+      now: () => defaultNow,
+    ));
     await tester.pumpAndSettle();
     await tester.tap(find.text("查看全部日程"));
     await tester.pumpAndSettle();
@@ -460,20 +569,27 @@ void main() {
     expect(find.text("4 件安排"), findsOneWidget);
   });
 
-  testWidgets("refresh() 重拉：数据源变化后首页文案同步更新；空数据落空态",
+  testWidgets("refresh() 重拉：服务端看板变化后首页文案同步更新；空数据落空态",
       (WidgetTester tester) async {
     _useDevice(tester);
-    final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[
-      _task("t1", "项目评审会", DateTime(2026, 12, 19, 18, 0)),
-    ];
+    final Map<String, dynamic> board = _board(
+      today: <Map<String, dynamic>>[
+        _todayRow("t1", "项目评审会", DateTime(2026, 12, 19, 18, 0)),
+      ],
+    );
     final GlobalKey<MobileSchedulePageState> key =
         GlobalKey<MobileSchedulePageState>();
-    await tester.pumpWidget(_wrap(tasks, key: key, now: () => defaultNow));
+    await tester.pumpWidget(_wrap(board, key: key, now: () => defaultNow));
     await tester.pumpAndSettle();
     expect(find.text("项目评审会"), findsOneWidget);
     expect(find.text("近几天没有要事"), findsOneWidget);
 
-    tasks.add(_task("t2", "牙医复诊", DateTime(2026, 12, 21, 10, 0)));
+    board["next7"] = <String, dynamic>{
+      "total": 1,
+      "items": <Map<String, dynamic>>[
+        _next7Item("t2", "牙医复诊", DateTime(2026, 12, 21, 10, 0)),
+      ],
+    };
     key.currentState!.refresh();
     await tester.pumpAndSettle();
     expect(find.text("牙医复诊"), findsOneWidget);
@@ -483,7 +599,7 @@ void main() {
   testWidgets("今天没有安排时 hero 显示空态引导", (WidgetTester tester) async {
     _useDevice(tester);
     await tester.pumpWidget(_wrap(
-      <Map<String, dynamic>>[],
+      _board(),
       now: () => defaultNow,
     ));
     await tester.pumpAndSettle();

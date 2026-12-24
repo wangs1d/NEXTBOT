@@ -20,7 +20,6 @@ import { ScheduleTaskService } from "./src/services/schedule-task-service.js";
 import { registerCalendarTools } from "./src/tools/calendar-tools.js";
 import { ToolRegistry } from "./src/tools/tool-registry.js";
 import { evaluateAndSelectStrategy } from "./src/agent/synthesis-strategy.js";
-import { describeRemindPlan } from "./src/services/schedule-reminder-policy.js";
 import { stripMetaSentences } from "./src/external-model/stream-chat-helpers.js";
 
 const USER_SAID = "明天 11:00 提醒我看牙医";
@@ -109,7 +108,7 @@ for (const k of ["睡前备忘", "起床闹钟", "该出门了", "stages", "fire
 }
 
 h("2. 对照：修复前的回执（同一任务，含分级计划）");
-line(JSON.stringify(describeRemindPlan(task), null, 2));
+line(JSON.stringify(task.reminderPlan, null, 2));
 
 h("3. 确认轮指令（真实产出）");
 line(`策略 = ${directive.strategy}`);
@@ -135,7 +134,7 @@ line(stripMetaSentences(realWorld) || "（空）");
 
 h("6. 真实模型输出对比");
 try {
-  const oldOut = await callModel(OLD_INSTRUCTION, OLD_BASE, { ...result, remindPlan: describeRemindPlan(task) });
+  const oldOut = await callModel(OLD_INSTRUCTION, OLD_BASE, { ...result, remindPlan: task.reminderPlan });
   line("旧口径:");
   line(oldOut);
   const newOut = await callModel(directive.instruction, NEW_BASE, result);

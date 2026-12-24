@@ -14,9 +14,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   HA_OAUTH_REDIRECT_URI,
@@ -24,8 +24,11 @@ import {
   consumeHaOAuthPending,
   createHaOAuthStart,
   createHaPkce,
+  deleteHaStoredConfig,
   ensureFreshHaConfig,
   exchangeHaOAuthCode,
+  homeConfigFilePath,
+  peekHaOAuthPending,
   readHaStoredConfig,
   refreshHaOAuthConfig,
   renderHaOAuthClientPage,
@@ -109,8 +112,9 @@ test("一次性 state：消费即失效；按人绑定；过期作废", () => {
     clientId: "http://127.0.0.1:3000/api/home/oauth/client",
   });
   assert.ok(s1.authorizeUrl.includes("code_challenge_method=S256"));
-  // 别的 actor 拿不到（且该 state 被消费）
+  // 别的 actor 拿不到，也不能把当前用户的 state 消费掉
   assert.equal(consumeHaOAuthPending(s1.state, "inst_b"), null);
+  assert.ok(consumeHaOAuthPending(s1.state, "inst_a"));
   assert.equal(consumeHaOAuthPending(s1.state, "inst_a"), null, "state 只能消费一次");
 
   const s2 = createHaOAuthStart({
@@ -213,6 +217,7 @@ test("refresh：必须带同一个 client_id；invalid_grant → reauthRequired"
 });
 
 test("ensureFreshHaConfig：未过期不刷新 / 60s 内到期自动刷新 / 长期令牌原样返回", async () => {
+  useConfigFile("ha-fresh.json");
   let fetchCount = 0;
   const countingFetch = (async () => {
     fetchCount += 1;
@@ -281,4 +286,82 @@ test("client_id 落地页：前 10KB 内有 <link rel=\"redirect_uri\" href=\"ne
   const html = renderHaOAuthClientPage();
   assert.ok(html.length < 10240);
   assert.ok(html.includes('<link rel="redirect_uri" href="nextbot://home-auth">'));
+});
+
+test("actor 配置隔离：路径不同、读写不串、文件无明文令牌且无临时文件残留", () => {
+  const previous = process.env.NEXTBOT_HOME_ASSISTANT_CONFIG;
+  delete process.env.NEXTBOT_HOME_ASSISTANT_CONFIG;
+  delete process.env.NEXTBOT_HOME_ASSISTANT_CONFIG_FILE;
+  const actorA = `test-a-${Date.now()}`;
+  const actorB = `test-b-${Date.now()}`;
+  try {
+    const pathA = homeConfigFilePath(actorA);
+    const pathB = homeConfigFilePath(actorB);
+    assert.notEqual(pathA, pathB);
+    saveHaStoredConfig({ url: "http://192.168.1.10:8123", token: "TOKEN-A", auth: "long_lived", actor_id: actorA });
+    saveHaStoredConfig({ url: "http://192.168.1.20:8123", token: "TOKEN-B", auth: "long_lived", actor_id: actorB });
+    assert.equal(readHaStoredConfig(actorA)?.token, "TOKEN-A");
+    assert.equal(readHaStoredConfig(actorB)?.token, "TOKEN-B");
+    assert.equal(readHaStoredConfig(actorA)?.url, "http://192.168.1.10:8123");
+    assert.ok(!readFileSync(pathA, "utf8").includes("TOKEN-A"));
+    assert.ok(!readFileSync(pathB, "utf8").includes("TOKEN-B"));
+    assert.equal(readdirSync(dirname(pathA)).filter((x) => x.endsWith(".tmp")).length, 0);
+  } finally {
+    deleteHaStoredConfig(actorA);
+    deleteHaStoredConfig(actorB);
+    if (previous === undefined) delete process.env.NEXTBOT_HOME_ASSISTANT_CONFIG;
+    else process.env.NEXTBOT_HOME_ASSISTANT_CONFIG = previous;
+  }
+});
+
+test("state：peek 不消费，网络失败后可重试；成功消费后重放被拒绝", () => {
+  useConfigFile("ha-state-retry.json");
+  const started = createHaOAuthStart({ haUrl: "http://127.0.0.1:8123", actorId: "inst_retry", clientId: "cid" });
+  assert.ok(peekHaOAuthPending(started.state, "inst_retry"));
+  assert.ok(peekHaOAuthPending(started.state, "inst_retry"), "peek 不得消费 state");
+  assert.ok(consumeHaOAuthPending(started.state, "inst_retry"));
+  assert.equal(peekHaOAuthPending(started.state, "inst_retry"), null);
+});
+
+test("refresh singleflight：同一配置并发刷新只发一次请求", async () => {
+  useConfigFile("ha-singleflight.json");
+  let calls = 0;
+  const slowFetch = (async () => {
+    calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    return new Response(JSON.stringify({ access_token: "AT-SHARED", expires_in: 1800 }), { status: 200 });
+  }) as typeof fetch;
+  const cfg: HaStoredConfig = {
+    url: "http://127.0.0.1:8123",
+    auth: "oauth",
+    token: "OLD",
+    refresh_token: "RT-SHARED",
+    expires_at: Date.now() - 1000,
+    client_id: "cid",
+  };
+  const results = await Promise.all(Array.from({ length: 8 }, () => refreshHaOAuthConfig(cfg, slowFetch)));
+  assert.equal(calls, 1);
+  assert.ok(results.every((r) => r.ok && r.config.token === "AT-SHARED"));
+});
+
+test("生产环境缺少显式密钥时拒绝写入家居令牌", () => {
+  useConfigFile("ha-production-secret.json");
+  const keys = ["NODE_ENV", "NEXTBOT_HOME_DATA_SECRET", "BROWSER_SESSION_SECRET", "SESSION_SECRET"] as const;
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  try {
+    process.env.NODE_ENV = "production";
+    delete process.env.NEXTBOT_HOME_DATA_SECRET;
+    delete process.env.BROWSER_SESSION_SECRET;
+    delete process.env.SESSION_SECRET;
+    assert.throws(
+      () => saveHaStoredConfig({ url: "http://127.0.0.1:8123", token: "SECRET", auth: "long_lived" }),
+      /NEXTBOT_HOME_DATA_SECRET/,
+    );
+  } finally {
+    for (const key of keys) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

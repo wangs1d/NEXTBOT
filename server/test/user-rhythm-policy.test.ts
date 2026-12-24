@@ -93,7 +93,7 @@ test("policy：rhythm.departurePrepMin 替换默认 prep，出发段偏移随之
   const planCustom = buildReminderPolicy({ ...base, rhythm });
   assert.ok(planDefault && planCustom);
   assert.equal(
-    planDefault.preReminders.find((p) => p.stage === "wake_alarm"),
+    planDefault.stages.find((p) => p.stage === "wake_alarm"),
     undefined,
     "起床闹钟段已停用",
   );
@@ -102,8 +102,8 @@ test("policy：rhythm.departurePrepMin 替换默认 prep，出发段偏移随之
     planDefault.remindBeforeMinutes,
     "prep 不再影响分段计划（闹钟段是它唯一的消费方）",
   );
-  const departDefault = planDefault.preReminders.find((p) => p.stage === "depart");
-  const departCustom = planCustom.preReminders.find((p) => p.stage === "depart");
+  const departDefault = planDefault.stages.find((p) => p.stage === "depart");
+  const departCustom = planCustom.stages.find((p) => p.stage === "depart");
   if (departDefault && departCustom) {
     assert.equal(departCustom.offsetMinutes, departDefault.offsetMinutes, "出发段只含路程，不受 prep 影响");
   }

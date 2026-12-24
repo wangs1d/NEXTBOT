@@ -242,6 +242,9 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
       "MemoryClearService",
       "MemoryForgetService",
       "MemoryHealth",
+      "PromptContextBuilder",
+      "ProfileContextRecall",
+      "BrainCenter",
     ],
   },
   cognition_graph: {

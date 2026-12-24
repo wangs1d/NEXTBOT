@@ -174,11 +174,52 @@ export interface ApplyFactInput {
   manual?: boolean;
   /** 自动抽取：默认禁止覆盖 pinned 事实 */
   overridePinned?: boolean;
+  /** 同一轮用户原话显式「忘掉旧值 + 改口新值」时允许解除该字段的刚立墓碑（仍需原话证据） */
+  allowExplicitRelearn?: boolean;
+  /** 用户在记忆中心/导入等显式手动确认重写的动作：允许解除匹配的 predicate/payload 墓碑 */
+  clearTombstone?: boolean;
 }
 
 export type ApplyFactOutcome =
   | { ok: true; fact: MemoryFact; created: boolean; updated: boolean; superseded: MemoryFact[]; evidence: FactEvidence[] }
   | { ok: false; reason: "empty" | "forgotten" | "pinned" | "evidence_not_user" | "evidence_not_grounded" | "invalid" };
+
+export interface GraphPath {
+  nodes: string[];
+  displayNodes: string[];
+  facts: MemoryFact[];
+  text: string;
+  hops: number;
+  score: number;
+}
+
+export interface MemoryProcedure {
+  id: string;
+  actorId: string;
+  triggerText: string;
+  triggerKey: string;
+  instruction: string;
+  status: "candidate" | "active" | "superseded" | "archived";
+  supportCount: number;
+  confidence: number;
+  sourceEventId: string | null;
+  evidenceQuote: string;
+  sourceRole: string;
+  createdAt: string;
+  updatedAt: string;
+  lastMatchedAt: string | null;
+  metadata: Record<string, unknown> | null;
+}
+
+export interface MemoryProcedureInput {
+  triggerText: string;
+  instruction: string;
+  evidenceQuote: string;
+  sourceEventId?: string | null;
+  sourceRef?: string | null;
+  supportCount?: number;
+  explicit?: boolean;
+}
 
 export interface ApplyEpisodeInput {
   episodeId?: string;
@@ -197,8 +238,10 @@ export interface MemorySearchOptions {
   limit?: number;
   /** 包含已 superseded 的历史值（「以前住哪」类查询） */
   includeHistory?: boolean;
-  /** 截止时间（as-of 查询）：只返回该时间点已发生且仍有效的事实 */
+  /** 有效时间 as-of（现实时间轴 validFrom/validTo）：返回该时间点成立的事实 */
   asOf?: string;
+  /** 事务时间 tx-at（系统认知时间轴 createdAt/supersededAt）：截至何时系统已知道这些事实（默认 now） */
+  txAt?: string;
   includeEpisodes?: boolean;
   /** 显式传入 query 向量（调用方批量预计算用）；不传则尝试现算 */
   queryVector?: number[] | null;

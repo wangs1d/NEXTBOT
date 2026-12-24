@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../../services/background-scheduler.js";
 // 情报服务（IntelService）—— 统一入口 → 面板 → 判断 → 成稿 → 投递 的唯一编排者。
 //
 //   ① 入口闸：一次性口令/营销/账号流水挡在面板之外（VIP 白名单直通）
@@ -105,7 +106,7 @@ export class IntelService {
   private readonly busy = new Set<string>();
   private readonly rerun = new Set<string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private lastJudgeAt: number | null = null;
   private lastJudgeError: string | null = null;
   private lastComposeAt: number | null = null;
@@ -128,12 +129,22 @@ export class IntelService {
 
   start(): void {
     if (!this.autoTicker || this.timer) return;
-    this.timer = setInterval(() => void this.reviewAll(), this.tickMs);
-    this.timer.unref?.();
+    this.timer = backgroundRuntime.schedule({
+      name: `proactivity-intel-review:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "proactivity",
+      criticality: "normal",
+      intervalMs: this.tickMs,
+      firstDelayMs: this.tickMs,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        await this.reviewAll();
+      },
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();

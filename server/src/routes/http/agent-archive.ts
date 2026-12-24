@@ -18,7 +18,7 @@ import type { FastifyInstance } from "fastify";
 import { requireActor } from "../../http/request-actor.js";
 import {
   readDispositionEntries,
-  readSoulDoc,
+  readSoulDocForUi,
   removeDispositionEntry,
   updateSoulDocLine,
   upsertDispositionEntry,
@@ -30,7 +30,7 @@ export function registerAgentArchiveRoutes(app: FastifyInstance): void {
     if (!actorId) return;
     return {
       ok: true,
-      doc: readSoulDoc(actorId),
+      doc: readSoulDocForUi(actorId),
       entries: readDispositionEntries(actorId),
     };
   });
@@ -85,6 +85,6 @@ export function registerAgentArchiveRoutes(app: FastifyInstance): void {
         error: "改写失败：句子 1-200 字，且段/行必须存在",
       });
     }
-    return { ok: true, doc: readSoulDoc(actorId) };
+    return { ok: true, doc: readSoulDocForUi(actorId) };
   });
 }

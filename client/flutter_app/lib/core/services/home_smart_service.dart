@@ -32,13 +32,19 @@ class HomeSmartService {
       final Object? j = jsonDecode(utf8.decode(res.bodyBytes));
       if (j is Map<String, dynamic>) return j;
     } catch (_) {}
-    return <String, dynamic>{"ok": false, "error": "服务返回异常（HTTP ${res.statusCode}）"};
+    return <String, dynamic>{
+      "ok": false,
+      "error": "服务返回异常（HTTP ${res.statusCode}）"
+    };
   }
 
   /// 卡片状态
-  Future<Map<String, dynamic>> status() async {
+  Future<Map<String, dynamic>> status({bool force = false}) async {
     try {
-      final http.Response res = await NbHttp.get(_uri("/api/home/status")).timeout(const Duration(seconds: 8));
+      final http.Response res = await NbHttp.get(
+        _uri("/api/home/status",
+            force ? <String, String>{"refresh": "1"} : null),
+      ).timeout(const Duration(seconds: 8));
       return _decode(res);
     } catch (_) {
       return <String, dynamic>{"ok": false};
@@ -49,14 +55,13 @@ class HomeSmartService {
   Future<Map<String, dynamic>> startOAuth(String url) async {
     try {
       final http.Response res = await NbHttp.post(
-            _uri("/api/home/oauth/start"),
-            headers: <String, String>{"Content-Type": "application/json"},
-            body: jsonEncode(<String, dynamic>{
-              "url": url,
-              ...ApiConfig.accountAuthQuery,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+        _uri("/api/home/oauth/start"),
+        headers: <String, String>{"Content-Type": "application/json"},
+        body: jsonEncode(<String, dynamic>{
+          "url": url,
+          ...ApiConfig.accountAuthQuery,
+        }),
+      ).timeout(const Duration(seconds: 20));
       return _decode(res);
     } catch (e) {
       return <String, dynamic>{"ok": false, "error": "连接请求失败：$e"};
@@ -64,18 +69,18 @@ class HomeSmartService {
   }
 
   /// 第 2 步：用回调里的 code + state 换 token（服务端完成并落盘）
-  Future<Map<String, dynamic>> exchangeCode({required String code, required String state}) async {
+  Future<Map<String, dynamic>> exchangeCode(
+      {required String code, required String state}) async {
     try {
       final http.Response res = await NbHttp.post(
-            _uri("/api/home/oauth/exchange"),
-            headers: <String, String>{"Content-Type": "application/json"},
-            body: jsonEncode(<String, dynamic>{
-              "code": code,
-              "state": state,
-              ...ApiConfig.accountAuthQuery,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
+        _uri("/api/home/oauth/exchange"),
+        headers: <String, String>{"Content-Type": "application/json"},
+        body: jsonEncode(<String, dynamic>{
+          "code": code,
+          "state": state,
+          ...ApiConfig.accountAuthQuery,
+        }),
+      ).timeout(const Duration(seconds: 20));
       return _decode(res);
     } catch (e) {
       return <String, dynamic>{"ok": false, "error": "授权换票失败：$e"};
@@ -85,7 +90,8 @@ class HomeSmartService {
   /// 第 3 步：厂商账号绑定信息（复用 home.link：已绑定状态 / 一步直达配置向导深链 / 步骤）
   Future<Map<String, dynamic>> brand(String brand) async {
     try {
-      final http.Response res = await NbHttp.get(_uri("/api/home/brand", <String, String>{"brand": brand}))
+      final http.Response res = await NbHttp.get(
+              _uri("/api/home/brand", <String, String>{"brand": brand}))
           .timeout(const Duration(seconds: 15));
       return _decode(res);
     } catch (e) {
@@ -93,8 +99,23 @@ class HomeSmartService {
     }
   }
 
+  /// 删除本用户的 HA 配置，并尽力撤销 HA 侧 refresh token。
+  Future<Map<String, dynamic>> disconnect() async {
+    try {
+      final http.Response res = await NbHttp.post(
+        _uri("/api/home/disconnect"),
+        headers: <String, String>{"Content-Type": "application/json"},
+        body: jsonEncode(<String, dynamic>{...ApiConfig.accountAuthQuery}),
+      ).timeout(const Duration(seconds: 15));
+      return _decode(res);
+    } catch (e) {
+      return <String, dynamic>{"ok": false, "error": "断开请求失败：$e"};
+    }
+  }
+
   /// 局域网 mDNS 发现 HA 实例
-  Future<List<HaDiscoveredInstance>> discoverHa({Duration timeout = const Duration(seconds: 3)}) {
+  Future<List<HaDiscoveredInstance>> discoverHa(
+      {Duration timeout = const Duration(seconds: 3)}) {
     return discoverHomeAssistant(timeout: timeout);
   }
 }

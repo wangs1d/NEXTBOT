@@ -728,12 +728,18 @@ export function buildTimestampFreeLlmView(
     return cloneMessageWithClientId(msg, stripped);
   });
 
-  // 时间锚注入点：最后一条 user 消息（本轮输入）之前。
+  // 时间锚注入点：**最后一条 user 消息之后（视图末尾）**。
   //
   // 2026-10-23（用户拍板）：**删除按需闸**。旧实现只在"本轮出现时间词"时才放行
   // 【对话时间轴】，普通续聊轮历史消息零时间信息——模型只能把昨天当今天。
   // 现在只要有 ≥2 条带时间的消息就**每轮注入完整时间轴**（按自然日分组 +
-  // 相对日标签）。成本可控：块就在最后一条 user 消息之前，前缀断点固定在这一小段。
+  // 相对日标签）。模型可见性不变，仍覆盖全部历史消息时间。
+  //
+  // 2026-12-24（第四轮跨轮缓存修复）：从「u_last 之前」移到「u_last 之后」。
+  // 时间轴每轮新增行、总数也变化；放在 u_last 前会把历史区切成两段，上一轮请求
+  // 与下一轮请求只能命中到时间轴之前。移到末尾后，历史 u1→a1→…→u_last 逐字节
+  // 连续，时间轴/tail/工具守则统一属于「最新 user 之后的本轮动态区」。
+  // 该块有 markTurnScaffold 标记，轮末不会落库，因此不会污染持久历史。
   if (timeline.length >= 2) {
     let lastUserIdx = -1;
     for (let i = view.length - 1; i >= 0; i--) {
@@ -771,8 +777,7 @@ export function buildTimestampFreeLlmView(
       role: "system",
       content: `${TIMELINE_HEADER}\n${rows.join("\n")}`,
     });
-    const insertAt = lastUserIdx >= 0 ? lastUserIdx : view.length;
-    view.splice(insertAt, 0, timelineMsg);
+    view.push(timelineMsg);
   }
 
   return { messages: view };

@@ -67,6 +67,10 @@ export interface Mem0WriteEvent {
    * 落 commitments(kind='follow_up') 一行 + 到 followAt 经统一管道开口一次。
    */
   followUps?: import("./unified-extractor.js").UnifiedFollowUp[];
+  /** 统一抽取路径携带：重要日子（2026-12-24），ImportantDateService 写入钩子消费 */
+  importantDates?: import("./unified-extractor.js").UnifiedImportantDate[];
+  /** 统一抽取路径携带：待定事项（2026-12-24），写入钩子物化为 tentative 草稿任务 */
+  pendingPlans?: import("./unified-extractor.js").UnifiedPendingPlan[];
   /**
    * 统一抽取路径携带：用户画像增量操作（同一次 LLM 的产物）。
    * 画像聚合器注册钩子消费后确定性落位，不再单独跑画像抽取调用。
@@ -347,12 +351,16 @@ export class AgenticMemoryIngestService {
     const forget = (extraction.forget?.length ?? 0) > 0 ? extraction.forget : undefined;
     const referents = extraction.referents && extraction.referents.length > 0 ? extraction.referents : undefined;
     const followUps = extraction.followUps && extraction.followUps.length > 0 ? extraction.followUps : undefined;
+    const importantDates =
+      extraction.importantDates && extraction.importantDates.length > 0 ? extraction.importantDates : undefined;
+    const pendingPlans =
+      extraction.pendingPlans && extraction.pendingPlans.length > 0 ? extraction.pendingPlans : undefined;
     const profileOps =
       extraction.profileOps && extraction.profileOps.length > 0 ? extraction.profileOps : undefined;
 
     if (extraction.decision === "reject") {
       // 被拒存：results 为空（账本不落 claim），但纠正/理解/事实仍要落地
-      if (understandings || corrections || facts || forget || referents || profileOps || followUps) {
+      if (understandings || corrections || facts || forget || referents || profileOps || followUps || importantDates || pendingPlans) {
         await this.fireWriteHooks({
           actorId,
           sourceId,
@@ -366,6 +374,8 @@ export class AgenticMemoryIngestService {
           forget,
           referents,
           followUps,
+          importantDates,
+          pendingPlans,
           profileOps,
         });
       }
@@ -468,7 +478,7 @@ export class AgenticMemoryIngestService {
       facts ||
       forget ||
       referents ||
-      profileOps || followUps
+      profileOps || followUps || importantDates || pendingPlans
     ) {
       await this.fireWriteHooks({
         actorId,
@@ -483,6 +493,8 @@ export class AgenticMemoryIngestService {
         forget,
         referents,
         followUps,
+        importantDates,
+        pendingPlans,
         profileOps,
       });
     }

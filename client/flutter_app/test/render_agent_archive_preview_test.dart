@@ -47,6 +47,8 @@ Map<String, dynamic> _item(
   String? lastConfirmedAt,
   bool suppressed = false,
   bool pinned = false,
+  String category = "其他",
+  String slot = "profile",
   List<String> quotes = const <String>[],
 }) {
   return <String, dynamic>{
@@ -57,6 +59,8 @@ Map<String, dynamic> _item(
     "field": field,
     "topic": topic,
     "section": section,
+    "category": category,
+    "slot": slot,
     "sourceLabel": source,
     "evidenceCount": evidence,
     "pinned": pinned,
@@ -70,7 +74,6 @@ Map<String, dynamic> _item(
 Map<String, dynamic> _sample({bool soulDoc = true}) {
   return <String, dynamic>{
     "revision": "preview-v10",
-    "learning": <String, dynamic>{"enabled": true, "pendingCount": 1},
     "persona": <String, dynamic>{
       "soulDoc": soulDoc,
       "core": soulDoc
@@ -142,22 +145,50 @@ Map<String, dynamic> _sample({bool soulDoc = true}) {
     "profile": <String, dynamic>{
       "confirmed": <Map<String, dynamic>>[
         _item("c1", "王哥",
-            field: "称呼", topic: "称呼", firstSeenAt: "2026-09-25T09:00:00.000Z"),
-        _item("c2", "兴义（贵州）", field: "居住地", topic: "常住地"),
-        _item("c3", "兴义 · 桔山片区", field: "上班", topic: "上班"),
-        _item("c4", "万峰林 · 近 30 天 4 次", topic: "常去"),
-        _item("c5", "刘浩存、鞠婧祎、成龙", field: "兴趣", topic: "偶像"),
-        _item("c6", "关注近照与演员动态", field: "习惯"),
-        _item("c7", "精简直接、口语化", field: "沟通偏好"),
-        _item("c8", "幽默轻松 · 敢说真话不迎合", field: "沟通偏好"),
-        _item("c9", "不把他人照片保存到本地", field: "边界"),
-        _item("c10", "花钱先算成本回报", field: "边界"),
+            field: "称呼",
+            topic: "称呼",
+            slot: "alias",
+            firstSeenAt: "2026-09-25T09:00:00.000Z"),
+        _item("c2", "兴义（贵州）",
+            field: "居住地", topic: "常住地", category: "居住与位置"),
+        _item("c3", "兴义 · 桔山片区",
+            field: "上班", topic: "上班", category: "居住与位置"),
+        _item("c4", "万峰林 · 近 30 天 4 次",
+            topic: "常去", category: "居住与位置"),
+        _item("c5", "刘浩存、鞠婧祎、成龙",
+            field: "兴趣", topic: "偶像", category: "兴趣与习惯"),
+        _item("c6", "关注近照与演员动态",
+            field: "习惯", category: "兴趣与习惯"),
+        _item("c7", "精简直接、口语化",
+            field: "沟通偏好", category: "沟通偏好"),
+        _item("c8", "幽默轻松 · 敢说真话不迎合",
+            field: "沟通偏好", category: "沟通偏好"),
+        _item("c9", "不把他人照片保存到本地",
+            field: "边界", category: "备注与边界"),
+        _item("c10", "花钱先算成本回报",
+            field: "边界", category: "备注与边界"),
+        _item("r1", "关注刘浩存近照，习惯称她为「老婆」",
+            evidence: 2,
+            category: "兴趣与习惯",
+            slot: "sprout",
+            lastConfirmedAt: "2026-12-18T12:00:00.000Z"),
+        _item("r2", "花钱前习惯先算回报和成本，不喜欢空话",
+            evidence: 1,
+            category: "沟通偏好",
+            slot: "sprout",
+            lastConfirmedAt: "2026-12-16T12:00:00.000Z"),
       ],
       "recent": <Map<String, dynamic>>[
         _item("r1", "关注刘浩存近照，习惯称她为「老婆」",
-            evidence: 2, lastConfirmedAt: "2026-12-18T12:00:00.000Z"),
+            evidence: 2,
+            category: "兴趣与习惯",
+            slot: "sprout",
+            lastConfirmedAt: "2026-12-18T12:00:00.000Z"),
         _item("r2", "花钱前习惯先算回报和成本，不喜欢空话",
-            evidence: 1, lastConfirmedAt: "2026-12-16T12:00:00.000Z"),
+            evidence: 1,
+            category: "沟通偏好",
+            slot: "sprout",
+            lastConfirmedAt: "2026-12-16T12:00:00.000Z"),
       ],
       "pending": <Map<String, dynamic>>[
         <String, dynamic>{
@@ -246,6 +277,7 @@ Future<void> _shoot(
   required String slug,
   required bool dark,
   bool soulDoc = true,
+  MemoryDocData? memoryDoc,
 }) async {
   tester.view.physicalSize = const Size(1170, 2532);
   tester.view.devicePixelRatio = 3.0;
@@ -269,6 +301,7 @@ Future<void> _shoot(
         kind: kind,
         agentName: "king",
         previewData: data,
+        previewMemoryDoc: memoryDoc,
       ),
     ),
   ));
@@ -373,45 +406,6 @@ Future<void> _shootImport(WidgetTester tester, {required bool dark}) async {
   await _capture(tester, shotKey, "memory_import", dark);
 }
 
-Future<void> _shootImportReview(WidgetTester tester,
-    {required bool dark}) async {
-  tester.view.physicalSize = const Size(1170, 2532);
-  tester.view.devicePixelRatio = 3.0;
-  tester.view.padding = const FakeViewPadding(top: 132, bottom: 102);
-  addTearDown(tester.view.reset);
-
-  const MemoryImportPreview preview = MemoryImportPreview(
-    ok: true,
-    skippedSensitive: 1,
-    facts: <MemoryImportFact>[
-      MemoryImportFact(text: "用户住在贵州兴义。"),
-      MemoryImportFact(text: "用户是一名软件开发者，主要做全栈与 Agent 方向。"),
-      MemoryImportFact(text: "用户称呼自己的助手为「king」。"),
-      MemoryImportFact(text: "用户喜欢精简直接、不绕弯的回答。"),
-      MemoryImportFact(text: "用户在做一个叫 NEXTBOT 的私人管家 Agent 项目。"),
-      MemoryImportFact(text: "用户周末常带家人去万峰林转一圈。"),
-      MemoryImportFact(text: "用户养了一只叫年糕的猫。", duplicate: true),
-      MemoryImportFact(text: "用户的出生地是贵阳。", duplicate: true),
-    ],
-  );
-  final ValueKey<String> shotKey =
-      ValueKey<String>("import_review_shot_${dark ? "dark" : "light"}");
-  await tester.pumpWidget(MaterialApp(
-    debugShowCheckedModeBanner: false,
-    theme: ThemeData(
-      brightness: dark ? Brightness.dark : Brightness.light,
-      fontFamily: "MiSans",
-      scaffoldBackgroundColor: Colors.transparent,
-    ),
-    home: RepaintBoundary(
-      key: shotKey,
-      child: MemoryImportReviewPage(preview: preview, api: MemoryCenterApi()),
-    ),
-  ));
-  await tester.pumpAndSettle();
-  await _capture(tester, shotKey, "memory_import_review", dark);
-}
-
 void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -428,7 +422,23 @@ void main() {
     testWidgets("render memory ${dark ? "dark" : "light"}",
         (WidgetTester tester) async {
       await _shoot(tester,
-          kind: AgentArchiveKind.memory, slug: "memory", dark: dark);
+          kind: AgentArchiveKind.memory,
+          slug: "memory",
+          dark: dark,
+          memoryDoc: const MemoryDocData(
+            text: "## 我们的约定\n- 每周日晚上，帮他把下周安排过一遍。\n"
+                "- 周末出门前，先帮他和家里看一眼路况。\n\n"
+                "## 一起走过的\n- 12.20 他说周末想带家人去万峰林，问我路堵不堵。\n"
+                "- 12.20 一起挑了两张刘浩存的壁纸，定下侧脸那张。\n"
+                "- 12.05 帮他把周报拆成三件事，他说这样省心。\n\n"
+                "## 只有我们懂的\n- 「刘浩存——你老婆」这个梗，他每次提起都先笑。\n\n"
+                "## 我记得的第一次\n- 第一次见面 · 10.02 · 他让我把话说短一点。\n"
+                "- 第一次逗笑他 · 10.14 · 把「刘浩存」念成了绕口令。",
+            revision: 5,
+            updatedAt: "2026-12-22T10:00:00.000Z",
+            itemCount: 8,
+            sourceCount: 11,
+          ));
     });
     testWidgets("render profile ${dark ? "dark" : "light"}",
         (WidgetTester tester) async {
@@ -454,10 +464,6 @@ void main() {
     testWidgets("render memory import ${dark ? "dark" : "light"}",
         (WidgetTester tester) async {
       await _shootImport(tester, dark: dark);
-    });
-    testWidgets("render memory import review ${dark ? "dark" : "light"}",
-        (WidgetTester tester) async {
-      await _shootImportReview(tester, dark: dark);
     });
   }
 }

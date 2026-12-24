@@ -1,6 +1,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { SNAPSHOT_CONSTANT_FIELDS } from "../brain/profile-router.js";
+import { buildPrimarySyncCandidates } from "./primary-memory-candidates.js";
 import { validProfileRecallPacket, profileRecallRevision, admitProfileCandidate, profileFactsForQuery, type ProfileRecallPacket } from "../brain/profile-context-recall.js";
 import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "./memory-context-candidate.js";
 import { profileFieldMatchesNeed, requestedProfileTimes, sensitiveMemoryAllowed } from "./memory-needs.js";
@@ -8,6 +9,7 @@ import { persistMemoryInjectionTrace, recordMemoryInjectionTrace } from "./memor
 import { contentRevision, readClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
+import { getMemoryDocStore, pickMemoryDocLines } from "../agentic-memory/memory-doc.js";
 import { buildEventRecallBlock } from "../agentic-memory/event-auto-recall.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "./recall-planner.js";
 import { CAPABILITY_DOMAINS, type CapabilityDomain } from "./agent-capabilities.js";
@@ -711,6 +713,7 @@ export class PromptContextBuilder {
     const typedCandidates = this.buildTypedProfileCandidates(input);
     const components = getMemoryComponents();
     const hasKnownUser = (components.factStore?.getActiveFacts(input.actorId).length ?? 0) > 0 ||
+      (components.primary?.listFacts(input.actorId, { status: "active", limit: 1 }).length ?? 0) > 0 ||
       (components.understandingStore?.getActiveUnderstandings(input.actorId).length ?? 0) > 0 ||
       hasRealProfileContent(input.personalization?.userProfile ?? "");
     // 仿人记忆连续性：提升阈值让更多召回记忆能被 LLM 看到，避免关键上下文被截断
@@ -958,13 +961,54 @@ export class PromptContextBuilder {
     }
     const finalMemory = compiled.memory;
 
+    // 程序性记忆：命中本轮任务场景的已学习做事规则 → 只进动态 memoryRecall，不改静态 system 前缀（保护前缀缓存）
+    try {
+      const primaryForProc = components.primary;
+      if (primaryForProc && userText) {
+        const procs = primaryForProc.searchProcedures(input.actorId, userText, { limit: 3 });
+        if (procs.length > 0) {
+          const procBlock = [
+            "【本轮适用的已学习规则】",
+            "（用户此前明确提出的做事要求；仅在适用场景执行，与本轮明确要求冲突时以本轮为准）",
+            ...procs.map((p) => `- ${p.instruction}`),
+          ].join("\n");
+          finalMemory.memoryRecall = finalMemory.memoryRecall
+            ? `${finalMemory.memoryRecall}\n\n${procBlock}`
+            : procBlock;
+        }
+      }
+    } catch {
+      // 程序性规则读取失败不影响主 Prompt 装配
+    }
+
+    // 「记忆」文件（我和他之间）：只按本轮词面挑相关行进动态 memoryRecall；被删掉的行不再被引用。
+    try {
+      if (userText) {
+        const docLines = pickMemoryDocLines(getMemoryDocStore().peekText(input.actorId), userText, 3);
+        if (docLines.length > 0) {
+          const docBlock = [
+            "【我和他之间（记忆文件里记着的）】",
+            "（只记我们之间的事，不是关于他本人的档案；与画像冲突时以画像为准）",
+            ...docLines.map((line) => `- ${line}`),
+          ].join("\n");
+          finalMemory.memoryRecall = finalMemory.memoryRecall
+            ? `${finalMemory.memoryRecall}\n\n${docBlock}`
+            : docBlock;
+        }
+      }
+    } catch {
+      // 记忆文件读取失败不影响主 Prompt 装配
+    }
+
     // 恒带字段保真：称呼这类「每轮都要用」的字段必须在最终 prompt 里至少出现
     // 一次。校验对象只能是编译后的注入位——候选块本身不进 prompt。
     this.checkResidentProfileFields(
       finalMemory,
       new Map(typedCandidates.filter((candidate) => candidate.required && candidate.field).flatMap((candidate) => {
         const fact = components.factStore?.getFact(input.actorId, candidate.field!);
-        return fact ? [[fact.field, fact.value] as const] : [];
+        if (fact) return [[fact.field, fact.value] as const];
+        const pf = components.primary?.listFacts(input.actorId, { status: "active", limit: 50 }).find((f) => f.predicate === candidate.field);
+        return pf ? [[pf.predicate, pf.value] as const] : [];
       })),
       finalMemory.memoryCurrentState,
     );
@@ -995,13 +1039,24 @@ export class PromptContextBuilder {
       const fields = new Set(store?.matchFactsInText(input.actorId, query).map((fact) => fact.field) ?? []);
       const suppressed = peekMemorySuppressionStore()?.suppressedFields(input.actorId) ?? new Set<string>();
       const packet = validProfileRecallPacket(input.profileRecall, input.actorId, query, input.sessionId) ? input.profileRecall : undefined;
+      const primarySync = buildPrimarySyncCandidates(components.primary, input.actorId, query);
+      const isLegacyFact = (c: MemoryContextCandidate) => c.source === "fact" && c.kind !== "memory_primary" && c.field &&
+        c.temporal === "current" && primarySync.activeCurrentFields.has(c.field);
       for (const candidate of packet?.candidates ?? []) {
+        if (isLegacyFact(candidate)) continue;
         if (candidate.field && suppressed.has(candidate.field) && !candidate.explicit) continue;
         result.set(candidate.id, candidate);
+      }
+      for (const c of primarySync.candidates) {
+        // 与 packet 同 id 时保留 packet 的显式标记（OR），合并 relevance 取较高者
+        const prev = result.get(c.id);
+        result.set(c.id, prev ? { ...c, explicit: c.explicit || prev.explicit, relevance: Math.max(c.relevance, prev.relevance), required: c.required || prev.required } : c);
       }
       const pool = profileFactsForQuery(store, input.actorId, query);
       const availableFields = new Set(pool.map((fact) => fact.field));
       for (const fact of pool) {
+        // 主库已有该谓词 active current 值时，legacy structured_facts 旧值不再重复/冲突注入
+        if (fact.temporal === "current" && primarySync.activeCurrentFields.has(fact.field)) continue;
         const resident = SNAPSHOT_CONSTANT_FIELDS.includes(fact.field) && fact.temporal === "current";
         const explicit = fields.has(fact.field) || profileFieldMatchesNeed(fact.field, query, availableFields) || (fact.value.length >= 2 && query.includes(fact.value));
         if (!resident && (!explicit || !times.has(fact.temporal))) continue;

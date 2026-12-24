@@ -16,6 +16,13 @@ import { writeTextAtomic } from "../storage/atomic-text.js";
 import { mergeClaimMetadata, independentEvidenceCount, type ClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { dirname, join } from "node:path";
 import { UserProfileStore } from "../services/user-personalization/user-profile-store.js";
+import {
+  calendarDate,
+  freshnessTier,
+  inferFreshnessDomain,
+  relativeAgeLabel,
+  type FreshnessTier,
+} from "../agentic-memory/time-anchor.js";
 
 const META_FILENAME = "profile-lines-meta.json";
 
@@ -110,9 +117,9 @@ export async function touchProfileLines(
   confirmedLines: string[],
   claims: ReadonlyMap<string, ClaimMetadata> = new Map(),
   preservedClaimIds: ReadonlyMap<string, string> = new Map(),
+  now: string = new Date().toISOString(),
 ): Promise<void> {
   const meta = await loadMeta(actorId);
-  const now = new Date().toISOString();
   const confirmed = new Set(confirmedLines.map((l) => l.trim()).filter(Boolean));
   const seenKeys = new Set<string>();
   for (const { section, line } of parseProfileLines(profile)) {
@@ -158,9 +165,21 @@ export async function touchProfileLines(
   await saveMeta(actorId, meta);
 }
 
-/** 深度合成整文重写后调用：保留已有 meta，新行补录，消失行回收 */
-export async function rebuildProfileMeta(actorId: string, profile: string): Promise<void> {
-  await touchProfileLines(actorId, profile, []);
+/**
+ * 一次性存量迁移：为旧画像补建 meta（claimId + 时间）。
+ * 时间用画像文件 mtime 而不是「现在」——避免打开页面时把旧记录漂新成刚记录。
+ */
+export async function rebuildProfileMeta(actorId: string, profile: string, fallbackAt?: string): Promise<void> {
+  let at = fallbackAt;
+  if (!at) {
+    try {
+      const mtime = statSync(new UserProfileStore().profilePath(actorId)).mtime;
+      at = mtime.toISOString();
+    } catch {
+      at = new Date(0).toISOString();
+    }
+  }
+  await touchProfileLines(actorId, profile, [], new Map(), new Map(), at);
 }
 
 /** 超过 staleMs 未被对话证实的行（深度合成把它们列为裁决候选） */
@@ -228,4 +247,56 @@ export async function readProfileMeta(actorId: string): Promise<ProfileLineMeta[
   return Object.values(await loadMeta(actorId)).sort((a, b) =>
     b.lastConfirmedAt.localeCompare(a.lastConfirmedAt),
   );
+}
+
+/**
+ * 给画像 markdown 的每个「- 」行追加时间锚（只读，不写盘）：
+ * - 有 meta：`（YYYY-MM-DD 记录，相对年龄[，分层提示]）`
+ * - 超过 90 天附「较早记录可能已变化」；超过 180 天附「很久未确认可能已失效」
+ * - 缺 meta 的存量旧行：`（旧记录，记录时间未知）`，绝不用当前时间冒充「刚刚记录」
+ * 返回新字符串，不修改入参。
+ */
+export function annotateProfileWithTimeAnchors(
+  profile: string,
+  meta: readonly ProfileLineMeta[],
+  now = Date.now(),
+): string {
+  if (!profile) return profile;
+  const byKey = new Map<string, ProfileLineMeta>();
+  for (const m of meta) byKey.set(lineKey(m.section, m.line), m);
+  let section = "";
+  const out: string[] = [];
+  for (const raw of profile.split("\n")) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("## ")) {
+      section = trimmed.slice(3).trim();
+      out.push(raw);
+      continue;
+    }
+    if (!trimmed.startsWith("- ")) {
+      out.push(raw);
+      continue;
+    }
+    const line = trimmed.slice(2).trim();
+    const m = byKey.get(lineKey(section, line));
+    const at = m?.lastConfirmedAt || m?.firstSeenAt;
+    if (!at) {
+      out.push(`${raw.trimEnd()}（旧记录，记录时间未知）`);
+      continue;
+    }
+    const date = calendarDate(at);
+    const relative = relativeAgeLabel(at, now);
+    const tier: FreshnessTier = freshnessTier(at, now, {
+      domain: inferFreshnessDomain(line, section),
+      seenCount: m?.seenCount ?? 1,
+      firstSeenAt: m?.firstSeenAt,
+    });
+    const hint = tier === "archive"
+      ? "，很久未确认可能已失效"
+      : tier === "cold"
+        ? "，较早记录可能已变化"
+        : "";
+    out.push(`${raw.trimEnd()}（${date} 记录，${relative}${hint}）`);
+  }
+  return out.join("\n");
 }

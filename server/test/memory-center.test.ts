@@ -12,14 +12,10 @@ import { registerMemoryComponents } from "../src/agentic-memory/index.js";
 import { StructuredFactStore } from "../src/agentic-memory/structured-fact-store.js";
 import { UserUnderstandingStore } from "../src/agentic-memory/user-understanding-store.js";
 import { UserProfileAggregator } from "../src/brain/user-profile-aggregator.js";
-import {
-  configureMemoryWriteService,
-  createMemoryWriteService,
-} from "../src/services/memory-write-service.js";
 import { UserProfileStore, defaultUserProfileMarkdown } from "../src/services/user-personalization/user-profile-store.js";
 import { installTestIdentity } from "./support/test-identity.js";
 
-test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revision 递增", async () => {
+test("memory-center: 统一读模型 + 固定/暂不使用/遗忘 + revision 递增", async () => {
   const dir = await mkdtemp(join(tmpdir(), "memory-center-"));
   const prevProfileDir = process.env.AGENT_USER_PROFILE_DIR;
   const prevEvent = process.env.AGENT_EVENT_MEMORY;
@@ -31,9 +27,6 @@ test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revis
   const facts = new StructuredFactStore(db);
   const understandings = new UserUnderstandingStore(db);
   registerMemoryComponents({ factStore: facts, understandingStore: understandings });
-  const writerFile = join(dir, "memory-write.db");
-  const writer = createMemoryWriteService({ filePath: writerFile });
-  configureMemoryWriteService(writer);
   const app = Fastify();
   registerMemoryCenterRoutes(app);
   registerProfileManageRoutes(app);
@@ -50,7 +43,7 @@ test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revis
     await new UserProfileStore().write("mc-user", defaultUserProfileMarkdown("mc-user"));
     const empty = await getCenter();
     assert.equal(empty.ok, true);
-    assert.equal(empty.learning.enabled, true);
+    assert.equal(empty.learning, undefined, "不再有自动学习开关字段");
     assert.ok(Array.isArray(empty.profile.confirmed));
     assert.ok(Array.isArray(empty.persona.core));
     assert.ok(Array.isArray(empty.memories.longTerm));
@@ -62,6 +55,8 @@ test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revis
     const factItem = center1.profile.confirmed.find((i: any) => i.type === "fact" && i.text === "居住地：杭州");
     assert.ok(factItem, "事实应出现在已确认列表");
     assert.ok(factItem.claimId);
+    assert.equal(factItem.slot, "profile", "已确认未固定的画像进档案格");
+    assert.equal(factItem.category, "居住与位置", "无模型时按字段结构化降级分格");
     assert.notEqual(center1.revision, empty.revision, "数据变化后 revision 必须变化");
     assert.ok(factItem.sourceLabel, "来源标签不能为空");
 
@@ -144,7 +139,6 @@ test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revis
     assert.equal(impConfirm.statusCode, 503);
   } finally {
     await app.close();
-    configureMemoryWriteService(null);
     registerMemoryComponents({ factStore: undefined, understandingStore: undefined });
     db.close();
     if (prevProfileDir === undefined) delete process.env.AGENT_USER_PROFILE_DIR;
@@ -157,8 +151,33 @@ test("memory-center: 统一读模型 + 确认/固定/暂不使用/遗忘 + revis
   }
 });
 
-test("memory-center: 暂停学习后候选进入待处理，不自动写入；恢复后可确认", async () => {
+test("memory-center: 自动学习没有开关接口，画像能力默认常开", async () => {
   const dir = await mkdtemp(join(tmpdir(), "memory-center-learn-"));
+  const prevProfileDir = process.env.AGENT_USER_PROFILE_DIR;
+  process.env.AGENT_USER_PROFILE_DIR = dir;
+  const app = Fastify();
+  registerMemoryCenterRoutes(app);
+  installTestIdentity(app, () => "mc-learn", "token");
+  const post = (url: string, payload: Record<string, unknown> = {}) =>
+    app.inject({ method: "POST", url, payload });
+  try {
+    await new UserProfileStore().write("mc-learn", defaultUserProfileMarkdown("mc-learn"));
+    const off = await post("/api/memory/settings/learning", { enabled: false });
+    assert.equal(off.statusCode, 404, "自动学习开关接口应已删除");
+    const center = (await app.inject({ method: "GET", url: "/api/memory-center" })).json();
+    assert.equal(center.learning, undefined);
+    assert.equal(center.profile.pending.length, 0, "不再有等待用户确认的板块");
+  } finally {
+    await app.close();
+    if (prevProfileDir === undefined) delete process.env.AGENT_USER_PROFILE_DIR;
+    else process.env.AGENT_USER_PROFILE_DIR = prevProfileDir;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("memory-center 读接口只读：不回填 meta，旧行时间未知而不是漂新成现在", async () => {
+  const { existsSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "memory-center-readonly-"));
   const prevProfileDir = process.env.AGENT_USER_PROFILE_DIR;
   const prevEvent = process.env.AGENT_EVENT_MEMORY;
   const prevMemory = process.env.AGENT_AGENTIC_MEMORY_ENABLED;
@@ -166,62 +185,28 @@ test("memory-center: 暂停学习后候选进入待处理，不自动写入；�
   process.env.AGENT_EVENT_MEMORY = "0";
   process.env.AGENT_AGENTIC_MEMORY_ENABLED = "0";
   const db = new Database(":memory:");
-  const facts = new StructuredFactStore(db);
-  const understandings = new UserUnderstandingStore(db);
-  registerMemoryComponents({ factStore: facts, understandingStore: understandings });
-  let applied = 0;
-  const writer = createMemoryWriteService({
-    filePath: join(dir, "memory-write.db"),
-    applyProfileCandidate: async () => {
-      applied += 1;
-      return { success: true, claimId: `claim-${applied}` };
-    },
-  });
-  configureMemoryWriteService(writer);
+  registerMemoryComponents({ factStore: new StructuredFactStore(db), understandingStore: new UserUnderstandingStore(db) });
   const app = Fastify();
   registerMemoryCenterRoutes(app);
-  installTestIdentity(app, () => "mc-learn", "token");
-  const post = (url: string, payload: Record<string, unknown> = {}) =>
-    app.inject({ method: "POST", url, payload });
-
+  installTestIdentity(app, () => "mc-legacy", "token");
   try {
-    await new UserProfileStore().write("mc-learn", defaultUserProfileMarkdown("mc-learn"));
-    const off = await post("/api/memory/settings/learning", { enabled: false });
-    assert.equal(off.statusCode, 200, off.body);
-    assert.equal(off.json().learning.enabled, false);
-
-    const accepted = await writer.submitCandidates(writer.convertFromProfileOps("mc-learn", [{
-      op: "ADD",
-      section: "basic",
-      line: "称呼：小王",
-      evidenceQuote: "我叫小王",
-      metadata: {
-        epistemicStatus: "self_reported",
-        verification: "grounded",
-        evidence: [{ id: "ev", sourceRef: "turn:1", sourceEventId: "turn:1", quote: "我叫小王", start: 0, end: 4 }],
-      },
-    }], [{ sourceId: "turn:1", quote: "我叫小王", observedAt: new Date().toISOString(), sourceType: "user_text" }]));
-    assert.equal(accepted.length, 1);
-    const processed = await writer.processCandidateQueue("mc-learn");
-    assert.equal(applied, 0, "暂停学习时不能自动写入");
-    assert.equal(processed.counts.pendingReview, 1);
-
-    const center = (await app.inject({ method: "GET", url: "/api/memory-center" })).json();
-    assert.equal(center.learning.pendingCount, 1);
-    const pending = center.profile.pending.find((p: any) => p.id === accepted[0]);
-    assert.ok(pending, "待处理候选应出现在待确认列表");
-    assert.equal(pending.reason, "自动学习已暂停");
-
-    // 恢复学习后显式确认可提交
-    const on = await post("/api/memory/settings/learning", { enabled: true });
-    assert.equal(on.statusCode, 200);
-    const confirmed = await post(`/api/memory/claims/${accepted[0]}/confirm`, {});
-    assert.equal(confirmed.statusCode, 200, confirmed.body);
-    assert.equal(applied, 1);
-    assert.ok((await writer.getUserCandidateStatus("mc-learn")).pendingReview.length === 0);
+    const store = new UserProfileStore();
+    const legacyProfile = "## 基本信息\n\n- 称呼：阿舟\n\n## 兴趣与习惯\n\n- 喜欢摄影\n";
+    await store.write("mc-legacy", legacyProfile);
+    const res = await app.inject({ method: "GET", url: "/api/memory-center" });
+    assert.equal(res.statusCode, 200, res.body);
+    const center = res.json();
+    const line = center.profile.confirmed.find((item: any) => item.text === "喜欢摄影");
+    assert.ok(line, "旧画像行应出现");
+    assert.equal(line.firstSeenAt, null, "不得把旧行回填成刚刚记录");
+    assert.equal(line.lastConfirmedAt, null);
+    assert.equal(line.freshness, "unknown");
+    const metaPath = join(dirname(store.profilePath("mc-legacy")), "profile-lines-meta.json");
+    assert.equal(existsSync(metaPath), false, "GET 不得产生写盘副作用");
+    assert.equal(center.profile.counts.confirmed, center.profile.confirmed.length);
+    assert.ok(center.profile.counts.active >= 1);
   } finally {
     await app.close();
-    configureMemoryWriteService(null);
     registerMemoryComponents({ factStore: undefined, understandingStore: undefined });
     db.close();
     if (prevProfileDir === undefined) delete process.env.AGENT_USER_PROFILE_DIR;

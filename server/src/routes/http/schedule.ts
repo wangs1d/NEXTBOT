@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import {
   isTriviaTask,
@@ -21,6 +22,14 @@ import type { HttpRouteDeps } from "./types.js";
 import { requireActor } from "../../http/request-actor.js";
 import { requireOwnedSessionKey } from "../../security/session-ownership.js";
 import { replyOwnershipError } from "../../http/ownership-reply.js";
+import {
+  ImportantDateService,
+  ImportantDateValidationError,
+} from "../../services/important-date-service.js";
+import {
+  buildScheduleBoard,
+  BOARD_IMPORTANT_WINDOW_DAYS,
+} from "../../services/schedule-board-service.js";
 
 type TodayScheduleItem = {
   id: string;
@@ -73,11 +82,139 @@ function toTodayScheduleItem(task: ScheduleTaskRecord): TodayScheduleItem {
 export function registerScheduleRoutes(app: FastifyInstance, deps: HttpRouteDeps): void {
   const { scheduleTaskService } = deps;
 
+  // 重要日子服务（SQLite 权威库 + 年度提醒联动）：生产由装配层注入唯一实例
+  // （与夜间扫描/工具/晚览同一实例，同进程串行队列共享）；测试未注入时才按需兜底构造。
+  let importantDateServiceRef: ImportantDateService | null = deps.importantDateService ?? null;
+  const importantDateService = (): ImportantDateService => {
+    if (!importantDateServiceRef) {
+      importantDateServiceRef = new ImportantDateService({
+        scheduleTaskService,
+      });
+    }
+    return importantDateServiceRef;
+  };
+
   app.get("/schedule", async () => ({
     domain: "schedule",
     tasksPath: "/schedule/tasks",
     runsPath: "/schedule/runs",
+    boardPath: "/schedule/board",
+    importantDatesPath: "/schedule/important-dates",
   }));
+
+  // 日程页看板（2026-12-24）：服务端统一聚合四张卡片，客户端只渲染。
+  // 返回体同时带窗口内任务视图（tasks，已排除重要日子物化的年度提醒），兼容旧端渲染 hero。
+  app.get("/schedule/board", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
+    const parsed = scheduleTaskListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply.code(400).send({ ok: false, error: parsed.error.flatten() });
+    }
+    const { sessionId, from, to } = parsed.data;
+    const tzRaw = (request.query as Record<string, unknown> | undefined)?.timezone;
+    const timezone = typeof tzRaw === "string" && tzRaw.trim() ? tzRaw.trim() : undefined;
+    try {
+      const tasks = scheduleTaskService
+        .listTaskViewsForActor(actorId, sessionId, { from, to })
+        .filter((t) => t.source !== "important_date");
+      const tentative = scheduleTaskService.listTentativeTasksForActor(actorId, sessionId);
+      const importantDays = importantDateService().upcoming(actorId, {
+        now: new Date(),
+        windowDays: BOARD_IMPORTANT_WINDOW_DAYS,
+        max: 10,
+      });
+      const board = buildScheduleBoard({
+        tasks,
+        tentativeTasks: tentative,
+        importantDays,
+        timezone,
+      });
+      // ETag 只覆盖数据本身：generatedAt 是每次请求的生成时刻，不参与哈希，
+      // 否则同一份数据每次 ETag 都变、304 永远不命中（304 时客户端保留旧 generatedAt 无碍）。
+      const etag = `"${createHash("sha1")
+        .update(JSON.stringify({ ok: true, tasks, board: { ...board, generatedAt: "" } }))
+        .digest("hex")}"`;
+      reply.header("ETag", etag);
+      const inm = String(request.headers["if-none-match"] ?? "").trim();
+      if (inm && inm.split(",").some((v) => v.trim() === etag || v.trim() === "*")) {
+        return reply.code(304).send();
+      }
+      const payload = JSON.stringify({ ok: true, tasks, board });
+      return reply.type("application/json; charset=utf-8").send(payload);
+    } catch (e) {
+      if (replyOwnershipError(reply, e)) return;
+      throw e;
+    }
+  });
+
+  // 重要日子读写接口（显式工具同源；管理页/测试直连用）
+  app.get("/schedule/important-dates", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
+    const svc = importantDateService();
+    const daysRaw = Number((request.query as Record<string, unknown> | undefined)?.windowDays);
+    const windowDays = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(Math.round(daysRaw), 365) : BOARD_IMPORTANT_WINDOW_DAYS;
+    const nowRaw = String((request.query as Record<string, unknown> | undefined)?.now ?? "").trim();
+    const now = nowRaw && Number.isFinite(Date.parse(nowRaw)) ? new Date(nowRaw) : undefined;
+    return {
+      ok: true,
+      items: svc.list(actorId),
+      upcoming: svc.upcoming(actorId, { ...(now ? { now } : {}), windowDays, max: 10 }),
+    };
+  });
+
+  app.post("/schedule/important-dates", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    try {
+      const result = await importantDateService().upsert(actorId, {
+        name: String(body.name ?? ""),
+        ...(body.type === "birthday" || body.type === "anniversary" || body.type === "custom"
+          ? { type: body.type }
+          : {}),
+        date: String(body.date ?? ""),
+        ...(body.calendar === "lunar" || body.calendar === "solar" ? { calendar: body.calendar } : {}),
+        ...(Number.isInteger(Number(body.sinceYear)) && Number(body.sinceYear) >= 1900
+          ? { sinceYear: Number(body.sinceYear) }
+          : {}),
+        ...(typeof body.timezone === "string" && body.timezone.trim() ? { timezone: body.timezone.trim() } : {}),
+        ...(typeof body.relationship === "string" ? { relationship: body.relationship } : {}),
+        ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+        ...(typeof body.remindEnabled === "boolean" ? { remindEnabled: body.remindEnabled } : {}),
+        ...(Array.isArray(body.advanceMinutes) ? { advanceMinutes: body.advanceMinutes as number[] } : {}),
+        source: "manual",
+      });
+      return { ok: true, ...result };
+    } catch (e) {
+      if (e instanceof ImportantDateValidationError) {
+        return reply.code(400).send({ ok: false, error: e.message });
+      }
+      throw e;
+    }
+  });
+
+  // 记录侧提醒开关（单一主控）：关=撤销物化的年度提醒，开=重建
+  app.patch<{ Params: { id: string } }>("/schedule/important-dates/:id", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.remindEnabled !== "boolean") {
+      return reply.code(400).send({ ok: false, error: "remindEnabled(boolean) required" });
+    }
+    const updated = await importantDateService().setRemindEnabled(actorId, request.params.id, body.remindEnabled);
+    if (!updated) return reply.code(404).send({ ok: false, error: "important date not found" });
+    return { ok: true, record: updated };
+  });
+
+  app.delete<{ Params: { id: string } }>("/schedule/important-dates/:id", async (request, reply) => {
+    const actorId = requireActor(request, reply);
+    if (!actorId) return;
+    const removed = await importantDateService().remove(actorId, request.params.id);
+    if (!removed) return reply.code(404).send({ ok: false, error: "important date not found" });
+    return { ok: true };
+  });
 
   app.get("/schedule/tasks", async (request, reply) => {
     const actorId = requireActor(request, reply);

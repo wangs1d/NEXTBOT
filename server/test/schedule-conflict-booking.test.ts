@@ -418,8 +418,9 @@ test("firePreReminders: all due offsets fire in one tick (15+5 both due)", async
     tasks.startScheduler();
     try {
       await sleep(2_500);
-      assert.ok(fired.includes("【提前15分钟】该去面试了"), `missing 15-min pre-reminder: ${JSON.stringify(fired)}`);
-      assert.ok(fired.includes("【提前5分钟】该去面试了"), `missing 5-min pre-reminder: ${JSON.stringify(fired)}`);
+      // 文案优化（2026-12-24）：不再拼【提前N分钟】机器前缀，没有专属段文案时直接用到点文案
+      assert.ok(fired.includes("该去面试了"), `missing 15-min pre-reminder: ${JSON.stringify(fired)}`);
+      assert.equal(fired.filter((m) => m === "该去面试了").length, 2, `expected 2 pre-reminders: ${JSON.stringify(fired)}`);
       // 不重复触发
       const before = fired.length;
       await sleep(2_000);

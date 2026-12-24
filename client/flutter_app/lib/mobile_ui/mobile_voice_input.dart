@@ -1,11 +1,12 @@
 import "dart:async";
 import "dart:io";
 import "dart:isolate";
-import "dart:math" show sqrt;
+import "dart:math" show sqrt, log, ln10;
 import "dart:typed_data";
 
 import "package:flutter/foundation.dart";
-import "package:flutter/services.dart" show MethodChannel, MissingPluginException, rootBundle;
+import "package:flutter/services.dart"
+    show MethodChannel, MissingPluginException, rootBundle;
 import "package:path_provider/path_provider.dart";
 import "package:record/record.dart";
 import "package:sherpa_onnx/sherpa_onnx.dart" as sherpa;
@@ -42,7 +43,12 @@ class MobileVoiceInput {
     required this.onPartial,
     required this.onFinal,
     required this.onError,
+    this.onLevel,
   });
+
+  /// 按住收音时的实时音量电平回调（0..1，识别 isolate 节流 ~30Hz 回传；
+  /// 只读已有 VAD 的 RMS，不另开录音链路，松手/取消即停）。
+  final ValueChanged<double>? onLevel;
 
   /// 边说边出的中间结果（最新一版全量文本，不是增量）。
   final ValueChanged<String> onPartial;
@@ -302,6 +308,15 @@ class MobileVoiceInput {
         break;
       case "initError":
         _failWorker(StateError("${msg["message"] ?? "模型初始化失败"}"));
+        break;
+      case "level":
+        if (_running && !_finished && msg["id"] == _session) {
+          final double rms = (msg["rms"] as num?)?.toDouble() ?? 0;
+          // 与确认稿一致的映射：dB [-50, -16] → 0..1
+          final double db = rms > 1e-7 ? 20 * (log(rms) / ln10) : -80;
+          final double level = ((db + 50) / 34).clamp(0.0, 1.0);
+          onLevel?.call(level);
+        }
         break;
       case "partial":
         if (_running && !_finished && msg["id"] == _session) {
@@ -691,6 +706,7 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
   int peak = 0;
   int sumSq = 0;
   int sampleTotal = 0;
+  int lastLevelSentAtUs = 0;
 
   // 分段伪流式状态：一段语音独立整段识别，定稿文本只追加不改写。
   bool voiceSeen = false; // 当前段是否已经出现过语音
@@ -728,6 +744,7 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     peak = 0;
     sumSq = 0;
     sampleTotal = 0;
+    lastLevelSentAtUs = 0;
     voiceSeen = false;
     silenceMs = 0;
     voiceMs = 0;
@@ -750,6 +767,17 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
       sq += v * v;
     }
     final double rms = sqrt(sq / samples.length);
+    if (!released) {
+      final int nowUs = DateTime.now().microsecondsSinceEpoch;
+      if (nowUs - lastLevelSentAtUs >= 33000) {
+        lastLevelSentAtUs = nowUs;
+        mainPort.send(<String, dynamic>{
+          "type": "level",
+          "id": currentId,
+          "rms": rms,
+        });
+      }
+    }
     final bool voiced = rms >= kVoiceRms;
     if (voiced) {
       voiceSeen = true;
@@ -1005,8 +1033,8 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
       if (id != currentId) continue;
       final Object? bytesRaw = raw["bytes"];
       if (bytesRaw is! Uint8List || bytesRaw.length < 2) continue;
-      final int tUs =
-          (raw["tUs"] as num?)?.toInt() ?? DateTime.now().microsecondsSinceEpoch;
+      final int tUs = (raw["tUs"] as num?)?.toInt() ??
+          DateTime.now().microsecondsSinceEpoch;
       lastAudioTUs = tUs;
       audioChunkCount++;
       if (!rateDecided) {
@@ -1025,8 +1053,8 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     } else if (type == "release") {
       if (((raw["id"] as int?) ?? 0) == currentId) {
         released = true;
-        releaseAtUs =
-            (raw["tUs"] as num?)?.toInt() ?? DateTime.now().microsecondsSinceEpoch;
+        releaseAtUs = (raw["tUs"] as num?)?.toInt() ??
+            DateTime.now().microsecondsSinceEpoch;
       }
     } else if (type == "finish") {
       final int id = (raw["id"] as int?) ?? 0;
@@ -1053,17 +1081,15 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
       final int endUs = DateTime.now().microsecondsSinceEpoch;
       final double secs = sampleTotal / kMobileVoiceSampleRate;
       final double peakPct = peak / 32768.0 * 100;
-      final double rmsPct = sampleTotal == 0
-          ? 0
-          : sqrt(sumSq / sampleTotal) / 32768.0 * 100;
+      final double rmsPct =
+          sampleTotal == 0 ? 0 : sqrt(sumSq / sampleTotal) / 32768.0 * 100;
       final int firstPartialMs = firstTextAtUs <= 0 || startedAtUs <= 0
           ? -1
           : (firstTextAtUs - startedAtUs) ~/ 1000;
       final int releaseToFinalMs =
           releaseAtUs <= 0 ? -1 : (endUs - releaseAtUs) ~/ 1000;
       final int lagMs = lastAudioTUs <= 0 ? -1 : (endUs - lastAudioTUs) ~/ 1000;
-      final int holdMs =
-          startedAtUs <= 0 ? 0 : (endUs - startedAtUs) ~/ 1000;
+      final int holdMs = startedAtUs <= 0 ? 0 : (endUs - startedAtUs) ~/ 1000;
 
       // 诊断 wav 只在识别为空时落盘：成功路径不等磁盘 I/O，文本直出。
       String diagPath = "";
@@ -1100,7 +1126,8 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
       debugPrint(
         "[voice-hold] 耗时：按住 ${holdMs}ms，"
         "首字 ${firstPartialMs < 0 ? "-" : "${firstPartialMs}ms"}，"
-        "松手后 $releaseToFinalMs" "ms，"
+        "松手后 $releaseToFinalMs"
+        "ms，"
         "整段解码 ${decodeUs ~/ 1000}ms/$segments 段，"
         "线程 $threads(性能核$perfCores/总核$logicalCores)，"
         "倍率 ${captureFactor}x，滞后 ${lagMs}ms",

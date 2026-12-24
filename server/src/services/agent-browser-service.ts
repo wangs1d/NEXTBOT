@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 /**
  * Agent 通用网页操作服务（有状态会话池）。
  *
@@ -216,7 +217,7 @@ function humanHandoffHint(reason: HumanRequirementReason, mode: "shared" | "head
 export class AgentBrowserService {
   private readonly sessions = new Map<string, AgentBrowserSession>();
   private readonly streams = new Map<string, PreviewStreamHandle>();
-  private cleanupTimer: NodeJS.Timeout | null = null;
+  private cleanupTimer: (() => void) | null = null;
 
   constructor(
     private readonly deps: {
@@ -236,14 +237,22 @@ export class AgentBrowserService {
       }) => void;
     },
   ) {
-    this.cleanupTimer = setInterval(() => this.cleanupExpired(), 60_000);
-    this.cleanupTimer.unref?.();
+    this.cleanupTimer = backgroundRuntime.schedule({
+      name: `agent-browser-cleanup:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "browser",
+      criticality: "low",
+      intervalMs: 60_000,
+      firstDelayMs: 60_000,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: () => this.cleanupExpired(),
+    });
   }
 
   /** 主动销毁：关闭所有存活会话。 */
   async dispose(): Promise<void> {
     if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
+      this.cleanupTimer();
       this.cleanupTimer = null;
     }
     for (const session of this.sessions.values()) {

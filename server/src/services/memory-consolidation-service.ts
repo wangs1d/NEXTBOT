@@ -49,7 +49,7 @@ import { decideMemoryAdmission } from "../memory-hub/admission.js";
 export type MemoryCandidate = {
   id?: string;
   memberIds?: string[];
-  prepared?: { decision: MemoryDecisionResult; text: string; unified?: UnifiedExtraction };
+  prepared?: { decision: MemoryDecisionResult; text: string; unified?: UnifiedExtraction; l0Only?: boolean };
   actorId: string;
   text: string;
   /** 产生候选的链路：chat:turn_archive / chat:fast_path / cortex:low_signal ... */
@@ -83,6 +83,10 @@ type DecidedCandidate = {
    * 事实注册表等下游，不再让 Mem0 二次 LLM 抽取。
    */
   unified?: UnifiedExtraction;
+  /** 本决定对应的逐条原始候选（合批时用于主库逐条写真实 L0 原话，而不是把摘要 text 当 L0） */
+  sources?: MemoryCandidate[];
+  /** 仅落带 TTL 的 L0 原始时间线（非用户上下文 / 被拒日常输入），不进任何长期层 */
+  l0Only?: boolean;
 };
 
 const MAX_CANDIDATE_TEXT_CHARS = 12_000;
@@ -389,6 +393,8 @@ export class MemoryConsolidationService {
           importance: 0.3,
         },
         text: candidate.text,
+        sources: [candidate],
+        l0Only: true,
       });
     }
     // 同一 flush 内的多条高信号用户候选合并成一次 extractUnified（与低信号桶同构）：
@@ -422,15 +428,16 @@ export class MemoryConsolidationService {
           const persistedText =
             unified.memories.length > 0 ? unified.memories.join("\n") : combined.slice(0, 2000);
           decided.push({
+            // candidate.text 保留原始候选原话（不再换成 LLM memories 拼接句），防止重试时把摘要当 L0
             candidate: {
               ...sorted[0]!,
               memberIds: sorted.map((c) => c.id!),
               sourceEventIds: sorted.flatMap((c) => (c.eventId ? [c.eventId] : [])),
-              text: persistedText,
             },
             decision: unifiedDecisionResult(unified),
             text: persistedText,
             unified,
+            sources: sorted,
           });
         } else {
           for (const candidate of sorted) {
@@ -479,6 +486,7 @@ export class MemoryConsolidationService {
             decision: unifiedDecisionResult(unified),
             text: candidate.text,
             unified,
+            sources: [candidate],
           });
         } else {
           const decision = await decideMemoryWrite(candidate.text, {
@@ -501,7 +509,25 @@ export class MemoryConsolidationService {
     const low = accepted.filter((c) => !c.highSignal);
     const lowByContext = new Map<string, MemoryCandidate[]>();
     for (const candidate of low) {
-      if (candidate.sourceRole !== "user") continue;
+      if (candidate.sourceRole !== "user") {
+        // 低信号非用户候选（助手回复/工具输出等）：有信息量的落带 TTL 的 L0 时间线（l0Only，不进任何长期图），
+        // 寒暄/极短碎语（如「好的呀」）直接跳过不建 L0，避免时间线噪声。
+        if (candidate.text.trim().length < 8) continue;
+        decided.push({
+          candidate,
+          decision: {
+            decision: "remember",
+            confidence: 0.85,
+            semanticClass: "temporary_context",
+            reasons: ["non_user_low_signal_timeline"],
+            importance: 0.25,
+          },
+          text: candidate.text,
+          sources: [candidate],
+          l0Only: true,
+        });
+        continue;
+      }
       const key = `${candidate.context}:${candidate.sourceRole}`;
       const arr = lowByContext.get(key) ?? [];
       arr.push(candidate);
@@ -531,10 +557,11 @@ export class MemoryConsolidationService {
               ? unified.memories.join("\n")
               : combined.slice(0, 2000);
           decided.push({
-            candidate: { ...sorted[0]!, memberIds: sorted.map((c) => c.id!), sourceEventIds: sorted.flatMap((c) => c.eventId ? [c.eventId] : []), text: persistedText },
+            candidate: { ...sorted[0]!, memberIds: sorted.map((c) => c.id!), sourceEventIds: sorted.flatMap((c) => c.eventId ? [c.eventId] : []) },
             decision: unifiedDecisionResult(unified),
             text: persistedText,
             unified,
+            sources: sorted,
           });
           continue;
         }
@@ -546,9 +573,10 @@ export class MemoryConsolidationService {
           { allowLlm: false },
         );
         decided.push({
-          candidate: { ...sorted[0]!, memberIds: sorted.map((c) => c.id!), sourceEventIds: sorted.flatMap((c) => c.eventId ? [c.eventId] : []), text: summarized },
+          candidate: { ...sorted[0]!, memberIds: sorted.map((c) => c.id!), sourceEventIds: sorted.flatMap((c) => c.eventId ? [c.eventId] : []) },
           decision,
           text: summarized,
+          sources: sorted,
         });
       } catch (err) {
         failed.push(...items);
@@ -562,7 +590,7 @@ export class MemoryConsolidationService {
     if (decided.length > 0) {
       // Cache extraction before external writes. Retry does not call the LLM again.
       for (const d of decided) {
-        d.candidate.prepared = { decision: d.decision, text: d.text, unified: d.unified };
+        d.candidate.prepared = { decision: d.decision, text: d.text, unified: d.unified, l0Only: d.l0Only };
         this.inbox.stage(d.candidate);
       }
       try {
@@ -588,10 +616,11 @@ export class MemoryConsolidationService {
   /** 唯一落库出口：海马体 + Mem0（经 narrative port）+ KV summary 行。返回写失败需回灌的候选。 */
   private async egress(actorId: string, decided: DecidedCandidate[]): Promise<MemoryCandidate[]> {
     const egressFailed: MemoryCandidate[] = [];
-    const provenanceOf = (c: MemoryCandidate) => {
+    const provenanceOf = (c: MemoryCandidate, sources?: MemoryCandidate[]) => {
+      const srcList = sources?.length ? sources : [c];
       const sourceRole = c.record?.sourceRole ?? c.sourceRole ?? classifyMemorySourceRole(c.text);
       const admission = decideMemoryAdmission({
-        text: c.text,
+        text: srcList[0]?.text ?? c.text,
         source: c.source,
         sourceRole,
         highSignal: c.highSignal,
@@ -600,11 +629,20 @@ export class MemoryConsolidationService {
         sourceRole,
         ...(c.record ? { record: c.record } : {}),
         ...(c.eventId ? { sourceEventId: c.eventId } : {}),
-        ...(c.sourceEventIds?.length ? { sourceEventIds: c.sourceEventIds } : {}),
+        ...(c.sourceEventIds?.length ? { sourceEventIds: c.sourceEventIds } : srcList.flatMap((s) => (s.eventId ? [s.eventId] : [])).length ? { sourceEventIds: srcList.flatMap((s) => (s.eventId ? [s.eventId] : [])) } : {}),
         ...(c.eventTime ? { eventTime: c.eventTime } : {}),
         ...(admission.tier ? { memoryTier: admission.tier } : {}),
         hubReason: admission.reason,
         ...(admission.expiresAt ? { expiresAt: admission.expiresAt } : {}),
+        evidenceSources: srcList.map((s) => ({
+          id: s.eventId ?? s.id,
+          sourceEventId: s.eventId,
+          text: s.text,
+          sourceRef: s.source,
+          eventTime: s.eventTime ?? s.createdAt,
+          observedAt: s.eventTime ?? s.createdAt,
+          role: s.sourceRole,
+        })),
       };
     };
     // Supersession：overwrite/mutable_fact 语义的候选先退役语义重合的旧记忆
@@ -623,7 +661,8 @@ export class MemoryConsolidationService {
         d.unified.facts.length > 0 ||
         (d.unified.profileOps?.length ?? 0) > 0;
       const hasCommands = (d.unified.forget?.length ?? 0) > 0 || (d.unified.referents?.length ?? 0) > 0 || (d.unified.followUps?.length ?? 0) > 0;
-      if (d.decision.decision === "reject" && !hasSideData && !hasCommands) continue;
+      // LLM 判 reject（不值得进长期记忆）的普通用户输入仍落带 TTL 的 L0 原始证据，避免问题/日常陈述零痕迹
+      const l0Only = d.l0Only === true || (d.decision.decision === "reject" && !hasSideData && !hasCommands);
       try {
         if (!this.deps.narrative) throw new Error("No narrative writer configured");
         const outcome = await this.deps.narrative.writeDecided(
@@ -633,9 +672,10 @@ export class MemoryConsolidationService {
           {
             context: d.candidate.context,
             highSignal: d.candidate.highSignal,
-            ...provenanceOf(d.candidate),
+            ...provenanceOf(d.candidate, d.sources),
+            l0Only,
           },
-          d.unified,
+          l0Only ? undefined : d.unified,
         );
         if (outcome?.persisted === false) throw new Error("Memory write not committed");
       } catch (err) {
@@ -649,7 +689,8 @@ export class MemoryConsolidationService {
 
     // 旧路径（unified 不可用回退）候选：按来源角色与上下文分组，避免把助手时间线
     // 和用户事实混成同一条“用户记忆”。
-    const legacy = decided.filter((d) => !d.unified && d.decision.decision !== "reject");
+    // 旧路径（unified 不可用回退）候选：启发式 too_short 等 reject 不入库；显式 l0Only 的非用户上下文仍落 L0 时间线
+    const legacy = decided.filter((d) => !d.unified && (d.l0Only === true || d.decision.decision !== "reject"));
     const legacyGroups = new Map<string, DecidedCandidate[]>();
     for (const d of legacy) {
       const key = `${d.candidate.context}:${d.candidate.sourceRole ?? "unknown"}`;
@@ -666,7 +707,8 @@ export class MemoryConsolidationService {
           const outcome = await this.deps.narrative.writeDecided(actorId, d.text, d.candidate.source, {
             context: d.candidate.context,
             highSignal: d.candidate.highSignal,
-            ...provenanceOf(d.candidate),
+            ...provenanceOf(d.candidate, d.sources),
+            l0Only: d.l0Only === true,
           });
           if (outcome?.persisted === false) throw new Error("Memory write not committed");
           // A similarity hit is not proof of contradiction. Exact field/source

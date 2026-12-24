@@ -6,9 +6,9 @@ import { readMemoryInjectionTrace } from "../../agent/memory-injection-trace.js"
 import { readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
-import { readProfileMeta, parseProfileLines, profileFilesRevision, rebuildProfileMeta } from "../../brain/profile-lines-meta.js";
+import { readProfileMeta, parseProfileLines, profileFilesRevision } from "../../brain/profile-lines-meta.js";
 import { UserProfileStore } from "../../services/user-personalization/user-profile-store.js";
-import { ActorContextService } from "../../services/actor-context-service.js";
+import { ActorContextService, locationDisplayName } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
 import {
   readProfileAudit,
@@ -48,7 +48,7 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
 
     const store = new UserProfileStore();
     const markdown = await new UserProfileAggregator().readProfile(actorId);
-    await rebuildProfileMeta(actorId, markdown);
+    // 只读：不再在 GET 时回填 meta（旧行保留 null 时间，避免把旧记录漂新成现在）
     const meta = await readProfileMeta(actorId);
     const metaByLine = new Map(meta.map((m) => [`${m.section}:${m.line}`, m]));
 
@@ -86,10 +86,8 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     // 理解档案 / 事实库只读概览（库未装配时为空数组）
     let understandings: Array<Record<string, unknown>> = [];
     let facts: Array<Record<string, unknown>> = [];
-    let pendingClaims: Array<Record<string, unknown>> = [];
     // 溯源（2026-12-01）：用户要能回答「这条是从哪来的、什么时候改过」。
-    // changes 是理解档案的演变记录，stats 是 active/pending/superseded 计数
-    // （pending 单独暴露——它是待确认积压，不是「已被推翻」）。
+    // changes 是理解档案的演变记录，stats 是 active/superseded 计数（无待确认态）。
     let understandingChanges: Array<Record<string, unknown>> = [];
     let understandingStats: Record<string, number> | null = null;
     try {
@@ -104,7 +102,6 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
         id: f.id, metadata: f.metadata, confidence: f.confidence, temporal: f.temporal, confirmCount: f.confirmCount,
         factId: f.id,
       }));
-      pendingClaims = (components.understandingStore?.getPendingUnderstandings(actorId) ?? []).map((n) => ({ id: n.id, topic: n.topic, note: n.note, kind: n.kind, metadata: n.metadata }));
       understandingChanges = (components.understandingStore?.getChangeLog?.(actorId, { limit: 20 }) ?? []) as unknown as Array<Record<string, unknown>>;
       understandingStats = components.understandingStore?.stats?.() ?? null;
     } catch {
@@ -127,15 +124,10 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     let currentPlace: string | null = null;
     let geofences: Array<Record<string, unknown>> = [];
     try {
-      const ctx = new ActorContextService().get(actorId);
-      const loc = ctx?.location;
+      const loc = new ActorContextService().get(actorId)?.location;
       if (loc) {
-        currentPlace =
-          loc.label?.trim() ||
-          [loc.district?.trim(), loc.city?.trim(), loc.region?.trim()]
-            .filter((part) => part && part.length > 0)
-            .join(" · ") ||
-          null;
+        const place = locationDisplayName(loc);
+        currentPlace = place || null;
       }
     } catch {
       /* 位置快照不可用 → null */
@@ -162,7 +154,8 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       understandings,
       facts,
       pendingTurns,
-      pendingClaims,
+      // 待确认审核流程已删除：画像默认自动记下，只保留事后纠正/固定/遗忘。
+      pendingClaims: [] as Array<Record<string, unknown>>,
       understandingChanges,
       understandingStats,
       location: { currentPlace, geofences },
@@ -352,20 +345,5 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       }),
       metrics: getIdentityMetrics(),
     };
-  });
-
-  app.post<{ Body: Record<string, unknown> }>("/api/profile/manage/claim/review", async (request, reply) => {
-    const body = request.body ?? {};
-    const actorId = requireActor(request, reply, { mode: "account" });
-    if (!actorId) return;
-    const id = String(body.id ?? "").trim();
-    const action = body.action;
-    if (!id || !["confirm", "reject"].includes(String(action))) return reply.code(400).send({ ok: false, error: "id/action required" });
-    const { getMemoryComponents } = await import("../../agentic-memory/index.js");
-    const store = getMemoryComponents().understandingStore;
-    const pending = store?.getPendingUnderstandings(actorId).find((note) => note.id === id);
-    if (!pending) return reply.code(404).send({ ok: false, error: "待核实记录不存在或已处理" });
-    const changed = store!.reviewPending(actorId, id, action as "confirm" | "reject", manualClaim(pending.note));
-    return { ok: changed };
   });
 }

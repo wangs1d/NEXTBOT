@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // GoalRunner —— 目标后台自主循环引擎（2026-10-10，对标 Muse「Goal 为主引擎」）。
 //
 // 架构差距（docs/proactivity-goal-driven-architecture.md）：我们的 plan 型目标
@@ -81,7 +82,7 @@ const DEFAULT_MAX_PER_TICK = 3;
 const HUMAN_EDIT_PAUSE_MS = 30 * 60_000;
 
 export class GoalRunner {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private readonly nowFn: () => number;
   private readonly env: Record<string, string | undefined>;
   /** goalId → 最近一次推进尝试时刻（间隔闸） */
@@ -119,19 +120,27 @@ export class GoalRunner {
       this.log("未启用（GOAL_RUNNER_ENABLED=0），目标不自驱推进");
       return;
     }
-    this.timer = setInterval(() => {
-      try {
-        this.tick();
-      } catch (err) {
-        this.log(`tick 失败（忽略）: ${err}`);
-      }
-    }, this.tickIntervalMs());
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "proactivity-goal-runner",
+      owner: "proactivity",
+      criticality: "normal",
+      intervalMs: this.tickIntervalMs(),
+      firstDelayMs: this.tickIntervalMs(),
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: () => {
+        try {
+          this.tick();
+        } catch (err) {
+          this.log(`tick 失败（忽略）: ${err}`);
+        }
+      },
+    });
     this.log(`已启动（tick ${this.tickIntervalMs() / 1000}s，后台推进活跃计划）`);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
   }
 

@@ -104,7 +104,7 @@ test("策略层：用户自述作息（source=chat/explicit）1 条即启用个�
     habits: { sleepStartHour: 1.5, wakeHour: 8, sampleCount: 1, source: "chat" },
   });
   assert.ok(self);
-  const night = self.preReminders.find((p) => p.stage === "night_before");
+  const night = self.stages.find((p) => p.stage === "night_before");
   assert.equal(night?.offsetMinutes, 570);
   // 2026-11-05 起床闹钟段停用后，收尾话术不再引用「到闹钟只睡得约 X」；
   // 个性化仍由上面的 570min（入睡点前 1 小时）体现，文案回到统一收尾。

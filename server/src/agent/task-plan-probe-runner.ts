@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 /**
  * TaskPlanProbeRunner —— 等待步的客观完成探测（2026-10-19 handoff，checkMode="probe"）。
  *
@@ -50,7 +51,7 @@ const DEFAULT_INTERVAL_MS = 60_000;
 const DEFAULT_MIN_PROBE_GAP_MS = 5 * 60_000;
 
 export class TaskPlanProbeRunner {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private readonly nowFn: () => number;
   private readonly env: Record<string, string | undefined>;
   private readonly intervalMs: number;
@@ -74,15 +75,21 @@ export class TaskPlanProbeRunner {
 
   start(): void {
     if (!this.enabled() || this.timer) return;
-    this.timer = setInterval(() => {
-      void this.tick().catch((err) => this.log(`tick 异常（忽略）：${err}`));
-    }, this.intervalMs);
-    // Node 不该为轮询保活进程
-    this.timer.unref?.();
+    this.timer = backgroundRuntime.schedule({
+      name: `task-plan-probe-runner:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "agent",
+      criticality: "normal",
+      intervalMs: this.intervalMs,
+      firstDelayMs: this.intervalMs,
+      skipWhenBusy: true,
+      run: async () => {
+        await this.tick().catch((err) => this.log(`tick 异常（忽略）：${err}`));
+      },
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
   }
 

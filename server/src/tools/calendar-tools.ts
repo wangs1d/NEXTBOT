@@ -21,10 +21,16 @@ import type {
   ScheduleTaskService,
 } from "../services/schedule-task-service.js";
 import {
+  addPendingScheduleTask,
   normalizeDurationMinutes,
   normalizeRemindBeforeMinutes,
   parseScheduleTaskCategory,
 } from "../services/schedule-task-service.js";
+import {
+  advanceStagesOfPlan,
+  normalizeAdvanceRemindersInput,
+  type AdvanceReminderInput,
+} from "../services/reminder-plan.js";
 import { describeRule } from "../services/schedule-rule.js";
 import { toolResultFromScheduleParse } from "./schedule-create-guard.js";
 import { buildCreateDeliverySignal, type CreateDeliverySignal } from "./schedule-create-signal.js";
@@ -200,15 +206,66 @@ export function formatNextRunAtSpoken(
  * 不给句子、不给时刻、不给段数；要不要提、怎么提，全交给模型。
  */
 function advanceReminderKindsOf(task: {
-  preReminders?: Array<{ stage: string }>;
+  reminderPlan?: ScheduleTaskRecord["reminderPlan"];
 }): Record<string, string[]> {
   const kinds = new Set<string>();
-  for (const p of task.preReminders ?? []) {
-    if (p.stage === "depart") kinds.add("departure");
-    else if (p.stage === "night_before") kinds.add("evening_before");
-  }
-  // 已退役的 wake_alarm 等不出现在清单里
+  const add = (stage?: string) => {
+    if (stage === "depart") kinds.add("departure");
+    else if (stage === "night_before") kinds.add("evening_before");
+    else if (stage === "online_ready") kinds.add("online");
+  };
+  for (const s of advanceStagesOfPlan(task.reminderPlan)) add(s.stage);
+  // 只暴露当前有效段类型（departure / evening_before / online）
   return kinds.size > 0 ? { advanceReminderKinds: [...kinds] } : {};
+}
+
+/** Agent 显式传来的提前提醒计划（advanceReminders / reminderShape）。undefined=未传，[]=清空。 */
+function parseAdvanceFields(input: Record<string, unknown>): {
+  advanceReminders?: AdvanceReminderInput[];
+  reminderShape?: "point" | "event";
+} {
+  const out: {
+    advanceReminders?: AdvanceReminderInput[];
+    reminderShape?: "point" | "event";
+  } = {};
+  if (input.advanceReminders !== undefined) {
+    out.advanceReminders = normalizeAdvanceRemindersInput(input.advanceReminders) ?? [];
+  }
+  const shape = String(input.reminderShape ?? "").trim();
+  if (shape === "point" || shape === "event") out.reminderShape = shape;
+  return out;
+}
+
+/** 回执里的计划摘要（供 Agent 确认自己定的分段与文案）。 */
+function reminderPlanBriefOf(
+  task: ScheduleTaskRecord,
+  timezone: string,
+): Record<string, unknown> | undefined {
+  const plan = task.reminderPlan;
+  if (!plan) return undefined;
+  const runIso = task.nextRunAt ?? task.runAt;
+  const runMs = Date.parse(runIso);
+  return {
+    shape: plan.shape,
+    decidedBy: plan.decidedBy,
+    stages: plan.stages.map((s) => ({
+      stageId: s.stageId,
+      role: s.role,
+      ...(s.stage ? { stage: s.stage } : {}),
+      label: s.label,
+      offsetMinutes: s.offsetMinutes,
+      ...(s.role === "advance" && Number.isFinite(runMs)
+        ? {
+            fireAtLocal: formatNextRunAtSpoken(
+              new Date(runMs - s.offsetMinutes * 60_000).toISOString(),
+              timezone,
+            ),
+          }
+        : {}),
+      ...(s.role === "main" ? { whenSpoken: formatNextRunAtSpoken(runIso, timezone) } : {}),
+      message: s.message,
+    })),
+  };
 }
 
 export function buildScheduleCreateInput(
@@ -423,6 +480,8 @@ export function registerCalendarTools(
   getAlarmClockService?: () => AlarmClockService | null,
   /** 上传树枝日程主张库（可选）：批量导入课表/行程表时落版本链（缺省跳过） */
   assertionStore?: ScheduleAssertionStore,
+  /** 重要日子服务（可选，懒取用）：remember/list/forget_important_date 动作 */
+  getImportantDateService?: () => import("../services/important-date-service.js").ImportantDateService | null,
 ): void {
   /**
    * 统一创建回执（所有 kind 同一形状）：模型只读 whenSpoken / reminderMessage
@@ -477,7 +536,16 @@ export function registerCalendarTools(
     // remindBeforeMinutes 不回显（2026-11-05）：自动分级的偏移数组 [840,120,60]
     // 就是分级计划的数值形态，模型能据此算出三个时间点照念。用户显式要求的
     // 提前量模型自己传过参、本来就知道，无需回读。
-    hasAdvanceReminder: (task.preReminders?.length ?? 0) > 0,
+    hasAdvanceReminder: advanceStagesOfPlan(task.reminderPlan).length > 0,
+    ...(task.kind === "reminder"
+      ? {
+          reminderShape:
+            task.reminderShape ?? task.reminderPlan?.shape ?? "point",
+          ...(reminderPlanBriefOf(task, timezone)
+            ? { reminderPlan: reminderPlanBriefOf(task, timezone) }
+            : {}),
+        }
+      : {}),
     ...advanceReminderKindsOf(task),
     recurrence: task.recurrence,
     reminderMessage: task.reminderMessage,
@@ -528,7 +596,10 @@ export function registerCalendarTools(
         });
         if (conflictResult) return conflictResult;
       }
-      const payload = buildScheduleCreateInput(draft, sessionId, tz);
+      const payload = {
+        ...buildScheduleCreateInput(draft, sessionId, tz),
+        ...parseAdvanceFields(input),
+      };
       const task = await scheduleTaskService.createTask(payload);
       const linkedAlarm = createLinkedAlarmIfRequested(getAlarmClockService, {
         // 判定权分层（2026-12-02）：① 明确祈使响铃句（「定个8点的闹钟」「叫我起床」）
@@ -656,6 +727,7 @@ export function registerCalendarTools(
           durationMinutes,
           location,
           remindBeforeMinutes,
+          ...parseAdvanceFields(input),
         });
         const linkedAlarm = createLinkedAlarmIfRequested(getAlarmClockService, {
           // 同 text 路径：明确祈使响铃句服务端直建（见上方判定分层注释）。
@@ -928,13 +1000,17 @@ export function registerCalendarTools(
         durationMinutes,
         remindBeforeMinutes:
           input.remindBeforeMinutes !== undefined
-            ? normalizeRemindBeforeMinutes(input.remindBeforeMinutes)
+            ? (normalizeRemindBeforeMinutes(input.remindBeforeMinutes) ?? [])
             : undefined,
+        ...parseAdvanceFields(input),
         location: input.location != null ? String(input.location).trim() || undefined : undefined,
         status:
           input.status === "active" || input.status === "paused" || input.status === "cancelled"
             ? input.status
             : undefined,
+        ...(input.timeState === "confirmed" || input.timeState === "tentative"
+          ? { timeState: input.timeState }
+          : {}),
       });
       // 改期/改重复/暂停恢复后，设备闹钟必须跟着走：不搬的话到点按旧时间响——
       // 与「删了日程闹钟还在响」是同一条断线。
@@ -980,7 +1056,15 @@ export function registerCalendarTools(
         whenSpoken: formatNextRunAtSpoken(task.nextRunAt, timezone),
         durationMinutes: task.durationMinutes,
         location: task.location,
-        hasAdvanceReminder: (task.preReminders?.length ?? 0) > 0,
+        hasAdvanceReminder: advanceStagesOfPlan(task.reminderPlan).length > 0,
+        ...(task.kind === "reminder"
+          ? {
+              reminderShape: task.reminderShape ?? task.reminderPlan?.shape ?? "point",
+              ...(reminderPlanBriefOf(task, timezone)
+                ? { reminderPlan: reminderPlanBriefOf(task, timezone) }
+                : {}),
+            }
+          : {}),
         ...advanceReminderKindsOf(task),
         recurrence: task.recurrence,
         reminderMessage: task.reminderMessage,
@@ -1191,7 +1275,7 @@ export function registerCalendarTools(
           nextRunAt: task.nextRunAt,
           whenSpoken: formatNextRunAtSpoken(task.nextRunAt, timezone),
           durationMinutes: task.durationMinutes,
-          hasAdvanceReminder: (task.preReminders?.length ?? 0) > 0,
+          hasAdvanceReminder: advanceStagesOfPlan(task.reminderPlan).length > 0,
           ...advanceReminderKindsOf(task),
         });
         created += 1;
@@ -1247,6 +1331,178 @@ export function registerCalendarTools(
     };
   };
 
+  /**
+ * 分级顾问（只读）：给 Agent 一份「可能需要提前提醒」的建议，不落库、不建任务。
+ * 要不要采纳、提前多久、写什么文案，全由 Agent 决策后随 create/update 的
+ * advanceReminders 显式提交（2026-12-24 架构改造）。
+ */
+  const handlePlanReminder = async (
+    input: Record<string, unknown>,
+    context: ToolContext,
+  ) => {
+    const sessionId = resolveActorId(context);
+    const runAt = String(input.runAt ?? "").trim();
+    const description = String(input.description ?? input.subject ?? input.title ?? "").trim();
+    if (!runAt || !description) {
+      return {
+        ok: false,
+        error: "plan_reminder 需要 runAt（ISO 时间）与 description（事项）",
+      };
+    }
+    if (Number.isNaN(Date.parse(runAt))) {
+      return { ok: false, error: "runAt 须为合法 ISO 时间" };
+    }
+    const timezone =
+      String(input.timezone ?? context.clientLocation?.timezone ?? "Asia/Shanghai").trim() ||
+      "Asia/Shanghai";
+    const plan = await scheduleTaskService.suggestReminderPlan({
+      sessionId,
+      runAt,
+      timezone,
+      description,
+      reminderMessage: String(input.reminderMessage ?? "").trim() || undefined,
+      location: String(input.location ?? "").trim() || undefined,
+      now: new Date(),
+    });
+    const runMs = Date.parse(runAt);
+    const stages = plan.suggestions.map((s) => ({
+      ...s,
+      fireAtLocal:
+        s.fireAtLocal ||
+        formatNextRunAtSpoken(new Date(runMs - s.offsetMinutes * 60_000).toISOString(), timezone),
+    }));
+    const shapeHint = stages.length > 0 ? plan.shapeHint : "point";
+    return {
+      ok: true,
+      shapeHint,
+      stages,
+      ...(plan.summary ? { summary: plan.summary } : {}),
+      ...(plan.noAdvanceReason ? { noAdvanceReason: plan.noAdvanceReason } : {}),
+      note:
+        "以上只是顾问建议，要不要提前提醒、保留哪几段、每段文案都由你决定；" +
+        "创建时把选中的段（含你自己写好的 message）放进 advanceReminders 一并提交；" +
+        "纯时刻提醒不传 advanceReminders 即可，到点只触发一次。",
+    };
+  };
+
+  // ── 重要日子（2026-12-24）：对话显式记住 / 查询 / 忘掉生日、纪念日 ──
+  const handleRememberImportantDate = async (
+    input: Record<string, unknown>,
+    context: ToolContext,
+  ) => {
+    const svc = getImportantDateService?.() ?? null;
+    if (!svc) return { ok: false, error: "重要日子服务未就绪" };
+    const sessionId = resolveActorId(context);
+    const name = String(input.importantDateName ?? input.name ?? "").trim();
+    const date = String(input.importantDate ?? input.date ?? "").trim();
+    if (!name || !date) {
+      return {
+        ok: false,
+        error: "remember_important_date 需要 importantDateName（如 妈妈/结婚纪念日）与 importantDate（MM-DD，如 05-20）",
+      };
+    }
+    const typeRaw = String(input.importantDateType ?? input.type ?? "").trim();
+    const type =
+      typeRaw === "birthday" || typeRaw === "anniversary" || typeRaw === "custom"
+        ? typeRaw
+        : undefined;
+    const relationship = String(input.relationship ?? "").trim() || undefined;
+    const notes = String(input.notes ?? "").trim() || undefined;
+    const calendarRaw = String(input.calendar ?? input.importantDateCalendar ?? "").trim();
+    const calendar =
+      calendarRaw === "lunar" || calendarRaw === "solar"
+        ? calendarRaw
+        : /农历|阴历|旧历/.test(date)
+          ? ("lunar" as const)
+          : /公历|阳历|新历/.test(date)
+            ? ("solar" as const)
+            : undefined;
+    const sinceYearRaw = Number(input.sinceYear);
+    const sinceYear =
+      Number.isInteger(sinceYearRaw) && sinceYearRaw >= 1900 && sinceYearRaw <= 2100 ? sinceYearRaw : undefined;
+    try {
+      const result = await svc.upsert(sessionId, {
+        name,
+        type,
+        date: date.replace(/^(?:农历|阴历|旧历|公历|阳历|新历)\s*/, ""),
+        ...(calendar ? { calendar } : {}),
+        ...(sinceYear ? { sinceYear } : {}),
+        relationship,
+        notes,
+        source: "manual",
+      });
+      return {
+        ok: true,
+        record: result.record,
+        created: result.created,
+        duplicate: result.duplicate,
+        note: "已记进重要日子库，并会自动按年提醒（当天上午 9 点 + 提前一周/前一天预告）。",
+      };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  };
+
+  const handleListImportantDates = async (input: Record<string, unknown>, context: ToolContext) => {
+    const svc = getImportantDateService?.() ?? null;
+    if (!svc) return { ok: false, error: "重要日子服务未就绪" };
+    const sessionId = resolveActorId(context);
+    const windowRaw = Number(input.windowDays ?? 30);
+    const windowDays = Number.isFinite(windowRaw) && windowRaw > 0 ? Math.min(Math.round(windowRaw), 365) : 30;
+    return {
+      ok: true,
+      items: svc.list(sessionId),
+      upcoming: svc.upcoming(sessionId, { windowDays, max: 10 }),
+    };
+  };
+
+  const handleForgetImportantDate = async (input: Record<string, unknown>, context: ToolContext) => {
+    const svc = getImportantDateService?.() ?? null;
+    if (!svc) return { ok: false, error: "重要日子服务未就绪" };
+    const sessionId = resolveActorId(context);
+    const id = String(input.importantDateId ?? input.id ?? "").trim();
+    if (!id) {
+      // 没给 id 时允许按名称删除（用户说「忘掉我妈生日」）
+      const name = String(input.importantDateName ?? input.name ?? "").trim();
+      if (!name) return { ok: false, error: "forget_important_date 需要 importantDateId 或 importantDateName" };
+      const hit = svc.list(sessionId).find((r) => r.name === name);
+      if (!hit) return { ok: false, error: `没有找到「${name}」的重要日子` };
+      const removed = await svc.remove(sessionId, hit.id);
+      return { ok: removed, removedId: hit.id };
+    }
+    const removed = await svc.remove(sessionId, id);
+    return removed ? { ok: true, removedId: id } : { ok: false, error: `重要日子 ${id} 不存在` };
+  };
+
+  // ── 待定事项（2026-12-24）：还没定时间的约定，落成 tentative 草稿 ──
+  const handleAddPending = async (input: Record<string, unknown>, context: ToolContext) => {
+    const sessionId = resolveActorId(context);
+    const title = String(input.pendingTitle ?? input.shortTitle ?? input.title ?? "").trim();
+    const description = String(input.description ?? input.notes ?? "").trim() || title;
+    if (!title) {
+      return { ok: false, error: "add_pending 需要 pendingTitle（事项短标题，如 请爸妈吃饭）" };
+    }
+    const timezone =
+      String(input.timezone ?? context.clientLocation?.timezone ?? "Asia/Shanghai").trim() ||
+      "Asia/Shanghai";
+    // 与统一抽取写入钩子共用 addPendingScheduleTask：归一化相似标题去重 + 写入后清理
+    // 超龄/超量草稿都在共享入口完成，不再各写一套。
+    const { task, duplicate } = await addPendingScheduleTask(scheduleTaskService, {
+      sessionId,
+      title,
+      description,
+      timezone,
+    });
+    if (duplicate) {
+      return { ok: true, task, duplicate: true, note: "这条待定事项已经记着了，确认时间后再说。" };
+    }
+    return {
+      ok: true,
+      task,
+      note: "还没定时间，先记成待定；用户说定好时间后，用 calendar.update_task 传 taskId + runAt + timeState=confirmed 确认。",
+    };
+  };
+
   // 2026-11-11 复合：单一入口 `calendar`，按 action 分流到原 6 个 handler。
   registry.register("calendar", async (input, context) => {
     const action = String(input.action ?? "").trim();
@@ -1298,10 +1554,25 @@ export function registerCalendarTools(
       case "reschedule_occurrence": {
         return { ...(await handleRescheduleOccurrence(input, context)), action: "reschedule_occurrence" };
       }
+      case "plan_reminder": {
+        return { ...(await handlePlanReminder(input, context)), action: "plan_reminder" };
+      }
+      case "remember_important_date": {
+        return { ...(await handleRememberImportantDate(input, context)), action: "remember_important_date" };
+      }
+      case "list_important_dates": {
+        return { ...(await handleListImportantDates(input, context)), action: "list_important_dates" };
+      }
+      case "forget_important_date": {
+        return { ...(await handleForgetImportantDate(input, context)), action: "forget_important_date" };
+      }
+      case "add_pending": {
+        return { ...(await handleAddPending(input, context)), action: "add_pending" };
+      }
       default:
         return {
           ok: false,
-          error: `未知 action「${action || "(空)"}」，可选值：create、batch_create、list_tasks、delete_task、update_task、find_free_slots、skip_occurrence、reschedule_occurrence`,
+          error: `未知 action「${action || "(空)"}」，可选值：create、batch_create、list_tasks、delete_task、update_task、find_free_slots、skip_occurrence、reschedule_occurrence、plan_reminder、remember_important_date、list_important_dates、forget_important_date、add_pending`,
         };
     }
   });

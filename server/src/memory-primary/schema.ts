@@ -196,4 +196,26 @@ CREATE TABLE IF NOT EXISTS memory_vector_outbox (
   PRIMARY KEY(owner_kind, owner_id)
 );
 CREATE INDEX IF NOT EXISTS idx_vector_outbox_status ON memory_vector_outbox(status, updated_at);
+
+-- ============ 程序性记忆：可学习的做事规则 / SOP（用户证据驱动） ============
+CREATE TABLE IF NOT EXISTS memory_procedures (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL,
+  trigger_text TEXT NOT NULL,
+  trigger_key TEXT NOT NULL,
+  instruction TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('candidate','active','superseded','archived')),
+  support_count INTEGER NOT NULL DEFAULT 1,
+  confidence REAL NOT NULL DEFAULT 0.85,
+  source_event_id TEXT,
+  evidence_quote TEXT NOT NULL DEFAULT '',
+  source_role TEXT NOT NULL DEFAULT 'user',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_matched_at TEXT,
+  metadata_json TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_procedures_actor_trigger_instruction
+  ON memory_procedures(actor_id, trigger_key, instruction);
+CREATE INDEX IF NOT EXISTS idx_procedures_actor_status ON memory_procedures(actor_id, status);
 `;

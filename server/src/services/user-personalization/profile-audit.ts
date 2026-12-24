@@ -20,6 +20,7 @@ import { appendFileSync } from "node:fs";
 
 export type ProfileAuditStage =
   | "extract" // LLM 抽取得到操作
+  | "gate" // 自动写入分流闸（稳定事实 / 瞬时状态 / 不确定）
   | "identity" // 同一性判定（字段路由/单行制/实体/语义）
   | "apply" // 确定性落位
   | "commit" // 唯一落盘口

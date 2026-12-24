@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 /**
  * 财务账单后台自动拉取服务（FinanceBillAutoFetchService）——"系统后台自动获取财务数据"。
  *
@@ -162,7 +163,7 @@ export function readFinanceBillAutoFetchConfig(
 export class FinanceBillAutoFetchService {
   private readonly cfg: FinanceBillAutoFetchConfig;
   private readonly statePath: string;
-  private timer: NodeJS.Timeout | null = null;
+  private timer: (() => void) | null = null;
   private running = false;
 
   constructor(private readonly deps: FinanceBillAutoFetchDeps) {
@@ -174,10 +175,18 @@ export class FinanceBillAutoFetchService {
   /** 启动调度（每分钟 tick 检查到点）。部署级 =0 时 no-op（status 可查原因）。 */
   start(): void {
     if (this.timer || !this.cfg.enabled) return;
-    this.timer = setInterval(() => {
-      void this.runDue(new Date());
-    }, 60_000);
-    this.timer.unref?.();
+    this.timer = backgroundRuntime.schedule({
+      name: `finance-bill-auto-fetch:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "finance",
+      criticality: "normal",
+      intervalMs: 60_000,
+      firstDelayMs: 60_000,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        await this.runDue(new Date());
+      },
+    });
     const modeLabel =
       this.cfg.intervalMin > 0
         ? `准实时轮询（每 ${this.cfg.intervalMin} 分钟）`
@@ -191,7 +200,7 @@ export class FinanceBillAutoFetchService {
 
   stop(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer();
       this.timer = null;
     }
   }

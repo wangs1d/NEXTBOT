@@ -107,11 +107,12 @@ describe("buildTimestampFreeLlmView", () => {
     const texts = view.map((m) => (typeof m.content === "string" ? m.content : ""));
     assert.ok(texts.every((t) => !t.includes("[ts:")), "视图里不应再有任何 [ts: 帧");
     assert.ok(texts.includes("早上好"));
-    // 本轮 user 消息（最后一条）也必须剥掉前缀——它是最强的模仿源
-    assert.equal(texts[texts.length - 1], "帮我找图");
+    // 本轮 user 消息（最后一条 user）也必须剥掉前缀——它是最强的模仿源。
+    // 时间轴在第四轮移到视图末尾，因此按内容而不是数组最后一位判断。
+    assert.ok(texts.includes("帮我找图"));
   });
 
-  test("时间轴 system 消息注入在最后一条 user 消息之前，且含绝对时间与角色", () => {
+  test("时间轴 system 消息注入在最后一条 user 消息之后，且含绝对时间与角色", () => {
     const p1 = `${buildMessageTimestampPrefix(new Date(2026, 8, 1, 20, 0, 0), NOW)}\n早上好`;
     const pa = `${buildMessageTimestampPrefix(new Date(2026, 8, 1, 20, 1, 0), NOW)}\n早`;
     const p2 = `${buildMessageTimestampPrefix(new Date(2026, 8, 3, 21, 35, 0), NOW)}\n帮我找图`;
@@ -123,7 +124,7 @@ describe("buildTimestampFreeLlmView", () => {
     );
     const lastUserIdx = view.map((m) => m.role).lastIndexOf("user");
     assert.ok(timelineIdx > 0, "应注入时间轴 system 消息");
-    assert.equal(timelineIdx, lastUserIdx - 1, "时间轴应在最后一条 user 之前");
+    assert.equal(timelineIdx, lastUserIdx + 1, "时间轴应在最后一条 user 之后（历史区零插入）");
 
     const timeline = view[timelineIdx].content as string;
     assert.ok(timeline.includes("2026-09-01 20:00:00 周二 用户"), timeline);

@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 /**
  * 异步信号量（Semaphore）：限制同一时刻可并发执行的异步操作数量。
  *
@@ -58,7 +59,7 @@ export const backgroundTaskLimiter = new Semaphore(
  * - 成功但慢：×0.7
  * - 失败：×0.5
  */
-let adaptiveTimer: ReturnType<typeof setInterval> | null = null;
+let adaptiveTimer: (() => void) | null = null;
 let adaptiveEnabled = envPosInt("ADAPTIVE_CONCURRENCY_ENABLED", 1) === 1;
 
 /**
@@ -75,20 +76,29 @@ export function startAdaptiveConcurrency(): void {
   if (!adaptiveTimer) {
     syncTurnCeiling();
     let tick = 0;
-    adaptiveTimer = setInterval(() => {
-      // 闸口本身每 2s 校一次（只读实时堆统计 + 缓存水位，很轻）。
-      syncTurnCeiling();
-      tick += 1;
-      // 常驻缓存清扫 + cgroup 内存读数不必 2s 一次：正常水位下每 16s 一次足够，
-      // 高水位时仍保持 2s，确保能及时收紧并发。堆占比是实时计算的，不受影响。
-      if (poolPressure().tier !== "normal" || tick % 8 === 0) sweepRetained();
-    }, 2000);
-    if (adaptiveTimer.unref) adaptiveTimer.unref();
+    adaptiveTimer = backgroundRuntime.schedule({
+      name: "adaptive-concurrency-governor",
+      owner: "infra",
+      criticality: "high",
+      intervalMs: 2000,
+      firstDelayMs: 2000,
+      jitterRatio: 0,
+      skipWhenBusy: false,
+      timeoutMs: 5_000,
+      run: () => {
+        // 闸口本身每 2s 校一次（只读实时堆统计 + 缓存水位，很轻）。
+        syncTurnCeiling();
+        tick += 1;
+        // 常驻缓存清扫 + cgroup 内存读数不必 2s 一次：正常水位下每 16s 一次足够，
+        // 高水位时仍保持 2s，确保能及时收紧并发。堆占比是实时计算的，不受影响。
+        if (poolPressure().tier !== "normal" || tick % 8 === 0) sweepRetained();
+      },
+    });
   }
 }
 
 export function stopAdaptiveConcurrency(): void {
-  if (adaptiveTimer) clearInterval(adaptiveTimer);
+  adaptiveTimer?.();
   adaptiveTimer = null;
 }
 

@@ -1,0 +1,380 @@
+{
+  "generatedAt": "2026-12-23T18:54:47.665Z",
+  "beforePrefix": "probe-round3-final-v2",
+  "afterPrefix": "probe-round4-final-v5",
+  "methodology": "相同 userId、相同 7 条用户消息、deepseek-flash、AGENT_SUBAGENT=on；隔离服务/数据根。仅统计主对话 main_chat_tools 与显式规划 task_plane_plan，不计 ideas 等背景任务。每轮按 t0~下一轮 t0 归属审计。",
+  "rows": [
+    {
+      "label": "A-write-explicit",
+      "before": {
+        "label": "A-write-explicit",
+        "doneMs": 2122,
+        "firstSpeechMs": 1607,
+        "mainLlmCalls": 2,
+        "plannerCalls": 0,
+        "promptTokens": 30912,
+        "cacheHitTokens": 24704,
+        "cacheMissTokens": 6208,
+        "cacheHitRate": 79.9,
+        "completionTokens": 119,
+        "toolCalls": [
+          "memory"
+        ],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "记下了，芒果过敏，而且挺严重的。\n以后给你挑吃的、点外卖都会绕开芒果。"
+      },
+      "after": {
+        "label": "A-write-explicit",
+        "doneMs": 3123,
+        "firstSpeechMs": 2096,
+        "mainLlmCalls": 2,
+        "plannerCalls": 0,
+        "promptTokens": 30982,
+        "cacheHitTokens": 28800,
+        "cacheMissTokens": 2182,
+        "cacheHitRate": 93,
+        "completionTokens": 148,
+        "toolCalls": [
+          "memory"
+        ],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "记好了。\n芒果过敏还挺严重的那种——以后帮你挑吃的我会绕开芒果汁、芒果干这类，你也别嘴馋。\n真不小心吃到了，严重的过敏别等，直接去急诊。"
+      },
+      "delta": {
+        "doneMs": 1001,
+        "doneReductionPct": -47.2,
+        "firstSpeechMs": 489,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 70,
+        "cacheMissTokens": -4026,
+        "completionTokens": 29
+      }
+    },
+    {
+      "label": "A-state-passive",
+      "before": {
+        "label": "A-state-passive",
+        "doneMs": 1457,
+        "firstSpeechMs": 487,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 15627,
+        "cacheHitTokens": 13440,
+        "cacheMissTokens": 2187,
+        "cacheHitRate": 86,
+        "completionTokens": 97,
+        "toolCalls": [],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "褪黑素别当安眠药吃，它是帮你调作息的，不是催眠的。\n熬夜到两三点才吃，反而容易越吃越清醒。睡前一小时左右，别太晚。\n不过压力大这种睡不好，根子在白天那堆事上。褪黑素顶多救个急，别指望它把压力也给一起解决了。"
+      },
+      "after": {
+        "label": "A-state-passive",
+        "doneMs": 1223,
+        "firstSpeechMs": 564,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 15674,
+        "cacheHitTokens": 13440,
+        "cacheMissTokens": 2234,
+        "cacheHitRate": 85.7,
+        "completionTokens": 100,
+        "toolCalls": [],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "压力这么大，晚上睡不着不奇怪。\n褪黑素当个顺手的工具用就行，别指望它治压力——它顶多帮你把入睡那一步推一把。按说明吃，一般睡前半小时左右，别自己加量。\n也先说一句：它基本不是用来治长期失眠的，要是连着几周都睡不好，还是得去看看。现在快三点了，你要是不困就再坐会儿，想聊就聊。"
+      },
+      "delta": {
+        "doneMs": -234,
+        "doneReductionPct": 16.1,
+        "firstSpeechMs": 77,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 47,
+        "cacheMissTokens": 47,
+        "completionTokens": 3
+      }
+    },
+    {
+      "label": "B-cross-allergy",
+      "before": {
+        "label": "B-cross-allergy",
+        "doneMs": 1185,
+        "firstSpeechMs": 1101,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 15680,
+        "cacheHitTokens": 13440,
+        "cacheMissTokens": 2240,
+        "cacheHitRate": 85.7,
+        "completionTokens": 28,
+        "toolCalls": [],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "芒果啊，你昨天说的，还挺严重那种。\n别的不清楚，你只提了芒果。"
+      },
+      "after": {
+        "label": "B-cross-allergy",
+        "doneMs": 1555,
+        "firstSpeechMs": 1051,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 15751,
+        "cacheHitTokens": 13440,
+        "cacheMissTokens": 2311,
+        "cacheHitRate": 85.3,
+        "completionTokens": 31,
+        "toolCalls": [],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "芒果，而且挺严重的那种。\n刚记的，转头就考我啊。"
+      },
+      "delta": {
+        "doneMs": 370,
+        "doneReductionPct": -31.2,
+        "firstSpeechMs": -50,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 71,
+        "cacheMissTokens": 71,
+        "completionTokens": 3
+      }
+    },
+    {
+      "label": "C-cross-passive",
+      "before": {
+        "label": "C-cross-passive",
+        "doneMs": 1515,
+        "firstSpeechMs": 999,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 16135,
+        "cacheHitTokens": 13568,
+        "cacheMissTokens": 2567,
+        "cacheHitRate": 84.1,
+        "completionTokens": 29,
+        "toolCalls": [],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "褪黑素啊。\n不过这都快两点半了，你还醒着。"
+      },
+      "after": {
+        "label": "C-cross-passive",
+        "doneMs": 1318,
+        "firstSpeechMs": 788,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 16189,
+        "cacheHitTokens": 13568,
+        "cacheMissTokens": 2621,
+        "cacheHitRate": 83.8,
+        "completionTokens": 37,
+        "toolCalls": [],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "褪黑素啊，你自己说刚买的。\n这会儿还没睡，是药没吃还是吃了也没用？"
+      },
+      "delta": {
+        "doneMs": -197,
+        "doneReductionPct": 13,
+        "firstSpeechMs": -211,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 54,
+        "cacheMissTokens": 54,
+        "completionTokens": 8
+      }
+    },
+    {
+      "label": "D-parallel-tools",
+      "before": {
+        "label": "D-parallel-tools",
+        "doneMs": 2035,
+        "firstSpeechMs": 1909,
+        "mainLlmCalls": 2,
+        "plannerCalls": 0,
+        "promptTokens": 32577,
+        "cacheHitTokens": 29696,
+        "cacheMissTokens": 2881,
+        "cacheHitRate": 91.2,
+        "completionTokens": 158,
+        "toolCalls": [
+          "alarm",
+          "memory"
+        ],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "闹钟我看了，一个都没有，现在一个都没设。\n报销单那条记下了，周五前交。要不要我周五早上提醒你一下？"
+      },
+      "after": {
+        "label": "D-parallel-tools",
+        "doneMs": 2141,
+        "firstSpeechMs": 1663,
+        "mainLlmCalls": 2,
+        "plannerCalls": 0,
+        "promptTokens": 32993,
+        "cacheHitTokens": 29952,
+        "cacheMissTokens": 3041,
+        "cacheHitRate": 90.8,
+        "completionTokens": 175,
+        "toolCalls": [
+          "alarm",
+          "memory"
+        ],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "闹钟这边是空的，一个都没设。\n报销单记下了，周五前交。要不要我明天正式提醒你一次？"
+      },
+      "delta": {
+        "doneMs": 106,
+        "doneReductionPct": -5.2,
+        "firstSpeechMs": -246,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 416,
+        "cacheMissTokens": 160,
+        "completionTokens": 17
+      }
+    },
+    {
+      "label": "E-code-task",
+      "before": {
+        "label": "E-code-task",
+        "doneMs": 1910,
+        "firstSpeechMs": 1642,
+        "mainLlmCalls": 2,
+        "plannerCalls": 0,
+        "promptTokens": 32840,
+        "cacheHitTokens": 29952,
+        "cacheMissTokens": 2888,
+        "cacheHitRate": 91.2,
+        "completionTokens": 197,
+        "toolCalls": [
+          "code"
+        ],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "第 25 项是 **75025**。\n\n```python\na, b = 0, 1\nfor _ in range(24):\n    a, b = b, a + b\nprint(a)   # 75025\n```\n\n这是按 F(1)=1、F(2)=1 算的。如果你要的是从 F(0)=0 起算的第 25 项，那结果是 46368。"
+      },
+      "after": {
+        "label": "E-code-task",
+        "doneMs": 1825,
+        "firstSpeechMs": 1566,
+        "mainLlmCalls": 2,
+        "plannerCalls": 0,
+        "promptTokens": 33030,
+        "cacheHitTokens": 30080,
+        "cacheMissTokens": 2950,
+        "cacheHitRate": 91.1,
+        "completionTokens": 257,
+        "toolCalls": [
+          "code"
+        ],
+        "webRequests": 0,
+        "webErrors": 0,
+        "finalText": "脚本我跑完了，**斐波那契数列第 25 项是 75025**。\n\n```python\na, b = 0, 1\nfor _ in range(24):\n    a, b = b, a + b\nprint(\"F(25) =\", a)   # 75025\n```\n\n用的是常见的定义：F(1)=1、F(2)=1，依次往下推。我又用列表递推核对了一遍，结果一样。"
+      },
+      "delta": {
+        "doneMs": -85,
+        "doneReductionPct": 4.5,
+        "firstSpeechMs": -76,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 190,
+        "cacheMissTokens": 62,
+        "completionTokens": 60
+      }
+    },
+    {
+      "label": "F-dispatch-web",
+      "before": {
+        "label": "F-dispatch-web",
+        "doneMs": 3530,
+        "firstSpeechMs": 2972,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 17426,
+        "cacheHitTokens": 13696,
+        "cacheMissTokens": 3730,
+        "cacheHitRate": 78.6,
+        "completionTokens": 162,
+        "toolCalls": [],
+        "webRequests": 2,
+        "webErrors": 0,
+        "finalText": "DeepSeek 目前最新的公开版本是 **V3.2-Exp**（9月29日发布的实验性模型），核心特性有三点：\n\n- **自研稀疏注意力（DSA）**：首次引入细粒度稀疏注意力机制，在几乎不影响输出效果的前提下，大幅提升长文本的训练和推理效率。\n- **基于 V3.1-Terminus 演进**：在上一代基础上做的实验性升级，重点放在效率层面。\n- **官方定位是实验版**：带 Exp 后缀，属于技术验证性质，不是正式稳定版。\n\n另外，网上有传言说 V3.2 正式版会分标准版和 Speciale 版，但这类说法还没看到官方确认，先当作传闻听。"
+      },
+      "after": {
+        "label": "F-dispatch-web",
+        "doneMs": 3085,
+        "firstSpeechMs": 2449,
+        "mainLlmCalls": 1,
+        "plannerCalls": 0,
+        "promptTokens": 17482,
+        "cacheHitTokens": 13696,
+        "cacheMissTokens": 3786,
+        "cacheHitRate": 78.3,
+        "completionTokens": 172,
+        "toolCalls": [],
+        "webRequests": 2,
+        "webErrors": 0,
+        "finalText": "DeepSeek 目前最新且信息最明确的版本是 **V3.2-Exp**，它的核心特性可以归纳为以下三点：\n\n- **DeepSeek 稀疏注意力（DSA）**：首次实现细粒度稀疏注意力机制，在几乎不影响输出效果的前提下，提升长文本训练和推理效率。\n- **长文本效率优化**：该机制主要解决长文本场景下的计算成本问题，让长文本处理更快、更省。\n- **基于学术成果的工程实现**：该注意力机制源于北京大学 ACL 最佳论文的相关工作，属于将研究成果落地到模型中的升级。\n\n需要说明：检索结果中部分条目未标注发布时间；V3.1 及更早版本的相关内容属于背景信息，因此我没有把它们当作“最新版本”来介绍。"
+      },
+      "delta": {
+        "doneMs": -445,
+        "doneReductionPct": 12.6,
+        "firstSpeechMs": -523,
+        "llmCalls": 0,
+        "toolCalls": 0,
+        "promptTokens": 56,
+        "cacheMissTokens": 56,
+        "completionTokens": 10
+      }
+    }
+  ],
+  "totals": {
+    "before": {
+      "doneMs": 13754,
+      "firstSpeechMs": 10717,
+      "mainLlmCalls": 10,
+      "plannerCalls": 0,
+      "toolCalls": 4,
+      "promptTokens": 161197,
+      "cacheHitTokens": 138496,
+      "cacheMissTokens": 22701,
+      "cacheHitRate": 85.9,
+      "completionTokens": 790,
+      "webRequests": 2,
+      "webErrors": 0
+    },
+    "after": {
+      "doneMs": 14270,
+      "firstSpeechMs": 10177,
+      "mainLlmCalls": 10,
+      "plannerCalls": 0,
+      "toolCalls": 4,
+      "promptTokens": 162101,
+      "cacheHitTokens": 142976,
+      "cacheMissTokens": 19125,
+      "cacheHitRate": 88.2,
+      "completionTokens": 920,
+      "webRequests": 2,
+      "webErrors": 0
+    },
+    "delta": {
+      "doneMs": 516,
+      "doneReductionPct": -3.8,
+      "llmCalls": 0,
+      "toolCalls": 0,
+      "promptTokens": 904,
+      "promptReductionPct": -0.6,
+      "cacheMissTokens": -3576,
+      "cacheMissReductionPct": 15.8,
+      "completionTokens": 130,
+      "completionReductionPct": -16.5,
+      "webRequests": 0
+    }
+  }
+}

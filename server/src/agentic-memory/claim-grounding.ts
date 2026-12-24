@@ -135,9 +135,12 @@ export function groundClaim(
   let found: ReturnType<typeof makeEvidence> = null;
   for (const source of sources) {
     const sentences = userSentences(source);
-    const quote = wanted
-      ? sentences.find((sentence) => sentence.includes(wanted)) && wanted
-      : sentences.find((sentence) => needle && normalized(sentence).includes(normalized(needle)));
+    // LLM 常写转述式 evidenceQuote（非原文子串）：wanted 匹配不到时回退按值 needle 找原句，
+    // 否则 value 明明在原文里的事实会被静默降级为 needs_review。
+    const quote = (wanted
+      ? (sentences.find((sentence) => sentence.includes(wanted)) && wanted) ||
+        (needle ? sentences.find((sentence) => needle && normalized(sentence).includes(normalized(needle))) : undefined)
+      : sentences.find((sentence) => needle && normalized(sentence).includes(normalized(needle))));
     // Store the surrounding sentence, not a cherry-picked fragment omitting “不/计划”.
     if (quote) found = makeEvidence(source, sentences.find((sentence) => sentence.includes(quote)) ?? quote);
     if (found) break;
@@ -190,7 +193,10 @@ export function factSupported(fact: UnifiedFact, metadata: ClaimMetadata): boole
   if (!profileFieldWritePattern(fact.field).test(clause)) return false;
   if (!fact.temporal) return false;
   // A third party's name/address must not become the user's identity.
-  if (!/我|本人|叫我|称呼我|喊我|user\s*[:：]|用户\s*[:：]/i.test(quote)) return false;
+  // 自述或明确无第三人称/第二人称主语的省略主语自述（中文常省「我」：「工作地点换到了深圳南山」）。
+  // 助手建议句（建议你/你可以）、问句/第二人称（你/您）、他人主语（他/她/别人）一律不算用户自述。
+  const hasSelfPronoun = /我|本人|叫我|称呼我|喊我|user\s*[:：]|用户\s*[:：]/i.test(quote);
+  if (!hasSelfPronoun && (THIRD_PERSON_START.test(quote.trim()) || /^(?:他|她|你|您|助手|大家)|你|您|建议|推荐|为什么|吗[？?]?$/.test(quote))) return false;
   if (/我(?:的)?(?:朋友|同事|同学|妈妈|爸爸|母亲|父亲|老婆|老公|媳妇|丈夫|妻子|女朋友|男朋友|儿子|女儿|孩子|娃|家人|室友|闺蜜|发小|妹妹|弟弟|姐姐|哥哥|客户|老板)/.test(before) && !/而我|但我|至于我/.test(before)) return false;
   // 2026-12-20 live：关系人称落在「值」的开头时，before 只剩一个「我」，旧守卫漏放
   // （「备注：老公住在杭州，做程序员」被当成用户自己的备注自动提交）。分句级再拦：

@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../background-scheduler.js";
 import type { ProactiveOutboundMessageService } from "../proactive-outbound-message-service.js";
 import { getPresenceFootprintStore } from "../../rhythm/presence-footprint-store.js";
 import { HabitRuleStore, newHabitRuleId } from "./habit-rule-store.js";
@@ -79,7 +80,7 @@ export class HabitLoopService {
   private readonly miner: HabitMiner;
   private readonly pendingRuns = new Map<string, PendingRun>();
   private readonly toolObservations: HabitToolObservation[] = [];
-  private timer: NodeJS.Timeout | null = null;
+  private timer: (() => void) | null = null;
   private ticking = false;
   private obsPersistTimer: NodeJS.Timeout | null = null;
 
@@ -92,13 +93,23 @@ export class HabitLoopService {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), this.deps.tickMs ?? 60_000);
-    this.timer.unref?.();
+    this.timer = backgroundRuntime.schedule({
+      name: `habit-loop-tick:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "habit-loop",
+      criticality: "normal",
+      intervalMs: this.deps.tickMs ?? 60_000,
+      firstDelayMs: this.deps.tickMs ?? 60_000,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: async () => {
+        await this.tick();
+      },
+    });
   }
 
   stop(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer();
       this.timer = null;
     }
     if (this.obsPersistTimer) {

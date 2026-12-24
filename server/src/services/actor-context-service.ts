@@ -42,6 +42,45 @@ const KEEP_BETTER_FIX_MAX_AGE_MS = 90_000;
 const KEEP_BETTER_FIX_RATIO = 1.5;
 const KEEP_BETTER_FIX_MIN_GAP_M = 15;
 
+/**
+ * 客户端逆地理失败时会把「纬度, 经度」直接当 label 上报（如「25.0876, 104.9012」）。
+ * 坐标串不是地名：不得当位置名展示，也不该赖在快照里等逆地理只补空不改写。
+ */
+const COORDINATE_LABEL_RE =
+  /^\s*-?\d{1,3}(?:\.\d+)?\s*°?\s*[NnSs]?\s*[,，]\s*-?\d{1,3}(?:\.\d+)?\s*°?\s*[EeWw]?\s*$/;
+
+/** label 是否只是纯坐标串（没有真实地名）。 */
+export function isCoordinateOnlyLabel(raw: string | null | undefined): boolean {
+  const value = raw?.trim();
+  return Boolean(value && COORDINATE_LABEL_RE.test(value));
+}
+
+/** 只接受真实地名作为 label；坐标串/空串一律按「没有名字」处理。 */
+export function cleanPlaceLabel(raw: string | null | undefined): string | undefined {
+  const value = raw?.trim();
+  if (!value || isCoordinateOnlyLabel(value)) return undefined;
+  return value;
+}
+
+/**
+ * 位置快照供界面/观察展示的地名：真实 label 优先，其次行政区拼接，
+ * 最后才考虑门牌/地标；绝不回落到经纬度数字。
+ */
+export function locationDisplayName(
+  loc?: Pick<ActorLocationState, "label" | "district" | "city" | "region" | "address" | "poi"> | null,
+): string {
+  if (!loc) return "";
+  const label = cleanPlaceLabel(loc.label);
+  if (label) return label;
+  const parts: string[] = [];
+  for (const raw of [loc.district, loc.city, loc.region]) {
+    const value = raw?.trim();
+    if (value && value !== parts[parts.length - 1]) parts.push(value);
+  }
+  if (parts.length > 0) return parts.join(" · ");
+  return loc.address?.trim() || loc.poi?.trim() || "";
+}
+
 /** 时钟状态：IANA 时区是权威，偏移只作一致性校验与展示。 */
 export type ActorClockState = {
   timezone: string;
@@ -386,7 +425,7 @@ export class ActorContextService {
       accuracyMeters: typeof loc.accuracyMeters === "number" && loc.accuracyMeters > 0
         ? loc.accuracyMeters
         : undefined,
-      label: loc.label?.trim() || undefined,
+      label: cleanPlaceLabel(loc.label),
       city: loc.city?.trim() || undefined,
       district: loc.district?.trim() || undefined,
       region: loc.region?.trim() || undefined,
@@ -404,7 +443,7 @@ export class ActorContextService {
       observedAt,
       source,
       placeKind: place?.kind ?? "unknown",
-      placeLabel: place?.label?.trim() || undefined,
+      placeLabel: cleanPlaceLabel(place?.label),
     };
     // 兼容旧客户端：只随位置带时区、没有独立时钟通道。仅在没有更权威的
     // 设备直报时才采用，且标记为 legacy-location（便于观测谁还在老版本）。
@@ -458,7 +497,10 @@ export class ActorContextService {
     if (isValidIanaTimezone(hit.timezone) && hit.timezone !== loc.timezone) {
       loc.timezone = hit.timezone;
     }
-    if (!loc.label?.trim() && hit.label?.trim()) loc.label = hit.label.trim();
+    // 客户端坐标串 label 是逆地理失败时的兜底，拿到真实地名后必须覆盖它。
+    if (isCoordinateOnlyLabel(loc.label)) delete loc.label;
+    const hitLabel = cleanPlaceLabel(hit.label);
+    if (!loc.label?.trim() && hitLabel) loc.label = hitLabel;
     if (!loc.city?.trim() && hit.city?.trim()) loc.city = hit.city.trim();
     if (!loc.district?.trim() && hit.district?.trim()) loc.district = hit.district.trim();
     if (!loc.region?.trim() && hit.region?.trim()) loc.region = hit.region.trim();
@@ -617,6 +659,10 @@ export class ActorContextService {
         if (!ctx?.actorId) continue;
         // 恢复时丢弃非法时区（历史脏数据或不兼容写法）
         if (ctx.clock && !isValidIanaTimezone(ctx.clock.timezone)) delete ctx.clock;
+        // 历史快照里可能残留客户端上报的坐标串 label，恢复时清掉
+        if (ctx.location && isCoordinateOnlyLabel(ctx.location.label)) {
+          delete ctx.location.label;
+        }
         this.contexts.set(ctx.actorId, ctx);
       }
       if (this.contexts.size > 0) {

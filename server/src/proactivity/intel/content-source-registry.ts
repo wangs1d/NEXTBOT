@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../../services/background-scheduler.js";
 // 内容源动态接入层（2026-12-01，对标 Muse「多源背景梳理 → 主动通知」）：
 //
 //   ① 信号桥（push 型）：SensorKernel.onSignal → 情报面板。所有传感器/feeder
@@ -194,6 +195,19 @@ export type ContentSourceStatus = {
   /** 累计入板计数：hook 推送 vs 轮询拉取（观测 hook 是否真的为主路） */
   pushCount: number;
   pollCount: number;
+  /** 本次进程运行期真实收到的统计：成功/失败/跳过/被拒/入板条数 */
+  pollAttempts: number;
+  pollSuccess: number;
+  pollFailures: number;
+  probeChecks: number;
+  probeSkipped: number;
+  pushAccepted: number;
+  pushRejected: number;
+  ingested: number;
+  successRate: number | null;
+  lastPollAt: number | null;
+  lastSuccessAt: number | null;
+  lastError: string | null;
   /** 各用户的游标（since/lastRunAt/入板条数；空转退避时附 emptyStreak/effectiveIntervalMs） */
   cursors: Array<{
     actorId: string;
@@ -204,6 +218,52 @@ export type ContentSourceStatus = {
     emptyStreak?: number;
     effectiveIntervalMs?: number;
   }>;
+};
+
+export type ContentSourceMetrics = {
+  totalSources: number;
+  enabledSources: number;
+  hookSources: number;
+  pollSources: number;
+  pollAttempts: number;
+  pollSuccess: number;
+  pollFailures: number;
+  probeChecks: number;
+  probeSkipped: number;
+  pushAccepted: number;
+  pushRejected: number;
+  ingested: number;
+  /** 轮询成功率：pollSuccess / pollAttempts，无轮询尝试时为 null。 */
+  successRate: number | null;
+  lastPollAt: number | null;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+};
+
+type SourceMetricsState = {
+  pollAttempts: number;
+  pollSuccess: number;
+  pollFailures: number;
+  probeChecks: number;
+  probeSkipped: number;
+  pushAccepted: number;
+  pushRejected: number;
+  lastPollAt: number | null;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+};
+
+const EMPTY_SOURCE_METRICS: SourceMetricsState = {
+  pollAttempts: 0,
+  pollSuccess: 0,
+  pollFailures: 0,
+  probeChecks: 0,
+  probeSkipped: 0,
+  pushAccepted: 0,
+  pushRejected: 0,
+  lastPollAt: null,
+  lastSuccessAt: null,
+  lastError: null,
 };
 
 type CursorState = {
@@ -228,7 +288,8 @@ export class ContentSourceRegistry {
   /** 观测计数：hook 推送入板条数 / 轮询实际发起次数 */
   private readonly pushCounts = new Map<string, number>();
   private readonly pollCounts = new Map<string, number>();
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private readonly metricsBySource = new Map<string, SourceMetricsState>();
+  private timer: (() => void) | null = null;
   private busy = false;
   private readonly nowFn: () => number;
   private readonly path: string | null;
@@ -281,7 +342,17 @@ export class ContentSourceRegistry {
   removeSource(id: string): boolean {
     this.pushCounts.delete(id);
     this.pollCounts.delete(id);
+    this.metricsBySource.delete(id);
     return this.sources.delete(id);
+  }
+
+  private metricsOf(id: string): SourceMetricsState {
+    let m = this.metricsBySource.get(id);
+    if (!m) {
+      m = { ...EMPTY_SOURCE_METRICS };
+      this.metricsBySource.set(id, m);
+    }
+    return m;
   }
 
   /**
@@ -296,9 +367,14 @@ export class ContentSourceRegistry {
     const source = this.sources.get(sourceId);
     if (!source || !this.isEnabled(source)) return 0;
     const now = this.nowFn();
+    const metrics = this.metricsOf(sourceId);
     let n = 0;
+    let rejected = 0;
     for (const item of items) {
-      if (!item?.actorId) continue;
+      if (!item?.actorId) {
+        rejected += 1;
+        continue;
+      }
       try {
         this.ingest({ ...item, source: `custom:${sourceId}` });
         n += 1;
@@ -312,27 +388,100 @@ export class ContentSourceRegistry {
         cursor.emptyStreak = 0; // 事件到达 → 退避归零
         this.cursors.set(key, cursor);
       } catch {
+        rejected += 1;
         /* 单条失败不影响其他条目 */
       }
     }
+    metrics.pushAccepted += n;
+    metrics.pushRejected += rejected;
     if (n > 0) {
+      metrics.lastSuccessAt = now;
+      metrics.lastError = null;
       this.pushCounts.set(sourceId, (this.pushCounts.get(sourceId) ?? 0) + n);
       this.persist();
+    }
+    if (rejected > 0) {
+      metrics.lastError = `${rejected} 条推送缺少 actorId 或入板失败`;
     }
     return n;
   }
 
   list(): ContentSourceStatus[] {
-    return [...this.sources.values()].map((s) => ({
-      id: s.id,
-      label: s.label,
-      transport: s.transport ?? (s.poll ? "poll" : "hook"),
-      cadenceMs: s.cadenceMs ?? MIN_CADENCE_MS,
-      enabled: this.isEnabled(s),
-      pushCount: this.pushCounts.get(s.id) ?? 0,
-      pollCount: this.pollCounts.get(s.id) ?? 0,
-      cursors: this.actorCursors(s.id),
-    }));
+    return [...this.sources.values()].map((s) => {
+      const m = this.metricsBySource.get(s.id) ?? EMPTY_SOURCE_METRICS;
+      const cursors = this.actorCursors(s.id);
+      const terminalAttempts = m.pollSuccess + m.pollFailures;
+      return {
+        id: s.id,
+        label: s.label,
+        transport: s.transport ?? (s.poll ? "poll" : "hook"),
+        cadenceMs: s.cadenceMs ?? MIN_CADENCE_MS,
+        enabled: this.isEnabled(s),
+        pushCount: this.pushCounts.get(s.id) ?? 0,
+        pollCount: this.pollCounts.get(s.id) ?? 0,
+        pollAttempts: m.pollAttempts,
+        pollSuccess: m.pollSuccess,
+        pollFailures: m.pollFailures,
+        probeChecks: m.probeChecks,
+        probeSkipped: m.probeSkipped,
+        pushAccepted: m.pushAccepted,
+        pushRejected: m.pushRejected,
+        ingested: cursors.reduce((sum, c) => sum + c.ingested, 0),
+        successRate: terminalAttempts > 0 ? Number((m.pollSuccess / terminalAttempts).toFixed(4)) : null,
+        lastPollAt: m.lastPollAt,
+        lastSuccessAt: m.lastSuccessAt,
+        lastError: m.lastError,
+        cursors,
+      };
+    });
+  }
+
+  /** 全量信息源运行态汇总：到底有没有收到、轮询成功率多少、最近失败是什么。 */
+  metrics(): ContentSourceMetrics {
+    const list = this.list();
+    let pollAttempts = 0;
+    let pollSuccess = 0;
+    let pollFailures = 0;
+    let probeChecks = 0;
+    let probeSkipped = 0;
+    let pushAccepted = 0;
+    let pushRejected = 0;
+    let ingested = 0;
+    let lastPollAt: number | null = null;
+    let lastSuccessAt: number | null = null;
+    let lastError: string | null = null;
+    for (const s of list) {
+      pollAttempts += s.pollAttempts;
+      pollSuccess += s.pollSuccess;
+      pollFailures += s.pollFailures;
+      probeChecks += s.probeChecks;
+      probeSkipped += s.probeSkipped;
+      pushAccepted += s.pushAccepted;
+      pushRejected += s.pushRejected;
+      ingested += s.ingested;
+      if (s.lastPollAt !== null) lastPollAt = Math.max(lastPollAt ?? 0, s.lastPollAt);
+      if (s.lastSuccessAt !== null) lastSuccessAt = Math.max(lastSuccessAt ?? 0, s.lastSuccessAt);
+      if (s.lastError) lastError = s.lastError;
+    }
+    const terminalAttempts = pollSuccess + pollFailures;
+    return {
+      totalSources: list.length,
+      enabledSources: list.filter((s) => s.enabled).length,
+      hookSources: list.filter((s) => s.transport === "hook").length,
+      pollSources: list.filter((s) => s.transport === "poll").length,
+      pollAttempts,
+      pollSuccess,
+      pollFailures,
+      probeChecks,
+      probeSkipped,
+      pushAccepted,
+      pushRejected,
+      ingested,
+      successRate: terminalAttempts > 0 ? Number((pollSuccess / terminalAttempts).toFixed(4)) : null,
+      lastPollAt,
+      lastSuccessAt,
+      lastError,
+    };
   }
 
   private actorCursors(sourceId: string): ContentSourceStatus["cursors"] {
@@ -370,14 +519,22 @@ export class ContentSourceRegistry {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => {
-      void this.tick();
-    }, this.tickMs);
-    this.timer.unref?.();
+    this.timer = backgroundRuntime.schedule({
+      name: `proactivity-content-sources:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "proactivity",
+      criticality: "high",
+      intervalMs: this.tickMs,
+      firstDelayMs: this.tickMs,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        await this.tick();
+      },
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
     this.persist();
   }
@@ -399,22 +556,35 @@ export class ContentSourceRegistry {
           // 自适应退避：连续空轮翻倍间隔，命中新材料归零恢复快节奏（主流口径）
           const streak = cursor.emptyStreak ?? 0;
           if (now - cursor.lastRunAt < this.effectiveCadence(source.id, streak)) continue;
+          const metrics = this.metricsOf(source.id);
           try {
             // 廉价预检：源支持时先探后拉——false 即「没变化」，本轮零拉取
-            if (source.probe && !(await source.probe({ actorId, now }))) {
-              cursor.lastRunAt = now;
-              cursor.emptyStreak = streak + 1;
-              this.cursors.set(key, cursor);
-              continue;
+            if (source.probe) {
+              metrics.probeChecks += 1;
+              if (!(await source.probe({ actorId, now }))) {
+                metrics.probeSkipped += 1;
+                cursor.lastRunAt = now;
+                cursor.emptyStreak = streak + 1;
+                this.cursors.set(key, cursor);
+                continue;
+              }
             }
+            metrics.pollAttempts += 1;
+            metrics.lastPollAt = now;
             this.pollCounts.set(source.id, (this.pollCounts.get(source.id) ?? 0) + 1);
             const items = await source.poll({ actorId, since: cursor.since, now });
+            let ingestedNow = 0;
             for (const item of items) {
-              this.ingest({
-                ...item,
-                actorId,
-                source: `custom:${source.id}`,
-              });
+              try {
+                this.ingest({
+                  ...item,
+                  actorId,
+                  source: `custom:${source.id}`,
+                });
+                ingestedNow += 1;
+              } catch (err) {
+                metrics.lastError = err instanceof Error ? err.message : String(err);
+              }
             }
             // 事件时间比轮询时间更可靠：远端队列可能把旧事件延迟送达，直接把
             // since 推到 now 会让下一轮跳过仍在路上的事件。没有事件时间的源仍
@@ -426,15 +596,21 @@ export class ContentSourceRegistry {
               ? Math.max(cursor.since, ...observedTimes)
               : now;
             cursor.lastRunAt = now;
-            cursor.ingested += items.length;
+            cursor.ingested += ingestedNow;
             cursor.lastError = undefined;
-            cursor.emptyStreak = items.length > 0 ? 0 : streak + 1;
-            total += items.length;
+            cursor.emptyStreak = ingestedNow > 0 ? 0 : streak + 1;
+            metrics.pollSuccess += 1;
+            metrics.lastSuccessAt = now;
+            if (!metrics.lastError) metrics.lastError = null;
+            total += ingestedNow;
           } catch (e) {
             // 失败视同空轮参与退避（不重锤故障对端），since 不动——下轮重拉同一段
+            const msg = e instanceof Error ? e.message : String(e);
             cursor.lastRunAt = now;
-            cursor.lastError = e instanceof Error ? e.message : String(e);
+            cursor.lastError = msg;
             cursor.emptyStreak = streak + 1;
+            metrics.pollFailures += 1;
+            metrics.lastError = msg;
           }
           this.cursors.set(key, cursor);
         }

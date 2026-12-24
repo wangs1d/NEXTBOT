@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../background-scheduler.js";
 /**
  * 闹钟调度服务（服务端兜底路）—— 触发主路在客户端本地（Android 精确闹钟 / iOS 本地通知），
  * 服务端负责：意图落库、跨设备同步（alarm.sync）、到点兜底触发（alarm.trigger）、触发台账。
@@ -143,7 +144,7 @@ const DEFAULT_ACTIVE_WINDOW_MS = 120_000;
 
 export class AlarmClockService {
   readonly store: AlarmStore;
-  private timer: NodeJS.Timeout | null = null;
+  private timer: (() => void) | null = null;
   private readonly wsRegistry: WsConnectionRegistry;
   private readonly synthesizeSpeech: TtsSynthesizeFn | null;
   private readonly composeWakeScript: WakeScriptFn | null;
@@ -390,12 +391,23 @@ export class AlarmClockService {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => this.tick().catch(() => {}), TICK_MS);
+    this.timer = backgroundRuntime.schedule({
+      name: `alarm-clock-tick:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "alarm-clock",
+      criticality: "critical",
+      intervalMs: TICK_MS,
+      firstDelayMs: TICK_MS,
+      skipWhenBusy: false,
+      timeoutMs: 30_000,
+      run: async () => {
+        await this.tick().catch(() => {});
+      },
+    });
     this.log.info(`scheduler started (tick=${TICK_MS / 1000}s)`);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
   }
 

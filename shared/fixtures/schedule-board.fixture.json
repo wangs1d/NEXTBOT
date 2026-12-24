@@ -1,0 +1,279 @@
+{
+  "description": "日程看板字段契约（服务端生成，前后端测试共用）",
+  "input": {
+    "now": "2026-12-19T08:42:00.000Z",
+    "timezone": "Asia/Shanghai",
+    "tasks": [
+      {
+        "taskId": "t1",
+        "sessionId": "test-actor",
+        "title": "晨会同步",
+        "shortTitle": "晨会同步",
+        "description": "",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-19T01:30:00.000Z",
+        "nextRunAt": "2026-12-19T01:30:00.000Z",
+        "status": "completed",
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "updatedAt": "2026-12-01T00:00:00.000Z",
+        "lastRunAt": "2026-12-19T01:30:00.000Z",
+        "occurrences": [
+          "2026-12-19T01:30:00.000Z"
+        ],
+        "firedOccurrences": [
+          "2026-12-19T01:30:00.000Z"
+        ]
+      },
+      {
+        "taskId": "t2",
+        "sessionId": "test-actor",
+        "title": "客户电话会",
+        "shortTitle": "客户电话会",
+        "description": "会议纪要和待办都整理好了",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-19T06:00:00.000Z",
+        "nextRunAt": "2026-12-19T06:00:00.000Z",
+        "status": "completed",
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "updatedAt": "2026-12-01T00:00:00.000Z",
+        "lastRunAt": "2026-12-19T06:00:00.000Z",
+        "occurrences": [
+          "2026-12-19T06:00:00.000Z"
+        ],
+        "firedOccurrences": [
+          "2026-12-19T06:00:00.000Z"
+        ]
+      },
+      {
+        "taskId": "t3",
+        "sessionId": "test-actor",
+        "title": "和小林吃晚饭",
+        "shortTitle": "和小林吃晚饭",
+        "description": "管家已订好 2 人位，18:05 出发刚好",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-19T10:30:00.000Z",
+        "nextRunAt": "2026-12-19T10:30:00.000Z",
+        "status": "active",
+        "location": "一坐一忘 · 云岩区",
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "updatedAt": "2026-12-01T00:00:00.000Z",
+        "occurrences": [
+          "2026-12-19T10:30:00.000Z"
+        ],
+        "firedOccurrences": []
+      },
+      {
+        "taskId": "t4",
+        "sessionId": "test-actor",
+        "title": "英语打卡 30 分钟",
+        "shortTitle": "英语打卡 30 分钟",
+        "description": "",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-19T12:30:00.000Z",
+        "nextRunAt": "2026-12-19T12:30:00.000Z",
+        "status": "active",
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "updatedAt": "2026-12-01T00:00:00.000Z",
+        "occurrences": [
+          "2026-12-19T12:30:00.000Z"
+        ],
+        "firedOccurrences": []
+      },
+      {
+        "taskId": "t9",
+        "sessionId": "test-actor",
+        "title": "平安夜 · 家庭聚餐",
+        "shortTitle": "平安夜 · 家庭聚餐",
+        "description": "订餐厅还没定",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-24T10:00:00.000Z",
+        "nextRunAt": "2026-12-24T10:00:00.000Z",
+        "status": "active",
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "updatedAt": "2026-12-01T00:00:00.000Z",
+        "occurrences": [
+          "2026-12-24T10:00:00.000Z"
+        ],
+        "firedOccurrences": []
+      },
+      {
+        "taskId": "t6",
+        "sessionId": "test-actor",
+        "title": "车险到期续保",
+        "shortTitle": "车险到期续保",
+        "description": "去年 4,200 元",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-21T02:00:00.000Z",
+        "nextRunAt": "2026-12-21T02:00:00.000Z",
+        "status": "active",
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "updatedAt": "2026-12-01T00:00:00.000Z",
+        "occurrences": [
+          "2026-12-21T02:00:00.000Z"
+        ],
+        "firedOccurrences": []
+      }
+    ],
+    "tentativeTasks": [
+      {
+        "taskId": "t5",
+        "sessionId": "test-actor",
+        "title": "周末请爸妈吃饭",
+        "shortTitle": "周末请爸妈吃饭",
+        "description": "来自 12/16 的对话 · 还没定时间",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "status": "active",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-16T02:00:00.000Z",
+        "nextRunAt": null,
+        "timeState": "tentative",
+        "createdAt": "2026-12-16T02:00:00.000Z",
+        "updatedAt": "2026-12-16T02:00:00.000Z"
+      },
+      {
+        "taskId": "t7",
+        "sessionId": "test-actor",
+        "title": "和小林约看展",
+        "shortTitle": "和小林约看展",
+        "description": "来自 12/18 的对话 · 还没定日子",
+        "kind": "reminder",
+        "category": "itinerary",
+        "recurrence": "none",
+        "status": "active",
+        "timezone": "Asia/Shanghai",
+        "runAt": "2026-12-18T02:00:00.000Z",
+        "nextRunAt": null,
+        "timeState": "tentative",
+        "createdAt": "2026-12-18T02:00:00.000Z",
+        "updatedAt": "2026-12-18T02:00:00.000Z"
+      }
+    ],
+    "importantDays": [
+      {
+        "id": "d1",
+        "name": "妈妈",
+        "type": "birthday",
+        "date": "12-24",
+        "daysUntil": 5,
+        "relationship": "母亲",
+        "notes": "礼物还没准备，要不要一起想想？\n上次送她的围巾她很喜欢，这次可以换样别的。"
+      }
+    ]
+  },
+  "board": {
+    "generatedAt": "2026-12-19T08:42:00.000Z",
+    "timezone": "Asia/Shanghai",
+    "today": [
+      {
+        "taskId": "t1",
+        "title": "晨会同步",
+        "at": "2026-12-19T01:30:00.000Z",
+        "completed": true
+      },
+      {
+        "taskId": "t2",
+        "title": "客户电话会",
+        "at": "2026-12-19T06:00:00.000Z",
+        "note": "会议纪要和待办都整理好了",
+        "completed": true
+      },
+      {
+        "taskId": "t3",
+        "title": "和小林吃晚饭",
+        "at": "2026-12-19T10:30:00.000Z",
+        "location": "一坐一忘 · 云岩区",
+        "note": "管家已订好 2 人位，18:05 出发刚好",
+        "completed": false
+      },
+      {
+        "taskId": "t4",
+        "title": "英语打卡 30 分钟",
+        "at": "2026-12-19T12:30:00.000Z",
+        "completed": false
+      }
+    ],
+    "next7": {
+      "total": 2,
+      "items": [
+        {
+          "taskId": "t9",
+          "title": "平安夜 · 家庭聚餐",
+          "at": "2026-12-24T10:00:00.000Z",
+          "note": "订餐厅还没定",
+          "pillLabel": "让它订"
+        },
+        {
+          "taskId": "t6",
+          "title": "车险到期续保",
+          "at": "2026-12-21T02:00:00.000Z",
+          "note": "去年 4,200 元"
+        }
+      ]
+    },
+    "prep": {
+      "taskId": "t3",
+      "title": "和小林吃晚饭",
+      "at": "2026-12-19T10:30:00.000Z",
+      "location": "一坐一忘 · 云岩区",
+      "note": "管家已订好 2 人位，18:05 出发刚好",
+      "departAt": "2026-12-19T10:05:00.000Z",
+      "departMinutes": 25,
+      "urgent": false
+    },
+    "importantDays": [
+      {
+        "id": "d1",
+        "name": "妈妈",
+        "type": "birthday",
+        "date": "12-24",
+        "daysUntil": 5,
+        "relationship": "母亲",
+        "notes": "礼物还没准备，要不要一起想想？\n上次送她的围巾她很喜欢，这次可以换样别的。",
+        "label": "妈妈生日"
+      }
+    ],
+    "pending": {
+      "total": 2,
+      "items": [
+        {
+          "taskId": "t5",
+          "title": "周末请爸妈吃饭",
+          "note": "来自 12/16 的对话 · 还没定时间",
+          "createdAt": "2026-12-16T02:00:00.000Z"
+        },
+        {
+          "taskId": "t7",
+          "title": "和小林约看展",
+          "note": "来自 12/18 的对话 · 还没定日子",
+          "createdAt": "2026-12-18T02:00:00.000Z"
+        }
+      ]
+    },
+    "slotOrder": [
+      "next7",
+      "prep",
+      "mem",
+      "todo"
+    ]
+  }
+}

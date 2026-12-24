@@ -482,7 +482,6 @@ class MobileChatController extends ChangeNotifier {
       order: stamp.order,
     );
     messages.add(m);
-    _settleNameCards();
     notifyListeners();
     return m;
   }
@@ -1489,55 +1488,6 @@ class MobileChatController extends ChangeNotifier {
     }
     if (!swapped) next.add(<String, dynamic>{"type": "card", "card": card});
     return next;
-  }
-
-  /// 取名卡挂载（onboarding.name_choices）：服务端只给候选名与抬头，卡片归属
-  /// 是本轮最后一条回复气泡（messageId 命中）。开场白第二泡还在排队等揭示时
-  /// 卡会先到——先暂存，气泡落屏那一刻再补挂（见 [_attachPendingNameCard]）。
-  void _applyNameChoices(Map<String, dynamic> payload) {
-    final String messageId = (payload["messageId"] ?? "").toString();
-    if (messageId.isEmpty) return;
-    final int idx =
-        messages.indexWhere((ChatMessage m) => m.messageId == messageId);
-    if (idx < 0) {
-      // 泡还没揭示（首启引导依次到达）：暂存，等它落屏再挂。
-      if (_introQueue.any((ChatMessage q) => q.messageId == messageId)) {
-        _pendingNameCards[messageId] = payload;
-      }
-      return;
-    }
-    final List<String> choices =
-        (payload["choices"] as List<dynamic>? ?? const <dynamic>[])
-            .map((Object? e) => (e ?? "").toString().trim())
-            .where((String e) => e.isNotEmpty)
-            .toList(growable: false);
-    if (choices.isEmpty) return;
-    messages[idx] = messages[idx].copyWith(
-      nameChoices: choices,
-      nameCardTitle: (payload["title"] ?? "").toString(),
-    );
-    // 落盘 + 立即刷新：开场白取名卡随主动消息下发时，后续没有 done 帧
-    // 触发重建，不主动 notify 用户要等下一次交互才能看到卡。
-    _persist(messages[idx]);
-    notifyListeners();
-  }
-
-  /// 早到没处挂的取名卡（第二泡还在排队时先到）：气泡落屏那一刻补挂。
-  void _attachPendingNameCard(String messageId) {
-    final Map<String, dynamic>? payload = _pendingNameCards.remove(messageId);
-    if (payload == null) return;
-    _applyNameChoices(payload);
-  }
-
-  /// 用户一开口（点选候选名或自己打字）就收起取名卡：答复已发出，卡不再有效。
-  /// 仍在排队的卡一并丢弃，避免用户说完名字后又冒出一张过期的卡。
-  void _settleNameCards() {
-    _pendingNameCards.clear();
-    for (int i = 0; i < messages.length; i++) {
-      final ChatMessage m = messages[i];
-      if (m.nameChoices == null || m.nameChoices!.isEmpty) continue;
-      messages[i] = m.copyWith(nameChoices: const <String>[]);
-    }
   }
 
   /// 把用户发图的本地图库文件名挂到对应消息（2026-11-22 隐私方案）。
@@ -2925,7 +2875,6 @@ class MobileChatController extends ChangeNotifier {
       payload["forcedSkills"] = forcedSkills;
     }
     messages.add(userMsg);
-    _settleNameCards();
     _persist(userMsg);
     notifyListeners();
 
@@ -3470,10 +3419,6 @@ class MobileChatController extends ChangeNotifier {
         // 这张卡、不追加消息。判据是 messageId 命中——找不到（消息被删/被滚出
         // 窗口）就静默丢弃，绝不新建气泡。
         _applyCardUpdate(payload);
-      case "onboarding.name_choices":
-        // 首启引导·取名卡（2026-11-08）：挂在指定回复气泡下方（先 done 后卡）。
-        _applyNameChoices(payload);
-        notifyListeners();
       case "chat.message_received":
         _handleMessageReceived(payload);
       case "chat.turn_started":
@@ -4571,10 +4516,6 @@ class MobileChatController extends ChangeNotifier {
   bool _introPumping = false;
   DateTime? _lastIntroRevealAt;
 
-  /// 早到没处挂的取名卡：messageId → 卡片载荷。
-  final Map<String, Map<String, dynamic>> _pendingNameCards =
-      <String, Map<String, dynamic>>{};
-
   bool _disposed = false;
 
   /// 开场白正在「输入中」（排队中还有气泡没落屏）：页面据此显示打字气泡。
@@ -4606,8 +4547,6 @@ class MobileChatController extends ChangeNotifier {
         _mainThreadMessages.add(m);
         _persist(m);
         _lastIntroRevealAt = DateTime.now();
-        // 卡可能比泡先到：泡落屏这一刻补挂。
-        _attachPendingNameCard(m.messageId);
         notifyListeners();
       }
     } finally {

@@ -1,0 +1,431 @@
+[
+  {
+    "label": "A-write-explicit",
+    "sid": "sess-alpha",
+    "text": "帮我记到长期记忆：我对芒果过敏，而且挺严重的。",
+    "t0": 1798051881776,
+    "finalText": "记下了，长期记忆里。\n后面推吃的我会自动躲开芒果，连甜品、果茶、沙拉酱这种容易藏芒果的也会帮你盯着。严重的过敏别大意，出门带不吃那个还带药靠谱些。",
+    "events": [
+      {
+        "ms": 15,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 19,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 19,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 37,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 6670,
+        "type": "tool.call",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 6670,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6691,
+        "type": "tool.result",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 6691,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 9145,
+        "type": "first_speech"
+      },
+      {
+        "ms": 9145,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 10350,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 10351,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 10406,
+        "type": "chat.assistant_done",
+        "len": 73
+      }
+    ]
+  },
+  {
+    "label": "A-state-passive",
+    "sid": "sess-alpha",
+    "text": "最近工作压力好大，晚上总睡不好，刚买了瓶褪黑素。",
+    "t0": 1798051901190,
+    "finalText": "凌晨快三点了还醒着跟我说话，你这\"睡不好\"我算是亲眼确认了\n褪黑素不是安眠药，别多吃，小剂量起步就行，睡前半小时吃、吃完就别刷手机了。它能帮你调调节律，但压力导致的睡不着，它只能管一小半。\n真连着几周都这样，去看睡眠科比囤瓶子强。工作上是活堆太多，还是有具体闹心的事？",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 11,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 24121,
+        "type": "tool.call",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 24121,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 24129,
+        "type": "tool.result",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 24129,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 26792,
+        "type": "first_speech"
+      },
+      {
+        "ms": 26792,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 27686,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 27686,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 28320,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 28320,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 28332,
+        "type": "chat.assistant_done",
+        "len": 134
+      }
+    ]
+  },
+  {
+    "label": "B-cross-allergy",
+    "sid": "sess-beta",
+    "text": "我对什么过敏？",
+    "t0": 1798051941522,
+    "finalText": "芒果，还挺严重的，一分钟前你才跟我说完\n考我呢？",
+    "events": [
+      {
+        "ms": 12,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 12,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 12,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 21,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 17257,
+        "type": "first_speech"
+      },
+      {
+        "ms": 17257,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 17296,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 17323,
+        "type": "chat.assistant_done",
+        "len": 24
+      }
+    ]
+  },
+  {
+    "label": "C-cross-passive",
+    "sid": "sess-gamma",
+    "text": "我上次说晚上睡不好，买的助眠东西叫什么来着？",
+    "t0": 1798051961849,
+    "finalText": "褪黑素啊，今晚刚买的这瓶\n又是考我。都凌晨快三点了，赶紧去睡，别搁这儿查户口",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 10,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 4222,
+        "type": "first_speech"
+      },
+      {
+        "ms": 4222,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4364,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4850,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 4862,
+        "type": "chat.assistant_done",
+        "len": 38
+      }
+    ]
+  },
+  {
+    "label": "D-parallel-tools",
+    "sid": "sess-delta",
+    "text": "帮我查一下现在设置了哪些闹钟，顺便记一条备忘：周五前交报销单。",
+    "t0": 1798051969713,
+    "finalText": "备忘记好了：周五前交报销单。\n闹钟倒是干净的——一个都没设。要不要来个起床的？明早几点叫我。",
+    "events": [
+      {
+        "ms": 5,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 6220,
+        "type": "tool.call",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 6220,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6220,
+        "type": "tool.call",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 6220,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6229,
+        "type": "tool.result",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 6229,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6230,
+        "type": "tool.result",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 6230,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 9554,
+        "type": "first_speech"
+      },
+      {
+        "ms": 9554,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 9732,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 9906,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 10029,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 10056,
+        "type": "chat.assistant_done",
+        "len": 46
+      }
+    ]
+  },
+  {
+    "label": "E-code-task",
+    "sid": "sess-epsilon",
+    "text": "写一个 Python 脚本计算斐波那契数列第 25 项，实际运行一下并把准确数字告诉我。",
+    "t0": 1798051982782,
+    "finalText": "",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 9,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 2087,
+        "type": "first_speech"
+      },
+      {
+        "ms": 2092,
+        "type": "chat.assistant_done",
+        "len": 0
+      }
+    ]
+  },
+  {
+    "label": "F-dispatch-web",
+    "sid": "sess-zeta",
+    "text": "帮我查一下 DeepSeek 最新发布的模型版本有哪些核心特性，列 3 点给我。",
+    "t0": 1798051988884,
+    "finalText": "",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 4715,
+        "type": "first_speech"
+      },
+      {
+        "ms": 4720,
+        "type": "chat.assistant_done",
+        "len": 0
+      }
+    ]
+  }
+]

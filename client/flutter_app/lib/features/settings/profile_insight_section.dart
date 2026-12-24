@@ -156,13 +156,6 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
       ].join("\n\n"))), actions: <Widget>[TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("关闭"))]));
   }
 
-  Future<void> _reviewClaim(ProfileUnderstandingItem item, bool confirm) async {
-    final bool ok = await _api.reviewClaim(item.id, confirm: confirm);
-    if (!mounted) return;
-    if (!ok) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("处理失败，请重试")));
-    await _reload();
-  }
-
   Future<void> _factAction(ProfileFactItem item, String action) async {
     if (action == "evidence") { _showEvidence(item.field, item.claim); return; }
     final TextEditingController controller = TextEditingController(text: item.value);
@@ -229,7 +222,7 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
       for (final ProfileSectionData s in data.sections)
         if (s.realLines.isNotEmpty) s,
     ];
-    final bool empty = visibleSections.isEmpty && data.understandings.isEmpty && data.facts.isEmpty && data.pendingClaims.isEmpty;
+    final bool empty = visibleSections.isEmpty && data.understandings.isEmpty && data.facts.isEmpty;
     if (empty) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -289,18 +282,6 @@ class _ProfileInsightSectionState extends State<ProfileInsightSection> {
             ),
           ),
           const SizedBox(height: 10),
-        ],
-        if (data.pendingClaims.isNotEmpty) ...<Widget>[
-          _QuietCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: <Widget>[
-            Text("待核实的认识（不会用于回答）", style: te.labelLarge),
-            for (final item in data.pendingClaims) ListTile(contentPadding: EdgeInsets.zero,
-              title: Text(item.note, style: te.bodySmall), onTap: () => _showEvidence(item.topic, item.claim),
-              subtitle: Text(item.claim.quotes.isEmpty ? "缺少原话依据" : item.claim.quotes.first, maxLines: 2, overflow: TextOverflow.ellipsis),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
-                IconButton(tooltip: "这是真的", onPressed: () => _reviewClaim(item, true), icon: const Icon(Icons.check, size: 18)),
-                IconButton(tooltip: "理解错了", onPressed: () => _reviewClaim(item, false), icon: const Icon(Icons.close, size: 18)),
-              ])),
-          ])), const SizedBox(height: 10),
         ],
         // ── 理解 / 事实（只读，随对话演进） ──
         if (data.understandings.isNotEmpty || data.facts.isNotEmpty)

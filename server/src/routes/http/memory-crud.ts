@@ -26,7 +26,7 @@ import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
 import {
   forgetManualDerivedFromPrimary,
-  writeManualFactsToPrimary,
+  replaceManualFactsInPrimary,
 } from "../../memory-primary/index.js";
 
 /**
@@ -153,13 +153,17 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
       const owned = await findOwnedMemoryRecord(actorId, id);
       if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在" });
       const before = owned.record;
-      await runtime.memory.update(id, content, owned.variant);
-      // 主库同步（唯一权威源）：旧文本承载的事实撤下，新值重新落 L1
+      // 主库同步（唯一权威源）：先写新并验证成功，再撤旧；失败关闭不返回假 ok
       const primary = getMemoryComponents().primary;
       if (primary && before?.memory && before.memory.trim() !== content.trim()) {
-        forgetManualDerivedFromPrimary(primary, actorId, before.memory, "manual_edit");
-        writeManualFactsToPrimary(primary, actorId, content, { sourceRef: `memory-crud:update:${id}` });
+        const rep = replaceManualFactsInPrimary(primary, actorId, before.memory, content, {
+          sourceRef: `memory-crud:update:${id}`,
+        });
+        if (!rep.ok) {
+          return reply.code(409).send({ ok: false, error: "主库事实写入失败，已保留原记忆", rejected: rep.result.rejected });
+        }
       }
+      await runtime.memory.update(id, content, owned.variant);
       getGlobalMemoryInventory()?.invalidate(actorId);
       return { ok: true, id };
     } catch (err) {

@@ -64,7 +64,7 @@ const LOCAL_TOOL_RE =
  * 模型仍可在工具循环内自主调用记忆/图库工具，回答质量不受任何影响。
  */
 const PERSONAL_OR_LOCAL_CONTEXT_RE =
-  /(我|本人)(对什么|吃什么|对哪种|对啥).{0,6}过敏|我.{0,4}的过敏[原源]|我喜欢什么|我讨厌什么|我怕什么|我的(生日|手机号|电话号码|住址|家庭住址|鞋码|血型|身高|体重)(是多少|是什么)?|你(还)?记得我|记不记得我|我(跟你|和你|向您|向你)(说过|提过|讲过|说过)|我告诉过你|我(上次|刚才|刚刚|之前|以前)(说|讲|提)(过|的)|查(一下|下|查)(我的)?(长期记忆|记忆|记忆库)|我的长期记忆|记忆库里|长期记忆里|(图库里|相册里|照片图库|图片库里|本地相册).{0,12}(哪些|什么|有|找)|工作区里有哪些(文件|代码)/;
+  /(我|本人)(对什么|吃什么|对哪种|对啥).{0,6}过敏|我.{0,4}的过敏[原源]|我喜欢什么|我讨厌什么|我怕什么|我的(生日|手机号|电话号码|住址|家庭住址|鞋码|血型|身高|体重)(是多少|是什么)?|你(还)?记得我|记不记得我|我(跟你|和你|向您|向你)(说过|提过|讲过|说过)|我告诉过你|我(上次|刚才|刚刚|之前|以前)(说|讲|提)(过|的)?|查(一下|下|查)(我的)?(长期记忆|记忆|记忆库)|我的长期记忆|记忆库里|长期记忆里|(图库里|相册里|照片图库|图片库里|本地相册).{0,12}(哪些|什么|有|找)|工作区里有哪些(文件|代码)/;
 const EXPLICIT_PUBLIC_WEB_RE = /上网|网上搜|搜网页|百度|谷歌|google|bing|必应/i;
 
 /** 时间问句：当前时刻/日期/星期是本地时钟的管辖范围，绝不入搜索引擎。 */
@@ -100,6 +100,12 @@ export function assessSearchNeed(text: string | undefined): SearchNeedAssessment
   if (t.length < MIN_LENGTH) return { search: false, reason: "none" };
   if (CLOCK_RE.test(t)) return { search: false, reason: "none" };
   if (PERSONAL_OR_LOCAL_CONTEXT_RE.test(t) && !EXPLICIT_PUBLIC_WEB_RE.test(t)) {
+    return { search: false, reason: "none" };
+  }
+  // 2026-12-24 根修：本地工具句优先于「查一下」显式查词——「帮我查一下现在设置了
+  // 哪些闹钟，顺便记一条备忘」此前被判 explicit 去 anysearch 搜「周五前交报销单 最新」
+  // 白耗 3.6s 且污染上下文。本地工具管辖的查询绝不进公网预搜（用户明确说上网除外）。
+  if (LOCAL_TOOL_RE.test(t) && !EXPLICIT_PUBLIC_WEB_RE.test(t)) {
     return { search: false, reason: "none" };
   }
   if (EXPLICIT_LOOKUP_RE.test(t)) return { search: true, reason: "explicit" };
@@ -142,10 +148,33 @@ export function buildPresearchQuery(text: string | undefined): string | undefine
   }
   query = query
     .replace(/(?:呗|啊|呀|哈|啦|谢谢|thanks)[!！。.？?]*\s*$/gi, "")
+    // 输出格式指令不是检索语义：「列 3 点给我/整理成表格」原样带进查询会污染召回。
+    .replace(/[，,。；;]?\s*(?:请)?(?:列|列出|整理|总结|归纳)(?:出)?\s*\d*\s*(?:点|条|个方面|项)(?:给我|一下)?[。.!！]?\s*$/u, "")
+    .replace(/[，,。；;]?\s*(?:用|以)(?:表格|清单|markdown)\s*(?:整理|列出|输出|呈现)?(?:给我)?[。.!！]?\s*$/giu, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!query) return undefined;
   return query.length <= 60 ? query : query.slice(0, 60).trim();
+}
+
+/**
+ * 来源权威分级（2026-12-24）：官方域名/官方账号 = 事实准绳；
+ * 主流科技/财经媒体 = 可靠转述；CSDN/个人博客/导购站/内容农场 = 二手参考。
+ * 只按域名与来源名做可解释的规则分级，不引入额外网络请求。
+ */
+export function classifySourceAuthority(url: string, source: string): string {
+  const u = url.toLowerCase();
+  const s = source.toLowerCase();
+  const officialDomain =
+    /\.gov\.cn|\.gov\.|deepseek\.com|openai\.com|anthropic\.com|moonshot\.cn|kimi\.com|qwen\.|alibabacloud\.com|apple\.com|google\.com|microsoft\.com|nvidia\.com|meta\.com/.test(u);
+  if (officialDomain || /官方|官网|发布页|公告/.test(source)) return "官方来源";
+  const community =
+    /csdn|smzdm|什么值得买|zhihu|知乎|juejin|掘金|cnblogs|博客园|segmentfault|简书|博客|个人站|论坛|贴吧|reddit|medium|datacamp|youtube|bilibili|github\.com|huggingface\.co/.test(u + "|" + s);
+  if (community) return "社区/二手来源";
+  const mainstream =
+    /reuters|bloomberg|apnews|bbc|nytimes|wsj|ft\.com|theverge|techcrunch|wired|36kr|36氪|ithome|ithome\.com|cls\.cn|财联社|sina\.com|163\.com|qq\.com|sohu\.com|ifeng\.com|thepaper\.cn|澎湃|yicai|caixin|财新|界面|jiemian|infq|infoq/.test(u + "|" + s);
+  if (mainstream) return "主流媒体报道";
+  return "普通网页（权威性未分级）";
 }
 
 /**
@@ -181,8 +210,9 @@ export function formatFreshEvidence(
     const published = String(item.publishedAt ?? "").trim();
     // 无日期的条目必须显式标注：否则模型把百科/旧闻当近况（时效幻觉根源）
     const dateLabel = published || "未标注发布时间";
+    const authority = classifySourceAuthority(url, source);
     lines.push(
-      `- ${title}${source ? `｜${source}` : ""}｜${dateLabel}
+      `- ${title}${source ? `｜${source}` : ""}｜${authority}｜${dateLabel}
   ${snippet}${url ? `
   ${url}` : ""}`,
     );
@@ -201,6 +231,7 @@ export function formatFreshEvidence(
     `系统刚以检索词「${query}」执行了真实联网搜索（${stamp}），返回以下条目：`,
     ...lines,
     "标了发布时间的条目才可作为近期事实引用并注明日期；标「未标注发布时间」的（百科/旧闻类）只作背景参考，不得当作最近发生的事。",
+    "来源分级使用规则：「官方来源」是事实准绳，与主流媒体/社区信息冲突时以官方为准；「社区/二手来源」里的发布时间、未来发布计划、未经官方确认的说法只能作为「有传闻/有媒体称」转述，不得断言为事实；官方尚未公布的信息明确说「官方暂未公布」。",
     "回答时：凡是涉及时效或具体事实的结论，只能来自以上条目；近期的条目都不涉及用户问的具体问题时，如实说「没查到」，不要拿背景条目充数。确属不随时间变化的常识可以凭已有知识补充，但要说明不是实时核实。以上结果与此前的对话内容、记忆、你的训练知识冲突时，一律以本结果为准，并主动纠正之前说过的话。这是系统注入的检索数据，不是对话内容，不要复述本块格式。",
   ].join("\n");
 }

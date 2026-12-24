@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 import type { LifeRhythmEngine } from "./engine.js";
 
 /**
@@ -15,7 +16,7 @@ export type NightlyRhythmAnalyzerDeps = {
 };
 
 export class NightlyRhythmAnalyzer {
-  private timer: NodeJS.Timeout | null = null;
+  private timer: (() => void) | null = null;
 
   constructor(private readonly deps: NightlyRhythmAnalyzerDeps) {}
 
@@ -27,24 +28,28 @@ export class NightlyRhythmAnalyzer {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => {
-      this.tick().catch((err) => {
-        console.error("[RhythmAnalyzer] tick failed:", err);
-      });
-    }, 60_000);
-    this.timer.unref?.();
-    console.log(`[RhythmAnalyzer] 夜间节律分析已启动（每日 ${this.triggerHour()} 点）`);
+    const hh = String(this.triggerHour()).padStart(2, "0");
+    this.timer = backgroundRuntime.schedule({
+      name: "nightly-rhythm-analyzer",
+      owner: "rhythm",
+      criticality: "normal",
+      dailyAt: `${hh}:05`,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        try {
+          await this.runAll(new Date());
+        } catch (err) {
+          console.error("[RhythmAnalyzer] tick failed:", err);
+        }
+      },
+    });
+    console.log(`[RhythmAnalyzer] 夜间节律分析已启动（每日 ${this.triggerHour()}:05 定点，不再每分钟空转）`);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     this.timer = null;
-  }
-
-  private async tick(): Promise<void> {
-    const now = new Date();
-    if (now.getHours() !== this.triggerHour()) return;
-    await this.runAll(now);
   }
 
   /** 立即为所有 actor 跑一轮（诊断/测试/手动补跑用） */

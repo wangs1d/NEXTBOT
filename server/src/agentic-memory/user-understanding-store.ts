@@ -28,6 +28,7 @@ import { isUserUnderstandingEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
 import { contentRevision, detachClaimSources, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 import { peekMemorySuppressionStore } from "./memory-suppression.js";
+import { inferFreshnessDomain, relativeAgeLabel, staleRecordHint } from "./time-anchor.js";
 
 /** 理解的性质标注（决定回答时的转述方式） */
 export type UnderstandingKind =
@@ -174,6 +175,17 @@ export class UserUnderstandingStore {
     `);
     const columns = this.db.prepare(`PRAGMA table_info(user_understanding)`).all() as Array<{ name: string }>;
     if (!columns.some((c) => c.name === "metadata_json")) this.db.exec(`ALTER TABLE user_understanding ADD COLUMN metadata_json TEXT`);
+    // 架构修正（2026-12-24）：理解默认直接生效，不再有待用户确认的 pending 状态。
+    // 旧库里残留的 pending 理解直接转正；若同主题已有生效理解，则归档为已被取代。
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `UPDATE user_understanding SET status = 'superseded', superseded_at = ?, superseded_by = 'auto_commit'
+       WHERE status = 'pending' AND EXISTS (
+         SELECT 1 FROM user_understanding a
+         WHERE a.actor_id = user_understanding.actor_id AND a.topic = user_understanding.topic AND a.status = 'active'
+       )`,
+    ).run(now);
+    this.db.prepare(`UPDATE user_understanding SET status = 'active' WHERE status = 'pending'`).run();
   }
 
   close(): void {
@@ -197,7 +209,8 @@ export class UserUnderstandingStore {
     const kind = normalizeUnderstandingKind(input.kind);
 
     const now = new Date().toISOString();
-    const status = input.metadata?.verification === "needs_review" ? "pending" : "active";
+    // 默认自动记下：即使带 needs_review 标记也直接生效，用户之后可纠正或忘记。
+    const status = "active";
     const run = this.db.transaction((): ApplyUnderstandingResult => {
       const actives = this.db
         .prepare(
@@ -282,30 +295,9 @@ export class UserUnderstandingStore {
     return rows.map(toNote);
   }
 
-  /**
-   * 问句直接寻址：userText 含某理解的话题词（"我老婆是谁"→topic「老婆」）时
-   * 返回对应当前理解，供注入块标记"本轮提问相关，基于此回答"。
-   */
-  getPendingUnderstandings(actorId: string): UnderstandingNote[] {
-    return (this.db.prepare(`SELECT * FROM user_understanding WHERE actor_id = ? AND status = 'pending'
-      ORDER BY last_confirmed_at DESC LIMIT 100`).all(actorId) as UnderstandingRow[]).map(toNote);
-  }
-
   getRevision(actorId: string): string {
     return contentRevision(this.db.prepare(`SELECT id, status, note, kind, metadata_json FROM user_understanding
       WHERE actor_id = ? ORDER BY id`).all(actorId));
-  }
-
-  /** The authenticated user confirms/rejects an exact reviewed statement, not an LLM guess. */
-  reviewPending(actorId: string, id: string, action: "confirm" | "reject", metadata: ClaimMetadata): boolean {
-    return this.db.transaction(() => {
-      const row = this.db.prepare(`SELECT * FROM user_understanding WHERE actor_id = ? AND id = ? AND status = 'pending'`).get(actorId, id) as UnderstandingRow | undefined;
-      if (!row) return false;
-      if (action === "confirm") this.applyUnderstanding({ actorId, topic: row.topic, note: row.note, kind: normalizeUnderstandingKind(row.kind), confidence: 1,
-        metadata: { ...metadata, scope: readClaimMetadata(row.metadata_json).scope }, sourceRef: "profile-manage:review" });
-      this.db.prepare(`UPDATE user_understanding SET status = 'reviewed', superseded_at = ?, superseded_by = ? WHERE id = ?`).run(new Date().toISOString(), action, id);
-      return true;
-    })();
   }
 
   matchTopicsInText(actorId: string, text: string): UnderstandingNote[] {
@@ -389,7 +381,12 @@ export class UserUnderstandingStore {
         history
           ? `\n  理解演变：此前理解「${history.note}」（${history.lastConfirmedAt.slice(5, 10).replace("-", "/")}）`
           : "";
-      return `- 关于「${n.topic}」：${n.note}（${confirmedAt} 确认）${grounded}${historyLine}`;
+      const staleText = staleRecordHint(n.lastConfirmedAt, Date.now(), {
+        domain: inferFreshnessDomain(`${n.topic}：${n.note}`),
+        seenCount: Math.max(1, n.metadata?.evidence?.length ?? 1),
+        firstSeenAt: n.createdAt,
+      });
+      return `- 关于「${n.topic}」：${n.note}（${confirmedAt} 确认，${relativeAgeLabel(n.lastConfirmedAt)}）${staleText ? `〔${staleText}〕` : ""}${grounded}${historyLine}`;
     });
     return [
       // 块头禁用「我」开头（人称视角根因修复 2026-10-11）：同 prompt 里
@@ -407,7 +404,7 @@ export class UserUnderstandingStore {
   }
 
   /**
-   * Memory Center 精确遗忘：按稳定 id 下线单条理解（含 pending），
+   * Memory Center 精确遗忘：按稳定 id 下线单条当前理解，
    * 历史行保留可追溯（status=superseded, superseded_by='forget'）。
    */
   forgetById(actorId: string, id: string): boolean {
@@ -417,7 +414,7 @@ export class UserUnderstandingStore {
       .prepare(
         `UPDATE user_understanding
          SET status = 'superseded', superseded_at = ?, superseded_by = 'forget'
-         WHERE actor_id = ? AND id = ? AND status IN ('active','pending')`,
+         WHERE actor_id = ? AND id = ? AND status = 'active'`,
       )
       .run(new Date().toISOString(), actorId, targetId);
     return result.changes > 0;
@@ -429,7 +426,7 @@ export class UserUnderstandingStore {
     const kw = keyword?.trim().toLowerCase();
     if (!actor || !kw) return 0;
     const rows = this.db.prepare(
-      `SELECT id, topic, note FROM user_understanding WHERE actor_id = ? AND status IN ('active','pending')`,
+      `SELECT id, topic, note FROM user_understanding WHERE actor_id = ? AND status = 'active'`,
     ).all(actor) as Array<{ id: string; topic: string; note: string }>;
     const ids = rows.filter((r) => `${r.topic} ${r.note}`.toLowerCase().includes(kw)).map((r) => r.id);
     if (ids.length === 0) return 0;
@@ -522,17 +519,12 @@ export class UserUnderstandingStore {
   }
 
   /**
-   * 状态计数（监控口径）。
-   *
-   * 2026-12-01 修正：原实现把 `superseded` 算成 `total - active`，于是 `pending`
-   * （待用户确认）与 `reviewed`（已人工审阅）都被计成「已被新理解取代」——两个完全
-   * 相反的语义。用它判断「理解是不是在反复改写」会得到虚高的结论。改为按状态分别
-   * 计数，并额外给出 pending，供「待确认积压」观测。
+   * 状态计数（监控口径）：按 active / reviewed（旧数据保留）/ superseded 分别计数。
+   * 默认自动记下后不再产生 pending 状态（旧库遗留行在构造时已迁移为 active）。
    */
   stats(): {
     total: number;
     active: number;
-    pending: number;
     reviewed: number;
     superseded: number;
   } {
@@ -540,7 +532,6 @@ export class UserUnderstandingStore {
       .prepare(
         `SELECT COUNT(*) AS total,
                 SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
                 SUM(CASE WHEN status = 'reviewed' THEN 1 ELSE 0 END) AS reviewed,
                 SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded
          FROM user_understanding`,
@@ -548,14 +539,12 @@ export class UserUnderstandingStore {
       .get() as {
       total: number;
       active: number | null;
-      pending: number | null;
       reviewed: number | null;
       superseded: number | null;
     };
     return {
       total: row.total,
       active: row.active ?? 0,
-      pending: row.pending ?? 0,
       reviewed: row.reviewed ?? 0,
       superseded: row.superseded ?? 0,
     };

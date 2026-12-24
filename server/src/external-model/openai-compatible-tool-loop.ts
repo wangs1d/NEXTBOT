@@ -126,6 +126,11 @@ import {
   type PrefixCacheRequest,
 } from "./prefix-cache.js";
 import {
+  TurnCreationDedupeLedger,
+  creationSemanticKey,
+  isSuccessfulCreationResult,
+} from "./turn-creation-dedupe.js";
+import {
   fingerprintRequestHead,
   reportPrefixWatchOutcome,
 } from "./prefix-watchdog.js";
@@ -1455,10 +1460,10 @@ function assistantToolCallNames(m: ChatCompletionMessageParam): string {
 
 /**
  * replan 历史瘦身：把「早于当前波次」的已完成工具链（assistant tool_calls + 其 tool
- * 回复）折叠为确定性摘要 user 消息，仅保留最近一个波次的完整链。replan 规划只需
- * 「上一步拿到了什么」，不必重发全部细节。折叠是确定性截断（保留工具名 + 结果要点），
- * 不经过 LLM，杜绝幻觉；折叠预算由调用方传入（replan 默认 160，需要跨波取数的
- * 场景可放宽）。
+ * 回复）折叠为确定性摘要 user 消息，**保留最近 2 个波次的完整链**（2026-12-24 起）。
+ * replan 规划只需「上一步拿到了什么」，不必重发全部细节。折叠是确定性截断（保留
+ * 工具名 + 结果要点），不经过 LLM，杜绝幻觉；折叠预算由调用方传入（replan 默认 160，
+ * 需要跨波取数的场景可放宽）。
  *
  * B2 前缀稳定（2026-09-08）：每条旧链各自折叠为**独立的一条消息**（而非合并成一条
  * 每次重写的汇总）。折叠文本只依赖本链内容 → 一旦生成即逐字节冻结，后续波次
@@ -1475,13 +1480,17 @@ export function foldOldWaveToolChains(
   digestChars: number = REPLAN_FOLD_DIGEST_CHARS,
   obsIdForToolCall?: (toolCallId: string) => string | undefined,
 ): ChatCompletionMessageParam[] {
-  // 定位所有工具链起点；最后一个链 = 当前波次（必须原样保留）
+  // 定位所有工具链起点；**最近 2 条链原样保留**（2026-12-24 第四轮）：
+  // 旧实现只保留最后一条，第 3 波起会把「上一波刚执行完、刚写进前缀缓存的
+  // assistant(tool_calls)+tool」折叠成 user 摘要——分叉点每波后移一位，同轮缓存
+  // 反复打穿（prefix-dbg.log 实测 diffAt 随波次 6→7→8→… 漂移）。保留最近 2 条后，
+  // 上一波进入第 N 波时仍是完整原文，第 N 波只在更早的折叠区**追加**新折叠消息。
   const chainStarts: number[] = [];
   for (let i = 0; i < msgs.length; i++) {
     if (isAssistantWithToolCalls(msgs[i])) chainStarts.push(i);
   }
   if (chainStarts.length <= 1) return msgs;
-  const keepFrom = chainStarts[chainStarts.length - 1];
+  const keepFrom = chainStarts[Math.max(0, chainStarts.length - 2)];
 
   const out: ChatCompletionMessageParam[] = [];
   let i = 0;
@@ -1500,7 +1509,7 @@ export function foldOldWaveToolChains(
       j += 1;
     }
     if (i >= keepFrom) {
-      // 当前波次链：原样保留
+      // 最近 2 条链（当前波 + 上一波）：原样保留，保证上一波缓存不被本波打穿
       out.push(...chain);
     } else {
       // 旧波次链：折叠为独立、内容冻结的确定性摘要（URL 安全截断，防止规划拿半截 URL 脑补）
@@ -1596,6 +1605,15 @@ function briefToolOutcome(result: unknown, ok: boolean): string {
  */
 const EMPTY_FINALIZE_INSTRUCTION =
   "工具已经执行完毕，结果就在上面的对话里。请直接回答用户的问题：给出结论和关键数据，不要再调用工具。";
+
+/**
+ * 真子专家终态收尾指令（2026-12-24 第四轮）：子专家已完成多步执行并返回结构化
+ * 结论（终态信封），主 Agent 只需把结论转成给用户的自然回复，不再调用任何工具。
+ * 该波请求已撤下工具 schema（模型无法续调），正常路径零额外调用——它替代的是
+ * 原本带全量 schema 的收尾 replan 波，而不是新增一次 LLM 调用。
+ */
+const SPECIALIST_FINALIZE_INSTRUCTION =
+  "上面的专家结论已经是最终结果。请直接基于它回答用户的问题，保留关键结论与数据，不要再调用任何工具。";
 
 function buildToolSufficiencyHint(toolName: string, content: string | undefined): string {
   if (!content || content.length < 8) return "";
@@ -2068,6 +2086,9 @@ export async function streamCompletionWithTools(
   // 值为共享 Promise：同一波内并发出现的相同调用 await 同一个执行（含确定性重试），
   // 消除并行重复执行；失败结果落定后立即摘除，后续 replan 波次仍可重新执行。
   const turnDedupeCache = new Map<string, Promise<ToolExecOutcome>>();
+  // 同轮创建类写操作语义去重账本（2026-12-24）：拦截「微调文案反复建同一日程/备忘」，
+  // 幂等回放第一次成功结果，而不是让模型把同一事项落库 7 次。
+  const creationDedupe = new TurnCreationDedupeLedger();
   // 请求卡（2026-09-19，MCP-Zero 式意图检索）：模型正文输出 <tool_request> 后
   // 由检索层从延迟目录转正工具，每轮最多一次。
   let requestCardUsed = false;
@@ -2167,7 +2188,17 @@ export async function streamCompletionWithTools(
   let lastWaveSignature = "";
   let noProgressStreak = 0;
   // 空收尾补偿（任务完成性兜底）：整轮只补一次，补完仍空则如实收尾。
+  // 收尾波「能力撤下」通用机制（2026-12-24 第四轮扩展）：
+  // - emptyFinalizeUsed：空收尾补偿波（失败路径，最多一次）；
+  // - specialistFinalizeUsed：真子专家终态回执收尾波——本波全部是「真子专家 LLM
+  //   大脑产出的终态结论」时，下一波自动撤下工具 schema，主 Agent 只做无工具的
+  //   自然语言成稿（省掉携带全量工具 schema 的重型 replan，schema 不再参与请求
+  //   序列化 → 前缀缓存也不再为 25+ 工具描述付费）。这是与具体工具无关的能力层
+  //   开关：任何满足条件的波次都走同一条收尾路径，失败/非终态回执不触发。
   let emptyFinalizeUsed = false;
+  let specialistFinalizeUsed = false;
+  // 本波新增回执在 allToolExecResults 里的起点（波次边界判定用）。
+  let waveExecStart = 0;
 
   // ── 确定性媒体预执行（2026-10-10 根治「搜图轮时有时无」）──
   // 执行器：单次超时竞速（与主路径同源的超时预算与 abort 语义），轮级去重
@@ -2405,6 +2436,7 @@ export async function streamCompletionWithTools(
     let headFps: ReturnType<typeof fingerprintRequestHead> | null = null;
     let reportedFps: ReturnType<typeof fingerprintRequestHead> | null = null;
     while (true) {
+      waveExecStart = allToolExecResults.length;
       // ① replan 历史瘦身：wave>0 时把早于当前波次的旧工具链折叠为确定性摘要
       //（仅保留最近波次完整链），replan 规划不必重发旧波次全部细节。
       // ObservationPack：折叠行尾追加 obs_recall 句柄标注，旧波细节可按句柄读回。
@@ -2529,8 +2561,8 @@ export async function streamCompletionWithTools(
       try {
       // 请求层恒为 auto（2026-10-22 定稿，唯一发射点）：所有轮次、所有波次一律
       // 交给模型自决，服务端不因任何措辞预判收紧请求约束。
-      // 空收尾补偿波（仅失败路径出现一次）不带工具：模型只能拿已有结果作答。
-      const allowTools = !emptyFinalizeUsed;
+      // 收尾波（空收尾补偿 / 真专家终态收尾）不带工具：模型只能拿已有结果作答。
+      const allowTools = !emptyFinalizeUsed && !specialistFinalizeUsed;
       const request = {
         model,
         messages: requestMessages,
@@ -2579,7 +2611,7 @@ export async function streamCompletionWithTools(
             `--- tail ---\n${JSON.stringify(tail).slice(0, 12000)}`,
           );
         }
-        const toolsChars = JSON.stringify(stableApiTools ?? []).length;
+        const toolsChars = allowTools ? JSON.stringify(stableApiTools ?? []).length : 0;
         auditInputChars = JSON.stringify(requestMessages).length + toolsChars;
         // 分段：只统计文本部分（与审计口径一致——多模态 base64 无法按字符折算）
         const textCharsOf = (content: unknown): number => {
@@ -2603,7 +2635,7 @@ export async function streamCompletionWithTools(
           system: textCharsOf((requestMessages[0] as { content?: unknown } | undefined)?.content),
           history: historyChars,
           tools: toolsChars,
-          toolCount: stableApiTools.length,
+          toolCount: allowTools ? stableApiTools.length : 0,
         };
         break;
       } catch (e) {
@@ -3192,7 +3224,12 @@ export async function streamCompletionWithTools(
               .sort()
               .map((k) => `${k}=${JSON.stringify(args[k] ?? null)}`)
               .join(",");
-            return `${w.registryToolName}(${normalized})`;
+            // 2026-12-24 语义签名：创建类工具按「归一化目标文本」出签，忽略文案/
+            // 日期时间微调，防止改几个字就绕过无进展闸连建多条重复日程。
+            const semantic = creationSemanticKey(w.registryToolName, args);
+            return semantic
+              ? `${w.registryToolName}(creation:${semantic})`
+              : `${w.registryToolName}(${normalized})`;
           })
           .sort()
           .join("\u0001")
@@ -3439,6 +3476,33 @@ export async function streamCompletionWithTools(
           } as const;
         }
 
+        // 创建类写操作同轮语义去重（在执行真正落库之前拦截）：
+        // 语义目标（归一化标题/文本，忽略日期时间与标点微调）相同且本轮已成功创建过的，
+        // 直接回放第一次成功结果（带 duplicateOfPreviousCall 标记），不重复执行。
+        const creationKey = creationSemanticKey(targetToolName, targetArgs);
+        if (creationKey) {
+          const duplicated = creationDedupe.lookup(creationKey);
+          if (duplicated) {
+            console.warn(
+              `[openai-tool-loop] 同轮重复创建拦截：${targetToolName} 语义目标已创建过，幂等回放首次结果（不重复落库）`,
+            );
+            const compacted = await compactToolOutputForLlm({
+              toolName: targetToolName,
+              ok: true,
+              result: duplicated,
+              preferredMaxChars: 600,
+            });
+            return {
+              exec: { ok: true, result: duplicated },
+              compacted,
+              injectFrames: undefined,
+              resultForWire: duplicated,
+              wireToolName: targetToolName,
+              obsHint: "",
+            } as const;
+          }
+        }
+
         const TOOL_TIMEOUT_MS = resolveToolExecutionTimeoutMs(targetToolName);
         // 供可见面容量治理：本轮真正调用过的工具不参与淘汰。
         calledThisTurn.add(targetToolName);
@@ -3654,6 +3718,9 @@ export async function streamCompletionWithTools(
           delete resultForWire[TOOL_RESULT_VISION_INJECT_KEY];
         } else {
           resultForWire = exec.result;
+        }
+        if (creationKey && exec.ok && isSuccessfulCreationResult(resultForWire)) {
+          creationDedupe.recordSuccess(creationKey, resultForWire);
         }
         // 自动检测工具结果中的图片(imageBase64)。
         // 视觉模型 → 转成多模态 image_url 注入;非视觉模型 → 注明图片未解析（PaddleOCR 已移除）。
@@ -3914,6 +3981,31 @@ export async function streamCompletionWithTools(
       assistantText: fullText,
       toolResults,
     });
+
+    // ── 真子专家终态收尾（2026-12-24 第四轮，通用能力撤下）──
+    // 本波全部回执都是「真子专家 LLM 大脑产出的终态结论」（envelope.llmCalls>0，
+    // 由 tryDelegated 透传）时：子专家已完成多步执行并整理出结构化结论，主 Agent
+    // 不需要再带着全量工具 schema 做重型 replan。下一波撤下工具 schema，只留结论
+    // 让模型自然成稿——这是与具体工具无关的能力层收尾机制，失败/非终态不触发。
+    if (!specialistFinalizeUsed && !emptyFinalizeUsed) {
+      const waveResults = allToolExecResults.slice(waveExecStart);
+      const allSpecialistFinal =
+        waveResults.length > 0 &&
+        waveResults.every((r) => {
+          if (!r.ok) return false;
+          const d = (r.result as { delegation?: Record<string, unknown> }).delegation;
+          if (!d || typeof d.specialistLlmCalls !== "number" || d.specialistLlmCalls <= 0) return false;
+          return d.status === "completed" || d.status === "partial";
+        });
+      if (allSpecialistFinal) {
+        specialistFinalizeUsed = true;
+        messages.push({ role: "user", content: SPECIALIST_FINALIZE_INSTRUCTION });
+        console.info(
+          `[plan-execute] wave=${wave} 真子专家终态回执 ${waveResults.length} 条 → 收尾波撤下工具 schema（省 ${JSON.stringify(stableApiTools ?? []).length} 字符 schema 重发）`,
+        );
+        continue;
+      }
+    }
 
     // ── 终态回执短路（2026-12-19 工程调优）──
     // 回执声明 terminal=true = 「这份回执本身就是给用户的最终交付物」（典型：

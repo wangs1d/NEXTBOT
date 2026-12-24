@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 // ConsumptionLedgerListener —— 消费管家闭环（Task 16 场景B）
 //
 // 链路：工具执行成功 → HookBus "tool.executed" 事件 → 本监听器：
@@ -205,7 +206,7 @@ export class ConsumptionLedgerListener {
   /** 已提醒的异常消费（actorId|date|amount|category），防重复打扰 */
   private readonly alertedAnomalyKeys = new Set<string>();
   /** 每日扫描调度 */
-  private scanTimer: ReturnType<typeof setInterval> | null = null;
+  private scanTimer: (() => void) | null = null;
   private lastScanDay = "";
   private started = false;
   private unsubscribe?: () => void;
@@ -228,20 +229,28 @@ export class ConsumptionLedgerListener {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.scanTimer = setInterval(() => {
-      try {
-        void this.tickScan();
-      } catch (err) {
-        console.log(`[ConsumptionLedger] 扫描 tick 失败（忽略）: ${err}`);
-      }
-    }, 60 * 60 * 1000);
-    if (typeof this.scanTimer.unref === "function") this.scanTimer.unref();
+    this.scanTimer = backgroundRuntime.schedule({
+      name: "consumption-ledger-scan",
+      owner: "finance",
+      criticality: "normal",
+      intervalMs: 60 * 60 * 1000,
+      firstDelayMs: 60 * 60 * 1000,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        try {
+          await this.tickScan();
+        } catch (err) {
+          console.log(`[ConsumptionLedger] 扫描 tick 失败（忽略）: ${err}`);
+        }
+      },
+    });
     console.log("[ConsumptionLedger] 消费管家监听已启动（自动入账 + 预算扫描 + 月报）");
   }
 
   stop(): void {
     if (this.scanTimer) {
-      clearInterval(this.scanTimer);
+      this.scanTimer();
       this.scanTimer = null;
     }
     this.started = false;

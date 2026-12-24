@@ -35,27 +35,31 @@ Future<void> _loadFonts() async {
 }
 
 class _MockScheduleHttp extends http.BaseClient {
-  _MockScheduleHttp(this.tasks);
+  _MockScheduleHttp(this.board, {this.tasks = const <Map<String, dynamic>>[]});
+  final Map<String, dynamic> board;
   final List<Map<String, dynamic>> tasks;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    if (request.url.path.endsWith("/schedule/tasks")) {
+    Map<String, dynamic>? payload;
+    if (request.url.path.endsWith("/schedule/board")) {
+      payload = <String, dynamic>{"ok": true, "board": board};
+    } else if (request.url.path.endsWith("/schedule/tasks")) {
+      payload = <String, dynamic>{"ok": true, "tasks": tasks};
+    }
+    if (payload == null) {
       return http.StreamedResponse(
-        Stream<List<int>>.value(utf8.encode(jsonEncode(<String, dynamic>{
-          "ok": true,
-          "tasks": tasks,
-        }))),
-        200,
-        headers: const <String, String>{
-          "content-type": "application/json; charset=utf-8",
-        },
+        Stream<List<int>>.value(utf8.encode("not found")),
+        404,
         request: request,
       );
     }
     return http.StreamedResponse(
-      Stream<List<int>>.value(utf8.encode("not found")),
-      404,
+      Stream<List<int>>.value(utf8.encode(jsonEncode(payload))),
+      200,
+      headers: const <String, String>{
+        "content-type": "application/json; charset=utf-8",
+      },
       request: request,
     );
   }
@@ -114,6 +118,92 @@ List<Map<String, dynamic>> _sampleTasks() {
   ];
 }
 
+/// 服务端看板样例（2026-12-24 起首页读 `/schedule/board`）。
+Map<String, dynamic> _sampleBoard() {
+  DateTime at(int day, int hour, int minute) =>
+      DateTime(2026, 12, day, hour, minute);
+  Map<String, dynamic> row(String id, String title, DateTime t,
+          {bool done = false, String? loc, String? note}) =>
+      <String, dynamic>{
+        "taskId": id,
+        "title": title,
+        "at": _iso(t),
+        "completed": done,
+        if (loc != null) "location": loc,
+        if (note != null) "note": note,
+      };
+  Map<String, dynamic> item(String id, String title, DateTime t,
+          {String? loc, String? note, String? pill}) =>
+      <String, dynamic>{
+        "taskId": id,
+        "title": title,
+        "at": _iso(t),
+        if (loc != null) "location": loc,
+        if (note != null) "note": note,
+        if (pill != null) "pillLabel": pill,
+      };
+  return <String, dynamic>{
+    "generatedAt": _iso(at(19, 16, 42)),
+    "timezone": "Asia/Shanghai",
+    "today": <Map<String, dynamic>>[
+      row("t1", "晨会同步", at(19, 9, 30), done: true),
+      row("t2", "客户电话会", at(19, 14, 0),
+          done: true, note: "会议纪要和待办都整理好了"),
+      row("t3", "和小林吃晚饭", at(19, 18, 30),
+          loc: "一坐一忘 · 云岩区", note: "管家已订好 2 人位，18:05 出发刚好"),
+      row("t4", "英语打卡 30 分钟", at(19, 20, 30)),
+    ],
+    "next7": <String, dynamic>{
+      "total": 2,
+      "items": <Map<String, dynamic>>[
+        item("t9", "平安夜 · 家庭聚餐", at(24, 18, 0),
+            note: "订餐厅还没定", pill: "让它订"),
+        item("t6", "车险到期续保", at(21, 10, 0), note: "去年 4,200 元"),
+      ],
+    },
+    "prep": <String, dynamic>{
+      "taskId": "t3",
+      "title": "和小林吃晚饭",
+      "at": _iso(at(19, 18, 30)),
+      "location": "一坐一忘 · 云岩区",
+      "note": "管家已订好 2 人位，18:05 出发刚好",
+      "departAt": _iso(at(19, 18, 5)),
+      "departMinutes": 25,
+      "urgent": false,
+    },
+    "importantDays": <Map<String, dynamic>>[
+      <String, dynamic>{
+        "id": "d1",
+        "name": "妈妈",
+        "type": "birthday",
+        "date": "12-24",
+        "daysUntil": 5,
+        "relationship": "母亲",
+        "notes": "礼物还没准备，要不要一起想想？\n上次送她的围巾她很喜欢，这次可以换样别的。",
+        "label": "妈妈生日",
+      },
+    ],
+    "pending": <String, dynamic>{
+      "total": 2,
+      "items": <Map<String, dynamic>>[
+        <String, dynamic>{
+          "taskId": "t5",
+          "title": "周末请爸妈吃饭",
+          "note": "来自 12/16 的对话 · 还没定时间",
+          "createdAt": _iso(at(16, 10, 0)),
+        },
+        <String, dynamic>{
+          "taskId": "t7",
+          "title": "和小林约看展",
+          "note": "来自 12/18 的对话 · 还没定日子",
+          "createdAt": _iso(at(18, 10, 0)),
+        },
+      ],
+    },
+    "slotOrder": <String>["next7", "prep", "mem", "todo"],
+  };
+}
+
 Future<void> _shoot(
   WidgetTester tester, {
   required bool dark,
@@ -121,6 +211,7 @@ Future<void> _shoot(
   required String state,
   String? tapText,
   List<Map<String, dynamic>>? tasksOverride,
+  Map<String, dynamic>? boardOverride,
 }) async {
   AgentNameStore.instance.name.value = "king";
   tester.view.physicalSize = const Size(1170, 2532);
@@ -129,6 +220,7 @@ Future<void> _shoot(
   addTearDown(tester.view.reset);
 
   final List<Map<String, dynamic>> tasks = tasksOverride ?? _sampleTasks();
+  final Map<String, dynamic> board = boardOverride ?? _sampleBoard();
   await tester.pumpWidget(MaterialApp(
     debugShowCheckedModeBanner: false,
     theme: ThemeData(
@@ -150,7 +242,7 @@ Future<void> _shoot(
             child: MobileSchedulePage(
               scheduleApi: ScheduleApiClient(
                 baseUrl: "http://localhost:3000",
-                client: _MockScheduleHttp(tasks),
+                client: _MockScheduleHttp(board, tasks: tasks),
               ),
               sessionId: "preview-actor",
               agentName: "king",
@@ -228,10 +320,35 @@ void main() {
         _task("m4", "健身私教课", at(25, 19, 0), description: "提前 10 分钟到店"),
         _task("m5", "交电费", at(26, 12, 0)),
       ]);
+    Map<String, dynamic> item(String id, String title, DateTime t,
+            {String? loc, String? note, String? pill}) =>
+        <String, dynamic>{
+          "taskId": id,
+          "title": title,
+          "at": _iso(t),
+          if (loc != null) "location": loc,
+          if (note != null) "note": note,
+          if (pill != null) "pillLabel": pill,
+        };
+    final Map<String, dynamic> board = _sampleBoard();
+    board["next7"] = <String, dynamic>{
+      "total": 7,
+      "items": <Map<String, dynamic>>[
+        item("t9", "平安夜 · 家庭聚餐", at(24, 18, 0),
+            note: "订餐厅还没定", pill: "让它订"),
+        item("m1", "牙医复诊", at(20, 10, 30), loc: "市口腔医院 · 云岩区"),
+        item("t6", "车险到期续保", at(21, 10, 0), note: "去年 4,200 元"),
+        item("m2", "部门例会", at(22, 10, 0)),
+        item("m3", "取干洗衣服", at(23, 18, 0), note: "顺路带回来"),
+        item("m4", "健身私教课", at(25, 19, 0), note: "提前 10 分钟到店"),
+        item("m5", "交电费", at(26, 12, 0)),
+      ],
+    };
     await _shoot(tester,
         dark: true,
         now: DateTime(2026, 12, 19, 16, 42),
         state: "many7",
-        tasksOverride: many);
+        tasksOverride: many,
+        boardOverride: board);
   });
 }

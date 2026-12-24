@@ -438,8 +438,8 @@
     },
     {
       "file": "agentic-memory/user-understanding-store.ts",
-      "hash": "6e65975b123a1239",
-      "sql": "UPDATE user_understanding SET status = 'reviewed', superseded_at = ?, superseded_by = ? WHERE id = ?"
+      "hash": "0fa8a299008ae7b3",
+      "sql": "SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'reviewed' THEN 1 ELSE 0 END) AS reviewed, SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded FROM user_understanding"
     },
     {
       "file": "agentic-memory/user-understanding-store.ts",
@@ -458,8 +458,8 @@
     },
     {
       "file": "agentic-memory/user-understanding-store.ts",
-      "hash": "d8af07bed2258a45",
-      "sql": "SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN status = 'reviewed' THEN 1 ELSE 0 END) AS reviewed, SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded FROM user_und"
+      "hash": "cb87ba4c90144ab8",
+      "sql": "UPDATE user_understanding SET status = 'active' WHERE status = 'pending'"
     },
     {
       "file": "agentic-memory/user-understanding-store.ts",
@@ -485,11 +485,6 @@
       "file": "memory-primary/store.ts",
       "hash": "257d55a2d32ed1b0",
       "sql": "DELETE FROM memory_vectors WHERE owner_kind = ? AND owner_id = ? AND model = ?"
-    },
-    {
-      "file": "memory-primary/store.ts",
-      "hash": "44569a5c18645cc8",
-      "sql": "DELETE FROM memory_source_events WHERE expires_at IS NOT NULL AND expires_at <= ?"
     },
     {
       "file": "memory-primary/store.ts",
@@ -530,6 +525,11 @@
       "file": "memory-primary/store.ts",
       "hash": "c022637ffdeee4af",
       "sql": "UPDATE memory_vector_outbox SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ? WHERE owner_kind = ? AND owner_id = ?"
+    },
+    {
+      "file": "memory-primary/store.ts",
+      "hash": "c7a209858f292cc9",
+      "sql": "UPDATE memory_procedures SET ${cols.map(([k]) =>"
     },
     {
       "file": "memory-primary/store.ts",
@@ -830,26 +830,6 @@
       "file": "services/location-history-service.ts",
       "hash": "c6bcfc586a947433",
       "sql": "UPDATE location_samples SET label = COALESCE(?, label), city = COALESCE(NULLIF(city, ''), ?), district = COALESCE(NULLIF(district, ''), ?), region = COALESCE(NULLIF(region, ''), ?), country = COALESCE(NULLIF(country, ''), ?), timezone = COALESCE(NULLIF(timezone, ''), ?) WHERE id = ?"
-    },
-    {
-      "file": "services/memory-write-service.ts",
-      "hash": "152d8f0397437e6d",
-      "sql": "SELECT idempotency_key, candidate_id FROM memory_write_candidates"
-    },
-    {
-      "file": "services/memory-write-service.ts",
-      "hash": "36340032bcb0e9ca",
-      "sql": "UPDATE memory_write_candidates SET state=?, reason=?, claim_id=COALESCE(?, claim_id), updated_at=? WHERE candidate_id=?"
-    },
-    {
-      "file": "services/memory-write-service.ts",
-      "hash": "4cbc51728610a6ab",
-      "sql": "SELECT COUNT(*) AS count FROM memory_write_candidates WHERE state IN ('candidate','pending_review','pending_confirmation')"
-    },
-    {
-      "file": "services/memory-write-service.ts",
-      "hash": "f81efff67e25b6ca",
-      "sql": "SELECT * FROM memory_write_candidates WHERE state='candidate' ORDER BY updated_at, rowid"
     },
     {
       "file": "services/message-hub-sqlite-store.ts",

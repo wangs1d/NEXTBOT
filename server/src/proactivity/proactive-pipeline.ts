@@ -5,6 +5,7 @@
 // legacy 出站路径（ProactiveOutboundMessageService）已收敛为提案源（2026-09-05），
 // hub 快路径（对话/问候/兴趣等 social 层）仍走 LifeSignalHub→ProactionCortex 直发
 // （分段拟人节奏），投递层已统一到 DeliveryService。
+import { backgroundRuntime } from "../services/background-scheduler.js";
 import { arbitrate, DELIVERY_RETRY_MS, IN_CONVERSATION_WINDOW_MS, type ArbiterContext } from "./arbiter.js";
 import { isEssentialProactive } from "./frequency-policy.js";
 import type { ProactiveDeliveryService } from "./delivery-service.js";
@@ -257,7 +258,7 @@ export class ProactivePipeline {
   private readonly topics: TopicStore;
   /** 统一出口（唯一允许说一句话的地方，见 outbound-broker.ts） */
   private readonly broker: OutboundBroker;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private flushScheduled = false;
   private stopping = false;
   private readonly flushIntervalMs: number;
   private pushSeq = 0;
@@ -333,22 +334,33 @@ export class ProactivePipeline {
 
   start(): void {
     this.stopping = false;
-    if (this.timer) return;
-    this.timer = setInterval(() => {
-      try {
-        this.flushDue();
-        this.persist();
-      } catch (err) {
-        console.log(`[ProactivePipeline] flush 失败（忽略）: ${err}`);
-      }
-    }, this.flushIntervalMs);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    backgroundRuntime.schedule({
+      name: "proactive-pipeline-flush",
+      owner: "proactivity",
+      criticality: "high",
+      intervalMs: this.flushIntervalMs,
+      jitterRatio: 0,
+      skipWhenBusy: false,
+      timeoutMs: 30_000,
+      run: () => {
+        try {
+          this.flushDue();
+          this.persist();
+        } catch (err) {
+          console.log(`[ProactivePipeline] flush 失败（忽略）: ${err}`);
+        }
+      },
+    });
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    if (this.flushScheduled) {
+      backgroundRuntime.cancel("proactive-pipeline-flush");
+      this.flushScheduled = false;
+    }
     // Persist pending work for restart; shutdown must not start a fresh model call.
     await Promise.allSettled([...this.pushTasks]);
     this.persist();

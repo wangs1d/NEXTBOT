@@ -99,7 +99,7 @@ test("渲染：现状一行 + 「此前」合并 superseded 与历史陈述，�
     // 现状行不能被历史值顶替
     assert.ok(!block!.includes("- 居住地：浙江"));
     // 时间留在数据里；块头说明不会进入最终编译块，不能靠说明纠正时间。
-    assert.match(block!, /上海（\d{2}\/\d{2} 记录）/);
+    assert.match(block!, /上海（\d{2}\/\d{2} 记录，(?:[^）]*)）/);
     assert.ok(block!.includes("浙江，2018"));
   });
 });

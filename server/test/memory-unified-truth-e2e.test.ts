@@ -10,6 +10,7 @@ import { MemoryManagerService } from "../src/services/memory-manager-service.js"
 import { NarrativeMemoryFacade } from "../src/services/narrative-memory-port.js";
 import { NightlyMemoryTaskService } from "../src/services/nightly-memory-task-service.js";
 import { initDailyJournalService } from "../src/services/daily-journal-service.js";
+import { resetMemoryCompileLedgerForTest } from "../src/agentic-memory/memory-compile-ledger.js";
 
 const ACTOR = "truth-user";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -20,7 +21,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 test("跨天固化：第二句里的关键事实也能进入长期记忆", async () => {
   const dir = await mkdtemp(join(tmpdir(), "memory-e2e-"));
+  const prevAgenticDb = process.env.AGENT_AGENTIC_MEMORY_DB;
   process.env.USER_FACT_STORE_DIR = join(dir, "facts");
+  // 隔离编译账本，避免测试幂等键写入生产 agentic-memory.db 导致复跑被去重跳过
+  process.env.AGENT_AGENTIC_MEMORY_DB = join(dir, "test-agentic.db");
+  resetMemoryCompileLedgerForTest();
   const journal = initDailyJournalService(join(dir, "journal"));
 
   const humanLike = new HumanLikeMemoryService(
@@ -69,6 +74,9 @@ test("跨天固化：第二句里的关键事实也能进入长期记忆", async
   } finally {
     journal.close();
     await humanLike.shutdown();
+    resetMemoryCompileLedgerForTest();
+    if (prevAgenticDb === undefined) delete process.env.AGENT_AGENTIC_MEMORY_DB;
+    else process.env.AGENT_AGENTIC_MEMORY_DB = prevAgenticDb;
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });

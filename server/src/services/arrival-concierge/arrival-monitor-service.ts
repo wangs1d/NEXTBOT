@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../background-scheduler.js";
 import type { ProactiveOutboundMessageService } from "../proactive-outbound-message-service.js";
 import type { MessagePlatformGateway } from "../message-platform-gateway.js";
 import type { EmailSmsService } from "../email-sms-service.js";
@@ -63,7 +64,7 @@ export class ArrivalMonitorService {
   private readonly pickupSender: PickupSender;
   private readonly pendingPickups = new Map<string, PendingPickupDraft>();
   private readonly stageCache = new Map<string, TripStage>();
-  private timer: NodeJS.Timeout | null = null;
+  private timer: (() => void) | null = null;
   private ticking = false;
 
   constructor(deps: ArrivalMonitorDeps) {
@@ -81,13 +82,23 @@ export class ArrivalMonitorService {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), this.deps.tickMs);
-    this.timer.unref?.();
+    this.timer = backgroundRuntime.schedule({
+      name: `arrival-monitor:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "travel",
+      criticality: "high",
+      intervalMs: this.deps.tickMs,
+      firstDelayMs: this.deps.tickMs,
+      skipWhenBusy: true,
+      timeoutMs: 60_000,
+      run: async () => {
+        await this.tick();
+      },
+    });
   }
 
   stop(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer();
       this.timer = null;
     }
   }

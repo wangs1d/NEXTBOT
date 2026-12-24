@@ -1,13 +1,10 @@
 /**
- * 分级预告计划**不进模型可见回执**（2026-11-05 用户定调）。
- *
- * 历史：2026-10-25 为了让聊天层知道「另有提前提醒」，calendar.create 回执透出了
- * remindPlan（stages 含 label / fireAtLocal），确认轮又要求「把预告段转告用户」。
- * 结果真机出现「系统自己配了三级提醒：今晚 21:00 睡前备忘、明早 9:00 起床闹钟、
- * 10:00 提醒你该出门了」——用户看到的是后台旁白。
- *
- * 现口径：分级计划纯属内部编排，不告诉用户。回执只留 hasAdvanceReminder 布尔
- * （唯一用途：别让模型说「只响一次」），label / 触发时刻一律不出服务端。
+ * 提醒计划回执契约（2026-12-24 架构改造）：
+ *  - 手动/纯时刻提醒默认只有主段（point），服务端不再自动加提前段；
+ *  - 是否提前提醒由 Agent 决策并随 create 的 advanceReminders 显式提交；
+ *  - 回执把 reminderPlan（分段/文案/触发时刻）回传给 Agent 供其确认，
+ *    同时只暴露性质枚举 advanceReminderKinds（机器枚举，不是成句台词）；
+ *  - 纯时刻提醒只触发一次，trivia 不自动生成提前段。
  */
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -22,8 +19,8 @@ import { ToolRegistry, type ToolContext } from "../src/tools/tool-registry.js";
 
 const ctx: ToolContext = { sessionId: "tool-session", userId: "tool-user" };
 
-async function withService<T>(fn: (registry: ToolRegistry) => Promise<T>) {
-  const dir = await mkdtemp(join(tmpdir(), "reminder-plan-not-exposed-"));
+async function withService<T>(fn: (registry: ToolRegistry, tasks: ScheduleTaskService) => Promise<T>) {
+  const dir = await mkdtemp(join(tmpdir(), "reminder-plan-contract-"));
   const prev = process.env.SCHEDULE_TASKS_FILE;
   process.env.SCHEDULE_TASKS_FILE = join(dir, "schedule-tasks.json");
   try {
@@ -31,7 +28,7 @@ async function withService<T>(fn: (registry: ToolRegistry) => Promise<T>) {
     const registry = new ToolRegistry();
     const intents = new ScheduleIntentService(null);
     registerCalendarTools(registry, tasks, intents);
-    return await fn(registry);
+    return await fn(registry, tasks);
   } finally {
     if (prev == null) delete process.env.SCHEDULE_TASKS_FILE;
     else process.env.SCHEDULE_TASKS_FILE = prev;
@@ -39,93 +36,137 @@ async function withService<T>(fn: (registry: ToolRegistry) => Promise<T>) {
   }
 }
 
-test("牙医提醒：回执不透出分级计划，只留 hasAdvanceReminder", async () => {
-  await withService(async (registry) => {
+test("纯时刻提醒（看牙/睡觉）不传 advanceReminders：只生成主段，到点只响一次", async () => {
+  await withService(async (registry, tasks) => {
     const reply = await registry.execute(
-      "calendar", {
-      action: "create",
-      text: "明天 10:00 提醒我看牙医", timezone: "Asia/Shanghai" },
+      "calendar",
+      {
+        action: "create",
+        text: "明天 10:00 提醒我看牙医",
+        timezone: "Asia/Shanghai",
+      },
       ctx,
     );
     assert.equal(reply.ok, true);
     const result = reply.result as Record<string, unknown>;
     assert.equal(result.matched, true);
+    assert.equal(result.reminderShape, "point");
+    assert.equal(result.hasAdvanceReminder, false, "纯时刻提醒不得自动带提前段");
+    const plan = result.reminderPlan as { shape: string; decidedBy: string; stages: Array<Record<string, unknown>> };
+    assert.equal(plan.shape, "point");
+    assert.equal(plan.decidedBy, "agent");
+    assert.deepEqual(
+      plan.stages.map((s) => s.role),
+      ["main"],
+    );
+    const task = tasks.getTask(String(result.taskId));
+    assert.deepEqual(task?.reminderPlan?.stages.map((s) => s.role), ["main"]);
+    assert.equal(task?.preReminders, undefined);
+  });
+});
 
-    // 分级计划的任何形态都不得进入模型可见回执
-    assert.equal(result.remindPlan, undefined, "remindPlan 不得再随回执透出");
-    const serialized = JSON.stringify(result);
-    for (const leak of ["睡前备忘", "起床闹钟", "该出门了", "fireAtLocal"]) {
-      assert.ok(
-        !serialized.includes(leak),
-        `回执里不得出现分级计划内容：${leak}（模型看见就会念给用户）`,
-      );
+test("Agent 显式传 advanceReminders：回执回传计划摘要供确认，枚举仅机器值", async () => {
+  await withService(async (registry) => {
+    const reply = await registry.execute(
+      "calendar",
+      {
+        action: "create",
+        text: "后天 10:00 提醒我看牙医",
+        timezone: "Asia/Shanghai",
+        reminderShape: "event",
+        advanceReminders: [
+          { offsetMinutes: 780, stage: "night_before", label: "睡前备忘", message: "明早十点看牙，记得带就诊卡。" },
+          { offsetMinutes: 60, stage: "depart", label: "该出门了", message: "该出门去看牙了。" },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(reply.ok, true);
+    const result = reply.result as Record<string, unknown>;
+    assert.equal(result.reminderShape, "event");
+    assert.equal(result.hasAdvanceReminder, true);
+    const plan = result.reminderPlan as { shape: string; decidedBy: string; stages: Array<Record<string, unknown>> };
+    assert.equal(plan.shape, "event");
+    assert.equal(plan.decidedBy, "agent");
+    assert.deepEqual(
+      plan.stages.map((s) => s.stageId),
+      ["main", "night_before-780", "depart-60"],
+    );
+    assert.equal(plan.stages[1]!.message, "明早十点看牙，记得带就诊卡。");
+    assert.equal(result.advanceHint, undefined, "成句台词不得下发");
+    assert.deepEqual(
+      [...((result.advanceReminderKinds as string[]) ?? [])].sort(),
+      ["departure", "evening_before"],
+    );
+    const kinds = result.advanceReminderKinds as string[];
+    for (const k of kinds) {
+      assert.match(k, /^[a-z_]+$/, "只能是机器枚举，不能是给人念的句子");
     }
-
-    // 唯一保留的内部事实：另有提前提醒（防「只响一次」）
-    assert.equal(result.hasAdvanceReminder, true, "牙医=高代价事项，应存在提前提醒");
   });
 });
 
 test("trivia 琐事提醒不做提前提醒：hasAdvanceReminder 不为 true", async () => {
   await withService(async (registry) => {
     const reply = await registry.execute(
-      "calendar", {
-      action: "create",
-      text: "明天 14:00 提醒我喝水", category: "trivia", timezone: "Asia/Shanghai" },
+      "calendar",
+      {
+        action: "create",
+        text: "明天 14:00 提醒我喝水",
+        category: "trivia",
+        timezone: "Asia/Shanghai",
+      },
       ctx,
     );
     assert.equal(reply.ok, true);
     const result = reply.result as Record<string, unknown>;
-    assert.equal(result.remindPlan, undefined);
     assert.notEqual(result.hasAdvanceReminder, true);
+    assert.equal(result.reminderShape, "point");
   });
 });
 
 test("回执的时间是口语说法，不是 11/6 11:00（2026-11-05 活人感）", async () => {
   await withService(async (registry) => {
     const reply = await registry.execute(
-      "calendar", {
-      action: "create",
-      text: "明天 10:00 提醒我看牙医", timezone: "Asia/Shanghai" },
+      "calendar",
+      {
+        action: "create",
+        text: "明天 10:00 提醒我看牙医",
+        timezone: "Asia/Shanghai",
+      },
       ctx,
     );
     const result = reply.result as Record<string, unknown>;
-    // 机器格式不再进回执：模型看到 `11/6 10:00` 只会照抄成「明天 10:00 会提醒你」
     assert.equal(result.nextRunAtLocal, undefined, "nextRunAtLocal 不得再进模型可见回执");
     assert.equal(typeof result.whenSpoken, "string");
     assert.equal(result.whenSpoken, "明天上午十点");
-    assert.ok(!String(result.whenSpoken).includes(":"), "口语说法里不该有冒号钟点");
-    assert.ok(!String(result.whenSpoken).includes("/"), "口语说法里不该有斜杠日期");
+    assert.ok(!String(result.whenSpoken).includes(":"));
+    assert.ok(!String(result.whenSpoken).includes("/"));
   });
 });
 
-test("提前提醒只给枚举事实，不给任何成句台词（2026-11-05 二次定调）", async () => {
-  await withService(async (registry) => {
+test("plan_reminder 顾问：只读给建议，不落库", async () => {
+  await withService(async (registry, tasks) => {
     const reply = await registry.execute(
-      "calendar", {
-      action: "create",
-      // 后天而非明天：night_before 预告锚在「前一晚 21:00」——用明天做 fixture
-      // 的话，21:00 以后跑测试该时刻已过被过滤（fireMs > nowMs 门），测试变成
-      // 只在白天绿的时钟炸弹。后天保证两段预告恒在未来。
-      text: "后天 10:00 提醒我看牙医", timezone: "Asia/Shanghai" },
+      "calendar",
+      {
+        action: "plan_reminder",
+        runAt: "2099-02-01T02:00:00.000Z",
+        description: "去协和医院看牙医",
+        location: "协和医院",
+        timezone: "Asia/Shanghai",
+      },
       ctx,
     );
+    assert.equal(reply.ok, true);
     const result = reply.result as Record<string, unknown>;
-    // 用户原话：『advanceHint: 到点前还会再提醒你一次』这种也算硬编码——
-    // 服务端只说事实（有哪种提前提醒），怎么说是 agent 的事。
-    assert.equal(result.advanceHint, undefined, "成句台词不得再下发");
-    assert.deepEqual(
-      [...((result.advanceReminderKinds as string[]) ?? [])].sort(),
-      ["departure", "evening_before"],
-      "只报性质枚举：前一晚会有一次、出发前会有一次",
+    assert.equal(result.shapeHint, "event");
+    const stages = result.stages as Array<Record<string, unknown>>;
+    assert.ok(stages.length > 0);
+    assert.ok(stages.some((s) => s.stage === "depart"));
+    assert.equal(
+      tasks.listAllTasks().filter((t) => t.sessionId === "tool-session").length,
+      0,
+      "顾问不得落库建任务",
     );
-    const kinds = result.advanceReminderKinds as string[];
-    for (const k of kinds) {
-      assert.match(k, /^[a-z_]+$/, "只能是机器枚举，不能是给人念的句子");
-    }
-    const dump = JSON.stringify(result.advanceReminderKinds);
-    assert.ok(!/[\u4e00-\u9fa5]/.test(dump), "事实字段里不得出现中文成句");
-    assert.ok(!/\d/.test(dump), "事实字段里不得含数字（时刻/级数）");
-    assert.ok(!dump.includes("闹钟"), "起床闹钟段已停用，不该再出现");
   });
 });

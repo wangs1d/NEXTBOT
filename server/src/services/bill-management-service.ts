@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 // BillManagementService —— 账单管理（订阅与财务清理 · 追踪/提醒/预算）
 //
 // 追踪：定期账单（房租/水电/燃气/话费/宽带/物业/信用卡还款/保险…）登记 + 下次到期日推算
@@ -121,7 +122,7 @@ export class BillManagementService {
   private readonly stores = new Map<string, BillRecord[]>();
 
   /** 每日扫描调度 */
-  private scanTimer: ReturnType<typeof setInterval> | null = null;
+  private scanTimer: (() => void) | null = null;
   private lastScanDay = "";
   private started = false;
   /** 已提醒过的账单（actorId|billId|到期日），防重复打扰 */
@@ -422,20 +423,28 @@ export class BillManagementService {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.scanTimer = setInterval(() => {
-      try {
-        void this.tickScan();
-      } catch (err) {
-        console.log(`[BillManagement] 扫描 tick 失败（忽略）: ${err}`);
-      }
-    }, 60 * 60 * 1000);
-    if (typeof this.scanTimer.unref === "function") this.scanTimer.unref();
+    this.scanTimer = backgroundRuntime.schedule({
+      name: "bill-management-scan",
+      owner: "finance",
+      criticality: "normal",
+      intervalMs: 60 * 60 * 1000,
+      firstDelayMs: 60 * 60 * 1000,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        try {
+          await this.tickScan();
+        } catch (err) {
+          console.log(`[BillManagement] 扫描 tick 失败（忽略）: ${err}`);
+        }
+      },
+    });
     console.log("[BillManagement] 账单到期提醒监听已启动（到期前 3 天 / 逾期提醒）");
   }
 
   stop(): void {
     if (this.scanTimer) {
-      clearInterval(this.scanTimer);
+      this.scanTimer();
       this.scanTimer = null;
     }
     this.started = false;

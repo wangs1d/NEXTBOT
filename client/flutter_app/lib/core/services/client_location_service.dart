@@ -641,7 +641,7 @@ class ClientLocationService {
                 .toIso8601String()
             : null,
         timezone: await _deviceTimezone(),
-        label: "${lat.toStringAsFixed(6)}, ${lon.toStringAsFixed(6)}",
+        // 不把经纬度当 label 上报（坐标串不是地名）；地名由服务端逆地理补。
       );
     } on MissingPluginException {
       _amapUsable = false;
@@ -782,8 +782,7 @@ class ClientLocationService {
       headingDegrees: heading,
       capturedAt: position.timestamp.toUtc().toIso8601String(),
       timezone: await _deviceTimezone(),
-      label:
-          "${position.latitude.toStringAsFixed(6)}, ${position.longitude.toStringAsFixed(6)}",
+      // 不把经纬度当 label 上报（坐标串不是地名）；地名由服务端逆地理补。
     );
   }
 

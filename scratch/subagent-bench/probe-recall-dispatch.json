@@ -1,0 +1,717 @@
+[
+  {
+    "label": "A-write-explicit",
+    "sid": "sess-alpha",
+    "text": "帮我记到长期记忆：我对芒果过敏，而且挺严重的。",
+    "t0": 1798049155206,
+    "finalText": "记下了，芒果过敏，还挺严重。\n以后帮你挑吃的会绕开芒果，点单前也会留意。",
+    "events": [
+      {
+        "ms": 15,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 18,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 19,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 37,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 906,
+        "type": "tool.call",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 906,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 935,
+        "type": "tool.result",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 935,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 1623,
+        "type": "first_speech"
+      },
+      {
+        "ms": 1623,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 2153,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 2168,
+        "type": "chat.assistant_done",
+        "len": 36
+      }
+    ]
+  },
+  {
+    "label": "A-state-passive",
+    "sid": "sess-alpha",
+    "text": "最近工作压力好大，晚上总睡不好，刚买了瓶褪黑素。",
+    "t0": 1798049166389,
+    "finalText": "两点还在熬，睡不好不奇怪。\n褪黑素别当安眠药吃，睡前半小时小剂量就够，吃了还盯着屏幕刷也没用。\n压力大到睡不好，光靠褪黑素压不住。是最近事太多了，还是哪件特别烦？",
+    "events": [
+      {
+        "ms": 10,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 10,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 10,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 873,
+        "type": "first_speech"
+      },
+      {
+        "ms": 873,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 1458,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 1862,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 1871,
+        "type": "chat.assistant_done",
+        "len": 81
+      }
+    ]
+  },
+  {
+    "label": "B-cross-allergy",
+    "sid": "sess-beta",
+    "text": "我对什么过敏？",
+    "t0": 1798049180262,
+    "finalText": "芒果。你说挺严重的，我记着。",
+    "events": [
+      {
+        "ms": 10,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 12,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 12,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 16,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 702,
+        "type": "first_speech"
+      },
+      {
+        "ms": 702,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 761,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 794,
+        "type": "chat.assistant_done",
+        "len": 14
+      }
+    ]
+  },
+  {
+    "label": "C-cross-passive",
+    "sid": "sess-gamma",
+    "text": "我上次说晚上睡不好，买的助眠东西叫什么来着？",
+    "t0": 1798049184067,
+    "finalText": "褪黑素啊。\n吃了还睡不着，就别一直加量了，早点躺下。",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 2789,
+        "type": "first_speech"
+      },
+      {
+        "ms": 2789,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3354,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3361,
+        "type": "chat.assistant_done",
+        "len": 26
+      }
+    ]
+  },
+  {
+    "label": "D-parallel-tools",
+    "sid": "sess-delta",
+    "text": "帮我查一下现在设置了哪些闹钟，顺便记一条备忘：周五前交报销单。",
+    "t0": 1798049190434,
+    "finalText": "闹钟我查了，一个都没有，空的。\n备忘也记下了：周五前交报销单。今天周四，也就是明天截止，别拖到今晚才想起来。\n要不要给你设个提醒？说个时间我就设。",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 6,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 5243,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 5244,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 5244,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 5244,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6430,
+        "type": "tool.call",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 6430,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6430,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 6430,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6442,
+        "type": "tool.result",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 6442,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 6445,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 6445,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 7690,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 7690,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 7693,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 7693,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 8339,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 8339,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 8342,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 8342,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 9168,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 9168,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 9168,
+        "type": "chat.agent_status",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 9168,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 9171,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 9171,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 10089,
+        "type": "tool.call",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 10089,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 10090,
+        "type": "tool.result",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 10090,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 10752,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 10752,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 10754,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 10754,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 12151,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 12151,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 12151,
+        "type": "chat.agent_status",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 12151,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 12153,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 12153,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 13484,
+        "type": "tool.call",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 13484,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 13485,
+        "type": "chat.agent_status",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 13485,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 13487,
+        "type": "tool.result",
+        "info": "calendar",
+        "toolName": "calendar"
+      },
+      {
+        "ms": 13488,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 14174,
+        "type": "tool.call",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 14174,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 14174,
+        "type": "tool.call",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 14174,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 14179,
+        "type": "tool.result",
+        "info": "alarm",
+        "toolName": "alarm"
+      },
+      {
+        "ms": 14179,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 14180,
+        "type": "tool.result",
+        "info": "memory",
+        "toolName": "memory"
+      },
+      {
+        "ms": 14180,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 14600,
+        "type": "first_speech"
+      },
+      {
+        "ms": 14600,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 15058,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 15059,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 15465,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 15474,
+        "type": "chat.assistant_done",
+        "len": 73
+      }
+    ]
+  },
+  {
+    "label": "E-code-task",
+    "sid": "sess-epsilon",
+    "text": "写一个 Python 脚本计算斐波那契数列第 25 项，实际运行一下并把准确数字告诉我。",
+    "t0": 1798049208919,
+    "finalText": "代码执行完成（exit=0，耗时 95ms）",
+    "events": [
+      {
+        "ms": 7,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 11,
+        "type": "agent.location_request",
+        "info": ""
+      },
+      {
+        "ms": 1044,
+        "type": "tool.call",
+        "info": "code",
+        "toolName": "code"
+      },
+      {
+        "ms": 1044,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 1046,
+        "type": "chat.task_update",
+        "info": ""
+      },
+      {
+        "ms": 1046,
+        "type": "chat.task_update",
+        "info": ""
+      },
+      {
+        "ms": 1048,
+        "type": "chat.task_update",
+        "info": ""
+      },
+      {
+        "ms": 1052,
+        "type": "tool.result",
+        "info": "code",
+        "toolName": "code"
+      },
+      {
+        "ms": 1052,
+        "type": "chat.execution_event",
+        "info": ""
+      },
+      {
+        "ms": 1144,
+        "type": "chat.task_update",
+        "info": ""
+      },
+      {
+        "ms": 1145,
+        "type": "chat.assistant_done",
+        "len": 22
+      },
+      {
+        "ms": 1624,
+        "type": "first_speech"
+      }
+    ]
+  },
+  {
+    "label": "F-dispatch-web",
+    "sid": "sess-zeta",
+    "text": "帮我查一下 DeepSeek 最新发布的模型版本有哪些核心特性，列 3 点给我。",
+    "t0": 1798049214065,
+    "finalText": "关于 DeepSeek 最新模型，我查到的信息比较乱。\n\n## 检索结果\n\n- 有文章提到 **DeepSeek V4**：称其采用万亿级稀疏 MoE、百万 Token 上下文，并称其计划于 **2026 年 3 月**发布（来源为 smzdm 社区帖，并非官方公告）\n- 另有文章提到 **DeepSeek V4.1**：称它是纯文本模型，上下文升级到 256K，并澄清它并非多模态模型（CSDN 专栏）\n- 还有一篇对比文提到 **DeepSeek V4.1 Flash**（datacamp 博客）\n\n## 我的判断\n\n这些来源互相矛盾：一边说 V4 要到明年 3 月才发布，另一边已经在比较 V4.1 Flash；而且它们全是二手社区和专栏文章，**没有一条来自 DeepSeek 官方**。所以我不能确定这些到底哪条是真的，也不能确定它们是不是已经发布的版本。\n\n你希望我去 DeepSeek 官网或官方发布渠道核实一下，确认现在真实的最新版本是什么吗？",
+    "events": [
+      {
+        "ms": 6,
+        "type": "chat.message_received",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.turn_started",
+        "info": ""
+      },
+      {
+        "ms": 7,
+        "type": "chat.intent_detected",
+        "info": ""
+      },
+      {
+        "ms": 2520,
+        "type": "first_speech"
+      },
+      {
+        "ms": 2520,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 2552,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 2799,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 2917,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3003,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3024,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3238,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3347,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3464,
+        "type": "chat.turn_progress",
+        "info": ""
+      },
+      {
+        "ms": 3485,
+        "type": "chat.assistant_done",
+        "len": 432
+      }
+    ]
+  }
+]

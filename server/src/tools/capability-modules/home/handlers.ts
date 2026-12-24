@@ -1,6 +1,3 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-
 import { resolveActorId } from "../../../agent/actor-id.js";
 import { getTaskPlanStore, taskPlanKey } from "../../../agent/task-plan-store.js";
 import { requestBrowserHumanHandoff } from "../../../services/browser-runtime/browser-human-handoff.js";
@@ -17,6 +14,10 @@ import {
   HOME_CONFIG_FILENAME,
   homeConfigFilePath,
   isHaOAuthConfig,
+  readHaStoredConfig,
+  refreshHaOAuthConfig,
+  saveHaStoredConfig,
+  type HaStoredConfig,
 } from "./ha-oauth.js";
 
 /**
@@ -295,6 +296,7 @@ export type HomeAssistantConfig = {
   expires_at?: number;
   client_id?: string;
   redirect_uri?: string;
+  actor_id?: string;
 };
 
 function firstEnv(names: string[]): string | undefined {
@@ -326,53 +328,26 @@ export function normalizeHomeAssistantUrl(raw: string): { ok: true; url: string 
   return { ok: true, url: `${u.protocol}//${u.host}${path}` };
 }
 
-export function resolveHomeAssistantConfig():
+export function resolveHomeAssistantConfig(actorId?: string):
   | { ok: true; config: HomeAssistantConfig; overriddenByEnv: boolean }
   | { ok: false; error: string; hint: string } {
-  const filePath = homeConfigFilePath();
-  let fileUrl: string | undefined;
-  let fileToken: string | undefined;
-  let fileAuth: "oauth" | undefined;
-  let fileRefreshToken: string | undefined;
-  let fileExpiresAt: number | undefined;
-  let fileClientId: string | undefined;
-  let fileRedirectUri: string | undefined;
-  if (existsSync(filePath)) {
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-      if (isBag(parsed)) {
-        if (typeof parsed.url === "string" && parsed.url.trim()) fileUrl = parsed.url.trim();
-        if (typeof parsed.token === "string" && parsed.token.trim()) fileToken = parsed.token.trim();
-        if (parsed.auth === "oauth") {
-          fileAuth = "oauth";
-          if (typeof parsed.refresh_token === "string" && parsed.refresh_token.trim()) fileRefreshToken = parsed.refresh_token.trim();
-          if (typeof parsed.expires_at === "number" && Number.isFinite(parsed.expires_at)) fileExpiresAt = parsed.expires_at;
-          if (typeof parsed.client_id === "string" && parsed.client_id.trim()) fileClientId = parsed.client_id.trim();
-          if (typeof parsed.redirect_uri === "string" && parsed.redirect_uri.trim()) fileRedirectUri = parsed.redirect_uri.trim();
-        }
-      }
-    } catch {
-      // 配置文件坏了按未配置处理，hint 里说明路径
-    }
-  }
+  const filePath = homeConfigFilePath(actorId);
+  const stored = readHaStoredConfig(actorId);
   const envUrl = firstEnv(["NEXTBOT_HOME_ASSISTANT_URL", "HOME_ASSISTANT_URL", "HASS_URL"]);
   const envToken = firstEnv(["NEXTBOT_HOME_ASSISTANT_TOKEN", "HOME_ASSISTANT_TOKEN", "HASS_TOKEN"]);
-  const url = envUrl ?? fileUrl;
-  const token = envToken ?? fileToken;
-  const oauthMode = !envToken && !envUrl && fileAuth === "oauth";
+  const url = envUrl ?? stored?.url;
+  const token = envToken ?? stored?.token;
+  const oauthMode = !envToken && !envUrl && stored?.auth === "oauth";
   const overriddenByEnv = Boolean(envUrl || envToken);
-  const hasFileToken = Boolean(token) || (oauthMode && Boolean(fileRefreshToken));
-  const hasCredential = Boolean(envToken) || hasFileToken;
+  const hasCredential = Boolean(token) || (oauthMode && Boolean(stored?.refresh_token));
   if (!url || !hasCredential) {
     const missing = !url && !hasCredential ? "url 和 token" : !url ? "url" : "token";
     return {
       ok: false,
       error: `还没有配置 Home Assistant（缺少 ${missing}）`,
       hint:
-        `手机端最简路线：打开 NextBot App「能力连接」→「智能家居」卡片点「连接」，自动发现/填入 HA 地址后点一次「允许」即可（OAuth，免手贴令牌）；` +
-        `也可以调用 action="configure" 传 url（如 http://192.168.1.10:8123）和 token（HA 长期访问令牌）校验并保存；` +
-        `或手动写入 ${filePath}：{"url":"http://<HA地址>:8123","token":"<长期访问令牌>"}；` +
-        "也可设置环境变量 NEXTBOT_HOME_ASSISTANT_URL / NEXTBOT_HOME_ASSISTANT_TOKEN。",
+        `手机端最简路线：打开 NextBot App「能力连接」→「智能家居」卡片点「连接」，自动发现/填入 HA 地址后完成登录授权即可；` +
+        `也可以调用 action="configure" 传 url 和长期访问令牌；或设置 NEXTBOT_HOME_ASSISTANT_URL / NEXTBOT_HOME_ASSISTANT_TOKEN。配置文件：${filePath}`,
     };
   }
   const normalized = normalizeHomeAssistantUrl(url);
@@ -381,13 +356,14 @@ export function resolveHomeAssistantConfig():
     url: normalized.url,
     token: token ?? "",
     source: overriddenByEnv ? "env" : "file",
+    actor_id: actorId,
   };
-  if (oauthMode) {
+  if (oauthMode && stored) {
     config.auth = "oauth";
-    if (fileRefreshToken) config.refresh_token = fileRefreshToken;
-    if (fileExpiresAt !== undefined) config.expires_at = fileExpiresAt;
-    if (fileClientId) config.client_id = fileClientId;
-    if (fileRedirectUri) config.redirect_uri = fileRedirectUri;
+    if (stored.refresh_token) config.refresh_token = stored.refresh_token;
+    if (stored.expires_at !== undefined) config.expires_at = stored.expires_at;
+    if (stored.client_id) config.client_id = stored.client_id;
+    if (stored.redirect_uri) config.redirect_uri = stored.redirect_uri;
   }
   return { ok: true, config, overriddenByEnv };
 }
@@ -451,13 +427,18 @@ type RawResponse = { ok: true; status: number; text: string } | { ok: false; sta
 
 export function createHomeAssistantClient(
   config: { url: string; token: string },
-  opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  opts: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    /** OAuth access token 被 HA 拒绝时刷新一次并重试；长期令牌不传。 */
+    onUnauthorized?: () => Promise<string | null>;
+  } = {},
 ): HomeAssistantClient {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? defaultTimeoutMs();
   const baseUrl = config.url.replace(/\/+$/, "");
 
-  async function request(path: string, init: { method?: "GET" | "POST"; body?: unknown } = {}): Promise<RawResponse> {
+  async function requestOnce(path: string, init: { method?: "GET" | "POST"; body?: unknown } = {}): Promise<RawResponse> {
     const url = `${baseUrl}${path}`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${config.token}`,
@@ -538,6 +519,15 @@ export function createHomeAssistantClient(
       error: `Home Assistant 服务出错（${status}）${detail ? `：${detail}` : ""}`,
       hint: "查看 HA 容器/终端日志确认具体报错；稍后可重试",
     };
+  }
+
+  async function request(path: string, init: { method?: "GET" | "POST"; body?: unknown } = {}): Promise<RawResponse> {
+    const first = await requestOnce(path, init);
+    if (first.ok || first.status !== 401 || !opts.onUnauthorized) return first;
+    const newToken = await opts.onUnauthorized();
+    if (!newToken) return first;
+    config.token = newToken;
+    return requestOnce(path, init);
   }
 
   function requestJson<T>(path: string, init: { method?: "GET" | "POST"; body?: unknown } = {}): Promise<HaResult<T>> {
@@ -2170,6 +2160,7 @@ export type HomeHandlerDeps = {
 
 type ResolvedDeps = {
   getClient: () => Promise<{ ok: true; client: HomeAssistantClient } | { ok: false; error: string; hint?: string; missingConfig?: boolean }>;
+  actorId: string;
   sleep: (ms: number) => Promise<void>;
   verifyMs: number;
   fetchImpl?: typeof fetch;
@@ -2222,13 +2213,12 @@ async function actionConfigure(action: HomeAction, lk: Lk, deps: ResolvedDeps): 
   const statesRes = await probe.getStates();
   const states = statesRes.ok ? statesRes.data : [];
 
-  const filePath = homeConfigFilePath();
+  const filePath = homeConfigFilePath(deps.actorId);
   try {
-    mkdirSync(dirname(filePath), { recursive: true });
-    writeFileSync(filePath, `${JSON.stringify({ url, token }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    saveHaStoredConfig({ url, token, auth: "long_lived", actor_id: deps.actorId });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    return fail(action, `已连接成功但写入配置文件失败：${msg}`, `请手动在 ${filePath} 写入 {"url":"${url}","token":"<长期访问令牌>"}`);
+    return fail(action, `已连接成功但写入配置文件失败：${msg}`, `请检查 NextBot 数据目录写入权限：${filePath}`);
   }
 
   const envOverride = Boolean(
@@ -2301,7 +2291,7 @@ async function actionStatus(action: HomeAction, deps: ResolvedDeps): Promise<Bag
 
   const version = typeof cfg.data.version === "string" ? cfg.data.version : "未知版本";
   const location = typeof cfg.data.location_name === "string" && cfg.data.location_name ? cfg.data.location_name : "Home";
-  const resolvedCfg = resolveHomeAssistantConfig();
+  const resolvedCfg = resolveHomeAssistantConfig(deps.actorId);
   const authMode = resolvedCfg.ok && isHaOAuthConfig(resolvedCfg.config) ? "oauth" : "long_lived";
   return {
     ok: true,
@@ -3201,12 +3191,12 @@ async function executeHomeAction(action: HomeAction, lk: Lk, input: Bag, deps: R
 export function createHomeHandler(deps: HomeHandlerDeps = {}): ToolHandler {
   const sleep = deps.sleep ?? ((ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)));
   const verifyMs = resolveVerifyMs(deps.verifyMs);
-  const getClient = async (): Promise<{ ok: true; client: HomeAssistantClient } | { ok: false; error: string; hint?: string; missingConfig?: boolean }> => {
+  const getClient = async (context?: ToolContext): Promise<{ ok: true; client: HomeAssistantClient } | { ok: false; error: string; hint?: string; missingConfig?: boolean }> => {
     if (deps.client) return { ok: true, client: deps.client };
-    const resolved = resolveHomeAssistantConfig();
+    const actorId = resolveActorId(context ?? {});
+    const resolved = resolveHomeAssistantConfig(actorId);
     if (!resolved.ok) return { ok: false, error: resolved.error, hint: resolved.hint, missingConfig: true };
-    // OAuth 模式：access_token 30 分钟过期，调用前到期 60s 内自动用 refresh_token 续期并落盘；
-    // 长期令牌模式原样返回，不受影响。
+    // 调用前续期 + 单次 401 强制刷新重试；同一 actor 的刷新由 singleflight 合并。
     const fresh = await ensureFreshHaConfig(resolved.config, deps.fetchImpl);
     if (!fresh.ok) {
       return {
@@ -3215,7 +3205,21 @@ export function createHomeHandler(deps: HomeHandlerDeps = {}): ToolHandler {
         hint: "在手机 App「能力连接」→「智能家居」卡片点「重新连接」（重新走一次 HA 授权），或重新执行 action=\"configure\" 传 url 和 token",
       };
     }
-    return { ok: true, client: createHomeAssistantClient(fresh.config, { fetchImpl: deps.fetchImpl }) };
+    let oauthConfig: HaStoredConfig | null = fresh.config.auth === "oauth" ? { ...fresh.config, auth: "oauth" } : null;
+    return {
+      ok: true,
+      client: createHomeAssistantClient(fresh.config, {
+        fetchImpl: deps.fetchImpl,
+        onUnauthorized: oauthConfig
+          ? async (): Promise<string | null> => {
+              const refreshed = await refreshHaOAuthConfig(oauthConfig!, deps.fetchImpl);
+              if (!refreshed.ok) return null;
+              oauthConfig = refreshed.config;
+              return refreshed.config.token;
+            }
+          : undefined,
+      }),
+    };
   };
   // 默认交接：写 task-plan 等待步 + probe（每 12s 调 home link，见到 "linked":true 自动续跑）。
   // 用户只需要在打开的 HA 页面里完成厂商 OAuth，不用回聊天里点任何按钮。
@@ -3239,8 +3243,7 @@ export function createHomeHandler(deps: HomeHandlerDeps = {}): ToolHandler {
       },
     });
   };
-  const resolvedDeps: ResolvedDeps = {
-    getClient,
+  const baseDeps = {
     sleep,
     verifyMs,
     fetchImpl: deps.fetchImpl,
@@ -3267,7 +3270,12 @@ export function createHomeHandler(deps: HomeHandlerDeps = {}): ToolHandler {
       lk.set("operation", rawAction);
     }
     try {
-      return await executeHomeAction(action, lk, input, resolvedDeps, context);
+      const scopedDeps: ResolvedDeps = {
+        ...baseDeps,
+        actorId: resolveActorId(context),
+        getClient: () => getClient(context),
+      };
+      return await executeHomeAction(action, lk, input, scopedDeps, context);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return fail(action, `home 工具执行出错：${msg}`);

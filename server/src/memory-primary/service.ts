@@ -19,6 +19,13 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { embedTexts, resolveEmbeddingModel } from "../services/openai-embedding-client.js";
 import { MemoryPrimaryStore } from "./store.js";
+import {
+  extractProceduralDrafts,
+  normalizeProcedureTrigger,
+  sanitizeProcedureText,
+  scoreProcedureMatch,
+} from "./procedural.js";
+import { GRAPH_ATTRIBUTE_PREDICATES } from "../agentic-memory/relation-triples.js";
 import type {
   ApplyEpisodeInput,
   ApplyFactInput,
@@ -29,10 +36,13 @@ import type {
   FactTemporal,
   FactUsagePolicy,
   FactValueArity,
+  GraphPath,
   MemoryCandidate,
   MemoryContextOptions,
   MemoryEpisode,
   MemoryFact,
+  MemoryProcedure,
+  MemoryProcedureInput,
   MemorySearchOptions,
   MemorySourceEvent,
   SourceEventInput,
@@ -105,7 +115,7 @@ export function isNegativeQuery(query: string): boolean {
 }
 
 export function isPastQuery(query: string): boolean {
-  return /以前|曾经|之前|原来|过去|从前|小时候|当年|曾住|住过/.test(query);
+  return /以前|曾经|之前|原来|过去|从前|小时候|当年|当时|去年|前年|上个月|上月|先前|早年|那时候|曾住|住过/.test(query);
 }
 
 export function isUpcomingQuery(query: string): boolean {
@@ -173,13 +183,56 @@ export function inferRelationFocus(query: string): string | null {
   return m[0] === "老婆" ? "妻子" : m[0] === "老公" ? "丈夫" : m[0] === "爱人" ? "配偶" : m[0];
 }
 
-export function parseAsOf(query: string): string | null {
-  const m = query.match(/((?:19|20)\d{2})\s*年(?:\s*(\d{1,2})\s*月)?(?:\s*(\d{1,2})\s*日)?/);
-  if (!m) return null;
-  const year = Number(m[1]);
-  const month = Number(m[2] ?? 6);
-  const day = Number(m[3] ?? 15);
-  return new Date(Date.UTC(year, Math.max(0, Math.min(11, month - 1)), Math.max(1, Math.min(28, day)))).toISOString();
+export function parseAsOf(query: string, nowMs?: number): string | null {
+  const now = new Date(nowMs ?? Date.now());
+  const yearMonth = query.match(/((?:19|20)\d{2})\s*[年/-]\s*(\d{1,2})\s*(?:月)?(?:\s*(\d{1,2})\s*[日号]?)?/);
+  if (yearMonth) {
+    const year = Number(yearMonth[1]);
+    const month = Number(yearMonth[2]);
+    const day = Number(yearMonth[3] ?? 15);
+    return new Date(Date.UTC(year, Math.max(0, Math.min(11, month - 1)), Math.max(1, Math.min(28, day)))).toISOString();
+  }
+  const bareMonth = query.match(/(?:今年)?(?<![\d/])(\d{1,2})\s*月(?!份?\s*\d)(?!\s*\d)(?:份)?/);
+  if (bareMonth && !/生日|星座/.test(query)) {
+    const m = Number(bareMonth[1]);
+    if (m >= 1 && m <= 12) {
+      const y = now.getUTCFullYear();
+      // 若该月份晚于今年当前月（用户未指定年份），取上一年
+      const year = m > now.getUTCMonth() + 1 ? y - 1 : y;
+      return new Date(Date.UTC(year, m - 1, 15)).toISOString();
+    }
+  }
+  if (/上个月|上月/.test(query)) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15));
+    return d.toISOString();
+  }
+  const nMonths = query.match(/(\d{1,2})\s*个月前/);
+  if (nMonths) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - Number(nMonths[1]), 15));
+    return d.toISOString();
+  }
+  if (/去年|上年/.test(query)) {
+    return new Date(Date.UTC(now.getUTCFullYear() - 1, 5, 15)).toISOString();
+  }
+  if (/前年/.test(query)) {
+    return new Date(Date.UTC(now.getUTCFullYear() - 2, 5, 15)).toISOString();
+  }
+  // 英文时间点：in May 2023 / May 7, 2023 / on 8 May 2023 / in 2022 / last year
+  const EN_MONTHS: Record<string, number> = { jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3, may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7, sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11 };
+  const enMon1 = query.match(/\b([A-Za-z]+)\s+(\d{1,2})?(?:st|nd|rd|th)?,?\s*((?:19|20)\d{2})\b/);
+  if (enMon1 && EN_MONTHS[enMon1[1]!.toLowerCase()] !== undefined) {
+    return new Date(Date.UTC(Number(enMon1[3]), EN_MONTHS[enMon1[1]!.toLowerCase()]!, Number(enMon1[2] ?? 15))).toISOString();
+  }
+  const enMon2 = query.match(/\b(\d{1,2})\s+([A-Za-z]+)\s+((?:19|20)\d{2})\b/);
+  if (enMon2 && EN_MONTHS[enMon2[2]!.toLowerCase()] !== undefined) {
+    return new Date(Date.UTC(Number(enMon2[3]), EN_MONTHS[enMon2[2]!.toLowerCase()]!, Number(enMon2[1]))).toISOString();
+  }
+  if (/\blast year\b/i.test(query)) {
+    return new Date(Date.UTC(now.getUTCFullYear() - 1, 5, 15)).toISOString();
+  }
+  const enYear = query.match(/\b(?:in|during)\s+((?:19|20)\d{2})\b/i);
+  if (enYear) return new Date(Date.UTC(Number(enYear[1]), 5, 15)).toISOString();
+  return null;
 }
 
 /** 问句 / 元评论 / 委派包装 / 时间线模板：一律不得进入语义事实层。 */
@@ -215,7 +268,9 @@ function sha1(text: string): string {
 }
 
 function addDays(iso: string, days: number): string {
-  return new Date(Date.parse(iso) + days * 24 * 60 * 60 * 1000).toISOString();
+  const base = Date.parse(iso);
+  const ts = Number.isFinite(base) ? base : Date.now();
+  return new Date(ts + days * 24 * 60 * 60 * 1000).toISOString();
 }
 
 export function factText(fact: MemoryFact): string {
@@ -228,7 +283,8 @@ export function factText(fact: MemoryFact): string {
 
 function factSearchText(fact: MemoryFact): string {
   const neg = fact.polarity === "negative" ? " 不喜欢 否定 忌口 禁忌 " : " ";
-  return `${fact.predicate}：${fact.value}${neg}${fact.category ?? ""}`;
+  const ent = fact.entity && fact.entity !== "user" ? ` ${fact.entity} ` : "";
+  return `${ent}${fact.predicate}：${fact.value}${neg}${fact.category ?? ""}`;
 }
 
 function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
@@ -252,6 +308,44 @@ function charBigrams(text: string): string[] {
   for (let i = 0; i < clean.length - 1; i++) out.add(clean.slice(i, i + 2));
   if (clean.length === 1) out.add(clean);
   return [...out];
+}
+
+/** 把 quote 定位到 L0 原文的逐字子串（兼容 LLM quote 含多余换行/空格被 normalizeText 折叠后的情况）。 */
+function locateQuoteInEventText(text: string, rawQuote: string): { quote: string; start: number; end: number } | null {
+  const q = String(rawQuote ?? "").trim();
+  if (!q) return null;
+  const exact = text.indexOf(q);
+  if (exact >= 0) return { quote: q, start: exact, end: exact + q.length };
+  const normChars: string[] = [];
+  const indexMap: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (/\s/.test(ch)) {
+      if (normChars.length > 0 && normChars[normChars.length - 1] !== " ") {
+        normChars.push(" ");
+        indexMap.push(i);
+      }
+    } else {
+      normChars.push(ch);
+      indexMap.push(i);
+    }
+  }
+  const normQ = normalizeText(q);
+  const pos = normChars.join("").indexOf(normQ);
+  if (pos < 0) return null;
+  const start = indexMap[pos]!;
+  const end = (indexMap[pos + normQ.length - 1] ?? start) + 1;
+  return { quote: text.slice(start, end), start, end };
+}
+
+/** 证据引文必须真的包含所声称的值（支持去掉标点后包含，或逗号/顿号分隔的多部分值全部出现）。 */
+function quoteContainsValue(quote: string, value: string): boolean {
+  const compact = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const cq = compact(quote);
+  const cv = compact(value);
+  if (cv && cq.includes(cv)) return true;
+  const parts = String(value).split(/[、，,。；;（）()\/\s|·]+/).map((p) => compact(p)).filter((p) => p.length >= 2);
+  return parts.length >= 2 && parts.every((p) => cq.includes(p));
 }
 
 export class MemoryPrimaryService {
@@ -335,28 +429,55 @@ export class MemoryPrimaryService {
     const confidence = Math.max(0, Math.min(1, input.confidence ?? 0.9));
     const usagePolicy: FactUsagePolicy = input.usagePolicy ?? "background";
 
-    // 1) 墓碑闸门
-    const tombstones = this.store.listTombstones(actor);
-    const blocked = tombstones.some(
+    // 墓碑匹配项留到事务内、证据校验通过后再处理（证据不合格时不解墓碑）：
+    //   - manual（用户在记忆中心显式补写/编辑）可清除对应墓碑（all 全清墓碑除外）；
+    //   - 非 manual 时，若原话 L0 事件时间晚于/等于墓碑创建时间（用户在新一轮显式重述），
+    //     自动解除对应 predicate/payload 墓碑允许重学；早于墓碑的是遗忘前旧候选重放，继续拦截。
+    const matchingTombstones = this.store.listTombstones(actor).filter(
       (t) =>
-        (t.targetKind === "all") ||
+        t.targetKind === "all" ||
         (t.targetKind === "entity" && t.targetKey === entity) ||
         (t.targetKind === "predicate" && t.targetKey === predicate) ||
-        (t.targetKind === "payload" &&
-          (t.targetKey === `${predicate}:${valueKey}` || t.targetKey === valueKey)),
+        (t.targetKind === "payload" && (t.targetKey === `${predicate}:${valueKey}` || t.targetKey === valueKey)),
     );
-    if (blocked) return { ok: false, reason: "forgotten" };
+    // 提前闸门（证据校验之前）：无法确认重学的墓碑一律按 forgotten 拒绝；
+    // 非 manual 自动重学必须提供「真实存在的 user L0 事件」且其 eventTime 不早于墓碑创建时间。
+    const canClearTombstone = (t: { targetKind: string; createdAt: string }): boolean => {
+      if (t.targetKind !== "predicate" && t.targetKind !== "payload") return false;
+      if (input.clearTombstone === true || input.allowExplicitRelearn === true) return true;
+      if (!input.evidence) return false;
+      const evId = input.evidence.eventId ?? input.sourceEventId ?? null;
+      const evEvent = evId ? this.store.getEvent(actor, evId) : null;
+      return !!evEvent && isUserRole(evEvent.speakerRole) && Date.parse(evEvent.eventTime) >= Date.parse(t.createdAt);
+    };
+    if (matchingTombstones.some((t) => !canClearTombstone(t))) return { ok: false, reason: "forgotten" };
 
     // 2) 证据校验
     let evidenceRow: FactEvidence | null = null;
     if (input.evidence && normalizeText(input.evidence.quote)) {
-      const quote = normalizeText(input.evidence.quote);
+      const requestedQuote = input.evidence.quote.trim();
       const eventId = input.evidence.eventId ?? input.sourceEventId ?? null;
-      const event = eventId ? this.store.getEvent(actor, eventId) : null;
+      let event = eventId ? this.store.getEvent(actor, eventId) : null;
+      if (!event && manual) {
+        // manual 若给了不存在的 eventId，为其补建一条真实可追溯的 manual L0，禁止写入悬空证据
+        event = this.recordEvent(actor, {
+          speakerRole: "user",
+          messageKind: "manual",
+          channel: input.sourceRef ?? "manual",
+          text: `${predicate}：${value}`,
+          eventTime: input.observedAt ?? now,
+          observedAt: input.observedAt ?? now,
+        });
+      }
       if (event) {
         if (!isUserRole(event.speakerRole) && !manual) return { ok: false, reason: "evidence_not_user" };
-        const idx = event.text.indexOf(quote);
-        if (idx < 0 && !manual) return { ok: false, reason: "evidence_not_grounded" };
+        const located = locateQuoteInEventText(event.text, requestedQuote);
+        if (!located && !manual) return { ok: false, reason: "evidence_not_grounded" };
+        if (!manual && epistemic === "self_reported" && !quoteContainsValue(located!.quote, value)) {
+          return { ok: false, reason: "evidence_not_grounded" };
+        }
+        const quote = located ? located.quote : requestedQuote;
+        const idx = located ? located.start : event.text.indexOf(requestedQuote);
         evidenceRow = {
           id: `evd:${randomUUID()}`,
           actorId: actor,
@@ -372,32 +493,68 @@ export class MemoryPrimaryService {
       } else if (!manual) {
         return { ok: false, reason: "evidence_not_grounded" };
       } else {
+        // manual 未提供 eventId：自动创建真实 manual L0 事件并挂逐字证据，避免 eventId=null 的孤儿证据行
+        const l0 = this.recordEvent(actor, {
+          speakerRole: "user",
+          messageKind: "manual",
+          channel: input.sourceRef ?? "manual",
+          text: `${predicate}：${value}`,
+          eventTime: input.observedAt ?? now,
+          observedAt: input.observedAt ?? now,
+        });
         evidenceRow = {
           id: `evd:${randomUUID()}`,
           actorId: actor,
           factId: "",
-          eventId,
-          quote,
-          quoteStart: null,
-          quoteEnd: null,
-          sourceRole: input.evidence.sourceRole ?? "manual",
-          observedAt: input.evidence.observedAt ?? observedAt,
+          eventId: l0.id,
+          quote: l0.text,
+          quoteStart: 0,
+          quoteEnd: l0.text.length,
+          sourceRole: "user",
+          observedAt: l0.eventTime,
           createdAt: now,
         };
       }
     } else if (!manual && epistemic === "self_reported") {
       // 自动写入必须有用户原话证据
       return { ok: false, reason: "evidence_not_grounded" };
+    } else if (manual) {
+      const l0 = this.recordEvent(actor, {
+        speakerRole: "user",
+        messageKind: "manual",
+        channel: input.sourceRef ?? "manual",
+        text: `${predicate}：${value}`,
+        eventTime: input.observedAt ?? now,
+        observedAt: input.observedAt ?? now,
+      });
+      evidenceRow = {
+        id: `evd:${randomUUID()}`,
+        actorId: actor,
+        factId: "",
+        eventId: l0.id,
+        quote: l0.text,
+        quoteStart: 0,
+        quoteEnd: l0.text.length,
+        sourceRole: "user",
+        observedAt: l0.eventTime,
+        createdAt: now,
+      };
     }
 
     return this.store.transaction<ApplyFactOutcome>(() => {
+      if (matchingTombstones.length > 0) {
+        for (const t of matchingTombstones) this.store.removeTombstone(actor, t.targetKind, t.targetKey);
+      }
       const superseded: MemoryFact[] = [];
+      // 双时态边界：valid_to（现实失效时间）优先取新状态 explicit validFrom（如「2024年6月起搬到北京」），
+      // 而 superseded_at（系统事务失效时间）始终是本次系统写入时间 now。
+      const validBoundary = input.validFrom ?? observedAt;
       const supersedeFact = (existing: MemoryFact) => {
         this.store.updateFact(actor, existing.id, {
           status: "superseded",
           superseded_by: "__PENDING__",
           superseded_at: now,
-          valid_to: validToFor(existing, observedAt),
+          valid_to: validToFor(existing, validBoundary),
           updated_at: now,
         });
         superseded.push(existing);
@@ -492,7 +649,7 @@ export class MemoryPrimaryService {
         valueArity: arity,
         temporal,
         status: "active",
-        validFrom: input.validFrom ?? (temporal === "upcoming" ? null : observedAt),
+        validFrom: input.validFrom ?? (temporal !== "current" ? null : observedAt),
         validTo: input.validTo ?? null,
         observedAt,
         confidence,
@@ -512,7 +669,7 @@ export class MemoryPrimaryService {
 
       for (const ex of superseded) {
         this.store.updateFact(actor, ex.id, { superseded_by: id });
-        this.store.supersedeRelationsByFact(actor, ex.id, validToFor(ex, observedAt));
+        this.store.supersedeRelationsByFact(actor, ex.id, validToFor(ex, validBoundary));
       }
 
       const fact = this.store.getFact(actor, id)!;
@@ -553,10 +710,23 @@ export class MemoryPrimaryService {
   }
 
   private syncRelation(fact: MemoryFact): void {
-    if (!RELATION_PREDICATES.has(fact.predicate)) return;
-    if (fact.status !== "active") return;
-    this.store.upsertEntity(fact.actorId, fact.valueKey, fact.value, "other");
-    this.store.upsertRelation(fact.actorId, fact.entity, fact.predicate, fact.valueKey, fact.id, fact.validFrom);
+    try {
+      if (fact.status !== "active" || fact.polarity !== "positive") return;
+      const isEntityLink = shouldProjectGraphEdge(fact);
+      if (!isEntityLink) return;
+      const fromKey = graphEntityKey(fact.entity);
+      const toKey = fact.valueKey || graphEntityKey(fact.value);
+      if (!fromKey || !toKey || fromKey === toKey) return;
+      const fromDisplay = fact.entity === "user" ? "用户" : fact.entity;
+      this.store.upsertEntity(fact.actorId, fromKey, fromDisplay, fromKey === "user" ? "person" : "entity");
+      this.store.upsertEntity(fact.actorId, toKey, fact.value, "entity");
+      this.store.upsertEntityAlias(fact.actorId, fromKey, fact.entity);
+      this.store.upsertEntityAlias(fact.actorId, fromKey, fromDisplay);
+      this.store.upsertEntityAlias(fact.actorId, toKey, fact.value);
+      this.store.upsertRelation(fact.actorId, fromKey, fact.predicate, toKey, fact.id, fact.validFrom);
+    } catch {
+      // L3 图投影是读侧加速索引，投影异常绝不影响 L1 主事实事务提交
+    }
   }
 
   // ───────────────────────── L1：修改 / 固定 / 遗忘 ─────────────────────────
@@ -585,6 +755,71 @@ export class MemoryPrimaryService {
         ? this.store.findFacts(actor, { limit: opts.limit ?? 500 })
         : this.store.findFacts(actor, { status, limit: opts.limit ?? 500 });
     return facts.map((f) => ({ ...f, evidence: this.store.listEvidence(actor, f.id) }));
+  }
+
+  getEvidence(actorId: string, factId: string): FactEvidence[] {
+    return this.store.listEvidence(normalizeActorId(actorId), factId);
+  }
+
+  /** 主库当前视图版本号（用于 Prompt prefetch 缓存失效）。 */
+  revision(actorId: string): string {
+    const actor = normalizeActorId(actorId);
+    const r = this.store.db
+      .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(updated_at), '') AS m FROM memory_facts WHERE actor_id = ? AND status = 'active'")
+      .get(actor) as { c: number; m: string };
+    return `${r.c}:${r.m}`;
+  }
+
+  /**
+   * 一次性幂等修复：早期 legacy-migration 用 manual:true 未传 evidence 迁入的事实，
+   * 在 memory_fact_evidence 中无行、source_event_id 悬空。为它们补建明确标注为
+   * 「legacy_evidence_backfill」的 L0 快照（内容 `${predicate}：${value}`）和真实证据行，
+   * 不伪造用户聊天原话（channel 字段明确区分这是迁移快照而非原始对话）。
+   */
+  repairMissingEvidence(actorId: string): number {
+    const actor = normalizeActorId(actorId);
+    if (!actor) return 0;
+    const rows = this.store.findFacts(actor, { status: "active", limit: 5000 })
+      .filter((f) => this.store.listEvidence(actor, f.id).length === 0);
+    let fixed = 0;
+    for (const f of rows) {
+      try {
+        const ok = this.store.transaction(() => {
+          const l0 = this.recordEvent(actor, {
+            speakerRole: "user",
+            messageKind: "legacy_import",
+            channel: "legacy_evidence_backfill",
+            text: `${f.predicate}：${f.value}`,
+            eventTime: f.observedAt,
+            observedAt: f.observedAt,
+          });
+          const ev = this.attachEvidence(actor, f.id, {
+            id: `evd:${randomUUID()}`,
+            actorId: actor,
+            factId: f.id,
+            eventId: l0.id,
+            quote: l0.text,
+            quoteStart: 0,
+            quoteEnd: l0.text.length,
+            sourceRole: "user",
+            observedAt: l0.eventTime,
+            createdAt: this.now(),
+          });
+          if (!f.sourceEventId) this.store.updateFact(actor, f.id, { source_event_id: l0.id });
+          return !!ev;
+        });
+        if (ok) fixed++;
+      } catch (err) {
+        console.warn("[memory-primary] 补建迁移证据失败:", f.id, err instanceof Error ? err.message : err);
+      }
+    }
+    return fixed;
+  }
+
+  repairAllMissingEvidence(): number {
+    let fixed = 0;
+    for (const actor of this.store.listActorIds()) fixed += this.repairMissingEvidence(actor);
+    return fixed;
   }
 
   /**
@@ -767,15 +1002,15 @@ export class MemoryPrimaryService {
     const q = normalizeText(query);
     const limit = Math.max(1, Math.min(50, opts.limit ?? 8));
     const now = this.now();
-    const asOf = opts.asOf ?? parseAsOf(q) ?? undefined;
+    const asOf = opts.asOf ?? parseAsOf(q, Date.parse(now)) ?? undefined;
     const pastQ = isPastQuery(q);
     const upcomingQ = isUpcomingQuery(q);
     const currentQ = isCurrentQuery(q);
     const negQ = isNegativeQuery(q);
     const includeHistory = opts.includeHistory === true || pastQ || Boolean(asOf);
 
-    // ── 事实池（SQL 层已按 actor 过滤） ──
-    let facts = this.store.listRecallFacts(actor, { asOf, includeHistory, limit: 1500 });
+    // ── 事实池（SQL 层已按 actor 过滤；asOf 走双时态区间，txAt 单独指定时加事务时间约束） ──
+    let facts = this.store.listRecallFacts(actor, { asOf, txAt: opts.txAt, includeHistory, limit: 2000 });
 
     // 使用策略：only_when_asked 仅在 query 命中该谓词/值时放行
     if (!opts.includeAsked) {
@@ -840,15 +1075,15 @@ export class MemoryPrimaryService {
     // ── 通道路由 ──
     // 注意：exact / fts / vector 必须处在同一分值量纲（RRF 约 0.005~0.025），
     // 否则 1.6*s 的精确通道会把向量语义通道完全淹没（换说法类查询只剩字面重叠在排序）。
-    const qTokens = charBigrams(q);
+    const qTokens = tokenSetForOverlap(q);
     const exactScores = new Map<string, number>();
     for (const f of facts) {
-      const hay = `${f.predicate}${f.value}${f.category ?? ""}`.toLowerCase();
-      const factBigrams = new Set(charBigrams(hay));
+      const hay = `${f.entity !== "user" ? f.entity : ""}${f.predicate}${f.value}${f.category ?? ""}`.toLowerCase();
+      const factTokens = tokenSetForOverlap(hay);
       let overlap = 0;
-      for (const bg of qTokens) if (factBigrams.has(bg)) overlap += 1;
-      const ratio = qTokens.length > 0 ? overlap / qTokens.length : 0;
-      let score = 0.04 * ratio;
+      for (const tk of qTokens) if (factTokens.has(tk)) overlap += 1;
+      const ratio = qTokens.size > 0 ? overlap / qTokens.size : 0;
+      let score = 0.06 * ratio;
       if (q.includes(f.predicate)) score += 0.05; // 查询里直接出现谓词名
       if (hintPredicates.has(f.predicate)) score += 0.025; // 自然语言问法命中谓词提示
       if (relationFocus && f.predicate === relationFocus) score += 0.06;
@@ -935,10 +1170,11 @@ export class MemoryPrimaryService {
           return { kind: "episode" as const, id, text: e.summary, score: info.score * 0.85 + boost, channels: info.channels, episode: e };
         })
         .filter((c) => c.score > 0.005);
-      // 事实优先：只有分数足够高（> 最高事实分 * 0.75）的情景才插入
+      // 事实优先：一般查询只插入高分情景；回忆/事件类问句放宽情景门槛，避免摘要细节缺失时情景被事实淹没
       const topFactScore = candidates[0]?.score ?? 0;
       for (const ep of epCandidates) {
-        if (ep.score > 0.012 || ep.score > topFactScore * 0.75) candidates.push(ep);
+        const keep = episodicQ ? ep.score > 0.0035 : (ep.score > 0.012 || ep.score > topFactScore * 0.75);
+        if (keep) candidates.push(ep);
       }
       candidates.sort((a, b) => b.score - a.score);
     }
@@ -1047,8 +1283,9 @@ export class MemoryPrimaryService {
     }
     const now = this.now();
     const purgedForgotten = this.store.purgeForgotten(now, 30);
-    // L0：助手/工具/系统事件带 14 天 expires_at，到期物理清理，避免源事件表无限增长
-    const purgedEvents = this.store.deleteExpiredEvents(now);
+    // L0：助手/工具/系统事件带 TTL 到期清理（被 L1 证据引用的受保护，按 actor 逐个清理）
+    let purgedEvents = 0;
+    for (const actor of this.store.listActorIds()) purgedEvents += this.store.deleteExpiredEvents(now, actor);
     return { archivedEpisodes, purgedForgotten, purgedEvents };
   }
 
@@ -1113,12 +1350,392 @@ export class MemoryPrimaryService {
   purgeActor(actorId: string): void {
     this.store.purgeActor(normalizeActorId(actorId));
   }
+
+  /** 按现实时间点查询（双时态 T 轴；可选 txAt 限定系统事务时间 T 轴快照），同步方法供 Prompt 直读。 */
+  queryAt(actorId: string, asOf: string, opts: { txAt?: string; limit?: number; filter?: (f: MemoryFact) => boolean } = {}): MemoryFact[] {
+    const actor = normalizeActorId(actorId);
+    const all = this.store.listRecallFacts(actor, { asOf, txAt: opts.txAt, limit: 2000 });
+    const dated = all.filter((f) => {
+      if (f.polarity !== "positive") return false;
+      // 未定日期的 past 记录不冒充具体历史时点的精确有效状态
+      if (f.temporal === "past" && !f.validFrom && !f.validTo) return false;
+      return opts.filter ? opts.filter(f) : true;
+    });
+    return (opts.limit ? dated.slice(0, opts.limit) : dated);
+  }
+
+  /**
+   * 实体关系图谱多跳推理（读侧 BFS，2~3 跳，绝不把推导路径写回事实库）。
+   * 每条边都来自真实 L1 事实（带逐字 user L0 证据），按 validAt/asOf 过滤边有效性。
+   */
+  queryGraph(
+    actorId: string,
+    query: string,
+    opts: { maxHops?: number; asOf?: string; txAt?: string; limit?: number } = {},
+  ): GraphPath[] {
+    const actor = normalizeActorId(actorId);
+    const maxHops = Math.max(1, Math.min(4, opts.maxHops ?? 3));
+    const q = normalizeText(query);
+    if (!q) return [];
+
+    // 1) 收集有效图边（直读 L1，保证墓碑/supersede/极性过滤即时生效）
+    const edgePool = this.store.listRecallFacts(actor, {
+      asOf: opts.asOf,
+      txAt: opts.txAt,
+      includeHistory: !opts.asOf,
+      limit: 4000,
+    }).filter((f) => {
+      if (f.polarity !== "positive" || f.valueArity === undefined) return false;
+      if (!shouldProjectGraphEdge(f)) return false;
+      if (opts.asOf) {
+        if (f.temporal === "past" && !f.validFrom && !f.validTo) return false;
+        return true;
+      }
+      return f.status === "active" && f.temporal === "current";
+    });
+    if (edgePool.length === 0) return [];
+
+    // 2) 名称/别名 -> entityKey 解析（含别名表与实体表，避免硬编码昵称映射）
+    const nameToKeys = new Map<string, Set<string>>();
+    const registerName = (name: string, key: string) => {
+      const n = normalizeText(name);
+      if (!n) return;
+      if (!nameToKeys.has(n)) nameToKeys.set(n, new Set());
+      nameToKeys.get(n)!.add(key);
+    };
+    const keyDisplay = new Map<string, string>();
+    for (const ent of this.store.listEntities(actor)) {
+      registerName(ent.name, ent.entityKey);
+      registerName(ent.entityKey, ent.entityKey);
+      if (!keyDisplay.has(ent.entityKey)) keyDisplay.set(ent.entityKey, ent.name);
+    }
+    for (const al of this.store.listEntityAliases(actor)) {
+      registerName(al.alias, al.entityKey);
+    }
+    keyDisplay.set("user", "用户");
+    for (const f of edgePool) {
+      const fk = graphEntityKey(f.entity);
+      const tk = f.valueKey || graphEntityKey(f.value);
+      if (!keyDisplay.has(fk)) keyDisplay.set(fk, f.entity === "user" ? "用户" : f.entity);
+      if (!keyDisplay.has(tk)) keyDisplay.set(tk, f.value);
+      registerName(f.entity, fk);
+      registerName(f.value, tk);
+    }
+
+    const qLower = q.toLowerCase();
+    const nameSeeds = new Set<string>();
+    for (const [name, keys] of nameToKeys) {
+      if (name.length < 2 || name === "user") continue;
+      if (qLower.includes(name.toLowerCase())) for (const k of keys) nameSeeds.add(k);
+    }
+
+    // 第一跳关系锚点：「我朋友…/我表姐…/我同事…」把 BFS 起点锚定在关系对象（林晓/苏晴/周凯），
+    // 避免从「我」出发遍历无关分支，也避免把「我→朋友」占用多跳预算。
+    const relationSeeds = new Map<string, MemoryFact>();
+    const seedRelSpecs: Array<{ re: RegExp; match: (pred: string) => boolean }> = [
+      { re: /朋友|好友|\bfriend/i, match: (p) => /^(朋友|好友)$/.test(p) || /friend/i.test(p) },
+      { re: /表姐|表哥|表妹|表弟|堂姐|堂哥/, match: (p) => /表姐|表哥|表妹|表弟|堂姐|堂哥/.test(p) },
+      { re: /同事|同僚|\bcolleague|\bcoworker/i, match: (p) => /^(同事|同僚)$/.test(p) || /colleague|coworker/i.test(p) },
+      { re: /老婆|妻子|媳妇|\bwife/i, match: (p) => /^(老婆|妻子|媳妇)$/.test(p) },
+      { re: /老公|丈夫|\bhusband/i, match: (p) => /^(老公|丈夫)$/.test(p) },
+      { re: /女朋友|\bgirlfriend/i, match: (p) => /女朋友|对象/.test(p) },
+      { re: /男朋友|\bboyfriend/i, match: (p) => /男朋友|对象/.test(p) },
+      { re: /同学|室友|\bclassmate|\broommate/i, match: (p) => /^(同学|室友)$/.test(p) || /classmate|roommate/i.test(p) },
+      { re: /邻居|\bneighbor/i, match: (p) => /^邻居$/.test(p) },
+    ];
+    for (const spec of seedRelSpecs) {
+      if (!spec.re.test(q)) continue;
+      for (const f of edgePool) {
+        if (graphEntityKey(f.entity) !== "user") continue;
+        if (!spec.match(f.predicate) && !(f.value.length >= 2 && f.value.length <= 12 && q.includes(f.value) && spec.re.test(f.predicate))) continue;
+        const tk = f.valueKey || graphEntityKey(f.value);
+        if (!relationSeeds.has(tk)) relationSeeds.set(tk, f);
+      }
+    }
+    const explicitEntitySeeds = new Set<string>();
+    for (const k of nameSeeds) {
+      if (!relationSeeds.has(k)) explicitEntitySeeds.add(k);
+    }
+    const anchors = new Map<string, MemoryFact | undefined>();
+    for (const [k, link] of relationSeeds) anchors.set(k, link);
+    for (const k of explicitEntitySeeds) {
+      if (!anchors.has(k)) anchors.set(k, undefined);
+    }
+    if (anchors.size === 0 && (/我|自己|本人/.test(q) || nameSeeds.has("user"))) anchors.set("user", undefined);
+    if (anchors.size === 0) return [];
+
+    // 3) 无向邻接表：LLM 三元组偶有主宾倒置，检索按图连通性遍历、展示保留原始三元组
+    interface AdjEdge { fact: MemoryFact; next: string }
+    const adj = new Map<string, AdjEdge[]>();
+    for (const f of edgePool) {
+      const fk = graphEntityKey(f.entity);
+      const tk = f.valueKey || graphEntityKey(f.value);
+      if (fk === tk) continue;
+      if (!adj.has(fk)) adj.set(fk, []);
+      if (!adj.has(tk)) adj.set(tk, []);
+      adj.get(fk)!.push({ fact: f, next: tk });
+      adj.get(tk)!.push({ fact: f, next: fk });
+    }
+
+    const queryTokens = tokenSetForOverlap(q);
+    // 仅排除首尾实体锚点名的关系内容词重叠：避免“问 Caroline 的教育背景”仅靠人名重叠命中 Painting/LGBTQ 链
+    const relTokensOf = (pathFacts: MemoryFact[]) => {
+      const text = pathFacts.map((f) => `${f.predicate} ${f.value}`).join(" ");
+      return tokenSetForOverlap(text);
+    };
+    const scorePath = (pathFacts: MemoryFact[], linkFact?: MemoryFact): number => {
+      const last = pathFacts[pathFacts.length - 1]!;
+      const relTokens = relTokensOf(pathFacts);
+      let relOverlap = 0;
+      for (const t of queryTokens) if (relTokens.has(t)) relOverlap += 1;
+      const lastPredHit = queryMentionsPredicate(q, last.predicate);
+      let anyPredHit = false;
+      for (const f of pathFacts) if (queryMentionsPredicate(q, f.predicate)) anyPredHit = true;
+      // 多跳路径必须命中关系谓词/宾语内容或关系提示；仅靠实体人名重合的路径直接丢弃
+      if (relOverlap === 0 && !lastPredHit && !anyPredHit) return 0;
+      const allText = pathFacts.map((f) => `${f.entity !== "user" ? f.entity : ""}${f.predicate}${f.value}`).join(" ");
+      const allTokens = tokenSetForOverlap(allText);
+      let overlap = 0;
+      for (const t of queryTokens) if (allTokens.has(t)) overlap += 1;
+      let s = relOverlap * 3 + overlap * 1 + pathFacts.length * 0.5;
+      if (lastPredHit) s += 7;
+      if (anyPredHit) s += 3;
+      return s;
+    };
+
+    interface Found { pathFacts: MemoryFact[]; displayFacts: MemoryFact[]; score: number }
+    const found: Found[] = [];
+    const stack: Array<{ key: string; visited: Set<string>; pathFacts: MemoryFact[]; linkFact?: MemoryFact }> = [];
+    for (const [k, link] of anchors) {
+      stack.push({ key: k, visited: link ? new Set([k, "user"]) : new Set([k]), pathFacts: [], ...(link ? { linkFact: link } : {}) });
+    }
+
+    const HUB_DEGREE_LIMIT = 16;
+    const MAX_EXPANDED = 6000;
+    let expanded = 0;
+    while (stack.length > 0 && expanded < MAX_EXPANDED) {
+      const cur = stack.pop()!;
+      const budget = cur.linkFact ? Math.max(1, maxHops - 1) : maxHops;
+      if (cur.pathFacts.length >= budget) continue;
+      expanded += 1;
+      const nextEdges = adj.get(cur.key) ?? [];
+      for (const { fact: f, next: tk } of nextEdges) {
+        if (cur.visited.has(tk)) continue;
+        const nextPath = [...cur.pathFacts, f];
+        const isMultiHop = nextPath.length >= 2;
+        const directPredicateHit = queryMentionsPredicate(q, f.predicate);
+        if (isMultiHop || directPredicateHit) {
+          const sc = scorePath(nextPath, cur.linkFact);
+          if (sc > 0) {
+            const displayFacts = cur.linkFact && nextPath[0]?.id !== cur.linkFact.id ? [cur.linkFact, ...nextPath] : nextPath;
+            found.push({ pathFacts: nextPath, displayFacts, score: sc });
+          }
+        }
+        // 高度节点（如“喜欢/某通用爱好”交汇出的超级枢纽）可作为终点返回，但不继续作为中间桥扩散
+        if ((adj.get(tk)?.length ?? 0) > HUB_DEGREE_LIMIT) continue;
+        const visited = new Set(cur.visited);
+        visited.add(tk);
+        stack.push({ key: tk, visited, pathFacts: nextPath, ...(cur.linkFact ? { linkFact: cur.linkFact } : {}) });
+      }
+    }
+
+    found.sort((a, b) => b.score - a.score || b.pathFacts.length - a.pathFacts.length);
+    const out: GraphPath[] = [];
+    const seenText = new Set<string>();
+    for (const item of found) {
+      const chainFacts = item.displayFacts;
+      const firstEntity = graphEntityKey(chainFacts[0]!.entity);
+      const chainKeys = [firstEntity, ...chainFacts.map((f) => f.valueKey || graphEntityKey(f.value))];
+      const text = chainFacts
+        .map((f) => {
+          const subjLabel = f.entity === "user" ? "我" : f.entity;
+          return `${subjLabel}·${f.predicate}=${f.value}`;
+        })
+        .join(" → ");
+      const displayNodes = chainKeys.map((k, i) => (k === "user" ? "用户" : (i === 0 ? (chainFacts[0]!.entity === "user" ? "用户" : chainFacts[0]!.entity) : (keyDisplay.get(k) ?? k))));
+      if (seenText.has(text)) continue;
+      seenText.add(text);
+      out.push({ nodes: chainKeys, displayNodes, facts: chainFacts, text, hops: chainFacts.length, score: item.score });
+      if (out.length >= Math.max(1, Math.min(opts.limit ?? 4, 10))) break;
+    }
+    return out;
+  }
+
+  // ───────────────────────── 程序性记忆（做事规则） ─────────────────────────
+
+  recordProcedure(
+    actorId: string,
+    input: MemoryProcedureInput,
+  ): { ok: true; procedure: MemoryProcedure; created: boolean } | { ok: false; reason: string } {
+    const actor = normalizeActorId(actorId);
+    const instruction = sanitizeProcedureText(input.instruction);
+    if (!instruction || !input.evidenceQuote.trim()) return { ok: false, reason: "invalid_or_unsafe" };
+    const triggerKey = normalizeProcedureTrigger(input.triggerText || instruction.slice(0, 10));
+    if (!triggerKey) return { ok: false, reason: "empty_trigger" };
+
+    // 必须挂真实 user L0 且逐字证据在 L0 原文中（拒绝助手自述/工具输出/模型幻觉）
+    const ev = input.sourceEventId ? this.store.getEvent(actor, input.sourceEventId) : null;
+    let event = ev;
+    if (!event) {
+      const candidates = this.store.listEvents(actor, 300).filter((e) => isUserRole(e.speakerRole));
+      event = candidates.find((e) => locateQuoteInEventText(e.text, input.evidenceQuote) !== null) ?? null;
+    }
+    if (!event || !isUserRole(event.speakerRole)) return { ok: false, reason: "evidence_not_user" };
+    if (!locateQuoteInEventText(event.text, input.evidenceQuote)) return { ok: false, reason: "evidence_not_grounded" };
+
+    const tombstoneKey = `procedure:${triggerKey}`;
+    const hasTombstone = this.store
+      .listTombstones(actor)
+      .some((t) => t.targetKind === "predicate" && t.targetKey === tombstoneKey);
+    if (hasTombstone) return { ok: false, reason: "forgotten" };
+
+    const support = Math.max(1, input.supportCount ?? 1);
+    const status = input.explicit === false && support < 2 ? "candidate" : "active";
+    const existing = this.store.getProcedureByTrigger(actor, triggerKey, instruction);
+    if (existing) {
+      const nextSupport = existing.supportCount + 1;
+      const nextStatus = nextSupport >= 2 && existing.status !== "archived" ? "active" : existing.status;
+      this.store.updateProcedure(actor, existing.id, {
+        support_count: nextSupport,
+        status: nextStatus,
+        updated_at: this.now(),
+      });
+      return { ok: true, procedure: this.store.getProcedure(actor, existing.id)!, created: false };
+    }
+    const procedure = this.store.upsertProcedureRow({
+      id: `proc:${randomUUID()}`,
+      actorId: actor,
+      triggerText: input.triggerText || instruction.slice(0, 10),
+      triggerKey,
+      instruction,
+      status,
+      supportCount: support,
+      confidence: status === "active" ? 0.9 : 0.6,
+      sourceEventId: event.id,
+      evidenceQuote: input.evidenceQuote.trim(),
+      sourceRole: event.speakerRole,
+      metadataJson: JSON.stringify({ sourceRef: input.sourceRef ?? event.channel }),
+    });
+    return { ok: true, procedure, created: true };
+  }
+
+  /** 从用户原话抽取显式规则并写入程序性记忆（writePrimary 链路调用）。 */
+  learnProceduresFromUtterance(
+    actorId: string,
+    event: MemorySourceEvent,
+  ): MemoryProcedure[] {
+    if (!isUserRole(event.speakerRole) || isJunkUtterance(event.text)) return [];
+    const out: MemoryProcedure[] = [];
+    for (const draft of extractProceduralDrafts(event.text)) {
+      const res = this.recordProcedure(actorId, {
+        triggerText: draft.triggerText,
+        instruction: draft.instruction,
+        evidenceQuote: event.text,
+        sourceEventId: event.id,
+        sourceRef: event.channel,
+        explicit: true,
+      });
+      if (res.ok) out.push(res.procedure);
+    }
+    return out;
+  }
+
+  searchProcedures(actorId: string, query: string, opts: { limit?: number; includeCandidates?: boolean } = {}): MemoryProcedure[] {
+    const actor = normalizeActorId(actorId);
+    const statuses = opts.includeCandidates ? ["active", "candidate"] : ["active"];
+    const list = this.store.listProcedures(actor, statuses, 500);
+    const scored = list
+      .map((p) => ({ p, score: scoreProcedureMatch(p, query) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || b.p.supportCount - a.p.supportCount);
+    return scored.slice(0, Math.max(1, Math.min(opts.limit ?? 4, 10))).map((x) => x.p);
+  }
+
+  forgetProcedure(actorId: string, id: string): boolean {
+    const actor = normalizeActorId(actorId);
+    const p = this.store.getProcedure(actor, id);
+    if (!p) return false;
+    this.store.updateProcedure(actor, id, { status: "archived", updated_at: this.now() });
+    this.store.addTombstone(actor, "predicate", `procedure:${p.triggerKey}`, "user_forget_procedure");
+    return true;
+  }
+
+  feedbackProcedure(actorId: string, id: string, helpful: boolean): MemoryProcedure | null {
+    const actor = normalizeActorId(actorId);
+    const p = this.store.getProcedure(actor, id);
+    if (!p) return null;
+    if (!helpful) {
+      this.store.updateProcedure(actor, id, { status: "archived", updated_at: this.now() });
+      this.store.addTombstone(actor, "predicate", `procedure:${p.triggerKey}`, "negative_feedback");
+      return this.store.getProcedure(actor, id);
+    }
+    this.store.updateProcedure(actor, id, {
+      support_count: p.supportCount + 1,
+      status: "active",
+      confidence: Math.min(1, p.confidence + 0.03),
+      updated_at: this.now(),
+    });
+    return this.store.getProcedure(actor, id);
+  }
 }
 
 /**
  * 被 supersede 的旧行 valid_to：取新事实的观测时刻（observedAt）作为旧值失效时间；
  * 若该时刻早于旧值自身的 valid_from（异常/补录），退回旧值 valid_from，保证区间不倒挂。
  */
+function graphEntityKey(entity: string): string {
+  const e = normalizeText(entity || "user");
+  if (/^(我|本人|自己|user|self)$/i.test(e)) return "user";
+  return normalizeValueKey(e);
+}
+
+function shouldProjectGraphEdge(f: MemoryFact): boolean {
+  if (f.polarity !== "positive") return false;
+  if (RELATION_PREDICATES.has(f.predicate) || GRAPH_ATTRIBUTE_PREDICATES.has(f.predicate)) return true;
+  if (f.entity && f.entity !== "user") return true;
+  const meta = (f.metadata ?? {}) as Record<string, unknown>;
+  if (meta.objectIsEntity === true || meta.relation === true) return true;
+  return false;
+}
+
+function queryMentionsPredicate(query: string, predicate: string): boolean {
+  if (query.includes(predicate)) return true;
+  const hints: Record<string, RegExp> = {
+    朋友: /朋友|friend/i,
+    同事: /同事|coworker|colleague/i,
+    表姐: /表姐|表哥|cousin/i,
+    老板: /老板|boss/i,
+    总经理: /总经理|老板|总裁/i,
+    副总经理: /副总经理|副总|负责人|管理层/i,
+    妻子: /妻子|老婆|wife/i,
+    丈夫: /丈夫|老公|husband/i,
+    女儿: /女儿|daughter/i,
+    儿子: /儿子|son/i,
+    职业: /职业|工作|做什么|job|occupation|career/i,
+    工作地点: /在哪工作|哪里工作|工作地点|work/i,
+    居住地: /住哪|住在哪|居住地|live/i,
+    喜欢: /喜欢|爱好|爱干什么|like|love|hobby/i,
+    爱好: /爱好|喜欢|兴趣|hobby|like/i,
+    公司: /公司|company|work/i,
+    宠物: /宠物|猫|狗|叫什么|名字|pet|cat|dog/i,
+    开在: /哪条路|哪里|在哪|位置|地址|开在哪|where|location/i,
+    位于: /哪条路|哪里|在哪|位置|地址|位于|在哪条路|where|location/i,
+    名字: /名字|叫什么|叫啥|名称|name/i,
+    经营: /开.*店|经营|做什么生意/,
+    参加: /参加|加入|去|attend|join|go/i,
+  };
+  return hints[predicate]?.test(query) ?? false;
+}
+
+function tokenSetForOverlap(text: string): Set<string> {
+  const s = (text ?? "").toLowerCase();
+  const set = new Set<string>();
+  for (const w of s.match(/[a-z0-9]{2,}/g) ?? []) set.add(w);
+  const cjk = s.replace(/[a-z0-9\W_]+/g, "");
+  for (let i = 0; i < cjk.length - 1; i++) set.add(cjk.slice(i, i + 2));
+  return set;
+}
+
 function validToFor(existing: MemoryFact, boundary: string): string {
   const t = Date.parse(boundary);
   if (!Number.isFinite(t)) return new Date().toISOString();

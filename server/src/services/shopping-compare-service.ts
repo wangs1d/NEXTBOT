@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 /**
  * 购物比价服务（跨平台同款聚合 + 降价监控）。
  *
@@ -523,7 +524,7 @@ export class ShoppingCompareService {
   private loaded = false;
   /** 降价监控兜底轮询（事件唤醒为主 + 空转指数退避；见 adaptive-poll.ts） */
   private watchPoller: AdaptivePoll | null = null;
-  private loginWatchTimer: ReturnType<typeof setInterval> | null = null;
+  private loginWatchTimer: (() => void) | null = null;
   private started = false;
   /** 已自动续跑过的待登录会话 id（去重：一轮只自动交付一次） */
   private readonly autoResumed = new Set<string>();
@@ -1983,12 +1984,22 @@ export class ShoppingCompareService {
     this.watchPoller.start();
     // 登录自动检测（2026-11-21）：短周期 tick，独立定时器（降价监控是 60min）。
     if (LOGIN_AUTO_POLL_MS > 0) {
-      this.loginWatchTimer = setInterval(() => {
-        void this.pollPendingLogins().catch((err) => {
-          console.log(`[ShoppingCompare] 登录自动检测 tick 失败（忽略）: ${err}`);
-        });
-      }, LOGIN_AUTO_POLL_MS);
-      this.loginWatchTimer.unref?.();
+      this.loginWatchTimer = backgroundRuntime.schedule({
+        name: "shopping-compare-login-watch",
+        owner: "shopping",
+        criticality: "normal",
+        intervalMs: LOGIN_AUTO_POLL_MS,
+        firstDelayMs: LOGIN_AUTO_POLL_MS,
+        skipWhenBusy: true,
+        timeoutMs: 60_000,
+        run: async () => {
+          try {
+            await this.pollPendingLogins();
+          } catch (err) {
+            console.log(`[ShoppingCompare] 登录自动检测 tick 失败（忽略）: ${err}`);
+          }
+        },
+      });
     }
     console.log(`[ShoppingCompare] 降价监控已启动（事件唤醒 + 兜底轮询 base=${Math.round(this.watchTickMs / 60000)}min cap=${Math.round(capMs / 60000)}min，监控数=${this.watches.size}）；登录自动检测=${LOGIN_AUTO_POLL_MS > 0 ? `${LOGIN_AUTO_POLL_MS}ms` : "off"}`);
   }
@@ -1997,7 +2008,7 @@ export class ShoppingCompareService {
     this.watchPoller?.stop();
     this.watchPoller = null;
     if (this.loginWatchTimer) {
-      clearInterval(this.loginWatchTimer);
+      this.loginWatchTimer();
       this.loginWatchTimer = null;
     }
     this.started = false;

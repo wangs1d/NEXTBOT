@@ -880,8 +880,12 @@ test("configure：缺 url/token 报错；校验通过才写配置；地址归一
     assert.equal(ok.version, "2026.12.3");
     assert.equal(ok.entity_count, 1);
     assert.ok(existsSync(cfgPath), "校验通过后应写入配置");
-    const saved = JSON.parse(readFileSync(cfgPath, "utf8")) as { url: string; token: string };
-    assert.deepEqual(saved, { url: "http://192.168.1.10:8123", token: "good-token" });
+    const saved = JSON.parse(readFileSync(cfgPath, "utf8")) as { url: string; version: number; auth: string; credentials_encrypted: string };
+    assert.equal(saved.url, "http://192.168.1.10:8123");
+    assert.equal(saved.version, 2);
+    assert.equal(saved.auth, "long_lived");
+    assert.ok(saved.credentials_encrypted);
+    assert.ok(!readFileSync(cfgPath, "utf8").includes("good-token"), "令牌不得以明文落盘");
     assert.ok(!JSON.stringify(ok).includes("good-token"), "回执不得回显 token");
     // 校验请求带 Bearer
     const cfgCall = calls.find((c) => c.url.endsWith("/api/config"))!;
@@ -892,7 +896,7 @@ test("configure：缺 url/token 报错；校验通过才写配置；地址归一
     assert.equal(bad.ok, false);
     assert.match(String(bad.error), /连接 Home Assistant 失败/);
     assert.match(String(bad.error), /401|令牌/);
-    assert.deepEqual(JSON.parse(readFileSync(cfgPath, "utf8")), { url: "http://192.168.1.10:8123", token: "good-token" });
+    assert.deepEqual(JSON.parse(readFileSync(cfgPath, "utf8")), saved);
   } finally {
     if (prevCfg === undefined) delete process.env.NEXTBOT_HOME_ASSISTANT_CONFIG;
     else process.env.NEXTBOT_HOME_ASSISTANT_CONFIG = prevCfg;
@@ -1248,4 +1252,31 @@ test("link：未配置 HA 时返回 configured=false 与 configure 提示", asyn
     if (oldTok === undefined) delete process.env.NEXTBOT_HOME_ASSISTANT_TOKEN;
     else process.env.NEXTBOT_HOME_ASSISTANT_TOKEN = oldTok;
   }
+});
+
+test("HTTP 客户端：OAuth 401 时刷新一次并用新 token 重试，不重复死循环", async () => {
+  const calls: Array<{ url: string; authorization: string }> = [];
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const authorization = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+    calls.push({ url: String(input), authorization });
+    if (calls.length === 1) return new Response(JSON.stringify({ message: "Unauthorized" }), { status: 401 });
+    return new Response(JSON.stringify({ version: "2026.12.3", location_name: "NextBot Home" }), { status: 200 });
+  }) as typeof fetch;
+  let refreshes = 0;
+  const client = createHomeAssistantClient(
+    { url: "http://127.0.0.1:8123", token: "OLD" },
+    {
+      fetchImpl: fakeFetch,
+      onUnauthorized: async () => {
+        refreshes += 1;
+        return "NEW";
+      },
+    },
+  );
+  const result = await client.getConfig();
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.authorization, "Bearer OLD");
+  assert.equal(calls[1]?.authorization, "Bearer NEW");
+  assert.equal(refreshes, 1);
 });

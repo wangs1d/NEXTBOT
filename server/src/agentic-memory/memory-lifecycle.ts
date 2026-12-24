@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 import type { MemoryIndex as Memory } from "./memory-index.js";
 import { actorIdVariants } from "./actor-key.js";
 
@@ -117,7 +118,7 @@ const LLM_REVIEW_SYSTEM_PROMPT = [
 ].join("\n");
 
 export class AgenticMemoryLifecycleService {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private deletedNotifier: MemoryIndexDeletedNotifier | null = null;
   /**
    * 语义去重增量游标：只处理 updatedAt 晚于游标的记忆（新写入/被强化的），
@@ -194,12 +195,22 @@ export class AgenticMemoryLifecycleService {
     if (ttlDays <= 0 || intervalMin <= 0) return;
 
     const intervalMs = intervalMin * 60_000;
-    this.timer = setInterval(() => {
-      void this.runCycle().catch((err) =>
-        console.warn("[memory-lifecycle] cycle error:", err instanceof Error ? err.message : err),
-      );
-    }, intervalMs);
-    this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "memory-lifecycle-cycle",
+      owner: "memory",
+      criticality: "normal",
+      intervalMs,
+      firstDelayMs: intervalMs,
+      skipWhenBusy: true,
+      timeoutMs: 10 * 60_000,
+      run: async () => {
+        try {
+          await this.runCycle();
+        } catch (err) {
+          console.warn("[memory-lifecycle] cycle error:", err instanceof Error ? err.message : err);
+        }
+      },
+    });
 
     console.info(
       `[memory-lifecycle] started (TTL=${ttlDays}d/temp=${getMemoryTTLTemporaryDays()}d, ` +
@@ -210,7 +221,7 @@ export class AgenticMemoryLifecycleService {
 
   stop(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer();
       this.timer = null;
     }
   }

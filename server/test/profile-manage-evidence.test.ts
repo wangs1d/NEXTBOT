@@ -38,24 +38,14 @@ test("profile management: evidence-bearing edit/correction and actor-scoped pend
     assert.equal(correction.statusCode, 200);
     assert.ok(!facts.getRecallFacts("u").some((fact) => fact.value === "杭州"));
     const quote = "我写邮件时喜欢正式语气";
-    const pending = understandings.applyUnderstanding({ actorId: "u", topic: "语气", note: "写邮件时喜欢正式语气", kind: "preference",
+    // 画像/理解默认直接记下：needs_review 也不再挂起等确认
+    const direct = understandings.applyUnderstanding({ actorId: "u", topic: "语气", note: "写邮件时喜欢正式语气", kind: "preference",
       metadata: { epistemicStatus: "unverified", verification: "needs_review", scope: "邮件", evidence: [makeEvidence({ id: "e", text: quote, role: "user" }, quote)!] } })!.note;
-    // 换一个身份来确认别人的待核实记录 → 404（按 actor 隔离）
-    currentActor = "other";
-    const other = await post("/api/profile/manage/claim/review", { id: pending.id, action: "confirm" });
-    assert.equal(other.statusCode, 404);
-    currentActor = "u";
-    const confirmed = await post("/api/profile/manage/claim/review", { id: pending.id, action: "confirm" });
-    assert.equal(confirmed.statusCode, 200);
-    const active = understandings.getActiveUnderstandings("u")[0]!;
-    assert.equal(active.metadata?.scope, "邮件");
-    assert.equal(active.metadata?.verification, "grounded");
-    assert.equal(active.metadata?.evidence[0]?.sourceRef, "profile-manage:user-edit");
-    assert.equal((await post("/api/profile/manage/claim/review", { id: pending.id, action: "confirm" })).statusCode, 404);
-    const rejected = understandings.applyUnderstanding({ actorId: "u", topic: "爱好", note: "可能喜欢攀岩", kind: "other",
-      metadata: { epistemicStatus: "unverified", verification: "needs_review", evidence: [] } })!.note;
-    assert.equal((await post("/api/profile/manage/claim/review", { id: rejected.id, action: "reject" })).statusCode, 200);
-    assert.ok(!understandings.getActiveUnderstandings("u").some((note) => note.topic === "爱好"));
+    const active = understandings.getActiveUnderstandings("u").find((note) => note.id === direct.id);
+    assert.ok(active, "理解应直接生效");
+    assert.equal(active!.metadata?.scope, "邮件");
+    // 待确认审阅接口已随架构删除
+    assert.equal((await post("/api/profile/manage/claim/review", { id: direct.id, action: "confirm" })).statusCode, 404);
     const result = (await app.inject({ method: "GET", url: "/api/profile/manage?sessionId=s" })).json();
     assert.equal(result.facts[0].metadata.verification, "grounded");
     assert.equal(result.pendingClaims.length, 0);

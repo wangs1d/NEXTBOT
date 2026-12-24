@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // AgentChatService —— 通道 B · 主动闲聊（2026-12-22）。
 //
 // 通道 A（BriefingEvaluator）回答「后台扫到了什么，值不值得告诉他」；
@@ -214,7 +215,7 @@ export function buildAgentChatEvidence(ctx: AgentChatContext, nowMs: number): Ev
 export class AgentChatService {
   private readonly state: AgentChatState = {};
   private readonly nowFn: () => number;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private bootTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly inFlight = new Set<string>();
 
@@ -247,15 +248,23 @@ export class AgentChatService {
       void this.check();
     }, FIRST_DELAY_MS);
     if (typeof this.bootTimer.unref === "function") this.bootTimer.unref();
-    this.timer = setInterval(() => {
-      void this.check();
-    }, CHECK_INTERVAL_MS);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "proactivity-agent-chat",
+      owner: "proactivity",
+      criticality: "high",
+      intervalMs: CHECK_INTERVAL_MS,
+      firstDelayMs: CHECK_INTERVAL_MS,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: async () => {
+        await this.check();
+      },
+    });
     console.log("[AgentChat] 已启动（通道 B · 主动闲聊：统一上下文 → 模型判断 → 统一管道 / 五档统一控时机）");
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     if (this.bootTimer) clearTimeout(this.bootTimer);
     this.timer = null;
     this.bootTimer = null;

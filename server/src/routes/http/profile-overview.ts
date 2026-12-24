@@ -990,9 +990,8 @@ export function registerProfileOverviewRoutes(
       const { UserProfileStore } = await import(
         "../../services/user-personalization/user-profile-store.js"
       );
-      const { parseProfileLines, readProfileMeta, rebuildProfileMeta } = await import("../../brain/profile-lines-meta.js");
+      const { parseProfileLines, readProfileMeta } = await import("../../brain/profile-lines-meta.js");
       const markdown = await new UserProfileStore().read(actorId);
-      await rebuildProfileMeta(actorId, markdown);
       const meta = await readProfileMeta(actorId);
       const metaByLine = new Map(meta.map((m) => [`${m.section}:${m.line}`, m]));
       profileLines = parseProfileLines(markdown).map((p) => ({

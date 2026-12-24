@@ -1,4 +1,5 @@
 import { getDataDir } from "../config/data-dir.js";
+import { backgroundRuntime } from "./background-scheduler.js";
 import { decideMemoryAdmission } from "../memory-hub/admission.js";
 import type { MemoryManagerService } from "./memory-manager-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
@@ -521,7 +522,7 @@ function loadNightConfig(): NightModeConfig {
 
 export class NightlyMemoryTaskService {
   private readonly config: NightModeConfig;
-  private schedulerTimer: NodeJS.Timeout | null = null;
+  private schedulerRunning = false;
   /** 启动补跑定时器（见 scheduleBootCatchUp） */
   private catchUpTimer: NodeJS.Timeout | null = null;
   private isNightMode = false;
@@ -655,10 +656,20 @@ export class NightlyMemoryTaskService {
   }
 
   startScheduler(): void {
-    if (!this.config.enabled || this.schedulerTimer) return;
+    if (!this.config.enabled || this.schedulerRunning) return;
 
     this.updateNightMode();
-    this.schedulerTimer = setInterval(() => this.tick(), 60_000);
+    this.schedulerRunning = true;
+    backgroundRuntime.schedule({
+      name: "nightly-memory-tick",
+      owner: "memory",
+      criticality: "normal",
+      intervalMs: 60_000,
+      jitterRatio: 0.05,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: () => this.tick(),
+    });
     console.log(
       `[NightlyMemory] Scheduler started. Night mode: ${this.config.nightStartHour}:00-${this.config.nightEndHour}:00 (${this.config.timezone})`,
     );
@@ -699,9 +710,9 @@ export class NightlyMemoryTaskService {
   }
 
   stopScheduler(): void {
-    if (this.schedulerTimer) {
-      clearInterval(this.schedulerTimer);
-      this.schedulerTimer = null;
+    if (this.schedulerRunning) {
+      backgroundRuntime.cancel("nightly-memory-tick");
+      this.schedulerRunning = false;
     }
     if (this.catchUpTimer) {
       clearTimeout(this.catchUpTimer);
@@ -1467,6 +1478,7 @@ export class NightlyMemoryTaskService {
     recaps: number;
     questionsClosed: number;
     decay: { scanned: number; decayed: number; pruned: number };
+    importantDates: number;
   }> {
     const targets = actorIds ?? this.getAllActorIds();
     // 按目标账号收口悬空问句：禁止一次夜间巩固把其他用户的会话状态一并清掉
@@ -1479,6 +1491,17 @@ export class NightlyMemoryTaskService {
         if (digest.consolidateDayRecap(actorId)) recaps += 1;
       } catch (err) {
         console.error(`[NightlyMemory] day recap failed for ${actorId}:`, err);
+      }
+    }
+
+    // 重要日子回扫（2026-12-24）：从结构化事实/画像里补抽显式生日、纪念日（规则抽取，幂等），
+    // 给对话实时抽取漏掉的存量信息补链；由 create-app-services 注入，缺省跳过。
+    let importantDates = 0;
+    if (this.importantDateScanner) {
+      try {
+        importantDates = await this.importantDateScanner(targets);
+      } catch (err) {
+        console.warn("[NightlyMemory] important-date scan failed (ignored):", err);
       }
     }
 
@@ -1498,10 +1521,18 @@ export class NightlyMemoryTaskService {
 
     console.log(
       `[NightlyMemory] Consolidation pipeline: questionsClosed=${questionsClosed} recaps=${recaps} ` +
+        `importantDates=${importantDates} ` +
         `decay(scanned=${decay.scanned}/decayed=${decay.decayed}/pruned=${decay.pruned})`,
     );
-    return { recaps, questionsClosed, decay };
+    return { recaps, questionsClosed, decay, importantDates };
   }
+
+  /** 注入重要日子夜间回扫（create-app-services 接线；返回本轮新写入/更新的条数） */
+  setImportantDateScanner(fn: ((actorIds: string[]) => Promise<number>) | null): void {
+    this.importantDateScanner = fn;
+  }
+
+  private importantDateScanner: ((actorIds: string[]) => Promise<number>) | null = null;
 
   /** 注入遗忘衰减扫描（create-app-services 注册 MemoryForgettingController 时接线） */
   setDecayRunner(

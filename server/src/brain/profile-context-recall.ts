@@ -5,6 +5,7 @@ import { rerankTexts } from "../agentic-memory/reranker.js";
 import { deriveMemoryNeeds, profileFieldMatchesNeed, sensitiveMemoryAllowed } from "../agent/memory-needs.js";
 import type { StructuredFact, StructuredFactStore } from "../agentic-memory/structured-fact-store.js";
 import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "../agent/memory-context-candidate.js";
+import { buildPrimarySyncCandidates, searchPrimaryRecallCandidates } from "../agent/primary-memory-candidates.js";
 import { readProfileMeta, profileFilesRevision, parseProfileLines } from "./profile-lines-meta.js";
 import { UserProfileStore } from "../services/user-personalization/user-profile-store.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
@@ -119,6 +120,15 @@ export function profileRecallRevision(actorId: string): string {
     profileFilesRevision(actorId), peekMemorySuppressionStore()?.getRevision(actorId)]);
 }
 
+/** 缓存版本号同时覆盖主库变更：主库写/忘后 30s 旧 packet 立即失效。 */
+function combinedProfileRecallRevision(actorId: string): string {
+  const primary = getMemoryComponents().primary;
+  if (!primary) return profileRecallRevision(actorId);
+  let pRev = "";
+  try { pRev = primary.revision(actorId); } catch { /* ignore */ }
+  return contentRevision([profileRecallRevision(actorId), pRev]);
+}
+
 /** Identifies the vector space; a packet must not survive an embedding/config change. */
 export function profileEmbeddingRevision(): string {
   const endpoint = embeddingEndpointIdentity();
@@ -141,8 +151,9 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
   try {
     const components = getMemoryComponents();
     const needs = deriveMemoryNeeds(query);
-    if (!query.trim() || !needs.personalized) return undefined;
-    const revision = profileRecallRevision(actorId);
+    const graphOrTemporalQuery = /朋友|同事|老板|同事|妻子|丈夫|老婆|老公|宠物|以前|之前|去年|上个月|\d{4}年|\d{1,2}月|friend|works at|colleague|when did|where did/i.test(query);
+    if (!query.trim() || (!needs.personalized && !graphOrTemporalQuery)) return undefined;
+    const revision = combinedProfileRecallRevision(actorId);
     const meta = await readProfileMeta(actorId);
     const model = profileEmbeddingRevision();
     const key = contentRevision([actorId, sessionId, query.trim(), revision, model, meta]);
@@ -172,14 +183,35 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
       }
       // A stale sidecar after a failed paired write must never resurrect a deleted line.
       const actualLines = new Set(parseProfileLines(await new UserProfileStore().read(actorId)).map((line) => contentRevision([line.section, line.line])));
-      const admitted = pool.filter((item) => admitProfileCandidate(actorId, item) && (item.source !== "profile" || actualLines.has(item.id.slice("profile:".length))));
+      // 主库权威读取：search 结果 + 同步显式候选；主库覆盖的 current 字段剔除 legacy factStore 旧值
+      const primarySync = buildPrimarySyncCandidates(components.primary, actorId, query);
+      const primarySearch = await searchPrimaryRecallCandidates(components.primary, actorId, query, { limit: 10 });
+      const primaryById = new Map<string, MemoryContextCandidate>();
+      for (const c of [...primarySync.candidates, ...primarySearch]) {
+        const prev = primaryById.get(c.id);
+        if (!prev || (c.explicit && !prev.explicit)) primaryById.set(c.id, c);
+      }
+      const legacyPool = pool.filter((item) => !(item.source === "fact" && item.kind !== "memory_primary" && item.field &&
+        item.temporal === "current" && primarySync.activeCurrentFields.has(item.field)));
+      const admittedLegacy = legacyPool.filter((item) => admitProfileCandidate(actorId, item) && (item.source !== "profile" || actualLines.has(item.id.slice("profile:".length))));
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const candidates = await Promise.race([
-        rankProfileCandidates(admitted, query, { model }),
-        new Promise<MemoryContextCandidate[]>((resolve) => { timer = setTimeout(() => resolve(admitted.filter((item) => item.required || item.explicit)), 1200); }),
+      const rankedLegacy = await Promise.race([
+        rankProfileCandidates(admittedLegacy, query, { model }),
+        new Promise<MemoryContextCandidate[]>((resolve) => { timer = setTimeout(() => resolve(admittedLegacy.filter((item) => item.required || item.explicit)), 1200); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
+      const primaryList = [...primaryById.values()]
+        .filter((item) => admitProfileCandidate(actorId, item))
+        .sort((a, b) => Number(!!b.required) - Number(!!a.required) || Number(!!b.explicit) - Number(!!a.explicit) || b.relevance - a.relevance)
+        .slice(0, 10);
+      const mergedIds = new Set<string>();
+      const candidates: MemoryContextCandidate[] = [];
+      for (const item of [...primaryList, ...rankedLegacy]) {
+        if (mergedIds.has(item.id)) continue;
+        mergedIds.add(item.id);
+        candidates.push(item);
+      }
       // Do not publish a packet computed across a concurrent canonical write/forget.
-      if (revision !== profileRecallRevision(actorId) || model !== profileEmbeddingRevision()) return undefined;
+      if (revision !== combinedProfileRecallRevision(actorId) || model !== profileEmbeddingRevision()) return undefined;
       const packet = { key, actorId, sessionId, query: query.trim(), revision, model, at: Date.now(), candidates };
       boundedSet(packets, key, packet, MAX_PACKETS);
       return packet;
@@ -191,7 +223,7 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
 
 export function validProfileRecallPacket(packet: ProfileRecallPacket | undefined, actorId: string, query: string, sessionId = ""): boolean {
   return !!packet && packet.actorId === actorId && packet.sessionId === sessionId && packet.query === query.trim() &&
-    Date.now() - packet.at >= 0 && Date.now() - packet.at < TTL && packet.revision === profileRecallRevision(actorId) &&
+    Date.now() - packet.at >= 0 && Date.now() - packet.at < TTL && packet.revision === combinedProfileRecallRevision(actorId) &&
     packet.model === profileEmbeddingRevision();
 }
 

@@ -1,6 +1,7 @@
 import "dart:async";
 import "dart:io";
 import "dart:math" as math;
+import "dart:ui" as ui;
 
 import "package:flutter/gestures.dart" show EagerGestureRecognizer;
 import "package:flutter/material.dart";
@@ -40,6 +41,7 @@ import "mobile_agent_status_badge.dart";
 import "mobile_attach_panel.dart";
 import "mobile_chat_controller.dart";
 import "mobile_voice_input.dart";
+import "mobile_onboarding_intro_body.dart";
 import "mobile_theme.dart";
 import "mobile_top_agent_header.dart";
 import "mobile_top_entry_button.dart";
@@ -163,6 +165,15 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 值为 null 表示开麦成功，否则是开不了的具原因。
   Future<String?>? _voiceStart;
 
+  /// 「按住说话」半影反馈浮层（顶部单层呼吸白光 + 居中取消，2026-12-24 定稿）。
+  /// 通过根 Overlay 展示并 IgnorePointer，不遮挡原按住条手势、不改识别链路。
+  OverlayEntry? _voiceHoldOverlayEntry;
+  final ValueNotifier<bool> _voiceOverlayActive = ValueNotifier<bool>(false);
+  final ValueNotifier<double> _voiceLevelRaw = ValueNotifier<double>(0);
+  final ValueNotifier<bool> _voiceOverlayCancel = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _voiceOverlayFinalize = ValueNotifier<bool>(false);
+  Offset _voiceLastPointerGlobal = Offset.zero;
+
   /// 按住说话的识别器：端侧离线 SenseVoice（sherpa-onnx 分段伪流式），
   /// 独立实例，不与语音唤醒/旁白抢麦克风。
   late final MobileVoiceInput _voiceInput = MobileVoiceInput(
@@ -171,6 +182,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
       if (mounted) _voicePartial.value = text;
     },
     onFinal: (String text) => unawaited(_commitVoiceText(text)),
+    onLevel: (double level) {
+      if (mounted) _voiceLevelRaw.value = level;
+    },
     onError: (String message) {
       if (!mounted) return;
       _voicePartial.value = "";
@@ -179,6 +193,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
       });
+      _syncVoiceOverlayNotifiers();
       // 用户定稿：语音识别不展示任何错误文案，静默重置状态即可。
     },
   );
@@ -224,6 +239,33 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 控制器上的两个一次性信号 → 写进输入框 / 待发图片，并立刻清空信号。
     _controller.composerPrefill.addListener(_applyComposerPrefill);
     _controller.composerAttachments.addListener(_applyComposerAttachments);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureVoiceHoldOverlay();
+    });
+  }
+
+  /// 把语音浮层挂到根 Overlay 最顶层（盖住底部玻璃 tab 栏，形成完整底部拱形组件）。
+  /// 浮层自身 IgnorePointer，手指事件继续走原按住条的 Listener，手势不断链。
+  void _ensureVoiceHoldOverlay() {
+    if (_voiceHoldOverlayEntry != null) return;
+    final OverlayState? root = Overlay.maybeOf(context, rootOverlay: true);
+    if (root == null) return;
+    final OverlayEntry entry = OverlayEntry(
+      builder: (_) => _VoiceHoldBreathOverlay(
+        activeListenable: _voiceOverlayActive,
+        levelListenable: _voiceLevelRaw,
+        cancelListenable: _voiceOverlayCancel,
+        finalizeListenable: _voiceOverlayFinalize,
+      ),
+    );
+    _voiceHoldOverlayEntry = entry;
+    root.insert(entry);
+  }
+
+  void _syncVoiceOverlayNotifiers() {
+    _voiceOverlayActive.value = _voiceListening || _voiceFinalizing;
+    _voiceOverlayCancel.value = _voiceCancelArmed;
+    _voiceOverlayFinalize.value = _voiceFinalizing;
   }
 
   /// 外部预填文字 → 输入框（不覆盖用户正在输入的内容优先？这里是明确点击
@@ -284,6 +326,13 @@ class _MobileChatPageState extends State<MobileChatPage> {
     _composerFocus.dispose();
     _scroll.removeListener(_maybeLoadOlderHistory);
     _scroll.dispose();
+    _voiceOverlayActive.value = false;
+    _voiceHoldOverlayEntry?.remove();
+    _voiceHoldOverlayEntry = null;
+    _voiceOverlayActive.dispose();
+    _voiceLevelRaw.dispose();
+    _voiceOverlayCancel.dispose();
+    _voiceOverlayFinalize.dispose();
     _voiceInput.dispose();
     _voicePartial.dispose();
     // 仅当控制器是自建时才负责释放;外部注入的由根组件管理。
@@ -309,7 +358,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
         preferredSize: const Size.fromHeight(_kMobileTopBarHeight),
         child: SelectedBuilder(
           listenable: _controller,
-          select: () => (_controller.isSideChatActive, _controller.activeSideTitle),
+          select: () =>
+              (_controller.isSideChatActive, _controller.activeSideTitle),
           builder: (context, _) => _buildTopBar(context, p),
         ),
       ),
@@ -319,7 +369,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
           // 曾让用户以为消息已发出，实际全沉在离线队列。
           SelectedBuilder(
             listenable: _controller,
-            select: () => (_controller.isConnected, _controller.hasConnectedOnce),
+            select: () =>
+                (_controller.isConnected, _controller.hasConnectedOnce),
             builder: (context, _) => _buildConnectionBanner(context, p),
           ),
           Expanded(
@@ -352,7 +403,11 @@ class _MobileChatPageState extends State<MobileChatPage> {
           _buildAgentStatusBadge(),
           SelectedBuilder(
             listenable: _controller,
-            select: () => (_controller.errorMessage, _controller.isPlanFlowActive, _controller.isSideChatActive),
+            select: () => (
+              _controller.errorMessage,
+              _controller.isPlanFlowActive,
+              _controller.isSideChatActive
+            ),
             builder: (context, _) => _buildInputBar(context, p),
           ),
           // 附件面板就地展开在输入框下方（2026-12-14 第三次定稿）：
@@ -388,9 +443,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 物理高度 = 状态栏 + 顶栏内名字底边（新顶栏 118 - 底部留白 ≈ 106）。
   Shader _topFadeMaskShader(Rect bounds) {
     final double h = bounds.height;
-    final double fadePx = MediaQuery.paddingOf(context).top +
-        _kMobileTopBarHeight -
-        12;
+    final double fadePx =
+        MediaQuery.paddingOf(context).top + _kMobileTopBarHeight - 12;
     return LinearGradient(
       begin: Alignment.topCenter,
       end: Alignment.bottomCenter,
@@ -472,8 +526,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // `isProcessing` 在整段生成期间恒真 → 每 16ms 一次 notify 都重启
     // 220ms 滚动动画，且用户生成中上翻历史会被反复拽回底部。
     // reverse 列表 offset 0 恒锚最新消息，正文变长时无需主动滚动即跟随。
-    final bool needScroll = count != _lastMessageCount ||
-        revision != _lastPlanFlowRevision;
+    final bool needScroll =
+        count != _lastMessageCount || revision != _lastPlanFlowRevision;
     _lastMessageCount = count;
     _lastPlanFlowRevision = revision;
     if (!needScroll) return;
@@ -591,6 +645,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
       });
+      _syncVoiceOverlayNotifiers();
       unawaited(HapticFeedback.selectionClick());
     }
     final PermissionStatus mic = await Permission.microphone.request();
@@ -598,6 +653,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (mic != PermissionStatus.granted) {
       _voiceHolding = false;
       setState(() => _voiceListening = false);
+      _syncVoiceOverlayNotifiers();
       // 用户定稿：不展示任何语音文案提示，静默退出。
       return;
     }
@@ -609,6 +665,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (failure != null) {
       _voiceHolding = false;
       setState(() => _voiceListening = false);
+      _syncVoiceOverlayNotifiers();
       // 用户定稿：不展示任何语音文案提示，静默退出。
       return;
     }
@@ -616,13 +673,21 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (!_voiceHolding) unawaited(_voiceInput.stopAndFinalize());
   }
 
-  /// 收音中手指上滑过阈值即进入「松开 取消」态（按住条/气泡变红反馈）。
+  /// 收音中手指上滑过阈值或移到居中「取消」胶囊上即进入取消态。
   void _updateVoiceDrag(double dy) {
     if (!_voiceListening) return;
     _voiceDragDy += dy;
-    final bool armed = _voiceDragDy < -64;
+    final Size screen = MediaQuery.sizeOf(context);
+    final Rect cancelRect = Rect.fromCenter(
+      center: Offset(screen.width / 2, screen.height - 182),
+      width: 152,
+      height: 60,
+    );
+    final bool overCancel = cancelRect.contains(_voiceLastPointerGlobal);
+    final bool armed = _voiceDragDy < -64 || overCancel;
     if (armed != _voiceCancelArmed) {
       setState(() => _voiceCancelArmed = armed);
+      _syncVoiceOverlayNotifiers();
       if (armed) unawaited(HapticFeedback.lightImpact());
     }
   }
@@ -642,14 +707,20 @@ class _MobileChatPageState extends State<MobileChatPage> {
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
       });
+      _syncVoiceOverlayNotifiers();
       await _voiceInput.cancel();
       return;
     }
     // 松手先亮「正在识别…」：尾音收尾/积压排空那几百毫秒不再是无声干等。
     setState(() => _voiceFinalizing = true);
+    _syncVoiceOverlayNotifiers();
     await _voiceInput.stopAndFinalize();
     if (mounted && _voiceFinalizing) {
-      setState(() => _voiceFinalizing = false);
+      setState(() {
+        _voiceFinalizing = false;
+        _voiceListening = false;
+      });
+      _syncVoiceOverlayNotifiers();
     }
   }
 
@@ -663,6 +734,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
       _voiceFinalizing = false;
       _voiceCancelArmed = false;
     });
+    _syncVoiceOverlayNotifiers();
     if (spoken.isEmpty) return;
     _input.text = spoken;
     _canSend = _canSendNow();
@@ -702,8 +774,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (_controller.planFlow?.busy == true) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(
-            content: Text("上一步还在处理，请稍候再发"),
-            duration: Duration(seconds: 2)),
+            content: Text("上一步还在处理，请稍候再发"), duration: Duration(seconds: 2)),
       );
       return false;
     }
@@ -716,8 +787,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
       if (mounted) {
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           const SnackBar(
-              content: Text("消息未发出，请稍候重试"),
-              duration: Duration(seconds: 2)),
+              content: Text("消息未发出，请稍候重试"), duration: Duration(seconds: 2)),
         );
       }
       return false;
@@ -1010,7 +1080,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
   Widget _buildMessageList(BuildContext context, MobilePalette p) {
     final List<ChatMessage> messages = _controller.messages;
     // 微信式未读语音连播：把本会话语音按时间正序喂给协调器（messages 本身即正序）。
-    VoicePlaybackQueue.instance.setQueue(VoicePlaybackItem.fromMessages(messages));
+    VoicePlaybackQueue.instance
+        .setQueue(VoicePlaybackItem.fromMessages(messages));
     // One index per list build, not one linear history scan per retained row.
     final Map<String, int> messageIndexes = <String, int>{};
     for (int i = 0; i < messages.length; i++) {
@@ -1044,78 +1115,80 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 顶部溶解淡出由 build 里的 ShaderMask/dstIn 统一承接（与电脑端同款），
     // 本列表自身不再挂任何遮罩——保持列表逻辑单一。
     return SelectionArea(
-        child: ListView.builder(
-          controller: _scroll,
-          reverse: !openingOnly,
-          padding: EdgeInsets.fromLTRB(MobileTheme.messageSidePadding,
-              openingOnly ? 24 : 6, MobileTheme.messageSidePadding, 8),
-          itemCount:
-              messageCount + flowOffset + (typing ? 1 : 0) + (loadingOlder ? 1 : 0),
-          // 按消息 id 复用 Element（2026-11-11 闪卡根治）：reverse 列表下每追加
-          // 一条消息（用户气泡 / turn_started 空占位），所有已有消息的 index 都
-          // 后移一格；无 key 时 Sliver 按位置匹配，相邻消息 widget 结构不同就整
-          // 棵子树重建——AgentResultCard 的入场动画重播，表现为「提问时卡片闪
-          // 一下」。key + findChildIndexCallback 让漂移后仍按 id 找回旧 Element。
-          findChildIndexCallback: (Key key) {
-            if (key is ValueKey<String> && key.value == "plan-flow") {
-              return showPlanFlow ? 0 : null;
-            }
-            if (key is! ValueKey<String>) return null;
-            final int? msgIndex = messageIndexes[key.value];
-            if (msgIndex == null) return null;
-            final int viewIndex =
-                openingOnly ? msgIndex : messageCount - 1 - msgIndex;
-            final int typedIndex = viewIndex + flowOffset;
-            if (typing && typedIndex >= messageCount + flowOffset) return null;
-            return typedIndex;
-          },
-          itemBuilder: (context, index) {
-            // 内联规划流固定钉在 reverse 列表 index 0（视觉最底部）。
-            if (showPlanFlow && index == 0) {
-              return KeyedSubtree(
-                key: const ValueKey<String>("plan-flow"),
-                child: TravelPlanInlineFlowView(
-                  controller: planFlow,
-                  agentName: (AgentNameStore.instance.name.value ??
-                          widget.agentName ??
-                          "")
-                      .trim(),
-                  onOpenPlan: TravelPlanLauncher.openPlanById,
-                  onClose: _controller.closePlanFlow,
-                  onFocusComposer: () =>
-                      FocusScope.of(context).requestFocus(_composerFocus),
-                ),
-              );
-            }
-            final int viewIndex = index - flowOffset;
-            if (typing && viewIndex == messageCount) {
-              return _buildTypingBubble(p);
-            }
-            // 更早一端的加载条（2026-12-21）：反向列表里 index 最大 = 视觉最上。
-            if (loadingOlder &&
-                !openingOnly &&
-                viewIndex == messageCount + (typing ? 1 : 0)) {
-              return const Padding(
-                padding: EdgeInsets.symmetric(vertical: 10),
-                child: Center(
-                  child: SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                ),
-              );
-            }
-            // 正向列表（开场介绍）index 即消息顺序；reverse 列表 index 0 是最新。
-            final ChatMessage m = _controller.messages[
-                openingOnly ? viewIndex : messageCount - 1 - viewIndex];
+      child: ListView.builder(
+        controller: _scroll,
+        reverse: !openingOnly,
+        padding: EdgeInsets.fromLTRB(MobileTheme.messageSidePadding,
+            openingOnly ? 24 : 6, MobileTheme.messageSidePadding, 8),
+        itemCount: messageCount +
+            flowOffset +
+            (typing ? 1 : 0) +
+            (loadingOlder ? 1 : 0),
+        // 按消息 id 复用 Element（2026-11-11 闪卡根治）：reverse 列表下每追加
+        // 一条消息（用户气泡 / turn_started 空占位），所有已有消息的 index 都
+        // 后移一格；无 key 时 Sliver 按位置匹配，相邻消息 widget 结构不同就整
+        // 棵子树重建——AgentResultCard 的入场动画重播，表现为「提问时卡片闪
+        // 一下」。key + findChildIndexCallback 让漂移后仍按 id 找回旧 Element。
+        findChildIndexCallback: (Key key) {
+          if (key is ValueKey<String> && key.value == "plan-flow") {
+            return showPlanFlow ? 0 : null;
+          }
+          if (key is! ValueKey<String>) return null;
+          final int? msgIndex = messageIndexes[key.value];
+          if (msgIndex == null) return null;
+          final int viewIndex =
+              openingOnly ? msgIndex : messageCount - 1 - msgIndex;
+          final int typedIndex = viewIndex + flowOffset;
+          if (typing && typedIndex >= messageCount + flowOffset) return null;
+          return typedIndex;
+        },
+        itemBuilder: (context, index) {
+          // 内联规划流固定钉在 reverse 列表 index 0（视觉最底部）。
+          if (showPlanFlow && index == 0) {
             return KeyedSubtree(
-              key: ValueKey<String>(m.messageId),
-              child: _buildMessageItem(context, m, p),
+              key: const ValueKey<String>("plan-flow"),
+              child: TravelPlanInlineFlowView(
+                controller: planFlow,
+                agentName: (AgentNameStore.instance.name.value ??
+                        widget.agentName ??
+                        "")
+                    .trim(),
+                onOpenPlan: TravelPlanLauncher.openPlanById,
+                onClose: _controller.closePlanFlow,
+                onFocusComposer: () =>
+                    FocusScope.of(context).requestFocus(_composerFocus),
+              ),
             );
-          },
-        ),
-      );
+          }
+          final int viewIndex = index - flowOffset;
+          if (typing && viewIndex == messageCount) {
+            return _buildTypingBubble(p);
+          }
+          // 更早一端的加载条（2026-12-21）：反向列表里 index 最大 = 视觉最上。
+          if (loadingOlder &&
+              !openingOnly &&
+              viewIndex == messageCount + (typing ? 1 : 0)) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: Center(
+                child: SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            );
+          }
+          // 正向列表（开场介绍）index 即消息顺序；reverse 列表 index 0 是最新。
+          final ChatMessage m = _controller
+              .messages[openingOnly ? viewIndex : messageCount - 1 - viewIndex];
+          return KeyedSubtree(
+            key: ValueKey<String>(m.messageId),
+            child: _buildMessageItem(context, m, p),
+          );
+        },
+      ),
+    );
   }
 
   /// 单条消息 → widget 的分发（不含 key 外壳，见 _buildMessageList）。
@@ -1210,13 +1283,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
       );
     }
     if (!isUser) {
-      // 首启引导·取名卡（2026-11-09 改版）：开场白第二泡自带候选名，
-      // 问题正文与候选名列表合在同一个助手气泡块里（主动推送，无需
-      // 用户先说话），点选即把答复以用户身份发出。
-      final List<String> nameChoices = m.nameChoices ?? const <String>[];
-      if (nameChoices.isNotEmpty) {
-        return _buildNameChoicesCard(context, m, nameChoices, p);
-      }
+      // 取名卡已删除（2026-12-24）：开场白为单条纯文本，不再有候选名卡片。
       // 气泡外独立卡·全量外移（2026-11-10 泛化）：气泡只装文字，
       // 所有结果卡一律全宽渲染在气泡下方。此前只有 travel_itinerary
       // 与 reminder_confirm 外移，其余卡（种草选择卡/需求确认卡等）
@@ -1276,68 +1343,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
     return AgentResultCard(data: data, onUserAction: onAction);
   }
 
-  /// 首启引导·取名卡（2026-11-09 改版，对照参考稿）：问题正文 + 候选名
-  /// 整行铺满列表合在同一个助手气泡块里；配色全部走 [MobilePalette]
-  /// （与主题一致，浅深色自适应）。点选即把答复以用户身份发出（走原发
-  /// 消息链路，服务端据此走统一改名管道）。
-  Widget _buildNameChoicesCard(
-    BuildContext context,
-    ChatMessage m,
-    List<String> choices,
-    MobilePalette p,
-  ) {
-    final String title = m.text.trim().isNotEmpty
-        ? m.text.trim()
-        : (m.nameCardTitle ?? "").trim();
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
-        width: double.infinity,
-        constraints: BoxConstraints(
-          maxWidth:
-              MobileTheme.messageMaxWidth(MediaQuery.sizeOf(context).width),
-        ),
-        margin: const EdgeInsets.symmetric(vertical: 5),
-        padding: const EdgeInsets.fromLTRB(15, 9, 15, 4),
-        decoration: BoxDecoration(
-          color: p.assistantBubble,
-          borderRadius: const BorderRadius.only(
-            topLeft: Radius.circular(6),
-            topRight: Radius.circular(MobileTheme.bubbleRadius),
-            bottomLeft: Radius.circular(MobileTheme.bubbleRadius),
-            bottomRight: Radius.circular(MobileTheme.bubbleRadius),
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            if (title.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8, left: 2, right: 2),
-                child: Text(
-                  title,
-                  style: TextStyle(
-                    color: p.assistantBubbleText,
-                    fontSize: 13.5,
-                    height: 1.45,
-                  ),
-                ),
-              ),
-            for (final String name in choices) _buildNameChoiceRow(name, p),
-            // 末尾：自己起名（2026-11-09 反馈）——候选名之外留一个输入框，
-            // 填完回车或点右侧圆钮即以用户身份发出，与点选候选名同一条链路。
-            _CustomNameInput(
-              palette: p,
-              onSubmit: (String name) =>
-                  unawaited(_controller.send("就叫你「$name」吧")),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   /// 「正在输入」气泡（首启引导两泡之间的停顿）：与助手气泡同形同色，
   /// 三点依次呼吸；下一泡落屏时它随之消失。
   Widget _buildTypingBubble(MobilePalette p) {
@@ -1360,41 +1365,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  /// 候选名一行（参考稿样式）：整行铺满的圆角块（页面底色 + divider 描边），
-  /// 点整行即选中。
-  Widget _buildNameChoiceRow(String name, MobilePalette p) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Material(
-        color: p.background,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: p.divider),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: () => unawaited(_controller.send("就叫你「$name」吧")),
-          child: SizedBox(
-            width: double.infinity,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              child: Text(
-                name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
+  
   /// 接驳确认卡（agent.transfer_reminder，2026-10-18）：行程段临近到达时
   /// 服务端推送。卡面 = 提醒文案 + 出发地→目的地 + 到达时刻 + 车次/航班号，
   /// pending 给「帮我叫车/不用了」两个一键回复；点击经控制器走现有发消息
@@ -1849,8 +1820,11 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 的那份正文」判结构，页面侧自读 m.text 会在「信封 text 块带全文、
     // finalText 只剩一句/为空」的轮次上判反（2026-11-21 根修）。
     // 外移卡（excludeCardTypes）不在泡里，不能撑宽气泡（2026-11-24 根修）。
-    final bool wideAssistant = !isUser &&
-        assistantBodyNeedsWideWidth(m, excludeCardTypes: excludeCardTypes);
+    final bool isOnboardingIntro = !isUser &&
+        isMobileOnboardingIntroMessage(m.messageId);
+    final bool wideAssistant = isOnboardingIntro ||
+        (!isUser &&
+            assistantBodyNeedsWideWidth(m, excludeCardTypes: excludeCardTypes));
     final double screenWidth = MediaQuery.sizeOf(context).width;
     // 「为什么是现在」（§3.10，2026-11-23）：只有带 why 的主动消息泡响应长按，
     // 普通助手回复 / 用户泡维持原手势（文本选择归外层 SelectionArea 管）。
@@ -1954,21 +1928,24 @@ class _MobileChatPageState extends State<MobileChatPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  _AssistantBody(
-                    message: m,
-                    cs: Theme.of(context).colorScheme,
-                    // 卡片动作：带 messageId 交给控制器——有 cardAction 的按钮走
-                    // card.action（只换这张卡，不产生消息），其余仍走
-                    // chat.user_action（与桌面端 _handleCardAction 同协议）。
-                    onUserAction: (AgentResultAction action,
-                            {required AgentResultData cardData}) =>
-                        _controller.sendCardAction(
-                      action,
-                      cardData: cardData,
-                      messageId: m.messageId,
+                  if (isOnboardingIntro)
+                    MobileOnboardingIntroBody(text: m.text, palette: p)
+                  else
+                    _AssistantBody(
+                      message: m,
+                      cs: Theme.of(context).colorScheme,
+                      // 卡片动作：带 messageId 交给控制器——有 cardAction 的按钮走
+                      // card.action（只换这张卡，不产生消息），其余仍走
+                      // chat.user_action（与桌面端 _handleCardAction 同协议）。
+                      onUserAction: (AgentResultAction action,
+                              {required AgentResultData cardData}) =>
+                          _controller.sendCardAction(
+                        action,
+                        cardData: cardData,
+                        messageId: m.messageId,
+                      ),
+                      excludeCardTypes: excludeCardTypes,
                     ),
-                    excludeCardTypes: excludeCardTypes,
-                  ),
                   // 主动消息的动作按钮直接内联在气泡里（2026-12-03）：不再用
                   // 底部半屏页承载，和正常对话一样留在对话流里点。
                   if ((m.notifyActions ?? const <NotifyAction>[]).isNotEmpty)
@@ -2227,10 +2204,10 @@ class _MobileChatPageState extends State<MobileChatPage> {
                               planFlowActive: _controller.isPlanFlowActive,
                             ),
                             hintStyle: TextStyle(
-                              color:
-                                  Theme.of(context).brightness == Brightness.dark
-                                      ? const Color(0xFF8C8C8C)
-                                      : p.textMuted,
+                              color: Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? const Color(0xFF8C8C8C)
+                                  : p.textMuted,
                               fontSize: 13.5,
                             ),
                             // 文案两侧留呼吸距离：左与拍照钮、右与模式钮。
@@ -2253,7 +2230,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 打字态是「圆圈 + 圆点 + 两道声波」的语音符号；说话态是圆圈键盘。
   /// 三个图标（相机/键盘/加号）视觉尺寸统一为 [kComposerIconSize]。
   Widget _buildVoiceModeButton(MobilePalette p, {required bool dark}) {
-    final Color color = dark ? const Color(0xFFE8E8E8) : const Color(0xFF111111);
+    final Color color =
+        dark ? const Color(0xFFE8E8E8) : const Color(0xFF111111);
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _toggleVoiceMode,
@@ -2296,8 +2274,15 @@ class _MobileChatPageState extends State<MobileChatPage> {
       },
       child: Listener(
         behavior: HitTestBehavior.opaque,
-        onPointerDown: (_) => unawaited(_beginVoiceHold()),
-        onPointerMove: (event) => _updateVoiceDrag(event.delta.dy),
+        onPointerDown: (event) {
+          _voiceLastPointerGlobal = event.position;
+          _updateVoiceDrag(0);
+          unawaited(_beginVoiceHold());
+        },
+        onPointerMove: (event) {
+          _voiceLastPointerGlobal = event.position;
+          _updateVoiceDrag(event.delta.dy);
+        },
         onPointerUp: (_) => unawaited(_endVoiceHold()),
         onPointerCancel: (_) => unawaited(_endVoiceHold()),
         child: AnimatedContainer(
@@ -2316,9 +2301,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
           // 上滑进入取消态显示「松开 取消」；静止时「按住 说话」。取消保留红色反馈。
           child: Text(
             live
-                ? (cancel
-                    ? "松开 取消"
-                    : (_voiceFinalizing ? "正在识别…" : "松开 发送"))
+                ? (cancel ? "松开 取消" : (_voiceFinalizing ? "正在识别…" : "松开 发送"))
                 : "按住 说话",
             style: TextStyle(
               fontSize: 17,
@@ -2551,100 +2534,6 @@ bool _assistantBubbleHasVisibleText(ChatMessage m) {
     }
   }
   return false;
-}
-
-/// 取名卡末尾的「自己起个名字」输入框（2026-11-09 反馈）。
-///
-/// 候选名之外的另一条路：输入 1–12 字 → 回车或点右侧圆钮 → 以用户身份把
-/// 「就叫你「X」吧」发出去（与点选候选名走同一条发消息链路，改名仍由服务端
-/// 确定性管道落库，不额外开后门）。
-class _CustomNameInput extends StatefulWidget {
-  const _CustomNameInput({required this.palette, required this.onSubmit});
-
-  final MobilePalette palette;
-  final ValueChanged<String> onSubmit;
-
-  @override
-  State<_CustomNameInput> createState() => _CustomNameInputState();
-}
-
-class _CustomNameInputState extends State<_CustomNameInput> {
-  final TextEditingController _ctrl = TextEditingController();
-  bool _canSend = false;
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final String name = _ctrl.text.trim();
-    if (name.isEmpty) return;
-    _ctrl.clear();
-    setState(() => _canSend = false);
-    widget.onSubmit(name);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final MobilePalette p = widget.palette;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Container(
-        padding: const EdgeInsets.only(left: 12, right: 5, top: 3, bottom: 3),
-        decoration: BoxDecoration(
-          color: p.background,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: p.divider),
-        ),
-        child: Row(
-          children: <Widget>[
-            Expanded(
-              child: TextField(
-                controller: _ctrl,
-                maxLength: 12,
-                textInputAction: TextInputAction.done,
-                cursorColor: p.textPrimary,
-                style: TextStyle(color: p.textPrimary, fontSize: 14),
-                decoration: InputDecoration(
-                  isDense: true,
-                  counterText: "",
-                  border: InputBorder.none,
-                  hintText: "自己取一个…",
-                  hintStyle: TextStyle(color: p.textMuted, fontSize: 13.5),
-                  contentPadding: const EdgeInsets.symmetric(vertical: 6),
-                ),
-                onChanged: (String v) {
-                  final bool now = v.trim().isNotEmpty;
-                  if (now != _canSend) setState(() => _canSend = now);
-                },
-                onSubmitted: (_) => _submit(),
-              ),
-            ),
-            const SizedBox(width: 6),
-            SizedBox(
-              width: 30,
-              height: 30,
-              child: Material(
-                color: _canSend ? p.accent : p.divider,
-                shape: const CircleBorder(),
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: _canSend ? _submit : null,
-                  child: Icon(
-                    Icons.arrow_upward_rounded,
-                    size: 17,
-                    color: _canSend ? p.onAccent : p.textMuted,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 /// 三点「正在输入」：依次呼吸，只在开场白两泡之间短暂出现。
@@ -2956,23 +2845,19 @@ class _ComposerCameraPainter extends CustomPainter {
       ..moveTo(body.left + r, body.top)
       // 左半：交接圆角 → 外撇侧壁 → 顶角圆角
       ..lineTo(cx - humpBaseHalf - baseTangent, body.top)
+      ..quadraticBezierTo(cx - humpBaseHalf, body.top,
+          cx - humpBaseHalf + ux * baseTangent, body.top + uy * baseTangent)
+      ..lineTo(cx - humpTopHalf - ux * topTangent, humpTop - uy * topTangent)
       ..quadraticBezierTo(
-          cx - humpBaseHalf,
-          body.top,
-          cx - humpBaseHalf + ux * baseTangent,
-          body.top + uy * baseTangent)
-      ..lineTo(
-          cx - humpTopHalf - ux * topTangent, humpTop - uy * topTangent)
-      ..quadraticBezierTo(cx - humpTopHalf, humpTop,
-          cx - humpTopHalf + topTangent, humpTop)
+          cx - humpTopHalf, humpTop, cx - humpTopHalf + topTangent, humpTop)
       ..lineTo(cx + humpTopHalf - topTangent, humpTop)
       // 右半：镜像的顶角圆角 → 外撇侧壁 → 交接圆角
       ..quadraticBezierTo(cx + humpTopHalf, humpTop,
           cx + humpTopHalf + ux * topTangent, humpTop - uy * topTangent)
       ..lineTo(
           cx + humpBaseHalf - ux * baseTangent, body.top + uy * baseTangent)
-      ..quadraticBezierTo(
-          cx + humpBaseHalf, body.top, cx + humpBaseHalf + baseTangent, body.top)
+      ..quadraticBezierTo(cx + humpBaseHalf, body.top,
+          cx + humpBaseHalf + baseTangent, body.top)
       ..lineTo(body.right - r, body.top)
       ..arcToPoint(Offset(body.right, body.top + r), radius: Radius.circular(r))
       ..lineTo(body.right, body.bottom - r)
@@ -3040,4 +2925,454 @@ class _ComposerPlusPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ComposerPlusPainter oldDelegate) =>
       oldDelegate.color != color;
+}
+
+/// 按住说话半影浮层（2026-12-24 用户定稿，设计稿 docs/design/voice-hold-arc-white）：
+///  - 半影背景：全屏 rgba(10,10,12,0.34) + 2.5px 模糊 + 组件区局部径向暗遮挡，
+///    背景对话历史仍可见；无任何顶部文案；
+///  - 底部拱形深灰底盘 + 正居中上侧「取消」（无转文字）；
+///  - 呼吸白光只做一小层薄带固定在底盘顶部最外沿（两条同心柔光贴合同一路径，
+///    绝不用错位多描边造成重影），正向跟随音量明暗/粗细/柔光；两侧与底部不发光；
+///  - 取消态白光全灭、取消键变红。整层 IgnorePointer，不影响原按住手势。
+class _VoiceHoldBreathOverlay extends StatefulWidget {
+  const _VoiceHoldBreathOverlay({
+    required this.activeListenable,
+    required this.levelListenable,
+    required this.cancelListenable,
+    required this.finalizeListenable,
+  });
+
+  final ValueNotifier<bool> activeListenable;
+  final ValueNotifier<double> levelListenable;
+  final ValueNotifier<bool> cancelListenable;
+  final ValueNotifier<bool> finalizeListenable;
+
+  @override
+  State<_VoiceHoldBreathOverlay> createState() =>
+      _VoiceHoldBreathOverlayState();
+}
+
+class _VoiceHoldBreathOverlayState extends State<_VoiceHoldBreathOverlay>
+    with TickerProviderStateMixin {
+  late final AnimationController _ticker = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 1),
+  );
+  final Stopwatch _clock = Stopwatch();
+  Duration _lastTick = Duration.zero;
+
+  double _t = 0;
+  double _appearT = 10;
+  double _level = 0;
+  double _cancelMix = 0;
+  double _alpha = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker.addListener(_onFrame);
+    widget.activeListenable.addListener(_syncTicker);
+    _syncTicker();
+  }
+
+  @override
+  void dispose() {
+    widget.activeListenable.removeListener(_syncTicker);
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  void _syncTicker() {
+    final bool active = widget.activeListenable.value;
+    if (active) {
+      if (_alpha <= 0) _appearT = 0;
+      if (!_ticker.isAnimating) {
+        _clock
+          ..reset()
+          ..start();
+        _lastTick = Duration.zero;
+        _ticker.repeat();
+      }
+      setState(() {});
+    }
+  }
+
+  void _onFrame() {
+    if (!mounted) return;
+    final Duration now = _clock.elapsed;
+    final double dt = ((now - _lastTick).inMicroseconds / 1e6).clamp(0.0, 0.05);
+    _lastTick = now;
+    if (dt <= 0) return;
+    _t += dt;
+
+    final bool active = widget.activeListenable.value;
+    if (active && _appearT < 0.32) _appearT += dt;
+    final bool cancel = widget.cancelListenable.value;
+    final bool fin = widget.finalizeListenable.value;
+
+    final double targetLevel = (active && !cancel)
+        ? (fin ? 0.3 : widget.levelListenable.value.clamp(0.0, 1.0))
+        : 0.0;
+    final double tau = targetLevel > _level ? 0.05 : 0.18;
+    _level += (targetLevel - _level) * (1 - math.exp(-dt / tau));
+
+    final double targetCm = (active && cancel) ? 1.0 : 0.0;
+    _cancelMix += (targetCm - _cancelMix) * (1 - math.exp(-dt / 0.07));
+
+    final double targetAlpha = active ? 1.0 : 0.0;
+    final double step = dt / 0.18;
+    if (_alpha < targetAlpha) {
+      _alpha = math.min(targetAlpha, _alpha + step);
+    } else if (_alpha > targetAlpha) {
+      _alpha = math.max(targetAlpha, _alpha - step);
+    }
+
+    if (!active && _alpha <= 0.001) {
+      _alpha = 0;
+      _ticker.stop();
+      _clock.stop();
+      setState(() {});
+      return;
+    }
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_alpha <= 0 && !widget.activeListenable.value) {
+      return const SizedBox.expand();
+    }
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    return IgnorePointer(
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          BackdropFilter(
+            filter: ui.ImageFilter.blur(
+              sigmaX: 2.5 * _alpha,
+              sigmaY: 2.5 * _alpha,
+            ),
+            child: const SizedBox.expand(),
+          ),
+          CustomPaint(
+            painter: _HoldBreathPainter(
+              t: _t,
+              level: _level,
+              cancelMix: _cancelMix,
+              alpha: _alpha,
+              appearT: _appearT,
+              finalize: widget.finalizeListenable.value,
+              reduceMotion: reduceMotion,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HoldBreathPainter extends CustomPainter {
+  const _HoldBreathPainter({
+    required this.t,
+    required this.level,
+    required this.cancelMix,
+    required this.alpha,
+    required this.appearT,
+    required this.finalize,
+    required this.reduceMotion,
+  });
+
+  final double t;
+  final double level;
+  final double cancelMix;
+  final double alpha;
+  final double appearT;
+  final bool finalize;
+  final bool reduceMotion;
+
+  static double _easeOutCubic(double x) {
+    final double v = x.clamp(0.0, 1.0);
+    return 1 - math.pow(1 - v, 3).toDouble();
+  }
+
+  /// 底部大拱形底盘闭合路径（四段 C1 连续曲线，e 为向外扩展像素）。
+  Path _barPath(double w, double h, double e) {
+    final double x0 = 12 - e;
+    final double x1 = w - 12 + e;
+    final double bot = (h - 6) + e * 0.4;
+    final double topC = (h - 95) - e;
+    final double midY = (h - 54) - e * 0.35;
+    final double r = 26 + e * 0.3;
+    final double cx = w / 2;
+    final double span = (x1 - x0) / 2;
+    return Path()
+      ..moveTo(x0 + r, bot)
+      ..lineTo(x1 - r, bot)
+      ..quadraticBezierTo(x1, bot, x1, bot - r)
+      ..lineTo(x1, midY)
+      ..cubicTo(
+          x1, midY - (midY - topC) * 0.55, cx + span * 0.56, topC, cx, topC)
+      ..cubicTo(
+          cx - span * 0.56, topC, x0, midY - (midY - topC) * 0.55, x0, midY)
+      ..lineTo(x0, bot - r)
+      ..quadraticBezierTo(x0, bot, x0 + r, bot)
+      ..close();
+  }
+
+  /// 仅顶部拱形轮廓的开放路径（不含左右侧壁和底边）。
+  Path _topArchPath(double w, double h, double e) {
+    final double x0 = 12 - e * 0.6;
+    final double x1 = w - 12 + e * 0.6;
+    final double topC = (h - 95) - e;
+    final double midY = (h - 54) - e * 0.3;
+    final double cx = w / 2;
+    final double span = (x1 - x0) / 2;
+    return Path()
+      ..moveTo(x0, midY)
+      ..cubicTo(
+        x0,
+        midY - (midY - topC) * 0.55,
+        cx - span * 0.56,
+        topC,
+        cx,
+        topC,
+      )
+      ..cubicTo(
+        cx + span * 0.56,
+        topC,
+        x1,
+        midY - (midY - topC) * 0.55,
+        x1,
+        midY,
+      );
+  }
+
+  /// 横向两端渐隐：让白光在拱顶两侧肩部前自然消隐，绝不延伸到侧壁与底部。
+  Shader _archShader(double w, double baseAlpha) {
+    final double a = (baseAlpha * alpha).clamp(0.0, 1.0);
+    final List<double> weights = <double>[0, 0.35, 1, 1, 1, 0.35, 0];
+    final List<Color> colors = <Color>[
+      for (final double k in weights) Colors.white.withValues(alpha: a * k),
+    ];
+    return ui.Gradient.linear(
+      Offset(12, 0),
+      Offset(w - 12, 0),
+      colors,
+      const <double>[0, 0.12, 0.26, 0.5, 0.74, 0.88, 1],
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double w = size.width;
+    final double h = size.height;
+    final double cx = w / 2;
+    if (w <= 0 || h <= 0 || alpha <= 0) return;
+
+    final double ap = _easeOutCubic(appearT / 0.32);
+    final double lift = (1 - ap) * 22;
+
+    canvas.save();
+    // 1) 半影背景：全屏淡暗纱 + 组件所在区域的局部径向暗遮挡（背景对话历史仍可见）
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, w, h),
+      Paint()..color = const Color(0xFF0A0A0C).withValues(alpha: 0.34 * alpha),
+    );
+    canvas.save();
+    canvas.translate(cx, h - 89);
+    canvas.scale(1, 155 / 245);
+    canvas.drawCircle(
+      Offset.zero,
+      245,
+      Paint()
+        ..shader = ui.Gradient.radial(
+          Offset.zero,
+          245,
+          <Color>[
+            const Color(0xFF000000).withValues(alpha: 0.64 * alpha),
+            const Color(0xFF000000).withValues(alpha: 0.34 * alpha),
+            const Color(0xFF000000).withValues(alpha: 0),
+          ],
+          const <double>[0, 0.58, 1],
+        ),
+    );
+    canvas.restore();
+
+    canvas.translate(0, lift);
+
+    // 呼吸包络：音量正向驱动（越大越亮），位置固定不动
+    final double e = finalize ? (0.3 + 0.15 * math.sin(t * 6)) : level;
+    final double breathSlow =
+        reduceMotion ? 0.5 : (0.5 + 0.5 * math.sin(t * 2.2));
+    final double breathVol =
+        reduceMotion ? 0.5 : (0.5 + 0.5 * math.sin(t * (3.6 + 3.2 * level)));
+    final double light = finalize
+        ? (reduceMotion ? 0.4 : 0.28 + 0.24 * (0.5 + 0.5 * math.sin(t * 5.2)))
+        : ((0.14 + 0.08 * breathSlow) * (1 - level) +
+            level * (0.45 + 0.55 * breathVol));
+
+    // 2) 单层薄呼吸光：柔光晕 + 同一条路径上的亮芯（等价 HTML shadowBlur + 原线宽，零错位重影）
+    final Path topGlow = _topArchPath(w, h, 0.4);
+    final double glowFade = (1 - cancelMix) * alpha;
+    if (glowFade > 0.002) {
+      canvas.drawPath(
+        topGlow,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = 2.2 + 2.6 * light
+          ..maskFilter = ui.MaskFilter.blur(
+            ui.BlurStyle.normal,
+            3.5 + 5.5 * light,
+          )
+          ..shader = _archShader(w, (0.42 + 0.55 * light) * (1 - cancelMix)),
+      );
+      canvas.drawPath(
+        topGlow,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = 2.2 + 2.4 * light
+          ..shader = _archShader(w, (0.22 + 0.70 * light) * (1 - cancelMix)),
+      );
+    }
+
+    // 3) 底部拱形深灰底盘
+    final Path bar = _barPath(w, h, 0);
+    canvas.drawPath(
+      bar,
+      Paint()..color = const Color(0xFF2E2E2E).withValues(alpha: alpha),
+    );
+    canvas.save();
+    canvas.clipPath(bar);
+    canvas.drawRect(
+      Rect.fromLTWH(0, h - 96, w, 90),
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset(0, h - 96),
+          Offset(0, h - 6),
+          <Color>[
+            Colors.white.withValues(
+              alpha: (0.045 + 0.04 * e) * (1 - cancelMix) * alpha,
+            ),
+            Colors.white.withValues(alpha: 0),
+          ],
+        ),
+    );
+    canvas.restore();
+
+    // 4) 正居中上侧「取消」胶囊（不倾斜，无转文字）
+    const double cancelW = 136, cancelH = 48;
+    final double cancelY = h - 182;
+    final RRect cancelRRect = RRect.fromRectAndRadius(
+      Rect.fromCenter(
+        center: Offset(cx, cancelY),
+        width: cancelW,
+        height: cancelH,
+      ),
+      const Radius.circular(24),
+    );
+    canvas.drawRRect(
+      cancelRRect,
+      Paint()
+        ..color = Color.lerp(
+          const Color(0xFF202022),
+          const Color(0xFFD6383E),
+          cancelMix,
+        )!
+            .withValues(alpha: alpha),
+    );
+    if (cancelMix > 0.01) {
+      canvas.drawRRect(
+        cancelRRect,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6
+          ..color = const Color(0xFFFF6B6B)
+              .withValues(alpha: 0.55 * cancelMix * alpha),
+      );
+    }
+    final TextPainter cancelTp = TextPainter(
+      text: TextSpan(
+        text: "取消",
+        style: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w500,
+          color: Colors.white.withValues(
+            alpha: (0.88 + 0.12 * cancelMix) * alpha,
+          ),
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    cancelTp.paint(
+      canvas,
+      Offset(cx - cancelTp.width / 2, cancelY - cancelTp.height / 2),
+    );
+
+    // 5) 底盘内部 5 根小声波柱（识别收尾时显示克制的「发送中」）
+    if (!finalize) {
+      const List<double> weights = <double>[0.48, 0.78, 1, 0.78, 0.48];
+      final double barCenterY = h - 60;
+      final Paint barPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.2
+        ..strokeCap = StrokeCap.round;
+      for (int i = 0; i < 5; i++) {
+        final double osc = reduceMotion
+            ? 0.6
+            : (0.35 +
+                0.65 * math.sin(t * 13.5 + i * 1.7 + math.sin(t * 3.1)).abs());
+        final double bh =
+            (5 + 22 * e * weights[i] * osc) * (1 - cancelMix) + cancelMix * 4;
+        barPaint.color = cancelMix > 0.5
+            ? const Color(0xFFFF7878).withValues(alpha: 0.55 * alpha)
+            : Colors.white.withValues(alpha: (0.28 + 0.52 * e) * alpha);
+        final double bx = cx + (i - 2) * 7.2;
+        canvas.drawLine(
+          Offset(bx, barCenterY - bh / 2),
+          Offset(bx, barCenterY + bh / 2),
+          barPaint,
+        );
+      }
+    } else {
+      final TextPainter tp = TextPainter(
+        text: TextSpan(
+          text: "发送中",
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
+            color: Colors.white.withValues(alpha: 0.65 * alpha),
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(cx - tp.width / 2, h - 58 - tp.height / 2));
+    }
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _HoldBreathPainter oldDelegate) => true;
+}
+
+/// 测试专用：直接构建生产环境的按住呼吸光 Painter 用于 golden 回归。
+@visibleForTesting
+CustomPainter debugVoiceBreathPainterForTest({
+  required double t,
+  required double level,
+  required double cancelMix,
+  double alpha = 1,
+  bool finalize = false,
+}) {
+  return _HoldBreathPainter(
+    t: t,
+    level: level,
+    cancelMix: cancelMix,
+    alpha: alpha,
+    appearT: 10,
+    finalize: finalize,
+    reduceMotion: false,
+  );
 }

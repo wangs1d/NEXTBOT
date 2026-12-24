@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // AgentPulseService —— 主动性模块的「消息聚合 → agent 审阅 → 主动开口」（2026-10-25）。
 //
 // 取代 mapping-rules 的 digest_beat 固定节拍（原「心跳回顾」，10/16/21 点零 LLM
@@ -671,7 +672,7 @@ export function buildPulsePrompt(
 
 export class AgentPulseService {
   private readonly state: PulseState = {};
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private bootTimer: ReturnType<typeof setTimeout> | null = null;
   /** 每个 actor 独立的进行中标记：一个人评审中不耽误别人 */
   private readonly inFlight = new Set<string>();
@@ -697,15 +698,23 @@ export class AgentPulseService {
       void this.check();
     }, FIRST_CHECK_DELAY_MS);
     if (typeof this.bootTimer.unref === "function") this.bootTimer.unref();
-    this.timer = setInterval(() => {
-      void this.check();
-    }, CHECK_INTERVAL_MS);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "proactivity-agent-pulse",
+      owner: "proactivity",
+      criticality: "high",
+      intervalMs: CHECK_INTERVAL_MS,
+      firstDelayMs: CHECK_INTERVAL_MS,
+      skipWhenBusy: true,
+      timeoutMs: 180_000,
+      run: async () => {
+        await this.check();
+      },
+    });
     console.log("[AgentPulse] 已启动（主动性聚合评审；打扰控制=agent 自律 NOP + 管道 social 仲裁）");
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.();
     if (this.bootTimer) clearTimeout(this.bootTimer);
     this.timer = null;
     this.bootTimer = null;

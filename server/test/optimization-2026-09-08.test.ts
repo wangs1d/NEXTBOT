@@ -56,7 +56,7 @@ const base: Msg[] = [
   { role: "user", content: "上海明天适合穿什么？" },
 ];
 
-test("B2：旧波折叠消息跨波次逐字节冻结（append-only 前缀稳定）", () => {
+test("B2：旧波折叠消息跨波次逐字节冻结（保留最近 2 链，append-only 前缀稳定）", () => {
   const asAny = foldOldWaveToolChains as unknown as (
     msgs: unknown[],
     digestChars?: number,
@@ -66,26 +66,30 @@ test("B2：旧波折叠消息跨波次逐字节冻结（append-only 前缀稳定
   const wave2 = asAny([...base, ...chain1]) as Msg[];
   assert.equal(wave2.length, base.length + chain1.length, "只有一条工具链时不折叠");
 
-  // 波次3调用：历史 = [base, chain1, chain2] → chain1 折叠为一条独立消息，chain2 全保留
+  // 波次3调用：历史 = [base, chain1, chain2] → 保留最近 2 链，仍无折叠
   const wave3 = asAny([...base, ...chain1, ...chain2]) as Msg[];
-  assert.equal(wave3.length, base.length + 1 + chain2.length);
-  const fold1InWave3 = wave3[base.length] as Msg;
-  assert.match(String(fold1InWave3.content), /历史工具结果摘要/);
-  assert.match(String(fold1InWave3.content), /search_web/);
+  assert.equal(wave3.length, base.length + chain1.length + chain2.length, "两条链时全部保留（上一波缓存不被打穿）");
 
-  // 波次4调用：历史 = [base, chain1, chain2, chain3] → chain1/chain2 各自折叠，
-  // chain1 的折叠消息必须与波次3调用中的逐字节一致（前缀缓存命中到该边界）
+  // 波次4调用：历史 = [base, chain1, chain2, chain3] → chain1 折叠为独立消息，
+  // chain2（上一波）与 chain3（当前波）完整保留
   const wave4 = asAny([...base, ...chain1, ...chain2, ...chain3]) as Msg[];
   const fold1InWave4 = wave4[base.length] as Msg;
-  assert.equal(
-    String(fold1InWave3.content),
-    String(fold1InWave4.content),
-    "旧链折叠消息跨波次重写时内容必须冻结（append-only）",
-  );
-  // chain2 的折叠消息出现在 fold1 之后，且当前波 chain3 完整保留
-  const fold2InWave4 = wave4[base.length + 1] as Msg;
-  assert.match(String(fold2InWave4.content), /fetch_web/);
+  assert.match(String(fold1InWave4.content), /历史工具结果摘要/);
+  assert.match(String(fold1InWave4.content), /search_web/);
+  // chain2 的 tool 消息原样保留（上一波不被折叠）
+  assert.ok(wave4.some((m) => m.role === "tool" && String(m.content).includes("未来三天")), "上一波链原样保留");
+  // chain3（当前波）完整保留
   assert.match(String(wave4[wave4.length - 1].content ?? ""), /穿衣建议|短袖/);
+
+  // 波次5：chain1/chain2 折叠、chain3/chain4 保留；chain1 折叠消息与 wave4 逐字节一致
+  const chain4 = [assistantWithToolCall("obs_recall", '{"id":"obs_1"}'), toolResult("call-obs", "读回原文片段。")];
+  const wave5 = asAny([...base, ...chain1, ...chain2, ...chain3, ...chain4]) as Msg[];
+  assert.equal(
+    String((wave5[base.length] as Msg).content),
+    String(fold1InWave4.content),
+    "chain1 的折叠消息跨波次必须逐字节冻结（append-only）",
+  );
+  assert.match(String((wave5[base.length + 1] as Msg).content), /fetch_web/);
 });
 
 test("B2：同输入重复折叠输出确定（利于缓存与快照测试）", () => {

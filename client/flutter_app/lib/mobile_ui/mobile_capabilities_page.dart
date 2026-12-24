@@ -75,6 +75,14 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   bool _homeMessageError = false;
   List<HaDiscoveredInstance> _haDiscovered = <HaDiscoveredInstance>[];
   bool _haDiscovering = false;
+  String? _selectedHomeBrand;
+  static const List<String> _homeBrands = <String>[
+    "米家",
+    "美的",
+    "海尔",
+    "格力",
+    "涂鸦",
+  ];
 
   /// 邮箱状态是否已就绪（缓存或网络任一来源到达）。与 [_ready] 分离：
   /// 邮箱走网络，不让它拖住本地权限卡片的转圈门。
@@ -206,7 +214,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     if (ok) unawaited(PhoneBridgeService.instance.enable());
     // 永久拒绝后再弹窗无效，只能去系统设置
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
-    unawaited(CapabilityRestoreService.instance.recordIntent("sms", connected: ok));
+    unawaited(
+        CapabilityRestoreService.instance.recordIntent("sms", connected: ok));
     if (!ok && forever) {
       _bridgeAwaitingGrant = true;
       await SmsAccessService.instance.openSettings();
@@ -227,7 +236,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     });
     if (ok) unawaited(PhoneBridgeService.instance.enable());
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
-    unawaited(CapabilityRestoreService.instance.recordIntent("call_log", connected: ok));
+    unawaited(CapabilityRestoreService.instance
+        .recordIntent("call_log", connected: ok));
     if (!ok && forever) {
       _bridgeAwaitingGrant = true;
       await CallLogAccessService.instance.openSettings();
@@ -295,7 +305,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     });
     if (ok && mailConnected) {
       // 邮箱凭据在服务端本就跨安装存活，记意图只为状态页口径统一
-      unawaited(CapabilityRestoreService.instance.recordIntent("mail", connected: true));
+      unawaited(CapabilityRestoreService.instance
+          .recordIntent("mail", connected: true));
     }
   }
 
@@ -307,14 +318,29 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
 
   bool get _homeNeedsReauth => _homeStatus["needs_reauth"] == true;
 
-  Future<void> _refreshHome() async {
-    final Map<String, dynamic> st = await HomeSmartService.instance.status();
-    if (!mounted) return;
-    // 刷新失败（ok:false，网络抖动）保留已有状态，不把「已连接」冲掉
+  Future<void> _refreshHome({bool force = false}) async {
+    final String actor = ApiConfig.effectiveActorId;
+    final String cacheKey = "home-smart-status_$actor";
+    if (!force) {
+      final Map<String, dynamic>? cached =
+          await MobilePageCache.instance.read(cacheKey);
+      if (!mounted || actor != ApiConfig.effectiveActorId) return;
+      if (cached != null) {
+        setState(() {
+          _homeStatus = cached;
+          _homeReady = true;
+        });
+      }
+    }
+    final Map<String, dynamic> st =
+        await HomeSmartService.instance.status(force: force);
+    if (!mounted || actor != ApiConfig.effectiveActorId) return;
+    // 刷新失败保留当前/缓存状态，不把「已连接」误清成未连接。
     if (st["ok"] == false) {
       if (!_homeReady) setState(() => _homeReady = true);
       return;
     }
+    MobilePageCache.instance.write(cacheKey, st);
     setState(() {
       _homeStatus = st;
       _homeReady = true;
@@ -334,42 +360,46 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   Future<void> _discoverHa() async {
     if (_haDiscovering) return;
     setState(() => _haDiscovering = true);
-    final List<HaDiscoveredInstance> found = await HomeSmartService.instance.discoverHa();
+    final List<HaDiscoveredInstance> found =
+        await HomeSmartService.instance.discoverHa();
     if (!mounted) return;
     setState(() {
       _haDiscovered = found;
       _haDiscovering = false;
-      if (found.isNotEmpty && (_haUrl.text.trim().isEmpty || _haUrl.text.contains("homeassistant.local"))) {
+      if (found.isNotEmpty &&
+          (_haUrl.text.trim().isEmpty ||
+              _haUrl.text.contains("homeassistant.local"))) {
         _haUrl.text = found.first.url;
       }
     });
   }
 
   /// 两次点击之一：① 打开 HA OAuth 页 → 用户登录并点「允许」→ WebView 拦到 code → 服务端换票。
-  Future<void> _connectHome({String? url}) async {
-    if (_homeBusy) return;
+  Future<bool> _connectHome({String? url}) async {
+    if (_homeBusy) return false;
     final String target = (url ?? _haUrl.text).trim();
     if (target.isEmpty) {
       setState(() {
         _homeMessage = "先填 Home Assistant 地址（如 http://192.168.1.10:8123）";
         _homeMessageError = true;
       });
-      return;
+      return false;
     }
     setState(() {
       _homeBusy = true;
       _homeMessage = "正在连接 Home Assistant…";
       _homeMessageError = false;
     });
-    final Map<String, dynamic> started = await HomeSmartService.instance.startOAuth(target);
-    if (!mounted) return;
+    final Map<String, dynamic> started =
+        await HomeSmartService.instance.startOAuth(target);
+    if (!mounted) return false;
     if (started["ok"] != true) {
       setState(() {
         _homeBusy = false;
         _homeMessage = (started["error"] ?? "连接失败").toString();
         _homeMessageError = true;
       });
-      return;
+      return false;
     }
     final String authorizeUrl = (started["authorize_url"] ?? "").toString();
     setState(() => _homeBusy = false);
@@ -378,48 +408,61 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
         _homeMessage = "服务端没有返回授权链接";
         _homeMessageError = true;
       });
-      return;
+      return false;
     }
     final Object? popped = await Navigator.of(context).push<Object?>(
       MaterialPageRoute<Object?>(
         builder: (_) => HomeOAuthWebViewPage(initialUrl: authorizeUrl),
       ),
     );
-    if (!mounted) return;
-    if (popped is! HomeAuthCallback || popped.code == null || popped.code!.isEmpty) {
+    if (!mounted) return false;
+    if (popped is! HomeAuthCallback ||
+        popped.code == null ||
+        popped.code!.isEmpty) {
       setState(() {
         _homeMessage = "已取消 Home Assistant 授权";
         _homeMessageError = true;
       });
-      return;
+      return false;
     }
     setState(() {
       _homeBusy = true;
       _homeMessage = "已允许，正在完成连接…";
       _homeMessageError = false;
     });
-    final Map<String, dynamic> done = await HomeSmartService.instance.exchangeCode(
-          code: popped.code!,
-          state: popped.state ?? (started["state"] ?? "").toString(),
-        );
-    if (!mounted) return;
+    Map<String, dynamic> done = await HomeSmartService.instance.exchangeCode(
+      code: popped.code!,
+      state: popped.state ?? (started["state"] ?? "").toString(),
+    );
+    if (done["retryable"] == true) {
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      if (!mounted) return false;
+      done = await HomeSmartService.instance.exchangeCode(
+        code: popped.code!,
+        state: popped.state ?? (started["state"] ?? "").toString(),
+      );
+    }
+    if (!mounted) return false;
     if (done["ok"] != true) {
       setState(() {
         _homeBusy = false;
         _homeMessage = (done["error"] ?? "换取令牌失败").toString();
         _homeMessageError = true;
       });
-      return;
+      return false;
     }
-    await _refreshHome();
-    if (!mounted) return;
+    await _refreshHome(force: true);
+    if (!mounted) return false;
     setState(() {
       _homeBusy = false;
       final String loc = (done["location_name"] ?? "Home").toString();
       final Object? n = done["entity_count"];
-      _homeMessage = "已连接「$loc」· ${n ?? 0} 个设备。接下来可绑定米家 / 美的等厂商账号";
+      _homeMessage = n == null
+          ? "已连接「$loc」。设备列表正在同步，接下来可绑定米家 / 美的等厂商账号"
+          : "已连接「$loc」· $n 个设备。接下来可绑定米家 / 美的等厂商账号";
       _homeMessageError = false;
     });
+    return true;
   }
 
   /// 两次点击之二：厂商账号绑定（米家/美的/海尔/格力/涂鸦）——在同一个 HA 登录态的 WebView 里
@@ -431,7 +474,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _homeMessage = "正在准备「$brand」绑定…";
       _homeMessageError = false;
     });
-    final Map<String, dynamic> info = await HomeSmartService.instance.brand(brand);
+    final Map<String, dynamic> info =
+        await HomeSmartService.instance.brand(brand);
     if (!mounted) return;
     if (info["ok"] != true) {
       setState(() {
@@ -460,7 +504,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       return;
     }
     setState(() => _homeBusy = false);
-    final Object? popped = await Navigator.of(context).push<Object?>(
+    await Navigator.of(context).push<Object?>(
       MaterialPageRoute<Object?>(
         builder: (_) => HomeOAuthWebViewPage(
           initialUrl: url,
@@ -470,35 +514,211 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       ),
     );
     if (!mounted) return;
-    if (popped != true) return;
-    setState(() {
-      _homeBusy = true;
-      _homeMessage = "正在确认「$label」绑定状态…";
-      _homeMessageError = false;
-    });
-    final Map<String, dynamic> after = await HomeSmartService.instance.brand(brand);
-    await _refreshHome();
+    // 用户关闭向导后立即自动检测，不再要求点第二次「绑定」复查。
+    Map<String, dynamic> after = <String, dynamic>{};
+    for (int attempt = 0; attempt < 10; attempt += 1) {
+      if (!mounted) return;
+      setState(() {
+        _homeBusy = true;
+        _homeMessage = attempt == 0
+            ? "正在确认「$label」绑定状态…"
+            : "正在等待 HA 同步「$label」…（${attempt + 1}/10）";
+        _homeMessageError = false;
+      });
+      after = await HomeSmartService.instance.brand(brand);
+      if (!mounted) return;
+      if (after["linked"] == true) break;
+      if (attempt < 9) await Future<void>.delayed(const Duration(seconds: 3));
+    }
+    await _refreshHome(force: true);
     if (!mounted) return;
     setState(() {
       _homeBusy = false;
       if (after["linked"] == true) {
-        _homeMessage = "「$label」已绑定成功，已同步设备";
+        _homeMessage = "「$label」已绑定成功，设备已自动同步";
         _homeMessageError = false;
       } else {
-        _homeMessage = "还没检测到「$label」绑定完成：如果已经登录授权，稍等几秒再点一次「$label」查看";
+        _homeMessage = "暂时还没检测到「$label」绑定完成。可重新打开向导继续，或稍后再点「$label」重新检测。";
         _homeMessageError = true;
       }
     });
   }
 
+  /// 卡片里选中厂商后的唯一下一步按钮：
+  /// - 尚未连接 HA：先完成 HA OAuth，成功后自动继续打开所选厂商的官方绑定向导；
+  /// - 已连接 HA：直接进入该厂商的绑定/授权向导。
+  Future<void> _connectSelectedBrand() async {
+    final String? brand = _selectedHomeBrand;
+    if (brand == null) {
+      setState(() {
+        _homeMessage = "先在下拉列表里选择要连接的家居厂商";
+        _homeMessageError = true;
+      });
+      return;
+    }
+    if (!_homeConnected) {
+      final bool ok = await _connectHome();
+      if (!ok || !mounted) return;
+    }
+    await _openBrand(brand);
+  }
+
+  /// 智能家居卡片底部的展开/收起按钮：折叠时卡片高度与前面几张连接器卡片接近，
+                                  /// 点它才展开厂商下拉和连接面板。
+  Widget _homeExpandToggle(MobilePalette p) {
+    final bool expanded = _homeExpanded;
+    return Center(
+      child: TextButton.icon(
+        key: const ValueKey<String>("home-expand-toggle"),
+        onPressed: _toggleHomePanel,
+        icon: Icon(
+          expanded
+              ? Icons.keyboard_arrow_up_rounded
+              : Icons.keyboard_arrow_down_rounded,
+          size: 18,
+        ),
+        label: Text(
+          expanded ? "收起" : "展开选择厂商",
+          style: const TextStyle(fontSize: 12),
+        ),
+        style: TextButton.styleFrom(
+          foregroundColor: p.link,
+          minimumSize: const Size(0, 24),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+      ),
+    );
+  }
+
+  Widget _homeBrandPicker(MobilePalette p, {required bool connected}) {
+    final String? brand = _selectedHomeBrand;
+    final String actionLabel = brand == null
+        ? (connected ? "进入厂商授权" : "连接并绑定")
+        : (connected ? "进入「$brand」授权" : "连接 HA 并绑定「$brand」");
+    final TextStyle? baseTextStyle =
+        Theme.of(context).textTheme.bodyMedium;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        InputDecorator(
+          decoration: InputDecoration(
+            isDense: true,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            border: const OutlineInputBorder(),
+            prefixIcon: Icon(Icons.home_work_outlined, size: 18, color: p.link),
+            prefixIconConstraints:
+                const BoxConstraints(minWidth: 34, minHeight: 34),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String>(
+              key: const ValueKey<String>("home-brand-dropdown"),
+              value: brand,
+              isExpanded: true,
+              hint: Text(
+                "选择家居厂商（米家 / 美的 / 海尔…）",
+                style: baseTextStyle?.copyWith(
+                        fontSize: 12.5, color: p.textMuted) ??
+                    TextStyle(fontSize: 12.5, color: p.textMuted),
+              ),
+              icon: const Icon(Icons.expand_more_rounded, size: 20),
+              dropdownColor: p.surface,
+              style: baseTextStyle?.copyWith(
+                      fontSize: 12.5, color: p.textPrimary) ??
+                  TextStyle(fontSize: 12.5, color: p.textPrimary),
+              items: <DropdownMenuItem<String>>[
+                for (final String b in _homeBrands)
+                  DropdownMenuItem<String>(value: b, child: Text(b)),
+              ],
+              onChanged: _homeBusy
+                  ? null
+                  : (String? value) =>
+                      setState(() => _selectedHomeBrand = value),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        FilledButton(
+          key: const ValueKey<String>("home-brand-connect-button"),
+          onPressed: (_homeBusy || brand == null)
+              ? null
+              : () => unawaited(_connectSelectedBrand()),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size.fromHeight(38),
+            backgroundColor: p.accent,
+            foregroundColor: p.onAccent,
+            disabledBackgroundColor: p.innerFieldBackground,
+            disabledForegroundColor: p.textMuted,
+          ),
+          child: _homeBusy
+              ? SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: p.onAccent),
+                )
+              : Text(actionLabel),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _disconnectHome() async {
+    if (_homeBusy) return;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: const Text("断开智能家居？"),
+        content: const Text(
+            "将删除本账号保存的 Home Assistant 授权，并尝试撤销 HA 侧刷新令牌。厂商账号和设备不会被删除。"),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text("取消")),
+          FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text("断开")),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _homeBusy = true;
+      _homeMessage = "正在断开 Home Assistant…";
+      _homeMessageError = false;
+    });
+    final Map<String, dynamic> res =
+        await HomeSmartService.instance.disconnect();
+    if (!mounted) return;
+    if (res["ok"] != true) {
+      setState(() {
+        _homeBusy = false;
+        _homeMessage = (res["error"] ?? "断开失败").toString();
+        _homeMessageError = true;
+      });
+      return;
+    }
+    await _refreshHome(force: true);
+    if (!mounted) return;
+    setState(() {
+      _homeBusy = false;
+      _homeStatus = <String, dynamic>{"ok": true, "configured": false};
+      _homeMessage = (res["warning"] ?? "已断开，本账号的 HA 授权已删除").toString();
+      _homeMessageError = res["warning"] != null;
+    });
+  }
+
   Widget _homePanel(MobilePalette p) {
     final bool connected = _homeConnected;
-    final String loc = (connected ? _homeStatus["location_name"] : null)?.toString() ?? "";
+    final String loc =
+        (connected ? _homeStatus["location_name"] : null)?.toString() ?? "";
     final Object? count = connected ? _homeStatus["entity_count"] : null;
     final String haUrl = (_homeStatus["url"] ?? "").toString();
-    final TextStyle fieldStyle = TextStyle(fontSize: 12.5, color: p.textPrimary);
+    final TextStyle fieldStyle =
+        TextStyle(fontSize: 12.5, color: p.textPrimary);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -507,20 +727,23 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
           if (!connected) ...<Widget>[
             Text(
               _homeNeedsReauth
-                  ? "Home Assistant 授权已失效：重新连接一次（点下方链接授权即可，无需手贴令牌）。"
-                  : "自动搜索同一 WiFi 下的 Home Assistant；没搜到就填地址。点「连接」后会打开登录页，登录你自己的 HA 账号并点一次「允许」即可。",
-              style: TextStyle(fontSize: 12, height: 1.55, color: p.textSecondary),
+                  ? "Home Assistant 授权已失效：重新连接一次（点下方按钮授权即可，无需手贴令牌）。"
+                  : "自动搜索同一 WiFi 下的 Home Assistant；没搜到就填地址。选择要连接的家居厂商后点下方按钮，按页面提示完成登录授权即可。",
+              style:
+                  TextStyle(fontSize: 12, height: 1.55, color: p.textSecondary),
             ),
             const SizedBox(height: 8),
             Row(
               children: <Widget>[
                 OutlinedButton.icon(
-                  onPressed: _haDiscovering ? null : () => unawaited(_discoverHa()),
+                  onPressed:
+                      _haDiscovering ? null : () => unawaited(_discoverHa()),
                   icon: _haDiscovering
                       ? SizedBox(
                           width: 13,
                           height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: p.link),
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: p.link),
                         )
                       : const Icon(Icons.wifi_find_outlined, size: 17),
                   label: Text(_haDiscovering ? "搜索中…" : "搜索附近的 Home Assistant"),
@@ -540,9 +763,13 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
                 children: _haDiscovered
                     .map(
                       (HaDiscoveredInstance d) => ActionChip(
-                        avatar: Icon(Icons.home_outlined, size: 16, color: p.online),
-                        label: Text("${d.name} · ${d.url}", style: const TextStyle(fontSize: 12)),
-                        onPressed: _homeBusy ? null : () => unawaited(_connectHome(url: d.url)),
+                        avatar: Icon(Icons.home_outlined,
+                            size: 16, color: p.online),
+                        label: Text("${d.name} · ${d.url}",
+                            style: const TextStyle(fontSize: 12)),
+                        onPressed: _homeBusy
+                            ? null
+                            : () => unawaited(_connectHome(url: d.url)),
                       ),
                     )
                     .toList(),
@@ -560,54 +787,52 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
                 hintText: "Home Assistant 地址，如 http://192.168.1.10:8123",
                 hintStyle: TextStyle(fontSize: 12.5, color: p.textMuted),
                 border: const OutlineInputBorder(),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
               ),
             ),
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: FilledButton(
-                onPressed: _homeBusy ? null : () => unawaited(_connectHome()),
-                style: FilledButton.styleFrom(minimumSize: const Size(0, 36)),
-                child: _homeBusy
-                    ? SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: p.onAccent),
-                      )
-                    : const Text("连接并授权"),
-              ),
-            ),
+            const SizedBox(height: 12),
+            _homeBrandPicker(p, connected: false),
           ],
           if (connected) ...<Widget>[
             Text(
-              "已连接「$loc」· ${count ?? 0} 个设备${haUrl.isNotEmpty ? "（$haUrl）" : ""}",
-              style: TextStyle(fontSize: 12.5, height: 1.5, color: p.textSecondary),
+              "已连接「$loc」· ${count == null ? "设备列表暂未更新" : "$count 个设备"}${haUrl.isNotEmpty ? "（$haUrl）" : ""}",
+              style: TextStyle(
+                  fontSize: 12.5, height: 1.5, color: p.textSecondary),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Text(
-              "绑定厂商账号后，小米/米家、美的、海尔、格力等设备会自动同步进来：",
+              "选择要绑定的家居厂商，进入后按页面提示完成官方账号授权，完成后自动检测并同步设备：",
               style: TextStyle(fontSize: 12, height: 1.5, color: p.textMuted),
             ),
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                for (final String b in const <String>["米家", "美的", "海尔", "格力", "涂鸦"])
-                  ActionChip(
-                    avatar: Icon(Icons.add_link_outlined, size: 16, color: p.link),
-                    label: Text("绑定$b", style: const TextStyle(fontSize: 12)),
-                    onPressed: _homeBusy ? null : () => unawaited(_openBrand(b)),
-                  ),
-              ],
+            _homeBrandPicker(p, connected: true),
+            if (_homeStatus["warning"] != null) ...<Widget>[
+              const SizedBox(height: 6),
+              Text(
+                _homeStatus["warning"].toString(),
+                style: const TextStyle(
+                    fontSize: 11.5, height: 1.45, color: Colors.orange),
+              ),
+            ],
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed:
+                    _homeBusy ? null : () => unawaited(_disconnectHome()),
+                icon: const Icon(Icons.link_off_outlined, size: 16),
+                label: const Text("断开连接"),
+              ),
             ),
           ],
           if (_homeMessage != null) ...<Widget>[
             const SizedBox(height: 10),
             Text(
               _homeMessage!,
-              style: TextStyle(fontSize: 12, height: 1.45, color: _homeMessageError ? Colors.redAccent : p.online),
+              style: TextStyle(
+                  fontSize: 12,
+                  height: 1.45,
+                  color: _homeMessageError ? Colors.redAccent : p.online),
             ),
           ],
         ],
@@ -709,9 +934,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
             iconColor: p.link,
             title: "邮箱",
             desc: _mailConnected
-                ? (_mailUser.isNotEmpty
-                    ? _mailUser
-                    : "邮箱已连接，新邮件会实时同步到动态")
+                ? (_mailUser.isNotEmpty ? _mailUser : "邮箱已连接，新邮件会实时同步到动态")
                 : "连接邮箱，帮你盯重要邮件",
             trailing: _trailing(
               p,
@@ -719,7 +942,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
               busy: false,
               loading: !_mailReady,
               onTap: () => setState(() => _mailExpanded = !_mailExpanded),
-              onGrantedTap: () => setState(() => _mailExpanded = !_mailExpanded),
+              onGrantedTap: () =>
+                  setState(() => _mailExpanded = !_mailExpanded),
             ),
             body: _mailExpanded ? _mailPanel(p) : null,
           ),
@@ -733,7 +957,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
                 ? "${(_homeStatus["location_name"] ?? "Home").toString()} · ${_homeStatus["entity_count"] ?? 0} 个设备，支持米家 / 美的 / 海尔 / 格力等"
                 : _homeNeedsReauth
                     ? "Home Assistant 授权已过期，点「连接」重新授权"
-                    : "连接 Home Assistant，语音/对话控制米家、美的、海尔、格力等设备",
+                    : "连接后控制米家、美的、海尔等设备",
             trailing: _trailing(
               p,
               granted: _homeConnected,
@@ -743,6 +967,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
               onGrantedTap: _toggleHomePanel,
             ),
             body: _homeExpanded ? _homePanel(p) : null,
+            footer: _homeExpandToggle(p),
+            headerBottomPadding: _homeExpanded ? 16 : 0,
           ),
           const SizedBox(height: 16),
           Text(
@@ -832,8 +1058,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
         children: <Widget>[
           Icon(Icons.info_outline, size: 14, color: p.textMuted),
           const SizedBox(width: 4),
-          Text("无需授权",
-              style: TextStyle(fontSize: 12, color: p.textMuted)),
+          Text("无需授权", style: TextStyle(fontSize: 12, color: p.textMuted)),
         ],
       );
     }
@@ -906,6 +1131,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     required String desc,
     required Widget trailing,
     Widget? body,
+    Widget? footer,
+    double headerBottomPadding = 16,
   }) {
     return MobileGlassPanel(
       radius: BorderRadius.circular(MobileTheme.bubbleRadius),
@@ -913,7 +1140,7 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Padding(
-            padding: const EdgeInsets.all(16),
+            padding: EdgeInsets.fromLTRB(16, 16, 16, headerBottomPadding),
             child: Row(
               children: <Widget>[
                 Container(
@@ -958,6 +1185,11 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
             ),
           ),
           if (body != null) body,
+          if (footer != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
+              child: footer,
+            ),
         ],
       ),
     );
@@ -1042,7 +1274,8 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
           Row(
             children: <Widget>[
               FilledButton(
-                onPressed: _mailSaving ? null : () => unawaited(_saveMailPass()),
+                onPressed:
+                    _mailSaving ? null : () => unawaited(_saveMailPass()),
                 style: FilledButton.styleFrom(
                   minimumSize: const Size(0, 40),
                   padding: const EdgeInsets.symmetric(horizontal: 16),

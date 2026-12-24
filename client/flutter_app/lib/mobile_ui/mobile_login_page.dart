@@ -12,7 +12,8 @@ enum _AuthMode {
   /// 老用户：邮箱 + 验证码 → POST /accounts/login（只登录，不建档）。
   login,
 
-  /// 新用户：名称 + 邮箱 + 验证码 → POST /accounts/register（mode=register）。
+  /// 新用户：邮箱 + 验证码 → POST /accounts/register（mode=register）。
+  /// 名称输入已删除（2026-12-24）：称呼与 Agent 命名统一在首次会话的开场白里询问。
   register,
 }
 
@@ -26,10 +27,10 @@ enum _AuthMode {
 /// 交互（2026-11 拆分登录/注册）：落地页主按钮进**登录**，「没有账号？注册」
 /// 进**注册**。同一个卡片按模式渲染不同字段：
 ///  - 登录：邮箱 + 验证码（不再要求填名称，注册过的用户直接登录）
-///  - 注册：名称 + 邮箱 + 验证码（名称落账号 displayName，开场白用它称呼）
+///  - 注册：邮箱 + 验证码（名称输入已删除，称呼/取名统一由首次会话的开场白询问）
 ///
 /// 两界面不是各走各的死路，而是互相兜底：
-///  - 登录时该邮箱没注册过 → 自动切到注册（验证码仍然有效，补个名称即可）
+///  - 登录时该邮箱没注册过 → 自动切到注册（验证码仍然有效）
 ///  - 注册时该邮箱已注册 → 自动切到登录（服务端 409 ACCOUNT_EXISTS）
 /// 点「获取验证码」时先探一次账号是否已存在，能把走错门的人提前送对地方，
 /// 不浪费一封验证码邮件。
@@ -261,7 +262,6 @@ class _AuthCardState extends State<_AuthCard> {
   late _AuthMode _mode = widget.initialMode;
 
   final TextEditingController _email = TextEditingController();
-  final TextEditingController _name = TextEditingController();
   final TextEditingController _code = TextEditingController();
   final FocusNode _codeFocus = FocusNode();
 
@@ -291,7 +291,6 @@ class _AuthCardState extends State<_AuthCard> {
   void dispose() {
     _countdownTimer?.cancel();
     _email.dispose();
-    _name.dispose();
     _code.dispose();
     _codeFocus.dispose();
     super.dispose();
@@ -379,11 +378,6 @@ class _AuthCardState extends State<_AuthCard> {
       _showMessage("请输入有效的邮箱地址", error: true);
       return;
     }
-    final String name = _name.text.trim();
-    if (!_isLogin && name.isEmpty) {
-      _showMessage("请填写你的名称", error: true);
-      return;
-    }
     final String code = _code.text.trim();
     if (!_otpDisabled && code.isEmpty) {
       _showMessage("请先获取验证码并输入 6 位验证码", error: true);
@@ -395,8 +389,7 @@ class _AuthCardState extends State<_AuthCard> {
     });
     final EmailLoginResult r = _isLogin
         ? await widget.api.login(email, code: code.isEmpty ? null : code)
-        : await widget.api
-            .register(email, code: code.isEmpty ? null : code, name: name);
+        : await widget.api.register(email, code: code.isEmpty ? null : code);
     if (!mounted) return;
 
     if (r.ok) {
@@ -424,7 +417,7 @@ class _AuthCardState extends State<_AuthCard> {
 
     // 走错门：服务端说了准话，就地换到另一个界面，验证码仍然可用
     if (r.accountNotFound) {
-      _switchMode(_AuthMode.register, "这个邮箱还没有账号，已切到注册：填个名称即可创建");
+      _switchMode(_AuthMode.register, "这个邮箱还没有账号，已切到注册：验证后即可创建");
       return;
     }
     if (r.accountExists) {
@@ -500,26 +493,7 @@ class _AuthCardState extends State<_AuthCard> {
                 keyboardType: TextInputType.emailAddress,
                 enabled: !_locked,
               ),
-              // ── 称呼（仅注册：Agent 会这样叫你；不是 Agent 的名字，
-              //     Agent 的名字在首启对话里由你取）──
-              if (!_isLogin) ...<Widget>[
-                const SizedBox(height: 12),
-                const Text(
-                  "Agent 怎么称呼你",
-                  style: TextStyle(
-                    color: Color(0xFFC9C9C9),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                _buildField(
-                  controller: _name,
-                  hint: "Agent 会这样称呼你，如：阿哲",
-                  enabled: !_locked,
-                ),
-              ],
-              // ── 验证码（OTP 闸关闭时隐藏）──
+              // 验证码（OTP 闸关闭时隐藏）
               if (!_otpDisabled) ...<Widget>[
                 const SizedBox(height: 12),
                 const Text(
@@ -621,7 +595,7 @@ class _AuthCardState extends State<_AuthCard> {
                       : () => _switchMode(
                             _isLogin ? _AuthMode.register : _AuthMode.login,
                             _isLogin
-                                ? "切到注册：填个名称就能创建账号"
+                                ? "切到注册：验证邮箱即可创建账号"
                                 : "切到登录：注册过的邮箱直接验证登录",
                           ),
                   style: TextButton.styleFrom(

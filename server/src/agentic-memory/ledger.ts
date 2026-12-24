@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 /**
  * 方案 B：语义账本（Agentic Ledger）。
  *
@@ -276,6 +277,35 @@ export class AgenticLedger {
     return rows.map(toRecord);
   }
 
+  /** 账本里出现过的所有 actor（后台增量扫描/提醒自愈遍历用） */
+  listActorIds(): string[] {
+    const rows = this.db
+      .prepare(`SELECT DISTINCT actor_id FROM ledger_records ORDER BY actor_id ASC`)
+      .all() as Array<{ actor_id?: string }>;
+    return rows.map((r) => String(r.actor_id ?? "").trim()).filter(Boolean);
+  }
+
+  /**
+   * 按 (created_at, id) 水位线正向增量读取活跃断言（2026-12-25 重要日子增量扫描）：
+   * 不走 searchByClaim 的倒序 LIMIT（老记录会被截断），也保证即使本批没有命中关键词，
+   * 游标也能前进到本批最后一条，避免每轮重扫全表。
+   */
+  listSinceCursor(
+    actorId: string,
+    after: { createdAt: string | null; id: string | null },
+    limit = 500,
+  ): LedgerRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM ledger_records
+         WHERE actor_id = ? AND superseded_by IS NULL
+           AND (? IS NULL OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?`,
+      )
+      .all(actorId, after.createdAt, after.createdAt, after.createdAt, after.id ?? "", limit) as LedgerRow[];
+    return rows.map(toRecord);
+  }
+
   /**
    * 按 claim 关键词查询（跨来源找相近断言）。
    * FTS5 可用时走 MATCH（倒排索引），中文按 token 命中；不可用/零命中时回退 LIKE。
@@ -410,15 +440,22 @@ export function createAgenticLedgerIfEnabled(db?: SqliteDatabase): AgenticLedger
   // 保留策略定时器（每 24h 一轮；0=关闭）
   const retentionDays = getLedgerRetentionDays();
   if (retentionDays > 0) {
-    const timer = setInterval(() => {
-      try {
-        const pruned = ledger.pruneSuperseded(retentionDays);
-        if (pruned > 0) console.info(`[agentic-ledger] 保留策略清理 ${pruned} 条过期断言（>${retentionDays}d）`);
-      } catch (err) {
-        console.warn("[agentic-ledger] 保留策略清理失败（忽略）:", err);
-      }
-    }, 24 * 3_600_000);
-    timer.unref();
+    backgroundRuntime.schedule({
+      name: "agentic-ledger-retention-prune",
+      owner: "memory",
+      criticality: "low",
+      intervalMs: 24 * 3_600_000,
+      firstDelayMs: 24 * 3_600_000,
+      skipWhenBusy: true,
+      run: () => {
+        try {
+          const pruned = ledger.pruneSuperseded(retentionDays);
+          if (pruned > 0) console.info(`[agentic-ledger] 保留策略清理 ${pruned} 条过期断言（>${retentionDays}d）`);
+        } catch (err) {
+          console.warn("[agentic-ledger] 保留策略清理失败（忽略）:", err);
+        }
+      },
+    });
   }
   return ledger;
 }

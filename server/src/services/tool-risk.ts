@@ -65,6 +65,12 @@ const COMPOSITE_ACTION_RISK: Record<string, Record<string, ToolRiskClass>> = {
     // 兜底规则一变（例如把 calendar 家族整体判成 read_only）就会静默放行写操作。
     skip_occurrence: "write",
     reschedule_occurrence: "write",
+    // 2026-12-24：重要日子 / 待定草稿 action（日程页数据链路）
+    plan_reminder: "write",
+    remember_important_date: "write",
+    list_important_dates: "read_only",
+    forget_important_date: "write",
+    add_pending: "write",
   },
   // 蓝牙复合工具（2026-12-22）：查询/发现类只读；控制、配对、串口收发、别名/预设写入按 write。
   // unpair 会删除系统配对记录（可逆但需用户明确要求）→ 仍按 write，由模型按说明只在该场景调用。

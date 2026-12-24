@@ -218,7 +218,8 @@ export class AgentAccountService {
     if (!id) throw new Error("登录主体 id 不能为空");
     const name = displayName.trim();
     const alias = (userAlias ?? "").trim();
-    if (!name && !alias) throw new Error("显示名称不能为空");
+    // 2026-12-24：手机注册页已删除名称输入，displayName / userAlias 都允许为空
+    // （Agent 名与用户称呼统一在首次会话的开场白里询问）。
     if (name.length > 120) throw new Error("显示名称过长");
     if (alias.length > 24) throw new Error("称呼过长");
     if (email !== undefined) {

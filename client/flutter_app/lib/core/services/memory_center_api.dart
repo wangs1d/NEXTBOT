@@ -28,7 +28,10 @@ class MemoryCenterItem {
     this.firstSeenAt,
     this.lastConfirmedAt,
     this.isNew = false,
+    this.freshness = "",
     this.quotes = const <String>[],
+    this.category = "",
+    this.slot = "",
   });
 
   final String id;
@@ -52,7 +55,15 @@ class MemoryCenterItem {
   final String? firstSeenAt;
   final String? lastConfirmedAt;
   final bool isNew;
+  /// 服务端下发的生命周期分层：hot / warm / cold / archive / unknown。
+  final String freshness;
   final List<String> quotes;
+
+  /// 服务端权威分格（Agent 语义归类：居住与位置 / 兴趣与习惯 / 沟通偏好 / 备注与边界 / 其他）。
+  final String category;
+
+  /// 服务端权威落位：alias / sprout（最近新学到）/ profile（档案格）/ archived / suppressed。
+  final String slot;
 
   bool get isSensitive =>
       sensitivity == "private" || sensitivity == "restricted";
@@ -88,72 +99,13 @@ class MemoryCenterItem {
         firstSeenAt: json["firstSeenAt"]?.toString(),
         lastConfirmedAt: json["lastConfirmedAt"]?.toString(),
         isNew: json["isNew"] == true,
+        freshness: json["freshness"]?.toString() ?? "",
         quotes: ((json["quotes"] as List<dynamic>?) ?? <dynamic>[])
             .map((dynamic e) => e.toString())
             .where((String e) => e.isNotEmpty)
             .toList(),
-      );
-}
-
-/// 待确认 / 待核实条目。
-class MemoryCenterPending {
-  const MemoryCenterPending({
-    required this.id,
-    required this.kind,
-    required this.text,
-    this.topic = "",
-    this.note = "",
-    this.confidence,
-    this.confidenceLabel = "",
-    this.confidenceReasons = const <String>[],
-    this.evidence = const <String>[],
-    this.sourceLabel = "",
-    this.reason = "",
-    this.sensitivity = "normal",
-    this.at = "",
-  });
-
-  final String id;
-  final String kind; // understanding | candidate
-  final String text;
-  final String topic;
-  final String note;
-  final double? confidence;
-
-  /// 人话置信度标签与服务端给出的依据（第六阶段）。
-  final String confidenceLabel;
-  final List<String> confidenceReasons;
-  final List<String> evidence;
-  final String sourceLabel;
-  final String reason;
-  final String sensitivity;
-  final String at;
-
-  bool get isSensitive =>
-      sensitivity == "private" || sensitivity == "restricted";
-
-  static MemoryCenterPending fromJson(Map<String, dynamic> json) =>
-      MemoryCenterPending(
-        id: json["id"]?.toString() ?? "",
-        kind: json["kind"]?.toString() ?? "candidate",
-        text: json["text"]?.toString() ?? "",
-        topic: json["topic"]?.toString() ?? "",
-        note: json["note"]?.toString() ?? "",
-        confidence: (json["confidence"] as num?)?.toDouble(),
-        confidenceLabel: json["confidenceLabel"]?.toString() ?? "",
-        confidenceReasons:
-            ((json["confidenceReasons"] as List<dynamic>?) ?? <dynamic>[])
-                .map((dynamic e) => e.toString())
-                .where((String e) => e.isNotEmpty)
-                .toList(),
-        evidence: ((json["evidence"] as List<dynamic>?) ?? <dynamic>[])
-            .map((dynamic e) => e.toString())
-            .where((String e) => e.isNotEmpty)
-            .toList(),
-        sourceLabel: json["sourceLabel"]?.toString() ?? "",
-        reason: json["reason"]?.toString() ?? "",
-        sensitivity: json["sensitivity"]?.toString() ?? "normal",
-        at: json["at"]?.toString() ?? "",
+        category: json["category"]?.toString() ?? "",
+        slot: json["slot"]?.toString() ?? "",
       );
 }
 
@@ -275,14 +227,11 @@ class MemoryCenterMilestone {
 class MemoryCenterData {
   const MemoryCenterData({
     required this.revision,
-    this.learningEnabled = true,
-    this.pendingCount = 0,
     this.soulDoc = false,
     this.core = const <MemoryCenterCoreSection>[],
     this.settings = const <MapEntry<String, String>>[],
     this.confirmed = const <MemoryCenterItem>[],
     this.recent = const <MemoryCenterItem>[],
-    this.pending = const <MemoryCenterPending>[],
     this.history = const <MemoryCenterHistory>[],
     this.observations = const <MapEntry<String, String>>[],
     this.episodic = const <MemoryCenterMemory>[],
@@ -292,8 +241,6 @@ class MemoryCenterData {
   });
 
   final String revision;
-  final bool learningEnabled;
-  final int pendingCount;
 
   /// 是否白名单账号（服务端 `persona.soulDoc`）：只有这些账号看得到底层 SOUL 文档。
 
@@ -302,7 +249,6 @@ class MemoryCenterData {
   final List<MapEntry<String, String>> settings;
   final List<MemoryCenterItem> confirmed;
   final List<MemoryCenterItem> recent;
-  final List<MemoryCenterPending> pending;
   final List<MemoryCenterHistory> history;
   final List<MapEntry<String, String>> observations;
   final List<MemoryCenterMemory> episodic;
@@ -313,8 +259,6 @@ class MemoryCenterData {
   final List<MemoryCenterMilestone> milestones;
 
   static MemoryCenterData fromJson(Map<String, dynamic> json) {
-    final Map<String, dynamic> learning =
-        (json["learning"] as Map<String, dynamic>?) ?? <String, dynamic>{};
     final Map<String, dynamic> persona =
         (json["persona"] as Map<String, dynamic>?) ?? <String, dynamic>{};
     final Map<String, dynamic> profile =
@@ -328,6 +272,8 @@ class MemoryCenterData {
         in (persona["core"] as List<dynamic>?) ?? <dynamic>[]) {
       if (raw is! Map<String, dynamic>) continue;
       final String section = raw["section"]?.toString() ?? "本我";
+      // 「样子」是只给系统提示词用的 few-shot 示例，不在人设页展示（服务端也已过滤，这里兜底旧缓存）。
+      if (section == "样子") continue;
       final String text = raw["text"]?.toString() ?? "";
       if (text.isEmpty) continue;
       coreMap.putIfAbsent(section, () => <String>[]).add(text);
@@ -345,8 +291,6 @@ class MemoryCenterData {
 
     return MemoryCenterData(
       revision: json["revision"]?.toString() ?? "",
-      learningEnabled: learning["enabled"] != false,
-      pendingCount: (learning["pendingCount"] as num?)?.toInt() ?? 0,
       soulDoc: persona["soulDoc"] == true,
       core: coreMap.entries
           .map((MapEntry<String, List<String>> e) =>
@@ -360,10 +304,6 @@ class MemoryCenterData {
       recent: ((profile["recent"] as List<dynamic>?) ?? <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .map(MemoryCenterItem.fromJson)
-          .toList(),
-      pending: ((profile["pending"] as List<dynamic>?) ?? <dynamic>[])
-          .whereType<Map<String, dynamic>>()
-          .map(MemoryCenterPending.fromJson)
           .toList(),
       history: ((profile["history"] as List<dynamic>?) ?? <dynamic>[])
           .whereType<Map<String, dynamic>>()
@@ -437,8 +377,6 @@ class MemoryCenterActionResult {
           "understanding" => "语境理解档案",
           "episodic" => "事件记忆",
           "commitments" => "承诺与跟进",
-          "pending" => "待确认队列",
-          "learning" => "自动学习开关",
           "history" => "旧值进入历史可追溯",
           "projections" => "相关投影入口",
           _ => key,
@@ -481,6 +419,68 @@ class MemoryImportPreview {
 
   int get freshCount =>
       facts.where((MemoryImportFact f) => !f.duplicate).length;
+}
+
+/// 「记忆」文件（GET /api/memory-center/memory-doc）：只记「我和他之间」的一份 Markdown 文档。
+class MemoryDocData {
+  const MemoryDocData({
+    required this.text,
+    this.revision = 0,
+    this.updatedAt = "",
+    this.itemCount = 0,
+    this.sourceCount = 0,
+    this.profileHints = const <String>[],
+  });
+
+  final String text;
+  final int revision;
+  final String updatedAt;
+  final int itemCount;
+
+  /// 来源段数（整理时参考过的对话 / 规则数），为 0 时不展示。
+  final int sourceCount;
+
+  /// 服务端提示：像「关于他本人」的档案句（建议放画像，不拦保存）。
+  final List<String> profileHints;
+
+  bool get isEmpty => text.trim().isEmpty;
+
+  static MemoryDocData fromJson(Map<String, dynamic> json) => MemoryDocData(
+        text: json["text"]?.toString() ?? "",
+        revision: (json["revision"] as num?)?.toInt() ?? 0,
+        updatedAt: json["updatedAt"]?.toString() ?? "",
+        itemCount: (json["itemCount"] as num?)?.toInt() ?? 0,
+        sourceCount: (json["sourceCount"] as num?)?.toInt() ?? 0,
+        profileHints: ((json["profileHints"] as List<dynamic>?) ?? <dynamic>[])
+            .map((dynamic e) => e.toString())
+            .where((String e) => e.isNotEmpty)
+            .toList(),
+      );
+}
+
+/// 记忆文件写操作（保存 / 导入 / 重置 / 忘掉）结果。
+class MemoryDocSaveResult {
+  const MemoryDocSaveResult({
+    required this.ok,
+    this.conflict = false,
+    this.error = "",
+    this.doc,
+    this.added = 0,
+    this.skippedProfile = 0,
+    this.skippedDuplicate = 0,
+    this.skippedSensitive = 0,
+  });
+
+  final bool ok;
+
+  /// 保存时 baseRevision 落后：doc 带回服务端最新稿，界面可「重载」。
+  final bool conflict;
+  final String error;
+  final MemoryDocData? doc;
+  final int added;
+  final int skippedProfile;
+  final int skippedDuplicate;
+  final int skippedSensitive;
 }
 
 /// 缓存是否过期：只有双方都有 revision 且不一致才算过期。
@@ -561,13 +561,6 @@ class MemoryCenterApi {
     return MemoryCenterData.fromJson(json);
   }
 
-  Future<MemoryCenterActionResult> setLearningEnabled(bool enabled) => _post(
-      "/api/memory/settings/learning", <String, dynamic>{"enabled": enabled});
-
-  Future<MemoryCenterActionResult> confirmClaim(String id) => _post(
-      "/api/memory/claims/${Uri.encodeComponent(id)}/confirm",
-      const <String, dynamic>{});
-
   Future<MemoryCenterActionResult> correctClaim(String id, String value) =>
       _post("/api/memory/claims/${Uri.encodeComponent(id)}/correct",
           <String, dynamic>{"value": value});
@@ -587,25 +580,6 @@ class MemoryCenterApi {
           <String, dynamic>{
             if (text != null && text.isNotEmpty) "text": text,
           });
-
-  /// 第六阶段：导出画像与记忆（Markdown 文本，供用户复制/留存）。
-  Future<String?> exportMarkdown() async {
-    try {
-      final Uri uri = Uri.parse("$_baseUrl/api/memory-center/export")
-          .replace(queryParameters: <String, String>{"format": "markdown"});
-      final http.Response res = await _client
-          .get(uri, headers: NbHttp.headersFor(uri))
-          .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return null;
-      return utf8.decode(res.bodyBytes);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// 第六阶段：按类别一键清空记忆（episodic / commitments / long_term / pending）。
-  Future<MemoryCenterActionResult> clearScope(String scope) =>
-      _post("/api/memory-center/clear", <String, dynamic>{"scope": scope});
 
   /// 导入记忆第一步：把别的 AI 整理好的 Markdown 记忆快照解析成可确认的事实句（不落库）。
   Future<MemoryImportPreview> previewMemoryImport(String markdown) async {
@@ -662,4 +636,91 @@ class MemoryCenterApi {
         if (idempotencyKey != null && idempotencyKey.isNotEmpty)
           "idempotencyKey": idempotencyKey,
       });
+
+  // ── 「记忆」文件（memory-doc） ──────────────────────────────
+
+  Future<MemoryDocSaveResult> _docRequest(
+    String method,
+    String path, [
+    Map<String, dynamic>? body,
+  ]) async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl$path");
+      final Map<String, dynamic> payload = <String, dynamic>{
+        "actorId": ApiConfig.effectiveActorId,
+        ...?body,
+      };
+      final http.Response res = switch (method) {
+        "PUT" => await _client
+            .put(uri, headers: _headers(uri), body: jsonEncode(payload))
+            .timeout(const Duration(seconds: 15)),
+        _ => await _client
+            .post(uri, headers: _headers(uri), body: jsonEncode(payload))
+            .timeout(const Duration(seconds: 20)),
+      };
+      final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
+      final Map<String, dynamic> json =
+          decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+      final bool ok = res.statusCode == 200 && json["ok"] == true;
+      final bool hasDoc = json["revision"] != null && json["text"] is String;
+      return MemoryDocSaveResult(
+        ok: ok,
+        conflict: json["conflict"] == true,
+        error: json["error"]?.toString() ?? "",
+        doc: hasDoc ? MemoryDocData.fromJson(json) : null,
+        added: (json["added"] as num?)?.toInt() ?? 0,
+        skippedProfile: (json["skippedProfile"] as num?)?.toInt() ?? 0,
+        skippedDuplicate: (json["skippedDuplicate"] as num?)?.toInt() ?? 0,
+        skippedSensitive: (json["skippedSensitive"] as num?)?.toInt() ?? 0,
+      );
+    } catch (e) {
+      return MemoryDocSaveResult(ok: false, error: "$e");
+    }
+  }
+
+  /// 取「记忆」文件（服务端首次读取时会用已有规则 / 里程碑生成初始稿）。
+  Future<MemoryDocData?> fetchMemoryDoc() async {
+    try {
+      final Uri uri = Uri.parse("$_baseUrl/api/memory-center/memory-doc")
+          .replace(queryParameters: <String, String>{
+        "actorId": ApiConfig.effectiveActorId,
+      });
+      final http.Response res = await _client
+          .get(uri, headers: NbHttp.headersFor(uri))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+      final Map<String, dynamic> json =
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      if (json["ok"] != true) return null;
+      return MemoryDocData.fromJson(json);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 整篇保存（带 baseRevision，服务端冲突时返回 conflict + 最新稿）。
+  Future<MemoryDocSaveResult> saveMemoryDoc({
+    required String text,
+    required int baseRevision,
+  }) =>
+      _docRequest("PUT", "/api/memory-center/memory-doc", <String, dynamic>{
+        "text": text,
+        "baseRevision": baseRevision,
+      });
+
+  /// 粘贴别的 AI 的回答：只收「我们之间」四节，档案句 / 敏感 / 重复跳过。
+  Future<MemoryDocSaveResult> importMemoryDoc(String text) => _docRequest(
+        "POST",
+        "/api/memory-center/memory-doc/import",
+        <String, dynamic>{"text": text},
+      );
+
+  /// 清空这份记忆（画像与原对话不动）。
+  Future<MemoryDocSaveResult> resetMemoryDoc() =>
+      _docRequest("POST", "/api/memory-center/memory-doc/reset");
+
+  /// 删掉包含某段文字的行（「忘掉 xx」）。
+  Future<MemoryDocSaveResult> forgetMemoryDocLine(String query) =>
+      _docRequest("POST", "/api/memory-center/memory-doc/forget",
+          <String, dynamic>{"query": query});
 }

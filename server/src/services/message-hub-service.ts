@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 import { randomUUID } from "node:crypto";
 import { readFile, rename } from "node:fs/promises";
 
@@ -113,7 +114,7 @@ function previewText(text: string): string {
 
 export class MessageHubService {
   private store: MessageHubSqliteStore | null = null;
-  private pruneTimer: NodeJS.Timeout | null = null;
+  private pruneTimer: (() => void) | null = null;
   /** 入口闸累计拦截条数（进程内观测；gateStats() 读取） */
   private gatedCount = 0;
 
@@ -142,13 +143,21 @@ export class MessageHubService {
     await this.migrateLegacyJsonIfNeeded();
     // prune：启动清一次 + 每日一次（unref 不阻止进程退出）
     this.prune();
-    this.pruneTimer = setInterval(() => this.prune(), 24 * 3600_000);
-    this.pruneTimer.unref?.();
+    this.pruneTimer = backgroundRuntime.schedule({
+      name: `message-hub-prune:${Math.random().toString(36).slice(2, 8)}`,
+      owner: "message-hub",
+      criticality: "low",
+      intervalMs: 24 * 3600_000,
+      firstDelayMs: 24 * 3600_000,
+      skipWhenBusy: true,
+      timeoutMs: 120_000,
+      run: () => this.prune(),
+    });
   }
 
   stop(): void {
     if (this.pruneTimer) {
-      clearInterval(this.pruneTimer);
+      this.pruneTimer();
       this.pruneTimer = null;
     }
   }

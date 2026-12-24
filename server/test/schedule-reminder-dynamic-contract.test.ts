@@ -75,7 +75,7 @@ test("契约2：提前段只来自因子，且不同因子得到不同偏移（�
     now: NOW,
   });
   assert.ok(online);
-  assert.deepEqual(online.preReminders.map((p) => [p.label, p.offsetMinutes]), [["提前上线", 10]]);
+  assert.deepEqual(online.stages.map((p) => [p.label, p.offsetMinutes]), [["提前上线", 10]]);
 
   const bank = buildReminderPolicy({
     runAt: RUN_AT,
@@ -84,7 +84,7 @@ test("契约2：提前段只来自因子，且不同因子得到不同偏移（�
     now: NOW,
   });
   assert.ok(bank);
-  assert.deepEqual(bank.preReminders.map((p) => [p.label, p.offsetMinutes]), [["该出门了", 45]]);
+  assert.deepEqual(bank.stages.map((p) => [p.label, p.offsetMinutes]), [["该出门了", 45]]);
 
   const dentist = buildReminderPolicy({
     runAt: RUN_AT,
@@ -94,7 +94,7 @@ test("契约2：提前段只来自因子，且不同因子得到不同偏移（�
   });
   assert.ok(dentist);
   assert.deepEqual(
-    dentist.preReminders.map((p) => [p.label, p.offsetMinutes]),
+    dentist.stages.map((p) => [p.label, p.offsetMinutes]),
     [["睡前备忘", 780], ["该出门了", 60]],
   );
 
@@ -105,7 +105,7 @@ test("契约2：提前段只来自因子，且不同因子得到不同偏移（�
     now: NOW,
   });
   assert.ok(flight);
-  assert.equal(flight.preReminders.find((p) => p.stage === "depart")?.offsetMinutes, 150);
+  assert.equal(flight.stages.find((p) => p.stage === "depart")?.offsetMinutes, 150);
 });
 
 test("契约3：走真实路程估时也保持动态（不用固定表）", () => {
@@ -119,7 +119,7 @@ test("契约3：走真实路程估时也保持动态（不用固定表）", () =
     now: NOW,
   });
   assert.ok(plan, "真实路程估时=出行证据，应生成出发段");
-  assert.deepEqual(plan.preReminders.map((p) => p.offsetMinutes), [27]);
+  assert.deepEqual(plan.stages.map((p) => p.offsetMinutes), [27]);
   assert.equal(plan.factors.venue, "unknown");
 });
 

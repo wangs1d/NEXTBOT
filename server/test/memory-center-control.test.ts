@@ -13,7 +13,6 @@ import { StructuredFactStore } from "../src/agentic-memory/structured-fact-store
 import { UserUnderstandingStore } from "../src/agentic-memory/user-understanding-store.js";
 import { getEventMemoryStore } from "../src/agentic-memory/event-store.js";
 import { UserProfileStore, defaultUserProfileMarkdown } from "../src/services/user-personalization/user-profile-store.js";
-import { createMemoryWriteService, configureMemoryWriteService } from "../src/services/memory-write-service.js";
 import { insertFollowUp, listFollowUps } from "../src/services/followup-store.js";
 import { installTestIdentity } from "./support/test-identity.js";
 
@@ -32,8 +31,6 @@ test("memory-center 第六阶段：导出 JSON/Markdown + 分类清空（按 act
   const facts = new StructuredFactStore(db);
   const understandings = new UserUnderstandingStore(db);
   registerMemoryComponents({ factStore: facts, understandingStore: understandings });
-  const writer = createMemoryWriteService({ filePath: join(dir, "memory-write.db") });
-  configureMemoryWriteService(writer);
 
   let currentActor = "mc-ctrl";
   const app = Fastify();
@@ -48,31 +45,17 @@ test("memory-center 第六阶段：导出 JSON/Markdown + 分类清空（按 act
     await new UserProfileStore().write("mc-ctrl", defaultUserProfileMarkdown("mc-ctrl"));
     await post("/api/profile/manage/fact", { field: "居住地", value: "杭州" });
 
-    // 待确认候选（暂停学习后候选不自动写入）
-    await writer.updateLearningSettings("mc-ctrl", { enabled: false });
-    await writer.submitCandidates(writer.convertFromProfileOps("mc-ctrl", [{
-      op: "ADD",
-      section: "interest",
-      line: "爱好：游泳",
-      evidenceQuote: "我喜欢游泳",
-      metadata: {
-        epistemicStatus: "self_reported",
-        verification: "grounded",
-        evidence: [{ id: "ev-1", sourceRef: "turn:1", sourceEventId: "turn:1", quote: "我喜欢游泳", start: 0, end: 5 }],
-      },
-    }], [{ sourceId: "turn:1", quote: "我喜欢游泳", observedAt: new Date().toISOString(), sourceType: "user_text" }]));
-    await writer.processCandidateQueue("mc-ctrl");
-    // 待确认理解
+    // 理解默认直接生效：needs_review 也不再挂起等确认
     understandings.applyUnderstanding({
       actorId: "mc-ctrl",
       topic: "玩笑",
       note: "用户说自己是熬夜冠军（自嘲）",
       kind: "joke",
       confidence: 0.7,
-      sourceRef: "test:pending",
+      sourceRef: "test:direct",
       metadata: { epistemicStatus: "inferred", verification: "needs_review", evidence: [] },
     });
-    await writer.updateLearningSettings("mc-ctrl", { enabled: true });
+    assert.equal(understandings.getActiveUnderstandings("mc-ctrl").some((n) => n.topic === "玩笑"), true);
 
     // 事件与承诺（两个 actor，验证清空按 actor 隔离）
     const events = getEventMemoryStore();
@@ -99,10 +82,7 @@ test("memory-center 第六阶段：导出 JSON/Markdown + 分类清空（按 act
     assert.ok(typeof jsonBody.revision === "string" && jsonBody.revision.length > 0);
     assert.equal(jsonBody.data.actorId, undefined, "导出不重复暴露 actorId");
     assert.ok(jsonBody.data.profile.confirmed.some((item: any) => item.text === "居住地：杭州"));
-    assert.equal(jsonBody.data.profile.pending.length, 2, "待确认候选 + 待确认理解");
-    const pendingCandidate = jsonBody.data.profile.pending.find((item: any) => item.kind === "candidate");
-    assert.ok(pendingCandidate?.confidenceLabel, "待确认候选应带人话置信度标签");
-    assert.ok(Array.isArray(pendingCandidate?.confidenceReasons) && pendingCandidate.confidenceReasons.length > 0, "候选应带置信度依据");
+    assert.equal(jsonBody.data.profile.pending.length, 0, "画像页不再有待确认板块");
 
     // 2) 导出 Markdown
     const mdRes = await get("/api/memory-center/export?format=markdown");
@@ -111,7 +91,7 @@ test("memory-center 第六阶段：导出 JSON/Markdown + 分类清空（按 act
     assert.match(String(mdRes.headers["content-disposition"]), /attachment/);
     assert.ok(mdRes.body.includes("# NextBot 记忆导出"));
     assert.ok(mdRes.body.includes("居住地：杭州"));
-    assert.ok(mdRes.body.includes("### 待确认"));
+    assert.ok(!mdRes.body.includes("### 待确认"));
     assert.ok(mdRes.body.includes("昨天去了西湖"));
     assert.ok(mdRes.body.includes("下午面试"));
 
@@ -119,17 +99,12 @@ test("memory-center 第六阶段：导出 JSON/Markdown + 分类清空（按 act
     assert.equal((await get("/api/memory-center/export?format=xml")).statusCode, 400);
     assert.equal((await post("/api/memory-center/clear", { scope: "everything" })).statusCode, 400);
 
-    // 4) 清空待确认：候选被拒 + 待确认理解被拒，已确认画像不动
+    // 4) 待确认清空入口已随架构删除；画像页始终无待确认积压
     const clearedPending = await post("/api/memory-center/clear", { scope: "pending" });
-    assert.equal(clearedPending.statusCode, 200, clearedPending.body);
-    const pendingBody = clearedPending.json();
-    assert.equal(pendingBody.cleared.pendingCandidates, 1);
-    assert.equal(pendingBody.cleared.pendingUnderstandings, 1);
-    assert.equal(pendingBody.cleared.pending, 2);
+    assert.equal(clearedPending.statusCode, 400);
     const afterPending = (await get("/api/memory-center")).json();
     assert.equal(afterPending.profile.pending.length, 0);
-    assert.ok(afterPending.profile.confirmed.some((item: any) => item.text === "居住地：杭州"), "清空待确认不应动已确认画像");
-    assert.notEqual(afterPending.revision, before.revision);
+    assert.equal(afterPending.profile.confirmed.some((item: any) => item.text === "居住地：杭州"), true);
 
     // 5) 清空事件：只清当前 actor，另一个 actor 事件保留
     const clearedEpisodic = await post("/api/memory-center/clear", { scope: "episodic" });
@@ -150,7 +125,6 @@ test("memory-center 第六阶段：导出 JSON/Markdown + 分类清空（按 act
     assert.equal(clearedLongTerm.statusCode, 503);
   } finally {
     await app.close();
-    configureMemoryWriteService(null);
     registerMemoryComponents({ factStore: undefined, understandingStore: undefined });
     getEventMemoryStore()?.close();
     db.close();

@@ -334,6 +334,11 @@ export class ToolContextFactory {
           mode: "inline",
           status: env.status,
           delivery: env.delivery,
+          // 真子专家成本标记（2026-12-24 第四轮）：envelope.llmCalls>0 = 该结论由
+          // 真子专家 LLM 大脑产出（多步浏览器/复杂代码等）。工具循环据此在收尾波
+          // 撤下工具 schema，让主 Agent 只做无工具的自然语言成稿——省掉收尾波
+          // 携带全量 25+ 工具 schema 的重型 replan。direct 单发（llmCalls=0）不触发。
+          ...(env.cost?.llmCalls ? { specialistLlmCalls: env.cost.llmCalls } : {}),
         },
         [DELEGATION_MODEL_RESULT_KEY]: modelEnvelope,
       },

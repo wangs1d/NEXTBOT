@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "./background-scheduler.js";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -232,7 +233,7 @@ export async function syncOpenClawAgentModel(
 }
 
 let lastSyncedFingerprint: string | null = null;
-let watchTimer: ReturnType<typeof setInterval> | null = null;
+let watchTimer: (() => void) | null = null;
 let syncInFlight: Promise<OpenClawModelSyncResult> | null = null;
 
 async function tryReloadOpenClawGateway(env: NodeJS.ProcessEnv, force: boolean): Promise<boolean> {
@@ -259,7 +260,7 @@ export function startOpenClawModelSyncWatcher(
     return () => {};
   }
   if (watchTimer) {
-    clearInterval(watchTimer);
+    watchTimer();
     watchTimer = null;
   }
 
@@ -278,12 +279,20 @@ export function startOpenClawModelSyncWatcher(
     }
   });
 
-  watchTimer = setInterval(tick, intervalMs);
-  watchTimer.unref?.();
+  watchTimer = backgroundRuntime.schedule({
+    name: "openclaw-model-sync-watch",
+    owner: "integrations",
+    criticality: "normal",
+    intervalMs,
+    firstDelayMs: intervalMs,
+    skipWhenBusy: true,
+    timeoutMs: 60_000,
+    run: () => tick(),
+  });
 
   return () => {
     if (watchTimer) {
-      clearInterval(watchTimer);
+      watchTimer();
       watchTimer = null;
     }
   };

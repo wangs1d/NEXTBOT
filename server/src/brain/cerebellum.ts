@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // Agent Brain Center — Cerebellum（小脑）
 //
 // 职责：时序协调层。像小脑协调运动时序一样,协调主动决策的"什么时候执行、被打断怎么办"。
@@ -105,7 +106,7 @@ const DEFAULT_IMPORTANCE: SignalImportance = "medium";
  */
 export class Cerebellum {
   private awareness: CerebellumAwarenessLike | null = null;
-  private reaperTimer: NodeJS.Timeout | null = null;
+  private reaperTimer: (() => void) | null = null;
   private started = false;
 
   /** actorId → 待复查的 defer 队列 */
@@ -140,12 +141,22 @@ export class Cerebellum {
       console.log("[Cerebellum] 已启动,跳过重复 start");
       return;
     }
-    this.reaperTimer = setInterval(() => {
-      void this.reap().catch((e) => {
-        console.error("[Cerebellum] reaper 异常:", e);
-      });
-    }, REAPER_INTERVAL_MS);
-    this.reaperTimer.unref?.();
+    this.reaperTimer = backgroundRuntime.schedule({
+      name: "cerebellum-reaper",
+      owner: "brain",
+      criticality: "normal",
+      intervalMs: REAPER_INTERVAL_MS,
+      firstDelayMs: REAPER_INTERVAL_MS,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: async () => {
+        try {
+          await this.reap();
+        } catch (e) {
+          console.error("[Cerebellum] reaper 异常:", e);
+        }
+      },
+    });
     this.started = true;
     console.log("[Cerebellum] 启动完成（reaper 间隔 %ds）", REAPER_INTERVAL_MS / 1000);
   }
@@ -156,7 +167,7 @@ export class Cerebellum {
       return;
     }
     if (this.reaperTimer) {
-      clearTimeout(this.reaperTimer);
+      this.reaperTimer();
       this.reaperTimer = null;
     }
     this.pending.clear();

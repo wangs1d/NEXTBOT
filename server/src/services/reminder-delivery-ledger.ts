@@ -36,6 +36,8 @@ export interface ReminderDeliveryInput {
   /** 原定触发时刻 ISO */
   runAt?: string;
   preReminder: boolean;
+  /** 提前段 stageId（多段预告按段独立记账） */
+  stageId?: string;
   channel: ReminderDeliveryChannel;
   at?: number;
 }
@@ -48,6 +50,7 @@ export interface ReminderDeliveryRecord {
   title: string;
   runAt?: string;
   preReminder: boolean;
+  stageId?: string;
   /** 同一实例可能多端触达（桌面弹窗+手机气泡），通道累加 */
   channels: ReminderDeliveryChannel[];
   deliveredAt: string;
@@ -79,8 +82,13 @@ export const RECEIPT_MAX_LINES = 4;
 /** 回执块默认回看窗口 */
 export const RECEIPT_WINDOW_MS = 24 * 60 * 60_000;
 
-export function reminderInstanceKey(taskId: string, runAt: string, preReminder: boolean): string {
-  return reminderStableMessageId(taskId, runAt, preReminder);
+export function reminderInstanceKey(
+  taskId: string,
+  runAt: string,
+  preReminder: boolean,
+  stageId?: string,
+): string {
+  return reminderStableMessageId(taskId, runAt, preReminder, stageId);
 }
 
 export class ReminderDeliveryLedger {
@@ -103,7 +111,7 @@ export class ReminderDeliveryLedger {
   recordDelivered(input: ReminderDeliveryInput): ReminderDeliveryRecord {
     this.ensureLoaded();
     const at = input.at ?? this.now();
-    const instanceKey = reminderInstanceKey(input.taskId, input.runAt ?? "", input.preReminder);
+    const instanceKey = reminderInstanceKey(input.taskId, input.runAt ?? "", input.preReminder, input.stageId);
     const existing = this.records.get(instanceKey);
     if (existing) {
       if (!existing.channels.includes(input.channel)) existing.channels.push(input.channel);
@@ -119,6 +127,7 @@ export class ReminderDeliveryLedger {
       title: input.title,
       ...(input.runAt ? { runAt: input.runAt } : {}),
       preReminder: input.preReminder,
+      ...(input.stageId ? { stageId: input.stageId } : {}),
       channels: [input.channel],
       deliveredAt: iso,
       lastDeliveredAt: iso,

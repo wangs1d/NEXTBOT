@@ -20,9 +20,12 @@ import test from "node:test";
 
 import {
   ActorContextService,
+  cleanPlaceLabel,
   clockSkewMs,
   describeLocationAge,
+  isCoordinateOnlyLabel,
   isValidIanaTimezone,
+  locationDisplayName,
   resolveUserClock,
   zoneOffsetMinutes,
 } from "../src/services/actor-context-service.js";
@@ -262,6 +265,52 @@ test("快照：clear 后不再残留（隐私清除必须彻底）", () => {
   svc.clear("u4");
   assert.equal(svc.get("u4"), undefined);
   assert.equal(svc.resolveClock("u4").source, "server");
+});
+
+test("地点名：客户端上报的坐标串 label 不进快照，展示回落到真实行政区", () => {
+  assert.equal(isCoordinateOnlyLabel("25.087623, 104.901234"), true);
+  assert.equal(isCoordinateOnlyLabel("25.087623，104.901234"), true);
+  assert.equal(isCoordinateOnlyLabel("兴义市 · 贵州省"), false);
+  assert.equal(cleanPlaceLabel("25.087623, 104.901234"), undefined);
+  assert.equal(cleanPlaceLabel("兴义市"), "兴义市");
+
+  const svc = new ActorContextService({
+    persistPath: join(tmpdir(), `actor-ctx-coord-${process.pid}.json`),
+    persistThrottleMs: 0,
+    serverTimezone: "Asia/Shanghai",
+  });
+  svc.updateLocation(
+    "u-coord",
+    {
+      latitude: 25.087623,
+      longitude: 104.901234,
+      label: "25.087623, 104.901234",
+      district: "兴义市",
+      city: "黔西南布依族苗族自治州",
+      region: "贵州省",
+    },
+    "report",
+  );
+  const loc = svc.get("u-coord")?.location;
+  assert.equal(loc?.label, undefined, "坐标串不得留在 label");
+  assert.equal(locationDisplayName(loc), "兴义市 · 黔西南布依族苗族自治州 · 贵州省");
+
+  // 模拟历史快照残留坐标串 label：逆地理命中后必须覆盖，不能只补空
+  svc.get("u-coord")!.location!.label = "25.087623, 104.901234";
+  svc.enrichLocationFromGeocode("u-coord", {
+    city: "黔西南布依族苗族自治州",
+    district: "兴义市",
+    region: "贵州省",
+    country: "中国",
+    timezone: "Asia/Shanghai",
+    label: "兴义市 · 黔西南布依族苗族自治州 · 贵州省 · 中国",
+    source: "amap",
+  });
+  assert.equal(
+    svc.get("u-coord")?.location?.label,
+    "兴义市 · 黔西南布依族苗族自治州 · 贵州省 · 中国",
+  );
+  assert.equal(locationDisplayName(null), "");
 });
 
 test("快照：只清位置时保留时钟", () => {

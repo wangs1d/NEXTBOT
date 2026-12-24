@@ -199,10 +199,15 @@ test("T1 机票订单邮件 → 自动落日程（kind=reminder/itinerary/email�
     assert.equal(h.notifyIntents[0]!.kind, "life_reminder");
     assert.match(h.notifyIntents[0]!.summary ?? "", /日程/, `汇总应提到日程：${h.notifyIntents[0]!.summary}`);
 
-    // 分级提醒策略（schedule-reminder-policy）对 itinerary 邮件额外挂"提前量"段
+    // 外部接入事件统一由 ReminderPlan 承载：itinerary 邮件仍由因子顾问给出「前晚/出发预留」提前段
+    const planStages = task!.reminderPlan?.stages ?? [];
     assert.ok(
-      (task!.preReminders ?? []).length > 0,
-      `应生成分级提前量提醒（前晚/出发预留）：${JSON.stringify(task!.preReminders)}`,
+      planStages.length > 1,
+      `应在 ReminderPlan 里生成提前段（前晚/出发预留）：${JSON.stringify(task!.reminderPlan)}`,
+    );
+    assert.ok(
+      planStages.some((s) => s.role === "advance"),
+      `应至少有一个 advance 段：${JSON.stringify(planStages)}`,
     );
   } finally {
     h.restore();

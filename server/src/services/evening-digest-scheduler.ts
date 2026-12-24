@@ -29,6 +29,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getDataDir } from "../config/data-dir.js";
+import { backgroundRuntime } from "./background-scheduler.js";
 import type {
   EveningDigest,
   EveningDigestService,
@@ -66,7 +67,7 @@ const CATCHUP_WINDOW_MIN = 30;
 const SENT_DAY_FILE = "evening-digest-sent.json";
 
 export class EveningDigestScheduler {
-  private timer: NodeJS.Timeout | null = null;
+  private scheduled = false;
   private readonly subscribedSessions = new Set<string>();
   /** 当日已发标记：sessionId → 日期（YYYY-MM-DD），保证一天只发一次（内存缓存） */
   private readonly lastSentDay = new Map<string, string>();
@@ -125,16 +126,31 @@ export class EveningDigestScheduler {
   }
 
   start(): void {
-    if (this.timer) return;
-    this.timer = setInterval(
-      () => this.tick().catch(() => {}),
-      60_000,
-    );
+    if (this.scheduled) return;
+    this.scheduled = true;
+    backgroundRuntime.schedule({
+      name: "evening-digest-tick",
+      owner: "proactivity",
+      criticality: "high",
+      intervalMs: 60_000,
+      jitterRatio: 0,
+      skipWhenBusy: false,
+      timeoutMs: 60_000,
+      run: async () => {
+        try {
+          await this.tick();
+        } catch {
+          /* 单轮失败下一分钟继续，不打断调度 */
+        }
+      },
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    if (this.scheduled) {
+      backgroundRuntime.cancel("evening-digest-tick");
+      this.scheduled = false;
+    }
   }
 
   subscribe(sessionId: string): void {

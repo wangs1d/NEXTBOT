@@ -73,55 +73,89 @@ class _MockJsonHttp extends http.BaseClient {
 
 String _iso(DateTime local) => local.toUtc().toIso8601String();
 
-Map<String, dynamic> _task(
-  String id,
-  String title,
-  DateTime at, {
-  String status = "active",
-  String? location,
-  String? description,
-  bool fired = false,
-}) {
-  return <String, dynamic>{
-    "taskId": id,
-    "shortTitle": title,
-    "runAt": _iso(at),
-    "nextRunAt": _iso(at),
-    "lastRunAt": _iso(at),
-    "status": status,
-    if (location != null) "location": location,
-    if (description != null) "description": description,
-    "occurrences": <String>[_iso(at)],
-    "firedOccurrences": fired ? <String>[_iso(at)] : <String>[],
-  };
-}
-
-List<Map<String, dynamic>> _sampleTasks() {
+/// 日程页看板样例（2026-12-24 起首页读 `/schedule/board`）。
+Map<String, dynamic> _sampleBoard() {
   DateTime at(int day, int hour, int minute) =>
       DateTime(2026, 12, day, hour, minute);
-  return <Map<String, dynamic>>[
-    _task("t1", "晨会同步", at(19, 9, 30), status: "completed", fired: true),
-    _task("t2", "客户电话会", at(19, 14, 0),
-        status: "completed",
-        description: "会议纪要和待办都整理好了",
-        fired: true),
-    _task("t3", "和小林吃晚饭", at(19, 18, 30),
-        location: "一坐一忘 · 云岩区",
-        description: "管家已订好 2 人位，18:05 出发刚好"),
-    _task("t4", "英语打卡 30 分钟", at(19, 20, 30)),
-    _task("t5", "周末请爸妈吃饭", at(20, 12, 0),
-        description: "来自 12/16 的对话 · 还没定时间"),
-    _task("t6", "车险到期续保", at(21, 10, 0),
-        description: "去年 4,200 元"),
-    _task("t7", "和小林约看展", at(22, 15, 0),
-        description: "来自 12/18 的对话 · 还没定日子"),
-    _task("t8", "妈妈生日", at(24, 9, 0),
-        description: "礼物还没准备，要不要一起想想？\n上次送她的围巾她很喜欢，这次可以换样别的。"),
-    _task("t9", "平安夜 · 家庭聚餐", at(24, 18, 0),
-        description: "订餐厅还没定"),
-    _task("t10", "信用卡还款 ¥1,860", at(31, 10, 0),
-        description: "本期账单已出"),
-  ];
+  Map<String, dynamic> row(String id, String title, DateTime t,
+          {bool done = false, String? loc, String? note}) =>
+      <String, dynamic>{
+        "taskId": id,
+        "title": title,
+        "at": _iso(t),
+        "completed": done,
+        if (loc != null) "location": loc,
+        if (note != null) "note": note,
+      };
+  Map<String, dynamic> item(String id, String title, DateTime t,
+          {String? note, String? pill}) =>
+      <String, dynamic>{
+        "taskId": id,
+        "title": title,
+        "at": _iso(t),
+        if (note != null) "note": note,
+        if (pill != null) "pillLabel": pill,
+      };
+  return <String, dynamic>{
+    "generatedAt": _iso(at(19, 16, 42)),
+    "timezone": "Asia/Shanghai",
+    "today": <Map<String, dynamic>>[
+      row("t1", "晨会同步", at(19, 9, 30), done: true),
+      row("t2", "客户电话会", at(19, 14, 0),
+          done: true, note: "会议纪要和待办都整理好了"),
+      row("t3", "和小林吃晚饭", at(19, 18, 30),
+          loc: "一坐一忘 · 云岩区", note: "管家已订好 2 人位，18:05 出发刚好"),
+      row("t4", "英语打卡 30 分钟", at(19, 20, 30)),
+    ],
+    "next7": <String, dynamic>{
+      "total": 2,
+      "items": <Map<String, dynamic>>[
+        item("t9", "平安夜 · 家庭聚餐", at(24, 18, 0),
+            note: "订餐厅还没定", pill: "让它订"),
+        item("t6", "车险到期续保", at(21, 10, 0), note: "去年 4,200 元"),
+      ],
+    },
+    "prep": <String, dynamic>{
+      "taskId": "t3",
+      "title": "和小林吃晚饭",
+      "at": _iso(at(19, 18, 30)),
+      "location": "一坐一忘 · 云岩区",
+      "note": "管家已订好 2 人位，18:05 出发刚好",
+      "departAt": _iso(at(19, 18, 5)),
+      "departMinutes": 25,
+      "urgent": false,
+    },
+    "importantDays": <Map<String, dynamic>>[
+      <String, dynamic>{
+        "id": "d1",
+        "name": "妈妈",
+        "type": "birthday",
+        "date": "12-24",
+        "daysUntil": 5,
+        "relationship": "母亲",
+        "notes": "礼物还没准备，要不要一起想想？",
+        "label": "妈妈生日",
+      },
+    ],
+    "pending": <String, dynamic>{
+      "total": 2,
+      "items": <Map<String, dynamic>>[
+        <String, dynamic>{
+          "taskId": "t5",
+          "title": "周末请爸妈吃饭",
+          "note": "来自 12/16 的对话 · 还没定时间",
+          "createdAt": _iso(at(16, 10, 0)),
+        },
+        <String, dynamic>{
+          "taskId": "t7",
+          "title": "和小林约看展",
+          "note": "来自 12/18 的对话 · 还没定日子",
+          "createdAt": _iso(at(18, 10, 0)),
+        },
+      ],
+    },
+    "slotOrder": <String>["next7", "prep", "mem", "todo"],
+  };
 }
 
 Map<String, dynamic> _sampleDynamicsBody() {
@@ -534,7 +568,7 @@ Future<void> _shoot(
           baseUrl: "http://localhost:3000",
           client: _MockJsonHttp(<String, dynamic>{
             "ok": true,
-            "tasks": _sampleTasks(),
+            "board": _sampleBoard(),
           }),
         ),
         sessionId: "preview-actor",

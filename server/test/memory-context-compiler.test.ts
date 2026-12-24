@@ -69,7 +69,7 @@ test("输入对象不被修改", () => {
   assert.match(memory.userProfile ?? "", /所在城市：杭州/);
   assert.match(memory.userFacts ?? "", /所在城市：杭州/);
 });
-test("长尾召回块进按需回忆，检索序号前缀被剥掉", () => {
+test("长尾召回块进按需回忆，检索序号前缀被剥掉，时间锚保留", () => {
   const memory: AgentPromptMemoryContext = {
     tailFactsRecall:
       "【相关长尾记忆】\n（用户过去表达过的偏好）\n- 用户喜欢自助餐（11/20 记录）",
@@ -77,7 +77,7 @@ test("长尾召回块进按需回忆，检索序号前缀被剥掉", () => {
   };
   const { memory: out } = compileMemoryContext(memory);
   assert.match(out.memoryRecall ?? "", /用户喜欢自助餐/);
-  assert.doesNotMatch(out.memoryRecall ?? "", /自助餐（11\/20/);
+  assert.match(out.memoryRecall ?? "", /自助餐（11\/20 记录）/, "时间锚不得被编译层剥掉");
   assert.match(out.memoryRecall ?? "", /用户习惯去游泳和健身/);
   assert.doesNotMatch(out.memoryRecall ?? "", /r7\|/);
   assert.equal(out.tailFactsRecall, undefined);

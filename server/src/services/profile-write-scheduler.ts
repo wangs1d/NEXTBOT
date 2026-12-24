@@ -35,7 +35,6 @@ import { isProfileExtractionDone } from "../agentic-memory/profile-extraction-st
 import { writeJsonAtomic } from "../storage/atomic-json.js";
 import type { UnifiedExtraction, UnifiedProfileOp } from "../agentic-memory/unified-extractor.js";
 import { UNIFIED_EXTRACTION_BODY_LIMIT } from "../agentic-memory/unified-extractor.js";
-import type { EvidenceEntry } from "./memory-write-service.js";
 
 /* ───────────────────────── checkpoint ───────────────────────── */
 
@@ -386,8 +385,6 @@ export interface ProfileBatchDeps {
   readProfile: () => Promise<string> | string;
   /** 确定性落位口（生产传 UserProfileAggregator.applyProfileOpsFromUnified） */
   applyOps: (ops: UnifiedProfileOp[]) => Promise<boolean> | boolean;
-  /** 已配置统一写入服务时使用；候选先持久化，再由同一写入者裁决/落位。 */
-  applyCandidates?: (ops: UnifiedProfileOp[], evidence: EvidenceEntry[]) => Promise<boolean>;
   /**
    * 同一次抽取的旁路产物落位口（理解档案 / 结构化事实 / 纠正 / 指代 / 遗忘）。
    * 缺省不消费——但那次 LLM 已经把结构化理解抽出来了，丢弃等于白付 token。
@@ -486,16 +483,9 @@ export async function consolidateProfileFromWal(
     const ops = extraction.profileOps ?? [];
     stats.opsCount += ops.length;
     if (ops.length > 0) {
-      const evidence: EvidenceEntry[] = segment.map((turn) => ({
-        sourceId: `wal:${actorId}:${turn.ts}`,
-        quote: turn.userText,
-        observedAt: turn.ts,
-        sourceType: "user_text" as const,
-      }));
-      const applied = deps.applyCandidates
-        ? await deps.applyCandidates(ops, evidence)
-        : await deps.applyOps(ops);
-      if (!applied) break; // 候选未持久化或落位失败，不推进
+      // 画像默认直达落位：Agent 抽取出的操作由聚合器确定性写入，无候选队列。
+      const applied = await deps.applyOps(ops);
+      if (!applied) break; // 落位失败，不推进
     }
 
     // 旁路产物落位：理解档案 / 结构化事实 / 纠正 / 指代 / 遗忘都是这一次调用的
@@ -557,17 +547,6 @@ export function getDefaultProfileConsolidator(): (
       return consolidateProfileFromWal(actorId, {
         readProfile: () => agg.readProfile(actorId),
         applyOps: (ops) => agg.applyProfileOpsFromUnified(actorId, ops),
-        applyCandidates: async (ops, evidence) => {
-          const { getMemoryWriteService } = await import("./memory-write-service.js");
-          const writer = getMemoryWriteService();
-          if (!writer) return agg.applyProfileOpsFromUnified(actorId, ops);
-          const candidates = writer.convertFromProfileOps(actorId, ops, evidence);
-          await writer.submitCandidates(candidates);
-          // 候选已持久化，即使策略要求确认也可以推进 WAL checkpoint；
-          // pending candidate 会继续留在 inbox，等待用户动作。
-          await writer.processCandidateQueue(actorId);
-          return true;
-        },
         applySideChannels: async (extraction) => {
           await ingest?.publishUnifiedSideChannels({
             actorId,

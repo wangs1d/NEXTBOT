@@ -1,3 +1,4 @@
+import { backgroundRuntime } from "../services/background-scheduler.js";
 // Agent Body Center —— HomeostasisCore 稳态核心（内脏）
 //
 // 职责：聚合身体稳态指标 —— 电量 / 位置 / 算力配额 / 负载 / 疲劳度 / 情绪 / 饥饿度，
@@ -197,7 +198,7 @@ export class HomeostasisCore implements BodyModuleLike {
 
   // ---- 生命周期 ----
   private online = false;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: (() => void) | null = null;
   private lastActivityAt: string | null = null;
 
   // ---- BodyBus 订阅取消函数（stop 时清理） ----
@@ -246,14 +247,22 @@ export class HomeostasisCore implements BodyModuleLike {
       console.log(`[HomeostasisCore] 首次轮询失败（不阻断启动）: ${err}`);
     }
 
-    this.timer = setInterval(() => {
-      // fire-and-forget；异常在 pollOnce 内捕获
-      void this.pollOnce().catch((err) => {
-        console.log(`[HomeostasisCore] 轮询异常: ${err}`);
-      });
-    }, this.pollIntervalMs);
-    // unref：定时器不阻止 Node 进程退出
-    this.timer.unref();
+    this.timer = backgroundRuntime.schedule({
+      name: "homeostasis-poll",
+      owner: "body",
+      criticality: "normal",
+      intervalMs: this.pollIntervalMs,
+      firstDelayMs: this.pollIntervalMs,
+      skipWhenBusy: true,
+      timeoutMs: 30_000,
+      run: async () => {
+        try {
+          await this.pollOnce();
+        } catch (err) {
+          console.log(`[HomeostasisCore] 轮询异常: ${err}`);
+        }
+      },
+    });
 
     console.log("[HomeostasisCore] 启动完成");
   }
@@ -268,7 +277,7 @@ export class HomeostasisCore implements BodyModuleLike {
     }
     console.log("[HomeostasisCore] 正在停止...");
     if (this.timer) {
-      clearInterval(this.timer);
+      this.timer();
       this.timer = null;
     }
     // P0-3：取消所有 BodyBus 订阅

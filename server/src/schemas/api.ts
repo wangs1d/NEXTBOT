@@ -66,7 +66,9 @@ export const accountRegisterBodySchema = z
   .object({
     userId: z.string().optional(),
     sessionId: z.string().optional(),
-    displayName: z.string().min(1).max(120),
+    // 可选（2026-12-24）：手机注册页已删除名称输入，称呼统一在首次会话的开场白里询问。
+    // 仍兼容带 displayName 的老客户端（作为用户称呼 userAlias 落库）。
+    displayName: z.string().max(120).optional(),
     // 注册界面的邮箱（可选）：落在账号名单（后台 /api/admin/users 已展示）。
     // 格式校验在 agentAccountService.register 内做（与邮箱验证码注册同闸）。
     email: z.string().optional(),
@@ -269,6 +271,8 @@ export const scheduleTaskCreateBodySchema = z
     category: z.enum(["itinerary", "trivia"]).optional(),
     runAt: z.string().min(1).optional(),
     recurrence: z.enum(["none", "daily", "weekly", "yearly", "cron"]).default("none"),
+    // 待定草稿（timeState=tentative：还没定时间，只进「待定时间」卡）→ 确认后置 confirmed
+    timeState: z.enum(["tentative", "confirmed"]).optional(),
     timezone: z.string().min(1).optional(),
     cronExpression: z.string().min(1).max(120).optional(),
     webhookToken: z.string().min(1).max(160).optional(),
@@ -335,6 +339,7 @@ export const scheduleTaskUpdateBodySchema = z.object({
   category: z.enum(["itinerary", "trivia"]).optional(),
   runAt: z.string().min(1).optional(),
   recurrence: z.enum(["none", "daily", "weekly", "yearly", "cron"]).optional(),
+  timeState: z.enum(["tentative", "confirmed"]).optional(),
   timezone: z.string().min(1).optional(),
   cronExpression: z.string().min(1).max(120).nullable().optional(),
   webhookToken: z.string().min(1).max(160).nullable().optional(),

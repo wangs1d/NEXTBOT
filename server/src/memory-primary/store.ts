@@ -21,6 +21,7 @@ import type {
   MemoryFact,
   MemoryPrimaryStats,
   MemoryRelation,
+  MemoryProcedure,
   MemorySourceEvent,
   SpeakerRole,
   EpisodeStatus,
@@ -126,10 +127,16 @@ export class MemoryPrimaryStore {
     return rows.map((r) => this.mapEvent(r));
   }
 
-  deleteExpiredEvents(now: string): number {
+  deleteExpiredEvents(now: string, actorId: string): number {
+    // 被 L1 证据或 active 事实溯源引用的 L0 不因 TTL 物理删除，避免悬空证据；按 actor 隔离清理。
     const info = this.db
-      .prepare(`DELETE FROM memory_source_events WHERE expires_at IS NOT NULL AND expires_at <= ?`)
-      .run(now);
+      .prepare(`
+        DELETE FROM memory_source_events
+        WHERE actor_id = ? AND expires_at IS NOT NULL AND expires_at <= ?
+          AND NOT EXISTS (SELECT 1 FROM memory_fact_evidence ev WHERE ev.event_id = memory_source_events.id AND ev.actor_id = memory_source_events.actor_id)
+          AND NOT EXISTS (SELECT 1 FROM memory_facts mf WHERE mf.source_event_id = memory_source_events.id AND mf.actor_id = memory_source_events.actor_id AND mf.status = 'active')
+      `)
+      .run(actorId, now);
     return info.changes;
   }
 
@@ -230,9 +237,29 @@ export class MemoryPrimaryStore {
    * asOf：valid_from <= asOf 且 (valid_to IS NULL OR valid_to > asOf)，并包含该时间点
    * 后来被 supersede 的历史行（其 valid_to 即失效时刻）。
    */
-  listRecallFacts(actorId: string, opts: { asOf?: string; includeHistory?: boolean; limit?: number } = {}): MemoryFact[] {
-    const limit = Math.max(1, Math.min(2000, opts.limit ?? 1000));
+  listRecallFacts(
+    actorId: string,
+    opts: { asOf?: string; txAt?: string; includeHistory?: boolean; limit?: number } = {},
+  ): MemoryFact[] {
+    const limit = Math.max(1, Math.min(5000, opts.limit ?? 1000));
     if (opts.asOf) {
+      // 双时态：现实有效时间 T 用 valid_from/valid_to；系统事务时间 T'（created_at/superseded_at）
+      // 仅在显式传 txAt（查「当时系统知道什么」）时约束，避免普通历史查询丢掉后来被 supersede 的版本。
+      if (opts.txAt) {
+        const rows = this.db
+          .prepare(
+            `SELECT * FROM memory_facts
+             WHERE actor_id = ?
+               AND status IN ('active','superseded')
+               AND (valid_from IS NULL OR valid_from <= ?)
+               AND (valid_to IS NULL OR valid_to > ?)
+               AND created_at <= ?
+               AND (superseded_at IS NULL OR superseded_at > ?)
+             ORDER BY updated_at DESC LIMIT ?`,
+          )
+          .all(actorId, opts.asOf, opts.asOf, opts.txAt, opts.txAt, limit) as Array<Record<string, unknown>>;
+        return rows.map((r) => this.mapFact(r));
+      }
       const rows = this.db
         .prepare(
           `SELECT * FROM memory_facts
@@ -240,6 +267,7 @@ export class MemoryPrimaryStore {
              AND status IN ('active','superseded')
              AND (valid_from IS NULL OR valid_from <= ?)
              AND (valid_to IS NULL OR valid_to > ?)
+               AND NOT (temporal = 'past' AND valid_from IS NULL AND valid_to IS NULL)
            ORDER BY updated_at DESC LIMIT ?`,
         )
         .all(actorId, opts.asOf, opts.asOf, limit) as Array<Record<string, unknown>>;
@@ -463,19 +491,24 @@ export class MemoryPrimaryStore {
     factId: string | null,
     validFrom: string | null,
   ): void {
-    const existing = this.db
-      .prepare(
-        `SELECT id FROM memory_relations WHERE actor_id = ? AND from_entity = ? AND predicate = ? AND to_entity = ? AND status = 'active'`,
-      )
-      .get(actorId, fromEntity, predicate, toEntity) as { id: string } | undefined;
     const now = nowIso();
-    if (existing) return;
+    const id = `rel:${actorId}:${fromEntity}:${predicate}:${toEntity}`;
+    const byId = this.db
+      .prepare(`SELECT id, status FROM memory_relations WHERE actor_id = ? AND id = ?`)
+      .get(actorId, id) as { id: string; status: string } | undefined;
+    if (byId) {
+      if (byId.status === "active") return;
+      this.db
+        .prepare(`UPDATE memory_relations SET status = 'active', fact_id = ?, valid_from = ?, valid_to = NULL, updated_at = ? WHERE actor_id = ? AND id = ?`)
+        .run(factId, validFrom, now, actorId, id);
+      return;
+    }
     this.db
       .prepare(
         `INSERT INTO memory_relations(id, actor_id, from_entity, predicate, to_entity, fact_id, status, valid_from, created_at, updated_at)
          VALUES(?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
       )
-      .run(`rel:${actorId}:${fromEntity}:${predicate}:${toEntity}`, actorId, fromEntity, predicate, toEntity, factId, validFrom, now, now);
+      .run(id, actorId, fromEntity, predicate, toEntity, factId, validFrom, now, now);
   }
 
   supersedeRelationsByFact(actorId: string, factId: string, validTo: string): void {
@@ -492,6 +525,119 @@ export class MemoryPrimaryStore {
       .prepare(`UPDATE memory_relations SET status = 'forgotten', valid_to = ?, updated_at = ? WHERE actor_id = ? AND status = 'active'`)
       .run(nowIso(), nowIso(), actorId);
     return info.changes;
+  }
+
+  upsertEntityAlias(actorId: string, entityKey: string, alias: string): void {
+    const clean = (alias ?? "").trim();
+    if (!entityKey || !clean) return;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO memory_entity_aliases (actor_id, entity_id, alias, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(actorId, `ent:${actorId}:${entityKey}`, clean, nowIso());
+  }
+
+  listEntities(actorId: string): Array<{ entityKey: string; name: string; kind: string }> {
+    const rows = this.db
+      .prepare(`SELECT entity_key, name, kind FROM memory_entities WHERE actor_id = ? LIMIT 2000`)
+      .all(actorId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({ entityKey: String(r.entity_key), name: String(r.name), kind: String(r.kind) }));
+  }
+
+  listEntityAliases(actorId: string): Array<{ entityKey: string; alias: string }> {
+    const prefix = `ent:${actorId}:`;
+    const rows = this.db
+      .prepare(`SELECT entity_id, alias FROM memory_entity_aliases WHERE actor_id = ? LIMIT 5000`)
+      .all(actorId) as Array<Record<string, unknown>>;
+    return rows
+      .filter((r) => String(r.entity_id).startsWith(prefix))
+      .map((r) => ({ entityKey: String(r.entity_id).slice(prefix.length), alias: String(r.alias) }));
+  }
+
+  upsertProcedureRow(row: {
+    id: string;
+    actorId: string;
+    triggerText: string;
+    triggerKey: string;
+    instruction: string;
+    status: string;
+    supportCount: number;
+    confidence: number;
+    sourceEventId: string | null;
+    evidenceQuote: string;
+    sourceRole: string;
+    metadataJson: string | null;
+  }): MemoryProcedure {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO memory_procedures
+           (id, actor_id, trigger_text, trigger_key, instruction, status, support_count, confidence,
+            source_event_id, evidence_quote, source_role, created_at, updated_at, metadata_json)
+         VALUES (@id, @actorId, @triggerText, @triggerKey, @instruction, @status, @supportCount, @confidence,
+            @sourceEventId, @evidenceQuote, @sourceRole, @createdAt, @updatedAt, @metadataJson)
+         ON CONFLICT(actor_id, trigger_key, instruction) DO UPDATE SET
+            support_count = MAX(memory_procedures.support_count, excluded.support_count),
+            status = excluded.status,
+            confidence = MAX(memory_procedures.confidence, excluded.confidence),
+            updated_at = excluded.updated_at`,
+      )
+      .run({ ...row, createdAt: ts, updatedAt: ts });
+    return this.getProcedureByTrigger(row.actorId, row.triggerKey, row.instruction)!;
+  }
+
+  getProcedureByTrigger(actorId: string, triggerKey: string, instruction: string): MemoryProcedure | null {
+    const r = this.db
+      .prepare(`SELECT * FROM memory_procedures WHERE actor_id = ? AND trigger_key = ? AND instruction = ?`)
+      .get(actorId, triggerKey, instruction) as Record<string, unknown> | undefined;
+    return r ? this.mapProcedure(r) : null;
+  }
+
+  getProcedure(actorId: string, id: string): MemoryProcedure | null {
+    const r = this.db
+      .prepare(`SELECT * FROM memory_procedures WHERE actor_id = ? AND id = ?`)
+      .get(actorId, id) as Record<string, unknown> | undefined;
+    return r ? this.mapProcedure(r) : null;
+  }
+
+  listProcedures(actorId: string, status?: string | string[], limit = 500): MemoryProcedure[] {
+    const statuses = status ? (Array.isArray(status) ? status : [status]) : null;
+    const sql = statuses
+      ? `SELECT * FROM memory_procedures WHERE actor_id = ? AND status IN (${statuses.map(() => "?").join(",")}) ORDER BY updated_at DESC LIMIT ?`
+      : `SELECT * FROM memory_procedures WHERE actor_id = ? ORDER BY updated_at DESC LIMIT ?`;
+    const rows = this.db
+      .prepare(sql)
+      .all(actorId, ...(statuses ?? []), Math.max(1, Math.min(limit, 2000))) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProcedure(r));
+  }
+
+  updateProcedure(actorId: string, id: string, patch: Record<string, unknown>): void {
+    const allowed = new Set(["status", "support_count", "confidence", "last_matched_at", "updated_at"]);
+    const cols = Object.entries(patch).filter(([k]) => allowed.has(k));
+    if (cols.length === 0) return;
+    const sql = `UPDATE memory_procedures SET ${cols.map(([k]) => `${k} = ?`).join(", ")} WHERE actor_id = ? AND id = ?`;
+    this.db.prepare(sql).run(...cols.map(([, v]) => v as string | number | null), actorId, id);
+  }
+
+  private mapProcedure(r: Record<string, unknown>): MemoryProcedure {
+    return {
+      id: String(r.id),
+      actorId: String(r.actor_id),
+      triggerText: String(r.trigger_text),
+      triggerKey: String(r.trigger_key),
+      instruction: String(r.instruction),
+      status: String(r.status) as MemoryProcedure["status"],
+      supportCount: Number(r.support_count ?? 1),
+      confidence: Number(r.confidence ?? 0.85),
+      sourceEventId: (r.source_event_id as string | null) ?? null,
+      evidenceQuote: String(r.evidence_quote ?? ""),
+      sourceRole: String(r.source_role ?? "user"),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+      lastMatchedAt: (r.last_matched_at as string | null) ?? null,
+      metadata: parseJson<Record<string, unknown> | null>(r.metadata_json, null),
+    };
   }
 
   listActiveRelations(actorId: string): MemoryRelation[] {
@@ -749,6 +895,7 @@ export class MemoryPrimaryStore {
       this.db.prepare(`DELETE FROM memory_fts WHERE actor_id = ?`).run(actorId);
       this.db.prepare(`DELETE FROM memory_vectors WHERE actor_id = ?`).run(actorId);
       this.db.prepare(`DELETE FROM memory_vector_outbox WHERE actor_id = ?`).run(actorId);
+      this.db.prepare(`DELETE FROM memory_procedures WHERE actor_id = ?`).run(actorId);
     });
   }
 }

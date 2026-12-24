@@ -54,6 +54,51 @@ class ScheduleApiClient {
     }
   }
 
+  /// 日程页看板（`GET /schedule/board`，2026-12-24 服务端权威聚合）：
+  /// 一次返回「今日日程 hero + 近日要事 / 出门准备 / 重要的日子 / 待定时间」四卡数据，
+  /// 客户端只渲染，不再在端上做关键词匹配。返回的 value 是 `board` 对象。
+  Future<ScheduleApiResult<Map<String, dynamic>>> fetchScheduleBoardResult(
+    String sessionId, {
+    DateTime? from,
+    DateTime? to,
+  }) async {
+    final DateTime rangeFrom =
+        from ?? DateTime.now().subtract(const Duration(days: 2));
+    final DateTime rangeTo =
+        to ?? DateTime.now().add(const Duration(days: 120));
+    try {
+      final Map<String, String> query = <String, String>{
+        "sessionId": sessionId,
+        "from": rangeFrom.toUtc().toIso8601String(),
+        "to": rangeTo.toUtc().toIso8601String(),
+      };
+      // 时区名（IANA，如 Asia/Shanghai）可直接透传；缩写（CST 等）有歧义就不传，服务端按默认时区。
+      final String tzName = DateTime.now().timeZoneName;
+      if (tzName.contains("/")) query["timezone"] = tzName;
+      final http.Response r =
+          await _client.get(_uri("/schedule/board", query)).timeout(_timeout);
+      final Map<String, dynamic>? body = _tryDecodeBody(r);
+      if (r.statusCode < 200 || r.statusCode >= 300) {
+        return ScheduleApiResult.failure(
+          _errorMessage(body, r.statusCode, "拉取日程看板失败"),
+        );
+      }
+      if (body == null || body["ok"] != true) {
+        return ScheduleApiResult.failure("拉取日程看板失败");
+      }
+      final Object? board = body["board"];
+      if (board is! Map) {
+        return ScheduleApiResult.failure("日程看板数据格式异常");
+      }
+      return ScheduleApiResult.success(board.cast<String, dynamic>());
+    } catch (e) {
+      if (!_looksLikeNetworkError(e)) {
+        return ScheduleApiResult.failure(e.toString());
+      }
+      return ScheduleApiResult.failure(_networkHint(), networkError: true);
+    }
+  }
+
   Future<ScheduleApiResult<List<Map<String, dynamic>>>> listScheduleTasksResult(
     String sessionId, {
     DateTime? from,

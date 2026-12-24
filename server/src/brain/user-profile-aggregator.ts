@@ -38,6 +38,7 @@ import {
   isNoisyProfileLine,
   sanitizeProfileMarkdown,
 } from "../services/user-personalization/user-profile-store.js";
+import { filterProfileWriteOps } from "./profile-write-gate.js";
 import {
   parseFieldLine,
   profileFieldOfLabel,
@@ -46,7 +47,7 @@ import {
   type ProfileAuthorityDeps,
   type ProfileAuthorityReport,
 } from "../services/user-personalization/profile-fact-authority.js";
-import { touchProfileLines, parseProfileLines, readProfileMeta } from "./profile-lines-meta.js";
+import { touchProfileLines, parseProfileLines, readProfileMeta, rebuildProfileMeta } from "./profile-lines-meta.js";
 import { commitProfileWrite, runProfileSerialized } from "../services/user-personalization/profile-write-commit.js";
 import { recordProfileAudit } from "../services/user-personalization/profile-audit.js";
 import { isMemoryUnifiedExtractEnabled, isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
@@ -84,6 +85,8 @@ export interface ProfileOp {
   /** Stable sidecar handle for a user initiated edit. */
   claimId?: string;
   metadata?: ClaimMetadata;
+  /** 抽取时模型给出的置信度（0-1），写入门槛用于拦低置信内容。 */
+  confidence?: number;
   op: "ADD" | "UPDATE" | "DELETE";
   section: ProfileSectionKey;
   /** ADD/UPDATE 的新内容（一行，不带 "- " 前缀） */
@@ -544,12 +547,18 @@ export class UserProfileAggregator {
         const md = raw.trim();
         if (!md) continue;
         const next = sanitizeProfileMarkdown(md);
-        if (next === md) continue;
-        // 经唯一落盘口（串行 + 越权校验），与运行时写入共用同一条链
-        const committed = await commitProfileWrite(this.store, actorId, () => next, {
-          writer: "UserProfileAggregator",
-        });
-        if (committed.changed) cleaned++;
+        let effective = md;
+        if (next !== md) {
+          // 经唯一落盘口（串行 + 越权校验），与运行时写入共用同一条链
+          const committed = await commitProfileWrite(this.store, actorId, () => next, {
+            writer: "UserProfileAggregator",
+          });
+          effective = committed.profile;
+          if (committed.changed) cleaned++;
+        }
+        // 存量迁移只在这里做一次：用画像文件 mtime 给缺 meta 的老行补 claimId 与
+        // 时间锚；绝不放在 GET 读接口里，否则每次打开页面都会把旧行漂新成「现在」。
+        await rebuildProfileMeta(actorId, effective);
       } catch {
         /* 单个 actor 失败不影响其余 */
       }
@@ -666,11 +675,26 @@ export class UserProfileAggregator {
     currentProfile: string,
     ops: ProfileOp[],
   ): Promise<boolean> {
+    // 自动写入分流闸（2026-12-25）：不等待用户确认，但把当下状态/含糊/低置信内容
+    // 拦在长期画像之外——瞬时内容仍留在对话与事件记忆里，稳定事实才落画像。
+    const gated = filterProfileWriteOps(ops);
+    for (const { op, reason } of [...gated.ephemeral, ...gated.uncertain]) {
+      recordProfileAudit({
+        actorId,
+        writer: "UserProfileAggregator",
+        stage: "gate",
+        outcome: "dropped",
+        reason: `自动分流拦截（${reason}）`,
+        line: op.line ?? op.match,
+      });
+    }
+    const acceptedOps = gated.accepted;
+    if (acceptedOps.length === 0) return true;
     // 写入同一性（2026-12-02 根修）：ADD 先对照库内既有事实做同一性判定——
     // 字段路由（注册表定落位）→ 字段单行制（latest-wins）→ 语义同一（相似即
     // 同一条事实，同分区替换/跨分区丢弃）。此后「同一事实多种措辞并存」在
     // 结构上不再可能，而不是靠词表逐条拦。
-    const identity = await resolveProfileWriteIdentity(currentProfile, ops, undefined, { actorId });
+    const identity = await resolveProfileWriteIdentity(currentProfile, acceptedOps, undefined, { actorId });
     if (identity.decisions.length > 0) {
       console.info(
         `[ProfileAggregator] 写入同一性判定: ${actorId} (${identity.decisions.length} 条: ${identity.decisions.join(" | ")})`,

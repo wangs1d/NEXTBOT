@@ -26,6 +26,11 @@ import {
   getMemoryPromoteThreshold,
   getMemoryUselessThreshold,
 } from "./env.js";
+import {
+  inferImportantDateType,
+  normalizeImportantDate,
+  normalizeImportantDateName,
+} from "../services/important-date-extractor.js";
 
 export interface UnifiedCorrection {
   evidenceQuote?: string;
@@ -133,6 +138,50 @@ export interface UnifiedFollowUp {
   confidence?: number;
 }
 
+export interface UnifiedImportantDate {
+  evidenceQuote?: string;
+  /** 人物或事件名称，如「妈妈」「结婚纪念日」 */
+  name: string;
+  /** birthday=生日；anniversary=纪念日；custom=其他年度日子 */
+  type?: "birthday" | "anniversary" | "custom";
+  /** MM-DD 或 YYYY-MM-DD（只知月日时归一为 MM-DD） */
+  date: string;
+  relationship?: string;
+  notes?: string;
+  confidence?: number;
+  /** 历法：solar 公历（默认）/ lunar 农历 */
+  calendar?: "solar" | "lunar";
+  /** 纪念日起始年份（用于「第 N 周年」） */
+  sinceYear?: number;
+}
+
+export interface UnifiedPendingPlan {
+  evidenceQuote?: string;
+  /** 待定事项短标题（≤20 字，如「请爸妈吃饭」「和小林看展」） */
+  title: string;
+  note?: string;
+  confidence?: number;
+}
+
+/**
+ * 重要日子线索词：决定是否在统一抽取里捎带 importantDates 任务。
+ * 没命中 = 这一轮不会说生日/纪念日，不付 prompt token。
+ */
+export const IMPORTANT_DATE_EXTRACT_HINT_RE =
+  /生日|纪念日|周年|忌日|满月|满百日|乔迁|结婚纪念|订婚纪念|相识纪念|恋爱纪念/;
+
+export function isImportantDateExtractHint(text: string): boolean {
+  return IMPORTANT_DATE_EXTRACT_HINT_RE.test(text ?? "");
+}
+
+/** 待定事项线索词：命中才请求 pendingPlans 段 */
+export const PENDING_PLAN_EXTRACT_HINT_RE =
+  /待定|还没定|没定时间|没定日子|还没约|抽空|找时间|回头再约|改天约|再说吧|还没想好时间/;
+
+export function isPendingPlanExtractHint(text: string): boolean {
+  return PENDING_PLAN_EXTRACT_HINT_RE.test(text ?? "");
+}
+
 /**
  * 五维重要性评分（植入裁决「评分」步，2026-09-07）：LLM 对候选逐维打 0-1 分，
  * 代码侧加权合成综合分并按阈值闸门裁决是否植入长期库——不信任单一直觉分，
@@ -187,11 +236,33 @@ export interface UnifiedExtraction {
    */
   followUps?: UnifiedFollowUp[];
   /**
+   * 重要日子（2026-12-24）：用户明确说出的家人生日 / 结婚纪念日等年度日子
+   * （「我妈生日是 5 月 20 号」「结婚纪念日 10 月 1 日」）。
+   * 只在原文命中重要日子线索词时请求；落库由重要日子服务（ImportantDateService）负责，
+   * 进重要日子库并自动物化年度提醒。
+   */
+  importantDates?: UnifiedImportantDate[];
+  /**
+   * 待定事项（2026-12-24）：用户提到但还没定时间的约定/计划
+   * （「周末请爸妈吃饭，还没定时间」）→ 落成 timeState=tentative 的草稿任务。
+   */
+  pendingPlans?: UnifiedPendingPlan[];
+  /**
    * 画像写入操作（仅在调用方传 `profileContext` 时请求）：
    * 与 user-profile-aggregator 的 ProfileOp 同构，由 aggregator 侧确定性落位，
    * 避免同一条用户消息再跑一次独立的画像抽取 LLM。
    */
+  /** 实体关系三元组（供 L3 图谱投影与多跳检索；每条必须挂 evidenceQuote） */
+  relations?: UnifiedRelationTriple[];
   profileOps?: UnifiedProfileOp[];
+}
+
+export interface UnifiedRelationTriple {
+  subject: string;
+  predicate: string;
+  object: string;
+  evidenceQuote?: string;
+  validFrom?: string;
 }
 
 /** 画像 section（与 user-profile-aggregator 的 ProfileSectionKey 保持一致） */
@@ -202,6 +273,8 @@ export interface UnifiedProfileOp {
   evidenceQuote?: string;
   scope?: string;
   metadata?: ClaimMetadata;
+  /** 模型对这条画像事实的置信度（0-1）：低于 0.6 的含糊内容不会写入长期画像。 */
+  confidence?: number;
   op: "ADD" | "UPDATE" | "DELETE";
   section: UnifiedProfileSection;
   /** ADD/UPDATE 的新内容（一行，不带 "- " 前缀） */
@@ -242,7 +315,8 @@ const PROFILE_OPS_PROMPT = [
 
   "",
   "【附加任务·用户画像增量】除上面的 JSON 字段外，再输出 profileOps 数组：",
-  '"profileOps":[{"op":"ADD|UPDATE|DELETE","section":"basic|location|interest|communication|note","line":"字段：值","match":"UPDATE/DELETE 时的旧条目定位关键词","evidenceQuote":"支撑这条的原文片段"}]',
+  '"profileOps":[{"op":"ADD|UPDATE|DELETE","section":"basic|location|interest|communication|note","line":"字段：值","match":"UPDATE/DELETE 时的旧条目定位关键词","evidenceQuote":"支撑这条的原文片段","confidence":0到1}]',
+  "  // 只收录稳定、明确、用户本人自述的信息（称呼/身份/居住地/职业/长期偏好/沟通习惯/长期备注）；confidence 低于 0.6 或措辞含糊（可能/好像/大概）的不要写进 profileOps，系统不会落库",
   "  // section：basic=称呼/职业/年龄/公司/学历/技术栈/生日；location=居住与位置（居住地只写一个权威值，禁止同义行并存）；interest=兴趣与习惯；communication=沟通偏好；note=其他长期备注",
   "  // op：ADD=画像中不存在该事实；UPDATE=已有同类条目需修正（match 填旧条目定位关键词）；DELETE=旧条目已被否定或过时",
   // 2026-12-20 live 评估第二轮：仅写「line 必须是字段：值」模型仍会把偏好/沟通条目写成
@@ -256,10 +330,12 @@ const PROFILE_OPS_PROMPT = [
   "  // 值直接截取用户原话片段（可去掉「以后/我觉得/请」，不要改写成概括词/同义词），不写解释、不写括号注释、不写整句；没有「字段：」前缀的整句会被系统丢弃",
   "  // 每条 op 必须带 evidenceQuote：从用户原话里逐字复制的一段（≤30字），能原样在对话文本中检索到",
   "  // 用户说「别忘了/记住/记一下」= 明确要求记住：句中的人名、生日、偏好等稳定信息必须提取，不能因为提醒语气跳过",
-  "  // 只提取用户明确陈述、对未来对话仍有价值的稳定信息；寒暄/一次性任务/当下情绪/临时行程不提取；别人（我老公/我老婆/我朋友/我妈…）的信息不进 facts/profileOps（包括备注）",
+  "  // 只提取用户明确陈述、对未来对话仍有价值的稳定信息；寒暄/一次性任务/当下情绪（今天很累/最近很忙）/临时行程不提取；别人（我老公/我老婆/我朋友/我妈…）的信息不进 facts/profileOps（包括备注）",
+  "  // 当下状态/情绪只属于对话事件记忆，不要为了画像而写进 profileOps；再提及时系统会自动刷新对应条目的时间锚",
   "  // 用户明确要求删掉/忘掉某字段（\"别记我住在哪了，删掉居住地\"）→ 同时输出 forget:[\"居住地\"] 与 profileOps:[{\"op\":\"DELETE\",\"section\":\"location\",\"line\":\"居住地\",\"match\":\"居住地\",\"evidenceQuote\":\"删掉居住地\"}]，不要写成 备注 的 ADD",
   "  // 疑问不是事实；助手话里的猜测、调侃、求证不是用户事实；与现有画像语义重复的不要重复输出",
   "  // 用户纠正旧信息时必须 DELETE 旧条目再 ADD 新值；身份类字段只在用户明确自述时写入",
+  "  // 生命周期铁律：用户说「不做了/停了/戒了/不去了/不学了/不练了/不吃了/换掉了/不喜欢了/不再…了」等停止或改变信号时，必须对旧画像条目输出 UPDATE 或 DELETE（或 facts 的新值），绝不能把旧状态继续当成现状保留；活跃习惯（健身/运动/学习/打卡等）会按半衰期快速过期，用户再次提到仍在坚持时再输出 ADD/UPDATE 刷新确认时间",
   "  // 无值得记录的信息时输出空数组",
 ].join("\n");
 
@@ -276,6 +352,30 @@ const FOLLOW_UPS_PROMPT = [
   "  // 助手建议/追问里提到的事件不算用户的事件；疑问句、假设（「要不要去体检」）不算",
   "  // eventAt 换算不出来就省略这个字段，不要编日期；同一句话里的同一件事只输出一次",
   "  // sensitivity：健康/看病/手术/感情/法律/财务纠纷=private，其余=normal",
+].join("\n");
+
+/**
+ * 重要日子输出段（2026-12-24）：只在原文命中重要日子线索词时拼进 system。
+ * 模型只做语义抽取（谁 + 什么日子 + 日期），合法性/归一/去重/幂等由落库侧校验。
+ */
+const IMPORTANT_DATES_PROMPT = [
+  "",
+  "【附加任务·重要日子】除上面的 JSON 字段外，再输出 importantDates 数组（无则空数组）：",
+  '"importantDates":[{"name":"人物或事件名称（妈妈/爸爸/老婆/结婚纪念日…）","type":"birthday|anniversary|custom","date":"MM-DD（如 05-20；只知道年份也归一成 MM-DD）","calendar":"solar|lunar（农历生日/农历纪念日填 lunar，默认 solar）","sinceYear":"纪念日起始年份，可选（如 2020 年结婚填 2020）","relationship":"关系标签，可选（母亲/父亲/配偶…）","notes":"备注，可选","evidenceQuote":"逐字原文片段（≤30字）","confidence":0到1}]',
+  "  // 只收用户明确说出具体日期的年度日子：某人的生日（「我妈生日是5月20号」）、纪念日（「结婚纪念日10月1号」）",
+  "  // 没有明确日期（「我妈快过生日了」「下个月生日」）不要输出，不要编日期；疑问句/假设不收",
+  "  // 具体到年（「1998年3月12日」）也只保留 MM-DD；名字用用户原话里的称谓（去掉「我/我的」前缀）",
+  "  // 用户说「农历/阴历 X月X日」时 date 填农历月日并标 calendar=lunar；纪念日说了起始年（「2020年结婚」）填 sinceYear",
+  "  // 同一件事只输出一次；用户本人自己的生日也可以输出（name 写「我」）",
+].join("\n");
+
+/** 待定事项输出段（2026-12-24）：只在原文命中待定线索词时拼进 system */
+const PENDING_PLANS_PROMPT = [
+  "",
+  "【附加任务·待定事项】除上面的 JSON 字段外，再输出 pendingPlans 数组（无则空数组）：",
+  '"pendingPlans":[{"title":"事项短标题（≤20字，第三人称短句，如 请爸妈吃饭）","note":"补充说明，可选","evidenceQuote":"逐字原文片段","confidence":0到1}]',
+  "  // 只收用户提到、但还没定具体时间的约定/计划（「周末请爸妈吃饭，还没定时间」「找时间和小林看展」）",
+  "  // 已经定好时间的安排不收（那归日程）；日常随口一说（「回头一起吃饭」没有具体对象/事项）不收",
 ].join("\n");
 
 export function isMemoryUnifiedExtractEnabled(): boolean {
@@ -298,6 +398,7 @@ const SYSTEM_PROMPT = [
   "  // 明星/公众人物被冠亲属称谓（老婆/老公/女儿…）默认 kind=fandom，note 写明「粉丝式称呼，并非真实关系」（除非用户明确是真实关系）；玩笑/调侃/自嘲/反讽=joke（「我真是个大聪明，又把钥匙锁屋里了」→ topic:自嘲, kind:joke, note:用户在自嘲自己记性差）；比喻夸张=figurative；改口=correction（写明从什么改成什么）；字面陈述=literal",
   "  // 理解不是记忆：自嘲、反讽、夸张玩笑即使 decision 判 reject 或 decay，也必须在 understandings 输出 kind=joke（topic 用话题词），不得因为不进长期记忆就把理解留空",
   '"facts":[{"field":"档案字段名","value":"确定值","temporal":"current|past|upcoming","eventTime":"时间线索或省略","validFrom":"YYYY-MM-DD 或 YYYY-MM","validTo":"同上或省略","confidence":0到1}]',
+  '"relations":[{"subject":"主体实体名（必须逐字取自该发言的发言人名/主体原文；用户本人未给名写 我）","predicate":"关系或属性（朋友/同事/老板/职业/公司/喜欢/宠物/配偶/参加/居住 或简短英文）","object":"宾语实体或核心名词短语（必须从原句逐字截取连续原文，禁止翻译！英文原句就写英文短语如 LGBTQ support group）","evidenceQuote":"包含该宾语的逐字原句","validFrom":"可选YYYY-MM"}]',
   "  // 只收用户自身的字面陈述：我叫X→姓名:X；请叫我X→称呼:X；我住X→居住地:X；我是做后端的→职业:后端开发；我用TS和Python→技术栈:TypeScript和Python；我收拾得快20分钟就能出门→出门准备:20分钟；我喜欢看科幻小说，最喜欢三体→爱好:科幻小说（value 只写核心名词，不要把后半句评价拼进去）",
   "  // 【时态铁律】temporal 必填：现状（住/是/在做）→current；以前/之前/曾经/小时候/搬走了→past（「我以前住浙江」→居住地:浙江,past,eventTime:以前）；「我老家在浙江/我籍贯是浙江/我出生在浙江」→居住地:浙江,past,eventTime:老家（不要用「老家/籍贯」当字段名）；【双值铁律】同一句同时给出过去与现状（「以前在杭州，现在搬来兴义了」/「以前住杭州，上个月搬到兴义了」/「我现在住成都，我老家在浙江」）→必须两条都输出：旧值/past + 新值/current，不能只写现状；多值属性（技术栈/爱好）把用户提到的值连起来写成一个值（TypeScript和Python），不要用 / 分隔；未来长期状态变更（下月搬去成都/明年换工作/毕业后去深圳）→upcoming + validFrom，不算已发生、不覆盖现状；临时行程（周末去上海玩/下周出差）不进 facts（属 plan/decay）",
   "  // 【证据铁律】计划不得写成已发生：「我要搬去成都」只能 upcoming，除非「我已经搬过来了/我到了」；validFrom/validTo 只写用户明确给出的时间，把去年/上个月按给定当前时间换算成绝对时间，至今→省略 validTo，无法确定就省略，不要编日期",
@@ -313,8 +414,10 @@ const SYSTEM_PROMPT = [
   "归属铁律：Assistant 话中的「我」指 Agent、「你」指用户——Agent 的自述/建议/行为（订了票/推荐了X）绝不进 facts、memories、understandings，它们只记录用户；助手说「喊你X/叫你X」是 Agent 对用户的称呼（方向 Agent→用户），不得反写成用户对 Agent 的称呼；",
   "裁决基准：持久性与影响范围双低的琐事（天气/吃了什么/喝咖啡/寒暄/今天心情）必须 reject；今天的安排/临时事项 decay；只有长期有效且影响未来回答的信息才 remember；用户明确说「记住/别忘了/记一下」并给出个人信息（生日/姓名/偏好等）属于明确要求记住，必须 remember 并抽取对应 facts/画像，不得 reject；",
   "corrections 仅在否定/更正旧信息时输出（「不对，会议改到周三了」），旧陈述原文不确定时用最接近的概括。",
-  "证据契约：每条记忆、事实、理解、纠正、人物指代、跟进事件和附加画像操作都必须包含 evidenceQuote，逐字引用支持这条认识的完整用户原句（保留否定、条件和时间；不是助手发言、不是当前画像、不是你改写的句子）。没有证据就不输出。",
+  "事实与关系三元组区分：facts 只放用户本人的档案字段（如用户本人居住地）；relations 放「某实体A —关系→ 实体B」以及「第三方人物自己的属性」（如 用户的朋友小林、小林在腾讯工作→{subject:'小林',predicate:'职业',object:'腾讯'}、小林喜欢摄影→{subject:'小林',predicate:'喜欢',object:'摄影'}）。第三方的人/宠物/同事关系必须进 relations（不要只放 memories），subject 写该实体名字或「我」，object 逐字取自原话（≤30字，不要整句），最多12条；只有纯闲聊没有任何关系信息时才输出空数组。",
+  "证据契约：每条记忆、事实、关系三元组、理解、纠正、人物指代、跟进事件和附加画像操作都必须包含 evidenceQuote，逐字引用支持这条认识的完整用户原句（保留否定、条件和时间；不是助手发言、不是当前画像、不是你改写的句子）。没有证据就不输出。",
   "保留适用范围：有条件的偏好必须在 scope 写明条件并在 note/line 保留条件；禁止把一次请求上升为长期偏好，禁止从行为推断健康、收入、人格等敏感标签。",
+  "  // 生命周期铁律：现状会变，旧的当前状态不能靠惯性保留。用户说「不健身了/停了/戒了/不去了/不学了/不练了/不吃了/换掉了/不喜欢了/不再…了」等停止或改变信号时，必须 DELETE/UPDATE 对应旧条目（如旧「爱好：健身」→ DELETE 或 UPDATE 为新状态），并在对应 facts/corrections 反映新值；对于健身/运动/学习/打卡等活跃习惯，只有用户明确表示当前仍在坚持时才写 ADD/UPDATE（刷新确认时间），不要从过去记录推断现在还在做",
   "facts.changeKind：用户说过去记录本来就错了=correction；情况后来发生变化=update。temporal 无法确定时不要输出事实。",
 ].join("\n");
 
@@ -327,10 +430,13 @@ interface RawUnified {
   corrections?: unknown;
   understandings?: unknown;
   facts?: unknown;
+  relations?: unknown;
   forget?: unknown;
   referents?: unknown;
   profileOps?: unknown;
   followUps?: unknown;
+  importantDates?: unknown;
+  pendingPlans?: unknown;
 }
 
 function asStringArray(raw: unknown): string[] {
@@ -512,6 +618,10 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
   // 未来个人事件（§3.5）：reject 轮不产出（寒暄/琐事里冒出的「明天面试」多半是复述
   // 别人的安排）；remember/decay 都保留——跟进事件天生是临时信息，不该被植入闸门顺带丢掉。
   const followUps = decision === "reject" ? [] : parseFollowUps(raw.followUps);
+  // 重要日子 / 待定事项：动作性事实，不随 reject/decay 闸门丢弃（用户说「记住我妈生日5月20」
+  // 可能整轮被判低分 reject，但这条信息本身必须进重要日子库）。
+  const importantDates = parseImportantDates(raw.importantDates);
+  const pendingPlans = parsePendingPlans(raw.pendingPlans);
 
   // 画像增量操作（仅在请求画像任务时出现）：严格字段校验，非法项丢弃。
   const profileOps: UnifiedProfileOp[] = Array.isArray(raw.profileOps)
@@ -533,7 +643,12 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
           if (op !== "DELETE" && !line) return null;
           const match = typeof o.match === "string" ? o.match.trim().slice(0, 60) : "";
           if (op !== "ADD" && !match) return null;
-          return { op, section, line, ...claimFields(o), ...(match ? { match } : {}) };
+          const conf = Number(o.confidence);
+          return {
+            op, section, line, ...claimFields(o),
+            ...(Number.isFinite(conf) ? { confidence: Math.max(0, Math.min(1, conf)) } : {}),
+            ...(match ? { match } : {}),
+          };
         })
         .filter((o): o is UnifiedProfileOp => o !== null)
         .slice(0, 8)
@@ -545,6 +660,26 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
     return typeof entry.text === "string" && entry.text.trim().length >= 4 && !isReverseAddressClaim(entry.text)
       ? [{ text: entry.text.trim(), ...claimFields(entry) }] : [];
   }).slice(0, 8);
+  const relations: UnifiedRelationTriple[] = [];
+  if (decision !== "reject" && Array.isArray(raw.relations)) {
+    for (const item of raw.relations as Array<Record<string, unknown>>) {
+      if (!item || typeof item !== "object") continue;
+      const subject = typeof item.subject === "string" ? item.subject.trim() : "";
+      const predicate = typeof item.predicate === "string" ? item.predicate.trim() : "";
+      const object = typeof item.object === "string" ? item.object.trim() : "";
+      if (!subject || !predicate || !object || subject.length > 40 || predicate.length > 20 || object.length > 40) continue;
+      if (/^(喜欢|爱好)$/.test(predicate) && object.length > 20) continue;
+      relations.push({
+        subject,
+        predicate,
+        object,
+        ...(typeof item.evidenceQuote === "string" && item.evidenceQuote.trim() ? { evidenceQuote: item.evidenceQuote.trim() } : {}),
+        ...(typeof item.validFrom === "string" && item.validFrom.trim() ? { validFrom: item.validFrom.trim() } : {}),
+      });
+      if (relations.length >= 12) break;
+    }
+  }
+
   return applyPromotionGate({
     decision,
     ...(typeof raw.semanticClass === "string" ? { semanticClass: raw.semanticClass } : {}),
@@ -561,7 +696,10 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
     forget,
     referents,
     ...(followUps.length > 0 ? { followUps } : {}),
+    ...(importantDates.length > 0 ? { importantDates } : {}),
+    ...(pendingPlans.length > 0 ? { pendingPlans } : {}),
     ...(profileOps.length > 0 ? { profileOps } : {}),
+    ...(relations.length > 0 ? { relations } : {}),
   });
 }
 
@@ -617,6 +755,84 @@ export function parseFollowUps(raw: unknown): UnifiedFollowUp[] {
     })
     .filter((f): f is UnifiedFollowUp => f !== null)
     .slice(0, 3);
+}
+
+/**
+ * 重要日子的落库规范化（2026-12-24）：名称/日期/类型做确定性校验，非法丢弃。
+ * 日期接受 MM-DD / M-D / YYYY-MM-DD / YYYY年M月D日，统一归一为 MM-DD。
+ */
+export function parseImportantDates(raw: unknown): UnifiedImportantDate[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UnifiedImportantDate[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    // 口径统一（2026-12-25）：名称/日期/类型推断全部复用 important-date-extractor 的
+    // canonical 实现，不再在此维护第二套月日解析与第一人称剥离规则。
+    const name = normalizeImportantDateName(o.name);
+    if (!name) continue;
+    const dateRaw = typeof o.date === "string" ? o.date.trim() : "";
+    const date = normalizeImportantDate(dateRaw);
+    if (!date) continue;
+    const conf = Number(o.confidence);
+    if (Number.isFinite(conf) && conf < 0.5) continue;
+    const type = inferImportantDateType(name, o.type);
+    const calendar =
+      o.calendar === "lunar" || /(?:农历|阴历|旧历)/.test(dateRaw) ? ("lunar" as const) : undefined;
+    const sinceYearRaw = Number(o.sinceYear);
+    const sinceYear =
+      Number.isInteger(sinceYearRaw) && sinceYearRaw >= 1900 && sinceYearRaw <= 2100 ? sinceYearRaw : undefined;
+    const key = `${type}|${name}|${date}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const relationship = typeof o.relationship === "string" ? o.relationship.trim().slice(0, 12) : "";
+    const notes = typeof o.notes === "string" ? o.notes.trim().slice(0, 80) : "";
+    out.push({
+      name,
+      type,
+      date,
+      ...(relationship ? { relationship } : {}),
+      ...(notes ? { notes } : {}),
+      ...(Number.isFinite(conf) ? { confidence: Math.max(0, Math.min(1, conf)) } : {}),
+      ...(calendar ? { calendar } : {}),
+      ...(sinceYear ? { sinceYear } : {}),
+      ...(typeof o.evidenceQuote === "string" && o.evidenceQuote.trim()
+        ? { evidenceQuote: o.evidenceQuote.trim().slice(0, 40) }
+        : {}),
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+/** 待定事项的落库规范化（2026-12-24） */
+export function parsePendingPlans(raw: unknown): UnifiedPendingPlan[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UnifiedPendingPlan[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const title = typeof o.title === "string" ? o.title.replace(/\s+/g, " ").trim().slice(0, 24) : "";
+    if (title.length < 2) continue;
+    if (/[？?]$/.test(title)) continue;
+    const conf = Number(o.confidence);
+    if (Number.isFinite(conf) && conf < 0.5) continue;
+    if (seen.has(title)) continue;
+    seen.add(title);
+    const note = typeof o.note === "string" ? o.note.trim().slice(0, 80) : "";
+    out.push({
+      title,
+      ...(note ? { note } : {}),
+      ...(Number.isFinite(conf) ? { confidence: Math.max(0, Math.min(1, conf)) } : {}),
+      ...(typeof o.evidenceQuote === "string" && o.evidenceQuote.trim()
+        ? { evidenceQuote: o.evidenceQuote.trim().slice(0, 40) }
+        : {}),
+    });
+    if (out.length >= 2) break;
+  }
+  return out;
 }
 
 /** 五维权重：持久性 > 影响范围 > 确定性 > 情感强度 > 频率（频率在单段文本里最不可观测） */
@@ -758,10 +974,14 @@ export async function extractUnified(
     const profileCtx = opts?.profileContext;
     // 未来个人事件段（§3.5）：只在原文命中事件线索词时拼接——普通轮不为此多付 token。
     const followUpTask = isFollowUpExtractHint(body) ? FOLLOW_UPS_PROMPT : "";
+    const importantDateTask = isImportantDateExtractHint(body) ? IMPORTANT_DATES_PROMPT : "";
+    const pendingPlanTask = isPendingPlanExtractHint(body) ? PENDING_PLANS_PROMPT : "";
     const systemContent = [
       SYSTEM_PROMPT,
       ...(profileCtx ? [PROFILE_OPS_PROMPT] : []),
       ...(followUpTask ? [followUpTask] : []),
+      ...(importantDateTask ? [importantDateTask] : []),
+      ...(pendingPlanTask ? [pendingPlanTask] : []),
     ].join("");
     const userContent = profileCtx
       ? `当前时间：${nowIso}\n\n【当前用户画像】\n${profileCtx.currentProfile.trim() || "（空）"}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`

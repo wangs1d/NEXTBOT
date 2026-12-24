@@ -244,7 +244,9 @@ class EmailLoginApi {
             headers: const <String, String>{"Content-Type": "application/json"},
             body: jsonEncode(<String, dynamic>{
               "userId": mail,
-              "displayName": userName.isNotEmpty ? userName : mail.split("@").first,
+              // 手机注册页已删除名称输入（2026-12-24）：不带名称注册，
+              // 称呼/Agent 命名统一由首次会话的开场白询问。
+              if (userName.isNotEmpty) "displayName": userName,
               "email": mail,
               "mode": "register",
               if (otp.isNotEmpty) "otpCode": otp,

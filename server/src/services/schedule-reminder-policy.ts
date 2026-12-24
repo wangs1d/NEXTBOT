@@ -34,8 +34,11 @@
  * `server/test/schedule-reminder-dynamic-contract.test.ts`，改本文件必须过该测试。
  *
  * 起床闹钟段已停用（2026-11-05）：倒推叫醒时刻强依赖路程估时与个人起床习惯，
- * 误差直接落在用户身上，且与手机自带闹钟职责重叠。`ReminderStage` 仍保留
- * "wake_alarm" 仅为兼容既有落库数据，策略层不再产出新段。
+ * 误差直接落在用户身上，且与手机自带闹钟职责重叠，已从分段类型中删除。
+ *
+ * 2026-12-24 架构收口：本层只作外部接入事件的「因子顾问」，产出的分段进入
+ * ReminderPlan（stage 统一）后再执行；旧 preReminders/reminderPolicy/firedPreReminderOffsets
+ * 字段与读取兼容路径已彻底删除，不再落库。
  *
  * 边界：已过点的段直接裁掉（凌晨建当天上午的日程，前晚备忘不可能补发）；
  * 偏移是相对事件锚点的量（前晚备忘最大 ~27h，路程段最大 150min），恒在
@@ -45,25 +48,20 @@
 
 import type { ScheduleTaskRecord } from "./schedule-task-service.js";
 import { MAX_ROUTE_MINUTES } from "./route-duration-service.js";
+import { formatDurationZh } from "./reminder-plan.js";
 
-export type ReminderStage = "night_before" | "wake_alarm" | "depart";
+export type ReminderStage = "night_before" | "depart";
 export type ScheduleEventImportance = "high" | "normal";
 export type ScheduleVenueKind = "far" | "mid" | "near" | "online" | "unknown";
 
-/** 随 remindBeforeMinutes 一起落库的分段脚本：同偏移一一段文案，stage 供后续手机/硬件执行器路由。 */
-export type SchedulePreReminder = {
+/** 因子顾问产出的一个提前段（随后由 buildReminderPlan 编译进 ReminderPlan.stages）。 */
+export type ReminderPolicyStage = {
   offsetMinutes: number;
   stage: ReminderStage;
-  /** 展示用段名（睡前备忘/起床闹钟/该出门了…） */
+  /** 展示用段名（睡前备忘/该出门了…） */
   label: string;
-  /** 该段实际推送的完整文案 */
+  /** 该段建议文案（外部事件来源显式，落进 ReminderPlan 后即为该段推送文案） */
   message: string;
-  /**
-   * 提前润色稿（2026-12-06）：建钟/改期后由 SpeechHub 异步生成并落库。
-   * 到点投递只读这一份——把 LLM 从「必须准时」的投递链上摘出去，
-   * 否则模板润色最长 8s，系统通知会明显晚于设定时刻。
-   */
-  polishedMessage?: string;
 };
 
 export type ScheduleEventFactors = {
@@ -79,9 +77,9 @@ export type ReminderPolicyPlan = {
   /** 因子组合指纹（如 "high/mid"），落库用于改期重算判定与排查 */
   policyName: string;
   factors: ScheduleEventFactors;
-  /** 与 preReminders 对齐的偏移数组（倒序），直接写入 remindBeforeMinutes */
+  /** 与 stages 对齐的偏移数组（倒序） */
   remindBeforeMinutes: number[];
-  preReminders: SchedulePreReminder[];
+  stages: ReminderPolicyStage[];
   /** 一句话摘要（带各段本地时刻），供工具结果转述 */
   summary: string;
 };
@@ -274,10 +272,9 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
       habits.sampleCount >= HABIT_MIN_SAMPLES);
   const habitOn = habitTrusted && habits.sleepStartHour != null;
 
-  // 起床闹钟段已停用（2026-11-05 用户定调：「闹钟这个先不需要了，现在不好把控」）。
-  // 原实现按「开始时间 −(路程+准备)」倒推一个叫醒时刻，但叫醒时机强依赖路程估时
-  // 与个人起床习惯，误差直接落到用户身上，且与手机自带闹钟职责重叠。
-  // 保留 ReminderStage 里的 "wake_alarm" 仅为兼容既有落库数据，不再生成新段。
+  // 起床闹钟段已停用（2026-11-05 用户定调：「闹钟这个先不需要了，现在不好把控」）：
+  // 原实现按「开始时间 −(路程+准备)」倒推一个叫醒时刻，误差直接落在用户身上，
+  // 且与手机自带闹钟职责重叠，段类型与逻辑均已删除。
 
   // 前晚睡前备忘：仅 high；事件当天才建的日程 fire 时间已过 → 自然裁掉。
   // 有作息画像时贴着用户实际入睡点前移 1 小时（夜猫子不是 21:00 睡，21:00 的
@@ -347,7 +344,7 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
         offsetMinutes: departOffset,
         stage: "depart",
         label: "提前上线",
-        message: `【提前上线】${eventHm}开始的「${subject}」快到了，提前${departOffset}分钟进会议候场。`,
+        message: `【提前上线】${eventHm}开始的「${subject}」快到了，提前${formatDurationZh(departOffset)}进会议候场。`,
       });
     } else {
       // 2026-10-25 口吻对齐用户定调：预告=出发时刻的当下行动指令，回指用户原话
@@ -382,7 +379,7 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
     }`,
     factors,
     remindBeforeMinutes: merged.map((s) => s.offsetMinutes),
-    preReminders: merged.map(({ offsetMinutes, stage, label, message }) => ({
+    stages: merged.map(({ offsetMinutes, stage, label, message }) => ({
       offsetMinutes,
       stage,
       label,
@@ -394,30 +391,6 @@ export function buildReminderPolicy(input: ReminderPolicyInput): ReminderPolicyP
   };
 }
 
-/** 工具结果用：把任务的分段计划转成可转述结构（无计划返回 undefined）。 */
-export function describeRemindPlan(
-  task: Pick<ScheduleTaskRecord, "runAt" | "timezone" | "preReminders" | "reminderPolicy">,
-): {
-  policyName: string;
-  summary: string;
-  stages: Array<{ stage: ReminderStage; label: string; offsetMinutes: number; fireAtLocal: string }>;
-} | undefined {
-  const runAtMs = Date.parse(task.runAt);
-  if (!task.preReminders?.length || !Number.isFinite(runAtMs)) return undefined;
-  const tz = task.timezone || "Asia/Shanghai";
-  return {
-    policyName: task.reminderPolicy ?? "",
-    summary: task.preReminders
-      .map((p) => `${describeFireLocal(Date.parse(task.runAt) - p.offsetMinutes * 60_000, tz)} ${p.label}`)
-      .join(" → "),
-    stages: task.preReminders.map((p) => ({
-      stage: p.stage,
-      label: p.label,
-      offsetMinutes: p.offsetMinutes,
-      fireAtLocal: describeFireLocal(Date.parse(task.runAt) - p.offsetMinutes * 60_000, tz),
-    })),
-  };
-}
 
 function clipSubject(subject: string): string {  const s = subject.trim().replace(/\s+/g, " ");
   if (!s) return "日程安排";

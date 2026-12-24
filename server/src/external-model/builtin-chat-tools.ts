@@ -290,15 +290,20 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
       // 可见工具面按函数名占槽位，6 个名字占 6 个槽位，收敛成 1 个只占 1 个；
       // 每个 action 的语义、参数与回执保持不变。
       description:
-        "【内置 Calendar】日程/提醒/定时任务统一入口，用 action 分流。\n" +
-        "create：创建提醒/日程/定时任务。优先把用户原句（含时间+事项）放进 text，服务端确定性解析；仅时间/类型已结构化时才用字段。用户明确要闹钟/叫醒/响铃（「定个8点闹钟」「叫我起床」「用闹钟提醒我」）必须传 alarmIntent=true，别漏传——漏传只弹窗不响铃；纯提醒（「提醒我开会/吃药」）不传。带明确时间点直接调用不追问；用户没说任何时间（如「设置一个闹钟」「提醒我交周报」）→ 先问清几点并停止本轮，不调用、不把自己猜的时间写进 text/runAt。重复方式你自判：没提就按单次建（别为单次还是每天中断一轮）；明确每天/每周才传对应值；「每天除周一」「周一到周五」用 cronExpression（如「0 11 * * 2-7」「0 9 * * 1,2,3,4,5」）。返回里的 whenSpoken（口语时间，如「明天上午十一点」）仅在时间与你理解的不同时才交代一句，用户刚说过就别复读，别把钟点念成 11:00、别念 11/6 这种日期；advanceReminderKinds（departure=出发前/evening_before=前一晚）与 hasAdvanceReminder 是事实不是台词：让用户知道另有提前提醒即可，别提字段名、别说几级、别报时点、不罗列提醒时间点。提醒方式默认弹窗；仅用户明确要求电话/语音才升级。\n" +
+        "【内置 Calendar】日程/提醒/定时任务统一入口，用 action 分流。所有提醒文案（到点主文案与每段预告文案）都在你本次工具调用里由你自己一次写全——依据你当前的人格/记忆/上下文，系统不会另调 LLM 二次润色。任何口头/文案里的时长必须从大单位说到小单位（天→小时→分钟，如「11小时45分钟」「1天2小时」「45分钟」），不要把 705 分钟这种纯分钟数直接说出来。\n" +
+        "create：创建提醒/日程/定时任务。「记备忘/记一下/帮我记住」不是提醒，必须用 memory.remember，不要建日程；「周五前」这类截止期限不等于要求提醒，只有用户明确要按时间通知/提醒才用本动作。优先把用户原句（含时间+事项）放进 text，服务端确定性解析；仅时间/类型已结构化时才用字段。用户明确要闹钟/叫醒/响铃（「定个8点闹钟」「叫我起床」「用闹钟提醒我」）必须传 alarmIntent=true，别漏传——漏传只弹窗不响铃；纯提醒（「提醒我开会/吃药」）不传。带明确时间点直接调用不追问；用户没说任何时间（如「设置一个闹钟」「提醒我交周报」）→ 先问清几点并停止本轮，不调用、不把自己猜的时间写进 text/runAt。重复方式你自判：没提就按单次建（别为单次还是每天中断一轮）；明确每天/每周才传对应值；「每天除周一」「周一到周五」用 cronExpression（如「0 11 * * 2-7」「0 9 * * 1,2,3,4,5」）。返回里的 whenSpoken（口语时间，如「明天上午十一点」）仅在时间与你理解的不同时才交代一句，用户刚说过就别复读，别把钟点念成 11:00、别念 11/6 这种日期；advanceReminderKinds（departure=出发前/evening_before=前一晚）与 hasAdvanceReminder 是事实不是台词：让用户知道另有提前提醒即可，别提字段名、别说几级、别报时点、不罗列提醒时间点。提醒方式默认弹窗；仅用户明确要求电话/语音才升级。纯时刻提醒（「0点提醒我睡觉」「X点叫我做某事」）不传 advanceReminders，到点只触发一次；事件预约类（看牙/面试/赶车/会议）先用 plan_reminder 看建议，再由你决定是否传 advanceReminders（每段带你自己写的 message）；是否提前提醒由你判断，不要问用户「要不要提前提醒」。返回里的 advanceReminderKinds（departure=出发前/evening_before=前一晚/online=提前上线）与 hasAdvanceReminder 是事实不是台词：让用户知道另有提前提醒即可，别提字段名、别说几级、别报时点、不罗列提醒时间点。\n" +
         "batch_create：一次导入多条日程（课表/排班/会议行程，≤60 条）：先从图/文提取各条 description 与 runAt（ISO），一次建完；逐条转述结果，冲突/失败条目如实说明。单条日程别用本 action。\n" +
         "list_tasks：查用户已建的定时日程/提醒（含下次执行时间）。查询范围由服务端从用户原话判定（今天/昨天/本周/上周/未来N天…），from/to 一般不用传；没说范围默认未来 120 天。status=completed 或有 lastRunAt = 已执行的过去事件；回执 rangeLabel 说明实际查询范围，据此如实转述。仅用户明确要查看/确认日程时调用；禁止用于「你确定？」「真的吗？」等短句追问。\n" +
         "delete_task：删除用户的定时日程/提醒（真删除，不是标记已取消）。用户明确要求删除/取消时必须真正调用本工具，不能只在正文里答应——没调用就是没删。taskId 优先取【待触发日程快照】每行末尾的 id=，快照没有再用 list_tasks 查；不要向用户索要 taskId。成功返回 status=cancelled。\n" +
-        "update_task：改期/改时长/改提前量/暂停/恢复单个日程；taskId 优先取【待触发日程快照】行尾 id=，或 list_tasks 返回。\n" +
+        "update_task：改期/改时长/改文案/改提前提醒/暂停/恢复单个日程；taskId 优先取【待触发日程快照】行尾 id=，或 list_tasks 返回。改期时已定的提前段按相对偏移自动跟着平移，不用重传；要增删改提前段才传 advanceReminders（[]=清空只留到点一次）。\n" +
+        "plan_reminder：分级提醒顾问（只读，不落库）。事件预约类（看牙/面试/赶车/会议等）建日程前先调它（传 runAt + description，可选 location），拿 shapeHint 与建议段 stages（每段含 stage/offsetMinutes/offsetText/fireAtLocal/reason/messageDraft）；offsetText 已是「X天X小时X分钟」大单位优先口径。要不要提前提醒、留哪几段、每段文案都由你决定。纯时刻提醒（「0点提醒我睡觉」「下午三点叫我吃药」）别调，直接建、只响一次。\n" +
         "find_free_slots：查未来空闲时段（自动扣已有安排）。用于「什么时候有空」「帮我约时间」，或改期遇 conflict=true 后给用户改期建议；返回 slots[]（startLocal/endLocal）由用户选定。\n" +
         "skip_occurrence：跳过重复提醒的某一次（「这周三不去游泳」「明天那次不提醒」），其余天数照旧；传 taskId + occurrenceAt（取 list_tasks 的 nextRunAt/occurrences）。\n" +
-        "reschedule_occurrence：只把重复提醒的某一次挪到别的时刻（「明天那次改到下午三点」），其余不变；传 taskId + occurrenceAt + at。",
+        "reschedule_occurrence：只把重复提醒的某一次挪到别的时刻（「明天那次改到下午三点」），其余不变；传 taskId + occurrenceAt + at。\n" +
+        "remember_important_date：把用户明确说出的生日/纪念日记进重要日子库（「我妈生日是5月20号」「结婚纪念日10月1号」「记住我老婆生日是3月8日」）——自动按年提醒（当天上午9点 + 提前一周/前一天预告），日程页「重要的日子」卡片也读这份数据。传 importantDateName（人物/事件名，去掉「我/我的」）+ importantDate（MM-DD）+ 可选 importantDateType（birthday/anniversary/custom）。不是提醒类口头指令（「提醒我」）时别用 calendar.create 建一次性任务，用本动作。\n" +
+        "list_important_dates：查看已记的重要日子（生日/纪念日）与近期 upcoming（「我妈生日是什么时候」「最近有什么纪念日」）。\n" +
+        "forget_important_date：删掉一条重要日子及其年度提醒（用户说「别记我妈生日了」「删掉结婚纪念日」）；传 importantDateId 或 importantDateName。\n" +
+        "add_pending：把「还没定时间的约定」记成待定事项（「周末请爸妈吃饭，还没定时间」「找时间和小林看展」）——不设提醒，只在日程页「待定时间」卡片展示；用户定好时间后，用 update_task 传 taskId + runAt + timeState=confirmed 转成正式日程。传 pendingTitle（短标题）+ 可选 description。",
       parameters: {
         type: "object",
         properties: {
@@ -313,6 +318,11 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
               "find_free_slots",
               "skip_occurrence",
               "reschedule_occurrence",
+              "plan_reminder",
+              "remember_important_date",
+              "list_important_dates",
+              "forget_important_date",
+              "add_pending",
             ],
             description: "要执行的日历动作。",
           },
@@ -333,7 +343,31 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
           },
           durationMinutes: { type: "number", description: "事件时长（分钟）。会议/就诊/课程等有时长的安排必填；纯时间点提醒不填" },
           location: { type: "string", description: "事件地点（可选）。说了具体地点就填：据此估算路程并安排提前提醒" },
-          reminderMessage: { type: "string", description: "仅提醒：用你自己的口吻写一句到点推送文案（人格/记忆怎么说话就怎么写）；text 与结构化创建都要填。禁复述原句、禁时间词、禁称呼" },
+          reminderMessage: { type: "string", description: "仅提醒：到点主文案，由你在本次创建调用里自己写（结合你的人格设定、对用户的记忆与当前语境，像你平时说话那样）；text 与结构化创建都必须填。系统不会再二次润色。禁复述原句、禁「提醒我」类指令词；提到时长按大单位到小单位说（小时/分钟、天/小时），不要报纯分钟数；时间数字用汉字或阿拉伯数字都行，同一任务内保持一致" },
+          reminderShape: {
+            type: "string",
+            enum: ["point", "event"],
+            description: "提醒形态：point=纯时刻提醒（到点只响一次，默认）；event=事件预约（可能有提前段）",
+          },
+          advanceReminders: {
+            type: "array",
+            description:
+              "你决定的提前提醒段（仅提醒类型）。纯时刻提醒不要传——不传就只到点触发一次；事件预约先调 action=plan_reminder 拿建议，再由你决定留哪几段并一次性写全每段文案。传 [] 表示显式清空提前段。",
+            items: {
+              type: "object",
+              properties: {
+                offsetMinutes: { type: "number", description: "提前多少分钟触发（相对事件开始时间）" },
+                stage: {
+                  type: "string",
+                  description: "段类型（可选）：night_before 前一晚睡前备忘 / depart 该出门了 / online_ready 提前上线 / prep 提前准备 / custom 其他",
+                },
+                label: { type: "string", description: "段名（可选），如「该出门了」" },
+                message: { type: "string", description: "这一段的推送文案，由你本次调用一次写全（同样基于你的人格、记忆与当前语境，口吻与 reminderMessage 一致；系统不再二次润色；提到提前多久/时长时按大单位优先说，如「11小时45分钟」而不是「705分钟」）" },
+                reason: { type: "string", description: "为什么设这一段（可选，留档）" },
+              },
+              required: ["offsetMinutes", "message"],
+            },
+          },
           forceCreate: { type: "boolean", description: "用户明知时间冲突仍坚持创建时传 true（跳过冲突拦截）" },
           alarmIntent: {
             type: "boolean",
@@ -387,6 +421,20 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
             enum: ["active", "paused", "cancelled"],
             description: "update_task：paused=暂停；cancelled=取消；active=恢复",
           },
+          timeState: {
+            type: "string",
+            enum: ["tentative", "confirmed"],
+            description: "update_task：待定事项定好时间后传 confirmed（同时传 runAt）转正式日程",
+          },
+          pendingTitle: { type: "string", description: "add_pending：待定事项短标题（≤20字，如 请爸妈吃饭）" },
+          importantDateName: { type: "string", description: "remember_important_date/forget_important_date：人物或事件名（妈妈/结婚纪念日…，去掉「我/我的」）" },
+          importantDate: { type: "string", description: "remember_important_date：日期 MM-DD（如 05-20）" },
+          importantDateType: { type: "string", enum: ["birthday", "anniversary", "custom"], description: "remember_important_date：类型，缺省可按名称推断" },
+          calendar: { type: "string", enum: ["solar", "lunar"], description: "remember_important_date：农历日子传 lunar（如农历生日），默认 solar" },
+          sinceYear: { type: "integer", description: "remember_important_date：纪念日起始年份（如 2020 年结婚填 2020），可选" },
+          relationship: { type: "string", description: "remember_important_date：关系标签（母亲/父亲/配偶…），可选" },
+          notes: { type: "string", description: "remember_important_date：备注，可选" },
+          importantDateId: { type: "string", description: "forget_important_date：重要日子 id（来自 list_important_dates）" },
         },
         required: ["action"],
         // 2026-12-02 P1-3：展示面只保留高频参数；shortTitle/category/timezone/

@@ -783,8 +783,29 @@ export class DelegationPlane {
     };
     this.store.save(job);
     this.metrics.created += 1;
-    this.events.emit({ type: "job.created", at: now, jobId, agent: job.agentId, sessionId: job.sessionId, mode: job.mode });
+    if (!this.isDirectSinglePlan(plan, brief)) {
+      this.events.emit({ type: "job.created", at: now, jobId, agent: job.agentId, sessionId: job.sessionId, mode: job.mode });
+    }
     return job;
+  }
+
+  /**
+   * direct 单发判定（2026-12-24 第四轮）：未配置真子专家大脑、multiStep 也未命中时，
+   * 委派本质是「一次私有工具调用 + 信封封装」，毫秒级完成。这类瞬态调用的
+   * job.created/started/progress 广播没有消费者，属于无意义噪音——抑制广播，
+   * 但工单审计（store.save）、completed 缓存、审批挂起事件全部保留。
+   */
+  private isDirectSinglePlan(plan: DelegationPlan, brief: TaskBrief): boolean {
+    return !this.resolveBrainFor(plan.manifest, brief);
+  }
+
+  /** 真子专家大脑解析：显式配置优先，其次 multiStep 多步大脑；无 = direct 单发。 */
+  private resolveBrainFor(manifest: AgentManifest, brief: TaskBrief): SpecialistBrain | undefined {
+    const configured = this.brainFor?.(manifest.id);
+    if (configured) return configured;
+    return resolveSpecialistBrainMode() === "multi" && wantsMultiStepBrain(manifest, brief)
+      ? createMultiStepBrain({ ...(this.privateToolSchemaFor ? { toolSchemaFor: this.privateToolSchemaFor } : {}) })
+      : undefined;
   }
 
   private startJob(job: JobRecord, plan: DelegationPlan): Promise<JobOutcome> {
@@ -809,7 +830,9 @@ export class DelegationPlane {
           if (controller.signal.aborted) return this.cancelledOutcome(job);
           job.status = "running";
           this.store.save(job);
-          this.events.emit({ type: "job.started", at: this.now(), jobId: job.jobId, agent: job.agentId });
+          if (!this.isDirectSinglePlan(plan, job.brief)) {
+            this.events.emit({ type: "job.started", at: this.now(), jobId: job.jobId, agent: job.agentId });
+          }
           return await this.executeJob(job, plan, controller.signal, approved);
         } finally {
           this.release(manifest.id);
@@ -847,13 +870,9 @@ export class DelegationPlane {
   private async executeJob(job: JobRecord, plan: DelegationPlan, signal: AbortSignal, entryApproved = false): Promise<JobOutcome> {
     const manifest = plan.manifest;
     const directBrain = createDirectBrain({ toolFor: () => job.privateTool ?? manifest.tools[0]! });
-    const configuredBrain = this.brainFor?.(manifest.id);
-    const multiBrain =
-      resolveSpecialistBrainMode() === "multi" && wantsMultiStepBrain(manifest, job.brief)
-        ? createMultiStepBrain({ ...(this.privateToolSchemaFor ? { toolSchemaFor: this.privateToolSchemaFor } : {}) })
-        : undefined;
-    const chosen = configuredBrain ?? multiBrain;
+    const chosen = this.resolveBrainFor(manifest, job.brief);
     const brain = chosen ? createResilientBrain(chosen, directBrain) : directBrain;
+    const isDirectSingle = !chosen;
     const priorCost = job.budgetUsed;
     const run = await runSpecialist({
       manifest,
@@ -890,14 +909,16 @@ export class DelegationPlane {
         };
         job.trace.push(traceStep);
         this.store.save(job);
-        this.events.emit({
-          type: "job.progress",
-          at: this.now(),
-          jobId: job.jobId,
-          agent: job.agentId,
-          step: step.n,
-          note: `${step.tool} ${step.ok ? "ok" : "error"} ${step.ms}ms`,
-        });
+        if (!isDirectSingle) {
+          this.events.emit({
+            type: "job.progress",
+            at: this.now(),
+            jobId: job.jobId,
+            agent: job.agentId,
+            step: step.n,
+            note: `${step.tool} ${step.ok ? "ok" : "error"} ${step.ms}ms`,
+          });
+        }
       },
     });
 

@@ -2,7 +2,7 @@
  * 记忆候选敏感度判定（单一判据源）。
  *
  * 背景（第五阶段评估目标）：敏感信息「未经确认自动落库」必须为 0。此前
- * `MemoryWriteService.convertFromProfileOps` 把所有画像候选一律标成
+ * 历史说明（候选队列已删除）：此前候选层把所有画像候选一律标成
  * `sensitivity: "normal"`，策略引擎的 private/restricted 闸门因此从未对这些
  * 候选生效——评估口径直接暴露了这个缺口。
  *

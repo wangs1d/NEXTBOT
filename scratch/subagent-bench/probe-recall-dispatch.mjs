@@ -11,7 +11,11 @@ const dataDir = `C:/Users/Administrator/AppData/Local/Temp/nextbot-subagent-benc
 const envLines = readFileSync(join(serverRoot, ".env.local"), "utf8").split(/\r?\n/);
 const envMap = {};
 for (const line of envLines) { const m = /^\s*([A-Z0-9_]+)=(.*)$/.exec(line); if (m && !line.trimStart().startsWith("#")) envMap[m[1]] = m[2].trim().replace(/^["']|["']$/g, ""); }
-const model = "deepseek-flash";
+const provider = (process.env.PROBE_PROVIDER || "zhipu").trim().toLowerCase();
+const model = process.env.PROBE_MODEL || (provider === "zhipu" ? (envMap.ZHIPU_MODEL || "glm-5.3-flash") : "deepseek-flash");
+const modelProvider = provider === "zhipu"
+  ? { baseUrl: envMap.ZHIPU_BASE_URL || "https://open.bigmodel.cn/api/paas/v4", apiKey: envMap.ZHIPU_API_KEY, model }
+  : { baseUrl: envMap.OPENAI_BASE_URL, apiKey: envMap.OPENAI_API_KEY, model };
 const child = spawn(process.execPath, ["--import", "tsx", join(repo, "scratch/subagent-bench/server-wrapper.ts")], {
   cwd: serverRoot,
   env: { ...process.env, ISOLATED_DATA_DIR: dataDir, ISOLATED_PORT: String(port), ISOLATED_SUBAGENT_MODE: "on", PORT: String(port), GATEWAY_PORT: String(port), RUNTIME_HTTP_PORT: String(port + 100), RUNTIME_LINK_PORT: String(port + 101), NEXTBOT_DATA_DIR: dataDir, PA_DATA_DIR: dataDir, AGENT_SUBAGENT: "on", PREFIX_DEBUG: "1" },
@@ -44,7 +48,7 @@ try {
   await sleep(1000);
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { "x-forwarded-proto": "https" } });
   await new Promise(r => ws.on("open", r));
-  ws.send(JSON.stringify({ type: "session.init", payload: { userId: "bench-rd", modelProvider: { baseUrl: envMap.OPENAI_BASE_URL, apiKey: envMap.OPENAI_API_KEY, model } } }));
+  ws.send(JSON.stringify({ type: "session.init", payload: { userId: "bench-rd", modelProvider } }));
   await sleep(3500);
   const out = [];
   for (let i = 0; i < plan.length; i++) {
